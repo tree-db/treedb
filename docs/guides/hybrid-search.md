@@ -18,9 +18,9 @@ Collection.SearchHybrid(HybridSearchOptions)
 ```
 
 See the canonical contract in
-[`../spec/hybrid-search-contract.md`](../spec/hybrid-search-contract.md). Text
+[`../spec/hybrid-search-contract.md`](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/hybrid-search-contract.md). Text
 index storage/query behavior is owned by
-[`../spec/collection-text-search.md`](../spec/collection-text-search.md), and
+[`../spec/collection-text-search.md`](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/collection-text-search.md), and
 vector typed-column placement is covered by
 [`vector-search-typed-column.md`](vector-search-typed-column.md).
 

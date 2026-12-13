@@ -6,9 +6,9 @@ The fixture creates three known 2D cosine vectors and one fresh write. Preparati
 
 ## Prepare existing inputs
 
-Build the actual cmd/treedb-fixed-peer binary from reviewed source with the repository Go toolchain. Put it in an immutable Docker image already present on both hosts. Record the image digest and executable SHA-256. The harness does not build, pull images, install tools, issue certificates or change host networking. This bounded harness requires the verified mikers SSH account on both hosts and reserves stores beneath its existing /home/mikers directory; another --ssh-user is rejected. Establish SSH access, Docker, free storage, port availability and resource allocation first. Every daemon and the driver has a2 CPU /2 GiB container limit with matching memory-swap limit. RF4 therefore permits4 CPU /4 GiB of daemon limits on each host, plus2 CPU /2 GiB for the separate driver on185. Reserve host/Docker headroom and record actual memory, exit and readiness receipts; these limits are not measured resident usage.
+Build the actual internal/cmd/treedb-fixed-peer binary from reviewed source with the repository Go toolchain. Put it in an immutable Docker image already present on both hosts. Record the image digest and executable SHA-256. The harness does not build, pull images, install tools, issue certificates or change host networking. This bounded harness requires the verified mikers SSH account on both hosts and reserves stores beneath its existing /home/mikers directory; another --ssh-user is rejected. Establish SSH access, Docker, free storage, port availability and resource allocation first. Every daemon and the driver has a2 CPU /2 GiB container limit with matching memory-swap limit. RF4 therefore permits4 CPU /4 GiB of daemon limits on each host, plus2 CPU /2 GiB for the separate driver on185. Reserve host/Docker headroom and record actual memory, exit and readiness receipts; these limits are not measured resident usage.
 
-Supply exactly three or four JSON files using the [production configuration contract](../spec/fixed-peer-tcp-runtime-v1.md). Use identical nonempty ClusterID, Nodes, Catalog, Groups, timeouts and VectorInitialization. Every configured server votes in both the catalog and the single data group. Catalog features and every catalog voter's capabilities include the existing catalog-authority and vector-partition-lifecycle floors. Designate one real voter as BootstrapNode per group, retaining that identity on restart. Each node has two distinct RaftListen entries. Do not reduce feature floors or synthesize another wire protocol.
+Supply exactly three or four JSON files using the [production configuration contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/fixed-peer-tcp-runtime-v1.md). Use identical nonempty ClusterID, Nodes, Catalog, Groups, timeouts and VectorInitialization. Every configured server votes in both the catalog and the single data group. Catalog features and every catalog voter's capabilities include the existing catalog-authority and vector-partition-lifecycle floors. Designate one real voter as BootstrapNode per group, retaining that identity on restart. Each node has two distinct RaftListen entries. Do not reduce feature floors or synthesize another wire protocol.
 
 An RF4 example port inventory is (omit node-d and its complete roster/address entries for RF3):
 
@@ -80,7 +80,7 @@ The existing initializer/qualifier optionally consumes a frozen dataset; empty
 16,384 rows / 32 MiB actual FP32+IDs / 1,024-byte individual IDs, enforced before
 owned source materialization. The initial packet counts 10,000 unchanged128D
 rows plus three separated oracle anchors. See
-[the preparation contract](../spec/fixed-cluster-vector-prepare-v1.md#dataset-preparation-admission-4956)
+[the preparation contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/fixed-cluster-vector-prepare-v1.md#dataset-preparation-admission-4956)
 for exact input eligibility, stream/chunk identities, UNKNOWN/fail-stop behavior,
 restart proofs and allocation evidence gates. The optional65-new-ID public
 probe reconciles historical64 ordinary-write qualification claims; it changes
@@ -113,7 +113,7 @@ partial stores.
 
 ## Bounded continued-write observation (#5021)
 
-The separate [`treedb-query-under-write` mixed driver](../../../cmd/treedb-query-under-write/README.md)
+The separate [`treedb-query-under-write` mixed driver](../../internal/cmd/treedb-query-under-write/README.md)
 preserves its six-original/60s default. Its optional extended mode admits 6..63
 originals and at most 300s, with all native full-population prefix truths frozen
 before mixed activation and all original outcomes audited on all four live

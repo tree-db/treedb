@@ -13,7 +13,7 @@ TreeDB is **pre-alpha**: these APIs may change without migration guarantees.
 `TreeDB/collections/embedding` is a pure, stdlib-only package.
 
 ```go
-import "github.com/snissn/gomap/TreeDB/collections/embedding"
+import "treedb.dev/collections/embedding"
 
 emb, err := embedding.DefaultRegistry().Create(embedding.Config{
     Provider:   embedding.ProviderHashing, // deterministic reference embedder

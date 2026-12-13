@@ -4,7 +4,7 @@ This guide summarizes the collection-level vector-search API boundary after the
 #2483 closeout. It owns the API-selection and caveat guidance from #2406 and now
 keeps exact FP32, `scalar_u8`, `rabitq_1bit`, and prototype `brq_1bit` evidence
 separate. Benchmark snapshots and full counter workflow are documented by the
-[#2483 closeout index](../spec/vector-search-closeout-2483.md).
+[#2483 closeout index](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/vector-search-closeout-2483.md).
 
 `column_graph` is the default and only serving strategy. Here, `exact` means
 FP32 scoring on the graph/search-pack route; exhaustive document-scan exact
@@ -107,7 +107,7 @@ uses the typed exact route for complete eligible filters of at most 4,096 rows.
 Final rerank uses stable FP32 cosine distance with FP64 inverse norms. Its
 versioned score-plane proof is internal in Q2; Q3 owns any transport/wire form.
 See the [typed-column guide](vector-search-typed-column.md#selected-mutable-scalar-u8-rerank)
-and [quantized score-plane contract](../spec/quantized-vector-index.md#selected-typed-read-view-legacy-scalar-u8-rerank-4685).
+and [quantized score-plane contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/quantized-vector-index.md#selected-typed-read-view-legacy-scalar-u8-rerank-4685).
 
 For lower-level serving, open `OpenVectorIndexSearcher` once per worker, warm
 `SearchWithBuffer` with that worker's own buffer, and close/reopen the searcher
@@ -159,7 +159,7 @@ evidence.
 ## Required no-document route counters
 
 Issue #2410 owns the historical benchmark workflow, while
-[`vector-search-closeout-2483.md`](../spec/vector-search-closeout-2483.md)
+[`vector-search-closeout-2483.md`](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/vector-search-closeout-2483.md)
 indexes the current accepted evidence. As a contract summary, healthy exact
 no-document rows must prove all of the following before claiming the exact
 high-QPS path:

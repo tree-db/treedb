@@ -35,7 +35,7 @@ replaces existing ones. The example stops on all errors and never blindly retrie
 Duplicate or unique errors after an uncertain result do not prove exactly-once
 delivery. Power-loss guarantees also depend on the filesystem and storage device.
 
-See the [selected R1 contract](../../TreeDB/docs/spec/r1-indexed-row-contract.md),
-[complete-row reads](../../TreeDB/docs/spec/r1-row-reads.md), and
-[indexed mutations](../../TreeDB/docs/spec/r1-indexed-mutations.md).
+See the [selected R1 contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-indexed-row-contract.md),
+[complete-row reads](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-row-reads.md), and
+[indexed mutations](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-indexed-mutations.md).
 This is a pre-alpha API example, with no claim of performance superiority.

@@ -57,15 +57,15 @@ declarations from source documents in a fresh directory.
   and keep score-fusion/analyzer/vector-route/reranking caveats explicit.
 - [Collection JSONL migration runbook](jsonl-migration.md) — portable,
   checksummed NDJSON export/import (`ExportManagerJSONL` / `ImportManagerJSONL`
-  and `treemap collections-export-jsonl` / `collections-import-jsonl`) for
+  and `treedb collections-export-jsonl` / `collections-import-jsonl`) for
   cross-version `gomap` upgrades, `JSON -> template-v1` upgrades, BSON and
   typed-storage preservation, and rollback verification.
 
 ## Deeper specs
 
-- [Typed-storage naming](../spec/typed-storage-naming.md)
-- [Typed-column adapter and durable publication](../spec/typed-column-adapter.md)
-- [Typed-storage closeout evidence](../spec/typed-storage-closeout-1758.md)
-- [Typed asset maintenance contract](../spec/typed-asset-maintenance-1788.md)
-- [Storage format](../spec/storage-format.md)
-- [Column graph native vector search](../spec/column-graph-native-vector-search.md)
+- [Typed-storage naming](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-storage-naming.md)
+- [Typed-column adapter and durable publication](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-column-adapter.md)
+- [Typed-storage closeout evidence](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-storage-closeout-1758.md)
+- [Typed asset maintenance contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-asset-maintenance-1788.md)
+- [Storage format](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/storage-format.md)
+- [Column graph native vector search](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/column-graph-native-vector-search.md)

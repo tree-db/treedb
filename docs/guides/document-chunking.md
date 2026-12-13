@@ -12,7 +12,7 @@ TreeDB is **pre-alpha**: these APIs may change without migration guarantees.
 `TreeDB/collections/chunking` is a pure, stdlib-only package.
 
 ```go
-import "github.com/snissn/gomap/TreeDB/collections/chunking"
+import "treedb.dev/collections/chunking"
 
 cfg := chunking.Config{
     Strategy: chunking.StrategyFixedWindow, // or chunking.StrategyRecursive

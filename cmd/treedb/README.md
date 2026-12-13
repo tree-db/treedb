@@ -1,11 +1,11 @@
-`treemap compact DIR -rw` runs the existing storage compact operation.
+`treedb compact DIR -rw` runs the existing storage compact operation.
 `-json` emits its original backend report. `-scope=index` retains the index-only
 operation; `-mode=full|quick|exhaustive` retains the existing mode policies.
 
 For the opt-in command-WAL maintenance endpoint:
 
 ```sh
-treemap compact DIR -rw -json -mode=exhaustive -sync-each-phase \
+treedb compact DIR -rw -json -mode=exhaustive -sync-each-phase \
   -rewrite-batch-size=8192 -leaf-pack-max-passes=64 -command-wal-settle
 ```
 
@@ -37,11 +37,11 @@ That receipt cannot qualify completion. Full mode retains its existing platform
 contract. Retain initial debt and verify full values, misses, live-key
 census and reopen correctness on a released independent copy.
 
-[The maintenance capture guide](../../../scripts/quicksilver_maintenance.md)
+[The maintenance capture guide](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/scripts/quicksilver_maintenance.md)
 describes raw receipt binding, matched endpoint controls, completed baseline
 calibration and whole-command timing/RSS, including every operation and cleanup.
 Native full-fixture rehearsal remains required before qualifying performance.
 
 For collection-aware portable NDJSON export/import (`collections-export-jsonl`
 and `collections-import-jsonl`), see
-[TreeDB/docs/guides/jsonl-migration.md](../../docs/guides/jsonl-migration.md).
+[docs/guides/jsonl-migration.md](../../docs/guides/jsonl-migration.md).

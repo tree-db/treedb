@@ -1,6 +1,6 @@
 # treedb-schema-advisor
 
-Generic TreeDB schema organizer, synthetic load tester, and index advisor built on `github.com/snissn/gomap/TreeDB/schemaadvisor`.
+Generic TreeDB schema organizer, synthetic load tester, and index advisor built on `treedb.dev/schemaadvisor`.
 
 ## Capabilities
 

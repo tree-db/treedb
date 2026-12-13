@@ -90,7 +90,7 @@ GOWORK=off go test ./TreeDB/mongo_gateway -run '^$' \
 
 These helper measurements describe projection work only. Public-driver
 comparisons use the workload and evidence contract in
-[the MongoDB benchmark record](../../docs/benchmarks/ycsb_mongodb_treedb_current.md).
+[the MongoDB benchmark record](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/docs/benchmarks/ycsb_mongodb_treedb_current.md).
 
 For a short public point-read comparison, the maintained benchmark uses a
 warmed 16-row fixture with ten binary 100-byte fields, both standalone profiles,
@@ -182,7 +182,7 @@ complete catalog and refuses legacy directories missing logical incarnation
 records or containing unsupported native domains. This is a pre-alpha format
 cutover: preserve the old directory, export using its original binary, and
 reingest into a fresh directory with the new binary. See
-[API stability](../../docs/API_STABILITY.md#on-disk-format-compatibility) for the
+[API stability](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/docs/API_STABILITY.md#on-disk-format-compatibility) for the
 cross-version policy. Startup errors preserve their underlying I/O, capacity or
 compatibility cause.
 
@@ -208,8 +208,8 @@ import (
     "context"
     "errors"
 
-    treedb "github.com/snissn/gomap/TreeDB"
-    _ "github.com/snissn/gomap/TreeDB/collections" // Register collection WAL replay.
+    treedb "treedb.dev"
+    _ "treedb.dev/collections" // Register collection WAL replay.
 )
 
 func reclaimValueLog(ctx context.Context, dir string) (stats treedb.ValueLogGCStats, err error) {
@@ -486,6 +486,6 @@ for the exact policy, counters, and internal-scaffold limitation.
 The separate opt-in public latency/resource diagnostic uses a held collection
 read, preallocated latency slots and sampled heap/RSS/file/debt counters. Run
 each cell in a fresh process; failed/incomplete results remain failures with
-null quantiles. See the [public harness instructions](../../cmd/mongo_gateway_bench/README.md) for commands and
+null quantiles. See the [public harness instructions](https://github.com/tree-db/treedb-bench/blob/main/cmd/mongo_gateway_bench/README.md) for commands and
 measurement boundaries. `StandaloneServer.Stats` exposes its owning TreeDB's
 COW and maintenance diagnostics with existing lifecycle admission.

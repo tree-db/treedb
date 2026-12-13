@@ -4,19 +4,19 @@ TreeDB is **pre-alpha**: on-disk formats and collection layouts evolve without
 in-place binary migration scaffolding. When you need to carry real collection
 data across a breaking `gomap` upgrade or upgrade existing collections from
 `DocumentFormatJSON` to `DocumentFormatTemplateV1`, use the **collection-aware
-JSONL migration API and `treemap` CLI** (`collections-export-jsonl` /
+JSONL migration API and `treedb` CLI** (`collections-export-jsonl` /
 `collections-import-jsonl`).
 
 > **Note:** For raw non-collection TreeDB key-value pairs, continue to use
-> `treemap scan-jsonl` and `treemap import-jsonl`. Raw KV dumps do **not**
+> `treedb scan-jsonl` and `treedb import-jsonl`. Raw KV dumps do **not**
 > preserve collection schemas, materialize `TemplateV1` documents, reconstruct
 > typed-storage columns, or rebuild secondary/text-v2/vector indexes.
 
 ## When to use this workflow
 
-1. **Cross-version `gomap` on-disk upgrades:** Compile `treemap` at the old
+1. **Cross-version `gomap` on-disk upgrades:** Compile `treedb` at the old
    `gomap` commit, export collections to a checksummed `.jsonl.zst` stream,
-   compile `treemap` at the new `gomap` commit, and import into a fresh DB
+   compile `treedb` at the new `gomap` commit, and import into a fresh DB
    directory.
 2. **Same-version document-format upgrades:** Export `DocumentFormatJSON`
    collections and re-import them into a fresh DB with
@@ -79,7 +79,7 @@ in `zstd` or `gzip`, auto-detected on import from stream magic bytes):
 
 ---
 
-## `treemap` CLI workflows
+## `treedb` CLI workflows
 
 ### 1. Cross-version `gomap` upgrade (old binary -> new binary)
 
@@ -88,17 +88,17 @@ in `zstd` or `gzip`, auto-detected on import from stream magic bytes):
 #    Take a filesystem backup first!
 cp -a /var/lib/app/treedb /var/lib/app/treedb.bak
 
-# 2. Build treemap at the OLD gomap revision and export (read-only by default):
-(cd /path/to/old-gomap && go build -o /tmp/treemap-old ./TreeDB/cmd/treemap)
-/tmp/treemap-old collections-export-jsonl /var/lib/app/treedb \
+# 2. Build treedb at the OLD gomap revision and export (read-only by default):
+(cd /path/to/old-gomap && go build -o /tmp/treedb-old ./cmd/treedb)
+/tmp/treedb-old collections-export-jsonl /var/lib/app/treedb \
   --compression zstd \
   --out /tmp/migration.jsonl.zst
 # Note the stderr receipt:
 #   exported collections=4 documents=125000 bytes=... sha256=<HEX> duration=...
 
-# 3. Build treemap at the NEW gomap revision and import into a FRESH directory:
-(cd /path/to/new-gomap && go build -o /tmp/treemap-new ./TreeDB/cmd/treemap)
-/tmp/treemap-new collections-import-jsonl /var/lib/app/treedb.new \
+# 3. Build treedb at the NEW gomap revision and import into a FRESH directory:
+(cd /path/to/new-gomap && go build -o /tmp/treedb-new ./cmd/treedb)
+/tmp/treedb-new collections-import-jsonl /var/lib/app/treedb.new \
   --in /tmp/migration.jsonl.zst \
   --batch-size 2048
 # Pass --command-wal if any exported collection uses typed storage!
@@ -114,12 +114,12 @@ mv /var/lib/app/treedb.new /var/lib/app/treedb
 ### 2. Same-version `DocumentFormatJSON` -> `DocumentFormatTemplateV1` upgrade
 
 ```sh
-# Build current treemap:
-go build -o ./bin/treemap ./TreeDB/cmd/treemap
+# Build current treedb:
+go build -o ./bin/treedb ./cmd/treedb
 
 # Export existing DB and pipe directly into a fresh upgraded DB:
-./bin/treemap collections-export-jsonl /data/old-db --compression zstd --out - \
-  | ./bin/treemap collections-import-jsonl /data/new-db \
+./bin/treedb collections-export-jsonl /data/old-db --compression zstd --out - \
+  | ./bin/treedb collections-import-jsonl /data/new-db \
       --in - \
       --target-format template-v1 \
       --batch-size 2048
@@ -135,7 +135,7 @@ go build -o ./bin/treemap ./TreeDB/cmd/treemap
 
 ### CLI flag reference
 
-**`treemap collections-export-jsonl <db-dir> [flags]`**
+**`treedb collections-export-jsonl <db-dir> [flags]`**
 
 | Flag | Default | Description |
 |---|---|---|
@@ -155,7 +155,7 @@ stderr. Failures before publication preserve existing dumps and leave new
 destination paths absent. Publication uses a rename without a file or directory
 sync. Use `--out -` to stream to stdout for pipes or other sinks.
 
-**`treemap collections-import-jsonl <db-dir> [flags]`**
+**`treedb collections-import-jsonl <db-dir> [flags]`**
 
 | Flag | Default | Description |
 |---|---|---|
@@ -182,8 +182,8 @@ import (
 	"fmt"
 	"os"
 
-	treedb "github.com/snissn/gomap/TreeDB"
-	"github.com/snissn/gomap/TreeDB/collections"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 func migrateDB(srcDir, dstDir, dumpPath string) error {

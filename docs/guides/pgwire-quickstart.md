@@ -70,9 +70,9 @@ package main
 import (
 	"log"
 
-	treedb "github.com/snissn/gomap/TreeDB"
-	"github.com/snissn/gomap/TreeDB/collections"
-	"github.com/snissn/gomap/TreeDB/pgwire"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	"treedb.dev/pgwire"
 )
 
 func main() {

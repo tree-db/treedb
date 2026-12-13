@@ -4,8 +4,8 @@
 
 ```go
 import (
-    "github.com/snissn/gomap/TreeDB/collections/chunking"
-    "github.com/snissn/gomap/TreeDB/collections/embedding"
+    "treedb.dev/collections/chunking"
+    "treedb.dev/collections/embedding"
 )
 
 cfg := collections.IngestSourcesConfig{

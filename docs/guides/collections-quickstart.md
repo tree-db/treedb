@@ -62,7 +62,7 @@ consume those same typed inputs.
 Current behavior: for durable-at-acknowledgement writes, open the DB with the explicit
 `command_wal_durable` production profile. Merely enabling the command-WAL format
 feature on a low-level unprofiled backend is not an equivalent durability
-boundary. See [write-path and durability](../spec/write-path-and-durability.md).
+boundary. See [write-path and durability](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/write-path-and-durability.md).
 
 Illustrative snippet for an already-created collection with declared column
 names `embedding`, `content`, `user`, and `path` (the latter two have paths
@@ -218,8 +218,8 @@ import (
 	"log"
 	"os"
 
-	collections "github.com/snissn/gomap/TreeDB/collections"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
+	collections "treedb.dev/collections"
+	backenddb "treedb.dev/db"
 )
 
 func main() {
@@ -445,8 +445,8 @@ go test -run '^$' \
 For the selected local indexed row workload, supported string carriers plus
 residual JSON, complete owned output, SQLite acknowledgement matching, and
 prepared-versus-public timing boundaries, see the
-[R1 indexed row contract](../spec/r1-indexed-row-contract.md). Ordinary points and
+[R1 indexed row contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-indexed-row-contract.md). Ordinary points and
 bounded document ranges reconstruct complete rows on one captured publication;
-see [R1 complete-row reads](../spec/r1-row-reads.md) for output ownership and
+see [R1 complete-row reads](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-row-reads.md) for output ownership and
 prepared-view lifetime. Nullable/numeric typed batch carriers remain outside
 this selected string-carrier contract.

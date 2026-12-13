@@ -22,9 +22,9 @@ import (
 	"fmt"
 	"log"
 
-	treedb "github.com/snissn/gomap/TreeDB"
-	"github.com/snissn/gomap/TreeDB/collections"
-	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	tdbsql "treedb.dev/sql"
 )
 
 func main() {
@@ -67,14 +67,14 @@ func main() {
 
 ### Option 2: Standard `database/sql.Open` with a DSN
 
-Import `github.com/snissn/gomap/TreeDB/sql` for its side effect (`sql.Register("treedb", ...)`).
+Import `treedb.dev/sql` for its side effect (`sql.Register("treedb", ...)`).
 DSN-opened handles own their underlying `TreeDB` backend and `CollectionManager`,
 closing both cleanly when `db.Close()` is called:
 
 ```go
 import (
 	"database/sql"
-	_ "github.com/snissn/gomap/TreeDB/sql"
+	_ "treedb.dev/sql"
 )
 
 db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")

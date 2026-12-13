@@ -26,7 +26,7 @@ import (
 )
 
 const usageText = `Usage:
-  treemap <command> <db-dir> [command options]
+  treedb <command> <db-dir> [command options]
 
 Commands:
   info            Print stats and fragmentation report
@@ -56,7 +56,7 @@ Commands:
   collections-export-jsonl  Export TreeDB collections (schemas + docs + SHA-256 trailer) to NDJSON
   collections-import-jsonl  Import TreeDB collections from a checksummed NDJSON stream
 
-Run "treemap <command> -h" for command-specific options.
+Run "treedb <command> -h" for command-specific options.
 
 Most read commands open the DB read-only by default; pass -rw to allow writes/recovery.
 `
@@ -732,7 +732,7 @@ func compactStorageUsageBytes(usages []treedb.CompactStorageUsage, name string) 
 }
 
 func warnAdvancedMaintenance(command, scope string) {
-	fmt.Fprintf(os.Stderr, "warning: %s is an advanced %s operation and does not fully compact TreeDB storage; for final disk footprint use `treemap compact <db-dir> -rw`.\n", command, scope)
+	fmt.Fprintf(os.Stderr, "warning: %s is an advanced %s operation and does not fully compact TreeDB storage; for final disk footprint use `treedb compact <db-dir> -rw`.\n", command, scope)
 }
 
 func runVacuum(dir string, args []string) {

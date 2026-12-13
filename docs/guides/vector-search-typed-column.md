@@ -17,7 +17,7 @@ exact route. Primary int8 indexes are unavailable; supported derived quantized
 planes, including `scalar_u8`, retain their separate contracts.
 
 The opt-in
-[`cosine_normalized_f32_v1`](../spec/cosine-normalized-f32-v1.md)
+[`cosine_normalized_f32_v1`](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/cosine-normalized-f32-v1.md)
 representation stores one canonical normalized FP32 plane and uses scalar-u8
 candidates with packed FP32 rerank. It is enabled for Go collection and
 document-service typed input and exposed through negotiated native command64/v4,
@@ -48,7 +48,7 @@ The selected consumer reuses an immutable graph
 and cold scalar plan, binds bounded current typed changes, and materializes only
 results from that current pin. Its explicitly labeled exact path covers complete
 eligible sets up to 4,096; larger supported sets use bounded ANN, with exhaustion
-reported as an error. See the [admission and ownership contract](../spec/typed-column-graph-search-admission.md).
+reported as an error. See the [admission and ownership contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-column-graph-search-admission.md).
 
 ## Explicit mutable serving lifecycle
 
@@ -68,9 +68,9 @@ must be available before graph work; this path does not fetch remote shards.
 Distributed V2 activation/search and schema7 destructive generation retirement
 remain refused. Normal failed builds clean their private output; crash orphans
 use explicit existing maintenance GC after reopen. See the
-[source and paged projection format](../spec/storage-format.md#draft-bounded-source-snapshot-v2-primitives),
-[catalog admission contract](../spec/vector-partition-raft-v1.md), and
-[verification matrix](../spec/verification.md) for current correctness and
+[source and paged projection format](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/storage-format.md#draft-bounded-source-snapshot-v2-primitives),
+[catalog admission contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/vector-partition-raft-v1.md), and
+[verification matrix](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/verification.md) for current correctness and
 performance boundaries.
 
 ### Mutable collection graph lifecycle
@@ -214,7 +214,7 @@ allowance must be strictly greater than `C`. Complete eligible filters of at
 most 4,096 rows intentionally exact-score typed vectors instead; 4,097+
 exercises ANN. Final scores use the stable FP32 cosine distance with FP64 inverse
 norms, not quantized estimates or the packed raw-dot scorer. See
-the [quantized score-plane contract](../spec/quantized-vector-index.md#selected-typed-read-view-legacy-scalar-u8-rerank-4685)
+the [quantized score-plane contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/quantized-vector-index.md#selected-typed-read-view-legacy-scalar-u8-rerank-4685)
 for the exact budget/empty-base rules and Q2's internal proof boundary.
 
 Dense requests preserve their supplied context through the captured owner,
@@ -298,7 +298,7 @@ Renewal may reject a stale recovery-root plan when concurrent database
 publication changes its authority. An explicit subsequent full renewal obtains
 a fresh plan; keep this bounded by the caller's maintenance deadline and count
 the rejection. Never retry an ambiguous write on that basis. See the
-[maintenance error contract](../spec/typed-asset-maintenance-1788.md#explicit-typed-column_graph-serving-admission).
+[maintenance error contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-asset-maintenance-1788.md#explicit-typed-column_graph-serving-admission).
 
 This is an experimental API checkpoint, not completed minima qualification.
 Public request allocations still grow with corpus size. Ensure-enabled
@@ -309,7 +309,7 @@ held-owner readability. These are process-death tests, not power-loss or full
 fold-cutover qualification. Deterministic post-publication read/write and blocked-
 seal replay tests cover the cutover boundary; scaled foreground latency and
 end-to-end qualification still require measured gates. See the
-[operational contract](../spec/typed-asset-maintenance-1788.md#explicit-typed-column_graph-serving-admission)
+[operational contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-asset-maintenance-1788.md#explicit-typed-column_graph-serving-admission)
 and `BenchmarkTypedGraphPublicServing` for the current measured boundary.
 
 | Data | Recommended owner | Why |
@@ -408,9 +408,9 @@ vector/norm reads in stats. `quantized_rerank` reports
 `search_route_quantized_rerank=1`, keeps quantized traversal over the normalized
 `ef_search` pool, trims to `QuantizedRerankCandidates`, exact-reranks that
 shortlist, and returns exact cosine scores. See
-[`quantized-vector-index.md`](../spec/quantized-vector-index.md),
-[`rabitq-closeout-2454.md`](../spec/rabitq-closeout-2454.md), and
-[`vector-search-closeout-2483.md`](../spec/vector-search-closeout-2483.md) for
+[`quantized-vector-index.md`](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/quantized-vector-index.md),
+[`rabitq-closeout-2454.md`](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/rabitq-closeout-2454.md), and
+[`vector-search-closeout-2483.md`](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/vector-search-closeout-2483.md) for
 benchmark commands, RaBitQ/BRQ storage/recall evidence, and current no-speedup /
 crossover-pending caveats.
 
@@ -468,7 +468,7 @@ graph asset bytes, total DB directory bytes, and write amplification
 (`db_dir_B_total / input_doc_B_total`). Value-log pointers referenced by primary
 rows are persistent storage managed by reachability, GC, and rewrite/compaction;
 they are not ephemeral WAL records or transient large-value records. See the
-[value-log lifecycle spec](../spec/value-log-lifecycle.md) for storage-lifetime
+[value-log lifecycle spec](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/value-log-lifecycle.md) for storage-lifetime
 rules.
 
 Recommended retained-payload policy matrix command:
@@ -782,13 +782,13 @@ counters.
 
 | Limitation | Status/link |
 | --- | --- |
-| Native vector graph reads from typed-column dense sections are landed for the current `column_graph` path, but broader vector product tuning remains pre-alpha. | [#1782](https://github.com/snissn/gomap/issues/1782), [column graph native vector search spec](../spec/column-graph-native-vector-search.md). |
+| Native vector graph reads from typed-column dense sections are landed for the current `column_graph` path, but broader vector product tuning remains pre-alpha. | [#1782](https://github.com/snissn/gomap/issues/1782), [column graph native vector search spec](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/column-graph-native-vector-search.md). |
 | Certified all-layer `column_graph` adjacency direct sources are legacy compatibility only; #1989 quarantines them after #1987/#1988 moved adjacency publication/search to generic `uint32_list` vector-index state. Row-asset adjacency remains a legacy/corruption fallback, and dense fixed-degree compatibility remains a separate fallback path. | [#1989](https://github.com/snissn/gomap/issues/1989), [#1987](https://github.com/snissn/gomap/issues/1987), [#1988](https://github.com/snissn/gomap/issues/1988) |
 | SIMD/vectorized dense-section kernels are follow-up optimization work. | [#1790](https://github.com/snissn/gomap/issues/1790) |
-| Row+column COW maintenance uses shared reachability and active mappedresource pin protection for typed assets; vector graph bytes remain derived, not authoritative. | [#1788](https://github.com/snissn/gomap/issues/1788), parent [#1736](https://github.com/snissn/gomap/issues/1736), [maintenance spec](../spec/typed-asset-maintenance-1788.md) |
+| Row+column COW maintenance uses shared reachability and active mappedresource pin protection for typed assets; vector graph bytes remain derived, not authoritative. | [#1788](https://github.com/snissn/gomap/issues/1788), parent [#1736](https://github.com/snissn/gomap/issues/1736), [maintenance spec](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-asset-maintenance-1788.md) |
 | Nullable/missing vector and adjacency typed-column support remains staged/fail-closed. | See typed-column adapter/spec caveats and follow-up roadmap. |
-| Graph-search prepared-view admission is tiered by generic typed-column optimized-consumer capability. | See [typed-column optimized-consumer capabilities](../spec/typed-column-optimized-consumer-capabilities.md), [prepared graph-search runtime views](../spec/typed-column-graph-search-prepared-views.md), and the [#2044 admission table](../spec/typed-column-graph-search-admission.md); #2046 owns reusable direct-view certifiers. |
-| `scalar_u8`, pure-Go `rabitq_1bit`, and prototype `brq_1bit` score planes are behavior/storage/recall evidence, not a speedup claim or universal replacement. | See the [#1926/#2454/#2481 quantized score-plane spec](../spec/quantized-vector-index.md), [RaBitQ closeout](../spec/rabitq-closeout-2454.md), and [#2483 vector closeout](../spec/vector-search-closeout-2483.md). PQ/OPQ/residual codecs, accelerated RaBitQ backends, batch/control-flow, and windowing optimizations are future work. |
+| Graph-search prepared-view admission is tiered by generic typed-column optimized-consumer capability. | See [typed-column optimized-consumer capabilities](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-column-optimized-consumer-capabilities.md), [prepared graph-search runtime views](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-column-graph-search-prepared-views.md), and the [#2044 admission table](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-column-graph-search-admission.md); #2046 owns reusable direct-view certifiers. |
+| `scalar_u8`, pure-Go `rabitq_1bit`, and prototype `brq_1bit` score planes are behavior/storage/recall evidence, not a speedup claim or universal replacement. | See the [#1926/#2454/#2481 quantized score-plane spec](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/quantized-vector-index.md), [RaBitQ closeout](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/rabitq-closeout-2454.md), and [#2483 vector closeout](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/vector-search-closeout-2483.md). PQ/OPQ/residual codecs, accelerated RaBitQ backends, batch/control-flow, and windowing optimizations are future work. |
 
 ## Best practices
 
@@ -806,9 +806,9 @@ counters.
 - Treat healthy current-format graph-search state as requiring the `mmap_direct`
   optimized-consumer tier from the typed-column capability matrix, the
   role-specific prepared runtime views in
-  [`typed-column-graph-search-prepared-views.md`](../spec/typed-column-graph-search-prepared-views.md),
+  [`typed-column-graph-search-prepared-views.md`](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-column-graph-search-prepared-views.md),
   and the readiness status in
-  [`typed-column-graph-search-admission.md`](../spec/typed-column-graph-search-admission.md)
+  [`typed-column-graph-search-admission.md`](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-column-graph-search-admission.md)
   unless #2044 explicitly admits a weaker tier with benchmark, allocation, and
   memory evidence.
 - Prefer reusable searchers for serving throughput; use one-shot APIs when you

@@ -2,13 +2,13 @@
 
 Use this route for a local collection with explicit application IDs, required
 string fields, complete-row reads, and scalar indexes. This guide accompanies
-the selected [R1 contract](../spec/r1-indexed-row-contract.md),
-[read contract](../spec/r1-row-reads.md),
-[mutation contract](../spec/r1-indexed-mutations.md), and
-[lifecycle contract](../spec/r1-row-lifecycle.md). The read and mutation integration
+the selected [R1 contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-indexed-row-contract.md),
+[read contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-row-reads.md),
+[mutation contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-indexed-mutations.md), and
+[lifecycle contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-row-lifecycle.md). The read and mutation integration
 landed in [PR #5065](https://github.com/snissn/gomap/pull/5065), and the maintenance
 prerequisite landed in [PR #5071](https://github.com/snissn/gomap/pull/5071).
-The [integrated evidence](../evidence/r1-row-store-5061/README.md) records accepted
+The [integrated evidence](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/evidence/r1-row-store-5061/README.md) records accepted
 complete-row read, indexed mutation, and finite lifecycle qualification on those
 landed sources. TreeDB is pre-alpha; APIs and disk formats may change without
 migration guarantees.
@@ -32,7 +32,7 @@ A missing directory is created; an existing nonempty directory is rejected.
 The example verifies complete rows and current and removed secondary postings
 through insert, indexed update, mixed upsert, delete, captured reads, an ordinary
 bounded range, checkpoint, and reopen. It stops on errors. See the
-[source and example notes](../../../examples/typed_rows/README.md).
+[source and example notes](../../examples/typed_rows/README.md).
 
 ## Choose the layout and durable profile
 
@@ -42,7 +42,7 @@ JSON documents with retained non-column JSON. Its four declared strings,
 `email`, `city`, `name`, and `bio`, have the authoritative owner
 `TypedStorageOwnerRowAsset` (`typed_row_asset`). Every row supplies every string;
 none can be null or missing. The email index is unique and the city index is
-nonunique. The [example's collection configuration](../../../examples/typed_rows/main.go)
+nonunique. The [example's collection configuration](../../examples/typed_rows/main.go)
 is the complete runnable setup.
 
 Pass external IDs, residual JSON bytes, and one `TypedColumnBatch` per declared
@@ -128,18 +128,18 @@ is recoverable. Stop using the affected handle, reopen, and reconcile every ID
 and affected index against the intended whole command before deciding on another
 mutation. Do not automatically retry or infer rollback. Duplicate/unique errors
 after an uncertain ACK do not prove exactly-once delivery. See the
-[write domain](../spec/collections-write-domain.md) and
-[recovery contract](../spec/recovery.md).
+[write domain](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/collections-write-domain.md) and
+[recovery contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/recovery.md).
 
 Release read views promptly, checkpoint as appropriate, and use the existing
 value-log GC/rewrite and typed asset GC/rewrite APIs under their
-[maintenance contract](../spec/typed-asset-maintenance-1788.md). The value log is
+[maintenance contract](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/typed-asset-maintenance-1788.md). The value log is
 persistent storage; never remove segments by age. Old readers and selectable
 recovery roots can keep source segments reachable after replacement or rewrite.
 Reader release, completed rewrite, and actual reclamation are separate events.
 Inspect completed work, retained/protected bytes, and remaining debt; a successful
 no-op does not establish reclaimed space. The
-[lifecycle spec](../spec/r1-row-lifecycle.md) describes the tested release,
+[lifecycle spec](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-row-lifecycle.md) describes the tested release,
 recovery-retention, and lawful reclamation boundaries.
 
 For the selected scalar layout, manual `Collection.ColumnStoreCompact` folds
@@ -161,8 +161,8 @@ and a final audit; `CompactStoragePlan` reports debt without performing that
 work. Use the documented ownership/readiness checks and respect refusal or
 retention rather than forcing reclamation. This orchestration is not a substitute
 for logical typed history folding or proof that this row workload is bounded.
-See the [value/leaf-log lifecycle](../spec/value-log-lifecycle.md) and the
-[R1 maintenance scope](../spec/r1-row-lifecycle.md).
+See the [value/leaf-log lifecycle](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/value-log-lifecycle.md) and the
+[R1 maintenance scope](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-row-lifecycle.md).
 
 Immutable leaf-manifest revision GC keeps at most 16 selected deletion handles,
 one scan child or quarantine placeholder, and one temporary link-validation
@@ -175,7 +175,7 @@ cost and remaining physical bytes before claiming sustained capacity.
 
 ## Interpret measurements
 
-The [R1 source-bound benchmark methodology](../spec/r1-indexed-row-contract.md)
+The [R1 source-bound benchmark methodology](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/r1-indexed-row-contract.md)
 defines equivalent fixtures, verified TreeDB/SQLite ACK settings, complete owned
 output, setup/flush and materialization costs, repetitions/noise, and exact
 runtime/harness identities. The lifecycle spec defines a separate sustained
@@ -189,7 +189,7 @@ at creation and reopen. Its same-live-backend vacuum and exhaustive
 final fallback refresh precedes typed and leaf GC. These costs exclude
 cached-wrapper checkpoint/reconciliation overhead. Full-root file censuses
 include side stores and immutable manifest metadata. The
-[integrated evidence](../evidence/r1-row-store-5061/README.md) accepts the finite
+[integrated evidence](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/evidence/r1-row-store-5061/README.md) accepts the finite
 five-process/five-epoch lifecycle and its measured component growth and
 maintenance costs. It does not qualify equivalence with the cached-leaf-log route
 or a duration-unbounded storage bound.

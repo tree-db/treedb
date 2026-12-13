@@ -30,7 +30,7 @@ TreeDB's value log is the only value storage path for values.
 - Fresh `no_wal_fast` stores select a top-level exact-key immutable delta
   directory over a materialized DATA B-tree base, with fixed complete A/B
   capsules in `index.db.primary`. Other fresh profiles retain DATA dual-meta
-  selection. See [selected capsule format](storage-format.md#30-selected-primary-capsules-v6-construction).
+  selection. See [selected capsule format](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/storage-format.md#30-selected-primary-capsules-v6-construction).
 - Capsule readers own immutable copied directory bytes and actual component
   references. Recovery, physical export and Snapshot restore use the same
   complete capsule authority. Vacuum commits an identity-bound private
@@ -84,9 +84,9 @@ with this same raw cut and exact disk Snapshot; it does not import collection
 implementations or discover participants through another registry. Unmigrated
 collection producers retain their exclusion barriers until their complete native
 route is installed. See
-[COW cached publication](cow-cache-publication.md) for public capabilities,
+[COW cached publication](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/cow-cache-publication.md) for public capabilities,
 limits, checkpoint handoff and refusal, and
-[immutable memtable ownership](cow-memtable-ownership.md) for the precise
+[immutable memtable ownership](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/cow-memtable-ownership.md) for the precise
 pre-frame preparation, lease and retirement contract; mutable `BTree.Freeze`
 does not provide this capability.
 
@@ -143,7 +143,7 @@ Durability mode controls WAL/journal behavior, not whether value log exists.
 - `DurabilityWALOnRelaxed`: WAL on; legacy sync APIs are relaxed, while command-WAL explicit sync APIs opt up to a durable V2 prefix.
 - `DurabilityWALOffRelaxed`: WAL off, value log still used for pointers.
 
-See `TreeDB/docs/spec/write-path-and-durability.md`.
+See `[write-path-and-durability.md](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/write-path-and-durability.md)`.
 
 ## 7. Architectural Constraints for Reimplementations
 

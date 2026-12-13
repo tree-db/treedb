@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  purity-and-wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+      - name: Vet, Purity, Publication Guards & Wasm
+        run: |
+          umask 0022
+          go vet ./...
+          go test -run '^TestModulePurity' -v .
+          go test ./objstore -v -run '^TestReadonlyPackageDoesNotImportObjstore$'
+          go test ./internal/authorityinventory ./internal/raftentry ./internal/typedcolumn
+          go test ./db -v -run '^(TestPublicationSourceGuard|TestCollectionPublicationPathsConvergeOnCoherentSnapshotPublication$)'
+          go test ./node -bench=BenchmarkLeafPageDensity -run='^$' -benchtime=1x
+          GOOS=js GOARCH=wasm go build ./readonly
+          GOOS=wasip1 GOARCH=wasm go build -o /dev/null ./examples/treedb_wasi
+
+  pure-go-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+      - name: Test Core, CLI, Query, SQL, Objstore & PGWire
+        run: |
+          umask 0022
+          go test -short -timeout 25m ./batch ./cmd/... ./examples/... ./freelist ./lifecycle ./node ./objstore ./page ./pager ./pgwire ./query ./readonly ./schemaadvisor ./sql ./template ./tree ./vectorpartition ./zipper
+
+  race-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+      - name: Race Detector Smoke
+        run: |
+          umask 0022
+          go test -race -short -timeout 20m ./batch ./freelist ./node ./objstore ./page ./pager ./readonly ./schemaadvisor ./template ./tree ./vectorpartition ./zipper ./internal/authorityinventory ./internal/raftentry ./internal/typedcolumn

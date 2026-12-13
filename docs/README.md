@@ -1,0 +1,17 @@
+# TreeDB Documentation
+
+This directory holds lean, user-facing documentation for `tree-db/treedb` (`module treedb.dev`):
+
+- [`architecture.md`](architecture.md) — Engine architecture overview
+- [`guides/`](guides/) — Quickstarts and developer guides (collections, SQL, pgwire, hybrid search, vector search, JSONL migration, clustering)
+- [`operations/`](operations/) — Cluster deployment procedures
+- [`examples/`](examples/) — Reference configuration examples
+
+## Benchmarks & Performance Reports
+
+Cross-engine benchmark harnesses, comparative methodologies, and performance reports live in dedicated repositories so `tree-db/treedb` stays ultra-lean to clone:
+
+- **Benchmarks & Performance Docs:** [`tree-db/treedb-bench/docs`](https://github.com/tree-db/treedb-bench/tree/main/docs)
+- **Live Scorecards & Reports:** [treedb.dev/benchmarks](https://treedb.dev/benchmarks)
+
+`TestModulePurity_GoModAndTrackedSize` enforces this boundary in CI (banning `docs/benchmarks/`, `docs/performance/`, `docs/spec/`, `docs/evidence/`, `artifacts/`, bulky archives, and capping total `docs/` size at `< 384 KiB`).

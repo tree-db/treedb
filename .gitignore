@@ -1,0 +1,6 @@
+bin/
+*.test
+*.out
+*.pprof
+go.work
+go.work.sum

@@ -1,0 +1,79 @@
+# TreeDB
+
+[![Go Reference](https://pkg.go.dev/badge/treedb.dev.svg)](https://pkg.go.dev/treedb.dev)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+> **Pre-Alpha Developer Preview (`v0.1.x`):** TreeDB is under active development. On-disk storage formats and public APIs may change between pre-alpha releases without binary backward-compatibility guarantees. For logical collection migrations between versions, use `treedb collections-export-jsonl` and `treedb collections-import-jsonl`.
+
+**TreeDB** (`module treedb.dev`) is a 100% pure-Go (`CGO_ENABLED=0`), MIT-licensed embedded and server database engine unifying key-value storage, document collections, SQL, BM25 full-text search, HNSW/SQ4 vector search, columnar analytics, and HTTP 206 `Range` / S3 object-storage snapshots in one binary.
+
+- **Website & Benchmarks:** [treedb.dev](https://treedb.dev) · [treedb.dev/benchmarks](https://treedb.dev/benchmarks)
+- **Cross-Engine Benchmarks:** [`tree-db/treedb-bench`](https://github.com/tree-db/treedb-bench)
+- **Integrations (PG17 FDW, go-ethereum, Python):** [`tree-db/treedb-integrations`](https://github.com/tree-db/treedb-integrations)
+- **AI Agent MCP Server:** [`tree-db/treedb-repo-mcp`](https://github.com/tree-db/treedb-repo-mcp) ([treedb.ai](https://treedb.ai))
+
+## Install
+
+```sh
+go get treedb.dev@v0.1.0
+```
+
+Install the standalone CLI (`info`, `stats`, `verify`, `checkpoint`, `compact`, `vacuum`, `collections-export-jsonl`, `collections-import-jsonl`):
+
+```sh
+go install treedb.dev/cmd/treedb@v0.1.0
+```
+
+## Quickstart (Embedded KV)
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	treedb "treedb.dev"
+)
+
+func main() {
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, "./data"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.Set([]byte("hello"), []byte("treedb")); err != nil {
+		log.Fatal(err)
+	}
+	val, err := db.Get([]byte("hello"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(string(val))
+}
+```
+
+## Package Architecture
+
+| Package | Purpose |
+| --- | --- |
+| `treedb.dev` | Top-level `Open`, durability profiles (`ProfileDurable`, `ProfileFast`, `ProfileWALOnFast`), KV & batch APIs |
+| `treedb.dev/collections` | Document collections (JSON/BSON), secondary indexes, BM25 full-text, HNSW/SQ4 vectors, columnar parts, Parquet ingest |
+| `treedb.dev/sql` & `treedb.dev/query` | Pure-Go SQL parser/planner and columnar query IR |
+| `treedb.dev/objstore` | S3 / S3 Express / HTTP 206 `Range` immutable snapshot publisher & reader |
+| `treedb.dev/readonly` | Lightweight read-only engine for browser & WASI WebAssembly (`GOOS=js`, `GOOS=wasip1`) |
+| `treedb.dev/pgwire`, `treedb.dev/nativewire`, `treedb.dev/mongo_gateway` | PostgreSQL wire protocol, native binary RPC, and MongoDB wire protocol servers |
+| `treedb.dev/cmd/treedb*` | CLI (`cmd/treedb`) and server binaries (`treedb-native-server`, `treedb-pgwire`, `treedb-document-service`, `treedb-cluster-server`, `treedb-schema-advisor`) |
+
+## Build & Test
+
+```sh
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test ./...
+GOOS=js GOARCH=wasm go build ./readonly
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Historical development lineage from `snissn/gomap` is documented in [HISTORY.md](HISTORY.md).

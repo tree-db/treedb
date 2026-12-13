@@ -1,0 +1,55 @@
+package treedb
+
+import (
+	"context"
+	"testing"
+
+	"treedb.dev/internal/dictdb"
+	"treedb.dev/internal/templatedb"
+)
+
+func TestOpenBackend_ReadOnlyResolvesInMainDBDictAndTemplateWithoutWrites(t *testing.T) {
+	root := t.TempDir()
+	opened, err := Open(Options{Dir: root})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	dictStore := dictdb.New(opened.backend)
+	dictID, err := dictStore.PutDictBytes(context.Background(), []byte("maintenance dictionary"))
+	if err != nil {
+		_ = opened.Close()
+		t.Fatal(err)
+	}
+	templateStore := templatedb.NewBackend(opened.backend, templatedb.Config{})
+	templateID, err := templateStore.PutTemplateDef(context.Background(), []byte("maintenance template"), nil)
+	if err != nil {
+		_ = opened.Close()
+		t.Fatal(err)
+	}
+	if err := opened.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	ro, cleanup, err := OpenBackend(Options{Dir: root, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("OpenBackend(ReadOnly): %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	gotDict, err := ro.LookupSystemDictBytes(dictID)
+	if err != nil || string(gotDict) != "maintenance dictionary" {
+		t.Fatalf("read-only dictionary lookup: got=%q err=%v", gotDict, err)
+	}
+	gotTemplate, err := ro.LookupSystemTemplateDef(templateID)
+	if err != nil || string(gotTemplate) != "maintenance template" {
+		t.Fatalf("read-only template lookup: got=%q err=%v", gotTemplate, err)
+	}
+	roDictStore := dictdb.New(ro)
+	if _, err := roDictStore.PutDictBytes(context.Background(), []byte("blocked write")); err == nil {
+		t.Fatal("expected read-only PutDictBytes to fail")
+	}
+	roTemplateStore := templatedb.NewBackend(ro, templatedb.Config{})
+	if _, err := roTemplateStore.PutTemplateDef(context.Background(), []byte("blocked template"), nil); err == nil {
+		t.Fatal("expected read-only PutTemplateDef to fail")
+	}
+}

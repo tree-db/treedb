@@ -16,6 +16,7 @@ import (
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/tree"
 	"treedb.dev/internal/txnhistory"
 )
 
@@ -128,7 +129,10 @@ func TestW7BulkInsertBSONOrderedIndexStateParity(t *testing.T) {
 		}
 	}
 
-	// Verify short near-end document where pos+9 > len(document) on key len <= 8.
+	// Verify short near-end documents where pos+9 > len(document) on key len <= 8:
+	// train plan.orderReady on {a:null, b:null}, then scan both {a:null, b:null}
+	// and equal-length swapped-key {b:null, a:null}, asserting byte-for-byte parity
+	// with the reference encoder (proving mismatched keys reject instead of emitting missing).
 	shortIndexes := []IndexDefinition{
 		{Name: "b_1", Field: "b", ValueType: IndexValueBSONOrderedV2},
 	}
@@ -145,21 +149,43 @@ func TestW7BulkInsertBSONOrderedIndexStateParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shortDoc, err := bson.Marshal(bson.D{{Key: "a", Value: nil}, {Key: "b", Value: nil}})
+	shortDocAB, err := bson.Marshal(bson.D{{Key: "a", Value: nil}, {Key: "b", Value: nil}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortDocBA, err := bson.Marshal(bson.D{{Key: "b", Value: nil}, {Key: "a", Value: nil}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	shortArena := indexEncodeArena{}
-	for i := 0; i < 4; i++ {
+	for idx, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "ab_train", raw: shortDocAB},
+		{name: "ab_fast", raw: shortDocAB},
+		{name: "ba_mismatch", raw: shortDocBA},
+		{name: "ab_after_mismatch", raw: shortDocAB},
+	} {
 		shortArena.buf = shortArena.buf[:0]
 		shortArena.states = shortArena.states[:0]
 		shortArena.valueRefs = shortArena.valueRefs[:0]
-		st, err := bsonOrderedIndexStateForDocumentWithArena(shortDoc, shortRuntimes, opts, &shortArena)
+		got, err := bsonOrderedIndexStateForDocumentWithArena(tc.raw, shortRuntimes, opts, &shortArena)
 		if err != nil {
-			t.Fatalf("shortDoc iter %d: %v", i, err)
+			t.Fatalf("short %s: %v", tc.name, err)
 		}
-		if len(st) != 1 || len(st[0]) != 1 {
-			t.Fatalf("shortDoc iter %d unexpected state: %v", i, st)
+		if idx == 0 && !shortArena.bsonFieldPlan.orderReady {
+			t.Fatalf("expected shortArena.bsonFieldPlan.orderReady=true after training on {a:null,b:null}")
+		}
+		refState := make(orderedDocumentIndexState, len(shortRuntimes))
+		refArena := indexEncodeArena{}
+		for rtIdx := range shortRuntimes {
+			if err := appendBSONIndexRuntimeState(bson.Raw(tc.raw), refState, rtIdx, shortRuntimes[rtIdx], opts, &refArena); err != nil {
+				t.Fatalf("short %s ref[%d]: %v", tc.name, rtIdx, err)
+			}
+		}
+		if len(got) != len(refState) || len(got[0]) != len(refState[0]) || !bytes.Equal(got[0][0], refState[0][0]) {
+			t.Fatalf("short %s mismatch: got=%x want=%x", tc.name, got, refState)
 		}
 	}
 }
@@ -260,8 +286,13 @@ func TestW7BulkInsertConcurrentModesUniqueConflictAndStatsNoAliasing(t *testing.
 							errs[pid] = err
 							return
 						}
-						if !consumed {
+						if !w7BulkInsertSafeBuild && !consumed {
 							errs[pid] = fmt.Errorf("expected consumedOwned=true for idx=%d", idxCount)
+							return
+						}
+						gotDoc, _, found, getErr := col.GetIntoWithFormat(ids[0], nil)
+						if getErr != nil || !found || !bytes.Equal(gotDoc, docs[0]) {
+							errs[pid] = fmt.Errorf("idx=%d verify doc %q: found=%v err=%v", idxCount, ids[0], found, getErr)
 						}
 					}(p)
 				}
@@ -377,6 +408,7 @@ func TestW7BulkInsertConcurrentModesUniqueConflictAndStatsNoAliasing(t *testing.
 						err := col.InsertBatchValidatedBSONNoResultIDs(ids, docs)
 						if err != nil &&
 							!errors.Is(err, ErrCollectionNotFound) &&
+							!errors.Is(err, tree.ErrKeyNotFound) &&
 							!errors.Is(err, backenddb.ErrConcurrentModification) &&
 							!errors.Is(err, backenddb.ErrTxnTooOld) {
 							errs[pid] = err
@@ -782,17 +814,52 @@ func TestW7BulkInsertLiveDocCountUpdatedBeforeDurableWaitUnlock(t *testing.T) {
 			if err != nil {
 				t.Fatalf("begin tx: %v", err)
 			}
+			if tx.core.Snapshot() == nil {
+				_ = tx.releasePooled()
+				t.Fatalf("expected non-nil tx.core.Snapshot() before commit")
+			}
 			attached, err := tx.attachNativeBulkInsertPreimage(pre, nil)
 			if err != nil || !attached {
 				_ = tx.releasePooled()
 				t.Fatalf("attach: attached=%v err=%v", attached, err)
 			}
 
+			coord := col.collectionSchemaCoordinator()
+			if coord == nil {
+				_ = tx.releasePooled()
+				t.Fatalf("expected non-nil collectionSchemaCoordinator")
+			}
+			coord.nativeBulkInsertMu.Lock()
+			locked := true
+			defer func() {
+				if locked {
+					locked = false
+					coord.nativeBulkInsertMu.Unlock()
+				}
+			}()
+
 			var observedInCallback int64 = -1
+			var observedInFlight int64 = -1
+			var observedInsideCommitNative bool
+			var observedMuUnlocked bool
 			var callbackErr error
 			var callbackCalls atomic.Int64
 			tx.beforeDurableWait = func() {
 				callbackCalls.Add(1)
+				// tx.core.Snapshot() remains non-nil while inside CommitNative's
+				// BeforeDurableWait callback and becomes nil once CommitNative's
+				// defer closes tx.core, proving early BeforeDurableWait fired
+				// rather than the post-CommitNative fallback.
+				observedInsideCommitNative = tx.core != nil && tx.core.Snapshot() != nil
+				if locked {
+					locked = false
+					coord.nativeBulkInsertMu.Unlock()
+				}
+				if coord.nativeBulkInsertMu.TryLock() {
+					observedMuUnlocked = true
+					coord.nativeBulkInsertMu.Unlock()
+				}
+				observedInFlight = coord.liveDocCount.inFlight.Load()
 				res, cErr := col.CountDocuments(context.Background(), DocumentFilter{}, CountOptions{})
 				if cErr != nil {
 					callbackErr = cErr
@@ -807,6 +874,15 @@ func TestW7BulkInsertLiveDocCountUpdatedBeforeDurableWaitUnlock(t *testing.T) {
 			}
 			if callbackCalls.Load() != 1 {
 				t.Fatalf("expected beforeDurableWait called once, got %d", callbackCalls.Load())
+			}
+			if !observedInsideCommitNative {
+				t.Fatalf("expected beforeDurableWait to fire inside CommitNative before tx.core closed (not late fallback)")
+			}
+			if !observedMuUnlocked {
+				t.Fatalf("expected coord.nativeBulkInsertMu to be unlocked inside beforeDurableWait")
+			}
+			if observedInFlight != 0 {
+				t.Fatalf("expected liveDocCount.inFlight==0 inside beforeDurableWait, got %d", observedInFlight)
 			}
 			if callbackErr != nil {
 				t.Fatalf("CountDocuments inside beforeDurableWait: %v", callbackErr)

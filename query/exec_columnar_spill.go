@@ -14,17 +14,17 @@ import (
 )
 
 const (
-	radixDefaultPartitions      = 512
-	radixLargeMemPartitions     = 1024
-	radixLargeMemThreshold      = int64(4) << 30 // 4 GiB -> scale to 1024 partitions
-	radixMinPartitions          = 8
-	radixWorkerBufBytes         = 8 * 1024  // 8 KiB per-worker per-partition L1 staging buffer (<= 256 parts)
-	radixHighPartWorkerBufBytes = 4 * 1024  // 4 KiB per-worker per-partition staging buffer (>= 512 parts)
-	radixMinWorkerBufBytes      = 512       // floor for very tight memory budgets
-	radixMemSlabTinyBytes       = 4 * 1024  // 4 KiB initial worker/partition chunk slab
-	radixMemSlabSmallBytes      = 8 * 1024  // 8 KiB small partition chunk slab
-	radixMemSlabMedBytes        = 16 * 1024 // 16 KiB medium partition chunk slab
-	radixMemSlabBytes           = 64 * 1024 // 64 KiB steady-state coalesced partition chunk slab
+	radixDefaultPartitions            = 512
+	radixLargeMemPartitions           = 1024
+	radixLargeMemThreshold            = int64(4) << 30 // 4 GiB -> scale to 1024 partitions
+	radixMinPartitions                = 8
+	radixWorkerBufBytes               = 8 * 1024  // 8 KiB per-worker per-partition L1 staging buffer (<= 256 parts)
+	radixHighPartWorkerBufBytes       = 4 * 1024  // 4 KiB per-worker per-partition staging buffer (>= 512 parts)
+	radixMinWorkerBufBytes            = 512       // floor for very tight memory budgets
+	radixMemSlabTinyBytes             = 4 * 1024  // 4 KiB initial worker/partition chunk slab
+	radixMemSlabSmallBytes            = 8 * 1024  // 8 KiB small partition chunk slab
+	radixMemSlabMedBytes              = 16 * 1024 // 16 KiB medium partition chunk slab
+	radixMemSlabBytes                 = 64 * 1024 // 64 KiB steady-state coalesced partition chunk slab
 	radixSpillIOBufBytes              = 64 * 1024 // 64 KiB buffered spill file reader/writer
 	radixMaxRecursiveDepth            = 4
 	radixMaxZeroCopyWorkerBudgetBytes = 256 << 20 // 256 MiB ceiling across all workers
@@ -36,6 +36,7 @@ const (
 type radixSpillTestHooks struct {
 	forcePartitions  int // if > 0 and power-of-two, override partition count
 	forceSampleParts int // if > 0, override sampled-partition count M for unordered LIMIT
+	forceL2SubParts  int // if > 0 and power-of-two, force Phase-2 L2 sub-partition count; if < 0, disable L2 sub-split
 	forceDisable     bool
 	onSpillDir       func(dir string)
 	onComplete       func(stats radixExecTelemetry)
@@ -47,6 +48,7 @@ type radixExecTelemetry struct {
 	spilledParts    int64
 	spilledBytes    int64
 	recursiveSplits int64
+	l2SubSplits     int64
 	earlyStopped    bool
 	sampledFastPath bool
 	sampledFallback bool

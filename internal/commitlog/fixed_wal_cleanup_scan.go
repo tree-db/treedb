@@ -91,12 +91,6 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 		workers = 1
 	}
 
-	chunk := fixedWALCleanupScanChunkPool.Get().(*fixedWALCleanupScanChunk)
-	defer func() {
-		clear(chunk.results[:])
-		fixedWALCleanupScanChunkPool.Put(chunk)
-	}()
-
 	if isV4 {
 		if capacity-fixedWALHeaderSize < 2*fixedWALWitnessSize {
 			return 0, true, true, nil
@@ -108,6 +102,16 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 	} else if workers > 1 && len(mapped) >= 1<<20 {
 		prefaultMappedReadOnly(mapped, workers)
 	}
+
+	if workers == 1 {
+		return tryScanFixedWALMappedSingleWorker(mapped, isV4, capacity, relaxedFrontier, identity, maxSegmentSize, emit)
+	}
+
+	chunk := fixedWALCleanupScanChunkPool.Get().(*fixedWALCleanupScanChunk)
+	defer func() {
+		clear(chunk.results[:])
+		fixedWALCleanupScanChunkPool.Put(chunk)
+	}()
 
 	pos := int64(fixedWALHeaderSize)
 	logical := int64(0)
@@ -259,6 +263,112 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 		if hitEOF {
 			break
 		}
+	}
+
+	return logical, logical == 0, true, nil
+}
+
+// tryScanFixedWALMappedSingleWorker validates and emits an intact unencrypted
+// fixed-WAL file in one cache-hot streaming pass without acquiring the 512-item
+// chunk pool or clearing chunk results.
+func tryScanFixedWALMappedSingleWorker(
+	mapped []byte,
+	isV4 bool,
+	capacity int64,
+	relaxedFrontier int64,
+	identity [16]byte,
+	maxSegmentSize int64,
+	emit func(lsn uint64, logicalEnd int64) error,
+) (logicalSize int64, emptyFixed bool, handled bool, err error) {
+	pos := int64(fixedWALHeaderSize)
+	logical := int64(0)
+	var lastLSN uint64
+	var res fixedWALMappedExtentResult
+
+	for pos < capacity {
+		if isV4 && capacity-pos < 2*fixedWALWitnessSize {
+			break
+		}
+		count := min(int64(fixedWALWitnessSize), capacity-pos)
+		probe := mapped[pos : pos+count]
+		if probe[0] == 0 && allZeroBytes(probe) {
+			if !isV4 {
+				rem := mapped[pos+count : capacity]
+				if len(rem) > 0 && !allZeroBytes(rem) {
+					return 0, false, false, nil
+				}
+			}
+			break
+		}
+		if isV4 && (count < fixedWALWitnessSize || !bytes.Equal(probe[8:24], identity[:])) {
+			break
+		}
+		if relaxedFrontier > 0 && pos == relaxedFrontier {
+			return 0, false, false, nil
+		}
+		if !validFixedWALWitnessPrefix(probe, fixedWALExtentMagic, identity, pos) {
+			return 0, false, false, nil
+		}
+		start := int64(binary.LittleEndian.Uint64(probe[32:40]))
+		length := int64(binary.LittleEndian.Uint64(probe[40:48]))
+		end := int64(binary.LittleEndian.Uint64(probe[48:56]))
+		remaining := capacity - pos
+		if remaining < 2*fixedWALWitnessSize || length <= 0 || length > remaining-2*fixedWALWitnessSize || uint64(length) > uint64(^uint(0)>>1) {
+			return 0, false, false, nil
+		}
+		footerOffset := fixedWALAlign(pos + fixedWALWitnessSize + length)
+		if footerOffset > capacity-fixedWALWitnessSize {
+			return 0, false, false, nil
+		}
+		if start != logical || end != footerOffset+fixedWALWitnessSize || end > capacity || end < pos {
+			return 0, false, false, nil
+		}
+		if relaxedFrontier > 0 && pos < relaxedFrontier && end > relaxedFrontier {
+			return 0, false, false, nil
+		}
+		padding := mapped[pos+fixedWALWitnessSize+length : footerOffset]
+		if !validFixedWALWitnessBodyCRC(probe) || !allZeroBytes(padding) {
+			return 0, false, false, nil
+		}
+		footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
+		if !validFixedWALFooterForHeader(probe, footer) {
+			return 0, false, false, nil
+		}
+		payload := mapped[pos+fixedWALWitnessSize : pos+fixedWALWitnessSize+length]
+		validateFixedWALExtentIntoResult(payload, start, &res)
+		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
+		wantFirst := binary.LittleEndian.Uint64(probe[56:64])
+		wantLast := binary.LittleEndian.Uint64(probe[64:72])
+		if res.footerMismatch || res.err != nil || res.extentCRC != wantExtentCRC || res.first != wantFirst || res.last != wantLast {
+			return 0, false, false, nil
+		}
+		if lastLSN != 0 && res.first <= lastLSN {
+			return 0, false, false, nil
+		}
+		if res.hasSingle {
+			if maxSegmentSize > 0 && res.singleFrame.payloadLen > maxSegmentSize {
+				return 0, false, false, nil
+			}
+			if emit != nil {
+				if emitErr := emit(res.singleFrame.lsn, res.singleFrame.logicalEnd); emitErr != nil {
+					return logical + length, false, true, emitErr
+				}
+			}
+		} else {
+			for _, frame := range res.extraFrames {
+				if maxSegmentSize > 0 && frame.payloadLen > maxSegmentSize {
+					return 0, false, false, nil
+				}
+				if emit != nil {
+					if emitErr := emit(frame.lsn, frame.logicalEnd); emitErr != nil {
+						return logical + length, false, true, emitErr
+					}
+				}
+			}
+		}
+		lastLSN = res.last
+		logical += length
+		pos = end
 	}
 
 	return logical, logical == 0, true, nil

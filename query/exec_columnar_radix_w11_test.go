@@ -645,7 +645,7 @@ func TestRadixW11_SameColDictFilter_ReorderedPredsPreserveSourceLUTs(t *testing.
 	if !tel.usedRadix {
 		t.Fatalf("expected radix path")
 	}
-	if len(got) != 1 || got[0].Values[0].Str != "b" || got[0].Values[1].I64 != 100 {
+	if len(got) != 1 || string(got[0].Values[0].Bytes) != "b" || got[0].Values[1].I64 != 100 {
 		t.Fatalf("expected only (b, 100), got=%v want=%v", got, want)
 	}
 	assertRowsExactMatch(t, "same_col_dict_reordered", got, want, true)
@@ -658,12 +658,12 @@ func TestRadixW11_SameColDictFilter_ReorderedPredsPreserveSourceLUTs(t *testing.
 			Name:      "URL",
 			Kind:      collections.ProjectedColumnString,
 			Dict:      vals,
-			DictCodes: []int32{0, 1, 2, 3, 4},
+			DictCodes: []int64{0, 1, 2, 3, 4},
 		}},
 	}
 	fastFilter := []columnarFastPred{
-		{slotIdx: 0, kind: colPredDictGte, strVal: "b"},
-		{slotIdx: 0, kind: colPredDictLt, strVal: "c"},
+		{slotIdx: 0, kind: colPredDictGte, strVal: []byte("b")},
+		{slotIdx: 0, kind: colPredDictLt, strVal: []byte("c")},
 	}
 	var ws radixPhase1Worker
 	luts, order, allTrue, impossible := buildActiveDictPredLUTs(batch, fastFilter, &ws.lutScratch, NullSemanticsSQL)

@@ -936,3 +936,567 @@ func BenchmarkGroupByDictCountDistinct_HighCardL2(b *testing.B) {
 		}
 	}
 }
+
+func TestDictCodeCache_PoolReuseBudgetAndWraparound(t *testing.T) {
+	c := acquireDictCodeCache(512, 0)
+	if c == nil || len(c.entries) != 512 || c.gen == 0 {
+		t.Fatalf("unexpected initial dictCodeCache: %+v", c)
+	}
+	c.entries[7] = dictCodeCacheEntry{gen: c.gen, gid: 42, hash: 0xdeadbeef}
+	c.entries[9] = dictCodeCacheEntry{gen: c.gen, gid: dictCodeRejected}
+	releaseDictCodeCache(c)
+
+	// Tight budget must not adopt a pooled buffer larger than budget.
+	tight := acquireDictCodeCache(32, 1024)
+	if tight == nil || int64(cap(tight.entries))*16 > 1024 {
+		t.Fatalf("tight budget violated: tight=%+v", tight)
+	}
+	releaseDictCodeCache(tight)
+
+	// Impossible budget returns nil cleanly.
+	if impossible := acquireDictCodeCache(1024, 512); impossible != nil {
+		t.Fatalf("expected nil when needLen*16 > maxBytes, got cap=%d", cap(impossible.entries))
+	}
+
+	// Unbounded caller reuses pooled buffer with bumped generation.
+	reused := acquireDictCodeCache(256, 0)
+	if reused == nil || len(reused.entries) != 256 {
+		t.Fatalf("unexpected reused dictCodeCache: %+v", reused)
+	}
+	if reused.entries[7].gen == reused.gen || reused.entries[9].gen == reused.gen {
+		t.Fatalf("stale entry visible after nextPart gen bump: gen=%d e7=%+v e9=%+v", reused.gen, reused.entries[7], reused.entries[9])
+	}
+	// Verify uint32 wraparound clears full backing capacity, not just needLen.
+	reused.gen = math.MaxUint32
+	full := reused.entries[:cap(reused.entries)]
+	full[len(full)-1] = dictCodeCacheEntry{gen: 1, gid: 99, hash: 123}
+	reused.nextPart(128)
+	if reused.gen != 1 {
+		t.Fatalf("expected gen=1 after wraparound, got %d", reused.gen)
+	}
+	fullAfter := reused.entries[:cap(reused.entries)]
+	if fullAfter[len(fullAfter)-1].gen != 0 || fullAfter[len(fullAfter)-1].gid != 0 {
+		t.Fatalf("tail entry not cleared on wraparound: %+v", fullAfter[len(fullAfter)-1])
+	}
+	releaseDictCodeCache(reused)
+}
+
+func TestPairHashDictLUTAndMultiPredPreFilterParity(t *testing.T) {
+	ctx := context.Background()
+	for _, nullable := range []bool{false, true} {
+		name := "non_null"
+		if nullable {
+			name = "nullable"
+		}
+		t.Run(name, func(t *testing.T) {
+			opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+			if err != nil {
+				t.Fatalf("open backend: %v", err)
+			}
+			defer func() { _ = cleanupDB() }()
+			mgr := collections.NewCollectionManager(d)
+			defer func() { _ = mgr.Close() }()
+
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "q13q22_row",
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("create row: %v", err)
+			}
+			nullStr := "false"
+			if nullable {
+				nullStr = "true"
+			}
+			colSpecJSON := fmt.Sprintf(`{
+				"document_format": "json",
+				"primary_layout": "row",
+				"column_sidecars": {
+					"profile_support": "benchmark-relaxed",
+					"columns": [
+						{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": %s, "owner": "typed_column_part"},
+						{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": %s, "owner": "typed_column_part"},
+						{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": %s, "owner": "typed_column_part"},
+						{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": %s, "owner": "typed_column_part"}
+					]
+				}
+			}`, nullStr, nullStr, nullStr, nullStr)
+			var colOpts collections.CollectionOptions
+			if err := json.Unmarshal([]byte(colSpecJSON), &colOpts); err != nil {
+				t.Fatalf("unmarshal colOpts: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "q13q22_col",
+				Options: colOpts,
+			}); err != nil {
+				t.Fatalf("create col: %v", err)
+			}
+			rowCol, err := mgr.OpenCollection("q13q22_row")
+			if err != nil {
+				t.Fatalf("open row: %v", err)
+			}
+			colCol, err := mgr.OpenCollection("q13q22_col")
+			if err != nil {
+				t.Fatalf("open col: %v", err)
+			}
+
+			// 4 parts x 18,000 rows (>2 granules per part so ZeroCopyGranules
+			// exercises multi-granule sameDictPart codeCache & filter cache reuse).
+			const parts = 4
+			const partRows = 18000
+			for p := 0; p < parts; p++ {
+				ids := make([][]byte, 0, partRows)
+				docs := make([][]byte, 0, partRows)
+				for j := 0; j < partRows; j++ {
+					idx := p*partRows + j
+					ids = append(ids, []byte(fmt.Sprintf("qd_%08d", idx)))
+
+					var phraseJSON, titleJSON, urlJSON, userJSON string
+					if nullable && idx%41 == 0 {
+						phraseJSON = "null"
+					} else if idx%5 != 0 {
+						phraseJSON = `""`
+					} else if idx%15 == 0 {
+						phraseJSON = fmt.Sprintf(`"alpha_term_%03d"`, (idx/5)%250)
+					} else {
+						phraseJSON = fmt.Sprintf(`"beta_query_%03d"`, (idx/5)%350)
+					}
+
+					if nullable && idx%53 == 0 {
+						titleJSON = "null"
+					} else if idx%29 == 0 {
+						titleJSON = fmt.Sprintf(`"Welcome to Google Search %03d"`, idx%60)
+					} else {
+						titleJSON = fmt.Sprintf(`"Regular Page Title %03d"`, idx%400)
+					}
+
+					if nullable && idx%61 == 0 {
+						urlJSON = "null"
+					} else if idx%87 == 0 {
+						urlJSON = fmt.Sprintf(`"https://maps.google.com/place/%d"`, idx%100)
+					} else {
+						urlJSON = fmt.Sprintf(`"https://example.org/item/%04d"`, idx%500)
+					}
+
+					if nullable && idx%37 == 0 {
+						userJSON = "null"
+					} else {
+						userJSON = fmt.Sprintf("%d", int64((idx/2)%1200+50))
+					}
+
+					docs = append(docs, []byte(fmt.Sprintf(
+						`{"UserID":%s,"SearchPhrase":%s,"Title":%s,"URL":%s}`,
+						userJSON, phraseJSON, titleJSON, urlJSON,
+					)))
+				}
+				if _, err := rowCol.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("row InsertBatch %d: %v", p, err)
+				}
+				if _, err := colCol.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("col InsertBatch %d: %v", p, err)
+				}
+			}
+
+			plans := []struct {
+				name string
+				plan QueryPlan
+			}{
+				{
+					name: "q13_neq_empty",
+					plan: QueryPlan{
+						Filter: Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+						GroupBy: &GroupBySpec{
+							Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+							Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+						},
+						OrderBy: []OrderBySpec{{Field: "SearchPhrase", NullsLast: true}},
+					},
+				},
+				{
+					name: "same_col_combined_lut_high_pass",
+					plan: QueryPlan{
+						Filter: Like(Field("SearchPhrase"), "%e%"),
+						GroupBy: &GroupBySpec{
+							Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+							Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+						},
+						OrderBy: []OrderBySpec{{Field: "SearchPhrase", NullsLast: true}},
+					},
+				},
+				{
+					name: "same_col_multi_pred_intersection",
+					plan: QueryPlan{
+						Filter: And(
+							Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+							Like(Field("SearchPhrase"), "%alpha%"),
+						),
+						GroupBy: &GroupBySpec{
+							Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+							Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+						},
+						OrderBy: []OrderBySpec{{Field: "SearchPhrase", NullsLast: true}},
+					},
+				},
+				{
+					name: "same_col_combined_lut_with_siblings",
+					plan: QueryPlan{
+						Filter: Like(Field("SearchPhrase"), "%e%"),
+						GroupBy: &GroupBySpec{
+							Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+							Aggs: []AggSpec{
+								{Name: "c", Op: AggCountStar},
+								{Name: "min_t", Op: AggMin, Expr: Field("Title")},
+								{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")},
+							},
+						},
+						OrderBy: []OrderBySpec{{Field: "SearchPhrase", NullsLast: true}},
+					},
+				},
+				{
+					name: "q22_multi_dict_prefilter_reuse",
+					plan: QueryPlan{
+						Filter: And(
+							And(
+								Like(Field("Title"), "%Google%"),
+								&Expr{Kind: ExprLike, Child: Field("URL"), Pattern: "%.google.%", Negated: true},
+							),
+							Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+						),
+						GroupBy: &GroupBySpec{
+							Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+							Aggs: []AggSpec{
+								{Name: "min_u", Op: AggMin, Expr: Field("URL")},
+								{Name: "min_t", Op: AggMin, Expr: Field("Title")},
+								{Name: "c", Op: AggCountStar},
+								{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")},
+							},
+						},
+						OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "SearchPhrase", NullsLast: true}},
+					},
+				},
+				{
+					name: "all_cols_filter_zerocopy_granules_cache",
+					plan: QueryPlan{
+						Filter: And(
+							Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+							Gt(Field("UserID"), Lit(Int64Value(200))),
+						),
+						GroupBy: &GroupBySpec{
+							Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+							Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+						},
+						OrderBy: []OrderBySpec{{Field: "SearchPhrase", NullsLast: true}},
+					},
+				},
+				{
+					name: "unfiltered_zerocopy_granules_dict_cache",
+					plan: QueryPlan{
+						GroupBy: &GroupBySpec{
+							Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+							Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+						},
+						OrderBy: []OrderBySpec{{Field: "SearchPhrase", NullsLast: true}},
+					},
+				},
+			}
+
+			for _, workers := range []int{1, 4} {
+				for _, tc := range plans {
+					t.Run(fmt.Sprintf("%s_w%d", tc.name, workers), func(t *testing.T) {
+						qOpts := QueryOptions{Workers: workers, NullSemantics: NullSemanticsSQL}
+						rowCP, err := Compile(rowCol, mgr, tc.plan, qOpts)
+						if err != nil {
+							t.Fatalf("compile row: %v", err)
+						}
+						want, err := rowCP.Execute(ctx)
+						if err != nil {
+							t.Fatalf("exec row: %v", err)
+						}
+						colCP, err := Compile(colCol, mgr, tc.plan, qOpts)
+						if err != nil {
+							t.Fatalf("compile col: %v", err)
+						}
+						got, err := colCP.Execute(ctx)
+						if err != nil {
+							t.Fatalf("exec col: %v", err)
+						}
+						if len(got.Rows) != len(want.Rows) {
+							t.Fatalf("row count mismatch: got %d want %d", len(got.Rows), len(want.Rows))
+						}
+						for i := range want.Rows {
+							for j := range want.Rows[i].Values {
+								if cmp, _ := CompareValues(got.Rows[i].Values[j], want.Rows[i].Values[j], NullSemanticsSQL); cmp != 0 {
+									t.Fatalf("row %d col %d mismatch: got %v want %v", i, j, got.Rows[i].Values[j], want.Rows[i].Values[j])
+								}
+							}
+						}
+					})
+				}
+			}
+
+			// Mutate (delete) a slice of rows to exercise visibility-checked loops.
+			for j := 1000; j < 2000; j += 5 {
+				id := []byte(fmt.Sprintf("qd_%08d", j))
+				if err := rowCol.Delete(id); err != nil {
+					t.Fatalf("row Delete: %v", err)
+				}
+				if err := colCol.Delete(id); err != nil {
+					t.Fatalf("col Delete: %v", err)
+				}
+			}
+			for _, tc := range plans[:5] {
+				qOpts := QueryOptions{Workers: 4, NullSemantics: NullSemanticsSQL}
+				rowCP, err := Compile(rowCol, mgr, tc.plan, qOpts)
+				if err != nil {
+					t.Fatalf("compile mutated row %s: %v", tc.name, err)
+				}
+				want, err := rowCP.Execute(ctx)
+				if err != nil {
+					t.Fatalf("exec mutated row %s: %v", tc.name, err)
+				}
+				colCP, err := Compile(colCol, mgr, tc.plan, qOpts)
+				if err != nil {
+					t.Fatalf("compile mutated col %s: %v", tc.name, err)
+				}
+				got, err := colCP.Execute(ctx)
+				if err != nil {
+					t.Fatalf("exec mutated col %s: %v", tc.name, err)
+				}
+				if len(got.Rows) != len(want.Rows) {
+					t.Fatalf("mutated %s row count mismatch: got %d want %d", tc.name, len(got.Rows), len(want.Rows))
+				}
+				for i := range want.Rows {
+					for j := range want.Rows[i].Values {
+						if cmp, _ := CompareValues(got.Rows[i].Values[j], want.Rows[i].Values[j], NullSemanticsSQL); cmp != 0 {
+							t.Fatalf("mutated %s row %d col %d mismatch: got %v want %v", tc.name, i, j, got.Rows[i].Values[j], want.Rows[i].Values[j])
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func openQ13Q22BenchCollection(b *testing.B, parts, partRows int) (*collections.Collection, *collections.CollectionManager, func()) {
+	b.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, b.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		b.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+
+	colSpecJSON := `{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "Title", "path": "Title", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "URL", "path": "URL", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(colSpecJSON), &colOpts); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		b.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "bench_q13_q22",
+		Options: colOpts,
+	}); err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		b.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bench_q13_q22")
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanupDB()
+		b.Fatalf("open collection: %v", err)
+	}
+
+	for p := 0; p < parts; p++ {
+		ids := make([][]byte, 0, partRows)
+		docs := make([][]byte, 0, partRows)
+		for j := 0; j < partRows; j++ {
+			idx := p*partRows + j
+			phrase := ""
+			if j%5 == 0 {
+				// Mix Zipf-hot phrases and high-cardinality tail (~12K unique/part).
+				if j%25 == 0 {
+					phrase = fmt.Sprintf("hot_phrase_%03d", (j/25)%200)
+				} else {
+					phrase = fmt.Sprintf("search_phrase_%05d", (idx/5)%24000)
+				}
+			}
+			title := fmt.Sprintf("regular_website_title_%05d", idx%16000)
+			if j%250 == 0 {
+				title = fmt.Sprintf("Google Search Results Page %04d", (idx/250)%1500)
+			}
+			url := fmt.Sprintf("https://example.org/p/%05d/article?k=%d", idx%20000, idx%100)
+			if j%1000 == 0 {
+				url = fmt.Sprintf("https://maps.google.com/view/%d", idx%500)
+			}
+			userID := int64((idx/2)%100000 + 1)
+			ids = append(ids, []byte(fmt.Sprintf("bq_%08d", idx)))
+			docs = append(docs, []byte(fmt.Sprintf(
+				`{"UserID":%d,"SearchPhrase":%q,"Title":%q,"URL":%q}`,
+				userID, phrase, title, url,
+			)))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			_ = mgr.Close()
+			_ = cleanupDB()
+			b.Fatalf("InsertBatch %d: %v", p, err)
+		}
+	}
+	return col, mgr, func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	}
+}
+
+func BenchmarkPairHashDict(b *testing.B) {
+	col, mgr, cleanup := openQ13Q22BenchCollection(b, 16, 65536)
+	defer cleanup()
+	ctx := context.Background()
+
+	b.Run("Q13_NeqEmpty", func(b *testing.B) {
+		plan := QueryPlan{
+			Filter: Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+				Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+			},
+			OrderBy: []OrderBySpec{{Field: "u", Desc: true}, {Field: "SearchPhrase"}},
+			Limit:   10,
+		}
+		cp, err := Compile(col, mgr, plan, QueryOptions{Workers: 4, NullSemantics: NullSemanticsSQL})
+		if err != nil {
+			b.Fatalf("Compile: %v", err)
+		}
+		if _, err := cp.Execute(ctx); err != nil {
+			b.Fatalf("warmup Execute: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				b.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) != 10 {
+				b.Fatalf("got %d rows want 10", len(res.Rows))
+			}
+		}
+	})
+
+	b.Run("Unfiltered", func(b *testing.B) {
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+				Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+			},
+			OrderBy: []OrderBySpec{{Field: "u", Desc: true}, {Field: "SearchPhrase"}},
+			Limit:   10,
+		}
+		cp, err := Compile(col, mgr, plan, QueryOptions{Workers: 4, NullSemantics: NullSemanticsSQL})
+		if err != nil {
+			b.Fatalf("Compile: %v", err)
+		}
+		if _, err := cp.Execute(ctx); err != nil {
+			b.Fatalf("warmup Execute: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				b.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) != 10 {
+				b.Fatalf("got %d rows want 10", len(res.Rows))
+			}
+		}
+	})
+
+	b.Run("SameColLUT_Like", func(b *testing.B) {
+		plan := QueryPlan{
+			Filter: Like(Field("SearchPhrase"), "%phrase%"),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+				Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+			},
+			OrderBy: []OrderBySpec{{Field: "u", Desc: true}, {Field: "SearchPhrase"}},
+			Limit:   10,
+		}
+		cp, err := Compile(col, mgr, plan, QueryOptions{Workers: 4, NullSemantics: NullSemanticsSQL})
+		if err != nil {
+			b.Fatalf("Compile: %v", err)
+		}
+		if _, err := cp.Execute(ctx); err != nil {
+			b.Fatalf("warmup Execute: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				b.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) != 10 {
+				b.Fatalf("got %d rows want 10", len(res.Rows))
+			}
+		}
+	})
+
+	b.Run("Q22_MultiDictPreFilter", func(b *testing.B) {
+		plan := QueryPlan{
+			Filter: And(
+				And(
+					Like(Field("Title"), "%Google%"),
+					&Expr{Kind: ExprLike, Child: Field("URL"), Pattern: "%.google.%", Negated: true},
+				),
+				Neq(Field("SearchPhrase"), Lit(StringValue(""))),
+			),
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+				Aggs: []AggSpec{
+					{Name: "min_u", Op: AggMin, Expr: Field("URL")},
+					{Name: "min_t", Op: AggMin, Expr: Field("Title")},
+					{Name: "c", Op: AggCountStar},
+					{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")},
+				},
+			},
+			OrderBy: []OrderBySpec{{Field: "c", Desc: true}, {Field: "SearchPhrase"}},
+			Limit:   10,
+		}
+		cp, err := Compile(col, mgr, plan, QueryOptions{Workers: 4, NullSemantics: NullSemanticsSQL})
+		if err != nil {
+			b.Fatalf("Compile: %v", err)
+		}
+		if _, err := cp.Execute(ctx); err != nil {
+			b.Fatalf("warmup Execute: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				b.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) == 0 {
+				b.Fatalf("expected non-empty Q22 results")
+			}
+		}
+	})
+}

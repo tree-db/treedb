@@ -3616,7 +3616,7 @@ func (s *bytesOpenSet) grow() {
 }
 
 func (s *bytesOpenSet) insertWithHash(b []byte, h uint64) bool {
-	inserted, _ := s.insertWithHashBudget(b, h, 0, nil, nil)
+	inserted, _ := s.insertWithHashBudgetPeak(b, h, 0, nil, nil, nil)
 	return inserted
 }
 
@@ -3653,6 +3653,17 @@ func (s *bytesOpenSet) insertWithHashBudget(
 	h uint64,
 	maxMem int64,
 	distinctMem *atomic.Int64,
+	shardMem *int64,
+) (bool, error) {
+	return s.insertWithHashBudgetPeak(b, h, maxMem, distinctMem, nil, shardMem)
+}
+
+func (s *bytesOpenSet) insertWithHashBudgetPeak(
+	b []byte,
+	h uint64,
+	maxMem int64,
+	distinctMem *atomic.Int64,
+	peakMem *atomic.Int64,
 	shardMem *int64,
 ) (bool, error) {
 	tag := uint8(h >> 48)
@@ -3721,8 +3732,7 @@ func (s *bytesOpenSet) insertWithHashBudget(
 		curBytes := s.approxBytes()
 		if curBytes > *shardMem {
 			delta := curBytes - *shardMem
-			if distinctMem.Add(delta) > maxMem && maxMem > 0 {
-				distinctMem.Add(-delta)
+			if !tryReserveAtomicMem(distinctMem, peakMem, delta, maxMem) {
 				return false, ErrMemoryLimitExceeded
 			}
 			*shardMem = curBytes
@@ -3887,17 +3897,12 @@ func (pb *distinctPartBuf) compactInPlace(c *partBufCompactor, maxMem int64, cur
 		var reservedDelta int64
 		if curMem != nil && projBytes > c.accounted {
 			delta := projBytes - c.accounted
-			nv := curMem.Add(delta)
-			if maxMem > 0 && nv > maxMem {
-				curMem.Add(-delta)
+			if !tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
 				pb.compactInPlaceZeroAlloc()
 				return
 			}
 			reservedDelta = delta
 			c.accounted += delta
-			if peakMem != nil {
-				updateAtomicPeakInt64(peakMem, nv)
-			}
 		}
 		var newTags []uint8
 		var newSlot []int32
@@ -3917,20 +3922,19 @@ func (pb *distinctPartBuf) compactInPlace(c *partBufCompactor, maxMem int64, cur
 		actualBytes := int64(cap(newTags)) + int64(cap(newSlot))*4 + int64(cap(newOffs))*8
 		if curMem != nil && actualBytes != c.accounted {
 			extra := actualBytes - c.accounted
-			nv := curMem.Add(extra)
-			if maxMem > 0 && extra > 0 && nv > maxMem {
-				curMem.Add(-extra)
-				if reservedDelta > 0 {
-					curMem.Add(-reservedDelta)
-					c.accounted -= reservedDelta
+			if extra > 0 {
+				if !tryReserveAtomicMem(curMem, peakMem, extra, maxMem) {
+					if reservedDelta > 0 {
+						curMem.Add(-reservedDelta)
+						c.accounted -= reservedDelta
+					}
+					pb.compactInPlaceZeroAlloc()
+					return
 				}
-				pb.compactInPlaceZeroAlloc()
-				return
+			} else {
+				curMem.Add(extra)
 			}
 			c.accounted = actualBytes
-			if peakMem != nil && extra > 0 {
-				updateAtomicPeakInt64(peakMem, nv)
-			}
 		}
 		c.tags = newTags
 		c.slotIdx = newSlot
@@ -4097,6 +4101,36 @@ func updateAtomicPeakInt64(peak *atomic.Int64, v int64) {
 	}
 }
 
+// tryReserveAtomicMem atomically adds delta to curMem iff maxMem <= 0 or
+// curMem+delta <= maxMem, updating peakMem on success. Because it uses CAS when
+// maxMem > 0, curMem never transiently exceeds maxMem and sibling workers never
+// observe spurious budget overshoots or poison peakMem.
+func tryReserveAtomicMem(curMem, peakMem *atomic.Int64, delta, maxMem int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	if maxMem <= 0 {
+		nv := curMem.Add(delta)
+		if peakMem != nil {
+			updateAtomicPeakInt64(peakMem, nv)
+		}
+		return true
+	}
+	for {
+		cur := curMem.Load()
+		nv := cur + delta
+		if nv > maxMem {
+			return false
+		}
+		if curMem.CompareAndSwap(cur, nv) {
+			if peakMem != nil {
+				updateAtomicPeakInt64(peakMem, nv)
+			}
+			return true
+		}
+	}
+}
+
 func stringAsReadOnlyBytes(s string) []byte {
 	if len(s) == 0 {
 		return nil
@@ -4168,16 +4202,18 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 	}
 	for w := 0; w < workers; w++ {
+		if maxMem > 0 && maxMem < 4<<20 {
+			// Under tight memory budgets, avoid borrowing pooled buffers with
+			// pre-allocated capacity in unused partitions.
+			workerBufs[w] = &distinctWorkerPartBufs{}
+			continue
+		}
 		wb := acquireDistinctWorkerPartBufs(perWorkerPoolCap)
 		workerBufs[w] = wb
 		if wb.cachedCapBytes > 0 {
-			nv := curMem.Add(wb.cachedCapBytes)
-			if maxMem > 0 && nv > maxMem {
-				curMem.Add(-wb.cachedCapBytes)
+			if !tryReserveAtomicMem(&curMem, &peakMem, wb.cachedCapBytes, maxMem) {
 				releaseDistinctWorkerPartBufs(wb)
 				workerBufs[w] = &distinctWorkerPartBufs{}
-			} else {
-				updateAtomicPeakInt64(&peakMem, nv)
 			}
 		}
 	}
@@ -4212,10 +4248,12 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		// accumulated enough uncompacted entries/bytes so Phase 1 memory stays
 		// O(unique) independent of total rows or part count.
 		comp := &workerCompactors[workerID]
+		tightBudget := maxMem > 0 && (maxMem < 256<<10 || curMem.Load() >= maxMem/4)
 		uncompItems := len(pb.hashes) - pb.compactedCount
 		uncompArena := len(pb.arena) - pb.compactedArenaBytes
 		if uncompItems >= max(distinctPartCompactMinItems, pb.compactedCount) ||
-			uncompArena >= max(distinctPartCompactMinArena, pb.compactedArenaBytes) {
+			uncompArena >= max(distinctPartCompactMinArena, pb.compactedArenaBytes) ||
+			(tightBudget && uncompItems > 0) {
 			pb.compactInPlace(comp, maxMem, &curMem, &peakMem)
 			if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
 				pb.hashes = append(pb.hashes, h)
@@ -4224,26 +4262,58 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				return nil
 			}
 		}
-		compactAllWorkerParts := func(wb *distinctWorkerPartBufs, comp *partBufCompactor) {
+		if tightBudget && len(pb.hashes) <= 64 && pb.contains(h, b) {
+			return nil
+		}
+		compactAllWorkerParts := func(wb *distinctWorkerPartBufs, comp *partBufCompactor, skipPart int) error {
 			for pi := range wb.parts {
+				if pi == skipPart {
+					continue
+				}
 				opb := &wb.parts[pi]
 				if len(opb.hashes) > opb.compactedCount {
 					opb.compactInPlace(comp, maxMem, &curMem, &peakMem)
 				}
 				opb.shrinkToFit()
 				nb := opb.approxBytes()
-				if nb != opb.accounted {
+				if nb < opb.accounted {
 					curMem.Add(nb - opb.accounted)
+					opb.accounted = nb
+				} else if nb > opb.accounted {
+					if !tryReserveAtomicMem(&curMem, &peakMem, nb-opb.accounted, maxMem) {
+						comp.release(&curMem)
+						return ErrMemoryLimitExceeded
+					}
 					opb.accounted = nb
 				}
 			}
 			// Release compactor scratch immediately under memory pressure so
 			// its accounting does not crowd out distinct data or Phase 2.
 			comp.release(&curMem)
+			if skipPart >= 0 {
+				opb := &wb.parts[skipPart]
+				if len(opb.hashes) > opb.compactedCount {
+					opb.compactInPlace(comp, maxMem, &curMem, &peakMem)
+					comp.release(&curMem)
+				}
+				opb.shrinkToFit()
+				nb := opb.approxBytes()
+				if nb < opb.accounted {
+					curMem.Add(nb - opb.accounted)
+					opb.accounted = nb
+				} else if nb > opb.accounted {
+					if !tryReserveAtomicMem(&curMem, &peakMem, nb-opb.accounted, maxMem) {
+						return ErrMemoryLimitExceeded
+					}
+					opb.accounted = nb
+				}
+			}
+			return nil
 		}
 
 		// Under MaxMemoryBytes pressure, deduplicate and reclaim spare staging
 		// capacity across this worker's partitions before growing or failing.
+		partIdx := int(h >> 56)
 		if maxMem > 0 {
 			proj := pb.projectedBytesAfterAppend(len(b))
 			if proj > pb.accounted && curMem.Load()+(proj-pb.accounted) > maxMem {
@@ -4259,7 +4329,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				if pb.contains(h, b) {
 					return nil
 				}
-				compactAllWorkerParts(wb, comp)
+				if err := compactAllWorkerParts(wb, comp, partIdx); err != nil {
+					return err
+				}
 				if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
 					pb.hashes = append(pb.hashes, h)
 					pb.lens = append(pb.lens, uint32(len(b)))
@@ -4278,21 +4350,15 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		curBytes := pb.approxBytes()
 		if curBytes > pb.accounted {
 			delta := curBytes - pb.accounted
-			nv := curMem.Add(delta)
-			if maxMem > 0 && nv > maxMem {
-				curMem.Add(-delta)
+			if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
 				// Actual Go slice growth (size-class rounding) exceeded projected
 				// headroom: compact and shrink this worker's buffers before failing.
-				compactAllWorkerParts(wb, comp)
-				afterMem := curMem.Load()
-				if afterMem > maxMem {
-					return ErrMemoryLimitExceeded
+				if err := compactAllWorkerParts(wb, comp, partIdx); err != nil {
+					return err
 				}
-				updateAtomicPeakInt64(&peakMem, afterMem)
 				return nil
 			}
 			pb.accounted = curBytes
-			updateAtomicPeakInt64(&peakMem, nv)
 		}
 		return nil
 	}
@@ -4519,9 +4585,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		return nil, true, err
 	}
-	// If Phase 1 memory crossed half the budget, compact & shrink any remaining
-	// uncompacted partition buffers before Phase 2 allocates bytesOpenSet tables.
-	if maxMem > 0 && curMem.Load() > maxMem/2 {
+	// If Phase 1 memory crossed a quarter of the budget, compact & shrink any
+	// remaining uncompacted partition buffers before Phase 2 allocates sets.
+	if maxMem > 0 && curMem.Load() > maxMem/4 {
 		for w := 0; w < workers; w++ {
 			wb := workerBufs[w]
 			comp := &workerCompactors[w]
@@ -4583,7 +4649,10 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	}
 	setPoolMaxBudget := int64(0)
 	if maxMem > 0 && phase2Workers > 0 {
-		setPoolMaxBudget = maxMem / int64(phase2Workers*2)
+		rem := maxMem - curMem.Load()
+		if rem > 0 {
+			setPoolMaxBudget = rem / int64(phase2Workers*2)
+		}
 		if setPoolMaxBudget < 1 {
 			setPoolMaxBudget = 1
 		}
@@ -4623,16 +4692,29 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			items := partItemCounts[p]
 
 			if set == nil {
-				set = acquireBytesOpenSet(setPoolMaxBudget)
+				if maxMem > 0 && maxMem < 4<<20 {
+					set = newBytesOpenSet(64)
+				} else {
+					set = acquireBytesOpenSet(setPoolMaxBudget)
+				}
 				initBytes := set.approxBytes()
-				nv := curMem.Add(initBytes)
-				if maxMem > 0 && nv > maxMem {
-					curMem.Add(-initBytes)
-					setPhase2Err(ErrMemoryLimitExceeded)
-					return
+				if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
+					if initBytes > 320 {
+						releaseBytesOpenSet(set)
+						set = newBytesOpenSet(64)
+						initBytes = set.approxBytes()
+						if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
+							set = nil
+							setPhase2Err(ErrMemoryLimitExceeded)
+							return
+						}
+					} else {
+						set = nil
+						setPhase2Err(ErrMemoryLimitExceeded)
+						return
+					}
 				}
 				setMem = initBytes
-				updateAtomicPeakInt64(&peakMem, nv)
 			} else {
 				set.reset()
 			}
@@ -4644,19 +4726,29 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 			if wantCap > len(set.tags) {
 				extra := int64(wantCap-len(set.tags)) * 5
-				if maxMem == 0 || curMem.Load()+extra <= maxMem/2 {
+				if maxMem == 0 || (curMem.Load()+extra <= maxMem/2 && tryReserveAtomicMem(&curMem, &peakMem, extra, maxMem)) {
 					set.ensureEmptyCap(wantCap)
 					newBytes := set.approxBytes()
-					if newBytes > setMem {
-						delta := newBytes - setMem
-						nv := curMem.Add(delta)
-						if maxMem > 0 && nv > maxMem {
-							curMem.Add(-delta)
-							setPhase2Err(ErrMemoryLimitExceeded)
-							return
+					if maxMem == 0 {
+						if newBytes > setMem {
+							tryReserveAtomicMem(&curMem, &peakMem, newBytes-setMem, 0)
+							setMem = newBytes
 						}
-						setMem = newBytes
-						updateAtomicPeakInt64(&peakMem, nv)
+					} else {
+						// Account for exact delta between reserved extra and actual growth.
+						actual := setMem + extra
+						if newBytes > actual {
+							if tryReserveAtomicMem(&curMem, &peakMem, newBytes-actual, maxMem) {
+								setMem = newBytes
+							} else {
+								setMem = actual
+							}
+						} else if newBytes < actual {
+							curMem.Add(newBytes - actual)
+							setMem = newBytes
+						} else {
+							setMem = newBytes
+						}
 					}
 				}
 			}
@@ -4683,14 +4775,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					l := int(lens[i])
 					b := arena[off : off+l]
 					off += l
-					if _, err := set.insertWithHashBudget(b, h, maxMem, &curMem, &setMem); err != nil {
+					if _, err := set.insertWithHashBudgetPeak(b, h, maxMem, &curMem, &peakMem, &setMem); err != nil {
 						setPhase2Err(err)
 						return
 					}
 				}
-				updateAtomicPeakInt64(&peakMem, curMem.Load())
 				// Reclaim Phase 1 memory immediately under memory pressure or for oversized buffers.
-				if pb.accounted > 0 && (pb.approxBytes() > maxPooledDistinctPartBufBytes || (maxMem > 0 && curMem.Load() > maxMem/2)) {
+				if pb.accounted > 0 && (pb.approxBytes() > maxPooledDistinctPartBufBytes || (maxMem > 0 && curMem.Load() > maxMem/3)) {
 					curMem.Add(-pb.accounted)
 					*pb = distinctPartBuf{}
 				}

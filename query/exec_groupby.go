@@ -354,14 +354,32 @@ func (t *arenaGroupTable) grow() error {
 }
 
 // reserveForMerge opportunistically pre-sizes buckets, entries, and aggs before
-// merging worker tables to avoid repeated doubling reallocations. If pre-sizing
-// would exceed maxMemBytes (e.g. when workers have heavily overlapping keys),
-// it silently skips pre-sizing and lets insertNewGroup grow on demand.
+// populating a cold table to avoid repeated small doubling reallocations.
+//
+// When t already holds groups (len(t.entries) > 0), incoming keys frequently
+// overlap existing keys (e.g. per-part flushes or worker-table merges); forcing
+// len(t.entries)+additionalEntries on every call causes O(P^2 * N) slice copies
+// and premature bucket rehashing. Therefore we only pre-size when t is empty
+// (or still tiny compared to additionalEntries), and whenever growing slices we
+// always grow geometrically (at least 2x existing cap) to preserve O(N) work.
 func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
 	if t.keyCount == 0 || additionalEntries <= 0 {
 		return
 	}
-	targetEntries := len(t.entries) + additionalEntries
+	curEntries := len(t.entries)
+	var targetEntries int
+	if curEntries == 0 {
+		targetEntries = additionalEntries
+	} else if curEntries < 4096 && additionalEntries > curEntries*2 {
+		// Incoming batch from a deduplicated source guarantees at least
+		// additionalEntries total groups even with 100% overlap of curEntries.
+		targetEntries = additionalEntries
+	} else {
+		// Table is already warm; let insertNewGroupAt / grow() expand on demand
+		// only if genuinely new keys push len(t.entries) past capacity.
+		return
+	}
+
 	newCap := len(t.buckets)
 	if newCap < groupTableInitialCap {
 		newCap = groupTableInitialCap
@@ -376,18 +394,22 @@ func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
 		}
 	}
 	if cap(t.entries) < targetEntries {
-		estDelta := int64(targetEntries-cap(t.entries)) * groupEntrySize
+		newEntriesCap := targetEntries
+		if dbl := cap(t.entries) * 2; dbl > newEntriesCap {
+			newEntriesCap = dbl
+		}
+		estDelta := int64(newEntriesCap-cap(t.entries)) * groupEntrySize
 		numAggs := len(t.aggSpecs)
-		targetAggs := targetEntries * numAggs
-		if numAggs > 0 && cap(t.aggs) < targetAggs {
-			estDelta += int64(targetAggs-cap(t.aggs)) * aggStateSize
+		newAggsCap := newEntriesCap * numAggs
+		if numAggs > 0 && cap(t.aggs) < newAggsCap {
+			estDelta += int64(newAggsCap-cap(t.aggs)) * aggStateSize
 		}
 		if t.checkMemory(estDelta) == nil {
-			newEntries := make([]groupEntry, len(t.entries), targetEntries)
+			newEntries := make([]groupEntry, len(t.entries), newEntriesCap)
 			copy(newEntries, t.entries)
 			t.entries = newEntries
-			if numAggs > 0 && cap(t.aggs) < targetAggs {
-				newAggs := make([]aggState, len(t.aggs), targetAggs)
+			if numAggs > 0 && cap(t.aggs) < newAggsCap {
+				newAggs := make([]aggState, len(t.aggs), newAggsCap)
 				copy(newAggs, t.aggs)
 				t.aggs = newAggs
 			}
@@ -397,9 +419,13 @@ func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
 	if extraPerGroup := t.extraAggsPerGroup(); extraPerGroup > 0 {
 		targetExtras := targetEntries * extraPerGroup
 		if cap(t.aggExtras) < targetExtras {
-			extraDelta := int64(targetExtras-cap(t.aggExtras)) * aggExtraSize
+			newExtrasCap := targetExtras
+			if dbl := cap(t.aggExtras) * 2; dbl > newExtrasCap {
+				newExtrasCap = dbl
+			}
+			extraDelta := int64(newExtrasCap-cap(t.aggExtras)) * aggExtraSize
 			if t.checkMemory(extraDelta) == nil {
-				newExtras := make([]aggExtra, len(t.aggExtras), targetExtras)
+				newExtras := make([]aggExtra, len(t.aggExtras), newExtrasCap)
 				copy(newExtras, t.aggExtras)
 				t.aggExtras = newExtras
 				_ = t.commitMemory()
@@ -890,6 +916,21 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			return nil
 		}
 		ex := &t.aggExtras[st.extraIdx]
+		if v.Kind == KindString && ex.val.Kind == KindString {
+			if fastBytesCompare(v.Bytes, ex.val.Bytes) < 0 {
+				if len(v.Bytes) <= len(ex.val.Bytes) {
+					copy(ex.val.Bytes, v.Bytes)
+					ex.val.Bytes = ex.val.Bytes[:len(v.Bytes)]
+					return nil
+				}
+				cv, err := CloneValueInto(v, t.byteArena, t.valArena)
+				if err != nil {
+					return err
+				}
+				ex.val = cv
+			}
+			return nil
+		}
 		if cmp, ok := CompareValues(v, ex.val, t.semantics); ok && cmp < 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
@@ -917,6 +958,21 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			return nil
 		}
 		ex := &t.aggExtras[st.extraIdx]
+		if v.Kind == KindString && ex.val.Kind == KindString {
+			if fastBytesCompare(v.Bytes, ex.val.Bytes) > 0 {
+				if len(v.Bytes) <= len(ex.val.Bytes) {
+					copy(ex.val.Bytes, v.Bytes)
+					ex.val.Bytes = ex.val.Bytes[:len(v.Bytes)]
+					return nil
+				}
+				cv, err := CloneValueInto(v, t.byteArena, t.valArena)
+				if err != nil {
+					return err
+				}
+				ex.val = cv
+			}
+			return nil
+		}
 		if cmp, ok := CompareValues(v, ex.val, t.semantics); ok && cmp > 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {

@@ -179,6 +179,71 @@ func TestDictDistinctPart_UnitPhase2LazyPromotionAndCompaction(t *testing.T) {
 	if len(want) != 0 {
 		t.Fatalf("missing groups: %+v", want)
 	}
+
+	// 4. Verify compactInPlace charges CSR scratch buffers to curMem/peakMem
+	//    and declines compaction cleanly without corrupting pb when maxMem
+	//    cannot accommodate the CSR scratch allocation.
+	var tightPB dictDistinctPartBuf
+	for r := 0; r < 4; r++ {
+		kb := []byte("csr_budget_key")
+		h := xxh3.Hash(kb)
+		vals := make([]int64, 16)
+		for i := range vals {
+			vals[i] = int64(r*8 + i)
+		}
+		recSize := 16 + len(kb) + len(vals)*8
+		tightPB.appendSliceValsFast(h, kb, false, vals, nil, nil, nil, nil, recSize)
+	}
+	origBytes := append([]byte(nil), tightPB.buf...)
+	origRecs := tightPB.recCount
+	origVals := tightPB.valCount
+
+	var cMem, cPeak atomic.Int64
+	tightTbl := newDictDistinctPhase2Table(64, 0)
+	// Pre-warm tightTbl backing slices so consumeFlatBuf needs zero growth and
+	// the tight budget specifically exercises the CSR scratch reservation.
+	if _, _, err := tightTbl.findOrInsert([]byte("csr_budget_key"), xxh3.Hash([]byte("csr_budget_key")), 0, nil, nil); err != nil {
+		t.Fatalf("prewarm tightTbl: %v", err)
+	}
+	tightTbl.reset()
+	tightTbl.accounted = tightTbl.approxBytes()
+	cMem.Store(tightTbl.accounted)
+	var tightSetHeld int64
+	tightSet := &pairFlatSet{}
+	defer releasePairFlatSet(tightSet, &cMem, &tightSetHeld)
+	if err := tightSet.resetFor(64, 0, &cMem, &cPeak, &tightSetHeld); err != nil {
+		t.Fatalf("tightSet.resetFor: %v", err)
+	}
+	// Budget fits existing compTbl + compSet, but NOT the CSR scratch (~224B).
+	beforeCSR := cMem.Load()
+	csrTightBudget := beforeCSR + 32
+	safe, cerr := tightPB.compactInPlace(nil, nil, NullSemanticsSQL, tightTbl, tightSet, &tightSetHeld, csrTightBudget, &cMem, &cPeak)
+	if !safe || !errors.Is(cerr, ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded declining compaction, got safe=%v err=%v", safe, cerr)
+	}
+	if tightPB.recCount != origRecs || tightPB.valCount != origVals || string(tightPB.buf) != string(origBytes) {
+		t.Fatalf("declined compaction modified pb: recs=%d/%d vals=%d/%d", tightPB.recCount, origRecs, tightPB.valCount, origVals)
+	}
+	if cMem.Load() != beforeCSR {
+		t.Fatalf("curMem leaked after declined compaction: got %d want %d", cMem.Load(), beforeCSR)
+	}
+
+	// With sufficient budget, compaction succeeds, records CSR peak, and releases CSR scratch.
+	cPeak.Store(beforeCSR)
+	safe, cerr = tightPB.compactInPlace(nil, nil, NullSemanticsSQL, tightTbl, tightSet, &tightSetHeld, beforeCSR+4096, &cMem, &cPeak)
+	if !safe || cerr != nil {
+		t.Fatalf("expected compaction with sufficient CSR budget to succeed: safe=%v err=%v", safe, cerr)
+	}
+	if tightPB.recCount != 1 || tightPB.valCount != 40 {
+		t.Fatalf("compacted tightPB recs=%d vals=%d want 1/40", tightPB.recCount, tightPB.valCount)
+	}
+	wantAfter := tightTbl.accounted + tightSetHeld
+	if cMem.Load() != wantAfter {
+		t.Fatalf("curMem not refunded after compaction: got %d want %d (tbl=%d set=%d)", cMem.Load(), wantAfter, tightTbl.accounted, tightSetHeld)
+	}
+	if cPeak.Load() <= wantAfter {
+		t.Fatalf("expected peakMem > %d to include CSR scratch, got %d", wantAfter, cPeak.Load())
+	}
 }
 
 func TestDictDistinctPart_ParityVsLegacyAndRow(t *testing.T) {

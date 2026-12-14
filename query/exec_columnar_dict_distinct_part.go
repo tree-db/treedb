@@ -1219,6 +1219,13 @@ func (pb *dictDistinctPartBuf) compactInPlace(
 	var csrOffs []int
 	var csrVals []int64
 	if setReady && compSet.count > 0 {
+		csrBytes := int64(2*nGroups+1)*int64(bits.UintSize/8) + int64(compSet.count)*8
+		if curMem != nil {
+			if !tryReserveAtomicMem(curMem, peakMem, csrBytes, maxMem) {
+				return true, ErrMemoryLimitExceeded
+			}
+			defer curMem.Add(-csrBytes)
+		}
 		csrOffs = make([]int, nGroups+1)
 		tags := compSet.tags[:compSet.active]
 		slots := compSet.slots[:compSet.active]

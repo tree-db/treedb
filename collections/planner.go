@@ -483,6 +483,7 @@ func (p *bsonTopLevelFieldPlan) reset() {
 	p.allSimple = false
 	p.useHash = false
 	p.uniqueFields = false
+	clear(p.fieldNames[:])
 	p.orderReady = false
 	p.orderLen = 0
 }
@@ -1964,48 +1965,9 @@ func (p insertBatchPlanner) buildDirectBufferedSecondaryRootPlan(items []insertB
 	return p.buildDirectBufferedSecondaryRootPlanInto(items, runtimeIdx, &rt, nil, nil, true)
 }
 
-func fillDirectBufferedSecondaryRootPlan(plan *directBufferedSecondaryRootPlan, items []insertBatchItem, runtimeIdx int, valueType IndexValueType, anyDocHasZero bool) error {
+func fillDirectBufferedSecondaryRootPlan(plan *directBufferedSecondaryRootPlan, items []insertBatchItem, runtimeIdx int, valueType IndexValueType) error {
 	arena := plan.arena
 	entries := plan.entries
-	if valueType == IndexValueBSONOrderedV2 && !anyDocHasZero {
-		for i := range items {
-			vals := items[i].state.valuesAt(runtimeIdx)
-			if len(vals) == 0 {
-				continue
-			}
-			docID := items[i].id
-			docLen := len(docID)
-			for _, encoded := range vals {
-				var key []byte
-				if docLen <= bsonIndexKeyComponentV2MaxBytes-3 && validateBSONIndexKeyComponentV2Fast(encoded) {
-					n := len(encoded) + 1 + docLen + 2
-					start := len(arena)
-					if cap(arena)-start < n {
-						arena = slices.Grow(arena, n)
-					}
-					end := start + n
-					arena = arena[:end]
-					out := arena[start:end:end]
-					copy(out, encoded)
-					out[len(encoded)] = bsonIndexKeyDocumentIDSuffixMarkerV2
-					copy(out[len(encoded)+1:], docID)
-					out[n-2] = 0
-					out[n-1] = 0
-					key = out
-				} else {
-					var err error
-					arena, key, err = appendBSONIndexEntryKeyV2(arena, encoded, docID)
-					if err != nil {
-						return err
-					}
-				}
-				entries = append(entries, directBufferedSecondaryRootEntry{key: key})
-			}
-		}
-		plan.arena = arena
-		plan.entries = entries
-		return nil
-	}
 	for i := range items {
 		vals := items[i].state.valuesAt(runtimeIdx)
 		if len(vals) == 0 {
@@ -2079,7 +2041,7 @@ func (p insertBatchPlanner) buildDirectBufferedSecondaryRootPlanInto(
 		keyBytes:   keyBytes,
 		runtimeIdx: runtimeIdx,
 	}
-	if err := fillDirectBufferedSecondaryRootPlan(&secondaryPlan, items, runtimeIdx, rt.def.valueType, true); err != nil {
+	if err := fillDirectBufferedSecondaryRootPlan(&secondaryPlan, items, runtimeIdx, rt.def.valueType); err != nil {
 		return directBufferedSecondaryRootPlan{}, CollectionSecondaryRunStats{}, false, err
 	}
 	if trackStats {
@@ -2188,7 +2150,7 @@ func (p insertBatchPlanner) directBufferedSecondaryRootPlans(items []insertBatch
 			}
 			entryOff += c
 			arenaOff += kb
-			if err := fillDirectBufferedSecondaryRootPlan(&plan, items, idx, rt.def.valueType, true); err != nil {
+			if err := fillDirectBufferedSecondaryRootPlan(&plan, items, idx, rt.def.valueType); err != nil {
 				results[idx].err = err
 				return
 			}

@@ -200,16 +200,16 @@ func readBSONValueLenFast(elemType byte, doc []byte, vStart, end int) (int, bool
 	case bson.TypeDecimal128:
 		vLen = 16
 	case bson.TypeString, bson.TypeJavaScript, bson.TypeSymbol:
-		if vStart+4 > end {
+		if end-vStart < 4 {
 			return 0, false
 		}
 		n := int(int32(binary.LittleEndian.Uint32(doc[vStart : vStart+4])))
-		if n < 1 {
+		if n < 1 || n > end-vStart-4 {
 			return 0, false
 		}
 		vLen = 4 + n
 	case bson.TypeEmbeddedDocument, bson.TypeArray:
-		if vStart+4 > end {
+		if end-vStart < 4 {
 			return 0, false
 		}
 		n := int(int32(binary.LittleEndian.Uint32(doc[vStart : vStart+4])))
@@ -218,19 +218,18 @@ func readBSONValueLenFast(elemType byte, doc []byte, vStart, end int) (int, bool
 		}
 		vLen = n
 	case bson.TypeBinary:
-		if vStart+5 > end {
+		if end-vStart < 5 {
 			return 0, false
 		}
 		n := int(int32(binary.LittleEndian.Uint32(doc[vStart : vStart+4])))
-		if n < 0 {
+		if n < 0 || n > end-vStart-5 {
 			return 0, false
 		}
 		vLen = 5 + n
 	default:
 		return 0, false
 	}
-	vEnd := vStart + vLen
-	if vEnd > end || vEnd < vStart {
+	if vLen < 0 || vLen > end-vStart {
 		return 0, false
 	}
 	return vLen, true
@@ -256,8 +255,11 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 				rtIdx := plan.orderRuntimeIdx[elemIdx]
 				if rtIdx >= 0 {
 					expected := plan.fieldNames[rtIdx]
+					if len(expected) >= end-pos-1 {
+						break
+					}
 					kEnd := pos + 1 + len(expected)
-					if kEnd >= end || document[kEnd] != 0 || string(document[pos+1:kEnd]) != expected {
+					if document[kEnd] != 0 || string(document[pos+1:kEnd]) != expected {
 						break
 					}
 					elemType := document[pos]
@@ -278,8 +280,11 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 				} else {
 					off := int(plan.orderKeyOff[elemIdx])
 					kLen := int(plan.orderKeyLen[elemIdx])
+					if kLen >= end-pos-1 {
+						break
+					}
 					kEnd := pos + 1 + kLen
-					if kEnd >= end || document[kEnd] != 0 || !bytes.Equal(document[pos+1:kEnd], plan.orderKeyBuf[off:off+kLen]) {
+					if document[kEnd] != 0 || !bytes.Equal(document[pos+1:kEnd], plan.orderKeyBuf[off:off+kLen]) {
 						break
 					}
 					vStart := kEnd + 1

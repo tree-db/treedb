@@ -1075,4 +1075,120 @@ func TestPlannerDirectBufferedSecondaryRootPlansBSONV2ExactSizingAndStats(t *tes
 			t.Fatalf("single runtime %d: cap=%d len=%d keyBytes=%d", p.runtimeIdx, cap(p.arena), len(p.arena), p.keyBytes)
 		}
 	}
+
+	// Exercise the parallel worker fanout (len(runtimes) >= 2 && len(items) >= 2048),
+	// verifying deterministic runtime ordering, per-worker slab isolation, parity
+	// against single-runtime builds, and error propagation under -race.
+	t.Run("parallel_2048_docs_slab_isolation_and_error", func(t *testing.T) {
+		const (
+			parRuntimes = 12
+			parDocs     = 2048
+		)
+		pRuntimes := make([]indexRuntime, parRuntimes)
+		for r := 0; r < parRuntimes; r++ {
+			name := fmt.Sprintf("pidx_%02d", r)
+			vt := IndexValueBSONOrderedV2
+			if r%4 == 0 {
+				vt = IndexValueString
+			}
+			pRuntimes[r] = indexRuntime{
+				def: indexDefinition{
+					name:      name,
+					field:     name,
+					valueType: vt,
+				},
+				secondaryRootName: collectionSecondaryRootName("orders", name),
+			}
+		}
+		v2Pool := make([][]byte, 64)
+		for i := range v2Pool {
+			v2Pool[i] = nativeInsertEffectsTestEncodeBSONStringV2(t, fmt.Sprintf("pv-%02d", i))
+		}
+		pItems := make([]insertBatchItem, parDocs)
+		for d := 0; d < parDocs; d++ {
+			docID := []byte(fmt.Sprintf("pdoc-%06d", d))
+			if d%113 == 0 {
+				docID = []byte(fmt.Sprintf("pdoc-%06d\x00z", d))
+			}
+			st := make(orderedDocumentIndexState, parRuntimes)
+			for r := 0; r < parRuntimes; r++ {
+				if r == 5 {
+					continue // inactive runtime inside a worker chunk
+				}
+				if pRuntimes[r].def.valueType == IndexValueBSONOrderedV2 {
+					if r == 1 {
+						// Monotonically non-decreasing bucket for sorted run verification.
+						st[r] = [][]byte{v2Pool[d*len(v2Pool)/parDocs]}
+					} else {
+						st[r] = [][]byte{v2Pool[(d+r)%len(v2Pool)]}
+					}
+				} else {
+					st[r] = [][]byte{[]byte(fmt.Sprintf("s-%02d-%04d\x00", r, (parDocs-d)%64))}
+				}
+			}
+			pItems[d] = insertBatchItem{id: docID, state: st}
+		}
+
+		var parStats CollectionInsertStats
+		parPlans, parStaged, err := planner.directBufferedSecondaryRootPlans(pItems, pRuntimes, &parStats)
+		if err != nil {
+			t.Fatalf("parallel directBufferedSecondaryRootPlans (stats): %v", err)
+		}
+		parPlansNoStats, parStagedNoStats, err := planner.directBufferedSecondaryRootPlans(pItems, pRuntimes, nil)
+		if err != nil {
+			t.Fatalf("parallel directBufferedSecondaryRootPlans (nil stats): %v", err)
+		}
+		if len(parPlans) != parRuntimes-1 || len(parPlansNoStats) != parRuntimes-1 {
+			t.Fatalf("len(plans)=%d/%d, want %d", len(parPlans), len(parPlansNoStats), parRuntimes-1)
+		}
+		if parStaged != parStagedNoStats {
+			t.Fatalf("stagedBytes stats=%d vs nilStats=%d", parStaged, parStagedNoStats)
+		}
+		if parStats.SecondarySortedRuns != 1 || parStats.SecondaryUnsortedRuns != parRuntimes-2 {
+			t.Fatalf("parallel sorted/unsorted=%d/%d, want 1/%d", parStats.SecondarySortedRuns, parStats.SecondaryUnsortedRuns, parRuntimes-2)
+		}
+
+		prevRuntimeIdx := -1
+		for i, p := range parPlans {
+			if p.runtimeIdx <= prevRuntimeIdx {
+				t.Fatalf("plan[%d] runtimeIdx=%d not strictly ascending after %d", i, p.runtimeIdx, prevRuntimeIdx)
+			}
+			prevRuntimeIdx = p.runtimeIdx
+			if cap(p.arena) != len(p.arena) || cap(p.entries) != len(p.entries) || p.keyBytes != len(p.arena) {
+				t.Fatalf("plan[%d] (rt=%d): arena cap/len=%d/%d entries cap/len=%d/%d keyBytes=%d", i, p.runtimeIdx, cap(p.arena), len(p.arena), cap(p.entries), len(p.entries), p.keyBytes)
+			}
+			refPlan, _, hasRef, refErr := planner.buildDirectBufferedSecondaryRootPlan(pItems, p.runtimeIdx, pRuntimes[p.runtimeIdx])
+			if refErr != nil || !hasRef {
+				t.Fatalf("ref runtime %d: hasRef=%v err=%v", p.runtimeIdx, hasRef, refErr)
+			}
+			if !bytes.Equal(p.arena, refPlan.arena) || !bytes.Equal(parPlansNoStats[i].arena, refPlan.arena) {
+				t.Fatalf("plan[%d] (rt=%d): arena mismatch vs single-runtime reference", i, p.runtimeIdx)
+			}
+			if len(p.entries) != len(refPlan.entries) {
+				t.Fatalf("plan[%d] (rt=%d): entries=%d want %d", i, p.runtimeIdx, len(p.entries), len(refPlan.entries))
+			}
+		}
+
+		// Verify 3-index slab isolation across adjacent plans sharing a worker slab.
+		for i := 0; i+1 < len(parPlans); i++ {
+			nextEntry0 := parPlans[i+1].entries[0]
+			nextArena0 := parPlans[i+1].arena[0]
+			_ = append(parPlans[i].entries, directBufferedSecondaryRootEntry{key: []byte("clobber"), tombstone: true})
+			_ = append(parPlans[i].arena, 0xee)
+			if !bytes.Equal(parPlans[i+1].entries[0].key, nextEntry0.key) || parPlans[i+1].arena[0] != nextArena0 {
+				t.Fatalf("appending to plan[%d] clobbered plan[%d]", i, i+1)
+			}
+		}
+
+		// Error propagation from a parallel worker goroutine (malformed V2 component).
+		pItems[1500].state[9] = [][]byte{{0x00, 0x00}}
+		if _, _, err := planner.directBufferedSecondaryRootPlans(pItems, pRuntimes, nil); err == nil {
+			t.Fatal("expected error from malformed BSON v2 component in parallel worker, got nil")
+		}
+		// Error propagation from Pass 1 sizing check (encoded value > 65535 bytes).
+		pItems[1500].state[9] = [][]byte{make([]byte, 65536)}
+		if _, _, err := planner.directBufferedSecondaryRootPlans(pItems, pRuntimes, nil); err == nil {
+			t.Fatal("expected error from oversized encoded index key in parallel worker, got nil")
+		}
+	})
 }

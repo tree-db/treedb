@@ -756,19 +756,30 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 	if varlenBudget > collectionBatchBSONColumnarMaxBodyCap {
 		varlenBudget = collectionBatchBSONColumnarMaxBodyCap
 	}
-	var varlenWant [collectionBatchBSONColumnarMaxFields]int
-	var unlearnedTotal uint64
+	var learnedWant [collectionBatchBSONColumnarMaxFields]int
+	var firstWant [collectionBatchBSONColumnarMaxFields]int
+	var learnedTotal uint64
 	for c := 0; c < ncols; c++ {
 		if w := int(specs[c].width); w >= 0 {
 			colSizes[c] = nSlice * w
 			continue
 		}
+		if lp := learned[c]; lp > 0 {
+			estU64 := uint64(nSlice) * uint64(lp)
+			estU64 = estU64 + estU64/4 + 256
+			if estU64 > collectionBatchBSONColumnarMaxColCap {
+				estU64 = collectionBatchBSONColumnarMaxColCap
+			}
+			est := int(estU64)
+			if est < 64 {
+				est = 64
+			}
+			learnedWant[c] = est
+			learnedTotal += uint64(est)
+		}
 		fl := coldSpecs[c].firstLen
 		if fl < 1 {
 			fl = 1
-		}
-		if lp := learned[c]; lp > fl {
-			fl = lp
 		}
 		estU64 := uint64(nSlice) * uint64(fl)
 		if learned[c] == 0 && avgDocLen > doc0Len {
@@ -782,58 +793,76 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 		if est < 64 {
 			est = 64
 		}
-		varlenWant[c] = est
-		if learned[c] == 0 {
-			unlearnedTotal += uint64(est)
-		}
+		firstWant[c] = est
 	}
 	// Pass 1: reserve budget for columns with observed learnedPerDoc sizes first
-	// so an early outlier doc0 field cannot starve later columns.
+	// (scaling proportionally if total exceeds varlenBudget) so an early outlier
+	// doc0 field cannot starve later columns.
 	remBudget := varlenBudget
+	learnedBudget := remBudget
+	var extraTotal uint64
 	for c := 0; c < ncols; c++ {
-		if specs[c].width < 0 && learned[c] > 0 {
-			sz := varlenWant[c]
-			if sz > remBudget {
-				sz = remBudget
-			}
-			if sz < 64 {
-				sz = 64
-			}
-			colSizes[c] = sz
-			if remBudget > sz {
-				remBudget -= sz
-			} else {
-				remBudget = 0
-			}
-		}
-	}
-	// Pass 2: distribute remaining budget across unlearned varlen columns
-	// (proportionally when total estimates exceed the remaining budget).
-	unlearnedRem := remBudget
-	for c := 0; c < ncols; c++ {
-		if specs[c].width < 0 && learned[c] == 0 {
-			sz := varlenWant[c]
-			if unlearnedTotal > uint64(unlearnedRem) {
-				if unlearnedRem > 0 {
-					sz = int((uint64(sz) * uint64(unlearnedRem)) / unlearnedTotal)
+		if specs[c].width < 0 {
+			sz := 0
+			if lw := learnedWant[c]; lw > 0 {
+				sz = lw
+				if learnedTotal > uint64(learnedBudget) {
+					if learnedBudget > 0 {
+						sz = int((uint64(sz) * uint64(learnedBudget)) / learnedTotal)
+					} else {
+						sz = 0
+					}
+				}
+				if sz > remBudget {
+					sz = remBudget
+				}
+				if sz < 64 {
+					sz = 64
+				}
+				if remBudget > sz {
+					remBudget -= sz
 				} else {
-					sz = 0
+					remBudget = 0
 				}
 			}
-			if sz > remBudget {
-				sz = remBudget
-			}
-			if sz < 64 {
-				sz = 64
-			}
 			colSizes[c] = sz
-			if remBudget > sz {
-				remBudget -= sz
-			} else {
-				remBudget = 0
+			if firstWant[c] > sz {
+				extraTotal += uint64(firstWant[c] - sz)
 			}
 		}
 	}
+	// Pass 2: distribute remaining budget proportionally across unlearned
+	// columns and discretionary firstLen headroom.
+	extraRem := remBudget
+	for c := 0; c < ncols; c++ {
+		if specs[c].width < 0 {
+			base := colSizes[c]
+			if firstWant[c] > base {
+				add := firstWant[c] - base
+				if extraTotal > uint64(extraRem) {
+					if extraRem > 0 {
+						add = int((uint64(add) * uint64(extraRem)) / extraTotal)
+					} else {
+						add = 0
+					}
+				}
+				if add > remBudget {
+					add = remBudget
+				}
+				if remBudget > add {
+					remBudget -= add
+				} else {
+					remBudget = 0
+				}
+				base += add
+			}
+			if base < 64 {
+				base = 64
+			}
+			colSizes[c] = base
+		}
+	}
+	unpaddedTotal := 0
 	arenaOff := 0
 	prevOff := -1
 	for c := 0; c < ncols; c++ {
@@ -841,6 +870,7 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 		if sz == 0 {
 			continue
 		}
+		unpaddedTotal += sz
 		arenaOff = (arenaOff + 63) &^ 63
 		if prevOff >= 0 && ((arenaOff-prevOff)&4095) == 0 {
 			arenaOff += 64
@@ -848,6 +878,19 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 		colOffsets[c] = arenaOff
 		prevOff = arenaOff
 		arenaOff += sz
+	}
+	if unpaddedTotal <= collectionBatchBSONColumnarMaxBodyCap && arenaOff > collectionBatchBSONColumnarMaxBodyCap {
+		// Optional alignment/anti-4K-alias padding crossed the release retention
+		// cap; pack tightly so the arena remains retainable across calls.
+		arenaOff = 0
+		for c := 0; c < ncols; c++ {
+			sz := colSizes[c]
+			if sz == 0 {
+				continue
+			}
+			colOffsets[c] = arenaOff
+			arenaOff += sz
+		}
 	}
 	for c := 0; c < ncols; c++ {
 		if specs[c].op == bsonOpHdr9String8to15 {
@@ -1551,18 +1594,18 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 		}
 	}
 
-	// Trim variable-length columns to their exact written lengths and learn
-	// per-doc sizes for any column that overflowed its initial arena slice.
+	// Trim variable-length columns to their exact written lengths and rebase
+	// learned per-doc sizes to the current batch's observed widths so stale high
+	// estimates decay immediately when workload column widths shift.
 	for c := 0; c < ncols; c++ {
 		if specs[c].width < 0 {
 			written := int(cur[c].pos)
 			cols[c] = cols[c][:written]
-			if written > colSizes[c] {
-				perDoc := (written + nSlice - 1) / nSlice
-				if perDoc > learned[c] {
-					learned[c] = perDoc
-				}
+			perDoc := (written + nSlice - 1) / nSlice
+			if perDoc < 1 {
+				perDoc = 1
 			}
+			learned[c] = perDoc
 		}
 	}
 	dst.idsCol = idBuf[:idPos]

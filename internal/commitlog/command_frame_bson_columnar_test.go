@@ -1016,4 +1016,68 @@ func TestCollectionBatchBSONColumnarW7_37FieldsAndSpecializedOpsParity(t *testin
 			t.Fatalf("decoded raw mismatch on hdr9 8..10 mid-run fallback")
 		}
 	})
+
+	t.Run("learned_per_doc_rebases_down_on_shifted_column_widths", func(t *testing.T) {
+		const n = 256
+		makeShiftedBatch := func(lenA, lenB int) ([]CollectionDocument, int) {
+			valA := strings.Repeat("a", lenA)
+			valB := strings.Repeat("b", lenB)
+			docs := make([]CollectionDocument, n)
+			for i := 0; i < n; i++ {
+				id := fmt.Sprintf("sh-%06d", i)
+				raw, err := bson.Marshal(bson.D{
+					{Key: "a", Value: valA},
+					{Key: "b", Value: valB},
+				})
+				if err != nil {
+					t.Fatalf("bson.Marshal(%d): %v", i, err)
+				}
+				docs[i] = CollectionDocument{ID: []byte(id), Document: raw}
+			}
+			rawV1, err := EncodeCollectionInsertBatchByIDPayload("shifted", docs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return docs, len(rawV1)
+		}
+
+		// Batch 1: huge col 0 (16 KiB/doc), tiny col 1 (8 B/doc).
+		batchHuge0, rawHuge0 := makeShiftedBatch(16<<10, 8)
+		// Batch 2 & 3: same field count (2), tiny col 0 (8 B/doc), large col 1 (4 KiB/doc).
+		batchHuge1, rawHuge1 := makeShiftedBatch(8, 4<<10)
+
+		dedicated := bsonColumnarScratchPool.New().(*bsonColumnarEncodeScratch)
+		specs0, cold0, _, ok := parseBSONColumnarSchema(batchHuge0[0].Document, dedicated.specs, dedicated.coldSpecs)
+		if !ok {
+			t.Fatal("parseBSONColumnarSchema batchHuge0 failed")
+		}
+		if !extractBSONColumnarSlice(dedicated, specs0, cold0, batchHuge0, len(batchHuge0[0].Document), rawHuge0) {
+			t.Fatal("extract batchHuge0 failed")
+		}
+		if dedicated.learnedPerDoc[0] < 16<<10 {
+			t.Fatalf("expected learnedPerDoc[0] >= 16KiB after huge-col0 batch, got %d", dedicated.learnedPerDoc[0])
+		}
+
+		// Batch 2 shifts to small col 0 / large col 1 and must rebase learnedPerDoc[0] down immediately.
+		specs1, cold1, _, ok := parseBSONColumnarSchema(batchHuge1[0].Document, dedicated.specs, dedicated.coldSpecs)
+		if !ok {
+			t.Fatal("parseBSONColumnarSchema batchHuge1 failed")
+		}
+		if !extractBSONColumnarSlice(dedicated, specs1, cold1, batchHuge1, len(batchHuge1[0].Document), rawHuge1) {
+			t.Fatal("extract batchHuge1 (pass 1) failed")
+		}
+		if dedicated.learnedPerDoc[0] > 64 || dedicated.learnedPerDoc[1] < 4<<10 {
+			t.Fatalf("learnedPerDoc did not rebase after column shift: got %v", dedicated.learnedPerDoc)
+		}
+
+		// Batch 3 on the warm scratch must keep col 1 inside colArena with zero starvation from stale col 0.
+		if !extractBSONColumnarSlice(dedicated, specs1, cold1, batchHuge1, len(batchHuge1[0].Document), rawHuge1) {
+			t.Fatal("extract batchHuge1 (pass 2) failed")
+		}
+		beforeMarks := bytes.Count(dedicated.colArena, []byte{0xfe})
+		dedicated.cols[1][0] = 0xfe
+		if bytes.Count(dedicated.colArena, []byte{0xfe}) != beforeMarks+1 {
+			t.Fatalf("cols[1] spilled outside colArena after learnedPerDoc rebase (cap=%d arena=%d)", cap(dedicated.cols[1]), len(dedicated.colArena))
+		}
+	})
 }

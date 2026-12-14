@@ -387,7 +387,7 @@ go test -run '^$' \
   -benchmem \
   -benchtime=1x \
   -count=1 \
-  ./TreeDB/collections
+  ./collections
 ```
 
 Expected output includes landed #1808 matrix rows for `path_typed_column_part`
@@ -406,7 +406,7 @@ go test -run '^$' \
   -benchmem \
   -benchtime=100x \
   -count=5 \
-  ./TreeDB/collections
+  ./collections
 ```
 
 ## Troubleshooting

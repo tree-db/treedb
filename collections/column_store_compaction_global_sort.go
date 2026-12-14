@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/klauspost/compress/s2"
+	"github.com/tree-db/compress/s2"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"

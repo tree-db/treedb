@@ -13,12 +13,12 @@ infrastructure dependencies.
 2. **Micro-Batched Stream Archive (`ProfileNoWALFast` + `IndexOuterLeavesInValueLog`)**:
    Folds 1-minute OHLCV candles in memory, writes pre-sized batches, seals
    immutable segments via `Checkpoint()`, and publishes incrementally via
-   `TreeDB/objstore.PublishIncrementalSnapshot`.
-3. **Columnar & Vector Analytics (`TreeDB/collections` `ColumnStoreConfig`)**:
+   `objstore.PublishIncrementalSnapshot`.
+3. **Columnar & Vector Analytics (`collections` `ColumnStoreConfig`)**:
    Bulk-inserts `ticks`, `candles_1m`, and 4-bar `float32` return vectors
    (`patterns`) via `InsertBatch` and queries nearest historical windows with
    `SearchVectorsExact`.
-4. **Zero-Local-Log Remote Replay (`TreeDB/objstore.OpenRemoteSnapshot`)**:
+4. **Zero-Local-Log Remote Replay (`objstore.OpenRemoteSnapshot`)**:
    Opens a published snapshot into an index-only directory with **zero local
    `.log` or `.tca` files** and replays raw ticks over block-cached Range reads.
 

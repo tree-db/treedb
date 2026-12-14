@@ -321,7 +321,7 @@ Practical tuning tips:
   ```sh
   GOWORK=off go test -run='^$' \
     -bench='^Benchmark(StoredDocumentJSONMaterializer|ExportManagerJSONL|ImportManagerJSONL)$' \
-    -benchmem -count=3 ./TreeDB/collections
+    -benchmem -count=3 ./collections
   ```
 
 ## Caveats & non-goals

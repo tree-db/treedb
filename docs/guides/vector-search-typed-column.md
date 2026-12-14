@@ -474,7 +474,7 @@ rules.
 Recommended retained-payload policy matrix command:
 
 ```sh
-GOWORK=off go test ./TreeDB/collections \
+GOWORK=off go test ./collections \
   -run '^$' \
   -bench 'BenchmarkOpenVectorIndexSearcherColumnGraphRetainedPayloadPolicy1876$' \
   -benchmem \
@@ -485,7 +485,7 @@ GOWORK=off go test ./TreeDB/collections \
 Focused helper-route validation for the #1903 preset:
 
 ```sh
-GOWORK=off go test ./TreeDB/collections \
+GOWORK=off go test ./collections \
   -run '^$' \
   -bench 'BenchmarkOpenVectorIndexSearcherProjectionOrientedFetchPreset1903$' \
   -benchmem \
@@ -558,7 +558,7 @@ go test -run '^$' \
   -benchmem \
   -benchtime=100x \
   -count=1 \
-  ./TreeDB/internal/typedcolumn
+  ./internal/typedcolumn
 ```
 
 Expected interpretation:
@@ -580,7 +580,7 @@ fixture load, graph rebuild, searcher open, and warmup are outside the timed
 loop; each timed operation is one no-document search.
 
 ```sh
-GOMAXPROCS=8 go test ./TreeDB/collections \
+GOMAXPROCS=8 go test ./collections \
   -run '^$' \
   -bench '^BenchmarkVectorSearch(CoreGraphSerialTypedColumn1961|CoreGraphParallelTypedColumn1961|PublicSearchSerialTypedColumn1961|PublicSearchParallelTypedColumn1961|ReusableBufferSerialTypedColumn1961|ReusableBufferParallelTypedColumn1961)$' \
   -benchmem \
@@ -625,7 +625,7 @@ current TVIS/base typed-column routing, and combined prepared typed-column rows
 with stable labels:
 
 ```sh
-GOMAXPROCS=8 GOWORK=off go test ./TreeDB/collections \
+GOMAXPROCS=8 GOWORK=off go test ./collections \
   -run '^$' \
   -bench '^BenchmarkColumnVectorGraphSearchTruthMatrix2037$' \
   -benchmem \
@@ -716,7 +716,7 @@ The broader legacy/canonical matrix remains useful when comparing with older
 artifacts or when you also need one-shot open/setup names:
 
 ```sh
-go test ./TreeDB/collections \
+go test ./collections \
   -run '^$' \
   -bench 'Benchmark(ColumnVectorGraphNativeSearchCosineV3|ColumnVectorGraphNativeSearchCosineParallelV3|OpenVectorIndexSearcherColumnGraphNativeReaderSetupV6|OpenVectorIndexSearcherColumnGraphNativeReaderV4|SearchVectorIndexColumnGraphNativeReaderV4|SearchVectorIndexColumnGraphNativeReaderWithDocumentsExcludeEmbedding1875|SearchVectorIndexColumnGraphNativeReaderWithDocumentsV4)$' \
   -benchmem \
@@ -740,7 +740,7 @@ Profile public response allocation and the reusable-buffer ceiling separately:
 
 ```sh
 OUT=$(mktemp -d /tmp/treedb_vector_search_response_XXXXXX)
-GOMAXPROCS=8 go test ./TreeDB/collections -run '^$' \
+GOMAXPROCS=8 go test ./collections -run '^$' \
   -bench '^BenchmarkOpenVectorIndexSearcherColumnGraphTypedColumnNativeReaderV4$|^BenchmarkOpenVectorIndexSearcherColumnGraphTypedColumnNativeReaderReusableBufferV4$' \
   -benchmem -count=1 -benchtime=5s \
   -cpuprofile "$OUT/cpu.pprof" -memprofile "$OUT/mem.pprof"

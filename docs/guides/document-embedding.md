@@ -10,7 +10,7 @@ TreeDB is **pre-alpha**: these APIs may change without migration guarantees.
 
 ## Package seam
 
-`TreeDB/collections/embedding` is a pure, stdlib-only package.
+`collections/embedding` is a pure, stdlib-only package.
 
 ```go
 import "treedb.dev/collections/embedding"
@@ -50,7 +50,7 @@ vectors, err := emb.EmbedBatch(ctx, texts) // one vector per text, index-aligned
   on every platform and run. Committed parity fixtures
   (`testdata/hashing_parity.json`) pin this guarantee; regenerate only
   deliberately via `EMBEDDING_REGENERATE_FIXTURE=1 go test
-  ./TreeDB/collections/embedding/ -run TestRegenerateParityFixture` and
+  ./collections/embedding/ -run TestRegenerateParityFixture` and
   justify any fixture diff in review.
 - **Degenerate inputs.** Text with no tokens yields the all-zero vector, not
   NaN.

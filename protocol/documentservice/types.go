@@ -723,13 +723,6 @@ func typedDenseQuantizedRerankCapabilityDeclared(def collections.VectorIndexDefi
 	return false
 }
 
-func scalarU8CalibrationDefinitionIsLegacy(q collections.QuantizedVectorIndexDefinition) bool {
-	if q.ScalarU8Calibration == nil {
-		return true
-	}
-	return q.ScalarU8Calibration.Mode == "" || q.ScalarU8Calibration.Mode == collections.ScalarU8CalibrationModeLegacy
-}
-
 func scorePtr(score float64) *float64 {
 	out := score
 	return &out

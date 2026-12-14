@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
+	"github.com/tree-db/compress/zstd"
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
 )

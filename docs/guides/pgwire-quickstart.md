@@ -1,8 +1,8 @@
 # TreeDB PostgreSQL Wire Protocol v3 Quickstart
 
-`TreeDB/pgwire` and `cmd/treedb-pgwire` provide a pure-Go (`CGO_ENABLED=0`,
+`protocol/pgwire` and `cmd/treedb-pgwire` provide a pure-Go (`CGO_ENABLED=0`,
 zero new external dependencies) PostgreSQL Wire Protocol v3 server backed
-directly by `TreeDB/sql` and `TreeDB/collections`. Standard PostgreSQL clients
+directly by `sql` and `collections`. Standard PostgreSQL clients
 such as `psql`, `libpq`, Python `psycopg`/`pg_support.py`, and Go `pgx` can
 connect directly to TreeDB over TCP or Unix domain sockets without running a
 separate PostgreSQL process.
@@ -62,7 +62,7 @@ SELECT id, bucket, payload FROM items WHERE id = 1;
 SHOW TABLES;
 ```
 
-## Embedding `TreeDB/pgwire` in Go
+## Embedding `protocol/pgwire` in Go
 
 ```go
 package main

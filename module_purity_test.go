@@ -46,6 +46,7 @@ func TestModulePurity_GoModAndTrackedSize(t *testing.T) {
 		"github.com/ethereum/go-ethereum",
 		"gonum.org/v1/plot",
 		"github.com/tidwall/redcon",
+		"github.com/ajroetker/go-highway",
 	}
 	for _, dep := range banned {
 		if strings.Contains(modText, dep) {
@@ -88,6 +89,9 @@ func TestModulePurity_GoModAndTrackedSize(t *testing.T) {
 				}
 			}
 			lower := strings.ToLower(slash)
+			if strings.Contains(slash, "/testdata/benchmarks/") || strings.HasPrefix(slash, "testdata/benchmarks/") {
+				t.Fatalf("tracked benchmark artifact banned under testdata/benchmarks/: %s", slash)
+			}
 			inTestdata := strings.HasPrefix(slash, "testdata/") || strings.Contains(slash, "/testdata/")
 			if !inTestdata {
 				for _, ext := range bannedExtOutsideTestdata {

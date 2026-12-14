@@ -64,14 +64,6 @@ type typedGraphReadOwner struct {
 	closed                        bool
 }
 
-// attachTypedGraphLegacyScalarU8QuantizedAsset is the Q2-only acquisition seam
-// for the private filtered scalar-u8 collector. Owner assembly keeps generic
-// quantized assets skipped; this attaches exactly one holder-owned legacy v1
-// code plane to the base reader without transferring resource ownership.
-func (o *typedGraphReadOwner) attachTypedGraphLegacyScalarU8QuantizedAsset(name string) error {
-	return o.attachTypedGraphLegacyScalarU8QuantizedAssetWithContext(context.Background(), name)
-}
-
 func (o *typedGraphReadOwner) attachTypedGraphLegacyScalarU8QuantizedAssetWithContext(ctx context.Context, name string) error {
 	if o == nil || o.closed || o.overlay == nil || o.overlay.base == nil || o.overlay.base.reader == nil || o.overlay.base.collection == nil {
 		return ErrVectorIndexSnapshotMismatch

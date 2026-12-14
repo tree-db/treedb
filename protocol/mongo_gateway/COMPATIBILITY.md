@@ -346,7 +346,7 @@ below; its `currentOp` aggregate pipeline still uses an unsupported stage.
 |---|---|---|
 | `cmd/mongo_gateway_bench -client-mode direct` | `benchmark-only` | Bypasses Mongo wire/driver to measure collection-engine ceiling. |
 | `raw-wire` and `raw-wire-tcp-pipeline` modes | `benchmark-only` | Estimate gateway/server ceiling without official driver CRUD helper overhead. |
-| `fastclient` package | `benchmark-only` | Narrow raw BSON helper for focused benchmark paths. |
+| `fastclient` package (in `tree-db/treedb-bench`) | `benchmark-only` | Narrow raw BSON helper for focused benchmark paths (`github.com/tree-db/treedb-bench/internal/mongofastclient`). |
 | `scripts/mongo_gateway_compat_smoke.sh` | `benchmark-only` | Sprint-friendly TreeDB-vs-Mongo smoke wrapper around `mongo_gateway_compare.sh`; nonzero exit means the compared workload failed. |
 | `cmd/mongo_gateway_bench -wave-d-phases` | `benchmark-only` | End-to-end Wave D Mongo wire benchmark suite (`wave_d_txn_transfer`, `wave_d_retryable_replay`, `wave_d_change_stream_e2e`). |
 

@@ -9,7 +9,7 @@ TreeDB is **pre-alpha**: these APIs may change without migration guarantees.
 
 ## Package seam
 
-`TreeDB/collections/chunking` is a pure, stdlib-only package.
+`collections/chunking` is a pure, stdlib-only package.
 
 ```go
 import "treedb.dev/collections/chunking"
@@ -83,7 +83,7 @@ chunks, err := chunking.SplitChunks("parent-doc-id", sourceText, cfg)
 Because `chunking.Config.Size` is measured in **runes** while embedding models
 truncate inputs by **tokens**, pairing an oversized chunk length (for example
 `Size: 3000`) with a 512-token embedder silently drops the tail of every chunk.
-`TreeDB/collections/embedding` provides a stdlib-only, fail-closed budget seam:
+`collections/embedding` provides a stdlib-only, fail-closed budget seam:
 
 - `embedding.ContextWindowReporter` (`MaxContextTokens() int`) is an optional
   interface implemented by embedders with a known token limit.

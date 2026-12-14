@@ -1,8 +1,8 @@
 # TreeDB Pure-Go SQL Quickstart
 
-`TreeDB/sql` provides a pure-Go (`CGO_ENABLED=0`, zero external SQL dependencies)
+`sql` provides a pure-Go (`CGO_ENABLED=0`, zero external SQL dependencies)
 analytical, document, and hybrid AI SQL compiler and `database/sql/driver`
-backed directly by `TreeDB/query` and `TreeDB/collections`.
+backed directly by `query` and `collections`.
 
 TreeDB is **pre-alpha**. Public SQL dialect coverage, `EXPLAIN` output columns,
 and collection storage APIs may evolve without backward-compatibility guarantees.
@@ -103,7 +103,7 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
 - **Typed storage & column sidecars**: `GROUP BY` and `ORDER BY ... LIMIT N`
   queries automatically lower onto column sidecars (`RouteColumnSidecar`),
   covering indexes (`RouteCoveringIndex`), or late-materialized Top-N
-  (`RouteLateMaterializedTopN`) via `TreeDB/query`.
+  (`RouteLateMaterializedTopN`) via `query`.
 - **Hybrid AI search**:
   - BM25F text search: `WHERE MATCH(field_or_index, ?)` with `BM25_SCORE()`.
   - Filtered vector ANN: `VECTOR_DISTANCE(field_or_index, ? [, 'cosine'|'l2'|'ip'])`
@@ -134,7 +134,7 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
 
 ## Transactions (MVCC Snapshot Isolation)
 
-`TreeDB/sql` supports single-node COW MVCC transactions backed by
+`sql` supports single-node COW MVCC transactions backed by
 `CollectionManager.BeginTransaction` via both Go's `database/sql` transaction
 API and standalone SQL transaction control statements:
 
@@ -181,7 +181,7 @@ if err := tx.Commit(); err != nil {
 
 ## Fail-Closed Dialect & Transaction Boundaries
 
-`TreeDB/sql` fails closed with `ErrUnsupportedSQL` for constructs outside the
+`sql` fails closed with `ErrUnsupportedSQL` for constructs outside the
 embedded analytical/document subset:
 
 - Recursive CTEs (`WITH RECURSIVE ...`)

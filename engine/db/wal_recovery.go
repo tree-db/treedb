@@ -309,10 +309,6 @@ func legacyCachedRedoJournalReplaySegments(db *DB, segments []logSegment, maxSeg
 	return segments, false, nil
 }
 
-func segmentHasReplayableLegacyBatch(seg logSegment, maxSegmentBytes int64) (bool, error) {
-	return segmentHasReplayableLegacyBatchWithCipher(seg, maxSegmentBytes, nil)
-}
-
 func segmentHasReplayableLegacyBatchWithCipher(seg logSegment, maxSegmentBytes int64, fc *crypto.FrameCipher) (bool, error) {
 	r, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{
 		MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),

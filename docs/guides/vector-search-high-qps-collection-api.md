@@ -278,7 +278,7 @@ TREEDB_VECTOR_BENCH_DOCS=10000 TREEDB_VECTOR_BENCH_DIMS=64 \
   TREEDB_VECTOR_BENCH_M=16 TREEDB_VECTOR_BENCH_EF_CONSTRUCTION=128 \
   TREEDB_VECTOR_BENCH_EF_SEARCH=128 TREEDB_VECTOR_BENCH_TOPK=10 \
   TREEDB_VECTOR_BENCH_QUERIES=16 \
-  go test -tags usearch_bench ./TreeDB/collections -run '^$' \
+  go test -tags usearch_bench ./collections -run '^$' \
   -bench '^BenchmarkCollectionVectorUSearchProductionCompare/TreeDB_CollectionSearchVectorIndexNoDocsOneShot$' \
   -benchmem -benchtime=100000x -count=1 -cpu=1 \
   -cpuprofile /tmp/treedb_collection_searchvector_c1.pprof

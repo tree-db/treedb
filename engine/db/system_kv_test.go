@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
+	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"

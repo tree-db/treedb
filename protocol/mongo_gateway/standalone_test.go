@@ -1061,7 +1061,7 @@ func TestStandaloneServerGoRunHelp(t *testing.T) {
 			name: "repo root documented path",
 			dir:  "../..",
 			prog: "go",
-			args: []string{"run", "./TreeDB/mongo_gateway/server.go", "-help"},
+			args: []string{"run", "./protocol/mongo_gateway/server.go", "-help"},
 		},
 	}
 	for _, tc := range cases {

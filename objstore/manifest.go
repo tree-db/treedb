@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
+	"github.com/tree-db/compress/zstd"
 	treedb "treedb.dev"
 	"treedb.dev/engine/db"
 )

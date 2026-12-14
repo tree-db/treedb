@@ -71,14 +71,26 @@ const (
 	radixAggFastAllInt
 )
 
+const (
+	radixKeyRoleInt0    uint8 = 0
+	radixKeyRoleInt1    uint8 = 1
+	radixKeyRoleStr     uint8 = 2
+	radixKeyRoleDerived uint8 = 3 // pure deterministic expression solely of intKeys[0] (radixShapeInt64)
+)
+
 type radixGroupByPlan struct {
-	shape               radixKeyShape
-	numIntKeys          int
-	hasStrKey           bool
-	intKeys             [2]radixIntKeySource
-	strKeySlot          int
-	origKeyRole         []uint8 // 0=int0, 1=int1, 2=str; length == len(cp.groupKeys)
-	aggs                []radixAggSpec
+	shape                 radixKeyShape
+	numIntKeys            int
+	hasStrKey             bool
+	intKeys               [2]radixIntKeySource
+	strKeySlot            int
+	origKeyRole           []uint8 // 0=int0, 1=int1, 2=str, 3=derived(int0); length == len(cp.groupKeys)
+	hasDerivedKeys        bool
+	derivedKeysInfallible bool
+	derivedSafeMin        int64
+	derivedSafeMax        int64
+	derivedKeyExpr        []*CompiledExpr // len == len(origKeyRole); non-nil when origKeyRole[i] == radixKeyRoleDerived; references base int64 key at slot 0
+	aggs                  []radixAggSpec
 	aggInputs           []radixAggInput
 	aggFastKind         radixAggFastKind
 	allAggNullMask      uint64 // bitwise OR of spec.nullBit for all aggs
@@ -156,7 +168,7 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 		return nil, false
 	}
 	numKeys := len(cp.groupKeys)
-	if numKeys < 1 || numKeys > 3 {
+	if numKeys < 1 || numKeys > 64 {
 		return nil, false
 	}
 
@@ -185,23 +197,44 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 		}
 	}
 
-	// Validate optional PreProject entries: only allow safe direct field-refs or
-	// supported EXTRACT expressions so we never bypass side-effecting/erroring
+	// Validate optional PreProject entries: allow safe direct field-refs,
+	// supported EXTRACT expressions, or pure deterministic expressions over a
+	// single valid typed integer columnar slot (for functional-dependency
+	// group-key elimination) so we never bypass side-effecting/erroring
 	// PreProject expressions.
 	var preProjBySlot map[int]*CompiledExpr
+	var preProjDerivedSlots []int
 	if len(cp.preProject) > 0 {
 		preProjBySlot = make(map[int]*CompiledExpr, len(cp.preProject))
 		for _, pp := range cp.preProject {
 			if pp.expr == nil {
 				return nil, false
 			}
-			if pp.expr.kind == ExprFieldRef && pp.expr.slotIdx >= 0 && pp.expr.slotIdx < nCols && len(pp.expr.subPath) == 0 && colValid[pp.expr.slotIdx] {
-				preProjBySlot[pp.slotIdx] = pp.expr
+			resolved, ok := resolveRadixPreProjectExpr(pp.expr, preProjBySlot, 0)
+			if !ok || resolved == nil {
+				return nil, false
+			}
+			if resolved.kind == ExprFieldRef && resolved.slotIdx >= 0 && resolved.slotIdx < nCols && len(resolved.subPath) == 0 && colValid[resolved.slotIdx] {
+				preProjBySlot[pp.slotIdx] = resolved
 				continue
 			}
-			if _, ok := matchRadixExtractIntExpr(pp.expr, nCols, colValid, colTypes); ok {
-				preProjBySlot[pp.slotIdx] = pp.expr
+			if _, ok := matchRadixExtractIntExpr(resolved, nCols, colValid, colTypes); ok {
+				preProjBySlot[pp.slotIdx] = resolved
 				continue
+			}
+			if cp.opts.NullSemantics == NullSemanticsSQL {
+				if baseSlot, ok := matchRadixSingleIntDerivedExpr(resolved, nCols, colValid, colTypes); ok {
+					preProjBySlot[pp.slotIdx] = resolved
+					if baseSlot >= 0 {
+						remapped := remapRadixExprBaseSlotToZero(resolved, baseSlot)
+						if inf, _, _ := radixDerivedSafeRange(remapped, colTypes[baseSlot]); !inf {
+							preProjDerivedSlots = append(preProjDerivedSlots, pp.slotIdx)
+						}
+					} else {
+						preProjDerivedSlots = append(preProjDerivedSlots, pp.slotIdx)
+					}
+					continue
+				}
 			}
 			return nil, false
 		}
@@ -212,16 +245,38 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 		origKeyRole: make([]uint8, numKeys),
 	}
 
+	resolvedKeys := make([]*CompiledExpr, numKeys)
 	for i, gk := range cp.groupKeys {
 		ke := gk.expr
 		if ke == nil {
 			return nil, false
 		}
-		if ke.kind == ExprFieldRef && len(ke.subPath) == 0 && preProjBySlot != nil {
-			if ppExpr, ok := preProjBySlot[ke.slotIdx]; ok {
-				ke = ppExpr
+		if preProjBySlot != nil {
+			rke, ok := resolveRadixPreProjectExpr(ke, preProjBySlot, 0)
+			if !ok || rke == nil {
+				return nil, false
 			}
+			ke = rke
 		}
+		resolvedKeys[i] = ke
+	}
+
+	// Functional-dependency group-key elimination: when the GROUP BY key list
+	// contains a base typed integer column c alongside deterministic pure
+	// expressions solely of c and constants (e.g. GROUP BY c, c-1, c-2, c-3),
+	// group by c alone on the single-int64 radix fast path (radixShapeInt64)
+	// and evaluate the derived key expressions once per surviving output group.
+	if cp.opts.NullSemantics == NullSemanticsSQL && numKeys >= 2 {
+		if tryCompileRadixFuncDepInt64Keys(plan, resolvedKeys, nCols, colValid, colTypes) {
+			goto keysClassified
+		}
+	}
+
+	if numKeys > 3 {
+		return nil, false
+	}
+
+	for i, ke := range resolvedKeys {
 		if ke.kind == ExprFieldRef && ke.slotIdx >= 0 && ke.slotIdx < nCols && len(ke.subPath) == 0 && colValid[ke.slotIdx] {
 			vt := colTypes[ke.slotIdx]
 			if isRadixIntColumnType(vt) {
@@ -240,7 +295,7 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 				}
 				plan.hasStrKey = true
 				plan.strKeySlot = ke.slotIdx
-				plan.origKeyRole[i] = 2
+				plan.origKeyRole[i] = radixKeyRoleStr
 				continue
 			}
 			return nil, false
@@ -256,6 +311,30 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 			continue
 		}
 		return nil, false
+	}
+
+keysClassified:
+	// Ensure no potentially-erroring derived PreProject slot is silently bypassed
+	// without being evaluated/validated as a derived group key (including via
+	// transitive PreProject references such as scaled -> shifted).
+	if len(preProjDerivedSlots) > 0 {
+		if !plan.hasDerivedKeys {
+			return nil, false
+		}
+		usedSlots := make(map[int]bool, len(cp.groupKeys)+len(cp.preProject))
+		for _, gk := range cp.groupKeys {
+			collectCompiledExprSlots(gk.expr, usedSlots)
+		}
+		for i := len(cp.preProject) - 1; i >= 0; i-- {
+			if usedSlots[cp.preProject[i].slotIdx] {
+				collectCompiledExprSlots(cp.preProject[i].expr, usedSlots)
+			}
+		}
+		for _, slot := range preProjDerivedSlots {
+			if !usedSlots[slot] {
+				return nil, false
+			}
+		}
 	}
 
 	switch {
@@ -506,6 +585,418 @@ func matchRadixExtractIntExpr(
 		}, true
 	}
 	return radixIntKeySource{}, false
+}
+
+// resolveRadixPreProjectExpr recursively substitutes PreProject slot references
+// (with empty subPath) so chained PreProject expressions resolve to underlying
+// typed columnar slots.
+func resolveRadixPreProjectExpr(ce *CompiledExpr, preProj map[int]*CompiledExpr, depth int) (*CompiledExpr, bool) {
+	if ce == nil || len(preProj) == 0 {
+		return ce, true
+	}
+	if depth > 16 {
+		return nil, false
+	}
+	switch ce.kind {
+	case ExprFieldRef:
+		if len(ce.subPath) == 0 {
+			if pp, ok := preProj[ce.slotIdx]; ok {
+				return pp, true
+			}
+		}
+		return ce, true
+	case ExprLiteral:
+		return ce, true
+	case ExprUnary:
+		ch, ok := resolveRadixPreProjectExpr(ce.child, preProj, depth+1)
+		if !ok {
+			return nil, false
+		}
+		if ch == ce.child {
+			return ce, true
+		}
+		cp := *ce
+		cp.child = ch
+		return &cp, true
+	case ExprBinary:
+		l, ok := resolveRadixPreProjectExpr(ce.left, preProj, depth+1)
+		if !ok {
+			return nil, false
+		}
+		r, ok := resolveRadixPreProjectExpr(ce.right, preProj, depth+1)
+		if !ok {
+			return nil, false
+		}
+		if l == ce.left && r == ce.right {
+			return ce, true
+		}
+		cp := *ce
+		cp.left = l
+		cp.right = r
+		return &cp, true
+	case ExprFunc:
+		var newArgs []*CompiledExpr
+		for i, a := range ce.args {
+			ra, ok := resolveRadixPreProjectExpr(a, preProj, depth+1)
+			if !ok {
+				return nil, false
+			}
+			if ra != a && newArgs == nil {
+				newArgs = make([]*CompiledExpr, len(ce.args))
+				copy(newArgs, ce.args[:i])
+			}
+			if newArgs != nil {
+				newArgs[i] = ra
+			}
+		}
+		if newArgs == nil {
+			return ce, true
+		}
+		cp := *ce
+		cp.args = newArgs
+		return &cp, true
+	default:
+		return ce, true
+	}
+}
+
+func isRadixPureDerivedUnaryOp(op UnaryOp) bool {
+	switch op {
+	case OpNeg, OpBitNot, OpNot, OpIsNull, OpIsNotNull:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRadixPureDerivedBinaryOp(op BinaryOp) bool {
+	switch op {
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod,
+		OpBitAnd, OpBitOr, OpBitXor,
+		OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte,
+		OpIsDistinctFrom, OpIsNotDistinctFrom,
+		OpAnd, OpOr:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRadixPureDerivedFunc(fn funcID) bool {
+	switch fn {
+	case fnAbs, fnCoalesce, fnNullIf, fnCase, fnCond:
+		return true
+	default:
+		return false
+	}
+}
+
+// isRadixPureDerivedIntExpr reports whether ce is a pure deterministic
+// expression referencing ONLY baseSlot (with empty subPath) and constants.
+func isRadixPureDerivedIntExpr(ce *CompiledExpr, baseSlot int) bool {
+	if ce == nil {
+		return false
+	}
+	switch ce.kind {
+	case ExprLiteral:
+		return true
+	case ExprFieldRef:
+		return ce.slotIdx == baseSlot && len(ce.subPath) == 0
+	case ExprUnary:
+		return isRadixPureDerivedUnaryOp(ce.unOp) && isRadixPureDerivedIntExpr(ce.child, baseSlot)
+	case ExprBinary:
+		return !ce.matchArrayElem && !ce.mongoTypeBracket &&
+			isRadixPureDerivedBinaryOp(ce.binOp) &&
+			isRadixPureDerivedIntExpr(ce.left, baseSlot) &&
+			isRadixPureDerivedIntExpr(ce.right, baseSlot)
+	case ExprFunc:
+		if !isRadixPureDerivedFunc(ce.fn) {
+			return false
+		}
+		for _, a := range ce.args {
+			if !isRadixPureDerivedIntExpr(a, baseSlot) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// matchRadixSingleIntDerivedExpr reports whether ce is a pure deterministic
+// expression referencing at most one valid typed integer columnar slot.
+func matchRadixSingleIntDerivedExpr(
+	ce *CompiledExpr,
+	nCols int,
+	colValid []bool,
+	colTypes []collections.ColumnStoreValueType,
+) (int, bool) {
+	foundSlot := -1
+	var walk func(e *CompiledExpr) bool
+	walk = func(e *CompiledExpr) bool {
+		if e == nil {
+			return false
+		}
+		switch e.kind {
+		case ExprLiteral:
+			return true
+		case ExprFieldRef:
+			if len(e.subPath) != 0 || e.slotIdx < 0 || e.slotIdx >= nCols || !colValid[e.slotIdx] || !isRadixIntColumnType(colTypes[e.slotIdx]) {
+				return false
+			}
+			if foundSlot == -1 {
+				foundSlot = e.slotIdx
+			} else if foundSlot != e.slotIdx {
+				return false
+			}
+			return true
+		case ExprUnary:
+			return isRadixPureDerivedUnaryOp(e.unOp) && walk(e.child)
+		case ExprBinary:
+			return !e.matchArrayElem && !e.mongoTypeBracket &&
+				isRadixPureDerivedBinaryOp(e.binOp) && walk(e.left) && walk(e.right)
+		case ExprFunc:
+			if !isRadixPureDerivedFunc(e.fn) {
+				return false
+			}
+			for _, a := range e.args {
+				if !walk(a) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if !walk(ce) {
+		return -1, false
+	}
+	return foundSlot, true
+}
+
+func remapRadixExprBaseSlotToZero(ce *CompiledExpr, baseSlot int) *CompiledExpr {
+	if ce == nil {
+		return nil
+	}
+	switch ce.kind {
+	case ExprLiteral:
+		return ce
+	case ExprFieldRef:
+		if ce.slotIdx == 0 {
+			return ce
+		}
+		cp := *ce
+		cp.slotIdx = 0
+		return &cp
+	case ExprUnary:
+		cp := *ce
+		cp.child = remapRadixExprBaseSlotToZero(ce.child, baseSlot)
+		return &cp
+	case ExprBinary:
+		cp := *ce
+		cp.left = remapRadixExprBaseSlotToZero(ce.left, baseSlot)
+		cp.right = remapRadixExprBaseSlotToZero(ce.right, baseSlot)
+		return &cp
+	case ExprFunc:
+		cp := *ce
+		cp.args = make([]*CompiledExpr, len(ce.args))
+		for i, a := range ce.args {
+			cp.args[i] = remapRadixExprBaseSlotToZero(a, baseSlot)
+		}
+		return &cp
+	default:
+		return ce
+	}
+}
+
+func radixIntColumnBounds(vt collections.ColumnStoreValueType) (int64, int64) {
+	switch vt {
+	case collections.ColumnStoreValueInt8:
+		return math.MinInt8, math.MaxInt8
+	case collections.ColumnStoreValueInt16:
+		return math.MinInt16, math.MaxInt16
+	case collections.ColumnStoreValueInt32:
+		return math.MinInt32, math.MaxInt32
+	case collections.ColumnStoreValueUint8:
+		return 0, math.MaxUint8
+	case collections.ColumnStoreValueUint16:
+		return 0, math.MaxUint16
+	case collections.ColumnStoreValueUint32:
+		return 0, math.MaxUint32
+	default:
+		return math.MinInt64, math.MaxInt64
+	}
+}
+
+// radixDerivedSafeRange determines whether a slot-0-remapped derived expression
+// is guaranteed infallible across all values of baseType, or returns a
+// conservative [safeMin, safeMax] int64 range where it cannot error.
+// An empty range (safeMin > safeMax) indicates every non-null key must be validated.
+func radixDerivedSafeRange(ce *CompiledExpr, baseType collections.ColumnStoreValueType) (infallible bool, safeMin, safeMax int64) {
+	colMin, colMax := radixIntColumnBounds(baseType)
+	if ce == nil {
+		return true, math.MinInt64, math.MaxInt64
+	}
+	switch ce.kind {
+	case ExprFieldRef, ExprLiteral:
+		return true, math.MinInt64, math.MaxInt64
+	case ExprUnary:
+		if ce.child != nil && (ce.child.kind == ExprFieldRef || ce.child.kind == ExprLiteral) {
+			switch ce.unOp {
+			case OpNeg, OpBitNot, OpNot, OpIsNull, OpIsNotNull:
+				return true, math.MinInt64, math.MaxInt64
+			}
+		}
+		return false, 1, 0
+	case ExprBinary:
+		if ce.left == nil || ce.right == nil {
+			return false, 1, 0
+		}
+		switch ce.binOp {
+		case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIsDistinctFrom, OpIsNotDistinctFrom, OpAnd, OpOr:
+			lInf, lMin, lMax := radixDerivedSafeRange(ce.left, baseType)
+			rInf, rMin, rMax := radixDerivedSafeRange(ce.right, baseType)
+			if lInf && rInf {
+				return true, math.MinInt64, math.MaxInt64
+			}
+			sMin := max(lMin, rMin)
+			sMax := min(lMax, rMax)
+			return colMin >= sMin && colMax <= sMax && sMin <= sMax, sMin, sMax
+		}
+		// Fast exact bounds for 1-level arithmetic (c op k) and (k op c) with KindInt64 constant k.
+		var k int64
+		cLeft := ce.left.kind == ExprFieldRef && ce.right.kind == ExprLiteral && ce.right.lit.Kind == KindInt64
+		cRight := ce.right.kind == ExprFieldRef && ce.left.kind == ExprLiteral && ce.left.lit.Kind == KindInt64
+		if !cLeft && !cRight {
+			return false, 1, 0
+		}
+		if cLeft {
+			k = ce.right.lit.I64
+		} else {
+			k = ce.left.lit.I64
+		}
+		switch ce.binOp {
+		case OpAdd:
+			// Under SQL semantics, positive int64 overflow promotes to Uint64 (never errors);
+			// negative overflow errors iff c < MinInt64 - k (when k < 0).
+			if k >= 0 {
+				return true, math.MinInt64, math.MaxInt64
+			}
+			sMin := math.MinInt64 - k
+			return colMin >= sMin, sMin, math.MaxInt64
+		case OpSub:
+			if cLeft {
+				// c - k: negative overflow errors iff k > 0 && c < MinInt64 + k.
+				if k <= 0 {
+					return true, math.MinInt64, math.MaxInt64
+				}
+				sMin := math.MinInt64 + k
+				return colMin >= sMin, sMin, math.MaxInt64
+			}
+			// k - c: negative overflow errors iff c > 0 && k < MinInt64 + c (impossible when k >= -1).
+			if k >= -1 {
+				return true, math.MinInt64, math.MaxInt64
+			}
+			sMax := k - math.MinInt64 // positive, <= MaxInt64 - 1
+			return colMax <= sMax, math.MinInt64, sMax
+		case OpMul:
+			if k == 0 || k == 1 || k == -1 {
+				return true, math.MinInt64, math.MaxInt64
+			}
+			var sMin, sMax int64
+			if k > 1 {
+				sMin = math.MinInt64 / k
+				sMax = math.MaxInt64 / k
+			} else {
+				// k < -1
+				sMin = math.MaxInt64 / k // negative
+				sMax = -(math.MaxInt64 / (-k))
+				if sMax < 0 {
+					sMax = -sMax
+				}
+			}
+			return colMin >= sMin && colMax <= sMax, sMin, sMax
+		case OpBitAnd, OpBitOr, OpBitXor:
+			return true, math.MinInt64, math.MaxInt64
+		default:
+			return false, 1, 0
+		}
+	default:
+		return false, 1, 0
+	}
+}
+
+// tryCompileRadixFuncDepInt64Keys attempts to collapse a multi-key GROUP BY
+// containing a base typed integer column c and deterministic pure expressions
+// solely of c and constants (e.g. GROUP BY c, c-1, c-2, c-3) onto the
+// single-int64 radix fast path (radixShapeInt64).
+func tryCompileRadixFuncDepInt64Keys(
+	plan *radixGroupByPlan,
+	resolvedKeys []*CompiledExpr,
+	nCols int,
+	colValid []bool,
+	colTypes []collections.ColumnStoreValueType,
+) bool {
+	baseSlot := -1
+	for _, ke := range resolvedKeys {
+		if ke != nil && ke.kind == ExprFieldRef && ke.slotIdx >= 0 && ke.slotIdx < nCols && len(ke.subPath) == 0 && colValid[ke.slotIdx] && isRadixIntColumnType(colTypes[ke.slotIdx]) {
+			baseSlot = ke.slotIdx
+			break
+		}
+	}
+	if baseSlot < 0 {
+		return false
+	}
+
+	hasDerived := false
+	for _, ke := range resolvedKeys {
+		if ke.kind == ExprFieldRef && ke.slotIdx == baseSlot && len(ke.subPath) == 0 {
+			continue
+		}
+		if !isRadixPureDerivedIntExpr(ke, baseSlot) {
+			return false
+		}
+		hasDerived = true
+	}
+
+	// Either we have derived expressions (e.g. c-1, c-2, c-3) or duplicate base
+	// keys (e.g. GROUP BY c, c). Both collapse cleanly to radixShapeInt64.
+	plan.numIntKeys = 1
+	plan.intKeys[0] = radixIntKeySource{colSlot: baseSlot}
+	plan.hasDerivedKeys = hasDerived
+	if hasDerived {
+		plan.derivedKeyExpr = make([]*CompiledExpr, len(resolvedKeys))
+	}
+
+	baseType := colTypes[baseSlot]
+	allInf := true
+	safeMin := int64(math.MinInt64)
+	safeMax := int64(math.MaxInt64)
+	for i, ke := range resolvedKeys {
+		if ke.kind == ExprFieldRef && ke.slotIdx == baseSlot && len(ke.subPath) == 0 {
+			plan.origKeyRole[i] = radixKeyRoleInt0
+			continue
+		}
+		remapped := remapRadixExprBaseSlotToZero(ke, baseSlot)
+		plan.origKeyRole[i] = radixKeyRoleDerived
+		plan.derivedKeyExpr[i] = remapped
+		inf, sMin, sMax := radixDerivedSafeRange(remapped, baseType)
+		if !inf {
+			allInf = false
+			if sMin > safeMin {
+				safeMin = sMin
+			}
+			if sMax < safeMax {
+				safeMax = sMax
+			}
+		}
+	}
+	plan.derivedKeysInfallible = allInf
+	plan.derivedSafeMin = safeMin
+	plan.derivedSafeMax = safeMax
+	return true
 }
 
 // evalRadixExtractBytes mirrors CompiledExpr.evalExtract for string/bytes
@@ -3996,6 +4487,99 @@ func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) er
 			}
 			t.maxCountStar = maxCountStar
 		}
+		if packHdr && keyOffW == 1 && fixedW == 2 && preFixedW == 3 {
+			preBitMask := uint64(preFlag) << 56
+			for wi < wn {
+				if err := ctx.Err(); err != nil {
+					syncOut()
+					return err
+				}
+				blkEnd := wi + 8192
+				if blkEnd > wn {
+					blkEnd = wn
+				}
+				for wi < blkEnd {
+					h := words[wi]
+					k0 := int64(words[wi+1])
+					var rowCnt int64 = 1
+					isPre := preBitMask != 0 && h&preBitMask != 0
+					if isPre {
+						rowCnt = int64(words[wi+2])
+						wi += 3
+					} else {
+						wi += 2
+					}
+					isNull := uint8((h >> 56) & 1)
+					wantMeta := curGenHi | uint16(radixH2(h))
+					slot := h & mask
+					found := -1
+					for {
+						m := meta[slot]
+						if m&0xFF00 != curGenHi {
+							break
+						}
+						if m == wantMeta {
+							idx := slots[slot]
+							e := &entI64[idx]
+							if e.key == k0 && e.isNull == isNull {
+								found = int(idx)
+								break
+							}
+						}
+						slot = (slot + 1) & mask
+					}
+					if found >= 0 {
+						allSingleRow = false
+						c := counts[found] + rowCnt
+						counts[found] = c
+						if c > maxCountStar {
+							maxCountStar = c
+						}
+						continue
+					}
+					if count >= growAt || (budgetBytes > 0 && (count >= cap(entI64) || count >= cap(counts))) {
+						t.count = count
+						t.entI64 = entI64
+						t.counts = counts
+						if err := t.prepareInsertSlow(h, 0, &slot, &wantMeta); err != nil {
+							syncOut()
+							return err
+						}
+						curGenHi = uint16(t.gen) << 8
+						meta = t.slotMeta
+						slots = t.slots
+						mask = uint64(len(meta) - 1)
+						growAt = t.growAt
+					}
+					idx := count
+					count++
+					if idx < cap(entI64) {
+						entI64 = entI64[:idx+1]
+						entI64[idx] = radixEntryI64{key: k0, isNull: isNull}
+					} else {
+						entI64 = append(entI64, radixEntryI64{key: k0, isNull: isNull})
+					}
+					if idx < cap(counts) {
+						counts = counts[:idx+1]
+						counts[idx] = rowCnt
+					} else {
+						counts = append(counts, rowCnt)
+					}
+					meta[slot] = wantMeta
+					slots[slot] = uint32(idx)
+					if isPre {
+						if rowCnt != 1 {
+							allSingleRow = false
+						}
+						if rowCnt > maxCountStar {
+							maxCountStar = rowCnt
+						}
+					}
+				}
+			}
+			syncOut()
+			return nil
+		}
 		for wi < wn {
 			if rowIter&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -5813,7 +6397,49 @@ func (t *radixPartTable) finalizeAggValue(entryIdx, ai int) Value {
 	}
 }
 
-func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool) {
+// validateDerivedKeys verifies that no distinct key in t.entI64 triggers an
+// evaluation error (e.g. int64 overflow or division by zero) in any derived
+// functional-dependency key expression. Called only when plan.hasDerivedKeys &&
+// !plan.derivedKeysInfallible, before Top-K pruning can skip entries.
+func (t *radixPartTable) validateDerivedKeys(ctx context.Context, arena *ByteArena) error {
+	p := t.plan
+	if !p.hasDerivedKeys || p.derivedKeysInfallible {
+		return nil
+	}
+	safeMin := p.derivedSafeMin
+	safeMax := p.derivedSafeMax
+	var baseTup [1]Value
+	emptyMeta := RowMeta{}
+	for i := 0; i < t.count; i++ {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		e := &t.entI64[i]
+		if e.isNull == 0 && e.key >= safeMin && e.key <= safeMax {
+			continue
+		}
+		if e.isNull != 0 {
+			baseTup[0] = NullValue()
+		} else {
+			baseTup[0] = Int64Value(e.key)
+		}
+		for ki, role := range p.origKeyRole {
+			if role != radixKeyRoleDerived {
+				continue
+			}
+			if _, err := p.derivedKeyExpr[ki].Eval(baseTup[:], emptyMeta, arena, t.semantics); err != nil {
+				arena.Reset()
+				return err
+			}
+			arena.Reset()
+		}
+	}
+	return nil
+}
+
+func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool, arena *ByteArena) error {
 	p := t.plan
 	var k0Val, k1Val, strVal Value
 	switch p.shape {
@@ -5890,12 +6516,26 @@ func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool)
 	}
 
 	numKeys := len(p.origKeyRole)
+	var baseTup [1]Value
+	if p.hasDerivedKeys {
+		baseTup[0] = k0Val
+	}
+	emptyMeta := RowMeta{}
 	for i, role := range p.origKeyRole {
 		switch role {
-		case 0:
+		case radixKeyRoleInt0:
 			dst[i] = k0Val
-		case 1:
+		case radixKeyRoleInt1:
 			dst[i] = k1Val
+		case radixKeyRoleDerived:
+			v, err := p.derivedKeyExpr[i].Eval(baseTup[:], emptyMeta, arena, t.semantics)
+			if err != nil {
+				return err
+			}
+			if cloneStrings {
+				v = CloneValueOwned(v)
+			}
+			dst[i] = v
 		default:
 			dst[i] = strVal
 		}
@@ -5903,82 +6543,99 @@ func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool)
 	for ai := range p.aggs {
 		dst[numKeys+ai] = t.finalizeAggValue(entryIdx, ai)
 	}
+	return nil
 }
 
-func (t *radixPartTable) materializeEntryOwned(entryIdx int) []Value {
+func (t *radixPartTable) materializeEntryOwned(entryIdx int, arena *ByteArena) ([]Value, error) {
 	row := make([]Value, len(t.plan.origKeyRole)+len(t.plan.aggs))
-	t.fillTuple(entryIdx, row, true)
-	return row
+	err := t.fillTuple(entryIdx, row, true, arena)
+	if arena != nil && t.plan.hasDerivedKeys {
+		arena.Reset()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return row, nil
 }
 
 // readSlotValue reads a single group-tuple slot (group key or finalized aggregate)
 // without materializing the rest of the tuple. String keys are returned uncloned
 // (backed by t.strArena) matching fillTuple(..., false).
-func (t *radixPartTable) readSlotValue(entryIdx, slot int) Value {
+func (t *radixPartTable) readSlotValue(entryIdx, slot int, arena *ByteArena) (Value, error) {
 	p := t.plan
 	numKeys := len(p.origKeyRole)
 	if slot >= numKeys {
-		return t.finalizeAggValue(entryIdx, slot-numKeys)
+		return t.finalizeAggValue(entryIdx, slot-numKeys), nil
 	}
 	role := p.origKeyRole[slot]
+	if role == radixKeyRoleDerived {
+		e := &t.entI64[entryIdx]
+		var baseTup [1]Value
+		if e.isNull != 0 {
+			baseTup[0] = NullValue()
+		} else {
+			baseTup[0] = Int64Value(e.key)
+		}
+		return p.derivedKeyExpr[slot].Eval(baseTup[:], RowMeta{}, arena, t.semantics)
+	}
 	switch p.shape {
 	case radixShapeInt64:
 		e := &t.entI64[entryIdx]
 		if e.isNull != 0 {
-			return NullValue()
+			return NullValue(), nil
 		}
-		return Int64Value(e.key)
+		return Int64Value(e.key), nil
 	case radixShapeInt64Pair:
 		e := &t.entPair[entryIdx]
 		if role == 0 {
 			if e.nullMask&1 != 0 {
-				return NullValue()
+				return NullValue(), nil
 			}
-			return Int64Value(e.k0)
+			return Int64Value(e.k0), nil
 		}
 		if e.nullMask&2 != 0 {
-			return NullValue()
+			return NullValue(), nil
 		}
-		return Int64Value(e.k1)
+		return Int64Value(e.k1), nil
 	case radixShapeString:
 		e := &t.entStr[entryIdx]
 		if e.isNull != 0 {
-			return NullValue()
+			return NullValue(), nil
 		}
-		return StringBytesValue(t.entryStrBytes(e.off, e.length))
+		return StringBytesValue(t.entryStrBytes(e.off, e.length)), nil
 	case radixShapeInt64String:
 		e := &t.entI64Str[entryIdx]
 		if role == 0 {
 			if e.nullMask&1 != 0 {
-				return NullValue()
+				return NullValue(), nil
 			}
-			return Int64Value(e.k0)
+			return Int64Value(e.k0), nil
 		}
 		if e.nullMask&2 != 0 {
-			return NullValue()
+			return NullValue(), nil
 		}
-		return StringBytesValue(t.entryStrBytes(e.off, e.length))
+		return StringBytesValue(t.entryStrBytes(e.off, e.length)), nil
 	case radixShapeInt64Int64String:
 		e := &t.entI64I64Str[entryIdx]
 		switch role {
 		case 0:
 			if e.nullMask&1 != 0 {
-				return NullValue()
+				return NullValue(), nil
 			}
-			return Int64Value(e.k0)
+			return Int64Value(e.k0), nil
 		case 1:
 			if e.nullMask&2 != 0 {
-				return NullValue()
+				return NullValue(), nil
 			}
-			return Int64Value(e.k1)
+			return Int64Value(e.k1), nil
 		default:
 			if e.nullMask&4 != 0 {
-				return NullValue()
+				return NullValue(), nil
 			}
-			return StringBytesValue(t.entryStrBytes(e.off, e.length))
+			return StringBytesValue(t.entryStrBytes(e.off, e.length)), nil
 		}
 	}
-	return NullValue()
+	return NullValue(), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -6904,9 +7561,20 @@ func (c *radixPhase2Collector) harvestTable(
 		return nil
 	}
 	c.totalGroups.Add(int64(n))
+	if tbl.plan.hasDerivedKeys && !tbl.plan.derivedKeysInfallible {
+		if err := tbl.validateDerivedKeys(ctx, &scratch.RowArena); err != nil {
+			return err
+		}
+	}
 	cp := c.cp
 	numCols := len(tbl.plan.origKeyRole) + len(tbl.plan.aggs)
-	tupScratch := make([]Value, numCols)
+	var tupStack [16]Value
+	var tupScratch []Value
+	if numCols <= len(tupStack) {
+		tupScratch = tupStack[:numCols]
+	} else {
+		tupScratch = make([]Value, numCols)
+	}
 	emptyMeta := RowMeta{}
 
 	switch c.mode {
@@ -6925,7 +7593,10 @@ func (c *radixPhase2Collector) harvestTable(
 				break
 			}
 			if cp.havingExpr != nil {
-				tbl.fillTuple(i, tupScratch, false)
+				if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
+					scratch.RowArena.Reset()
+					return err
+				}
 				ok, err := cp.havingExpr.EvalBool(tupScratch, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 				scratch.RowArena.Reset()
 				if err != nil {
@@ -6935,7 +7606,10 @@ func (c *radixPhase2Collector) harvestTable(
 					continue
 				}
 			}
-			row := tbl.materializeEntryOwned(i)
+			row, err := tbl.materializeEntryOwned(i, &scratch.RowArena)
+			if err != nil {
+				return err
+			}
 			localMem += tupleOwnedBytes(row)
 			local = append(local, row)
 			if c.foundGroups.Add(1) >= keep64 {
@@ -6964,13 +7638,19 @@ func (c *radixPhase2Collector) harvestTable(
 		if n < localCap {
 			localCap = n
 		}
-		keyScratch := make([]Value, len(cp.orderBy))
+		var keyStack [8]Value
+		var keyScratch []Value
+		if len(cp.orderBy) <= len(keyStack) {
+			keyScratch = keyStack[:len(cp.orderBy)]
+		} else {
+			keyScratch = make([]Value, len(cp.orderBy))
+		}
 		type localTopK struct {
 			entryIdx  int
 			orderKeys []Value
 			keyBytes  int64
 		}
-		lh := make([]localTopK, 0, localCap)
+		var lh []localTopK
 		worse := func(i, j int) bool {
 			return c.compareTopK(lh[i].orderKeys, partSeq, lh[i].entryIdx, lh[j].orderKeys, partSeq, lh[j].entryIdx) > 0
 		}
@@ -7048,12 +7728,14 @@ func (c *radixPhase2Collector) harvestTable(
 					}
 				} else if slot >= 0 && slot < numKeys {
 					switch tbl.plan.origKeyRole[slot] {
-					case 0:
+					case radixKeyRoleInt0:
 						pruneKind = pruneKeyInt0
-					case 1:
+					case radixKeyRoleInt1:
 						pruneKind = pruneKeyInt1
-					default:
+					case radixKeyRoleStr:
 						pruneKind = pruneKeyStr
+					default:
+						pruneKind = pruneNone
 					}
 				}
 			}
@@ -7468,7 +8150,10 @@ func (c *radixPhase2Collector) harvestTable(
 			}
 
 			if cp.havingExpr != nil {
-				tbl.fillTuple(i, tupScratch, false)
+				if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
+					scratch.RowArena.Reset()
+					return err
+				}
 				ok, err := cp.havingExpr.EvalBool(tupScratch, emptyMeta, &scratch.RowArena, sem)
 				scratch.RowArena.Reset()
 				if err != nil {
@@ -7487,10 +8172,18 @@ func (c *radixPhase2Collector) harvestTable(
 				}
 			} else if allDirectOrder {
 				for oi, ob := range cp.orderBy {
-					keyScratch[oi] = tbl.readSlotValue(i, ob.expr.slotIdx)
+					v, err := tbl.readSlotValue(i, ob.expr.slotIdx, &scratch.RowArena)
+					if err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+					keyScratch[oi] = v
 				}
 			} else {
-				tbl.fillTuple(i, tupScratch, false)
+				if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
+					scratch.RowArena.Reset()
+					return err
+				}
 				for oi, ob := range cp.orderBy {
 					v, err := ob.expr.Eval(tupScratch, emptyMeta, &scratch.RowArena, sem)
 					if err != nil {
@@ -7501,13 +8194,16 @@ func (c *radixPhase2Collector) harvestTable(
 				}
 			}
 			if len(lh) < keep {
+				if lh == nil {
+					lh = make([]localTopK, 0, localCap)
+				}
 				owned := make([]Value, len(cp.orderBy))
 				kb := int64(len(owned)) * valueElemSize
 				for oi := range owned {
 					owned[oi] = CloneValueOwned(keyScratch[oi])
 					kb += ValueApproxBytes(owned[oi])
 				}
-				if !allDirectOrder || cp.havingExpr != nil {
+				if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys {
 					scratch.RowArena.Reset()
 				}
 				lhMem += kb
@@ -7536,7 +8232,7 @@ func (c *radixPhase2Collector) harvestTable(
 					owned[oi] = CloneValueOwned(keyScratch[oi])
 					newKB += ValueApproxBytes(owned[oi])
 				}
-				if !allDirectOrder || cp.havingExpr != nil {
+				if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys {
 					scratch.RowArena.Reset()
 				}
 				lhMem += newKB - lh[0].keyBytes
@@ -7564,7 +8260,7 @@ func (c *radixPhase2Collector) harvestTable(
 				if pruneKind != pruneNone {
 					refreshThresh(c.globalBound.Load())
 				}
-			} else if !allDirectOrder || cp.havingExpr != nil {
+			} else if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys {
 				scratch.RowArena.Reset()
 			}
 		}
@@ -7582,7 +8278,10 @@ func (c *radixPhase2Collector) harvestTable(
 					continue
 				}
 			}
-			row := tbl.materializeEntryOwned(item.entryIdx)
+			row, err := tbl.materializeEntryOwned(item.entryIdx, &scratch.RowArena)
+			if err != nil {
+				return err
+			}
 			winners = append(winners, radixTopKItem{
 				orderKeys: item.orderKeys,
 				row:       row,
@@ -7616,7 +8315,10 @@ func (c *radixPhase2Collector) harvestTable(
 				}
 			}
 			if cp.havingExpr != nil {
-				tbl.fillTuple(i, tupScratch, false)
+				if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
+					scratch.RowArena.Reset()
+					return err
+				}
 				ok, err := cp.havingExpr.EvalBool(tupScratch, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 				scratch.RowArena.Reset()
 				if err != nil {
@@ -7636,7 +8338,13 @@ func (c *radixPhase2Collector) harvestTable(
 			}
 			row := valSlab[slabPos : slabPos+numCols : slabPos+numCols]
 			slabPos += numCols
-			tbl.fillTuple(i, row, true)
+			if err := tbl.fillTuple(i, row, true, &scratch.RowArena); err != nil {
+				scratch.RowArena.Reset()
+				return err
+			}
+			if tbl.plan.hasDerivedKeys {
+				scratch.RowArena.Reset()
+			}
 			localMem += tupleOwnedBytes(row)
 			if c.maxMem > 0 && localMem > c.maxMem {
 				return ErrMemoryLimitExceeded
@@ -10998,6 +11706,115 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 	return rows, used, err
 }
 
+// granuleHasLeadingKeySample reports whether any visible row in batch has a
+// leading int64 key k0 whose hash lands in the leading-key sample partition
+// range [0, leadSampleLimit). Fails open (returns true) if colSlot is not a
+// materialized ProjectedColumnInt64 so the batch callback can trigger clean
+// fallback.
+func granuleHasLeadingKeySample(batch *collections.ProjectedColumnBatch, colSlot int, leadShift uint, leadSampleLimit uint64) bool {
+	if colSlot < 0 || colSlot >= len(batch.Columns) {
+		return true
+	}
+	c := &batch.Columns[colSlot]
+	if c.Kind != collections.ProjectedColumnInt64 || len(c.Int64s) != batch.Rows {
+		return true
+	}
+	vals := c.Int64s
+	vis := batch.Visible
+	valid := c.Valid
+	missing := c.Missing
+	if vis == nil && valid == nil && missing == nil {
+		for _, k0 := range vals {
+			if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+				return true
+			}
+		}
+		return false
+	}
+	nullInSample := radixHashInt64(0, true, 0)>>leadShift < leadSampleLimit
+	for r, k0 := range vals {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		if (missing != nil && missing[r]) || (valid != nil && !valid[r]) {
+			if nullInSample {
+				return true
+			}
+			continue
+		}
+		if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+			return true
+		}
+	}
+	return false
+}
+
+// filterRowsByLeadingKeySample selects visible (or already-filtered) rows whose
+// leading int64 key k0 hashes into [0, leadSampleLimit). When filtered is true,
+// dst may alias matched[:0] for zero-allocation in-place compaction.
+func filterRowsByLeadingKeySample(
+	batch *collections.ProjectedColumnBatch,
+	colSlot int,
+	leadShift uint,
+	leadSampleLimit uint64,
+	filtered bool,
+	matched []int,
+	dst []int,
+) []int {
+	c := &batch.Columns[colSlot]
+	vals := c.Int64s
+	valid := c.Valid
+	missing := c.Missing
+	nullInSample := radixHashInt64(0, true, 0)>>leadShift < leadSampleLimit
+	out := dst[:0]
+	if filtered {
+		if valid == nil && missing == nil {
+			for _, r := range matched {
+				if fmix64(uint64(vals[r]))>>leadShift < leadSampleLimit {
+					out = append(out, r)
+				}
+			}
+			return out
+		}
+		for _, r := range matched {
+			if (missing != nil && missing[r]) || (valid != nil && !valid[r]) {
+				if nullInSample {
+					out = append(out, r)
+				}
+				continue
+			}
+			if fmix64(uint64(vals[r]))>>leadShift < leadSampleLimit {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	vis := batch.Visible
+	if vis == nil && valid == nil && missing == nil {
+		for r, k0 := range vals {
+			if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	for r, k0 := range vals {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		if (missing != nil && missing[r]) || (valid != nil && !valid[r]) {
+			if nullInSample {
+				out = append(out, r)
+			}
+			continue
+		}
+		if fmix64(uint64(k0))>>leadShift < leadSampleLimit {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (cp *CompiledPlan) execRadixGroupByPass(
 	ctx context.Context,
 	plan *radixGroupByPlan,
@@ -11014,11 +11831,41 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	stats *ExecutionStats,
 ) ([]Row, bool, bool, error) {
 	isSampled := sampleParts > 0
+	// Leading-key hash sampling + PreFilterGranule for unordered GROUP BY
+	// k0, k1 ... LIMIT K (K <= 1024): push radixHashInt64(k0)>>leadShift < sampleParts
+	// into PreFilterGranule so non-sampled granules skip decoding secondary
+	// string/payload columns, and non-sampled rows in surviving granules skip
+	// secondary key hashing and aggregate column reads. Because every group
+	// with the same k0 lands in the same leading-key bucket, sampled groups
+	// receive 100% of their rows and exact global aggregates.
+	useLeadingKeySample := isSampled &&
+		keep <= 1024 &&
+		plan.numIntKeys >= 1 &&
+		!plan.intKeys[0].isExtract &&
+		(plan.shape != radixShapeInt64 || len(plan.aggInputs) > 0)
+
+	leadShift := uint(64 - bits.TrailingZeros(uint(numParts)))
+	leadSampleLimit := uint64(sampleParts)
 	activeParts := numParts
+	scatterShift := leadShift
 	if isSampled {
-		activeParts = sampleParts
+		if useLeadingKeySample {
+			// Ensure activeParts is a power of 2 so full-key scatter
+			// int(h>>scatterShift) maps 100% of leading-key-sampled rows into
+			// [0, activeParts) with uniform skew distribution.
+			ap := 1
+			for ap < sampleParts && ap < numParts {
+				ap <<= 1
+			}
+			if ap > numParts {
+				ap = numParts
+			}
+			activeParts = ap
+			scatterShift = uint(64 - bits.TrailingZeros(uint(activeParts)))
+		} else {
+			activeParts = sampleParts
+		}
 	}
-	shift := uint(64 - bits.TrailingZeros(uint(numParts)))
 
 	store := newRadixSpillStore(activeParts, maxMem, "")
 	defer store.Close()
@@ -11138,8 +11985,41 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		plan.shape == radixShapeInt64Int64String ||
 		(plan.numIntKeys >= 1 && plan.intKeys[0].isStrExtract) ||
 		(plan.numIntKeys >= 2 && plan.intKeys[1].isStrExtract)
-	usePreFilterGranule := preFilter != nil && !partDictBeneficial
-	useZeroCopyGranules := preFilter == nil && !partDictBeneficial && !(hasFastFilter && fastFilterHasDictPred(fastFilter))
+
+	var (
+		preCols             []string
+		usePreFilterGranule bool
+		preFilterCountsScan bool
+		leadPreSlot         = -1
+	)
+	if useLeadingKeySample {
+		leadName := cp.columnarFields[plan.intKeys[0].colSlot]
+		if preFilter != nil {
+			baseCols := preFilter.preFilterColumns()
+			preCols = make([]string, len(baseCols), len(baseCols)+1)
+			copy(preCols, baseCols)
+			for i, name := range preCols {
+				if name == leadName {
+					leadPreSlot = i
+					break
+				}
+			}
+			if leadPreSlot < 0 {
+				leadPreSlot = len(preCols)
+				preCols = append(preCols, leadName)
+			}
+		} else {
+			preCols = []string{leadName}
+			leadPreSlot = 0
+		}
+		usePreFilterGranule = true
+		preFilterCountsScan = true
+	} else {
+		usePreFilterGranule = preFilter != nil && !partDictBeneficial
+		preFilterCountsScan = preFilter != nil
+		preCols = preFilter.preFilterColumns()
+	}
+	useZeroCopyGranules := !usePreFilterGranule && preFilter == nil && !partDictBeneficial && !(hasFastFilter && fastFilterHasDictPred(fastFilter))
 
 	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
@@ -11149,9 +12029,36 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		SkipDictBytesMaterialization:  true,
 		PopulateDictHashes:            wantPopulateDictHashes(plan.hasStrKey),
 		ZeroCopyGranules:              useZeroCopyGranules,
-		PreFilterColumns:              preFilter.preFilterColumns(),
+		PreFilterColumns:              preCols,
 	}
-	if usePreFilterGranule {
+	if useLeadingKeySample {
+		if preFilter != nil {
+			basePreFn := preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
+			scanOpts.PreFilterGranule = func(workerID int, preBatch *collections.ProjectedColumnBatch) (bool, error) {
+				keepGran, err := basePreFn(workerID, preBatch)
+				if err != nil || !keepGran {
+					return false, err
+				}
+				matchedRows.Add(1)
+				return granuleHasLeadingKeySample(preBatch, leadPreSlot, leadShift, leadSampleLimit), nil
+			}
+		} else {
+			scanOpts.PreFilterGranule = func(_ int, preBatch *collections.ProjectedColumnBatch) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				vc := columnarBatchVisibleRows(preBatch)
+				if n := scanCount.Add(vc); maxScan > 0 && n > maxScan {
+					return false, ErrScanLimitExceeded
+				}
+				if preBatch.Rows == 0 || vc == 0 {
+					return false, nil
+				}
+				matchedRows.Add(vc)
+				return granuleHasLeadingKeySample(preBatch, leadPreSlot, leadShift, leadSampleLimit), nil
+			}
+		}
+	} else if usePreFilterGranule {
 		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
 	} else {
 		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil)
@@ -11163,7 +12070,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			return err
 		}
 		var visCount int64
-		if preFilter == nil {
+		if !preFilterCountsScan {
 			visCount = columnarBatchVisibleRows(batch)
 			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
 				return ErrScanLimitExceeded
@@ -11300,7 +12207,14 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			}
 		}
 
-		if isSampled {
+		if useLeadingKeySample {
+			matched = filterRowsByLeadingKeySample(batch, plan.intKeys[0].colSlot, leadShift, leadSampleLimit, filtered, matched, ws.selRows[:0])
+			ws.selRows = matched[:0]
+			filtered = true
+			if len(matched) == 0 {
+				return nil
+			}
+		} else if isSampled {
 			if filtered {
 				matchedRows.Add(int64(len(matched)))
 			} else {
@@ -11311,7 +12225,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			}
 		}
 
-		return cp.partitionBatchRadix(ctx, plan, batch, ws, store, shift, activeParts, isSampled, perWorkerPreAggBudget, filtered, matched, dictFilterLUT)
+		return cp.partitionBatchRadix(ctx, plan, batch, ws, store, scatterShift, activeParts, isSampled, perWorkerPreAggBudget, filtered, matched, dictFilterLUT)
 	})
 	if err != nil {
 		if errors.Is(err, errRadixFallback) {
@@ -11324,7 +12238,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	for i, ws := range wStates {
 		if ws != nil {
 			if ws.localPreAgg != nil && ws.localPreAgg.count > 0 {
-				if err := ws.flushLocalPreAggCrossPart(ctx, store, shift); err != nil {
+				if err := ws.flushLocalPreAggCrossPart(ctx, store, scatterShift); err != nil {
 					return nil, true, false, err
 				}
 			}

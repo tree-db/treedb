@@ -189,6 +189,59 @@ func TestRadixSpillStore_AppendOwnedChunkZeroCopyAndSpill(t *testing.T) {
 			t.Fatalf("expected error on closed store")
 		}
 	})
+
+	t.Run("InlineChunkAliasesClearedOnGrowSpillAndRelease", func(t *testing.T) {
+		// Regression for Codex P2: growing p.chunks beyond chunksInline (4 slots)
+		// must clear chunksInline so oversized/non-pooled chunks are never pinned
+		// after ReleasePartition, spillPartitionLocked, or Close.
+		store := newRadixSpillStore(4, 0, "")
+		defer store.Close()
+
+		const bigSize = 128 * 1024 // non-pooled (> 64 KiB)
+		for i := 0; i < 6; i++ {
+			ch := make([]byte, bigSize)
+			ch[0] = byte(i + 1)
+			if err := store.AppendOwnedChunk(1, ch, 1); err != nil {
+				t.Fatalf("AppendOwnedChunk(%d): %v", i, err)
+			}
+		}
+		for i, alias := range store.parts[1].chunksInline {
+			if alias != nil {
+				t.Fatalf("chunksInline[%d] retained alias after growing past inline cap", i)
+			}
+		}
+		store.ReleasePartition(1)
+		if store.LiveMemBytes() != 0 {
+			t.Fatalf("LiveMemBytes=%d want=0", store.LiveMemBytes())
+		}
+		for i, alias := range store.parts[1].chunksInline {
+			if alias != nil {
+				t.Fatalf("chunksInline[%d] non-nil after ReleasePartition", i)
+			}
+		}
+
+		// Also verify the spill path clears inline aliases on grown partitions.
+		spillStore := newRadixSpillStore(4, 0, "")
+		defer spillStore.Close()
+		for i := 0; i < 6; i++ {
+			ch := make([]byte, bigSize)
+			ch[0] = byte(i + 10)
+			if err := spillStore.AppendOwnedChunk(2, ch, 1); err != nil {
+				t.Fatalf("spillStore.AppendOwnedChunk(%d): %v", i, err)
+			}
+		}
+		if err := spillStore.EnsureMaxLiveBytes(0); err != nil {
+			t.Fatalf("EnsureMaxLiveBytes: %v", err)
+		}
+		if spillStore.LiveMemBytes() != 0 {
+			t.Fatalf("spillStore LiveMemBytes=%d want=0", spillStore.LiveMemBytes())
+		}
+		for i, alias := range spillStore.parts[2].chunksInline {
+			if alias != nil {
+				t.Fatalf("spillStore chunksInline[%d] non-nil after spill", i)
+			}
+		}
+	})
 }
 
 func TestRadixZeroCopyWorker_LayoutLazyProgressiveAndRelease(t *testing.T) {

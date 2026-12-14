@@ -332,6 +332,20 @@ func writeFramedChunkLocked(p *radixPartition, data []byte) error {
 	return nil
 }
 
+func (p *radixPartition) appendChunkLocked(chunk []byte) {
+	if p.chunks == nil {
+		p.chunks = p.chunksInline[:0]
+	}
+	wasInline := len(p.chunks) == len(p.chunksInline) && cap(p.chunks) == len(p.chunksInline)
+	p.chunks = append(p.chunks, chunk)
+	if wasInline {
+		// p.chunks just overflowed chunksInline onto a heap-backed slice; clear
+		// the stale inline aliases immediately so releasing or spilling p.chunks
+		// never leaves the first 4 buffers pinned via p.chunksInline.
+		clear(p.chunksInline[:])
+	}
+}
+
 // AppendChunk appends a chunk of complete packed tuples (rows tuples) into
 // partition partIdx. data is never retained after AppendChunk returns so the
 // caller may immediately reuse its staging buffer.
@@ -400,10 +414,7 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 		}
 		chunk := acquireRadixSpillChunk(slabCap)[:len(data)]
 		copy(chunk, data)
-		if p.chunks == nil {
-			p.chunks = p.chunksInline[:0]
-		}
-		p.chunks = append(p.chunks, chunk)
+		p.appendChunkLocked(chunk)
 		addedMem = int64(cap(chunk))
 		p.memBytes += addedMem
 		p.memBytesAtomic.Store(p.memBytes)
@@ -470,10 +481,7 @@ func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64
 
 	// Zero-copy ownership handoff: store chunk directly in p.chunks and charge
 	// its full backing-array capacity to liveMemBytes.
-	if p.chunks == nil {
-		p.chunks = p.chunksInline[:0]
-	}
-	p.chunks = append(p.chunks, chunk)
+	p.appendChunkLocked(chunk)
 	addedMem := int64(cap(chunk))
 	p.memBytes += addedMem
 	p.memBytesAtomic.Store(p.memBytes)
@@ -551,10 +559,11 @@ func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string) error {
 	freed := p.memBytes
 	p.diskBytes += written
 	chunks := p.chunks
-	p.chunks = p.chunksInline[:0]
+	p.chunks = nil
 	p.memBytes = 0
 	p.memBytesAtomic.Store(0)
 	releaseRadixSpillChunks(chunks)
+	clear(p.chunksInline[:])
 	s.liveMemBytes.Add(-freed)
 	s.spilledBytes.Add(written)
 	s.spillCount.Add(1)
@@ -703,6 +712,7 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 		releaseRadixSpillChunks(chunks)
 		chunks = nil
 	}
+	clear(p.chunksInline[:])
 	spillPath := p.spillPath
 	p.spillPath = ""
 	if p.spillBufBytes > 0 {
@@ -753,6 +763,7 @@ func (s *radixSpillStore) Close() {
 			releaseRadixSpillChunks(chunks)
 			chunks = nil
 		}
+		clear(p.chunksInline[:])
 		p.spillPath = ""
 		p.mu.Unlock()
 		if len(chunks) > 0 {

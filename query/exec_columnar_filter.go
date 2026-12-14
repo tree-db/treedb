@@ -1,6 +1,8 @@
 package query
 
 import (
+	"math/bits"
+
 	"treedb.dev/collections"
 )
 
@@ -18,6 +20,10 @@ const (
 	colPredDictMultiLike
 	colPredDictEq
 	colPredDictNeq
+	colPredDictLt
+	colPredDictLte
+	colPredDictGt
+	colPredDictGte
 	colPredDictIn
 )
 
@@ -26,6 +32,7 @@ const (
 // before materializing row tuples or calling EvalBool.
 type columnarFastPred struct {
 	slotIdx          int
+	zonePredIdx      int // 0=unbound, >0 => ZonePredicates[zonePredIdx-1], <0 => no matching zone pred
 	kind             columnarFastPredKind
 	intVal           int64
 	intSet           map[int64]struct{}
@@ -169,10 +176,23 @@ func compileColumnarFastFilter(ce *CompiledExpr) ([]columnarFastPred, bool) {
 				})
 				return true
 			}
-			if lit.Kind == KindString && (op == OpEq || op == OpNeq) {
-				k := colPredDictEq
-				if op == OpNeq {
+			if lit.Kind == KindString {
+				var k columnarFastPredKind
+				switch op {
+				case OpEq:
+					k = colPredDictEq
+				case OpNeq:
 					k = colPredDictNeq
+				case OpLt:
+					k = colPredDictLt
+				case OpLte:
+					k = colPredDictLte
+				case OpGt:
+					k = colPredDictGt
+				case OpGte:
+					k = colPredDictGte
+				default:
+					return false
 				}
 				out = append(out, columnarFastPred{
 					slotIdx: slot,
@@ -188,6 +208,260 @@ func compileColumnarFastFilter(ce *CompiledExpr) ([]columnarFastPred, bool) {
 		return nil, false
 	}
 	return out, true
+}
+
+func compiledExprHasDictRangePred(ce *CompiledExpr) bool {
+	if ce == nil {
+		return false
+	}
+	if ce.kind == ExprBinary {
+		if ce.binOp == OpAnd {
+			return compiledExprHasDictRangePred(ce.left) || compiledExprHasDictRangePred(ce.right)
+		}
+		switch ce.binOp {
+		case OpLt, OpLte, OpGt, OpGte:
+			if ce.left != nil && ce.right != nil {
+				if (ce.left.kind == ExprFieldRef && ce.right.kind == ExprLiteral && ce.right.lit.Kind == KindString) ||
+					(ce.right.kind == ExprFieldRef && ce.left.kind == ExprLiteral && ce.left.lit.Kind == KindString) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func normalizeZonePredOp(op collections.ColumnZoneOp, neg bool) (collections.ColumnZoneOp, bool) {
+	if !neg {
+		return op, false
+	}
+	switch op {
+	case collections.ColumnZoneOpEq:
+		return collections.ColumnZoneOpNeq, false
+	case collections.ColumnZoneOpNeq:
+		return collections.ColumnZoneOpEq, false
+	case collections.ColumnZoneOpLt:
+		return collections.ColumnZoneOpGte, false
+	case collections.ColumnZoneOpLte:
+		return collections.ColumnZoneOpGt, false
+	case collections.ColumnZoneOpGt:
+		return collections.ColumnZoneOpLte, false
+	case collections.ColumnZoneOpGte:
+		return collections.ColumnZoneOpLt, false
+	default:
+		return op, true
+	}
+}
+
+// fastPredMatchesZonePred reports whether an always-true proof on zp implies
+// fast predicate p on column colName is guaranteed TRUE for every row.
+func fastPredMatchesZonePred(p *columnarFastPred, colName string, zp *collections.ColumnZonePredicate) bool {
+	if p == nil || zp == nil || colName == "" || zp.Column != colName {
+		return false
+	}
+	op, neg := normalizeZonePredOp(zp.Op, zp.Negated)
+	switch p.kind {
+	case colPredIntEq:
+		return !zp.IsString && !neg && op == collections.ColumnZoneOpEq && zp.IntVal == p.intVal
+	case colPredIntNeq:
+		return !zp.IsString && !neg && op == collections.ColumnZoneOpNeq && zp.IntVal == p.intVal
+	case colPredIntLt:
+		return !zp.IsString && !neg && op == collections.ColumnZoneOpLt && zp.IntVal == p.intVal
+	case colPredIntLte:
+		return !zp.IsString && !neg && op == collections.ColumnZoneOpLte && zp.IntVal == p.intVal
+	case colPredIntGt:
+		return !zp.IsString && !neg && op == collections.ColumnZoneOpGt && zp.IntVal == p.intVal
+	case colPredIntGte:
+		return !zp.IsString && !neg && op == collections.ColumnZoneOpGte && zp.IntVal == p.intVal
+	case colPredIntIn:
+		if zp.IsString || op != collections.ColumnZoneOpIn || neg != p.negated {
+			return false
+		}
+		if !p.negated {
+			if len(zp.IntSet) == 0 || len(zp.IntSet) > len(p.intSet) {
+				return false
+			}
+			for _, v := range zp.IntSet {
+				if _, ok := p.intSet[v]; !ok {
+					return false
+				}
+			}
+			return true
+		}
+		if len(p.intSet) > len(zp.IntSet) {
+			return false
+		}
+		for v := range p.intSet {
+			found := false
+			for _, zv := range zp.IntSet {
+				if zv == v {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	case colPredDictEq:
+		return zp.IsString && !neg && op == collections.ColumnZoneOpEq && zp.StrVal == string(p.strVal)
+	case colPredDictNeq:
+		return zp.IsString && !neg && op == collections.ColumnZoneOpNeq && zp.StrVal == string(p.strVal)
+	case colPredDictLt:
+		return zp.IsString && !neg && op == collections.ColumnZoneOpLt && zp.StrVal == string(p.strVal)
+	case colPredDictLte:
+		return zp.IsString && !neg && op == collections.ColumnZoneOpLte && zp.StrVal == string(p.strVal)
+	case colPredDictGt:
+		return zp.IsString && !neg && op == collections.ColumnZoneOpGt && zp.StrVal == string(p.strVal)
+	case colPredDictGte:
+		return zp.IsString && !neg && op == collections.ColumnZoneOpGte && zp.StrVal == string(p.strVal)
+	case colPredDictIn:
+		if !zp.IsString || op != collections.ColumnZoneOpIn || neg != p.negated {
+			return false
+		}
+		if !p.negated {
+			if len(zp.StrSet) == 0 || len(zp.StrSet) > len(p.strSet) {
+				return false
+			}
+			for _, s := range zp.StrSet {
+				if _, ok := p.strSet[s]; !ok {
+					return false
+				}
+			}
+			return true
+		}
+		if len(p.strSet) > len(zp.StrSet) {
+			return false
+		}
+		for s := range p.strSet {
+			found := false
+			for _, zs := range zp.StrSet {
+				if zs == s {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// bindColumnarFastPredsToZone binds each fast-filter predicate to its matching
+// index in zonePreds for O(1) AlwaysTrueZoneMask checks during batch execution.
+func bindColumnarFastPredsToZone(preds []columnarFastPred, scanCols []string, zonePreds []collections.ColumnZonePredicate) {
+	if len(preds) == 0 {
+		return
+	}
+	if len(zonePreds) == 0 {
+		for i := range preds {
+			preds[i].zonePredIdx = -1
+		}
+		return
+	}
+	for i := range preds {
+		slot := preds[i].slotIdx
+		if slot < 0 || slot >= len(scanCols) {
+			preds[i].zonePredIdx = -1
+			continue
+		}
+		colName := scanCols[slot]
+		bound := -1
+		for z := range zonePreds {
+			if fastPredMatchesZonePred(&preds[i], colName, &zonePreds[z]) {
+				bound = z + 1
+				break
+			}
+		}
+		preds[i].zonePredIdx = bound
+	}
+}
+
+// fastPredAlwaysTrue reports whether p is proven guaranteed TRUE for every row
+// in batch by batch.AlwaysTrueZoneMask / batch.AlwaysTrueZonePreds.
+func fastPredAlwaysTrue(batch *collections.ProjectedColumnBatch, p *columnarFastPred, semantics NullSemantics) bool {
+	if batch == nil || p == nil || semantics != NullSemanticsSQL {
+		return false
+	}
+	if batch.AlwaysTrueZoneMask == 0 && len(batch.AlwaysTrueZonePreds) == 0 {
+		return false
+	}
+	if p.zonePredIdx > 0 {
+		return batch.IsZonePredicateAlwaysTrue(p.zonePredIdx - 1)
+	}
+	if p.zonePredIdx < 0 {
+		return false
+	}
+	// Unbound predicate (e.g., caller did not bind zonePredIdx): match against
+	// set always-true bits on batch.ZonePredicates using batch.Columns[slot].Name.
+	if p.slotIdx < 0 || p.slotIdx >= len(batch.Columns) || len(batch.ZonePredicates) == 0 {
+		return false
+	}
+	colName := batch.Columns[p.slotIdx].Name
+	if colName == "" {
+		return false
+	}
+	mask := batch.AlwaysTrueZoneMask
+	for mask != 0 {
+		z := bits.TrailingZeros64(mask)
+		mask &= mask - 1
+		if z < len(batch.ZonePredicates) && fastPredMatchesZonePred(p, colName, &batch.ZonePredicates[z]) {
+			return true
+		}
+	}
+	for z := 64; z < len(batch.AlwaysTrueZonePreds) && z < len(batch.ZonePredicates); z++ {
+		if batch.AlwaysTrueZonePreds[z] && fastPredMatchesZonePred(p, colName, &batch.ZonePredicates[z]) {
+			return true
+		}
+	}
+	return false
+}
+
+// allColumnarFastPredsAlwaysTrue reports whether every predicate in preds is
+// guaranteed TRUE for every row in batch by zone metadata.
+func allColumnarFastPredsAlwaysTrue(batch *collections.ProjectedColumnBatch, preds []columnarFastPred, semantics NullSemantics) bool {
+	if len(preds) == 0 || batch == nil || semantics != NullSemanticsSQL {
+		return false
+	}
+	if batch.AlwaysTrueZoneMask == 0 && len(batch.AlwaysTrueZonePreds) == 0 {
+		return false
+	}
+	for i := range preds {
+		if !fastPredAlwaysTrue(batch, &preds[i], semantics) {
+			return false
+		}
+	}
+	return true
+}
+
+func fillAllVisibleRowIndices(batch *collections.ProjectedColumnBatch, dstRows []int) []int {
+	n := batch.Rows
+	out := dstRows[:0]
+	if n <= 0 {
+		return out
+	}
+	if cap(out) < n {
+		out = make([]int, 0, n)
+	}
+	vis := batch.Visible
+	if vis == nil {
+		out = out[:n]
+		for r := 0; r < n; r++ {
+			out[r] = r
+		}
+		return out
+	}
+	for r := 0; r < n; r++ {
+		if vis[r] {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // evalColumnarFastFilterMask evaluates preds directly over batch's typed slices
@@ -209,13 +483,22 @@ func evalColumnarFastFilterMask(
 	if n == 0 {
 		return dstRows[:0], true
 	}
-	// Verify every predicate matches a direct int64 slice or DictBytes.
-	// Nullable columns (Valid/Missing) are supported under SQL null semantics
-	// where any comparison with NULL/Missing evaluates to false.
+	// Collect active (not guaranteed always-true) predicate indices and verify
+	// their column types.
+	var activeStack [16]int
+	var active []int
+	if len(preds) <= len(activeStack) {
+		active = activeStack[:0]
+	} else {
+		active = make([]int, 0, len(preds))
+	}
 	for i := range preds {
 		p := &preds[i]
 		if p.slotIdx < 0 || p.slotIdx >= len(batch.Columns) {
 			return nil, false
+		}
+		if fastPredAlwaysTrue(batch, p, semantics) {
+			continue
 		}
 		col := &batch.Columns[p.slotIdx]
 		if (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
@@ -226,24 +509,28 @@ func evalColumnarFastFilterMask(
 			if col.Kind != collections.ProjectedColumnInt64 || len(col.Int64s) != n {
 				return nil, false
 			}
-		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			if !isDictStringColumn(col, n) {
 				return nil, false
 			}
 		}
+		active = append(active, i)
+	}
+	if len(active) == 0 {
+		return fillAllVisibleRowIndices(batch, dstRows), true
 	}
 
 	// Build per-predicate dictionary match LUTs once per part (O(dict_size) instead of O(rows)).
 	luts := make([][]uint8, len(preds))
-	for i := range preds {
+	for _, i := range active {
 		p := &preds[i]
-		if p.kind != colPredDictLike && p.kind != colPredDictMultiLike && p.kind != colPredDictEq && p.kind != colPredDictNeq && p.kind != colPredDictIn {
+		if !isDictPredKind(p.kind) {
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
 		dictLen := dictColumnLen(col)
 		var lut []uint8
-		if len(preds) == 1 && lutScratch != nil {
+		if len(active) == 1 && lutScratch != nil {
 			if cap(*lutScratch) < dictLen {
 				*lutScratch = make([]uint8, dictLen)
 			} else {
@@ -259,8 +546,9 @@ func evalColumnarFastFilterMask(
 
 	out := dstRows[:0]
 	vis := batch.Visible
-	// Evaluate first predicate to seed surviving rows, then refine by remaining predicates.
-	p0 := &preds[0]
+	// Evaluate first active predicate to seed surviving rows, then refine by remaining predicates.
+	p0Idx := active[0]
+	p0 := &preds[p0Idx]
 	col0 := &batch.Columns[p0.slotIdx]
 	nullable0 := col0.Valid != nil || col0.Missing != nil
 	switch p0.kind {
@@ -365,8 +653,8 @@ func evalColumnarFastFilterMask(
 				out = append(out, r)
 			}
 		}
-	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
-		codes, lut := col0.DictCodes, luts[0]
+	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
+		codes, lut := col0.DictCodes, luts[p0Idx]
 		lutLen := int64(len(lut))
 		if !nullable0 {
 			for r := 0; r < n; r++ {
@@ -391,8 +679,9 @@ func evalColumnarFastFilterMask(
 		}
 	}
 
-	// Refine surviving rows by remaining conjuncts in-place.
-	for pi := 1; pi < len(preds) && len(out) > 0; pi++ {
+	// Refine surviving rows by remaining active conjuncts in-place.
+	for ai := 1; ai < len(active) && len(out) > 0; ai++ {
+		pi := active[ai]
 		p := &preds[pi]
 		col := &batch.Columns[p.slotIdx]
 		nullable := col.Valid != nil || col.Missing != nil
@@ -458,7 +747,7 @@ func evalColumnarFastFilterMask(
 					w++
 				}
 			}
-		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			codes, lut := col.DictCodes, luts[pi]
 			lutLen := int64(len(lut))
 			for _, r := range out {

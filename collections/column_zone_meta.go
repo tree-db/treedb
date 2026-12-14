@@ -1061,11 +1061,18 @@ type columnMetaStringMinMaxCacheVal struct {
 }
 
 func columnMetaStringMinMaxCacheKeyForRef(rootDir string, ref ColumnAssetRef, colName string) (columnMetaStringMinMaxCacheKey, bool) {
-	if rootDir == "" || colName == "" || ref.Namespace == "" || ref.Length <= 0 || ref.Offset < 0 || ref.Checksum == 0 {
+	if rootDir == "" {
+		return columnMetaStringMinMaxCacheKey{}, false
+	}
+	return columnMetaStringMinMaxCacheKeyForCleanRoot(filepath.Clean(rootDir), ref, colName)
+}
+
+func columnMetaStringMinMaxCacheKeyForCleanRoot(cleanRootDir string, ref ColumnAssetRef, colName string) (columnMetaStringMinMaxCacheKey, bool) {
+	if cleanRootDir == "" || colName == "" || ref.Namespace == "" || ref.Length <= 0 || ref.Offset < 0 || ref.Checksum == 0 {
 		return columnMetaStringMinMaxCacheKey{}, false
 	}
 	return columnMetaStringMinMaxCacheKey{
-		rootDir:    filepath.Clean(rootDir),
+		rootDir:    cleanRootDir,
 		namespace:  ref.Namespace,
 		fileID:     ref.FileID,
 		offset:     ref.Offset,
@@ -2124,6 +2131,15 @@ type cachedColumnPartMeta struct {
 
 	intZoneMu    sync.RWMutex
 	intZoneStats map[string]cachedPartIntZoneStat
+
+	nullSummaryMu  sync.RWMutex
+	colNullSummary map[string]cachedPartColNullSummary
+}
+
+type cachedPartColNullSummary struct {
+	allNull      bool
+	hasNull      bool
+	nullOrDefCnt int
 }
 
 func (m *cachedColumnPartMeta) lookupValidatedSchema(digest [32]byte) *cachedValidatedPartSchema {
@@ -2190,6 +2206,59 @@ func (m *cachedColumnPartMeta) intZoneStat(colName string) (cachedPartIntZoneSta
 	m.intZoneStats[colName] = st
 	m.intZoneMu.Unlock()
 	return st, true
+}
+
+func (m *cachedColumnPartMeta) colNullStat(colName string) (cachedPartColNullSummary, bool) {
+	if m == nil || m.part == nil {
+		return cachedPartColNullSummary{}, false
+	}
+	m.nullSummaryMu.RLock()
+	if m.colNullSummary != nil {
+		if st, ok := m.colNullSummary[colName]; ok {
+			m.nullSummaryMu.RUnlock()
+			return st, true
+		}
+	}
+	m.nullSummaryMu.RUnlock()
+
+	st, ok := computeColumnPartColNullSummary(m.part, colName)
+	if !ok {
+		return cachedPartColNullSummary{}, false
+	}
+	m.nullSummaryMu.Lock()
+	if m.colNullSummary == nil {
+		m.colNullSummary = make(map[string]cachedPartColNullSummary, 4)
+	}
+	m.colNullSummary[colName] = st
+	m.nullSummaryMu.Unlock()
+	return st, true
+}
+
+func computeColumnPartColNullSummary(cp *typedcolumn.ColumnPart, colName string) (cachedPartColNullSummary, bool) {
+	if cp == nil {
+		return cachedPartColNullSummary{}, false
+	}
+	pc, ok := cp.Columns[colName]
+	if !ok {
+		return cachedPartColNullSummary{}, false
+	}
+	if len(pc.Blocks) == 0 {
+		if cp.Descriptor.RowCount == 0 {
+			return cachedPartColNullSummary{allNull: true}, true
+		}
+		return cachedPartColNullSummary{}, false
+	}
+	totalRows := 0
+	nullOrDef := 0
+	for _, blk := range pc.Blocks {
+		totalRows += blk.Granule.Rows
+		nullOrDef += blk.Granule.NullCount + blk.Granule.DefaultCount
+	}
+	return cachedPartColNullSummary{
+		allNull:      totalRows == 0 || nullOrDef >= totalRows,
+		hasNull:      nullOrDef > 0,
+		nullOrDefCnt: nullOrDef,
+	}, true
 }
 
 func computeColumnPartIntZoneStat(cp *typedcolumn.ColumnPart, colName string) (cachedPartIntZoneStat, bool) {
@@ -2371,11 +2440,18 @@ func newColumnPartHeaderCacheWithPartMetaBudget(maxEntries int, maxPartMetaBytes
 }
 
 func columnPartHeaderCacheKeyForRef(rootDir string, ref ColumnAssetRef) (columnPartHeaderCacheKey, bool) {
-	if rootDir == "" || ref.Namespace == "" || ref.FileID == 0 || ref.Length <= 0 || ref.Offset < 0 || ref.Checksum == 0 {
+	if rootDir == "" {
+		return columnPartHeaderCacheKey{}, false
+	}
+	return columnPartHeaderCacheKeyForCleanRoot(filepath.Clean(rootDir), ref)
+}
+
+func columnPartHeaderCacheKeyForCleanRoot(cleanRootDir string, ref ColumnAssetRef) (columnPartHeaderCacheKey, bool) {
+	if cleanRootDir == "" || ref.Namespace == "" || ref.FileID == 0 || ref.Length <= 0 || ref.Offset < 0 || ref.Checksum == 0 {
 		return columnPartHeaderCacheKey{}, false
 	}
 	return columnPartHeaderCacheKey{
-		rootDir:          filepath.Clean(rootDir),
+		rootDir:          cleanRootDir,
 		namespace:        ref.Namespace,
 		fileID:           ref.FileID,
 		offset:           ref.Offset,

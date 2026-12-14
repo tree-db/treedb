@@ -1677,6 +1677,17 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	}
 
 	// Phase 1: lock-free parallel columnar scan, local collapse & 64-way scatter.
+	if hasFastFilter {
+		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
+	}
+	var filterOnlyCols []bool
+	if hasFastFilter && len(zonePreds) > 0 {
+		nonFilterSlots := map[int]bool{plan.keySlot: true}
+		for _, a := range cp.groupAggs {
+			collectCompiledExprSlots(a.expr, nonFilterSlots)
+		}
+		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
+	}
 	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
@@ -1684,6 +1695,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
+		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          plan.hasLenAgg,
@@ -1737,7 +1749,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			matched      []int
 			keyFilterLUT []uint8
 		)
-		if hasFastFilter {
+		if hasFastFilter && !allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
 			if sameColDictFilterOnly {
 				if (keyCol.Valid != nil || keyCol.Missing != nil) && cp.opts.NullSemantics != NullSemanticsSQL {
 					fallbackNeeded.Store(true)
@@ -1788,7 +1800,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				keyFilterLUT = lut
 			} else {
 				selIn := workerSelRows[workerID][:0]
-				if luts, order, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+				if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
 				} else {
 					var ok bool

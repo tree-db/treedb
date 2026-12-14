@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 const collectionsVectorAllocationGateEnv = "TREEDB_COLLECTIONS_VECTOR_ALLOCATION_GATE"

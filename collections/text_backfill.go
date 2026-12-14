@@ -12,10 +12,10 @@ import (
 	"unicode"
 
 	"github.com/buger/jsonparser"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 	"github.com/tidwall/gjson"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )

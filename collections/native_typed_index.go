@@ -6,11 +6,11 @@ import (
 	"errors"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/txnhistory"
-	"treedb.dev/node"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 )
 
 // Read only the opening cut's index state. Private members are reduced once to

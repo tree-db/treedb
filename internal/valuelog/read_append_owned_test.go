@@ -5,9 +5,9 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 
-	templ "treedb.dev/template"
+	templ "treedb.dev/internal/template"
 )
 
 func TestFileReadAppend_SealedLazyMmapAndOwnedCacheAdmission(t *testing.T) {

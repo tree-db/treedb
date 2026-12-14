@@ -19,7 +19,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	mongogateway "treedb.dev/mongo_gateway"
+	mongogateway "treedb.dev/protocol/mongo_gateway"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

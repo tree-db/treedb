@@ -10,7 +10,7 @@ import (
 
 	"treedb.dev/internal/columnsemantics"
 	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // Role names a logical quantized-vector asset column. These roles are schema

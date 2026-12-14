@@ -3,7 +3,7 @@ package collections
 import (
 	"bytes"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // prepareBatchUpdateIndexEffects is the maintained planner's pure final-state

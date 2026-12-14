@@ -16,11 +16,11 @@ import (
 	"sync/atomic"
 
 	"treedb.dev/internal/lockfile"
-	"treedb.dev/iterator"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/pager"
-	"treedb.dev/tree"
+	"treedb.dev/engine/iterator"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
+	"treedb.dev/internal/tree"
 )
 
 const (

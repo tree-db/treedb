@@ -17,8 +17,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/documentservice"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/documentservice"
+	"treedb.dev/protocol/nativewire"
 )
 
 func TestShutdownClosesNativeBeforeDatabaseCleanup(t *testing.T) {

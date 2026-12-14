@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // VectorPartitionStorageBarrierV1 serializes durable vector-partition

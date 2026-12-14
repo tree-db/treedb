@@ -11,7 +11,7 @@ import (
 	"reflect"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	internalcrc "treedb.dev/internal/crc"
 	"treedb.dev/internal/mappedresource"
 	internalrouter "treedb.dev/internal/vectorpartition"

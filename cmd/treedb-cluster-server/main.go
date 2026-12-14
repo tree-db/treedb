@@ -21,7 +21,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	mongogateway "treedb.dev/mongo_gateway"
+	mongogateway "treedb.dev/protocol/mongo_gateway"
 )
 
 const (

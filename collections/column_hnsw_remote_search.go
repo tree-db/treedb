@@ -13,7 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	internalcrc "treedb.dev/internal/crc"
 	"treedb.dev/internal/remotecolumn"
 )

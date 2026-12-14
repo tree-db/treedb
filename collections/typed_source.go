@@ -3,7 +3,7 @@ package collections
 import (
 	"sync/atomic"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Test-only observation before shared vector mutation admission.

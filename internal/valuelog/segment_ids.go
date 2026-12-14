@@ -10,7 +10,7 @@ import (
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/limits"
-	templ "treedb.dev/template"
+	templ "treedb.dev/internal/template"
 )
 
 // SegmentCompressionIDs summarizes the distinct dictionary IDs and template IDs

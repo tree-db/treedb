@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // ErrTextIndexUnavailable reports that a declared collection text index cannot

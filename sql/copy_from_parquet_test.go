@@ -16,7 +16,7 @@ import (
 
 	"github.com/parquet-go/parquet-go"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 type sqlParquetEventRow struct {

@@ -11,10 +11,10 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 func historyExpiryFixture(t *testing.T, meta *CollectionMeta) (*treedb.DB, *backenddb.DB, *CollectionManager, *Collection) {

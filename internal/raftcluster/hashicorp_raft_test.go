@@ -17,7 +17,7 @@ import (
 
 	hraft "github.com/tree-db/raft"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	iwire "treedb.dev/internal/nativewire"
 	"treedb.dev/internal/raftapply"
 	. "treedb.dev/internal/raftcluster"

@@ -7,7 +7,7 @@ import (
 	"sort"
 
 	treedb "treedb.dev"
-	"treedb.dev/db"
+	"treedb.dev/engine/db"
 )
 
 var dir = flag.String("dir", "", "Database directory")

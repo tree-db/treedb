@@ -6,9 +6,9 @@ import (
 	"errors"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/pager"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 	"os"
 	"unsafe"
 )

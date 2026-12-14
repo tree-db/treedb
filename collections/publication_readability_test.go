@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func TestCollectionCatalogEOFInsertBatchPreCommitRetryUsesCatalogLoadFaults(t *testing.T) {

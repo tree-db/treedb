@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func acquireTypedGraphServingCallerPinForTest(t testing.TB, col *Collection, state *typedGraphPublicationState, owner string) (columnVectorGraphSharedPreparedSearchKey, *ColumnAssetLifecyclePinSet) {

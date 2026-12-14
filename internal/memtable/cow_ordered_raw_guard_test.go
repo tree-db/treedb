@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWOrderedAbsentRawMigrationUsesOnlyOrderedNodeReceipt(t *testing.T) {

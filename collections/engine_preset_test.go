@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func testEngineSampleColumns() []ColumnStoreColumn {

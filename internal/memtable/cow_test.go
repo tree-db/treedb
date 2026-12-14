@@ -13,8 +13,8 @@ import (
 	"unsafe"
 
 	btree "treedb.dev/internal/cowbtree"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func cowTestWriter(t testing.TB, limits COWLimits) (*COWBudget, *COWWriter) {

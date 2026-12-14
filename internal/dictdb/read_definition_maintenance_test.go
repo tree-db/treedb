@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/db"
+	"treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )

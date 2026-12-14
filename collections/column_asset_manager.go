@@ -24,7 +24,7 @@ import (
 	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 const (

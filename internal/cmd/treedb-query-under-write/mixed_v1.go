@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
-	public "treedb.dev/vectorpartition"
+	"treedb.dev/protocol/nativewire"
+	public "treedb.dev/collections/vectorpartition"
 )
 
 type mixedClient interface {

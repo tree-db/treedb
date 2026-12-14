@@ -6,12 +6,12 @@ import (
 	"strings"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/tree"
 )
 
 // nativeJSONCatalogSnapshot borrows the original admission owner with a snapshot

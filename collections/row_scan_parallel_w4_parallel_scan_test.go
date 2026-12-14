@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestScanBorrowedDocumentsParallelPartitions_OrderParityAndEarlyStop(t *testing.T) {

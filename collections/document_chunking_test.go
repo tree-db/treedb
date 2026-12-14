@@ -13,7 +13,7 @@ import (
 
 	"treedb.dev/collections/chunking"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openChunkingTestCollection(t *testing.T) (string, *backenddb.DB, *Collection) {

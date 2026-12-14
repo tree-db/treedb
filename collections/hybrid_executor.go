@@ -12,7 +12,7 @@ import (
 	"unsafe"
 
 	"treedb.dev/collections/chunking"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 )

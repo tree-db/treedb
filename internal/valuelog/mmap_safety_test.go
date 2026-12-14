@@ -9,8 +9,8 @@ import (
 	"time"
 	"unsafe"
 
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func ptrInMapping(view, mapping []byte) bool {

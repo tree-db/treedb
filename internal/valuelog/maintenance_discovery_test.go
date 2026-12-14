@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/caching"
-	backenddb "treedb.dev/db"
+	"treedb.dev/engine/caching"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )

@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	btree "treedb.dev/internal/cowbtree"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWPrebuiltBulkAdoptCompactAndRetrySafety(t *testing.T) {

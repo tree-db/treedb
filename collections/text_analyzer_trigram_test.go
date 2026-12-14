@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestAnalyzeTextTrigram(t *testing.T) {

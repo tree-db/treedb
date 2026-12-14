@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	internalcrc "treedb.dev/internal/crc"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/rootpublication"

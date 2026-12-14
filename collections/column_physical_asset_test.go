@@ -19,9 +19,9 @@ import (
 
 	"github.com/buger/jsonparser"
 	"github.com/parquet-go/parquet-go"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 var (

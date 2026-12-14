@@ -8,12 +8,12 @@ import (
 	"sync"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/txnhistory"
-	"treedb.dev/node"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 )
 
 // This resolver has no cache or independent lifetime. Each read is against its

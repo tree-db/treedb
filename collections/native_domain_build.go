@@ -3,12 +3,12 @@ package collections
 import (
 	"unsafe"
 
-	"treedb.dev/batch"
-	backenddb "treedb.dev/db"
+	"treedb.dev/engine/batch"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 const (

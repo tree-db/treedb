@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	mongogateway "treedb.dev/mongo_gateway"
-	treenativewire "treedb.dev/nativewire"
+	mongogateway "treedb.dev/protocol/mongo_gateway"
+	treenativewire "treedb.dev/protocol/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"

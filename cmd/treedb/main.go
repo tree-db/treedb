@@ -21,8 +21,8 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	treedbdb "treedb.dev/db"
-	"treedb.dev/template"
+	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/internal/template"
 )
 
 const usageText = `Usage:

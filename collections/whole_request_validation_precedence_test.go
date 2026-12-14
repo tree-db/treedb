@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // A capability on the first vector must not conceal malformed later vectors,

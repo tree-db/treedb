@@ -6,8 +6,8 @@ import (
 	"math/rand"
 	"time"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 const (

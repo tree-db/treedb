@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWOrderedPredictionBoundDominatesExact(t *testing.T) {

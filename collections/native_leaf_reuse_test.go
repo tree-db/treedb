@@ -6,11 +6,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/pager"
-	"treedb.dev/tree"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
+	"treedb.dev/internal/tree"
 )
 
 type countedNativeLeafCapture struct {

@@ -3,11 +3,11 @@ package collections
 import (
 	"bytes"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/tree"
 )
 
 // borrowedNamedDomain uses this read's one retained complete cut. Callers hold

@@ -6,8 +6,8 @@ import (
 	"math"
 	"testing"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 // Fixed semantic fixtures also provide an offline old/new charge and error

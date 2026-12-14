@@ -12,12 +12,12 @@ import (
 
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 
 	"treedb.dev/internal/vectorops"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/node"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 )
 
 const (

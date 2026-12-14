@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // encodeTemplateV1DocumentJSONLegacy preserves the pre-streaming map[string]any

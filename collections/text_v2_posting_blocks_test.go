@@ -14,7 +14,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 var textV2PostingBlockBenchSink2625 uint64

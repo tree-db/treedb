@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func assertTextV2PhraseOracleParity(t *testing.T, got, want TextSearchResponse) {

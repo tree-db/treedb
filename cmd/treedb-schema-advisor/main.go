@@ -9,7 +9,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/schemaadvisor"
+	"treedb.dev/internal/schemaadvisor"
 )
 
 func main() {

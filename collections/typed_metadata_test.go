@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/workstats"

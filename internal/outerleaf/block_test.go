@@ -7,7 +7,7 @@ import (
 
 	"github.com/tree-db/compress/s2"
 	"treedb.dev/internal/limits"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func pseudoRandomBytes(n int) []byte {

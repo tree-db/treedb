@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestTextV2RewriteMergePurgesStaleTombstonesPositionsAndReopens2630(t *testing.T) {

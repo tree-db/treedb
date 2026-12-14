@@ -7,9 +7,9 @@ import (
 	"os"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestTypedGraphPublicFoldReclaimsWholeGenerationsWithoutPack(t *testing.T) {

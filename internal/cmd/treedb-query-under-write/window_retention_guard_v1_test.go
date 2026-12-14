@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	public "treedb.dev/vectorpartition"
+	public "treedb.dev/collections/vectorpartition"
 )
 
 // This uses only predecessor APIs/helpers and can be copied unchanged to the

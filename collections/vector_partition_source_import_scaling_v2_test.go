@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // This fixture also compiles against the V1 predecessor for a same-harness

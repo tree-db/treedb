@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/storagefuzz"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 type tcaTruncLayout string

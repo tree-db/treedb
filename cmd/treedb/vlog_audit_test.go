@@ -13,7 +13,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/limits"
 	"treedb.dev/internal/valuelog"
 )

@@ -10,7 +10,7 @@ import (
 
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
-	templ "treedb.dev/template"
+	templ "treedb.dev/internal/template"
 )
 
 func writeIdentityPinTestSegment(t *testing.T, dir string) (uint32, string) {

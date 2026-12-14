@@ -6,10 +6,10 @@ import (
 	"strings"
 	"sync"
 
-	batchpkg "treedb.dev/batch"
+	batchpkg "treedb.dev/engine/batch"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 type hashEntry struct {

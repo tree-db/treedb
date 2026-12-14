@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func TestCOWGroupedFrameCache_VerifiedHitAndPolicyIsolation(t *testing.T) {

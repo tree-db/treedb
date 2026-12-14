@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"treedb.dev/internal/iterator"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 type mockUnsafeIter struct {

@@ -16,7 +16,7 @@ import (
 	"unsafe"
 	"weak"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/txnhistory"

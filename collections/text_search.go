@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // TextSearchOperator controls how analyzed query terms are combined. The zero

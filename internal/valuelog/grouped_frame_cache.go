@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 
 	"treedb.dev/internal/limits"
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 const (

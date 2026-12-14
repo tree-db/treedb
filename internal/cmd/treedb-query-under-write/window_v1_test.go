@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	public "treedb.dev/vectorpartition"
+	public "treedb.dev/collections/vectorpartition"
 )
 
 type windowTestClient struct {

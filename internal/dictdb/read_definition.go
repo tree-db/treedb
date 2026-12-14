@@ -8,13 +8,13 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"treedb.dev/db"
+	"treedb.dev/engine/db"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/tree"
 )
 
 var ErrReadDefinitionCapacity = errors.New("dictdb: bounded read definition capacity exhausted")

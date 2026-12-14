@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 // The wrapper preserves the real capture's physical capabilities and blocks

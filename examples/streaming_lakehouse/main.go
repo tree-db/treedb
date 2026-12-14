@@ -19,7 +19,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/db"
+	"treedb.dev/engine/db"
 	"treedb.dev/objstore"
 )
 

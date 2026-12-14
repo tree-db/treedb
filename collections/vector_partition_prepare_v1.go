@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	internalrouter "treedb.dev/internal/vectorpartition"
 )

@@ -13,7 +13,7 @@ import (
 
 	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/s2"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestBlockCodecEnumStability(t *testing.T) {

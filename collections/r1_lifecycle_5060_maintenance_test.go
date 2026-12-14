@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // The diagnostic uses the fixture's same live direct backend. In particular,

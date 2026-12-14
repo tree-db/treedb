@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

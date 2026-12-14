@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // ColumnAssetLifecycleRegistryClass identifies the logical registry a

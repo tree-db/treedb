@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commandwalapply"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 func TestCollectionCommandWALSealedWaitReleasesOriginalGates(t *testing.T) {

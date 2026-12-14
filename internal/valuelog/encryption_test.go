@@ -10,7 +10,7 @@ import (
 
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func testEncryptionKey(seed byte) []byte {

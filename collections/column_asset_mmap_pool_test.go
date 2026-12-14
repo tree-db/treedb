@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func i2MmapPoolCreateSegment(t *testing.T, rootDir, namespace string, fileID uint32, payload []byte) (ColumnAssetRef, string) {

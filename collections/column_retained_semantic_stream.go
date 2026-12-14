@@ -23,11 +23,11 @@ import (
 	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/jsonsimd"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 	"github.com/tidwall/gjson"
 )
 

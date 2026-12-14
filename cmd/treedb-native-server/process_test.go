@@ -18,8 +18,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/documentservice"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/documentservice"
+	"treedb.dev/protocol/nativewire"
 	"treedb.dev/internal/documentserviceowner"
 	"treedb.dev/internal/ycsbevidence"
 )

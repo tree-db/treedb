@@ -11,8 +11,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
-	"treedb.dev/pgwire"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/protocol/pgwire"
 )
 
 func main() {

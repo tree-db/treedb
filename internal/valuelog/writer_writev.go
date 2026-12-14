@@ -6,7 +6,7 @@ import (
 
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/limits"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 const (

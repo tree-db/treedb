@@ -7,7 +7,7 @@ import (
 	"os"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Mirrors the maintained mixed-segment rewrite lifecycle with V2 enabled before

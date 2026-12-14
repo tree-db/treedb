@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/batch"
-	backenddb "treedb.dev/db"
+	"treedb.dev/engine/batch"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 )

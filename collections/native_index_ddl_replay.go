@@ -6,12 +6,12 @@ import (
 	"errors"
 	"reflect"
 
-	"treedb.dev/batch"
-	backenddb "treedb.dev/db"
+	"treedb.dev/engine/batch"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 )
 
 // A schema transition changes scalar indexes only. In particular a malformed

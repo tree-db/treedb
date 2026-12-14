@@ -3,10 +3,10 @@ package collections
 import (
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/txnhistory"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func trimCollectionDomainPrefix(root, name string) string {

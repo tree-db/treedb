@@ -6,10 +6,10 @@ import (
 	"errors"
 	"testing"
 
-	"treedb.dev/db"
+	"treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestCOWDictionaryReadDefinitionOwnsBytesAndPhysicalPin(t *testing.T) {

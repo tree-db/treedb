@@ -14,7 +14,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
 )
 

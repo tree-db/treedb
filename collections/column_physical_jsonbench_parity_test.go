@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 type columnPhysicalJSONBenchParityEventP0 struct {

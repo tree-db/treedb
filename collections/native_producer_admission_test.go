@@ -7,7 +7,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openNativeProducerAdmissionFixture(t *testing.T, meta *CollectionMeta) (*backenddb.DB, *CollectionManager, *Collection) {

@@ -12,12 +12,12 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestColumnAssetRewriteEligibleRefsAreDeterministicM15C(t *testing.T) {

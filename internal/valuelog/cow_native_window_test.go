@@ -11,7 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // Native EncodeAll and EncodeAllParts use a non-single-segment frame at exactly

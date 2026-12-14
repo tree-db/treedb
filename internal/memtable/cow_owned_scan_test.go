@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWCapturedOwnedRetainAfterClosePreservesOriginalLastOwner(t *testing.T) {

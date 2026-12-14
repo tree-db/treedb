@@ -1,6 +1,6 @@
 package iterator
 
-import "treedb.dev/page"
+import "treedb.dev/engine/page"
 
 type UnsafeIterator interface {
 	Valid() bool

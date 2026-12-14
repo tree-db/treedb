@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWCursorForEachAndNextRecordParity(t *testing.T) {

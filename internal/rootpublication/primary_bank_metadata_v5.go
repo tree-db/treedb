@@ -7,8 +7,8 @@ import (
 	"unsafe"
 
 	"treedb.dev/internal/primaryarena"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 // PrimaryBankMetadataEdgesV5 is the actual format decoder used for publication

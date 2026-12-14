@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestVectorIndexDDLOwnerMixedIdempotentAndExpired(t *testing.T) {

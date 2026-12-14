@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func makeNormalizedFloat32Vectors(seed int64, count, dims int) [][]byte {

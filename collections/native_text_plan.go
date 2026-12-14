@@ -11,10 +11,10 @@ import (
 	"unsafe"
 
 	"github.com/buger/jsonparser"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/txnhistory"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // Legacy analyzer option normalization constructs stopword slices/maps on every

@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 
-	"treedb.dev/batch"
-	backenddb "treedb.dev/db"
+	"treedb.dev/engine/batch"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 )
 

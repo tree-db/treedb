@@ -10,7 +10,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 )
 
 func TestVlogGC_BackendOpenWithDictFrames_WiresDictLookup(t *testing.T) {

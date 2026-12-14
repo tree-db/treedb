@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	public "treedb.dev/vectorpartition"
+	public "treedb.dev/collections/vectorpartition"
 )
 
 func pacedTestWrite(r *recallReport, id string, vector []float32) pacedWrite {

@@ -8,8 +8,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 )
 
 // Exercise the real physical + logical domain merge, including a physical key

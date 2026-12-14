@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestManagerReconcileRetiredSegments(t *testing.T) {

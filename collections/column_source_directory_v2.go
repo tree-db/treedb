@@ -7,10 +7,10 @@ import (
 	"errors"
 	"math/bits"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/vectorpartition"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 const (

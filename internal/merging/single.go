@@ -4,7 +4,7 @@ import (
 	"bytes"
 
 	"treedb.dev/internal/iterator"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // SingleSourceMerger filters one original source without heap arbitration.

@@ -6,10 +6,10 @@ import (
 	"strings"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // This domain owns actual system-tree effects, not a raw user-key carrier or a

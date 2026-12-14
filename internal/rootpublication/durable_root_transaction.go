@@ -7,8 +7,8 @@ import (
 	"sync"
 	"unsafe"
 
-	"treedb.dev/freelist"
-	"treedb.dev/page"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/engine/page"
 )
 
 var (

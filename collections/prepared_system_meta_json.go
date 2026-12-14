@@ -7,7 +7,7 @@ import (
 	"unsafe"
 
 	"github.com/buger/jsonparser"
-	"treedb.dev/batch"
+	"treedb.dev/engine/batch"
 )
 
 const preparedInsertMaxSystemMetaJSONBytes = 64 << 10

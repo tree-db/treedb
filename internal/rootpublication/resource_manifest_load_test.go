@@ -3,7 +3,7 @@ package rootpublication
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/freelist"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/retainedalloc"
 	"reflect"
 	"testing"

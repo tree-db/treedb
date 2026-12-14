@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 type r1LifecycleProfileRecord5060 struct {

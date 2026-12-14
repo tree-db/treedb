@@ -15,7 +15,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/storagefuzz"
 	"go.uber.org/goleak"
 )

@@ -3,8 +3,8 @@ package valuelog
 import (
 	"testing"
 
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 // Resolve the production inspector once so the same test compiles on both revisions.

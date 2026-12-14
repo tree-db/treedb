@@ -3,7 +3,7 @@ package collections
 import (
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // A hidden raw buffer has the same durable generation as its old graph. One

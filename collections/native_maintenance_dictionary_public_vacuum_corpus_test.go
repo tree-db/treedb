@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
-	"treedb.dev/page"
-	"treedb.dev/tree"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/tree"
 )
 
 // Public online vacuum is unsupported on Windows; its rejection is covered by

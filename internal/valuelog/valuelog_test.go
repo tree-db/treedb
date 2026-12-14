@@ -18,8 +18,8 @@ import (
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/crc"
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func TestWriterFlushFlushesBufferedFileBackedWriter(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // Compare metadata delivered by the producer against the bytes actually

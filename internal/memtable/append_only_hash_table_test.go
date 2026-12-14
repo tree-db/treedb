@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestAppendOnlyHashSlotIsPointerFree(t *testing.T) {

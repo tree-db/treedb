@@ -5,7 +5,7 @@ import (
 	"unsafe"
 
 	btree "treedb.dev/internal/cowbtree"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // OrderedPredictionUpperBound is a positive-only shortcut for the host's

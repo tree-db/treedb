@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func cowOrderedPrefixReuseEntries(t *testing.T) []COWMutation {

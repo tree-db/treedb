@@ -4,7 +4,7 @@ import (
 	"sort"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionUpdateBatchJSONDoubleSameEffectiveSkipsSecondaryRoot(t *testing.T) {

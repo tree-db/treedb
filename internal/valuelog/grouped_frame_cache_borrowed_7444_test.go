@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func setupBorrowed7444GroupedFile(t *testing.T, k int) (*Manager, *File, []page.ValuePtr, [][]byte, COWReadLimits) {

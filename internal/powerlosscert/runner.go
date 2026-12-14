@@ -312,7 +312,7 @@ func requireCommittedRiskInventory(repoRoot string, supplied []byte) error {
 }
 
 func readExactRiskInventory(sourceRoot string, supplied []byte) ([]byte, RiskInventory, error) {
-	committedPath := filepath.Join(sourceRoot, "TreeDB", "testdata", "power_loss_risk_inventory.json")
+	committedPath := filepath.Join(sourceRoot, "engine", "kv", "testdata", "power_loss_risk_inventory.json")
 	committed, err := os.ReadFile(committedPath)
 	if err != nil {
 		return nil, RiskInventory{}, fmt.Errorf("powerlosscert: read committed risk inventory: %w", err)
@@ -336,7 +336,7 @@ func readExactCertificationInputs(sourceRoot, suppliedInventoryPath string) (exa
 	if err != nil {
 		return exactCertificationInputs{}, err
 	}
-	contractsData, err := os.ReadFile(filepath.Join(sourceRoot, "TreeDB", "testdata", "power_loss_witness_contracts.json"))
+	contractsData, err := os.ReadFile(filepath.Join(sourceRoot, "engine", "kv", "testdata", "power_loss_witness_contracts.json"))
 	if err != nil {
 		return exactCertificationInputs{}, fmt.Errorf("powerlosscert: read committed witness contracts: %w", err)
 	}
@@ -352,7 +352,7 @@ func readExactCertificationInputs(sourceRoot, suppliedInventoryPath string) (exa
 	if err != nil {
 		return exactCertificationInputs{}, err
 	}
-	ledgerData, err := os.ReadFile(filepath.Join(sourceRoot, "TreeDB", "testdata", "power_loss_counterexamples.json"))
+	ledgerData, err := os.ReadFile(filepath.Join(sourceRoot, "engine", "kv", "testdata", "power_loss_counterexamples.json"))
 	if err != nil {
 		return exactCertificationInputs{}, fmt.Errorf("powerlosscert: read committed counterexample ledger: %w", err)
 	}

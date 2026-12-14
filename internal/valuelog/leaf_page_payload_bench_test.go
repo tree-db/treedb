@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 var leafPagePayloadBenchSink []byte

@@ -4,7 +4,7 @@ import (
 	"sort"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionDirectUpdateTemplateV1BoolSameEffectiveSkipsSecondaryRoot(t *testing.T) {

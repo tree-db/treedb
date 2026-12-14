@@ -11,7 +11,7 @@ import (
 	"slices"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"

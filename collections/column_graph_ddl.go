@@ -6,7 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // ErrIndexNameConflict identifies a cross-kind index name collision detected

@@ -11,7 +11,7 @@ import (
 const testRepositorySHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 func TestCommittedRiskInventoryIsValid(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "power_loss_risk_inventory.json"))
+	data, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_risk_inventory.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

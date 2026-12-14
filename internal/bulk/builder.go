@@ -8,9 +8,9 @@ import (
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/pager"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 )
 
 type bulkLeafBatchSlab struct {

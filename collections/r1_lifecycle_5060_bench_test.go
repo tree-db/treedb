@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // This is standalone diagnostic tooling, not a comparator or a retained R1

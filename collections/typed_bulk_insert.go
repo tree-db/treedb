@@ -7,7 +7,7 @@ import (
 	"math"
 	"unicode/utf8"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 const (

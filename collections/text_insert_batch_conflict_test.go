@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestInsertBatchDuplicateDocumentIDWithTextV2IndexReturnsDocumentExists(t *testing.T) {

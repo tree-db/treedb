@@ -3,8 +3,8 @@ package cowbench
 import (
 	"fmt"
 	treedb "treedb.dev"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 	"strconv"
 )
 

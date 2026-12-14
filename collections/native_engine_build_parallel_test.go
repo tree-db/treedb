@@ -13,10 +13,10 @@ import (
 	"unsafe"
 
 	treedb "treedb.dev"
-	"treedb.dev/batch"
-	backenddb "treedb.dev/db"
+	"treedb.dev/engine/batch"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

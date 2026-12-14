@@ -6,7 +6,7 @@ import (
 	"sort"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionTemplateV1UpdateBatchChangesOneIndexAmongMany(t *testing.T) {

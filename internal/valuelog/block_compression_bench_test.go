@@ -5,7 +5,7 @@ import (
 	"io"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func BenchmarkWriterBlockCompressionSingleRecord4096(b *testing.B) {

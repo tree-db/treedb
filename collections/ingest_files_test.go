@@ -18,7 +18,7 @@ import (
 	"testing"
 
 	"github.com/tree-db/compress/gzip"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func ingestFilesOpenTestManager(t *testing.T) *CollectionManager {

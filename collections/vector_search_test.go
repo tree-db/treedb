@@ -7,7 +7,7 @@ import (
 	"math"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/workstats"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )

@@ -1,7 +1,7 @@
 package valuelog
 
 import (
-	templ "treedb.dev/template"
+	templ "treedb.dev/internal/template"
 )
 
 func resolveTemplateDef(id uint64, lookup TemplateLookup, cache *templateDefCache) (templ.TemplateDef, error) {

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func makeBinaryBulkVectorBenchFlat(tb testing.TB, docs, dims int) (ids [][]byte, flat []float32) {

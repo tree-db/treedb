@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 var errTypedGraphServingCurrentKeyChanged = errors.New("collections: typed graph serving key changed during holder acquisition")

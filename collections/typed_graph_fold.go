@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/storagemaintenance"
 	"treedb.dev/internal/workstats"

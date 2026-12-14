@@ -26,7 +26,7 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/internal/compression"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/template"
+	"treedb.dev/internal/template"
 )
 
 type kvRecord struct {

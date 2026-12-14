@@ -9,10 +9,10 @@ import (
 	"io"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 var registerCommandWALReplayHandlersOnce sync.Once

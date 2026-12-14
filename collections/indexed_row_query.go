@@ -10,9 +10,9 @@ import (
 	"sort"
 	"strings"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/node"
-	"treedb.dev/tree"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 )
 
 // IndexedPredicateOp selects the secondary-index predicate operator.

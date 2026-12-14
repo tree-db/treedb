@@ -1,10 +1,10 @@
 package collections
 
 import (
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // newNativeEmptyEngine is the empty physical-catalog constructor. It does not

@@ -13,7 +13,7 @@ import (
 
 	"github.com/tree-db/compress/gzip"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func ingestFilesOpenSQLDB(t *testing.T, opts ...Option) (*stdsql.DB, *collections.CollectionManager) {

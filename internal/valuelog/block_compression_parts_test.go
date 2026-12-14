@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 const cohereBlockValueBytes = 8_704

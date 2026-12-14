@@ -10,10 +10,10 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 // A cold private import must cross public physical maintenance without changing

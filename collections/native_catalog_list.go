@@ -3,7 +3,7 @@ package collections
 import (
 	"errors"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // listCollectionsBounded reads one complete logical cut, including pending

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/tree"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/tree"
 )
 
 // catalogForPreparedInsertSnapshot keeps a stale prepared token able to rebind

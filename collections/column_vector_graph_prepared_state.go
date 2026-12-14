@@ -7,7 +7,7 @@ import (
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 const columnVectorGraphDirectViewOwnerVectorIndexState = "vector_index_state"

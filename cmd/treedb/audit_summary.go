@@ -14,7 +14,7 @@ import (
 	"strings"
 
 	treedb "treedb.dev"
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 )
 
 const auditSummarySchemaVersion = 1

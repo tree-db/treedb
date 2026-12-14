@@ -8,7 +8,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/documentservice"
+	"treedb.dev/protocol/documentservice"
 	"treedb.dev/internal/memtable"
 )
 

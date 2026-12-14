@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"slices"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // A token exists only on the synthetic synchronous drainer while its caller

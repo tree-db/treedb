@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Request-local output of the existing index-family owner; not a new publisher.

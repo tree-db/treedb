@@ -3,11 +3,11 @@ package rootpublication
 import (
 	"crypto/sha256"
 	"errors"
-	"treedb.dev/freelist"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/primaryarena"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 	"unsafe"
 )
 

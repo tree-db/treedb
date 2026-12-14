@@ -18,7 +18,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func mustCreateAndOpenRowCol(t testing.TB, mgr *CollectionManager, meta *CollectionMeta) *Collection {

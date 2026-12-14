@@ -1,6 +1,6 @@
 package collections
 
-import backenddb "treedb.dev/db"
+import backenddb "treedb.dev/engine/db"
 
 type nativeProducerLock struct {
 	coord     *collectionSchemaCoordinator

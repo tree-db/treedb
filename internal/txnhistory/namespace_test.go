@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"treedb.dev/batch"
+	"treedb.dev/engine/batch"
 )
 
 func installEffects(t *testing.T, h *History, seq uint64, effects ...Effect) {

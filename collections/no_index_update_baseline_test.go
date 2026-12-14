@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionNoIndexUpdatePublishesSynchronouslyNotQueued(t *testing.T) {

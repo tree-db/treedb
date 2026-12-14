@@ -8,9 +8,9 @@ import (
 	"unsafe"
 
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/tree"
 )
 
 // One admitted codec workspace serves synchronous directory emissions/lookups.

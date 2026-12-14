@@ -18,7 +18,7 @@ import (
 	"syscall"
 	"time"
 
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 type binaryIdentity struct {

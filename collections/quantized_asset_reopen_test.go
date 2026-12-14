@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/columnsemantics"
 	"treedb.dev/internal/quantizedasset"
 	"treedb.dev/internal/typedcolumn"

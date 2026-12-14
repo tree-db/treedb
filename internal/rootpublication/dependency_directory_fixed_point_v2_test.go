@@ -7,9 +7,9 @@ import (
 	"testing"
 
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/pager"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 )
 
 // A real prefix-compressed, pinned directory makes reconstructed key aliases

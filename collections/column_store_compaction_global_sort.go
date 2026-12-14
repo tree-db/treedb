@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/s2"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"

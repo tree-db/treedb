@@ -9,10 +9,10 @@ import (
 	"errors"
 	"sort"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 type colocatedVectorMutationPublicationV1 struct {

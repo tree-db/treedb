@@ -5,9 +5,9 @@ import (
 	"context"
 	"testing"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/node"
-	"treedb.dev/template"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/template"
 )
 
 type memKV struct {

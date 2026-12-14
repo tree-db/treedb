@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Malformed declarations are invalid requests even when another option asks

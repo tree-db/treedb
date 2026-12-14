@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

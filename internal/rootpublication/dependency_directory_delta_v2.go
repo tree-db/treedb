@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 // WalkDependencyDirectoryChangesV2 emits only changed physical descriptors and

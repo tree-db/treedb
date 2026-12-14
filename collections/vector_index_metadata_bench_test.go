@@ -3,7 +3,7 @@ package collections
 import (
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func BenchmarkCollectionVectorIndexMetadataCreateDrop(b *testing.B) {

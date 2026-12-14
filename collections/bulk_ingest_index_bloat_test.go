@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // TestBulkIngestPureColumnarIndexDBBloatBounded is a regression test for

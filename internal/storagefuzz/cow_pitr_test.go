@@ -20,8 +20,8 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	"treedb.dev/caching"
-	treedbdb "treedb.dev/db"
+	"treedb.dev/engine/caching"
+	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"

@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	"github.com/tree-db/minlz"
-	backenddb "treedb.dev/db"
-	"treedb.dev/page"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 )
 
 func tcamV57101TestConfig(tb testing.TB) ColumnStoreConfig {

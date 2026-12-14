@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func forceHashSortedStaleIndex(t *testing.T, m *HashSorted, key string) {

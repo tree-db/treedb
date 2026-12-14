@@ -9,8 +9,8 @@ import (
 	"sort"
 	"time"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/tree"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/tree"
 )
 
 // textV2PhrasePositionMatchBudget bounds recursive per-candidate phrase

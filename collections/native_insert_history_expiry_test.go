@@ -11,7 +11,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

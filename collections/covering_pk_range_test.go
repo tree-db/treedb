@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestScanBorrowedDocumentsRangeFunc_BoundsAndReverse(t *testing.T) {

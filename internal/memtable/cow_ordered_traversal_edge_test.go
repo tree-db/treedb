@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	btree "treedb.dev/internal/cowbtree"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWOrderedTraversalUnpositionedAndEndDirections(t *testing.T) {

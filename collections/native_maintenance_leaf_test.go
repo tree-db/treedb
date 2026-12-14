@@ -11,10 +11,10 @@ import (
 	"testing"
 
 	"github.com/tree-db/compress/zstd"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 type nativeMaintenanceLeafControl struct {

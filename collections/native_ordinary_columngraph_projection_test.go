@@ -12,9 +12,9 @@ import (
 	"unsafe"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 // Same public producer/canonical JSON journal used by documentservice's deferred

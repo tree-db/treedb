@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"treedb.dev/internal/crc"
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 type dictReadWorkload struct {

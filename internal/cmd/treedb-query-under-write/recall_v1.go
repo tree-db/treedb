@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
-	public "treedb.dev/vectorpartition"
+	"treedb.dev/protocol/nativewire"
+	public "treedb.dev/collections/vectorpartition"
 )
 
 const recallQualifierSourceSHA = "750dde6bc3866287e3201e62be9b88dc6f5e0d7b2a947d16da0e5efba074e769"

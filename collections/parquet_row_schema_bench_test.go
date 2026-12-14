@@ -18,7 +18,7 @@ import (
 	"weak"
 
 	"github.com/parquet-go/parquet-go"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 type parquetRowSchemaBenchRecord struct {

@@ -2,7 +2,7 @@ package primaryarena
 
 import (
 	"treedb.dev/internal/iterator"
-	"treedb.dev/pager"
+	"treedb.dev/internal/pager"
 	"unsafe"
 )
 

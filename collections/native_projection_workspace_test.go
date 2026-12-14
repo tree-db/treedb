@@ -8,7 +8,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 func TestNativeProjectionWorkspaceLending(t *testing.T) {

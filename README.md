@@ -58,12 +58,13 @@ func main() {
 
 | Package | Purpose |
 | --- | --- |
-| `treedb.dev` | Top-level `Open`, durability profiles (`ProfileDurable`, `ProfileFast`, `ProfileWALOnFast`), KV & batch APIs |
-| `treedb.dev/collections` | Document collections (JSON/BSON), secondary indexes, BM25 full-text, HNSW/SQ4 vectors, columnar parts, Parquet ingest |
+| `treedb.dev` | Public root facade (`Open`, durability profiles `ProfileDurable`/`ProfileFast`/`ProfileWALOnFast`, KV & batch APIs) |
+| `treedb.dev/engine/*` | Core KV engine (`engine/kv`, `engine/db`, `engine/caching`, `engine/mvcc`, `engine/batch`, `engine/iterator`, `engine/page`) |
+| `treedb.dev/collections` | Document collections (JSON/BSON), secondary indexes, BM25 full-text, HNSW/SQ4 vectors (`collections/vectorpartition`), columnar parts, Parquet ingest |
 | `treedb.dev/sql` & `treedb.dev/query` | Pure-Go SQL parser/planner and columnar query IR |
 | `treedb.dev/objstore` | S3 / S3 Express / HTTP 206 `Range` immutable snapshot publisher & reader |
 | `treedb.dev/readonly` | Lightweight read-only engine for browser & WASI WebAssembly (`GOOS=js`, `GOOS=wasip1`) |
-| `treedb.dev/pgwire`, `treedb.dev/nativewire`, `treedb.dev/mongo_gateway` | PostgreSQL wire protocol, native binary RPC, and MongoDB wire protocol servers |
+| `treedb.dev/protocol/*` | Wire protocol servers & gateways (`protocol/pgwire`, `protocol/nativewire`, `protocol/mongo_gateway`, `protocol/documentservice`) |
 | `treedb.dev/cmd/treedb*` | CLI (`cmd/treedb`) and server binaries (`treedb-native-server`, `treedb-pgwire`, `treedb-document-service`, `treedb-cluster-server`, `treedb-schema-advisor`) |
 
 ## Build & Test

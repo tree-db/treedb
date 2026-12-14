@@ -8,8 +8,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func TestCOWPackedValueRoundTrip(t *testing.T) {

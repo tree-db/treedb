@@ -13,7 +13,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWNodeLayoutChargeCoversActualAllocatorClass(t *testing.T) {

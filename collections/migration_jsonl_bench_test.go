@@ -7,7 +7,7 @@ import (
 	"os"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openMigrationBenchDB(tb testing.TB) *backenddb.DB {

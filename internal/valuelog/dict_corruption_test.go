@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestDictAppendReadRoundTrip(t *testing.T) {

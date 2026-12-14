@@ -4,7 +4,7 @@ import (
 	"bytes"
 
 	"treedb.dev/internal/iterator"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // TwoWayMerger implements MergingIterator for two sources (Memtable and Disk).

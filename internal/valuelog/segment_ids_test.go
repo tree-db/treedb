@@ -10,7 +10,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/crypto"
-	templ "treedb.dev/template"
+	templ "treedb.dev/internal/template"
 )
 
 func TestScanSegmentCompressionIDs_DictAndTemplate(t *testing.T) {

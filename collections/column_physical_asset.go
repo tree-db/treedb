@@ -17,7 +17,7 @@ import (
 	"github.com/buger/jsonparser"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 	"github.com/tidwall/gjson"
 )
 

@@ -1146,11 +1146,14 @@ func cbRoutePrefixBuildBenchEntry(b *testing.B, mode string, count int) (*node.N
 			p[7] = byte(v2)
 			probes[2*i+1] = p
 		case "colliding":
-			// Groups of 8 entries share identical 4-byte suffix prefix (100% tie fallback).
+			// Groups of 8 entries share an identical 4-byte suffix prefix (100% 8-way tie fallback).
+			// Use a strictly increasing ASCII first byte ('0'+grp, valid for grp=0..31) so the
+			// page-wide common prefix stops at "app/v2/records/" and every group packs identically.
 			grp := i / 8
-			seps[i] = []byte(fmt.Sprintf("app/v2/records/G%03x/%03d", grp, i))
+			tag := fmt.Sprintf("%c___", byte('0'+grp))
+			seps[i] = []byte(fmt.Sprintf("app/v2/records/%s/%03d", tag, i))
 			probes[2*i] = seps[i]
-			probes[2*i+1] = []byte(fmt.Sprintf("app/v2/records/G%03x/%03dx", grp, i))
+			probes[2*i+1] = []byte(fmt.Sprintf("app/v2/records/%s/%03dx", tag, i))
 		default:
 			b.Fatalf("unknown mode %q", mode)
 		}
@@ -1182,7 +1185,7 @@ func BenchmarkSearchInternalRoute(b *testing.B) {
 				b.ResetTimer()
 				var sink uint64
 				for i := 0; i < b.N; i++ {
-					sink ^= searchInternalRoute(entry, probes[(i*131)%nProbes])
+					sink ^= searchInternalRoute(entry, probes[((i%nProbes)*131)%nProbes])
 				}
 				if sink == 0xdeadbeefcafebabe {
 					b.Fatalf("unreachable")

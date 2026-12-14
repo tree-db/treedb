@@ -928,6 +928,57 @@ func TestScanProjectedColumnsParallel_PreFilterVisibilityReadIntegrityAndErrors(
 			t.Fatalf("InsertBatch %d: %v", p, err)
 		}
 	}
+	// First verify insert-only IncludeDocIDs + PreFilter: PreFilter always sees
+	// pre.DocIDs == nil (deferring TCS1 physical reads until survival), while fn
+	// receives exact DocIDs for surviving parts.
+	var mu sync.Mutex
+	gotInsertOnly := make(map[int64]string)
+	statsInsertOnly, err := col.ScanProjectedColumnsParallel(
+		context.Background(),
+		[]string{"k", "payload"},
+		ColumnarBatchScanOptions{
+			Workers:          2,
+			ReadIntegrity:    ColumnAssetReadIntegrityVerify,
+			IncludeDocIDs:    true,
+			PreFilterColumns: []string{"k"},
+			PreFilter: func(_ int, pre *ProjectedColumnBatch, keepGranules []bool) (bool, error) {
+				if keepGranules != nil {
+					return false, fmt.Errorf("expected nil keepGranules when IncludeDocIDs is active")
+				}
+				if pre.DocIDs != nil {
+					return false, fmt.Errorf("expected nil pre.DocIDs during PreFilter on insert-only scan")
+				}
+				for _, v := range pre.Columns[0].Int64s {
+					if v == 125 {
+						return true, nil
+					}
+				}
+				return false, nil
+			},
+		},
+		func(_ int, batch *ProjectedColumnBatch) error {
+			ks := batch.Columns[0].Int64s
+			pCol := batch.Columns[1]
+			mu.Lock()
+			for r := 0; r < batch.Rows; r++ {
+				if ks[r] == 125 {
+					gotInsertOnly[ks[r]] = pCol.Dict[pCol.DictCodes[r]] + "@" + string(batch.DocIDs[r])
+				}
+			}
+			mu.Unlock()
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("PreFilter insert-only IncludeDocIDs scan: %v", err)
+	}
+	if statsInsertOnly.PreFilterPartsPruned != 2 || statsInsertOnly.PartsScanned != 1 {
+		t.Fatalf("insert-only IncludeDocIDs stats=%+v want PreFilterPartsPruned=2 PartsScanned=1", statsInsertOnly)
+	}
+	if gotInsertOnly[125] != "val-125@id-125" {
+		t.Fatalf("insert-only k=125 got %q want %q", gotInsertOnly[125], "val-125@id-125")
+	}
+
 	// Delete k=110 and update k=120 to trigger mutation visibility.
 	if err := col.Delete([]byte("id-110")); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -937,7 +988,6 @@ func TestScanProjectedColumnsParallel_PreFilterVisibilityReadIntegrityAndErrors(
 	}
 
 	// Verify PreFilter preserves Visibility and ReadIntegrityVerify identically.
-	var mu sync.Mutex
 	got := make(map[int64]string)
 	var preSawVisible atomic.Bool
 	stats, err := col.ScanProjectedColumnsParallel(
@@ -951,6 +1001,9 @@ func TestScanProjectedColumnsParallel_PreFilterVisibilityReadIntegrityAndErrors(
 			PreFilter: func(_ int, pre *ProjectedColumnBatch, keepGranules []bool) (bool, error) {
 				if keepGranules != nil {
 					return false, fmt.Errorf("expected nil keepGranules when mutations/IncludeDocIDs active")
+				}
+				if pre.DocIDs != nil {
+					return false, fmt.Errorf("expected nil pre.DocIDs during PreFilter on mutated scan")
 				}
 				if pre.Visible != nil {
 					preSawVisible.Store(true)

@@ -84,7 +84,7 @@ type ProjectedColumnBatch struct {
 	Rows              int
 	Columns           []ProjectedColumnSlice
 	Visible           []bool   // nil when all rows in the batch are visible (insert-only)
-	DocIDs            [][]byte // populated only when ColumnarBatchScanOptions.IncludeDocIDs is true
+	DocIDs            [][]byte // populated for visitor fn when ColumnarBatchScanOptions.IncludeDocIDs is true; always nil in PreFilter (physical doc-ID reads are deferred until after a part survives PreFilter)
 	GranuleRowOffsets []int    // when non-nil, len == len(keepGranules)+1: block g covers batch rows [GranuleRowOffsets[g], GranuleRowOffsets[g+1])
 	PartIdx           int
 	Granules          int
@@ -134,7 +134,13 @@ type ColumnarBatchScanOptions struct {
 	// decoding. When PreFilter is non-nil, ScanProjectedColumnsParallel decodes
 	// ONLY PreFilterColumns (and only dictionaries required by PreFilterColumns
 	// and string ZonePredicates) first per surviving part, then invokes
-	// PreFilter with a batch whose Columns align 1:1 with PreFilterColumns.
+	// PreFilter with a batch whose Columns align 1:1 with PreFilterColumns
+	// (along with Rows, Visible when mutations exist, PartIdx, Granules,
+	// Generation, PartID, and GranuleRowOffsets when sub-part pruning is
+	// available). batch.DocIDs is always nil during PreFilter regardless of
+	// IncludeDocIDs so physical TCS1 document-ID reads are skipped for pruned
+	// parts; when IncludeDocIDs is true, batch.DocIDs is populated before
+	// invoking fn for surviving parts.
 	//
 	// When sub-part granule pruning is available (insert-only, !IncludeDocIDs,
 	// and aligned prunable column blocks across prefilter + projected columns),
@@ -794,7 +800,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			ws.preBatch.Generation = task.typedRef.Ref.Generation
 			ws.preBatch.PartID = task.typedRef.Ref.PartID
 			ws.preBatch.Visible = ws.batch.Visible
-			ws.preBatch.DocIDs = ws.batch.DocIDs
+			ws.preBatch.DocIDs = nil
 			ws.preBatch.GranuleRowOffsets = preGranuleRowOffsets
 
 			if len(preNames) > 0 {

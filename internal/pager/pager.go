@@ -56,9 +56,44 @@ type InternalRouteEntry struct {
 	SuffixEnds     []uint16
 	KeyPrefixes    []uint32
 	Children       []uint64
+	ChildRoutes    []atomic.Pointer[InternalRouteEntry]
+	Epoch          uint64
 	FenceLow       []byte
 	FenceHigh      []byte
 	HasFenceBounds bool
+	invalidated    atomic.Bool
+	published      atomic.Bool
+}
+
+// IsInvalidated reports whether this cached route entry has been invalidated
+// or evicted from its owning pager's route cache.
+func (e *InternalRouteEntry) IsInvalidated() bool {
+	return e.invalidated.Load()
+}
+
+// Invalidate marks this cached route entry invalid so swizzled child pointers
+// immediately stop following it.
+func (e *InternalRouteEntry) Invalidate() {
+	e.invalidated.Store(true)
+}
+
+func cloneInternalRouteEntry(entry *InternalRouteEntry, pageID uint64) *InternalRouteEntry {
+	var childRoutes []atomic.Pointer[InternalRouteEntry]
+	if len(entry.Children) > 0 {
+		childRoutes = make([]atomic.Pointer[InternalRouteEntry], len(entry.Children))
+	}
+	return &InternalRouteEntry{
+		PageID:         pageID,
+		Prefix:         entry.Prefix,
+		SuffixData:     entry.SuffixData,
+		SuffixEnds:     entry.SuffixEnds,
+		KeyPrefixes:    entry.KeyPrefixes,
+		Children:       entry.Children,
+		ChildRoutes:    childRoutes,
+		FenceLow:       entry.FenceLow,
+		FenceHigh:      entry.FenceHigh,
+		HasFenceBounds: entry.HasFenceBounds,
+	}
 }
 
 type internalRouteSet struct {
@@ -125,6 +160,7 @@ type Pager struct {
 	verified           atomic.Pointer[verifiedBitset]
 	verifyOnRead       atomic.Bool
 	internalRoutes     atomic.Pointer[internalRouteCache]
+	routeEpoch         atomic.Uint64
 
 	growMu       sync.Mutex
 	growStopOnce sync.Once
@@ -1729,61 +1765,117 @@ func (p *Pager) PrimaryBankPageCount() uint64 {
 	return 0
 }
 
+// RouteEpoch returns this local pager's current internal route cache epoch.
+// ClearInternalRouteCache increments the epoch so swizzled child route pointers
+// into prior entries fail validation in O(1).
+func (p *Pager) RouteEpoch() uint64 {
+	if p == nil {
+		return 0
+	}
+	return p.routeEpoch.Load()
+}
+
+// ResolveLocalRouteID resolves pageID to its owning local pager's page ID and
+// reports whether that owning pager is expectedOwner. Used to enforce
+// same-pager isolation for swizzled child route pointers across primaryBanks
+// and overlay fallback domains.
+func (p *Pager) ResolveLocalRouteID(pageID uint64, expectedOwner *Pager) (uint64, bool) {
+	if p == nil {
+		return 0, false
+	}
+	if pageID < PrimaryReadRootLocalBaseV6 && pageID >= p.pageIDBase {
+		return pageID, p == expectedOwner
+	}
+	return p.resolveLocalRouteIDSlow(pageID, expectedOwner)
+}
+
+func (p *Pager) resolveLocalRouteIDSlow(pageID uint64, expectedOwner *Pager) (uint64, bool) {
+	if isPrimaryBankID(pageID) {
+		if companion := p.primaryBanks.Load(); companion != nil {
+			return companion.ResolveLocalRouteID(pageID-page.PrimaryBankNamespace, expectedOwner)
+		}
+		if p.fallback != nil {
+			return p.fallback.ResolveLocalRouteID(pageID, expectedOwner)
+		}
+		return 0, false
+	}
+	if pageID >= PrimaryReadRootLocalBaseV6 && pageID < page.PrimaryBankNamespace {
+		return 0, false
+	}
+	if _, local := p.localPageID(pageID); !local {
+		if p.fallback != nil {
+			return p.fallback.ResolveLocalRouteID(pageID, expectedOwner)
+		}
+		return 0, false
+	}
+	return pageID, p == expectedOwner
+}
+
 // GetInternalRoute returns the cached decoded routing entry for pageID, or nil
 // on a cache miss. It is lock-free and performs zero allocations and zero
 // atomic writes on cache hits.
 func (p *Pager) GetInternalRoute(pageID uint64) *InternalRouteEntry {
+	entry, _ := p.GetInternalRouteWithOwner(pageID)
+	return entry
+}
+
+// GetInternalRouteWithOwner returns the cached decoded routing entry for pageID
+// together with the owning local Pager instance whose RouteEpoch governs it.
+// Returns (nil, nil) on a cache miss or if the entry is invalidated/stale.
+func (p *Pager) GetInternalRouteWithOwner(pageID uint64) (*InternalRouteEntry, *Pager) {
 	if p == nil {
-		return nil
+		return nil, nil
 	}
 	if pageID < PrimaryReadRootLocalBaseV6 && pageID >= p.pageIDBase {
 		c := p.internalRoutes.Load()
 		if c == nil {
-			return nil
+			return nil, nil
 		}
+		epoch := p.routeEpoch.Load()
 		set := &c[internalRouteSlot(pageID)]
-		if entry := set.ways[0].Load(); entry != nil && entry.PageID == pageID {
-			return entry
+		if entry := set.ways[0].Load(); entry != nil && entry.PageID == pageID && !entry.invalidated.Load() && entry.Epoch == epoch {
+			return entry, p
 		}
-		if entry := set.ways[1].Load(); entry != nil && entry.PageID == pageID {
-			return entry
+		if entry := set.ways[1].Load(); entry != nil && entry.PageID == pageID && !entry.invalidated.Load() && entry.Epoch == epoch {
+			return entry, p
 		}
-		return nil
+		return nil, nil
 	}
-	return p.getInternalRouteSlow(pageID)
+	return p.getInternalRouteWithOwnerSlow(pageID)
 }
 
-func (p *Pager) getInternalRouteSlow(pageID uint64) *InternalRouteEntry {
+func (p *Pager) getInternalRouteWithOwnerSlow(pageID uint64) (*InternalRouteEntry, *Pager) {
 	if isPrimaryBankID(pageID) {
 		if companion := p.primaryBanks.Load(); companion != nil {
-			return companion.GetInternalRoute(pageID - page.PrimaryBankNamespace)
+			return companion.GetInternalRouteWithOwner(pageID - page.PrimaryBankNamespace)
 		}
 		if p.fallback != nil {
-			return p.fallback.GetInternalRoute(pageID)
+			return p.fallback.GetInternalRouteWithOwner(pageID)
 		}
-		return nil
+		return nil, nil
 	}
 	if pageID >= PrimaryReadRootLocalBaseV6 && pageID < page.PrimaryBankNamespace {
-		return nil
+		return nil, nil
 	}
 	if _, local := p.localPageID(pageID); !local {
 		if p.fallback != nil {
-			return p.fallback.GetInternalRoute(pageID)
+			return p.fallback.GetInternalRouteWithOwner(pageID)
 		}
-		return nil
+		return nil, nil
 	}
 	c := p.internalRoutes.Load()
 	if c == nil {
-		return nil
+		return nil, nil
 	}
+	epoch := p.routeEpoch.Load()
 	set := &c[internalRouteSlot(pageID)]
-	if entry := set.ways[0].Load(); entry != nil && entry.PageID == pageID {
-		return entry
+	if entry := set.ways[0].Load(); entry != nil && entry.PageID == pageID && !entry.invalidated.Load() && entry.Epoch == epoch {
+		return entry, p
 	}
-	if entry := set.ways[1].Load(); entry != nil && entry.PageID == pageID {
-		return entry
+	if entry := set.ways[1].Load(); entry != nil && entry.PageID == pageID && !entry.invalidated.Load() && entry.Epoch == epoch {
+		return entry, p
 	}
-	return nil
+	return nil, nil
 }
 
 // ShouldCacheInternalRoute decides whether pageID should be admitted to the
@@ -1827,13 +1919,14 @@ func (p *Pager) shouldCacheInternalRouteLocal(pageID uint64) bool {
 	if c == nil {
 		return true
 	}
+	epoch := p.routeEpoch.Load()
 	set := &c[internalRouteSlot(pageID)]
 	e0 := set.ways[0].Load()
-	if e0 != nil && e0.PageID == pageID {
+	if e0 != nil && e0.PageID == pageID && !e0.invalidated.Load() && e0.Epoch == epoch {
 		return false
 	}
 	e1 := set.ways[1].Load()
-	if e1 != nil && e1.PageID == pageID {
+	if e1 != nil && e1.PageID == pageID && !e1.invalidated.Load() && e1.Epoch == epoch {
 		return false
 	}
 	if e0 == nil || e1 == nil {
@@ -1849,8 +1942,8 @@ func (p *Pager) shouldCacheInternalRouteLocal(pageID uint64) bool {
 
 // PutInternalRoute stores an immutable routing entry for pageID in the
 // 2-way set-associative lock-free cache. When pageID belongs to an attached
-// primary bank, the entry header is cloned with the bank-local page ID before
-// forwarding to the companion pager.
+// primary bank, a fresh entry header with bank-local page ID and isolated
+// ChildRoutes is constructed before forwarding to the companion pager.
 func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 	if p == nil || entry == nil {
 		return
@@ -1858,9 +1951,7 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 	if isPrimaryBankID(pageID) {
 		if companion := p.primaryBanks.Load(); companion != nil {
 			bankLocalID := pageID - page.PrimaryBankNamespace
-			cloned := *entry
-			cloned.PageID = bankLocalID
-			companion.PutInternalRoute(bankLocalID, &cloned)
+			companion.PutInternalRoute(bankLocalID, cloneInternalRouteEntry(entry, bankLocalID))
 			return
 		}
 		if p.fallback != nil {
@@ -1880,6 +1971,17 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 	if entry.PageID != pageID {
 		return
 	}
+	// Each published InternalRouteEntry has an immutable Epoch stamped before
+	// release-store; if a caller reuses an already-published pointer, clone it
+	// field-by-field so prior invalidated/swizzled entries are never mutated or
+	// resurrected.
+	if entry.published.Swap(true) {
+		entry = cloneInternalRouteEntry(entry, pageID)
+		entry.published.Store(true)
+	}
+	epoch := p.routeEpoch.Load()
+	entry.Epoch = epoch
+
 	c := p.internalRoutes.Load()
 	if c == nil {
 		next := &internalRouteCache{}
@@ -1888,45 +1990,78 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 		} else {
 			c = p.internalRoutes.Load()
 			if c == nil {
+				entry.invalidated.Store(true)
 				return
 			}
 		}
 	}
 	set := &c[internalRouteSlot(pageID)]
+	wantTag := pageID + 1
+
 	e0 := set.ways[0].Load()
 	if e0 != nil && e0.PageID == pageID {
-		set.ways[0].Store(entry)
+		if prev := set.ways[0].Swap(entry); prev != nil && prev != entry {
+			prev.invalidated.Store(true)
+		}
+		if p.routeEpoch.Load() != epoch {
+			entry.invalidated.Store(true)
+		}
 		return
 	}
 	e1 := set.ways[1].Load()
 	if e1 != nil && e1.PageID == pageID {
-		set.ways[1].Store(entry)
+		if prev := set.ways[1].Swap(entry); prev != nil && prev != entry {
+			prev.invalidated.Store(true)
+		}
+		if p.routeEpoch.Load() != epoch {
+			entry.invalidated.Store(true)
+		}
 		return
 	}
-	wantTag := pageID + 1
 	if e0 == nil {
 		if set.ways[0].CompareAndSwap(nil, entry) {
 			set.ghostTag.CompareAndSwap(wantTag, 0)
+			if p.routeEpoch.Load() != epoch {
+				entry.invalidated.Store(true)
+			}
 			return
 		}
 		if cur := set.ways[0].Load(); cur != nil && cur.PageID == pageID {
-			set.ways[0].Store(entry)
+			if prev := set.ways[0].Swap(entry); prev != nil && prev != entry {
+				prev.invalidated.Store(true)
+			}
+			if p.routeEpoch.Load() != epoch {
+				entry.invalidated.Store(true)
+			}
 			return
 		}
 	}
 	if e1 == nil {
 		if set.ways[1].CompareAndSwap(nil, entry) {
 			set.ghostTag.CompareAndSwap(wantTag, 0)
+			if p.routeEpoch.Load() != epoch {
+				entry.invalidated.Store(true)
+			}
 			return
 		}
 		if cur := set.ways[1].Load(); cur != nil && cur.PageID == pageID {
-			set.ways[1].Store(entry)
+			if prev := set.ways[1].Swap(entry); prev != nil && prev != entry {
+				prev.invalidated.Store(true)
+			}
+			if p.routeEpoch.Load() != epoch {
+				entry.invalidated.Store(true)
+			}
 			return
 		}
 	}
 	slot := set.victim.Add(1) & 1
-	set.ways[slot].Store(entry)
+	if prev := set.ways[slot].Swap(entry); prev != nil && prev != entry {
+		prev.invalidated.Store(true)
+	}
 	set.ghostTag.CompareAndSwap(wantTag, 0)
+	if p.routeEpoch.Load() != epoch {
+		entry.invalidated.Store(true)
+	}
 }
 
 // InvalidateInternalRoute evicts any cached routing entry for pageID.
@@ -1961,6 +2096,7 @@ func (p *Pager) invalidateInternalRouteLocal(pageID uint64) {
 			if e == nil || e.PageID != pageID {
 				break
 			}
+			e.invalidated.Store(true)
 			if set.ways[w].CompareAndSwap(e, nil) {
 				break
 			}
@@ -1969,10 +2105,13 @@ func (p *Pager) invalidateInternalRouteLocal(pageID uint64) {
 	set.ghostTag.CompareAndSwap(pageID+1, 0)
 }
 
-// ClearInternalRouteCache drops all cached internal routing entries.
+// ClearInternalRouteCache drops all cached internal routing entries and bumps
+// the pager's route epoch so swizzled child pointers into prior entries fail
+// validation in O(1).
 func (p *Pager) ClearInternalRouteCache() {
 	if p == nil {
 		return
 	}
 	p.internalRoutes.Store(nil)
+	p.routeEpoch.Add(1)
 }

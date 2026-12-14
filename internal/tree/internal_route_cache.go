@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"sync/atomic"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
@@ -133,6 +134,7 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 	suffixEnds := make([]uint16, count)
 	keyPrefixes := make([]uint32, count)
 	children := make([]uint64, count)
+	childRoutes := make([]atomic.Pointer[pager.InternalRouteEntry], count)
 
 	pos := 0
 	for i := uint16(0); i < count; i++ {
@@ -158,6 +160,7 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 		SuffixEnds:     suffixEnds,
 		KeyPrefixes:    keyPrefixes,
 		Children:       children,
+		ChildRoutes:    childRoutes,
 		FenceLow:       fenceLow,
 		FenceHigh:      fenceHigh,
 		HasFenceBounds: hasFence,
@@ -381,19 +384,102 @@ func searchInternalRoute(entry *pager.InternalRouteEntry, key []byte) uint64 {
 	return entry.Children[searchInternalRouteIndex(entry, key)]
 }
 
-func (t *Tree) lookupCachedInternalChild(pageID uint64, key []byte, depth int, verifyAlways bool) (childID uint64, hit bool, outOfBounds bool) {
-	if t.pager == nil || verifyAlways {
-		return 0, false, false
-	}
+func (t *Tree) routeMappingID(pageID uint64) (uint64, bool) {
 	if t.pageNamespace != 0 && pageID < t.pageNamespace+2 {
-		return 0, false, false
+		return 0, false
 	}
 	if t.pageLimit != 0 && (pageID < 2 || pageID >= t.pageLimit) {
-		return 0, false, false
+		return 0, false
 	}
 	mappingID := pageID
 	if t.primaryLocal {
 		mappingID -= page.PrimaryBankNamespace
+	}
+	return mappingID, true
+}
+
+// descendCachedInternalRoutes walks consecutive cached internal nodes starting
+// at (pageID, depth), following lazily swizzled same-pager child route pointers
+// without re-hashing pager.internalRoutes on warm interior hops.
+//
+// Invariants:
+//   - Bypasses swizzled/cached routes when verifyAlways == true.
+//   - Preserves depth==0 HasFenceBounds rejection.
+//   - Swizzles parent.ChildRoutes[idx] ONLY when parent and child reside in the
+//     same local Pager instance (same routeEpoch domain), and validates
+//     !child.IsInvalidated() && child.Epoch == owner.RouteEpoch() &&
+//     child.PageID == expectedLocalID on every swizzled hop, clearing stale
+//     links on failure.
+//   - When advanced == true && !outOfBounds, nextPageID has already been checked
+//     against the route cache and missed (typically a leaf page or an uncached
+//     internal page), so callers can proceed directly to loading nextPageID.
+func (t *Tree) descendCachedInternalRoutes(pageID uint64, key []byte, depth int, verifyAlways bool) (nextPageID uint64, nextDepth int, advanced bool, outOfBounds bool) {
+	if t.pager == nil || verifyAlways {
+		return pageID, depth, false, false
+	}
+	mappingID, ok := t.routeMappingID(pageID)
+	if !ok {
+		return pageID, depth, false, false
+	}
+	route, owner := t.pager.GetInternalRouteWithOwner(mappingID)
+	if route == nil {
+		return pageID, depth, false, false
+	}
+	if depth == 0 && route.HasFenceBounds {
+		if len(route.FenceLow) > 0 && bytes.Compare(key, route.FenceLow) < 0 {
+			return 0, depth, true, true
+		}
+		if len(route.FenceHigh) > 0 && bytes.Compare(key, route.FenceHigh) >= 0 {
+			return 0, depth, true, true
+		}
+	}
+
+	for depth < maxTraversalDepth {
+		idx := searchInternalRouteIndex(route, key)
+		childPageID := route.Children[idx]
+		depth++
+
+		childMappingID, childEligible := t.routeMappingID(childPageID)
+		if !childEligible {
+			return childPageID, depth, true, false
+		}
+
+		var child *pager.InternalRouteEntry
+		if idx < len(route.ChildRoutes) {
+			child = route.ChildRoutes[idx].Load()
+		}
+		if child != nil {
+			expectedLocalID, sameOwner := t.pager.ResolveLocalRouteID(childMappingID, owner)
+			if sameOwner && !child.IsInvalidated() && child.Epoch == owner.RouteEpoch() && child.PageID == expectedLocalID {
+				route = child
+				continue
+			}
+			route.ChildRoutes[idx].CompareAndSwap(child, nil)
+		}
+
+		nextRoute, nextOwner := t.pager.GetInternalRouteWithOwner(childMappingID)
+		if nextRoute == nil {
+			return childPageID, depth, true, false
+		}
+		if nextOwner == owner && idx < len(route.ChildRoutes) {
+			expectedLocalID, sameOwner := t.pager.ResolveLocalRouteID(childMappingID, owner)
+			if sameOwner && !nextRoute.IsInvalidated() && nextRoute.Epoch == owner.RouteEpoch() && nextRoute.PageID == expectedLocalID {
+				route.ChildRoutes[idx].Store(nextRoute)
+			}
+		}
+		route = nextRoute
+		owner = nextOwner
+	}
+	return pageID, depth, true, false
+}
+
+func (t *Tree) lookupCachedInternalChild(pageID uint64, key []byte, depth int, verifyAlways bool) (childID uint64, hit bool, outOfBounds bool) {
+	if t.pager == nil || verifyAlways {
+		return 0, false, false
+	}
+	mappingID, ok := t.routeMappingID(pageID)
+	if !ok {
+		return 0, false, false
 	}
 	route := t.pager.GetInternalRoute(mappingID)
 	if route == nil {

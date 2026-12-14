@@ -3,6 +3,7 @@ package pager
 import (
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -10,11 +11,12 @@ import (
 
 func makeTestRouteEntry(pageID uint64, child uint64) *InternalRouteEntry {
 	return &InternalRouteEntry{
-		PageID:     pageID,
-		Prefix:     []byte("pfx/"),
-		SuffixData: []byte("a" + "b"),
-		SuffixEnds: []uint16{1, 2},
-		Children:   []uint64{child, child + 1},
+		PageID:      pageID,
+		Prefix:      []byte("pfx/"),
+		SuffixData:  []byte("a" + "b"),
+		SuffixEnds:  []uint16{1, 2},
+		Children:    []uint64{child, child + 1},
+		ChildRoutes: make([]atomic.Pointer[InternalRouteEntry], 2),
 	}
 }
 
@@ -276,4 +278,225 @@ func TestInternalRouteCacheConcurrentRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func cbSwizzleFindCollidingIDs(target uint64, want int) []uint64 {
+	slot := internalRouteSlot(target)
+	out := make([]uint64, 0, want)
+	for id := uint64(2); len(out) < want; id++ {
+		if id == target {
+			continue
+		}
+		if internalRouteSlot(id) == slot {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
+	t.Run("hash_collision_eviction_and_overwrite_invalidates", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := Open(filepath.Join(dir, "index.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		colliding := cbSwizzleFindCollidingIDs(2, 3)
+		id0, id1, id2 := uint64(2), colliding[0], colliding[1]
+		e0 := makeTestRouteEntry(id0, 100)
+		e1 := makeTestRouteEntry(id1, 200)
+		e2 := makeTestRouteEntry(id2, 300)
+
+		p.PutInternalRoute(id0, e0)
+		p.PutInternalRoute(id1, e1)
+		if e0.IsInvalidated() || e1.IsInvalidated() {
+			t.Fatalf("live entries must not be invalidated before eviction")
+		}
+		// Third colliding ID evicts one of {e0, e1}; evicted entry MUST be invalidated.
+		p.PutInternalRoute(id2, e2)
+		evictedCount := 0
+		if e0.IsInvalidated() {
+			evictedCount++
+		}
+		if e1.IsInvalidated() {
+			evictedCount++
+		}
+		if evictedCount != 1 {
+			t.Fatalf("expected exactly 1 hash-evicted entry invalidated, got %d (e0=%v e1=%v)", evictedCount, e0.IsInvalidated(), e1.IsInvalidated())
+		}
+		if e2.IsInvalidated() {
+			t.Fatalf("newly inserted entry must not be invalidated")
+		}
+
+		// Overwriting same pageID invalidates prior entry.
+		e2New := makeTestRouteEntry(id2, 301)
+		p.PutInternalRoute(id2, e2New)
+		if !e2.IsInvalidated() {
+			t.Fatalf("overwritten entry e2 must be marked invalidated")
+		}
+		if e2New.IsInvalidated() || p.GetInternalRoute(id2) != e2New {
+			t.Fatalf("replacement entry e2New must remain live")
+		}
+
+		// ClearInternalRouteCache bumps routeEpoch and rejects stale epoch entries.
+		epBefore := p.RouteEpoch()
+		if e2New.Epoch != epBefore {
+			t.Fatalf("e2New.Epoch=%d, want %d", e2New.Epoch, epBefore)
+		}
+		p.ClearInternalRouteCache()
+		if p.RouteEpoch() <= epBefore {
+			t.Fatalf("RouteEpoch did not advance after ClearInternalRouteCache: %d <= %d", p.RouteEpoch(), epBefore)
+		}
+		if p.GetInternalRoute(id2) != nil {
+			t.Fatalf("expected nil after ClearInternalRouteCache")
+		}
+	})
+
+	t.Run("cross_pager_domain_isolation", func(t *testing.T) {
+		dir := t.TempDir()
+		primary, err := Open(filepath.Join(dir, "primary.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("Open primary: %v", err)
+		}
+		defer func() { _ = primary.Close() }()
+
+		companion, err := Open(filepath.Join(dir, "companion.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("Open companion: %v", err)
+		}
+		defer func() { _ = companion.Close() }()
+
+		if _, err := primary.Alloc(8); err != nil {
+			t.Fatalf("primary.Alloc: %v", err)
+		}
+		if _, err := companion.Alloc(8); err != nil {
+			t.Fatalf("companion.Alloc: %v", err)
+		}
+		if err := primary.AttachPrimaryBankPager(companion); err != nil {
+			t.Fatalf("AttachPrimaryBankPager: %v", err)
+		}
+
+		bankID := page.PrimaryBankNamespace + 4
+		orig := makeTestRouteEntry(bankID, 400)
+		primary.PutInternalRoute(bankID, orig)
+
+		got, owner := primary.GetInternalRouteWithOwner(bankID)
+		if got == nil || owner != companion {
+			t.Fatalf("GetInternalRouteWithOwner(bankID) = (%p, %p), want owner companion %p", got, owner, companion)
+		}
+		if localID, same := primary.ResolveLocalRouteID(bankID, companion); !same || localID != 4 {
+			t.Fatalf("ResolveLocalRouteID(bankID, companion) = (%d, %v), want (4, true)", localID, same)
+		}
+		if _, same := primary.ResolveLocalRouteID(bankID, primary); same {
+			t.Fatalf("ResolveLocalRouteID(bankID, primary) must be false across primary/companion boundary")
+		}
+		if _, same := primary.ResolveLocalRouteID(4, companion); same {
+			t.Fatalf("ResolveLocalRouteID(local4, companion) must be false across companion/primary boundary")
+		}
+		// Companion ClearInternalRouteCache must bump only companion.RouteEpoch.
+		primaryEp := primary.RouteEpoch()
+		compEp := companion.RouteEpoch()
+		companion.ClearInternalRouteCache()
+		if companion.RouteEpoch() <= compEp {
+			t.Fatalf("companion.RouteEpoch did not bump")
+		}
+		if primary.RouteEpoch() != primaryEp {
+			t.Fatalf("primary.RouteEpoch unexpectedly changed")
+		}
+
+		// Overlay + fallback isolation.
+		overlay, err := NewOverlay(64*1024, 1000, primary)
+		if err != nil {
+			t.Fatalf("NewOverlay: %v", err)
+		}
+		defer func() { _ = overlay.Close() }()
+
+		baseEntry := makeTestRouteEntry(3, 300)
+		primary.PutInternalRoute(3, baseEntry)
+		ovEntry := makeTestRouteEntry(1002, 3)
+		overlay.PutInternalRoute(1002, ovEntry)
+
+		gotBase, baseOwner := overlay.GetInternalRouteWithOwner(3)
+		if gotBase != baseEntry || baseOwner != primary {
+			t.Fatalf("overlay lookup of fallback page returned (%p, %p), want (%p, %p)", gotBase, baseOwner, baseEntry, primary)
+		}
+		gotOv, ovOwner := overlay.GetInternalRouteWithOwner(1002)
+		if gotOv != ovEntry || ovOwner != overlay {
+			t.Fatalf("overlay lookup of local page returned (%p, %p), want (%p, %p)", gotOv, ovOwner, ovEntry, overlay)
+		}
+		if _, same := overlay.ResolveLocalRouteID(3, overlay); same {
+			t.Fatalf("fallback page must not match overlay owner")
+		}
+		if localID, same := overlay.ResolveLocalRouteID(1002, overlay); !same || localID != 1002 {
+			t.Fatalf("overlay page ResolveLocalRouteID = (%d, %v), want (1002, true)", localID, same)
+		}
+	})
+
+	t.Run("concurrent_swizzle_hash_eviction_and_clear_race", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := Open(filepath.Join(dir, "race_swizzle.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		if _, err := p.Alloc(16); err != nil {
+			t.Fatalf("Alloc: %v", err)
+		}
+		parentID := uint64(3)
+		childID := uint64(4)
+		colliding := cbSwizzleFindCollidingIDs(childID, 4)
+		allIDs := append([]uint64{childID}, colliding...)
+
+		parent := makeTestRouteEntry(parentID, childID)
+		p.PutInternalRoute(parentID, parent)
+		p.PutInternalRoute(childID, makeTestRouteEntry(childID, 50))
+
+		blank := make([]byte, page.PageSize)
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 1000; i++ {
+					pr, owner := p.GetInternalRouteWithOwner(parentID)
+					if pr == nil || owner == nil {
+						p.PutInternalRoute(parentID, makeTestRouteEntry(parentID, childID))
+						continue
+					}
+					if c := pr.ChildRoutes[0].Load(); c != nil {
+						if c.IsInvalidated() || c.Epoch != owner.RouteEpoch() || c.PageID != childID {
+							pr.ChildRoutes[0].CompareAndSwap(c, nil)
+						}
+					} else if next, nextOwner := p.GetInternalRouteWithOwner(childID); next != nil && nextOwner == owner {
+						if !next.IsInvalidated() && next.Epoch == owner.RouteEpoch() && next.PageID == childID {
+							pr.ChildRoutes[0].Store(next)
+						}
+					}
+				}
+			}(g)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 1000; i++ {
+				target := allIDs[i%len(allIDs)]
+				switch i % 5 {
+				case 0, 1:
+					p.PutInternalRoute(target, makeTestRouteEntry(target, uint64(100+i)))
+				case 2:
+					p.InvalidateInternalRoute(childID)
+				case 3:
+					_ = p.Write(childID, blank)
+				case 4:
+					if i%25 == 0 {
+						p.ClearInternalRouteCache()
+					}
+				}
+			}
+		}()
+		wg.Wait()
+	})
 }

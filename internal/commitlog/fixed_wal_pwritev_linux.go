@@ -67,28 +67,33 @@ func writeFixedAtParts(file *os.File, offset int64, header, frame, tail []byte) 
 }
 
 // probeFixedWALPwritev2DSync tests whether the kernel and underlying filesystem
-// accept pwritev2(..., RWF_DSYNC) on file using a zero-byte write at offset 0.
-// Probing before any real data write cleanly separates missing kernel/fs
-// RWF_DSYNC support (which falls back without poisoning fail-stop) from a real
-// data-write/sync error (which must always latch fail-stop).
+// accept pwritev2(..., RWF_DSYNC) on file using a non-empty, idempotent 1-byte
+// write of the already-initialized header byte at offset 0. A non-empty write
+// guarantees Linux VFS and the target filesystem validate RWF_DSYNC (whereas a
+// zero-length pwritev2 can return early before checking RWF_DSYNC), while
+// running before any real extent write preserves unconditional fail-stop
+// handling on every subsequent data write error.
 func probeFixedWALPwritev2DSync(file *os.File) bool {
 	if file == nil {
+		return false
+	}
+	var hdr [1]byte
+	if n, err := file.ReadAt(hdr[:], 0); err != nil || n != 1 {
 		return false
 	}
 	rawConn, err := file.SyscallConn()
 	if err != nil {
 		return false
 	}
-	var empty [0]byte
-	ivs := [1][]byte{empty[:]}
+	ivs := [1][]byte{hdr[:]}
 	supported := false
 	ctrlErr := rawConn.Control(func(fd uintptr) {
 		for {
-			_, werr := unix.Pwritev2(int(fd), ivs[:], 0, unix.RWF_DSYNC)
+			n, werr := unix.Pwritev2(int(fd), ivs[:], 0, unix.RWF_DSYNC)
 			if werr == unix.EINTR || werr == unix.EAGAIN {
 				continue
 			}
-			supported = (werr == nil)
+			supported = (werr == nil && n == 1)
 			return
 		}
 	})

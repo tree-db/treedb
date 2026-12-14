@@ -66,6 +66,19 @@ func TestFixedWALPwritev2DSyncAndFallback(t *testing.T) {
 		journal := openFixedWALDSyncTestJournal(t, dir, nil)
 		defer func() { _ = journal.Close() }()
 
+		// Verify non-empty idempotent 1-byte probe preserves the initialized header byte 0.
+		var beforeHdr, afterHdr [1]byte
+		if n, err := journal.writer.f.ReadAt(beforeHdr[:], 0); err != nil || n != 1 {
+			t.Fatalf("ReadAt header byte before probe: n=%d err=%v", n, err)
+		}
+		_ = probeFixedWALPwritev2DSync(journal.writer.f)
+		if n, err := journal.writer.f.ReadAt(afterHdr[:], 0); err != nil || n != 1 {
+			t.Fatalf("ReadAt header byte after probe: n=%d err=%v", n, err)
+		}
+		if beforeHdr[0] != afterHdr[0] {
+			t.Fatalf("idempotent 1-byte probe mutated header byte 0: %#x -> %#x", beforeHdr[0], afterHdr[0])
+		}
+
 		// Verify both < 4096 B and >= 4096 B single-extent direct Sync fuse to 1 syscall.
 		for idx, sz := range []int{128, 256, 8192} {
 			payload := bytes.Repeat([]byte{byte('a' + idx)}, sz)

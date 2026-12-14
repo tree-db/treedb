@@ -118,13 +118,14 @@ structure WALFrame where
   missingDeps : Bool -- len(commandWALV2MissingRIDs(frame.RequiredRIDs, hasRID)) != 0
   deriving DecidableEq, Repr
 
-/-- Durable frontier: highest LSN among durable frames in the scan
-    (matches `engine/db/command_wal_v2_recovery.go:379-381`). -/
+/-- Durable frontier: highest LSN among complete durable frames in the scan
+    (matches `engine/db/command_wal_v2_recovery.go:379-381`:
+    `!ordered[i].Incomplete && env.DurabilityClass == CommandDurabilityDurable`). -/
 def durableFrontier : List WALFrame → Nat
   | [] => 0
   | f :: rest =>
     let restF := durableFrontier rest
-    if f.durable then max f.lsn restF else restF
+    if !f.incomplete && f.durable then max f.lsn restF else restF
 
 /-- V2 recovery classifier matching `classifyCommandWALV2Frames`
     (`engine/db/command_wal_v2_recovery.go:385-424`):
@@ -160,11 +161,12 @@ def classifyV2Loop (applied frontier expected : Nat) (prevLSN : Option Nat)
         | Except.ok tail => Except.ok ((f.lsn, f.payloadHash) :: tail)
 
 /-- Stable ascending insertion sort by frame LSN, matching
-    `sort.SliceStable(ordered, ...)` in `engine/db/command_wal_v2_recovery.go:359-370`. -/
+    `sort.SliceStable(ordered, ...)` in `engine/db/command_wal_v2_recovery.go:359-370`.
+    Using `f.lsn ≤ g.lsn` preserves original relative order for equal-LSN frames. -/
 def insertWALFrameByLSN (f : WALFrame) : List WALFrame → List WALFrame
   | [] => [f]
   | g :: gs =>
-    if f.lsn < g.lsn then f :: g :: gs
+    if f.lsn ≤ g.lsn then f :: g :: gs
     else g :: insertWALFrameByLSN f gs
 
 def sortWALFramesByLSN : List WALFrame → List WALFrame
@@ -172,9 +174,9 @@ def sortWALFramesByLSN : List WALFrame → List WALFrame
   | f :: fs => insertWALFrameByLSN f (sortWALFramesByLSN fs)
 
 /-- V2 recovery entry point matching `classifyCommandWALV2Frames`
-    (`engine/db/command_wal_v2_recovery.go:359-424`): sorts physical frames by
-    ascending LSN first (supporting out-of-order multi-lane WAL scans) before
-    running `classifyV2Loop` on the sorted `ordered` sequence. -/
+    (`engine/db/command_wal_v2_recovery.go:359-424`): sorts physical frames stably
+    by ascending LSN first (supporting out-of-order multi-lane WAL scans while
+    preserving equal-LSN physical order) before running `classifyV2Loop`. -/
 def classifyV2Frames (applied : Nat) (frames : List WALFrame) : Except String (List (Nat × Nat)) :=
   let ordered := sortWALFramesByLSN frames
   classifyV2Loop applied (durableFrontier ordered) (applied + 1) none false ordered
@@ -186,6 +188,15 @@ theorem command_wal_multilane_out_of_order_recovered :
       [{ lsn := 2, payloadHash := 20, durable := true, incomplete := false, missingDeps := false },
        { lsn := 1, payloadHash := 10, durable := true, incomplete := false, missingDeps := false }]
     = Except.ok [(1, 10), (2, 20)] := rfl
+
+/-- Witness that equal-LSN frame order is preserved by `sortWALFramesByLSN`:
+    an incomplete relaxed frame at LSN 1 followed by a complete relaxed frame at
+    LSN 1 discards both rather than reversing them and recovering the payload. -/
+theorem command_wal_equal_lsn_order_preserved :
+    classifyV2Frames 0
+      [{ lsn := 1, payloadHash := 10, durable := false, incomplete := true, missingDeps := false },
+       { lsn := 1, payloadHash := 20, durable := false, incomplete := false, missingDeps := false }]
+    = Except.ok [] := rfl
 
 /-- Helper: a tail consisting solely of non-durable frames strictly above both
     `applied` and `frontier` does not alter `durableFrontier`. -/
@@ -719,6 +730,7 @@ end TreeDBProofs
 #print axioms TreeDBProofs.v6_capsule_torn_slot_invariance
 #print axioms TreeDBProofs.v6_capsule_commit_monotonicity
 #print axioms TreeDBProofs.command_wal_multilane_out_of_order_recovered
+#print axioms TreeDBProofs.command_wal_equal_lsn_order_preserved
 #print axioms TreeDBProofs.command_wal_torn_tail_invariance
 #print axioms TreeDBProofs.command_wal_torn_within_durable_horizon_rejected
 #print axioms TreeDBProofs.command_wal_missing_deps_within_durable_horizon_rejected

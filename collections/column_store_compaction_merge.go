@@ -179,13 +179,14 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 }
 
 func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
-	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto
+	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
+		(opts.TypedColumnCompression == "" && opts.AutoCodecProfile != "" && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto)
 	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget
 	if !forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
 		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
 	}
 	prepCfg := state.cfg.copy()
-	allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
+	allowCompactionZSTD := applyCompactionCompressionOverrides(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile)
 	var wantAutoProfile string
 	if isAutoTarget {
 		profile, err := resolveCompactionAutoCodecProfile(prepCfg)
@@ -3110,7 +3111,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				prepCfg := state.cfg.copy()
 				prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 				prepCfg.ActiveManifest = &prevIdentity
-				allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
+				allowCompactionZSTD := applyCompactionCompressionOverrides(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile)
 
 				var prepared ColumnPublishPreparedAssets
 				var physBytes int64

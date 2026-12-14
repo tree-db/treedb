@@ -1634,6 +1634,8 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 	blocks := make([]encodedIndexedDictionaryColumn, len(prepared.columns))
 	indexBytes := dictionaryIndexedHeaderBytes
 	payloadBytes := 0
+	var rawScratch []byte
+	var encScratch []byte
 	for i, col := range prepared.columns {
 		indexBytes += dictionaryIndexedMinEntryBytes + len(col.name)
 		var (
@@ -1659,7 +1661,12 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 		var storedPayload []byte
 		storedCodec := CompressionNone
 		if rawSize > 0 {
-			rawEnc := columnPartImageEncoder{buf: make([]byte, 0, rawSize)}
+			if cap(rawScratch) < rawSize {
+				rawScratch = make([]byte, 0, rawSize)
+			} else {
+				rawScratch = rawScratch[:0]
+			}
+			rawEnc := columnPartImageEncoder{buf: rawScratch}
 			if col.entries == nil {
 				for _, value := range col.denseValues {
 					rawEnc.str(value)
@@ -1671,18 +1678,22 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 				}
 			}
 			rawBlock := rawEnc.bytes()
+			rawScratch = rawBlock
 			blockSection := ColumnPartImageSection{
 				Kind:     ColumnPartImageSectionDictionaries,
 				Category: ColumnPartImageCategoryDictionaries,
 				Name:     section.Name,
 				Column:   col.name,
 			}
-			selected, err := b.selectSectionPayload(blockSection, rawBlock, compression, useAuto)
+			selected, nextEncScratch, err := b.selectSectionPayloadInto(encScratch[:0], blockSection, rawBlock, compression, useAuto)
 			if err != nil {
 				return columnPartImageSectionData{}, err
 			}
+			if cap(nextEncScratch) <= autoCodecMaxPooledScratchBytes {
+				encScratch = nextEncScratch
+			}
 			storedCodec = selected.section.Compression
-			storedPayload = selected.data
+			storedPayload = append([]byte(nil), selected.data...)
 		}
 		blocks[i] = encodedIndexedDictionaryColumn{
 			name:       col.name,
@@ -2010,6 +2021,10 @@ func (b *columnPartImageBuilder) selectSectionPayload(section ColumnPartImageSec
 	return selectImageSectionPayloadWithAutoCodec(section, data, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions)
 }
 
+func (b *columnPartImageBuilder) selectSectionPayloadInto(dst []byte, section ColumnPartImageSection, data []byte, compression Compression, useAuto bool) (columnPartImageSectionData, []byte, error) {
+	return selectImageSectionPayloadWithAutoCodecInto(dst, section, data, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions)
+}
+
 func (b *columnPartImageBuilder) sectionCompression(kind ColumnPartImageSectionKind) Compression {
 	switch kind {
 	case ColumnPartImageSectionRowLocators:
@@ -2037,6 +2052,11 @@ func selectImageSectionPayloadWithCodec(section ColumnPartImageSection, data []b
 }
 
 func selectImageSectionPayloadWithAutoCodec(section ColumnPartImageSection, data []byte, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions) (columnPartImageSectionData, error) {
+	selected, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, section, data, compression, codec, autoCodec, autoOpts)
+	return selected, err
+}
+
+func selectImageSectionPayloadWithAutoCodecInto(dst []byte, section ColumnPartImageSection, data []byte, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions) (columnPartImageSectionData, []byte, error) {
 	if autoCodec {
 		if !canCompressImageSectionWithAuto(section, len(data), compression, true) {
 			section.Compression = CompressionNone
@@ -2044,38 +2064,38 @@ func selectImageSectionPayloadWithAutoCodec(section ColumnPartImageSection, data
 			if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {
 				section.RawBytes = len(data)
 			}
-			return columnPartImageSectionData{section: section, data: data}, nil
+			return columnPartImageSectionData{section: section, data: data}, dst, nil
 		}
-		chosen, encoded, err := EncodeAutoBlock(nil, data, autoOpts)
+		chosen, encoded, err := EncodeAutoBlock(dst[:0], data, autoOpts)
 		if err != nil {
-			return columnPartImageSectionData{}, fmt.Errorf("typedcolumn: autocodec section %s/%s: %w", section.Kind, section.Name, err)
+			return columnPartImageSectionData{}, dst, fmt.Errorf("typedcolumn: autocodec section %s/%s: %w", section.Kind, section.Name, err)
 		}
 		if chosen == CompressionNone || len(encoded) >= len(data) {
 			section.Compression = CompressionNone
 			section.RawBytes = len(data)
 			section.Length = len(data)
-			return columnPartImageSectionData{section: section, data: data}, nil
+			return columnPartImageSectionData{section: section, data: data}, encoded, nil
 		}
 		section.Compression = chosen
 		section.RawBytes = len(data)
 		section.Length = len(encoded)
-		return columnPartImageSectionData{section: section, data: encoded}, nil
+		return columnPartImageSectionData{section: section, data: encoded}, encoded, nil
 	}
 	if !canCompressImageSection(section, len(data), compression) {
 		section.Length = len(data)
 		if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {
 			section.RawBytes = len(data)
 		}
-		return columnPartImageSectionData{section: section, data: data}, nil
+		return columnPartImageSectionData{section: section, data: data}, dst, nil
 	}
-	selection, err := admitCompressionIntoWithCodec(nil, data, 0, compression, codec)
+	selection, err := admitCompressionIntoWithCodec(dst[:0], data, 0, compression, codec)
 	if err != nil {
-		return columnPartImageSectionData{}, fmt.Errorf("typedcolumn: compress section %s/%s: %w", section.Kind, section.Name, err)
+		return columnPartImageSectionData{}, dst, fmt.Errorf("typedcolumn: compress section %s/%s: %w", section.Kind, section.Name, err)
 	}
 	section.Compression = selection.Actual
 	section.RawBytes = len(data)
 	section.Length = len(selection.Payload)
-	return columnPartImageSectionData{section: section, data: selection.Payload}, nil
+	return columnPartImageSectionData{section: section, data: selection.Payload}, selection.Scratch, nil
 }
 
 func canCompressImageSectionWithAuto(section ColumnPartImageSection, rawBytes int, compression Compression, autoCodec bool) bool {

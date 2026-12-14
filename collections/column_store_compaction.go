@@ -43,8 +43,14 @@ type ColumnStoreCompactOptions struct {
 	// Zero derives a conservative default from GOMEMLIMIT and host memory.
 	WindowMemoryBudgetBytes int64
 	// TypedColumnCompression optionally overrides declared-column granule
-	// compression (e.g. zstd) for merged parts built during compaction.
+	// compression (e.g. zstd, auto) for merged parts built during compaction.
 	TypedColumnCompression ColumnStoreTypedColumnCompression
+	// AutoCodecProfile optionally overrides the AutoCodec profile ("",
+	// "balanced", "speed", or "density") used when compaction builds parts with
+	// AutoCodec enabled (TypedColumnCompression == "auto" or an AutoCodec
+	// collection policy). Empty string preserves the collection's configured
+	// ColumnStoreConfig.AutoCodecProfile (which defaults to "balanced").
+	AutoCodecProfile string
 	// GlobalSortMerge globally re-partitions and sort-merges insert-only
 	// generations according to the collection's declared SortKey so output L1
 	// parts have tightly bounded sort-key zone maps (adjacent parts may share a
@@ -287,12 +293,23 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats.PreviousGeneration = state.manifest.Generation
 	stats.ManifestRecordsBefore = len(state.records)
 
+	if opts.AutoCodecProfile != "" {
+		canonicalProfile, err := canonicalColumnStoreAutoCodecProfile(opts.AutoCodecProfile)
+		if err != nil {
+			return stats, err
+		}
+		opts.AutoCodecProfile = canonicalProfile
+	}
 	if opts.TypedColumnCompression == "" {
 		switch state.cfg.CompressionPolicy {
 		case TypedColumnTieredCompression:
 			opts.TypedColumnCompression = TypedColumnCompressionZSTD
 		case TypedColumnTieredAutoCodec:
 			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+		default:
+			if opts.AutoCodecProfile != "" && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto {
+				opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+			}
 		}
 	}
 
@@ -336,7 +353,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 
 	prepState := state
 	prepState.cfg = state.cfg.copy()
-	allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepState.cfg, opts.TypedColumnCompression)
+	allowCompactionZSTD := applyCompactionCompressionOverrides(&prepState.cfg, opts.TypedColumnCompression, opts.AutoCodecProfile)
 	prepared, err := c.prepareColumnStoreCompactionAssets(prepState, allowCompactionZSTD, rows)
 	if err != nil {
 		return stats, err
@@ -679,6 +696,14 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 		})
 	}
 	return rows, visible.Diagnostics, nil
+}
+
+func applyCompactionCompressionOverrides(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression, autoCodecProfile string) bool {
+	allowZSTD := applyCompactionTypedColumnCompressionOverride(prepCfg, override)
+	if prepCfg != nil && autoCodecProfile != "" {
+		prepCfg.AutoCodecProfile = autoCodecProfile
+	}
+	return allowZSTD
 }
 
 func applyCompactionTypedColumnCompressionOverride(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression) bool {

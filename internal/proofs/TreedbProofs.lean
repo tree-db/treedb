@@ -115,6 +115,7 @@ structure WALFrame where
   payloadHash : Nat
   durable     : Bool -- CommandDurabilityDurable
   incomplete  : Bool -- Frame.Incomplete (torn / truncated)
+  missingDeps : Bool -- len(commandWALV2MissingRIDs(frame.RequiredRIDs, hasRID)) != 0
   deriving DecidableEq, Repr
 
 /-- Durable frontier: highest LSN among durable frames in the scan
@@ -147,7 +148,9 @@ def classifyV2Loop (applied frontier expected : Nat) (prevLSN : Option Nat)
         Except.error "command_wal: incomplete frame within durable horizon"
       else if (duplicate || !contiguous) && atOrBelowFrontier then
         Except.error "command_wal: non-contiguous or duplicate LSN within durable horizon"
-      else if discarding || f.incomplete || duplicate || !contiguous then
+      else if f.missingDeps && (f.lsn ≤ frontier || f.durable) then
+        Except.error "command_wal: missing value-log dependency within durable horizon"
+      else if discarding || f.incomplete || duplicate || !contiguous || f.missingDeps then
         -- Discardable suffix strictly above durable horizon: keep scanning for
         -- any subsequent violation within the durable horizon.
         classifyV2Loop applied frontier expected (some f.lsn) true rest
@@ -235,6 +238,52 @@ theorem command_wal_torn_tail_invariance
              Bool.or_self, Bool.and_false, Bool.or_true, Bool.true_or]
   rw [classifyV2Loop_discarding_tail applied (durableFrontier pfx) expected (some tornFrame.lsn) tailA hExpGt hTailA,
       classifyV2Loop_discarding_tail applied (durableFrontier pfx) expected (some tornFrame.lsn) tailB hExpGt hTailB]
+
+/-- Missing required value-log dependencies at or below the durable horizon
+    (or on any durable frame) fail closed (`ErrCommandWALMissingValueLogRID`),
+    matching `engine/db/command_wal_v2_recovery.go:413-416`. -/
+theorem command_wal_missing_deps_within_durable_horizon_rejected
+    (applied frontier expected : Nat) (prevLSN : Option Nat) (discarding : Bool)
+    (f : WALFrame) (rest : List WALFrame)
+    (hAboveApp : applied < f.lsn)
+    (hComplete : f.incomplete = false)
+    (hContig : f.lsn = expected)
+    (hNoDup : prevLSN ≠ some f.lsn)
+    (hMissing : f.missingDeps = true)
+    (hHoriz : f.lsn ≤ frontier ∨ f.durable = true) :
+    classifyV2Loop applied frontier expected prevLSN discarding (f :: rest) =
+    Except.error "command_wal: missing value-log dependency within durable horizon" := by
+  have hNotApp : ¬ (f.lsn ≤ applied) := Nat.not_le.mpr hAboveApp
+  have hPrev : (prevLSN == some f.lsn) = false := beq_false_of_ne hNoDup
+  have hNotLt : decide (f.lsn < expected) = false := decide_eq_false (by omega)
+  have hEq : (f.lsn == expected) = true := beq_iff_eq.mpr hContig
+  have hCond : (decide (f.lsn ≤ frontier) || f.durable) = true := by
+    rcases hHoriz with h1 | h2
+    · simp [h1]
+    · simp [h2]
+  unfold classifyV2Loop
+  simp [hNotApp, hComplete, hPrev, hNotLt, hEq, hMissing, hCond]
+
+/-- A non-durable frame strictly above the durable horizon with missing
+    dependencies truncates itself and all following discardable suffix frames
+    (matching `TestClassifyCommandWALV2RelaxedSuffixAboveDurableFrontier`). -/
+theorem command_wal_missing_deps_above_horizon_truncates_suffix
+    (applied frontier expected : Nat) (prevLSN : Option Nat)
+    (f : WALFrame) (tail : List WALFrame)
+    (hAboveApp : applied < f.lsn)
+    (hND : f.durable = false)
+    (hMissing : f.missingDeps = true)
+    (hAboveFr : frontier < f.lsn)
+    (hExpGt : frontier < expected)
+    (hTail : DiscardableTail applied frontier tail) :
+    classifyV2Loop applied frontier expected prevLSN false (f :: tail) = Except.ok [] := by
+  have hNotApp : ¬ (f.lsn ≤ applied) := Nat.not_le.mpr hAboveApp
+  have hNotFr1 : decide (f.lsn ≤ frontier) = false := decide_eq_false (Nat.not_le.mpr hAboveFr)
+  have hNotFr2 : decide (expected ≤ frontier) = false := decide_eq_false (Nat.not_le.mpr hExpGt)
+  unfold classifyV2Loop
+  simp only [hNotApp, ↓reduceIte, hND, hMissing, hNotFr1, hNotFr2,
+             Bool.or_self, Bool.and_false, Bool.or_true]
+  exact classifyV2Loop_discarding_tail applied frontier expected (some f.lsn) tail hExpGt hTail
 
 /-- Any incomplete frame at or below the durable horizon (or marked durable)
     fails closed rather than silently truncating. -/
@@ -646,6 +695,8 @@ end TreeDBProofs
 #print axioms TreeDBProofs.v6_capsule_commit_monotonicity
 #print axioms TreeDBProofs.command_wal_torn_tail_invariance
 #print axioms TreeDBProofs.command_wal_torn_within_durable_horizon_rejected
+#print axioms TreeDBProofs.command_wal_missing_deps_within_durable_horizon_rejected
+#print axioms TreeDBProofs.command_wal_missing_deps_above_horizon_truncates_suffix
 #print axioms TreeDBProofs.command_wal_duplicate_above_applied_rejected
 #print axioms TreeDBProofs.command_wal_lsn_gap_rejected
 #print axioms TreeDBProofs.cow_frontier_hierarchy_preserved

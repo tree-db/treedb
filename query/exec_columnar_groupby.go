@@ -471,12 +471,23 @@ func accumulateDictKeyPart(
 					}
 				}
 			}
+			preHashes := keyCol.DictHashes
+			hasPreHashes := len(preHashes) >= dictLen
+			if hasPreHashes {
+				preHashes = preHashes[:dictLen]
+			}
 			for ci, cnt := range counts {
 				if cnt == 0 {
 					continue
 				}
 				scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
-				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+				var entryIdx int
+				var err error
+				if hasPreHashes {
+					entryIdx, err = tbl.findOrCreateGroupWithHash(preHashes[ci]^0x9e3779b97f4a7c15, scratch.GroupKeys)
+				} else {
+					entryIdx, err = tbl.findOrCreateGroup(scratch.GroupKeys)
+				}
 				if err != nil {
 					return true, err
 				}
@@ -599,12 +610,23 @@ func accumulateDictKeyPart(
 					}
 				}
 			}
+			preHashes := keyCol.DictHashes
+			hasPreHashes := len(preHashes) >= dictLen
+			if hasPreHashes {
+				preHashes = preHashes[:dictLen]
+			}
 			for ci := range partAggs {
 				if partAggs[ci].count == 0 {
 					continue
 				}
 				scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
-				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+				var entryIdx int
+				var err error
+				if hasPreHashes {
+					entryIdx, err = tbl.findOrCreateGroupWithHash(preHashes[ci]^0x9e3779b97f4a7c15, scratch.GroupKeys)
+				} else {
+					entryIdx, err = tbl.findOrCreateGroup(scratch.GroupKeys)
+				}
 				if err != nil {
 					return true, err
 				}
@@ -657,12 +679,23 @@ func accumulateDictKeyPart(
 	}
 
 	// Merge active dictionary entries into worker's arenaGroupTable.
+	preHashes := keyCol.DictHashes
+	hasPreHashes := len(preHashes) >= dictLen
+	if hasPreHashes {
+		preHashes = preHashes[:dictLen]
+	}
 	for ci := 0; ci < dictLen; ci++ {
 		if active[ci] == 0 {
 			continue
 		}
 		scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
-		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		var entryIdx int
+		var err error
+		if hasPreHashes {
+			entryIdx, err = tbl.findOrCreateGroupWithHash(preHashes[ci]^0x9e3779b97f4a7c15, scratch.GroupKeys)
+		} else {
+			entryIdx, err = tbl.findOrCreateGroup(scratch.GroupKeys)
+		}
 		if err != nil {
 			return true, err
 		}
@@ -7530,12 +7563,23 @@ func accumulateDictKeyFloatPart(
 					}
 				}
 			}
+			preHashes := keyCol.DictHashes
+			hasPreHashes := len(preHashes) >= dictLen
+			if hasPreHashes {
+				preHashes = preHashes[:dictLen]
+			}
 			for ci := range partAggs {
 				if !partAggs[ci].seen && partAggs[ci].count == 0 {
 					continue
 				}
 				scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
-				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+				var entryIdx int
+				var err error
+				if hasPreHashes {
+					entryIdx, err = tbl.findOrCreateGroupWithHash(preHashes[ci]^0x9e3779b97f4a7c15, scratch.GroupKeys)
+				} else {
+					entryIdx, err = tbl.findOrCreateGroup(scratch.GroupKeys)
+				}
 				if err != nil {
 					return true, err
 				}
@@ -7767,12 +7811,23 @@ func accumulateDictKeyFloatPart(
 		}
 	}
 
+	preHashes := keyCol.DictHashes
+	hasPreHashes := len(preHashes) >= dictLen
+	if hasPreHashes {
+		preHashes = preHashes[:dictLen]
+	}
 	for ci := 0; ci < dictLen; ci++ {
 		if active[ci] == 0 {
 			continue
 		}
 		scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
-		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		var entryIdx int
+		var err error
+		if hasPreHashes {
+			entryIdx, err = tbl.findOrCreateGroupWithHash(preHashes[ci]^0x9e3779b97f4a7c15, scratch.GroupKeys)
+		} else {
+			entryIdx, err = tbl.findOrCreateGroup(scratch.GroupKeys)
+		}
 		if err != nil {
 			return true, err
 		}

@@ -216,6 +216,15 @@ func flipZoneBinOp(op BinaryOp) BinaryOp {
 // and microbenchmarks to compare identical queries with PREWHERE enabled vs disabled.
 var columnarPreFilterForceDisable atomic.Bool
 
+// columnarDictHashesForceDisable is a test-only toggle allowing parity tests
+// and A/B benchmarks to compare cached PopulateDictHashes against the uncached
+// xxh3 fallback path.
+var columnarDictHashesForceDisable atomic.Bool
+
+func wantPopulateDictHashes(cond bool) bool {
+	return cond && !columnarDictHashesForceDisable.Load()
+}
+
 // columnarPreFilterStatsHook is an optional test-only observer invoked once
 // per completed columnar scan so unit tests can assert PREWHERE part/granule
 // pruning counts directly without adding overhead to production execution.
@@ -1214,8 +1223,10 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 	}
 	emptyMeta := RowMeta{}
-	partDictBeneficial := hasDictEvalPlan ||
-		(hasFastSingleKey && isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastKeySlot))
+	fastSingleStrKey := hasFastSingleKey && isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastKeySlot)
+	dictEvalRawStrKey := hasDictEvalPlan && dictEvalPlan.keyKind == dictEvalKeyField &&
+		isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, dictEvalPlan.keySlot)
+	partDictBeneficial := hasDictEvalPlan || fastSingleStrKey
 	usePreFilterGranule := preFilter != nil && !partDictBeneficial
 	useZeroCopyGranules := preFilter == nil && !partDictBeneficial
 	scanOpts := collections.ColumnarBatchScanOptions{
@@ -1225,6 +1236,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          hasDictEvalPlan && dictEvalPlan.hasLenAgg,
+		PopulateDictHashes:            wantPopulateDictHashes(fastSingleStrKey || dictEvalRawStrKey),
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}

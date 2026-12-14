@@ -2230,6 +2230,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          plan.hasLenAgg,
+		PopulateDictHashes:            wantPopulateDictHashes(!isRegexp),
 		PreFilterColumns:              preFilter.preFilterColumns(),
 		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -2478,6 +2479,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 
 		if !isRegexp {
+			preHashes := keyCol.DictHashes
+			hasPreHashes := len(preHashes) >= dictLen
+			if hasPreHashes {
+				preHashes = preHashes[:dictLen]
+			}
 			for ci, cnt := range codeCounts {
 				if cnt == 0 || (keyFilterLUT != nil && keyFilterLUT[ci] == 0) {
 					continue
@@ -2517,7 +2523,12 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						recStrs[si] = rawBytes
 					}
 				}
-				kh := xxh3.Hash(rawBytes)
+				var kh uint64
+				if hasPreHashes {
+					kh = preHashes[ci]
+				} else {
+					kh = xxh3.Hash(rawBytes)
+				}
 				if err := scatterRecord(workerID, wp, kh, rawBytes, recScalars, recStrs); err != nil {
 					return err
 				}

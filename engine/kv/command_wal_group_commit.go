@@ -16,7 +16,8 @@ const (
 	defaultPublicCommandWALGroupDelay                    = 200 * time.Microsecond
 	defaultPublicCommandWALGroupPeerDelay                = 3500 * time.Microsecond
 	defaultPublicCommandWALGroupPeerMaxDelay             = 6 * time.Millisecond
-	defaultPublicCommandWALGroupBulkMinBytes             = 4 << 10
+	defaultPublicCommandWALGroupBulkMinBytes             = 64 << 10
+	defaultPublicCommandWALGroupBulkCohortMinBytes       = 4 << 10
 	defaultPublicCommandWALGroupBulkPeerDelay            = 25 * time.Millisecond
 	defaultPublicCommandWALGroupBulkPeerMaxDelay         = 60 * time.Millisecond
 	defaultPublicCommandWALGroupBulkPeerPerPeerDelay     = 10 * time.Millisecond
@@ -43,6 +44,7 @@ type publicCommandWALGroupCommit struct {
 	pendingDeadline           time.Time // collection starts at first registration, including prior I/O
 	pendingLastJoin           time.Time // timestamp of the most recent durable join in the pending epoch
 	pendingQueuedBehindLeader bool      // pending epoch began while a prior physical sync was active
+	pendingBulkCohort         bool      // pending epoch includes a compressed bulk insert cohort commit
 	pendingSealed             bool      // caller-owned aggregate already completed its collection window
 	pendingCount             int
 	pendingCommits           int
@@ -66,6 +68,7 @@ type publicCommandWALGroupCommit struct {
 	testBeforeLeaderWait     func()
 	testBeforeNativeComplete func()
 	durableIntents           atomic.Int64
+	bulkDurableIntents       atomic.Int64
 	leaderWaitingPeer        atomic.Bool
 	publishTicketAtomic      atomic.Uint64
 
@@ -599,6 +602,9 @@ func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, 
 			now = time.Now()
 		}
 		group.pendingLastJoin = now
+		if group.bulkDurableIntents.Load() > 0 && bytes >= defaultPublicCommandWALGroupBulkCohortMinBytes {
+			group.pendingBulkCohort = true
+		}
 		if barrier.Valid() {
 			group.pendingBarrier = barrier
 		}
@@ -830,6 +836,7 @@ func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandW
 		group.pendingDeadline = time.Time{}
 		group.pendingLastJoin = time.Time{}
 		group.pendingQueuedBehindLeader = false
+		group.pendingBulkCohort = false
 		group.pendingSealed = false
 		group.pendingCommits = 0
 		group.pendingBytes = 0
@@ -872,6 +879,9 @@ func (group *publicCommandWALGroupCommit) bulkPeerWaitActiveLocked() bool {
 	hasBulkOverride := group.bulkPeerMinBytes > 0 || group.bulkPeerDelay > 0 || group.bulkPeerMaxDelay > 0
 	if hasPeerOverride && !hasBulkOverride {
 		return false
+	}
+	if group.pendingBulkCohort {
+		return true
 	}
 	bulkMinBytes := group.bulkPeerMinBytes
 	if bulkMinBytes <= 0 {
@@ -1208,6 +1218,7 @@ func (group *publicCommandWALGroupCommit) detachPendingLocked() publicCommandWAL
 	group.pendingDeadline = time.Time{}
 	group.pendingLastJoin = time.Time{}
 	group.pendingQueuedBehindLeader = false
+	group.pendingBulkCohort = false
 	group.pendingSealed = false
 	group.pendingCommits = 0
 	group.pendingBytes = 0

@@ -310,7 +310,6 @@ func (coord *collectionSchemaCoordinator) enterDurableBulkPrep(db *backenddb.DB)
 	coord.durablePrepMu.Lock()
 	coord.durablePrepActive++
 	active := coord.durablePrepActive
-	coord.activeDurablePrepCount.Store(int64(active))
 	if active >= 2 {
 		for len(coord.durablePrepWaiters) < active {
 			fn := db.AnnounceNativeDurableWaiter()
@@ -320,6 +319,7 @@ func (coord *collectionSchemaCoordinator) enterDurableBulkPrep(db *backenddb.DB)
 			coord.durablePrepWaiters = append(coord.durablePrepWaiters, fn)
 		}
 	}
+	coord.activeDurablePrepCount.Store(int64(active))
 	coord.durablePrepMu.Unlock()
 	token := durableBulkPrepToken{coord: coord, active: true}
 	if hook := coord.durablePrepAfterEnterHook.Load(); hook != nil && *hook != nil {

@@ -1830,12 +1830,13 @@ func (b *commandWALPublicBatch) closeCOWAdapter() {
 // The native request admits this concrete adapter before registration, retaining
 // it through the same group's ACK. It is never another command/custody ledger.
 type nativePublicCommandWALCompletion struct {
-	db           *DB
-	registration publicCommandWALRegistration
-	bytes        int
-	durable      bool
-	announced    bool
-	registered   bool
+	db            *DB
+	registration  publicCommandWALRegistration
+	bytes         int
+	durable       bool
+	announced     bool
+	announcedBulk bool
+	registered    bool
 }
 
 // NativeCommandWALCompletionBytes reports transient adapter storage for the
@@ -1851,16 +1852,28 @@ func (tdb *DB) PrepareNativeCommandWAL(bytes int, durable bool) (db.NativeComman
 	if tdb == nil || !tdb.commandWALCached || tdb.backend == nil {
 		return nil, ErrClosed
 	}
-	completion := &nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable}
+	// AnnounceNativeDurableWaiter calls PrepareNativeCommandWAL(0, true)
+	// exclusively for multi-producer bulk InsertBatch cohorts. Track those
+	// announcements separately so compressed bulk cohorts (< 64 KiB) activate
+	// bulk peer limits without leaking bulk delays onto 4-63 KiB point writes.
+	bulkWaiter := durable && bytes == 0
+	completion := &nativePublicCommandWALCompletion{db: tdb, bytes: bytes, durable: durable, announced: durable, announcedBulk: bulkWaiter}
 	if durable {
 		// Announce before native producer serialization, without holding a public
 		// gate. The existing coordinator can now distinguish queued producers
 		// from an uncontended request using the same counter as ordinary writes.
+		if bulkWaiter {
+			tdb.commandWALGroupCommit.bulkDurableIntents.Add(1)
+		}
 		tdb.commandWALGroupCommit.durableIntents.Add(1)
 	}
 	return completion, nil
 }
 func (c *nativePublicCommandWALCompletion) withdrawIntent() {
+	if c.announcedBulk {
+		c.announcedBulk = false
+		c.db.commandWALGroupCommit.bulkDurableIntents.Add(-1)
+	}
 	if c.announced {
 		c.announced = false
 		c.db.commandWALGroupCommit.releaseDurableIntent()

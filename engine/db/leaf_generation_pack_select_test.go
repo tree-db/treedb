@@ -341,3 +341,50 @@ func TestSelectLeafGenerationPackCandidatesWithContext_Canceled(t *testing.T) {
 		t.Fatalf("bounded canceled err=%v want context.Canceled", err)
 	}
 }
+
+func TestSelectLeafGenerationPackCandidates_CodecUpgradeContinuesPastThresholdRejectedZSTD(t *testing.T) {
+	// Sealed ZSTD generation (gen 10) has small dead bytes below
+	// MinReclaimPerByteCopiedPPM and ranks ahead of a sealed LZ4 generation
+	// (gen 20) with 0 dead bytes. Unbounded greedy selection for
+	// CompactStorageFull must skip gen 10 and still select gen 20 for ZSTD repack.
+	plan := LeafGenerationPlan{
+		Admission:              leafGenerationPlanAdmissionEligible,
+		ExpectedReclaimBytes:   1 << 20,
+		CodecUpgradeCandidates: 1,
+		Candidates: []LeafGenerationPlanGeneration{
+			{
+				GenerationID:         10,
+				State:                leafGenerationStateSealed,
+				BytesTotal:           20 << 20,
+				BytesLive:            19 << 20,
+				BytesDead:            1 << 20, // ~5.3% dead/live, below 25% threshold
+				BytesToCopy:          19 << 20,
+				Eligible:             true,
+				CodecUpgradeEligible: false,
+			},
+			{
+				GenerationID:         20,
+				State:                leafGenerationStateSealed,
+				BytesTotal:           16 << 20,
+				BytesLive:            16 << 20,
+				BytesDead:            0,
+				BytesToCopy:          16 << 20,
+				Eligible:             true,
+				CodecUpgradeEligible: true,
+			},
+		},
+	}
+
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             0,
+		MaxBytesToCopy:             1 << 30,
+		MinReclaimPerByteCopiedPPM: 250_000,
+		allowCodecUpgradeRepack:    true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates: %v", err)
+	}
+	if len(sel.GenerationIDs) != 1 || sel.GenerationIDs[0] != 20 {
+		t.Fatalf("selected generation IDs = %v, want [20]", sel.GenerationIDs)
+	}
+}

@@ -13446,13 +13446,15 @@ func typedColumnAdapterDecodePartColMiss(
 	if entry == nil {
 		return nil, nil
 	}
-	partColKey := columnBlockCompactKey{
-		part:  compactPart,
-		colID: colID,
-		kind:  columnBlockCacheKindPartCol,
-	}
-	if cache.putPartColCompact(partColKey, entry) && foundAnyGranule {
-		cache.deleteGranulesCompact(partHash, compactPart, colID, len(partCol.Blocks))
+	if foundAnyGranule {
+		cache.promotePartColCompact(partHash, compactPart, colID, len(partCol.Blocks), entry)
+	} else {
+		partColKey := columnBlockCompactKey{
+			part:  compactPart,
+			colID: colID,
+			kind:  columnBlockCacheKindPartCol,
+		}
+		cache.putPartColCompact(partColKey, entry)
 	}
 	return entry, nil
 }

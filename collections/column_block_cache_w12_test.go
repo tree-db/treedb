@@ -28,8 +28,20 @@ func TestColumnBlockCache_W12_CrossShardGlobalApproxLRUEviction(t *testing.T) {
 		return newColumnBlockCachedDictFromFlat(nil, nil, vals, nil, nil)
 	}
 
-	const numColdParts = 130
 	const numHotParts = 96
+	const numColdParts = 130
+
+	// Phase 1: Warm fitting column A ("url", ~7.5 MiB < 50% of budget).
+	hotPKs := make([]columnBlockPartKey, numHotParts)
+	for p := 0; p < numHotParts; p++ {
+		hotPKs[p] = i5BlockCachePartKey("/tmp/w12_shift", "ns", uint32(1000+p), 0)
+		if !cache.putDict(hotPKs[p], "url", columnBlockDictModeValuesByCode, makeDict("url-init", p, 1024)) {
+			t.Fatalf("initial putDict url part %d failed", p)
+		}
+	}
+
+	// Phase 2: Fill the cache with columns B ("referer") and C ("title") (~20 MiB > 16 MiB)
+	// so column A ("url") is displaced.
 	for p := 0; p < numColdParts; p++ {
 		pk := i5BlockCachePartKey("/tmp/w12_shift", "ns", uint32(p+1), 0)
 		cache.putDict(pk, "referer", columnBlockDictModeValuesByCode, makeDict("referer", p, 1024))
@@ -38,19 +50,26 @@ func TestColumnBlockCache_W12_CrossShardGlobalApproxLRUEviction(t *testing.T) {
 	if st := cache.Stats(); st.UsedBytes < maxBytes*90/100 {
 		t.Fatalf("expected cold fill >= 90%% of budget, got used=%d max=%d", st.UsedBytes, maxBytes)
 	}
-
-	// Shift working set to column B ("url"), ~7.5 MiB total (< 50% of budget).
-	hotPKs := make([]columnBlockPartKey, numHotParts)
-	hotDicts := make([]*columnBlockCachedDict, numHotParts)
+	displacedHits := 0
 	for p := 0; p < numHotParts; p++ {
-		hotPKs[p] = i5BlockCachePartKey("/tmp/w12_shift", "ns", uint32(1000+p), 0)
-		hotDicts[p] = makeDict("hot", p, 1024)
-		if !cache.putDict(hotPKs[p], "url", columnBlockDictModeValuesByCode, hotDicts[p]) {
-			t.Fatalf("putDict hot part %d failed", p)
+		if _, ok := cache.getDict(hotPKs[p], "url", columnBlockDictModeValuesByCode); ok {
+			displacedHits++
+		}
+	}
+	if displacedHits == numHotParts {
+		t.Fatalf("expected column A (url) to be displaced by B/C fill, got %d/%d still resident", displacedHits, numHotParts)
+	}
+
+	// Phase 3: Return to displaced column A ("url") — Pass 1 re-admits all misses,
+	// Pass 2 must achieve 100% dictionary hit rate.
+	for p := 0; p < numHotParts; p++ {
+		if _, ok := cache.getDict(hotPKs[p], "url", columnBlockDictModeValuesByCode); !ok {
+			if !cache.putDict(hotPKs[p], "url", columnBlockDictModeValuesByCode, makeDict("url-return", p, 1024)) {
+				t.Fatalf("return putDict url part %d failed", p)
+			}
 		}
 	}
 
-	// Pass 2 on column B: all hot entries must remain resident.
 	hotHits := 0
 	for p := 0; p < numHotParts; p++ {
 		if _, ok := cache.getDict(hotPKs[p], "url", columnBlockDictModeValuesByCode); ok {
@@ -58,7 +77,7 @@ func TestColumnBlockCache_W12_CrossShardGlobalApproxLRUEviction(t *testing.T) {
 		}
 	}
 	if hotHits != numHotParts {
-		t.Fatalf("working-set shift hot hits=%d/%d, want 100%% retention (stats=%+v)", hotHits, numHotParts, cache.Stats())
+		t.Fatalf("working-set return hot hits=%d/%d, want 100%% retention (stats=%+v)", hotHits, numHotParts, cache.Stats())
 	}
 	if st := cache.Stats(); st.UsedBytes < 0 || st.UsedBytes > maxBytes {
 		t.Fatalf("budget violated: used=%d max=%d", st.UsedBytes, maxBytes)
@@ -673,4 +692,157 @@ func TestColumnBlockCache_W12_ZeroCopyScanChecksMemoryPressure(t *testing.T) {
 	if afterUsed >= beforeUsed-(3<<20) {
 		t.Fatalf("expected warm ZeroCopyGranules scan to shed cold entries under GOMEMLIMIT pressure: before=%d after=%d", beforeUsed, afterUsed)
 	}
+}
+
+func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testing.T) {
+	// 16 MiB cache, 20 MiB GOMEMLIMIT -> 4 MiB floor. Two 3 MiB entries (6 MiB
+	// total) give a 2 MiB floor allowance; evicting either 3 MiB entry would
+	// drop below the 4 MiB floor, so neither may be removed.
+	const maxBytes int64 = 16 << 20
+	cache := newColumnBlockCache(maxBytes)
+	defer cache.Close()
+
+	cache.memLimitFn = func() int64 { return 20 << 20 }
+	cache.memUsageFn = func() (int64, uint64, bool) { return 18 << 20, 1, true }
+
+	for i := 0; i < 2; i++ {
+		pk := i5BlockCachePartKey("/tmp/w12_floor", "ns", uint32(i+1), 0)
+		vals := make([]int64, (3<<20)/8) // 3 MiB
+		if !cache.putGranule(pk, "big", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("putGranule %d failed", i)
+		}
+	}
+	before := cache.Stats().UsedBytes
+	cache.maybeTrimForMemoryLimit()
+	after := cache.Stats().UsedBytes
+	if after < 4<<20 || after != before {
+		t.Fatalf("expected floor 4 MiB to prevent evicting 3 MiB victim: before=%d after=%d", before, after)
+	}
+}
+
+func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {
+	// 1 MiB cache holding ~320 KiB of granules for column "hot" + ~640 KiB of
+	// older unrelated entries. Promoting "hot" to a ~320 KiB PartCol must
+	// reserve only the net increase (~0 B) and must NOT evict unrelated entries.
+	const maxBytes int64 = 1 << 20
+	cache := newColumnBlockCache(maxBytes)
+	defer cache.Close()
+
+	// Populate ~640 KiB of older unrelated entries (10 x 64 KiB).
+	otherPKs := make([]columnBlockPartKey, 10)
+	for i := range otherPKs {
+		otherPKs[i] = i5BlockCachePartKey("/tmp/w12_net", "ns", uint32(100+i), 0)
+		vals := make([]int64, (64<<10)/8)
+		if !cache.putGranule(otherPKs[i], "other", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("put other granule %d failed", i)
+		}
+	}
+
+	// Populate 5 x 64 KiB granules (~320 KiB) for "hot" part 1.
+	hotPK := i5BlockCachePartKey("/tmp/w12_net", "ns", 1, 0)
+	const numGranules = 5
+	for g := int32(0); g < numGranules; g++ {
+		vals := make([]int64, (64<<10)/8)
+		if !cache.putGranule(hotPK, "hot", g, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("put hot granule %d failed", g)
+		}
+	}
+
+	// Promote the 5 granules to a single 320 KiB PartCol.
+	compactPart := cache.internPartKey(hotPK)
+	partHash := hashColumnBlockPartPrefix(compactPart)
+	colID := cache.cols.intern("hot")
+	partVals := make([]int64, (numGranules*(64<<10))/8)
+	partEntry := newColumnBlockCachedInt64Granule(partVals, nil, nil)
+	if !cache.promotePartColCompact(partHash, compactPart, colID, numGranules, partEntry) {
+		t.Fatalf("promotePartColCompact failed")
+	}
+
+	// All 10 unrelated entries must still be resident (zero unnecessary evictions).
+	otherHits := 0
+	for i, pk := range otherPKs {
+		if _, ok := cache.getGranule(pk, "other", 0); ok {
+			otherHits++
+		} else {
+			t.Errorf("unrelated entry %d was evicted during net-zero PartCol promotion", i)
+		}
+	}
+	if otherHits != len(otherPKs) {
+		t.Fatalf("unrelated hits=%d/%d, want 100%%", otherHits, len(otherPKs))
+	}
+	// PartCol must be resident and old granules removed.
+	pcKey := columnBlockCompactKey{part: compactPart, colID: colID, kind: columnBlockCacheKindPartCol}
+	if _, ok := cache.peekPartColCompactWithPartHash(partHash, pcKey); !ok {
+		t.Fatalf("promoted PartCol not resident")
+	}
+	if rem := cache.residentGranuleBytesCompact(partHash, compactPart, colID, numGranules); rem != 0 {
+		t.Fatalf("expected 0 resident granules after promotion, got %d bytes", rem)
+	}
+	if st := cache.Stats(); st.UsedBytes < 0 || st.UsedBytes > maxBytes {
+		t.Fatalf("budget violated: used=%d max=%d", st.UsedBytes, maxBytes)
+	}
+
+	// Sub-case 2: Partial-resident promotion (entryBytes > residentBytes where
+	// netNeed fits in free headroom) must still avoid evicting unrelated entries.
+	t.Run("partial_resident_net_increase", func(t *testing.T) {
+		c2 := newColumnBlockCache(1 << 20)
+		defer c2.Close()
+
+		other2 := make([]columnBlockPartKey, 9) // ~576 KiB
+		for i := range other2 {
+			other2[i] = i5BlockCachePartKey("/tmp/w12_net2", "ns", uint32(200+i), 0)
+			vals := make([]int64, (64<<10)/8)
+			if !c2.putGranule(other2[i], "other", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+				t.Fatalf("put other2 %d failed", i)
+			}
+		}
+		pk2 := i5BlockCachePartKey("/tmp/w12_net2", "ns", 2, 0)
+		// 4 of 5 granules resident (~256 KiB); total ~832 KiB, ~192 KiB free.
+		for g := int32(0); g < 4; g++ {
+			vals := make([]int64, (64<<10)/8)
+			if !c2.putGranule(pk2, "hot", g, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+				t.Fatalf("put hot2 %d failed", g)
+			}
+		}
+		cp2 := c2.internPartKey(pk2)
+		ph2 := hashColumnBlockPartPrefix(cp2)
+		cid2 := c2.cols.intern("hot")
+		// Promoting 5-granule (~320 KiB) PartCol needs only ~64 KiB net (< 192 KiB free).
+		pe2 := newColumnBlockCachedInt64Granule(make([]int64, (5*(64<<10))/8), nil, nil)
+		if !c2.promotePartColCompact(ph2, cp2, cid2, 5, pe2) {
+			t.Fatalf("partial-resident promotePartColCompact failed")
+		}
+		for i, pk := range other2 {
+			if _, ok := c2.getGranule(pk, "other", 0); !ok {
+				t.Fatalf("unrelated entry %d evicted despite net increase fitting in free headroom", i)
+			}
+		}
+	})
+
+	// Sub-case 3: Failed admission (entry larger than maxBytes) must return false
+	// without removing resident granules.
+	t.Run("failed_admission_preserves_granules", func(t *testing.T) {
+		c3 := newColumnBlockCache(512 << 10)
+		defer c3.Close()
+
+		pk3 := i5BlockCachePartKey("/tmp/w12_net3", "ns", 3, 0)
+		for g := int32(0); g < 3; g++ {
+			vals := make([]int64, (64<<10)/8)
+			if !c3.putGranule(pk3, "hot", g, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+				t.Fatalf("put hot3 %d failed", g)
+			}
+		}
+		cp3 := c3.internPartKey(pk3)
+		ph3 := hashColumnBlockPartPrefix(cp3)
+		cid3 := c3.cols.intern("hot")
+		oversized := newColumnBlockCachedInt64Granule(make([]int64, (600<<10)/8), nil, nil)
+		if c3.promotePartColCompact(ph3, cp3, cid3, 3, oversized) {
+			t.Fatalf("expected oversized promotePartColCompact to fail")
+		}
+		for g := int32(0); g < 3; g++ {
+			if _, ok := c3.getGranule(pk3, "hot", g); !ok {
+				t.Fatalf("resident granule %d removed after failed PartCol admission", g)
+			}
+		}
+	})
 }

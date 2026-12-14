@@ -1897,8 +1897,14 @@ func (c *columnBlockCache) putPartColCompact(key columnBlockCompactKey, entry *c
 // once superseded by a contiguous part-level column entry so the same column
 // data is not double-stored in the cache budget.
 func (c *columnBlockCache) deleteGranulesCompact(partHash uint64, compactPart columnBlockCompactPartKey, colID uint32, numBlocks int) {
+	if freed := c.deleteGranulesCompactUnaccounted(partHash, compactPart, colID, numBlocks); freed > 0 {
+		c.usedBytes.Add(-freed)
+	}
+}
+
+func (c *columnBlockCache) deleteGranulesCompactUnaccounted(partHash uint64, compactPart columnBlockCompactPartKey, colID uint32, numBlocks int) int64 {
 	if !c.enabled() || numBlocks <= 0 {
-		return
+		return 0
 	}
 	key := columnBlockCompactKey{
 		part:  compactPart,
@@ -1920,9 +1926,107 @@ func (c *columnBlockCache) deleteGranulesCompact(partHash uint64, compactPart co
 		}
 		shard.mu.Unlock()
 	}
-	if totalFreed > 0 {
-		c.usedBytes.Add(-totalFreed)
+	return totalFreed
+}
+
+func (c *columnBlockCache) residentGranuleBytesCompact(partHash uint64, compactPart columnBlockCompactPartKey, colID uint32, numBlocks int) int64 {
+	if !c.enabled() || numBlocks <= 0 {
+		return 0
 	}
+	key := columnBlockCompactKey{
+		part:  compactPart,
+		colID: colID,
+		kind:  columnBlockCacheKindGranule,
+	}
+	var total int64
+	for bi := 0; bi < numBlocks; bi++ {
+		key.granuleIdx = int32(bi)
+		shard := &c.shards[c.shardIndexCompactWithPartHash(partHash, key)]
+		shard.mu.Lock()
+		if idx, exists := shard.entries[key]; exists {
+			total += shard.slots[idx].bytes
+		}
+		shard.mu.Unlock()
+	}
+	return total
+}
+
+// promotePartColCompact replaces resident per-granule entries for a column with
+// a single contiguous part-level column entry, reserving only the net byte
+// increase over the resident granules so unrelated cache entries are not
+// evicted for temporary double-counting. If admission fails before removal,
+// resident granules remain intact.
+func (c *columnBlockCache) promotePartColCompact(
+	partHash uint64,
+	compactPart columnBlockCompactPartKey,
+	colID uint32,
+	numBlocks int,
+	entry *columnBlockCachedGranule,
+) bool {
+	if !c.enabled() || entry == nil || c.closed.Load() {
+		return false
+	}
+	entryBytes := entry.approxBytes
+	if entryBytes <= 0 || entryBytes > c.maxBytes {
+		return false
+	}
+	partColKey := columnBlockCompactKey{
+		part:       compactPart,
+		colID:      colID,
+		kind:       columnBlockCacheKindPartCol,
+		granuleIdx: 0,
+	}
+	targetIdx := c.shardIndexCompactWithPartHash(partHash, partColKey)
+	target := &c.shards[targetIdx]
+
+	residentBytes := c.residentGranuleBytesCompact(partHash, compactPart, colID, numBlocks)
+	netNeed := entryBytes - residentBytes
+	if netNeed < 0 {
+		netNeed = 0
+	}
+	if netNeed > 0 && !c.reserveBytesWithOpts(netNeed, targetIdx, nil, 0) {
+		return false
+	}
+
+	freed := c.deleteGranulesCompactUnaccounted(partHash, compactPart, colID, numBlocks)
+	remainder := entryBytes - netNeed - freed
+	if remainder > 0 {
+		if !c.reserveBytesWithOpts(remainder, targetIdx, nil, 0) {
+			if release := netNeed + freed; release > 0 {
+				c.usedBytes.Add(-release)
+			}
+			return false
+		}
+	} else if remainder < 0 {
+		c.usedBytes.Add(remainder)
+	}
+
+	target.mu.Lock()
+	if c.closed.Load() {
+		target.mu.Unlock()
+		c.usedBytes.Add(-entryBytes)
+		return false
+	}
+	if idx, exists := target.entries[partColKey]; exists {
+		oldBytes := target.slots[idx].bytes
+		target.payloads[idx] = columnBlockCachePayload{granule: entry}
+		target.slots[idx].bytes = entryBytes
+		target.usedBytes += entryBytes - oldBytes
+		c.usedBytes.Add(-oldBytes)
+		target.moveToFrontLocked(idx, c.accessClock.Add(1))
+		target.mu.Unlock()
+		return true
+	}
+	idx := target.allocSlotLocked()
+	target.slots[idx].key = partColKey
+	target.slots[idx].bytes = entryBytes
+	target.slots[idx].lastAccess = c.accessClock.Add(1)
+	target.payloads[idx] = columnBlockCachePayload{granule: entry}
+	target.pushFrontLocked(idx)
+	target.entries[partColKey] = idx
+	target.usedBytes += entryBytes
+	target.mu.Unlock()
+	return true
 }
 
 // deleteDictModeCompact removes a superseded dictionary mode entry (for
@@ -2726,7 +2830,7 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 	if excess > avail {
 		excess = avail
 	}
-	if freed := c.evictColdBytes(excess); freed > 0 {
+	if freed := c.evictColdBytes(excess, avail); freed > 0 {
 		c.lastTrimGCCycle.Store(gcCycle)
 		c.hasTrimmed.Store(true)
 	}
@@ -2735,9 +2839,11 @@ func (c *columnBlockCache) maybeTrimForMemoryLimit() {
 // evictColdBytes evicts up to targetBytes of the globally oldest LRU entries
 // across all shards using a lock-free median tail-timestamp watermark so large
 // pools of small granules are shed in O(1) passes without ever evicting hot
-// entries while colder entries remain in other shards. Must never be called
-// with any shard lock held.
-func (c *columnBlockCache) evictColdBytes(targetBytes int64) int64 {
+// entries while colder entries remain in other shards. When maxFreed > 0, no
+// entry whose removal would push totalFreed past maxFreed is evicted,
+// preserving the caller's cache floor. Must never be called with any shard
+// lock held.
+func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 	if targetBytes <= 0 || c.closed.Load() {
 		return 0
 	}
@@ -2789,9 +2895,12 @@ func (c *columnBlockCache) evictColdBytes(targetBytes int64) int64 {
 				if shard.slots[victimIdx].lastAccess > watermark {
 					break
 				}
+				victimBytes := shard.slots[victimIdx].bytes
+				if maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed {
+					break
+				}
 				prev := shard.slots[victimIdx].prev
 				victimKey := shard.slots[victimIdx].key
-				victimBytes := shard.slots[victimIdx].bytes
 				shard.removeLocked(victimIdx)
 				delete(shard.entries, victimKey)
 				shard.freeSlotLocked(victimIdx)

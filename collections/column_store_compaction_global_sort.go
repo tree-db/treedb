@@ -318,35 +318,6 @@ func globalSortAtomFromProjectedSlice(col *ProjectedColumnSlice, rowIdx int) (gl
 	}
 }
 
-func globalSortAtomFromCompactCol(part *typedColumnCompactPart, colIdx, partRow int) (globalSortKeyAtom, error) {
-	col := &part.columns[colIdx]
-	switch col.kind {
-	case typedColumnCompactKindDenseScalar:
-		switch col.scalarType {
-		case typedColumnCompactScalarInt64, typedColumnCompactScalarBool:
-			return globalSortKeyAtom{i64: col.int64Vals[partRow]}, nil
-		case typedColumnCompactScalarString:
-			code := col.int64Vals[partRow]
-			if code >= 0 && int(code) < len(col.dictByCode) {
-				return globalSortKeyAtom{isString: true, str: col.dictByCode[code]}, nil
-			}
-			if s, ok := col.revDict[code]; ok {
-				return globalSortKeyAtom{isString: true, str: s}, nil
-			}
-			return globalSortKeyAtom{}, fmt.Errorf("collections: global sort-merge missing string dictionary code %d for column %q", code, col.colName)
-		}
-	case typedColumnCompactKindFallback:
-		if partRow >= 0 && partRow < len(col.fallbackVals) {
-			return globalSortAtomFromDeclaredValue(col.fallbackVals[partRow])
-		}
-	}
-	var dv columnDeclaredValue
-	if err := part.writeValueAt(colIdx, partRow, &dv); err != nil {
-		return globalSortKeyAtom{}, err
-	}
-	return globalSortAtomFromDeclaredValue(dv)
-}
-
 func globalSortAtomFromDeclaredValue(v columnDeclaredValue) (globalSortKeyAtom, error) {
 	switch v.Type {
 	case ColumnStoreValueInt64:
@@ -378,33 +349,295 @@ func globalSortAtomFromDeclaredValue(v columnDeclaredValue) (globalSortKeyAtom, 
 	}
 }
 
-// compactBucketColumn holds one column of a partitioned bucket in compact
-// pointer-free or dictionary-coded typed slices (typically ~10-30x smaller
-// than []columnDeclaredValue slabs for wide tables).
+// hashCompactBytes computes a fast, allocation-free 64-bit hash for byte slices
+// stored in pointer-free compaction string arenas.
+func hashCompactBytes(b []byte) uint64 {
+	const (
+		c1 = 0x9e3779b97f4a7c15
+		c2 = 0xbf58476d1ce4e5b9
+		c3 = 0x94d049bb133111eb
+	)
+	h := uint64(len(b)) ^ c1
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		k := binary.LittleEndian.Uint64(b[i:])
+		k *= c2
+		k ^= k >> 30
+		k *= c3
+		h ^= k
+		h = (h<<27|h>>37)*c1 + 0x52dce729
+	}
+	if i < len(b) {
+		var tail uint64
+		for shift := uint(0); i < len(b); i, shift = i+1, shift+8 {
+			tail |= uint64(b[i]) << shift
+		}
+		tail *= c2
+		tail ^= tail >> 30
+		tail *= c3
+		h ^= tail
+	}
+	h ^= h >> 30
+	h *= c2
+	h ^= h >> 27
+	h *= c3
+	h ^= h >> 31
+	return h
+}
+
+// compactStringDictArena stores unique strings for one bucket column in a
+// 100% pointer-free contiguous byte arena + uint32 offsets + open-addressing
+// hash table (slot = code+1, 0 = empty). This eliminates per-string heap
+// allocations and GC pointer scanning of []string and map[string]uint32.
+type compactStringDictArena struct {
+	arena     []byte
+	offsets   []uint32 // len = numUnique + 1; entry c is arena[offsets[c]:offsets[c+1]]
+	hashes    []uint64 // len = numUnique; cached 64-bit hash per entry
+	slots     []uint32 // power-of-2 open-addressing table storing code+1 (0 = empty)
+	mask      uint32
+	tableLive bool
+}
+
+func (d *compactStringDictArena) init() {
+	if len(d.offsets) == 0 {
+		d.offsets = append(d.offsets, 0)
+	}
+}
+
+func (d *compactStringDictArena) count() int {
+	if len(d.offsets) <= 1 {
+		return 0
+	}
+	return len(d.offsets) - 1
+}
+
+func (d *compactStringDictArena) bytesAt(code uint32) []byte {
+	start := d.offsets[code]
+	end := d.offsets[code+1]
+	return d.arena[start:end]
+}
+
+func (d *compactStringDictArena) stringAt(code uint32) string {
+	return string(d.bytesAt(code))
+}
+
+func (d *compactStringDictArena) estimatedBytes() int64 {
+	total := int64(len(d.arena)) + int64(len(d.offsets))*4 + int64(len(d.hashes))*8
+	if d.tableLive {
+		total += int64(len(d.slots)) * 4
+	}
+	return total
+}
+
+func (d *compactStringDictArena) ensureTableFor(minEntries int) {
+	need := 64
+	for need*2 < minEntries*3 {
+		need <<= 1
+	}
+	if d.tableLive && len(d.slots) >= need {
+		return
+	}
+	if cap(d.slots) >= need {
+		d.slots = d.slots[:need]
+		clear(d.slots)
+	} else {
+		d.slots = make([]uint32, need)
+	}
+	d.mask = uint32(need - 1)
+	d.tableLive = true
+	for code, h := range d.hashes {
+		pos := uint32(h) & d.mask
+		for d.slots[pos] != 0 {
+			pos = (pos + 1) & d.mask
+		}
+		d.slots[pos] = uint32(code) + 1
+	}
+}
+
+func (d *compactStringDictArena) intern(b []byte) (uint32, bool, error) {
+	if len(d.offsets) == 0 {
+		d.offsets = append(d.offsets, 0)
+	}
+	n := len(d.offsets) - 1
+	if !d.tableLive || (n+1)*3 >= len(d.slots)*2 {
+		d.ensureTableFor(n + 1)
+	}
+	h := hashCompactBytes(b)
+	mask := d.mask
+	slots := d.slots
+	arena := d.arena
+	offsets := d.offsets
+	hashes := d.hashes
+	pos := uint32(h) & mask
+	for {
+		entry := slots[pos]
+		if entry == 0 {
+			code := uint32(n)
+			if uint64(len(arena))+uint64(len(b)) > math.MaxUint32 {
+				return 0, false, fmt.Errorf("collections: global sort-merge string arena exceeds uint32 offset capacity")
+			}
+			if code >= math.MaxUint32-1 {
+				return 0, false, fmt.Errorf("collections: global sort-merge string dictionary exceeds uint32 code capacity")
+			}
+			d.arena = append(d.arena, b...)
+			d.offsets = append(d.offsets, uint32(len(d.arena)))
+			d.hashes = append(d.hashes, h)
+			slots[pos] = code + 1
+			return code, true, nil
+		}
+		code := entry - 1
+		if hashes[code] == h {
+			start := offsets[code]
+			end := offsets[code+1]
+			if bytes.Equal(arena[start:end], b) {
+				return code, false, nil
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func compactDictPrefixU64(b []byte) uint64 {
+	if len(b) >= 8 {
+		return binary.BigEndian.Uint64(b)
+	}
+	var buf [8]byte
+	copy(buf[:], b)
+	return binary.BigEndian.Uint64(buf[:])
+}
+
+type compactDictSortEntry struct {
+	prefix uint64
+	code   uint32
+}
+
+func sortCompactDictCodes(codes []uint32, arena []byte, offsets []uint32, entriesScratch *[]compactDictSortEntry) {
+	n := len(codes)
+	if n <= 1 {
+		return
+	}
+	var entries []compactDictSortEntry
+	if entriesScratch != nil {
+		if cap(*entriesScratch) < n {
+			*entriesScratch = make([]compactDictSortEntry, n)
+		} else {
+			*entriesScratch = (*entriesScratch)[:n]
+		}
+		entries = *entriesScratch
+	} else {
+		entries = make([]compactDictSortEntry, n)
+	}
+	for i, c := range codes {
+		entries[i] = compactDictSortEntry{
+			prefix: compactDictPrefixU64(arena[offsets[c]:offsets[c+1]]),
+			code:   c,
+		}
+	}
+	slices.SortFunc(entries, func(a, b compactDictSortEntry) int {
+		if a.prefix != b.prefix {
+			if a.prefix < b.prefix {
+				return -1
+			}
+			return 1
+		}
+		sa := arena[offsets[a.code]:offsets[a.code+1]]
+		sb := arena[offsets[b.code]:offsets[b.code+1]]
+		if len(sa) >= 8 && len(sb) >= 8 {
+			return bytes.Compare(sa[8:], sb[8:])
+		}
+		return bytes.Compare(sa, sb)
+	})
+	for i := range entries {
+		codes[i] = entries[i].code
+	}
+}
+
+func (d *compactStringDictArena) reserve(addEntries int, addArenaBytes int) {
+	if len(d.offsets) == 0 {
+		d.offsets = append(d.offsets, 0)
+	}
+	if addEntries <= 0 {
+		return
+	}
+	cur := len(d.offsets) - 1
+	target := cur + addEntries
+	if cap(d.offsets) < target+1 {
+		d.offsets = slices.Grow(d.offsets, addEntries)
+	}
+	if cap(d.hashes) < target {
+		d.hashes = slices.Grow(d.hashes, addEntries)
+	}
+	if addArenaBytes > 0 && cap(d.arena)-len(d.arena) < addArenaBytes {
+		d.arena = slices.Grow(d.arena, addArenaBytes)
+	}
+	if !d.tableLive || target*3 >= len(d.slots)*2 {
+		d.ensureTableFor(target)
+	}
+}
+
+func (d *compactStringDictArena) seal() {
+	d.tableLive = false
+	if cap(d.slots) > 1<<20 {
+		d.slots = nil
+		d.mask = 0
+	}
+}
+
+func (d *compactStringDictArena) reset(dropLarge bool) {
+	if dropLarge {
+		d.arena = nil
+		d.offsets = nil
+		d.hashes = nil
+		d.slots = nil
+		d.mask = 0
+		d.tableLive = false
+		return
+	}
+	d.arena = d.arena[:0]
+	if cap(d.offsets) > 0 {
+		d.offsets = append(d.offsets[:0], 0)
+	} else {
+		d.offsets = nil
+	}
+	d.hashes = d.hashes[:0]
+	d.slots = d.slots[:0]
+	d.mask = 0
+	d.tableLive = false
+}
+
+// compactBucketColumn holds one column of a partitioned bucket in exact-width,
+// pointer-free typed slices (plus a pointer-free contiguous string arena for
+// dictionary-coded strings), eliminating per-row DeclaredValue / []string GC
+// overhead and minimizing memory bandwidth during sort-merge.
 type compactBucketColumn struct {
-	spec      ColumnStoreColumn
-	flags     []uint8 // nil if all rows are present & non-null; else 0=missing, 1=null, 2=present
-	i64       []int64
-	u64       []uint64
-	f64       []float64
-	f32       []float32
-	bools     []bool
-	dict      []string
-	dictBytes int64 // cumulative len(s)+16 across dict entries for O(1) size accounting
-	dictMap   map[string]uint32
-	codes     []uint32
-	fallback  []columnDeclaredValue
+	spec     ColumnStoreColumn
+	flags    []uint8 // nil if all rows are present & non-null; else 0=missing, 1=null, 2=present
+	flagsBuf []uint8 // reusable backing buffer for flags across bucket resets
+	i64      []int64
+	i32      []int32
+	i16      []int16
+	i8       []int8
+	u64      []uint64
+	u32      []uint32
+	u16      []uint16
+	u8       []uint8
+	f64      []float64
+	f32      []float32
+	bools    []bool
+	strDict  compactStringDictArena
+	codes    []uint32
+	fallback []columnDeclaredValue
 }
 
 func (col *compactBucketColumn) fixedRowBytes() int64 {
 	switch col.spec.ValueType {
-	case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8,
-		ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8,
-		ColumnStoreValueDouble:
+	case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
 		return 8
-	case ColumnStoreValueFloat32, ColumnStoreValueString:
+	case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32, ColumnStoreValueString:
 		return 4
-	case ColumnStoreValueBool:
+	case ColumnStoreValueInt16, ColumnStoreValueUint16:
+		return 2
+	case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
 		return 1
 	default:
 		return 256
@@ -421,10 +654,15 @@ func (col *compactBucketColumn) ensureFlags(n int) {
 	if col.flags != nil {
 		return
 	}
-	col.flags = make([]uint8, n)
-	for i := range col.flags {
-		col.flags[i] = compactFlagPresent
+	if cap(col.flagsBuf) < n {
+		col.flagsBuf = make([]uint8, n)
+	} else {
+		col.flagsBuf = col.flagsBuf[:n]
 	}
+	for i := range col.flagsBuf {
+		col.flagsBuf[i] = compactFlagPresent
+	}
+	col.flags = col.flagsBuf
 }
 
 func (col *compactBucketColumn) isCompactScalar() bool {
@@ -435,6 +673,71 @@ func (col *compactBucketColumn) isCompactScalar() bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func (col *compactBucketColumn) capacityBytes() int64 {
+	total := int64(cap(col.flagsBuf))
+	if cap(col.flags) > cap(col.flagsBuf) {
+		total = int64(cap(col.flags))
+	}
+	total += int64(cap(col.i64)) * 8
+	total += int64(cap(col.i32)) * 4
+	total += int64(cap(col.i16)) * 2
+	total += int64(cap(col.i8))
+	total += int64(cap(col.u64)) * 8
+	total += int64(cap(col.u32)) * 4
+	total += int64(cap(col.u16)) * 2
+	total += int64(cap(col.u8))
+	total += int64(cap(col.f64)) * 8
+	total += int64(cap(col.f32)) * 4
+	total += int64(cap(col.bools))
+	total += int64(cap(col.codes)) * 4
+	total += int64(cap(col.strDict.arena)) + int64(cap(col.strDict.offsets))*4 + int64(cap(col.strDict.hashes))*8 + int64(cap(col.strDict.slots))*4
+	total += int64(cap(col.fallback)) * 256
+	return total
+}
+
+func (col *compactBucketColumn) reset(dropLarge bool) {
+	if cap(col.flags) > cap(col.flagsBuf) {
+		col.flagsBuf = col.flags
+	}
+	col.flags = nil
+	if dropLarge {
+		col.flagsBuf = nil
+		col.i64 = nil
+		col.i32 = nil
+		col.i16 = nil
+		col.i8 = nil
+		col.u64 = nil
+		col.u32 = nil
+		col.u16 = nil
+		col.u8 = nil
+		col.f64 = nil
+		col.f32 = nil
+		col.bools = nil
+		col.codes = nil
+		col.strDict.reset(true)
+		col.fallback = nil
+		return
+	}
+	col.flagsBuf = col.flagsBuf[:0]
+	col.i64 = col.i64[:0]
+	col.i32 = col.i32[:0]
+	col.i16 = col.i16[:0]
+	col.i8 = col.i8[:0]
+	col.u64 = col.u64[:0]
+	col.u32 = col.u32[:0]
+	col.u16 = col.u16[:0]
+	col.u8 = col.u8[:0]
+	col.f64 = col.f64[:0]
+	col.f32 = col.f32[:0]
+	col.bools = col.bools[:0]
+	col.codes = col.codes[:0]
+	col.strDict.reset(false)
+	if len(col.fallback) > 0 {
+		clear(col.fallback)
+		col.fallback = col.fallback[:0]
 	}
 }
 
@@ -455,19 +758,19 @@ func (col *compactBucketColumn) valueAt(rowIdx int) columnDeclaredValue {
 	case ColumnStoreValueInt64:
 		out.Int64 = col.i64[rowIdx]
 	case ColumnStoreValueInt32:
-		out.Int32 = int32(col.i64[rowIdx])
+		out.Int32 = col.i32[rowIdx]
 	case ColumnStoreValueInt16:
-		out.Int16 = int16(col.i64[rowIdx])
+		out.Int16 = col.i16[rowIdx]
 	case ColumnStoreValueInt8:
-		out.Int8 = int8(col.i64[rowIdx])
+		out.Int8 = col.i8[rowIdx]
 	case ColumnStoreValueUint64:
 		out.Uint64 = col.u64[rowIdx]
 	case ColumnStoreValueUint32:
-		out.Uint32 = uint32(col.u64[rowIdx])
+		out.Uint32 = col.u32[rowIdx]
 	case ColumnStoreValueUint16:
-		out.Uint16 = uint16(col.u64[rowIdx])
+		out.Uint16 = col.u16[rowIdx]
 	case ColumnStoreValueUint8:
-		out.Uint8 = uint8(col.u64[rowIdx])
+		out.Uint8 = col.u8[rowIdx]
 	case ColumnStoreValueDouble:
 		out.Double = col.f64[rowIdx]
 	case ColumnStoreValueFloat32:
@@ -475,17 +778,29 @@ func (col *compactBucketColumn) valueAt(rowIdx int) columnDeclaredValue {
 	case ColumnStoreValueBool:
 		out.Bool = col.bools[rowIdx]
 	case ColumnStoreValueString:
-		out.String = col.dict[col.codes[rowIdx]]
+		out.String = col.strDict.stringAt(col.codes[rowIdx])
 	}
 	return out
 }
 
 func (col *compactBucketColumn) sortAtomAt(rowIdx int) (globalSortKeyAtom, error) {
 	switch col.spec.ValueType {
-	case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
+	case ColumnStoreValueInt64:
 		return globalSortKeyAtom{i64: col.i64[rowIdx]}, nil
-	case ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+	case ColumnStoreValueInt32:
+		return globalSortKeyAtom{i64: int64(col.i32[rowIdx])}, nil
+	case ColumnStoreValueInt16:
+		return globalSortKeyAtom{i64: int64(col.i16[rowIdx])}, nil
+	case ColumnStoreValueInt8:
+		return globalSortKeyAtom{i64: int64(col.i8[rowIdx])}, nil
+	case ColumnStoreValueUint64:
 		return globalSortKeyAtom{isUint64: true, u64: col.u64[rowIdx]}, nil
+	case ColumnStoreValueUint32:
+		return globalSortKeyAtom{isUint64: true, u64: uint64(col.u32[rowIdx])}, nil
+	case ColumnStoreValueUint16:
+		return globalSortKeyAtom{isUint64: true, u64: uint64(col.u16[rowIdx])}, nil
+	case ColumnStoreValueUint8:
+		return globalSortKeyAtom{isUint64: true, u64: uint64(col.u8[rowIdx])}, nil
 	case ColumnStoreValueBool:
 		var b int64
 		if col.bools[rowIdx] {
@@ -493,7 +808,7 @@ func (col *compactBucketColumn) sortAtomAt(rowIdx int) (globalSortKeyAtom, error
 		}
 		return globalSortKeyAtom{i64: b}, nil
 	case ColumnStoreValueString:
-		return globalSortKeyAtom{isString: true, str: col.dict[col.codes[rowIdx]]}, nil
+		return globalSortKeyAtom{isString: true, str: col.strDict.stringAt(col.codes[rowIdx])}, nil
 	default:
 		return globalSortAtomFromDeclaredValue(col.valueAt(rowIdx))
 	}
@@ -503,7 +818,7 @@ type compactSortBucket struct {
 	rows        int
 	approxBytes int64
 	idArena     []byte
-	idOffsets   []int
+	idOffsets   []uint32
 	cols        []compactBucketColumn
 	colByPath   map[string]int
 	colByName   map[string]int
@@ -511,7 +826,7 @@ type compactSortBucket struct {
 
 func newCompactSortBucket(specs []ColumnStoreColumn, rowHint int) *compactSortBucket {
 	b := &compactSortBucket{
-		idOffsets: make([]int, 1, rowHint+1),
+		idOffsets: make([]uint32, 1, rowHint+1),
 		cols:      make([]compactBucketColumn, len(specs)),
 		colByPath: make(map[string]int, len(specs)),
 		colByName: make(map[string]int, len(specs)),
@@ -526,10 +841,22 @@ func newCompactSortBucket(specs []ColumnStoreColumn, rowHint int) *compactSortBu
 		}
 		if rowHint > 0 {
 			switch sp.ValueType {
-			case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
+			case ColumnStoreValueInt64:
 				b.cols[i].i64 = make([]int64, 0, rowHint)
-			case ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+			case ColumnStoreValueInt32:
+				b.cols[i].i32 = make([]int32, 0, rowHint)
+			case ColumnStoreValueInt16:
+				b.cols[i].i16 = make([]int16, 0, rowHint)
+			case ColumnStoreValueInt8:
+				b.cols[i].i8 = make([]int8, 0, rowHint)
+			case ColumnStoreValueUint64:
 				b.cols[i].u64 = make([]uint64, 0, rowHint)
+			case ColumnStoreValueUint32:
+				b.cols[i].u32 = make([]uint32, 0, rowHint)
+			case ColumnStoreValueUint16:
+				b.cols[i].u16 = make([]uint16, 0, rowHint)
+			case ColumnStoreValueUint8:
+				b.cols[i].u8 = make([]uint8, 0, rowHint)
 			case ColumnStoreValueDouble:
 				b.cols[i].f64 = make([]float64, 0, rowHint)
 			case ColumnStoreValueFloat32:
@@ -538,20 +865,119 @@ func newCompactSortBucket(specs []ColumnStoreColumn, rowHint int) *compactSortBu
 				b.cols[i].bools = make([]bool, 0, rowHint)
 			case ColumnStoreValueString:
 				b.cols[i].codes = make([]uint32, 0, rowHint)
-				b.cols[i].dictMap = make(map[string]uint32)
+				b.cols[i].strDict.init()
 			default:
 				b.cols[i].fallback = make([]columnDeclaredValue, 0, rowHint)
 			}
 		} else if sp.ValueType == ColumnStoreValueString {
-			b.cols[i].dictMap = make(map[string]uint32)
+			b.cols[i].strDict.init()
 		}
 	}
+	b.recomputeEstimatedBytes()
 	return b
+}
+
+func (b *compactSortBucket) capacityBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	total := int64(cap(b.idArena)) + int64(cap(b.idOffsets))*4
+	for i := range b.cols {
+		total += b.cols[i].capacityBytes()
+	}
+	return total
+}
+
+func (b *compactSortBucket) ensureRowCapacity(rowHint int) {
+	if b == nil || rowHint <= 0 {
+		return
+	}
+	if cap(b.idOffsets) < rowHint+1 {
+		b.idOffsets = slices.Grow(b.idOffsets, rowHint+1-len(b.idOffsets))
+	}
+	if cap(b.idArena) < rowHint*8 {
+		b.idArena = slices.Grow(b.idArena, rowHint*8-len(b.idArena))
+	}
+	for i := range b.cols {
+		col := &b.cols[i]
+		switch col.spec.ValueType {
+		case ColumnStoreValueInt64:
+			if cap(col.i64) < rowHint {
+				col.i64 = slices.Grow(col.i64, rowHint-len(col.i64))
+			}
+		case ColumnStoreValueInt32:
+			if cap(col.i32) < rowHint {
+				col.i32 = slices.Grow(col.i32, rowHint-len(col.i32))
+			}
+		case ColumnStoreValueInt16:
+			if cap(col.i16) < rowHint {
+				col.i16 = slices.Grow(col.i16, rowHint-len(col.i16))
+			}
+		case ColumnStoreValueInt8:
+			if cap(col.i8) < rowHint {
+				col.i8 = slices.Grow(col.i8, rowHint-len(col.i8))
+			}
+		case ColumnStoreValueUint64:
+			if cap(col.u64) < rowHint {
+				col.u64 = slices.Grow(col.u64, rowHint-len(col.u64))
+			}
+		case ColumnStoreValueUint32:
+			if cap(col.u32) < rowHint {
+				col.u32 = slices.Grow(col.u32, rowHint-len(col.u32))
+			}
+		case ColumnStoreValueUint16:
+			if cap(col.u16) < rowHint {
+				col.u16 = slices.Grow(col.u16, rowHint-len(col.u16))
+			}
+		case ColumnStoreValueUint8:
+			if cap(col.u8) < rowHint {
+				col.u8 = slices.Grow(col.u8, rowHint-len(col.u8))
+			}
+		case ColumnStoreValueDouble:
+			if cap(col.f64) < rowHint {
+				col.f64 = slices.Grow(col.f64, rowHint-len(col.f64))
+			}
+		case ColumnStoreValueFloat32:
+			if cap(col.f32) < rowHint {
+				col.f32 = slices.Grow(col.f32, rowHint-len(col.f32))
+			}
+		case ColumnStoreValueBool:
+			if cap(col.bools) < rowHint {
+				col.bools = slices.Grow(col.bools, rowHint-len(col.bools))
+			}
+		case ColumnStoreValueString:
+			if cap(col.codes) < rowHint {
+				col.codes = slices.Grow(col.codes, rowHint-len(col.codes))
+			}
+		}
+	}
+}
+
+func (b *compactSortBucket) reset(maxRetainBytes int64) {
+	if b == nil {
+		return
+	}
+	dropLarge := maxRetainBytes > 0 && b.capacityBytes() > maxRetainBytes
+	b.rows = 0
+	if dropLarge {
+		b.idArena = nil
+		b.idOffsets = make([]uint32, 1)
+	} else {
+		b.idArena = b.idArena[:0]
+		b.idOffsets = append(b.idOffsets[:0], 0)
+	}
+	for i := range b.cols {
+		b.cols[i].reset(dropLarge)
+		if b.cols[i].spec.ValueType == ColumnStoreValueString {
+			b.cols[i].strDict.init()
+		}
+	}
+	b.recomputeEstimatedBytes()
 }
 
 func (b *compactSortBucket) sealDictionaries() {
 	for i := range b.cols {
-		b.cols[i].dictMap = nil
+		b.cols[i].strDict.seal()
 	}
 	b.recomputeEstimatedBytes()
 }
@@ -568,8 +994,8 @@ func (b *compactSortBucket) idAt(rowIdx int) []byte {
 // with zero []columnDeclaredRow slab allocations.
 type compactBucketRowView struct {
 	bucket      *compactSortBucket
-	order       []int // nil => identity 0..bucket.rows-1
-	rowAssetIdx []int // indices into bucket.cols for TypedStorageOwnerRowAsset columns
+	order       []uint32 // nil => identity 0..bucket.rows-1
+	rowAssetIdx []int    // indices into bucket.cols for TypedStorageOwnerRowAsset columns
 	rowValBuf   []columnDeclaredValue
 }
 
@@ -582,7 +1008,7 @@ func (v *compactBucketRowView) Len() int {
 
 func (v *compactBucketRowView) rawRow(i int) int {
 	if v.order != nil {
-		return v.order[i]
+		return int(v.order[i])
 	}
 	return i
 }
@@ -647,6 +1073,12 @@ func (v *compactBucketRowView) materializeDeclaredRows() ([]columnDeclaredRow, [
 	if n == 0 {
 		return rows, nil
 	}
+	var totalIDBytes int
+	for i := 0; i < n; i++ {
+		totalIDBytes += len(v.bucket.idAt(v.rawRow(i)))
+	}
+	idSlab := make([]byte, totalIDBytes)
+	idPos := 0
 	var slabs [][]columnDeclaredValue
 	if numCols > 0 {
 		const slabRows = 4096
@@ -664,15 +1096,23 @@ func (v *compactBucketRowView) materializeDeclaredRows() ([]columnDeclaredRow, [
 				for c := 0; c < numCols; c++ {
 					vals[c] = v.bucket.cols[c].valueAt(r)
 				}
+				srcID := v.bucket.idAt(r)
+				copy(idSlab[idPos:], srcID)
+				id := idSlab[idPos : idPos+len(srcID) : idPos+len(srcID)]
+				idPos += len(srcID)
 				rows[i] = columnDeclaredRow{
-					ID:     bytes.Clone(v.bucket.idAt(r)),
+					ID:     id,
 					Values: vals,
 				}
 			}
 		}
 	} else {
 		for i := 0; i < n; i++ {
-			rows[i] = columnDeclaredRow{ID: bytes.Clone(v.bucket.idAt(v.rawRow(i)))}
+			srcID := v.bucket.idAt(v.rawRow(i))
+			copy(idSlab[idPos:], srcID)
+			id := idSlab[idPos : idPos+len(srcID) : idPos+len(srcID)]
+			idPos += len(srcID)
+			rows[i] = columnDeclaredRow{ID: id}
 		}
 	}
 	return rows, slabs
@@ -1017,14 +1457,284 @@ func decodeDeclaredValueBinary(r *spillChunkReader, vt ColumnStoreValueType) (co
 }
 
 type spillRowRef struct {
-	physRow int
-	partRow int
+	physRow uint32
+	partRow uint32
+}
+
+// globalSortPartIDs holds row IDs for one L0 part in a 100% pointer-free
+// representation (eliminating [][]byte slice headers during scatter/merge).
+type globalSortPartIDs struct {
+	isDenseRange bool
+	baseID       uint64
+	fixedWidth   int
+	arena        []byte
+	offsets      []uint32
+}
+
+func (p *globalSortPartIDs) reset() {
+	p.isDenseRange = false
+	p.baseID = 0
+	p.fixedWidth = 0
+	p.arena = p.arena[:0]
+	p.offsets = append(p.offsets[:0], 0)
+}
+
+func (p *globalSortPartIDs) appendID(id []byte) error {
+	if uint64(len(p.arena))+uint64(len(id)) > math.MaxUint32 {
+		return fmt.Errorf("collections: global sort-merge part id arena exceeds uint32 capacity")
+	}
+	if len(p.offsets) == 0 {
+		p.offsets = append(p.offsets, 0)
+	}
+	p.arena = append(p.arena, id...)
+	p.offsets = append(p.offsets, uint32(len(p.arena)))
+	return nil
+}
+
+// globalSortSplitterPlan flattens the leading sort-key column of splitters into
+// a contiguous cache-friendly slice so Phase 2 bucket lookup avoids per-row
+// globalSortKeyAtom boxing and pointer chasing in the common non-tie case.
+type globalSortSplitterPlan struct {
+	splitters [][]globalSortKeyAtom
+	dirs      []ColumnSortDirection
+	col0Kind  uint8 // 1=int64, 2=uint64, 3=string
+	col0Desc  bool
+	col0I64   []int64
+	col0U64   []uint64
+	col0Str   []string
+}
+
+func newGlobalSortSplitterPlan(splitters [][]globalSortKeyAtom, dirs []ColumnSortDirection) globalSortSplitterPlan {
+	p := globalSortSplitterPlan{
+		splitters: splitters,
+		dirs:      dirs,
+	}
+	if len(splitters) == 0 || len(dirs) == 0 {
+		return p
+	}
+	p.col0Desc = dirs[0] == ColumnSortDescending
+	if splitters[0][0].isString {
+		p.col0Kind = 3
+		p.col0Str = make([]string, len(splitters))
+		for i, sp := range splitters {
+			p.col0Str[i] = sp[0].str
+		}
+	} else if splitters[0][0].isUint64 {
+		p.col0Kind = 2
+		p.col0U64 = make([]uint64, len(splitters))
+		for i, sp := range splitters {
+			p.col0U64[i] = sp[0].u64
+		}
+	} else {
+		p.col0Kind = 1
+		p.col0I64 = make([]int64, len(splitters))
+		for i, sp := range splitters {
+			p.col0I64[i] = sp[0].i64
+		}
+	}
+	return p
+}
+
+func (p *globalSortSplitterPlan) findBucketFast(
+	part *globalSortTypedPartBuffer,
+	sortColIdxInTyped []int,
+	partRow int,
+	keyBuf []globalSortKeyAtom,
+) (int, error) {
+	if len(p.splitters) == 0 {
+		return 0, nil
+	}
+	c0 := &part.columns[sortColIdxInTyped[0]]
+	multiCol := len(sortColIdxInTyped) > 1
+	if p.col0Kind == 1 {
+		var v int64
+		okFast := true
+		switch c0.kind {
+		case gsPartColInt64, gsPartColBool:
+			v = c0.i64[partRow]
+		case gsPartColInt32:
+			v = int64(c0.i32[partRow])
+		case gsPartColInt16:
+			v = int64(c0.i16[partRow])
+		case gsPartColInt8:
+			v = int64(c0.i8[partRow])
+		default:
+			okFast = false
+		}
+		if okFast {
+			col0 := p.col0I64
+			lo, hi := 0, len(col0)
+			if !p.col0Desc {
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					sv := col0[mid]
+					if v < sv {
+						hi = mid
+					} else if v > sv {
+						lo = mid + 1
+					} else if !multiCol {
+						lo = mid + 1
+					} else {
+						cmp, err := p.compareRemainingCols(part, sortColIdxInTyped, partRow, mid)
+						if err != nil {
+							return 0, err
+						}
+						if cmp < 0 {
+							hi = mid
+						} else {
+							lo = mid + 1
+						}
+					}
+				}
+			} else {
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					sv := col0[mid]
+					if v > sv {
+						hi = mid
+					} else if v < sv {
+						lo = mid + 1
+					} else if !multiCol {
+						lo = mid + 1
+					} else {
+						cmp, err := p.compareRemainingCols(part, sortColIdxInTyped, partRow, mid)
+						if err != nil {
+							return 0, err
+						}
+						if cmp < 0 {
+							hi = mid
+						} else {
+							lo = mid + 1
+						}
+					}
+				}
+			}
+			return lo, nil
+		}
+	} else if p.col0Kind == 2 {
+		var v uint64
+		okFast := true
+		switch c0.kind {
+		case gsPartColUint64:
+			v = c0.u64[partRow]
+		case gsPartColUint32:
+			v = uint64(c0.u32[partRow])
+		case gsPartColUint16:
+			v = uint64(c0.u16[partRow])
+		case gsPartColUint8:
+			v = uint64(c0.u8[partRow])
+		default:
+			okFast = false
+		}
+		if okFast {
+			col0 := p.col0U64
+			lo, hi := 0, len(col0)
+			if !p.col0Desc {
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					sv := col0[mid]
+					if v < sv {
+						hi = mid
+					} else if v > sv {
+						lo = mid + 1
+					} else if !multiCol {
+						lo = mid + 1
+					} else {
+						cmp, err := p.compareRemainingCols(part, sortColIdxInTyped, partRow, mid)
+						if err != nil {
+							return 0, err
+						}
+						if cmp < 0 {
+							hi = mid
+						} else {
+							lo = mid + 1
+						}
+					}
+				}
+			} else {
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					sv := col0[mid]
+					if v > sv {
+						hi = mid
+					} else if v < sv {
+						lo = mid + 1
+					} else if !multiCol {
+						lo = mid + 1
+					} else {
+						cmp, err := p.compareRemainingCols(part, sortColIdxInTyped, partRow, mid)
+						if err != nil {
+							return 0, err
+						}
+						if cmp < 0 {
+							hi = mid
+						} else {
+							lo = mid + 1
+						}
+					}
+				}
+			}
+			return lo, nil
+		}
+	}
+	for si, tIdx := range sortColIdxInTyped {
+		atom, err := part.sortAtomAt(tIdx, partRow)
+		if err != nil {
+			return 0, err
+		}
+		keyBuf[si] = atom
+	}
+	return findGlobalSortBucket(p.splitters, p.dirs, keyBuf), nil
+}
+
+func (p *globalSortSplitterPlan) compareRemainingCols(
+	part *globalSortTypedPartBuffer,
+	sortColIdxInTyped []int,
+	partRow int,
+	splitterIdx int,
+) (int, error) {
+	sp := p.splitters[splitterIdx]
+	for si := 1; si < len(sortColIdxInTyped); si++ {
+		atom, err := part.sortAtomAt(sortColIdxInTyped[si], partRow)
+		if err != nil {
+			return 0, err
+		}
+		b := sp[si]
+		var cmp int
+		if atom.isString {
+			if atom.str < b.str {
+				cmp = -1
+			} else if atom.str > b.str {
+				cmp = 1
+			}
+		} else if atom.isUint64 {
+			if atom.u64 < b.u64 {
+				cmp = -1
+			} else if atom.u64 > b.u64 {
+				cmp = 1
+			}
+		} else {
+			if atom.i64 < b.i64 {
+				cmp = -1
+			} else if atom.i64 > b.i64 {
+				cmp = 1
+			}
+		}
+		if cmp != 0 {
+			if p.dirs[si] == ColumnSortDescending {
+				return -cmp, nil
+			}
+			return cmp, nil
+		}
+	}
+	return 0, nil
 }
 
 type globalSortSpillEncodeScratch struct {
 	flags        []uint8
 	codes        []uint32
-	localDict    []string
+	localDictIdx []uint32 // pointer-free indices into source dict (zero []string copy on fast path)
+	localDict    []string // used only on fallback string path
 	localDictMap map[string]uint32
 	codeRemap    []uint32
 	codeRemapGen []uint32
@@ -1091,9 +1801,9 @@ func encodeGlobalSortSpillChunk(
 	dst []byte,
 	cols []ColumnStoreColumn,
 	colRoutes []insertOnlyColumnRoute,
-	rowIDs [][]byte,
+	partIDs *globalSortPartIDs,
 	rowAssetVals [][]columnDeclaredValue,
-	compactPart *typedColumnCompactPart,
+	partBuf *globalSortTypedPartBuffer,
 	refs []spillRowRef,
 	scratch *globalSortSpillEncodeScratch,
 ) ([]byte, error) {
@@ -1103,10 +1813,44 @@ func encodeGlobalSortSpillChunk(
 	dst = dst[:0]
 	n := len(refs)
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(n))
-	for _, ref := range refs {
-		id := rowIDs[ref.physRow]
-		dst = appendUvarint(dst, uint64(len(id)))
-		dst = append(dst, id...)
+	if partIDs.isDenseRange {
+		dst = slices.Grow(dst, n*9)
+		base := len(dst)
+		dst = dst[:base+n*9]
+		out := dst[base:]
+		baseID := partIDs.baseID
+		pos := 0
+		for _, ref := range refs {
+			out[pos] = 8
+			binary.BigEndian.PutUint64(out[pos+1:], baseID+uint64(ref.physRow))
+			pos += 9
+		}
+	} else if partIDs.fixedWidth > 0 {
+		w := partIDs.fixedWidth
+		var lenHdr [binary.MaxVarintLen64]byte
+		hdrLen := binary.PutUvarint(lenHdr[:], uint64(w))
+		step := hdrLen + w
+		dst = slices.Grow(dst, n*step)
+		base := len(dst)
+		dst = dst[:base+n*step]
+		out := dst[base:]
+		arena := partIDs.arena
+		pos := 0
+		for _, ref := range refs {
+			copy(out[pos:], lenHdr[:hdrLen])
+			off := int(ref.physRow) * w
+			copy(out[pos+hdrLen:], arena[off:off+w])
+			pos += step
+		}
+	} else {
+		arena := partIDs.arena
+		offsets := partIDs.offsets
+		for _, ref := range refs {
+			start := offsets[ref.physRow]
+			end := offsets[ref.physRow+1]
+			dst = appendUvarint(dst, uint64(end-start))
+			dst = append(dst, arena[start:end]...)
+		}
 	}
 
 	var dv columnDeclaredValue
@@ -1119,18 +1863,17 @@ func encodeGlobalSortSpillChunk(
 			fastMapped := false
 
 			if route.isTyped {
-				tc := &compactPart.columns[route.srcIdx]
-				if tc.scalarType == typedColumnCompactScalarString && len(tc.dictByCode) > 0 {
+				tc := &partBuf.columns[route.srcIdx]
+				if len(tc.dictByCode) > 0 {
 					switch tc.kind {
-					case typedColumnCompactKindDenseScalar:
+					case gsPartColString:
 						fastMapped = true
 						dictLen := len(tc.dictByCode)
 						epoch := scratch.nextRemapEpoch(dictLen)
-						localDict := scratch.localDict[:0]
+						localIdx := scratch.localDictIdx[:0]
 						codeRemap := scratch.codeRemap
 						codeRemapGen := scratch.codeRemapGen
-						srcVals := tc.int64Vals
-						srcDict := tc.dictByCode
+						srcVals := tc.i64
 						for i, ref := range refs {
 							srcCode := srcVals[ref.partRow]
 							if uint64(srcCode) >= uint64(dictLen) {
@@ -1138,54 +1881,95 @@ func encodeGlobalSortSpillChunk(
 							}
 							if codeRemapGen[srcCode] != epoch {
 								codeRemapGen[srcCode] = epoch
-								localCode := uint32(len(localDict))
+								localCode := uint32(len(localIdx))
 								codeRemap[srcCode] = localCode
-								localDict = append(localDict, srcDict[srcCode])
+								localIdx = append(localIdx, uint32(srcCode))
 								codes[i] = localCode
 							} else {
 								codes[i] = codeRemap[srcCode]
 							}
 						}
-						scratch.localDict = localDict
-					case typedColumnCompactKindNullableScalar:
-						fastMapped = true
-						dictLen := len(tc.dictByCode)
-						epoch := scratch.nextRemapEpoch(dictLen)
-						localDict := scratch.localDict[:0]
-						codeRemap := scratch.codeRemap
-						codeRemapGen := scratch.codeRemapGen
-						srcVals := tc.int64Vals
-						srcNulls := tc.nulls
-						srcDefaults := tc.defaults
+						scratch.localDictIdx = localIdx
+						dst = append(dst, 0) // all present
+						dst = binary.LittleEndian.AppendUint32(dst, uint32(len(localIdx)))
 						srcDict := tc.dictByCode
-						for i, ref := range refs {
-							pr := ref.partRow
-							if srcNulls[pr] {
-								flags[i] = compactFlagNull
-								allPresent = false
-								continue
-							}
-							if srcDefaults[pr] {
-								flags[i] = compactFlagMissing
-								allPresent = false
-								continue
-							}
-							flags[i] = compactFlagPresent
-							srcCode := srcVals[pr]
-							if uint64(srcCode) >= uint64(dictLen) {
-								return nil, fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", pr, tc.colName, srcCode)
-							}
-							if codeRemapGen[srcCode] != epoch {
-								codeRemapGen[srcCode] = epoch
-								localCode := uint32(len(localDict))
-								codeRemap[srcCode] = localCode
-								localDict = append(localDict, srcDict[srcCode])
-								codes[i] = localCode
+						for _, sc := range localIdx {
+							s := srcDict[sc]
+							dst = appendUvarint(dst, uint64(len(s)))
+							dst = append(dst, s...)
+						}
+						dst = slices.Grow(dst, n*2)
+						for i := 0; i < n; i++ {
+							c := codes[i]
+							if c < 0x80 {
+								dst = append(dst, byte(c))
 							} else {
-								codes[i] = codeRemap[srcCode]
+								dst = appendUvarint(dst, uint64(c))
 							}
 						}
-						scratch.localDict = localDict
+					case gsPartColNullableScalar:
+						if tc.scalarType == typedColumnCompactScalarString {
+							fastMapped = true
+							dictLen := len(tc.dictByCode)
+							epoch := scratch.nextRemapEpoch(dictLen)
+							localIdx := scratch.localDictIdx[:0]
+							codeRemap := scratch.codeRemap
+							codeRemapGen := scratch.codeRemapGen
+							srcVals := tc.i64
+							srcNulls := tc.nulls
+							srcDefaults := tc.defaults
+							for i, ref := range refs {
+								pr := ref.partRow
+								if srcNulls[pr] {
+									flags[i] = compactFlagNull
+									allPresent = false
+									continue
+								}
+								if srcDefaults[pr] {
+									flags[i] = compactFlagMissing
+									allPresent = false
+									continue
+								}
+								flags[i] = compactFlagPresent
+								srcCode := srcVals[pr]
+								if uint64(srcCode) >= uint64(dictLen) {
+									return nil, fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", pr, tc.colName, srcCode)
+								}
+								if codeRemapGen[srcCode] != epoch {
+									codeRemapGen[srcCode] = epoch
+									localCode := uint32(len(localIdx))
+									codeRemap[srcCode] = localCode
+									localIdx = append(localIdx, uint32(srcCode))
+									codes[i] = localCode
+								} else {
+									codes[i] = codeRemap[srcCode]
+								}
+							}
+							scratch.localDictIdx = localIdx
+							if allPresent {
+								dst = append(dst, 0)
+							} else {
+								dst = append(dst, 1)
+								dst = append(dst, flags...)
+							}
+							dst = binary.LittleEndian.AppendUint32(dst, uint32(len(localIdx)))
+							srcDict := tc.dictByCode
+							for _, sc := range localIdx {
+								s := srcDict[sc]
+								dst = appendUvarint(dst, uint64(len(s)))
+								dst = append(dst, s...)
+							}
+							for i := 0; i < n; i++ {
+								if allPresent || flags[i] == compactFlagPresent {
+									c := codes[i]
+									if c < 0x80 {
+										dst = append(dst, byte(c))
+									} else {
+										dst = appendUvarint(dst, uint64(c))
+									}
+								}
+							}
+						}
 					}
 				}
 			}
@@ -1196,7 +1980,7 @@ func encodeGlobalSortSpillChunk(
 				localDictMap := scratch.localDictMap
 				for i, ref := range refs {
 					if route.isTyped {
-						if err := compactPart.writeValueAt(route.srcIdx, ref.partRow, &dv); err != nil {
+						if err := partBuf.writeValueAt(route.srcIdx, int(ref.partRow), &dv); err != nil {
 							return nil, err
 						}
 					} else {
@@ -1222,64 +2006,177 @@ func encodeGlobalSortSpillChunk(
 					codes[i] = code
 				}
 				scratch.localDict = localDict
-			}
-
-			if allPresent {
-				dst = append(dst, 0) // no flags array
-			} else {
-				dst = append(dst, 1)
-				dst = append(dst, flags...)
-			}
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(scratch.localDict)))
-			for _, s := range scratch.localDict {
-				dst = appendUvarint(dst, uint64(len(s)))
-				dst = append(dst, s...)
-			}
-			for i := 0; i < n; i++ {
-				if allPresent || flags[i] == compactFlagPresent {
-					dst = appendUvarint(dst, uint64(codes[i]))
+				if allPresent {
+					dst = append(dst, 0)
+				} else {
+					dst = append(dst, 1)
+					dst = append(dst, flags...)
+				}
+				dst = binary.LittleEndian.AppendUint32(dst, uint32(len(localDict)))
+				for _, s := range localDict {
+					dst = appendUvarint(dst, uint64(len(s)))
+					dst = append(dst, s...)
+				}
+				for i := 0; i < n; i++ {
+					if allPresent || flags[i] == compactFlagPresent {
+						c := codes[i]
+						if c < 0x80 {
+							dst = append(dst, byte(c))
+						} else {
+							dst = appendUvarint(dst, uint64(c))
+						}
+					}
 				}
 			}
 			continue
 		}
 
-		// Fast paths for dense & nullable typed scalar columns (zero writeValueAt boxing).
+		// Fast paths for pointer-free dense & nullable typed scalar columns.
 		if route.isTyped {
-			tc := &compactPart.columns[route.srcIdx]
-			vt := string(colSpec.ValueType)
-			if tc.kind == typedColumnCompactKindDenseScalar {
-				switch colSpec.ValueType {
-				case ColumnStoreValueInt64, "double":
-					dst = append(dst, 0) // all present
-					srcVals := tc.int64Vals
-					for _, ref := range refs {
-						dst = binary.LittleEndian.AppendUint64(dst, uint64(srcVals[ref.partRow]))
-					}
-					continue
-				case "float32":
-					dst = append(dst, 0) // all present
-					srcVals := tc.int64Vals
-					for _, ref := range refs {
-						raw := srcVals[ref.partRow]
-						if uint64(raw) > uint64(^uint32(0)) {
-							return nil, fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", ref.partRow, tc.colName, raw)
-						}
-						dst = binary.LittleEndian.AppendUint32(dst, uint32(raw))
-					}
-					continue
-				case ColumnStoreValueBool:
-					dst = append(dst, 0) // all present
-					srcVals := tc.int64Vals
-					for _, ref := range refs {
-						raw := srcVals[ref.partRow]
-						if uint64(raw) > 1 {
-							return nil, fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", ref.partRow, tc.colName, raw)
-						}
-						dst = append(dst, byte(raw))
-					}
-					continue
+			tc := &partBuf.columns[route.srcIdx]
+			switch tc.kind {
+			case gsPartColInt64, gsPartColInt64Float64:
+				dst = slices.Grow(dst, 1+n*8)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n*8]
+				out := dst[base:]
+				srcVals := tc.i64
+				for i, ref := range refs {
+					binary.LittleEndian.PutUint64(out[i*8:], uint64(srcVals[ref.partRow]))
 				}
-			} else if tc.kind == typedColumnCompactKindNullableScalar {
+				continue
+			case gsPartColInt32:
+				dst = slices.Grow(dst, 1+n*4)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n*4]
+				out := dst[base:]
+				srcVals := tc.i32
+				for i, ref := range refs {
+					binary.LittleEndian.PutUint32(out[i*4:], uint32(srcVals[ref.partRow]))
+				}
+				continue
+			case gsPartColInt16:
+				dst = slices.Grow(dst, 1+n*2)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n*2]
+				out := dst[base:]
+				srcVals := tc.i16
+				for i, ref := range refs {
+					binary.LittleEndian.PutUint16(out[i*2:], uint16(srcVals[ref.partRow]))
+				}
+				continue
+			case gsPartColInt8:
+				dst = slices.Grow(dst, 1+n)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n]
+				out := dst[base:]
+				srcVals := tc.i8
+				for i, ref := range refs {
+					out[i] = byte(srcVals[ref.partRow])
+				}
+				continue
+			case gsPartColUint64:
+				dst = slices.Grow(dst, 1+n*8)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n*8]
+				out := dst[base:]
+				srcVals := tc.u64
+				for i, ref := range refs {
+					binary.LittleEndian.PutUint64(out[i*8:], srcVals[ref.partRow])
+				}
+				continue
+			case gsPartColUint32:
+				dst = slices.Grow(dst, 1+n*4)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n*4]
+				out := dst[base:]
+				srcVals := tc.u32
+				for i, ref := range refs {
+					binary.LittleEndian.PutUint32(out[i*4:], srcVals[ref.partRow])
+				}
+				continue
+			case gsPartColUint16:
+				dst = slices.Grow(dst, 1+n*2)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n*2]
+				out := dst[base:]
+				srcVals := tc.u16
+				for i, ref := range refs {
+					binary.LittleEndian.PutUint16(out[i*2:], srcVals[ref.partRow])
+				}
+				continue
+			case gsPartColUint8:
+				dst = slices.Grow(dst, 1+n)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n]
+				out := dst[base:]
+				srcVals := tc.u8
+				for i, ref := range refs {
+					out[i] = srcVals[ref.partRow]
+				}
+				continue
+			case gsPartColFloat64:
+				dst = slices.Grow(dst, 1+n*8)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n*8]
+				out := dst[base:]
+				srcVals := tc.f64
+				for i, ref := range refs {
+					binary.LittleEndian.PutUint64(out[i*8:], math.Float64bits(srcVals[ref.partRow]))
+				}
+				continue
+			case gsPartColFloat32:
+				dst = slices.Grow(dst, 1+n*4)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n*4]
+				out := dst[base:]
+				srcVals := tc.f32
+				for i, ref := range refs {
+					binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(srcVals[ref.partRow]))
+				}
+				continue
+			case gsPartColInt64Float32:
+				dst = slices.Grow(dst, 1+n*4)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n*4]
+				out := dst[base:]
+				srcVals := tc.i64
+				for i, ref := range refs {
+					raw := srcVals[ref.partRow]
+					if uint64(raw) > uint64(^uint32(0)) {
+						return nil, fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", ref.partRow, tc.colName, raw)
+					}
+					binary.LittleEndian.PutUint32(out[i*4:], uint32(raw))
+				}
+				continue
+			case gsPartColBool:
+				dst = slices.Grow(dst, 1+n)
+				dst = append(dst, 0)
+				base := len(dst)
+				dst = dst[:base+n]
+				out := dst[base:]
+				srcVals := tc.i64
+				for i, ref := range refs {
+					raw := srcVals[ref.partRow]
+					if uint64(raw) > 1 {
+						return nil, fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", ref.partRow, tc.colName, raw)
+					}
+					out[i] = byte(raw)
+				}
+				continue
+			case gsPartColNullableScalar:
+				vt := string(colSpec.ValueType)
 				switch vt {
 				case "int64", "double", "float32", "bool":
 					flags, _ := scratch.prepareBuffers(n)
@@ -1304,15 +2201,17 @@ func encodeGlobalSortSpillChunk(
 						dst = append(dst, 1)
 						dst = append(dst, flags...)
 					}
-					srcVals := tc.int64Vals
+					srcVals := tc.i64
 					switch vt {
 					case "int64", "double":
+						dst = slices.Grow(dst, n*8)
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = binary.LittleEndian.AppendUint64(dst, uint64(srcVals[ref.partRow]))
 							}
 						}
 					case "float32":
+						dst = slices.Grow(dst, n*4)
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								raw := srcVals[ref.partRow]
@@ -1323,6 +2222,7 @@ func encodeGlobalSortSpillChunk(
 							}
 						}
 					case "bool":
+						dst = slices.Grow(dst, n)
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								raw := srcVals[ref.partRow]
@@ -1335,99 +2235,14 @@ func encodeGlobalSortSpillChunk(
 					}
 					continue
 				}
-			} else if tc.kind == typedColumnCompactKindFallback && len(tc.fallbackVals) > 0 {
-				// Fast path for non-nullable primitive scalar fallback columns (int32/16/8, uint64/32/16/8, native float64/32).
-				switch vt {
-				case "int32", "int16", "int8",
-					"uint64", "uint32", "uint16", "uint8",
-					"double", "float32":
-					flags, _ := scratch.prepareBuffers(n)
-					allPresent := true
-					fb := tc.fallbackVals
-					for i, ref := range refs {
-						v := &fb[ref.partRow]
-						if !v.Present {
-							flags[i] = compactFlagMissing
-							allPresent = false
-						} else if v.Null {
-							flags[i] = compactFlagNull
-							allPresent = false
-						} else {
-							flags[i] = compactFlagPresent
-						}
-					}
-					if allPresent {
-						dst = append(dst, 0)
-					} else {
-						dst = append(dst, 1)
-						dst = append(dst, flags...)
-					}
-					switch vt {
-					case "int32":
-						for i, ref := range refs {
-							if allPresent || flags[i] == compactFlagPresent {
-								dst = binary.LittleEndian.AppendUint32(dst, uint32(fb[ref.partRow].Int32))
-							}
-						}
-					case "int16":
-						for i, ref := range refs {
-							if allPresent || flags[i] == compactFlagPresent {
-								dst = binary.LittleEndian.AppendUint16(dst, uint16(fb[ref.partRow].Int16))
-							}
-						}
-					case "int8":
-						for i, ref := range refs {
-							if allPresent || flags[i] == compactFlagPresent {
-								dst = append(dst, byte(fb[ref.partRow].Int8))
-							}
-						}
-					case "uint64":
-						for i, ref := range refs {
-							if allPresent || flags[i] == compactFlagPresent {
-								dst = binary.LittleEndian.AppendUint64(dst, fb[ref.partRow].Uint64)
-							}
-						}
-					case "uint32":
-						for i, ref := range refs {
-							if allPresent || flags[i] == compactFlagPresent {
-								dst = binary.LittleEndian.AppendUint32(dst, fb[ref.partRow].Uint32)
-							}
-						}
-					case "uint16":
-						for i, ref := range refs {
-							if allPresent || flags[i] == compactFlagPresent {
-								dst = binary.LittleEndian.AppendUint16(dst, fb[ref.partRow].Uint16)
-							}
-						}
-					case "uint8":
-						for i, ref := range refs {
-							if allPresent || flags[i] == compactFlagPresent {
-								dst = append(dst, fb[ref.partRow].Uint8)
-							}
-						}
-					case "double":
-						for i, ref := range refs {
-							if allPresent || flags[i] == compactFlagPresent {
-								dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(fb[ref.partRow].Double))
-							}
-						}
-					case "float32":
-						for i, ref := range refs {
-							if allPresent || flags[i] == compactFlagPresent {
-								dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(fb[ref.partRow].Float32))
-							}
-						}
-					}
-					continue
-				}
 			}
 		}
 
-		// General columnar path for remaining scalar & fallback types.
+		// General columnar path for remaining fallback types.
 		dst = append(dst, 2) // per-row tagged value encoding
 		for _, ref := range refs {
 			if route.isTyped {
-				if err := compactPart.writeValueAt(route.srcIdx, ref.partRow, &dv); err != nil {
+				if err := partBuf.writeValueAt(route.srcIdx, int(ref.partRow), &dv); err != nil {
 					return nil, err
 				}
 			} else {
@@ -1463,8 +2278,11 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 		if err != nil {
 			return err
 		}
+		if uint64(len(bucket.idArena))+uint64(len(idBytes)) > math.MaxUint32 {
+			return fmt.Errorf("collections: global sort-merge bucket id arena exceeds uint32 capacity")
+		}
 		bucket.idArena = append(bucket.idArena, idBytes...)
-		bucket.idOffsets = append(bucket.idOffsets, len(bucket.idArena))
+		bucket.idOffsets = append(bucket.idOffsets, uint32(len(bucket.idArena)))
 	}
 
 	for colIdx := range bucket.cols {
@@ -1486,9 +2304,11 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 			} else if mode != 0 {
 				return fmt.Errorf("collections: corrupt string spill mode %d", mode)
 			} else if col.flags != nil {
-				col.flags = slices.Grow(col.flags, n)
-				for i := 0; i < n; i++ {
-					col.flags = append(col.flags, compactFlagPresent)
+				baseF := len(col.flags)
+				col.flags = slices.Grow(col.flags, n)[:baseF+n]
+				dstF := col.flags[baseF:]
+				for i := range dstF {
+					dstF[i] = compactFlagPresent
 				}
 			}
 			dictLen32, err := r.readUint32()
@@ -1497,6 +2317,9 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 			}
 			dictLen := int(dictLen32)
 			remap := scratch.ensureRemap(dictLen)
+			if col.strDict.count() == 0 && dictLen > 0 {
+				col.strDict.reserve(dictLen, dictLen*16)
+			}
 			for j := 0; j < dictLen; j++ {
 				sLen, err := r.readUvarint()
 				if err != nil {
@@ -1506,32 +2329,68 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 				if err != nil {
 					return err
 				}
-				if code, ok := col.dictMap[string(sBytes)]; ok {
-					remap[j] = code
-				} else {
-					owned := string(sBytes)
-					code = uint32(len(col.dict))
-					col.dict = append(col.dict, owned)
-					col.dictBytes += int64(len(owned)) + 16
-					col.dictMap[owned] = code
-					remap[j] = code
-				}
-			}
-			col.codes = slices.Grow(col.codes, n)
-			for i := 0; i < n; i++ {
-				if mode == 1 && flags[i] != compactFlagPresent {
-					col.codes = append(col.codes, 0)
-					continue
-				}
-				localCode, err := r.readUvarint()
+				code, _, err := col.strDict.intern(sBytes)
 				if err != nil {
 					return err
 				}
-				if int(localCode) >= len(remap) {
-					return fmt.Errorf("collections: corrupt spill string code %d >= %d", localCode, len(remap))
-				}
-				col.codes = append(col.codes, remap[localCode])
+				remap[j] = code
 			}
+			baseC := len(col.codes)
+			col.codes = slices.Grow(col.codes, n)[:baseC+n]
+			dstCodes := col.codes[baseC:]
+			data := r.data
+			pos := r.pos
+			remapLen := uint64(len(remap))
+			if mode == 0 {
+				for i := 0; i < n; i++ {
+					if pos >= len(data) {
+						return io.ErrUnexpectedEOF
+					}
+					var localCode uint64
+					if b := data[pos]; b < 0x80 {
+						localCode = uint64(b)
+						pos++
+					} else {
+						v, sz := binary.Uvarint(data[pos:])
+						if sz <= 0 {
+							return io.ErrUnexpectedEOF
+						}
+						localCode = v
+						pos += sz
+					}
+					if localCode >= remapLen {
+						return fmt.Errorf("collections: corrupt spill string code %d >= %d", localCode, remapLen)
+					}
+					dstCodes[i] = remap[localCode]
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					if flags[i] != compactFlagPresent {
+						dstCodes[i] = 0
+						continue
+					}
+					if pos >= len(data) {
+						return io.ErrUnexpectedEOF
+					}
+					var localCode uint64
+					if b := data[pos]; b < 0x80 {
+						localCode = uint64(b)
+						pos++
+					} else {
+						v, sz := binary.Uvarint(data[pos:])
+						if sz <= 0 {
+							return io.ErrUnexpectedEOF
+						}
+						localCode = v
+						pos += sz
+					}
+					if localCode >= remapLen {
+						return fmt.Errorf("collections: corrupt spill string code %d >= %d", localCode, remapLen)
+					}
+					dstCodes[i] = remap[localCode]
+				}
+			}
+			r.pos = pos
 			continue
 		}
 
@@ -1545,154 +2404,286 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 				col.ensureFlags(baseRows)
 				col.flags = append(col.flags, flags...)
 			} else if col.flags != nil {
-				col.flags = slices.Grow(col.flags, n)
-				for i := 0; i < n; i++ {
-					col.flags = append(col.flags, compactFlagPresent)
+				baseF := len(col.flags)
+				col.flags = slices.Grow(col.flags, n)[:baseF+n]
+				dstF := col.flags[baseF:]
+				for i := range dstF {
+					dstF[i] = compactFlagPresent
 				}
 			}
 			switch vt {
 			case ColumnStoreValueInt64:
-				col.i64 = slices.Grow(col.i64, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.i64 = append(col.i64, 0)
-						continue
-					}
-					u, err := r.readUint64()
+				base := len(col.i64)
+				col.i64 = slices.Grow(col.i64, n)[:base+n]
+				dst := col.i64[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n * 8)
 					if err != nil {
 						return err
 					}
-					col.i64 = append(col.i64, int64(u))
+					for i := range dst {
+						dst[i] = int64(binary.LittleEndian.Uint64(src[i*8:]))
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						u, err := r.readUint64()
+						if err != nil {
+							return err
+						}
+						dst[i] = int64(u)
+					}
 				}
-			case "int32":
-				col.i64 = slices.Grow(col.i64, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.i64 = append(col.i64, 0)
-						continue
-					}
-					u, err := r.readUint32()
+			case ColumnStoreValueInt32:
+				base := len(col.i32)
+				col.i32 = slices.Grow(col.i32, n)[:base+n]
+				dst := col.i32[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n * 4)
 					if err != nil {
 						return err
 					}
-					col.i64 = append(col.i64, int64(int32(u)))
+					for i := range dst {
+						dst[i] = int32(binary.LittleEndian.Uint32(src[i*4:]))
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						u, err := r.readUint32()
+						if err != nil {
+							return err
+						}
+						dst[i] = int32(u)
+					}
 				}
-			case "int16":
-				col.i64 = slices.Grow(col.i64, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.i64 = append(col.i64, 0)
-						continue
-					}
-					u, err := r.readUint16()
+			case ColumnStoreValueInt16:
+				base := len(col.i16)
+				col.i16 = slices.Grow(col.i16, n)[:base+n]
+				dst := col.i16[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n * 2)
 					if err != nil {
 						return err
 					}
-					col.i64 = append(col.i64, int64(int16(u)))
+					for i := range dst {
+						dst[i] = int16(binary.LittleEndian.Uint16(src[i*2:]))
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						u, err := r.readUint16()
+						if err != nil {
+							return err
+						}
+						dst[i] = int16(u)
+					}
 				}
-			case "int8":
-				col.i64 = slices.Grow(col.i64, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.i64 = append(col.i64, 0)
-						continue
-					}
-					b, err := r.readByte()
+			case ColumnStoreValueInt8:
+				base := len(col.i8)
+				col.i8 = slices.Grow(col.i8, n)[:base+n]
+				dst := col.i8[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n)
 					if err != nil {
 						return err
 					}
-					col.i64 = append(col.i64, int64(int8(b)))
+					for i, b := range src {
+						dst[i] = int8(b)
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						b, err := r.readByte()
+						if err != nil {
+							return err
+						}
+						dst[i] = int8(b)
+					}
 				}
-			case "uint64":
-				col.u64 = slices.Grow(col.u64, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.u64 = append(col.u64, 0)
-						continue
-					}
-					u, err := r.readUint64()
+			case ColumnStoreValueUint64:
+				base := len(col.u64)
+				col.u64 = slices.Grow(col.u64, n)[:base+n]
+				dst := col.u64[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n * 8)
 					if err != nil {
 						return err
 					}
-					col.u64 = append(col.u64, u)
+					for i := range dst {
+						dst[i] = binary.LittleEndian.Uint64(src[i*8:])
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						u, err := r.readUint64()
+						if err != nil {
+							return err
+						}
+						dst[i] = u
+					}
 				}
-			case "uint32":
-				col.u64 = slices.Grow(col.u64, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.u64 = append(col.u64, 0)
-						continue
-					}
-					u, err := r.readUint32()
+			case ColumnStoreValueUint32:
+				base := len(col.u32)
+				col.u32 = slices.Grow(col.u32, n)[:base+n]
+				dst := col.u32[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n * 4)
 					if err != nil {
 						return err
 					}
-					col.u64 = append(col.u64, uint64(u))
+					for i := range dst {
+						dst[i] = binary.LittleEndian.Uint32(src[i*4:])
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						u, err := r.readUint32()
+						if err != nil {
+							return err
+						}
+						dst[i] = u
+					}
 				}
-			case "uint16":
-				col.u64 = slices.Grow(col.u64, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.u64 = append(col.u64, 0)
-						continue
-					}
-					u, err := r.readUint16()
+			case ColumnStoreValueUint16:
+				base := len(col.u16)
+				col.u16 = slices.Grow(col.u16, n)[:base+n]
+				dst := col.u16[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n * 2)
 					if err != nil {
 						return err
 					}
-					col.u64 = append(col.u64, uint64(u))
+					for i := range dst {
+						dst[i] = binary.LittleEndian.Uint16(src[i*2:])
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						u, err := r.readUint16()
+						if err != nil {
+							return err
+						}
+						dst[i] = u
+					}
 				}
-			case "uint8":
-				col.u64 = slices.Grow(col.u64, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.u64 = append(col.u64, 0)
-						continue
-					}
-					b, err := r.readByte()
+			case ColumnStoreValueUint8:
+				base := len(col.u8)
+				col.u8 = slices.Grow(col.u8, n)[:base+n]
+				dst := col.u8[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n)
 					if err != nil {
 						return err
 					}
-					col.u64 = append(col.u64, uint64(b))
+					copy(dst, src)
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						b, err := r.readByte()
+						if err != nil {
+							return err
+						}
+						dst[i] = b
+					}
 				}
-			case "double":
-				col.f64 = slices.Grow(col.f64, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.f64 = append(col.f64, 0)
-						continue
-					}
-					u, err := r.readUint64()
+			case ColumnStoreValueDouble:
+				base := len(col.f64)
+				col.f64 = slices.Grow(col.f64, n)[:base+n]
+				dst := col.f64[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n * 8)
 					if err != nil {
 						return err
 					}
-					col.f64 = append(col.f64, math.Float64frombits(u))
+					for i := range dst {
+						dst[i] = math.Float64frombits(binary.LittleEndian.Uint64(src[i*8:]))
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						u, err := r.readUint64()
+						if err != nil {
+							return err
+						}
+						dst[i] = math.Float64frombits(u)
+					}
 				}
-			case "float32":
-				col.f32 = slices.Grow(col.f32, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.f32 = append(col.f32, 0)
-						continue
-					}
-					u, err := r.readUint32()
+			case ColumnStoreValueFloat32:
+				base := len(col.f32)
+				col.f32 = slices.Grow(col.f32, n)[:base+n]
+				dst := col.f32[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n * 4)
 					if err != nil {
 						return err
 					}
-					col.f32 = append(col.f32, math.Float32frombits(u))
+					for i := range dst {
+						dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[i*4:]))
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						u, err := r.readUint32()
+						if err != nil {
+							return err
+						}
+						dst[i] = math.Float32frombits(u)
+					}
 				}
 			case ColumnStoreValueBool:
-				col.bools = slices.Grow(col.bools, n)
-				for i := 0; i < n; i++ {
-					if mode == 1 && flags[i] != compactFlagPresent {
-						col.bools = append(col.bools, false)
-						continue
-					}
-					b, err := r.readByte()
+				base := len(col.bools)
+				col.bools = slices.Grow(col.bools, n)[:base+n]
+				dst := col.bools[base:]
+				if mode == 0 {
+					src, err := r.readBytes(n)
 					if err != nil {
 						return err
 					}
-					col.bools = append(col.bools, b != 0)
+					for i, b := range src {
+						dst[i] = b != 0
+					}
+				} else {
+					for i := range dst {
+						if flags[i] != compactFlagPresent {
+							dst[i] = false
+							continue
+						}
+						b, err := r.readByte()
+						if err != nil {
+							return err
+						}
+						dst[i] = b != 0
+					}
 				}
 			default:
 				return fmt.Errorf("collections: unsupported dense spill mode %d for type %q", mode, vt)
@@ -1719,10 +2710,22 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					col.flags = append(col.flags, compactFlagNull)
 				}
 				switch vt {
-				case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
+				case ColumnStoreValueInt64:
 					col.i64 = append(col.i64, 0)
-				case ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+				case ColumnStoreValueInt32:
+					col.i32 = append(col.i32, 0)
+				case ColumnStoreValueInt16:
+					col.i16 = append(col.i16, 0)
+				case ColumnStoreValueInt8:
+					col.i8 = append(col.i8, 0)
+				case ColumnStoreValueUint64:
 					col.u64 = append(col.u64, 0)
+				case ColumnStoreValueUint32:
+					col.u32 = append(col.u32, 0)
+				case ColumnStoreValueUint16:
+					col.u16 = append(col.u16, 0)
+				case ColumnStoreValueUint8:
+					col.u8 = append(col.u8, 0)
 				case ColumnStoreValueDouble:
 					col.f64 = append(col.f64, 0)
 				case ColumnStoreValueFloat32:
@@ -1739,19 +2742,19 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 			case ColumnStoreValueInt64:
 				col.i64 = append(col.i64, dv.Int64)
 			case ColumnStoreValueInt32:
-				col.i64 = append(col.i64, int64(dv.Int32))
+				col.i32 = append(col.i32, dv.Int32)
 			case ColumnStoreValueInt16:
-				col.i64 = append(col.i64, int64(dv.Int16))
+				col.i16 = append(col.i16, dv.Int16)
 			case ColumnStoreValueInt8:
-				col.i64 = append(col.i64, int64(dv.Int8))
+				col.i8 = append(col.i8, dv.Int8)
 			case ColumnStoreValueUint64:
 				col.u64 = append(col.u64, dv.Uint64)
 			case ColumnStoreValueUint32:
-				col.u64 = append(col.u64, uint64(dv.Uint32))
+				col.u32 = append(col.u32, dv.Uint32)
 			case ColumnStoreValueUint16:
-				col.u64 = append(col.u64, uint64(dv.Uint16))
+				col.u16 = append(col.u16, dv.Uint16)
 			case ColumnStoreValueUint8:
-				col.u64 = append(col.u64, uint64(dv.Uint8))
+				col.u8 = append(col.u8, dv.Uint8)
 			case ColumnStoreValueDouble:
 				col.f64 = append(col.f64, dv.Double)
 			case ColumnStoreValueFloat32:
@@ -1809,20 +2812,23 @@ func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 	if b == nil {
 		return 0
 	}
-	total := int64(len(b.idArena)) + int64(len(b.idOffsets))*8
+	total := int64(len(b.idArena)) + int64(len(b.idOffsets))*4
 	for i := range b.cols {
 		c := &b.cols[i]
 		total += int64(len(c.flags))
 		total += int64(len(c.i64)) * 8
+		total += int64(len(c.i32)) * 4
+		total += int64(len(c.i16)) * 2
+		total += int64(len(c.i8))
 		total += int64(len(c.u64)) * 8
+		total += int64(len(c.u32)) * 4
+		total += int64(len(c.u16)) * 2
+		total += int64(len(c.u8))
 		total += int64(len(c.f64)) * 8
 		total += int64(len(c.f32)) * 4
 		total += int64(len(c.bools))
 		total += int64(len(c.codes)) * 4
-		total += c.dictBytes
-		if c.dictMap != nil {
-			total += int64(len(c.dictMap)) * 48
-		}
+		total += c.strDict.estimatedBytes()
 		total += int64(len(c.fallback)) * 256
 	}
 	b.approxBytes = total
@@ -1836,14 +2842,18 @@ func (b *compactSortBucket) estimatedBytes() int64 {
 	return b.approxBytes
 }
 
-func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) {
+func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) error {
 	id := src.idAt(rowIdx)
-	if len(b.idOffsets) == 1 && b.approxBytes == 0 {
-		b.approxBytes = 8 // initial idOffsets[0]
+	if uint64(len(b.idArena))+uint64(len(id)) > math.MaxUint32 {
+		return fmt.Errorf("collections: global sort-merge bucket id arena exceeds uint32 capacity")
+	}
+	if len(b.idOffsets) == 0 {
+		b.idOffsets = append(b.idOffsets, 0)
+		b.approxBytes += 4
 	}
 	b.idArena = append(b.idArena, id...)
-	b.idOffsets = append(b.idOffsets, len(b.idArena))
-	b.approxBytes += int64(len(id)) + 8
+	b.idOffsets = append(b.idOffsets, uint32(len(b.idArena)))
+	b.approxBytes += int64(len(id)) + 4
 	baseRows := b.rows
 	for ci := range b.cols {
 		dstCol := &b.cols[ci]
@@ -1863,10 +2873,22 @@ func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) {
 			b.approxBytes++
 			b.approxBytes += dstCol.fixedRowBytes()
 			switch vt {
-			case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
+			case ColumnStoreValueInt64:
 				dstCol.i64 = append(dstCol.i64, 0)
-			case ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+			case ColumnStoreValueInt32:
+				dstCol.i32 = append(dstCol.i32, 0)
+			case ColumnStoreValueInt16:
+				dstCol.i16 = append(dstCol.i16, 0)
+			case ColumnStoreValueInt8:
+				dstCol.i8 = append(dstCol.i8, 0)
+			case ColumnStoreValueUint64:
 				dstCol.u64 = append(dstCol.u64, 0)
+			case ColumnStoreValueUint32:
+				dstCol.u32 = append(dstCol.u32, 0)
+			case ColumnStoreValueUint16:
+				dstCol.u16 = append(dstCol.u16, 0)
+			case ColumnStoreValueUint8:
+				dstCol.u8 = append(dstCol.u8, 0)
 			case ColumnStoreValueDouble:
 				dstCol.f64 = append(dstCol.f64, 0)
 			case ColumnStoreValueFloat32:
@@ -1884,10 +2906,22 @@ func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) {
 		}
 		b.approxBytes += dstCol.fixedRowBytes()
 		switch vt {
-		case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
+		case ColumnStoreValueInt64:
 			dstCol.i64 = append(dstCol.i64, srcCol.i64[rowIdx])
-		case ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+		case ColumnStoreValueInt32:
+			dstCol.i32 = append(dstCol.i32, srcCol.i32[rowIdx])
+		case ColumnStoreValueInt16:
+			dstCol.i16 = append(dstCol.i16, srcCol.i16[rowIdx])
+		case ColumnStoreValueInt8:
+			dstCol.i8 = append(dstCol.i8, srcCol.i8[rowIdx])
+		case ColumnStoreValueUint64:
 			dstCol.u64 = append(dstCol.u64, srcCol.u64[rowIdx])
+		case ColumnStoreValueUint32:
+			dstCol.u32 = append(dstCol.u32, srcCol.u32[rowIdx])
+		case ColumnStoreValueUint16:
+			dstCol.u16 = append(dstCol.u16, srcCol.u16[rowIdx])
+		case ColumnStoreValueUint8:
+			dstCol.u8 = append(dstCol.u8, srcCol.u8[rowIdx])
 		case ColumnStoreValueDouble:
 			dstCol.f64 = append(dstCol.f64, srcCol.f64[rowIdx])
 		case ColumnStoreValueFloat32:
@@ -1895,80 +2929,225 @@ func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) {
 		case ColumnStoreValueBool:
 			dstCol.bools = append(dstCol.bools, srcCol.bools[rowIdx])
 		case ColumnStoreValueString:
-			s := srcCol.dict[srcCol.codes[rowIdx]]
-			if dstCol.dictMap == nil {
-				dstCol.dictMap = make(map[string]uint32)
+			beforeBytes := dstCol.strDict.estimatedBytes()
+			code, _, err := dstCol.strDict.intern(srcCol.strDict.bytesAt(srcCol.codes[rowIdx]))
+			if err != nil {
+				return err
 			}
-			code, ok := dstCol.dictMap[s]
-			if !ok {
-				code = uint32(len(dstCol.dict))
-				dstCol.dict = append(dstCol.dict, s)
-				entryBytes := int64(len(s)) + 16
-				dstCol.dictBytes += entryBytes
-				dstCol.dictMap[s] = code
-				b.approxBytes += entryBytes + 48
-			}
+			b.approxBytes += dstCol.strDict.estimatedBytes() - beforeBytes
 			dstCol.codes = append(dstCol.codes, code)
 		}
 	}
 	b.rows++
+	return nil
+}
+
+type compactSortEntry1 struct {
+	k0  uint64
+	row uint32
+}
+
+type compactSortEntry2 struct {
+	k0  uint64
+	k1  uint64
+	row uint32
+}
+
+type compactSortEntry3 struct {
+	k0  uint64
+	k1  uint64
+	k2  uint64
+	row uint32
+}
+
+type compactBucketSortScratch struct {
+	order       []uint32
+	entries1    []compactSortEntry1
+	entries2    []compactSortEntry2
+	entries3    []compactSortEntry3
+	dictOrd     []uint32
+	dictEntries []compactDictSortEntry
+	dictRank    [][]uint32
+}
+
+func (s *compactBucketSortScratch) resetLarge(maxRows int) {
+	if s == nil || maxRows <= 0 {
+		return
+	}
+	if cap(s.order) > maxRows {
+		s.order = nil
+	}
+	if cap(s.entries1) > maxRows {
+		s.entries1 = nil
+	}
+	if cap(s.entries2) > maxRows {
+		s.entries2 = nil
+	}
+	if cap(s.entries3) > maxRows {
+		s.entries3 = nil
+	}
+}
+
+const (
+	compactSortColInt64 uint8 = iota + 1
+	compactSortColInt32
+	compactSortColInt16
+	compactSortColInt8
+	compactSortColUint64
+	compactSortColUint32
+	compactSortColUint16
+	compactSortColUint8
+	compactSortColBool
+	compactSortColString
+)
+
+type compactSortColPlan struct {
+	col      *compactBucketColumn
+	kind     uint8
+	desc     bool
+	dictRank []uint32
+}
+
+func (p *compactSortColPlan) keyU64(row int) uint64 {
+	var k uint64
+	switch p.kind {
+	case compactSortColInt64:
+		k = uint64(p.col.i64[row]) ^ (1 << 63)
+	case compactSortColInt32:
+		k = uint64(int64(p.col.i32[row])) ^ (1 << 63)
+	case compactSortColInt16:
+		k = uint64(int64(p.col.i16[row])) ^ (1 << 63)
+	case compactSortColInt8:
+		k = uint64(int64(p.col.i8[row])) ^ (1 << 63)
+	case compactSortColUint64:
+		k = p.col.u64[row]
+	case compactSortColUint32:
+		k = uint64(p.col.u32[row])
+	case compactSortColUint16:
+		k = uint64(p.col.u16[row])
+	case compactSortColUint8:
+		k = uint64(p.col.u8[row])
+	case compactSortColBool:
+		if p.col.bools[row] {
+			k = 1
+		}
+	case compactSortColString:
+		if len(p.dictRank) > 0 {
+			k = uint64(p.dictRank[p.col.codes[row]])
+		}
+	}
+	if p.desc {
+		k = ^k
+	}
+	return k
 }
 
 func sortCompactBucketOrder(
 	bucket *compactSortBucket,
 	sortColIdxInAll []int,
 	sortDirs []ColumnSortDirection,
-) ([]int, error) {
+) ([]uint32, error) {
+	return sortCompactBucketOrderWithScratch(bucket, sortColIdxInAll, sortDirs, nil)
+}
+
+func sortCompactBucketOrderWithScratch(
+	bucket *compactSortBucket,
+	sortColIdxInAll []int,
+	sortDirs []ColumnSortDirection,
+	scratch *compactBucketSortScratch,
+) ([]uint32, error) {
 	n := bucket.rows
-	order := make([]int, n)
-	for i := range order {
-		order[i] = i
+	var order []uint32
+	if scratch != nil {
+		if cap(scratch.order) < n {
+			scratch.order = make([]uint32, n)
+		} else {
+			scratch.order = scratch.order[:n]
+		}
+		order = scratch.order
+	} else {
+		order = make([]uint32, n)
 	}
 	if n <= 1 {
+		for i := range order {
+			order[i] = uint32(i)
+		}
 		return order, nil
 	}
 
-	type sortColPlan struct {
-		col      *compactBucketColumn
-		vt       string
-		desc     bool
-		dictRank []int32
+	plans := make([]compactSortColPlan, len(sortColIdxInAll))
+	if scratch != nil && len(scratch.dictRank) < len(sortColIdxInAll) {
+		scratch.dictRank = make([][]uint32, len(sortColIdxInAll))
 	}
-	plans := make([]sortColPlan, len(sortColIdxInAll))
 	allCompact := true
 	for si, cIdx := range sortColIdxInAll {
 		col := &bucket.cols[cIdx]
-		vt := string(col.spec.ValueType)
-		plan := sortColPlan{
+		plan := compactSortColPlan{
 			col:  col,
-			vt:   vt,
 			desc: sortDirs[si] == ColumnSortDescending,
 		}
-		switch vt {
-		case "int64", "int32", "int16", "int8",
-			"uint64", "uint32", "uint16", "uint8",
-			"bool":
-		case "string":
-			if len(col.dict) > 0 {
-				dictOrder := make([]uint32, len(col.dict))
+		switch col.spec.ValueType {
+		case ColumnStoreValueInt64:
+			plan.kind = compactSortColInt64
+		case ColumnStoreValueInt32:
+			plan.kind = compactSortColInt32
+		case ColumnStoreValueInt16:
+			plan.kind = compactSortColInt16
+		case ColumnStoreValueInt8:
+			plan.kind = compactSortColInt8
+		case ColumnStoreValueUint64:
+			plan.kind = compactSortColUint64
+		case ColumnStoreValueUint32:
+			plan.kind = compactSortColUint32
+		case ColumnStoreValueUint16:
+			plan.kind = compactSortColUint16
+		case ColumnStoreValueUint8:
+			plan.kind = compactSortColUint8
+		case ColumnStoreValueBool:
+			plan.kind = compactSortColBool
+		case ColumnStoreValueString:
+			plan.kind = compactSortColString
+			dictCount := col.strDict.count()
+			if dictCount > 0 {
+				var dictOrder []uint32
+				if scratch != nil {
+					if cap(scratch.dictOrd) < dictCount {
+						scratch.dictOrd = make([]uint32, dictCount)
+					} else {
+						scratch.dictOrd = scratch.dictOrd[:dictCount]
+					}
+					dictOrder = scratch.dictOrd
+				} else {
+					dictOrder = make([]uint32, dictCount)
+				}
 				for i := range dictOrder {
 					dictOrder[i] = uint32(i)
 				}
-				dict := col.dict
-				slices.SortFunc(dictOrder, func(a, b uint32) int {
-					if dict[a] < dict[b] {
-						return -1
+				arena := col.strDict.arena
+				offsets := col.strDict.offsets
+				var dictEntriesPtr *[]compactDictSortEntry
+				if scratch != nil {
+					dictEntriesPtr = &scratch.dictEntries
+				}
+				sortCompactDictCodes(dictOrder, arena, offsets, dictEntriesPtr)
+				var rank []uint32
+				if scratch != nil {
+					if cap(scratch.dictRank[si]) < dictCount {
+						scratch.dictRank[si] = make([]uint32, dictCount)
+					} else {
+						scratch.dictRank[si] = scratch.dictRank[si][:dictCount]
 					}
-					if dict[a] > dict[b] {
-						return 1
-					}
-					return 0
-				})
-				rank := make([]int32, len(col.dict))
-				var curRank int32
+					rank = scratch.dictRank[si]
+				} else {
+					rank = make([]uint32, dictCount)
+				}
+				var curRank uint32
 				for pos, code := range dictOrder {
-					if pos > 0 && dict[code] != dict[dictOrder[pos-1]] {
-						curRank++
+					if pos > 0 {
+						prev := dictOrder[pos-1]
+						if !bytes.Equal(arena[offsets[code]:offsets[code+1]], arena[offsets[prev]:offsets[prev+1]]) {
+							curRank++
+						}
 					}
 					rank[code] = curRank
 				}
@@ -1981,59 +3160,159 @@ func sortCompactBucketOrder(
 	}
 
 	if allCompact {
-		slices.SortFunc(order, func(a, b int) int {
-			for i := range plans {
-				p := &plans[i]
-				var cmp int
-				switch p.vt {
-				case "int64", "int32", "int16", "int8":
-					va, vb := p.col.i64[a], p.col.i64[b]
-					if va < vb {
-						cmp = -1
-					} else if va > vb {
-						cmp = 1
-					}
-				case "uint64", "uint32", "uint16", "uint8":
-					va, vb := p.col.u64[a], p.col.u64[b]
-					if va < vb {
-						cmp = -1
-					} else if va > vb {
-						cmp = 1
-					}
-				case "bool":
-					va, vb := p.col.bools[a], p.col.bools[b]
-					if va != vb {
-						if !va {
-							cmp = -1
-						} else {
-							cmp = 1
-						}
-					}
-				case "string":
-					if len(p.dictRank) > 0 {
-						ca, cb := p.col.codes[a], p.col.codes[b]
-						if ca != cb {
-							ra, rb := p.dictRank[ca], p.dictRank[cb]
-							if ra < rb {
-								cmp = -1
-							} else if ra > rb {
-								cmp = 1
-							}
-						}
-					}
+		idArena := bucket.idArena
+		idOffsets := bucket.idOffsets
+		switch len(plans) {
+		case 1:
+			var entries []compactSortEntry1
+			if scratch != nil {
+				if cap(scratch.entries1) < n {
+					scratch.entries1 = make([]compactSortEntry1, n)
+				} else {
+					scratch.entries1 = scratch.entries1[:n]
 				}
-				if cmp != 0 {
-					if p.desc {
-						return -cmp
-					}
-					return cmp
+				entries = scratch.entries1
+			} else {
+				entries = make([]compactSortEntry1, n)
+			}
+			p0 := &plans[0]
+			for i := 0; i < n; i++ {
+				entries[i] = compactSortEntry1{k0: p0.keyU64(i), row: uint32(i)}
+			}
+			slices.SortFunc(entries, func(a, b compactSortEntry1) int {
+				if a.k0 < b.k0 {
+					return -1
+				}
+				if a.k0 > b.k0 {
+					return 1
+				}
+				return bytes.Compare(
+					idArena[idOffsets[a.row]:idOffsets[a.row+1]],
+					idArena[idOffsets[b.row]:idOffsets[b.row+1]],
+				)
+			})
+			for i := range entries {
+				order[i] = entries[i].row
+			}
+			return order, nil
+		case 2:
+			var entries []compactSortEntry2
+			if scratch != nil {
+				if cap(scratch.entries2) < n {
+					scratch.entries2 = make([]compactSortEntry2, n)
+				} else {
+					scratch.entries2 = scratch.entries2[:n]
+				}
+				entries = scratch.entries2
+			} else {
+				entries = make([]compactSortEntry2, n)
+			}
+			p0, p1 := &plans[0], &plans[1]
+			for i := 0; i < n; i++ {
+				entries[i] = compactSortEntry2{
+					k0:  p0.keyU64(i),
+					k1:  p1.keyU64(i),
+					row: uint32(i),
 				}
 			}
-			return bytes.Compare(bucket.idAt(a), bucket.idAt(b))
-		})
-		return order, nil
+			slices.SortFunc(entries, func(a, b compactSortEntry2) int {
+				if a.k0 != b.k0 {
+					if a.k0 < b.k0 {
+						return -1
+					}
+					return 1
+				}
+				if a.k1 != b.k1 {
+					if a.k1 < b.k1 {
+						return -1
+					}
+					return 1
+				}
+				return bytes.Compare(
+					idArena[idOffsets[a.row]:idOffsets[a.row+1]],
+					idArena[idOffsets[b.row]:idOffsets[b.row+1]],
+				)
+			})
+			for i := range entries {
+				order[i] = entries[i].row
+			}
+			return order, nil
+		case 3:
+			var entries []compactSortEntry3
+			if scratch != nil {
+				if cap(scratch.entries3) < n {
+					scratch.entries3 = make([]compactSortEntry3, n)
+				} else {
+					scratch.entries3 = scratch.entries3[:n]
+				}
+				entries = scratch.entries3
+			} else {
+				entries = make([]compactSortEntry3, n)
+			}
+			p0, p1, p2 := &plans[0], &plans[1], &plans[2]
+			for i := 0; i < n; i++ {
+				entries[i] = compactSortEntry3{
+					k0:  p0.keyU64(i),
+					k1:  p1.keyU64(i),
+					k2:  p2.keyU64(i),
+					row: uint32(i),
+				}
+			}
+			slices.SortFunc(entries, func(a, b compactSortEntry3) int {
+				if a.k0 != b.k0 {
+					if a.k0 < b.k0 {
+						return -1
+					}
+					return 1
+				}
+				if a.k1 != b.k1 {
+					if a.k1 < b.k1 {
+						return -1
+					}
+					return 1
+				}
+				if a.k2 != b.k2 {
+					if a.k2 < b.k2 {
+						return -1
+					}
+					return 1
+				}
+				return bytes.Compare(
+					idArena[idOffsets[a.row]:idOffsets[a.row+1]],
+					idArena[idOffsets[b.row]:idOffsets[b.row+1]],
+				)
+			})
+			for i := range entries {
+				order[i] = entries[i].row
+			}
+			return order, nil
+		default:
+			for i := range order {
+				order[i] = uint32(i)
+			}
+			slices.SortFunc(order, func(a, b uint32) int {
+				ia, ib := int(a), int(b)
+				for i := range plans {
+					ka, kb := plans[i].keyU64(ia), plans[i].keyU64(ib)
+					if ka != kb {
+						if ka < kb {
+							return -1
+						}
+						return 1
+					}
+				}
+				return bytes.Compare(
+					idArena[idOffsets[a]:idOffsets[a+1]],
+					idArena[idOffsets[b]:idOffsets[b+1]],
+				)
+			})
+			return order, nil
+		}
 	}
 
+	for i := range order {
+		order[i] = uint32(i)
+	}
 	// Fallback for non-compact sort key column types: single flat backing slab.
 	numKeys := len(sortColIdxInAll)
 	keySlab := make([]globalSortKeyAtom, n*numKeys)
@@ -2047,18 +3326,19 @@ func sortCompactBucketOrder(
 			keySlab[off+si] = atom
 		}
 	}
-	slices.SortFunc(order, func(a, b int) int {
-		ka := keySlab[a*numKeys : (a+1)*numKeys]
-		kb := keySlab[b*numKeys : (b+1)*numKeys]
+	slices.SortFunc(order, func(a, b uint32) int {
+		ia, ib := int(a), int(b)
+		ka := keySlab[ia*numKeys : (ia+1)*numKeys]
+		kb := keySlab[ib*numKeys : (ib+1)*numKeys]
 		if cmp := compareGlobalSortKey(ka, kb, sortDirs); cmp != 0 {
 			return cmp
 		}
-		return bytes.Compare(bucket.idAt(a), bucket.idAt(b))
+		return bytes.Compare(bucket.idAt(ia), bucket.idAt(ib))
 	})
 	return order, nil
 }
 
-func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order []int, scratch *globalSortSpillEncodeScratch) []byte {
+func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order []uint32, scratch *globalSortSpillEncodeScratch) []byte {
 	if scratch == nil {
 		scratch = &globalSortSpillEncodeScratch{}
 	}
@@ -2066,7 +3346,7 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 	n := len(order)
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(n))
 	for _, r := range order {
-		id := bucket.idAt(r)
+		id := bucket.idAt(int(r))
 		dst = appendUvarint(dst, uint64(len(id)))
 		dst = append(dst, id...)
 	}
@@ -2077,21 +3357,20 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 		if vt == ColumnStoreValueString {
 			flags, codes := scratch.prepareBuffers(n)
 			allPresent := true
-			dictLen := len(col.dict)
+			dictLen := col.strDict.count()
 			epoch := scratch.nextRemapEpoch(dictLen)
-			localDict := scratch.localDict[:0]
+			localIdx := scratch.localDictIdx[:0]
 			codeRemap := scratch.codeRemap
 			codeRemapGen := scratch.codeRemapGen
 			srcCodes := col.codes
-			srcDict := col.dict
 			if col.flags == nil {
 				for i, r := range order {
 					srcCode := srcCodes[r]
 					if codeRemapGen[srcCode] != epoch {
 						codeRemapGen[srcCode] = epoch
-						localCode := uint32(len(localDict))
+						localCode := uint32(len(localIdx))
 						codeRemap[srcCode] = localCode
-						localDict = append(localDict, srcDict[srcCode])
+						localIdx = append(localIdx, srcCode)
 						codes[i] = localCode
 					} else {
 						codes[i] = codeRemap[srcCode]
@@ -2110,30 +3389,36 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 					srcCode := srcCodes[r]
 					if codeRemapGen[srcCode] != epoch {
 						codeRemapGen[srcCode] = epoch
-						localCode := uint32(len(localDict))
+						localCode := uint32(len(localIdx))
 						codeRemap[srcCode] = localCode
-						localDict = append(localDict, srcDict[srcCode])
+						localIdx = append(localIdx, srcCode)
 						codes[i] = localCode
 					} else {
 						codes[i] = codeRemap[srcCode]
 					}
 				}
 			}
-			scratch.localDict = localDict
+			scratch.localDictIdx = localIdx
 			if allPresent {
 				dst = append(dst, 0)
 			} else {
 				dst = append(dst, 1)
 				dst = append(dst, flags...)
 			}
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(localDict)))
-			for _, s := range localDict {
-				dst = appendUvarint(dst, uint64(len(s)))
-				dst = append(dst, s...)
+			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(localIdx)))
+			for _, sc := range localIdx {
+				sb := col.strDict.bytesAt(sc)
+				dst = appendUvarint(dst, uint64(len(sb)))
+				dst = append(dst, sb...)
 			}
 			for i := 0; i < n; i++ {
 				if allPresent || flags[i] == compactFlagPresent {
-					dst = appendUvarint(dst, uint64(codes[i]))
+					c := codes[i]
+					if c < 0x80 {
+						dst = append(dst, byte(c))
+					} else {
+						dst = appendUvarint(dst, uint64(c))
+					}
 				}
 			}
 			continue
@@ -2161,72 +3446,197 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 			}
 			switch vt {
 			case ColumnStoreValueInt64:
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = binary.LittleEndian.AppendUint64(dst, uint64(col.i64[r]))
+				if allPresent {
+					dst = slices.Grow(dst, n*8)
+					base := len(dst)
+					dst = dst[:base+n*8]
+					out := dst[base:]
+					src := col.i64
+					for i, r := range order {
+						binary.LittleEndian.PutUint64(out[i*8:], uint64(src[r]))
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = binary.LittleEndian.AppendUint64(dst, uint64(col.i64[r]))
+						}
 					}
 				}
-			case "int32":
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = binary.LittleEndian.AppendUint32(dst, uint32(col.i64[r]))
+			case ColumnStoreValueInt32:
+				if allPresent {
+					dst = slices.Grow(dst, n*4)
+					base := len(dst)
+					dst = dst[:base+n*4]
+					out := dst[base:]
+					src := col.i32
+					for i, r := range order {
+						binary.LittleEndian.PutUint32(out[i*4:], uint32(src[r]))
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = binary.LittleEndian.AppendUint32(dst, uint32(col.i32[r]))
+						}
 					}
 				}
-			case "int16":
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = binary.LittleEndian.AppendUint16(dst, uint16(col.i64[r]))
+			case ColumnStoreValueInt16:
+				if allPresent {
+					dst = slices.Grow(dst, n*2)
+					base := len(dst)
+					dst = dst[:base+n*2]
+					out := dst[base:]
+					src := col.i16
+					for i, r := range order {
+						binary.LittleEndian.PutUint16(out[i*2:], uint16(src[r]))
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = binary.LittleEndian.AppendUint16(dst, uint16(col.i16[r]))
+						}
 					}
 				}
-			case "int8":
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = append(dst, byte(col.i64[r]))
+			case ColumnStoreValueInt8:
+				if allPresent {
+					dst = slices.Grow(dst, n)
+					base := len(dst)
+					dst = dst[:base+n]
+					out := dst[base:]
+					src := col.i8
+					for i, r := range order {
+						out[i] = byte(src[r])
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = append(dst, byte(col.i8[r]))
+						}
 					}
 				}
-			case "uint64":
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = binary.LittleEndian.AppendUint64(dst, col.u64[r])
+			case ColumnStoreValueUint64:
+				if allPresent {
+					dst = slices.Grow(dst, n*8)
+					base := len(dst)
+					dst = dst[:base+n*8]
+					out := dst[base:]
+					src := col.u64
+					for i, r := range order {
+						binary.LittleEndian.PutUint64(out[i*8:], src[r])
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = binary.LittleEndian.AppendUint64(dst, col.u64[r])
+						}
 					}
 				}
-			case "uint32":
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = binary.LittleEndian.AppendUint32(dst, uint32(col.u64[r]))
+			case ColumnStoreValueUint32:
+				if allPresent {
+					dst = slices.Grow(dst, n*4)
+					base := len(dst)
+					dst = dst[:base+n*4]
+					out := dst[base:]
+					src := col.u32
+					for i, r := range order {
+						binary.LittleEndian.PutUint32(out[i*4:], src[r])
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = binary.LittleEndian.AppendUint32(dst, col.u32[r])
+						}
 					}
 				}
-			case "uint16":
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = binary.LittleEndian.AppendUint16(dst, uint16(col.u64[r]))
+			case ColumnStoreValueUint16:
+				if allPresent {
+					dst = slices.Grow(dst, n*2)
+					base := len(dst)
+					dst = dst[:base+n*2]
+					out := dst[base:]
+					src := col.u16
+					for i, r := range order {
+						binary.LittleEndian.PutUint16(out[i*2:], src[r])
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = binary.LittleEndian.AppendUint16(dst, col.u16[r])
+						}
 					}
 				}
-			case "uint8":
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = append(dst, byte(col.u64[r]))
+			case ColumnStoreValueUint8:
+				if allPresent {
+					dst = slices.Grow(dst, n)
+					base := len(dst)
+					dst = dst[:base+n]
+					out := dst[base:]
+					src := col.u8
+					for i, r := range order {
+						out[i] = src[r]
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = append(dst, col.u8[r])
+						}
 					}
 				}
-			case "double":
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(col.f64[r]))
+			case ColumnStoreValueDouble:
+				if allPresent {
+					dst = slices.Grow(dst, n*8)
+					base := len(dst)
+					dst = dst[:base+n*8]
+					out := dst[base:]
+					src := col.f64
+					for i, r := range order {
+						binary.LittleEndian.PutUint64(out[i*8:], math.Float64bits(src[r]))
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(col.f64[r]))
+						}
 					}
 				}
-			case "float32":
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(col.f32[r]))
+			case ColumnStoreValueFloat32:
+				if allPresent {
+					dst = slices.Grow(dst, n*4)
+					base := len(dst)
+					dst = dst[:base+n*4]
+					out := dst[base:]
+					src := col.f32
+					for i, r := range order {
+						binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(src[r]))
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(col.f32[r]))
+						}
 					}
 				}
 			case ColumnStoreValueBool:
-				for i, r := range order {
-					if allPresent || flags[i] == compactFlagPresent {
-						if col.bools[r] {
-							dst = append(dst, 1)
+				if allPresent {
+					dst = slices.Grow(dst, n)
+					base := len(dst)
+					dst = dst[:base+n]
+					out := dst[base:]
+					src := col.bools
+					for i, r := range order {
+						if src[r] {
+							out[i] = 1
 						} else {
-							dst = append(dst, 0)
+							out[i] = 0
+						}
+					}
+				} else {
+					for i, r := range order {
+						if flags[i] == compactFlagPresent {
+							if col.bools[r] {
+								dst = append(dst, 1)
+							} else {
+								dst = append(dst, 0)
+							}
 						}
 					}
 				}
@@ -2235,7 +3645,7 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 		}
 		dst = append(dst, 2)
 		for _, r := range order {
-			dst = encodeDeclaredValueBinary(dst, col.valueAt(r))
+			dst = encodeDeclaredValueBinary(dst, col.valueAt(int(r)))
 		}
 	}
 	return dst
@@ -2244,8 +3654,9 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 func writeSortedExternalRunFile(
 	path string,
 	bucket *compactSortBucket,
-	order []int,
+	order []uint32,
 	chunkRows int,
+	encodeScratch *globalSortSpillEncodeScratch,
 ) error {
 	if chunkRows <= 0 {
 		chunkRows = globalSortExternalRunChunkRows
@@ -2258,13 +3669,15 @@ func writeSortedExternalRunFile(
 	var rawBuf []byte
 	var compBuf []byte
 	var hdr [4]byte
-	var encodeScratch globalSortSpillEncodeScratch
+	if encodeScratch == nil {
+		encodeScratch = &globalSortSpillEncodeScratch{}
+	}
 	for start := 0; start < len(order); start += chunkRows {
 		end := start + chunkRows
 		if end > len(order) {
 			end = len(order)
 		}
-		rawBuf = encodeCompactBucketSpillChunk(rawBuf, bucket, order[start:end], &encodeScratch)
+		rawBuf = encodeCompactBucketSpillChunk(rawBuf, bucket, order[start:end], encodeScratch)
 		maxComp := s2.MaxEncodedLen(len(rawBuf))
 		if cap(compBuf) < maxComp {
 			compBuf = make([]byte, maxComp)
@@ -2296,14 +3709,25 @@ type globalSortSpillStream struct {
 }
 
 func openGlobalSortSpillStream(path string) (*globalSortSpillStream, error) {
-	f, err := os.Open(path)
-	if err != nil {
+	s := &globalSortSpillStream{}
+	if err := s.open(path); err != nil {
 		return nil, err
 	}
-	return &globalSortSpillStream{
-		file: f,
-		br:   bufio.NewReaderSize(f, globalSortSpillBufBytes),
-	}, nil
+	return s, nil
+}
+
+func (s *globalSortSpillStream) open(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	s.file = f
+	if s.br == nil {
+		s.br = bufio.NewReaderSize(f, globalSortSpillBufBytes)
+	} else {
+		s.br.Reset(f)
+	}
+	return nil
 }
 
 func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
@@ -2363,12 +3787,15 @@ func (rc *externalRunCursor) advance(sortColIdxInAll []int) (bool, error) {
 			rc.chunk = nil
 			return false, nil
 		}
-		b := newCompactSortBucket(rc.cols, 0)
-		if err := decodeGlobalSortSpillChunkIntoBucket(raw, b, &rc.decodeScratch); err != nil {
+		if rc.chunk == nil {
+			rc.chunk = newCompactSortBucket(rc.cols, 0)
+		} else {
+			rc.chunk.reset(0)
+		}
+		if err := decodeGlobalSortSpillChunkIntoBucket(raw, rc.chunk, &rc.decodeScratch); err != nil {
 			return false, err
 		}
-		b.sealDictionaries()
-		rc.chunk = b
+		rc.chunk.sealDictionaries()
 		rc.pos = 0
 	}
 	if len(rc.curKey) != len(sortColIdxInAll) {
@@ -2479,7 +3906,7 @@ func mergeExternalRunBatchToRunFile(
 	var rawBuf []byte
 	var compBuf []byte
 	var hdr [4]byte
-	var orderBuf []int
+	var orderBuf []uint32
 	var encodeScratch globalSortSpillEncodeScratch
 
 	chunkBucket := newCompactSortBucket(cols, 0)
@@ -2488,12 +3915,12 @@ func mergeExternalRunBatchToRunFile(
 			return nil
 		}
 		if cap(orderBuf) < chunkBucket.rows {
-			orderBuf = make([]int, chunkBucket.rows)
+			orderBuf = make([]uint32, chunkBucket.rows)
 		} else {
 			orderBuf = orderBuf[:chunkBucket.rows]
 		}
 		for i := range orderBuf {
-			orderBuf[i] = i
+			orderBuf[i] = uint32(i)
 		}
 		rawBuf = encodeCompactBucketSpillChunk(rawBuf, chunkBucket, orderBuf, &encodeScratch)
 		maxComp := s2.MaxEncodedLen(len(rawBuf))
@@ -2508,7 +3935,7 @@ func mergeExternalRunBatchToRunFile(
 		if _, err := bw.Write(comp); err != nil {
 			return err
 		}
-		chunkBucket = newCompactSortBucket(cols, 0)
+		chunkBucket.reset(memBudget)
 		return nil
 	}
 
@@ -2517,7 +3944,9 @@ func mergeExternalRunBatchToRunFile(
 			return err
 		}
 		rc := heap.Pop(h).(*externalRunCursor)
-		chunkBucket.appendRowFrom(rc.chunk, rc.pos)
+		if err := chunkBucket.appendRowFrom(rc.chunk, rc.pos); err != nil {
+			return err
+		}
 		hasMore, err := rc.advance(sortColIdxInAll)
 		if err != nil {
 			return err
@@ -2544,6 +3973,24 @@ func mergeExternalRunBatchToRunFile(
 	return nil
 }
 
+// globalSortBucketWorkerState holds reusable pointer-free staging buffers owned
+// by one Phase 3 bucket worker across all buckets it processes.
+type globalSortBucketWorkerState struct {
+	curBucket     *compactSortBucket
+	outBucket     *compactSortBucket
+	stream        globalSortSpillStream
+	decodeScratch globalSortSpillDecodeScratch
+	encodeScratch globalSortSpillEncodeScratch
+	sortScratch   compactBucketSortScratch
+	batchScratch  compactBucketBatchScratch
+}
+
+func newGlobalSortBucketWorkerState(cols []ColumnStoreColumn) *globalSortBucketWorkerState {
+	return &globalSortBucketWorkerState{
+		curBucket: newCompactSortBucket(cols, 0),
+	}
+}
+
 func processSpillBucketBounded(
 	ctx context.Context,
 	bucketPath string,
@@ -2556,10 +4003,17 @@ func processSpillBucketBounded(
 	targetRows int,
 	splitThreshold int,
 	memBudget int64,
-	emitPart func(*compactBucketRowView) error,
+	expectedRows int,
+	workerState *globalSortBucketWorkerState,
+	emitPart func(*compactBucketRowView, *compactBucketBatchScratch) error,
 ) error {
-	stream, err := openGlobalSortSpillStream(bucketPath)
-	if err != nil {
+	var localState *globalSortBucketWorkerState
+	if workerState == nil {
+		localState = newGlobalSortBucketWorkerState(cols)
+		workerState = localState
+	}
+	stream := &workerState.stream
+	if err := stream.open(bucketPath); err != nil {
 		return err
 	}
 	defer func() {
@@ -2583,27 +4037,46 @@ func processSpillBucketBounded(
 		runChunkRows = globalSortExternalRunChunkRows
 	}
 
-	curBucket := newCompactSortBucket(cols, 0)
+	if workerState.curBucket == nil {
+		workerState.curBucket = newCompactSortBucket(cols, 0)
+	} else {
+		workerState.curBucket.reset(memBudget)
+	}
+	curBucket := workerState.curBucket
+	if expectedRows > 0 {
+		rowCap := expectedRows
+		var fixedRowBytes int64 = 12 // idArena (~8B) + idOffsets (4B)
+		for i := range curBucket.cols {
+			fixedRowBytes += curBucket.cols[i].fixedRowBytes()
+		}
+		if memBudget > 0 && fixedRowBytes > 0 {
+			if maxByMem := int(memBudget / fixedRowBytes); maxByMem < rowCap {
+				rowCap = maxByMem
+			}
+		}
+		if rowCap > 0 {
+			curBucket.ensureRowCapacity(rowCap)
+		}
+	}
 	flushRun := func() error {
 		if curBucket.rows == 0 {
 			return nil
 		}
 		curBucket.sealDictionaries()
-		order, err := sortCompactBucketOrder(curBucket, sortColIdxInAll, sortDirs)
+		order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 		if err != nil {
 			return err
 		}
 		runPath := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d_run_%04d.spill", bucketIdx, len(runPaths)))
-		if err := writeSortedExternalRunFile(runPath, curBucket, order, runChunkRows); err != nil {
+		if err := writeSortedExternalRunFile(runPath, curBucket, order, runChunkRows, &workerState.encodeScratch); err != nil {
 			return err
 		}
 		runPaths = append(runPaths, runPath)
 		cleanupRuns = append(cleanupRuns, runPath)
-		curBucket = newCompactSortBucket(cols, 0)
+		curBucket.reset(memBudget)
 		return nil
 	}
 
-	var decodeScratch globalSortSpillDecodeScratch
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2615,7 +4088,7 @@ func processSpillBucketBounded(
 		if !ok {
 			break
 		}
-		if err := decodeGlobalSortSpillChunkIntoBucket(raw, curBucket, &decodeScratch); err != nil {
+		if err := decodeGlobalSortSpillChunkIntoBucket(raw, curBucket, &workerState.decodeScratch); err != nil {
 			return err
 		}
 		if curBucket.estimatedBytes() >= memBudget {
@@ -2634,7 +4107,7 @@ func processSpillBucketBounded(
 		}
 		curBucket.sealDictionaries()
 		if curBucket.rows > splitThreshold {
-			order, err := sortCompactBucketOrder(curBucket, sortColIdxInAll, sortDirs)
+			order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 			if err != nil {
 				return err
 			}
@@ -2650,16 +4123,19 @@ func processSpillBucketBounded(
 					bucket:      curBucket,
 					order:       order[start:end],
 					rowAssetIdx: rowAssetIdx,
-				}); err != nil {
+				}, &workerState.batchScratch); err != nil {
 					return err
 				}
 			}
+			curBucket.reset(memBudget)
 			return nil
 		}
-		return emitPart(&compactBucketRowView{
+		err := emitPart(&compactBucketRowView{
 			bucket:      curBucket,
 			rowAssetIdx: rowAssetIdx,
-		})
+		}, &workerState.batchScratch)
+		curBucket.reset(memBudget)
+		return err
 	}
 
 	// Spill any trailing rows as the final sorted run before K-way merge.
@@ -2668,7 +4144,8 @@ func processSpillBucketBounded(
 			return err
 		}
 	}
-	curBucket = nil
+	// Release curBucket's buffers if they grew large before opening merge cursors.
+	curBucket.reset(memBudget)
 
 	// Cap simultaneously open run files using multi-pass intermediate merges so
 	// heavily skewed collections stay well under ordinary file-descriptor limits.
@@ -2727,7 +4204,12 @@ func processSpillBucketBounded(
 		}
 	}
 
-	outBucket := newCompactSortBucket(cols, 0)
+	if workerState.outBucket == nil {
+		workerState.outBucket = newCompactSortBucket(cols, 0)
+	} else {
+		workerState.outBucket.reset(memBudget)
+	}
+	outBucket := workerState.outBucket
 	emitOut := func() error {
 		if outBucket.rows == 0 {
 			return nil
@@ -2736,8 +4218,8 @@ func processSpillBucketBounded(
 		err := emitPart(&compactBucketRowView{
 			bucket:      outBucket,
 			rowAssetIdx: rowAssetIdx,
-		})
-		outBucket = newCompactSortBucket(cols, 0)
+		}, &workerState.batchScratch)
+		outBucket.reset(memBudget)
 		return err
 	}
 
@@ -2746,7 +4228,9 @@ func processSpillBucketBounded(
 			return err
 		}
 		rc := heap.Pop(h).(*externalRunCursor)
-		outBucket.appendRowFrom(rc.chunk, rc.pos)
+		if err := outBucket.appendRowFrom(rc.chunk, rc.pos); err != nil {
+			return err
+		}
 		hasMore, err := rc.advance(sortColIdxInAll)
 		if err != nil {
 			return err
@@ -2775,10 +4259,110 @@ func compactBucketTypedColumnSupportedFast(column typedColumnAdapterColumn) bool
 	}
 }
 
+type compactBucketStrDictBuildScratch struct {
+	used          []bool
+	usedCodes     []uint32
+	sortEntries   []compactDictSortEntry
+	bucketToFinal []int64
+	packedBytes   []byte
+	packedLens    []uint32
+}
+
+// compactBucketBatchScratch owns reusable per-worker batch slabs across
+// multiple L1 part emissions, avoiding repeated multi-hundred-MiB allocations
+// for large parts that exceed the global sync.Pool size tiers.
+type compactBucketBatchScratch struct {
+	primaryIDs    []int64
+	int64Slab     []int64
+	boolSlab      []bool
+	i8Cols        [][]int8
+	u8Cols        [][]uint8
+	i16Cols       [][]int16
+	u16Cols       [][]uint16
+	i32Cols       [][]int32
+	u32Cols       [][]uint32
+	u64Cols       [][]uint64
+	f32Cols       [][]float32
+	f64Cols       [][]float64
+	strColScratch []compactBucketStrDictBuildScratch
+}
+
+func (s *compactBucketBatchScratch) ensurePrimaryIDs(n int) []int64 {
+	if cap(s.primaryIDs) < n {
+		oldLen := len(s.primaryIDs)
+		next := make([]int64, n)
+		copy(next, s.primaryIDs)
+		for i := oldLen; i < n; i++ {
+			next[i] = int64(i)
+		}
+		s.primaryIDs = next
+		return next
+	}
+	oldLen := len(s.primaryIDs)
+	if oldLen < n {
+		s.primaryIDs = s.primaryIDs[:n]
+		for i := oldLen; i < n; i++ {
+			s.primaryIDs[i] = int64(i)
+		}
+	}
+	return s.primaryIDs[:n:n]
+}
+
+func (s *compactBucketBatchScratch) ensureInt64Slab(n int) []int64 {
+	if n <= 0 {
+		return nil
+	}
+	if cap(s.int64Slab) < n {
+		s.int64Slab = make([]int64, n)
+	} else {
+		s.int64Slab = s.int64Slab[:n]
+		clear(s.int64Slab)
+	}
+	return s.int64Slab
+}
+
+func (s *compactBucketBatchScratch) ensureBoolSlab(n int) []bool {
+	if n <= 0 {
+		return nil
+	}
+	if cap(s.boolSlab) < n {
+		s.boolSlab = make([]bool, n)
+	} else {
+		s.boolSlab = s.boolSlab[:n]
+		clear(s.boolSlab)
+	}
+	return s.boolSlab
+}
+
+func ensureScratchSlice[T any](cols *[][]T, idx, n int) []T {
+	if len(*cols) <= idx {
+		grown := make([][]T, idx+1)
+		copy(grown, *cols)
+		*cols = grown
+	}
+	buf := (*cols)[idx]
+	if cap(buf) < n {
+		buf = make([]T, n)
+	} else {
+		buf = buf[:n]
+	}
+	(*cols)[idx] = buf
+	return buf
+}
+
 func prepareTypedColumnPartBatchFromCompactBucketView(
 	adapterOpts typedColumnAdapterOptions,
 	view *compactBucketRowView,
 	colFillMaxWorkers int,
+) (*typedColumnAdapterPreparedBatch, bool, error) {
+	return prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(adapterOpts, view, colFillMaxWorkers, nil)
+}
+
+func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
+	adapterOpts typedColumnAdapterOptions,
+	view *compactBucketRowView,
+	colFillMaxWorkers int,
+	batchScratch *compactBucketBatchScratch,
 ) (*typedColumnAdapterPreparedBatch, bool, error) {
 	if adapterOpts.PartID == 0 {
 		adapterOpts.PartID = 1
@@ -2804,22 +4388,90 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 	}
 
 	rowCount := view.Len()
+	order := view.order
+	bucket := view.bucket
 	batchAllocStart := time.Now()
-	int64Cols := 1 // primaryIDs
+
+	borrowed := make([]bool, len(columns))
+	int64Cols := 0
+	if batchScratch == nil {
+		int64Cols = 1 // primaryIDs
+	}
 	nullableBoolCols := 0
-	for _, column := range columns {
+	for i, column := range columns {
+		col := &bucket.cols[valueIndexes[i]]
+		canBorrow := order == nil && rowCount > 0 && col.flags == nil
 		switch string(column.Definition.Type) {
-		case "float32", "float64",
-			"int8", "uint8", "int16", "uint16", "int32", "uint32", "uint64":
+		case "float32":
+			if canBorrow && col.spec.ValueType == ColumnStoreValueFloat32 {
+				if _, err := encodeTypedColumnAdapterNativeFloat32Value(column, col.valueAt(0)); err != nil {
+					return nil, false, fmt.Errorf("collections: typed-column adapter row 0 field %q: %w", column.Field.Path, err)
+				}
+				borrowed[i] = true
+			}
+		case "float64":
+			if canBorrow && col.spec.ValueType == ColumnStoreValueDouble {
+				if _, err := encodeTypedColumnAdapterNativeFloat64Value(column, col.valueAt(0)); err != nil {
+					return nil, false, fmt.Errorf("collections: typed-column adapter row 0 field %q: %w", column.Field.Path, err)
+				}
+				borrowed[i] = true
+			}
+		case "int8":
+			if canBorrow && col.spec.ValueType == ColumnStoreValueInt8 {
+				borrowed[i] = true
+			}
+		case "uint8":
+			if canBorrow && col.spec.ValueType == ColumnStoreValueUint8 {
+				borrowed[i] = true
+			}
+		case "int16":
+			if canBorrow && col.spec.ValueType == ColumnStoreValueInt16 {
+				borrowed[i] = true
+			}
+		case "uint16":
+			if canBorrow && col.spec.ValueType == ColumnStoreValueUint16 {
+				borrowed[i] = true
+			}
+		case "int32":
+			if canBorrow && col.spec.ValueType == ColumnStoreValueInt32 {
+				borrowed[i] = true
+			}
+		case "uint32":
+			if canBorrow && col.spec.ValueType == ColumnStoreValueUint32 {
+				borrowed[i] = true
+			}
+		case "uint64":
+			if canBorrow && col.spec.ValueType == ColumnStoreValueUint64 {
+				borrowed[i] = true
+			}
 		default:
-			int64Cols++
+			if canBorrow && col.spec.ValueType == ColumnStoreValueInt64 && column.Field.ValueType == ColumnStoreValueInt64 {
+				borrowed[i] = true
+			} else {
+				int64Cols++
+			}
 			if column.Field.Nullable {
 				nullableBoolCols += 2
 			}
 		}
 	}
-	int64Slab, int64Holder := acquireTypedColumnBatchInt64Slab(int64Cols * rowCount)
-	boolSlab, boolHolder := acquireTypedColumnBatchBoolSlab(nullableBoolCols * rowCount)
+
+	var int64Slab []int64
+	var int64Holder *typedColumnInt64SlabHolder
+	var boolSlab []bool
+	var boolHolder *typedColumnBoolSlabHolder
+	if batchScratch != nil {
+		int64Slab = batchScratch.ensureInt64Slab(int64Cols * rowCount)
+		boolSlab = batchScratch.ensureBoolSlab(nullableBoolCols * rowCount)
+		if len(batchScratch.strColScratch) < len(columns) {
+			grown := make([]compactBucketStrDictBuildScratch, len(columns))
+			copy(grown, batchScratch.strColScratch)
+			batchScratch.strColScratch = grown
+		}
+	} else {
+		int64Slab, int64Holder = acquireTypedColumnBatchInt64Slab(int64Cols * rowCount)
+		boolSlab, boolHolder = acquireTypedColumnBatchBoolSlab(nullableBoolCols * rowCount)
+	}
 	slabsOwned := false
 	defer func() {
 		if !slabsOwned {
@@ -2831,7 +4483,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 	var prepared typedColumnAdapterPreparedBatch
 	batch := &prepared.Batch
 	batch.Rows = rowCount
-	batch.Columns = make(map[string][]int64, int64Cols)
+	batch.Columns = make(map[string][]int64, len(columns)+1)
 	batch.Nulls = make(map[string][]bool, nullableCount)
 	batch.Defaults = make(map[string][]bool, nullableCount)
 
@@ -2853,43 +4505,153 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 		boolOff += rowCount
 		return s
 	}
-	primaryIDs := nextInt64Slice()
-	batch.Columns[typedColumnAdapterPrimaryIDColumn] = primaryIDs
-	for i := 0; i < rowCount; i++ {
-		primaryIDs[i] = int64(i)
+	if batchScratch != nil {
+		if rowCount == 0 {
+			batch.Columns[typedColumnAdapterPrimaryIDColumn] = []int64{}
+		} else {
+			batch.Columns[typedColumnAdapterPrimaryIDColumn] = batchScratch.ensurePrimaryIDs(rowCount)
+		}
+	} else {
+		primaryIDs := nextInt64Slice()
+		batch.Columns[typedColumnAdapterPrimaryIDColumn] = primaryIDs
+		for i := 0; i < rowCount; i++ {
+			primaryIDs[i] = int64(i)
+		}
 	}
 
-	for _, column := range columns {
+	var i8Slot, u8Slot, i16Slot, u16Slot, i32Slot, u32Slot, u64Slot, f32Slot, f64Slot int
+	for i, column := range columns {
+		col := &bucket.cols[valueIndexes[i]]
+		colName := column.Definition.Name
 		switch string(column.Definition.Type) {
 		case "float32":
 			if batch.Float32Columns == nil {
 				batch.Float32Columns = make(map[string][]float32)
 			}
-			batch.Float32Columns[column.Definition.Name] = make([]float32, rowCount)
+			if borrowed[i] {
+				batch.Float32Columns[colName] = col.f32[:rowCount:rowCount]
+			} else if batchScratch != nil {
+				batch.Float32Columns[colName] = ensureScratchSlice(&batchScratch.f32Cols, f32Slot, rowCount)
+				f32Slot++
+			} else {
+				batch.Float32Columns[colName] = make([]float32, rowCount)
+			}
 		case "float64":
 			if batch.Float64Columns == nil {
 				batch.Float64Columns = make(map[string][]float64)
 			}
-			batch.Float64Columns[column.Definition.Name] = make([]float64, rowCount)
-		case "int8", "uint8", "int16", "uint16", "int32", "uint32", "uint64":
-			if !typedColumnAdapterInitPrimitiveScalarBatchColumn(batch, column, rowCount) {
-				return nil, false, fmt.Errorf("%w: unsupported primitive scalar column type %s", errTypedColumnAdapterUnsupportedType, column.Definition.Type)
+			if borrowed[i] {
+				batch.Float64Columns[colName] = col.f64[:rowCount:rowCount]
+			} else if batchScratch != nil {
+				batch.Float64Columns[colName] = ensureScratchSlice(&batchScratch.f64Cols, f64Slot, rowCount)
+				f64Slot++
+			} else {
+				batch.Float64Columns[colName] = make([]float64, rowCount)
+			}
+		case "int8":
+			if batch.Int8Columns == nil {
+				batch.Int8Columns = make(map[string][]int8)
+			}
+			if borrowed[i] {
+				batch.Int8Columns[colName] = col.i8[:rowCount:rowCount]
+			} else if batchScratch != nil {
+				batch.Int8Columns[colName] = ensureScratchSlice(&batchScratch.i8Cols, i8Slot, rowCount)
+				i8Slot++
+			} else {
+				batch.Int8Columns[colName] = make([]int8, rowCount)
+			}
+		case "uint8":
+			if batch.Uint8Columns == nil {
+				batch.Uint8Columns = make(map[string][]uint8)
+			}
+			if borrowed[i] {
+				batch.Uint8Columns[colName] = col.u8[:rowCount:rowCount]
+			} else if batchScratch != nil {
+				batch.Uint8Columns[colName] = ensureScratchSlice(&batchScratch.u8Cols, u8Slot, rowCount)
+				u8Slot++
+			} else {
+				batch.Uint8Columns[colName] = make([]uint8, rowCount)
+			}
+		case "int16":
+			if batch.Int16Columns == nil {
+				batch.Int16Columns = make(map[string][]int16)
+			}
+			if borrowed[i] {
+				batch.Int16Columns[colName] = col.i16[:rowCount:rowCount]
+			} else if batchScratch != nil {
+				batch.Int16Columns[colName] = ensureScratchSlice(&batchScratch.i16Cols, i16Slot, rowCount)
+				i16Slot++
+			} else {
+				batch.Int16Columns[colName] = make([]int16, rowCount)
+			}
+		case "uint16":
+			if batch.Uint16Columns == nil {
+				batch.Uint16Columns = make(map[string][]uint16)
+			}
+			if borrowed[i] {
+				batch.Uint16Columns[colName] = col.u16[:rowCount:rowCount]
+			} else if batchScratch != nil {
+				batch.Uint16Columns[colName] = ensureScratchSlice(&batchScratch.u16Cols, u16Slot, rowCount)
+				u16Slot++
+			} else {
+				batch.Uint16Columns[colName] = make([]uint16, rowCount)
+			}
+		case "int32":
+			if batch.Int32Columns == nil {
+				batch.Int32Columns = make(map[string][]int32)
+			}
+			if borrowed[i] {
+				batch.Int32Columns[colName] = col.i32[:rowCount:rowCount]
+			} else if batchScratch != nil {
+				batch.Int32Columns[colName] = ensureScratchSlice(&batchScratch.i32Cols, i32Slot, rowCount)
+				i32Slot++
+			} else {
+				batch.Int32Columns[colName] = make([]int32, rowCount)
+			}
+		case "uint32":
+			if batch.Uint32Columns == nil {
+				batch.Uint32Columns = make(map[string][]uint32)
+			}
+			if borrowed[i] {
+				batch.Uint32Columns[colName] = col.u32[:rowCount:rowCount]
+			} else if batchScratch != nil {
+				batch.Uint32Columns[colName] = ensureScratchSlice(&batchScratch.u32Cols, u32Slot, rowCount)
+				u32Slot++
+			} else {
+				batch.Uint32Columns[colName] = make([]uint32, rowCount)
+			}
+		case "uint64":
+			if batch.Uint64Columns == nil {
+				batch.Uint64Columns = make(map[string][]uint64)
+			}
+			if borrowed[i] {
+				batch.Uint64Columns[colName] = col.u64[:rowCount:rowCount]
+			} else if batchScratch != nil {
+				batch.Uint64Columns[colName] = ensureScratchSlice(&batchScratch.u64Cols, u64Slot, rowCount)
+				u64Slot++
+			} else {
+				batch.Uint64Columns[colName] = make([]uint64, rowCount)
 			}
 		default:
-			batch.Columns[column.Definition.Name] = nextInt64Slice()
+			if borrowed[i] {
+				batch.Columns[colName] = col.i64[:rowCount:rowCount]
+			} else {
+				batch.Columns[colName] = nextInt64Slice()
+			}
 			if column.Field.Nullable {
-				batch.Nulls[column.Definition.Name] = nextBoolSlice()
-				batch.Defaults[column.Definition.Name] = nextBoolSlice()
+				batch.Nulls[colName] = nextBoolSlice()
+				batch.Defaults[colName] = nextBoolSlice()
 			}
 		}
 	}
 	metrics.BatchAllocation += time.Since(batchAllocStart)
 
 	batchFillStart := time.Now()
-	order := view.order
-	bucket := view.bucket
 
 	fillOneColumn := func(columnIdx int) error {
+		if borrowed[columnIdx] {
+			return nil
+		}
 		column := columns[columnIdx]
 		col := &bucket.cols[valueIndexes[columnIdx]]
 		colName := column.Definition.Name
@@ -2901,10 +4663,10 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			if rowCount == 0 {
 				return nil
 			}
-			if string(col.spec.ValueType) == "float32" && srcFlags == nil {
+			if col.spec.ValueType == ColumnStoreValueFloat32 && srcFlags == nil {
 				firstRow := 0
 				if order != nil {
-					firstRow = order[0]
+					firstRow = int(order[0])
 				}
 				if _, err := encodeTypedColumnAdapterNativeFloat32Value(column, col.valueAt(firstRow)); err != nil {
 					return fmt.Errorf("collections: typed-column adapter row 0 field %q: %w", column.Field.Path, err)
@@ -2922,7 +4684,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			for i := 0; i < rowCount; i++ {
 				r := i
 				if order != nil {
-					r = order[i]
+					r = int(order[i])
 				}
 				encoded, err := encodeTypedColumnAdapterNativeFloat32Value(column, col.valueAt(r))
 				if err != nil {
@@ -2935,10 +4697,10 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			if rowCount == 0 {
 				return nil
 			}
-			if string(col.spec.ValueType) == "double" && srcFlags == nil {
+			if col.spec.ValueType == ColumnStoreValueDouble && srcFlags == nil {
 				firstRow := 0
 				if order != nil {
-					firstRow = order[0]
+					firstRow = int(order[0])
 				}
 				if _, err := encodeTypedColumnAdapterNativeFloat64Value(column, col.valueAt(firstRow)); err != nil {
 					return fmt.Errorf("collections: typed-column adapter row 0 field %q: %w", column.Field.Path, err)
@@ -2956,7 +4718,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			for i := 0; i < rowCount; i++ {
 				r := i
 				if order != nil {
-					r = order[i]
+					r = int(order[i])
 				}
 				encoded, err := encodeTypedColumnAdapterNativeFloat64Value(column, col.valueAt(r))
 				if err != nil {
@@ -2965,16 +4727,14 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				dst[i] = encoded
 			}
 		case "int8":
-			if string(col.spec.ValueType) == "int8" && srcFlags == nil {
+			if col.spec.ValueType == ColumnStoreValueInt8 && srcFlags == nil {
 				dst := batch.Int8Columns[colName]
-				src := col.i64
+				src := col.i8
 				if order == nil {
-					for i := 0; i < rowCount; i++ {
-						dst[i] = int8(src[i])
-					}
+					copy(dst, src[:rowCount])
 				} else {
 					for i, r := range order {
-						dst[i] = int8(src[r])
+						dst[i] = src[r]
 					}
 				}
 				return nil
@@ -2982,23 +4742,21 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			for i := 0; i < rowCount; i++ {
 				r := i
 				if order != nil {
-					r = order[i]
+					r = int(order[i])
 				}
 				if err := encodeTypedColumnAdapterPrimitiveScalarValue(batch, i, column, col.valueAt(r)); err != nil {
 					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", i, column.Field.Path, err)
 				}
 			}
 		case "int16":
-			if string(col.spec.ValueType) == "int16" && srcFlags == nil {
+			if col.spec.ValueType == ColumnStoreValueInt16 && srcFlags == nil {
 				dst := batch.Int16Columns[colName]
-				src := col.i64
+				src := col.i16
 				if order == nil {
-					for i := 0; i < rowCount; i++ {
-						dst[i] = int16(src[i])
-					}
+					copy(dst, src[:rowCount])
 				} else {
 					for i, r := range order {
-						dst[i] = int16(src[r])
+						dst[i] = src[r]
 					}
 				}
 				return nil
@@ -3006,23 +4764,21 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			for i := 0; i < rowCount; i++ {
 				r := i
 				if order != nil {
-					r = order[i]
+					r = int(order[i])
 				}
 				if err := encodeTypedColumnAdapterPrimitiveScalarValue(batch, i, column, col.valueAt(r)); err != nil {
 					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", i, column.Field.Path, err)
 				}
 			}
 		case "int32":
-			if string(col.spec.ValueType) == "int32" && srcFlags == nil {
+			if col.spec.ValueType == ColumnStoreValueInt32 && srcFlags == nil {
 				dst := batch.Int32Columns[colName]
-				src := col.i64
+				src := col.i32
 				if order == nil {
-					for i := 0; i < rowCount; i++ {
-						dst[i] = int32(src[i])
-					}
+					copy(dst, src[:rowCount])
 				} else {
 					for i, r := range order {
-						dst[i] = int32(src[r])
+						dst[i] = src[r]
 					}
 				}
 				return nil
@@ -3030,23 +4786,21 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			for i := 0; i < rowCount; i++ {
 				r := i
 				if order != nil {
-					r = order[i]
+					r = int(order[i])
 				}
 				if err := encodeTypedColumnAdapterPrimitiveScalarValue(batch, i, column, col.valueAt(r)); err != nil {
 					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", i, column.Field.Path, err)
 				}
 			}
 		case "uint8":
-			if string(col.spec.ValueType) == "uint8" && srcFlags == nil {
+			if col.spec.ValueType == ColumnStoreValueUint8 && srcFlags == nil {
 				dst := batch.Uint8Columns[colName]
-				src := col.u64
+				src := col.u8
 				if order == nil {
-					for i := 0; i < rowCount; i++ {
-						dst[i] = uint8(src[i])
-					}
+					copy(dst, src[:rowCount])
 				} else {
 					for i, r := range order {
-						dst[i] = uint8(src[r])
+						dst[i] = src[r]
 					}
 				}
 				return nil
@@ -3054,23 +4808,21 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			for i := 0; i < rowCount; i++ {
 				r := i
 				if order != nil {
-					r = order[i]
+					r = int(order[i])
 				}
 				if err := encodeTypedColumnAdapterPrimitiveScalarValue(batch, i, column, col.valueAt(r)); err != nil {
 					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", i, column.Field.Path, err)
 				}
 			}
 		case "uint16":
-			if string(col.spec.ValueType) == "uint16" && srcFlags == nil {
+			if col.spec.ValueType == ColumnStoreValueUint16 && srcFlags == nil {
 				dst := batch.Uint16Columns[colName]
-				src := col.u64
+				src := col.u16
 				if order == nil {
-					for i := 0; i < rowCount; i++ {
-						dst[i] = uint16(src[i])
-					}
+					copy(dst, src[:rowCount])
 				} else {
 					for i, r := range order {
-						dst[i] = uint16(src[r])
+						dst[i] = src[r]
 					}
 				}
 				return nil
@@ -3078,23 +4830,21 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			for i := 0; i < rowCount; i++ {
 				r := i
 				if order != nil {
-					r = order[i]
+					r = int(order[i])
 				}
 				if err := encodeTypedColumnAdapterPrimitiveScalarValue(batch, i, column, col.valueAt(r)); err != nil {
 					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", i, column.Field.Path, err)
 				}
 			}
 		case "uint32":
-			if string(col.spec.ValueType) == "uint32" && srcFlags == nil {
+			if col.spec.ValueType == ColumnStoreValueUint32 && srcFlags == nil {
 				dst := batch.Uint32Columns[colName]
-				src := col.u64
+				src := col.u32
 				if order == nil {
-					for i := 0; i < rowCount; i++ {
-						dst[i] = uint32(src[i])
-					}
+					copy(dst, src[:rowCount])
 				} else {
 					for i, r := range order {
-						dst[i] = uint32(src[r])
+						dst[i] = src[r]
 					}
 				}
 				return nil
@@ -3102,14 +4852,14 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			for i := 0; i < rowCount; i++ {
 				r := i
 				if order != nil {
-					r = order[i]
+					r = int(order[i])
 				}
 				if err := encodeTypedColumnAdapterPrimitiveScalarValue(batch, i, column, col.valueAt(r)); err != nil {
 					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", i, column.Field.Path, err)
 				}
 			}
 		case "uint64":
-			if string(col.spec.ValueType) == "uint64" && srcFlags == nil {
+			if col.spec.ValueType == ColumnStoreValueUint64 && srcFlags == nil {
 				dst := batch.Uint64Columns[colName]
 				src := col.u64
 				if order == nil {
@@ -3124,7 +4874,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			for i := 0; i < rowCount; i++ {
 				r := i
 				if order != nil {
-					r = order[i]
+					r = int(order[i])
 				}
 				if err := encodeTypedColumnAdapterPrimitiveScalarValue(batch, i, column, col.valueAt(r)); err != nil {
 					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", i, column.Field.Path, err)
@@ -3132,21 +4882,36 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			}
 		default:
 			dst := batch.Columns[colName]
-			if typedColumnAdapterFusedStringDictionaryColumn(column) && string(col.spec.ValueType) == "string" {
+			if typedColumnAdapterFusedStringDictionaryColumn(column) && col.spec.ValueType == ColumnStoreValueString {
 				srcCodes := col.codes
-				srcDict := col.dict
+				dictCount := col.strDict.count()
 				if !column.Field.Nullable && srcFlags != nil {
 					for i := 0; i < rowCount; i++ {
 						r := i
 						if order != nil {
-							r = order[i]
+							r = int(order[i])
 						}
 						if srcFlags[r] != compactFlagPresent {
 							return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", i, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, col.valueAt(r)))
 						}
 					}
 				}
-				used := make([]bool, len(srcDict))
+				var sc *compactBucketStrDictBuildScratch
+				if batchScratch != nil {
+					sc = &batchScratch.strColScratch[columnIdx]
+				}
+				var used []bool
+				if sc != nil {
+					if cap(sc.used) < dictCount {
+						sc.used = make([]bool, dictCount)
+					} else {
+						sc.used = sc.used[:dictCount]
+						clear(sc.used)
+					}
+					used = sc.used
+				} else {
+					used = make([]bool, dictCount)
+				}
 				if srcFlags == nil {
 					if order == nil {
 						for i := 0; i < rowCount; i++ {
@@ -3170,29 +4935,94 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 						}
 					}
 				}
-				usedCodes := make([]uint32, 0, len(srcDict))
+				var usedCodes []uint32
+				if sc != nil {
+					usedCodes = sc.usedCodes[:0]
+					if cap(usedCodes) < dictCount {
+						usedCodes = make([]uint32, 0, dictCount)
+					}
+				} else {
+					usedCodes = make([]uint32, 0, dictCount)
+				}
 				for code, ok := range used {
 					if ok {
 						usedCodes = append(usedCodes, uint32(code))
 					}
 				}
-				slices.SortFunc(usedCodes, func(a, b uint32) int {
-					if srcDict[a] < srcDict[b] {
-						return -1
+				if sc != nil {
+					sc.usedCodes = usedCodes
+				}
+				arena := col.strDict.arena
+				offsets := col.strDict.offsets
+				var sortEntriesPtr *[]compactDictSortEntry
+				if sc != nil {
+					sortEntriesPtr = &sc.sortEntries
+				}
+				sortCompactDictCodes(usedCodes, arena, offsets, sortEntriesPtr)
+
+				// Pack all used strings into one contiguous immutable string so Go
+				// allocates 1 heap object per column dictionary instead of one per string.
+				var totalBytes int
+				for _, bc := range usedCodes {
+					totalBytes += int(offsets[bc+1] - offsets[bc])
+				}
+				var packedBytes []byte
+				if sc != nil {
+					if cap(sc.packedBytes) < totalBytes {
+						sc.packedBytes = make([]byte, totalBytes)
+					} else {
+						sc.packedBytes = sc.packedBytes[:totalBytes]
 					}
-					if srcDict[a] > srcDict[b] {
-						return 1
+					packedBytes = sc.packedBytes
+				} else {
+					packedBytes = make([]byte, totalBytes)
+				}
+				var packedLens []uint32
+				if sc != nil {
+					if cap(sc.packedLens) < len(usedCodes) {
+						sc.packedLens = make([]uint32, len(usedCodes))
+					} else {
+						sc.packedLens = sc.packedLens[:len(usedCodes)]
 					}
-					return 0
-				})
-				sortedValues := make([]string, len(usedCodes))
-				dict := make(map[string]int64, len(usedCodes))
-				bucketToFinal := make([]int64, len(srcDict))
+					packedLens = sc.packedLens
+				} else {
+					packedLens = make([]uint32, len(usedCodes))
+				}
+				var bucketToFinal []int64
+				if sc != nil {
+					if cap(sc.bucketToFinal) < dictCount {
+						sc.bucketToFinal = make([]int64, dictCount)
+					} else {
+						sc.bucketToFinal = sc.bucketToFinal[:dictCount]
+					}
+					bucketToFinal = sc.bucketToFinal
+				} else {
+					bucketToFinal = make([]int64, dictCount)
+				}
+				packPos := 0
 				for finalCode, bucketCode := range usedCodes {
-					s := srcDict[bucketCode]
-					sortedValues[finalCode] = s
-					dict[s] = int64(finalCode)
+					sb := arena[offsets[bucketCode]:offsets[bucketCode+1]]
+					copy(packedBytes[packPos:], sb)
+					packPos += len(sb)
+					packedLens[finalCode] = uint32(len(sb))
 					bucketToFinal[bucketCode] = int64(finalCode)
+				}
+				arenaStr := string(packedBytes)
+				mode := typedColumnAdapterBuildDictionaryModeForColumn(adapterOpts, colName)
+				needValuesByCode := mode.ValuesByCode || mode.Reverse
+				var sortedValues []string
+				if needValuesByCode {
+					sortedValues = make([]string, len(usedCodes))
+				}
+				dict := make(map[string]int64, len(usedCodes))
+				strPos := 0
+				for finalCode, ln := range packedLens {
+					s := arenaStr[strPos : strPos+int(ln)]
+					strPos += int(ln)
+					dict[s] = int64(finalCode)
+					if needValuesByCode {
+						sortedValues[finalCode] = s
+					}
 				}
 				if column.Field.Nullable {
 					nulls := batch.Nulls[colName]
@@ -3242,7 +5072,6 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 					}
 				}
 				columns[columnIdx].Dictionary = dict
-				mode := typedColumnAdapterBuildDictionaryModeForColumn(adapterOpts, colName)
 				if mode.Reverse {
 					reverse := make(map[int64]string, len(sortedValues))
 					for code, val := range sortedValues {
@@ -3257,7 +5086,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				return nil
 			}
 
-			if string(col.spec.ValueType) == "int64" && string(column.Field.ValueType) == "int64" {
+			if col.spec.ValueType == ColumnStoreValueInt64 && column.Field.ValueType == ColumnStoreValueInt64 {
 				src := col.i64
 				if column.Field.Nullable {
 					nulls := batch.Nulls[colName]
@@ -3307,7 +5136,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 
-			if string(col.spec.ValueType) == "bool" && string(column.Field.ValueType) == "bool" {
+			if col.spec.ValueType == ColumnStoreValueBool && column.Field.ValueType == ColumnStoreValueBool {
 				src := col.bools
 				if column.Field.Nullable {
 					nulls := batch.Nulls[colName]
@@ -3373,7 +5202,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 
-			if string(col.spec.ValueType) == "double" && string(column.Field.ValueType) == "double" {
+			if col.spec.ValueType == ColumnStoreValueDouble && column.Field.ValueType == ColumnStoreValueDouble {
 				src := col.f64
 				if column.Field.Nullable {
 					nulls := batch.Nulls[colName]
@@ -3427,7 +5256,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 
-			if string(col.spec.ValueType) == "float32" && string(column.Field.ValueType) == "float32" {
+			if col.spec.ValueType == ColumnStoreValueFloat32 && column.Field.ValueType == ColumnStoreValueFloat32 {
 				src := col.f32
 				if column.Field.Nullable {
 					nulls := batch.Nulls[colName]
@@ -3488,7 +5317,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				for i := 0; i < rowCount; i++ {
 					r := i
 					if order != nil {
-						r = order[i]
+						r = int(order[i])
 					}
 					encoded, isNull, isDefault, err := encodeTypedColumnAdapterScalarValue(column, col.valueAt(r))
 					if err != nil {
@@ -3502,7 +5331,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				for i := 0; i < rowCount; i++ {
 					r := i
 					if order != nil {
-						r = order[i]
+						r = int(order[i])
 					}
 					encoded, err := encodeTypedColumnAdapterValue(column, col.valueAt(r))
 					if err != nil {
@@ -3572,6 +5401,17 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucket(
 	aggregateMetadataMaxWorkers int,
 	view *compactBucketRowView,
 ) (ColumnPublishPreparedAssets, error) {
+	return c.prepareColumnStoreCompactionAssetsFromCompactBucketWithScratch(state, cfg, allowCompactionZSTD, aggregateMetadataMaxWorkers, view, nil)
+}
+
+func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucketWithScratch(
+	state columnStoreCompactionState,
+	cfg ColumnStoreConfig,
+	allowCompactionZSTD bool,
+	aggregateMetadataMaxWorkers int,
+	view *compactBucketRowView,
+	batchScratch *compactBucketBatchScratch,
+) (ColumnPublishPreparedAssets, error) {
 	n := view.Len()
 	prepared := ColumnPublishPreparedAssets{RowCount: n}
 	if n == 0 {
@@ -3596,10 +5436,11 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucket(
 			}
 			adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
 			var usedFast bool
-			preparedTypedBatch, usedFast, err = prepareTypedColumnPartBatchFromCompactBucketView(
+			preparedTypedBatch, usedFast, err = prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 				adapterOpts,
 				view,
 				aggregateMetadataMaxWorkers,
+				batchScratch,
 			)
 			if err != nil {
 				return ColumnPublishPreparedAssets{}, err
@@ -4002,8 +5843,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	nextTargetGen.Store(state.manifest.Generation)
 	var locatorCheckMu sync.Mutex
 
-	emitPartForBucket := func(workCtx context.Context, bucketIdx int) func(*compactBucketRowView) error {
-		return func(rowView *compactBucketRowView) error {
+	emitPartForBucket := func(workCtx context.Context, bucketIdx int) func(*compactBucketRowView, *compactBucketBatchScratch) error {
+		return func(rowView *compactBucketRowView, batchScratch *compactBucketBatchScratch) error {
 			if err := workCtx.Err(); err != nil {
 				return err
 			}
@@ -4016,7 +5857,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 			prepCfg.ActiveManifest = &prevIdentity
 			allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
-			prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucket(state, prepCfg, allowCompactionZSTD, aggMaxWorkers, rowView)
+			prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucketWithScratch(state, prepCfg, allowCompactionZSTD, aggMaxWorkers, rowView, batchScratch)
 			if err != nil {
 				return err
 			}
@@ -4038,9 +5879,18 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			}
 
 			if !omitPK {
-				locatorDocs := make([]columnWriteDocument, partRows)
+				var totalIDBytes int
 				for i := 0; i < partRows; i++ {
-					locatorDocs[i].ID = bytes.Clone(rowView.bucket.idAt(rowView.rawRow(i)))
+					totalIDBytes += len(rowView.bucket.idAt(rowView.rawRow(i)))
+				}
+				idSlab := make([]byte, totalIDBytes)
+				locatorDocs := make([]columnWriteDocument, partRows)
+				idPos := 0
+				for i := 0; i < partRows; i++ {
+					srcID := rowView.bucket.idAt(rowView.rawRow(i))
+					copy(idSlab[idPos:], srcID)
+					locatorDocs[i].ID = idSlab[idPos : idPos+len(srcID) : idPos+len(srcID)]
+					idPos += len(srcID)
 				}
 				locWin := columnPrimaryRowLocatorWaveWindow{
 					generation:        targetGen,
@@ -4105,6 +5955,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	}
 
 	if bucketWorkers == 1 {
+		workerState := newGlobalSortBucketWorkerState(state.cfg.Columns)
 		for _, b := range nonEmptyBuckets {
 			if err := workCtx.Err(); err != nil {
 				recordErr(err)
@@ -4123,6 +5974,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				targetRows,
 				splitThreshold,
 				perWorkerBudget,
+				w.rows,
+				workerState,
 				emitPartForBucket(workCtx, b),
 			); err != nil {
 				recordErr(err)
@@ -4136,6 +5989,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		for w := 0; w < bucketWorkers; w++ {
 			go func() {
 				defer wg.Done()
+				workerState := newGlobalSortBucketWorkerState(state.cfg.Columns)
 				for {
 					if workCtx.Err() != nil {
 						return
@@ -4158,6 +6012,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 						targetRows,
 						splitThreshold,
 						perWorkerBudget,
+						bw.rows,
+						workerState,
 						emitPartForBucket(workCtx, b),
 					); err != nil {
 						recordErr(err)
@@ -4630,6 +6486,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 	numParts := len(view.AssetRefs)
 	bucketCount := len(writers)
 	typedDictModes := typedColumnValuesByCodeDictionaryModes(typedFields)
+	splitterPlan := newGlobalSortSplitterPlan(splitters, sortDirs)
 
 	workers := resolveGlobalSortScatterWorkers(explicitMemBudget, numParts)
 
@@ -4679,15 +6536,14 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 			}
 
 			var rawScratch []byte
-			var compactPart typedColumnCompactPart
-			defer compactPart.resetRefs()
+			var partBuf globalSortTypedPartBuffer
+			defer partBuf.resetRefs()
+			var partIDs globalSortPartIDs
 			perBucketRefs := make([][]spillRowRef, bucketCount)
 			keyBuf := make([]globalSortKeyAtom, len(sortColIdxInTyped))
 			var chunkRaw []byte
 			var chunkComp []byte
 			var encodeScratch globalSortSpillEncodeScratch
-			var rowIDsBuf [][]byte
-			var idArenaBuf []byte
 
 			for {
 				if workCtx.Err() != nil {
@@ -4703,7 +6559,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 				}
 				ref := assetRef.Ref
 
-				var rowIDs [][]byte
+				partIDs.reset()
 				var rowAssetVals [][]columnDeclaredValue
 				var physBytes int64
 				var rowCount int
@@ -4730,28 +6586,10 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 						}
 						rowCount = meta.RowCount
 						if rowCount > 0 {
-							if cap(rowIDsBuf) < rowCount {
-								rowIDsBuf = make([][]byte, rowCount)
-							} else {
-								rowIDsBuf = rowIDsBuf[:rowCount]
-							}
-							rowIDs = rowIDsBuf
 							if meta.IsDenseIDRange {
-								need := rowCount * 8
-								if cap(idArenaBuf) < need {
-									idArenaBuf = make([]byte, need)
-								} else {
-									idArenaBuf = idArenaBuf[:need]
-								}
-								idArena := idArenaBuf
-								baseID := meta.BaseID
-								for i := 0; i < rowCount; i++ {
-									off := i * 8
-									binary.BigEndian.PutUint64(idArena[off:off+8], baseID+uint64(i))
-									rowIDs[i] = idArena[off : off+8 : off+8]
-								}
+								partIDs.isDenseRange = true
+								partIDs.baseID = meta.BaseID
 							} else if meta.IsFixedIDBlocksZSTD {
-								idWidth := meta.IDWidth
 								idArena, err := decodeColumnPhysicalFixedIDBlocksIntoArena(workCtx, raw, meta.FixedIDBlocks)
 								if err != nil {
 									if workCtx.Err() != nil {
@@ -4760,24 +6598,17 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 									setErr(fmt.Errorf("collections: global sort-merge decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err))
 									return
 								}
-								for i := 0; i < rowCount; i++ {
-									off := i * idWidth
-									rowIDs[i] = idArena[off : off+idWidth : off+idWidth]
-								}
+								partIDs.fixedWidth = meta.IDWidth
+								partIDs.arena = idArena
 							} else {
-								idWidth := meta.IDWidth
-								need := rowCount * idWidth
-								if cap(idArenaBuf) < need {
-									idArenaBuf = make([]byte, need)
+								partIDs.fixedWidth = meta.IDWidth
+								need := rowCount * meta.IDWidth
+								if cap(partIDs.arena) < need {
+									partIDs.arena = make([]byte, need)
 								} else {
-									idArenaBuf = idArenaBuf[:need]
+									partIDs.arena = partIDs.arena[:need]
 								}
-								idArena := idArenaBuf
-								copy(idArena, meta.FixedIDBytes)
-								for i := 0; i < rowCount; i++ {
-									off := i * idWidth
-									rowIDs[i] = idArena[off : off+idWidth : off+idWidth]
-								}
+								copy(partIDs.arena, meta.FixedIDBytes)
 							}
 						}
 						usedFastIDs = true
@@ -4791,7 +6622,6 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 						genTyped = []columnManifestAssetRefForScan{tref}
 					}
 					subView.TypedColumnPartRefs = genTyped
-					var idArena []byte
 					diag, err := c.scanColumnPhysicalRowsInSnapshotView(subView, columnPhysicalScanRequest{
 						ReadIntegrity: readIntegrity,
 						ReadCache:     &readCache,
@@ -4803,9 +6633,9 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 							if len(row.Values) != expectedRowCols {
 								return fmt.Errorf("collections: global sort-merge row values=%d want %d", len(row.Values), expectedRowCols)
 							}
-							start := len(idArena)
-							idArena = append(idArena, row.ID...)
-							rowIDs = append(rowIDs, idArena[start:len(idArena):len(idArena)])
+							if err := partIDs.appendID(row.ID); err != nil {
+								return err
+							}
 							if expectedRowCols > 0 {
 								cloned := make([]columnDeclaredValue, expectedRowCols)
 								for ci := range cloned {
@@ -4813,6 +6643,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 								}
 								rowAssetVals = append(rowAssetVals, cloned)
 							}
+							rowCount++
 							return nil
 						},
 					})
@@ -4821,20 +6652,19 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 						return
 					}
 					physBytes = diag.PhysicalBytesScanned
-					rowCount = len(rowIDs)
 				}
 				totalBytes.Add(physBytes)
 				if rowCount == 0 {
 					continue
 				}
 
-				if err := c.loadInsertOnlyTypedCompactPart(state, ref.Generation, typedFields, typedDictModes, &typedCache, &compactPart); err != nil {
+				if err := c.loadInsertOnlyPointerFreePart(state, ref.Generation, typedFields, typedDictModes, &typedCache, &partBuf); err != nil {
 					setErr(err)
 					return
 				}
-				if rowCount > compactPart.rows {
-					compactPart.resetRefs()
-					setErr(fmt.Errorf("collections: global sort-merge row_count=%d > typed_column_part rows=%d", rowCount, compactPart.rows))
+				if rowCount > partBuf.rows {
+					partBuf.resetRefs()
+					setErr(fmt.Errorf("collections: global sort-merge row_count=%d > typed_column_part rows=%d", rowCount, partBuf.rows))
 					return
 				}
 
@@ -4842,49 +6672,45 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 					perBucketRefs[b] = perBucketRefs[b][:0]
 				}
 				if len(splitters) == 0 {
-					if !compactPart.hasRowByPrimaryID {
+					if !partBuf.hasRowByPrimaryID {
 						refs0 := slices.Grow(perBucketRefs[0], rowCount)
 						for physRow := 0; physRow < rowCount; physRow++ {
-							refs0 = append(refs0, spillRowRef{physRow: physRow, partRow: physRow})
+							refs0 = append(refs0, spillRowRef{physRow: uint32(physRow), partRow: uint32(physRow)})
 						}
 						perBucketRefs[0] = refs0
 					} else {
 						refs0 := slices.Grow(perBucketRefs[0], rowCount)
 						for physRow := 0; physRow < rowCount; physRow++ {
-							partRow, err := compactPart.resolveRow(physRow)
+							partRow, err := partBuf.resolveRow(physRow)
 							if err != nil {
-								compactPart.resetRefs()
+								partBuf.resetRefs()
 								setErr(err)
 								return
 							}
-							refs0 = append(refs0, spillRowRef{physRow: physRow, partRow: partRow})
+							refs0 = append(refs0, spillRowRef{physRow: uint32(physRow), partRow: uint32(partRow)})
 						}
 						perBucketRefs[0] = refs0
 					}
 				} else {
-					identityRows := !compactPart.hasRowByPrimaryID
+					identityRows := !partBuf.hasRowByPrimaryID
 					for physRow := 0; physRow < rowCount; physRow++ {
 						partRow := physRow
 						if !identityRows {
 							var err error
-							partRow, err = compactPart.resolveRow(physRow)
+							partRow, err = partBuf.resolveRow(physRow)
 							if err != nil {
-								compactPart.resetRefs()
+								partBuf.resetRefs()
 								setErr(err)
 								return
 							}
 						}
-						for si, tIdx := range sortColIdxInTyped {
-							atom, aErr := globalSortAtomFromCompactCol(&compactPart, tIdx, partRow)
-							if aErr != nil {
-								compactPart.resetRefs()
-								setErr(aErr)
-								return
-							}
-							keyBuf[si] = atom
+						b, bErr := splitterPlan.findBucketFast(&partBuf, sortColIdxInTyped, partRow, keyBuf)
+						if bErr != nil {
+							partBuf.resetRefs()
+							setErr(bErr)
+							return
 						}
-						b := findGlobalSortBucket(splitters, sortDirs, keyBuf)
-						perBucketRefs[b] = append(perBucketRefs[b], spillRowRef{physRow: physRow, partRow: partRow})
+						perBucketRefs[b] = append(perBucketRefs[b], spillRowRef{physRow: uint32(physRow), partRow: uint32(partRow)})
 					}
 				}
 
@@ -4892,9 +6718,9 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 					if len(refs) == 0 {
 						continue
 					}
-					chunkRaw, err = encodeGlobalSortSpillChunk(chunkRaw, state.cfg.Columns, colRoutes, rowIDs, rowAssetVals, &compactPart, refs, &encodeScratch)
+					chunkRaw, err = encodeGlobalSortSpillChunk(chunkRaw, state.cfg.Columns, colRoutes, &partIDs, rowAssetVals, &partBuf, refs, &encodeScratch)
 					if err != nil {
-						compactPart.resetRefs()
+						partBuf.resetRefs()
 						setErr(err)
 						return
 					}
@@ -4904,12 +6730,12 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 					}
 					comp := s2.Encode(chunkComp[:maxComp], chunkRaw)
 					if err := writers[b].appendCompressed(comp, len(refs)); err != nil {
-						compactPart.resetRefs()
+						partBuf.resetRefs()
 						setErr(err)
 						return
 					}
 				}
-				compactPart.resetRefs()
+				partBuf.resetRefs()
 			}
 		}()
 	}

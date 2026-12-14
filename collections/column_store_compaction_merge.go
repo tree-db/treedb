@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -1342,6 +1343,1422 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 	return rows, allSlabs, totalBytes, nil
 }
 
+type globalSortTypedPartColKind uint8
+
+const (
+	gsPartColNone globalSortTypedPartColKind = iota
+	gsPartColInt64
+	gsPartColInt32
+	gsPartColInt16
+	gsPartColInt8
+	gsPartColUint64
+	gsPartColUint32
+	gsPartColUint16
+	gsPartColUint8
+	gsPartColFloat64
+	gsPartColFloat32
+	gsPartColInt64Float64 // legacy int64-bit-encoded double
+	gsPartColInt64Float32 // legacy int64-bit-encoded float32
+	gsPartColBool
+	gsPartColString
+	gsPartColNullableScalar
+	gsPartColFallback
+)
+
+type globalSortTypedPartCol struct {
+	kind         globalSortTypedPartColKind
+	scalarType   typedColumnCompactScalarType
+	valueType    ColumnStoreValueType
+	colName      string
+	i64          []int64
+	i32          []int32
+	i16          []int16
+	i8           []int8
+	u64          []uint64
+	u32          []uint32
+	u16          []uint16
+	u8           []uint8
+	f64          []float64
+	f32          []float32
+	nulls        []bool
+	defaults     []bool
+	dictByCode   []string
+	revDict      map[int64]string
+	fallbackVals []columnDeclaredValue
+}
+
+// globalSortTypedPartBuffer decodes an entire typed_column_part directly into
+// worker-reusable, pointer-free flat numeric slices without boxing primitive
+// scalar or native float columns into []columnDeclaredValue.
+type globalSortTypedPartBuffer struct {
+	rows              int
+	primaryIDs        []int64
+	rowByPrimaryID    []int
+	hasRowByPrimaryID bool
+	columns           []globalSortTypedPartCol
+
+	// Reusable per-worker decode scratch across parts.
+	reader          typedcolumn.GranuleReader
+	scanDst         map[string][]int64
+	denseNames      []string
+	denseColIndices []int
+	i8Scratch       []int8
+	u8Scratch       []uint8
+	i16Scratch      []int16
+	u16Scratch      []uint16
+	i32Scratch      []int32
+	u32Scratch      []uint32
+	u64Scratch      []uint64
+	f32Scratch      []float32
+	f64Scratch      []float64
+	nullValScratch  []int64
+	nullFlagScratch []bool
+	defFlagScratch  []bool
+}
+
+func (d *globalSortTypedPartBuffer) resetRefs() {
+	d.rows = 0
+	d.primaryIDs = nil
+	d.hasRowByPrimaryID = false
+	for i := range d.columns {
+		c := &d.columns[i]
+		c.kind = gsPartColNone
+		c.dictByCode = nil
+		c.revDict = nil
+		c.fallbackVals = nil
+	}
+}
+
+func (d *globalSortTypedPartBuffer) resolveRow(rowIdx int) (int, error) {
+	if rowIdx < 0 || rowIdx >= d.rows {
+		return 0, fmt.Errorf("collections: typed-column reconstruction row_index=%d outside typed_column_part rows=%d", rowIdx, d.rows)
+	}
+	if d.hasRowByPrimaryID {
+		partRow := d.rowByPrimaryID[rowIdx]
+		if partRow < 0 {
+			return 0, fmt.Errorf("collections: typed-column reconstruction missing locator for row_index=%d", rowIdx)
+		}
+		return partRow, nil
+	}
+	if d.primaryIDs[rowIdx] != int64(rowIdx) {
+		return 0, fmt.Errorf("collections: typed-column reconstruction locator=%d want row_index=%d", d.primaryIDs[rowIdx], rowIdx)
+	}
+	return rowIdx, nil
+}
+
+func (d *globalSortTypedPartBuffer) sortAtomAt(colIdx, partRow int) (globalSortKeyAtom, error) {
+	c := &d.columns[colIdx]
+	switch c.kind {
+	case gsPartColInt64, gsPartColBool:
+		return globalSortKeyAtom{i64: c.i64[partRow]}, nil
+	case gsPartColInt32:
+		return globalSortKeyAtom{i64: int64(c.i32[partRow])}, nil
+	case gsPartColInt16:
+		return globalSortKeyAtom{i64: int64(c.i16[partRow])}, nil
+	case gsPartColInt8:
+		return globalSortKeyAtom{i64: int64(c.i8[partRow])}, nil
+	case gsPartColUint64:
+		return globalSortKeyAtom{isUint64: true, u64: c.u64[partRow]}, nil
+	case gsPartColUint32:
+		return globalSortKeyAtom{isUint64: true, u64: uint64(c.u32[partRow])}, nil
+	case gsPartColUint16:
+		return globalSortKeyAtom{isUint64: true, u64: uint64(c.u16[partRow])}, nil
+	case gsPartColUint8:
+		return globalSortKeyAtom{isUint64: true, u64: uint64(c.u8[partRow])}, nil
+	case gsPartColString:
+		code := c.i64[partRow]
+		if uint64(code) < uint64(len(c.dictByCode)) {
+			return globalSortKeyAtom{isString: true, str: c.dictByCode[code]}, nil
+		}
+		if s, ok := c.revDict[code]; ok {
+			return globalSortKeyAtom{isString: true, str: s}, nil
+		}
+		return globalSortKeyAtom{}, fmt.Errorf("collections: global sort-merge missing string dictionary code %d for column %q", code, c.colName)
+	case gsPartColNullableScalar:
+		var dv columnDeclaredValue
+		if err := d.writeValueAt(colIdx, partRow, &dv); err != nil {
+			return globalSortKeyAtom{}, err
+		}
+		return globalSortAtomFromDeclaredValue(dv)
+	case gsPartColFallback:
+		if partRow >= 0 && partRow < len(c.fallbackVals) {
+			return globalSortAtomFromDeclaredValue(c.fallbackVals[partRow])
+		}
+	}
+	var dv columnDeclaredValue
+	if err := d.writeValueAt(colIdx, partRow, &dv); err != nil {
+		return globalSortKeyAtom{}, err
+	}
+	return globalSortAtomFromDeclaredValue(dv)
+}
+
+func (d *globalSortTypedPartBuffer) writeValueAt(colIdx, partRow int, dst *columnDeclaredValue) error {
+	c := &d.columns[colIdx]
+	switch c.kind {
+	case gsPartColInt64:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int64: c.i64[partRow]}
+		return nil
+	case gsPartColInt32:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int32: c.i32[partRow]}
+		return nil
+	case gsPartColInt16:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int16: c.i16[partRow]}
+		return nil
+	case gsPartColInt8:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int8: c.i8[partRow]}
+		return nil
+	case gsPartColUint64:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Uint64: c.u64[partRow]}
+		return nil
+	case gsPartColUint32:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Uint32: c.u32[partRow]}
+		return nil
+	case gsPartColUint16:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Uint16: c.u16[partRow]}
+		return nil
+	case gsPartColUint8:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Uint8: c.u8[partRow]}
+		return nil
+	case gsPartColFloat64:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Double: c.f64[partRow]}
+		return nil
+	case gsPartColFloat32:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Float32: c.f32[partRow]}
+		return nil
+	case gsPartColInt64Float64:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Double: math.Float64frombits(uint64(c.i64[partRow]))}
+		return nil
+	case gsPartColInt64Float32:
+		raw := c.i64[partRow]
+		if uint64(raw) > uint64(^uint32(0)) {
+			return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", partRow, c.colName, raw)
+		}
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Float32: math.Float32frombits(uint32(raw))}
+		return nil
+	case gsPartColBool:
+		raw := c.i64[partRow]
+		if uint64(raw) > 1 {
+			return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", partRow, c.colName, raw)
+		}
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Bool: raw != 0}
+		return nil
+	case gsPartColString:
+		raw := c.i64[partRow]
+		if len(c.dictByCode) > 0 {
+			if uint64(raw) >= uint64(len(c.dictByCode)) {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+			}
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, String: c.dictByCode[raw]}
+			return nil
+		}
+		text, ok := c.revDict[raw]
+		if !ok {
+			return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+		}
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, String: text}
+		return nil
+	case gsPartColNullableScalar:
+		if c.nulls[partRow] {
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Null: true}
+			return nil
+		}
+		if c.defaults[partRow] {
+			*dst = columnDeclaredValue{Type: c.valueType, Present: false, Null: true}
+			return nil
+		}
+		raw := c.i64[partRow]
+		switch c.scalarType {
+		case typedColumnCompactScalarBool:
+			if uint64(raw) > 1 {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", partRow, c.colName, raw)
+			}
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Bool: raw != 0}
+		case typedColumnCompactScalarInt64:
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int64: raw}
+		case typedColumnCompactScalarFloat32:
+			if uint64(raw) > uint64(^uint32(0)) {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", partRow, c.colName, raw)
+			}
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Float32: math.Float32frombits(uint32(raw))}
+		case typedColumnCompactScalarDouble:
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Double: math.Float64frombits(uint64(raw))}
+		case typedColumnCompactScalarString:
+			if len(c.dictByCode) > 0 {
+				if uint64(raw) >= uint64(len(c.dictByCode)) {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+				}
+				*dst = columnDeclaredValue{Type: c.valueType, Present: true, String: c.dictByCode[raw]}
+			} else {
+				text, ok := c.revDict[raw]
+				if !ok {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+				}
+				*dst = columnDeclaredValue{Type: c.valueType, Present: true, String: text}
+			}
+		default:
+			return fmt.Errorf("collections: typed-column adapter row %d column %q: %w: %s", partRow, c.colName, errTypedColumnAdapterUnsupportedType, c.valueType)
+		}
+		return nil
+	case gsPartColFallback:
+		cloneColumnDeclaredValueInto(dst, c.fallbackVals[partRow])
+		return nil
+	default:
+		*dst = columnDeclaredValue{}
+		return nil
+	}
+}
+
+func (d *globalSortTypedPartBuffer) decodeFromPart(part *typedColumnAdapterPart) error {
+	if part == nil || part.Part == nil {
+		return errors.New("collections: nil typed-column adapter part")
+	}
+	rows := part.Part.Descriptor.RowCount
+	numCols := len(part.Columns)
+	if cap(d.columns) < numCols {
+		prev := d.columns
+		d.columns = make([]globalSortTypedPartCol, numCols)
+		copy(d.columns, prev)
+	} else {
+		d.columns = d.columns[:numCols]
+	}
+
+	if d.scanDst == nil {
+		d.scanDst = make(map[string][]int64, numCols+1)
+	}
+	d.denseNames = append(d.denseNames[:0], typedColumnAdapterPrimaryIDColumn)
+	d.denseColIndices = d.denseColIndices[:0]
+
+	for i, col := range part.Columns {
+		c := &d.columns[i]
+		c.colName = col.Definition.Name
+		c.valueType = col.Field.ValueType
+		c.scalarType = typedColumnCompactScalarTypeFor(string(col.Field.ValueType))
+		c.dictByCode = nil
+		c.revDict = nil
+		c.fallbackVals = nil
+		c.kind = gsPartColNone
+
+		if col.Field.Nullable {
+			partCol, ok := part.Part.Columns[col.Definition.Name]
+			if !ok {
+				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			if partCol.Definition.Encoding != typedcolumn.EncodingNullableInt64 {
+				return fmt.Errorf("collections: typed-column adapter nullable column %q encoding=%s want %s", col.Definition.Name, partCol.Definition.Encoding, typedcolumn.EncodingNullableInt64)
+			}
+			if cap(c.i64) < rows {
+				c.i64 = make([]int64, rows)
+			} else {
+				c.i64 = c.i64[:rows]
+			}
+			if cap(c.nulls) < rows {
+				c.nulls = make([]bool, rows)
+			} else {
+				c.nulls = c.nulls[:rows]
+			}
+			if cap(c.defaults) < rows {
+				c.defaults = make([]bool, rows)
+			} else {
+				c.defaults = c.defaults[:rows]
+			}
+			for blockIdx, block := range partCol.Blocks {
+				decodedValues, decodedNulls, decodedDefaults, err := d.reader.DecodeNullableInt64Into(
+					d.nullValScratch[:0],
+					d.nullFlagScratch[:0],
+					d.defFlagScratch[:0],
+					block.Granule,
+				)
+				if err != nil {
+					return fmt.Errorf("collections: typed-column adapter nullable column %q block %d: %w", col.Definition.Name, blockIdx, err)
+				}
+				d.nullValScratch = decodedValues
+				d.nullFlagScratch = decodedNulls
+				d.defFlagScratch = decodedDefaults
+				blockRows := block.Descriptor.RowCount
+				if len(decodedValues) != blockRows || len(decodedNulls) != blockRows || len(decodedDefaults) != blockRows {
+					return fmt.Errorf("collections: typed-column adapter nullable column %q block %d decoded rows mismatch", col.Definition.Name, blockIdx)
+				}
+				first := block.Descriptor.FirstRow
+				if first < 0 || first+blockRows > rows {
+					return fmt.Errorf("collections: typed-column adapter nullable column %q block %d rows %d..%d outside rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+				}
+				copy(c.i64[first:first+blockRows], decodedValues)
+				copy(c.nulls[first:first+blockRows], decodedNulls)
+				copy(c.defaults[first:first+blockRows], decodedDefaults)
+			}
+			c.dictByCode = col.DictionaryValuesByCode
+			c.revDict = col.ReverseDictionary
+			c.kind = gsPartColNullableScalar
+			continue
+		}
+
+		// Native float32 / float64 columns decoded directly into pointer-free typed slices.
+		if col.Field.ValueType == ColumnStoreValueFloat32 && col.Definition.Type == typedcolumn.ColumnTypeFloat32 {
+			partCol, ok := part.Part.Columns[col.Definition.Name]
+			if !ok {
+				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			if partCol.Definition.Type != typedcolumn.ColumnTypeFloat32 || partCol.Definition.Encoding != typedcolumn.EncodingRawFloat32 {
+				return fmt.Errorf("collections: typed-column adapter native float32 column %q type=%s encoding=%s", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding)
+			}
+			if cap(c.f32) < rows {
+				c.f32 = make([]float32, rows)
+			} else {
+				c.f32 = c.f32[:rows]
+			}
+			for blockIdx, block := range partCol.Blocks {
+				first := block.Descriptor.FirstRow
+				blockRows := block.Descriptor.RowCount
+				if first < 0 || blockRows < 0 || first > rows-blockRows {
+					return fmt.Errorf("collections: typed-column adapter native float32 column %q block %d rows %d..%d outside rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+				}
+				vals, err := d.reader.DecodeFloat32Into(d.f32Scratch[:0], block.Granule)
+				if err != nil {
+					return fmt.Errorf("collections: typed-column adapter native float32 column %q block %d: %w", col.Definition.Name, blockIdx, err)
+				}
+				d.f32Scratch = vals
+				if len(vals) != blockRows {
+					return fmt.Errorf("collections: typed-column adapter native float32 column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+				}
+				copy(c.f32[first:first+blockRows], vals)
+			}
+			c.kind = gsPartColFloat32
+			continue
+		}
+		if col.Field.ValueType == ColumnStoreValueDouble && col.Definition.Type == typedcolumn.ColumnTypeFloat64 {
+			partCol, ok := part.Part.Columns[col.Definition.Name]
+			if !ok {
+				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			if partCol.Definition.Type != typedcolumn.ColumnTypeFloat64 || partCol.Definition.Encoding != typedcolumn.EncodingRawFloat64 {
+				return fmt.Errorf("collections: typed-column adapter native float64 column %q type=%s encoding=%s", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding)
+			}
+			if cap(c.f64) < rows {
+				c.f64 = make([]float64, rows)
+			} else {
+				c.f64 = c.f64[:rows]
+			}
+			for blockIdx, block := range partCol.Blocks {
+				first := block.Descriptor.FirstRow
+				blockRows := block.Descriptor.RowCount
+				if first < 0 || blockRows < 0 || first > rows-blockRows {
+					return fmt.Errorf("collections: typed-column adapter native float64 column %q block %d rows %d..%d outside rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+				}
+				vals, err := d.reader.DecodeFloat64Into(d.f64Scratch[:0], block.Granule)
+				if err != nil {
+					return fmt.Errorf("collections: typed-column adapter native float64 column %q block %d: %w", col.Definition.Name, blockIdx, err)
+				}
+				d.f64Scratch = vals
+				if len(vals) != blockRows {
+					return fmt.Errorf("collections: typed-column adapter native float64 column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+				}
+				copy(c.f64[first:first+blockRows], vals)
+			}
+			c.kind = gsPartColFloat64
+			continue
+		}
+
+		// Native primitive scalar integer columns decoded directly into exact-width pointer-free slices.
+		if typedColumnAdapterPrimitiveScalarColumnType(col.Definition.Type) {
+			partCol, ok := part.Part.Columns[col.Definition.Name]
+			if !ok {
+				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			if partCol.Definition.Type != col.Definition.Type || partCol.Definition.Encoding != col.Definition.Encoding {
+				return fmt.Errorf("collections: typed-column adapter column %q type/encoding=(%s,%s) want (%s,%s)", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding, col.Definition.Type, col.Definition.Encoding)
+			}
+			switch col.Field.ValueType {
+			case ColumnStoreValueInt8:
+				if cap(c.i8) < rows {
+					c.i8 = make([]int8, rows)
+				} else {
+					c.i8 = c.i8[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeInt8Into(d.i8Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.i8Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.i8[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColInt8
+				continue
+			case ColumnStoreValueUint8:
+				if cap(c.u8) < rows {
+					c.u8 = make([]uint8, rows)
+				} else {
+					c.u8 = c.u8[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeUint8Into(d.u8Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.u8Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.u8[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColUint8
+				continue
+			case ColumnStoreValueInt16:
+				if cap(c.i16) < rows {
+					c.i16 = make([]int16, rows)
+				} else {
+					c.i16 = c.i16[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeInt16Into(d.i16Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.i16Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.i16[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColInt16
+				continue
+			case ColumnStoreValueUint16:
+				if cap(c.u16) < rows {
+					c.u16 = make([]uint16, rows)
+				} else {
+					c.u16 = c.u16[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeUint16Into(d.u16Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.u16Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.u16[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColUint16
+				continue
+			case ColumnStoreValueInt32:
+				if cap(c.i32) < rows {
+					c.i32 = make([]int32, rows)
+				} else {
+					c.i32 = c.i32[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeInt32Into(d.i32Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.i32Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.i32[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColInt32
+				continue
+			case ColumnStoreValueUint32:
+				if cap(c.u32) < rows {
+					c.u32 = make([]uint32, rows)
+				} else {
+					c.u32 = c.u32[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeUint32Into(d.u32Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.u32Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.u32[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColUint32
+				continue
+			case ColumnStoreValueUint64:
+				if cap(c.u64) < rows {
+					c.u64 = make([]uint64, rows)
+				} else {
+					c.u64 = c.u64[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeUint64Into(d.u64Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.u64Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.u64[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColUint64
+				continue
+			}
+		}
+
+		if isTypedColumnCompactDenseScalar(col) {
+			d.denseNames = append(d.denseNames, col.Definition.Name)
+			d.denseColIndices = append(d.denseColIndices, i)
+			c.dictByCode = col.DictionaryValuesByCode
+			c.revDict = col.ReverseDictionary
+			switch col.Field.ValueType {
+			case ColumnStoreValueInt64:
+				c.kind = gsPartColInt64
+			case ColumnStoreValueBool:
+				c.kind = gsPartColBool
+			case ColumnStoreValueString:
+				c.kind = gsPartColString
+			case ColumnStoreValueFloat32:
+				c.kind = gsPartColInt64Float32
+			case ColumnStoreValueDouble:
+				c.kind = gsPartColInt64Float64
+			}
+			continue
+		}
+
+		// Fallback for vectors, bytes, lists, float16/bfloat16.
+		vals, err := part.scanColumnValues(col.Definition.Name)
+		if err != nil {
+			return err
+		}
+		if len(vals) != rows {
+			return fmt.Errorf("collections: typed-column adapter column %q rows=%d want %d", col.Definition.Name, len(vals), rows)
+		}
+		c.fallbackVals = vals
+		c.kind = gsPartColFallback
+	}
+
+	// Batch-decode primaryIDs and all dense int64/bool/string columns in one pass
+	// reusing d.scanDst slices across parts.
+	scan, err := part.Part.NewScanner().ScanProjectedInto(d.scanDst, d.denseNames)
+	if err != nil {
+		return err
+	}
+	ids := scan.Columns[typedColumnAdapterPrimaryIDColumn]
+	if len(ids) != rows {
+		return fmt.Errorf("collections: typed-column adapter primary_id rows=%d want %d", len(ids), rows)
+	}
+	d.rows = rows
+	d.primaryIDs = ids
+
+	identity := true
+	for row, id := range ids {
+		if id != int64(row) {
+			identity = false
+			break
+		}
+	}
+	if identity {
+		d.hasRowByPrimaryID = false
+	} else {
+		if cap(d.rowByPrimaryID) < rows {
+			d.rowByPrimaryID = make([]int, rows)
+		} else {
+			d.rowByPrimaryID = d.rowByPrimaryID[:rows]
+		}
+		for i := range d.rowByPrimaryID {
+			d.rowByPrimaryID[i] = -1
+		}
+		for partRow, primaryID := range ids {
+			if primaryID < 0 || primaryID >= int64(rows) {
+				return fmt.Errorf("collections: typed-column reconstruction primary_id=%d outside rows=%d", primaryID, rows)
+			}
+			idx := int(primaryID)
+			if d.rowByPrimaryID[idx] >= 0 {
+				return fmt.Errorf("collections: typed-column reconstruction duplicate primary_id=%d", primaryID)
+			}
+			d.rowByPrimaryID[idx] = partRow
+		}
+		for primaryID, partRow := range d.rowByPrimaryID {
+			if partRow < 0 {
+				return fmt.Errorf("collections: typed-column reconstruction missing primary_id=%d", primaryID)
+			}
+		}
+		d.hasRowByPrimaryID = true
+	}
+
+	for _, colIdx := range d.denseColIndices {
+		c := &d.columns[colIdx]
+		encoded := scan.Columns[c.colName]
+		if len(encoded) != rows {
+			return fmt.Errorf("collections: typed-column adapter column %q rows=%d want %d", c.colName, len(encoded), rows)
+		}
+		c.i64 = encoded
+	}
+	return nil
+}
+
+func (c *Collection) loadInsertOnlyPointerFreePart(
+	state columnStoreCompactionState,
+	generation uint64,
+	fields []TypedStorageField,
+	dictModes map[string]typedColumnAdapterDictionaryMode,
+	typedCache *typedColumnPartReconstructionCache,
+	dst *globalSortTypedPartBuffer,
+) error {
+	ref, found, err := c.typedColumnPartRefForGenerationWithCache(state.snap, state.baseRoot, state.cfg, generation, typedCache)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("collections: typed-column reconstruction missing typed_column_part asset for generation=%d", generation)
+	}
+	raw, err := typedCache.ReadCache.read(ref.Ref, nil)
+	if err != nil {
+		return fmt.Errorf("collections: typed-column reconstruction read generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
+	}
+	part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
+		Fields:          fields,
+		SchemaVersion:   uint32(state.cfg.SchemaHash),
+		DictionaryModes: dictModes,
+	}, raw)
+	if err != nil {
+		return fmt.Errorf("collections: typed-column reconstruction decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
+	}
+	if err := dst.decodeFromPart(part); err != nil {
+		return err
+	}
+	if len(dst.columns) != len(fields) {
+		return fmt.Errorf("collections: typed-column reconstruction decoded fields=%d want %d", len(dst.columns), len(fields))
+	}
+	return nil
+}
+
+func appendPointerFreePartToCompactBucket(
+	bucket *compactSortBucket,
+	partIDs *globalSortPartIDs,
+	rowCount int,
+	colRoutes []insertOnlyColumnRoute,
+	partBuf *globalSortTypedPartBuffer,
+	remapScratch *globalSortSpillDecodeScratch,
+) error {
+	if rowCount == 0 {
+		return nil
+	}
+	baseRows := bucket.rows
+	if partIDs.isDenseRange {
+		need := rowCount * 8
+		if uint64(len(bucket.idArena))+uint64(need) > math.MaxUint32 {
+			return fmt.Errorf("collections: insert-only merge bucket id arena exceeds uint32 capacity")
+		}
+		baseIDOff := len(bucket.idArena)
+		bucket.idArena = slices.Grow(bucket.idArena, need)[:baseIDOff+need]
+		bucket.idOffsets = slices.Grow(bucket.idOffsets, rowCount)
+		baseID := partIDs.baseID
+		out := bucket.idArena[baseIDOff:]
+		for i := 0; i < rowCount; i++ {
+			off := i * 8
+			binary.BigEndian.PutUint64(out[off:off+8], baseID+uint64(i))
+			bucket.idOffsets = append(bucket.idOffsets, uint32(baseIDOff+off+8))
+		}
+	} else if partIDs.fixedWidth > 0 {
+		w := partIDs.fixedWidth
+		need := rowCount * w
+		if uint64(len(bucket.idArena))+uint64(need) > math.MaxUint32 {
+			return fmt.Errorf("collections: insert-only merge bucket id arena exceeds uint32 capacity")
+		}
+		baseIDOff := len(bucket.idArena)
+		bucket.idArena = append(bucket.idArena, partIDs.arena[:need]...)
+		bucket.idOffsets = slices.Grow(bucket.idOffsets, rowCount)
+		for i := 0; i < rowCount; i++ {
+			bucket.idOffsets = append(bucket.idOffsets, uint32(baseIDOff+(i+1)*w))
+		}
+	} else {
+		if uint64(len(bucket.idArena))+uint64(len(partIDs.arena)) > math.MaxUint32 {
+			return fmt.Errorf("collections: insert-only merge bucket id arena exceeds uint32 capacity")
+		}
+		baseIDOff := uint32(len(bucket.idArena))
+		bucket.idArena = append(bucket.idArena, partIDs.arena...)
+		bucket.idOffsets = slices.Grow(bucket.idOffsets, rowCount)
+		for i := 1; i <= rowCount; i++ {
+			bucket.idOffsets = append(bucket.idOffsets, baseIDOff+partIDs.offsets[i])
+		}
+	}
+
+	identity := !partBuf.hasRowByPrimaryID
+	var rowMap []int
+	if !identity {
+		rowMap = partBuf.rowByPrimaryID[:rowCount]
+	}
+
+	for ci := range bucket.cols {
+		dstCol := &bucket.cols[ci]
+		route := colRoutes[ci]
+		srcCol := &partBuf.columns[route.srcIdx]
+		vt := dstCol.spec.ValueType
+
+		if !dstCol.isCompactScalar() {
+			dstCol.fallback = slices.Grow(dstCol.fallback, rowCount)
+			var dv columnDeclaredValue
+			for i := 0; i < rowCount; i++ {
+				pr := i
+				if !identity {
+					pr = rowMap[i]
+				}
+				if err := partBuf.writeValueAt(route.srcIdx, pr, &dv); err != nil {
+					return err
+				}
+				dstCol.fallback = append(dstCol.fallback, dv)
+			}
+			continue
+		}
+
+		if srcCol.kind == gsPartColNullableScalar {
+			dstCol.ensureFlags(baseRows)
+			baseF := len(dstCol.flags)
+			dstCol.flags = slices.Grow(dstCol.flags, rowCount)[:baseF+rowCount]
+			dstF := dstCol.flags[baseF:]
+			srcNulls := srcCol.nulls
+			srcDefaults := srcCol.defaults
+			srcVals := srcCol.i64
+			for i := 0; i < rowCount; i++ {
+				pr := i
+				if !identity {
+					pr = rowMap[i]
+				}
+				if srcNulls[pr] {
+					dstF[i] = compactFlagNull
+				} else if srcDefaults[pr] {
+					dstF[i] = compactFlagMissing
+				} else {
+					dstF[i] = compactFlagPresent
+				}
+			}
+			switch vt {
+			case ColumnStoreValueInt64:
+				base := len(dstCol.i64)
+				dstCol.i64 = slices.Grow(dstCol.i64, rowCount)[:base+rowCount]
+				dst := dstCol.i64[base:]
+				for i := 0; i < rowCount; i++ {
+					if dstF[i] == compactFlagPresent {
+						pr := i
+						if !identity {
+							pr = rowMap[i]
+						}
+						dst[i] = srcVals[pr]
+					} else {
+						dst[i] = 0
+					}
+				}
+			case ColumnStoreValueDouble:
+				base := len(dstCol.f64)
+				dstCol.f64 = slices.Grow(dstCol.f64, rowCount)[:base+rowCount]
+				dst := dstCol.f64[base:]
+				for i := 0; i < rowCount; i++ {
+					if dstF[i] == compactFlagPresent {
+						pr := i
+						if !identity {
+							pr = rowMap[i]
+						}
+						dst[i] = math.Float64frombits(uint64(srcVals[pr]))
+					} else {
+						dst[i] = 0
+					}
+				}
+			case ColumnStoreValueFloat32:
+				base := len(dstCol.f32)
+				dstCol.f32 = slices.Grow(dstCol.f32, rowCount)[:base+rowCount]
+				dst := dstCol.f32[base:]
+				for i := 0; i < rowCount; i++ {
+					if dstF[i] == compactFlagPresent {
+						pr := i
+						if !identity {
+							pr = rowMap[i]
+						}
+						raw := srcVals[pr]
+						if uint64(raw) > uint64(^uint32(0)) {
+							return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", pr, srcCol.colName, raw)
+						}
+						dst[i] = math.Float32frombits(uint32(raw))
+					} else {
+						dst[i] = 0
+					}
+				}
+			case ColumnStoreValueBool:
+				base := len(dstCol.bools)
+				dstCol.bools = slices.Grow(dstCol.bools, rowCount)[:base+rowCount]
+				dst := dstCol.bools[base:]
+				for i := 0; i < rowCount; i++ {
+					if dstF[i] == compactFlagPresent {
+						pr := i
+						if !identity {
+							pr = rowMap[i]
+						}
+						raw := srcVals[pr]
+						if uint64(raw) > 1 {
+							return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", pr, srcCol.colName, raw)
+						}
+						dst[i] = raw != 0
+					} else {
+						dst[i] = false
+					}
+				}
+			case ColumnStoreValueString:
+				base := len(dstCol.codes)
+				dstCol.codes = slices.Grow(dstCol.codes, rowCount)[:base+rowCount]
+				dst := dstCol.codes[base:]
+				if len(srcCol.dictByCode) > 0 {
+					dictLen := len(srcCol.dictByCode)
+					remap := remapScratch.ensureRemap(dictLen)
+					for sc, s := range srcCol.dictByCode {
+						code, _, err := dstCol.strDict.intern([]byte(s))
+						if err != nil {
+							return err
+						}
+						remap[sc] = code
+					}
+					for i := 0; i < rowCount; i++ {
+						if dstF[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						pr := i
+						if !identity {
+							pr = rowMap[i]
+						}
+						raw := srcVals[pr]
+						if uint64(raw) >= uint64(dictLen) {
+							return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", pr, srcCol.colName, raw)
+						}
+						dst[i] = remap[raw]
+					}
+				} else {
+					for i := 0; i < rowCount; i++ {
+						if dstF[i] != compactFlagPresent {
+							dst[i] = 0
+							continue
+						}
+						pr := i
+						if !identity {
+							pr = rowMap[i]
+						}
+						raw := srcVals[pr]
+						text, ok := srcCol.revDict[raw]
+						if !ok {
+							return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", pr, srcCol.colName, raw)
+						}
+						code, _, err := dstCol.strDict.intern([]byte(text))
+						if err != nil {
+							return err
+						}
+						dst[i] = code
+					}
+				}
+			default:
+				return fmt.Errorf("collections: insert-only merge unsupported nullable scalar type %q", vt)
+			}
+			continue
+		}
+
+		if dstCol.flags != nil && srcCol.kind != gsPartColFallback && srcCol.kind != gsPartColNone {
+			baseF := len(dstCol.flags)
+			dstCol.flags = slices.Grow(dstCol.flags, rowCount)[:baseF+rowCount]
+			dstF := dstCol.flags[baseF:]
+			for i := range dstF {
+				dstF[i] = compactFlagPresent
+			}
+		}
+
+		switch srcCol.kind {
+		case gsPartColInt64:
+			if identity {
+				dstCol.i64 = append(dstCol.i64, srcCol.i64[:rowCount]...)
+			} else {
+				base := len(dstCol.i64)
+				dstCol.i64 = slices.Grow(dstCol.i64, rowCount)[:base+rowCount]
+				dst := dstCol.i64[base:]
+				src := srcCol.i64
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColInt32:
+			if identity {
+				dstCol.i32 = append(dstCol.i32, srcCol.i32[:rowCount]...)
+			} else {
+				base := len(dstCol.i32)
+				dstCol.i32 = slices.Grow(dstCol.i32, rowCount)[:base+rowCount]
+				dst := dstCol.i32[base:]
+				src := srcCol.i32
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColInt16:
+			if identity {
+				dstCol.i16 = append(dstCol.i16, srcCol.i16[:rowCount]...)
+			} else {
+				base := len(dstCol.i16)
+				dstCol.i16 = slices.Grow(dstCol.i16, rowCount)[:base+rowCount]
+				dst := dstCol.i16[base:]
+				src := srcCol.i16
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColInt8:
+			if identity {
+				dstCol.i8 = append(dstCol.i8, srcCol.i8[:rowCount]...)
+			} else {
+				base := len(dstCol.i8)
+				dstCol.i8 = slices.Grow(dstCol.i8, rowCount)[:base+rowCount]
+				dst := dstCol.i8[base:]
+				src := srcCol.i8
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColUint64:
+			if identity {
+				dstCol.u64 = append(dstCol.u64, srcCol.u64[:rowCount]...)
+			} else {
+				base := len(dstCol.u64)
+				dstCol.u64 = slices.Grow(dstCol.u64, rowCount)[:base+rowCount]
+				dst := dstCol.u64[base:]
+				src := srcCol.u64
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColUint32:
+			if identity {
+				dstCol.u32 = append(dstCol.u32, srcCol.u32[:rowCount]...)
+			} else {
+				base := len(dstCol.u32)
+				dstCol.u32 = slices.Grow(dstCol.u32, rowCount)[:base+rowCount]
+				dst := dstCol.u32[base:]
+				src := srcCol.u32
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColUint16:
+			if identity {
+				dstCol.u16 = append(dstCol.u16, srcCol.u16[:rowCount]...)
+			} else {
+				base := len(dstCol.u16)
+				dstCol.u16 = slices.Grow(dstCol.u16, rowCount)[:base+rowCount]
+				dst := dstCol.u16[base:]
+				src := srcCol.u16
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColUint8:
+			if identity {
+				dstCol.u8 = append(dstCol.u8, srcCol.u8[:rowCount]...)
+			} else {
+				base := len(dstCol.u8)
+				dstCol.u8 = slices.Grow(dstCol.u8, rowCount)[:base+rowCount]
+				dst := dstCol.u8[base:]
+				src := srcCol.u8
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColFloat64:
+			if identity {
+				dstCol.f64 = append(dstCol.f64, srcCol.f64[:rowCount]...)
+			} else {
+				base := len(dstCol.f64)
+				dstCol.f64 = slices.Grow(dstCol.f64, rowCount)[:base+rowCount]
+				dst := dstCol.f64[base:]
+				src := srcCol.f64
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColFloat32:
+			if identity {
+				dstCol.f32 = append(dstCol.f32, srcCol.f32[:rowCount]...)
+			} else {
+				base := len(dstCol.f32)
+				dstCol.f32 = slices.Grow(dstCol.f32, rowCount)[:base+rowCount]
+				dst := dstCol.f32[base:]
+				src := srcCol.f32
+				for i, pr := range rowMap {
+					dst[i] = src[pr]
+				}
+			}
+		case gsPartColInt64Float64:
+			base := len(dstCol.f64)
+			dstCol.f64 = slices.Grow(dstCol.f64, rowCount)[:base+rowCount]
+			dst := dstCol.f64[base:]
+			src := srcCol.i64
+			if identity {
+				for i := 0; i < rowCount; i++ {
+					dst[i] = math.Float64frombits(uint64(src[i]))
+				}
+			} else {
+				for i, pr := range rowMap {
+					dst[i] = math.Float64frombits(uint64(src[pr]))
+				}
+			}
+		case gsPartColInt64Float32:
+			base := len(dstCol.f32)
+			dstCol.f32 = slices.Grow(dstCol.f32, rowCount)[:base+rowCount]
+			dst := dstCol.f32[base:]
+			src := srcCol.i64
+			for i := 0; i < rowCount; i++ {
+				pr := i
+				if !identity {
+					pr = rowMap[i]
+				}
+				raw := src[pr]
+				if uint64(raw) > uint64(^uint32(0)) {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", pr, srcCol.colName, raw)
+				}
+				dst[i] = math.Float32frombits(uint32(raw))
+			}
+		case gsPartColBool:
+			base := len(dstCol.bools)
+			dstCol.bools = slices.Grow(dstCol.bools, rowCount)[:base+rowCount]
+			dst := dstCol.bools[base:]
+			src := srcCol.i64
+			for i := 0; i < rowCount; i++ {
+				pr := i
+				if !identity {
+					pr = rowMap[i]
+				}
+				raw := src[pr]
+				if uint64(raw) > 1 {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", pr, srcCol.colName, raw)
+				}
+				dst[i] = raw != 0
+			}
+		case gsPartColString:
+			base := len(dstCol.codes)
+			dstCol.codes = slices.Grow(dstCol.codes, rowCount)[:base+rowCount]
+			dst := dstCol.codes[base:]
+			src := srcCol.i64
+			if len(srcCol.dictByCode) > 0 {
+				dictLen := len(srcCol.dictByCode)
+				remap := remapScratch.ensureRemap(dictLen)
+				for sc, s := range srcCol.dictByCode {
+					code, _, err := dstCol.strDict.intern([]byte(s))
+					if err != nil {
+						return err
+					}
+					remap[sc] = code
+				}
+				if identity {
+					for i := 0; i < rowCount; i++ {
+						raw := src[i]
+						if uint64(raw) >= uint64(dictLen) {
+							return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", i, srcCol.colName, raw)
+						}
+						dst[i] = remap[raw]
+					}
+				} else {
+					for i, pr := range rowMap {
+						raw := src[pr]
+						if uint64(raw) >= uint64(dictLen) {
+							return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", pr, srcCol.colName, raw)
+						}
+						dst[i] = remap[raw]
+					}
+				}
+			} else {
+				for i := 0; i < rowCount; i++ {
+					pr := i
+					if !identity {
+						pr = rowMap[i]
+					}
+					raw := src[pr]
+					text, ok := srcCol.revDict[raw]
+					if !ok {
+						return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", pr, srcCol.colName, raw)
+					}
+					code, _, err := dstCol.strDict.intern([]byte(text))
+					if err != nil {
+						return err
+					}
+					dst[i] = code
+				}
+			}
+		default:
+			var dv columnDeclaredValue
+			for i := 0; i < rowCount; i++ {
+				pr := i
+				if !identity {
+					pr = rowMap[i]
+				}
+				if err := partBuf.writeValueAt(route.srcIdx, pr, &dv); err != nil {
+					return err
+				}
+				if !dv.Present || dv.Null {
+					dstCol.ensureFlags(baseRows + i)
+					if !dv.Present {
+						dstCol.flags = append(dstCol.flags, compactFlagMissing)
+					} else {
+						dstCol.flags = append(dstCol.flags, compactFlagNull)
+					}
+					switch vt {
+					case ColumnStoreValueInt64:
+						dstCol.i64 = append(dstCol.i64, 0)
+					case ColumnStoreValueInt32:
+						dstCol.i32 = append(dstCol.i32, 0)
+					case ColumnStoreValueInt16:
+						dstCol.i16 = append(dstCol.i16, 0)
+					case ColumnStoreValueInt8:
+						dstCol.i8 = append(dstCol.i8, 0)
+					case ColumnStoreValueUint64:
+						dstCol.u64 = append(dstCol.u64, 0)
+					case ColumnStoreValueUint32:
+						dstCol.u32 = append(dstCol.u32, 0)
+					case ColumnStoreValueUint16:
+						dstCol.u16 = append(dstCol.u16, 0)
+					case ColumnStoreValueUint8:
+						dstCol.u8 = append(dstCol.u8, 0)
+					case ColumnStoreValueDouble:
+						dstCol.f64 = append(dstCol.f64, 0)
+					case ColumnStoreValueFloat32:
+						dstCol.f32 = append(dstCol.f32, 0)
+					case ColumnStoreValueBool:
+						dstCol.bools = append(dstCol.bools, false)
+					case ColumnStoreValueString:
+						dstCol.codes = append(dstCol.codes, 0)
+					}
+					continue
+				}
+				if dstCol.flags != nil {
+					dstCol.flags = append(dstCol.flags, compactFlagPresent)
+				}
+				switch vt {
+				case ColumnStoreValueInt64:
+					dstCol.i64 = append(dstCol.i64, dv.Int64)
+				case ColumnStoreValueInt32:
+					dstCol.i32 = append(dstCol.i32, dv.Int32)
+				case ColumnStoreValueInt16:
+					dstCol.i16 = append(dstCol.i16, dv.Int16)
+				case ColumnStoreValueInt8:
+					dstCol.i8 = append(dstCol.i8, dv.Int8)
+				case ColumnStoreValueUint64:
+					dstCol.u64 = append(dstCol.u64, dv.Uint64)
+				case ColumnStoreValueUint32:
+					dstCol.u32 = append(dstCol.u32, dv.Uint32)
+				case ColumnStoreValueUint16:
+					dstCol.u16 = append(dstCol.u16, dv.Uint16)
+				case ColumnStoreValueUint8:
+					dstCol.u8 = append(dstCol.u8, dv.Uint8)
+				case ColumnStoreValueDouble:
+					dstCol.f64 = append(dstCol.f64, dv.Double)
+				case ColumnStoreValueFloat32:
+					dstCol.f32 = append(dstCol.f32, dv.Float32)
+				case ColumnStoreValueBool:
+					dstCol.bools = append(dstCol.bools, dv.Bool)
+				case ColumnStoreValueString:
+					code, _, err := dstCol.strDict.intern([]byte(dv.String))
+					if err != nil {
+						return err
+					}
+					dstCol.codes = append(dstCol.codes, code)
+				}
+			}
+		}
+	}
+	bucket.rows += rowCount
+	return nil
+}
+
+type insertOnlyMergeWindowWorkerScratch struct {
+	bucket       *compactSortBucket
+	partBuf      globalSortTypedPartBuffer
+	partIDs      globalSortPartIDs
+	remapScratch globalSortSpillDecodeScratch
+	batchScratch compactBucketBatchScratch
+	rawScratch   []byte
+}
+
+func (c *Collection) materializeInsertOnlyWindowIntoCompactBucket(
+	ctx context.Context,
+	state columnStoreCompactionState,
+	scanCtx *insertOnlyMergeWaveScanContext,
+	winGens []uint64,
+	readIntegrity ColumnAssetReadIntegrity,
+	ws *insertOnlyMergeWindowWorkerScratch,
+) (int64, error) {
+	view := scanCtx.filteredViewForGenerations(winGens)
+	if len(view.AssetRefs) == 0 {
+		return 0, nil
+	}
+
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+	if err != nil {
+		return 0, err
+	}
+	readCache.operationLocal = c.nativeOperationLocalReads
+	defer func() { _ = readCache.close() }()
+
+	typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+	if err != nil {
+		return 0, err
+	}
+	typedReadCache.operationLocal = c.nativeOperationLocalReads
+	defer func() { _ = typedReadCache.close() }()
+
+	typedCache := typedColumnPartReconstructionCache{
+		ReadCache:  &typedReadCache,
+		Refs:       scanCtx.typedRefs,
+		RefsLoaded: scanCtx.typedRefsLoaded,
+	}
+
+	var totalBytes int64
+	for assetIdx := range view.AssetRefs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return totalBytes, err
+			}
+		}
+		assetRef := view.AssetRefs[assetIdx]
+		ref := assetRef.Ref
+		ws.partIDs.reset()
+		var physBytes int64
+		var rowCount int
+		usedFastIDs := false
+
+		if view.Config.Enabled && view.Config.ActiveManifest != nil {
+			raw, err := readCache.read(ref, ws.rawScratch)
+			if err != nil {
+				return totalBytes, fmt.Errorf("collections: column physical scan read generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+			}
+			ws.rawScratch = raw
+			physBytes = int64(len(raw))
+			meta, ok, err := parseColumnPhysicalAssetEncodedIDMeta(raw, ref, &view, assetRef.Reason)
+			if err != nil {
+				return totalBytes + physBytes, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+			}
+			if ok {
+				if meta.RowCount > 0 && meta.Operation == ColumnPublishOperationDelete {
+					return totalBytes + physBytes, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, errors.New("collections: unexpected delete row during insert-only part merge"))
+				}
+				rowCount = meta.RowCount
+				if rowCount > 0 {
+					if meta.IsDenseIDRange {
+						ws.partIDs.isDenseRange = true
+						ws.partIDs.baseID = meta.BaseID
+					} else if meta.IsFixedIDBlocksZSTD {
+						idArena, err := decodeColumnPhysicalFixedIDBlocksIntoArena(ctx, raw, meta.FixedIDBlocks)
+						if err != nil {
+							if ctx != nil && ctx.Err() != nil {
+								return totalBytes + physBytes, ctx.Err()
+							}
+							return totalBytes + physBytes, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+						}
+						ws.partIDs.fixedWidth = meta.IDWidth
+						ws.partIDs.arena = idArena
+					} else {
+						ws.partIDs.fixedWidth = meta.IDWidth
+						need := rowCount * meta.IDWidth
+						if cap(ws.partIDs.arena) < need {
+							ws.partIDs.arena = make([]byte, need)
+						} else {
+							ws.partIDs.arena = ws.partIDs.arena[:need]
+						}
+						copy(ws.partIDs.arena, meta.FixedIDBytes)
+					}
+				}
+				usedFastIDs = true
+			}
+		}
+		if !usedFastIDs {
+			subView := view
+			subView.AssetRefs = view.AssetRefs[assetIdx : assetIdx+1]
+			if len(view.TypedColumnPartRefs) > 0 {
+				var genTyped []columnManifestAssetRefForScan
+				for _, tref := range view.TypedColumnPartRefs {
+					if tref.Ref.Generation == ref.Generation {
+						genTyped = append(genTyped, tref)
+					}
+				}
+				subView.TypedColumnPartRefs = genTyped
+			}
+			var shouldCancel func() bool
+			if ctx != nil {
+				shouldCancel = func() bool { return ctx.Err() != nil }
+			}
+			diag, err := c.scanColumnPhysicalRowsInSnapshotView(subView, columnPhysicalScanRequest{
+				ReadIntegrity: readIntegrity,
+				ReadCache:     &readCache,
+				ShouldCancel:  shouldCancel,
+				Visitor: func(row columnPhysicalScanRowView) error {
+					if row.Operation == ColumnPublishOperationDelete {
+						return errors.New("collections: unexpected delete row during insert-only part merge")
+					}
+					if len(row.Values) != 0 {
+						return fmt.Errorf("collections: column reconstruction unused typed_row_asset values=%d", len(row.Values))
+					}
+					if err := ws.partIDs.appendID(row.ID); err != nil {
+						return err
+					}
+					rowCount++
+					return nil
+				},
+			})
+			physBytes = diag.PhysicalBytesScanned
+			if err != nil {
+				return totalBytes + physBytes, err
+			}
+		}
+		totalBytes += physBytes
+		if rowCount == 0 {
+			continue
+		}
+		if err := c.loadInsertOnlyPointerFreePart(state, ref.Generation, scanCtx.typedFields, scanCtx.typedDictModes, &typedCache, &ws.partBuf); err != nil {
+			ws.partBuf.resetRefs()
+			return totalBytes, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+		}
+		if rowCount > ws.partBuf.rows {
+			rows := ws.partBuf.rows
+			ws.partBuf.resetRefs()
+			return totalBytes, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: collections: typed-column reconstruction row_index=%d outside typed_column_part rows=%d", ref.Generation, ref.PartID, rows, rows)
+		}
+		if err := appendPointerFreePartToCompactBucket(ws.bucket, &ws.partIDs, rowCount, scanCtx.colRoutes, &ws.partBuf, &ws.remapScratch); err != nil {
+			ws.partBuf.resetRefs()
+			return totalBytes, err
+		}
+		ws.partBuf.resetRefs()
+	}
+	ws.bucket.sealDictionaries()
+	return totalBytes, nil
+}
+
 func (c *Collection) prepareColumnStoreCompactionAssetsWithConfig(state columnStoreCompactionState, cfg ColumnStoreConfig, allowCompactionZSTD bool, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
 	return c.prepareColumnStoreCompactionAssetsWithConfigAndWorkers(state, cfg, allowCompactionZSTD, 0, rows)
 }
@@ -1676,7 +3093,10 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			var locatorCheckMu sync.Mutex
 			var checkedRanges []checkedLocatorRangeBounds
 
-			buildSlot := func(slot int, resDisk, resLoc int64) {
+			useCompactBucketMerge := len(state.cfg.AggregateMetadata) == 0 && scanCtx.expectedRowCols == 0 && scanCtx.hasTypedOwners
+			perWindowRetainBudget := memBudget / int64(windowWorkers)
+
+			buildSlot := func(slot int, resDisk, resLoc int64, ws *insertOnlyMergeWindowWorkerScratch) {
 				var actualDisk int64
 				var actualLoc int64
 				defer func() {
@@ -1686,35 +3106,83 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 					return
 				}
 				cand := waveCandidates[slot]
-				windowRows, windowSlabs, physBytes, err := c.materializeInsertOnlyWindowRowsWithSlabsForPreparedView(waveCtx, state, scanCtx, cand.gens, opts.ReadIntegrity, assetWorkers)
-				if err != nil {
-					recordErr(err)
-					return
-				}
-				if len(windowRows) == 0 {
-					releaseColumnDeclaredValueSlabs(windowSlabs)
-					slotResults[slot] = waveSlotResult{
-						physBytes: physBytes,
-						skipped:   true,
-						completed: true,
-					}
-					return
-				}
-				if err := waveCtx.Err(); err != nil {
-					releaseColumnDeclaredValueSlabs(windowSlabs)
-					return
-				}
 				targetGen := state.manifest.Generation + 1 + uint64(slot)
 				prepCfg := state.cfg.copy()
 				prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 				prepCfg.ActiveManifest = &prevIdentity
 				allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
-				prepared, err := c.prepareColumnStoreCompactionAssetsWithConfigAndWorkers(state, prepCfg, allowCompactionZSTD, aggMaxWorkers, windowRows)
-				releaseColumnDeclaredValueSlabs(windowSlabs)
-				if err != nil {
-					recordErr(err)
-					return
+
+				var prepared ColumnPublishPreparedAssets
+				var physBytes int64
+				var rowCount int
+				var windowRows []columnDeclaredRow
+				var bucketUsed bool
+
+				if useCompactBucketMerge && ws != nil {
+					if ws.bucket == nil {
+						ws.bucket = newCompactSortBucket(state.cfg.Columns, cand.estRows)
+					} else {
+						ws.bucket.reset(perWindowRetainBudget)
+					}
+					var err error
+					physBytes, err = c.materializeInsertOnlyWindowIntoCompactBucket(waveCtx, state, scanCtx, cand.gens, opts.ReadIntegrity, ws)
+					if err != nil {
+						ws.bucket.reset(perWindowRetainBudget)
+						recordErr(err)
+						return
+					}
+					rowCount = ws.bucket.rows
+					if rowCount == 0 {
+						ws.bucket.reset(perWindowRetainBudget)
+						slotResults[slot] = waveSlotResult{
+							physBytes: physBytes,
+							skipped:   true,
+							completed: true,
+						}
+						return
+					}
+					if err := waveCtx.Err(); err != nil {
+						ws.bucket.reset(perWindowRetainBudget)
+						return
+					}
+					rowView := &compactBucketRowView{bucket: ws.bucket}
+					prepared, err = c.prepareColumnStoreCompactionAssetsFromCompactBucketWithScratch(state, prepCfg, allowCompactionZSTD, aggMaxWorkers, rowView, &ws.batchScratch)
+					if err != nil {
+						ws.bucket.reset(perWindowRetainBudget)
+						recordErr(err)
+						return
+					}
+					bucketUsed = true
+				} else {
+					var windowSlabs [][]columnDeclaredValue
+					var err error
+					windowRows, windowSlabs, physBytes, err = c.materializeInsertOnlyWindowRowsWithSlabsForPreparedView(waveCtx, state, scanCtx, cand.gens, opts.ReadIntegrity, assetWorkers)
+					if err != nil {
+						recordErr(err)
+						return
+					}
+					rowCount = len(windowRows)
+					if rowCount == 0 {
+						releaseColumnDeclaredValueSlabs(windowSlabs)
+						slotResults[slot] = waveSlotResult{
+							physBytes: physBytes,
+							skipped:   true,
+							completed: true,
+						}
+						return
+					}
+					if err := waveCtx.Err(); err != nil {
+						releaseColumnDeclaredValueSlabs(windowSlabs)
+						return
+					}
+					prepared, err = c.prepareColumnStoreCompactionAssetsWithConfigAndWorkers(state, prepCfg, allowCompactionZSTD, aggMaxWorkers, windowRows)
+					releaseColumnDeclaredValueSlabs(windowSlabs)
+					if err != nil {
+						recordErr(err)
+						return
+					}
 				}
+
 				for _, asset := range prepared.Assets {
 					if asset.Bytes > 0 {
 						actualDisk = saturatingAddNonNegativeInt64(actualDisk, asset.Bytes)
@@ -1725,7 +3193,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 					prepared:            prepared,
 					ownedCleanupTargets: ownedCleanupTargets,
 					physBytes:           physBytes,
-					rows:                len(windowRows),
+					rows:                rowCount,
 					targetGen:           targetGen,
 				}
 				// Attach prepared assets before validation so unified post-wave
@@ -1734,6 +3202,9 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				slotResults[slot] = res
 				if prepared.stableResourcesRequired || prepared.stableResources != nil {
 					if err := validateStableColumnResourcesMatchPrepared(prepared.Assets, prepared.stableResources); err != nil {
+						if bucketUsed {
+							ws.bucket.reset(perWindowRetainBudget)
+						}
 						recordErr(err)
 						return
 					}
@@ -1743,14 +3214,33 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 						generation:        targetGen,
 						appliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
 					}
+					var bucketLocatorDocs []columnWriteDocument
+					if bucketUsed {
+						idSlab := make([]byte, len(ws.bucket.idArena))
+						copy(idSlab, ws.bucket.idArena)
+						bucketLocatorDocs = make([]columnWriteDocument, rowCount)
+						for i := 0; i < rowCount; i++ {
+							start := ws.bucket.idOffsets[i]
+							end := ws.bucket.idOffsets[i+1]
+							bucketLocatorDocs[i].ID = idSlab[start:end:end]
+						}
+					}
 					if allowRange {
 						winPlan := ColumnPublishPlan{
 							Operation:             ColumnPublishOperationInsert,
 							AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
 							UpdatedActiveManifest: ColumnManifestIdentity{Generation: targetGen},
-							Rows:                  len(windowRows),
+							Rows:                  rowCount,
 						}
-						if r, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRangeFromDeclaredRows(winPlan, windowRows); ok {
+						var r columnPrimaryRowLocatorRange
+						var firstKey, lastKey []byte
+						var ok bool
+						if bucketUsed {
+							r, firstKey, lastKey, ok = detectColumnPrimaryRowLocatorRange(winPlan, bucketLocatorDocs)
+						} else {
+							r, firstKey, lastKey, ok = detectColumnPrimaryRowLocatorRangeFromDeclaredRows(winPlan, windowRows)
+						}
+						if ok {
 							locatorCheckMu.Lock()
 							canEmit, checkErr := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, firstKey, lastKey, waveCandidateGenSet)
 							overlapped := false
@@ -1770,6 +3260,9 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 							}
 							locatorCheckMu.Unlock()
 							if checkErr != nil {
+								if bucketUsed {
+									ws.bucket.reset(perWindowRetainBudget)
+								}
 								recordErr(checkErr)
 								return
 							}
@@ -1778,24 +3271,33 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 								res.rangeValue = r
 								res.firstKey = bytes.Clone(firstKey)
 								res.lastKey = bytes.Clone(lastKey)
+								bucketLocatorDocs = nil
 								if overlapped {
 									// Conservatively charge fallback point-locator bytes before
 									// dispatching further slots; final overlap winner is still
 									// resolved deterministically in ascending slot order below.
-									actualLoc = saturatingMulNonNegativeInt64(int64(len(windowRows)), columnPrimaryRowLocatorDocSize)
+									actualLoc = saturatingMulNonNegativeInt64(int64(rowCount), columnPrimaryRowLocatorDocSize)
 								}
 							}
 						}
 					}
 					if !res.rangeCandidate {
-						locatorDocs := make([]columnWriteDocument, len(windowRows))
-						for i := range windowRows {
-							locatorDocs[i].ID = windowRows[i].ID
+						var locatorDocs []columnWriteDocument
+						if bucketUsed {
+							locatorDocs = bucketLocatorDocs
+						} else {
+							locatorDocs = make([]columnWriteDocument, len(windowRows))
+							for i := range windowRows {
+								locatorDocs[i].ID = windowRows[i].ID
+							}
 						}
 						locWin.documents = locatorDocs
 						actualLoc = saturatingMulNonNegativeInt64(int64(len(locatorDocs)), columnPrimaryRowLocatorDocSize)
 					}
 					res.locator = locWin
+				}
+				if bucketUsed {
+					ws.bucket.reset(perWindowRetainBudget)
 				}
 				res.completed = true
 				slotResults[slot] = res
@@ -1803,12 +3305,16 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			}
 
 			if windowWorkers == 1 {
+				var ws *insertOnlyMergeWindowWorkerScratch
+				if useCompactBucketMerge {
+					ws = &insertOnlyMergeWindowWorkerScratch{}
+				}
 				for {
 					slot, resDisk, resLoc, ok := nextCandidateSlot()
 					if !ok {
 						break
 					}
-					buildSlot(slot, resDisk, resLoc)
+					buildSlot(slot, resDisk, resLoc, ws)
 				}
 			} else {
 				var wg sync.WaitGroup
@@ -1816,12 +3322,16 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				for w := 0; w < windowWorkers; w++ {
 					go func() {
 						defer wg.Done()
+						var ws *insertOnlyMergeWindowWorkerScratch
+						if useCompactBucketMerge {
+							ws = &insertOnlyMergeWindowWorkerScratch{}
+						}
 						for {
 							slot, resDisk, resLoc, ok := nextCandidateSlot()
 							if !ok {
 								return
 							}
-							buildSlot(slot, resDisk, resLoc)
+							buildSlot(slot, resDisk, resLoc, ws)
 						}
 					}()
 				}

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1080,4 +1081,34 @@ func TestCollectionBatchBSONColumnarW7_37FieldsAndSpecializedOpsParity(t *testin
 			t.Fatalf("cols[1] spilled outside colArena after learnedPerDoc rebase (cap=%d arena=%d)", cap(dedicated.cols[1]), len(dedicated.colArena))
 		}
 	})
+}
+
+func TestEncodeBSONColumnarMinLZ_ZeroAllocAcrossGC(t *testing.T) {
+	if commitlogRaceEnabled {
+		t.Skip("AllocsPerRun is noisy under -race")
+	}
+	src := bytes.Repeat([]byte(`{"city":"austin","active":true,"score":99.5,"rank":12345}`), 2048)
+	dst := make([]byte, minlz.MaxEncodedLen(len(src)))
+
+	// Warm the bounded strong pool, then force GC to prove encoder scratch survives GC.
+	out, err := encodeBSONColumnarMinLZ(dst, src)
+	if err != nil || len(out) == 0 {
+		t.Fatalf("warmup encodeBSONColumnarMinLZ: len=%d err=%v", len(out), err)
+	}
+	decoded, err := minlz.Decode(nil, out)
+	if err != nil || !bytes.Equal(decoded, src) {
+		t.Fatalf("decode mismatch: err=%v len=%d want %d", err, len(decoded), len(src))
+	}
+	runtime.GC()
+	runtime.GC()
+
+	allocs := testing.AllocsPerRun(50, func() {
+		got, encErr := encodeBSONColumnarMinLZ(dst, src)
+		if encErr != nil || len(got) == 0 {
+			t.Fatalf("encodeBSONColumnarMinLZ: len=%d err=%v", len(got), encErr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("encodeBSONColumnarMinLZ allocs/run after GC = %.1f, want 0", allocs)
+	}
 }

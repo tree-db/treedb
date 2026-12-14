@@ -11,20 +11,22 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/zipper"
 )
 
 const (
 	// LeafPageReadCacheEntriesEnvKey names the environment variable that
 	// overrides the process default when Options.LeafPageReadCacheEntries is 0.
-	LeafPageReadCacheEntriesEnvKey    = "TREEDB_LEAF_PAGE_CACHE_ENTRIES"
-	defaultLeafPageReadCacheEntries   = 32768
-	maxLeafPageReadCacheEntries       = 1 << 18
-	leafPageReadCacheWays             = 4
-	leafPageReadCacheBackingSlabPages = 64
+	LeafPageReadCacheEntriesEnvKey     = "TREEDB_LEAF_PAGE_CACHE_ENTRIES"
+	defaultLeafPageReadCacheEntries    = 32768
+	maxLeafPageReadCacheEntries        = 1 << 18
+	leafPageReadCacheWays              = 4
+	leafPageReadCacheMinShardSlabPages = 8
+	leafPageReadCacheMaxShardSlabPages = 32
+	leafPageReadCacheSlabShards        = 16
 	// Bound miss-admission observer retries so high contention yields a skipped
 	// admission instead of unbounded reader spinning. 64 odd-epoch yields cover
 	// transient reset windows; 256 stable-epoch retries bound CAS churn; and a
@@ -212,6 +214,42 @@ type leafPageReadCacheHitStripe struct {
 	_                          [104]byte // pad to 128-byte cache line (x86 64B + arm64 128B)
 }
 
+type leafPageReadCacheSlabShardState struct {
+	mu             sync.Mutex
+	slabPos        int32
+	nextSlabPages  int32
+	slab           []byte
+	reserve        [][]byte
+	freePages      [][]byte
+	remainingPages int64
+	inflightPages  int64
+	gen            uint64
+	waitCh         chan struct{}
+}
+
+type leafPageReadCacheSlabShard struct {
+	leafPageReadCacheSlabShardState
+	_ [128 - unsafe.Sizeof(leafPageReadCacheSlabShardState{})%128]byte
+}
+
+type leafPageReadCacheCOWCertShardState struct {
+	mu             sync.Mutex
+	slabPos        int32
+	nextSlabLen    int32
+	slab           []leafPageCOWShapeCert
+	reserve        [][]leafPageCOWShapeCert
+	freeCerts      []*leafPageCOWShapeCert
+	remainingCerts int64
+	inflightCerts  int64
+	gen            uint64
+	waitCh         chan struct{}
+}
+
+type leafPageReadCacheCOWCertShard struct {
+	leafPageReadCacheCOWCertShardState
+	_ [128 - unsafe.Sizeof(leafPageReadCacheCOWCertShardState{})%128]byte
+}
+
 type leafPageReadCacheTable struct {
 	slots   []leafPageReadCacheSlot
 	buckets []leafPageReadCacheBucket
@@ -243,13 +281,16 @@ type leafPageReadCache struct {
 	// distinct from the bytes occupied by valid entries.
 	backingBytes atomic.Uint64
 
-	slabMu  sync.Mutex
-	slab    []byte
-	slabPos int
+	clearMu sync.Mutex
 
-	cowCertSlabMu  sync.Mutex
-	cowCertSlab    []leafPageCOWShapeCert
-	cowCertSlabPos int
+	// Exact atomic page ceiling across all sharded backing-slab allocators so
+	// concurrent refills can never overshoot c.capacity * page.PageSize bytes.
+	remainingSlabPages atomic.Int64
+	slabAllocatedBytes atomic.Int64
+	slabShards         [leafPageReadCacheSlabShards]leafPageReadCacheSlabShard
+
+	remainingCOWCerts atomic.Int64
+	cowCertShards     [leafPageReadCacheSlabShards]leafPageReadCacheCOWCertShard
 
 	conflictEvictions atomic.Uint64
 	capacityEvictions atomic.Uint64
@@ -322,7 +363,31 @@ func newLeafPageReadCacheWithWriteAdmission(entries int, writeAdmission LeafPage
 		ways:                 ways,
 		writeAdmissionPolicy: writeAdmission,
 	}
+	c.remainingSlabPages.Store(int64(entries))
+	c.remainingCOWCerts.Store(int64(entries))
+	for s := 0; s < leafPageReadCacheSlabShards; s++ {
+		shardCap := int64(c.slabShardCapacity(s))
+		c.slabShards[s].remainingPages = shardCap
+		c.cowCertShards[s].remainingCerts = shardCap
+	}
 	return c
+}
+
+func (c *leafPageReadCache) slabShardCapacity(shardIdx int) int {
+	if c == nil || c.capacity <= 0 || c.ways <= 0 || shardIdx < 0 || shardIdx >= leafPageReadCacheSlabShards {
+		return 0
+	}
+	fullBuckets := c.capacity / c.ways
+	rem := c.capacity % c.ways
+	count := fullBuckets / leafPageReadCacheSlabShards
+	if shardIdx < fullBuckets%leafPageReadCacheSlabShards {
+		count++
+	}
+	slots := count * c.ways
+	if rem > 0 && fullBuckets&(leafPageReadCacheSlabShards-1) == shardIdx {
+		slots += rem
+	}
+	return slots
 }
 
 func (c *leafPageReadCache) ensureTable() *leafPageReadCacheTable {
@@ -365,10 +430,14 @@ func (c *leafPageReadCache) storeWithRecordChecksumState(ptr page.LeafLogPtr, le
 	bucketIndex := c.bucketIndex(key)
 	bucket := &tbl.buckets[bucketIndex]
 	bucket.mu.Lock()
-	result, _ := c.storeInBucketLocked(tbl, bucketIndex, key, leafPage, recordChecksumVerified, false)
-	c.resetReadMissCandidatesForStoreLocked(tbl, bucketIndex, key, result)
+	result, ok := c.storeInBucketLocked(tbl, bucketIndex, key, leafPage, recordChecksumVerified, false)
+	if ok {
+		c.resetReadMissCandidatesForStoreLocked(tbl, bucketIndex, key, result)
+	}
 	bucket.mu.Unlock()
-	c.recordStore(result, key, recordChecksumVerified)
+	if ok {
+		c.recordStore(result, key, recordChecksumVerified)
+	}
 }
 
 func (c *leafPageReadCache) storeWriteWithRecordChecksumState(ptr page.LeafLogPtr, leafPage []byte, recordChecksumVerified bool) {
@@ -499,6 +568,43 @@ func (c *leafPageReadCache) admitVerifiedWithShape(ptr page.LeafLogPtr, verified
 		}
 		if slot.valid && slot.key == key {
 			if !c.disabled.Load() && bytes.Equal(slot.data, verifiedPage) {
+				if cert.valid && slot.cowCert == nil {
+					if fast := c.tryAllocCOWShapeCertFastForBucket(bucketIndex); fast != nil {
+						slot.cowCert = fast
+					} else {
+						slot.mu.Unlock()
+						newCert, certGen, fromBudget := c.allocCOWShapeCertForBucket(bucketIndex)
+						if !slot.mu.TryLock() {
+							if fromBudget {
+								c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+							}
+							break
+						}
+						if !slot.valid || slot.key != key {
+							slot.mu.Unlock()
+							if fromBudget {
+								c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+							}
+							continue
+						}
+						if c.disabled.Load() || !bytes.Equal(slot.data, verifiedPage) {
+							slot.mu.Unlock()
+							if fromBudget {
+								c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+							}
+							return false
+						}
+						if slot.cowCert == nil {
+							if newCert == nil {
+								slot.mu.Unlock()
+								break
+							}
+							slot.cowCert = newCert
+						} else if fromBudget {
+							c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+						}
+					}
+				}
 				slot.recordChecksumVerified = true
 				if dictionary && !cowReadPolicyAllows(slot.cowReadPolicy, limits) {
 					slot.cowReadPolicy = limits
@@ -582,6 +688,38 @@ func (c *leafPageReadCache) storeReadMissBucketWithCOWPolicyAndShape(tbl *leafPa
 			}
 			if slot.valid && slot.key == key {
 				if !c.disabled.Load() && bytes.Equal(slot.data, leafPage) && (recordChecksumVerified || slot.recordChecksumVerified) {
+					if cert.valid && slot.cowCert == nil {
+						if fast := c.tryAllocCOWShapeCertFastForBucket(bucketIndex); fast != nil {
+							slot.cowCert = fast
+						} else {
+							slot.mu.Unlock()
+							newCert, certGen, fromBudget := c.allocCOWShapeCertForBucket(bucketIndex)
+							if !slot.mu.TryLock() {
+								if fromBudget {
+									c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+								}
+								c.recordReadMissAdmissionLockSkip()
+								return false
+							}
+							if !slot.valid || slot.key != key || c.disabled.Load() || !bytes.Equal(slot.data, leafPage) || !(recordChecksumVerified || slot.recordChecksumVerified) {
+								slot.mu.Unlock()
+								if fromBudget {
+									c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+								}
+								return false
+							}
+							if slot.cowCert == nil {
+								if newCert == nil {
+									slot.mu.Unlock()
+									c.recordReadMissAdmissionLockSkip()
+									return false
+								}
+								slot.cowCert = newCert
+							} else if fromBudget {
+								c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+							}
+						}
+					}
 					if recordChecksumVerified {
 						slot.recordChecksumVerified = true
 					}
@@ -619,8 +757,7 @@ func (c *leafPageReadCache) storeReadMissBucketWithCOWPolicyAndShape(tbl *leafPa
 		c.recordReadMissAdmissionLockSkip()
 		return false
 	}
-	result, ok := slot.storeWithAllocationPolicyAndCOWPolicyLocked(key, leafPage, recordChecksumVerified, allowAllocation, dictionary, limits, cert)
-	slot.mu.Unlock()
+	result, ok := c.storeInSelectedSlotAndUnlock(bucketIndex, slot, key, leafPage, recordChecksumVerified, true, allowAllocation, dictionary, limits, cert)
 	if !ok {
 		if result.backingUnavailable {
 			c.readMissAdmissionSkips.Add(1)
@@ -661,9 +798,7 @@ func (c *leafPageReadCache) storeInBucketWithAllocationPolicyAndCOWPolicyLocked(
 			return leafPageReadCacheStoreResult{}, false
 		}
 		if slot.valid && slot.key == key {
-			result, ok := slot.storeWithAllocationPolicyAndCOWPolicyLocked(key, leafPage, recordChecksumVerified, allowAllocation, dictionary, limits, cert)
-			slot.mu.Unlock()
-			return result, ok
+			return c.storeInSelectedSlotAndUnlock(bucketIndex, slot, key, leafPage, recordChecksumVerified, nonBlocking, allowAllocation, dictionary, limits, cert)
 		}
 		slot.mu.Unlock()
 	}
@@ -672,9 +807,88 @@ func (c *leafPageReadCache) storeInBucketWithAllocationPolicyAndCOWPolicyLocked(
 	if !ok {
 		return leafPageReadCacheStoreResult{}, false
 	}
-	result, ok := slot.storeWithAllocationPolicyAndCOWPolicyLocked(key, leafPage, recordChecksumVerified, allowAllocation, dictionary, limits, cert)
+	return c.storeInSelectedSlotAndUnlock(bucketIndex, slot, key, leafPage, recordChecksumVerified, nonBlocking, allowAllocation, dictionary, limits, cert)
+}
+
+func (c *leafPageReadCache) storeInSelectedSlotAndUnlock(
+	bucketIndex int,
+	slot *leafPageReadCacheSlot,
+	key leafPageReadCacheKey,
+	leafPage []byte,
+	recordChecksumVerified, nonBlocking, allowAllocation, dictionary bool,
+	limits valuelog.COWReadLimits,
+	cert leafPageCOWShapeCert,
+) (leafPageReadCacheStoreResult, bool) {
+	needBacking := cap(slot.data) < page.PageSize
+	if needBacking && !allowAllocation {
+		slot.mu.Unlock()
+		return leafPageReadCacheStoreResult{backingUnavailable: true}, false
+	}
+	needCert := cert.valid && recordChecksumVerified && !c.disabled.Load() && slot.cowCert == nil
+	if needBacking || needCert {
+		// Release slot.mu before allocating backing/cert slabs so readers are
+		// never blocked on slot.mu during slab allocation or zeroing.
+		// bucket.mu remains held, preserving lock ordering and preventing any
+		// concurrent eviction, clear, or overwrite of this slot.
+		slot.mu.Unlock()
+
+		var (
+			buf           []byte
+			bufGen        uint64
+			bufFromBudget bool
+			newCert       *leafPageCOWShapeCert
+			certGen       uint64
+			certBudget    bool
+		)
+		if needBacking {
+			buf, bufGen, bufFromBudget = c.allocBackingPageForBucket(bucketIndex)
+		}
+		if needCert {
+			newCert, certGen, certBudget = c.allocCOWShapeCertForBucket(bucketIndex)
+		}
+
+		if !lockLeafPageReadCacheSlot(slot, nonBlocking) {
+			if bufFromBudget {
+				c.recycleBackingPageForBucket(bucketIndex, buf, bufGen)
+			}
+			if certBudget {
+				c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+			}
+			return leafPageReadCacheStoreResult{}, false
+		}
+		if buf != nil {
+			if cap(slot.data) < page.PageSize {
+				if bufFromBudget {
+					slot.data = buf
+					c.backingBytes.Add(page.PageSize)
+				}
+			} else if bufFromBudget {
+				c.recycleBackingPageForBucket(bucketIndex, buf, bufGen)
+			}
+		}
+		if newCert != nil {
+			if slot.cowCert == nil {
+				if certBudget {
+					slot.cowCert = newCert
+				}
+			} else if certBudget {
+				c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+			}
+		}
+	}
+	if cap(slot.data) < page.PageSize {
+		slot.mu.Unlock()
+		return leafPageReadCacheStoreResult{backingUnavailable: true}, false
+	}
+	// Never allow storeIntoBackingWithCOWPolicyLocked to allocate or install an
+	// unbudgeted shape cert under slot.mu if no budgeted cert was attached.
+	storeCert := cert
+	if slot.cowCert == nil {
+		storeCert = leafPageCOWShapeCert{}
+	}
+	result := slot.storeIntoBackingWithCOWPolicyLocked(key, leafPage, recordChecksumVerified, dictionary, limits, storeCert)
 	slot.mu.Unlock()
-	return result, ok
+	return result, true
 }
 
 func (c *leafPageReadCache) lockVictimSlotLocked(tbl *leafPageReadCacheTable, bucketIndex int, nonBlocking bool) (*leafPageReadCacheSlot, bool) {
@@ -765,33 +979,188 @@ func (s *leafPageReadCacheSlot) storeLockedWithRecordChecksumState(key leafPageR
 	return s.storeLockedWithRecordChecksumAndCOWPolicy(key, leafPage, recordChecksumVerified, false, valuelog.COWReadLimits{}, leafPageCOWShapeCert{})
 }
 
-func (c *leafPageReadCache) allocBackingPage() []byte {
+func (s *leafPageReadCacheSlabShard) carveLocked() ([]byte, bool) {
+	if n := len(s.freePages); n > 0 {
+		buf := s.freePages[n-1]
+		s.freePages[n-1] = nil
+		s.freePages = s.freePages[:n-1]
+		return buf, true
+	}
+	if int(s.slabPos)+page.PageSize > len(s.slab) {
+		if n := len(s.reserve); n > 0 {
+			s.slab = s.reserve[n-1]
+			s.reserve[n-1] = nil
+			s.reserve = s.reserve[:n-1]
+			s.slabPos = 0
+		} else {
+			return nil, false
+		}
+	}
+	off := int(s.slabPos)
+	s.slabPos += page.PageSize
+	return s.slab[off : off+page.PageSize : off+page.PageSize], true
+}
+
+func (s *leafPageReadCacheSlabShard) unusedPagesLocked() int64 {
+	var unused int64
+	if len(s.slab) > int(s.slabPos) {
+		unused += int64((len(s.slab) - int(s.slabPos)) / page.PageSize)
+	}
+	for _, r := range s.reserve {
+		unused += int64(len(r) / page.PageSize)
+	}
+	unused += int64(len(s.freePages))
+	return unused
+}
+
+func (s *leafPageReadCacheSlabShard) wakeWaitersLocked() {
+	if s.waitCh != nil {
+		close(s.waitCh)
+		s.waitCh = nil
+	}
+}
+
+func (c *leafPageReadCache) reserveRemainingSlabPages(wantPages int64) int64 {
+	if wantPages <= 0 {
+		return 0
+	}
+	for {
+		rem := c.remainingSlabPages.Load()
+		if rem <= 0 {
+			return 0
+		}
+		take := wantPages
+		if take > rem {
+			take = rem
+		}
+		if c.remainingSlabPages.CompareAndSwap(rem, rem-take) {
+			return take
+		}
+	}
+}
+
+func (c *leafPageReadCache) allocBackingPageForBucket(bucketIndex int) ([]byte, uint64, bool) {
 	if c == nil {
-		return make([]byte, page.PageSize)
+		return make([]byte, page.PageSize), 0, false
 	}
-	c.slabMu.Lock()
-	if c.slabPos+page.PageSize > len(c.slab) {
-		slabPages := leafPageReadCacheBackingSlabPages
-		if c.capacity > 0 && c.capacity < slabPages {
-			slabPages = c.capacity
+	shard := &c.slabShards[bucketIndex&(leafPageReadCacheSlabShards-1)]
+	for {
+		shard.mu.Lock()
+		if buf, ok := shard.carveLocked(); ok {
+			gen := shard.gen
+			shard.mu.Unlock()
+			return buf, gen, true
 		}
-		if slabPages < 1 {
-			slabPages = 1
+		if shard.remainingPages <= 0 {
+			if shard.inflightPages <= 0 {
+				shard.mu.Unlock()
+				return nil, 0, false
+			}
+			ch := shard.waitCh
+			if ch == nil {
+				ch = make(chan struct{})
+				shard.waitCh = ch
+			}
+			shard.mu.Unlock()
+			<-ch
+			continue
 		}
-		c.slab = make([]byte, slabPages*page.PageSize)
-		c.slabPos = 0
+		targetPages := int(shard.nextSlabPages)
+		if targetPages <= 0 {
+			targetPages = leafPageReadCacheMinShardSlabPages
+		}
+		wantPages := int64(targetPages)
+		if wantPages > shard.remainingPages {
+			wantPages = shard.remainingPages
+		}
+		reserved := c.reserveRemainingSlabPages(wantPages)
+		if reserved <= 0 {
+			if shard.inflightPages <= 0 {
+				shard.mu.Unlock()
+				return nil, 0, false
+			}
+			ch := shard.waitCh
+			if ch == nil {
+				ch = make(chan struct{})
+				shard.waitCh = ch
+			}
+			shard.mu.Unlock()
+			<-ch
+			continue
+		}
+		shard.remainingPages -= reserved
+		shard.inflightPages += reserved
+		if targetPages < leafPageReadCacheMaxShardSlabPages {
+			next := targetPages * 2
+			if next > leafPageReadCacheMaxShardSlabPages {
+				next = leafPageReadCacheMaxShardSlabPages
+			}
+			shard.nextSlabPages = int32(next)
+		} else {
+			shard.nextSlabPages = leafPageReadCacheMaxShardSlabPages
+		}
+		gen := shard.gen
+		c.slabAllocatedBytes.Add(reserved * page.PageSize)
+		shard.mu.Unlock()
+
+		// Allocate and zero the backing slab completely unlocked (neither
+		// shard.mu nor slot.mu is held).
+		newSlab := make([]byte, int(reserved)*page.PageSize)
+
+		shard.mu.Lock()
+		shard.inflightPages -= reserved
+		if shard.gen != gen {
+			// clearAndReleaseBacking() ran while we allocated unlocked; discard
+			// the stale slab and return its reserved pages to the new epoch.
+			shard.remainingPages += reserved
+			c.remainingSlabPages.Add(reserved)
+			c.slabAllocatedBytes.Add(-reserved * page.PageSize)
+			shard.wakeWaitersLocked()
+			shard.mu.Unlock()
+			continue
+		}
+		if int(shard.slabPos)+page.PageSize > len(shard.slab) {
+			shard.slab = newSlab
+			shard.slabPos = 0
+		} else {
+			shard.reserve = append(shard.reserve, newSlab)
+		}
+		buf, ok := shard.carveLocked()
+		shard.wakeWaitersLocked()
+		shard.mu.Unlock()
+		if ok {
+			return buf, gen, true
+		}
 	}
-	off := c.slabPos
-	c.slabPos += page.PageSize
-	buf := c.slab[off : off+page.PageSize : off+page.PageSize]
-	c.slabMu.Unlock()
-	return buf
+}
+
+func (c *leafPageReadCache) recycleBackingPageForBucket(bucketIndex int, buf []byte, gen uint64) {
+	if c == nil || cap(buf) < page.PageSize {
+		return
+	}
+	shard := &c.slabShards[bucketIndex&(leafPageReadCacheSlabShards-1)]
+	shard.mu.Lock()
+	if shard.gen != gen {
+		shard.remainingPages++
+		c.remainingSlabPages.Add(1)
+		c.slabAllocatedBytes.Add(-page.PageSize)
+		shard.wakeWaitersLocked()
+		shard.mu.Unlock()
+		return
+	}
+	shard.freePages = append(shard.freePages, buf[:page.PageSize:page.PageSize])
+	shard.wakeWaitersLocked()
+	shard.mu.Unlock()
 }
 
 func (s *leafPageReadCacheSlot) storeLockedWithRecordChecksumAndCOWPolicy(key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) leafPageReadCacheStoreResult {
 	if cap(s.data) < page.PageSize {
 		if s.owner != nil {
-			s.data = s.owner.allocBackingPage()
+			buf, _, fromBudget := s.owner.allocBackingPageForBucket(s.owner.bucketIndex(key))
+			if !fromBudget || cap(buf) < page.PageSize {
+				return leafPageReadCacheStoreResult{backingUnavailable: true}
+			}
+			s.data = buf
 			s.owner.backingBytes.Add(page.PageSize)
 		} else {
 			s.data = make([]byte, page.PageSize)
@@ -806,7 +1175,11 @@ func (s *leafPageReadCacheSlot) storeWithAllocationPolicyLocked(key leafPageRead
 
 func (s *leafPageReadCacheSlot) storeWithAllocationPolicyAndCOWPolicyLocked(key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, allowAllocation, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) (leafPageReadCacheStoreResult, bool) {
 	if allowAllocation {
-		return s.storeLockedWithRecordChecksumAndCOWPolicy(key, leafPage, recordChecksumVerified, dictionary, limits, cert), true
+		res := s.storeLockedWithRecordChecksumAndCOWPolicy(key, leafPage, recordChecksumVerified, dictionary, limits, cert)
+		if res.backingUnavailable {
+			return res, false
+		}
+		return res, true
 	}
 	if cap(s.data) < page.PageSize {
 		return leafPageReadCacheStoreResult{backingUnavailable: true}, false
@@ -820,35 +1193,201 @@ func (s *leafPageReadCacheSlot) storeIntoBackingLocked(key leafPageReadCacheKey,
 	return s.storeIntoBackingWithCOWPolicyLocked(key, leafPage, recordChecksumVerified, false, valuelog.COWReadLimits{}, leafPageCOWShapeCert{})
 }
 
-func (c *leafPageReadCache) allocCOWShapeCert() *leafPageCOWShapeCert {
+func (s *leafPageReadCacheCOWCertShard) carveLocked() (*leafPageCOWShapeCert, bool) {
+	if n := len(s.freeCerts); n > 0 {
+		cert := s.freeCerts[n-1]
+		s.freeCerts[n-1] = nil
+		s.freeCerts = s.freeCerts[:n-1]
+		*cert = leafPageCOWShapeCert{}
+		return cert, true
+	}
+	if int(s.slabPos) >= len(s.slab) {
+		if n := len(s.reserve); n > 0 {
+			s.slab = s.reserve[n-1]
+			s.reserve[n-1] = nil
+			s.reserve = s.reserve[:n-1]
+			s.slabPos = 0
+		} else {
+			return nil, false
+		}
+	}
+	cert := &s.slab[int(s.slabPos)]
+	s.slabPos++
+	return cert, true
+}
+
+func (s *leafPageReadCacheCOWCertShard) unusedCertsLocked() int64 {
+	var unused int64
+	if len(s.slab) > int(s.slabPos) {
+		unused += int64(len(s.slab) - int(s.slabPos))
+	}
+	for _, r := range s.reserve {
+		unused += int64(len(r))
+	}
+	unused += int64(len(s.freeCerts))
+	return unused
+}
+
+func (s *leafPageReadCacheCOWCertShard) wakeWaitersLocked() {
+	if s.waitCh != nil {
+		close(s.waitCh)
+		s.waitCh = nil
+	}
+}
+
+func (c *leafPageReadCache) reserveRemainingCOWCerts(want int64) int64 {
+	if want <= 0 {
+		return 0
+	}
+	for {
+		rem := c.remainingCOWCerts.Load()
+		if rem <= 0 {
+			return 0
+		}
+		take := want
+		if take > rem {
+			take = rem
+		}
+		if c.remainingCOWCerts.CompareAndSwap(rem, rem-take) {
+			return take
+		}
+	}
+}
+
+func (c *leafPageReadCache) tryAllocCOWShapeCertFastForBucket(bucketIndex int) *leafPageCOWShapeCert {
 	if c == nil {
-		return new(leafPageCOWShapeCert)
+		return nil
 	}
-	c.cowCertSlabMu.Lock()
-	if c.cowCertSlabPos >= len(c.cowCertSlab) {
-		slabLen := leafPageReadCacheBackingSlabPages
-		if c.capacity > 0 && c.capacity < slabLen {
-			slabLen = c.capacity
-		}
-		if slabLen < 1 {
-			slabLen = 1
-		}
-		c.cowCertSlab = make([]leafPageCOWShapeCert, slabLen)
-		c.cowCertSlabPos = 0
+	shard := &c.cowCertShards[bucketIndex&(leafPageReadCacheSlabShards-1)]
+	shard.mu.Lock()
+	cert, ok := shard.carveLocked()
+	shard.mu.Unlock()
+	if !ok {
+		return nil
 	}
-	cert := &c.cowCertSlab[c.cowCertSlabPos]
-	c.cowCertSlabPos++
-	c.cowCertSlabMu.Unlock()
 	return cert
+}
+
+func (c *leafPageReadCache) allocCOWShapeCertForBucket(bucketIndex int) (*leafPageCOWShapeCert, uint64, bool) {
+	if c == nil {
+		return new(leafPageCOWShapeCert), 0, false
+	}
+	shard := &c.cowCertShards[bucketIndex&(leafPageReadCacheSlabShards-1)]
+	for {
+		shard.mu.Lock()
+		if cert, ok := shard.carveLocked(); ok {
+			gen := shard.gen
+			shard.mu.Unlock()
+			return cert, gen, true
+		}
+		if shard.remainingCerts <= 0 {
+			if shard.inflightCerts <= 0 {
+				shard.mu.Unlock()
+				return nil, 0, false
+			}
+			ch := shard.waitCh
+			if ch == nil {
+				ch = make(chan struct{})
+				shard.waitCh = ch
+			}
+			shard.mu.Unlock()
+			<-ch
+			continue
+		}
+		targetLen := int(shard.nextSlabLen)
+		if targetLen <= 0 {
+			targetLen = leafPageReadCacheMinShardSlabPages
+		}
+		want := int64(targetLen)
+		if want > shard.remainingCerts {
+			want = shard.remainingCerts
+		}
+		reserved := c.reserveRemainingCOWCerts(want)
+		if reserved <= 0 {
+			if shard.inflightCerts <= 0 {
+				shard.mu.Unlock()
+				return nil, 0, false
+			}
+			ch := shard.waitCh
+			if ch == nil {
+				ch = make(chan struct{})
+				shard.waitCh = ch
+			}
+			shard.mu.Unlock()
+			<-ch
+			continue
+		}
+		shard.remainingCerts -= reserved
+		shard.inflightCerts += reserved
+		if targetLen < leafPageReadCacheMaxShardSlabPages {
+			next := targetLen * 2
+			if next > leafPageReadCacheMaxShardSlabPages {
+				next = leafPageReadCacheMaxShardSlabPages
+			}
+			shard.nextSlabLen = int32(next)
+		} else {
+			shard.nextSlabLen = leafPageReadCacheMaxShardSlabPages
+		}
+		gen := shard.gen
+		shard.mu.Unlock()
+
+		newSlab := make([]leafPageCOWShapeCert, int(reserved))
+
+		shard.mu.Lock()
+		shard.inflightCerts -= reserved
+		if shard.gen != gen {
+			shard.remainingCerts += reserved
+			c.remainingCOWCerts.Add(reserved)
+			shard.wakeWaitersLocked()
+			shard.mu.Unlock()
+			continue
+		}
+		if int(shard.slabPos) >= len(shard.slab) {
+			shard.slab = newSlab
+			shard.slabPos = 0
+		} else {
+			shard.reserve = append(shard.reserve, newSlab)
+		}
+		cert, ok := shard.carveLocked()
+		shard.wakeWaitersLocked()
+		shard.mu.Unlock()
+		if ok {
+			return cert, gen, true
+		}
+	}
+}
+
+func (c *leafPageReadCache) recycleCOWShapeCertForBucket(bucketIndex int, cert *leafPageCOWShapeCert, gen uint64) {
+	if c == nil || cert == nil {
+		return
+	}
+	shard := &c.cowCertShards[bucketIndex&(leafPageReadCacheSlabShards-1)]
+	shard.mu.Lock()
+	if shard.gen != gen {
+		shard.remainingCerts++
+		c.remainingCOWCerts.Add(1)
+		shard.wakeWaitersLocked()
+		shard.mu.Unlock()
+		return
+	}
+	*cert = leafPageCOWShapeCert{}
+	shard.freeCerts = append(shard.freeCerts, cert)
+	shard.wakeWaitersLocked()
+	shard.mu.Unlock()
 }
 
 func (s *leafPageReadCacheSlot) setCOWShapeCertLocked(cert leafPageCOWShapeCert) {
 	if s.cowCert == nil {
 		if s.owner != nil {
-			s.cowCert = s.owner.allocCOWShapeCert()
-		} else {
-			s.cowCert = new(leafPageCOWShapeCert)
+			// Owned slots must only attach budgeted certs pre-allocated outside
+			// slot.mu; never allocate under slot.mu or fall back to an
+			// unbudgeted heap cert (clearAndReleaseBacking credits every
+			// non-nil slot.cowCert back to remainingCOWCerts). When no cert
+			// was available, leave s.cowCert nil so getVerifiedCOWViewLocked
+			// safely falls back to full inspection.
+			return
 		}
+		s.cowCert = new(leafPageCOWShapeCert)
 	}
 	*s.cowCert = cert
 }
@@ -1283,6 +1822,36 @@ func (c *leafPageReadCache) markRecordChecksumVerifiedAndCOWPolicyWithShape(ptr 
 			return false
 		}
 		if slot.valid && slot.key == key && !c.disabled.Load() && bytes.Equal(slot.data, verifiedPage) {
+			if cert.valid && slot.cowCert == nil {
+				if fast := c.tryAllocCOWShapeCertFastForBucket(bucketIndex); fast != nil {
+					slot.cowCert = fast
+				} else {
+					slot.mu.Unlock()
+					newCert, certGen, fromBudget := c.allocCOWShapeCertForBucket(bucketIndex)
+					if !lockLeafPageReadCacheSlot(slot, nonBlocking) {
+						if fromBudget {
+							c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+						}
+						return false
+					}
+					if !slot.valid || slot.key != key || c.disabled.Load() || !bytes.Equal(slot.data, verifiedPage) {
+						slot.mu.Unlock()
+						if fromBudget {
+							c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+						}
+						continue
+					}
+					if slot.cowCert == nil {
+						if newCert == nil {
+							slot.mu.Unlock()
+							continue
+						}
+						slot.cowCert = newCert
+					} else if fromBudget {
+						c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
+					}
+				}
+			}
 			slot.recordChecksumVerified = true
 			if dictionary && !cowReadPolicyAllows(slot.cowReadPolicy, limits) {
 				slot.cowReadPolicy = limits
@@ -1690,45 +2259,96 @@ func (c *leafPageReadCache) clearAndReleaseBacking() uint64 {
 	if tbl == nil {
 		return 0
 	}
+	c.clearMu.Lock()
+	defer c.clearMu.Unlock()
+
 	var evicted uint64
-	for bucketIndex := range tbl.buckets {
-		bucket := &tbl.buckets[bucketIndex]
-		start, end := c.bucketRange(bucketIndex)
-		bucket.mu.Lock()
-		for i := start; i < end; i++ {
-			slot := &tbl.slots[i]
-			slot.mu.Lock()
-			slot.keyFP.Store(0)
-			if slot.valid {
-				slot.valid = false
-				c.entries.Add(^uint64(0))
-				c.evictions.Add(1)
-				evicted++
+	for s := 0; s < leafPageReadCacheSlabShards; s++ {
+		slabShard := &c.slabShards[s]
+		certShard := &c.cowCertShards[s]
+		for bucketIndex := s; bucketIndex < len(tbl.buckets); bucketIndex += leafPageReadCacheSlabShards {
+			bucket := &tbl.buckets[bucketIndex]
+			start, end := c.bucketRange(bucketIndex)
+			var clearedData int64
+			var clearedCerts int64
+			bucket.mu.Lock()
+			for i := start; i < end; i++ {
+				slot := &tbl.slots[i]
+				slot.mu.Lock()
+				slot.keyFP.Store(0)
+				if slot.valid {
+					slot.valid = false
+					c.entries.Add(^uint64(0))
+					c.evictions.Add(1)
+					evicted++
+				}
+				slot.key = leafPageReadCacheKey{}
+				slot.recordChecksumVerified = false
+				slot.cowReadPolicy = valuelog.COWReadLimits{}
+				if slot.cowCert != nil {
+					slot.cowCert = nil
+					clearedCerts++
+				}
+				slot.pageChecksumVerified.Store(false)
+				slot.copiedPageChecksumVerified.Store(false)
+				slot.recent.Store(false)
+				if cap(slot.data) >= page.PageSize {
+					slot.data = nil
+					c.backingBytes.Add(^uint64(page.PageSize - 1))
+					clearedData++
+				}
+				slot.mu.Unlock()
 			}
-			slot.key = leafPageReadCacheKey{}
-			slot.recordChecksumVerified = false
-			slot.cowReadPolicy = valuelog.COWReadLimits{}
-			slot.cowCert = nil
-			slot.pageChecksumVerified.Store(false)
-			slot.copiedPageChecksumVerified.Store(false)
-			slot.recent.Store(false)
-			if cap(slot.data) >= page.PageSize {
-				slot.data = nil
-				c.backingBytes.Add(^uint64(page.PageSize - 1))
+			bucket.resetReadMissCandidateLocked()
+			if clearedData > 0 {
+				slabShard.mu.Lock()
+				slabShard.remainingPages += clearedData
+				c.remainingSlabPages.Add(clearedData)
+				c.slabAllocatedBytes.Add(-clearedData * page.PageSize)
+				slabShard.wakeWaitersLocked()
+				slabShard.mu.Unlock()
 			}
-			slot.mu.Unlock()
+			if clearedCerts > 0 {
+				certShard.mu.Lock()
+				certShard.remainingCerts += clearedCerts
+				c.remainingCOWCerts.Add(clearedCerts)
+				certShard.wakeWaitersLocked()
+				certShard.mu.Unlock()
+			}
+			bucket.mu.Unlock()
 		}
-		bucket.resetReadMissCandidateLocked()
-		bucket.mu.Unlock()
+
+		slabShard.mu.Lock()
+		unusedPages := slabShard.unusedPagesLocked()
+		slabShard.slab = nil
+		slabShard.slabPos = 0
+		slabShard.reserve = nil
+		slabShard.freePages = nil
+		slabShard.nextSlabPages = 0
+		slabShard.gen++
+		if unusedPages > 0 {
+			slabShard.remainingPages += unusedPages
+			c.remainingSlabPages.Add(unusedPages)
+			c.slabAllocatedBytes.Add(-unusedPages * page.PageSize)
+		}
+		slabShard.wakeWaitersLocked()
+		slabShard.mu.Unlock()
+
+		certShard.mu.Lock()
+		unusedCerts := certShard.unusedCertsLocked()
+		certShard.slab = nil
+		certShard.slabPos = 0
+		certShard.reserve = nil
+		certShard.freeCerts = nil
+		certShard.nextSlabLen = 0
+		certShard.gen++
+		if unusedCerts > 0 {
+			certShard.remainingCerts += unusedCerts
+			c.remainingCOWCerts.Add(unusedCerts)
+		}
+		certShard.wakeWaitersLocked()
+		certShard.mu.Unlock()
 	}
-	c.slabMu.Lock()
-	c.slab = nil
-	c.slabPos = 0
-	c.slabMu.Unlock()
-	c.cowCertSlabMu.Lock()
-	c.cowCertSlab = nil
-	c.cowCertSlabPos = 0
-	c.cowCertSlabMu.Unlock()
 	return evicted
 }
 

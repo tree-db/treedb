@@ -11078,7 +11078,12 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			if flatCached, ok := cache.lookupDictFlatForUpgradeCompact(compactPart, colID); ok && flatCached.count() > 0 {
 				fwd := flatCached.buildForwardMap()
 				upgraded := newColumnBlockCachedDictFromExisting(flatCached, fwd, nil)
-				cache.putDictCompact(compactPart, colID, columnBlockDictModeValuesByCode|columnBlockDictModeForward, upgraded)
+				if cache.putDictCompact(compactPart, colID, columnBlockDictModeValuesByCode|columnBlockDictModeForward, upgraded) {
+					// Remove the superseded ValuesByCode-only entry so shared
+					// dictArena/dictOffsets bytes are not double-counted in
+					// UsedBytes or colDictState.
+					cache.deleteDictModeCompact(compactPart, colID, columnBlockDictModeValuesByCode)
+				}
 				colMut := parsed.part.columnMutPtrByIndex(i)
 				colMut.Definition.Cardinality = partColumn.Definition.Cardinality
 				colMut.cachedProjectedDict = upgraded
@@ -12703,10 +12708,11 @@ type typedColumnProjectedBatchScratch struct {
 	boolScratch          []bool
 	nullScratch          []bool
 	defScratch           []bool
-	zcCols               []*typedColumnAdapterColumn
-	zcPartCols           []typedcolumn.ColumnPartColumn
-	zcColIDs             []uint32
-	zcRowOffsets         [2]int
+	zcCols                 []*typedColumnAdapterColumn
+	zcPartCols             []typedcolumn.ColumnPartColumn
+	zcColIDs               []uint32
+	zcPartColEntries       []*columnBlockCachedGranule
+	zcRowOffsets           [2]int
 	zcPhysFirst          [1]int
 	zcAlwaysTrueBuf      []bool
 	skipStringDict         bool
@@ -13040,6 +13046,435 @@ func typedColumnAdapterDecodeGranuleMiss(
 	return entry, nil
 }
 
+// typedColumnAdapterDecodePartColMiss assembles a full-part contiguous
+// columnBlockCachedGranule across all blocks of partCol with a single backing
+// allocation, reusing any already-cached individual granules and decoding
+// remaining blocks directly into the contiguous slice. Returns (nil, nil) if
+// the part's blocks are not contiguously laid out over [0, rowCount).
+func typedColumnAdapterDecodePartColMiss(
+	part *typedColumnAdapterPart,
+	cache *columnBlockCache,
+	partHash uint64,
+	compactPart columnBlockCompactPartKey,
+	colID uint32,
+	col *typedColumnAdapterColumn,
+	partCol *typedcolumn.ColumnPartColumn,
+	rowCount int,
+	scratch *typedColumnProjectedBatchScratch,
+) (*columnBlockCachedGranule, error) {
+	if rowCount <= 0 || len(partCol.Blocks) <= 1 {
+		return nil, nil
+	}
+	expectedRow := 0
+	for bi := range partCol.Blocks {
+		desc := partCol.Blocks[bi].Descriptor
+		if desc.FirstRow != expectedRow || desc.RowCount < 0 {
+			return nil, nil
+		}
+		expectedRow += desc.RowCount
+	}
+	if expectedRow != rowCount {
+		return nil, nil
+	}
+
+	colName := col.Definition.Name
+	field := col.Field
+	granuleKey := columnBlockCompactKey{
+		part:  compactPart,
+		colID: colID,
+		kind:  columnBlockCacheKindGranule,
+	}
+	foundAnyGranule := false
+	var entry *columnBlockCachedGranule
+
+	if !field.Nullable {
+		switch field.ValueType {
+		case ColumnStoreValueInt64:
+			owned := make([]int64, rowCount)
+			for bi := range partCol.Blocks {
+				block := &partCol.Blocks[bi]
+				start := block.Descriptor.FirstRow
+				n := block.Descriptor.RowCount
+				if n == 0 {
+					continue
+				}
+				granuleKey.granuleIdx = int32(bi)
+				if ge, hit := cache.peekGranuleCompactWithPartHash(partHash, granuleKey); hit && ge.rows == n && len(ge.int64s) == n {
+					foundAnyGranule = true
+					copy(owned[start:start+n], ge.int64s)
+					continue
+				}
+				granule, err := part.resolveBlockGranule(colName, bi, block)
+				if err != nil {
+					return nil, err
+				}
+				vals, err := scratch.reader.DecodeInt64Into(owned[start:start:start+n], granule)
+				if err != nil {
+					return nil, err
+				}
+				if len(vals) != n {
+					return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", n, len(vals))
+				}
+				if &vals[0] != &owned[start] {
+					copy(owned[start:start+n], vals)
+				}
+			}
+			entry = newColumnBlockCachedInt64Granule(owned, nil, nil)
+
+		case ColumnStoreValueString:
+			owned := make([]int64, rowCount)
+			for bi := range partCol.Blocks {
+				block := &partCol.Blocks[bi]
+				start := block.Descriptor.FirstRow
+				n := block.Descriptor.RowCount
+				if n == 0 {
+					continue
+				}
+				granuleKey.granuleIdx = int32(bi)
+				if ge, hit := cache.peekGranuleCompactWithPartHash(partHash, granuleKey); hit && ge.rows == n && len(ge.int64s) == n {
+					foundAnyGranule = true
+					copy(owned[start:start+n], ge.int64s)
+					continue
+				}
+				granule, err := part.resolveBlockGranule(colName, bi, block)
+				if err != nil {
+					return nil, err
+				}
+				codes, err := scratch.reader.DecodeUint32CodesInto(scratch.u32Scratch[:0], granule)
+				if err != nil {
+					return nil, err
+				}
+				scratch.u32Scratch = codes
+				if len(codes) != n {
+					return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", n, len(codes))
+				}
+				dst := owned[start : start+n]
+				_ = dst[n-1]
+				_ = codes[n-1]
+				j := 0
+				for ; j+3 < n; j += 4 {
+					dst[j] = int64(codes[j])
+					dst[j+1] = int64(codes[j+1])
+					dst[j+2] = int64(codes[j+2])
+					dst[j+3] = int64(codes[j+3])
+				}
+				for ; j < n; j++ {
+					dst[j] = int64(codes[j])
+				}
+			}
+			entry = newColumnBlockCachedInt64Granule(owned, nil, nil)
+
+		case ColumnStoreValueBool:
+			owned := make([]bool, rowCount)
+			for bi := range partCol.Blocks {
+				block := &partCol.Blocks[bi]
+				start := block.Descriptor.FirstRow
+				n := block.Descriptor.RowCount
+				if n == 0 {
+					continue
+				}
+				granuleKey.granuleIdx = int32(bi)
+				if ge, hit := cache.peekGranuleCompactWithPartHash(partHash, granuleKey); hit && ge.rows == n && len(ge.bools) == n {
+					foundAnyGranule = true
+					copy(owned[start:start+n], ge.bools)
+					continue
+				}
+				granule, err := part.resolveBlockGranule(colName, bi, block)
+				if err != nil {
+					return nil, err
+				}
+				vals, err := scratch.reader.DecodeBoolInto(owned[start:start:start+n], granule)
+				if err != nil {
+					return nil, err
+				}
+				if len(vals) != n {
+					return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", n, len(vals))
+				}
+				if &vals[0] != &owned[start] {
+					copy(owned[start:start+n], vals)
+				}
+			}
+			entry = newColumnBlockCachedBoolGranule(owned, nil, nil)
+
+		case ColumnStoreValueDouble:
+			owned := make([]float64, rowCount)
+			isIntBits := col.Definition.Type == typedcolumn.ColumnTypeInt64
+			isRawF64 := col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64
+			if !isIntBits && !isRawF64 {
+				return nil, nil
+			}
+			for bi := range partCol.Blocks {
+				block := &partCol.Blocks[bi]
+				start := block.Descriptor.FirstRow
+				n := block.Descriptor.RowCount
+				if n == 0 {
+					continue
+				}
+				granuleKey.granuleIdx = int32(bi)
+				if ge, hit := cache.peekGranuleCompactWithPartHash(partHash, granuleKey); hit && ge.rows == n && len(ge.float64s) == n {
+					foundAnyGranule = true
+					copy(owned[start:start+n], ge.float64s)
+					continue
+				}
+				granule, err := part.resolveBlockGranule(colName, bi, block)
+				if err != nil {
+					return nil, err
+				}
+				if isIntBits {
+					vals, err := scratch.reader.DecodeInt64Into(scratch.i64Scratch[:0], granule)
+					if err != nil {
+						return nil, err
+					}
+					scratch.i64Scratch = vals
+					if len(vals) != n {
+						return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", n, len(vals))
+					}
+					dst := owned[start : start+n]
+					for j, v := range vals {
+						dst[j] = math.Float64frombits(uint64(v))
+					}
+				} else {
+					vals, err := scratch.reader.DecodeFloat64Into(owned[start:start:start+n], granule)
+					if err != nil {
+						return nil, fmt.Errorf("collections: typed-column adapter native float64 column %q block %d: %w", colName, bi, err)
+					}
+					if len(vals) != n {
+						return nil, fmt.Errorf("collections: typed-column adapter native float64 column %q block %d decoded rows=%d want %d", colName, bi, len(vals), n)
+					}
+					if &vals[0] != &owned[start] {
+						copy(owned[start:start+n], vals)
+					}
+				}
+			}
+			entry = newColumnBlockCachedFloat64Granule(owned, nil, nil)
+
+		case ColumnStoreValueFloat32:
+			owned := make([]float64, rowCount)
+			isIntBits := col.Definition.Type == typedcolumn.ColumnTypeInt64
+			isRawF32 := col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32
+			if !isIntBits && !isRawF32 {
+				return nil, nil
+			}
+			for bi := range partCol.Blocks {
+				block := &partCol.Blocks[bi]
+				start := block.Descriptor.FirstRow
+				n := block.Descriptor.RowCount
+				if n == 0 {
+					continue
+				}
+				granuleKey.granuleIdx = int32(bi)
+				if ge, hit := cache.peekGranuleCompactWithPartHash(partHash, granuleKey); hit && ge.rows == n && len(ge.float64s) == n {
+					foundAnyGranule = true
+					copy(owned[start:start+n], ge.float64s)
+					continue
+				}
+				granule, err := part.resolveBlockGranule(colName, bi, block)
+				if err != nil {
+					return nil, err
+				}
+				if isIntBits {
+					vals, err := scratch.reader.DecodeInt64Into(scratch.i64Scratch[:0], granule)
+					if err != nil {
+						return nil, err
+					}
+					scratch.i64Scratch = vals
+					if len(vals) != n {
+						return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", n, len(vals))
+					}
+					dst := owned[start : start+n]
+					for j, v := range vals {
+						if v < 0 || v > int64(^uint32(0)) {
+							return nil, fmt.Errorf("float32 encoded bits %d outside uint32", v)
+						}
+						dst[j] = float64(math.Float32frombits(uint32(v)))
+					}
+				} else {
+					vals, err := scratch.reader.DecodeFloat32Into(scratch.f32Scratch[:0], granule)
+					if err != nil {
+						return nil, fmt.Errorf("collections: typed-column adapter native float32 column %q block %d: %w", colName, bi, err)
+					}
+					scratch.f32Scratch = vals
+					if len(vals) != n {
+						return nil, fmt.Errorf("collections: typed-column adapter native float32 column %q block %d decoded rows=%d want %d", colName, bi, len(vals), n)
+					}
+					dst := owned[start : start+n]
+					for j, v := range vals {
+						dst[j] = float64(v)
+					}
+				}
+			}
+			entry = newColumnBlockCachedFloat64Granule(owned, nil, nil)
+		}
+	} else if partCol.Definition.Encoding == typedcolumn.EncodingNullableInt64 {
+		var (
+			ownedI64         []int64
+			ownedF64         []float64
+			ownedB           []bool
+			valid            []bool
+			missing          []bool
+			invalidBlockMask []uint64
+			missingBlockMask []uint64
+			allValid         = true
+		)
+		switch field.ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueString:
+			ownedI64 = make([]int64, rowCount)
+		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+			ownedF64 = make([]float64, rowCount)
+		case ColumnStoreValueBool:
+			ownedB = make([]bool, rowCount)
+		default:
+			return nil, nil
+		}
+		ensureValid := func() {
+			if allValid {
+				allValid = false
+				valid = make([]bool, rowCount)
+				for k := range valid {
+					valid[k] = true
+				}
+				invalidBlockMask = make([]uint64, (len(partCol.Blocks)+63)/64)
+			}
+		}
+		ensureMissing := func() {
+			if missing == nil {
+				missing = make([]bool, rowCount)
+				missingBlockMask = make([]uint64, (len(partCol.Blocks)+63)/64)
+			}
+		}
+		isF32 := field.ValueType == ColumnStoreValueFloat32
+		for bi := range partCol.Blocks {
+			block := &partCol.Blocks[bi]
+			start := block.Descriptor.FirstRow
+			n := block.Descriptor.RowCount
+			if n == 0 {
+				continue
+			}
+			granuleKey.granuleIdx = int32(bi)
+			if ge, hit := cache.peekGranuleCompactWithPartHash(partHash, granuleKey); hit && ge.rows == n {
+				foundAnyGranule = true
+				switch field.ValueType {
+				case ColumnStoreValueInt64, ColumnStoreValueString:
+					copy(ownedI64[start:start+n], ge.int64s)
+				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+					copy(ownedF64[start:start+n], ge.float64s)
+				case ColumnStoreValueBool:
+					copy(ownedB[start:start+n], ge.bools)
+				}
+				if ge.valid != nil {
+					ensureValid()
+					invalidBlockMask[bi>>6] |= uint64(1) << uint(bi&63)
+					copy(valid[start:start+n], ge.valid)
+				}
+				if ge.missing != nil {
+					ensureMissing()
+					missingBlockMask[bi>>6] |= uint64(1) << uint(bi&63)
+					copy(missing[start:start+n], ge.missing)
+				}
+				continue
+			}
+			granule, err := part.resolveBlockGranule(colName, bi, block)
+			if err != nil {
+				return nil, err
+			}
+			dVals, dNulls, dDefs, derr := scratch.reader.DecodeNullableInt64Into(
+				scratch.i64Scratch[:0],
+				scratch.nullScratch[:0],
+				scratch.defScratch[:0],
+				granule,
+			)
+			if derr != nil {
+				return nil, fmt.Errorf("collections: typed-column adapter nullable column %q block %d: %w", colName, bi, derr)
+			}
+			scratch.i64Scratch, scratch.nullScratch, scratch.defScratch = dVals, dNulls, dDefs
+			if len(dVals) != n {
+				return nil, fmt.Errorf("collections: typed-column adapter nullable column %q block %d decoded rows=%d want %d", colName, bi, len(dVals), n)
+			}
+			blkAllValid := true
+			blkAnyMissing := false
+			for j := 0; j < n; j++ {
+				if dDefs[j] {
+					blkAllValid = false
+					blkAnyMissing = true
+				} else if dNulls[j] {
+					blkAllValid = false
+				}
+			}
+			if !blkAllValid {
+				ensureValid()
+				invalidBlockMask[bi>>6] |= uint64(1) << uint(bi&63)
+				vDst := valid[start : start+n]
+				for j := 0; j < n; j++ {
+					vDst[j] = !dDefs[j] && !dNulls[j]
+				}
+			}
+			if blkAnyMissing {
+				ensureMissing()
+				missingBlockMask[bi>>6] |= uint64(1) << uint(bi&63)
+				copy(missing[start:start+n], dDefs)
+			}
+			switch field.ValueType {
+			case ColumnStoreValueInt64, ColumnStoreValueString:
+				dst := ownedI64[start : start+n]
+				for j, raw := range dVals {
+					if !dDefs[j] && !dNulls[j] {
+						dst[j] = raw
+					}
+				}
+			case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+				dst := ownedF64[start : start+n]
+				for j, raw := range dVals {
+					if !dDefs[j] && !dNulls[j] {
+						if isF32 {
+							dst[j] = float64(math.Float32frombits(uint32(raw)))
+						} else {
+							dst[j] = math.Float64frombits(uint64(raw))
+						}
+					}
+				}
+			case ColumnStoreValueBool:
+				dst := ownedB[start : start+n]
+				for j, raw := range dVals {
+					if !dDefs[j] && !dNulls[j] {
+						dst[j] = raw != 0
+					}
+				}
+			}
+		}
+		switch field.ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueString:
+			entry = newColumnBlockCachedInt64Granule(ownedI64, valid, missing)
+		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+			entry = newColumnBlockCachedFloat64Granule(ownedF64, valid, missing)
+		case ColumnStoreValueBool:
+			entry = newColumnBlockCachedBoolGranule(ownedB, valid, missing)
+		}
+		if entry != nil && invalidBlockMask != nil {
+			entry.invalidBlockMask = invalidBlockMask
+			entry.approxBytes += int64(len(invalidBlockMask) * 8)
+		}
+		if entry != nil && missingBlockMask != nil {
+			entry.missingBlockMask = missingBlockMask
+			entry.approxBytes += int64(len(missingBlockMask) * 8)
+		}
+	}
+
+	if entry == nil {
+		return nil, nil
+	}
+	if foundAnyGranule {
+		cache.promotePartColCompact(partHash, compactPart, colID, len(partCol.Blocks), entry)
+	} else {
+		partColKey := columnBlockCompactKey{
+			part:  compactPart,
+			colID: colID,
+			kind:  columnBlockCacheKindPartCol,
+		}
+		cache.putPartColCompact(partColKey, entry)
+	}
+	return entry, nil
+}
+
 func typedColumnAdapterCanCacheColumnGranules(
 	field TypedStorageField,
 	col *typedColumnAdapterColumn,
@@ -13128,6 +13563,12 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 	} else {
 		scratch.zcColIDs = scratch.zcColIDs[:nCols]
 	}
+	if cap(scratch.zcPartColEntries) < nCols {
+		scratch.zcPartColEntries = make([]*columnBlockCachedGranule, nCols)
+	} else {
+		scratch.zcPartColEntries = scratch.zcPartColEntries[:nCols]
+		clear(scratch.zcPartColEntries)
+	}
 
 	numBlocks := -1
 	for i, name := range names {
@@ -13190,6 +13631,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 	}()
 	compactPart := cache.internPartKey(partKey)
 	partHash := hashColumnBlockPartPrefix(compactPart)
+	cache.maybeTrimForMemoryLimit()
 
 	// Attach part-level immutable dictionaries once across all granules.
 	for i, name := range names {
@@ -13207,6 +13649,15 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 		}
 		cachedColID := cache.internCol(col.Definition.Name)
 		scratch.zcColIDs[i] = cachedColID
+		if numBlocks > 1 {
+			if pe, ok := cache.peekPartColCompactWithPartHash(partHash, columnBlockCompactKey{
+				part:  compactPart,
+				colID: cachedColID,
+				kind:  columnBlockCacheKindPartCol,
+			}); ok && pe != nil && pe.rows == partRowCount {
+				scratch.zcPartColEntries[i] = pe
+			}
+		}
 
 		if field.ValueType == ColumnStoreValueString {
 			if col.cachedProjectedDict.count() > 0 {
@@ -13280,6 +13731,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 		for i := range zcBatch.Columns {
 			zcBatch.Columns[i] = ProjectedColumnSlice{}
 		}
+		clear(scratch.zcPartColEntries)
 		zcBatch.Visible = nil
 		zcBatch.GranuleRowOffsets = nil
 		zcBatch.GranulePhysicalFirstRows = nil
@@ -13354,6 +13806,31 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				dst.Bools = nil
 				dst.Valid = nil
 				dst.Missing = nil
+				continue
+			}
+			if pe := scratch.zcPartColEntries[i]; pe != nil {
+				endRow := firstRow + blkRows
+				dst := &zcBatch.Columns[i]
+				switch fields[i].ValueType {
+				case ColumnStoreValueInt64:
+					dst.Int64s = pe.int64s[firstRow:endRow:endRow]
+				case ColumnStoreValueString:
+					dst.DictCodes = pe.int64s[firstRow:endRow:endRow]
+				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+					dst.Float64s = pe.float64s[firstRow:endRow:endRow]
+				case ColumnStoreValueBool:
+					dst.Bools = pe.bools[firstRow:endRow:endRow]
+				}
+				if pe.blockHasInvalid(bi) {
+					dst.Valid = pe.valid[firstRow:endRow:endRow]
+				} else {
+					dst.Valid = nil
+				}
+				if pe.blockHasMissing(bi) {
+					dst.Missing = pe.missing[firstRow:endRow:endRow]
+				} else {
+					dst.Missing = nil
+				}
 				continue
 			}
 			granuleKey.colID = scratch.zcColIDs[i]
@@ -13572,6 +14049,12 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	} else {
 		preScratch.zcColIDs = preScratch.zcColIDs[:nPre]
 	}
+	if cap(preScratch.zcPartColEntries) < nPre {
+		preScratch.zcPartColEntries = make([]*columnBlockCachedGranule, nPre)
+	} else {
+		preScratch.zcPartColEntries = preScratch.zcPartColEntries[:nPre]
+		clear(preScratch.zcPartColEntries)
+	}
 
 	if nPayload > 0 {
 		payloadScratch.ensureCols(nPayload)
@@ -13589,6 +14072,12 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 			payloadScratch.zcColIDs = make([]uint32, nPayload)
 		} else {
 			payloadScratch.zcColIDs = payloadScratch.zcColIDs[:nPayload]
+		}
+		if cap(payloadScratch.zcPartColEntries) < nPayload {
+			payloadScratch.zcPartColEntries = make([]*columnBlockCachedGranule, nPayload)
+		} else {
+			payloadScratch.zcPartColEntries = payloadScratch.zcPartColEntries[:nPayload]
+			clear(payloadScratch.zcPartColEntries)
 		}
 	}
 
@@ -13699,6 +14188,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 
 	compactPart := cache.internPartKey(partKey)
 	partHash := hashColumnBlockPartPrefix(compactPart)
+	cache.maybeTrimForMemoryLimit()
 
 	for i, name := range preNames {
 		if len(skipPre) > i && skipPre[i] {
@@ -13712,6 +14202,15 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		col := preScratch.zcCols[i]
 		cachedColID := cache.internCol(col.Definition.Name)
 		preScratch.zcColIDs[i] = cachedColID
+		if numBlocks > 1 {
+			if pe, ok := cache.peekPartColCompactWithPartHash(partHash, columnBlockCompactKey{
+				part:  compactPart,
+				colID: cachedColID,
+				kind:  columnBlockCacheKindPartCol,
+			}); ok && pe != nil && pe.rows == partRowCount {
+				preScratch.zcPartColEntries[i] = pe
+			}
+		}
 		dst, ok := attachProjectedColumnDictForZeroCopy(col, preFields[i], name, cache, compactPart, cachedColID, &preScratch.cols[i], preScratch)
 		if !ok {
 			return typedColumnZeroCopyPreFilterScanResult{}, nil
@@ -13721,6 +14220,8 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 
 	defer func() {
 		clear(zcPreBatch.Columns)
+		clear(preScratch.zcPartColEntries)
+		clear(payloadScratch.zcPartColEntries)
 		zcPreBatch.Visible = nil
 		zcPreBatch.GranuleRowOffsets = nil
 		zcPreBatch.GranulePhysicalFirstRows = nil
@@ -13811,6 +14312,31 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				dst.Missing = nil
 				continue
 			}
+			if pe := preScratch.zcPartColEntries[i]; pe != nil {
+				endRow := firstRow + blkRows
+				dst := &zcPreBatch.Columns[i]
+				switch preFields[i].ValueType {
+				case ColumnStoreValueInt64:
+					dst.Int64s = pe.int64s[firstRow:endRow:endRow]
+				case ColumnStoreValueString:
+					dst.DictCodes = pe.int64s[firstRow:endRow:endRow]
+				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+					dst.Float64s = pe.float64s[firstRow:endRow:endRow]
+				case ColumnStoreValueBool:
+					dst.Bools = pe.bools[firstRow:endRow:endRow]
+				}
+				if pe.blockHasInvalid(bi) {
+					dst.Valid = pe.valid[firstRow:endRow:endRow]
+				} else {
+					dst.Valid = nil
+				}
+				if pe.blockHasMissing(bi) {
+					dst.Missing = pe.missing[firstRow:endRow:endRow]
+				} else {
+					dst.Missing = nil
+				}
+				continue
+			}
 			granuleKey.colID = preScratch.zcColIDs[i]
 			entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
 			if !ok {
@@ -13895,6 +14421,15 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				payloadScratch.zcCols[i] = col
 				cachedColID := cache.internCol(col.Definition.Name)
 				payloadScratch.zcColIDs[i] = cachedColID
+				if numBlocks > 1 {
+					if pe, ok := cache.peekPartColCompactWithPartHash(partHash, columnBlockCompactKey{
+						part:  compactPart,
+						colID: cachedColID,
+						kind:  columnBlockCacheKindPartCol,
+					}); ok && pe != nil && pe.rows == partRowCount {
+						payloadScratch.zcPartColEntries[i] = pe
+					}
+				}
 				dst, ok := attachProjectedColumnDictForZeroCopy(col, payloadFields[i], name, cache, compactPart, cachedColID, &payloadScratch.cols[i], payloadScratch)
 				if !ok {
 					return res, fmt.Errorf("collections: columnar scan missing dictionary for payload column %q", name)
@@ -13906,6 +14441,31 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 
 		for i := 0; i < nPayload; i++ {
 			if len(skipPayload) > i && skipPayload[i] {
+				continue
+			}
+			if pe := payloadScratch.zcPartColEntries[i]; pe != nil {
+				endRow := firstRow + blkRows
+				dst := &payloadCols[i]
+				switch payloadFields[i].ValueType {
+				case ColumnStoreValueInt64:
+					dst.Int64s = pe.int64s[firstRow:endRow:endRow]
+				case ColumnStoreValueString:
+					dst.DictCodes = pe.int64s[firstRow:endRow:endRow]
+				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+					dst.Float64s = pe.float64s[firstRow:endRow:endRow]
+				case ColumnStoreValueBool:
+					dst.Bools = pe.bools[firstRow:endRow:endRow]
+				}
+				if pe.blockHasInvalid(bi) {
+					dst.Valid = pe.valid[firstRow:endRow:endRow]
+				} else {
+					dst.Valid = nil
+				}
+				if pe.blockHasMissing(bi) {
+					dst.Missing = pe.missing[firstRow:endRow:endRow]
+				} else {
+					dst.Missing = nil
+				}
 				continue
 			}
 			granuleKey.colID = payloadScratch.zcColIDs[i]
@@ -14025,6 +14585,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 	}()
 	compactPart := cache.internPartKey(partKey)
 	partHash := hashColumnBlockPartPrefix(compactPart)
+	cache.maybeTrimForMemoryLimit()
 	rowCount := batch.Rows
 	prunedUsed, keptRows, keptBlocks, decodedGranules := typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(part, names, fields, skipCols, keepBlock, true, false)
 	if prunedUsed {
@@ -14151,8 +14712,39 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 				if !prunedUsed && (block.Descriptor.FirstRow != 0 || block.Descriptor.RowCount != rowCount) {
 					return 0, false, fmt.Errorf("collections: typed-column adapter column %q block %d rows [%d,%d) outside rows=%d", col.Definition.Name, singleBlockIdx, block.Descriptor.FirstRow, block.Descriptor.FirstRow+block.Descriptor.RowCount, rowCount)
 				}
+				var entry *columnBlockCachedGranule
+				var ok bool
+				if len(partCol.Blocks) > 1 {
+					if pe, pHit := cache.peekPartColCompactWithPartHash(partHash, columnBlockCompactKey{
+						part:  compactPart,
+						colID: cachedColID,
+						kind:  columnBlockCacheKindPartCol,
+					}); pHit && pe != nil && block.Descriptor.FirstRow >= 0 && block.Descriptor.FirstRow+block.Descriptor.RowCount <= pe.rows {
+						firstRow := block.Descriptor.FirstRow
+						endRow := firstRow + block.Descriptor.RowCount
+						switch field.ValueType {
+						case ColumnStoreValueInt64:
+							dst.Int64s = pe.int64s[firstRow:endRow:endRow]
+						case ColumnStoreValueString:
+							dst.DictCodes = pe.int64s[firstRow:endRow:endRow]
+						case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+							dst.Float64s = pe.float64s[firstRow:endRow:endRow]
+						case ColumnStoreValueBool:
+							dst.Bools = pe.bools[firstRow:endRow:endRow]
+						}
+						if pe.blockHasInvalid(singleBlockIdx) {
+							dst.Valid = pe.valid[firstRow:endRow:endRow]
+						}
+						if pe.blockHasMissing(singleBlockIdx) {
+							dst.Missing = pe.missing[firstRow:endRow:endRow]
+						}
+						scratch.batchHasBorrowedSlices = true
+						batch.Columns[i] = dst
+						continue
+					}
+				}
 				granuleKey.granuleIdx = int32(singleBlockIdx)
-				entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
+				entry, ok = cache.getGranuleCompactWithPartHash(partHash, granuleKey)
 				if !ok {
 					var err error
 					entry, err = typedColumnAdapterDecodeGranuleMiss(part, cache, granuleKey, col, &partCol, singleBlockIdx, block, scratch)
@@ -14182,6 +14774,193 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 				scratch.batchHasBorrowedSlices = true
 				batch.Columns[i] = dst
 				continue
+			}
+
+			// Zero-copy contiguous part-column cache path: avoids per-granule
+			// memmove assembly and multi-shard locking on hot multi-granule
+			// scans while staying strictly within the read-only borrowed slice
+			// contract (scratch.batchHasBorrowedSlices = true).
+			if activeBlocks > 1 && rowCount > 0 {
+				partColKey := columnBlockCompactKey{
+					part:  compactPart,
+					colID: cachedColID,
+					kind:  columnBlockCacheKindPartCol,
+				}
+				if !prunedUsed {
+					elemBytes := int64(8)
+					if field.ValueType == ColumnStoreValueBool {
+						elemBytes = 1
+					}
+					estBytes := columnBlockCacheEntryOverheadBytes + int64(rowCount)*elemBytes
+					if field.Nullable {
+						estBytes += int64(rowCount) * 2
+					}
+					if estBytes <= cache.maxBytes/2 {
+						pe, ok := cache.getPartColCompactWithPartHash(partHash, partColKey)
+						if !ok {
+							var err error
+							pe, err = typedColumnAdapterDecodePartColMiss(part, cache, partHash, compactPart, cachedColID, col, &partCol, rowCount, scratch)
+							if err != nil {
+								return 0, false, err
+							}
+						}
+						if pe != nil && pe.rows == rowCount {
+							switch field.ValueType {
+							case ColumnStoreValueInt64:
+								dst.Int64s = pe.int64s
+							case ColumnStoreValueString:
+								dst.DictCodes = pe.int64s
+							case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+								dst.Float64s = pe.float64s
+							case ColumnStoreValueBool:
+								dst.Bools = pe.bools
+							}
+							dst.Valid = pe.valid
+							dst.Missing = pe.missing
+							scratch.batchHasBorrowedSlices = true
+							batch.Columns[i] = dst
+							continue
+						}
+					}
+				} else if pe, ok := cache.peekPartColCompactWithPartHash(partHash, partColKey); ok && pe != nil {
+					// Pruned multi-block scan hitting an already-resident PartCol:
+					// borrow a zero-copy subslice when kept blocks are contiguous.
+					firstStart := -1
+					prevEnd := -1
+					contiguous := true
+					totalKept := 0
+					for bi, keep := range keepBlock {
+						if !keep {
+							continue
+						}
+						desc := partCol.Blocks[bi].Descriptor
+						if desc.FirstRow < 0 || desc.FirstRow+desc.RowCount > pe.rows {
+							contiguous = false
+							break
+						}
+						if firstStart < 0 {
+							firstStart = desc.FirstRow
+						} else if desc.FirstRow != prevEnd {
+							contiguous = false
+						}
+						prevEnd = desc.FirstRow + desc.RowCount
+						totalKept += desc.RowCount
+					}
+					if contiguous && firstStart >= 0 && totalKept == rowCount {
+						switch field.ValueType {
+						case ColumnStoreValueInt64:
+							dst.Int64s = pe.int64s[firstStart:prevEnd:prevEnd]
+						case ColumnStoreValueString:
+							dst.DictCodes = pe.int64s[firstStart:prevEnd:prevEnd]
+						case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+							dst.Float64s = pe.float64s[firstStart:prevEnd:prevEnd]
+						case ColumnStoreValueBool:
+							dst.Bools = pe.bools[firstStart:prevEnd:prevEnd]
+						}
+						if pe.keptBlocksHaveInvalid(keepBlock) {
+							dst.Valid = pe.valid[firstStart:prevEnd:prevEnd]
+						}
+						if pe.keptBlocksHaveMissing(keepBlock) {
+							dst.Missing = pe.missing[firstStart:prevEnd:prevEnd]
+						}
+						scratch.batchHasBorrowedSlices = true
+						batch.Columns[i] = dst
+						continue
+					}
+					if firstStart >= 0 && totalKept == rowCount {
+						// Non-contiguous pruned multi-block scan hitting an
+						// already-resident PartCol: copy kept ranges directly
+						// from PartCol without per-granule shard locks or re-decode.
+						var (
+							pInts    []int64
+							pFlts    []float64
+							pBools   []bool
+							pValid   []bool
+							pMissing []bool
+						)
+						switch field.ValueType {
+						case ColumnStoreValueInt64, ColumnStoreValueString:
+							pInts = colScratch.int64s
+							if cap(pInts) < rowCount {
+								pInts = make([]int64, rowCount)
+							} else {
+								pInts = pInts[:rowCount]
+							}
+							colScratch.int64s = pInts
+						case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+							pFlts = colScratch.float64s
+							if cap(pFlts) < rowCount {
+								pFlts = make([]float64, rowCount)
+							} else {
+								pFlts = pFlts[:rowCount]
+							}
+							colScratch.float64s = pFlts
+						case ColumnStoreValueBool:
+							pBools = colScratch.bools
+							if cap(pBools) < rowCount {
+								pBools = make([]bool, rowCount)
+							} else {
+								pBools = pBools[:rowCount]
+							}
+							colScratch.bools = pBools
+						}
+						if pe.keptBlocksHaveInvalid(keepBlock) {
+							pValid = colScratch.valid
+							if cap(pValid) < rowCount {
+								pValid = make([]bool, rowCount)
+							} else {
+								pValid = pValid[:rowCount]
+							}
+							colScratch.valid = pValid
+						}
+						if pe.keptBlocksHaveMissing(keepBlock) {
+							pMissing = colScratch.missing
+							if cap(pMissing) < rowCount {
+								pMissing = make([]bool, rowCount)
+							} else {
+								pMissing = pMissing[:rowCount]
+							}
+							colScratch.missing = pMissing
+						}
+						off := 0
+						for bi, keep := range keepBlock {
+							if !keep {
+								continue
+							}
+							desc := partCol.Blocks[bi].Descriptor
+							s, e := desc.FirstRow, desc.FirstRow+desc.RowCount
+							switch field.ValueType {
+							case ColumnStoreValueInt64, ColumnStoreValueString:
+								copy(pInts[off:], pe.int64s[s:e])
+							case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+								copy(pFlts[off:], pe.float64s[s:e])
+							case ColumnStoreValueBool:
+								copy(pBools[off:], pe.bools[s:e])
+							}
+							if pValid != nil {
+								copy(pValid[off:], pe.valid[s:e])
+							}
+							if pMissing != nil {
+								copy(pMissing[off:], pe.missing[s:e])
+							}
+							off += desc.RowCount
+						}
+						switch field.ValueType {
+						case ColumnStoreValueInt64:
+							dst.Int64s = pInts
+						case ColumnStoreValueString:
+							dst.DictCodes = pInts
+						case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+							dst.Float64s = pFlts
+						case ColumnStoreValueBool:
+							dst.Bools = pBools
+						}
+						dst.Valid = pValid
+						dst.Missing = pMissing
+						batch.Columns[i] = dst
+						continue
+					}
+				}
 			}
 
 			// Multi-granule assembly from cached granules into worker-owned scratch.

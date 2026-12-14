@@ -4,17 +4,20 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 type cachingValueLogAppender struct {
-	db   *DB
-	lane *lane
+	db         *DB
+	lane       *lane
+	inflight   atomic.Int32
+	nextLaneRR atomic.Uint64
 }
 
 var _ backenddb.ValueLogAppender = (*cachingValueLogAppender)(nil)
@@ -40,15 +43,17 @@ func (a *cachingValueLogAppender) AppendValues(values [][]byte) ([]page.ValuePtr
 	if err != nil {
 		return nil, err
 	}
-	records := getValueLogRecords(len(values))
-	defer putValueLogRecordsNoClear(records)
-	for i := range values {
-		records[i] = valuelog.Record{
-			RID:   startRID + uint64(i),
-			Value: values[i],
+	var ptrs []page.ValuePtr
+	if len(values) == 1 {
+		var single [1]valuelog.Record
+		single[0] = valuelog.Record{
+			RID:   startRID,
+			Value: values[0],
 		}
+		ptrs, err = a.appendRecords(single[:])
+	} else {
+		ptrs, err = a.appendValuesSequential(startRID, values)
 	}
-	ptrs, err := a.appendRecords(records)
 	if err != nil {
 		return nil, err
 	}
@@ -61,6 +66,129 @@ func (a *cachingValueLogAppender) AppendValues(values [][]byte) ([]page.ValuePtr
 		return nil, fmt.Errorf("cachingdb: value-log appender returned %d ptrs for %d values", len(ptrs), len(values))
 	}
 	return ptrs, nil
+}
+
+// selectSequentialAppendStartLane chooses the starting lane for a full-width
+// sequential multi-record append. Single-caller and durabilitycut appends use
+// deterministic RID modulo laneCount; concurrent callers stagger their starting
+// lane across the lane ring so parallel append batches preserve full laneCount
+// compression parallelism without colliding on l.vlogMu in lockstep.
+func (a *cachingValueLogAppender) selectSequentialAppendStartLane(laneCount, startLane int, active int32) int {
+	if laneCount <= 1 || active <= 1 || durabilitycut.Enabled() {
+		return startLane
+	}
+	stride := laneCount / 4
+	if stride < 1 {
+		stride = 1
+	}
+	return int((a.nextLaneRR.Add(uint64(stride)) - uint64(stride)) % uint64(laneCount))
+}
+
+func (a *cachingValueLogAppender) appendValuesSequential(startRID uint64, values [][]byte) ([]page.ValuePtr, error) {
+	nativeLanes := a.db.nativeRootValueLogAppendLanesSnapshot()
+	laneCount := len(nativeLanes)
+	usesHotLaneMap := false
+	if laneCount == 0 {
+		if a.db.valueLogGenerationPolicy == uint8(backenddb.ValueLogGenerationHotWarmCold) && len(a.db.valueLogHotLanes) > 0 {
+			laneCount = len(a.db.valueLogHotLanes)
+			usesHotLaneMap = true
+		} else {
+			laneCount = len(a.db.lanes)
+		}
+	}
+	if usesHotLaneMap || laneCount <= 1 || len(values) <= 1 {
+		records := getValueLogRecords(len(values))
+		defer putValueLogRecordsNoClear(records)
+		for i := range values {
+			records[i] = valuelog.Record{
+				RID:   startRID + uint64(i),
+				Value: values[i],
+			}
+		}
+		return a.appendRecords(records)
+	}
+
+	resolveLane := func(laneIdx int) *lane {
+		if len(nativeLanes) > 0 {
+			return nativeLanes[laneIdx]
+		}
+		return &a.db.lanes[laneIdx]
+	}
+
+	active := a.inflight.Add(1)
+	defer a.inflight.Add(-1)
+
+	chunks := laneCount
+	if len(values) < chunks {
+		chunks = len(values)
+	}
+	startLane := a.selectSequentialAppendStartLane(laneCount, int((startRID-1)%uint64(laneCount)), active)
+
+	type strideBatch struct {
+		offset  int
+		laneIdx int
+		records []valuelog.Record
+		ptrs    []page.ValuePtr
+		err     error
+	}
+	var batchesInline [16]strideBatch
+	var batches []strideBatch
+	if chunks <= len(batchesInline) {
+		batches = batchesInline[:chunks]
+	} else {
+		batches = make([]strideBatch, chunks)
+	}
+	n := len(values)
+	for c := 0; c < chunks; c++ {
+		cnt := (n - c + chunks - 1) / chunks
+		recBuf := getValueLogRecordsCap(cnt)
+		for idx := c; idx < n; idx += chunks {
+			recBuf = append(recBuf, valuelog.Record{
+				RID:   startRID + uint64(idx),
+				Value: values[idx],
+			})
+		}
+		batches[c] = strideBatch{
+			offset:  c,
+			laneIdx: (startLane + c) % laneCount,
+			records: recBuf,
+		}
+	}
+	defer func() {
+		for i := range batches {
+			putValueLogRecordsNoClear(batches[i].records)
+			putValueLogPtrs(batches[i].ptrs)
+		}
+	}()
+	var wg sync.WaitGroup
+	for i := 1; i < len(batches); i++ {
+		b := &batches[i]
+		l := resolveLane(b.laneIdx)
+		wg.Add(1)
+		go func(b *strideBatch, l *lane) {
+			defer wg.Done()
+			b.ptrs, b.err = a.appendRecordsToLaneWithOptions(l, b.records, false)
+		}(b, l)
+	}
+	batches[0].ptrs, batches[0].err = a.appendRecordsToLaneWithOptions(resolveLane(batches[0].laneIdx), batches[0].records, false)
+	wg.Wait()
+
+	out := make([]page.ValuePtr, n)
+	for i := range batches {
+		b := &batches[i]
+		if b.err != nil {
+			return nil, b.err
+		}
+		if len(b.ptrs) != len(b.records) {
+			return nil, fmt.Errorf("cachingdb: value-log append writer %d returned %d ptrs for %d records", b.laneIdx, len(b.ptrs), len(b.records))
+		}
+		pos := b.offset
+		for _, ptr := range b.ptrs {
+			out[pos] = ptr
+			pos += chunks
+		}
+	}
+	return out, nil
 }
 
 func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]page.ValuePtr, error) {
@@ -120,10 +248,14 @@ func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]pa
 		}
 	}
 	if sequentialRIDs && !usesHotLaneMap {
+		active := a.inflight.Add(1)
+		defer a.inflight.Add(-1)
+
 		chunks := laneCount
 		if len(records) < chunks {
 			chunks = len(records)
 		}
+		startLane := a.selectSequentialAppendStartLane(laneCount, resolveLaneIdx(baseRID), active)
 		type strideBatch struct {
 			offset  int
 			laneIdx int
@@ -138,7 +270,6 @@ func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]pa
 		} else {
 			batches = make([]strideBatch, chunks)
 		}
-		startLane := resolveLaneIdx(baseRID)
 		n := len(records)
 		for c := 0; c < chunks; c++ {
 			cnt := (n - c + chunks - 1) / chunks
@@ -159,15 +290,16 @@ func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]pa
 			}
 		}()
 		var wg sync.WaitGroup
-		for i := range batches {
+		for i := 1; i < len(batches); i++ {
 			b := &batches[i]
 			l := resolveLane(b.laneIdx)
 			wg.Add(1)
 			go func(b *strideBatch, l *lane) {
 				defer wg.Done()
-				b.ptrs, b.err = a.appendRecordsToLane(l, b.records)
+				b.ptrs, b.err = a.appendRecordsToLaneWithOptions(l, b.records, false)
 			}(b, l)
 		}
+		batches[0].ptrs, batches[0].err = a.appendRecordsToLaneWithOptions(resolveLane(batches[0].laneIdx), batches[0].records, false)
 		wg.Wait()
 		out := make([]page.ValuePtr, n)
 		for i := range batches {
@@ -219,13 +351,19 @@ func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]pa
 		}
 	}()
 	var wg sync.WaitGroup
-	for _, b := range active {
+	allowPrepWorkers := len(active) == 1
+	for i := 1; i < len(active); i++ {
+		b := active[i]
 		l := resolveLane(b.laneIdx)
 		wg.Add(1)
 		go func(b *laneBatch, l *lane) {
 			defer wg.Done()
-			b.ptrs, b.err = a.appendRecordsToLane(l, b.records)
+			b.ptrs, b.err = a.appendRecordsToLaneWithOptions(l, b.records, false)
 		}(b, l)
+	}
+	if len(active) > 0 {
+		b := active[0]
+		b.ptrs, b.err = a.appendRecordsToLaneWithOptions(resolveLane(b.laneIdx), b.records, allowPrepWorkers)
 	}
 	wg.Wait()
 	out := make([]page.ValuePtr, len(records))
@@ -244,6 +382,10 @@ func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]pa
 }
 
 func (a *cachingValueLogAppender) appendRecordsToLane(l *lane, records []valuelog.Record) ([]page.ValuePtr, error) {
+	return a.appendRecordsToLaneWithOptions(l, records, true)
+}
+
+func (a *cachingValueLogAppender) appendRecordsToLaneWithOptions(l *lane, records []valuelog.Record, allowPrepWorkers bool) ([]page.ValuePtr, error) {
 	if l == nil {
 		return nil, errWALUnavailable
 	}
@@ -263,12 +405,12 @@ func (a *cachingValueLogAppender) appendRecordsToLane(l *lane, records []valuelo
 	const offLockBlockPrep = true
 	if a.db.nativeBuildUseStagedDict.Load() && a.db.dictCurrentCached.Load() == 0 {
 		if stagedID, stagedBytes := a.db.loadStagedBootstrapDict(); stagedID != 0 && len(stagedBytes) > 0 {
-			ptrs, err = a.db.appendValueLogObservedWithOptions(l, stagedID, stagedBytes, records, journalDurabilityNone, nil, autoFlushDeferred, offLockBlockPrep)
+			ptrs, err = a.db.appendValueLogObservedWithWorkerOptions(l, stagedID, stagedBytes, records, journalDurabilityNone, nil, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 		} else {
-			ptrs, err = a.db.appendValueLogForRecordsBuffered(l, records, journalDurabilityNone, autoFlushDeferred, offLockBlockPrep)
+			ptrs, err = a.db.appendValueLogForRecordsBufferedWithWorkers(l, records, journalDurabilityNone, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 		}
 	} else {
-		ptrs, err = a.db.appendValueLogForRecordsBuffered(l, records, journalDurabilityNone, autoFlushDeferred, offLockBlockPrep)
+		ptrs, err = a.db.appendValueLogForRecordsBufferedWithWorkers(l, records, journalDurabilityNone, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 	}
 	l.nativeRootAppendWallNs.Add(uint64(time.Since(start).Nanoseconds()))
 	if err != nil {
@@ -450,12 +592,18 @@ func (db *DB) flushValueLogLaneForExternalRefFileIDs(l *lane, fileIDs []uint32, 
 	}
 	if l.vlogDirSyncPending {
 		dir := db.valueLogDirForLane(l)
-		resource := durabilitycut.ResourceValueLog
-		if db.isLeafLogAppendLane(l) {
-			resource = durabilitycut.ResourceOuterLeaf
-		}
-		if err := db.syncValueLogDirStrict(dir, resource); err != nil {
-			return activeFileID, err
+		if !durabilitycut.Enabled() {
+			if err := db.syncValueLogDirCoalesced(dir); err != nil {
+				return activeFileID, err
+			}
+		} else {
+			resource := durabilitycut.ResourceValueLog
+			if db.isLeafLogAppendLane(l) {
+				resource = durabilitycut.ResourceOuterLeaf
+			}
+			if err := db.syncValueLogDirStrict(dir, resource); err != nil {
+				return activeFileID, err
+			}
 		}
 		l.vlogDirSyncPending = false
 		if len(l.vlogUnsyncedRotatedPaths) == 0 {

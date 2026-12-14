@@ -536,10 +536,20 @@ func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic
 	}
 	// Preserve the original captured endpoint before the flush consumes frontier.
 	through := rootpublication.SealedPrefix{LogicalSequence: frontier.frozenLogicalSeq, CanonicalLSN: frontier.frozenCommandLSN}
-	// COW admits only the canonical command-WAL and NoWAL cached profiles. Their
-	// value log is independent persistent storage, synced before root coverage.
-	if err = db.checkpointFlushValueLogLanes(); err != nil {
-		return err
+	// Pressure-only drains can wake immediately after an explicit checkpoint
+	// already sealed and retired the frontier. Skip redundant value-log lane
+	// fdatasync barriers when there is no unsealed frozen cut to publish.
+	skipPressureNoopVlogFlush := pressureOnly &&
+		!durabilitycut.Enabled() &&
+		len(frontier.frozen) == 0 &&
+		(db.cow.prefix == nil || through == db.cow.prefix.LogicalFrontiers().S) &&
+		!db.backendHasPendingStagedSystemOps()
+	if !skipPressureNoopVlogFlush {
+		// COW admits only the canonical command-WAL and NoWAL cached profiles. Their
+		// value log is independent persistent storage, synced before root coverage.
+		if err = db.checkpointFlushValueLogLanes(); err != nil {
+			return err
+		}
 	}
 	var publish checkpointCommandWALPublish
 	if hook := db.testBeforeCheckpointFrontierDrain; hook != nil {

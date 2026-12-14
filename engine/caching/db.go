@@ -2893,14 +2893,65 @@ func (db *DB) syncDeferredRotatedValueLogMuHeld(l *lane, syncPath valueLogSyncPa
 	}
 	if l.vlogDirSyncPending {
 		dir := db.valueLogDirForLane(l)
-		resource := durabilitycut.ResourceValueLog
-		if db.isLeafLogAppendLane(l) {
-			resource = durabilitycut.ResourceOuterLeaf
-		}
-		if err := db.syncValueLogDirStrict(dir, resource); err != nil {
-			return err
+		if !durabilitycut.Enabled() {
+			if err := db.syncValueLogDirCoalesced(dir); err != nil {
+				return err
+			}
+		} else {
+			resource := durabilitycut.ResourceValueLog
+			if db.isLeafLogAppendLane(l) {
+				resource = durabilitycut.ResourceOuterLeaf
+			}
+			if err := db.syncValueLogDirStrict(dir, resource); err != nil {
+				return err
+			}
 		}
 		l.vlogDirSyncPending = false
+	}
+	if len(l.vlogUnsyncedRotatedPaths) == 0 && !l.vlogDirSyncPending {
+		l.vlogDeferredRotationSyncPending.Store(false)
+	}
+	return nil
+}
+
+// syncDeferredRotatedFilesOnlyMuHeld syncs any deferred rotated closed segment
+// files for l while leaving l.vlogDirSyncPending to be coalesced after active
+// writer sync completes. Caller holds l.vlogMu.
+func (db *DB) syncDeferredRotatedFilesOnlyMuHeld(l *lane, syncPath valueLogSyncPath) error {
+	if db == nil || l == nil || db.relaxedSync || len(l.vlogUnsyncedRotatedPaths) == 0 {
+		return nil
+	}
+	fileIDs := make([]uint32, 0, len(l.vlogUnsyncedRotatedPaths))
+	for id := range l.vlogUnsyncedRotatedPaths {
+		fileIDs = append(fileIDs, id)
+	}
+	sort.Slice(fileIDs, func(i, j int) bool { return fileIDs[i] < fileIDs[j] })
+	for _, id := range fileIDs {
+		path := l.vlogUnsyncedRotatedPaths[id]
+		if path == "" {
+			delete(l.vlogUnsyncedRotatedPaths, id)
+			continue
+		}
+		start := time.Now()
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				delete(l.vlogUnsyncedRotatedPaths, id)
+				continue
+			}
+			db.observeValueLogSync(syncPath, 0, time.Since(start), err)
+			return err
+		}
+		syncErr := db.syncRotatedValueLogFile(f)
+		closeErr := f.Close()
+		if syncErr == nil {
+			syncErr = closeErr
+		}
+		db.observeValueLogSync(syncPath, 0, time.Since(start), syncErr)
+		if syncErr != nil {
+			return syncErr
+		}
+		delete(l.vlogUnsyncedRotatedPaths, id)
 	}
 	if len(l.vlogUnsyncedRotatedPaths) == 0 && !l.vlogDirSyncPending {
 		l.vlogDeferredRotationSyncPending.Store(false)
@@ -2913,19 +2964,23 @@ func (db *DB) flushPendingValueLogLanes(syncLanes bool, syncPath valueLogSyncPat
 		return nil
 	}
 	actualSync := syncLanes && !db.relaxedSync
-	flushLane := func(l *lane) error {
+	durabilityCut := durabilitycut.Enabled()
+	flushLane := func(l *lane, deferDirSync bool) (dirToSync string, dirSyncSeq int, err error) {
 		if !l.vlogDirty.Load() && !(actualSync && (l.vlogSyncPending.Load() || l.vlogDeferredRotationSyncPending.Load())) {
-			return nil
+			return "", 0, nil
 		}
 		waitStart := time.Now()
 		l.vlogMu.Lock()
 		waited := time.Since(waitStart)
 		w := l.vlog
-		var err error
 		syncDeferred := actualSync && (l.vlogDeferredRotationSyncPending.Load() || len(l.vlogUnsyncedRotatedPaths) > 0 || l.vlogDirSyncPending)
 		syncBoundary := actualSync && l.vlogSyncPending.Load()
 		if syncDeferred {
-			err = db.syncDeferredRotatedValueLogMuHeld(l, syncPath)
+			if durabilityCut {
+				err = db.syncDeferredRotatedValueLogMuHeld(l, syncPath)
+			} else {
+				err = db.syncDeferredRotatedFilesOnlyMuHeld(l, syncPath)
+			}
 		}
 		if err == nil && w != nil {
 			if syncBoundary {
@@ -2936,6 +2991,21 @@ func (db *DB) flushPendingValueLogLanes(syncLanes bool, syncPath valueLogSyncPat
 				err = w.Flush()
 			}
 		}
+		if err == nil && !durabilityCut && actualSync && l.vlogDirSyncPending {
+			dir := db.valueLogDirForLane(l)
+			if deferDirSync {
+				dirToSync = dir
+				dirSyncSeq = l.vlogSeq
+			} else {
+				err = db.syncValueLogDirCoalesced(dir)
+				if err == nil {
+					l.vlogDirSyncPending = false
+					if len(l.vlogUnsyncedRotatedPaths) == 0 {
+						l.vlogDeferredRotationSyncPending.Store(false)
+					}
+				}
+			}
+		}
 		if err == nil {
 			l.vlogDirty.Store(false)
 			if syncBoundary || db.relaxedSync {
@@ -2944,7 +3014,7 @@ func (db *DB) flushPendingValueLogLanes(syncLanes bool, syncPath valueLogSyncPat
 			l.backendReadFlushedSeq.Store(l.backendReadDirtySeq.Load())
 		}
 		l.vlogMu.Unlock()
-		return err
+		return dirToSync, dirSyncSeq, err
 	}
 	var pendingInline [16]*lane
 	pending := pendingInline[:0]
@@ -2962,25 +3032,66 @@ func (db *DB) flushPendingValueLogLanes(syncLanes bool, syncPath valueLogSyncPat
 	if len(pending) == 0 {
 		return nil
 	}
-	if len(pending) == 1 || durabilitycut.Enabled() {
+	if len(pending) == 1 || durabilityCut {
 		for _, l := range pending {
-			if err := flushLane(l); err != nil {
+			if _, _, err := flushLane(l, false); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 	errs := make([]error, len(pending))
+	dirsToSync := make([]string, len(pending))
+	dirSyncSeqs := make([]int, len(pending))
 	var wg sync.WaitGroup
 	wg.Add(len(pending))
 	for i, l := range pending {
 		go func(idx int, ln *lane) {
 			defer wg.Done()
-			errs[idx] = flushLane(ln)
+			dirsToSync[idx], dirSyncSeqs[idx], errs[idx] = flushLane(ln, true)
 		}(i, l)
 	}
 	wg.Wait()
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	// Sync each unique directory once after all lane data syncs complete,
+	// avoiding 16-way mutex contention on coalescedDirSyncEntry and ensuring
+	// a single fsync(dir) covers every newly created/rotated segment.
+	var syncedDir string
+	var syncedDirs map[string]struct{}
+	for i, dir := range dirsToSync {
+		if dir == "" {
+			continue
+		}
+		alreadySynced := dir == syncedDir
+		if !alreadySynced && syncedDirs != nil {
+			_, alreadySynced = syncedDirs[dir]
+		}
+		if !alreadySynced {
+			if err := db.syncValueLogDirCoalesced(dir); err != nil {
+				return err
+			}
+			if syncedDir == "" {
+				syncedDir = dir
+			} else {
+				if syncedDirs == nil {
+					syncedDirs = map[string]struct{}{syncedDir: {}}
+				}
+				syncedDirs[dir] = struct{}{}
+			}
+		}
+		l := pending[i]
+		l.vlogMu.Lock()
+		if l.vlogSeq == dirSyncSeqs[i] {
+			l.vlogDirSyncPending = false
+			if len(l.vlogUnsyncedRotatedPaths) == 0 {
+				l.vlogDeferredRotationSyncPending.Store(false)
+			}
+		}
+		l.vlogMu.Unlock()
+	}
+	return nil
 }
 
 func (db *DB) checkpointFlushValueLogLanes() error {
@@ -3306,15 +3417,23 @@ func (db *DB) appendValueLogForRecordsObserved(l *lane, records []valuelog.Recor
 }
 
 func (db *DB) appendValueLogForRecordsBuffered(l *lane, records []valuelog.Record, durability journalDurability, autoFlushDeferred bool, offLockBlockPrep bool) ([]page.ValuePtr, error) {
-	return db.appendValueLogForRecordsWithOptions(l, records, durability, nil, autoFlushDeferred, offLockBlockPrep)
+	return db.appendValueLogForRecordsWithWorkerOptions(l, records, durability, nil, autoFlushDeferred, offLockBlockPrep, true)
+}
+
+func (db *DB) appendValueLogForRecordsBufferedWithWorkers(l *lane, records []valuelog.Record, durability journalDurability, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool) ([]page.ValuePtr, error) {
+	return db.appendValueLogForRecordsWithWorkerOptions(l, records, durability, nil, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 }
 
 func (db *DB) appendValueLogForRecordsWithOptions(l *lane, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool) ([]page.ValuePtr, error) {
+	return db.appendValueLogForRecordsWithWorkerOptions(l, records, durability, observer, autoFlushDeferred, offLockBlockPrep, true)
+}
+
+func (db *DB) appendValueLogForRecordsWithWorkerOptions(l *lane, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool) ([]page.ValuePtr, error) {
 	if len(records) == 0 {
 		return nil, nil
 	}
 	if db != nil && db.dictStore == nil {
-		return db.appendValueLogObservedWithOptions(l, 0, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep)
+		return db.appendValueLogObservedWithWorkerOptions(l, 0, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 	}
 	if observer != nil {
 		if _, ok := db.dictStore.(cowDictionaryReadProvider); !ok {
@@ -3324,7 +3443,7 @@ func (db *DB) appendValueLogForRecordsWithOptions(l *lane, records []valuelog.Re
 		if err != nil {
 			return nil, err
 		}
-		return db.appendValueLogObservedWithOptions(l, id, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep)
+		return db.appendValueLogObservedWithWorkerOptions(l, id, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 	}
 	ranges := db.valueLogDictClassRangesForRecords(records)
 	if len(ranges) == 0 {
@@ -3365,7 +3484,7 @@ func (db *DB) appendValueLogForRecordsWithOptions(l *lane, records []valuelog.Re
 		if err != nil {
 			return nil, err
 		}
-		return db.appendValueLogObservedWithOptions(l, dictID, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep)
+		return db.appendValueLogObservedWithWorkerOptions(l, dictID, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 	}
 	// Highly alternating class layouts can explode contiguous ranges and
 	// degrade batching. Re-pack by class to bound append calls.
@@ -3399,7 +3518,7 @@ func (db *DB) appendValueLogForRecordsWithOptions(l *lane, records []valuelog.Re
 				putValueLogPtrs(ptrs)
 				return nil, err
 			}
-			segPtrs, err := db.appendValueLogObservedWithOptions(l, dictID, nil, recs, durability, observer, autoFlushDeferred, offLockBlockPrep)
+			segPtrs, err := db.appendValueLogObservedWithWorkerOptions(l, dictID, nil, recs, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 			if err != nil {
 				putValueLogPtrs(ptrs)
 				return nil, err
@@ -3427,7 +3546,7 @@ func (db *DB) appendValueLogForRecordsWithOptions(l *lane, records []valuelog.Re
 			putValueLogPtrs(ptrs)
 			return nil, err
 		}
-		segPtrs, err := db.appendValueLogObservedWithOptions(l, dictID, nil, records[r.start:r.end], durability, observer, autoFlushDeferred, offLockBlockPrep)
+		segPtrs, err := db.appendValueLogObservedWithWorkerOptions(l, dictID, nil, records[r.start:r.end], durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 		if err != nil {
 			putValueLogPtrs(ptrs)
 			return nil, err
@@ -19157,6 +19276,44 @@ func (db *DB) prepareAppendFramesWithOffLockBlockPrep(
 	wallStart time.Time,
 	allowOffLockBlockPrep bool,
 ) ([]preparedDictFrame, int64, error) {
+	return db.prepareAppendFramesWithOptions(
+		l,
+		dictID,
+		dict,
+		records,
+		k,
+		rawLimit,
+		rawPayloadBytes,
+		writeMode,
+		resetBlockCompressionHints,
+		blockCodec,
+		ioNsPerStoredByte,
+		encodeNsPerRawByte,
+		safetyMargin,
+		wallStart,
+		allowOffLockBlockPrep,
+		true,
+	)
+}
+
+func (db *DB) prepareAppendFramesWithOptions(
+	l *lane,
+	dictID uint64,
+	dict []byte,
+	records []valuelog.Record,
+	k int,
+	rawLimit int,
+	rawPayloadBytes int,
+	writeMode vlogCompressionWriteMode,
+	resetBlockCompressionHints bool,
+	blockCodec valuelog.BlockCodec,
+	ioNsPerStoredByte float64,
+	encodeNsPerRawByte float64,
+	safetyMargin float64,
+	wallStart time.Time,
+	allowOffLockBlockPrep bool,
+	allowPrepWorkers bool,
+) ([]preparedDictFrame, int64, error) {
 	if len(records) == 0 {
 		return nil, 0, nil
 	}
@@ -19171,7 +19328,7 @@ func (db *DB) prepareAppendFramesWithOffLockBlockPrep(
 	}
 	leafLogAppend := db.isLeafLogAppendLane(l)
 	offLockBlockPrep := leafLogAppend || allowOffLockBlockPrep
-	if blockCompression && !offLockBlockPrep && !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes) {
+	if blockCompression && !offLockBlockPrep && (!allowPrepWorkers || !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes)) {
 		// The direct writer owns small/unprepared block batches; avoid scanning
 		// their byte boundaries once here and again during append.
 		return nil, 0, nil
@@ -19189,7 +19346,7 @@ func (db *DB) prepareAppendFramesWithOffLockBlockPrep(
 	if frameCount <= 0 {
 		return nil, 0, nil
 	}
-	useWorkers := db.shouldUseVlogDictPrepWorkers(l, frameCount, rawPayloadBytes)
+	useWorkers := allowPrepWorkers && db.shouldUseVlogDictPrepWorkers(l, frameCount, rawPayloadBytes)
 	if blockCompression && !offLockBlockPrep && !useWorkers {
 		// The writer owns persistent block-compression backoff. Keep small batches
 		// there rather than resetting pooled-preparer hints between calls.
@@ -19401,19 +19558,28 @@ func (db *DB) appendValueLogObservedWithAutoFlush(l *lane, dictID uint64, dict [
 }
 
 func (db *DB) appendValueLogObservedWithOptions(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool) ([]page.ValuePtr, error) {
-	ptrs, _, err := db.appendValueLogInternalObservedWithOptions(l, dictID, dict, records, durability, nil, observer, autoFlushDeferred, offLockBlockPrep)
+	ptrs, _, err := db.appendValueLogInternalObservedWithWorkerOptions(l, dictID, dict, records, durability, nil, observer, autoFlushDeferred, offLockBlockPrep, true)
+	return ptrs, err
+}
+
+func (db *DB) appendValueLogObservedWithWorkerOptions(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool) ([]page.ValuePtr, error) {
+	ptrs, _, err := db.appendValueLogInternalObservedWithWorkerOptions(l, dictID, dict, records, durability, nil, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
 	return ptrs, err
 }
 
 func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, capture *stableOuterLeafCapture, observer valuelog.ProducedFrameObserver) ([]page.ValuePtr, *rootpublication.StableResourceSet, error) {
-	return db.appendValueLogInternalObservedWithOptions(l, dictID, dict, records, durability, capture, observer, true, false)
+	return db.appendValueLogInternalObservedWithWorkerOptions(l, dictID, dict, records, durability, capture, observer, true, false, true)
 }
 
 func (db *DB) appendValueLogInternalObservedWithAutoFlush(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, capture *stableOuterLeafCapture, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool) ([]page.ValuePtr, *rootpublication.StableResourceSet, error) {
-	return db.appendValueLogInternalObservedWithOptions(l, dictID, dict, records, durability, capture, observer, autoFlushDeferred, false)
+	return db.appendValueLogInternalObservedWithWorkerOptions(l, dictID, dict, records, durability, capture, observer, autoFlushDeferred, false, true)
 }
 
 func (db *DB) appendValueLogInternalObservedWithOptions(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, capture *stableOuterLeafCapture, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool) ([]page.ValuePtr, *rootpublication.StableResourceSet, error) {
+	return db.appendValueLogInternalObservedWithWorkerOptions(l, dictID, dict, records, durability, capture, observer, autoFlushDeferred, offLockBlockPrep, true)
+}
+
+func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, capture *stableOuterLeafCapture, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool) ([]page.ValuePtr, *rootpublication.StableResourceSet, error) {
 	if len(records) == 0 {
 		if capture == nil {
 			return nil, nil, nil
@@ -19698,7 +19864,7 @@ func (db *DB) appendValueLogInternalObservedWithOptions(l *lane, dictID uint64, 
 	}
 	rawLimit := db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, retainedStorageFirstBatch || valueLogRecordsLookRetainedJSONLike(records))
 	recordBlockK := !retainedStorageFirstBatch && db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, false) > 0
-	preparedDictFrames, prepEncodeWallNs, prepareErr := db.prepareAppendFramesWithOffLockBlockPrep(
+	preparedDictFrames, prepEncodeWallNs, prepareErr := db.prepareAppendFramesWithOptions(
 		l,
 		dictID,
 		dict,
@@ -19714,6 +19880,7 @@ func (db *DB) appendValueLogInternalObservedWithOptions(l *lane, dictID uint64, 
 		safetyMargin,
 		wallStart,
 		offLockBlockPrep,
+		allowPrepWorkers,
 	)
 	if prepareErr != nil {
 		return nil, nil, prepareErr
@@ -20175,6 +20342,24 @@ func (db *DB) appendValueLogInternalObservedWithOptions(l *lane, dictID uint64, 
 		case journalDurabilitySync:
 			start := time.Now()
 			err = w.Sync()
+			if err == nil && l.vlogDirSyncPending && !db.relaxedSync {
+				dir := db.valueLogDirForLane(l)
+				if !durabilitycut.Enabled() {
+					err = db.syncValueLogDirCoalesced(dir)
+				} else {
+					resource := durabilitycut.ResourceValueLog
+					if db.isLeafLogAppendLane(l) {
+						resource = durabilitycut.ResourceOuterLeaf
+					}
+					err = db.syncValueLogDirStrict(dir, resource)
+				}
+				if err == nil {
+					l.vlogDirSyncPending = false
+					if len(l.vlogUnsyncedRotatedPaths) == 0 {
+						l.vlogDeferredRotationSyncPending.Store(false)
+					}
+				}
+			}
 			if err == nil {
 				db.recordValueLogMaterializationSyncCoverageMuHeld(l, w)
 			}
@@ -20924,6 +21109,24 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 		case journalDurabilitySync:
 			start := time.Now()
 			err = w.Sync()
+			if err == nil && l.vlogDirSyncPending && !db.relaxedSync {
+				dir := db.valueLogDirForLane(l)
+				if !durabilitycut.Enabled() {
+					err = db.syncValueLogDirCoalesced(dir)
+				} else {
+					resource := durabilitycut.ResourceValueLog
+					if db.isLeafLogAppendLane(l) {
+						resource = durabilitycut.ResourceOuterLeaf
+					}
+					err = db.syncValueLogDirStrict(dir, resource)
+				}
+				if err == nil {
+					l.vlogDirSyncPending = false
+					if len(l.vlogUnsyncedRotatedPaths) == 0 {
+						l.vlogDeferredRotationSyncPending.Store(false)
+					}
+				}
+			}
 			if err == nil {
 				db.recordValueLogMaterializationSyncCoverageMuHeld(l, w)
 			}
@@ -21542,6 +21745,13 @@ func (s *cowGenerationPressureLoopState) maintain(db *DB) {
 		if hook := db.testOnCOWGenerationBurstDeferred; hook != nil {
 			hook()
 		}
+		return
+	}
+	if db.checkpointing.Load() {
+		// An explicit or automatic checkpoint already owns flushMu and is
+		// materializing the frontier; avoid blocking on flushMu and racing
+		// post-checkpoint fallback refresh with a redundant empty pressure pass.
+		s.armRetry()
 		return
 	}
 	retry, allocation := db.maintainCOWGenerationPressure()
@@ -32144,6 +32354,10 @@ func (db *DB) valueLogDirSyncEntry(dir string) *coalescedDirSyncEntry {
 	return entry
 }
 
+func noopValueLogDirSync(string) error {
+	return nil
+}
+
 func (db *DB) syncValueLogDirCoalesced(dir string) error {
 	if runtime.GOOS == "windows" || dir == "" {
 		return nil
@@ -32338,7 +32552,17 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 				w, err = valuelog.NewWriterWithStableResourcePinRegistry(path, fileID, db.valueLogIdentityPins)
 			}
 		} else if db.isSharedNativeRootValueLogAppendLane(l) && !durabilitycut.Enabled() {
-			w, err = valuelog.NewWriterWithMetadataAndDirSync(path, fileID, db.valueLogIdentityPins.MetadataOwner(), db.syncValueLogDirCoalesced)
+			dirSyncFn := db.syncValueLogDirCoalesced
+			if db.valueLogDirSyncFn == nil {
+				if db.relaxedSync {
+					dirSyncFn = noopValueLogDirSync
+				} else if db.externalCommandWAL {
+					dirSyncFn = noopValueLogDirSync
+					deferredRotationSync = true
+					deferredRotationDirSync = true
+				}
+			}
+			w, err = valuelog.NewWriterWithMetadataAndDirSync(path, fileID, db.valueLogIdentityPins.MetadataOwner(), dirSyncFn)
 		} else {
 			w, err = valuelog.NewWriterWithMetadata(path, fileID, db.valueLogIdentityPins.MetadataOwner())
 		}

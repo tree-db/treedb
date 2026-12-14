@@ -718,6 +718,72 @@ func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testin
 	if after < 4<<20 || after != before {
 		t.Fatalf("expected floor 4 MiB to prevent evicting 3 MiB victim: before=%d after=%d", before, after)
 	}
+
+	// Sub-case: a cold oversized tail entry followed by a smaller cold entry in
+	// the same shard (both below the cold watermark) must skip the oversized
+	// tail and still evict the smaller entry.
+	t.Run("skips_oversized_tail_and_evicts_smaller_cold_entry", func(t *testing.T) {
+		c2 := newColumnBlockCache(1 << 20) // 4 shards
+		defer c2.Close()
+
+		pkBig := i5BlockCachePartKey("/tmp/w12_skip", "ns", 1, 0)
+		if !c2.putGranule(pkBig, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (180<<10)/8), nil, nil)) {
+			t.Fatalf("put big failed")
+		}
+		// Find which shard holds pkBig so pkSmall lands in the exact same shard.
+		bigShard := -1
+		for si := range c2.shards {
+			if c2.shards[si].usedBytes > 0 {
+				bigShard = si
+				break
+			}
+		}
+		if bigShard < 0 {
+			t.Fatalf("failed to locate shard for pkBig")
+		}
+		var pkSmall columnBlockPartKey
+		for cand := uint32(2); cand < 256; cand++ {
+			pk := i5BlockCachePartKey("/tmp/w12_skip", "ns", cand, 0)
+			cp := c2.internPartKey(pk)
+			cid := c2.cols.intern("c")
+			k := columnBlockCompactKey{part: cp, colID: cid, kind: columnBlockCacheKindGranule}
+			if c2.shardIndexCompactWithPartHash(hashColumnBlockPartPrefix(cp), k) == bigShard {
+				pkSmall = pk
+				break
+			}
+		}
+		if !c2.putGranule(pkSmall, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (30<<10)/8), nil, nil)) {
+			t.Fatalf("put small failed")
+		}
+		// Populate newer oversized (> 44 KiB) entries in other shards so the
+		// median tail watermark is strictly above pkSmall's lastAccess and
+		// pkSmall is the ONLY entry that fits within the 44 KiB floor allowance.
+		otherShardsSeen := make(map[int]bool)
+		for cand := uint32(500); cand < 550 && len(otherShardsSeen) < 3; cand++ {
+			pk := i5BlockCachePartKey("/tmp/w12_skip", "ns", cand, 0)
+			cp := c2.internPartKey(pk)
+			cid := c2.cols.intern("c")
+			k := columnBlockCompactKey{part: cp, colID: cid, kind: columnBlockCacheKindGranule}
+			si := c2.shardIndexCompactWithPartHash(hashColumnBlockPartPrefix(cp), k)
+			if si == bigShard || otherShardsSeen[si] {
+				continue
+			}
+			otherShardsSeen[si] = true
+			if !c2.putGranule(pk, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (64<<10)/8), nil, nil)) {
+				t.Fatalf("put other shard %d failed", si)
+			}
+		}
+		freed := c2.evictColdBytes(44<<10, 44<<10)
+		if freed < 30<<10 || freed > 44<<10 {
+			t.Fatalf("expected to skip 180 KiB tail and evict 30 KiB entry, got freed=%d", freed)
+		}
+		if _, ok := c2.getGranule(pkBig, "c", 0); !ok {
+			t.Fatalf("oversized 180 KiB tail should remain resident")
+		}
+		if _, ok := c2.getGranule(pkSmall, "c", 0); ok {
+			t.Fatalf("smaller 30 KiB cold entry should have been evicted")
+		}
+	})
 }
 
 func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {
@@ -868,8 +934,10 @@ func TestColumnBlockCache_W12_PartColMissingMaskNilForCleanBlocks(t *testing.T) 
 		vals := map[string]columnDeclaredValue{
 			"id": {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i)},
 		}
-		// Only row 0 (in block 0) is missing; all rows in block 1 are present.
-		if i > 0 {
+		// Row 0 is missing, row 1 is explicit null; all rows in block 1 are valid and present.
+		if i == 1 {
+			vals["opt"] = columnDeclaredValue{Type: ColumnStoreValueInt64, Present: true, Null: true}
+		} else if i > 1 {
 			vals["opt"] = columnDeclaredValue{Type: ColumnStoreValueInt64, Present: true, Int64: int64(i * 10)}
 		}
 		rows[i] = typedColumnAdapterRow{PrimaryID: int64(i), Values: vals}
@@ -915,8 +983,11 @@ func TestColumnBlockCache_W12_PartColMissingMaskNilForCleanBlocks(t *testing.T) 
 	if blk1Batch.Columns[1].Missing != nil {
 		t.Fatalf("clean block 1 scan expected Missing == nil, got len=%d", len(blk1Batch.Columns[1].Missing))
 	}
+	if blk1Batch.Columns[1].Valid != nil {
+		t.Fatalf("clean block 1 scan expected Valid == nil, got len=%d", len(blk1Batch.Columns[1].Valid))
+	}
 
-	// 3. Single-block projected scan of dirty block 0 must emit non-nil Missing.
+	// 3. Single-block projected scan of dirty block 0 must emit non-nil Missing and Valid.
 	blk0Batch := ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount, Columns: make([]ProjectedColumnSlice, len(names))}
 	if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, make(map[string][]int64), new([]string), []bool{true, false}, &blk0Batch, cache, pk, true, &scratch); err != nil {
 		t.Fatalf("block 0 scan: %v", err)
@@ -924,8 +995,11 @@ func TestColumnBlockCache_W12_PartColMissingMaskNilForCleanBlocks(t *testing.T) 
 	if blk0Batch.Columns[1].Missing == nil || !blk0Batch.Columns[1].Missing[0] {
 		t.Fatalf("dirty block 0 scan expected Missing[0]=true, got %v", blk0Batch.Columns[1].Missing)
 	}
+	if blk0Batch.Columns[1].Valid == nil || blk0Batch.Columns[1].Valid[0] || blk0Batch.Columns[1].Valid[1] || !blk0Batch.Columns[1].Valid[2] {
+		t.Fatalf("dirty block 0 scan expected Valid[0]=false, Valid[1]=false, Valid[2]=true, got %v", blk0Batch.Columns[1].Valid)
+	}
 
-	// 4. Zero-copy granule visitor must emit Missing != nil on block 0 and Missing == nil on block 1.
+	// 4. Zero-copy granule visitor must emit non-nil Missing/Valid on block 0 and nil Missing/Valid on block 1.
 	var zcBatch ProjectedColumnBatch
 	blkIdx := 0
 	res, err := typedColumnAdapterScanZeroCopyGranulesWithCache(
@@ -937,9 +1011,15 @@ func TestColumnBlockCache_W12_PartColMissingMaskNilForCleanBlocks(t *testing.T) 
 				if b.Columns[1].Missing == nil || !b.Columns[1].Missing[0] {
 					return fmt.Errorf("zc block 0 expected Missing[0]=true, got %v", b.Columns[1].Missing)
 				}
+				if b.Columns[1].Valid == nil || b.Columns[1].Valid[0] || b.Columns[1].Valid[1] || !b.Columns[1].Valid[2] {
+					return fmt.Errorf("zc block 0 expected Valid[0]=false,Valid[1]=false,Valid[2]=true")
+				}
 			} else if blkIdx == 1 {
 				if b.Columns[1].Missing != nil {
 					return fmt.Errorf("zc block 1 expected Missing == nil, got len=%d", len(b.Columns[1].Missing))
+				}
+				if b.Columns[1].Valid != nil {
+					return fmt.Errorf("zc block 1 expected Valid == nil, got len=%d", len(b.Columns[1].Valid))
 				}
 			}
 			blkIdx++

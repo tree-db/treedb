@@ -1297,8 +1297,32 @@ type columnBlockCachedGranule struct {
 	bools            []bool
 	valid            []bool   // nil when every row in the granule is valid
 	missing          []bool   // nil when no row in the granule is missing
+	invalidBlockMask []uint64 // per-block bitset for PartCol entries when valid != nil
 	missingBlockMask []uint64 // per-block bitset for PartCol entries when missing != nil
 	approxBytes      int64
+}
+
+func (g *columnBlockCachedGranule) blockHasInvalid(bi int) bool {
+	if g == nil || g.valid == nil {
+		return false
+	}
+	w := bi >> 6
+	if bi < 0 || w >= len(g.invalidBlockMask) {
+		return true
+	}
+	return (g.invalidBlockMask[w] & (uint64(1) << uint(bi&63))) != 0
+}
+
+func (g *columnBlockCachedGranule) keptBlocksHaveInvalid(keepBlock []bool) bool {
+	if g == nil || g.valid == nil {
+		return false
+	}
+	for bi, keep := range keepBlock {
+		if keep && g.blockHasInvalid(bi) {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *columnBlockCachedGranule) blockHasMissing(bi int) bool {
@@ -2920,10 +2944,11 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 					break
 				}
 				victimBytes := shard.slots[victimIdx].bytes
-				if maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed {
-					break
-				}
 				prev := shard.slots[victimIdx].prev
+				if maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed {
+					victimIdx = prev
+					continue
+				}
 				victimKey := shard.slots[victimIdx].key
 				shard.removeLocked(victimIdx)
 				delete(shard.entries, victimKey)

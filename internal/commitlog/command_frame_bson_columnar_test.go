@@ -899,4 +899,121 @@ func TestCollectionBatchBSONColumnarW7_37FieldsAndSpecializedOpsParity(t *testin
 			t.Fatalf("oversized scratch buffers were not dropped on release")
 		}
 	})
+
+	t.Run("outlier_doc0_does_not_starve_learned_varlen_column", func(t *testing.T) {
+		const n = 256
+		bigA := strings.Repeat("a", 32<<10)
+		valB := strings.Repeat("b", 4<<10)
+		docs := make([]CollectionDocument, n)
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("out-%06d", i)
+			aVal := ""
+			if i == 0 {
+				aVal = bigA
+			}
+			raw, err := bson.Marshal(bson.D{
+				{Key: "a", Value: aVal},
+				{Key: "b", Value: valB},
+			})
+			if err != nil {
+				t.Fatalf("bson.Marshal(%d): %v", i, err)
+			}
+			docs[i] = CollectionDocument{ID: []byte(id), Document: raw}
+		}
+		rawV1, err := EncodeCollectionInsertBatchByIDPayload("outlier", docs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dedicated := bsonColumnarScratchPool.New().(*bsonColumnarEncodeScratch)
+		specs, coldSpecs, _, ok := parseBSONColumnarSchema(docs[0].Document, dedicated.specs, dedicated.coldSpecs)
+		if !ok {
+			t.Fatal("parseBSONColumnarSchema failed")
+		}
+		// Batch 1 learns column b's true per-doc size even though doc0's outlier column a dominates firstLen.
+		if !extractBSONColumnarSlice(dedicated, specs, coldSpecs, docs, len(docs[0].Document), len(rawV1)) {
+			t.Fatal("batch 1 extractBSONColumnarSlice failed")
+		}
+		if dedicated.learnedPerDoc[1] < 4<<10 {
+			t.Fatalf("expected learnedPerDoc[1] >= 4KiB after batch 1, got %d", dedicated.learnedPerDoc[1])
+		}
+		// Batch 2 on the warm scratch must reserve column b's learned budget inside colArena without starving it to 64B.
+		if !extractBSONColumnarSlice(dedicated, specs, coldSpecs, docs, len(docs[0].Document), len(rawV1)) {
+			t.Fatal("batch 2 extractBSONColumnarSlice failed")
+		}
+		if len(dedicated.cols[1]) < n*(4<<10) {
+			t.Fatalf("unexpected cols[1] len=%d", len(dedicated.cols[1]))
+		}
+		// Verify cols[1] stayed inside colArena (did not spill via appendBSONColumnarVarlenSlow).
+		beforeMarks := bytes.Count(dedicated.colArena, []byte{0xfe})
+		dedicated.cols[1][0] = 0xfe
+		if bytes.Count(dedicated.colArena, []byte{0xfe}) != beforeMarks+1 {
+			t.Fatalf("cols[1] spilled outside colArena on warm scratch (cap=%d arena=%d)", cap(dedicated.cols[1]), len(dedicated.colArena))
+		}
+		// Verify lossless round-trip on v7.
+		compV7, ok := tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(nil, "outlier", docs, len(rawV1))
+		if !ok {
+			t.Fatal("expected v7 encode to succeed on outlier batch")
+		}
+		dec, err := DecodeCollectionInsertBatchByIDPayload(compV7)
+		if err != nil {
+			t.Fatalf("decode v7: %v", err)
+		}
+		for i := range docs {
+			if !bytes.Equal(dec.Documents[i].ID, docs[i].ID) || !bytes.Equal(dec.Documents[i].Document, docs[i].Document) {
+				t.Fatalf("outlier doc[%d] mismatch", i)
+			}
+		}
+	})
+
+	t.Run("hdr9_8to10_uniform_run_mid_run_fallback", func(t *testing.T) {
+		const n = 12
+		docs := make([]CollectionDocument, n)
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("u9-%04d", i)
+			// All three 9-byte-header fields have expL == 9 (8 chars + NUL) in doc0,
+			// exercising extractBSONHdr9Uniform8to10Run. Doc 4 varies only the middle
+			// column to trigger mid-run exit (0 < done < count) and cursor flush.
+			s0 := fmt.Sprintf("a%07d", i) // len+NUL = 9
+			s1 := fmt.Sprintf("b%07d", i) // len+NUL = 9
+			s2 := fmt.Sprintf("c%07d", i) // len+NUL = 9
+			if i == 4 {
+				s1 = "mid-run-length-change-triggers-fallback"
+			} else if i == 7 {
+				s0 = "x"
+				s2 = "longer-tail-string"
+			}
+			raw, err := bson.Marshal(bson.D{
+				{Key: "idx_s00", Value: s0},
+				{Key: "idx_s01", Value: s1},
+				{Key: "idx_s02", Value: s2},
+			})
+			if err != nil {
+				t.Fatalf("bson.Marshal(%d): %v", i, err)
+			}
+			docs[i] = CollectionDocument{ID: []byte(id), Document: raw}
+		}
+		rawV1, err := EncodeCollectionInsertBatchByIDPayload("u9col", docs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := acquireBSONColumnarScratch()
+		body, ok := buildBSONColumnarBody(s, "u9col", docs, len(rawV1))
+		if !ok {
+			releaseBSONColumnarScratch(s)
+			t.Fatal("buildBSONColumnarBody failed on hdr9 8..10 mid-run fallback")
+		}
+		bodyCopy := append([]byte(nil), body...)
+		releaseBSONColumnarScratch(s)
+		if err := validateCollectionInsertBatchBSONColumnar(bodyCopy); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		rawDec, scratch, err := decodeCollectionInsertBatchBSONColumnarToRaw(bodyCopy)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		defer releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+		if !bytes.Equal(rawDec, rawV1) {
+			t.Fatalf("decoded raw mismatch on hdr9 8..10 mid-run fallback")
+		}
+	})
 }

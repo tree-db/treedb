@@ -756,42 +756,88 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 	if varlenBudget > collectionBatchBSONColumnarMaxBodyCap {
 		varlenBudget = collectionBatchBSONColumnarMaxBodyCap
 	}
+	var varlenWant [collectionBatchBSONColumnarMaxFields]int
+	var unlearnedTotal uint64
+	for c := 0; c < ncols; c++ {
+		if w := int(specs[c].width); w >= 0 {
+			colSizes[c] = nSlice * w
+			continue
+		}
+		fl := coldSpecs[c].firstLen
+		if fl < 1 {
+			fl = 1
+		}
+		if lp := learned[c]; lp > fl {
+			fl = lp
+		}
+		estU64 := uint64(nSlice) * uint64(fl)
+		if learned[c] == 0 && avgDocLen > doc0Len {
+			estU64 = (estU64/uint64(doc0Len))*uint64(avgDocLen) + (estU64%uint64(doc0Len))*uint64(avgDocLen)/uint64(doc0Len)
+		}
+		estU64 = estU64 + estU64/4 + 256
+		if estU64 > collectionBatchBSONColumnarMaxColCap {
+			estU64 = collectionBatchBSONColumnarMaxColCap
+		}
+		est := int(estU64)
+		if est < 64 {
+			est = 64
+		}
+		varlenWant[c] = est
+		if learned[c] == 0 {
+			unlearnedTotal += uint64(est)
+		}
+	}
+	// Pass 1: reserve budget for columns with observed learnedPerDoc sizes first
+	// so an early outlier doc0 field cannot starve later columns.
+	remBudget := varlenBudget
+	for c := 0; c < ncols; c++ {
+		if specs[c].width < 0 && learned[c] > 0 {
+			sz := varlenWant[c]
+			if sz > remBudget {
+				sz = remBudget
+			}
+			if sz < 64 {
+				sz = 64
+			}
+			colSizes[c] = sz
+			if remBudget > sz {
+				remBudget -= sz
+			} else {
+				remBudget = 0
+			}
+		}
+	}
+	// Pass 2: distribute remaining budget across unlearned varlen columns
+	// (proportionally when total estimates exceed the remaining budget).
+	unlearnedRem := remBudget
+	for c := 0; c < ncols; c++ {
+		if specs[c].width < 0 && learned[c] == 0 {
+			sz := varlenWant[c]
+			if unlearnedTotal > uint64(unlearnedRem) {
+				if unlearnedRem > 0 {
+					sz = int((uint64(sz) * uint64(unlearnedRem)) / unlearnedTotal)
+				} else {
+					sz = 0
+				}
+			}
+			if sz > remBudget {
+				sz = remBudget
+			}
+			if sz < 64 {
+				sz = 64
+			}
+			colSizes[c] = sz
+			if remBudget > sz {
+				remBudget -= sz
+			} else {
+				remBudget = 0
+			}
+		}
+	}
 	arenaOff := 0
 	prevOff := -1
 	for c := 0; c < ncols; c++ {
-		var sz int
-		if w := int(specs[c].width); w >= 0 {
-			sz = nSlice * w
-		} else {
-			fl := coldSpecs[c].firstLen
-			if fl < 1 {
-				fl = 1
-			}
-			if lp := learned[c]; lp > fl {
-				fl = lp
-			}
-			est := nSlice * fl
-			if learned[c] == 0 && avgDocLen > doc0Len {
-				est = (est/doc0Len)*avgDocLen + (est%doc0Len)*avgDocLen/doc0Len
-			}
-			est = est + est/4 + 256
-			if est > varlenBudget {
-				est = varlenBudget
-			}
-			if est > collectionBatchBSONColumnarMaxColCap {
-				est = collectionBatchBSONColumnarMaxColCap
-			}
-			if est < 64 {
-				est = 64
-			}
-			if varlenBudget > est {
-				varlenBudget -= est
-			} else {
-				varlenBudget = 0
-			}
-			sz = est
-		}
-		colSizes[c] = sz
+		sz := colSizes[c]
 		if sz == 0 {
 			continue
 		}
@@ -1574,6 +1620,13 @@ func buildBSONColumnarBodyWithActive(s *bsonColumnarEncodeScratch, collection st
 	if nShards == 8 {
 		n := len(ordered)
 		sBudget := rawTotal / 8
+		launched := 0
+		defer func() {
+			for k := 1; k <= launched; k++ {
+				shards[k].wg.Wait()
+				releaseBSONColumnarWorkerScratch(shards[k])
+			}
+		}()
 		for k := 1; k < 8; k++ {
 			sk := acquireBSONColumnarWorkerScratch()
 			shards[k] = sk
@@ -1585,13 +1638,9 @@ func buildBSONColumnarBodyWithActive(s *bsonColumnarEncodeScratch, collection st
 			}
 			sk.workSpecs, sk.workColdSpecs, sk.workSlice, sk.workDoc0Len, sk.workBudget = specs, coldSpecs, ordered[lo:hi], doc0Len, bgt
 			sk.wg.Add(1)
+			launched = k
 			go sk.workerFn()
 		}
-		defer func() {
-			for k := 1; k < 8; k++ {
-				releaseBSONColumnarWorkerScratch(shards[k])
-			}
-		}()
 		leftOK := extractBSONColumnarSlice(s, specs, coldSpecs, ordered[:n/8], doc0Len, sBudget)
 		allOK := leftOK
 		for k := 1; k < 8; k++ {
@@ -1605,11 +1654,20 @@ func buildBSONColumnarBodyWithActive(s *bsonColumnarEncodeScratch, collection st
 		}
 	} else if nShards == 4 {
 		s2 := acquireBSONColumnarWorkerScratch()
-		defer releaseBSONColumnarWorkerScratch(s2)
+		defer func() {
+			s2.wg.Wait()
+			releaseBSONColumnarWorkerScratch(s2)
+		}()
 		s3 := acquireBSONColumnarWorkerScratch()
-		defer releaseBSONColumnarWorkerScratch(s3)
+		defer func() {
+			s3.wg.Wait()
+			releaseBSONColumnarWorkerScratch(s3)
+		}()
 		s4 := acquireBSONColumnarWorkerScratch()
-		defer releaseBSONColumnarWorkerScratch(s4)
+		defer func() {
+			s4.wg.Wait()
+			releaseBSONColumnarWorkerScratch(s4)
+		}()
 		shards[1], shards[2], shards[3] = s2, s3, s4
 
 		n := len(ordered)
@@ -1637,7 +1695,10 @@ func buildBSONColumnarBodyWithActive(s *bsonColumnarEncodeScratch, collection st
 		}
 	} else if nShards == 2 {
 		s2 := acquireBSONColumnarWorkerScratch()
-		defer releaseBSONColumnarWorkerScratch(s2)
+		defer func() {
+			s2.wg.Wait()
+			releaseBSONColumnarWorkerScratch(s2)
+		}()
 		shards[1] = s2
 		mid := len(ordered) / 2
 		halfBudget := rawTotal / 2

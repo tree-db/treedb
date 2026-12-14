@@ -107,59 +107,197 @@ theorem v6_capsule_commit_monotonicity
     refine ⟨newSlot, ?_, hNew, Nat.le_of_lt hSeqInc⟩
     simp [selectCapsule, hOldValid, hNew, hNeq, hNotGt]
 
-/-! ## 2. Command WAL V2 Recovery & Torn-Tail Invariance -/
+/-! ## 2. Command WAL V2 Recovery, Durable Horizon, Torn-Tail & Duplicate/Gap Rejection -/
 
-inductive WALFrame where
-  | valid (lsn : Nat) (payloadHash : Nat)
-  | torn
+/-- Command WAL V2 frame matching `engine/db/command_wal_v2_recovery.go:385-424`. -/
+structure WALFrame where
+  lsn         : Nat
+  payloadHash : Nat
+  durable     : Bool -- CommandDurabilityDurable
+  incomplete  : Bool -- Frame.Incomplete (torn / truncated)
   deriving DecidableEq, Repr
 
-/-- Scan prefix of valid frames stopping at the first torn/corrupt frame. -/
-def scanValidPrefix : List WALFrame → List (Nat × Nat)
-  | [] => []
-  | WALFrame.torn :: _ => []
-  | WALFrame.valid lsn h :: rest => (lsn, h) :: scanValidPrefix rest
+/-- Durable frontier: highest LSN among durable frames in the scan
+    (matches `engine/db/command_wal_v2_recovery.go:379-381`). -/
+def durableFrontier : List WALFrame → Nat
+  | [] => 0
+  | f :: rest =>
+    let restF := durableFrontier rest
+    if f.durable then max f.lsn restF else restF
 
-/-- Contiguous replay verifier: every recovered frame strictly above
-    `appliedLSN` must advance monotonically without gaps (`lsn = expected`). -/
-def replayStrictContiguous (expectedLSN : Nat) : List (Nat × Nat) → Except String Nat
-  | [] => Except.ok (expectedLSN - 1)
-  | (lsn, _) :: rest =>
-    if lsn < expectedLSN then
-      -- Already applied (idempotent prefix)
-      replayStrictContiguous expectedLSN rest
-    else if lsn == expectedLSN then
-      replayStrictContiguous (expectedLSN + 1) rest
+/-- V2 recovery classifier matching `classifyCommandWALV2Frames`
+    (`engine/db/command_wal_v2_recovery.go:385-424`):
+    - Tracks `applied` (already-applied horizon) separately from `expected` so
+      replay-time duplicates (`applied < lsn < expected` or `prevLSN == some lsn`)
+      are NEVER misclassified as already-applied!
+    - Rejects incomplete frames, gaps, or replay-time duplicates at or below
+      `frontier` (or any incomplete durable frame) fail-closed.
+    - Truncates only non-durable discardable suffixes strictly above `frontier`. -/
+def classifyV2Loop (applied frontier expected : Nat) (prevLSN : Option Nat)
+    (discarding : Bool) : List WALFrame → Except String (List (Nat × Nat))
+  | [] => Except.ok []
+  | f :: rest =>
+    if f.lsn ≤ applied then
+      classifyV2Loop applied frontier expected prevLSN discarding rest
     else
-      Except.error "command_wal: LSN gap detected"
+      let contiguous := f.lsn == expected
+      let duplicate := (prevLSN == some f.lsn) || (f.lsn < expected)
+      let atOrBelowFrontier := f.lsn ≤ frontier || expected ≤ frontier
+      if f.incomplete && (atOrBelowFrontier || f.durable) then
+        Except.error "command_wal: incomplete frame within durable horizon"
+      else if (duplicate || !contiguous) && atOrBelowFrontier then
+        Except.error "command_wal: non-contiguous or duplicate LSN within durable horizon"
+      else if discarding || f.incomplete || duplicate || !contiguous then
+        -- Discardable suffix strictly above durable horizon: keep scanning for
+        -- any subsequent violation within the durable horizon.
+        classifyV2Loop applied frontier expected (some f.lsn) true rest
+      else
+        match classifyV2Loop applied frontier (f.lsn + 1) (some f.lsn) false rest with
+        | Except.error e => Except.error e
+        | Except.ok tail => Except.ok ((f.lsn, f.payloadHash) :: tail)
 
-/-- Arbitrary trailing frames after a torn frame do not alter the recovered prefix. -/
-theorem command_wal_torn_tail_invariance
-    (prefixFrames tailA tailB : List WALFrame) :
-    scanValidPrefix (prefixFrames ++ WALFrame.torn :: tailA) =
-    scanValidPrefix (prefixFrames ++ WALFrame.torn :: tailB) := by
-  induction prefixFrames with
-  | nil => simp [scanValidPrefix]
+def classifyV2Frames (applied : Nat) (frames : List WALFrame) : Except String (List (Nat × Nat)) :=
+  classifyV2Loop applied (durableFrontier frames) (applied + 1) none false frames
+
+/-- Helper: a tail consisting solely of non-durable frames strictly above both
+    `applied` and `frontier` does not alter `durableFrontier`. -/
+def DiscardableTail (applied frontier : Nat) (tail : List WALFrame) : Prop :=
+  ∀ f ∈ tail, f.durable = false ∧ applied < f.lsn ∧ frontier < f.lsn
+
+private theorem durableFrontier_append_nondurable (pfx tail : List WALFrame)
+    (hND : ∀ f ∈ tail, f.durable = false) :
+    durableFrontier (pfx ++ tail) = durableFrontier pfx := by
+  induction pfx with
+  | nil =>
+    induction tail with
+    | nil => rfl
+    | cons t ts ih =>
+      have ht : t.durable = false := hND t (List.mem_cons_self ..)
+      have hts : ∀ f ∈ ts, f.durable = false := fun f hf => hND f (List.mem_cons_of_mem _ hf)
+      simpa [durableFrontier, ht] using ih hts
+  | cons p ps ih =>
+    simp [durableFrontier, ih]
+
+private theorem classifyV2Loop_discarding_tail
+    (applied frontier expected : Nat) (prevLSN : Option Nat) (tail : List WALFrame)
+    (hExpGt : frontier < expected)
+    (hTail : DiscardableTail applied frontier tail) :
+    classifyV2Loop applied frontier expected prevLSN true tail = Except.ok [] := by
+  induction tail generalizing prevLSN with
+  | nil => rfl
   | cons f fs ih =>
-    cases f with
-    | torn => simp [scanValidPrefix]
-    | valid lsn h => simp [scanValidPrefix, ih]
+    obtain ⟨hDur, hApp, hFr⟩ := hTail f (List.mem_cons_self ..)
+    have hFs : DiscardableTail applied frontier fs :=
+      fun g hg => hTail g (List.mem_cons_of_mem _ hg)
+    have hNotApp : ¬ (f.lsn ≤ applied) := Nat.not_le.mpr hApp
+    have hNotFr1 : decide (f.lsn ≤ frontier) = false := decide_eq_false (Nat.not_le.mpr hFr)
+    have hNotFr2 : decide (expected ≤ frontier) = false := decide_eq_false (Nat.not_le.mpr hExpGt)
+    unfold classifyV2Loop
+    simp only [hNotApp, ↓reduceIte, hNotFr1, hNotFr2, hDur, Bool.or_self, Bool.and_false,
+               Bool.true_or]
+    exact ih (some f.lsn) hFs
 
-/-- Any bridging LSN strictly greater than `appliedCommandLSN + 1` is
+/-- Conditioned torn-tail invariance: when a torn non-durable frame and any
+    trailing non-durable frames lie strictly above the durable horizon (and
+    the replay cursor has already passed `durableFrontier`), arbitrary trailing
+    frames after the torn frame do not change the recovered prefix. -/
+theorem command_wal_torn_tail_invariance
+    (applied expected : Nat) (prevLSN : Option Nat)
+    (pfx tailA tailB : List WALFrame) (tornFrame : WALFrame)
+    (hTornInc : tornFrame.incomplete = true)
+    (hTornND : tornFrame.durable = false)
+    (hTornApp : applied < tornFrame.lsn)
+    (hTornFr : durableFrontier pfx < tornFrame.lsn)
+    (hExpGt : durableFrontier pfx < expected)
+    (hTailA : DiscardableTail applied (durableFrontier pfx) tailA)
+    (hTailB : DiscardableTail applied (durableFrontier pfx) tailB) :
+    classifyV2Loop applied (durableFrontier (pfx ++ tornFrame :: tailA)) expected prevLSN false (tornFrame :: tailA) =
+    classifyV2Loop applied (durableFrontier (pfx ++ tornFrame :: tailB)) expected prevLSN false (tornFrame :: tailB) := by
+  have hND_A : ∀ f ∈ tornFrame :: tailA, f.durable = false := by
+    intro f hf
+    rcases List.mem_cons.mp hf with rfl | hmem
+    · exact hTornND
+    · exact (hTailA f hmem).1
+  have hND_B : ∀ f ∈ tornFrame :: tailB, f.durable = false := by
+    intro f hf
+    rcases List.mem_cons.mp hf with rfl | hmem
+    · exact hTornND
+    · exact (hTailB f hmem).1
+  rw [durableFrontier_append_nondurable pfx (tornFrame :: tailA) hND_A,
+      durableFrontier_append_nondurable pfx (tornFrame :: tailB) hND_B]
+  have hNotApp : ¬ (tornFrame.lsn ≤ applied) := Nat.not_le.mpr hTornApp
+  have hNotFr1 : decide (tornFrame.lsn ≤ durableFrontier pfx) = false :=
+    decide_eq_false (Nat.not_le.mpr hTornFr)
+  have hNotFr2 : decide (expected ≤ durableFrontier pfx) = false :=
+    decide_eq_false (Nat.not_le.mpr hExpGt)
+  unfold classifyV2Loop
+  simp only [hNotApp, ↓reduceIte, hTornInc, hTornND, hNotFr1, hNotFr2,
+             Bool.or_self, Bool.and_false, Bool.or_true, Bool.true_or]
+  rw [classifyV2Loop_discarding_tail applied (durableFrontier pfx) expected (some tornFrame.lsn) tailA hExpGt hTailA,
+      classifyV2Loop_discarding_tail applied (durableFrontier pfx) expected (some tornFrame.lsn) tailB hExpGt hTailB]
+
+/-- Any incomplete frame at or below the durable horizon (or marked durable)
+    fails closed rather than silently truncating. -/
+theorem command_wal_torn_within_durable_horizon_rejected
+    (applied frontier expected : Nat) (prevLSN : Option Nat) (discarding : Bool)
+    (f : WALFrame) (rest : List WALFrame)
+    (hAboveApp : applied < f.lsn)
+    (hInc : f.incomplete = true)
+    (hHoriz : f.lsn ≤ frontier ∨ expected ≤ frontier ∨ f.durable = true) :
+    classifyV2Loop applied frontier expected prevLSN discarding (f :: rest) =
+    Except.error "command_wal: incomplete frame within durable horizon" := by
+  have hNotApp : ¬ (f.lsn ≤ applied) := Nat.not_le.mpr hAboveApp
+  unfold classifyV2Loop
+  simp only [hNotApp, ↓reduceIte, hInc, Bool.true_and]
+  have hCond : ((f.lsn ≤ frontier || expected ≤ frontier) || f.durable) = true := by
+    rcases hHoriz with h1 | h2 | h3
+    · simp [h1]
+    · simp [h2]
+    · simp [h3]
+  simp [hCond]
+
+/-- Replay-time duplicate LSN strictly above `applied` and within the durable
+    horizon is deterministically rejected fail-closed (never silently skipped as
+    already-applied). -/
+theorem command_wal_duplicate_above_applied_rejected
+    (applied frontier expected : Nat) (prevLSN : Option Nat) (discarding : Bool)
+    (f : WALFrame) (rest : List WALFrame)
+    (hAboveApp : applied < f.lsn)
+    (hComplete : f.incomplete = false)
+    (hDup : prevLSN = some f.lsn ∨ f.lsn < expected)
+    (hAtOrBelow : f.lsn ≤ frontier ∨ expected ≤ frontier) :
+    classifyV2Loop applied frontier expected prevLSN discarding (f :: rest) =
+    Except.error "command_wal: non-contiguous or duplicate LSN within durable horizon" := by
+  have hNotApp : ¬ (f.lsn ≤ applied) := Nat.not_le.mpr hAboveApp
+  unfold classifyV2Loop
+  simp only [hNotApp, ↓reduceIte, hComplete, Bool.false_and, Bool.false_eq_true]
+  have hDupBool : ((prevLSN == some f.lsn) || (f.lsn < expected)) = true := by
+    rcases hDup with hPrev | hLt
+    · simp [hPrev]
+    · simp [hLt]
+  have hFrBool : (f.lsn ≤ frontier || expected ≤ frontier) = true := by
+    rcases hAtOrBelow with h1 | h2
+    · simp [h1]
+    · simp [h2]
+  simp [hDupBool, hFrBool]
+
+/-- Any bridging LSN gap (`applied + 1 < f.lsn`) within the durable horizon is
     deterministically rejected fail-closed. -/
 theorem command_wal_lsn_gap_rejected
-    (appliedCommandLSN lsn payloadHash : Nat)
-    (rest : List (Nat × Nat))
-    (hGap : appliedCommandLSN + 1 < lsn) :
-    replayStrictContiguous (appliedCommandLSN + 1) ((lsn, payloadHash) :: rest) =
-    Except.error "command_wal: LSN gap detected" := by
-  have hNotLt : ¬ (lsn < appliedCommandLSN + 1) := Nat.not_lt.mpr (Nat.le_of_lt hGap)
-  have hNeq : (lsn == appliedCommandLSN + 1) = false := by
-    cases hEq : (lsn == appliedCommandLSN + 1)
-    · rfl
-    · have : lsn = appliedCommandLSN + 1 := eq_of_beq hEq
-      omega
-  simp [replayStrictContiguous, hNotLt, hNeq]
+    (applied frontier : Nat) (f : WALFrame) (rest : List WALFrame)
+    (hComplete : f.incomplete = false)
+    (hGap : applied + 1 < f.lsn)
+    (hAtOrBelow : f.lsn ≤ frontier ∨ applied + 1 ≤ frontier) :
+    classifyV2Loop applied frontier (applied + 1) none false (f :: rest) =
+    Except.error "command_wal: non-contiguous or duplicate LSN within durable horizon" := by
+  have hNotApp : ¬ (f.lsn ≤ applied) := by omega
+  have hNotEq : (f.lsn == applied + 1) = false := beq_false_of_ne (by omega)
+  have hFrBool : (f.lsn ≤ frontier || applied + 1 ≤ frontier) = true := by
+    rcases hAtOrBelow with h1 | h2
+    · simp [h1]
+    · simp [h2]
+  unfold classifyV2Loop
+  simp [hNotApp, hComplete, hNotEq, hFrBool]
 
 /-! ## 3. COW Cached Cut Frontier Partial Order & Prefix Retirement -/
 
@@ -507,6 +645,8 @@ end TreeDBProofs
 #print axioms TreeDBProofs.v6_capsule_torn_slot_invariance
 #print axioms TreeDBProofs.v6_capsule_commit_monotonicity
 #print axioms TreeDBProofs.command_wal_torn_tail_invariance
+#print axioms TreeDBProofs.command_wal_torn_within_durable_horizon_rejected
+#print axioms TreeDBProofs.command_wal_duplicate_above_applied_rejected
 #print axioms TreeDBProofs.command_wal_lsn_gap_rejected
 #print axioms TreeDBProofs.cow_frontier_hierarchy_preserved
 #print axioms TreeDBProofs.cow_frontier_allows_root_neutral_and_physical_seal

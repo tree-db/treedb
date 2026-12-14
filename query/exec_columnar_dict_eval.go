@@ -12,8 +12,8 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"treedb.dev/collections"
 	"github.com/zeebo/xxh3"
+	"treedb.dev/collections"
 )
 
 // clickBenchURLHostPattern is the exact ClickBench Q28 host-extraction regex.
@@ -26,6 +26,15 @@ func isClickBenchURLHostRegexp(pat string, replBytes []byte) bool {
 	return pat == clickBenchURLHostPattern && len(replBytes) == 4 &&
 		replBytes[0] == '$' && replBytes[1] == '{' && replBytes[2] == '1' && replBytes[3] == '}'
 }
+
+const (
+	swarLo01       = uint64(0x0101010101010101)
+	swarSlashMask  = uint64(0x2F2F2F2F2F2F2F2F) // '/'
+	swarNewlnMask  = uint64(0x0A0A0A0A0A0A0A0A) // '\n'
+	urlHTTPPrefix  = uint64('h') | uint64('t')<<8 | uint64('t')<<16 | uint64('p')<<24 | uint64(':')<<32 | uint64('/')<<40 | uint64('/')<<48
+	urlHTTPSPrefix = uint64('h') | uint64('t')<<8 | uint64('t')<<16 | uint64('p')<<24 | uint64('s')<<32 | uint64(':')<<40 | uint64('/')<<48 | uint64('/')<<56
+	urlWWWDotU32   = uint32('w') | uint32('w')<<8 | uint32('w')<<16 | uint32('.')<<24
+)
 
 // extractURLHostBytes implements the exact byte-for-byte semantics of:
 //
@@ -48,38 +57,74 @@ func isClickBenchURLHostRegexp(pat string, replBytes []byte) bool {
 //   - UTF-8 and arbitrary non-ASCII bytes are preserved byte-for-byte.
 func extractURLHostBytes(src []byte) ([]byte, bool) {
 	// Shortest possible match is "http://a/" (9 bytes).
-	if len(src) < 9 {
+	n := len(src)
+	if n < 9 {
 		return nil, false
 	}
-	if src[0] != 'h' || src[1] != 't' || src[2] != 't' || src[3] != 'p' {
+	w0 := binary.LittleEndian.Uint64(src[:8])
+	var pos int
+	if w0 == urlHTTPSPrefix {
+		// Shortest possible https match is "https://a/" (10 bytes).
+		if n < 10 {
+			return nil, false
+		}
+		pos = 8
+	} else if w0&0x00FFFFFFFFFFFFFF == urlHTTPPrefix {
+		pos = 7
+	} else {
 		return nil, false
 	}
-	pos := 4
-	if src[pos] == 's' {
-		pos++
-	}
-	if pos+3 >= len(src) || src[pos] != ':' || src[pos+1] != '/' || src[pos+2] != '/' {
-		return nil, false
-	}
-	pos += 3
 
-	// Find the first '/' after scheme://. Because [^/]+ cannot cross '/',
-	// the literal '/' in ([^/]+)/ must match this first '/'.
-	relSlash := bytes.IndexByte(src[pos:], '/')
-	if relSlash <= 0 {
+	// Single tight SWAR scan for the first '/' after scheme:// (avoids
+	// runtime.indexbytebody setup overhead on short hostnames).
+	slashPos := -1
+	i := pos
+	for ; i+8 <= n; i += 8 {
+		x := binary.LittleEndian.Uint64(src[i:i+8]) ^ swarSlashMask
+		if m := (x - swarLo01) &^ x & swarHighBitMask; m != 0 {
+			slashPos = i + (bits.TrailingZeros64(m) >> 3)
+			break
+		}
+	}
+	if slashPos < 0 {
+		for ; i < n; i++ {
+			if src[i] == '/' {
+				slashPos = i
+				break
+			}
+		}
+	}
+	if slashPos <= pos {
 		return nil, false
 	}
-	slashPos := pos + relSlash
 
 	// RE2 '.' without (?s) matches every rune except '\n', and '$' without (?m)
 	// matches only end-of-text. Any '\n' after the first '/' prevents a match.
-	if bytes.IndexByte(src[slashPos+1:], '\n') >= 0 {
-		return nil, false
+	j := slashPos + 1
+	for ; j+32 <= n; j += 32 {
+		x0 := binary.LittleEndian.Uint64(src[j:j+8]) ^ swarNewlnMask
+		x1 := binary.LittleEndian.Uint64(src[j+8:j+16]) ^ swarNewlnMask
+		x2 := binary.LittleEndian.Uint64(src[j+16:j+24]) ^ swarNewlnMask
+		x3 := binary.LittleEndian.Uint64(src[j+24:j+32]) ^ swarNewlnMask
+		if (((x0-swarLo01)&^x0)|((x1-swarLo01)&^x1)|((x2-swarLo01)&^x2)|((x3-swarLo01)&^x3))&swarHighBitMask != 0 {
+			return nil, false
+		}
+	}
+	for ; j+8 <= n; j += 8 {
+		x := binary.LittleEndian.Uint64(src[j:j+8]) ^ swarNewlnMask
+		if (x-swarLo01)&^x&swarHighBitMask != 0 {
+			return nil, false
+		}
+	}
+	for ; j < n; j++ {
+		if src[j] == '\n' {
+			return nil, false
+		}
 	}
 
 	// Optional greedy "(?:www\.)?": only strip "www." when at least one byte
 	// remains before '/' so ([^/]+) still matches non-empty.
-	if relSlash > 4 && src[pos] == 'w' && src[pos+1] == 'w' && src[pos+2] == 'w' && src[pos+3] == '.' {
+	if slashPos-pos > 4 && binary.LittleEndian.Uint32(src[pos:pos+4]) == urlWWWDotU32 {
 		pos += 4
 	}
 	return src[pos:slashPos], true
@@ -162,8 +207,9 @@ func isAllASCIIBytes32(b []byte) bool {
 }
 
 // dictRuneCountBytes returns the exact same rune count as utf8.RuneCount(b),
-// using a 32-byte-unrolled SWAR ASCII fast path before falling back to
-// utf8.RuneCount on the first non-ASCII block.
+// using a 32-byte-unrolled SWAR ASCII fast path followed by a validated SWAR
+// UTF-8 counter on non-ASCII bytes (falling back to utf8.RuneCount only on
+// invalid/truncated UTF-8 sequences for 100% exact parity).
 func dictRuneCountBytes(b []byte) int {
 	n := len(b)
 	i := 0
@@ -173,20 +219,125 @@ func dictRuneCountBytes(b []byte) int {
 			binary.LittleEndian.Uint64(b[i+16:i+24]) |
 			binary.LittleEndian.Uint64(b[i+24:i+32])
 		if w&swarHighBitMask != 0 {
-			return i + utf8.RuneCount(b[i:])
+			return i + dictRuneCountUTF8(b[i:])
 		}
 	}
 	for ; i+8 <= n; i += 8 {
 		if binary.LittleEndian.Uint64(b[i:i+8])&swarHighBitMask != 0 {
-			return i + utf8.RuneCount(b[i:])
+			return i + dictRuneCountUTF8(b[i:])
 		}
 	}
 	for ; i < n; i++ {
 		if b[i] >= utf8.RuneSelf {
-			return i + utf8.RuneCount(b[i:])
+			return i + dictRuneCountUTF8(b[i:])
 		}
 	}
 	return n
+}
+
+// dictRuneCountUTF8 counts UTF-8 runes in b using validated 8-byte SWAR runs
+// for ASCII and consecutive 2-byte UTF-8 sequences (e.g., Cyrillic, Greek,
+// Latin-extended, Arabic, Hebrew) plus tight inline validation for 2/3/4-byte
+// sequences. Any invalid or truncated byte immediately delegates to
+// utf8.RuneCount(b[i:]) to guarantee 100% exact parity on malformed UTF-8.
+func dictRuneCountUTF8(b []byte) int {
+	const (
+		utf8PairTopMask   = uint64(0xC0E0C0E0C0E0C0E0)
+		utf8PairTopTarget = uint64(0x80C080C080C080C0)
+		utf8PairLow5Mask  = uint64(0x001F001F001F001F)
+		utf8PairGe2Bias   = uint64(0x007E007E007E007E)
+		utf8PairBit7Mask  = uint64(0x0080008000800080)
+	)
+	n := len(b)
+	count := 0
+	i := 0
+	for i < n {
+		c := b[i]
+		if c < utf8.RuneSelf {
+			count++
+			i++
+			if i < n && b[i] < utf8.RuneSelf {
+				for i+8 <= n && binary.LittleEndian.Uint64(b[i:i+8])&swarHighBitMask == 0 {
+					count += 8
+					i += 8
+				}
+				for i < n && b[i] < utf8.RuneSelf {
+					count++
+					i++
+				}
+			}
+			continue
+		}
+		if c < 0xE0 {
+			// 8-byte SWAR fast path: 4 consecutive valid 2-byte UTF-8 runes
+			// (even bytes in 0xC2..0xDF, odd bytes in 0x80..0xBF).
+			if i+8 <= n {
+				for i+8 <= n {
+					w := binary.LittleEndian.Uint64(b[i : i+8])
+					if w&utf8PairTopMask != utf8PairTopTarget ||
+						((w&utf8PairLow5Mask)+utf8PairGe2Bias)&utf8PairBit7Mask != utf8PairBit7Mask {
+						break
+					}
+					count += 4
+					i += 8
+				}
+				if i >= n {
+					break
+				}
+				c = b[i]
+				if c < utf8.RuneSelf || c >= 0xE0 {
+					continue
+				}
+			}
+			// Valid 2-byte sequence tail: 0xC2..0xDF followed by 0x80..0xBF.
+			if c >= 0xC2 && i+1 < n && b[i+1]&0xC0 == 0x80 {
+				count++
+				i += 2
+				for i+1 < n && b[i] >= 0xC2 && b[i] < 0xE0 && b[i+1]&0xC0 == 0x80 {
+					count++
+					i += 2
+				}
+				continue
+			}
+			return count + utf8.RuneCount(b[i:])
+		}
+		if c < 0xF0 {
+			// Valid 3-byte sequence:
+			//   E0: A0..BF, 80..BF
+			//   E1..EC, EE..EF: 80..BF, 80..BF
+			//   ED: 80..9F, 80..BF (rejects UTF-16 surrogates U+D800..U+DFFF)
+			if i+2 < n {
+				c1 := b[i+1]
+				c2 := b[i+2]
+				if (c1&0xC0 == 0x80) && (c2&0xC0 == 0x80) &&
+					(c != 0xE0 || c1 >= 0xA0) &&
+					(c != 0xED || c1 < 0xA0) {
+					count++
+					i += 3
+					continue
+				}
+			}
+			return count + utf8.RuneCount(b[i:])
+		}
+		// Valid 4-byte sequence:
+		//   F0: 90..BF, 80..BF, 80..BF
+		//   F1..F3: 80..BF, 80..BF, 80..BF
+		//   F4: 80..8F, 80..BF, 80..BF (rejects > U+10FFFF)
+		if c <= 0xF4 && i+3 < n {
+			c1 := b[i+1]
+			c2 := b[i+2]
+			c3 := b[i+3]
+			if (c1&0xC0 == 0x80) && (c2&0xC0 == 0x80) && (c3&0xC0 == 0x80) &&
+				(c != 0xF0 || c1 >= 0x90) &&
+				(c != 0xF4 || c1 < 0x90) {
+				count++
+				i += 4
+				continue
+			}
+		}
+		return count + utf8.RuneCount(b[i:])
+	}
+	return count
 }
 
 func dictRuneCountString(s string) int {
@@ -1140,47 +1291,103 @@ func accumulateColumnarDictEvalPart(
 	}
 }
 
+// sameDictKeyMeta packs a local group key's hash and arena slice span into a
+// single 16-byte value (4 entries per 64B cache line) so probe verification
+// touches 1 cache line instead of 3 separate slices.
+type sameDictKeyMeta struct {
+	hash   uint64
+	off    uint32
+	length uint32
+}
+
+// bePrefix8 returns the big-endian uint64 formed by the first up to 8 bytes of
+// b (zero-padded on the right when len(b) < 8). For all byte slices a, b:
+//   - bePrefix8(a) < bePrefix8(b) implies bytes.Compare(a, b) < 0
+//   - bePrefix8(a) > bePrefix8(b) implies bytes.Compare(a, b) > 0
+//
+// Only equal prefixes require inspecting remaining bytes.
+func bePrefix8(b []byte) uint64 {
+	if len(b) >= 8 {
+		return binary.BigEndian.Uint64(b[:8])
+	}
+	var v uint64
+	for i := 0; i < len(b); i++ {
+		v |= uint64(b[i]) << (56 - uint(i)*8)
+	}
+	return v
+}
+
+// fastBytesCompare compares a and b lexicographically with an inline 8-byte
+// big-endian prefix fast path before falling back to bytes.Compare.
+func fastBytesCompare(a, b []byte) int {
+	if len(a) >= 8 && len(b) >= 8 {
+		pa := binary.BigEndian.Uint64(a[:8])
+		pb := binary.BigEndian.Uint64(b[:8])
+		if pa != pb {
+			if pa < pb {
+				return -1
+			}
+			return 1
+		}
+		return bytes.Compare(a[8:], b[8:])
+	}
+	return bytes.Compare(a, b)
+}
+
+// compareBytesAfterPrefix8 compares a and b when their 8-byte big-endian
+// prefixes (bePrefix8) are already known to be equal.
+func compareBytesAfterPrefix8(a, b []byte) int {
+	if len(a) >= 8 && len(b) >= 8 {
+		return fastBytesCompare(a[8:], b[8:])
+	}
+	return bytes.Compare(a, b)
+}
+
 // sameDictLocalGroupTable is a flat, pointer-free open-addressed byte-arena
 // pre-aggregator for per-part dictionary transforms (e.g. REGEXP_REPLACE)
 // where many dictionary entries collapse to fewer output group keys.
 // Storing only primitive slices eliminates GC scanning and reduces calls into
 // the worker's arenaGroupTable by the dictionary-to-output collapse ratio.
 type sameDictLocalGroupTable struct {
-	tags        []uint8
-	slotIdx     []int32
-	keyHashes   []uint64
-	keyOff      []uint32
-	keyLen      []uint32
-	keyArena    []byte
-	aggs        []fastIntAggAccum
-	minMaxCodes []int32 // winning dict code per (group, agg) for string MIN/MAX (-1 = unset)
-	numAggs     int
-	hasStrExt   bool
-	limit       int
+	tags         []uint8
+	slotIdx      []int32
+	keyHashes    []sameDictKeyMeta
+	keyArena     []byte
+	aggs         []fastIntAggAccum
+	minMaxCodes  []int32  // winning dict code per (group, agg) for string MIN/MAX (-1 = unset)
+	minMaxPrefix []uint64 // cached 8-byte big-endian prefix of winning dict entry for string MIN/MAX
+	numAggs      int
+	hasStrExt    bool
+	limit        int
 }
 
 var sameDictLocalGroupTablePool sync.Pool // *sameDictLocalGroupTable
 
 func acquireSameDictLocalGroupTable(initCap int, numAggs int, hasStrExt bool) *sameDictLocalGroupTable {
-	if p := sameDictLocalGroupTablePool.Get(); p != nil {
-		t := p.(*sameDictLocalGroupTable)
-		clear(t.tags)
-		t.keyHashes = t.keyHashes[:0]
-		t.keyOff = t.keyOff[:0]
-		t.keyLen = t.keyLen[:0]
-		t.keyArena = t.keyArena[:0]
-		t.aggs = t.aggs[:0]
-		t.minMaxCodes = t.minMaxCodes[:0]
-		t.numAggs = numAggs
-		t.hasStrExt = hasStrExt
-		return t
-	}
 	if initCap < 64 {
 		initCap = 64
 	}
 	c := 64
 	for c < initCap {
 		c <<= 1
+	}
+	if p := sameDictLocalGroupTablePool.Get(); p != nil {
+		t := p.(*sameDictLocalGroupTable)
+		if len(t.tags) < c {
+			t.tags = make([]uint8, c)
+			t.slotIdx = make([]int32, c)
+			t.limit = (c * 7) / 10
+		} else {
+			clear(t.tags)
+		}
+		t.keyHashes = t.keyHashes[:0]
+		t.keyArena = t.keyArena[:0]
+		t.aggs = t.aggs[:0]
+		t.minMaxCodes = t.minMaxCodes[:0]
+		t.minMaxPrefix = t.minMaxPrefix[:0]
+		t.numAggs = numAggs
+		t.hasStrExt = hasStrExt
+		return t
 	}
 	return &sameDictLocalGroupTable{
 		tags:      make([]uint8, c),
@@ -1196,22 +1403,20 @@ func releaseSameDictLocalGroupTable(t *sameDictLocalGroupTable) {
 		return
 	}
 	t.keyHashes = t.keyHashes[:0]
-	t.keyOff = t.keyOff[:0]
-	t.keyLen = t.keyLen[:0]
 	t.keyArena = t.keyArena[:0]
 	t.aggs = t.aggs[:0]
 	t.minMaxCodes = t.minMaxCodes[:0]
+	t.minMaxPrefix = t.minMaxPrefix[:0]
 	sameDictLocalGroupTablePool.Put(t)
 }
 
 func (t *sameDictLocalGroupTable) approxBytes() int64 {
 	return int64(len(t.tags))*5 +
-		int64(cap(t.keyHashes))*8 +
-		int64(cap(t.keyOff))*4 +
-		int64(cap(t.keyLen))*4 +
+		int64(cap(t.keyHashes))*16 +
 		int64(cap(t.keyArena)) +
 		int64(cap(t.aggs))*32 +
-		int64(cap(t.minMaxCodes))*4
+		int64(cap(t.minMaxCodes))*4 +
+		int64(cap(t.minMaxPrefix))*8
 }
 
 func (t *sameDictLocalGroupTable) grow() {
@@ -1219,8 +1424,12 @@ func (t *sameDictLocalGroupTable) grow() {
 	newTags := make([]uint8, newCap)
 	newSlot := make([]int32, newCap)
 	mask := uint64(newCap - 1)
-	for i, h := range t.keyHashes {
-		tag := uint8(h>>56) | 1
+	for i := range t.keyHashes {
+		h := t.keyHashes[i].hash
+		tag := uint8(h >> 56)
+		if tag == 0 {
+			tag = 1
+		}
 		pos := h & mask
 		for newTags[pos] != 0 {
 			pos = (pos + 1) & mask
@@ -1234,8 +1443,8 @@ func (t *sameDictLocalGroupTable) grow() {
 }
 
 func (t *sameDictLocalGroupTable) keyBytes(idx int) []byte {
-	off := t.keyOff[idx]
-	return t.keyArena[off : off+t.keyLen[idx]]
+	m := t.keyHashes[idx]
+	return t.keyArena[m.off : m.off+m.length]
 }
 
 func (t *sameDictLocalGroupTable) projectedBytesAfterInsert(addLen int) int64 {
@@ -1243,17 +1452,9 @@ func (t *sameDictLocalGroupTable) projectedBytesAfterInsert(addLen int) int64 {
 	if len(t.keyHashes) >= t.limit {
 		tagsLen *= 2
 	}
-	hashesCap := int64(cap(t.keyHashes))
+	keysCap := int64(cap(t.keyHashes))
 	if len(t.keyHashes)+1 > cap(t.keyHashes) {
-		hashesCap = max(hashesCap*2, int64(len(t.keyHashes)+1))
-	}
-	offCap := int64(cap(t.keyOff))
-	if len(t.keyOff)+1 > cap(t.keyOff) {
-		offCap = max(offCap*2, int64(len(t.keyOff)+1))
-	}
-	lenCap := int64(cap(t.keyLen))
-	if len(t.keyLen)+1 > cap(t.keyLen) {
-		lenCap = max(lenCap*2, int64(len(t.keyLen)+1))
+		keysCap = max(keysCap*2, int64(len(t.keyHashes)+1))
 	}
 	arenaCap := int64(cap(t.keyArena))
 	needArena := int64(len(t.keyArena)) + int64(addLen)
@@ -1265,19 +1466,26 @@ func (t *sameDictLocalGroupTable) projectedBytesAfterInsert(addLen int) int64 {
 		aggsCap = max(aggsCap*2, int64(len(t.aggs)+t.numAggs))
 	}
 	mmCap := int64(cap(t.minMaxCodes))
-	if t.hasStrExt && t.numAggs > 0 && len(t.minMaxCodes)+t.numAggs > cap(t.minMaxCodes) {
-		mmCap = max(mmCap*2, int64(len(t.minMaxCodes)+t.numAggs))
+	mmPfxCap := int64(cap(t.minMaxPrefix))
+	if t.hasStrExt && t.numAggs > 0 {
+		if len(t.minMaxCodes)+t.numAggs > cap(t.minMaxCodes) {
+			mmCap = max(mmCap*2, int64(len(t.minMaxCodes)+t.numAggs))
+		}
+		if len(t.minMaxPrefix)+t.numAggs > cap(t.minMaxPrefix) {
+			mmPfxCap = max(mmPfxCap*2, int64(len(t.minMaxPrefix)+t.numAggs))
+		}
 	}
-	return tagsLen*5 + hashesCap*8 + offCap*4 + lenCap*4 + arenaCap + aggsCap*32 + mmCap*4
+	return tagsLen*5 + keysCap*16 + arenaCap + aggsCap*32 + mmCap*4 + mmPfxCap*8
 }
 
 func (t *sameDictLocalGroupTable) findOrInsertBytes(b []byte, h uint64, tbl *arenaGroupTable) (int, bool, error) {
-	tag := uint8(h>>56) | 1
+	tag := uint8(h >> 56)
+	if tag == 0 {
+		tag = 1
+	}
 	tags := t.tags
 	slotIdx := t.slotIdx
-	keyHashes := t.keyHashes
-	keyLen := t.keyLen
-	keyOff := t.keyOff
+	keys := t.keyHashes
 	keyArena := t.keyArena
 	blen := uint32(len(b))
 	mask := uint64(len(tags) - 1)
@@ -1289,9 +1497,24 @@ func (t *sameDictLocalGroupTable) findOrInsertBytes(b []byte, h uint64, tbl *are
 		}
 		if tg == tag {
 			idx := int(slotIdx[pos])
-			if keyHashes[idx] == h && keyLen[idx] == blen {
-				off := keyOff[idx]
-				if fastBytesEqualSameLen(keyArena[off:off+blen], b) {
+			km := keys[idx]
+			if km.hash == h && km.length == blen {
+				a := keyArena[km.off : km.off+blen]
+				if blen >= 8 {
+					if binary.LittleEndian.Uint64(a[:8]) == binary.LittleEndian.Uint64(b[:8]) &&
+						binary.LittleEndian.Uint64(a[blen-8:]) == binary.LittleEndian.Uint64(b[blen-8:]) {
+						if blen <= 16 {
+							return idx, true, nil
+						}
+						if blen <= 24 {
+							if binary.LittleEndian.Uint64(a[8:16]) == binary.LittleEndian.Uint64(b[8:16]) {
+								return idx, true, nil
+							}
+						} else if bytes.Equal(a[8:blen-8], b[8:blen-8]) {
+							return idx, true, nil
+						}
+					}
+				} else if fastBytesEqualSameLen(a, b) {
 					return idx, true, nil
 				}
 			}
@@ -1322,11 +1545,9 @@ func (t *sameDictLocalGroupTable) findOrInsertBytes(b []byte, h uint64, tbl *are
 	idx := len(t.keyHashes)
 	tags[pos] = tag
 	slotIdx[pos] = int32(idx)
-	t.keyHashes = append(t.keyHashes, h)
 	off := uint32(len(t.keyArena))
 	t.keyArena = append(t.keyArena, b...)
-	t.keyOff = append(t.keyOff, off)
-	t.keyLen = append(t.keyLen, blen)
+	t.keyHashes = append(t.keyHashes, sameDictKeyMeta{hash: h, off: off, length: blen})
 	if t.numAggs > 0 {
 		need := len(t.aggs) + t.numAggs
 		if cap(t.aggs) >= need {
@@ -1358,6 +1579,18 @@ func (t *sameDictLocalGroupTable) findOrInsertBytes(b []byte, h uint64, tbl *are
 			}
 			for i := oldLen; i < needMM; i++ {
 				t.minMaxCodes[i] = -1
+			}
+			if cap(t.minMaxPrefix) >= needMM {
+				t.minMaxPrefix = t.minMaxPrefix[:needMM]
+				clear(t.minMaxPrefix[oldLen:needMM])
+			} else {
+				newCap := cap(t.minMaxPrefix) * 2
+				if newCap < needMM {
+					newCap = needMM
+				}
+				grown := make([]uint64, needMM, newCap)
+				copy(grown, t.minMaxPrefix)
+				t.minMaxPrefix = grown
 			}
 		}
 	}
@@ -1472,7 +1705,16 @@ func accumulateSameDictColPart(
 				break
 			}
 		}
-		local := acquireSameDictLocalGroupTable(256, numAggs, hasStrExt)
+		initCap := dictLen
+		if initCap > 4096 {
+			initCap = 4096
+		}
+		if tbl.maxMemBytes > 0 {
+			if maxCap := int(tbl.maxMemBytes / 10); maxCap < initCap {
+				initCap = maxCap
+			}
+		}
+		local := acquireSameDictLocalGroupTable(initCap, numAggs, hasStrExt)
 		defer releaseSameDictLocalGroupTable(local)
 		if tbl.maxMemBytes > 0 {
 			if err := tbl.checkMemory(local.approxBytes()); err != nil {
@@ -1588,6 +1830,11 @@ func accumulateSameDictColPart(
 				continue
 			}
 
+			var rawPfx uint64
+			if hasStrExt {
+				rawPfx = bePrefix8(rawBytes)
+			}
+
 			lBase := gi * numAggs
 			for ai, a := range plan.aggs {
 				acc := &local.aggs[lBase+ai]
@@ -1602,7 +1849,11 @@ func accumulateSameDictColPart(
 						best := local.minMaxCodes[lBase+ai]
 						if best < 0 {
 							local.minMaxCodes[lBase+ai] = int32(ci)
-						} else {
+							local.minMaxPrefix[lBase+ai] = rawPfx
+						} else if bestPfx := local.minMaxPrefix[lBase+ai]; rawPfx < bestPfx {
+							local.minMaxCodes[lBase+ai] = int32(ci)
+							local.minMaxPrefix[lBase+ai] = rawPfx
+						} else if rawPfx == bestPfx {
 							var bestBytes []byte
 							if hasFlat {
 								bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
@@ -1611,7 +1862,7 @@ func accumulateSameDictColPart(
 							} else {
 								bestBytes = []byte(keyCol.Dict[best])
 							}
-							if bytes.Compare(rawBytes, bestBytes) < 0 {
+							if compareBytesAfterPrefix8(rawBytes, bestBytes) < 0 {
 								local.minMaxCodes[lBase+ai] = int32(ci)
 							}
 						}
@@ -1619,7 +1870,11 @@ func accumulateSameDictColPart(
 						best := local.minMaxCodes[lBase+ai]
 						if best < 0 {
 							local.minMaxCodes[lBase+ai] = int32(ci)
-						} else {
+							local.minMaxPrefix[lBase+ai] = rawPfx
+						} else if bestPfx := local.minMaxPrefix[lBase+ai]; rawPfx > bestPfx {
+							local.minMaxCodes[lBase+ai] = int32(ci)
+							local.minMaxPrefix[lBase+ai] = rawPfx
+						} else if rawPfx == bestPfx {
 							var bestBytes []byte
 							if hasFlat {
 								bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
@@ -1628,7 +1883,7 @@ func accumulateSameDictColPart(
 							} else {
 								bestBytes = []byte(keyCol.Dict[best])
 							}
-							if bytes.Compare(rawBytes, bestBytes) > 0 {
+							if compareBytesAfterPrefix8(rawBytes, bestBytes) > 0 {
 								local.minMaxCodes[lBase+ai] = int32(ci)
 							}
 						}
@@ -1675,7 +1930,8 @@ func accumulateSameDictColPart(
 		if tbl.sharedMem == nil {
 			unsharedLocalBytes = localBytes
 		}
-		for gi, kh := range local.keyHashes {
+		for gi := range local.keyHashes {
+			kh := local.keyHashes[gi].hash
 			if gi&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return true, err
@@ -2269,18 +2525,30 @@ func accumulateInt64KeyDictLenPart(
 			allASCII := argCol.DictAllASCII
 			maxMem := tbl.maxMemBytes
 			if filtered {
+				var lastKey int64
+				var lastValid bool
+				var lastGroupIdx int
 				for i, r := range matched {
 					if i&4095 == 0 {
 						if err := ctx.Err(); err != nil {
 							return true, err
 						}
 					}
-					prevLen := len(local.keys)
-					gi := local.findOrInsert(keys[r])
-					if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-						if err := tbl.checkMemory(local.approxBytes()); err != nil {
-							return true, err
+					k := keys[r]
+					var gi int
+					if lastValid && k == lastKey {
+						gi = lastGroupIdx
+					} else {
+						prevLen := len(local.keys)
+						gi = local.findOrInsert(k)
+						if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+							if err := tbl.checkMemory(local.approxBytes()); err != nil {
+								return true, err
+							}
 						}
+						lastKey = k
+						lastValid = true
+						lastGroupIdx = gi
 					}
 					base := gi * 2
 					if c := codes[r]; uint64(c) < uDict {
@@ -2313,6 +2581,9 @@ func accumulateInt64KeyDictLenPart(
 				}
 			} else {
 				vis := batch.Visible
+				var lastKey int64
+				var lastValid bool
+				var lastGroupIdx int
 				for r := 0; r < batch.Rows; r++ {
 					if r&4095 == 0 {
 						if err := ctx.Err(); err != nil {
@@ -2322,12 +2593,21 @@ func accumulateInt64KeyDictLenPart(
 					if vis != nil && !vis[r] {
 						continue
 					}
-					prevLen := len(local.keys)
-					gi := local.findOrInsert(keys[r])
-					if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-						if err := tbl.checkMemory(local.approxBytes()); err != nil {
-							return true, err
+					k := keys[r]
+					var gi int
+					if lastValid && k == lastKey {
+						gi = lastGroupIdx
+					} else {
+						prevLen := len(local.keys)
+						gi = local.findOrInsert(k)
+						if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+							if err := tbl.checkMemory(local.approxBytes()); err != nil {
+								return true, err
+							}
 						}
+						lastKey = k
+						lastValid = true
+						lastGroupIdx = gi
 					}
 					base := gi * 2
 					if c := codes[r]; uint64(c) < uDict {
@@ -2363,6 +2643,9 @@ func accumulateInt64KeyDictLenPart(
 		}
 	}
 
+	var lastKey int64
+	var lastValid bool
+	var lastGroupIdx int
 	updateRow := func(r int) error {
 		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
 			if !hasNullKey {
@@ -2372,12 +2655,21 @@ func accumulateInt64KeyDictLenPart(
 			updateDictLenAggsRow(batch, plan.aggs, lenCaches, nullAggs, r)
 			return nil
 		}
-		prevLen := len(local.keys)
-		gi := local.findOrInsert(keys[r])
-		if tbl.maxMemBytes > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-			if err := tbl.checkMemory(local.approxBytes()); err != nil {
-				return err
+		k := keys[r]
+		var gi int
+		if lastValid && k == lastKey {
+			gi = lastGroupIdx
+		} else {
+			prevLen := len(local.keys)
+			gi = local.findOrInsert(k)
+			if tbl.maxMemBytes > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+				if err := tbl.checkMemory(local.approxBytes()); err != nil {
+					return err
+				}
 			}
+			lastKey = k
+			lastValid = true
+			lastGroupIdx = gi
 		}
 		base := gi * numAggs
 		updateDictLenAggsRow(batch, plan.aggs, lenCaches, local.aggs[base:base+numAggs], r)
@@ -2592,9 +2884,10 @@ func accumulateDictKeyDictLenPart(
 // bytesOpenSet is a flat, pointer-free open-addressed byte-arena set for
 // high-cardinality string distinct counting without Go map[string]struct{} or
 // per-string heap allocations (0 GC pointers).
-// Callers route shards via top 6 bits (h >> 58), so bytesOpenSet uses bits
-// 50..57 for its 1-byte fingerprint tag and low bits for its bucket index,
-// keeping shard, tag, and bucket bits completely independent.
+// Callers route partitions via top 8 bits (h >> 56) or top 6 bits (h >> 58),
+// so bytesOpenSet uses bits 48..55 for its 1-byte fingerprint tag (255 distinct
+// non-zero tags) and low bits for its bucket index, keeping partition, tag,
+// and bucket bits completely independent.
 type bytesOpenSet struct {
 	tags    []uint8
 	slotIdx []int32
@@ -2620,6 +2913,52 @@ func newBytesOpenSet(initCap int) *bytesOpenSet {
 	}
 }
 
+var bytesOpenSetPool sync.Pool // *bytesOpenSet
+
+func acquireBytesOpenSet(maxBudget int64) *bytesOpenSet {
+	if p := bytesOpenSetPool.Get(); p != nil {
+		s := p.(*bytesOpenSet)
+		if maxBudget <= 0 || s.approxBytes() <= maxBudget {
+			s.reset()
+			return s
+		}
+		bytesOpenSetPool.Put(s)
+	}
+	return newBytesOpenSet(64)
+}
+
+func releaseBytesOpenSet(s *bytesOpenSet) {
+	if s == nil || s.approxBytes() > maxPooledColumnarSlabBytes {
+		return
+	}
+	s.reset()
+	bytesOpenSetPool.Put(s)
+}
+
+func (s *bytesOpenSet) reset() {
+	clear(s.tags)
+	s.hashes = s.hashes[:0]
+	s.offs = s.offs[:0]
+	s.lens = s.lens[:0]
+	s.arena = s.arena[:0]
+}
+
+func (s *bytesOpenSet) ensureEmptyCap(wantCap int) {
+	if len(s.hashes) != 0 || wantCap <= len(s.tags) {
+		return
+	}
+	c := len(s.tags)
+	if c < 64 {
+		c = 64
+	}
+	for c < wantCap {
+		c <<= 1
+	}
+	s.tags = make([]uint8, c)
+	s.slotIdx = make([]int32, c)
+	s.limit = (c * 7) / 10
+}
+
 func (s *bytesOpenSet) len() int {
 	return len(s.hashes)
 }
@@ -2638,7 +2977,10 @@ func (s *bytesOpenSet) grow() {
 	newSlot := make([]int32, newCap)
 	mask := uint64(newCap - 1)
 	for i, h := range s.hashes {
-		tag := uint8(h>>50) | 1
+		tag := uint8(h >> 48)
+		if tag == 0 {
+			tag = 1
+		}
 		pos := h & mask
 		for newTags[pos] != 0 {
 			pos = (pos + 1) & mask
@@ -2691,7 +3033,10 @@ func (s *bytesOpenSet) insertWithHashBudget(
 	distinctMem *atomic.Int64,
 	shardMem *int64,
 ) (bool, error) {
-	tag := uint8(h>>50) | 1
+	tag := uint8(h >> 48)
+	if tag == 0 {
+		tag = 1
+	}
 	tags := s.tags
 	slotIdx := s.slotIdx
 	hashes := s.hashes
@@ -2764,9 +3109,370 @@ func (s *bytesOpenSet) insertWithHashBudget(
 	return true, nil
 }
 
-type hashedBytesItem struct {
-	b []byte
-	h uint64
+const (
+	distinctStringPartitions      = 256
+	maxPooledDistinctPartBufBytes = 256 << 10 // 256 KiB per partition buffer
+	distinctPartCompactMinItems   = 2048
+	distinctPartCompactMinArena   = 64 << 10 // 64 KiB
+)
+
+// distinctPartBuf stores flat, pointer-free (hash, byte-length, raw-bytes)
+// records for one partition emitted by one scan worker in Phase 1.
+type distinctPartBuf struct {
+	hashes              []uint64
+	lens                []uint32
+	arena               []byte
+	accounted           int64
+	compactedCount      int
+	compactedArenaBytes int
+}
+
+// partBufCompactor holds reusable worker-private scratch slices for in-place
+// deduplication of a distinctPartBuf during Phase 1 (zero mutexes, zero GC pointers).
+type partBufCompactor struct {
+	tags      []uint8
+	slotIdx   []int32
+	offs      []int
+	accounted int64
+}
+
+func (c *partBufCompactor) approxBytes() int64 {
+	return int64(cap(c.tags)) + int64(cap(c.slotIdx))*4 + int64(cap(c.offs))*8
+}
+
+func (c *partBufCompactor) release(curMem *atomic.Int64) {
+	if c.accounted > 0 && curMem != nil {
+		curMem.Add(-c.accounted)
+	}
+	*c = partBufCompactor{}
+}
+
+func (pb *distinctPartBuf) approxBytes() int64 {
+	return int64(cap(pb.hashes))*8 + int64(cap(pb.lens))*4 + int64(cap(pb.arena))
+}
+
+func (pb *distinctPartBuf) projectedBytesAfterAppend(addLen int) int64 {
+	hashesCap := int64(cap(pb.hashes))
+	if len(pb.hashes)+1 > cap(pb.hashes) {
+		hashesCap = max(hashesCap*2, int64(len(pb.hashes)+1))
+	}
+	lensCap := int64(cap(pb.lens))
+	if len(pb.lens)+1 > cap(pb.lens) {
+		lensCap = max(lensCap*2, int64(len(pb.lens)+1))
+	}
+	arenaCap := int64(cap(pb.arena))
+	needArena := int64(len(pb.arena)) + int64(addLen)
+	if needArena > arenaCap {
+		arenaCap = max(arenaCap*2, needArena)
+	}
+	return hashesCap*8 + lensCap*4 + arenaCap
+}
+
+func (pb *distinctPartBuf) contains(h uint64, b []byte) bool {
+	blen := uint32(len(b))
+	hashes := pb.hashes
+	lens := pb.lens
+	arena := pb.arena
+	off := 0
+	for i, eh := range hashes {
+		el := lens[i]
+		if eh == h && el == blen && fastBytesEqualSameLen(arena[off:off+int(el)], b) {
+			return true
+		}
+		off += int(el)
+	}
+	return false
+}
+
+// compactInPlaceZeroAlloc deduplicates pb in place with zero scratch allocations.
+func (pb *distinctPartBuf) compactInPlaceZeroAlloc() {
+	n := len(pb.hashes)
+	hashes := pb.hashes
+	lens := pb.lens
+	arena := pb.arena
+	writeCount := 0
+	writeOff := 0
+	readOff := 0
+	for i := 0; i < n; i++ {
+		h := hashes[i]
+		l := lens[i]
+		il := int(l)
+		start := readOff
+		cur := arena[start : start+il]
+		readOff += il
+
+		dup := false
+		scanOff := 0
+		for j := 0; j < writeCount; j++ {
+			jl := lens[j]
+			if hashes[j] == h && jl == l && fastBytesEqualSameLen(arena[scanOff:scanOff+int(jl)], cur) {
+				dup = true
+				break
+			}
+			scanOff += int(jl)
+		}
+		if dup {
+			continue
+		}
+		if writeOff != start {
+			copy(arena[writeOff:writeOff+il], cur)
+		}
+		hashes[writeCount] = h
+		lens[writeCount] = l
+		writeOff += il
+		writeCount++
+	}
+	pb.hashes = hashes[:writeCount]
+	pb.lens = lens[:writeCount]
+	pb.arena = arena[:writeOff]
+	pb.compactedCount = writeCount
+	pb.compactedArenaBytes = writeOff
+}
+
+// compactInPlace deduplicates pb in place so Phase 1 staging memory stays
+// bounded to O(unique) even when identical strings recur across many parts.
+// Small buffers (<= 64 entries) run with zero scratch allocations; larger
+// buffers reuse the worker-private open-addressed index table in c, reserving
+// and accounting its scratch bytes in curMem/peakMem before growing (falling
+// back to zero-allocation compaction when maxMem has insufficient headroom).
+func (pb *distinctPartBuf) compactInPlace(c *partBufCompactor, maxMem int64, curMem, peakMem *atomic.Int64) {
+	n := len(pb.hashes)
+	if n <= 1 || n <= pb.compactedCount {
+		pb.compactedCount = n
+		pb.compactedArenaBytes = len(pb.arena)
+		return
+	}
+	if n <= 64 || c == nil {
+		pb.compactInPlaceZeroAlloc()
+		return
+	}
+
+	needCap := pairHashCapForItems(n)
+	needGrowTable := len(c.tags) < needCap
+	needGrowOffs := cap(c.offs) < n
+	if needGrowTable || needGrowOffs {
+		tagsCap := int64(cap(c.tags))
+		slotCap := int64(cap(c.slotIdx))
+		if needGrowTable {
+			tagsCap = int64(needCap)
+			slotCap = int64(needCap)
+		}
+		offsCap := int64(cap(c.offs))
+		if needGrowOffs {
+			offsCap = int64(n)
+		}
+		projBytes := tagsCap + slotCap*4 + offsCap*8
+		var reservedDelta int64
+		if curMem != nil && projBytes > c.accounted {
+			delta := projBytes - c.accounted
+			nv := curMem.Add(delta)
+			if maxMem > 0 && nv > maxMem {
+				curMem.Add(-delta)
+				pb.compactInPlaceZeroAlloc()
+				return
+			}
+			reservedDelta = delta
+			c.accounted += delta
+			if peakMem != nil {
+				updateAtomicPeakInt64(peakMem, nv)
+			}
+		}
+		var newTags []uint8
+		var newSlot []int32
+		var newOffs []int
+		if needGrowTable {
+			newTags = make([]uint8, needCap)
+			newSlot = make([]int32, needCap)
+		} else {
+			newTags = c.tags
+			newSlot = c.slotIdx
+		}
+		if needGrowOffs {
+			newOffs = make([]int, n)
+		} else {
+			newOffs = c.offs
+		}
+		actualBytes := int64(cap(newTags)) + int64(cap(newSlot))*4 + int64(cap(newOffs))*8
+		if curMem != nil && actualBytes != c.accounted {
+			extra := actualBytes - c.accounted
+			nv := curMem.Add(extra)
+			if maxMem > 0 && extra > 0 && nv > maxMem {
+				curMem.Add(-extra)
+				if reservedDelta > 0 {
+					curMem.Add(-reservedDelta)
+					c.accounted -= reservedDelta
+				}
+				pb.compactInPlaceZeroAlloc()
+				return
+			}
+			c.accounted = actualBytes
+			if peakMem != nil && extra > 0 {
+				updateAtomicPeakInt64(peakMem, nv)
+			}
+		}
+		c.tags = newTags
+		c.slotIdx = newSlot
+		c.offs = newOffs
+	}
+	if !needGrowTable {
+		clear(c.tags[:needCap])
+	}
+	c.offs = c.offs[:n]
+
+	hashes := pb.hashes
+	lens := pb.lens
+	arena := pb.arena
+	tags := c.tags[:needCap]
+	slotIdx := c.slotIdx[:needCap]
+	offs := c.offs
+	mask := uint64(needCap - 1)
+
+	writeCount := 0
+	writeOff := 0
+	readOff := 0
+	for i := 0; i < n; i++ {
+		h := hashes[i]
+		l := lens[i]
+		il := int(l)
+		start := readOff
+		cur := arena[start : start+il]
+		readOff += il
+
+		tag := uint8(h >> 48)
+		if tag == 0 {
+			tag = 1
+		}
+		pos := h & mask
+		dup := false
+		for {
+			tg := tags[pos]
+			if tg == 0 {
+				break
+			}
+			if tg == tag {
+				idx := int(slotIdx[pos])
+				if hashes[idx] == h && lens[idx] == l {
+					eo := offs[idx]
+					if fastBytesEqualSameLen(arena[eo:eo+il], cur) {
+						dup = true
+						break
+					}
+				}
+			}
+			pos = (pos + 1) & mask
+		}
+		if dup {
+			continue
+		}
+		if writeOff != start {
+			copy(arena[writeOff:writeOff+il], cur)
+		}
+		tags[pos] = tag
+		slotIdx[pos] = int32(writeCount)
+		hashes[writeCount] = h
+		lens[writeCount] = l
+		offs[writeCount] = writeOff
+		writeOff += il
+		writeCount++
+	}
+	pb.hashes = hashes[:writeCount]
+	pb.lens = lens[:writeCount]
+	pb.arena = arena[:writeOff]
+	pb.compactedCount = writeCount
+	pb.compactedArenaBytes = writeOff
+}
+
+func (pb *distinctPartBuf) shrinkToFit() {
+	if len(pb.hashes) == 0 {
+		pb.hashes = nil
+		pb.lens = nil
+		pb.arena = nil
+		return
+	}
+	if cap(pb.hashes) > len(pb.hashes) {
+		nh := make([]uint64, len(pb.hashes))
+		copy(nh, pb.hashes)
+		pb.hashes = nh
+	}
+	if cap(pb.lens) > len(pb.lens) {
+		nl := make([]uint32, len(pb.lens))
+		copy(nl, pb.lens)
+		pb.lens = nl
+	}
+	if cap(pb.arena) > len(pb.arena)+32 {
+		na := make([]byte, len(pb.arena))
+		copy(na, pb.arena)
+		pb.arena = na
+	}
+}
+
+type distinctWorkerPartBufs struct {
+	parts          [distinctStringPartitions]distinctPartBuf
+	cachedCapBytes int64
+}
+
+var distinctWorkerPartBufsPool sync.Pool // *distinctWorkerPartBufs
+
+func acquireDistinctWorkerPartBufs(perWorkerMemCap int64) *distinctWorkerPartBufs {
+	if p := distinctWorkerPartBufsPool.Get(); p != nil {
+		wb := p.(*distinctWorkerPartBufs)
+		if perWorkerMemCap <= 0 || wb.cachedCapBytes <= perWorkerMemCap {
+			var sum int64
+			for i := range wb.parts {
+				pb := &wb.parts[i]
+				pb.hashes = pb.hashes[:0]
+				pb.lens = pb.lens[:0]
+				pb.arena = pb.arena[:0]
+				pb.compactedCount = 0
+				pb.compactedArenaBytes = 0
+				pb.accounted = pb.approxBytes()
+				sum += pb.accounted
+			}
+			wb.cachedCapBytes = sum
+			return wb
+		}
+		distinctWorkerPartBufsPool.Put(wb)
+	}
+	return &distinctWorkerPartBufs{}
+}
+
+func releaseDistinctWorkerPartBufs(wb *distinctWorkerPartBufs) {
+	if wb == nil {
+		return
+	}
+	var total int64
+	for i := range wb.parts {
+		pb := &wb.parts[i]
+		pb.hashes = pb.hashes[:0]
+		pb.lens = pb.lens[:0]
+		pb.arena = pb.arena[:0]
+		pb.compactedCount = 0
+		pb.compactedArenaBytes = 0
+		pb.accounted = 0
+		b := pb.approxBytes()
+		if b > maxPooledDistinctPartBufBytes {
+			*pb = distinctPartBuf{}
+			continue
+		}
+		total += b
+	}
+	if total > maxPooledColumnarSlabBytes {
+		return
+	}
+	wb.cachedCapBytes = total
+	distinctWorkerPartBufsPool.Put(wb)
+}
+
+func updateAtomicPeakInt64(peak *atomic.Int64, v int64) {
+	for {
+		cur := peak.Load()
+		if v <= cur {
+			return
+		}
+		if peak.CompareAndSwap(cur, v) {
+			return
+		}
+	}
 }
 
 func stringAsReadOnlyBytes(s string) []byte {
@@ -2777,12 +3483,16 @@ func stringAsReadOnlyBytes(s string) []byte {
 }
 
 // tryExecColumnarGlobalStringCountDistinct executes unfiltered or fast-filtered
-// `SELECT COUNT(DISTINCT stringCol) FROM ...` directly over dictionary codes:
-// marks a compact per-part []uint8 seenCode bitmap (respecting batch.Visible
-// and NULL/Missing), short-circuits empty string "" via a single atomic.Bool,
-// and inserts only live unique dictionary strings into a 64-shard flat,
-// pointer-free open-addressed byte-arena set with full MaxMemoryBytes and
-// MaxScanDocs enforcement.
+// `SELECT COUNT(DISTINCT stringCol) FROM ...` directly over dictionary codes
+// using a lock-free 2-phase 256-partition architecture (zero mutexes):
+//   - Phase 1: parallel scan workers mark a compact per-part []uint8 seenCode
+//     bitmap (respecting batch.Visible and NULL/Missing), short-circuit empty
+//     string "" via an atomic.Bool, and emit active unique dict (hash, bytes)
+//     into 256 private pooled partition buffers (routed by top 8 bits h >> 56).
+//   - Phase 2: workers independently claim non-empty partitions 0..255 via an
+//     atomic counter and deduplicate each partition into a private reusable
+//     flat, pointer-free bytesOpenSet with zero locks, honoring MaxMemoryBytes
+//     and MaxScanDocs throughout both phases.
 func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	ctx context.Context,
 	workers int,
@@ -2811,64 +3521,161 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		zonePreds = cp.extractColumnarZonePredicates()
 	}
 
-	colSlot := agg.fastSlot
-	const (
-		numShards          = 64
-		maxShardFlushBatch = 256
-	)
-	chunkCap := maxShardFlushBatch
-	if maxMem > 0 {
-		// Bound worst-case retained staging buffers to <= 1/4 of maxMem.
-		perShardCap := (maxMem / 4) / (int64(max(workers, 1)) * int64(numShards) * 32)
-		if perShardCap < 0 {
-			perShardCap = 0
-		}
-		if perShardCap < int64(chunkCap) {
-			chunkCap = int(perShardCap)
-		}
+	if workers < 1 {
+		workers = 1
 	}
+	colSlot := agg.fastSlot
 
 	var (
 		scanCount        atomic.Int64
-		distinctMem      atomic.Int64
+		curMem           atomic.Int64
+		peakMem          atomic.Int64
 		hasEmpty         atomic.Bool
 		fallbackNeeded   atomic.Bool
-		shardMu          [numShards]sync.Mutex
-		shards           [numShards]*bytesOpenSet
-		shardMem         [numShards]int64
 		workerSeen       = make([][]uint8, workers)
 		workerSelRows    = make([][]int, workers)
 		workerLutScratch = make([][]uint8, workers)
-		workerByteBufs   = make([][numShards][]hashedBytesItem, workers)
+		workerBufs       = make([]*distinctWorkerPartBufs, workers)
+		workerCompactors = make([]partBufCompactor, workers)
 	)
+	perWorkerPoolCap := int64(0)
+	if maxMem > 0 {
+		perWorkerPoolCap = maxMem / (int64(workers) * 4)
+		if perWorkerPoolCap < 1 {
+			perWorkerPoolCap = 1
+		}
+	}
+	for w := 0; w < workers; w++ {
+		wb := acquireDistinctWorkerPartBufs(perWorkerPoolCap)
+		workerBufs[w] = wb
+		if wb.cachedCapBytes > 0 {
+			nv := curMem.Add(wb.cachedCapBytes)
+			if maxMem > 0 && nv > maxMem {
+				curMem.Add(-wb.cachedCapBytes)
+				releaseDistinctWorkerPartBufs(wb)
+				workerBufs[w] = &distinctWorkerPartBufs{}
+			} else {
+				updateAtomicPeakInt64(&peakMem, nv)
+			}
+		}
+	}
+	defer func() {
+		for w := range workerCompactors {
+			workerCompactors[w].release(&curMem)
+		}
+		for w := range workerBufs {
+			releaseDistinctWorkerPartBufs(workerBufs[w])
+			workerBufs[w] = nil
+		}
+	}()
 
-	flushShardItems := func(s uint64, buf []hashedBytesItem) error {
-		if len(buf) == 0 {
+	appendPartitioned := func(workerID int, wb *distinctWorkerPartBufs, b []byte) error {
+		if len(b) == 0 {
+			hasEmpty.Store(true)
 			return nil
 		}
-		shardMu[s].Lock()
-		set := shards[s]
-		if set == nil {
-			set = newBytesOpenSet(64)
-			initBytes := set.approxBytes()
-			if distinctMem.Add(initBytes) > maxMem && maxMem > 0 {
-				distinctMem.Add(-initBytes)
-				shardMu[s].Unlock()
-				return ErrMemoryLimitExceeded
-			}
-			shards[s] = set
-			shardMem[s] = initBytes
+		if uint64(len(b)) > math.MaxUint32 {
+			return ErrMemoryLimitExceeded
 		}
-		for _, item := range buf {
-			if _, err := set.insertWithHashBudget(item.b, item.h, maxMem, &distinctMem, &shardMem[s]); err != nil {
-				shardMu[s].Unlock()
-				return err
+		h := xxh3.Hash(b)
+		pb := &wb.parts[h>>56]
+		// Lock-free fast path when partition buffer already has spare capacity.
+		if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
+			pb.hashes = append(pb.hashes, h)
+			pb.lens = append(pb.lens, uint32(len(b)))
+			pb.arena = append(pb.arena, b...)
+			return nil
+		}
+		// Proactively deduplicate pb in place before growing once it has
+		// accumulated enough uncompacted entries/bytes so Phase 1 memory stays
+		// O(unique) independent of total rows or part count.
+		comp := &workerCompactors[workerID]
+		uncompItems := len(pb.hashes) - pb.compactedCount
+		uncompArena := len(pb.arena) - pb.compactedArenaBytes
+		if uncompItems >= max(distinctPartCompactMinItems, pb.compactedCount) ||
+			uncompArena >= max(distinctPartCompactMinArena, pb.compactedArenaBytes) {
+			pb.compactInPlace(comp, maxMem, &curMem, &peakMem)
+			if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
+				pb.hashes = append(pb.hashes, h)
+				pb.lens = append(pb.lens, uint32(len(b)))
+				pb.arena = append(pb.arena, b...)
+				return nil
 			}
 		}
-		shardMu[s].Unlock()
+		compactAllWorkerParts := func(wb *distinctWorkerPartBufs, comp *partBufCompactor) {
+			for pi := range wb.parts {
+				opb := &wb.parts[pi]
+				if len(opb.hashes) > opb.compactedCount {
+					opb.compactInPlace(comp, maxMem, &curMem, &peakMem)
+				}
+				opb.shrinkToFit()
+				nb := opb.approxBytes()
+				if nb != opb.accounted {
+					curMem.Add(nb - opb.accounted)
+					opb.accounted = nb
+				}
+			}
+			// Release compactor scratch immediately under memory pressure so
+			// its accounting does not crowd out distinct data or Phase 2.
+			comp.release(&curMem)
+		}
+
+		// Under MaxMemoryBytes pressure, deduplicate and reclaim spare staging
+		// capacity across this worker's partitions before growing or failing.
+		if maxMem > 0 {
+			proj := pb.projectedBytesAfterAppend(len(b))
+			if proj > pb.accounted && curMem.Load()+(proj-pb.accounted) > maxMem {
+				if len(pb.hashes) > pb.compactedCount {
+					pb.compactInPlace(comp, maxMem, &curMem, &peakMem)
+					if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
+						pb.hashes = append(pb.hashes, h)
+						pb.lens = append(pb.lens, uint32(len(b)))
+						pb.arena = append(pb.arena, b...)
+						return nil
+					}
+				}
+				if pb.contains(h, b) {
+					return nil
+				}
+				compactAllWorkerParts(wb, comp)
+				if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
+					pb.hashes = append(pb.hashes, h)
+					pb.lens = append(pb.lens, uint32(len(b)))
+					pb.arena = append(pb.arena, b...)
+					return nil
+				}
+				proj = pb.projectedBytesAfterAppend(len(b))
+				if proj > pb.accounted && curMem.Load()+(proj-pb.accounted) > maxMem {
+					return ErrMemoryLimitExceeded
+				}
+			}
+		}
+		pb.hashes = append(pb.hashes, h)
+		pb.lens = append(pb.lens, uint32(len(b)))
+		pb.arena = append(pb.arena, b...)
+		curBytes := pb.approxBytes()
+		if curBytes > pb.accounted {
+			delta := curBytes - pb.accounted
+			nv := curMem.Add(delta)
+			if maxMem > 0 && nv > maxMem {
+				curMem.Add(-delta)
+				// Actual Go slice growth (size-class rounding) exceeded projected
+				// headroom: compact and shrink this worker's buffers before failing.
+				compactAllWorkerParts(wb, comp)
+				afterMem := curMem.Load()
+				if afterMem > maxMem {
+					return ErrMemoryLimitExceeded
+				}
+				updateAtomicPeakInt64(&peakMem, afterMem)
+				return nil
+			}
+			pb.accounted = curBytes
+			updateAtomicPeakInt64(&peakMem, nv)
+		}
 		return nil
 	}
 
+	// Phase 1: lock-free parallel columnar scan & 256-way hash partitioning.
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
@@ -2876,6 +3683,10 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if fallbackNeeded.Load() {
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		if workerID < 0 || workerID >= workers {
+			fallbackNeeded.Store(true)
 			return collections.ErrColumnQueryPlanUnsupported
 		}
 		if colSlot >= len(batch.Columns) || batch.Columns[colSlot].Kind != collections.ProjectedColumnString {
@@ -2902,27 +3713,22 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 
 		var matched []int
 		if hasFastFilter {
-			var selIn []int
-			var lutPtr *[]uint8
-			if workerID >= 0 && workerID < len(workerSelRows) {
-				selIn = workerSelRows[workerID][:0]
-				lutPtr = &workerLutScratch[workerID]
-			}
+			selIn := workerSelRows[workerID][:0]
+			lutPtr := &workerLutScratch[workerID]
 			var ok bool
 			matched, ok = evalColumnarDictFilterMask(batch, fastFilter, selIn, lutPtr, cp.opts.NullSemantics)
 			if !ok {
 				fallbackNeeded.Store(true)
 				return collections.ErrColumnQueryPlanUnsupported
 			}
-			if workerID >= 0 && workerID < len(workerSelRows) {
-				workerSelRows[workerID] = matched[:0]
-			}
+			workerSelRows[workerID] = matched[:0]
 			if len(matched) == 0 {
 				return nil
 			}
 		}
 
 		nullable := col.Valid != nil || col.Missing != nil
+		wb := workerBufs[workerID]
 
 		// Primary fast path: dictionary-encoded string column.
 		if isDictStringColumn(col, batch.Rows) {
@@ -2934,18 +3740,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				fallbackNeeded.Store(true)
 				return collections.ErrColumnQueryPlanUnsupported
 			}
-			var seen []uint8
-			if workerID >= 0 && workerID < len(workerSeen) {
-				if cap(workerSeen[workerID]) < dictLen {
-					workerSeen[workerID] = make([]uint8, dictLen)
-				} else {
-					workerSeen[workerID] = workerSeen[workerID][:dictLen]
-					clear(workerSeen[workerID])
-				}
-				seen = workerSeen[workerID]
+			if cap(workerSeen[workerID]) < dictLen {
+				workerSeen[workerID] = make([]uint8, dictLen)
 			} else {
-				seen = make([]uint8, dictLen)
+				workerSeen[workerID] = workerSeen[workerID][:dictLen]
+				clear(workerSeen[workerID])
 			}
+			seen := workerSeen[workerID]
 
 			codes := col.DictCodes
 			uDict := uint64(dictLen)
@@ -2983,29 +3784,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				}
 			}
 
-			if col.DictBytes != nil || len(col.DictOffsets) > 1 {
-				var localBufPtr *[numShards][]hashedBytesItem
-				var fallbackBuf [numShards][]hashedBytesItem
-				var fallbackAllocBytes int64
-				if chunkCap > 0 {
-					if workerID >= 0 && workerID < len(workerByteBufs) {
-						localBufPtr = &workerByteBufs[workerID]
-						for s := range localBufPtr {
-							localBufPtr[s] = localBufPtr[s][:0]
-						}
-					} else {
-						localBufPtr = &fallbackBuf
-						defer func() {
-							if fallbackAllocBytes > 0 {
-								distinctMem.Add(-fallbackAllocBytes)
-							}
-						}()
-					}
-				}
-				dictBytes := col.DictBytes
+			if len(col.DictOffsets) > 1 {
 				dictArena := col.DictArena
 				dictOffsets := col.DictOffsets
-				hasFlat := len(dictOffsets) > 1
 				for ci, flag := range seen {
 					if flag == 0 {
 						continue
@@ -3015,57 +3796,30 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							return err
 						}
 					}
-					var b []byte
-					if hasFlat {
-						b = dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
-					} else {
-						b = dictBytes[ci]
-					}
-					if len(b) == 0 {
-						hasEmpty.Store(true)
-						continue
-					}
-					h := xxh3.Hash(b)
-					s := (h >> 58) & (numShards - 1)
-					if chunkCap == 0 {
-						single := [1]hashedBytesItem{{b: b, h: h}}
-						if err := flushShardItems(s, single[:]); err != nil {
-							return err
-						}
-						continue
-					}
-					if cap(localBufPtr[s]) == 0 {
-						bufBytes := int64(chunkCap) * 32
-						if maxMem > 0 && distinctMem.Add(bufBytes) > maxMem {
-							distinctMem.Add(-bufBytes)
-							return ErrMemoryLimitExceeded
-						}
-						if localBufPtr == &fallbackBuf {
-							fallbackAllocBytes += bufBytes
-						}
-						localBufPtr[s] = make([]hashedBytesItem, 0, chunkCap)
-					}
-					localBufPtr[s] = append(localBufPtr[s], hashedBytesItem{b: b, h: h})
-					if len(localBufPtr[s]) >= chunkCap {
-						if err := flushShardItems(s, localBufPtr[s]); err != nil {
-							return err
-						}
-						localBufPtr[s] = localBufPtr[s][:0]
-					}
-				}
-				if chunkCap > 0 {
-					for s := uint64(0); s < numShards; s++ {
-						if err := flushShardItems(s, localBufPtr[s]); err != nil {
-							return err
-						}
-						localBufPtr[s] = localBufPtr[s][:0]
+					if err := appendPartitioned(workerID, wb, dictArena[dictOffsets[ci]:dictOffsets[ci+1]]); err != nil {
+						return err
 					}
 				}
 				return nil
 			}
-
+			if col.DictBytes != nil {
+				dictBytes := col.DictBytes
+				for ci, flag := range seen {
+					if flag == 0 {
+						continue
+					}
+					if ci&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					if err := appendPartitioned(workerID, wb, dictBytes[ci]); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 			// Dict ([]string) path.
-			var itemBuf [numShards][]hashedBytesItem
 			for ci, flag := range seen {
 				if flag == 0 {
 					continue
@@ -3075,34 +3829,8 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 						return err
 					}
 				}
-				v := col.Dict[ci]
-				if len(v) == 0 {
-					hasEmpty.Store(true)
-					continue
-				}
-				b := stringAsReadOnlyBytes(v)
-				h := xxh3.Hash(b)
-				s := (h >> 58) & (numShards - 1)
-				if chunkCap == 0 {
-					single := [1]hashedBytesItem{{b: b, h: h}}
-					if err := flushShardItems(s, single[:]); err != nil {
-						return err
-					}
-					continue
-				}
-				itemBuf[s] = append(itemBuf[s], hashedBytesItem{b: b, h: h})
-				if len(itemBuf[s]) >= chunkCap {
-					if err := flushShardItems(s, itemBuf[s]); err != nil {
-						return err
-					}
-					itemBuf[s] = itemBuf[s][:0]
-				}
-			}
-			if chunkCap > 0 {
-				for s := uint64(0); s < numShards; s++ {
-					if err := flushShardItems(s, itemBuf[s]); err != nil {
-						return err
-					}
+				if err := appendPartitioned(workerID, wb, stringAsReadOnlyBytes(col.Dict[ci])); err != nil {
+					return err
 				}
 			}
 			return nil
@@ -3113,7 +3841,8 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			fallbackNeeded.Store(true)
 			return collections.ErrColumnQueryPlanUnsupported
 		}
-		var itemBuf [numShards][]hashedBytesItem
+		var lastStr string
+		var hasLast bool
 		addPlainRow := func(r int) error {
 			if nullable && columnarRowIsNullOrMissing(col, r) {
 				return nil
@@ -3123,21 +3852,12 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				hasEmpty.Store(true)
 				return nil
 			}
-			b := stringAsReadOnlyBytes(v)
-			h := xxh3.Hash(b)
-			s := (h >> 58) & (numShards - 1)
-			if chunkCap == 0 {
-				single := [1]hashedBytesItem{{b: b, h: h}}
-				return flushShardItems(s, single[:])
+			if hasLast && v == lastStr {
+				return nil
 			}
-			itemBuf[s] = append(itemBuf[s], hashedBytesItem{b: b, h: h})
-			if len(itemBuf[s]) >= chunkCap {
-				if err := flushShardItems(s, itemBuf[s]); err != nil {
-					return err
-				}
-				itemBuf[s] = itemBuf[s][:0]
-			}
-			return nil
+			lastStr = v
+			hasLast = true
+			return appendPartitioned(workerID, wb, stringAsReadOnlyBytes(v))
 		}
 		if hasFastFilter {
 			for i, r := range matched {
@@ -3165,13 +3885,6 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				}
 			}
 		}
-		if chunkCap > 0 {
-			for s := uint64(0); s < numShards; s++ {
-				if err := flushShardItems(s, itemBuf[s]); err != nil {
-					return err
-				}
-			}
-		}
 		return nil
 	})
 	if err != nil {
@@ -3180,13 +3893,206 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		return nil, true, err
 	}
-
-	var total int64
-	for i := range shards {
-		if shards[i] != nil {
-			total += int64(shards[i].len())
+	// If Phase 1 memory crossed half the budget, compact & shrink any remaining
+	// uncompacted partition buffers before Phase 2 allocates bytesOpenSet tables.
+	if maxMem > 0 && curMem.Load() > maxMem/2 {
+		for w := 0; w < workers; w++ {
+			wb := workerBufs[w]
+			comp := &workerCompactors[w]
+			for pi := range wb.parts {
+				opb := &wb.parts[pi]
+				if len(opb.hashes) > opb.compactedCount {
+					opb.compactInPlace(comp, maxMem, &curMem, &peakMem)
+				}
+				opb.shrinkToFit()
+				nb := opb.approxBytes()
+				if nb != opb.accounted {
+					curMem.Add(nb - opb.accounted)
+					opb.accounted = nb
+				}
+			}
 		}
 	}
+	// Release Phase 1 compaction scratch and its memory accounting before Phase 2 starts.
+	for w := range workerCompactors {
+		workerCompactors[w].release(&curMem)
+	}
+
+	// Identify non-empty partitions so Phase 2 spawns at most min(workers, nonEmpty).
+	var nonEmptyParts [distinctStringPartitions]int
+	var partItemCounts [distinctStringPartitions]int
+	nonEmptyCount := 0
+	for p := 0; p < distinctStringPartitions; p++ {
+		cnt := 0
+		for w := 0; w < workers; w++ {
+			cnt += len(workerBufs[w].parts[p].hashes)
+		}
+		if cnt > 0 {
+			nonEmptyParts[nonEmptyCount] = p
+			partItemCounts[p] = cnt
+			nonEmptyCount++
+		}
+	}
+
+	// Phase 2: lock-free parallel per-partition deduplication.
+	var (
+		totalDistinct atomic.Int64
+		nextIdx       atomic.Int64
+		cancelPhase2  atomic.Bool
+		phase2ErrOnce sync.Once
+		phase2Err     error
+	)
+	setPhase2Err := func(e error) {
+		if e != nil {
+			phase2ErrOnce.Do(func() {
+				phase2Err = e
+				cancelPhase2.Store(true)
+			})
+		}
+	}
+
+	phase2Workers := workers
+	if nonEmptyCount < phase2Workers {
+		phase2Workers = nonEmptyCount
+	}
+	setPoolMaxBudget := int64(0)
+	if maxMem > 0 && phase2Workers > 0 {
+		setPoolMaxBudget = maxMem / int64(phase2Workers*2)
+		if setPoolMaxBudget < 1 {
+			setPoolMaxBudget = 1
+		}
+	}
+
+	runPhase2Worker := func() {
+		var (
+			set        *bytesOpenSet
+			setMem     int64
+			localTotal int64
+		)
+		defer func() {
+			if localTotal > 0 {
+				totalDistinct.Add(localTotal)
+			}
+			if setMem > 0 {
+				curMem.Add(-setMem)
+			}
+			if set != nil {
+				releaseBytesOpenSet(set)
+			}
+		}()
+
+		for {
+			if cancelPhase2.Load() {
+				return
+			}
+			idx := int(nextIdx.Add(1) - 1)
+			if idx >= nonEmptyCount {
+				return
+			}
+			if err := ctx.Err(); err != nil {
+				setPhase2Err(err)
+				return
+			}
+			p := nonEmptyParts[idx]
+			items := partItemCounts[p]
+
+			if set == nil {
+				set = acquireBytesOpenSet(setPoolMaxBudget)
+				initBytes := set.approxBytes()
+				nv := curMem.Add(initBytes)
+				if maxMem > 0 && nv > maxMem {
+					curMem.Add(-initBytes)
+					setPhase2Err(ErrMemoryLimitExceeded)
+					return
+				}
+				setMem = initBytes
+				updateAtomicPeakInt64(&peakMem, nv)
+			} else {
+				set.reset()
+			}
+
+			// Pre-size empty set for this partition when budget has comfortable headroom.
+			wantCap := pairHashCapForItems(items)
+			if wantCap > 65536 {
+				wantCap = 65536
+			}
+			if wantCap > len(set.tags) {
+				extra := int64(wantCap-len(set.tags)) * 5
+				if maxMem == 0 || curMem.Load()+extra <= maxMem/2 {
+					set.ensureEmptyCap(wantCap)
+					newBytes := set.approxBytes()
+					if newBytes > setMem {
+						delta := newBytes - setMem
+						nv := curMem.Add(delta)
+						if maxMem > 0 && nv > maxMem {
+							curMem.Add(-delta)
+							setPhase2Err(ErrMemoryLimitExceeded)
+							return
+						}
+						setMem = newBytes
+						updateAtomicPeakInt64(&peakMem, nv)
+					}
+				}
+			}
+
+			for w := 0; w < workers; w++ {
+				pb := &workerBufs[w].parts[p]
+				hashes := pb.hashes
+				if len(hashes) == 0 {
+					continue
+				}
+				lens := pb.lens
+				arena := pb.arena
+				off := 0
+				for i, h := range hashes {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							setPhase2Err(err)
+							return
+						}
+						if cancelPhase2.Load() {
+							return
+						}
+					}
+					l := int(lens[i])
+					b := arena[off : off+l]
+					off += l
+					if _, err := set.insertWithHashBudget(b, h, maxMem, &curMem, &setMem); err != nil {
+						setPhase2Err(err)
+						return
+					}
+				}
+				updateAtomicPeakInt64(&peakMem, curMem.Load())
+				// Reclaim Phase 1 memory immediately under memory pressure or for oversized buffers.
+				if pb.accounted > 0 && (pb.approxBytes() > maxPooledDistinctPartBufBytes || (maxMem > 0 && curMem.Load() > maxMem/2)) {
+					curMem.Add(-pb.accounted)
+					*pb = distinctPartBuf{}
+				}
+			}
+			localTotal += int64(set.len())
+		}
+	}
+
+	if phase2Workers == 1 {
+		runPhase2Worker()
+	} else if phase2Workers > 1 {
+		var wg sync.WaitGroup
+		wg.Add(phase2Workers - 1)
+		for i := 0; i < phase2Workers-1; i++ {
+			go func() {
+				defer wg.Done()
+				runPhase2Worker()
+			}()
+		}
+		runPhase2Worker()
+		wg.Wait()
+	}
+
+	if phase2Err != nil {
+		return nil, true, phase2Err
+	}
+
+	total := totalDistinct.Load()
 	if hasEmpty.Load() {
 		total++
 	}
@@ -3195,7 +4101,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	stats.FullDocsMaterialized = 0
 	recordColumnarScanStats(stats, scanStats)
 	stats.GroupsCreated = 1
-	stats.MemoryBytesUsed = distinctMem.Load()
+	stats.MemoryBytesUsed = peakMem.Load()
 	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)
 	return rows, true, err
 }

@@ -2,6 +2,7 @@ package caching
 
 import (
 	"context"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -891,6 +892,28 @@ func TestCOWStandaloneReservationThresholdsAccountForMaintenance(t *testing.T) {
 			wantHard := limits.MaxInFlightBytes - limits.MaxInFlightBytes/8
 			if soft != wantSoft || hard != wantHard {
 				t.Fatalf("tight limits=%+v thresholds=(%d,%d) want (%d,%d)", limits, soft, hard, wantSoft, wantHard)
+			}
+		}
+	})
+
+	t.Run("large_limits_no_uint64_overflow", func(t *testing.T) {
+		for _, maxInFlight := range []uint64{math.MaxInt64, math.MaxUint64} {
+			limits := memtable.DefaultCOWLimits()
+			limits.MaxInFlightBytes = maxInFlight
+			limits.MaxGenerationBytes = maxInFlight / 2
+			limits.MaxTotalBytes = maxInFlight
+			limits.MaxRetiredBytes = maxInFlight
+			maint := maxInFlight / 2
+			usable := maxInFlight - maint
+
+			soft, hard := cowReservationThresholds(limits, maint)
+			wantSoft := maint + usable - (usable/4 + usable/16)
+			wantHard := maint + usable - (usable/8 + usable/16)
+			if soft != wantSoft || hard != wantHard {
+				t.Fatalf("maxInFlight=%d thresholds=(%d,%d) want (%d,%d)", maxInFlight, soft, hard, wantSoft, wantHard)
+			}
+			if !(maint < soft && soft <= hard && hard <= maxInFlight) {
+				t.Fatalf("maxInFlight=%d invalid ordering: maint=%d soft=%d hard=%d", maxInFlight, maint, soft, hard)
 			}
 		}
 	})

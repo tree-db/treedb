@@ -2,12 +2,16 @@ package caching
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
@@ -994,6 +998,117 @@ func TestCOWGenerationBurstDefer_RelaxedDefersActiveBurstThenDrainsAndRecovers(t
 		if got := cache.autoCheckpointCount.Load(); got != 0 {
 			t.Fatalf("redundant idle auto-checkpoint fired after explicit Checkpoint: count=%d reason=%q",
 				got, autoCheckpointReasonString(cache.autoCheckpointLastReason.Load()))
+		}
+		if err := cache.Close(); err != nil {
+			t.Fatalf("checked Close: %v", err)
+		}
+	})
+}
+
+func TestCOWGenerationBurstDefer_BlockedAllocationRetryDoesNotStarveIdleAutoCheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Setenv(envDisableVlogGenerationLoop, "1")
+		cache, db := nativeBridgeFixture(t, true)
+		cache.testSkipVlogCheckpointKick = true
+		backend := &generationBasisCaptureBackend{DB: db}
+		cache.backend = backend
+
+		if err := cache.Set([]byte("k-idle-starve"), []byte("v-idle-starve")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.rolloverCOWForFlush(); err != nil {
+			t.Fatalf("rolloverCOWForFlush: %v", err)
+		}
+		hold := cache.AcquireSnapshot()
+		if hold == nil {
+			t.Fatal("cannot hold the original cut")
+		}
+		defer func() { _ = hold.Close() }()
+
+		budget := cache.cow.maintenance
+		var pressure *memtable.COWExternalLease
+		var releasePressure sync.Once
+		freePressure := func() {
+			releasePressure.Do(func() {
+				if pressure != nil {
+					pressure.Close()
+				}
+			})
+		}
+		defer freePressure()
+
+		backend.afterCapture = func() {
+			leaseCell := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+			var err error
+			pressure, err = budget.AcquireExternal(budget.Limits().MaxTotalBytes - budget.Stats().TotalBytes - leaseCell)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := cache.RunBackendMaintenance(nil); !errors.Is(err, memtable.ErrCOWCapacity) || !strings.Contains(err.Error(), "install COW basis") {
+			t.Fatalf("expected successor basis allocation refusal, got: %v", err)
+		}
+
+		backend.captureEvents = make(chan struct{}, 8)
+		idleEntered := make(chan struct{}, 1)
+		cache.SetAutoCheckpointWALBytesHook(func() int64 {
+			freePressure()
+			select {
+			case idleEntered <- struct{}{}:
+			default:
+			}
+			return cache.minIdleCheckpointWALBytes() + (64 << 10)
+		})
+
+		// Use an idle interval longer than cowGenerationPressureRetryDelay (1s)
+		// matching the production 2s default vs 1s retry tick. Blocked
+		// allocation retries (cowGen.retryCh != nil) and duplicate flush signals
+		// while blocked must not reset idleTimer and starve autoCheckpointModeIdle.
+		const idleInterval = 2*cowGenerationPressureRetryDelay + 500*time.Millisecond
+		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
+		cache.StartAutoCheckpoint(0, 0, idleInterval)
+
+		// Arm idleTimer once (last foreground write), then put cowGen into
+		// blockedAllocation with its 1s retryCh active.
+		cache.autoCheckpointWriteCh <- struct{}{}
+		cache.nativeGenerationFlushCh <- struct{}{}
+
+		// Wait for the initial blocked attempt and its 1s confirmation retry.
+		for i := range 2 {
+			select {
+			case <-backend.captureEvents:
+			case <-time.After(3 * cowGenerationPressureRetryDelay):
+				t.Fatalf("did not observe blocked-allocation capture attempt %d", i+1)
+			}
+		}
+
+		// Send another flush signal while blockedAllocation is active to prove
+		// case <-db.nativeGenerationFlushCh also does not reset idleTimer.
+		time.Sleep(cowGenerationPressureRetryDelay / 2)
+		cache.nativeGenerationFlushCh <- struct{}{}
+
+		// Idle auto-checkpoint must fire at ~idleInterval without being starved
+		// by the 1s blocked-allocation retry ticks.
+		select {
+		case <-idleEntered:
+		case <-time.After(2 * idleInterval):
+			t.Fatal("blocked-allocation cowGen retries starved idle auto-checkpoint")
+		}
+
+		// Wait for the idle auto-checkpoint to finish updating metrics.
+		deadline := time.Now().Add(2 * idleInterval)
+		for cache.autoCheckpointCount.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := cache.autoCheckpointCount.Load(); got != 1 {
+			t.Fatalf("expected 1 idle auto-checkpoint after blocked retries, got %d", got)
+		}
+		if got := autoCheckpointMode(cache.autoCheckpointLastReason.Load()); got != autoCheckpointModeIdle {
+			t.Fatalf("autoCheckpointLastReason=%v, want %v", got, autoCheckpointModeIdle)
+		}
+
+		if err := hold.Close(); err != nil {
+			t.Fatal(err)
 		}
 		if err := cache.Close(); err != nil {
 			t.Fatalf("checked Close: %v", err)

@@ -138,8 +138,8 @@ func cowReservationThresholds(limits memtable.COWLimits, maintenanceReserved uin
 		limits.MaxInFlightBytes >= cowStandaloneReservationMinInFlightBytes &&
 		maintenanceReserved > 0 && maintenanceReserved < limits.MaxInFlightBytes {
 		usable := limits.MaxInFlightBytes - maintenanceReserved
-		soft = maintenanceReserved + usable - (usable*5)/16
-		hard = maintenanceReserved + usable - (usable*3)/16
+		soft = maintenanceReserved + usable - (usable/4 + usable/16)
+		hard = maintenanceReserved + usable - (usable/8 + usable/16)
 		return soft, hard
 	}
 	soft = limits.MaxInFlightBytes - limits.MaxInFlightBytes/4

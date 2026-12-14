@@ -21496,7 +21496,7 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeInterval)
 		case <-db.nativeGenerationFlushCh:
 			cowGen.onFlushSignal(db)
-			if idleTimer != nil {
+			if idleTimer != nil && !cowGen.blockedAllocation {
 				resetTimer(idleTimer, idleInterval)
 			}
 		case <-db.nativeReservationFlushCh:
@@ -21506,7 +21506,7 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 			}
 		case <-cowGen.retryCh:
 			cowGen.onRetryTimer(db)
-			if idleTimer != nil {
+			if idleTimer != nil && cowGen.retryCh == nil {
 				resetTimer(idleTimer, idleInterval)
 			}
 		case <-db.autoCheckpointOnceCh:
@@ -21543,11 +21543,13 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 }
 
 func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
+	preCleaned := false
 	if db.externalCommandWAL && (mode == autoCheckpointModeIdle || mode == autoCheckpointModeSize) {
 		// Reclaim already-covered WAL segments (e.g. deferred from an explicit
 		// checkpoint) before sampling effective/reclaimable WAL bytes so stale
 		// covered segments do not trigger a redundant automatic checkpoint.
 		db.runPendingCommandWALCleanup()
+		preCleaned = true
 	}
 	effectiveBytes := db.effectiveWALBytes()
 	if effectiveBytes <= 0 {
@@ -21555,7 +21557,9 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		// A prior proof may have been temporarily unavailable even though no new
 		// WAL bytes arrived. The next existing worker event gets one retry; never
 		// spin or schedule a separate task for cleanup debt.
-		db.runPendingCommandWALCleanup()
+		if !preCleaned {
+			db.runPendingCommandWALCleanup()
+		}
 		return
 	}
 	reclaimableBytes := db.reclaimableWALBytes()

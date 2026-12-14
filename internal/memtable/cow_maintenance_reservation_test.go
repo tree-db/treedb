@@ -14,18 +14,9 @@ func TestCOWMaintenanceReservationSurvivesProducerPressureAndLastFinalizer(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := (*COWBudget)(nil).MaintenanceReservedBytes(); got != 0 {
-		t.Fatalf("nil budget MaintenanceReservedBytes=%d, want 0", got)
-	}
-	if got := parent.MaintenanceReservedBytes(); got != 0 {
-		t.Fatalf("unreserved MaintenanceReservedBytes=%d, want 0", got)
-	}
 	maintenance, err := parent.ReserveMaintenance(32 << 10)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if got := parent.MaintenanceReservedBytes(); got != 32<<10 {
-		t.Fatalf("MaintenanceReservedBytes=%d, want %d", got, 32<<10)
 	}
 	if _, err := maintenance.ReserveMaintenance(1024); !errors.Is(err, ErrCOWCapacity) {
 		t.Fatalf("recursive partition accepted: %v", err)

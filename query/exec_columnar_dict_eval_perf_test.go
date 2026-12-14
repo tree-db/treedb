@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -1111,43 +1112,71 @@ func TestGlobalStringCountDistinct_PartitionedMultiPartRaceAndParity(t *testing.
 }
 
 func TestGlobalStringCountDistinct_LowCardManyPartsBoundedMemory(t *testing.T) {
-	// 1. Direct unit test for distinctPartBuf.compactInPlace (small <=64 and large >64 paths).
-	for _, nUnique := range []int{12, 120} {
-		var pb distinctPartBuf
-		var comp partBufCompactor
-		want := make(map[string]struct{}, nUnique)
-		for rep := 0; rep < 5; rep++ {
-			for i := 0; i < nUnique; i++ {
-				s := fmt.Sprintf("partbuf-item-%04d-пример-%d", i, i%7)
-				b := []byte(s)
-				want[s] = struct{}{}
-				pb.hashes = append(pb.hashes, xxh3.Hash(b))
-				pb.lens = append(pb.lens, uint32(len(b)))
-				pb.arena = append(pb.arena, b...)
+	// 1. Direct unit test for distinctPartBuf.compactInPlace (small <=64, large >64
+	// with scratch accounting, and tight-budget zero-alloc fallback).
+	for _, tc := range []struct {
+		name      string
+		nUnique   int
+		maxMem    int64
+		wantAlloc bool
+	}{
+		{name: "small_zero_alloc", nUnique: 12, maxMem: 1 << 20, wantAlloc: false},
+		{name: "large_accounted_scratch", nUnique: 120, maxMem: 1 << 20, wantAlloc: true},
+		{name: "large_tight_budget_zero_alloc_fallback", nUnique: 120, maxMem: 64, wantAlloc: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pb distinctPartBuf
+			var comp partBufCompactor
+			var curMem, peakMem atomic.Int64
+			want := make(map[string]struct{}, tc.nUnique)
+			for rep := 0; rep < 5; rep++ {
+				for i := 0; i < tc.nUnique; i++ {
+					s := fmt.Sprintf("partbuf-item-%04d-пример-%d", i, i%7)
+					b := []byte(s)
+					want[s] = struct{}{}
+					pb.hashes = append(pb.hashes, xxh3.Hash(b))
+					pb.lens = append(pb.lens, uint32(len(b)))
+					pb.arena = append(pb.arena, b...)
+				}
 			}
-		}
-		pb.compactInPlace(&comp)
-		if len(pb.hashes) != nUnique || len(pb.lens) != nUnique {
-			t.Fatalf("nUnique=%d: after compactInPlace len=%d want %d", nUnique, len(pb.hashes), nUnique)
-		}
-		got := make(map[string]struct{}, len(pb.hashes))
-		off := 0
-		for i, l := range pb.lens {
-			s := string(pb.arena[off : off+int(l)])
-			off += int(l)
-			if pb.hashes[i] != xxh3.Hash([]byte(s)) {
-				t.Fatalf("hash mismatch at %d for %q", i, s)
+			pb.compactInPlace(&comp, tc.maxMem, &curMem, &peakMem)
+			if tc.wantAlloc {
+				if comp.accounted <= 0 || comp.accounted != comp.approxBytes() || curMem.Load() != comp.accounted || peakMem.Load() < comp.accounted {
+					t.Fatalf("scratch accounting mismatch: accounted=%d approx=%d cur=%d peak=%d",
+						comp.accounted, comp.approxBytes(), curMem.Load(), peakMem.Load())
+				}
+			} else {
+				if comp.accounted != 0 || comp.approxBytes() != 0 || curMem.Load() != 0 || peakMem.Load() != 0 {
+					t.Fatalf("expected zero-alloc compaction: accounted=%d approx=%d cur=%d peak=%d",
+						comp.accounted, comp.approxBytes(), curMem.Load(), peakMem.Load())
+				}
 			}
-			got[s] = struct{}{}
-		}
-		if off != len(pb.arena) || len(got) != len(want) {
-			t.Fatalf("nUnique=%d: arenaOff=%d arenaLen=%d gotUnique=%d want=%d", nUnique, off, len(pb.arena), len(got), len(want))
-		}
-		for s := range want {
-			if _, ok := got[s]; !ok {
-				t.Fatalf("nUnique=%d: missing %q after compactInPlace", nUnique, s)
+			comp.release(&curMem)
+			if curMem.Load() != 0 || comp.accounted != 0 {
+				t.Fatalf("after comp.release: cur=%d accounted=%d want 0", curMem.Load(), comp.accounted)
 			}
-		}
+			if len(pb.hashes) != tc.nUnique || len(pb.lens) != tc.nUnique {
+				t.Fatalf("after compactInPlace len=%d want %d", len(pb.hashes), tc.nUnique)
+			}
+			got := make(map[string]struct{}, len(pb.hashes))
+			off := 0
+			for i, l := range pb.lens {
+				s := string(pb.arena[off : off+int(l)])
+				off += int(l)
+				if pb.hashes[i] != xxh3.Hash([]byte(s)) {
+					t.Fatalf("hash mismatch at %d for %q", i, s)
+				}
+				got[s] = struct{}{}
+			}
+			if off != len(pb.arena) || len(got) != len(want) {
+				t.Fatalf("arenaOff=%d arenaLen=%d gotUnique=%d want=%d", off, len(pb.arena), len(got), len(want))
+			}
+			for s := range want {
+				if _, ok := got[s]; !ok {
+					t.Fatalf("missing %q after compactInPlace", s)
+				}
+			}
+		})
 	}
 
 	// 2. End-to-end: 30 parts repeating the same 16 ~128-byte strings (total raw

@@ -3130,9 +3130,21 @@ type distinctPartBuf struct {
 // partBufCompactor holds reusable worker-private scratch slices for in-place
 // deduplication of a distinctPartBuf during Phase 1 (zero mutexes, zero GC pointers).
 type partBufCompactor struct {
-	tags    []uint8
-	slotIdx []int32
-	offs    []int
+	tags      []uint8
+	slotIdx   []int32
+	offs      []int
+	accounted int64
+}
+
+func (c *partBufCompactor) approxBytes() int64 {
+	return int64(cap(c.tags)) + int64(cap(c.slotIdx))*4 + int64(cap(c.offs))*8
+}
+
+func (c *partBufCompactor) release(curMem *atomic.Int64) {
+	if c.accounted > 0 && curMem != nil {
+		curMem.Add(-c.accounted)
+	}
+	*c = partBufCompactor{}
 }
 
 func (pb *distinctPartBuf) approxBytes() int64 {
@@ -3172,74 +3184,144 @@ func (pb *distinctPartBuf) contains(h uint64, b []byte) bool {
 	return false
 }
 
+// compactInPlaceZeroAlloc deduplicates pb in place with zero scratch allocations.
+func (pb *distinctPartBuf) compactInPlaceZeroAlloc() {
+	n := len(pb.hashes)
+	hashes := pb.hashes
+	lens := pb.lens
+	arena := pb.arena
+	writeCount := 0
+	writeOff := 0
+	readOff := 0
+	for i := 0; i < n; i++ {
+		h := hashes[i]
+		l := lens[i]
+		il := int(l)
+		start := readOff
+		cur := arena[start : start+il]
+		readOff += il
+
+		dup := false
+		scanOff := 0
+		for j := 0; j < writeCount; j++ {
+			jl := lens[j]
+			if hashes[j] == h && jl == l && fastBytesEqualSameLen(arena[scanOff:scanOff+int(jl)], cur) {
+				dup = true
+				break
+			}
+			scanOff += int(jl)
+		}
+		if dup {
+			continue
+		}
+		if writeOff != start {
+			copy(arena[writeOff:writeOff+il], cur)
+		}
+		hashes[writeCount] = h
+		lens[writeCount] = l
+		writeOff += il
+		writeCount++
+	}
+	pb.hashes = hashes[:writeCount]
+	pb.lens = lens[:writeCount]
+	pb.arena = arena[:writeOff]
+	pb.compactedCount = writeCount
+	pb.compactedArenaBytes = writeOff
+}
+
 // compactInPlace deduplicates pb in place so Phase 1 staging memory stays
 // bounded to O(unique) even when identical strings recur across many parts.
 // Small buffers (<= 64 entries) run with zero scratch allocations; larger
-// buffers reuse the worker-private open-addressed index table in c.
-func (pb *distinctPartBuf) compactInPlace(c *partBufCompactor) {
+// buffers reuse the worker-private open-addressed index table in c, reserving
+// and accounting its scratch bytes in curMem/peakMem before growing (falling
+// back to zero-allocation compaction when maxMem has insufficient headroom).
+func (pb *distinctPartBuf) compactInPlace(c *partBufCompactor, maxMem int64, curMem, peakMem *atomic.Int64) {
 	n := len(pb.hashes)
 	if n <= 1 || n <= pb.compactedCount {
 		pb.compactedCount = n
 		pb.compactedArenaBytes = len(pb.arena)
 		return
 	}
-	hashes := pb.hashes
-	lens := pb.lens
-	arena := pb.arena
-
-	if n <= 64 {
-		writeCount := 0
-		writeOff := 0
-		readOff := 0
-		for i := 0; i < n; i++ {
-			h := hashes[i]
-			l := lens[i]
-			il := int(l)
-			start := readOff
-			cur := arena[start : start+il]
-			readOff += il
-
-			dup := false
-			scanOff := 0
-			for j := 0; j < writeCount; j++ {
-				jl := lens[j]
-				if hashes[j] == h && jl == l && fastBytesEqualSameLen(arena[scanOff:scanOff+int(jl)], cur) {
-					dup = true
-					break
-				}
-				scanOff += int(jl)
-			}
-			if dup {
-				continue
-			}
-			if writeOff != start {
-				copy(arena[writeOff:writeOff+il], cur)
-			}
-			hashes[writeCount] = h
-			lens[writeCount] = l
-			writeOff += il
-			writeCount++
-		}
-		pb.hashes = hashes[:writeCount]
-		pb.lens = lens[:writeCount]
-		pb.arena = arena[:writeOff]
-		pb.compactedCount = writeCount
-		pb.compactedArenaBytes = writeOff
+	if n <= 64 || c == nil {
+		pb.compactInPlaceZeroAlloc()
 		return
 	}
 
 	needCap := pairHashCapForItems(n)
-	if len(c.tags) < needCap {
-		c.tags = make([]uint8, needCap)
-		c.slotIdx = make([]int32, needCap)
-	} else {
+	needGrowTable := len(c.tags) < needCap
+	needGrowOffs := cap(c.offs) < n
+	if needGrowTable || needGrowOffs {
+		tagsCap := int64(cap(c.tags))
+		slotCap := int64(cap(c.slotIdx))
+		if needGrowTable {
+			tagsCap = int64(needCap)
+			slotCap = int64(needCap)
+		}
+		offsCap := int64(cap(c.offs))
+		if needGrowOffs {
+			offsCap = int64(n)
+		}
+		projBytes := tagsCap + slotCap*4 + offsCap*8
+		var reservedDelta int64
+		if curMem != nil && projBytes > c.accounted {
+			delta := projBytes - c.accounted
+			nv := curMem.Add(delta)
+			if maxMem > 0 && nv > maxMem {
+				curMem.Add(-delta)
+				pb.compactInPlaceZeroAlloc()
+				return
+			}
+			reservedDelta = delta
+			c.accounted += delta
+			if peakMem != nil {
+				updateAtomicPeakInt64(peakMem, nv)
+			}
+		}
+		var newTags []uint8
+		var newSlot []int32
+		var newOffs []int
+		if needGrowTable {
+			newTags = make([]uint8, needCap)
+			newSlot = make([]int32, needCap)
+		} else {
+			newTags = c.tags
+			newSlot = c.slotIdx
+		}
+		if needGrowOffs {
+			newOffs = make([]int, n)
+		} else {
+			newOffs = c.offs
+		}
+		actualBytes := int64(cap(newTags)) + int64(cap(newSlot))*4 + int64(cap(newOffs))*8
+		if curMem != nil && actualBytes != c.accounted {
+			extra := actualBytes - c.accounted
+			nv := curMem.Add(extra)
+			if maxMem > 0 && extra > 0 && nv > maxMem {
+				curMem.Add(-extra)
+				if reservedDelta > 0 {
+					curMem.Add(-reservedDelta)
+					c.accounted -= reservedDelta
+				}
+				pb.compactInPlaceZeroAlloc()
+				return
+			}
+			c.accounted = actualBytes
+			if peakMem != nil && extra > 0 {
+				updateAtomicPeakInt64(peakMem, nv)
+			}
+		}
+		c.tags = newTags
+		c.slotIdx = newSlot
+		c.offs = newOffs
+	}
+	if !needGrowTable {
 		clear(c.tags[:needCap])
 	}
-	if cap(c.offs) < n {
-		c.offs = make([]int, n)
-	} else {
-		c.offs = c.offs[:n]
-	}
+	c.offs = c.offs[:n]
+
+	hashes := pb.hashes
+	lens := pb.lens
+	arena := pb.arena
 	tags := c.tags[:needCap]
 	slotIdx := c.slotIdx[:needCap]
 	offs := c.offs
@@ -3478,6 +3560,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 	}
 	defer func() {
+		for w := range workerCompactors {
+			workerCompactors[w].release(&curMem)
+		}
 		for w := range workerBufs {
 			releaseDistinctWorkerPartBufs(workerBufs[w])
 			workerBufs[w] = nil
@@ -3509,7 +3594,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		uncompArena := len(pb.arena) - pb.compactedArenaBytes
 		if uncompItems >= max(distinctPartCompactMinItems, pb.compactedCount) ||
 			uncompArena >= max(distinctPartCompactMinArena, pb.compactedArenaBytes) {
-			pb.compactInPlace(comp)
+			pb.compactInPlace(comp, maxMem, &curMem, &peakMem)
 			if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
 				pb.hashes = append(pb.hashes, h)
 				pb.lens = append(pb.lens, uint32(len(b)))
@@ -3521,7 +3606,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			for pi := range wb.parts {
 				opb := &wb.parts[pi]
 				if len(opb.hashes) > opb.compactedCount {
-					opb.compactInPlace(comp)
+					opb.compactInPlace(comp, maxMem, &curMem, &peakMem)
 				}
 				opb.shrinkToFit()
 				nb := opb.approxBytes()
@@ -3530,6 +3615,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					opb.accounted = nb
 				}
 			}
+			// Release compactor scratch immediately under memory pressure so
+			// its accounting does not crowd out distinct data or Phase 2.
+			comp.release(&curMem)
 		}
 
 		// Under MaxMemoryBytes pressure, deduplicate and reclaim spare staging
@@ -3538,7 +3626,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			proj := pb.projectedBytesAfterAppend(len(b))
 			if proj > pb.accounted && curMem.Load()+(proj-pb.accounted) > maxMem {
 				if len(pb.hashes) > pb.compactedCount {
-					pb.compactInPlace(comp)
+					pb.compactInPlace(comp, maxMem, &curMem, &peakMem)
 					if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
 						pb.hashes = append(pb.hashes, h)
 						pb.lens = append(pb.lens, uint32(len(b)))
@@ -3814,7 +3902,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			for pi := range wb.parts {
 				opb := &wb.parts[pi]
 				if len(opb.hashes) > opb.compactedCount {
-					opb.compactInPlace(comp)
+					opb.compactInPlace(comp, maxMem, &curMem, &peakMem)
 				}
 				opb.shrinkToFit()
 				nb := opb.approxBytes()
@@ -3825,8 +3913,10 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 		}
 	}
-	// Release Phase 1 compaction scratch before Phase 2 starts.
-	clear(workerCompactors)
+	// Release Phase 1 compaction scratch and its memory accounting before Phase 2 starts.
+	for w := range workerCompactors {
+		workerCompactors[w].release(&curMem)
+	}
 
 	// Identify non-empty partitions so Phase 2 spawns at most min(workers, nonEmpty).
 	var nonEmptyParts [distinctStringPartitions]int

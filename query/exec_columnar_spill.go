@@ -14,22 +14,28 @@ import (
 )
 
 const (
-	radixDefaultPartitions = 128
-	radixMinPartitions     = 8
-	radixWorkerBufBytes    = 8 * 1024  // 8 KiB per-worker per-partition L1 staging buffer
-	radixMinWorkerBufBytes = 512       // floor for very tight memory budgets
-	radixMemSlabBytes      = 64 * 1024 // 64 KiB coalesced in-memory partition chunk slab
-	radixSpillIOBufBytes   = 64 * 1024 // 64 KiB buffered spill file reader/writer
-	radixMaxRecursiveDepth = 4
+	radixDefaultPartitions      = 512
+	radixLargeMemPartitions     = 1024
+	radixLargeMemThreshold      = int64(4) << 30 // 4 GiB -> scale to 1024 partitions
+	radixMinPartitions          = 8
+	radixWorkerBufBytes         = 8 * 1024  // 8 KiB per-worker per-partition L1 staging buffer (<= 256 parts)
+	radixHighPartWorkerBufBytes = 4 * 1024  // 4 KiB per-worker per-partition staging buffer (>= 512 parts)
+	radixMinWorkerBufBytes      = 512       // floor for very tight memory budgets
+	radixMemSlabSmallBytes      = 8 * 1024  // 8 KiB initial partition chunk slab
+	radixMemSlabMedBytes        = 16 * 1024 // 16 KiB second partition chunk slab
+	radixMemSlabBytes           = 64 * 1024 // 64 KiB steady-state coalesced partition chunk slab
+	radixSpillIOBufBytes        = 64 * 1024 // 64 KiB buffered spill file reader/writer
+	radixMaxRecursiveDepth      = 4
 )
 
 // radixSpillTestHooks provides optional deterministic test instrumentation
 // (only mutated by single-threaded unit tests in exec_columnar_radix_groupby_test.go).
 type radixSpillTestHooks struct {
-	forcePartitions int // if > 0 and power-of-two, override partition count
-	forceDisable    bool
-	onSpillDir      func(dir string)
-	onComplete      func(stats radixExecTelemetry)
+	forcePartitions  int // if > 0 and power-of-two, override partition count
+	forceSampleParts int // if > 0, override sampled-partition count M for unordered LIMIT
+	forceDisable     bool
+	onSpillDir       func(dir string)
+	onComplete       func(stats radixExecTelemetry)
 }
 
 type radixExecTelemetry struct {
@@ -39,15 +45,34 @@ type radixExecTelemetry struct {
 	spilledBytes    int64
 	recursiveSplits int64
 	earlyStopped    bool
+	sampledFastPath bool
+	sampledFallback bool
 	usedRadix       bool
 }
 
 var radixTestHooks atomic.Pointer[radixSpillTestHooks]
 
-var radixSpillChunk64KPool sync.Pool
+var (
+	radixSpillChunk8KPool  sync.Pool
+	radixSpillChunk16KPool sync.Pool
+	radixSpillChunk64KPool sync.Pool
+)
 
 func acquireRadixSpillChunk(slabCap int) []byte {
-	if slabCap == radixMemSlabBytes {
+	switch slabCap {
+	case radixMemSlabSmallBytes:
+		if v := radixSpillChunk8KPool.Get(); v != nil {
+			arr := v.(*[radixMemSlabSmallBytes]byte)
+			return arr[:0:radixMemSlabSmallBytes]
+		}
+		return new([radixMemSlabSmallBytes]byte)[:0:radixMemSlabSmallBytes]
+	case radixMemSlabMedBytes:
+		if v := radixSpillChunk16KPool.Get(); v != nil {
+			arr := v.(*[radixMemSlabMedBytes]byte)
+			return arr[:0:radixMemSlabMedBytes]
+		}
+		return new([radixMemSlabMedBytes]byte)[:0:radixMemSlabMedBytes]
+	case radixMemSlabBytes:
 		if v := radixSpillChunk64KPool.Get(); v != nil {
 			arr := v.(*[radixMemSlabBytes]byte)
 			return arr[:0:radixMemSlabBytes]
@@ -59,7 +84,14 @@ func acquireRadixSpillChunk(slabCap int) []byte {
 
 func releaseRadixSpillChunks(chunks [][]byte) {
 	for i, ch := range chunks {
-		if cap(ch) == radixMemSlabBytes {
+		switch cap(ch) {
+		case radixMemSlabSmallBytes:
+			arr := (*[radixMemSlabSmallBytes]byte)(ch[:radixMemSlabSmallBytes])
+			radixSpillChunk8KPool.Put(arr)
+		case radixMemSlabMedBytes:
+			arr := (*[radixMemSlabMedBytes]byte)(ch[:radixMemSlabMedBytes])
+			radixSpillChunk16KPool.Put(arr)
+		case radixMemSlabBytes:
 			arr := (*[radixMemSlabBytes]byte)(ch[:radixMemSlabBytes])
 			radixSpillChunk64KPool.Put(arr)
 		}
@@ -112,13 +144,20 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 		workers = 1
 	}
 	numParts = radixDefaultPartitions
-	workerBufBytes = radixWorkerBufBytes
+	if maxMem >= radixLargeMemThreshold {
+		numParts = radixLargeMemPartitions
+	}
 
 	if hooks := radixTestHooks.Load(); hooks != nil && hooks.forcePartitions > 0 {
 		p := hooks.forcePartitions
 		if p&(p-1) == 0 && p >= 2 && p <= 1024 {
 			numParts = p
 		}
+	}
+
+	workerBufBytes = radixWorkerBufBytes
+	if numParts >= 512 {
+		workerBufBytes = radixHighPartWorkerBufBytes
 	}
 
 	if maxMem > 0 {
@@ -271,7 +310,18 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 		}
 	}
 	if !appended {
-		slabCap := radixMemSlabBytes
+		// Progressive slab sizing (8 KiB -> 16 KiB -> 64 KiB) avoids over-allocating
+		// 32-64 MiB of sparse slabs on small/medium queries with 512/1024 partitions
+		// while preserving 64 KiB coalescing for large high-cardinality partitions.
+		var slabCap int
+		switch len(p.chunks) {
+		case 0:
+			slabCap = radixMemSlabSmallBytes
+		case 1:
+			slabCap = radixMemSlabMedBytes
+		default:
+			slabCap = radixMemSlabBytes
+		}
 		if s.spillTrigger > 0 {
 			perPartCap := s.spillTrigger / int64(s.numParts*2)
 			if perPartCap < 4096 {

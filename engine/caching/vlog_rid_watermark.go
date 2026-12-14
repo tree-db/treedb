@@ -58,10 +58,13 @@ func maxValueLogRIDFromSegmentsWithCacheStats(dir string, segments []logSegmentI
 }
 
 // persistValueLogRIDWatermark atomically writes vlog_rid_watermark.json in
-// db.rootDir with the current (size, mtime_ns, max_rid) fingerprint of all
-// non-empty value-log and leaf-log segments. It is best-effort because the
-// watermark is purely an advisory cache; if missing, stale, or corrupt, Open()
-// transparently falls back to scanning any uncached or modified segments.
+// db.rootDir without fsync (via valuelog.SaveRIDWatermark -> atomicfile.WriteNoSync)
+// with the current (size, mtime_ns, max_rid) fingerprint of all non-empty
+// value-log and leaf-log segments. Repeated identical saves inside a single
+// Checkpoint() are deduplicated in-process by SaveRIDWatermark. It is
+// best-effort because the watermark is purely an advisory cache; if missing,
+// stale, or corrupt, Open() transparently falls back to scanning any uncached
+// or modified segments.
 func (db *DB) persistValueLogRIDWatermark() {
 	if db == nil || db.rootDir == "" {
 		return

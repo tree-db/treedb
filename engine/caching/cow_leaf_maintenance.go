@@ -187,10 +187,12 @@ func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 // generations at explicit Checkpoint() boundaries when sealed debt is elevated.
 // Clean-load checkpoints have zero or one sealed generation and return in O(1)
 // without scanning the index or issuing I/O. Dirty checkpoints (which flushed
-// pending writes) require heavy debt before running synchronous pack+GC so
-// frequent post-burst drains stay fast, while idle/clean explicit checkpoints
-// reclaim once sealed debt exceeds the lower settle threshold. Caller holds
-// flushMu.
+// pending writes) run only cheap zero-copy whole-generation LeafGenerationGC
+// once sealed bytes reach the dirty debt threshold and skip synchronous
+// copy-packing (.leaf-pack-copy) so post-burst drains stay fast, while
+// idle/clean explicit checkpoints run both zero-copy GC and synchronous
+// copy-packing once sealed debt exceeds the lower settle threshold. Caller
+// holds flushMu.
 func (db *DB) maybeRunPrivateCOWLeafPackAtCheckpointLocked(parentCtx context.Context, flushedDirty bool) error {
 	if !db.privateCOWLeafPackEnabled() || db.closing.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() ||
 		db.coalesceDeferredVectorBuildVlogMaintenance() || db.maintenanceActive.Load() {
@@ -240,6 +242,14 @@ func (db *DB) maybeRunPrivateCOWLeafPackAtCheckpointLocked(parentCtx context.Con
 		if !shouldPack(sealedGenerations, sealedBytes) {
 			return nil
 		}
+	}
+	// Dirty checkpoints (post-write-burst flushes) stop after zero-copy
+	// whole-generation GC and skip synchronous copy-packing (.leaf-pack-copy)
+	// so burst checkpoints are not stalled by copying live sealed leaves.
+	// Routine copy-packing runs on clean/idle Checkpoint(), periodic background
+	// maintenance, or explicit CompactStorageFull.
+	if flushedDirty {
+		return nil
 	}
 	for pass := 0; pass < privateCOWCheckpointLeafPackMaxPasses; pass++ {
 		if db.closing.Load() || db.maintenanceActive.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() {

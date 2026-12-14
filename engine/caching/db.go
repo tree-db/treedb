@@ -26819,8 +26819,21 @@ func (db *DB) adaptiveBackpressureEnabled() bool {
 func (db *DB) thresholdsLocked() (slowdownBytes, stopBytes, resumeBytes int64) {
 	flushBps := db.flushBpsEWMA
 	if flushBps <= 0 && db.flushThreshold > 0 {
-		// Fallback until we have real measurements: assume ~1 memtable/sec.
-		flushBps = float64(db.flushThreshold)
+		// Fallback until we have real measurements: assume ~1 memtable/sec for
+		// single-worker flush, or scale modestly with parallel flush apply
+		// concurrency (clamped to [2, 4]) to avoid cold-start stop stalls
+		// before flush #1 updates flushBpsEWMA.
+		mult := 1
+		if db.flushCoordinatorForegroundYieldEnabled() {
+			mult = db.flushApplyConcurrency / 2
+			if mult < 2 {
+				mult = 2
+			}
+			if mult > 4 {
+				mult = 4
+			}
+		}
+		flushBps = float64(db.flushThreshold) * float64(mult)
 	}
 	return computeBackpressureThresholds(backpressureParams{
 		flushBps:               flushBps,
@@ -28899,13 +28912,21 @@ func (db *DB) shouldWaitForStop() bool {
 		db.queueBacklogBytes.Store(0)
 		return false
 	}
+	if db.maxBacklogBytes > 0 && backlog >= db.maxBacklogBytes {
+		return true
+	}
 	db.bpMu.Lock()
 	_, stopBytes, _ := db.thresholdsLocked()
 	db.bpMu.Unlock()
-	if stopBytes <= 0 {
+	if stopBytes <= 0 || backlog < stopBytes {
 		return false
 	}
-	return backlog >= stopBytes
+	if db.flushCoordinatorForegroundYieldEnabled() {
+		if effectiveBacklog, ok := db.activeFlushEffectiveBacklog(backlog); ok && effectiveBacklog < stopBytes {
+			return false
+		}
+	}
+	return true
 }
 
 func (db *DB) maybeWaitForStop() {

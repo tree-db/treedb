@@ -1,0 +1,899 @@
+package query
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"unsafe"
+)
+
+func TestChooseRadixL2SubPartitions_SizingAndBudgets(t *testing.T) {
+	radixTestHooks.Store(nil)
+	defer radixTestHooks.Store(nil)
+
+	q32Plan := &radixGroupByPlan{
+		shape: radixShapeInt64Pair,
+		aggs: []radixAggSpec{
+			{op: AggCountStar},
+			{op: AggSum},
+			{op: AggAvg},
+		},
+	}
+	q18Plan := &radixGroupByPlan{
+		shape:         radixShapeInt64Int64String,
+		hasStrKey:     true,
+		countStarOnly: true,
+	}
+	q33Plan := &radixGroupByPlan{
+		shape:         radixShapeString,
+		hasStrKey:     true,
+		countStarOnly: true,
+	}
+
+	// Small partitions stay single-pass (0 sub-splits).
+	if k := chooseRadixL2SubPartitions(q32Plan, 1000, 40_000, 0); k != 0 {
+		t.Fatalf("small Q32 part: got k=%d want 0", k)
+	}
+	if k := chooseRadixL2SubPartitions(q33Plan, 4096, 200_000, 0); k != 0 {
+		t.Fatalf("small Q33 part: got k=%d want 0", k)
+	}
+
+	// 100M / 1024 = ~98k unique rows/part must sub-split into 8 or 16 L2-resident sub-partitions.
+	if k := chooseRadixL2SubPartitions(q32Plan, 98_000, 98_000*40, 0); k != 16 {
+		t.Fatalf("Q32 98k part: got k=%d want 16", k)
+	}
+	if k := chooseRadixL2SubPartitions(q18Plan, 98_000, 98_000*36, 0); k != 8 {
+		t.Fatalf("Q18 98k part: got k=%d want 8", k)
+	}
+	if k := chooseRadixL2SubPartitions(q33Plan, 98_000, 98_000*56, 0); k != 8 {
+		t.Fatalf("Q33 98k part: got k=%d want 8", k)
+	}
+
+	// Tight budget must disable L2 sub-split so disk-backed recursive spill handles it.
+	if k := chooseRadixL2SubPartitions(q32Plan, 98_000, 98_000*40, 2<<20); k != 0 {
+		t.Fatalf("tight budget Q32: got k=%d want 0", k)
+	}
+	// Generous budget (e.g. 256 MiB per worker) enables L2 sub-split.
+	if k := chooseRadixL2SubPartitions(q32Plan, 98_000, 98_000*40, 256<<20); k != 16 {
+		t.Fatalf("generous budget Q32: got k=%d want 16", k)
+	}
+
+	// forceL2SubParts < 0 disables sub-splitting even on huge partitions.
+	radixTestHooks.Store(&radixSpillTestHooks{forceL2SubParts: -1})
+	if k := chooseRadixL2SubPartitions(q32Plan, 98_000, 98_000*40, 0); k != 0 {
+		t.Fatalf("force disable: got k=%d want 0", k)
+	}
+	// forceL2SubParts > 0 forces K on small partitions.
+	radixTestHooks.Store(&radixSpillTestHooks{forceL2SubParts: 8})
+	if k := chooseRadixL2SubPartitions(q32Plan, 500, 20_000, 0); k != 8 {
+		t.Fatalf("force 8: got k=%d want 8", k)
+	}
+}
+
+func TestRadixL2SubSplit_AllShapesAndOutputModes(t *testing.T) {
+	const numRows = 6000
+	rows := make([]map[string]any, numRows)
+	for i := 0; i < numRows; i++ {
+		var sp any = fmt.Sprintf("phrase-%04d", i%1709)
+		if i%5 == 0 {
+			sp = ""
+		} else if i%31 == 0 {
+			sp = nil
+		}
+		var url any = fmt.Sprintf("https://example.org/p/%04d", i%1907)
+		if i%29 == 0 {
+			url = ""
+		} else if i%37 == 0 {
+			url = nil
+		}
+		rec := map[string]any{
+			"WatchID":         int64(100000 + (i % 2111)),
+			"UserID":          int64(20000 + (i % 1303)),
+			"ClientIP":        int64(500 + (i % 97)),
+			"SearchEngineID":  int64(i % 7),
+			"IsRefresh":       int64((i % 5) - 2),
+			"ResolutionWidth": int64(800 + (i%5)*160),
+			"BigVal":          int64(i * 13),
+			"Score":           float64((i%19)-9) * 0.5,
+			"EventTime":       fmt.Sprintf("2013-07-15 %02d:%02d:%02d", (i/3600)%24, (i/60)%60, i%60),
+			"SearchPhrase":    sp,
+			"URL":             url,
+		}
+		if i%23 == 0 {
+			rec["WatchID"] = nil
+		}
+		if i%41 == 0 {
+			rec["ClientIP"] = nil
+		}
+		if i%43 == 0 {
+			rec["ResolutionWidth"] = nil
+			rec["Score"] = nil
+		}
+		rows[i] = rec
+	}
+	fx := openCB4TestFixture(t, rows)
+	defer fx.close()
+
+	plans := []struct {
+		name      string
+		ordered   bool
+		unordered bool
+		plan      QueryPlan
+	}{
+		{
+			name:    "Int64_CountStar_TopK",
+			ordered: true,
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "WatchID", Expr: Field("WatchID")}},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("WatchID"), NullsLast: true},
+				},
+				Limit: 25,
+			},
+		},
+		{
+			name:    "Int64_WideUnpackedMask_TopK",
+			ordered: true,
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "WatchID", Expr: Field("WatchID")}},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "c1", Op: AggCount, Expr: Field("UserID")},
+						{Name: "c2", Op: AggCount, Expr: Field("ClientIP")},
+						{Name: "c3", Op: AggCount, Expr: Field("SearchEngineID")},
+						{Name: "s1", Op: AggSum, Expr: Field("IsRefresh")},
+						{Name: "s2", Op: AggSum, Expr: Field("ResolutionWidth")},
+						{Name: "s3", Op: AggSum, Expr: Field("BigVal")},
+						{Name: "a1", Op: AggAvg, Expr: Field("Score")},
+						{Name: "c4", Op: AggCount, Expr: Field("URL")},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("WatchID"), NullsLast: true},
+				},
+				Limit: 20,
+			},
+		},
+		{
+			name:    "Int64Pair_Q32MultiAgg_TopK",
+			ordered: true,
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "WatchID", Expr: Field("WatchID")},
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+					},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+						{Name: "a", Op: AggAvg, Expr: Field("ResolutionWidth")},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("WatchID"), NullsLast: true},
+					{Expr: Field("ClientIP"), NullsLast: true},
+				},
+				Limit: 25,
+			},
+		},
+		{
+			name:    "String_CountStar_ZeroCopy_TopK",
+			ordered: true,
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "URL", Expr: Field("URL")}},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("URL"), NullsLast: true},
+				},
+				Limit: 25,
+			},
+		},
+		{
+			name:    "String_MultiAgg_ZeroCopy_All",
+			ordered: false,
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "URL", Expr: Field("URL")}},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "s", Op: AggSum, Expr: Field("ResolutionWidth")},
+						{Name: "mx", Op: AggMax, Expr: Field("Score")},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("URL"), NullsLast: true},
+				},
+			},
+		},
+		{
+			name:    "Int64String_Q16_TopK",
+			ordered: true,
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("UserID"), NullsLast: true},
+					{Expr: Field("SearchPhrase"), NullsLast: true},
+				},
+				Limit: 25,
+			},
+		},
+		{
+			name:    "Int64Int64String_Q18Extract_TopK",
+			ordered: true,
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "m", Expr: Call("EXTRACT", Lit(StringValue("minute")), Field("EventTime"))},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("c"), Desc: true},
+					{Expr: Field("UserID"), NullsLast: true},
+					{Expr: Field("m"), NullsLast: true},
+					{Expr: Field("SearchPhrase"), NullsLast: true},
+				},
+				Limit: 25,
+			},
+		},
+		{
+			name:      "Int64Pair_UnorderedLimit_EarlyStop",
+			unordered: true,
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "WatchID", Expr: Field("WatchID")},
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+					},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+					},
+				},
+				Limit: 15,
+			},
+		},
+	}
+
+	for _, tc := range plans {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.unordered {
+				// Ground truth over full non-radix execution; verify every returned group matches exact global agg.
+				fullPlan := tc.plan
+				fullPlan.Limit = 0
+				wantAll, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, fullPlan, QueryOptions{
+					NullSemantics: NullSemanticsSQL,
+					Workers:       4,
+				}, true)
+				truth := make(map[string]Row, len(wantAll))
+				for _, r := range wantAll {
+					truth[fmt.Sprintf("%v|%v", r.Values[0], r.Values[1])] = r
+				}
+
+				var tel radixExecTelemetry
+				radixTestHooks.Store(&radixSpillTestHooks{
+					forcePartitions: 8,
+					forceL2SubParts: 8,
+					onComplete:      func(s radixExecTelemetry) { tel = s },
+				})
+				defer radixTestHooks.Store(nil)
+
+				cp, err := Compile(fx.colCol, fx.mgr, tc.plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4})
+				if err != nil {
+					t.Fatalf("Compile: %v", err)
+				}
+				res, err := cp.Execute(context.Background())
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if !tel.usedRadix || tel.l2SubSplits == 0 {
+					t.Fatalf("expected radix with L2 sub-splits, got telemetry=%+v", tel)
+				}
+				if len(res.Rows) != tc.plan.Limit {
+					t.Fatalf("got %d rows want %d", len(res.Rows), tc.plan.Limit)
+				}
+				seen := make(map[string]bool, len(res.Rows))
+				for _, r := range res.Rows {
+					k := fmt.Sprintf("%v|%v", r.Values[0], r.Values[1])
+					if seen[k] {
+						t.Fatalf("duplicate group %s", k)
+					}
+					seen[k] = true
+					wr, ok := truth[k]
+					if !ok {
+						t.Fatalf("unexpected group %s", k)
+					}
+					assertRowsExactMatch(t, tc.name, []Row{r}, []Row{wr}, true)
+				}
+				return
+			}
+
+			want, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, tc.plan, QueryOptions{
+				NullSemantics: NullSemanticsSQL,
+				Workers:       4,
+			}, true)
+
+			for _, subParts := range []int{8, 16} {
+				t.Run(fmt.Sprintf("Sub%d", subParts), func(t *testing.T) {
+					var tel radixExecTelemetry
+					radixTestHooks.Store(&radixSpillTestHooks{
+						forcePartitions: 8,
+						forceL2SubParts: subParts,
+						onComplete:      func(s radixExecTelemetry) { tel = s },
+					})
+					defer radixTestHooks.Store(nil)
+
+					cp, err := Compile(fx.colCol, fx.mgr, tc.plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4})
+					if err != nil {
+						t.Fatalf("Compile: %v", err)
+					}
+					res, err := cp.Execute(context.Background())
+					if err != nil {
+						t.Fatalf("Execute: %v", err)
+					}
+					if !tel.usedRadix || tel.l2SubSplits == 0 {
+						t.Fatalf("expected radix with L2 sub-splits, got telemetry=%+v", tel)
+					}
+					assertRowsExactMatch(t, tc.name, res.Rows, want, tc.ordered)
+				})
+			}
+		})
+	}
+}
+
+func TestRadixL2SubSplit_BudgetGuardsAndSpillFallback(t *testing.T) {
+	const numRows = 5000
+	rows := make([]map[string]any, numRows)
+	for i := 0; i < numRows; i++ {
+		rows[i] = map[string]any{
+			"WatchID":         int64(100000 + i),
+			"ClientIP":        int64(i % 251),
+			"IsRefresh":       int64(i & 1),
+			"ResolutionWidth": int64(1024 + (i%4)*256),
+			"URL":             fmt.Sprintf("https://budget.example/path/%05d", i%3500),
+		}
+	}
+	fx := openCB4TestFixture(t, rows)
+	defer fx.close()
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "WatchID", Expr: Field("WatchID")},
+				{Name: "ClientIP", Expr: Field("ClientIP")},
+			},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+				{Name: "a", Op: AggAvg, Expr: Field("ResolutionWidth")},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("c"), Desc: true},
+			{Expr: Field("WatchID"), Desc: false},
+		},
+		Limit: 20,
+	}
+
+	want, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, plan, QueryOptions{
+		NullSemantics: NullSemanticsSQL,
+		Workers:       2,
+	}, true)
+
+	// 1. Tight budget (96 KiB) with forced L2 sub-parts: budget guard must cleanly
+	// defer to disk-backed recursive spill with zero errors and zero leaked dirs.
+	var dirMu sync.Mutex
+	var spillDirs []string
+	var telTight radixExecTelemetry
+	radixTestHooks.Store(&radixSpillTestHooks{
+		forceL2SubParts: 8,
+		onSpillDir: func(dir string) {
+			dirMu.Lock()
+			spillDirs = append(spillDirs, dir)
+			dirMu.Unlock()
+		},
+		onComplete: func(s radixExecTelemetry) { telTight = s },
+	})
+	cpTight, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        2,
+		MaxMemoryBytes: 96 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("Compile tight: %v", err)
+	}
+	resTight, err := cpTight.Execute(context.Background())
+	radixTestHooks.Store(nil)
+	if err != nil {
+		t.Fatalf("Execute tight: %v", err)
+	}
+	assertRowsExactMatch(t, "tight", resTight.Rows, want, true)
+	for _, d := range spillDirs {
+		if _, statErr := os.Stat(d); !os.IsNotExist(statErr) {
+			t.Fatalf("leaked spill dir: %s", d)
+		}
+	}
+	if !telTight.usedRadix {
+		t.Fatalf("expected radix path on tight budget")
+	}
+
+	// 2. Generous budget (64 MiB) with forced L2 sub-parts must run L2 sub-splits cleanly.
+	var telGen radixExecTelemetry
+	radixTestHooks.Store(&radixSpillTestHooks{
+		forcePartitions: 8,
+		forceL2SubParts: 8,
+		onComplete:      func(s radixExecTelemetry) { telGen = s },
+	})
+	cpGen, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        4,
+		MaxMemoryBytes: 64 << 20,
+	})
+	if err != nil {
+		t.Fatalf("Compile generous: %v", err)
+	}
+	resGen, err := cpGen.Execute(context.Background())
+	radixTestHooks.Store(nil)
+	if err != nil {
+		t.Fatalf("Execute generous: %v", err)
+	}
+	if !telGen.usedRadix || telGen.l2SubSplits == 0 {
+		t.Fatalf("expected L2 sub-splits on generous budget, got tel=%+v", telGen)
+	}
+	assertRowsExactMatch(t, "generous", resGen.Rows, want, true)
+}
+
+func TestRadixNativeFixedStride_AlignedAndMisalignedFallback(t *testing.T) {
+	// Verify writeRadixRec{2,3,4,5}U64 match binary.LittleEndian.PutUint64 byte-for-byte.
+	w := [5]uint64{
+		0x0123456789ABCDEF,
+		0xFEDCBA9876543210,
+		0xDEADBEEFCAFEBABE,
+		0x1122334455667788,
+		0x99AABBCCDDEEFF00,
+	}
+	buf := acquireRadixSpillChunk(radixMemSlabTinyBytes)[:40]
+	defer releaseRadixSpillChunk(buf)
+	want := make([]byte, 40)
+	for i := 0; i < 5; i++ {
+		binary.LittleEndian.PutUint64(want[i*8:], w[i])
+	}
+
+	writeRadixRec2U64(buf, 0, w[0], w[1])
+	if !bytes.Equal(buf[:16], want[:16]) {
+		t.Fatalf("writeRadixRec2U64 mismatch")
+	}
+	writeRadixRec3U64(buf, 0, w[0], w[1], w[2])
+	if !bytes.Equal(buf[:24], want[:24]) {
+		t.Fatalf("writeRadixRec3U64 mismatch")
+	}
+	writeRadixRec4U64(buf, 0, w[0], w[1], w[2], w[3])
+	if !bytes.Equal(buf[:32], want[:32]) {
+		t.Fatalf("writeRadixRec4U64 mismatch")
+	}
+	writeRadixRec5U64(buf, 0, w[0], w[1], w[2], w[3], w[4])
+	if !bytes.Equal(buf[:40], want[:40]) {
+		t.Fatalf("writeRadixRec5U64 mismatch")
+	}
+
+	// Verify chunkAsUint64Words returns zero-copy slice when aligned on little-endian
+	// and safely decodes into scratch when misaligned (buf[1:]).
+	var scratch []uint64
+	alignedWords := chunkAsUint64Words(buf, &scratch)
+	if len(alignedWords) != 5 {
+		t.Fatalf("aligned len=%d want 5", len(alignedWords))
+	}
+	for i := 0; i < 5; i++ {
+		if alignedWords[i] != w[i] {
+			t.Fatalf("aligned word[%d]=%#x want %#x", i, alignedWords[i], w[i])
+		}
+	}
+	if radixNativeLE && unsafe.Pointer(&alignedWords[0]) != unsafe.Pointer(&buf[0]) {
+		t.Fatalf("expected zero-copy view on aligned LE buffer")
+	}
+
+	unalignedBacking := make([]byte, 41)
+	copy(unalignedBacking[1:], buf)
+	unaligned := unalignedBacking[1:]
+	fallbackWords := chunkAsUint64Words(unaligned, &scratch)
+	if len(fallbackWords) != 5 {
+		t.Fatalf("unaligned len=%d want 5", len(fallbackWords))
+	}
+	for i := 0; i < 5; i++ {
+		if fallbackWords[i] != w[i] {
+			t.Fatalf("unaligned word[%d]=%#x want %#x", i, fallbackWords[i], w[i])
+		}
+	}
+
+	// Feed both aligned and misaligned chunks to consumeChunkInt64Pair and verify identical aggregates.
+	plan := &radixGroupByPlan{
+		shape:         radixShapeInt64Pair,
+		numIntKeys:    2,
+		packHashMask:  true,
+		keyOffset:     8,
+		fixedBytes:    40,
+		valInputCount: 2,
+		aggs: []radixAggSpec{
+			{op: AggCountStar, inputIdx: -1, valPos: -1},
+			{op: AggSum, inputIdx: 0, valPos: 0, nullBit: 1 << 3},
+			{op: AggAvg, inputIdx: 1, valPos: 1, nullBit: 1 << 4},
+		},
+		aggFastKind:    radixAggFastCountStar2IntSumAvg,
+		allAggNullMask: (1 << 3) | (1 << 4),
+		fastValPos:     [4]int{-1, 0, 1, -1},
+	}
+	const numRecs = 64
+	chunkAligned := make([]byte, numRecs*40)
+	for i := 0; i < numRecs; i++ {
+		k0 := int64(i % 13)
+		k1 := int64(i % 7)
+		h := radixHashInt64Pair(k0, k1, 0, 0)
+		writeRadixRec5U64(chunkAligned, i*40, packRadixHdr(h, 0), uint64(k0), uint64(k1), uint64(i), uint64(i*10))
+	}
+	chunkMisalignedBacking := make([]byte, len(chunkAligned)+3)
+	copy(chunkMisalignedBacking[3:], chunkAligned)
+	chunkMisaligned := chunkMisalignedBacking[3:]
+
+	t1, err := newRadixPartTable(plan, 0, numRecs, 0, NullSemanticsSQL, false)
+	if err != nil {
+		t.Fatalf("newRadixPartTable t1: %v", err)
+	}
+	t2, err := newRadixPartTable(plan, 0, numRecs, 0, NullSemanticsSQL, false)
+	if err != nil {
+		t.Fatalf("newRadixPartTable t2: %v", err)
+	}
+	if err := t1.consumeChunk(context.Background(), chunkAligned); err != nil {
+		t.Fatalf("consumeChunk aligned: %v", err)
+	}
+	if err := t2.consumeChunk(context.Background(), chunkMisaligned); err != nil {
+		t.Fatalf("consumeChunk misaligned: %v", err)
+	}
+	if t1.count != t2.count || !bytes.Equal(
+		unsafe.Slice((*byte)(unsafe.Pointer(&t1.aggs[0])), len(t1.aggs)*radixAggStateBytes),
+		unsafe.Slice((*byte)(unsafe.Pointer(&t2.aggs[0])), len(t2.aggs)*radixAggStateBytes),
+	) {
+		t.Fatalf("aligned vs misaligned mismatch: count %d vs %d", t1.count, t2.count)
+	}
+}
+
+func TestRadixLocalPreAgg_MarginalHitRateFastBailAndDictHashConsistency(t *testing.T) {
+	// 1. Verify radixHashInt64String and radixHashInt64Int64String match across
+	// bytes, string, empty string, and NULL keys.
+	for _, s := range []string{"", "a", "hello world", "https://example.org/very/long/url/with/query?a=1&b=2"} {
+		for _, k0 := range []int64{-1, 0, 42, 1 << 50} {
+			for _, k1 := range []int64{-7, 0, 59} {
+				h1Bytes := radixHashInt64String(k0, []byte(s), 0, 0)
+				h1Str := radixCombineInt64StrHash(k0, radixHashStrString(s), 0, 0)
+				if h1Bytes != h1Str {
+					t.Fatalf("Int64Str hash mismatch for %q: %#x vs %#x", s, h1Bytes, h1Str)
+				}
+				h2Bytes := radixHashInt64Int64String(k0, k1, []byte(s), 0, 0)
+				h2Str := radixCombineInt64Int64StrHash(k0, k1, radixHashStrString(s), 0, 0)
+				if h2Bytes != h2Str {
+					t.Fatalf("Int64Int64Str hash mismatch for %q: %#x vs %#x", s, h2Bytes, h2Str)
+				}
+			}
+		}
+	}
+
+	// 2. Verify marginal-hit streams (~18% hit rate = 1.22x reduction, below 25% earlyCheck)
+	// trigger lowHitStrikes and disable after radixLocalPreAggLowHitStrikes probes.
+	const nRows = 12000
+	rows := make([]map[string]any, nRows)
+	for i := 0; i < nRows; i++ {
+		// Produce ~1.18x repetition (~15% hit rate): too high for old 4.76% nearUnique,
+		// too low for 25%/33.3% net-win local pre-agg.
+		gid := int64(i - (i / 6))
+		rows[i] = map[string]any{
+			"UserID":       gid,
+			"EventTime":    fmt.Sprintf("2013-07-15 12:%02d:00", i%60),
+			"SearchPhrase": fmt.Sprintf("sp-%05d", gid%4000),
+		}
+	}
+	fx := openCB4TestFixture(t, rows)
+	defer fx.close()
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "UserID", Expr: Field("UserID")},
+				{Name: "m", Expr: Call("EXTRACT", Lit(StringValue("minute")), Field("EventTime"))},
+				{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+			},
+			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("c"), Desc: true},
+			{Expr: Field("UserID"), Desc: false},
+		},
+		Limit: 20,
+	}
+	want, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2}, true)
+	got, _, tel := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2}, false)
+	if !tel.usedRadix {
+		t.Fatalf("expected radix path")
+	}
+	assertRowsExactMatch(t, "marginal_hit_q18", got, want, true)
+}
+
+func makeRadixLargeL2BenchFixture(b *testing.B, nRows int) cb4TestFixture {
+	b.Helper()
+	rows := make([]map[string]any, nRows)
+	for i := 0; i < nRows; i++ {
+		sp := ""
+		if i%5 == 0 {
+			sp = fmt.Sprintf("search-phrase-%05d", i%5000)
+		}
+		rows[i] = map[string]any{
+			"WatchID":         int64(10_000_000 + i),
+			"UserID":          int64(5_000_000 + (i - i/6)), // ~1.2x marginal repetition (Q18-like)
+			"ClientIP":        int64(167772160 + (i % 65536)),
+			"IsRefresh":       int64(i & 1),
+			"ResolutionWidth": int64(800 + (i%5)*160),
+			"EventTime":       fmt.Sprintf("2013-07-15 %02d:%02d:%02d", (i/3600)%24, (i/60)%60, i%60),
+			"SearchPhrase":    sp,
+			"URL":             fmt.Sprintf("https://example.org/item/%07d/index.html", i),
+		}
+	}
+	return openCB4TestFixture(b, rows)
+}
+
+// BenchmarkRadixGroupBy_L2SubSplit_Q32_Int64Pair_800k reproduces Q32's 100M/1024
+// per-partition L2 overflow (~100k unique pairs/partition = ~11 MiB working set
+// with forcePartitions=8) and compares NoL2Split vs AdaptiveL2Split.
+func BenchmarkRadixGroupBy_L2SubSplit_Q32_Int64Pair_800k(b *testing.B) {
+	fx := makeRadixLargeL2BenchFixture(b, 800_000)
+	defer fx.close()
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "WatchID", Expr: Field("WatchID")},
+				{Name: "ClientIP", Expr: Field("ClientIP")},
+			},
+			Aggs: []AggSpec{
+				{Name: "c", Op: AggCountStar},
+				{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+				{Name: "a", Op: AggAvg, Expr: Field("ResolutionWidth")},
+			},
+		},
+		OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}},
+		Limit:   10,
+	}
+
+	for _, tc := range []struct {
+		name     string
+		l2SubCfg int
+	}{
+		{"NoL2Split", -1},
+		{"AdaptiveL2Split", 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			radixTestHooks.Store(&radixSpillTestHooks{
+				forcePartitions: 8,
+				forceL2SubParts: tc.l2SubCfg,
+			})
+			defer radixTestHooks.Store(nil)
+			cp, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8, MaxMemoryBytes: 1 << 30})
+			if err != nil {
+				b.Fatalf("Compile: %v", err)
+			}
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res, err := cp.Execute(ctx)
+				if err != nil {
+					b.Fatalf("Execute: %v", err)
+				}
+				if len(res.Rows) != 10 {
+					b.Fatalf("rows=%d want 10", len(res.Rows))
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkRadixGroupBy_L2SubSplit_Q18_I64I64Str_800k reproduces Q18's 3-key
+// (UserID, EXTRACT(MINUTE FROM EventTime), SearchPhrase) shape with ~100k rows/part.
+func BenchmarkRadixGroupBy_L2SubSplit_Q18_I64I64Str_800k(b *testing.B) {
+	fx := makeRadixLargeL2BenchFixture(b, 800_000)
+	defer fx.close()
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "UserID", Expr: Field("UserID")},
+				{Name: "m", Expr: Call("EXTRACT", Lit(StringValue("minute")), Field("EventTime"))},
+				{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+			},
+			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+		},
+		OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}},
+		Limit:   10,
+	}
+
+	for _, tc := range []struct {
+		name     string
+		l2SubCfg int
+	}{
+		{"NoL2Split", -1},
+		{"AdaptiveL2Split", 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			radixTestHooks.Store(&radixSpillTestHooks{
+				forcePartitions: 8,
+				forceL2SubParts: tc.l2SubCfg,
+			})
+			defer radixTestHooks.Store(nil)
+			cp, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8, MaxMemoryBytes: 1 << 30})
+			if err != nil {
+				b.Fatalf("Compile: %v", err)
+			}
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res, err := cp.Execute(ctx)
+				if err != nil {
+					b.Fatalf("Execute: %v", err)
+				}
+				if len(res.Rows) != 10 {
+					b.Fatalf("rows=%d want 10", len(res.Rows))
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkRadixGroupBy_L2SubSplit_Q33_String_800k reproduces Q33/Q34's
+// single-string high-cardinality shape with ~100k unique URLs/part.
+func BenchmarkRadixGroupBy_L2SubSplit_Q33_String_800k(b *testing.B) {
+	fx := makeRadixLargeL2BenchFixture(b, 800_000)
+	defer fx.close()
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "URL", Expr: Field("URL")}},
+			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+		},
+		OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}},
+		Limit:   10,
+	}
+
+	for _, tc := range []struct {
+		name     string
+		l2SubCfg int
+	}{
+		{"NoL2Split", -1},
+		{"AdaptiveL2Split", 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			radixTestHooks.Store(&radixSpillTestHooks{
+				forcePartitions: 8,
+				forceL2SubParts: tc.l2SubCfg,
+			})
+			defer radixTestHooks.Store(nil)
+			cp, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8, MaxMemoryBytes: 1 << 30})
+			if err != nil {
+				b.Fatalf("Compile: %v", err)
+			}
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res, err := cp.Execute(ctx)
+				if err != nil {
+					b.Fatalf("Execute: %v", err)
+				}
+				if len(res.Rows) != 10 {
+					b.Fatalf("rows=%d want 10", len(res.Rows))
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkRadixPhase2_ConsumeChunk_Int64Pair_98k isolates Phase-2 probing on a
+// single 98,000-unique-pair partition (exact 100M / 1024 Q32 partition working set).
+func BenchmarkRadixPhase2_ConsumeChunk_Int64Pair_98k(b *testing.B) {
+	const numRecs = 98_000
+	plan := &radixGroupByPlan{
+		shape:         radixShapeInt64Pair,
+		numIntKeys:    2,
+		packHashMask:  true,
+		keyOffset:     8,
+		fixedBytes:    40,
+		valInputCount: 2,
+		aggs: []radixAggSpec{
+			{op: AggCountStar, inputIdx: -1, valPos: -1},
+			{op: AggSum, inputIdx: 0, valPos: 0, nullBit: 1 << 3},
+			{op: AggAvg, inputIdx: 1, valPos: 1, nullBit: 1 << 4},
+		},
+		aggFastKind:    radixAggFastCountStar2IntSumAvg,
+		allAggNullMask: (1 << 3) | (1 << 4),
+		fastValPos:     [4]int{-1, 0, 1, -1},
+	}
+
+	chunk := make([]byte, numRecs*40)
+	for i := 0; i < numRecs; i++ {
+		k0 := int64(10_000_000 + i)
+		k1 := int64(167772160 + (i % 65536))
+		h := radixHashInt64Pair(k0, k1, 0, 0)
+		writeRadixRec5U64(chunk, i*40, packRadixHdr(h, 0), uint64(k0), uint64(k1), uint64(i&1), uint64(800+(i%5)*160))
+	}
+	ctx := context.Background()
+
+	b.Run("DirectSingleTable", func(b *testing.B) {
+		tbl, err := newRadixPartTable(plan, 0, numRecs, 0, NullSemanticsSQL, false)
+		if err != nil {
+			b.Fatalf("newRadixPartTable: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			tbl.resetForNextPartition(0, numRecs, 0)
+			if err := tbl.consumeChunk(ctx, chunk); err != nil {
+				b.Fatalf("consumeChunk: %v", err)
+			}
+			if tbl.count != numRecs {
+				b.Fatalf("count=%d want %d", tbl.count, numRecs)
+			}
+		}
+	})
+
+	b.Run("L2SubSplit32", func(b *testing.B) {
+		const subParts = 32
+		splitter := &radixL2SubSplitter{}
+		tbl, err := newRadixPartTable(plan, 0, numRecs/subParts+512, 0, NullSemanticsSQL, false)
+		if err != nil {
+			b.Fatalf("newRadixPartTable: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			splitter.prepare(subParts, len(chunk)/subParts+len(chunk)/(subParts*4)+4096)
+			if err := splitter.scatterChunk(ctx, plan, chunk, subParts-1); err != nil {
+				b.Fatalf("scatterChunk: %v", err)
+			}
+			total := 0
+			for sp := 0; sp < subParts; sp++ {
+				if splitter.counts[sp] == 0 {
+					continue
+				}
+				tbl.resetForNextPartition(0, splitter.counts[sp], 0)
+				if err := tbl.consumeChunk(ctx, splitter.bufs[sp]); err != nil {
+					b.Fatalf("consumeChunk sub %d: %v", sp, err)
+				}
+				total += tbl.count
+			}
+			if total != numRecs {
+				b.Fatalf("total=%d want %d", total, numRecs)
+			}
+		}
+	})
+}

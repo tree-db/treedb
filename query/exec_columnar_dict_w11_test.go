@@ -972,3 +972,81 @@ func TestW11_CompactInPlaceReservesOutputSlabsUnderBudget(t *testing.T) {
 		curMem.Add(-compTbl.accounted)
 	})
 }
+
+func TestW11_GlobalStringCountDistinct_OversizedPooledNewCodesRespectsBudget(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "Phrase", "path": "Phrase", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "w11_q05_pool_budget", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("w11_q05_pool_budget")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	ids := make([][]byte, 64)
+	docs := make([][]byte, 64)
+	for i := 0; i < 64; i++ {
+		ids[i] = []byte(fmt.Sprintf("k-%03d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"Phrase":"val-%02d"}`, i%8))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Seed the pool with a 4 MiB slice (as left behind by a prior high-card query).
+	big := make([]uint32, 0, 1<<20)
+	releaseGlobalStrNewCodesSlab(big)
+
+	// Verify acquireGlobalStrNewCodesSlab refuses the 4 MiB slice under an 8 KiB cap.
+	if got := acquireGlobalStrNewCodesSlab(1, 8<<10); got == nil || int64(cap(got))*4 > 8<<10 {
+		t.Fatalf("acquireGlobalStrNewCodesSlab returned oversized slice cap=%d under 8 KiB cap", cap(got))
+	}
+
+	// Re-seed and run end-to-end under both an 8 KiB budget (tinyBudget) and a
+	// 2 MiB budget (!tinyBudget, where per-worker scratch cap is 256 KiB < 4 MiB).
+	for _, budget := range []int64{8 << 10, 2 << 20} {
+		releaseGlobalStrNewCodesSlab(big)
+		cp, err := Compile(col, mgr, QueryPlan{
+			GroupBy: &GroupBySpec{
+				Aggs: []AggSpec{{Name: "cd", Op: AggCountDistinct, Expr: Field("Phrase")}},
+			},
+		}, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxMemoryBytes: budget})
+		if err != nil {
+			t.Fatalf("compile budget=%d: %v", budget, err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec budget=%d: %v", budget, err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 8 {
+			t.Fatalf("budget=%d got %+v want 8", budget, res.Rows)
+		}
+		if res.Stats.MemoryBytesUsed > budget {
+			t.Fatalf("budget=%d MemoryBytesUsed=%d exceeds budget", budget, res.Stats.MemoryBytesUsed)
+		}
+	}
+}

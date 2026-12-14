@@ -5005,10 +5005,16 @@ func releaseGlobalStrDistinctWorkerParts(wp *globalStrDistinctWorkerParts, curMe
 
 var globalStrNewCodesPool sync.Pool // *[]uint32
 
-func acquireGlobalStrNewCodesSlab(minCap int) []uint32 {
+func acquireGlobalStrNewCodesSlab(minCap int, maxBytes int64) []uint32 {
+	if minCap <= 0 {
+		return nil
+	}
+	if maxBytes > 0 && int64(minCap)*4 > maxBytes {
+		return nil
+	}
 	if p := globalStrNewCodesPool.Get(); p != nil {
 		s := *p.(*[]uint32)
-		if cap(s) >= minCap {
+		if cap(s) >= minCap && (maxBytes <= 0 || int64(cap(s))*4 <= maxBytes) {
 			return s[:0]
 		}
 		if cap(s) <= maxPooledColumnarSlabBytes/4 {
@@ -5018,6 +5024,9 @@ func acquireGlobalStrNewCodesSlab(minCap int) []uint32 {
 	c := 256
 	for c < minCap {
 		c <<= 1
+	}
+	if maxBytes > 0 && int64(c)*4 > maxBytes {
+		c = minCap
 	}
 	return make([]uint32, 0, c)
 }
@@ -5094,9 +5103,10 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		peakMem          atomic.Int64
 		hasEmpty         atomic.Bool
 		fallbackNeeded   atomic.Bool
-		workerSeen       = make([][]uint8, workers)
-		workerNewCodes   = make([][]uint32, workers)
-		workerPartTrack  = make([]globalStrDistinctPartTracker, workers)
+		workerSeen        = make([][]uint8, workers)
+		workerNewCodes    = make([][]uint32, workers)
+		workerNewCodesMem = make([]int64, workers)
+		workerPartTrack   = make([]globalStrDistinctPartTracker, workers)
 		workerSelRows    = make([][]int, workers)
 		workerLutScratch = make([][]uint8, workers)
 		workerParts      = make([]*globalStrDistinctWorkerParts, workers)
@@ -5143,6 +5153,10 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 		}
 		for w := range workerNewCodes {
+			if workerNewCodesMem[w] > 0 {
+				curMem.Add(-workerNewCodesMem[w])
+				workerNewCodesMem[w] = 0
+			}
 			if workerNewCodes[w] != nil {
 				releaseGlobalStrNewCodesSlab(workerNewCodes[w])
 				workerNewCodes[w] = nil
@@ -5430,11 +5444,40 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			codes := col.DictCodes
 			uDict := uint64(dictLen)
 
-			useNewCodes := maxMem == 0 || int64(dictLen)*5 <= maxMem/2
-			if useNewCodes {
-				if workerNewCodes[workerID] == nil {
-					workerNewCodes[workerID] = acquireGlobalStrNewCodesSlab(min(dictLen, 4096))
+			// Ensure workerNewCodes[workerID] has capacity >= dictLen (so append
+			// inside the granule loop can never grow uncharged) and charge its
+			// exact backing capacity against curMem/peakMem; fall back to the
+			// zero-extra-memory 2-state seen scan whenever budget is tight.
+			useNewCodes := false
+			if !tinyBudget {
+				maxScratchBytes := int64(0)
+				if maxMem > 0 {
+					maxScratchBytes = maxMem / int64(workers*4)
 				}
+				if cap(workerNewCodes[workerID]) >= dictLen && (maxMem <= 0 || workerNewCodesMem[workerID] == int64(cap(workerNewCodes[workerID]))*4) {
+					useNewCodes = true
+				} else if maxMem <= 0 || int64(dictLen)*4 <= maxScratchBytes {
+					if workerNewCodes[workerID] != nil {
+						releaseGlobalStrNewCodesSlab(workerNewCodes[workerID])
+						workerNewCodes[workerID] = nil
+						if workerNewCodesMem[workerID] > 0 {
+							curMem.Add(-workerNewCodesMem[workerID])
+							workerNewCodesMem[workerID] = 0
+						}
+					}
+					if cand := acquireGlobalStrNewCodesSlab(dictLen, maxScratchBytes); cand != nil {
+						needBytes := int64(cap(cand)) * 4
+						if tryReserveAtomicMem(&curMem, &peakMem, needBytes, maxMem) {
+							workerNewCodes[workerID] = cand
+							workerNewCodesMem[workerID] = needBytes
+							useNewCodes = true
+						} else {
+							releaseGlobalStrNewCodesSlab(cand)
+						}
+					}
+				}
+			}
+			if useNewCodes {
 				newCodes := workerNewCodes[workerID][:0]
 				if filtered {
 					if !nullable {
@@ -5682,8 +5725,17 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		return nil, true, err
 	}
 
-	// Release Phase-1 compaction scratch and compact/shrink buffers only when
-	// actually under memory pressure (tinyBudget or >= 75% of maxMem).
+	// Release Phase-1 scratch and compaction tables before Phase 2 starts.
+	for w := range workerNewCodes {
+		if workerNewCodesMem[w] > 0 {
+			curMem.Add(-workerNewCodesMem[w])
+			workerNewCodesMem[w] = 0
+		}
+		if workerNewCodes[w] != nil {
+			releaseGlobalStrNewCodesSlab(workerNewCodes[w])
+			workerNewCodes[w] = nil
+		}
+	}
 	for w := range workerCompSets {
 		releaseCompSet(w)
 	}

@@ -142,13 +142,14 @@ func TestColumnBlockCache_DictValidUTF8AndLazyRuneLens(t *testing.T) {
 				return batch
 			}
 
-			// 1. PopulateDictRuneLens=false: DictValidUTF8 populated, DictRuneLens nil.
+			// 1. PopulateDictRuneLens=false: pure ASCII reports DictValidUTF8=true at
+			// zero cost, while non-ASCII dictionaries defer utf8.Valid classification.
 			b0 := decode(false)
 			if !b0.Columns[1].DictAllASCII || !b0.Columns[1].DictValidUTF8 || b0.Columns[1].DictRuneLens != nil {
 				t.Fatalf("ascii_col(off): allASCII=%v validUTF8=%v runeLens=%v", b0.Columns[1].DictAllASCII, b0.Columns[1].DictValidUTF8, b0.Columns[1].DictRuneLens)
 			}
-			if b0.Columns[2].DictAllASCII || !b0.Columns[2].DictValidUTF8 || b0.Columns[2].DictRuneLens != nil {
-				t.Fatalf("utf8_col(off): allASCII=%v validUTF8=%v runeLens=%v", b0.Columns[2].DictAllASCII, b0.Columns[2].DictValidUTF8, b0.Columns[2].DictRuneLens)
+			if b0.Columns[2].DictAllASCII || b0.Columns[2].DictValidUTF8 || b0.Columns[2].DictRuneLens != nil {
+				t.Fatalf("utf8_col(off): expected deferred validUTF8=false, got allASCII=%v validUTF8=%v runeLens=%v", b0.Columns[2].DictAllASCII, b0.Columns[2].DictValidUTF8, b0.Columns[2].DictRuneLens)
 			}
 			if b0.Columns[3].DictAllASCII || b0.Columns[3].DictValidUTF8 || b0.Columns[3].DictRuneLens != nil {
 				t.Fatalf("invalid_col(off): allASCII=%v validUTF8=%v runeLens=%v", b0.Columns[3].DictAllASCII, b0.Columns[3].DictValidUTF8, b0.Columns[3].DictRuneLens)
@@ -162,13 +163,17 @@ func TestColumnBlockCache_DictValidUTF8AndLazyRuneLens(t *testing.T) {
 				usedBefore = cache.Stats().UsedBytes
 			}
 
-			// 2. PopulateDictRuneLens=true: only validUTF8 && !allASCII (utf8_col) builds DictRuneLens.
+			// 2. PopulateDictRuneLens=true: lazily classifies UTF-8 accurately and
+			// builds DictRuneLens only for validUTF8 && !allASCII (utf8_col).
 			b1 := decode(true)
-			if b1.Columns[1].DictRuneLens != nil {
-				t.Fatalf("ascii_col(on): expected nil DictRuneLens for pure ASCII")
+			if !b1.Columns[1].DictAllASCII || !b1.Columns[1].DictValidUTF8 || b1.Columns[1].DictRuneLens != nil {
+				t.Fatalf("ascii_col(on): allASCII=%v validUTF8=%v runeLens=%v", b1.Columns[1].DictAllASCII, b1.Columns[1].DictValidUTF8, b1.Columns[1].DictRuneLens)
 			}
-			if b1.Columns[3].DictRuneLens != nil || b1.Columns[4].DictRuneLens != nil {
-				t.Fatalf("invalid UTF-8 columns must not populate DictRuneLens")
+			if b1.Columns[2].DictAllASCII || !b1.Columns[2].DictValidUTF8 {
+				t.Fatalf("utf8_col(on): expected allASCII=false validUTF8=true, got allASCII=%v validUTF8=%v", b1.Columns[2].DictAllASCII, b1.Columns[2].DictValidUTF8)
+			}
+			if b1.Columns[3].DictValidUTF8 || b1.Columns[3].DictRuneLens != nil || b1.Columns[4].DictValidUTF8 || b1.Columns[4].DictRuneLens != nil {
+				t.Fatalf("invalid UTF-8 columns must classify DictValidUTF8=false and leave DictRuneLens nil")
 			}
 			utf8Col := b1.Columns[2]
 			dictN := len(utf8Col.DictOffsets) - 1
@@ -199,6 +204,11 @@ func TestColumnBlockCache_DictValidUTF8AndLazyRuneLens(t *testing.T) {
 				if gotUsed := cache.Stats().UsedBytes; gotUsed != usedAfterFirst {
 					t.Fatalf("second decode changed cache UsedBytes from %d to %d", usedAfterFirst, gotUsed)
 				}
+				// Subsequent PopulateDictRuneLens=false call sees cached DictValidUTF8=true at zero cost.
+				b3 := decode(false)
+				if !b3.Columns[2].DictValidUTF8 || b3.Columns[2].DictRuneLens != nil {
+					t.Fatalf("utf8_col(post-warm off): expected validUTF8=true runeLens=nil, got validUTF8=%v runeLens=%v", b3.Columns[2].DictValidUTF8, b3.Columns[2].DictRuneLens)
+				}
 
 				// 4. Invalidation / Clear reclaims every accounted byte (including DictRuneLens).
 				cache.InvalidateRoot("/tmp/runelens_test")
@@ -218,8 +228,11 @@ func TestColumnBlockCache_DictRuneLensConcurrentAndBudgetBound(t *testing.T) {
 	// Build a cached dict directly and race 16 goroutines populating DictRuneLens,
 	// plus verify strict budget enforcement when maxBytes is tiny.
 	dict := newColumnBlockCachedDictFromFlat(nil, nil, vals, nil, nil)
-	if dict.allASCII || !dict.validUTF8 {
-		t.Fatalf("expected valid non-ASCII dict, got allASCII=%v validUTF8=%v", dict.allASCII, dict.validUTF8)
+	if dict.allASCII || dict.validUTF8.Load() != columnBlockDictUTF8Unknown {
+		t.Fatalf("expected lazy unknown validUTF8 on non-ASCII dict, got allASCII=%v state=%d", dict.allASCII, dict.validUTF8.Load())
+	}
+	if !dict.ensureValidUTF8() || dict.validUTF8.Load() != columnBlockDictUTF8Valid {
+		t.Fatalf("expected valid non-ASCII dict after ensureValidUTF8, got state=%d", dict.validUTF8.Load())
 	}
 
 	// Tight budget: fits dict itself, NOT dict + runeLens (256*4 = 1024 bytes).
@@ -243,6 +256,10 @@ func TestColumnBlockCache_DictRuneLensConcurrentAndBudgetBound(t *testing.T) {
 	}
 	if st := tightCache.Stats(); st.UsedBytes > tightBudget {
 		t.Fatalf("tightCache exceeded budget: used=%d max=%d", st.UsedBytes, tightBudget)
+	}
+	// Self-eviction guard: failing to reserve space for runeLens must not evict dict itself.
+	if gotDict, ok := tightCache.getDict(pk, "url", columnBlockDictModeValuesByCode); !ok || gotDict != dict {
+		t.Fatalf("tightCache self-evicted dict while attempting runeLens reservation: ok=%v", ok)
 	}
 	tightCache.Clear()
 	if st := tightCache.Stats(); st.UsedBytes != 0 {
@@ -1222,7 +1239,7 @@ func BenchmarkColumnBlockCache_DictRuneLens(b *testing.B) {
 		}
 	}
 	baseDict := newColumnBlockCachedDictFromFlat(nil, nil, vals, nil, nil)
-	if baseDict.allASCII || !baseDict.validUTF8 {
+	if baseDict.allASCII || !baseDict.ensureValidUTF8() {
 		b.Fatalf("expected valid mixed-UTF8 dict")
 	}
 

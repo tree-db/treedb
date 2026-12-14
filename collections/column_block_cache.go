@@ -268,6 +268,12 @@ func hashColumnBlockCompactKey(k columnBlockCompactKey) uint64 {
 	return hashColumnBlockCompactKeyWithPartPrefix(hashColumnBlockPartPrefix(k.part), k)
 }
 
+const (
+	columnBlockDictUTF8Unknown int32 = 0
+	columnBlockDictUTF8Valid   int32 = 1
+	columnBlockDictUTF8Invalid int32 = 2
+)
+
 // columnBlockCachedDict holds immutable, strictly read-only decoded per-column
 // dictionary representations for a verified typed_column_part. Callers must
 // never mutate any returned slice or map.
@@ -275,6 +281,12 @@ func hashColumnBlockCompactKey(k columnBlockCompactKey) uint64 {
 // Dictionary values are ALWAYS stored in pointer-free flat form
 // (dictArena + dictOffsets, or dictOffsets64 when totalBytes > 4 GiB) with
 // zero []string headers so Go's GC never scans per-entry string headers.
+//
+// allASCII is computed eagerly via a 32-byte SWAR scan. validUTF8 is stored as
+// an atomic tri-state (0=unknown, 1=valid, 2=invalid): pure-ASCII dictionaries
+// are immediately marked valid at zero cost, while non-ASCII dictionaries defer
+// utf8.Valid scanning until ensureValidUTF8 is explicitly requested (e.g., for
+// PopulateDictRuneLens).
 type columnBlockCachedDict struct {
 	dictArena     []byte
 	dictOffsets   []uint32 // len == N+1 when flat and totalBytes <= MaxUint32
@@ -283,8 +295,48 @@ type columnBlockCachedDict struct {
 	reverse       map[int64]string
 	approxBytes   int64
 	allASCII      bool
-	validUTF8     bool
+	validUTF8     atomic.Int32             // 0=unknown, 1=valid, 2=invalid
 	runeLens      atomic.Pointer[[]uint32] // lazy, immutable once stored; nil unless validUTF8 && !allASCII
+}
+
+// isValidUTF8Known reports whether the dictionary is already known to be valid
+// UTF-8 without triggering any utf8.Valid scan (always true for pure ASCII).
+func (d *columnBlockCachedDict) isValidUTF8Known() bool {
+	if d == nil {
+		return false
+	}
+	return d.allASCII || d.validUTF8.Load() == columnBlockDictUTF8Valid
+}
+
+// ensureValidUTF8 lazily classifies whether every entry in d is valid UTF-8,
+// caching the result atomically so repeated calls are a single atomic load.
+func (d *columnBlockCachedDict) ensureValidUTF8() bool {
+	if d == nil {
+		return false
+	}
+	if d.allASCII {
+		return true
+	}
+	switch d.validUTF8.Load() {
+	case columnBlockDictUTF8Valid:
+		return true
+	case columnBlockDictUTF8Invalid:
+		return false
+	}
+	var valid bool
+	if len(d.dictOffsets) > 1 {
+		_, valid = columnBlockFlatDictClassifyUTF8(d.dictArena, d.dictOffsets)
+	} else if len(d.dictOffsets64) > 1 {
+		_, valid = columnBlockDictClassifyUTF864(d.dictArena, d.dictOffsets64)
+	} else {
+		_, valid = columnBlockBytesAllASCIIAndValidUTF8(d.dictArena)
+	}
+	if valid {
+		d.validUTF8.Store(columnBlockDictUTF8Valid)
+		return true
+	}
+	d.validUTF8.Store(columnBlockDictUTF8Invalid)
+	return false
 }
 
 func (d *columnBlockCachedDict) count() int {
@@ -683,7 +735,7 @@ func computeDictRuneLensFlatInto(arena []byte, offsets []uint32, dst []uint32) [
 }
 
 func (d *columnBlockCachedDict) computeRuneLens() []uint32 {
-	if d == nil || !d.validUTF8 || d.allASCII {
+	if d == nil || d.allASCII || !d.ensureValidUTF8() {
 		return nil
 	}
 	if len(d.dictOffsets) > 1 {
@@ -718,7 +770,7 @@ func (d *columnBlockCachedDict) computeRuneLens() []uint32 {
 }
 
 func (d *columnBlockCachedDict) getOrBuildRuneLensUncached() []uint32 {
-	if d == nil || !d.validUTF8 || d.allASCII {
+	if d == nil || d.allASCII || !d.ensureValidUTF8() {
 		return nil
 	}
 	if p := d.runeLens.Load(); p != nil {
@@ -840,9 +892,23 @@ func columnBlockDictClassifyUTF864(arena []byte, offsets []uint64) (allASCII, va
 	return false, true
 }
 
+func columnBlockFlatDictAllASCII(arena []byte, offsets []uint32) bool {
+	if len(offsets) <= 1 {
+		return columnBlockBytesAllASCII(arena)
+	}
+	n := len(offsets) - 1
+	start0 := int(offsets[0])
+	endN := int(offsets[n])
+	if start0 < 0 || endN > len(arena) || start0 > endN {
+		return false
+	}
+	return columnBlockBytesAllASCII(arena[start0:endN])
+}
+
 // newColumnBlockCachedDictFromFlat admits an already-decoded immutable flat
 // dictionary into the block cache with zero byte copying and zero per-entry
-// GC pointers (when forward and reverse are nil).
+// GC pointers (when forward and reverse are nil). Only fast SWAR AllASCII is
+// computed eagerly; UTF-8 validation for non-ASCII dictionaries is deferred.
 func newColumnBlockCachedDictFromFlat(
 	arena []byte,
 	offsets []uint32,
@@ -850,15 +916,19 @@ func newColumnBlockCachedDictFromFlat(
 	forward map[string]int64,
 	reverse map[int64]string,
 ) *columnBlockCachedDict {
-	allASCII, validUTF8 := false, false
+	allASCII := false
+	utf8State := columnBlockDictUTF8Unknown
 	if len(offsets) > 1 {
-		allASCII, validUTF8 = columnBlockFlatDictClassifyUTF8(arena, offsets)
+		allASCII = columnBlockFlatDictAllASCII(arena, offsets)
+		if allASCII {
+			utf8State = columnBlockDictUTF8Valid
+		}
 	}
-	return newColumnBlockCachedDictFromFlatWithUTF8(
+	return newColumnBlockCachedDictFromFlatWithUTF8State(
 		arena,
 		offsets,
 		allASCII,
-		validUTF8,
+		utf8State,
 		fallbackValuesByCode,
 		forward,
 		reverse,
@@ -873,15 +943,15 @@ func newColumnBlockCachedDictFromFlatWithASCII(
 	forward map[string]int64,
 	reverse map[int64]string,
 ) *columnBlockCachedDict {
-	validUTF8 := allASCII
-	if !allASCII && len(offsets) > 1 {
-		_, validUTF8 = columnBlockFlatDictClassifyUTF8(arena, offsets)
+	utf8State := columnBlockDictUTF8Unknown
+	if allASCII {
+		utf8State = columnBlockDictUTF8Valid
 	}
-	return newColumnBlockCachedDictFromFlatWithUTF8(
+	return newColumnBlockCachedDictFromFlatWithUTF8State(
 		arena,
 		offsets,
 		allASCII,
-		validUTF8,
+		utf8State,
 		fallbackValuesByCode,
 		forward,
 		reverse,
@@ -893,6 +963,30 @@ func newColumnBlockCachedDictFromFlatWithUTF8(
 	offsets []uint32,
 	allASCII bool,
 	validUTF8 bool,
+	fallbackValuesByCode []string,
+	forward map[string]int64,
+	reverse map[int64]string,
+) *columnBlockCachedDict {
+	utf8State := columnBlockDictUTF8Invalid
+	if allASCII || validUTF8 {
+		utf8State = columnBlockDictUTF8Valid
+	}
+	return newColumnBlockCachedDictFromFlatWithUTF8State(
+		arena,
+		offsets,
+		allASCII,
+		utf8State,
+		fallbackValuesByCode,
+		forward,
+		reverse,
+	)
+}
+
+func newColumnBlockCachedDictFromFlatWithUTF8State(
+	arena []byte,
+	offsets []uint32,
+	allASCII bool,
+	validUTF8State int32,
 	fallbackValuesByCode []string,
 	forward map[string]int64,
 	reverse map[int64]string,
@@ -911,7 +1005,11 @@ func newColumnBlockCachedDictFromFlatWithUTF8(
 		}
 		d.dictOffsets = offsets[:len(offsets):len(offsets)]
 		d.allASCII = allASCII
-		d.validUTF8 = validUTF8 || allASCII
+		if allASCII {
+			d.validUTF8.Store(columnBlockDictUTF8Valid)
+		} else {
+			d.validUTF8.Store(validUTF8State)
+		}
 		approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
 	} else if len(fallbackValuesByCode) > 0 {
 		hasByCode = true
@@ -939,7 +1037,10 @@ func newColumnBlockCachedDictFromFlatWithUTF8(
 				d.dictArena = flatArena[:len(flatArena):len(flatArena)]
 			}
 			d.dictOffsets = flatOffsets[:len(flatOffsets):len(flatOffsets)]
-			d.allASCII, d.validUTF8 = columnBlockFlatDictClassifyUTF8(d.dictArena, d.dictOffsets)
+			d.allASCII = columnBlockFlatDictAllASCII(d.dictArena, d.dictOffsets)
+			if d.allASCII {
+				d.validUTF8.Store(columnBlockDictUTF8Valid)
+			}
 			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
 		} else {
 			flatOffsets := make([]uint64, n+1)
@@ -956,7 +1057,10 @@ func newColumnBlockCachedDictFromFlatWithUTF8(
 				d.dictArena = flatArena[:len(flatArena):len(flatArena)]
 			}
 			d.dictOffsets64 = flatOffsets[:len(flatOffsets):len(flatOffsets)]
-			d.allASCII, d.validUTF8 = columnBlockDictClassifyUTF864(d.dictArena, d.dictOffsets64)
+			d.allASCII = columnBlockBytesAllASCII(d.dictArena)
+			if d.allASCII {
+				d.validUTF8.Store(columnBlockDictUTF8Valid)
+			}
 			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets64))*8
 		}
 	}
@@ -995,8 +1099,9 @@ func newColumnBlockCachedDictFromExisting(
 		return newColumnBlockCachedDictFromFlat(nil, nil, nil, forward, reverse)
 	}
 	var d *columnBlockCachedDict
+	baseUTF8State := base.validUTF8.Load()
 	if len(base.dictOffsets) > 1 {
-		d = newColumnBlockCachedDictFromFlatWithUTF8(base.dictArena, base.dictOffsets, base.allASCII, base.validUTF8, nil, forward, reverse)
+		d = newColumnBlockCachedDictFromFlatWithUTF8State(base.dictArena, base.dictOffsets, base.allASCII, baseUTF8State, nil, forward, reverse)
 	} else {
 		d = &columnBlockCachedDict{
 			dictArena:     base.dictArena,
@@ -1004,8 +1109,8 @@ func newColumnBlockCachedDictFromExisting(
 			forward:       forward,
 			reverse:       reverse,
 			allASCII:      base.allASCII,
-			validUTF8:     base.validUTF8,
 		}
+		d.validUTF8.Store(baseUTF8State)
 		approx := columnBlockCacheEntryOverheadBytes
 		hasByCode := len(d.dictOffsets64) > 1
 		if hasByCode {
@@ -1237,9 +1342,21 @@ type columnBlockCacheStats struct {
 	Evictions        uint64
 	Invalidations    uint64
 	RejectedOversize uint64
+	ThrashSkipped    uint64
 	ActiveEntries    int
 	UsedBytes        int64
 	MaxBytes         int64
+}
+
+// columnBlockColDictState tracks resident cached dictionary bytes and
+// thrash-guard state for a single interned column ID. Lookups are lock-free;
+// hot hits on non-saturated columns perform zero atomic writes.
+type columnBlockColDictState struct {
+	bytes       atomic.Int64
+	entries     atomic.Int64
+	saturated   atomic.Bool
+	recentHits  atomic.Uint64
+	thrashSkips atomic.Uint64
 }
 
 // columnBlockCache is a concurrency-safe, sharded, strictly byte-bounded LRU
@@ -1256,6 +1373,9 @@ type columnBlockCache struct {
 	pruneMu     sync.RWMutex
 	pruneNeeded atomic.Bool
 
+	colDictMu  sync.Mutex
+	colDictMap atomic.Pointer[map[uint32]*columnBlockColDictState]
+
 	usedBytes        atomic.Int64
 	evictHand        atomic.Uint64
 	closed           atomic.Bool
@@ -1264,6 +1384,93 @@ type columnBlockCache struct {
 	evictions        atomic.Uint64
 	invalidations    atomic.Uint64
 	rejectedOversize atomic.Uint64
+	thrashSkipped    atomic.Uint64
+}
+
+func (c *columnBlockCache) dictColSoftCap() int64 {
+	return (c.maxBytes * 3) / 4
+}
+
+func (c *columnBlockCache) lookupColDictState(colID uint32) *columnBlockColDictState {
+	m := c.colDictMap.Load()
+	if m == nil {
+		return nil
+	}
+	return (*m)[colID]
+}
+
+func (c *columnBlockCache) getOrCreateColDictState(colID uint32) *columnBlockColDictState {
+	if st := c.lookupColDictState(colID); st != nil {
+		return st
+	}
+	c.colDictMu.Lock()
+	defer c.colDictMu.Unlock()
+	cur := c.colDictMap.Load()
+	if cur != nil {
+		if st, ok := (*cur)[colID]; ok {
+			return st
+		}
+	}
+	n := 0
+	if cur != nil {
+		n = len(*cur)
+	}
+	next := make(map[uint32]*columnBlockColDictState, n+1)
+	if cur != nil {
+		for k, v := range *cur {
+			next[k] = v
+		}
+	}
+	st := &columnBlockColDictState{}
+	next[colID] = st
+	c.colDictMap.Store(&next)
+	return st
+}
+
+func (c *columnBlockCache) adjustColDictStateUsage(st *columnBlockColDictState, byteDelta, entryDelta int64) {
+	if st == nil || (byteDelta == 0 && entryDelta == 0) {
+		return
+	}
+	newBytes := st.bytes.Add(byteDelta)
+	if entryDelta != 0 {
+		st.entries.Add(entryDelta)
+	}
+	if byteDelta < 0 && st.saturated.Load() && newBytes <= c.dictColSoftCap()/2 {
+		st.saturated.Store(false)
+		st.recentHits.Store(0)
+		st.thrashSkips.Store(0)
+	}
+}
+
+func (c *columnBlockCache) pruneColDictStates(activeCols map[uint32]struct{}) {
+	c.colDictMu.Lock()
+	defer c.colDictMu.Unlock()
+	cur := c.colDictMap.Load()
+	if cur == nil || len(*cur) == 0 {
+		return
+	}
+	kept := 0
+	for colID, st := range *cur {
+		_, active := activeCols[colID]
+		if active || st.bytes.Load() > 0 {
+			kept++
+		}
+	}
+	if kept == len(*cur) {
+		return
+	}
+	if kept == 0 {
+		c.colDictMap.Store(nil)
+		return
+	}
+	next := make(map[uint32]*columnBlockColDictState, kept)
+	for colID, st := range *cur {
+		_, active := activeCols[colID]
+		if active || st.bytes.Load() > 0 {
+			next[colID] = st
+		}
+	}
+	c.colDictMap.Store(&next)
 }
 
 func defaultColumnBlockCacheMaxBytes() int64 {
@@ -1408,6 +1615,11 @@ func (c *columnBlockCache) lookupDictCompact(key columnBlockCompactKey, recordHi
 	shard.mu.Unlock()
 	if dict == nil {
 		return nil, false
+	}
+	if recordHit {
+		if st := c.lookupColDictState(key.colID); st != nil && st.saturated.Load() {
+			st.recentHits.Add(1)
+		}
 	}
 	return dict, true
 }
@@ -1562,7 +1774,7 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 	colID uint32,
 	d *columnBlockCachedDict,
 ) []uint32 {
-	if d == nil || !d.validUTF8 || d.allASCII {
+	if d == nil || d.allASCII || !d.ensureValidUTF8() {
 		return nil
 	}
 	if p := d.runeLens.Load(); p != nil {
@@ -1596,12 +1808,13 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 		// Evict from an adjacent shard first to avoid evicting d itself when tight.
 		preferredShard = (preferredShard + 1) & int(c.shardMask)
 	}
-	if !c.reserveBytes(extraBytes, preferredShard) {
+	if !c.reserveBytesWithOpts(extraBytes, preferredShard, d, 0) {
 		if p := d.runeLens.Load(); p != nil {
 			return *p
 		}
 		return lens
 	}
+	colState := c.getOrCreateColDictState(colID)
 	for _, mode := range columnBlockDictRuneLensSearchModes {
 		k := baseKey
 		k.dictMode = mode
@@ -1620,6 +1833,7 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 				shard.slots[idx].bytes += extraBytes
 				shard.usedBytes += extraBytes
 				shard.moveToFrontLocked(idx)
+				c.adjustColDictStateUsage(colState, extraBytes, 0)
 				shard.mu.Unlock()
 				return lens
 			}
@@ -1702,6 +1916,14 @@ func (c *columnBlockCache) putEntryCompact(
 		return false
 	}
 
+	isDict := key.kind == columnBlockCacheKindDict
+	var colState *columnBlockColDictState
+	if isDict {
+		// Pre-create per-column accounting state before publishing under target.mu
+		// so any concurrent evictor/invalidator acquiring target.mu is guaranteed
+		// to observe both the state and the published positive adjustment.
+		colState = c.getOrCreateColDictState(key.colID)
+	}
 	targetIdx := c.shardIndexCompact(key)
 	target := &c.shards[targetIdx]
 
@@ -1720,6 +1942,9 @@ func (c *columnBlockCache) putEntryCompact(
 			target.usedBytes += delta
 			c.usedBytes.Add(delta)
 			target.moveToFrontLocked(idx)
+			if isDict {
+				c.adjustColDictStateUsage(colState, delta, 0)
+			}
 			target.mu.Unlock()
 			return true
 		}
@@ -1729,10 +1954,59 @@ func (c *columnBlockCache) putEntryCompact(
 		target.freeSlotLocked(idx)
 		target.usedBytes -= oldBytes
 		c.usedBytes.Add(-oldBytes)
+		if isDict {
+			c.adjustColDictStateUsage(colState, -oldBytes, -1)
+		}
+		target.mu.Unlock()
+	} else {
+		target.mu.Unlock()
 	}
-	target.mu.Unlock()
 
-	if !c.reserveBytes(entryBytes, targetIdx) {
+	// High-cardinality dictionary thrash guard: when a single column's resident
+	// dictionaries already approach the cache budget (>75%), skip admitting
+	// additional cold misses for that column while its resident set is getting
+	// hits, preserving both a high dictionary hit rate and headroom for
+	// granules / other columns. If resident dicts stop receiving hits
+	// (working-set shift), allow bounded same-column LRU replacement without
+	// evicting granules or other columns.
+	var probeOnlyCol uint32
+	var probeColNeed int64
+	if isDict && colState != nil {
+		softCap := c.dictColSoftCap()
+		colUsed := colState.bytes.Load()
+		if colUsed > 0 && colUsed+entryBytes > softCap {
+			colState.saturated.Store(true)
+			window := uint64(colState.entries.Load())
+			if window < 16 {
+				window = 16
+			}
+			if colState.recentHits.Load() > 0 {
+				if colState.thrashSkips.Add(1) >= window {
+					colState.recentHits.Store(0)
+					colState.thrashSkips.Store(0)
+				}
+				c.thrashSkipped.Add(1)
+				return false
+			}
+			if colState.thrashSkips.Add(1) < window {
+				c.thrashSkipped.Add(1)
+				return false
+			}
+			colState.thrashSkips.Store(0)
+			probeOnlyCol = key.colID
+			probeColNeed = (colUsed + entryBytes) - softCap
+		}
+	}
+
+	if probeOnlyCol != 0 {
+		if probeColNeed > 0 {
+			c.evictColDictBytes(probeColNeed, probeOnlyCol)
+		}
+		if !c.reserveBytesWithOpts(entryBytes, targetIdx, nil, probeOnlyCol) {
+			c.thrashSkipped.Add(1)
+			return false
+		}
+	} else if !c.reserveBytesWithOpts(entryBytes, targetIdx, nil, 0) {
 		return false
 	}
 
@@ -1751,6 +2025,9 @@ func (c *columnBlockCache) putEntryCompact(
 		// entryBytes was already added by reserveBytes; release oldBytes.
 		c.usedBytes.Add(-oldBytes)
 		target.moveToFrontLocked(idx)
+		if isDict {
+			c.adjustColDictStateUsage(colState, entryBytes-oldBytes, 0)
+		}
 		target.mu.Unlock()
 		return true
 	}
@@ -1761,30 +2038,52 @@ func (c *columnBlockCache) putEntryCompact(
 	target.pushFrontLocked(idx)
 	target.entries[key] = idx
 	target.usedBytes += entryBytes
+	if isDict {
+		c.adjustColDictStateUsage(colState, entryBytes, 1)
+	}
 	target.mu.Unlock()
 	return true
 }
 
 func (c *columnBlockCache) reserveBytes(need int64, preferredShard int) bool {
+	return c.reserveBytesWithOpts(need, preferredShard, nil, 0)
+}
+
+func (c *columnBlockCache) reserveBytesWithOpts(
+	need int64,
+	preferredShard int,
+	skipDict *columnBlockCachedDict,
+	onlyColDict uint32,
+) bool {
 	maxPasses := len(c.shards)*2 + 4
+	const maxCASRetriesPerPass = 64
 	for pass := 0; pass < maxPasses; pass++ {
 		if c.closed.Load() {
 			return false
 		}
-		cur := c.usedBytes.Load()
-		if cur+need <= c.maxBytes {
+		for casTry := 0; casTry < maxCASRetriesPerPass; casTry++ {
+			cur := c.usedBytes.Load()
+			if cur+need > c.maxBytes {
+				break
+			}
 			if c.usedBytes.CompareAndSwap(cur, cur+need) {
 				return true
 			}
+		}
+		if c.usedBytes.Load()+need <= c.maxBytes {
 			continue
 		}
-		toFree := (cur + need) - c.maxBytes
-		freed := c.evictBytes(toFree, preferredShard)
+		freed := c.evictBytes(need, preferredShard, skipDict, onlyColDict)
 		if freed == 0 {
 			// Recheck once in case concurrent eviction/invalidation freed space.
-			cur = c.usedBytes.Load()
-			if cur+need <= c.maxBytes && c.usedBytes.CompareAndSwap(cur, cur+need) {
-				return true
+			for casTry := 0; casTry < maxCASRetriesPerPass; casTry++ {
+				cur := c.usedBytes.Load()
+				if cur+need > c.maxBytes {
+					return false
+				}
+				if c.usedBytes.CompareAndSwap(cur, cur+need) {
+					return true
+				}
 			}
 			return false
 		}
@@ -1792,24 +2091,32 @@ func (c *columnBlockCache) reserveBytes(need int64, preferredShard int) bool {
 	return false
 }
 
-func (c *columnBlockCache) evictBytes(targetBytes int64, preferredShard int) int64 {
+// evictColDictBytes evicts up to targetBytes of LRU dictionary entries
+// belonging strictly to colID across shards without touching granules or other
+// columns.
+func (c *columnBlockCache) evictColDictBytes(targetBytes int64, colID uint32) int64 {
+	if targetBytes <= 0 || colID == 0 {
+		return 0
+	}
 	var totalFreed int64
 	n := len(c.shards)
-	// Try preferred shard first, then sweep remaining shards round-robin.
 	for attempt := 0; attempt < n && totalFreed < targetBytes; attempt++ {
-		var idx int
-		if attempt == 0 {
-			idx = preferredShard
-		} else {
+		idx := 0
+		if n > 1 {
 			idx = int(c.evictHand.Add(1) & c.shardMask)
 		}
 		shard := &c.shards[idx]
 		shard.mu.Lock()
 		var shardFreed int64
 		var shardEvicts uint64
-		for shard.tail != columnBlockCacheNoIdx && totalFreed+shardFreed < targetBytes {
-			victimIdx := shard.tail
+		var dictEntries int64
+		for victimIdx := shard.tail; victimIdx != columnBlockCacheNoIdx && totalFreed+shardFreed < targetBytes; {
+			prev := shard.slots[victimIdx].prev
 			victimKey := shard.slots[victimIdx].key
+			if victimKey.kind != columnBlockCacheKindDict || victimKey.colID != colID {
+				victimIdx = prev
+				continue
+			}
 			victimBytes := shard.slots[victimIdx].bytes
 			shard.removeLocked(victimIdx)
 			delete(shard.entries, victimKey)
@@ -1817,6 +2124,77 @@ func (c *columnBlockCache) evictBytes(targetBytes int64, preferredShard int) int
 			shard.usedBytes -= victimBytes
 			shardFreed += victimBytes
 			shardEvicts++
+			dictEntries++
+			victimIdx = prev
+		}
+		if shardFreed > 0 {
+			c.adjustColDictStateUsage(c.lookupColDictState(colID), -shardFreed, -dictEntries)
+		}
+		shard.mu.Unlock()
+		if shardFreed > 0 {
+			c.usedBytes.Add(-shardFreed)
+			c.evictions.Add(shardEvicts)
+			totalFreed += shardFreed
+		}
+	}
+	return totalFreed
+}
+
+func (c *columnBlockCache) evictBytes(
+	need int64,
+	preferredShard int,
+	skipDict *columnBlockCachedDict,
+	onlyColDict uint32,
+) int64 {
+	var totalFreed int64
+	n := len(c.shards)
+	for attempt := 0; attempt < n; attempt++ {
+		// Re-check global headroom before locking each shard so concurrent
+		// evictors stop immediately once enough space exists.
+		remaining := (c.usedBytes.Load() + need) - c.maxBytes
+		if remaining <= 0 {
+			break
+		}
+		var idx int
+		if n == 1 {
+			idx = 0
+		} else {
+			idx = int(c.evictHand.Add(1) & c.shardMask)
+		}
+		shardLimit := remaining
+		if n > 1 && onlyColDict == 0 {
+			// Spread eviction across shards rather than draining a single shard
+			// dry when admitting a large entry.
+			if q := remaining / 4; q > 0 {
+				shardLimit = q
+			}
+		}
+		shard := &c.shards[idx]
+		shard.mu.Lock()
+		var shardFreed int64
+		var shardEvicts uint64
+		for victimIdx := shard.tail; victimIdx != columnBlockCacheNoIdx && shardFreed < shardLimit; {
+			prev := shard.slots[victimIdx].prev
+			victimKey := shard.slots[victimIdx].key
+			if skipDict != nil && shard.payloads[victimIdx].dict == skipDict {
+				victimIdx = prev
+				continue
+			}
+			if onlyColDict != 0 && (victimKey.kind != columnBlockCacheKindDict || victimKey.colID != onlyColDict) {
+				victimIdx = prev
+				continue
+			}
+			victimBytes := shard.slots[victimIdx].bytes
+			shard.removeLocked(victimIdx)
+			delete(shard.entries, victimKey)
+			shard.freeSlotLocked(victimIdx)
+			shard.usedBytes -= victimBytes
+			shardFreed += victimBytes
+			shardEvicts++
+			if victimKey.kind == columnBlockCacheKindDict {
+				c.adjustColDictStateUsage(c.lookupColDictState(victimKey.colID), -victimBytes, -1)
+			}
+			victimIdx = prev
 		}
 		shard.mu.Unlock()
 		if shardFreed > 0 {
@@ -1871,6 +2249,7 @@ func (c *columnBlockCache) pruneUnusedInterners() {
 	c.roots.prune(activeRoots)
 	c.namespaces.prune(activeNamespaces)
 	c.cols.prune(activeCols)
+	c.pruneColDictStates(activeCols)
 }
 
 func (c *columnBlockCache) InvalidateSegment(rootDir, namespace string, fileID uint32) int {
@@ -1950,6 +2329,9 @@ func (c *columnBlockCache) invalidateMatching(match func(columnBlockCompactKey) 
 				shard.usedBytes -= entryBytes
 				freed += entryBytes
 				removed++
+				if k.kind == columnBlockCacheKindDict {
+					c.adjustColDictStateUsage(c.lookupColDictState(k.colID), -entryBytes, -1)
+				}
 			}
 		}
 		shard.mu.Unlock()
@@ -1973,6 +2355,11 @@ func (c *columnBlockCache) Clear() {
 		shard.mu.Lock()
 		freed := shard.usedBytes
 		removed := len(shard.entries)
+		for k, idx := range shard.entries {
+			if k.kind == columnBlockCacheKindDict {
+				c.adjustColDictStateUsage(c.lookupColDictState(k.colID), -shard.slots[idx].bytes, -1)
+			}
+		}
 		clear(shard.entries)
 		shard.slots = nil
 		shard.payloads = nil
@@ -1991,6 +2378,7 @@ func (c *columnBlockCache) Clear() {
 	c.roots.clear()
 	c.namespaces.clear()
 	c.cols.clear()
+	c.pruneColDictStates(nil)
 }
 
 func (c *columnBlockCache) Close() {
@@ -2029,6 +2417,7 @@ func (c *columnBlockCache) Stats() columnBlockCacheStats {
 		Evictions:        c.evictions.Load(),
 		Invalidations:    c.invalidations.Load(),
 		RejectedOversize: c.rejectedOversize.Load(),
+		ThrashSkipped:    c.thrashSkipped.Load(),
 		ActiveEntries:    active,
 		UsedBytes:        c.usedBytes.Load(),
 		MaxBytes:         c.maxBytes,

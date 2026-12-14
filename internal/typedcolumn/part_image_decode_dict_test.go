@@ -419,7 +419,144 @@ func TestFlatDictionaryClassifyUTF8_SplitBoundaryAndV1V2(t *testing.T) {
 					t.Fatalf("FlatDictionary=(AllASCII=%v, ValidUTF8=%v) want (%v, %v)",
 						flat.AllASCII, flat.ValidUTF8, tc.wantASCII, tc.wantUTF8)
 				}
+				if !flat.ValidUTF8Known {
+					t.Fatalf("expected ValidUTF8Known=true when SkipUTF8Validation=false")
+				}
 			})
 		}
 	}
+}
+
+func TestFlatDictionarySkipUTF8Validation_LazyAndV1V2(t *testing.T) {
+	cases := []struct {
+		name      string
+		values    []string
+		wantASCII bool
+		wantUTF8  bool
+	}{
+		{name: "pure_ascii", values: []string{"", "alpha", "https://example.org/a/b", "zeta"}, wantASCII: true, wantUTF8: true},
+		{name: "valid_mixed_utf8", values: []string{"alpha", "café", "日本語", "rocket-🚀"}, wantASCII: false, wantUTF8: true},
+		{name: "invalid_utf8_single", values: []string{"alpha", "bad-\xff-entry", "zeta"}, wantASCII: false, wantUTF8: false},
+		{name: "invalid_utf8_split_boundary", values: []string{"aaa\xc3", "\xa9bbb", "zzz"}, wantASCII: false, wantUTF8: false},
+	}
+
+	for _, perCol := range []bool{false, true} {
+		verLabel := "v1"
+		if perCol {
+			verLabel = "v2"
+		}
+		for _, tc := range cases {
+			t.Run(verLabel+"/"+tc.name, func(t *testing.T) {
+				rows := len(tc.values)
+				ids := make([]int64, rows)
+				codes := make([]int64, rows)
+				dict := make(map[string]int64, rows)
+				for i, v := range tc.values {
+					ids[i] = int64(i + 1)
+					codes[i] = int64(i)
+					dict[v] = int64(i)
+				}
+				opts := Options{
+					SchemaVersion: 1,
+					SchemaMode:    ColumnSchemaFixed,
+					Columns: []ColumnDefinition{
+						{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+						{Name: "s", Type: ColumnTypeLowCardinalityCode, Cardinality: uint32(rows)},
+					},
+					LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+					SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+					PartPolicy:        ColumnPartPolicy{RowsPerGranule: rows, DefaultCodecBlockRows: rows},
+				}
+				part, err := BuildColumnPart(7510, opts, Batch{
+					Rows:    rows,
+					Columns: map[string][]int64{"id": ids, "s": codes},
+				})
+				if err != nil {
+					t.Fatalf("BuildColumnPart: %v", err)
+				}
+				img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+					Dictionaries:              map[string]map[string]int64{"s": dict},
+					PerColumnDictionaryBlocks: perCol,
+				})
+				if err != nil {
+					t.Fatalf("BuildColumnPartImage: %v", err)
+				}
+				parsed, err := ParseColumnPartImage(img.Bytes)
+				if err != nil {
+					t.Fatalf("ParseColumnPartImage: %v", err)
+				}
+				decoded, err := parsed.DictionariesForModes(map[string]DictionaryDecodeMode{
+					"s": {FlatValuesByCode: true, SkipUTF8Validation: true},
+				})
+				if err != nil {
+					t.Fatalf("DictionariesForModes: %v", err)
+				}
+				flat, ok := decoded.FlatValuesByCode["s"]
+				if !ok {
+					t.Fatalf("missing FlatValuesByCode[s]")
+				}
+				if flat.AllASCII != tc.wantASCII {
+					t.Fatalf("AllASCII=%v want %v", flat.AllASCII, tc.wantASCII)
+				}
+				if tc.wantASCII {
+					if !flat.ValidUTF8 || !flat.ValidUTF8Known {
+						t.Fatalf("pure ASCII must report ValidUTF8=true, ValidUTF8Known=true; got (%v, %v)", flat.ValidUTF8, flat.ValidUTF8Known)
+					}
+				} else {
+					if flat.ValidUTF8 || flat.ValidUTF8Known {
+						t.Fatalf("non-ASCII with SkipUTF8Validation=true must defer validation; got ValidUTF8=%v ValidUTF8Known=%v", flat.ValidUTF8, flat.ValidUTF8Known)
+					}
+				}
+				gotValid := flat.EnsureValidUTF8()
+				if gotValid != tc.wantUTF8 || flat.ValidUTF8 != tc.wantUTF8 || !flat.ValidUTF8Known {
+					t.Fatalf("after EnsureValidUTF8: got=%v ValidUTF8=%v Known=%v want %v", gotValid, flat.ValidUTF8, flat.ValidUTF8Known, tc.wantUTF8)
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkFlatDictionaryDecode_NonASCII_UTF8Validation(b *testing.B) {
+	const n = 32768
+	entries := make([]string, n)
+	for i := 0; i < n; i++ {
+		if i%3 == 0 {
+			entries[i] = fmt.Sprintf("https://example.org/日本語/café/item-%06d?q=🚀", i)
+		} else {
+			entries[i] = fmt.Sprintf("https://cdn.example.org/p/%03d/doc-%06d.html?v=%d", i%128, i, i%997)
+		}
+	}
+	block := buildDenseDictBlockForTest(entries)
+
+	b.Run("EagerUTF8", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			out := DecodedDictionaries{FlatValuesByCode: make(map[string]FlatDictionary, 1)}
+			if err := decodeIndexedDenseColumnBlockForMode("url", block, n, DictionaryDecodeMode{
+				FlatValuesByCode:   true,
+				SkipUTF8Validation: false,
+			}, &out); err != nil {
+				b.Fatal(err)
+			}
+			if !out.FlatValuesByCode["url"].ValidUTF8 {
+				b.Fatal("expected ValidUTF8=true")
+			}
+		}
+	})
+
+	b.Run("SkipUTF8Validation", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			out := DecodedDictionaries{FlatValuesByCode: make(map[string]FlatDictionary, 1)}
+			if err := decodeIndexedDenseColumnBlockForMode("url", block, n, DictionaryDecodeMode{
+				FlatValuesByCode:   true,
+				SkipUTF8Validation: true,
+			}, &out); err != nil {
+				b.Fatal(err)
+			}
+			if out.FlatValuesByCode["url"].AllASCII {
+				b.Fatal("expected AllASCII=false")
+			}
+		}
+	})
 }

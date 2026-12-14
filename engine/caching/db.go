@@ -32572,7 +32572,19 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 				if db.relaxedSync {
 					dirSyncFn = noopValueLogDirSync
 				} else if db.disableJournal && !db.externalCommandWAL {
-					dirSyncFn = noopValueLogDirSync
+					// Defer only initial segment creation (tracked by vlogDirSyncPending
+					// and coalesced at checkpoint). Subsequent RotateToWithSync(..., true)
+					// calls on this writer must durably sync the directory entry.
+					var initialDeferred atomic.Bool
+					dirSyncFn = func(dir string) error {
+						if initialDeferred.CompareAndSwap(false, true) {
+							return nil
+						}
+						if durabilitycut.Enabled() {
+							return syncValueLogDirectory(dir)
+						}
+						return db.syncValueLogDirCoalesced(dir)
+					}
 					deferredRotationSync = true
 					deferredRotationDirSync = true
 				}

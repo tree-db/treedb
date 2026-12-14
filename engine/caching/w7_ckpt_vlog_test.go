@@ -336,6 +336,68 @@ func TestW7CkptSharedLaneInitialDirSyncDurabilityPolicy(t *testing.T) {
 		}
 		_ = valuelog.MaxFrameK
 	})
+
+	t.Run("disable_wal_subsequent_rotation_syncs_directory_after_initial_checkpoint", func(t *testing.T) {
+		db, _, cleanup := w7CkptOpenSharedHotLaneDB(t, Options{
+			AllowUnsafe: true,
+			DisableWAL:  true,
+			RelaxedSync: false,
+		}, width)
+		defer cleanup()
+
+		lanes := db.nativeRootValueLogAppendLanesSnapshot()
+		if len(lanes) != width {
+			t.Fatalf("lanes=%d want %d", len(lanes), width)
+		}
+
+		// Initial segment creation defers parent-dir sync until the first checkpoint.
+		appender := newCachingValueLogAppender(db, &db.lanes[0]).(*cachingValueLogAppender)
+		vals := w7CkptMakeBSONLikePayloads(width*8, 600, 107)
+		if _, err := appender.AppendValues(vals); err != nil {
+			t.Fatalf("AppendValues: %v", err)
+		}
+
+		var dirSyncCalls atomic.Int64
+		db.valueLogDirSyncFn = func(cleanDir string) error {
+			dirSyncCalls.Add(1)
+			return syncValueLogDirectory(cleanDir)
+		}
+		if err := db.checkpointFlushValueLogLanes(); err != nil {
+			t.Fatalf("initial checkpointFlushValueLogLanes: %v", err)
+		}
+		if got := dirSyncCalls.Load(); got != 1 {
+			t.Fatalf("initial coalesced dir sync calls=%d want 1", got)
+		}
+
+		// Subsequent RotateToWithSync on the same writer must NOT reuse a permanent
+		// no-op callback; it must durably sync the directory entry immediately.
+		target := lanes[2]
+		dirSyncCalls.Store(0)
+		if err := db.rotateValueLogLocked(target); err != nil {
+			t.Fatalf("subsequent rotateValueLogLocked: %v", err)
+		}
+		if got := dirSyncCalls.Load(); got != 1 {
+			t.Fatalf("subsequent NoWAL rotation dir sync calls=%d want 1", got)
+		}
+
+		// If durabilitycut is enabled later, subsequent rotations on that same
+		// writer must also emit BeforeNewFileDirectorySync.
+		var cutEvents atomic.Int64
+		restore := durabilitycut.Install(func(e durabilitycut.Event) error {
+			if e.Point == durabilitycut.BeforeNewFileDirectorySync {
+				cutEvents.Add(1)
+			}
+			return nil
+		})
+		defer restore()
+
+		if err := db.rotateValueLogLocked(target); err != nil {
+			t.Fatalf("subsequent rotateValueLogLocked under durabilitycut: %v", err)
+		}
+		if got := cutEvents.Load(); got != 1 {
+			t.Fatalf("subsequent NoWAL rotation durabilitycut BeforeNewFileDirectorySync=%d want 1", got)
+		}
+	})
 }
 
 func TestW7CkptExternalRefSyncHandlesClosedWriterAndRotatedAuxLane(t *testing.T) {

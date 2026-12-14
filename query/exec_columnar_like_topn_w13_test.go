@@ -366,6 +366,38 @@ func TestW13DictStringTopKMongoNullsAcrossGranulesAndHeapCoalesce(t *testing.T) 
 	if len(h.entries) != 1 || h.entries[0].count != 16384 || h.totalCount != 16384 {
 		t.Fatalf("expected coalesced single entry count=16384, got len=%d total=%d", len(h.entries), h.totalCount)
 	}
+
+	// 3. Regression test for Codex P2 (4920845102): large-K indexed coalescing
+	// maintains exact valIdx invariants across push/siftUp/popRoot/siftDown in O(K log K).
+	hBig := &dictStringTopKHeap{limit: 4000, desc: false}
+	var bigMem, bigPeak atomic.Int64
+	for i := 5000; i >= 1; i-- {
+		s := fmt.Sprintf("k%06d", i)
+		if _, _, err := hBig.push(s, 1, 64<<20, &bigMem, &bigPeak); err != nil {
+			t.Fatalf("large-K push %d: %v", i, err)
+		}
+	}
+	if hBig.valIdx == nil {
+		t.Fatalf("expected valIdx map to activate for large-K heap (len=%d)", len(hBig.entries))
+	}
+	// Push duplicates of retained keys and verify coalescing + eviction + valIdx consistency.
+	for i := 1; i <= 100; i++ {
+		s := fmt.Sprintf("k%06d", i)
+		if _, _, err := hBig.push(s, 2, 64<<20, &bigMem, &bigPeak); err != nil {
+			t.Fatalf("large-K duplicate push %d: %v", i, err)
+		}
+	}
+	if len(hBig.valIdx) != len(hBig.entries) {
+		t.Fatalf("valIdx len=%d != entries len=%d", len(hBig.valIdx), len(hBig.entries))
+	}
+	for idx, e := range hBig.entries {
+		if gotIdx, ok := hBig.valIdx[e.val]; !ok || gotIdx != idx {
+			t.Fatalf("valIdx[%q]=%d (ok=%v), want %d", e.val, gotIdx, ok, idx)
+		}
+	}
+	if hBig.totalCount < 4000 {
+		t.Fatalf("expected totalCount >= 4000, got %d", hBig.totalCount)
+	}
 }
 
 func BenchmarkW13DictSearchHighDensity(b *testing.B) {

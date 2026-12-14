@@ -1348,7 +1348,13 @@ type dictStringTopKHeap struct {
 	desc       bool
 	totalCount int64
 	entries    []dictStringTopKEntry
+	// valIdx maps retained string values to their index in entries once
+	// len(entries) exceeds dictStringTopKLinearCoalesceMax, keeping duplicate
+	// coalescing O(1) for large LIMIT/OFFSET without allocating a map for small K.
+	valIdx map[string]int
 }
+
+const dictStringTopKLinearCoalesceMax = 32
 
 func (h *dictStringTopKHeap) worseThan(a, b string) bool {
 	if h.desc {
@@ -1474,33 +1480,43 @@ func (h *dictStringTopKHeap) push(
 	}
 	// Coalesce repeated values (e.g. across ZeroCopyGranules of the same part)
 	// before charging memory so identical strings share one heap entry.
-	if len(h.entries) <= 64 || (maxMem > 0 && totalMem != nil) {
+	// Uses O(1) indexed lookup once the heap exceeds dictStringTopKLinearCoalesceMax.
+	existingIdx := -1
+	if h.valIdx != nil {
+		if idx, ok := h.valIdx[val]; ok {
+			existingIdx = idx
+		}
+	} else {
 		for i := range h.entries {
 			if h.entries[i].val == val {
-				add := count
-				if h.entries[i].count+add > h.limit {
-					add = h.limit - h.entries[i].count
-				}
-				if add > 0 {
-					h.entries[i].count += add
-					h.totalCount += add
-				}
-				for len(h.entries) > 0 && h.totalCount-h.entries[0].count >= h.limit {
-					evicted := h.popRoot()
-					h.totalCount -= evicted.count
-					if totalMem != nil && evicted.bytes > 0 {
-						totalMem.Add(-evicted.bytes)
-					}
-				}
-				if h.totalCount >= h.limit && len(h.entries) > 0 {
-					curWorst := h.entries[0].val
-					if !prevFull || curWorst != prevWorst {
-						return true, curWorst, nil
-					}
-				}
-				return false, "", nil
+				existingIdx = i
+				break
 			}
 		}
+	}
+	if existingIdx >= 0 {
+		add := count
+		if h.entries[existingIdx].count+add > h.limit {
+			add = h.limit - h.entries[existingIdx].count
+		}
+		if add > 0 {
+			h.entries[existingIdx].count += add
+			h.totalCount += add
+		}
+		for len(h.entries) > 0 && h.totalCount-h.entries[0].count >= h.limit {
+			evicted := h.popRoot()
+			h.totalCount -= evicted.count
+			if totalMem != nil && evicted.bytes > 0 {
+				totalMem.Add(-evicted.bytes)
+			}
+		}
+		if h.totalCount >= h.limit && len(h.entries) > 0 {
+			curWorst := h.entries[0].val
+			if !prevFull || curWorst != prevWorst {
+				return true, curWorst, nil
+			}
+		}
+		return false, "", nil
 	}
 	entryBytes := int64(len(val)) + 48
 	if totalMem != nil {
@@ -1520,9 +1536,19 @@ func (h *dictStringTopKHeap) push(
 			globalIntDistinctRecordPeak(peakMem, cur)
 		}
 	}
+	if h.valIdx == nil && len(h.entries) >= dictStringTopKLinearCoalesceMax {
+		h.valIdx = make(map[string]int, len(h.entries)*2)
+		for i, e := range h.entries {
+			h.valIdx[e.val] = i
+		}
+	}
+	newIdx := len(h.entries)
 	h.entries = append(h.entries, dictStringTopKEntry{val: val, count: count, bytes: entryBytes})
+	if h.valIdx != nil {
+		h.valIdx[val] = newIdx
+	}
 	h.totalCount += count
-	h.siftUp(len(h.entries) - 1)
+	h.siftUp(newIdx)
 	for len(h.entries) > 0 && h.totalCount-h.entries[0].count >= h.limit {
 		evicted := h.popRoot()
 		h.totalCount -= evicted.count
@@ -1541,11 +1567,17 @@ func (h *dictStringTopKHeap) push(
 
 func (h *dictStringTopKHeap) popRoot() dictStringTopKEntry {
 	root := h.entries[0]
+	if h.valIdx != nil {
+		delete(h.valIdx, root.val)
+	}
 	last := len(h.entries) - 1
 	h.entries[0] = h.entries[last]
 	h.entries[last] = dictStringTopKEntry{}
 	h.entries = h.entries[:last]
 	if len(h.entries) > 0 {
+		if h.valIdx != nil {
+			h.valIdx[h.entries[0].val] = 0
+		}
 		h.siftDown(0)
 	}
 	return root
@@ -1558,6 +1590,10 @@ func (h *dictStringTopKHeap) siftUp(idx int) {
 			break
 		}
 		h.entries[parent], h.entries[idx] = h.entries[idx], h.entries[parent]
+		if h.valIdx != nil {
+			h.valIdx[h.entries[parent].val] = parent
+			h.valIdx[h.entries[idx].val] = idx
+		}
 		idx = parent
 	}
 }
@@ -1578,6 +1614,10 @@ func (h *dictStringTopKHeap) siftDown(idx int) {
 			break
 		}
 		h.entries[idx], h.entries[worst] = h.entries[worst], h.entries[idx]
+		if h.valIdx != nil {
+			h.valIdx[h.entries[idx].val] = idx
+			h.valIdx[h.entries[worst].val] = worst
+		}
 		idx = worst
 	}
 }

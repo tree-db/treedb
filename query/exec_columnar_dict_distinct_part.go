@@ -232,12 +232,16 @@ func releaseDictDistinctScratch(s *dictDistinctBatchScratch) {
 }
 
 func (s *dictDistinctBatchScratch) approxBytes() int64 {
-	return int64(cap(s.codeMap))*8 +
+	total := int64(cap(s.codeMap))*8 +
 		int64(cap(s.codeHash))*16 +
 		int64(cap(s.activeCodes))*24 +
 		int64(cap(s.valNodes))*16 +
 		int64(cap(s.activeAggs))*40 +
 		int64(cap(s.activeAggStrArena))
+	if s.partDedup != nil {
+		total += partPairDedupBytes
+	}
+	return total
 }
 
 func (s *dictDistinctBatchScratch) nextCodeMap(dictLen int, maxMem int64, curMem, peakMem *atomic.Int64) bool {
@@ -2453,7 +2457,10 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				sc.dpc = acquireDictPairCache()
 			}
 			if !partPairDedupForceDisable.Load() && (maxMem <= 0 || int64(workers)*partPairDedupBytes <= maxMem/4) {
-				sc.partDedup = acquirePartPairDedupTable()
+				if tryReserveAtomicMem(&curMem, &peakMem, partPairDedupBytes, maxMem) {
+					sc.partDedup = acquirePartPairDedupTable()
+					sc.accounted += partPairDedupBytes
+				}
 			}
 			workerScratches[workerID] = sc
 		}

@@ -3540,6 +3540,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		seenCache        *pairSeenCache
 		dictPairCache    *dictPairCache
 		partDedup        *partPairDedupTable
+		partDedupBytes   int64
 		hasLastPart      bool
 		lastPartGen      uint64
 		lastPartID       uint64
@@ -3632,6 +3633,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		if ws.partDedup != nil {
 			releasePartPairDedupTable(ws.partDedup)
 			ws.partDedup = nil
+		}
+		if ws.partDedupBytes > 0 {
+			usedMem.Add(-ws.partDedupBytes)
+			ws.partDedupBytes = 0
 		}
 		if ws.codeCache != nil {
 			releaseDictCodeCache(ws.codeCache)
@@ -4046,7 +4051,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				}
 			}
 			if !partPairDedupForceDisable.Load() && (maxMem <= 0 || int64(workers)*partPairDedupBytes <= maxMem/4) {
-				ws.partDedup = acquirePartPairDedupTable()
+				if pairHashChargeMem(&usedMem, &peakMem, maxMem, partPairDedupBytes) {
+					ws.partDedup = acquirePartPairDedupTable()
+					ws.partDedupBytes = partPairDedupBytes
+				}
 			}
 			if int64SingleMode {
 				if numSib > 0 {

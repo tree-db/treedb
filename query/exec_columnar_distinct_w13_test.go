@@ -245,6 +245,76 @@ func TestW13Distinct_ResolveSameColDictFilter_InvalidatesCacheOnUncacheableBatch
 	}
 }
 
+func TestW13Distinct_PartPairDedupMemoryAccounting(t *testing.T) {
+	ctx := context.Background()
+	col, mgr, cleanup := openW13DistinctFixture(t, 2, 4096, true, false, false)
+	defer cleanup()
+
+	plans := []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "DictKeyPartitioned",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+					Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("SearchPhrase"), Desc: false}},
+			},
+		},
+		{
+			name: "PairHashInt64Key",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "RegionID", Expr: Field("RegionID")}},
+					Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("RegionID"), Desc: false}},
+			},
+		},
+	}
+
+	for _, tc := range plans {
+		t.Run(tc.name, func(t *testing.T) {
+			partPairDedupForceDisable.Store(false)
+			defer partPairDedupForceDisable.Store(false)
+
+			cpOn, err := Compile(col, mgr, tc.plan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        1,
+				MaxMemoryBytes: 8 << 20,
+			})
+			if err != nil {
+				t.Fatalf("Compile on: %v", err)
+			}
+			resOn, err := cpOn.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute on: %v", err)
+			}
+			if resOn.Stats.MemoryBytesUsed < partPairDedupBytes {
+				t.Fatalf("expected MemoryBytesUsed >= %d when partPairDedupTable is active, got %d", partPairDedupBytes, resOn.Stats.MemoryBytesUsed)
+			}
+
+			partPairDedupForceDisable.Store(true)
+			cpOff, err := Compile(col, mgr, tc.plan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        1,
+				MaxMemoryBytes: 8 << 20,
+			})
+			if err != nil {
+				t.Fatalf("Compile off: %v", err)
+			}
+			resOff, err := cpOff.Execute(ctx)
+			if err != nil {
+				t.Fatalf("Execute off: %v", err)
+			}
+			assertRowsExactMatch(t, tc.name, resOn.Rows, resOff.Rows, true)
+		})
+	}
+}
+
 func openW13DistinctFixture(
 	tb testing.TB,
 	parts int,

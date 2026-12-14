@@ -13226,6 +13226,7 @@ func (db *DB) ReleaseQuiescentArenas() {
 	memtable.ReleaseQuiescentAppendOnlyValueArenaPools(0)
 	drainAppendOnlyDirectValueArenaStrongFreelist()
 	zipper.ReleaseQuiescentSpanNativeLeafLogPayloadArenas(0)
+	zipper.ReleaseQuiescentOuterLeafBuildPages()
 	commitlog.TrimRawKVBatchCompressPools()
 }
 

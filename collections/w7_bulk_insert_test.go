@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -601,6 +602,19 @@ func TestW7BulkInsertAsyncWALEarlyErrorDocsLifetimeAndCapacityRefusal(t *testing
 				return []byte(id), raw
 			}
 
+			var validateCalls atomic.Int64
+			var lastChanged atomic.Bool
+			prevValidateHook := nativeValidatePreCollapsedWriteEffectsHook
+			nativeValidatePreCollapsedWriteEffectsHook = func(changed bool, hookErr error) {
+				if hookErr == nil {
+					validateCalls.Add(1)
+					lastChanged.Store(changed)
+				}
+			}
+			t.Cleanup(func() {
+				nativeValidatePreCollapsedWriteEffectsHook = prevValidateHook
+			})
+
 			// 1. Disjoint concurrent commit between begin/attach and CommitNative
 			// advances logical sequence so COW publication invokes ValidateWriteEffects;
 			// because the write sets are disjoint, pre-collapsed validation must succeed
@@ -639,9 +653,14 @@ func TestW7BulkInsertAsyncWALEarlyErrorDocsLifetimeAndCapacityRefusal(t *testing
 			if err != nil || releaseErr != nil {
 				t.Fatalf("disjoint pre-collapsed commit failed (ValidateWriteEffects not wired?): commit=%v release=%v", err, releaseErr)
 			}
+			if got := validateCalls.Load(); got != 1 || lastChanged.Load() {
+				t.Fatalf("disjoint commit expected ValidateWriteEffects called once with changed=false, got calls=%d changed=%v", got, lastChanged.Load())
+			}
 
-			// 2. Overlapping concurrent commit between begin/attach and CommitNative
-			// must be rejected by ValidateWriteEffects with ErrConcurrentModification.
+			// 2. Overlapping concurrent write-effect commit that bypasses dependency
+			// validation (remove ids2[0] from tx2.dependencies while keeping it in
+			// tx2's pre-collapsed write plan) must reach ValidateWriteEffects and be
+			// rejected with ErrConcurrentModification.
 			ids2, docs2 := buildBatch("bar2")
 			pre2, err := prepareNativeBulkInsertPreimageOwned(col.nativeJSON, "w7_barrier", ids2, docs2, false, true, false, 0)
 			if err != nil || pre2 == nil {
@@ -660,6 +679,19 @@ func TestW7BulkInsertAsyncWALEarlyErrorDocsLifetimeAndCapacityRefusal(t *testing
 				_ = tx2.releasePooled()
 				t.Fatalf("attach pre2: attached=%v err=%v", attached, err)
 			}
+			// Omit ids2[0] from tx2.dependencies so dependency validation passes and
+			// CommitNative genuinely reaches ValidateWriteEffects to detect the overlap.
+			filteredDeps := make([]txnhistory.Dependency, 0, len(tx2.dependencies))
+			for _, dep := range tx2.dependencies {
+				if dep.Namespace.Kind == txnhistory.CollectionNamespace && dep.Namespace.Domain == 1 && bytes.Equal(dep.Key, ids2[0]) {
+					continue
+				}
+				filteredDeps = append(filteredDeps, dep)
+			}
+			tx2.dependencies = slices.Clip(filteredDeps)
+
+			validateCalls.Store(0)
+			lastChanged.Store(false)
 			// Commit one overlapping primary key before tx2 commits.
 			if err := col.InsertBatchValidatedBSONNoResultIDs([][]byte{ids2[0]}, [][]byte{docs2[0]}); err != nil {
 				_ = tx2.releasePooled()
@@ -672,6 +704,9 @@ func TestW7BulkInsertAsyncWALEarlyErrorDocsLifetimeAndCapacityRefusal(t *testing
 			}
 			if !errors.Is(err, backenddb.ErrConcurrentModification) {
 				t.Fatalf("expected ErrConcurrentModification for overlapping pre-collapsed commit, got %v", err)
+			}
+			if got := validateCalls.Load(); got != 1 || !lastChanged.Load() {
+				t.Fatalf("overlapping commit expected ValidateWriteEffects called once with changed=true, got calls=%d changed=%v", got, lastChanged.Load())
 			}
 		})
 
@@ -709,6 +744,83 @@ func TestW7BulkInsertAsyncWALEarlyErrorDocsLifetimeAndCapacityRefusal(t *testing
 			}
 			if count.Count != 400 {
 				t.Fatalf("count=%d want 400", count.Count)
+			}
+		})
+	}
+}
+
+func TestW7BulkInsertLiveDocCountUpdatedBeforeDurableWaitUnlock(t *testing.T) {
+	profiles := []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "fast", profile: treedb.ProfileNoWALFast},
+		{name: "relaxed", profile: treedb.ProfileCommandWALRelaxed},
+		{name: "durable", profile: treedb.ProfileCommandWALDurable},
+	}
+	for _, prof := range profiles {
+		t.Run(prof.name, func(t *testing.T) {
+			_, _, col := w7BulkInsertOpenTestCollection(t, prof.profile, "w7_live_count", w7BulkInsertIndexDefs(1), 0)
+			// Initialize the cached liveDocCount (val = 0+1) before inserting.
+			initCount, err := col.CountDocuments(context.Background(), DocumentFilter{}, CountOptions{})
+			if err != nil {
+				t.Fatalf("initial count: %v", err)
+			}
+			if initCount.Count != 0 {
+				t.Fatalf("initial count=%d want 0", initCount.Count)
+			}
+
+			const batchSize = 32
+			ids, docs, _ := w7BulkInsertBuild37FieldBSONDocs(t, 1, batchSize)
+			pre, err := prepareNativeBulkInsertPreimageOwned(col.nativeJSON, "w7_live_count", ids, docs, false, true, false, 0)
+			if err != nil || pre == nil {
+				t.Fatalf("prepare preimage: pre=%v err=%v", pre, err)
+			}
+			defer pre.Close()
+
+			tx, err := col.nativeJSON.beginPreparedPooled("w7_live_count")
+			if err != nil {
+				t.Fatalf("begin tx: %v", err)
+			}
+			attached, err := tx.attachNativeBulkInsertPreimage(pre, nil)
+			if err != nil || !attached {
+				_ = tx.releasePooled()
+				t.Fatalf("attach: attached=%v err=%v", attached, err)
+			}
+
+			var observedInCallback int64 = -1
+			var callbackErr error
+			var callbackCalls atomic.Int64
+			tx.beforeDurableWait = func() {
+				callbackCalls.Add(1)
+				res, cErr := col.CountDocuments(context.Background(), DocumentFilter{}, CountOptions{})
+				if cErr != nil {
+					callbackErr = cErr
+					return
+				}
+				observedInCallback = res.Count
+			}
+			commitErr := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+			releaseErr := tx.releasePooled()
+			if commitErr != nil || releaseErr != nil {
+				t.Fatalf("commit=%v release=%v", commitErr, releaseErr)
+			}
+			if callbackCalls.Load() != 1 {
+				t.Fatalf("expected beforeDurableWait called once, got %d", callbackCalls.Load())
+			}
+			if callbackErr != nil {
+				t.Fatalf("CountDocuments inside beforeDurableWait: %v", callbackErr)
+			}
+			if observedInCallback != batchSize {
+				t.Fatalf("CountDocuments inside beforeDurableWait=%d want %d (liveDocCount must update before unlocking nativeBulkInsertMu)", observedInCallback, batchSize)
+			}
+			// Verify no double-counting after CommitNative returns.
+			afterCount, err := col.CountDocuments(context.Background(), DocumentFilter{}, CountOptions{})
+			if err != nil {
+				t.Fatalf("post-commit count: %v", err)
+			}
+			if afterCount.Count != batchSize {
+				t.Fatalf("post-commit count=%d want %d", afterCount.Count, batchSize)
 			}
 		})
 	}

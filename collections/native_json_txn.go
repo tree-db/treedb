@@ -897,17 +897,6 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			resultErr = errors.Join(resultErr, cleanupErr)
 		}
 	}(plan)
-	var beforeDurableWait func()
-	if afterCommit != nil {
-		if t.db != nil && t.db.NativeCommandWALGroupCommitActive() {
-			beforeDurableWait = func() {
-				t.releaseStageBuffersBeforeDurableWait()
-				releaseAfterCommit()
-			}
-		} else {
-			beforeDurableWait = releaseAfterCommit
-		}
-	}
 	var prebuiltEffects *txnhistory.PrebuiltEffects
 	if len(t.bindings) == 1 && !t.rawStaged && t.bindings[0].prebuiltEffects != nil && len(effects) == len(t.bindings[0].effects) {
 		prebuiltEffects = t.bindings[0].prebuiltEffects
@@ -930,7 +919,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			validateWriteEffects = t.validatePreCollapsedWriteEffects
 		}
 	}
-	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, PrebuiltEffects: prebuiltEffects, Dependencies: t.dependencies, ValidateWriteEffects: validateWriteEffects, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: beforeDurableWait}
+	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, PrebuiltEffects: prebuiltEffects, Dependencies: t.dependencies, ValidateWriteEffects: validateWriteEffects, ReturnCustodyOnInstall: returnCustodyOnInstall}
 	native := &t.preparedPub
 	if retry != nil && len(t.dependencies) >= 2 {
 		// The singleton's original catalog dependency precedes the point read
@@ -1024,27 +1013,77 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			countCoords[i] = coord
 		}
 	}
-	t.custody = nil
-	committing = native
-	commitNativeAttempted = true
-	result, err := t.core.CommitNative(native, intent, sync)
-	committing = nil
-	for i := 0; i < t.count; i++ {
-		coord := countCoords[i]
-		if coord == nil {
-			continue
+	countAppliedEarly := false
+	applyInstalledLiveDocCount := func() {
+		if countAppliedEarly {
+			return
 		}
-		g := &t.bindings[i]
-		if err == nil {
+		countAppliedEarly = true
+		for i := 0; i < t.count; i++ {
+			coord := countCoords[i]
+			if coord == nil {
+				continue
+			}
+			g := &t.bindings[i]
 			if g.docCountInvalidate {
 				coord.liveDocCount.endMutationInvalidate()
 			} else {
 				coord.liveDocCount.endMutation(g.docCountDelta)
 			}
-		} else if result.Assigned || result.LogicalInstalled || result.Uncertain || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
-			coord.liveDocCount.endMutationInvalidate()
+		}
+	}
+	if afterCommit != nil {
+		if t.db != nil && t.db.NativeCommandWALGroupCommitActive() {
+			native.BeforeDurableWait = func() {
+				// Apply the installed live document count before releasing
+				// coord.nativeBulkInsertMu so readers and subsequent bulk
+				// inserts never observe cached CountDocuments omitting rows
+				// that are already logically installed.
+				applyInstalledLiveDocCount()
+				t.releaseStageBuffersBeforeDurableWait()
+				releaseAfterCommit()
+			}
 		} else {
-			coord.liveDocCount.endMutationNoop()
+			native.BeforeDurableWait = func() {
+				applyInstalledLiveDocCount()
+				releaseAfterCommit()
+			}
+		}
+	}
+	t.custody = nil
+	committing = native
+	commitNativeAttempted = true
+	result, err := t.core.CommitNative(native, intent, sync)
+	committing = nil
+	if countAppliedEarly {
+		if err != nil {
+			// Logical install succeeded before BeforeDurableWait, but a later
+			// durability/completion step failed; invalidate any cached count
+			// without double-decrementing liveDocCount.inFlight.
+			for i := 0; i < t.count; i++ {
+				if coord := countCoords[i]; coord != nil {
+					coord.liveDocCount.invalidate()
+				}
+			}
+		}
+	} else {
+		for i := 0; i < t.count; i++ {
+			coord := countCoords[i]
+			if coord == nil {
+				continue
+			}
+			g := &t.bindings[i]
+			if err == nil {
+				if g.docCountInvalidate {
+					coord.liveDocCount.endMutationInvalidate()
+				} else {
+					coord.liveDocCount.endMutation(g.docCountDelta)
+				}
+			} else if result.Assigned || result.LogicalInstalled || result.Uncertain || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
 		}
 	}
 	releaseAfterCommit()
@@ -1317,13 +1356,21 @@ func hasCapacityBarrierEffects(effects []txnhistory.Effect) bool {
 	return false
 }
 
+// Optional test hook invoked when validatePreCollapsedWriteEffects completes.
+var nativeValidatePreCollapsedWriteEffectsHook func(changed bool, err error)
+
 // validatePreCollapsedWriteEffects validates exact write-effect keys against
 // journal when a transaction pre-collapsed >MaxJournalCapacity journal-install
 // effects into CapacityBarrierEffect and a concurrent commit advanced the
 // logical sequence after start. It allocates nothing and falls back
 // conservatively to RangeChangedIn for any namespace not backed by exact point
 // mutations (such as full-domain text indexes).
-func (t *NativeJSONTxn) validatePreCollapsedWriteEffects(start uint64, journal *txnhistory.History) (bool, error) {
+func (t *NativeJSONTxn) validatePreCollapsedWriteEffects(start uint64, journal *txnhistory.History) (changed bool, err error) {
+	if hook := nativeValidatePreCollapsedWriteEffectsHook; hook != nil {
+		defer func() {
+			hook(changed, err)
+		}()
+	}
 	if err := journal.Check(start); err != nil {
 		return false, err
 	}

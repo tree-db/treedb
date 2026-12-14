@@ -1156,3 +1156,178 @@ func BenchmarkGroupedFrameCache_MixedZipfScan(b *testing.B) {
 	}
 	runWorkload(b, "WorkingSet_1.3x_Capacity", oversubscribedTrace, true)
 }
+
+func TestGroupedFrameCacheTinyLFUCodeRabbitInvariants(t *testing.T) {
+	t.Run("AdvanceWindowConcurrentNoDoubleHalve", func(t *testing.T) {
+		s := newGroupedFrameTinyLFU(256)
+		key := groupedFrameCacheHash(4096, false)
+		for i := 0; i < 32; i++ {
+			s.increment(key)
+		}
+		before := s.estimate(key)
+		if before < 12 {
+			t.Fatalf("seeded estimate=%d, want >= 12", before)
+		}
+		batches := int(s.resetThreshold / tinyLFUAccessBatch)
+		const workers = 8
+		perWorker := batches / workers
+		rem := batches % workers
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			n := perWorker
+			if w < rem {
+				n++
+			}
+			wg.Add(1)
+			go func(iters int) {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					s.advanceWindow(tinyLFUAccessBatch, nil)
+				}
+			}(n)
+		}
+		wg.Wait()
+		if resets := s.resets.Load(); resets != 1 {
+			t.Fatalf("resets after single-window concurrent advance = %d, want 1", resets)
+		}
+		after := s.estimate(key)
+		if after < (before>>1) || after > (before>>1)+1 {
+			t.Fatalf("after single-window concurrent advance: estimate=%d (before=%d), want %d..%d (no double halve)",
+				after, before, before>>1, (before>>1)+1)
+		}
+	})
+
+	t.Run("AlternatingSameStripeHotKeysBothSampled", func(t *testing.T) {
+		f := newTestGroupedCacheFile(16, 4096, 16*4096)
+		c := f.ensureGroupedFrameCache()
+		sk := c.ensureTinyLFU()
+		offsets := groupedCacheOffsets(128)
+		raw := bytes.Repeat([]byte("A"), 128)
+		dst := make([]byte, 0, 128)
+
+		stripeOf := func(start int64) uint64 {
+			return ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
+		}
+		k0 := cb122FrameStart(0)
+		stripe0 := stripeOf(k0)
+		var k1 int64
+		for id := 1; id < 10000; id++ {
+			cand := cb122FrameStart(id)
+			if stripeOf(cand) == stripe0 {
+				k1 = cand
+				break
+			}
+		}
+		if k1 == 0 {
+			t.Fatal("failed to find same-stripe key")
+		}
+		if !c.store(k0, false, 1, offsets, raw, false) || !c.store(k1, false, 1, offsets, raw, false) {
+			t.Fatal("initial stores failed")
+		}
+		for i := 0; i < 128; i++ {
+			if _, _, err, hit := f.groupedFrameCacheReadTo(k0, false, 1, &offsets, 128, 0, dst); err != nil || !hit {
+				t.Fatalf("read k0 failed: hit=%v err=%v", hit, err)
+			}
+			if _, _, err, hit := f.groupedFrameCacheReadTo(k1, false, 1, &offsets, 128, 0, dst); err != nil || !hit {
+				t.Fatalf("read k1 failed: hit=%v err=%v", hit, err)
+			}
+		}
+		est0 := sk.estimate(groupedFrameCacheHash(k0, false))
+		est1 := sk.estimate(groupedFrameCacheHash(k1, false))
+		if est0 < 4 || est1 < 4 {
+			t.Fatalf("alternating same-stripe hot keys under-sampled: est0=%d est1=%d, want both >= 4", est0, est1)
+		}
+	})
+
+	t.Run("RejectedScanDoesNotEvictPeerShardHotFrame", func(t *testing.T) {
+		const frameBytes = 1024
+		const entries = 8
+		budget := int64(4 * frameBytes)
+		f := newTestGroupedCacheFile(entries, frameBytes*2, budget)
+		c := f.ensureGroupedFrameCache()
+		c.ensureTinyLFU()
+		if len(c.shards) < 2 {
+			t.Fatalf("expected >= 2 shards, got %d", len(c.shards))
+		}
+		offsets := groupedCacheOffsets(frameBytes)
+		raw := bytes.Repeat([]byte("P"), frameBytes)
+		dst := make([]byte, 0, frameBytes)
+
+		var shard0Keys []int64
+		var shard1Hot int64
+		for id := 1; len(shard0Keys) < 4 || shard1Hot == 0; id++ {
+			start := cb122FrameStart(id)
+			idx := int(groupedFrameCacheHash(start, false) & uint64(len(c.shards)-1))
+			if idx == 0 && len(shard0Keys) < 4 {
+				shard0Keys = append(shard0Keys, start)
+			} else if idx == 1 && shard1Hot == 0 {
+				shard1Hot = start
+			}
+		}
+		for _, k := range shard0Keys[:3] {
+			if !c.store(k, false, 1, offsets, raw, false) {
+				t.Fatalf("store shard0 key %d failed", k)
+			}
+		}
+		if !c.store(shard1Hot, false, 1, offsets, raw, false) {
+			t.Fatalf("store shard1Hot failed")
+		}
+		for rep := 0; rep < 64; rep++ {
+			for _, k := range shard0Keys[:3] {
+				_, _, _, _ = f.groupedFrameCacheReadTo(k, false, 1, &offsets, frameBytes, 0, dst)
+			}
+			_, _, _, _ = f.groupedFrameCacheReadTo(shard1Hot, false, 1, &offsets, frameBytes, 0, dst)
+		}
+
+		var coldShard0 int64
+		for id := 50000; id < 60000; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				coldShard0 = start
+				break
+			}
+		}
+		if coldShard0 == 0 {
+			t.Fatal("failed to find cold shard0 key")
+		}
+		if admitted := c.store(coldShard0, false, 1, offsets, raw, false); admitted {
+			t.Fatalf("expected cold scan key to be rejected by TinyLFU against hot local victim")
+		}
+		if _, _, err, hit := f.groupedFrameCacheReadTo(shard1Hot, false, 1, &offsets, frameBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("peer shard hot frame was evicted by TinyLFU-rejected scan miss! hit=%v err=%v", hit, err)
+		}
+	})
+
+	t.Run("AdmitFloorInvalidatedOnMembershipChange", func(t *testing.T) {
+		const frameBytes = 1024
+		f := newTestGroupedCacheFile(8, frameBytes*2, int64(8*frameBytes))
+		c := f.ensureGroupedFrameCache()
+		c.ensureTinyLFU()
+		offsets := groupedCacheOffsets(frameBytes)
+		raw := bytes.Repeat([]byte("F"), frameBytes)
+		dst := make([]byte, 0, frameBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 5; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		for _, k := range shard0Keys[:4] {
+			if !c.store(k, false, 1, offsets, raw, false) {
+				t.Fatalf("store %d failed", k)
+			}
+			for rep := 0; rep < 64; rep++ {
+				_, _, _, _ = f.groupedFrameCacheReadTo(k, false, 1, &offsets, frameBytes, 0, dst)
+			}
+		}
+		_ = c.store(shard0Keys[4], false, 1, offsets, raw, false)
+		if freed := c.tryEvictOldestFromShard(0); freed == 0 {
+			t.Fatal("expected tryEvictOldestFromShard(0) to free a frame")
+		}
+		if got := c.shards[0].admitFloor.Load(); got != 0 {
+			t.Fatalf("admitFloor after peer eviction = %d, want 0", got)
+		}
+	})
+}

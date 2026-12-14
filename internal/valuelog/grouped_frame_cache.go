@@ -173,13 +173,17 @@ func (c *groupedFrameCache) metadataBytes() uint64 {
 func (c *groupedFrameCache) recordHit(start int64, verifyCRC bool, wasRef bool) {
 	idx := ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
 	n := c.hitStripes[idx].hits.Add(1)
+	needAdvance := n&(tinyLFUAccessBatch-1) == 0
 	// Always record the first hit after admission/CLOCK-sweep (!wasRef), and
-	// sample 1-in-8 steady-state hot hits so hot entries stay refreshed across
-	// halvings while keeping pure hot-hit fast paths near zero overhead.
-	if !wasRef || n&7 == 0 {
+	// sample ~1-in-8 steady-state hot hits using a Weyl-mixed top-bit predicate
+	// so alternating hot keys in the same stripe never alias onto an unsampled residue.
+	sampled := !wasRef || (((n*0x9e3779b97f4a7c15 ^ uint64(start)*0xbf58476d1ce4e5b9) >> 61) == 0)
+	if sampled || needAdvance {
 		if sk := c.sketch.Load(); sk != nil {
-			sk.increment(groupedFrameCacheHash(start, verifyCRC))
-			if n&(tinyLFUAccessBatch-1) == 0 {
+			if sampled {
+				sk.increment(groupedFrameCacheHash(start, verifyCRC))
+			}
+			if needAdvance {
 				sk.advanceWindow(tinyLFUAccessBatch, c)
 			}
 		}
@@ -1181,9 +1185,8 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 				var victimEst uint8
 				idx, victimRef, victimEst = s.clockVictimLocked(sk)
 				if idx >= 0 && s.cap > 1 && !replaced && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
-					if c.reserveWithPeerEvict(len(raw)) {
-						break
-					}
+					// TinyLFU rejected this cold candidate against the local victim:
+					// do not fall back to peer eviction, which would displace hot peer frames.
 					c.skippedAdmission.Add(1)
 					return false
 				}
@@ -1272,6 +1275,8 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	}
 	slot.valid = true
 	s.liveCount.Add(1)
+	s.admitFloor.Store(0)
+	s.rejectStreak.Store(0)
 	slot.fp.Store(wantFP)
 	slot.mu.Unlock()
 	if releaseZeroPooled != nil {
@@ -1348,6 +1353,8 @@ func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 	freed := len(slot.raw)
 	slot.valid = false
 	s.liveCount.Add(-1)
+	s.admitFloor.Store(0)
+	s.rejectStreak.Store(0)
 	slot.start = 0
 	slot.verifyCRC = false
 	slot.expectedRecordLen = 0
@@ -1451,6 +1458,8 @@ func (s *groupedFrameCacheShard) evictSlotLocked(c *groupedFrameCache, idx int) 
 	buf := slot.buf
 	slot.valid = false
 	s.liveCount.Add(-1)
+	s.admitFloor.Store(0)
+	s.rejectStreak.Store(0)
 	slot.start = 0
 	slot.verifyCRC = false
 	slot.expectedRecordLen = 0

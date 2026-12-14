@@ -169,7 +169,9 @@ func (s *groupedFrameTinyLFU) estimate(h uint64) uint8 {
 }
 
 // advanceWindow adds a batched access count and triggers atomic halving when
-// the aging window (10 * width accesses) elapses.
+// the aging window (10 * width accesses) elapses. Rechecks the threshold after
+// acquiring halving and subtracts one window while preserving concurrent excess
+// accesses so two concurrent threshold crossers never double-halve one window.
 func (s *groupedFrameTinyLFU) advanceWindow(delta uint64, c *groupedFrameCache) {
 	if s == nil || delta == 0 {
 		return
@@ -182,7 +184,16 @@ func (s *groupedFrameTinyLFU) advanceWindow(delta uint64, c *groupedFrameCache) 
 	}
 	defer s.halving.Store(false)
 
-	s.accesses.Store(0)
+	for {
+		cur := s.accesses.Load()
+		if cur < s.resetThreshold {
+			return
+		}
+		next := cur - s.resetThreshold
+		if s.accesses.CompareAndSwap(cur, next) {
+			break
+		}
+	}
 	s.halve(c)
 }
 

@@ -192,3 +192,146 @@ func TestBuildCOWPrebuiltBulkChunkedEmptyInlineParity(t *testing.T) {
 		}
 	}
 }
+
+func w7MergeAssertOracle(t *testing.T, label string, tailRuns []cowBulkRun, pb *COWPrebuiltBulk) {
+	t.Helper()
+	wantMap := make(map[string]cowValue)
+	total := 0
+	for _, r := range tailRuns {
+		total += len(r.entries)
+		for _, e := range r.entries {
+			wantMap[e.key] = e.value
+		}
+	}
+	total += len(pb.entries)
+	for _, e := range pb.entries {
+		wantMap[e.key] = e.value
+	}
+	got := cowBulkMergePrebuiltDisjoint(tailRuns, pb, total)
+	wantKeys := make([]string, 0, len(wantMap))
+	for k := range wantMap {
+		wantKeys = append(wantKeys, k)
+	}
+	slices.Sort(wantKeys)
+	if len(got) != len(wantKeys) {
+		t.Fatalf("%s: len(got)=%d want %d", label, len(got), len(wantKeys))
+	}
+	for i, k := range wantKeys {
+		if got[i].key != k || got[i].value != wantMap[k] {
+			t.Fatalf("%s: [%d] got=(%q,%q) want=(%q,%q)", label, i, got[i].key, got[i].value, k, wantMap[k])
+		}
+	}
+}
+
+func TestW7MergePartialDisjointPrefixSuffixAndTombstones(t *testing.T) {
+	makeEntries := func(keys []string, runIdx int, tombstoneMod int) []cowDeltaEntry {
+		slices.Sort(keys)
+		keys = slices.Compact(keys)
+		out := make([]cowDeltaEntry, len(keys))
+		for i, k := range keys {
+			flags := byte(node.FlagInline)
+			var val []byte
+			if tombstoneMod > 0 && (i+runIdx)%tombstoneMod == 0 {
+				flags = byte(node.FlagTombstone)
+			} else {
+				val = []byte(fmt.Sprintf("v-r%d-%d", runIdx, i))
+			}
+			out[i] = cowDeltaEntry{
+				key: k,
+				value: cowEncodeValue(COWMutation{
+					Key:   []byte(k),
+					Value: val,
+					Flags: flags,
+				}),
+			}
+		}
+		return out
+	}
+
+	t.Run("PartialDisjointHeadAndTailWithTombstones", func(t *testing.T) {
+		// Run 0: completely disjoint early run
+		// Run 1: partial disjoint leading prefix + overlap middle (with live values)
+		// Run 2: overlap middle (tombstones shadowing run 1)
+		// Run 3: overlap middle (live values resurrecting tombstones) + partial disjoint suffix
+		// Run 4 (prebuilt): completely disjoint late run
+		r0 := makeEntries([]string{"a000", "a001", "a002", "a003"}, 0, 0)
+		r1 := makeEntries([]string{"b000", "b001", "b002", "m001", "m002", "m003", "m004"}, 1, 0)
+		r2 := makeEntries([]string{"m001", "m002", "m005", "m006"}, 2, 1) // all tombstones
+		r3 := makeEntries([]string{"m002", "m004", "m006", "x001", "x002", "x003"}, 3, 2)
+		r4 := makeEntries([]string{"z000", "z001", "z002"}, 4, 0)
+
+		tail := []cowBulkRun{
+			{entries: r0, minKey: r0[0].key, maxKey: r0[len(r0)-1].key},
+			{entries: r1, minKey: r1[0].key, maxKey: r1[len(r1)-1].key},
+			{entries: r2, minKey: r2[0].key, maxKey: r2[len(r2)-1].key},
+			{entries: r3, minKey: r3[0].key, maxKey: r3[len(r3)-1].key},
+		}
+		pb := &COWPrebuiltBulk{entries: r4, minKey: r4[0].key, maxKey: r4[len(r4)-1].key}
+		w7MergeAssertOracle(t, "partial-head-tail-tombstones", tail, pb)
+	})
+
+	t.Run("SharedPrefix8BAnd16BTieBreaking", func(t *testing.T) {
+		// Keys sharing 8-byte, 16-byte, and 24-byte prefixes (matching age_1
+		// secondary index keys with identical age prefix and differing docIDs).
+		rng := rand.New(rand.NewSource(20261214))
+		buckets := []string{
+			"idx0001_age00025_",
+			"idx0001_age00025_doc0000_",
+			"idx0001_age00026_",
+			"idx0001_age00026_doc0000_",
+		}
+		for _, numRuns := range []int{2, 3, 4, 6, 8, 9, 12} {
+			for trial := 0; trial < 15; trial++ {
+				tail := make([]cowBulkRun, numRuns-1)
+				for r := 0; r < numRuns-1; r++ {
+					n := 1 + rng.Intn(80)
+					keys := make([]string, n)
+					for i := 0; i < n; i++ {
+						b := buckets[rng.Intn(len(buckets))]
+						keys[i] = fmt.Sprintf("%s%08d", b, rng.Intn(120))
+					}
+					ents := makeEntries(keys, r, 3)
+					tail[r] = cowBulkRun{entries: ents, minKey: ents[0].key, maxKey: ents[len(ents)-1].key}
+				}
+				pbKeys := make([]string, 1+rng.Intn(80))
+				for i := range pbKeys {
+					b := buckets[rng.Intn(len(buckets))]
+					pbKeys[i] = fmt.Sprintf("%s%08d", b, 200+rng.Intn(120))
+				}
+				pbEnts := makeEntries(pbKeys, numRuns-1, 4)
+				pb := &COWPrebuiltBulk{entries: pbEnts, minKey: pbEnts[0].key, maxKey: pbEnts[len(pbEnts)-1].key}
+				w7MergeAssertOracle(t, fmt.Sprintf("tie-runs=%d-trial=%d", numRuns, trial), tail, pb)
+			}
+		}
+	})
+
+	t.Run("PartialOverlapSlidingWindowProperty", func(t *testing.T) {
+		// Simulate 2..16 concurrent producers with staggered overlapping windows
+		// (exercising prefix trimming, suffix trimming, 1/2/3/4/8/K-way merges,
+		// and bursts exceeding cowMergePrefBatch=32).
+		rng := rand.New(rand.NewSource(90210))
+		for _, numRuns := range []int{2, 3, 4, 5, 7, 8, 9, 12} {
+			for trial := 0; trial < 10; trial++ {
+				perm := rng.Perm(numRuns)
+				allRuns := make([][]cowDeltaEntry, numRuns)
+				for r := 0; r < numRuns; r++ {
+					windowStart := perm[r] * 40
+					n := 1 + rng.Intn(100)
+					keys := make([]string, n)
+					for i := 0; i < n; i++ {
+						keys[i] = fmt.Sprintf("w-%06d", windowStart+rng.Intn(90))
+					}
+					allRuns[r] = makeEntries(keys, r, 5)
+				}
+				tail := make([]cowBulkRun, numRuns-1)
+				for r := 0; r < numRuns-1; r++ {
+					ents := allRuns[r]
+					tail[r] = cowBulkRun{entries: ents, minKey: ents[0].key, maxKey: ents[len(ents)-1].key}
+				}
+				last := allRuns[numRuns-1]
+				pb := &COWPrebuiltBulk{entries: last, minKey: last[0].key, maxKey: last[len(last)-1].key}
+				w7MergeAssertOracle(t, fmt.Sprintf("window-runs=%d-trial=%d", numRuns, trial), tail, pb)
+			}
+		}
+	})
+}

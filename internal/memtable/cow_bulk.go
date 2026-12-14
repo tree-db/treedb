@@ -9,9 +9,9 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	btree "treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // Bounded tiered sorted-run front buffer for raw (non-ordered) COWWriter /
@@ -1125,14 +1125,60 @@ func cowKeyPrefix8At(s string, skip int) uint64 {
 // cowMergeTieLoserBeats resolves loser-tree precedence when lKey and wKey have
 // identical 8-byte prefixes at skip: returns lKey < wKey || (loser > w && lKey == wKey).
 func cowMergeTieLoserBeats(lKey, wKey string, skip, loser, w int) bool {
-	if len(lKey) >= skip+8 && len(wKey) >= skip+8 {
-		ls := lKey[skip+8:]
-		ws := wKey[skip+8:]
-		return ls < ws || (loser > w && ls == ws)
+	need8 := skip + 8
+	if len(lKey) >= need8 && len(wKey) >= need8 {
+		ls := lKey[need8:]
+		ws := wKey[need8:]
+		if len(ls) >= 8 && len(ws) >= 8 {
+			pL := binary.BigEndian.Uint64(unsafe.Slice(unsafe.StringData(ls), 8))
+			pW := binary.BigEndian.Uint64(unsafe.Slice(unsafe.StringData(ws), 8))
+			if pL != pW {
+				return pL < pW
+			}
+			ls = ls[8:]
+			ws = ws[8:]
+		}
+		if loser > w {
+			return ls <= ws
+		}
+		return ls < ws
 	}
 	ls := lKey[skip:]
 	ws := wKey[skip:]
-	return ls < ws || (loser > w && ls == ws)
+	if loser > w {
+		return ls <= ws
+	}
+	return ls < ws
+}
+
+const cowMergePrefBatch = 32
+
+func cowFillPrefixBuf(dst *[cowMergePrefBatch]uint64, entries []cowDeltaEntry, base, skip int) int {
+	n := len(entries) - base
+	if n > cowMergePrefBatch {
+		n = cowMergePrefBatch
+	}
+	src := entries[base : base+n]
+	needLen := skip + 8
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		s0, s1, s2, s3 := src[i].key, src[i+1].key, src[i+2].key, src[i+3].key
+		if len(s0) >= needLen && len(s1) >= needLen && len(s2) >= needLen && len(s3) >= needLen {
+			dst[i] = binary.BigEndian.Uint64(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s0)), skip)), 8))
+			dst[i+1] = binary.BigEndian.Uint64(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s1)), skip)), 8))
+			dst[i+2] = binary.BigEndian.Uint64(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s2)), skip)), 8))
+			dst[i+3] = binary.BigEndian.Uint64(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s3)), skip)), 8))
+		} else {
+			dst[i] = cowKeyPrefix8At(s0, skip)
+			dst[i+1] = cowKeyPrefix8At(s1, skip)
+			dst[i+2] = cowKeyPrefix8At(s2, skip)
+			dst[i+3] = cowKeyPrefix8At(s3, skip)
+		}
+	}
+	for ; i < n; i++ {
+		dst[i] = cowKeyPrefix8At(src[i].key, skip)
+	}
+	return n
 }
 
 // cowBulkMergePrebuiltDisjoint compacts tailRuns (oldest..newest) plus a
@@ -1142,9 +1188,11 @@ func cowMergeTieLoserBeats(lKey, wKey string, skip, loser, w int) bool {
 // When all runs are pairwise strictly disjoint in key range (either already in
 // ascending order or after sorting the <= cowBulkMaxRuns+1 run indices by
 // minKey), it concatenates runs via O(N) slice copy with zero per-entry key
-// comparisons. Otherwise it merges them via a zero-alloc fixed-stack
-// prefix-accelerated tournament loser tree with newest-run-wins tie-breaking
-// so any internal duplicates among older tailRuns remain exact.
+// comparisons. Otherwise it strips any strictly disjoint leading prefixes and
+// trailing suffixes via bulk copy, then merges the remaining overlapping window
+// via a zero-alloc fixed-stack prefix-buffered merge (specialized for 2-, 4-,
+// and 8-way overlaps) with newest-run-wins tie-breaking so any internal
+// duplicates among older tailRuns remain exact.
 func cowBulkMergePrebuiltDisjoint(
 	tailRuns []cowBulkRun,
 	prebuilt *COWPrebuiltBulk,
@@ -1215,11 +1263,127 @@ func cowBulkMergePrebuiltDisjoint(
 		return merged[:off]
 	}
 
-	// Every key k across all runs satisfies globalMin <= k <= globalMax, so
-	// lcp(globalMin, globalMax) is a guaranteed common prefix of all keys.
-	globalMin := minKeys[order[0]]
+	merged := make([]cowDeltaEntry, mergeMaxLen)
+	outLen := 0
+
+	// Partial disjoint prefix & suffix bulk-copy fast paths: peel off any
+	// leading runs/prefixes strictly less than the second-smallest minKey and
+	// any trailing runs/suffixes strictly greater than the second-largest maxKey.
+	var dropped [cowBulkMaxRuns + 1]bool
+	activeCount := numRuns
+	for headOrd := 0; headOrd < numRuns-1; {
+		r := order[headOrd]
+		nextMin := minKeys[order[headOrd+1]]
+		if maxKeys[r] < nextMin {
+			outLen += copy(merged[outLen:], entries[r])
+			dropped[r] = true
+			activeCount--
+			headOrd++
+			continue
+		}
+		if minKeys[r] < nextMin {
+			es := entries[r]
+			lo, hi := 1, len(es)
+			for lo < hi {
+				mid := lo + (hi-lo)>>1
+				if es[mid].key < nextMin {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			outLen += copy(merged[outLen:], es[:lo])
+			entries[r] = es[lo:]
+			minKeys[r] = entries[r][0].key
+		}
+		break
+	}
+
+	var suffixSlices [cowBulkMaxRuns + 1][]cowDeltaEntry
+	suffixCount := 0
+	for activeCount > 1 {
+		maxRun := -1
+		var maxK, secondMaxK string
+		hasSecond := false
+		for r := 0; r < numRuns; r++ {
+			if dropped[r] {
+				continue
+			}
+			mk := maxKeys[r]
+			if maxRun < 0 || mk > maxK {
+				if maxRun >= 0 {
+					secondMaxK = maxK
+					hasSecond = true
+				}
+				maxRun = r
+				maxK = mk
+			} else if !hasSecond || mk > secondMaxK {
+				secondMaxK = mk
+				hasSecond = true
+			}
+		}
+		if !hasSecond || maxK <= secondMaxK {
+			break
+		}
+		if minKeys[maxRun] > secondMaxK {
+			suffixSlices[suffixCount] = entries[maxRun]
+			suffixCount++
+			dropped[maxRun] = true
+			activeCount--
+			continue
+		}
+		es := entries[maxRun]
+		lo, hi := 1, len(es)
+		for lo < hi {
+			mid := lo + (hi-lo)>>1
+			if es[mid].key <= secondMaxK {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		suffixSlices[suffixCount] = es[lo:]
+		suffixCount++
+		entries[maxRun] = es[:lo]
+		maxKeys[maxRun] = es[lo-1].key
+		break
+	}
+
+	// Compact surviving active runs while strictly preserving ascending
+	// original run indices so newest-run-wins precedence (a > b) stays exact.
+	if activeCount < numRuns {
+		dstIdx := 0
+		for r := 0; r < numRuns; r++ {
+			if !dropped[r] {
+				entries[dstIdx] = entries[r]
+				minKeys[dstIdx] = minKeys[r]
+				maxKeys[dstIdx] = maxKeys[r]
+				dstIdx++
+			}
+		}
+		numRuns = activeCount
+	}
+
+	appendSuffixes := func() []cowDeltaEntry {
+		for i := suffixCount - 1; i >= 0; i-- {
+			outLen += copy(merged[outLen:], suffixSlices[i])
+		}
+		return merged[:outLen]
+	}
+
+	if numRuns == 1 {
+		outLen += copy(merged[outLen:], entries[0])
+		return appendSuffixes()
+	}
+
+	// Every remaining key k satisfies globalMin <= k <= globalMax, so
+	// lcp(globalMin, globalMax) is a guaranteed common prefix of the overlap.
+	globalMin := minKeys[0]
 	globalMax := maxKeys[0]
 	for i := 1; i < numRuns; i++ {
+		if minKeys[i] < globalMin {
+			globalMin = minKeys[i]
+		}
 		if maxKeys[i] > globalMax {
 			globalMax = maxKeys[i]
 		}
@@ -1233,38 +1397,94 @@ func cowBulkMergePrebuiltDisjoint(
 		skip++
 	}
 
-	// Fast path 3: direct 2-way merge with inline uint64 prefix comparisons.
+	// Fast path 3: prefix-buffered 2-way merge with burst copy.
 	if numRuns == 2 {
 		r0 := entries[0]
 		r1 := entries[1]
-		merged := make([]cowDeltaEntry, mergeMaxLen)
-		outLen := 0
+		var pb0, pb1 [cowMergePrefBatch]uint64
 		i0, i1 := 0, 0
-		e0, e1 := r0[0], r1[0]
-		p0 := cowKeyPrefix8At(e0.key, skip)
-		p1 := cowKeyPrefix8At(e1.key, skip)
+		off0, end0 := 0, cowFillPrefixBuf(&pb0, r0, 0, skip)
+		off1, end1 := 0, cowFillPrefixBuf(&pb1, r1, 0, skip)
+		p0, p1 := pb0[0], pb1[0]
 		for {
 			if p0 < p1 {
-				merged[outLen] = e0
+				if off0+1 < end0 && pb0[off0+1] < p1 {
+					start0 := i0
+					off0 += 2
+					i0 += 2
+					for {
+						for off0 < end0 && pb0[off0] < p1 {
+							off0++
+							i0++
+						}
+						if off0 < end0 || i0 >= len(r0) {
+							break
+						}
+						end0 = cowFillPrefixBuf(&pb0, r0, i0, skip)
+						off0 = 0
+					}
+					outLen += copy(merged[outLen:], r0[start0:i0])
+					if i0 >= len(r0) {
+						outLen += copy(merged[outLen:], r1[i1:])
+						return appendSuffixes()
+					}
+					p0 = pb0[off0]
+					continue
+				}
+				merged[outLen] = r0[i0]
 				outLen++
 				i0++
-				if i0 >= len(r0) {
+				off0++
+				if off0 < end0 {
+					p0 = pb0[off0]
+				} else if i0 < len(r0) {
+					end0 = cowFillPrefixBuf(&pb0, r0, i0, skip)
+					off0 = 0
+					p0 = pb0[0]
+				} else {
 					outLen += copy(merged[outLen:], r1[i1:])
-					return merged[:outLen]
+					return appendSuffixes()
 				}
-				e0 = r0[i0]
-				p0 = cowKeyPrefix8At(e0.key, skip)
 			} else if p0 > p1 {
-				merged[outLen] = e1
+				if off1+1 < end1 && pb1[off1+1] < p0 {
+					start1 := i1
+					off1 += 2
+					i1 += 2
+					for {
+						for off1 < end1 && pb1[off1] < p0 {
+							off1++
+							i1++
+						}
+						if off1 < end1 || i1 >= len(r1) {
+							break
+						}
+						end1 = cowFillPrefixBuf(&pb1, r1, i1, skip)
+						off1 = 0
+					}
+					outLen += copy(merged[outLen:], r1[start1:i1])
+					if i1 >= len(r1) {
+						outLen += copy(merged[outLen:], r0[i0:])
+						return appendSuffixes()
+					}
+					p1 = pb1[off1]
+					continue
+				}
+				merged[outLen] = r1[i1]
 				outLen++
 				i1++
-				if i1 >= len(r1) {
+				off1++
+				if off1 < end1 {
+					p1 = pb1[off1]
+				} else if i1 < len(r1) {
+					end1 = cowFillPrefixBuf(&pb1, r1, i1, skip)
+					off1 = 0
+					p1 = pb1[0]
+				} else {
 					outLen += copy(merged[outLen:], r0[i0:])
-					return merged[:outLen]
+					return appendSuffixes()
 				}
-				e1 = r1[i1]
-				p1 = cowKeyPrefix8At(e1.key, skip)
 			} else {
+				e0, e1 := r0[i0], r1[i1]
 				var k0, k1 string
 				if len(e0.key) >= skip+8 && len(e1.key) >= skip+8 {
 					k0, k1 = e0.key[skip+8:], e1.key[skip+8:]
@@ -1275,79 +1495,101 @@ func cowBulkMergePrebuiltDisjoint(
 					merged[outLen] = e0
 					outLen++
 					i0++
-					if i0 >= len(r0) {
+					off0++
+					if off0 < end0 {
+						p0 = pb0[off0]
+					} else if i0 < len(r0) {
+						end0 = cowFillPrefixBuf(&pb0, r0, i0, skip)
+						off0 = 0
+						p0 = pb0[0]
+					} else {
 						outLen += copy(merged[outLen:], r1[i1:])
-						return merged[:outLen]
+						return appendSuffixes()
 					}
-					e0 = r0[i0]
-					p0 = cowKeyPrefix8At(e0.key, skip)
 				} else if k0 > k1 {
 					merged[outLen] = e1
 					outLen++
 					i1++
-					if i1 >= len(r1) {
+					off1++
+					if off1 < end1 {
+						p1 = pb1[off1]
+					} else if i1 < len(r1) {
+						end1 = cowFillPrefixBuf(&pb1, r1, i1, skip)
+						off1 = 0
+						p1 = pb1[0]
+					} else {
 						outLen += copy(merged[outLen:], r0[i0:])
-						return merged[:outLen]
+						return appendSuffixes()
 					}
-					e1 = r1[i1]
-					p1 = cowKeyPrefix8At(e1.key, skip)
 				} else {
 					// Equal key: run 1 (newer) wins and shadows run 0.
 					merged[outLen] = e1
 					outLen++
 					i0++
+					off0++
 					i1++
-					if i0 >= len(r0) {
+					off1++
+					if off0 < end0 {
+						p0 = pb0[off0]
+					} else if i0 < len(r0) {
+						end0 = cowFillPrefixBuf(&pb0, r0, i0, skip)
+						off0 = 0
+						p0 = pb0[0]
+					} else {
 						outLen += copy(merged[outLen:], r1[i1:])
-						return merged[:outLen]
+						return appendSuffixes()
 					}
-					if i1 >= len(r1) {
+					if off1 < end1 {
+						p1 = pb1[off1]
+					} else if i1 < len(r1) {
+						end1 = cowFillPrefixBuf(&pb1, r1, i1, skip)
+						off1 = 0
+						p1 = pb1[0]
+					} else {
 						outLen += copy(merged[outLen:], r0[i0:])
-						return merged[:outLen]
+						return appendSuffixes()
 					}
-					e0 = r0[i0]
-					p0 = cowKeyPrefix8At(e0.key, skip)
-					e1 = r1[i1]
-					p1 = cowKeyPrefix8At(e1.key, skip)
 				}
 			}
 		}
 	}
 
 	// Overlapping runs: zero-alloc fixed-stack tournament loser tree
-	// accelerated by an L1-resident uint64 key-prefix array at offset skip.
+	// accelerated by batched L1-resident uint64 key-prefix lookahead buffers.
 	// Total order: (exhausted, key asc, runIdx desc) so equal keys across older
 	// tailRuns always emit the highest-precedence (newest) run first, and any
 	// shadowed older duplicates arrive immediately after and are skipped.
-	var curEntry [cowBulkMaxRuns + 1]cowDeltaEntry
+	var prefBuf [cowBulkMaxRuns + 1][cowMergePrefBatch]uint64
+	var prefOff [cowBulkMaxRuns + 1]int
+	var prefEnd [cowBulkMaxRuns + 1]int
 	var curPrefix [cowBulkMaxRuns + 1]uint64
 	var pos [cowBulkMaxRuns + 1]int
 	var tree [cowBulkMaxRuns + 1]int
+	var treePref [cowBulkMaxRuns + 1]uint64
 	for i := 0; i < numRuns; i++ {
-		e := entries[i][0]
-		curEntry[i] = e
-		curPrefix[i] = cowKeyPrefix8At(e.key, skip)
+		prefEnd[i] = cowFillPrefixBuf(&prefBuf[i], entries[i], 0, skip)
+		curPrefix[i] = prefBuf[i][0]
 		tree[i] = -1
 	}
 
 	for r := 0; r < numRuns; r++ {
 		w := r
 		wPref := curPrefix[w]
-		wKey := curEntry[w].key
 		p := (numRuns + r) >> 1
 		for p > 0 {
 			loser := tree[p]
 			if loser < 0 {
 				tree[p] = w
+				treePref[p] = wPref
 				w = -1
 				break
 			}
-			lPref := curPrefix[loser]
-			if lPref < wPref || (lPref == wPref && cowMergeTieLoserBeats(curEntry[loser].key, wKey, skip, loser, w)) {
+			lPref := treePref[p]
+			if lPref < wPref || (lPref == wPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
 				tree[p] = w
+				treePref[p] = wPref
 				w = loser
 				wPref = lPref
-				wKey = curEntry[loser].key
 			}
 			p >>= 1
 		}
@@ -1356,93 +1598,471 @@ func cowBulkMergePrebuiltDisjoint(
 		}
 	}
 
-	merged := make([]cowDeltaEntry, mergeMaxLen)
-	outLen := 0
 	var lastKey string
 	var lastPref uint64
+	hasLast := false
 
 	w := tree[0]
-	if numRuns == 8 {
+	if numRuns == 4 {
+		// Emit first element before loop to eliminate outLen/hasLast checks in hot loop.
+		{
+			e := entries[w][0]
+			merged[outLen] = e
+			outLen++
+			lastKey = e.key
+			lastPref = curPrefix[w]
+			hasLast = true
+			pos[w] = 1
+			pOff := 1
+			if pOff < prefEnd[w] {
+				prefOff[w] = pOff
+				wPref := prefBuf[w][pOff]
+				curPrefix[w] = wPref
+				p1 := (4 + w) >> 1
+				loser1 := tree[p1]
+				lPref1 := treePref[p1]
+				if lPref1 != wPref {
+					nw, nwp := w, wPref
+					nl, nlp := loser1, lPref1
+					if lPref1 < wPref {
+						nw, nwp = loser1, lPref1
+						nl, nlp = w, wPref
+					}
+					tree[p1] = nl
+					treePref[p1] = nlp
+					w = nw
+					wPref = nwp
+				} else if cowMergeTieLoserBeats(entries[loser1][pos[loser1]].key, entries[w][pos[w]].key, skip, loser1, w) {
+					tree[p1] = w
+					treePref[p1] = wPref
+					w = loser1
+					wPref = lPref1
+				}
+				loser2 := tree[1]
+				lPref2 := treePref[1]
+				if lPref2 != wPref {
+					nw := w
+					nl, nlp := loser2, lPref2
+					if lPref2 < wPref {
+						nw = loser2
+						nl, nlp = w, wPref
+					}
+					tree[1] = nl
+					treePref[1] = nlp
+					w = nw
+				} else if cowMergeTieLoserBeats(entries[loser2][pos[loser2]].key, entries[w][pos[w]].key, skip, loser2, w) {
+					tree[1] = w
+					treePref[1] = wPref
+					w = loser2
+				}
+			} else {
+				p := (4 + w) >> 1
+				w = -1
+				var remPref uint64
+				for p > 0 {
+					loser := tree[p]
+					if loser >= 0 {
+						lPref := treePref[p]
+						if w < 0 {
+							tree[p] = -1
+							w = loser
+							remPref = lPref
+						} else if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
+							tree[p] = w
+							treePref[p] = remPref
+							w = loser
+							remPref = lPref
+						}
+					}
+					p >>= 1
+				}
+				goto generalLoop
+			}
+		}
 		for {
-			e := curEntry[w]
+			runEntries := entries[w]
+			curIdx := pos[w]
+			e := runEntries[curIdx]
 			wPref := curPrefix[w]
-			if outLen == 0 || wPref != lastPref || e.key != lastKey {
+			if wPref != lastPref || e.key != lastKey {
 				merged[outLen] = e
 				outLen++
 				lastKey = e.key
 				lastPref = wPref
 			}
-			runEntries := entries[w]
-			idx := pos[w] + 1
-			if idx >= len(runEntries) {
-				pos[w] = idx
-				// First run exhausted; replay exhaustion and finish in general loop.
-				p := (8 + w) >> 1
+			idx := curIdx + 1
+			pos[w] = idx
+			pOff := prefOff[w] + 1
+			if pOff < prefEnd[w] {
+				prefOff[w] = pOff
+				wPref = prefBuf[w][pOff]
+			} else if idx < len(runEntries) {
+				prefEnd[w] = cowFillPrefixBuf(&prefBuf[w], runEntries, idx, skip)
+				prefOff[w] = 0
+				pOff = 0
+				wPref = prefBuf[w][0]
+			} else {
+				p := (4 + w) >> 1
 				w = -1
 				var remPref uint64
-				var remKey string
 				for p > 0 {
 					loser := tree[p]
 					if loser >= 0 {
+						lPref := treePref[p]
 						if w < 0 {
 							tree[p] = -1
 							w = loser
-							remPref = curPrefix[loser]
-							remKey = curEntry[loser].key
-						} else {
-							lPref := curPrefix[loser]
-							if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(curEntry[loser].key, remKey, skip, loser, w)) {
-								tree[p] = w
-								w = loser
-								remPref = lPref
-								remKey = curEntry[loser].key
-							}
+							remPref = lPref
+						} else if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
+							tree[p] = w
+							treePref[p] = remPref
+							w = loser
+							remPref = lPref
 						}
 					}
 					p >>= 1
 				}
 				break
 			}
-			nextEntry := runEntries[idx]
-			wKey := nextEntry.key
-			wPref = cowKeyPrefix8At(wKey, skip)
-			pos[w] = idx
-			curEntry[w] = nextEntry
 			curPrefix[w] = wPref
 
-			// Single-pass 3-level loser tree replay using L1-resident uint64
-			// key prefixes. Zero double comparisons on losses; string bytes
-			// are touched only on exact 8-byte prefix ties.
+			origW := w
+			p1 := (4 + w) >> 1
+			loser1 := tree[p1]
+			lPref1 := treePref[p1]
+			if lPref1 != wPref {
+				nw, nwp := w, wPref
+				nl, nlp := loser1, lPref1
+				if lPref1 < wPref {
+					nw, nwp = loser1, lPref1
+					nl, nlp = w, wPref
+				}
+				tree[p1] = nl
+				treePref[p1] = nlp
+				w = nw
+				wPref = nwp
+			} else if cowMergeTieLoserBeats(entries[loser1][pos[loser1]].key, runEntries[idx].key, skip, loser1, w) {
+				tree[p1] = w
+				treePref[p1] = wPref
+				w = loser1
+				wPref = lPref1
+			}
+			loser2 := tree[1]
+			lPref2 := treePref[1]
+			if lPref2 != wPref {
+				nw := w
+				nl, nlp := loser2, lPref2
+				if lPref2 < wPref {
+					nw = loser2
+					nl, nlp = w, wPref
+				}
+				tree[1] = nl
+				treePref[1] = nlp
+				w = nw
+			} else if cowMergeTieLoserBeats(entries[loser2][pos[loser2]].key, entries[w][pos[w]].key, skip, loser2, w) {
+				tree[1] = w
+				treePref[1] = wPref
+				w = loser2
+			}
+
+			if w == origW {
+				boundPref := lPref1
+				if lPref2 < boundPref {
+					boundPref = lPref2
+				}
+				pEnd := prefEnd[w]
+				if wPref < boundPref && pOff+1 < pEnd && prefBuf[w][pOff+1] < boundPref {
+					startIdx := idx
+					prevPref := prefBuf[w][pOff+1]
+					pOff += 2
+					idx += 2
+					for {
+						for pOff < pEnd && prefBuf[w][pOff] < boundPref {
+							prevPref = prefBuf[w][pOff]
+							pOff++
+							idx++
+						}
+						if pOff < pEnd || idx >= len(runEntries) {
+							break
+						}
+						pEnd = cowFillPrefixBuf(&prefBuf[w], runEntries, idx, skip)
+						pOff = 0
+					}
+					outLen += copy(merged[outLen:], runEntries[startIdx:idx])
+					lastKey = runEntries[idx-1].key
+					lastPref = prevPref
+					pos[w] = idx
+					prefOff[w] = pOff
+					prefEnd[w] = pEnd
+					if idx >= len(runEntries) {
+						p := p1
+						w = -1
+						var remPref uint64
+						for p > 0 {
+							loser := tree[p]
+							if loser >= 0 {
+								lPref := treePref[p]
+								if w < 0 {
+									tree[p] = -1
+									w = loser
+									remPref = lPref
+								} else if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
+									tree[p] = w
+									treePref[p] = remPref
+									w = loser
+									remPref = lPref
+								}
+							}
+							p >>= 1
+						}
+						break
+					}
+					wPref = prefBuf[w][pOff]
+					curPrefix[w] = wPref
+					if lPref1 != wPref {
+						nw, nwp := w, wPref
+						nl, nlp := loser1, lPref1
+						if lPref1 < wPref {
+							nw, nwp = loser1, lPref1
+							nl, nlp = w, wPref
+						}
+						tree[p1] = nl
+						treePref[p1] = nlp
+						w = nw
+						wPref = nwp
+					} else if cowMergeTieLoserBeats(entries[loser1][pos[loser1]].key, runEntries[idx].key, skip, loser1, w) {
+						tree[p1] = w
+						treePref[p1] = wPref
+						w = loser1
+						wPref = lPref1
+					}
+					if lPref2 != wPref {
+						nw := w
+						nl, nlp := loser2, lPref2
+						if lPref2 < wPref {
+							nw = loser2
+							nl, nlp = w, wPref
+						}
+						tree[1] = nl
+						treePref[1] = nlp
+						w = nw
+					} else if cowMergeTieLoserBeats(entries[loser2][pos[loser2]].key, entries[w][pos[w]].key, skip, loser2, w) {
+						tree[1] = w
+						treePref[1] = wPref
+						w = loser2
+					}
+				}
+			}
+		}
+	} else if numRuns == 8 {
+		// Emit first element before loop to eliminate outLen/hasLast checks in hot loop.
+		{
+			e := entries[w][0]
+			merged[outLen] = e
+			outLen++
+			lastKey = e.key
+			lastPref = curPrefix[w]
+			hasLast = true
+			pos[w] = 1
+			pOff := 1
+			if pOff < prefEnd[w] {
+				prefOff[w] = pOff
+				wPref := prefBuf[w][pOff]
+				curPrefix[w] = wPref
+				p1 := (8 + w) >> 1
+				loser1 := tree[p1]
+				lPref1 := treePref[p1]
+				if lPref1 != wPref {
+					nw, nwp := w, wPref
+					nl, nlp := loser1, lPref1
+					if lPref1 < wPref {
+						nw, nwp = loser1, lPref1
+						nl, nlp = w, wPref
+					}
+					tree[p1] = nl
+					treePref[p1] = nlp
+					w = nw
+					wPref = nwp
+				} else if cowMergeTieLoserBeats(entries[loser1][pos[loser1]].key, entries[w][pos[w]].key, skip, loser1, w) {
+					tree[p1] = w
+					treePref[p1] = wPref
+					w = loser1
+					wPref = lPref1
+				}
+				p2 := p1 >> 1
+				loser2 := tree[p2]
+				lPref2 := treePref[p2]
+				if lPref2 != wPref {
+					nw, nwp := w, wPref
+					nl, nlp := loser2, lPref2
+					if lPref2 < wPref {
+						nw, nwp = loser2, lPref2
+						nl, nlp = w, wPref
+					}
+					tree[p2] = nl
+					treePref[p2] = nlp
+					w = nw
+					wPref = nwp
+				} else if cowMergeTieLoserBeats(entries[loser2][pos[loser2]].key, entries[w][pos[w]].key, skip, loser2, w) {
+					tree[p2] = w
+					treePref[p2] = wPref
+					w = loser2
+					wPref = lPref2
+				}
+				loser3 := tree[1]
+				lPref3 := treePref[1]
+				if lPref3 != wPref {
+					nw := w
+					nl, nlp := loser3, lPref3
+					if lPref3 < wPref {
+						nw = loser3
+						nl, nlp = w, wPref
+					}
+					tree[1] = nl
+					treePref[1] = nlp
+					w = nw
+				} else if cowMergeTieLoserBeats(entries[loser3][pos[loser3]].key, entries[w][pos[w]].key, skip, loser3, w) {
+					tree[1] = w
+					treePref[1] = wPref
+					w = loser3
+				}
+			} else {
+				p := (8 + w) >> 1
+				w = -1
+				var remPref uint64
+				for p > 0 {
+					loser := tree[p]
+					if loser >= 0 {
+						lPref := treePref[p]
+						if w < 0 {
+							tree[p] = -1
+							w = loser
+							remPref = lPref
+						} else if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
+							tree[p] = w
+							treePref[p] = remPref
+							w = loser
+							remPref = lPref
+						}
+					}
+					p >>= 1
+				}
+				goto generalLoop
+			}
+		}
+		for {
+			runEntries := entries[w]
+			curIdx := pos[w]
+			e := runEntries[curIdx]
+			wPref := curPrefix[w]
+			if wPref != lastPref || e.key != lastKey {
+				merged[outLen] = e
+				outLen++
+				lastKey = e.key
+				lastPref = wPref
+			}
+			idx := curIdx + 1
+			pos[w] = idx
+			pOff := prefOff[w] + 1
+			if pOff < prefEnd[w] {
+				prefOff[w] = pOff
+				wPref = prefBuf[w][pOff]
+			} else if idx < len(runEntries) {
+				prefEnd[w] = cowFillPrefixBuf(&prefBuf[w], runEntries, idx, skip)
+				prefOff[w] = 0
+				pOff = 0
+				wPref = prefBuf[w][0]
+			} else {
+				// First run exhausted; replay exhaustion and finish in general loop.
+				p := (8 + w) >> 1
+				w = -1
+				var remPref uint64
+				for p > 0 {
+					loser := tree[p]
+					if loser >= 0 {
+						lPref := treePref[p]
+						if w < 0 {
+							tree[p] = -1
+							w = loser
+							remPref = lPref
+						} else if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
+							tree[p] = w
+							treePref[p] = remPref
+							w = loser
+							remPref = lPref
+						}
+					}
+					p >>= 1
+				}
+				break
+			}
+			curPrefix[w] = wPref
+
+			// Branchless-CMOV 3-level loser tree replay using treePref (zero
+			// indirect curPrefix loads and zero branch mispredictions on
+			// distinct 8-byte prefixes).
 			origW := w
 			p1 := (8 + w) >> 1
 			loser1 := tree[p1]
-			lPref1 := curPrefix[loser1]
-			if lPref1 < wPref || (lPref1 == wPref && cowMergeTieLoserBeats(curEntry[loser1].key, wKey, skip, loser1, w)) {
+			lPref1 := treePref[p1]
+			if lPref1 != wPref {
+				nw, nwp := w, wPref
+				nl, nlp := loser1, lPref1
+				if lPref1 < wPref {
+					nw, nwp = loser1, lPref1
+					nl, nlp = w, wPref
+				}
+				tree[p1] = nl
+				treePref[p1] = nlp
+				w = nw
+				wPref = nwp
+			} else if cowMergeTieLoserBeats(entries[loser1][pos[loser1]].key, runEntries[idx].key, skip, loser1, w) {
 				tree[p1] = w
+				treePref[p1] = wPref
 				w = loser1
 				wPref = lPref1
-				wKey = curEntry[loser1].key
 			}
 			p2 := p1 >> 1
 			loser2 := tree[p2]
-			lPref2 := curPrefix[loser2]
-			if lPref2 < wPref || (lPref2 == wPref && cowMergeTieLoserBeats(curEntry[loser2].key, wKey, skip, loser2, w)) {
+			lPref2 := treePref[p2]
+			if lPref2 != wPref {
+				nw, nwp := w, wPref
+				nl, nlp := loser2, lPref2
+				if lPref2 < wPref {
+					nw, nwp = loser2, lPref2
+					nl, nlp = w, wPref
+				}
+				tree[p2] = nl
+				treePref[p2] = nlp
+				w = nw
+				wPref = nwp
+			} else if cowMergeTieLoserBeats(entries[loser2][pos[loser2]].key, entries[w][pos[w]].key, skip, loser2, w) {
 				tree[p2] = w
+				treePref[p2] = wPref
 				w = loser2
 				wPref = lPref2
-				wKey = curEntry[loser2].key
 			}
 			loser3 := tree[1]
-			lPref3 := curPrefix[loser3]
-			if lPref3 < wPref || (lPref3 == wPref && cowMergeTieLoserBeats(curEntry[loser3].key, wKey, skip, loser3, w)) {
+			lPref3 := treePref[1]
+			if lPref3 != wPref {
+				nw := w
+				nl, nlp := loser3, lPref3
+				if lPref3 < wPref {
+					nw = loser3
+					nl, nlp = w, wPref
+				}
+				tree[1] = nl
+				treePref[1] = nlp
+				w = nw
+			} else if cowMergeTieLoserBeats(entries[loser3][pos[loser3]].key, entries[w][pos[w]].key, skip, loser3, w) {
 				tree[1] = w
+				treePref[1] = wPref
 				w = loser3
 			}
 
-			// Dominant-suffix burst copy: when origW beat all 3 ancestors and
-			// at least two consecutive entries strictly precede min(lPref1..3),
-			// bulk-copy the entire winning burst in one memmove.
-			if w == origW && idx+1 < len(runEntries) {
+			// Dominant-suffix burst copy using L1-resident prefBuf (zero extra
+			// key pointer chases when keys are interleaved).
+			if w == origW {
 				boundPref := lPref1
 				if lPref2 < boundPref {
 					boundPref = lPref2
@@ -1450,87 +2070,135 @@ func cowBulkMergePrebuiltDisjoint(
 				if lPref3 < boundPref {
 					boundPref = lPref3
 				}
-				if wPref < boundPref && cowKeyPrefix8At(runEntries[idx+1].key, skip) < boundPref {
+				pEnd := prefEnd[w]
+				if wPref < boundPref && pOff+1 < pEnd && prefBuf[w][pOff+1] < boundPref {
 					startIdx := idx
+					prevPref := prefBuf[w][pOff+1]
+					pOff += 2
 					idx += 2
-					for idx < len(runEntries) && cowKeyPrefix8At(runEntries[idx].key, skip) < boundPref {
-						idx++
+					for {
+						for pOff < pEnd && prefBuf[w][pOff] < boundPref {
+							prevPref = prefBuf[w][pOff]
+							pOff++
+							idx++
+						}
+						if pOff < pEnd || idx >= len(runEntries) {
+							break
+						}
+						pEnd = cowFillPrefixBuf(&prefBuf[w], runEntries, idx, skip)
+						pOff = 0
 					}
 					outLen += copy(merged[outLen:], runEntries[startIdx:idx])
-					lastEntry := runEntries[idx-1]
-					lastKey = lastEntry.key
-					lastPref = cowKeyPrefix8At(lastKey, skip)
+					lastKey = runEntries[idx-1].key
+					lastPref = prevPref
 					pos[w] = idx
+					prefOff[w] = pOff
+					prefEnd[w] = pEnd
 					if idx >= len(runEntries) {
 						p := p1
 						w = -1
 						var remPref uint64
-						var remKey string
 						for p > 0 {
 							loser := tree[p]
 							if loser >= 0 {
+								lPref := treePref[p]
 								if w < 0 {
 									tree[p] = -1
 									w = loser
-									remPref = curPrefix[loser]
-									remKey = curEntry[loser].key
-								} else {
-									lPref := curPrefix[loser]
-									if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(curEntry[loser].key, remKey, skip, loser, w)) {
-										tree[p] = w
-										w = loser
-										remPref = lPref
-										remKey = curEntry[loser].key
-									}
+									remPref = lPref
+								} else if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
+									tree[p] = w
+									treePref[p] = remPref
+									w = loser
+									remPref = lPref
 								}
 							}
 							p >>= 1
 						}
 						break
 					}
-					nextEntry = runEntries[idx]
-					wKey = nextEntry.key
-					wPref = cowKeyPrefix8At(wKey, skip)
-					curEntry[w] = nextEntry
+					wPref = prefBuf[w][pOff]
 					curPrefix[w] = wPref
-					if lPref1 < wPref || (lPref1 == wPref && cowMergeTieLoserBeats(curEntry[loser1].key, wKey, skip, loser1, w)) {
+					if lPref1 != wPref {
+						nw, nwp := w, wPref
+						nl, nlp := loser1, lPref1
+						if lPref1 < wPref {
+							nw, nwp = loser1, lPref1
+							nl, nlp = w, wPref
+						}
+						tree[p1] = nl
+						treePref[p1] = nlp
+						w = nw
+						wPref = nwp
+					} else if cowMergeTieLoserBeats(entries[loser1][pos[loser1]].key, runEntries[idx].key, skip, loser1, w) {
 						tree[p1] = w
+						treePref[p1] = wPref
 						w = loser1
 						wPref = lPref1
-						wKey = curEntry[loser1].key
 					}
-					if lPref2 < wPref || (lPref2 == wPref && cowMergeTieLoserBeats(curEntry[loser2].key, wKey, skip, loser2, w)) {
+					if lPref2 != wPref {
+						nw, nwp := w, wPref
+						nl, nlp := loser2, lPref2
+						if lPref2 < wPref {
+							nw, nwp = loser2, lPref2
+							nl, nlp = w, wPref
+						}
+						tree[p2] = nl
+						treePref[p2] = nlp
+						w = nw
+						wPref = nwp
+					} else if cowMergeTieLoserBeats(entries[loser2][pos[loser2]].key, entries[w][pos[w]].key, skip, loser2, w) {
 						tree[p2] = w
+						treePref[p2] = wPref
 						w = loser2
 						wPref = lPref2
-						wKey = curEntry[loser2].key
 					}
-					if lPref3 < wPref || (lPref3 == wPref && cowMergeTieLoserBeats(curEntry[loser3].key, wKey, skip, loser3, w)) {
+					if lPref3 != wPref {
+						nw := w
+						nl, nlp := loser3, lPref3
+						if lPref3 < wPref {
+							nw = loser3
+							nl, nlp = w, wPref
+						}
+						tree[1] = nl
+						treePref[1] = nlp
+						w = nw
+					} else if cowMergeTieLoserBeats(entries[loser3][pos[loser3]].key, entries[w][pos[w]].key, skip, loser3, w) {
 						tree[1] = w
+						treePref[1] = wPref
 						w = loser3
 					}
 				}
 			}
 		}
 	}
+generalLoop:
 	for w >= 0 {
-		e := curEntry[w]
+		runEntries := entries[w]
+		curIdx := pos[w]
+		e := runEntries[curIdx]
 		wPref := curPrefix[w]
-		if outLen == 0 || wPref != lastPref || e.key != lastKey {
+		if !hasLast || wPref != lastPref || e.key != lastKey {
 			merged[outLen] = e
 			outLen++
 			lastKey = e.key
 			lastPref = wPref
+			hasLast = true
 		}
-		runEntries := entries[w]
-		idx := pos[w] + 1
+		idx := curIdx + 1
+		pos[w] = idx
 		p := (numRuns + w) >> 1
-		if idx < len(runEntries) {
-			nextEntry := runEntries[idx]
-			wKey := nextEntry.key
-			wPref = cowKeyPrefix8At(wKey, skip)
-			pos[w] = idx
-			curEntry[w] = nextEntry
+		pOff := prefOff[w] + 1
+		if pOff < prefEnd[w] || idx < len(runEntries) {
+			if pOff < prefEnd[w] {
+				prefOff[w] = pOff
+				wPref = prefBuf[w][pOff]
+			} else {
+				prefEnd[w] = cowFillPrefixBuf(&prefBuf[w], runEntries, idx, skip)
+				prefOff[w] = 0
+				pOff = 0
+				wPref = prefBuf[w][0]
+			}
 			curPrefix[w] = wPref
 
 			origW := w
@@ -1540,12 +2208,12 @@ func cowBulkMergePrebuiltDisjoint(
 			for p > 0 {
 				loser := tree[p]
 				if loser >= 0 {
-					lPref := curPrefix[loser]
-					if lPref < wPref || (lPref == wPref && cowMergeTieLoserBeats(curEntry[loser].key, wKey, skip, loser, w)) {
+					lPref := treePref[p]
+					if lPref < wPref || (lPref == wPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
 						tree[p] = w
+						treePref[p] = wPref
 						w = loser
 						wPref = lPref
-						wKey = curEntry[loser].key
 						stillOrig = false
 					} else if stillOrig {
 						if !hasBound || lPref < boundPref {
@@ -1562,33 +2230,43 @@ func cowBulkMergePrebuiltDisjoint(
 					outLen += copy(merged[outLen:], runEntries[idx:])
 					break
 				}
-				if idx+1 < len(runEntries) && wPref < boundPref && cowKeyPrefix8At(runEntries[idx+1].key, skip) < boundPref {
+				pEnd := prefEnd[origW]
+				if wPref < boundPref && pOff+1 < pEnd && prefBuf[origW][pOff+1] < boundPref {
 					startIdx := idx
+					prevPref := prefBuf[origW][pOff+1]
+					pOff += 2
 					idx += 2
-					for idx < len(runEntries) && cowKeyPrefix8At(runEntries[idx].key, skip) < boundPref {
-						idx++
+					for {
+						for pOff < pEnd && prefBuf[origW][pOff] < boundPref {
+							prevPref = prefBuf[origW][pOff]
+							pOff++
+							idx++
+						}
+						if pOff < pEnd || idx >= len(runEntries) {
+							break
+						}
+						pEnd = cowFillPrefixBuf(&prefBuf[origW], runEntries, idx, skip)
+						pOff = 0
 					}
 					outLen += copy(merged[outLen:], runEntries[startIdx:idx])
-					lastEntry := runEntries[idx-1]
-					lastKey = lastEntry.key
-					lastPref = cowKeyPrefix8At(lastKey, skip)
+					lastKey = runEntries[idx-1].key
+					lastPref = prevPref
 					pos[origW] = idx
+					prefOff[origW] = pOff
+					prefEnd[origW] = pEnd
 					p = (numRuns + origW) >> 1
 					if idx < len(runEntries) {
-						nextEntry = runEntries[idx]
-						wKey = nextEntry.key
-						wPref = cowKeyPrefix8At(wKey, skip)
-						curEntry[origW] = nextEntry
+						wPref = prefBuf[origW][pOff]
 						curPrefix[origW] = wPref
 						for p > 0 {
 							loser := tree[p]
 							if loser >= 0 {
-								lPref := curPrefix[loser]
-								if lPref < wPref || (lPref == wPref && cowMergeTieLoserBeats(curEntry[loser].key, wKey, skip, loser, w)) {
+								lPref := treePref[p]
+								if lPref < wPref || (lPref == wPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
 									tree[p] = w
+									treePref[p] = wPref
 									w = loser
 									wPref = lPref
-									wKey = curEntry[loser].key
 								}
 							}
 							p >>= 1
@@ -1596,23 +2274,19 @@ func cowBulkMergePrebuiltDisjoint(
 					} else {
 						w = -1
 						var remPref uint64
-						var remKey string
 						for p > 0 {
 							loser := tree[p]
 							if loser >= 0 {
+								lPref := treePref[p]
 								if w < 0 {
 									tree[p] = -1
 									w = loser
-									remPref = curPrefix[loser]
-									remKey = curEntry[loser].key
-								} else {
-									lPref := curPrefix[loser]
-									if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(curEntry[loser].key, remKey, skip, loser, w)) {
-										tree[p] = w
-										w = loser
-										remPref = lPref
-										remKey = curEntry[loser].key
-									}
+									remPref = lPref
+								} else if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
+									tree[p] = w
+									treePref[p] = remPref
+									w = loser
+									remPref = lPref
 								}
 							}
 							p >>= 1
@@ -1621,33 +2295,28 @@ func cowBulkMergePrebuiltDisjoint(
 				}
 			}
 		} else {
-			pos[w] = idx
 			w = -1
 			var remPref uint64
-			var remKey string
 			for p > 0 {
 				loser := tree[p]
 				if loser >= 0 {
+					lPref := treePref[p]
 					if w < 0 {
 						tree[p] = -1
 						w = loser
-						remPref = curPrefix[loser]
-						remKey = curEntry[loser].key
-					} else {
-						lPref := curPrefix[loser]
-						if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(curEntry[loser].key, remKey, skip, loser, w)) {
-							tree[p] = w
-							w = loser
-							remPref = lPref
-							remKey = curEntry[loser].key
-						}
+						remPref = lPref
+					} else if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(entries[loser][pos[loser]].key, entries[w][pos[w]].key, skip, loser, w)) {
+						tree[p] = w
+						treePref[p] = remPref
+						w = loser
+						remPref = lPref
 					}
 				}
 				p >>= 1
 			}
 		}
 	}
-	return merged[:outLen]
+	return appendSuffixes()
 }
 
 // cowDeltaScanMergedWithBulk performs a zero-allocation k-way streaming merge

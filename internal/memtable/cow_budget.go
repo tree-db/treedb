@@ -461,6 +461,20 @@ func (b *COWBudget) Stats() COWStats {
 }
 func (b *COWBudget) Limits() COWLimits { return b.limits }
 
+// MaintenanceReservedBytes returns the parent budget capacity reserved for
+// the dedicated physical-maintenance child partition, or 0 if none exists.
+func (b *COWBudget) MaintenanceReservedBytes() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.maintenance == nil {
+		return 0
+	}
+	return b.maintenance.limits.MaxInFlightBytes
+}
+
 // MaintenanceUsage samples usage and the maintenance child's refund sequence.
 // The sequence is a wake witness and is separate from current accounting.
 func (b *COWBudget) MaintenanceUsage() (totalBytes, refunds uint64) {

@@ -584,7 +584,7 @@ func TestCOWGenerationBurstDefer_NeverDefersUnsafeStates(t *testing.T) {
 		}
 	})
 
-	t.Run("non_durable_or_non_external_command_wal_never_defers", func(t *testing.T) {
+	t.Run("non_external_command_wal_or_wal_over_limit_never_defers", func(t *testing.T) {
 		cache, _ := nativeDurableBridgeFixtureWithLimits(t, cowGenBurstDeferTestLimits())
 		if err := cache.Set([]byte("k-profile"), []byte("v-profile")); err != nil {
 			t.Fatal(err)
@@ -599,9 +599,11 @@ func TestCOWGenerationBurstDefer_NeverDefersUnsafeStates(t *testing.T) {
 
 		origExternal := cache.externalCommandWAL
 		origRelaxed := cache.relaxedSync
+		origMaxWAL := cache.autoCheckpointWorkerMaxWALBytes.Load()
 		defer func() {
 			cache.externalCommandWAL = origExternal
 			cache.relaxedSync = origRelaxed
+			cache.autoCheckpointWorkerMaxWALBytes.Store(origMaxWAL)
 		}()
 
 		cache.externalCommandWAL = false
@@ -612,9 +614,19 @@ func TestCOWGenerationBurstDefer_NeverDefersUnsafeStates(t *testing.T) {
 
 		cache.externalCommandWAL = true
 		cache.relaxedSync = true
-		if delay, ok := cowGenerationDurableBurstDeferRemaining(cache); ok || delay != 0 {
-			t.Fatalf("relaxedSync=true must never defer: ok=%v delay=%v", ok, delay)
+		if delay, ok := cowGenerationDurableBurstDeferRemaining(cache); !ok || delay <= 0 {
+			t.Fatalf("externalCommandWAL=true && relaxedSync=true should defer while within headroom and WAL ceiling: ok=%v delay=%v", ok, delay)
 		}
+
+		// Exceeding configured MaxWALBytes must immediately cancel burst deferral
+		// so WAL disk growth remains bounded.
+		cache.SetAutoCheckpointWALBytesHook(func() int64 { return 64 << 20 })
+		cache.autoCheckpointWorkerMaxWALBytes.Store(32 << 20)
+		if delay, ok := cowGenerationDurableBurstDeferRemaining(cache); ok || delay != 0 {
+			t.Fatalf("WAL bytes >= MaxWALBytes must cancel deferral: ok=%v delay=%v", ok, delay)
+		}
+		cache.autoCheckpointWorkerMaxWALBytes.Store(origMaxWAL)
+		cache.SetAutoCheckpointWALBytesHook(func() int64 { return 0 })
 
 		cache.externalCommandWAL = false
 		cache.relaxedSync = true
@@ -792,8 +804,8 @@ func TestCOWGenerationBurstDefer_NoWALFastDoesNotDeferAndDrainsViaPressureLoop(t
 	})
 }
 
-func TestCOWGenerationBurstDefer_RelaxedDoesNotDeferAndDrainsViaAutoCheckpointLoop(t *testing.T) {
-	t.Run("direct_state_machine_never_defers_active_burst", func(t *testing.T) {
+func TestCOWGenerationBurstDefer_RelaxedDefersActiveBurstThenDrainsAndRecovers(t *testing.T) {
+	t.Run("direct_state_machine_defers_active_burst_and_cancels_on_wal_ceiling", func(t *testing.T) {
 		cache, backend := nativeRelaxedBridgeFixtureWithLimits(t, cowGenBurstDeferTestLimits())
 		if !cache.externalCommandWAL || !cache.relaxedSync {
 			t.Fatalf("expected command_wal_relaxed flags (externalCommandWAL=true, relaxedSync=true), got externalCommandWAL=%v relaxedSync=%v",
@@ -818,22 +830,35 @@ func TestCOWGenerationBurstDefer_RelaxedDoesNotDeferAndDrainsViaAutoCheckpointLo
 		}
 
 		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
-		if delay, ok := cowGenerationDurableBurstDeferRemaining(cache); ok || delay != 0 {
-			t.Fatalf("command_wal_relaxed must not defer frozen COW generation drains: ok=%v delay=%v", ok, delay)
+		if delay, ok := cowGenerationDurableBurstDeferRemaining(cache); !ok || delay <= 0 {
+			t.Fatalf("command_wal_relaxed should defer frozen COW generation drains during active burst: ok=%v delay=%v", ok, delay)
 		}
 
 		var state cowGenerationPressureLoopState
 		defer state.stop()
 		state.onFlushSignal(cache)
-		if state.burstDeferred || state.retryCh != nil {
-			t.Fatalf("command_wal_relaxed must drain promptly without arming burst deferral: burstDeferred=%v retryCh=%v",
+		if !state.burstDeferred || state.retryCh == nil {
+			t.Fatalf("command_wal_relaxed expected burst deferral armed: burstDeferred=%v retryCh=%v",
 				state.burstDeferred, state.retryCh != nil)
 		}
-		if got := deferredCount.Load(); got != 0 {
-			t.Fatalf("expected 0 burst deferrals for command_wal_relaxed, got %d", got)
+		if got := deferredCount.Load(); got != 1 {
+			t.Fatalf("expected 1 burst deferral for command_wal_relaxed, got %d", got)
+		}
+		if got := drainCount.Load(); got != 0 {
+			t.Fatalf("expected 0 immediate drains during active burst, got %d", got)
+		}
+
+		// Crossing MaxWALBytes must immediately cancel deferral and drain so WAL
+		// growth remains bounded.
+		cache.SetAutoCheckpointWALBytesHook(func() int64 { return 128 << 20 })
+		cache.autoCheckpointWorkerMaxWALBytes.Store(64 << 20)
+		state.onFlushSignal(cache)
+		if state.burstDeferred || state.retryCh != nil {
+			t.Fatalf("command_wal_relaxed must cancel deferral when WAL >= MaxWALBytes: burstDeferred=%v retryCh=%v",
+				state.burstDeferred, state.retryCh != nil)
 		}
 		if got := drainCount.Load(); got != 1 {
-			t.Fatalf("expected immediate drain for command_wal_relaxed, got %d", got)
+			t.Fatalf("expected immediate drain once WAL >= MaxWALBytes, got %d", got)
 		}
 		if got, err := backend.Get([]byte("k-relaxed-direct")); err != nil || string(got) != "v-relaxed-direct" {
 			t.Fatalf("backend k-relaxed-direct=%q err=%v", got, err)
@@ -843,7 +868,7 @@ func TestCOWGenerationBurstDefer_RelaxedDoesNotDeferAndDrainsViaAutoCheckpointLo
 		}
 	})
 
-	t.Run("auto_checkpoint_loop_drains_promptly_during_active_burst", func(t *testing.T) {
+	t.Run("auto_checkpoint_loop_defers_during_burst_drains_on_quiet_and_reopens", func(t *testing.T) {
 		cache, backend := nativeRelaxedBridgeFixtureWithLimits(t, cowGenBurstDeferTestLimits())
 		if !cache.externalCommandWAL || !cache.relaxedSync {
 			t.Fatalf("expected command_wal_relaxed flags (externalCommandWAL=true, relaxedSync=true), got externalCommandWAL=%v relaxedSync=%v",
@@ -871,16 +896,17 @@ func TestCOWGenerationBurstDefer_RelaxedDoesNotDeferAndDrainsViaAutoCheckpointLo
 			}
 		}
 		var deferredCount atomic.Int32
+		deferredCh := make(chan struct{}, 2)
 		cache.testOnCOWGenerationBurstDeferred = func() {
 			deferredCount.Add(1)
+			select {
+			case deferredCh <- struct{}{}:
+			default:
+			}
 		}
 
 		stopBurst := startActiveForegroundBurstRefresher(cache)
 		defer stopBurst()
-
-		if delay, ok := cowGenerationDurableBurstDeferRemaining(cache); ok || delay != 0 {
-			t.Fatalf("command_wal_relaxed must not defer during active burst: ok=%v delay=%v", ok, delay)
-		}
 
 		cache.StartAutoCheckpoint(0, 1<<40, 0)
 		if !cache.autoCheckpointOn.Load() || cache.cowPressureDrainOn.Load() {
@@ -890,26 +916,84 @@ func TestCOWGenerationBurstDefer_RelaxedDoesNotDeferAndDrainsViaAutoCheckpointLo
 		cache.nativeGenerationFlushCh <- struct{}{}
 
 		select {
+		case <-deferredCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("autoCheckpointLoop did not defer command_wal_relaxed generation during active burst")
+		}
+		time.Sleep(60 * time.Millisecond)
+		if got := drainCount.Load(); got != 0 {
+			t.Fatalf("relaxed generation drained during active burst: count=%d", got)
+		}
+
+		// Stop foreground writes; the armed quiet timer must drain promptly.
+		stopBurst()
+		select {
 		case <-entered:
 		case <-time.After(3 * time.Second):
-			t.Fatal("autoCheckpointLoop did not drain command_wal_relaxed generation during active burst")
+			t.Fatal("autoCheckpointLoop did not drain command_wal_relaxed generation after burst went quiet")
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if err := cache.cow.prefix.WaitAccepted(ctx, through); err != nil {
-			t.Fatalf("command_wal_relaxed generation flush did not complete during active burst: %v", err)
+			t.Fatalf("command_wal_relaxed generation flush did not complete after quiet window: %v", err)
 		}
-		stopBurst()
 
-		if got := deferredCount.Load(); got != 0 {
-			t.Fatalf("expected 0 burst deferrals for command_wal_relaxed, got %d", got)
+		if got := deferredCount.Load(); got == 0 {
+			t.Fatalf("expected >=1 burst deferrals for command_wal_relaxed, got %d", got)
 		}
 		if got := drainCount.Load(); got == 0 {
-			t.Fatal("expected generation pressure drain to run for command_wal_relaxed")
+			t.Fatal("expected generation pressure drain to run for command_wal_relaxed after quiet window")
 		}
 		if got, err := backend.Get([]byte("k-relaxed-burst")); err != nil || string(got) != "v-relaxed-burst" {
 			t.Fatalf("backend k-relaxed-burst=%q err=%v", got, err)
+		}
+		dir := backend.Dir()
+		if err := cache.Close(); err != nil {
+			t.Fatalf("checked Close: %v", err)
+		}
+		if err := backend.Close(); err != nil {
+			t.Fatalf("backend Close: %v", err)
+		}
+
+		reopened, err := backenddb.Open(backenddb.Options{
+			Dir:                    dir,
+			CommandWAL:             true,
+			Durability:             backenddb.DurabilityWALOnRelaxed,
+			DisableBackgroundPrune: true,
+		})
+		if err != nil {
+			t.Fatalf("reopen relaxed backend: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		if got, err := reopened.Get([]byte("k-relaxed-burst")); err != nil || string(got) != "v-relaxed-burst" {
+			t.Fatalf("reopened k-relaxed-burst=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("explicit_checkpoint_suppresses_redundant_idle_auto_checkpoint", func(t *testing.T) {
+		cache, _ := nativeRelaxedBridgeFixtureWithLimits(t, cowGenBurstDeferTestLimits())
+		cache.testSkipVlogCheckpointKick = true
+		const idle = 40 * time.Millisecond
+		// Simulate stale covered WAL bytes still reported until deferred cleanup runs.
+		cache.SetAutoCheckpointWALBytesHook(func() int64 {
+			return cache.minIdleCheckpointWALBytes() + (64 << 10)
+		})
+		cache.StartAutoCheckpoint(0, 1<<40, idle)
+
+		if err := cache.Set([]byte("k-explicit"), []byte("v-explicit")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		// Age lastForegroundWriteUnixNano past idle; because Checkpoint() just
+		// completed, the idle cooldown must suppress a redundant idle checkpoint.
+		cache.lastForegroundWriteUnixNano.Store(time.Now().Add(-time.Second).UnixNano())
+		time.Sleep(withRaceTimeout(4 * idle))
+		if got := cache.autoCheckpointCount.Load(); got != 0 {
+			t.Fatalf("redundant idle auto-checkpoint fired after explicit Checkpoint: count=%d reason=%q",
+				got, autoCheckpointReasonString(cache.autoCheckpointLastReason.Load()))
 		}
 		if err := cache.Close(); err != nil {
 			t.Fatalf("checked Close: %v", err)

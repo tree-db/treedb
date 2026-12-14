@@ -313,11 +313,15 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Explicit checkpoints must drain already-queued asynchronous semantic
-	// cleanup before acquiring flushMu so unretained cuts retired by prior
-	// writes (e.g. InsertBatch right before Checkpoint) refund their
-	// maintenance budget before PrepareAcceptedSnapshot admission.
-	if mode == cowCheckpointMaterialization || mode == cowCheckpointDeferCommandWALCleanup {
+	// Explicit checkpoints and pressure drains must drain already-queued
+	// asynchronous semantic cleanup before acquiring flushMu so unretained cuts
+	// retired by prior writes or flushes refund their budget before admission
+	// or pressure rechecks. Never join semantic cleanup while holding flushMu
+	// because flushLoop may contend on flushMu for flushAll.
+	if mode == cowCheckpointMaterialization ||
+		mode == cowCheckpointDeferCommandWALCleanup ||
+		mode == cowReservationPressureMaterialization ||
+		(mode == cowSynchronousPressureMaterialization && projected == nil) {
 		if err := db.joinPendingSemanticCleanupBeforeCheckpoint(ctx); err != nil {
 			return err
 		}
@@ -329,7 +333,12 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 			return err
 		}
 	}
-	defer db.flushMu.Unlock()
+	flushLocked := true
+	defer func() {
+		if flushLocked {
+			db.flushMu.Unlock()
+		}
+	}()
 	if db.closing.Load() {
 		return errDBClosing
 	}
@@ -357,6 +366,35 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 			}
 		}
 	} else if waitedForFlushMu && mode == cowSynchronousPressureMaterialization && projected == nil {
+		// If the previous flushMu holder (e.g. autoCheckpoint or background
+		// pressure drain) just retired generations and queued semantic cleanup
+		// before releasing flushMu, release flushMu briefly to join those
+		// refunds before deciding whether a second synchronous flush is needed.
+		if db.cow.hasPendingSemanticCleanup() {
+			db.flushMu.Unlock()
+			flushLocked = false
+			if err := db.joinPendingSemanticCleanupBeforeCheckpoint(ctx); err != nil {
+				return err
+			}
+			observed, obsErr := db.cow.nativeProducerPressureState()
+			if obsErr == nil {
+				limits := db.cow.budget.Limits()
+				if !observed.underPressure(limits) {
+					return nil
+				}
+				if db.nativePressureDrainEnabled() && !observed.nonReservationPressure(limits) && !observed.hardBytesPressure(limits) {
+					db.signalNativeReservationFlush(observed, limits)
+					return nil
+				}
+			}
+			if err := lockCheckpointMutexContext(ctx, &db.flushMu); err != nil {
+				return err
+			}
+			flushLocked = true
+			if db.closing.Load() {
+				return errDBClosing
+			}
+		}
 		observed, obsErr := db.cow.nativeProducerPressureState()
 		if obsErr == nil {
 			limits := db.cow.budget.Limits()
@@ -614,6 +652,14 @@ func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic
 	}
 	db.persistValueLogRIDWatermark()
 	if !automatic && !pressureOnly {
+		// Record explicit checkpoint completion time so an idle auto-checkpoint
+		// timer that expired during the explicit checkpoint (or while caller-
+		// deferred command-WAL cleanup is finishing) respects the idle cooldown
+		// instead of launching a redundant back-to-back checkpoint.
+		db.autoCheckpointLastUnixNano.Store(time.Now().UnixNano())
+		if db.effectiveWALBytes() <= 0 {
+			db.autoCheckpointDirtySinceUnixNano.Store(0)
+		}
 		db.ReleaseQuiescentArenas()
 	}
 	return nil

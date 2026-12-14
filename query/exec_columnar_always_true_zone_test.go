@@ -516,6 +516,152 @@ func TestColumnarAlwaysTrueZone_MutationsVisibilityParity(t *testing.T) {
 	}
 }
 
+// TestPreFilterGranule_FallbackCombinedBatchRebuildsActiveOrder guards against
+// reusing a narrower granule's ws.order on a combined part-level fallback batch
+// (e.g., when TREEDB_COLUMN_BLOCK_CACHE_MB=0 causes PreFilterGranule to run per
+// granule and fn to receive the combined surviving part batch).
+func TestPreFilterGranule_FallbackCombinedBatchRebuildsActiveOrder(t *testing.T) {
+	scanCols := []string{"a", "b", "payload"}
+	filterRaw := And(Gt(Field("a"), Lit(Int64Value(0))), Gt(Field("b"), Lit(Int64Value(0))))
+	slotByName := map[string]int{"a": 0, "b": 1, "payload": 2}
+	ce, err := CompileExpr(filterRaw, func(p string) int { return slotByName[p] }, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr: %v", err)
+	}
+	fastPreds, ok := compileColumnarFastFilter(ce)
+	if !ok {
+		t.Fatalf("compileColumnarFastFilter returned false")
+	}
+	zonePreds := []collections.ColumnZonePredicate{
+		{Column: "a", Op: collections.ColumnZoneOpGt, IntVal: 0},
+		{Column: "b", Op: collections.ColumnZoneOpGt, IntVal: 0},
+	}
+	bindColumnarFastPredsToZone(fastPreds, scanCols, zonePreds)
+
+	pf := buildColumnarPreFilterSpec(scanCols, ce, fastPreds, NullSemanticsSQL, 1, false)
+	if pf == nil {
+		t.Fatalf("expected non-nil preFilterSpec")
+	}
+	preFn := pf.makePreFilterGranuleFn(context.Background(), nil, 0, nil)
+
+	// Granule 0: mixed a in {-5, 3}, b in {1, 2} -> neither predicate always-true.
+	g0 := &collections.ProjectedColumnBatch{
+		Rows:       2,
+		PartIdx:    0,
+		Generation: 7,
+		PartID:     11,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "a", Kind: collections.ProjectedColumnInt64, Int64s: []int64{-5, 3}},
+			{Name: "b", Kind: collections.ProjectedColumnInt64, Int64s: []int64{1, 2}},
+		},
+	}
+	keep0, err := preFn(0, g0)
+	if err != nil || !keep0 {
+		t.Fatalf("granule 0 keep=(%v,%v) want (true,nil)", keep0, err)
+	}
+
+	// Granule 1 (last granule): a > 0 is proven always-true (bit 0 set), so ws.order omits pred 0!
+	g1 := &collections.ProjectedColumnBatch{
+		Rows:               2,
+		PartIdx:            0,
+		Generation:         7,
+		PartID:             11,
+		ZonePredicates:     zonePreds,
+		AlwaysTrueZoneMask: 1 << 0,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "a", Kind: collections.ProjectedColumnInt64, Int64s: []int64{4, 5}},
+			{Name: "b", Kind: collections.ProjectedColumnInt64, Int64s: []int64{0, 6}},
+		},
+	}
+	keep1, err := preFn(0, g1)
+	if err != nil || !keep1 {
+		t.Fatalf("granule 1 keep=(%v,%v) want (true,nil)", keep1, err)
+	}
+
+	// Combined part-level fallback batch: AlwaysTrueZoneMask is 0 (part has a=-5!).
+	combined := &collections.ProjectedColumnBatch{
+		Rows:       4,
+		PartIdx:    0,
+		Generation: 7,
+		PartID:     11,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "a", Kind: collections.ProjectedColumnInt64, Int64s: []int64{-5, 3, 4, 5}},
+			{Name: "b", Kind: collections.ProjectedColumnInt64, Int64s: []int64{1, 2, 0, 6}},
+			{Name: "payload", Kind: collections.ProjectedColumnInt64, Int64s: []int64{10, 20, 30, 40}},
+		},
+	}
+	luts, order, cached := pf.consumeCachedActiveLUTs(0, combined)
+	var matched []int
+	if cached {
+		matched = evalColumnarDictFilterMaskWithLUTs(combined, fastPreds, luts, order, nil)
+	} else {
+		var okEval bool
+		matched, okEval = evalColumnarDictFilterMask(combined, fastPreds, nil, nil, NullSemanticsSQL)
+		if !okEval {
+			t.Fatalf("evalColumnarDictFilterMask returned false")
+		}
+	}
+	// Row 0 has a=-5 (MUST be rejected!), Row 2 has b=0 (MUST be rejected!).
+	want := []int{1, 3}
+	if !reflect.DeepEqual(matched, want) {
+		t.Fatalf("combined fallback batch matched=%v want %v (cached=%v order=%v)", matched, want, cached, order)
+	}
+
+	// Also verify dict-predicate case: if pred 0 is a dict pred omitted in granule 1
+	// and never built for the part, consumeCachedActiveLUTs must return cached=false
+	// rather than reusing a nil LUT.
+	dictFilterRaw := And(Gte(Field("d"), Lit(StringValue("2013-07-01"))), Gt(Field("b"), Lit(Int64Value(0))))
+	dictCols := []string{"d", "b", "payload"}
+	dictSlots := map[string]int{"d": 0, "b": 1, "payload": 2}
+	dictCE, err := CompileExpr(dictFilterRaw, func(p string) int { return dictSlots[p] }, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr dict: %v", err)
+	}
+	dictFast, ok := compileColumnarFastFilter(dictCE)
+	if !ok {
+		t.Fatalf("compileColumnarFastFilter dict returned false")
+	}
+	dictZone := []collections.ColumnZonePredicate{
+		{Column: "d", Op: collections.ColumnZoneOpGte, IsString: true, StrVal: "2013-07-01"},
+		{Column: "b", Op: collections.ColumnZoneOpGt, IntVal: 0},
+	}
+	bindColumnarFastPredsToZone(dictFast, dictCols, dictZone)
+	dictPF := buildColumnarPreFilterSpec(dictCols, dictCE, dictFast, NullSemanticsSQL, 1, false)
+	dictPreFn := dictPF.makePreFilterGranuleFn(context.Background(), nil, 0, nil)
+
+	// Granule with d >= '2013-07-01' always-true -> dict LUT for pred 0 is NOT built.
+	dg := &collections.ProjectedColumnBatch{
+		Rows:               2,
+		PartIdx:            1,
+		Generation:         8,
+		PartID:             12,
+		ZonePredicates:     dictZone,
+		AlwaysTrueZoneMask: 1 << 0,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "d", Kind: collections.ProjectedColumnString, Dict: []string{"2013-06-30", "2013-07-05"}, DictCodes: []int64{1, 1}},
+			{Name: "b", Kind: collections.ProjectedColumnInt64, Int64s: []int64{0, 2}},
+		},
+	}
+	if keep, err := dictPreFn(0, dg); err != nil || !keep {
+		t.Fatalf("dict granule keep=(%v,%v) want (true,nil)", keep, err)
+	}
+	// Combined batch does NOT have bit 0 set -> must return cached=false so caller builds dict LUT.
+	dictCombined := &collections.ProjectedColumnBatch{
+		Rows:       2,
+		PartIdx:    1,
+		Generation: 8,
+		PartID:     12,
+		Columns: []collections.ProjectedColumnSlice{
+			{Name: "d", Kind: collections.ProjectedColumnString, Dict: []string{"2013-06-30", "2013-07-05"}, DictCodes: []int64{0, 1}},
+			{Name: "b", Kind: collections.ProjectedColumnInt64, Int64s: []int64{1, 2}},
+			{Name: "payload", Kind: collections.ProjectedColumnInt64, Int64s: []int64{10, 20}},
+		},
+	}
+	if _, _, cached := dictPF.consumeCachedActiveLUTs(0, dictCombined); cached {
+		t.Fatalf("expected cached=false when active dict predicate LUT was not built")
+	}
+}
+
 func BenchmarkColumnar_Q36Shape_AlwaysTrueAndPreFilterGranule(b *testing.B) {
 	// 10 parts × 32,768 rows = 327,680 rows (8 interior sorted parts + 1 boundary + 1 pruned).
 	col, cleanup := buildAlwaysTrueZoneQueryCollection(b, 10, 32768, true)

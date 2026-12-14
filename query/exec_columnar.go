@@ -254,6 +254,7 @@ type columnarPreFilterWorkerState struct {
 	lutBufs     [][]uint8
 	luts        [][]uint8
 	order       []int
+	fnOrder     []int // rebuilt per batch in consumeCachedActiveLUTs so fallback combined batches never omit active predicates
 	physStarts  []int // physical start row offset for each kept granule when trackPhysGranules is true
 	partIdx     int
 	gen         uint64
@@ -889,10 +890,12 @@ func (pf *columnarPreFilterSpec) makePreFilterGranuleFn(
 	}
 }
 
-// consumeCachedActiveLUTs returns cached per-part dictionary LUTs and active
-// selectivity order from either PreFilter or PreFilterGranule. Unlike
-// consumeCachedLUTs, it tolerates skipped always-true predicates and preserves
-// the cache across multiple surviving granules of the same part.
+// consumeCachedActiveLUTs returns cached per-part dictionary LUTs and an active
+// evaluation order covering every predicate in pf.fullPreds not guaranteed
+// always-true for batch. Unlike consumeCachedLUTs, it tolerates skipped
+// always-true predicates and preserves cached LUTs across multiple surviving
+// granules of the same part (and when PreFilterGranule falls back to a combined
+// part-level batch whose AlwaysTrueZoneMask is narrower than the last granule's).
 func (pf *columnarPreFilterSpec) consumeCachedActiveLUTs(
 	workerID int,
 	batch *collections.ProjectedColumnBatch,
@@ -907,27 +910,47 @@ func (pf *columnarPreFilterSpec) consumeCachedActiveLUTs(
 	if !ws.granuleMode {
 		ws.valid = false
 	}
-	if len(ws.luts) != len(pf.fullPreds) || len(ws.order) == 0 {
+	if len(ws.luts) != len(pf.fullPreds) {
 		return nil, nil, false
 	}
 	if !validateDictFilterBatch(batch, pf.fullPreds, pf.semantics) {
 		return nil, nil, false
 	}
-	for _, pi := range ws.order {
-		if pi < 0 || pi >= len(pf.fullPreds) {
-			return nil, nil, false
+	// Rebuild active predicate order against batch's own AlwaysTrueZoneMask so
+	// no predicate omitted on a more restrictive granule (e.g. during
+	// PreFilterGranule -> part-level fallback) can ever be dropped.
+	ws.fnOrder = ws.fnOrder[:0]
+	seedIdx := -1
+	if len(ws.order) > 0 {
+		cand := ws.order[0]
+		if cand >= 0 && cand < len(pf.fullPreds) && !fastPredAlwaysTrue(batch, &pf.fullPreds[cand], pf.semantics) {
+			seedIdx = cand
 		}
-		p := &pf.fullPreds[pi]
+	}
+	for i := range pf.fullPreds {
+		p := &pf.fullPreds[i]
 		if fastPredAlwaysTrue(batch, p, pf.semantics) {
 			continue
 		}
 		if isDictPredKind(p.kind) {
-			if len(ws.luts[pi]) != dictColumnLen(&batch.Columns[p.slotIdx]) {
+			if len(ws.luts[i]) != dictColumnLen(&batch.Columns[p.slotIdx]) {
 				return nil, nil, false
 			}
 		}
+		ws.fnOrder = append(ws.fnOrder, i)
 	}
-	return ws.luts, ws.order, true
+	if len(ws.fnOrder) == 0 {
+		return nil, nil, false
+	}
+	if seedIdx >= 0 && ws.fnOrder[0] != seedIdx {
+		for oi := 1; oi < len(ws.fnOrder); oi++ {
+			if ws.fnOrder[oi] == seedIdx {
+				ws.fnOrder[0], ws.fnOrder[oi] = ws.fnOrder[oi], ws.fnOrder[0]
+				break
+			}
+		}
+	}
+	return ws.luts, ws.fnOrder, true
 }
 
 // consumeCachedLUTs returns the per-part dictionary LUTs and selectivity order

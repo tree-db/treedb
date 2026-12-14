@@ -521,32 +521,71 @@ func evalColumnarFastFilterMask(
 	}
 
 	// Build per-predicate dictionary match LUTs once per part (O(dict_size) instead of O(rows)).
-	luts := make([][]uint8, len(preds))
-	for _, i := range active {
+	// Track estimated selectivity (0..100, lower = more selective) to pick the
+	// tightest leading predicate when multiple predicates are active.
+	var lutsStack [16][]uint8
+	var luts [][]uint8
+	if len(preds) <= len(lutsStack) {
+		luts = lutsStack[:len(preds)]
+	} else {
+		luts = make([][]uint8, len(preds))
+	}
+	bestActivePos := 0
+	bestScore := 101
+	for pos, i := range active {
 		p := &preds[i]
-		if !isDictPredKind(p.kind) {
-			continue
-		}
-		col := &batch.Columns[p.slotIdx]
-		dictLen := dictColumnLen(col)
-		var lut []uint8
-		if len(active) == 1 && lutScratch != nil {
-			if cap(*lutScratch) < dictLen {
-				*lutScratch = make([]uint8, dictLen)
+		score := 50
+		if isDictPredKind(p.kind) {
+			col := &batch.Columns[p.slotIdx]
+			dictLen := dictColumnLen(col)
+			var lut []uint8
+			if len(active) == 1 && lutScratch != nil {
+				if cap(*lutScratch) < dictLen {
+					*lutScratch = make([]uint8, dictLen)
+				} else {
+					*lutScratch = (*lutScratch)[:dictLen]
+				}
+				lut = *lutScratch
 			} else {
-				*lutScratch = (*lutScratch)[:dictLen]
+				lut = make([]uint8, dictLen)
 			}
-			lut = *lutScratch
+			hits := buildDictPredLUT(col, p, lut)
+			if hits == 0 {
+				// No dictionary code matches (and NULL/Missing cannot match under
+				// NullSemanticsSQL, guaranteed above when nullable), so the entire
+				// conjunction is impossible for this batch.
+				return dstRows[:0], true
+			}
+			luts[i] = lut
+			score = (hits * 100) / dictLen
 		} else {
-			lut = make([]uint8, dictLen)
+			switch p.kind {
+			case colPredIntEq:
+				score = 1
+			case colPredIntIn:
+				if p.negated {
+					score = 85
+				} else {
+					score = 5
+				}
+			case colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte:
+				score = 30
+			case colPredIntNeq:
+				score = 90
+			}
 		}
-		buildDictPredLUT(col, p, lut)
-		luts[i] = lut
+		if score < bestScore {
+			bestScore = score
+			bestActivePos = pos
+		}
+	}
+	if bestActivePos != 0 {
+		active[0], active[bestActivePos] = active[bestActivePos], active[0]
 	}
 
 	out := dstRows[:0]
 	vis := batch.Visible
-	// Evaluate first active predicate to seed surviving rows, then refine by remaining predicates.
+	// Evaluate most selective active predicate to seed surviving rows, then refine by remaining predicates.
 	p0Idx := active[0]
 	p0 := &preds[p0Idx]
 	col0 := &batch.Columns[p0.slotIdx]
@@ -554,124 +593,173 @@ func evalColumnarFastFilterMask(
 	switch p0.kind {
 	case colPredIntEq:
 		v, vals := p0.intVal, col0.Int64s
-		if !nullable0 {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && vals[r] == v {
+		if !nullable0 && vis == nil {
+			for r, x := range vals {
+				if x == v {
+					out = append(out, r)
+				}
+			}
+		} else if !nullable0 {
+			for r, x := range vals {
+				if vis[r] && x == v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] == v {
+			for r, x := range vals {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && x == v {
 					out = append(out, r)
 				}
 			}
 		}
 	case colPredIntNeq:
 		v, vals := p0.intVal, col0.Int64s
-		if !nullable0 {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && vals[r] != v {
+		if !nullable0 && vis == nil {
+			for r, x := range vals {
+				if x != v {
+					out = append(out, r)
+				}
+			}
+		} else if !nullable0 {
+			for r, x := range vals {
+				if vis[r] && x != v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] != v {
+			for r, x := range vals {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && x != v {
 					out = append(out, r)
 				}
 			}
 		}
 	case colPredIntLt:
 		v, vals := p0.intVal, col0.Int64s
-		if !nullable0 {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && vals[r] < v {
+		if !nullable0 && vis == nil {
+			for r, x := range vals {
+				if x < v {
+					out = append(out, r)
+				}
+			}
+		} else if !nullable0 {
+			for r, x := range vals {
+				if vis[r] && x < v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] < v {
+			for r, x := range vals {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && x < v {
 					out = append(out, r)
 				}
 			}
 		}
 	case colPredIntLte:
 		v, vals := p0.intVal, col0.Int64s
-		if !nullable0 {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && vals[r] <= v {
+		if !nullable0 && vis == nil {
+			for r, x := range vals {
+				if x <= v {
+					out = append(out, r)
+				}
+			}
+		} else if !nullable0 {
+			for r, x := range vals {
+				if vis[r] && x <= v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] <= v {
+			for r, x := range vals {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && x <= v {
 					out = append(out, r)
 				}
 			}
 		}
 	case colPredIntGt:
 		v, vals := p0.intVal, col0.Int64s
-		if !nullable0 {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && vals[r] > v {
+		if !nullable0 && vis == nil {
+			for r, x := range vals {
+				if x > v {
+					out = append(out, r)
+				}
+			}
+		} else if !nullable0 {
+			for r, x := range vals {
+				if vis[r] && x > v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] > v {
+			for r, x := range vals {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && x > v {
 					out = append(out, r)
 				}
 			}
 		}
 	case colPredIntGte:
 		v, vals := p0.intVal, col0.Int64s
-		if !nullable0 {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && vals[r] >= v {
+		if !nullable0 && vis == nil {
+			for r, x := range vals {
+				if x >= v {
+					out = append(out, r)
+				}
+			}
+		} else if !nullable0 {
+			for r, x := range vals {
+				if vis[r] && x >= v {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
-				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] >= v {
+			for r, x := range vals {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && x >= v {
 					out = append(out, r)
 				}
 			}
 		}
 	case colPredIntIn:
 		set, neg, vals := p0.intSet, p0.negated, col0.Int64s
-		for r := 0; r < n; r++ {
-			if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
-				continue
+		if !nullable0 && vis == nil {
+			for r, x := range vals {
+				_, ok := set[x]
+				if ok != neg {
+					out = append(out, r)
+				}
 			}
-			_, ok := set[vals[r]]
-			if ok != neg {
-				out = append(out, r)
+		} else {
+			for r, x := range vals {
+				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+					continue
+				}
+				_, ok := set[x]
+				if ok != neg {
+					out = append(out, r)
+				}
 			}
 		}
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		codes, lut := col0.DictCodes, luts[p0Idx]
 		lutLen := int64(len(lut))
-		if !nullable0 {
-			for r := 0; r < n; r++ {
-				if vis != nil && !vis[r] {
+		if !nullable0 && vis == nil {
+			for r, c := range codes {
+				if c >= 0 && c < lutLen && lut[c] != 0 {
+					out = append(out, r)
+				}
+			}
+		} else if !nullable0 {
+			for r, c := range codes {
+				if !vis[r] {
 					continue
 				}
-				c := codes[r]
 				if c >= 0 && c < lutLen && lut[c] != 0 {
 					out = append(out, r)
 				}
 			}
 		} else {
-			for r := 0; r < n; r++ {
+			for r, c := range codes {
 				if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(col0, r) {
 					continue
 				}
-				c := codes[r]
 				if c >= 0 && c < lutLen && lut[c] != 0 {
 					out = append(out, r)
 				}

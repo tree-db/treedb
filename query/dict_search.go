@@ -2,7 +2,6 @@ package query
 
 import (
 	"bytes"
-	"sort"
 )
 
 // dict_search.go implements GNU grep / ripgrep-inspired contiguous-buffer
@@ -128,15 +127,49 @@ func extractLongestLikeLiteral(pattern []byte) []byte {
 // dictCodeForOffset returns the dictionary code whose entry spans byte offset
 // pos in DictArena (offsets[code] <= pos < offsets[code+1]).
 func dictCodeForOffset(offsets []uint32, pos uint32) int {
+	return dictCodeForOffsetFrom(offsets, 0, pos)
+}
+
+// dictCodeForOffsetFrom returns the smallest dictionary code >= minCode whose
+// entry spans byte offset pos in DictArena (offsets[code] <= pos < offsets[code+1]).
+// Uses an O(1) adjacent-entry check followed by galloping + inline binary search
+// (no closure allocation/indirect calls) to exploit monotonically increasing pos.
+func dictCodeForOffsetFrom(offsets []uint32, minCode int, pos uint32) int {
 	n := len(offsets) - 1
-	return sort.Search(n, func(i int) bool {
-		return offsets[i+1] > pos
-	})
+	if minCode >= n {
+		return n
+	}
+	if offsets[minCode+1] > pos {
+		return minCode
+	}
+	// Galloping search forward from minCode.
+	lo := minCode + 1
+	step := 1
+	hi := lo + step
+	for hi < n && offsets[hi+1] <= pos {
+		lo = hi + 1
+		step <<= 1
+		hi = lo + step
+	}
+	if hi > n {
+		hi = n
+	}
+	// Inline binary search in [lo, hi).
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if offsets[mid+1] <= pos {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 // markDictContainsContiguous scans the contiguous DictArena in a single
-// SIMD-backed bytes.Index pass and writes hitVal into lut[code] for every
-// dictionary entry containing needle (and passing verifyFn if non-nil).
+// SIMD-backed bytes.Index / bytes.IndexByte pass and writes hitVal into
+// lut[code] for every dictionary entry containing needle (and passing verifyFn
+// if non-nil).
 func markDictContainsContiguous(
 	arena []byte,
 	offsets []uint32,
@@ -151,27 +184,54 @@ func markDictContainsContiguous(
 		return
 	}
 	cursor := 0
+	minCode := 0
 	arenaLen := len(arena)
+	if nLen == 1 {
+		b0 := needle[0]
+		for cursor < arenaLen {
+			rel := bytes.IndexByte(arena[cursor:], b0)
+			if rel < 0 {
+				break
+			}
+			pos := cursor + rel
+			code := dictCodeForOffsetFrom(offsets, minCode, uint32(pos))
+			if code >= nCodes {
+				break
+			}
+			entryEnd := int(offsets[code+1])
+			if verifyFn == nil {
+				lut[code] = hitVal
+			} else if lut[code] != hitVal && verifyFn(arena[offsets[code]:entryEnd]) {
+				lut[code] = hitVal
+			}
+			cursor = entryEnd
+			minCode = code + 1
+		}
+		return
+	}
 	for cursor+nLen <= arenaLen {
 		rel := bytes.Index(arena[cursor:], needle)
 		if rel < 0 {
 			break
 		}
 		pos := cursor + rel
-		code := dictCodeForOffset(offsets, uint32(pos))
+		code := dictCodeForOffsetFrom(offsets, minCode, uint32(pos))
 		if code >= nCodes {
 			break
 		}
 		entryEnd := int(offsets[code+1])
 		if pos+nLen <= entryEnd {
 			// Match lies completely within dictionary entry `code` (no boundary straddle).
-			if verifyFn == nil || verifyFn(arena[offsets[code]:entryEnd]) {
+			if verifyFn == nil {
+				lut[code] = hitVal
+			} else if lut[code] != hitVal && verifyFn(arena[offsets[code]:entryEnd]) {
 				lut[code] = hitVal
 			}
 		}
 		// Jump straight past this entry — either matched/verified or straddled
 		// the boundary (in which case fewer than nLen bytes remain in entry `code`).
 		cursor = entryEnd
+		minCode = code + 1
 	}
 }
 

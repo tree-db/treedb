@@ -33,6 +33,10 @@ type columnarLateTopNSpec struct {
 	// Direct-field ORDER BY keys already captured in Phase 1 heap entries
 	// (value is full-tuple slot index, or -1 if order key is a non-field expr).
 	orderKeyToFullSlot []int
+	// When all ORDER BY keys are direct field references, phase1OrderSlots[i]
+	// holds the Phase-1 column index for phase1OrderBy[i], enabling direct typed
+	// extraction without calling Eval or filling unused Phase-1 filter columns.
+	phase1OrderSlots []int
 
 	// Phase 2: remaining output columns decoded only for the <= Limit winning rows.
 	phase2Cols      []string
@@ -237,12 +241,20 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 	// (e.g. division by zero) from either computed secondary sort expressions or
 	// fallible filter expressions.
 	allDirectOrderBy := len(phase1OrderBy) >= 1 && isInfallibleTopNExpr(phase1Filter)
-	for _, ob := range phase1OrderBy {
-		if slot := directFieldSlot(ob.expr); slot < 0 || slot >= len(phase1Cols) {
-			allDirectOrderBy = false
-			break
+	var directOrderSlots []int
+	if len(phase1OrderBy) >= 1 {
+		directOrderSlots = make([]int, len(phase1OrderBy))
+		for i, ob := range phase1OrderBy {
+			slot := directFieldSlot(ob.expr)
+			if slot < 0 || slot >= len(phase1Cols) {
+				directOrderSlots = nil
+				allDirectOrderBy = false
+				break
+			}
+			directOrderSlots[i] = slot
 		}
 	}
+	spec.phase1OrderSlots = directOrderSlots
 	if allDirectOrderBy {
 		if p1Slot := directFieldSlot(phase1OrderBy[0].expr); p1Slot >= 0 && p1Slot < len(phase1Cols) {
 			fullSlot := phase1FullSlots[p1Slot]
@@ -739,21 +751,93 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			return physStarts[gIdx] + (r - granuleOffs[gIdx])
 		}
 
-		considerRow := func(r, physRow int) error {
-			// Fast pre-check against shared int64/string Top-K bound before evaluating all keys.
-			if topKBound != nil && spec.topKBoundSlot >= 0 && topKBoundRejectsValue(topKBound, scratch.Tuple[spec.topKBoundSlot]) {
-				scratch.RowArena.Reset()
-				return nil
+		// Worker-local cached Top-K cutoff for zero-atomic-load direct row pruning
+		// before fillTupleFromColumnBatch / Eval.
+		var (
+			hasIntCutoff      bool
+			intCutoff         int64
+			hasStrCutoff      bool
+			strCutoff         string
+			strCutoffFirst    byte
+			strCutoffHasFirst bool
+			sortCol           *collections.ProjectedColumnSlice
+			sortColInt64      bool
+			sortColDictStr    bool
+			sortColDictLen    int64
+			sortColNullable   bool
+			sortColDesc       = spec.topKBoundDesc
+		)
+		if topKBound != nil && spec.topKBoundSlot >= 0 && spec.topKBoundSlot < len(batch.Columns) {
+			sortCol = &batch.Columns[spec.topKBoundSlot]
+			sortColNullable = sortCol.Valid != nil || sortCol.Missing != nil
+			if !spec.topKBoundIsString && sortCol.Kind == collections.ProjectedColumnInt64 && len(sortCol.Int64s) == batch.Rows {
+				sortColInt64 = true
+			} else if spec.topKBoundIsString && isDictStringColumn(sortCol, batch.Rows) {
+				sortColDictStr = true
+				sortColDictLen = int64(dictColumnLen(sortCol))
 			}
-
-			for oi, ob := range spec.phase1OrderBy {
-				kv, eErr := ob.expr.Eval(scratch.Tuple[:numPhase1], emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
-				if eErr != nil {
-					return recordFatal(eErr)
+		}
+		refreshLocalBound := func() {
+			if topKBound == nil {
+				return
+			}
+			if !spec.topKBoundIsString {
+				if c, active := topKBound.Current(); active {
+					if !hasIntCutoff || (sortColDesc && c > intCutoff) || (!sortColDesc && c < intCutoff) {
+						hasIntCutoff = true
+						intCutoff = c
+					}
 				}
-				keyBuf[oi] = kv
+				return
 			}
+			if c, active := topKBound.StringCutoff(); active {
+				if !hasStrCutoff || (sortColDesc && c > strCutoff) || (!sortColDesc && c < strCutoff) {
+					hasStrCutoff = true
+					strCutoff = c
+					strCutoffHasFirst = len(c) > 0
+					if strCutoffHasFirst {
+						strCutoffFirst = c[0]
+					}
+				}
+			}
+		}
+		refreshLocalBound()
 
+		directBoundRejectsRow := func(r int) bool {
+			if sortColInt64 {
+				if !hasIntCutoff {
+					return false
+				}
+				if sortColNullable && columnarRowIsNullOrMissing(sortCol, r) {
+					return false
+				}
+				v := sortCol.Int64s[r]
+				if sortColDesc {
+					return v < intCutoff
+				}
+				return v > intCutoff
+			}
+			if sortColDictStr {
+				if !hasStrCutoff {
+					return false
+				}
+				if sortColNullable && columnarRowIsNullOrMissing(sortCol, r) {
+					return false
+				}
+				c := sortCol.DictCodes[r]
+				if c < 0 || c >= sortColDictLen {
+					return false
+				}
+				return dictStringBytesStrictlyWorseThanCutoff(
+					dictColumnBytesAt(sortCol, int(c)),
+					strCutoff, strCutoffFirst, strCutoffHasFirst, sortColDesc,
+				)
+			}
+			return false
+		}
+
+		directOrderSlots := spec.phase1OrderSlots
+		pushCandidate := func(r, physRow int) error {
 			var idSlice []byte
 			if includeDocIDs && r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
 				idSlice = batch.DocIDs[r]
@@ -769,7 +853,6 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			if len(localHeap.entries) >= localHeap.limit {
 				probe := colLateTopNEntry{coord: coord, id: idSlice, keys: keyBuf}
 				if localHeap.cmp(probe, localHeap.entries[0]) >= 0 {
-					scratch.RowArena.Reset()
 					return nil
 				}
 			}
@@ -802,10 +885,59 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				bytes: entryBytes,
 			})
 			if topKBound != nil && len(localHeap.entries) >= topKCap && len(localHeap.entries[0].keys) > 0 {
-				topKBoundUpdateFromWorst(topKBound, localHeap.entries[0].keys[0])
+				worst := localHeap.entries[0].keys[0]
+				topKBoundUpdateFromWorst(topKBound, worst)
+				if !spec.topKBoundIsString && worst.Kind == KindInt64 {
+					if !hasIntCutoff || (sortColDesc && worst.I64 > intCutoff) || (!sortColDesc && worst.I64 < intCutoff) {
+						hasIntCutoff = true
+						intCutoff = worst.I64
+					}
+				} else if spec.topKBoundIsString && worst.Kind == KindString {
+					ws := worst.AsStringUnsafe()
+					if !hasStrCutoff || (sortColDesc && ws > strCutoff) || (!sortColDesc && ws < strCutoff) {
+						hasStrCutoff = true
+						strCutoff = ws
+						strCutoffHasFirst = len(ws) > 0
+						if strCutoffHasFirst {
+							strCutoffFirst = ws[0]
+						}
+					}
+				}
 			}
-			scratch.RowArena.Reset()
 			return nil
+		}
+
+		considerDirectRow := func(r, physRow int) error {
+			for oi, slot := range directOrderSlots {
+				keyBuf[oi] = fillSingleValueFromProjectedColumn(&batch.Columns[slot], r)
+			}
+			return pushCandidate(r, physRow)
+		}
+
+		considerRow := func(r, physRow int) error {
+			// Fast pre-check against shared int64/string Top-K bound before evaluating all keys.
+			if topKBound != nil && spec.topKBoundSlot >= 0 && topKBoundRejectsValue(topKBound, scratch.Tuple[spec.topKBoundSlot]) {
+				scratch.RowArena.Reset()
+				return nil
+			}
+
+			if len(directOrderSlots) == len(spec.phase1OrderBy) {
+				for oi, slot := range directOrderSlots {
+					keyBuf[oi] = scratch.Tuple[slot]
+				}
+			} else {
+				for oi, ob := range spec.phase1OrderBy {
+					kv, eErr := ob.expr.Eval(scratch.Tuple[:numPhase1], emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+					if eErr != nil {
+						return recordFatal(eErr)
+					}
+					keyBuf[oi] = kv
+				}
+			}
+
+			err := pushCandidate(r, physRow)
+			scratch.RowArena.Reset()
+			return err
 		}
 
 		// Fast path: compressed-domain / contiguous dictionary filter.
@@ -853,16 +985,27 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 						return recordFatal(ErrScanLimitExceeded)
 					}
 				}
+				hasDirectOrder := len(directOrderSlots) == len(spec.phase1OrderBy)
 				if useAllRows {
 					for r := 0; r < batch.Rows; r++ {
 						if r&1023 == 0 {
 							if err := ctx.Err(); err != nil {
 								return recordFatal(err)
 							}
+							refreshLocalBound()
 						}
-						fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
-						if err := considerRow(r, physRowFor(r)); err != nil {
-							return err
+						if directBoundRejectsRow(r) {
+							continue
+						}
+						if hasDirectOrder {
+							if err := considerDirectRow(r, physRowFor(r)); err != nil {
+								return err
+							}
+						} else {
+							fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
+							if err := considerRow(r, physRowFor(r)); err != nil {
+								return err
+							}
 						}
 					}
 				} else {
@@ -871,10 +1014,20 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 							if err := ctx.Err(); err != nil {
 								return recordFatal(err)
 							}
+							refreshLocalBound()
 						}
-						fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
-						if err := considerRow(r, physRowFor(r)); err != nil {
-							return err
+						if directBoundRejectsRow(r) {
+							continue
+						}
+						if hasDirectOrder {
+							if err := considerDirectRow(r, physRowFor(r)); err != nil {
+								return err
+							}
+						} else {
+							fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
+							if err := considerRow(r, physRowFor(r)); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -883,12 +1036,14 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		}
 
 		// General Phase-1 columnar scan loop.
+		hasDirectOrder := len(directOrderSlots) == len(spec.phase1OrderBy)
 		var localScanned int64
 		for r := 0; r < batch.Rows; r++ {
 			if r&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return recordFatal(err)
 				}
+				refreshLocalBound()
 			}
 			if batch.Visible != nil && !batch.Visible[r] {
 				continue
@@ -898,6 +1053,15 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				if maxScan > 0 && scanCount.Add(1) > maxScan {
 					return recordFatal(ErrScanLimitExceeded)
 				}
+			}
+			if directBoundRejectsRow(r) {
+				continue
+			}
+			if spec.phase1Filter == nil && hasDirectOrder {
+				if err := considerDirectRow(r, physRowFor(r)); err != nil {
+					return err
+				}
+				continue
 			}
 			fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
 			if spec.phase1Filter != nil {
@@ -1218,6 +1382,43 @@ func dictStringBytesRejectedByCutoff(cand []byte, cutoff string, cutoffFirst byt
 	return string(cand) <= cutoff
 }
 
+// dictStringBytesStrictlyWorseThanCutoff reports whether cand is strictly worse
+// than cutoff in sort order (cand < cutoff for DESC, cand > cutoff for ASC).
+// Strict inequality preserves exact tie-breaking on secondary sort keys and
+// DocID for multi-column Top-N.
+func dictStringBytesStrictlyWorseThanCutoff(cand []byte, cutoff string, cutoffFirst byte, cutoffHasFirst bool, desc bool) bool {
+	if !desc {
+		// ASC: keep smallest; reject cand > cutoff.
+		if !cutoffHasFirst {
+			return len(cand) > 0
+		}
+		if len(cand) == 0 {
+			return false
+		}
+		if cand[0] > cutoffFirst {
+			return true
+		}
+		if cand[0] < cutoffFirst {
+			return false
+		}
+		return string(cand) > cutoff
+	}
+	// DESC: keep largest; reject cand < cutoff.
+	if !cutoffHasFirst {
+		return false
+	}
+	if len(cand) == 0 {
+		return true
+	}
+	if cand[0] < cutoffFirst {
+		return true
+	}
+	if cand[0] > cutoffFirst {
+		return false
+	}
+	return string(cand) < cutoff
+}
+
 func (h *dictStringTopKHeap) canRejectBytes(cand []byte) bool {
 	if h.totalCount < h.limit || len(h.entries) == 0 {
 		return false
@@ -1480,6 +1681,16 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		}
 	}
 
+	type dictTopKPartLUT struct {
+		valid       bool
+		generation  uint64
+		partID      uint64
+		dictLen     int
+		impossible  bool
+		usedFastLUT bool
+		lut         []uint8
+	}
+
 	var (
 		scanCount      atomic.Int64
 		totalMem       atomic.Int64
@@ -1493,6 +1704,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		workerCounts   = make([][]uint32, workers)
 		workerCountMem = make([]int64, workers)
 		workerLUT      = make([][]uint8, workers)
+		workerPartLUT  = make([]dictTopKPartLUT, workers)
 		workerCands    = make([][]int64, workers)
 		workerScrat    = make([]*ExecutorScratch, workers)
 	)
@@ -1549,6 +1761,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		ZeroCopyGranules:              true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if fallbackNeeded.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
@@ -1602,34 +1815,76 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 			return sc
 		}
 
-		// Build dictionary-level LUT for fast filters (LIKE / <> / = / IN / multi-LIKE).
+		// Build (or reuse per-part cached) dictionary-level LUT for fast filters
+		// (LIKE / <> / = / IN / multi-LIKE). Under ZeroCopyGranules, all granules
+		// in a part share the exact same dictionary so the LUT is built once per part.
 		var lut []uint8
 		usedFastLUT := false
-		if hasFastFilter && validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
-			luts, _, impossible := buildAllDictPredLUTs(batch, fastFilter, &workerLUT[workerID])
-			if impossible {
-				// validateDictFilterBatch guarantees NullSemanticsSQL when nullable,
-				// so NULL/Missing rows cannot match fastFilter either.
-				return nil
-			}
-			lut = luts[0]
-			for i := 1; i < len(luts); i++ {
-				li := luts[i]
-				if li == nil {
-					continue
+		if hasFastFilter {
+			pc := &workerPartLUT[workerID]
+			if pc.valid && pc.generation == batch.Generation && pc.partID == batch.PartID && pc.dictLen == dictLen {
+				if pc.impossible {
+					return nil
 				}
-				for c := range lut {
-					lut[c] &= li[c]
+				lut = pc.lut
+				usedFastLUT = pc.usedFastLUT
+			} else if validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
+				luts, _, impossible := buildAllDictPredLUTs(batch, fastFilter, &workerLUT[workerID])
+				if impossible {
+					// validateDictFilterBatch guarantees NullSemanticsSQL when nullable,
+					// so NULL/Missing rows cannot match fastFilter either.
+					*pc = dictTopKPartLUT{
+						valid:       true,
+						generation:  batch.Generation,
+						partID:      batch.PartID,
+						dictLen:     dictLen,
+						impossible:  true,
+						usedFastLUT: true,
+					}
+					return nil
+				}
+				lut = luts[0]
+				for i := 1; i < len(luts); i++ {
+					li := luts[i]
+					if li == nil {
+						continue
+					}
+					for c := range lut {
+						lut[c] &= li[c]
+					}
+				}
+				usedFastLUT = true
+				*pc = dictTopKPartLUT{
+					valid:       true,
+					generation:  batch.Generation,
+					partID:      batch.PartID,
+					dictLen:     dictLen,
+					impossible:  false,
+					usedFastLUT: true,
+					lut:         lut,
 				}
 			}
-			usedFastLUT = true
 		}
 
 		// Bound-guided fast path: once sharedBound is active and filter is
 		// infallible, scan ONLY the dictionary entries to find the tiny set of
-		// codes that can beat the shared Top-K cutoff. Parts with 0 candidate
-		// codes skip scanning col.DictCodes (O(rows)) completely!
-		if infallibleFilter && sharedBound.cur.Load() != nil {
+		// codes that can beat the shared Top-K cutoff. Parts/granules with 0
+		// candidate codes skip scanning col.DictCodes (O(rows)) completely!
+		var precomputedCands []int64
+		if boundCur := sharedBound.cur.Load(); infallibleFilter && boundCur != nil {
+			bStr, bFirst, bHasFirst := boundCur.s, boundCur.first, boundCur.hasFirst
+			localFull := localHeap.totalCount >= localHeap.limit && len(localHeap.entries) > 0
+			var lStr string
+			var lFirst byte
+			var lHasFirst bool
+			if localFull {
+				lStr = localHeap.entries[0].val
+				lHasFirst = len(lStr) > 0
+				if lHasFirst {
+					lFirst = lStr[0]
+				}
+			}
+
 			cands := workerCands[workerID][:0]
 			start, end, step := 0, dictLen, 1
 			if desc {
@@ -1640,7 +1895,10 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 					continue
 				}
 				b := dictColumnBytesAt(col, code)
-				if sharedBound.rejectsBytes(b) || localHeap.canRejectBytes(b) {
+				if dictStringBytesRejectedByCutoff(b, bStr, bFirst, bHasFirst, desc) {
+					continue
+				}
+				if localFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
 					continue
 				}
 				if !usedFastLUT && cp.filterExpr != nil {
@@ -1680,6 +1938,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				}
 				return nil
 			}
+			precomputedCands = cands
 
 			// Ultra-fast counting for 1..4 candidate codes without touching a dictLen counts slice.
 			if len(cands) <= 4 {
@@ -1910,12 +2169,67 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		}
 
 		// Evaluate filter once per active dictionary entry and select Top-K.
+		// Hoist sharedBound and localHeap cutoffs out of the inner loop to avoid
+		// per-entry atomic loads.
+		var (
+			boundCur  *dictStringBoundVal
+			localFull = localHeap.totalCount >= localHeap.limit && len(localHeap.entries) > 0
+			lStr      string
+			lFirst    byte
+			lHasFirst bool
+		)
+		if infallibleFilter {
+			boundCur = sharedBound.cur.Load()
+		}
+		refreshLocalWorst := func() {
+			localFull = localHeap.totalCount >= localHeap.limit && len(localHeap.entries) > 0
+			if localFull {
+				lStr = localHeap.entries[0].val
+				lHasFirst = len(lStr) > 0
+				if lHasFirst {
+					lFirst = lStr[0]
+				}
+			}
+		}
+		refreshLocalWorst()
+
+		if len(precomputedCands) > 0 {
+			// precomputedCands already passed filter (LUT or EvalBool) and are
+			// ordered in DESC/ASC traversal order.
+			for _, code64 := range precomputedCands {
+				code := int(code64)
+				cnt := int64(counts[code])
+				if cnt == 0 {
+					continue
+				}
+				b := dictColumnBytesAt(col, code)
+				if boundCur != nil && dictStringBytesRejectedByCutoff(b, boundCur.s, boundCur.first, boundCur.hasFirst, desc) {
+					continue
+				}
+				if localFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
+					continue
+				}
+				tightened, worst, pErr := localHeap.push(string(b), cnt, maxMem, &totalMem, &peakMem)
+				if pErr != nil {
+					return recordFatal(pErr)
+				}
+				if tightened {
+					refreshLocalWorst()
+					sharedBound.update(worst)
+					topKBound.UpdateString(worst)
+					boundCur = sharedBound.cur.Load()
+				}
+			}
+			return nil
+		}
+
 		// Traverse dictionary in reverse for DESC so sorted dictionaries fill
 		// the Top-K heap immediately instead of churning every ascending entry.
 		start, end, step := 0, dictLen, 1
 		if desc {
 			start, end, step = dictLen-1, -1, -1
 		}
+		iterCount := 0
 		for code := start; code != end; code += step {
 			cnt := int64(counts[code])
 			if cnt == 0 {
@@ -1924,9 +2238,16 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 			if lut != nil && lut[code] == 0 {
 				continue
 			}
+			iterCount++
+			if infallibleFilter && iterCount&1023 == 0 {
+				boundCur = sharedBound.cur.Load()
+			}
 			b := dictColumnBytesAt(col, code)
 			if infallibleFilter {
-				if sharedBound.rejectsBytes(b) || localHeap.canRejectBytes(b) {
+				if boundCur != nil && dictStringBytesRejectedByCutoff(b, boundCur.s, boundCur.first, boundCur.hasFirst, desc) {
+					continue
+				}
+				if localFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
 					continue
 				}
 			}
@@ -1942,16 +2263,20 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 					continue
 				}
 			}
-			if !infallibleFilter && localHeap.canRejectBytes(b) {
+			if !infallibleFilter && localFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
 				continue
 			}
 			tightened, worst, pErr := localHeap.push(string(b), cnt, maxMem, &totalMem, &peakMem)
 			if pErr != nil {
 				return recordFatal(pErr)
 			}
-			if tightened && infallibleFilter {
-				sharedBound.update(worst)
-				topKBound.UpdateString(worst)
+			if tightened {
+				refreshLocalWorst()
+				if infallibleFilter {
+					sharedBound.update(worst)
+					topKBound.UpdateString(worst)
+					boundCur = sharedBound.cur.Load()
+				}
 			}
 		}
 		return nil

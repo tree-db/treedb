@@ -11,7 +11,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
+	"golang.org/x/sys/cpu"
 	"treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
@@ -140,6 +142,20 @@ var outerLeafBuildPagePool = sync.Pool{
 	},
 }
 
+const (
+	outerLeafBuildPageStrongShards        = 8
+	outerLeafBuildPageStrongShardMaxPages = 128 // 1024 pages = 4 MiB max pointer-free noscan retention
+)
+
+type outerLeafBuildPageStrongShard struct {
+	mu    sync.Mutex
+	count atomic.Int32
+	pages []*outerLeafBuildPage
+	_     cpu.CacheLinePad
+}
+
+var outerLeafBuildPageStrong [outerLeafBuildPageStrongShards]outerLeafBuildPageStrongShard
+
 func getLeafPageScratch() []byte {
 	buf, _ := leafPageScratchPool.Get().([]byte)
 	if cap(buf) != page.PageSize {
@@ -156,6 +172,26 @@ func putLeafPageScratch(buf []byte) {
 }
 
 func getOuterLeafBuildPage() *outerLeafBuildPage {
+	var probe uintptr
+	start := int((uintptr(unsafe.Pointer(&probe)) >> 10) & (outerLeafBuildPageStrongShards - 1))
+	for i := 0; i < outerLeafBuildPageStrongShards; i++ {
+		shard := &outerLeafBuildPageStrong[(start+i)&(outerLeafBuildPageStrongShards-1)]
+		if shard.count.Load() <= 0 {
+			continue
+		}
+		shard.mu.Lock()
+		n := len(shard.pages)
+		if n > 0 {
+			p := shard.pages[n-1]
+			shard.pages[n-1] = nil
+			shard.pages = shard.pages[:n-1]
+			shard.count.Store(int32(len(shard.pages)))
+			shard.mu.Unlock()
+			clear(p.buf[:])
+			return p
+		}
+		shard.mu.Unlock()
+	}
 	p, _ := outerLeafBuildPagePool.Get().(*outerLeafBuildPage)
 	if p == nil {
 		p = &outerLeafBuildPage{}
@@ -168,7 +204,53 @@ func putOuterLeafBuildPage(p *outerLeafBuildPage) {
 	if p == nil {
 		return
 	}
+	idx := int((uintptr(unsafe.Pointer(p)) >> 12) & (outerLeafBuildPageStrongShards - 1))
+	shard := &outerLeafBuildPageStrong[idx]
+	if shard.count.Load() < outerLeafBuildPageStrongShardMaxPages {
+		shard.mu.Lock()
+		if len(shard.pages) < outerLeafBuildPageStrongShardMaxPages {
+			shard.pages = append(shard.pages, p)
+			shard.count.Store(int32(len(shard.pages)))
+			shard.mu.Unlock()
+			return
+		}
+		shard.mu.Unlock()
+	}
 	outerLeafBuildPagePool.Put(p)
+}
+
+// OuterLeafBuildPageStrongRetainedBytes returns total bytes currently retained
+// across the sharded strong outer-leaf build-page freelist.
+func OuterLeafBuildPageStrongRetainedBytes() int64 {
+	var total int64
+	for i := range outerLeafBuildPageStrong {
+		total += int64(outerLeafBuildPageStrong[i].count.Load()) * page.PageSize
+	}
+	return total
+}
+
+// ReleaseQuiescentOuterLeafBuildPages drains all pages from the sharded strong
+// outer-leaf build-page freelist and returns the number of drained bytes.
+func ReleaseQuiescentOuterLeafBuildPages() int64 {
+	var dropped int64
+	for i := range outerLeafBuildPageStrong {
+		shard := &outerLeafBuildPageStrong[i]
+		if shard.count.Load() <= 0 {
+			continue
+		}
+		shard.mu.Lock()
+		n := len(shard.pages)
+		if n > 0 {
+			for j := range shard.pages {
+				shard.pages[j] = nil
+			}
+			shard.pages = nil
+			shard.count.Store(0)
+			dropped += int64(n) * page.PageSize
+		}
+		shard.mu.Unlock()
+	}
+	return dropped
 }
 
 type Zipper struct {

@@ -1878,7 +1878,19 @@ func (w *radixPhase1Worker) flushLocalPreAggDictPart(
 		dictKind = 2
 		dictLen = len(dictStrs)
 	}
-	dHashes, dGen, dCurGen, useDictHash := w.prepareDictHashes(dictLen, budget)
+	preHashes := sc.DictHashes
+	hasPreHashes := len(preHashes) >= dictLen
+	var (
+		dHashes     []uint64
+		dGen        []uint32
+		dCurGen     uint32
+		useDictHash bool
+	)
+	if hasPreHashes {
+		preHashes = preHashes[:dictLen]
+	} else {
+		dHashes, dGen, dCurGen, useDictHash = w.prepareDictHashes(dictLen, budget)
+	}
 
 	switch plan.shape {
 	case radixShapeInt64String:
@@ -1910,7 +1922,9 @@ func (w *radixPhase1Worker) flushLocalPreAggDictPart(
 					useStr = true
 					strLen = len(ss)
 				}
-				if strLen == 0 {
+				if hasPreHashes {
+					strHash = preHashes[e.code]
+				} else if strLen == 0 {
 					strHash = radixEmptyStrHash
 				} else if useDictHash && dGen[e.code] == dCurGen {
 					strHash = dHashes[e.code]
@@ -1993,7 +2007,9 @@ func (w *radixPhase1Worker) flushLocalPreAggDictPart(
 					useStr = true
 					strLen = len(ss)
 				}
-				if strLen == 0 {
+				if hasPreHashes {
+					strHash = preHashes[e.code]
+				} else if strLen == 0 {
 					strHash = radixEmptyStrHash
 				} else if useDictHash && dGen[e.code] == dCurGen {
 					strHash = dHashes[e.code]
@@ -7354,6 +7370,7 @@ type radixHoistedStrKey struct {
 	dictOffsets []uint32
 	dict        []string
 	dictCodes   []int64
+	dictHashes  []uint64
 	strings     []string
 	valid       []bool
 	missing     []bool
@@ -7378,6 +7395,7 @@ func hoistRadixStrKey(c *collections.ProjectedColumnSlice) radixHoistedStrKey {
 		dictOffsets: c.DictOffsets,
 		dict:        c.Dict,
 		dictCodes:   c.DictCodes,
+		dictHashes:  c.DictHashes,
 		strings:     c.Strings,
 		valid:       c.Valid,
 		missing:     c.Missing,
@@ -7386,31 +7404,40 @@ func hoistRadixStrKey(c *collections.ProjectedColumnSlice) radixHoistedStrKey {
 	}
 }
 
-func (s *radixHoistedStrKey) read(r int) (strBytes []byte, strVal string, useStr bool, isNull bool) {
+func (s *radixHoistedStrKey) read(r int) (strBytes []byte, strVal string, useStr bool, strHash uint64, hasHash bool, isNull bool) {
 	if s.hasNull && ((s.missing != nil && s.missing[r]) || (s.valid != nil && !s.valid[r])) {
-		return nil, "", false, true
+		return nil, "", false, 0, false, true
 	}
 	switch s.kind {
 	case 0:
 		code := s.dictCodes[r]
-		if uint32(code) >= uint32(len(s.dictBytes)) {
-			return nil, "", false, true
+		if uint64(code) >= uint64(len(s.dictBytes)) {
+			return nil, "", false, 0, false, true
 		}
-		return s.dictBytes[code], "", false, false
+		if uint64(code) < uint64(len(s.dictHashes)) {
+			return s.dictBytes[code], "", false, s.dictHashes[code], true, false
+		}
+		return s.dictBytes[code], "", false, 0, false, false
 	case 1:
 		code := s.dictCodes[r]
-		if uint32(code) >= uint32(len(s.dictOffsets)-1) {
-			return nil, "", false, true
+		if uint64(code) >= uint64(len(s.dictOffsets)-1) {
+			return nil, "", false, 0, false, true
 		}
-		return s.dictArena[s.dictOffsets[code]:s.dictOffsets[code+1]], "", false, false
+		if uint64(code) < uint64(len(s.dictHashes)) {
+			return s.dictArena[s.dictOffsets[code]:s.dictOffsets[code+1]], "", false, s.dictHashes[code], true, false
+		}
+		return s.dictArena[s.dictOffsets[code]:s.dictOffsets[code+1]], "", false, 0, false, false
 	case 2:
 		code := s.dictCodes[r]
-		if uint32(code) >= uint32(len(s.dict)) {
-			return nil, "", false, true
+		if uint64(code) >= uint64(len(s.dict)) {
+			return nil, "", false, 0, false, true
 		}
-		return nil, s.dict[code], true, false
+		if uint64(code) < uint64(len(s.dictHashes)) {
+			return nil, s.dict[code], true, s.dictHashes[code], true, false
+		}
+		return nil, s.dict[code], true, 0, false, false
 	default:
-		return nil, s.strings[r], true, false
+		return nil, s.strings[r], true, 0, false, false
 	}
 }
 
@@ -8024,6 +8051,11 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					dictArena := sc.DictArena
 					dictOffsets := sc.DictOffsets
 					dictStrs := sc.Dict
+					preHashes := sc.DictHashes
+					hasPreHashes := len(preHashes) >= dictLen
+					if hasPreHashes {
+						preHashes = preHashes[:dictLen]
+					}
 					var dictKind uint8
 					switch {
 					case dictBytes != nil:
@@ -8048,15 +8080,27 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						case 0:
 							sb = dictBytes[uc]
 							strLen = len(sb)
-							h = xxh3.Hash(sb)
+							if hasPreHashes {
+								h = preHashes[uc]
+							} else {
+								h = xxh3.Hash(sb)
+							}
 						case 1:
 							sb = dictArena[dictOffsets[uc]:dictOffsets[uc+1]]
 							strLen = len(sb)
-							h = xxh3.Hash(sb)
+							if hasPreHashes {
+								h = preHashes[uc]
+							} else {
+								h = xxh3.Hash(sb)
+							}
 						default:
 							ss = dictStrs[uc]
 							strLen = len(ss)
-							h = xxh3.HashString(ss)
+							if hasPreHashes {
+								h = preHashes[uc]
+							} else {
+								h = xxh3.HashString(ss)
+							}
 						}
 						partIdx := int(h >> shift)
 						if partIdx >= partLimit {
@@ -8156,6 +8200,11 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					dictArena := sc.DictArena
 					dictOffsets := sc.DictOffsets
 					dictStrs := sc.Dict
+					preHashes := sc.DictHashes
+					hasPreHashes := len(preHashes) >= dictLen
+					if hasPreHashes {
+						preHashes = preHashes[:dictLen]
+					}
 					var dictKind uint8
 					switch {
 					case dictBytes != nil:
@@ -8182,15 +8231,27 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						case 0:
 							sb = dictBytes[ci]
 							strLen = len(sb)
-							h = xxh3.Hash(sb)
+							if hasPreHashes {
+								h = preHashes[ci]
+							} else {
+								h = xxh3.Hash(sb)
+							}
 						case 1:
 							sb = dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
 							strLen = len(sb)
-							h = xxh3.Hash(sb)
+							if hasPreHashes {
+								h = preHashes[ci]
+							} else {
+								h = xxh3.Hash(sb)
+							}
 						default:
 							ss = dictStrs[ci]
 							strLen = len(ss)
-							h = xxh3.HashString(ss)
+							if hasPreHashes {
+								h = preHashes[ci]
+							} else {
+								h = xxh3.HashString(ss)
+							}
 						}
 						partIdx := int(h >> shift)
 						if partIdx >= partLimit {
@@ -8420,6 +8481,11 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				dictArena := sc.DictArena
 				dictOffsets := sc.DictOffsets
 				dictStrs := sc.Dict
+				preHashes := sc.DictHashes
+				hasPreHashes := len(preHashes) >= dictLen
+				if hasPreHashes {
+					preHashes = preHashes[:dictLen]
+				}
 				var dictKind uint8
 				switch {
 				case dictBytes != nil:
@@ -8445,16 +8511,28 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					case 0:
 						sb = dictBytes[uc]
 						strLen = len(sb)
-						h = xxh3.Hash(sb)
+						if hasPreHashes {
+							h = preHashes[uc]
+						} else {
+							h = xxh3.Hash(sb)
+						}
 					case 1:
 						sb = dictArena[dictOffsets[uc]:dictOffsets[uc+1]]
 						strLen = len(sb)
-						h = xxh3.Hash(sb)
+						if hasPreHashes {
+							h = preHashes[uc]
+						} else {
+							h = xxh3.Hash(sb)
+						}
 					default:
 						ss = dictStrs[uc]
 						useStr = true
 						strLen = len(ss)
-						h = xxh3.HashString(ss)
+						if hasPreHashes {
+							h = preHashes[uc]
+						} else {
+							h = xxh3.HashString(ss)
+						}
 					}
 					partIdx := int(h >> shift)
 					if partIdx >= partLimit {
@@ -8579,6 +8657,11 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				dictArena := sc.DictArena
 				dictOffsets := sc.DictOffsets
 				dictStrs := sc.Dict
+				preHashes := sc.DictHashes
+				hasPreHashes := len(preHashes) >= dictLen
+				if hasPreHashes {
+					preHashes = preHashes[:dictLen]
+				}
 				var dictKind uint8
 				switch {
 				case dictBytes != nil:
@@ -8602,15 +8685,27 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					case 0:
 						sb = dictBytes[uc]
 						strLen = len(sb)
-						h = xxh3.Hash(sb)
+						if hasPreHashes {
+							h = preHashes[uc]
+						} else {
+							h = xxh3.Hash(sb)
+						}
 					case 1:
 						sb = dictArena[dictOffsets[uc]:dictOffsets[uc+1]]
 						strLen = len(sb)
-						h = xxh3.Hash(sb)
+						if hasPreHashes {
+							h = preHashes[uc]
+						} else {
+							h = xxh3.Hash(sb)
+						}
 					default:
 						ss = dictStrs[uc]
 						strLen = len(ss)
-						h = xxh3.HashString(ss)
+						if hasPreHashes {
+							h = preHashes[uc]
+						} else {
+							h = xxh3.HashString(ss)
+						}
 					}
 					partIdx := int(h >> shift)
 					if partIdx >= partLimit {
@@ -9365,9 +9460,11 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				k1 = v
 			}
 		}
+		var strHash uint64
+		var hasStrHash bool
 		if plan.hasStrKey {
 			var isNull bool
-			sb, ss, useStr, isNull = hStr.read(r)
+			sb, ss, useStr, strHash, hasStrHash, isNull = hStr.read(r)
 			if isNull {
 				mask |= 1 << uint(plan.numIntKeys)
 			}
@@ -9382,19 +9479,29 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		case radixShapeString:
 			if mask&1 != 0 {
 				h = radixHashString(nil, true, 0)
+			} else if hasStrHash {
+				h = strHash
 			} else if useStr {
 				h = xxh3.HashString(ss)
 			} else {
 				h = radixHashString(sb, false, 0)
 			}
 		case radixShapeInt64String:
-			if useStr && mask&2 == 0 {
+			if mask&2 != 0 {
+				h = radixCombineInt64StrHash(k0, 0, uint8(mask&3), 0)
+			} else if hasStrHash {
+				h = radixCombineInt64StrHash(k0, strHash, uint8(mask&3), 0)
+			} else if useStr {
 				h = radixCombineInt64StrHash(k0, radixHashStrString(ss), uint8(mask&3), 0)
 			} else {
 				h = radixHashInt64String(k0, sb, uint8(mask&3), 0)
 			}
 		case radixShapeInt64Int64String:
-			if useStr && mask&4 == 0 {
+			if mask&4 != 0 {
+				h = radixCombineInt64Int64StrHash(k0, k1, 0, uint8(mask&7), 0)
+			} else if hasStrHash {
+				h = radixCombineInt64Int64StrHash(k0, k1, strHash, uint8(mask&7), 0)
+			} else if useStr {
 				h = radixCombineInt64Int64StrHash(k0, k1, radixHashStrString(ss), uint8(mask&7), 0)
 			} else {
 				h = radixHashInt64Int64String(k0, k1, sb, uint8(mask&7), 0)
@@ -9575,7 +9682,19 @@ func scatterDenseI64Str(
 		uDict = uint32(len(dictBytes))
 	}
 	checkLimit := partLimit < (1 << (64 - shift))
-	dHashes, dGen, dCurGen, useDictHash := w.prepareDictHashes(int(uDict), budget)
+	preHashes := sc.DictHashes
+	hasPreHashes := len(preHashes) >= int(uDict)
+	var (
+		dHashes     []uint64
+		dGen        []uint32
+		dCurGen     uint32
+		useDictHash bool
+	)
+	if hasPreHashes {
+		preHashes = preHashes[:uDict]
+	} else {
+		dHashes, dGen, dCurGen, useDictHash = w.prepareDictHashes(int(uDict), budget)
+	}
 
 	if useFlat && !filtered {
 		if batchRows > startRow {
@@ -9598,7 +9717,9 @@ func scatterDenseI64Str(
 					sEnd := dictOffsets[uc+1]
 					strLen := int(sEnd - sStart)
 					var strHash uint64
-					if strLen == 0 {
+					if hasPreHashes {
+						strHash = preHashes[uc]
+					} else if strLen == 0 {
 						strHash = radixEmptyStrHash
 					} else if useDictHash {
 						if dGen[uc] == dCurGen {
@@ -9692,7 +9813,9 @@ func scatterDenseI64Str(
 					sEnd := dictOffsets[uc+1]
 					strLen := int(sEnd - sStart)
 					var strHash uint64
-					if strLen == 0 {
+					if hasPreHashes {
+						strHash = preHashes[uc]
+					} else if strLen == 0 {
 						strHash = radixEmptyStrHash
 					} else if useDictHash {
 						if dGen[uc] == dCurGen {
@@ -9780,7 +9903,9 @@ func scatterDenseI64Str(
 			if uc < uDict {
 				sb := dictBytes[uc]
 				var strHash uint64
-				if len(sb) == 0 {
+				if hasPreHashes {
+					strHash = preHashes[uc]
+				} else if len(sb) == 0 {
 					strHash = radixEmptyStrHash
 				} else if useDictHash {
 					if dGen[uc] == dCurGen {
@@ -9897,7 +10022,19 @@ func scatterDenseI64I64Str(
 		uDict = uint32(len(dictBytes))
 	}
 	checkLimit := partLimit < (1 << (64 - shift))
-	dHashes, dGen, dCurGen, useDictHash := w.prepareDictHashes(int(uDict), budget)
+	preHashes := sc.DictHashes
+	hasPreHashes := len(preHashes) >= int(uDict)
+	var (
+		dHashes     []uint64
+		dGen        []uint32
+		dCurGen     uint32
+		useDictHash bool
+	)
+	if hasPreHashes {
+		preHashes = preHashes[:uDict]
+	} else {
+		dHashes, dGen, dCurGen, useDictHash = w.prepareDictHashes(int(uDict), budget)
+	}
 
 	// Hottest path: unfiltered flat DictArena+DictOffsets with non-null LUT-extracted k1 (e.g. EXTRACT(MINUTE FROM EventTime)).
 	if useFlat && k1IsLUT && !filtered && !lutHasNull {
@@ -9924,7 +10061,9 @@ func scatterDenseI64I64Str(
 					sEnd := dictOffsets[uc+1]
 					strLen := int(sEnd - sStart)
 					var strHash uint64
-					if strLen == 0 {
+					if hasPreHashes {
+						strHash = preHashes[uc]
+					} else if strLen == 0 {
 						strHash = radixEmptyStrHash
 					} else if useDictHash {
 						if dGen[uc] == dCurGen {
@@ -9975,12 +10114,18 @@ func scatterDenseI64I64Str(
 					keyMask = 2
 				}
 				var sb []byte
+				var h uint64
 				if uc < uDict {
 					sb = dictArena[dictOffsets[uc]:dictOffsets[uc+1]]
+					if hasPreHashes {
+						h = radixCombineInt64Int64StrHash(k0, k1, preHashes[uc], keyMask, 0)
+					} else {
+						h = radixHashInt64Int64String(k0, k1, sb, keyMask, 0)
+					}
 				} else {
 					keyMask |= 4
+					h = radixCombineInt64Int64StrHash(k0, k1, 0, keyMask, 0)
 				}
-				h := radixHashInt64Int64String(k0, k1, sb, keyMask, 0)
 				partIdx := int(h >> shift)
 				if checkLimit && partIdx >= partLimit {
 					continue
@@ -10051,7 +10196,9 @@ func scatterDenseI64I64Str(
 					sStart := dictOffsets[uc]
 					sEnd := dictOffsets[uc+1]
 					sb = dictArena[sStart:sEnd]
-					if len(sb) == 0 {
+					if hasPreHashes {
+						strHash = preHashes[uc]
+					} else if len(sb) == 0 {
 						strHash = radixEmptyStrHash
 					} else if useDictHash {
 						if dGen[uc] == dCurGen {
@@ -10131,7 +10278,9 @@ func scatterDenseI64I64Str(
 					sEnd := dictOffsets[uc+1]
 					sb = dictArena[sStart:sEnd]
 					var strHash uint64
-					if len(sb) == 0 {
+					if hasPreHashes {
+						strHash = preHashes[uc]
+					} else if len(sb) == 0 {
 						strHash = radixEmptyStrHash
 					} else if useDictHash {
 						if dGen[uc] == dCurGen {
@@ -10213,7 +10362,9 @@ func scatterDenseI64I64Str(
 			var strHash uint64
 			if uc < uDict {
 				sb = dictBytes[uc]
-				if len(sb) == 0 {
+				if hasPreHashes {
+					strHash = preHashes[uc]
+				} else if len(sb) == 0 {
 					strHash = radixEmptyStrHash
 				} else if useDictHash {
 					if dGen[uc] == dCurGen {
@@ -10498,6 +10649,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PopulateDictHashes:            wantPopulateDictHashes(plan.hasStrKey),
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}

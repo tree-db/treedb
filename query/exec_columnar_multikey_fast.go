@@ -12,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/zeebo/xxh3"
 	"treedb.dev/collections"
 )
 
@@ -162,6 +161,7 @@ type mkCaseVal struct {
 	intVal   int64
 	boolVal  bool
 	strBytes []byte
+	strHash  uint64 // precomputed xxh3.Hash(strBytes) for mkCaseValConstString
 }
 
 type mkCaseBranch struct {
@@ -216,6 +216,7 @@ type mkPlan struct {
 	aggStride        int // total uint64 words across all aggs
 	countStarOnly    bool
 	countStarAggIdx  int
+	hasStrColKey     bool // true when any group key reads a string column (direct or CASE)
 	referencedSlots  []int
 	referencedSlotMk map[int]mkValKind
 }
@@ -368,7 +369,7 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 				if len(e.lit.Bytes) > 0 {
 					cpBytes = append([]byte(nil), e.lit.Bytes...)
 				}
-				return mkCaseVal{kind: mkCaseValConstString, strBytes: cpBytes}, mkValString, true
+				return mkCaseVal{kind: mkCaseValConstString, strBytes: cpBytes, strHash: radixHashStrBytes(cpBytes)}, mkValString, true
 			default:
 				return mkCaseVal{}, mkValUnknown, false
 			}
@@ -860,6 +861,23 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 	}
 	sort.Ints(refSlots)
 
+	hasStrColKey := false
+	for i := range keys {
+		switch keys[i].kind {
+		case mkKeyDirectString:
+			hasStrColKey = true
+		case mkKeyCase:
+			if keys[i].elseVal.kind == mkCaseValColString {
+				hasStrColKey = true
+			}
+			for j := range keys[i].branches {
+				if keys[i].branches[j].thenVal.kind == mkCaseValColString {
+					hasStrColKey = true
+				}
+			}
+		}
+	}
+
 	return &mkPlan{
 		keys:             keys,
 		aggs:             aggs,
@@ -867,6 +885,7 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 		aggStride:        wordOff,
 		countStarOnly:    countStarOnly,
 		countStarAggIdx:  0,
+		hasStrColKey:     hasStrColKey,
 		referencedSlots:  refSlots,
 		referencedSlotMk: refSlotKind,
 	}, true
@@ -929,14 +948,16 @@ type mkBatchStrCol struct {
 	dictOffsets []uint32
 	dictBytes   [][]byte
 	dictStrs    []string
+	dictHashes  []uint64
 	flatStrs    []string
 }
 
 func prepareMKBatchStrCol(col *collections.ProjectedColumnSlice) mkBatchStrCol {
 	sc := mkBatchStrCol{
-		nullable: col.Valid != nil || col.Missing != nil,
-		valid:    col.Valid,
-		missing:  col.Missing,
+		nullable:   col.Valid != nil || col.Missing != nil,
+		valid:      col.Valid,
+		missing:    col.Missing,
+		dictHashes: col.DictHashes,
 	}
 	switch {
 	case len(col.DictOffsets) > 1:
@@ -957,6 +978,61 @@ func prepareMKBatchStrCol(col *collections.ProjectedColumnSlice) mkBatchStrCol {
 		sc.flatStrs = col.Strings
 	}
 	return sc
+}
+
+// readWithHash returns (bytes, str, useStr, strHash, ok). ok==false means NULL/Missing.
+// When ok==true, strHash equals xxh3.Hash(bytes) (with empty string = radixEmptyStrHash),
+// using precomputed DictHashes when available and falling back to xxh3 otherwise.
+func (sc *mkBatchStrCol) readWithHash(r int) ([]byte, string, bool, uint64, bool) {
+	if sc.nullable {
+		if (sc.missing != nil && sc.missing[r]) || (sc.valid != nil && !sc.valid[r]) {
+			return nil, "", false, 0, false
+		}
+	}
+	switch sc.repr {
+	case mkStrReprFlatDict:
+		if r < len(sc.dictCodes) {
+			code := sc.dictCodes[r]
+			if uint64(code) < uint64(len(sc.dictOffsets)-1) {
+				b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
+				if uint64(code) < uint64(len(sc.dictHashes)) {
+					return b, "", false, sc.dictHashes[code], true
+				}
+				return b, "", false, radixHashStrBytes(b), true
+			}
+		}
+		return nil, "", false, 0, false
+	case mkStrReprDictBytes:
+		if r < len(sc.dictCodes) {
+			code := sc.dictCodes[r]
+			if uint64(code) < uint64(len(sc.dictBytes)) {
+				b := sc.dictBytes[code]
+				if uint64(code) < uint64(len(sc.dictHashes)) {
+					return b, "", false, sc.dictHashes[code], true
+				}
+				return b, "", false, radixHashStrBytes(b), true
+			}
+		}
+		return nil, "", false, 0, false
+	case mkStrReprDictStr:
+		if r < len(sc.dictCodes) {
+			code := sc.dictCodes[r]
+			if uint64(code) < uint64(len(sc.dictStrs)) {
+				s := sc.dictStrs[code]
+				if uint64(code) < uint64(len(sc.dictHashes)) {
+					return nil, s, true, sc.dictHashes[code], true
+				}
+				return nil, s, true, radixHashStrString(s), true
+			}
+		}
+		return nil, "", false, 0, false
+	default:
+		if r < len(sc.flatStrs) {
+			s := sc.flatStrs[r]
+			return nil, s, true, radixHashStrString(s), true
+		}
+		return nil, "", false, 0, false
+	}
 }
 
 // readStr returns (bytes, str, useStr, ok). ok==false means NULL/Missing.
@@ -1307,53 +1383,67 @@ func appendMKStrBytes(dst []byte, b []byte) []byte {
 	return append(dst, b...)
 }
 
-func appendMKCaseVal(dst []byte, nullMask []byte, keyIdx int, cv *mkCaseVal, cols []collections.ProjectedColumnSlice, strCols []mkBatchStrCol, r int) []byte {
+const (
+	mkHashInit      uint64 = 0x2545f4914f6cdd1d
+	mkHashNullVal   uint64 = 0xbf58476d1ce4e5b9
+	mkHashBoolFalse uint64 = 0x517cc1b727220a95
+	mkHashBoolTrue  uint64 = 0x94d049bb133111eb
+	mkHashMul       uint64 = 0x9e3779b97f4a7c15
+)
+
+func mkMixKeyHash(h, eh uint64) uint64 {
+	hi, lo := bits.Mul64(h^0xa0761d6478bd642f, eh^0xe7037ed1a0b428db)
+	return hi ^ lo ^ (h*0x94d049bb133111eb + eh*mkHashMul)
+}
+
+func appendMKCaseValWithHash(dst []byte, nullMask []byte, keyIdx int, cv *mkCaseVal, cols []collections.ProjectedColumnSlice, strCols []mkBatchStrCol, r int) ([]byte, uint64) {
 	switch cv.kind {
 	case mkCaseValNull:
 		nullMask[keyIdx>>3] |= 1 << uint(keyIdx&7)
-		return dst
+		return dst, mkHashNullVal
 	case mkCaseValConstInt64:
-		return binary.LittleEndian.AppendUint64(dst, uint64(cv.intVal))
+		return binary.LittleEndian.AppendUint64(dst, uint64(cv.intVal)), uint64(cv.intVal)
 	case mkCaseValConstBool:
 		if cv.boolVal {
-			return append(dst, 1)
+			return append(dst, 1), mkHashBoolTrue
 		}
-		return append(dst, 0)
+		return append(dst, 0), mkHashBoolFalse
 	case mkCaseValConstString:
 		dst = appendUvarintFast(dst, uint64(len(cv.strBytes)))
-		return append(dst, cv.strBytes...)
+		return append(dst, cv.strBytes...), cv.strHash
 	case mkCaseValColInt64:
 		col := &cols[cv.slot]
 		if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) || r >= len(col.Int64s) {
 			nullMask[keyIdx>>3] |= 1 << uint(keyIdx&7)
-			return dst
+			return dst, mkHashNullVal
 		}
-		return binary.LittleEndian.AppendUint64(dst, uint64(col.Int64s[r]))
+		v := col.Int64s[r]
+		return binary.LittleEndian.AppendUint64(dst, uint64(v)), uint64(v)
 	case mkCaseValColBool:
 		col := &cols[cv.slot]
 		if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) || r >= len(col.Bools) {
 			nullMask[keyIdx>>3] |= 1 << uint(keyIdx&7)
-			return dst
+			return dst, mkHashNullVal
 		}
 		if col.Bools[r] {
-			return append(dst, 1)
+			return append(dst, 1), mkHashBoolTrue
 		}
-		return append(dst, 0)
+		return append(dst, 0), mkHashBoolFalse
 	case mkCaseValColString:
-		b, s, useStr, ok := strCols[cv.slot].read(r)
+		b, s, useStr, sh, ok := strCols[cv.slot].readWithHash(r)
 		if !ok {
 			nullMask[keyIdx>>3] |= 1 << uint(keyIdx&7)
-			return dst
+			return dst, mkHashNullVal
 		}
 		if !useStr {
 			dst = appendUvarintFast(dst, uint64(len(b)))
-			return append(dst, b...)
+			return append(dst, b...), sh
 		}
 		dst = appendUvarintFast(dst, uint64(len(s)))
-		return append(dst, s...)
+		return append(dst, s...), sh
 	default:
 		nullMask[keyIdx>>3] |= 1 << uint(keyIdx&7)
-		return dst
+		return dst, mkHashNullVal
 	}
 }
 
@@ -1367,6 +1457,21 @@ func encodeMKRowKey(
 	caseConjNonNull [][]bool,
 	r int,
 ) []byte {
+	out, _ := encodeAndHashMKRowKey(dst, plan, cols, strCols, caseConjNonNull, r)
+	return out
+}
+
+// encodeAndHashMKRowKey encodes all K composite keys for row r into dst[:0]
+// while simultaneously computing a deterministic, representation-independent
+// 64-bit composite hash using cached per-code DictHashes whenever available.
+func encodeAndHashMKRowKey(
+	dst []byte,
+	plan *mkPlan,
+	cols []collections.ProjectedColumnSlice,
+	strCols []mkBatchStrCol,
+	caseConjNonNull [][]bool,
+	r int,
+) ([]byte, uint64) {
 	nb := plan.nullBytes
 	if cap(dst) < nb {
 		dst = make([]byte, nb)
@@ -1378,26 +1483,36 @@ func encodeMKRowKey(
 			clear(dst)
 		}
 	}
+	h := mkHashInit
 	for ki := range plan.keys {
 		ks := &plan.keys[ki]
+		var eh uint64
 		switch ks.kind {
 		case mkKeyDirectInt64:
 			col := &cols[ks.slot]
 			if col.Valid == nil && col.Missing == nil {
-				dst = binary.LittleEndian.AppendUint64(dst, uint64(col.Int64s[r]))
+				v := col.Int64s[r]
+				dst = binary.LittleEndian.AppendUint64(dst, uint64(v))
+				eh = uint64(v)
 			} else if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) || r >= len(col.Int64s) {
 				dst[ki>>3] |= 1 << uint(ki&7)
+				eh = mkHashNullVal
 			} else {
-				dst = binary.LittleEndian.AppendUint64(dst, uint64(col.Int64s[r]))
+				v := col.Int64s[r]
+				dst = binary.LittleEndian.AppendUint64(dst, uint64(v))
+				eh = uint64(v)
 			}
 		case mkKeyDirectBool:
 			col := &cols[ks.slot]
 			if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) || r >= len(col.Bools) {
 				dst[ki>>3] |= 1 << uint(ki&7)
+				eh = mkHashNullVal
 			} else if col.Bools[r] {
 				dst = append(dst, 1)
+				eh = mkHashBoolTrue
 			} else {
 				dst = append(dst, 0)
+				eh = mkHashBoolFalse
 			}
 		case mkKeyDirectString:
 			sc := &strCols[ks.slot]
@@ -1406,22 +1521,31 @@ func encodeMKRowKey(
 				if uint64(code) < uint64(len(sc.dictOffsets)-1) {
 					b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
 					dst = appendMKStrBytes(dst, b)
+					if uint64(code) < uint64(len(sc.dictHashes)) {
+						eh = sc.dictHashes[code]
+					} else {
+						eh = radixHashStrBytes(b)
+					}
 				} else {
 					dst[ki>>3] |= 1 << uint(ki&7)
+					eh = mkHashNullVal
 				}
 			} else {
-				b, s, useStr, ok := sc.read(r)
+				b, s, useStr, sh, ok := sc.readWithHash(r)
 				if !ok {
 					dst[ki>>3] |= 1 << uint(ki&7)
+					eh = mkHashNullVal
 				} else if !useStr {
 					dst = appendMKStrBytes(dst, b)
+					eh = sh
 				} else {
 					dst = appendUvarintFast(dst, uint64(len(s)))
 					dst = append(dst, s...)
+					eh = sh
 				}
 			}
 		case mkKeyConst:
-			dst = appendMKCaseVal(dst, dst[:nb], ki, &ks.constVal, cols, strCols, r)
+			dst, eh = appendMKCaseValWithHash(dst, dst[:nb], ki, &ks.constVal, cols, strCols, r)
 		case mkKeyCase:
 			var chosen *mkCaseVal
 			nn := caseConjNonNull[ki]
@@ -1468,6 +1592,7 @@ func encodeMKRowKey(
 				} else {
 					dst = appendMKStrBytes(dst, chosen.strBytes)
 				}
+				eh = chosen.strHash
 			case mkCaseValColString:
 				sc := &strCols[chosen.slot]
 				if sc.repr == mkStrReprFlatDict && !sc.nullable {
@@ -1475,18 +1600,25 @@ func encodeMKRowKey(
 					if uint64(code) < uint64(len(sc.dictOffsets)-1) {
 						b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
 						dst = appendMKStrBytes(dst, b)
+						if uint64(code) < uint64(len(sc.dictHashes)) {
+							eh = sc.dictHashes[code]
+						} else {
+							eh = radixHashStrBytes(b)
+						}
 					} else {
 						dst[ki>>3] |= 1 << uint(ki&7)
+						eh = mkHashNullVal
 					}
 				} else {
-					dst = appendMKCaseVal(dst, dst[:nb], ki, chosen, cols, strCols, r)
+					dst, eh = appendMKCaseValWithHash(dst, dst[:nb], ki, chosen, cols, strCols, r)
 				}
 			default:
-				dst = appendMKCaseVal(dst, dst[:nb], ki, chosen, cols, strCols, r)
+				dst, eh = appendMKCaseValWithHash(dst, dst[:nb], ki, chosen, cols, strCols, r)
 			}
 		}
+		h = mkMixKeyHash(h, eh)
 	}
-	return dst
+	return dst, fmix64(h)
 }
 
 // decodeMKKeyBorrowed decodes a canonical composite key slice into dst[0..K-1].
@@ -2781,6 +2913,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PopulateDictHashes:            wantPopulateDictHashes(plan.hasStrColKey),
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
@@ -2937,8 +3070,8 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			if useMatched {
 				r = matched[i]
 			}
-			keyBuf = encodeMKRowKey(keyBuf, plan, cols, strCols, ws.caseConjNN, r)
-			h := xxh3.Hash(keyBuf)
+			var h uint64
+			keyBuf, h = encodeAndHashMKRowKey(keyBuf, plan, cols, strCols, ws.caseConjNN, r)
 
 			if !ws.localDisabled && ws.local != nil {
 				lt := ws.local
@@ -3094,14 +3227,25 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	// Detect fast primary integer ORDER BY slot for O(1) Top-K rejection.
+	// Guard on infallible secondary ORDER BY expressions so O(1) pruning never
+	// skips a fallible secondary expression (e.g. division/modulo by zero).
 	fastTopKSlot := -1
 	fastTopKDesc := false
 	if useTopK && len(cp.orderBy) > 0 && cp.orderBy[0].expr != nil &&
 		cp.orderBy[0].expr.kind == ExprFieldRef && len(cp.orderBy[0].expr.subPath) == 0 {
-		s := cp.orderBy[0].expr.slotIdx
-		if s >= 0 && s < len(plan.keys)+len(plan.aggs) {
-			fastTopKSlot = s
-			fastTopKDesc = cp.orderBy[0].desc
+		allOrderInfallible := true
+		for oi := 1; oi < len(cp.orderBy); oi++ {
+			if !isInfallibleRadixExpr(cp.orderBy[oi].expr) {
+				allOrderInfallible = false
+				break
+			}
+		}
+		if allOrderInfallible {
+			s := cp.orderBy[0].expr.slotIdx
+			if s >= 0 && s < len(plan.keys)+len(plan.aggs) {
+				fastTopKSlot = s
+				fastTopKDesc = cp.orderBy[0].desc
+			}
 		}
 	}
 

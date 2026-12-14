@@ -2648,6 +2648,11 @@ func accumulateSameDictColPart(
 			}
 		}
 	} else {
+		preHashes := keyCol.DictHashes
+		hasPreHashes := len(preHashes) >= dictLen
+		if hasPreHashes {
+			preHashes = preHashes[:dictLen]
+		}
 		for ci, cnt := range codeCounts {
 			if cnt == 0 {
 				continue
@@ -2667,7 +2672,13 @@ func accumulateSameDictColPart(
 			}
 
 			scratch.GroupKeys[0] = StringBytesValue(rawBytes)
-			entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+			var entryIdx int
+			var err error
+			if hasPreHashes {
+				entryIdx, err = tbl.findOrCreateGroupWithHash(preHashes[ci]^0x9e3779b97f4a7c15, scratch.GroupKeys)
+			} else {
+				entryIdx, err = tbl.findOrCreateGroup(scratch.GroupKeys)
+			}
 			if err != nil {
 				return true, err
 			}
@@ -3672,12 +3683,23 @@ func accumulateDictKeyDictLenPart(
 		}
 	}
 
+	preHashes := keyCol.DictHashes
+	hasPreHashes := len(preHashes) >= dictLen
+	if hasPreHashes {
+		preHashes = preHashes[:dictLen]
+	}
 	for ci := 0; ci < dictLen; ci++ {
 		if active[ci] == 0 {
 			continue
 		}
 		scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
-		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		var entryIdx int
+		var err error
+		if hasPreHashes {
+			entryIdx, err = tbl.findOrCreateGroupWithHash(preHashes[ci]^0x9e3779b97f4a7c15, scratch.GroupKeys)
+		} else {
+			entryIdx, err = tbl.findOrCreateGroup(scratch.GroupKeys)
+		}
 		if err != nil {
 			return true, err
 		}
@@ -5316,6 +5338,24 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		return nil
 	}
 
+	appendPartitionedWithHash := func(workerID int, wp *globalStrDistinctWorkerParts, h uint64, b []byte) error {
+		if len(b) == 0 {
+			hasEmpty.Store(true)
+			return nil
+		}
+		if uint64(len(b)) > math.MaxUint32-12 {
+			return ErrMemoryLimitExceeded
+		}
+		partIdx := int(h >> globalStrDistinctPartShift)
+		pb := &wp.parts[partIdx]
+		recSize := 12 + len(b)
+		if len(pb.buf)+recSize <= cap(pb.buf) {
+			pb.appendInline(h, b, recSize)
+			return nil
+		}
+		return appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize)
+	}
+
 	appendPartitioned := func(workerID int, wp *globalStrDistinctWorkerParts, b []byte) error {
 		if len(b) == 0 {
 			hasEmpty.Store(true)
@@ -5351,6 +5391,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PopulateDictHashes:            wantPopulateDictHashes(true),
 		ZeroCopyGranules:              preFilter == nil,
 	}
 	if preFilter != nil {
@@ -5520,6 +5561,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				if len(newCodes) == 0 {
 					return nil
 				}
+				preHashes := col.DictHashes
+				hasPreHashes := len(preHashes) >= dictLen
+				if hasPreHashes {
+					preHashes = preHashes[:dictLen]
+				}
 				if len(col.DictOffsets) > 1 {
 					dictArena := col.DictArena
 					dictOffsets := col.DictOffsets
@@ -5537,7 +5583,12 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 						if uint64(len(b)) > math.MaxUint32-12 {
 							return ErrMemoryLimitExceeded
 						}
-						h := xxh3.Hash(b)
+						var h uint64
+						if hasPreHashes {
+							h = preHashes[ci]
+						} else {
+							h = xxh3.Hash(b)
+						}
 						partIdx := int(h >> globalStrDistinctPartShift)
 						pb := &wp.parts[partIdx]
 						recSize := 12 + len(b)
@@ -5559,7 +5610,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 								return err
 							}
 						}
-						if err := appendPartitioned(workerID, wp, dictBytes[ci]); err != nil {
+						var err error
+						if hasPreHashes {
+							err = appendPartitionedWithHash(workerID, wp, preHashes[ci], dictBytes[ci])
+						} else {
+							err = appendPartitioned(workerID, wp, dictBytes[ci])
+						}
+						if err != nil {
 							return err
 						}
 					}
@@ -5571,7 +5628,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							return err
 						}
 					}
-					if err := appendPartitioned(workerID, wp, stringAsReadOnlyBytes(col.Dict[ci])); err != nil {
+					var err error
+					if hasPreHashes {
+						err = appendPartitionedWithHash(workerID, wp, preHashes[ci], stringAsReadOnlyBytes(col.Dict[ci]))
+					} else {
+						err = appendPartitioned(workerID, wp, stringAsReadOnlyBytes(col.Dict[ci]))
+					}
+					if err != nil {
 						return err
 					}
 				}
@@ -5613,6 +5676,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				}
 			}
 
+			preHashes := col.DictHashes
+			hasPreHashes := len(preHashes) >= dictLen
+			if hasPreHashes {
+				preHashes = preHashes[:dictLen]
+			}
 			if len(col.DictOffsets) > 1 {
 				dictArena := col.DictArena
 				dictOffsets := col.DictOffsets
@@ -5626,7 +5694,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							return err
 						}
 					}
-					if err := appendPartitioned(workerID, wp, dictArena[dictOffsets[ci]:dictOffsets[ci+1]]); err != nil {
+					var err error
+					if hasPreHashes {
+						err = appendPartitionedWithHash(workerID, wp, preHashes[ci], dictArena[dictOffsets[ci]:dictOffsets[ci+1]])
+					} else {
+						err = appendPartitioned(workerID, wp, dictArena[dictOffsets[ci]:dictOffsets[ci+1]])
+					}
+					if err != nil {
 						return err
 					}
 				}
@@ -5644,7 +5718,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							return err
 						}
 					}
-					if err := appendPartitioned(workerID, wp, dictBytes[ci]); err != nil {
+					var err error
+					if hasPreHashes {
+						err = appendPartitionedWithHash(workerID, wp, preHashes[ci], dictBytes[ci])
+					} else {
+						err = appendPartitioned(workerID, wp, dictBytes[ci])
+					}
+					if err != nil {
 						return err
 					}
 				}
@@ -5660,7 +5740,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 						return err
 					}
 				}
-				if err := appendPartitioned(workerID, wp, stringAsReadOnlyBytes(col.Dict[ci])); err != nil {
+				var err error
+				if hasPreHashes {
+					err = appendPartitionedWithHash(workerID, wp, preHashes[ci], stringAsReadOnlyBytes(col.Dict[ci]))
+				} else {
+					err = appendPartitioned(workerID, wp, stringAsReadOnlyBytes(col.Dict[ci]))
+				}
+				if err != nil {
 					return err
 				}
 			}

@@ -2314,6 +2314,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PopulateDictHashes:            wantPopulateDictHashes(true),
 		ZeroCopyGranules:              useZeroCopyGranules,
 	}
 	if preFilterSpec != nil {
@@ -3307,12 +3308,19 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				return nil
 			}
 
+			preHashes := keyCol0.DictHashes
+			hasPreHashes := len(preHashes) >= dictLen
+			if hasPreHashes {
+				preHashes = preHashes[:dictLen]
+			}
+
 			// Optional per-part code->hash cache under ZeroCopyGranules so
-			// repeated codes across granules of the same part never re-hash.
+			// repeated codes across granules of the same part never re-hash
+			// when precomputed DictHashes are unavailable.
 			useCodeHash := false
 			var codeHash []dictDistinctHashSlot
 			var codeHashGen uint32
-			if useZeroCopyGranules && batch.Granules == 1 && (batch.Generation != 0 || batch.PartID != 0) {
+			if !hasPreHashes && useZeroCopyGranules && batch.Granules == 1 && (batch.Generation != 0 || batch.PartID != 0) {
 				if sc.ensureCodeHash(dictLen, sameDictPart, maxMem, &curMem, &peakMem) {
 					useCodeHash = true
 					codeHash = sc.codeHash
@@ -3357,7 +3365,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						fallbackHit.Store(true)
 						return errUnnestEarlyStop
 					}
-					if useCodeHash {
+					if hasPreHashes {
+						kh = preHashes[ci]
+					} else if useCodeHash {
 						hs := &codeHash[ci]
 						if hs.gen == codeHashGen {
 							kh = hs.hash
@@ -3437,7 +3447,15 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 						fallbackHit.Store(true)
 						return errUnnestEarlyStop
 					}
-					kh = xxh3.Hash(kb)
+					if len(keyCol0.DictHashes) > 0 && len(keyCol0.DictCodes) == batch.Rows {
+						if code := keyCol0.DictCodes[r]; uint64(code) < uint64(len(keyCol0.DictHashes)) {
+							kh = keyCol0.DictHashes[code]
+						} else {
+							kh = xxh3.Hash(kb)
+						}
+					} else {
+						kh = xxh3.Hash(kb)
+					}
 				}
 			}
 			sibBytes := 0

@@ -262,8 +262,9 @@ type Pager struct {
 	immutableReadRoots primaryReadRootTableV6 // Single accountable address/custody index.
 	verified           atomic.Pointer[verifiedBitset]
 	verifyOnRead       atomic.Bool
-	routeTableMu       sync.Mutex // serializes lazy internalRoutes allocation and ClearInternalRouteCache
-	internalRoutes     atomic.Pointer[internalRouteCache]
+	routeTableMu            sync.Mutex // serializes lazy internalRoutes allocation and ClearInternalRouteCache
+	internalRoutes          atomic.Pointer[internalRouteCache]
+	testAfterRouteTableLoad atomic.Pointer[func()]
 	routeEpoch         atomic.Uint64
 
 	growMu       sync.Mutex
@@ -2096,6 +2097,9 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 	}
 	set := &c[internalRouteSlot(pageID)]
 	wantTag := pageID + 1
+	if fn := p.testAfterRouteTableLoad.Load(); fn != nil {
+		(*fn)()
+	}
 
 	// Serialize writers per set so concurrent PutInternalRoute calls for the
 	// same pageID can never populate both ways, and bind entry.Epoch strictly to

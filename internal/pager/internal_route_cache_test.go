@@ -734,42 +734,48 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 			t.Fatalf("observed cached entry with epoch exceeding current RouteEpoch")
 		}
 
-		// Deterministic delayed-publisher generation test: park a publisher after
-		// it loads generation table tblA (epoch E) by holding tblA[slot].mu, then
-		// clear the cache and publish freshEntry into generation tblB (epoch E+1).
-		// Resuming the delayed publisher must invalidate its stale entry without
-		// displacing or invalidating freshEntry.
+		// Deterministic delayed-publisher generation test: park a publisher right
+		// after it loads generation table tblA (before locking tblA[slot].mu),
+		// then clear the cache and publish freshEntry into generation tblB
+		// (epoch E+1). Resuming the delayed publisher must invalidate its stale
+		// entry without displacing or invalidating freshEntry.
 		p.PutInternalRoute(pageID, makeTestRouteEntry(pageID, 30))
 		tblA := p.internalRoutes.Load()
 		if tblA == nil {
 			t.Fatalf("expected active route table tblA")
 		}
-		setA := &tblA[internalRouteSlot(pageID)]
 		staleEntry := makeTestRouteEntry(pageID, 31)
 		freshEntry := makeTestRouteEntry(pageID, 32)
 
-		setA.mu.Lock()
+		tableLoaded := make(chan struct{})
+		releasePublisher := make(chan struct{})
+		var hookedOnce atomic.Bool
+		hook := func() {
+			if hookedOnce.CompareAndSwap(false, true) {
+				close(tableLoaded)
+				<-releasePublisher
+			}
+		}
+		p.testAfterRouteTableLoad.Store(&hook)
+
 		delayedDone := make(chan struct{})
 		go func() {
 			defer close(delayedDone)
 			p.PutInternalRoute(pageID, staleEntry)
 		}()
-		deadline := time.Now().Add(2 * time.Second)
-		for !staleEntry.published.Load() && time.Now().Before(deadline) {
-			runtime.Gosched()
-		}
-		if !staleEntry.published.Load() {
-			setA.mu.Unlock()
+		select {
+		case <-tableLoaded:
+		case <-time.After(2 * time.Second):
+			p.testAfterRouteTableLoad.Store(nil)
+			close(releasePublisher)
 			<-delayedDone
-			t.Fatalf("delayed publisher did not reach publication boundary")
+			t.Fatalf("delayed publisher did not reach table-load boundary")
 		}
-		// Give the goroutine a brief moment to block on setA.mu.Lock() after
-		// sampling tblA so it resumes strictly after ClearInternalRouteCache.
-		time.Sleep(5 * time.Millisecond)
+		p.testAfterRouteTableLoad.Store(nil)
 
 		p.ClearInternalRouteCache()
 		p.PutInternalRoute(pageID, freshEntry)
-		setA.mu.Unlock()
+		close(releasePublisher)
 		<-delayedDone
 
 		if !staleEntry.IsInvalidated() {

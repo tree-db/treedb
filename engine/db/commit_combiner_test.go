@@ -205,7 +205,7 @@ func BenchmarkDBCommitCombiner(b *testing.B) {
 					samples := make([]int64, 0, min(b.N, maxSamples))
 					stride := 1
 					if b.N > maxSamples {
-						stride = b.N / maxSamples
+						stride = (b.N + maxSamples - 1) / maxSamples
 					}
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
@@ -259,7 +259,7 @@ func BenchmarkDBCommitCombiner(b *testing.B) {
 						defer wg.Done()
 						stride := 1
 						if n > maxPerWorker {
-							stride = n / maxPerWorker
+							stride = (n + maxPerWorker - 1) / maxPerWorker
 						}
 						local := workerSamples[workerID][:0]
 						for i := 0; i < n; i++ {

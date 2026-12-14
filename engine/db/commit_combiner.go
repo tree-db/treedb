@@ -244,8 +244,13 @@ func (db *DB) releaseOrHandoffCommitLeader() {
 
 func (db *DB) runHandedOffCommitLeader(self *commitCombineReq) error {
 	leaderFinished := false
+	var batch []*commitCombineReq
 	defer func() {
 		if !leaderFinished {
+			// batch[0] is the leader's own request. Entries already notified are nil.
+			if len(batch) > 1 {
+				db.finishCombined(batch[1:], errCommitCombinerClosed)
+			}
 			db.combineMu.Lock()
 			db.drainCombinedLocked(errCommitCombinerClosed)
 			db.combineLeaderActive = false
@@ -269,7 +274,7 @@ func (db *DB) runHandedOffCommitLeader(self *commitCombineReq) error {
 		return errCommitCombinerClosed
 	}
 	scratch[0] = self
-	batch := db.collectCombinedBatchLocked(scratch[:1])
+	batch = db.collectCombinedBatchLocked(scratch[:1])
 	db.combineMu.Unlock()
 
 	err := db.applyCombinedBatch(batch)
@@ -285,9 +290,13 @@ func (db *DB) runHandedOffCommitLeader(self *commitCombineReq) error {
 
 func (db *DB) runCommitCombinerLeaderDrain() {
 	var scratch [commitCombineMaxBatch]*commitCombineReq
+	var batch []*commitCombineReq
 	leaderReleased := false
 	defer func() {
 		if !leaderReleased {
+			if len(batch) > 0 {
+				db.finishCombined(batch, errCommitCombinerClosed)
+			}
 			db.combineMu.Lock()
 			db.drainCombinedLocked(errCommitCombinerClosed)
 			db.combineLeaderActive = false
@@ -319,11 +328,12 @@ func (db *DB) runCommitCombinerLeaderDrain() {
 			db.combineMu.Unlock()
 			return
 		}
-		batch := db.collectCombinedBatchLocked(scratch[:0])
+		batch = db.collectCombinedBatchLocked(scratch[:0])
 		db.combineMu.Unlock()
 
 		err := db.applyCombinedBatch(batch)
 		db.finishCombined(batch, err)
+		batch = nil
 	}
 }
 

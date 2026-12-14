@@ -1976,9 +1976,10 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		workerParts      = make([]*dictEvalWorkerParts, workers)
 		workerCompTbls   = make([]*dictEvalPhase2Table, workers)
 		workerLocals     = make([]*dictEvalLocalTable, workers)
-		workerCodeCounts       = make([][]int64, workers)
-		workerCodeCountsZeroed = make([]bool, workers)
-		workerActiveCodes      = make([][]uint32, workers)
+		workerCodeCounts          = make([][]int64, workers)
+		workerCodeCountsDirtyLen  = make([]int, workers)
+		workerCodeCountsZeroedCap = make([]int, workers)
+		workerActiveCodes         = make([][]uint32, workers)
 		workerSelRows          = make([][]int, workers)
 		workerLutScratch = make([][]uint8, workers)
 		workerLutTmp     = make([][]uint8, workers)
@@ -2404,6 +2405,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 
 		// Count active dict codes into pooled worker-private int64 slice.
+		// Maintain the strict invariant that workerCodeCounts[workerID][0:zeroedCap]
+		// is zeroed whenever dirtyLen == 0:
+		//  - If dirtyLen > 0, clear the FULL previously dirty extent [:dirtyLen]
+		//    before shrinking or reusing the slab.
+		//  - If dictLen > zeroedCap, clear the newly exposed tail [zeroedCap:dictLen].
 		// On sparse granules (e.g. PreFilterGranule survivors or selective filters
 		// where rowCount*4 < dictLen), track activeCodes so we iterate and clear
 		// only touched codes in O(active) instead of O(dictLen).
@@ -2412,12 +2418,20 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				releaseInt64Slab(workerCodeCounts[workerID])
 			}
 			workerCodeCounts[workerID] = acquireInt64Slab(dictLen)
-			workerCodeCountsZeroed[workerID] = true
+			workerCodeCountsDirtyLen[workerID] = 0
+			workerCodeCountsZeroedCap[workerID] = dictLen
 		} else {
+			if dirtyLen := workerCodeCountsDirtyLen[workerID]; dirtyLen > 0 {
+				clear(workerCodeCounts[workerID][:dirtyLen])
+				workerCodeCountsDirtyLen[workerID] = 0
+				if dirtyLen > workerCodeCountsZeroedCap[workerID] {
+					workerCodeCountsZeroedCap[workerID] = dirtyLen
+				}
+			}
 			workerCodeCounts[workerID] = workerCodeCounts[workerID][:dictLen]
-			if !workerCodeCountsZeroed[workerID] {
-				clear(workerCodeCounts[workerID])
-				workerCodeCountsZeroed[workerID] = true
+			if zeroedCap := workerCodeCountsZeroedCap[workerID]; dictLen > zeroedCap {
+				clear(workerCodeCounts[workerID][zeroedCap:dictLen])
+				workerCodeCountsZeroedCap[workerID] = dictLen
 			}
 		}
 		codeCounts := workerCodeCounts[workerID]
@@ -2572,7 +2586,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		if useSparse {
 			workerActiveCodes[workerID] = activeCodes[:0]
 		}
-		workerCodeCountsZeroed[workerID] = false
+		workerCodeCountsDirtyLen[workerID] = dictLen
 
 		if nullRows > 0 {
 			totalNullRows.Add(nullRows)
@@ -2671,7 +2685,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						return err
 					}
 				}
-				workerCodeCountsZeroed[workerID] = true
+				workerCodeCountsDirtyLen[workerID] = 0
 			} else {
 				for ci, cnt := range codeCounts {
 					if cnt == 0 {
@@ -2924,7 +2938,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 					return err
 				}
 			}
-			workerCodeCountsZeroed[workerID] = true
+			workerCodeCountsDirtyLen[workerID] = 0
 		} else {
 			for ci, cnt := range codeCounts {
 				if cnt == 0 {

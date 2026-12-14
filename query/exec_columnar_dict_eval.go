@@ -3373,8 +3373,20 @@ func accumulateConstInt64KeySingleDictLenPart(
 	} else {
 		// Dictionary code-frequency histogram path: evaluates UTF-8 rune lengths
 		// (and MIN/MAX) ONCE per unique active dictionary entry.
-		if tbl.maxMemBytes > 0 && int64(dictLen)*8 > tbl.maxMemBytes/2 {
-			return false, nil
+		slabBytes := int64(dictLen) * 8
+		if tbl.maxMemBytes > 0 {
+			if slabBytes > tbl.maxMemBytes/2 {
+				return false, nil
+			}
+			if tbl.sharedMem != nil {
+				if tbl.sharedMem.Add(slabBytes) > tbl.maxMemBytes {
+					tbl.sharedMem.Add(-slabBytes)
+					return false, nil
+				}
+				defer tbl.sharedMem.Add(-slabBytes)
+			} else if err := tbl.checkMemory(slabBytes); err != nil {
+				return false, nil
+			}
 		}
 		codeCounts := acquireInt64Slab(dictLen)
 		defer releaseInt64Slab(codeCounts)

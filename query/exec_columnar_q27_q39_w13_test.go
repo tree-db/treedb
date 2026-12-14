@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"testing"
 	"unicode/utf8"
 
@@ -296,7 +297,7 @@ func TestW13_ConstAndMixedInt64KeyDictLenParity(t *testing.T) {
 												}
 											} else {
 												wantAvg := float64(st.sum) / float64(st.cntValid)
-												if got.Kind != KindFloat64 || math.Abs(got.F64-wantAvg) > 1e-9 {
+												if got.Kind != KindFloat64 || math.IsNaN(got.F64) || math.Abs(got.F64-wantAvg) > 1e-9 {
 													t.Fatalf("key=%d agg[%d] AVG=%+v want %v", gk[0].I64, ai, got, wantAvg)
 												}
 											}
@@ -328,7 +329,40 @@ func TestW13_ConstAndMixedInt64KeyDictLenParity(t *testing.T) {
 	}
 }
 
-func openW13DictEvalFixture(tb testing.TB, parts, rowsPerPart int) (*collections.CollectionManager, *collections.Collection, *collections.Collection, func()) {
+func assertW13RowsParity(t *testing.T, label string, got, want []Row) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: row count mismatch: got %d, want %d", label, len(got), len(want))
+	}
+	for i := range want {
+		if len(got[i].Values) != len(want[i].Values) {
+			t.Fatalf("%s: row %d col count mismatch: got %d, want %d", label, i, len(got[i].Values), len(want[i].Values))
+		}
+		for j := range want[i].Values {
+			gv, wv := got[i].Values[j], want[i].Values[j]
+			if gv.Kind == KindFloat64 && wv.Kind == KindFloat64 {
+				gNaN, wNaN := math.IsNaN(gv.F64), math.IsNaN(wv.F64)
+				if gNaN || wNaN {
+					if gNaN != wNaN {
+						t.Fatalf("%s: row %d col %d NaN mismatch: got %v, want %v", label, i, j, gv.F64, wv.F64)
+					}
+					continue
+				}
+				diff := math.Abs(gv.F64 - wv.F64)
+				tol := 1e-9 * math.Max(1.0, math.Abs(wv.F64))
+				if diff > tol {
+					t.Fatalf("%s: row %d col %d float mismatch: got %v, want %v", label, i, j, gv.F64, wv.F64)
+				}
+				continue
+			}
+			if !reflect.DeepEqual(gv, wv) {
+				t.Fatalf("%s: row %d col %d mismatch:\n  got:  %#v\n  want: %#v", label, i, j, gv, wv)
+			}
+		}
+	}
+}
+
+func openW13DictEvalFixture(tb testing.TB, parts, rowsPerPart int) (*collections.CollectionManager, *collections.Collection, *collections.Collection) {
 	tb.Helper()
 	opts := treedb.OptionsFor(treedb.ProfileDurable, tb.TempDir())
 	opts.BackgroundCheckpointInterval = -1
@@ -338,12 +372,14 @@ func openW13DictEvalFixture(tb testing.TB, parts, rowsPerPart int) (*collections
 		tb.Fatalf("open backend: %v", err)
 	}
 	mgr := collections.NewCollectionManager(d)
+	tb.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	})
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 		Name:    "w13_row",
 		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
 	}); err != nil {
-		_ = mgr.Close()
-		_ = cleanupDB()
 		tb.Fatalf("create row col: %v", err)
 	}
 	colJSON := `{
@@ -361,13 +397,9 @@ func openW13DictEvalFixture(tb testing.TB, parts, rowsPerPart int) (*collections
 	}`
 	var colOpts collections.CollectionOptions
 	if err := json.Unmarshal([]byte(colJSON), &colOpts); err != nil {
-		_ = mgr.Close()
-		_ = cleanupDB()
 		tb.Fatalf("unmarshal colOpts: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "w13_col", Options: colOpts}); err != nil {
-		_ = mgr.Close()
-		_ = cleanupDB()
 		tb.Fatalf("create col col: %v", err)
 	}
 	rowCol, _ := mgr.OpenCollection("w13_row")
@@ -411,15 +443,11 @@ func openW13DictEvalFixture(tb testing.TB, parts, rowsPerPart int) (*collections
 			tb.Fatalf("colCol.InsertBatch: %v", err)
 		}
 	}
-	return mgr, rowCol, colCol, func() {
-		_ = mgr.Close()
-		_ = cleanupDB()
-	}
+	return mgr, rowCol, colCol
 }
 
 func TestW13_DictEvalPart_PreFilterGranuleAndLazyMinMaxParity(t *testing.T) {
-	mgr, rowCol, colCol, cleanup := openW13DictEvalFixture(t, 2, 16384)
-	defer cleanup()
+	mgr, rowCol, colCol := openW13DictEvalFixture(t, 2, 16384)
 
 	ctx := context.Background()
 	hostKeyExpr := Call("REGEXP_REPLACE", Field("ref_url"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
@@ -515,7 +543,152 @@ func TestW13_DictEvalPart_PreFilterGranuleAndLazyMinMaxParity(t *testing.T) {
 			if tc.expectGranPruned && preStats.PreFilterGranulesPruned == 0 {
 				t.Fatalf("expected PreFilterGranulesPruned > 0, got stats=%+v", preStats)
 			}
-			assertMKRowsParity(t, tc.name, colRes.Rows, rowRes.Rows)
+			assertW13RowsParity(t, tc.name, colRes.Rows, rowRes.Rows)
+		})
+	}
+}
+
+// TestW13_DictEvalPart_WorkerCodeCountsSlabResizeParity reproduces the exact
+// dense(1024) -> sparse(300) -> dense(1024) slab-reuse sequence on a single
+// worker (Workers=1) to verify stale tail counters are never leaked across
+// parts with differing dictionary cardinalities.
+func TestW13_DictEvalPart_WorkerCodeCountsSlabResizeParity(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	}()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "slab_row",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create row col: %v", err)
+	}
+	colJSON := `{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "tenant_id", "path": "tenant_id", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "ref_url", "path": "ref_url", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+			]
+		}
+	}`
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(colJSON), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "slab_col", Options: colOpts}); err != nil {
+		t.Fatalf("create col col: %v", err)
+	}
+	rowCol, _ := mgr.OpenCollection("slab_row")
+	colCol, _ := mgr.OpenCollection("slab_col")
+
+	// Part 0: dense, 1024 distinct strings, all rows match tenant_id=62.
+	// Part 1: sparse, 300 distinct strings, only 10 rows match tenant_id=62 (10*4 < 300 -> useSparse=true).
+	// Part 2: dense, 1024 distinct strings (distinct from Part 0), all rows match tenant_id=62.
+	// Part 3: sparse, 1024 distinct strings, only 20 rows match tenant_id=62 (20*4 < 1024 -> useSparse=true).
+	partSpecs := []struct {
+		rows      int
+		dictCard  int
+		matchRows int
+		prefix    string
+	}{
+		{rows: 2048, dictCard: 1024, matchRows: 2048, prefix: "p0"},
+		{rows: 600, dictCard: 300, matchRows: 10, prefix: "p1"},
+		{rows: 2048, dictCard: 1024, matchRows: 2048, prefix: "p2"},
+		{rows: 2048, dictCard: 1024, matchRows: 20, prefix: "p3"},
+	}
+	for p, ps := range partSpecs {
+		ids := make([][]byte, ps.rows)
+		docs := make([][]byte, ps.rows)
+		for i := 0; i < ps.rows; i++ {
+			ids[i] = []byte(fmt.Sprintf("p%d-r%05d", p, i))
+			tid := int64(10)
+			if i < ps.matchRows {
+				tid = 62
+			}
+			u := fmt.Sprintf("https://%s-host-%04d.example.com/item/%d", ps.prefix, i%ps.dictCard, i%ps.dictCard)
+			docs[i] = []byte(fmt.Sprintf(`{"tenant_id":%d,"ref_url":%q}`, tid, u))
+		}
+		if _, err := rowCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("rowCol.InsertBatch p%d: %v", p, err)
+		}
+		if _, err := colCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("colCol.InsertBatch p%d: %v", p, err)
+		}
+	}
+
+	ctx := context.Background()
+	hostKeyExpr := Call("REGEXP_REPLACE", Field("ref_url"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
+	lenRefExpr := Call("LENGTH", Field("ref_url"))
+	qOpts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1}
+
+	plans := []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "DirectDictKey",
+			plan: QueryPlan{
+				Filter: Eq(Field("tenant_id"), Lit(Int64Value(62))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "ref_url", Expr: Field("ref_url")}},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "avg_l", Op: AggAvg, Expr: lenRefExpr},
+					},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("ref_url")}},
+			},
+		},
+		{
+			name: "RegexpDictKey",
+			plan: QueryPlan{
+				Filter: Eq(Field("tenant_id"), Lit(Int64Value(62))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "k", Expr: hostKeyExpr}},
+					Aggs: []AggSpec{
+						{Name: "c", Op: AggCountStar},
+						{Name: "avg_l", Op: AggAvg, Expr: lenRefExpr},
+						{Name: "mn", Op: AggMin, Expr: Field("ref_url")},
+					},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("k")}},
+			},
+		},
+	}
+
+	for _, tc := range plans {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, err := Compile(rowCol, mgr, tc.plan, qOpts)
+			if err != nil {
+				t.Fatalf("compile row: %v", err)
+			}
+			want, err := rc.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec row: %v", err)
+			}
+			cc, err := Compile(colCol, mgr, tc.plan, qOpts)
+			if err != nil {
+				t.Fatalf("compile col: %v", err)
+			}
+			got, err := cc.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec col: %v", err)
+			}
+			assertW13RowsParity(t, tc.name, got.Rows, want.Rows)
 		})
 	}
 }
@@ -692,8 +865,7 @@ func BenchmarkW13_Int64KeyDictLen_ConstPart(b *testing.B) {
 }
 
 func BenchmarkW13_DictEvalPart_PreFilterGranuleLazyMinMax(b *testing.B) {
-	mgr, _, colCol, cleanup := openW13DictEvalFixture(b, 4, 32768)
-	defer cleanup()
+	mgr, _, colCol := openW13DictEvalFixture(b, 4, 32768)
 
 	ctx := context.Background()
 	hostKeyExpr := Call("REGEXP_REPLACE", Field("ref_url"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))

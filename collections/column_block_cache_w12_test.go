@@ -784,6 +784,32 @@ func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testin
 			t.Fatalf("smaller 30 KiB cold entry should have been evicted")
 		}
 	})
+
+	// Sub-case: single-shard cache with an oversized 180 KiB tail followed by a
+	// newer 30 KiB entry must advance the cold watermark past the ineligible
+	// oversized tail and evict the 30 KiB entry.
+	t.Run("single_shard_advances_watermark_past_oversized_tail", func(t *testing.T) {
+		c3 := newColumnBlockCache(256 << 10) // 1 shard
+		defer c3.Close()
+		pkBig := i5BlockCachePartKey("/tmp/w12_skip1", "ns", 1, 0)
+		pkSmall := i5BlockCachePartKey("/tmp/w12_skip1", "ns", 2, 0)
+		if !c3.putGranule(pkBig, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (180<<10)/8), nil, nil)) {
+			t.Fatalf("put big failed")
+		}
+		if !c3.putGranule(pkSmall, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (30<<10)/8), nil, nil)) {
+			t.Fatalf("put small failed")
+		}
+		freed := c3.evictColdBytes(44<<10, 44<<10)
+		if freed < 30<<10 || freed > 44<<10 {
+			t.Fatalf("expected single-shard watermark advancement to evict 30 KiB entry, got freed=%d", freed)
+		}
+		if _, ok := c3.getGranule(pkBig, "c", 0); !ok {
+			t.Fatalf("oversized 180 KiB tail should remain resident")
+		}
+		if _, ok := c3.getGranule(pkSmall, "c", 0); ok {
+			t.Fatalf("newer 30 KiB entry should have been evicted after watermark advancement")
+		}
+	})
 }
 
 func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {

@@ -626,35 +626,44 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 
 		const targetID = uint64(42)
 		slot := internalRouteSlot(targetID)
-		p.PutInternalRoute(targetID, makeTestRouteEntry(targetID, 100))
-
-		var wg sync.WaitGroup
-		var dupSeen atomic.Bool
-		for g := 0; g < 6; g++ {
-			wg.Add(1)
-			go func(id int) {
-				defer wg.Done()
-				for i := 0; i < 400; i++ {
-					p.PutInternalRoute(targetID, makeTestRouteEntry(targetID, uint64(1000+id*1000+i)))
-					if i%25 == 0 {
-						p.InvalidateInternalRoute(targetID)
-					}
-					if c := p.internalRoutes.Load(); c != nil {
-						set := &c[slot]
-						set.mu.Lock()
-						e0 := set.ways[0].Load()
-						e1 := set.ways[1].Load()
-						if e0 != nil && e1 != nil && e0.PageID == targetID && e1.PageID == targetID {
-							dupSeen.Store(true)
-						}
-						set.mu.Unlock()
-					}
-				}
-			}(g)
+		colliders := cbSwizzleFindCollidingIDs(targetID, 2)
+		if len(colliders) < 2 {
+			t.Fatalf("expected at least 2 colliding IDs for page %d", targetID)
 		}
-		wg.Wait()
-		if dupSeen.Load() {
-			t.Fatalf("concurrent PutInternalRoute populated both ways with pageID=%d", targetID)
+
+		// Repeatedly fill both ways of the target set with distinct colliders so
+		// neither way holds targetID, then launch two synchronized publishers for
+		// targetID to exercise victim selection concurrently and assert targetID
+		// is never populated in both ways at once.
+		for iter := 0; iter < 300; iter++ {
+			p.PutInternalRoute(colliders[0], makeTestRouteEntry(colliders[0], uint64(100+iter)))
+			p.PutInternalRoute(colliders[1], makeTestRouteEntry(colliders[1], uint64(200+iter)))
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for g := 0; g < 2; g++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					<-start
+					p.PutInternalRoute(targetID, makeTestRouteEntry(targetID, uint64(1000+id*1000+iter)))
+				}(g)
+			}
+			close(start)
+			wg.Wait()
+
+			if c := p.internalRoutes.Load(); c != nil {
+				set := &c[slot]
+				set.mu.Lock()
+				e0 := set.ways[0].Load()
+				e1 := set.ways[1].Load()
+				dup := e0 != nil && e1 != nil && e0.PageID == targetID && e1.PageID == targetID
+				set.mu.Unlock()
+				if dup {
+					t.Fatalf("iter=%d: concurrent PutInternalRoute populated both ways with pageID=%d", iter, targetID)
+				}
+			}
+			p.InvalidateInternalRoute(targetID)
 		}
 	})
 
@@ -723,6 +732,54 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 		wg.Wait()
 		if badEpoch.Load() {
 			t.Fatalf("observed cached entry with epoch exceeding current RouteEpoch")
+		}
+
+		// Deterministic delayed-publisher generation test: park a publisher after
+		// it loads generation table tblA (epoch E) by holding tblA[slot].mu, then
+		// clear the cache and publish freshEntry into generation tblB (epoch E+1).
+		// Resuming the delayed publisher must invalidate its stale entry without
+		// displacing or invalidating freshEntry.
+		p.PutInternalRoute(pageID, makeTestRouteEntry(pageID, 30))
+		tblA := p.internalRoutes.Load()
+		if tblA == nil {
+			t.Fatalf("expected active route table tblA")
+		}
+		setA := &tblA[internalRouteSlot(pageID)]
+		staleEntry := makeTestRouteEntry(pageID, 31)
+		freshEntry := makeTestRouteEntry(pageID, 32)
+
+		setA.mu.Lock()
+		delayedDone := make(chan struct{})
+		go func() {
+			defer close(delayedDone)
+			p.PutInternalRoute(pageID, staleEntry)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for !staleEntry.published.Load() && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		if !staleEntry.published.Load() {
+			setA.mu.Unlock()
+			<-delayedDone
+			t.Fatalf("delayed publisher did not reach publication boundary")
+		}
+		// Give the goroutine a brief moment to block on setA.mu.Lock() after
+		// sampling tblA so it resumes strictly after ClearInternalRouteCache.
+		time.Sleep(5 * time.Millisecond)
+
+		p.ClearInternalRouteCache()
+		p.PutInternalRoute(pageID, freshEntry)
+		setA.mu.Unlock()
+		<-delayedDone
+
+		if !staleEntry.IsInvalidated() {
+			t.Fatalf("expected delayed staleEntry to be invalidated after generation change")
+		}
+		if freshEntry.IsInvalidated() {
+			t.Fatalf("delayed publisher invalidated current-generation freshEntry")
+		}
+		if cur := p.GetInternalRoute(pageID); cur != freshEntry {
+			t.Fatalf("delayed publisher displaced current route: got=%p want=%p", cur, freshEntry)
 		}
 	})
 }

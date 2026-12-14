@@ -55,7 +55,8 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 	}
 	defer unmapFixedWAL(mapped)
 
-	if !bytes.Equal(mapped[:8], fixedWALMagic[:]) {
+	isV4 := bytes.Equal(mapped[:8], fixedWALMagicV4[:])
+	if !isV4 && !bytes.Equal(mapped[:8], fixedWALMagic[:]) {
 		return 0, false, false, nil
 	}
 	capacity := int64(binary.LittleEndian.Uint64(mapped[24:32]))
@@ -74,6 +75,9 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 	}
 	var identity [16]byte
 	copy(identity[:], mapped[8:24])
+	if isV4 && allZeroBytes(identity[:]) {
+		return 0, false, false, nil
+	}
 	maxSegmentSize := normalizeMaxSegmentSize(opts.MaxSegmentSize)
 
 	procs := runtime.GOMAXPROCS(0)
@@ -93,7 +97,15 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 		fixedWALCleanupScanChunkPool.Put(chunk)
 	}()
 
-	if workers > 1 && len(mapped) >= 1<<20 {
+	if isV4 {
+		if capacity-fixedWALHeaderSize < 2*fixedWALWitnessSize {
+			return 0, true, true, nil
+		}
+		firstProbe := mapped[fixedWALHeaderSize : fixedWALHeaderSize+fixedWALWitnessSize]
+		if (firstProbe[0] == 0 && allZeroBytes(firstProbe)) || !bytes.Equal(firstProbe[8:24], identity[:]) {
+			return 0, true, true, nil
+		}
+	} else if workers > 1 && len(mapped) >= 1<<20 {
 		prefaultMappedReadOnly(mapped, workers)
 	}
 
@@ -105,13 +117,23 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 		n := 0
 		hitEOF := false
 		for n < fixedWALCleanupScanChunkSize && pos < capacity {
+			if isV4 && capacity-pos < 2*fixedWALWitnessSize {
+				hitEOF = true
+				break
+			}
 			count := min(int64(fixedWALWitnessSize), capacity-pos)
 			probe := mapped[pos : pos+count]
 			if probe[0] == 0 && allZeroBytes(probe) {
-				rem := mapped[pos+count : capacity]
-				if len(rem) > 0 && !allZeroBytesParallel(rem, workers) {
-					return 0, false, false, nil
+				if !isV4 {
+					rem := mapped[pos+count : capacity]
+					if len(rem) > 0 && !allZeroBytesParallel(rem, workers) {
+						return 0, false, false, nil
+					}
 				}
+				hitEOF = true
+				break
+			}
+			if isV4 && (count < fixedWALWitnessSize || !bytes.Equal(probe[8:24], identity[:])) {
 				hitEOF = true
 				break
 			}

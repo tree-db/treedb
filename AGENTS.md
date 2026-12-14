@@ -14,19 +14,19 @@
 - **Index (B-Tree):** Copy-on-write paged index storing inline values or value-log pointers.
 - See [docs/architecture.md](docs/architecture.md) for the subsystem overview.
 
-## Repository Boundaries (Enforced by `TestModulePurity` & `TestRootDirectoryLayout`)
+## Repository Boundaries (Enforced by `internal/repoguards`)
 
-- `go.mod` must remain `module treedb.dev` with **zero** `replace` directives, **zero** `github.com/snissn/*` dependencies, and **zero** CGO/comparator dependencies.
-- Keep `/` clean (`<= 4` `.go` files: `doc.go`, `treedb.go` 1:1 facade over `engine/kv`, `module_purity_test.go`; and 11 top-level directories: `cmd/`, `collections/`, `docs/`, `engine/`, `examples/`, `internal/`, `objstore/`, `protocol/`, `query/`, `readonly/`, `sql/`). Place KV engine implementation and tests in `engine/kv/`, storage internals in `internal/`, and wire servers in `protocol/`.
+- `go.mod` must remain `module treedb.dev` with **zero** `replace` directives and **zero** `github.com/snissn/*` dependencies (`TestGoModAndArtifactHygiene`), and lightweight KV/`readonly` packages must not transitively import Raft, bbolt, or the Mongo driver (`TestLightweightLayerDependencies`).
+- Keep `/` clean (`TestRootDirectoryLayout`, `TestRootFacadeExportsMatchEngineKV`): exact 2 root `.go` files (`doc.go`, `treedb.go` 1:1 facade over `engine/kv`) and 11 top-level semantic directories (`cmd/`, `collections/`, `docs/`, `engine/`, `examples/`, `internal/`, `objstore/`, `protocol/`, `query/`, `readonly/`, `sql/`). Place KV engine implementation and tests in `engine/kv/`, storage internals in `internal/`, and wire servers in `protocol/`.
 - Keep `tree-db/treedb` ultra-lean to clone: cross-engine benchmark harnesses, comparative methodologies, and performance reports belong in [`tree-db/treedb-bench`](https://github.com/tree-db/treedb-bench); CGO/non-Go connectors belong in [`tree-db/treedb-integrations`](https://github.com/tree-db/treedb-integrations).
-- `TestModulePurity_GoModAndTrackedSize` enforces banned directories (`benchmarks/`, `docs/benchmarks/`, `docs/performance/`, `docs/evidence/`, `docs/spec/`, `artifacts/`), bulky artifact extensions, per-file size caps, and the `< 384 KiB` `docs/` budget.
+- `TestGoModAndArtifactHygiene` enforces banned benchmark/report directories (`benchmarks/`, `docs/benchmarks/`, `docs/performance/`, `docs/evidence/`, `docs/reports/`, `artifacts/`, `testdata/benchmarks/`), bulky artifact extensions outside `testdata/`, per-file size caps (`<= 128 KiB` in `testdata/`, `<= 512 KiB` for non-`.go` files), and the `<= 384 KiB` `docs/` budget.
 
 ## Verification
 
 ```sh
 umask 0022
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -run '^Test(ModulePurity|RootDirectoryLayout|RootFacadeExports)' -v .
+CGO_ENABLED=0 go test -v ./internal/repoguards
 CGO_ENABLED=0 go test -short ./...
 GOOS=js GOARCH=wasm go build ./readonly
 GOOS=wasip1 GOARCH=wasm go build -o /dev/null ./examples/treedb_wasi

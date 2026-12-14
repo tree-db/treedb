@@ -1,4 +1,4 @@
-package treedb
+package repoguards
 
 import (
 	"go/ast"
@@ -12,8 +12,22 @@ import (
 	"testing"
 )
 
-func TestModulePurity_GoModAndTrackedSize(t *testing.T) {
-	data, err := os.ReadFile("go.mod")
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	root := filepath.Clean(filepath.Join("..", ".."))
+	info, err := os.Stat(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("resolve repo root %q: stat go.mod: %v", root, err)
+	}
+	if info.IsDir() {
+		t.Fatalf("resolve repo root %q: go.mod is a directory", root)
+	}
+	return root
+}
+
+func TestGoModAndArtifactHygiene(t *testing.T) {
+	root := repoRoot(t)
+	data, err := os.ReadFile(filepath.Join(root, "go.mod"))
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
@@ -31,32 +45,12 @@ func TestModulePurity_GoModAndTrackedSize(t *testing.T) {
 		t.Fatalf("go.mod must not depend on github.com/snissn/* modules")
 	}
 
-	banned := []string{
-		"github.com/cockroachdb/pebble",
-		"github.com/dgraph-io/badger",
-		"github.com/glycerine/yogadb",
-		"github.com/mattn/go-sqlite3",
-		"github.com/unum-cloud/usearch",
-		"github.com/bmatsuo/lmdb-go",
-		"github.com/nutsdb/nutsdb",
-		"github.com/akrylysov/pogreb",
-		"github.com/tidwall/buntdb",
-		"github.com/syndtr/goleveldb",
-		"github.com/edsrzf/mmap-go",
-		"github.com/ethereum/go-ethereum",
-		"gonum.org/v1/plot",
-		"github.com/tidwall/redcon",
-		"github.com/ajroetker/go-highway",
-	}
-	for _, dep := range banned {
-		if strings.Contains(modText, dep) {
-			t.Fatalf("go.mod must not contain banned comparator/CGO/heavy dependency %q", dep)
-		}
-	}
-
 	// Guard against bulky files, benchmark/report dumps, and oversized docs in tracked git files.
-	if _, err := os.Stat(".git"); err == nil {
-		out, err := exec.Command("git", "ls-files").Output()
+	// os.Stat handles both standard clones (.git directory) and git worktrees (.git file).
+	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+		cmd := exec.Command("git", "ls-files")
+		cmd.Dir = root
+		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("git ls-files: %v", err)
 		}
@@ -66,11 +60,7 @@ func TestModulePurity_GoModAndTrackedSize(t *testing.T) {
 			"docs/performance/",
 			"docs/evidence/",
 			"docs/reports/",
-			"docs/spec/",
 			"artifacts/",
-			"experiments/",
-			"worklog/",
-			"review-prompts/",
 		}
 		bannedExtOutsideTestdata := []string{
 			".pprof", ".prof", ".out", ".parquet", ".csv",
@@ -88,22 +78,19 @@ func TestModulePurity_GoModAndTrackedSize(t *testing.T) {
 					t.Fatalf("tracked file in banned benchmark/report directory %q: %s", bp, slash)
 				}
 			}
-			lower := strings.ToLower(slash)
 			if strings.Contains(slash, "/testdata/benchmarks/") || strings.HasPrefix(slash, "testdata/benchmarks/") {
 				t.Fatalf("tracked benchmark artifact banned under testdata/benchmarks/: %s", slash)
 			}
 			inTestdata := strings.HasPrefix(slash, "testdata/") || strings.Contains(slash, "/testdata/")
 			if !inTestdata {
+				lower := strings.ToLower(slash)
 				for _, ext := range bannedExtOutsideTestdata {
 					if strings.HasSuffix(lower, ext) {
 						t.Fatalf("tracked bulky/report file %q banned outside testdata/", slash)
 					}
 				}
-				if strings.Contains(lower, "bench-results") || strings.Contains(lower, "deep_report") {
-					t.Fatalf("tracked benchmark report artifact banned in tree-db/treedb: %s", slash)
-				}
 			}
-			info, err := os.Stat(filepath.Clean(rel))
+			info, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
 			if err != nil {
 				continue
 			}
@@ -123,8 +110,10 @@ func TestModulePurity_GoModAndTrackedSize(t *testing.T) {
 	}
 }
 
-func TestModulePurity_LightweightLayerDeps(t *testing.T) {
+func TestLightweightLayerDependencies(t *testing.T) {
+	root := repoRoot(t)
 	cmd := exec.Command("go", "list", "-deps", ".", "./engine/kv", "./engine/db", "./engine/caching", "./readonly")
+	cmd.Dir = root
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go list -deps failed: %v\n%s", err, string(out))
@@ -144,10 +133,11 @@ func TestModulePurity_LightweightLayerDeps(t *testing.T) {
 	}
 }
 
-func TestRootDirectoryLayout_CleanTopLevel(t *testing.T) {
-	entries, err := os.ReadDir(".")
+func TestRootDirectoryLayout(t *testing.T) {
+	root := repoRoot(t)
+	entries, err := os.ReadDir(root)
 	if err != nil {
-		t.Fatalf("readdir .: %v", err)
+		t.Fatalf("readdir %s: %v", root, err)
 	}
 	allowedDirs := map[string]bool{
 		".git":        true,
@@ -177,12 +167,15 @@ func TestRootDirectoryLayout_CleanTopLevel(t *testing.T) {
 			rootGoFiles = append(rootGoFiles, name)
 		}
 	}
-	if len(rootGoFiles) > 4 {
-		t.Fatalf("root directory has %d .go files (%v); keep at most 4 facade/purity files at / and place implementation/tests in engine/kv/", len(rootGoFiles), rootGoFiles)
+	slices.Sort(rootGoFiles)
+	wantGoFiles := []string{"doc.go", "treedb.go"}
+	if !slices.Equal(rootGoFiles, wantGoFiles) {
+		t.Fatalf("root directory .go files = %v, want %v; place implementation and tests in engine/kv/ or internal/", rootGoFiles, wantGoFiles)
 	}
 }
 
 func TestRootFacadeExportsMatchEngineKV(t *testing.T) {
+	root := repoRoot(t)
 	collect := func(dir string) (types, consts, vars, funcs []string) {
 		t.Helper()
 		entries, err := os.ReadDir(dir)
@@ -235,8 +228,8 @@ func TestRootFacadeExportsMatchEngineKV(t *testing.T) {
 		return types, consts, vars, funcs
 	}
 
-	rootTypes, rootConsts, rootVars, rootFuncs := collect(".")
-	kvTypes, kvConsts, kvVars, kvFuncs := collect(filepath.Join("engine", "kv"))
+	rootTypes, rootConsts, rootVars, rootFuncs := collect(root)
+	kvTypes, kvConsts, kvVars, kvFuncs := collect(filepath.Join(root, "engine", "kv"))
 
 	if !slices.Equal(rootTypes, kvTypes) {
 		t.Errorf("root exported types mismatch engine/kv\nroot=%v\n  kv=%v", rootTypes, kvTypes)

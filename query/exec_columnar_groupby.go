@@ -3453,6 +3453,8 @@ func resolveSameColDictFilter(
 			filterHits:     filterHits,
 			sameColLUT:     filterLUT,
 		}
+	} else if cache != nil {
+		cache.valid = false
 	}
 	return filterMode, filterCode, filterHits, filterLUT
 }
@@ -3560,6 +3562,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		codeCache              *dictCodeCache
 		codeCacheBytes         int64
 		codeCacheFilterStamped bool
+		codeCacheFilterPreds   bool
+		codeCacheFilterMask    uint64
 		hasLastDictPart        bool
 		lastDictPartGen        uint64
 		lastDictPartID         uint64
@@ -4507,6 +4511,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					dictLen == ws.lastDictLen
 				if !sameDictPart {
 					ws.codeCacheFilterStamped = false
+					ws.codeCacheFilterPreds = false
+					ws.codeCacheFilterMask = 0
 				}
 				if ws.dictPairCache != nil {
 					if !sameDictPart {
@@ -4564,21 +4570,35 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				ws.lastDictPartID = batch.PartID
 				ws.lastDictPartIdx = batch.PartIdx
 				ws.lastDictLen = dictLen
-				if useSameColDictPushdown && filterMode == dictFilterLUTMode && useDictLUT && filterLUT != nil && len(filterLUT) >= dictLen {
-					if dictLen <= 16384 || filterHits*4 >= dictLen {
-						useCombinedLUT = true
-						if !sameDictPart || !ws.codeCacheFilterStamped {
-							entries := ws.codeCache.entries
-							cg := ws.codeCache.gen
-							for ci := 0; ci < dictLen; ci++ {
-								if filterLUT[ci] == 0 {
-									entries[ci].gen = cg
-									entries[ci].gid = dictCodeRejected
-								}
-							}
-							ws.codeCacheFilterStamped = true
+				if useSameColDictPushdown && filterMode == dictFilterLUTMode && useDictLUT && filterLUT != nil && len(filterLUT) >= dictLen && (dictLen <= 16384 || filterHits*4 >= dictLen) {
+					useCombinedLUT = true
+					hasZonePredSlice := len(batch.AlwaysTrueZonePreds) > 0
+					needRestamp := !sameDictPart || !ws.codeCacheFilterStamped ||
+						ws.codeCacheFilterPreds || hasZonePredSlice ||
+						ws.codeCacheFilterMask != batch.AlwaysTrueZoneMask
+					if needRestamp {
+						if sameDictPart && ws.codeCacheFilterStamped {
+							ws.codeCache.nextPart(dictLen)
 						}
+						entries := ws.codeCache.entries
+						cg := ws.codeCache.gen
+						for ci := 0; ci < dictLen; ci++ {
+							if filterLUT[ci] == 0 {
+								entries[ci].gen = cg
+								entries[ci].gid = dictCodeRejected
+							}
+						}
+						ws.codeCacheFilterStamped = true
+						ws.codeCacheFilterPreds = hasZonePredSlice
+						ws.codeCacheFilterMask = batch.AlwaysTrueZoneMask
 					}
+				} else if sameDictPart && ws.codeCacheFilterStamped && useDictLUT {
+					// Prior granule stamped dictCodeRejected into ws.codeCache;
+					// bump generation so non-combined modes never read stale rejections.
+					ws.codeCache.nextPart(dictLen)
+					ws.codeCacheFilterStamped = false
+					ws.codeCacheFilterPreds = false
+					ws.codeCacheFilterMask = 0
 				}
 			}
 		}

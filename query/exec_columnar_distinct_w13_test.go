@@ -74,6 +74,177 @@ func TestW13Distinct_PartPairDedupTable_UnitAndAdaptiveBailout(t *testing.T) {
 	}
 }
 
+func TestW13Distinct_CodeCacheCombinedLUT_MaskChangeWithinPart(t *testing.T) {
+	ctx := context.Background()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanupDB() }()
+	mgr := collections.NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	cfgJSON := `{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "UserID", "path": "UserID", "value_type": "int64", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(cfgJSON), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "w13_mask_change", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("w13_mask_change")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Single part with 2 granules (16,384 rows):
+	// - Granule 0 (rows 0..8191): SearchPhrase in {"c","d","e","f","g"} -> min "c" makes SearchPhrase <> 'b' AlwaysTrue.
+	// - Granule 1 (rows 8192..16383): SearchPhrase includes "b" -> AlwaysTrueZoneMask becomes 0.
+	const totalRows = 16384
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	g0Vals := []string{"c", "d", "e", "f", "g"}
+	g1Vals := []string{"b", "c", "d", "e", "f", "g"}
+	for i := 0; i < totalRows; i++ {
+		ids[i] = []byte(fmt.Sprintf("r%06d", i))
+		var sp string
+		if i < 8192 {
+			sp = g0Vals[i%len(g0Vals)]
+		} else {
+			sp = g1Vals[i%len(g1Vals)]
+		}
+		raw, mErr := json.Marshal(map[string]any{
+			"SearchPhrase": sp,
+			"UserID":       int64(1 + (i % 500)),
+		})
+		if mErr != nil {
+			t.Fatalf("marshal: %v", mErr)
+		}
+		docs[i] = raw
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	plan := QueryPlan{
+		Filter: And(
+			Neq(Field("SearchPhrase"), Lit(StringValue("b"))),
+			In(Field("SearchPhrase"), StringValue("b"), StringValue("c"), StringValue("d")),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("UserID")}},
+		},
+		OrderBy: []OrderBySpec{{Expr: Field("SearchPhrase"), Desc: false}},
+	}
+
+	refCP, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+	if err != nil {
+		t.Fatalf("Compile ref: %v", err)
+	}
+	refCP.explain.Route = RouteParallelProjectedScan
+	refRes, err := refCP.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute ref: %v", err)
+	}
+	if len(refRes.Rows) != 2 {
+		t.Fatalf("expected 2 groups (c, d) in ref, got %d", len(refRes.Rows))
+	}
+
+	// Force execColumnarPairHashCountDistinct Mode B combined-LUT path across both
+	// PreFilterGranule=on and PreFilterGranule=off.
+	for _, disablePre := range []bool{false, true} {
+		dictDistinctPartForceDisable.Store(true)
+		columnarPreFilterForceDisable.Store(disablePre)
+		cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+		if err != nil {
+			dictDistinctPartForceDisable.Store(false)
+			columnarPreFilterForceDisable.Store(false)
+			t.Fatalf("Compile (disablePre=%v): %v", disablePre, err)
+		}
+		res, err := cp.Execute(ctx)
+		dictDistinctPartForceDisable.Store(false)
+		columnarPreFilterForceDisable.Store(false)
+		if err != nil {
+			t.Fatalf("Execute (disablePre=%v): %v", disablePre, err)
+		}
+		assertRowsExactMatch(t, fmt.Sprintf("mask_change_disablePre=%v", disablePre), res.Rows, refRes.Rows, true)
+	}
+}
+
+func TestW13Distinct_ResolveSameColDictFilter_InvalidatesCacheOnUncacheableBatch(t *testing.T) {
+	keyCol := collections.ProjectedColumnSlice{
+		Kind:      collections.ProjectedColumnString,
+		Dict:      []string{"a", "b", "c", "d"},
+		DictCodes: []int64{0, 1, 2, 3},
+	}
+	fastFilter := []columnarFastPred{
+		{slotIdx: 0, kind: colPredDictNeq, strVal: []byte("a"), zonePredIdx: 1},
+		{slotIdx: 0, kind: colPredDictNeq, strVal: []byte("b"), zonePredIdx: 2},
+	}
+
+	var cache sameColDictFilterCache
+	var lutScratch, lutScratch2 []uint8
+
+	// Batch 1: cacheable, mask=0 -> rejects "a" and "b", accepts "c" and "d".
+	b1 := &collections.ProjectedColumnBatch{
+		Rows:       4,
+		Generation: 1,
+		PartID:     1,
+		PartIdx:    0,
+		Columns:    []collections.ProjectedColumnSlice{keyCol},
+	}
+	fm1, _, hits1, lut1 := resolveSameColDictFilter(&cache, nil, 0, b1, &b1.Columns[0], fastFilter, NullSemanticsSQL, &lutScratch, &lutScratch2)
+	if fm1 != dictFilterLUTMode || hits1 != 2 || lut1[0] != 0 || lut1[1] != 0 || lut1[2] == 0 || lut1[3] == 0 {
+		t.Fatalf("unexpected batch 1 LUT: mode=%v hits=%d lut=%v", fm1, hits1, lut1)
+	}
+	if !cache.valid {
+		t.Fatalf("expected cache.valid=true after cacheable batch 1")
+	}
+
+	// Batch 2: uncacheable (AlwaysTrueZonePreds populated for >64 zone preds,
+	// with pred 0 proven always-true via AlwaysTrueZoneMask=1), overwrites
+	// lutScratch with {a, c, d} -> must invalidate cache!
+	b2 := &collections.ProjectedColumnBatch{
+		Rows:                4,
+		Generation:          1,
+		PartID:              1,
+		PartIdx:             0,
+		AlwaysTrueZoneMask:  1,
+		AlwaysTrueZonePreds: make([]bool, 65),
+		Columns:             []collections.ProjectedColumnSlice{keyCol},
+	}
+	b2.AlwaysTrueZonePreds[0] = true
+	fm2, fc2, hits2, lut2 := resolveSameColDictFilter(&cache, nil, 0, b2, &b2.Columns[0], fastFilter, NullSemanticsSQL, &lutScratch, &lutScratch2)
+	if fm2 != dictFilterSingleExcl || fc2 != 1 || hits2 != 3 || lut2[0] == 0 || lut2[1] != 0 {
+		t.Fatalf("unexpected batch 2 LUT: mode=%v code=%d hits=%d lut=%v", fm2, fc2, hits2, lut2)
+	}
+	if cache.valid {
+		t.Fatalf("expected cache.valid=false after uncacheable batch 2 overwrote scratch")
+	}
+
+	// Batch 3: same part & mask=0 as Batch 1 -> must rebuild cleanly and reject both "a" and "b".
+	fm3, _, hits3, lut3 := resolveSameColDictFilter(&cache, nil, 0, b1, &b1.Columns[0], fastFilter, NullSemanticsSQL, &lutScratch, &lutScratch2)
+	if fm3 != dictFilterLUTMode || hits3 != 2 || lut3[0] != 0 || lut3[1] != 0 || lut3[2] == 0 || lut3[3] == 0 {
+		t.Fatalf("unexpected batch 3 LUT after cache invalidation: mode=%v hits=%d lut=%v", fm3, hits3, lut3)
+	}
+}
+
 func openW13DistinctFixture(
 	tb testing.TB,
 	parts int,

@@ -3,14 +3,17 @@ package query
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"sync"
 	"testing"
 	"unicode/utf8"
 
-	"treedb.dev/collections"
 	"github.com/zeebo/xxh3"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 func TestFastBytesEqualSameLen_ExhaustiveLengths(t *testing.T) {
@@ -582,5 +585,672 @@ func TestAccumulateDictEval_RaceParity(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+func TestDictRuneCountBytes_MalformedUTF8Parity(t *testing.T) {
+	check := func(b []byte) {
+		t.Helper()
+		want := utf8.RuneCount(b)
+		if got := dictRuneCountBytes(b); got != want {
+			t.Fatalf("dictRuneCountBytes(%x) = %d, want %d", b, got, want)
+		}
+		if got := dictRuneCountString(string(b)); got != want {
+			t.Fatalf("dictRuneCountString(%x) = %d, want %d", b, got, want)
+		}
+	}
+
+	// Exhaustive boundary sequences: valid extremes, overlongs, surrogates, >U+10FFFF, truncations.
+	cases := [][]byte{
+		{},
+		// Valid 2/3/4-byte boundary code points.
+		{0xC2, 0x80},             // U+0080
+		{0xDF, 0xBF},             // U+07FF
+		{0xE0, 0xA0, 0x80},       // U+0800
+		{0xED, 0x9F, 0xBF},       // U+D7FF
+		{0xEE, 0x80, 0x80},       // U+E000
+		{0xEF, 0xBF, 0xBF},       // U+FFFF
+		{0xF0, 0x90, 0x80, 0x80}, // U+10000
+		{0xF4, 0x8F, 0xBF, 0xBF}, // U+10FFFF
+		// Overlong 2-byte (C0/C1).
+		{0xC0, 0x80},
+		{0xC0, 0xAF},
+		{0xC1, 0x80},
+		{0xC1, 0xBF},
+		// Overlong 2-byte embedded in an 8-byte 2-byte SWAR block at each slot 0, 2, 4, 6.
+		{0xC0, 0x80, 0xD0, 0xB0, 0xD0, 0xB1, 0xD0, 0xB2},
+		{0xD0, 0xB0, 0xC1, 0xBF, 0xD0, 0xB1, 0xD0, 0xB2},
+		{0xD0, 0xB0, 0xD0, 0xB1, 0xC0, 0xBF, 0xD0, 0xB2},
+		{0xD0, 0xB0, 0xD0, 0xB1, 0xD0, 0xB2, 0xC1, 0x80},
+		// Overlong 3-byte (E0 80..9F 80).
+		{0xE0, 0x80, 0x80},
+		{0xE0, 0x9F, 0xBF},
+		// UTF-16 surrogates (ED A0..BF 80..BF).
+		{0xED, 0xA0, 0x80},
+		{0xED, 0xAD, 0xBF},
+		{0xED, 0xAE, 0x80},
+		{0xED, 0xBF, 0xBF},
+		// Overlong 4-byte (F0 80..8F 80 80).
+		{0xF0, 0x80, 0x80, 0x80},
+		{0xF0, 0x8F, 0xBF, 0xBF},
+		// Above U+10FFFF (F4 90..BF, F5..FF).
+		{0xF4, 0x90, 0x80, 0x80},
+		{0xF4, 0xBF, 0xBF, 0xBF},
+		{0xF5, 0x80, 0x80, 0x80},
+		{0xF8, 0x88, 0x80, 0x80, 0x80},
+		{0xFE},
+		{0xFF},
+		// Truncated sequences.
+		{0xC2},
+		{0xE0},
+		{0xE0, 0xA0},
+		{0xE2, 0x82},
+		{0xF0},
+		{0xF0, 0x90},
+		{0xF0, 0x90, 0x80},
+		{0xF4, 0x8F, 0xBF},
+		// Bare continuation bytes.
+		{0x80},
+		{0xBF},
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
+		// Valid Cyrillic followed by invalid byte followed by valid Cyrillic/ASCII.
+		append(append([]byte("приветмир"), 0xED, 0xA0, 0x80), []byte("покаworld12345678")...),
+		append(append([]byte("https://пример.рф/"), 0xC1, 0x80), []byte("/путь/к/странице")...),
+	}
+
+	prefixes := [][]byte{
+		nil,
+		[]byte("a"),
+		[]byte("https://"),
+		[]byte("https://пример.рф/путь/"),
+		bytes.Repeat([]byte("a"), 31),
+		bytes.Repeat([]byte("a"), 32),
+		bytes.Repeat([]byte("б"), 9), // 18 bytes Cyrillic
+	}
+	suffixes := [][]byte{
+		nil,
+		[]byte("z"),
+		[]byte("мир"),
+		[]byte("日本語🚀"),
+		bytes.Repeat([]byte("x"), 16),
+	}
+	for _, tc := range cases {
+		check(tc)
+		for _, pfx := range prefixes {
+			for _, sfx := range suffixes {
+				buf := make([]byte, 0, len(pfx)+len(tc)+len(sfx))
+				buf = append(buf, pfx...)
+				buf = append(buf, tc...)
+				buf = append(buf, sfx...)
+				check(buf)
+			}
+		}
+	}
+
+	// Exhaustive 2-byte combinations for every lead byte 0x80..0xFF and key second bytes.
+	secondBytes := []byte{0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF}
+	for b0 := 0x80; b0 <= 0xFF; b0++ {
+		for _, b1 := range secondBytes {
+			check([]byte{byte(b0), b1})
+			check([]byte{byte(b0), b1, 0x80})
+			check([]byte{byte(b0), b1, 0x80, 0x80})
+		}
+	}
+
+	// Deterministic fuzz across 10,000 random valid/malformed UTF-8 mixtures.
+	rng := rand.New(rand.NewSource(3636))
+	chunks := [][]byte{
+		[]byte("a"),
+		[]byte("https://www.example.com/"),
+		[]byte("пример"),
+		[]byte("кириллица"),
+		[]byte("日本語"),
+		[]byte("🚀"),
+		[]byte("café"),
+		{0x80},
+		{0xC0, 0x80},
+		{0xC1, 0xBF},
+		{0xC2},
+		{0xE0, 0x90, 0x80},
+		{0xED, 0xA0, 0x80},
+		{0xF0, 0x80, 0x80, 0x80},
+		{0xF4, 0x90, 0x80, 0x80},
+		{0xFF},
+	}
+	var fuzzBuf []byte
+	for i := 0; i < 10000; i++ {
+		fuzzBuf = fuzzBuf[:0]
+		parts := rng.Intn(16)
+		for j := 0; j < parts; j++ {
+			if rng.Intn(4) == 0 {
+				fuzzBuf = append(fuzzBuf, byte(rng.Intn(256)))
+			} else {
+				fuzzBuf = append(fuzzBuf, chunks[rng.Intn(len(chunks))]...)
+			}
+		}
+		check(fuzzBuf)
+	}
+}
+
+func TestFastBytesCompareAndSameDictMinMaxParity(t *testing.T) {
+	samples := [][]byte{
+		{},
+		{0},
+		{0, 0},
+		[]byte("a"),
+		[]byte("a\x00"),
+		[]byte("a\x00b"),
+		[]byte("ab"),
+		[]byte("abcdefgh"),
+		[]byte("abcdefgh\x00"),
+		[]byte("abcdefgi"),
+		[]byte("http://a/"),
+		[]byte("http://example.com/a"),
+		[]byte("https://example.com/a"),
+		[]byte("https://example.com/b"),
+		[]byte("https://www.example.com/a"),
+		[]byte("https://пример.рф/путь"),
+	}
+	for _, a := range samples {
+		pa := bePrefix8(a)
+		for _, b := range samples {
+			pb := bePrefix8(b)
+			want := bytes.Compare(a, b)
+			if pa < pb && want >= 0 {
+				t.Fatalf("bePrefix8(%q)=%x < bePrefix8(%q)=%x but bytes.Compare=%d", a, pa, b, pb, want)
+			}
+			if pa > pb && want <= 0 {
+				t.Fatalf("bePrefix8(%q)=%x > bePrefix8(%q)=%x but bytes.Compare=%d", a, pa, b, pb, want)
+			}
+			if got := fastBytesCompare(a, b); (got < 0) != (want < 0) || (got > 0) != (want > 0) {
+				t.Fatalf("fastBytesCompare(%q, %q) = %d, want %d", a, b, got, want)
+			}
+			if pa == pb {
+				if got := compareBytesAfterPrefix8(a, b); (got < 0) != (want < 0) || (got > 0) != (want > 0) {
+					t.Fatalf("compareBytesAfterPrefix8(%q, %q) = %d, want %d", a, b, got, want)
+				}
+			}
+		}
+	}
+
+	// Verify sameDictLocalGroupTable across lengths 0..48 and >4096 groups (pre-sizing & grow).
+	local := acquireSameDictLocalGroupTable(4096, 1, true)
+	defer releaseSameDictLocalGroupTable(local)
+	const nKeys = 5000
+	keys := make([][]byte, nKeys)
+	hashes := make([]uint64, nKeys)
+	for i := 0; i < nKeys; i++ {
+		if i < 48 {
+			keys[i] = bytes.Repeat([]byte{byte('a' + (i % 26))}, i)
+		} else {
+			keys[i] = []byte(fmt.Sprintf("host-%05d.example.org", i))
+		}
+		hashes[i] = xxh3.Hash(keys[i])
+		gi, fits, err := local.findOrInsertBytes(keys[i], hashes[i], nil)
+		if err != nil || !fits || gi != i {
+			t.Fatalf("insert %d: gi=%d fits=%v err=%v", i, gi, fits, err)
+		}
+	}
+	for i := 0; i < nKeys; i++ {
+		gi, fits, err := local.findOrInsertBytes(keys[i], hashes[i], nil)
+		if err != nil || !fits || gi != i {
+			t.Fatalf("lookup %d: gi=%d fits=%v err=%v", i, gi, fits, err)
+		}
+		if !bytes.Equal(local.keyBytes(gi), keys[i]) {
+			t.Fatalf("keyBytes(%d)=%q want %q", gi, local.keyBytes(gi), keys[i])
+		}
+	}
+}
+
+func makeInt64KeyDictLenBatch(rows, numGroups, dictSize int, sortedKeys, nullableKeys, withUTF8 bool) *collections.ProjectedColumnBatch {
+	var arena []byte
+	offsets := make([]uint32, 0, dictSize+1)
+	dictBytes := make([][]byte, dictSize)
+	for i := 0; i < dictSize; i++ {
+		offsets = append(offsets, uint32(len(arena)))
+		var s string
+		if withUTF8 && i%8 == 0 {
+			s = fmt.Sprintf("https://пример.рф/раздел/%d/страница/%d", i%32, i)
+		} else {
+			s = fmt.Sprintf("https://example.com/section/%d/page/%d?x=%d", i%32, i, i%101)
+		}
+		arena = append(arena, s...)
+		dictBytes[i] = arena[offsets[i]:len(arena)]
+	}
+	offsets = append(offsets, uint32(len(arena)))
+
+	keys := make([]int64, rows)
+	codes := make([]int64, rows)
+	var valid []bool
+	if nullableKeys {
+		valid = make([]bool, rows)
+	}
+	for r := 0; r < rows; r++ {
+		if sortedKeys {
+			keys[r] = int64((r * numGroups) / rows)
+		} else {
+			keys[r] = int64((r * 2654435761) % numGroups)
+		}
+		codes[r] = int64((r * 1315423911) % dictSize)
+		if nullableKeys {
+			valid[r] = r%17 != 0
+		}
+	}
+	return &collections.ProjectedColumnBatch{
+		Rows: rows,
+		Columns: []collections.ProjectedColumnSlice{
+			{
+				Kind:   collections.ProjectedColumnInt64,
+				Int64s: keys,
+				Valid:  valid,
+			},
+			{
+				Kind:        collections.ProjectedColumnString,
+				DictBytes:   dictBytes,
+				DictArena:   arena,
+				DictOffsets: offsets,
+				DictCodes:   codes,
+			},
+		},
+	}
+}
+
+func TestAccumulateInt64KeyDictLenPart_RunLengthCacheParity(t *testing.T) {
+	ctx := context.Background()
+	for _, sorted := range []bool{true, false} {
+		for _, filtered := range []bool{false, true} {
+			for _, nullable := range []bool{false, true} {
+				name := fmt.Sprintf("sorted=%v_filtered=%v_nullable=%v", sorted, filtered, nullable)
+				t.Run(name, func(t *testing.T) {
+					batch := makeInt64KeyDictLenBatch(4096, 32, 256, sorted, nullable, true)
+					var matched []int
+					if filtered {
+						for r := 0; r < batch.Rows; r++ {
+							if r%3 != 0 {
+								matched = append(matched, r)
+							}
+						}
+					}
+
+					// Ground truth row-by-row.
+					type refAgg struct {
+						sum int64
+						cnt int64
+					}
+					want := make(map[int64]*refAgg)
+					var wantNull refAgg
+					var hasNull bool
+					visitRow := func(r int) {
+						rl := int64(utf8.RuneCount(batch.Columns[1].DictBytes[batch.Columns[1].DictCodes[r]]))
+						if nullable && !batch.Columns[0].Valid[r] {
+							hasNull = true
+							wantNull.sum += rl
+							wantNull.cnt++
+							return
+						}
+						k := batch.Columns[0].Int64s[r]
+						st := want[k]
+						if st == nil {
+							st = &refAgg{}
+							want[k] = st
+						}
+						st.sum += rl
+						st.cnt++
+					}
+					if filtered {
+						for _, r := range matched {
+							visitRow(r)
+						}
+					} else {
+						for r := 0; r < batch.Rows; r++ {
+							visitRow(r)
+						}
+					}
+
+					// Test specialized AVG(length(URL)), COUNT(*) path (and general path when nullable=true).
+					plan := columnarDictEvalPlan{
+						keyKind:   dictEvalKeyField,
+						keySlot:   0,
+						hasLenAgg: true,
+						aggs: []dictEvalAggSpec{
+							{kind: dictEvalAggLength, op: AggAvg, colSlot: 1},
+							{kind: dictEvalAggCountStar, op: AggCountStar},
+						},
+					}
+					aggSpecs := []compiledAggSpec{{op: AggAvg}, {op: AggCountStar}}
+					tbl := mustNewTestArenaGroupTable(t, 1, aggSpecs)
+					scratch := &ExecutorScratch{GroupKeys: make([]Value, 1)}
+					ok, err := accumulateInt64KeyDictLenPart(ctx, batch, plan, filtered, matched, tbl, scratch)
+					if err != nil || !ok {
+						t.Fatalf("accumulateInt64KeyDictLenPart: ok=%v err=%v", ok, err)
+					}
+
+					wantGroups := len(want)
+					if hasNull {
+						wantGroups++
+					}
+					if len(tbl.entries) != wantGroups {
+						t.Fatalf("groups=%d want %d", len(tbl.entries), wantGroups)
+					}
+					for i := range tbl.entries {
+						kv := tbl.entries[i].keys[0]
+						gotAvg := tbl.finalizeAgg(&tbl.aggs[i*2]).F64
+						gotCnt := tbl.aggs[i*2+1].count
+						if kv.Kind == KindNull {
+							if !hasNull || gotCnt != wantNull.cnt {
+								t.Fatalf("null group cnt=%d want %d", gotCnt, wantNull.cnt)
+							}
+							wantAvg := float64(wantNull.sum) / float64(wantNull.cnt)
+							if math.Abs(gotAvg-wantAvg) > 1e-9 {
+								t.Fatalf("null group avg=%v want %v", gotAvg, wantAvg)
+							}
+							continue
+						}
+						st := want[kv.I64]
+						if st == nil || gotCnt != st.cnt {
+							t.Fatalf("key %d: cnt=%d want %+v", kv.I64, gotCnt, st)
+						}
+						wantAvg := float64(st.sum) / float64(st.cnt)
+						if math.Abs(gotAvg-wantAvg) > 1e-9 {
+							t.Fatalf("key %d: avg=%v want %v", kv.I64, gotAvg, wantAvg)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestGlobalStringCountDistinct_PartitionedMultiPartRaceAndParity(t *testing.T) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "Tag", "path": "Tag", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "Phrase", "path": "Phrase", "value_type": "string", "dictionary": true, "nullable": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cd_parts", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("cd_parts")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	const parts = 12
+	const rowsPerPart = 400
+	wantAll := make(map[string]struct{})
+	wantFiltered := make(map[string]struct{})
+	var delIDs [][]byte
+	delSet := make(map[string]bool)
+	type rowRec struct {
+		id     string
+		tag    int64
+		phrase *string
+	}
+	var allRows []rowRec
+
+	for p := 0; p < parts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			idx := p*rowsPerPart + i
+			idStr := fmt.Sprintf("r-%06d", idx)
+			ids[i] = []byte(idStr)
+			if idx%23 == 0 {
+				delIDs = append(delIDs, []byte(idStr))
+				delSet[idStr] = true
+			}
+			tag := int64(idx % 5)
+			rec := map[string]any{"Tag": tag}
+			var phPtr *string
+			if idx%19 == 0 {
+				rec["Phrase"] = nil
+			} else {
+				var s string
+				switch idx % 7 {
+				case 0:
+					s = ""
+				case 1:
+					s = fmt.Sprintf("пример-%d", idx%500)
+				case 2:
+					s = fmt.Sprintf("unique-p%d-i%d", p, i%180)
+				default:
+					s = fmt.Sprintf("shared-phrase-%04d", (idx*37)%1100)
+				}
+				rec["Phrase"] = s
+				phPtr = &s
+			}
+			allRows = append(allRows, rowRec{id: idStr, tag: tag, phrase: phPtr})
+			b, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			docs[i] = b
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+	for _, id := range delIDs {
+		if _, err := col.DeleteDocument(id); err != nil {
+			t.Fatalf("DeleteDocument: %v", err)
+		}
+	}
+	for _, r := range allRows {
+		if delSet[r.id] || r.phrase == nil {
+			continue
+		}
+		wantAll[*r.phrase] = struct{}{}
+		if r.tag >= 2 {
+			wantFiltered[*r.phrase] = struct{}{}
+		}
+	}
+
+	plans := []struct {
+		name string
+		plan QueryPlan
+		want int64
+	}{
+		{
+			name: "unfiltered",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "cd", Op: AggCountDistinct, Expr: Field("Phrase")}}},
+			},
+			want: int64(len(wantAll)),
+		},
+		{
+			name: "filtered",
+			plan: QueryPlan{
+				Filter:  Gte(Field("Tag"), Lit(Int64Value(2))),
+				GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "cd", Op: AggCountDistinct, Expr: Field("Phrase")}}},
+			},
+			want: int64(len(wantFiltered)),
+		},
+	}
+
+	for _, tc := range plans {
+		for _, workers := range []int{1, 2, 4, 8} {
+			t.Run(fmt.Sprintf("%s_w%d", tc.name, workers), func(t *testing.T) {
+				cp, err := Compile(col, mgr, tc.plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: workers})
+				if err != nil {
+					t.Fatalf("compile: %v", err)
+				}
+				// Execute twice to exercise buffer pooling across queries.
+				for iter := 0; iter < 2; iter++ {
+					res, err := cp.Execute(ctx)
+					if err != nil {
+						t.Fatalf("exec iter %d: %v", iter, err)
+					}
+					if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != tc.want {
+						t.Fatalf("iter %d: got %+v want %d", iter, res.Rows, tc.want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkDictRuneCountBytes(b *testing.B) {
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "PureASCII", data: []byte("https://www.example.com/path/to/some/resource?utm_source=abc&utm_medium=def&id=123456")},
+		{name: "CyrillicURL", data: []byte("https://пример.рф/каталог/раздел/подраздел/страница-товара-12345?запрос=поиск")},
+		{name: "CyrillicText", data: []byte("Быстрый подсчёт символов в строках на русском языке для аналитических запросов")},
+		{name: "MixedCJKAndEmoji", data: []byte("https://例え.jp/テスト/検索/🚀/αβγδε/пример/page?q=123")},
+	}
+	for _, tc := range cases {
+		b.Run("dictRuneCountBytes/"+tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.data)))
+			var sink int
+			for i := 0; i < b.N; i++ {
+				sink += dictRuneCountBytes(tc.data)
+			}
+			_ = sink
+		})
+		b.Run("utf8.RuneCount/"+tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.data)))
+			var sink int
+			for i := 0; i < b.N; i++ {
+				sink += utf8.RuneCount(tc.data)
+			}
+			_ = sink
+		})
+	}
+}
+
+func BenchmarkAccumulateInt64KeyDictLenPart(b *testing.B) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		sorted bool
+	}{
+		{name: "SortedClustered", sorted: true},
+		{name: "RandomKeys", sorted: false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			batch := makeInt64KeyDictLenBatch(65536, 1024, 4096, tc.sorted, false, true)
+			plan := columnarDictEvalPlan{
+				keyKind:   dictEvalKeyField,
+				keySlot:   0,
+				hasLenAgg: true,
+				aggs: []dictEvalAggSpec{
+					{kind: dictEvalAggLength, op: AggAvg, colSlot: 1},
+					{kind: dictEvalAggCountStar, op: AggCountStar},
+				},
+			}
+			aggSpecs := []compiledAggSpec{{op: AggAvg}, {op: AggCountStar}}
+			scratch := &ExecutorScratch{GroupKeys: make([]Value, 1)}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				tbl := mustNewTestArenaGroupTable(b, 1, aggSpecs)
+				ok, err := accumulateInt64KeyDictLenPart(ctx, batch, plan, false, nil, tbl, scratch)
+				if err != nil || !ok {
+					b.Fatalf("ok=%v err=%v", ok, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkGlobalStringCountDistinct(b *testing.B) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: b.TempDir()})
+	if err != nil {
+		b.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "SearchPhrase", "path": "SearchPhrase", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		b.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "hits_cd_bench", Options: colOpts}); err != nil {
+		b.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("hits_cd_bench")
+	if err != nil {
+		b.Fatalf("open col: %v", err)
+	}
+
+	const parts = 8
+	const rowsPerPart = 4096
+	for p := 0; p < parts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			idx := p*rowsPerPart + i
+			ids[i] = []byte(fmt.Sprintf("id-%06d", idx))
+			var sp string
+			if i%3 == 0 {
+				sp = ""
+			} else if i%5 == 0 {
+				sp = fmt.Sprintf("пример-поиска-%d", (p*1000+i)%6000)
+			} else {
+				sp = fmt.Sprintf("search-phrase-%06d", (idx*2654435761)%16000)
+			}
+			docs[i] = []byte(fmt.Sprintf(`{"SearchPhrase":%q}`, sp))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			b.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{{Name: "cd", Op: AggCountDistinct, Expr: Field("SearchPhrase")}},
+		},
+	}
+	cp, err := Compile(col, mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4})
+	if err != nil {
+		b.Fatalf("compile: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			b.Fatalf("exec: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 == 0 {
+			b.Fatalf("unexpected rows: %+v", res.Rows)
+		}
 	}
 }

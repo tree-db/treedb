@@ -300,6 +300,120 @@ func TestRadixW13_FuncDepGroupKeyElimination_CompileAndParity(t *testing.T) {
 	if _, ok := cpUnref.compileRadixGroupByPlan(); ok {
 		t.Fatalf("unreferenced potentially-erroring PreProject must not compile to radix plan")
 	}
+
+	// 5. Transitive PreProject inside short-circuiting COALESCE(1, boom) where
+	//    boom = ClientIP - 1 MUST still return "bigint out of range" at MinInt64!
+	coalesceShortCircuitPlan := QueryPlan{
+		PreProject: []NamedExpr{
+			{Name: "boom", Expr: Bin(OpSub, Field("ClientIP"), Lit(Int64Value(1)))},
+			{Name: "safe", Expr: &Expr{Kind: ExprFunc, FuncName: "COALESCE", Args: []*Expr{Lit(Int64Value(1)), Field("boom")}}},
+		},
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "c0", Expr: Field("ClientIP")},
+				{Name: "safe", Expr: Field("safe")},
+			},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+		OrderBy: []OrderBySpec{{Expr: Field("cnt"), Desc: true}},
+		Limit:   1,
+	}
+	cpCoalesce, err := Compile(fxOv.colCol, fxOv.mgr, coalesceShortCircuitPlan, qOpts)
+	if err != nil {
+		t.Fatalf("Compile coalesceShortCircuitPlan: %v", err)
+	}
+	radixTestHooks.Store(nil)
+	_, errCoalRadix := cpCoalesce.Execute(context.Background())
+	radixTestHooks.Store(&radixSpillTestHooks{forceDisable: true})
+	_, errCoalRef := cpCoalesce.Execute(context.Background())
+	radixTestHooks.Store(nil)
+	if errCoalRadix == nil || errCoalRef == nil || !strings.Contains(errCoalRadix.Error(), "bigint out of range") {
+		t.Fatalf("transitive PreProject short-circuit must preserve overflow error: radix=%v ref=%v", errCoalRadix, errCoalRef)
+	}
+
+	// 6. Unordered LIMIT 1 with fallible derived key (c - 1) MUST NOT skip
+	//    validation of non-sampled / later partitions containing MinInt64!
+	unorderedOvPlan := QueryPlan{
+		PreProject: []NamedExpr{
+			{Name: "c1", Expr: Bin(OpSub, Field("ClientIP"), Lit(Int64Value(1)))},
+		},
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "c0", Expr: Field("ClientIP")},
+				{Name: "c1", Expr: Field("c1")},
+			},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+		Limit: 1,
+	}
+	cpUnordOv, err := Compile(fxOv.colCol, fxOv.mgr, unorderedOvPlan, qOpts)
+	if err != nil {
+		t.Fatalf("Compile unorderedOvPlan: %v", err)
+	}
+	radixTestHooks.Store(&radixSpillTestHooks{forceSampleParts: 8})
+	_, errUnordRadix := cpUnordOv.Execute(context.Background())
+	radixTestHooks.Store(&radixSpillTestHooks{forceDisable: true})
+	_, errUnordRef := cpUnordOv.Execute(context.Background())
+	radixTestHooks.Store(nil)
+	if errUnordRadix == nil || errUnordRef == nil || !strings.Contains(errUnordRadix.Error(), "bigint out of range") {
+		t.Fatalf("unordered LIMIT with fallible derived key must preserve overflow error: radix=%v ref=%v", errUnordRadix, errUnordRef)
+	}
+
+	// 7. Exponential doubling PreProject chain (20 steps) must bail out in O(1)
+	//    without expanding 2^20 AST nodes.
+	doublingPP := make([]NamedExpr, 20)
+	prevName := "ClientIP"
+	for i := 0; i < 20; i++ {
+		name := fmt.Sprintf("d%d", i)
+		doublingPP[i] = NamedExpr{Name: name, Expr: Bin(OpAdd, Field(prevName), Field(prevName))}
+		prevName = name
+	}
+	doublingPlan := QueryPlan{
+		PreProject: doublingPP,
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "c0", Expr: Field("ClientIP")},
+				{Name: "d19", Expr: Field("d19")},
+			},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+		Limit: 5,
+	}
+	cpDoubling, err := Compile(fx.colCol, fx.mgr, doublingPlan, qOpts)
+	if err != nil {
+		t.Fatalf("Compile doublingPlan: %v", err)
+	}
+	if _, ok := cpDoubling.compileRadixGroupByPlan(); ok {
+		t.Fatalf("exponential doubling PreProject chain must exceed expanded-node budget and fall back")
+	}
+
+	// 8. Unused PreProject OpBitNot on a float literal (~1.5) must NOT be
+	//    treated as infallible and must surface the integer-operand error.
+	bitNotFloatPlan := QueryPlan{
+		PreProject: []NamedExpr{
+			{Name: "badnot", Expr: &Expr{Kind: ExprUnary, UnOp: OpBitNot, Child: Lit(Float64Value(1.5))}},
+			{Name: "c1", Expr: Bin(OpAdd, Field("ClientIP"), Lit(Int64Value(1)))},
+		},
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "c0", Expr: Field("ClientIP")},
+				{Name: "c1", Expr: Field("c1")},
+			},
+			Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+		},
+		Limit: 1,
+	}
+	cpBitNot, err := Compile(fx.colCol, fx.mgr, bitNotFloatPlan, qOpts)
+	if err != nil {
+		t.Fatalf("Compile bitNotFloatPlan: %v", err)
+	}
+	if _, ok := cpBitNot.compileRadixGroupByPlan(); ok {
+		t.Fatalf("unused PreProject ~1.5 must not compile to radix plan")
+	}
+	radixTestHooks.Store(nil)
+	if _, err := cpBitNot.Execute(context.Background()); err == nil || !strings.Contains(err.Error(), "bitwise NOT requires integer operand") {
+		t.Fatalf("expected bitwise NOT error on ~1.5, got %v", err)
+	}
 }
 
 // buildRadixW13ClusteredCollection creates a multi-part, multi-granule columnar
@@ -586,6 +700,52 @@ func TestRadixW13_LeadingKeyHashSampling_PreFilterGranuleAndFallback(t *testing.
 			t.Fatalf("lowCard row %d mismatch vs reference", i)
 		}
 	}
+
+	// 8. Potentially-erroring WHERE (BigVal - 1 > 0) with unordered LIMIT 1:
+	//    leading-key granule pruning MUST NOT skip a non-sampled granule that
+	//    contains BigVal = MinInt64 (which must return "bigint out of range").
+	errWhereRows := make([]map[string]any, 0, 16384)
+	for i := 0; i < 8192; i++ {
+		errWhereRows = append(errWhereRows, map[string]any{
+			"UserID":       int64(0),
+			"BigVal":       int64(2),
+			"SearchPhrase": fmt.Sprintf("ok_%d", i%3),
+		})
+	}
+	for i := 0; i < 8192; i++ {
+		bv := int64(2)
+		if i == 0 {
+			bv = math.MinInt64
+		}
+		errWhereRows = append(errWhereRows, map[string]any{
+			"UserID":       int64(1),
+			"BigVal":       bv,
+			"SearchPhrase": "boom",
+		})
+	}
+	fxErrW := openCB4TestFixture(t, errWhereRows)
+	defer fxErrW.close()
+	errWherePlan := QueryPlan{
+		Filter: Bin(OpGt, Bin(OpSub, Field("BigVal"), Lit(Int64Value(1))), Lit(Int64Value(0))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "UserID", Expr: Field("UserID")},
+				{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+			},
+			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+		},
+		Limit: 1,
+	}
+	cpErrW, err := Compile(fxErrW.colCol, fxErrW.mgr, errWherePlan, qOpts)
+	if err != nil {
+		t.Fatalf("Compile errWherePlan: %v", err)
+	}
+	radixTestHooks.Store(&radixSpillTestHooks{forceSampleParts: 8})
+	_, errW := cpErrW.Execute(context.Background())
+	radixTestHooks.Store(nil)
+	if errW == nil || !strings.Contains(errW.Error(), "bigint out of range") {
+		t.Fatalf("potentially-erroring WHERE under unordered LIMIT must preserve overflow error, got %v", errW)
+	}
 }
 
 func BenchmarkRadixW13_FuncDep_PreProject4Keys_AB(b *testing.B) {
@@ -625,8 +785,11 @@ func BenchmarkRadixW13_FuncDep_PreProject4Keys_AB(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			res, err := cp.Execute(context.Background())
-			if err != nil || len(res.Rows) == 0 {
-				b.Fatalf("Execute: rows=%d err=%v", len(res.Rows), err)
+			if err != nil {
+				b.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) == 0 {
+				b.Fatalf("Execute: empty rows")
 			}
 		}
 	})
@@ -638,8 +801,11 @@ func BenchmarkRadixW13_FuncDep_PreProject4Keys_AB(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			res, err := cp.Execute(context.Background())
-			if err != nil || len(res.Rows) == 0 {
-				b.Fatalf("Execute: rows=%d err=%v", len(res.Rows), err)
+			if err != nil {
+				b.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) == 0 {
+				b.Fatalf("Execute: empty rows")
 			}
 		}
 	})
@@ -671,8 +837,11 @@ func BenchmarkRadixW13_LeadingKeySample_Int64String_Limit10_AB(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			res, err := cp.Execute(context.Background())
-			if err != nil || len(res.Rows) != 10 {
-				b.Fatalf("Execute: rows=%d err=%v", len(res.Rows), err)
+			if err != nil {
+				b.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) != 10 {
+				b.Fatalf("Execute: got %d rows, want 10", len(res.Rows))
 			}
 		}
 	})
@@ -684,8 +853,11 @@ func BenchmarkRadixW13_LeadingKeySample_Int64String_Limit10_AB(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			res, err := cp.Execute(context.Background())
-			if err != nil || len(res.Rows) != 10 {
-				b.Fatalf("Execute: rows=%d err=%v", len(res.Rows), err)
+			if err != nil {
+				b.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) != 10 {
+				b.Fatalf("Execute: got %d rows, want 10", len(res.Rows))
 			}
 		}
 	})

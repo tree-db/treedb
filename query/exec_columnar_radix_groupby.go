@@ -90,6 +90,7 @@ type radixGroupByPlan struct {
 	derivedSafeMin        int64
 	derivedSafeMax        int64
 	derivedKeyExpr        []*CompiledExpr // len == len(origKeyRole); non-nil when origKeyRole[i] == radixKeyRoleDerived; references base int64 key at slot 0
+	derivedValidateExprs  []*CompiledExpr // slot-0-remapped potentially-erroring PreProject + derived key exprs to validate eagerly in order
 	aggs                  []radixAggSpec
 	aggInputs           []radixAggInput
 	aggFastKind         radixAggFastKind
@@ -203,35 +204,56 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 	// group-key elimination) so we never bypass side-effecting/erroring
 	// PreProject expressions.
 	var preProjBySlot map[int]*CompiledExpr
-	var preProjDerivedSlots []int
+	var preProjCost map[int]int
+	type preProjFallibleEntry struct {
+		slotIdx  int
+		baseSlot int // -1 if constant-only
+		resolved *CompiledExpr
+	}
+	var preProjFallible []preProjFallibleEntry
 	if len(cp.preProject) > 0 {
 		preProjBySlot = make(map[int]*CompiledExpr, len(cp.preProject))
+		preProjCost = make(map[int]int, len(cp.preProject))
 		for _, pp := range cp.preProject {
 			if pp.expr == nil {
 				return nil, false
 			}
-			resolved, ok := resolveRadixPreProjectExpr(pp.expr, preProjBySlot, 0)
+			cost := 0
+			resolved, ok := resolveRadixPreProjectExpr(pp.expr, preProjBySlot, preProjCost, 0, &cost, radixMaxExpandedExprNodes)
 			if !ok || resolved == nil {
 				return nil, false
 			}
 			if resolved.kind == ExprFieldRef && resolved.slotIdx >= 0 && resolved.slotIdx < nCols && len(resolved.subPath) == 0 && colValid[resolved.slotIdx] {
 				preProjBySlot[pp.slotIdx] = resolved
+				preProjCost[pp.slotIdx] = cost
 				continue
 			}
 			if _, ok := matchRadixExtractIntExpr(resolved, nCols, colValid, colTypes); ok {
 				preProjBySlot[pp.slotIdx] = resolved
+				preProjCost[pp.slotIdx] = cost
 				continue
 			}
 			if cp.opts.NullSemantics == NullSemanticsSQL {
 				if baseSlot, ok := matchRadixSingleIntDerivedExpr(resolved, nCols, colValid, colTypes); ok {
 					preProjBySlot[pp.slotIdx] = resolved
+					preProjCost[pp.slotIdx] = cost
 					if baseSlot >= 0 {
 						remapped := remapRadixExprBaseSlotToZero(resolved, baseSlot)
 						if inf, _, _ := radixDerivedSafeRange(remapped, colTypes[baseSlot]); !inf {
-							preProjDerivedSlots = append(preProjDerivedSlots, pp.slotIdx)
+							preProjFallible = append(preProjFallible, preProjFallibleEntry{
+								slotIdx:  pp.slotIdx,
+								baseSlot: baseSlot,
+								resolved: resolved,
+							})
 						}
 					} else {
-						preProjDerivedSlots = append(preProjDerivedSlots, pp.slotIdx)
+						if inf, _, _ := radixDerivedSafeRange(resolved, collections.ColumnStoreValueInt64); !inf {
+							preProjFallible = append(preProjFallible, preProjFallibleEntry{
+								slotIdx:  pp.slotIdx,
+								baseSlot: -1,
+								resolved: resolved,
+							})
+						}
 					}
 					continue
 				}
@@ -252,7 +274,8 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 			return nil, false
 		}
 		if preProjBySlot != nil {
-			rke, ok := resolveRadixPreProjectExpr(ke, preProjBySlot, 0)
+			cost := 0
+			rke, ok := resolveRadixPreProjectExpr(ke, preProjBySlot, preProjCost, 0, &cost, radixMaxExpandedExprNodes)
 			if !ok || rke == nil {
 				return nil, false
 			}
@@ -314,26 +337,62 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 	}
 
 keysClassified:
-	// Ensure no potentially-erroring derived PreProject slot is silently bypassed
-	// without being evaluated/validated as a derived group key (including via
-	// transitive PreProject references such as scaled -> shifted).
-	if len(preProjDerivedSlots) > 0 {
-		if !plan.hasDerivedKeys {
+	// Preserve eager validation of every potentially-erroring PreProject alias
+	// in PreProject order (e.g. boom = c - 1; safe = COALESCE(1, boom)) so
+	// short-circuiting or unused aliases never suppress evaluation errors.
+	if len(preProjFallible) > 0 {
+		if !plan.hasDerivedKeys || plan.shape != radixShapeInt64 {
 			return nil, false
 		}
-		usedSlots := make(map[int]bool, len(cp.groupKeys)+len(cp.preProject))
+		baseSlot := plan.intKeys[0].colSlot
+		baseType := colTypes[baseSlot]
+		usedByGroupKey := make(map[int]bool, len(cp.groupKeys))
 		for _, gk := range cp.groupKeys {
-			collectCompiledExprSlots(gk.expr, usedSlots)
-		}
-		for i := len(cp.preProject) - 1; i >= 0; i-- {
-			if usedSlots[cp.preProject[i].slotIdx] {
-				collectCompiledExprSlots(cp.preProject[i].expr, usedSlots)
+			if gk.expr != nil && gk.expr.kind == ExprFieldRef && len(gk.expr.subPath) == 0 {
+				usedByGroupKey[gk.expr.slotIdx] = true
 			}
 		}
-		for _, slot := range preProjDerivedSlots {
-			if !usedSlots[slot] {
+		// Any unreferenced potentially-erroring PreProject alias, or one that
+		// references a column other than baseSlot, cannot be validated safely
+		// without falling back to the reference executor.
+		var ppValidate []*CompiledExpr
+		for _, pf := range preProjFallible {
+			if pf.baseSlot >= 0 && pf.baseSlot != baseSlot {
 				return nil, false
 			}
+			// Even if referenced only transitively (e.g. inside COALESCE),
+			// validate it eagerly in PreProject order; if completely unused,
+			// reject the radix plan if it is not referenced anywhere in groupKeys.
+			if !usedByGroupKey[pf.slotIdx] {
+				// Check whether pf.slotIdx is transitively used by any group key.
+				usedTrans := make(map[int]bool, len(cp.groupKeys)+len(cp.preProject))
+				for _, gk := range cp.groupKeys {
+					collectCompiledExprSlots(gk.expr, usedTrans)
+				}
+				for i := len(cp.preProject) - 1; i >= 0; i-- {
+					if usedTrans[cp.preProject[i].slotIdx] {
+						collectCompiledExprSlots(cp.preProject[i].expr, usedTrans)
+					}
+				}
+				if !usedTrans[pf.slotIdx] {
+					return nil, false
+				}
+			}
+			remapped := remapRadixExprBaseSlotToZero(pf.resolved, baseSlot)
+			inf, sMin, sMax := radixDerivedSafeRange(remapped, baseType)
+			if !inf {
+				plan.derivedKeysInfallible = false
+				if sMin > plan.derivedSafeMin {
+					plan.derivedSafeMin = sMin
+				}
+				if sMax < plan.derivedSafeMax {
+					plan.derivedSafeMax = sMax
+				}
+				ppValidate = append(ppValidate, remapped)
+			}
+		}
+		if len(ppValidate) > 0 {
+			plan.derivedValidateExprs = append(ppValidate, plan.derivedValidateExprs...)
 		}
 	}
 
@@ -587,28 +646,58 @@ func matchRadixExtractIntExpr(
 	return radixIntKeySource{}, false
 }
 
+const radixMaxExpandedExprNodes = 128
+
 // resolveRadixPreProjectExpr recursively substitutes PreProject slot references
 // (with empty subPath) so chained PreProject expressions resolve to underlying
-// typed columnar slots.
-func resolveRadixPreProjectExpr(ce *CompiledExpr, preProj map[int]*CompiledExpr, depth int) (*CompiledExpr, bool) {
-	if ce == nil || len(preProj) == 0 {
-		return ce, true
+// typed columnar slots, while bounding total expanded AST evaluation cost to
+// maxNodes so doubling alias chains cannot cause exponential work.
+func resolveRadixPreProjectExpr(
+	ce *CompiledExpr,
+	preProj map[int]*CompiledExpr,
+	preProjCost map[int]int,
+	depth int,
+	cost *int,
+	maxNodes int,
+) (*CompiledExpr, bool) {
+	if ce == nil {
+		return nil, true
 	}
 	if depth > 16 {
 		return nil, false
 	}
 	switch ce.kind {
 	case ExprFieldRef:
-		if len(ce.subPath) == 0 {
+		if len(ce.subPath) == 0 && len(preProj) > 0 {
 			if pp, ok := preProj[ce.slotIdx]; ok {
+				c := preProjCost[ce.slotIdx]
+				if c <= 0 {
+					c = 1
+				}
+				*cost += c
+				if *cost > maxNodes {
+					return nil, false
+				}
 				return pp, true
 			}
 		}
+		*cost++
+		if *cost > maxNodes {
+			return nil, false
+		}
 		return ce, true
 	case ExprLiteral:
+		*cost++
+		if *cost > maxNodes {
+			return nil, false
+		}
 		return ce, true
 	case ExprUnary:
-		ch, ok := resolveRadixPreProjectExpr(ce.child, preProj, depth+1)
+		*cost++
+		if *cost > maxNodes {
+			return nil, false
+		}
+		ch, ok := resolveRadixPreProjectExpr(ce.child, preProj, preProjCost, depth+1, cost, maxNodes)
 		if !ok {
 			return nil, false
 		}
@@ -619,11 +708,15 @@ func resolveRadixPreProjectExpr(ce *CompiledExpr, preProj map[int]*CompiledExpr,
 		cp.child = ch
 		return &cp, true
 	case ExprBinary:
-		l, ok := resolveRadixPreProjectExpr(ce.left, preProj, depth+1)
+		*cost++
+		if *cost > maxNodes {
+			return nil, false
+		}
+		l, ok := resolveRadixPreProjectExpr(ce.left, preProj, preProjCost, depth+1, cost, maxNodes)
 		if !ok {
 			return nil, false
 		}
-		r, ok := resolveRadixPreProjectExpr(ce.right, preProj, depth+1)
+		r, ok := resolveRadixPreProjectExpr(ce.right, preProj, preProjCost, depth+1, cost, maxNodes)
 		if !ok {
 			return nil, false
 		}
@@ -635,9 +728,13 @@ func resolveRadixPreProjectExpr(ce *CompiledExpr, preProj map[int]*CompiledExpr,
 		cp.right = r
 		return &cp, true
 	case ExprFunc:
+		*cost++
+		if *cost > maxNodes {
+			return nil, false
+		}
 		var newArgs []*CompiledExpr
 		for i, a := range ce.args {
-			ra, ok := resolveRadixPreProjectExpr(a, preProj, depth+1)
+			ra, ok := resolveRadixPreProjectExpr(a, preProj, preProjCost, depth+1, cost, maxNodes)
 			if !ok {
 				return nil, false
 			}
@@ -656,6 +753,10 @@ func resolveRadixPreProjectExpr(ce *CompiledExpr, preProj map[int]*CompiledExpr,
 		cp.args = newArgs
 		return &cp, true
 	default:
+		*cost++
+		if *cost > maxNodes {
+			return nil, false
+		}
 		return ce, true
 	}
 }
@@ -843,10 +944,17 @@ func radixDerivedSafeRange(ce *CompiledExpr, baseType collections.ColumnStoreVal
 	case ExprFieldRef, ExprLiteral:
 		return true, math.MinInt64, math.MaxInt64
 	case ExprUnary:
-		if ce.child != nil && (ce.child.kind == ExprFieldRef || ce.child.kind == ExprLiteral) {
+		if ce.child != nil {
 			switch ce.unOp {
-			case OpNeg, OpBitNot, OpNot, OpIsNull, OpIsNotNull:
-				return true, math.MinInt64, math.MaxInt64
+			case OpNeg, OpNot, OpIsNull, OpIsNotNull:
+				if ce.child.kind == ExprFieldRef || ce.child.kind == ExprLiteral {
+					return true, math.MinInt64, math.MaxInt64
+				}
+			case OpBitNot:
+				if ce.child.kind == ExprFieldRef ||
+					(ce.child.kind == ExprLiteral && (ce.child.lit.Kind == KindInt64 || ce.child.lit.Kind == KindUint64 || ce.child.lit.IsNullOrMissing())) {
+					return true, math.MinInt64, math.MaxInt64
+				}
 			}
 		}
 		return false, 1, 0
@@ -991,11 +1099,13 @@ func tryCompileRadixFuncDepInt64Keys(
 			if sMax < safeMax {
 				safeMax = sMax
 			}
+			plan.derivedValidateExprs = append(plan.derivedValidateExprs, remapped)
 		}
 	}
 	plan.derivedKeysInfallible = allInf
 	plan.derivedSafeMin = safeMin
 	plan.derivedSafeMax = safeMax
+	plan.shape = radixShapeInt64
 	return true
 }
 
@@ -6425,11 +6535,8 @@ func (t *radixPartTable) validateDerivedKeys(ctx context.Context, arena *ByteAre
 		} else {
 			baseTup[0] = Int64Value(e.key)
 		}
-		for ki, role := range p.origKeyRole {
-			if role != radixKeyRoleDerived {
-				continue
-			}
-			if _, err := p.derivedKeyExpr[ki].Eval(baseTup[:], emptyMeta, arena, t.semantics); err != nil {
+		for _, expr := range p.derivedValidateExprs {
+			if _, err := expr.Eval(baseTup[:], emptyMeta, arena, t.semantics); err != nil {
 				arena.Reset()
 				return err
 			}
@@ -11671,7 +11778,12 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 		if int64(cp.plan.Limit) <= math.MaxInt-int64(offset) {
 			keep = offset + cp.plan.Limit
 			if len(cp.orderBy) == 0 {
-				mode = radixOutUnorderedLimit
+				// Fallible derived-key plans must validate every partition
+				// before applying unordered LIMIT (no sampling or partition
+				// early-stop) so errors on non-sampled groups are preserved.
+				if !plan.hasDerivedKeys || plan.derivedKeysInfallible {
+					mode = radixOutUnorderedLimit
+				}
 			} else {
 				mode = radixOutTopK
 			}
@@ -11831,6 +11943,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	stats *ExecutionStats,
 ) ([]Row, bool, bool, error) {
 	isSampled := sampleParts > 0
+	zonePreds := cp.extractColumnarZonePredicates()
+	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	if hasFastFilter {
+		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
+	}
 	// Leading-key hash sampling + PreFilterGranule for unordered GROUP BY
 	// k0, k1 ... LIMIT K (K <= 1024): push radixHashInt64(k0)>>leadShift < sampleParts
 	// into PreFilterGranule so non-sampled granules skip decoding secondary
@@ -11838,11 +11955,15 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	// secondary key hashing and aggregate column reads. Because every group
 	// with the same k0 lands in the same leading-key bucket, sampled groups
 	// receive 100% of their rows and exact global aggregates.
+	// Only enable granule-level leading-key pruning when the WHERE filter is
+	// proven infallible (or absent / fast-filter) so potentially-erroring
+	// WHERE expressions are never skipped on non-sampled granules.
 	useLeadingKeySample := isSampled &&
 		keep <= 1024 &&
 		plan.numIntKeys >= 1 &&
 		!plan.intKeys[0].isExtract &&
-		(plan.shape != radixShapeInt64 || len(plan.aggInputs) > 0)
+		(plan.shape != radixShapeInt64 || len(plan.aggInputs) > 0) &&
+		(cp.filterExpr == nil || isInfallibleRadixExpr(cp.filterExpr) || hasFastFilter)
 
 	leadShift := uint(64 - bits.TrailingZeros(uint(numParts)))
 	leadSampleLimit := uint64(sampleParts)
@@ -11932,11 +12053,6 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		return ws, nil
 	}
 
-	zonePreds := cp.extractColumnarZonePredicates()
-	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
-	if hasFastFilter {
-		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
-	}
 	var filterOnlyCols []bool
 	if hasFastFilter && len(zonePreds) > 0 {
 		nonFilterSlots := make(map[int]bool, len(cp.columnarFields))

@@ -11675,9 +11675,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					splitter.shrinkIfOversized(radixMaxRetainedL2SubBufBytes)
 					return firstErr
 				}
-				// Skew exceeded budget in one sub-partition: drop temporary buffers
-				// and fall through to the normal path (which triggers recursive disk spill).
-				splitter.shrinkIfOversized(radixMaxRetainedL2SubBufBytes)
+				// Skew exceeded budget in one sub-partition: release all temporary
+				// buffers before falling through to the normal path so fallback
+				// aggregation does not hold unaccounted L2 splitter memory.
+				splitter.release()
 			}
 		}
 

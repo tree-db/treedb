@@ -121,8 +121,12 @@ func TestFixedWALPwritev2DSyncAndFallback(t *testing.T) {
 	})
 
 	t.Run("PerWriterFallbackOnUnsupportedDoesNotDisableOtherWriters", func(t *testing.T) {
+		origProbe := fixedWALProbePwritev2DSyncFn
 		orig := fixedWALPwritev2DSyncFn
-		defer func() { fixedWALPwritev2DSyncFn = orig }()
+		defer func() {
+			fixedWALProbePwritev2DSyncFn = origProbe
+			fixedWALPwritev2DSyncFn = orig
+		}()
 
 		dir1 := t.TempDir()
 		dir2 := t.TempDir()
@@ -131,12 +135,18 @@ func TestFixedWALPwritev2DSyncAndFallback(t *testing.T) {
 		j2 := openFixedWALDSyncTestJournal(t, dir2, nil)
 		defer func() { _ = j2.Close() }()
 
-		var j1Attempts, j2Attempts atomic.Int64
-		fixedWALPwritev2DSyncFn = func(file *os.File, offset int64, header, frame, tail []byte) (uint64, bool, error) {
+		var j1Probes, j1Writes, j2Attempts atomic.Int64
+		fixedWALProbePwritev2DSyncFn = func(file *os.File) bool {
 			if file == j1.writer.f {
-				j1Attempts.Add(1)
-				// Simulate ENOSYS / EOPNOTSUPP / EINVAL at 0 bytes written on j1 only.
-				return 1, false, nil
+				j1Probes.Add(1)
+				return false
+			}
+			return true
+		}
+		fixedWALPwritev2DSyncFn = func(file *os.File, offset int64, header, frame, tail []byte) (uint64, error) {
+			if file == j1.writer.f {
+				j1Writes.Add(1)
+				return 1, syscall.EOPNOTSUPP
 			}
 			j2Attempts.Add(1)
 			// Simulate successful fused write on j2 (even on non-Linux hosts!).
@@ -145,15 +155,15 @@ func TestFixedWALPwritev2DSyncAndFallback(t *testing.T) {
 			buf = append(buf, frame...)
 			buf = append(buf, tail...)
 			if err := writeFixedAt(file, buf, offset); err != nil {
-				return 1, true, err
+				return 1, err
 			}
 			if err := syncWALData(file); err != nil {
-				return 1, true, err
+				return 1, err
 			}
-			return 1, true, nil
+			return 1, nil
 		}
 
-		// Writer 1 falls back cleanly and latches dsyncUnsupported ONLY on j1.
+		// Writer 1 falls back cleanly via zero-byte probe and latches dsyncUnsupported ONLY on j1.
 		for i := 0; i < 2; i++ {
 			if _, err := j1.AppendCommand(fixedWALDSyncTestEnvelope(t, bytes.Repeat([]byte{'1'}, 256))); err != nil {
 				t.Fatalf("j1 Append %d: %v", i, err)
@@ -163,10 +173,13 @@ func TestFixedWALPwritev2DSyncAndFallback(t *testing.T) {
 			}
 		}
 		if !j1.writer.dsyncUnsupported {
-			t.Fatalf("expected j1.writer.dsyncUnsupported == true after unsupported return")
+			t.Fatalf("expected j1.writer.dsyncUnsupported == true after failed probe")
 		}
-		if got := j1Attempts.Load(); got != 1 {
-			t.Fatalf("j1 attempted dsync %d times, want 1 (latched per-writer)", got)
+		if got := j1Probes.Load(); got != 1 {
+			t.Fatalf("j1 probed dsync %d times, want 1 (latched per-writer)", got)
+		}
+		if got := j1Writes.Load(); got != 0 {
+			t.Fatalf("j1 issued %d data dsync writes after failed probe, want 0", got)
 		}
 
 		// Writer 2 in the same process STILL uses fused dsync!
@@ -203,20 +216,25 @@ func TestFixedWALPwritev2DSyncAndFallback(t *testing.T) {
 	})
 
 	t.Run("BypassWhenCustomSyncFnDurabilityCutOrPriorUnsyncedBytes", func(t *testing.T) {
+		origProbe := fixedWALProbePwritev2DSyncFn
 		orig := fixedWALPwritev2DSyncFn
-		defer func() { fixedWALPwritev2DSyncFn = orig }()
+		defer func() {
+			fixedWALProbePwritev2DSyncFn = origProbe
+			fixedWALPwritev2DSyncFn = orig
+		}()
 
+		fixedWALProbePwritev2DSyncFn = func(*os.File) bool { return true }
 		var dsyncCalls atomic.Int64
-		fixedWALPwritev2DSyncFn = func(file *os.File, offset int64, header, frame, tail []byte) (uint64, bool, error) {
+		fixedWALPwritev2DSyncFn = func(file *os.File, offset int64, header, frame, tail []byte) (uint64, error) {
 			dsyncCalls.Add(1)
 			buf := make([]byte, 0, len(header)+len(frame)+len(tail))
 			buf = append(buf, header...)
 			buf = append(buf, frame...)
 			buf = append(buf, tail...)
 			if err := writeFixedAt(file, buf, offset); err != nil {
-				return 1, true, err
+				return 1, err
 			}
-			return 1, true, syncWALData(file)
+			return 1, syncWALData(file)
 		}
 
 		// 1. Custom syncFn must bypass RWF_DSYNC.
@@ -294,10 +312,40 @@ func TestFixedWALDSyncFailureLatchesFailStop(t *testing.T) {
 		{name: "eio_zero_bytes", partialBytes: 0, injectErr: syscall.EIO},
 		{name: "eio_after_partial_write", partialBytes: 64, injectErr: syscall.EIO},
 		{name: "einval_after_partial_write_is_hard_error", partialBytes: 64, injectErr: syscall.EINVAL},
+		{name: "eopnotsupp_zero_bytes_after_probe_is_hard_error", partialBytes: 0, injectErr: syscall.EOPNOTSUPP},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			origProbe := fixedWALProbePwritev2DSyncFn
 			orig := fixedWALPwritev2DSyncFn
-			defer func() { fixedWALPwritev2DSyncFn = orig }()
+			defer func() {
+				fixedWALProbePwritev2DSyncFn = origProbe
+				fixedWALPwritev2DSyncFn = orig
+			}()
+
+			// Install both probe and data hooks BEFORE the seed Sync so this
+			// fail-stop test is independent of host kernel RWF_DSYNC support.
+			fixedWALProbePwritev2DSyncFn = func(*os.File) bool { return true }
+			var calls atomic.Int64
+			fixedWALPwritev2DSyncFn = func(file *os.File, offset int64, header, frame, tail []byte) (uint64, error) {
+				call := calls.Add(1)
+				if call == 1 {
+					buf := make([]byte, 0, len(header)+len(frame)+len(tail))
+					buf = append(buf, header...)
+					buf = append(buf, frame...)
+					buf = append(buf, tail...)
+					if err := writeFixedAt(file, buf, offset); err != nil {
+						return 1, err
+					}
+					return 1, syncWALData(file)
+				}
+				if call == 2 {
+					if tc.partialBytes > 0 && len(header) >= tc.partialBytes {
+						_ = writeFixedAt(file, header[:tc.partialBytes], offset)
+					}
+					return 1, tc.injectErr
+				}
+				return 1, nil
+			}
 
 			var poisoned atomic.Bool
 			journal := openFixedWALDSyncTestJournal(t, t.TempDir(), func() {
@@ -318,17 +366,6 @@ func TestFixedWALDSyncFailureLatchesFailStop(t *testing.T) {
 			}
 			defer captured.Release()
 
-			var calls atomic.Int64
-			fixedWALPwritev2DSyncFn = func(file *os.File, offset int64, header, frame, tail []byte) (uint64, bool, error) {
-				if calls.Add(1) == 1 {
-					if tc.partialBytes > 0 && len(header) >= tc.partialBytes {
-						_ = writeFixedAt(file, header[:tc.partialBytes], offset)
-					}
-					return 1, true, tc.injectErr
-				}
-				return 1, true, nil
-			}
-
 			if _, err := journal.AppendCommand(fixedWALDSyncTestEnvelope(t, bytes.Repeat([]byte{'f'}, 128))); err != nil {
 				t.Fatal(err)
 			}
@@ -348,8 +385,8 @@ func TestFixedWALDSyncFailureLatchesFailStop(t *testing.T) {
 			if _, err := journal.AppendCommand(fixedWALDSyncTestEnvelope(t, bytes.Repeat([]byte{'g'}, 64))); !errors.Is(err, tc.injectErr) {
 				t.Fatalf("AppendCommand after latched dsync failure err=%v, want %v", err, tc.injectErr)
 			}
-			if got := calls.Load(); got != 1 {
-				t.Fatalf("dsync fn called %d times, want 1 (fail-stop must prevent retry)", got)
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("dsync fn called %d times, want 2 (1 seed + 1 injected failure, fail-stop must prevent retry)", got)
 			}
 		})
 	}

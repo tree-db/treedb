@@ -13,8 +13,12 @@ func writeFixedAtParts(_ *os.File, _ int64, _, _, _ []byte) (uint64, error) {
 	return 0, os.ErrInvalid
 }
 
-func pwritev2FixedAtPartsDSync(_ *os.File, _ int64, _, _, _ []byte) (uint64, bool, error) {
-	return 0, false, nil
+func probeFixedWALPwritev2DSync(_ *os.File) bool {
+	return false
+}
+
+func pwritev2FixedAtPartsDSync(_ *os.File, _ int64, _, _, _ []byte) (uint64, error) {
+	return 0, os.ErrInvalid
 }
 
 func hintFixedWALWriteback(_ *os.File, _, _ int64) {}

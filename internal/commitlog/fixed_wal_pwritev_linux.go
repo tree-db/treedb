@@ -3,7 +3,6 @@
 package commitlog
 
 import (
-	"errors"
 	"io"
 	"os"
 
@@ -67,27 +66,53 @@ func writeFixedAtParts(file *os.File, offset int64, header, frame, tail []byte) 
 	return syscalls, opErr
 }
 
-// pwritev2FixedAtPartsDSync fuses writing a fixed-WAL extent and syncing its
-// data into a single Linux pwritev2(..., RWF_DSYNC) syscall. When the very
-// first syscall returns ENOSYS, EINVAL, or EOPNOTSUPP with zero bytes written,
-// it reports supported=false, err=nil so the caller can latch per-writer
-// fallback to pwritev + fdatasync without poisoning fail-stop error state.
-// Any error after advancing offset (or any hard I/O error like EIO/ENOSPC)
-// returns supported=true with the error so callers latch fail-stop.
-func pwritev2FixedAtPartsDSync(file *os.File, offset int64, header, frame, tail []byte) (uint64, bool, error) {
+// probeFixedWALPwritev2DSync tests whether the kernel and underlying filesystem
+// accept pwritev2(..., RWF_DSYNC) on file using a zero-byte write at offset 0.
+// Probing before any real data write cleanly separates missing kernel/fs
+// RWF_DSYNC support (which falls back without poisoning fail-stop) from a real
+// data-write/sync error (which must always latch fail-stop).
+func probeFixedWALPwritev2DSync(file *os.File) bool {
 	if file == nil {
-		return 0, true, os.ErrInvalid
+		return false
 	}
 	rawConn, err := file.SyscallConn()
 	if err != nil {
-		return 0, true, err
+		return false
+	}
+	var empty [0]byte
+	ivs := [1][]byte{empty[:]}
+	supported := false
+	ctrlErr := rawConn.Control(func(fd uintptr) {
+		for {
+			_, werr := unix.Pwritev2(int(fd), ivs[:], 0, unix.RWF_DSYNC)
+			if werr == unix.EINTR || werr == unix.EAGAIN {
+				continue
+			}
+			supported = (werr == nil)
+			return
+		}
+	})
+	return ctrlErr == nil && supported
+}
+
+// pwritev2FixedAtPartsDSync fuses writing a fixed-WAL extent and syncing its
+// data into a single Linux pwritev2(..., RWF_DSYNC) syscall. Callers must
+// verify support first via probeFixedWALPwritev2DSync; any error returned from
+// a real data write (including EOPNOTSUPP, EINVAL, ENOSYS, EIO, ENOSPC) is
+// treated as a hard barrier failure so callers always latch fail-stop and fire
+// OnFileSyncError rather than silently swallowing a sync-phase failure.
+func pwritev2FixedAtPartsDSync(file *os.File, offset int64, header, frame, tail []byte) (uint64, error) {
+	if file == nil {
+		return 0, os.ErrInvalid
+	}
+	rawConn, err := file.SyscallConn()
+	if err != nil {
+		return 0, err
 	}
 	parts := [3][]byte{header, frame, tail}
 	remaining := parts[:]
 	var syscalls uint64
-	var totalWritten int64
 	var opErr error
-	supported := true
 	ctrlErr := rawConn.Control(func(fd uintptr) {
 		for len(remaining) > 0 {
 			for len(remaining) > 0 && len(remaining[0]) == 0 {
@@ -102,10 +127,6 @@ func pwritev2FixedAtPartsDSync(file *os.File, offset int64, header, frame, tail 
 				if werr == unix.EINTR || werr == unix.EAGAIN {
 					continue
 				}
-				if totalWritten == 0 && (errors.Is(werr, unix.ENOSYS) || errors.Is(werr, unix.EINVAL) || errors.Is(werr, unix.EOPNOTSUPP)) {
-					supported = false
-					return
-				}
 				opErr = werr
 				return
 			}
@@ -113,7 +134,6 @@ func pwritev2FixedAtPartsDSync(file *os.File, offset int64, header, frame, tail 
 				opErr = io.ErrShortWrite
 				return
 			}
-			totalWritten += int64(n)
 			offset += int64(n)
 			written := n
 			for written > 0 && len(remaining) > 0 {
@@ -128,9 +148,9 @@ func pwritev2FixedAtPartsDSync(file *os.File, offset int64, header, frame, tail 
 		}
 	})
 	if ctrlErr != nil {
-		return syscalls, true, ctrlErr
+		return syscalls, ctrlErr
 	}
-	return syscalls, supported, opErr
+	return syscalls, opErr
 }
 
 // hintFixedWALWriteback asynchronously initiates writeback for a bounded

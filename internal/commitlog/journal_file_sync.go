@@ -84,25 +84,20 @@ func (s *journalFileSync) alreadySyncedOrErr(seq, stableBytes uint64) (bool, err
 }
 
 // runDSyncThrough executes a fused write+dsync operation serialized with other
-// file syncs on this journal. If fn reports supported=false (e.g. ENOSYS/EINVAL/
-// EOPNOTSUPP before any byte was written), fail-stop error state is NOT latched
-// so the caller can fall back cleanly to pwritev + fdatasync. Any error with
-// supported=true latches fail-stop via recordFailureLocked.
-func (s *journalFileSync) runDSyncThrough(seq, stableBytes uint64, fn func() (supported bool, err error)) (bool, error) {
+// file syncs on this journal. Callers probe RWF_DSYNC support before invoking
+// runDSyncThrough; any error returned by fn latches fail-stop via
+// recordFailureLocked.
+func (s *journalFileSync) runDSyncThrough(seq, stableBytes uint64, fn func() error) error {
 	if s == nil {
 		return fn()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.err(); err != nil {
-		return true, err
+		return err
 	}
-	supported, err := fn()
-	if !supported {
-		return false, nil
-	}
-	if err != nil {
-		return true, s.recordFailureLocked(err)
+	if err := fn(); err != nil {
+		return s.recordFailureLocked(err)
 	}
 	if seq != 0 {
 		if seq > s.syncedSeq {
@@ -112,7 +107,7 @@ func (s *journalFileSync) runDSyncThrough(seq, stableBytes uint64, fn func() (su
 			s.syncedBytes = stableBytes
 		}
 	}
-	return true, nil
+	return nil
 }
 
 // recordFailure retains an error from an operation that already ran, even

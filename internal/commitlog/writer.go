@@ -248,6 +248,7 @@ type Writer struct {
 	maxSegmentSize         int64
 	cleanEmptySynced       bool
 	dirSyncPending         bool
+	dsyncProbed            bool
 	dsyncUnsupported       bool
 	writebackHintOffset    int64
 	writtenFileBytes       int64

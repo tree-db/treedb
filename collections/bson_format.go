@@ -235,6 +235,32 @@ func readBSONValueLenFast(elemType byte, doc []byte, vStart, end int) (int, bool
 	return vLen, true
 }
 
+func bsonKeyBytesEqualString(a []byte, b string) bool {
+	n := len(b)
+	if len(a) != n {
+		return false
+	}
+	if n >= 8 {
+		if n <= 16 {
+			return string(a[:8]) == b[:8] && string(a[n-8:]) == b[n-8:]
+		}
+		return string(a) == b
+	}
+	if n >= 4 {
+		return string(a[:4]) == b[:4] && string(a[n-4:]) == b[n-4:]
+	}
+	switch n {
+	case 3:
+		return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+	case 2:
+		return a[0] == b[0] && a[1] == b[1]
+	case 1:
+		return a[0] == b[0]
+	default:
+		return true
+	}
+}
+
 func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []indexRuntime, opts collectionOptions, encoder *indexEncodeArena) (orderedDocumentIndexState, error) {
 	raw := bson.Raw(document)
 	state := encoder.appendState(len(runtimes))
@@ -251,32 +277,22 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 		// at its known length/NUL offset without scanning CStrings or hashing keys.
 		if plan.orderReady {
 			orderLen := plan.orderLen
+			keyBuf := &plan.orderKeyBuf
 			for elemIdx := 0; elemIdx < orderLen && pos < end && foundCount < len(runtimes); elemIdx++ {
+				elemType := document[pos]
 				rtIdx := plan.orderRuntimeIdx[elemIdx]
+				var vStart int
 				if rtIdx >= 0 {
 					expected := plan.fieldNames[rtIdx]
-					if len(expected) >= end-pos-1 {
+					kLen := len(expected)
+					if kLen >= end-pos-1 {
 						break
 					}
-					kEnd := pos + 1 + len(expected)
-					if document[kEnd] != 0 || string(document[pos+1:kEnd]) != expected {
+					kEnd := pos + 1 + kLen
+					if document[kEnd] != 0 || !bsonKeyBytesEqualString(document[pos+1:kEnd], expected) {
 						break
 					}
-					elemType := document[pos]
-					vStart := kEnd + 1
-					vLen, ok := readBSONValueLenFast(elemType, document, vStart, end)
-					if !ok {
-						break
-					}
-					vEnd := vStart + vLen
-					values[rtIdx] = bsonScannedField{
-						valStart: uint32(vStart),
-						valEnd:   uint32(vEnd),
-						elemType: elemType,
-					}
-					foundMask |= uint64(1) << uint(rtIdx)
-					foundCount++
-					pos = vEnd
+					vStart = kEnd + 1
 				} else {
 					off := int(plan.orderKeyOff[elemIdx])
 					kLen := int(plan.orderKeyLen[elemIdx])
@@ -284,16 +300,85 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 						break
 					}
 					kEnd := pos + 1 + kLen
-					if document[kEnd] != 0 || !bytes.Equal(document[pos+1:kEnd], plan.orderKeyBuf[off:off+kLen]) {
+					if document[kEnd] != 0 {
 						break
 					}
-					vStart := kEnd + 1
-					vLen, ok := readBSONValueLenFast(document[pos], document, vStart, end)
-					if !ok {
-						break
+					if kLen > 0 {
+						if kLen <= 8 {
+							if pos+9 <= len(document) && off+8 <= len(keyBuf) {
+								mask := ^uint64(0) >> (64 - uint(kLen)*8)
+								if (binary.LittleEndian.Uint64(document[pos+1:])^binary.LittleEndian.Uint64(keyBuf[off:]))&mask != 0 {
+									break
+								}
+							} else if !bytes.Equal(document[pos+1:kEnd], keyBuf[off:off+kLen]) {
+								break
+							}
+						} else if kLen <= 16 {
+							if binary.LittleEndian.Uint64(document[pos+1:]) != binary.LittleEndian.Uint64(keyBuf[off:]) ||
+								binary.LittleEndian.Uint64(document[kEnd-8:]) != binary.LittleEndian.Uint64(keyBuf[off+kLen-8:]) {
+								break
+							}
+						} else if !bytes.Equal(document[pos+1:kEnd], keyBuf[off:off+kLen]) {
+							break
+						}
 					}
-					pos = vStart + vLen
+					vStart = kEnd + 1
 				}
+				var vLen int
+				switch bson.Type(elemType) {
+				case bson.TypeString:
+					if end-vStart < 4 {
+						vLen = -1
+					} else {
+						n := int(int32(binary.LittleEndian.Uint32(document[vStart:])))
+						if n < 1 || n > end-vStart-4 {
+							vLen = -1
+						} else {
+							vLen = 4 + n
+						}
+					}
+				case bson.TypeInt32:
+					vLen = 4
+				case bson.TypeInt64, bson.TypeDouble, bson.TypeDateTime, bson.TypeTimestamp:
+					vLen = 8
+				case bson.TypeBoolean:
+					vLen = 1
+				case bson.TypeObjectID:
+					vLen = 12
+				case bson.TypeNull:
+					vLen = 0
+				case bson.TypeEmbeddedDocument, bson.TypeArray:
+					if end-vStart < 4 {
+						vLen = -1
+					} else {
+						n := int(int32(binary.LittleEndian.Uint32(document[vStart:])))
+						if n < 5 {
+							vLen = -1
+						} else {
+							vLen = n
+						}
+					}
+				default:
+					var ok bool
+					vLen, ok = readBSONValueLenFast(elemType, document, vStart, end)
+					if !ok {
+						vLen = -1
+					}
+				}
+				if vLen < 0 || vLen > end-vStart {
+					break
+				}
+				vEnd := vStart + vLen
+				if rtIdx >= 0 {
+					values[rtIdx] = bsonScannedField{
+						valStart: uint32(vStart),
+						valEnd:   uint32(vEnd),
+						elemType: elemType,
+					}
+					foundMask |= uint64(1) << uint(rtIdx)
+					foundCount++
+				}
+				pos = vEnd
 			}
 		}
 

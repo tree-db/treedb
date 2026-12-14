@@ -5,20 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unsafe"
 	"weak"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/txnhistory"
 )
 
 type nativeBulkUniqueCheck struct {
@@ -37,7 +38,15 @@ type nativeBulkUniqueCheck struct {
 // bulk producers overlap CPU work (validation, sorting, index extraction,
 // canonical WAL encoding) across cores while opening against the latest cut
 // immediately before CommitNative.
-const nativeBulkWALPayloadPoolMaxCap = 8 << 20
+const (
+	nativeBulkWALPayloadPoolMaxCap    = 8 << 20
+	nativeBulkTempPoolMaxItems        = 16384
+	nativeBulkTempPoolMaxUniqueLens   = 65536
+	nativeBulkIndexArenaMaxBufCap     = 512 << 10
+	nativeBulkIndexArenaMaxScratchCap = 256 << 10
+	nativeBulkIndexArenaMaxStatesCap  = 65536
+	nativeBulkIndexArenaMaxRefsCap    = 65536
+)
 
 var nativeBulkWALPayloadPool = sync.Pool{
 	New: func() any {
@@ -46,26 +55,267 @@ var nativeBulkWALPayloadPool = sync.Pool{
 	},
 }
 
+var nativeBulkItemsPool = sync.Pool{
+	New: func() any {
+		s := make([]insertBatchItem, 0)
+		return &s
+	},
+}
+
+var nativeBulkOrderPool = sync.Pool{
+	New: func() any {
+		s := make([]int, 0)
+		return &s
+	},
+}
+
+var nativeBulkDocsPool = sync.Pool{
+	New: func() any {
+		s := make([]commitlog.CollectionDocument, 0)
+		return &s
+	},
+}
+
+var nativeBulkChangedPool = sync.Pool{
+	New: func() any {
+		s := make([]preparedBatchUpdate, 0)
+		return &s
+	},
+}
+
+var nativeBulkUint16Pool = sync.Pool{
+	New: func() any {
+		s := make([]uint16, 0)
+		return &s
+	},
+}
+
+var nativeBulkIndexEncodeArenaPool = sync.Pool{
+	New: func() any {
+		return new(indexEncodeArena)
+	},
+}
+
+func getNativeBulkItems(n int) ([]insertBatchItem, *[]insertBatchItem) {
+	if n > nativeBulkTempPoolMaxItems {
+		return make([]insertBatchItem, n), nil
+	}
+	ptr := nativeBulkItemsPool.Get().(*[]insertBatchItem)
+	s := *ptr
+	if cap(s) < n {
+		s = make([]insertBatchItem, n)
+	} else {
+		s = s[:n]
+	}
+	return s, ptr
+}
+
+func putNativeBulkItems(ptr *[]insertBatchItem, s []insertBatchItem) {
+	if ptr == nil {
+		return
+	}
+	clear(s)
+	if cap(s) <= nativeBulkTempPoolMaxItems {
+		*ptr = s[:0]
+		nativeBulkItemsPool.Put(ptr)
+	}
+}
+
+func sortedItemOrderByKeyPooled(items []insertBatchItem) ([]int, *[]int) {
+	for i := 1; i < len(items); i++ {
+		if bytes.Compare(items[i-1].id, items[i].id) > 0 {
+			n := len(items)
+			var order []int
+			var ptr *[]int
+			if n <= nativeBulkTempPoolMaxItems {
+				ptr = nativeBulkOrderPool.Get().(*[]int)
+				order = *ptr
+				if cap(order) < n {
+					order = make([]int, n)
+				} else {
+					order = order[:n]
+				}
+			} else {
+				order = make([]int, n)
+			}
+			for j := range order {
+				order[j] = j
+			}
+			slices.SortFunc(order, func(a, b int) int {
+				return bytes.Compare(items[a].id, items[b].id)
+			})
+			return order, ptr
+		}
+	}
+	return nil, nil
+}
+
+func putNativeBulkOrder(ptr *[]int, order []int) {
+	if ptr == nil {
+		return
+	}
+	if cap(order) <= nativeBulkTempPoolMaxItems {
+		*ptr = order[:0]
+		nativeBulkOrderPool.Put(ptr)
+	}
+}
+
+func getNativeBulkDocs(n int) ([]commitlog.CollectionDocument, *[]commitlog.CollectionDocument) {
+	if n > nativeBulkTempPoolMaxItems {
+		return make([]commitlog.CollectionDocument, n), nil
+	}
+	ptr := nativeBulkDocsPool.Get().(*[]commitlog.CollectionDocument)
+	s := *ptr
+	if cap(s) < n {
+		s = make([]commitlog.CollectionDocument, n)
+	} else {
+		s = s[:n]
+	}
+	return s, ptr
+}
+
+func putNativeBulkDocs(ptr *[]commitlog.CollectionDocument, s []commitlog.CollectionDocument) {
+	if ptr == nil {
+		return
+	}
+	clear(s)
+	if cap(s) <= nativeBulkTempPoolMaxItems {
+		*ptr = s[:0]
+		nativeBulkDocsPool.Put(ptr)
+	}
+}
+
+func getNativeBulkChanged(n int) ([]preparedBatchUpdate, *[]preparedBatchUpdate) {
+	if n > nativeBulkTempPoolMaxItems {
+		return make([]preparedBatchUpdate, n), nil
+	}
+	ptr := nativeBulkChangedPool.Get().(*[]preparedBatchUpdate)
+	s := *ptr
+	if cap(s) < n {
+		s = make([]preparedBatchUpdate, n)
+	} else {
+		s = s[:n]
+	}
+	return s, ptr
+}
+
+func putNativeBulkChanged(ptr *[]preparedBatchUpdate, s []preparedBatchUpdate) {
+	if ptr == nil {
+		return
+	}
+	clear(s)
+	if cap(s) <= nativeBulkTempPoolMaxItems {
+		*ptr = s[:0]
+		nativeBulkChangedPool.Put(ptr)
+	}
+}
+
+func getNativeBulkUint16(capacity int) ([]uint16, *[]uint16) {
+	if capacity > nativeBulkTempPoolMaxUniqueLens {
+		return make([]uint16, 0, capacity), nil
+	}
+	ptr := nativeBulkUint16Pool.Get().(*[]uint16)
+	s := *ptr
+	if cap(s) < capacity {
+		s = make([]uint16, 0, capacity)
+	} else {
+		s = s[:0]
+	}
+	return s, ptr
+}
+
+func putNativeBulkUint16(ptr *[]uint16, s []uint16) {
+	if ptr == nil {
+		return
+	}
+	if cap(s) <= nativeBulkTempPoolMaxUniqueLens {
+		*ptr = s[:0]
+		nativeBulkUint16Pool.Put(ptr)
+	}
+}
+
+func getNativeBulkIndexEncodeArena(initialBufCap, scratchCap, stateCount int) (*indexEncodeArena, []byte) {
+	arena := nativeBulkIndexEncodeArenaPool.Get().(*indexEncodeArena)
+	if cap(arena.buf) < initialBufCap {
+		arena.buf = make([]byte, 0, initialBufCap)
+	}
+	bufFull := arena.buf[:0:cap(arena.buf)]
+	arena.buf = bufFull[:0:initialBufCap]
+	if cap(arena.scratch) < scratchCap {
+		arena.scratch = make([]byte, 0, scratchCap)
+	} else {
+		arena.scratch = arena.scratch[:0]
+	}
+	if cap(arena.states) < stateCount {
+		arena.states = make([][][]byte, 0, stateCount)
+	} else {
+		arena.states = arena.states[:0]
+	}
+	if cap(arena.valueRefs) < stateCount {
+		arena.valueRefs = make([][]byte, 0, stateCount)
+	} else {
+		arena.valueRefs = arena.valueRefs[:0]
+	}
+	arena.admitBuf = nil
+	return arena, bufFull
+}
+
+func putNativeBulkIndexEncodeArena(arena *indexEncodeArena, bufFull []byte) {
+	if arena == nil {
+		return
+	}
+	clear(arena.states)
+	clear(arena.valueRefs)
+	arena.admitBuf = nil
+	arena.bsonFieldPlan.reset()
+	arena.tplRootPlan.reset(true)
+	if cap(bufFull) >= cap(arena.buf) && cap(bufFull) <= nativeBulkIndexArenaMaxBufCap {
+		arena.buf = bufFull[:0]
+	} else if cap(arena.buf) <= nativeBulkIndexArenaMaxBufCap {
+		arena.buf = arena.buf[:0]
+	} else {
+		arena.buf = nil
+	}
+	if cap(arena.scratch) <= nativeBulkIndexArenaMaxScratchCap {
+		arena.scratch = arena.scratch[:0]
+	} else {
+		arena.scratch = nil
+	}
+	if cap(arena.states) <= nativeBulkIndexArenaMaxStatesCap {
+		arena.states = arena.states[:0]
+	} else {
+		arena.states = nil
+	}
+	if cap(arena.valueRefs) <= nativeBulkIndexArenaMaxRefsCap {
+		arena.valueRefs = arena.valueRefs[:0]
+	} else {
+		arena.valueRefs = nil
+	}
+	nativeBulkIndexEncodeArenaPool.Put(arena)
+}
+
 type nativeBulkInsertPreimage struct {
-	name            string
-	incarnation     uint64
-	schema          weak.Pointer[nativeSchemaState]
-	lease           *memtable.COWExternalLease
-	charge          uint64
-	primaryPolicy   backenddb.OrderedRootStoragePolicy
-	primary         []memtable.COWMutation
-	prebuiltPrimary *memtable.COWPrebuiltBulk
-	additional      []nativeJSONDomainChange
-	effects         []txnhistory.Effect
-	prebuiltEffects *txnhistory.PrebuiltEffects
-	dependencies    []txnhistory.Dependency
-	payload         []byte
-	payloadPooled   *[]byte
-	payloadCRC      uint32
-	hasPayloadCRC   bool
-	direct          *directBufferedInsertPlan
-	uniqueChecks    []nativeBulkUniqueCheck
-	consumedOwned   bool
+	name                    string
+	incarnation             uint64
+	schema                  weak.Pointer[nativeSchemaState]
+	lease                   *memtable.COWExternalLease
+	charge                  uint64
+	primaryPolicy           backenddb.OrderedRootStoragePolicy
+	primary                 []memtable.COWMutation
+	prebuiltPrimary         *memtable.COWPrebuiltBulk
+	additional              []nativeJSONDomainChange
+	effects                 []txnhistory.Effect
+	prebuiltEffects         *txnhistory.PrebuiltEffects
+	hasCapacityBarrier      bool
+	hasCapacityBarrierKnown bool
+	dependencies            []txnhistory.Dependency
+	payload                 []byte
+	payloadPooled           *[]byte
+	payloadCRC              uint32
+	hasPayloadCRC           bool
+	direct                  *directBufferedInsertPlan
+	uniqueChecks            []nativeBulkUniqueCheck
+	consumedOwned           bool
 }
 
 func (p *nativeBulkInsertPreimage) Close() {
@@ -567,7 +817,13 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 	// Documents are borrowed read-only during this synchronous one-shot insert
 	// and copied once into the WAL payload and once into COWWriter.Prepare.
 	idArena := make([]byte, totalIDBytes)
-	items := make([]insertBatchItem, n)
+	items, itemsPooled := getNativeBulkItems(n)
+	defer func() {
+		if itemsPooled != nil {
+			putNativeBulkItems(itemsPooled, items)
+			itemsPooled = nil
+		}
+	}()
 	idOff := 0
 	for i := range ids {
 		idLen := len(ids[i])
@@ -582,7 +838,13 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		items[i] = insertBatchItem{id: idCopy, document: docSrc}
 	}
 
-	order := sortedItemOrderByKey(items, func(item *insertBatchItem) []byte { return item.id })
+	order, orderPooled := sortedItemOrderByKeyPooled(items)
+	defer func() {
+		if orderPooled != nil {
+			putNativeBulkOrder(orderPooled, order)
+			orderPooled = nil
+		}
+	}()
 	if err = rejectDuplicateDocumentIDs(items, order); err != nil {
 		return nil, err
 	}
@@ -590,6 +852,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 	walEnabled := m.db.CommandWALEnabled()
 	var (
 		docs             []commitlog.CollectionDocument
+		docsPooled       *[]commitlog.CollectionDocument
 		asyncWALDone     chan struct{}
 		asyncWALPayload  []byte
 		asyncWALPooled   *[]byte
@@ -600,7 +863,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		asyncWALJoined   bool
 	)
 	if walEnabled {
-		docs = make([]commitlog.CollectionDocument, n)
+		docs, docsPooled = getNativeBulkDocs(n)
 		payloadSize := uint64(10 + len(name))
 		payloadOverflow := false
 		for i := 0; i < n; i++ {
@@ -660,11 +923,19 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 	defer func() {
 		if asyncWALDone != nil && !asyncWALJoined {
 			<-asyncWALDone
+			asyncWALJoined = true
 			if asyncWALPooled != nil {
 				*asyncWALPooled = (*asyncWALPooled)[:0]
 				nativeBulkWALPayloadPool.Put(asyncWALPooled)
 				asyncWALPooled = nil
 			}
+		}
+		// Return pooled docs strictly AFTER <-asyncWALDone has completed on
+		// every return path so the async WAL goroutine can never race with
+		// clearing or reuse.
+		if docsPooled != nil {
+			putNativeBulkDocs(docsPooled, docs)
+			docsPooled = nil
 		}
 	}()
 
@@ -676,7 +947,6 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		dependencies  []txnhistory.Dependency
 		uniqueChecks  []nativeBulkUniqueCheck
 		primaryPolicy backenddb.OrderedRootStoragePolicy
-		changed       []preparedBatchUpdate
 	)
 	primaryNS := txnhistory.Namespace{
 		Kind:           txnhistory.CollectionNamespace,
@@ -745,8 +1015,23 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		}
 		primaryPolicy = planner.options.dataStoragePolicy
 	} else {
-		changed = make([]preparedBatchUpdate, n)
-		if !isTemplateV1 && n >= 256 && (ownedValues || runtime.GOMAXPROCS(0) > 1) {
+		changed, changedPooled := getNativeBulkChanged(n)
+		defer func() {
+			if changedPooled != nil {
+				putNativeBulkChanged(changedPooled, changed)
+				changedPooled = nil
+			}
+		}()
+		var encoder *indexEncodeArena
+		var encoderBufFull []byte
+		defer func() {
+			if encoder != nil {
+				putNativeBulkIndexEncodeArena(encoder, encoderBufFull)
+				encoder = nil
+				encoderBufFull = nil
+			}
+		}()
+		if !isTemplateV1 && n >= 256 && ((ownedValues && isBSON) || runtime.GOMAXPROCS(0) > 1) {
 			primary = make([]memtable.COWMutation, n)
 			for i := 0; i < n; i++ {
 				origIdx := orderedItemIndex(order, i)
@@ -764,7 +1049,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 				extraCharge := payloadCharge + sliceCharge
 				if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
 					asyncPrimaryAdmitted = extraCharge
-					if ownedValues {
+					if ownedValues && isBSON {
 						// Zero-copy rawInline bulk run takes ~30us inline when
 						// ownedBackingBytes fits within payloadCharge; oversized
 						// backing buffers fall back to right-sized valArena copy.
@@ -913,12 +1198,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 					return nil, err
 				}
 			}
-			encoder := indexEncodeArena{
-				buf:       make([]byte, 0, initialBufCap),
-				scratch:   make([]byte, 0, scratchCap),
-				states:    make([][][]byte, 0, stateCount),
-				valueRefs: make([][]byte, 0, stateCount),
-			}
+			encoder, encoderBufFull = getNativeBulkIndexEncodeArena(initialBufCap, scratchCap, stateCount)
 			if simpleBSON || simpleJSON || simpleTemplateV1 {
 				encoder.admitBuf = func(minNeed int) error {
 					if minNeed <= cap(encoder.buf)-len(encoder.buf) {
@@ -939,7 +1219,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 			if simpleJSON {
 				for i := 0; i < n; i++ {
 					doc := changed[i].document
-					state, handled, err := orderedJSONRootIndexStateForDocumentFastPath(doc, runtimes, plannerOpts, &encoder)
+					state, handled, err := orderedJSONRootIndexStateForDocumentFastPath(doc, runtimes, plannerOpts, encoder)
 					if err != nil {
 						return nil, err
 					}
@@ -952,7 +1232,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 			} else {
 				for i := 0; i < n; i++ {
 					doc := changed[i].document
-					state, err := orderedIndexStateForDocumentWithArena(doc, runtimes, plannerOpts, &encoder)
+					state, err := orderedIndexStateForDocumentWithArena(doc, runtimes, plannerOpts, encoder)
 					if err != nil {
 						if isTemplateV1 && errors.Is(err, errTemplateV1TemplateNotFound) {
 							return nil, nil
@@ -983,6 +1263,18 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		if err != nil {
 			return nil, err
 		}
+		// direct owns independent arenas for primary/secondary/index-state entries;
+		// changed and encoder are now strictly dead and non-aliased.
+		if changedPooled != nil {
+			putNativeBulkChanged(changedPooled, changed)
+			changedPooled = nil
+		}
+		changed = nil
+		if encoder != nil {
+			putNativeBulkIndexEncodeArena(encoder, encoderBufFull)
+			encoder = nil
+			encoderBufFull = nil
+		}
 
 		// Validate intra-batch unique conflicts directly over the already-sorted
 		// secondary runs (zero map allocations) and compute the off-gate unique
@@ -1005,12 +1297,23 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 			}
 		}
 		var uniquePrefixLens, uniqueEndLens []uint16
+		var uniquePrefixLensPooled, uniqueEndLensPooled *[]uint16
+		defer func() {
+			if uniquePrefixLensPooled != nil {
+				putNativeBulkUint16(uniquePrefixLensPooled, uniquePrefixLens)
+				uniquePrefixLensPooled = nil
+			}
+			if uniqueEndLensPooled != nil {
+				putNativeBulkUint16(uniqueEndLensPooled, uniqueEndLens)
+				uniqueEndLensPooled = nil
+			}
+		}()
 		if totalUniqueCap > 0 {
 			if err = admitNativeInsertArray(totalUniqueCap, 2*uint64(unsafe.Sizeof(uint16(0))), admitTemp); err != nil {
 				return nil, err
 			}
-			uniquePrefixLens = make([]uint16, 0, totalUniqueCap)
-			uniqueEndLens = make([]uint16, 0, totalUniqueCap)
+			uniquePrefixLens, uniquePrefixLensPooled = getNativeBulkUint16(totalUniqueCap)
+			uniqueEndLens, uniqueEndLensPooled = getNativeBulkUint16(totalUniqueCap)
 			for _, run := range direct.secondaryRootPlans {
 				rt := runtimes[run.runtimeIdx]
 				if !rt.def.unique || len(run.entries) == 0 {
@@ -1154,6 +1457,14 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 					depCount:   len(run.entries),
 					entries:    run.entries,
 				})
+			}
+			if uniquePrefixLensPooled != nil {
+				putNativeBulkUint16(uniquePrefixLensPooled, uniquePrefixLens)
+				uniquePrefixLensPooled = nil
+			}
+			if uniqueEndLensPooled != nil {
+				putNativeBulkUint16(uniqueEndLensPooled, uniqueEndLens)
+				uniqueEndLensPooled = nil
 			}
 			uniquePrefixLens = nil
 			uniqueEndLens = nil
@@ -1307,13 +1618,22 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		}
 	}
 
-	// Release dead temporary scratch (items, order, changed, docs, parser
-	// scratch, encoder arena) before returning so concurrent bulk preimages
-	// retain only live admitted bytes while waiting on coord.nativeBulkInsertMu.
+	// Release dead temporary scratch (items, order, changed, parser scratch,
+	// encoder arena) before returning so concurrent bulk preimages retain only
+	// live admitted bytes while waiting on coord.nativeBulkInsertMu.
+	// Note: docs may still be read by the async WAL goroutine until joinAsyncWAL
+	// completes, so docs is cleared and returned to its pool strictly in the
+	// deferred async-WAL join cleanup.
+	if itemsPooled != nil {
+		putNativeBulkItems(itemsPooled, items)
+		itemsPooled = nil
+	}
+	if orderPooled != nil {
+		putNativeBulkOrder(orderPooled, order)
+		orderPooled = nil
+	}
 	items = nil
 	order = nil
-	changed = nil
-	docs = nil
 	if tempCharge > 0 && tempCharge <= p.charge {
 		nextCharge := p.charge - tempCharge
 		if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
@@ -1334,7 +1654,11 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 					admitErr = p.admit(extraCharge)
 				}
 				if admitErr == nil {
-					prebuiltPrimary = memtable.BuildCOWPrebuiltBulk(primary, payloadCharge)
+					if ownedValues && isBSON {
+						prebuiltPrimary = memtable.BuildCOWPrebuiltBulkOwnedValues(primary, payloadCharge, ownedBackingBytes)
+					} else {
+						prebuiltPrimary = memtable.BuildCOWPrebuiltBulk(primary, payloadCharge)
+					}
 				}
 			}
 		}
@@ -1455,6 +1779,8 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 	p.additional = additional
 	p.effects = effects
 	p.prebuiltEffects = prebuiltEffects
+	p.hasCapacityBarrier = hasBarrier
+	p.hasCapacityBarrierKnown = true
 	p.dependencies = dependencies[:len(dependencies):len(dependencies)]
 	p.payload = payload
 	p.payloadCRC = payloadCRC
@@ -1644,6 +1970,8 @@ func (t *NativeJSONTxn) attachNativeBulkInsertPreimage(pre *nativeBulkInsertPrei
 	g.docCountDelta = int64(len(pre.primary))
 	g.effects = pre.effects
 	g.prebuiltEffects = pre.prebuiltEffects
+	g.hasCapacityBarrier = pre.hasCapacityBarrier
+	g.hasCapacityBarrierKnown = pre.hasCapacityBarrierKnown
 	if err := t.appendNativeMember(g, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, pre.payload); err != nil {
 		return true, err
 	}

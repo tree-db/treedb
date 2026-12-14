@@ -11,10 +11,10 @@ import (
 	"treedb.dev/internal/commandwalapply"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
+	"treedb.dev/internal/valuelog"
 )
 
 // NativeJSONTxn uses the existing conditional transaction's single opening cut.
@@ -28,40 +28,42 @@ type nativeTypedUpdateImage struct {
 }
 
 type nativeJSONTxnBinding struct {
-	name               string
-	incarnation        uint64
-	probe              NativeJSONRead
-	plan               *nativeJSONLogicalInsert
-	typed              *nativeTypedDelta
-	typedUpdateImages  map[string]nativeTypedUpdateImage
-	projection         *trustedFloat32Projection
-	effects            []txnhistory.Effect
-	prebuiltEffects    *txnhistory.PrebuiltEffects
-	rows               nativeJSONRows
-	stageCharge        uint64
-	validation         indexEncodeArena
-	retainedScalar     indexEncodeArena
-	validationLease    *memtable.COWExternalLease
-	validationCharge   uint64
-	resolvedFinal      nativeJSONResolvedFinalRows
-	templates          templateV1Resolver
-	templateRecords    []templateV1Record
-	templateLearned    []templateV1LearnedTemplate
-	allowSourceImport  bool
-	allowStored        bool
-	learnTemplates     bool
-	primaryOnlyBSONSet bool
-	trustedBSON        bool
-	docCountDelta      int64
-	docCountInvalidate bool
-	singlePlan         nativeJSONLogicalInsert
-	singleMutation     [1]memtable.COWMutation
-	singleEffect       [1]txnhistory.Effect
-	inlineValStates    [4][][]byte
-	inlineValRefs      [4][]byte
-	inlineScalarBuf    [64]byte
-	inlineScalarStates [4][][]byte
-	inlineScalarRefs   [4][]byte
+	name                    string
+	incarnation             uint64
+	probe                   NativeJSONRead
+	plan                    *nativeJSONLogicalInsert
+	typed                   *nativeTypedDelta
+	typedUpdateImages       map[string]nativeTypedUpdateImage
+	projection              *trustedFloat32Projection
+	effects                 []txnhistory.Effect
+	prebuiltEffects         *txnhistory.PrebuiltEffects
+	hasCapacityBarrier      bool
+	hasCapacityBarrierKnown bool
+	rows                    nativeJSONRows
+	stageCharge             uint64
+	validation              indexEncodeArena
+	retainedScalar          indexEncodeArena
+	validationLease         *memtable.COWExternalLease
+	validationCharge        uint64
+	resolvedFinal           nativeJSONResolvedFinalRows
+	templates               templateV1Resolver
+	templateRecords         []templateV1Record
+	templateLearned         []templateV1LearnedTemplate
+	allowSourceImport       bool
+	allowStored             bool
+	learnTemplates          bool
+	primaryOnlyBSONSet      bool
+	trustedBSON             bool
+	docCountDelta           int64
+	docCountInvalidate      bool
+	singlePlan              nativeJSONLogicalInsert
+	singleMutation          [1]memtable.COWMutation
+	singleEffect            [1]txnhistory.Effect
+	inlineValStates         [4][][]byte
+	inlineValRefs           [4][]byte
+	inlineScalarBuf         [64]byte
+	inlineScalarStates      [4][][]byte
+	inlineScalarRefs        [4][]byte
 }
 type NativeJSONTxn struct {
 	mu                       sync.Mutex
@@ -884,11 +886,32 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	}(plan)
 	afterCommit := t.beforeDurableWait
 	t.beforeDurableWait = nil
+	if afterCommit != nil {
+		defer func() {
+			if afterCommit != nil {
+				fn := afterCommit
+				afterCommit = nil
+				fn()
+			}
+		}()
+	}
 	var beforeDurableWait func()
-	if afterCommit != nil && t.db != nil && t.db.NativeCommandWALGroupCommitActive() {
-		beforeDurableWait = func() {
-			t.releaseStageBuffersBeforeDurableWait()
-			afterCommit()
+	if afterCommit != nil {
+		if t.db != nil && t.db.NativeCommandWALGroupCommitActive() {
+			beforeDurableWait = func() {
+				t.releaseStageBuffersBeforeDurableWait()
+				if fn := afterCommit; fn != nil {
+					afterCommit = nil
+					fn()
+				}
+			}
+		} else {
+			beforeDurableWait = func() {
+				if fn := afterCommit; fn != nil {
+					afterCommit = nil
+					fn()
+				}
+			}
 		}
 	}
 	var prebuiltEffects *txnhistory.PrebuiltEffects
@@ -897,12 +920,21 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	}
 	var validateWriteEffects func(uint64, *txnhistory.History) (bool, error)
 	// PrebuiltEffects is only constructed off-lock when !hasCapacityBarrierEffects(effects);
-	// skip the O(N*indexes) linear scan inside coord.nativeBulkInsertMu.
-	if prebuiltEffects == nil && hasCapacityBarrierEffects(effects) {
-		if err := admit(2 * uint64(unsafe.Sizeof(uintptr(0)))); err != nil {
-			return err
+	// skip the O(N*indexes) linear scan inside coord.nativeBulkInsertMu when
+	// prepareNativeBulkInsertPreimageOwned already computed hasCapacityBarrier off-lock.
+	if prebuiltEffects == nil {
+		var hasBarrier bool
+		if t.count == 1 && !t.rawStaged && len(t.bindings) == 1 && t.bindings[0].hasCapacityBarrierKnown && len(effects) == len(t.bindings[0].effects) {
+			hasBarrier = t.bindings[0].hasCapacityBarrier
+		} else {
+			hasBarrier = hasCapacityBarrierEffects(effects)
 		}
-		validateWriteEffects = t.validatePreCollapsedWriteEffects
+		if hasBarrier {
+			if err := admit(2 * uint64(unsafe.Sizeof(uintptr(0)))); err != nil {
+				return err
+			}
+			validateWriteEffects = t.validatePreCollapsedWriteEffects
+		}
 	}
 	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, PrebuiltEffects: prebuiltEffects, Dependencies: t.dependencies, ValidateWriteEffects: validateWriteEffects, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: beforeDurableWait}
 	native := &t.preparedPub
@@ -1022,7 +1054,9 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		}
 	}
 	if afterCommit != nil {
-		afterCommit()
+		fn := afterCommit
+		afterCommit = nil
+		fn()
 	}
 	if journal != nil && journal.requested {
 		journal.completion = result.Journal

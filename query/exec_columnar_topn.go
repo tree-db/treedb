@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"treedb.dev/collections"
@@ -273,6 +274,56 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 		len(phase1Cols), len(phase2Cols), topKCap,
 	))
 	return true
+}
+
+func isColumnarIntZoneOrderField(meta collections.CollectionMeta, projectedFields, columnarFields []string, slot int) bool {
+	if slot < 0 || slot >= len(columnarFields) {
+		return false
+	}
+	layout, err := collections.ResolveTypedStorageLayout(meta)
+	if err != nil || !layout.Enabled {
+		return false
+	}
+	var fieldPath string
+	if slot < len(projectedFields) {
+		fieldPath = projectedFields[slot]
+	}
+	colName := columnarFields[slot]
+	for _, f := range layout.Fields {
+		key := f.Path
+		if key == "" {
+			key = f.Name
+		}
+		if (fieldPath != "" && key == fieldPath) || f.Name == colName {
+			return collections.ColumnarZoneOrderSupportsField(f)
+		}
+	}
+	return false
+}
+
+func isColumnarStringField(meta collections.CollectionMeta, projectedFields, columnarFields []string, slot int) bool {
+	if slot < 0 || slot >= len(columnarFields) {
+		return false
+	}
+	layout, err := collections.ResolveTypedStorageLayout(meta)
+	if err != nil || !layout.Enabled {
+		return false
+	}
+	var fieldPath string
+	if slot < len(projectedFields) {
+		fieldPath = projectedFields[slot]
+	}
+	colName := columnarFields[slot]
+	for _, f := range layout.Fields {
+		key := f.Path
+		if key == "" {
+			key = f.Name
+		}
+		if (fieldPath != "" && key == fieldPath) || f.Name == colName {
+			return f.ValueType == collections.ColumnStoreValueString
+		}
+	}
+	return false
 }
 
 func isInfallibleTopNExpr(e *CompiledExpr) bool {
@@ -963,4 +1014,910 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	}
 	recordColumnarScanStats(stats, scanStats)
 	return rows, nil
+}
+
+type dictStringTopKEntry struct {
+	val   string
+	count int64
+	bytes int64
+}
+
+// dictStringTopKHeap maintains a bounded weighted max-heap (worst-first in sort
+// order) covering at least limit rows with exact multiplicity.
+type dictStringTopKHeap struct {
+	limit      int64
+	desc       bool
+	totalCount int64
+	entries    []dictStringTopKEntry
+}
+
+func (h *dictStringTopKHeap) worseThan(a, b string) bool {
+	if h.desc {
+		return a < b
+	}
+	return a > b
+}
+
+func dictStringBytesRejectedByCutoff(cand []byte, cutoff string, cutoffFirst byte, cutoffHasFirst bool, desc bool) bool {
+	if !desc {
+		// ASC: keep smallest; reject cand >= cutoff.
+		if !cutoffHasFirst {
+			return true
+		}
+		if len(cand) == 0 {
+			return false
+		}
+		if cand[0] > cutoffFirst {
+			return true
+		}
+		if cand[0] < cutoffFirst {
+			return false
+		}
+		return string(cand) >= cutoff
+	}
+	// DESC: keep largest; reject cand <= cutoff.
+	if len(cand) == 0 {
+		return true
+	}
+	if !cutoffHasFirst {
+		return false
+	}
+	if cand[0] < cutoffFirst {
+		return true
+	}
+	if cand[0] > cutoffFirst {
+		return false
+	}
+	return string(cand) <= cutoff
+}
+
+func (h *dictStringTopKHeap) canRejectBytes(cand []byte) bool {
+	if h.totalCount < h.limit || len(h.entries) == 0 {
+		return false
+	}
+	worst := h.entries[0].val
+	var first byte
+	hasFirst := len(worst) > 0
+	if hasFirst {
+		first = worst[0]
+	}
+	return dictStringBytesRejectedByCutoff(cand, worst, first, hasFirst, h.desc)
+}
+
+func (h *dictStringTopKHeap) canRejectString(cand string) bool {
+	if h.totalCount < h.limit || len(h.entries) == 0 {
+		return false
+	}
+	worst := h.entries[0].val
+	if h.desc {
+		return cand <= worst
+	}
+	return cand >= worst
+}
+
+func (h *dictStringTopKHeap) push(
+	val string,
+	count int64,
+	maxMem int64,
+	totalMem *atomic.Int64,
+	peakMem *atomic.Int64,
+) (tightened bool, worst string, err error) {
+	if h.limit <= 0 || count <= 0 {
+		return false, "", nil
+	}
+	if count > h.limit {
+		count = h.limit
+	}
+	if h.canRejectString(val) {
+		return false, "", nil
+	}
+	entryBytes := int64(len(val)) + 48
+	if totalMem != nil {
+		cur := totalMem.Add(entryBytes)
+		if maxMem > 0 && cur > maxMem {
+			// Check whether immediate eviction of worst entries keeps totalMem within maxMem.
+			evictBytes := int64(0)
+			if len(h.entries) > 0 && h.totalCount+count-h.entries[0].count >= h.limit {
+				evictBytes = h.entries[0].bytes
+			}
+			if cur-evictBytes > maxMem {
+				totalMem.Add(-entryBytes)
+				return false, "", ErrMemoryLimitExceeded
+			}
+		}
+		if peakMem != nil {
+			globalIntDistinctRecordPeak(peakMem, cur)
+		}
+	}
+	prevFull := h.totalCount >= h.limit && len(h.entries) > 0
+	var prevWorst string
+	if prevFull {
+		prevWorst = h.entries[0].val
+	}
+	h.entries = append(h.entries, dictStringTopKEntry{val: val, count: count, bytes: entryBytes})
+	h.totalCount += count
+	h.siftUp(len(h.entries) - 1)
+	for len(h.entries) > 0 && h.totalCount-h.entries[0].count >= h.limit {
+		evicted := h.popRoot()
+		h.totalCount -= evicted.count
+		if totalMem != nil && evicted.bytes > 0 {
+			totalMem.Add(-evicted.bytes)
+		}
+	}
+	if h.totalCount >= h.limit && len(h.entries) > 0 {
+		curWorst := h.entries[0].val
+		if !prevFull || curWorst != prevWorst {
+			return true, curWorst, nil
+		}
+	}
+	return false, "", nil
+}
+
+func (h *dictStringTopKHeap) popRoot() dictStringTopKEntry {
+	root := h.entries[0]
+	last := len(h.entries) - 1
+	h.entries[0] = h.entries[last]
+	h.entries[last] = dictStringTopKEntry{}
+	h.entries = h.entries[:last]
+	if len(h.entries) > 0 {
+		h.siftDown(0)
+	}
+	return root
+}
+
+func (h *dictStringTopKHeap) siftUp(idx int) {
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		if !h.worseThan(h.entries[idx].val, h.entries[parent].val) {
+			break
+		}
+		h.entries[parent], h.entries[idx] = h.entries[idx], h.entries[parent]
+		idx = parent
+	}
+}
+
+func (h *dictStringTopKHeap) siftDown(idx int) {
+	n := len(h.entries)
+	for {
+		left := 2*idx + 1
+		if left >= n {
+			break
+		}
+		worst := left
+		right := left + 1
+		if right < n && h.worseThan(h.entries[right].val, h.entries[left].val) {
+			worst = right
+		}
+		if !h.worseThan(h.entries[worst].val, h.entries[idx].val) {
+			break
+		}
+		h.entries[idx], h.entries[worst] = h.entries[worst], h.entries[idx]
+		idx = worst
+	}
+}
+
+type dictStringBoundVal struct {
+	s        string
+	first    byte
+	hasFirst bool
+}
+
+type dictStringSharedBound struct {
+	desc bool
+	mu   sync.Mutex
+	cur  atomic.Pointer[dictStringBoundVal]
+}
+
+func (b *dictStringSharedBound) update(s string) {
+	if cur := b.cur.Load(); cur != nil {
+		if (b.desc && s <= cur.s) || (!b.desc && s >= cur.s) {
+			return
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cur := b.cur.Load(); cur != nil {
+		if (b.desc && s <= cur.s) || (!b.desc && s >= cur.s) {
+			return
+		}
+	}
+	v := &dictStringBoundVal{s: s, hasFirst: len(s) > 0}
+	if v.hasFirst {
+		v.first = s[0]
+	}
+	b.cur.Store(v)
+}
+
+func (b *dictStringSharedBound) rejectsBytes(cand []byte) bool {
+	cur := b.cur.Load()
+	if cur == nil {
+		return false
+	}
+	return dictStringBytesRejectedByCutoff(cand, cur.s, cur.first, cur.hasFirst, b.desc)
+}
+
+func exprContainsVolatileFunc(e *CompiledExpr) bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == ExprFunc && e.fn == fnGenRandomUUID {
+		return true
+	}
+	if exprContainsVolatileFunc(e.left) || exprContainsVolatileFunc(e.right) || exprContainsVolatileFunc(e.child) {
+		return true
+	}
+	for _, a := range e.args {
+		if exprContainsVolatileFunc(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// tryExecColumnarDictStringTopK executes single-string-column
+// `ORDER BY str_col [ASC|DESC] [NULLS FIRST|LAST] LIMIT K [OFFSET M]` directly
+// over per-part dictionaries: evaluates any single-column filter once per
+// dictionary entry, counts active row multiplicity per dictionary code (zero
+// string copies in the row loop, and skips row code scans entirely on parts
+// where no dictionary entry beats the shared Top-K cutoff), and emits the exact
+// Top-K rows preserving multiplicity, OFFSET, NULLS FIRST/LAST, and Visible.
+func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
+	ctx context.Context,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	stats *ExecutionStats,
+) ([]Row, bool, error) {
+	if cp.hasGroupBy || cp.plan.Distinct || cp.havingExpr != nil || len(cp.preProject) > 0 {
+		return nil, false, nil
+	}
+	if len(cp.columnarFields) != 1 || len(cp.orderBy) != 1 {
+		return nil, false, nil
+	}
+	if directFieldSlot(cp.orderBy[0].expr) != 0 {
+		return nil, false, nil
+	}
+	if cp.plan.Limit <= 0 || cp.plan.Offset < 0 {
+		return nil, false, nil
+	}
+	off64 := int64(cp.plan.Offset)
+	lim64 := int64(cp.plan.Limit)
+	if lim64 > math.MaxInt64-off64 || off64+lim64 > 100000 {
+		return nil, false, nil
+	}
+	if !cp.opts.OmitRowID {
+		return nil, false, nil
+	}
+	if exprContainsVolatileFunc(cp.filterExpr) {
+		return nil, false, nil
+	}
+	if !isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, 0) {
+		return nil, false, nil
+	}
+
+	if workers < 1 {
+		workers = 1
+	}
+	topKCap := off64 + lim64
+	desc := cp.orderBy[0].desc
+	nullsLast := cp.orderBy[0].nullsLast
+	infallibleFilter := isInfallibleTopNExpr(cp.filterExpr)
+	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	var zonePreds []collections.ColumnZonePredicate
+	if infallibleFilter {
+		zonePreds = cp.extractColumnarZonePredicates()
+	}
+
+	// Pre-evaluate NULL / Missing filter match once when the filter is infallible.
+	emptyMeta := RowMeta{}
+	nullPassesFilter := true
+	missingPassesFilter := true
+	if cp.filterExpr != nil && infallibleFilter {
+		probeScratch := AcquireExecutorScratch(maxMem)
+		probeScratch.EnsureTuple(1)
+		probeScratch.Tuple[0] = NullValue()
+		if ok, fErr := cp.filterExpr.EvalBool(probeScratch.Tuple[:1], emptyMeta, &probeScratch.RowArena, cp.opts.NullSemantics); fErr != nil {
+			probeScratch.Release()
+			infallibleFilter = false
+		} else {
+			nullPassesFilter = ok
+			probeScratch.RowArena.Reset()
+			probeScratch.Tuple[0] = MissingValue()
+			if ok2, fErr2 := cp.filterExpr.EvalBool(probeScratch.Tuple[:1], emptyMeta, &probeScratch.RowArena, cp.opts.NullSemantics); fErr2 != nil {
+				probeScratch.Release()
+				infallibleFilter = false
+			} else {
+				missingPassesFilter = ok2
+				probeScratch.Release()
+			}
+		}
+	}
+
+	var (
+		scanCount      atomic.Int64
+		totalMem       atomic.Int64
+		peakMem        atomic.Int64
+		totalNulls     atomic.Int64
+		totalMissings  atomic.Int64
+		fallbackNeeded atomic.Bool
+		fatalErr       atomic.Pointer[error]
+		sharedBound    = dictStringSharedBound{desc: desc}
+		workerHeaps    = make([]*dictStringTopKHeap, workers)
+		workerCounts   = make([][]uint32, workers)
+		workerCountMem = make([]int64, workers)
+		workerLUT      = make([][]uint8, workers)
+		workerCands    = make([][]int64, workers)
+		workerScrat    = make([]*ExecutorScratch, workers)
+	)
+	defer func() {
+		for i, s := range workerScrat {
+			if s != nil {
+				s.Release()
+				workerScrat[i] = nil
+			}
+		}
+		for i := range workerCountMem {
+			if workerCountMem[i] > 0 {
+				totalMem.Add(-workerCountMem[i])
+				workerCountMem[i] = 0
+			}
+		}
+	}()
+
+	recordFatal := func(e error) error {
+		if e != nil {
+			fatalErr.CompareAndSwap(nil, &e)
+		}
+		return e
+	}
+
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+		Workers:                       workers,
+		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
+		IncludeDocIDs:                 false,
+		ZonePredicates:                zonePreds,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
+	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if fallbackNeeded.Load() {
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		if err := ctx.Err(); err != nil {
+			return recordFatal(err)
+		}
+		if workerID < 0 || workerID >= workers {
+			fallbackNeeded.Store(true)
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		if len(batch.Columns) != 1 || !isDictStringColumn(&batch.Columns[0], batch.Rows) {
+			fallbackNeeded.Store(true)
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+
+		vis := batch.Visible
+		visCount := int64(batch.Rows)
+		if vis != nil {
+			visCount = 0
+			for _, v := range vis {
+				if v {
+					visCount++
+				}
+			}
+		}
+		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+			return recordFatal(ErrScanLimitExceeded)
+		}
+		if batch.Rows == 0 {
+			return nil
+		}
+
+		col := &batch.Columns[0]
+		dictLen := dictColumnLen(col)
+		valid := col.Valid
+		missing := col.Missing
+
+		localHeap := workerHeaps[workerID]
+		if localHeap == nil {
+			localHeap = &dictStringTopKHeap{limit: topKCap, desc: desc}
+			workerHeaps[workerID] = localHeap
+		}
+		getScratch := func() *ExecutorScratch {
+			sc := workerScrat[workerID]
+			if sc == nil {
+				sc = AcquireExecutorScratch(maxMem)
+				sc.EnsureTuple(1)
+				workerScrat[workerID] = sc
+			}
+			return sc
+		}
+
+		// Build dictionary-level LUT for fast filters (LIKE / <> / = / IN / multi-LIKE).
+		var lut []uint8
+		usedFastLUT := false
+		if hasFastFilter && validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
+			luts, _, impossible := buildAllDictPredLUTs(batch, fastFilter, &workerLUT[workerID])
+			if impossible {
+				// validateDictFilterBatch guarantees NullSemanticsSQL when nullable,
+				// so NULL/Missing rows cannot match fastFilter either.
+				return nil
+			}
+			lut = luts[0]
+			for i := 1; i < len(luts); i++ {
+				li := luts[i]
+				if li == nil {
+					continue
+				}
+				for c := range lut {
+					lut[c] &= li[c]
+				}
+			}
+			usedFastLUT = true
+		}
+
+		// Bound-guided fast path: once sharedBound is active and filter is
+		// infallible, scan ONLY the dictionary entries to find the tiny set of
+		// codes that can beat the shared Top-K cutoff. Parts with 0 candidate
+		// codes skip scanning col.DictCodes (O(rows)) completely!
+		if infallibleFilter && sharedBound.cur.Load() != nil {
+			cands := workerCands[workerID][:0]
+			start, end, step := 0, dictLen, 1
+			if desc {
+				start, end, step = dictLen-1, -1, -1
+			}
+			for code := start; code != end; code += step {
+				if lut != nil && lut[code] == 0 {
+					continue
+				}
+				b := dictColumnBytesAt(col, code)
+				if sharedBound.rejectsBytes(b) || localHeap.canRejectBytes(b) {
+					continue
+				}
+				if !usedFastLUT && cp.filterExpr != nil {
+					sc := getScratch()
+					sc.Tuple[0] = StringBytesValue(b)
+					ok, fErr := cp.filterExpr.EvalBool(sc.Tuple[:1], emptyMeta, &sc.RowArena, cp.opts.NullSemantics)
+					sc.RowArena.Reset()
+					if fErr != nil {
+						return recordFatal(fErr)
+					}
+					if !ok {
+						continue
+					}
+				}
+				cands = append(cands, int64(code))
+			}
+			workerCands[workerID] = cands
+			if len(cands) == 0 {
+				if !nullsLast && (nullPassesFilter || missingPassesFilter) && (valid != nil || missing != nil) {
+					var bNulls, bMissings int64
+					for r := 0; r < batch.Rows; r++ {
+						if vis != nil && !vis[r] {
+							continue
+						}
+						if missing != nil && missing[r] {
+							bMissings++
+						} else if valid != nil && !valid[r] {
+							bNulls++
+						}
+					}
+					if bNulls > 0 && nullPassesFilter {
+						totalNulls.Add(bNulls)
+					}
+					if bMissings > 0 && missingPassesFilter {
+						totalMissings.Add(bMissings)
+					}
+				}
+				return nil
+			}
+
+			// Ultra-fast counting for 1..4 candidate codes without touching a dictLen counts slice.
+			if len(cands) <= 4 {
+				var smallCnt [4]int64
+				var bNulls, bMissings int64
+				codes := col.DictCodes
+				if vis == nil && valid == nil && missing == nil {
+					switch len(cands) {
+					case 1:
+						c0 := cands[0]
+						var n0 int64
+						for _, c := range codes {
+							if c == c0 {
+								n0++
+							}
+						}
+						smallCnt[0] = n0
+					case 2:
+						c0, c1 := cands[0], cands[1]
+						var n0, n1 int64
+						for _, c := range codes {
+							if c == c0 {
+								n0++
+							} else if c == c1 {
+								n1++
+							}
+						}
+						smallCnt[0], smallCnt[1] = n0, n1
+					case 3:
+						c0, c1, c2 := cands[0], cands[1], cands[2]
+						var n0, n1, n2 int64
+						for _, c := range codes {
+							if c == c0 {
+								n0++
+							} else if c == c1 {
+								n1++
+							} else if c == c2 {
+								n2++
+							}
+						}
+						smallCnt[0], smallCnt[1], smallCnt[2] = n0, n1, n2
+					default:
+						c0, c1, c2, c3 := cands[0], cands[1], cands[2], cands[3]
+						var n0, n1, n2, n3 int64
+						for _, c := range codes {
+							if c == c0 {
+								n0++
+							} else if c == c1 {
+								n1++
+							} else if c == c2 {
+								n2++
+							} else if c == c3 {
+								n3++
+							}
+						}
+						smallCnt[0], smallCnt[1], smallCnt[2], smallCnt[3] = n0, n1, n2, n3
+					}
+				} else {
+					trackNulls := !nullsLast && (nullPassesFilter || missingPassesFilter)
+					for r := 0; r < batch.Rows; r++ {
+						if vis != nil && !vis[r] {
+							continue
+						}
+						if missing != nil && missing[r] {
+							if trackNulls {
+								bMissings++
+							}
+							continue
+						}
+						if valid != nil && !valid[r] {
+							if trackNulls {
+								bNulls++
+							}
+							continue
+						}
+						c := codes[r]
+						for j, target := range cands {
+							if c == target {
+								smallCnt[j]++
+								break
+							}
+						}
+					}
+					if bNulls > 0 && nullPassesFilter {
+						totalNulls.Add(bNulls)
+					}
+					if bMissings > 0 && missingPassesFilter {
+						totalMissings.Add(bMissings)
+					}
+				}
+				for j, code := range cands {
+					if smallCnt[j] <= 0 {
+						continue
+					}
+					b := dictColumnBytesAt(col, int(code))
+					if sharedBound.rejectsBytes(b) || localHeap.canRejectBytes(b) {
+						continue
+					}
+					tightened, worst, pErr := localHeap.push(string(b), smallCnt[j], maxMem, &totalMem, &peakMem)
+					if pErr != nil {
+						return recordFatal(pErr)
+					}
+					if tightened {
+						sharedBound.update(worst)
+					}
+				}
+				return nil
+			}
+		}
+
+		// Full dictionary-code count pass (zero string decode/copy in row loop).
+		needCountBytes := int64(dictLen) * 4
+		if maxMem > 0 && needCountBytes > maxMem/2 {
+			fallbackNeeded.Store(true)
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		counts := workerCounts[workerID]
+		if cap(counts) < dictLen {
+			delta := needCountBytes - workerCountMem[workerID]
+			if !globalIntDistinctChargeMem(&totalMem, &peakMem, maxMem, delta) {
+				fallbackNeeded.Store(true)
+				return collections.ErrColumnQueryPlanUnsupported
+			}
+			counts = make([]uint32, dictLen)
+			workerCounts[workerID] = counts
+			workerCountMem[workerID] = needCountBytes
+		} else {
+			counts = counts[:dictLen]
+			clear(counts)
+		}
+
+		var batchNulls, batchMissings int64
+		codes := col.DictCodes
+		if vis == nil && valid == nil && missing == nil {
+			uDictLen := uint64(dictLen)
+			n := len(codes)
+			i := 0
+			for ; i+3 < n; i += 4 {
+				c0 := uint64(codes[i])
+				c1 := uint64(codes[i+1])
+				c2 := uint64(codes[i+2])
+				c3 := uint64(codes[i+3])
+				if c0 < uDictLen {
+					counts[c0]++
+				} else {
+					batchNulls++
+				}
+				if c1 < uDictLen {
+					counts[c1]++
+				} else {
+					batchNulls++
+				}
+				if c2 < uDictLen {
+					counts[c2]++
+				} else {
+					batchNulls++
+				}
+				if c3 < uDictLen {
+					counts[c3]++
+				} else {
+					batchNulls++
+				}
+			}
+			for ; i < n; i++ {
+				c := uint64(codes[i])
+				if c < uDictLen {
+					counts[c]++
+				} else {
+					batchNulls++
+				}
+			}
+		} else {
+			uDictLen := uint64(dictLen)
+			for r := 0; r < batch.Rows; r++ {
+				if vis != nil && !vis[r] {
+					continue
+				}
+				if missing != nil && missing[r] {
+					batchMissings++
+					continue
+				}
+				if valid != nil && !valid[r] {
+					batchNulls++
+					continue
+				}
+				c := uint64(codes[r])
+				if c < uDictLen {
+					counts[c]++
+				} else {
+					batchNulls++
+				}
+			}
+		}
+
+		// Account for NULL and Missing rows passing the filter.
+		if batchNulls > 0 {
+			if cp.filterExpr == nil {
+				totalNulls.Add(batchNulls)
+			} else if !usedFastLUT {
+				sc := getScratch()
+				sc.Tuple[0] = NullValue()
+				ok, fErr := cp.filterExpr.EvalBool(sc.Tuple[:1], emptyMeta, &sc.RowArena, cp.opts.NullSemantics)
+				sc.RowArena.Reset()
+				if fErr != nil {
+					return recordFatal(fErr)
+				}
+				if ok {
+					totalNulls.Add(batchNulls)
+				}
+			}
+		}
+		if batchMissings > 0 {
+			if cp.filterExpr == nil {
+				totalMissings.Add(batchMissings)
+			} else if !usedFastLUT {
+				sc := getScratch()
+				sc.Tuple[0] = MissingValue()
+				ok, fErr := cp.filterExpr.EvalBool(sc.Tuple[:1], emptyMeta, &sc.RowArena, cp.opts.NullSemantics)
+				sc.RowArena.Reset()
+				if fErr != nil {
+					return recordFatal(fErr)
+				}
+				if ok {
+					totalMissings.Add(batchMissings)
+				}
+			}
+		}
+
+		// Evaluate filter once per active dictionary entry and select Top-K.
+		// Traverse dictionary in reverse for DESC so sorted dictionaries fill
+		// the Top-K heap immediately instead of churning every ascending entry.
+		start, end, step := 0, dictLen, 1
+		if desc {
+			start, end, step = dictLen-1, -1, -1
+		}
+		for code := start; code != end; code += step {
+			cnt := int64(counts[code])
+			if cnt == 0 {
+				continue
+			}
+			if lut != nil && lut[code] == 0 {
+				continue
+			}
+			b := dictColumnBytesAt(col, code)
+			if infallibleFilter {
+				if sharedBound.rejectsBytes(b) || localHeap.canRejectBytes(b) {
+					continue
+				}
+			}
+			if !usedFastLUT && cp.filterExpr != nil {
+				sc := getScratch()
+				sc.Tuple[0] = StringBytesValue(b)
+				ok, fErr := cp.filterExpr.EvalBool(sc.Tuple[:1], emptyMeta, &sc.RowArena, cp.opts.NullSemantics)
+				sc.RowArena.Reset()
+				if fErr != nil {
+					return recordFatal(fErr)
+				}
+				if !ok {
+					continue
+				}
+			}
+			if !infallibleFilter && localHeap.canRejectBytes(b) {
+				continue
+			}
+			tightened, worst, pErr := localHeap.push(string(b), cnt, maxMem, &totalMem, &peakMem)
+			if pErr != nil {
+				return recordFatal(pErr)
+			}
+			if tightened && infallibleFilter {
+				sharedBound.update(worst)
+			}
+		}
+		return nil
+	})
+	if fe := fatalErr.Load(); fe != nil {
+		err = *fe
+	}
+	if err != nil {
+		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || fallbackNeeded.Load() {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+
+	// If both NULL and Missing rows matched and caller expects DocID tie-breaking
+	// between tied NULL/Missing values, fall back to execColumnarRows.
+	nullCnt := totalNulls.Load()
+	missingCnt := totalMissings.Load()
+	if nullCnt > 0 && missingCnt > 0 && !cp.opts.SkipOrderByDocIDTieBreak {
+		return nil, false, nil
+	}
+
+	// Merge per-worker weighted Top-K heaps into one global Top-(Offset+Limit) heap.
+	merged := &dictStringTopKHeap{limit: topKCap, desc: desc}
+	for _, lh := range workerHeaps {
+		if lh == nil {
+			continue
+		}
+		for _, e := range lh.entries {
+			if _, _, pErr := merged.push(e.val, e.count, 0, nil, nil); pErr != nil {
+				return nil, true, pErr
+			}
+		}
+	}
+	winners := merged.entries
+	sort.Slice(winners, func(i, j int) bool {
+		if desc {
+			return winners[i].val > winners[j].val
+		}
+		return winners[i].val < winners[j].val
+	})
+
+	type valueSeg struct {
+		val   Value
+		count int64
+	}
+	segs := make([]valueSeg, 0, len(winners)+2)
+	appendNullSegs := func() {
+		if nullCnt > 0 {
+			segs = append(segs, valueSeg{val: NullValue(), count: nullCnt})
+		}
+		if missingCnt > 0 {
+			segs = append(segs, valueSeg{val: MissingValue(), count: missingCnt})
+		}
+	}
+	if !nullsLast {
+		appendNullSegs()
+	}
+	for _, w := range winners {
+		segs = append(segs, valueSeg{val: StringValue(w.val), count: w.count})
+	}
+	if nullsLast {
+		appendNullSegs()
+	}
+
+	// Materialize final rows for [Offset, Offset+Limit) with exact multiplicity.
+	remOffset := off64
+	remLimit := lim64
+	var rows []Row
+	var outScratch *ExecutorScratch
+	if len(cp.postProject) > 0 {
+		outScratch = AcquireExecutorScratch(maxMem)
+		defer outScratch.Release()
+		outScratch.EnsureTuple(cp.totalRowSlots)
+	}
+	var outMem int64
+	for _, seg := range segs {
+		if remLimit <= 0 {
+			break
+		}
+		if remOffset >= seg.count {
+			remOffset -= seg.count
+			continue
+		}
+		avail := seg.count - remOffset
+		remOffset = 0
+		take := avail
+		if take > remLimit {
+			take = remLimit
+		}
+		remLimit -= take
+
+		if rows == nil {
+			rows = make([]Row, 0, min(lim64, topKCap))
+		}
+		for i := int64(0); i < take; i++ {
+			if err := ctx.Err(); err != nil {
+				return nil, true, err
+			}
+			var vals []Value
+			var rowBytes int64
+			if len(cp.postProject) > 0 {
+				clear(outScratch.Tuple[:cp.totalRowSlots])
+				outScratch.Tuple[0] = seg.val
+				vals = make([]Value, len(cp.postProject))
+				rowBytes = int64(len(vals)) * valueElemSize
+				for pi, pp := range cp.postProject {
+					v, pErr := pp.expr.Eval(outScratch.Tuple, emptyMeta, &outScratch.RowArena, cp.opts.NullSemantics)
+					if pErr != nil {
+						return nil, true, pErr
+					}
+					vals[pi] = CloneValueOwned(v)
+					rowBytes += ValueApproxBytes(vals[pi])
+				}
+				outScratch.RowArena.Reset()
+			} else {
+				vals = []Value{seg.val}
+				rowBytes = valueElemSize + ValueApproxBytes(seg.val)
+			}
+			outMem += rowBytes
+			if maxMem > 0 && outMem > maxMem {
+				return nil, true, ErrMemoryLimitExceeded
+			}
+			rows = append(rows, Row{
+				Columns: cp.outputCols,
+				Values:  vals,
+			})
+		}
+	}
+
+	stats.RowsExamined = scanCount.Load()
+	stats.PrimaryDocsRead = 0
+	stats.FullDocsMaterialized = 0
+	if pm := peakMem.Load(); pm > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = pm
+	}
+	if outMem > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = outMem
+	}
+	recordColumnarScanStats(stats, scanStats)
+	return rows, true, nil
 }

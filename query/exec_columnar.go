@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -561,6 +562,10 @@ func (cp *CompiledPlan) execColumnarRows(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, error) {
+	if rows, used, err := cp.tryExecColumnarDictStringTopK(ctx, workers, maxMem, maxScan, stats); err != nil || used {
+		return rows, err
+	}
+
 	canEarlyStop := !cp.plan.Distinct && len(cp.plan.OrderBy) == 0 && cp.plan.Limit > 0
 	var earlyStopTarget int64
 	if canEarlyStop {
@@ -592,7 +597,12 @@ func (cp *CompiledPlan) execColumnarRows(
 		return e
 	}
 	zonePreds := cp.extractColumnarZonePredicates()
-	var topKBound *collections.ColumnTopKBound
+	var (
+		topKBound            *collections.ColumnTopKBound
+		orderByZoneCol       string
+		orderByZoneDesc      bool
+		orderByZoneNullsLast bool
+	)
 	topKOrderSlot := -1
 	useBoundedTopK := !cp.plan.Distinct && len(cp.orderBy) > 0 && cp.plan.Limit > 0 && cp.havingExpr == nil
 	var topKCap int
@@ -603,12 +613,26 @@ func (cp *CompiledPlan) execColumnarRows(
 			useBoundedTopK = false
 		} else {
 			topKCap = int(off64 + lim64)
-			if len(cp.preProject) == 0 && len(cp.orderBy) == 1 {
-				if slot := directFieldSlot(cp.orderBy[0].expr); slot >= 0 && slot < len(cp.columnarFields) {
-					topKOrderSlot = slot
-					topKBound = &collections.ColumnTopKBound{
-						Column: cp.columnarFields[slot],
-						Desc:   cp.orderBy[0].desc,
+			if len(cp.preProject) == 0 && len(cp.orderBy) >= 1 && isInfallibleTopNExpr(cp.filterExpr) {
+				allInfallibleOrderBy := true
+				for _, ob := range cp.orderBy {
+					if !isInfallibleTopNExpr(ob.expr) {
+						allInfallibleOrderBy = false
+						break
+					}
+				}
+				if allInfallibleOrderBy {
+					if slot := directFieldSlot(cp.orderBy[0].expr); slot >= 0 && slot < len(cp.columnarFields) {
+						if isColumnarIntZoneOrderField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, slot) {
+							topKOrderSlot = slot
+							topKBound = &collections.ColumnTopKBound{
+								Column: cp.columnarFields[slot],
+								Desc:   cp.orderBy[0].desc,
+							}
+							orderByZoneCol = cp.columnarFields[slot]
+							orderByZoneDesc = cp.orderBy[0].desc
+							orderByZoneNullsLast = cp.orderBy[0].nullsLast
+						}
 					}
 				}
 			}
@@ -623,6 +647,9 @@ func (cp *CompiledPlan) execColumnarRows(
 		IncludeDocIDs:                 includeDocIDs,
 		ZonePredicates:                zonePreds,
 		TopKBound:                     topKBound,
+		OrderByZoneColumn:             orderByZoneCol,
+		OrderByZoneDesc:               orderByZoneDesc,
+		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -632,6 +659,7 @@ func (cp *CompiledPlan) execColumnarRows(
 
 		var local []stagedRow
 		var localHeap *columnarTopKHeap
+		var keyBuf []Value
 		if useBoundedTopK {
 			if workerID < 0 || workerID >= len(workerHeaps) {
 				return recordFatal(collections.ErrColumnQueryPlanUnsupported)
@@ -645,6 +673,7 @@ func (cp *CompiledPlan) execColumnarRows(
 				}
 				workerHeaps[workerID] = localHeap
 			}
+			keyBuf = make([]Value, len(cp.orderBy))
 		}
 		var localScanned int64
 		flushLocal := func() error {
@@ -674,10 +703,10 @@ func (cp *CompiledPlan) execColumnarRows(
 				scratch.Tuple[pp.slotIdx] = v
 			}
 			if localHeap != nil {
-				// Fast pre-check against shared/local numeric Top-K bound before cloning tuple.
-				if topKOrderSlot >= 0 && len(localHeap.entries) >= topKCap {
+				// Fast pre-check against shared/local numeric Top-K bound before evaluating secondary keys or cloning tuple.
+				if topKOrderSlot >= 0 && topKBound != nil {
 					cand := scratch.Tuple[topKOrderSlot]
-					if cand.Kind == KindInt64 && topKBound != nil {
+					if cand.Kind == KindInt64 {
 						if bVal, active := topKBound.Current(); active {
 							if (topKBound.Desc && cand.I64 < bVal) || (!topKBound.Desc && cand.I64 > bVal) {
 								scratch.RowArena.Reset()
@@ -686,33 +715,41 @@ func (cp *CompiledPlan) execColumnarRows(
 						}
 					}
 				}
-				keys := make([]Value, len(cp.orderBy))
-				entryBytes := int64(len(cp.orderBy)+cp.totalRowSlots) * valueElemSize
 				for oi, ob := range cp.orderBy {
 					kv, err := ob.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 					if err != nil {
 						return recordFatal(err)
 					}
-					keys[oi] = CloneValueOwned(kv)
+					keyBuf[oi] = kv
+				}
+				var idSlice []byte
+				if r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
+					idSlice = batch.DocIDs[r]
+				}
+				if len(localHeap.entries) >= localHeap.limit {
+					probe := columnarTopKEntry{id: idSlice, keys: keyBuf}
+					if localHeap.cmp(probe, localHeap.entries[0]) >= 0 {
+						scratch.RowArena.Reset()
+						return nil
+					}
+				}
+				keys := make([]Value, len(keyBuf))
+				entryBytes := int64(len(keyBuf)+cp.totalRowSlots) * valueElemSize
+				for oi := range keyBuf {
+					keys[oi] = CloneValueOwned(keyBuf[oi])
 					entryBytes += ValueApproxBytes(keys[oi])
 				}
 				var idCopy []byte
-				if r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
-					idCopy = append([]byte(nil), batch.DocIDs[r]...)
+				if len(idSlice) > 0 {
+					idCopy = append([]byte(nil), idSlice...)
 					entryBytes += int64(len(idCopy))
-				}
-				candEntry := columnarTopKEntry{id: idCopy, keys: keys, bytes: entryBytes}
-				if len(localHeap.entries) >= localHeap.limit && localHeap.cmp(candEntry, localHeap.entries[0]) >= 0 {
-					scratch.RowArena.Reset()
-					return nil
 				}
 				tup := make([]Value, cp.totalRowSlots)
 				for ti := range tup {
 					tup[ti] = CloneValueOwned(scratch.Tuple[ti])
 					entryBytes += ValueApproxBytes(tup[ti])
 				}
-				candEntry.tuple = tup
-				candEntry.bytes = entryBytes
+				candEntry := columnarTopKEntry{id: idCopy, keys: keys, tuple: tup, bytes: entryBytes}
 				deltaBytes := entryBytes
 				if len(localHeap.entries) >= localHeap.limit {
 					deltaBytes -= localHeap.entries[0].bytes
@@ -769,6 +806,10 @@ func (cp *CompiledPlan) execColumnarRows(
 				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
 					return recordFatal(ErrScanLimitExceeded)
 				}
+				var boundCol *collections.ProjectedColumnSlice
+				if topKBound != nil && topKOrderSlot >= 0 && topKOrderSlot < len(batch.Columns) && batch.Columns[topKOrderSlot].Kind == collections.ProjectedColumnInt64 {
+					boundCol = &batch.Columns[topKOrderSlot]
+				}
 				for i, r := range matched {
 					if i&1023 == 0 {
 						if err := ctx.Err(); err != nil {
@@ -780,6 +821,14 @@ func (cp *CompiledPlan) execColumnarRows(
 							return recordFatal(err)
 						}
 						return errUnnestEarlyStop
+					}
+					if boundCol != nil && (boundCol.Valid == nil || boundCol.Valid[r]) && (boundCol.Missing == nil || !boundCol.Missing[r]) {
+						if bVal, active := topKBound.Current(); active {
+							v := boundCol.Int64s[r]
+							if (topKBound.Desc && v < bVal) || (!topKBound.Desc && v > bVal) {
+								continue
+							}
+						}
 					}
 					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
 					if err := stageMatchedRow(r); err != nil {
@@ -1095,7 +1144,224 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 	return merged.sortedEntries(), true, nil
 }
 
-func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
+const (
+	globalIntDistinctParts          = 512
+	globalIntDistinctPartShift      = 55 // top 9 bits of fmix64 -> partition [0, 511]
+	globalIntDistinctDefaultStage   = 64 // 512 * 64 * 8B = 256 KiB per worker (64 4KiB pages -> L1 dTLB resident)
+	globalIntDistinctDefaultChunk   = 4096
+	globalIntDistinctMaxInitTable   = 65536 // 512 KiB L2-resident initial Phase-2 table per worker
+	globalIntDistinctMinPartitioned = 4 << 20
+)
+
+type globalIntDistinctChunk struct {
+	vals []int64
+	next *globalIntDistinctChunk
+}
+
+var (
+	globalIntDistinctStagePool = sync.Pool{
+		New: func() any {
+			s := make([]int64, globalIntDistinctParts*globalIntDistinctDefaultStage)
+			return &s
+		},
+	}
+	globalIntDistinctChunk4KPool = sync.Pool{
+		New: func() any {
+			return &globalIntDistinctChunk{
+				vals: make([]int64, 0, globalIntDistinctDefaultChunk),
+			}
+		},
+	}
+	globalIntDistinctTablePool = sync.Pool{}
+)
+
+func globalIntDistinctNextPow2(n int) int {
+	if n <= 16 {
+		return 16
+	}
+	return 1 << bits.Len(uint(n-1))
+}
+
+func globalIntDistinctRecordPeak(peak *atomic.Int64, cur int64) {
+	for {
+		prev := peak.Load()
+		if cur <= prev {
+			return
+		}
+		if peak.CompareAndSwap(prev, cur) {
+			return
+		}
+	}
+}
+
+func globalIntDistinctChargeMem(mem, peak *atomic.Int64, maxMem, delta int64) bool {
+	if delta <= 0 {
+		return true
+	}
+	cur := mem.Add(delta)
+	if maxMem > 0 && cur > maxMem {
+		mem.Add(-delta)
+		return false
+	}
+	globalIntDistinctRecordPeak(peak, cur)
+	return true
+}
+
+// globalInt64FlatSet is a flat, pointer-free open-addressed uint64 hash set using 0
+// as the empty sentinel plus a dedicated hasZero flag.
+type globalInt64FlatSet struct {
+	table   []uint64
+	mask    uint64
+	used    int
+	growAt  int
+	hasZero bool
+}
+
+func (s *globalInt64FlatSet) resetFor(initCap int, maxMem int64, mem, peak *atomic.Int64, heldBytes *int64) error {
+	size := globalIntDistinctNextPow2(initCap)
+	if cap(s.table) >= size {
+		s.table = s.table[:size]
+		clear(s.table)
+	} else {
+		newBytes := int64(size) * 8
+		delta := newBytes - *heldBytes
+		if !globalIntDistinctChargeMem(mem, peak, maxMem, delta) {
+			return ErrMemoryLimitExceeded
+		}
+		s.table = make([]uint64, size)
+		*heldBytes = newBytes
+	}
+	s.mask = uint64(size - 1)
+	s.used = 0
+	s.growAt = (size >> 1) + (size >> 3) // 62.5% load factor
+	s.hasZero = false
+	return nil
+}
+
+func (s *globalInt64FlatSet) grow(maxMem int64, mem, peak *atomic.Int64, heldBytes *int64) error {
+	oldTbl := s.table
+	newCap := len(oldTbl) * 2
+	if newCap < 16 {
+		newCap = 16
+	}
+	newBytes := int64(newCap) * 8
+	delta := newBytes - *heldBytes
+	if delta > 0 && !globalIntDistinctChargeMem(mem, peak, maxMem, delta) {
+		return ErrMemoryLimitExceeded
+	}
+	newTbl := make([]uint64, newCap)
+	newMask := uint64(newCap - 1)
+	for _, u := range oldTbl {
+		if u == 0 {
+			continue
+		}
+		idx := fmix64(u) & newMask
+		for newTbl[idx] != 0 {
+			idx = (idx + 1) & newMask
+		}
+		newTbl[idx] = u
+	}
+	s.table = newTbl
+	s.mask = newMask
+	s.growAt = (newCap >> 1) + (newCap >> 3)
+	*heldBytes = newBytes
+	if delta < 0 && mem != nil {
+		mem.Add(delta)
+	}
+	return nil
+}
+
+func (s *globalInt64FlatSet) insertSlice(vals []int64, maxMem int64, mem, peak *atomic.Int64, heldBytes *int64) error {
+	if len(s.table) == 0 {
+		if err := s.resetFor(16, maxMem, mem, peak, heldBytes); err != nil {
+			return err
+		}
+	}
+	tbl := s.table
+	mask := s.mask
+	used := s.used
+	growAt := s.growAt
+	hasZero := s.hasZero
+	for _, v := range vals {
+		u := uint64(v)
+		if u == 0 {
+			hasZero = true
+			continue
+		}
+		idx := fmix64(u) & mask
+		for {
+			cur := tbl[idx]
+			if cur == u {
+				break
+			}
+			if cur == 0 {
+				tbl[idx] = u
+				used++
+				if used >= growAt {
+					s.used = used
+					s.hasZero = hasZero
+					if err := s.grow(maxMem, mem, peak, heldBytes); err != nil {
+						return err
+					}
+					tbl = s.table
+					mask = s.mask
+					growAt = s.growAt
+				}
+				break
+			}
+			idx = (idx + 1) & mask
+		}
+	}
+	s.used = used
+	s.hasZero = hasZero
+	return nil
+}
+
+func (s *globalInt64FlatSet) count() int64 {
+	c := int64(s.used)
+	if s.hasZero {
+		c++
+	}
+	return c
+}
+
+type globalIntDistinctWorkerState struct {
+	stagePoolPtr     *[]int64
+	stage            []int64
+	stageLen         [globalIntDistinctParts]uint16
+	stageBytes       int64
+	heads            [globalIntDistinctParts]*globalIntDistinctChunk
+	cur              [globalIntDistinctParts]*globalIntDistinctChunk
+	partCounts       [globalIntDistinctParts]int
+	uncompactedBytes int64
+	compactor        globalInt64FlatSet
+	compactorMem     int64
+}
+
+func acquireGlobalIntDistinctChunk(chunkCap int) *globalIntDistinctChunk {
+	if chunkCap == globalIntDistinctDefaultChunk {
+		c := globalIntDistinctChunk4KPool.Get().(*globalIntDistinctChunk)
+		c.vals = c.vals[:0]
+		c.next = nil
+		return c
+	}
+	return &globalIntDistinctChunk{
+		vals: make([]int64, 0, chunkCap),
+	}
+}
+
+func releaseGlobalIntDistinctChunk(c *globalIntDistinctChunk) {
+	if c == nil {
+		return
+	}
+	c.next = nil
+	if cap(c.vals) == globalIntDistinctDefaultChunk {
+		c.vals = c.vals[:0]
+		globalIntDistinctChunk4KPool.Put(c)
+	}
+}
+
+func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinctTightMem(
 	ctx context.Context,
 	colSlot int,
 	workers int,
@@ -1103,65 +1369,25 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, error) {
-	const (
-		numShards          = 64
-		shardInitBytes     = 128
-		distinctEntryBytes = 24
-		maxShardFlushBatch = 256
-	)
-	chunkCap := maxShardFlushBatch
-	if maxMem > 0 {
-		// Keep worst-case retained staging buffers well within maxMem (at most 1/4 of budget).
-		perShardCap := (maxMem / 4) / (int64(max(workers, 1)) * int64(numShards) * 8)
-		if perShardCap < 0 {
-			perShardCap = 0
-		}
-		if perShardCap < int64(chunkCap) {
-			chunkCap = int(perShardCap)
-		}
+	numShards := 1
+	if maxMem >= 64<<10 {
+		numShards = 16
 	}
 	var (
 		scanCount   atomic.Int64
 		distinctMem atomic.Int64
+		peakMem     atomic.Int64
 		nonInt64    atomic.Bool
-		shardMu     [numShards]sync.Mutex
-		shards      [numShards]map[int64]struct{}
+		shardMu     = make([]sync.Mutex, numShards)
+		shards      = make([]globalInt64FlatSet, numShards)
+		shardHeld   = make([]int64, numShards)
 	)
-	workerBufs := make([][numShards][]int64, workers)
-	flushShard := func(s uint64, buf []int64) error {
-		if len(buf) == 0 {
-			return nil
-		}
-		shardMu[s].Lock()
-		m := shards[s]
-		var deltaBytes int64
-		if m == nil {
-			if distinctMem.Add(shardInitBytes) > maxMem && maxMem > 0 {
-				distinctMem.Add(-shardInitBytes)
-				shardMu[s].Unlock()
-				return ErrMemoryLimitExceeded
-			}
-			m = make(map[int64]struct{})
-			shards[s] = m
-		}
-		before := len(m)
-		for _, v := range buf {
-			m[v] = struct{}{}
-		}
-		deltaBytes = int64(len(m)-before) * distinctEntryBytes
-		shardMu[s].Unlock()
-		if deltaBytes > 0 {
-			if distinctMem.Add(deltaBytes) > maxMem && maxMem > 0 {
-				return ErrMemoryLimitExceeded
-			}
-		}
-		return nil
-	}
+	shardMask := uint64(numShards - 1)
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
-	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+	}, func(_ int, batch *collections.ProjectedColumnBatch) error {
 		if nonInt64.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
 		}
@@ -1190,24 +1416,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 		}
 		valid := col.Valid
 		missing := col.Missing
-		var localBufPtr *[numShards][]int64
-		var fallbackBuf [numShards][]int64
-		var fallbackAllocBytes int64
-		if chunkCap > 0 {
-			if workerID >= 0 && workerID < len(workerBufs) {
-				localBufPtr = &workerBufs[workerID]
-				for s := range localBufPtr {
-					localBufPtr[s] = localBufPtr[s][:0]
-				}
-			} else {
-				localBufPtr = &fallbackBuf
-				defer func() {
-					if fallbackAllocBytes > 0 {
-						distinctMem.Add(-fallbackAllocBytes)
-					}
-				}()
-			}
-		}
+		var single [1]int64
 		for r := 0; r < batch.Rows; r++ {
 			if vis != nil && !vis[r] {
 				continue
@@ -1216,41 +1425,13 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 				continue
 			}
 			v := vals[r]
-			h := uint64(v) * 0x9e3779b97f4a7c15
-			s := (h >> 58) & (numShards - 1)
-			if chunkCap == 0 {
-				var single [1]int64
-				single[0] = v
-				if err := flushShard(s, single[:]); err != nil {
-					return err
-				}
-				continue
-			}
-			if cap(localBufPtr[s]) == 0 {
-				bufBytes := int64(chunkCap) * 8
-				if distinctMem.Add(bufBytes) > maxMem && maxMem > 0 {
-					distinctMem.Add(-bufBytes)
-					return ErrMemoryLimitExceeded
-				}
-				if localBufPtr == &fallbackBuf {
-					fallbackAllocBytes += bufBytes
-				}
-				localBufPtr[s] = make([]int64, 0, chunkCap)
-			}
-			localBufPtr[s] = append(localBufPtr[s], v)
-			if len(localBufPtr[s]) >= chunkCap {
-				if err := flushShard(s, localBufPtr[s]); err != nil {
-					return err
-				}
-				localBufPtr[s] = localBufPtr[s][:0]
-			}
-		}
-		if chunkCap > 0 {
-			for s := uint64(0); s < numShards; s++ {
-				if err := flushShard(s, localBufPtr[s]); err != nil {
-					return err
-				}
-				localBufPtr[s] = localBufPtr[s][:0]
+			s := (fmix64(uint64(v)) >> 56) & shardMask
+			single[0] = v
+			shardMu[s].Lock()
+			err := shards[s].insertSlice(single[:], maxMem, &distinctMem, &peakMem, &shardHeld[s])
+			shardMu[s].Unlock()
+			if err != nil {
+				return err
 			}
 		}
 		return nil
@@ -1263,14 +1444,553 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 	}
 	var total int64
 	for i := range shards {
-		total += int64(len(shards[i]))
+		total += shards[i].count()
 	}
 	stats.RowsExamined = scanCount.Load()
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
 	stats.GroupsCreated = 1
-	stats.MemoryBytesUsed = distinctMem.Load()
+	stats.MemoryBytesUsed = peakMem.Load()
 	recordColumnarScanStats(stats, scanStats)
 	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)
+	return rows, true, err
+}
+
+func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
+	ctx context.Context,
+	colSlot int,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	stats *ExecutionStats,
+) ([]Row, bool, error) {
+	if workers < 1 {
+		workers = 1
+	}
+	minPartitionedMem := max(int64(globalIntDistinctMinPartitioned), int64(workers)*globalIntDistinctParts*8*8*4)
+	if maxMem > 0 && maxMem < minPartitionedMem {
+		return cp.execColumnarGlobalInt64CountDistinctTightMem(ctx, colSlot, workers, maxMem, maxScan, stats)
+	}
+
+	// Choose power-of-two L1 staging capacity and pooled chunk capacity so worst-case
+	// active staging stays bounded well within maxMem.
+	stageCap := globalIntDistinctDefaultStage
+	chunkCap := globalIntDistinctDefaultChunk
+	if maxMem > 0 {
+		stageBudget := maxMem / 4
+		for stageCap > 8 && int64(workers)*globalIntDistinctParts*int64(stageCap)*8 > stageBudget {
+			stageCap >>= 1
+		}
+		chunkBudget := maxMem / 2
+		for chunkCap > stageCap && int64(workers)*globalIntDistinctParts*int64(chunkCap)*8 > chunkBudget {
+			chunkCap >>= 1
+		}
+		if chunkCap < stageCap {
+			chunkCap = stageCap
+		}
+	}
+	stageShift := uint(bits.TrailingZeros(uint(stageCap)))
+
+	var (
+		scanCount    atomic.Int64
+		distinctMem  atomic.Int64
+		peakMem      atomic.Int64
+		nonInt64     atomic.Bool
+		workerStates = make([]globalIntDistinctWorkerState, workers)
+		overflowMu   sync.Mutex
+		overflowWS   globalIntDistinctWorkerState
+	)
+
+	// Always release all pooled staging buffers and int64 chunks on return (normal or error).
+	releaseWorkerStage := func(ws *globalIntDistinctWorkerState) {
+		if ws.stagePoolPtr != nil {
+			globalIntDistinctStagePool.Put(ws.stagePoolPtr)
+			ws.stagePoolPtr = nil
+		}
+		ws.stage = nil
+		if ws.stageBytes > 0 {
+			distinctMem.Add(-ws.stageBytes)
+			ws.stageBytes = 0
+		}
+	}
+	releaseWorkerAll := func(ws *globalIntDistinctWorkerState) {
+		releaseWorkerStage(ws)
+		if ws.compactorMem > 0 {
+			distinctMem.Add(-ws.compactorMem)
+			ws.compactorMem = 0
+			ws.compactor.table = nil
+		}
+		for p := 0; p < globalIntDistinctParts; p++ {
+			for ch := ws.heads[p]; ch != nil; {
+				next := ch.next
+				distinctMem.Add(-int64(cap(ch.vals)) * 8)
+				releaseGlobalIntDistinctChunk(ch)
+				ch = next
+			}
+			ws.heads[p] = nil
+			if ws.cur[p] != nil {
+				distinctMem.Add(-int64(cap(ws.cur[p].vals)) * 8)
+				releaseGlobalIntDistinctChunk(ws.cur[p])
+				ws.cur[p] = nil
+			}
+		}
+	}
+	defer func() {
+		for w := range workerStates {
+			releaseWorkerAll(&workerStates[w])
+		}
+		releaseWorkerAll(&overflowWS)
+	}()
+
+	ensureWorkerStage := func(ws *globalIntDistinctWorkerState) error {
+		if ws.stage != nil {
+			return nil
+		}
+		needBytes := int64(globalIntDistinctParts*stageCap) * 8
+		if !globalIntDistinctChargeMem(&distinctMem, &peakMem, maxMem, needBytes) {
+			return ErrMemoryLimitExceeded
+		}
+		if stageCap == globalIntDistinctDefaultStage {
+			ptr := globalIntDistinctStagePool.Get().(*[]int64)
+			ws.stagePoolPtr = ptr
+			ws.stage = *ptr
+		} else {
+			ws.stage = make([]int64, globalIntDistinctParts*stageCap)
+		}
+		ws.stageBytes = needBytes
+		return nil
+	}
+
+	// compactWorker deduplicates a worker's own buffered chunks per partition in
+	// place when raw buffered memory approaches maxMem (e.g., duplicate-heavy
+	// streams under tight budgets), keeping Phase 1 completely lock-free.
+	compactWorker := func(ws *globalIntDistinctWorkerState) error {
+		for p := 0; p < globalIntDistinctParts; p++ {
+			total := ws.partCounts[p]
+			if total <= 1 {
+				continue
+			}
+			initCap := globalIntDistinctNextPow2(min(total*2, globalIntDistinctMaxInitTable))
+			if maxMem > 0 {
+				avail := maxMem - distinctMem.Load()
+				if avail < 128 {
+					initCap = 16
+				} else if int64(initCap)*8 > avail/2 {
+					initCap = max(16, globalIntDistinctNextPow2(int(avail/16)))
+				}
+			}
+			if err := ws.compactor.resetFor(initCap, maxMem, &distinctMem, &peakMem, &ws.compactorMem); err != nil {
+				return err
+			}
+			for ch := ws.heads[p]; ch != nil; ch = ch.next {
+				if err := ws.compactor.insertSlice(ch.vals, maxMem, &distinctMem, &peakMem, &ws.compactorMem); err != nil {
+					return err
+				}
+			}
+			if ws.cur[p] != nil && len(ws.cur[p].vals) > 0 {
+				if err := ws.compactor.insertSlice(ws.cur[p].vals, maxMem, &distinctMem, &peakMem, &ws.compactorMem); err != nil {
+					return err
+				}
+			}
+			// Collect unique values back into the minimum number of existing chunks.
+			availList := ws.heads[p]
+			if ws.cur[p] != nil {
+				ws.cur[p].next = availList
+				availList = ws.cur[p]
+			}
+			ws.heads[p] = nil
+			ws.cur[p] = nil
+			uniqCount := int(ws.compactor.count())
+			ws.partCounts[p] = uniqCount
+
+			dst := availList
+			availList = dst.next
+			dst.next = nil
+			dst.vals = dst.vals[:0]
+			emit := func(v int64) {
+				if len(dst.vals) == cap(dst.vals) {
+					dst.next = ws.heads[p]
+					ws.heads[p] = dst
+					dst = availList
+					availList = dst.next
+					dst.next = nil
+					dst.vals = dst.vals[:0]
+				}
+				dst.vals = append(dst.vals, v)
+			}
+			if ws.compactor.hasZero {
+				emit(0)
+			}
+			for _, u := range ws.compactor.table {
+				if u != 0 {
+					emit(int64(u))
+				}
+			}
+			if len(dst.vals) < cap(dst.vals) {
+				ws.cur[p] = dst
+			} else {
+				dst.next = ws.heads[p]
+				ws.heads[p] = dst
+			}
+			for ch := availList; ch != nil; {
+				next := ch.next
+				distinctMem.Add(-int64(cap(ch.vals)) * 8)
+				releaseGlobalIntDistinctChunk(ch)
+				ch = next
+			}
+		}
+		if ws.compactorMem > 0 {
+			distinctMem.Add(-ws.compactorMem)
+			ws.compactorMem = 0
+			ws.compactor.table = nil
+		}
+		ws.uncompactedBytes = 0
+		return nil
+	}
+
+	compactTrigger := int64(0)
+	workerCompactThreshold := int64(0)
+	if maxMem > 0 {
+		compactTrigger = maxMem / 2
+		workerCompactThreshold = max(int64(chunkCap)*8*2, maxMem/(int64(workers)*4))
+	}
+
+	flushStageToChunk := func(ws *globalIntDistinctWorkerState, p uint64, src []int64) error {
+		if len(src) == 0 {
+			return nil
+		}
+		cur := ws.cur[p]
+		for len(src) > 0 {
+			if cur == nil {
+				needBytes := int64(chunkCap) * 8
+				if maxMem > 0 && ws.uncompactedBytes >= workerCompactThreshold && distinctMem.Load()+needBytes > compactTrigger {
+					if err := compactWorker(ws); err != nil {
+						return err
+					}
+					cur = ws.cur[p]
+					if cur != nil && len(cur.vals) < cap(cur.vals) {
+						continue
+					}
+				}
+				if !globalIntDistinctChargeMem(&distinctMem, &peakMem, maxMem, needBytes) {
+					if maxMem > 0 && ws.uncompactedBytes > 0 {
+						if err := compactWorker(ws); err != nil {
+							return err
+						}
+						cur = ws.cur[p]
+						if cur != nil && len(cur.vals) < cap(cur.vals) {
+							continue
+						}
+						if !globalIntDistinctChargeMem(&distinctMem, &peakMem, maxMem, needBytes) {
+							return ErrMemoryLimitExceeded
+						}
+					} else {
+						return ErrMemoryLimitExceeded
+					}
+				}
+				cur = acquireGlobalIntDistinctChunk(chunkCap)
+				ws.cur[p] = cur
+				ws.uncompactedBytes += needBytes
+			}
+			avail := cap(cur.vals) - len(cur.vals)
+			take := len(src)
+			if take > avail {
+				take = avail
+			}
+			cur.vals = append(cur.vals, src[:take]...)
+			ws.partCounts[p] += take
+			src = src[take:]
+			if len(cur.vals) == cap(cur.vals) {
+				cur.next = ws.heads[p]
+				ws.heads[p] = cur
+				ws.cur[p] = nil
+				cur = nil
+			}
+		}
+		return nil
+	}
+
+	// Phase 1: Parallel lock-free scan & radix scatter into 512 partitions via
+	// per-worker L1/TLB-resident staging buffers and pooled []int64 chunks.
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+		Workers:                       workers,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
+	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if nonInt64.Load() {
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if colSlot >= len(batch.Columns) || batch.Columns[colSlot].Kind != collections.ProjectedColumnInt64 {
+			nonInt64.Store(true)
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		col := batch.Columns[colSlot]
+		vals := col.Int64s
+		if len(vals) != batch.Rows {
+			nonInt64.Store(true)
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		vis := batch.Visible
+		visCount := int64(batch.Rows)
+		if vis != nil {
+			visCount = 0
+			for _, v := range vis {
+				if v {
+					visCount++
+				}
+			}
+		}
+		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+			return ErrScanLimitExceeded
+		}
+		if batch.Rows == 0 {
+			return nil
+		}
+
+		var ws *globalIntDistinctWorkerState
+		if workerID >= 0 && workerID < len(workerStates) {
+			ws = &workerStates[workerID]
+		} else {
+			overflowMu.Lock()
+			defer overflowMu.Unlock()
+			ws = &overflowWS
+		}
+		if err := ensureWorkerStage(ws); err != nil {
+			return err
+		}
+		stage := ws.stage
+		stageLen := &ws.stageLen
+		valid := col.Valid
+		missing := col.Missing
+
+		if vis == nil && valid == nil && missing == nil {
+			for _, v := range vals {
+				p := fmix64(uint64(v)) >> globalIntDistinctPartShift
+				n := stageLen[p]
+				base := int(p) << stageShift
+				stage[base+int(n)] = v
+				n++
+				if int(n) == stageCap {
+					if err := flushStageToChunk(ws, p, stage[base:base+stageCap]); err != nil {
+						return err
+					}
+					n = 0
+				}
+				stageLen[p] = n
+			}
+		} else {
+			for r := 0; r < batch.Rows; r++ {
+				if vis != nil && !vis[r] {
+					continue
+				}
+				if (valid != nil && !valid[r]) || (missing != nil && missing[r]) {
+					continue
+				}
+				v := vals[r]
+				p := fmix64(uint64(v)) >> globalIntDistinctPartShift
+				n := stageLen[p]
+				base := int(p) << stageShift
+				stage[base+int(n)] = v
+				n++
+				if int(n) == stageCap {
+					if err := flushStageToChunk(ws, p, stage[base:base+stageCap]); err != nil {
+						return err
+					}
+					n = 0
+				}
+				stageLen[p] = n
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || nonInt64.Load() {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+
+	// Flush remaining L1 staging buffers and release staging memory before Phase 2.
+	var partTotals [globalIntDistinctParts]int
+	var totalItems int64
+	flushRemaining := func(ws *globalIntDistinctWorkerState) error {
+		if ws.stage != nil {
+			for p := uint64(0); p < globalIntDistinctParts; p++ {
+				if n := int(ws.stageLen[p]); n > 0 {
+					base := int(p) << stageShift
+					if err := flushStageToChunk(ws, p, ws.stage[base:base+n]); err != nil {
+						return err
+					}
+					ws.stageLen[p] = 0
+				}
+			}
+			releaseWorkerStage(ws)
+		}
+		for p := 0; p < globalIntDistinctParts; p++ {
+			if ws.cur[p] != nil && len(ws.cur[p].vals) > 0 {
+				ws.cur[p].next = ws.heads[p]
+				ws.heads[p] = ws.cur[p]
+				ws.cur[p] = nil
+			} else if ws.cur[p] != nil {
+				distinctMem.Add(-int64(cap(ws.cur[p].vals)) * 8)
+				releaseGlobalIntDistinctChunk(ws.cur[p])
+				ws.cur[p] = nil
+			}
+			partTotals[p] += ws.partCounts[p]
+			totalItems += int64(ws.partCounts[p])
+		}
+		return nil
+	}
+	for w := range workerStates {
+		if err := flushRemaining(&workerStates[w]); err != nil {
+			return nil, true, err
+		}
+	}
+	if err := flushRemaining(&overflowWS); err != nil {
+		return nil, true, err
+	}
+
+	var totalDistinct atomic.Int64
+	if totalItems > 0 {
+		// Phase 2: Workers claim partitions via atomic.Int64 and deduplicate each
+		// partition independently in L2 cache with a reusable flat []uint64 table.
+		phase2Workers := workers
+		if phase2Workers > globalIntDistinctParts {
+			phase2Workers = globalIntDistinctParts
+		}
+		var (
+			nextPart  atomic.Int64
+			phase2Err atomic.Pointer[error]
+			wg        sync.WaitGroup
+		)
+		recordP2Err := func(e error) {
+			if e != nil {
+				phase2Err.CompareAndSwap(nil, &e)
+			}
+		}
+		releasePartChunks := func(p int) {
+			for w := range workerStates {
+				for workerStates[w].heads[p] != nil {
+					ch := workerStates[w].heads[p]
+					workerStates[w].heads[p] = ch.next
+					ch.next = nil
+					distinctMem.Add(-int64(cap(ch.vals)) * 8)
+					releaseGlobalIntDistinctChunk(ch)
+				}
+			}
+			for overflowWS.heads[p] != nil {
+				ch := overflowWS.heads[p]
+				overflowWS.heads[p] = ch.next
+				ch.next = nil
+				distinctMem.Add(-int64(cap(ch.vals)) * 8)
+				releaseGlobalIntDistinctChunk(ch)
+			}
+		}
+
+		for w := 0; w < phase2Workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var set globalInt64FlatSet
+				var heldBytes int64
+				if pooled := globalIntDistinctTablePool.Get(); pooled != nil {
+					tbl := *pooled.(*[]uint64)
+					tblBytes := int64(cap(tbl)) * 8
+					if globalIntDistinctChargeMem(&distinctMem, &peakMem, maxMem, tblBytes) {
+						set.table = tbl
+						heldBytes = tblBytes
+					} else {
+						globalIntDistinctTablePool.Put(pooled)
+					}
+				}
+				defer func() {
+					if heldBytes > 0 {
+						distinctMem.Add(-heldBytes)
+					}
+					if cap(set.table) >= 16 && cap(set.table) <= 262144 {
+						t := set.table[:0]
+						globalIntDistinctTablePool.Put(&t)
+					}
+				}()
+				for {
+					if phase2Err.Load() != nil {
+						return
+					}
+					if err := ctx.Err(); err != nil {
+						recordP2Err(err)
+						return
+					}
+					p := int(nextPart.Add(1) - 1)
+					if p >= globalIntDistinctParts {
+						return
+					}
+					n := partTotals[p]
+					if n == 0 {
+						continue
+					}
+					if n == 1 {
+						totalDistinct.Add(1)
+						releasePartChunks(p)
+						continue
+					}
+					initCap := globalIntDistinctNextPow2(min(n*2, globalIntDistinctMaxInitTable))
+					if maxMem > 0 {
+						avail := maxMem - distinctMem.Load() + heldBytes
+						if avail < 128 {
+							initCap = 16
+						} else if int64(initCap)*8 > avail/2 {
+							initCap = max(16, globalIntDistinctNextPow2(int(avail/16)))
+						}
+					}
+					if err := set.resetFor(initCap, maxMem, &distinctMem, &peakMem, &heldBytes); err != nil {
+						recordP2Err(err)
+						return
+					}
+					for wi := range workerStates {
+						for workerStates[wi].heads[p] != nil {
+							ch := workerStates[wi].heads[p]
+							workerStates[wi].heads[p] = ch.next
+							ch.next = nil
+							err := set.insertSlice(ch.vals, maxMem, &distinctMem, &peakMem, &heldBytes)
+							distinctMem.Add(-int64(cap(ch.vals)) * 8)
+							releaseGlobalIntDistinctChunk(ch)
+							if err != nil {
+								recordP2Err(err)
+								return
+							}
+						}
+					}
+					for overflowWS.heads[p] != nil {
+						ch := overflowWS.heads[p]
+						overflowWS.heads[p] = ch.next
+						ch.next = nil
+						err := set.insertSlice(ch.vals, maxMem, &distinctMem, &peakMem, &heldBytes)
+						distinctMem.Add(-int64(cap(ch.vals)) * 8)
+						releaseGlobalIntDistinctChunk(ch)
+						if err != nil {
+							recordP2Err(err)
+							return
+						}
+					}
+					totalDistinct.Add(set.count())
+				}
+			}()
+		}
+		wg.Wait()
+		if ep := phase2Err.Load(); ep != nil {
+			return nil, true, *ep
+		}
+	}
+
+	stats.RowsExamined = scanCount.Load()
+	stats.PrimaryDocsRead = 0
+	stats.FullDocsMaterialized = 0
+	stats.GroupsCreated = 1
+	stats.MemoryBytesUsed = peakMem.Load()
+	recordColumnarScanStats(stats, scanStats)
+	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(totalDistinct.Load())}}, stats)
 	return rows, true, err
 }

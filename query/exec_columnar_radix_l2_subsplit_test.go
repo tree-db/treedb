@@ -42,15 +42,32 @@ func TestChooseRadixL2SubPartitions_SizingAndBudgets(t *testing.T) {
 		t.Fatalf("small Q33 part: got k=%d want 0", k)
 	}
 
-	// 100M / 1024 = ~98k unique rows/part must sub-split into 8 or 16 L2-resident sub-partitions.
+	// 100M / 1024 = ~98k unique rows/part must sub-split compact fixed-width
+	// numeric shapes into 8 or 16 L2-resident sub-partitions, while variable-
+	// length string shapes stay direct (0) to avoid redundant string copying.
 	if k := chooseRadixL2SubPartitions(q32Plan, 98_000, 98_000*40, 0); k != 16 {
 		t.Fatalf("Q32 98k part: got k=%d want 16", k)
 	}
-	if k := chooseRadixL2SubPartitions(q18Plan, 98_000, 98_000*36, 0); k != 8 {
-		t.Fatalf("Q18 98k part: got k=%d want 8", k)
+	i64Plan := &radixGroupByPlan{
+		shape:         radixShapeInt64,
+		countStarOnly: true,
 	}
-	if k := chooseRadixL2SubPartitions(q33Plan, 98_000, 98_000*56, 0); k != 8 {
-		t.Fatalf("Q33 98k part: got k=%d want 8", k)
+	if k := chooseRadixL2SubPartitions(i64Plan, 98_000, 98_000*16, 0); k != 8 {
+		t.Fatalf("Int64 98k part: got k=%d want 8", k)
+	}
+	i64StrPlan := &radixGroupByPlan{
+		shape:         radixShapeInt64String,
+		hasStrKey:     true,
+		countStarOnly: true,
+	}
+	if k := chooseRadixL2SubPartitions(i64StrPlan, 98_000, 98_000*48, 0); k != 0 {
+		t.Fatalf("Int64String 98k part: got k=%d want 0", k)
+	}
+	if k := chooseRadixL2SubPartitions(q18Plan, 98_000, 98_000*36, 0); k != 0 {
+		t.Fatalf("Q18 98k part: got k=%d want 0", k)
+	}
+	if k := chooseRadixL2SubPartitions(q33Plan, 98_000, 98_000*56, 0); k != 0 {
+		t.Fatalf("Q33 98k part: got k=%d want 0", k)
 	}
 
 	// Tight budget must disable L2 sub-split so disk-backed recursive spill handles it.
@@ -67,10 +84,13 @@ func TestChooseRadixL2SubPartitions_SizingAndBudgets(t *testing.T) {
 	if k := chooseRadixL2SubPartitions(q32Plan, 98_000, 98_000*40, 0); k != 0 {
 		t.Fatalf("force disable: got k=%d want 0", k)
 	}
-	// forceL2SubParts > 0 forces K on small partitions.
+	// forceL2SubParts > 0 forces K on small partitions and string shapes (for test coverage).
 	radixTestHooks.Store(&radixSpillTestHooks{forceL2SubParts: 8})
 	if k := chooseRadixL2SubPartitions(q32Plan, 500, 20_000, 0); k != 8 {
 		t.Fatalf("force 8: got k=%d want 8", k)
+	}
+	if k := chooseRadixL2SubPartitions(q33Plan, 500, 20_000, 0); k != 8 {
+		t.Fatalf("force 8 string: got k=%d want 8", k)
 	}
 }
 
@@ -600,13 +620,12 @@ func TestRadixLocalPreAgg_MarginalHitRateFastBailAndDictHashConsistency(t *testi
 		}
 	}
 
-	// 2. Verify marginal-hit streams (~18% hit rate = 1.22x reduction, below 25% earlyCheck)
-	// trigger lowHitStrikes and disable after radixLocalPreAggLowHitStrikes probes.
+	// 2. Verify moderate-hit streams (~17% hit rate = 1.2x reduction, above the
+	// ~11-12.5% local pre-agg cutoff) execute accurately with local pre-agg active.
 	const nRows = 12000
 	rows := make([]map[string]any, nRows)
 	for i := 0; i < nRows; i++ {
-		// Produce ~1.18x repetition (~15% hit rate): too high for old 4.76% nearUnique,
-		// too low for 25%/33.3% net-win local pre-agg.
+		// Produce ~1.2x repetition (~16.7% hit rate).
 		gid := int64(i - (i / 6))
 		rows[i] = map[string]any{
 			"UserID":       gid,

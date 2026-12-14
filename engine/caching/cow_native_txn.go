@@ -60,10 +60,11 @@ func (db *DB) BeginPreparedNativeConditionalTxn() (backenddb.NativeConditionalTx
 // Keep current finite accounting, construction and physical/logical identity;
 // historical high water is not outstanding debt or new maintenance work.
 type cowNativePressureState struct {
-	stats      memtable.COWStats
-	logicalSeq uint64
-	semantic   backenddb.NativeSemanticProducerPressure
-	basis      backenddb.StateToken
+	stats               memtable.COWStats
+	maintenanceReserved uint64
+	logicalSeq          uint64
+	semantic            backenddb.NativeSemanticProducerPressure
+	basis               backenddb.StateToken
 }
 
 // nativeConstructionUnderPressure applies the original three-quarter policy
@@ -116,12 +117,44 @@ func (s cowNativePressureState) totalHardPressure(limits memtable.COWLimits) boo
 	return false
 }
 
+const cowStandaloneReservationMinInFlightBytes = 256 << 20
+
+// cowReservationThresholds computes the soft (async drain) and hard
+// (synchronous drain) ReservedBytes watermarks. On standalone-sized budgets
+// where newCOWCacheMode permanently reserves half of MaxInFlightBytes for
+// c.maintenance, applying raw 75% soft watermark against total MaxInFlightBytes
+// leaves only 25% of total capacity above maintenance before firing reservation
+// drains, causing early baby flushes on normal multi-producer batches and
+// pushing reservationDrainFloor up toward hard. Measuring soft at 11/16 of
+// usable producer in-flight capacity (864 MiB on 1 GiB / 512 MiB maintenance,
+// leaving 160 MiB headroom) and hard at 13/16 of usable capacity (928 MiB,
+// leaving 96 MiB guaranteed headroom so concurrent producers do not exhaust
+// MaxInFlightBytes) prevents early baby flushes while starting async
+// reclamation early enough to avoid synchronous nativePressureMu stalls.
+// Tight/default budgets keep the original raw 75%/87.5% watermarks.
+func cowReservationThresholds(limits memtable.COWLimits, maintenanceReserved uint64) (soft, hard uint64) {
+	if limits.MaxGenerationBytes >= cowGenerationDurableBurstMinGenerationBytes &&
+		limits.MaxTotalBytes >= cowGenerationDurableBurstMinTotalBytes &&
+		limits.MaxInFlightBytes >= cowStandaloneReservationMinInFlightBytes &&
+		maintenanceReserved > 0 && maintenanceReserved < limits.MaxInFlightBytes {
+		usable := limits.MaxInFlightBytes - maintenanceReserved
+		soft = maintenanceReserved + usable - (usable/4 + usable/16)
+		hard = maintenanceReserved + usable - (usable/8 + usable/16)
+		return soft, hard
+	}
+	soft = limits.MaxInFlightBytes - limits.MaxInFlightBytes/4
+	hard = limits.MaxInFlightBytes - limits.MaxInFlightBytes/8
+	return soft, hard
+}
+
 func (s cowNativePressureState) reservationSoftPressure(limits memtable.COWLimits) bool {
-	return s.stats.ReservedBytes >= limits.MaxInFlightBytes-limits.MaxInFlightBytes/4
+	soft, _ := cowReservationThresholds(limits, s.maintenanceReserved)
+	return s.stats.ReservedBytes >= soft
 }
 
 func (s cowNativePressureState) reservationHardPressure(limits memtable.COWLimits) bool {
-	return s.stats.ReservedBytes >= limits.MaxInFlightBytes-limits.MaxInFlightBytes/8
+	_, hard := cowReservationThresholds(limits, s.maintenanceReserved)
+	return s.stats.ReservedBytes >= hard
 }
 
 func (s cowNativePressureState) softBytesPressure(limits memtable.COWLimits) bool {
@@ -173,6 +206,9 @@ func (c *cowCache) nativeProducerPressureState() (state cowNativePressureState, 
 	err = joinCOWCleanupError(err, c.releaseCut(cut))
 	state.stats = c.budget.Stats()
 	state.stats.PeakBytes = 0
+	if c.maintenance != nil {
+		state.maintenanceReserved = c.maintenance.Limits().MaxInFlightBytes
+	}
 	return state, err
 }
 
@@ -295,6 +331,30 @@ func (db *DB) prepareNativeProducerObservation(projected *backenddb.NativeProjec
 	if err := db.ownedCloseGuard.CheckClose(); err != nil {
 		return backenddb.NativeProducerObservation{}, err
 	}
+	// If a recently completed flush or retired cut already queued semantic
+	// refunds on the cleanup worker, drain them before acquiring
+	// nativePressureMu so concurrent producers do not serialize behind a
+	// stale hard-pressure reading.
+	if projected == nil && c.hasPendingSemanticCleanup() {
+		if err := db.joinPendingSemanticCleanupBeforeCheckpoint(context.Background()); err != nil {
+			return backenddb.NativeProducerObservation{}, err
+		}
+		observed, err := c.nativeProducerPressureState()
+		if err != nil {
+			return backenddb.NativeProducerObservation{}, err
+		}
+		if !observed.underPressure(limits) {
+			if c.reservationDrainFloor.Load() != 0 {
+				c.reservationDrainFloor.Store(0)
+			}
+			return observed.observation(limits), nil
+		}
+		if db.nativePressureDrainEnabled() &&
+			!observed.nonReservationPressure(limits) && !observed.hardBytesPressure(limits) {
+			db.signalNativeReservationFlush(observed, limits)
+			return observed.observation(limits), nil
+		}
+	}
 	// No consumer gate or opening is held while waiting for the original drain.
 	c.nativePressureMu.Lock()
 	defer c.nativePressureMu.Unlock()
@@ -306,6 +366,10 @@ func (db *DB) prepareNativeProducerObservation(projected *backenddb.NativeProjec
 		}
 		needsRollover, err := c.nativeProjectedGenerationNeedsRollover(*projected)
 		if err != nil || !needsRollover {
+			return backenddb.NativeProducerObservation{}, err
+		}
+	} else if c.hasPendingSemanticCleanup() {
+		if err := db.joinPendingSemanticCleanupBeforeCheckpoint(context.Background()); err != nil {
 			return backenddb.NativeProducerObservation{}, err
 		}
 	}

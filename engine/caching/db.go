@@ -21209,13 +21209,16 @@ func (db *DB) maintainCOWReservationPressure() {
 			return
 		}
 		limits := db.cow.budget.Limits()
+		var maintenanceReserved uint64
+		if db.cow.maintenance != nil {
+			maintenanceReserved = db.cow.maintenance.Limits().MaxInFlightBytes
+		}
 		after := db.cow.budget.Stats().ReservedBytes
-		soft := limits.MaxInFlightBytes - limits.MaxInFlightBytes/4
+		soft, hard := cowReservationThresholds(limits, maintenanceReserved)
 		if after < soft {
 			db.cow.reservationDrainFloor.Store(0)
 		} else {
-			hard := limits.MaxInFlightBytes - limits.MaxInFlightBytes/8
-			step := limits.MaxInFlightBytes / 16
+			step := (hard - soft) / 2
 			if step == 0 {
 				step = 1
 			}
@@ -21287,17 +21290,15 @@ func (db *DB) maintainCOWGenerationPressure() (retry bool, allocation *cowGenera
 
 const (
 	// cowGenerationDurableBurstQuietWindow paces opportunistic COW generation
-	// drains during active write bursts for durable foreground-fdatasync
-	// command-WAL profiles (db.externalCommandWAL && !db.relaxedSync) while
-	// total/retired bytes stay below soft pressure (<75%) and in-flight,
-	// source, and generation budgets retain >50% headroom, avoiding mid-burst
-	// fsync/fdatasync contention and finish-line Checkpoint() races. Deferral
-	// is intentionally disabled for command_wal_relaxed and no_wal_fast, where
-	// foreground writes issue zero fdatasync calls and deferring frozen COW
-	// generation drains causes a non-monotonic fg_vlog=0 finish-line
-	// checkpoint cliff. Only large-generation/standalone-sized budgets
-	// (>=128 MiB generation and >=1 GiB total) defer; tight-generation configs
-	// retain prompt progress.
+	// drains during active write bursts for external command-WAL profiles
+	// (command_wal_durable and command_wal_relaxed) while total/retired bytes
+	// stay below soft pressure (<75%), in-flight, source, and generation budgets
+	// retain >50% headroom, and reclaimable WAL bytes stay below MaxWALBytes,
+	// avoiding mid-burst flush/leaf-write-amp contention and finish-line
+	// Checkpoint() races. Deferral remains disabled for no_wal_fast
+	// (!db.externalCommandWAL), where there is no command WAL or auto-checkpoint
+	// loop. Only large-generation/standalone-sized budgets (>=128 MiB generation
+	// and >=1 GiB total) defer; tight-generation configs retain prompt progress.
 	cowGenerationDurableBurstQuietWindow        = 250 * time.Millisecond
 	cowGenerationDurableBurstMinDelay           = 10 * time.Millisecond
 	cowGenerationDurableBurstMinGenerationBytes = 128 << 20
@@ -21308,6 +21309,9 @@ func cowGenerationDurableBurstPressureAllowsDeferral(observed cowNativePressureS
 	if limits.MaxGenerationBytes < cowGenerationDurableBurstMinGenerationBytes ||
 		limits.MaxTotalBytes < cowGenerationDurableBurstMinTotalBytes {
 		return false
+	}
+	if observed.maintenanceReserved == 0 && maintenanceReserved > 0 {
+		observed.maintenanceReserved = maintenanceReserved
 	}
 	// softBytesPressure enforces <75% headroom on TotalBytes, retiredUsed (plus
 	// overflow), and ReservedBytes. Aligning total/retired burst deferral with
@@ -21351,10 +21355,13 @@ func cowGenerationDurableBurstDeferRemaining(db *DB) (time.Duration, bool) {
 	if db == nil || db.cow == nil || db.cow.budget == nil || db.closing.Load() {
 		return 0, false
 	}
-	if !db.externalCommandWAL || db.relaxedSync {
+	if !db.externalCommandWAL {
 		return 0, false
 	}
 	if db.cow.refreshRequired.Load() {
+		return 0, false
+	}
+	if maxWAL := db.autoCheckpointWorkerMaxWALBytes.Load(); maxWAL > 0 && db.reclaimableWALBytes() >= maxWAL {
 		return 0, false
 	}
 	last := db.lastForegroundWriteUnixNano.Load()
@@ -21572,10 +21579,19 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeInterval)
 		case <-db.nativeGenerationFlushCh:
 			cowGen.onFlushSignal(db)
+			if idleTimer != nil && !cowGen.blockedAllocation {
+				resetTimer(idleTimer, idleInterval)
+			}
 		case <-db.nativeReservationFlushCh:
 			db.maintainCOWReservationPressure()
+			if idleTimer != nil {
+				resetTimer(idleTimer, idleInterval)
+			}
 		case <-cowGen.retryCh:
 			cowGen.onRetryTimer(db)
+			if idleTimer != nil && cowGen.retryCh == nil {
+				resetTimer(idleTimer, idleInterval)
+			}
 		case <-db.autoCheckpointOnceCh:
 			db.maybeAutoCheckpoint(maxWALBytes, autoCheckpointModeForce)
 		case <-db.autoCheckpointResampleCh:
@@ -21610,13 +21626,23 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 }
 
 func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
+	preCleaned := false
+	if db.externalCommandWAL && (mode == autoCheckpointModeIdle || mode == autoCheckpointModeSize) {
+		// Reclaim already-covered WAL segments (e.g. deferred from an explicit
+		// checkpoint) before sampling effective/reclaimable WAL bytes so stale
+		// covered segments do not trigger a redundant automatic checkpoint.
+		db.runPendingCommandWALCleanup()
+		preCleaned = true
+	}
 	effectiveBytes := db.effectiveWALBytes()
 	if effectiveBytes <= 0 {
 		db.autoCheckpointDirtySinceUnixNano.Store(0)
 		// A prior proof may have been temporarily unavailable even though no new
 		// WAL bytes arrived. The next existing worker event gets one retry; never
 		// spin or schedule a separate task for cleanup debt.
-		db.runPendingCommandWALCleanup()
+		if !preCleaned {
+			db.runPendingCommandWALCleanup()
+		}
 		return
 	}
 	reclaimableBytes := db.reclaimableWALBytes()
@@ -21672,8 +21698,12 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 	err := db.checkpointContext(context.Background(), true)
 	// The durability cut is complete and checkpointContext has released cache
 	// writer admission. Consume at most one coalesced cleanup request before
-	// sampling WAL relief and re-arming the size trigger.
+	// sampling WAL relief and re-arming the size trigger, and join any queued
+	// COW semantic cleanup so retired generations refund memory promptly.
 	db.runPendingCommandWALCleanup()
+	if err == nil && db.cow != nil && db.cow.hasPendingSemanticCleanup() {
+		_ = db.joinPendingSemanticCleanupBeforeCheckpoint(context.Background())
+	}
 	dur := time.Since(start)
 	after := db.effectiveWALBytes()
 	afterReclaimable := db.reclaimableWALBytes()

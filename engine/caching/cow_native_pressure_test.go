@@ -2,6 +2,7 @@ package caching
 
 import (
 	"context"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -833,4 +834,133 @@ func TestCOWNativePressureHardAndNonReservationRemainSynchronous(t *testing.T) {
 			t.Fatalf("checked Close: %v", err)
 		}
 	})
+}
+
+func TestCOWStandaloneReservationThresholdsAccountForMaintenance(t *testing.T) {
+	t.Run("standalone_budget_measures_usable_in_flight_above_maintenance", func(t *testing.T) {
+		limits := memtable.DefaultCOWLimits()
+		limits.MaxSources = 512
+		limits.MaxGenerations = 1024
+		limits.MaxResources = 4096
+		limits.MaxInFlightBytes = 1 << 30
+		limits.MaxGenerationBytes = 512 << 20
+		limits.MaxTotalBytes = 4 << 30
+		limits.MaxRetiredBytes = 4 << 30
+		maint := limits.MaxInFlightBytes / 2 // 512 MiB
+
+		soft, hard := cowReservationThresholds(limits, maint)
+		wantSoft := maint + (limits.MaxInFlightBytes-maint)*11/16 // 864 MiB
+		wantHard := maint + (limits.MaxInFlightBytes-maint)*13/16 // 928 MiB
+		if soft != wantSoft || hard != wantHard {
+			t.Fatalf("standalone thresholds=(%d,%d) want (%d,%d)", soft, hard, wantSoft, wantHard)
+		}
+
+		// Multi-producer burst at 816 MiB (625 MiB idle + 191 MiB in-flight) must
+		// NOT trip soft or hard reservation pressure.
+		burst := cowNativePressureState{
+			stats:               memtable.COWStats{TotalBytes: 828 << 20, HistoryBytes: 12 << 20, ReservedBytes: 816 << 20},
+			maintenanceReserved: maint,
+		}
+		if burst.reservationSoftPressure(limits) || burst.reservationHardPressure(limits) {
+			t.Fatalf("expected 816 MiB standalone burst below soft/hard reservation pressure")
+		}
+
+		// 896 MiB sits in soft range [864 MiB, 928 MiB): async drain only, no sync stall.
+		softBurst := cowNativePressureState{
+			stats:               memtable.COWStats{TotalBytes: 1500 << 20, HistoryBytes: 590 << 20, ReservedBytes: 896 << 20},
+			maintenanceReserved: maint,
+		}
+		if !softBurst.reservationSoftPressure(limits) || softBurst.reservationHardPressure(limits) {
+			t.Fatalf("expected 896 MiB standalone burst in soft-only reservation range")
+		}
+
+		// 928 MiB trips hard reservation pressure to preserve 96 MiB guaranteed headroom.
+		hardBurst := cowNativePressureState{
+			stats:               memtable.COWStats{TotalBytes: 1600 << 20, HistoryBytes: 640 << 20, ReservedBytes: 928 << 20},
+			maintenanceReserved: maint,
+		}
+		if !hardBurst.reservationHardPressure(limits) {
+			t.Fatalf("expected 928 MiB standalone burst to trip hard reservation pressure")
+		}
+	})
+
+	t.Run("tight_default_budgets_keep_raw_watermarks", func(t *testing.T) {
+		for _, limits := range []memtable.COWLimits{cowNativePressureTestLimits(), memtable.DefaultCOWLimits()} {
+			maint := limits.MaxInFlightBytes / 2
+			soft, hard := cowReservationThresholds(limits, maint)
+			wantSoft := limits.MaxInFlightBytes - limits.MaxInFlightBytes/4
+			wantHard := limits.MaxInFlightBytes - limits.MaxInFlightBytes/8
+			if soft != wantSoft || hard != wantHard {
+				t.Fatalf("tight limits=%+v thresholds=(%d,%d) want (%d,%d)", limits, soft, hard, wantSoft, wantHard)
+			}
+		}
+	})
+
+	t.Run("large_limits_no_uint64_overflow", func(t *testing.T) {
+		for _, maxInFlight := range []uint64{math.MaxInt64, math.MaxUint64} {
+			limits := memtable.DefaultCOWLimits()
+			limits.MaxInFlightBytes = maxInFlight
+			limits.MaxGenerationBytes = maxInFlight / 2
+			limits.MaxTotalBytes = maxInFlight
+			limits.MaxRetiredBytes = maxInFlight
+			maint := maxInFlight / 2
+			usable := maxInFlight - maint
+
+			soft, hard := cowReservationThresholds(limits, maint)
+			wantSoft := maint + usable - (usable/4 + usable/16)
+			wantHard := maint + usable - (usable/8 + usable/16)
+			if soft != wantSoft || hard != wantHard {
+				t.Fatalf("maxInFlight=%d thresholds=(%d,%d) want (%d,%d)", maxInFlight, soft, hard, wantSoft, wantHard)
+			}
+			if !(maint < soft && soft <= hard && hard <= maxInFlight) {
+				t.Fatalf("maxInFlight=%d invalid ordering: maint=%d soft=%d hard=%d", maxInFlight, maint, soft, hard)
+			}
+		}
+	})
+}
+
+func TestCOWNativePressureJoinsPendingSemanticCleanupBeforeSyncDrain(t *testing.T) {
+	limits := cowNativePressureTestLimits()
+	cache, _ := nativeDurableBridgeFixtureWithLimits(t, limits)
+	cowNativePressureEnableAsyncDrainWithoutWorker(t, cache)
+
+	if err := cache.Set([]byte("k-cleanup-join"), []byte("v-cleanup-join")); err != nil {
+		t.Fatal(err)
+	}
+
+	var drainCalls atomic.Int32
+	cache.testBeforeCheckpointFrontierDrain = func() {
+		drainCalls.Add(1)
+	}
+
+	hard := limits.MaxInFlightBytes - limits.MaxInFlightBytes/8
+	hardLease := acquireReservedToTarget(t, cache.cow.budget, hard+64<<10)
+	var closed sync.Once
+	closeHard := func() { closed.Do(hardLease.Close) }
+	defer closeHard()
+
+	// Enqueue a pending semantic cleanup record that releases hardLease when the
+	// cleanup worker runs. This mirrors an already-completed flush whose async
+	// semantic refunds have not yet executed when the next producer arrives.
+	state := newTestSemanticState(func() error {
+		closeHard()
+		return nil
+	})
+	cache.cow.semanticMu.Lock()
+	cache.cow.enqueueSemanticLocked(state.Release())
+	cache.cow.semanticMu.Unlock()
+
+	obs, err := cache.PrepareNativeProducerObservation()
+	if err != nil {
+		t.Fatalf("PrepareNativeProducerObservation: %v", err)
+	}
+	if obs.UnderPressure {
+		t.Fatalf("expected pressure cleared after joining pending semantic cleanup, got %+v", obs)
+	}
+	if got := drainCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 synchronous drains after pending semantic cleanup refunded hard lease, got %d", got)
+	}
+	if err := cache.Close(); err != nil {
+		t.Fatalf("checked Close: %v", err)
+	}
 }

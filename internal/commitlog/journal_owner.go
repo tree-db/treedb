@@ -778,6 +778,11 @@ func (j *CommandJournal) maybeRotateForFrameLockedObserved(frameSize int, syncCu
 	return j.maybeRotateForFrameLockedObservedWithNamespaceDebt(frameSize, syncCurrent, false, false, observe)
 }
 
+const (
+	bulkStreamSmallPointAheadStartThreshold = 16
+	bulkStreamSmallPointReturnThreshold     = 64
+)
+
 func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(frameSize int, syncCurrent, deferNamespace, relaxed, observe bool) error {
 	if j == nil || j.writer == nil || frameSize <= 0 {
 		return nil
@@ -797,11 +802,14 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 	if j.writer.fixed == nil && j.writer.containerSelection.bulkStream && !observe && j.writer.fixedBudget > 0 && FixedWALCreationSupported() {
 		if total < fixedWALBulkStreamMinIncoming {
 			j.bulkStreamSmallPointStreak++
-			if j.bulkStreamSmallPointStreak >= 64 && activeBytes > 0 {
+			if j.bulkStreamSmallPointStreak >= bulkStreamSmallPointReturnThreshold && activeBytes > 0 {
 				returnToFixed = true
 			}
 		} else {
 			j.bulkStreamSmallPointStreak = 0
+			if j.fixedAhead != nil && j.fixedAhead.fromBulkStream {
+				j.cancelFixedWALAheadLocked()
+			}
 		}
 	} else {
 		j.bulkStreamSmallPointStreak = 0

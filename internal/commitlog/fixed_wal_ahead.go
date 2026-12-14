@@ -474,7 +474,7 @@ type fixedWALAheadSlot struct {
 	initDone                                          chan struct{}
 	initErr                                           error
 	cancelledAtomic                                   atomic.Bool
-	ready, cancelled, claimed, done                   bool
+	fromBulkStream, ready, cancelled, claimed, done   bool
 }
 
 type fixedWALAheadReserve struct {
@@ -684,9 +684,24 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 		}
 	}
 	w := j.writer
-	if j.fixedAhead != nil || j.closing || w == nil || w.fixed == nil || w.containerSelection.ext4Stream || w.containerSelection.apfsStream || j.stableParent == nil || !FixedWALCreationSupported() ||
+	if j.fixedAhead != nil || j.closing || w == nil || w.containerSelection.ext4Stream || w.containerSelection.apfsStream || j.stableParent == nil || !FixedWALCreationSupported() ||
 		j.pendingStableSuccessor != nil || len(j.pendingStableRotations) != 0 || j.segmentSeq == ^uint64(0) || j.fixedAheadGeneration == ^uint64(0) {
 		return nil
+	}
+	if w.fixed == nil {
+		if !w.containerSelection.bulkStream || w.fixedBudget <= 0 ||
+			j.bulkStreamSmallPointStreak < bulkStreamSmallPointAheadStartThreshold ||
+			w.ActiveBytes() == 0 || j.fixedAheadWorkers > 0 {
+			return nil
+		}
+		plan, err := fixedSuccessorSizePlan(nil, w.fixedBudget, fixedWALForcedRotation, incoming)
+		if err != nil {
+			return err
+		}
+		if plan.capacity <= 0 || plan.capacity > fixedWALDefaultPhysicalBudget {
+			return nil
+		}
+		return j.startFixedWALAheadSlotLocked(fixedWALForcedRotation, plan.capacity)
 	}
 	current := w.fixed
 	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(current, fixedWALPressureRotation, incoming, relaxed) {
@@ -759,6 +774,15 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 func (j *CommandJournal) startFixedWALAheadSlotLocked(reason fixedWALRotationReason, plannedCapacity int64) error {
 	w := j.writer
 	current := w.fixed
+	var (
+		identity       [16]byte
+		capacity       int64
+		fromBulkStream = current == nil
+	)
+	if current != nil {
+		identity = current.identity
+		capacity = current.capacity
+	}
 	info, err := w.f.Stat()
 	if err != nil {
 		return err
@@ -775,9 +799,10 @@ func (j *CommandJournal) startFixedWALAheadSlotLocked(reason fixedWALRotationRea
 	slot := &fixedWALAheadSlot{
 		generation: j.fixedAheadGeneration, sequence: j.segmentSeq, namespace: j.namespaceGeneration, parentGeneration: parentGeneration,
 		reason:      reason,
-		currentInfo: info, identity: current.identity, capacity: current.capacity, plannedCapacity: plannedCapacity, budget: w.fixedBudget, target: j.segmentTargetBytes,
+		currentInfo: info, identity: identity, capacity: capacity, plannedCapacity: plannedCapacity, budget: w.fixedBudget, target: j.segmentTargetBytes,
 		reserve: &fixedWALAheadReserve{parent: parent, state: &fixedWAL{capacity: plannedCapacity}},
 		signal:  make(chan struct{}), initDone: make(chan struct{}),
+		fromBulkStream: fromBulkStream,
 	}
 	j.fixedAhead = slot
 	j.fixedAheadWorkers++
@@ -801,7 +826,7 @@ func (j *CommandJournal) PrepareFixedWALCheckpointReserve() error {
 		}
 	}
 	w := j.writer
-	if j.closing || w == nil || w.fixed == nil || w.containerSelection.ext4Stream || w.containerSelection.apfsStream || j.stableParent == nil || !FixedWALCreationSupported() ||
+	if j.closing || w == nil || (w.fixed == nil && (!w.containerSelection.bulkStream || w.fixedBudget <= 0)) || w.containerSelection.ext4Stream || w.containerSelection.apfsStream || j.stableParent == nil || !FixedWALCreationSupported() ||
 		j.pendingStableSuccessor != nil || len(j.pendingStableRotations) != 0 || j.segmentSeq == ^uint64(0) || j.fixedAheadGeneration == ^uint64(0) ||
 		w.ActiveBytes() == 0 {
 		return nil
@@ -811,9 +836,10 @@ func (j *CommandJournal) PrepareFixedWALCheckpointReserve() error {
 		return err
 	}
 	if slot := j.fixedAhead; slot != nil {
+		sameOrigin := (w.fixed == nil && slot.fromBulkStream) || (w.fixed != nil && !slot.fromBulkStream && slot.identity == w.fixed.identity)
 		if !slot.cancelled && !slot.claimed && !slot.done && slot.reason == fixedWALForcedRotation &&
 			slot.sequence == j.segmentSeq && slot.namespace == j.namespaceGeneration &&
-			slot.identity == w.fixed.identity && slot.plannedCapacity == plan.capacity {
+			sameOrigin && slot.plannedCapacity == plan.capacity {
 			return nil
 		}
 		j.cancelFixedWALAheadLocked()
@@ -879,7 +905,7 @@ func (j *CommandJournal) runFixedWALAhead(slot *fixedWALAheadSlot) {
 		j.pendingCheckpointReserveSeq != 0 && j.pendingCheckpointReserveSeq == j.segmentSeq {
 		j.fixedAhead = nil
 		j.pendingCheckpointReserveSeq = 0
-		if w := j.writer; w != nil && w.fixed != nil && !w.containerSelection.ext4Stream && !w.containerSelection.apfsStream && j.stableParent != nil &&
+		if w := j.writer; w != nil && (w.fixed != nil || (w.containerSelection.bulkStream && w.fixedBudget > 0)) && !w.containerSelection.ext4Stream && !w.containerSelection.apfsStream && j.stableParent != nil &&
 			j.pendingStableSuccessor == nil && len(j.pendingStableRotations) == 0 &&
 			j.segmentSeq != ^uint64(0) && j.fixedAheadGeneration != ^uint64(0) && w.ActiveBytes() > 0 {
 			if plan, planErr := fixedSuccessorSizePlan(w.fixed, w.fixedBudget, fixedWALForcedRotation, 0); planErr == nil && plan.capacity > 0 && plan.capacity <= fixedWALDefaultPhysicalBudget {
@@ -916,10 +942,15 @@ func (j *CommandJournal) takeFixedWALAheadLocked(plan fixedWALSizePlan) (*fixedW
 	if recycledReadyFits {
 		effectivePlannedCap = slot.reserve.state.capacity
 	}
+	var currentMismatch bool
+	if slot.fromBulkStream {
+		currentMismatch = j.writer.fixed != nil || !j.writer.containerSelection.bulkStream
+	} else {
+		currentMismatch = j.writer.fixed == nil || slot.identity != j.writer.fixed.identity || slot.capacity != j.writer.fixed.capacity
+	}
 	if slot.cancelled || slot.claimed || slot.done || slot.reason != j.writer.fixedRotationReason ||
 		slot.generation != j.fixedAheadGeneration || slot.sequence != j.segmentSeq || slot.namespace != j.namespaceGeneration ||
-		slot.budget != j.writer.fixedBudget || slot.target != j.segmentTargetBytes || j.writer.fixed == nil ||
-		slot.identity != j.writer.fixed.identity || slot.capacity != j.writer.fixed.capacity ||
+		slot.budget != j.writer.fixedBudget || slot.target != j.segmentTargetBytes || currentMismatch ||
 		(slot.plannedCapacity != plan.capacity && !recycledReadyFits) ||
 		!fixedWALCapacityFitsEmptyFrame(effectivePlannedCap, plan.incoming) {
 		if j.writer != nil {

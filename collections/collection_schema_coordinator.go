@@ -195,6 +195,10 @@ type collectionSchemaCoordinator struct {
 	// collapse without blocking single-row group commit coalescing.
 	nativeBulkInsertMu            sync.Mutex
 	activeDurablePrepCount        atomic.Int64
+	durablePrepMu                 sync.Mutex
+	durablePrepActive             int
+	durablePrepWaiters            []func()
+	durablePrepAfterEnterHook     atomic.Pointer[func()]
 	nativeBulkPreimageOnce        sync.Once
 	nativeBulkPreimageCap         int
 	nativeBulkPreimageTokens      chan struct{}
@@ -277,6 +281,103 @@ func (coord *collectionSchemaCoordinator) bulkPreimageWorkCount(docCount int) in
 		return math.MaxInt
 	}
 	return docCount * (1 + idxCount)
+}
+
+type durableBulkPrepToken struct {
+	coord  *collectionSchemaCoordinator
+	active bool
+}
+
+func (t *durableBulkPrepToken) Held() bool {
+	return t != nil && t.active
+}
+
+// enterDurableBulkPrep registers a bulk durable producer in the collection's
+// active durable prep cohort. Solo producers (active == 1) announce zero
+// waiters so they preserve the immediate zero-delay singleton fast path. Once
+// >=2 bulk producers overlap in the cohort, all active members (including the
+// first producer) are backed by announced durable waiters so durableIntents
+// never transiently drops to 0 while any peer is still preparing or queued on
+// nativeBulkInsertMu.
+//
+// Callers must always invoke token.Release() via defer (and may also release
+// early on beforeDurableWait after WAL registration). Release is idempotent and
+// safe on error, retry, cancellation, or panic.
+func (coord *collectionSchemaCoordinator) enterDurableBulkPrep(db *backenddb.DB) durableBulkPrepToken {
+	if coord == nil || db == nil || !db.NativeCommandWALGroupCommitActive() {
+		return durableBulkPrepToken{}
+	}
+	coord.durablePrepMu.Lock()
+	coord.durablePrepActive++
+	active := coord.durablePrepActive
+	coord.activeDurablePrepCount.Store(int64(active))
+	if active >= 2 {
+		for len(coord.durablePrepWaiters) < active {
+			fn := db.AnnounceNativeDurableWaiter()
+			if fn == nil {
+				break
+			}
+			coord.durablePrepWaiters = append(coord.durablePrepWaiters, fn)
+		}
+	}
+	coord.durablePrepMu.Unlock()
+	token := durableBulkPrepToken{coord: coord, active: true}
+	if hook := coord.durablePrepAfterEnterHook.Load(); hook != nil && *hook != nil {
+		completed := false
+		defer func() {
+			if !completed {
+				token.Release()
+			}
+		}()
+		(*hook)()
+		completed = true
+	}
+	return token
+}
+
+// Release removes this producer from the active durable prep cohort and
+// releases any surplus announced durable waiters outside durablePrepMu. When
+// active reaches 0, all cohort waiters are guaranteed released. Idempotent.
+func (t *durableBulkPrepToken) Release() {
+	if t == nil || !t.active || t.coord == nil {
+		return
+	}
+	t.active = false
+	coord := t.coord
+	t.coord = nil
+
+	var singleRelease func()
+	var multiRelease []func()
+
+	coord.durablePrepMu.Lock()
+	if coord.durablePrepActive > 0 {
+		coord.durablePrepActive--
+	}
+	active := coord.durablePrepActive
+	coord.activeDurablePrepCount.Store(int64(active))
+	if n := len(coord.durablePrepWaiters); n > active {
+		excess := n - active
+		if excess == 1 {
+			singleRelease = coord.durablePrepWaiters[n-1]
+			coord.durablePrepWaiters[n-1] = nil
+			coord.durablePrepWaiters = coord.durablePrepWaiters[:n-1]
+		} else {
+			multiRelease = make([]func(), excess)
+			copy(multiRelease, coord.durablePrepWaiters[active:n])
+			clear(coord.durablePrepWaiters[active:n])
+			coord.durablePrepWaiters = coord.durablePrepWaiters[:active]
+		}
+	}
+	coord.durablePrepMu.Unlock()
+
+	if singleRelease != nil {
+		singleRelease()
+	}
+	for _, fn := range multiRelease {
+		if fn != nil {
+			fn()
+		}
+	}
 }
 
 // acquireBulkPreimageSlotForCount bounds concurrent off-gate bulk insert

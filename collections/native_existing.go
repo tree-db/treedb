@@ -340,17 +340,10 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, docume
 		coord := c.collectionSchemaCoordinator()
 		releaseSlot := coord.acquireBulkPreimageSlotForCount(coord.bulkPreimageWorkCount(len(ids)))
 		defer releaseSlot()
-		var releasePrepWaiter func()
-		if coord != nil && c.nativeJSON != nil && c.nativeJSON.db != nil && c.nativeJSON.db.NativeCommandWALGroupCommitActive() {
-			if coord.activeDurablePrepCount.Add(1) >= 2 {
-				releasePrepWaiter = c.nativeJSON.db.AnnounceNativeDurableWaiter()
-			}
-			defer func() {
-				if releasePrepWaiter != nil {
-					releasePrepWaiter()
-				}
-				coord.activeDurablePrepCount.Add(-1)
-			}()
+		var prepToken durableBulkPrepToken
+		if c.nativeJSON != nil {
+			prepToken = coord.enterDurableBulkPrep(c.nativeJSON.db)
+			defer prepToken.Release()
 		}
 		unlockVector, _, err := c.prepareNativeProducerMutation()
 		if err != nil {
@@ -379,7 +372,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, docume
 		}
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
-		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, c.nativeIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &releasePrepWaiter)
+		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, c.nativeIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &prepToken)
 		installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if installed && csCaptured && len(documents) > 0 {
 			c.emitInsertBatchChangeEvents(nil, ids, documents)

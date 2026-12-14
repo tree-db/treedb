@@ -615,4 +615,114 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 			t.Fatalf("expected oldParent.SwizzledChild(0) == nil after rejected swizzle")
 		}
 	})
+
+	t.Run("concurrent_same_page_put_never_duplicates_across_ways", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := Open(filepath.Join(dir, "no_dup_ways.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		const targetID = uint64(42)
+		slot := internalRouteSlot(targetID)
+		p.PutInternalRoute(targetID, makeTestRouteEntry(targetID, 100))
+
+		var wg sync.WaitGroup
+		var dupSeen atomic.Bool
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 400; i++ {
+					p.PutInternalRoute(targetID, makeTestRouteEntry(targetID, uint64(1000+id*1000+i)))
+					if i%25 == 0 {
+						p.InvalidateInternalRoute(targetID)
+					}
+					if c := p.internalRoutes.Load(); c != nil {
+						set := &c[slot]
+						set.mu.Lock()
+						e0 := set.ways[0].Load()
+						e1 := set.ways[1].Load()
+						if e0 != nil && e1 != nil && e0.PageID == targetID && e1.PageID == targetID {
+							dupSeen.Store(true)
+						}
+						set.mu.Unlock()
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		if dupSeen.Load() {
+			t.Fatalf("concurrent PutInternalRoute populated both ways with pageID=%d", targetID)
+		}
+	})
+
+	t.Run("clear_isolates_table_generations_and_advances_epoch", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := Open(filepath.Join(dir, "gen_isolation.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		const pageID = uint64(7)
+		p.PutInternalRoute(pageID, makeTestRouteEntry(pageID, 10))
+		tbl0 := p.internalRoutes.Load()
+		ep0 := p.RouteEpoch()
+		if tbl0 == nil {
+			t.Fatalf("expected initial route table")
+		}
+
+		p.ClearInternalRouteCache()
+		ep1 := p.RouteEpoch()
+		if ep1 <= ep0 {
+			t.Fatalf("expected RouteEpoch to advance across ClearInternalRouteCache: %d <= %d", ep1, ep0)
+		}
+		if p.internalRoutes.Load() != nil {
+			t.Fatalf("expected nil internalRoutes after ClearInternalRouteCache")
+		}
+
+		p.PutInternalRoute(pageID, makeTestRouteEntry(pageID, 20))
+		tbl1 := p.internalRoutes.Load()
+		if tbl1 == nil || tbl1 == tbl0 {
+			t.Fatalf("expected distinct route table instance after ClearInternalRouteCache")
+		}
+		got := p.GetInternalRoute(pageID)
+		if got == nil || got.Epoch != ep1 {
+			t.Fatalf("expected entry bound to generation epoch %d, got %+v", ep1, got)
+		}
+
+		// Concurrent PutInternalRoute + ClearInternalRouteCache stress: every
+		// entry observed via GetInternalRoute must match the active table's
+		// generation and never carry a future or stale mismatched epoch.
+		var wg sync.WaitGroup
+		var badEpoch atomic.Bool
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 300; i++ {
+					pid := uint64(10 + (i+id)%8)
+					p.PutInternalRoute(pid, makeTestRouteEntry(pid, uint64(i)))
+					if e := p.GetInternalRoute(pid); e != nil {
+						if e.Epoch > p.RouteEpoch() {
+							badEpoch.Store(true)
+						}
+					}
+				}
+			}(g)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 150; i++ {
+				p.ClearInternalRouteCache()
+			}
+		}()
+		wg.Wait()
+		if badEpoch.Load() {
+			t.Fatalf("observed cached entry with epoch exceeding current RouteEpoch")
+		}
+	})
 }

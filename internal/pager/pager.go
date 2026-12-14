@@ -199,9 +199,10 @@ func cloneInternalRouteEntry(entry *InternalRouteEntry, pageID uint64) *Internal
 }
 
 type internalRouteSet struct {
+	mu       sync.Mutex // serializes writers (PutInternalRoute, invalidateInternalRouteLocal); reads are lock-free
 	ways     [2]atomic.Pointer[InternalRouteEntry]
 	ghostTag atomic.Uint64 // last missed pageID+1 (0 = empty) for 2-hit anti-thrash admission
-	victim   atomic.Uint32 // toggles replacement way when both ways are full
+	victim   uint32        // toggles replacement way when both ways are full (protected by mu)
 }
 
 type internalRouteCache [internalRouteCacheSets]internalRouteSet
@@ -261,6 +262,7 @@ type Pager struct {
 	immutableReadRoots primaryReadRootTableV6 // Single accountable address/custody index.
 	verified           atomic.Pointer[verifiedBitset]
 	verifyOnRead       atomic.Bool
+	routeTableMu       sync.Mutex // serializes lazy internalRoutes allocation and ClearInternalRouteCache
 	internalRoutes     atomic.Pointer[internalRouteCache]
 	routeEpoch         atomic.Uint64
 
@@ -2081,85 +2083,73 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 		entry = cloneInternalRouteEntry(entry, pageID)
 		entry.published.Store(true)
 	}
-	epoch := p.routeEpoch.Load()
-	entry.Epoch = epoch
 
 	c := p.internalRoutes.Load()
 	if c == nil {
-		next := &internalRouteCache{}
-		if p.internalRoutes.CompareAndSwap(nil, next) {
-			c = next
-		} else {
-			c = p.internalRoutes.Load()
-			if c == nil {
-				entry.Invalidate()
-				return
-			}
+		p.routeTableMu.Lock()
+		c = p.internalRoutes.Load()
+		if c == nil {
+			c = &internalRouteCache{}
+			p.internalRoutes.Store(c)
 		}
+		p.routeTableMu.Unlock()
 	}
 	set := &c[internalRouteSlot(pageID)]
 	wantTag := pageID + 1
 
-	// Always call Invalidate() on the replaced/evicted entry strictly BEFORE
-	// removing it from set.ways[w] via CompareAndSwap so a concurrent Write
-	// calling invalidateInternalRouteLocal can never observe the entry already
-	// gone from the table while a swizzled reader still sees !IsInvalidated().
-	for {
-		e0 := set.ways[0].Load()
-		if e0 != nil && e0.PageID == pageID {
-			if e0 == entry {
-				break
-			}
-			e0.Invalidate()
-			if set.ways[0].CompareAndSwap(e0, entry) {
-				break
-			}
-			continue
-		}
-		e1 := set.ways[1].Load()
-		if e1 != nil && e1.PageID == pageID {
-			if e1 == entry {
-				break
-			}
-			e1.Invalidate()
-			if set.ways[1].CompareAndSwap(e1, entry) {
-				break
-			}
-			continue
-		}
-		if e0 == nil {
-			if set.ways[0].CompareAndSwap(nil, entry) {
-				set.ghostTag.CompareAndSwap(wantTag, 0)
-				break
-			}
-			continue
-		}
-		if e1 == nil {
-			if set.ways[1].CompareAndSwap(nil, entry) {
-				set.ghostTag.CompareAndSwap(wantTag, 0)
-				break
-			}
-			continue
-		}
-		slot := set.victim.Add(1) & 1
-		victim := set.ways[slot].Load()
-		if victim == nil {
-			if set.ways[slot].CompareAndSwap(nil, entry) {
-				set.ghostTag.CompareAndSwap(wantTag, 0)
-				break
-			}
-			continue
-		}
-		if victim == entry {
-			break
-		}
-		victim.Invalidate()
-		if set.ways[slot].CompareAndSwap(victim, entry) {
-			set.ghostTag.CompareAndSwap(wantTag, 0)
-			break
-		}
+	// Serialize writers per set so concurrent PutInternalRoute calls for the
+	// same pageID can never populate both ways, and bind entry.Epoch strictly to
+	// this active table generation: ClearInternalRouteCache detaches
+	// p.internalRoutes (Store(nil)) BEFORE bumping p.routeEpoch under
+	// routeTableMu, so passing the table-identity check both before and after
+	// reading p.routeEpoch guarantees epoch matches table c.
+	set.mu.Lock()
+	if p.internalRoutes.Load() != c {
+		set.mu.Unlock()
+		entry.Invalidate()
+		return
 	}
-	if p.routeEpoch.Load() != epoch {
+	epoch := p.routeEpoch.Load()
+	if p.internalRoutes.Load() != c {
+		set.mu.Unlock()
+		entry.Invalidate()
+		return
+	}
+	entry.Epoch = epoch
+
+	// Always call Invalidate() on the replaced/evicted entry strictly BEFORE
+	// storing the replacement so a concurrent reader following a swizzled
+	// pointer never observes !IsInvalidated() after the entry leaves the table.
+	e0 := set.ways[0].Load()
+	e1 := set.ways[1].Load()
+	switch {
+	case e0 != nil && e0.PageID == pageID:
+		if e0 != entry {
+			e0.Invalidate()
+			set.ways[0].Store(entry)
+		}
+	case e1 != nil && e1.PageID == pageID:
+		if e1 != entry {
+			e1.Invalidate()
+			set.ways[1].Store(entry)
+		}
+	case e0 == nil:
+		set.ways[0].Store(entry)
+		set.ghostTag.CompareAndSwap(wantTag, 0)
+	case e1 == nil:
+		set.ways[1].Store(entry)
+		set.ghostTag.CompareAndSwap(wantTag, 0)
+	default:
+		set.victim ^= 1
+		slot := set.victim
+		if victim := set.ways[slot].Load(); victim != nil && victim != entry {
+			victim.Invalidate()
+		}
+		set.ways[slot].Store(entry)
+		set.ghostTag.CompareAndSwap(wantTag, 0)
+	}
+	set.mu.Unlock()
+	if p.routeEpoch.Load() != epoch || p.internalRoutes.Load() != c {
 		entry.Invalidate()
 	}
 }
@@ -2190,19 +2180,15 @@ func (p *Pager) invalidateInternalRouteLocal(pageID uint64) {
 		return
 	}
 	set := &c[internalRouteSlot(pageID)]
+	set.mu.Lock()
 	for w := 0; w < 2; w++ {
-		for {
-			e := set.ways[w].Load()
-			if e == nil || e.PageID != pageID {
-				break
-			}
+		if e := set.ways[w].Load(); e != nil && e.PageID == pageID {
 			e.Invalidate()
-			if set.ways[w].CompareAndSwap(e, nil) {
-				break
-			}
+			set.ways[w].Store(nil)
 		}
 	}
 	set.ghostTag.CompareAndSwap(pageID+1, 0)
+	set.mu.Unlock()
 }
 
 // ClearInternalRouteCache drops all cached internal routing entries and bumps
@@ -2212,6 +2198,8 @@ func (p *Pager) ClearInternalRouteCache() {
 	if p == nil {
 		return
 	}
+	p.routeTableMu.Lock()
 	p.internalRoutes.Store(nil)
 	p.routeEpoch.Add(1)
+	p.routeTableMu.Unlock()
 }

@@ -6,10 +6,13 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 	"unsafe"
 
@@ -40,6 +43,7 @@ type columnBlockCacheKind uint8
 const (
 	columnBlockCacheKindDict columnBlockCacheKind = iota + 1
 	columnBlockCacheKindGranule
+	columnBlockCacheKindPartCol
 )
 
 // columnBlockPartKey uniquely identifies an immutable, checksum-verified
@@ -1303,16 +1307,16 @@ func newColumnBlockCachedInt64Granule(values []int64, valid, missing []bool) *co
 	}
 	approx := columnBlockCacheEntryOverheadBytes
 	if n := len(values); n > 0 {
+		approx += int64(cap(values)) * 8
 		g.int64s = values[:n:n]
-		approx += int64(cap(g.int64s)) * 8
 	}
 	if n := len(valid); n > 0 {
+		approx += int64(cap(valid))
 		g.valid = valid[:n:n]
-		approx += int64(cap(g.valid))
 	}
 	if n := len(missing); n > 0 {
+		approx += int64(cap(missing))
 		g.missing = missing[:n:n]
-		approx += int64(cap(g.missing))
 	}
 	g.approxBytes = approx
 	return g
@@ -1325,16 +1329,16 @@ func newColumnBlockCachedFloat64Granule(values []float64, valid, missing []bool)
 	}
 	approx := columnBlockCacheEntryOverheadBytes
 	if n := len(values); n > 0 {
+		approx += int64(cap(values)) * 8
 		g.float64s = values[:n:n]
-		approx += int64(cap(g.float64s)) * 8
 	}
 	if n := len(valid); n > 0 {
+		approx += int64(cap(valid))
 		g.valid = valid[:n:n]
-		approx += int64(cap(g.valid))
 	}
 	if n := len(missing); n > 0 {
+		approx += int64(cap(missing))
 		g.missing = missing[:n:n]
-		approx += int64(cap(g.missing))
 	}
 	g.approxBytes = approx
 	return g
@@ -1347,16 +1351,16 @@ func newColumnBlockCachedBoolGranule(values []bool, valid, missing []bool) *colu
 	}
 	approx := columnBlockCacheEntryOverheadBytes
 	if n := len(values); n > 0 {
+		approx += int64(cap(values))
 		g.bools = values[:n:n]
-		approx += int64(cap(g.bools))
 	}
 	if n := len(valid); n > 0 {
+		approx += int64(cap(valid))
 		g.valid = valid[:n:n]
-		approx += int64(cap(g.valid))
 	}
 	if n := len(missing); n > 0 {
+		approx += int64(cap(missing))
 		g.missing = missing[:n:n]
-		approx += int64(cap(g.missing))
 	}
 	g.approxBytes = approx
 	return g
@@ -1367,11 +1371,12 @@ func newColumnBlockCachedBoolGranule(values []bool, valid, missing []bool) *colu
 // Because it contains zero pointers, Go allocates the slots slice in a noscan
 // span and LRU updates emit zero GC write barriers.
 type columnBlockCacheSlot struct {
-	key   columnBlockCompactKey
-	bytes int64
-	prev  int32 // -1 = none
-	next  int32 // -1 = none (also free-list next when !inUse)
-	inUse bool
+	key        columnBlockCompactKey
+	bytes      int64
+	lastAccess uint64
+	prev       int32 // -1 = none
+	next       int32 // -1 = none (also free-list next when !inUse)
+	inUse      bool
 }
 
 type columnBlockCachePayload struct {
@@ -1392,7 +1397,16 @@ type columnBlockCacheShard struct {
 	dictMisses    uint64
 	granuleHits   uint64
 	granuleMisses uint64
-	_             [64]byte // prevent false sharing between adjacent shards
+	tailAccess    atomic.Uint64 // lastAccess of shard.tail (0 when empty)
+	_             [56]byte      // prevent false sharing between adjacent shards
+}
+
+func (s *columnBlockCacheShard) updateTailAccessLocked() {
+	if s.tail == columnBlockCacheNoIdx {
+		s.tailAccess.Store(0)
+	} else {
+		s.tailAccess.Store(s.slots[s.tail].lastAccess)
+	}
 }
 
 func (s *columnBlockCacheShard) allocSlotLocked() int32 {
@@ -1433,6 +1447,7 @@ func (s *columnBlockCacheShard) pushFrontLocked(idx int32) {
 		s.slots[s.head].prev = idx
 	} else {
 		s.tail = idx
+		s.tailAccess.Store(s.slots[idx].lastAccess)
 	}
 	s.head = idx
 }
@@ -1449,13 +1464,18 @@ func (s *columnBlockCacheShard) removeLocked(idx int32) {
 		s.slots[next].prev = prev
 	} else {
 		s.tail = prev
+		s.updateTailAccessLocked()
 	}
 	s.slots[idx].prev = columnBlockCacheNoIdx
 	s.slots[idx].next = columnBlockCacheNoIdx
 }
 
-func (s *columnBlockCacheShard) moveToFrontLocked(idx int32) {
+func (s *columnBlockCacheShard) moveToFrontLocked(idx int32, accessSeq uint64) {
+	s.slots[idx].lastAccess = accessSeq
 	if s.head == idx {
+		if s.tail == idx {
+			s.tailAccess.Store(accessSeq)
+		}
 		return
 	}
 	s.removeLocked(idx)
@@ -1508,6 +1528,7 @@ type columnBlockCache struct {
 
 	usedBytes        atomic.Int64
 	evictHand        atomic.Uint64
+	accessClock      atomic.Uint64
 	closed           atomic.Bool
 	dictMisses       atomic.Uint64
 	granuleMisses    atomic.Uint64
@@ -1515,7 +1536,22 @@ type columnBlockCache struct {
 	invalidations    atomic.Uint64
 	rejectedOversize atomic.Uint64
 	thrashSkipped    atomic.Uint64
+
+	// GOMEMLIMIT-aware adaptive cold-entry shedding state.
+	memTrimMu       sync.Mutex
+	memSamples      [3]metrics.Sample
+	lastMemCheckNS  atomic.Int64
+	lastTrimGCCycle atomic.Uint64
+	hasTrimmed      atomic.Bool
+	memLimitFn      func() int64                 // optional test hook; nil -> debug.SetMemoryLimit(-1)
+	memUsageFn      func() (int64, uint64, bool) // optional test hook; nil -> runtime/metrics
 }
+
+const (
+	columnBlockCacheMemCheckIntervalNS int64 = int64(50 * time.Millisecond)
+	columnBlockCacheMemHighWaterPct    int64 = 78
+	columnBlockCacheMemTargetPct       int64 = 65
+)
 
 func (c *columnBlockCache) dictColSoftCap() int64 {
 	return (c.maxBytes * 3) / 4
@@ -1654,11 +1690,18 @@ func newColumnBlockCache(maxBytes int64) *columnBlockCache {
 		shards[i].tail = columnBlockCacheNoIdx
 		shards[i].freeHead = columnBlockCacheNoIdx
 	}
-	return &columnBlockCache{
+	c := &columnBlockCache{
 		shards:    shards,
 		shardMask: uint64(shardCount - 1),
 		maxBytes:  maxBytes,
+		memSamples: [3]metrics.Sample{
+			{Name: "/memory/classes/total:bytes"},
+			{Name: "/memory/classes/heap/released:bytes"},
+			{Name: "/gc/cycles/total:gc-cycles"},
+		},
 	}
+	c.accessClock.Store(1)
+	return c
 }
 
 var globalColumnBlockCache atomic.Pointer[columnBlockCache]
@@ -1731,12 +1774,15 @@ func (c *columnBlockCache) lookupDictCompact(key columnBlockCompactKey, recordHi
 	if !c.enabled() {
 		return nil, false
 	}
+	if recordHit {
+		c.maybeTrimForMemoryLimit()
+	}
 	shard := &c.shards[c.shardIndexCompact(key)]
 	shard.mu.Lock()
 	idx, ok := shard.entries[key]
 	var dict *columnBlockCachedDict
 	if ok {
-		shard.moveToFrontLocked(idx)
+		shard.moveToFrontLocked(idx, c.accessClock.Add(1))
 		dict = shard.payloads[idx].dict
 		if dict != nil && recordHit {
 			shard.dictHits++
@@ -1766,10 +1812,16 @@ func (c *columnBlockCache) getGranuleCompactWithPartHash(partHash uint64, key co
 	shard.mu.Lock()
 	idx, ok := shard.entries[key]
 	if ok {
-		shard.moveToFrontLocked(idx)
 		granule := shard.payloads[idx].granule
 		if granule != nil {
 			shard.granuleHits++
+			var seq uint64
+			if shard.granuleHits&15 == 0 {
+				seq = c.accessClock.Add(1)
+			} else {
+				seq = c.accessClock.Load()
+			}
+			shard.moveToFrontLocked(idx, seq)
 			shard.mu.Unlock()
 			return granule, true
 		}
@@ -1777,6 +1829,130 @@ func (c *columnBlockCache) getGranuleCompactWithPartHash(partHash uint64, key co
 	shard.granuleMisses++
 	shard.mu.Unlock()
 	return nil, false
+}
+
+// peekGranuleCompactWithPartHash returns a cached granule if resident without
+// recording a miss when absent (used during part-column assembly promotion).
+func (c *columnBlockCache) peekGranuleCompactWithPartHash(partHash uint64, key columnBlockCompactKey) (*columnBlockCachedGranule, bool) {
+	shard := &c.shards[c.shardIndexCompactWithPartHash(partHash, key)]
+	shard.mu.Lock()
+	idx, ok := shard.entries[key]
+	if ok {
+		granule := shard.payloads[idx].granule
+		if granule != nil {
+			shard.mu.Unlock()
+			return granule, true
+		}
+	}
+	shard.mu.Unlock()
+	return nil, false
+}
+
+func (c *columnBlockCache) getPartColCompactWithPartHash(partHash uint64, key columnBlockCompactKey) (*columnBlockCachedGranule, bool) {
+	c.maybeTrimForMemoryLimit()
+	shard := &c.shards[c.shardIndexCompactWithPartHash(partHash, key)]
+	shard.mu.Lock()
+	idx, ok := shard.entries[key]
+	if ok {
+		granule := shard.payloads[idx].granule
+		if granule != nil {
+			shard.granuleHits++
+			shard.moveToFrontLocked(idx, c.accessClock.Add(1))
+			shard.mu.Unlock()
+			return granule, true
+		}
+	}
+	shard.granuleMisses++
+	shard.mu.Unlock()
+	return nil, false
+}
+
+func (c *columnBlockCache) peekPartColCompactWithPartHash(partHash uint64, key columnBlockCompactKey) (*columnBlockCachedGranule, bool) {
+	shard := &c.shards[c.shardIndexCompactWithPartHash(partHash, key)]
+	shard.mu.Lock()
+	idx, ok := shard.entries[key]
+	if ok {
+		granule := shard.payloads[idx].granule
+		if granule != nil {
+			shard.granuleHits++
+			shard.moveToFrontLocked(idx, c.accessClock.Add(1))
+			shard.mu.Unlock()
+			return granule, true
+		}
+	}
+	shard.mu.Unlock()
+	return nil, false
+}
+
+func (c *columnBlockCache) putPartColCompact(key columnBlockCompactKey, entry *columnBlockCachedGranule) bool {
+	if !c.enabled() || entry == nil {
+		return false
+	}
+	key.kind = columnBlockCacheKindPartCol
+	key.granuleIdx = 0
+	return c.putEntryCompact(key, nil, entry, entry.approxBytes)
+}
+
+// deleteGranulesCompact removes individual per-granule entries for a column
+// once superseded by a contiguous part-level column entry so the same column
+// data is not double-stored in the cache budget.
+func (c *columnBlockCache) deleteGranulesCompact(partHash uint64, compactPart columnBlockCompactPartKey, colID uint32, numBlocks int) {
+	if !c.enabled() || numBlocks <= 0 {
+		return
+	}
+	key := columnBlockCompactKey{
+		part:  compactPart,
+		colID: colID,
+		kind:  columnBlockCacheKindGranule,
+	}
+	var totalFreed int64
+	for bi := 0; bi < numBlocks; bi++ {
+		key.granuleIdx = int32(bi)
+		shard := &c.shards[c.shardIndexCompactWithPartHash(partHash, key)]
+		shard.mu.Lock()
+		if idx, exists := shard.entries[key]; exists {
+			b := shard.slots[idx].bytes
+			shard.removeLocked(idx)
+			delete(shard.entries, key)
+			shard.freeSlotLocked(idx)
+			shard.usedBytes -= b
+			totalFreed += b
+		}
+		shard.mu.Unlock()
+	}
+	if totalFreed > 0 {
+		c.usedBytes.Add(-totalFreed)
+	}
+}
+
+// deleteDictModeCompact removes a superseded dictionary mode entry (for
+// example, ValuesByCode after upgrading to ValuesByCode|Forward) so its arena
+// and offset bytes are not double-counted in UsedBytes or colDictState.
+func (c *columnBlockCache) deleteDictModeCompact(compactPart columnBlockCompactPartKey, colID uint32, mode uint8) {
+	if !c.enabled() || mode == 0 {
+		return
+	}
+	key := columnBlockCompactKey{
+		part:     compactPart,
+		colID:    colID,
+		kind:     columnBlockCacheKindDict,
+		dictMode: mode,
+	}
+	shard := &c.shards[c.shardIndexCompact(key)]
+	var freed int64
+	shard.mu.Lock()
+	if idx, exists := shard.entries[key]; exists {
+		freed = shard.slots[idx].bytes
+		shard.removeLocked(idx)
+		delete(shard.entries, key)
+		shard.freeSlotLocked(idx)
+		shard.usedBytes -= freed
+		c.adjustColDictStateUsage(c.lookupColDictState(colID), -freed, -1)
+	}
+	shard.mu.Unlock()
+	if freed > 0 {
+		c.usedBytes.Add(-freed)
+	}
 }
 
 func (c *columnBlockCache) getGranuleCompact(key columnBlockCompactKey) (*columnBlockCachedGranule, bool) {
@@ -1962,7 +2138,7 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 			if d.runeLens.CompareAndSwap(nil, &lens) {
 				shard.slots[idx].bytes += extraBytes
 				shard.usedBytes += extraBytes
-				shard.moveToFrontLocked(idx)
+				shard.moveToFrontLocked(idx, c.accessClock.Add(1))
 				c.adjustColDictStateUsage(colState, extraBytes, 0)
 				shard.mu.Unlock()
 				return lens
@@ -2056,7 +2232,7 @@ func (c *columnBlockCache) getOrBuildDictXXH3HashesCompact(
 			if d.xxh3Hashes.CompareAndSwap(nil, &hashes) {
 				shard.slots[idx].bytes += extraBytes
 				shard.usedBytes += extraBytes
-				shard.moveToFrontLocked(idx)
+				shard.moveToFrontLocked(idx, c.accessClock.Add(1))
 				c.adjustColDictStateUsage(colState, extraBytes, 0)
 				shard.mu.Unlock()
 				return hashes
@@ -2139,6 +2315,7 @@ func (c *columnBlockCache) putEntryCompact(
 		c.rejectedOversize.Add(1)
 		return false
 	}
+	c.maybeTrimForMemoryLimit()
 
 	isDict := key.kind == columnBlockCacheKindDict
 	var colState *columnBlockColDictState
@@ -2165,7 +2342,7 @@ func (c *columnBlockCache) putEntryCompact(
 			target.slots[idx].bytes = entryBytes
 			target.usedBytes += delta
 			c.usedBytes.Add(delta)
-			target.moveToFrontLocked(idx)
+			target.moveToFrontLocked(idx, c.accessClock.Add(1))
 			if isDict {
 				c.adjustColDictStateUsage(colState, delta, 0)
 			}
@@ -2248,7 +2425,7 @@ func (c *columnBlockCache) putEntryCompact(
 		target.usedBytes += entryBytes - oldBytes
 		// entryBytes was already added by reserveBytes; release oldBytes.
 		c.usedBytes.Add(-oldBytes)
-		target.moveToFrontLocked(idx)
+		target.moveToFrontLocked(idx, c.accessClock.Add(1))
 		if isDict {
 			c.adjustColDictStateUsage(colState, entryBytes-oldBytes, 0)
 		}
@@ -2258,6 +2435,7 @@ func (c *columnBlockCache) putEntryCompact(
 	idx := target.allocSlotLocked()
 	target.slots[idx].key = key
 	target.slots[idx].bytes = entryBytes
+	target.slots[idx].lastAccess = c.accessClock.Add(1)
 	target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
 	target.pushFrontLocked(idx)
 	target.entries[key] = idx
@@ -2382,8 +2560,30 @@ func (c *columnBlockCache) evictBytes(
 		var idx int
 		if n == 1 {
 			idx = 0
-		} else {
+		} else if onlyColDict != 0 {
 			idx = int(c.evictHand.Add(1) & c.shardMask)
+		} else {
+			// Power-of-4-choices approximate global LRU: lock-free sample of 4
+			// shards picking the oldest LRU tail timestamp so working-set shifts
+			// evict genuinely cold entries before freshly admitted ones.
+			base := c.evictHand.Add(1)
+			idx = int(base & c.shardMask)
+			bestAccess := c.shards[idx].tailAccess.Load()
+			stride := uint64(1)
+			if n >= 16 {
+				stride = 7 // coprime to power-of-2 shard counts
+			}
+			for k := uint64(1); k < 4; k++ {
+				cand := int((base + k*stride) & c.shardMask)
+				ta := c.shards[cand].tailAccess.Load()
+				if ta == 0 {
+					continue
+				}
+				if bestAccess == 0 || ta < bestAccess {
+					bestAccess = ta
+					idx = cand
+				}
+			}
 		}
 		shardLimit := remaining
 		if n > 1 && onlyColDict == 0 {
@@ -2425,6 +2625,189 @@ func (c *columnBlockCache) evictBytes(
 			c.usedBytes.Add(-shardFreed)
 			c.evictions.Add(shardEvicts)
 			totalFreed += shardFreed
+		}
+	}
+	if totalFreed > 0 && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||
+		c.namespaces.count.Load() > columnBlockCacheInternPruneThresh ||
+		c.cols.count.Load() > columnBlockCacheInternPruneThresh) {
+		c.pruneNeeded.Store(true)
+	}
+	return totalFreed
+}
+
+func (c *columnBlockCache) currentMemLimit() int64 {
+	if c.memLimitFn != nil {
+		return c.memLimitFn()
+	}
+	return debug.SetMemoryLimit(-1)
+}
+
+func (c *columnBlockCache) readRuntimeMemUsageLocked() (runtimeBytes int64, gcCycles uint64, ok bool) {
+	if c.memUsageFn != nil {
+		return c.memUsageFn()
+	}
+	metrics.Read(c.memSamples[:])
+	if c.memSamples[0].Value.Kind() != metrics.KindUint64 ||
+		c.memSamples[1].Value.Kind() != metrics.KindUint64 ||
+		c.memSamples[2].Value.Kind() != metrics.KindUint64 {
+		return 0, 0, false
+	}
+	total := c.memSamples[0].Value.Uint64()
+	released := c.memSamples[1].Value.Uint64()
+	var used uint64
+	if total > released {
+		used = total - released
+	}
+	if used > math.MaxInt64 {
+		used = math.MaxInt64
+	}
+	return int64(used), c.memSamples[2].Value.Uint64(), true
+}
+
+// maybeTrimForMemoryLimit sheds the globally coldest LRU entries when an
+// explicit GOMEMLIMIT is active and Go's runtime memory footprint approaches
+// the soft limit, preventing GC thrashing during memory-intensive query phases
+// while keeping the hot working set resident.
+func (c *columnBlockCache) maybeTrimForMemoryLimit() {
+	if c == nil || c.closed.Load() || c.usedBytes.Load() <= 0 {
+		return
+	}
+	if c.memUsageFn == nil {
+		now := time.Now().UnixNano()
+		last := c.lastMemCheckNS.Load()
+		if now-last < columnBlockCacheMemCheckIntervalNS {
+			return
+		}
+		if !c.lastMemCheckNS.CompareAndSwap(last, now) {
+			return
+		}
+	}
+	limit := c.currentMemLimit()
+	if limit <= 0 || limit == math.MaxInt64 {
+		return
+	}
+	if !c.memTrimMu.TryLock() {
+		return
+	}
+	defer c.memTrimMu.Unlock()
+
+	runtimeUsed, gcCycle, ok := c.readRuntimeMemUsageLocked()
+	if !ok {
+		return
+	}
+	// Wait for at least one GC cycle to complete after a trim so unlinked
+	// cache memory is reclaimed before deciding whether another trim is needed.
+	if c.hasTrimmed.Load() && gcCycle <= c.lastTrimGCCycle.Load() {
+		return
+	}
+	highWater := (limit/100)*columnBlockCacheMemHighWaterPct + ((limit%100)*columnBlockCacheMemHighWaterPct)/100
+	if highWater <= 0 || runtimeUsed <= highWater {
+		return
+	}
+	targetUsed := (limit/100)*columnBlockCacheMemTargetPct + ((limit%100)*columnBlockCacheMemTargetPct)/100
+	excess := runtimeUsed - targetUsed
+	if excess <= 0 {
+		return
+	}
+	minFloor := c.maxBytes / 4
+	if q := limit / 4; q < minFloor {
+		minFloor = q
+	}
+	curCache := c.usedBytes.Load()
+	avail := curCache - minFloor
+	if avail <= 0 {
+		return
+	}
+	if excess > avail {
+		excess = avail
+	}
+	if freed := c.evictColdBytes(excess); freed > 0 {
+		c.lastTrimGCCycle.Store(gcCycle)
+		c.hasTrimmed.Store(true)
+	}
+}
+
+// evictColdBytes evicts up to targetBytes of the globally oldest LRU entries
+// across all shards using a lock-free median tail-timestamp watermark so large
+// pools of small granules are shed in O(1) passes without ever evicting hot
+// entries while colder entries remain in other shards. Must never be called
+// with any shard lock held.
+func (c *columnBlockCache) evictColdBytes(targetBytes int64) int64 {
+	if targetBytes <= 0 || c.closed.Load() {
+		return 0
+	}
+	n := len(c.shards)
+	var totalFreed int64
+	var tails [64]uint64
+	const maxPasses = 64
+	for pass := 0; pass < maxPasses && totalFreed < targetBytes; pass++ {
+		if c.closed.Load() {
+			break
+		}
+		nonEmpty := 0
+		for i := 0; i < n && i < len(tails); i++ {
+			if ta := c.shards[i].tailAccess.Load(); ta > 0 {
+				tails[nonEmpty] = ta
+				nonEmpty++
+			}
+		}
+		if nonEmpty == 0 {
+			break
+		}
+		// Insertion sort the <=64 non-empty tail timestamps on the stack (0 allocs).
+		for i := 1; i < nonEmpty; i++ {
+			v := tails[i]
+			j := i - 1
+			for j >= 0 && tails[j] > v {
+				tails[j+1] = tails[j]
+				j--
+			}
+			tails[j+1] = v
+		}
+		// Use the median tail timestamp as the watermark so at least half of
+		// non-empty shards can shed cold entries in one lock hold without
+		// touching newer working-set entries.
+		watermark := tails[nonEmpty/2]
+
+		var passFreed int64
+		for i := 0; i < n && totalFreed < targetBytes; i++ {
+			ta := c.shards[i].tailAccess.Load()
+			if ta == 0 || ta > watermark {
+				continue
+			}
+			remaining := targetBytes - totalFreed
+			shard := &c.shards[i]
+			shard.mu.Lock()
+			var shardFreed int64
+			var shardEvicts uint64
+			for victimIdx := shard.tail; victimIdx != columnBlockCacheNoIdx && shardFreed < remaining; {
+				if shard.slots[victimIdx].lastAccess > watermark {
+					break
+				}
+				prev := shard.slots[victimIdx].prev
+				victimKey := shard.slots[victimIdx].key
+				victimBytes := shard.slots[victimIdx].bytes
+				shard.removeLocked(victimIdx)
+				delete(shard.entries, victimKey)
+				shard.freeSlotLocked(victimIdx)
+				shard.usedBytes -= victimBytes
+				shardFreed += victimBytes
+				shardEvicts++
+				if victimKey.kind == columnBlockCacheKindDict {
+					c.adjustColDictStateUsage(c.lookupColDictState(victimKey.colID), -victimBytes, -1)
+				}
+				victimIdx = prev
+			}
+			shard.mu.Unlock()
+			if shardFreed > 0 {
+				c.usedBytes.Add(-shardFreed)
+				c.evictions.Add(shardEvicts)
+				totalFreed += shardFreed
+				passFreed += shardFreed
+			}
+		}
+		if passFreed == 0 {
+			break
 		}
 	}
 	if totalFreed > 0 && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||
@@ -2591,6 +2974,7 @@ func (c *columnBlockCache) Clear() {
 		shard.tail = columnBlockCacheNoIdx
 		shard.freeHead = columnBlockCacheNoIdx
 		shard.usedBytes = 0
+		shard.tailAccess.Store(0)
 		shard.mu.Unlock()
 		if freed > 0 {
 			c.usedBytes.Add(-freed)
@@ -2603,6 +2987,8 @@ func (c *columnBlockCache) Clear() {
 	c.namespaces.clear()
 	c.cols.clear()
 	c.pruneColDictStates(nil)
+	c.hasTrimmed.Store(false)
+	c.lastTrimGCCycle.Store(0)
 }
 
 func (c *columnBlockCache) Close() {

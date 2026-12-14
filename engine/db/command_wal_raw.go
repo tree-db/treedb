@@ -11,25 +11,63 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 const (
 	rawKVDirectPayloadPoolMinShift   = 12 // 4 KiB
 	rawKVDirectPayloadPoolMaxShift   = 22 // 4 MiB
 	rawKVDirectPayloadPoolClassCount = rawKVDirectPayloadPoolMaxShift - rawKVDirectPayloadPoolMinShift + 1
+	rawKVDirectPayloadStrongMaxBytes = 16 << 20 // 16 MiB global strong freelist ceiling across classes
+	rawKVDirectPayloadClassMaxBufs   = 8
 )
 
-var rawKVDirectPayloadPools [rawKVDirectPayloadPoolClassCount]sync.Pool
+type rawKVDirectPayloadPoolClassBucket struct {
+	mu   sync.Mutex
+	bufs [][]byte
+	pool sync.Pool
+}
+
+var (
+	rawKVDirectPayloadPools       [rawKVDirectPayloadPoolClassCount]rawKVDirectPayloadPoolClassBucket
+	rawKVDirectPayloadStrongBytes atomic.Int64
+)
+
+func rawKVDirectPayloadClassMaxCount(classCap int) int {
+	if classCap <= 0 {
+		return 0
+	}
+	maxByBudget := rawKVDirectPayloadStrongMaxBytes / classCap
+	if maxByBudget <= 0 {
+		return 0
+	}
+	if maxByBudget > rawKVDirectPayloadClassMaxBufs {
+		return rawKVDirectPayloadClassMaxBufs
+	}
+	return maxByBudget
+}
+
+func tryReserveRawKVDirectPayloadStrongBytes(delta int64) bool {
+	for {
+		cur := rawKVDirectPayloadStrongBytes.Load()
+		if cur+delta > rawKVDirectPayloadStrongMaxBytes {
+			return false
+		}
+		if rawKVDirectPayloadStrongBytes.CompareAndSwap(cur, cur+delta) {
+			return true
+		}
+	}
+}
 
 func rawKVDirectPayloadPoolClass(size int) (idx int, classCap int, ok bool) {
 	if size <= 0 || size > (1<<rawKVDirectPayloadPoolMaxShift) {
@@ -54,7 +92,18 @@ func acquireRawKVDirectPayloadBuf(size int) []byte {
 	if !ok {
 		return nil
 	}
-	if v := rawKVDirectPayloadPools[idx].Get(); v != nil {
+	bucket := &rawKVDirectPayloadPools[idx]
+	bucket.mu.Lock()
+	if n := len(bucket.bufs); n > 0 {
+		buf := bucket.bufs[n-1]
+		bucket.bufs[n-1] = nil
+		bucket.bufs = bucket.bufs[:n-1]
+		rawKVDirectPayloadStrongBytes.Add(-int64(classCap))
+		bucket.mu.Unlock()
+		return buf[:0]
+	}
+	bucket.mu.Unlock()
+	if v := bucket.pool.Get(); v != nil {
 		if buf, ok := v.(*[]byte); ok && buf != nil && cap(*buf) >= size {
 			return (*buf)[:0]
 		}
@@ -71,8 +120,18 @@ func releaseRawKVDirectPayloadBuf(buf []byte) {
 	if idx < 0 || idx >= rawKVDirectPayloadPoolClassCount {
 		return
 	}
-	b := buf[:0]
-	rawKVDirectPayloadPools[idx].Put(&b)
+	buf = buf[:0]
+	bucket := &rawKVDirectPayloadPools[idx]
+	maxCount := rawKVDirectPayloadClassMaxCount(c)
+	bucket.mu.Lock()
+	if len(bucket.bufs) < maxCount && tryReserveRawKVDirectPayloadStrongBytes(int64(c)) {
+		bucket.bufs = append(bucket.bufs, buf)
+		bucket.mu.Unlock()
+		return
+	}
+	bucket.mu.Unlock()
+	overflow := buf
+	bucket.pool.Put(&overflow)
 }
 
 type commandWALBatchIntent struct {
@@ -3694,6 +3753,22 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		baseAppliedLSN = db.meta.AppliedCommandLSN
 		db.mu.RUnlock()
 	}
+	appendPayload := intent.payload
+	appendPayloadCRC := intent.payloadCRC
+	appendHasPayloadCRC := intent.hasPayloadCRC
+	if intent.kind == commitlog.CommandKindRawKVBatch &&
+		(intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV1 ||
+			intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV2) {
+		if scratchCap := commitlog.RawKVBatchCompressedScratchCap(len(appendPayload)); scratchCap > 0 {
+			compScratch := acquireRawKVDirectPayloadBuf(scratchCap)
+			defer releaseRawKVDirectPayloadBuf(compScratch)
+			if compPayload, compressed := commitlog.CompressRawKVBatchPayloadTo(compScratch, appendPayload); compressed {
+				appendPayload = compPayload
+				appendPayloadCRC = 0
+				appendHasPayloadCRC = false
+			}
+		}
+	}
 	if requestTiming != nil {
 		requestTiming.BackendIntentPlanningSerialization += time.Since(planningStart)
 	}
@@ -3712,7 +3787,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	fusedFlushAttempted := false
 	if db.commandJournalPool != nil {
 		lsn, fixedFlushDeferred, err = db.commandJournalPool.AppendCommandOnLane(
-			db.commandJournalPool.NextLaneIndexForAppend(len(intent.payload), sync || intent.capturedDurable || intent.deferredDurableParticipant || intent.durableLaneHint),
+			db.commandJournalPool.NextLaneIndexForAppend(len(appendPayload), sync || intent.capturedDurable || intent.deferredDurableParticipant || intent.durableLaneHint),
 			commitlog.CommandEnvelope{
 				Version:         commitlog.CommandFrameVersionV2,
 				DurabilityClass: class,
@@ -3720,15 +3795,15 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 				Scope:           intent.scope,
 				BaseAppliedLSN:  baseAppliedLSN,
 				PayloadFormat:   intent.payloadFormat,
-				Payload:         intent.payload,
+				Payload:         appendPayload,
 			}, commitlog.CommandAppendOptions{
 				ImmutableHooks:           true,
 				TrustedPayload:           intent.trustedPayload,
 				TrustedNoExternalRIDs:    intent.trustedNoExternalRIDs,
 				RequireNoImplicitBarrier: intent.privateCOWOwner != nil || db.acceptedPrefix.Load() != nil,
 				DeferFixedFlush:          intent.capturedDurable,
-				PayloadCRC:               intent.payloadCRC,
-				HasPayloadCRC:            intent.hasPayloadCRC,
+				PayloadCRC:               appendPayloadCRC,
+				HasPayloadCRC:            appendHasPayloadCRC,
 			}, sync, beforeAppend, afterAppend)
 		poolHandledFlush = true
 	} else if requestTiming == nil && !sync && !intent.capturedDurable && !deferCapturedFixed {
@@ -3739,15 +3814,15 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 			Scope:           intent.scope,
 			BaseAppliedLSN:  baseAppliedLSN,
 			PayloadFormat:   intent.payloadFormat,
-			Payload:         intent.payload,
+			Payload:         appendPayload,
 		}, commitlog.CommandAppendOptions{
 			ImmutableHooks:         true,
 			TrustedPayload:         intent.trustedPayload,
 			TrustedNoExternalRIDs:  intent.trustedNoExternalRIDs,
 			DeferFixedFlush:        false,
 			DeferRotationNamespace: false,
-			PayloadCRC:             intent.payloadCRC,
-			HasPayloadCRC:          intent.hasPayloadCRC,
+			PayloadCRC:             appendPayloadCRC,
+			HasPayloadCRC:          appendHasPayloadCRC,
 		}, true, false, beforeAppend, afterAppend)
 	} else {
 		lsn, fixedFlushDeferred, err = db.commandJournal.AppendCommandObservedWithOptions(commitlog.CommandEnvelope{
@@ -3757,15 +3832,15 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 			Scope:           intent.scope,
 			BaseAppliedLSN:  baseAppliedLSN,
 			PayloadFormat:   intent.payloadFormat,
-			Payload:         intent.payload,
+			Payload:         appendPayload,
 		}, commitlog.CommandAppendOptions{
 			ImmutableHooks:         true,
 			TrustedPayload:         intent.trustedPayload,
 			TrustedNoExternalRIDs:  intent.trustedNoExternalRIDs,
 			DeferFixedFlush:        deferCapturedFixed,
 			DeferRotationNamespace: deferCapturedFixed && !durabilitycut.Enabled() && db.commandJournal.CanShareFixedWriter(),
-			PayloadCRC:             intent.payloadCRC,
-			HasPayloadCRC:          intent.hasPayloadCRC,
+			PayloadCRC:             appendPayloadCRC,
+			HasPayloadCRC:          appendHasPayloadCRC,
 		}, beforeAppend, afterAppend)
 	}
 	var appendElapsed time.Duration

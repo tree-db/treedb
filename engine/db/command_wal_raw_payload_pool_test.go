@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"runtime"
 	"testing"
 
 	"treedb.dev/internal/commitlog"
@@ -79,5 +80,23 @@ func TestRawKVBatchPayloadPlanFlagsAndEncodeTo(t *testing.T) {
 	}
 	if planRID.AllSetOps || !planRID.HasExternalRIDOp {
 		t.Fatalf("unexpected rid flags: AllSetOps=%v HasExternalRIDOp=%v", planRID.AllSetOps, planRID.HasExternalRIDOp)
+	}
+}
+
+func BenchmarkRawKVDirectPayloadPoolAcquireReleaseWithGC(b *testing.B) {
+	const size = 2520006
+	buf := acquireRawKVDirectPayloadBuf(size)
+	releaseRawKVDirectPayloadBuf(buf)
+	runtime.GC()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i > 0 && i%64 == 0 {
+			b.StopTimer()
+			runtime.GC()
+			b.StartTimer()
+		}
+		p := acquireRawKVDirectPayloadBuf(size)
+		releaseRawKVDirectPayloadBuf(p)
 	}
 }

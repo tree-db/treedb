@@ -23,15 +23,30 @@ func commandWALFileSyncCalls(t *testing.T, d *DB) uint64 {
 	return n
 }
 
-func seedRelaxedRotatedCommandWAL(t *testing.T, d *DB, numBatches, keysPerBatch int, fill byte) []byte {
+func relaxedRotatedCommandWALTestValue(fill byte, keyIdx int) []byte {
+	// Generate deterministic incompressible bytes so each 16-key batch exceeds
+	// the 64 KiB WAL rotation threshold even with RawKVBatch WAL compression.
+	val := make([]byte, 1024)
+	state := (uint64(fill) << 56) ^ (uint64(keyIdx+1) * 0x9e3779b97f4a7c15) ^ 0x243f6a8885a308d3
+	for off := 0; off < len(val); off += 8 {
+		state += 0x9e3779b97f4a7c15
+		z := state
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		binary.LittleEndian.PutUint64(val[off:off+8], z^(z>>31))
+	}
+	return val
+}
+
+func seedRelaxedRotatedCommandWAL(t *testing.T, d *DB, numBatches, keysPerBatch int, fill byte) {
 	t.Helper()
-	val := bytes.Repeat([]byte{fill}, 1024)
 	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
 		b := d.NewBatch()
 		for i := 0; i < keysPerBatch; i++ {
+			idx := batchIdx*keysPerBatch + i
 			var k [8]byte
-			binary.BigEndian.PutUint64(k[:], uint64(batchIdx*keysPerBatch+i))
-			if err := b.Set(k[:], val); err != nil {
+			binary.BigEndian.PutUint64(k[:], uint64(idx))
+			if err := b.Set(k[:], relaxedRotatedCommandWALTestValue(fill, idx)); err != nil {
 				t.Fatalf("Set: %v", err)
 			}
 		}
@@ -42,7 +57,6 @@ func seedRelaxedRotatedCommandWAL(t *testing.T, d *DB, numBatches, keysPerBatch 
 			t.Fatalf("Close batch %d: %v", batchIdx, err)
 		}
 	}
-	return val
 }
 
 func TestCloseCommandWALCheckpointPrefixSkipsCoveredRotationSyncs(t *testing.T) {
@@ -71,7 +85,7 @@ func TestCloseCommandWALCheckpointPrefixSkipsCoveredRotationSyncs(t *testing.T) 
 
 	const numBatches = 16
 	const keysPerBatch = 16
-	val := seedRelaxedRotatedCommandWAL(t, d, numBatches, keysPerBatch, 'r')
+	seedRelaxedRotatedCommandWAL(t, d, numBatches, keysPerBatch, 'r')
 
 	// Verify multiple rotated WAL segments accumulated in dependency debt before Checkpoint.
 	if !d.commandWALDebt.hasPhysicalDependenciesThrough(d.CommandWALNextLSN() - 1) {
@@ -104,7 +118,7 @@ func TestCloseCommandWALCheckpointPrefixSkipsCoveredRotationSyncs(t *testing.T) 
 		if err != nil {
 			t.Fatalf("Get(%d): %v", idx, err)
 		}
-		if !bytes.Equal(got, val) {
+		if !bytes.Equal(got, relaxedRotatedCommandWALTestValue('r', idx)) {
 			t.Fatalf("Get(%d) mismatch", idx)
 		}
 	}

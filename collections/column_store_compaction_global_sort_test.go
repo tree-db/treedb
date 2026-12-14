@@ -459,12 +459,14 @@ func TestCompactSortBucketIncrementalEstimatedBytes(t *testing.T) {
 		{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64},
 		{Name: "tag", Path: "tag", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: true},
 		{Name: "ok", Path: "ok", ValueType: ColumnStoreValueBool},
+		{Name: "i16", Path: "i16", ValueType: ColumnStoreValueInt16},
+		{Name: "u8", Path: "u8", ValueType: ColumnStoreValueUint8},
 	}
 	src := newCompactSortBucket(specs, 4)
 	for i := 0; i < 4; i++ {
 		id := []byte(fmt.Sprintf("r-%d", i))
 		src.idArena = append(src.idArena, id...)
-		src.idOffsets = append(src.idOffsets, len(src.idArena))
+		src.idOffsets = append(src.idOffsets, uint32(len(src.idArena)))
 		src.cols[0].i64 = append(src.cols[0].i64, int64(i))
 		if i == 2 {
 			src.cols[1].ensureFlags(i)
@@ -475,23 +477,24 @@ func TestCompactSortBucketIncrementalEstimatedBytes(t *testing.T) {
 				src.cols[1].flags = append(src.cols[1].flags, compactFlagPresent)
 			}
 			s := fmt.Sprintf("val-%d", i%2)
-			code, ok := src.cols[1].dictMap[s]
-			if !ok {
-				code = uint32(len(src.cols[1].dict))
-				src.cols[1].dict = append(src.cols[1].dict, s)
-				src.cols[1].dictBytes += int64(len(s)) + 16
-				src.cols[1].dictMap[s] = code
+			code, _, err := src.cols[1].strDict.intern([]byte(s))
+			if err != nil {
+				t.Fatalf("intern: %v", err)
 			}
 			src.cols[1].codes = append(src.cols[1].codes, code)
 		}
 		src.cols[2].bools = append(src.cols[2].bools, i%2 == 0)
+		src.cols[3].i16 = append(src.cols[3].i16, int16(-i*10))
+		src.cols[4].u8 = append(src.cols[4].u8, uint8(i*3))
 		src.rows++
 	}
 	src.recomputeEstimatedBytes()
 
 	dst := newCompactSortBucket(specs, 0)
 	for i := 0; i < src.rows; i++ {
-		dst.appendRowFrom(src, i)
+		if err := dst.appendRowFrom(src, i); err != nil {
+			t.Fatalf("appendRowFrom(%d): %v", i, err)
+		}
 		inc := dst.estimatedBytes()
 		recomp := dst.recomputeEstimatedBytes()
 		if inc != recomp {

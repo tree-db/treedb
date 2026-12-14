@@ -41,6 +41,7 @@ type ReadPathStats struct {
 type GetManyReadStats struct {
 	CallsTotal          uint64
 	GroupedCallsTotal   uint64
+	AMACCallsTotal      uint64
 	FallbackCallsTotal  uint64
 	LeafGroupsTotal     uint64
 	LeafGroupItemsTotal uint64
@@ -65,11 +66,12 @@ const treeGetManyStatStripeCount = 16
 type treeGetManyStatStripe struct {
 	callsTotal          atomic.Uint64
 	groupedCallsTotal   atomic.Uint64
+	amacCallsTotal      atomic.Uint64
 	fallbackCallsTotal  atomic.Uint64
 	leafGroupsTotal     atomic.Uint64
 	leafGroupItemsTotal atomic.Uint64
 	leafLoadsSavedTotal atomic.Uint64
-	_                   [16]byte // pad to 64-byte cache line
+	_                   [8]byte // pad to 64-byte cache line
 }
 
 var treePointDescentsTotal atomic.Uint64
@@ -106,6 +108,7 @@ func GetManyReadStatsSnapshot() GetManyReadStats {
 		s := &treeGetManyStatStripes[i]
 		st.CallsTotal += s.callsTotal.Load()
 		st.GroupedCallsTotal += s.groupedCallsTotal.Load()
+		st.AMACCallsTotal += s.amacCallsTotal.Load()
 		st.FallbackCallsTotal += s.fallbackCallsTotal.Load()
 		st.LeafGroupsTotal += s.leafGroupsTotal.Load()
 		st.LeafGroupItemsTotal += s.leafGroupItemsTotal.Load()
@@ -1705,6 +1708,17 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 	}
 	if len(keys) < getManyLeafGroupMinKeys {
 		statShard.fallbackCallsTotal.Add(1)
+		if len(keys) >= amacMinKeys && t.pager != nil && !t.pager.VerifyOnRead() {
+			var usedAMAC bool
+			var err error
+			arena, usedAMAC, err = t.getManyAppendAMAC(keys, out, arena, 0, statShard)
+			if usedAMAC || err != nil {
+				return arena, err
+			}
+			// If AMAC warmed key 0 and ran scalar fallback for remaining keys,
+			// getManyAppendAMAC already completed all keys.
+			return arena, nil
+		}
 		return t.getManyAppendFallbackFrom(keys, out, arena, 0, t.pager != nil && t.pager.VerifyOnRead())
 	}
 	verifyAlways := false
@@ -1732,6 +1746,14 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 			if err != nil {
 				return arena, err
 			}
+			if !verifyAlways && len(keys)-(i+1) >= amacMinKeys {
+				var usedAMAC bool
+				arena, usedAMAC, err = t.getManyAppendAMAC(keys, out, arena, i+1, statShard)
+				if usedAMAC || err != nil {
+					return arena, err
+				}
+				return arena, nil
+			}
 			return t.getManyAppendFallbackFrom(keys, out, arena, i+1, verifyAlways)
 		}
 		firstRef = ref
@@ -1755,30 +1777,40 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 		scratch.groups[groupIdx].first = probeIdx
 		scratch.groups[groupIdx].count++
 	}
-	for i := firstIdx + 1; i < len(keys); i++ {
-		key := keys[i]
-		ref, groupable, err := t.findLeafRefForGetMany(key, verifyAlways)
-		if err == ErrKeyNotFound {
-			out[i] = nil
-			continue
-		}
-		if err != nil {
-			return arena, err
-		}
-		if !groupable {
-			statShard.fallbackCallsTotal.Add(1)
-			return t.getManyAppendFallbackFrom(keys, out, arena, firstIdx, verifyAlways)
-		}
+	nonGroupable, usedAMAC, err := t.amacPopulateLeafGroups(keys, firstIdx+1, scratch, out, false, verifyAlways, statShard)
+	if err != nil {
+		return arena, err
+	}
+	if nonGroupable {
+		statShard.fallbackCallsTotal.Add(1)
+		return t.getManyAppendFallbackFrom(keys, out, arena, firstIdx, verifyAlways)
+	}
+	if !usedAMAC {
+		for i := firstIdx + 1; i < len(keys); i++ {
+			key := keys[i]
+			ref, groupable, err := t.findLeafRefForGetMany(key, verifyAlways)
+			if err == ErrKeyNotFound {
+				out[i] = nil
+				continue
+			}
+			if err != nil {
+				return arena, err
+			}
+			if !groupable {
+				statShard.fallbackCallsTotal.Add(1)
+				return t.getManyAppendFallbackFrom(keys, out, arena, firstIdx, verifyAlways)
+			}
 
-		groupIdx := scratch.getOrAddGroup(ref)
-		probeIdx := len(scratch.probes)
-		scratch.probes = append(scratch.probes, getManyLeafProbe{
-			key:      key,
-			outIndex: i,
-			next:     scratch.groups[groupIdx].first,
-		})
-		scratch.groups[groupIdx].first = probeIdx
-		scratch.groups[groupIdx].count++
+			groupIdx := scratch.getOrAddGroup(ref)
+			probeIdx := len(scratch.probes)
+			scratch.probes = append(scratch.probes, getManyLeafProbe{
+				key:      key,
+				outIndex: i,
+				next:     scratch.groups[groupIdx].first,
+			})
+			scratch.groups[groupIdx].first = probeIdx
+			scratch.groups[groupIdx].count++
+		}
 	}
 	if len(scratch.groups) == 0 {
 		return arena, nil
@@ -1792,6 +1824,7 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 	}
 
 	for i := range scratch.groups {
+		amacPrefetchNextGroup(t, scratch, i+1)
 		g := &scratch.groups[i]
 		var n node.Node
 		lease, err := t.loadLeafNodeForGetMany(&n, g.ref, verifyAlways)
@@ -1833,6 +1866,13 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 	}
 	if len(keys) < getManyLeafGroupMinKeys {
 		statShard.fallbackCallsTotal.Add(1)
+		if len(keys) >= amacMinKeys && t.pager != nil && !t.pager.VerifyOnRead() {
+			usedAMAC, err := t.getManyViewAMAC(keys, 0, fn, statShard)
+			if usedAMAC || err != nil {
+				return err
+			}
+			return nil
+		}
 		return t.getManyViewDirect(keys, fn)
 	}
 	verifyAlways := false
@@ -1867,6 +1907,17 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 					putLeafRefPageScratch(pointerScratch)
 				}
 				return err
+			}
+			if pointerScratch != nil {
+				putLeafRefPageScratch(pointerScratch)
+				pointerScratch = nil
+			}
+			if !verifyAlways && len(keys)-(i+1) >= amacMinKeys {
+				usedAMAC, err := t.getManyViewAMAC(keys, i+1, fn, statShard)
+				if usedAMAC || err != nil {
+					return err
+				}
+				return nil
 			}
 			for j := i + 1; j < len(keys); j++ {
 				keyVerifyAlways := t.pager != nil && t.pager.VerifyOnRead()
@@ -1909,35 +1960,50 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		scratch.groups[groupIdx].count++
 		scratch.present[firstIdx] = true
 	}
-	for i := firstIdx + 1; i < len(keys); i++ {
-		key := keys[i]
-		ref, groupable, err := t.findLeafRefForGetMany(key, verifyAlways)
-		if err == ErrKeyNotFound {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if !groupable {
-			statShard.fallbackCallsTotal.Add(1)
-			for j := 0; j < firstIdx; j++ {
-				if err := fn(j, keys[j], nil, false); err != nil {
-					return err
-				}
+	nonGroupable, usedAMAC, err := t.amacPopulateLeafGroups(keys, firstIdx+1, scratch, nil, true, verifyAlways, statShard)
+	if err != nil {
+		return err
+	}
+	if nonGroupable {
+		statShard.fallbackCallsTotal.Add(1)
+		for j := 0; j < firstIdx; j++ {
+			if err := fn(j, keys[j], nil, false); err != nil {
+				return err
 			}
-			return t.getManyViewDirectFrom(keys, firstIdx, fn)
 		}
+		return t.getManyViewDirectFrom(keys, firstIdx, fn)
+	}
+	if !usedAMAC {
+		for i := firstIdx + 1; i < len(keys); i++ {
+			key := keys[i]
+			ref, groupable, err := t.findLeafRefForGetMany(key, verifyAlways)
+			if err == ErrKeyNotFound {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !groupable {
+				statShard.fallbackCallsTotal.Add(1)
+				for j := 0; j < firstIdx; j++ {
+					if err := fn(j, keys[j], nil, false); err != nil {
+						return err
+					}
+				}
+				return t.getManyViewDirectFrom(keys, firstIdx, fn)
+			}
 
-		groupIdx := scratch.getOrAddGroup(ref)
-		probeIdx := len(scratch.probes)
-		scratch.probes = append(scratch.probes, getManyLeafProbe{
-			key:      key,
-			outIndex: i,
-			next:     scratch.groups[groupIdx].first,
-		})
-		scratch.groups[groupIdx].first = probeIdx
-		scratch.groups[groupIdx].count++
-		scratch.present[i] = true
+			groupIdx := scratch.getOrAddGroup(ref)
+			probeIdx := len(scratch.probes)
+			scratch.probes = append(scratch.probes, getManyLeafProbe{
+				key:      key,
+				outIndex: i,
+				next:     scratch.groups[groupIdx].first,
+			})
+			scratch.groups[groupIdx].first = probeIdx
+			scratch.groups[groupIdx].count++
+			scratch.present[i] = true
+		}
 	}
 
 	var pointerScratch *leafRefPageScratch
@@ -1952,6 +2018,7 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		}
 
 		for i := range scratch.groups {
+			amacPrefetchNextGroup(t, scratch, i+1)
 			g := &scratch.groups[i]
 			var n node.Node
 			lease, err := t.loadLeafNodeForGetMany(&n, g.ref, verifyAlways)

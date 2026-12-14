@@ -913,10 +913,10 @@ func flipMKCmp(op mkCmpOp) mkCmpOp {
 type mkStrRepr uint8
 
 const (
-	mkStrReprFlatDict mkStrRepr = iota // DictArena + DictOffsets + DictCodes
-	mkStrReprDictBytes                 // DictBytes + DictCodes
-	mkStrReprDictStr                   // Dict + DictCodes
-	mkStrReprFlatStr                   // Strings
+	mkStrReprFlatDict  mkStrRepr = iota // DictArena + DictOffsets + DictCodes
+	mkStrReprDictBytes                  // DictBytes + DictCodes
+	mkStrReprDictStr                    // Dict + DictCodes
+	mkStrReprFlatStr                    // Strings
 )
 
 type mkBatchStrCol struct {

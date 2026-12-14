@@ -1447,6 +1447,365 @@ func appendMKCaseValWithHash(dst []byte, nullMask []byte, keyIdx int, cv *mkCase
 	}
 }
 
+// ============================================================================
+// Per-Batch Hoisted Key Binder (Eliminates Per-Row Struct/Null/Repr Checks)
+// ============================================================================
+
+type mkBoundKeyKind uint8
+
+const (
+	mkBoundGeneral mkBoundKeyKind = iota
+	mkBoundInt64NN
+	mkBoundFlatDictStrNNHash
+	mkBoundFlatDictStrNN
+	mkBoundCaseEqFlatDictOrConstNN
+)
+
+type mkBoundKey struct {
+	kind mkBoundKeyKind
+
+	// mkBoundInt64NN
+	ints []int64
+
+	// mkBoundFlatDictStrNN / mkBoundFlatDictStrNNHash / CASE flat-dict branch
+	codes  []int64
+	arena  []byte
+	offs   []uint32
+	hashes []uint64
+	uDict  uint64
+
+	// mkBoundCaseEqFlatDictOrConstNN (1-branch non-null eq1/eq2 CASE)
+	isEq2      bool
+	eq0        []int64
+	eq1        []int64
+	v0, v1     int64
+	thenIsCol  bool   // true: then uses codes/arena/offs/hashes, else uses constBytes/constHash
+	hasHashes  bool   // true: len(hashes) >= int(uDict)
+	constBytes []byte // const branch bytes
+	constHash  uint64 // precomputed xxh3 hash of constBytes
+}
+
+func bindMKBatchKeys(
+	dst []mkBoundKey,
+	plan *mkPlan,
+	cols []collections.ProjectedColumnSlice,
+	strCols []mkBatchStrCol,
+	caseConjNN [][]bool,
+	rows int,
+) []mkBoundKey {
+	n := len(plan.keys)
+	if cap(dst) < n {
+		dst = make([]mkBoundKey, n)
+	} else {
+		dst = dst[:n]
+	}
+	for ki := 0; ki < n; ki++ {
+		ks := &plan.keys[ki]
+		bk := mkBoundKey{kind: mkBoundGeneral}
+		switch ks.kind {
+		case mkKeyDirectInt64:
+			col := &cols[ks.slot]
+			if col.Valid == nil && col.Missing == nil && len(col.Int64s) >= rows {
+				bk = mkBoundKey{
+					kind: mkBoundInt64NN,
+					ints: col.Int64s[:rows],
+				}
+			}
+		case mkKeyDirectString:
+			sc := &strCols[ks.slot]
+			if sc.repr == mkStrReprFlatDict && !sc.nullable && len(sc.dictCodes) >= rows && len(sc.dictOffsets) > 1 {
+				dLen := len(sc.dictOffsets) - 1
+				if len(sc.dictHashes) >= dLen {
+					bk = mkBoundKey{
+						kind:   mkBoundFlatDictStrNNHash,
+						codes:  sc.dictCodes[:rows],
+						arena:  sc.dictArena,
+						offs:   sc.dictOffsets[:dLen+1],
+						hashes: sc.dictHashes[:dLen],
+						uDict:  uint64(dLen),
+					}
+				} else {
+					bk = mkBoundKey{
+						kind:  mkBoundFlatDictStrNN,
+						codes: sc.dictCodes[:rows],
+						arena: sc.dictArena,
+						offs:  sc.dictOffsets[:dLen+1],
+						uDict: uint64(dLen),
+					}
+				}
+			}
+		case mkKeyCase:
+			if len(ks.branches) == 1 && caseConjNN[ki][0] {
+				br := &ks.branches[0]
+				if br.isSimpleEq1 || br.isSimpleEq2 {
+					tv := &br.thenVal
+					ev := &ks.elseVal
+					if tv.kind == mkCaseValColString && ev.kind == mkCaseValConstString {
+						sc := &strCols[tv.slot]
+						if sc.repr == mkStrReprFlatDict && !sc.nullable && len(sc.dictCodes) >= rows && len(sc.dictOffsets) > 1 {
+							dLen := len(sc.dictOffsets) - 1
+							bk = mkBoundKey{
+								kind:       mkBoundCaseEqFlatDictOrConstNN,
+								isEq2:      br.isSimpleEq2,
+								eq0:        cols[br.eqSlot0].Int64s[:rows],
+								v0:         br.eqVal0,
+								thenIsCol:  true,
+								codes:      sc.dictCodes[:rows],
+								arena:      sc.dictArena,
+								offs:       sc.dictOffsets[:dLen+1],
+								uDict:      uint64(dLen),
+								constBytes: ev.strBytes,
+								constHash:  ev.strHash,
+							}
+							if br.isSimpleEq2 {
+								bk.eq1 = cols[br.eqSlot1].Int64s[:rows]
+								bk.v1 = br.eqVal1
+							}
+							if len(sc.dictHashes) >= dLen {
+								bk.hashes = sc.dictHashes[:dLen]
+								bk.hasHashes = true
+							}
+						}
+					} else if tv.kind == mkCaseValConstString && ev.kind == mkCaseValColString {
+						sc := &strCols[ev.slot]
+						if sc.repr == mkStrReprFlatDict && !sc.nullable && len(sc.dictCodes) >= rows && len(sc.dictOffsets) > 1 {
+							dLen := len(sc.dictOffsets) - 1
+							bk = mkBoundKey{
+								kind:       mkBoundCaseEqFlatDictOrConstNN,
+								isEq2:      br.isSimpleEq2,
+								eq0:        cols[br.eqSlot0].Int64s[:rows],
+								v0:         br.eqVal0,
+								thenIsCol:  false,
+								codes:      sc.dictCodes[:rows],
+								arena:      sc.dictArena,
+								offs:       sc.dictOffsets[:dLen+1],
+								uDict:      uint64(dLen),
+								constBytes: tv.strBytes,
+								constHash:  tv.strHash,
+							}
+							if br.isSimpleEq2 {
+								bk.eq1 = cols[br.eqSlot1].Int64s[:rows]
+								bk.v1 = br.eqVal1
+							}
+							if len(sc.dictHashes) >= dLen {
+								bk.hashes = sc.dictHashes[:dLen]
+								bk.hasHashes = true
+							}
+						}
+					}
+				}
+			}
+		}
+		dst[ki] = bk
+	}
+	return dst
+}
+
+// encodeAndHashMKRowKeyBound is the hoisted per-batch fast path for
+// encodeAndHashMKRowKey, avoiding per-row ProjectedColumnSlice indexing,
+// null-bitmap checks, and representation dispatch for non-null int64,
+// flat-dict string, and 1-branch eq1/eq2 CASE keys.
+func encodeAndHashMKRowKeyBound(
+	dst []byte,
+	boundKeys []mkBoundKey,
+	plan *mkPlan,
+	cols []collections.ProjectedColumnSlice,
+	strCols []mkBatchStrCol,
+	caseConjNonNull [][]bool,
+	r int,
+) ([]byte, uint64) {
+	nb := plan.nullBytes
+	if cap(dst) < nb {
+		dst = make([]byte, nb)
+	} else {
+		dst = dst[:nb]
+		if nb == 1 {
+			dst[0] = 0
+		} else {
+			clear(dst)
+		}
+	}
+	h := mkHashInit
+	for ki := range boundKeys {
+		bk := &boundKeys[ki]
+		var eh uint64
+		switch bk.kind {
+		case mkBoundInt64NN:
+			v := bk.ints[r]
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(v))
+			eh = uint64(v)
+		case mkBoundFlatDictStrNNHash:
+			code := bk.codes[r]
+			if uint64(code) < bk.uDict {
+				b := bk.arena[bk.offs[code]:bk.offs[code+1]]
+				dst = appendMKStrBytes(dst, b)
+				eh = bk.hashes[code]
+			} else {
+				dst[ki>>3] |= 1 << uint(ki&7)
+				eh = mkHashNullVal
+			}
+		case mkBoundFlatDictStrNN:
+			code := bk.codes[r]
+			if uint64(code) < bk.uDict {
+				b := bk.arena[bk.offs[code]:bk.offs[code+1]]
+				dst = appendMKStrBytes(dst, b)
+				eh = radixHashStrBytes(b)
+			} else {
+				dst[ki>>3] |= 1 << uint(ki&7)
+				eh = mkHashNullVal
+			}
+		case mkBoundCaseEqFlatDictOrConstNN:
+			var hit bool
+			if bk.isEq2 {
+				hit = bk.eq0[r] == bk.v0 && bk.eq1[r] == bk.v1
+			} else {
+				hit = bk.eq0[r] == bk.v0
+			}
+			if hit == bk.thenIsCol {
+				code := bk.codes[r]
+				if uint64(code) < bk.uDict {
+					b := bk.arena[bk.offs[code]:bk.offs[code+1]]
+					dst = appendMKStrBytes(dst, b)
+					if bk.hasHashes {
+						eh = bk.hashes[code]
+					} else {
+						eh = radixHashStrBytes(b)
+					}
+				} else {
+					dst[ki>>3] |= 1 << uint(ki&7)
+					eh = mkHashNullVal
+				}
+			} else {
+				if len(bk.constBytes) == 0 {
+					dst = append(dst, 0)
+				} else {
+					dst = appendMKStrBytes(dst, bk.constBytes)
+				}
+				eh = bk.constHash
+			}
+		default:
+			dst, eh = encodeSingleMKKeyGeneral(dst, nb, ki, &plan.keys[ki], cols, strCols, caseConjNonNull, r)
+		}
+		h = mkMixKeyHash(h, eh)
+	}
+	return dst, fmix64(h)
+}
+
+func encodeSingleMKKeyGeneral(
+	dst []byte,
+	nb int,
+	ki int,
+	ks *mkKeySpec,
+	cols []collections.ProjectedColumnSlice,
+	strCols []mkBatchStrCol,
+	caseConjNonNull [][]bool,
+	r int,
+) ([]byte, uint64) {
+	switch ks.kind {
+	case mkKeyDirectInt64:
+		col := &cols[ks.slot]
+		if col.Valid == nil && col.Missing == nil {
+			v := col.Int64s[r]
+			return binary.LittleEndian.AppendUint64(dst, uint64(v)), uint64(v)
+		}
+		if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) || r >= len(col.Int64s) {
+			dst[ki>>3] |= 1 << uint(ki&7)
+			return dst, mkHashNullVal
+		}
+		v := col.Int64s[r]
+		return binary.LittleEndian.AppendUint64(dst, uint64(v)), uint64(v)
+	case mkKeyDirectBool:
+		col := &cols[ks.slot]
+		if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) || r >= len(col.Bools) {
+			dst[ki>>3] |= 1 << uint(ki&7)
+			return dst, mkHashNullVal
+		}
+		if col.Bools[r] {
+			return append(dst, 1), mkHashBoolTrue
+		}
+		return append(dst, 0), mkHashBoolFalse
+	case mkKeyDirectString:
+		sc := &strCols[ks.slot]
+		b, s, useStr, sh, ok := sc.readWithHash(r)
+		if !ok {
+			dst[ki>>3] |= 1 << uint(ki&7)
+			return dst, mkHashNullVal
+		}
+		if !useStr {
+			return appendMKStrBytes(dst, b), sh
+		}
+		dst = appendUvarintFast(dst, uint64(len(s)))
+		return append(dst, s...), sh
+	case mkKeyConst:
+		return appendMKCaseValWithHash(dst, dst[:nb], ki, &ks.constVal, cols, strCols, r)
+	case mkKeyCase:
+		var chosen *mkCaseVal
+		nn := caseConjNonNull[ki]
+		if len(ks.branches) == 1 && nn[0] {
+			br := &ks.branches[0]
+			var hit bool
+			if br.isSimpleEq2 {
+				hit = cols[br.eqSlot0].Int64s[r] == br.eqVal0 && cols[br.eqSlot1].Int64s[r] == br.eqVal1
+			} else if br.isSimpleEq1 {
+				hit = cols[br.eqSlot0].Int64s[r] == br.eqVal0
+			} else {
+				hit = evalMKFastConjNonNull(cols, br.fastConj, r)
+			}
+			if hit {
+				chosen = &br.thenVal
+			} else {
+				chosen = &ks.elseVal
+			}
+		} else {
+			chosen = &ks.elseVal
+			for bi := range ks.branches {
+				br := &ks.branches[bi]
+				if br.fastConj != nil {
+					if nn[bi] {
+						if evalMKFastConjNonNull(cols, br.fastConj, r) {
+							chosen = &br.thenVal
+							break
+						}
+					} else if evalMKFastConj(cols, br.fastConj, r) {
+						chosen = &br.thenVal
+						break
+					}
+				} else if evalMKCondTri(cols, strCols, br.cond, r) == 1 {
+					chosen = &br.thenVal
+					break
+				}
+			}
+		}
+		switch chosen.kind {
+		case mkCaseValConstString:
+			if len(chosen.strBytes) == 0 {
+				return append(dst, 0), chosen.strHash
+			}
+			return appendMKStrBytes(dst, chosen.strBytes), chosen.strHash
+		case mkCaseValColString:
+			sc := &strCols[chosen.slot]
+			if sc.repr == mkStrReprFlatDict && !sc.nullable {
+				code := sc.dictCodes[r]
+				if uint64(code) < uint64(len(sc.dictOffsets)-1) {
+					b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
+					dst = appendMKStrBytes(dst, b)
+					if uint64(code) < uint64(len(sc.dictHashes)) {
+						return dst, sc.dictHashes[code]
+					}
+					return dst, radixHashStrBytes(b)
+				}
+				dst[ki>>3] |= 1 << uint(ki&7)
+				return dst, mkHashNullVal
+			}
+			return appendMKCaseValWithHash(dst, dst[:nb], ki, chosen, cols, strCols, r)
+		default:
+			return appendMKCaseValWithHash(dst, dst[:nb], ki, chosen, cols, strCols, r)
+		}
+	default:
+		return dst, mkHashNullVal
+	}
+}
+
 // encodeMKRowKey encodes all K composite keys for row r into dst[:0], returning
 // the encoded slice (which may reallocate only if dst capacity is exceeded).
 func encodeMKRowKey(
@@ -2188,7 +2547,25 @@ func (pb *mkPartBuf) ensureSpace(need int, largeSlabOK bool, maxMem int64, curMe
 }
 
 func (pb *mkPartBuf) appendCountStarRec(h uint64, keyBytes []byte, cnt uint64, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
-	need := 8 + binary.MaxVarintLen64 + len(keyBytes) + binary.MaxVarintLen64
+	kl := len(keyBytes)
+	if kl < 0x80 && cnt < 0x80 {
+		recSize := 10 + kl
+		if pb.cur == nil || cap(pb.cur.data)-len(pb.cur.data) < recSize {
+			if !pb.ensureSpace(recSize, largeSlabOK, maxMem, curMem, peakMem) {
+				return false
+			}
+		}
+		off := len(pb.cur.data)
+		b := pb.cur.data[:off+recSize]
+		binary.LittleEndian.PutUint64(b[off:off+8], h)
+		b[off+8] = byte(kl)
+		copy(b[off+9:off+9+kl], keyBytes)
+		b[off+9+kl] = byte(cnt)
+		pb.cur.data = b
+		pb.count++
+		return true
+	}
+	need := 8 + binary.MaxVarintLen64 + kl + binary.MaxVarintLen64
 	if pb.cur == nil || cap(pb.cur.data)-len(pb.cur.data) < need {
 		if !pb.ensureSpace(need, largeSlabOK, maxMem, curMem, peakMem) {
 			return false
@@ -2304,7 +2681,7 @@ func (t *mkLocalTable) findOrInsert(h uint64, keyBytes []byte) (idx int, isNew b
 			gi := int((b & 0x00FFFFFF) - 1)
 			if t.hashes[gi] == h {
 				s, e := t.keyOffs[gi], t.keyOffs[gi+1]
-				if bytes.Equal(t.keyArena[s:e], keyBytes) {
+				if int(e-s) == len(keyBytes) && dictEvalBytesEqualSameLen(t.keyArena[s:e], keyBytes) {
 					return gi, false
 				}
 			}
@@ -2461,7 +2838,7 @@ func (t *mkPhase2Table) grow(maxMem int64, curMem, peakMem *atomic.Int64) error 
 	nb := make([]uint32, newCap)
 	mask := uint32(newCap - 1)
 	for gi, h := range t.hashes {
-		tag := uint32((h >> 56) << 24)
+		tag := uint32(((h >> 48) & 0xFF) << 24)
 		pos := uint32(h) & mask
 		for nb[pos] != 0 {
 			pos = (pos + 1) & mask
@@ -2479,6 +2856,10 @@ func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, maxMem int64, curMem
 	buckets := t.buckets
 	mask := uint32(len(buckets) - 1)
 	growAt := (len(buckets) * 7) / 10
+	hashes := t.hashes
+	keyOffs := t.keyOffs
+	keyArena := t.keyArena
+	aggWords := t.aggWords
 
 	for pos < n {
 		h := binary.LittleEndian.Uint64(chunk[pos : pos+8])
@@ -2491,7 +2872,9 @@ func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, maxMem int64, curMem
 		cnt, cn := readUvarintFast(chunk[pos:])
 		pos += cn
 
-		tag := uint32((h >> 56) << 24)
+		// Partition index uses top 6 bits (h >> 58), so use bits 48..55 for
+		// 8 fully independent fingerprint tag bits.
+		tag := uint32(((h >> 48) & 0xFF) << 24)
 		bi := uint32(h) & mask
 		found := -1
 		for {
@@ -2501,9 +2884,9 @@ func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, maxMem int64, curMem
 			}
 			if (b & 0xFF000000) == tag {
 				gi := int((b & 0x00FFFFFF) - 1)
-				if t.hashes[gi] == h {
-					s, e := t.keyOffs[gi], t.keyOffs[gi+1]
-					if bytes.Equal(t.keyArena[s:e], kb) {
+				if hashes[gi] == h {
+					s, e := keyOffs[gi], keyOffs[gi+1]
+					if int(e-s) == len(kb) && dictEvalBytesEqualSameLen(keyArena[s:e], kb) {
 						found = gi
 						break
 					}
@@ -2512,14 +2895,16 @@ func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, maxMem int64, curMem
 			bi = (bi + 1) & mask
 		}
 		if found >= 0 {
-			t.aggWords[found] += cnt
+			aggWords[found] += cnt
 			continue
 		}
 
-		if len(t.hashes) >= mkMaxGroupsPerTbl {
+		if len(hashes) >= mkMaxGroupsPerTbl {
+			t.hashes, t.keyOffs, t.keyArena, t.aggWords = hashes, keyOffs, keyArena, aggWords
 			return errMultiKeyFallback
 		}
-		if len(t.hashes)+1 > growAt {
+		if len(hashes)+1 > growAt {
+			t.hashes, t.keyOffs, t.keyArena, t.aggWords = hashes, keyOffs, keyArena, aggWords
 			if err := t.grow(maxMem, curMem, peakMem); err != nil {
 				return err
 			}
@@ -2532,20 +2917,22 @@ func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, maxMem int64, curMem
 			}
 		}
 
-		gi := len(t.hashes)
-		prevArenaCap := cap(t.keyArena)
-		t.hashes = append(t.hashes, h)
-		t.keyArena = append(t.keyArena, kb...)
-		t.keyOffs = append(t.keyOffs, uint64(len(t.keyArena)))
-		t.aggWords = append(t.aggWords, cnt)
+		gi := len(hashes)
+		prevArenaCap := cap(keyArena)
+		hashes = append(hashes, h)
+		keyArena = append(keyArena, kb...)
+		keyOffs = append(keyOffs, uint64(len(keyArena)))
+		aggWords = append(aggWords, cnt)
 		buckets[bi] = tag | uint32(gi+1)
 
-		if maxMem > 0 && (gi&63 == 0 || cap(t.keyArena) != prevArenaCap) {
+		if maxMem > 0 && (gi&63 == 0 || cap(keyArena) != prevArenaCap) {
+			t.hashes, t.keyOffs, t.keyArena, t.aggWords = hashes, keyOffs, keyArena, aggWords
 			if !t.syncMem(maxMem, curMem, peakMem) {
 				return errMultiKeyFallback
 			}
 		}
 	}
+	t.hashes, t.keyOffs, t.keyArena, t.aggWords = hashes, keyOffs, keyArena, aggWords
 	if maxMem > 0 && !t.syncMem(maxMem, curMem, peakMem) {
 		return errMultiKeyFallback
 	}
@@ -2559,6 +2946,10 @@ func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, recAggs 
 	buckets := t.buckets
 	mask := uint32(len(buckets) - 1)
 	growAt := (len(buckets) * 7) / 10
+	hashes := t.hashes
+	keyOffs := t.keyOffs
+	keyArena := t.keyArena
+	aggWords := t.aggWords
 
 	for pos < n {
 		h := binary.LittleEndian.Uint64(chunk[pos : pos+8])
@@ -2573,7 +2964,7 @@ func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, recAggs 
 			pos += 8
 		}
 
-		tag := uint32((h >> 56) << 24)
+		tag := uint32(((h >> 48) & 0xFF) << 24)
 		bi := uint32(h) & mask
 		found := -1
 		for {
@@ -2583,9 +2974,9 @@ func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, recAggs 
 			}
 			if (b & 0xFF000000) == tag {
 				gi := int((b & 0x00FFFFFF) - 1)
-				if t.hashes[gi] == h {
-					s, e := t.keyOffs[gi], t.keyOffs[gi+1]
-					if bytes.Equal(t.keyArena[s:e], kb) {
+				if hashes[gi] == h {
+					s, e := keyOffs[gi], keyOffs[gi+1]
+					if int(e-s) == len(kb) && dictEvalBytesEqualSameLen(keyArena[s:e], kb) {
 						found = gi
 						break
 					}
@@ -2596,15 +2987,17 @@ func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, recAggs 
 		if found >= 0 {
 			if stride > 0 {
 				base := found * stride
-				mkMergeAggWords(t.aggWords[base:base+stride], recAggs, plan)
+				mkMergeAggWords(aggWords[base:base+stride], recAggs, plan)
 			}
 			continue
 		}
 
-		if len(t.hashes) >= mkMaxGroupsPerTbl {
+		if len(hashes) >= mkMaxGroupsPerTbl {
+			t.hashes, t.keyOffs, t.keyArena, t.aggWords = hashes, keyOffs, keyArena, aggWords
 			return errMultiKeyFallback
 		}
-		if len(t.hashes)+1 > growAt {
+		if len(hashes)+1 > growAt {
+			t.hashes, t.keyOffs, t.keyArena, t.aggWords = hashes, keyOffs, keyArena, aggWords
 			if err := t.grow(maxMem, curMem, peakMem); err != nil {
 				return err
 			}
@@ -2617,22 +3010,24 @@ func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, recAggs 
 			}
 		}
 
-		gi := len(t.hashes)
-		prevArenaCap := cap(t.keyArena)
-		t.hashes = append(t.hashes, h)
-		t.keyArena = append(t.keyArena, kb...)
-		t.keyOffs = append(t.keyOffs, uint64(len(t.keyArena)))
+		gi := len(hashes)
+		prevArenaCap := cap(keyArena)
+		hashes = append(hashes, h)
+		keyArena = append(keyArena, kb...)
+		keyOffs = append(keyOffs, uint64(len(keyArena)))
 		if stride > 0 {
-			t.aggWords = append(t.aggWords, recAggs...)
+			aggWords = append(aggWords, recAggs...)
 		}
 		buckets[bi] = tag | uint32(gi+1)
 
-		if maxMem > 0 && (gi&63 == 0 || cap(t.keyArena) != prevArenaCap) {
+		if maxMem > 0 && (gi&63 == 0 || cap(keyArena) != prevArenaCap) {
+			t.hashes, t.keyOffs, t.keyArena, t.aggWords = hashes, keyOffs, keyArena, aggWords
 			if !t.syncMem(maxMem, curMem, peakMem) {
 				return errMultiKeyFallback
 			}
 		}
 	}
+	t.hashes, t.keyOffs, t.keyArena, t.aggWords = hashes, keyOffs, keyArena, aggWords
 	if maxMem > 0 && !t.syncMem(maxMem, curMem, peakMem) {
 		return errMultiKeyFallback
 	}
@@ -2738,6 +3133,7 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 		return
 	}
 	clear(ws.strCols)
+	clear(ws.boundKeys)
 	if cap(ws.keyScratch) > 64<<10 {
 		ws.keyScratch = make([]byte, 0, 512)
 	}
@@ -2779,6 +3175,7 @@ type mkPhase1Worker struct {
 	partLUTs      columnarPartLUTCache
 	strCols       []mkBatchStrCol
 	caseConjNN    [][]bool
+	boundKeys     []mkBoundKey
 	keyScratch    []byte
 	aggScratch    []uint64
 }
@@ -3054,27 +3451,31 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 		}
 
+		ws.boundKeys = bindMKBatchKeys(ws.boundKeys, plan, cols, strCols, ws.caseConjNN, batch.Rows)
+		boundKeys := ws.boundKeys
+
 		var stackKey [512]byte
 		keyBuf := stackKey[:0]
 		if cap(ws.keyScratch) > len(stackKey) {
 			keyBuf = ws.keyScratch[:0]
 		}
 
-		for i := 0; i < rowCount; i++ {
-			if i&1023 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
+		i := 0
+		if !ws.localDisabled && ws.local != nil {
+			lt := ws.local
+			for ; i < rowCount; i++ {
+				if i&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
-			}
-			r := i
-			if useMatched {
-				r = matched[i]
-			}
-			var h uint64
-			keyBuf, h = encodeAndHashMKRowKey(keyBuf, plan, cols, strCols, ws.caseConjNN, r)
+				r := i
+				if useMatched {
+					r = matched[i]
+				}
+				var h uint64
+				keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r)
 
-			if !ws.localDisabled && ws.local != nil {
-				lt := ws.local
 				prevArenaCap := cap(lt.keyArena)
 				gi, isNew := lt.findOrInsert(h, keyBuf)
 				if isNew && maxMem > 0 && cap(lt.keyArena) != prevArenaCap {
@@ -3106,6 +3507,8 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					releaseMKLocalTable(lt)
 					ws.local = nil
 					ws.localDisabled = true
+					i++
+					break
 				} else if nEnt >= mkLocalMaxEntries || len(lt.keyArena) >= 512<<10 {
 					keepLocal := lt.rowsSeen*100 >= nEnt*115
 					if !lt.flushToParts(&ws.parts, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
@@ -3119,23 +3522,62 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 						releaseMKLocalTable(lt)
 						ws.local = nil
 						ws.localDisabled = true
+						i++
+						break
 					}
 				}
-				continue
 			}
+		}
 
-			// Direct 64-way scatter.
-			p := int(h >> mkPartShift)
+		// Direct 64-way scatter for remaining rows when local pre-agg is disabled.
+		if i < rowCount {
 			if countStarOnly {
-				if !ws.parts[p].appendCountStarRec(h, keyBuf, 1, largeSlabOK, maxMem, &curMem, &peakMem) {
-					return errMultiKeyFallback
+				for ; i < rowCount; i++ {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					r := i
+					if useMatched {
+						r = matched[i]
+					}
+					var h uint64
+					keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r)
+					pb := &ws.parts[h>>mkPartShift]
+					kl := len(keyBuf)
+					if cur := pb.cur; cur != nil && kl < 0x80 && len(cur.data)+10+kl <= cap(cur.data) {
+						off := len(cur.data)
+						b := cur.data[:off+10+kl]
+						binary.LittleEndian.PutUint64(b[off:off+8], h)
+						b[off+8] = byte(kl)
+						copy(b[off+9:off+9+kl], keyBuf)
+						b[off+9+kl] = 1
+						cur.data = b
+						pb.count++
+					} else if !pb.appendCountStarRec(h, keyBuf, 1, largeSlabOK, maxMem, &curMem, &peakMem) {
+						return errMultiKeyFallback
+					}
 				}
 			} else {
-				if aggStride > 0 {
-					mkExtractRowAggWords(ws.aggScratch, plan, cols, strCols, semantics, r)
-				}
-				if !ws.parts[p].appendGeneralRec(h, keyBuf, ws.aggScratch, largeSlabOK, maxMem, &curMem, &peakMem) {
-					return errMultiKeyFallback
+				for ; i < rowCount; i++ {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					r := i
+					if useMatched {
+						r = matched[i]
+					}
+					var h uint64
+					keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r)
+					if aggStride > 0 {
+						mkExtractRowAggWords(ws.aggScratch, plan, cols, strCols, semantics, r)
+					}
+					if !ws.parts[h>>mkPartShift].appendGeneralRec(h, keyBuf, ws.aggScratch, largeSlabOK, maxMem, &curMem, &peakMem) {
+						return errMultiKeyFallback
+					}
 				}
 			}
 		}

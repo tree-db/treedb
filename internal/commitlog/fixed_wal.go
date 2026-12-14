@@ -56,6 +56,12 @@ func init() {
 	fixedWALExtentToEndMagicCRCDiff = crc.Checksum(hdrZero[:]) ^ crc.Checksum(endZero[:])
 }
 
+// fixedWALExtentCRCCombineMinLen is the minimum segment length (8-byte header +
+// frame payload) at which combining the 8-byte header CRC with the already-
+// computed frame CRC via nibble-table crc.Combine beats rehashing the entire
+// slice with hardware CRC32.
+const fixedWALExtentCRCCombineMinLen = 192
+
 // crc32IEEECombine combines crc1 = CRC32_IEEE(a) and crc2 = CRC32_IEEE(b) where
 // len(b) == len2, returning CRC32_IEEE(a || b).
 func crc32IEEECombine(crc1, crc2 uint32, len2 int) uint32 {
@@ -1584,7 +1590,7 @@ func validateFixedWALExtentIntoResult(data []byte, logicalBase int64, dst *fixed
 			return
 		}
 		var frameCRC uint32
-		if frameLen >= 2048 {
+		if frameLen >= fixedWALExtentCRCCombineMinLen {
 			frameCRC = crc32IEEECombine(crc.Checksum(data[:segmentHeaderSize]), payloadCRC, length)
 		} else {
 			frameCRC = crc.Checksum(data[:frameLen])
@@ -1645,7 +1651,7 @@ func validateFixedWALFramesWithSummary(data []byte, logicalBase int64, dst []fix
 		last = env.LSN
 		frameLen := segmentHeaderSize + length
 		var frameCRC uint32
-		if frameLen >= 2048 {
+		if frameLen >= fixedWALExtentCRCCombineMinLen {
 			frameCRC = crc32IEEECombine(crc.Checksum(data[:segmentHeaderSize]), payloadCRC, length)
 		} else {
 			frameCRC = crc.Checksum(data[:frameLen])
@@ -1709,7 +1715,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		return fmt.Errorf("commitlog: initialized WAL capacity exhausted")
 	}
 	var frameCRC uint32
-	if len(frame) >= 2048 {
+	if len(frame) >= fixedWALExtentCRCCombineMinLen {
 		// flush() already validated frame[4:8] == crc.Checksum(frame[segmentHeaderSize:]),
 		// so combine the 8-byte header CRC with the validated payload CRC in O(1).
 		frameCRC = crc32IEEECombine(crc.Checksum(frame[:segmentHeaderSize]), binary.LittleEndian.Uint32(frame[4:8]), len(frame)-segmentHeaderSize)

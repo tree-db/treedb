@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/mvccadmission"
-	"treedb.dev/internal/transactionowner"
 	"math"
 	"math/bits"
 	"os"
@@ -21,12 +19,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"treedb.dev/internal/mvccadmission"
+	"treedb.dev/internal/transactionowner"
 	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/compression"
 	"treedb.dev/internal/crypto"
@@ -37,14 +38,13 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/merging"
 	"treedb.dev/internal/mvcckey"
-	"treedb.dev/internal/outerleaf"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
+	"treedb.dev/internal/outerleaf"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/template"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/zipper"
 )
 
@@ -121,6 +121,9 @@ var batchArenaLeaseStaticHeaders [maxBatchArenaStaticLeaseHeaders]batchArenaLeas
 var batchArenaLeaseStaticFree [maxBatchArenaStaticLeaseHeaders]*batchArenaLease
 var batchArenaLeaseStaticFreeCount int
 var appendOnlyDirectValueArenaPools [appendOnlyDirectValueArenaClassCount]sync.Pool
+var appendOnlyDirectValueArenaStrongMu sync.Mutex
+var appendOnlyDirectValueArenaStrongBins [appendOnlyDirectValueArenaClassCount][][]byte
+var appendOnlyDirectValueArenaStrongBytes atomic.Int64
 var batchEntrySliceRefPool sync.Pool                        // stores *batchEntrySliceRef
 var batchIntSliceRefPool sync.Pool                          // stores *batchIntSliceRef
 var batchInt64SliceRefPool sync.Pool                        // stores *batchInt64SliceRef
@@ -429,16 +432,17 @@ const (
 	postFlushBatchArenaTargetBytes = int64(64 << 20)
 	postFlushEntrySliceTargetBytes = int64(64 << 20)
 	// Checkpoint trim is intentionally stricter.
-	postCheckpointBatchArenaTargetBytes           = int64(32 << 20)
-	postCheckpointEntrySliceTargetBytes           = int64(32 << 20)
-	postFlushEntrySliceLeaseKeepPerBucket         = 16
-	postCheckpointEntrySliceLeaseKeepPerBucket    = 8
-	postFlushAppendOnlyMemLeaseKeep               = 24
-	postCheckpointAppendOnlyMemLeaseKeep          = 8
-	postFlushHashSortedMemLeaseKeep               = 16
-	postCheckpointHashSortedMemLeaseKeep          = 0
-	appendOnlyEntryPoolHighPressureDropBytes      = uint64(32 << 20)
-	appendOnlyValueArenaPoolHighPressureDropBytes = uint64(32 << 20)
+	postCheckpointBatchArenaTargetBytes              = int64(32 << 20)
+	postCheckpointEntrySliceTargetBytes              = int64(32 << 20)
+	postFlushEntrySliceLeaseKeepPerBucket            = 16
+	postCheckpointEntrySliceLeaseKeepPerBucket       = 8
+	postFlushAppendOnlyMemLeaseKeep                  = 24
+	postCheckpointAppendOnlyMemLeaseKeep             = 8
+	postFlushHashSortedMemLeaseKeep                  = 16
+	postCheckpointHashSortedMemLeaseKeep             = 0
+	appendOnlyEntryPoolHighPressureDropBytes         = uint64(32 << 20)
+	appendOnlyValueArenaPoolHighPressureDropBytes    = uint64(32 << 20)
+	appendOnlyDirectValueArenaStrongFreelistMaxBytes = int64(32 << 20)
 	// Explicit Checkpoint() / CompactStorage() quiescent arena targets.
 	// These keep modest warm pools for post-trim write bursts while shedding
 	// multi-hundred-MiB spike arenas that otherwise survive runtime.GC().
@@ -860,6 +864,8 @@ func maybeTrimEntrySliceLeasesUnderPressure(level poolPressureLevel, sampledAt t
 	}
 	maybeDropAppendOnlyEntryPoolsUnderPressure(level)
 	maybeDropAppendOnlyValueArenaPoolsUnderPressure(level)
+	drainAppendOnlyDirectValueArenaStrongFreelist()
+	memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
 }
 
 func maybeDropAppendOnlyEntryPoolsUnderPressure(level poolPressureLevel) {
@@ -884,9 +890,11 @@ func maybeDropAppendOnlyValueArenaPoolsUnderPressure(level poolPressureLevel) {
 	stats := memtable.AppendOnlyValueArenaPoolStatsSnapshot()
 	retainedBytes := stats.RetainedBytesEstimate
 	if retainedBytes == 0 {
+		memtable.ReleaseQuiescentAppendOnlyValueArenaStrongPools(0)
 		return
 	}
 	if level != poolPressureCritical && retainedBytes < appendOnlyValueArenaPoolHighPressureDropBytes {
+		memtable.ReleaseQuiescentAppendOnlyValueArenaStrongPools(0)
 		return
 	}
 	memtable.DropAppendOnlyValueArenaPools()
@@ -902,6 +910,10 @@ func publishPoolPressureSnapshot(snap poolPressureSnapshot, sampledAt time.Time)
 		poolPressureHighSamplesTotal.Add(1)
 	default:
 		poolPressureNormalSamplesTotal.Add(1)
+	}
+	if snap.level != poolPressureNormal {
+		drainAppendOnlyDirectValueArenaStrongFreelist()
+		memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
 	}
 	maybeTrimEntrySliceLeasesUnderPressure(snap.level, sampledAt)
 }
@@ -1959,6 +1971,46 @@ func appendOnlyDirectValueArenaClassForCap(capacity int) (idx int, ok bool) {
 	return idx, true
 }
 
+func popAppendOnlyDirectValueArenaStrongChunk(idx, classCap int) []byte {
+	if appendOnlyDirectValueArenaStrongBytes.Load() == 0 {
+		return nil
+	}
+	appendOnlyDirectValueArenaStrongMu.Lock()
+	bin := appendOnlyDirectValueArenaStrongBins[idx]
+	if n := len(bin); n > 0 {
+		b := bin[n-1]
+		bin[n-1] = nil
+		appendOnlyDirectValueArenaStrongBins[idx] = bin[:n-1]
+		appendOnlyDirectValueArenaStrongBytes.Add(-int64(cap(b)))
+		appendOnlyDirectValueArenaStrongMu.Unlock()
+		if cap(b) >= classCap {
+			return b[:0]
+		}
+		return nil
+	}
+	appendOnlyDirectValueArenaStrongMu.Unlock()
+	return nil
+}
+
+func drainAppendOnlyDirectValueArenaStrongFreelist() int64 {
+	if appendOnlyDirectValueArenaStrongBytes.Load() == 0 {
+		return 0
+	}
+	appendOnlyDirectValueArenaStrongMu.Lock()
+	var dropped int64
+	for i := range appendOnlyDirectValueArenaStrongBins {
+		bin := appendOnlyDirectValueArenaStrongBins[i]
+		for j := range bin {
+			dropped += int64(cap(bin[j]))
+			bin[j] = nil
+		}
+		appendOnlyDirectValueArenaStrongBins[i] = nil
+	}
+	appendOnlyDirectValueArenaStrongBytes.Store(0)
+	appendOnlyDirectValueArenaStrongMu.Unlock()
+	return dropped
+}
+
 func getAppendOnlyDirectValueArenaChunk(capacity int) []byte {
 	if capacity <= 0 {
 		capacity = appendOnlyDirectValueArenaDefaultChunk
@@ -1967,6 +2019,11 @@ func getAppendOnlyDirectValueArenaChunk(capacity int) []byte {
 		capacity = appendOnlyDirectValueArenaDefaultChunk
 	}
 	if idx, classCap, ok := appendOnlyDirectValueArenaClassForLen(capacity); ok {
+		if b := popAppendOnlyDirectValueArenaStrongChunk(idx, classCap); b != nil {
+			appendOnlyDirectArenaPoolHitChunksTotal.Add(1)
+			appendOnlyDirectArenaPoolHitBytesTotal.Add(uint64(cap(b)))
+			return b[:0]
+		}
 		if v := appendOnlyDirectValueArenaPools[idx].Get(); v != nil {
 			if b, ok := v.([]byte); ok && cap(b) >= classCap {
 				appendOnlyDirectArenaPoolHitChunksTotal.Add(1)
@@ -1988,7 +2045,21 @@ func putAppendOnlyDirectValueArenaChunk(chunk []byte) {
 		return
 	}
 	if idx, ok := appendOnlyDirectValueArenaClassForCap(cap(chunk)); ok {
-		appendOnlyDirectValueArenaPools[idx].Put(chunk[:0])
+		chunk = chunk[:0]
+		if currentPoolPressureLevel() == poolPressureNormal {
+			sz := int64(cap(chunk))
+			if sz > 0 && sz <= appendOnlyDirectValueArenaStrongFreelistMaxBytes {
+				appendOnlyDirectValueArenaStrongMu.Lock()
+				if appendOnlyDirectValueArenaStrongBytes.Load()+sz <= appendOnlyDirectValueArenaStrongFreelistMaxBytes {
+					appendOnlyDirectValueArenaStrongBins[idx] = append(appendOnlyDirectValueArenaStrongBins[idx], chunk)
+					appendOnlyDirectValueArenaStrongBytes.Add(sz)
+					appendOnlyDirectValueArenaStrongMu.Unlock()
+					return
+				}
+				appendOnlyDirectValueArenaStrongMu.Unlock()
+			}
+		}
+		appendOnlyDirectValueArenaPools[idx].Put(chunk)
 	}
 }
 
@@ -2042,20 +2113,26 @@ func (a *appendOnlyDirectValueArena) takeRetainedChunk(length int) []byte {
 	return getAppendOnlyDirectValueArenaChunk(want)
 }
 
-func (a *appendOnlyDirectValueArena) alloc(length int) []byte {
+func (a *appendOnlyDirectValueArena) allocLoc(length int) (chunk []byte, off uint32, dst []byte) {
 	if length <= 0 {
-		return nil
+		return nil, 0, nil
 	}
 	if a.cur == nil || cap(a.cur)-a.curPos < length {
-		chunk := a.takeRetainedChunk(length)
-		a.active = append(a.active, chunk)
-		a.cur = chunk[:cap(chunk)]
+		c := a.takeRetainedChunk(length)
+		a.active = append(a.active, c)
+		a.cur = c[:cap(c)]
 		a.curPos = 0
 	}
-	out := a.cur[a.curPos : a.curPos+length : a.curPos+length]
+	off = uint32(a.curPos)
+	dst = a.cur[a.curPos : a.curPos+length : a.curPos+length]
 	a.curPos += length
 	a.activeUsedBytes += int64(length)
-	return out
+	return a.cur, off, dst
+}
+
+func (a *appendOnlyDirectValueArena) alloc(length int) []byte {
+	_, _, dst := a.allocLoc(length)
+	return dst
 }
 
 func (a *appendOnlyDirectValueArena) drainActiveChunks() [][]byte {
@@ -11241,14 +11318,15 @@ type keyRange struct {
 }
 
 type memShard struct {
-	mu                          sync.Mutex
-	mem                         memtable.Table
-	rng                         keyRange
-	bytes                       int64
-	hasEntries                  bool
-	stats                       memtableStats
-	appendOnlyDirectValueArena  appendOnlyDirectValueArena
-	appendOnlyDirectValueCopier func([]byte) []byte
+	mu                               sync.Mutex
+	mem                              memtable.Table
+	rng                              keyRange
+	bytes                            int64
+	hasEntries                       bool
+	stats                            memtableStats
+	appendOnlyDirectValueArena       appendOnlyDirectValueArena
+	appendOnlyDirectValueCopier      func([]byte) []byte
+	appendOnlyDirectValueChunkCopier func([]byte) ([]byte, uint32, uint32)
 }
 
 func (db *DB) noteMutableShardWrittenLocked(shard *memShard) {
@@ -12425,7 +12503,9 @@ func (db *DB) dropColdAppendOnlyPools() {
 	db.appendOnlyMemPool.Store(&sync.Pool{})
 	db.appendOnlyMemPoolDropTotal.Add(1)
 	memtable.DropAppendOnlyEntryPools()
+	memtable.DropAppendOnlyKeyArenaPools()
 	memtable.DropAppendOnlyValueArenaPools()
+	drainAppendOnlyDirectValueArenaStrongFreelist()
 }
 
 func (db *DB) popAppendOnlyMemLease() *memtable.AppendOnly {
@@ -13018,6 +13098,9 @@ func (db *DB) ReleaseQuiescentArenas() {
 	}
 
 	memtable.ReleaseQuiescentAppendOnlyEntryPools(quiescentCheckpointAppendOnlyEntryPoolTargetBytes)
+	memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
+	memtable.ReleaseQuiescentAppendOnlyValueArenaPools(0)
+	drainAppendOnlyDirectValueArenaStrongFreelist()
 	zipper.ReleaseQuiescentSpanNativeLeafLogPayloadArenas(0)
 }
 
@@ -29040,6 +29123,19 @@ func (db *DB) Close() error {
 		release()
 	}
 	db.releaseClosingEmptyMemtables()
+	for i := range db.mutableShards {
+		shard := &db.mutableShards[i]
+		shard.mu.Lock()
+		for j := range shard.appendOnlyDirectValueArena.retained {
+			shard.appendOnlyDirectValueArena.retained[j] = nil
+		}
+		shard.appendOnlyDirectValueArena.retained = nil
+		shard.appendOnlyDirectValueArena.retainedBytes = 0
+		shard.mu.Unlock()
+	}
+	drainAppendOnlyDirectValueArenaStrongFreelist()
+	memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
+	memtable.ReleaseQuiescentAppendOnlyValueArenaPools(0)
 	// Drain any in-flight dict-profile publish callbacks before teardown.
 	// New callbacks will observe closing=true and return without touching stores.
 	db.valueLogDictApplyMu.Lock()

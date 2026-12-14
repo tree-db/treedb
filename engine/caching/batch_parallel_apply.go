@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/memtable"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
 )
 
 const (
@@ -32,6 +32,30 @@ type indexedBatchApplier interface {
 	) (borrowed bool)
 }
 
+type indexedBatchValueChunkApplier interface {
+	ApplyIndexedBatchWithValueChunkCopier(
+		entries []batch.Entry,
+		idxs []int,
+		hashes []uint64,
+		hasHashes bool,
+		trustedSorted bool,
+		copyValue func([]byte) (chunk []byte, off uint32, length uint32),
+		storeInlinePtrValues bool,
+	) (copiedValues bool)
+}
+
+type indexedBatchBorrowedChunksApplier interface {
+	ApplyIndexedBatchFromChunks(
+		entries []batch.Entry,
+		idxs []int,
+		hashes []uint64,
+		hasHashes bool,
+		trustedSorted bool,
+		borrowChunks [][]byte,
+		storeInlinePtrValues bool,
+	) (borrowed bool)
+}
+
 type batchShardApplyResult struct {
 	retainMainMem            memtable.Table
 	retainStableViewValueMem memtable.Table
@@ -50,6 +74,15 @@ func (s *memShard) copyValueToAppendOnlyDirectArena(value []byte) []byte {
 	return owned
 }
 
+func (s *memShard) copyValueToAppendOnlyDirectArenaChunk(value []byte) (chunk []byte, off uint32, length uint32) {
+	if s == nil || len(value) == 0 {
+		return nil, 0, 0
+	}
+	chunk, off, dst := s.appendOnlyDirectValueArena.allocLoc(len(value))
+	copy(dst, value)
+	return chunk, off, uint32(len(value))
+}
+
 func (s *memShard) appendOnlyDirectValueCopierFn() func([]byte) []byte {
 	if s == nil {
 		return nil
@@ -58,6 +91,16 @@ func (s *memShard) appendOnlyDirectValueCopierFn() func([]byte) []byte {
 		s.appendOnlyDirectValueCopier = s.copyValueToAppendOnlyDirectArena
 	}
 	return s.appendOnlyDirectValueCopier
+}
+
+func (s *memShard) appendOnlyDirectValueChunkCopierFn() func([]byte) (chunk []byte, off uint32, length uint32) {
+	if s == nil {
+		return nil
+	}
+	if s.appendOnlyDirectValueChunkCopier == nil {
+		s.appendOnlyDirectValueChunkCopier = s.copyValueToAppendOnlyDirectArenaChunk
+	}
+	return s.appendOnlyDirectValueChunkCopier
 }
 
 func batchParallelApplyWorkers(activeShards, entryCount int) int {
@@ -417,16 +460,37 @@ func (b *Batch) applyShardEntriesLocked(
 			appliedSortedRun = true
 		} else {
 			if allowStableViewValueBorrow {
-				if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
-					if borrowed := applier.ApplyCopySortedBatchTrusted(entries, true, storeInlinePtrValues, nil); borrowed {
-						res.retainStableViewValueMem = shard.mem
+				if len(b.stableViewValueLeaseChunks) > 0 {
+					if applier, ok := shard.mem.(memtable.CopySortedBatchBorrowedChunksApplier); ok {
+						if borrowed := applier.ApplyCopySortedBatchFromChunksTrusted(entries, b.stableViewValueLeaseChunks, storeInlinePtrValues, nil); borrowed {
+							res.retainStableViewValueMem = shard.mem
+						}
+						appliedSortedRun = true
 					}
-					appliedSortedRun = true
+				}
+				if !appliedSortedRun {
+					if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
+						if borrowed := applier.ApplyCopySortedBatchTrusted(entries, true, storeInlinePtrValues, nil); borrowed {
+							res.retainStableViewValueMem = shard.mem
+						}
+						appliedSortedRun = true
+					}
 				}
 			}
 			if !appliedSortedRun && !allowBatchArenaBorrow {
-				if applier, ok := shard.mem.(memtable.CopySortedBatchValueCopier); ok {
+				if applier, ok := shard.mem.(memtable.CopySortedBatchValueChunkCopier); ok {
+					applier.ApplyCopySortedBatchWithValueChunkCopierTrusted(entries, shard.appendOnlyDirectValueChunkCopierFn(), storeInlinePtrValues, nil)
+					appliedSortedRun = true
+				} else if applier, ok := shard.mem.(memtable.CopySortedBatchValueCopier); ok {
 					applier.ApplyCopySortedBatchWithValueCopierTrusted(entries, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
+					appliedSortedRun = true
+				}
+			}
+			if !appliedSortedRun && allowBatchArenaBorrow && b.ordinaryBatchState != nil && len(b.copyArenaChunks) > 0 {
+				if applier, ok := shard.mem.(memtable.CopySortedBatchBorrowedChunksApplier); ok {
+					if borrowed := applier.ApplyCopySortedBatchFromChunksTrusted(entries, b.copyArenaChunks, storeInlinePtrValues, nil); borrowed {
+						res.retainMainMem = shard.mem
+					}
 					appliedSortedRun = true
 				}
 			}
@@ -831,74 +895,102 @@ func (b *Batch) tryApplySmallFlatIndexedBatch(
 
 		appliedFast := false
 		if !useSteal {
-			if applier, ok := shard.mem.(indexedBatchApplier); ok {
-				switch {
-				case allowStableViewValueBorrow:
-					if borrowed := applier.ApplyIndexedBatch(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, true, nil, storeInlinePtrValues); borrowed {
+			if allowStableViewValueBorrow && len(b.stableViewValueLeaseChunks) > 0 {
+				if applier, ok := shard.mem.(indexedBatchBorrowedChunksApplier); ok {
+					if borrowed := applier.ApplyIndexedBatchFromChunks(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, b.stableViewValueLeaseChunks, storeInlinePtrValues); borrowed {
 						*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
 					}
-				case !allowBatchArenaBorrow:
-					applier.ApplyIndexedBatch(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, false, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues)
-				default:
-					if borrowed := applier.ApplyIndexedBatch(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, allowBatchArenaBorrow, nil, storeInlinePtrValues); borrowed {
+					appliedFast = true
+				}
+			} else if !allowStableViewValueBorrow && !allowBatchArenaBorrow {
+				if applier, ok := shard.mem.(indexedBatchValueChunkApplier); ok {
+					applier.ApplyIndexedBatchWithValueChunkCopier(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, shard.appendOnlyDirectValueChunkCopierFn(), storeInlinePtrValues)
+					appliedFast = true
+				}
+			} else if !allowStableViewValueBorrow && allowBatchArenaBorrow && b.ordinaryBatchState != nil && len(b.copyArenaChunks) > 0 {
+				if applier, ok := shard.mem.(indexedBatchBorrowedChunksApplier); ok {
+					if borrowed := applier.ApplyIndexedBatchFromChunks(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, b.copyArenaChunks, storeInlinePtrValues); borrowed {
 						*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
 					}
+					appliedFast = true
 				}
-				appliedFast = true
-			} else if useStream {
-				first := b.entries[idxs[0]].Key
-				switch {
-				case allowStableViewValueBorrow:
-					if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier); ok {
-						if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, true, storeInlinePtrValues, nil); borrowed {
+			}
+			if !appliedFast {
+				if applier, ok := shard.mem.(indexedBatchApplier); ok {
+					switch {
+					case allowStableViewValueBorrow:
+						if borrowed := applier.ApplyIndexedBatch(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, true, nil, storeInlinePtrValues); borrowed {
 							*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
 						}
-						appliedFast = true
-					}
-				case !allowBatchArenaBorrow:
-					if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchValueCopier); ok {
-						applier.ApplyCopySelectedSortedBatchWithValueCopierTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
-						appliedFast = true
-					}
-				default:
-					if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier); ok {
-						if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
+					case !allowBatchArenaBorrow:
+						applier.ApplyIndexedBatch(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, false, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues)
+					default:
+						if borrowed := applier.ApplyIndexedBatch(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, allowBatchArenaBorrow, nil, storeInlinePtrValues); borrowed {
 							*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
 						}
-						appliedFast = true
 					}
-				}
-				if !appliedFast {
-					var stackEntries [batchSelectedSortedShardMaxEntries]batch.Entry
-					var shardEntries []batch.Entry
-					if len(idxs) == len(b.entries) {
-						shardEntries = b.entries
-					} else {
-						shardEntries = stackEntries[:len(idxs)]
-						for j, idx := range idxs {
-							shardEntries[j] = b.entries[idx]
-						}
-					}
-					if allowStableViewValueBorrow {
-						if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
-							if borrowed := applier.ApplyCopySortedBatchTrusted(shardEntries, true, storeInlinePtrValues, nil); borrowed {
+					appliedFast = true
+				} else if useStream {
+					first := b.entries[idxs[0]].Key
+					switch {
+					case allowStableViewValueBorrow:
+						if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier); ok {
+							if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, true, storeInlinePtrValues, nil); borrowed {
 								*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
 							}
 							appliedFast = true
 						}
-					}
-					if !appliedFast && !allowBatchArenaBorrow {
-						if applier, ok := shard.mem.(memtable.CopySortedBatchValueCopier); ok {
-							applier.ApplyCopySortedBatchWithValueCopierTrusted(shardEntries, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
+					case !allowBatchArenaBorrow:
+						if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchValueChunkCopier); ok {
+							applier.ApplyCopySelectedSortedBatchWithValueChunkCopierTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, shard.appendOnlyDirectValueChunkCopierFn(), storeInlinePtrValues, nil)
+							appliedFast = true
+						} else if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchValueCopier); ok {
+							applier.ApplyCopySelectedSortedBatchWithValueCopierTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
+							appliedFast = true
+						}
+					default:
+						if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier); ok {
+							if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
+								*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
+							}
 							appliedFast = true
 						}
 					}
 					if !appliedFast {
-						if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
-							if borrowed := applier.ApplyCopySortedBatchTrusted(shardEntries, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
-								*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
+						var stackEntries [batchSelectedSortedShardMaxEntries]batch.Entry
+						var shardEntries []batch.Entry
+						if len(idxs) == len(b.entries) {
+							shardEntries = b.entries
+						} else {
+							shardEntries = stackEntries[:len(idxs)]
+							for j, idx := range idxs {
+								shardEntries[j] = b.entries[idx]
 							}
-							appliedFast = true
+						}
+						if allowStableViewValueBorrow {
+							if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
+								if borrowed := applier.ApplyCopySortedBatchTrusted(shardEntries, true, storeInlinePtrValues, nil); borrowed {
+									*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
+								}
+								appliedFast = true
+							}
+						}
+						if !appliedFast && !allowBatchArenaBorrow {
+							if applier, ok := shard.mem.(memtable.CopySortedBatchValueChunkCopier); ok {
+								applier.ApplyCopySortedBatchWithValueChunkCopierTrusted(shardEntries, shard.appendOnlyDirectValueChunkCopierFn(), storeInlinePtrValues, nil)
+								appliedFast = true
+							} else if applier, ok := shard.mem.(memtable.CopySortedBatchValueCopier); ok {
+								applier.ApplyCopySortedBatchWithValueCopierTrusted(shardEntries, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
+								appliedFast = true
+							}
+						}
+						if !appliedFast {
+							if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
+								if borrowed := applier.ApplyCopySortedBatchTrusted(shardEntries, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
+									*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
+								}
+								appliedFast = true
+							}
 						}
 					}
 				}

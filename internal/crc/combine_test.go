@@ -127,7 +127,8 @@ func TestCRCAppendZerosAndCombineBitExact(t *testing.T) {
 		// over GF(2), the linear shift operator Z has multiplicative order
 		// 2^32 - 1 (odd, so coprime to 8). Thus shifting by (2^32 - 1) zero bytes
 		// is the identity operator on every CRC state!
-		const period = int64(1)<<32 - 1
+		period := int64(1)<<32 - 1
+		shift32 := int64(1) << 32
 		seeds := []uint32{0, 1, 0xffffffff, 0xdeadbeef, Checksum([]byte("treedb-crc-64bit"))}
 
 		for _, seed := range seeds {
@@ -138,7 +139,7 @@ func TestCRCAppendZerosAndCombineBitExact(t *testing.T) {
 			// Shifting by 2^32 bytes must equal shifting by 1 byte (and NOT 0 bytes,
 			// which would happen if bit 32 were silently truncated!).
 			wantOne := AppendZeros(seed, 1)
-			if got := AppendZeros(seed, int(int64(1)<<32)); got != wantOne {
+			if got := AppendZeros(seed, int(shift32)); got != wantOne {
 				t.Fatalf("AppendZeros(0x%08x, 1<<32) = 0x%08x, want AppendZeros(seed, 1)=0x%08x", seed, got, wantOne)
 			}
 			// Combine with len2 == 2^32 - 1 must equal crc1 ^ crc2.
@@ -147,7 +148,7 @@ func TestCRCAppendZerosAndCombineBitExact(t *testing.T) {
 				t.Fatalf("Combine(0x%08x, 0x%08x, 2^32-1) = 0x%08x, want 0x%08x", seed, crc2, got, seed^crc2)
 			}
 			// Combine with len2 == 1<<32 must match Combine(..., 1).
-			if got, want := Combine(seed, crc2, int(int64(1)<<32)), Combine(seed, crc2, 1); got != want {
+			if got, want := Combine(seed, crc2, int(shift32)), Combine(seed, crc2, 1); got != want {
 				t.Fatalf("Combine(0x%08x, 0x%08x, 1<<32) = 0x%08x, want Combine(..., 1)=0x%08x", seed, crc2, got, want)
 			}
 

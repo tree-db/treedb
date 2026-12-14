@@ -82,28 +82,35 @@ func TestCommitCombinerFallback_QueueFullFastProbe(t *testing.T) {
 
 	d.stopCommitCombiner()
 
-	reqCh := make(chan *commitCombineReq, 1)
-	stopCh := make(chan struct{})
 	sentinel := &commitCombineReq{result: make(chan error, 1)}
-	reqCh <- sentinel
-
 	d.combineMu.Lock()
-	d.combineReqCh = reqCh
-	d.combineStopCh = stopCh
-	d.combineDoneCh = nil
+	d.combineActive = true
+	d.combineLeaderActive = true
+	d.combineQueueCap = 1
+	d.enqueueCombinedLocked(sentinel)
 	d.combineMu.Unlock()
+	defer func() {
+		d.combineMu.Lock()
+		d.drainCombinedLocked(errCommitCombinerClosed)
+		d.combineActive = false
+		d.combineLeaderActive = false
+		d.combineQueueCap = 0
+		d.combineMu.Unlock()
+	}()
 
 	if err := d.Set([]byte("fast"), []byte("path")); err != nil {
 		t.Fatalf("Set fast path fallback: %v", err)
 	}
 
-	select {
-	case got := <-reqCh:
-		if got != sentinel {
-			t.Fatalf("queue head changed after fallback; got %p want %p", got, sentinel)
-		}
-	default:
-		t.Fatalf("expected sentinel to remain queued after fast-probe fallback")
+	d.combineMu.Lock()
+	qLen := d.combineQueueLenLocked()
+	var gotSentinel *commitCombineReq
+	if qLen > 0 {
+		gotSentinel = d.combineQueue[d.combineQueueHead]
+	}
+	d.combineMu.Unlock()
+	if qLen != 1 || gotSentinel != sentinel {
+		t.Fatalf("expected sentinel to remain queued after fast-probe fallback; len=%d got=%p want=%p", qLen, gotSentinel, sentinel)
 	}
 
 	got, err := d.Get([]byte("fast"))
@@ -117,13 +124,10 @@ func TestCommitCombinerFallback_QueueFullFastProbe(t *testing.T) {
 
 func TestWriteViaCommitCombiner_UnbufferedQueue_DefaultFallback(t *testing.T) {
 	d := &DB{}
-	reqCh := make(chan *commitCombineReq)
-	stopCh := make(chan struct{})
-
 	d.combineMu.Lock()
-	d.combineReqCh = reqCh
-	d.combineStopCh = stopCh
-	d.combineDoneCh = nil
+	d.combineActive = true
+	d.combineLeaderActive = true
+	d.combineQueueCap = 0
 	d.combineMu.Unlock()
 
 	handled, err := d.writeViaCommitCombiner([]byte("k"), []byte("v"), false, false)
@@ -137,14 +141,8 @@ func TestWriteViaCommitCombiner_UnbufferedQueue_DefaultFallback(t *testing.T) {
 
 func TestWriteViaCommitCombiner_StopClosedBeforeEnqueue(t *testing.T) {
 	d := &DB{}
-	reqCh := make(chan *commitCombineReq)
-	stopCh := make(chan struct{})
-	close(stopCh)
-
 	d.combineMu.Lock()
-	d.combineReqCh = reqCh
-	d.combineStopCh = stopCh
-	d.combineDoneCh = nil
+	d.combineClosing = true
 	d.combineMu.Unlock()
 
 	handled, err := d.writeViaCommitCombiner([]byte("k"), []byte("v"), false, false)
@@ -158,15 +156,12 @@ func TestWriteViaCommitCombiner_StopClosedBeforeEnqueue(t *testing.T) {
 
 func TestWriteViaCommitCombiner_StopClosedDuringFastProbe(t *testing.T) {
 	d := &DB{}
-	reqCh := make(chan *commitCombineReq, 1)
-	stopCh := make(chan struct{})
-	reqCh <- &commitCombineReq{result: make(chan error, 1)}
-	close(stopCh)
-
 	d.combineMu.Lock()
-	d.combineReqCh = reqCh
-	d.combineStopCh = stopCh
-	d.combineDoneCh = nil
+	d.combineActive = false
+	d.combineClosing = true
+	d.combineLeaderActive = true
+	d.combineQueueCap = 1
+	d.enqueueCombinedLocked(&commitCombineReq{result: make(chan error, 1)})
 	d.combineMu.Unlock()
 
 	handled, err := d.writeViaCommitCombiner([]byte("k"), []byte("v"), false, false)
@@ -180,21 +175,11 @@ func TestWriteViaCommitCombiner_StopClosedDuringFastProbe(t *testing.T) {
 
 func TestWriteViaCommitCombiner_StopClosedWhileWaitingResult(t *testing.T) {
 	d := &DB{}
-	reqCh := make(chan *commitCombineReq, 1)
-	stopCh := make(chan struct{})
-	gotReq := make(chan *commitCombineReq, 1)
-
 	d.combineMu.Lock()
-	d.combineReqCh = reqCh
-	d.combineStopCh = stopCh
-	d.combineDoneCh = nil
+	d.combineActive = true
+	d.combineLeaderActive = true
+	d.combineQueueCap = 4
 	d.combineMu.Unlock()
-
-	go func() {
-		req := <-reqCh
-		gotReq <- req
-		close(stopCh)
-	}()
 
 	type writeResult struct {
 		handled bool
@@ -206,14 +191,43 @@ func TestWriteViaCommitCombiner_StopClosedWhileWaitingResult(t *testing.T) {
 		resCh <- writeResult{handled: handled, err: err}
 	}()
 
-	select {
-	case req := <-gotReq:
-		if req == nil {
-			t.Fatalf("received nil request")
+	// Wait until the waiter has enqueued its request behind the active leader.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		d.combineMu.Lock()
+		n := d.combineQueueLenLocked()
+		d.combineMu.Unlock()
+		if n == 1 {
+			break
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for queued request")
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for queued request")
+		}
+		time.Sleep(time.Millisecond)
 	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		d.stopCommitCombiner()
+		close(stopDone)
+	}()
+
+	// Wait until stopCommitCombiner marks closing, then finish the simulated
+	// leader round so the queued waiter is drained with errCommitCombinerClosed.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		d.combineMu.Lock()
+		closing := d.combineClosing
+		d.combineMu.Unlock()
+		if closing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for combineClosing")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	d.runCommitCombinerLeaderDrain()
 
 	select {
 	case res := <-resCh:
@@ -226,18 +240,29 @@ func TestWriteViaCommitCombiner_StopClosedWhileWaitingResult(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for writeViaCommitCombiner result")
 	}
+
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for stopCommitCombiner")
+	}
 }
 
 func TestDrainCombined_PropagatesErrorToPendingRequests(t *testing.T) {
 	d := &DB{}
-	reqCh := make(chan *commitCombineReq, 2)
 	wantErr := errors.New("drain error")
 	req1 := &commitCombineReq{result: make(chan error, 1)}
 	req2 := &commitCombineReq{result: make(chan error, 1)}
-	reqCh <- req1
-	reqCh <- req2
 
-	d.drainCombined(reqCh, wantErr)
+	d.combineMu.Lock()
+	d.enqueueCombinedLocked(req1)
+	d.enqueueCombinedLocked(req2)
+	d.drainCombinedLocked(wantErr)
+	rem := d.combineQueueLenLocked()
+	d.combineMu.Unlock()
+	if rem != 0 {
+		t.Fatalf("remaining queued requests = %d, want 0", rem)
+	}
 
 	select {
 	case err := <-req1.result:

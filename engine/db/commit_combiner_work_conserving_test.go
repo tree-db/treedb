@@ -29,38 +29,45 @@ func combinedTestResult(t *testing.T, req *commitCombineReq) error {
 func TestCommitCombinerCollectAlreadyQueued(t *testing.T) {
 	for _, queued := range []int{0, 1, 63, 64, 129} {
 		t.Run(fmt.Sprint(queued), func(t *testing.T) {
-			queue := make(chan *commitCombineReq, queued)
-			stop := make(chan struct{})
+			d := &DB{}
 			first := combinedTestReq("first", "first", false, false)
 			want := []*commitCombineReq{first}
+			d.combineMu.Lock()
 			for i := 0; i < queued; i++ {
 				req := combinedTestReq(fmt.Sprint(i), "value", i%2 == 0, i%3 == 0)
-				queue <- req
+				d.enqueueCombinedLocked(req)
 				want = append(want, req)
 			}
 			var scratch [commitCombineMaxBatch]*commitCombineReq
 			scratch[0] = first
-			batch, stopped := collectCombinedBatch(scratch[:1], queue, stop)
+			batch := d.collectCombinedBatchLocked(scratch[:1])
+			leftovers := d.combineQueueLenLocked()
 			n := min(len(want), commitCombineMaxBatch)
-			if stopped || len(batch) != n || len(queue) != len(want)-n {
-				t.Fatalf("batch=%d stopped=%v leftovers=%d; want %d/false/%d", len(batch), stopped, len(queue), n, len(want)-n)
+			if len(batch) != n || leftovers != len(want)-n {
+				d.combineMu.Unlock()
+				t.Fatalf("batch=%d leftovers=%d; want %d/%d", len(batch), leftovers, n, len(want)-n)
 			}
 			for i, req := range batch {
 				if req != want[i] {
+					d.combineMu.Unlock()
 					t.Fatalf("FIFO[%d]=%p want %p", i, req, want[i])
 				}
 			}
 			for i := n; i < len(want); i++ {
-				if req := <-queue; req != want[i] {
+				idx := d.combineQueueHead + (i - n)
+				if req := d.combineQueue[idx]; req != want[i] {
+					d.combineMu.Unlock()
 					t.Fatalf("leftover[%d]=%p want %p", i, req, want[i])
 				}
 			}
+			d.combineMu.Unlock()
 		})
 	}
 }
 
 // Invoke the same stop-observed collection/apply/finish/drain sequence as the
-// worker, with the stop selection deterministic (no competing ready request).
+// active leader, verifying collected requests apply durably while uncollected
+// queued requests receive errCommitCombinerClosed without being installed.
 func TestCommitCombinerCollectedStopAppliesAndReleases(t *testing.T) {
 	dir := t.TempDir()
 	d, err := Open(Options{Dir: dir})
@@ -79,22 +86,22 @@ func TestCommitCombinerCollectedStopAppliesAndReleases(t *testing.T) {
 		combinedTestReq("sync", "durable", false, true),
 	}
 	copy(scratch[:], collected)
-	queue := make(chan *commitCombineReq, 2)
-	stop := make(chan struct{})
-	close(stop)
-	batch, stopped := collectCombinedBatch(scratch[:len(collected)], queue, stop)
-	if !stopped || len(batch) != len(collected) {
-		t.Fatalf("stop lost collected batch: stopped=%v batch=%d", stopped, len(batch))
-	}
-	// These requests arrive after stop was observed; they must receive closed,
-	// and must not enter the already collected batch.
+	batch := scratch[:len(collected)]
+
+	// Stage pending uncollected requests and closing flag before leader completes.
 	pending := []*commitCombineReq{combinedTestReq("queued1", "no", false, false), combinedTestReq("queued2", "no", false, true)}
+	d.combineMu.Lock()
+	d.combineLeaderActive = true
+	d.combineClosing = true
 	for _, req := range pending {
-		queue <- req
+		d.enqueueCombinedLocked(req)
 	}
+	d.combineMu.Unlock()
+
 	err = d.applyCombinedBatch(batch)
 	d.finishCombined(batch, err)
-	d.drainCombined(queue, errCommitCombinerClosed)
+	d.runCommitCombinerLeaderDrain()
+
 	for _, req := range collected {
 		if err := combinedTestResult(t, req); err != nil {
 			t.Fatal(err)
@@ -137,23 +144,29 @@ func TestCommitCombinerBacklogFIFOAndBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.stopCommitCombiner()
-	queue := make(chan *commitCombineReq, 130)
-	stop, done := make(chan struct{}), make(chan struct{})
+
 	requests := make([]*commitCombineReq, 130)
+	d.combineMu.Lock()
+	d.combineActive = true
+	d.combineLeaderActive = true
+	d.combineQueueCap = 256
 	for i := range requests {
 		requests[i] = combinedTestReq("ordered", fmt.Sprint(i), i == 63 || i == 128, i == 17)
 		if i == 0 {
 			requests[i].key = []byte("anchor")
 		}
-		queue <- requests[i]
+		d.enqueueCombinedLocked(requests[i])
 	}
+	d.combineMu.Unlock()
+
 	gate1, gate2 := make(chan error), make(chan error)
 	requests[63].result, requests[127].result = gate1, gate2
-	var stopOnce sync.Once
-	go d.commitCombinerLoop(queue, stop, done)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.runCommitCombinerLeaderDrain()
+	}()
 	defer func() {
-		// Also release delivery gates on every assertion/error path before join.
-		stopOnce.Do(func() { close(stop) })
 		go func() {
 			for {
 				select {
@@ -167,7 +180,7 @@ func TestCommitCombinerBacklogFIFOAndBound(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			t.Error("combiner did not join")
+			t.Error("combiner leader did not join")
 		}
 		if err := d.Close(); err != nil {
 			t.Error(err)
@@ -176,8 +189,11 @@ func TestCommitCombinerBacklogFIFOAndBound(t *testing.T) {
 	if err := combinedTestResult(t, requests[0]); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := d.Get([]byte("ordered")); err != nil || got != nil || len(queue) != 66 {
-		t.Fatalf("first cut value=%q err=%v queued=%d; want deleted and 66 leftovers", got, err, len(queue))
+	d.combineMu.Lock()
+	rem1 := d.combineQueueLenLocked()
+	d.combineMu.Unlock()
+	if got, err := d.Get([]byte("ordered")); err != nil || got != nil || rem1 != 66 {
+		t.Fatalf("first cut value=%q err=%v queued=%d; want deleted and 66 leftovers", got, err, rem1)
 	}
 	state := d.rootPublication.coordinator.Stats()
 	if state.DurableCommitSeq == 0 || state.DurableCommitSeq != state.VisibleCommitSeq {
@@ -189,8 +205,11 @@ func TestCommitCombinerBacklogFIFOAndBound(t *testing.T) {
 	if err := combinedTestResult(t, requests[64]); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := d.Get([]byte("ordered")); err != nil || string(got) != "127" || len(queue) != 2 {
-		t.Fatalf("second cut value=%q err=%v queued=%d; want 127 and 2 leftovers", got, err, len(queue))
+	d.combineMu.Lock()
+	rem2 := d.combineQueueLenLocked()
+	d.combineMu.Unlock()
+	if got, err := d.Get([]byte("ordered")); err != nil || string(got) != "127" || rem2 != 2 {
+		t.Fatalf("second cut value=%q err=%v queued=%d; want 127 and 2 leftovers", got, err, rem2)
 	}
 	if err := combinedTestResult(t, requests[127]); err != nil {
 		t.Fatal(err)
@@ -218,28 +237,25 @@ func TestCommitCombinerSyncFailureFansOutAndPoisons(t *testing.T) {
 	}
 	defer d.Close()
 	d.stopCommitCombiner()
-	queue := make(chan *commitCombineReq, 3)
-	stop, done := make(chan struct{}), make(chan struct{})
 	requests := []*commitCombineReq{
 		combinedTestReq("one", "1", false, false),
 		combinedTestReq("two", "2", false, true),
 		combinedTestReq("three", "3", false, false),
 	}
+	d.combineMu.Lock()
+	d.combineActive = true
+	d.combineLeaderActive = true
+	d.combineQueueCap = 16
 	for _, req := range requests {
-		queue <- req
+		d.enqueueCombinedLocked(req)
 	}
+	d.combineMu.Unlock()
+
 	// Existing physical meta-sync failpoint, after candidate installation.
 	d.testFailSyncMeta.Store(true)
-	go d.commitCombinerLoop(queue, stop, done)
-	defer func() {
-		close(stop)
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Error("failed combiner did not join")
-		}
-		d.testFailSyncMeta.Store(false)
-	}()
+	defer d.testFailSyncMeta.Store(false)
+	d.runCommitCombinerLeaderDrain()
+
 	var firstErr error
 	for i, req := range requests {
 		err := combinedTestResult(t, req)
@@ -260,26 +276,26 @@ func TestCommitCombinerSyncFailureFansOutAndPoisons(t *testing.T) {
 	}
 }
 
-// Delay starting the worker, rather than delaying collection. All public callers
-// are then observably queued with independent owned copies before one real apply.
+// Hold leader election active while all public callers enqueue, then run one
+// leader drain pass so all 16 concurrent callers apply in a single commit cut.
+// Each caller clears its buffers immediately after return to verify zero
+// use-after-return under -race.
 func TestCommitCombinerConcurrentQueuedCopies(t *testing.T) {
 	d, err := Open(Options{Dir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	d.stopCommitCombiner()
-	queue := make(chan *commitCombineReq, 32)
-	stop, done := make(chan struct{}), make(chan struct{})
 	d.combineMu.Lock()
-	d.combineReqCh, d.combineStopCh = queue, stop
+	d.combineActive = true
+	d.combineLeaderActive = true
+	d.combineQueueCap = 32
 	d.combineMu.Unlock()
-	var startOnce sync.Once
-	startWorker := func() {
-		startOnce.Do(func() {
-			d.combineMu.Lock()
-			d.combineDoneCh = done
-			d.combineMu.Unlock()
-			go d.commitCombinerLoop(queue, stop, done)
+
+	var drainOnce sync.Once
+	drainLeader := func() {
+		drainOnce.Do(func() {
+			d.runCommitCombinerLeaderDrain()
 		})
 	}
 	const count = 16
@@ -292,6 +308,9 @@ func TestCommitCombinerConcurrentQueuedCopies(t *testing.T) {
 		go func(i int) {
 			defer callers.Done()
 			handled, err := d.writeViaCommitCombiner(keys[i], values[i], false, i == count/2)
+			// Clobber caller buffers immediately upon return.
+			clear(keys[i])
+			clear(values[i])
 			if !handled && err == nil {
 				err = errors.New("queued public request unexpectedly fell back")
 			}
@@ -300,12 +319,8 @@ func TestCommitCombinerConcurrentQueuedCopies(t *testing.T) {
 	}
 	callersDone := make(chan struct{})
 	go func() { callers.Wait(); close(callersDone) }()
-	var held []*commitCombineReq
 	defer func() {
-		for _, req := range held {
-			queue <- req
-		}
-		startWorker()
+		drainLeader()
 		d.stopCommitCombiner()
 		select {
 		case <-callersDone:
@@ -316,26 +331,24 @@ func TestCommitCombinerConcurrentQueuedCopies(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	// Actual receives establish the ownership transfer before caller buffers are
-	// mutated (observing channel length alone is not that synchronization).
-	for i := 0; i < count; i++ {
-		select {
-		case req := <-queue:
-			held = append(held, req)
-		case <-time.After(5 * time.Second):
-			t.Fatalf("public backlog captured=%d want %d", len(held), count)
+
+	// Wait until all 16 callers are queued behind the held leader.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		d.combineMu.Lock()
+		queued := d.combineQueueLenLocked()
+		d.combineMu.Unlock()
+		if queued == count {
+			break
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("public backlog captured=%d want %d", queued, count)
+		}
+		time.Sleep(time.Millisecond)
 	}
-	for i := range keys {
-		clear(keys[i])
-		clear(values[i])
-	}
-	for _, req := range held {
-		queue <- req
-	}
-	held = nil
+
 	before := d.State().CommitSeq
-	startWorker()
+	drainLeader()
 	for i := 0; i < count; i++ {
 		select {
 		case err := <-errorsCh:
@@ -349,7 +362,7 @@ func TestCommitCombinerConcurrentQueuedCopies(t *testing.T) {
 	if after := d.State().CommitSeq; after != before+1 {
 		t.Fatalf("one prequeued cohort published %d cuts, want 1", after-before)
 	}
-	for i := range keys {
+	for i := 0; i < count; i++ {
 		key, want := []byte(fmt.Sprintf("key-%02d", i)), fmt.Sprintf("value-%02d", i)
 		if got, err := d.Get(key); err != nil || string(got) != want {
 			t.Fatalf("owned %q=%q error=%v want %q", key, got, err, want)

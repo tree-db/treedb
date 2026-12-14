@@ -1368,12 +1368,14 @@ func encodeMKRowKey(
 	r int,
 ) []byte {
 	nb := plan.nullBytes
-	dst = dst[:nb]
-	if nb == 1 {
-		dst[0] = 0
+	if cap(dst) < nb {
+		dst = make([]byte, nb)
 	} else {
-		for i := 0; i < nb; i++ {
-			dst[i] = 0
+		dst = dst[:nb]
+		if nb == 1 {
+			dst[0] = 0
+		} else {
+			clear(dst)
 		}
 	}
 	for ki := range plan.keys {

@@ -945,6 +945,41 @@ func TestColumnarMultiKeyGroupBy_HighCardBailoutAndLimits(t *testing.T) {
 	})
 }
 
+func TestColumnarMultiKeyGroupBy_LargeKeyCountNullBitmap(t *testing.T) {
+	// Regression test: >4096 group keys requires nullBytes > 512 (initial stack
+	// scratch capacity). encodeMKRowKey must grow dst instead of panicking.
+	const numKeys = 4200
+	keys := make([]mkKeySpec, numKeys)
+	for i := 0; i < numKeys; i++ {
+		if i%2 == 0 {
+			keys[i] = mkKeySpec{kind: mkKeyDirectInt64, valKind: mkValInt64, slot: 0}
+		} else {
+			keys[i] = mkKeySpec{kind: mkKeyDirectInt64, valKind: mkValInt64, slot: 1}
+		}
+	}
+	plan := &mkPlan{
+		keys:      keys,
+		nullBytes: (numKeys + 7) / 8, // 525 > 512
+	}
+	cols := []collections.ProjectedColumnSlice{
+		{Kind: collections.ProjectedColumnInt64, Int64s: []int64{42}},
+		{Kind: collections.ProjectedColumnInt64, Int64s: []int64{0}, Valid: []bool{false}},
+	}
+	var stackKey [512]byte
+	encoded := encodeMKRowKey(stackKey[:0], plan, cols, nil, nil, 0)
+	decoded := make([]Value, numKeys)
+	decodeMKKeyBorrowed(encoded, plan, decoded)
+	for i := 0; i < numKeys; i++ {
+		if i%2 == 0 {
+			if decoded[i].Kind != KindInt64 || decoded[i].I64 != 42 {
+				t.Fatalf("key %d = %#v, want Int64(42)", i, decoded[i])
+			}
+		} else if decoded[i].Kind != KindNull {
+			t.Fatalf("key %d = %#v, want Null", i, decoded[i])
+		}
+	}
+}
+
 func BenchmarkColumnarMultiKeyGroupBy_AB(b *testing.B) {
 	opts := treedb.OptionsFor(treedb.ProfileDurable, b.TempDir())
 	opts.BackgroundCheckpointInterval = -1

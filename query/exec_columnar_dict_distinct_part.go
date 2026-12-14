@@ -171,6 +171,7 @@ type dictDistinctBatchScratch struct {
 	activeAggStrArena []byte
 	nullActiveIdx     int32
 	dpc               *dictPairCache
+	partDedup         *partPairDedupTable
 	hasLastDictPart   bool
 	lastDictPartGen   uint64
 	lastDictPartID    uint64
@@ -211,6 +212,10 @@ func releaseDictDistinctScratch(s *dictDistinctBatchScratch) {
 	if s.dpc != nil {
 		releaseDictPairCache(s.dpc)
 		s.dpc = nil
+	}
+	if s.partDedup != nil {
+		releasePartPairDedupTable(s.partDedup)
+		s.partDedup = nil
 	}
 	if s.approxBytes() > maxPooledColumnarSlabBytes {
 		return
@@ -2017,50 +2022,25 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	pressureWatermark := (maxMem * 3) / 4
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
 
-	type preFilterCache struct {
-		valid       bool
-		gen         uint64
-		partID      uint64
-		partIdx     int
-		sameColDict bool
-		dictLen     int
-		filterMode  dictKeyFilterMode
-		filterCode  int64
-		filterHits  int
-		sameColLUT  []uint8
-		luts        [][]uint8
-		order       []int
+	var filterOnlyCols []bool
+	if hasFastFilter && len(zonePreds) > 0 {
+		filterOnlyCols = computePairHashFilterOnlyColumns(cp, p, fastFilter, zonePreds)
 	}
-	type workerFilterCache struct {
-		valid      bool
-		empty      bool
-		gen        uint64
-		partID     uint64
-		partIdx    int
-		dictLen    int
-		filterMode dictKeyFilterMode
-		filterCode int64
-		filterHits int
-		sameColLUT []uint8
-		luts       [][]uint8
-		order      []int
-		selRows    []int
-	}
-
-	preFilterSpec := compilePairHashPreFilter(cp.columnarFields, fastFilter)
-	var (
-		preLutsScratch     [][][]uint8
-		preOrderScratch    [][]int
-		preFilterCaches    []preFilterCache
-		workerFilterCaches []workerFilterCache
-	)
-	if preFilterSpec != nil {
-		preLutsScratch = make([][][]uint8, workers)
-		preOrderScratch = make([][]int, workers)
-		preFilterCaches = make([]preFilterCache, workers)
-	}
+	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
-		workerFilterCaches = make([]workerFilterCache, workers)
+		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+	}
+	var (
+		workerPartLUTs []columnarPartLUTCache
+		sameColCaches  []sameColDictFilterCache
+		workerSelRows  [][]int
+	)
+	if hasFastFilter {
+		workerPartLUTs = make([]columnarPartLUTCache, workers)
+		workerSelRows = make([][]int, workers)
+		if sameColDictFilter {
+			sameColCaches = make([]sameColDictFilterCache, workers)
+		}
 	}
 
 	var (
@@ -2305,95 +2285,23 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		return nil
 	}
 
-	// Enable ZeroCopyGranules whenever PREWHERE is not active: per-worker part
-	// caches preserve dict filter LUTs, dictPairCache, and codeHashCache across
-	// all granules of the same part via (Generation, PartID, PartIdx).
-	useZeroCopyGranules := preFilterSpec == nil
+	// Prefer zero-copy granule decoding: PreFilterGranule when preFilter is
+	// active (skipping high-cardinality distinct-target columns on filtered-out
+	// granules), ZeroCopyGranules when unfiltered or all columns are filter cols.
+	usePreFilterGranule := preFilter != nil
+	useZeroCopyGranules := preFilter == nil
 	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
+		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictHashes:            wantPopulateDictHashes(true),
 		ZeroCopyGranules:              useZeroCopyGranules,
+		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
-	if preFilterSpec != nil {
-		scanOpts.PreFilterColumns = preFilterSpec.columns
-		scanOpts.PreFilter = func(workerID int, preBatch *collections.ProjectedColumnBatch, keepGranules []bool) (bool, error) {
-			if fallbackHit.Load() {
-				return false, errUnnestEarlyStop
-			}
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			if preBatch.Rows == 0 {
-				clear(keepGranules)
-				return false, nil
-			}
-			var lutsPtr *[][]uint8
-			var orderPtr *[]int
-			if workerID >= 0 && workerID < len(preLutsScratch) {
-				lutsPtr = &preLutsScratch[workerID]
-				orderPtr = &preOrderScratch[workerID]
-				preFilterCaches[workerID].valid = false
-			}
-			anyMatch, fm, fc, fHits, scLUT, luts, order, ok := evalPairHashPreFilter(
-				preBatch,
-				preFilterSpec.preds,
-				sameColDictFilter,
-				keepGranules,
-				lutsPtr,
-				orderPtr,
-				sem,
-			)
-			if !ok {
-				fallbackHit.Store(true)
-				return false, errUnnestEarlyStop
-			}
-			visCount := int64(preBatch.Rows)
-			if preBatch.Visible != nil {
-				visCount = 0
-				for _, v := range preBatch.Visible {
-					if v {
-						visCount++
-					}
-				}
-			}
-			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-				return false, ErrScanLimitExceeded
-			}
-			if anyMatch && workerID >= 0 && workerID < len(preFilterCaches) {
-				if sameColDictFilter {
-					col0 := &preBatch.Columns[0]
-					dictLen := dictColumnLen(col0)
-					if dictLen > 0 && len(scLUT) == dictLen {
-						preFilterCaches[workerID] = preFilterCache{
-							valid:       true,
-							gen:         preBatch.Generation,
-							partID:      preBatch.PartID,
-							partIdx:     preBatch.PartIdx,
-							sameColDict: true,
-							dictLen:     dictLen,
-							filterMode:  fm,
-							filterCode:  fc,
-							filterHits:  fHits,
-							sameColLUT:  scLUT,
-						}
-					}
-				} else {
-					preFilterCaches[workerID] = preFilterCache{
-						valid:       true,
-						gen:         preBatch.Generation,
-						partID:      preBatch.PartID,
-						partIdx:     preBatch.PartIdx,
-						sameColDict: false,
-						luts:        luts,
-						order:       order,
-					}
-				}
-			}
-			return anyMatch, nil
-		}
+	if usePreFilterGranule {
+		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
 	}
 
 	// Phase 1: Parallel per-batch dict-code coalescing & hash-disjoint scatter.
@@ -2432,17 +2340,24 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			return errUnnestEarlyStop
 		}
 
+		if preFilter == nil {
+			visCount := columnarBatchVisibleRows(batch)
+			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+				return ErrScanLimitExceeded
+			}
+		}
+
 		sc := workerScratches[workerID]
 		useSameColDictPushdown := sameColDictFilter
 
 		var (
-			matched     []int
-			lutScratch  []uint8
-			lutScratch2 []uint8
-			filterMode  dictKeyFilterMode
-			filterLUT   []uint8
-			filterCode  int64
-			filterHits  int
+			matched        []int
+			lutScratch     []uint8
+			lutScratch2    []uint8
+			filterMode     dictKeyFilterMode
+			filterLUT      []uint8
+			filterCode     int64
+			batchHasFilter bool
 		)
 
 		keyCol0 := &batch.Columns[p.keySlots[0]]
@@ -2451,258 +2366,66 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 				fallbackHit.Store(true)
 				return errUnnestEarlyStop
 			}
-		} else if hasFastFilter {
+			if sc != nil {
+				lutScratch = sc.lutScratch
+				lutScratch2 = sc.lutScratch2
+			}
+			filterMode, filterCode, _, filterLUT = resolveSameColDictFilter(
+				&sameColCaches[workerID],
+				preFilter,
+				workerID,
+				batch,
+				keyCol0,
+				fastFilter,
+				sem,
+				&lutScratch,
+				&lutScratch2,
+			)
+			if sc != nil {
+				sc.lutScratch = lutScratch
+				sc.lutScratch2 = lutScratch2
+			}
+			if filterMode == dictFilterEmpty {
+				return nil
+			}
+		} else if hasFastFilter && !allColumnarFastPredsAlwaysTrue(batch, fastFilter, sem) {
+			batchHasFilter = true
 			var selRows []int
 			if sc != nil {
 				selRows = sc.selRows[:0]
-			} else if workerFilterCaches != nil {
-				selRows = workerFilterCaches[workerID].selRows[:0]
+			} else if workerSelRows != nil {
+				selRows = workerSelRows[workerID][:0]
 			}
-			reusedFilterLUTs := false
 			var activeLUTs [][]uint8
 			var activeOrder []int
-			if preFilterCaches != nil {
-				pc := &preFilterCaches[workerID]
-				if pc.valid && !pc.sameColDict &&
-					pc.gen == batch.Generation && pc.partID == batch.PartID && pc.partIdx == batch.PartIdx &&
-					len(pc.luts) == len(fastFilter) && len(pc.order) == len(fastFilter) {
-					pc.valid = false
-					if !validateDictFilterBatch(batch, fastFilter, sem) {
-						fallbackHit.Store(true)
-						return errUnnestEarlyStop
-					}
-					lensMatch := true
-					for i := range fastFilter {
-						if isDictPredKind(fastFilter[i].kind) {
-							if len(pc.luts[i]) != dictColumnLen(&batch.Columns[fastFilter[i].slotIdx]) {
-								lensMatch = false
-								break
-							}
-						}
-					}
-					if lensMatch {
-						activeLUTs = pc.luts
-						activeOrder = pc.order
-						reusedFilterLUTs = true
-					}
-				}
-			}
-			if !reusedFilterLUTs && workerFilterCaches != nil {
-				fc := &workerFilterCaches[workerID]
-				sameFilterPart := fc.valid &&
-					(batch.Generation != 0 || batch.PartID != 0) &&
-					fc.gen == batch.Generation && fc.partID == batch.PartID && fc.partIdx == batch.PartIdx
-				if sameFilterPart {
-					if !validateDictFilterBatch(batch, fastFilter, sem) {
-						fallbackHit.Store(true)
-						return errUnnestEarlyStop
-					}
-					if fc.empty {
-						matched = selRows[:0]
-						reusedFilterLUTs = true
-					} else if len(fc.luts) == len(fastFilter) && len(fc.order) == len(fastFilter) {
-						lensMatch := true
-						for i := range fastFilter {
-							if isDictPredKind(fastFilter[i].kind) {
-								if len(fc.luts[i]) != dictColumnLen(&batch.Columns[fastFilter[i].slotIdx]) {
-									lensMatch = false
-									break
-								}
-							}
-						}
-						if lensMatch {
-							activeLUTs = fc.luts
-							activeOrder = fc.order
-							reusedFilterLUTs = true
-						}
-					}
-				}
-			}
-			if !reusedFilterLUTs {
-				var lutsPtr *[][]uint8
-				var orderPtr *[]int
-				if workerFilterCaches != nil {
-					lutsPtr = &workerFilterCaches[workerID].luts
-					orderPtr = &workerFilterCaches[workerID].order
-				}
-				luts, order, _, impossible, ok := buildPairHashFilterLUTs(batch, fastFilter, lutsPtr, orderPtr, sem)
+			if cachedLUTs, cachedOrder, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+				activeLUTs = cachedLUTs
+				activeOrder = cachedOrder
+			} else {
+				luts, order, allTrue, impossible, ok := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, sem)
 				if !ok {
 					fallbackHit.Store(true)
 					return errUnnestEarlyStop
 				}
-				if workerFilterCaches != nil {
-					fc := &workerFilterCaches[workerID]
-					fc.valid = batch.Generation != 0 || batch.PartID != 0
-					fc.empty = impossible
-					fc.gen = batch.Generation
-					fc.partID = batch.PartID
-					fc.partIdx = batch.PartIdx
-					fc.luts = luts
-					fc.order = order
+				if impossible {
+					return nil
 				}
-				if !impossible {
+				if allTrue {
+					batchHasFilter = false
+				} else {
 					activeLUTs = luts
 					activeOrder = order
-				} else {
-					matched = selRows[:0]
 				}
 			}
-			if len(activeOrder) > 0 {
+			if batchHasFilter {
 				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, activeLUTs, activeOrder, selRows)
-			}
-			if sc != nil {
-				sc.selRows = matched[:0]
-			} else if workerFilterCaches != nil {
-				workerFilterCaches[workerID].selRows = matched[:0]
-			}
-		}
-
-		if preFilterSpec == nil {
-			visCount := int64(batch.Rows)
-			if batch.Visible != nil {
-				visCount = 0
-				for _, v := range batch.Visible {
-					if v {
-						visCount++
-					}
-				}
-			}
-			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-				return ErrScanLimitExceeded
-			}
-		}
-		if !useSameColDictPushdown && hasFastFilter && len(matched) == 0 {
-			return nil
-		}
-
-		if useSameColDictPushdown {
-			dictLen := dictColumnLen(keyCol0)
-			if dictLen == 0 {
-				return nil
-			}
-			reusedPreLUT := false
-			if preFilterCaches != nil {
-				pc := &preFilterCaches[workerID]
-				if pc.valid && pc.sameColDict &&
-					pc.gen == batch.Generation && pc.partID == batch.PartID && pc.partIdx == batch.PartIdx &&
-					pc.dictLen == dictLen {
-					filterHits = pc.filterHits
-					filterMode = pc.filterMode
-					filterCode = pc.filterCode
-					filterLUT = pc.sameColLUT
-					pc.valid = false
-					reusedPreLUT = true
-				}
-			}
-			if !reusedPreLUT && workerFilterCaches != nil {
-				fc := &workerFilterCaches[workerID]
-				if fc.valid &&
-					(batch.Generation != 0 || batch.PartID != 0) &&
-					fc.gen == batch.Generation && fc.partID == batch.PartID && fc.partIdx == batch.PartIdx &&
-					fc.dictLen == dictLen {
-					if fc.empty || fc.filterMode == dictFilterEmpty {
-						return nil
-					}
-					filterHits = fc.filterHits
-					filterMode = fc.filterMode
-					filterCode = fc.filterCode
-					filterLUT = fc.sameColLUT
-					reusedPreLUT = true
-				}
-			}
-			if !reusedPreLUT {
 				if sc != nil {
-					lutScratch = sc.lutScratch
-					lutScratch2 = sc.lutScratch2
+					sc.selRows = matched[:0]
+				} else if workerSelRows != nil {
+					workerSelRows[workerID] = matched[:0]
 				}
-				if cap(lutScratch) < dictLen {
-					lutScratch = make([]uint8, dictLen)
-				} else {
-					lutScratch = lutScratch[:dictLen]
-				}
-				filterHits = buildDictPredLUT(keyCol0, &fastFilter[0], lutScratch)
-				if sc != nil {
-					sc.lutScratch = lutScratch
-				}
-				if filterHits == 0 {
-					if workerFilterCaches != nil && (batch.Generation != 0 || batch.PartID != 0) {
-						workerFilterCaches[workerID] = workerFilterCache{
-							valid:      true,
-							empty:      true,
-							gen:        batch.Generation,
-							partID:     batch.PartID,
-							partIdx:    batch.PartIdx,
-							dictLen:    dictLen,
-							filterMode: dictFilterEmpty,
-						}
-					}
+				if len(matched) == 0 {
 					return nil
-				}
-				for fi := 1; fi < len(fastFilter); fi++ {
-					if cap(lutScratch2) < dictLen {
-						lutScratch2 = make([]uint8, dictLen)
-					} else {
-						lutScratch2 = lutScratch2[:dictLen]
-					}
-					h2 := buildDictPredLUT(keyCol0, &fastFilter[fi], lutScratch2)
-					if sc != nil {
-						sc.lutScratch2 = lutScratch2
-					}
-					if h2 == 0 {
-						if workerFilterCaches != nil && (batch.Generation != 0 || batch.PartID != 0) {
-							workerFilterCaches[workerID] = workerFilterCache{
-								valid:      true,
-								empty:      true,
-								gen:        batch.Generation,
-								partID:     batch.PartID,
-								partIdx:    batch.PartIdx,
-								dictLen:    dictLen,
-								filterMode: dictFilterEmpty,
-							}
-						}
-						return nil
-					}
-					filterHits = 0
-					for ci := 0; ci < dictLen; ci++ {
-						if lutScratch[ci] != 0 && lutScratch2[ci] != 0 {
-							filterHits++
-						} else {
-							lutScratch[ci] = 0
-						}
-					}
-					if filterHits == 0 {
-						if workerFilterCaches != nil && (batch.Generation != 0 || batch.PartID != 0) {
-							workerFilterCaches[workerID] = workerFilterCache{
-								valid:      true,
-								empty:      true,
-								gen:        batch.Generation,
-								partID:     batch.PartID,
-								partIdx:    batch.PartIdx,
-								dictLen:    dictLen,
-								filterMode: dictFilterEmpty,
-							}
-						}
-						return nil
-					}
-				}
-				filterLUT = lutScratch
-				filterMode, filterCode = classifyDictFilterLUT(filterLUT, filterHits, dictLen)
-				if filterMode == dictFilterEmpty {
-					return nil
-				}
-				if workerFilterCaches != nil && (batch.Generation != 0 || batch.PartID != 0) {
-					workerFilterCaches[workerID] = workerFilterCache{
-						valid:      true,
-						empty:      false,
-						gen:        batch.Generation,
-						partID:     batch.PartID,
-						partIdx:    batch.PartIdx,
-						dictLen:    dictLen,
-						filterMode: filterMode,
-						filterCode: filterCode,
-						filterHits: filterHits,
-						sameColLUT: filterLUT,
-					}
 				}
 			}
 		}
@@ -2729,6 +2452,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			if maxMem <= 0 || maxMem >= 4<<20 {
 				sc.dpc = acquireDictPairCache()
 			}
+			if !partPairDedupForceDisable.Load() && (maxMem <= 0 || int64(workers)*partPairDedupBytes <= maxMem/4) {
+				sc.partDedup = acquirePartPairDedupTable()
+			}
 			workerScratches[workerID] = sc
 		}
 
@@ -2746,6 +2472,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 		useCoalesce := false
 		sameDictPart := false
 		var dpc *dictPairCache
+		var partDedup *partPairDedupTable
 		if isDict && dictLen > 0 {
 			sameDictPart = sc.hasLastDictPart &&
 				(batch.Generation != 0 || batch.PartID != 0) &&
@@ -2758,6 +2485,12 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					sc.dpc.nextPart()
 				}
 				dpc = sc.dpc
+			}
+			if sc.partDedup != nil {
+				if !sameDictPart {
+					sc.partDedup.nextPart()
+				}
+				partDedup = sc.partDedup
 			}
 			sc.hasLastDictPart = true
 			sc.lastDictPartGen = batch.Generation
@@ -2806,6 +2539,9 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					}
 					lastPairCode, lastPairV, hasLastPair = c, v, true
 					if uint64(c) >= uDict {
+						if partDedup != nil && !partDedup.disabled && partDedup.seenOrInsert(-1, v, pairHash(-1, v)) {
+							return
+						}
 						if sc.nullActiveIdx < 0 {
 							sc.nullActiveIdx = int32(len(activeCodes))
 							activeCodes = append(activeCodes, dictDistinctActiveCode{
@@ -2828,6 +2564,12 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					}
 					if dpc != nil && uint64(c) <= math.MaxUint32 && dpc.seenOrRecord(uint32(c), v) {
 						return
+					}
+					if partDedup != nil && !partDedup.disabled {
+						h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+						if partDedup.seenOrInsert(c, v, h^(h>>32)) {
+							return
+						}
 					}
 					slot := &codeMap[c]
 					if slot.gen != curGen {
@@ -2872,6 +2614,12 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 								if useDPC && dpc.seenOrRecord(uint32(c), v) {
 									continue
 								}
+								if partDedup != nil && !partDedup.disabled {
+									h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+									if partDedup.seenOrInsert(c, v, h^(h>>32)) {
+										continue
+									}
+								}
 								slot := &codeMap[c]
 								if slot.gen != curGen {
 									ai := int32(len(activeCodes))
@@ -2913,6 +2661,12 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 								lastPairCode, lastPairV, hasLastPair = c, v, true
 								if useDPC && dpc.seenOrRecord(uint32(c), v) {
 									continue
+								}
+								if partDedup != nil && !partDedup.disabled {
+									h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+									if partDedup.seenOrInsert(c, v, h^(h>>32)) {
+										continue
+									}
 								}
 								slot := &codeMap[c]
 								if slot.gen != curGen {
@@ -2956,6 +2710,12 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 								if useDPC && dpc.seenOrRecord(uint32(c), v) {
 									continue
 								}
+								if partDedup != nil && !partDedup.disabled {
+									h := uint64(c)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+									if partDedup.seenOrInsert(c, v, h^(h>>32)) {
+										continue
+									}
+								}
 								slot := &codeMap[c]
 								if slot.gen != curGen {
 									ai := int32(len(activeCodes))
@@ -2998,7 +2758,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							}
 						}
 					}
-				} else if !useSameColDictPushdown && !hasFastFilter && !keyNullable && vis == nil {
+				} else if !useSameColDictPushdown && !batchHasFilter && !keyNullable && vis == nil {
 					for start := 0; start < n; start += 4096 {
 						end := min(start+4096, n)
 						for r := start; r < end; r++ {
@@ -3077,7 +2837,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							}
 						}
 					}
-				} else if hasFastFilter {
+				} else if batchHasFilter {
 					for i, r := range matched {
 						if keyNullable && columnarRowIsNullOrMissing(keyCol0, r) {
 							recordCodeVal(-1, vs[r])
@@ -3178,6 +2938,16 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 								return nil
 							}
 						}
+						if partDedup != nil && !partDedup.disabled {
+							dedupKey := int64(-1)
+							if rowCode < uDict {
+								dedupKey = int64(rowCode)
+							}
+							h := uint64(dedupKey)*0x9e3779b97f4a7c15 ^ uint64(v)*0xbf58476d1ce4e5b9
+							if partDedup.seenOrInsert(dedupKey, v, h^(h>>32)) {
+								return nil
+							}
+						}
 						ac := &activeCodes[ai]
 						if ac.valCount == 0 {
 							ac.firstVal = v
@@ -3267,7 +3037,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 							}
 						}
 					}
-				} else if hasFastFilter {
+				} else if batchHasFilter {
 					for i, r := range matched {
 						if err := processRow(r); err != nil {
 							return err
@@ -3320,7 +3090,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			useCodeHash := false
 			var codeHash []dictDistinctHashSlot
 			var codeHashGen uint32
-			if !hasPreHashes && useZeroCopyGranules && batch.Granules == 1 && (batch.Generation != 0 || batch.PartID != 0) {
+			if !hasPreHashes && (useZeroCopyGranules || usePreFilterGranule) && batch.Granules == 1 && (batch.Generation != 0 || batch.PartID != 0) {
 				if sc.ensureCodeHash(dictLen, sameDictPart, maxMem, &curMem, &peakMem) {
 					useCodeHash = true
 					codeHash = sc.codeHash
@@ -3522,7 +3292,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 					}
 				}
 			}
-		} else if hasFastFilter {
+		} else if batchHasFilter {
 			for i, r := range matched {
 				if err := scatterSingleRow(r); err != nil {
 					return err

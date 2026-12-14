@@ -224,7 +224,7 @@ type groupedFrameCacheShard struct {
 	clockHand    int
 	allocated    atomic.Bool
 	liveCount    atomic.Int32
-	admitFloor   atomic.Uint32
+	admitFloor   atomic.Uint64 // packed (gen << 4) | (minEst & 0xF)
 	rejectStreak atomic.Uint32
 	slots        []groupedFrameCacheSlot
 }
@@ -357,6 +357,44 @@ func (c *groupedFrameCache) reserve(n int) bool {
 		return false
 	}
 	return true
+}
+
+func (c *groupedFrameCache) reserveDeficit(n int) int {
+	if c == nil || n <= 0 {
+		return 0
+	}
+	var deficit int64
+	if c.maxBytes > 0 {
+		if need := c.retainedBytes.Load() + int64(n) - c.maxBytes; need > deficit {
+			deficit = need
+		}
+	}
+	if c.budget != nil {
+		if limit := c.budget.limit.Load(); limit > 0 {
+			if need := c.budget.retained.Load() + int64(n) - limit; need > deficit {
+				deficit = need
+			}
+		}
+	}
+	if deficit <= 0 {
+		return 0
+	}
+	if deficit > int64(n) {
+		return n
+	}
+	return int(deficit)
+}
+
+func slotReclaimableBytes(slot *groupedFrameCacheSlot) int {
+	if slot == nil || !slot.valid {
+		return 0
+	}
+	// Active COW borrows hold an extra reference on slot.buf, so evicting this
+	// slot cannot immediately reclaim budget until the borrow releases.
+	if slot.buf != nil && slot.buf.refs.Load() > 1 {
+		return 0
+	}
+	return int(slot.rawLen)
 }
 
 func (c *groupedFrameCache) releaseRetained(n int) {
@@ -1100,7 +1138,10 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	// same-key replacements/upgrades.
 	if s.cap > 1 && s.allocated.Load() && int(s.liveCount.Load()) >= s.cap {
 		if sk := c.sketch.Load(); sk != nil {
-			if floor := s.admitFloor.Load(); floor >= 2 {
+			g := sk.gen.Load()
+			packed := s.admitFloor.Load()
+			floor := uint32(packed & 0xF)
+			if g&1 == 0 && (packed>>4) == g && floor >= 2 {
 				sameKey := false
 				slots := s.slots
 				for i := range slots {
@@ -1174,23 +1215,27 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 			}
 		}
 
-		if !c.reserve(len(raw)) {
-			// Pre-validate ALL local victims needed to cover len(raw) against
-			// TinyLFU before evicting any resident slot, so a multi-victim
-			// rejection never leaves an earlier resident evicted.
-			var planStack [8]int
-			plan := planStack[:0]
-			plannedBytes := 0
-			if victimIdx >= 0 && s.slots[victimIdx].valid {
-				plan = append(plan, victimIdx)
-				plannedBytes += int(s.slots[victimIdx].rawLen)
-				victimIdx = -1
-			}
+		for !c.reserve(len(raw)) {
 			if s.cap > 1 && !replaced {
+				deficit := c.reserveDeficit(len(raw))
+				if deficit <= 0 {
+					continue
+				}
+				// Pre-validate ALL local victims needed to cover the actual
+				// byte deficit against TinyLFU before evicting any resident
+				// slot, accounting for COW-pinned frames (0 reclaimable bytes)
+				// and CLOCK second-chance semantics without mutating ref bits.
+				var planStack [8]int
+				plan := planStack[:0]
+				plannedBytes := 0
+				if victimIdx >= 0 && s.slots[victimIdx].valid {
+					plan = append(plan, victimIdx)
+					plannedBytes += slotReclaimableBytes(&s.slots[victimIdx])
+				}
 				cand := getCandEst()
 				hand := s.clockHand
-				for pass := 0; pass < 2 && plannedBytes < len(raw); pass++ {
-					for step := 0; step < len(s.slots) && plannedBytes < len(raw); step++ {
+				for pass := 0; pass < 2 && plannedBytes < deficit; pass++ {
+					for step := 0; step < len(s.slots) && plannedBytes < deficit; step++ {
 						i := (hand + step) % len(s.slots)
 						if !s.slots[i].valid {
 							continue
@@ -1209,41 +1254,65 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 						if pass == 0 && ref {
 							continue
 						}
+						// Pass 1 treats Pass-0-skipped ref=true slots as
+						// effRef=false, matching clockVictimLocked's second-chance sweep.
+						effRef := ref && pass == 0
 						vEst := sk.estimate(groupedFrameCacheHash(s.slots[i].start, s.slots[i].verifyCRC))
-						if !tinyLFUShouldAdmit(cand, vEst, ref) {
-							// TinyLFU rejected this cold candidate against a required
-							// local victim: abort with zero slots evicted and do not
-							// fall back to peer eviction.
+						if !tinyLFUShouldAdmit(cand, vEst, effRef) {
 							c.skippedAdmission.Add(1)
 							return false
 						}
 						plan = append(plan, i)
-						plannedBytes += int(s.slots[i].rawLen)
+						plannedBytes += slotReclaimableBytes(&s.slots[i])
 					}
 				}
-			}
-			pi := 0
-			for !c.reserve(len(raw)) {
-				idx := -1
-				for pi < len(plan) {
-					candIdx := plan[pi]
-					pi++
-					if s.slots[candIdx].valid {
-						idx = candIdx
-						break
-					}
-				}
-				if idx < 0 && (s.cap <= 1 || replaced) {
-					idx, _, _ = s.clockVictimLocked(sk)
-				}
-				if idx < 0 {
+				if len(plan) == 0 {
 					if c.reserveWithPeerEvict(len(raw)) {
 						break
 					}
 					c.skippedBudget.Add(1)
 					return false
 				}
-				s.evictSlotLocked(c, idx)
+				reserved := false
+				for _, idx := range plan {
+					if c.reserve(len(raw)) {
+						reserved = true
+						break
+					}
+					if !s.slots[idx].valid {
+						continue
+					}
+					s.evictSlotLocked(c, idx)
+					if idx == victimIdx {
+						victimIdx = -1
+					}
+				}
+				if reserved {
+					break
+				}
+				continue
+			}
+
+			// Single-slot shard or same-key replacement: evict one local victim
+			// (if any) or fall through to peer eviction.
+			idx := victimIdx
+			if idx >= 0 && !s.slots[idx].valid {
+				idx = -1
+				victimIdx = -1
+			}
+			if idx < 0 {
+				idx, _, _ = s.clockVictimLocked(sk)
+			}
+			if idx < 0 {
+				if c.reserveWithPeerEvict(len(raw)) {
+					break
+				}
+				c.skippedBudget.Add(1)
+				return false
+			}
+			s.evictSlotLocked(c, idx)
+			if idx == victimIdx {
+				victimIdx = -1
 			}
 		}
 	}
@@ -1462,19 +1531,28 @@ func (s *groupedFrameCacheShard) clockVictimLocked(sk *groupedFrameTinyLFU) (idx
 		return -1, false, 0
 	}
 	if sk != nil {
+		g1 := sk.gen.Load()
 		slot := &s.slots[idx]
 		victimEst = sk.estimate(groupedFrameCacheHash(slot.start, slot.verifyCRC))
-		minEst := victimEst
-		for i := range s.slots {
-			sl := &s.slots[i]
-			if !sl.valid || i == idx {
-				continue
+		if g1&1 == 0 {
+			minEst := victimEst
+			for i := range s.slots {
+				sl := &s.slots[i]
+				if !sl.valid || i == idx {
+					continue
+				}
+				if e := sk.estimate(groupedFrameCacheHash(sl.start, sl.verifyCRC)); e < minEst {
+					minEst = e
+				}
 			}
-			if e := sk.estimate(groupedFrameCacheHash(sl.start, sl.verifyCRC)); e < minEst {
-				minEst = e
+			if sk.gen.Load() == g1 {
+				s.admitFloor.Store((g1 << 4) | uint64(minEst&0xF))
+			} else {
+				s.admitFloor.Store(0)
 			}
+		} else {
+			s.admitFloor.Store(0)
 		}
-		s.admitFloor.Store(uint32(minEst))
 	}
 	return idx, victimRef, victimEst
 }

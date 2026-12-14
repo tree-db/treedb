@@ -38,6 +38,7 @@ type groupedFrameTinyLFU struct {
 
 	accesses atomic.Uint64
 	halving  atomic.Bool
+	gen      atomic.Uint64 // seqlock generation: odd while aging active, even when stable
 	resets   atomic.Uint64
 }
 
@@ -196,16 +197,20 @@ func (s *groupedFrameTinyLFU) advanceWindow(delta uint64, c *groupedFrameCache) 
 			}
 		}
 		if consumed {
-			s.halve(c)
+			s.halve()
 		}
 		s.halving.Store(false)
-		if !consumed || s.accesses.Load() < s.resetThreshold {
+		if s.accesses.Load() < s.resetThreshold {
 			return
 		}
 	}
 }
 
-func (s *groupedFrameTinyLFU) halve(c *groupedFrameCache) {
+func (s *groupedFrameTinyLFU) halve() {
+	// Bump generation to odd before mutating counters/Doorkeeper and back to
+	// even afterwards so shard admitFloors tagged with an older generation are
+	// invalidated atomically in O(1) without a cross-shard clear race.
+	s.gen.Add(1)
 	for i := range s.rows {
 		word := &s.rows[i]
 		for retry := 0; retry < tinyLFUMaxCASRetries; retry++ {
@@ -224,15 +229,7 @@ func (s *groupedFrameTinyLFU) halve(c *groupedFrameCache) {
 			s.dkWords[i].Store(0)
 		}
 	}
-	if c != nil {
-		for i := range c.shards {
-			// Clearing the Doorkeeper drops resident frequency estimates by 1
-			// on top of halving; invalidate cached shard admission floors
-			// completely so stale floors never reject valid admissions.
-			c.shards[i].admitFloor.Store(0)
-			c.shards[i].rejectStreak.Store(0)
-		}
-	}
+	s.gen.Add(1)
 	s.resets.Add(1)
 }
 
@@ -240,6 +237,7 @@ func (s *groupedFrameTinyLFU) clear() {
 	if s == nil {
 		return
 	}
+	s.gen.Add(1)
 	for i := range s.rows {
 		if s.rows[i].Load() != 0 {
 			s.rows[i].Store(0)
@@ -251,4 +249,5 @@ func (s *groupedFrameTinyLFU) clear() {
 		}
 	}
 	s.accesses.Store(0)
+	s.gen.Add(1)
 }

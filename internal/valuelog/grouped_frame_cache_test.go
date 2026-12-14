@@ -1417,4 +1417,214 @@ func TestGroupedFrameCacheTinyLFUCodeRabbitInvariants(t *testing.T) {
 			t.Fatalf("admitFloor after peer eviction = %d, want 0", got)
 		}
 	})
+
+	t.Run("PartialBudgetDeficitOnlyEvictsRequiredLocalVictims", func(t *testing.T) {
+		const smallBytes = 1024
+		const largeBytes = 2048
+		// Budget = 3072 B with 2 x 1024 B residents -> 1024 B already free!
+		// Admitting a 2048 B candidate has deficit = 1024 B (needs ONLY 1 local
+		// victim, not 2!), so the hot 2nd resident must NOT block admission.
+		f := newTestGroupedCacheFile(8, largeBytes*2, int64(3*smallBytes))
+		c := f.ensureGroupedFrameCache()
+		c.ensureTinyLFU()
+		smallOffsets := groupedCacheOffsets(smallBytes)
+		largeOffsets := groupedCacheOffsets(largeBytes)
+		dst := make([]byte, 0, largeBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 3; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		if !c.store(shard0Keys[0], false, 1, smallOffsets, bytes.Repeat([]byte("C"), smallBytes), false) {
+			t.Fatal("store cold resident failed")
+		}
+		if !c.store(shard0Keys[1], false, 1, smallOffsets, bytes.Repeat([]byte("H"), smallBytes), false) {
+			t.Fatal("store hot resident failed")
+		}
+		for rep := 0; rep < 64; rep++ {
+			_, _, _, _ = f.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &smallOffsets, smallBytes, 0, dst)
+		}
+		candHash := groupedFrameCacheHash(shard0Keys[2], false)
+		sk := c.sketch.Load()
+		for i := 0; i < 4; i++ {
+			sk.increment(candHash)
+		}
+		if admitted := c.store(shard0Keys[2], false, 1, largeOffsets, bytes.Repeat([]byte("L"), largeBytes), false); !admitted {
+			t.Fatal("expected large candidate to be admitted by evicting only cold resident (deficit=1024B)")
+		}
+		if _, _, err, hit := f.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &smallOffsets, smallBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("hot resident should remain cached when deficit needed only 1 victim: hit=%v err=%v", hit, err)
+		}
+	})
+
+	t.Run("PinnedCOWFrameAndHotLocalResidentDoesNotPeerEvict", func(t *testing.T) {
+		const frameBytes = 1024
+		var peerEvictCalls atomic.Int64
+		var peerCache *groupedFrameCache
+		sharedBudget := newGroupedFrameCacheBudgetWithEvict(int64(3*frameBytes), func(exclude *groupedFrameCache, _ int) bool {
+			peerEvictCalls.Add(1)
+			if peerCache == nil || peerCache == exclude {
+				return false
+			}
+			for i := range peerCache.shards {
+				if peerCache.tryEvictOldestFromShard(i) > 0 {
+					return true
+				}
+			}
+			return false
+		})
+		fMain := &File{}
+		cMain := newGroupedFrameCache(fMain, 8, frameBytes*2, 0, sharedBudget)
+		fMain.groupedFrameCache.Store(cMain)
+		cMain.ensureTinyLFU()
+
+		fPeer := &File{}
+		peerCache = newGroupedFrameCache(fPeer, 8, frameBytes*2, 0, sharedBudget)
+		fPeer.groupedFrameCache.Store(peerCache)
+		peerCache.ensureTinyLFU()
+
+		offsets := groupedCacheOffsets(frameBytes)
+		dst := make([]byte, 0, frameBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 3; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(cMain.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		if !cMain.store(shard0Keys[0], false, 1, offsets, bytes.Repeat([]byte("B"), frameBytes), false) {
+			t.Fatal("store pinned cold frame failed")
+		}
+		if !cMain.store(shard0Keys[1], false, 1, offsets, bytes.Repeat([]byte("H"), frameBytes), false) {
+			t.Fatal("store hot local frame failed")
+		}
+		peerHot := cb122FrameStart(888)
+		if !peerCache.store(peerHot, false, 1, offsets, bytes.Repeat([]byte("P"), frameBytes), false) {
+			t.Fatal("store peerHot failed")
+		}
+		// Simulate an active COW borrow on shard0Keys[0] so evicting it reclaims 0 bytes.
+		s0 := &cMain.shards[0]
+		s0.mu.Lock()
+		var pinnedBuf *groupedFrameRawBuf
+		for i := range s0.slots {
+			if s0.slots[i].valid && s0.slots[i].start == shard0Keys[0] {
+				pinnedBuf = s0.slots[i].buf
+				pinnedBuf.refs.Add(1)
+				break
+			}
+		}
+		s0.mu.Unlock()
+		if pinnedBuf == nil {
+			t.Fatal("expected non-nil buf for shard0Keys[0]")
+		}
+		defer pinnedBuf.refs.Add(-1)
+
+		for rep := 0; rep < 64; rep++ {
+			_, _, _, _ = fMain.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &offsets, frameBytes, 0, dst)
+		}
+		// Candidate is warmer than pinned cold slot (freq ~4) but colder than hot local slot (freq ~15).
+		sk := cMain.sketch.Load()
+		candHash := groupedFrameCacheHash(shard0Keys[2], false)
+		for i := 0; i < 4; i++ {
+			sk.increment(candHash)
+		}
+		// Because pinned slot yields 0 reclaimable bytes, planner must also
+		// check hot local resident and reject WITHOUT calling peer eviction!
+		if admitted := cMain.store(shard0Keys[2], false, 1, offsets, bytes.Repeat([]byte("C"), frameBytes), false); admitted {
+			t.Fatal("expected rejection against hot local resident when cold slot is COW-pinned")
+		}
+		if got := peerEvictCalls.Load(); got != 0 {
+			t.Fatalf("peerEvictCalls=%d, want 0 when hot local resident rejects candidate", got)
+		}
+		if _, _, err, hit := fPeer.groupedFrameCacheReadTo(peerHot, false, 1, &offsets, frameBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("peer hot frame evicted: hit=%v err=%v", hit, err)
+		}
+	})
+
+	t.Run("ClockSecondChanceRefClearInMultiVictimPlan", func(t *testing.T) {
+		const smallBytes = 1024
+		const largeBytes = 2048
+		// 2 x 1024 B cold residents both with ref=true; candidate is warmer
+		// (freq ~5) and needs both slots (2048 B). Pass 0 skips ref=true,
+		// Pass 1 evaluates effRef=false (matching clockVictimLocked) so admission
+		// succeeds instead of permanently rejecting on ref=true!
+		f := newTestGroupedCacheFile(8, largeBytes*2, int64(2*smallBytes))
+		c := f.ensureGroupedFrameCache()
+		c.ensureTinyLFU()
+		smallOffsets := groupedCacheOffsets(smallBytes)
+		largeOffsets := groupedCacheOffsets(largeBytes)
+		dst := make([]byte, 0, largeBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 3; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		for _, k := range shard0Keys[:2] {
+			if !c.store(k, false, 1, smallOffsets, bytes.Repeat([]byte("R"), smallBytes), false) {
+				t.Fatalf("store %d failed", k)
+			}
+			// Single hit sets ref=true with low TinyLFU frequency (~1-2).
+			_, _, _, _ = f.groupedFrameCacheReadTo(k, false, 1, &smallOffsets, smallBytes, 0, dst)
+		}
+		sk := c.sketch.Load()
+		candHash := groupedFrameCacheHash(shard0Keys[2], false)
+		for i := 0; i < 6; i++ {
+			sk.increment(candHash)
+		}
+		if admitted := c.store(shard0Keys[2], false, 1, largeOffsets, bytes.Repeat([]byte("W"), largeBytes), false); !admitted {
+			t.Fatal("expected warmer candidate to admit via CLOCK Pass 1 (effRef=false) across ref=true residents")
+		}
+	})
+
+	t.Run("GenerationTaggedAdmitFloorBypassedOnAging", func(t *testing.T) {
+		const frameBytes = 1024
+		f := newTestGroupedCacheFile(8, frameBytes*2, int64(8*frameBytes))
+		c := f.ensureGroupedFrameCache()
+		sk := c.ensureTinyLFU()
+		offsets := groupedCacheOffsets(frameBytes)
+		dst := make([]byte, 0, frameBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 5; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		for _, k := range shard0Keys[:4] {
+			if !c.store(k, false, 1, offsets, bytes.Repeat([]byte("G"), frameBytes), false) {
+				t.Fatalf("store %d failed", k)
+			}
+			for rep := 0; rep < 32; rep++ {
+				_, _, _, _ = f.groupedFrameCacheReadTo(k, false, 1, &offsets, frameBytes, 0, dst)
+			}
+		}
+		// Trigger a rejection so shard 0 records a generation-tagged admitFloor.
+		_ = c.store(shard0Keys[4], false, 1, offsets, bytes.Repeat([]byte("X"), frameBytes), false)
+		packedBefore := c.shards[0].admitFloor.Load()
+		genBefore := sk.gen.Load()
+		if (packedBefore & 0xF) < 2 {
+			t.Fatalf("expected non-trivial admitFloor before aging, got packed=%#x", packedBefore)
+		}
+		if (packedBefore >> 4) != genBefore {
+			t.Fatalf("admitFloor gen=%d want %d", packedBefore>>4, genBefore)
+		}
+		// Aging bumps sk.gen by 2 (odd -> even), invalidating packedBefore in O(1)
+		// without needing a cross-shard clear sweep.
+		sk.halve()
+		genAfter := sk.gen.Load()
+		if genAfter != genBefore+2 {
+			t.Fatalf("sk.gen after halve = %d, want %d", genAfter, genBefore+2)
+		}
+		if (packedBefore >> 4) == genAfter {
+			t.Fatalf("stale packed admitFloor still matches new generation %d", genAfter)
+		}
+	})
 }

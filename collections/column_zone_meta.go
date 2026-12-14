@@ -17,10 +17,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/tree-db/minlz"
 	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -2081,47 +2081,292 @@ type columnPartHeaderCacheSnapshot struct {
 	intMeta     map[string]typedColumnAdapterInt64MetaStat
 }
 
+const (
+	defaultColumnPartMetaCacheMaxBytes64 int64 = 512 << 20 // 512 MiB on 64-bit
+	defaultColumnPartMetaCacheMaxBytes32 int64 = 64 << 20  // 64 MiB on 32-bit
+	maxValidatedSchemasPerPartMeta             = 4
+)
+
+func defaultColumnPartMetaCacheMaxBytes() int64 {
+	if ^uint(0)>>63 == 1 {
+		return defaultColumnPartMetaCacheMaxBytes64
+	}
+	return defaultColumnPartMetaCacheMaxBytes32
+}
+
+type cachedValidatedPartSchema struct {
+	digest   [32]byte
+	columns  []typedColumnAdapterColumn // strictly read-only; stored definitions already applied
+	colIndex map[string]int             // Field.Name, Field.Path, Definition.Name -> index in columns
+}
+
+type cachedPartIntZoneStat struct {
+	hasRange     bool
+	allNull      bool
+	nullOrDefCnt int
+	minVal       int64
+	maxVal       int64
+}
+
+// cachedColumnPartMeta holds an immutable, payload-detached *typedcolumn.ColumnPart
+// (built with IncludeRowLocators=false) alongside per-block byte offsets into the
+// raw part image and lazily validated schema/zone summaries. Callers MUST treat
+// part and all slices/maps inside it as strictly read-only.
+type cachedColumnPartMeta struct {
+	part             *typedcolumn.ColumnPart
+	blockDataOffsets map[string][]int // colName -> per-block byte offset in raw part image
+	hasNonRawColumns bool
+	approxBytes      int64
+
+	primarySchema atomic.Pointer[cachedValidatedPartSchema]
+	schemaMu      sync.RWMutex
+	extraSchemas  []*cachedValidatedPartSchema
+
+	intZoneMu    sync.RWMutex
+	intZoneStats map[string]cachedPartIntZoneStat
+}
+
+func (m *cachedColumnPartMeta) lookupValidatedSchema(digest [32]byte) *cachedValidatedPartSchema {
+	if m == nil {
+		return nil
+	}
+	if primary := m.primarySchema.Load(); primary != nil && primary.digest == digest {
+		return primary
+	}
+	m.schemaMu.RLock()
+	for _, s := range m.extraSchemas {
+		if s.digest == digest {
+			m.schemaMu.RUnlock()
+			return s
+		}
+	}
+	m.schemaMu.RUnlock()
+	return nil
+}
+
+func (m *cachedColumnPartMeta) storeValidatedSchema(s *cachedValidatedPartSchema) {
+	if m == nil || s == nil {
+		return
+	}
+	if m.primarySchema.CompareAndSwap(nil, s) {
+		return
+	}
+	if primary := m.primarySchema.Load(); primary != nil && primary.digest == s.digest {
+		return
+	}
+	m.schemaMu.Lock()
+	defer m.schemaMu.Unlock()
+	for _, existing := range m.extraSchemas {
+		if existing.digest == s.digest {
+			return
+		}
+	}
+	if len(m.extraSchemas) < maxValidatedSchemasPerPartMeta {
+		m.extraSchemas = append(m.extraSchemas, s)
+	}
+}
+
+func (m *cachedColumnPartMeta) intZoneStat(colName string) (cachedPartIntZoneStat, bool) {
+	if m == nil || m.part == nil {
+		return cachedPartIntZoneStat{}, false
+	}
+	m.intZoneMu.RLock()
+	if m.intZoneStats != nil {
+		if st, ok := m.intZoneStats[colName]; ok {
+			m.intZoneMu.RUnlock()
+			return st, true
+		}
+	}
+	m.intZoneMu.RUnlock()
+
+	st, ok := computeColumnPartIntZoneStat(m.part, colName)
+	if !ok {
+		return cachedPartIntZoneStat{}, false
+	}
+	m.intZoneMu.Lock()
+	if m.intZoneStats == nil {
+		m.intZoneStats = make(map[string]cachedPartIntZoneStat, 4)
+	}
+	m.intZoneStats[colName] = st
+	m.intZoneMu.Unlock()
+	return st, true
+}
+
+func computeColumnPartIntZoneStat(cp *typedcolumn.ColumnPart, colName string) (cachedPartIntZoneStat, bool) {
+	if cp == nil {
+		return cachedPartIntZoneStat{}, false
+	}
+	if st, ok := cp.ColumnStats.Int64Column(colName); ok {
+		rows := cp.Descriptor.RowCount
+		if st.Count > 0 {
+			rows = st.Count
+		}
+		nullOrDef := st.NullCount
+		if rows > st.ValueCount && rows-st.ValueCount > nullOrDef {
+			nullOrDef = rows - st.ValueCount
+		}
+		return cachedPartIntZoneStat{
+			hasRange:     st.HasMinMax,
+			allNull:      st.ValueCount == 0,
+			nullOrDefCnt: nullOrDef,
+			minVal:       st.Min,
+			maxVal:       st.Max,
+		}, true
+	}
+	pc, ok := cp.Columns[colName]
+	if !ok || len(pc.Blocks) == 0 || pc.Definition.StatsDisabled {
+		return cachedPartIntZoneStat{}, false
+	}
+	allNonNullHave := true
+	hasAnyMinMax := false
+	var minV, maxV int64
+	totalRows := 0
+	nullOrDef := 0
+	for _, blk := range pc.Blocks {
+		g := blk.Granule
+		totalRows += g.Rows
+		blockNullOrDef := g.NullCount + g.DefaultCount
+		nullOrDef += blockNullOrDef
+		if !g.HasMinMax {
+			if blockNullOrDef < g.Rows {
+				allNonNullHave = false
+			}
+			continue
+		}
+		if !hasAnyMinMax {
+			minV = g.Min
+			maxV = g.Max
+			hasAnyMinMax = true
+		} else {
+			if g.Min < minV {
+				minV = g.Min
+			}
+			if g.Max > maxV {
+				maxV = g.Max
+			}
+		}
+	}
+	return cachedPartIntZoneStat{
+		hasRange:     allNonNullHave && hasAnyMinMax,
+		allNull:      totalRows == 0 || nullOrDef >= totalRows,
+		nullOrDefCnt: nullOrDef,
+		minVal:       minV,
+		maxVal:       maxV,
+	}, true
+}
+
+func buildDetachedCachedColumnPartMeta(image typedcolumn.ColumnPartImage, cp *typedcolumn.ColumnPart) *cachedColumnPartMeta {
+	if cp == nil {
+		return nil
+	}
+	sectionOffsetByCol := make(map[string]int, len(cp.Columns))
+	for _, sec := range image.Sections {
+		if sec.Kind == typedcolumn.ColumnPartImageSectionColumnData && sec.Column != "" {
+			sectionOffsetByCol[sec.Column] = sec.Offset
+		}
+	}
+	blockDataOffsets := make(map[string][]int, len(cp.Columns))
+	hasNonRaw := false
+	approxBytes := int64(512) + int64(len(cp.Descriptor.Granules))*64 + int64(len(cp.Marks))*64 + int64(len(cp.Descriptor.Columns))*128
+	for name, col := range cp.Columns {
+		approxBytes += 128 + int64(len(col.Blocks))*256
+		if col.Definition.Encoding == typedcolumn.EncodingRawUint32OffsetsList || col.Definition.Encoding == typedcolumn.EncodingRawBytesOffsets {
+			hasNonRaw = true
+			for i := range col.Blocks {
+				col.Blocks[i].Granule.Payload = nil
+			}
+			cp.Columns[name] = col
+			continue
+		}
+		secOff, hasSec := sectionOffsetByCol[name]
+		if hasSec && len(col.Blocks) > 0 {
+			offs := make([]int, len(col.Blocks))
+			off := secOff
+			for i := range col.Blocks {
+				offs[i] = off
+				off += col.Blocks[i].Descriptor.StoredBytes
+				col.Blocks[i].Granule.Payload = nil
+			}
+			blockDataOffsets[name] = offs
+			approxBytes += int64(len(offs)) * 8
+		} else {
+			for i := range col.Blocks {
+				col.Blocks[i].Granule.Payload = nil
+			}
+		}
+		cp.Columns[name] = col
+	}
+	return &cachedColumnPartMeta{
+		part:             cp,
+		blockDataOffsets: blockDataOffsets,
+		hasNonRawColumns: hasNonRaw,
+		approxBytes:      approxBytes,
+	}
+}
+
 type columnPartHeaderCacheEntry struct {
-	key         columnPartHeaderCacheKey
-	hasHeader   bool
-	imageHeader typedcolumn.ColumnPartImage
-	statsParsed bool
-	hasIntStats bool
-	partStats   typedcolumn.ColumnPartStats
-	intMeta     map[string]typedColumnAdapterInt64MetaStat
-	baseZoneMap *typedcolumn.PartZoneMap
-	lruElem     *list.Element
+	key             columnPartHeaderCacheKey
+	hasHeader       bool
+	imageHeader     typedcolumn.ColumnPartImage
+	statsParsed     bool
+	hasIntStats     bool
+	partStats       typedcolumn.ColumnPartStats
+	intMeta         map[string]typedColumnAdapterInt64MetaStat
+	baseZoneMap     *typedcolumn.PartZoneMap
+	partMeta        *cachedColumnPartMeta
+	partMetaLRUElem *list.Element
+	lruElem         *list.Element
 }
 
 type columnPartHeaderCacheStats struct {
-	Hits          uint64
-	Misses        uint64
-	Evictions     uint64
-	Invalidations uint64
-	ActiveEntries int
+	Hits              uint64
+	Misses            uint64
+	Evictions         uint64
+	Invalidations     uint64
+	ActiveEntries     int
+	PartMetaHits      uint64
+	PartMetaMisses    uint64
+	PartMetaEvictions uint64
+	PartMetaBytes     int64
+	PartMetaEntries   int
 }
 
 type columnPartHeaderCache struct {
-	mu            sync.Mutex
-	maxEntries    int
-	entries       map[columnPartHeaderCacheKey]*columnPartHeaderCacheEntry
-	lru           *list.List
-	hits          uint64
-	misses        uint64
-	evictions     uint64
-	invalidations uint64
+	mu                sync.Mutex
+	maxEntries        int
+	maxPartMetaBytes  int64
+	entries           map[columnPartHeaderCacheKey]*columnPartHeaderCacheEntry
+	lru               *list.List
+	partMetaLRU       *list.List
+	partMetaBytes     int64
+	hits              uint64
+	misses            uint64
+	evictions         uint64
+	invalidations     uint64
+	partMetaHits      uint64
+	partMetaMisses    uint64
+	partMetaEvictions uint64
 }
 
 var globalColumnPartHeaderCache = newColumnPartHeaderCache(defaultColumnPartHeaderCacheEntries)
 
 func newColumnPartHeaderCache(maxEntries int) *columnPartHeaderCache {
+	return newColumnPartHeaderCacheWithPartMetaBudget(maxEntries, defaultColumnPartMetaCacheMaxBytes())
+}
+
+func newColumnPartHeaderCacheWithPartMetaBudget(maxEntries int, maxPartMetaBytes int64) *columnPartHeaderCache {
 	if maxEntries <= 0 {
 		maxEntries = defaultColumnPartHeaderCacheEntries
 	}
+	if maxPartMetaBytes < 0 {
+		maxPartMetaBytes = 0
+	}
 	return &columnPartHeaderCache{
-		maxEntries: maxEntries,
-		entries:    make(map[columnPartHeaderCacheKey]*columnPartHeaderCacheEntry, 128),
-		lru:        list.New(),
+		maxEntries:       maxEntries,
+		maxPartMetaBytes: maxPartMetaBytes,
+		entries:          make(map[columnPartHeaderCacheKey]*columnPartHeaderCacheEntry, 128),
+		lru:              list.New(),
+		partMetaLRU:      list.New(),
 	}
 }
 
@@ -2272,6 +2517,112 @@ func (c *columnPartHeaderCache) putBaseZoneMap(key columnPartHeaderCacheKey, zm 
 	c.evictLocked()
 }
 
+func (c *columnPartHeaderCache) getImageAndPartMeta(key columnPartHeaderCacheKey) (typedcolumn.ColumnPartImage, bool, *cachedColumnPartMeta) {
+	if c == nil {
+		return typedcolumn.ColumnPartImage{}, false, nil
+	}
+	c.mu.Lock()
+	entry := c.entries[key]
+	if entry == nil || !entry.hasHeader {
+		c.misses++
+		c.partMetaMisses++
+		c.mu.Unlock()
+		return typedcolumn.ColumnPartImage{}, false, nil
+	}
+	c.hits++
+	if entry.lruElem != nil && entry.lruElem != c.lru.Front() {
+		c.lru.MoveToFront(entry.lruElem)
+	}
+	hdr := entry.imageHeader
+	meta := entry.partMeta
+	if meta != nil {
+		c.partMetaHits++
+		if entry.partMetaLRUElem != nil && entry.partMetaLRUElem != c.partMetaLRU.Front() {
+			c.partMetaLRU.MoveToFront(entry.partMetaLRUElem)
+		}
+	} else {
+		c.partMetaMisses++
+	}
+	c.mu.Unlock()
+	return hdr, true, meta
+}
+
+func (c *columnPartHeaderCache) putHeaderAndPartMeta(
+	key columnPartHeaderCacheKey,
+	imageHeader typedcolumn.ColumnPartImage,
+	partMeta *cachedColumnPartMeta,
+) *cachedColumnPartMeta {
+	if c == nil {
+		return partMeta
+	}
+	// Never retain a slice pointing into mmap or scratch buffers.
+	imageHeader.Bytes = nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.entries[key]
+	if entry == nil {
+		entry = &columnPartHeaderCacheEntry{
+			key:         key,
+			hasHeader:   true,
+			imageHeader: imageHeader,
+		}
+		entry.lruElem = c.lru.PushFront(entry)
+		c.entries[key] = entry
+	} else {
+		entry.hasHeader = true
+		entry.imageHeader = imageHeader
+		if entry.lruElem != nil && entry.lruElem != c.lru.Front() {
+			c.lru.MoveToFront(entry.lruElem)
+		}
+	}
+	if partMeta != nil {
+		// If a peer worker already installed partMeta for this immutable key,
+		// reuse the canonical instance so schema/zone sub-caches converge.
+		if entry.partMeta != nil {
+			if entry.partMetaLRUElem != nil && entry.partMetaLRUElem != c.partMetaLRU.Front() {
+				c.partMetaLRU.MoveToFront(entry.partMetaLRUElem)
+			}
+			return entry.partMeta
+		}
+		if c.maxPartMetaBytes > 0 && partMeta.approxBytes > 0 && partMeta.approxBytes <= c.maxPartMetaBytes {
+			entry.partMeta = partMeta
+			entry.partMetaLRUElem = c.partMetaLRU.PushFront(entry)
+			c.partMetaBytes += partMeta.approxBytes
+			c.evictPartMetaLocked()
+		}
+	}
+	c.evictLocked()
+	return partMeta
+}
+
+func (c *columnPartHeaderCache) detachEntryPartMetaLocked(entry *columnPartHeaderCacheEntry) {
+	if entry == nil || entry.partMeta == nil {
+		return
+	}
+	if entry.partMetaLRUElem != nil {
+		c.partMetaLRU.Remove(entry.partMetaLRUElem)
+		entry.partMetaLRUElem = nil
+	}
+	c.partMetaBytes -= entry.partMeta.approxBytes
+	if c.partMetaBytes < 0 {
+		c.partMetaBytes = 0
+	}
+	entry.partMeta = nil
+}
+
+func (c *columnPartHeaderCache) evictPartMetaLocked() {
+	for c.maxPartMetaBytes > 0 && c.partMetaBytes > c.maxPartMetaBytes {
+		back := c.partMetaLRU.Back()
+		if back == nil {
+			c.partMetaBytes = 0
+			break
+		}
+		victim := back.Value.(*columnPartHeaderCacheEntry)
+		c.detachEntryPartMetaLocked(victim)
+		c.partMetaEvictions++
+	}
+}
+
 func (c *columnPartHeaderCache) evictLocked() {
 	for c.maxEntries > 0 && len(c.entries) > c.maxEntries {
 		back := c.lru.Back()
@@ -2279,6 +2630,7 @@ func (c *columnPartHeaderCache) evictLocked() {
 			break
 		}
 		victim := back.Value.(*columnPartHeaderCacheEntry)
+		c.detachEntryPartMetaLocked(victim)
 		c.lru.Remove(back)
 		victim.lruElem = nil
 		delete(c.entries, victim.key)
@@ -2294,6 +2646,7 @@ func (c *columnPartHeaderCache) invalidateSegment(rootDir, namespace string, fil
 	c.mu.Lock()
 	for k, entry := range c.entries {
 		if k.rootDir == cleanRoot && k.namespace == namespace && k.fileID == fileID {
+			c.detachEntryPartMetaLocked(entry)
 			if entry.lruElem != nil {
 				c.lru.Remove(entry.lruElem)
 				entry.lruElem = nil
@@ -2313,6 +2666,7 @@ func (c *columnPartHeaderCache) invalidateNamespace(rootDir, namespace string) {
 	c.mu.Lock()
 	for k, entry := range c.entries {
 		if k.rootDir == cleanRoot && k.namespace == namespace {
+			c.detachEntryPartMetaLocked(entry)
 			if entry.lruElem != nil {
 				c.lru.Remove(entry.lruElem)
 				entry.lruElem = nil
@@ -2332,6 +2686,7 @@ func (c *columnPartHeaderCache) invalidateRoot(rootDir string) {
 	c.mu.Lock()
 	for k, entry := range c.entries {
 		if k.rootDir == cleanRoot {
+			c.detachEntryPartMetaLocked(entry)
 			if entry.lruElem != nil {
 				c.lru.Remove(entry.lruElem)
 				entry.lruElem = nil
@@ -2350,6 +2705,8 @@ func (c *columnPartHeaderCache) clear() {
 	c.mu.Lock()
 	clear(c.entries)
 	c.lru.Init()
+	c.partMetaLRU.Init()
+	c.partMetaBytes = 0
 	c.mu.Unlock()
 }
 
@@ -2360,12 +2717,65 @@ func (c *columnPartHeaderCache) stats() columnPartHeaderCacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return columnPartHeaderCacheStats{
-		Hits:          c.hits,
-		Misses:        c.misses,
-		Evictions:     c.evictions,
-		Invalidations: c.invalidations,
-		ActiveEntries: len(c.entries),
+		Hits:              c.hits,
+		Misses:            c.misses,
+		Evictions:         c.evictions,
+		Invalidations:     c.invalidations,
+		ActiveEntries:     len(c.entries),
+		PartMetaHits:      c.partMetaHits,
+		PartMetaMisses:    c.partMetaMisses,
+		PartMetaEvictions: c.partMetaEvictions,
+		PartMetaBytes:     c.partMetaBytes,
+		PartMetaEntries:   c.partMetaLRU.Len(),
 	}
+}
+
+func lookupOrParseColumnPartMetaCached(rootDir string, ref ColumnAssetRef, raw []byte) (typedcolumn.ColumnPartImage, *cachedColumnPartMeta, bool, error) {
+	return lookupOrParseColumnPartMetaInCache(globalColumnPartHeaderCache, rootDir, ref, raw)
+}
+
+func lookupOrParseColumnPartMetaInCache(
+	cache *columnPartHeaderCache,
+	rootDir string,
+	ref ColumnAssetRef,
+	raw []byte,
+) (typedcolumn.ColumnPartImage, *cachedColumnPartMeta, bool, error) {
+	key, cacheable := columnPartHeaderCacheKeyForRef(rootDir, ref)
+	var (
+		image     typedcolumn.ColumnPartImage
+		hasHeader bool
+	)
+	if cacheable && cache != nil {
+		hdr, okHdr, meta := cache.getImageAndPartMeta(key)
+		if okHdr {
+			image = hdr
+			image.Bytes = raw
+			hasHeader = true
+			if meta != nil {
+				return image, meta, true, nil
+			}
+		}
+	}
+	if !hasHeader {
+		var err error
+		image, err = typedcolumn.ParseColumnPartImage(raw)
+		if err != nil {
+			return typedcolumn.ColumnPartImage{}, nil, false, err
+		}
+	}
+	cp, err := typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
+		IncludeRowLocators:       false,
+		ValidateRowLocators:      false,
+		IncludeAggregateMetadata: false,
+	})
+	if err != nil {
+		return typedcolumn.ColumnPartImage{}, nil, false, err
+	}
+	meta := buildDetachedCachedColumnPartMeta(image, cp)
+	if cacheable && cache != nil {
+		meta = cache.putHeaderAndPartMeta(key, image, meta)
+	}
+	return image, meta, false, nil
 }
 
 func lookupOrParseColumnPartImageCached(rootDir string, ref ColumnAssetRef, raw []byte) (typedcolumn.ColumnPartImage, bool, error) {

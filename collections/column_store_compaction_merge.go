@@ -1343,6 +1343,723 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 	return rows, allSlabs, totalBytes, nil
 }
 
+type globalSortTypedPartColKind uint8
+
+const (
+	gsPartColNone globalSortTypedPartColKind = iota
+	gsPartColInt64
+	gsPartColInt32
+	gsPartColInt16
+	gsPartColInt8
+	gsPartColUint64
+	gsPartColUint32
+	gsPartColUint16
+	gsPartColUint8
+	gsPartColFloat64
+	gsPartColFloat32
+	gsPartColInt64Float64 // legacy int64-bit-encoded double
+	gsPartColInt64Float32 // legacy int64-bit-encoded float32
+	gsPartColBool
+	gsPartColString
+	gsPartColNullableScalar
+	gsPartColFallback
+)
+
+type globalSortTypedPartCol struct {
+	kind         globalSortTypedPartColKind
+	scalarType   typedColumnCompactScalarType
+	valueType    ColumnStoreValueType
+	colName      string
+	i64          []int64
+	i32          []int32
+	i16          []int16
+	i8           []int8
+	u64          []uint64
+	u32          []uint32
+	u16          []uint16
+	u8           []uint8
+	f64          []float64
+	f32          []float32
+	nulls        []bool
+	defaults     []bool
+	dictByCode   []string
+	revDict      map[int64]string
+	fallbackVals []columnDeclaredValue
+}
+
+// globalSortTypedPartBuffer decodes an entire typed_column_part directly into
+// worker-reusable, pointer-free flat numeric slices without boxing primitive
+// scalar or native float columns into []columnDeclaredValue.
+type globalSortTypedPartBuffer struct {
+	rows              int
+	primaryIDs        []int64
+	rowByPrimaryID    []int
+	hasRowByPrimaryID bool
+	columns           []globalSortTypedPartCol
+
+	// Reusable per-worker decode scratch across parts.
+	reader          typedcolumn.GranuleReader
+	scanDst         map[string][]int64
+	denseNames      []string
+	denseColIndices []int
+	i8Scratch       []int8
+	u8Scratch       []uint8
+	i16Scratch      []int16
+	u16Scratch      []uint16
+	i32Scratch      []int32
+	u32Scratch      []uint32
+	u64Scratch      []uint64
+	f32Scratch      []float32
+	f64Scratch      []float64
+	nullValScratch  []int64
+	nullFlagScratch []bool
+	defFlagScratch  []bool
+}
+
+func (d *globalSortTypedPartBuffer) resetRefs() {
+	d.rows = 0
+	d.primaryIDs = nil
+	d.hasRowByPrimaryID = false
+	for i := range d.columns {
+		c := &d.columns[i]
+		c.kind = gsPartColNone
+		c.dictByCode = nil
+		c.revDict = nil
+		c.fallbackVals = nil
+	}
+}
+
+func (d *globalSortTypedPartBuffer) resolveRow(rowIdx int) (int, error) {
+	if rowIdx < 0 || rowIdx >= d.rows {
+		return 0, fmt.Errorf("collections: typed-column reconstruction row_index=%d outside typed_column_part rows=%d", rowIdx, d.rows)
+	}
+	if d.hasRowByPrimaryID {
+		partRow := d.rowByPrimaryID[rowIdx]
+		if partRow < 0 {
+			return 0, fmt.Errorf("collections: typed-column reconstruction missing locator for row_index=%d", rowIdx)
+		}
+		return partRow, nil
+	}
+	if d.primaryIDs[rowIdx] != int64(rowIdx) {
+		return 0, fmt.Errorf("collections: typed-column reconstruction locator=%d want row_index=%d", d.primaryIDs[rowIdx], rowIdx)
+	}
+	return rowIdx, nil
+}
+
+func (d *globalSortTypedPartBuffer) sortAtomAt(colIdx, partRow int) (globalSortKeyAtom, error) {
+	c := &d.columns[colIdx]
+	switch c.kind {
+	case gsPartColInt64, gsPartColBool:
+		return globalSortKeyAtom{i64: c.i64[partRow]}, nil
+	case gsPartColInt32:
+		return globalSortKeyAtom{i64: int64(c.i32[partRow])}, nil
+	case gsPartColInt16:
+		return globalSortKeyAtom{i64: int64(c.i16[partRow])}, nil
+	case gsPartColInt8:
+		return globalSortKeyAtom{i64: int64(c.i8[partRow])}, nil
+	case gsPartColUint64:
+		return globalSortKeyAtom{isUint64: true, u64: c.u64[partRow]}, nil
+	case gsPartColUint32:
+		return globalSortKeyAtom{isUint64: true, u64: uint64(c.u32[partRow])}, nil
+	case gsPartColUint16:
+		return globalSortKeyAtom{isUint64: true, u64: uint64(c.u16[partRow])}, nil
+	case gsPartColUint8:
+		return globalSortKeyAtom{isUint64: true, u64: uint64(c.u8[partRow])}, nil
+	case gsPartColString:
+		code := c.i64[partRow]
+		if uint64(code) < uint64(len(c.dictByCode)) {
+			return globalSortKeyAtom{isString: true, str: c.dictByCode[code]}, nil
+		}
+		if s, ok := c.revDict[code]; ok {
+			return globalSortKeyAtom{isString: true, str: s}, nil
+		}
+		return globalSortKeyAtom{}, fmt.Errorf("collections: global sort-merge missing string dictionary code %d for column %q", code, c.colName)
+	case gsPartColNullableScalar:
+		var dv columnDeclaredValue
+		if err := d.writeValueAt(colIdx, partRow, &dv); err != nil {
+			return globalSortKeyAtom{}, err
+		}
+		return globalSortAtomFromDeclaredValue(dv)
+	case gsPartColFallback:
+		if partRow >= 0 && partRow < len(c.fallbackVals) {
+			return globalSortAtomFromDeclaredValue(c.fallbackVals[partRow])
+		}
+	}
+	var dv columnDeclaredValue
+	if err := d.writeValueAt(colIdx, partRow, &dv); err != nil {
+		return globalSortKeyAtom{}, err
+	}
+	return globalSortAtomFromDeclaredValue(dv)
+}
+
+func (d *globalSortTypedPartBuffer) writeValueAt(colIdx, partRow int, dst *columnDeclaredValue) error {
+	c := &d.columns[colIdx]
+	switch c.kind {
+	case gsPartColInt64:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int64: c.i64[partRow]}
+		return nil
+	case gsPartColInt32:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int32: c.i32[partRow]}
+		return nil
+	case gsPartColInt16:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int16: c.i16[partRow]}
+		return nil
+	case gsPartColInt8:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int8: c.i8[partRow]}
+		return nil
+	case gsPartColUint64:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Uint64: c.u64[partRow]}
+		return nil
+	case gsPartColUint32:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Uint32: c.u32[partRow]}
+		return nil
+	case gsPartColUint16:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Uint16: c.u16[partRow]}
+		return nil
+	case gsPartColUint8:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Uint8: c.u8[partRow]}
+		return nil
+	case gsPartColFloat64:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Double: c.f64[partRow]}
+		return nil
+	case gsPartColFloat32:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Float32: c.f32[partRow]}
+		return nil
+	case gsPartColInt64Float64:
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Double: math.Float64frombits(uint64(c.i64[partRow]))}
+		return nil
+	case gsPartColInt64Float32:
+		raw := c.i64[partRow]
+		if uint64(raw) > uint64(^uint32(0)) {
+			return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", partRow, c.colName, raw)
+		}
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Float32: math.Float32frombits(uint32(raw))}
+		return nil
+	case gsPartColBool:
+		raw := c.i64[partRow]
+		if uint64(raw) > 1 {
+			return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", partRow, c.colName, raw)
+		}
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, Bool: raw != 0}
+		return nil
+	case gsPartColString:
+		raw := c.i64[partRow]
+		if len(c.dictByCode) > 0 {
+			if uint64(raw) >= uint64(len(c.dictByCode)) {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+			}
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, String: c.dictByCode[raw]}
+			return nil
+		}
+		text, ok := c.revDict[raw]
+		if !ok {
+			return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+		}
+		*dst = columnDeclaredValue{Type: c.valueType, Present: true, String: text}
+		return nil
+	case gsPartColNullableScalar:
+		if c.nulls[partRow] {
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Null: true}
+			return nil
+		}
+		if c.defaults[partRow] {
+			*dst = columnDeclaredValue{Type: c.valueType, Present: false, Null: true}
+			return nil
+		}
+		raw := c.i64[partRow]
+		switch c.scalarType {
+		case typedColumnCompactScalarBool:
+			if uint64(raw) > 1 {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", partRow, c.colName, raw)
+			}
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Bool: raw != 0}
+		case typedColumnCompactScalarInt64:
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Int64: raw}
+		case typedColumnCompactScalarFloat32:
+			if uint64(raw) > uint64(^uint32(0)) {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", partRow, c.colName, raw)
+			}
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Float32: math.Float32frombits(uint32(raw))}
+		case typedColumnCompactScalarDouble:
+			*dst = columnDeclaredValue{Type: c.valueType, Present: true, Double: math.Float64frombits(uint64(raw))}
+		case typedColumnCompactScalarString:
+			if len(c.dictByCode) > 0 {
+				if uint64(raw) >= uint64(len(c.dictByCode)) {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+				}
+				*dst = columnDeclaredValue{Type: c.valueType, Present: true, String: c.dictByCode[raw]}
+			} else {
+				text, ok := c.revDict[raw]
+				if !ok {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+				}
+				*dst = columnDeclaredValue{Type: c.valueType, Present: true, String: text}
+			}
+		default:
+			return fmt.Errorf("collections: typed-column adapter row %d column %q: %w: %s", partRow, c.colName, errTypedColumnAdapterUnsupportedType, c.valueType)
+		}
+		return nil
+	case gsPartColFallback:
+		cloneColumnDeclaredValueInto(dst, c.fallbackVals[partRow])
+		return nil
+	default:
+		*dst = columnDeclaredValue{}
+		return nil
+	}
+}
+
+func (d *globalSortTypedPartBuffer) decodeFromPart(part *typedColumnAdapterPart) error {
+	if part == nil || part.Part == nil {
+		return errors.New("collections: nil typed-column adapter part")
+	}
+	rows := part.Part.Descriptor.RowCount
+	numCols := len(part.Columns)
+	if cap(d.columns) < numCols {
+		prev := d.columns
+		d.columns = make([]globalSortTypedPartCol, numCols)
+		copy(d.columns, prev)
+	} else {
+		d.columns = d.columns[:numCols]
+	}
+
+	if d.scanDst == nil {
+		d.scanDst = make(map[string][]int64, numCols+1)
+	}
+	d.denseNames = append(d.denseNames[:0], typedColumnAdapterPrimaryIDColumn)
+	d.denseColIndices = d.denseColIndices[:0]
+
+	for i, col := range part.Columns {
+		c := &d.columns[i]
+		c.colName = col.Definition.Name
+		c.valueType = col.Field.ValueType
+		c.scalarType = typedColumnCompactScalarTypeFor(string(col.Field.ValueType))
+		c.dictByCode = nil
+		c.revDict = nil
+		c.fallbackVals = nil
+		c.kind = gsPartColNone
+
+		if col.Field.Nullable {
+			partCol, ok := part.Part.Columns[col.Definition.Name]
+			if !ok {
+				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			if partCol.Definition.Encoding != typedcolumn.EncodingNullableInt64 {
+				return fmt.Errorf("collections: typed-column adapter nullable column %q encoding=%s want %s", col.Definition.Name, partCol.Definition.Encoding, typedcolumn.EncodingNullableInt64)
+			}
+			if cap(c.i64) < rows {
+				c.i64 = make([]int64, rows)
+			} else {
+				c.i64 = c.i64[:rows]
+			}
+			if cap(c.nulls) < rows {
+				c.nulls = make([]bool, rows)
+			} else {
+				c.nulls = c.nulls[:rows]
+			}
+			if cap(c.defaults) < rows {
+				c.defaults = make([]bool, rows)
+			} else {
+				c.defaults = c.defaults[:rows]
+			}
+			for blockIdx, block := range partCol.Blocks {
+				decodedValues, decodedNulls, decodedDefaults, err := d.reader.DecodeNullableInt64Into(
+					d.nullValScratch[:0],
+					d.nullFlagScratch[:0],
+					d.defFlagScratch[:0],
+					block.Granule,
+				)
+				if err != nil {
+					return fmt.Errorf("collections: typed-column adapter nullable column %q block %d: %w", col.Definition.Name, blockIdx, err)
+				}
+				d.nullValScratch = decodedValues
+				d.nullFlagScratch = decodedNulls
+				d.defFlagScratch = decodedDefaults
+				blockRows := block.Descriptor.RowCount
+				if len(decodedValues) != blockRows || len(decodedNulls) != blockRows || len(decodedDefaults) != blockRows {
+					return fmt.Errorf("collections: typed-column adapter nullable column %q block %d decoded rows mismatch", col.Definition.Name, blockIdx)
+				}
+				first := block.Descriptor.FirstRow
+				if first < 0 || first+blockRows > rows {
+					return fmt.Errorf("collections: typed-column adapter nullable column %q block %d rows %d..%d outside rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+				}
+				copy(c.i64[first:first+blockRows], decodedValues)
+				copy(c.nulls[first:first+blockRows], decodedNulls)
+				copy(c.defaults[first:first+blockRows], decodedDefaults)
+			}
+			c.dictByCode = col.DictionaryValuesByCode
+			c.revDict = col.ReverseDictionary
+			c.kind = gsPartColNullableScalar
+			continue
+		}
+
+		// Native float32 / float64 columns decoded directly into pointer-free typed slices.
+		if col.Field.ValueType == ColumnStoreValueFloat32 && col.Definition.Type == typedcolumn.ColumnTypeFloat32 {
+			partCol, ok := part.Part.Columns[col.Definition.Name]
+			if !ok {
+				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			if partCol.Definition.Type != typedcolumn.ColumnTypeFloat32 || partCol.Definition.Encoding != typedcolumn.EncodingRawFloat32 {
+				return fmt.Errorf("collections: typed-column adapter native float32 column %q type=%s encoding=%s", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding)
+			}
+			if cap(c.f32) < rows {
+				c.f32 = make([]float32, rows)
+			} else {
+				c.f32 = c.f32[:rows]
+			}
+			for blockIdx, block := range partCol.Blocks {
+				first := block.Descriptor.FirstRow
+				blockRows := block.Descriptor.RowCount
+				if first < 0 || blockRows < 0 || first > rows-blockRows {
+					return fmt.Errorf("collections: typed-column adapter native float32 column %q block %d rows %d..%d outside rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+				}
+				vals, err := d.reader.DecodeFloat32Into(d.f32Scratch[:0], block.Granule)
+				if err != nil {
+					return fmt.Errorf("collections: typed-column adapter native float32 column %q block %d: %w", col.Definition.Name, blockIdx, err)
+				}
+				d.f32Scratch = vals
+				if len(vals) != blockRows {
+					return fmt.Errorf("collections: typed-column adapter native float32 column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+				}
+				copy(c.f32[first:first+blockRows], vals)
+			}
+			c.kind = gsPartColFloat32
+			continue
+		}
+		if col.Field.ValueType == ColumnStoreValueDouble && col.Definition.Type == typedcolumn.ColumnTypeFloat64 {
+			partCol, ok := part.Part.Columns[col.Definition.Name]
+			if !ok {
+				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			if partCol.Definition.Type != typedcolumn.ColumnTypeFloat64 || partCol.Definition.Encoding != typedcolumn.EncodingRawFloat64 {
+				return fmt.Errorf("collections: typed-column adapter native float64 column %q type=%s encoding=%s", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding)
+			}
+			if cap(c.f64) < rows {
+				c.f64 = make([]float64, rows)
+			} else {
+				c.f64 = c.f64[:rows]
+			}
+			for blockIdx, block := range partCol.Blocks {
+				first := block.Descriptor.FirstRow
+				blockRows := block.Descriptor.RowCount
+				if first < 0 || blockRows < 0 || first > rows-blockRows {
+					return fmt.Errorf("collections: typed-column adapter native float64 column %q block %d rows %d..%d outside rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+				}
+				vals, err := d.reader.DecodeFloat64Into(d.f64Scratch[:0], block.Granule)
+				if err != nil {
+					return fmt.Errorf("collections: typed-column adapter native float64 column %q block %d: %w", col.Definition.Name, blockIdx, err)
+				}
+				d.f64Scratch = vals
+				if len(vals) != blockRows {
+					return fmt.Errorf("collections: typed-column adapter native float64 column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+				}
+				copy(c.f64[first:first+blockRows], vals)
+			}
+			c.kind = gsPartColFloat64
+			continue
+		}
+
+		// Native primitive scalar integer columns decoded directly into exact-width pointer-free slices.
+		if typedColumnAdapterPrimitiveScalarColumnType(col.Definition.Type) {
+			partCol, ok := part.Part.Columns[col.Definition.Name]
+			if !ok {
+				return fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			if partCol.Definition.Type != col.Definition.Type || partCol.Definition.Encoding != col.Definition.Encoding {
+				return fmt.Errorf("collections: typed-column adapter column %q type/encoding=(%s,%s) want (%s,%s)", col.Definition.Name, partCol.Definition.Type, partCol.Definition.Encoding, col.Definition.Type, col.Definition.Encoding)
+			}
+			switch col.Field.ValueType {
+			case ColumnStoreValueInt8:
+				if cap(c.i8) < rows {
+					c.i8 = make([]int8, rows)
+				} else {
+					c.i8 = c.i8[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeInt8Into(d.i8Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.i8Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.i8[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColInt8
+				continue
+			case ColumnStoreValueUint8:
+				if cap(c.u8) < rows {
+					c.u8 = make([]uint8, rows)
+				} else {
+					c.u8 = c.u8[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeUint8Into(d.u8Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.u8Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.u8[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColUint8
+				continue
+			case ColumnStoreValueInt16:
+				if cap(c.i16) < rows {
+					c.i16 = make([]int16, rows)
+				} else {
+					c.i16 = c.i16[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeInt16Into(d.i16Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.i16Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.i16[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColInt16
+				continue
+			case ColumnStoreValueUint16:
+				if cap(c.u16) < rows {
+					c.u16 = make([]uint16, rows)
+				} else {
+					c.u16 = c.u16[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeUint16Into(d.u16Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.u16Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.u16[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColUint16
+				continue
+			case ColumnStoreValueInt32:
+				if cap(c.i32) < rows {
+					c.i32 = make([]int32, rows)
+				} else {
+					c.i32 = c.i32[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeInt32Into(d.i32Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.i32Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.i32[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColInt32
+				continue
+			case ColumnStoreValueUint32:
+				if cap(c.u32) < rows {
+					c.u32 = make([]uint32, rows)
+				} else {
+					c.u32 = c.u32[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeUint32Into(d.u32Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.u32Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.u32[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColUint32
+				continue
+			case ColumnStoreValueUint64:
+				if cap(c.u64) < rows {
+					c.u64 = make([]uint64, rows)
+				} else {
+					c.u64 = c.u64[:rows]
+				}
+				for blockIdx, block := range partCol.Blocks {
+					first, blockRows := block.Descriptor.FirstRow, block.Descriptor.RowCount
+					if first < 0 || blockRows < 0 || first > rows-blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d rows %d..%d outside part rows=%d", col.Definition.Name, blockIdx, first, first+blockRows, rows)
+					}
+					vals, err := d.reader.DecodeUint64Into(d.u64Scratch[:0], block.Granule)
+					if err != nil {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
+					}
+					d.u64Scratch = vals
+					if len(vals) != blockRows {
+						return fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(vals), blockRows)
+					}
+					copy(c.u64[first:first+blockRows], vals)
+				}
+				c.kind = gsPartColUint64
+				continue
+			}
+		}
+
+		if isTypedColumnCompactDenseScalar(col) {
+			d.denseNames = append(d.denseNames, col.Definition.Name)
+			d.denseColIndices = append(d.denseColIndices, i)
+			c.dictByCode = col.DictionaryValuesByCode
+			c.revDict = col.ReverseDictionary
+			switch col.Field.ValueType {
+			case ColumnStoreValueInt64:
+				c.kind = gsPartColInt64
+			case ColumnStoreValueBool:
+				c.kind = gsPartColBool
+			case ColumnStoreValueString:
+				c.kind = gsPartColString
+			case ColumnStoreValueFloat32:
+				c.kind = gsPartColInt64Float32
+			case ColumnStoreValueDouble:
+				c.kind = gsPartColInt64Float64
+			}
+			continue
+		}
+
+		// Fallback for vectors, bytes, lists, float16/bfloat16.
+		vals, err := part.scanColumnValues(col.Definition.Name)
+		if err != nil {
+			return err
+		}
+		if len(vals) != rows {
+			return fmt.Errorf("collections: typed-column adapter column %q rows=%d want %d", col.Definition.Name, len(vals), rows)
+		}
+		c.fallbackVals = vals
+		c.kind = gsPartColFallback
+	}
+
+	// Batch-decode primaryIDs and all dense int64/bool/string columns in one pass
+	// reusing d.scanDst slices across parts.
+	scan, err := part.Part.NewScanner().ScanProjectedInto(d.scanDst, d.denseNames)
+	if err != nil {
+		return err
+	}
+	ids := scan.Columns[typedColumnAdapterPrimaryIDColumn]
+	if len(ids) != rows {
+		return fmt.Errorf("collections: typed-column adapter primary_id rows=%d want %d", len(ids), rows)
+	}
+	d.rows = rows
+	d.primaryIDs = ids
+
+	identity := true
+	for row, id := range ids {
+		if id != int64(row) {
+			identity = false
+			break
+		}
+	}
+	if identity {
+		d.hasRowByPrimaryID = false
+	} else {
+		if cap(d.rowByPrimaryID) < rows {
+			d.rowByPrimaryID = make([]int, rows)
+		} else {
+			d.rowByPrimaryID = d.rowByPrimaryID[:rows]
+		}
+		for i := range d.rowByPrimaryID {
+			d.rowByPrimaryID[i] = -1
+		}
+		for partRow, primaryID := range ids {
+			if primaryID < 0 || primaryID >= int64(rows) {
+				return fmt.Errorf("collections: typed-column reconstruction primary_id=%d outside rows=%d", primaryID, rows)
+			}
+			idx := int(primaryID)
+			if d.rowByPrimaryID[idx] >= 0 {
+				return fmt.Errorf("collections: typed-column reconstruction duplicate primary_id=%d", primaryID)
+			}
+			d.rowByPrimaryID[idx] = partRow
+		}
+		for primaryID, partRow := range d.rowByPrimaryID {
+			if partRow < 0 {
+				return fmt.Errorf("collections: typed-column reconstruction missing primary_id=%d", primaryID)
+			}
+		}
+		d.hasRowByPrimaryID = true
+	}
+
+	for _, colIdx := range d.denseColIndices {
+		c := &d.columns[colIdx]
+		encoded := scan.Columns[c.colName]
+		if len(encoded) != rows {
+			return fmt.Errorf("collections: typed-column adapter column %q rows=%d want %d", c.colName, len(encoded), rows)
+		}
+		c.i64 = encoded
+	}
+	return nil
+}
+
+func (c *Collection) loadInsertOnlyPointerFreePart(
+	state columnStoreCompactionState,
+	generation uint64,
+	fields []TypedStorageField,
+	dictModes map[string]typedColumnAdapterDictionaryMode,
+	typedCache *typedColumnPartReconstructionCache,
+	dst *globalSortTypedPartBuffer,
+) error {
+	ref, found, err := c.typedColumnPartRefForGenerationWithCache(state.snap, state.baseRoot, state.cfg, generation, typedCache)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("collections: typed-column reconstruction missing typed_column_part asset for generation=%d", generation)
+	}
+	raw, err := typedCache.ReadCache.read(ref.Ref, nil)
+	if err != nil {
+		return fmt.Errorf("collections: typed-column reconstruction read generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
+	}
+	part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
+		Fields:          fields,
+		SchemaVersion:   uint32(state.cfg.SchemaHash),
+		DictionaryModes: dictModes,
+	}, raw)
+	if err != nil {
+		return fmt.Errorf("collections: typed-column reconstruction decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
+	}
+	if err := dst.decodeFromPart(part); err != nil {
+		return err
+	}
+	if len(dst.columns) != len(fields) {
+		return fmt.Errorf("collections: typed-column reconstruction decoded fields=%d want %d", len(dst.columns), len(fields))
+	}
+	return nil
+}
+
 func appendPointerFreePartToCompactBucket(
 	bucket *compactSortBucket,
 	partIDs *globalSortPartIDs,

@@ -687,10 +687,17 @@ func TestColumnBlockCache_HighCardinalityDictThrashGuard(t *testing.T) {
 		t.Fatalf("working-set shift failed to eventually admit tail dict")
 	}
 
-	// Full reclamation on InvalidateRoot.
+	// Full reclamation on InvalidateRoot (including zero phantom per-column dict bytes/entries).
 	cache.InvalidateRoot("/tmp/thrash_guard")
 	if st := cache.Stats(); st.UsedBytes != 0 || st.ActiveEntries != 0 {
 		t.Fatalf("after InvalidateRoot: stats=%+v want 0 bytes and 0 entries", st)
+	}
+	if m := cache.colDictMap.Load(); m != nil {
+		for colID, st := range *m {
+			if st.bytes.Load() != 0 || st.entries.Load() != 0 {
+				t.Fatalf("colID=%d leaked phantom dict usage after InvalidateRoot: bytes=%d entries=%d", colID, st.bytes.Load(), st.entries.Load())
+			}
+		}
 	}
 }
 

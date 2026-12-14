@@ -1427,18 +1427,9 @@ func (c *columnBlockCache) getOrCreateColDictState(colID uint32) *columnBlockCol
 	return st
 }
 
-func (c *columnBlockCache) adjustColDictUsage(colID uint32, byteDelta, entryDelta int64) {
-	if byteDelta == 0 && entryDelta == 0 {
+func (c *columnBlockCache) adjustColDictStateUsage(st *columnBlockColDictState, byteDelta, entryDelta int64) {
+	if st == nil || (byteDelta == 0 && entryDelta == 0) {
 		return
-	}
-	var st *columnBlockColDictState
-	if byteDelta > 0 || entryDelta > 0 {
-		st = c.getOrCreateColDictState(colID)
-	} else {
-		st = c.lookupColDictState(colID)
-		if st == nil {
-			return
-		}
 	}
 	newBytes := st.bytes.Add(byteDelta)
 	if entryDelta != 0 {
@@ -1823,6 +1814,7 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 		}
 		return lens
 	}
+	colState := c.getOrCreateColDictState(colID)
 	for _, mode := range columnBlockDictRuneLensSearchModes {
 		k := baseKey
 		k.dictMode = mode
@@ -1841,8 +1833,8 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 				shard.slots[idx].bytes += extraBytes
 				shard.usedBytes += extraBytes
 				shard.moveToFrontLocked(idx)
+				c.adjustColDictStateUsage(colState, extraBytes, 0)
 				shard.mu.Unlock()
-				c.adjustColDictUsage(colID, extraBytes, 0)
 				return lens
 			}
 			// Another goroutine won the CAS and accounted its bytes.
@@ -1925,6 +1917,13 @@ func (c *columnBlockCache) putEntryCompact(
 	}
 
 	isDict := key.kind == columnBlockCacheKindDict
+	var colState *columnBlockColDictState
+	if isDict {
+		// Pre-create per-column accounting state before publishing under target.mu
+		// so any concurrent evictor/invalidator acquiring target.mu is guaranteed
+		// to observe both the state and the published positive adjustment.
+		colState = c.getOrCreateColDictState(key.colID)
+	}
 	targetIdx := c.shardIndexCompact(key)
 	target := &c.shards[targetIdx]
 
@@ -1943,10 +1942,10 @@ func (c *columnBlockCache) putEntryCompact(
 			target.usedBytes += delta
 			c.usedBytes.Add(delta)
 			target.moveToFrontLocked(idx)
-			target.mu.Unlock()
 			if isDict {
-				c.adjustColDictUsage(key.colID, delta, 0)
+				c.adjustColDictStateUsage(colState, delta, 0)
 			}
+			target.mu.Unlock()
 			return true
 		}
 		// Remove old smaller entry before reserving space for the larger one.
@@ -1955,10 +1954,10 @@ func (c *columnBlockCache) putEntryCompact(
 		target.freeSlotLocked(idx)
 		target.usedBytes -= oldBytes
 		c.usedBytes.Add(-oldBytes)
-		target.mu.Unlock()
 		if isDict {
-			c.adjustColDictUsage(key.colID, -oldBytes, -1)
+			c.adjustColDictStateUsage(colState, -oldBytes, -1)
 		}
+		target.mu.Unlock()
 	} else {
 		target.mu.Unlock()
 	}
@@ -1972,32 +1971,30 @@ func (c *columnBlockCache) putEntryCompact(
 	// evicting granules or other columns.
 	var probeOnlyCol uint32
 	var probeColNeed int64
-	if isDict {
+	if isDict && colState != nil {
 		softCap := c.dictColSoftCap()
-		if st := c.lookupColDictState(key.colID); st != nil {
-			colUsed := st.bytes.Load()
-			if colUsed > 0 && colUsed+entryBytes > softCap {
-				st.saturated.Store(true)
-				window := uint64(st.entries.Load())
-				if window < 16 {
-					window = 16
-				}
-				if st.recentHits.Load() > 0 {
-					if st.thrashSkips.Add(1) >= window {
-						st.recentHits.Store(0)
-						st.thrashSkips.Store(0)
-					}
-					c.thrashSkipped.Add(1)
-					return false
-				}
-				if st.thrashSkips.Add(1) < window {
-					c.thrashSkipped.Add(1)
-					return false
-				}
-				st.thrashSkips.Store(0)
-				probeOnlyCol = key.colID
-				probeColNeed = (colUsed + entryBytes) - softCap
+		colUsed := colState.bytes.Load()
+		if colUsed > 0 && colUsed+entryBytes > softCap {
+			colState.saturated.Store(true)
+			window := uint64(colState.entries.Load())
+			if window < 16 {
+				window = 16
 			}
+			if colState.recentHits.Load() > 0 {
+				if colState.thrashSkips.Add(1) >= window {
+					colState.recentHits.Store(0)
+					colState.thrashSkips.Store(0)
+				}
+				c.thrashSkipped.Add(1)
+				return false
+			}
+			if colState.thrashSkips.Add(1) < window {
+				c.thrashSkipped.Add(1)
+				return false
+			}
+			colState.thrashSkips.Store(0)
+			probeOnlyCol = key.colID
+			probeColNeed = (colUsed + entryBytes) - softCap
 		}
 	}
 
@@ -2028,10 +2025,10 @@ func (c *columnBlockCache) putEntryCompact(
 		// entryBytes was already added by reserveBytes; release oldBytes.
 		c.usedBytes.Add(-oldBytes)
 		target.moveToFrontLocked(idx)
-		target.mu.Unlock()
 		if isDict {
-			c.adjustColDictUsage(key.colID, entryBytes-oldBytes, 0)
+			c.adjustColDictStateUsage(colState, entryBytes-oldBytes, 0)
 		}
+		target.mu.Unlock()
 		return true
 	}
 	idx := target.allocSlotLocked()
@@ -2041,10 +2038,10 @@ func (c *columnBlockCache) putEntryCompact(
 	target.pushFrontLocked(idx)
 	target.entries[key] = idx
 	target.usedBytes += entryBytes
-	target.mu.Unlock()
 	if isDict {
-		c.adjustColDictUsage(key.colID, entryBytes, 1)
+		c.adjustColDictStateUsage(colState, entryBytes, 1)
 	}
+	target.mu.Unlock()
 	return true
 }
 
@@ -2130,11 +2127,13 @@ func (c *columnBlockCache) evictColDictBytes(targetBytes int64, colID uint32) in
 			dictEntries++
 			victimIdx = prev
 		}
+		if shardFreed > 0 {
+			c.adjustColDictStateUsage(c.lookupColDictState(colID), -shardFreed, -dictEntries)
+		}
 		shard.mu.Unlock()
 		if shardFreed > 0 {
 			c.usedBytes.Add(-shardFreed)
 			c.evictions.Add(shardEvicts)
-			c.adjustColDictUsage(colID, -shardFreed, -dictEntries)
 			totalFreed += shardFreed
 		}
 	}
@@ -2174,12 +2173,6 @@ func (c *columnBlockCache) evictBytes(
 		shard.mu.Lock()
 		var shardFreed int64
 		var shardEvicts uint64
-		type dictEvictDelta struct {
-			colID uint32
-			bytes int64
-		}
-		var dictDeltasBuf [8]dictEvictDelta
-		dictDeltas := dictDeltasBuf[:0]
 		for victimIdx := shard.tail; victimIdx != columnBlockCacheNoIdx && shardFreed < shardLimit; {
 			prev := shard.slots[victimIdx].prev
 			victimKey := shard.slots[victimIdx].key
@@ -2199,7 +2192,7 @@ func (c *columnBlockCache) evictBytes(
 			shardFreed += victimBytes
 			shardEvicts++
 			if victimKey.kind == columnBlockCacheKindDict {
-				dictDeltas = append(dictDeltas, dictEvictDelta{colID: victimKey.colID, bytes: victimBytes})
+				c.adjustColDictStateUsage(c.lookupColDictState(victimKey.colID), -victimBytes, -1)
 			}
 			victimIdx = prev
 		}
@@ -2207,9 +2200,6 @@ func (c *columnBlockCache) evictBytes(
 		if shardFreed > 0 {
 			c.usedBytes.Add(-shardFreed)
 			c.evictions.Add(shardEvicts)
-			for _, d := range dictDeltas {
-				c.adjustColDictUsage(d.colID, -d.bytes, -1)
-			}
 			totalFreed += shardFreed
 		}
 	}
@@ -2325,14 +2315,8 @@ func (c *columnBlockCache) InvalidateRoot(rootDir string) int {
 
 func (c *columnBlockCache) invalidateMatching(match func(columnBlockCompactKey) bool) int {
 	totalRemoved := 0
-	type dictRemoveDelta struct {
-		colID uint32
-		bytes int64
-	}
-	var dictDeltasBuf [16]dictRemoveDelta
 	for i := range c.shards {
 		shard := &c.shards[i]
-		dictDeltas := dictDeltasBuf[:0]
 		shard.mu.Lock()
 		var freed int64
 		removed := 0
@@ -2346,16 +2330,13 @@ func (c *columnBlockCache) invalidateMatching(match func(columnBlockCompactKey) 
 				freed += entryBytes
 				removed++
 				if k.kind == columnBlockCacheKindDict {
-					dictDeltas = append(dictDeltas, dictRemoveDelta{colID: k.colID, bytes: entryBytes})
+					c.adjustColDictStateUsage(c.lookupColDictState(k.colID), -entryBytes, -1)
 				}
 			}
 		}
 		shard.mu.Unlock()
 		if freed > 0 {
 			c.usedBytes.Add(-freed)
-		}
-		for _, d := range dictDeltas {
-			c.adjustColDictUsage(d.colID, -d.bytes, -1)
 		}
 		if removed > 0 {
 			c.invalidations.Add(uint64(removed))
@@ -2369,20 +2350,14 @@ func (c *columnBlockCache) Clear() {
 	if c == nil {
 		return
 	}
-	type dictRemoveDelta struct {
-		colID uint32
-		bytes int64
-	}
-	var dictDeltasBuf [16]dictRemoveDelta
 	for i := range c.shards {
 		shard := &c.shards[i]
-		dictDeltas := dictDeltasBuf[:0]
 		shard.mu.Lock()
 		freed := shard.usedBytes
 		removed := len(shard.entries)
 		for k, idx := range shard.entries {
 			if k.kind == columnBlockCacheKindDict {
-				dictDeltas = append(dictDeltas, dictRemoveDelta{colID: k.colID, bytes: shard.slots[idx].bytes})
+				c.adjustColDictStateUsage(c.lookupColDictState(k.colID), -shard.slots[idx].bytes, -1)
 			}
 		}
 		clear(shard.entries)
@@ -2395,9 +2370,6 @@ func (c *columnBlockCache) Clear() {
 		shard.mu.Unlock()
 		if freed > 0 {
 			c.usedBytes.Add(-freed)
-		}
-		for _, d := range dictDeltas {
-			c.adjustColDictUsage(d.colID, -d.bytes, -1)
 		}
 		if removed > 0 {
 			c.invalidations.Add(uint64(removed))

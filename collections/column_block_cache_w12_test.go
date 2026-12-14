@@ -846,3 +846,107 @@ func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {
 		}
 	})
 }
+
+func TestColumnBlockCache_W12_PartColMissingMaskNilForCleanBlocks(t *testing.T) {
+	// Build a 2-block nullable int64 part where ONLY block 0 has a missing row
+	// and block 1 has zero missing rows. After warming the PartCol, scanning
+	// only block 1 (projected or zero-copy) must emit Missing == nil, while
+	// scanning block 0 must emit non-nil Missing with row 0 marked true.
+	const granuleRows = 256
+	const totalRows = 2 * granuleRows
+	fields := []TypedStorageField{
+		{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "opt", Path: "opt", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:         fields,
+		SchemaVersion:  1,
+		RowsPerGranule: granuleRows,
+	}
+	rows := make([]typedColumnAdapterRow, totalRows)
+	for i := 0; i < totalRows; i++ {
+		vals := map[string]columnDeclaredValue{
+			"id": {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i)},
+		}
+		// Only row 0 (in block 0) is missing; all rows in block 1 are present.
+		if i > 0 {
+			vals["opt"] = columnDeclaredValue{Type: ColumnStoreValueInt64, Present: true, Int64: int64(i * 10)}
+		}
+		rows[i] = typedColumnAdapterRow{PrimaryID: int64(i), Values: vals}
+	}
+	builtPart, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	imgOpts := builtPart.imageOptions()
+	imgOpts.PerColumnDictionaryBlocks = true
+	img, err := typedcolumn.BuildColumnPartImage(builtPart.Part, imgOpts)
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+
+	cache := newColumnBlockCache(16 << 20)
+	defer cache.Close()
+	pk := i5BlockCachePartKey("/tmp/w12_missing_mask", "ns", 1, 0)
+	parsed, err := typedColumnAdapterParseProjectedPartMetadata(adapterOpts, img.Bytes, false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if parsed.granuleCount != 2 {
+		t.Fatalf("expected 2 blocks, got %d", parsed.granuleCount)
+	}
+	names := []string{"id", "opt"}
+	var scratch typedColumnProjectedBatchScratch
+
+	// 1. Full scan warms PartCol and must emit non-nil Missing with row 0 == true.
+	fullBatch := ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount, Columns: make([]ProjectedColumnSlice, len(names))}
+	if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, make(map[string][]int64), new([]string), nil, &fullBatch, cache, pk, true, &scratch); err != nil {
+		t.Fatalf("full warm scan: %v", err)
+	}
+	if fullBatch.Columns[1].Missing == nil || !fullBatch.Columns[1].Missing[0] {
+		t.Fatalf("full scan expected non-nil Missing with Missing[0]=true, got %v", fullBatch.Columns[1].Missing)
+	}
+
+	// 2. Single-block projected scan of clean block 1 must emit Missing == nil.
+	blk1Batch := ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount, Columns: make([]ProjectedColumnSlice, len(names))}
+	if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, make(map[string][]int64), new([]string), []bool{false, true}, &blk1Batch, cache, pk, true, &scratch); err != nil {
+		t.Fatalf("block 1 scan: %v", err)
+	}
+	if blk1Batch.Columns[1].Missing != nil {
+		t.Fatalf("clean block 1 scan expected Missing == nil, got len=%d", len(blk1Batch.Columns[1].Missing))
+	}
+
+	// 3. Single-block projected scan of dirty block 0 must emit non-nil Missing.
+	blk0Batch := ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount, Columns: make([]ProjectedColumnSlice, len(names))}
+	if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, make(map[string][]int64), new([]string), []bool{true, false}, &blk0Batch, cache, pk, true, &scratch); err != nil {
+		t.Fatalf("block 0 scan: %v", err)
+	}
+	if blk0Batch.Columns[1].Missing == nil || !blk0Batch.Columns[1].Missing[0] {
+		t.Fatalf("dirty block 0 scan expected Missing[0]=true, got %v", blk0Batch.Columns[1].Missing)
+	}
+
+	// 4. Zero-copy granule visitor must emit Missing != nil on block 0 and Missing == nil on block 1.
+	var zcBatch ProjectedColumnBatch
+	blkIdx := 0
+	res, err := typedColumnAdapterScanZeroCopyGranulesWithCache(
+		parsed.part, names, fields, nil, nil, nil, nil, parsed.rowCount, nil,
+		ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount},
+		&zcBatch, cache, pk, true, &scratch, nil, 0,
+		func(_ int, b *ProjectedColumnBatch) error {
+			if blkIdx == 0 {
+				if b.Columns[1].Missing == nil || !b.Columns[1].Missing[0] {
+					return fmt.Errorf("zc block 0 expected Missing[0]=true, got %v", b.Columns[1].Missing)
+				}
+			} else if blkIdx == 1 {
+				if b.Columns[1].Missing != nil {
+					return fmt.Errorf("zc block 1 expected Missing == nil, got len=%d", len(b.Columns[1].Missing))
+				}
+			}
+			blkIdx++
+			return nil
+		},
+	)
+	if err != nil || !res.used || blkIdx != 2 {
+		t.Fatalf("ZeroCopyGranules err=%v used=%v blocks=%d", err, res.used, blkIdx)
+	}
+}

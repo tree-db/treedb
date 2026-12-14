@@ -1290,14 +1290,38 @@ func newColumnBlockCachedDict(
 // for a single granule of a projected column. Callers must never mutate any
 // slice held by this struct.
 type columnBlockCachedGranule struct {
-	kind        ProjectedColumnKind
-	rows        int
-	int64s      []int64
-	float64s    []float64
-	bools       []bool
-	valid       []bool // nil when every row in the granule is valid
-	missing     []bool // nil when no row in the granule is missing
-	approxBytes int64
+	kind             ProjectedColumnKind
+	rows             int
+	int64s           []int64
+	float64s         []float64
+	bools            []bool
+	valid            []bool   // nil when every row in the granule is valid
+	missing          []bool   // nil when no row in the granule is missing
+	missingBlockMask []uint64 // per-block bitset for PartCol entries when missing != nil
+	approxBytes      int64
+}
+
+func (g *columnBlockCachedGranule) blockHasMissing(bi int) bool {
+	if g == nil || g.missing == nil {
+		return false
+	}
+	w := bi >> 6
+	if bi < 0 || w >= len(g.missingBlockMask) {
+		return true
+	}
+	return (g.missingBlockMask[w] & (uint64(1) << uint(bi&63))) != 0
+}
+
+func (g *columnBlockCachedGranule) keptBlocksHaveMissing(keepBlock []bool) bool {
+	if g == nil || g.missing == nil {
+		return false
+	}
+	for bi, keep := range keepBlock {
+		if keep && g.blockHasMissing(bi) {
+			return true
+		}
+	}
+	return false
 }
 
 func newColumnBlockCachedInt64Granule(values []int64, valid, missing []bool) *columnBlockCachedGranule {

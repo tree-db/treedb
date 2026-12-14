@@ -13307,12 +13307,13 @@ func typedColumnAdapterDecodePartColMiss(
 		}
 	} else if partCol.Definition.Encoding == typedcolumn.EncodingNullableInt64 {
 		var (
-			ownedI64 []int64
-			ownedF64 []float64
-			ownedB   []bool
-			valid    []bool
-			missing  []bool
-			allValid = true
+			ownedI64         []int64
+			ownedF64         []float64
+			ownedB           []bool
+			valid            []bool
+			missing          []bool
+			missingBlockMask []uint64
+			allValid         = true
 		)
 		switch field.ValueType {
 		case ColumnStoreValueInt64, ColumnStoreValueString:
@@ -13336,6 +13337,7 @@ func typedColumnAdapterDecodePartColMiss(
 		ensureMissing := func() {
 			if missing == nil {
 				missing = make([]bool, rowCount)
+				missingBlockMask = make([]uint64, (len(partCol.Blocks)+63)/64)
 			}
 		}
 		isF32 := field.ValueType == ColumnStoreValueFloat32
@@ -13363,6 +13365,7 @@ func typedColumnAdapterDecodePartColMiss(
 				}
 				if ge.missing != nil {
 					ensureMissing()
+					missingBlockMask[bi>>6] |= uint64(1) << uint(bi&63)
 					copy(missing[start:start+n], ge.missing)
 				}
 				continue
@@ -13403,6 +13406,7 @@ func typedColumnAdapterDecodePartColMiss(
 			}
 			if blkAnyMissing {
 				ensureMissing()
+				missingBlockMask[bi>>6] |= uint64(1) << uint(bi&63)
 				copy(missing[start:start+n], dDefs)
 			}
 			switch field.ValueType {
@@ -13440,6 +13444,10 @@ func typedColumnAdapterDecodePartColMiss(
 			entry = newColumnBlockCachedFloat64Granule(ownedF64, valid, missing)
 		case ColumnStoreValueBool:
 			entry = newColumnBlockCachedBoolGranule(ownedB, valid, missing)
+		}
+		if entry != nil && missingBlockMask != nil {
+			entry.missingBlockMask = missingBlockMask
+			entry.approxBytes += int64(len(missingBlockMask) * 8)
 		}
 	}
 
@@ -13810,7 +13818,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				} else {
 					dst.Valid = nil
 				}
-				if pe.missing != nil {
+				if pe.blockHasMissing(bi) {
 					dst.Missing = pe.missing[firstRow:endRow:endRow]
 				} else {
 					dst.Missing = nil
@@ -14314,7 +14322,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				} else {
 					dst.Valid = nil
 				}
-				if pe.missing != nil {
+				if pe.blockHasMissing(bi) {
 					dst.Missing = pe.missing[firstRow:endRow:endRow]
 				} else {
 					dst.Missing = nil
@@ -14445,7 +14453,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				} else {
 					dst.Valid = nil
 				}
-				if pe.missing != nil {
+				if pe.blockHasMissing(bi) {
 					dst.Missing = pe.missing[firstRow:endRow:endRow]
 				} else {
 					dst.Missing = nil
@@ -14719,7 +14727,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						if pe.valid != nil {
 							dst.Valid = pe.valid[firstRow:endRow:endRow]
 						}
-						if pe.missing != nil {
+						if pe.blockHasMissing(singleBlockIdx) {
 							dst.Missing = pe.missing[firstRow:endRow:endRow]
 						}
 						scratch.batchHasBorrowedSlices = true
@@ -14844,7 +14852,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						if pe.valid != nil {
 							dst.Valid = pe.valid[firstStart:prevEnd:prevEnd]
 						}
-						if pe.missing != nil {
+						if pe.keptBlocksHaveMissing(keepBlock) {
 							dst.Missing = pe.missing[firstStart:prevEnd:prevEnd]
 						}
 						scratch.batchHasBorrowedSlices = true
@@ -14897,7 +14905,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 							}
 							colScratch.valid = pValid
 						}
-						if pe.missing != nil {
+						if pe.keptBlocksHaveMissing(keepBlock) {
 							pMissing = colScratch.missing
 							if cap(pMissing) < rowCount {
 								pMissing = make([]bool, rowCount)

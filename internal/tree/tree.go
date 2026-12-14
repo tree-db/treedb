@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/hotpathstats"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
 )
 
@@ -869,12 +869,15 @@ func (t *Tree) getEntry(key, keyScratch, leafScratch []byte, readLeaf func(page.
 
 	for depth := 0; depth < maxTraversalDepth; depth++ {
 		if !bounded && !canCache && currRef.Kind == page.ChildRefPage {
-			if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+			if nextPageID, nextDepth, advanced, oob := t.descendCachedInternalRoutes(currRef.Page, key, depth, verifyAlways); advanced {
 				if oob {
 					return node.LeafEntry{}, ErrKeyNotFound
 				}
-				currRef = page.PageChildRef(childID)
-				continue
+				currRef = page.PageChildRef(nextPageID)
+				depth = nextDepth
+				if depth >= maxTraversalDepth {
+					break
+				}
 			}
 		}
 		var n node.Node
@@ -1144,12 +1147,15 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 
 	for depth := 0; depth < maxTraversalDepth; depth++ {
 		if currRef.Kind == page.ChildRefPage {
-			if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+			if nextPageID, nextDepth, advanced, oob := t.descendCachedInternalRoutes(currRef.Page, key, depth, verifyAlways); advanced {
 				if oob {
 					return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, ErrKeyNotFound
 				}
-				currRef = page.PageChildRef(childID)
-				continue
+				currRef = page.PageChildRef(nextPageID)
+				depth = nextDepth
+				if depth >= maxTraversalDepth {
+					break
+				}
 			}
 		}
 		var (
@@ -2058,12 +2064,15 @@ func (t *Tree) visitPointView(key []byte, outIndex int, fn GetManyViewFunc, veri
 			}
 			return err
 		}
-		if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+		if nextPageID, nextDepth, advanced, oob := t.descendCachedInternalRoutes(currRef.Page, key, depth, verifyAlways); advanced {
 			if oob {
 				return fn(outIndex, key, nil, false)
 			}
-			currRef = page.PageChildRef(childID)
-			continue
+			currRef = page.PageChildRef(nextPageID)
+			depth = nextDepth
+			if depth >= maxTraversalDepth {
+				break
+			}
 		}
 		var n node.Node
 		if err := t.loadChildRefViewInto(&n, currRef, verifyAlways, false); err != nil {
@@ -2152,13 +2161,16 @@ func (t *Tree) appendPointValue(key []byte, out [][]byte, outIndex int, arena []
 			lease.Release()
 			return arena, err
 		}
-		if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+		if nextPageID, nextDepth, advanced, oob := t.descendCachedInternalRoutes(currRef.Page, key, depth, verifyAlways); advanced {
 			if oob {
 				out[outIndex] = nil
 				return arena, nil
 			}
-			currRef = page.PageChildRef(childID)
-			continue
+			currRef = page.PageChildRef(nextPageID)
+			depth = nextDepth
+			if depth >= maxTraversalDepth {
+				break
+			}
 		}
 		var n node.Node
 		if err := t.loadChildRefViewInto(&n, currRef, verifyAlways, false); err != nil {
@@ -2237,12 +2249,15 @@ func (t *Tree) probeLeafForGetMany(key []byte, verifyAlways bool, dst *node.Node
 		if currRef.Kind == page.ChildRefLeafLog {
 			return currRef, true, nil
 		}
-		if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+		if nextPageID, nextDepth, advanced, oob := t.descendCachedInternalRoutes(currRef.Page, key, depth, verifyAlways); advanced {
 			if oob {
 				return page.ChildRef{}, false, ErrKeyNotFound
 			}
-			currRef = page.PageChildRef(childID)
-			continue
+			currRef = page.PageChildRef(nextPageID)
+			depth = nextDepth
+			if depth >= maxTraversalDepth {
+				break
+			}
 		}
 		var n node.Node
 		if err := t.loadChildRefViewInto(&n, currRef, verifyAlways, false); err != nil {

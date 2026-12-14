@@ -5,9 +5,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"testing"
+	"time"
+	"weak"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
@@ -1208,4 +1211,330 @@ func BenchmarkSearchInternalRoute(b *testing.B) {
 			}
 		})
 	}
+}
+
+func cbSwizzleRouteSlot(pageID uint64) uint64 {
+	return ((pageID * 11400714819323198485) >> 51) & 8191
+}
+
+func cbSwizzleFindCollidingPageIDs(target uint64, minID uint64, want int) []uint64 {
+	slot := cbSwizzleRouteSlot(target)
+	out := make([]uint64, 0, want)
+	for id := minID; len(out) < want; id++ {
+		if id == target {
+			continue
+		}
+		if cbSwizzleRouteSlot(id) == slot {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
+	t.Run("swizzle_activation_hash_eviction_and_page_reuse", func(t *testing.T) {
+		tt := buildTestThreeLevelVarlenTree(t, node.BuilderOptions{InternalBaseDelta: true}, true)
+		dst := make([]byte, 0, 64)
+
+		// Pass 1 populates internal route cache; pass 2 lazily swizzles root -> mid child pointers.
+		for pass := 0; pass < 2; pass++ {
+			for i, k := range tt.keys {
+				got, err := tt.tree.GetAppend(k, dst[:0])
+				if err != nil || !bytes.Equal(got, tt.vals[i]) {
+					t.Fatalf("pass=%d GetAppend(%d) = %q, %v; want %q", pass, i, got, err, tt.vals[i])
+				}
+			}
+		}
+
+		rootRoute := tt.pager.GetInternalRoute(tt.rootID)
+		if rootRoute == nil {
+			t.Fatalf("expected root route cached")
+		}
+		for i, midID := range tt.midIDs {
+			midRoute := tt.pager.GetInternalRoute(midID)
+			if midRoute == nil {
+				t.Fatalf("expected mid %d cached", midID)
+			}
+			swizzled := rootRoute.SwizzledChild(i)
+			if swizzled != midRoute {
+				t.Fatalf("rootRoute.SwizzledChild(%d) = %p, want swizzled %p", i, swizzled, midRoute)
+			}
+		}
+
+		// Verify warm swizzled lookup remains strictly 0 allocs/op.
+		probeKey := tt.keys[0]
+		probeVal := tt.vals[0]
+		if allocs := testing.AllocsPerRun(500, func() {
+			got, err := tt.tree.GetAppend(probeKey, dst[:0])
+			if err != nil || !bytes.Equal(got, probeVal) {
+				t.Fatalf("warm swizzled GetAppend failed: %q %v", got, err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("warm swizzled GetAppend allocs = %v, want 0", allocs)
+		}
+
+		// CRITICAL: Hash-evict midIDs[0] from pager.internalRoutes while rootRoute.ChildRoutes[0]
+		// still holds the swizzled pointer, then REUSE midIDs[0] on disk with different content!
+		mid0ID := tt.midIDs[0]
+		oldMid0Route := rootRoute.SwizzledChild(0)
+		if oldMid0Route == nil {
+			t.Fatalf("expected swizzled mid0 pointer")
+		}
+		evictors := cbSwizzleFindCollidingPageIDs(mid0ID, 10000, 3)
+		for _, evID := range evictors {
+			tt.pager.PutInternalRoute(evID, &pager.InternalRouteEntry{
+				PageID:   evID,
+				Children: []uint64{1},
+			})
+		}
+		if !oldMid0Route.IsInvalidated() {
+			t.Fatalf("expected hash-evicted mid0 route to be marked invalidated")
+		}
+		if tt.pager.GetInternalRoute(mid0ID) != nil {
+			t.Fatalf("expected mid0 evicted from internalRoutes")
+		}
+
+		// Reuse mid0ID on disk: point all of mid0's keys to a newly written leaf with updated value.
+		newLeafID, err := tt.pager.Alloc(1)
+		if err != nil {
+			t.Fatalf("Alloc new leaf: %v", err)
+		}
+		updatedVal := []byte("reused-mid0-val-v2")
+		leafBuf := make([]byte, page.PageSize)
+		lb := node.NewBuilder(leafBuf, page.PageTypeLeaf)
+		lb.SetPageID(newLeafID)
+		if err := lb.AddLeafEntry(probeKey, updatedVal, node.FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatalf("AddLeafEntry: %v", err)
+		}
+		lb.Finish()
+		if err := tt.pager.Write(newLeafID, leafBuf); err != nil {
+			t.Fatalf("Write new leaf: %v", err)
+		}
+
+		newMidBuf := make([]byte, page.PageSize)
+		mb := node.NewBuilderWithOptions(newMidBuf, page.PageTypeInternal, node.BuilderOptions{InternalBaseDelta: true})
+		mb.SetPageID(mid0ID)
+		if err := mb.AddInternalChildRef(probeKey, page.PageChildRef(newLeafID)); err != nil {
+			t.Fatalf("AddInternalChildRef: %v", err)
+		}
+		mb.Finish()
+		if err := tt.pager.Write(mid0ID, newMidBuf); err != nil {
+			t.Fatalf("Write reused mid0: %v", err)
+		}
+
+		// Lookup MUST NOT follow stale swizzled oldMid0Route; must return updatedVal.
+		got, err := tt.tree.GetAppend(probeKey, dst[:0])
+		if err != nil || !bytes.Equal(got, updatedVal) {
+			t.Fatalf("after hash-eviction + page reuse, GetAppend = %q, %v; want %q", got, err, updatedVal)
+		}
+		// Keys that were in old mid0's other leaves must now return ErrKeyNotFound.
+		if _, err := tt.tree.GetAppend(tt.keys[1], dst[:0]); err != ErrKeyNotFound {
+			t.Fatalf("after mid0 reuse, stale key err = %v, want ErrKeyNotFound", err)
+		}
+
+		// Verify VerifyOnRead(true) bypasses swizzled routes and catches corruption on mid1.
+		mid1ID := tt.midIDs[1]
+		mid1Key := tt.keys[128] // first key under mid1 (8 leaves * 16 keys/leaf)
+		mid1Val := tt.vals[128]
+		if got, err := tt.tree.GetAppend(mid1Key, dst[:0]); err != nil || !bytes.Equal(got, mid1Val) {
+			t.Fatalf("pre-corrupt mid1 GetAppend = %q, %v", got, err)
+		}
+		tt.pager.SetVerifyOnRead(true)
+		rawMid1, err := tt.pager.Get(mid1ID)
+		if err != nil {
+			t.Fatalf("pager.Get(mid1): %v", err)
+		}
+		saved := rawMid1[page.PageSize-1]
+		rawMid1[page.PageSize-1] ^= 0xFF
+		if _, err := tt.tree.GetAppend(mid1Key, dst[:0]); err == nil {
+			t.Fatalf("expected checksum error with VerifyOnRead=true on corrupted swizzled mid1")
+		}
+		rawMid1[page.PageSize-1] = saved
+		tt.pager.SetVerifyOnRead(false)
+
+		// Verify ClearInternalRouteCache invalidates via routeEpoch bump.
+		tt.pager.ClearInternalRouteCache()
+		if got, err := tt.tree.GetAppend(mid1Key, dst[:0]); err != nil || !bytes.Equal(got, mid1Val) {
+			t.Fatalf("post-clear mid1 GetAppend = %q, %v", got, err)
+		}
+	})
+
+	t.Run("overlay_fallback_never_swizzles_across_pagers", func(t *testing.T) {
+		tt := buildTestThreeLevelVarlenTree(t, node.BuilderOptions{InternalBaseDelta: true}, false)
+		overlay, err := pager.NewOverlay(256*1024, 10000, tt.pager)
+		if err != nil {
+			t.Fatalf("NewOverlay: %v", err)
+		}
+		defer func() { _ = overlay.Close() }()
+
+		// Allocate a new root in overlay pointing directly to tt.midIDs (which live in fallback tt.pager).
+		ovRootID, err := overlay.Alloc(1)
+		if err != nil {
+			t.Fatalf("overlay.Alloc: %v", err)
+		}
+		rootBuf := make([]byte, page.PageSize)
+		rb := node.NewBuilderWithOptions(rootBuf, page.PageTypeInternal, node.BuilderOptions{InternalBaseDelta: true})
+		rb.SetPageID(ovRootID)
+		for m, midID := range tt.midIDs {
+			if err := rb.AddInternalChildRef(tt.keys[m*128], page.PageChildRef(midID)); err != nil {
+				t.Fatalf("AddInternalChildRef: %v", err)
+			}
+		}
+		rb.Finish()
+		if err := overlay.Write(ovRootID, rootBuf); err != nil {
+			t.Fatalf("overlay.Write: %v", err)
+		}
+
+		ovTree := New(overlay, nil, ovRootID)
+		dst := make([]byte, 0, 64)
+		for pass := 0; pass < 3; pass++ {
+			for i, k := range tt.keys {
+				got, err := ovTree.GetAppend(k, dst[:0])
+				if err != nil || !bytes.Equal(got, tt.vals[i]) {
+					t.Fatalf("overlay pass=%d GetAppend(%d) = %q, %v; want %q", pass, i, got, err, tt.vals[i])
+				}
+			}
+		}
+
+		ovRootRoute := overlay.GetInternalRoute(ovRootID)
+		if ovRootRoute == nil {
+			t.Fatalf("expected overlay root cached")
+		}
+		for i := range ovRootRoute.ChildRoutes {
+			if got := ovRootRoute.SwizzledChild(i); got != nil {
+				t.Fatalf("overlay root SwizzledChild(%d) = %p, must NOT swizzle across overlay->fallback pagers", i, got)
+			}
+		}
+	})
+
+	t.Run("concurrent_swizzle_readers_and_invalidators_race", func(t *testing.T) {
+		tt := buildTestThreeLevelVarlenTree(t, node.BuilderOptions{InternalBaseDelta: true}, false)
+		colliding := cbSwizzleFindCollidingPageIDs(tt.midIDs[0], 20000, 4)
+
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				dst := make([]byte, 0, 64)
+				for i := 0; i < 600; i++ {
+					idx := (i*13 + id*7) % len(tt.keys)
+					switch (i + id) % 3 {
+					case 0:
+						got, err := tt.tree.GetAppend(tt.keys[idx], dst[:0])
+						if err != nil || !bytes.Equal(got, tt.vals[idx]) {
+							t.Errorf("GetAppend(%d) = %q, %v; want %q", idx, got, err, tt.vals[idx])
+							return
+						}
+					case 1:
+						got, err := tt.tree.GetUnsafe(tt.keys[idx])
+						if err != nil || !bytes.Equal(got, tt.vals[idx]) {
+							t.Errorf("GetUnsafe(%d) = %q, %v; want %q", idx, got, err, tt.vals[idx])
+							return
+						}
+					case 2:
+						ent, err := tt.tree.GetEntry(tt.keys[idx])
+						if err != nil || !bytes.Equal(ent.Value, tt.vals[idx]) {
+							t.Errorf("GetEntry(%d) = %q, %v; want %q", idx, ent.Value, err, tt.vals[idx])
+							return
+						}
+					}
+				}
+			}(g)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				switch i % 4 {
+				case 0:
+					evIdx := (i / 4) % len(colliding)
+					evID0 := colliding[evIdx]
+					evID1 := colliding[(evIdx+1)%len(colliding)]
+					tt.pager.PutInternalRoute(evID0, &pager.InternalRouteEntry{
+						PageID:   evID0,
+						Children: []uint64{1},
+					})
+					tt.pager.PutInternalRoute(evID1, &pager.InternalRouteEntry{
+						PageID:   evID1,
+						Children: []uint64{1},
+					})
+				case 1:
+					tt.pager.InvalidateInternalRoute(tt.midIDs[i%len(tt.midIDs)])
+				case 2:
+					tt.pager.InvalidateInternalRoute(tt.rootID)
+				case 3:
+					if (i+1)%20 == 0 {
+						tt.pager.ClearInternalRouteCache()
+					}
+				}
+			}
+		}()
+		wg.Wait()
+	})
+
+	t.Run("evicted_swizzled_subtree_reclaimed_by_gc", func(t *testing.T) {
+		tt := buildTestThreeLevelVarlenTree(t, node.BuilderOptions{InternalBaseDelta: true}, false)
+		dst := make([]byte, 0, 64)
+		for pass := 0; pass < 2; pass++ {
+			for i, k := range tt.keys {
+				got, err := tt.tree.GetAppend(k, dst[:0])
+				if err != nil || !bytes.Equal(got, tt.vals[i]) {
+					t.Fatalf("pass=%d GetAppend(%d): %q %v", pass, i, got, err)
+				}
+			}
+		}
+		rootRoute := tt.pager.GetInternalRoute(tt.rootID)
+		if rootRoute == nil {
+			t.Fatalf("expected root route cached")
+		}
+		mid0ID := tt.midIDs[0]
+		cleaned := make(chan struct{}, 1)
+		var mid0WP weak.Pointer[pager.InternalRouteEntry]
+		func() {
+			mid0 := rootRoute.SwizzledChild(0)
+			if mid0 == nil {
+				t.Fatalf("expected swizzled mid0")
+			}
+			mid0WP = weak.Make(mid0)
+			runtime.AddCleanup(mid0, func(ch chan struct{}) {
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}, cleaned)
+		}()
+
+		// Hash-evict mid0 from pager.internalRoutes while rootRoute remains live and
+		// rootRoute.ChildRoutes[0] is NOT traversed again.
+		for _, evID := range cbSwizzleFindCollidingPageIDs(mid0ID, 30000, 3) {
+			tt.pager.PutInternalRoute(evID, &pager.InternalRouteEntry{
+				PageID:   evID,
+				Children: []uint64{1},
+			})
+		}
+		// Immediately after eviction, rootRoute's swizzled link must already be unlinked.
+		if rootRoute.SwizzledChild(0) != nil {
+			t.Fatalf("expected rootRoute.SwizzledChild(0) == nil immediately upon mid0 eviction")
+		}
+		for i := 0; i < 20; i++ {
+			runtime.GC()
+			runtime.Gosched()
+			if mid0WP.Value() == nil {
+				break
+			}
+		}
+		if mid0WP.Value() != nil {
+			t.Fatalf("evicted swizzled mid0 was retained by live rootRoute (weak still non-nil)")
+		}
+		select {
+		case <-cleaned:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for AddCleanup callback after mid0 weak.Pointer cleared")
+		}
+		if rootRoute.SwizzledChild(0) != nil {
+			t.Fatalf("expected rootRoute.SwizzledChild(0) == nil after GC reclamation")
+		}
+		runtime.KeepAlive(rootRoute)
+	})
 }

@@ -133,11 +133,16 @@ def durableFrontier : List WALFrame → Nat
     let restF := durableFrontier rest
     if !f.incomplete && f.durable then max f.lsn restF else restF
 
-/-- V2 recovery classifier matching `classifyCommandWALV2Frames`
-    (`engine/db/command_wal_v2_recovery.go:385-424`):
+/-- V2 recovery classifier matching the post-preflight loop of
+    `classifyCommandWALV2Frames` (`engine/db/command_wal_v2_recovery.go:385-424`):
+    - Assumes Go's preflight V2 metadata validation (`command_wal_v2_recovery.go:371-378`,
+      checking version, durability class, and barrier-frame invariants) has
+      already succeeded on every input frame.
+    - Models LSNs in unbounded `Nat` (`expected := f.lsn + 1`), so correspondence
+      with Go's `uint64` arithmetic assumes `expected` does not wrap at `MaxUint64`.
     - Tracks `applied` (already-applied horizon) separately from `expected` so
       replay-time duplicates (`applied < lsn < expected` or `prevLSN == some lsn`)
-      are NEVER misclassified as already-applied!
+      are NEVER misclassified as already-applied.
     - Rejects incomplete frames, gaps, or replay-time duplicates at or below
       `frontier` (or any incomplete durable frame) fail-closed.
     - Truncates only non-durable discardable suffixes strictly above `frontier`. -/
@@ -188,9 +193,11 @@ def sortWALFramesByLSN : List WALFrame → List WALFrame
   | [] => []
   | f :: fs => insertWALFrameByLSN f (sortWALFramesByLSN fs)
 
-/-- V2 recovery entry point matching `classifyCommandWALV2Frames`
-    (`engine/db/command_wal_v2_recovery.go:359-424`): sorts physical frames stably
-    by `(lsn, lane, segSeq, offset)` before running `classifyV2Loop`. -/
+/-- Modeled replay-candidate entrypoint matching the sorting + classification
+    stages of `classifyCommandWALV2Frames` (`engine/db/command_wal_v2_recovery.go:359-424`,
+    assuming valid post-preflight V2 frame metadata and non-wrapping `uint64`
+    LSNs): sorts physical frames stably by `(lsn, lane, segSeq, offset)` before
+    running `classifyV2Loop`. -/
 def classifyV2Frames (applied : Nat) (frames : List WALFrame) : Except String (List (Nat × Nat)) :=
   let ordered := sortWALFramesByLSN frames
   classifyV2Loop applied (durableFrontier ordered) (applied + 1) none false ordered
@@ -511,13 +518,16 @@ private theorem durableFrontier_spec (xs : List WALFrame) :
           · exact Or.inl h0
           · exact Or.inr ⟨f, List.mem_cons_of_mem _ hf, hFD, hEq⟩
 
-/-- Full-entrypoint torn-tail invariance (`classifyV2Frames`): for ANY prefix
-    `pfx` whose frames lie strictly below `tornFrame.lsn`, and any two
-    non-durable suffixes `tailA`, `tailB` strictly above `tornFrame.lsn`
+/-- Classifier replay-candidate torn-tail invariance (`classifyV2Frames`): for
+    any prefix `pfx` whose frames lie strictly below `tornFrame.lsn`, and any
+    two non-durable suffixes `tailA`, `tailB` strictly above `tornFrame.lsn`
     (with `tornFrame` incomplete, non-durable, and strictly above `applied`
     and `durableFrontier (sortWALFramesByLSN pfx)`), changing the trailing
-    suffix after `tornFrame` leaves the entire `classifyV2Frames` result
-    (including the full recovered `pfx`) bit-identical. -/
+    suffix after `tornFrame` leaves the modeled replay-candidate result (either
+    the accepted prefix or error returned by `classifyV2Frames`) identical.
+    (Note: Go's full recovery diagnostics such as `DiscardSuffix`,
+    `DiscardedFrameCount`, and multi-segment repair truncation are outside this
+    replay-candidate model.) -/
 theorem command_wal_torn_tail_invariance
     (applied : Nat)
     (pfx tailA tailB : List WALFrame) (tornFrame : WALFrame)
@@ -588,9 +598,10 @@ theorem command_wal_torn_tail_invariance
     spfx stailA stailB tornFrame hTornInc hTornND hTornApp hTornFr hDiscA hDiscB
     (applied + 1) none false (Nat.lt_succ_self applied) hBound hReach (by intro h; cases h)
 
-/-- Concrete end-to-end witness of `command_wal_torn_tail_invariance`: a
-    complete durable LSN 1 followed by a torn relaxed LSN 2 recovers LSN 1
-    identically (`Except.ok [(1, 10)]`) with or without a trailing relaxed LSN 3. -/
+/-- Concrete classifier witness of `command_wal_torn_tail_invariance`: a
+    complete durable LSN 1 followed by a torn relaxed LSN 2 yields the same
+    modeled replay-candidate prefix (`Except.ok [(1, 10)]`) with or without a
+    trailing relaxed LSN 3. -/
 theorem command_wal_torn_tail_prefix_preserved_witness :
     classifyV2Frames 0
       [{ lsn := 1, payloadHash := 10, durable := true, incomplete := false, missingDeps := false },
@@ -742,9 +753,12 @@ def COWFrontiers.WellFormed (f : COWFrontiers) : Prop :=
   f.stableWALCSN ≤ f.visibleCommandLSN
 
 inductive COWTransition where
-  | installAccepted (newV newC : Nat)     -- advances V and/or C independently (incl. root-neutral)
-  | advanceStableWAL (newW : Nat)         -- unclamped ObserveStableWAL update (requires caller precondition newW ≤ C)
-  | sealPhysicalPrefix (s : SealedPrefix) -- exact-endpoint receipt retirement (matching accepted_prefix.go:1018-1143)
+  | installAccepted (newV newC : Nat) -- advances V and/or C independently (incl. root-neutral)
+  | advanceStableWAL (newW : Nat)     -- unclamped ObserveStableWAL update (requires caller precondition newW ≤ C)
+  | sealPhysicalPrefix (s : SealedPrefix) (cutMatches custodyReleased : Bool)
+      -- exact-endpoint receipt retirement: requires BOTH active-cut receipt match &
+      -- custody release (modeling `accepted_prefix.go:1018-1047, 1106-1143`) AND
+      -- coordinate monotonicity/bounds `f.sealed ≤ s ≤ (V, C)`.
   deriving DecidableEq, Repr
 
 /-- Explicit caller ordering precondition for unclamped `ObserveStableWAL`:
@@ -754,18 +768,24 @@ inductive COWTransition where
 def COWTransition.ValidFor (f : COWFrontiers) : COWTransition → Prop
   | .installAccepted _ _ => True
   | .advanceStableWAL newW => newW ≤ f.visibleCommandLSN
-  | .sealPhysicalPrefix _ => True
+  | .sealPhysicalPrefix _ _ _ => True
 
-/-- Exact-endpoint applicability predicate for physical seal receipts: a seal
-    receipt `s` is applicable only if it advances monotonically on both
-    coordinates (`f.sealed ≤ s`) and lies within visible frontiers (`s ≤ (V, C)`).
-    Inapplicable receipts are rejected without advancing `S` and never synthesize
-    a hybrid pair from separate coordinates. -/
-def sealReceiptApplicable (f : COWFrontiers) (s : SealedPrefix) : Bool :=
+/-- Coordinate-bounds check for a candidate sealed endpoint `s`: monotonic on
+    both coordinates (`f.sealed ≤ s`) and within visible frontiers (`s ≤ (V, C)`). -/
+def sealEndpointInBounds (f : COWFrontiers) (s : SealedPrefix) : Bool :=
   decide (f.sealed.logicalSequence ≤ s.logicalSequence) &&
   decide (f.sealed.canonicalLSN ≤ s.canonicalLSN) &&
   decide (s.logicalSequence ≤ f.visibleLogicalSeq) &&
   decide (s.canonicalLSN ≤ f.visibleCommandLSN)
+
+/-- Full receipt-retirement applicability predicate separating active-cut handoff
+    and custody-release prerequisites (`cutMatches && custodyReleased`) from
+    coordinate bounds (`sealEndpointInBounds f s`). Inapplicable receipts (e.g.
+    wrong cut endpoint or uncompleted custody release) are rejected without
+    advancing `S` and never synthesize a hybrid pair. -/
+def sealReceiptApplicable (f : COWFrontiers) (s : SealedPrefix)
+    (cutMatches custodyReleased : Bool) : Bool :=
+  cutMatches && custodyReleased && sealEndpointInBounds f s
 
 def stepCOWFrontiers (f : COWFrontiers) : COWTransition → COWFrontiers
   | .installAccepted newV newC =>
@@ -774,8 +794,8 @@ def stepCOWFrontiers (f : COWFrontiers) : COWTransition → COWFrontiers
       visibleCommandLSN := max f.visibleCommandLSN newC }
   | .advanceStableWAL newW =>
     { f with stableWALCSN := max f.stableWALCSN newW }
-  | .sealPhysicalPrefix s =>
-    if sealReceiptApplicable f s then
+  | .sealPhysicalPrefix s cutMatches custodyReleased =>
+    if sealReceiptApplicable f s cutMatches custodyReleased then
       { f with sealed := s }
     else
       f
@@ -800,23 +820,26 @@ theorem cow_frontier_hierarchy_preserved
     simp only [stepCOWFrontiers, COWFrontiers.WellFormed]
     simp only [COWTransition.ValidFor] at hValid
     exact ⟨hSV, hSC, Nat.max_le.mpr ⟨hWC, hValid⟩⟩
-  | sealPhysicalPrefix s =>
+  | sealPhysicalPrefix s cutMatches custodyReleased =>
     simp only [stepCOWFrontiers]
     split
     · rename_i hApp
-      simp only [sealReceiptApplicable, Bool.and_eq_true, decide_eq_true_eq] at hApp
-      rcases hApp with ⟨⟨⟨_, _⟩, hSV'⟩, hSC'⟩
+      simp only [sealReceiptApplicable, sealEndpointInBounds, Bool.and_eq_true, decide_eq_true_eq] at hApp
+      rcases hApp with ⟨⟨_, _⟩, ⟨⟨⟨_, _⟩, hSV'⟩, hSC'⟩⟩
       exact ⟨hSV', hSC', hWC⟩
     · exact ⟨hSV, hSC, hWC⟩
 
-/-- Exact-endpoint preservation: `sealPhysicalPrefix s` either installs the
-    exact accepted receipt `s` (when applicable) or rejects it leaving
-    `f.sealed` unchanged — never fabricating a hybrid coordinate pair such as
-    `(2, 3)` from `S = (1, 3)` and receipt `(2, 2)`. -/
+/-- Exact-endpoint preservation: `sealPhysicalPrefix s cutMatches custodyReleased`
+    either installs the exact accepted receipt `s` (only when active-cut match,
+    custody release, and coordinate bounds all hold) or rejects it leaving
+    `f.sealed` unchanged — never installing an unmatched cut or fabricating a
+    hybrid coordinate pair. -/
 theorem cow_seal_preserves_exact_endpoint
-    (f : COWFrontiers) (s : SealedPrefix) :
-    (sealReceiptApplicable f s = true → (stepCOWFrontiers f (.sealPhysicalPrefix s)).sealed = s) ∧
-    (sealReceiptApplicable f s = false → (stepCOWFrontiers f (.sealPhysicalPrefix s)).sealed = f.sealed) := by
+    (f : COWFrontiers) (s : SealedPrefix) (cutMatches custodyReleased : Bool) :
+    (sealReceiptApplicable f s cutMatches custodyReleased = true →
+      (stepCOWFrontiers f (.sealPhysicalPrefix s cutMatches custodyReleased)).sealed = s) ∧
+    (sealReceiptApplicable f s cutMatches custodyReleased = false →
+      (stepCOWFrontiers f (.sealPhysicalPrefix s cutMatches custodyReleased)).sealed = f.sealed) := by
   constructor
   · intro hApp; simp [stepCOWFrontiers, hApp]
   · intro hNotApp; simp [stepCOWFrontiers, hNotApp]
@@ -828,23 +851,37 @@ theorem cow_frontier_allows_root_neutral_and_physical_seal :
        sealed := { logicalSequence := 1, canonicalLSN := 1 } } : COWFrontiers).WellFormed := by
   simp [COWFrontiers.WellFormed]
 
-/-- Retiring only entries covered on BOTH coordinates (`entrySeq ≤ S.logicalSequence`
-    and `entryLSN ≤ S.canonicalLSN`) never drops any visible entry strictly beyond
-    the sealed prefix on either coordinate. -/
+/-- Modeled prefix-retirement decision: an entry is eligible for retirement
+    iff it is covered on BOTH coordinates (`e.logicalSequence ≤ S.logicalSequence`
+    and `e.canonicalLSN ≤ S.canonicalLSN`). -/
+def entryRetirable (f : COWFrontiers) (e : SealedPrefix) : Bool :=
+  decide (e.logicalSequence ≤ f.sealed.logicalSequence) &&
+  decide (e.canonicalLSN ≤ f.sealed.canonicalLSN)
+
+/-- Modeled retirement transition retaining every non-retirable entry in the
+    accepted-prefix queue. -/
+def retireSealedEntries (f : COWFrontiers) (entries : List SealedPrefix) : List SealedPrefix :=
+  entries.filter (fun e => !entryRetirable f e)
+
+/-- Prefix-retirement no-data-loss theorem: `retireSealedEntries` retains every
+    entry in `entries` that lies strictly beyond `f.sealed` on either coordinate
+    (including every unsealed visible entry). -/
 theorem cow_prefix_retire_no_data_loss
-    (f : COWFrontiers) (entrySeq entryLSN : Nat)
-    (hWF : f.WellFormed)
-    (hUnsealed : f.sealed.logicalSequence < entrySeq ∨ f.sealed.canonicalLSN < entryLSN)
-    (hVisibleSeq : entrySeq ≤ f.visibleLogicalSeq)
-    (hVisibleLSN : entryLSN ≤ f.visibleCommandLSN) :
-    ¬ (entrySeq ≤ f.sealed.logicalSequence ∧ entryLSN ≤ f.sealed.canonicalLSN) ∧
-    entrySeq ≤ f.visibleLogicalSeq ∧ entryLSN ≤ f.visibleCommandLSN := by
-  have _ := hWF
-  refine ⟨?_, hVisibleSeq, hVisibleLSN⟩
-  intro ⟨hLeSeq, hLeLSN⟩
+    (f : COWFrontiers) (entries : List SealedPrefix) (e : SealedPrefix)
+    (hMem : e ∈ entries)
+    (hUnsealed : f.sealed.logicalSequence < e.logicalSequence ∨ f.sealed.canonicalLSN < e.canonicalLSN) :
+    e ∈ retireSealedEntries f entries := by
+  unfold retireSealedEntries
+  rw [List.mem_filter]
+  refine ⟨hMem, ?_⟩
+  unfold entryRetirable
   rcases hUnsealed with hGtSeq | hGtLSN
-  · exact Nat.not_le.mpr hGtSeq hLeSeq
-  · exact Nat.not_le.mpr hGtLSN hLeLSN
+  · have hF : decide (e.logicalSequence ≤ f.sealed.logicalSequence) = false :=
+      decide_eq_false (Nat.not_le.mpr hGtSeq)
+    simp [hF]
+  · have hF : decide (e.canonicalLSN ≤ f.sealed.canonicalLSN) = false :=
+      decide_eq_false (Nat.not_le.mpr hGtLSN)
+    simp [hF]
 
 /-! ## 4. GF(2) IEEE 802.3 CRC-32 Zero-Gap & Combine Algebra -/
 
@@ -885,13 +922,16 @@ def crc32Update (crc : BitVec 32) (bs : List UInt8) : BitVec 32 :=
 def crc32IEEE (bs : List UInt8) : BitVec 32 :=
   crc32Update 0#32 bs
 
-/-- Algebraic zero-gap advancement (`crc.AppendZeros`), applying IEEE pre/post-XOR! -/
+/-- Model helper for algebraic zero-gap advancement (corresponding to
+    `updateChecksumZeroes` in `engine/page/page.go` and the planned `#119`
+    GF(2) zero-advancement helper), applying IEEE pre/post-XOR. -/
 def crc32AppendZeros (crc : BitVec 32) (n : Nat) : BitVec 32 :=
   (crc32RawShiftZeros (crc ^^^ crcMask) n) ^^^ crcMask
 
-/-- Algebraic CRC combination (`crc.Combine(crc1, crc2, len2)`):
-    shifts `crc1` (with `0` pre/post-XOR because the two `crcMask` shifts cancel!)
-    and XORs with `crc2`. -/
+/-- Model helper for algebraic CRC combination (corresponding to
+    `crc32IEEECombine` in `internal/commitlog/fixed_wal.go:94-104` and the
+    planned `#119` shared helper): shifts `crc1` (with `0` pre/post-XOR because
+    the two `crcMask` shifts cancel) and XORs with `crc2`. -/
 def crc32Combine (crc1 crc2 : BitVec 32) (len2 : Nat) : BitVec 32 :=
   (crc32RawShiftZeros crc1 len2) ^^^ crc2
 
@@ -960,26 +1000,60 @@ private theorem crc32RawFold_xor_shift (x y : BitVec 32) (bs : List UInt8) :
 private theorem xor_mask_cancel (x : BitVec 32) : (x ^^^ crcMask) ^^^ crcMask = x := by
   apply BitVec.eq_of_getLsbD_eq; intro i; simp
 
-/-- `crc.AppendZeros` is additive: advancing by `m` then `n` equals advancing by `m + n`. -/
+/-- `crc32AppendZeros` is additive: advancing by `m` then `n` equals advancing by `m + n`. -/
 theorem crc_append_zeros_additive (c : BitVec 32) (m n : Nat) :
     crc32AppendZeros (crc32AppendZeros c m) n = crc32AppendZeros c (m + n) := by
   simp only [crc32AppendZeros, xor_mask_cancel, crc32RawShiftZeros_add]
 
-/-- `crc.AppendZeros` is bit-exact with `crc32Update c (List.replicate n 0)`. -/
+/-- `crc32AppendZeros` is bit-exact with `crc32Update c (List.replicate n 0)`. -/
 theorem crc_append_zeros_exact (c : BitVec 32) (n : Nat) :
     crc32AppendZeros c n = crc32Update c (List.replicate n 0) := by
   simp only [crc32AppendZeros, crc32Update, crc32RawFold_replicate_zero]
 
-/-- Zero-gap page checksum splitting (`page.CalculateChecksumWithZeroGap`):
-    folding `prefix`, algebraically advancing `gap` zero bytes, and folding
-    `suffix` is bit-exact with hashing `prefix ++ 0^gap ++ suffix`. -/
+/-- Generic zero-gap byte-stream splitting: folding `pfx`, algebraically
+    advancing `gap` zero bytes via `crc32AppendZeros`, and folding `sfx` is
+    bit-exact with hashing `pfx ++ 0^gap ++ sfx`. -/
 theorem crc_zero_gap_split_exact (pfx sfx : List UInt8) (gap : Nat) :
     crc32IEEE (pfx ++ List.replicate gap 0 ++ sfx) =
     crc32Update (crc32AppendZeros (crc32IEEE pfx) gap) sfx := by
   simp only [crc32IEEE, crc32Update, crc32AppendZeros, xor_mask_cancel,
              crc32RawFold_append, crc32RawFold_replicate_zero]
 
-/-- Algebraic `crc.Combine(CRC(a), CRC(b), len(b))` is bit-exact with `CRC(a ++ b)`. -/
+/-- Zero the 4-byte page checksum header field at byte offsets `[8, 12)`
+    (matching `engine/page/page.go:129-147` `CalculateChecksumWithZeroGap`). -/
+def zeroPageChecksumField (bs : List UInt8) : List UInt8 :=
+  (bs.take 8) ++ List.replicate (min 4 (bs.length - 8)) 0 ++ bs.drop 12
+
+/-- Page-specific zero-gap checksum theorem matching
+    `page.CalculateChecksumWithZeroGap` (`engine/page/page.go:118-159`): for
+    any page prefix `pfx` (even with a non-zero checksum field at bytes 8..11),
+    zeroing header bytes `[8, 12)` then folding `pfx`, advancing `gap` zero
+    bytes, and folding `sfx` is bit-exact with hashing the reconstructed page
+    with header bytes `[8, 12)` zeroed. -/
+theorem crc_page_zero_gap_checksum_exact (pfx sfx : List UInt8) (gap : Nat)
+    (hHdr : 12 ≤ pfx.length) :
+    crc32IEEE (zeroPageChecksumField (pfx ++ List.replicate gap 0 ++ sfx)) =
+    crc32Update (crc32AppendZeros (crc32IEEE (zeroPageChecksumField pfx)) gap) sfx := by
+  have hTake8 : (pfx ++ List.replicate gap 0 ++ sfx).take 8 = pfx.take 8 := by
+    rw [List.append_assoc, List.take_append_of_le_length (by omega)]
+  have hDrop12 : (pfx ++ List.replicate gap 0 ++ sfx).drop 12 =
+      pfx.drop 12 ++ List.replicate gap 0 ++ sfx := by
+    rw [List.append_assoc, List.drop_append_of_le_length hHdr, List.append_assoc]
+  have hMin1 : min 4 ((pfx ++ List.replicate gap 0 ++ sfx).length - 8) = 4 := by
+    simp only [List.length_append, List.length_replicate]
+    omega
+  have hMin2 : min 4 (pfx.length - 8) = 4 := by omega
+  unfold zeroPageChecksumField
+  rw [hTake8, hDrop12, hMin1, hMin2]
+  have hAssoc : pfx.take 8 ++ List.replicate 4 0 ++ (pfx.drop 12 ++ List.replicate gap 0 ++ sfx) =
+      (pfx.take 8 ++ List.replicate 4 0 ++ pfx.drop 12) ++ List.replicate gap 0 ++ sfx := by
+    simp only [List.append_assoc]
+  rw [hAssoc]
+  exact crc_zero_gap_split_exact (pfx.take 8 ++ List.replicate 4 0 ++ pfx.drop 12) sfx gap
+
+/-- Algebraic `crc32Combine (crc32IEEE a) (crc32IEEE b) b.length` (modeling
+    `crc32IEEECombine` in `internal/commitlog/fixed_wal.go:94-104`) is
+    bit-exact with `crc32IEEE (a ++ b)`. -/
 theorem crc_combine_exact (a b : List UInt8) :
     crc32Combine (crc32IEEE a) (crc32IEEE b) b.length = crc32IEEE (a ++ b) := by
   simp only [crc32Combine, crc32IEEE, crc32Update, crc32RawFold_append]
@@ -1161,6 +1235,7 @@ end TreeDBProofs
 #print axioms TreeDBProofs.crc_append_zeros_additive
 #print axioms TreeDBProofs.crc_append_zeros_exact
 #print axioms TreeDBProofs.crc_zero_gap_split_exact
+#print axioms TreeDBProofs.crc_page_zero_gap_checksum_exact
 #print axioms TreeDBProofs.crc_combine_exact
 #print axioms TreeDBProofs.foreign_store_id_never_replayed
 #print axioms TreeDBProofs.acknowledged_durability_covers_dependencies

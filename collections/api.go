@@ -31180,6 +31180,28 @@ func collectionGetAppendAtCatalogRoot(snap *backenddb.Snapshot, catalog *collect
 	return out, true, nil
 }
 
+type collectionGetManyRootGuard struct {
+	fn    backenddb.GetManyViewFunc
+	cbErr error
+	visit backenddb.GetManyViewFunc
+}
+
+var collectionGetManyRootGuardPool = sync.Pool{
+	New: func() any {
+		g := &collectionGetManyRootGuard{}
+		g.visit = g.call
+		return g
+	},
+}
+
+func (g *collectionGetManyRootGuard) call(index int, key, value []byte, found bool) error {
+	if err := g.fn(index, key, value, found); err != nil {
+		g.cbErr = err
+		return err
+	}
+	return nil
+}
+
 func collectionGetManyViewAtCatalogRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, keys [][]byte, fn backenddb.GetManyViewFunc) error {
 	if fn == nil {
 		return errors.New("collections: GetManyView nil callback")
@@ -31224,7 +31246,17 @@ func collectionGetManyViewAtCatalogRoot(snap *backenddb.Snapshot, catalog *colle
 			}
 			return nil
 		}
-		err := snap.GetManyViewAtRoot(rootID, keys, fn)
+		guard := collectionGetManyRootGuardPool.Get().(*collectionGetManyRootGuard)
+		guard.fn = fn
+		guard.cbErr = nil
+		err := snap.GetManyViewAtRoot(rootID, keys, guard.visit)
+		cbErr := guard.cbErr
+		guard.fn = nil
+		guard.cbErr = nil
+		collectionGetManyRootGuardPool.Put(guard)
+		if cbErr != nil {
+			return cbErr
+		}
 		if errors.Is(err, tree.ErrKeyNotFound) {
 			for i, key := range keys {
 				if err := fn(i, key, nil, false); err != nil {

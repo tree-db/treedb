@@ -377,6 +377,30 @@ func TestCollectionGetManyViewParity(t *testing.T) {
 				}
 				// Subsequent call still succeeds after early abort.
 				cbGetManyAssertParity(t, ctx, col, queryIDs[:4], false)
+
+				// Callback returning tree/treedb.ErrKeyNotFound (direct or wrapped) must abort
+				// immediately on item 1 without replaying missing callbacks.
+				for _, cbErr := range []error{
+					treedb.ErrKeyNotFound,
+					fmt.Errorf("wrap: %w", treedb.ErrKeyNotFound),
+				} {
+					cbCalls := 0
+					gotErr := col.GetManyView(ctx, queryIDs[:4], func(int, []byte, []byte, bool) error {
+						cbCalls++
+						return cbErr
+					})
+					if !errors.Is(gotErr, cbErr) || cbCalls != 1 {
+						t.Fatalf("GetManyView callback ErrKeyNotFound: err=%v calls=%d, want %v/1", gotErr, cbCalls, cbErr)
+					}
+					cbCalls = 0
+					_, gotErr = col.GetManyViewWithFormat(ctx, queryIDs[:4], func(int, []byte, []byte, DocumentFormat, bool) error {
+						cbCalls++
+						return cbErr
+					})
+					if !errors.Is(gotErr, cbErr) || cbCalls != 1 {
+						t.Fatalf("GetManyViewWithFormat callback ErrKeyNotFound: err=%v calls=%d, want %v/1", gotErr, cbCalls, cbErr)
+					}
+				}
 			})
 		}
 	})

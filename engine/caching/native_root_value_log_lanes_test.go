@@ -16,6 +16,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/valuelog"
 )
@@ -385,29 +386,46 @@ func TestNativeRootValueLogAppendLanesOffLockBlockPrepAndWorkerPropagation(t *te
 		incompBytes += len(v)
 	}
 	for _, l := range lanes {
-		incompPrepared, _, err := db.prepareAppendFrames(
-			l, 0, nil, incompressible, 8, 0, incompBytes,
+		// Default caller path (allowOffLockBlockPrep == false) must stay on the
+		// direct writer even for lanes belonging to nativeRootValueLogAppendLanes.
+		foregroundPrepared, _, err := db.prepareAppendFrames(
+			l, 0, nil, compressible, 8, 0, rawBytes,
 			vlogWriteBlock, false, valuelog.BlockCodecSnappy, 0, 0, 0, time.Time{},
 		)
 		if err != nil {
-			t.Fatalf("prepareAppendFrames(incompressible): %v", err)
+			t.Fatalf("prepareAppendFrames(default foreground): %v", err)
+		}
+		if len(foregroundPrepared) != 0 {
+			releasePreparedDictFrames(foregroundPrepared)
+			putVlogPreparedFrames(foregroundPrepared)
+			t.Fatalf("expected default foreground <128 KiB block batch to stay direct, got %d prepared frames", len(foregroundPrepared))
+		}
+
+		// Native-root appender caller path (allowOffLockBlockPrep == true) prepares
+		// off-lock inline even below the 128 KiB worker threshold.
+		incompPrepared, _, err := db.prepareAppendFramesWithOffLockBlockPrep(
+			l, 0, nil, incompressible, 8, 0, incompBytes,
+			vlogWriteBlock, false, valuelog.BlockCodecSnappy, 0, 0, 0, time.Time{}, true,
+		)
+		if err != nil {
+			t.Fatalf("prepareAppendFramesWithOffLockBlockPrep(incompressible): %v", err)
 		}
 		if len(incompPrepared) == 0 {
-			t.Fatalf("expected off-lock prepared frames on native-root lane for incompressible <128 KiB batch")
+			t.Fatalf("expected off-lock prepared frames on native-root caller path for incompressible <128 KiB batch")
 		}
 		releasePreparedDictFrames(incompPrepared)
 		putVlogPreparedFrames(incompPrepared)
 
 		for _, codec := range []valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecZSTD} {
-			prepared, _, err := db.prepareAppendFrames(
+			prepared, _, err := db.prepareAppendFramesWithOffLockBlockPrep(
 				l, 0, nil, compressible, 8, 0, rawBytes,
-				vlogWriteBlock, false, codec, 0, 0, 0, time.Time{},
+				vlogWriteBlock, false, codec, 0, 0, 0, time.Time{}, true,
 			)
 			if err != nil {
-				t.Fatalf("prepareAppendFrames(codec=%v): %v", codec, err)
+				t.Fatalf("prepareAppendFramesWithOffLockBlockPrep(codec=%v): %v", codec, err)
 			}
 			if len(prepared) == 0 {
-				t.Fatalf("expected off-lock prepared frames on native-root lane (codec=%v), got 0", codec)
+				t.Fatalf("expected off-lock prepared frames on native-root caller path (codec=%v), got 0", codec)
 			}
 			keptAny := false
 			for _, f := range prepared {
@@ -419,12 +437,12 @@ func TestNativeRootValueLogAppendLanesOffLockBlockPrepAndWorkerPropagation(t *te
 			releasePreparedDictFrames(prepared)
 			putVlogPreparedFrames(prepared)
 			if !keptAny {
-				t.Fatalf("expected compressed prepared frames on native-root lane (codec=%v)", codec)
+				t.Fatalf("expected compressed prepared frames on native-root caller path (codec=%v)", codec)
 			}
 		}
 	}
 
-	// Non-native-root lanes still leave <128 KiB block batches on the direct writer.
+	// Non-native-root lanes with default caller path leave <128 KiB block batches on the direct writer.
 	nonNativePrepared, _, err := db.prepareAppendFrames(
 		&db.lanes[1], 0, nil, compressible, 8, 0, rawBytes,
 		vlogWriteBlock, false, valuelog.BlockCodecSnappy, 0, 0, 0, time.Time{},
@@ -436,6 +454,162 @@ func TestNativeRootValueLogAppendLanesOffLockBlockPrepAndWorkerPropagation(t *te
 		releasePreparedDictFrames(nonNativePrepared)
 		putVlogPreparedFrames(nonNativePrepared)
 		t.Fatalf("expected non-native-root lane <128 KiB block batch to stay direct, got %d prepared frames", len(nonNativePrepared))
+	}
+}
+
+type blockPrepPathSpyWriter struct {
+	*valuelog.Writer
+	encodedCalls atomic.Int64
+	directCalls  atomic.Int64
+}
+
+func (w *blockPrepPathSpyWriter) AppendEncodedFrameInto(body []byte, k int, dst []page.ValuePtr) ([]page.ValuePtr, error) {
+	w.encodedCalls.Add(1)
+	return w.Writer.AppendEncodedFrameInto(body, k, dst)
+}
+
+func (w *blockPrepPathSpyWriter) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []valuelog.Record, dst []page.ValuePtr) ([]page.ValuePtr, valuelog.FrameStats, error) {
+	w.directCalls.Add(1)
+	return w.Writer.AppendFrameWithStatsInto(dictID, dict, records, dst)
+}
+
+func TestOffLockBlockPrepScopedToNativeRootAppenderPreservesForegroundBackoff(t *testing.T) {
+	makeIncompressible := func(startRID uint64, count int) []valuelog.Record {
+		recs := make([]valuelog.Record, count)
+		for i := range recs {
+			v := make([]byte, 2048)
+			state := uint32(i + 29)
+			for j := range v {
+				state ^= state << 13
+				state ^= state >> 17
+				state ^= state << 5
+				v[j] = byte(state)
+			}
+			recs[i] = valuelog.Record{RID: startRID + uint64(i), Value: v}
+		}
+		return recs
+	}
+	makeCompressible := func(startRID uint64, count int) []valuelog.Record {
+		recs := make([]valuelog.Record, count)
+		for i := range recs {
+			recs[i] = valuelog.Record{
+				RID:   startRID + uint64(i),
+				Value: bytes.Repeat([]byte("compressible-payload-block-"), 64),
+			}
+		}
+		return recs
+	}
+
+	for _, tc := range []struct {
+		name      string
+		policy    uint8
+		laneCount int
+		hotLanes  []int
+		width     int
+	}{
+		{
+			name:      "HotWarmCold",
+			policy:    uint8(backenddb.ValueLogGenerationHotWarmCold),
+			laneCount: 3,
+			hotLanes:  []int{0},
+			width:     4,
+		},
+		{
+			name:      "ValueLogGenerationOff",
+			policy:    uint8(backenddb.ValueLogGenerationOff),
+			laneCount: 2,
+			hotLanes:  nil,
+			width:     1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "value-l0-000001.log")
+			rawWriter, err := valuelog.NewWriter(path, page.ValueLogFileID(1))
+			if err != nil {
+				t.Fatalf("NewWriter: %v", err)
+			}
+			spy := &blockPrepPathSpyWriter{Writer: rawWriter}
+			t.Cleanup(func() {
+				if spy != nil {
+					_ = spy.Close()
+				}
+			})
+
+			db := &DB{
+				closeCh:                  make(chan struct{}),
+				valueLogGenerationPolicy: tc.policy,
+				valueLogCompressionMode:  uint8(vlogCompressionBlock),
+				valueLogBlockCodec:       valuelog.BlockCodecSnappy,
+				valueLogBlockTargetBytes: 16 << 10,
+				forceValueLogPointers:    true,
+				lanes:                    make([]lane, tc.laneCount),
+				valueLogHotLanes:         tc.hotLanes,
+			}
+			for i := range db.lanes {
+				db.lanes[i].id = i
+			}
+			db.lanes[0].vlog = spy
+			db.lanes[0].vlogPath = path
+			db.initNativeRootValueLogAppendLanesWithWidth(tc.width)
+			if !db.isNativeRootValueLogAppendLane(&db.lanes[0]) {
+				t.Fatalf("test setup expected &db.lanes[0] in nativeRootValueLogAppendLanes")
+			}
+
+			// 1. Foreground <128 KiB incompressible batch on &db.lanes[0] must stay
+			// on the direct writer and establish persistent writer backoff.
+			if _, err := db.appendValueLog(&db.lanes[0], 0, nil, makeIncompressible(1, 8), journalDurabilityFlush); err != nil {
+				t.Fatalf("foreground incompressible append: %v", err)
+			}
+			if got := spy.encodedCalls.Load(); got != 0 {
+				t.Fatalf("foreground incompressible append used off-lock prepared path (%d calls), want 0", got)
+			}
+			directAfterIncomp := spy.directCalls.Load()
+			if directAfterIncomp == 0 {
+				t.Fatalf("foreground incompressible append did not hit direct writer")
+			}
+
+			// 2. Follow-up foreground <128 KiB compressible batch must ALSO stay on
+			// the direct writer and skip compression because writer backoff persisted.
+			if _, err := db.appendValueLog(&db.lanes[0], 0, nil, makeCompressible(100, 8), journalDurabilityFlush); err != nil {
+				t.Fatalf("foreground backoff-skipped append: %v", err)
+			}
+			if got := spy.encodedCalls.Load(); got != 0 {
+				t.Fatalf("foreground compressible append used off-lock prepared path (%d calls), want 0", got)
+			}
+			if got := spy.directCalls.Load(); got <= directAfterIncomp {
+				t.Fatalf("foreground compressible append did not hit direct writer: before=%d after=%d", directAfterIncomp, got)
+			}
+
+			// 3. Native-root appender caller path on the same lane must prepare
+			// off-lock and emit a compressed frame via AppendEncodedFrameInto.
+			appender := &cachingValueLogAppender{db: db, lane: &db.lanes[0]}
+			if _, err := appender.appendRecordsToLane(&db.lanes[0], makeCompressible(200, 8)); err != nil {
+				t.Fatalf("cachingValueLogAppender.appendRecordsToLane: %v", err)
+			}
+			if got := spy.encodedCalls.Load(); got == 0 {
+				t.Fatalf("cachingValueLogAppender.appendRecordsToLane did not prepare off-lock (encodedCalls=0)")
+			}
+
+			if err := spy.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			spy = nil
+
+			headers := readValueLogFrameHeaders(t, path)
+			if len(headers) < 3 {
+				t.Fatalf("expected at least 3 frames, got %d", len(headers))
+			}
+			if headers[0].Flags&valuelog.FrameFlagCompressed != 0 {
+				t.Fatalf("frame 0 (incompressible) unexpectedly compressed")
+			}
+			if headers[1].Flags&valuelog.FrameFlagCompressed != 0 {
+				t.Fatalf("frame 1 (foreground follow-up) compressed despite persistent writer backoff")
+			}
+			if headers[len(headers)-1].Flags&valuelog.FrameFlagCompressed == 0 {
+				t.Fatalf("last frame (native-root appender off-lock prep) was not compressed")
+			}
+		})
 	}
 }
 

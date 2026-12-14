@@ -804,6 +804,67 @@ func TestW8B_GroupTablePoolingAndBudgetSafety(t *testing.T) {
 		tightTbl.releaseMemory()
 	})
 
+	t.Run("arenaGroupTable_many_aggs_bounded_prealloc_and_accounting", func(t *testing.T) {
+		const budget = int64(256 << 10)
+		manySpecs := make([]compiledAggSpec, 1000)
+		for i := range manySpecs {
+			if i%2 == 0 {
+				manySpecs[i] = compiledAggSpec{op: AggSum}
+			} else {
+				manySpecs[i] = compiledAggSpec{op: AggMin}
+			}
+		}
+		var shared atomic.Int64
+		ba := NewByteArena(budget)
+		va := NewValueArena(budget)
+		tbl, err := newArenaGroupTable(1, manySpecs, NullSemanticsSQL, ba, va, budget, &shared)
+		if err != nil {
+			t.Fatalf("newArenaGroupTable(1000 aggs, 256KiB): %v", err)
+		}
+		defer tbl.releaseMemory()
+		backingBytes := int64(len(tbl.buckets))*groupBucketSize +
+			int64(cap(tbl.entries))*groupEntrySize +
+			int64(cap(tbl.aggs))*aggStateSize +
+			int64(cap(tbl.aggExtras))*aggExtraSize
+		if backingBytes > budget {
+			t.Fatalf("eager preallocation exceeded budget: backingBytes=%d > budget=%d", backingBytes, budget)
+		}
+		if tbl.memoryUsed() < backingBytes {
+			t.Fatalf("reserved capacity not accounted: memoryUsed=%d < backingBytes=%d", tbl.memoryUsed(), backingBytes)
+		}
+		if shared.Load() < backingBytes {
+			t.Fatalf("sharedMem did not account for reserved capacity: shared=%d < backingBytes=%d", shared.Load(), backingBytes)
+		}
+		hitLimit := false
+		for i := 0; i < 64; i++ {
+			idx, err := tbl.findOrCreateGroup([]Value{Int64Value(int64(i))})
+			if err != nil {
+				if errors.Is(err, ErrMemoryLimitExceeded) {
+					hitLimit = true
+					break
+				}
+				t.Fatalf("unexpected findOrCreateGroup error: %v", err)
+			}
+			for ai := range manySpecs {
+				if manySpecs[ai].op == AggMin {
+					if err := tbl.updateAggState(&tbl.aggs[idx*len(manySpecs)+ai], Int64Value(int64(i))); err != nil {
+						if errors.Is(err, ErrMemoryLimitExceeded) {
+							hitLimit = true
+							break
+						}
+						t.Fatalf("unexpected updateAggState error: %v", err)
+					}
+				}
+			}
+			if hitLimit {
+				break
+			}
+		}
+		if !hitLimit {
+			t.Fatalf("expected ErrMemoryLimitExceeded with 1000 aggs under 256KiB budget")
+		}
+	})
+
 	t.Run("sameDictLocalGroupTable_bounded_acquire_and_presize", func(t *testing.T) {
 		big := acquireSameDictLocalGroupTableBounded(4096, 3, true, 0)
 		if cap(big.keyHashes) == 0 || cap(big.aggs) == 0 || cap(big.minMaxCodes) == 0 || cap(big.minMaxPrefix) == 0 {

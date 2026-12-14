@@ -579,3 +579,98 @@ func TestColumnBlockCache_W12_EvictBytesSkipDictFallback4Shards(t *testing.T) {
 		t.Fatalf("budget violated: stats=%+v", st)
 	}
 }
+
+func TestColumnBlockCache_W12_ZeroCopyScanChecksMemoryPressure(t *testing.T) {
+	// Regression test: warm numeric-only ZeroCopyGranules scans (no dict
+	// lookups and no cache puts) must still invoke maybeTrimForMemoryLimit
+	// and shed cold entries when GOMEMLIMIT pressure rises.
+	fields := []TypedStorageField{
+		{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:         fields,
+		SchemaVersion:  1,
+		RowsPerGranule: 512,
+	}
+	rows := make([]typedColumnAdapterRow, 2048) // 4 granules
+	for i := range rows {
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values: map[string]columnDeclaredValue{
+				"id": {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i)},
+			},
+		}
+	}
+	builtPart, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	img, err := typedcolumn.BuildColumnPartImage(builtPart.Part, builtPart.imageOptions())
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	parsed, err := typedColumnAdapterParseProjectedPartMetadata(adapterOpts, img.Bytes, false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	const maxBytes int64 = 16 << 20
+	cache := newColumnBlockCache(maxBytes)
+	defer cache.Close()
+
+	var (
+		simLimit   atomic.Int64
+		simUsed    atomic.Int64
+		simGCCycle atomic.Uint64
+	)
+	simLimit.Store(math.MaxInt64)
+	cache.memLimitFn = func() int64 { return simLimit.Load() }
+	cache.memUsageFn = func() (int64, uint64, bool) {
+		return simUsed.Load(), simGCCycle.Load(), true
+	}
+
+	// Populate ~8 MiB of cold entries first.
+	for i := 0; i < 64; i++ {
+		cpk := i5BlockCachePartKey("/tmp/w12_zc_mem", "ns", uint32(100+i), 0)
+		vals := make([]int64, 16384) // 128 KiB
+		vals[0] = int64(i)
+		if !cache.putGranule(cpk, "cold_num", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("put cold granule %d failed", i)
+		}
+	}
+
+	// Warm the numeric part via ZeroCopyGranules (no pressure yet).
+	hotPK := i5BlockCachePartKey("/tmp/w12_zc_mem", "ns", 1, 0)
+	var scratch typedColumnProjectedBatchScratch
+	var zcBatch ProjectedColumnBatch
+	names := []string{"id"}
+	res, err := typedColumnAdapterScanZeroCopyGranulesWithCache(
+		parsed.part, names, fields, nil, nil, nil, nil, parsed.rowCount, nil,
+		ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount},
+		&zcBatch, cache, hotPK, true, &scratch, nil, 0,
+		func(_ int, _ *ProjectedColumnBatch) error { return nil },
+	)
+	if err != nil || !res.used {
+		t.Fatalf("warm ZeroCopyGranules failed: err=%v used=%v", err, res.used)
+	}
+	beforeUsed := cache.Stats().UsedBytes
+
+	// Now raise simulated memory pressure above 78% of GOMEMLIMIT and run a
+	// warm numeric-only ZeroCopyGranules scan (100% cache hits, 0 puts).
+	simLimit.Store(20 << 20)
+	simUsed.Store(18 << 20)
+	simGCCycle.Store(5)
+	res, err = typedColumnAdapterScanZeroCopyGranulesWithCache(
+		parsed.part, names, fields, nil, nil, nil, nil, parsed.rowCount, nil,
+		ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount},
+		&zcBatch, cache, hotPK, true, &scratch, nil, 0,
+		func(_ int, _ *ProjectedColumnBatch) error { return nil },
+	)
+	if err != nil || !res.used {
+		t.Fatalf("hot ZeroCopyGranules failed: err=%v used=%v", err, res.used)
+	}
+	afterUsed := cache.Stats().UsedBytes
+	if afterUsed >= beforeUsed-(3<<20) {
+		t.Fatalf("expected warm ZeroCopyGranules scan to shed cold entries under GOMEMLIMIT pressure: before=%d after=%d", beforeUsed, afterUsed)
+	}
+}

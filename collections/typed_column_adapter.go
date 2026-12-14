@@ -13613,6 +13613,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 	}()
 	compactPart := cache.internPartKey(partKey)
 	partHash := hashColumnBlockPartPrefix(compactPart)
+	cache.maybeTrimForMemoryLimit()
 
 	// Attach part-level immutable dictionaries once across all granules.
 	for i, name := range names {
@@ -14169,6 +14170,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 
 	compactPart := cache.internPartKey(partKey)
 	partHash := hashColumnBlockPartPrefix(compactPart)
+	cache.maybeTrimForMemoryLimit()
 
 	for i, name := range preNames {
 		if len(skipPre) > i && skipPre[i] {
@@ -14565,6 +14567,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 	}()
 	compactPart := cache.internPartKey(partKey)
 	partHash := hashColumnBlockPartPrefix(compactPart)
+	cache.maybeTrimForMemoryLimit()
 	rowCount := batch.Rows
 	prunedUsed, keptRows, keptBlocks, decodedGranules := typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(part, names, fields, skipCols, keepBlock, true, false)
 	if prunedUsed {

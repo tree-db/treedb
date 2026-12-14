@@ -78,6 +78,7 @@ type Options struct {
 	// from its actual descriptor; it is not a public format option.
 	productionMediumPolicy bool
 	preferExt4Stream       bool
+	allowFixedOnAPFS       bool
 	fixedCapacity          int64
 
 	// MaxSegmentSize bounds the total commitlog segment payload size (bytes).

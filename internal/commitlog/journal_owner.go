@@ -272,6 +272,13 @@ type CommandJournalOptions struct {
 	// PreferExt4Stream selects a stream for fresh segments on Linux ext4.
 	// The existing container always controls how occupied segments are opened.
 	PreferExt4Stream bool
+	// AllowFixedOnAPFS permits preallocated fixed-WAL containers (with writable
+	// MAP_SHARED direct-mmap and TDBWAL4 recycling) on Darwin APFS instead of
+	// forcing apfs_stream. Default false retains apfs_stream for durable APFS
+	// callers; relaxed-durability profiles enable this so point writes avoid
+	// per-op write(2) syscalls while bulk bursts still switch to
+	// bulk_pressure_stream.
+	AllowFixedOnAPFS bool
 	// BufferSize controls this command journal's buffered writer size. Zero
 	// uses the commitlog default.
 	BufferSize int
@@ -492,6 +499,7 @@ func openCommandJournalWithOwner(
 		fixedCapacity:                   initialCapacity,
 		productionMediumPolicy:          productionMediumPolicy,
 		preferExt4Stream:                opts.PreferExt4Stream,
+		allowFixedOnAPFS:                opts.AllowFixedOnAPFS,
 		MaxSegmentSize:                  opts.MaxSegmentSize,
 		BufferSize:                      opts.BufferSize,
 		DeferredCommandBufferSize:       opts.DeferredCommandBufferSize,

@@ -454,7 +454,7 @@ func (t *Tree) descendCachedInternalRoutes(pageID uint64, key []byte, depth int,
 				route = child
 				continue
 			}
-			route.ChildRoutes[idx].CompareAndSwap(child, nil)
+			route.ClearSwizzledChild(idx, child)
 		}
 
 		nextRoute, nextOwner := t.pager.GetInternalRouteWithOwner(childMappingID)
@@ -463,8 +463,8 @@ func (t *Tree) descendCachedInternalRoutes(pageID uint64, key []byte, depth int,
 		}
 		if nextOwner == owner && idx < len(route.ChildRoutes) {
 			expectedLocalID, sameOwner := t.pager.ResolveLocalRouteID(childMappingID, owner)
-			if sameOwner && !nextRoute.IsInvalidated() && nextRoute.Epoch == owner.RouteEpoch() && nextRoute.PageID == expectedLocalID {
-				route.ChildRoutes[idx].Store(nextRoute)
+			if sameOwner && nextRoute.PageID == expectedLocalID {
+				route.SwizzleChild(idx, nextRoute, owner.RouteEpoch())
 			}
 		}
 		route = nextRoute

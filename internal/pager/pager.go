@@ -61,8 +61,80 @@ type InternalRouteEntry struct {
 	FenceLow       []byte
 	FenceHigh      []byte
 	HasFenceBounds bool
+	parentLinks    [2]atomic.Pointer[atomic.Pointer[InternalRouteEntry]]
 	invalidated    atomic.Bool
 	published      atomic.Bool
+}
+
+// SwizzledChild loads the swizzled child route at idx, returning nil if unset.
+func (e *InternalRouteEntry) SwizzledChild(idx int) *InternalRouteEntry {
+	if e == nil || idx < 0 || idx >= len(e.ChildRoutes) {
+		return nil
+	}
+	return e.ChildRoutes[idx].Load()
+}
+
+// SwizzleChild installs a bounded, eviction-unlinked swizzled pointer from
+// e.ChildRoutes[idx] to child. Returns true if installed.
+//
+// Ordering guarantees zero heap retention on eviction even under concurrent
+// Invalidate():
+//  1. Register &e.ChildRoutes[idx] in child.parentLinks.
+//  2. CAS e.ChildRoutes[idx] from nil to child.
+//  3. Re-check invalidated/epoch on both parent and child; unlink if stale.
+func (e *InternalRouteEntry) SwizzleChild(idx int, child *InternalRouteEntry, curEpoch uint64) bool {
+	if e == nil || child == nil || idx < 0 || idx >= len(e.ChildRoutes) {
+		return false
+	}
+	if e.invalidated.Load() || child.invalidated.Load() || child.Epoch != curEpoch {
+		return false
+	}
+	slot := &e.ChildRoutes[idx]
+	registered := false
+	for i := range child.parentLinks {
+		cur := child.parentLinks[i].Load()
+		if cur == slot {
+			registered = true
+			break
+		}
+		if cur == nil && child.parentLinks[i].CompareAndSwap(nil, slot) {
+			registered = true
+			break
+		}
+	}
+	if !registered {
+		return false
+	}
+	if !slot.CompareAndSwap(nil, child) {
+		if slot.Load() != child {
+			child.unlinkParentSlot(slot)
+		}
+		return false
+	}
+	if e.invalidated.Load() || child.invalidated.Load() || child.Epoch != curEpoch {
+		slot.CompareAndSwap(child, nil)
+		child.unlinkParentSlot(slot)
+		return false
+	}
+	return true
+}
+
+// ClearSwizzledChild detaches a stale swizzled child link at idx and removes
+// its corresponding parent back-link from child.
+func (e *InternalRouteEntry) ClearSwizzledChild(idx int, child *InternalRouteEntry) {
+	if e == nil || child == nil || idx < 0 || idx >= len(e.ChildRoutes) {
+		return
+	}
+	slot := &e.ChildRoutes[idx]
+	if slot.CompareAndSwap(child, nil) {
+		child.unlinkParentSlot(slot)
+	}
+}
+
+func (e *InternalRouteEntry) unlinkParentSlot(slot *atomic.Pointer[InternalRouteEntry]) {
+	for i := range e.parentLinks {
+		e.parentLinks[i].CompareAndSwap(slot, nil)
+	}
 }
 
 // IsInvalidated reports whether this cached route entry has been invalidated
@@ -71,10 +143,21 @@ func (e *InternalRouteEntry) IsInvalidated() bool {
 	return e.invalidated.Load()
 }
 
-// Invalidate marks this cached route entry invalid so swizzled child pointers
-// immediately stop following it.
+// Invalidate marks this cached route entry invalid and symmetrically unlinks
+// both incoming parent swizzle slots and outgoing child links so neither
+// evicted children nor evicted parents are retained on the heap.
 func (e *InternalRouteEntry) Invalidate() {
 	e.invalidated.Store(true)
+	for i := range e.parentLinks {
+		if slot := e.parentLinks[i].Swap(nil); slot != nil {
+			slot.CompareAndSwap(e, nil)
+		}
+	}
+	for i := range e.ChildRoutes {
+		if child := e.ChildRoutes[i].Swap(nil); child != nil {
+			child.unlinkParentSlot(&e.ChildRoutes[i])
+		}
+	}
 }
 
 func cloneInternalRouteEntry(entry *InternalRouteEntry, pageID uint64) *InternalRouteEntry {
@@ -1973,8 +2056,8 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 	}
 	// Each published InternalRouteEntry has an immutable Epoch stamped before
 	// release-store; if a caller reuses an already-published pointer, clone it
-	// field-by-field so prior invalidated/swizzled entries are never mutated or
-	// resurrected.
+	// field-by-field so prior invalidated or swizzled entries are never mutated
+	// or resurrected.
 	if entry.published.Swap(true) {
 		entry = cloneInternalRouteEntry(entry, pageID)
 		entry.published.Store(true)
@@ -1990,7 +2073,7 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 		} else {
 			c = p.internalRoutes.Load()
 			if c == nil {
-				entry.invalidated.Store(true)
+				entry.Invalidate()
 				return
 			}
 		}
@@ -1998,69 +2081,67 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 	set := &c[internalRouteSlot(pageID)]
 	wantTag := pageID + 1
 
-	e0 := set.ways[0].Load()
-	if e0 != nil && e0.PageID == pageID {
-		if prev := set.ways[0].Swap(entry); prev != nil && prev != entry {
-			prev.invalidated.Store(true)
+	// Always call Invalidate() on the replaced/evicted entry strictly BEFORE
+	// removing it from set.ways[w] via CompareAndSwap so a concurrent Write
+	// calling invalidateInternalRouteLocal can never observe the entry already
+	// gone from the table while a swizzled reader still sees !IsInvalidated().
+	for {
+		e0 := set.ways[0].Load()
+		if e0 != nil && e0.PageID == pageID {
+			if e0 == entry {
+				break
+			}
+			e0.Invalidate()
+			if set.ways[0].CompareAndSwap(e0, entry) {
+				break
+			}
+			continue
 		}
-		if p.routeEpoch.Load() != epoch {
-			entry.invalidated.Store(true)
+		e1 := set.ways[1].Load()
+		if e1 != nil && e1.PageID == pageID {
+			if e1 == entry {
+				break
+			}
+			e1.Invalidate()
+			if set.ways[1].CompareAndSwap(e1, entry) {
+				break
+			}
+			continue
 		}
-		return
-	}
-	e1 := set.ways[1].Load()
-	if e1 != nil && e1.PageID == pageID {
-		if prev := set.ways[1].Swap(entry); prev != nil && prev != entry {
-			prev.invalidated.Store(true)
+		if e0 == nil {
+			if set.ways[0].CompareAndSwap(nil, entry) {
+				set.ghostTag.CompareAndSwap(wantTag, 0)
+				break
+			}
+			continue
 		}
-		if p.routeEpoch.Load() != epoch {
-			entry.invalidated.Store(true)
+		if e1 == nil {
+			if set.ways[1].CompareAndSwap(nil, entry) {
+				set.ghostTag.CompareAndSwap(wantTag, 0)
+				break
+			}
+			continue
 		}
-		return
-	}
-	if e0 == nil {
-		if set.ways[0].CompareAndSwap(nil, entry) {
+		slot := set.victim.Add(1) & 1
+		victim := set.ways[slot].Load()
+		if victim == nil {
+			if set.ways[slot].CompareAndSwap(nil, entry) {
+				set.ghostTag.CompareAndSwap(wantTag, 0)
+				break
+			}
+			continue
+		}
+		if victim == entry {
+			break
+		}
+		victim.Invalidate()
+		if set.ways[slot].CompareAndSwap(victim, entry) {
 			set.ghostTag.CompareAndSwap(wantTag, 0)
-			if p.routeEpoch.Load() != epoch {
-				entry.invalidated.Store(true)
-			}
-			return
-		}
-		if cur := set.ways[0].Load(); cur != nil && cur.PageID == pageID {
-			if prev := set.ways[0].Swap(entry); prev != nil && prev != entry {
-				prev.invalidated.Store(true)
-			}
-			if p.routeEpoch.Load() != epoch {
-				entry.invalidated.Store(true)
-			}
-			return
+			break
 		}
 	}
-	if e1 == nil {
-		if set.ways[1].CompareAndSwap(nil, entry) {
-			set.ghostTag.CompareAndSwap(wantTag, 0)
-			if p.routeEpoch.Load() != epoch {
-				entry.invalidated.Store(true)
-			}
-			return
-		}
-		if cur := set.ways[1].Load(); cur != nil && cur.PageID == pageID {
-			if prev := set.ways[1].Swap(entry); prev != nil && prev != entry {
-				prev.invalidated.Store(true)
-			}
-			if p.routeEpoch.Load() != epoch {
-				entry.invalidated.Store(true)
-			}
-			return
-		}
-	}
-	slot := set.victim.Add(1) & 1
-	if prev := set.ways[slot].Swap(entry); prev != nil && prev != entry {
-		prev.invalidated.Store(true)
-	}
-	set.ghostTag.CompareAndSwap(wantTag, 0)
 	if p.routeEpoch.Load() != epoch {
-		entry.invalidated.Store(true)
+		entry.Invalidate()
 	}
 }
 
@@ -2096,7 +2177,7 @@ func (p *Pager) invalidateInternalRouteLocal(pageID uint64) {
 			if e == nil || e.PageID != pageID {
 				break
 			}
-			e.invalidated.Store(true)
+			e.Invalidate()
 			if set.ways[w].CompareAndSwap(e, nil) {
 				break
 			}

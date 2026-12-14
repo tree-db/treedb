@@ -5,9 +5,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"weak"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
@@ -1252,9 +1255,9 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 			if midRoute == nil {
 				t.Fatalf("expected mid %d cached", midID)
 			}
-			swizzled := rootRoute.ChildRoutes[i].Load()
+			swizzled := rootRoute.SwizzledChild(i)
 			if swizzled != midRoute {
-				t.Fatalf("rootRoute.ChildRoutes[%d] = %p, want swizzled %p", i, swizzled, midRoute)
+				t.Fatalf("rootRoute.SwizzledChild(%d) = %p, want swizzled %p", i, swizzled, midRoute)
 			}
 		}
 
@@ -1273,7 +1276,7 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 		// CRITICAL: Hash-evict midIDs[0] from pager.internalRoutes while rootRoute.ChildRoutes[0]
 		// still holds the swizzled pointer, then REUSE midIDs[0] on disk with different content!
 		mid0ID := tt.midIDs[0]
-		oldMid0Route := rootRoute.ChildRoutes[0].Load()
+		oldMid0Route := rootRoute.SwizzledChild(0)
 		if oldMid0Route == nil {
 			t.Fatalf("expected swizzled mid0 pointer")
 		}
@@ -1398,8 +1401,8 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 			t.Fatalf("expected overlay root cached")
 		}
 		for i := range ovRootRoute.ChildRoutes {
-			if got := ovRootRoute.ChildRoutes[i].Load(); got != nil {
-				t.Fatalf("overlay root ChildRoutes[%d] = %p, must NOT swizzle across overlay->fallback pagers", i, got)
+			if got := ovRootRoute.SwizzledChild(i); got != nil {
+				t.Fatalf("overlay root SwizzledChild(%d) = %p, must NOT swizzle across overlay->fallback pagers", i, got)
 			}
 		}
 	})
@@ -1445,9 +1448,15 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 			for i := 0; i < 300; i++ {
 				switch i % 4 {
 				case 0:
-					evID := colliding[i%len(colliding)]
-					tt.pager.PutInternalRoute(evID, &pager.InternalRouteEntry{
-						PageID:   evID,
+					evIdx := (i / 4) % len(colliding)
+					evID0 := colliding[evIdx]
+					evID1 := colliding[(evIdx+1)%len(colliding)]
+					tt.pager.PutInternalRoute(evID0, &pager.InternalRouteEntry{
+						PageID:   evID0,
+						Children: []uint64{1},
+					})
+					tt.pager.PutInternalRoute(evID1, &pager.InternalRouteEntry{
+						PageID:   evID1,
 						Children: []uint64{1},
 					})
 				case 1:
@@ -1455,12 +1464,67 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 				case 2:
 					tt.pager.InvalidateInternalRoute(tt.rootID)
 				case 3:
-					if i%20 == 0 {
+					if (i+1)%20 == 0 {
 						tt.pager.ClearInternalRouteCache()
 					}
 				}
 			}
 		}()
 		wg.Wait()
+	})
+
+	t.Run("evicted_swizzled_subtree_reclaimed_by_gc", func(t *testing.T) {
+		tt := buildTestThreeLevelVarlenTree(t, node.BuilderOptions{InternalBaseDelta: true}, false)
+		dst := make([]byte, 0, 64)
+		for pass := 0; pass < 2; pass++ {
+			for i, k := range tt.keys {
+				got, err := tt.tree.GetAppend(k, dst[:0])
+				if err != nil || !bytes.Equal(got, tt.vals[i]) {
+					t.Fatalf("pass=%d GetAppend(%d): %q %v", pass, i, got, err)
+				}
+			}
+		}
+		rootRoute := tt.pager.GetInternalRoute(tt.rootID)
+		if rootRoute == nil {
+			t.Fatalf("expected root route cached")
+		}
+		mid0ID := tt.midIDs[0]
+		var cleaned atomic.Bool
+		var mid0WP weak.Pointer[pager.InternalRouteEntry]
+		func() {
+			mid0 := rootRoute.SwizzledChild(0)
+			if mid0 == nil {
+				t.Fatalf("expected swizzled mid0")
+			}
+			mid0WP = weak.Make(mid0)
+			runtime.AddCleanup(mid0, func(flag *atomic.Bool) { flag.Store(true) }, &cleaned)
+		}()
+
+		// Hash-evict mid0 from pager.internalRoutes while rootRoute remains live and
+		// rootRoute.ChildRoutes[0] is NOT traversed again.
+		for _, evID := range cbSwizzleFindCollidingPageIDs(mid0ID, 30000, 3) {
+			tt.pager.PutInternalRoute(evID, &pager.InternalRouteEntry{
+				PageID:   evID,
+				Children: []uint64{1},
+			})
+		}
+		// Immediately after eviction, rootRoute's swizzled link must already be unlinked.
+		if rootRoute.SwizzledChild(0) != nil {
+			t.Fatalf("expected rootRoute.SwizzledChild(0) == nil immediately upon mid0 eviction")
+		}
+		for i := 0; i < 20; i++ {
+			runtime.GC()
+			runtime.Gosched()
+			if mid0WP.Value() == nil && cleaned.Load() {
+				break
+			}
+		}
+		if mid0WP.Value() != nil || !cleaned.Load() {
+			t.Fatalf("evicted swizzled mid0 was retained by live rootRoute (weak=%v cleaned=%v)", mid0WP.Value() != nil, cleaned.Load())
+		}
+		if rootRoute.SwizzledChild(0) != nil {
+			t.Fatalf("expected rootRoute.SwizzledChild(0) == nil after GC reclamation")
+		}
+		runtime.KeepAlive(rootRoute)
 	})
 }

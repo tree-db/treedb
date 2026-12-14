@@ -2,9 +2,11 @@ package pager
 
 import (
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"weak"
 
 	"treedb.dev/engine/page"
 )
@@ -448,7 +450,6 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 		parentID := uint64(3)
 		childID := uint64(4)
 		colliding := cbSwizzleFindCollidingIDs(childID, 4)
-		allIDs := append([]uint64{childID}, colliding...)
 
 		parent := makeTestRouteEntry(parentID, childID)
 		p.PutInternalRoute(parentID, parent)
@@ -468,12 +469,10 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 					}
 					if c := pr.ChildRoutes[0].Load(); c != nil {
 						if c.IsInvalidated() || c.Epoch != owner.RouteEpoch() || c.PageID != childID {
-							pr.ChildRoutes[0].CompareAndSwap(c, nil)
+							pr.ClearSwizzledChild(0, c)
 						}
 					} else if next, nextOwner := p.GetInternalRouteWithOwner(childID); next != nil && nextOwner == owner {
-						if !next.IsInvalidated() && next.Epoch == owner.RouteEpoch() && next.PageID == childID {
-							pr.ChildRoutes[0].Store(next)
-						}
+						pr.SwizzleChild(0, next, owner.RouteEpoch())
 					}
 				}
 			}(g)
@@ -482,21 +481,94 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 1000; i++ {
-				target := allIDs[i%len(allIDs)]
 				switch i % 5 {
-				case 0, 1:
-					p.PutInternalRoute(target, makeTestRouteEntry(target, uint64(100+i)))
+				case 0:
+					p.PutInternalRoute(childID, makeTestRouteEntry(childID, uint64(50+i)))
+				case 1:
+					// Insert two distinct colliding IDs so the 2-way set overflows and
+					// genuinely exercises hash-collision eviction of childID.
+					c0 := colliding[(i/5)%len(colliding)]
+					c1 := colliding[((i/5)+1)%len(colliding)]
+					p.PutInternalRoute(c0, makeTestRouteEntry(c0, uint64(100+i)))
+					p.PutInternalRoute(c1, makeTestRouteEntry(c1, uint64(200+i)))
 				case 2:
 					p.InvalidateInternalRoute(childID)
 				case 3:
 					_ = p.Write(childID, blank)
 				case 4:
-					if i%25 == 0 {
+					if (i+1)%25 == 0 {
 						p.ClearInternalRouteCache()
 					}
 				}
 			}
 		}()
 		wg.Wait()
+	})
+
+	t.Run("evicted_swizzled_child_reclaimed_by_gc", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := Open(filepath.Join(dir, "gc_swizzle.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		parentID := uint64(3)
+		childID := uint64(4)
+		grandchildID := uint64(5)
+		parent := makeTestRouteEntry(parentID, childID)
+		p.PutInternalRoute(parentID, parent)
+
+		var childCleaned atomic.Bool
+		var grandchildCleaned atomic.Bool
+		var childWP, grandchildWP weak.Pointer[InternalRouteEntry]
+		func() {
+			child := makeTestRouteEntry(childID, grandchildID)
+			grandchild := makeTestRouteEntry(grandchildID, 99)
+			p.PutInternalRoute(childID, child)
+			p.PutInternalRoute(grandchildID, grandchild)
+			runtime.AddCleanup(child, func(flag *atomic.Bool) { flag.Store(true) }, &childCleaned)
+			runtime.AddCleanup(grandchild, func(flag *atomic.Bool) { flag.Store(true) }, &grandchildCleaned)
+			// Swizzle parent -> child -> grandchild via eviction-unlinked SwizzleChild.
+			if !parent.SwizzleChild(0, child, p.RouteEpoch()) {
+				t.Fatalf("expected parent.SwizzleChild(0, child) to succeed")
+			}
+			if !child.SwizzleChild(0, grandchild, p.RouteEpoch()) {
+				t.Fatalf("expected child.SwizzleChild(0, grandchild) to succeed")
+			}
+			childWP = weak.Make(child)
+			grandchildWP = weak.Make(grandchild)
+		}()
+
+		// Evict child and grandchild from internalRoutes via hash collisions WITHOUT
+		// re-traversing parent.ChildRoutes[0]; parent remains strongly live in cache.
+		for _, id := range cbSwizzleFindCollidingIDs(childID, 3) {
+			p.PutInternalRoute(id, makeTestRouteEntry(id, 1000))
+		}
+		for _, id := range cbSwizzleFindCollidingIDs(grandchildID, 3) {
+			p.PutInternalRoute(id, makeTestRouteEntry(id, 2000))
+		}
+		// Immediately after eviction (before any read or GC), parent's swizzled slot must already be unlinked.
+		if parent.SwizzledChild(0) != nil {
+			t.Fatalf("expected parent.SwizzledChild(0) == nil immediately upon child eviction")
+		}
+
+		for i := 0; i < 20; i++ {
+			runtime.GC()
+			runtime.Gosched()
+			if childWP.Value() == nil && grandchildWP.Value() == nil && childCleaned.Load() && grandchildCleaned.Load() {
+				break
+			}
+		}
+		if childWP.Value() != nil || !childCleaned.Load() {
+			t.Fatalf("evicted swizzled child was retained by parent (weak=%v cleaned=%v)", childWP.Value() != nil, childCleaned.Load())
+		}
+		if grandchildWP.Value() != nil || !grandchildCleaned.Load() {
+			t.Fatalf("evicted swizzled grandchild was retained (weak=%v cleaned=%v)", grandchildWP.Value() != nil, grandchildCleaned.Load())
+		}
+		if parent.SwizzledChild(0) != nil {
+			t.Fatalf("expected parent.SwizzledChild(0) == nil after GC reclamation")
+		}
+		runtime.KeepAlive(parent)
 	})
 }

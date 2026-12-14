@@ -1380,3 +1380,749 @@ func BenchmarkColumnarLateTopN_DynamicZonePrune(b *testing.B) {
 		})
 	}
 }
+
+func TestColumnarRows_MultiColTopKBoundZonePruneAndErrorPreservation(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := i3ColTopNOpenDB(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "narrow_row"}); err != nil {
+		t.Fatalf("CreateCollection narrow_row: %v", err)
+	}
+	rowCol, err := mgr.OpenCollection("narrow_row")
+	if err != nil {
+		t.Fatalf("OpenCollection narrow_row: %v", err)
+	}
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"omit_primary_key_index": true,
+			"columns": [
+				{"name": "event_time", "path": "event_time", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "ts_nullable", "path": "ts_nullable", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "d", "path": "d", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "phrase", "path": "phrase", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "narrow_col", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection narrow_col: %v", err)
+	}
+	colCol, err := mgr.OpenCollection("narrow_col")
+	if err != nil {
+		t.Fatalf("OpenCollection narrow_col: %v", err)
+	}
+
+	// Build 24 disjoint-range parts ingested in shuffled order (100 rows/part).
+	// Part 0 and Part 1 share event_time=100 ties with different phrase values.
+	// Part 22 and Part 23 share event_time=240000 ties and contain NULLs in ts_nullable.
+	const numParts = 24
+	const rowsPerPart = 100
+	order := make([]int, numParts)
+	for i := range order {
+		order[i] = i
+	}
+	for i := range order {
+		j := (i*7 + 5) % numParts
+		order[i], order[j] = order[j], order[i]
+	}
+
+	rowSeq := 0
+	for _, p := range order {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			ids[i] = []byte(fmt.Sprintf("n-%06d", rowSeq))
+			rowSeq++
+			var eventTime int64
+			switch {
+			case p == 0 && i < 15:
+				eventTime = 100
+			case p == 1 && i < 15:
+				eventTime = 100
+			case p == 23 && i >= rowsPerPart-15:
+				eventTime = 240000
+			case p == 22 && i >= rowsPerPart-15:
+				eventTime = 240000
+			default:
+				eventTime = int64(p*10000 + i*10 + 200)
+			}
+			var tsNullJSON string
+			switch {
+			case p == 23:
+				tsNullJSON = "null"
+			case p == 22 && i%10 == 0:
+				tsNullJSON = "null"
+			default:
+				tsNullJSON = fmt.Sprintf("%d", int64(p*10000+i*10+1))
+			}
+			var phrase string
+			switch {
+			case i%3 == 0:
+				phrase = ""
+			case p == 0:
+				phrase = fmt.Sprintf("z-p0-%03d", i)
+			case p == 1:
+				phrase = fmt.Sprintf("a-p1-%03d", i)
+			default:
+				phrase = fmt.Sprintf("m-p%02d-%03d", p, i)
+			}
+			dVal := int64(1)
+			if p == 20 && i == 50 {
+				dVal = 0 // triggers division by zero only in a high part if not pruned
+			}
+			docs[i] = []byte(fmt.Sprintf(
+				`{"event_time":%d,"ts_nullable":%s,"d":%d,"phrase":%q}`,
+				eventTime, tsNullJSON, dVal, phrase,
+			))
+		}
+		if _, err := rowCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch narrow_row p=%d: %v", p, err)
+		}
+		if _, err := colCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch narrow_col p=%d: %v", p, err)
+		}
+	}
+
+	opts := query.QueryOptions{
+		NullSemantics: query.NullSemanticsSQL,
+		Workers:       8,
+		OmitRowID:     false,
+	}
+
+	cases := []struct {
+		name           string
+		plan           query.QueryPlan
+		minPartsPruned int64
+	}{
+		{
+			// Narrow 2-column projection (declines late-mat Top-N -> executes in execColumnarRows).
+			// Part 0 has event_time=100, phrase="z-..."; Part 1 has event_time=100, phrase="a-...".
+			// Strict min > cutoff must keep Part 1 so secondary key `phrase ASC` picks Part 1's rows,
+			// while pruning parts 2..23!
+			name: "Narrow_MultiCol_ASC_PhraseFilter_TieBreak",
+			plan: query.QueryPlan{
+				Filter: query.Neq(query.Field("phrase"), query.Lit(query.StringValue(""))),
+				PostProject: []query.NamedExpr{
+					{Name: "phrase", Expr: query.Field("phrase")},
+				},
+				OrderBy: []query.OrderBySpec{
+					{Field: "event_time", Desc: false},
+					{Field: "phrase", Desc: false},
+				},
+				Limit: 10,
+			},
+			minPartsPruned: 20,
+		},
+		{
+			name: "Narrow_MultiCol_DESC_Offset",
+			plan: query.QueryPlan{
+				Filter: query.Neq(query.Field("phrase"), query.Lit(query.StringValue(""))),
+				PostProject: []query.NamedExpr{
+					{Name: "phrase", Expr: query.Field("phrase")},
+				},
+				OrderBy: []query.OrderBySpec{
+					{Field: "event_time", Desc: true},
+					{Field: "phrase", Desc: false},
+				},
+				Offset: 5,
+				Limit:  10,
+			},
+			minPartsPruned: 20,
+		},
+		{
+			name: "Narrow_MultiCol_Nullable_NULLS_LAST",
+			plan: query.QueryPlan{
+				PostProject: []query.NamedExpr{
+					{Name: "ts_nullable", Expr: query.Field("ts_nullable")},
+					{Name: "phrase", Expr: query.Field("phrase")},
+				},
+				OrderBy: []query.OrderBySpec{
+					{Field: "ts_nullable", Desc: false, NullsLast: true},
+					{Field: "phrase", Desc: true},
+				},
+				Limit: 10,
+			},
+			minPartsPruned: 22,
+		},
+		{
+			name: "Narrow_MultiCol_Nullable_NULLS_FIRST",
+			plan: query.QueryPlan{
+				PostProject: []query.NamedExpr{
+					{Name: "ts_nullable", Expr: query.Field("ts_nullable")},
+					{Name: "phrase", Expr: query.Field("phrase")},
+				},
+				OrderBy: []query.OrderBySpec{
+					{Field: "ts_nullable", Desc: false, NullsLast: false},
+					{Field: "phrase", Desc: false},
+				},
+				Limit: 120,
+			},
+			minPartsPruned: 5,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rowCP, err := query.Compile(rowCol, mgr, tc.plan, opts)
+			if err != nil {
+				t.Fatalf("compile row: %v", err)
+			}
+			want, err := rowCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec row: %v", err)
+			}
+
+			colCP, err := query.Compile(colCol, mgr, tc.plan, opts)
+			if err != nil {
+				t.Fatalf("compile col: %v", err)
+			}
+			if i3ColTopNHasExplainNote(colCP, "2-phase columnar late-materialized Top-N") {
+				t.Fatalf("%s: expected narrow execColumnarRows path, not 2-phase late-mat Top-N", tc.name)
+			}
+			got, err := colCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec col: %v", err)
+			}
+			i3ColTopNAssertRowsEqual(t, tc.name, got.Rows, want.Rows, true)
+			if got.Stats.PartsPruned < tc.minPartsPruned {
+				t.Fatalf("%s: PartsPruned=%d want >= %d", tc.name, got.Stats.PartsPruned, tc.minPartsPruned)
+			}
+		})
+	}
+
+	// Fallible secondary ORDER BY and fallible filter on narrow projection must
+	// disable TopKBound pruning so MOD(1, 0) in part 20 is never suppressed.
+	t.Run("Narrow_FallibleSecondaryOrderBy_PreservesError", func(t *testing.T) {
+		p := query.QueryPlan{
+			PostProject: []query.NamedExpr{
+				{Name: "event_time", Expr: query.Field("event_time")},
+				{Name: "d", Expr: query.Field("d")},
+			},
+			OrderBy: []query.OrderBySpec{
+				{Field: "event_time", Desc: false},
+				{Expr: query.Call("MOD", query.Lit(query.Int64Value(1)), query.Field("d")), Desc: false},
+			},
+			Limit: 1,
+		}
+		cp, err := query.Compile(colCol, mgr, p, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			Workers:       4,
+			OmitRowID:     true,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		if _, err := cp.Execute(ctx); err == nil {
+			t.Fatalf("expected error from fallible secondary ORDER BY, got nil")
+		}
+	})
+
+	t.Run("Narrow_FallibleFilter_PreservesError", func(t *testing.T) {
+		p := query.QueryPlan{
+			Filter: query.Eq(
+				query.Call("MOD", query.Lit(query.Int64Value(1)), query.Field("d")),
+				query.Lit(query.Int64Value(0)),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "event_time", Expr: query.Field("event_time")},
+				{Name: "d", Expr: query.Field("d")},
+			},
+			OrderBy: []query.OrderBySpec{
+				{Field: "event_time", Desc: false},
+				{Field: "d", Desc: false},
+			},
+			Limit: 1,
+		}
+		cp, err := query.Compile(colCol, mgr, p, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			Workers:       4,
+			OmitRowID:     true,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		if _, err := cp.Execute(ctx); err == nil {
+			t.Fatalf("expected error from fallible WHERE filter, got nil")
+		}
+	})
+}
+
+func TestColumnarDictStringTopK_ParityMultiplicityNullsVisibleAndFilters(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := i3ColTopNOpenDB(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "dstr_row"}); err != nil {
+		t.Fatalf("CreateCollection dstr_row: %v", err)
+	}
+	rowCol, err := mgr.OpenCollection("dstr_row")
+	if err != nil {
+		t.Fatalf("OpenCollection dstr_row: %v", err)
+	}
+
+	cols := []collections.ColumnStoreColumn{
+		{Name: "phrase", Path: "phrase", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "opt_phrase", Path: "opt_phrase", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "plain_str", Path: "plain_str", ValueType: collections.ColumnStoreValueString, Dictionary: false, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+	}
+	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+		DocumentFormat:      collections.DocumentFormatJSON,
+		Columns:             cols,
+		RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: false, // allow Delete() to test batch.Visible != nil
+	})
+	if err != nil {
+		t.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "dstr_col", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection dstr_col: %v", err)
+	}
+	colCol, err := mgr.OpenCollection("dstr_col")
+	if err != nil {
+		t.Fatalf("OpenCollection dstr_col: %v", err)
+	}
+
+	// Build 12 parts with controlled duplicates across parts, empty strings, NULLs, Missing,
+	// and non-ASCII UTF-8 strings.
+	const numParts = 12
+	const rowsPerPart = 150
+	seq := 0
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			ids[i] = []byte(fmt.Sprintf("ds-%06d", seq))
+			var phrase string
+			switch {
+			case i%4 == 0:
+				phrase = "" // heavy empty string multiplicity
+			case p%3 == 0 && i == 1:
+				phrase = "!!aaa" // duplicate top ASC winner across multiple parts
+			case p%3 == 1 && i == 2:
+				phrase = "!!aab"
+			case p%4 == 0 && i == 3:
+				phrase = "zzz-top" // duplicate top DESC winner across multiple parts
+			case i%11 == 0:
+				phrase = "αβγ-utf8"
+			default:
+				phrase = fmt.Sprintf("p%02d-term-%03d", p%5, (i*17)%40)
+			}
+			doc := map[string]any{
+				"phrase":    phrase,
+				"plain_str": fmt.Sprintf("plain-%02d-%03d", p, i),
+			}
+			switch {
+			case p == 11 && i < 20:
+				doc["opt_phrase"] = nil
+			case p == 10 && i < 15:
+				// omitted -> Missing
+			case i%9 == 0:
+				doc["opt_phrase"] = nil
+			default:
+				doc["opt_phrase"] = phrase
+			}
+			b, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			docs[i] = b
+			seq++
+		}
+		if _, err := rowCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("rowCol.InsertBatch p=%d: %v", p, err)
+		}
+		if _, err := colCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("colCol.InsertBatch p=%d: %v", p, err)
+		}
+	}
+
+	// Delete some rows (including one copy of "!!aaa" and some NULLs) to verify Visible handling.
+	for _, delIdx := range []int{1, 151, 300, 1650, 1651, 1500} {
+		id := []byte(fmt.Sprintf("ds-%06d", delIdx))
+		if err := rowCol.Delete(id); err != nil {
+			t.Fatalf("rowCol.Delete %s: %v", id, err)
+		}
+		if err := colCol.Delete(id); err != nil {
+			t.Fatalf("colCol.Delete %s: %v", id, err)
+		}
+	}
+
+	sqlOpts := query.QueryOptions{
+		NullSemantics:            query.NullSemanticsSQL,
+		Workers:                  8,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	}
+	rowOpts := query.QueryOptions{
+		NullSemantics:            query.NullSemanticsSQL,
+		Workers:                  4,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	}
+
+	cases := []struct {
+		name string
+		plan query.QueryPlan
+	}{
+		{
+			name: "ASC_Unfiltered_IncludesEmptyMultiplicity",
+			plan: query.QueryPlan{
+				PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: false}},
+				Limit:       15,
+			},
+		},
+		{
+			name: "ASC_NeqEmpty_Q25Shape",
+			plan: query.QueryPlan{
+				Filter:      query.Neq(query.Field("phrase"), query.Lit(query.StringValue(""))),
+				PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: false}},
+				Limit:       10,
+			},
+		},
+		{
+			name: "DESC_NeqEmpty_WithOffsetAcrossDuplicateRun",
+			plan: query.QueryPlan{
+				Filter:      query.Neq(query.Field("phrase"), query.Lit(query.StringValue(""))),
+				PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: true}},
+				Offset:      3,
+				Limit:       12,
+			},
+		},
+		{
+			name: "ASC_LikeFilter",
+			plan: query.QueryPlan{
+				Filter:      query.Like(query.Field("phrase"), "%term-01%"),
+				PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: false}},
+				Offset:      2,
+				Limit:       10,
+			},
+		},
+		{
+			name: "DESC_InFilter",
+			plan: query.QueryPlan{
+				Filter: &query.Expr{
+					Kind:  query.ExprInList,
+					Child: query.Field("phrase"),
+					List:  []query.Value{query.StringValue("!!aaa"), query.StringValue("zzz-top"), query.StringValue("αβγ-utf8")},
+				},
+				PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: true}},
+				Limit:       20,
+			},
+		},
+		{
+			name: "ASC_GeneralNonFastFilter_Range",
+			plan: query.QueryPlan{
+				Filter:      query.Gt(query.Field("phrase"), query.Lit(query.StringValue("p02"))),
+				PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: false}},
+				Limit:       12,
+			},
+		},
+		{
+			name: "ASC_PostProjectComputedOutput",
+			plan: query.QueryPlan{
+				Filter: query.Neq(query.Field("phrase"), query.Lit(query.StringValue(""))),
+				PostProject: []query.NamedExpr{
+					{Name: "sp", Expr: query.Field("phrase")},
+					{Name: "slen", Expr: query.Call("LENGTH", query.Field("phrase"))},
+				},
+				OrderBy: []query.OrderBySpec{{Field: "phrase", Desc: false}},
+				Limit:   10,
+			},
+		},
+		{
+			name: "Nullable_ASC_NULLS_FIRST",
+			plan: query.QueryPlan{
+				PostProject: []query.NamedExpr{{Name: "opt_phrase", Expr: query.Field("opt_phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "opt_phrase", Desc: false, NullsLast: false}},
+				Limit:       30,
+			},
+		},
+		{
+			name: "Nullable_ASC_NULLS_LAST_NeqEmpty",
+			plan: query.QueryPlan{
+				Filter:      query.Neq(query.Field("opt_phrase"), query.Lit(query.StringValue(""))),
+				PostProject: []query.NamedExpr{{Name: "opt_phrase", Expr: query.Field("opt_phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "opt_phrase", Desc: false, NullsLast: true}},
+				Limit:       15,
+			},
+		},
+		{
+			name: "Nullable_DESC_NULLS_LAST_Unfiltered_OffsetIntoNulls",
+			plan: query.QueryPlan{
+				PostProject: []query.NamedExpr{{Name: "opt_phrase", Expr: query.Field("opt_phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "opt_phrase", Desc: true, NullsLast: true}},
+				Offset:      1580,
+				Limit:       40,
+			},
+		},
+		{
+			name: "Nullable_IsNullFilter",
+			plan: query.QueryPlan{
+				Filter:      &query.Expr{Kind: query.ExprUnary, UnOp: query.OpIsNull, Child: query.Field("opt_phrase")},
+				PostProject: []query.NamedExpr{{Name: "opt_phrase", Expr: query.Field("opt_phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "opt_phrase", Desc: false, NullsLast: false}},
+				Limit:       10,
+			},
+		},
+		{
+			name: "OffsetBeyondTotalRows",
+			plan: query.QueryPlan{
+				Filter:      query.Neq(query.Field("phrase"), query.Lit(query.StringValue(""))),
+				PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: false}},
+				Offset:      99999,
+				Limit:       10,
+			},
+		},
+		{
+			name: "NonDictStringFallback",
+			plan: query.QueryPlan{
+				PostProject: []query.NamedExpr{{Name: "plain_str", Expr: query.Field("plain_str")}},
+				OrderBy:     []query.OrderBySpec{{Field: "plain_str", Desc: false}},
+				Limit:       10,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rowCP, err := query.Compile(rowCol, mgr, tc.plan, rowOpts)
+			if err != nil {
+				t.Fatalf("compile row: %v", err)
+			}
+			want, err := rowCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec row: %v", err)
+			}
+
+			colCP, err := query.Compile(colCol, mgr, tc.plan, sqlOpts)
+			if err != nil {
+				t.Fatalf("compile col: %v", err)
+			}
+			got, err := colCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec col: %v", err)
+			}
+			if got.Stats.PrimaryDocsRead != 0 || got.Stats.FullDocsMaterialized != 0 {
+				t.Fatalf("%s: PrimaryDocsRead=%d FullDocsMaterialized=%d want 0", tc.name, got.Stats.PrimaryDocsRead, got.Stats.FullDocsMaterialized)
+			}
+			// Compare values (note: when SkipOrderByDocIDTieBreak=true, Null and Missing tie
+			// in sort order so compare via CompareForSort == 0).
+			if len(got.Rows) != len(want.Rows) {
+				t.Fatalf("%s: row count=%d want %d", tc.name, len(got.Rows), len(want.Rows))
+			}
+			for i := range want.Rows {
+				for c := range want.Rows[i].Values {
+					gv := got.Rows[i].Values[c]
+					wv := want.Rows[i].Values[c]
+					if query.CompareForSort(gv, wv, query.NullSemanticsSQL, false, true) != 0 {
+						t.Fatalf("%s row %d col %d: got=%+v want=%+v", tc.name, i, c, gv, wv)
+					}
+				}
+			}
+		})
+	}
+
+	// Verify OmitRowID=false preserves exact DocIDs via execColumnarRows fallback.
+	t.Run("OmitRowIDFalse_PreservesExactDocIDs", func(t *testing.T) {
+		p := query.QueryPlan{
+			Filter:      query.Neq(query.Field("phrase"), query.Lit(query.StringValue(""))),
+			PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+			OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: false}},
+			Limit:       10,
+		}
+		idOpts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL, Workers: 4, OmitRowID: false}
+		rowCP, err := query.Compile(rowCol, mgr, p, idOpts)
+		if err != nil {
+			t.Fatalf("compile row: %v", err)
+		}
+		want, err := rowCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec row: %v", err)
+		}
+		colCP, err := query.Compile(colCol, mgr, p, idOpts)
+		if err != nil {
+			t.Fatalf("compile col: %v", err)
+		}
+		got, err := colCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec col: %v", err)
+		}
+		i3ColTopNAssertRowsEqual(t, "OmitRowID=false", got.Rows, want.Rows, true)
+	})
+
+	// MaxScanDocs and MaxMemoryBytes enforcement.
+	t.Run("Limits", func(t *testing.T) {
+		p := query.QueryPlan{
+			Filter:      query.Neq(query.Field("phrase"), query.Lit(query.StringValue(""))),
+			PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+			OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: false}},
+			Limit:       10,
+		}
+		scanOpts := sqlOpts
+		scanOpts.MaxScanDocs = 50
+		cpScan, err := query.Compile(colCol, mgr, p, scanOpts)
+		if err != nil {
+			t.Fatalf("compile max_scan: %v", err)
+		}
+		if _, err := cpScan.Execute(ctx); !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("expected ErrScanLimitExceeded, got %v", err)
+		}
+
+		memOpts := sqlOpts
+		memOpts.MaxMemoryBytes = 128
+		cpMem, err := query.Compile(colCol, mgr, p, memOpts)
+		if err != nil {
+			t.Fatalf("compile max_mem: %v", err)
+		}
+		if _, err := cpMem.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded, got %v", err)
+		}
+	})
+}
+
+func BenchmarkColumnarDictStringTopK(b *testing.B) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: b.TempDir()})
+	if err != nil {
+		b.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	b.Cleanup(func() {
+		_ = d.Close()
+		cleanup()
+	})
+	mgr := collections.NewCollectionManager(d)
+
+	cols := []collections.ColumnStoreColumn{
+		{Name: "phrase", Path: "phrase", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+	}
+	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+		DocumentFormat:      collections.DocumentFormatJSON,
+		Columns:             cols,
+		RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: true,
+	})
+	if err != nil {
+		b.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "bench_dict_str_topk", Options: colOpts}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bench_dict_str_topk")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+
+	// 16 parts x 50,000 rows = 800,000 rows, ~80% empty string + ~5000 distinct non-empty phrases per part.
+	const numParts = 16
+	const rowsPerPart = 50000
+	for p := 0; p < numParts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			idx := p*rowsPerPart + i
+			ids[i] = []byte(fmt.Sprintf("s-%08d", idx))
+			var phrase string
+			if i%5 != 0 {
+				phrase = ""
+			} else {
+				phrase = fmt.Sprintf("kw-%02d-%04d", (p*7+i)%26, i%5000)
+			}
+			docs[i] = []byte(fmt.Sprintf(`{"phrase":%q}`, phrase))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			b.Fatalf("InsertBatch p=%d: %v", p, err)
+		}
+	}
+
+	plans := []struct {
+		name string
+		plan query.QueryPlan
+	}{
+		{
+			name: "NeqEmpty",
+			plan: query.QueryPlan{
+				Filter:      query.Neq(query.Field("phrase"), query.Lit(query.StringValue(""))),
+				PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: false}},
+				Limit:       10,
+			},
+		},
+		{
+			name: "Unfiltered",
+			plan: query.QueryPlan{
+				PostProject: []query.NamedExpr{{Name: "phrase", Expr: query.Field("phrase")}},
+				OrderBy:     []query.OrderBySpec{{Field: "phrase", Desc: true}},
+				Limit:       10,
+			},
+		},
+	}
+
+	for _, pl := range plans {
+		for _, tc := range []struct {
+			name string
+			opts query.QueryOptions
+		}{
+			{
+				name: pl.name + "_DictFastPath_OmitRowID",
+				opts: query.QueryOptions{
+					NullSemantics:            query.NullSemanticsSQL,
+					Workers:                  8,
+					OmitRowID:                true,
+					SkipOrderByDocIDTieBreak: true,
+				},
+			},
+			{
+				name: pl.name + "_RowScanBaseline_WithDocID",
+				opts: query.QueryOptions{
+					NullSemantics: query.NullSemanticsSQL,
+					Workers:       8,
+					OmitRowID:     false,
+				},
+			},
+		} {
+			cp, err := query.Compile(col, mgr, pl.plan, tc.opts)
+			if err != nil {
+				b.Fatalf("compile %s: %v", tc.name, err)
+			}
+			// Warm caches once before timing.
+			warm, err := cp.Execute(ctx)
+			if err != nil {
+				b.Fatalf("warm %s: %v", tc.name, err)
+			}
+			if len(warm.Rows) != 10 {
+				b.Fatalf("%s: rows=%d want 10", tc.name, len(warm.Rows))
+			}
+			b.Run(tc.name, func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					res, err := cp.Execute(ctx)
+					if err != nil {
+						b.Fatalf("exec %s: %v", tc.name, err)
+					}
+					if len(res.Rows) != 10 {
+						b.Fatalf("rows=%d want 10", len(res.Rows))
+					}
+				}
+			})
+		}
+	}
+}

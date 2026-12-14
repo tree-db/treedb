@@ -71,6 +71,7 @@ type ProjectedColumnSlice struct {
 	DictAllASCII  bool     // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
 	DictValidUTF8 bool     // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
 	DictRuneLens  []uint32 // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII
+	DictHashes    []uint64 // read-only per-code XXH3-64 hashes (empty string = xxh3.Hash(nil) = 0x2d06800538d394c2) when PopulateDictHashes is true
 	Valid         []bool
 	Missing       []bool // nil when no row in the batch is missing
 }
@@ -162,13 +163,20 @@ type ColumnarBatchScanOptions struct {
 	// column block cache is active, DictRuneLens is built once per cached
 	// dictionary block and reused lock-free across subsequent queries.
 	PopulateDictRuneLens bool
+	// PopulateDictHashes lazily computes and attaches per-code XXH3-64 hashes
+	// (ProjectedColumnSlice.DictHashes) for dictionary-encoded string columns
+	// using github.com/zeebo/xxh3.Hash (empty string hashes to xxh3.Hash(nil) =
+	// 0x2d06800538d394c2). When the column block cache is active, DictHashes is
+	// built once per cached dictionary block and reused lock-free across
+	// subsequent queries.
+	PopulateDictHashes bool
 	// ZeroCopyGranules, when true, dispatches fn once per surviving granule
 	// (typically 8,192 rows) directly over immutable read-only slices borrowed
 	// from the column block cache (Int64s, Float64s, Bools, DictCodes, Valid,
 	// Missing) while sharing the part's immutable dictionary (DictArena,
-	// DictOffsets, DictRuneLens, and worker-reused Dict/DictBytes when
-	// requested). This eliminates per-part memmove copies and keeps working sets
-	// L2-cache resident.
+	// DictOffsets, DictRuneLens, DictHashes, and worker-reused Dict/DictBytes
+	// when requested). This eliminates per-part memmove copies and keeps working
+	// sets L2-cache resident.
 	//
 	// Read-only slice ownership contract: every slice in batch.Columns (and
 	// batch.Visible when non-nil) may alias shared immutable cache memory or
@@ -809,6 +817,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			opts.SkipStringDictMaterialization,
 			opts.SkipDictBytesMaterialization,
 			opts.PopulateDictRuneLens,
+			opts.PopulateDictHashes,
 		)
 		return ws, nil
 	}
@@ -1986,6 +1995,8 @@ func resetPooledBatchScratch(s *typedColumnProjectedBatchScratch) {
 	s.skipStringDict = false
 	s.skipDictBytes = false
 	s.populateDictRuneLens = false
+	s.populateDictHashes = false
+	s.batchHasBorrowedSlices = false
 }
 
 func acquireProjectedWorkerState(
@@ -2000,6 +2011,7 @@ func acquireProjectedWorkerState(
 	skipStringDict bool,
 	skipDictBytes bool,
 	populateDictRuneLens bool,
+	populateDictHashes bool,
 ) *projectedWorkerState {
 	ws := projectedWorkerStatePool.Get().(*projectedWorkerState)
 	ws.rc = rc
@@ -2015,6 +2027,8 @@ func acquireProjectedWorkerState(
 	ws.batchScratch.skipStringDict = skipStringDict
 	ws.batchScratch.skipDictBytes = skipDictBytes
 	ws.batchScratch.populateDictRuneLens = populateDictRuneLens
+	ws.batchScratch.populateDictHashes = populateDictHashes
+	ws.batchScratch.batchHasBorrowedSlices = false
 	if needZCBatch || hasPreFilterGranule {
 		if cap(ws.zcBatch.Columns) < resolvedLen {
 			ws.zcBatch.Columns = make([]ProjectedColumnSlice, resolvedLen)
@@ -2027,6 +2041,8 @@ func acquireProjectedWorkerState(
 		ws.preBatchScratch.skipStringDict = skipStringDict
 		ws.preBatchScratch.skipDictBytes = skipDictBytes
 		ws.preBatchScratch.populateDictRuneLens = populateDictRuneLens
+		ws.preBatchScratch.populateDictHashes = populateDictHashes
+		ws.preBatchScratch.batchHasBorrowedSlices = false
 		if ws.preScanDst == nil {
 			ws.preScanDst = make(map[string][]int64, preLen)
 		}

@@ -55,6 +55,9 @@ const (
 	dictEvalPartShift          = 64 - dictEvalPartBits // top 6 bits: h >> 58
 	dictEvalMaxGroupsPerTbl    = 1 << 24               // 24-bit group index in 4-byte packed bucket
 	dictEvalStrUnset           = math.MaxUint32        // sentinel for NULL/unset string MIN/MAX
+	dictEvalChunkPfxValid      = uint32(1 << 31)       // high bit in Phase-2 strChunk: m.pfx has been lazily loaded
+	dictEvalLocalPfxValid      = int32(1 << 30)        // bit 30 in Phase-1 local strCodes: strPrefix has been lazily loaded
+	dictEvalLocalCodeMask      = int32((1 << 30) - 1)  // low 30 bits of Phase-1 local strCodes: dict code index
 	dictEvalPartCompactMin     = 8192
 	dictEvalPartCompactBytes   = 1 << 20
 	maxPooledDictEvalWorkerB   = 8 << 20 // max retained primary-slab bytes per pooled workerParts
@@ -240,18 +243,20 @@ const (
 )
 
 type dictEvalAggLayout struct {
-	numAggs      int
-	scalarStride int
-	numStrExt    int
-	scalars      []dictEvalScalarSpec
-	strExts      []dictEvalStrExtSpec
-	fastKind     dictEvalLayoutFastKind
-	fastSumOff   int  // word offset of [cnt, sumLo, sumHi] for dictEvalLayoutSumAvgAndCount1Str
-	fastCntOff   int  // word offset of [cnt] for dictEvalLayoutSumAvgAndCount1Str
-	fastStrIsMax bool // isMax for strExts[0] in dictEvalLayoutSumAvgAndCount1Str
+	numAggs           int
+	scalarStride      int
+	numStrExt         int
+	scalars           []dictEvalScalarSpec
+	strExts           []dictEvalStrExtSpec
+	sameKeyStrAggIdxs []int // for !isRegexp: MIN/MAX(keyCol) equals the group key itself
+	fastKind          dictEvalLayoutFastKind
+	fastSumOff        int  // word offset of [cnt, sumLo, sumHi] for dictEvalLayoutSumAvgAndCount1Str
+	fastCntOff        int  // word offset of [cnt] for dictEvalLayoutSumAvgAndCount1Str
+	fastStrIsMax      bool // isMax for strExts[0] in dictEvalLayoutSumAvgAndCount1Str
 }
 
 func buildDictEvalAggLayout(plan columnarDictEvalPlan) (dictEvalAggLayout, bool) {
+	isDirectKey := plan.keyKind == dictEvalKeyField
 	layout := dictEvalAggLayout{
 		numAggs: len(plan.aggs),
 		scalars: make([]dictEvalScalarSpec, 0, len(plan.aggs)),
@@ -278,17 +283,25 @@ func buildDictEvalAggLayout(plan columnarDictEvalPlan) (dictEvalAggLayout, bool)
 				})
 				wordOff++
 			case AggMin:
-				layout.strExts = append(layout.strExts, dictEvalStrExtSpec{
-					aggIdx: ai,
-					strIdx: len(layout.strExts),
-					isMax:  false,
-				})
+				if isDirectKey {
+					layout.sameKeyStrAggIdxs = append(layout.sameKeyStrAggIdxs, ai)
+				} else {
+					layout.strExts = append(layout.strExts, dictEvalStrExtSpec{
+						aggIdx: ai,
+						strIdx: len(layout.strExts),
+						isMax:  false,
+					})
+				}
 			case AggMax:
-				layout.strExts = append(layout.strExts, dictEvalStrExtSpec{
-					aggIdx: ai,
-					strIdx: len(layout.strExts),
-					isMax:  true,
-				})
+				if isDirectKey {
+					layout.sameKeyStrAggIdxs = append(layout.sameKeyStrAggIdxs, ai)
+				} else {
+					layout.strExts = append(layout.strExts, dictEvalStrExtSpec{
+						aggIdx: ai,
+						strIdx: len(layout.strExts),
+						isMax:  true,
+					})
+				}
 			default:
 				return dictEvalAggLayout{}, false
 			}
@@ -1433,7 +1446,8 @@ func (t *dictEvalPhase2Table) keyBytesAt(gi int, km sameDictKeyMeta) []byte {
 
 func (t *dictEvalPhase2Table) strBytesAt(idx int, m dictEvalStrMeta) []byte {
 	if len(t.zeroCopyChunks) > 0 {
-		return t.zeroCopyChunks[t.strChunk[idx]][m.off : m.off+m.len]
+		cIdx := t.strChunk[idx] &^ dictEvalChunkPfxValid
+		return t.zeroCopyChunks[cIdx][m.off : m.off+m.len]
 	}
 	return t.strArena[m.off : m.off+m.len]
 }
@@ -1649,34 +1663,42 @@ func (t *dictEvalPhase2Table) updateStrExtZeroCopy(
 ) {
 	slot := gi*t.numStrExt + si
 	m := &t.strMeta[slot]
-	pfx := bePrefix8(val)
 	if m.len == dictEvalStrUnset {
+		// Lazy MIN/MAX: record chunk offset/length without dereferencing val's
+		// payload bytes; prefix is loaded only if a second record hits this group.
 		m.off = valOff
 		m.len = uint32(len(val))
-		m.pfx = pfx
-		t.strChunk[slot] = chunkIdx
+		t.strChunk[slot] = chunkIdx // dictEvalChunkPfxValid clear
 		return
 	}
+
+	rawChunk := t.strChunk[slot]
+	cIdx := rawChunk &^ dictEvalChunkPfxValid
+	if (rawChunk & dictEvalChunkPfxValid) == 0 {
+		m.pfx = bePrefix8(t.zeroCopyChunks[cIdx][m.off : m.off+m.len])
+		t.strChunk[slot] = cIdx | dictEvalChunkPfxValid
+	}
+	pfx := bePrefix8(val)
 
 	var better bool
 	if !isMax {
 		if pfx < m.pfx {
 			better = true
 		} else if pfx == m.pfx {
-			better = compareBytesAfterPrefix8(val, t.zeroCopyChunks[t.strChunk[slot]][m.off:m.off+m.len]) < 0
+			better = compareBytesAfterPrefix8(val, t.zeroCopyChunks[cIdx][m.off:m.off+m.len]) < 0
 		}
 	} else {
 		if pfx > m.pfx {
 			better = true
 		} else if pfx == m.pfx {
-			better = compareBytesAfterPrefix8(val, t.zeroCopyChunks[t.strChunk[slot]][m.off:m.off+m.len]) > 0
+			better = compareBytesAfterPrefix8(val, t.zeroCopyChunks[cIdx][m.off:m.off+m.len]) > 0
 		}
 	}
 	if better {
 		m.off = valOff
 		m.len = uint32(len(val))
 		m.pfx = pfx
-		t.strChunk[slot] = chunkIdx
+		t.strChunk[slot] = chunkIdx | dictEvalChunkPfxValid
 	}
 }
 
@@ -1840,6 +1862,9 @@ func (t *dictEvalPhase2Table) fillTupleBorrowed(
 			}
 		}
 	}
+	for _, ai := range layout.sameKeyStrAggIdxs {
+		dst[1+ai] = dst[0]
+	}
 }
 
 func cloneTupleOwned(src []Value) []Value {
@@ -1951,8 +1976,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		workerParts      = make([]*dictEvalWorkerParts, workers)
 		workerCompTbls   = make([]*dictEvalPhase2Table, workers)
 		workerLocals     = make([]*dictEvalLocalTable, workers)
-		workerCodeCounts = make([][]int64, workers)
-		workerSelRows    = make([][]int, workers)
+		workerCodeCounts          = make([][]int64, workers)
+		workerCodeCountsDirtyLen  = make([]int, workers)
+		workerCodeCountsZeroedCap = make([]int, workers)
+		workerActiveCodes         = make([][]uint32, workers)
+		workerSelRows          = make([][]int, workers)
 		workerLutScratch = make([][]uint8, workers)
 		workerLutTmp     = make([][]uint8, workers)
 		workerRowArenas  = make([]ByteArena, workers)
@@ -2220,10 +2248,28 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
 	}
 	var preFilter *columnarPreFilterSpec
+	preFilterIsSubset := false
 	if hasFastFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		// When fastFilter touches every projected column (e.g. WHERE intCol = X AND dictStr <> ''),
+		// extract any non-dict (int64) conjuncts as a conservative PreFilterGranule so
+		// filtered-out granules skip decoding the string payload and its dictionary.
+		if preFilter == nil && !sameColDictFilterOnly && len(fastFilter) > 1 {
+			intOnly := make([]columnarFastPred, 0, len(fastFilter))
+			for _, p := range fastFilter {
+				if !isDictPredKind(p.kind) {
+					intOnly = append(intOnly, p)
+				}
+			}
+			if len(intOnly) > 0 && len(intOnly) < len(fastFilter) {
+				preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, intOnly, cp.opts.NullSemantics, workers, false)
+				if preFilter != nil {
+					preFilterIsSubset = true
+				}
+			}
+		}
 	}
-	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
@@ -2232,8 +2278,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		PopulateDictRuneLens:          plan.hasLenAgg,
 		PopulateDictHashes:            wantPopulateDictHashes(!isRegexp),
 		PreFilterColumns:              preFilter.preFilterColumns(),
-		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil),
-	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+	}
+	if preFilter != nil {
+		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
+	}
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if fallbackNeeded.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
 		}
@@ -2332,9 +2381,13 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				keyFilterLUT = lut
 			} else {
 				selIn := workerSelRows[workerID][:0]
-				if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
-				} else {
+				if !preFilterIsSubset {
+					if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+						goto haveMatched
+					}
+				}
+				{
 					var ok bool
 					matched, ok = evalColumnarDictFilterMask(batch, fastFilter, selIn, &workerLutScratch[workerID], cp.opts.NullSemantics)
 					if !ok {
@@ -2342,6 +2395,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						return collections.ErrColumnQueryPlanUnsupported
 					}
 				}
+			haveMatched:
 				workerSelRows[workerID] = matched[:0]
 				if len(matched) == 0 {
 					return nil
@@ -2351,14 +2405,34 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 
 		// Count active dict codes into pooled worker-private int64 slice.
+		// Maintain the strict invariant that workerCodeCounts[workerID][0:zeroedCap]
+		// is zeroed whenever dirtyLen == 0:
+		//  - If dirtyLen > 0, clear the FULL previously dirty extent [:dirtyLen]
+		//    before shrinking or reusing the slab.
+		//  - If dictLen > zeroedCap, clear the newly exposed tail [zeroedCap:dictLen].
+		// On sparse granules (e.g. PreFilterGranule survivors or selective filters
+		// where rowCount*4 < dictLen), track activeCodes so we iterate and clear
+		// only touched codes in O(active) instead of O(dictLen).
 		if cap(workerCodeCounts[workerID]) < dictLen {
 			if workerCodeCounts[workerID] != nil {
 				releaseInt64Slab(workerCodeCounts[workerID])
 			}
 			workerCodeCounts[workerID] = acquireInt64Slab(dictLen)
+			workerCodeCountsDirtyLen[workerID] = 0
+			workerCodeCountsZeroedCap[workerID] = dictLen
 		} else {
+			if dirtyLen := workerCodeCountsDirtyLen[workerID]; dirtyLen > 0 {
+				clear(workerCodeCounts[workerID][:dirtyLen])
+				workerCodeCountsDirtyLen[workerID] = 0
+				if dirtyLen > workerCodeCountsZeroedCap[workerID] {
+					workerCodeCountsZeroedCap[workerID] = dirtyLen
+				}
+			}
 			workerCodeCounts[workerID] = workerCodeCounts[workerID][:dictLen]
-			clear(workerCodeCounts[workerID])
+			if zeroedCap := workerCodeCountsZeroedCap[workerID]; dictLen > zeroedCap {
+				clear(workerCodeCounts[workerID][zeroedCap:dictLen])
+				workerCodeCountsZeroedCap[workerID] = dictLen
+			}
 		}
 		codeCounts := workerCodeCounts[workerID]
 		codes := keyCol.DictCodes
@@ -2366,8 +2440,46 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
 		var nullRows int64
 
+		rowCount := batch.Rows
 		if filtered {
-			if !keyNullable {
+			rowCount = len(matched)
+		}
+		useSparse := dictLen >= 256 && rowCount*4 < dictLen
+		var activeCodes []uint32
+		if useSparse {
+			activeCodes = workerActiveCodes[workerID][:0]
+		}
+
+		if filtered {
+			if useSparse {
+				if !keyNullable {
+					for _, r := range matched {
+						if c := codes[r]; uint64(c) < uDict {
+							if codeCounts[c] == 0 {
+								activeCodes = append(activeCodes, uint32(c))
+							}
+							codeCounts[c]++
+						} else {
+							nullRows++
+						}
+					}
+				} else {
+					for _, r := range matched {
+						if columnarRowIsNullOrMissing(keyCol, r) {
+							nullRows++
+							continue
+						}
+						if c := codes[r]; uint64(c) < uDict {
+							if codeCounts[c] == 0 {
+								activeCodes = append(activeCodes, uint32(c))
+							}
+							codeCounts[c]++
+						} else {
+							nullRows++
+						}
+					}
+				}
+			} else if !keyNullable {
 				for _, r := range matched {
 					if c := codes[r]; uint64(c) < uDict {
 						codeCounts[c]++
@@ -2390,7 +2502,16 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 		} else if keyFilterLUT != nil {
 			vis := batch.Visible
-			if !keyNullable && vis == nil {
+			if useSparse && !keyNullable && vis == nil {
+				for _, c := range codes {
+					if uint64(c) < uDict {
+						if codeCounts[c] == 0 {
+							activeCodes = append(activeCodes, uint32(c))
+						}
+						codeCounts[c]++
+					}
+				}
+			} else if !keyNullable && vis == nil {
 				for _, c := range codes {
 					if uint64(c) < uDict {
 						codeCounts[c]++
@@ -2402,6 +2523,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						continue
 					}
 					if c := codes[r]; uint64(c) < uDict {
+						if useSparse && codeCounts[c] == 0 {
+							activeCodes = append(activeCodes, uint32(c))
+						}
 						codeCounts[c]++
 					}
 				}
@@ -2411,13 +2535,27 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						continue
 					}
 					if c := codes[r]; uint64(c) < uDict {
+						if useSparse && codeCounts[c] == 0 {
+							activeCodes = append(activeCodes, uint32(c))
+						}
 						codeCounts[c]++
 					}
 				}
 			}
 		} else {
 			vis := batch.Visible
-			if !keyNullable && vis == nil {
+			if useSparse && !keyNullable && vis == nil {
+				for _, c := range codes {
+					if uint64(c) < uDict {
+						if codeCounts[c] == 0 {
+							activeCodes = append(activeCodes, uint32(c))
+						}
+						codeCounts[c]++
+					} else {
+						nullRows++
+					}
+				}
+			} else if !keyNullable && vis == nil {
 				for _, c := range codes {
 					if uint64(c) < uDict {
 						codeCounts[c]++
@@ -2435,6 +2573,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 						continue
 					}
 					if c := codes[r]; uint64(c) < uDict {
+						if useSparse && codeCounts[c] == 0 {
+							activeCodes = append(activeCodes, uint32(c))
+						}
 						codeCounts[c]++
 					} else {
 						nullRows++
@@ -2442,6 +2583,10 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 		}
+		if useSparse {
+			workerActiveCodes[workerID] = activeCodes[:0]
+		}
+		workerCodeCountsDirtyLen[workerID] = dictLen
 
 		if nullRows > 0 {
 			totalNullRows.Add(nullRows)
@@ -2484,14 +2629,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			if hasPreHashes {
 				preHashes = preHashes[:dictLen]
 			}
-			for ci, cnt := range codeCounts {
+			emitDirectCode := func(ci int, cnt int64) error {
 				if cnt == 0 || (keyFilterLUT != nil && keyFilterLUT[ci] == 0) {
-					continue
-				}
-				if ci&1023 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
+					return nil
 				}
 				var rawBytes []byte
 				if hasFlat {
@@ -2529,8 +2669,36 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				} else {
 					kh = xxh3.Hash(rawBytes)
 				}
-				if err := scatterRecord(workerID, wp, kh, rawBytes, recScalars, recStrs); err != nil {
-					return err
+				return scatterRecord(workerID, wp, kh, rawBytes, recScalars, recStrs)
+			}
+			if useSparse {
+				for idx, ac := range activeCodes {
+					ci := int(ac)
+					cnt := codeCounts[ci]
+					codeCounts[ci] = 0
+					if idx&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					if err := emitDirectCode(ci, cnt); err != nil {
+						return err
+					}
+				}
+				workerCodeCountsDirtyLen[workerID] = 0
+			} else {
+				for ci, cnt := range codeCounts {
+					if cnt == 0 {
+						continue
+					}
+					if ci&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					if err := emitDirectCode(ci, cnt); err != nil {
+						return err
+					}
 				}
 			}
 			return nil
@@ -2574,14 +2742,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			bytes.IndexByte(dictArena, '\n') < 0
 
 		rowArena := &workerRowArenas[workerID]
-		for ci, cnt := range codeCounts {
+		processRegexpCode := func(ci int, cnt int64) error {
 			if cnt == 0 || (keyFilterLUT != nil && keyFilterLUT[ci] == 0) {
-				continue
-			}
-			if ci&1023 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
+				return nil
 			}
 			var rawBytes []byte
 			if hasFlat {
@@ -2656,7 +2819,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				if !isFastURLHost {
 					rowArena.Reset()
 				}
-				continue
+				return nil
 			}
 
 			if stride > 0 {
@@ -2688,49 +2851,68 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				}
 			}
 			if numStr > 0 {
-				rawPfx := bePrefix8(rawBytes)
 				sBase := gi * numStr
 				if isNew {
+					// Lazy MIN/MAX in Phase 1: record only dict code (bit 30 clear)
+					// and defer bePrefix8 until a second code collides on this group.
 					for si := 0; si < numStr; si++ {
 						local.strCodes[sBase+si] = int32(ci)
-						local.strPrefix[sBase+si] = rawPfx
 					}
 				} else {
+					rawPfx := bePrefix8(rawBytes)
 					for si, se := range layout.strExts {
-						best := local.strCodes[sBase+si]
-						bestPfx := local.strPrefix[sBase+si]
+						bestRaw := local.strCodes[sBase+si]
+						best := bestRaw & dictEvalLocalCodeMask
+						var bestPfx uint64
+						var bestBytes []byte
+						if (bestRaw & dictEvalLocalPfxValid) == 0 {
+							if hasFlat {
+								bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+							} else if dictBytes != nil {
+								bestBytes = dictBytes[best]
+							} else {
+								bestBytes = stringAsReadOnlyBytes(keyCol.Dict[best])
+							}
+							bestPfx = bePrefix8(bestBytes)
+							local.strPrefix[sBase+si] = bestPfx
+							local.strCodes[sBase+si] = best | dictEvalLocalPfxValid
+						} else {
+							bestPfx = local.strPrefix[sBase+si]
+						}
 						if !se.isMax {
 							if rawPfx < bestPfx {
-								local.strCodes[sBase+si] = int32(ci)
+								local.strCodes[sBase+si] = int32(ci) | dictEvalLocalPfxValid
 								local.strPrefix[sBase+si] = rawPfx
 							} else if rawPfx == bestPfx {
-								var bestBytes []byte
-								if hasFlat {
-									bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
-								} else if dictBytes != nil {
-									bestBytes = dictBytes[best]
-								} else {
-									bestBytes = stringAsReadOnlyBytes(keyCol.Dict[best])
+								if bestBytes == nil {
+									if hasFlat {
+										bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+									} else if dictBytes != nil {
+										bestBytes = dictBytes[best]
+									} else {
+										bestBytes = stringAsReadOnlyBytes(keyCol.Dict[best])
+									}
 								}
 								if compareBytesAfterPrefix8(rawBytes, bestBytes) < 0 {
-									local.strCodes[sBase+si] = int32(ci)
+									local.strCodes[sBase+si] = int32(ci) | dictEvalLocalPfxValid
 								}
 							}
 						} else {
 							if rawPfx > bestPfx {
-								local.strCodes[sBase+si] = int32(ci)
+								local.strCodes[sBase+si] = int32(ci) | dictEvalLocalPfxValid
 								local.strPrefix[sBase+si] = rawPfx
 							} else if rawPfx == bestPfx {
-								var bestBytes []byte
-								if hasFlat {
-									bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
-								} else if dictBytes != nil {
-									bestBytes = dictBytes[best]
-								} else {
-									bestBytes = stringAsReadOnlyBytes(keyCol.Dict[best])
+								if bestBytes == nil {
+									if hasFlat {
+										bestBytes = dictArena[dictOffsets[best]:dictOffsets[best+1]]
+									} else if dictBytes != nil {
+										bestBytes = dictBytes[best]
+									} else {
+										bestBytes = stringAsReadOnlyBytes(keyCol.Dict[best])
+									}
 								}
 								if compareBytesAfterPrefix8(rawBytes, bestBytes) > 0 {
-									local.strCodes[sBase+si] = int32(ci)
+									local.strCodes[sBase+si] = int32(ci) | dictEvalLocalPfxValid
 								}
 							}
 						}
@@ -2739,6 +2921,37 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 			if !isFastURLHost {
 				rowArena.Reset()
+			}
+			return nil
+		}
+		if useSparse {
+			for idx, ac := range activeCodes {
+				ci := int(ac)
+				cnt := codeCounts[ci]
+				codeCounts[ci] = 0
+				if idx&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if err := processRegexpCode(ci, cnt); err != nil {
+					return err
+				}
+			}
+			workerCodeCountsDirtyLen[workerID] = 0
+		} else {
+			for ci, cnt := range codeCounts {
+				if cnt == 0 {
+					continue
+				}
+				if ci&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if err := processRegexpCode(ci, cnt); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -2760,9 +2973,10 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 				sc = lScalars[gi*stride : (gi+1)*stride]
 			}
 			if numStr == 1 {
-				best := lStrCodes[gi]
+				bestRaw := lStrCodes[gi]
 				var sb []byte
-				if best >= 0 {
+				if bestRaw >= 0 {
+					best := bestRaw & dictEvalLocalCodeMask
 					if hasFlat {
 						sb = dictArena[dictOffsets[best]:dictOffsets[best+1]]
 					} else if dictBytes != nil {
@@ -2784,11 +2998,12 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			} else if numStr > 0 {
 				sBase := gi * numStr
 				for si := 0; si < numStr; si++ {
-					best := lStrCodes[sBase+si]
-					if best < 0 {
+					bestRaw := lStrCodes[sBase+si]
+					if bestRaw < 0 {
 						recStrs[si] = nil
 						continue
 					}
+					best := bestRaw & dictEvalLocalCodeMask
 					var raw []byte
 					if hasFlat {
 						raw = dictArena[dictOffsets[best]:dictOffsets[best+1]]
@@ -3343,6 +3558,9 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		}
 		for _, se := range layout.strExts {
 			nullTup[1+se.aggIdx] = NullValue()
+		}
+		for _, ai := range layout.sameKeyStrAggIdxs {
+			nullTup[1+ai] = NullValue()
 		}
 		combined = append(combined, nullTup)
 	}

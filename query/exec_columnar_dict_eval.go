@@ -3154,6 +3154,394 @@ func accumulateGlobalDictLenPart(
 	return true, nil
 }
 
+// int64SliceIsConstant reports whether every element in s equals s[0].
+// Uses O(1) first/mid/last rejection followed by a 4x-unrolled XOR-OR scan.
+func int64SliceIsConstant(s []int64) bool {
+	n := len(s)
+	if n <= 1 {
+		return true
+	}
+	first := s[0]
+	if s[n-1] != first || s[n>>1] != first {
+		return false
+	}
+	i := 1
+	for ; i+4 <= n; i += 4 {
+		if (s[i]^first)|(s[i+1]^first)|(s[i+2]^first)|(s[i+3]^first) != 0 {
+			return false
+		}
+	}
+	for ; i < n; i++ {
+		if s[i] != first {
+			return false
+		}
+	}
+	return true
+}
+
+// accumulateConstInt64KeySingleDictLenPart aggregates a part whose non-null
+// int64 GROUP BY key is constant across all rows (Min == Max) and whose
+// aggregates are all COUNT(*) or length(singleDictCol). It avoids hash-table
+// allocation/probing entirely and uses either register-only O(1) length
+// accumulation (when DictRuneLens or flat DictAllASCII is available) or a
+// dictionary code-frequency histogram (computing UTF-8 rune lengths once per
+// unique active dictionary entry).
+func accumulateConstInt64KeySingleDictLenPart(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	plan columnarDictEvalPlan,
+	constKey int64,
+	singleSlot int,
+	filtered bool,
+	matched []int,
+	tbl *arenaGroupTable,
+	scratch *ExecutorScratch,
+) (bool, error) {
+	col := &batch.Columns[singleSlot]
+	if !isDictStringColumn(col, batch.Rows) {
+		return false, nil
+	}
+	dictLen := dictColumnLen(col)
+	numAggs := len(plan.aggs)
+	codes := col.DictCodes
+	uDict := uint64(dictLen)
+	nullable := col.Valid != nil || col.Missing != nil
+	dictRuneLens := col.DictRuneLens
+	hasRuneLens := len(dictRuneLens) >= dictLen
+	if hasRuneLens {
+		dictRuneLens = dictRuneLens[:dictLen]
+	}
+	dictOffsets := col.DictOffsets
+	dictArena := col.DictArena
+	dictBytes := col.DictBytes
+	hasFlat := len(dictOffsets) >= dictLen+1 && dictLen > 0
+	if hasFlat {
+		dictOffsets = dictOffsets[:dictLen+1]
+	}
+	allASCII := !hasRuneLens && col.DictAllASCII
+	validUTF8 := !hasRuneLens && !allASCII && col.DictValidUTF8
+
+	// Check if all length aggregates are SUM/AVG/COUNT (no MIN/MAX) so we can
+	// accumulate in registers without allocating a codeCounts histogram when
+	// O(1) lengths (DictRuneLens or flat DictAllASCII) are available.
+	hasMinMax := false
+	for _, a := range plan.aggs {
+		if a.kind == dictEvalAggLength && (a.op == AggMin || a.op == AggMax) {
+			hasMinMax = true
+			break
+		}
+	}
+
+	var partAggsBuf [8]fastIntAggAccum
+	var partAggs []fastIntAggAccum
+	if numAggs <= len(partAggsBuf) {
+		partAggs = partAggsBuf[:numAggs]
+	} else {
+		partAggs = make([]fastIntAggAccum, numAggs)
+	}
+
+	if !hasMinMax && (hasRuneLens || (allASCII && hasFlat)) && batch.Rows <= 1<<30 {
+		var rowsSeen int64
+		var validCnt int64
+		var sumLen uint64
+		if filtered {
+			rowsSeen = int64(len(matched))
+			if rowsSeen == 0 {
+				return true, nil
+			}
+			if !nullable {
+				if hasRuneLens {
+					for i, r := range matched {
+						if i&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return true, err
+							}
+						}
+						if c := codes[r]; uint64(c) < uint64(len(dictRuneLens)) {
+							sumLen += uint64(dictRuneLens[c])
+							validCnt++
+						}
+					}
+				} else {
+					for i, r := range matched {
+						if i&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return true, err
+							}
+						}
+						if c := codes[r]; uint64(c) < uDict {
+							sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
+							validCnt++
+						}
+					}
+				}
+			} else {
+				for i, r := range matched {
+					if i&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if columnarRowIsNullOrMissing(col, r) {
+						continue
+					}
+					if c := codes[r]; uint64(c) < uDict {
+						if hasRuneLens {
+							sumLen += uint64(dictRuneLens[c])
+						} else {
+							sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
+						}
+						validCnt++
+					}
+				}
+			}
+		} else {
+			vis := batch.Visible
+			if !nullable && vis == nil {
+				rowsSeen = int64(batch.Rows)
+				if rowsSeen == 0 {
+					return true, nil
+				}
+				cSlice := codes[:batch.Rows]
+				if hasRuneLens {
+					for i, c := range cSlice {
+						if i&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return true, err
+							}
+						}
+						if uint64(c) < uint64(len(dictRuneLens)) {
+							sumLen += uint64(dictRuneLens[c])
+							validCnt++
+						}
+					}
+				} else {
+					for i, c := range cSlice {
+						if i&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return true, err
+							}
+						}
+						if uint64(c) < uDict {
+							sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
+							validCnt++
+						}
+					}
+				}
+			} else {
+				for r := 0; r < batch.Rows; r++ {
+					if r&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if vis != nil && !vis[r] {
+						continue
+					}
+					rowsSeen++
+					if nullable && columnarRowIsNullOrMissing(col, r) {
+						continue
+					}
+					if c := codes[r]; uint64(c) < uDict {
+						if hasRuneLens {
+							sumLen += uint64(dictRuneLens[c])
+						} else {
+							sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
+						}
+						validCnt++
+					}
+				}
+				if rowsSeen == 0 {
+					return true, nil
+				}
+			}
+		}
+
+		for ai, a := range plan.aggs {
+			switch a.kind {
+			case dictEvalAggCountStar:
+				partAggs[ai].count = rowsSeen
+			case dictEvalAggLength:
+				switch a.op {
+				case AggCount:
+					partAggs[ai].count = validCnt
+				case AggSum, AggAvg:
+					partAggs[ai] = fastIntAggAccum{count: validCnt, sumLo: sumLen, sumHi: 0}
+				}
+			}
+		}
+	} else {
+		// Dictionary code-frequency histogram path: evaluates UTF-8 rune lengths
+		// (and MIN/MAX) ONCE per unique active dictionary entry.
+		slabBytes := int64(dictLen) * 8
+		if tbl.maxMemBytes > 0 {
+			if slabBytes > tbl.maxMemBytes/2 {
+				return false, nil
+			}
+			if tbl.sharedMem != nil {
+				if tbl.sharedMem.Add(slabBytes) > tbl.maxMemBytes {
+					tbl.sharedMem.Add(-slabBytes)
+					return false, nil
+				}
+				defer tbl.sharedMem.Add(-slabBytes)
+			} else if err := tbl.checkMemory(slabBytes); err != nil {
+				return false, nil
+			}
+		}
+		codeCounts := acquireInt64Slab(dictLen)
+		defer releaseInt64Slab(codeCounts)
+		var rowsSeen int64
+		if filtered {
+			rowsSeen = int64(len(matched))
+			if !nullable {
+				for i, r := range matched {
+					if i&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if c := codes[r]; uint64(c) < uDict {
+						codeCounts[c]++
+					}
+				}
+			} else {
+				for i, r := range matched {
+					if i&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if columnarRowIsNullOrMissing(col, r) {
+						continue
+					}
+					if c := codes[r]; uint64(c) < uDict {
+						codeCounts[c]++
+					}
+				}
+			}
+		} else {
+			vis := batch.Visible
+			if !nullable && vis == nil {
+				rowsSeen = int64(batch.Rows)
+				for i, c := range codes[:batch.Rows] {
+					if i&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if uint64(c) < uDict {
+						codeCounts[c]++
+					}
+				}
+			} else {
+				for r := 0; r < batch.Rows; r++ {
+					if r&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if vis != nil && !vis[r] {
+						continue
+					}
+					rowsSeen++
+					if nullable && columnarRowIsNullOrMissing(col, r) {
+						continue
+					}
+					if c := codes[r]; uint64(c) < uDict {
+						codeCounts[c]++
+					}
+				}
+			}
+		}
+		if rowsSeen == 0 {
+			return true, nil
+		}
+		for ai, a := range plan.aggs {
+			if a.kind == dictEvalAggCountStar {
+				partAggs[ai].count = rowsSeen
+			}
+		}
+		for ci, cnt := range codeCounts {
+			if cnt == 0 {
+				continue
+			}
+			if ci&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			var runeLen int64
+			if hasRuneLens {
+				runeLen = int64(dictRuneLens[ci])
+			} else if allASCII {
+				if hasFlat {
+					runeLen = int64(dictOffsets[ci+1] - dictOffsets[ci])
+				} else if dictBytes != nil {
+					runeLen = int64(len(dictBytes[ci]))
+				} else {
+					runeLen = int64(len(col.Dict[ci]))
+				}
+			} else if validUTF8 {
+				if hasFlat {
+					runeLen = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
+				} else if dictBytes != nil {
+					runeLen = int64(dictRuneCountValidUTF8Bytes(dictBytes[ci]))
+				} else {
+					runeLen = int64(dictRuneCountValidUTF8String(col.Dict[ci]))
+				}
+			} else if hasFlat {
+				runeLen = int64(dictRuneCountBytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
+			} else if dictBytes != nil {
+				runeLen = int64(dictRuneCountBytes(dictBytes[ci]))
+			} else {
+				runeLen = int64(dictRuneCountString(col.Dict[ci]))
+			}
+			for ai, a := range plan.aggs {
+				if a.kind != dictEvalAggLength {
+					continue
+				}
+				acc := &partAggs[ai]
+				switch a.op {
+				case AggCount:
+					acc.count += cnt
+				case AggSum, AggAvg:
+					hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
+					delta := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
+					acc.mergeInt(&delta, a.op)
+				case AggMin:
+					if acc.count == 0 || runeLen < acc.ext {
+						acc.ext = runeLen
+					}
+					acc.count += cnt
+				case AggMax:
+					if acc.count == 0 || runeLen > acc.ext {
+						acc.ext = runeLen
+					}
+					acc.count += cnt
+				}
+			}
+		}
+	}
+
+	scratch.GroupKeys[0] = Int64Value(constKey)
+	entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+	if err != nil {
+		return true, err
+	}
+	aggBase := entryIdx * numAggs
+	for ai, a := range plan.aggs {
+		if err := partAggs[ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
+			return true, err
+		}
+	}
+	if tbl.sharedMem != nil && tbl.memoryUsed() > tbl.accountedBytes {
+		if err := tbl.commitMemory(); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
 // accumulateInt64KeyDictLenPart executes GROUP BY <int64Key> with length(dictCol)
 // and/or int64/COUNT(*) aggregates (e.g. ClickBench Q27:
 // SELECT CounterID, AVG(length(URL)), COUNT(*) FROM hits WHERE URL <> ” GROUP BY CounterID).
@@ -3170,6 +3558,39 @@ func accumulateInt64KeyDictLenPart(
 	if keyCol.Missing != nil && tbl.semantics != NullSemanticsSQL {
 		return false, nil
 	}
+
+	keys := keyCol.Int64s
+	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+
+	// Constant-part Min == Max fast path: when every row in the part shares the
+	// same non-null int64 group key and all aggregates are COUNT(*) or
+	// length(singleDictCol), aggregate directly without hash-table probes or
+	// per-row UTF-8 decoding.
+	if !keyNullable && batch.Rows > 0 && len(keys) >= batch.Rows && int64SliceIsConstant(keys[:batch.Rows]) {
+		singleSlot := -1
+		canConstFast := true
+		for _, a := range plan.aggs {
+			switch a.kind {
+			case dictEvalAggCountStar:
+			case dictEvalAggLength:
+				if singleSlot < 0 {
+					singleSlot = a.colSlot
+				} else if singleSlot != a.colSlot {
+					canConstFast = false
+				}
+			default:
+				canConstFast = false
+			}
+		}
+		if canConstFast && singleSlot >= 0 && singleSlot < len(batch.Columns) {
+			if handled, err := accumulateConstInt64KeySingleDictLenPart(
+				ctx, batch, plan, keys[0], singleSlot, filtered, matched, tbl, scratch,
+			); handled || err != nil {
+				return handled, err
+			}
+		}
+	}
+
 	lenCaches, ok := prepareDictLenCaches(batch, plan, tbl.maxMemBytes)
 	if !ok {
 		return false, nil
@@ -3191,22 +3612,36 @@ func accumulateInt64KeyDictLenPart(
 			return false, nil
 		}
 	}
-	keys := keyCol.Int64s
-	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
 	var hasNullKey bool
 	var nullAggs []fastIntAggAccum
 
 	// Specialized tight inner loop for GROUP BY <non-null int64Key> with
-	// AVG(length(non-null dictCol)) and COUNT(*).
-	if !keyNullable && numAggs == 2 &&
-		plan.aggs[0].kind == dictEvalAggLength && plan.aggs[0].op == AggAvg &&
-		plan.aggs[1].kind == dictEvalAggCountStar {
-		argCol := &batch.Columns[plan.aggs[0].colSlot]
+	// AVG/SUM(length(non-null dictCol)) and optional COUNT(*) (in either order),
+	// with register-buffered run-length accumulation on repeated keys.
+	specLenIdx := -1
+	specCntIdx := -1
+	if !keyNullable && (numAggs == 1 || numAggs == 2) {
+		if numAggs == 1 && plan.aggs[0].kind == dictEvalAggLength && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) {
+			specLenIdx = 0
+		} else if numAggs == 2 {
+			if plan.aggs[0].kind == dictEvalAggLength && (plan.aggs[0].op == AggAvg || plan.aggs[0].op == AggSum) &&
+				plan.aggs[1].kind == dictEvalAggCountStar {
+				specLenIdx = 0
+				specCntIdx = 1
+			} else if plan.aggs[0].kind == dictEvalAggCountStar &&
+				plan.aggs[1].kind == dictEvalAggLength && (plan.aggs[1].op == AggAvg || plan.aggs[1].op == AggSum) {
+				specCntIdx = 0
+				specLenIdx = 1
+			}
+		}
+	}
+	if specLenIdx >= 0 {
+		argCol := &batch.Columns[plan.aggs[specLenIdx].colSlot]
 		if argCol.Valid == nil && argCol.Missing == nil {
 			codes := argCol.DictCodes
 			var cache []uint32
 			if lenCaches != nil {
-				cache = lenCaches[0]
+				cache = lenCaches[specLenIdx]
 			}
 			dictLen := dictColumnLen(argCol)
 			uDict := uint64(dictLen)
@@ -3225,12 +3660,27 @@ func accumulateInt64KeyDictLenPart(
 			allASCII := !hasRuneLens && argCol.DictAllASCII
 			validUTF8 := !hasRuneLens && !allASCII && argCol.DictValidUTF8
 			maxMem := tbl.maxMemBytes
+			lenOp := plan.aggs[specLenIdx].op
+
+			flushRun := func(gi int, runSum uint64, runValid, runTotal int64) {
+				base := gi * numAggs
+				if runValid > 0 {
+					delta := fastIntAggAccum{count: runValid, sumLo: runSum, sumHi: 0}
+					local.aggs[base+specLenIdx].mergeInt(&delta, lenOp)
+				}
+				if specCntIdx >= 0 {
+					local.aggs[base+specCntIdx].count += runTotal
+				}
+			}
+
 			if filtered {
 				var lastKey int64
 				var lastValid bool
 				var lastGroupIdx int
+				var runSum uint64
+				var runValid, runTotal int64
 				switch {
-				case hasRuneLens:
+				case hasRuneLens && len(matched) <= 1<<30:
 					for i, r := range matched {
 						if i&4095 == 0 {
 							if err := ctx.Err(); err != nil {
@@ -3238,12 +3688,13 @@ func accumulateInt64KeyDictLenPart(
 							}
 						}
 						k := keys[r]
-						var gi int
-						if lastValid && k == lastKey {
-							gi = lastGroupIdx
-						} else {
+						if !lastValid || k != lastKey {
+							if lastValid {
+								flushRun(lastGroupIdx, runSum, runValid, runTotal)
+								runSum, runValid, runTotal = 0, 0, 0
+							}
 							prevLen := len(local.keys)
-							gi = local.findOrInsert(k)
+							gi := local.findOrInsert(k)
 							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
 								if err := tbl.checkMemory(local.approxBytes()); err != nil {
 									return true, err
@@ -3253,13 +3704,16 @@ func accumulateInt64KeyDictLenPart(
 							lastValid = true
 							lastGroupIdx = gi
 						}
-						base := gi * 2
 						if c := codes[r]; uint64(c) < uint64(len(dictRuneLens)) {
-							local.aggs[base].addInt(int64(dictRuneLens[c]))
+							runSum += uint64(dictRuneLens[c])
+							runValid++
 						}
-						local.aggs[base+1].count++
+						runTotal++
 					}
-				case allASCII && hasFlat:
+					if lastValid {
+						flushRun(lastGroupIdx, runSum, runValid, runTotal)
+					}
+				case allASCII && hasFlat && len(matched) <= 1<<30:
 					for i, r := range matched {
 						if i&4095 == 0 {
 							if err := ctx.Err(); err != nil {
@@ -3267,12 +3721,13 @@ func accumulateInt64KeyDictLenPart(
 							}
 						}
 						k := keys[r]
-						var gi int
-						if lastValid && k == lastKey {
-							gi = lastGroupIdx
-						} else {
+						if !lastValid || k != lastKey {
+							if lastValid {
+								flushRun(lastGroupIdx, runSum, runValid, runTotal)
+								runSum, runValid, runTotal = 0, 0, 0
+							}
 							prevLen := len(local.keys)
-							gi = local.findOrInsert(k)
+							gi := local.findOrInsert(k)
 							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
 								if err := tbl.checkMemory(local.approxBytes()); err != nil {
 									return true, err
@@ -3282,11 +3737,14 @@ func accumulateInt64KeyDictLenPart(
 							lastValid = true
 							lastGroupIdx = gi
 						}
-						base := gi * 2
 						if c := codes[r]; uint64(c) < uDict {
-							local.aggs[base].addInt(int64(dictOffsets[c+1] - dictOffsets[c]))
+							runSum += uint64(dictOffsets[c+1] - dictOffsets[c])
+							runValid++
 						}
-						local.aggs[base+1].count++
+						runTotal++
+					}
+					if lastValid {
+						flushRun(lastGroupIdx, runSum, runValid, runTotal)
 					}
 				default:
 					for i, r := range matched {
@@ -3311,135 +3769,7 @@ func accumulateInt64KeyDictLenPart(
 							lastValid = true
 							lastGroupIdx = gi
 						}
-						base := gi * 2
-						if c := codes[r]; uint64(c) < uDict {
-							var l int64
-							if allASCII {
-								if dictBytes != nil {
-									l = int64(len(dictBytes[c]))
-								} else {
-									l = int64(len(argCol.Dict[c]))
-								}
-							} else if v := cache[c]; v != 0 {
-								l = int64(v - 1)
-							} else {
-								if validUTF8 {
-									if hasFlat {
-										l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-									} else if dictBytes != nil {
-										l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
-									} else {
-										l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
-									}
-								} else if hasFlat {
-									l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-								} else if dictBytes != nil {
-									l = int64(dictRuneCountBytes(dictBytes[c]))
-								} else {
-									l = int64(dictRuneCountString(argCol.Dict[c]))
-								}
-								if uint64(l) < math.MaxUint32 {
-									cache[c] = uint32(l + 1)
-								}
-							}
-							local.aggs[base].addInt(l)
-						}
-						local.aggs[base+1].count++
-					}
-				}
-			} else {
-				vis := batch.Visible
-				var lastKey int64
-				var lastValid bool
-				var lastGroupIdx int
-				n := batch.Rows
-				if vis == nil && len(keys) >= n && len(codes) >= n && (hasRuneLens || (allASCII && hasFlat)) {
-					kSlice := keys[:n]
-					cSlice := codes[:n]
-					if hasRuneLens {
-						for r, k := range kSlice {
-							if r&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									return true, err
-								}
-							}
-							var gi int
-							if lastValid && k == lastKey {
-								gi = lastGroupIdx
-							} else {
-								prevLen := len(local.keys)
-								gi = local.findOrInsert(k)
-								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-									if err := tbl.checkMemory(local.approxBytes()); err != nil {
-										return true, err
-									}
-								}
-								lastKey = k
-								lastValid = true
-								lastGroupIdx = gi
-							}
-							base := gi * 2
-							if c := cSlice[r]; uint64(c) < uint64(len(dictRuneLens)) {
-								local.aggs[base].addInt(int64(dictRuneLens[c]))
-							}
-							local.aggs[base+1].count++
-						}
-					} else {
-						for r, k := range kSlice {
-							if r&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									return true, err
-								}
-							}
-							var gi int
-							if lastValid && k == lastKey {
-								gi = lastGroupIdx
-							} else {
-								prevLen := len(local.keys)
-								gi = local.findOrInsert(k)
-								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-									if err := tbl.checkMemory(local.approxBytes()); err != nil {
-										return true, err
-									}
-								}
-								lastKey = k
-								lastValid = true
-								lastGroupIdx = gi
-							}
-							base := gi * 2
-							if c := cSlice[r]; uint64(c) < uDict {
-								local.aggs[base].addInt(int64(dictOffsets[c+1] - dictOffsets[c]))
-							}
-							local.aggs[base+1].count++
-						}
-					}
-				} else {
-					for r := 0; r < n; r++ {
-						if r&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-						}
-						if vis != nil && !vis[r] {
-							continue
-						}
-						k := keys[r]
-						var gi int
-						if lastValid && k == lastKey {
-							gi = lastGroupIdx
-						} else {
-							prevLen := len(local.keys)
-							gi = local.findOrInsert(k)
-							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-								if err := tbl.checkMemory(local.approxBytes()); err != nil {
-									return true, err
-								}
-							}
-							lastKey = k
-							lastValid = true
-							lastGroupIdx = gi
-						}
-						base := gi * 2
+						base := gi * numAggs
 						if c := codes[r]; uint64(c) < uDict {
 							var l int64
 							if hasRuneLens {
@@ -3474,9 +3804,155 @@ func accumulateInt64KeyDictLenPart(
 									cache[c] = uint32(l + 1)
 								}
 							}
-							local.aggs[base].addInt(l)
+							local.aggs[base+specLenIdx].addInt(l)
 						}
-						local.aggs[base+1].count++
+						if specCntIdx >= 0 {
+							local.aggs[base+specCntIdx].count++
+						}
+					}
+				}
+			} else {
+				vis := batch.Visible
+				var lastKey int64
+				var lastValid bool
+				var lastGroupIdx int
+				var runSum uint64
+				var runValid, runTotal int64
+				n := batch.Rows
+				if vis == nil && len(keys) >= n && len(codes) >= n && n <= 1<<30 && (hasRuneLens || (allASCII && hasFlat)) {
+					kSlice := keys[:n]
+					cSlice := codes[:n]
+					if hasRuneLens {
+						for r, k := range kSlice {
+							if r&4095 == 0 {
+								if err := ctx.Err(); err != nil {
+									return true, err
+								}
+							}
+							if !lastValid || k != lastKey {
+								if lastValid {
+									flushRun(lastGroupIdx, runSum, runValid, runTotal)
+									runSum, runValid, runTotal = 0, 0, 0
+								}
+								prevLen := len(local.keys)
+								gi := local.findOrInsert(k)
+								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+									if err := tbl.checkMemory(local.approxBytes()); err != nil {
+										return true, err
+									}
+								}
+								lastKey = k
+								lastValid = true
+								lastGroupIdx = gi
+							}
+							if c := cSlice[r]; uint64(c) < uint64(len(dictRuneLens)) {
+								runSum += uint64(dictRuneLens[c])
+								runValid++
+							}
+							runTotal++
+						}
+						if lastValid {
+							flushRun(lastGroupIdx, runSum, runValid, runTotal)
+						}
+					} else {
+						for r, k := range kSlice {
+							if r&4095 == 0 {
+								if err := ctx.Err(); err != nil {
+									return true, err
+								}
+							}
+							if !lastValid || k != lastKey {
+								if lastValid {
+									flushRun(lastGroupIdx, runSum, runValid, runTotal)
+									runSum, runValid, runTotal = 0, 0, 0
+								}
+								prevLen := len(local.keys)
+								gi := local.findOrInsert(k)
+								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+									if err := tbl.checkMemory(local.approxBytes()); err != nil {
+										return true, err
+									}
+								}
+								lastKey = k
+								lastValid = true
+								lastGroupIdx = gi
+							}
+							if c := cSlice[r]; uint64(c) < uDict {
+								runSum += uint64(dictOffsets[c+1] - dictOffsets[c])
+								runValid++
+							}
+							runTotal++
+						}
+						if lastValid {
+							flushRun(lastGroupIdx, runSum, runValid, runTotal)
+						}
+					}
+				} else {
+					for r := 0; r < n; r++ {
+						if r&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return true, err
+							}
+						}
+						if vis != nil && !vis[r] {
+							continue
+						}
+						k := keys[r]
+						var gi int
+						if lastValid && k == lastKey {
+							gi = lastGroupIdx
+						} else {
+							prevLen := len(local.keys)
+							gi = local.findOrInsert(k)
+							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+								if err := tbl.checkMemory(local.approxBytes()); err != nil {
+									return true, err
+								}
+							}
+							lastKey = k
+							lastValid = true
+							lastGroupIdx = gi
+						}
+						base := gi * numAggs
+						if c := codes[r]; uint64(c) < uDict {
+							var l int64
+							if hasRuneLens {
+								l = int64(dictRuneLens[c])
+							} else if allASCII {
+								if hasFlat {
+									l = int64(dictOffsets[c+1] - dictOffsets[c])
+								} else if dictBytes != nil {
+									l = int64(len(dictBytes[c]))
+								} else {
+									l = int64(len(argCol.Dict[c]))
+								}
+							} else if v := cache[c]; v != 0 {
+								l = int64(v - 1)
+							} else {
+								if validUTF8 {
+									if hasFlat {
+										l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+									} else if dictBytes != nil {
+										l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
+									} else {
+										l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
+									}
+								} else if hasFlat {
+									l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+								} else if dictBytes != nil {
+									l = int64(dictRuneCountBytes(dictBytes[c]))
+								} else {
+									l = int64(dictRuneCountString(argCol.Dict[c]))
+								}
+								if uint64(l) < math.MaxUint32 {
+									cache[c] = uint32(l + 1)
+								}
+							}
+							local.aggs[base+specLenIdx].addInt(l)
+						}
+						if specCntIdx >= 0 {
+							local.aggs[base+specCntIdx].count++
+						}
 					}
 				}
 			}

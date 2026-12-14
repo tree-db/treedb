@@ -107,22 +107,44 @@ func assertSlabBudgetInvariants(t *testing.T, cache *leafPageReadCache, phase st
 		t.Fatalf("%s (cap=%d): remainingCOWCerts=%d out of [0,%d]", phase, cache.capacity, remCerts, cap64)
 	}
 	var sumShardRem int64
+	var sumCertRem int64
 	for s := 0; s < leafPageReadCacheSlabShards; s++ {
+		shardCap := int64(cache.slabShardCapacity(s))
 		shard := &cache.slabShards[s]
 		shard.mu.Lock()
-		if shard.remainingPages < 0 || shard.remainingPages > int64(cache.slabShardCapacity(s)) {
+		if shard.remainingPages < 0 || shard.remainingPages > shardCap {
+			shard.mu.Unlock()
 			t.Fatalf("%s (cap=%d shard=%d): remainingPages=%d out of [0,%d]",
-				phase, cache.capacity, s, shard.remainingPages, cache.slabShardCapacity(s))
+				phase, cache.capacity, s, shard.remainingPages, shardCap)
 		}
 		if shard.inflightPages != 0 {
+			shard.mu.Unlock()
 			t.Fatalf("%s (cap=%d shard=%d): leaked inflightPages=%d", phase, cache.capacity, s, shard.inflightPages)
 		}
 		sumShardRem += shard.remainingPages
 		shard.mu.Unlock()
+
+		certShard := &cache.cowCertShards[s]
+		certShard.mu.Lock()
+		if certShard.remainingCerts < 0 || certShard.remainingCerts > shardCap {
+			certShard.mu.Unlock()
+			t.Fatalf("%s (cap=%d shard=%d): remainingCerts=%d out of [0,%d]",
+				phase, cache.capacity, s, certShard.remainingCerts, shardCap)
+		}
+		if certShard.inflightCerts != 0 {
+			certShard.mu.Unlock()
+			t.Fatalf("%s (cap=%d shard=%d): leaked inflightCerts=%d", phase, cache.capacity, s, certShard.inflightCerts)
+		}
+		sumCertRem += certShard.remainingCerts
+		certShard.mu.Unlock()
 	}
 	if sumShardRem != remPages {
 		t.Fatalf("%s (cap=%d): sum(shard.remainingPages)=%d != remainingSlabPages=%d",
 			phase, cache.capacity, sumShardRem, remPages)
+	}
+	if sumCertRem != remCerts {
+		t.Fatalf("%s (cap=%d): sum(certShard.remainingCerts)=%d != remainingCOWCerts=%d",
+			phase, cache.capacity, sumCertRem, remCerts)
 	}
 }
 
@@ -302,6 +324,121 @@ func TestLeafPageReadCacheConcurrentFillEvictAdaptiveAndClear(t *testing.T) {
 			got, ok := cache.get(ptr)
 			if !ok || !bytes.Equal(got, want) {
 				t.Fatalf("post-clear refill failed: ok=%v", ok)
+			}
+		})
+	}
+}
+
+// TestLeafPageReadCacheCOWCertBudgetUnderSmallCapacityConcurrency exercises the
+// exact budget-exhaustion race between admitVerifiedCachedLeafPageWithShape,
+// storeReadMissWithCOWPolicyAndShape, and clearAndReleaseBacking() at small
+// capacities (1 and 4) under 16 concurrent workers, plus the deterministic
+// capacity=1 counterexample where the sole budgeted cert is temporarily held
+// outside bucket.mu while a store completes.
+func TestLeafPageReadCacheCOWCertBudgetUnderSmallCapacityConcurrency(t *testing.T) {
+	limits := valuelog.COWReadLimits{MaxRecordBytes: 64 << 20, MaxRawBytes: 64 << 20, MaxValueBytes: 64 << 20}
+	cert := leafPageCOWShapeCert{
+		shape:    valuelog.COWRecordShape{RecordBytes: 1024, RawBytes: 4096, ValueBytes: 4096, Compressed: true},
+		identity: rootpublication.StableIdentity{Platform: "test", VolumeID: 1, ObjectID: [16]byte{3}, Generation: 1},
+		valid:    true,
+	}
+	pages := make([][]byte, 8)
+	for i := range pages {
+		pages[i] = makeShardedSlabTestPage(byte(0x80 + i))
+	}
+
+	// 1. Deterministic capacity=1 counterexample: hold the sole budgeted cert
+	// out of shard 0 (simulating an in-flight admitVerifiedWithShape), perform a
+	// storeReadMissWithCOWPolicyAndShape while budget is empty, recycle the held
+	// cert, and clearAndReleaseBacking(). Budget must never inflate above 1.
+	t.Run("deterministic_cap1_budget_exhausted_store", func(t *testing.T) {
+		cache := newLeafPageReadCache(1)
+		ptrA := page.LeafLogPtr{FileID: 1, Offset: page.PageSize}
+		ptrB := page.LeafLogPtr{FileID: 1, Offset: 2 * page.PageSize}
+		cache.storeWrite(ptrA, pages[0])
+
+		heldCert, heldGen, fromBudget := cache.allocCOWShapeCertForBucket(0)
+		if !fromBudget || heldCert == nil {
+			t.Fatalf("expected budgeted cert from capacity=1 cache, got cert=%v fromBudget=%v", heldCert, fromBudget)
+		}
+
+		// Two misses to pass probation while the sole cert is held outside.
+		_ = cache.storeReadMissWithCOWPolicyAndShape(ptrB, pages[1], true, true, limits, cert)
+		admitted := cache.storeReadMissWithCOWPolicyAndShape(ptrB, pages[1], true, true, limits, cert)
+		if !admitted {
+			t.Fatal("expected storeReadMissWithCOWPolicyAndShape to succeed without shape cert when cert budget is exhausted")
+		}
+		tbl := cache.ensureTable()
+		if tbl.slots[0].cowCert != nil {
+			t.Fatal("installed unbudgeted cowCert when shard cert budget was exhausted")
+		}
+		var dst [page.PageSize]byte
+		got, _, state, hit := cache.getToWithCOWPolicy(ptrB, dst[:0], true, limits)
+		if !hit || !state.RecordChecksumVerified || !bytes.Equal(got, pages[1]) {
+			t.Fatalf("expected verified hit for ptrB: hit=%v state=%+v", hit, state)
+		}
+
+		// Recycle the held cert (simulating G1 failing key match) and clear.
+		cache.recycleCOWShapeCertForBucket(0, heldCert, heldGen)
+		assertSlabBudgetInvariants(t, cache, "after recycle before clear")
+		cache.clearAndReleaseBacking()
+		assertSlabResetInvariants(t, cache, "after clear")
+	})
+
+	// 2. Concurrent 16-worker stress at capacity=1 and capacity=4.
+	for _, capacity := range []int{1, 4} {
+		t.Run("concurrent_cap_"+string(rune('0'+capacity)), func(t *testing.T) {
+			cache := newLeafPageReadCache(capacity)
+			const workers = 16
+			const iters = 150
+			ptrs := make([]page.LeafLogPtr, 8)
+			for i := range ptrs {
+				ptrs[i] = page.LeafLogPtr{FileID: 11, Offset: uint64((i + 1) * page.PageSize)}
+			}
+
+			for round := 0; round < 3; round++ {
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				var errCount atomic.Int64
+
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func(worker int) {
+						defer wg.Done()
+						<-start
+						for i := 0; i < iters; i++ {
+							idx := (worker + i) % len(ptrs)
+							ptr := ptrs[idx]
+							want := pages[idx]
+							switch (worker + i) % 4 {
+							case 0:
+								cache.storeWrite(ptr, want)
+							case 1:
+								if _, err := admitVerifiedCachedLeafPageWithShape(cache, ptr, want, true, limits, cert); err != nil {
+									errCount.Add(1)
+								}
+							case 2:
+								cache.storeReadMissWithCOWPolicyAndShape(ptr, want, true, true, limits, cert)
+							case 3:
+								if i%8 == 0 {
+									cache.clearAndReleaseBacking()
+								} else {
+									cache.markRecordChecksumVerifiedAndCOWPolicyWithShape(ptr, want, true, true, limits, cert)
+								}
+							}
+						}
+					}(w)
+				}
+
+				close(start)
+				wg.Wait()
+
+				if got := errCount.Load(); got != 0 {
+					t.Fatalf("capacity=%d round=%d: observed %d errors", capacity, round, got)
+				}
+				assertSlabBudgetInvariants(t, cache, "after concurrent stress")
+				cache.clearAndReleaseBacking()
+				assertSlabResetInvariants(t, cache, "after quiescent clear")
 			}
 		})
 	}

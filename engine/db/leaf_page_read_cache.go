@@ -430,10 +430,14 @@ func (c *leafPageReadCache) storeWithRecordChecksumState(ptr page.LeafLogPtr, le
 	bucketIndex := c.bucketIndex(key)
 	bucket := &tbl.buckets[bucketIndex]
 	bucket.mu.Lock()
-	result, _ := c.storeInBucketLocked(tbl, bucketIndex, key, leafPage, recordChecksumVerified, false)
-	c.resetReadMissCandidatesForStoreLocked(tbl, bucketIndex, key, result)
+	result, ok := c.storeInBucketLocked(tbl, bucketIndex, key, leafPage, recordChecksumVerified, false)
+	if ok {
+		c.resetReadMissCandidatesForStoreLocked(tbl, bucketIndex, key, result)
+	}
 	bucket.mu.Unlock()
-	c.recordStore(result, key, recordChecksumVerified)
+	if ok {
+		c.recordStore(result, key, recordChecksumVerified)
+	}
 }
 
 func (c *leafPageReadCache) storeWriteWithRecordChecksumState(ptr page.LeafLogPtr, leafPage []byte, recordChecksumVerified bool) {
@@ -854,21 +858,35 @@ func (c *leafPageReadCache) storeInSelectedSlotAndUnlock(
 		}
 		if buf != nil {
 			if cap(slot.data) < page.PageSize {
-				slot.data = buf
-				c.backingBytes.Add(page.PageSize)
+				if bufFromBudget {
+					slot.data = buf
+					c.backingBytes.Add(page.PageSize)
+				}
 			} else if bufFromBudget {
 				c.recycleBackingPageForBucket(bucketIndex, buf, bufGen)
 			}
 		}
 		if newCert != nil {
 			if slot.cowCert == nil {
-				slot.cowCert = newCert
+				if certBudget {
+					slot.cowCert = newCert
+				}
 			} else if certBudget {
 				c.recycleCOWShapeCertForBucket(bucketIndex, newCert, certGen)
 			}
 		}
 	}
-	result := slot.storeIntoBackingWithCOWPolicyLocked(key, leafPage, recordChecksumVerified, dictionary, limits, cert)
+	if cap(slot.data) < page.PageSize {
+		slot.mu.Unlock()
+		return leafPageReadCacheStoreResult{backingUnavailable: true}, false
+	}
+	// Never allow storeIntoBackingWithCOWPolicyLocked to allocate or install an
+	// unbudgeted shape cert under slot.mu if no budgeted cert was attached.
+	storeCert := cert
+	if slot.cowCert == nil {
+		storeCert = leafPageCOWShapeCert{}
+	}
+	result := slot.storeIntoBackingWithCOWPolicyLocked(key, leafPage, recordChecksumVerified, dictionary, limits, storeCert)
 	slot.mu.Unlock()
 	return result, true
 }
@@ -1036,7 +1054,7 @@ func (c *leafPageReadCache) allocBackingPageForBucket(bucketIndex int) ([]byte, 
 		if shard.remainingPages <= 0 {
 			if shard.inflightPages <= 0 {
 				shard.mu.Unlock()
-				return make([]byte, page.PageSize), 0, false
+				return nil, 0, false
 			}
 			ch := shard.waitCh
 			if ch == nil {
@@ -1059,7 +1077,7 @@ func (c *leafPageReadCache) allocBackingPageForBucket(bucketIndex int) ([]byte, 
 		if reserved <= 0 {
 			if shard.inflightPages <= 0 {
 				shard.mu.Unlock()
-				return make([]byte, page.PageSize), 0, false
+				return nil, 0, false
 			}
 			ch := shard.waitCh
 			if ch == nil {
@@ -1138,7 +1156,11 @@ func (c *leafPageReadCache) recycleBackingPageForBucket(bucketIndex int, buf []b
 func (s *leafPageReadCacheSlot) storeLockedWithRecordChecksumAndCOWPolicy(key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) leafPageReadCacheStoreResult {
 	if cap(s.data) < page.PageSize {
 		if s.owner != nil {
-			s.data, _, _ = s.owner.allocBackingPageForBucket(s.owner.bucketIndex(key))
+			buf, _, fromBudget := s.owner.allocBackingPageForBucket(s.owner.bucketIndex(key))
+			if !fromBudget || cap(buf) < page.PageSize {
+				return leafPageReadCacheStoreResult{backingUnavailable: true}
+			}
+			s.data = buf
 			s.owner.backingBytes.Add(page.PageSize)
 		} else {
 			s.data = make([]byte, page.PageSize)
@@ -1153,7 +1175,11 @@ func (s *leafPageReadCacheSlot) storeWithAllocationPolicyLocked(key leafPageRead
 
 func (s *leafPageReadCacheSlot) storeWithAllocationPolicyAndCOWPolicyLocked(key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, allowAllocation, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) (leafPageReadCacheStoreResult, bool) {
 	if allowAllocation {
-		return s.storeLockedWithRecordChecksumAndCOWPolicy(key, leafPage, recordChecksumVerified, dictionary, limits, cert), true
+		res := s.storeLockedWithRecordChecksumAndCOWPolicy(key, leafPage, recordChecksumVerified, dictionary, limits, cert)
+		if res.backingUnavailable {
+			return res, false
+		}
+		return res, true
 	}
 	if cap(s.data) < page.PageSize {
 		return leafPageReadCacheStoreResult{backingUnavailable: true}, false
@@ -1353,11 +1379,15 @@ func (c *leafPageReadCache) recycleCOWShapeCertForBucket(bucketIndex int, cert *
 func (s *leafPageReadCacheSlot) setCOWShapeCertLocked(cert leafPageCOWShapeCert) {
 	if s.cowCert == nil {
 		if s.owner != nil {
-			s.cowCert, _, _ = s.owner.allocCOWShapeCertForBucket(s.owner.bucketIndex(s.key))
+			// Owned slots must only attach budgeted certs pre-allocated outside
+			// slot.mu; never allocate under slot.mu or fall back to an
+			// unbudgeted heap cert (clearAndReleaseBacking credits every
+			// non-nil slot.cowCert back to remainingCOWCerts). When no cert
+			// was available, leave s.cowCert nil so getVerifiedCOWViewLocked
+			// safely falls back to full inspection.
+			return
 		}
-		if s.cowCert == nil {
-			s.cowCert = new(leafPageCOWShapeCert)
-		}
+		s.cowCert = new(leafPageCOWShapeCert)
 	}
 	*s.cowCert = cert
 }

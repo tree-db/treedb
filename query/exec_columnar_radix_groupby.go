@@ -906,26 +906,27 @@ type radixRec5Cursor struct {
 }
 
 type radixPhase1Worker struct {
-	staging     *radixPhase1Staging
-	zcMeta      *radixPhase1ZeroCopyBufs
-	zeroCopy    bool
-	maxSlab     int
-	bufs        [][]byte
-	counts      []int64
-	flushes     []uint8
-	rec5Cursors []radixRec5Cursor
-	selRows     []int
-	lutScratch  []uint8
-	dictCounts  []int64
-	dictHashes  []uint64
-	dictGen     []uint32
-	dictCurGen  uint32
-	dictActive  []uint32
-	dictAggs    []radixAggState
-	extractVals [2][]int64
-	extractNull [2][]uint8
-	localPreAgg *radixLocalPreAgg
-	scratch     *ExecutorScratch
+	staging           *radixPhase1Staging
+	zcMeta            *radixPhase1ZeroCopyBufs
+	zeroCopy          bool
+	maxSlab           int
+	bufs              [][]byte
+	counts            []int64
+	flushes           []uint8
+	rec5Cursors       []radixRec5Cursor
+	selRows           []int
+	lutScratch        []uint8
+	dictFilterScratch []uint8
+	dictCounts        []int64
+	dictHashes        []uint64
+	dictGen           []uint32
+	dictCurGen        uint32
+	dictActive        []uint32
+	dictAggs          []radixAggState
+	extractVals       [2][]int64
+	extractNull       [2][]uint8
+	localPreAgg       *radixLocalPreAgg
+	scratch           *ExecutorScratch
 }
 
 func (w *radixPhase1Worker) prepareDictHashes(dictLen int, budget int64) (hashes []uint64, gen []uint32, curGen uint32, ok bool) {
@@ -1356,18 +1357,20 @@ func (w *radixPhase1Worker) release() {
 			}
 		}
 	}
+	if cap(w.rec5Cursors) > 0 {
+		clear(w.rec5Cursors[:cap(w.rec5Cursors)])
+	}
 	if w.zcMeta != nil {
 		if cap(w.zcMeta.bufs) <= radixLargeMemPartitions {
 			clear(w.zcMeta.bufs)
-			if len(w.rec5Cursors) > 0 && cap(w.rec5Cursors) <= radixLargeMemPartitions {
-				clear(w.rec5Cursors)
+			if cap(w.rec5Cursors) > 0 && cap(w.rec5Cursors) <= radixLargeMemPartitions {
 				w.zcMeta.rec5Cursors = w.rec5Cursors[:0]
 			}
+			w.rec5Cursors = nil
 			radixPhase1ZeroCopyPool.Put(w.zcMeta)
 		}
 		w.zcMeta = nil
 	}
-	clear(w.rec5Cursors)
 	w.rec5Cursors = nil
 	if w.staging != nil {
 		if cap(w.staging.slab) <= radixMaxPooledStagingSlabBytes {
@@ -10574,10 +10577,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 						pushedDictFilter = true
 					} else {
 						src0 := luts[order[0]]
-						if cap(ws.lutScratch) < len(src0) {
-							ws.lutScratch = make([]uint8, len(src0))
+						if cap(ws.dictFilterScratch) < len(src0) {
+							ws.dictFilterScratch = make([]uint8, len(src0))
 						}
-						lut := ws.lutScratch[:len(src0)]
+						lut := ws.dictFilterScratch[:len(src0)]
 						copy(lut, src0)
 						for oi := 1; oi < len(order); oi++ {
 							other := luts[order[oi]]

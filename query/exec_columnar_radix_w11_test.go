@@ -576,6 +576,117 @@ func TestRadixW11_Scatter5U64CursorParityAndHashQuality(t *testing.T) {
 			}
 		})
 	}
+
+	// Regression test for concurrent cursor pool reuse (no data race on
+	// radixPhase1Worker.release returning rec5Cursors to radixPhase1ZeroCopyPool).
+	t.Run("ConcurrentZeroCopyCursorPoolReuse", func(t *testing.T) {
+		const goroutines = 16
+		const iters = 32
+		const numParts = 128
+		shift := uint(64 - trailingZerosPow2(numParts))
+		var wg sync.WaitGroup
+		wg.Add(goroutines)
+		for g := 0; g < goroutines; g++ {
+			go func() {
+				defer wg.Done()
+				for it := 0; it < iters; it++ {
+					store := newRadixSpillStore(numParts, 0, "")
+					zc := acquireRadixPhase1ZeroCopyBufs(numParts)
+					w := &radixPhase1Worker{
+						zcMeta:   zc,
+						zeroCopy: true,
+						maxSlab:  radixMemSlabTinyBytes,
+						bufs:     zc.bufs,
+						counts:   zc.counts,
+						flushes:  zc.flushes,
+					}
+					if err := w.scatterDenseInt64Pair5U64(ctx, k0s[:256], k1s[:256], v0s[:256], v1s[:256], 0, 256, shift, numParts, store); err != nil {
+						t.Errorf("scatter: %v", err)
+					}
+					if err := w.flushAll(store); err != nil {
+						t.Errorf("flushAll: %v", err)
+					}
+					w.release()
+					store.Close()
+				}
+			}()
+		}
+		wg.Wait()
+	})
+}
+
+func TestRadixW11_SameColDictFilter_ReorderedPredsPreserveSourceLUTs(t *testing.T) {
+	// Regression test: s >= 'b' (4/5 match, backed by ws.lutScratch) AND s < 'c'
+	// (2/5 match, reordered to order[0]) must intersect without overwriting
+	// luts[0] before reading it.
+	vals := []string{"a", "b", "c", "d", "e"}
+	rows := make([]map[string]any, 500)
+	for i := range rows {
+		rows[i] = map[string]any{
+			"URL": vals[i%len(vals)],
+		}
+	}
+	fx := openCB4TestFixture(t, rows)
+	defer fx.close()
+
+	plan := QueryPlan{
+		Filter: And(
+			Bin(OpGte, Field("URL"), Lit(StringValue("b"))),
+			Bin(OpLt, Field("URL"), Lit(StringValue("c"))),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "URL", Expr: Field("URL")}},
+			Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+		},
+		OrderBy: []OrderBySpec{{Expr: Field("URL"), Desc: false}},
+	}
+	want, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2}, true)
+	got, _, tel := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2}, false)
+	if !tel.usedRadix {
+		t.Fatalf("expected radix path")
+	}
+	if len(got) != 1 || got[0].Values[0].Str != "b" || got[0].Values[1].I64 != 100 {
+		t.Fatalf("expected only (b, 100), got=%v want=%v", got, want)
+	}
+	assertRowsExactMatch(t, "same_col_dict_reordered", got, want, true)
+
+	// Also verify direct fallback path where buildActiveDictPredLUTs places
+	// predicate 0's LUT in ws.lutScratch and reorders predicate 1 to order[0].
+	batch := &collections.ProjectedColumnBatch{
+		Rows: 5,
+		Columns: []collections.ProjectedColumnSlice{{
+			Name:      "URL",
+			Kind:      collections.ProjectedColumnString,
+			Dict:      vals,
+			DictCodes: []int32{0, 1, 2, 3, 4},
+		}},
+	}
+	fastFilter := []columnarFastPred{
+		{slotIdx: 0, kind: colPredDictGte, strVal: "b"},
+		{slotIdx: 0, kind: colPredDictLt, strVal: "c"},
+	}
+	var ws radixPhase1Worker
+	luts, order, allTrue, impossible := buildActiveDictPredLUTs(batch, fastFilter, &ws.lutScratch, NullSemanticsSQL)
+	if allTrue || impossible || len(order) != 2 {
+		t.Fatalf("unexpected buildActiveDictPredLUTs result: order=%v allTrue=%v impossible=%v", order, allTrue, impossible)
+	}
+	src0 := luts[order[0]]
+	ws.dictFilterScratch = make([]uint8, len(src0))
+	copy(ws.dictFilterScratch, src0)
+	for oi := 1; oi < len(order); oi++ {
+		other := luts[order[oi]]
+		for ci := range ws.dictFilterScratch {
+			if ws.dictFilterScratch[ci] == 0 || other[ci] == 0 {
+				ws.dictFilterScratch[ci] = 0
+			}
+		}
+	}
+	wantMask := []uint8{0, 1, 0, 0, 0}
+	for ci, wv := range wantMask {
+		if ws.dictFilterScratch[ci] != wv {
+			t.Fatalf("code %d (%q): got %d want %d (full=%v)", ci, vals[ci], ws.dictFilterScratch[ci], wv, ws.dictFilterScratch)
+		}
+	}
 }
 
 func buildRadixW11ColumnCollection(tb testing.TB, parts, rowsPerPart int) (*collections.Collection, *collections.CollectionManager, func()) {

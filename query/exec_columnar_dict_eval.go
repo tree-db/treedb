@@ -30,7 +30,6 @@ func isClickBenchURLHostRegexp(pat string, replBytes []byte) bool {
 const (
 	swarLo01       = uint64(0x0101010101010101)
 	swarSlashMask  = uint64(0x2F2F2F2F2F2F2F2F) // '/'
-	swarNewlnMask  = uint64(0x0A0A0A0A0A0A0A0A) // '\n'
 	urlHTTPPrefix  = uint64('h') | uint64('t')<<8 | uint64('t')<<16 | uint64('p')<<24 | uint64(':')<<32 | uint64('/')<<40 | uint64('/')<<48
 	urlHTTPSPrefix = uint64('h') | uint64('t')<<8 | uint64('t')<<16 | uint64('p')<<24 | uint64('s')<<32 | uint64(':')<<40 | uint64('/')<<48 | uint64('/')<<56
 	urlWWWDotU32   = uint32('w') | uint32('w')<<8 | uint32('w')<<16 | uint32('.')<<24
@@ -55,6 +54,54 @@ const (
 //     '\n': "http://a\nb/c" matches with host "a\nb", while "http://a/b\nc"
 //     does not match.
 //   - UTF-8 and arbitrary non-ASCII bytes are preserved byte-for-byte.
+// extractURLHostBytesNoNewline implements the exact semantics of
+// extractURLHostBytes when the caller has already verified that src contains
+// no '\n' byte (e.g. via a single vectorized bytes.IndexByte(dictArena, '\n')
+// scan across the part's dictionary arena).
+func extractURLHostBytesNoNewline(src []byte) ([]byte, bool) {
+	n := len(src)
+	if n < 9 {
+		return nil, false
+	}
+	w0 := binary.LittleEndian.Uint64(src[:8])
+	var pos int
+	if w0 == urlHTTPSPrefix {
+		if n < 10 {
+			return nil, false
+		}
+		pos = 8
+	} else if w0&0x00FFFFFFFFFFFFFF == urlHTTPPrefix {
+		pos = 7
+	} else {
+		return nil, false
+	}
+
+	// Optional greedy "(?:www\.)?": skip "www." immediately when at least one
+	// non-'/' byte follows (so "http://www./path" backtracks and keeps "www.").
+	if pos+5 < n && binary.LittleEndian.Uint32(src[pos:pos+4]) == urlWWWDotU32 && src[pos+4] != '/' {
+		pos += 4
+	}
+	if src[pos] == '/' {
+		return nil, false
+	}
+
+	// Single tight SWAR scan for the first '/' after host start (avoids
+	// runtime.indexbytebody setup overhead on short hostnames).
+	i := pos + 1
+	for ; i+8 <= n; i += 8 {
+		x := binary.LittleEndian.Uint64(src[i:i+8]) ^ swarSlashMask
+		if m := (x - swarLo01) &^ x & swarHighBitMask; m != 0 {
+			return src[pos : i+(bits.TrailingZeros64(m)>>3)], true
+		}
+	}
+	for ; i < n; i++ {
+		if src[i] == '/' {
+			return src[pos:i], true
+		}
+	}
+	return nil, false
+}
+
 func extractURLHostBytes(src []byte) ([]byte, bool) {
 	// Shortest possible match is "http://a/" (9 bytes).
 	n := len(src)
@@ -75,10 +122,20 @@ func extractURLHostBytes(src []byte) ([]byte, bool) {
 		return nil, false
 	}
 
-	// Single tight SWAR scan for the first '/' after scheme:// (avoids
+	// Optional greedy "(?:www\.)?": only strip "www." when at least one
+	// non-'/' byte follows so ([^/]+) still matches non-empty (e.g.,
+	// "http://www./path" backtracks to host "www.").
+	if pos+5 < n && binary.LittleEndian.Uint32(src[pos:pos+4]) == urlWWWDotU32 && src[pos+4] != '/' {
+		pos += 4
+	}
+	if src[pos] == '/' {
+		return nil, false
+	}
+
+	// Single tight SWAR scan for the first '/' after host start (avoids
 	// runtime.indexbytebody setup overhead on short hostnames).
 	slashPos := -1
-	i := pos
+	i := pos + 1
 	for ; i+8 <= n; i += 8 {
 		x := binary.LittleEndian.Uint64(src[i:i+8]) ^ swarSlashMask
 		if m := (x - swarLo01) &^ x & swarHighBitMask; m != 0 {
@@ -93,39 +150,16 @@ func extractURLHostBytes(src []byte) ([]byte, bool) {
 				break
 			}
 		}
-	}
-	if slashPos <= pos {
-		return nil, false
+		if slashPos < 0 {
+			return nil, false
+		}
 	}
 
 	// RE2 '.' without (?s) matches every rune except '\n', and '$' without (?m)
 	// matches only end-of-text. Any '\n' after the first '/' prevents a match.
-	j := slashPos + 1
-	for ; j+32 <= n; j += 32 {
-		x0 := binary.LittleEndian.Uint64(src[j:j+8]) ^ swarNewlnMask
-		x1 := binary.LittleEndian.Uint64(src[j+8:j+16]) ^ swarNewlnMask
-		x2 := binary.LittleEndian.Uint64(src[j+16:j+24]) ^ swarNewlnMask
-		x3 := binary.LittleEndian.Uint64(src[j+24:j+32]) ^ swarNewlnMask
-		if (((x0-swarLo01)&^x0)|((x1-swarLo01)&^x1)|((x2-swarLo01)&^x2)|((x3-swarLo01)&^x3))&swarHighBitMask != 0 {
-			return nil, false
-		}
-	}
-	for ; j+8 <= n; j += 8 {
-		x := binary.LittleEndian.Uint64(src[j:j+8]) ^ swarNewlnMask
-		if (x-swarLo01)&^x&swarHighBitMask != 0 {
-			return nil, false
-		}
-	}
-	for ; j < n; j++ {
-		if src[j] == '\n' {
-			return nil, false
-		}
-	}
-
-	// Optional greedy "(?:www\.)?": only strip "www." when at least one byte
-	// remains before '/' so ([^/]+) still matches non-empty.
-	if slashPos-pos > 4 && binary.LittleEndian.Uint32(src[pos:pos+4]) == urlWWWDotU32 {
-		pos += 4
+	// bytes.IndexByte uses AVX2/NEON assembly for high-throughput tail scanning.
+	if slashPos+1 < n && bytes.IndexByte(src[slashPos+1:], '\n') >= 0 {
+		return nil, false
 	}
 	return src[pos:slashPos], true
 }
@@ -4315,17 +4349,674 @@ func stringAsReadOnlyBytes(s string) []byte {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
+// ============================================================================
+// 64-Way L2-Partitioned Chunked-Slab Global String COUNT(DISTINCT)
+// ============================================================================
+//
+// Record wire format in each globalStrDistinctPartBuf slab (little-endian):
+//   [0..8)            hash  uint64
+//   [8..12)           len   uint32
+//   [12..12+len)      bytes []byte
+
+const (
+	globalStrDistinctPartBits   = 6
+	globalStrDistinctPartCount  = 1 << globalStrDistinctPartBits // 64 partitions (4 KiB L1d write streams/worker)
+	globalStrDistinctPartShift  = 64 - globalStrDistinctPartBits // top 6 bits: h >> 58
+	globalStrDistinctMaxEntries = 1 << 24                        // 24-bit entry index in 4-byte packed bucket
+	globalStrDistinctCompactMin = 4096
+	globalStrDistinctCompactB   = 512 << 10
+)
+
+type globalStrDistinctEntry struct {
+	hash   uint64
+	off    uint32
+	length uint32
+}
+
+type globalStrDistinctPhase2Set struct {
+	buckets        []uint32 // 0 = empty; (tag8<<24)|idx with tag8 = (h>>50)&0xFF (clamped 0->1)
+	entries        []globalStrDistinctEntry
+	entryChunk     []uint32 // index into zeroCopyChunks
+	zeroCopyChunks [][]byte // immutable Phase-1 slabs alive for current partition
+	limit          int
+	accounted      int64
+}
+
+var globalStrDistinctPhase2SetPool sync.Pool // *globalStrDistinctPhase2Set
+
+func newGlobalStrDistinctPhase2Set(initCap int) *globalStrDistinctPhase2Set {
+	c := 64
+	for c < initCap {
+		c <<= 1
+	}
+	return &globalStrDistinctPhase2Set{
+		buckets: make([]uint32, c),
+		limit:   (c * 7) / 10,
+	}
+}
+
+func acquireGlobalStrDistinctPhase2Set(maxBudget int64) *globalStrDistinctPhase2Set {
+	if p := globalStrDistinctPhase2SetPool.Get(); p != nil {
+		s := p.(*globalStrDistinctPhase2Set)
+		if maxBudget <= 0 || s.approxBytes() <= maxBudget {
+			s.accounted = 0
+			s.reset()
+			return s
+		}
+		globalStrDistinctPhase2SetPool.Put(s)
+	}
+	return newGlobalStrDistinctPhase2Set(64)
+}
+
+func releaseGlobalStrDistinctPhase2Set(s *globalStrDistinctPhase2Set) {
+	if s == nil || s.approxBytes() > maxPooledColumnarSlabBytes {
+		return
+	}
+	clear(s.zeroCopyChunks)
+	s.zeroCopyChunks = s.zeroCopyChunks[:0]
+	s.entries = s.entries[:0]
+	s.entryChunk = s.entryChunk[:0]
+	s.accounted = 0
+	globalStrDistinctPhase2SetPool.Put(s)
+}
+
+func (s *globalStrDistinctPhase2Set) approxBytes() int64 {
+	return int64(len(s.buckets))*4 +
+		int64(cap(s.entries))*16 +
+		int64(cap(s.entryChunk))*4
+}
+
+func (s *globalStrDistinctPhase2Set) reset() {
+	clear(s.buckets)
+	clear(s.zeroCopyChunks)
+	s.zeroCopyChunks = s.zeroCopyChunks[:0]
+	s.entries = s.entries[:0]
+	s.entryChunk = s.entryChunk[:0]
+}
+
+func (s *globalStrDistinctPhase2Set) ensureEmptyCap(wantBuckets, wantEntries int) {
+	if len(s.entries) != 0 {
+		return
+	}
+	if wantBuckets > len(s.buckets) {
+		c := len(s.buckets)
+		if c < 64 {
+			c = 64
+		}
+		for c < wantBuckets {
+			c <<= 1
+		}
+		s.buckets = make([]uint32, c)
+		s.limit = (c * 7) / 10
+	}
+	if wantEntries > cap(s.entries) {
+		s.entries = make([]globalStrDistinctEntry, 0, wantEntries)
+	}
+	if wantEntries > cap(s.entryChunk) {
+		s.entryChunk = make([]uint32, 0, wantEntries)
+	}
+}
+
+func (s *globalStrDistinctPhase2Set) grow() {
+	newCap := len(s.buckets) * 2
+	newBuckets := make([]uint32, newCap)
+	mask := uint64(newCap - 1)
+	for i := range s.entries {
+		h := s.entries[i].hash
+		tagHi := uint32((h>>50)&0xFF) << 24
+		if tagHi == 0 {
+			tagHi = 1 << 24
+		}
+		pos := h & mask
+		for newBuckets[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		newBuckets[pos] = tagHi | uint32(i)
+	}
+	s.buckets = newBuckets
+	s.limit = (newCap * 7) / 10
+}
+
+func (s *globalStrDistinctPhase2Set) projectedBytesAfterInsert() int64 {
+	bLen := int64(len(s.buckets))
+	if len(s.entries) >= s.limit {
+		bLen *= 2
+	}
+	eCap := int64(cap(s.entries))
+	if len(s.entries)+1 > cap(s.entries) {
+		eCap = max(eCap*2, int64(len(s.entries)+1))
+	}
+	cCap := int64(cap(s.entryChunk))
+	if len(s.entryChunk)+1 > cap(s.entryChunk) {
+		cCap = max(cCap*2, int64(len(s.entryChunk)+1))
+	}
+	return bLen*4 + eCap*16 + cCap*4
+}
+
+func (s *globalStrDistinctPhase2Set) consumeChunkZeroCopy(
+	ctx context.Context,
+	cancel *atomic.Bool,
+	chunkIdx uint32,
+	buf []byte,
+	count int,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	buckets := s.buckets
+	entries := s.entries
+	entryChunk := s.entryChunk
+	chunks := s.zeroCopyChunks
+	mask := uint64(len(buckets) - 1)
+	pos := 0
+	for i := 0; i < count; i++ {
+		if i&1023 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				s.entries = entries
+				s.entryChunk = entryChunk
+				return err
+			}
+			if cancel != nil && cancel.Load() {
+				s.entries = entries
+				s.entryChunk = entryChunk
+				return nil
+			}
+		}
+		h := binary.LittleEndian.Uint64(buf[pos : pos+8])
+		blen := binary.LittleEndian.Uint32(buf[pos+8 : pos+12])
+		strStart := pos + 12
+		b := buf[strStart : strStart+int(blen)]
+		pos = strStart + int(blen)
+
+		tagHi := uint32((h>>50)&0xFF) << 24
+		if tagHi == 0 {
+			tagHi = 1 << 24
+		}
+		bpos := h & mask
+		dup := false
+		for {
+			e := buckets[bpos]
+			if e == 0 {
+				break
+			}
+			if d := e ^ tagHi; d < (1 << 24) {
+				idx := int(d)
+				em := entries[idx]
+				if em.hash == h && em.length == blen {
+					if dictEvalBytesEqualSameLen(chunks[entryChunk[idx]][em.off:em.off+blen], b) {
+						dup = true
+						break
+					}
+				}
+			}
+			bpos = (bpos + 1) & mask
+		}
+		if dup {
+			continue
+		}
+
+		if len(entries) >= globalStrDistinctMaxEntries {
+			s.entries = entries
+			s.entryChunk = entryChunk
+			return ErrMemoryLimitExceeded
+		}
+		willGrow := len(entries) >= s.limit || len(entries) >= cap(entries) || len(entryChunk) >= cap(entryChunk)
+		if willGrow {
+			s.entries = entries
+			s.entryChunk = entryChunk
+			if maxMem > 0 && curMem != nil {
+				proj := s.projectedBytesAfterInsert()
+				if proj > s.accounted && curMem.Load()+(proj-s.accounted) > maxMem {
+					return ErrMemoryLimitExceeded
+				}
+			}
+			if len(s.entries) >= s.limit {
+				s.grow()
+				buckets = s.buckets
+				mask = uint64(len(buckets) - 1)
+				bpos = h & mask
+				for buckets[bpos] != 0 {
+					bpos = (bpos + 1) & mask
+				}
+			}
+		}
+		idx := len(entries)
+		buckets[bpos] = tagHi | uint32(idx)
+		entries = append(entries, globalStrDistinctEntry{hash: h, off: uint32(strStart), length: blen})
+		entryChunk = append(entryChunk, chunkIdx)
+		if willGrow && curMem != nil {
+			s.entries = entries
+			s.entryChunk = entryChunk
+			if curB := s.approxBytes(); curB > s.accounted {
+				if !tryReserveAtomicMem(curMem, peakMem, curB-s.accounted, maxMem) {
+					return ErrMemoryLimitExceeded
+				}
+				s.accounted = curB
+			}
+		}
+	}
+	s.entries = entries
+	s.entryChunk = entryChunk
+	return nil
+}
+
+type globalStrDistinctPartBuf struct {
+	buf            []byte
+	curRecs        int
+	curKind        uint8
+	curRaw         any
+	chunks         []dictPooledSlab
+	count          int
+	totalBytes     int
+	capBytes       int64
+	accounted      int64
+	compactedCount int
+	compactedBytes int
+}
+
+func (pb *globalStrDistinctPartBuf) approxBytes() int64 {
+	return pb.capBytes
+}
+
+func (pb *globalStrDistinctPartBuf) projectedBytesAfterAppend(recSize, nextCap int) int64 {
+	if len(pb.buf)+recSize <= cap(pb.buf) {
+		return pb.capBytes
+	}
+	if len(pb.buf) == 0 && cap(pb.buf) > 0 {
+		return pb.capBytes - int64(cap(pb.buf)) + int64(nextCap)
+	}
+	return pb.capBytes + int64(nextCap)
+}
+
+//go:noinline
+func (pb *globalStrDistinctPartBuf) sealAndAllocSlab(wantCap int) {
+	if len(pb.buf) > 0 {
+		pb.chunks = append(pb.chunks, dictPooledSlab{
+			data: pb.buf,
+			recs: pb.curRecs,
+			kind: pb.curKind,
+			raw:  pb.curRaw,
+		})
+	} else if cap(pb.buf) > 0 {
+		pb.capBytes -= int64(cap(pb.buf))
+		releaseDictSlab(pb.curKind, pb.curRaw)
+	}
+	data, kind, raw := acquireDictSlab(wantCap)
+	pb.buf = data
+	pb.curRecs = 0
+	pb.curKind = kind
+	pb.curRaw = raw
+	pb.capBytes += int64(cap(data))
+}
+
+func (pb *globalStrDistinctPartBuf) releaseOverflow(curMem *atomic.Int64) {
+	var freed int64
+	for i := range pb.chunks {
+		freed += int64(cap(pb.chunks[i].data))
+		releaseDictSlab(pb.chunks[i].kind, pb.chunks[i].raw)
+		pb.chunks[i] = dictPooledSlab{}
+	}
+	pb.chunks = pb.chunks[:0]
+	if cap(pb.buf) > dictSlabTier2Size {
+		freed += int64(cap(pb.buf))
+		releaseDictSlab(pb.curKind, pb.curRaw)
+		pb.buf = nil
+		pb.curKind = dictSlabKindNone
+		pb.curRaw = nil
+	} else {
+		pb.buf = pb.buf[:0]
+	}
+	pb.capBytes = int64(cap(pb.buf))
+	if freed > 0 && pb.accounted > pb.capBytes {
+		diff := pb.accounted - pb.capBytes
+		if curMem != nil {
+			curMem.Add(-diff)
+		}
+		pb.accounted = pb.capBytes
+	}
+	pb.curRecs = 0
+	pb.count = 0
+	pb.totalBytes = 0
+	pb.compactedCount = 0
+	pb.compactedBytes = 0
+}
+
+func (pb *globalStrDistinctPartBuf) releaseAll(curMem *atomic.Int64) {
+	for i := range pb.chunks {
+		releaseDictSlab(pb.chunks[i].kind, pb.chunks[i].raw)
+		pb.chunks[i] = dictPooledSlab{}
+	}
+	pb.chunks = pb.chunks[:0]
+	if pb.curRaw != nil {
+		releaseDictSlab(pb.curKind, pb.curRaw)
+	}
+	if pb.accounted > 0 && curMem != nil {
+		curMem.Add(-pb.accounted)
+	}
+	pb.buf = nil
+	pb.curRecs = 0
+	pb.curKind = dictSlabKindNone
+	pb.curRaw = nil
+	pb.count = 0
+	pb.totalBytes = 0
+	pb.capBytes = 0
+	pb.accounted = 0
+	pb.compactedCount = 0
+	pb.compactedBytes = 0
+}
+
+func (pb *globalStrDistinctPartBuf) shrinkToFit() {
+	if pb.count == 0 || pb.totalBytes == 0 {
+		pb.releaseAll(nil)
+		return
+	}
+	if len(pb.buf) == 0 && cap(pb.buf) > 0 {
+		pb.capBytes -= int64(cap(pb.buf))
+		releaseDictSlab(pb.curKind, pb.curRaw)
+		pb.buf = nil
+		pb.curRecs = 0
+		pb.curKind = dictSlabKindNone
+		pb.curRaw = nil
+		return
+	}
+	if cap(pb.buf) > len(pb.buf)+32 {
+		nb := make([]byte, len(pb.buf))
+		copy(nb, pb.buf)
+		pb.capBytes -= int64(cap(pb.buf))
+		releaseDictSlab(pb.curKind, pb.curRaw)
+		pb.buf = nb
+		pb.curKind = dictSlabKindNone
+		pb.curRaw = nil
+		pb.capBytes += int64(cap(nb))
+	}
+}
+
+func (pb *globalStrDistinctPartBuf) appendInline(h uint64, b []byte, recSize int) {
+	oldLen := len(pb.buf)
+	need := oldLen + recSize
+	pb.buf = pb.buf[:need]
+	dst := pb.buf[oldLen:need]
+	_ = dst[recSize-1]
+	binary.LittleEndian.PutUint64(dst[0:8], h)
+	binary.LittleEndian.PutUint32(dst[8:12], uint32(len(b)))
+	copyShortNonOverlapping(dst[12:], b)
+	pb.curRecs++
+	pb.count++
+	pb.totalBytes += recSize
+}
+
+func (pb *globalStrDistinctPartBuf) appendChunked(h uint64, b []byte, recSize, wantCap int) {
+	if len(pb.buf)+recSize > cap(pb.buf) {
+		if wantCap < recSize {
+			wantCap = recSize
+		}
+		pb.sealAndAllocSlab(wantCap)
+	}
+	pb.appendInline(h, b, recSize)
+}
+
+func globalStrChunkContains(buf []byte, recs int, h uint64, b []byte) bool {
+	blen := uint32(len(b))
+	pos := 0
+	for i := 0; i < recs; i++ {
+		eh := binary.LittleEndian.Uint64(buf[pos : pos+8])
+		el := binary.LittleEndian.Uint32(buf[pos+8 : pos+12])
+		start := pos + 12
+		if eh == h && el == blen && dictEvalBytesEqualSameLen(buf[start:start+int(el)], b) {
+			return true
+		}
+		pos = start + int(el)
+	}
+	return false
+}
+
+func (pb *globalStrDistinctPartBuf) contains(h uint64, b []byte) bool {
+	for i := range pb.chunks {
+		if globalStrChunkContains(pb.chunks[i].data, pb.chunks[i].recs, h, b) {
+			return true
+		}
+	}
+	if pb.curRecs > 0 {
+		return globalStrChunkContains(pb.buf, pb.curRecs, h, b)
+	}
+	return false
+}
+
+// compactSingleBufZeroAlloc deduplicates a small single-slab buffer in place
+// with zero scratch allocations (used under tiny MaxMemoryBytes budgets).
+func (pb *globalStrDistinctPartBuf) compactSingleBufZeroAlloc() {
+	if len(pb.chunks) != 0 || pb.curRecs <= 1 {
+		pb.compactedCount = pb.count
+		pb.compactedBytes = pb.totalBytes
+		return
+	}
+	buf := pb.buf
+	writeCount := 0
+	writePos := 0
+	readPos := 0
+	for i := 0; i < pb.curRecs; i++ {
+		h := binary.LittleEndian.Uint64(buf[readPos : readPos+8])
+		l := binary.LittleEndian.Uint32(buf[readPos+8 : readPos+12])
+		recSize := 12 + int(l)
+		curBytes := buf[readPos+12 : readPos+recSize]
+		if globalStrChunkContains(buf, writeCount, h, curBytes) {
+			readPos += recSize
+			continue
+		}
+		if writePos != readPos {
+			copy(buf[writePos:writePos+recSize], buf[readPos:readPos+recSize])
+		}
+		writePos += recSize
+		writeCount++
+		readPos += recSize
+	}
+	pb.buf = buf[:writePos]
+	pb.curRecs = writeCount
+	pb.count = writeCount
+	pb.totalBytes = writePos
+	pb.compactedCount = writeCount
+	pb.compactedBytes = writePos
+}
+
+func (pb *globalStrDistinctPartBuf) compactInPlace(
+	compSet *globalStrDistinctPhase2Set,
+	minSlabCap, maxSlabCap int,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	if pb.count <= 1 || pb.count <= pb.compactedCount {
+		pb.compactedCount = pb.count
+		pb.compactedBytes = pb.totalBytes
+		return nil
+	}
+	if len(pb.chunks) == 0 && (pb.count <= 64 || compSet == nil) {
+		pb.compactSingleBufZeroAlloc()
+		return nil
+	}
+	if compSet == nil {
+		return nil
+	}
+	compSet.reset()
+	for i := range pb.chunks {
+		ch := &pb.chunks[i]
+		if ch.recs == 0 {
+			continue
+		}
+		cIdx := uint32(len(compSet.zeroCopyChunks))
+		compSet.zeroCopyChunks = append(compSet.zeroCopyChunks, ch.data)
+		if err := compSet.consumeChunkZeroCopy(nil, nil, cIdx, ch.data, ch.recs, maxMem, curMem, peakMem); err != nil {
+			clear(compSet.zeroCopyChunks)
+			compSet.zeroCopyChunks = compSet.zeroCopyChunks[:0]
+			if len(pb.chunks) == 0 {
+				pb.compactSingleBufZeroAlloc()
+				return nil
+			}
+			return err
+		}
+	}
+	if pb.curRecs > 0 {
+		cIdx := uint32(len(compSet.zeroCopyChunks))
+		compSet.zeroCopyChunks = append(compSet.zeroCopyChunks, pb.buf)
+		if err := compSet.consumeChunkZeroCopy(nil, nil, cIdx, pb.buf, pb.curRecs, maxMem, curMem, peakMem); err != nil {
+			clear(compSet.zeroCopyChunks)
+			compSet.zeroCopyChunks = compSet.zeroCopyChunks[:0]
+			if len(pb.chunks) == 0 {
+				pb.compactSingleBufZeroAlloc()
+				return nil
+			}
+			return err
+		}
+	}
+
+	oldChunks := pb.chunks
+	oldCurKind := pb.curKind
+	oldCurRaw := pb.curRaw
+	oldAccounted := pb.accounted
+
+	var fresh globalStrDistinctPartBuf
+	for i := range compSet.entries {
+		em := compSet.entries[i]
+		b := compSet.zeroCopyChunks[compSet.entryChunk[i]][em.off : em.off+em.length]
+		recSize := 12 + len(b)
+		wantCap := 0
+		if len(fresh.buf)+recSize > cap(fresh.buf) {
+			var curVal int64
+			if curMem != nil {
+				curVal = curMem.Load()
+			}
+			wantCap = chooseNextDictSlabCap(len(fresh.chunks), cap(fresh.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+		}
+		fresh.appendChunked(em.hash, b, recSize, wantCap)
+	}
+	clear(compSet.zeroCopyChunks)
+	compSet.zeroCopyChunks = compSet.zeroCopyChunks[:0]
+
+	for i := range oldChunks {
+		releaseDictSlab(oldChunks[i].kind, oldChunks[i].raw)
+		oldChunks[i] = dictPooledSlab{}
+	}
+	if oldCurRaw != nil {
+		releaseDictSlab(oldCurKind, oldCurRaw)
+	}
+
+	fresh.compactedCount = fresh.count
+	fresh.compactedBytes = fresh.totalBytes
+	fresh.accounted = oldAccounted
+	*pb = fresh
+	if curMem != nil && oldAccounted > 0 && pb.capBytes != pb.accounted {
+		delta := pb.capBytes - pb.accounted
+		if delta < 0 {
+			curMem.Add(delta)
+			pb.accounted = pb.capBytes
+		} else if tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
+			pb.accounted = pb.capBytes
+		}
+	}
+	return nil
+}
+
+type globalStrDistinctWorkerParts struct {
+	parts          [globalStrDistinctPartCount]globalStrDistinctPartBuf
+	cachedCapBytes int64
+}
+
+var globalStrDistinctWorkerPartsPool sync.Pool // *globalStrDistinctWorkerParts
+
+func acquireGlobalStrDistinctWorkerParts(perWorkerMemCap int64) *globalStrDistinctWorkerParts {
+	if p := globalStrDistinctWorkerPartsPool.Get(); p != nil {
+		wp := p.(*globalStrDistinctWorkerParts)
+		var sum int64
+		for i := range wp.parts {
+			pb := &wp.parts[i]
+			pb.buf = pb.buf[:0]
+			pb.curRecs = 0
+			pb.count = 0
+			pb.totalBytes = 0
+			pb.compactedCount = 0
+			pb.compactedBytes = 0
+			pb.capBytes = int64(cap(pb.buf))
+			if perWorkerMemCap > 0 && sum+pb.capBytes > perWorkerMemCap {
+				pb.releaseAll(nil)
+				continue
+			}
+			pb.accounted = pb.capBytes
+			sum += pb.capBytes
+		}
+		wp.cachedCapBytes = sum
+		return wp
+	}
+	return &globalStrDistinctWorkerParts{}
+}
+
+func releaseGlobalStrDistinctWorkerParts(wp *globalStrDistinctWorkerParts, curMem *atomic.Int64) {
+	if wp == nil {
+		return
+	}
+	var total int64
+	for i := range wp.parts {
+		pb := &wp.parts[i]
+		if pb.accounted > 0 && curMem != nil {
+			curMem.Add(-pb.accounted)
+			pb.accounted = 0
+		}
+		pb.releaseOverflow(nil)
+		if total+pb.capBytes > maxPooledDictEvalWorkerB {
+			pb.releaseAll(nil)
+			continue
+		}
+		total += pb.capBytes
+	}
+	wp.cachedCapBytes = total
+	globalStrDistinctWorkerPartsPool.Put(wp)
+}
+
+var globalStrNewCodesPool sync.Pool // *[]uint32
+
+func acquireGlobalStrNewCodesSlab(minCap int) []uint32 {
+	if p := globalStrNewCodesPool.Get(); p != nil {
+		s := *p.(*[]uint32)
+		if cap(s) >= minCap {
+			return s[:0]
+		}
+		if cap(s) <= maxPooledColumnarSlabBytes/4 {
+			globalStrNewCodesPool.Put(p)
+		}
+	}
+	c := 256
+	for c < minCap {
+		c <<= 1
+	}
+	return make([]uint32, 0, c)
+}
+
+func releaseGlobalStrNewCodesSlab(s []uint32) {
+	if cap(s) == 0 || cap(s) > maxPooledColumnarSlabBytes/4 {
+		return
+	}
+	s = s[:0]
+	globalStrNewCodesPool.Put(&s)
+}
+
+type globalStrDistinctPartTracker struct {
+	hasLast bool
+	gen     uint64
+	partID  uint64
+	partIdx int
+	dictLen int
+}
+
 // tryExecColumnarGlobalStringCountDistinct executes unfiltered or fast-filtered
 // `SELECT COUNT(DISTINCT stringCol) FROM ...` directly over dictionary codes
-// using a lock-free 2-phase 256-partition architecture (zero mutexes):
-//   - Phase 1: parallel scan workers mark a compact per-part []uint8 seenCode
-//     bitmap (respecting batch.Visible and NULL/Missing), short-circuit empty
-//     string "" via an atomic.Bool, and emit active unique dict (hash, bytes)
-//     into 256 private pooled partition buffers (routed by top 8 bits h >> 56).
-//   - Phase 2: workers independently claim non-empty partitions 0..255 via an
-//     atomic counter and deduplicate each partition into a private reusable
-//     flat, pointer-free bytesOpenSet with zero locks, honoring MaxMemoryBytes
-//     and MaxScanDocs throughout both phases.
+// using a lock-free 2-phase 64-way L2-partitioned chunked-slab architecture:
+//   - Phase 1: parallel zero-copy granule scan (ZeroCopyGranules when
+//     unfiltered, PreFilterGranule when filtered) maintains a per-part seen
+//     bitmap across granules so each unique dict code in a part is hashed with
+//     xxh3.Hash and scattered AT MOST ONCE into 64 L1d-resident pooled fixed-size
+//     slab streams (h >> 58), short-circuiting empty string "" via atomic.Bool.
+//   - Phase 2: workers dynamically claim non-empty partitions largest-first and
+//     deduplicate directly over immutable Phase-1 slabs in a pooled 4-byte-bucket
+//     zero-copy hash set (zero string copies), releasing each partition's slabs
+//     immediately after counting while strictly honoring MaxMemoryBytes and
+//     MaxScanDocs throughout both phases.
 func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	ctx context.Context,
 	workers int,
@@ -4359,6 +5050,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		workers = 1
 	}
 	colSlot := agg.fastSlot
+	pressureWatermark := (maxMem * 3) / 4
+	tinyBudget := maxMem > 0 && maxMem < 1<<20
+	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, globalStrDistinctPartCount, maxMem)
 
 	var (
 		scanCount        atomic.Int64
@@ -4367,171 +5061,204 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		hasEmpty         atomic.Bool
 		fallbackNeeded   atomic.Bool
 		workerSeen       = make([][]uint8, workers)
+		workerNewCodes   = make([][]uint32, workers)
+		workerPartTrack  = make([]globalStrDistinctPartTracker, workers)
 		workerSelRows    = make([][]int, workers)
 		workerLutScratch = make([][]uint8, workers)
-		workerBufs       = make([]*distinctWorkerPartBufs, workers)
-		workerCompactors = make([]partBufCompactor, workers)
+		workerParts      = make([]*globalStrDistinctWorkerParts, workers)
+		workerCompSets   = make([]*globalStrDistinctPhase2Set, workers)
 	)
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {
-		perWorkerPoolCap = maxMem / (int64(workers) * 4)
-		if perWorkerPoolCap < 1 {
-			perWorkerPoolCap = 1
-		}
+		perWorkerPoolCap = max(maxMem/(int64(workers)*2), 1)
 	}
 	for w := 0; w < workers; w++ {
-		if maxMem > 0 && maxMem < 4<<20 {
-			// Under tight memory budgets, avoid borrowing pooled buffers with
-			// pre-allocated capacity in unused partitions.
-			workerBufs[w] = &distinctWorkerPartBufs{}
+		if tinyBudget {
+			workerParts[w] = &globalStrDistinctWorkerParts{}
 			continue
 		}
-		wb := acquireDistinctWorkerPartBufs(perWorkerPoolCap)
-		workerBufs[w] = wb
-		if wb.cachedCapBytes > 0 {
-			if !tryReserveAtomicMem(&curMem, &peakMem, wb.cachedCapBytes, maxMem) {
-				releaseDistinctWorkerPartBufs(wb)
-				workerBufs[w] = &distinctWorkerPartBufs{}
+		wp := acquireGlobalStrDistinctWorkerParts(perWorkerPoolCap)
+		workerParts[w] = wp
+		if wp.cachedCapBytes > 0 {
+			if !tryReserveAtomicMem(&curMem, &peakMem, wp.cachedCapBytes, maxMem) {
+				releaseGlobalStrDistinctWorkerParts(wp, nil)
+				workerParts[w] = &globalStrDistinctWorkerParts{}
 			}
 		}
 	}
-	defer func() {
-		for w := range workerCompactors {
-			workerCompactors[w].release(&curMem)
+
+	releaseCompSet := func(w int) {
+		if s := workerCompSets[w]; s != nil {
+			if s.accounted > 0 {
+				curMem.Add(-s.accounted)
+				s.accounted = 0
+			}
+			releaseGlobalStrDistinctPhase2Set(s)
+			workerCompSets[w] = nil
 		}
-		for w := range workerBufs {
-			releaseDistinctWorkerPartBufs(workerBufs[w])
-			workerBufs[w] = nil
+	}
+
+	defer func() {
+		for w := range workerCompSets {
+			releaseCompSet(w)
+		}
+		for w := range workerSeen {
+			if workerSeen[w] != nil {
+				releaseUint8Slab(workerSeen[w])
+				workerSeen[w] = nil
+			}
+		}
+		for w := range workerNewCodes {
+			if workerNewCodes[w] != nil {
+				releaseGlobalStrNewCodesSlab(workerNewCodes[w])
+				workerNewCodes[w] = nil
+			}
+		}
+		for w := range workerParts {
+			releaseGlobalStrDistinctWorkerParts(workerParts[w], &curMem)
+			workerParts[w] = nil
 		}
 	}()
 
-	appendPartitioned := func(workerID int, wb *distinctWorkerPartBufs, b []byte) error {
-		if len(b) == 0 {
-			hasEmpty.Store(true)
-			return nil
+	getCompSet := func(w int) *globalStrDistinctPhase2Set {
+		if s := workerCompSets[w]; s != nil {
+			return s
 		}
-		if uint64(len(b)) > math.MaxUint32 {
-			return ErrMemoryLimitExceeded
+		var capBudget int64
+		if maxMem > 0 {
+			capBudget = max(maxMem/int64(workers*4), 1)
 		}
-		h := xxh3.Hash(b)
-		pb := &wb.parts[h>>56]
-		// Lock-free fast path when partition buffer already has spare capacity.
-		if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
-			pb.hashes = append(pb.hashes, h)
-			pb.lens = append(pb.lens, uint32(len(b)))
-			pb.arena = append(pb.arena, b...)
-			return nil
-		}
-		// Proactively deduplicate pb in place before growing once it has
-		// accumulated enough uncompacted entries/bytes so Phase 1 memory stays
-		// O(unique) independent of total rows or part count.
-		comp := &workerCompactors[workerID]
-		tightBudget := maxMem > 0 && (maxMem < 256<<10 || curMem.Load() >= maxMem/4)
-		uncompItems := len(pb.hashes) - pb.compactedCount
-		uncompArena := len(pb.arena) - pb.compactedArenaBytes
-		if uncompItems >= max(distinctPartCompactMinItems, pb.compactedCount) ||
-			uncompArena >= max(distinctPartCompactMinArena, pb.compactedArenaBytes) ||
-			(tightBudget && uncompItems > 0) {
-			pb.compactInPlace(comp, maxMem, &curMem, &peakMem)
-			if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
-				pb.hashes = append(pb.hashes, h)
-				pb.lens = append(pb.lens, uint32(len(b)))
-				pb.arena = append(pb.arena, b...)
+		s := acquireGlobalStrDistinctPhase2Set(capBudget)
+		initB := s.approxBytes()
+		if !tryReserveAtomicMem(&curMem, &peakMem, initB, maxMem) {
+			if initB > 256 {
+				releaseGlobalStrDistinctPhase2Set(s)
+				s = newGlobalStrDistinctPhase2Set(64)
+				initB = s.approxBytes()
+				if !tryReserveAtomicMem(&curMem, &peakMem, initB, maxMem) {
+					return nil
+				}
+			} else {
 				return nil
 			}
 		}
-		if tightBudget && len(pb.hashes) <= 64 && pb.contains(h, b) {
+		s.accounted = initB
+		workerCompSets[w] = s
+		return s
+	}
+
+	compactAllWorkerParts := func(workerID int, wp *globalStrDistinctWorkerParts, skipPart int) error {
+		compSet := getCompSet(workerID)
+		compactOne := func(pi int) error {
+			opb := &wp.parts[pi]
+			if opb.count > opb.compactedCount {
+				_ = opb.compactInPlace(compSet, minSlabCap, maxSlabCap, maxMem, &curMem, &peakMem)
+			}
+			opb.shrinkToFit()
+			nb := opb.approxBytes()
+			if nb < opb.accounted {
+				curMem.Add(nb - opb.accounted)
+				opb.accounted = nb
+			} else if nb > opb.accounted {
+				if !tryReserveAtomicMem(&curMem, &peakMem, nb-opb.accounted, maxMem) {
+					return ErrMemoryLimitExceeded
+				}
+				opb.accounted = nb
+			}
 			return nil
 		}
-		compactAllWorkerParts := func(wb *distinctWorkerPartBufs, comp *partBufCompactor, skipPart int) error {
-			for pi := range wb.parts {
-				if pi == skipPart {
-					continue
-				}
-				opb := &wb.parts[pi]
-				if len(opb.hashes) > opb.compactedCount {
-					opb.compactInPlace(comp, maxMem, &curMem, &peakMem)
-				}
-				opb.shrinkToFit()
-				nb := opb.approxBytes()
-				if nb < opb.accounted {
-					curMem.Add(nb - opb.accounted)
-					opb.accounted = nb
-				} else if nb > opb.accounted {
-					if !tryReserveAtomicMem(&curMem, &peakMem, nb-opb.accounted, maxMem) {
-						comp.release(&curMem)
-						return ErrMemoryLimitExceeded
-					}
-					opb.accounted = nb
-				}
+		for pi := range wp.parts {
+			if pi == skipPart {
+				continue
 			}
-			// Release compactor scratch immediately under memory pressure so
-			// its accounting does not crowd out distinct data or Phase 2.
-			comp.release(&curMem)
-			if skipPart >= 0 {
-				opb := &wb.parts[skipPart]
-				if len(opb.hashes) > opb.compactedCount {
-					opb.compactInPlace(comp, maxMem, &curMem, &peakMem)
-					comp.release(&curMem)
-				}
-				opb.shrinkToFit()
-				nb := opb.approxBytes()
-				if nb < opb.accounted {
-					curMem.Add(nb - opb.accounted)
-					opb.accounted = nb
-				} else if nb > opb.accounted {
-					if !tryReserveAtomicMem(&curMem, &peakMem, nb-opb.accounted, maxMem) {
-						return ErrMemoryLimitExceeded
-					}
-					opb.accounted = nb
-				}
+			if err := compactOne(pi); err != nil {
+				releaseCompSet(workerID)
+				return err
 			}
+		}
+		releaseCompSet(workerID)
+		if skipPart >= 0 {
+			compSet = getCompSet(workerID)
+			if err := compactOne(skipPart); err != nil {
+				releaseCompSet(workerID)
+				return err
+			}
+			releaseCompSet(workerID)
+		}
+		return nil
+	}
+
+	appendPartitionedSlow := func(workerID int, wp *globalStrDistinctWorkerParts, partIdx int, h uint64, b []byte, recSize int) error {
+		pb := &wp.parts[partIdx]
+		tightBudget := maxMem > 0 && (tinyBudget || curMem.Load() >= pressureWatermark)
+		uncompItems := pb.count - pb.compactedCount
+		uncompBytes := pb.totalBytes - pb.compactedBytes
+		if uncompItems >= max(globalStrDistinctCompactMin, pb.compactedCount) ||
+			uncompBytes >= max(globalStrDistinctCompactB, pb.compactedBytes) ||
+			(tightBudget && uncompItems > 0) {
+			var compSet *globalStrDistinctPhase2Set
+			if len(pb.chunks) > 0 || pb.count > 64 {
+				compSet = getCompSet(workerID)
+			}
+			_ = pb.compactInPlace(compSet, minSlabCap, maxSlabCap, maxMem, &curMem, &peakMem)
+			if tightBudget {
+				releaseCompSet(workerID)
+			}
+			if len(pb.buf)+recSize <= cap(pb.buf) {
+				pb.appendInline(h, b, recSize)
+				return nil
+			}
+		}
+		if tightBudget && pb.count <= 64 && pb.contains(h, b) {
 			return nil
 		}
 
-		// Under MaxMemoryBytes pressure, deduplicate and reclaim spare staging
-		// capacity across this worker's partitions before growing or failing.
-		partIdx := int(h >> 56)
+		var curVal int64
 		if maxMem > 0 {
-			proj := pb.projectedBytesAfterAppend(len(b))
-			if proj > pb.accounted && curMem.Load()+(proj-pb.accounted) > maxMem {
-				if len(pb.hashes) > pb.compactedCount {
-					pb.compactInPlace(comp, maxMem, &curMem, &peakMem)
-					if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
-						pb.hashes = append(pb.hashes, h)
-						pb.lens = append(pb.lens, uint32(len(b)))
-						pb.arena = append(pb.arena, b...)
+			curVal = curMem.Load()
+		}
+		wantCap := chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+
+		if maxMem > 0 {
+			proj := pb.projectedBytesAfterAppend(recSize, wantCap)
+			if proj > pb.accounted && curVal+(proj-pb.accounted) > maxMem {
+				if pb.count > pb.compactedCount {
+					var compSet *globalStrDistinctPhase2Set
+					if len(pb.chunks) > 0 || pb.count > 64 {
+						compSet = getCompSet(workerID)
+					}
+					_ = pb.compactInPlace(compSet, minSlabCap, maxSlabCap, maxMem, &curMem, &peakMem)
+					releaseCompSet(workerID)
+					if len(pb.buf)+recSize <= cap(pb.buf) {
+						pb.appendInline(h, b, recSize)
 						return nil
 					}
 				}
 				if pb.contains(h, b) {
 					return nil
 				}
-				if err := compactAllWorkerParts(wb, comp, partIdx); err != nil {
+				if err := compactAllWorkerParts(workerID, wp, partIdx); err != nil {
 					return err
 				}
-				if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
-					pb.hashes = append(pb.hashes, h)
-					pb.lens = append(pb.lens, uint32(len(b)))
-					pb.arena = append(pb.arena, b...)
+				if len(pb.buf)+recSize <= cap(pb.buf) {
+					pb.appendInline(h, b, recSize)
 					return nil
 				}
-				proj = pb.projectedBytesAfterAppend(len(b))
-				if proj > pb.accounted && curMem.Load()+(proj-pb.accounted) > maxMem {
+				curVal = curMem.Load()
+				wantCap = chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+				proj = pb.projectedBytesAfterAppend(recSize, wantCap)
+				if proj > pb.accounted && curVal+(proj-pb.accounted) > maxMem {
 					return ErrMemoryLimitExceeded
 				}
 			}
 		}
-		pb.hashes = append(pb.hashes, h)
-		pb.lens = append(pb.lens, uint32(len(b)))
-		pb.arena = append(pb.arena, b...)
+
+		pb.appendChunked(h, b, recSize, wantCap)
 		curBytes := pb.approxBytes()
 		if curBytes > pb.accounted {
 			delta := curBytes - pb.accounted
 			if !tryReserveAtomicMem(&curMem, &peakMem, delta, maxMem) {
-				// Actual Go slice growth (size-class rounding) exceeded projected
-				// headroom: compact and shrink this worker's buffers before failing.
-				if err := compactAllWorkerParts(wb, comp, partIdx); err != nil {
+				if err := compactAllWorkerParts(workerID, wp, partIdx); err != nil {
 					return err
 				}
 				return nil
@@ -4541,7 +5268,26 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		return nil
 	}
 
-	// Phase 1: lock-free parallel columnar scan & 256-way hash partitioning.
+	appendPartitioned := func(workerID int, wp *globalStrDistinctWorkerParts, b []byte) error {
+		if len(b) == 0 {
+			hasEmpty.Store(true)
+			return nil
+		}
+		if uint64(len(b)) > math.MaxUint32-12 {
+			return ErrMemoryLimitExceeded
+		}
+		h := xxh3.Hash(b)
+		partIdx := int(h >> globalStrDistinctPartShift)
+		pb := &wp.parts[partIdx]
+		recSize := 12 + len(b)
+		if len(pb.buf)+recSize <= cap(pb.buf) {
+			pb.appendInline(h, b, recSize)
+			return nil
+		}
+		return appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize)
+	}
+
+	// Phase 1: lock-free parallel zero-copy scan & 64-way chunked hash partitioning.
 	var filterOnlyCols []bool
 	if hasFastFilter && len(zonePreds) > 0 {
 		nonFilterSlots := map[int]bool{colSlot: true}
@@ -4551,15 +5297,19 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	if hasFastFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 	}
-	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
-		PreFilterColumns:              preFilter.preFilterColumns(),
-		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil),
-	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		ZeroCopyGranules:              preFilter == nil,
+	}
+	if preFilter != nil {
+		scanOpts.PreFilterColumns = preFilter.preFilterColumns()
+		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, nil)
+	}
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if fallbackNeeded.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
 		}
@@ -4606,9 +5356,10 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 
 		nullable := col.Valid != nil || col.Missing != nil
-		wb := workerBufs[workerID]
+		wp := workerParts[workerID]
 
-		// Primary fast path: dictionary-encoded string column.
+		// Primary fast path: dictionary-encoded string column with cross-granule
+		// per-part seen persistence so each dict code is hashed/scattered once per part.
 		if isDictStringColumn(col, batch.Rows) {
 			dictLen := dictColumnLen(col)
 			if dictLen == 0 {
@@ -4618,20 +5369,143 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				fallbackNeeded.Store(true)
 				return collections.ErrColumnQueryPlanUnsupported
 			}
-			if cap(workerSeen[workerID]) < dictLen {
-				workerSeen[workerID] = make([]uint8, dictLen)
-			} else {
-				workerSeen[workerID] = workerSeen[workerID][:dictLen]
-				clear(workerSeen[workerID])
+			tr := &workerPartTrack[workerID]
+			sameDictPart := tr.hasLast &&
+				(batch.Generation != 0 || batch.PartID != 0) &&
+				tr.gen == batch.Generation &&
+				tr.partID == batch.PartID &&
+				tr.partIdx == batch.PartIdx &&
+				tr.dictLen == dictLen
+			if !sameDictPart {
+				if cap(workerSeen[workerID]) < dictLen {
+					if workerSeen[workerID] != nil {
+						releaseUint8Slab(workerSeen[workerID])
+					}
+					workerSeen[workerID] = acquireUint8Slab(dictLen)
+				} else {
+					workerSeen[workerID] = workerSeen[workerID][:dictLen]
+					clear(workerSeen[workerID])
+				}
+				tr.hasLast = true
+				tr.gen = batch.Generation
+				tr.partID = batch.PartID
+				tr.partIdx = batch.PartIdx
+				tr.dictLen = dictLen
 			}
 			seen := workerSeen[workerID]
-
 			codes := col.DictCodes
 			uDict := uint64(dictLen)
+
+			useNewCodes := maxMem == 0 || int64(dictLen)*5 <= maxMem/2
+			if useNewCodes {
+				if workerNewCodes[workerID] == nil {
+					workerNewCodes[workerID] = acquireGlobalStrNewCodesSlab(min(dictLen, 4096))
+				}
+				newCodes := workerNewCodes[workerID][:0]
+				if filtered {
+					if !nullable {
+						for _, r := range matched {
+							if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
+								seen[uc] = 1
+								newCodes = append(newCodes, uint32(uc))
+							}
+						}
+					} else {
+						for _, r := range matched {
+							if columnarRowIsNullOrMissing(col, r) {
+								continue
+							}
+							if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
+								seen[uc] = 1
+								newCodes = append(newCodes, uint32(uc))
+							}
+						}
+					}
+				} else if !nullable && vis == nil {
+					for _, c := range codes {
+						if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+							seen[uc] = 1
+							newCodes = append(newCodes, uint32(uc))
+						}
+					}
+				} else {
+					for r := 0; r < batch.Rows; r++ {
+						if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+							continue
+						}
+						if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
+							seen[uc] = 1
+							newCodes = append(newCodes, uint32(uc))
+						}
+					}
+				}
+				workerNewCodes[workerID] = newCodes[:0]
+				if len(newCodes) == 0 {
+					return nil
+				}
+				if len(col.DictOffsets) > 1 {
+					dictArena := col.DictArena
+					dictOffsets := col.DictOffsets
+					for i, ci := range newCodes {
+						if i&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						b := dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
+						if len(b) == 0 {
+							hasEmpty.Store(true)
+							continue
+						}
+						if uint64(len(b)) > math.MaxUint32-12 {
+							return ErrMemoryLimitExceeded
+						}
+						h := xxh3.Hash(b)
+						partIdx := int(h >> globalStrDistinctPartShift)
+						pb := &wp.parts[partIdx]
+						recSize := 12 + len(b)
+						if len(pb.buf)+recSize <= cap(pb.buf) {
+							pb.appendInline(h, b, recSize)
+							continue
+						}
+						if err := appendPartitionedSlow(workerID, wp, partIdx, h, b, recSize); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				if col.DictBytes != nil {
+					dictBytes := col.DictBytes
+					for i, ci := range newCodes {
+						if i&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						if err := appendPartitioned(workerID, wp, dictBytes[ci]); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				for i, ci := range newCodes {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					if err := appendPartitioned(workerID, wp, stringAsReadOnlyBytes(col.Dict[ci])); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
+			// Tight-memory 2-state seen scan (0=unseen, 1=newly seen in granule, 2=already emitted).
 			if filtered {
 				if !nullable {
 					for _, r := range matched {
-						if uc := uint64(codes[r]); uc < uDict {
+						if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
 							seen[uc] = 1
 						}
 					}
@@ -4640,14 +5514,14 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 						if columnarRowIsNullOrMissing(col, r) {
 							continue
 						}
-						if uc := uint64(codes[r]); uc < uDict {
+						if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
 							seen[uc] = 1
 						}
 					}
 				}
 			} else if !nullable && vis == nil {
 				for _, c := range codes {
-					if uc := uint64(c); uc < uDict {
+					if uc := uint64(c); uc < uDict && seen[uc] == 0 {
 						seen[uc] = 1
 					}
 				}
@@ -4656,7 +5530,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
 						continue
 					}
-					if uc := uint64(codes[r]); uc < uDict {
+					if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
 						seen[uc] = 1
 					}
 				}
@@ -4666,15 +5540,16 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				dictArena := col.DictArena
 				dictOffsets := col.DictOffsets
 				for ci, flag := range seen {
-					if flag == 0 {
+					if flag != 1 {
 						continue
 					}
+					seen[ci] = 2
 					if ci&1023 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
 					}
-					if err := appendPartitioned(workerID, wb, dictArena[dictOffsets[ci]:dictOffsets[ci+1]]); err != nil {
+					if err := appendPartitioned(workerID, wp, dictArena[dictOffsets[ci]:dictOffsets[ci+1]]); err != nil {
 						return err
 					}
 				}
@@ -4683,31 +5558,32 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			if col.DictBytes != nil {
 				dictBytes := col.DictBytes
 				for ci, flag := range seen {
-					if flag == 0 {
+					if flag != 1 {
 						continue
 					}
+					seen[ci] = 2
 					if ci&1023 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
 					}
-					if err := appendPartitioned(workerID, wb, dictBytes[ci]); err != nil {
+					if err := appendPartitioned(workerID, wp, dictBytes[ci]); err != nil {
 						return err
 					}
 				}
 				return nil
 			}
-			// Dict ([]string) path.
 			for ci, flag := range seen {
-				if flag == 0 {
+				if flag != 1 {
 					continue
 				}
+				seen[ci] = 2
 				if ci&1023 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
 				}
-				if err := appendPartitioned(workerID, wb, stringAsReadOnlyBytes(col.Dict[ci])); err != nil {
+				if err := appendPartitioned(workerID, wp, stringAsReadOnlyBytes(col.Dict[ci])); err != nil {
 					return err
 				}
 			}
@@ -4735,7 +5611,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 			lastStr = v
 			hasLast = true
-			return appendPartitioned(workerID, wb, stringAsReadOnlyBytes(v))
+			return appendPartitioned(workerID, wp, stringAsReadOnlyBytes(v))
 		}
 		if filtered {
 			for i, r := range matched {
@@ -4771,48 +5647,49 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		return nil, true, err
 	}
-	// If Phase 1 memory crossed a quarter of the budget, compact & shrink any
-	// remaining uncompacted partition buffers before Phase 2 allocates sets.
-	if maxMem > 0 && curMem.Load() > maxMem/4 {
+
+	// Release Phase-1 compaction scratch and compact/shrink buffers only when
+	// actually under memory pressure (tinyBudget or >= 75% of maxMem).
+	for w := range workerCompSets {
+		releaseCompSet(w)
+	}
+	if maxMem > 0 && (tinyBudget || curMem.Load() > pressureWatermark) {
 		for w := 0; w < workers; w++ {
-			wb := workerBufs[w]
-			comp := &workerCompactors[w]
-			for pi := range wb.parts {
-				opb := &wb.parts[pi]
-				if len(opb.hashes) > opb.compactedCount {
-					opb.compactInPlace(comp, maxMem, &curMem, &peakMem)
-				}
-				opb.shrinkToFit()
-				nb := opb.approxBytes()
-				if nb != opb.accounted {
-					curMem.Add(nb - opb.accounted)
-					opb.accounted = nb
-				}
-			}
+			_ = compactAllWorkerParts(w, workerParts[w], -1)
 		}
 	}
-	// Release Phase 1 compaction scratch and its memory accounting before Phase 2 starts.
-	for w := range workerCompactors {
-		workerCompactors[w].release(&curMem)
-	}
 
-	// Identify non-empty partitions so Phase 2 spawns at most min(workers, nonEmpty).
-	var nonEmptyParts [distinctStringPartitions]int
-	var partItemCounts [distinctStringPartitions]int
+	// Identify non-empty partitions and schedule largest-first to avoid stragglers.
+	var nonEmptyParts [globalStrDistinctPartCount]int
+	var partItemCounts [globalStrDistinctPartCount]int
+	var partByteSizes [globalStrDistinctPartCount]int
 	nonEmptyCount := 0
-	for p := 0; p < distinctStringPartitions; p++ {
-		cnt := 0
+	for p := 0; p < globalStrDistinctPartCount; p++ {
+		cnt, bs := 0, 0
 		for w := 0; w < workers; w++ {
-			cnt += len(workerBufs[w].parts[p].hashes)
+			pb := &workerParts[w].parts[p]
+			cnt += pb.count
+			bs += pb.totalBytes
 		}
 		if cnt > 0 {
 			nonEmptyParts[nonEmptyCount] = p
 			partItemCounts[p] = cnt
+			partByteSizes[p] = bs
 			nonEmptyCount++
 		}
 	}
+	for i := 1; i < nonEmptyCount; i++ {
+		p := nonEmptyParts[i]
+		bs := partByteSizes[p]
+		j := i - 1
+		for j >= 0 && partByteSizes[nonEmptyParts[j]] < bs {
+			nonEmptyParts[j+1] = nonEmptyParts[j]
+			j--
+		}
+		nonEmptyParts[j+1] = p
+	}
 
-	// Phase 2: lock-free parallel per-partition deduplication.
+	// Phase 2: lock-free parallel per-partition zero-copy deduplication.
 	var (
 		totalDistinct atomic.Int64
 		nextIdx       atomic.Int64
@@ -4837,28 +5714,27 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	if maxMem > 0 && phase2Workers > 0 {
 		rem := maxMem - curMem.Load()
 		if rem > 0 {
-			setPoolMaxBudget = rem / int64(phase2Workers*2)
-		}
-		if setPoolMaxBudget < 1 {
+			setPoolMaxBudget = max(rem/int64(phase2Workers*2), 1)
+		} else {
 			setPoolMaxBudget = 1
 		}
 	}
 
 	runPhase2Worker := func() {
 		var (
-			set        *bytesOpenSet
-			setMem     int64
+			set        *globalStrDistinctPhase2Set
 			localTotal int64
 		)
 		defer func() {
 			if localTotal > 0 {
 				totalDistinct.Add(localTotal)
 			}
-			if setMem > 0 {
-				curMem.Add(-setMem)
-			}
 			if set != nil {
-				releaseBytesOpenSet(set)
+				if set.accounted > 0 {
+					curMem.Add(-set.accounted)
+					set.accounted = 0
+				}
+				releaseGlobalStrDistinctPhase2Set(set)
 			}
 		}()
 
@@ -4878,16 +5754,16 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			items := partItemCounts[p]
 
 			if set == nil {
-				if maxMem > 0 && maxMem < 4<<20 {
-					set = newBytesOpenSet(64)
+				if tinyBudget {
+					set = newGlobalStrDistinctPhase2Set(64)
 				} else {
-					set = acquireBytesOpenSet(setPoolMaxBudget)
+					set = acquireGlobalStrDistinctPhase2Set(setPoolMaxBudget)
 				}
 				initBytes := set.approxBytes()
 				if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
-					if initBytes > 320 {
-						releaseBytesOpenSet(set)
-						set = newBytesOpenSet(64)
+					if initBytes > 256 {
+						releaseGlobalStrDistinctPhase2Set(set)
+						set = newGlobalStrDistinctPhase2Set(64)
 						initBytes = set.approxBytes()
 						if !tryReserveAtomicMem(&curMem, &peakMem, initBytes, maxMem) {
 							set = nil
@@ -4900,79 +5776,93 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 						return
 					}
 				}
-				setMem = initBytes
+				set.accounted = initBytes
 			} else {
 				set.reset()
 			}
 
-			// Pre-size empty set for this partition when budget has comfortable headroom.
-			wantCap := pairHashCapForItems(items)
-			if wantCap > 65536 {
-				wantCap = 65536
+			// Opportunistically pre-size buckets and entry slices when budget permits.
+			wantBuckets := pairHashCapForItems(items)
+			if wantBuckets > 131072 {
+				wantBuckets = 131072
 			}
-			if wantCap > len(set.tags) {
-				extra := int64(wantCap-len(set.tags)) * 5
-				if maxMem == 0 || (curMem.Load()+extra <= maxMem/2 && tryReserveAtomicMem(&curMem, &peakMem, extra, maxMem)) {
-					set.ensureEmptyCap(wantCap)
+			wantEntries := min(items, (wantBuckets*7)/10)
+			if wantBuckets > len(set.buckets) || wantEntries > cap(set.entries) {
+				oldB := set.approxBytes()
+				projB := int64(max(len(set.buckets), wantBuckets))*4 +
+					int64(max(cap(set.entries), wantEntries))*16 +
+					int64(max(cap(set.entryChunk), wantEntries))*4
+				extra := projB - oldB
+				if extra <= 0 || maxMem == 0 || (curMem.Load()+extra <= pressureWatermark && tryReserveAtomicMem(&curMem, &peakMem, extra, maxMem)) {
+					set.ensureEmptyCap(wantBuckets, wantEntries)
 					newBytes := set.approxBytes()
 					if maxMem == 0 {
-						if newBytes > setMem {
-							tryReserveAtomicMem(&curMem, &peakMem, newBytes-setMem, 0)
-							setMem = newBytes
+						if newBytes > set.accounted {
+							tryReserveAtomicMem(&curMem, &peakMem, newBytes-set.accounted, 0)
+							set.accounted = newBytes
 						}
 					} else {
-						// Account for exact delta between reserved extra and actual growth.
-						actual := setMem + extra
+						actual := set.accounted
+						if extra > 0 {
+							actual += extra
+						}
 						if newBytes > actual {
 							if tryReserveAtomicMem(&curMem, &peakMem, newBytes-actual, maxMem) {
-								setMem = newBytes
+								set.accounted = newBytes
 							} else {
-								setMem = actual
+								set.accounted = actual
 							}
 						} else if newBytes < actual {
 							curMem.Add(newBytes - actual)
-							setMem = newBytes
+							set.accounted = newBytes
 						} else {
-							setMem = newBytes
+							set.accounted = newBytes
 						}
 					}
 				}
 			}
 
 			for w := 0; w < workers; w++ {
-				pb := &workerBufs[w].parts[p]
-				hashes := pb.hashes
-				if len(hashes) == 0 {
+				pb := &workerParts[w].parts[p]
+				if pb.count == 0 {
 					continue
 				}
-				lens := pb.lens
-				arena := pb.arena
-				off := 0
-				for i, h := range hashes {
-					if i&1023 == 0 {
-						if err := ctx.Err(); err != nil {
-							setPhase2Err(err)
-							return
-						}
-						if cancelPhase2.Load() {
-							return
-						}
+				for ci := range pb.chunks {
+					ch := &pb.chunks[ci]
+					if ch.recs == 0 {
+						continue
 					}
-					l := int(lens[i])
-					b := arena[off : off+l]
-					off += l
-					if _, err := set.insertWithHashBudgetPeak(b, h, maxMem, &curMem, &peakMem, &setMem); err != nil {
+					cIdx := uint32(len(set.zeroCopyChunks))
+					set.zeroCopyChunks = append(set.zeroCopyChunks, ch.data)
+					if err := set.consumeChunkZeroCopy(ctx, &cancelPhase2, cIdx, ch.data, ch.recs, maxMem, &curMem, &peakMem); err != nil {
 						setPhase2Err(err)
 						return
 					}
 				}
-				// Reclaim Phase 1 memory immediately under memory pressure or for oversized buffers.
-				if pb.accounted > 0 && (pb.approxBytes() > maxPooledDistinctPartBufBytes || (maxMem > 0 && curMem.Load() > maxMem/3)) {
-					curMem.Add(-pb.accounted)
-					*pb = distinctPartBuf{}
+				if pb.curRecs > 0 {
+					cIdx := uint32(len(set.zeroCopyChunks))
+					set.zeroCopyChunks = append(set.zeroCopyChunks, pb.buf)
+					if err := set.consumeChunkZeroCopy(ctx, &cancelPhase2, cIdx, pb.buf, pb.curRecs, maxMem, &curMem, &peakMem); err != nil {
+						setPhase2Err(err)
+						return
+					}
 				}
 			}
-			localTotal += int64(set.len())
+			localTotal += int64(len(set.entries))
+
+			// Release overflow Phase-1 slabs back to the pool; retain warm primary
+			// slabs unless under memory pressure.
+			clear(set.zeroCopyChunks)
+			set.zeroCopyChunks = set.zeroCopyChunks[:0]
+			underPressure := maxMem > 0 && curMem.Load() > pressureWatermark
+			for w := 0; w < workers; w++ {
+				pb := &workerParts[w].parts[p]
+				if underPressure {
+					pb.releaseAll(&curMem)
+				} else if len(pb.chunks) > 0 || cap(pb.buf) > dictSlabTier2Size {
+					pb.releaseOverflow(&curMem)
+				}
+			}
 		}
 	}
 

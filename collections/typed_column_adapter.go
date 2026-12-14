@@ -10753,9 +10753,10 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			missModes[typedColumnAdapterMetadataDictionary] = typedcolumn.DictionaryDecodeMode{Forward: true}
 		}
 		missModes[name] = typedcolumn.DictionaryDecodeMode{
-			Forward:          mode.Forward,
-			Reverse:          mode.Reverse,
-			FlatValuesByCode: mode.ValuesByCode,
+			Forward:            mode.Forward,
+			Reverse:            mode.Reverse,
+			FlatValuesByCode:   mode.ValuesByCode,
+			SkipUTF8Validation: mode.ValuesByCode,
 		}
 		missIndices = append(missIndices, i)
 		missColIDs = append(missColIDs, colID)
@@ -10842,7 +10843,17 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			}
 		}
 
-		cached := newColumnBlockCachedDictFromFlatWithUTF8(flat.Arena, flat.Offsets, flat.AllASCII, flat.ValidUTF8, valuesByCode, fwd, rev)
+		utf8State := columnBlockDictUTF8Unknown
+		if flat.AllASCII {
+			utf8State = columnBlockDictUTF8Valid
+		} else if flat.ValidUTF8Known {
+			if flat.ValidUTF8 {
+				utf8State = columnBlockDictUTF8Valid
+			} else {
+				utf8State = columnBlockDictUTF8Invalid
+			}
+		}
+		cached := newColumnBlockCachedDictFromFlatWithUTF8State(flat.Arena, flat.Offsets, flat.AllASCII, utf8State, valuesByCode, fwd, rev)
 		cache.putDictCompact(compactPart, colID, mask, cached)
 		columns[i].cachedProjectedDict = cached
 		if mode.Forward {
@@ -11403,9 +11414,13 @@ func populateProjectedDictSlicesWithOptions(
 ) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, allASCII bool, validUTF8 bool, runeLens []uint32, ok bool) {
 	if col.cachedProjectedDict.count() > 0 {
 		allASCII = col.cachedProjectedDict.allASCII
-		validUTF8 = col.cachedProjectedDict.validUTF8
-		if populateDictRuneLens && validUTF8 && !allASCII {
-			runeLens = col.cachedProjectedDict.getOrBuildRuneLensUncached()
+		if populateDictRuneLens {
+			validUTF8 = col.cachedProjectedDict.ensureValidUTF8()
+			if validUTF8 && !allASCII {
+				runeLens = col.cachedProjectedDict.getOrBuildRuneLensUncached()
+			}
+		} else {
+			validUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 		}
 		if skipStringDict && skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
 			return nil, nil, col.cachedProjectedDict.dictArena, col.cachedProjectedDict.dictOffsets, allASCII, validUTF8, runeLens, true
@@ -11513,9 +11528,14 @@ func populateProjectedDictSlicesWithOptions(
 			}
 			dictOffsets[need] = uint32(len(dictArena))
 		}
-		allASCII, validUTF8 = typedcolumn.FlatDictionaryClassifyUTF8(dictArena, dictOffsets)
-		if populateDictRuneLens && validUTF8 && !allASCII {
-			runeLens = computeDictRuneLensFlatInto(dictArena, dictOffsets, nil)
+		if populateDictRuneLens {
+			allASCII, validUTF8 = typedcolumn.FlatDictionaryClassifyUTF8(dictArena, dictOffsets)
+			if validUTF8 && !allASCII {
+				runeLens = computeDictRuneLensFlatInto(dictArena, dictOffsets, nil)
+			}
+		} else {
+			allASCII = typedcolumn.BytesAllASCII(dictArena)
+			validUTF8 = allASCII
 		}
 		if skipStringDict {
 			dict = nil
@@ -11535,13 +11555,16 @@ func populateProjectedDictSlicesWithOptions(
 				if allASCII && !typedcolumn.BytesAllASCII(b) {
 					allASCII = false
 				}
-				if validUTF8 && !allASCII && !utf8.Valid(b) {
+				if populateDictRuneLens && validUTF8 && !allASCII && !utf8.Valid(b) {
 					validUTF8 = false
 				}
 				dictBytes[code] = b
 			} else {
 				dictBytes[code] = nil
 			}
+		}
+		if !populateDictRuneLens && !allASCII {
+			validUTF8 = false
 		}
 		if populateDictRuneLens && validUTF8 && !allASCII {
 			lens := make([]uint32, need)
@@ -12210,6 +12233,11 @@ type typedColumnProjectedBatchScratch struct {
 	boolScratch          []bool
 	nullScratch          []bool
 	defScratch           []bool
+	zcCols               []*typedColumnAdapterColumn
+	zcPartCols           []typedcolumn.ColumnPartColumn
+	zcColIDs             []uint32
+	zcRowOffsets         [2]int
+	zcPhysFirst          [1]int
 	skipStringDict       bool
 	skipDictBytes        bool
 	populateDictRuneLens bool
@@ -12507,6 +12535,335 @@ func typedColumnAdapterDecodeGranuleMiss(
 	return entry, nil
 }
 
+func typedColumnAdapterCanCacheColumnGranules(
+	field TypedStorageField,
+	col *typedColumnAdapterColumn,
+	partCol typedcolumn.ColumnPartColumn,
+) bool {
+	if !field.Nullable {
+		switch field.ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueBool:
+			return true
+		case ColumnStoreValueDouble:
+			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
+				(col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64)
+		case ColumnStoreValueFloat32:
+			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
+				(col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
+		case ColumnStoreValueString:
+			return field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32
+		}
+		return false
+	}
+	if partCol.Definition.Encoding == typedcolumn.EncodingNullableInt64 {
+		switch field.ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32, ColumnStoreValueBool:
+			return true
+		case ColumnStoreValueString:
+			return field.Dictionary &&
+				(col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0)
+		}
+	}
+	return false
+}
+
+type typedColumnZeroCopyGranuleScanResult struct {
+	used            bool
+	rowsScanned     int64
+	visibleRows     int64
+	granulesScanned int64
+	granulesPruned  int64
+}
+
+// typedColumnAdapterScanZeroCopyGranulesWithCache dispatches fn once per kept
+// granule directly over immutable cached granule slices (Int64s, Float64s,
+// Bools, DictCodes, Valid, Missing) while sharing the part's immutable
+// dictionaries across all granules with zero memmove and zero per-granule
+// allocations. Returns used=false (without having invoked fn) whenever any
+// column or layout is ineligible so the caller can cleanly fall back to the
+// part-level batch path.
+func typedColumnAdapterScanZeroCopyGranulesWithCache(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	keepBlock []bool,
+	partRowCount int,
+	partVisible []bool,
+	baseBatch ProjectedColumnBatch,
+	zcBatch *ProjectedColumnBatch,
+	cache *columnBlockCache,
+	partKey columnBlockPartKey,
+	cacheable bool,
+	scratch *typedColumnProjectedBatchScratch,
+	cancelFlag *atomic.Bool,
+	workerID int,
+	fn func(workerID int, batch *ProjectedColumnBatch) error,
+) (typedColumnZeroCopyGranuleScanResult, error) {
+	if !cacheable || cache == nil || !cache.enabled() || scratch == nil || part == nil || part.Part == nil || len(names) == 0 || zcBatch == nil {
+		return typedColumnZeroCopyGranuleScanResult{}, nil
+	}
+
+	nCols := len(names)
+	scratch.ensureCols(nCols)
+	if cap(scratch.zcCols) < nCols {
+		scratch.zcCols = make([]*typedColumnAdapterColumn, nCols)
+	} else {
+		scratch.zcCols = scratch.zcCols[:nCols]
+	}
+	if cap(scratch.zcPartCols) < nCols {
+		scratch.zcPartCols = make([]typedcolumn.ColumnPartColumn, nCols)
+	} else {
+		scratch.zcPartCols = scratch.zcPartCols[:nCols]
+	}
+	if cap(scratch.zcColIDs) < nCols {
+		scratch.zcColIDs = make([]uint32, nCols)
+	} else {
+		scratch.zcColIDs = scratch.zcColIDs[:nCols]
+	}
+
+	numBlocks := -1
+	for i, name := range names {
+		col := part.columnPtrByName(name)
+		if col == nil {
+			return typedColumnZeroCopyGranuleScanResult{}, nil
+		}
+		partCol, hasPartCol := part.Part.Columns[col.Definition.Name]
+		if !hasPartCol || len(partCol.Blocks) == 0 {
+			return typedColumnZeroCopyGranuleScanResult{}, nil
+		}
+		if !typedColumnAdapterCanCacheColumnGranules(fields[i], col, partCol) {
+			return typedColumnZeroCopyGranuleScanResult{}, nil
+		}
+		if i == 0 {
+			numBlocks = len(partCol.Blocks)
+			if len(keepBlock) > 0 && len(keepBlock) != numBlocks {
+				return typedColumnZeroCopyGranuleScanResult{}, nil
+			}
+		} else if len(partCol.Blocks) != numBlocks {
+			return typedColumnZeroCopyGranuleScanResult{}, nil
+		}
+		scratch.zcCols[i] = col
+		scratch.zcPartCols[i] = partCol
+	}
+
+	firstColBlocks := scratch.zcPartCols[0].Blocks
+	for bi := 0; bi < numBlocks; bi++ {
+		if len(keepBlock) > 0 && !keepBlock[bi] {
+			continue
+		}
+		a := firstColBlocks[bi].Descriptor
+		if a.FirstRow < 0 || a.RowCount < 0 || a.FirstRow+a.RowCount > partRowCount {
+			return typedColumnZeroCopyGranuleScanResult{}, nil
+		}
+		if partVisible != nil && a.FirstRow+a.RowCount > len(partVisible) {
+			return typedColumnZeroCopyGranuleScanResult{}, nil
+		}
+		for i := 1; i < nCols; i++ {
+			b := scratch.zcPartCols[i].Blocks[bi].Descriptor
+			if a.FirstRow != b.FirstRow || a.RowCount != b.RowCount {
+				return typedColumnZeroCopyGranuleScanResult{}, nil
+			}
+		}
+	}
+
+	if len(zcBatch.Columns) != nCols {
+		if cap(zcBatch.Columns) < nCols {
+			zcBatch.Columns = make([]ProjectedColumnSlice, nCols)
+		} else {
+			zcBatch.Columns = zcBatch.Columns[:nCols]
+		}
+	}
+
+	cache.pruneMu.RLock()
+	defer func() {
+		cache.pruneMu.RUnlock()
+		cache.maybePruneUnusedInterners()
+	}()
+	compactPart := cache.internPartKey(partKey)
+	partHash := hashColumnBlockPartPrefix(compactPart)
+
+	// Attach part-level immutable dictionaries once across all granules.
+	for i, name := range names {
+		col := scratch.zcCols[i]
+		field := fields[i]
+		colScratch := &scratch.cols[i]
+		cachedColID := cache.internCol(col.Definition.Name)
+		scratch.zcColIDs[i] = cachedColID
+
+		dst := ProjectedColumnSlice{
+			Name: name,
+			Kind: projectedColumnKindForValueType(field.ValueType),
+		}
+		if field.ValueType == ColumnStoreValueString {
+			if col.cachedProjectedDict.count() > 0 {
+				dst.DictAllASCII = col.cachedProjectedDict.allASCII
+				if scratch.populateDictRuneLens {
+					dst.DictValidUTF8 = col.cachedProjectedDict.ensureValidUTF8()
+					if dst.DictValidUTF8 && !dst.DictAllASCII {
+						dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
+					}
+				} else {
+					dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
+				}
+				if scratch.skipStringDict && scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
+					dst.DictArena = col.cachedProjectedDict.dictArena
+					dst.DictOffsets = col.cachedProjectedDict.dictOffsets
+				} else if scratch.skipStringDict {
+					dictBytes, dictArena, dictOffsets := col.cachedProjectedDict.materializeProjectedBytesSlice(colScratch.dictBytes)
+					colScratch.dictBytes = dictBytes
+					dst.DictBytes = dictBytes
+					dst.DictArena = dictArena
+					dst.DictOffsets = dictOffsets
+				} else if scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
+					dict, dictArena, dictOffsets := col.cachedProjectedDict.materializeProjectedStringSlice(colScratch.dict)
+					colScratch.dict = dict
+					dst.Dict = dict
+					dst.DictArena = dictArena
+					dst.DictOffsets = dictOffsets
+				} else {
+					dict, dictBytes, dictArena, dictOffsets := col.cachedProjectedDict.materializeProjectedSlices(colScratch.dict, colScratch.dictBytes)
+					colScratch.dict = dict
+					colScratch.dictBytes = dictBytes
+					dst.Dict = dict
+					dst.DictBytes = dictBytes
+					dst.DictArena = dictArena
+					dst.DictOffsets = dictOffsets
+				}
+			} else {
+				prevDict := ProjectedColumnSlice{
+					Dict:        colScratch.dict,
+					DictBytes:   colScratch.dictBytes,
+					DictArena:   colScratch.dictArena,
+					DictOffsets: colScratch.dictOffsets,
+				}
+				dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes, scratch.populateDictRuneLens)
+				if !haveDict {
+					return typedColumnZeroCopyGranuleScanResult{}, nil
+				}
+				colScratch.dict = dict
+				colScratch.dictBytes = dictBytes
+				colScratch.dictArena = dictArena
+				colScratch.dictOffsets = dictOffsets
+				dst.Dict = dict
+				dst.DictBytes = dictBytes
+				dst.DictArena = dictArena
+				dst.DictOffsets = dictOffsets
+				dst.DictAllASCII = dictAllASCII
+				dst.DictValidUTF8 = dictValidUTF8
+				dst.DictRuneLens = dictRuneLens
+			}
+		}
+		zcBatch.Columns[i] = dst
+	}
+
+	// Release borrowed slice headers after the part completes so evicted cache
+	// entries are not retained by idle worker state.
+	defer func() {
+		for i := range zcBatch.Columns {
+			zcBatch.Columns[i] = ProjectedColumnSlice{}
+		}
+		zcBatch.Visible = nil
+		zcBatch.GranuleRowOffsets = nil
+		zcBatch.GranulePhysicalFirstRows = nil
+	}()
+
+	zcBatch.PartIdx = baseBatch.PartIdx
+	zcBatch.Generation = baseBatch.Generation
+	zcBatch.PartID = baseBatch.PartID
+	zcBatch.DocIDs = nil
+
+	res := typedColumnZeroCopyGranuleScanResult{used: true}
+	granuleKey := columnBlockCompactKey{
+		part: compactPart,
+		kind: columnBlockCacheKindGranule,
+	}
+
+	for bi := 0; bi < numBlocks; bi++ {
+		if cancelFlag != nil && cancelFlag.Load() {
+			return res, nil
+		}
+		firstDesc := firstColBlocks[bi].Descriptor
+		blkGranules := firstDesc.LastGranule - firstDesc.FirstGranule + 1
+		if len(keepBlock) > 0 && !keepBlock[bi] {
+			res.granulesPruned += int64(blkGranules)
+			continue
+		}
+		firstRow := firstDesc.FirstRow
+		blkRows := firstDesc.RowCount
+		blkVis := int64(blkRows)
+		var gVis []bool
+		if partVisible != nil {
+			visSlice := partVisible[firstRow : firstRow+blkRows]
+			var visCount int64
+			for _, v := range visSlice {
+				if v {
+					visCount++
+				}
+			}
+			blkVis = visCount
+			if visCount == 0 {
+				res.rowsScanned += int64(blkRows)
+				res.granulesScanned += int64(blkGranules)
+				continue
+			}
+			if visCount < int64(blkRows) {
+				gVis = visSlice
+			}
+		}
+
+		granuleKey.granuleIdx = int32(bi)
+		for i := 0; i < nCols; i++ {
+			granuleKey.colID = scratch.zcColIDs[i]
+			entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
+			if !ok {
+				var err error
+				entry, err = typedColumnAdapterDecodeGranuleMiss(cache, granuleKey, scratch.zcCols[i], &scratch.zcPartCols[i], bi, &scratch.zcPartCols[i].Blocks[bi], scratch)
+				if err != nil {
+					return res, err
+				}
+			}
+			if entry == nil || entry.rows != blkRows {
+				gotRows := -1
+				if entry != nil {
+					gotRows = entry.rows
+				}
+				return res, fmt.Errorf("collections: typed-column adapter column %q block %d decoded rows=%d want %d", scratch.zcCols[i].Definition.Name, bi, gotRows, blkRows)
+			}
+			dst := &zcBatch.Columns[i]
+			switch fields[i].ValueType {
+			case ColumnStoreValueInt64:
+				dst.Int64s = entry.int64s
+			case ColumnStoreValueString:
+				dst.DictCodes = entry.int64s
+			case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+				dst.Float64s = entry.float64s
+			case ColumnStoreValueBool:
+				dst.Bools = entry.bools
+			}
+			dst.Valid = entry.valid
+			dst.Missing = entry.missing
+		}
+
+		scratch.zcRowOffsets[0] = 0
+		scratch.zcRowOffsets[1] = blkRows
+		scratch.zcPhysFirst[0] = firstRow
+		zcBatch.Rows = blkRows
+		zcBatch.Granules = blkGranules
+		zcBatch.Visible = gVis
+		zcBatch.GranuleRowOffsets = scratch.zcRowOffsets[:]
+		zcBatch.GranulePhysicalFirstRows = scratch.zcPhysFirst[:]
+
+		res.rowsScanned += int64(blkRows)
+		res.visibleRows += blkVis
+		res.granulesScanned += int64(blkGranules)
+
+		if err := fn(workerID, zcBatch); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
 func typedColumnAdapterDecodeProjectedBatchWithCache(
 	part *typedColumnAdapterPart,
 	names []string,
@@ -12556,31 +12913,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 
 		// Try cached per-granule decode for all supported non-nullable and nullable types.
 		partCol, hasPartCol := part.Part.Columns[col.Definition.Name]
-		canCacheGranules := false
-		if hasPartCol {
-			if !field.Nullable {
-				switch field.ValueType {
-				case ColumnStoreValueInt64, ColumnStoreValueBool:
-					canCacheGranules = true
-				case ColumnStoreValueDouble:
-					canCacheGranules = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-						(col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64)
-				case ColumnStoreValueFloat32:
-					canCacheGranules = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-						(col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
-				case ColumnStoreValueString:
-					canCacheGranules = field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32
-				}
-			} else if partCol.Definition.Encoding == typedcolumn.EncodingNullableInt64 {
-				switch field.ValueType {
-				case ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32, ColumnStoreValueBool:
-					canCacheGranules = true
-				case ColumnStoreValueString:
-					canCacheGranules = field.Dictionary &&
-						(col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0)
-				}
-			}
-		}
+		canCacheGranules := hasPartCol && typedColumnAdapterCanCacheColumnGranules(field, col, partCol)
 
 		var cachedColID uint32
 		if canCacheGranules {
@@ -12589,9 +12922,13 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 			if field.ValueType == ColumnStoreValueString {
 				if col.cachedProjectedDict.count() > 0 {
 					dst.DictAllASCII = col.cachedProjectedDict.allASCII
-					dst.DictValidUTF8 = col.cachedProjectedDict.validUTF8
-					if scratch.populateDictRuneLens && dst.DictValidUTF8 && !dst.DictAllASCII {
-						dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
+					if scratch.populateDictRuneLens {
+						dst.DictValidUTF8 = col.cachedProjectedDict.ensureValidUTF8()
+						if dst.DictValidUTF8 && !dst.DictAllASCII {
+							dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
+						}
+					} else {
+						dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 					}
 					if scratch.skipStringDict && scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
 						dst.DictArena = col.cachedProjectedDict.dictArena

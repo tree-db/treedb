@@ -2671,17 +2671,25 @@ func FlatDictionaryClassifyUTF8(arena []byte, offsets []uint32) (allASCII, valid
 // FlatDictionary stores an immutable, pointer-free dictionary as a single
 // contiguous byte arena plus N+1 uint32 offsets where entry j is
 // Arena[Offsets[j]:Offsets[j+1]]. AllASCII is true when every byte in Arena
-// is 7-bit ASCII (< 0x80), and ValidUTF8 is true when every dictionary entry
-// is valid UTF-8 (always true when AllASCII is true), computed once in a
-// single pass at decode time.
+// is 7-bit ASCII (< 0x80), computed eagerly via a 32-byte SWAR scan.
+// ValidUTF8 is true when every dictionary entry is valid UTF-8 (always true
+// when AllASCII is true). ValidUTF8Known reports whether ValidUTF8 has been
+// determined (always true when AllASCII is true or when decoded without
+// DictionaryDecodeMode.SkipUTF8Validation); call EnsureValidUTF8 to lazily
+// classify ValidUTF8 on demand.
 type FlatDictionary struct {
-	Arena     []byte
-	Offsets   []uint32
-	AllASCII  bool
-	ValidUTF8 bool
+	Arena          []byte
+	Offsets        []uint32
+	AllASCII       bool
+	ValidUTF8      bool
+	ValidUTF8Known bool
 }
 
 func newFlatDictionary(arena []byte, offsets []uint32) FlatDictionary {
+	return newFlatDictionaryWithOptions(arena, offsets, false)
+}
+
+func newFlatDictionaryWithOptions(arena []byte, offsets []uint32, skipUTF8Validation bool) FlatDictionary {
 	var trimmedArena []byte
 	if len(arena) > 0 {
 		trimmedArena = arena[:len(arena):len(arena)]
@@ -2690,13 +2698,61 @@ func newFlatDictionary(arena []byte, offsets []uint32) FlatDictionary {
 	if len(offsets) > 0 {
 		trimmedOffsets = offsets[:len(offsets):len(offsets)]
 	}
+	if skipUTF8Validation {
+		allASCII := false
+		if len(trimmedOffsets) <= 1 {
+			allASCII = BytesAllASCII(trimmedArena)
+		} else {
+			n := len(trimmedOffsets) - 1
+			start0 := int(trimmedOffsets[0])
+			endN := int(trimmedOffsets[n])
+			if start0 < 0 || endN > len(trimmedArena) || start0 > endN {
+				return FlatDictionary{
+					Arena:          trimmedArena,
+					Offsets:        trimmedOffsets,
+					AllASCII:       false,
+					ValidUTF8:      false,
+					ValidUTF8Known: true,
+				}
+			}
+			allASCII = BytesAllASCII(trimmedArena[start0:endN])
+		}
+		return FlatDictionary{
+			Arena:          trimmedArena,
+			Offsets:        trimmedOffsets,
+			AllASCII:       allASCII,
+			ValidUTF8:      allASCII,
+			ValidUTF8Known: allASCII,
+		}
+	}
 	allASCII, validUTF8 := FlatDictionaryClassifyUTF8(trimmedArena, trimmedOffsets)
 	return FlatDictionary{
-		Arena:     trimmedArena,
-		Offsets:   trimmedOffsets,
-		AllASCII:  allASCII,
-		ValidUTF8: validUTF8,
+		Arena:          trimmedArena,
+		Offsets:        trimmedOffsets,
+		AllASCII:       allASCII,
+		ValidUTF8:      validUTF8,
+		ValidUTF8Known: true,
 	}
+}
+
+// EnsureValidUTF8 lazily classifies whether every entry in f is valid UTF-8
+// when ValidUTF8Known is false, caching the result on f and returning ValidUTF8.
+func (f *FlatDictionary) EnsureValidUTF8() bool {
+	if f == nil {
+		return false
+	}
+	if f.AllASCII {
+		f.ValidUTF8 = true
+		f.ValidUTF8Known = true
+		return true
+	}
+	if f.ValidUTF8Known {
+		return f.ValidUTF8
+	}
+	_, valid := FlatDictionaryClassifyUTF8(f.Arena, f.Offsets)
+	f.ValidUTF8 = valid
+	f.ValidUTF8Known = true
+	return valid
 }
 
 // Len returns the number of dictionary entries stored in f.
@@ -2708,9 +2764,13 @@ func (f FlatDictionary) Len() int {
 }
 
 func buildFlatDictionaryFromValuesByCode(vals []string) (FlatDictionary, bool) {
+	return buildFlatDictionaryFromValuesByCodeWithOptions(vals, false)
+}
+
+func buildFlatDictionaryFromValuesByCodeWithOptions(vals []string, skipUTF8Validation bool) (FlatDictionary, bool) {
 	n := len(vals)
 	if n == 0 {
-		return FlatDictionary{AllASCII: true, ValidUTF8: true}, true
+		return FlatDictionary{AllASCII: true, ValidUTF8: true, ValidUTF8Known: true}, true
 	}
 	totalBytes := 0
 	for _, s := range vals {
@@ -2733,7 +2793,7 @@ func buildFlatDictionaryFromValuesByCode(vals []string) (FlatDictionary, bool) {
 		}
 	}
 	offsets[n] = uint32(pos)
-	return newFlatDictionary(arena[:totalBytes], offsets[:n+1]), true
+	return newFlatDictionaryWithOptions(arena[:totalBytes], offsets[:n+1], skipUTF8Validation), true
 }
 
 type DictionaryDecodeMode struct {
@@ -2741,6 +2801,11 @@ type DictionaryDecodeMode struct {
 	Reverse          bool
 	ValuesByCode     bool
 	FlatValuesByCode bool
+	// SkipUTF8Validation skips eager utf8.Valid scanning for non-ASCII flat
+	// dictionaries during decode while retaining the fast 32-byte SWAR
+	// BytesAllASCII scan (pure-ASCII dictionaries still report ValidUTF8=true
+	// and ValidUTF8Known=true at zero extra cost).
+	SkipUTF8Validation bool
 }
 
 type DecodedDictionaries struct {
@@ -3185,7 +3250,7 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 				for j := entries; j <= targetCard; j++ {
 					offsets[j] = uint32(pos)
 				}
-				out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:targetCard+1])
+				out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:targetCard+1], mode.SkipUTF8Validation)
 				continue
 			}
 			valuesByCode := make([]string, targetCard)
@@ -3218,7 +3283,7 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 				}
 			}
 			if mode.FlatValuesByCode {
-				if flat, ok := buildFlatDictionaryFromValuesByCode(valuesByCode); ok {
+				if flat, ok := buildFlatDictionaryFromValuesByCodeWithOptions(valuesByCode, mode.SkipUTF8Validation); ok {
 					out.FlatValuesByCode[name] = flat
 				} else {
 					out.ValuesByCode[name] = valuesByCode
@@ -3336,7 +3401,7 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 			out.Reverse[name] = reverse
 		}
 		if mode.FlatValuesByCode {
-			if flat, ok := buildFlatDictionaryFromValuesByCode(valuesByCode); ok {
+			if flat, ok := buildFlatDictionaryFromValuesByCodeWithOptions(valuesByCode, mode.SkipUTF8Validation); ok {
 				out.FlatValuesByCode[name] = flat
 			} else {
 				out.ValuesByCode[name] = valuesByCode
@@ -3487,7 +3552,7 @@ func decodeDenseDictionarySectionForModes(dictionaryBytes []byte, modes map[stri
 		}
 		if wantFlat {
 			offsets[entries] = uint32(pos)
-			out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:entries+1])
+			out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation)
 		}
 		if mode.Forward {
 			out.Forward[name] = values
@@ -4043,7 +4108,7 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 			return fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
 		}
 		offsets[entries] = uint32(pos)
-		out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:entries+1])
+		out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation)
 		return nil
 	}
 
@@ -4103,7 +4168,7 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 	}
 	if wantFlat {
 		offsets[entries] = uint32(pos)
-		out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:entries+1])
+		out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation)
 	}
 	if mode.Forward {
 		out.Forward[name] = values
@@ -4167,7 +4232,7 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 			for j := entries; j <= targetCard; j++ {
 				offsets[j] = uint32(pos)
 			}
-			out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:targetCard+1])
+			out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:targetCard+1], mode.SkipUTF8Validation)
 			return nil
 		}
 		valuesByCode := make([]string, targetCard)
@@ -4200,7 +4265,7 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 			}
 		}
 		if mode.FlatValuesByCode {
-			if flat, ok := buildFlatDictionaryFromValuesByCode(valuesByCode); ok {
+			if flat, ok := buildFlatDictionaryFromValuesByCodeWithOptions(valuesByCode, mode.SkipUTF8Validation); ok {
 				out.FlatValuesByCode[name] = flat
 			} else {
 				out.ValuesByCode[name] = valuesByCode
@@ -4316,7 +4381,7 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 		out.Reverse[name] = reverse
 	}
 	if mode.FlatValuesByCode {
-		if flat, ok := buildFlatDictionaryFromValuesByCode(valuesByCode); ok {
+		if flat, ok := buildFlatDictionaryFromValuesByCodeWithOptions(valuesByCode, mode.SkipUTF8Validation); ok {
 			out.FlatValuesByCode[name] = flat
 		} else {
 			out.ValuesByCode[name] = valuesByCode

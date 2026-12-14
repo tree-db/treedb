@@ -69,7 +69,7 @@ type ProjectedColumnSlice struct {
 	DictOffsets   []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
 	DictCodes     []int64
 	DictAllASCII  bool     // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
-	DictValidUTF8 bool     // true when every dictionary entry is valid UTF-8 (always true when DictAllASCII is true)
+	DictValidUTF8 bool     // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
 	DictRuneLens  []uint32 // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII
 	Valid         []bool
 	Missing       []bool // nil when no row in the batch is missing
@@ -139,6 +139,26 @@ type ColumnarBatchScanOptions struct {
 	// column block cache is active, DictRuneLens is built once per cached
 	// dictionary block and reused lock-free across subsequent queries.
 	PopulateDictRuneLens bool
+	// ZeroCopyGranules, when true, dispatches fn once per surviving granule
+	// (typically 8,192 rows) directly over immutable read-only slices borrowed
+	// from the column block cache (Int64s, Float64s, Bools, DictCodes, Valid,
+	// Missing) while sharing the part's immutable dictionary (DictArena,
+	// DictOffsets, DictRuneLens, and worker-reused Dict/DictBytes when
+	// requested). This eliminates per-part memmove copies and keeps working sets
+	// L2-cache resident.
+	//
+	// Read-only slice ownership contract: every slice in batch.Columns (and
+	// batch.Visible when non-nil) may alias shared immutable cache memory or
+	// worker-owned scratch buffers. Callbacks MUST treat all slices in batch as
+	// strictly read-only and MUST copy any bytes, strings, or values retained
+	// past callback return.
+	//
+	// When zero-copy granule borrowing is unavailable for a part (e.g., block
+	// cache disabled or part uncacheable, IncludeDocIDs is true, PreFilter is
+	// non-nil, zero columns projected, any column is not cache-borrowable, or
+	// column blocks are unaligned), ScanProjectedColumnsParallel transparently
+	// falls back to the standard part-level batch path for that part.
+	ZeroCopyGranules bool
 	// PreFilterColumns and PreFilter enable PREWHERE filter-first column
 	// decoding. When PreFilter is non-nil, ScanProjectedColumnsParallel decodes
 	// ONLY PreFilterColumns (and only dictionaries required by PreFilterColumns
@@ -617,6 +637,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		scanDst                       map[string][]int64
 		scanColNames                  []string
 		batch                         ProjectedColumnBatch
+		zcBatch                       ProjectedColumnBatch
 		preBatchScratch               typedColumnProjectedBatchScratch
 		preScanDst                    map[string][]int64
 		preScanColNames               []string
@@ -653,6 +674,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		ws.batchScratch.skipStringDict = opts.SkipStringDictMaterialization
 		ws.batchScratch.skipDictBytes = opts.SkipDictBytesMaterialization
 		ws.batchScratch.populateDictRuneLens = opts.PopulateDictRuneLens
+		if opts.ZeroCopyGranules && !hasPreFilter && !opts.IncludeDocIDs {
+			ws.zcBatch = ProjectedColumnBatch{
+				Columns: make([]ProjectedColumnSlice, len(resolvedNames)),
+			}
+		}
 		if hasPreFilter {
 			ws.preBatchScratch.skipStringDict = opts.SkipStringDictMaterialization
 			ws.preBatchScratch.skipDictBytes = opts.SkipDictBytesMaterialization
@@ -984,6 +1010,49 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 			}
 		} else {
+			if opts.ZeroCopyGranules && !opts.IncludeDocIDs && cacheable && len(resolvedNames) > 0 {
+				zcRes, err := typedColumnAdapterScanZeroCopyGranulesWithCache(
+					part,
+					resolvedNames,
+					resolvedFields,
+					keepBlock,
+					rowCount,
+					ws.batch.Visible,
+					ws.batch,
+					&ws.zcBatch,
+					blockCache,
+					partKey,
+					cacheable,
+					&ws.batchScratch,
+					&cancelFlag,
+					workerID,
+					fn,
+				)
+				if zcRes.used {
+					rowsScanned.Add(zcRes.rowsScanned)
+					visibleRows.Add(zcRes.visibleRows)
+					granulesScanned.Add(zcRes.granulesScanned)
+					if zcRes.granulesPruned > 0 {
+						granulesPruned.Add(zcRes.granulesPruned)
+					}
+					partsScanned.Add(1)
+					if err != nil {
+						setErr(err)
+						return false
+					}
+					if cancelFlag.Load() || ctx.Err() != nil {
+						if ctx.Err() != nil {
+							setErr(ctx.Err())
+						}
+						return false
+					}
+					return true
+				}
+				if err != nil {
+					setErr(err)
+					return false
+				}
+			}
 			// Decode typed columns before reading the physical TCS1 image for
 			// document IDs so ReadAt/Windows/remote-asset paths that reuse
 			// rc's internal scratch buffer cannot overwrite part's backing bytes.

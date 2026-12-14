@@ -51,13 +51,17 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 }
 
 func (cp *CompiledPlan) extractColumnarZonePredicates() []collections.ColumnZonePredicate {
+	return cp.extractColumnarZonePredicatesFor(cp.projectedFields, cp.columnarFields)
+}
+
+func (cp *CompiledPlan) extractColumnarZonePredicatesFor(fields, cols []string) []collections.ColumnZonePredicate {
 	if cp.plan.Filter == nil || cp.opts.NullSemantics != NullSemanticsSQL {
 		return nil
 	}
-	colByPath := make(map[string]string, len(cp.projectedFields))
-	for i, p := range cp.projectedFields {
-		if i < len(cp.columnarFields) {
-			colByPath[p] = cp.columnarFields[i]
+	colByPath := make(map[string]string, len(fields))
+	for i, p := range fields {
+		if i < len(cols) {
+			colByPath[p] = cols[i]
 		}
 	}
 	var out []collections.ColumnZonePredicate
@@ -221,6 +225,15 @@ func notifyColumnarPreFilterStatsHook(stats collections.ColumnarBatchScanStats) 
 	if h := columnarPreFilterStatsHook.Load(); h != nil && *h != nil {
 		(*h)(stats)
 	}
+}
+
+func fastFilterHasDictPred(preds []columnarFastPred) bool {
+	for i := range preds {
+		if isDictPredKind(preds[i].kind) {
+			return true
+		}
+	}
+	return false
 }
 
 func columnarBatchVisibleRows(batch *collections.ProjectedColumnBatch) int64 {
@@ -390,7 +403,11 @@ func (pf *columnarPreFilterSpec) makePreFilterFn(
 					keepGranules[g] = true
 					anyMatch = true
 					if pf.trackPhysGranules && ws != nil {
-						ws.physStarts = append(ws.physStarts, offs[g])
+						physStart := offs[g]
+						if len(batch.GranulePhysicalFirstRows) == len(keepGranules) {
+							physStart = batch.GranulePhysicalFirstRows[g]
+						}
+						ws.physStarts = append(ws.physStarts, physStart)
 					}
 				} else {
 					keepGranules[g] = false
@@ -567,9 +584,16 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		workerLutScratch = make([][]uint8, workers)
 	)
 	defer func() {
-		for _, s := range workerScr {
+		for i, t := range workerTbl {
+			if t != nil {
+				t.releaseMemory()
+				workerTbl[i] = nil
+			}
+		}
+		for i, s := range workerScr {
 			if s != nil {
 				s.Release()
+				workerScr[i] = nil
 			}
 		}
 	}()
@@ -609,12 +633,17 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 	}
 	emptyMeta := RowMeta{}
+	useZeroCopyGranules := preFilter == nil &&
+		!hasDictEvalPlan &&
+		!(hasFastFilter && fastFilterHasDictPred(fastFilter)) &&
+		!(hasFastSingleKey && isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastKeySlot))
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          hasDictEvalPlan && dictEvalPlan.hasLenAgg,
+		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -812,6 +841,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					return
 				}
 				src.tbl.releaseMemory()
+				workerTbl[src.scrIdx] = nil
 				if workerScr[src.scrIdx] != nil {
 					workerScr[src.scrIdx].Release()
 					workerScr[src.scrIdx] = nil
@@ -902,11 +932,12 @@ func (cp *CompiledPlan) execColumnarRows(
 				}
 				if allInfallibleOrderBy {
 					if slot := directFieldSlot(cp.orderBy[0].expr); slot >= 0 && slot < len(cp.columnarFields) {
-						if isColumnarIntZoneOrderField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, slot) {
+						if supported, isStr := columnarZoneOrderFieldKind(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, slot); supported {
 							topKOrderSlot = slot
 							topKBound = &collections.ColumnTopKBound{
-								Column: cp.columnarFields[slot],
-								Desc:   cp.orderBy[0].desc,
+								Column:   cp.columnarFields[slot],
+								Desc:     cp.orderBy[0].desc,
+								IsString: isStr,
 							}
 							orderByZoneCol = cp.columnarFields[slot]
 							orderByZoneDesc = cp.orderBy[0].desc
@@ -925,16 +956,22 @@ func (cp *CompiledPlan) execColumnarRows(
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 	}
 	includeDocIDs := !cp.opts.OmitRowID || (len(cp.orderBy) > 0 && !cp.opts.SkipOrderByDocIDTieBreak)
+	useZeroCopyGranules := preFilter == nil &&
+		!includeDocIDs &&
+		!useBoundedTopK &&
+		!(hasFastFilter && fastFilterHasDictPred(fastFilter))
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		IncludeDocIDs:                 includeDocIDs,
 		ZonePredicates:                zonePreds,
 		TopKBound:                     topKBound,
+		EnableTopKGranulePruning:      topKBound != nil,
 		OrderByZoneColumn:             orderByZoneCol,
 		OrderByZoneDesc:               orderByZoneDesc,
 		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, recordFatal),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -988,17 +1025,10 @@ func (cp *CompiledPlan) execColumnarRows(
 				scratch.Tuple[pp.slotIdx] = v
 			}
 			if localHeap != nil {
-				// Fast pre-check against shared/local numeric Top-K bound before evaluating secondary keys or cloning tuple.
-				if topKOrderSlot >= 0 && topKBound != nil {
-					cand := scratch.Tuple[topKOrderSlot]
-					if cand.Kind == KindInt64 {
-						if bVal, active := topKBound.Current(); active {
-							if (topKBound.Desc && cand.I64 < bVal) || (!topKBound.Desc && cand.I64 > bVal) {
-								scratch.RowArena.Reset()
-								return nil
-							}
-						}
-					}
+				// Fast pre-check against shared int64/string Top-K bound before evaluating secondary keys or cloning tuple.
+				if topKOrderSlot >= 0 && topKBound != nil && topKBoundRejectsValue(topKBound, scratch.Tuple[topKOrderSlot]) {
+					scratch.RowArena.Reset()
+					return nil
 				}
 				for oi, ob := range cp.orderBy {
 					kv, err := ob.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
@@ -1044,8 +1074,8 @@ func (cp *CompiledPlan) execColumnarRows(
 					return recordFatal(ErrMemoryLimitExceeded)
 				}
 				localHeap.push(candEntry)
-				if topKBound != nil && len(localHeap.entries) >= topKCap && len(localHeap.entries[0].keys) > 0 && localHeap.entries[0].keys[0].Kind == KindInt64 {
-					topKBound.Update(localHeap.entries[0].keys[0].I64)
+				if topKBound != nil && len(localHeap.entries) >= topKCap && len(localHeap.entries[0].keys) > 0 {
+					topKBoundUpdateFromWorst(topKBound, localHeap.entries[0].keys[0])
 				}
 				scratch.RowArena.Reset()
 				return nil
@@ -1094,8 +1124,12 @@ func (cp *CompiledPlan) execColumnarRows(
 					}
 				}
 				var boundCol *collections.ProjectedColumnSlice
-				if topKBound != nil && topKOrderSlot >= 0 && topKOrderSlot < len(batch.Columns) && batch.Columns[topKOrderSlot].Kind == collections.ProjectedColumnInt64 {
-					boundCol = &batch.Columns[topKOrderSlot]
+				if topKBound != nil && topKOrderSlot >= 0 && topKOrderSlot < len(batch.Columns) {
+					c := &batch.Columns[topKOrderSlot]
+					if (!topKBound.IsString && c.Kind == collections.ProjectedColumnInt64) ||
+						(topKBound.IsString && c.Kind == collections.ProjectedColumnString) {
+						boundCol = c
+					}
 				}
 				for i, r := range matched {
 					if i&1023 == 0 {
@@ -1110,9 +1144,35 @@ func (cp *CompiledPlan) execColumnarRows(
 						return errUnnestEarlyStop
 					}
 					if boundCol != nil && (boundCol.Valid == nil || boundCol.Valid[r]) && (boundCol.Missing == nil || !boundCol.Missing[r]) {
-						if bVal, active := topKBound.Current(); active {
-							v := boundCol.Int64s[r]
-							if (topKBound.Desc && v < bVal) || (!topKBound.Desc && v > bVal) {
+						if !topKBound.IsString {
+							if bVal, active := topKBound.Current(); active {
+								v := boundCol.Int64s[r]
+								if (topKBound.Desc && v < bVal) || (!topKBound.Desc && v > bVal) {
+									continue
+								}
+							}
+						} else if bStr, active := topKBound.StringCutoff(); active {
+							var rejected bool
+							if boundCol.DictBytes != nil {
+								if code := boundCol.DictCodes[r]; code >= 0 && int(code) < len(boundCol.DictBytes) {
+									b := boundCol.DictBytes[code]
+									rejected = (topKBound.Desc && string(b) < bStr) || (!topKBound.Desc && string(b) > bStr)
+								}
+							} else if len(boundCol.DictOffsets) > 1 {
+								if code := boundCol.DictCodes[r]; code >= 0 && int(code)+1 < len(boundCol.DictOffsets) {
+									b := boundCol.DictArena[boundCol.DictOffsets[code]:boundCol.DictOffsets[code+1]]
+									rejected = (topKBound.Desc && string(b) < bStr) || (!topKBound.Desc && string(b) > bStr)
+								}
+							} else if boundCol.Dict != nil {
+								if code := boundCol.DictCodes[r]; code >= 0 && int(code) < len(boundCol.Dict) {
+									sv := boundCol.Dict[code]
+									rejected = (topKBound.Desc && sv < bStr) || (!topKBound.Desc && sv > bStr)
+								}
+							} else if r < len(boundCol.Strings) {
+								sv := boundCol.Strings[r]
+								rejected = (topKBound.Desc && sv < bStr) || (!topKBound.Desc && sv > bStr)
+							}
+							if rejected {
 								continue
 							}
 						}
@@ -1304,11 +1364,52 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 	if len(fastPreds) > 0 {
 		preFilter = buildColumnarPreFilterSpec(cp.lateMatColumnarCols, cp.lateMatFilter, fastPreds, cp.opts.NullSemantics, workers, false)
 	}
+	var (
+		zonePreds            []collections.ColumnZonePredicate
+		topKBound            *collections.ColumnTopKBound
+		orderByZoneCol       string
+		orderByZoneDesc      bool
+		orderByZoneNullsLast bool
+		topKOrderSlot        = -1
+	)
+	if isInfallibleTopNExpr(cp.lateMatFilter) {
+		zonePreds = cp.extractColumnarZonePredicatesFor(cp.lateMatScanFields, cp.lateMatColumnarCols)
+		if topKLimit > 0 && len(cp.lateMatOrderBy) >= 1 {
+			allInfallibleOrderBy := true
+			for _, ob := range cp.lateMatOrderBy {
+				if !isInfallibleTopNExpr(ob.expr) {
+					allInfallibleOrderBy = false
+					break
+				}
+			}
+			if allInfallibleOrderBy {
+				if slot := directFieldSlot(cp.lateMatOrderBy[0].expr); slot >= 0 && slot < len(cp.lateMatColumnarCols) {
+					if supported, isStr := columnarZoneOrderFieldKind(cp.col.MetaView(), cp.lateMatScanFields, cp.lateMatColumnarCols, slot); supported {
+						topKOrderSlot = slot
+						topKBound = &collections.ColumnTopKBound{
+							Column:   cp.lateMatColumnarCols[slot],
+							Desc:     cp.lateMatOrderBy[0].desc,
+							IsString: isStr,
+						}
+						orderByZoneCol = cp.lateMatColumnarCols[slot]
+						orderByZoneDesc = cp.lateMatOrderBy[0].desc
+						orderByZoneNullsLast = cp.lateMatOrderBy[0].nullsLast
+					}
+				}
+			}
+		}
+	}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.lateMatColumnarCols, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs:                 true,
+		ZonePredicates:                zonePreds,
+		TopKBound:                     topKBound,
+		EnableTopKGranulePruning:      topKBound != nil,
+		OrderByZoneColumn:             orderByZoneCol,
+		OrderByZoneDesc:               orderByZoneDesc,
+		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PreFilterColumns:              preFilter.preFilterColumns(),
@@ -1358,6 +1459,10 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 						continue
 					}
 					fillTupleFromColumnBatch(scratch.Tuple[:numFields], batch.Columns, r)
+					if topKBound != nil && topKOrderSlot >= 0 && topKBoundRejectsValue(topKBound, scratch.Tuple[topKOrderSlot]) {
+						scratch.RowArena.Reset()
+						continue
+					}
 					meta := RowMeta{ID: batch.DocIDs[r]}
 					for oi, ob := range cp.lateMatOrderBy {
 						v, eErr := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
@@ -1368,6 +1473,9 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 					}
 					if err := localHeap.consider(batch.DocIDs[r], keyBuf); err != nil {
 						return err
+					}
+					if topKBound != nil && len(localHeap.entries) >= topKLimit && len(localHeap.entries[0].keys) > 0 {
+						topKBoundUpdateFromWorst(topKBound, localHeap.entries[0].keys[0])
 					}
 					scratch.RowArena.Reset()
 				}
@@ -1400,6 +1508,10 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 					continue
 				}
 			}
+			if topKBound != nil && topKOrderSlot >= 0 && topKBoundRejectsValue(topKBound, scratch.Tuple[topKOrderSlot]) {
+				scratch.RowArena.Reset()
+				continue
+			}
 			for oi, ob := range cp.lateMatOrderBy {
 				v, eErr := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if eErr != nil {
@@ -1409,6 +1521,9 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 			}
 			if err := localHeap.consider(batch.DocIDs[r], keyBuf); err != nil {
 				return err
+			}
+			if topKBound != nil && len(localHeap.entries) >= topKLimit && len(localHeap.entries[0].keys) > 0 {
+				topKBoundUpdateFromWorst(topKBound, localHeap.entries[0].keys[0])
 			}
 			scratch.RowArena.Reset()
 		}
@@ -1689,6 +1804,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinctTightMem(
 		Workers:                       workers,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		ZeroCopyGranules:              true,
 	}, func(_ int, batch *collections.ProjectedColumnBatch) error {
 		if nonInt64.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
@@ -2018,6 +2134,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 		Workers:                       workers,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		ZeroCopyGranules:              true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if nonInt64.Load() {
 			return collections.ErrColumnQueryPlanUnsupported

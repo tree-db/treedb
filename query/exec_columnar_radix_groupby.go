@@ -7281,11 +7281,22 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	}
 	emptyMeta := RowMeta{}
 
+	useZeroCopyGranules := preFilter == nil &&
+		!plan.dictPreAggStr &&
+		!plan.dictPreAggStrAggs &&
+		!plan.dictPreAggStrNoAgg &&
+		plan.shape != radixShapeInt64String &&
+		plan.shape != radixShapeInt64Int64String &&
+		!plan.intKeys[0].isStrExtract &&
+		(plan.numIntKeys < 2 || !plan.intKeys[1].isStrExtract) &&
+		!(hasFastFilter && fastFilterHasDictPred(fastFilter))
+
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {

@@ -42,6 +42,7 @@ import (
 	"treedb.dev/internal/outerleaf"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/stableio"
 	"treedb.dev/internal/template"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
@@ -10056,6 +10057,9 @@ type DB struct {
 	nativeRootValueLogAppendLanes  []*lane
 	nativeRootValueLogAppendSeq    atomic.Uint32
 	nativeRootValueLogAppendShared bool
+	valueLogDirSyncMu              sync.Mutex
+	valueLogDirSyncEntries         map[string]*coalescedDirSyncEntry
+	valueLogDirSyncFn              func(dir string) error
 	laneMu                         sync.Mutex
 	laneCond                       *sync.Cond
 	nextLane                       int
@@ -19130,7 +19134,8 @@ func (db *DB) prepareAppendFrames(
 		return nil, 0, nil
 	}
 	leafLogAppend := db.isLeafLogAppendLane(l)
-	if blockCompression && !leafLogAppend && !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes) {
+	offLockBlockPrep := leafLogAppend || db.isNativeRootValueLogAppendLane(l)
+	if blockCompression && !offLockBlockPrep && !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes) {
 		// The direct writer owns small/unprepared block batches; avoid scanning
 		// their byte boundaries once here and again during append.
 		return nil, 0, nil
@@ -19149,7 +19154,7 @@ func (db *DB) prepareAppendFrames(
 		return nil, 0, nil
 	}
 	useWorkers := db.shouldUseVlogDictPrepWorkers(l, frameCount, rawPayloadBytes)
-	if blockCompression && !leafLogAppend && !useWorkers {
+	if blockCompression && !offLockBlockPrep && !useWorkers {
 		// The writer owns persistent block-compression backoff. Keep small batches
 		// there rather than resetting pooled-preparer hints between calls.
 		return nil, 0, nil
@@ -19176,6 +19181,9 @@ func (db *DB) prepareAppendFrames(
 		preparer.SetBlockCompression(blockCodec, blockCompression)
 		preparer.SetKeepPolicy(ioNsPerStoredByte, encodeNsPerRawByte, safetyMargin)
 		preparer.SetEncodeSampleStride(0)
+		if resetBlockCompressionHints || (offLockBlockPrep && blockCompression) {
+			preparer.ResetCompressionHints()
+		}
 		for fi := 0; fi < frameCount; fi++ {
 			start, end := prepared[fi].start, prepared[fi].end
 			bodyBuf := getVlogPreparedFrameBody()
@@ -32030,6 +32038,76 @@ func (db *DB) rotateValueLogMuHeldCapture(l *lane, capture *stableOuterLeafCaptu
 	return db.rotateValueLogMuHeldToSeqCapture(l, l.vlogSeq+1, capture)
 }
 
+type coalescedDirSyncEntry struct {
+	mu   sync.Mutex
+	want atomic.Uint64
+	done atomic.Uint64
+}
+
+func syncValueLogDirectory(dir string) (err error) {
+	if runtime.GOOS == "windows" || dir == "" || dir == "." {
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	if err := stableio.SyncDirectory(f); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (db *DB) valueLogDirSyncEntry(dir string) *coalescedDirSyncEntry {
+	cleanDir := filepath.Clean(dir)
+	db.valueLogDirSyncMu.Lock()
+	defer db.valueLogDirSyncMu.Unlock()
+	if db.valueLogDirSyncEntries == nil {
+		db.valueLogDirSyncEntries = make(map[string]*coalescedDirSyncEntry, 2)
+	}
+	entry := db.valueLogDirSyncEntries[cleanDir]
+	if entry == nil {
+		entry = &coalescedDirSyncEntry{}
+		db.valueLogDirSyncEntries[cleanDir] = entry
+	}
+	return entry
+}
+
+func (db *DB) syncValueLogDirCoalesced(dir string) error {
+	if runtime.GOOS == "windows" || dir == "" {
+		return nil
+	}
+	cleanDir := filepath.Clean(dir)
+	if cleanDir == "" || cleanDir == "." {
+		return nil
+	}
+	syncFn := syncValueLogDirectory
+	if db != nil && db.valueLogDirSyncFn != nil {
+		syncFn = db.valueLogDirSyncFn
+	}
+	if db == nil || durabilitycut.Enabled() {
+		return syncFn(cleanDir)
+	}
+	entry := db.valueLogDirSyncEntry(cleanDir)
+	want := entry.want.Add(1)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.done.Load() >= want {
+		return nil
+	}
+	target := entry.want.Load()
+	if err := syncFn(cleanDir); err != nil {
+		return err
+	}
+	entry.done.Store(target)
+	return nil
+}
+
 func (db *DB) ensureValueLogWriterMuHeld(l *lane) error {
 	if l == nil {
 		return errWALUnavailable
@@ -32193,6 +32271,8 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 			} else {
 				w, err = valuelog.NewWriterWithStableResourcePinRegistry(path, fileID, db.valueLogIdentityPins)
 			}
+		} else if db.isSharedNativeRootValueLogAppendLane(l) && !durabilitycut.Enabled() {
+			w, err = valuelog.NewWriterWithMetadataAndDirSync(path, fileID, db.valueLogIdentityPins.MetadataOwner(), db.syncValueLogDirCoalesced)
 		} else {
 			w, err = valuelog.NewWriterWithMetadata(path, fileID, db.valueLogIdentityPins.MetadataOwner())
 		}

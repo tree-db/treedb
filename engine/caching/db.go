@@ -915,6 +915,7 @@ func publishPoolPressureSnapshot(snap poolPressureSnapshot, sampledAt time.Time)
 	if snap.level != poolPressureNormal {
 		drainAppendOnlyDirectValueArenaStrongFreelist()
 		memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
+		commitlog.TrimRawKVBatchCompressPools()
 	}
 	maybeTrimEntrySliceLeasesUnderPressure(snap.level, sampledAt)
 }
@@ -13106,6 +13107,7 @@ func (db *DB) ReleaseQuiescentArenas() {
 	memtable.ReleaseQuiescentAppendOnlyValueArenaPools(0)
 	drainAppendOnlyDirectValueArenaStrongFreelist()
 	zipper.ReleaseQuiescentSpanNativeLeafLogPayloadArenas(0)
+	commitlog.TrimRawKVBatchCompressPools()
 }
 
 func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mode) (memtable.Table, error) {
@@ -29240,6 +29242,7 @@ func (db *DB) Close() error {
 	drainAppendOnlyDirectValueArenaStrongFreelist()
 	memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
 	memtable.ReleaseQuiescentAppendOnlyValueArenaPools(0)
+	commitlog.TrimRawKVBatchCompressPools()
 	// Drain any in-flight dict-profile publish callbacks before teardown.
 	// New callbacks will observe closing=true and return without touching stores.
 	db.valueLogDictApplyMu.Lock()

@@ -41,6 +41,7 @@ const (
 	rawKVBatchCompressProbeMinBytes       = 256 << 10
 	rawKVBatchCompressProbeWindowBytes    = 32 << 10
 	rawKVBatchMinLZLevel                  = minlz.LevelFastestSIMD
+	rawKVBatchMinLZPoolCap                = 4
 	rawKVZeroBatchHeaderSize              = 2 + 4 + 4
 	rawKVOpHeaderSize                     = 1 + 4 + 4
 	rawKVOpRevisionHeaderSize             = rawKVOpHeaderSize + 8
@@ -2826,6 +2827,90 @@ func RawKVBatchCompressedScratchCap(rawLen int) int {
 	return rawKVBatchCompressedHeaderSize + maxComp
 }
 
+type minlzBlockEncoderPool struct {
+	level    int
+	strong   chan *minlz.BlockEncoder
+	overflow sync.Pool
+}
+
+func newMinLZBlockEncoderPool(level, strongCap int) *minlzBlockEncoderPool {
+	return &minlzBlockEncoderPool{
+		level:  level,
+		strong: make(chan *minlz.BlockEncoder, strongCap),
+	}
+}
+
+func (p *minlzBlockEncoderPool) get() *minlz.BlockEncoder {
+	select {
+	case enc := <-p.strong:
+		if enc != nil {
+			return enc
+		}
+	default:
+	}
+	if v := p.overflow.Get(); v != nil {
+		if enc, ok := v.(*minlz.BlockEncoder); ok && enc != nil {
+			return enc
+		}
+	}
+	return minlz.NewBlockEncoder(p.level)
+}
+
+func (p *minlzBlockEncoderPool) put(enc *minlz.BlockEncoder) {
+	if enc == nil {
+		return
+	}
+	select {
+	case p.strong <- enc:
+		return
+	default:
+	}
+	p.overflow.Put(enc)
+}
+
+func (p *minlzBlockEncoderPool) trim() {
+	for {
+		select {
+		case enc := <-p.strong:
+			if enc != nil {
+				enc.Reset()
+			}
+		default:
+			return
+		}
+	}
+}
+
+var (
+	rawKVBatchMinLZSIMDPool    = newMinLZBlockEncoderPool(rawKVBatchMinLZLevel, rawKVBatchMinLZPoolCap)
+	rawKVBatchMinLZFastestPool = newMinLZBlockEncoderPool(minlz.LevelFastest, rawKVBatchMinLZPoolCap)
+)
+
+// TrimRawKVBatchCompressPools drains any strongly retained MinLZ block encoders
+// from the bounded RawKVBatch compression pools and calls Reset on each so
+// quiescent/closed databases return encoder scratch buffers to the Go runtime.
+func TrimRawKVBatchCompressPools() {
+	rawKVBatchMinLZSIMDPool.trim()
+	rawKVBatchMinLZFastestPool.trim()
+}
+
+func tryEncodeMinLZBlock(dst, src []byte, level int) []byte {
+	switch level {
+	case rawKVBatchMinLZLevel:
+		enc := rawKVBatchMinLZSIMDPool.get()
+		comp := enc.TryEncode(dst, src)
+		rawKVBatchMinLZSIMDPool.put(enc)
+		return comp
+	case minlz.LevelFastest:
+		enc := rawKVBatchMinLZFastestPool.get()
+		comp := enc.TryEncode(dst, src)
+		rawKVBatchMinLZFastestPool.put(enc)
+		return comp
+	default:
+		return minlz.TryEncode(dst, src, level)
+	}
+}
+
 func rawKVBatchPayloadProbeCompressible(scratch, raw []byte) bool {
 	const win = rawKVBatchCompressProbeWindowBytes
 	if len(raw) < rawKVBatchCompressProbeMinBytes {
@@ -2843,12 +2928,15 @@ func rawKVBatchPayloadProbeCompressible(scratch, raw []byte) bool {
 	}
 	offsets := [3]int{0, (len(raw) - win) / 2, len(raw) - win}
 	threshold := win - win/16
+	enc := rawKVBatchMinLZFastestPool.get()
 	for _, off := range offsets {
-		comp := minlz.TryEncode(probeDst, raw[off:off+win], minlz.LevelFastest)
+		comp := enc.TryEncode(probeDst, raw[off:off+win])
 		if len(comp) > 0 && len(comp) <= threshold {
+			rawKVBatchMinLZFastestPool.put(enc)
 			return true
 		}
 	}
+	rawKVBatchMinLZFastestPool.put(enc)
 	return false
 }
 
@@ -2895,7 +2983,7 @@ func CompressRawKVBatchPayloadTo(dst, raw []byte) (out []byte, compressed bool) 
 			buf = make([]byte, needed)
 		}
 		compDst := buf[rawKVBatchCompressedHeaderSize:needed]
-		comp := minlz.TryEncode(compDst, raw, rawKVBatchMinLZLevel)
+		comp := tryEncodeMinLZBlock(compDst, raw, rawKVBatchMinLZLevel)
 		if len(comp) == 0 {
 			return raw, false
 		}
@@ -3552,7 +3640,7 @@ func encodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) []byt
 
 	if cap(dst) >= collectionBatchS2HeaderSize+maxComp {
 		compDst := dst[collectionBatchS2HeaderSize : collectionBatchS2HeaderSize+maxComp]
-		comp := minlz.TryEncode(compDst, raw, level)
+		comp := tryEncodeMinLZBlock(compDst, raw, level)
 		if len(comp) > 0 {
 			outLen := collectionBatchS2HeaderSize + len(comp)
 			if outLen <= total-total/8 {
@@ -3572,7 +3660,7 @@ func encodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) []byt
 
 	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxComp)
 	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compBuf)
-	comp := minlz.TryEncode((*compBuf)[:maxComp], raw, level)
+	comp := tryEncodeMinLZBlock((*compBuf)[:maxComp], raw, level)
 	if len(comp) > 0 {
 		outLen := collectionBatchS2HeaderSize + len(comp)
 		if outLen <= total-total/8 {

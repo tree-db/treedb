@@ -5,9 +5,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/tree-db/minlz"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -704,4 +706,197 @@ func TestCollectionBatchBSONColumnarConcurrentRace(t *testing.T) {
 	for err := range errCh {
 		t.Fatal(err)
 	}
+}
+
+func w7ColMake37FieldTestDocs(t *testing.T, n int) []CollectionDocument {
+	t.Helper()
+	cities := []string{"austin", "boston", "chicago", "denver", "miami", "seattle", "newyork", "atlanta"}
+	bio := strings.Repeat("x", 96)
+	docs := make([]CollectionDocument, n)
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("doc-%08d", i)
+		city := cities[i%len(cities)]
+		d := make(bson.D, 0, 37)
+		d = append(d,
+			bson.E{Key: "_id", Value: id},
+			bson.E{Key: "email", Value: fmt.Sprintf("user-%08d@example.com", i)},
+			bson.E{Key: "city", Value: city},
+			bson.E{Key: "age", Value: int64(18 + (i % 67))},
+			bson.E{Key: "active", Value: i%2 == 0},
+			bson.E{Key: "score", Value: float64(i%1000) / 10.0},
+			bson.E{Key: "tags", Value: bson.A{city, fmt.Sprintf("bucket-%02d", i%32)}},
+			bson.E{Key: "profile", Value: bson.D{
+				{Key: "rank", Value: int32(i % 1000)},
+				{Key: "bio", Value: bio},
+			}},
+		)
+		for k := 3; k < 32; k++ {
+			d = append(d, bson.E{
+				Key:   fmt.Sprintf("idx_f%02d", k),
+				Value: fmt.Sprintf("v%02d-%06d", k, (i*(k*31+17))%10000),
+			})
+		}
+		raw, err := bson.Marshal(d)
+		if err != nil {
+			t.Fatalf("bson.Marshal(%d): %v", i, err)
+		}
+		docs[i] = CollectionDocument{ID: []byte(id), Document: raw}
+	}
+	return docs
+}
+
+func TestCollectionBatchBSONColumnarW7_37FieldsAndSpecializedOpsParity(t *testing.T) {
+	t.Run("2500x37_lossless_v7_roundtrip", func(t *testing.T) {
+		docs := w7ColMake37FieldTestDocs(t, 2500)
+		// Pass a small dst (typical ~100 KiB compressed buffer, smaller than maxComp)
+		// to exercise the scratch-owned compBuf path.
+		dst := make([]byte, 0, 128<<10)
+		comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst, "orders", docs)
+		if err != nil {
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
+		}
+		if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarMinLZ {
+			t.Fatalf("version=%d want %d", got, collectionBatchPayloadVersionBSONColumnarMinLZ)
+		}
+		if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		dec, err := DecodeCollectionInsertBatchByIDPayload(comp)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if dec.Collection != "orders" || len(dec.Documents) != len(docs) {
+			t.Fatalf("decoded collection=%q len=%d want orders/%d", dec.Collection, len(dec.Documents), len(docs))
+		}
+		for i := range docs {
+			if !bytes.Equal(dec.Documents[i].ID, docs[i].ID) || !bytes.Equal(dec.Documents[i].Document, docs[i].Document) {
+				t.Fatalf("doc[%d] mismatch", i)
+			}
+		}
+	})
+
+	t.Run("hdr9_8to15_mixed_lengths_and_hdr16_string_and_subdocs", func(t *testing.T) {
+		const n = 300
+		docs := make([]CollectionDocument, n)
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("mix-%06d", i)
+			// doc0 establishes expLen in 8..15 for idx_a/idx_b/idx_c (hl=9),
+			// while later docs vary lengths (0, 2, 7, 8, 11, 15, 24, 150) to
+			// exercise fast-run exit, single-col fallback, and fast-run re-entry.
+			fA := "aaaaaaaaaa" // l=11
+			fB := "bbbbbbbbbbbb"
+			fC := "ccccccccccc"
+			switch i % 8 {
+			case 1:
+				fA = ""
+				fC = "c"
+			case 2:
+				fB = "short"
+			case 3:
+				fA = "1234567" // l=8
+				fB = "12345678901234"
+			case 4:
+				fB = "longer-than-15-bytes-string-value"
+			case 5:
+				fA = strings.Repeat("A", 160) // >128B uvarint slow path
+			case 6:
+				fC = strings.Repeat("C", 40)
+			}
+			tenant := fmt.Sprintf("tenant-%03d", i%64)
+			if i%11 == 0 {
+				tenant = "t"
+			} else if i%11 == 5 {
+				tenant = strings.Repeat("T", 140)
+			}
+			d := bson.D{
+				{Key: "_id", Value: id},
+				{Key: "tenant_id", Value: tenant}, // hl=11 -> bsonOpHdr16String
+				{Key: "currency_c", Value: "USD"}, // hl=12 -> bsonOpHdr16String
+				{Key: "tags", Value: bson.A{"a", fmt.Sprintf("tag-%d", i%100)}},
+				{Key: "profile", Value: bson.D{{Key: "r", Value: int32(i)}, {Key: "b", Value: fB}}},
+				{Key: "idx_fa0", Value: fA},
+				{Key: "idx_fb0", Value: fB},
+				{Key: "idx_fc0", Value: fC},
+			}
+			raw, err := bson.Marshal(d)
+			if err != nil {
+				t.Fatalf("bson.Marshal(%d): %v", i, err)
+			}
+			docs[i] = CollectionDocument{ID: []byte(id), Document: raw}
+		}
+		rawV1, err := EncodeCollectionInsertBatchByIDPayload("mix", docs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compV7, ok := tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(nil, "mix", docs, len(rawV1))
+		if !ok {
+			t.Fatal("expected v7 encode to succeed")
+		}
+		if err := validateCollectionInsertBatchByIDPayload(compV7); err != nil {
+			t.Fatalf("validate v7: %v", err)
+		}
+		dec, err := DecodeCollectionInsertBatchByIDPayload(compV7)
+		if err != nil {
+			t.Fatalf("decode v7: %v", err)
+		}
+		for i := range docs {
+			if !bytes.Equal(dec.Documents[i].ID, docs[i].ID) || !bytes.Equal(dec.Documents[i].Document, docs[i].Document) {
+				t.Fatalf("doc[%d] mismatch", i)
+			}
+		}
+
+		// Corrupt 9th header byte and non-NUL terminator inside a bsonOpHdr9String8to15 run -> must fail closed.
+		doc0 := docs[0].Document
+		idxPos := bytes.Index(doc0, []byte{0x02, 'i', 'd', 'x', '_', 'f', 'a', '0', 0x00})
+		if idxPos < 0 {
+			t.Fatal("missing idx_fa0 header")
+		}
+		badHdr9 := append([]byte(nil), doc0...)
+		badHdr9[idxPos+8] = 'X' // corrupt 9th header byte
+		badNul := append([]byte(nil), doc0...)
+		l32 := binary.LittleEndian.Uint32(badNul[idxPos+9 : idxPos+13])
+		badNul[idxPos+13+int(l32)-1] = 'Z' // corrupt string NUL terminator
+		for name, badDoc := range map[string][]byte{"badHdr9": badHdr9, "badNul": badNul} {
+			badBatch := []CollectionDocument{
+				{ID: []byte("mix-000000"), Document: doc0},
+				{ID: []byte("mix-000001"), Document: badDoc},
+			}
+			s := acquireBSONColumnarScratch()
+			body, ok := buildBSONColumnarBody(s, "mix", badBatch, 4096)
+			releaseBSONColumnarScratch(s)
+			if ok || body != nil {
+				t.Fatalf("%s unexpectedly succeeded", name)
+			}
+		}
+	})
+
+	t.Run("scratch_compBuf_and_arena_bounded_retention", func(t *testing.T) {
+		// Steady-state 2500x37 batch should retain colArena, body, and compBuf within RingMaxBytes.
+		docs := w7ColMake37FieldTestDocs(t, 2500)
+		rawV1, err := EncodeCollectionInsertBatchByIDPayload("orders", docs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dedicated := bsonColumnarScratchPool.New().(*bsonColumnarEncodeScratch)
+		body, ok := buildBSONColumnarBody(dedicated, "orders", docs, len(rawV1))
+		if !ok {
+			t.Fatal("buildBSONColumnarBody failed")
+		}
+		maxComp := minlz.MaxEncodedLen(len(body))
+		if cap(dedicated.compBuf) < maxComp {
+			dedicated.compBuf = make([]byte, maxComp)
+		}
+		retained := cap(dedicated.colArena) + cap(dedicated.idsCol) + cap(dedicated.body) + cap(dedicated.compBuf)
+		if retained > collectionBatchBSONColumnarRingMaxBytes {
+			t.Fatalf("steady-state 2500x37 retained=%d exceeds ring max=%d", retained, collectionBatchBSONColumnarRingMaxBytes)
+		}
+		// Oversized buffers must be dropped on release.
+		dedicated.colArena = make([]byte, 0, collectionBatchBSONColumnarMaxBodyCap+1)
+		dedicated.body = make([]byte, 0, collectionBatchBSONColumnarMaxBodyCap+1)
+		dedicated.compBuf = make([]byte, 0, collectionBatchBSONColumnarMaxCompCap+1)
+		releaseBSONColumnarScratch(dedicated)
+		if dedicated.colArena != nil || dedicated.body != nil || dedicated.compBuf != nil {
+			t.Fatalf("oversized scratch buffers were not dropped on release")
+		}
+	})
 }

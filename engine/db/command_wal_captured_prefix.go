@@ -300,7 +300,13 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 					// frontier before acquiring commandWALRawPublishMu so
 					// CaptureContiguousDurableBarrier finds zero dirty lanes
 					// in the common case and avoids fdatasync under the lock.
-					if preSyncErr := target.journalPool.SyncDirtyLanesThroughCurrent(); preSyncErr != nil {
+					preSyncCallsBefore := target.journalPool.WriterDurabilityStats().FileSyncCalls
+					preSyncStart := time.Now()
+					preSyncErr := target.journalPool.SyncDirtyLanesThroughCurrent()
+					if target.journalPool.WriterDurabilityStats().FileSyncCalls > preSyncCallsBefore {
+						physSyncDur += time.Since(preSyncStart)
+					}
+					if preSyncErr != nil {
 						err = preSyncErr
 					} else {
 						var (
@@ -317,13 +323,24 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 						func() {
 							db.commandWALRawPublishMu.Lock()
 							defer db.commandWALRawPublishMu.Unlock()
+							capSyncCallsBefore := target.journalPool.WriterDurabilityStats().FileSyncCalls
+							var depDur time.Duration
+							capStart := time.Now()
 							barrierLSN, barrierCap, barrierErr = target.journalPool.CaptureContiguousDurableBarrier(
 								capturedLSN,
 								func(depTarget uint64) error {
+									depStart := time.Now()
 									depErr = db.syncCommandWALDependenciesThrough(depTarget, nil)
+									depDur += time.Since(depStart)
 									return depErr
 								},
 							)
+							capDur := time.Since(capStart)
+							if target.journalPool.WriterDurabilityStats().FileSyncCalls > capSyncCallsBefore {
+								if netSync := capDur - depDur; netSync > 0 {
+									physSyncDur += netSync
+								}
+							}
 							if barrierLSN != 0 {
 								db.registerCommandWALPoolBarrierLSN(barrierLSN)
 							}

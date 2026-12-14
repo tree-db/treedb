@@ -170,8 +170,9 @@ func (s *groupedFrameTinyLFU) estimate(h uint64) uint8 {
 
 // advanceWindow adds a batched access count and triggers atomic halving when
 // the aging window (10 * width accesses) elapses. Rechecks the threshold after
-// acquiring halving and subtracts one window while preserving concurrent excess
-// accesses so two concurrent threshold crossers never double-halve one window.
+// acquiring halving, subtracts one window while preserving concurrent excess
+// accesses, and loops after releasing halving if another full window arrived
+// concurrently during halving.
 func (s *groupedFrameTinyLFU) advanceWindow(delta uint64, c *groupedFrameCache) {
 	if s == nil || delta == 0 {
 		return
@@ -179,22 +180,29 @@ func (s *groupedFrameTinyLFU) advanceWindow(delta uint64, c *groupedFrameCache) 
 	if s.accesses.Add(delta) < s.resetThreshold {
 		return
 	}
-	if !s.halving.CompareAndSwap(false, true) {
-		return
-	}
-	defer s.halving.Store(false)
-
 	for {
-		cur := s.accesses.Load()
-		if cur < s.resetThreshold {
+		if !s.halving.CompareAndSwap(false, true) {
 			return
 		}
-		next := cur - s.resetThreshold
-		if s.accesses.CompareAndSwap(cur, next) {
-			break
+		consumed := false
+		for {
+			cur := s.accesses.Load()
+			if cur < s.resetThreshold {
+				break
+			}
+			if s.accesses.CompareAndSwap(cur, cur-s.resetThreshold) {
+				consumed = true
+				break
+			}
+		}
+		if consumed {
+			s.halve(c)
+		}
+		s.halving.Store(false)
+		if !consumed || s.accesses.Load() < s.resetThreshold {
+			return
 		}
 	}
-	s.halve(c)
 }
 
 func (s *groupedFrameTinyLFU) halve(c *groupedFrameCache) {
@@ -218,16 +226,11 @@ func (s *groupedFrameTinyLFU) halve(c *groupedFrameCache) {
 	}
 	if c != nil {
 		for i := range c.shards {
-			floor := &c.shards[i].admitFloor
-			for retry := 0; retry < tinyLFUMaxCASRetries; retry++ {
-				cur := floor.Load()
-				if cur == 0 {
-					break
-				}
-				if floor.CompareAndSwap(cur, cur>>1) {
-					break
-				}
-			}
+			// Clearing the Doorkeeper drops resident frequency estimates by 1
+			// on top of halving; invalidate cached shard admission floors
+			// completely so stale floors never reject valid admissions.
+			c.shards[i].admitFloor.Store(0)
+			c.shards[i].rejectStreak.Store(0)
 		}
 	}
 	s.resets.Add(1)

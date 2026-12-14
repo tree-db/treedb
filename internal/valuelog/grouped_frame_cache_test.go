@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -1039,7 +1040,19 @@ func BenchmarkGroupedFrameCache_MixedZipfScan(b *testing.B) {
 		baseEntries      = totalBudgetBytes / frameBytes // 256 frames
 	)
 	offsets := groupedCacheOffsets(frameBytes)
-	raw := bytes.Repeat([]byte("M"), frameBytes)
+	// Pre-allocate distinct backing slices so resident cached frames occupy
+	// distinct heap buffers rather than aliasing one shared []byte.
+	const distinctRawCount = 512
+	rawPool := make([][]byte, distinctRawCount)
+	for i := range rawPool {
+		buf := make([]byte, frameBytes)
+		buf[0] = byte(i)
+		buf[frameBytes-1] = byte(i >> 8)
+		rawPool[i] = buf
+	}
+	rawFor := func(start int64) []byte {
+		return rawPool[int((uint64(start)/4096)%distinctRawCount)]
+	}
 
 	runWorkload := func(b *testing.B, name string, buildTrace func(n int) []int64, simulateDecodeOnMiss bool) {
 		b.Run(name, func(b *testing.B) {
@@ -1048,12 +1061,11 @@ func BenchmarkGroupedFrameCache_MixedZipfScan(b *testing.B) {
 				compressed = bytes.Repeat([]byte("S"), frameBytes)
 			}
 
-			// Reserve exact equal-memory budget (any sketch metadata bytes are deducted
-			// from frame byte budget so total memory <= totalBudgetBytes).
+			// Reserve exact equal-memory budget: deduct sketch metadata bytes
+			// (plus any extra shard/slot structural metadata beyond baseline)
+			// from the frame byte budget so total memory <= totalBudgetBytes.
 			f := newTestGroupedCacheFile(baseEntries, frameBytes*2, totalBudgetBytes)
-			// Prime one entry so any lazily allocated metadata is measured and deducted
-			// from the frame budget for strict equal-memory accounting.
-			_ = f.groupedFrameCacheStore(cb122FrameStart(0), false, 1, offsets, raw, false)
+			_ = f.groupedFrameCacheStore(cb122FrameStart(0), false, 1, offsets, rawFor(cb122FrameStart(0)), false)
 			var sketchBytes int64
 			cache := f.ensureGroupedFrameCache()
 			if cache != nil {
@@ -1075,7 +1087,8 @@ func BenchmarkGroupedFrameCache_MixedZipfScan(b *testing.B) {
 
 			// Warmup 16K ops before timing.
 			for i := 0; i < 16384; i++ {
-				cb122AccessFrame(f, trace[i%traceLen], raw, offsets, dst)
+				start := trace[i%traceLen]
+				cb122AccessFrame(f, start, rawFor(start), offsets, dst)
 			}
 
 			var hits, misses uint64
@@ -1097,7 +1110,7 @@ func BenchmarkGroupedFrameCache_MixedZipfScan(b *testing.B) {
 							decScratch[j] = acc
 						}
 					}
-					_ = f.groupedFrameCacheStore(start, false, 1, offsets, raw, false)
+					_ = f.groupedFrameCacheStore(start, false, 1, offsets, rawFor(start), false)
 				}
 			}
 			b.StopTimer()
@@ -1168,32 +1181,41 @@ func TestGroupedFrameCacheTinyLFUCodeRabbitInvariants(t *testing.T) {
 		if before < 12 {
 			t.Fatalf("seeded estimate=%d, want >= 12", before)
 		}
-		batches := int(s.resetThreshold / tinyLFUAccessBatch)
-		const workers = 8
-		perWorker := batches / workers
-		rem := batches % workers
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			n := perWorker
-			if w < rem {
-				n++
-			}
-			wg.Add(1)
-			go func(iters int) {
+		// Pre-fill strictly to resetThreshold - tinyLFUAccessBatch, then have
+		// TWO concurrent callers cross resetThreshold together (adding 2 *
+		// tinyLFUAccessBatch total = 1 full window + 1 excess batch).
+		s.accesses.Store(s.resetThreshold - tinyLFUAccessBatch)
+		start := make(chan struct{})
+		var ready, wg sync.WaitGroup
+		ready.Add(2)
+		wg.Add(2)
+		for w := 0; w < 2; w++ {
+			go func() {
 				defer wg.Done()
-				for i := 0; i < iters; i++ {
-					s.advanceWindow(tinyLFUAccessBatch, nil)
-				}
-			}(n)
+				ready.Done()
+				<-start
+				s.advanceWindow(tinyLFUAccessBatch, nil)
+			}()
 		}
+		ready.Wait()
+		close(start)
 		wg.Wait()
 		if resets := s.resets.Load(); resets != 1 {
-			t.Fatalf("resets after single-window concurrent advance = %d, want 1", resets)
+			t.Fatalf("resets after concurrent threshold cross = %d, want 1", resets)
+		}
+		if rem := s.accesses.Load(); rem != tinyLFUAccessBatch {
+			t.Fatalf("retained excess accesses = %d, want %d", rem, tinyLFUAccessBatch)
 		}
 		after := s.estimate(key)
 		if after < (before>>1) || after > (before>>1)+1 {
 			t.Fatalf("after single-window concurrent advance: estimate=%d (before=%d), want %d..%d (no double halve)",
 				after, before, before>>1, (before>>1)+1)
+		}
+		// Feeding the remaining (resetThreshold - tinyLFUAccessBatch) must
+		// trigger reset #2 immediately, proving excess was preserved.
+		s.advanceWindow(s.resetThreshold-tinyLFUAccessBatch, nil)
+		if resets := s.resets.Load(); resets != 2 {
+			t.Fatalf("resets after completing second window = %d, want 2", resets)
 		}
 	})
 
@@ -1242,47 +1264,61 @@ func TestGroupedFrameCacheTinyLFUCodeRabbitInvariants(t *testing.T) {
 	t.Run("RejectedScanDoesNotEvictPeerShardHotFrame", func(t *testing.T) {
 		const frameBytes = 1024
 		const entries = 8
-		budget := int64(4 * frameBytes)
-		f := newTestGroupedCacheFile(entries, frameBytes*2, budget)
-		c := f.ensureGroupedFrameCache()
-		c.ensureTinyLFU()
-		if len(c.shards) < 2 {
-			t.Fatalf("expected >= 2 shards, got %d", len(c.shards))
-		}
+		var peerEvictCalls atomic.Int64
+		var peerCache *groupedFrameCache
+		sharedBudget := newGroupedFrameCacheBudgetWithEvict(int64(4*frameBytes), func(exclude *groupedFrameCache, _ int) bool {
+			peerEvictCalls.Add(1)
+			if peerCache == nil || peerCache == exclude {
+				return false
+			}
+			for i := range peerCache.shards {
+				if peerCache.tryEvictOldestFromShard(i) > 0 {
+					return true
+				}
+			}
+			return false
+		})
+		fMain := &File{}
+		cMain := newGroupedFrameCache(fMain, entries, frameBytes*2, 0, sharedBudget)
+		fMain.groupedFrameCache.Store(cMain)
+		cMain.ensureTinyLFU()
+
+		fPeer := &File{}
+		peerCache = newGroupedFrameCache(fPeer, entries, frameBytes*2, 0, sharedBudget)
+		fPeer.groupedFrameCache.Store(peerCache)
+		peerCache.ensureTinyLFU()
+
 		offsets := groupedCacheOffsets(frameBytes)
 		raw := bytes.Repeat([]byte("P"), frameBytes)
 		dst := make([]byte, 0, frameBytes)
 
 		var shard0Keys []int64
-		var shard1Hot int64
-		for id := 1; len(shard0Keys) < 4 || shard1Hot == 0; id++ {
+		for id := 1; len(shard0Keys) < 3; id++ {
 			start := cb122FrameStart(id)
-			idx := int(groupedFrameCacheHash(start, false) & uint64(len(c.shards)-1))
-			if idx == 0 && len(shard0Keys) < 4 {
+			if int(groupedFrameCacheHash(start, false)&uint64(len(cMain.shards)-1)) == 0 {
 				shard0Keys = append(shard0Keys, start)
-			} else if idx == 1 && shard1Hot == 0 {
-				shard1Hot = start
 			}
 		}
-		for _, k := range shard0Keys[:3] {
-			if !c.store(k, false, 1, offsets, raw, false) {
+		for _, k := range shard0Keys {
+			if !cMain.store(k, false, 1, offsets, append([]byte(nil), raw...), false) {
 				t.Fatalf("store shard0 key %d failed", k)
 			}
 		}
-		if !c.store(shard1Hot, false, 1, offsets, raw, false) {
-			t.Fatalf("store shard1Hot failed")
+		peerHot := cb122FrameStart(999)
+		if !peerCache.store(peerHot, false, 1, offsets, append([]byte(nil), raw...), false) {
+			t.Fatalf("store peerHot failed")
 		}
 		for rep := 0; rep < 64; rep++ {
-			for _, k := range shard0Keys[:3] {
-				_, _, _, _ = f.groupedFrameCacheReadTo(k, false, 1, &offsets, frameBytes, 0, dst)
+			for _, k := range shard0Keys {
+				_, _, _, _ = fMain.groupedFrameCacheReadTo(k, false, 1, &offsets, frameBytes, 0, dst)
 			}
-			_, _, _, _ = f.groupedFrameCacheReadTo(shard1Hot, false, 1, &offsets, frameBytes, 0, dst)
+			_, _, _, _ = fPeer.groupedFrameCacheReadTo(peerHot, false, 1, &offsets, frameBytes, 0, dst)
 		}
 
 		var coldShard0 int64
 		for id := 50000; id < 60000; id++ {
 			start := cb122FrameStart(id)
-			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+			if int(groupedFrameCacheHash(start, false)&uint64(len(cMain.shards)-1)) == 0 {
 				coldShard0 = start
 				break
 			}
@@ -1290,11 +1326,62 @@ func TestGroupedFrameCacheTinyLFUCodeRabbitInvariants(t *testing.T) {
 		if coldShard0 == 0 {
 			t.Fatal("failed to find cold shard0 key")
 		}
-		if admitted := c.store(coldShard0, false, 1, offsets, raw, false); admitted {
+		if admitted := cMain.store(coldShard0, false, 1, offsets, append([]byte(nil), raw...), false); admitted {
 			t.Fatalf("expected cold scan key to be rejected by TinyLFU against hot local victim")
 		}
-		if _, _, err, hit := f.groupedFrameCacheReadTo(shard1Hot, false, 1, &offsets, frameBytes, 0, dst); err != nil || !hit {
-			t.Fatalf("peer shard hot frame was evicted by TinyLFU-rejected scan miss! hit=%v err=%v", hit, err)
+		if got := peerEvictCalls.Load(); got != 0 {
+			t.Fatalf("TinyLFU-rejected scan invoked peer eviction callback %d times, want 0", got)
+		}
+		if _, _, err, hit := fPeer.groupedFrameCacheReadTo(peerHot, false, 1, &offsets, frameBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("peer hot frame was evicted by TinyLFU-rejected scan miss! hit=%v err=%v", hit, err)
+		}
+	})
+
+	t.Run("MultiVictimBudgetRejectionLeavesFirstResidentIntact", func(t *testing.T) {
+		const smallBytes = 1024
+		const largeBytes = 2048
+		// Budget holds exactly 2 small frames (2048 B); admitting a 2048 B cold
+		// frame requires evicting BOTH residents in shard 0.
+		f := newTestGroupedCacheFile(8, largeBytes*2, int64(2*smallBytes))
+		c := f.ensureGroupedFrameCache()
+		c.ensureTinyLFU()
+		smallOffsets := groupedCacheOffsets(smallBytes)
+		largeOffsets := groupedCacheOffsets(largeBytes)
+		dst := make([]byte, 0, largeBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 3; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		// Victim 0 is cold (freq 1); Victim 1 is hot (freq ~15).
+		if !c.store(shard0Keys[0], false, 1, smallOffsets, bytes.Repeat([]byte("C"), smallBytes), false) {
+			t.Fatal("store cold resident failed")
+		}
+		if !c.store(shard0Keys[1], false, 1, smallOffsets, bytes.Repeat([]byte("H"), smallBytes), false) {
+			t.Fatal("store hot resident failed")
+		}
+		for rep := 0; rep < 64; rep++ {
+			_, _, _, _ = f.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &smallOffsets, smallBytes, 0, dst)
+		}
+		// Warm candidate slightly above victim 0 (freq ~3) but well below victim 1.
+		candHash := groupedFrameCacheHash(shard0Keys[2], false)
+		sk := c.sketch.Load()
+		for i := 0; i < 4; i++ {
+			sk.increment(candHash)
+		}
+		// Candidate must be rejected (cannot displace hot victim 1), and cold
+		// victim 0 must remain resident (not prematurely evicted!).
+		if admitted := c.store(shard0Keys[2], false, 1, largeOffsets, bytes.Repeat([]byte("L"), largeBytes), false); admitted {
+			t.Fatal("expected large candidate to be rejected against hot 2nd victim")
+		}
+		if _, _, err, hit := f.groupedFrameCacheReadTo(shard0Keys[0], false, 1, &smallOffsets, smallBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("first resident was prematurely evicted on multi-victim rejection! hit=%v err=%v", hit, err)
+		}
+		if _, _, err, hit := f.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &smallOffsets, smallBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("hot second resident was evicted! hit=%v err=%v", hit, err)
 		}
 	})
 

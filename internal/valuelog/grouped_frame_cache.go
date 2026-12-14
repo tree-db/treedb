@@ -1174,31 +1174,77 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 			}
 		}
 
-		for !c.reserve(len(raw)) {
-			idx := victimIdx
-			victimIdx = -1
-			if idx >= 0 && !s.slots[idx].valid {
-				idx = -1
+		if !c.reserve(len(raw)) {
+			// Pre-validate ALL local victims needed to cover len(raw) against
+			// TinyLFU before evicting any resident slot, so a multi-victim
+			// rejection never leaves an earlier resident evicted.
+			var planStack [8]int
+			plan := planStack[:0]
+			plannedBytes := 0
+			if victimIdx >= 0 && s.slots[victimIdx].valid {
+				plan = append(plan, victimIdx)
+				plannedBytes += int(s.slots[victimIdx].rawLen)
+				victimIdx = -1
 			}
-			if idx < 0 {
-				var victimRef bool
-				var victimEst uint8
-				idx, victimRef, victimEst = s.clockVictimLocked(sk)
-				if idx >= 0 && s.cap > 1 && !replaced && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
-					// TinyLFU rejected this cold candidate against the local victim:
-					// do not fall back to peer eviction, which would displace hot peer frames.
-					c.skippedAdmission.Add(1)
+			if s.cap > 1 && !replaced {
+				cand := getCandEst()
+				hand := s.clockHand
+				for pass := 0; pass < 2 && plannedBytes < len(raw); pass++ {
+					for step := 0; step < len(s.slots) && plannedBytes < len(raw); step++ {
+						i := (hand + step) % len(s.slots)
+						if !s.slots[i].valid {
+							continue
+						}
+						dup := false
+						for _, p := range plan {
+							if p == i {
+								dup = true
+								break
+							}
+						}
+						if dup {
+							continue
+						}
+						ref := s.slots[i].ref.Load()
+						if pass == 0 && ref {
+							continue
+						}
+						vEst := sk.estimate(groupedFrameCacheHash(s.slots[i].start, s.slots[i].verifyCRC))
+						if !tinyLFUShouldAdmit(cand, vEst, ref) {
+							// TinyLFU rejected this cold candidate against a required
+							// local victim: abort with zero slots evicted and do not
+							// fall back to peer eviction.
+							c.skippedAdmission.Add(1)
+							return false
+						}
+						plan = append(plan, i)
+						plannedBytes += int(s.slots[i].rawLen)
+					}
+				}
+			}
+			pi := 0
+			for !c.reserve(len(raw)) {
+				idx := -1
+				for pi < len(plan) {
+					candIdx := plan[pi]
+					pi++
+					if s.slots[candIdx].valid {
+						idx = candIdx
+						break
+					}
+				}
+				if idx < 0 && (s.cap <= 1 || replaced) {
+					idx, _, _ = s.clockVictimLocked(sk)
+				}
+				if idx < 0 {
+					if c.reserveWithPeerEvict(len(raw)) {
+						break
+					}
+					c.skippedBudget.Add(1)
 					return false
 				}
+				s.evictSlotLocked(c, idx)
 			}
-			if idx < 0 {
-				if c.reserveWithPeerEvict(len(raw)) {
-					break
-				}
-				c.skippedBudget.Add(1)
-				return false
-			}
-			s.evictSlotLocked(c, idx)
 		}
 	}
 

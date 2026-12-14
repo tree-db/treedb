@@ -1246,7 +1246,7 @@ func (s *globalInt64FlatSet) grow(maxMem int64, mem, peak *atomic.Int64, heldByt
 	}
 	newBytes := int64(newCap) * 8
 	delta := newBytes - *heldBytes
-	if !globalIntDistinctChargeMem(mem, peak, maxMem, delta) {
+	if delta > 0 && !globalIntDistinctChargeMem(mem, peak, maxMem, delta) {
 		return ErrMemoryLimitExceeded
 	}
 	newTbl := make([]uint64, newCap)
@@ -1265,6 +1265,9 @@ func (s *globalInt64FlatSet) grow(maxMem int64, mem, peak *atomic.Int64, heldByt
 	s.mask = newMask
 	s.growAt = (newCap >> 1) + (newCap >> 3)
 	*heldBytes = newBytes
+	if delta < 0 && mem != nil {
+		mem.Add(delta)
+	}
 	return nil
 }
 

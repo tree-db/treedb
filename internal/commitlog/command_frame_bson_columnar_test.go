@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -250,5 +251,457 @@ func TestCollectionBatchBSONColumnarV7AndV6RejectCorruptionFailClosed(t *testing
 	}
 	if err := validateCollectionInsertBatchBSONColumnar(inflated); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("inflated docCount validate err=%v want ErrCorrupt", err)
+	}
+}
+
+func TestCollectionBatchBSONColumnarEdgeCasesAndSlowPaths(t *testing.T) {
+	t.Run("tiny_single_field_all_hdr_modes_and_overflow_varlen", func(t *testing.T) {
+		// Exercise hl=3..40, all string copy buckets (1..3, 4..7, 8..16, 17..32, >32, >=128),
+		// huge growth from tiny doc0 forcing arena slow-path reallocation, and long IDs >= 128B.
+		const n = 600
+		docs := make([]CollectionDocument, n)
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("id-%06d", i)
+			if i >= 550 {
+				// >128B ID to exercise appendBSONColumnarIDSlow
+				id = fmt.Sprintf("id-%06d-%s", i, string(bytes.Repeat([]byte("x"), 140)))
+			}
+			var sVar string
+			switch {
+			case i == 0:
+				sVar = "" // doc0 tiny to force arena overflow on later docs
+			case i%7 == 0:
+				sVar = "a" // len+NUL = 2
+			case i%7 == 1:
+				sVar = "ab" // len+NUL = 3
+			case i%7 == 2:
+				sVar = "abcde" // len+NUL = 6 (4..7)
+			case i%7 == 3:
+				sVar = "0123456789ab" // len+NUL = 13 (8..16)
+			case i%7 == 4:
+				sVar = "0123456789abcdefghijklmno" // len+NUL = 26 (17..32)
+			case i%7 == 5:
+				sVar = string(bytes.Repeat([]byte("m"), 90)) // >32, <128
+			default:
+				sVar = string(bytes.Repeat([]byte("L"), 220)) // >=128 uvarint slow path
+			}
+			var subdoc bson.D
+			if i == 0 {
+				subdoc = bson.D{{Key: "k", Value: int32(1)}}
+			} else {
+				subdoc = bson.D{{Key: "k", Value: int32(i)}, {Key: "p", Value: string(bytes.Repeat([]byte("z"), (i%160)+1))}}
+			}
+			var binData []byte
+			if i == 0 {
+				binData = []byte{}
+			} else {
+				binData = bytes.Repeat([]byte{byte(i)}, (i%150)+1)
+			}
+			d := bson.D{
+				{Key: "a", Value: i%2 == 0},                                                // hl=3, fixed1
+				{Key: "k6char", Value: int32(i)},                                           // hl=8, fixed4
+				{Key: "k7chars", Value: sVar},                                              // hl=9, string
+				{Key: "k8chars_", Value: int64(i * 100)},                                   // hl=10, fixed8 (hdrMode16)
+				{Key: "k14chars______", Value: float64(i) * 0.5},                           // hl=16, fixed8 (hdrMode16)
+				{Key: "k15chars_______", Value: sVar},                                      // hl=17, string (hdrModeBytes)
+				{Key: "very_long_field_name_exceeding_sixteen_bytes_total", Value: subdoc}, // hl=50, subdoc
+				{Key: "b", Value: bson.Binary{Subtype: 0x00, Data: binData}},               // hl=3, binary
+				{Key: "o", Value: bson.ObjectID{byte(i), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}},
+				{Key: "n", Value: nil}, // last column null with hl=3 (minRem < 8!)
+			}
+			raw, err := bson.Marshal(d)
+			if err != nil {
+				t.Fatalf("bson.Marshal(%d): %v", i, err)
+			}
+			docs[i] = CollectionDocument{ID: []byte(id), Document: raw}
+		}
+
+		rawV1, err := EncodeCollectionInsertBatchByIDPayload("edge", docs)
+		if err != nil {
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayload: %v", err)
+		}
+		compV7, ok := tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(nil, "edge", docs, len(rawV1))
+		if !ok {
+			t.Fatalf("expected v7 columnar encode to succeed")
+		}
+		if err := validateCollectionInsertBatchByIDPayload(compV7); err != nil {
+			t.Fatalf("validate v7: %v", err)
+		}
+		dec, err := DecodeCollectionInsertBatchByIDPayload(compV7)
+		if err != nil {
+			t.Fatalf("decode v7: %v", err)
+		}
+		if len(dec.Documents) != len(docs) {
+			t.Fatalf("decoded len=%d want %d", len(dec.Documents), len(docs))
+		}
+		for i := range docs {
+			if !bytes.Equal(dec.Documents[i].ID, docs[i].ID) {
+				t.Fatalf("doc[%d] ID mismatch", i)
+			}
+			if !bytes.Equal(dec.Documents[i].Document, docs[i].Document) {
+				t.Fatalf("doc[%d] BSON mismatch (got %d want %d)", i, len(dec.Documents[i].Document), len(docs[i].Document))
+			}
+		}
+	})
+
+	t.Run("single_short_bool_field_last_col_minRem_lt_8", func(t *testing.T) {
+		docs := make([]CollectionDocument, 10)
+		for i := range docs {
+			id := fmt.Sprintf("s-%04d", i)
+			raw, err := bson.Marshal(bson.D{{Key: "a", Value: i%2 == 0}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			docs[i] = CollectionDocument{ID: []byte(id), Document: raw}
+		}
+		s := acquireBSONColumnarScratch()
+		defer releaseBSONColumnarScratch(s)
+		rawV1, err := EncodeCollectionInsertBatchByIDPayload("tiny", docs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, ok := buildBSONColumnarBody(s, "tiny", docs, len(rawV1))
+		if !ok {
+			t.Fatalf("expected buildBSONColumnarBody to succeed on 1-field bool docs")
+		}
+		if err := validateCollectionInsertBatchBSONColumnar(body); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		rawDec, scratch, err := decodeCollectionInsertBatchBSONColumnarToRaw(body)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		defer releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+		if !bytes.Equal(rawDec, rawV1) {
+			t.Fatalf("decoded raw mismatch")
+		}
+	})
+
+	t.Run("four_shard_1500_docs_and_shard_mismatch_fallback", func(t *testing.T) {
+		docs := makeBSONColumnarTestDocs(t, 1500)
+		rawV1, err := EncodeCollectionInsertBatchByIDPayload("orders", docs)
+		if err != nil {
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayload: %v", err)
+		}
+		comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, "orders", docs)
+		if err != nil {
+			t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
+		}
+		if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarMinLZ {
+			t.Fatalf("version=%d want %d", got, collectionBatchPayloadVersionBSONColumnarMinLZ)
+		}
+		if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		dec, err := DecodeCollectionInsertBatchByIDPayload(comp)
+		if err != nil || len(dec.Documents) != len(docs) {
+			t.Fatalf("decode failed: err=%v len=%d", err, len(dec.Documents))
+		}
+		for i := range docs {
+			if !bytes.Equal(dec.Documents[i].ID, docs[i].ID) || !bytes.Equal(dec.Documents[i].Document, docs[i].Document) {
+				t.Fatalf("doc[%d] mismatch after 4-shard round trip", i)
+			}
+		}
+
+		// Corrupt schema in each of the 4 shards -> must cleanly fall back to v4 Zstd.
+		extraDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "bad"}, {Key: "extra", Value: int32(1)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, badIdx := range []int{10, 400, 800, 1490} {
+			badDocs := append([]CollectionDocument(nil), docs...)
+			badDocs[badIdx].Document = extraDoc
+			out, ok := tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(nil, "orders", badDocs, len(rawV1))
+			if ok || out != nil {
+				t.Fatalf("badIdx=%d expected columnar fallback ok=false, got ok=%v len=%d", badIdx, ok, len(out))
+			}
+		}
+	})
+}
+
+func TestCollectionBatchBSONColumnarMalformedDocsAndScratchHygiene(t *testing.T) {
+	wrapRawBSON := func(body []byte) []byte {
+		out := make([]byte, 4+len(body)+1)
+		binary.LittleEndian.PutUint32(out[0:4], uint32(len(out)))
+		copy(out[4:], body)
+		out[len(out)-1] = 0
+		return out
+	}
+
+	t.Run("malformed_doc0_crafted_32bit_overflow_lengths", func(t *testing.T) {
+		for _, typ := range []byte{0x02, 0x03, 0x04, 0x05} {
+			for _, badLen := range []uint32{0, 4, 6, 0x7ffffffa, 0x7fffffff, 0xffffffff} {
+				if typ == 0x05 && badLen <= 4 {
+					continue // 1B subtype + 4B trailing bytes make l=0..4 valid for binary (l=0 has trailing garbage so fails pos!=end, l=4 is exact)
+				}
+				if typ == 0x02 && badLen == 4 {
+					continue // 4B string + NUL fits within the 5 trailing NUL bytes
+				}
+				var body []byte
+				body = append(body, typ, 'k', 0)
+				body = binary.LittleEndian.AppendUint32(body, badLen)
+				body = append(body, 0, 0, 0, 0, 0)
+				doc0 := wrapRawBSON(body)
+				s := acquireBSONColumnarScratch()
+				if _, _, _, ok := parseBSONColumnarSchema(doc0, s.specs, s.coldSpecs); ok {
+					releaseBSONColumnarScratch(s)
+					t.Fatalf("typ=0x%02x badLen=0x%x unexpectedly parsed as valid schema", typ, badLen)
+				}
+				releaseBSONColumnarScratch(s)
+			}
+		}
+	})
+
+	t.Run("malformed_subsequent_docs_all_specialized_ops_no_panic", func(t *testing.T) {
+		// Construct a valid doc0 exercising every specialized sp.op:
+		// bsonOpHdr8String, bsonOpHdr9String, bsonOpHdr8Fixed8, bsonOpHdr8Fixed4,
+		// bsonOpHdr8Fixed1, bsonOpHdr8Fixed12, bsonOpHdr16Fixed8, bsonOpGeneric (subdoc/binary/null).
+		oid := bson.ObjectID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+		doc0, err := bson.Marshal(bson.D{
+			{Key: "s8", Value: "hello"},                        // bsonOpHdr8String (hl=4)
+			{Key: "idx_f00", Value: "v00-00000001"},            // bsonOpHdr9String (hl=9)
+			{Key: "age", Value: int64(42)},                     // bsonOpHdr8Fixed8 (hl=5)
+			{Key: "rank", Value: int32(7)},                     // bsonOpHdr8Fixed4 (hl=6)
+			{Key: "flag", Value: true},                         // bsonOpHdr8Fixed1 (hl=6)
+			{Key: "oid", Value: oid},                           // bsonOpHdr8Fixed12 (hl=5)
+			{Key: "created_at", Value: bson.DateTime(1700000)}, // bsonOpHdr16Fixed8 (hl=12)
+			{Key: "sub", Value: bson.D{{Key: "x", Value: int32(1)}}},
+			{Key: "bin", Value: bson.Binary{Subtype: 0, Data: []byte("abc")}},
+			{Key: "nilv", Value: nil},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Collect field byte offsets inside doc0 so we can truncate/corrupt right at every op.
+		var fieldOffsets []int
+		p := 4
+		end := len(doc0) - 1
+		for p < end {
+			fieldOffsets = append(fieldOffsets, p)
+			typ := doc0[p]
+			p++
+			z := bytes.IndexByte(doc0[p:end], 0)
+			p += z + 1
+			if w := bsonColumnarFixedWidth(typ); w >= 0 {
+				p += w
+				continue
+			}
+			l := int(binary.LittleEndian.Uint32(doc0[p : p+4]))
+			switch typ {
+			case 0x02:
+				p += 4 + l
+			case 0x03, 0x04:
+				p += l
+			case 0x05:
+				p += 5 + l
+			}
+		}
+
+		var badDocs [][]byte
+		// Truncate at exact tight remainders e-p == 0, 3, 7, 8, 9, 13, 14 for every field start.
+		for _, fOff := range fieldOffsets {
+			for _, rem := range []int{0, 3, 7, 8, 9, 13, 14} {
+				cut := fOff - 4 + rem
+				if cut >= 0 && cut <= len(doc0)-5 {
+					badDocs = append(badDocs, wrapRawBSON(doc0[4:4+cut]))
+				}
+			}
+		}
+		// Craft bad l32 values (0, 0x7ffffffa, 0xffffffff) and non-NUL terminators on string/subdoc/binary.
+		for _, fOff := range fieldOffsets {
+			typ := doc0[fOff]
+			if typ != 0x02 && typ != 0x03 && typ != 0x04 && typ != 0x05 {
+				continue
+			}
+			z := bytes.IndexByte(doc0[fOff+1:end], 0)
+			lenOff := fOff + 1 + z + 1
+			for _, badL := range []uint32{0, 0x7ffffffa, 0xffffffff} {
+				if typ == 0x05 && badL == 0 {
+					continue
+				}
+				corrupt := append([]byte(nil), doc0...)
+				binary.LittleEndian.PutUint32(corrupt[lenOff:lenOff+4], badL)
+				badDocs = append(badDocs, corrupt)
+			}
+			if typ == 0x02 {
+				l := int(binary.LittleEndian.Uint32(doc0[lenOff : lenOff+4]))
+				corrupt := append([]byte(nil), doc0...)
+				corrupt[lenOff+4+l-1] = 'X' // non-NUL string terminator
+				badDocs = append(badDocs, corrupt)
+			}
+			if typ == 0x03 || typ == 0x04 {
+				l := int(binary.LittleEndian.Uint32(doc0[lenOff : lenOff+4]))
+				corrupt := append([]byte(nil), doc0...)
+				corrupt[lenOff+l-1] = 'X' // non-NUL subdoc terminator
+				badDocs = append(badDocs, corrupt)
+			}
+		}
+
+		for idx, bad := range badDocs {
+			batch := []CollectionDocument{
+				{ID: []byte("doc-0001"), Document: doc0},
+				{ID: []byte("doc-0002"), Document: bad},
+			}
+			rawTotal := 10 + len("edge") + 8 + len(batch[0].ID) + len(batch[0].Document) + 8 + len(batch[1].ID) + len(batch[1].Document)
+			s := acquireBSONColumnarScratch()
+			body, ok := buildBSONColumnarBody(s, "edge", batch, rawTotal)
+			releaseBSONColumnarScratch(s)
+			if ok || body != nil {
+				t.Fatalf("malformed case #%d unexpectedly succeeded (len=%d)", idx, len(body))
+			}
+		}
+
+		// rawTotal <= 0 must fail closed cleanly without uint64 underflow wrap.
+		validBatch := []CollectionDocument{
+			{ID: []byte("doc-0001"), Document: doc0},
+			{ID: []byte("doc-0002"), Document: doc0},
+		}
+		for _, badRawTotal := range []int{0, -1, -1024} {
+			s := acquireBSONColumnarScratch()
+			body, ok := buildBSONColumnarBody(s, "edge", validBatch, badRawTotal)
+			releaseBSONColumnarScratch(s)
+			if ok || body != nil {
+				t.Fatalf("rawTotal=%d unexpectedly succeeded", badRawTotal)
+			}
+		}
+	})
+
+	t.Run("release_clears_coldSpecs_full_capacity_after_failures", func(t *testing.T) {
+		// 1. Failed parseBSONColumnarSchema (valid fields followed by unsupported Regex 0x0B).
+		regexDoc, err := bson.Marshal(bson.D{
+			{Key: "_id", Value: "r1"},
+			{Key: "name", Value: "alice"},
+			{Key: "re", Value: bson.Regex{Pattern: "^a", Options: "i"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		batchRegex := []CollectionDocument{
+			{ID: []byte("r1"), Document: regexDoc},
+			{ID: []byte("r2"), Document: regexDoc},
+		}
+		s := acquireBSONColumnarScratch()
+		if _, ok := buildBSONColumnarBody(s, "c", batchRegex, 4096); ok {
+			t.Fatal("expected regex schema to fail")
+		}
+		// Verify coldSpecs backing array actually received entries prior to release, then release clears all cap.
+		releaseBSONColumnarScratch(s)
+		// Inspect backing array of s via fresh slice up to cap (s was returned to ring/pool; allocate dedicated scratch for deterministic check).
+		dedicated := bsonColumnarScratchPool.New().(*bsonColumnarEncodeScratch)
+		if _, ok := buildBSONColumnarBody(dedicated, "c", batchRegex, 4096); ok {
+			t.Fatal("expected regex schema to fail on dedicated scratch")
+		}
+		// Before release, len(dedicated.coldSpecs) == 0 while backing cap[0..1] held regexDoc slices.
+		if len(dedicated.coldSpecs) != 0 {
+			t.Fatalf("expected len(coldSpecs)==0 on parse failure, got %d", len(dedicated.coldSpecs))
+		}
+		releaseBSONColumnarScratch(dedicated)
+		for i, entry := range dedicated.coldSpecs[:cap(dedicated.coldSpecs)] {
+			if entry.hdr != nil || entry.key != nil {
+				t.Fatalf("coldSpecs[%d] still pins caller slice after failed parseBSONColumnarSchema", i)
+			}
+		}
+
+		// 2. Failed minDocBytes pre-check (valid doc0, undersized rawTotal).
+		validDoc, err := bson.Marshal(bson.D{
+			{Key: "_id", Value: "v1"},
+			{Key: "email", Value: "a@b.com"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dedicated2 := bsonColumnarScratchPool.New().(*bsonColumnarEncodeScratch)
+		if _, ok := buildBSONColumnarBody(dedicated2, "c", []CollectionDocument{
+			{ID: []byte("v1"), Document: validDoc},
+			{ID: []byte("v2"), Document: validDoc},
+		}, 10); ok {
+			t.Fatal("expected minDocBytes pre-check to fail")
+		}
+		releaseBSONColumnarScratch(dedicated2)
+		for i, entry := range dedicated2.coldSpecs[:cap(dedicated2.coldSpecs)] {
+			if entry.hdr != nil || entry.key != nil {
+				t.Fatalf("coldSpecs[%d] still pins caller slice after failed minDocBytes pre-check", i)
+			}
+		}
+	})
+}
+
+func TestCollectionBatchBSONColumnarConcurrentRace(t *testing.T) {
+	smallDocs := makeBSONColumnarTestDocs(t, 64)
+	twoShardDocs := makeBSONColumnarTestDocs(t, 600)
+	fourShardDocs := makeBSONColumnarTestDocs(t, 1500)
+	fallbackDocs := append([]CollectionDocument(nil), twoShardDocs...)
+	extraDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "doc-99999999"}, {Key: "other", Value: int32(1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackDocs[len(fallbackDocs)-1] = CollectionDocument{ID: []byte("doc-99999999"), Document: extraDoc}
+
+	batches := []struct {
+		name      string
+		docs      []CollectionDocument
+		wantVer   uint16
+		checkFull bool
+	}{
+		{name: "1shard", docs: smallDocs, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: true},
+		{name: "2shard", docs: twoShardDocs, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: true},
+		{name: "4shard", docs: fourShardDocs, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: false},
+		{name: "fallback", docs: fallbackDocs, wantVer: collectionBatchPayloadVersionZstd, checkFull: false},
+	}
+
+	const workers = 12
+	const iters = 6
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var dst []byte
+			for it := 0; it < iters; it++ {
+				b := batches[(id+it)%len(batches)]
+				comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst[:0], "orders", b.docs)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d %s encode: %w", id, b.name, err)
+					return
+				}
+				dst = comp
+				if got := binary.LittleEndian.Uint16(comp[:2]); got != b.wantVer {
+					errCh <- fmt.Errorf("worker %d %s version=%d want %d", id, b.name, got, b.wantVer)
+					return
+				}
+				if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
+					errCh <- fmt.Errorf("worker %d %s validate: %w", id, b.name, err)
+					return
+				}
+				if it == 0 {
+					dec, err := DecodeCollectionInsertBatchByIDPayload(comp)
+					if err != nil || len(dec.Documents) != len(b.docs) {
+						errCh <- fmt.Errorf("worker %d %s decode: err=%v len=%d", id, b.name, err, len(dec.Documents))
+						return
+					}
+					if b.checkFull {
+						for i := range b.docs {
+							if !bytes.Equal(dec.Documents[i].ID, b.docs[i].ID) || !bytes.Equal(dec.Documents[i].Document, b.docs[i].Document) {
+								errCh <- fmt.Errorf("worker %d %s doc[%d] mismatch", id, b.name, i)
+								return
+							}
+						}
+					} else {
+						last := len(b.docs) - 1
+						if !bytes.Equal(dec.Documents[last].Document, b.docs[last].Document) {
+							errCh <- fmt.Errorf("worker %d %s last doc mismatch", id, b.name)
+							return
+						}
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

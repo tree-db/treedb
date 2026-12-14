@@ -3,15 +3,34 @@ package query
 import (
 	"math"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
 
 const (
-	groupTableInitialCap = 64
-	groupTableLoadNum    = 7
-	groupTableLoadDen    = 10
+	groupTableInitialCap           = 64
+	groupTableDefaultPreSizeCap    = 256
+	groupTableLoadNum              = 7
+	groupTableLoadDen              = 10
+	maxPooledArenaGroupTableBytes  = 8 << 20
 )
+
+type arenaGroupTableBufs struct {
+	buckets   []groupBucket
+	entries   []groupEntry
+	aggs      []aggState
+	aggExtras []aggExtra
+}
+
+func (b *arenaGroupTableBufs) approxBytes() int64 {
+	return int64(len(b.buckets))*groupBucketSize +
+		int64(cap(b.entries))*groupEntrySize +
+		int64(cap(b.aggs))*aggStateSize +
+		int64(cap(b.aggExtras))*aggExtraSize
+}
+
+var arenaGroupTablePool sync.Pool // *arenaGroupTableBufs
 
 type groupBucket struct {
 	hash     uint64
@@ -83,6 +102,25 @@ type arenaGroupTable struct {
 	accountedBytes    int64
 }
 
+func aggOpUsesExtra(op AggOp) bool {
+	switch op {
+	case AggMin, AggMax, AggFirst, AggLast, AggCountDistinct, AggPush, AggAddToSet:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *arenaGroupTable) extraAggsPerGroup() int {
+	n := 0
+	for i := range t.aggSpecs {
+		if aggOpUsesExtra(t.aggSpecs[i].op) {
+			n++
+		}
+	}
+	return n
+}
+
 func newArenaGroupTable(
 	keyCount int,
 	aggSpecs []compiledAggSpec,
@@ -101,9 +139,33 @@ func newArenaGroupTable(
 		maxMemBytes: maxMemBytes,
 		sharedMem:   sharedMem,
 	}
+	if keyCount > 0 {
+		if p := arenaGroupTablePool.Get(); p != nil {
+			bufs := p.(*arenaGroupTableBufs)
+			pooledCapBytes := bufs.approxBytes()
+			bucketBytes := int64(len(bufs.buckets)) * groupBucketSize
+			if len(bufs.buckets) >= groupTableInitialCap &&
+				(maxMemBytes <= 0 || (pooledCapBytes*4 <= maxMemBytes && t.checkMemory(pooledCapBytes) == nil)) {
+				t.buckets = bufs.buckets
+				t.entries = bufs.entries[:0]
+				t.aggs = bufs.aggs[:0]
+				t.aggExtras = bufs.aggExtras[:0]
+				t.extraBytes = bucketBytes
+				if err := t.commitMemory(); err != nil {
+					t.releaseMemory()
+					return nil, err
+				}
+				return t, nil
+			}
+			// Pooled buffer is too large for this query's tight memory budget; return it.
+			arenaGroupTablePool.Put(bufs)
+		}
+	}
 	initBuckets := groupTableInitialCap
 	if keyCount == 0 {
 		initBuckets = 4
+	} else if maxMemBytes <= 0 || maxMemBytes >= 4<<20 {
+		initBuckets = groupTableDefaultPreSizeCap
 	}
 	bucketBytes := int64(initBuckets) * groupBucketSize
 	if err := t.checkMemory(bucketBytes); err != nil {
@@ -111,14 +173,73 @@ func newArenaGroupTable(
 	}
 	t.buckets = make([]groupBucket, initBuckets)
 	t.extraBytes = bucketBytes
+	if keyCount > 0 {
+		initEntries := (initBuckets * groupTableLoadNum) / groupTableLoadDen
+		extraPerGroup := t.extraAggsPerGroup()
+		perEntryBytes := groupEntrySize + int64(len(aggSpecs))*aggStateSize + int64(extraPerGroup)*aggExtraSize
+		if maxMemBytes > 0 {
+			avail := t.remainingMemoryBudget()
+			if avail <= 0 || perEntryBytes <= 0 {
+				initEntries = 0
+			} else if maxPreEntries := int((avail / 4) / perEntryBytes); maxPreEntries < initEntries {
+				initEntries = maxPreEntries
+			}
+		}
+		if initEntries > 0 {
+			preBytes := int64(initEntries) * perEntryBytes
+			if t.checkMemory(preBytes) == nil {
+				t.entries = make([]groupEntry, 0, initEntries)
+				if len(aggSpecs) > 0 {
+					t.aggs = make([]aggState, 0, initEntries*len(aggSpecs))
+					if extraPerGroup > 0 {
+						t.aggExtras = make([]aggExtra, 0, initEntries*extraPerGroup)
+					}
+				}
+			}
+		}
+	}
 	if err := t.commitMemory(); err != nil {
+		t.releaseMemory()
 		return nil, err
 	}
 	return t, nil
 }
 
+func (t *arenaGroupTable) unusedPreallocBytes() int64 {
+	var b int64
+	if rem := cap(t.entries) - len(t.entries); rem > 0 {
+		b += int64(rem) * groupEntrySize
+	}
+	if rem := cap(t.aggs) - len(t.aggs); rem > 0 {
+		b += int64(rem) * aggStateSize
+	}
+	if rem := cap(t.aggExtras) - len(t.aggExtras); rem > 0 {
+		b += int64(rem) * aggExtraSize
+	}
+	return b
+}
+
+func (t *arenaGroupTable) remainingMemoryBudget() int64 {
+	if t.maxMemBytes <= 0 {
+		return math.MaxInt64
+	}
+	cur := t.memoryUsed()
+	avail := t.maxMemBytes - cur
+	if t.sharedMem != nil {
+		unaccounted := cur - t.accountedBytes
+		if unaccounted < 0 {
+			unaccounted = 0
+		}
+		sharedAvail := t.maxMemBytes - t.sharedMem.Load() - unaccounted
+		if sharedAvail < avail {
+			avail = sharedAvail
+		}
+	}
+	return avail
+}
+
 func (t *arenaGroupTable) memoryUsed() int64 {
-	return t.extraBytes + t.byteArena.AllocatedBytes() + t.valArena.AllocatedBytes()
+	return t.extraBytes + t.unusedPreallocBytes() + t.byteArena.AllocatedBytes() + t.valArena.AllocatedBytes()
 }
 
 func (t *arenaGroupTable) checkMemory(delta int64) error {
@@ -161,13 +282,42 @@ func (t *arenaGroupTable) ensureAggExtra(st *aggState) (*aggExtra, error) {
 	if st.extraIdx >= 0 {
 		return &t.aggExtras[st.extraIdx], nil
 	}
-	if err := t.checkMemory(aggExtraSize); err != nil {
-		return nil, err
+	if len(t.aggExtras) >= cap(t.aggExtras) {
+		if err := t.checkMemory(aggExtraSize); err != nil {
+			return nil, err
+		}
+		newCap := cap(t.aggExtras) * 2
+		if newCap < 64 {
+			newCap = 64
+		}
+		if len(t.entries) > newCap {
+			newCap = len(t.entries)
+		}
+		if t.maxMemBytes > 0 {
+			maxExtraCap := len(t.aggExtras) + 1
+			if avail := t.remainingMemoryBudget(); avail > aggExtraSize {
+				if budgetCap := len(t.aggExtras) + int(avail/(aggExtraSize*2)); budgetCap > maxExtraCap {
+					maxExtraCap = budgetCap
+				}
+			}
+			if newCap > maxExtraCap {
+				newCap = maxExtraCap
+			}
+		}
+		if newCap <= len(t.aggExtras) {
+			newCap = len(t.aggExtras) + 1
+		}
+		grown := make([]aggExtra, len(t.aggExtras), newCap)
+		copy(grown, t.aggExtras)
+		t.aggExtras = grown
 	}
 	idx := int32(len(t.aggExtras))
 	t.aggExtras = append(t.aggExtras, aggExtra{})
 	st.extraIdx = idx
 	t.extraBytes += aggExtraSize
+	if err := t.commitMemory(); err != nil {
+		return nil, err
+	}
 	return &t.aggExtras[idx], nil
 }
 
@@ -204,14 +354,32 @@ func (t *arenaGroupTable) grow() error {
 }
 
 // reserveForMerge opportunistically pre-sizes buckets, entries, and aggs before
-// merging worker tables to avoid repeated doubling reallocations. If pre-sizing
-// would exceed maxMemBytes (e.g. when workers have heavily overlapping keys),
-// it silently skips pre-sizing and lets insertNewGroup grow on demand.
+// populating a cold table to avoid repeated small doubling reallocations.
+//
+// When t already holds groups (len(t.entries) > 0), incoming keys frequently
+// overlap existing keys (e.g. per-part flushes or worker-table merges); forcing
+// len(t.entries)+additionalEntries on every call causes O(P^2 * N) slice copies
+// and premature bucket rehashing. Therefore we only pre-size when t is empty
+// (or still tiny compared to additionalEntries), and whenever growing slices we
+// always grow geometrically (at least 2x existing cap) to preserve O(N) work.
 func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
 	if t.keyCount == 0 || additionalEntries <= 0 {
 		return
 	}
-	targetEntries := len(t.entries) + additionalEntries
+	curEntries := len(t.entries)
+	var targetEntries int
+	if curEntries == 0 {
+		targetEntries = additionalEntries
+	} else if curEntries < 4096 && additionalEntries > curEntries*2 {
+		// Incoming batch from a deduplicated source guarantees at least
+		// additionalEntries total groups even with 100% overlap of curEntries.
+		targetEntries = additionalEntries
+	} else {
+		// Table is already warm; let insertNewGroupAt / grow() expand on demand
+		// only if genuinely new keys push len(t.entries) past capacity.
+		return
+	}
+
 	newCap := len(t.buckets)
 	if newCap < groupTableInitialCap {
 		newCap = groupTableInitialCap
@@ -226,18 +394,41 @@ func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
 		}
 	}
 	if cap(t.entries) < targetEntries {
-		estDelta := int64(targetEntries-len(t.entries)) * (groupEntrySize + int64(len(t.aggSpecs))*aggStateSize)
+		newEntriesCap := targetEntries
+		if dbl := cap(t.entries) * 2; dbl > newEntriesCap {
+			newEntriesCap = dbl
+		}
+		estDelta := int64(newEntriesCap-cap(t.entries)) * groupEntrySize
+		numAggs := len(t.aggSpecs)
+		newAggsCap := newEntriesCap * numAggs
+		if numAggs > 0 && cap(t.aggs) < newAggsCap {
+			estDelta += int64(newAggsCap-cap(t.aggs)) * aggStateSize
+		}
 		if t.checkMemory(estDelta) == nil {
-			newEntries := make([]groupEntry, len(t.entries), targetEntries)
+			newEntries := make([]groupEntry, len(t.entries), newEntriesCap)
 			copy(newEntries, t.entries)
 			t.entries = newEntries
-			if numAggs := len(t.aggSpecs); numAggs > 0 {
-				targetAggs := targetEntries * numAggs
-				if cap(t.aggs) < targetAggs {
-					newAggs := make([]aggState, len(t.aggs), targetAggs)
-					copy(newAggs, t.aggs)
-					t.aggs = newAggs
-				}
+			if numAggs > 0 && cap(t.aggs) < newAggsCap {
+				newAggs := make([]aggState, len(t.aggs), newAggsCap)
+				copy(newAggs, t.aggs)
+				t.aggs = newAggs
+			}
+			_ = t.commitMemory()
+		}
+	}
+	if extraPerGroup := t.extraAggsPerGroup(); extraPerGroup > 0 {
+		targetExtras := targetEntries * extraPerGroup
+		if cap(t.aggExtras) < targetExtras {
+			newExtrasCap := targetExtras
+			if dbl := cap(t.aggExtras) * 2; dbl > newExtrasCap {
+				newExtrasCap = dbl
+			}
+			extraDelta := int64(newExtrasCap-cap(t.aggExtras)) * aggExtraSize
+			if t.checkMemory(extraDelta) == nil {
+				newExtras := make([]aggExtra, len(t.aggExtras), newExtrasCap)
+				copy(newExtras, t.aggExtras)
+				t.aggExtras = newExtras
+				_ = t.commitMemory()
 			}
 		}
 	}
@@ -455,8 +646,17 @@ func (t *arenaGroupTable) insertNewGroup(h uint64, keys []Value) (int, error) {
 
 func (t *arenaGroupTable) insertNewGroupAt(h uint64, keys []Value, bucketIdx int) (int, error) {
 	entryDelta := groupEntrySize + int64(len(t.aggSpecs))*aggStateSize
-	if err := t.checkMemory(entryDelta); err != nil {
-		return -1, err
+	var checkDelta int64
+	if len(t.entries) >= cap(t.entries) {
+		checkDelta += groupEntrySize
+	}
+	if len(t.aggSpecs) > 0 && len(t.aggs)+len(t.aggSpecs) > cap(t.aggs) {
+		checkDelta += int64(len(t.aggSpecs)) * aggStateSize
+	}
+	if checkDelta > 0 {
+		if err := t.checkMemory(checkDelta); err != nil {
+			return -1, err
+		}
 	}
 
 	var storedKeys []Value
@@ -716,6 +916,21 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			return nil
 		}
 		ex := &t.aggExtras[st.extraIdx]
+		if v.Kind == KindString && ex.val.Kind == KindString {
+			if fastBytesCompare(v.Bytes, ex.val.Bytes) < 0 {
+				if len(v.Bytes) <= len(ex.val.Bytes) {
+					copy(ex.val.Bytes, v.Bytes)
+					ex.val.Bytes = ex.val.Bytes[:len(v.Bytes)]
+					return nil
+				}
+				cv, err := CloneValueInto(v, t.byteArena, t.valArena)
+				if err != nil {
+					return err
+				}
+				ex.val = cv
+			}
+			return nil
+		}
 		if cmp, ok := CompareValues(v, ex.val, t.semantics); ok && cmp < 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
@@ -743,6 +958,21 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			return nil
 		}
 		ex := &t.aggExtras[st.extraIdx]
+		if v.Kind == KindString && ex.val.Kind == KindString {
+			if fastBytesCompare(v.Bytes, ex.val.Bytes) > 0 {
+				if len(v.Bytes) <= len(ex.val.Bytes) {
+					copy(ex.val.Bytes, v.Bytes)
+					ex.val.Bytes = ex.val.Bytes[:len(v.Bytes)]
+					return nil
+				}
+				cv, err := CloneValueInto(v, t.byteArena, t.valArena)
+				if err != nil {
+					return err
+				}
+				ex.val = cv
+			}
+			return nil
+		}
 		if cmp, ok := CompareValues(v, ex.val, t.semantics); ok && cmp > 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
@@ -1216,6 +1446,23 @@ func (t *arenaGroupTable) releaseMemory() {
 	if t.sharedMem != nil && t.accountedBytes > 0 {
 		t.sharedMem.Add(-t.accountedBytes)
 		t.accountedBytes = 0
+	}
+	if len(t.buckets) >= groupTableInitialCap {
+		bufs := &arenaGroupTableBufs{
+			buckets:   t.buckets,
+			entries:   t.entries,
+			aggs:      t.aggs,
+			aggExtras: t.aggExtras,
+		}
+		if bufs.approxBytes() <= maxPooledArenaGroupTableBytes {
+			clear(bufs.buckets)
+			clear(bufs.entries)
+			clear(bufs.aggExtras)
+			bufs.entries = bufs.entries[:0]
+			bufs.aggs = bufs.aggs[:0]
+			bufs.aggExtras = bufs.aggExtras[:0]
+			arenaGroupTablePool.Put(bufs)
+		}
 	}
 	t.buckets = nil
 	t.entries = nil

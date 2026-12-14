@@ -38,11 +38,12 @@ type columnarLateTopNSpec struct {
 	phase2Cols      []string
 	phase2FullSlots []int
 
-	// Optional shared int64 Top-K bound for part-level zone pruning in Phase 1.
+	// Optional shared int64/string Top-K bound for part- and granule-level zone pruning in Phase 1.
 	topKBoundCol       string
 	topKBoundSlot      int
 	topKBoundDesc      bool
 	topKBoundNullsLast bool
+	topKBoundIsString  bool
 	topKBoundSafe      bool
 }
 
@@ -228,12 +229,13 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 		topKBoundSlot:       -1,
 	}
 
-	// Enable shared int64 Top-K part-level zone pruning and min/max-first part
-	// ordering whenever every ORDER BY key is a direct field reference, the
-	// primary key is an integer field, and the Phase-1 filter is guaranteed
-	// infallible. This guarantees that skipping parts/rows beyond the cutoff
-	// can never suppress evaluation errors (e.g. division by zero) from either
-	// computed secondary sort expressions or fallible filter expressions.
+	// Enable shared int64/string Top-K part- and granule-level zone pruning and
+	// min/max-first part ordering whenever every ORDER BY key is a direct field
+	// reference, the primary key supports zone-map ordering, and the Phase-1
+	// filter is guaranteed infallible. This guarantees that skipping
+	// parts/granules/rows beyond the cutoff can never suppress evaluation errors
+	// (e.g. division by zero) from either computed secondary sort expressions or
+	// fallible filter expressions.
 	allDirectOrderBy := len(phase1OrderBy) >= 1 && isInfallibleTopNExpr(phase1Filter)
 	for _, ob := range phase1OrderBy {
 		if slot := directFieldSlot(ob.expr); slot < 0 || slot >= len(phase1Cols) {
@@ -243,26 +245,13 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 	}
 	if allDirectOrderBy {
 		if p1Slot := directFieldSlot(phase1OrderBy[0].expr); p1Slot >= 0 && p1Slot < len(phase1Cols) {
-			isIntZoneCol := false
-			if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled {
-				fullSlot := phase1FullSlots[p1Slot]
-				fieldPath := cp.projectedFields[fullSlot]
-				for _, f := range layout.Fields {
-					key := f.Path
-					if key == "" {
-						key = f.Name
-					}
-					if key == fieldPath || f.Name == phase1Cols[p1Slot] {
-						isIntZoneCol = collections.ColumnarZoneOrderSupportsField(f)
-						break
-					}
-				}
-			}
-			if isIntZoneCol {
+			fullSlot := phase1FullSlots[p1Slot]
+			if supported, isStr := columnarZoneOrderFieldKind(meta, cp.projectedFields, cp.columnarFields, fullSlot); supported {
 				spec.topKBoundCol = phase1Cols[p1Slot]
 				spec.topKBoundSlot = p1Slot
 				spec.topKBoundDesc = phase1OrderBy[0].desc
 				spec.topKBoundNullsLast = phase1OrderBy[0].nullsLast
+				spec.topKBoundIsString = isStr
 				spec.topKBoundSafe = true
 			}
 		}
@@ -276,13 +265,13 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 	return true
 }
 
-func isColumnarIntZoneOrderField(meta collections.CollectionMeta, projectedFields, columnarFields []string, slot int) bool {
+func columnarZoneOrderFieldKind(meta collections.CollectionMeta, projectedFields, columnarFields []string, slot int) (supported bool, isString bool) {
 	if slot < 0 || slot >= len(columnarFields) {
-		return false
+		return false, false
 	}
 	layout, err := collections.ResolveTypedStorageLayout(meta)
 	if err != nil || !layout.Enabled {
-		return false
+		return false, false
 	}
 	var fieldPath string
 	if slot < len(projectedFields) {
@@ -295,10 +284,63 @@ func isColumnarIntZoneOrderField(meta collections.CollectionMeta, projectedField
 			key = f.Name
 		}
 		if (fieldPath != "" && key == fieldPath) || f.Name == colName {
-			return collections.ColumnarZoneOrderSupportsField(f)
+			if collections.ColumnarZoneOrderSupportsField(f) {
+				return true, f.ValueType == collections.ColumnStoreValueString
+			}
+			return false, false
 		}
 	}
+	return false, false
+}
+
+// topKBoundRejectsValue reports whether cand is strictly worse than b's active
+// cutoff. Strict < / > preserves exact tie-breaking (secondary sort keys and
+// DocID order) and NULL/Missing rows are never rejected.
+func topKBoundRejectsValue(b *collections.ColumnTopKBound, cand Value) bool {
+	if b == nil {
+		return false
+	}
+	if b.IsString {
+		if cand.Kind != KindString {
+			return false
+		}
+		if cutoff, active := b.StringCutoff(); active {
+			s := cand.AsStringUnsafe()
+			if b.Desc {
+				return s < cutoff
+			}
+			return s > cutoff
+		}
+		return false
+	}
+	if cand.Kind != KindInt64 {
+		return false
+	}
+	if cutoff, active := b.Current(); active {
+		if b.Desc {
+			return cand.I64 < cutoff
+		}
+		return cand.I64 > cutoff
+	}
 	return false
+}
+
+// topKBoundUpdateFromWorst monotonically tightens b from a full Top-K heap's
+// worst primary key when that key is non-null and matches b's type.
+func topKBoundUpdateFromWorst(b *collections.ColumnTopKBound, worst Value) {
+	if b == nil {
+		return
+	}
+	if b.IsString {
+		if worst.Kind == KindString {
+			// UpdateString clones its argument before publishing.
+			b.UpdateString(worst.AsStringUnsafe())
+		}
+		return
+	}
+	if worst.Kind == KindInt64 {
+		b.Update(worst.I64)
+	}
 }
 
 func isColumnarStringField(meta collections.CollectionMeta, projectedFields, columnarFields []string, slot int) bool {
@@ -553,8 +595,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	)
 	if spec.topKBoundSafe && spec.topKBoundSlot >= 0 {
 		topKBound = &collections.ColumnTopKBound{
-			Column: spec.topKBoundCol,
-			Desc:   spec.topKBoundDesc,
+			Column:   spec.topKBoundCol,
+			Desc:     spec.topKBoundDesc,
+			IsString: spec.topKBoundIsString,
 		}
 		orderByZoneCol = spec.topKBoundCol
 		orderByZoneDesc = spec.topKBoundDesc
@@ -593,18 +636,22 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		preFilter = buildColumnarPreFilterSpec(spec.phase1Cols, spec.phase1Filter, spec.phase1FastFilter, cp.opts.NullSemantics, workers, true)
 	}
 
-	// NOTE: ZonePredicates is intentionally omitted here because
-	// ScanProjectedColumnsParallel packs surviving rows contiguously when
-	// block-level pruning activates, which shifts batch row indices away from
-	// physical part row indices. Part-level TopKBound pruning is safe because it
-	// only prunes whole parts without shifting within-part row indices, and
-	// PREWHERE sub-part pruning is mapped back to exact physical row indices
-	// via preFilter.physGranuleStarts (since ZonePredicates is nil).
+	var zonePreds []collections.ColumnZonePredicate
+	if isInfallibleTopNExpr(spec.phase1Filter) {
+		zonePreds = cp.extractColumnarZonePredicates()
+	}
+
+	// Enable granule-level Top-K and zone pruning in Phase 1. Whenever granules
+	// are pruned, ScanProjectedColumnsParallel populates both
+	// batch.GranuleRowOffsets and batch.GranulePhysicalFirstRows so Phase-2
+	// FetchProjectedColumnRows always receives exact physical part row indices.
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, spec.phase1Cols, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs:                 includeDocIDs,
+		ZonePredicates:                zonePreds,
 		TopKBound:                     topKBound,
+		EnableTopKGranulePruning:      topKBound != nil,
 		OrderByZoneColumn:             orderByZoneCol,
 		OrderByZoneDesc:               orderByZoneDesc,
 		OrderByZoneNullsLast:          orderByZoneNullsLast,
@@ -642,31 +689,30 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			workerKeys[workerID] = keyBuf
 		}
 
-		physStarts := preFilter.physGranuleStarts(workerID, batch)
+		physStarts := batch.GranulePhysicalFirstRows
+		if len(physStarts) == 0 {
+			physStarts = preFilter.physGranuleStarts(workerID, batch)
+		}
 		granuleOffs := batch.GranuleRowOffsets
 		gIdx := 0
 		physRowFor := func(r int) int {
-			if len(physStarts) == 0 {
+			if len(physStarts) == 0 || len(granuleOffs) != len(physStarts)+1 {
 				return r
 			}
-			for gIdx+1 < len(granuleOffs) && r >= granuleOffs[gIdx+1] {
+			if r < granuleOffs[gIdx] {
+				gIdx = 0
+			}
+			for gIdx+1 < len(physStarts) && r >= granuleOffs[gIdx+1] {
 				gIdx++
 			}
 			return physStarts[gIdx] + (r - granuleOffs[gIdx])
 		}
 
 		considerRow := func(r, physRow int) error {
-			// Fast pre-check against shared int64 Top-K bound before evaluating all keys.
-			if topKBound != nil && spec.topKBoundSlot >= 0 {
-				cand := scratch.Tuple[spec.topKBoundSlot]
-				if cand.Kind == KindInt64 {
-					if bVal, active := topKBound.Current(); active {
-						if (topKBound.Desc && cand.I64 < bVal) || (!topKBound.Desc && cand.I64 > bVal) {
-							scratch.RowArena.Reset()
-							return nil
-						}
-					}
-				}
+			// Fast pre-check against shared int64/string Top-K bound before evaluating all keys.
+			if topKBound != nil && spec.topKBoundSlot >= 0 && topKBoundRejectsValue(topKBound, scratch.Tuple[spec.topKBoundSlot]) {
+				scratch.RowArena.Reset()
+				return nil
 			}
 
 			for oi, ob := range spec.phase1OrderBy {
@@ -724,8 +770,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				keys:  keysCopy,
 				bytes: entryBytes,
 			})
-			if topKBound != nil && len(localHeap.entries) >= topKCap && len(localHeap.entries[0].keys) > 0 && localHeap.entries[0].keys[0].Kind == KindInt64 {
-				topKBound.Update(localHeap.entries[0].keys[0].I64)
+			if topKBound != nil && len(localHeap.entries) >= topKCap && len(localHeap.entries[0].keys) > 0 {
+				topKBoundUpdateFromWorst(topKBound, localHeap.entries[0].keys[0])
 			}
 			scratch.RowArena.Reset()
 			return nil
@@ -1400,11 +1446,35 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		return e
 	}
 
+	var (
+		topKBound            *collections.ColumnTopKBound
+		orderByZoneCol       string
+		orderByZoneDesc      bool
+		orderByZoneNullsLast bool
+	)
+	if infallibleFilter {
+		if supported, isStr := columnarZoneOrderFieldKind(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, 0); supported && isStr {
+			topKBound = &collections.ColumnTopKBound{
+				Column:   cp.columnarFields[0],
+				Desc:     desc,
+				IsString: true,
+			}
+			orderByZoneCol = cp.columnarFields[0]
+			orderByZoneDesc = desc
+			orderByZoneNullsLast = nullsLast
+		}
+	}
+
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs:                 false,
 		ZonePredicates:                zonePreds,
+		TopKBound:                     topKBound,
+		EnableTopKGranulePruning:      topKBound != nil,
+		OrderByZoneColumn:             orderByZoneCol,
+		OrderByZoneDesc:               orderByZoneDesc,
+		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -1642,6 +1712,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 					}
 					if tightened {
 						sharedBound.update(worst)
+						topKBound.UpdateString(worst)
 					}
 				}
 				return nil
@@ -1808,6 +1879,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 			}
 			if tightened && infallibleFilter {
 				sharedBound.update(worst)
+				topKBound.UpdateString(worst)
 			}
 		}
 		return nil
@@ -1948,5 +2020,6 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		stats.MemoryBytesUsed = outMem
 	}
 	recordColumnarScanStats(stats, scanStats)
+	notifyColumnarPreFilterStatsHook(scanStats)
 	return rows, true, nil
 }

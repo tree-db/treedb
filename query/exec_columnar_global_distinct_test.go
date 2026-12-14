@@ -320,8 +320,8 @@ func TestColumnarGlobalInt64CountDistinct_EmptyAllNullAndLimits(t *testing.T) {
 	//    chunks cleanly (advancing partition heads before releasing) so
 	//    subsequent/concurrent queries reusing the chunk pool stay exact.
 	poolCol := createGlobalIntDistinctCollection(t, mgr, "col_p2_oom_pool", true)
-	const poolParts = 8
-	const poolRowsPerPart = 40000 // 320,000 unique int64s -> exceeds 4 MiB partitioned budget
+	const poolParts = 10
+	const poolRowsPerPart = 60000 // 600,000 unique int64s = 4.80 MiB raw > 4 MiB partitioned budget
 	for p := 0; p < poolParts; p++ {
 		pIDs := make([][]byte, poolRowsPerPart)
 		pDocs := make([][]byte, poolRowsPerPart)

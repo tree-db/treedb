@@ -91,6 +91,29 @@ type ProjectedColumnBatch struct {
 	Granules                 int
 	Generation               uint64
 	PartID                   uint64
+	// ZonePredicates references ColumnarBatchScanOptions.ZonePredicates
+	// (read-only) whenever at least one zone predicate is guaranteed always-true
+	// for every row in this batch.
+	ZonePredicates []ColumnZonePredicate
+	// AlwaysTrueZoneMask has bit i set when ZonePredicates[i] (0 <= i < 64) is
+	// guaranteed to evaluate to TRUE for every row in this batch based on
+	// non-null part or granule zone metadata.
+	AlwaysTrueZoneMask uint64
+	// AlwaysTrueZonePreds is populated when len(ZonePredicates) > 64 and at least
+	// one predicate at index >= 64 is guaranteed always-true on this batch.
+	AlwaysTrueZonePreds []bool
+}
+
+// IsZonePredicateAlwaysTrue reports whether ZonePredicates[idx] is guaranteed
+// to evaluate to TRUE for every row in b based on part or granule zone stats.
+func (b *ProjectedColumnBatch) IsZonePredicateAlwaysTrue(idx int) bool {
+	if b == nil || idx < 0 {
+		return false
+	}
+	if idx < 64 {
+		return (b.AlwaysTrueZoneMask & (uint64(1) << uint(idx))) != 0
+	}
+	return idx < len(b.AlwaysTrueZonePreds) && b.AlwaysTrueZonePreds[idx]
 }
 
 // ColumnarBatchScanOptions controls parallel projected columnar scanning.
@@ -197,19 +220,30 @@ type ColumnarBatchScanOptions struct {
 	// borrowing is unavailable, ScanProjectedColumnsParallel transparently falls
 	// back to the part-level PREWHERE path while preserving exact row parity.
 	PreFilterGranule func(workerID int, batch *ProjectedColumnBatch) (keep bool, err error)
+	// FilterOnlyColumns, when non-empty (len == len(columnNames)), marks columns
+	// projected solely for evaluating ZonePredicates (never read by fn for output,
+	// GROUP BY, ORDER BY, or aggregates). On any part (or granule) where every
+	// ZonePredicate referencing a filter-only column is guaranteed always-true
+	// (and at least one ZonePredicate references that column),
+	// ScanProjectedColumnsParallel skips decoding that column's granules (and its
+	// dictionary when cached string min/max already proved satisfaction), leaving
+	// its ProjectedColumnSlice value slices nil.
+	FilterOnlyColumns []bool
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
 type ColumnarBatchScanStats struct {
-	RowsScanned             int64
-	VisibleRows             int64
-	GranulesScanned         int64
-	GranulesPruned          int64
-	PartsTotal              int64
-	PartsScanned            int64
-	PartsPruned             int64
-	PreFilterPartsPruned    int64 // subset of PartsPruned skipped by PreFilter
-	PreFilterGranulesPruned int64 // subset of GranulesPruned skipped by PreFilter
+	RowsScanned               int64
+	VisibleRows               int64
+	GranulesScanned           int64
+	GranulesPruned            int64
+	PartsTotal                int64
+	PartsScanned              int64
+	PartsPruned               int64
+	PreFilterPartsPruned      int64 // subset of PartsPruned skipped by PreFilter
+	PreFilterGranulesPruned   int64 // subset of GranulesPruned skipped by PreFilter
+	AlwaysTrueParts           int64 // surviving parts where >= 1 ZonePredicate was proven always-true
+	SkippedFilterOnlyColParts int64 // (part, filter-only column) decodes skipped via always-true zone stats
 }
 
 // HasPreparedQueryReadyColumnGeneration reports whether the collection already
@@ -471,19 +505,21 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 
 	var (
-		nextTask                atomic.Int64
-		rowsScanned             atomic.Int64
-		visibleRows             atomic.Int64
-		granulesScanned         atomic.Int64
-		granulesPruned          atomic.Int64
-		partsScanned            atomic.Int64
-		partsPruned             atomic.Int64
-		preFilterPartsPruned    atomic.Int64
-		preFilterGranulesPruned atomic.Int64
-		firstErr                error
-		errOnce                 sync.Once
-		cancelFlag              atomic.Bool
-		wg                      sync.WaitGroup
+		nextTask                  atomic.Int64
+		rowsScanned               atomic.Int64
+		visibleRows               atomic.Int64
+		granulesScanned           atomic.Int64
+		granulesPruned            atomic.Int64
+		partsScanned              atomic.Int64
+		partsPruned               atomic.Int64
+		preFilterPartsPruned      atomic.Int64
+		preFilterGranulesPruned   atomic.Int64
+		alwaysTrueParts           atomic.Int64
+		skippedFilterOnlyColParts atomic.Int64
+		firstErr                  error
+		errOnce                   sync.Once
+		cancelFlag                atomic.Bool
+		wg                        sync.WaitGroup
 	)
 	setErr := func(e error) {
 		if e != nil {
@@ -519,25 +555,51 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	hasNonStringZonePred := false
 	var stringZonePreds []ColumnZonePredicate
 	var nonStringZonePreds []ColumnZonePredicate
-	for _, zp := range opts.ZonePredicates {
+	var stringZoneIndices []int
+	var nonStringZoneIndices []int
+	var stringZoneColNames []string
+	var stringZoneNullable []bool
+	var zonePredsByCol map[string][]int
+	var dictColRequiredByNonFilterOnly map[string]bool
+	if len(opts.ZonePredicates) > 0 {
+		zonePredsByCol = make(map[string][]int, len(opts.ZonePredicates))
+	}
+	for zi, zp := range opts.ZonePredicates {
+		colName := zp.Column
+		colNullable := false
+		if f, ok := fieldByName[zp.Column]; ok {
+			if f.Name != "" {
+				colName = f.Name
+			} else if f.Path != "" {
+				colName = f.Path
+			}
+			colNullable = f.Nullable
+		}
+		zonePredsByCol[colName] = append(zonePredsByCol[colName], zi)
 		if zp.IsString {
 			if f, ok := fieldByName[zp.Column]; ok && projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
 				if dictModes == nil {
 					dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
 				}
-				name := f.Name
-				if name == "" {
-					name = f.Path
-				}
-				m := dictModes[name]
+				m := dictModes[colName]
 				m.ValuesByCode = true
-				dictModes[name] = m
+				dictModes[colName] = m
 				hasStringZonePred = true
+				if zp.Op == ColumnZoneOpLike {
+					if dictColRequiredByNonFilterOnly == nil {
+						dictColRequiredByNonFilterOnly = make(map[string]bool, 4)
+					}
+					dictColRequiredByNonFilterOnly[colName] = true
+				}
 			}
 			stringZonePreds = append(stringZonePreds, zp)
+			stringZoneIndices = append(stringZoneIndices, zi)
+			stringZoneColNames = append(stringZoneColNames, colName)
+			stringZoneNullable = append(stringZoneNullable, colNullable)
 		} else {
 			hasNonStringZonePred = true
 			nonStringZonePreds = append(nonStringZonePreds, zp)
+			nonStringZoneIndices = append(nonStringZoneIndices, zi)
 		}
 	}
 	hasStringTopKBound := false
@@ -554,8 +616,79 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			m.ValuesByCode = true
 			dictModes[name] = m
 			hasStringTopKBound = true
+			if dictColRequiredByNonFilterOnly == nil {
+				dictColRequiredByNonFilterOnly = make(map[string]bool, 4)
+			}
+			dictColRequiredByNonFilterOnly[name] = true
 		}
 	}
+	// Resolve filter-only columns eligible for per-part/per-granule decode skipping
+	// when all ZonePredicates referencing them are proven always-true.
+	var (
+		filterOnlyByName             map[string]bool
+		resolvedFilterOnlyZonePreds  [][]int
+		preFilterOnlyZonePreds       [][]int
+		payloadFilterOnlyZonePreds   [][]int
+		unionFilterOnlyZonePreds     [][]int
+		hasSkippableDictCol          bool
+	)
+	if len(opts.FilterOnlyColumns) == len(resolvedNames) && len(opts.ZonePredicates) > 0 {
+		notFilterOnly := make(map[string]bool, len(resolvedNames))
+		for i, name := range resolvedNames {
+			if !opts.FilterOnlyColumns[i] {
+				notFilterOnly[name] = true
+			}
+		}
+		for i, name := range resolvedNames {
+			if opts.FilterOnlyColumns[i] && !notFilterOnly[name] && len(zonePredsByCol[name]) > 0 {
+				if filterOnlyByName == nil {
+					filterOnlyByName = make(map[string]bool, len(resolvedNames))
+				}
+				filterOnlyByName[name] = true
+			}
+		}
+		if len(filterOnlyByName) > 0 {
+			resolvedFilterOnlyZonePreds = make([][]int, len(resolvedNames))
+			for i, name := range resolvedNames {
+				if filterOnlyByName[name] {
+					resolvedFilterOnlyZonePreds[i] = zonePredsByCol[name]
+				}
+			}
+			if hasAnyPreFilter {
+				preFilterOnlyZonePreds = make([][]int, len(preNames))
+				for i, name := range preNames {
+					if filterOnlyByName[name] {
+						preFilterOnlyZonePreds[i] = zonePredsByCol[name]
+					}
+				}
+				payloadFilterOnlyZonePreds = make([][]int, len(payloadNames))
+				for i, name := range payloadNames {
+					if filterOnlyByName[name] {
+						payloadFilterOnlyZonePreds[i] = zonePredsByCol[name]
+					}
+				}
+				unionFilterOnlyZonePreds = make([][]int, len(unionNames))
+				for i, name := range unionNames {
+					if filterOnlyByName[name] {
+						unionFilterOnlyZonePreds[i] = zonePredsByCol[name]
+					}
+				}
+			}
+			if len(dictModes) > 0 {
+				for colName := range dictModes {
+					if !filterOnlyByName[colName] {
+						if dictColRequiredByNonFilterOnly == nil {
+							dictColRequiredByNonFilterOnly = make(map[string]bool, len(dictModes))
+						}
+						dictColRequiredByNonFilterOnly[colName] = true
+					} else if !dictColRequiredByNonFilterOnly[colName] {
+						hasSkippableDictCol = true
+					}
+				}
+			}
+		}
+	}
+	hasFilterOnlyCols := len(filterOnlyByName) > 0
 	if hasAnyPreFilter {
 		for i, f := range payloadFields {
 			if projectedColumnKindForValueType(f.ValueType) != ProjectedColumnString {
@@ -728,6 +861,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 		// Evaluate header/ColumnStats non-string zone predicates and dynamic
 		// non-string Top-K bounds BEFORE decoding any dictionary section payload.
+		var (
+			partAlwaysTrueMask uint64
+			allNonStrTrue      = hasNonStringZonePred
+		)
+		ws.partAlwaysTrueSlice = ws.partAlwaysTrueSlice[:0]
 		var nonStringTopK *ColumnTopKBound
 		if opts.TopKBound != nil && !opts.TopKBound.IsString {
 			nonStringTopK = opts.TopKBound
@@ -737,6 +875,88 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			partsPruned.Add(1)
 			granulesPruned.Add(int64(granuleCount))
 			return true
+		}
+		if hasNonStringZonePred {
+			for ni, zp := range nonStringZonePreds {
+				if typedColumnAdapterPartIntZoneAlwaysTrue(part, zp) {
+					zoneMaskSetIndex(&partAlwaysTrueMask, &ws.partAlwaysTrueSlice, len(opts.ZonePredicates), nonStringZoneIndices[ni])
+				} else {
+					allNonStrTrue = false
+				}
+			}
+		}
+
+		// Consult cached string min/max zone metadata (globalColumnMetaStringMinMaxCache
+		// and projectedPartNullableZoneCache) BEFORE dictionary decode so already-disproven
+		// parts prune early and already-satisfied filter-only string columns skip dict decode.
+		var (
+			strZoneCacheHitStack [64]bool
+			strZoneCacheHit      []bool
+			allStrTrue           = hasStringZonePred
+		)
+		if hasStringZonePred {
+			if len(stringZonePreds) <= len(strZoneCacheHitStack) {
+				strZoneCacheHit = strZoneCacheHitStack[:len(stringZonePreds)]
+			} else {
+				strZoneCacheHit = make([]bool, len(stringZonePreds))
+			}
+			var headerCacheKey columnPartHeaderCacheKey
+			hasHeaderCacheKey := false
+			if metaCacheable {
+				headerCacheKey, hasHeaderCacheKey = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
+			}
+			for si, zp := range stringZonePreds {
+				if !metaCacheable {
+					allStrTrue = false
+					continue
+				}
+				colName := stringZoneColNames[si]
+				nullable := stringZoneNullable[si]
+				var (
+					hit      bool
+					allNull  bool
+					hasNull  bool
+					hasRange bool
+					minStr   string
+					maxStr   string
+				)
+				if nullable {
+					if hasHeaderCacheKey {
+						if s, ok := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: headerCacheKey, colName: colName}); ok && s.isString {
+							hit = true
+							allNull = s.allNull
+							hasNull = s.hasNull
+							hasRange = s.hasRange
+							minStr = s.minStr
+							maxStr = s.maxStr
+						}
+					}
+				} else if sk, ok := columnMetaStringMinMaxCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref, colName); ok {
+					if cv, ok := globalColumnMetaStringMinMaxCache.get(sk); ok && cv.found {
+						hit = true
+						allNull = cv.rows == 0 || !cv.hasValue
+						hasNull = false
+						hasRange = cv.rows > 0 && cv.hasValue
+						minStr = cv.minStr
+						maxStr = cv.maxStr
+					}
+				}
+				if !hit {
+					allStrTrue = false
+					continue
+				}
+				strZoneCacheHit[si] = true
+				if !evalStringZoneMatchesMinMax(zp, nullable, allNull, hasNull, hasRange, minStr, maxStr) {
+					partsPruned.Add(1)
+					granulesPruned.Add(int64(granuleCount))
+					return true
+				}
+				if !allNull && !hasNull && hasRange && evalStringZoneAlwaysTrue(zp, minStr, maxStr, nil) {
+					zoneMaskSetIndex(&partAlwaysTrueMask, &ws.partAlwaysTrueSlice, len(opts.ZonePredicates), stringZoneIndices[si])
+				} else {
+					allStrTrue = false
+				}
+			}
 		}
 
 		var keepBlock []bool
@@ -753,7 +973,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if activeTopKForBlocks != nil && !activeTopKForBlocks.IsString {
 				preDictTopK = activeTopKForBlocks
 			}
-			if hasNonStringZonePred || preDictTopK != nil {
+			if (hasNonStringZonePred && !allNonStrTrue) || preDictTopK != nil {
 				mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, nonStringZonePreds, preDictTopK, topKNullsLast, nil, ws.zoneKeepBlock)
 				preDictBlockPruned = true
 				if active {
@@ -765,22 +985,108 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					}
 					keepBlock = mask
 				}
+			} else if allNonStrTrue {
+				preDictBlockPruned = true
 			}
 		}
 
 		if len(dictModes) > 0 {
-			if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, adapterOpts, blockCache, partKey, cacheable); err != nil {
-				setErr(fmt.Errorf("collections: columnar scan dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
-				return false
+			decodeOpts := adapterOpts
+			skipAnyDict := false
+			if hasSkippableDictCol && (partAlwaysTrueMask != 0 || len(ws.partAlwaysTrueSlice) > 0) {
+				for colName := range dictModes {
+					if !dictColRequiredByNonFilterOnly[colName] &&
+						zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zonePredsByCol[colName]) {
+						skipAnyDict = true
+						break
+					}
+				}
+				if skipAnyDict {
+					if ws.partDictModes == nil {
+						ws.partDictModes = make(map[string]typedColumnAdapterDictionaryMode, len(dictModes))
+					} else {
+						clear(ws.partDictModes)
+					}
+					for colName, mode := range dictModes {
+						if !dictColRequiredByNonFilterOnly[colName] &&
+							zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zonePredsByCol[colName]) {
+							continue
+						}
+						ws.partDictModes[colName] = mode
+					}
+					decodeOpts.DictionaryModes = ws.partDictModes
+				}
+			}
+			if len(decodeOpts.DictionaryModes) > 0 {
+				if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, decodeOpts, blockCache, partKey, cacheable); err != nil {
+					setErr(fmt.Errorf("collections: columnar scan dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+					return false
+				}
 			}
 			var stringTopK *ColumnTopKBound
 			if hasStringTopKBound {
 				stringTopK = opts.TopKBound
 			}
-			if (hasStringZonePred || stringTopK != nil) && !typedColumnAdapterPartMatchesZone(part, stringZonePreds, stringTopK, topKNullsLast) {
-				partsPruned.Add(1)
-				granulesPruned.Add(int64(granuleCount))
-				return true
+			if (hasStringZonePred && !allStrTrue) || stringTopK != nil {
+				if !typedColumnAdapterPartMatchesZone(part, stringZonePreds, stringTopK, topKNullsLast) {
+					partsPruned.Add(1)
+					granulesPruned.Add(int64(granuleCount))
+					return true
+				}
+			}
+			if hasStringZonePred && !allStrTrue {
+				allStrTrue = true
+				var headerCacheKey columnPartHeaderCacheKey
+				hasHeaderCacheKey := false
+				if metaCacheable {
+					headerCacheKey, hasHeaderCacheKey = columnPartHeaderCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
+				}
+				for si, zp := range stringZonePreds {
+					zi := stringZoneIndices[si]
+					if zoneMaskHasIndex(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zi) {
+						continue
+					}
+					if typedColumnAdapterPartStringZoneAlwaysTrue(part, zp) {
+						zoneMaskSetIndex(&partAlwaysTrueMask, &ws.partAlwaysTrueSlice, len(opts.ZonePredicates), zi)
+					} else {
+						allStrTrue = false
+					}
+					// Opportunistically populate string min/max caches on cold miss so
+					// subsequent queries can skip dictionary decode for filter-only columns.
+					if metaCacheable && !strZoneCacheHit[si] {
+						strZoneCacheHit[si] = true
+						colName := stringZoneColNames[si]
+						if col, ok := part.columnByName(colName); ok && columnMetadataAggSupportsStringStats(col.Field) && typedColumnAdapterHasDecodedStringDict(&col) {
+							minStr, maxStr, okMM := typedColumnAdapterStringDictMinMax(col)
+							if okMM && len(minStr)+len(maxStr) <= columnMetaStringCacheMaxValBytes {
+								if stringZoneNullable[si] {
+									if hasHeaderCacheKey {
+										if allNull, hasNull, nullOK := typedColumnAdapterPartStringNullSummary(part, col); nullOK {
+											storeProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: headerCacheKey, colName: colName}, projectedPartZoneSummary{
+												isString: true,
+												hasRange: !allNull,
+												allNull:  allNull,
+												hasNull:  hasNull,
+												minStr:   minStr,
+												maxStr:   maxStr,
+												granules: granuleCount,
+											})
+										}
+									}
+								} else if sk, okK := columnMetaStringMinMaxCacheKeyForCleanRoot(cleanRootDir, task.typedRef.Ref, colName); okK {
+									globalColumnMetaStringMinMaxCache.put(sk, columnMetaStringMinMaxCacheVal{
+										rows:     rowCount,
+										granules: granuleCount,
+										found:    true,
+										hasValue: rowCount > 0,
+										minStr:   minStr,
+										maxStr:   maxStr,
+									})
+								}
+							}
+						}
+					}
+				}
 			}
 		}
 
@@ -793,6 +1099,96 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		ws.batch.DocIDs = nil
 		ws.batch.GranuleRowOffsets = nil
 		ws.batch.GranulePhysicalFirstRows = nil
+		ws.batch.AlwaysTrueZoneMask = partAlwaysTrueMask
+		if len(ws.partAlwaysTrueSlice) > 0 {
+			ws.batch.AlwaysTrueZonePreds = ws.partAlwaysTrueSlice
+		} else {
+			ws.batch.AlwaysTrueZonePreds = nil
+		}
+		if partAlwaysTrueMask != 0 || len(ws.partAlwaysTrueSlice) > 0 {
+			ws.batch.ZonePredicates = opts.ZonePredicates
+			alwaysTrueParts.Add(1)
+		} else {
+			ws.batch.ZonePredicates = nil
+		}
+
+		// Compute per-part filter-only column skip masks when any zone predicate
+		// is already guaranteed always-true across the entire part.
+		var (
+			skipResolved []bool
+			skipPre      []bool
+			skipPayload  []bool
+			skipUnion    []bool
+		)
+		if hasFilterOnlyCols && (partAlwaysTrueMask != 0 || len(ws.partAlwaysTrueSlice) > 0) {
+			anyResSkip := false
+			if cap(ws.skipResolved) < len(resolvedNames) {
+				ws.skipResolved = make([]bool, len(resolvedNames))
+			} else {
+				ws.skipResolved = ws.skipResolved[:len(resolvedNames)]
+				clear(ws.skipResolved)
+			}
+			for i, zIdxs := range resolvedFilterOnlyZonePreds {
+				if len(zIdxs) > 0 && zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zIdxs) {
+					ws.skipResolved[i] = true
+					anyResSkip = true
+					skippedFilterOnlyColParts.Add(1)
+				}
+			}
+			if anyResSkip {
+				skipResolved = ws.skipResolved
+			}
+			if hasAnyPreFilter {
+				anyPreSkip := false
+				if cap(ws.skipPre) < len(preNames) {
+					ws.skipPre = make([]bool, len(preNames))
+				} else {
+					ws.skipPre = ws.skipPre[:len(preNames)]
+					clear(ws.skipPre)
+				}
+				for i, zIdxs := range preFilterOnlyZonePreds {
+					if len(zIdxs) > 0 && zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zIdxs) {
+						ws.skipPre[i] = true
+						anyPreSkip = true
+					}
+				}
+				if anyPreSkip {
+					skipPre = ws.skipPre
+				}
+				anyPayloadSkip := false
+				if cap(ws.skipPayload) < len(payloadNames) {
+					ws.skipPayload = make([]bool, len(payloadNames))
+				} else {
+					ws.skipPayload = ws.skipPayload[:len(payloadNames)]
+					clear(ws.skipPayload)
+				}
+				for i, zIdxs := range payloadFilterOnlyZonePreds {
+					if len(zIdxs) > 0 && zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zIdxs) {
+						ws.skipPayload[i] = true
+						anyPayloadSkip = true
+					}
+				}
+				if anyPayloadSkip {
+					skipPayload = ws.skipPayload
+				}
+				anyUnionSkip := false
+				if cap(ws.skipUnion) < len(unionNames) {
+					ws.skipUnion = make([]bool, len(unionNames))
+				} else {
+					ws.skipUnion = ws.skipUnion[:len(unionNames)]
+					clear(ws.skipUnion)
+				}
+				for i, zIdxs := range unionFilterOnlyZonePreds {
+					if len(zIdxs) > 0 && zoneMaskHasAllIndices(partAlwaysTrueMask, ws.partAlwaysTrueSlice, zIdxs) {
+						ws.skipUnion[i] = true
+						anyUnionSkip = true
+					}
+				}
+				if anyUnionSkip {
+					skipUnion = ws.skipUnion
+				}
+			}
+		}
 
 		visCount := int64(rowCount)
 		if visState != nil && visState.resolver != nil {
@@ -831,9 +1227,10 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		if opts.EnableTopKGranulePruning && opts.TopKBound != nil && opts.TopKBound.hasActiveBound() {
 			activeTopKForBlocks = opts.TopKBound
 		}
+		allZonePredsTrue := (!hasNonStringZonePred || allNonStrTrue) && (!hasStringZonePred || allStrTrue)
 		if visState == nil && !opts.IncludeDocIDs {
 			if preDictBlockPruned {
-				if hasStringZonePred || activeTopKForBlocks != nil {
+				if (hasStringZonePred && !allStrTrue) || activeTopKForBlocks != nil {
 					mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, stringZonePreds, activeTopKForBlocks, topKNullsLast, keepBlock, ws.zoneKeepBlock)
 					if active {
 						ws.zoneKeepBlock = mask
@@ -845,7 +1242,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						keepBlock = mask
 					}
 				}
-			} else if len(opts.ZonePredicates) > 0 || activeTopKForBlocks != nil {
+			} else if (len(opts.ZonePredicates) > 0 && !allZonePredsTrue) || activeTopKForBlocks != nil {
 				mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, opts.ZonePredicates, activeTopKForBlocks, topKNullsLast, nil, ws.zoneKeepBlock)
 				if active {
 					ws.zoneKeepBlock = mask
@@ -865,8 +1262,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				payloadAdapterOpts,
 				preNames,
 				preFields,
+				skipPre,
+				preFilterOnlyZonePreds,
 				payloadNames,
 				payloadFields,
+				skipPayload,
+				opts.ZonePredicates,
 				resolvedNames,
 				finalFromPre,
 				finalFromPayload,
@@ -952,7 +1353,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 							testMask = ws.allBlocksTrue
 						}
 						allowNullableSubPrune := cacheable && blockCache != nil && blockCache.enabled()
-						if okPrune, keptRows, _, decGranules := typedColumnAdapterCanPruneBlocksForProjectedScanOpts(part, unionNames, unionFields, testMask, allowNullableSubPrune, true); okPrune {
+						if okPrune, keptRows, _, decGranules := typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(part, unionNames, unionFields, skipUnion, testMask, allowNullableSubPrune, true); okPrune {
 							canSubPrune = true
 							preSurvivingRows = keptRows
 							preSurvivingGranules = decGranules
@@ -996,9 +1397,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			ws.preBatch.DocIDs = nil
 			ws.preBatch.GranuleRowOffsets = preGranuleRowOffsets
 			ws.preBatch.GranulePhysicalFirstRows = preGranulePhysicalFirstRows
+			ws.preBatch.AlwaysTrueZoneMask = ws.batch.AlwaysTrueZoneMask
+			ws.preBatch.AlwaysTrueZonePreds = ws.batch.AlwaysTrueZonePreds
+			ws.preBatch.ZonePredicates = ws.batch.ZonePredicates
 
 			if len(preNames) > 0 {
-				preDecodedGranules, prePrunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCache(part, preNames, preFields, ws.preScanDst, &ws.preScanColNames, keepBlock, &ws.preBatch, blockCache, partKey, cacheable, &ws.preBatchScratch)
+				preDecodedGranules, prePrunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, preNames, preFields, skipPre, ws.preScanDst, &ws.preScanColNames, keepBlock, &ws.preBatch, blockCache, partKey, cacheable, &ws.preBatchScratch)
 				if err != nil {
 					setErr(err)
 					return false
@@ -1039,6 +1443,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					} else {
 						ws.zcPreBatch.Visible = nil
 					}
+					blkMask, blkSlice := typedColumnAdapterComputeBlockAlwaysTrueMask(part, opts.ZonePredicates, ws.preBatch.AlwaysTrueZoneMask, ws.preBatch.AlwaysTrueZonePreds, ws.prePhysBlocks[g], &ws.preBatchScratch.zcAlwaysTrueBuf)
+					ws.zcPreBatch.AlwaysTrueZoneMask = blkMask
+					ws.zcPreBatch.AlwaysTrueZonePreds = blkSlice
+					if blkMask != 0 || len(blkSlice) > 0 {
+						ws.zcPreBatch.ZonePredicates = opts.ZonePredicates
+					} else {
+						ws.zcPreBatch.ZonePredicates = nil
+					}
 					ws.preBatchScratch.zcRowOffsets[0] = 0
 					ws.preBatchScratch.zcRowOffsets[1] = end - start
 					ws.preBatchScratch.zcPhysFirst[0] = preGranulePhysicalFirstRows[g]
@@ -1056,6 +1468,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				clear(ws.zcPreBatch.Columns)
 				ws.zcPreBatch.Visible = nil
+				ws.zcPreBatch.ZonePredicates = nil
+				ws.zcPreBatch.AlwaysTrueZoneMask = 0
+				ws.zcPreBatch.AlwaysTrueZonePreds = nil
 			} else {
 				anyMatch, preErr = opts.PreFilterGranule(workerID, &ws.preBatch)
 			}
@@ -1116,7 +1531,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if len(payloadNames) > 0 {
 				ws.payloadBatch.Rows = rowCount
 				ws.payloadBatch.Granules = granuleCount
-				if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(part, payloadNames, payloadFields, ws.scanDst, &ws.scanColNames, payloadKeepBlock, &ws.payloadBatch, blockCache, partKey, cacheable, &ws.batchScratch); err != nil {
+				if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, payloadNames, payloadFields, skipPayload, ws.scanDst, &ws.scanColNames, payloadKeepBlock, &ws.payloadBatch, blockCache, partKey, cacheable, &ws.batchScratch); err != nil {
 					setErr(err)
 					return false
 				}
@@ -1183,6 +1598,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					part,
 					resolvedNames,
 					resolvedFields,
+					skipResolved,
+					opts.ZonePredicates,
+					resolvedFilterOnlyZonePreds,
 					keepBlock,
 					rowCount,
 					ws.batch.Visible,
@@ -1224,7 +1642,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			// Decode typed columns before reading the physical TCS1 image for
 			// document IDs so ReadAt/Windows/remote-asset paths that reuse
 			// rc's internal scratch buffer cannot overwrite part's backing bytes.
-			decodedGranules, prunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCache(part, resolvedNames, resolvedFields, ws.scanDst, &ws.scanColNames, keepBlock, &ws.batch, blockCache, partKey, cacheable, &ws.batchScratch)
+			decodedGranules, prunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(part, resolvedNames, resolvedFields, skipResolved, ws.scanDst, &ws.scanColNames, keepBlock, &ws.batch, blockCache, partKey, cacheable, &ws.batchScratch)
 			if err != nil {
 				setErr(err)
 				return false
@@ -1411,15 +1829,17 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 
 	stats := ColumnarBatchScanStats{
-		RowsScanned:             rowsScanned.Load(),
-		VisibleRows:             visibleRows.Load(),
-		GranulesScanned:         granulesScanned.Load(),
-		GranulesPruned:          granulesPruned.Load(),
-		PartsTotal:              int64(totalParts),
-		PartsScanned:            partsScanned.Load(),
-		PartsPruned:             partsPruned.Load(),
-		PreFilterPartsPruned:    preFilterPartsPruned.Load(),
-		PreFilterGranulesPruned: preFilterGranulesPruned.Load(),
+		RowsScanned:               rowsScanned.Load(),
+		VisibleRows:               visibleRows.Load(),
+		GranulesScanned:           granulesScanned.Load(),
+		GranulesPruned:            granulesPruned.Load(),
+		PartsTotal:                int64(totalParts),
+		PartsScanned:              partsScanned.Load(),
+		PartsPruned:               partsPruned.Load(),
+		PreFilterPartsPruned:      preFilterPartsPruned.Load(),
+		PreFilterGranulesPruned:   preFilterGranulesPruned.Load(),
+		AlwaysTrueParts:           alwaysTrueParts.Load(),
+		SkippedFilterOnlyColParts: skippedFilterOnlyColParts.Load(),
 	}
 	if firstErr != nil {
 		return stats, firstErr
@@ -1464,6 +1884,12 @@ type projectedWorkerState struct {
 	finalGranuleRowOffsets        []int
 	finalGranulePhysicalFirstRows []int
 	allBlocksTrue                 []bool
+	partAlwaysTrueSlice           []bool
+	partDictModes                 map[string]typedColumnAdapterDictionaryMode
+	skipResolved                  []bool
+	skipPre                       []bool
+	skipPayload                   []bool
+	skipUnion                     []bool
 }
 
 var projectedWorkerStatePool = sync.Pool{
@@ -1521,6 +1947,7 @@ func resetPooledBatchScratch(s *typedColumnProjectedBatchScratch) {
 	clear(s.zcPartCols)
 	s.zcPartCols = s.zcPartCols[:0]
 	s.zcColIDs = s.zcColIDs[:0]
+	s.zcAlwaysTrueBuf = s.zcAlwaysTrueBuf[:0]
 	if cap(s.i64Scratch) > maxPooledProjectedScalarElems {
 		s.i64Scratch = nil
 	} else {
@@ -1640,27 +2067,42 @@ func releaseProjectedWorkerState(ws *projectedWorkerState) {
 	ws.batch.DocIDs = nil
 	ws.batch.GranuleRowOffsets = nil
 	ws.batch.GranulePhysicalFirstRows = nil
+	ws.batch.ZonePredicates = nil
+	ws.batch.AlwaysTrueZoneMask = 0
+	ws.batch.AlwaysTrueZonePreds = nil
 	clear(ws.zcBatch.Columns)
 	ws.zcBatch.Visible = nil
 	ws.zcBatch.DocIDs = nil
 	ws.zcBatch.GranuleRowOffsets = nil
 	ws.zcBatch.GranulePhysicalFirstRows = nil
+	ws.zcBatch.ZonePredicates = nil
+	ws.zcBatch.AlwaysTrueZoneMask = 0
+	ws.zcBatch.AlwaysTrueZonePreds = nil
 	clear(ws.zcPreBatch.Columns)
 	ws.zcPreBatch.Visible = nil
 	ws.zcPreBatch.DocIDs = nil
 	ws.zcPreBatch.GranuleRowOffsets = nil
 	ws.zcPreBatch.GranulePhysicalFirstRows = nil
+	ws.zcPreBatch.ZonePredicates = nil
+	ws.zcPreBatch.AlwaysTrueZoneMask = 0
+	ws.zcPreBatch.AlwaysTrueZonePreds = nil
 	clear(ws.zcPayloadCols)
 	clear(ws.preBatch.Columns)
 	ws.preBatch.Visible = nil
 	ws.preBatch.DocIDs = nil
 	ws.preBatch.GranuleRowOffsets = nil
 	ws.preBatch.GranulePhysicalFirstRows = nil
+	ws.preBatch.ZonePredicates = nil
+	ws.preBatch.AlwaysTrueZoneMask = 0
+	ws.preBatch.AlwaysTrueZonePreds = nil
 	clear(ws.payloadBatch.Columns)
 	ws.payloadBatch.Visible = nil
 	ws.payloadBatch.DocIDs = nil
 	ws.payloadBatch.GranuleRowOffsets = nil
 	ws.payloadBatch.GranulePhysicalFirstRows = nil
+	ws.payloadBatch.ZonePredicates = nil
+	ws.payloadBatch.AlwaysTrueZoneMask = 0
+	ws.payloadBatch.AlwaysTrueZonePreds = nil
 	clear(ws.scanDst)
 	clear(ws.preScanDst)
 	ws.scanColNames = ws.scanColNames[:0]
@@ -1678,6 +2120,12 @@ func releaseProjectedWorkerState(ws *projectedWorkerState) {
 	ws.finalGranuleRowOffsets = ws.finalGranuleRowOffsets[:0]
 	ws.finalGranulePhysicalFirstRows = ws.finalGranulePhysicalFirstRows[:0]
 	ws.allBlocksTrue = ws.allBlocksTrue[:0]
+	ws.partAlwaysTrueSlice = ws.partAlwaysTrueSlice[:0]
+	clear(ws.partDictModes)
+	ws.skipResolved = ws.skipResolved[:0]
+	ws.skipPre = ws.skipPre[:0]
+	ws.skipPayload = ws.skipPayload[:0]
+	ws.skipUnion = ws.skipUnion[:0]
 	projectedWorkerStatePool.Put(ws)
 }
 

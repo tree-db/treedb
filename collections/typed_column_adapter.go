@@ -12036,11 +12036,34 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
 	skipDictBytes bool,
 	populateDictRuneLens bool,
 ) (int, bool, error) {
+	return typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
+		part, names, fields, nil, scanDst, scanColNames, keepBlock, batch, skipStringDict, skipDictBytes, populateDictRuneLens,
+	)
+}
+
+func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	skipCols []bool,
+	scanDst map[string][]int64,
+	scanColNames *[]string,
+	keepBlock []bool,
+	batch *ProjectedColumnBatch,
+	skipStringDict bool,
+	skipDictBytes bool,
+	populateDictRuneLens bool,
+) (int, bool, error) {
 	scanner := part.Part.NewScanner()
 	rowCount := batch.Rows
 
 	batchNames := (*scanColNames)[:0]
+	nonSkippedCount := 0
 	for i, name := range names {
+		if len(skipCols) > i && skipCols[i] {
+			continue
+		}
+		nonSkippedCount++
 		field := fields[i]
 		if field.Nullable {
 			continue
@@ -12068,7 +12091,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
 	prunedUsed := false
 	if len(batchNames) > 0 {
 		var err error
-		if len(keepBlock) > 0 && len(batchNames) == len(names) {
+		if len(keepBlock) > 0 && len(batchNames) == nonSkippedCount {
 			scanned, prunedUsed, err = scanner.ScanProjectedGranulesInto(scanDst, batchNames, keepBlock)
 		} else {
 			scanned, err = scanner.ScanProjectedInto(scanDst, batchNames)
@@ -12080,19 +12103,42 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
 			rowCount = scanned.Rows
 			batch.Rows = rowCount
 		}
+	} else if nonSkippedCount == 0 && len(keepBlock) > 0 && len(names) > 0 {
+		if col, ok := part.columnByName(names[0]); ok {
+			if pc, ok := part.Part.Columns[col.Definition.Name]; ok && len(pc.Blocks) == len(keepBlock) {
+				keptRows := 0
+				decodedGranules := 0
+				for bi, keep := range keepBlock {
+					if !keep {
+						continue
+					}
+					b := pc.Blocks[bi]
+					keptRows += b.Descriptor.RowCount
+					decodedGranules += b.Descriptor.LastGranule - b.Descriptor.FirstGranule + 1
+				}
+				rowCount = keptRows
+				batch.Rows = keptRows
+				scanned.Diagnostics.GranulesDecoded = decodedGranules
+				prunedUsed = true
+			}
+		}
 	}
 
 	for i, name := range names {
 		field := fields[i]
+		dst := ProjectedColumnSlice{
+			Name: name,
+			Kind: projectedColumnKindForValueType(field.ValueType),
+		}
+		if len(skipCols) > i && skipCols[i] {
+			batch.Columns[i] = dst
+			continue
+		}
 		col, ok := part.columnByName(name)
 		if !ok {
 			return 0, false, fmt.Errorf("collections: columnar scan missing column %q", name)
 		}
 		prev := batch.Columns[i]
-		dst := ProjectedColumnSlice{
-			Name: name,
-			Kind: projectedColumnKindForValueType(field.ValueType),
-		}
 
 		if !field.Nullable {
 			switch field.ValueType {
@@ -12648,6 +12694,7 @@ type typedColumnProjectedBatchScratch struct {
 	zcColIDs             []uint32
 	zcRowOffsets         [2]int
 	zcPhysFirst          [1]int
+	zcAlwaysTrueBuf      []bool
 	skipStringDict       bool
 	skipDictBytes        bool
 	populateDictRuneLens bool
@@ -12686,10 +12733,23 @@ func typedColumnAdapterCanPruneBlocksForProjectedScanOpts(
 	allowNullableCached bool,
 	allowPendingPayloadDict bool,
 ) (pruned bool, keptRows int, keptBlocks int, decodedGranules int) {
+	return typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(part, names, fields, nil, keepBlock, allowNullableCached, allowPendingPayloadDict)
+}
+
+func typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	skipCols []bool,
+	keepBlock []bool,
+	allowNullableCached bool,
+	allowPendingPayloadDict bool,
+) (pruned bool, keptRows int, keptBlocks int, decodedGranules int) {
 	if part == nil || part.Part == nil || len(keepBlock) == 0 || len(names) == 0 {
 		return false, 0, 0, 0
 	}
 	var firstCol typedcolumn.ColumnPartColumn
+	haveFirstCol := false
 	for i, name := range names {
 		field := fields[i]
 		col, ok := part.columnByName(name)
@@ -12700,36 +12760,39 @@ func typedColumnAdapterCanPruneBlocksForProjectedScanOpts(
 		if !ok || len(pc.Blocks) != len(keepBlock) {
 			return false, 0, 0, 0
 		}
-		supported := false
-		if field.Nullable {
-			if !allowNullableCached || pc.Definition.Encoding != typedcolumn.EncodingNullableInt64 {
+		if len(skipCols) <= i || !skipCols[i] {
+			supported := false
+			if field.Nullable {
+				if !allowNullableCached || pc.Definition.Encoding != typedcolumn.EncodingNullableInt64 {
+					return false, 0, 0, 0
+				}
+				switch field.ValueType {
+				case ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32, ColumnStoreValueBool:
+					supported = true
+				case ColumnStoreValueString:
+					supported = field.Dictionary && (col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || (allowPendingPayloadDict && pc.Definition.Cardinality > 0))
+				}
+			} else {
+				switch field.ValueType {
+				case ColumnStoreValueInt64, ColumnStoreValueBool:
+					supported = true
+				case ColumnStoreValueDouble:
+					supported = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
+						(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64)
+				case ColumnStoreValueFloat32:
+					supported = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
+						(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
+				case ColumnStoreValueString:
+					supported = field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32
+				}
+			}
+			if !supported {
 				return false, 0, 0, 0
 			}
-			switch field.ValueType {
-			case ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32, ColumnStoreValueBool:
-				supported = true
-			case ColumnStoreValueString:
-				supported = field.Dictionary && (col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || (allowPendingPayloadDict && pc.Definition.Cardinality > 0))
-			}
-		} else {
-			switch field.ValueType {
-			case ColumnStoreValueInt64, ColumnStoreValueBool:
-				supported = true
-			case ColumnStoreValueDouble:
-				supported = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-					(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64)
-			case ColumnStoreValueFloat32:
-				supported = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
-					(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
-			case ColumnStoreValueString:
-				supported = field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32
-			}
 		}
-		if !supported {
-			return false, 0, 0, 0
-		}
-		if i == 0 {
+		if !haveFirstCol {
 			firstCol = pc
+			haveFirstCol = true
 			for bi, keep := range keepBlock {
 				if !keep {
 					continue
@@ -13012,6 +13075,9 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 	part *typedColumnAdapterPart,
 	names []string,
 	fields []TypedStorageField,
+	skipCols []bool,
+	zonePreds []ColumnZonePredicate,
+	filterOnlyColZonePreds [][]int,
 	keepBlock []bool,
 	partRowCount int,
 	partVisible []bool,
@@ -13057,7 +13123,8 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 		if !hasPartCol || len(partCol.Blocks) == 0 {
 			return typedColumnZeroCopyGranuleScanResult{}, nil
 		}
-		if !typedColumnAdapterCanCacheColumnGranules(fields[i], col, partCol) {
+		colSkipped := len(skipCols) > i && skipCols[i]
+		if !colSkipped && !typedColumnAdapterCanCacheColumnGranules(fields[i], col, partCol) {
 			return typedColumnZeroCopyGranuleScanResult{}, nil
 		}
 		if i == 0 {
@@ -13113,13 +13180,18 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 		col := scratch.zcCols[i]
 		field := fields[i]
 		colScratch := &scratch.cols[i]
-		cachedColID := cache.internCol(col.Definition.Name)
-		scratch.zcColIDs[i] = cachedColID
-
 		dst := ProjectedColumnSlice{
 			Name: name,
 			Kind: projectedColumnKindForValueType(field.ValueType),
 		}
+		if len(skipCols) > i && skipCols[i] {
+			scratch.zcColIDs[i] = 0
+			zcBatch.Columns[i] = dst
+			continue
+		}
+		cachedColID := cache.internCol(col.Definition.Name)
+		scratch.zcColIDs[i] = cachedColID
+
 		if field.ValueType == ColumnStoreValueString {
 			if col.cachedProjectedDict.count() > 0 {
 				dst.DictAllASCII = col.cachedProjectedDict.allASCII
@@ -13191,6 +13263,9 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 		zcBatch.Visible = nil
 		zcBatch.GranuleRowOffsets = nil
 		zcBatch.GranulePhysicalFirstRows = nil
+		zcBatch.ZonePredicates = nil
+		zcBatch.AlwaysTrueZoneMask = 0
+		zcBatch.AlwaysTrueZonePreds = nil
 	}()
 
 	zcBatch.PartIdx = baseBatch.PartIdx
@@ -13237,8 +13312,30 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 			}
 		}
 
+		blkMask, blkSlice := typedColumnAdapterComputeBlockAlwaysTrueMask(part, zonePreds, baseBatch.AlwaysTrueZoneMask, baseBatch.AlwaysTrueZonePreds, bi, &scratch.zcAlwaysTrueBuf)
+		zcBatch.AlwaysTrueZoneMask = blkMask
+		zcBatch.AlwaysTrueZonePreds = blkSlice
+		if blkMask != 0 || len(blkSlice) > 0 {
+			zcBatch.ZonePredicates = zonePreds
+		} else {
+			zcBatch.ZonePredicates = nil
+		}
+
 		granuleKey.granuleIdx = int32(bi)
 		for i := 0; i < nCols; i++ {
+			if len(skipCols) > i && skipCols[i] {
+				continue
+			}
+			if len(filterOnlyColZonePreds) > i && len(filterOnlyColZonePreds[i]) > 0 && zoneMaskHasAllIndices(blkMask, blkSlice, filterOnlyColZonePreds[i]) {
+				dst := &zcBatch.Columns[i]
+				dst.Int64s = nil
+				dst.DictCodes = nil
+				dst.Float64s = nil
+				dst.Bools = nil
+				dst.Valid = nil
+				dst.Missing = nil
+				continue
+			}
 			granuleKey.colID = scratch.zcColIDs[i]
 			entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
 			if !ok {
@@ -13400,8 +13497,12 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	payloadAdapterOpts typedColumnAdapterOptions,
 	preNames []string,
 	preFields []TypedStorageField,
+	skipPre []bool,
+	preFilterOnlyZonePreds [][]int,
 	payloadNames []string,
 	payloadFields []TypedStorageField,
+	skipPayload []bool,
+	zonePreds []ColumnZonePredicate,
 	resolvedNames []string,
 	finalFromPre []int,
 	finalFromPayload []int,
@@ -13477,7 +13578,8 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		if !hasPartCol || len(partCol.Blocks) == 0 {
 			return typedColumnZeroCopyPreFilterScanResult{}, nil
 		}
-		if !typedColumnAdapterCanCacheColumnGranules(preFields[i], col, partCol) {
+		colSkipped := len(skipPre) > i && skipPre[i]
+		if !colSkipped && !typedColumnAdapterCanCacheColumnGranules(preFields[i], col, partCol) {
 			return typedColumnZeroCopyPreFilterScanResult{}, nil
 		}
 		if i == 0 {
@@ -13500,7 +13602,8 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		if !hasPartCol || len(partCol.Blocks) != numBlocks {
 			return typedColumnZeroCopyPreFilterScanResult{}, nil
 		}
-		if !typedColumnAdapterCanCachePayloadGranulesBeforeDict(payloadFields[i], col, partCol) {
+		colSkipped := len(skipPayload) > i && skipPayload[i]
+		if !colSkipped && !typedColumnAdapterCanCachePayloadGranulesBeforeDict(payloadFields[i], col, partCol) {
 			return typedColumnZeroCopyPreFilterScanResult{}, nil
 		}
 		payloadScratch.zcCols[i] = col
@@ -13574,6 +13677,14 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 	partHash := hashColumnBlockPartPrefix(compactPart)
 
 	for i, name := range preNames {
+		if len(skipPre) > i && skipPre[i] {
+			preScratch.zcColIDs[i] = 0
+			zcPreBatch.Columns[i] = ProjectedColumnSlice{
+				Name: name,
+				Kind: projectedColumnKindForValueType(preFields[i].ValueType),
+			}
+			continue
+		}
 		col := preScratch.zcCols[i]
 		cachedColID := cache.internCol(col.Definition.Name)
 		preScratch.zcColIDs[i] = cachedColID
@@ -13589,10 +13700,16 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		zcPreBatch.Visible = nil
 		zcPreBatch.GranuleRowOffsets = nil
 		zcPreBatch.GranulePhysicalFirstRows = nil
+		zcPreBatch.ZonePredicates = nil
+		zcPreBatch.AlwaysTrueZoneMask = 0
+		zcPreBatch.AlwaysTrueZonePreds = nil
 		clear(zcBatch.Columns)
 		zcBatch.Visible = nil
 		zcBatch.GranuleRowOffsets = nil
 		zcBatch.GranulePhysicalFirstRows = nil
+		zcBatch.ZonePredicates = nil
+		zcBatch.AlwaysTrueZoneMask = 0
+		zcBatch.AlwaysTrueZonePreds = nil
 		clear(payloadCols)
 	}()
 
@@ -13646,8 +13763,30 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 			}
 		}
 
+		blkMask, blkSlice := typedColumnAdapterComputeBlockAlwaysTrueMask(part, zonePreds, baseBatch.AlwaysTrueZoneMask, baseBatch.AlwaysTrueZonePreds, bi, &preScratch.zcAlwaysTrueBuf)
+		zcPreBatch.AlwaysTrueZoneMask = blkMask
+		zcPreBatch.AlwaysTrueZonePreds = blkSlice
+		if blkMask != 0 || len(blkSlice) > 0 {
+			zcPreBatch.ZonePredicates = zonePreds
+		} else {
+			zcPreBatch.ZonePredicates = nil
+		}
+
 		granuleKey.granuleIdx = int32(bi)
 		for i := 0; i < nPre; i++ {
+			if len(skipPre) > i && skipPre[i] {
+				continue
+			}
+			if len(preFilterOnlyZonePreds) > i && len(preFilterOnlyZonePreds[i]) > 0 && zoneMaskHasAllIndices(blkMask, blkSlice, preFilterOnlyZonePreds[i]) {
+				dst := &zcPreBatch.Columns[i]
+				dst.Int64s = nil
+				dst.DictCodes = nil
+				dst.Float64s = nil
+				dst.Bools = nil
+				dst.Valid = nil
+				dst.Missing = nil
+				continue
+			}
 			granuleKey.colID = preScratch.zcColIDs[i]
 			entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
 			if !ok {
@@ -13709,10 +13848,21 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				partHash = hashColumnBlockPartPrefix(compactPart)
 				granuleKey.part = compactPart
 				for i := 0; i < nPre; i++ {
+					if len(skipPre) > i && skipPre[i] {
+						continue
+					}
 					preScratch.zcColIDs[i] = cache.internCol(preScratch.zcCols[i].Definition.Name)
 				}
 			}
 			for i, name := range payloadNames {
+				if len(skipPayload) > i && skipPayload[i] {
+					payloadScratch.zcColIDs[i] = 0
+					payloadCols[i] = ProjectedColumnSlice{
+						Name: name,
+						Kind: projectedColumnKindForValueType(payloadFields[i].ValueType),
+					}
+					continue
+				}
 				// Re-fetch column pointer so any dictOverrides set by payload dictionary decode are visible.
 				col := part.columnPtrByName(name)
 				if col == nil {
@@ -13731,6 +13881,9 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		}
 
 		for i := 0; i < nPayload; i++ {
+			if len(skipPayload) > i && skipPayload[i] {
+				continue
+			}
 			granuleKey.colID = payloadScratch.zcColIDs[i]
 			entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
 			if !ok {
@@ -13774,6 +13927,9 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 		zcBatch.Visible = gVis
 		zcBatch.GranuleRowOffsets = preScratch.zcRowOffsets[:]
 		zcBatch.GranulePhysicalFirstRows = preScratch.zcPhysFirst[:]
+		zcBatch.AlwaysTrueZoneMask = blkMask
+		zcBatch.AlwaysTrueZonePreds = blkSlice
+		zcBatch.ZonePredicates = zcPreBatch.ZonePredicates
 
 		res.anyMatched = true
 		res.rowsScanned += int64(blkRows)
@@ -13800,6 +13956,25 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 	cacheable bool,
 	scratch *typedColumnProjectedBatchScratch,
 ) (int, bool, error) {
+	return typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
+		part, names, fields, nil, scanDst, scanColNames, keepBlock, batch, cache, partKey, cacheable, scratch,
+	)
+}
+
+func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	skipCols []bool,
+	scanDst map[string][]int64,
+	scanColNames *[]string,
+	keepBlock []bool,
+	batch *ProjectedColumnBatch,
+	cache *columnBlockCache,
+	partKey columnBlockPartKey,
+	cacheable bool,
+	scratch *typedColumnProjectedBatchScratch,
+) (int, bool, error) {
 	if !cacheable || cache == nil || !cache.enabled() || scratch == nil {
 		if err := part.ensureAttachedColumnPart(); err != nil {
 			return 0, false, err
@@ -13807,7 +13982,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 		skipStr := scratch != nil && scratch.skipStringDict
 		skipBytes := scratch != nil && scratch.skipDictBytes
 		popRuneLens := scratch != nil && scratch.populateDictRuneLens
-		return typedColumnAdapterDecodeProjectedBatchWithMaskOptions(part, names, fields, scanDst, scanColNames, keepBlock, batch, skipStr, skipBytes, popRuneLens)
+		return typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(part, names, fields, skipCols, scanDst, scanColNames, keepBlock, batch, skipStr, skipBytes, popRuneLens)
 	}
 
 	scratch.ensureCols(len(names))
@@ -13819,7 +13994,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 	compactPart := cache.internPartKey(partKey)
 	partHash := hashColumnBlockPartPrefix(compactPart)
 	rowCount := batch.Rows
-	prunedUsed, keptRows, keptBlocks, decodedGranules := typedColumnAdapterCanPruneBlocksForProjectedScanWithNullable(part, names, fields, keepBlock, true)
+	prunedUsed, keptRows, keptBlocks, decodedGranules := typedColumnAdapterCanPruneBlocksForProjectedScanWithSkip(part, names, fields, skipCols, keepBlock, true, false)
 	if prunedUsed {
 		rowCount = keptRows
 		batch.Rows = keptRows
@@ -13827,15 +14002,19 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 
 	for i, name := range names {
 		field := fields[i]
+		dst := ProjectedColumnSlice{
+			Name: name,
+			Kind: projectedColumnKindForValueType(field.ValueType),
+		}
+		if len(skipCols) > i && skipCols[i] {
+			batch.Columns[i] = dst
+			continue
+		}
 		col := part.columnPtrByName(name)
 		if col == nil {
 			return 0, false, fmt.Errorf("collections: columnar scan missing column %q", name)
 		}
 		colScratch := &scratch.cols[i]
-		dst := ProjectedColumnSlice{
-			Name: name,
-			Kind: projectedColumnKindForValueType(field.ValueType),
-		}
 
 		// Try cached per-granule decode for all supported non-nullable and nullable types.
 		partCol, hasPartCol := part.Part.Columns[col.Definition.Name]
@@ -14390,6 +14569,398 @@ func typedColumnAdapterStringDictMinMax(col typedColumnAdapterColumn) (minStr, m
 		return minStr, maxStr, !first
 	}
 	return "", "", false
+}
+
+func zoneMaskSetIndex(mask *uint64, slice *[]bool, totalPreds, idx int) {
+	if idx < 0 {
+		return
+	}
+	if idx < 64 {
+		*mask |= uint64(1) << uint(idx)
+		return
+	}
+	if len(*slice) < totalPreds {
+		if cap(*slice) < totalPreds {
+			next := make([]bool, totalPreds)
+			copy(next, *slice)
+			*slice = next
+		} else {
+			oldLen := len(*slice)
+			*slice = (*slice)[:totalPreds]
+			clear((*slice)[oldLen:])
+		}
+	}
+	(*slice)[idx] = true
+}
+
+func zoneMaskHasIndex(mask uint64, slice []bool, idx int) bool {
+	if idx < 0 {
+		return false
+	}
+	if idx < 64 {
+		return (mask & (uint64(1) << uint(idx))) != 0
+	}
+	return idx < len(slice) && slice[idx]
+}
+
+func zoneMaskHasAllIndices(mask uint64, slice []bool, indices []int) bool {
+	if len(indices) == 0 {
+		return false
+	}
+	for _, idx := range indices {
+		if !zoneMaskHasIndex(mask, slice, idx) {
+			return false
+		}
+	}
+	return true
+}
+
+func evalIntZoneAlwaysTrue(pred ColumnZonePredicate, minV, maxV int64) bool {
+	op, neg := typedColumnAdapterNormalizeZoneOp(pred.Op, pred.Negated)
+	switch op {
+	case ColumnZoneOpEq:
+		return minV == pred.IntVal && maxV == pred.IntVal
+	case ColumnZoneOpNeq:
+		return maxV < pred.IntVal || minV > pred.IntVal
+	case ColumnZoneOpLt:
+		return maxV < pred.IntVal
+	case ColumnZoneOpLte:
+		return maxV <= pred.IntVal
+	case ColumnZoneOpGt:
+		return minV > pred.IntVal
+	case ColumnZoneOpGte:
+		return minV >= pred.IntVal
+	case ColumnZoneOpIn:
+		if !neg {
+			if len(pred.IntSet) == 0 || minV != maxV {
+				return false
+			}
+			for _, v := range pred.IntSet {
+				if v == minV {
+					return true
+				}
+			}
+			return false
+		}
+		for _, v := range pred.IntSet {
+			if v >= minV && v <= maxV {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func typedColumnAdapterHasDecodedStringDict(col *typedColumnAdapterColumn) bool {
+	if col == nil {
+		return false
+	}
+	return col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0
+}
+
+func evalStringZoneAlwaysTrue(pred ColumnZonePredicate, minStr, maxStr string, col *typedColumnAdapterColumn) bool {
+	op, neg := typedColumnAdapterNormalizeZoneOp(pred.Op, pred.Negated)
+	switch op {
+	case ColumnZoneOpEq:
+		return minStr == pred.StrVal && maxStr == pred.StrVal
+	case ColumnZoneOpNeq:
+		if maxStr < pred.StrVal || minStr > pred.StrVal {
+			return true
+		}
+		if typedColumnAdapterHasDecodedStringDict(col) {
+			_, exists := typedColumnAdapterLookupDictCode(*col, pred.StrVal)
+			return !exists
+		}
+		return false
+	case ColumnZoneOpLt:
+		return maxStr < pred.StrVal
+	case ColumnZoneOpLte:
+		return maxStr <= pred.StrVal
+	case ColumnZoneOpGt:
+		return minStr > pred.StrVal
+	case ColumnZoneOpGte:
+		return minStr >= pred.StrVal
+	case ColumnZoneOpIn:
+		if !neg {
+			if len(pred.StrSet) == 0 || minStr != maxStr {
+				return false
+			}
+			for _, s := range pred.StrSet {
+				if s == minStr {
+					return true
+				}
+			}
+			return false
+		}
+		allOutside := true
+		for _, s := range pred.StrSet {
+			if s >= minStr && s <= maxStr {
+				allOutside = false
+				break
+			}
+		}
+		if allOutside {
+			return true
+		}
+		if typedColumnAdapterHasDecodedStringDict(col) {
+			for _, s := range pred.StrSet {
+				if _, exists := typedColumnAdapterLookupDictCode(*col, s); exists {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// evalStringZoneMatchesMinMax evaluates whether a string ColumnZonePredicate can
+// possibly match any row in a part given only cached part-level string min/max
+// and nullability summaries (before decoding the column dictionary). Returning
+// true is always conservative.
+func evalStringZoneMatchesMinMax(
+	pred ColumnZonePredicate,
+	nullable bool,
+	allNull bool,
+	hasNull bool,
+	hasRange bool,
+	minStr string,
+	maxStr string,
+) bool {
+	if !pred.Negated && pred.Op == ColumnZoneOpIn && len(pred.StrSet) == 0 {
+		return false
+	}
+	if nullable && (pred.Op == ColumnZoneOpNeq || pred.Negated) {
+		return true
+	}
+	op, neg := typedColumnAdapterNormalizeZoneOp(pred.Op, pred.Negated)
+	if allNull {
+		switch op {
+		case ColumnZoneOpEq, ColumnZoneOpLt, ColumnZoneOpLte, ColumnZoneOpGt, ColumnZoneOpGte:
+			return false
+		case ColumnZoneOpIn:
+			if !neg {
+				return false
+			}
+		}
+		return true
+	}
+	if !hasRange {
+		return true
+	}
+	switch op {
+	case ColumnZoneOpEq:
+		return pred.StrVal >= minStr && pred.StrVal <= maxStr
+	case ColumnZoneOpNeq:
+		return hasNull || minStr != pred.StrVal || maxStr != pred.StrVal
+	case ColumnZoneOpLt:
+		return minStr < pred.StrVal
+	case ColumnZoneOpLte:
+		return minStr <= pred.StrVal
+	case ColumnZoneOpGt:
+		return maxStr > pred.StrVal
+	case ColumnZoneOpGte:
+		return maxStr >= pred.StrVal
+	case ColumnZoneOpIn:
+		if !neg {
+			for _, s := range pred.StrSet {
+				if s >= minStr && s <= maxStr {
+					return true
+				}
+			}
+			return false
+		}
+		if len(pred.StrSet) > 0 && !hasNull && minStr == maxStr {
+			for _, s := range pred.StrSet {
+				if s == minStr {
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func typedColumnAdapterPartIntZoneAlwaysTrue(part *typedColumnAdapterPart, pred ColumnZonePredicate) bool {
+	if part == nil || part.Part == nil || part.Part.Descriptor.RowCount <= 0 || pred.IsString {
+		return false
+	}
+	colMeta, ok := part.columnByName(pred.Column)
+	if !ok || !columnMetadataAggSupportsIntStats(colMeta.Field.ValueType) {
+		return false
+	}
+	var st cachedPartIntZoneStat
+	if part.cachedMeta != nil {
+		st, ok = part.cachedMeta.intZoneStat(colMeta.Definition.Name)
+	} else {
+		st, ok = computeColumnPartIntZoneStat(part.Part, colMeta.Definition.Name)
+	}
+	if !ok || !st.hasRange || st.allNull || st.nullOrDefCnt != 0 {
+		return false
+	}
+	return evalIntZoneAlwaysTrue(pred, st.minVal, st.maxVal)
+}
+
+func typedColumnAdapterPartStringNullSummary(part *typedColumnAdapterPart, col typedColumnAdapterColumn) (allNull, hasNull, ok bool) {
+	if part == nil || part.Part == nil {
+		return false, true, false
+	}
+	if !col.Field.Nullable {
+		return part.Part.Descriptor.RowCount == 0, false, true
+	}
+	var st cachedPartColNullSummary
+	if part.cachedMeta != nil {
+		st, ok = part.cachedMeta.colNullStat(col.Definition.Name)
+	} else {
+		st, ok = computeColumnPartColNullSummary(part.Part, col.Definition.Name)
+	}
+	if !ok {
+		return false, true, false
+	}
+	return st.allNull, st.hasNull, true
+}
+
+func typedColumnAdapterPartStringZoneAlwaysTrue(part *typedColumnAdapterPart, pred ColumnZonePredicate) bool {
+	if part == nil || part.Part == nil || part.Part.Descriptor.RowCount <= 0 || !pred.IsString {
+		return false
+	}
+	col, ok := part.columnByName(pred.Column)
+	if !ok || !columnMetadataAggSupportsStringStats(col.Field) || !typedColumnAdapterHasDecodedStringDict(&col) {
+		return false
+	}
+	allNull, hasNull, nullOK := typedColumnAdapterPartStringNullSummary(part, col)
+	if !nullOK || allNull || hasNull {
+		return false
+	}
+	minStr, maxStr, ok := typedColumnAdapterStringDictMinMax(col)
+	if !ok {
+		return false
+	}
+	return evalStringZoneAlwaysTrue(pred, minStr, maxStr, &col)
+}
+
+func typedColumnAdapterSortedDictValueAt(col typedColumnAdapterColumn, code int64) (string, bool) {
+	if code < 0 {
+		return "", false
+	}
+	if cd := col.cachedProjectedDict; cd != nil && cd.count() > 0 {
+		if int(code) >= cd.count() {
+			return "", false
+		}
+		return cd.valueAt(int(code))
+	}
+	if n := len(col.DictionaryValuesByCode); n > 0 {
+		if int(code) >= n {
+			return "", false
+		}
+		return col.DictionaryValuesByCode[int(code)], true
+	}
+	return "", false
+}
+
+// typedColumnAdapterComputeBlockAlwaysTrueMask refines the part-level always-true
+// zone predicate mask with per-granule Min/Max & NullCount/DefaultCount proofs
+// for blockIdx. Returns (mask, slice) where slice is non-nil only when
+// len(zonePreds) > 64 and at least one predicate at index >= 64 is satisfied.
+func typedColumnAdapterComputeBlockAlwaysTrueMask(
+	part *typedColumnAdapterPart,
+	zonePreds []ColumnZonePredicate,
+	partMask uint64,
+	partSlice []bool,
+	blockIdx int,
+	scratchBuf *[]bool,
+) (uint64, []bool) {
+	n := len(zonePreds)
+	if n == 0 || part == nil || part.Part == nil || blockIdx < 0 {
+		return partMask, partSlice
+	}
+	if n <= 64 {
+		allBits := ^uint64(0)
+		if n < 64 {
+			allBits = (uint64(1) << uint(n)) - 1
+		}
+		if partMask == allBits {
+			return partMask, nil
+		}
+	}
+
+	mask := partMask
+	var slice []bool
+	copiedSlice := false
+	if len(partSlice) > 0 {
+		slice = partSlice
+	}
+	setExtra := func(idx int) {
+		if idx < 64 {
+			mask |= uint64(1) << uint(idx)
+			return
+		}
+		if !copiedSlice {
+			buf := *scratchBuf
+			if cap(buf) < n {
+				buf = make([]bool, n)
+			} else {
+				buf = buf[:n]
+				clear(buf)
+			}
+			copy(buf, partSlice)
+			*scratchBuf = buf
+			slice = buf
+			copiedSlice = true
+		}
+		slice[idx] = true
+	}
+
+	for z := 0; z < n; z++ {
+		if zoneMaskHasIndex(mask, slice, z) {
+			continue
+		}
+		pred := zonePreds[z]
+		col, ok := part.columnByName(pred.Column)
+		if !ok {
+			continue
+		}
+		pc, ok := part.Part.Columns[col.Definition.Name]
+		if !ok || blockIdx >= len(pc.Blocks) {
+			continue
+		}
+		g := pc.Blocks[blockIdx].Granule
+		if g.Rows <= 0 || !g.HasMinMax || g.NullCount != 0 || g.DefaultCount != 0 {
+			continue
+		}
+		if !pred.IsString {
+			if !columnMetadataAggSupportsIntStats(col.Field.ValueType) {
+				continue
+			}
+			if evalIntZoneAlwaysTrue(pred, g.Min, g.Max) {
+				setExtra(z)
+			}
+			continue
+		}
+		if !columnMetadataAggSupportsStringStats(col.Field) ||
+			(col.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 &&
+				col.Definition.Encoding != typedcolumn.EncodingNullableInt64) {
+			continue
+		}
+		minStr, okMin := typedColumnAdapterSortedDictValueAt(col, g.Min)
+		if !okMin {
+			continue
+		}
+		maxStr, okMax := typedColumnAdapterSortedDictValueAt(col, g.Max)
+		if !okMax {
+			continue
+		}
+		if evalStringZoneAlwaysTrue(pred, minStr, maxStr, nil) {
+			setExtra(z)
+		}
+	}
+	return mask, slice
 }
 
 // typedColumnAdapterPartMatchesZone evaluates conjunctive ColumnZonePredicates

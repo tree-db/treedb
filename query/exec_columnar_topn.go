@@ -605,14 +605,15 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	}
 
 	var (
-		scanCount   atomic.Int64
-		totalMem    atomic.Int64
-		fatalErr    atomic.Pointer[error]
-		workerHeaps = make([]*colLateTopNHeap, workers)
-		workerScrat = make([]*ExecutorScratch, workers)
-		workerKeys  = make([][]Value, workers)
-		workerMatch = make([][]int, workers)
-		workerLUT   = make([][]uint8, workers)
+		scanCount      atomic.Int64
+		totalMem       atomic.Int64
+		fatalErr       atomic.Pointer[error]
+		workerHeaps    = make([]*colLateTopNHeap, workers)
+		workerScrat    = make([]*ExecutorScratch, workers)
+		workerKeys     = make([][]Value, workers)
+		workerMatch    = make([][]int, workers)
+		workerLUT      = make([][]uint8, workers)
+		workerPartLUTs = make([]columnarPartLUTCache, workers)
 	)
 	defer func() {
 		for _, s := range workerScrat {
@@ -631,25 +632,49 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 
 	emptyMeta := RowMeta{}
 
-	var preFilter *columnarPreFilterSpec
-	if spec.hasPhase1FastFilter {
-		preFilter = buildColumnarPreFilterSpec(spec.phase1Cols, spec.phase1Filter, spec.phase1FastFilter, cp.opts.NullSemantics, workers, true)
-	}
-
 	var zonePreds []collections.ColumnZonePredicate
 	if isInfallibleTopNExpr(spec.phase1Filter) {
 		zonePreds = cp.extractColumnarZonePredicates()
+	}
+
+	var phase1FastFilter []columnarFastPred
+	if spec.hasPhase1FastFilter && len(spec.phase1FastFilter) > 0 {
+		phase1FastFilter = make([]columnarFastPred, len(spec.phase1FastFilter))
+		copy(phase1FastFilter, spec.phase1FastFilter)
+		bindColumnarFastPredsToZone(phase1FastFilter, spec.phase1Cols, zonePreds)
+	}
+	var filterOnlyCols []bool
+	if len(phase1FastFilter) > 0 && len(zonePreds) > 0 {
+		phase1Fields := make([]string, len(spec.phase1FullSlots))
+		for i, fullSlot := range spec.phase1FullSlots {
+			if fullSlot >= 0 && fullSlot < len(cp.projectedFields) {
+				phase1Fields[i] = cp.projectedFields[fullSlot]
+			}
+		}
+		nonFilterSlots := make(map[int]bool, len(spec.phase1Cols))
+		for _, ob := range spec.phase1OrderBy {
+			collectCompiledExprSlots(ob.expr, nonFilterSlots)
+		}
+		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), phase1Fields, spec.phase1Cols, phase1FastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
+	}
+
+	var preFilter *columnarPreFilterSpec
+	if len(phase1FastFilter) > 0 {
+		preFilter = buildColumnarPreFilterSpec(spec.phase1Cols, spec.phase1Filter, phase1FastFilter, cp.opts.NullSemantics, workers, true)
 	}
 
 	// Enable granule-level Top-K and zone pruning in Phase 1. Whenever granules
 	// are pruned, ScanProjectedColumnsParallel populates both
 	// batch.GranuleRowOffsets and batch.GranulePhysicalFirstRows so Phase-2
 	// FetchProjectedColumnRows always receives exact physical part row indices.
-	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, spec.phase1Cols, collections.ColumnarBatchScanOptions{
+	usePreFilterGranule := preFilter != nil && !includeDocIDs
+	useZeroCopyGranules := preFilter == nil && !includeDocIDs
+	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs:                 includeDocIDs,
 		ZonePredicates:                zonePreds,
+		FilterOnlyColumns:             filterOnlyCols,
 		TopKBound:                     topKBound,
 		EnableTopKGranulePruning:      topKBound != nil,
 		OrderByZoneColumn:             orderByZoneCol,
@@ -657,9 +682,15 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
-		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, recordFatal),
-	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+	}
+	if usePreFilterGranule {
+		scanOpts.PreFilterGranule = preFilter.makePreFilterGranuleFn(ctx, &scanCount, maxScan, recordFatal)
+	} else {
+		scanOpts.PreFilter = preFilter.makePreFilterFn(ctx, &scanCount, maxScan, recordFatal)
+	}
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, spec.phase1Cols, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if workerID < 0 || workerID >= len(workerHeaps) {
 			return recordFatal(collections.ErrColumnQueryPlanUnsupported)
 		}
@@ -778,32 +809,73 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		}
 
 		// Fast path: compressed-domain / contiguous dictionary filter.
-		if spec.hasPhase1FastFilter {
+		if len(phase1FastFilter) > 0 {
+			allPredsTrue := allColumnarFastPredsAlwaysTrue(batch, phase1FastFilter, cp.opts.NullSemantics)
 			var matched []int
 			var ok bool
-			if luts, order, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
-				matched = evalColumnarDictFilterMaskWithLUTs(batch, spec.phase1FastFilter, luts, order, workerMatch[workerID][:0])
+			useAllRows := false
+			if allPredsTrue {
+				if batch.Visible == nil {
+					useAllRows = true
+				} else {
+					matched = fillAllVisibleRowIndices(batch, workerMatch[workerID][:0])
+				}
 				ok = true
+			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, phase1FastFilter, luts, order, workerMatch[workerID][:0])
+				ok = true
+			} else if useZeroCopyGranules && fastFilterHasDictPred(phase1FastFilter) {
+				luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, phase1FastFilter, cp.opts.NullSemantics)
+				if valid {
+					if allTrue {
+						if batch.Visible == nil {
+							useAllRows = true
+						} else {
+							matched = fillAllVisibleRowIndices(batch, workerMatch[workerID][:0])
+						}
+					} else if impossible {
+						matched = workerMatch[workerID][:0]
+					} else {
+						matched = evalColumnarDictFilterMaskWithLUTs(batch, phase1FastFilter, luts, order, workerMatch[workerID][:0])
+					}
+					ok = true
+				}
 			} else {
-				matched, ok = evalColumnarDictFilterMask(batch, spec.phase1FastFilter, workerMatch[workerID][:0], &workerLUT[workerID], cp.opts.NullSemantics)
+				matched, ok = evalColumnarDictFilterMask(batch, phase1FastFilter, workerMatch[workerID][:0], &workerLUT[workerID], cp.opts.NullSemantics)
 			}
 			if ok {
-				workerMatch[workerID] = matched[:0]
+				if !useAllRows {
+					workerMatch[workerID] = matched[:0]
+				}
 				if preFilter == nil {
 					visCount := columnarBatchVisibleRows(batch)
 					if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
 						return recordFatal(ErrScanLimitExceeded)
 					}
 				}
-				for i, r := range matched {
-					if i&1023 == 0 {
-						if err := ctx.Err(); err != nil {
-							return recordFatal(err)
+				if useAllRows {
+					for r := 0; r < batch.Rows; r++ {
+						if r&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return recordFatal(err)
+							}
+						}
+						fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
+						if err := considerRow(r, physRowFor(r)); err != nil {
+							return err
 						}
 					}
-					fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
-					if err := considerRow(r, physRowFor(r)); err != nil {
-						return err
+				} else {
+					for i, r := range matched {
+						if i&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return recordFatal(err)
+							}
+						}
+						fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
+						if err := considerRow(r, physRowFor(r)); err != nil {
+							return err
+						}
 					}
 				}
 				return nil

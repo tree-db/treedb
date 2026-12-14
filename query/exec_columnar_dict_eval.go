@@ -524,6 +524,14 @@ func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred
 				m = bytes.Equal(b, p.strVal)
 			case colPredDictNeq:
 				m = !bytes.Equal(b, p.strVal)
+			case colPredDictLt:
+				m = bytes.Compare(b, p.strVal) < 0
+			case colPredDictLte:
+				m = bytes.Compare(b, p.strVal) <= 0
+			case colPredDictGt:
+				m = bytes.Compare(b, p.strVal) > 0
+			case colPredDictGte:
+				m = bytes.Compare(b, p.strVal) >= 0
 			case colPredDictIn:
 				_, m = p.strSet[string(b)]
 				if p.negated {
@@ -563,6 +571,14 @@ func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred
 				m = bytes.Equal(b, p.strVal)
 			case colPredDictNeq:
 				m = !bytes.Equal(b, p.strVal)
+			case colPredDictLt:
+				m = bytes.Compare(b, p.strVal) < 0
+			case colPredDictLte:
+				m = bytes.Compare(b, p.strVal) <= 0
+			case colPredDictGt:
+				m = bytes.Compare(b, p.strVal) > 0
+			case colPredDictGte:
+				m = bytes.Compare(b, p.strVal) >= 0
 			case colPredDictIn:
 				_, m = p.strSet[string(b)]
 				if p.negated {
@@ -600,6 +616,14 @@ func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred
 			m = s == strVal
 		case colPredDictNeq:
 			m = s != strVal
+		case colPredDictLt:
+			m = s < strVal
+		case colPredDictLte:
+			m = s <= strVal
+		case colPredDictGt:
+			m = s > strVal
+		case colPredDictGte:
+			m = s >= strVal
 		case colPredDictIn:
 			_, m = p.strSet[s]
 			if p.negated {
@@ -643,7 +667,11 @@ func countNonZeroBytes(b []byte) int {
 }
 
 func isDictPredKind(k columnarFastPredKind) bool {
-	return k == colPredDictLike || k == colPredDictMultiLike || k == colPredDictEq || k == colPredDictNeq || k == colPredDictIn
+	return k == colPredDictLike || k == colPredDictMultiLike ||
+		k == colPredDictEq || k == colPredDictNeq ||
+		k == colPredDictLt || k == colPredDictLte ||
+		k == colPredDictGt || k == colPredDictGte ||
+		k == colPredDictIn
 }
 
 func validateDictFilterBatch(batch *collections.ProjectedColumnBatch, preds []columnarFastPred, semantics NullSemantics) bool {
@@ -652,6 +680,9 @@ func validateDictFilterBatch(batch *collections.ProjectedColumnBatch, preds []co
 		p := &preds[i]
 		if p.slotIdx < 0 || p.slotIdx >= len(batch.Columns) {
 			return false
+		}
+		if fastPredAlwaysTrue(batch, p, semantics) {
+			continue
 		}
 		col := &batch.Columns[p.slotIdx]
 		if (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
@@ -668,6 +699,81 @@ func validateDictFilterBatch(batch *collections.ProjectedColumnBatch, preds []co
 		}
 	}
 	return true
+}
+
+// buildActiveDictPredLUTs builds dictionary LUTs only for predicates in preds
+// that are NOT already guaranteed always-true on batch. If all predicates are
+// always-true, returns (nil, nil, true, false).
+func buildActiveDictPredLUTs(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	lutScratch *[]uint8,
+	semantics NullSemantics,
+) (luts [][]uint8, order []int, allAlwaysTrue bool, impossible bool) {
+	if batch.AlwaysTrueZoneMask == 0 && len(batch.AlwaysTrueZonePreds) == 0 {
+		luts, order, impossible = buildAllDictPredLUTs(batch, preds, lutScratch)
+		return luts, order, false, impossible
+	}
+	var stackOrder [16]int
+	if len(preds) <= len(stackOrder) {
+		order = stackOrder[:0]
+	} else {
+		order = make([]int, 0, len(preds))
+	}
+	for i := range preds {
+		if !fastPredAlwaysTrue(batch, &preds[i], semantics) {
+			order = append(order, i)
+		}
+	}
+	if len(order) == 0 {
+		return nil, nil, true, false
+	}
+
+	luts = make([][]uint8, len(preds))
+	bestDictPos := -1
+	bestDictRatio := 2.0
+	usedScratch := false
+	for oi, i := range order {
+		p := &preds[i]
+		if !isDictPredKind(p.kind) {
+			continue
+		}
+		col := &batch.Columns[p.slotIdx]
+		dLen := dictColumnLen(col)
+		if dLen == 0 {
+			return nil, nil, false, true
+		}
+		var lut []uint8
+		if !usedScratch && lutScratch != nil {
+			if cap(*lutScratch) < dLen {
+				*lutScratch = make([]uint8, dLen)
+			} else {
+				*lutScratch = (*lutScratch)[:dLen]
+			}
+			lut = *lutScratch
+			usedScratch = true
+		} else {
+			lut = make([]uint8, dLen)
+		}
+		hits := buildDictPredLUT(col, p, lut)
+		if hits == 0 {
+			return nil, nil, false, true
+		}
+		luts[i] = lut
+		if len(order) > 1 {
+			ratio := float64(hits) / float64(dLen)
+			if ratio < bestDictRatio {
+				bestDictRatio = ratio
+				bestDictPos = oi
+			}
+		}
+	}
+	if len(order) > 1 && bestDictPos > 0 {
+		if isDictPredKind(preds[order[0]].kind) || bestDictRatio <= 0.25 {
+			order[0], order[bestDictPos] = order[bestDictPos], order[0]
+		}
+	}
+	return luts, order, false, false
 }
 
 // buildAllDictPredLUTs builds dictionary LUTs for all string predicates in preds.
@@ -758,7 +864,10 @@ func evalColumnarDictFilterMask(
 	if !validateDictFilterBatch(batch, preds, semantics) {
 		return nil, false
 	}
-	luts, order, impossible := buildAllDictPredLUTs(batch, preds, lutScratch)
+	luts, order, allAlwaysTrue, impossible := buildActiveDictPredLUTs(batch, preds, lutScratch, semantics)
+	if allAlwaysTrue {
+		return fillAllVisibleRowIndices(batch, dstRows), true
+	}
 	if impossible {
 		return dstRows[:0], true
 	}
@@ -777,7 +886,28 @@ func evalColumnarDictFilterMaskWithLUTs(
 	dstRows []int,
 ) []int {
 	n := batch.Rows
-	if n == 0 || len(order) == 0 {
+	if n == 0 {
+		return dstRows[:0]
+	}
+	var activeStack [16]int
+	if batch.AlwaysTrueZoneMask != 0 || len(batch.AlwaysTrueZonePreds) > 0 {
+		var active []int
+		if len(order) <= len(activeStack) {
+			active = activeStack[:0]
+		} else {
+			active = make([]int, 0, len(order))
+		}
+		for _, pi := range order {
+			if !fastPredAlwaysTrue(batch, &preds[pi], NullSemanticsSQL) {
+				active = append(active, pi)
+			}
+		}
+		if len(active) == 0 && (len(order) > 0 || allColumnarFastPredsAlwaysTrue(batch, preds, NullSemanticsSQL)) {
+			return fillAllVisibleRowIndices(batch, dstRows)
+		}
+		order = active
+	}
+	if len(order) == 0 {
 		return dstRows[:0]
 	}
 
@@ -890,7 +1020,7 @@ func evalColumnarDictFilterMaskWithLUTs(
 				out = append(out, r)
 			}
 		}
-	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		codes, lut := col0.DictCodes, luts[p0Idx]
 		uLutLen := uint64(len(lut))
 		if !nullable0 && vis == nil {
@@ -990,7 +1120,7 @@ func evalColumnarDictFilterMaskWithLUTs(
 					w++
 				}
 			}
-		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			codes, lut := col.DictCodes, luts[pi]
 			uLutLen := uint64(len(lut))
 			if !nullable {
@@ -1041,7 +1171,7 @@ func rowMatchesColumnarFastPred(batch *collections.ProjectedColumnBatch, p *colu
 	case colPredIntIn:
 		_, ok := p.intSet[col.Int64s[r]]
 		return ok != p.negated
-	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		c := col.DictCodes[r]
 		return uint64(c) < uint64(len(lut)) && lut[c] != 0
 	default:
@@ -1066,7 +1196,36 @@ func rangeHasColumnarDictFilterMatch(
 	if end > batch.Rows {
 		end = batch.Rows
 	}
-	if start >= end || len(order) == 0 {
+	if start >= end {
+		return false
+	}
+	var activeStack [16]int
+	if batch.AlwaysTrueZoneMask != 0 || len(batch.AlwaysTrueZonePreds) > 0 {
+		var active []int
+		if len(order) <= len(activeStack) {
+			active = activeStack[:0]
+		} else {
+			active = make([]int, 0, len(order))
+		}
+		for _, pi := range order {
+			if !fastPredAlwaysTrue(batch, &preds[pi], NullSemanticsSQL) {
+				active = append(active, pi)
+			}
+		}
+		if len(active) == 0 && (len(order) > 0 || allColumnarFastPredsAlwaysTrue(batch, preds, NullSemanticsSQL)) {
+			if batch.Visible == nil {
+				return true
+			}
+			for r := start; r < end; r++ {
+				if batch.Visible[r] {
+					return true
+				}
+			}
+			return false
+		}
+		order = active
+	}
+	if len(order) == 0 {
 		return false
 	}
 	vis := batch.Visible
@@ -1192,7 +1351,7 @@ func rangeHasColumnarDictFilterMatch(
 				}
 			}
 			return false
-		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 			codes, lut := col0.DictCodes, luts[p0Idx]
 			uLutLen := uint64(len(lut))
 			if !nullable0 && vis == nil {
@@ -1281,7 +1440,7 @@ func rangeHasColumnarDictFilterMatch(
 				return true
 			}
 		}
-	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
 		codes, lut := col0.DictCodes, luts[p0Idx]
 		uLutLen := uint64(len(lut))
 		for r := start; r < end; r++ {
@@ -1309,11 +1468,29 @@ func countColumnarDictFilterMatches(
 	if n == 0 {
 		return 0, true
 	}
-	if len(preds) == 1 {
-		if !validateDictFilterBatch(batch, preds, semantics) {
-			return 0, false
+	if !validateDictFilterBatch(batch, preds, semantics) {
+		return 0, false
+	}
+	singleIdx := -1
+	activeCount := 0
+	if batch.AlwaysTrueZoneMask != 0 || len(batch.AlwaysTrueZonePreds) > 0 {
+		for i := range preds {
+			if !fastPredAlwaysTrue(batch, &preds[i], semantics) {
+				singleIdx = i
+				activeCount++
+			}
 		}
-		p0 := &preds[0]
+		if activeCount == 0 {
+			return columnarBatchVisibleRows(batch), true
+		}
+	} else {
+		activeCount = len(preds)
+		if activeCount == 1 {
+			singleIdx = 0
+		}
+	}
+	if activeCount == 1 {
+		p0 := &preds[singleIdx]
 		col0 := &batch.Columns[p0.slotIdx]
 		vis := batch.Visible
 		nullable0 := col0.Valid != nil || col0.Missing != nil
@@ -4175,6 +4352,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			return nil, false, nil
 		}
 		zonePreds = cp.extractColumnarZonePredicates()
+		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
 
 	if workers < 1 {
@@ -4364,6 +4542,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	}
 
 	// Phase 1: lock-free parallel columnar scan & 256-way hash partitioning.
+	var filterOnlyCols []bool
+	if hasFastFilter && len(zonePreds) > 0 {
+		nonFilterSlots := map[int]bool{colSlot: true}
+		filterOnlyCols = computeColumnarFilterOnlyColumns(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, fastFilter, zonePreds, cp.opts.NullSemantics, nonFilterSlots)
+	}
 	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
 		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
@@ -4371,6 +4554,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
+		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		PreFilterColumns:              preFilter.preFilterColumns(),
@@ -4400,9 +4584,10 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 
 		var matched []int
-		if hasFastFilter {
+		filtered := false
+		if hasFastFilter && !allColumnarFastPredsAlwaysTrue(batch, fastFilter, cp.opts.NullSemantics) {
 			selIn := workerSelRows[workerID][:0]
-			if luts, order, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+			if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
 			} else {
 				lutPtr := &workerLutScratch[workerID]
@@ -4417,6 +4602,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			if len(matched) == 0 {
 				return nil
 			}
+			filtered = true
 		}
 
 		nullable := col.Valid != nil || col.Missing != nil
@@ -4442,7 +4628,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 
 			codes := col.DictCodes
 			uDict := uint64(dictLen)
-			if hasFastFilter {
+			if filtered {
 				if !nullable {
 					for _, r := range matched {
 						if uc := uint64(codes[r]); uc < uDict {
@@ -4551,7 +4737,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			hasLast = true
 			return appendPartitioned(workerID, wb, stringAsReadOnlyBytes(v))
 		}
-		if hasFastFilter {
+		if filtered {
 			for i, r := range matched {
 				if i&4095 == 0 {
 					if err := ctx.Err(); err != nil {

@@ -509,11 +509,28 @@ func (a *cachingValueLogAppender) FlushValueLogExternalRefs(fileIDs []uint32, sy
 	}
 	seenLanes := make(map[*lane]struct{}, len(fileIDs))
 	activeFileIDs := make(map[uint32]struct{}, len(fileIDs))
+	sharedHotLanes := a.db.nativeRootValueLogAppendLanesSnapshot()
+	sharedHotLaneID := uint32(0)
+	hasSharedHotLane := a.db.nativeRootValueLogAppendShared && len(sharedHotLanes) > 0
+	if hasSharedHotLane {
+		sharedHotLaneID = uint32(sharedHotLanes[0].id)
+	}
+	sawUnmatchedSharedHotFile := false
 	for _, fileID := range fileIDs {
 		if fileID == 0 || !page.IsValueLogFileID(fileID) {
 			continue
 		}
-		l := a.db.valueLogLaneForFileID(fileID)
+		laneID, seq := valuelog.DecodeFileID(fileID)
+		var l *lane
+		if hasSharedHotLane && laneID == sharedHotLaneID {
+			l = a.db.nativeRootValueLogAppendLaneForFileID(laneID, seq)
+			if l == nil {
+				sawUnmatchedSharedHotFile = true
+				l = a.db.valueLogLaneByID(int(laneID))
+			}
+		} else {
+			l = a.db.valueLogLaneForFileID(fileID)
+		}
 		if l == nil {
 			continue
 		}
@@ -531,6 +548,30 @@ func (a *cachingValueLogAppender) FlushValueLogExternalRefs(fileIDs []uint32, sy
 	if !sync {
 		return nil
 	}
+	if sawUnmatchedSharedHotFile && !a.db.relaxedSync {
+		// A rotated auxiliary shared hot lane may still hold a deferred
+		// parent-dir sync even after advancing past the referenced fileID.
+		for _, aux := range sharedHotLanes {
+			if aux == nil {
+				continue
+			}
+			if _, ok := seenLanes[aux]; ok {
+				continue
+			}
+			if !aux.vlogDeferredRotationSyncPending.Load() {
+				continue
+			}
+			aux.vlogMu.Lock()
+			var err error
+			if aux.vlogDirSyncPending {
+				err = a.db.syncLaneDirPendingMuHeld(aux)
+			}
+			aux.vlogMu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+	}
 	seenFiles := make(map[uint32]struct{}, len(fileIDs))
 	for _, fileID := range fileIDs {
 		if fileID == 0 || !page.IsValueLogFileID(fileID) {
@@ -546,6 +587,31 @@ func (a *cachingValueLogAppender) FlushValueLogExternalRefs(fileIDs []uint32, sy
 		if err := a.syncValueLogExternalRefSegment(fileID); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (db *DB) syncLaneDirPendingMuHeld(l *lane) error {
+	if db == nil || l == nil || !l.vlogDirSyncPending || db.relaxedSync {
+		return nil
+	}
+	dir := db.valueLogDirForLane(l)
+	if !durabilitycut.Enabled() {
+		if err := db.syncValueLogDirCoalesced(dir); err != nil {
+			return err
+		}
+	} else {
+		resource := durabilitycut.ResourceValueLog
+		if db.isLeafLogAppendLane(l) {
+			resource = durabilitycut.ResourceOuterLeaf
+		}
+		if err := db.syncValueLogDirStrict(dir, resource); err != nil {
+			return err
+		}
+	}
+	l.vlogDirSyncPending = false
+	if len(l.vlogUnsyncedRotatedPaths) == 0 {
+		l.vlogDeferredRotationSyncPending.Store(false)
 	}
 	return nil
 }
@@ -567,6 +633,14 @@ func (db *DB) flushValueLogLaneForExternalRefFileIDs(l *lane, fileIDs []uint32, 
 	}
 	w := l.vlog
 	if w == nil {
+		// Even without an active writer, sync any pending deferred parent-dir
+		// creation before returning so external references never point to a
+		// segment whose directory entry was not yet synced.
+		if sync && !db.relaxedSync && l.vlogDirSyncPending {
+			if err := db.syncLaneDirPendingMuHeld(l); err != nil {
+				return 0, err
+			}
+		}
 		// A path/sequence without an active writer is not an active durability
 		// owner. Return no active ID so the caller directly syncs the segment.
 		return 0, nil
@@ -591,23 +665,8 @@ func (db *DB) flushValueLogLaneForExternalRefFileIDs(l *lane, fileIDs []uint32, 
 		return activeFileID, nil
 	}
 	if l.vlogDirSyncPending {
-		dir := db.valueLogDirForLane(l)
-		if !durabilitycut.Enabled() {
-			if err := db.syncValueLogDirCoalesced(dir); err != nil {
-				return activeFileID, err
-			}
-		} else {
-			resource := durabilitycut.ResourceValueLog
-			if db.isLeafLogAppendLane(l) {
-				resource = durabilitycut.ResourceOuterLeaf
-			}
-			if err := db.syncValueLogDirStrict(dir, resource); err != nil {
-				return activeFileID, err
-			}
-		}
-		l.vlogDirSyncPending = false
-		if len(l.vlogUnsyncedRotatedPaths) == 0 {
-			l.vlogDeferredRotationSyncPending.Store(false)
+		if err := db.syncLaneDirPendingMuHeld(l); err != nil {
+			return activeFileID, err
 		}
 	}
 	if db.valueLogMaterializationSyncCoversFileIDMuHeld(l, w, activeFileID, fileIDs) {
@@ -681,11 +740,20 @@ func (a *cachingValueLogAppender) syncValueLogExternalRefSegment(fileID uint32) 
 	}
 	if l := a.db.valueLogLaneForFileID(fileID); l != nil {
 		l.vlogMu.Lock()
-		delete(l.vlogUnsyncedRotatedPaths, fileID)
-		if len(l.vlogUnsyncedRotatedPaths) == 0 && !l.vlogDirSyncPending {
-			l.vlogDeferredRotationSyncPending.Store(false)
+		var dirErr error
+		if !a.db.relaxedSync && l.vlogDirSyncPending {
+			dirErr = a.db.syncLaneDirPendingMuHeld(l)
+		}
+		if dirErr == nil {
+			delete(l.vlogUnsyncedRotatedPaths, fileID)
+			if len(l.vlogUnsyncedRotatedPaths) == 0 && !l.vlogDirSyncPending {
+				l.vlogDeferredRotationSyncPending.Store(false)
+			}
 		}
 		l.vlogMu.Unlock()
+		if dirErr != nil {
+			return dirErr
+		}
 	}
 	return nil
 }

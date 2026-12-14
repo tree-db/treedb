@@ -21655,6 +21655,7 @@ type cowGenerationPressureLoopState struct {
 	timer                   *time.Timer
 	retryCh                 <-chan time.Time
 	burstDeferred           bool
+	checkpointDeferred      bool
 	blockedAllocation       bool
 	blockedBasisRefresh     bool
 	blockedThrough          rootpublication.SealedPrefix
@@ -21675,6 +21676,7 @@ func (s *cowGenerationPressureLoopState) stopTimer() {
 	}
 	s.retryCh = nil
 	s.burstDeferred = false
+	s.checkpointDeferred = false
 }
 
 func (s *cowGenerationPressureLoopState) stop() {
@@ -21695,10 +21697,16 @@ func (s *cowGenerationPressureLoopState) armTimer(delay time.Duration, burstDefe
 	}
 	s.retryCh = s.timer.C
 	s.burstDeferred = burstDeferred
+	s.checkpointDeferred = false
 }
 
 func (s *cowGenerationPressureLoopState) armRetry() {
 	s.armTimer(cowGenerationPressureRetryDelay, false)
+}
+
+func (s *cowGenerationPressureLoopState) armCheckpointRetry() {
+	s.armTimer(cowGenerationPressureRetryDelay, false)
+	s.checkpointDeferred = true
 }
 
 // maintain drives one generation-pressure drain attempt, tracking temporary
@@ -21751,7 +21759,7 @@ func (s *cowGenerationPressureLoopState) maintain(db *DB) {
 		// An explicit or automatic checkpoint already owns flushMu and is
 		// materializing the frontier; avoid blocking on flushMu and racing
 		// post-checkpoint fallback refresh with a redundant empty pressure pass.
-		s.armRetry()
+		s.armCheckpointRetry()
 		return
 	}
 	retry, allocation := db.maintainCOWGenerationPressure()
@@ -21777,10 +21785,16 @@ func (s *cowGenerationPressureLoopState) maintain(db *DB) {
 
 func (s *cowGenerationPressureLoopState) onFlushSignal(db *DB) {
 	if s.retryCh != nil {
-		if !s.burstDeferred {
+		if s.checkpointDeferred {
+			if db.checkpointing.Load() {
+				return
+			}
+			s.stopTimer()
+		} else if s.burstDeferred {
+			s.stopTimer()
+		} else {
 			return
 		}
-		s.stopTimer()
 	}
 	s.maintain(db)
 }
@@ -21788,6 +21802,7 @@ func (s *cowGenerationPressureLoopState) onFlushSignal(db *DB) {
 func (s *cowGenerationPressureLoopState) onRetryTimer(db *DB) {
 	s.retryCh = nil
 	s.burstDeferred = false
+	s.checkpointDeferred = false
 	s.maintain(db)
 }
 
@@ -32556,7 +32571,7 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 			if db.valueLogDirSyncFn == nil {
 				if db.relaxedSync {
 					dirSyncFn = noopValueLogDirSync
-				} else if db.externalCommandWAL {
+				} else if db.disableJournal && !db.externalCommandWAL {
 					dirSyncFn = noopValueLogDirSync
 					deferredRotationSync = true
 					deferredRotationDirSync = true

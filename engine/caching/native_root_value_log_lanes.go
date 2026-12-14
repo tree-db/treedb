@@ -107,12 +107,14 @@ func (db *DB) nativeRootValueLogAppendLaneForFileID(laneID, seq uint32) *lane {
 	if db == nil || !db.nativeRootValueLogAppendShared || len(db.nativeRootValueLogAppendLanes) == 0 || uint32(db.nativeRootValueLogAppendLanes[0].id) != laneID {
 		return nil
 	}
+	fileID, encodeErr := valuelog.EncodeFileID(laneID, seq)
 	for _, l := range db.nativeRootValueLogAppendLanes {
 		if l == nil {
 			continue
 		}
 		l.vlogMu.Lock()
-		matches := l.vlogSeq == int(seq) && (l.vlogPath != "" || l.vlog != nil)
+		matches := (l.vlogSeq == int(seq) && (l.vlogPath != "" || l.vlog != nil)) ||
+			(encodeErr == nil && l.vlogUnsyncedRotatedPaths[fileID] != "")
 		l.vlogMu.Unlock()
 		if matches {
 			return l

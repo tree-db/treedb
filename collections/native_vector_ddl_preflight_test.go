@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Keep real pending typed construction above its original pressure watermark.

@@ -15,7 +15,7 @@ import (
 	"syscall"
 
 	"treedb.dev"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 	"treedb.dev/internal/documentserviceowner"
 	"treedb.dev/internal/ycsbevidence"
 )

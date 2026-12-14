@@ -15,9 +15,9 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestColumnPhysicalQuerySumSecondOfDaySquareOverflowCheckedM3116(t *testing.T) {

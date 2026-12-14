@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/freelist"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/valuelog"
 )
 

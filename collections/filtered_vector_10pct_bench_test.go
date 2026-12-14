@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func makeClusteredUnitVectorsFlat(n, dims, numClusters int, seed int64) ([][]byte, []float32) {

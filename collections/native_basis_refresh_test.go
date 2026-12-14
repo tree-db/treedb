@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openStandaloneCommandWALDurableForBasisRefreshTest(t *testing.T) (*treedb.DB, *CollectionManager) {

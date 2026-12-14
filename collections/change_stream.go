@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/tree"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/tree"
 )
 
 // ChangeOperationType identifies the mutation represented by a ChangeEvent.

@@ -13,10 +13,10 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/txnhistory"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func nativeInsertEffectsTestBuildPlan(collectionName string, numDocs, numSecondary int, includeTemplate, includeIndexState bool) (*directBufferedInsertPlan, CollectionMeta) {

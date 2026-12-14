@@ -7,7 +7,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 // A real mutation microblock abandons blockmax and recursively scans exactly.

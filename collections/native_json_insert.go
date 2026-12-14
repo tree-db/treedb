@@ -11,14 +11,14 @@ import (
 	"unsafe"
 	"weak"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/node"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 )
 
 // One reconstruction bounds work under sustained history pressure. Explicit

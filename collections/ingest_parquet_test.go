@@ -22,7 +22,7 @@ import (
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/format"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 type parquetTestNestedMeta struct {

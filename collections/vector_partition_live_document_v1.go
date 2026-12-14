@@ -6,7 +6,7 @@ import (
 	"math/big"
 	"strings"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // ProveVectorPartitionLiveDocumentV1 proves current content, not document

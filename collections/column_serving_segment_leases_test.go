@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/mappedresource"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 var errColumnServingLeaseInjected = errors.New("collections: injected serving lease failure")

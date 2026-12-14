@@ -7,9 +7,9 @@ import (
 	"testing"
 
 	"treedb.dev/internal/iterator"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/pager"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 )
 
 func TestPrimaryCapsuleReadRootOwnsCopyAndComponentCustody(t *testing.T) {

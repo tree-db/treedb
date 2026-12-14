@@ -23,7 +23,7 @@ import (
 	"strings"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/rootpublication"

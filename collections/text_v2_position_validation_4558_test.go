@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestTextV2StorageStatsPositionValidationUsesPostingTableAndDocMapBlockCache4558(t *testing.T) {

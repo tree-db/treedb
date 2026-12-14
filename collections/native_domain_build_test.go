@@ -8,11 +8,11 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

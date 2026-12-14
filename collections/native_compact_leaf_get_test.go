@@ -8,10 +8,10 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 // Reopen an ordinary native collection so Get cannot answer from a pending

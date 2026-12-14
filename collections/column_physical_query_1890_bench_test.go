@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"go.uber.org/goleak"
 )
 

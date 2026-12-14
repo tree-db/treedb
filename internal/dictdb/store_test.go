@@ -7,7 +7,7 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"treedb.dev/db"
+	"treedb.dev/engine/db"
 	"treedb.dev/internal/valuelog"
 )
 

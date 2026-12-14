@@ -19,13 +19,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/tree"
 	"github.com/tidwall/gjson"
 )
 

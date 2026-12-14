@@ -7,7 +7,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 // A native Synced boundary must persist the original owner's accepted prefix,

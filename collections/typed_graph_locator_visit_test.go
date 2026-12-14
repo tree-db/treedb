@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 func TestTypedGraphLocatorVisitorOwnership(t *testing.T) {

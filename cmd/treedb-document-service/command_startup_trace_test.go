@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 const commandPerfStartupRecordLimit = 4096

@@ -10,16 +10,16 @@ import (
 	"runtime"
 	"unsafe"
 
-	"treedb.dev/batch"
-	backenddb "treedb.dev/db"
+	"treedb.dev/engine/batch"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commandwalapply"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/node"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 )
 
 // The recipe owns an original immutable catalog reference, not rows or an

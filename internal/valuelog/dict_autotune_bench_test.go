@@ -9,7 +9,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/compression"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func buildBenchDictWithHistory(dictID uint32, samples [][]byte, historyBytes int) ([]byte, error) {

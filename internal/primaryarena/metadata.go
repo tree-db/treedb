@@ -6,7 +6,7 @@ import (
 
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // MetadataDecoder validates the canonical native format and returns only its

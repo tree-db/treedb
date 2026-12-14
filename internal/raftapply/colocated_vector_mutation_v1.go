@@ -5,7 +5,7 @@ import (
 	"errors"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/nativewire"
 	"treedb.dev/internal/raftentry"

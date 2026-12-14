@@ -19,8 +19,8 @@ import (
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/limits"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 const (

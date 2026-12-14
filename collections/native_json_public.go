@@ -7,13 +7,13 @@ import (
 	"sync"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/txnhistory"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // NativeJSONManager exposes the native scalar-indexed document capability. It owns

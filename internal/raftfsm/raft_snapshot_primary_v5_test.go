@@ -3,10 +3,10 @@ package raftfsm
 import (
 	"archive/tar"
 	"bytes"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/nativewire"
 	"treedb.dev/internal/raftentry"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 	"io"
 	"os"
 	"path/filepath"

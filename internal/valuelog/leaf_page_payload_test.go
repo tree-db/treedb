@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func buildSparseLeafPageForPayloadTest(t *testing.T) []byte {

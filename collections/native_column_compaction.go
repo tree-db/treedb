@@ -7,9 +7,9 @@ import (
 	"slices"
 	"strings"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 // A request carries only the public operation and its caller-owned result. The

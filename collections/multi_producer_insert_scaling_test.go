@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestMultiProducerInsertBatchContendedScalingAndUniqueConflicts(t *testing.T) {

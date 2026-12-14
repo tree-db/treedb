@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func BenchmarkScanDocumentsFuncMonotonicReconstructionP3887(b *testing.B) {

@@ -13,7 +13,7 @@ import (
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/zstd"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestAuditColumnRetainedPayloadPathsAbsentJSONBenchPaths2354(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func TestReadUnsafe_CompressedGrouped_DoesNotRetainFullFrame(t *testing.T) {

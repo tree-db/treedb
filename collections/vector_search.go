@@ -14,7 +14,7 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/vectorops"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )

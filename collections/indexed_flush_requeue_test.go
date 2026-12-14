@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionIndexedAsyncPublishFailureRequeuesUnitsAndPreservesUniqueReservations(t *testing.T) {

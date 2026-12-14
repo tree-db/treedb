@@ -7,10 +7,10 @@ import (
 	"sync"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func nativeScanNeedsReconstruct(meta CollectionMeta, typed bool) bool {

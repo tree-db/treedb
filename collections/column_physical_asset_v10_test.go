@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	"github.com/tree-db/compress/zstd"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/remotecolumn"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func makeSequentialHex40RowsV10(count int, deleted bool) []columnDeclaredRow {

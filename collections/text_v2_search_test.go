@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestTextV2SearchScoreParity2627(t *testing.T) {

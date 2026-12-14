@@ -12,12 +12,12 @@ import (
 	"math"
 	"sort"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/tree"
 )
 
 var (

@@ -17,13 +17,13 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/txnhistory"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/tree"
 )
 
 // A row owns its first captured document, latest staged document and optional

@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestTypedColumnAdjacencyOffsetsListReopen1915(t *testing.T) {

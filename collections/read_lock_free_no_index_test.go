@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestFlushBufferedNoIndexLockFreeFastPath(t *testing.T) {

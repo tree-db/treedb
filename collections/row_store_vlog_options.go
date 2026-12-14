@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // RowStoreCompressionMode selects a curated row-store value-log / outer-leaf

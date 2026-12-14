@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 var compactLeafPagePayloadMagic = [8]byte{0x8a, 'L', 'F', 'P', 'G', 0x01, 0x91, 0x3c}

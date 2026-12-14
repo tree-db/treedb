@@ -13,9 +13,9 @@ import (
 	"sync"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/mappedresource"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 type columnServingMaterializerCacheFixture struct {

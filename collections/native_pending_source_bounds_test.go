@@ -6,7 +6,7 @@ import (
 
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 type pendingBoundsNoopLease struct{}

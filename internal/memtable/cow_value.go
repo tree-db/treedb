@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"strings"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 // cowValue stores metadata and payload in one owned immutable string. Tree

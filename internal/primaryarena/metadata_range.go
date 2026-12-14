@@ -1,7 +1,7 @@
 package primaryarena
 
 import (
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 	"unsafe"
 )
 

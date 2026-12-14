@@ -7,8 +7,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
-	"treedb.dev/documentservice"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/protocol/documentservice"
 )
 
 // Owner must outlive its listeners, requests and diagnostics callbacks. Backend

@@ -11,8 +11,8 @@ import (
 	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func assertTypePointerFree(t *testing.T, path string, typ reflect.Type) {

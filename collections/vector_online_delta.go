@@ -10,7 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/vectorops"
 )
 

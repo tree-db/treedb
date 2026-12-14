@@ -2,7 +2,7 @@ package rootpublication
 
 import (
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/pager"
+	"treedb.dev/internal/pager"
 )
 
 // Completion carries only the exact original admission after the producer

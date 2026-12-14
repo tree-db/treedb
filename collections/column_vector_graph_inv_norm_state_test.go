@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestColumnGraphRebuildPublishesInvNormState1992(t *testing.T) {

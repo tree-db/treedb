@@ -17,7 +17,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func listColumnAssetSegmentFiles(t *testing.T, rootDir string) map[string]int64 {

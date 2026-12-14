@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCoveringIndexParallelInt64GroupByBoundaries(t *testing.T) {

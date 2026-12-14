@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func nativeHybridRequest() HybridSearchOptions {

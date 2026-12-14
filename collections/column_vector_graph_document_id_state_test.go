@@ -10,7 +10,7 @@ import (
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestColumnVectorGraphDocumentIDStatePublishesSearchAndReopen2013(t *testing.T) {

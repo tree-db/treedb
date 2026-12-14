@@ -3,7 +3,7 @@ package collections
 import (
 	"fmt"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
 )
 

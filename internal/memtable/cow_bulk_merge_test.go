@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCowBulkMergePrebuiltDisjointOverlappingParity(t *testing.T) {

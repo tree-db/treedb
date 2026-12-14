@@ -7,7 +7,7 @@ import (
 	"hash/fnv"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestPredicateQualifiedAggregateMetadataBuildsPerTypedGranule1951(t *testing.T) {

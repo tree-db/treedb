@@ -8,7 +8,7 @@ import (
 	"slices"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Folding cannot release caller-held owners. Keep this distinct from suffix

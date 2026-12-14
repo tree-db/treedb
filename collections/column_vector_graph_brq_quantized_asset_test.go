@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/brq"
 	"treedb.dev/internal/quantizedasset"
 	"treedb.dev/internal/typedcolumn"

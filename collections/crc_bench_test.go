@@ -3,7 +3,7 @@ package collections
 import (
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 var benchmarkColumnAssetCRCSink uint32

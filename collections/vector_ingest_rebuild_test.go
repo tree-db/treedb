@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/buger/jsonparser"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestParseJSONFloat32VectorFastBitExact(t *testing.T) {

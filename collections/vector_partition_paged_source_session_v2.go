@@ -10,7 +10,7 @@ import (
 	"slices"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/sourcepartition"
 	source "treedb.dev/internal/vectorpartition"
 )

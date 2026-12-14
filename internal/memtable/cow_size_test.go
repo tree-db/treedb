@@ -7,8 +7,8 @@ import (
 	"math/rand"
 	"testing"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func TestCOWLogicalDeltaPhysicalCensusAndCancellation(t *testing.T) {

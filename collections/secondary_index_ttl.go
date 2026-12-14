@@ -9,10 +9,10 @@ import (
 	"sort"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

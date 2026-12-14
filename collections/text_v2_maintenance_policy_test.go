@@ -12,7 +12,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestTextV2MaintenancePolicyTriggerSkipAndStats2732(t *testing.T) {

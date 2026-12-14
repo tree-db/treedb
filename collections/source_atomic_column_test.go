@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections/chunking"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestSourceReplacementPreparesDeleteAndTypedInsertAssetsInOneGeneration(t *testing.T) {

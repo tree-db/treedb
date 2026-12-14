@@ -7,7 +7,7 @@ import (
 
 	"treedb.dev/collections"
 	"treedb.dev/collections/embedding"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestEmbedForIngestUnknownVectorIndexPublicError(t *testing.T) {

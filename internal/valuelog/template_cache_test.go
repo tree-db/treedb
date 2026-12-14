@@ -3,7 +3,7 @@ package valuelog
 import (
 	"testing"
 
-	templ "treedb.dev/template"
+	templ "treedb.dev/internal/template"
 )
 
 func TestTemplateDefCacheLRU(t *testing.T) {

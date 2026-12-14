@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"math"
 
 	"treedb.dev/internal/rootpublication"

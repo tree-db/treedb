@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	batchpkg "treedb.dev/batch"
+	batchpkg "treedb.dev/engine/batch"
 )
 
 func TestHashSortedApplyStealSortedBatch_AppendAndFallback(t *testing.T) {

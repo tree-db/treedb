@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func groupedCacheOffsets(lengths ...int) [MaxFrameK + 1]uint32 {

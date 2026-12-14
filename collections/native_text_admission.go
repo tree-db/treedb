@@ -5,7 +5,7 @@ import (
 	"unsafe"
 
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // The specialized envelope belongs only to the maintained, already-analyzed

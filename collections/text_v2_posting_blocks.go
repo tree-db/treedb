@@ -8,7 +8,7 @@ import (
 	"slices"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/memtable"
 )

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestNewWriter_LazyScratchBuffers(t *testing.T) {

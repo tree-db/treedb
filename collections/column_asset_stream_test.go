@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestWriteColumnAssetStreamToManagerChecksumParityAndRollback(t *testing.T) {

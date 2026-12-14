@@ -5,7 +5,7 @@ import (
 	"sort"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionUpdateBatchTemplateV1DoubleSameEffectiveAndChangedRootBehavior(t *testing.T) {

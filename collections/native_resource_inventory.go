@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"

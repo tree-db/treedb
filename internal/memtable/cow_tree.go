@@ -9,8 +9,8 @@ import (
 	"weak"
 
 	btree "treedb.dev/internal/cowbtree"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 const (

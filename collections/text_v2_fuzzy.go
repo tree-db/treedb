@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"sort"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // TextSearchFuzzyMode controls bounded lexicon-B-tree fuzzy query expansion on

@@ -14,9 +14,9 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 // Ordinary ColumnGraph publishes retained JSON and authoritative vector columns

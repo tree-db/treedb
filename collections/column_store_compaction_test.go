@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/node"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/node"
 )
 
 func testColumnStoreCompactStableAbandonPreservesSameSizeReboundSegment(t *testing.T) {

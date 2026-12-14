@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // The maintained record inspector is the characterization oracle for every

@@ -10,8 +10,8 @@ import (
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/limits"
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func appendDecodedTemplatePayload(dst, payload []byte, lookup TemplateLookup, cache *templateDefCache, opts templ.DecodeOptions) ([]byte, error) {

@@ -8,10 +8,10 @@ import (
 	"unsafe"
 	"weak"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 type nativeOpenCacheEntry struct {

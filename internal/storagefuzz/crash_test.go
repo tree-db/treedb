@@ -21,7 +21,7 @@ import (
 	"treedb.dev/internal/powerlossreopen"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagefuzz"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 type crashProfileConfig struct {

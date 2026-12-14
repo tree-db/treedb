@@ -72,7 +72,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/pgwire"
+	"treedb.dev/protocol/pgwire"
 )
 
 func main() {

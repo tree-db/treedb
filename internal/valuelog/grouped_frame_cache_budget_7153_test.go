@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func heapCache7153WriteGroupedSegment(tb testing.TB, dir string, lane, seq uint32, frames int) (uint32, string, []page.ValuePtr) {

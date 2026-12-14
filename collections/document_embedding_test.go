@@ -10,7 +10,7 @@ import (
 
 	"treedb.dev/collections/embedding"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openEmbeddingTestCollection(t *testing.T, dims int) (*Collection, *backenddb.DB) {

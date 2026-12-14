@@ -3,7 +3,7 @@ package collections
 import (
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionTemplateV1PrimaryOnlyDeltasExcludeTemplateRootWork(t *testing.T) {

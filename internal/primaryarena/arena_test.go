@@ -4,9 +4,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/pager"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 	"path/filepath"
 	"testing"
 )

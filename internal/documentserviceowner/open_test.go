@@ -13,8 +13,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
-	"treedb.dev/documentservice"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/protocol/documentservice"
 )
 
 func TestOwnerModesAndLifetime(t *testing.T) {

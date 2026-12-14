@@ -10,7 +10,7 @@ import (
 
 	"treedb.dev/internal/memtable"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestSearchHybridIndexStatePostfilterBroadOver4096AndReopen(t *testing.T) {

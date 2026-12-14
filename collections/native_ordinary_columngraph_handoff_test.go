@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/typedcolumn"

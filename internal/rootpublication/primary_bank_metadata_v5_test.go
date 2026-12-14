@@ -9,11 +9,11 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/freelist"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/primaryarena"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func metadataClaim(t *testing.T, a *primaryarena.Arena, class primaryarena.Class) primaryarena.Ref {

@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWAcquireExternalValueEmbeddedGuardsAndZeroAlloc(t *testing.T) {

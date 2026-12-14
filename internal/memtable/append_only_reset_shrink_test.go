@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func TestAppendOnlyResetWithCapacity_ShrinksEntriesAfterSpike(t *testing.T) {

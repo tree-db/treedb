@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/freelist"
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/pager"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 )
 
 func TestDependencyDirectoryV2ExactIdentityAndCanonicalRecords(t *testing.T) {

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionTemplateV1UpdateBatchSeparatesTemplateAndSecondaryRootWork(t *testing.T) {

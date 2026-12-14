@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func cowRootBoundsNewBudget(t testing.TB) *COWBudget {

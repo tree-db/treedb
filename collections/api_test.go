@@ -23,14 +23,14 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	treedb "treedb.dev"
-	"treedb.dev/batch"
-	backenddb "treedb.dev/db"
+	"treedb.dev/engine/batch"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

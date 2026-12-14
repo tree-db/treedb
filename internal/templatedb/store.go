@@ -11,8 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"treedb.dev/db"
-	"treedb.dev/template"
+	"treedb.dev/engine/db"
+	"treedb.dev/internal/template"
 )
 
 var errStoreUnavailable = errors.New("templatedb: store unavailable")

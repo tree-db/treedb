@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	btree "treedb.dev/internal/cowbtree"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func cowOrderedMergedRequest(t *testing.T, c *COWTraversal, op COWTraversalOperation, key string) (COWRecord, bool) {

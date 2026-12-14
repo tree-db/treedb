@@ -21,7 +21,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	treedb "treedb.dev"
-	"treedb.dev/db"
+	"treedb.dev/engine/db"
 )
 
 const (

@@ -6,7 +6,7 @@ import (
 	"sort"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // A coordinator normally owns the physical ledger only while its DB is open.

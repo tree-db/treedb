@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func BenchmarkFramePreparerDictIronbirdLikeHistoryReuse(b *testing.B) {

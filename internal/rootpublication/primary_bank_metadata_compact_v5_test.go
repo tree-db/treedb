@@ -7,8 +7,8 @@ import (
 
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 // A record's two owning edges remain borrowed across recursive child decoding.

@@ -7,7 +7,7 @@ import (
 	"math"
 
 	"github.com/tree-db/compress/s2"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 const (

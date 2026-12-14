@@ -13,7 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"

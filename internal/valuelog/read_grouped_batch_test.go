@@ -9,7 +9,7 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func writeGroupedBatchTestFrame(t *testing.T, dir string, records int) (uint32, string, []page.ValuePtr, [][]byte) {

@@ -3,7 +3,7 @@ package rootpublication
 import (
 	"fmt"
 
-	"treedb.dev/freelist"
+	"treedb.dev/internal/freelist"
 )
 
 // cowFreelistExtension retains the ordered ownership chain. #3679 validates

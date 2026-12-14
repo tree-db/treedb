@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/page"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 )
 
 func TestColumnManifestAssetRefsFromRecordsRejectsFutureGenerationM13C(t *testing.T) {

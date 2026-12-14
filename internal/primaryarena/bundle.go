@@ -3,12 +3,12 @@ package primaryarena
 import (
 	"crypto/sha256"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 	"unsafe"
 
 	"treedb.dev/internal/iterator"
-	"treedb.dev/pager"
+	"treedb.dev/internal/pager"
 )
 
 // PublicationBundle has distinct adjacent physical pages. The record owns the

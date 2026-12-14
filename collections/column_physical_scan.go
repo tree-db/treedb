@@ -9,10 +9,10 @@ import (
 	"math"
 
 	"github.com/cespare/xxhash/v2"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/node"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 )
 
 // Corrupt manifests can declare arbitrarily large expected_parts values. Cap

@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/nativewire"
-	public "treedb.dev/vectorpartition"
+	"treedb.dev/protocol/nativewire"
+	public "treedb.dev/collections/vectorpartition"
 )
 
 type mixedFakeV1 struct {

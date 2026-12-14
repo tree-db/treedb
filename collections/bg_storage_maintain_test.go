@@ -7,7 +7,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionManagerAutoRegistersStorageMaintenanceHook(t *testing.T) {

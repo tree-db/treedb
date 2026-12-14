@@ -7,7 +7,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/batch"
+	"treedb.dev/engine/batch"
 )
 
 func TestBatchEvictLatestCompactLayout(t *testing.T) {

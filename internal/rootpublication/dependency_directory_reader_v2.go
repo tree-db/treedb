@@ -10,10 +10,10 @@ import (
 
 	"treedb.dev/internal/retainedalloc"
 
-	"treedb.dev/node"
-	"treedb.dev/page"
-	"treedb.dev/pager"
-	"treedb.dev/tree"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
+	"treedb.dev/internal/tree"
 )
 
 // DependencyDirectoryV2 owns one admitted index-generation/root lease. The DB

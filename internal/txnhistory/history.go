@@ -5,7 +5,7 @@ package txnhistory
 import (
 	"encoding/binary"
 	"errors"
-	"treedb.dev/batch"
+	"treedb.dev/engine/batch"
 	"hash/maphash"
 	"slices"
 	"strings"

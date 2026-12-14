@@ -9,8 +9,8 @@ import (
 
 	"treedb.dev/internal/atomicfile"
 	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/page"
-	"treedb.dev/pager"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 )
 
 func TestProductionAtomicReplacePreservesInodeUntilDirectorySync(t *testing.T) {

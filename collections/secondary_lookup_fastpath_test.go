@@ -11,7 +11,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openSecondaryFastPathTestDB(t *testing.T, dir string) (*backenddb.DB, func() error) {

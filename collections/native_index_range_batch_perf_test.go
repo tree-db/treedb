@@ -10,10 +10,10 @@ import (
 	"testing"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 // batchRangeCaptureSpy wraps a real NativeSemanticCapture to observe and inject

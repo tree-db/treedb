@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // VectorIndexCompactionStats reports the outcome of one online vector index

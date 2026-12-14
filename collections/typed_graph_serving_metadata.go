@@ -10,7 +10,7 @@ import (
 	"slices"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Snapshot-free metadata belongs to installed publication state, not a query

@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"treedb.dev/batch"
+	"treedb.dev/engine/batch"
 	"math/rand"
 	"slices"
 	"testing"

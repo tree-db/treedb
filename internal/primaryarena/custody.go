@@ -3,8 +3,8 @@ package primaryarena
 import (
 	"crypto/sha256"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 	"unsafe"
 )
 

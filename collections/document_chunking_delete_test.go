@@ -9,7 +9,7 @@ import (
 
 	"treedb.dev/collections/chunking"
 	"treedb.dev/collections/embedding"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openChunkTestCollectionWithText(t *testing.T, dir string) (*backenddb.DB, *CollectionManager, *Collection) {

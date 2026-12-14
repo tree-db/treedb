@@ -26,8 +26,8 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/documentservice"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/documentservice"
+	"treedb.dev/protocol/nativewire"
 )
 
 const commandPerfProfile = "command_wal_durable"

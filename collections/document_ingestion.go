@@ -30,7 +30,7 @@ import (
 
 	"treedb.dev/collections/chunking"
 	"treedb.dev/collections/embedding"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // SourceDocument is one parent document to ingest. Fields holds the document

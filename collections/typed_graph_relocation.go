@@ -3,9 +3,9 @@ package collections
 import (
 	"maps"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/pager"
+	"treedb.dev/internal/pager"
 )
 
 // Relocation joins existing admission only at the committed index cutover. Busy

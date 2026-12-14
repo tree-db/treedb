@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // TestCommandWALNoopUpdateAfterBufferedInsertTypedColumns6591 reproduces

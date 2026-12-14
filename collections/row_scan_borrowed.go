@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // ScanBorrowedDocumentsFunc calls fn for primary collection records in ID order

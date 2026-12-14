@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func BenchmarkFileReadAppendCompressedFallback(b *testing.B) {

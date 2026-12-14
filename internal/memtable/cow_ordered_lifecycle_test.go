@@ -10,8 +10,8 @@ import (
 
 	btree "treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/mvcckey"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func cowOrderedLifecycleMutation(t *testing.T, logical string, timestamp uint64, value string) COWMutation {

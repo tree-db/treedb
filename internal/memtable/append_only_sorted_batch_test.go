@@ -4,9 +4,9 @@ import (
 	"encoding/binary"
 	"testing"
 
-	batchpkg "treedb.dev/batch"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func TestAppendOnlyApplyCopySortedBatchTrusted_AppendKeepsOrderedAndCopiesKeys(t *testing.T) {

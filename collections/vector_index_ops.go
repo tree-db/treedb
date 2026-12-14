@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // VectorIndexStatus reports the operational state of one declared collection

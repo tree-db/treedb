@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"treedb.dev/internal/mvcckey"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWOrderedRawMigrationPreparationAccounting(t *testing.T) {

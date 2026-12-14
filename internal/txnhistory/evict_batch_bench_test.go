@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"treedb.dev/batch"
+	"treedb.dev/engine/batch"
 )
 
 func BenchmarkHistoryBatchEvictSteady(b *testing.B) {

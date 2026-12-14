@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 // Finite aggregate raw-entry work ceilings shared by initial/rebuild/fold/replay

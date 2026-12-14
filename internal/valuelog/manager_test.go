@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"treedb.dev/internal/limits"
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 func withMappedSealedBudget(t *testing.T, maxMapped int) {

@@ -10,7 +10,7 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // A stale inspected shape must retain header-error precedence over a truncated

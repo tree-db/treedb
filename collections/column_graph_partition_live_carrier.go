@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 const (

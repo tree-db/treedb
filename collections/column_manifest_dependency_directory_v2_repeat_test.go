@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // This is the production repeated-manifest path, not a synthetic resource-set

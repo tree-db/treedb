@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestTextHybridScaleLargeFixtureSmoke2731(t *testing.T) {

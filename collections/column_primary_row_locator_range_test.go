@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestColumnPrimaryRowLocatorRangeCodecRoundTrip(t *testing.T) {

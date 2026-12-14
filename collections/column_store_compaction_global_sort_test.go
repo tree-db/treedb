@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openGlobalSortCompactTestDB(t *testing.T, dir string) *backenddb.DB {

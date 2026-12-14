@@ -3,8 +3,8 @@ package rootpublication
 import (
 	"errors"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/page"
-	"treedb.dev/pager"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 	"path/filepath"
 	"sync/atomic"
 	"testing"

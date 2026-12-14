@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestCOWOrderedDescriptorPostimagesRemainImmutable(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	templ "treedb.dev/template"
+	templ "treedb.dev/internal/template"
 )
 
 type countingReaderAt struct {

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 )
 
 func TestMixedSchemaAndDocumentationDriftV1(t *testing.T) {

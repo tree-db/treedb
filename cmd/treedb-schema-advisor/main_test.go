@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/schemaadvisor"
+	"treedb.dev/internal/schemaadvisor"
 )
 
 func TestCLIApplyDiffInspectAndAdvise(t *testing.T) {

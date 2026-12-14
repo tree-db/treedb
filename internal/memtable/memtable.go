@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"sync"
 
-	batchpkg "treedb.dev/batch"
+	batchpkg "treedb.dev/engine/batch"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/skiplist"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 type Mode uint8

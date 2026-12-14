@@ -6,9 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/vectorpartition"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // GC is an explicit V2 consumer. Ordinary legacy scans/builds still refuse this

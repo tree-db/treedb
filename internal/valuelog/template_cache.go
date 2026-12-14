@@ -5,7 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	templ "treedb.dev/template"
+	templ "treedb.dev/internal/template"
 )
 
 type paddedAtomicUint64 struct {

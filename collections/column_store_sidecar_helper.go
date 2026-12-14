@@ -3,7 +3,7 @@ package collections
 import (
 	"slices"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 const prepRowDefaultValueLogTargetCompressedBytes = 32 << 10

@@ -7,7 +7,7 @@ import (
 	"math"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestSearchHybridTextCandidatesNoDocumentsStableIDs2503(t *testing.T) {

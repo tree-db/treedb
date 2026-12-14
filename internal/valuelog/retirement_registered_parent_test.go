@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"treedb.dev/internal/rootpublication"
-	templ "treedb.dev/template"
+	templ "treedb.dev/internal/template"
 )
 
 // These additive causal fixtures use only fields and APIs available at 4dc2f422.

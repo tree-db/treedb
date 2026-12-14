@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func requireColumnAssetExactDestructiveGCTest(tb testing.TB) {

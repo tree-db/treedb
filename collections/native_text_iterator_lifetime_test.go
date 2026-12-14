@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 	"reflect"
 	"strings"
 	"testing"

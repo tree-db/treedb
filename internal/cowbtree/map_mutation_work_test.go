@@ -7,7 +7,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 type mutationWorkBudget struct{ records, bytes uint64 }

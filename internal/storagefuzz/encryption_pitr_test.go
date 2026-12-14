@@ -19,11 +19,11 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagefuzz"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // =============================================================================

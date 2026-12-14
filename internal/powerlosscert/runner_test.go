@@ -472,7 +472,7 @@ func TestBuildTestBinariesUsesPrivateExactSHACheckout(t *testing.T) {
 
 func TestRequireCommittedRiskInventoryRejectsReducedCopy(t *testing.T) {
 	repo := t.TempDir()
-	path := filepath.Join(repo, "TreeDB", "testdata", "power_loss_risk_inventory.json")
+	path := filepath.Join(repo, "engine", "kv", "testdata", "power_loss_risk_inventory.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +503,7 @@ func TestReadExactCertificationInputsIgnoresMutableWorktreeAfterCheckout(t *test
 	runGit("init")
 	runGit("config", "user.email", "powerlosscert@example.invalid")
 	runGit("config", "user.name", "powerlosscert test")
-	testdataDir := filepath.Join(repo, "TreeDB", "testdata")
+	testdataDir := filepath.Join(repo, "engine", "kv", "testdata")
 	if err := os.MkdirAll(testdataDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

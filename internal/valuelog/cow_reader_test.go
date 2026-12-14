@@ -15,8 +15,8 @@ import (
 	"unsafe"
 
 	"treedb.dev/internal/crc"
-	"treedb.dev/page"
-	templ "treedb.dev/template"
+	"treedb.dev/engine/page"
+	templ "treedb.dev/internal/template"
 )
 
 var cowTestLimits = COWReadLimits{MaxRecordBytes: 1 << 20, MaxRawBytes: 1 << 20, MaxValueBytes: 1 << 20}

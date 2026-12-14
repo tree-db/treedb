@@ -9,7 +9,7 @@ import (
 
 	btree "treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/mvcckey"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // cowOrderedTree has one primary entry per canonical logical-key prefix. Its

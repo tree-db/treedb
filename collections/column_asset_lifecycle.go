@@ -8,7 +8,7 @@ import (
 	"sort"
 	"sync"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // ColumnAssetLifecycleIncompleteReason is a stable report label describing why

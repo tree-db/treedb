@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/db"
-	"treedb.dev/page"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 )
 
 func TestColumnDictionaryCodesAssetLittleEndianPayloadDirectView1934(t *testing.T) {

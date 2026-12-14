@@ -3,7 +3,7 @@ package valuelog
 import (
 	"encoding/binary"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 // ProducedFrameObserver consumes producer-owned metadata only during a

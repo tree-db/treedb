@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func mustTemplateV1Document(t *testing.T, fields []string, values []any) []byte {

@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"treedb.dev/internal/crypto"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestEncryptedEmptyGroupedFrameReadAndCache(t *testing.T) {

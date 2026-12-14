@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 func TestLZ4DictFrame_RoundTripAndErrors(t *testing.T) {

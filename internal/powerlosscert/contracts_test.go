@@ -10,7 +10,7 @@ import (
 )
 
 func TestCommittedContractsDeclareStreamFallbackRotation(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "power_loss_witness_contracts.json"))
+	data, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_witness_contracts.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestValidateWitnessContractsRejectsInvalidCommittedPullRequestSequence(t *t
 }
 
 func TestCommittedWitnessContractsOwnCompleteFrozenInventory(t *testing.T) {
-	inventoryData, err := os.ReadFile(filepath.Join("..", "..", "testdata", "power_loss_risk_inventory.json"))
+	inventoryData, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_risk_inventory.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestCommittedWitnessContractsOwnCompleteFrozenInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	contractData, err := os.ReadFile(filepath.Join("..", "..", "testdata", "power_loss_witness_contracts.json"))
+	contractData, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_witness_contracts.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func testWitnessContracts(plan RunPlan) WitnessContracts {
 }
 
 func TestResolveWitnessContractsPhysicalPlatforms(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "power_loss_witness_contracts.json"))
+	data, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_witness_contracts.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

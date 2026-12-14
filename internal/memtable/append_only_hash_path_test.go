@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	"github.com/cespare/xxhash/v2"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func TestAppendOnlyPrecomputedHashEquivalence(t *testing.T) {

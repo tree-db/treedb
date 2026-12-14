@@ -18,7 +18,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	"treedb.dev/caching"
+	"treedb.dev/engine/caching"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/storagefuzz"

@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/nativewire"
 	"treedb.dev/internal/raftapply"
@@ -27,7 +27,7 @@ import (
 	"treedb.dev/internal/raftentry"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/templatedb"
-	"treedb.dev/template"
+	"treedb.dev/internal/template"
 )
 
 func TestRaftSnapshotV1ScratchDirsUseDestinationParents(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
 )

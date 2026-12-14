@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
-	"treedb.dev/tree"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/tree"
 )
 
 // This is an untimed native JSON correctness companion, not Mongo BSON YCSB,

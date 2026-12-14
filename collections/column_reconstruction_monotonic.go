@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // columnReconstructionMonotonicBatchSize bounds all reconstruction-owned

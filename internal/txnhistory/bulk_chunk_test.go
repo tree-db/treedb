@@ -5,7 +5,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"treedb.dev/batch"
+	"treedb.dev/engine/batch"
 )
 
 func TestHistoryBulkPointChunkWrapAroundAndOracle(t *testing.T) {

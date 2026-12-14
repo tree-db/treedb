@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/quantizedasset"
 	"treedb.dev/internal/rabitq"
 	"treedb.dev/internal/typedcolumn"

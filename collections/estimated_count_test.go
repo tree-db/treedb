@@ -11,7 +11,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func exactPrimaryScanCount(t testing.TB, col *Collection) int64 {

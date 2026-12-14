@@ -397,11 +397,12 @@ func assertDBParity(t *testing.T, db *readonly.DB, expected map[string][]byte, s
 
 func TestOpen_DependencyBoundary(t *testing.T) {
 	forbidden := []string{
-		"treedb.dev/db",
-		"treedb.dev/caching",
-		"treedb.dev/zipper",
-		"treedb.dev/freelist",
-		"treedb.dev/template",
+		"treedb.dev/engine/kv",
+		"treedb.dev/engine/db",
+		"treedb.dev/engine/caching",
+		"treedb.dev/internal/zipper",
+		"treedb.dev/internal/freelist",
+		"treedb.dev/internal/template",
 		"treedb.dev/internal/rootpublication",
 		"treedb.dev/internal/commitlog",
 		"treedb.dev/internal/memtable",

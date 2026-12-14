@@ -8,11 +8,11 @@ import (
 	"sync"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/sourcepartition"
 	"treedb.dev/internal/vectorpartition"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 // VectorPartitionSourceReaderV2 pins immutable source records in an existing

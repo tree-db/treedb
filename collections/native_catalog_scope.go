@@ -4,9 +4,9 @@ import (
 	"errors"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/tree"
+	"treedb.dev/internal/tree"
 )
 
 // nativeCatalogScope owns one fresh complete cut for synchronous metadata use.

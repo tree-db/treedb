@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"treedb.dev"
-	"treedb.dev/documentservice"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/documentservice"
+	"treedb.dev/protocol/nativewire"
 	"treedb.dev/internal/documentserviceowner"
 )
 

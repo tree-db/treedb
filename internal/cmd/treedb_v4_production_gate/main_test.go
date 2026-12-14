@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections"
-	"treedb.dev/documentservice"
+	"treedb.dev/protocol/documentservice"
 )
 
 func TestMeasureLaneWarmsAndAlternatesCompleteArms(t *testing.T) {

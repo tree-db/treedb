@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionReadViewScalarEquality(t *testing.T) {

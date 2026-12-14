@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	treedbdb "treedb.dev/db"
+	treedbdb "treedb.dev/engine/db"
 )
 
 func TestAuditSummaryUsageExposesReadOnlyCommand(t *testing.T) {

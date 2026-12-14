@@ -9,7 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tree-db/compress/zstd"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // ColumnRetainedPayloadEncodingStatus reports the retained payload body encoding

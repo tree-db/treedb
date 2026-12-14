@@ -11,7 +11,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWDeltaLifecycleShadowAndFlush(t *testing.T) {

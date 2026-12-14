@@ -5,9 +5,9 @@ import (
 	"errors"
 	"unsafe"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func nativeTypedReadManifestCapacity(snapshot *backenddb.Snapshot, root uint64, selected []columnManifestRecord) (uint64, error) {

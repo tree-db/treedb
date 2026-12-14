@@ -1,9 +1,9 @@
 package memtable
 
 import (
-	batchpkg "treedb.dev/batch"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func batchEntryPayload(op batchpkg.Entry, storeInlinePtrValues bool) (value []byte, ptr page.ValuePtr, flags byte) {

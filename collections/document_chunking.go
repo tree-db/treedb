@@ -11,7 +11,7 @@ import (
 	"sync"
 
 	"treedb.dev/collections/chunking"
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 // chunkingScanMaxDocuments is the fail-closed cap for one parent# prefix.

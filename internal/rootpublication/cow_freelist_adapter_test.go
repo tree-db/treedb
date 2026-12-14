@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"treedb.dev/freelist"
+	"treedb.dev/internal/freelist"
 )
 
 func TestCowFreelistExtensionCarriesExactOrderedReferences(t *testing.T) {

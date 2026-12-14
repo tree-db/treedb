@@ -21,7 +21,7 @@ import (
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/stableio"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 var newValueLogStableNamespaceToken = rootpublication.NewStableNamespaceToken

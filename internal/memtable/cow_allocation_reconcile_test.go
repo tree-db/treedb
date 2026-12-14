@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/node"
+	"treedb.dev/internal/node"
 )
 
 func TestCOWPrepareReconcilesOnlyUnusedNodeReservation(t *testing.T) {

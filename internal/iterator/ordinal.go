@@ -3,7 +3,7 @@ package iterator
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/page"
+	"treedb.dev/engine/page"
 )
 
 var ErrOrdinalScanStale = errors.New("treedb: maintenance source changed")

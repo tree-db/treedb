@@ -11,12 +11,12 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/node"
-	"treedb.dev/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/engine/page"
 )
 
 func TestColumnStoreWritesRequireCommandWALM10B(t *testing.T) {

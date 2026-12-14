@@ -24,13 +24,13 @@ func TestAuthoritativeStructFamiliesAreExhaustive(t *testing.T) {
 	tests := []struct {
 		file, typeName, prefix string
 	}{
-		{"page/page.go", "ValuePtr", "page.ValuePtr."},
-		{"page/child_ref.go", "LogRecordRef", "page.LogRecordRef."},
+		{"engine/page/page.go", "ValuePtr", "page.ValuePtr."},
+		{"engine/page/child_ref.go", "LogRecordRef", "page.LogRecordRef."},
 		{"collections/column_store.go", "ColumnStoreConfig", "collections.ColumnStoreConfig."},
 		{"collections/column_publish_plan.go", "ColumnAssetRef", "collections.ColumnAssetRef."},
-		{"db/leaf_generation_manifest.go", "leafGenerationManifest", "db.leafGenerationManifest."},
-		{"db/leaf_generation_manifest.go", "leafGenerationRecord", "db.leafGenerationRecord."},
-		{"page/meta.go", "MetaPageBody", "page.MetaPageBody."},
+		{"engine/db/leaf_generation_manifest.go", "leafGenerationManifest", "db.leafGenerationManifest."},
+		{"engine/db/leaf_generation_manifest.go", "leafGenerationRecord", "db.leafGenerationRecord."},
+		{"engine/page/meta.go", "MetaPageBody", "page.MetaPageBody."},
 		{"internal/commitlog/command_frame.go", "ExternalRef", "commitlog.ExternalRef."},
 		{"internal/commitlog/command_frame.go", "CommandExtension", "commitlog.CommandExtension."},
 		{"internal/commitlog/command_frame.go", "CommandEnvelope", "commitlog.CommandEnvelope."},

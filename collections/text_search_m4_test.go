@@ -7,7 +7,7 @@ import (
 	"math"
 	"testing"
 
-	backenddb "treedb.dev/db"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestSearchTextSingleTermRankedSearchM4(t *testing.T) {

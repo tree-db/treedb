@@ -1719,6 +1719,10 @@ type sameDictLocalGroupTable struct {
 var sameDictLocalGroupTablePool sync.Pool // *sameDictLocalGroupTable
 
 func acquireSameDictLocalGroupTable(initCap int, numAggs int, hasStrExt bool) *sameDictLocalGroupTable {
+	return acquireSameDictLocalGroupTableBounded(initCap, numAggs, hasStrExt, 0)
+}
+
+func acquireSameDictLocalGroupTableBounded(initCap int, numAggs int, hasStrExt bool, maxBytes int64) *sameDictLocalGroupTable {
 	if initCap < 64 {
 		initCap = 64
 	}
@@ -1726,31 +1730,86 @@ func acquireSameDictLocalGroupTable(initCap int, numAggs int, hasStrExt bool) *s
 	for c < initCap {
 		c <<= 1
 	}
+	if maxBytes > 0 {
+		for c > 64 && int64(c)*5 > maxBytes {
+			c >>= 1
+		}
+	}
 	if p := sameDictLocalGroupTablePool.Get(); p != nil {
 		t := p.(*sameDictLocalGroupTable)
-		if len(t.tags) < c {
-			t.tags = make([]uint8, c)
-			t.slotIdx = make([]int32, c)
-			t.limit = (c * 7) / 10
+		if maxBytes > 0 && t.approxBytes() > maxBytes {
+			sameDictLocalGroupTablePool.Put(t)
 		} else {
-			clear(t.tags)
+			if len(t.tags) < c {
+				needTagBytes := int64(c) * 5
+				if maxBytes <= 0 || t.approxBytes()-int64(len(t.tags))*5+needTagBytes <= maxBytes {
+					t.tags = make([]uint8, c)
+					t.slotIdx = make([]int32, c)
+					t.limit = (c * 7) / 10
+				} else {
+					clear(t.tags)
+				}
+			} else {
+				clear(t.tags)
+			}
+			t.keyHashes = t.keyHashes[:0]
+			t.keyArena = t.keyArena[:0]
+			t.aggs = t.aggs[:0]
+			t.minMaxCodes = t.minMaxCodes[:0]
+			t.minMaxPrefix = t.minMaxPrefix[:0]
+			t.numAggs = numAggs
+			t.hasStrExt = hasStrExt
+			return t
 		}
-		t.keyHashes = t.keyHashes[:0]
-		t.keyArena = t.keyArena[:0]
-		t.aggs = t.aggs[:0]
-		t.minMaxCodes = t.minMaxCodes[:0]
-		t.minMaxPrefix = t.minMaxPrefix[:0]
-		t.numAggs = numAggs
-		t.hasStrExt = hasStrExt
-		return t
 	}
-	return &sameDictLocalGroupTable{
+	limit := (c * 7) / 10
+	entryCap := limit
+	arenaCap := min(entryCap*16, 256<<10)
+	if maxBytes > 0 {
+		tagBytes := int64(c) * 5
+		rem := maxBytes - tagBytes
+		if rem <= 0 {
+			entryCap = 0
+			arenaCap = 0
+		} else {
+			perEntry := int64(16 + numAggs*32)
+			if hasStrExt {
+				perEntry += int64(numAggs * 12)
+			}
+			if maxEntries := int((rem / 2) / perEntry); maxEntries < entryCap {
+				entryCap = maxEntries
+			}
+			remAfterEntries := rem - int64(entryCap)*perEntry
+			if remAfterEntries < int64(arenaCap) {
+				if remAfterEntries > 0 {
+					arenaCap = int(remAfterEntries)
+				} else {
+					arenaCap = 0
+				}
+			}
+		}
+	}
+	t := &sameDictLocalGroupTable{
 		tags:      make([]uint8, c),
 		slotIdx:   make([]int32, c),
 		numAggs:   numAggs,
 		hasStrExt: hasStrExt,
-		limit:     (c * 7) / 10,
+		limit:     limit,
 	}
+	if entryCap > 0 {
+		t.keyHashes = make([]sameDictKeyMeta, 0, entryCap)
+		if numAggs > 0 {
+			t.aggs = make([]fastIntAggAccum, 0, entryCap*numAggs)
+			if hasStrExt {
+				t.minMaxCodes = make([]int32, 0, entryCap*numAggs)
+				t.minMaxPrefix = make([]uint64, 0, entryCap*numAggs)
+			}
+		}
+	}
+	if arenaCap > 0 {
+		t.keyArena = make([]byte, 0, arenaCap)
+	}
+	return t
 }
 
 func releaseSameDictLocalGroupTable(t *sameDictLocalGroupTable) {
@@ -2050,8 +2109,14 @@ func accumulateSameDictColPart(
 	dictOffsets := keyCol.DictOffsets
 	dictArena := keyCol.DictArena
 	hasFlat := len(dictOffsets) > 1
+	if hasFlat && len(dictOffsets) >= dictLen+1 {
+		dictOffsets = dictOffsets[:dictLen+1]
+	}
 	dictRuneLens := keyCol.DictRuneLens
 	hasRuneLens := plan.hasLenAgg && len(dictRuneLens) >= dictLen
+	if hasRuneLens {
+		dictRuneLens = dictRuneLens[:dictLen]
+	}
 	allASCII := plan.hasLenAgg && !hasRuneLens && keyCol.DictAllASCII
 	validUTF8 := plan.hasLenAgg && !hasRuneLens && !allASCII && keyCol.DictValidUTF8
 
@@ -2064,15 +2129,20 @@ func accumulateSameDictColPart(
 			}
 		}
 		initCap := dictLen
-		if initCap > 4096 {
-			initCap = 4096
+		if initCap > 16384 {
+			initCap = 16384
 		}
+		var localBudget int64
 		if tbl.maxMemBytes > 0 {
+			localBudget = tbl.maxMemBytes / 4
+			if localBudget < 1 {
+				localBudget = 1
+			}
 			if maxCap := int(tbl.maxMemBytes / 10); maxCap < initCap {
 				initCap = maxCap
 			}
 		}
-		local := acquireSameDictLocalGroupTable(initCap, numAggs, hasStrExt)
+		local := acquireSameDictLocalGroupTableBounded(initCap, numAggs, hasStrExt, localBudget)
 		defer releaseSameDictLocalGroupTable(local)
 		if tbl.maxMemBytes > 0 {
 			if err := tbl.checkMemory(local.approxBytes()); err != nil {
@@ -2291,6 +2361,9 @@ func accumulateSameDictColPart(
 		unsharedLocalBytes := int64(0)
 		if tbl.sharedMem == nil {
 			unsharedLocalBytes = localBytes
+		}
+		if len(local.keyHashes) > 64 && (tbl.maxMemBytes <= 0 || tbl.sharedMem != nil) {
+			tbl.reserveForMerge(len(local.keyHashes))
 		}
 		for gi := range local.keyHashes {
 			kh := local.keyHashes[gi].hash
@@ -2532,6 +2605,9 @@ func prepareDictLenCaches(
 }
 
 func releaseDictLenCaches(aggs []dictEvalAggSpec, caches [][]uint32) {
+	if len(caches) == 0 {
+		return
+	}
 	for i, a := range aggs {
 		if a.kind != dictEvalAggLength || caches[i] == nil {
 			continue
@@ -2575,7 +2651,11 @@ func updateDictLenAggsRow(
 				acc.count++
 				continue
 			}
-			v := dictColumnRuneLenMemoAt(col, int(c), lenCaches[ai])
+			var cache []uint32
+			if lenCaches != nil {
+				cache = lenCaches[ai]
+			}
+			v := dictColumnRuneLenMemoAt(col, int(c), cache)
 			switch a.op {
 			case AggSum, AggAvg:
 				acc.addInt(v)
@@ -2875,7 +2955,14 @@ func accumulateInt64KeyDictLenPart(
 	defer releaseDictLenCaches(plan.aggs, lenCaches)
 
 	numAggs := len(plan.aggs)
-	local := acquireInt64TagGroupTable(256, numAggs)
+	var localBudget int64
+	if tbl.maxMemBytes > 0 {
+		localBudget = tbl.maxMemBytes / 4
+		if localBudget < 1 {
+			localBudget = 1
+		}
+	}
+	local := acquireInt64TagGroupTableBounded(256, numAggs, localBudget)
 	defer releaseInt64TagGroupTable(local)
 	if tbl.maxMemBytes > 0 {
 		if err := tbl.checkMemory(local.approxBytes()); err != nil {
@@ -2895,15 +2982,24 @@ func accumulateInt64KeyDictLenPart(
 		argCol := &batch.Columns[plan.aggs[0].colSlot]
 		if argCol.Valid == nil && argCol.Missing == nil {
 			codes := argCol.DictCodes
-			cache := lenCaches[0]
+			var cache []uint32
+			if lenCaches != nil {
+				cache = lenCaches[0]
+			}
 			dictLen := dictColumnLen(argCol)
 			uDict := uint64(dictLen)
 			dictRuneLens := argCol.DictRuneLens
 			hasRuneLens := len(dictRuneLens) >= dictLen
+			if hasRuneLens {
+				dictRuneLens = dictRuneLens[:dictLen]
+			}
 			dictBytes := argCol.DictBytes
 			dictOffsets := argCol.DictOffsets
 			dictArena := argCol.DictArena
-			hasFlat := len(dictOffsets) > 1
+			hasFlat := len(dictOffsets) >= dictLen+1 && dictLen > 0
+			if hasFlat {
+				dictOffsets = dictOffsets[:dictLen+1]
+			}
 			allASCII := !hasRuneLens && argCol.DictAllASCII
 			validUTF8 := !hasRuneLens && !allASCII && argCol.DictValidUTF8
 			maxMem := tbl.maxMemBytes
@@ -2911,135 +3007,255 @@ func accumulateInt64KeyDictLenPart(
 				var lastKey int64
 				var lastValid bool
 				var lastGroupIdx int
-				for i, r := range matched {
-					if i&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							return true, err
-						}
-					}
-					k := keys[r]
-					var gi int
-					if lastValid && k == lastKey {
-						gi = lastGroupIdx
-					} else {
-						prevLen := len(local.keys)
-						gi = local.findOrInsert(k)
-						if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-							if err := tbl.checkMemory(local.approxBytes()); err != nil {
+				switch {
+				case hasRuneLens:
+					for i, r := range matched {
+						if i&4095 == 0 {
+							if err := ctx.Err(); err != nil {
 								return true, err
 							}
 						}
-						lastKey = k
-						lastValid = true
-						lastGroupIdx = gi
-					}
-					base := gi * 2
-					if c := codes[r]; uint64(c) < uDict {
-						var l int64
-						if hasRuneLens {
-							l = int64(dictRuneLens[c])
-						} else if allASCII {
-							if hasFlat {
-								l = int64(dictOffsets[c+1] - dictOffsets[c])
-							} else if dictBytes != nil {
-								l = int64(len(dictBytes[c]))
-							} else {
-								l = int64(len(argCol.Dict[c]))
-							}
-						} else if v := cache[c]; v != 0 {
-							l = int64(v - 1)
+						k := keys[r]
+						var gi int
+						if lastValid && k == lastKey {
+							gi = lastGroupIdx
 						} else {
-							if validUTF8 {
-								if hasFlat {
-									l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-								} else if dictBytes != nil {
-									l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
-								} else {
-									l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
+							prevLen := len(local.keys)
+							gi = local.findOrInsert(k)
+							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+								if err := tbl.checkMemory(local.approxBytes()); err != nil {
+									return true, err
 								}
-							} else if hasFlat {
-								l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-							} else if dictBytes != nil {
-								l = int64(dictRuneCountBytes(dictBytes[c]))
-							} else {
-								l = int64(dictRuneCountString(argCol.Dict[c]))
 							}
-							if uint64(l) < math.MaxUint32 {
-								cache[c] = uint32(l + 1)
+							lastKey = k
+							lastValid = true
+							lastGroupIdx = gi
+						}
+						base := gi * 2
+						if c := codes[r]; uint64(c) < uint64(len(dictRuneLens)) {
+							local.aggs[base].addInt(int64(dictRuneLens[c]))
+						}
+						local.aggs[base+1].count++
+					}
+				case allASCII && hasFlat:
+					for i, r := range matched {
+						if i&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return true, err
 							}
 						}
-						local.aggs[base].addInt(l)
+						k := keys[r]
+						var gi int
+						if lastValid && k == lastKey {
+							gi = lastGroupIdx
+						} else {
+							prevLen := len(local.keys)
+							gi = local.findOrInsert(k)
+							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+								if err := tbl.checkMemory(local.approxBytes()); err != nil {
+									return true, err
+								}
+							}
+							lastKey = k
+							lastValid = true
+							lastGroupIdx = gi
+						}
+						base := gi * 2
+						if c := codes[r]; uint64(c) < uDict {
+							local.aggs[base].addInt(int64(dictOffsets[c+1] - dictOffsets[c]))
+						}
+						local.aggs[base+1].count++
 					}
-					local.aggs[base+1].count++
+				default:
+					for i, r := range matched {
+						if i&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return true, err
+							}
+						}
+						k := keys[r]
+						var gi int
+						if lastValid && k == lastKey {
+							gi = lastGroupIdx
+						} else {
+							prevLen := len(local.keys)
+							gi = local.findOrInsert(k)
+							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+								if err := tbl.checkMemory(local.approxBytes()); err != nil {
+									return true, err
+								}
+							}
+							lastKey = k
+							lastValid = true
+							lastGroupIdx = gi
+						}
+						base := gi * 2
+						if c := codes[r]; uint64(c) < uDict {
+							var l int64
+							if allASCII {
+								if dictBytes != nil {
+									l = int64(len(dictBytes[c]))
+								} else {
+									l = int64(len(argCol.Dict[c]))
+								}
+							} else if v := cache[c]; v != 0 {
+								l = int64(v - 1)
+							} else {
+								if validUTF8 {
+									if hasFlat {
+										l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+									} else if dictBytes != nil {
+										l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
+									} else {
+										l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
+									}
+								} else if hasFlat {
+									l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+								} else if dictBytes != nil {
+									l = int64(dictRuneCountBytes(dictBytes[c]))
+								} else {
+									l = int64(dictRuneCountString(argCol.Dict[c]))
+								}
+								if uint64(l) < math.MaxUint32 {
+									cache[c] = uint32(l + 1)
+								}
+							}
+							local.aggs[base].addInt(l)
+						}
+						local.aggs[base+1].count++
+					}
 				}
 			} else {
 				vis := batch.Visible
 				var lastKey int64
 				var lastValid bool
 				var lastGroupIdx int
-				for r := 0; r < batch.Rows; r++ {
-					if r&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							return true, err
+				n := batch.Rows
+				if vis == nil && len(keys) >= n && len(codes) >= n && (hasRuneLens || (allASCII && hasFlat)) {
+					kSlice := keys[:n]
+					cSlice := codes[:n]
+					if hasRuneLens {
+						for r, k := range kSlice {
+							if r&4095 == 0 {
+								if err := ctx.Err(); err != nil {
+									return true, err
+								}
+							}
+							var gi int
+							if lastValid && k == lastKey {
+								gi = lastGroupIdx
+							} else {
+								prevLen := len(local.keys)
+								gi = local.findOrInsert(k)
+								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+									if err := tbl.checkMemory(local.approxBytes()); err != nil {
+										return true, err
+									}
+								}
+								lastKey = k
+								lastValid = true
+								lastGroupIdx = gi
+							}
+							base := gi * 2
+							if c := cSlice[r]; uint64(c) < uint64(len(dictRuneLens)) {
+								local.aggs[base].addInt(int64(dictRuneLens[c]))
+							}
+							local.aggs[base+1].count++
+						}
+					} else {
+						for r, k := range kSlice {
+							if r&4095 == 0 {
+								if err := ctx.Err(); err != nil {
+									return true, err
+								}
+							}
+							var gi int
+							if lastValid && k == lastKey {
+								gi = lastGroupIdx
+							} else {
+								prevLen := len(local.keys)
+								gi = local.findOrInsert(k)
+								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+									if err := tbl.checkMemory(local.approxBytes()); err != nil {
+										return true, err
+									}
+								}
+								lastKey = k
+								lastValid = true
+								lastGroupIdx = gi
+							}
+							base := gi * 2
+							if c := cSlice[r]; uint64(c) < uDict {
+								local.aggs[base].addInt(int64(dictOffsets[c+1] - dictOffsets[c]))
+							}
+							local.aggs[base+1].count++
 						}
 					}
-					if vis != nil && !vis[r] {
-						continue
-					}
-					k := keys[r]
-					var gi int
-					if lastValid && k == lastKey {
-						gi = lastGroupIdx
-					} else {
-						prevLen := len(local.keys)
-						gi = local.findOrInsert(k)
-						if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-							if err := tbl.checkMemory(local.approxBytes()); err != nil {
+				} else {
+					for r := 0; r < n; r++ {
+						if r&4095 == 0 {
+							if err := ctx.Err(); err != nil {
 								return true, err
 							}
 						}
-						lastKey = k
-						lastValid = true
-						lastGroupIdx = gi
-					}
-					base := gi * 2
-					if c := codes[r]; uint64(c) < uDict {
-						var l int64
-						if hasRuneLens {
-							l = int64(dictRuneLens[c])
-						} else if allASCII {
-							if hasFlat {
-								l = int64(dictOffsets[c+1] - dictOffsets[c])
-							} else if dictBytes != nil {
-								l = int64(len(dictBytes[c]))
-							} else {
-								l = int64(len(argCol.Dict[c]))
-							}
-						} else if v := cache[c]; v != 0 {
-							l = int64(v - 1)
-						} else {
-							if validUTF8 {
-								if hasFlat {
-									l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-								} else if dictBytes != nil {
-									l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
-								} else {
-									l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
-								}
-							} else if hasFlat {
-								l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-							} else if dictBytes != nil {
-								l = int64(dictRuneCountBytes(dictBytes[c]))
-							} else {
-								l = int64(dictRuneCountString(argCol.Dict[c]))
-							}
-							if uint64(l) < math.MaxUint32 {
-								cache[c] = uint32(l + 1)
-							}
+						if vis != nil && !vis[r] {
+							continue
 						}
-						local.aggs[base].addInt(l)
+						k := keys[r]
+						var gi int
+						if lastValid && k == lastKey {
+							gi = lastGroupIdx
+						} else {
+							prevLen := len(local.keys)
+							gi = local.findOrInsert(k)
+							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+								if err := tbl.checkMemory(local.approxBytes()); err != nil {
+									return true, err
+								}
+							}
+							lastKey = k
+							lastValid = true
+							lastGroupIdx = gi
+						}
+						base := gi * 2
+						if c := codes[r]; uint64(c) < uDict {
+							var l int64
+							if hasRuneLens {
+								l = int64(dictRuneLens[c])
+							} else if allASCII {
+								if hasFlat {
+									l = int64(dictOffsets[c+1] - dictOffsets[c])
+								} else if dictBytes != nil {
+									l = int64(len(dictBytes[c]))
+								} else {
+									l = int64(len(argCol.Dict[c]))
+								}
+							} else if v := cache[c]; v != 0 {
+								l = int64(v - 1)
+							} else {
+								if validUTF8 {
+									if hasFlat {
+										l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+									} else if dictBytes != nil {
+										l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
+									} else {
+										l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
+									}
+								} else if hasFlat {
+									l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+								} else if dictBytes != nil {
+									l = int64(dictRuneCountBytes(dictBytes[c]))
+								} else {
+									l = int64(dictRuneCountString(argCol.Dict[c]))
+								}
+								if uint64(l) < math.MaxUint32 {
+									cache[c] = uint32(l + 1)
+								}
+							}
+							local.aggs[base].addInt(l)
+						}
+						local.aggs[base+1].count++
 					}
-					local.aggs[base+1].count++
 				}
 			}
 			return flushInt64TagLocalToArena(local, false, nil, plan.aggs, tbl, scratch)
@@ -3118,6 +3334,9 @@ func flushInt64TagLocalToArena(
 	scratch *ExecutorScratch,
 ) (bool, error) {
 	numAggs := len(aggs)
+	if len(local.keys) > 64 {
+		tbl.reserveForMerge(len(local.keys))
+	}
 	for i, k := range local.keys {
 		scratch.GroupKeys[0] = Int64Value(k)
 		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)

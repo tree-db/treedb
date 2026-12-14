@@ -135,13 +135,30 @@ func releaseFastIntAggSlab(s []fastIntAggAccum) {
 }
 
 func acquireInt64TagGroupTable(initCap int, numAggs int) *int64TagGroupTable {
+	return acquireInt64TagGroupTableBounded(initCap, numAggs, 0)
+}
+
+func acquireInt64TagGroupTableBounded(initCap int, numAggs int, maxBytes int64) *int64TagGroupTable {
 	if p := columnarInt64TagTablePool.Get(); p != nil {
 		t := p.(*int64TagGroupTable)
-		clear(t.tags)
-		t.keys = t.keys[:0]
-		t.aggs = t.aggs[:0]
-		t.numAggs = numAggs
-		return t
+		if maxBytes > 0 && t.approxBytes() > maxBytes {
+			columnarInt64TagTablePool.Put(t)
+		} else {
+			clear(t.tags)
+			t.keys = t.keys[:0]
+			t.aggs = t.aggs[:0]
+			t.numAggs = numAggs
+			return t
+		}
+	}
+	if maxBytes > 0 {
+		perEntry := int64(5*2 + 8 + numAggs*32)
+		if perEntry < 18 {
+			perEntry = 18
+		}
+		if maxCap := int(maxBytes / perEntry); maxCap < initCap {
+			initCap = maxCap
+		}
 	}
 	return newInt64TagGroupTable(initCap, numAggs)
 }
@@ -694,11 +711,18 @@ func newInt64TagGroupTable(initCap int, numAggs int) *int64TagGroupTable {
 	for c < initCap {
 		c <<= 1
 	}
+	limit := (c * 7) / 10
+	var aggs []fastIntAggAccum
+	if numAggs > 0 {
+		aggs = make([]fastIntAggAccum, 0, limit*numAggs)
+	}
 	return &int64TagGroupTable{
 		tags:    make([]uint8, c),
 		slotIdx: make([]int32, c),
+		keys:    make([]int64, 0, limit),
+		aggs:    aggs,
 		numAggs: numAggs,
-		limit:   (c * 7) / 10,
+		limit:   limit,
 	}
 }
 
@@ -1856,6 +1880,10 @@ type bytesKeyTypedGroupTable struct {
 	limit       int
 }
 
+const maxPooledBytesKeyTableBytes = 8 << 20
+
+var bytesKeyTypedGroupTablePool sync.Pool // *bytesKeyTypedGroupTable
+
 func newBytesKeyTypedGroupTable(initCap int, numAggs int) *bytesKeyTypedGroupTable {
 	if initCap < 64 {
 		initCap = 64
@@ -1864,12 +1892,121 @@ func newBytesKeyTypedGroupTable(initCap int, numAggs int) *bytesKeyTypedGroupTab
 	for c < initCap {
 		c <<= 1
 	}
+	limit := (c * 7) / 10
+	arenaCap := min(limit*16, 1<<20)
+	var aggs []typedAggAccum
+	if numAggs > 0 {
+		aggs = make([]typedAggAccum, 0, limit*numAggs)
+	}
 	return &bytesKeyTypedGroupTable{
+		tags:      make([]uint8, c),
+		slotIdx:   make([]int32, c),
+		keyHashes: make([]uint64, 0, limit),
+		keyOff:    make([]uint32, 0, limit),
+		keyLen:    make([]uint32, 0, limit),
+		keyArena:  make([]byte, 0, arenaCap),
+		aggs:      aggs,
+		numAggs:   numAggs,
+		limit:     limit,
+	}
+}
+
+func acquireBytesKeyTypedGroupTable(initCap int, numAggs int, maxBytes int64) *bytesKeyTypedGroupTable {
+	if initCap < 64 {
+		initCap = 64
+	}
+	c := 64
+	for c < initCap {
+		c <<= 1
+	}
+	if maxBytes > 0 {
+		for c > 64 && int64(c)*5 > maxBytes {
+			c >>= 1
+		}
+	}
+	if p := bytesKeyTypedGroupTablePool.Get(); p != nil {
+		t := p.(*bytesKeyTypedGroupTable)
+		if maxBytes > 0 && t.approxBytes() > maxBytes {
+			// Oversized for tight budget; return to pool and allocate right-sized.
+			bytesKeyTypedGroupTablePool.Put(t)
+		} else {
+			if len(t.tags) < c {
+				needTagBytes := int64(c) * 5
+				if maxBytes <= 0 || t.approxBytes()-int64(len(t.tags))*5+needTagBytes <= maxBytes {
+					t.tags = make([]uint8, c)
+					t.slotIdx = make([]int32, c)
+					t.limit = (c * 7) / 10
+				} else {
+					clear(t.tags)
+				}
+			} else {
+				clear(t.tags)
+			}
+			t.keyHashes = t.keyHashes[:0]
+			t.keyOff = t.keyOff[:0]
+			t.keyLen = t.keyLen[:0]
+			t.keyArena = t.keyArena[:0]
+			t.aggs = t.aggs[:0]
+			t.aggStrArena = t.aggStrArena[:0]
+			t.numAggs = numAggs
+			return t
+		}
+	}
+	limit := (c * 7) / 10
+	entryCap := limit
+	arenaCap := min(entryCap*16, 1<<20)
+	if maxBytes > 0 {
+		tagBytes := int64(c) * 5
+		rem := maxBytes - tagBytes
+		if rem <= 0 {
+			entryCap = 0
+			arenaCap = 0
+		} else {
+			perEntry := int64(16 + numAggs*40)
+			if maxEntries := int((rem / 2) / perEntry); maxEntries < entryCap {
+				entryCap = maxEntries
+			}
+			remAfterEntries := rem - int64(entryCap)*perEntry
+			if remAfterEntries < int64(arenaCap) {
+				if remAfterEntries > 0 {
+					arenaCap = int(remAfterEntries)
+				} else {
+					arenaCap = 0
+				}
+			}
+		}
+	}
+	t := &bytesKeyTypedGroupTable{
 		tags:    make([]uint8, c),
 		slotIdx: make([]int32, c),
 		numAggs: numAggs,
-		limit:   (c * 7) / 10,
+		limit:   limit,
 	}
+	if entryCap > 0 {
+		t.keyHashes = make([]uint64, 0, entryCap)
+		t.keyOff = make([]uint32, 0, entryCap)
+		t.keyLen = make([]uint32, 0, entryCap)
+		if numAggs > 0 {
+			t.aggs = make([]typedAggAccum, 0, entryCap*numAggs)
+		}
+	}
+	if arenaCap > 0 {
+		t.keyArena = make([]byte, 0, arenaCap)
+	}
+	return t
+}
+
+func releaseBytesKeyTypedGroupTable(t *bytesKeyTypedGroupTable) {
+	if t == nil || t.approxBytes() > maxPooledBytesKeyTableBytes || cap(t.aggStrArena) > 1<<20 {
+		return
+	}
+	t.keyHashes = t.keyHashes[:0]
+	t.keyOff = t.keyOff[:0]
+	t.keyLen = t.keyLen[:0]
+	t.keyArena = t.keyArena[:0]
+	t.aggs = t.aggs[:0]
+	t.aggStrArena = t.aggStrArena[:0]
+	bytesKeyTypedGroupTablePool.Put(t)
 }
 
 func (t *bytesKeyTypedGroupTable) approxBytes() int64 {
@@ -3331,14 +3468,19 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		nullDistBytes   int64
 
 		// Mode B (string/dict or multi-column key):
-		keys        *bytesKeyTypedGroupTable
-		keysBytes   int64
-		codeCache   []dictCodeCacheEntry
-		curCodeGen  uint32
-		multiKeyBuf []byte
-		selRows     []int
-		lutScratch  []uint8
-		lutScratch2 []uint8
+		keys            *bytesKeyTypedGroupTable
+		keysBytes       int64
+		codeCache       []dictCodeCacheEntry
+		curCodeGen      uint32
+		hasLastDictPart bool
+		lastDictPartGen uint64
+		lastDictPartID  uint64
+		lastDictPartIdx int
+		lastDictLen     int
+		multiKeyBuf     []byte
+		selRows         []int
+		lutScratch      []uint8
+		lutScratch2     []uint8
 	}
 
 	workerStates := make([]*workerDistinctState, workers)
@@ -3403,6 +3545,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 		releaseWorkerStage(ws)
 		releaseWorkerCaches(ws)
+		if ws.keys != nil {
+			releaseBytesKeyTypedGroupTable(ws.keys)
+			ws.keys = nil
+		}
 		if ws.compactorMem > 0 {
 			usedMem.Add(-ws.compactorMem)
 			ws.compactorMem = 0
@@ -3624,11 +3770,15 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 	}
 
+	useZeroCopyGranules := preFilterSpec == nil &&
+		!sameColDictFilter &&
+		!(hasFastFilter && fastFilterHasDictPred(fastFilter))
 	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		ZeroCopyGranules:              useZeroCopyGranules,
 	}
 	if preFilterSpec != nil {
 		scanOpts.PreFilterColumns = preFilterSpec.columns
@@ -3946,9 +4096,23 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						}
 					}
 				}
-				ws.keys = newBytesKeyTypedGroupTable(initKeyCap, numSib)
+				var keyBudget int64
+				if maxMem > 0 {
+					avail := maxMem - usedMem.Load()
+					if avail < 1 {
+						avail = 1
+					}
+					keyBudget = avail / int64(max(workers*2, 2))
+					if keyBudget < 1 {
+						keyBudget = 1
+					}
+				}
+				ws.keys = acquireBytesKeyTypedGroupTable(initKeyCap, numSib, keyBudget)
 				ws.keysBytes = ws.keys.approxBytes()
 				if err := addMem(ws.keysBytes); err != nil {
+					releaseBytesKeyTypedGroupTable(ws.keys)
+					ws.keys = nil
+					ws.keysBytes = 0
 					return err
 				}
 			}
@@ -4324,8 +4488,16 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			if isDictStringColumn(keyCol0, batch.Rows) {
 				dictCodes = keyCol0.DictCodes
 				dictLen = dictColumnLen(keyCol0)
+				sameDictPart := ws.hasLastDictPart &&
+					(batch.Generation != 0 || batch.PartID != 0) &&
+					batch.Generation == ws.lastDictPartGen &&
+					batch.PartID == ws.lastDictPartID &&
+					batch.PartIdx == ws.lastDictPartIdx &&
+					dictLen == ws.lastDictLen
 				if ws.dictPairCache != nil {
-					ws.dictPairCache.nextPart()
+					if !sameDictPart {
+						ws.dictPairCache.nextPart()
+					}
 					dpc = ws.dictPairCache
 				}
 				estRows := batch.Rows
@@ -4333,7 +4505,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					estRows = len(matched)
 				}
 				if dictLen > 0 && filterMode != dictFilterSingleIncl {
-					if cap(ws.codeCache) >= dictLen {
+					if sameDictPart && len(ws.codeCache) == dictLen && ws.curCodeGen != 0 {
+						useDictLUT = true
+					} else if cap(ws.codeCache) >= dictLen {
 						useDictLUT = true
 						ws.codeCache = ws.codeCache[:dictLen]
 						ws.curCodeGen++
@@ -4341,12 +4515,17 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 							clear(ws.codeCache)
 							ws.curCodeGen = 1
 						}
-					} else if (dictLen <= 65536 || estRows*8 >= dictLen) && (maxMem <= 0 || int64(dictLen)*16 <= maxMem/8) {
+					} else if (dictLen <= 65536 || estRows*8 >= dictLen || (useZeroCopyGranules && batch.Granules == 1 && dictLen <= 262144)) && (maxMem <= 0 || int64(dictLen)*16 <= maxMem/8) {
 						useDictLUT = true
 						ws.codeCache = make([]dictCodeCacheEntry, dictLen)
 						ws.curCodeGen = 1
 					}
 				}
+				ws.hasLastDictPart = true
+				ws.lastDictPartGen = batch.Generation
+				ws.lastDictPartID = batch.PartID
+				ws.lastDictPartIdx = batch.PartIdx
+				ws.lastDictLen = dictLen
 			}
 		}
 
@@ -5278,6 +5457,14 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		remap        [][]int32 // remap[wi][localGID] = globalGID (nil when len(activeWorkers) == 1)
 		totalGroups  int
 	)
+	defer func() {
+		for i, st := range shardTbls {
+			if st != nil {
+				releaseBytesKeyTypedGroupTable(st)
+				shardTbls[i] = nil
+			}
+		}
+	}()
 
 	if len(activeWorkers) == 1 {
 		wi := activeWorkers[0]
@@ -5295,7 +5482,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 		}
 		shardTbls = []*bytesKeyTypedGroupTable{ws.keys}
-		totalGroups = len(ws.keys.keyHashes)
+		ws.keys = nil
+		totalGroups = len(shardTbls[0].keyHashes)
 		shardOffsets = []int{0, totalGroups}
 	} else {
 		// Phase 2a: Adaptive L2-resident sharded merge of worker key tables &
@@ -5401,6 +5589,17 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						return
 					}
 					estShardCap := 64
+					var shardBudget int64
+					if maxMem > 0 {
+						avail := maxMem - usedMem.Load()
+						if avail < 1 {
+							avail = 1
+						}
+						shardBudget = avail / int64(max(numKeyShards*2, 2))
+						if shardBudget < 1 {
+							shardBudget = 1
+						}
+					}
 					if useCSR {
 						var shardIn int
 						for _, wi := range activeWorkers {
@@ -5408,17 +5607,24 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						}
 						if shardIn > 0 {
 							estShardCap = pairHashCapForItems(min(shardIn, 1<<18))
-							if maxMem > 0 {
-								estShardCap = 64
-							}
 						}
-					} else if maxMem <= 0 {
+					} else {
 						estShardCap = max(64, min((totalWorkerKeys/numKeyShards)*2, 1<<18))
 					}
+					if shardBudget > 0 {
+						estEntryBytes := int64(42 + numSib*40)
+						maxEntries := int(shardBudget / estEntryBytes)
+						if maxEntries < 64 {
+							estShardCap = 64
+						} else if estShardCap > maxEntries {
+							estShardCap = pairHashCapForItems(maxEntries)
+						}
+					}
 
-					dst := newBytesKeyTypedGroupTable(estShardCap, numSib)
+					dst := acquireBytesKeyTypedGroupTable(estShardCap, numSib, shardBudget)
 					dstBytes := dst.approxBytes()
 					if err := addMem(dstBytes); err != nil {
+						releaseBytesKeyTypedGroupTable(dst)
 						mergeErr.CompareAndSwap(nil, &err)
 						return
 					}
@@ -5500,6 +5706,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					}
 					if nb := dst.approxBytes(); nb > dstBytes {
 						if err := addMem(nb - dstBytes); err != nil {
+							releaseBytesKeyTypedGroupTable(dst)
 							mergeErr.CompareAndSwap(nil, &err)
 							return
 						}
@@ -5534,6 +5741,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				rm[li] += int32(shardOffsets[int((h>>48)&keyShardMask)])
 			}
 			srcAggStrCap := int64(cap(ws.keys.aggStrArena))
+			releaseBytesKeyTypedGroupTable(ws.keys)
 			ws.keys = nil
 			usedMem.Add(-(ws.keysBytes + srcAggStrCap))
 			ws.keysBytes = 0

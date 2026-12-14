@@ -137,14 +137,17 @@ func TestBuildPrebuiltEffectsMultiNamespaceAndOrder(t *testing.T) {
 		t.Fatalf("BuildPrebuiltEffects: %v", err)
 	}
 	defer pb.Release()
-	if len(pb.namespaces) != nsCount {
-		t.Fatalf("namespaces=%d want %d", len(pb.namespaces), nsCount)
+	if gotNS := len(pb.nsRanges); gotNS != nsCount {
+		t.Fatalf("namespaces=%d want %d", gotNS, nsCount)
 	}
-	if len(pb.effects) != len(sorted) {
-		t.Fatalf("effects=%d want %d", len(pb.effects), len(sorted))
+	if pb.effectCount() != len(sorted) {
+		t.Fatalf("effects=%d want %d", pb.effectCount(), len(sorted))
 	}
-	if pb.keyBytes != sizes[0] {
-		t.Fatalf("keyBytes=%d want measured %d", pb.keyBytes, sizes[0])
+	if pb.arenaBytes != sizes[0] {
+		t.Fatalf("arenaBytes=%d want measured %d", pb.arenaBytes, sizes[0])
+	}
+	if gotSizes := pb.PreparationAllocationSizes(65536, 128<<20); gotSizes != sizes {
+		t.Fatalf("PreparationAllocationSizes=%v want MeasurePrebuiltEffects %v", gotSizes, sizes)
 	}
 
 	// Reverse namespace order + duplicate key to verify unsorted fallback matches.
@@ -158,13 +161,103 @@ func TestBuildPrebuiltEffectsMultiNamespaceAndOrder(t *testing.T) {
 		t.Fatalf("BuildPrebuiltEffects unsorted: %v", err)
 	}
 	defer pb2.Release()
-	if len(pb2.namespaces) != nsCount || len(pb2.effects) != len(sorted) {
-		t.Fatalf("unsorted namespaces=%d effects=%d want %d/%d", len(pb2.namespaces), len(pb2.effects), nsCount, len(sorted))
+	if len(pb2.nsRanges) != nsCount || pb2.effectCount() != len(sorted) {
+		t.Fatalf("unsorted namespaces=%d effects=%d want %d/%d", len(pb2.nsRanges), pb2.effectCount(), nsCount, len(sorted))
 	}
-	for i := range pb.effects {
-		if pb.effects[i].namespace != pb2.effects[i].namespace || pb.effects[i].key != pb2.effects[i].key {
-			t.Fatalf("sorted vs unsorted mismatch at %d: %+v vs %+v", i, pb.effects[i], pb2.effects[i])
+	for i := 0; i < pb.effectCount(); i++ {
+		e1 := pb.effectAt(i)
+		e2 := pb2.effectAt(i)
+		if e1.namespace != e2.namespace || e1.key != e2.key {
+			t.Fatalf("sorted vs unsorted mismatch at %d: %+v vs %+v", i, e1, e2)
 		}
+	}
+}
+
+func TestBuildPrebuiltEffectsCompactEdgeCasesAndParity(t *testing.T) {
+	// 1. >40 namespaces (spilling stack scratch), mixed empty keys, duplicates,
+	//    and out-of-order namespaces.
+	const nsCount = 48
+	var raw []Effect
+	for n := nsCount - 1; n >= 0; n-- {
+		ns := Namespace{Kind: CollectionNamespace, Collection: 9, Domain: uint64(n + 1), Interpretation: 1}
+		raw = append(raw, Effect{Namespace: ns, Kind: PointEffect, Key: nil})
+		raw = append(raw, Effect{Namespace: ns, Kind: PointEffect, Key: []byte{0}})
+		raw = append(raw, Effect{Namespace: ns, Kind: PointEffect, Key: []byte{0, 1}})
+		raw = append(raw, Effect{Namespace: ns, Kind: PointEffect, Key: []byte(fmt.Sprintf("k-%02d-b", n))})
+		raw = append(raw, Effect{Namespace: ns, Kind: PointEffect, Key: []byte(fmt.Sprintf("k-%02d-a", n))})
+		raw = append(raw, Effect{Namespace: ns, Kind: PointEffect, Key: []byte(fmt.Sprintf("k-%02d-a", n))}) // duplicate
+	}
+	sizes, ok := MeasurePrebuiltEffects(raw)
+	if !ok {
+		t.Fatal("MeasurePrebuiltEffects failed")
+	}
+	pb, err := BuildPrebuiltEffects(raw)
+	if err != nil || pb == nil {
+		t.Fatalf("BuildPrebuiltEffects: %v", err)
+	}
+	defer pb.Release()
+	if got := pb.PreparationAllocationSizes(65536, 128<<20); got != sizes {
+		t.Fatalf("PreparationAllocationSizes=%v want %v", got, sizes)
+	}
+
+	ref, err := New(4096, 64<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ref.Close()
+	gotH, err := New(4096, 64<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gotH.Close()
+
+	pRef, err := ref.PrepareEffects(nil, nil, false, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pGot, err := gotH.PreparePrebuiltEffects(pb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ref.Install(pRef, 1) || !gotH.Install(pGot, 1) {
+		t.Fatal("Install failed")
+	}
+	for n := 0; n < nsCount; n++ {
+		ns := Namespace{Kind: CollectionNamespace, Collection: 9, Domain: uint64(n + 1), Interpretation: 1}
+		for _, k := range [][]byte{nil, {0}, {0, 1}, []byte(fmt.Sprintf("k-%02d-a", n)), []byte(fmt.Sprintf("k-%02d-b", n)), []byte("missing")} {
+			if ref.PointChangedIn(0, ns, k) != gotH.PointChangedIn(0, ns, k) {
+				t.Fatalf("PointChangedIn(ns=%d, k=%q) mismatch", n, k)
+			}
+		}
+		if ref.RangeChangedIn(0, ns, []byte{0}, []byte{0, 2}) != gotH.RangeChangedIn(0, ns, []byte{0}, []byte{0, 2}) {
+			t.Fatalf("RangeChangedIn(ns=%d) mismatch", n)
+		}
+	}
+
+	// 2. >=64 identical points deduplicating down to <64 (non-bulk Install path
+	//    must mark arenaLeaked so keys stay valid after Release()).
+	dupNS := Namespace{Kind: CollectionNamespace, Collection: 5, Domain: 1, Interpretation: 1}
+	dups := make([]Effect, 80)
+	for i := range dups {
+		dups[i] = Effect{Namespace: dupNS, Kind: PointEffect, Key: []byte("same-key-0123456789abcdef")}
+	}
+	pbDup, err := BuildPrebuiltEffects(dups)
+	if err != nil || pbDup == nil {
+		t.Fatalf("BuildPrebuiltEffects(dups): %v", err)
+	}
+	pDup, err := gotH.PreparePrebuiltEffects(pbDup)
+	if err != nil {
+		t.Fatalf("PreparePrebuiltEffects(dups): %v", err)
+	}
+	if !gotH.Install(pDup, 2) {
+		t.Fatal("Install(dups) failed")
+	}
+	pbDup.Release()
+	if !gotH.PointChangedIn(1, dupNS, []byte("same-key-0123456789abcdef")) {
+		t.Fatal("expected deduplicated point to survive Release()")
+	}
+	if !pbDup.arenaLeaked.Load() {
+		t.Fatal("expected arenaLeaked=true for non-bulk Install of compact PrebuiltEffects")
 	}
 }
 

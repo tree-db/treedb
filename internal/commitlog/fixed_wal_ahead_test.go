@@ -682,6 +682,12 @@ func TestFixedWALAheadRelaxedEarlierOccupancyThreshold(t *testing.T) {
 		if rel <= 0 || rel >= dur {
 			t.Fatalf("capacity=%d: relaxed threshold=%d must be strictly in (0, durable=%d)", capBytes, rel, dur)
 		}
+		if capBytes < 8<<20 && rel > dur/4+1 {
+			t.Fatalf("capacity=%d: relaxed threshold=%d want <=25%% of durable (%d)", capBytes, rel, dur/4+1)
+		}
+		if capBytes >= 8<<20 && rel > dur/8+1 {
+			t.Fatalf("capacity=%d: relaxed threshold=%d want <=12.5%% of durable (%d)", capBytes, rel, dur/8+1)
+		}
 	}
 
 	// Durable writes must keep the existing 50% threshold on 4 MiB containers
@@ -712,7 +718,7 @@ func TestFixedWALAheadRelaxedEarlierOccupancyThreshold(t *testing.T) {
 		}
 	})
 
-	// Relaxed writes must trigger ahead preparation at 25% on 4 MiB and 12.5%
+	// Relaxed writes must trigger ahead preparation at 12.5% on 4 MiB and 6.25%
 	// on pressure-grown >=8 MiB containers while staying idle below threshold.
 	t.Run("relaxed_triggers_earlier_on_4m_and_8m", func(t *testing.T) {
 		j, err := openFixedTestCommandJournal(t.TempDir(), CommandJournalOptions{})
@@ -726,18 +732,18 @@ func TestFixedWALAheadRelaxedEarlierOccupancyThreshold(t *testing.T) {
 		rel4M := fixedWALAheadRelaxedOccupancyThreshold(cap4M)
 		dur4M := fixedWALAheadOccupancyThreshold(cap4M)
 
-		// Single small append well below 25% must not start ahead reserve.
+		// Single small append well below 12.5% must not start ahead reserve.
 		if _, _, err := j.AppendRawKVPointCommandV2ObservedAndFlush(CommandDurabilityRelaxed, 0, RawKVOpSet, key, val, 0, true, false, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		j.mu.Lock()
 		if j.fixedAhead != nil {
 			j.mu.Unlock()
-			t.Fatal("relaxed write started ahead reserve below 25% threshold on 4 MiB container")
+			t.Fatal("relaxed write started ahead reserve below 12.5% threshold on 4 MiB container")
 		}
 		j.mu.Unlock()
 
-		// Crossing 25% (while still <50%) must start ahead reserve on 4 MiB.
+		// Crossing 12.5% (while still <50%) must start ahead reserve on 4 MiB.
 		for j.writer.fixed.physical-fixedWALHeaderSize < rel4M {
 			if _, _, err := j.AppendRawKVPointCommandV2ObservedAndFlush(CommandDurabilityRelaxed, 0, RawKVOpSet, key, val, 0, true, false, nil, nil); err != nil {
 				t.Fatal(err)
@@ -751,7 +757,7 @@ func TestFixedWALAheadRelaxedEarlierOccupancyThreshold(t *testing.T) {
 		}
 		aheadWait(t, j, func(s *fixedWALAheadSlot) bool { return s != nil && s.ready })
 
-		// Pressure-rotate into the 8 MiB container and verify 12.5% trigger.
+		// Pressure-rotate into the 8 MiB container and verify 6.25% trigger.
 		seq := j.segmentSeq
 		for j.segmentSeq == seq {
 			if _, _, err := j.AppendRawKVPointCommandV2ObservedAndFlush(CommandDurabilityRelaxed, 0, RawKVOpSet, key, val, 0, true, false, nil, nil); err != nil {
@@ -767,7 +773,7 @@ func TestFixedWALAheadRelaxedEarlierOccupancyThreshold(t *testing.T) {
 		j.mu.Lock()
 		if j.fixedAhead != nil {
 			j.mu.Unlock()
-			t.Fatal("relaxed write started ahead reserve immediately after rotation (<12.5%)")
+			t.Fatal("relaxed write started ahead reserve immediately after rotation (<6.25%)")
 		}
 		j.mu.Unlock()
 		for j.writer.fixed.physical-fixedWALHeaderSize < rel8M {

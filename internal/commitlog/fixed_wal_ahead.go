@@ -656,26 +656,26 @@ func fixedWALAheadOccupancyThreshold(capacity int64) int64 {
 
 // fixedWALAheadRelaxedOccupancyThreshold returns an earlier occupancy trigger
 // for relaxed-durability streams, which have no foreground fsync convoys to
-// contend with and fill segments much faster than durable streams: 25% on the
-// initial 4 MiB container and 12.5% on pressure-grown >=8 MiB containers.
+// contend with and fill segments much faster than durable streams: 12.5% on
+// the initial 4 MiB container and 6.25% on pressure-grown >=8 MiB containers.
 func fixedWALAheadRelaxedOccupancyThreshold(capacity int64) int64 {
 	usable := capacity - fixedWALHeaderSize
 	if usable <= 0 {
 		return 0
 	}
 	if capacity >= 8<<20 {
-		return (usable + 7) / 8
+		return (usable + 15) / 16
 	}
-	return (usable + 3) / 4
+	return (usable + 7) / 8
 }
 
 // This is reached before an append that still fits, after a rotation's first
 // append drains pending stable rotations, or after a capture flush. Start
 // preparing the successor once occupancy (flushed physical bytes plus any
 // buffered unflushed group-commit bytes) reaches the occupancy threshold (50%
-// on <8 MiB containers and 75% on >=8 MiB containers for durable streams; 25%
-// on <8 MiB and 12.5% on >=8 MiB for relaxed streams), or when fewer than 3
-// additional frames of the incoming size will fit after this append.
+// on <8 MiB containers and 75% on >=8 MiB containers for durable streams;
+// 12.5% on <8 MiB and 6.25% on >=8 MiB for relaxed streams), or when fewer
+// than 3 additional frames of the incoming size will fit after this append.
 // The worker sees only immutable scalars and a duplicated retained parent.
 func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed bool) error {
 	if j.fixedAhead != nil && j.fixedAhead.done {

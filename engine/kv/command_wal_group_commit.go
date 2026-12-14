@@ -13,14 +13,18 @@ import (
 )
 
 const (
-	defaultPublicCommandWALGroupDelay            = 200 * time.Microsecond
-	defaultPublicCommandWALGroupPeerDelay        = 3500 * time.Microsecond
-	defaultPublicCommandWALGroupPeerMaxDelay     = 6 * time.Millisecond
-	defaultPublicCommandWALGroupBulkMinBytes     = 64 << 10
-	defaultPublicCommandWALGroupBulkPeerDelay    = 10 * time.Millisecond
-	defaultPublicCommandWALGroupBulkPeerMaxDelay = 20 * time.Millisecond
-	defaultPublicCommandWALGroupMaxCommits       = 64
-	defaultPublicCommandWALGroupMaxBytes         = 32 << 20
+	defaultPublicCommandWALGroupDelay                    = 200 * time.Microsecond
+	defaultPublicCommandWALGroupPeerDelay                = 3500 * time.Microsecond
+	defaultPublicCommandWALGroupPeerMaxDelay             = 6 * time.Millisecond
+	defaultPublicCommandWALGroupBulkMinBytes             = 64 << 10
+	defaultPublicCommandWALGroupBulkCohortMinBytes       = 4 << 10
+	defaultPublicCommandWALGroupBulkPeerDelay            = 25 * time.Millisecond
+	defaultPublicCommandWALGroupBulkPeerMaxDelay         = 60 * time.Millisecond
+	defaultPublicCommandWALGroupBulkPeerPerPeerDelay     = 10 * time.Millisecond
+	defaultPublicCommandWALGroupBulkPeerAdaptiveMaxDelay = 120 * time.Millisecond
+	defaultPublicCommandWALGroupBulkQueuedGraceDelay     = 2 * time.Millisecond
+	defaultPublicCommandWALGroupMaxCommits               = 64
+	defaultPublicCommandWALGroupMaxBytes                 = 32 << 20
 )
 
 type publicCommandWALGroupCommit struct {
@@ -37,9 +41,11 @@ type publicCommandWALGroupCommit struct {
 	terminalErr              error
 	pendingSingleton         uint64    // an idle mutation can form an immediate one-ticket epoch
 	pendingFirstTicket       uint64    // first ticket belonging to the pending epoch
-	pendingDeadline          time.Time // collection starts at first registration, including prior I/O
-	pendingLastJoin          time.Time // timestamp of the most recent durable join in the pending epoch
-	pendingSealed            bool      // caller-owned aggregate already completed its collection window
+	pendingDeadline           time.Time // collection starts at first registration, including prior I/O
+	pendingLastJoin           time.Time // timestamp of the most recent durable join in the pending epoch
+	pendingQueuedBehindLeader bool      // pending epoch began while a prior physical sync was active
+	pendingBulkCohort         bool      // pending epoch includes a compressed bulk insert cohort commit
+	pendingSealed             bool      // caller-owned aggregate already completed its collection window
 	pendingCount             int
 	pendingCommits           int
 	pendingBarrier           rootpublication.AcceptedTicket // one original FIFO slot for this COW epoch
@@ -53,6 +59,7 @@ type publicCommandWALGroupCommit struct {
 	bulkPeerMinBytes         int
 	bulkPeerDelay            time.Duration
 	bulkPeerMaxDelay         time.Duration
+	bulkQueuedGraceDelay     time.Duration
 	maxCommits               int
 	maxBytes                 int
 	testBeforeSync           func(groupSize int)
@@ -61,6 +68,7 @@ type publicCommandWALGroupCommit struct {
 	testBeforeLeaderWait     func()
 	testBeforeNativeComplete func()
 	durableIntents           atomic.Int64
+	bulkDurableIntents       atomic.Int64
 	leaderWaitingPeer        atomic.Bool
 	publishTicketAtomic      atomic.Uint64
 
@@ -584,6 +592,7 @@ func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, 
 		now = time.Now()
 		group.pendingFirstTicket = ticket
 		group.pendingDeadline = now.Add(group.delay)
+		group.pendingQueuedBehindLeader = group.leaderActive
 	}
 	group.pendingCount++
 	group.pendingSealed = group.pendingSealed || collectionSealed
@@ -593,6 +602,9 @@ func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, 
 			now = time.Now()
 		}
 		group.pendingLastJoin = now
+		if group.bulkDurableIntents.Load() > 0 && bytes >= defaultPublicCommandWALGroupBulkCohortMinBytes {
+			group.pendingBulkCohort = true
+		}
 		if barrier.Valid() {
 			group.pendingBarrier = barrier
 		}
@@ -823,6 +835,8 @@ func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandW
 		group.pendingCount = 0
 		group.pendingDeadline = time.Time{}
 		group.pendingLastJoin = time.Time{}
+		group.pendingQueuedBehindLeader = false
+		group.pendingBulkCohort = false
 		group.pendingSealed = false
 		group.pendingCommits = 0
 		group.pendingBytes = 0
@@ -866,6 +880,9 @@ func (group *publicCommandWALGroupCommit) bulkPeerWaitActiveLocked() bool {
 	if hasPeerOverride && !hasBulkOverride {
 		return false
 	}
+	if group.pendingBulkCohort {
+		return true
+	}
 	bulkMinBytes := group.bulkPeerMinBytes
 	if bulkMinBytes <= 0 {
 		bulkMinBytes = defaultPublicCommandWALGroupBulkMinBytes
@@ -882,6 +899,14 @@ func (group *publicCommandWALGroupCommit) peerWaitLimitsLocked() (peerDelay, pee
 		peerMaxDelay = group.bulkPeerMaxDelay
 		if peerMaxDelay <= 0 {
 			peerMaxDelay = defaultPublicCommandWALGroupBulkPeerMaxDelay
+			if extraPeers := int(group.durableIntents.Load()) + group.pendingCount - 2; extraPeers > 0 {
+				extra := time.Duration(extraPeers) * defaultPublicCommandWALGroupBulkPeerPerPeerDelay
+				if peerMaxDelay+extra > defaultPublicCommandWALGroupBulkPeerAdaptiveMaxDelay {
+					peerMaxDelay = defaultPublicCommandWALGroupBulkPeerAdaptiveMaxDelay
+				} else {
+					peerMaxDelay += extra
+				}
+			}
 		}
 		if peerMaxDelay < peerDelay {
 			peerMaxDelay = peerDelay
@@ -937,6 +962,7 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	immediate := relaxedOnly || group.pendingSealed || (group.pendingCount == 1 && group.pendingSingleton == group.nextTicket && group.durableIntents.Load() == 0)
 	var delay time.Duration
 	var waitingPeer bool
+	var queuedGrace bool
 	var observedCount int
 	var observedBulk bool
 	var waitStart time.Time
@@ -947,26 +973,50 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 			group.delay == defaultPublicCommandWALGroupDelay &&
 			group.testBeforeSync == nil && group.testBeforeLeaderWait == nil &&
 			group.pendingCount < group.maxCommits &&
-			group.pendingBytes < group.maxBytes &&
-			group.durableIntents.Load() > 0 {
-			// In COW mode, concurrent durable producers announce themselves on
-			// durableIntents before entering collection/COW serialization.
-			// When peers are actively in flight, wait up to a bounded sliding
-			// coalescing window (waking immediately once durableIntents drains
-			// to 0) so staggered producers share one fdatasync instead of
-			// fracturing into tiny waves when serial commit work exceeds the
-			// 200us idle delay or a prior fdatasync expired pendingDeadline.
-			observedBulk = group.bulkPeerWaitActiveLocked()
-			peerDelay, peerMaxDelay := group.peerWaitLimitsLocked()
-			if delay < peerDelay {
-				delay = peerDelay
+			group.pendingBytes < group.maxBytes {
+			if group.durableIntents.Load() > 0 {
+				// In COW mode, concurrent durable producers announce themselves on
+				// durableIntents before entering collection/COW serialization.
+				// When peers are actively in flight, wait up to a bounded sliding
+				// coalescing window (waking immediately once durableIntents drains
+				// to 0) so staggered producers share one fdatasync instead of
+				// fracturing into tiny waves when serial commit work exceeds the
+				// 200us idle delay or a prior fdatasync expired pendingDeadline.
+				observedBulk = group.bulkPeerWaitActiveLocked()
+				peerDelay, peerMaxDelay := group.peerWaitLimitsLocked()
+				if delay < peerDelay {
+					delay = peerDelay
+				}
+				if delay > peerMaxDelay {
+					delay = peerMaxDelay
+				}
+				waitingPeer = true
+				observedCount = group.pendingCount
+				waitStart = time.Now()
+			} else if delay <= 0 &&
+				group.pendingQueuedBehindLeader &&
+				group.testAfterRegister == nil &&
+				group.bulkPeerWaitActiveLocked() {
+				// This bulk epoch registered while a prior physical sync was
+				// running, so its initial 200us collection budget expired and
+				// the prior wave's producers just woke up. Grant a brief grace
+				// window so returning peers can re-enter and coalesce back into
+				// one wave instead of permanently splitting out of phase. Solo
+				// writers never register behind an active leader.
+				observedBulk = true
+				peerDelay, _ := group.peerWaitLimitsLocked()
+				delay = group.bulkQueuedGraceDelay
+				if delay <= 0 {
+					delay = defaultPublicCommandWALGroupBulkQueuedGraceDelay
+				}
+				if peerDelay < delay {
+					delay = peerDelay
+				}
+				waitingPeer = true
+				queuedGrace = true
+				observedCount = group.pendingCount
+				waitStart = time.Now()
 			}
-			if delay > peerMaxDelay {
-				delay = peerMaxDelay
-			}
-			waitingPeer = true
-			observedCount = group.pendingCount
-			waitStart = time.Now()
 		} else if delay <= 0 && group.pendingCount == 1 && !group.pendingTriggered &&
 			tdb.cached != nil && tdb.cached.COWMode() &&
 			group.durableIntents.Load() > 0 &&
@@ -981,7 +1031,7 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 		peerDrained := false
 		if waitingPeer {
 			group.leaderWaitingPeer.Store(true)
-			if group.durableIntents.Load() == 0 {
+			if !queuedGrace && group.durableIntents.Load() == 0 {
 				group.leaderWaitingPeer.Store(false)
 				waitingPeer = false
 				peerDrained = true
@@ -1062,12 +1112,13 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 						if group.pendingCount > observedCount && !group.pendingLastJoin.IsZero() {
 							target = group.pendingLastJoin.Add(peerDelay)
 						}
-						if bulkActive && !observedBulk {
+						if queuedGrace || (bulkActive && !observedBulk) {
 							bulkTarget := waitStart.Add(peerDelay)
 							if target.IsZero() || bulkTarget.After(target) {
 								target = bulkTarget
 							}
 						}
+						queuedGrace = false
 						if !target.IsZero() {
 							if target.After(capDeadline) {
 								target = capDeadline
@@ -1166,6 +1217,8 @@ func (group *publicCommandWALGroupCommit) detachPendingLocked() publicCommandWAL
 	group.pendingCount = 0
 	group.pendingDeadline = time.Time{}
 	group.pendingLastJoin = time.Time{}
+	group.pendingQueuedBehindLeader = false
+	group.pendingBulkCohort = false
 	group.pendingSealed = false
 	group.pendingCommits = 0
 	group.pendingBytes = 0

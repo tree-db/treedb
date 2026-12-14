@@ -11,11 +11,13 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	treedb "treedb.dev"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -1610,5 +1612,227 @@ func TestValuePlacement_PerDomainThreshold_ReopenDurability(t *testing.T) {
 	gotDefault, err := reopen.Get(defaultKey)
 	if err != nil || !bytes.Equal(gotDefault, defaultVal) {
 		t.Fatalf("reopen get default mismatch: err=%v", err)
+	}
+}
+
+func scanLeafVLogCodecCounts(t *testing.T, leafDir string) (lz4Frames, zstdFrames, totalBytes int64) {
+	t.Helper()
+	entries, err := os.ReadDir(leafDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, 0
+		}
+		t.Fatalf("ReadDir(%s): %v", leafDir, err)
+	}
+	const recordFlagGrouped byte = 1 << 0
+	var recordHeader [valuelog.HeaderSize]byte
+	var frameHeader [valuelog.FrameHeaderSize]byte
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+			continue
+		}
+		fullPath := filepath.Join(leafDir, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatalf("stat %s: %v", fullPath, err)
+		}
+		size := info.Size()
+		totalBytes += size
+		if size < int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) {
+			continue
+		}
+		f, err := os.Open(fullPath)
+		if err != nil {
+			t.Fatalf("open %s: %v", fullPath, err)
+		}
+		var off int64
+		for off+int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) <= size {
+			if _, err := f.ReadAt(recordHeader[:], off); err != nil {
+				break
+			}
+			if recordHeader[4] != valuelog.Version {
+				break
+			}
+			bodyLen := int64(binary.LittleEndian.Uint32(recordHeader[16:20]))
+			if bodyLen < 0 || off+int64(valuelog.HeaderSize)+bodyLen > size {
+				break
+			}
+			if recordHeader[5]&recordFlagGrouped != 0 && bodyLen >= int64(valuelog.FrameHeaderSize) {
+				if _, err := f.ReadAt(frameHeader[:], off+int64(valuelog.HeaderSize)); err == nil && frameHeader[0] == valuelog.FrameVersion {
+					if frameHeader[1]&valuelog.FrameFlagCompressed != 0 {
+						switch valuelog.BlockCodec(frameHeader[3]) {
+						case valuelog.BlockCodecLZ4:
+							lz4Frames++
+						case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
+							zstdFrames++
+						}
+					}
+				}
+			}
+			off += int64(valuelog.HeaderSize) + bodyLen
+		}
+		_ = f.Close()
+	}
+	return lz4Frames, zstdFrames, totalBytes
+}
+
+func TestCompactStorageFull_CommandWALDurable_SealsAndRepacksLZ4ToZSTD(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online leaf-generation pack promotion unsupported on windows")
+	}
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+	opts.FlushThreshold = 2 << 20
+	opts.DisableBackgroundPrune = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	opts.BackgroundStorageCompactionInterval = -1
+	// Keep 200-byte values inline in outer leaf pages so leaf_vlog carries the
+	// repeat_tail64 payload churn directly.
+	opts.ValueLog.PointerThreshold = 512
+
+	db, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close()
+		}
+	}()
+
+	const totalKeys = 16000
+	makeVal := func(i int, ver byte) []byte {
+		buf := make([]byte, 200)
+		// Structured repeat_tail64: highly compressible repeated prefix + 64-byte tail.
+		copy(buf[:136], bytes.Repeat([]byte("treedb_repeat_tail64_payload_"), 5))
+		for j := 136; j < len(buf); j++ {
+			buf[j] = ver ^ byte((i+j)*7)
+		}
+		binary.BigEndian.PutUint32(buf[136:140], uint32(i))
+		buf[140] = ver
+		return buf
+	}
+
+	writeBatch := func(start, end, step int, ver byte) {
+		t.Helper()
+		const chunk = 2000
+		b := db.NewBatch()
+		inBatch := 0
+		flush := func() {
+			if inBatch == 0 {
+				return
+			}
+			if err := b.Write(); err != nil {
+				_ = b.Close()
+				t.Fatalf("Write: %v", err)
+			}
+			_ = b.Close()
+			b = db.NewBatch()
+			inBatch = 0
+		}
+		for i := start; i < end; i += step {
+			k := fmt.Sprintf("rt64-%08d", i)
+			if err := b.Set([]byte(k), makeVal(i, ver)); err != nil {
+				_ = b.Close()
+				t.Fatalf("Set: %v", err)
+			}
+			inBatch++
+			if inBatch >= chunk {
+				flush()
+			}
+		}
+		flush()
+		_ = b.Close()
+	}
+
+	// Pass 1: initial load.
+	writeBatch(0, totalKeys, 1, 1)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(1): %v", err)
+	}
+	// Pass 2 & 3: churn overwrites so leaf_vlog accumulates dead LZ4 frames + active lane data.
+	writeBatch(0, totalKeys, 2, 2)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(2): %v", err)
+	}
+	writeBatch(0, totalKeys, 3, 3)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(3): %v", err)
+	}
+
+	leafDir := filepath.Join(dir, "leaf_vlog")
+	beforeLZ4, beforeZSTD, beforeBytes := scanLeafVLogCodecCounts(t, leafDir)
+	if beforeLZ4 == 0 || beforeBytes == 0 {
+		t.Fatalf("expected live LZ4 leaf_vlog frames before CompactStorageFull, got lz4=%d zstd=%d bytes=%d", beforeLZ4, beforeZSTD, beforeBytes)
+	}
+
+	stats, err := db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+		Mode: treedb.CompactStorageFull,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage(Full): %v", err)
+	}
+
+	sawSeal := false
+	unsupportedPhases := 0
+	for _, p := range stats.Phases {
+		if p.Name == "seal-current-leaf-generation" && !p.Skipped {
+			sawSeal = true
+		}
+		if p.Status == treedb.CompactStoragePhaseStatusUnsupported {
+			unsupportedPhases++
+		}
+	}
+	if !sawSeal {
+		t.Fatalf("expected seal-current-leaf-generation phase to run in CompactStorageFull; phases=%+v", stats.Phases)
+	}
+	if unsupportedPhases != 0 {
+		t.Fatalf("expected 0 unsupported phases in CompactStorageFull, got %d; phases=%+v", unsupportedPhases, stats.Phases)
+	}
+
+	afterLZ4, afterZSTD, afterBytes := scanLeafVLogCodecCounts(t, leafDir)
+	if afterLZ4 != 0 {
+		t.Fatalf("expected 0 LZ4 frames in leaf_vlog after CompactStorageFull, got lz4=%d zstd=%d (before lz4=%d zstd=%d)", afterLZ4, afterZSTD, beforeLZ4, beforeZSTD)
+	}
+	if afterZSTD == 0 {
+		t.Fatalf("expected ZSTD frames in leaf_vlog after CompactStorageFull, got lz4=%d zstd=%d", afterLZ4, afterZSTD)
+	}
+	savedPct := float64(beforeBytes-afterBytes) * 100 / float64(beforeBytes)
+	t.Logf("CompactStorageFull leaf_vlog: before=(lz4=%d zstd=%d bytes=%d) after=(lz4=%d zstd=%d bytes=%d) saved=%.1f%%",
+		beforeLZ4, beforeZSTD, beforeBytes, afterLZ4, afterZSTD, afterBytes, savedPct)
+	if savedPct < 45.0 {
+		t.Fatalf("expected >= 45%% leaf_vlog space saved, got %.1f%% (before=%d after=%d)", savedPct, beforeBytes, afterBytes)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closed = true
+
+	reopened, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	for i := 0; i < totalKeys; i++ {
+		wantVer := byte(1)
+		if i%2 == 0 {
+			wantVer = 2
+		}
+		if i%3 == 0 {
+			wantVer = 3
+		}
+		k := fmt.Sprintf("rt64-%08d", i)
+		got, err := reopened.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("reopen Get(%q): %v", k, err)
+		}
+		want := makeVal(i, wantVer)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("reopen value mismatch for %q", k)
+		}
 	}
 }

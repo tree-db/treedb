@@ -13,10 +13,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func TestCompactStorageRepairsMissingCurrentLeafGenerationFile(t *testing.T) {
@@ -55,10 +55,10 @@ func TestCompactStorageRepairsMissingCurrentLeafGenerationFile(t *testing.T) {
 	if err := db.publishLeafGenerationState(false); err != nil {
 		t.Fatalf("publishLeafGenerationState: %v", err)
 	}
-	if _, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+	if _, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageQuick}); err != nil {
 		t.Fatalf("CompactStoragePlan with stale missing leaf generation: %v", err)
 	}
-	if _, err := db.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+	if _, err := db.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageQuick}); err != nil {
 		t.Fatalf("CompactStorage with stale missing leaf generation: %v", err)
 	}
 
@@ -4120,4 +4120,68 @@ func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *t
 		verifyKey(fmt.Sprintf("1_seq-%08d", i), 0x33, i)
 	}
 	verifyKey("9_tail-00000042", 0x77, 42)
+}
+
+func TestCompactStorageQuick_DoesNotSealOrForceLZ4ToZSTD(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online leaf-generation pack promotion unsupported on windows")
+	}
+	dir := t.TempDir()
+	openOpts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		ValueLog: ValueLogOptions{
+			Compression:        ValueLogCompressionBlock,
+			BlockCodec:         ValueLogBlockZSTD,
+			AllowOuterLeafZSTD: false,
+			PointerThreshold:   512,
+		},
+	}
+	d, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	defer func() { _ = leafLog.Close() }()
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	leafLog.blockCompression = true
+	leafLog.blockCodec = valuelog.BlockCodecZSTD
+	leafLog.leafBlockCodec = valuelog.BlockCodecLZ4
+	d.SetLeafPageLog(leafLog)
+
+	b := d.NewBatch()
+	val := bytes.Repeat([]byte("quick-lz4-keep-"), 16)
+	for i := 0; i < 4000; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("qk-%06d", i)), val); err != nil {
+			_ = b.Close()
+			t.Fatalf("Set: %v", err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		_ = b.Close()
+		t.Fatalf("Write: %v", err)
+	}
+	_ = b.Close()
+
+	stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageQuick})
+	if err != nil {
+		t.Fatalf("CompactStorage(Quick): %v", err)
+	}
+	for _, p := range stats.Phases {
+		if p.Name == "seal-current-leaf-generation" {
+			t.Fatalf("CompactStorageQuick must not run seal-current-leaf-generation; phases=%+v", stats.Phases)
+		}
+	}
+	for _, pack := range stats.LeafGenerationPacks {
+		if pack.Ran {
+			t.Fatalf("CompactStorageQuick must not force LZ4->ZSTD repack on unsealed/zero-dead generation; pack=%+v", pack)
+		}
+	}
 }

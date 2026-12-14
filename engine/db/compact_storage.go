@@ -13,14 +13,14 @@ import (
 	"sync"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 )
 
 // CompactStorageMode selects how aggressively CompactStorage should reclaim
@@ -1008,7 +1008,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 
 	compactLeafPackCreatedFileIDs := make(map[uint32]struct{})
 	var compactLeafPackPlanState compactStorageLeafPackPlanState
-	if opts.Mode == CompactStorageExhaustive {
+	if opts.Mode != CompactStorageQuick {
 		sealedCurrent := false
 		if err := db.runCompactStoragePhase(&stats, "seal-current-leaf-generation", func() error {
 			var err error
@@ -1609,7 +1609,7 @@ func (db *DB) compactStorageVacuumIndexOnlineWithOwner(ctx context.Context, lock
 	}
 	// CompactStorage uses success as proof of replacement before releasing
 	// its leaf guard. A pristine online attempt cannot supply that proof.
-	stats, err := db.vacuumIndexOnlineWithStats(ctx, lockMaintenance)
+	stats, err := db.vacuumIndexOnlineWithStatsForced(ctx, lockMaintenance)
 	if err == nil && !stats.WorkCompleted {
 		return errVacuumRequiresTwoSlots
 	}
@@ -1998,6 +1998,7 @@ func compactStorageLeafPackFromPlanOptions(opts CompactStorageOptions, protected
 		out.consolidateSmallGenerationMaxBytes = compactStorageFullConsolidateSmallGenMaxBytes
 		out.consolidateSmallGenerationMinCount = compactStorageFullConsolidateSmallGenMinCount
 		out.consolidateSmallGenerationStandaloneCount = compactStorageFullConsolidateSmallGenStandaloneCount
+		out.repackCodecUpgradeToZSTD = true
 	}
 	if !out.Force && out.MinExpectedReclaimBytes == 0 && out.MinExpectedReclaimRatioPPM == 0 && out.MinReclaimPerByteCopiedPPM == 0 {
 		out.MinReclaimPerByteCopiedPPM = leafGenerationPackDefaultMinReclaimPerByteCopiedPPM
@@ -2216,6 +2217,7 @@ func compactStorageFilterIgnoredLeafPackPlan(plan LeafGenerationPlan, opts LeafG
 	out.CandidateBytesToCopy = 0
 	out.CandidateLivePages = 0
 	out.ConsolidationCandidates = 0
+	out.CodecUpgradeCandidates = 0
 	for _, gen := range plan.Candidates {
 		if _, ignored := ignoredGenerationIDs[gen.GenerationID]; ignored {
 			continue
@@ -2231,6 +2233,9 @@ func compactStorageFilterIgnoredLeafPackPlan(plan LeafGenerationPlan, opts LeafG
 			gen.BytesTotal >= opts.consolidateSmallGenerationMinBytes &&
 			gen.BytesTotal <= opts.consolidateSmallGenerationMaxBytes {
 			out.ConsolidationCandidates++
+		}
+		if gen.CodecUpgradeEligible {
+			out.CodecUpgradeCandidates++
 		}
 	}
 	out.ExpectedReclaimBytes = out.CandidateBytesDead

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/mvccadmission"
-	"treedb.dev/internal/transactionowner"
 	"io"
 	"path/filepath"
 	"runtime"
@@ -13,30 +11,32 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"treedb.dev/internal/mvccadmission"
+	"treedb.dev/internal/transactionowner"
 	"unsafe"
 
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/internal/freelist"
+	"golang.org/x/sys/cpu"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/compression"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/keyupdate"
+	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/lifecycle"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/template"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/zipper"
-	"golang.org/x/sys/cpu"
 )
 
 const (
@@ -346,6 +346,8 @@ type DB struct {
 	vacuumOnlineAttemptID  atomic.Uint64
 	vacuumOnlineLast       atomic.Pointer[VacuumOnlineStats]
 	vacuumOnlinePhase      atomic.Value // string
+	lastVacuumedRoot       atomic.Pointer[vacuumRootStamp]
+	vacuumNoopSkips        atomic.Uint64
 	// Package-private deterministic hooks for online-vacuum concurrency tests.
 	vacuumCollectionClonePageHook    func(vacuumCollectionClonePhase, uint64)
 	vacuumSystemTreePageHook         func(uint64)

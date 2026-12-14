@@ -13,9 +13,9 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func TestOpenBackendWithCachedLeafLog_CompactStorageNoDeletedFDs(t *testing.T) {
@@ -272,6 +272,26 @@ func TestOpenBackendWithCachedLeafLog_CompactStorageNoDeletedFDs(t *testing.T) {
 			t.Fatalf("cycle %d CompactStorage: %v", cycle, err)
 		}
 
+		// Collect identities of all currently live files under dir so Linux
+		// filesystems (ext4/tmpfs) that recycle a freed inode for a newly
+		// created leaf_vlog/index/value_vlog file during later compaction
+		// phases are not mistaken for stale observers of the unlinked file.
+		liveIdentities := make(map[rootpublication.StableIdentity]string)
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || d == nil || d.IsDir() {
+				return nil
+			}
+			f, openErr := os.Open(p)
+			if openErr != nil {
+				return nil
+			}
+			if id, idErr := rootpublication.StableIdentityFromFile(f); idErr == nil {
+				liveIdentities[id] = p
+			}
+			_ = f.Close()
+			return nil
+		})
+
 		registry := backend.ValueLogIdentityPinRegistry()
 		deletedInodes := make(map[segmentInode]string)
 		var staleObservers uint64
@@ -281,6 +301,9 @@ func TestOpenBackendWithCachedLeafLog_CompactStorageNoDeletedFDs(t *testing.T) {
 				deletedCount++
 				if seg.hasInode {
 					deletedInodes[seg.inode] = seg.path
+				}
+				if _, recycled := liveIdentities[seg.identity]; recycled {
+					continue
 				}
 				if obs := registry.ObserverCount(seg.identity); obs != 0 {
 					staleObservers += obs

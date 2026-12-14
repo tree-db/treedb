@@ -28,6 +28,7 @@ type LeafGenerationPackFromPlanOptions struct {
 	consolidateSmallGenerationMaxBytes        int64
 	consolidateSmallGenerationMinCount        int
 	consolidateSmallGenerationStandaloneCount int
+	repackCodecUpgradeToZSTD                  bool
 }
 
 func leafGenerationPackFromPlanPlanOptions(opts LeafGenerationPackFromPlanOptions) LeafGenerationPlanOptions {
@@ -43,6 +44,7 @@ func leafGenerationPackFromPlanPlanOptions(opts LeafGenerationPackFromPlanOption
 		consolidateSmallGenerationMaxBytes:        opts.consolidateSmallGenerationMaxBytes,
 		consolidateSmallGenerationMinCount:        opts.consolidateSmallGenerationMinCount,
 		consolidateSmallGenerationStandaloneCount: opts.consolidateSmallGenerationStandaloneCount,
+		repackCodecUpgradeToZSTD:                  opts.repackCodecUpgradeToZSTD,
 	}
 }
 
@@ -55,6 +57,7 @@ func leafGenerationPackFromPlanSelectOptions(opts LeafGenerationPackFromPlanOpti
 		MaxBytesToCopy:             opts.MaxBytesToCopy,
 		MinReclaimPerByteCopiedPPM: opts.MinReclaimPerByteCopiedPPM,
 		allowZeroDeadConsolidation: opts.consolidateSmallGenerationMaxBytes > 0,
+		allowCodecUpgradeRepack:    opts.repackCodecUpgradeToZSTD,
 	}
 }
 

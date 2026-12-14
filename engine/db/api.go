@@ -8,11 +8,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/valuelog"
 	publiciterator "treedb.dev/engine/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -1045,6 +1045,7 @@ func (db *DB) StatsWithCapacity(capacity int) map[string]string {
 	stats["treedb.profile.bench_unsafe"] = fmt.Sprintf("%t", db.resolvedProfile == ProfileBenchUnsafe)
 	stats["treedb.profile.deprecated_alias"] = string(db.deprecatedProfileAlias)
 	stats["treedb.vacuum_online.last_phase"] = db.VacuumOnlinePhase()
+	stats["treedb.vacuum.noop_skips"] = fmt.Sprintf("%d", db.vacuumNoopSkips.Load())
 
 	snap := db.AcquireSnapshot()
 	if snap == nil || snap.idx == nil || snap.state == nil {

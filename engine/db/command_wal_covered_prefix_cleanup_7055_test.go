@@ -38,15 +38,30 @@ func openRelaxedCommandWAL7055DB(t *testing.T, dir string) (*DB, Options) {
 	return d, opts
 }
 
-func seedRelaxedCommandWALRange7055(t *testing.T, d *DB, startBatch, numBatches, keysPerBatch int, fill byte) []byte {
+func relaxedCommandWAL7055TestValue(fill byte, keyIdx int) []byte {
+	// Generate deterministic incompressible bytes so each 16-key batch triggers
+	// 64 KiB WAL segment rotation even with RawKVBatch WAL compression enabled.
+	val := make([]byte, 1024)
+	state := (uint64(fill) << 56) ^ (uint64(keyIdx+1) * 0x9e3779b97f4a7c15) ^ 0x13198a2e03707344
+	for off := 0; off < len(val); off += 8 {
+		state += 0x9e3779b97f4a7c15
+		z := state
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		binary.LittleEndian.PutUint64(val[off:off+8], z^(z>>31))
+	}
+	return val
+}
+
+func seedRelaxedCommandWALRange7055(t *testing.T, d *DB, startBatch, numBatches, keysPerBatch int, fill byte) {
 	t.Helper()
-	val := bytes.Repeat([]byte{fill}, 1024)
 	for batchIdx := startBatch; batchIdx < startBatch+numBatches; batchIdx++ {
 		b := d.NewBatch()
 		for i := 0; i < keysPerBatch; i++ {
+			idx := batchIdx*keysPerBatch + i
 			var k [8]byte
-			binary.BigEndian.PutUint64(k[:], uint64(batchIdx*keysPerBatch+i))
-			if err := b.Set(k[:], val); err != nil {
+			binary.BigEndian.PutUint64(k[:], uint64(idx))
+			if err := b.Set(k[:], relaxedCommandWAL7055TestValue(fill, idx)); err != nil {
 				t.Fatalf("Set: %v", err)
 			}
 		}
@@ -57,7 +72,6 @@ func seedRelaxedCommandWALRange7055(t *testing.T, d *DB, startBatch, numBatches,
 			t.Fatalf("Close batch %d: %v", batchIdx, err)
 		}
 	}
-	return val
 }
 
 func waitForDurableRootThroughVisible7055(t *testing.T, d *DB) uint64 {
@@ -204,12 +218,12 @@ func TestPrepareCommandWALCoveredPrefixCleanupSkipsCoveredRotatedSegmentsWhenFro
 	const firstBatches = 16
 	const secondBatches = 6
 
-	valA := seedRelaxedCommandWALRange7055(t, d, 0, firstBatches, keysPerBatch, 'a')
+	seedRelaxedCommandWALRange7055(t, d, 0, firstBatches, keysPerBatch, 'a')
 	durableAppliedLSN := waitForDurableRootThroughVisible7055(t, d)
 
 	// Advance the command-WAL frontier strictly past durableAppliedLSN so
 	// frontier > durableAppliedLSN (matching concurrent post-frontier writes).
-	valB := seedRelaxedCommandWALRange7055(t, d, firstBatches, secondBatches, keysPerBatch, 'b')
+	seedRelaxedCommandWALRange7055(t, d, firstBatches, secondBatches, keysPerBatch, 'b')
 	frontier := d.CommandWALNextLSN() - 1
 	if frontier <= durableAppliedLSN {
 		t.Fatalf("expected frontier (%d) > durableAppliedLSN (%d)", frontier, durableAppliedLSN)
@@ -296,9 +310,9 @@ func TestPrepareCommandWALCoveredPrefixCleanupSkipsCoveredRotatedSegmentsWhenFro
 		if err != nil {
 			t.Fatalf("Get(%d): %v", idx, err)
 		}
-		want := valA
+		want := relaxedCommandWAL7055TestValue('a', idx)
 		if idx >= firstBatches*keysPerBatch {
-			want = valB
+			want = relaxedCommandWAL7055TestValue('b', idx)
 		}
 		if !bytes.Equal(got, want) {
 			t.Fatalf("Get(%d) value mismatch", idx)
@@ -572,8 +586,6 @@ func TestPrepareCommandWALCoveredPrefixCleanupCrashRecoveryWithTornSkippedSegmen
 			skippedPath := filepath.Join(WALDirPath(crashDir), skippedSegBase)
 			tc.damage(t, skippedPath)
 
-			valA := bytes.Repeat([]byte{crash7055ValueAFill}, 1024)
-			valB := bytes.Repeat([]byte{crash7055ValueBFill}, 1024)
 			crashOpts := Options{
 				Dir:                             crashDir,
 				Durability:                      DurabilityWALOnRelaxed,
@@ -598,9 +610,9 @@ func TestPrepareCommandWALCoveredPrefixCleanupCrashRecoveryWithTornSkippedSegmen
 					_ = reopened.Close()
 					t.Fatalf("Get(%d) after crash reopen: %v", idx, err)
 				}
-				want := valA
+				want := relaxedCommandWAL7055TestValue(crash7055ValueAFill, idx)
 				if idx >= crash7055FirstBatches*crash7055KeysPerBatch {
-					want = valB
+					want = relaxedCommandWAL7055TestValue(crash7055ValueBFill, idx)
 				}
 				if !bytes.Equal(got, want) {
 					_ = reopened.Close()
@@ -617,11 +629,13 @@ func TestPrepareCommandWALCoveredPrefixCleanupCrashRecoveryWithTornSkippedSegmen
 				t.Fatalf("second Open(crashDir): %v", err)
 			}
 			defer reopened2.Close()
+			lastIdx := (crash7055FirstBatches+secondBatches)*crash7055KeysPerBatch - 1
 			var checkKey [8]byte
-			binary.BigEndian.PutUint64(checkKey[:], uint64((crash7055FirstBatches+secondBatches)*crash7055KeysPerBatch-1))
+			binary.BigEndian.PutUint64(checkKey[:], uint64(lastIdx))
+			wantLast := relaxedCommandWAL7055TestValue(crash7055ValueBFill, lastIdx)
 			got, err := reopened2.Get(checkKey[:])
-			if err != nil || !bytes.Equal(got, valB) {
-				t.Fatalf("second reopen final key err=%v match=%v", err, bytes.Equal(got, valB))
+			if err != nil || !bytes.Equal(got, wantLast) {
+				t.Fatalf("second reopen final key err=%v match=%v", err, bytes.Equal(got, wantLast))
 			}
 		})
 	}

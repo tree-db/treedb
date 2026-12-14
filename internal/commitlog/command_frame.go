@@ -12,9 +12,9 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 )
@@ -32,7 +32,15 @@ const (
 	rawKVZeroBatchPayloadV2               = uint16(2)
 	rawKVZeroBatchPayloadV3               = uint16(3)
 	rawKVBatchPayloadVersionWithRevisions = uint16(4)
+	rawKVBatchPayloadVersionMinLZ         = uint16(5)
+	rawKVBatchPayloadVersionS2            = uint16(6)
 	rawKVBatchHeaderSize                  = 2 + 4
+	rawKVBatchCompressedHeaderSize        = 2 + 4
+	rawKVBatchCompressMinBytes            = 16 << 10
+	rawKVBatchCompressMaxBytes            = 128 << 20
+	rawKVBatchCompressProbeMinBytes       = 256 << 10
+	rawKVBatchCompressProbeWindowBytes    = 32 << 10
+	rawKVBatchMinLZLevel                  = minlz.LevelFastestSIMD
 	rawKVZeroBatchHeaderSize              = 2 + 4 + 4
 	rawKVOpHeaderSize                     = 1 + 4 + 4
 	rawKVOpRevisionHeaderSize             = rawKVOpHeaderSize + 8
@@ -2798,7 +2806,214 @@ func EncodeRawKVBatchPayloadScanWithHint(scan func(func(RawKVOperation) error) e
 	return builder.Payload(), nil
 }
 
+// RawKVBatchCompressedScratchCap returns the destination slice capacity needed
+// by CompressRawKVBatchPayloadTo to compress a raw payload of rawLen bytes
+// without allocating a temporary output buffer, or 0 when rawLen is outside
+// the compression gate [16 KiB, 128 MiB].
+func RawKVBatchCompressedScratchCap(rawLen int) int {
+	if rawLen < rawKVBatchCompressMinBytes || rawLen > rawKVBatchCompressMaxBytes {
+		return 0
+	}
+	var maxComp int
+	if rawLen <= minlz.MaxBlockSize {
+		maxComp = minlz.MaxEncodedLen(rawLen)
+	} else {
+		maxComp = s2.MaxEncodedLen(rawLen)
+	}
+	if maxComp <= 0 {
+		return 0
+	}
+	return rawKVBatchCompressedHeaderSize + maxComp
+}
+
+func rawKVBatchPayloadProbeCompressible(scratch, raw []byte) bool {
+	const win = rawKVBatchCompressProbeWindowBytes
+	if len(raw) < rawKVBatchCompressProbeMinBytes {
+		return true
+	}
+	maxComp := minlz.MaxEncodedLen(win)
+	if maxComp <= 0 {
+		return true
+	}
+	probeDst := scratch
+	if len(probeDst) < maxComp {
+		probeDst = make([]byte, maxComp)
+	} else {
+		probeDst = probeDst[:maxComp]
+	}
+	offsets := [3]int{0, (len(raw) - win) / 2, len(raw) - win}
+	threshold := win - win/16
+	for _, off := range offsets {
+		comp := minlz.TryEncode(probeDst, raw[off:off+win], minlz.LevelFastest)
+		if len(comp) > 0 && len(comp) <= threshold {
+			return true
+		}
+	}
+	return false
+}
+
+// CompressRawKVBatchPayloadTo optionally wraps an uncompressed RawKVBatch
+// payload (v1..v4) into a compressed RawKVBatch sub-version while keeping the
+// outer PayloadFormatRawKVBatchV1/V2 unchanged. Payloads outside
+// [16 KiB, 128 MiB] or failing to save at least 12.5% return (raw, false).
+// dst must not alias raw; when cap(dst) >= RawKVBatchCompressedScratchCap(len(raw))
+// compression writes directly into dst without allocating.
+func CompressRawKVBatchPayloadTo(dst, raw []byte) (out []byte, compressed bool) {
+	if len(raw) < rawKVBatchCompressMinBytes || len(raw) > rawKVBatchCompressMaxBytes {
+		return raw, false
+	}
+	version := binary.LittleEndian.Uint16(raw[0:2])
+	switch version {
+	case rawKVBatchPayloadVersion,
+		rawKVZeroBatchPayloadV2,
+		rawKVZeroBatchPayloadV3,
+		rawKVBatchPayloadVersionWithRevisions:
+	default:
+		return raw, false
+	}
+	maxSavedLen := len(raw) - len(raw)/8
+	if maxSavedLen <= rawKVBatchCompressedHeaderSize {
+		return raw, false
+	}
+	var scratch []byte
+	if cap(dst) > rawKVBatchCompressedHeaderSize {
+		scratch = dst[rawKVBatchCompressedHeaderSize:cap(dst)]
+	}
+	if !rawKVBatchPayloadProbeCompressible(scratch, raw) {
+		return raw, false
+	}
+	if len(raw) <= minlz.MaxBlockSize {
+		maxComp := minlz.MaxEncodedLen(len(raw))
+		if maxComp <= 0 {
+			return raw, false
+		}
+		needed := rawKVBatchCompressedHeaderSize + maxComp
+		var buf []byte
+		if cap(dst) >= needed {
+			buf = dst[:needed]
+		} else {
+			buf = make([]byte, needed)
+		}
+		compDst := buf[rawKVBatchCompressedHeaderSize:needed]
+		comp := minlz.TryEncode(compDst, raw, rawKVBatchMinLZLevel)
+		if len(comp) == 0 {
+			return raw, false
+		}
+		outLen := rawKVBatchCompressedHeaderSize + len(comp)
+		if outLen > maxSavedLen {
+			return raw, false
+		}
+		out = buf[:outLen]
+		if &comp[0] != &out[rawKVBatchCompressedHeaderSize] {
+			copy(out[rawKVBatchCompressedHeaderSize:], comp)
+		}
+		binary.LittleEndian.PutUint16(out[0:2], rawKVBatchPayloadVersionMinLZ)
+		binary.LittleEndian.PutUint32(out[2:6], uint32(len(raw)))
+		return out, true
+	}
+	maxComp := s2.MaxEncodedLen(len(raw))
+	if maxComp <= 0 {
+		return raw, false
+	}
+	needed := rawKVBatchCompressedHeaderSize + maxComp
+	var buf []byte
+	if cap(dst) >= needed {
+		buf = dst[:needed]
+	} else {
+		buf = make([]byte, needed)
+	}
+	compDst := buf[rawKVBatchCompressedHeaderSize:needed]
+	comp := s2.Encode(compDst, raw)
+	if len(comp) == 0 {
+		return raw, false
+	}
+	outLen := rawKVBatchCompressedHeaderSize + len(comp)
+	if outLen > maxSavedLen {
+		return raw, false
+	}
+	out = buf[:outLen]
+	if &comp[0] != &out[rawKVBatchCompressedHeaderSize] {
+		copy(out[rawKVBatchCompressedHeaderSize:], comp)
+	}
+	binary.LittleEndian.PutUint16(out[0:2], rawKVBatchPayloadVersionS2)
+	binary.LittleEndian.PutUint32(out[2:6], uint32(len(raw)))
+	return out, true
+}
+
+// decompressRawKVBatchPayload unpacks a compressed RawKVBatch sub-version into
+// a freshly allocated owned buffer so callers of ScanRawKVBatchPayload* that
+// retain visited slices past callback return remain memory-safe. Uncompressed
+// payloads are returned unchanged.
+func decompressRawKVBatchPayload(payload []byte) ([]byte, error) {
+	if len(payload) < rawKVBatchHeaderSize {
+		return nil, ErrCorrupt
+	}
+	version := binary.LittleEndian.Uint16(payload[0:2])
+	if version != rawKVBatchPayloadVersionMinLZ && version != rawKVBatchPayloadVersionS2 {
+		return payload, nil
+	}
+	if len(payload) < rawKVBatchCompressedHeaderSize {
+		return nil, ErrCorrupt
+	}
+	rawLen := binary.LittleEndian.Uint32(payload[2:6])
+	if rawLen < rawKVBatchHeaderSize {
+		return nil, ErrCorrupt
+	}
+	if uint64(rawLen) > rawKVBatchCompressMaxBytes {
+		return nil, ErrRecordTooLarge
+	}
+	body := payload[rawKVBatchCompressedHeaderSize:]
+	if len(body) == 0 {
+		return nil, ErrCorrupt
+	}
+	var (
+		raw []byte
+		err error
+	)
+	switch version {
+	case rawKVBatchPayloadVersionMinLZ:
+		if rawLen > minlz.MaxBlockSize {
+			return nil, ErrCorrupt
+		}
+		isMLZ, decodedLen, mlzErr := minlz.IsMinLZ(body)
+		if mlzErr != nil || !isMLZ || decodedLen != int(rawLen) {
+			return nil, ErrCorrupt
+		}
+		dst := make([]byte, int(rawLen))
+		raw, err = minlz.Decode(dst, body)
+	case rawKVBatchPayloadVersionS2:
+		decodedLen, s2Err := s2.DecodedLen(body)
+		if s2Err != nil || decodedLen != int(rawLen) {
+			return nil, ErrCorrupt
+		}
+		dst := make([]byte, int(rawLen))
+		raw, err = s2.Decode(dst, body)
+	default:
+		return nil, ErrCommandWALUnsupportedVersion
+	}
+	if err != nil || len(raw) != int(rawLen) {
+		return nil, ErrCorrupt
+	}
+	innerVersion := binary.LittleEndian.Uint16(raw[0:2])
+	switch innerVersion {
+	case rawKVBatchPayloadVersion,
+		rawKVZeroBatchPayloadV2,
+		rawKVZeroBatchPayloadV3,
+		rawKVBatchPayloadVersionWithRevisions:
+		return raw, nil
+	case rawKVBatchPayloadVersionMinLZ, rawKVBatchPayloadVersionS2:
+		return nil, ErrCorrupt
+	default:
+		return nil, ErrCommandWALUnsupportedVersion
+	}
+}
+
 func DecodeRawKVBatchPayload(payload []byte) ([]RawKVOperation, error) {
+	raw, err := decompressRawKVBatchPayload(payload)
+	if err != nil {
+		return nil, err
+	}
+	payload = raw
 	if err := validateRawKVBatchPayload(payload); err != nil {
 		return nil, err
 	}
@@ -2885,6 +3100,14 @@ func ScanRawKVBatchRIDs(payload []byte, visit func(rid uint64) error) error {
 		return ErrCorrupt
 	}
 	version := binary.LittleEndian.Uint16(payload[0:2])
+	if version == rawKVBatchPayloadVersionMinLZ || version == rawKVBatchPayloadVersionS2 {
+		raw, err := decompressRawKVBatchPayload(payload)
+		if err != nil {
+			return err
+		}
+		payload = raw
+		version = binary.LittleEndian.Uint16(payload[0:2])
+	}
 	if version == rawKVZeroBatchPayloadV2 || version == rawKVZeroBatchPayloadV3 {
 		return scanRawKVZeroBatchPayload(payload, nil)
 	}
@@ -2904,6 +3127,14 @@ func ScanRawKVBatchPayloadWithRevision(payload []byte, visit func(op RawKVOp, ke
 		return ErrCorrupt
 	}
 	version := binary.LittleEndian.Uint16(payload[0:2])
+	if version == rawKVBatchPayloadVersionMinLZ || version == rawKVBatchPayloadVersionS2 {
+		raw, err := decompressRawKVBatchPayload(payload)
+		if err != nil {
+			return err
+		}
+		payload = raw
+		version = binary.LittleEndian.Uint16(payload[0:2])
+	}
 	if version == rawKVZeroBatchPayloadV2 || version == rawKVZeroBatchPayloadV3 {
 		if visit == nil {
 			return scanRawKVZeroBatchPayload(payload, nil)

@@ -184,6 +184,19 @@ type ColumnarBatchScanOptions struct {
 	// decoded only for the kept granules and fn receives only those granules.
 	PreFilterColumns []string
 	PreFilter        func(workerID int, batch *ProjectedColumnBatch, keepGranules []bool) (anyMatch bool, err error)
+	// PreFilterGranule enables zero-copy granule-at-a-time PREWHERE filtering
+	// over PreFilterColumns (mutually exclusive with PreFilter). When the column
+	// block cache is active and columns are cache-borrowable and aligned (with
+	// IncludeDocIDs == false), ScanProjectedColumnsParallel evaluates
+	// PreFilterGranule directly over borrowed immutable cached granule slices
+	// (zero memmove, zero makeslice) and only lazily decodes payload
+	// dictionaries and borrows payload granule slices for granules where
+	// PreFilterGranule returns keep == true, then invokes fn per surviving
+	// granule. Callbacks must treat all slices in batch as strictly read-only
+	// and must not retain them past callback return. When zero-copy granule
+	// borrowing is unavailable, ScanProjectedColumnsParallel transparently falls
+	// back to the part-level PREWHERE path while preserving exact row parity.
+	PreFilterGranule func(workerID int, batch *ProjectedColumnBatch) (keep bool, err error)
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
@@ -316,7 +329,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		resolvedFields[i] = f
 	}
 
+	if opts.PreFilter != nil && opts.PreFilterGranule != nil {
+		return ColumnarBatchScanStats{}, errors.New("collections: cannot specify both PreFilter and PreFilterGranule")
+	}
 	hasPreFilter := opts.PreFilter != nil
+	hasPreFilterGranule := opts.PreFilterGranule != nil
+	hasAnyPreFilter := hasPreFilter || hasPreFilterGranule
 	var (
 		preNames         []string
 		preFields        []TypedStorageField
@@ -327,7 +345,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		finalFromPre     []int
 		finalFromPayload []int
 	)
-	if hasPreFilter {
+	if hasAnyPreFilter {
 		preNames = make([]string, len(opts.PreFilterColumns))
 		preFields = make([]TypedStorageField, len(opts.PreFilterColumns))
 		preIdxByName := make(map[string]int, len(opts.PreFilterColumns))
@@ -478,7 +496,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 	var dictModes map[string]typedColumnAdapterDictionaryMode
 	var payloadDictModes map[string]typedColumnAdapterDictionaryMode
-	if hasPreFilter {
+	if hasAnyPreFilter {
 		for i, f := range preFields {
 			if projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
 				if dictModes == nil {
@@ -499,6 +517,8 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 	hasStringZonePred := false
 	hasNonStringZonePred := false
+	var stringZonePreds []ColumnZonePredicate
+	var nonStringZonePreds []ColumnZonePredicate
 	for _, zp := range opts.ZonePredicates {
 		if zp.IsString {
 			if f, ok := fieldByName[zp.Column]; ok && projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
@@ -514,8 +534,10 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				dictModes[name] = m
 				hasStringZonePred = true
 			}
+			stringZonePreds = append(stringZonePreds, zp)
 		} else {
 			hasNonStringZonePred = true
+			nonStringZonePreds = append(nonStringZonePreds, zp)
 		}
 	}
 	hasStringTopKBound := false
@@ -534,7 +556,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			hasStringTopKBound = true
 		}
 	}
-	if hasPreFilter {
+	if hasAnyPreFilter {
 		for i, f := range payloadFields {
 			if projectedColumnKindForValueType(f.ValueType) != ProjectedColumnString {
 				continue
@@ -559,9 +581,14 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		SchemaVersion:   uint32(view.FullConfig.SchemaHash),
 		DictionaryModes: payloadDictModes,
 	}
+	schemaCtx, err := newTypedColumnAdapterProjectedSchemaContext(adapterOpts)
+	if err != nil {
+		return ColumnarBatchScanStats{PartsTotal: int64(totalParts)}, err
+	}
 
 	blockCache := activeColumnBlockCache()
 	allowBlockCache := blockCache != nil && readIntegrity != ColumnAssetReadIntegritySkipChecksums
+	allowHeaderMetaCache := readIntegrity != ColumnAssetReadIntegritySkipChecksums && view.ColumnAssetRootDir != ""
 	cleanRootDir := ""
 	if view.ColumnAssetRootDir != "" {
 		cleanRootDir = filepath.Clean(view.ColumnAssetRootDir)
@@ -627,33 +654,6 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 	}
 
-	type projectedWorkerState struct {
-		rc                            columnPhysicalAssetReadCache
-		rawScratch                    []byte
-		physScratch                   []byte
-		docIDArena                    []byte
-		docIDs                        [][]byte
-		batchScratch                  typedColumnProjectedBatchScratch
-		scanDst                       map[string][]int64
-		scanColNames                  []string
-		batch                         ProjectedColumnBatch
-		zcBatch                       ProjectedColumnBatch
-		preBatchScratch               typedColumnProjectedBatchScratch
-		preScanDst                    map[string][]int64
-		preScanColNames               []string
-		preBatch                      ProjectedColumnBatch
-		payloadBatch                  ProjectedColumnBatch
-		compactScratch                []typedColumnProjectedColumnScratch
-		prePhysBlocks                 []int
-		preBlockGranules              []int
-		preGranuleRowOffsets          []int
-		preGranulePhysicalFirstRows   []int
-		preKeepGranules               []bool
-		finalKeepBlock                []bool
-		finalGranuleRowOffsets        []int
-		finalGranulePhysicalFirstRows []int
-		allBlocksTrue                 []bool
-	}
 	newWorkerState := func() (*projectedWorkerState, error) {
 		rc, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
 		if err != nil {
@@ -661,37 +661,30 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 		rc.returnViews = true
 		scanCap := len(resolvedNames)
-		if hasPreFilter {
+		if hasAnyPreFilter {
 			scanCap = len(payloadNames)
 		}
-		ws := &projectedWorkerState{
-			rc:      rc,
-			scanDst: make(map[string][]int64, scanCap),
-			batch: ProjectedColumnBatch{
-				Columns: make([]ProjectedColumnSlice, len(resolvedNames)),
-			},
-		}
-		ws.batchScratch.skipStringDict = opts.SkipStringDictMaterialization
-		ws.batchScratch.skipDictBytes = opts.SkipDictBytesMaterialization
-		ws.batchScratch.populateDictRuneLens = opts.PopulateDictRuneLens
-		if opts.ZeroCopyGranules && !hasPreFilter && !opts.IncludeDocIDs {
-			ws.zcBatch = ProjectedColumnBatch{
-				Columns: make([]ProjectedColumnSlice, len(resolvedNames)),
-			}
-		}
-		if hasPreFilter {
-			ws.preBatchScratch.skipStringDict = opts.SkipStringDictMaterialization
-			ws.preBatchScratch.skipDictBytes = opts.SkipDictBytesMaterialization
-			ws.preBatchScratch.populateDictRuneLens = opts.PopulateDictRuneLens
-			ws.preScanDst = make(map[string][]int64, len(preNames))
-			ws.preBatch = ProjectedColumnBatch{
-				Columns: make([]ProjectedColumnSlice, len(preNames)),
-			}
-			ws.payloadBatch = ProjectedColumnBatch{
-				Columns: make([]ProjectedColumnSlice, len(payloadNames)),
-			}
-		}
+		ws := acquireProjectedWorkerState(
+			rc,
+			scanCap,
+			len(resolvedNames),
+			len(preNames),
+			len(payloadNames),
+			opts.ZeroCopyGranules && !hasPreFilter && !opts.IncludeDocIDs,
+			hasAnyPreFilter,
+			hasPreFilterGranule,
+			opts.SkipStringDictMaterialization,
+			opts.SkipDictBytesMaterialization,
+			opts.PopulateDictRuneLens,
+		)
 		return ws, nil
+	}
+	releaseWorkerState := func(ws *projectedWorkerState) {
+		if ws == nil {
+			return
+		}
+		_ = ws.rc.close()
+		releaseProjectedWorkerState(ws)
 	}
 	processTask := func(workerID int, ws *projectedWorkerState, task projectedScanPartTask) bool {
 		if cancelFlag.Load() || ctx.Err() != nil {
@@ -715,21 +708,64 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 		partKey, partCacheable := columnBlockPartKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
 		cacheable := allowBlockCache && partCacheable
+		metaCacheable := allowHeaderMetaCache && partCacheable
 
-		parsed, err := typedColumnAdapterParseProjectedPartMetadataCached(adapterOpts, view.ColumnAssetRootDir, task.typedRef.Ref, raw, opts.IncludeDocIDs && hasSortKey, cacheable)
+		parsed, err := typedColumnAdapterParseProjectedPartMetadataCachedWithSchema(
+			adapterOpts,
+			schemaCtx,
+			view.ColumnAssetRootDir,
+			task.typedRef.Ref,
+			raw,
+			opts.IncludeDocIDs && hasSortKey,
+			metaCacheable,
+			&ws.reusePart,
+		)
 		if err != nil {
 			setErr(fmt.Errorf("collections: columnar scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 			return false
 		}
 		part, rowCount, granuleCount := parsed.part, parsed.rowCount, parsed.granuleCount
 
-		// Evaluate header/ColumnStats zone predicates and dynamic Top-K bounds
-		// BEFORE decoding any dictionary section payload.
-		if (hasNonStringZonePred || opts.TopKBound != nil) &&
-			!typedColumnAdapterPartMatchesZone(part, opts.ZonePredicates, opts.TopKBound, topKNullsLast) {
+		// Evaluate header/ColumnStats non-string zone predicates and dynamic
+		// non-string Top-K bounds BEFORE decoding any dictionary section payload.
+		var nonStringTopK *ColumnTopKBound
+		if opts.TopKBound != nil && !opts.TopKBound.IsString {
+			nonStringTopK = opts.TopKBound
+		}
+		if (hasNonStringZonePred || nonStringTopK != nil) &&
+			!typedColumnAdapterPartMatchesZone(part, nonStringZonePreds, nonStringTopK, topKNullsLast) {
 			partsPruned.Add(1)
 			granulesPruned.Add(int64(granuleCount))
 			return true
+		}
+
+		var keepBlock []bool
+		preDictBlockPruned := false
+		var activeTopKForBlocks *ColumnTopKBound
+		if opts.EnableTopKGranulePruning && opts.TopKBound != nil && opts.TopKBound.hasActiveBound() {
+			activeTopKForBlocks = opts.TopKBound
+		}
+		// When dictionary decode is needed, run non-string granule-level pruning
+		// first so parts whose granules fail non-string predicates (e.g.
+		// CounterID = 62) skip dictionary decoding entirely.
+		if len(dictModes) > 0 && visState == nil && !opts.IncludeDocIDs {
+			var preDictTopK *ColumnTopKBound
+			if activeTopKForBlocks != nil && !activeTopKForBlocks.IsString {
+				preDictTopK = activeTopKForBlocks
+			}
+			if hasNonStringZonePred || preDictTopK != nil {
+				mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, nonStringZonePreds, preDictTopK, topKNullsLast, nil, ws.zoneKeepBlock)
+				preDictBlockPruned = true
+				if active {
+					ws.zoneKeepBlock = mask
+					if keptBlocks == 0 {
+						partsPruned.Add(1)
+						granulesPruned.Add(int64(granuleCount))
+						return true
+					}
+					keepBlock = mask
+				}
+			}
 		}
 
 		if len(dictModes) > 0 {
@@ -737,7 +773,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				setErr(fmt.Errorf("collections: columnar scan dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 				return false
 			}
-			if (hasStringZonePred || hasStringTopKBound) && !typedColumnAdapterPartMatchesZone(part, opts.ZonePredicates, opts.TopKBound, topKNullsLast) {
+			var stringTopK *ColumnTopKBound
+			if hasStringTopKBound {
+				stringTopK = opts.TopKBound
+			}
+			if (hasStringZonePred || stringTopK != nil) && !typedColumnAdapterPartMatchesZone(part, stringZonePreds, stringTopK, topKNullsLast) {
 				partsPruned.Add(1)
 				granulesPruned.Add(int64(granuleCount))
 				return true
@@ -767,11 +807,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			if opts.IncludeDocIDs {
 				ws.batch.DocIDs = partVis.DocumentIDs
 			}
-			if cap(ws.batch.Visible) < rowCount {
-				ws.batch.Visible = make([]bool, rowCount)
+			if cap(ws.visibleBuf) < rowCount {
+				ws.visibleBuf = make([]bool, rowCount)
 			} else {
-				ws.batch.Visible = ws.batch.Visible[:rowCount]
+				ws.visibleBuf = ws.visibleBuf[:rowCount]
 			}
+			ws.batch.Visible = ws.visibleBuf
 			visCount = 0
 			for r := 0; r < rowCount; r++ {
 				v := partVis.rowVisible(r)
@@ -787,24 +828,104 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 		}
 
-		var keepBlock []bool
-		var activeTopKForBlocks *ColumnTopKBound
 		if opts.EnableTopKGranulePruning && opts.TopKBound != nil && opts.TopKBound.hasActiveBound() {
 			activeTopKForBlocks = opts.TopKBound
 		}
-		if (len(opts.ZonePredicates) > 0 || activeTopKForBlocks != nil) && visState == nil && !opts.IncludeDocIDs {
-			mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopK(part, opts.ZonePredicates, activeTopKForBlocks, topKNullsLast)
-			if active {
-				if keptBlocks == 0 {
-					partsPruned.Add(1)
-					granulesPruned.Add(int64(granuleCount))
-					return true
+		if visState == nil && !opts.IncludeDocIDs {
+			if preDictBlockPruned {
+				if hasStringZonePred || activeTopKForBlocks != nil {
+					mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, stringZonePreds, activeTopKForBlocks, topKNullsLast, keepBlock, ws.zoneKeepBlock)
+					if active {
+						ws.zoneKeepBlock = mask
+						if keptBlocks == 0 {
+							partsPruned.Add(1)
+							granulesPruned.Add(int64(granuleCount))
+							return true
+						}
+						keepBlock = mask
+					}
 				}
-				keepBlock = mask
+			} else if len(opts.ZonePredicates) > 0 || activeTopKForBlocks != nil {
+				mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMaskWithTopKInto(part, opts.ZonePredicates, activeTopKForBlocks, topKNullsLast, nil, ws.zoneKeepBlock)
+				if active {
+					ws.zoneKeepBlock = mask
+					if keptBlocks == 0 {
+						partsPruned.Add(1)
+						granulesPruned.Add(int64(granuleCount))
+						return true
+					}
+					keepBlock = mask
+				}
 			}
 		}
 
-		if hasPreFilter {
+		if hasPreFilterGranule && !opts.IncludeDocIDs && cacheable && len(preNames) > 0 {
+			zcPreRes, err := typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
+				&parsed,
+				payloadAdapterOpts,
+				preNames,
+				preFields,
+				payloadNames,
+				payloadFields,
+				resolvedNames,
+				finalFromPre,
+				finalFromPayload,
+				keepBlock,
+				rowCount,
+				ws.batch.Visible,
+				ws.batch,
+				&ws.zcPreBatch,
+				&ws.zcBatch,
+				&ws.zcPayloadCols,
+				blockCache,
+				partKey,
+				cacheable,
+				&ws.preBatchScratch,
+				&ws.batchScratch,
+				&cancelFlag,
+				workerID,
+				opts.PreFilterGranule,
+				fn,
+			)
+			if zcPreRes.used {
+				if err != nil {
+					setErr(err)
+					return false
+				}
+				if zcPreRes.anyMatched || zcPreRes.rowsScanned > 0 {
+					rowsScanned.Add(zcPreRes.rowsScanned)
+					visibleRows.Add(zcPreRes.visibleRows)
+					granulesScanned.Add(zcPreRes.granulesScanned)
+					if zcPreRes.granulesPruned > 0 {
+						granulesPruned.Add(zcPreRes.granulesPruned)
+					}
+					if zcPreRes.preFilterGranulesPruned > 0 {
+						preFilterGranulesPruned.Add(zcPreRes.preFilterGranulesPruned)
+					}
+					partsScanned.Add(1)
+				} else {
+					partsPruned.Add(1)
+					preFilterPartsPruned.Add(1)
+					granulesPruned.Add(int64(granuleCount))
+					if zcPreRes.preFilterGranulesPruned > 0 {
+						preFilterGranulesPruned.Add(zcPreRes.preFilterGranulesPruned)
+					}
+				}
+				if cancelFlag.Load() || ctx.Err() != nil {
+					if ctx.Err() != nil {
+						setErr(ctx.Err())
+					}
+					return false
+				}
+				return true
+			}
+			if err != nil {
+				setErr(err)
+				return false
+			}
+		}
+
+		if hasAnyPreFilter {
 			// Determine whether sub-part block pruning is valid across the union
 			// of prefilter and projected columns so both phases stay row-aligned.
 			canSubPrune := false
@@ -831,7 +952,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 							testMask = ws.allBlocksTrue
 						}
 						allowNullableSubPrune := cacheable && blockCache != nil && blockCache.enabled()
-						if okPrune, keptRows, _, decGranules := typedColumnAdapterCanPruneBlocksForProjectedScanWithNullable(part, unionNames, unionFields, testMask, allowNullableSubPrune); okPrune {
+						if okPrune, keptRows, _, decGranules := typedColumnAdapterCanPruneBlocksForProjectedScanOpts(part, unionNames, unionFields, testMask, allowNullableSubPrune, true); okPrune {
 							canSubPrune = true
 							preSurvivingRows = keptRows
 							preSurvivingGranules = decGranules
@@ -890,9 +1011,56 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				ws.preBatch.Granules = preSurvivingGranules
 			}
 
-			anyMatch, err := opts.PreFilter(workerID, &ws.preBatch, preKeepGranules)
-			if err != nil {
-				setErr(err)
+			var (
+				anyMatch bool
+				preErr   error
+			)
+			if hasPreFilter {
+				anyMatch, preErr = opts.PreFilter(workerID, &ws.preBatch, preKeepGranules)
+			} else if len(preKeepGranules) > 0 && len(preGranuleRowOffsets) == len(preKeepGranules)+1 {
+				if cap(ws.zcPreBatch.Columns) < len(ws.preBatch.Columns) {
+					ws.zcPreBatch.Columns = make([]ProjectedColumnSlice, len(ws.preBatch.Columns))
+				} else {
+					ws.zcPreBatch.Columns = ws.zcPreBatch.Columns[:len(ws.preBatch.Columns)]
+				}
+				ws.zcPreBatch.PartIdx = ws.preBatch.PartIdx
+				ws.zcPreBatch.Generation = ws.preBatch.Generation
+				ws.zcPreBatch.PartID = ws.preBatch.PartID
+				ws.zcPreBatch.DocIDs = nil
+				for g := 0; g < len(preKeepGranules); g++ {
+					start, end := preGranuleRowOffsets[g], preGranuleRowOffsets[g+1]
+					for ci := range ws.preBatch.Columns {
+						ws.zcPreBatch.Columns[ci] = sliceProjectedColumnRange(ws.preBatch.Columns[ci], start, end)
+					}
+					ws.zcPreBatch.Rows = end - start
+					ws.zcPreBatch.Granules = ws.preBlockGranules[g]
+					if ws.preBatch.Visible != nil {
+						ws.zcPreBatch.Visible = ws.preBatch.Visible[start:end]
+					} else {
+						ws.zcPreBatch.Visible = nil
+					}
+					ws.preBatchScratch.zcRowOffsets[0] = 0
+					ws.preBatchScratch.zcRowOffsets[1] = end - start
+					ws.preBatchScratch.zcPhysFirst[0] = preGranulePhysicalFirstRows[g]
+					ws.zcPreBatch.GranuleRowOffsets = ws.preBatchScratch.zcRowOffsets[:]
+					ws.zcPreBatch.GranulePhysicalFirstRows = ws.preBatchScratch.zcPhysFirst[:]
+					keep, err := opts.PreFilterGranule(workerID, &ws.zcPreBatch)
+					if err != nil {
+						preErr = err
+						break
+					}
+					preKeepGranules[g] = keep
+					if keep {
+						anyMatch = true
+					}
+				}
+				clear(ws.zcPreBatch.Columns)
+				ws.zcPreBatch.Visible = nil
+			} else {
+				anyMatch, preErr = opts.PreFilterGranule(workerID, &ws.preBatch)
+			}
+			if preErr != nil {
+				setErr(preErr)
 				return false
 			}
 			keptBlockCount := 0
@@ -1155,9 +1323,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	// the full worker pool.
 	var seedWS *projectedWorkerState
 	defer func() {
-		if seedWS != nil {
-			_ = seedWS.rc.close()
-		}
+		releaseWorkerState(seedWS)
 	}()
 	if canPrePruneTopK && len(tasks) > 1 {
 		if opts.TopKBound.hasActiveBound() {
@@ -1220,7 +1386,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						return
 					}
 				}
-				defer func() { _ = ws.rc.close() }()
+				defer releaseWorkerState(ws)
 
 				for {
 					if cancelFlag.Load() || ctx.Err() != nil {
@@ -1261,9 +1427,293 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	return stats, nil
 }
 
+const (
+	maxPooledProjectedScalarElems = 2 << 20 // 16 MiB cap for []int64 / []float64
+	maxPooledProjectedBoolElems   = 4 << 20 // 4 MiB cap for []bool
+	maxPooledProjectedCols        = 32
+)
+
+type projectedWorkerState struct {
+	rc                            columnPhysicalAssetReadCache
+	rawScratch                    []byte
+	physScratch                   []byte
+	docIDArena                    []byte
+	docIDs                        [][]byte
+	visibleBuf                    []bool
+	zoneKeepBlock                 []bool
+	reusePart                     typedColumnAdapterPart
+	batchScratch                  typedColumnProjectedBatchScratch
+	scanDst                       map[string][]int64
+	scanColNames                  []string
+	batch                         ProjectedColumnBatch
+	zcBatch                       ProjectedColumnBatch
+	zcPreBatch                    ProjectedColumnBatch
+	zcPayloadCols                 []ProjectedColumnSlice
+	preBatchScratch               typedColumnProjectedBatchScratch
+	preScanDst                    map[string][]int64
+	preScanColNames               []string
+	preBatch                      ProjectedColumnBatch
+	payloadBatch                  ProjectedColumnBatch
+	compactScratch                []typedColumnProjectedColumnScratch
+	prePhysBlocks                 []int
+	preBlockGranules              []int
+	preGranuleRowOffsets          []int
+	preGranulePhysicalFirstRows   []int
+	preKeepGranules               []bool
+	finalKeepBlock                []bool
+	finalGranuleRowOffsets        []int
+	finalGranulePhysicalFirstRows []int
+	allBlocksTrue                 []bool
+}
+
+var projectedWorkerStatePool = sync.Pool{
+	New: func() any {
+		return &projectedWorkerState{}
+	},
+}
+
+func resetPooledColumnScratchSlice(cols []typedColumnProjectedColumnScratch) []typedColumnProjectedColumnScratch {
+	if len(cols) > maxPooledProjectedCols {
+		return nil
+	}
+	for i := range cols {
+		c := &cols[i]
+		if cap(c.int64s) > maxPooledProjectedScalarElems {
+			c.int64s = nil
+		} else {
+			c.int64s = c.int64s[:0]
+		}
+		if cap(c.float64s) > maxPooledProjectedScalarElems {
+			c.float64s = nil
+		} else {
+			c.float64s = c.float64s[:0]
+		}
+		if cap(c.bools) > maxPooledProjectedBoolElems {
+			c.bools = nil
+		} else {
+			c.bools = c.bools[:0]
+		}
+		if cap(c.valid) > maxPooledProjectedBoolElems {
+			c.valid = nil
+		} else {
+			c.valid = c.valid[:0]
+		}
+		if cap(c.missing) > maxPooledProjectedBoolElems {
+			c.missing = nil
+		} else {
+			c.missing = c.missing[:0]
+		}
+		// Never retain pointer-bearing or dictionary slices across queries.
+		c.strings = nil
+		c.bytes = nil
+		c.dict = nil
+		c.dictBytes = nil
+		c.dictArena = nil
+		c.dictOffsets = nil
+	}
+	return cols
+}
+
+func resetPooledBatchScratch(s *typedColumnProjectedBatchScratch) {
+	s.cols = resetPooledColumnScratchSlice(s.cols)
+	clear(s.zcCols)
+	s.zcCols = s.zcCols[:0]
+	clear(s.zcPartCols)
+	s.zcPartCols = s.zcPartCols[:0]
+	s.zcColIDs = s.zcColIDs[:0]
+	if cap(s.i64Scratch) > maxPooledProjectedScalarElems {
+		s.i64Scratch = nil
+	} else {
+		s.i64Scratch = s.i64Scratch[:0]
+	}
+	if cap(s.u32Scratch) > maxPooledProjectedScalarElems {
+		s.u32Scratch = nil
+	} else {
+		s.u32Scratch = s.u32Scratch[:0]
+	}
+	if cap(s.f32Scratch) > maxPooledProjectedScalarElems {
+		s.f32Scratch = nil
+	} else {
+		s.f32Scratch = s.f32Scratch[:0]
+	}
+	if cap(s.f64Scratch) > maxPooledProjectedScalarElems {
+		s.f64Scratch = nil
+	} else {
+		s.f64Scratch = s.f64Scratch[:0]
+	}
+	if cap(s.boolScratch) > maxPooledProjectedBoolElems {
+		s.boolScratch = nil
+	} else {
+		s.boolScratch = s.boolScratch[:0]
+	}
+	if cap(s.nullScratch) > maxPooledProjectedBoolElems {
+		s.nullScratch = nil
+	} else {
+		s.nullScratch = s.nullScratch[:0]
+	}
+	if cap(s.defScratch) > maxPooledProjectedBoolElems {
+		s.defScratch = nil
+	} else {
+		s.defScratch = s.defScratch[:0]
+	}
+	s.skipStringDict = false
+	s.skipDictBytes = false
+	s.populateDictRuneLens = false
+}
+
+func acquireProjectedWorkerState(
+	rc columnPhysicalAssetReadCache,
+	scanCap int,
+	resolvedLen int,
+	preLen int,
+	payloadLen int,
+	needZCBatch bool,
+	hasAnyPreFilter bool,
+	hasPreFilterGranule bool,
+	skipStringDict bool,
+	skipDictBytes bool,
+	populateDictRuneLens bool,
+) *projectedWorkerState {
+	ws := projectedWorkerStatePool.Get().(*projectedWorkerState)
+	ws.rc = rc
+	if ws.scanDst == nil {
+		ws.scanDst = make(map[string][]int64, scanCap)
+	}
+	if cap(ws.batch.Columns) < resolvedLen {
+		ws.batch.Columns = make([]ProjectedColumnSlice, resolvedLen)
+	} else {
+		ws.batch.Columns = ws.batch.Columns[:resolvedLen]
+		clear(ws.batch.Columns)
+	}
+	ws.batchScratch.skipStringDict = skipStringDict
+	ws.batchScratch.skipDictBytes = skipDictBytes
+	ws.batchScratch.populateDictRuneLens = populateDictRuneLens
+	if needZCBatch || hasPreFilterGranule {
+		if cap(ws.zcBatch.Columns) < resolvedLen {
+			ws.zcBatch.Columns = make([]ProjectedColumnSlice, resolvedLen)
+		} else {
+			ws.zcBatch.Columns = ws.zcBatch.Columns[:resolvedLen]
+			clear(ws.zcBatch.Columns)
+		}
+	}
+	if hasAnyPreFilter {
+		ws.preBatchScratch.skipStringDict = skipStringDict
+		ws.preBatchScratch.skipDictBytes = skipDictBytes
+		ws.preBatchScratch.populateDictRuneLens = populateDictRuneLens
+		if ws.preScanDst == nil {
+			ws.preScanDst = make(map[string][]int64, preLen)
+		}
+		if cap(ws.preBatch.Columns) < preLen {
+			ws.preBatch.Columns = make([]ProjectedColumnSlice, preLen)
+		} else {
+			ws.preBatch.Columns = ws.preBatch.Columns[:preLen]
+			clear(ws.preBatch.Columns)
+		}
+		if cap(ws.payloadBatch.Columns) < payloadLen {
+			ws.payloadBatch.Columns = make([]ProjectedColumnSlice, payloadLen)
+		} else {
+			ws.payloadBatch.Columns = ws.payloadBatch.Columns[:payloadLen]
+			clear(ws.payloadBatch.Columns)
+		}
+	}
+	return ws
+}
+
+func releaseProjectedWorkerState(ws *projectedWorkerState) {
+	if ws == nil {
+		return
+	}
+	ws.rc = columnPhysicalAssetReadCache{}
+	// Never retain mmap views or scratch from read cache across queries.
+	ws.rawScratch = nil
+	ws.physScratch = nil
+	ws.docIDArena = nil
+	ws.docIDs = nil
+	ws.reusePart = typedColumnAdapterPart{}
+	if cap(ws.visibleBuf) > maxPooledProjectedBoolElems {
+		ws.visibleBuf = nil
+	} else {
+		ws.visibleBuf = ws.visibleBuf[:0]
+	}
+	clear(ws.batch.Columns)
+	ws.batch.Visible = nil
+	ws.batch.DocIDs = nil
+	ws.batch.GranuleRowOffsets = nil
+	ws.batch.GranulePhysicalFirstRows = nil
+	clear(ws.zcBatch.Columns)
+	ws.zcBatch.Visible = nil
+	ws.zcBatch.DocIDs = nil
+	ws.zcBatch.GranuleRowOffsets = nil
+	ws.zcBatch.GranulePhysicalFirstRows = nil
+	clear(ws.zcPreBatch.Columns)
+	ws.zcPreBatch.Visible = nil
+	ws.zcPreBatch.DocIDs = nil
+	ws.zcPreBatch.GranuleRowOffsets = nil
+	ws.zcPreBatch.GranulePhysicalFirstRows = nil
+	clear(ws.zcPayloadCols)
+	clear(ws.preBatch.Columns)
+	ws.preBatch.Visible = nil
+	ws.preBatch.DocIDs = nil
+	ws.preBatch.GranuleRowOffsets = nil
+	ws.preBatch.GranulePhysicalFirstRows = nil
+	clear(ws.payloadBatch.Columns)
+	ws.payloadBatch.Visible = nil
+	ws.payloadBatch.DocIDs = nil
+	ws.payloadBatch.GranuleRowOffsets = nil
+	ws.payloadBatch.GranulePhysicalFirstRows = nil
+	clear(ws.scanDst)
+	clear(ws.preScanDst)
+	ws.scanColNames = ws.scanColNames[:0]
+	ws.preScanColNames = ws.preScanColNames[:0]
+	resetPooledBatchScratch(&ws.batchScratch)
+	resetPooledBatchScratch(&ws.preBatchScratch)
+	ws.compactScratch = resetPooledColumnScratchSlice(ws.compactScratch)
+	ws.zoneKeepBlock = ws.zoneKeepBlock[:0]
+	ws.prePhysBlocks = ws.prePhysBlocks[:0]
+	ws.preBlockGranules = ws.preBlockGranules[:0]
+	ws.preGranuleRowOffsets = ws.preGranuleRowOffsets[:0]
+	ws.preGranulePhysicalFirstRows = ws.preGranulePhysicalFirstRows[:0]
+	ws.preKeepGranules = ws.preKeepGranules[:0]
+	ws.finalKeepBlock = ws.finalKeepBlock[:0]
+	ws.finalGranuleRowOffsets = ws.finalGranuleRowOffsets[:0]
+	ws.finalGranulePhysicalFirstRows = ws.finalGranulePhysicalFirstRows[:0]
+	ws.allBlocksTrue = ws.allBlocksTrue[:0]
+	projectedWorkerStatePool.Put(ws)
+}
+
+func sliceProjectedColumnRange(src ProjectedColumnSlice, start, end int) ProjectedColumnSlice {
+	dst := src
+	if src.Int64s != nil {
+		dst.Int64s = src.Int64s[start:end]
+	}
+	if src.Float64s != nil {
+		dst.Float64s = src.Float64s[start:end]
+	}
+	if src.Bools != nil {
+		dst.Bools = src.Bools[start:end]
+	}
+	if src.Strings != nil {
+		dst.Strings = src.Strings[start:end]
+	}
+	if src.Bytes != nil {
+		dst.Bytes = src.Bytes[start:end]
+	}
+	if src.DictCodes != nil {
+		dst.DictCodes = src.DictCodes[start:end]
+	}
+	if src.Valid != nil {
+		dst.Valid = src.Valid[start:end]
+	}
+	if src.Missing != nil {
+		dst.Missing = src.Missing[start:end]
+	}
+	return dst
+}
+
 // compactProjectedColumnSlice narrows a prefilter-decoded ProjectedColumnSlice
 // to only the granules marked true in keepGranules without mutating src.
-// When exactly one granule is kept, it sub-slices src directly with zero copies.
+// When the kept granules form a single contiguous run (including keptCount == 1),
+// it sub-slices src directly with zero copies and zero allocations.
 func compactProjectedColumnSlice(
 	src ProjectedColumnSlice,
 	granuleRowOffsets []int,
@@ -1272,40 +1722,20 @@ func compactProjectedColumnSlice(
 	totalKeptRows int,
 	scratch *typedColumnProjectedColumnScratch,
 ) ProjectedColumnSlice {
-	dst := src
-	if keptCount == 1 {
-		for g, keep := range keepGranules {
-			if !keep {
-				continue
-			}
-			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
-			if src.Int64s != nil {
-				dst.Int64s = src.Int64s[start:end]
-			}
-			if src.Float64s != nil {
-				dst.Float64s = src.Float64s[start:end]
-			}
-			if src.Bools != nil {
-				dst.Bools = src.Bools[start:end]
-			}
-			if src.Strings != nil {
-				dst.Strings = src.Strings[start:end]
-			}
-			if src.Bytes != nil {
-				dst.Bytes = src.Bytes[start:end]
-			}
-			if src.DictCodes != nil {
-				dst.DictCodes = src.DictCodes[start:end]
-			}
-			if src.Valid != nil {
-				dst.Valid = src.Valid[start:end]
-			}
-			if src.Missing != nil {
-				dst.Missing = src.Missing[start:end]
-			}
-			return dst
+	firstG, lastG := -1, -1
+	for g, keep := range keepGranules {
+		if !keep {
+			continue
 		}
+		if firstG < 0 {
+			firstG = g
+		}
+		lastG = g
 	}
+	if firstG >= 0 && lastG-firstG+1 == keptCount {
+		return sliceProjectedColumnRange(src, granuleRowOffsets[firstG], granuleRowOffsets[lastG+1])
+	}
+	dst := src
 	if src.Int64s != nil {
 		buf := scratch.int64s
 		if cap(buf) < totalKeptRows {
@@ -1898,11 +2328,23 @@ func populateAndOrderProjectedPartTasksByZone(
 
 				// Nullable dictionary string column: inspect block granule headers for
 				// exact NullCount + DefaultCount so NULLS FIRST/LAST is exact.
-				cp, cpErr := typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
-					IncludeRowLocators:       false,
-					ValidateRowLocators:      false,
-					IncludeAggregateMetadata: false,
-				})
+				var (
+					cp    *typedcolumn.ColumnPart
+					cpErr error
+				)
+				if headerCacheable {
+					var meta *cachedColumnPartMeta
+					_, meta, _, cpErr = lookupOrParseColumnPartMetaCached(view.ColumnAssetRootDir, ref, raw)
+					if meta != nil {
+						cp = meta.part
+					}
+				} else {
+					cp, cpErr = typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
+						IncludeRowLocators:       false,
+						ValidateRowLocators:      false,
+						IncludeAggregateMetadata: false,
+					})
+				}
 				if cpErr != nil {
 					return rawScratch, fmt.Errorf("collections: columnar nullable string zone map decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, cpErr)
 				}
@@ -1968,18 +2410,30 @@ func populateAndOrderProjectedPartTasksByZone(
 			// Fallback for nullable integer columns whose min/max, NullCount,
 			// and DefaultCount (missing rows) live in block granule headers
 			// rather than ColumnStats.Int64.
-			if len(image.Bytes) == 0 {
-				var parseErr error
-				image, parseErr = typedcolumn.ParseColumnPartImage(raw)
-				if parseErr != nil {
-					return rawScratch, fmt.Errorf("collections: columnar zone map parse generation=%d part_id=%d: %w", ref.Generation, ref.PartID, parseErr)
+			var (
+				cp    *typedcolumn.ColumnPart
+				cpErr error
+			)
+			if headerCacheable {
+				var meta *cachedColumnPartMeta
+				image, meta, _, cpErr = lookupOrParseColumnPartMetaCached(view.ColumnAssetRootDir, ref, raw)
+				if meta != nil {
+					cp = meta.part
 				}
+			} else {
+				if len(image.Bytes) == 0 {
+					var parseErr error
+					image, parseErr = typedcolumn.ParseColumnPartImage(raw)
+					if parseErr != nil {
+						return rawScratch, fmt.Errorf("collections: columnar zone map parse generation=%d part_id=%d: %w", ref.Generation, ref.PartID, parseErr)
+					}
+				}
+				cp, cpErr = typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
+					IncludeRowLocators:       false,
+					ValidateRowLocators:      false,
+					IncludeAggregateMetadata: false,
+				})
 			}
-			cp, cpErr := typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
-				IncludeRowLocators:       false,
-				ValidateRowLocators:      false,
-				IncludeAggregateMetadata: false,
-			})
 			if cpErr != nil {
 				return rawScratch, fmt.Errorf("collections: columnar zone map decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, cpErr)
 			}

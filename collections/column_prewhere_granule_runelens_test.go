@@ -455,6 +455,26 @@ func TestTypedColumnAdapterComputeBlockMask_StringRangeAndPredicates(t *testing.
 			preds:    []ColumnZonePredicate{{Column: "opt_date", Op: ColumnZoneOpNeq, IsString: true, StrVal: "2013-07-05"}},
 			wantKept: []int{0, 1, 2, 3, 4, 5, 6, 7},
 		},
+		{
+			name:     "nullable_negated_lt_must_not_prune",
+			preds:    []ColumnZonePredicate{{Column: "opt_date", Op: ColumnZoneOpLt, IsString: true, StrVal: "2013-07-09", Negated: true}},
+			wantKept: []int{0, 1, 2, 3, 4, 5, 6, 7},
+		},
+		{
+			name:     "nullable_negated_gt_must_not_prune",
+			preds:    []ColumnZonePredicate{{Column: "opt_date", Op: ColumnZoneOpGt, IsString: true, StrVal: "2013-07-05", Negated: true}},
+			wantKept: []int{0, 1, 2, 3, 4, 5, 6, 7},
+		},
+		{
+			name:     "nullable_negated_eq_must_not_prune",
+			preds:    []ColumnZonePredicate{{Column: "opt_date", Op: ColumnZoneOpEq, IsString: true, StrVal: "2013-07-05", Negated: true}},
+			wantKept: []int{0, 1, 2, 3, 4, 5, 6, 7},
+		},
+		{
+			name:     "nullable_negated_in_must_not_prune",
+			preds:    []ColumnZonePredicate{{Column: "opt_date", Op: ColumnZoneOpIn, IsString: true, StrSet: []string{"2013-07-05"}, Negated: true}},
+			wantKept: []int{0, 1, 2, 3, 4, 5, 6, 7},
+		},
 	}
 
 	dictModesList := []struct {

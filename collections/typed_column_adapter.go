@@ -10972,12 +10972,13 @@ func typedColumnAdapterComputeBlockMask(
 				(len(col.Dictionary) == 0 && col.cachedProjectedDict.count() == 0 && len(col.DictionaryValuesByCode) == 0) {
 				continue
 			}
-			op, neg := typedColumnAdapterNormalizeZoneOp(pred.Op, pred.Negated)
-			// Preserve document-query null semantics: never prune nullable
-			// columns on negated or != predicates.
-			if col.Field.Nullable && (neg || op == ColumnZoneOpNeq) {
+			// Preserve document-query null semantics: check original negation
+			// before normalization so nullable columns are never pruned on
+			// negated or != predicates (e.g. NOT(col < 'x')).
+			if col.Field.Nullable && (pred.Negated || pred.Op == ColumnZoneOpNeq) {
 				continue
 			}
+			op, neg := typedColumnAdapterNormalizeZoneOp(pred.Op, pred.Negated)
 			pc, ok := part.Part.Columns[col.Definition.Name]
 			if !ok || len(pc.Blocks) <= 1 {
 				continue

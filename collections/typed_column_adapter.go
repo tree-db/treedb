@@ -11811,7 +11811,7 @@ func populateProjectedDictSlices(
 	col typedColumnAdapterColumn,
 	prev ProjectedColumnSlice,
 ) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, ok bool) {
-	dict, dictBytes, dictArena, dictOffsets, _, _, _, ok = populateProjectedDictSlicesWithOptions(col, prev, false, false, false)
+	dict, dictBytes, dictArena, dictOffsets, _, _, _, _, ok = populateProjectedDictSlicesWithOptions(col, prev, false, false, false, false)
 	return dict, dictBytes, dictArena, dictOffsets, ok
 }
 
@@ -11821,7 +11821,8 @@ func populateProjectedDictSlicesWithOptions(
 	skipStringDict bool,
 	skipDictBytes bool,
 	populateDictRuneLens bool,
-) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, allASCII bool, validUTF8 bool, runeLens []uint32, ok bool) {
+	populateDictHashes bool,
+) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, allASCII bool, validUTF8 bool, runeLens []uint32, dictHashes []uint64, ok bool) {
 	if col.cachedProjectedDict.count() > 0 {
 		allASCII = col.cachedProjectedDict.allASCII
 		if populateDictRuneLens {
@@ -11832,19 +11833,22 @@ func populateProjectedDictSlicesWithOptions(
 		} else {
 			validUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 		}
+		if populateDictHashes {
+			dictHashes = col.cachedProjectedDict.getOrBuildXXH3HashesUncached()
+		}
 		if skipStringDict && skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
-			return nil, nil, col.cachedProjectedDict.dictArena, col.cachedProjectedDict.dictOffsets, allASCII, validUTF8, runeLens, true
+			return nil, nil, col.cachedProjectedDict.dictArena, col.cachedProjectedDict.dictOffsets, allASCII, validUTF8, runeLens, dictHashes, true
 		}
 		if skipStringDict {
 			dictBytes, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedBytesSlice(prev.DictBytes)
-			return nil, dictBytes, dictArena, dictOffsets, allASCII, validUTF8, runeLens, true
+			return nil, dictBytes, dictArena, dictOffsets, allASCII, validUTF8, runeLens, dictHashes, true
 		}
 		if skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
 			dict, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedStringSlice(prev.Dict)
-			return dict, nil, dictArena, dictOffsets, allASCII, validUTF8, runeLens, true
+			return dict, nil, dictArena, dictOffsets, allASCII, validUTF8, runeLens, dictHashes, true
 		}
 		dict, dictBytes, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedSlices(prev.Dict, prev.DictBytes)
-		return dict, dictBytes, dictArena, dictOffsets, allASCII, validUTF8, runeLens, true
+		return dict, dictBytes, dictArena, dictOffsets, allASCII, validUTF8, runeLens, dictHashes, true
 	}
 	var srcStrings []string
 	need := 0
@@ -11892,7 +11896,7 @@ func populateProjectedDictSlicesWithOptions(
 		}
 	}
 	if !ok {
-		return nil, nil, nil, nil, false, false, nil, false
+		return nil, nil, nil, nil, false, false, nil, nil, false
 	}
 	// Pack all dictionary entries into one worker-reused contiguous byte arena
 	// (zero per-entry []byte heap allocations) and record DictOffsets for
@@ -11947,6 +11951,9 @@ func populateProjectedDictSlicesWithOptions(
 			allASCII = typedcolumn.BytesAllASCII(dictArena)
 			validUTF8 = allASCII
 		}
+		if populateDictHashes {
+			dictHashes = computeDictXXH3HashesFlatInto(dictArena, dictOffsets, nil)
+		}
 		if skipStringDict {
 			dict = nil
 		}
@@ -11993,11 +12000,14 @@ func populateProjectedDictSlicesWithOptions(
 				runeLens = lens
 			}
 		}
+		if populateDictHashes {
+			dictHashes = computeDictXXH3HashesBytesSlice(dictBytes)
+		}
 		if skipStringDict {
 			dict = nil
 		}
 	}
-	return dict, dictBytes, dictArena, dictOffsets, allASCII, validUTF8, runeLens, true
+	return dict, dictBytes, dictArena, dictOffsets, allASCII, validUTF8, runeLens, dictHashes, true
 }
 
 func typedColumnAdapterDecodeProjectedBatch(
@@ -12021,7 +12031,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 	keepBlock []bool,
 	batch *ProjectedColumnBatch,
 ) (int, bool, error) {
-	return typedColumnAdapterDecodeProjectedBatchWithMaskOptions(part, names, fields, scanDst, scanColNames, keepBlock, batch, false, false, false)
+	return typedColumnAdapterDecodeProjectedBatchWithMaskOptions(part, names, fields, scanDst, scanColNames, keepBlock, batch, false, false, false, false)
 }
 
 func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
@@ -12035,9 +12045,10 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
 	skipStringDict bool,
 	skipDictBytes bool,
 	populateDictRuneLens bool,
+	populateDictHashes bool,
 ) (int, bool, error) {
 	return typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
-		part, names, fields, nil, scanDst, scanColNames, keepBlock, batch, skipStringDict, skipDictBytes, populateDictRuneLens,
+		part, names, fields, nil, scanDst, scanColNames, keepBlock, batch, skipStringDict, skipDictBytes, populateDictRuneLens, populateDictHashes,
 	)
 }
 
@@ -12053,6 +12064,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 	skipStringDict bool,
 	skipDictBytes bool,
 	populateDictRuneLens bool,
+	populateDictHashes bool,
 ) (int, bool, error) {
 	scanner := part.Part.NewScanner()
 	rowCount := batch.Rows
@@ -12267,7 +12279,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 
 			case ColumnStoreValueString:
 				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-					if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes, populateDictRuneLens); haveDict {
+					if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, dictHashes, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes, populateDictRuneLens, populateDictHashes); haveDict {
 						dst.Dict = dict
 						dst.DictBytes = dictBytes
 						dst.DictArena = dictArena
@@ -12275,6 +12287,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 						dst.DictAllASCII = dictAllASCII
 						dst.DictValidUTF8 = dictValidUTF8
 						dst.DictRuneLens = dictRuneLens
+						dst.DictHashes = dictHashes
 						dst.DictCodes = scanned.Columns[col.Definition.Name]
 						batch.Columns[i] = dst
 						continue
@@ -12468,7 +12481,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 
 				case ColumnStoreValueString:
 					if field.Dictionary {
-						if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes, populateDictRuneLens); haveDict {
+						if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, dictHashes, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes, populateDictRuneLens, populateDictHashes); haveDict {
 							codes := prev.DictCodes
 							if cap(codes) < rowCount {
 								codes = make([]int64, rowCount)
@@ -12509,6 +12522,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 							dst.DictAllASCII = dictAllASCII
 							dst.DictValidUTF8 = dictValidUTF8
 							dst.DictRuneLens = dictRuneLens
+							dst.DictHashes = dictHashes
 							dst.DictCodes = codes
 							handled = true
 						}
@@ -12695,9 +12709,11 @@ type typedColumnProjectedBatchScratch struct {
 	zcRowOffsets         [2]int
 	zcPhysFirst          [1]int
 	zcAlwaysTrueBuf      []bool
-	skipStringDict       bool
-	skipDictBytes        bool
-	populateDictRuneLens bool
+	skipStringDict         bool
+	skipDictBytes          bool
+	populateDictRuneLens   bool
+	populateDictHashes     bool
+	batchHasBorrowedSlices bool
 }
 
 func (s *typedColumnProjectedBatchScratch) ensureCols(n int) {
@@ -13203,6 +13219,9 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				} else {
 					dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 				}
+				if scratch.populateDictHashes {
+					dst.DictHashes = cache.getOrBuildDictXXH3HashesCompact(compactPart, cachedColID, col.cachedProjectedDict)
+				}
 				if scratch.skipStringDict && scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
 					dst.DictArena = col.cachedProjectedDict.dictArena
 					dst.DictOffsets = col.cachedProjectedDict.dictOffsets
@@ -13234,7 +13253,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 					DictArena:   colScratch.dictArena,
 					DictOffsets: colScratch.dictOffsets,
 				}
-				dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes, scratch.populateDictRuneLens)
+				dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, dictHashes, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes, scratch.populateDictRuneLens, scratch.populateDictHashes)
 				if !haveDict {
 					return typedColumnZeroCopyGranuleScanResult{}, nil
 				}
@@ -13249,6 +13268,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				dst.DictAllASCII = dictAllASCII
 				dst.DictValidUTF8 = dictValidUTF8
 				dst.DictRuneLens = dictRuneLens
+				dst.DictHashes = dictHashes
 			}
 		}
 		zcBatch.Columns[i] = dst
@@ -13436,6 +13456,9 @@ func attachProjectedColumnDictForZeroCopy(
 		} else {
 			dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 		}
+		if scratch.populateDictHashes {
+			dst.DictHashes = cache.getOrBuildDictXXH3HashesCompact(compactPart, cachedColID, col.cachedProjectedDict)
+		}
 		if scratch.skipStringDict && scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
 			dst.DictArena = col.cachedProjectedDict.dictArena
 			dst.DictOffsets = col.cachedProjectedDict.dictOffsets
@@ -13468,7 +13491,7 @@ func attachProjectedColumnDictForZeroCopy(
 		DictArena:   colScratch.dictArena,
 		DictOffsets: colScratch.dictOffsets,
 	}
-	dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes, scratch.populateDictRuneLens)
+	dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, dictHashes, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes, scratch.populateDictRuneLens, scratch.populateDictHashes)
 	if !haveDict {
 		return ProjectedColumnSlice{}, false
 	}
@@ -13483,6 +13506,7 @@ func attachProjectedColumnDictForZeroCopy(
 	dst.DictAllASCII = dictAllASCII
 	dst.DictValidUTF8 = dictValidUTF8
 	dst.DictRuneLens = dictRuneLens
+	dst.DictHashes = dictHashes
 	return dst, true
 }
 
@@ -13979,10 +14003,18 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 		if err := part.ensureAttachedColumnPart(); err != nil {
 			return 0, false, err
 		}
+		if scratch != nil && scratch.batchHasBorrowedSlices {
+			// Never allow the uncached decoder's prev-slice reuse to overwrite
+			// immutable slices borrowed from the column block cache on an
+			// earlier part decoded by this worker.
+			clear(batch.Columns)
+			scratch.batchHasBorrowedSlices = false
+		}
 		skipStr := scratch != nil && scratch.skipStringDict
 		skipBytes := scratch != nil && scratch.skipDictBytes
 		popRuneLens := scratch != nil && scratch.populateDictRuneLens
-		return typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(part, names, fields, skipCols, scanDst, scanColNames, keepBlock, batch, skipStr, skipBytes, popRuneLens)
+		popHashes := scratch != nil && scratch.populateDictHashes
+		return typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(part, names, fields, skipCols, scanDst, scanColNames, keepBlock, batch, skipStr, skipBytes, popRuneLens, popHashes)
 	}
 
 	scratch.ensureCols(len(names))
@@ -14026,6 +14058,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 			// Populate dictionary slices for dictionary-encoded string columns.
 			if field.ValueType == ColumnStoreValueString {
 				if col.cachedProjectedDict.count() > 0 {
+					scratch.batchHasBorrowedSlices = true
 					dst.DictAllASCII = col.cachedProjectedDict.allASCII
 					if scratch.populateDictRuneLens {
 						dst.DictValidUTF8 = col.cachedProjectedDict.ensureValidUTF8()
@@ -14034,6 +14067,9 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						}
 					} else {
 						dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
+					}
+					if scratch.populateDictHashes {
+						dst.DictHashes = cache.getOrBuildDictXXH3HashesCompact(compactPart, cachedColID, col.cachedProjectedDict)
 					}
 					if scratch.skipStringDict && scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
 						dst.DictArena = col.cachedProjectedDict.dictArena
@@ -14066,7 +14102,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						DictArena:   colScratch.dictArena,
 						DictOffsets: colScratch.dictOffsets,
 					}
-					dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes, scratch.populateDictRuneLens)
+					dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, dictHashes, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes, scratch.populateDictRuneLens, scratch.populateDictHashes)
 					if !haveDict {
 						canCacheGranules = false
 					} else {
@@ -14081,6 +14117,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						dst.DictAllASCII = dictAllASCII
 						dst.DictValidUTF8 = dictValidUTF8
 						dst.DictRuneLens = dictRuneLens
+						dst.DictHashes = dictHashes
 					}
 				}
 			}
@@ -14142,6 +14179,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 				}
 				dst.Valid = entry.valid
 				dst.Missing = entry.missing
+				scratch.batchHasBorrowedSlices = true
 				batch.Columns[i] = dst
 				continue
 			}

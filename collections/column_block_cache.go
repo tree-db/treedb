@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/zeebo/xxh3"
 )
 
 const (
@@ -297,6 +299,7 @@ type columnBlockCachedDict struct {
 	allASCII      bool
 	validUTF8     atomic.Int32             // 0=unknown, 1=valid, 2=invalid
 	runeLens      atomic.Pointer[[]uint32] // lazy, immutable once stored; nil unless validUTF8 && !allASCII
+	xxh3Hashes    atomic.Pointer[[]uint64] // lazy, immutable once stored; len == count(), xxh3.Hash per entry
 }
 
 // isValidUTF8Known reports whether the dictionary is already known to be valid
@@ -789,6 +792,129 @@ func (d *columnBlockCachedDict) getOrBuildRuneLensUncached() []uint32 {
 	return lens
 }
 
+// columnBlockEmptyDictStringXXH3 equals xxh3.Hash(nil), matching query.radixHashStrBytes.
+const columnBlockEmptyDictStringXXH3 uint64 = 0x2d06800538d394c2
+
+func computeDictXXH3HashesFlatInto(arena []byte, offsets []uint32, dst []uint64) []uint64 {
+	if len(offsets) <= 1 {
+		return nil
+	}
+	n := len(offsets) - 1
+	if cap(dst) < n {
+		dst = make([]uint64, n)
+	} else {
+		dst = dst[:n]
+	}
+	if len(arena) == 0 {
+		for i := range dst {
+			dst[i] = columnBlockEmptyDictStringXXH3
+		}
+		return dst
+	}
+	offs := offsets[:n+1]
+	_ = dst[n-1]
+	_ = offs[n]
+	start := offs[0]
+	for code := 0; code < n; code++ {
+		end := offs[code+1]
+		if start < end {
+			dst[code] = xxh3.Hash(arena[start:end])
+		} else {
+			dst[code] = columnBlockEmptyDictStringXXH3
+		}
+		start = end
+	}
+	return dst
+}
+
+func computeDictXXH3HashesFlat64Into(arena []byte, offsets []uint64, dst []uint64) []uint64 {
+	if len(offsets) <= 1 {
+		return nil
+	}
+	n := len(offsets) - 1
+	if cap(dst) < n {
+		dst = make([]uint64, n)
+	} else {
+		dst = dst[:n]
+	}
+	if len(arena) == 0 {
+		for i := range dst {
+			dst[i] = columnBlockEmptyDictStringXXH3
+		}
+		return dst
+	}
+	offs := offsets[:n+1]
+	_ = dst[n-1]
+	_ = offs[n]
+	start := offs[0]
+	for code := 0; code < n; code++ {
+		end := offs[code+1]
+		if start < end {
+			dst[code] = xxh3.Hash(arena[start:end])
+		} else {
+			dst[code] = columnBlockEmptyDictStringXXH3
+		}
+		start = end
+	}
+	return dst
+}
+
+func computeDictXXH3HashesBytesSlice(dictBytes [][]byte) []uint64 {
+	if len(dictBytes) == 0 {
+		return nil
+	}
+	hashes := make([]uint64, len(dictBytes))
+	for i, b := range dictBytes {
+		if len(b) > 0 {
+			hashes[i] = xxh3.Hash(b)
+		} else {
+			hashes[i] = columnBlockEmptyDictStringXXH3
+		}
+	}
+	return hashes
+}
+
+func (d *columnBlockCachedDict) computeXXH3Hashes() []uint64 {
+	if d == nil {
+		return nil
+	}
+	if len(d.dictOffsets) > 1 {
+		hashes := computeDictXXH3HashesFlatInto(d.dictArena, d.dictOffsets, nil)
+		if len(hashes) == 0 {
+			return nil
+		}
+		return hashes[:len(hashes):len(hashes)]
+	}
+	if len(d.dictOffsets64) > 1 {
+		hashes := computeDictXXH3HashesFlat64Into(d.dictArena, d.dictOffsets64, nil)
+		if len(hashes) == 0 {
+			return nil
+		}
+		return hashes[:len(hashes):len(hashes)]
+	}
+	return nil
+}
+
+func (d *columnBlockCachedDict) getOrBuildXXH3HashesUncached() []uint64 {
+	if d == nil {
+		return nil
+	}
+	if p := d.xxh3Hashes.Load(); p != nil {
+		return *p
+	}
+	hashes := d.computeXXH3Hashes()
+	if len(hashes) == 0 {
+		return nil
+	}
+	if d.xxh3Hashes.CompareAndSwap(nil, &hashes) {
+		return hashes
+	}
+	if p := d.xxh3Hashes.Load(); p != nil {
+		return *p
+	}
+	return hashes
+}
+
 func columnBlockFirstNonASCIIChunkOffset(data []byte) int {
 	const hiBitMask = uint64(0x8080808080808080)
 	i := 0
@@ -1140,6 +1266,10 @@ func newColumnBlockCachedDictFromExisting(
 	if p := base.runeLens.Load(); p != nil {
 		d.runeLens.Store(p)
 		d.approxBytes += int64(len(*p)) * 4
+	}
+	if p := base.xxh3Hashes.Load(); p != nil {
+		d.xxh3Hashes.Store(p)
+		d.approxBytes += int64(len(*p)) * 8
 	}
 	return d
 }
@@ -1853,6 +1983,100 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 		return *p
 	}
 	return lens
+}
+
+// getOrBuildDictXXH3HashesCompact returns the cached pointer-free []uint64
+// per-code XXH3-64 hash table for a flat dictionary (empty string hashes to
+// xxh3.Hash(nil) = 0x2d06800538d394c2). Repeated hot calls take a single
+// lock-free atomic pointer load (0 allocs). On first build, the exact byte
+// weight (8 * len(hashes)) is reserved from the cache budget and added to the
+// dictionary's cache slot before publication; if the budget cannot accommodate
+// the table (or the dict was concurrently evicted), the computed slice is
+// returned without attaching unaccounted bytes to the cache.
+func (c *columnBlockCache) getOrBuildDictXXH3HashesCompact(
+	compactPart columnBlockCompactPartKey,
+	colID uint32,
+	d *columnBlockCachedDict,
+) []uint64 {
+	if d == nil {
+		return nil
+	}
+	if p := d.xxh3Hashes.Load(); p != nil {
+		return *p
+	}
+	hashes := d.computeXXH3Hashes()
+	if len(hashes) == 0 {
+		return nil
+	}
+	if !c.enabled() {
+		if d.xxh3Hashes.CompareAndSwap(nil, &hashes) {
+			return hashes
+		}
+		if p := d.xxh3Hashes.Load(); p != nil {
+			return *p
+		}
+		return hashes
+	}
+	extraBytes := int64(len(hashes)) * 8
+	if extraBytes <= 0 || extraBytes > c.maxBytes {
+		return hashes
+	}
+	baseKey := columnBlockCompactKey{
+		part:     compactPart,
+		colID:    colID,
+		kind:     columnBlockCacheKindDict,
+		dictMode: columnBlockDictModeValuesByCode,
+	}
+	preferredShard := c.shardIndexCompact(baseKey)
+	if len(c.shards) > 1 {
+		// Evict from an adjacent shard first to avoid evicting d itself when tight.
+		preferredShard = (preferredShard + 1) & int(c.shardMask)
+	}
+	if !c.reserveBytesWithOpts(extraBytes, preferredShard, d, 0) {
+		if p := d.xxh3Hashes.Load(); p != nil {
+			return *p
+		}
+		return hashes
+	}
+	colState := c.getOrCreateColDictState(colID)
+	for _, mode := range columnBlockDictRuneLensSearchModes {
+		k := baseKey
+		k.dictMode = mode
+		shard := &c.shards[c.shardIndexCompact(k)]
+		shard.mu.Lock()
+		if c.closed.Load() {
+			shard.mu.Unlock()
+			c.usedBytes.Add(-extraBytes)
+			if p := d.xxh3Hashes.Load(); p != nil {
+				return *p
+			}
+			return hashes
+		}
+		if idx, exists := shard.entries[k]; exists && shard.payloads[idx].dict == d {
+			if d.xxh3Hashes.CompareAndSwap(nil, &hashes) {
+				shard.slots[idx].bytes += extraBytes
+				shard.usedBytes += extraBytes
+				shard.moveToFrontLocked(idx)
+				c.adjustColDictStateUsage(colState, extraBytes, 0)
+				shard.mu.Unlock()
+				return hashes
+			}
+			// Another goroutine won the CAS and accounted its bytes.
+			shard.mu.Unlock()
+			c.usedBytes.Add(-extraBytes)
+			if p := d.xxh3Hashes.Load(); p != nil {
+				return *p
+			}
+			return hashes
+		}
+		shard.mu.Unlock()
+	}
+	// Dict is no longer resident in the cache; refund the byte reservation.
+	c.usedBytes.Add(-extraBytes)
+	if p := d.xxh3Hashes.Load(); p != nil {
+		return *p
+	}
+	return hashes
 }
 
 func (c *columnBlockCache) getGranule(part columnBlockPartKey, colName string, granuleIdx int32) (*columnBlockCachedGranule, bool) {

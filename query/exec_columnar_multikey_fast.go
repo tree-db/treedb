@@ -1392,7 +1392,8 @@ const (
 )
 
 func mkMixKeyHash(h, eh uint64) uint64 {
-	return h ^ (eh + mkHashMul + (h << 6) + (h >> 2))
+	hi, lo := bits.Mul64(h^0xa0761d6478bd642f, eh^0xe7037ed1a0b428db)
+	return hi ^ lo ^ (h*0x94d049bb133111eb + eh*mkHashMul)
 }
 
 func appendMKCaseValWithHash(dst []byte, nullMask []byte, keyIdx int, cv *mkCaseVal, cols []collections.ProjectedColumnSlice, strCols []mkBatchStrCol, r int) ([]byte, uint64) {

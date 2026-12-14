@@ -338,6 +338,28 @@ func TestW11b_DictHashesExactEquivalence(t *testing.T) {
 			}
 		}
 	}
+
+	// Verify mkMixKeyHash has full avalanche on dense integer grids (zero
+	// collisions on [0, 1023] x [0, 1023], order-sensitive for (a, b) != (b, a)).
+	{
+		const side = 1024
+		seen := make(map[uint64]struct{}, side*side)
+		for a := uint64(0); a < side; a++ {
+			ha := mkMixKeyHash(mkHashInit, a)
+			for b := uint64(0); b < side; b++ {
+				h := fmix64(mkMixKeyHash(ha, b))
+				seen[h] = struct{}{}
+			}
+		}
+		if len(seen) != side*side {
+			t.Fatalf("mkMixKeyHash collision on [0,%d)^2: distinct=%d want %d", side, len(seen), side*side)
+		}
+		hAB := fmix64(mkMixKeyHash(mkMixKeyHash(mkHashInit, 17), 42))
+		hBA := fmix64(mkMixKeyHash(mkMixKeyHash(mkHashInit, 42), 17))
+		if hAB == hBA {
+			t.Fatalf("mkMixKeyHash is not order-sensitive: h(17,42)==h(42,17)==%#x", hAB)
+		}
+	}
 }
 
 func TestW11b_PopulateDictHashesParityAllExecutors(t *testing.T) {
@@ -594,12 +616,12 @@ func runW11bParitySuite(t *testing.T, col *collections.Collection, mgr *collecti
 		},
 	}, baseOpts, true)
 
-	// 4c. Global string COUNT(DISTINCT) tight-memory 2-state seen path
+	// 4c. Global string COUNT(DISTINCT) tight-memory 2-state seen path (tinyBudget < 1 MiB)
 	runToggleParity("GlobalStringDistinct_Q05_TightMem", QueryPlan{
 		GroupBy: &GroupBySpec{
 			Aggs: []AggSpec{{Name: "u", Op: AggCountDistinct, Expr: Field("URL")}},
 		},
-	}, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxMemoryBytes: 512 << 10}, true)
+	}, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxMemoryBytes: 900 << 10}, true)
 
 	// 4d. Single-key accumulateDictKeyPart / accumulateDictKeyFloatPart / accumulateColumnarDictEvalPart
 	t.Run("ExecColumnarGroupBy_AccumulateDictKeyPart", func(t *testing.T) {

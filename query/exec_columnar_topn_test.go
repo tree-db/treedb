@@ -1995,6 +1995,44 @@ func TestColumnarDictStringTopK_ParityMultiplicityNullsVisibleAndFilters(t *test
 			t.Fatalf("expected ErrMemoryLimitExceeded, got %v", err)
 		}
 	})
+
+	// Volatile PostProject expression (GEN_RANDOM_UUID) must be evaluated per
+	// emitted row even when winning dictionary strings have duplicate multiplicity.
+	t.Run("VolatilePostProject_PerRowDistinctUUID", func(t *testing.T) {
+		p := query.QueryPlan{
+			PostProject: []query.NamedExpr{
+				{Name: "phrase", Expr: query.Field("phrase")},
+				{Name: "u", Expr: query.Call("gen_random_uuid")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "phrase", Desc: false}},
+			Limit:   10, // all 10 winners are duplicate "" rows
+		}
+		cp, err := query.Compile(colCol, mgr, p, sqlOpts)
+		if err != nil {
+			t.Fatalf("compile volatile postProject: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec volatile postProject: %v", err)
+		}
+		if len(res.Rows) != 10 {
+			t.Fatalf("rows=%d want 10", len(res.Rows))
+		}
+		seen := make(map[string]struct{}, len(res.Rows))
+		for i, r := range res.Rows {
+			if r.Values[0].AsString() != "" {
+				t.Fatalf("row %d phrase=%q want empty string", i, r.Values[0].AsString())
+			}
+			u := r.Values[1].AsString()
+			if u == "" {
+				t.Fatalf("row %d empty UUID", i)
+			}
+			if _, dup := seen[u]; dup {
+				t.Fatalf("row %d duplicate UUID %q across duplicate winning rows", i, u)
+			}
+			seen[u] = struct{}{}
+		}
+	})
 }
 
 func BenchmarkColumnarDictStringTopK(b *testing.B) {

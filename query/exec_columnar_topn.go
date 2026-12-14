@@ -1236,6 +1236,24 @@ func (b *dictStringSharedBound) rejectsBytes(cand []byte) bool {
 	return dictStringBytesRejectedByCutoff(cand, cur.s, cur.first, cur.hasFirst, b.desc)
 }
 
+func exprContainsVolatileFunc(e *CompiledExpr) bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == ExprFunc && e.fn == fnGenRandomUUID {
+		return true
+	}
+	if exprContainsVolatileFunc(e.left) || exprContainsVolatileFunc(e.right) || exprContainsVolatileFunc(e.child) {
+		return true
+	}
+	for _, a := range e.args {
+		if exprContainsVolatileFunc(a) {
+			return true
+		}
+	}
+	return false
+}
+
 // tryExecColumnarDictStringTopK executes single-string-column
 // `ORDER BY str_col [ASC|DESC] [NULLS FIRST|LAST] LIMIT K [OFFSET M]` directly
 // over per-part dictionaries: evaluates any single-column filter once per
@@ -1268,6 +1286,9 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		return nil, false, nil
 	}
 	if !cp.opts.OmitRowID {
+		return nil, false, nil
+	}
+	if exprContainsVolatileFunc(cp.filterExpr) {
 		return nil, false, nil
 	}
 	if !isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, 0) {
@@ -1850,27 +1871,6 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		}
 		remLimit -= take
 
-		var protoVals []Value
-		var perRowBytes int64
-		if len(cp.postProject) > 0 {
-			clear(outScratch.Tuple[:cp.totalRowSlots])
-			outScratch.Tuple[0] = seg.val
-			protoVals = make([]Value, len(cp.postProject))
-			perRowBytes = int64(len(protoVals)) * valueElemSize
-			for pi, pp := range cp.postProject {
-				v, pErr := pp.expr.Eval(outScratch.Tuple, emptyMeta, &outScratch.RowArena, cp.opts.NullSemantics)
-				if pErr != nil {
-					return nil, true, pErr
-				}
-				protoVals[pi] = CloneValueOwned(v)
-				perRowBytes += ValueApproxBytes(protoVals[pi])
-			}
-			outScratch.RowArena.Reset()
-		} else {
-			protoVals = []Value{seg.val}
-			perRowBytes = valueElemSize + ValueApproxBytes(seg.val)
-		}
-
 		if rows == nil {
 			rows = make([]Row, 0, min(lim64, topKCap))
 		}
@@ -1878,14 +1878,29 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 			if err := ctx.Err(); err != nil {
 				return nil, true, err
 			}
-			outMem += perRowBytes
+			var vals []Value
+			var rowBytes int64
+			if len(cp.postProject) > 0 {
+				clear(outScratch.Tuple[:cp.totalRowSlots])
+				outScratch.Tuple[0] = seg.val
+				vals = make([]Value, len(cp.postProject))
+				rowBytes = int64(len(vals)) * valueElemSize
+				for pi, pp := range cp.postProject {
+					v, pErr := pp.expr.Eval(outScratch.Tuple, emptyMeta, &outScratch.RowArena, cp.opts.NullSemantics)
+					if pErr != nil {
+						return nil, true, pErr
+					}
+					vals[pi] = CloneValueOwned(v)
+					rowBytes += ValueApproxBytes(vals[pi])
+				}
+				outScratch.RowArena.Reset()
+			} else {
+				vals = []Value{seg.val}
+				rowBytes = valueElemSize + ValueApproxBytes(seg.val)
+			}
+			outMem += rowBytes
 			if maxMem > 0 && outMem > maxMem {
 				return nil, true, ErrMemoryLimitExceeded
-			}
-			vals := protoVals
-			if i > 0 {
-				vals = make([]Value, len(protoVals))
-				copy(vals, protoVals)
 			}
 			rows = append(rows, Row{
 				Columns: cp.outputCols,

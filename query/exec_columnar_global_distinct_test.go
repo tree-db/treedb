@@ -315,6 +315,60 @@ func TestColumnarGlobalInt64CountDistinct_EmptyAllNullAndLimits(t *testing.T) {
 	if gotDup != 64 {
 		t.Fatalf("dup compact 4MiB: got=%d want 64", gotDup)
 	}
+
+	// 5. Memory limit error during partitioned execution must clean up pooled
+	//    chunks cleanly (advancing partition heads before releasing) so
+	//    subsequent/concurrent queries reusing the chunk pool stay exact.
+	poolCol := createGlobalIntDistinctCollection(t, mgr, "col_p2_oom_pool", true)
+	const poolParts = 8
+	const poolRowsPerPart = 40000 // 320,000 unique int64s -> exceeds 4 MiB partitioned budget
+	for p := 0; p < poolParts; p++ {
+		pIDs := make([][]byte, poolRowsPerPart)
+		pDocs := make([][]byte, poolRowsPerPart)
+		for i := 0; i < poolRowsPerPart; i++ {
+			idx := p*poolRowsPerPart + i
+			pIDs[i] = []byte(fmt.Sprintf("p2-%07d", idx))
+			pDocs[i] = []byte(fmt.Sprintf(`{"uid":%d,"uid_nn":%d,"tag":"z"}`, idx, idx))
+		}
+		if _, err := poolCol.InsertBatch(pIDs, pDocs); err != nil {
+			t.Fatalf("InsertBatch pool p=%d: %v", p, err)
+		}
+	}
+	// Budget large enough for partitioned mode (>= 4 MiB) but too small for all
+	// 320,000 unique keys -> must return ErrMemoryLimitExceeded.
+	if _, _, err := execGlobalCountDistinct(t, mgr, poolCol, "uid_nn", query.QueryOptions{
+		NullSemantics:  query.NullSemanticsSQL,
+		Workers:        4,
+		MaxMemoryBytes: 4 << 20,
+	}); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("partitioned OOM test: got %v want ErrMemoryLimitExceeded", err)
+	}
+	// Immediately run concurrent generous-budget queries reusing the global chunk pool.
+	var pwg sync.WaitGroup
+	perrCh := make(chan error, 4)
+	for g := 0; g < 4; g++ {
+		pwg.Add(1)
+		go func() {
+			defer pwg.Done()
+			got, _, err := execGlobalCountDistinct(t, mgr, poolCol, "uid_nn", query.QueryOptions{
+				NullSemantics:  query.NullSemanticsSQL,
+				Workers:        4,
+				MaxMemoryBytes: 64 << 20,
+			})
+			if err != nil {
+				perrCh <- err
+				return
+			}
+			if got != poolParts*poolRowsPerPart {
+				perrCh <- fmt.Errorf("post-OOM got=%d want %d", got, poolParts*poolRowsPerPart)
+			}
+		}()
+	}
+	pwg.Wait()
+	close(perrCh)
+	for err := range perrCh {
+		t.Fatalf("post-OOM pool safety check failed: %v", err)
+	}
 }
 
 func BenchmarkColumnarGlobalInt64CountDistinct(b *testing.B) {

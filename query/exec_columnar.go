@@ -1870,21 +1870,21 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 		}
 		releasePartChunks := func(p int) {
 			for w := range workerStates {
-				for ch := workerStates[w].heads[p]; ch != nil; {
-					next := ch.next
+				for workerStates[w].heads[p] != nil {
+					ch := workerStates[w].heads[p]
+					workerStates[w].heads[p] = ch.next
+					ch.next = nil
 					distinctMem.Add(-int64(cap(ch.vals)) * 8)
 					releaseGlobalIntDistinctChunk(ch)
-					ch = next
 				}
-				workerStates[w].heads[p] = nil
 			}
-			for ch := overflowWS.heads[p]; ch != nil; {
-				next := ch.next
+			for overflowWS.heads[p] != nil {
+				ch := overflowWS.heads[p]
+				overflowWS.heads[p] = ch.next
+				ch.next = nil
 				distinctMem.Add(-int64(cap(ch.vals)) * 8)
 				releaseGlobalIntDistinctChunk(ch)
-				ch = next
 			}
-			overflowWS.heads[p] = nil
 		}
 
 		for w := 0; w < phase2Workers; w++ {
@@ -1947,29 +1947,31 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 						return
 					}
 					for wi := range workerStates {
-						for ch := workerStates[wi].heads[p]; ch != nil; {
-							next := ch.next
-							if err := set.insertSlice(ch.vals, maxMem, &distinctMem, &peakMem, &heldBytes); err != nil {
+						for workerStates[wi].heads[p] != nil {
+							ch := workerStates[wi].heads[p]
+							workerStates[wi].heads[p] = ch.next
+							ch.next = nil
+							err := set.insertSlice(ch.vals, maxMem, &distinctMem, &peakMem, &heldBytes)
+							distinctMem.Add(-int64(cap(ch.vals)) * 8)
+							releaseGlobalIntDistinctChunk(ch)
+							if err != nil {
 								recordP2Err(err)
 								return
 							}
-							distinctMem.Add(-int64(cap(ch.vals)) * 8)
-							releaseGlobalIntDistinctChunk(ch)
-							ch = next
 						}
-						workerStates[wi].heads[p] = nil
 					}
-					for ch := overflowWS.heads[p]; ch != nil; {
-						next := ch.next
-						if err := set.insertSlice(ch.vals, maxMem, &distinctMem, &peakMem, &heldBytes); err != nil {
+					for overflowWS.heads[p] != nil {
+						ch := overflowWS.heads[p]
+						overflowWS.heads[p] = ch.next
+						ch.next = nil
+						err := set.insertSlice(ch.vals, maxMem, &distinctMem, &peakMem, &heldBytes)
+						distinctMem.Add(-int64(cap(ch.vals)) * 8)
+						releaseGlobalIntDistinctChunk(ch)
+						if err != nil {
 							recordP2Err(err)
 							return
 						}
-						distinctMem.Add(-int64(cap(ch.vals)) * 8)
-						releaseGlobalIntDistinctChunk(ch)
-						ch = next
 					}
-					overflowWS.heads[p] = nil
 					totalDistinct.Add(set.count())
 				}
 			}()

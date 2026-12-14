@@ -18,7 +18,7 @@ import (
 	"treedb.dev/internal/tree"
 )
 
-func cowPointReadFixture(t *testing.T) *DB {
+func cowPointReadFixture(t testing.TB) *DB {
 	t.Helper()
 	dir := t.TempDir()
 	backend, err := backenddb.Open(backenddb.Options{Dir: filepath.Join(dir, "backend"), IndexOuterLeavesInValueLog: true})

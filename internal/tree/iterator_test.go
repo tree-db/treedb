@@ -1526,3 +1526,612 @@ func TestIterator_GroupedPointerBatching_KeyAwareCombinedColumnarPrefixV2(t *tes
 		t.Fatalf("expected no single key-aware pointer reads, got %d", reader.singleCalls)
 	}
 }
+
+func TestSearchInternalRouteIndexParity(t *testing.T) {
+	encodings := []struct {
+		name string
+		opts node.BuilderOptions
+	}{
+		{name: "plain", opts: node.BuilderOptions{}},
+		{name: "base_delta", opts: node.BuilderOptions{InternalBaseDelta: true}},
+		{name: "prefix_compressed", opts: node.BuilderOptions{InternalPrefixCompression: true, InternalCompactChildRefs: true}},
+	}
+
+	keySets := []struct {
+		name   string
+		seps   [][]byte
+		probes [][]byte
+	}{
+		{
+			name: "empty_and_nil_and_short",
+			seps: [][]byte{
+				{},
+				[]byte("a"),
+				[]byte("ab"),
+				[]byte("abc"),
+				[]byte("b"),
+				[]byte("zzzzzzzzzz"),
+			},
+			probes: [][]byte{
+				nil,
+				{},
+				{0x00},
+				[]byte("a"),
+				[]byte("aa"),
+				[]byte("ab"),
+				[]byte("abb"),
+				[]byte("abc"),
+				[]byte("abcd"),
+				[]byte("b"),
+				[]byte("ba"),
+				[]byte("zzzzzzzzzz"),
+				[]byte("zzzzzzzzzzz"),
+				{0xff, 0xff},
+			},
+		},
+		{
+			name: "varlen_wide_shared_prefix",
+			seps: func() [][]byte {
+				pfx := "org/alpha/ns/records/2026/"
+				return [][]byte{
+					[]byte(pfx + "a"),
+					[]byte(pfx + "aa"),
+					[]byte(pfx + "ab/" + string(bytes.Repeat([]byte("k"), 48))),
+					[]byte(pfx + "b/" + string(bytes.Repeat([]byte("m"), 120))),
+					[]byte(pfx + "c/" + string(bytes.Repeat([]byte("z"), 180))),
+				}
+			}(),
+			probes: func() [][]byte {
+				pfx := "org/alpha/ns/records/2026/"
+				return [][]byte{
+					nil,
+					{},
+					[]byte("a"),
+					[]byte("org"),
+					[]byte("org/alpha/ns/records/2025/z"),
+					[]byte("org/alpha/ns/records/2026"),
+					[]byte("org/alpha/ns/records/2027/a"),
+					[]byte("zzz"),
+					[]byte(pfx),
+					[]byte(pfx + "0"),
+					[]byte(pfx + "a"),
+					[]byte(pfx + "a0"),
+					[]byte(pfx + "aa"),
+					[]byte(pfx + "aa0"),
+					[]byte(pfx + "ab/" + string(bytes.Repeat([]byte("k"), 47))),
+					[]byte(pfx + "ab/" + string(bytes.Repeat([]byte("k"), 48))),
+					[]byte(pfx + "ab/" + string(bytes.Repeat([]byte("k"), 49))),
+					[]byte(pfx + "b/" + string(bytes.Repeat([]byte("m"), 120))),
+					[]byte(pfx + "c/" + string(bytes.Repeat([]byte("z"), 180))),
+					[]byte(pfx + "c/" + string(bytes.Repeat([]byte("z"), 181))),
+					[]byte(pfx + "d"),
+				}
+			}(),
+		},
+		{
+			name: "single_child_page",
+			seps: [][]byte{[]byte("only-key-with-prefix")},
+			probes: [][]byte{
+				nil,
+				{},
+				[]byte("a"),
+				[]byte("only"),
+				[]byte("only-key-with-prefix"),
+				[]byte("only-key-with-prefix-more"),
+				[]byte("zzz"),
+			},
+		},
+	}
+
+	for _, enc := range encodings {
+		for _, ks := range keySets {
+			t.Run(enc.name+"/"+ks.name, func(t *testing.T) {
+				children := make([]uint64, len(ks.seps))
+				for i := range children {
+					children[i] = uint64(200 + i)
+				}
+				n := buildTestInternalNode(t, 9, enc.opts, ks.seps, children, nil, nil, false)
+				entry := buildInternalRouteEntry(9, n)
+				if entry == nil {
+					t.Fatalf("buildInternalRouteEntry returned nil")
+				}
+				for _, probe := range ks.probes {
+					wantIdx, _ := n.SearchInternal(probe)
+					gotIdx := searchInternalRouteIndex(entry, probe)
+					if gotIdx != int(wantIdx) {
+						t.Fatalf("probe=%q: searchInternalRouteIndex=%d, want %d", probe, gotIdx, wantIdx)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestIteratorRouteCacheForwardAndReverseParity(t *testing.T) {
+	configs := []struct {
+		name  string
+		opts  node.BuilderOptions
+		fence bool
+	}{
+		{name: "base_delta_fenced", opts: node.BuilderOptions{InternalBaseDelta: true}, fence: true},
+		{name: "base_delta_unfenced", opts: node.BuilderOptions{InternalBaseDelta: true}, fence: false},
+		{name: "prefix_compressed_fenced", opts: node.BuilderOptions{InternalPrefixCompression: true, InternalCompactChildRefs: true}, fence: true},
+	}
+
+	collectForward := func(tr *Tree, start, end []byte) ([]string, bool) {
+		it := tr.Iterator(start, end)
+		defer it.Close()
+		var out []string
+		sawRoute := false
+		if raw, ok := it.(*Iterator); ok {
+			for i := 0; i < len(raw.stack)-1; i++ {
+				if raw.stack[i].Route != nil {
+					sawRoute = true
+				}
+			}
+		}
+		for ; it.Valid(); it.Next() {
+			out = append(out, string(it.KeyCopy(nil))+"="+string(it.ValueCopy(nil)))
+		}
+		if err := it.Error(); err != nil {
+			t.Fatalf("forward iterator err: %v", err)
+		}
+		return out, sawRoute
+	}
+
+	collectReverse := func(tr *Tree, start, end []byte) ([]string, bool) {
+		it := tr.ReverseIterator(start, end)
+		defer it.Close()
+		var out []string
+		sawRoute := false
+		if raw, ok := it.(*Iterator); ok {
+			for i := 0; i < len(raw.stack)-1; i++ {
+				if raw.stack[i].Route != nil {
+					sawRoute = true
+				}
+			}
+		}
+		for ; it.Valid(); it.Next() {
+			out = append(out, string(it.KeyCopy(nil))+"="+string(it.ValueCopy(nil)))
+		}
+		if err := it.Error(); err != nil {
+			t.Fatalf("reverse iterator err: %v", err)
+		}
+		return out, sawRoute
+	}
+
+	for _, cfg := range configs {
+		t.Run(cfg.name, func(t *testing.T) {
+			tt := buildTestThreeLevelVarlenTree(t, cfg.opts, cfg.fence)
+
+			// Baseline with VerifyOnRead=true (route cache disabled).
+			tt.pager.SetVerifyOnRead(true)
+			wantFullFwd, sawVerifyFwd := collectForward(tt.tree, nil, nil)
+			if sawVerifyFwd {
+				t.Fatalf("expected Route=nil when VerifyOnRead=true")
+			}
+			wantFullRev, sawVerifyRev := collectReverse(tt.tree, nil, nil)
+			if sawVerifyRev {
+				t.Fatalf("expected Route=nil when VerifyOnRead=true (reverse)")
+			}
+			if len(wantFullFwd) != len(tt.keys) || len(wantFullRev) != len(tt.keys) {
+				t.Fatalf("unexpected baseline counts fwd=%d rev=%d want=%d", len(wantFullFwd), len(wantFullRev), len(tt.keys))
+			}
+
+			// Enable route cache (VerifyOnRead=false). First full scan warms internal routes.
+			tt.pager.SetVerifyOnRead(false)
+			warmFwd, _ := collectForward(tt.tree, nil, nil)
+			if strings.Join(warmFwd, "\n") != strings.Join(wantFullFwd, "\n") {
+				t.Fatalf("cold->warm forward scan mismatch")
+			}
+
+			// Second full forward & reverse scans must hit Route != nil on internal levels and match baseline.
+			gotFwd, sawRouteFwd := collectForward(tt.tree, nil, nil)
+			if !sawRouteFwd {
+				t.Fatalf("expected warm forward iterator to use Route-backed internal stack items")
+			}
+			if strings.Join(gotFwd, "\n") != strings.Join(wantFullFwd, "\n") {
+				t.Fatalf("warm forward scan mismatch")
+			}
+
+			gotRev, sawRouteRev := collectReverse(tt.tree, nil, nil)
+			if !sawRouteRev {
+				t.Fatalf("expected warm reverse iterator to use Route-backed internal stack items")
+			}
+			if strings.Join(gotRev, "\n") != strings.Join(wantFullRev, "\n") {
+				t.Fatalf("warm reverse scan mismatch")
+			}
+
+			// Bounded ranges, out-of-fence ranges, and multi-leaf seeks.
+			ranges := [][2][]byte{
+				{[]byte("app/v2/records/0000"), []byte("app/v2/records/0005")},
+				{[]byte("app/v2/records/0015"), []byte("app/v2/records/0033")},
+				{[]byte("app/v2/records/0050"), []byte("app/v2/records/0064")},
+				{[]byte("aaa-before-all"), []byte("app/v2/records/0002")},
+				{[]byte("app/v2/records/9999"), []byte("zzz-after-all")},
+				{tt.keys[len(tt.keys)/2], tt.keys[len(tt.keys)/2+25]},
+			}
+			for _, r := range ranges {
+				tt.pager.SetVerifyOnRead(true)
+				wFwd, _ := collectForward(tt.tree, r[0], r[1])
+				wRev, _ := collectReverse(tt.tree, r[0], r[1])
+
+				tt.pager.SetVerifyOnRead(false)
+				gFwd, _ := collectForward(tt.tree, r[0], r[1])
+				gRev, _ := collectReverse(tt.tree, r[0], r[1])
+
+				if strings.Join(gFwd, "\n") != strings.Join(wFwd, "\n") {
+					t.Fatalf("forward range [%q, %q) mismatch: got %d want %d", r[0], r[1], len(gFwd), len(wFwd))
+				}
+				if strings.Join(gRev, "\n") != strings.Join(wRev, "\n") {
+					t.Fatalf("reverse range [%q, %q) mismatch: got %d want %d", r[0], r[1], len(gRev), len(wRev))
+				}
+			}
+
+			// Verify 0 allocs/op for warm Iterator.Seek + short scan.
+			tt.pager.SetVerifyOnRead(false)
+			it := tt.tree.Iterator(nil, nil)
+			defer it.Close()
+			seekKey := tt.keys[len(tt.keys)/2]
+			var sink int
+			allocs := testing.AllocsPerRun(200, func() {
+				it.Seek(seekKey)
+				for steps := 0; steps < 8 && it.Valid(); steps++ {
+					sink += len(it.UnsafeKey()) + len(it.UnsafeValue())
+					it.Next()
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("warm Iterator.Seek+8xNext allocs/op = %v, want 0 (sink=%d)", allocs, sink)
+			}
+		})
+	}
+}
+
+func BenchmarkTreeIteratorPrefixSeek_RouteCache(b *testing.B) {
+	tt := buildTestThreeLevelVarlenTree(b, node.BuilderOptions{InternalBaseDelta: true}, true)
+	seekKeys := make([][]byte, 64)
+	for i := range seekKeys {
+		seekKeys[i] = tt.keys[(i*17)%len(tt.keys)]
+	}
+
+	// Warm internal route cache.
+	tt.pager.SetVerifyOnRead(false)
+	warmIt := tt.tree.Iterator(nil, nil)
+	for ; warmIt.Valid(); warmIt.Next() {
+	}
+	_ = warmIt.Close()
+
+	for _, verify := range []bool{false, true} {
+		name := "route_cache_on"
+		if verify {
+			name = "verify_on_read_off"
+		}
+		b.Run(name, func(b *testing.B) {
+			tt.pager.SetVerifyOnRead(verify)
+			it := tt.tree.Iterator(nil, nil)
+			defer it.Close()
+			var sink int
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				it.Seek(seekKeys[i&(len(seekKeys)-1)])
+				for steps := 0; steps < 8 && it.Valid(); steps++ {
+					sink += len(it.UnsafeKey()) + len(it.UnsafeValue())
+					it.Next()
+				}
+			}
+			_ = sink
+		})
+	}
+}
+
+func TestIteratorFullScanNoRouteCacheChurnAndZeroAllocs(t *testing.T) {
+	t.Run("ForwardNoRouteCachePopulation", func(t *testing.T) {
+		tt := buildTestThreeLevelVarlenTree(t, node.BuilderOptions{InternalBaseDelta: true}, true)
+		tt.pager.SetVerifyOnRead(false)
+
+		it := tt.tree.Iterator(nil, nil)
+		count := 0
+		for ; it.Valid(); it.Next() {
+			if !bytes.Equal(it.UnsafeKey(), tt.keys[count]) {
+				t.Fatalf("forward key[%d] = %q, want %q", count, it.UnsafeKey(), tt.keys[count])
+			}
+			if !bytes.Equal(it.UnsafeValue(), tt.vals[count]) {
+				t.Fatalf("forward val[%d] = %q, want %q", count, it.UnsafeValue(), tt.vals[count])
+			}
+			count++
+		}
+		if err := it.Error(); err != nil {
+			t.Fatalf("forward iterator error: %v", err)
+		}
+		_ = it.Close()
+		if count != len(tt.keys) {
+			t.Fatalf("forward scan count = %d, want %d", count, len(tt.keys))
+		}
+
+		// midIDs[0] was visited during seek(nil), whereas midIDs[1:] were visited
+		// only during sequential stepForward transitions and must not be cached.
+		for i := 1; i < len(tt.midIDs); i++ {
+			if got := tt.pager.GetInternalRoute(tt.midIDs[i]); got != nil {
+				t.Fatalf("stepForward polluted route cache for internal page midIDs[%d]=%d", i, tt.midIDs[i])
+			}
+		}
+
+		// Warm pooled iterator and verify 0 allocs/op on full forward scan.
+		var sink int
+		allocs := testing.AllocsPerRun(50, func() {
+			scanIt := tt.tree.Iterator(nil, nil)
+			for ; scanIt.Valid(); scanIt.Next() {
+				sink += len(scanIt.UnsafeKey()) + len(scanIt.UnsafeValue())
+			}
+			if err := scanIt.Error(); err != nil {
+				t.Fatalf("forward scan error: %v", err)
+			}
+			_ = scanIt.Close()
+		})
+		if allocs != 0 {
+			t.Fatalf("pooled full forward scan allocs/op = %v, want 0 (sink=%d)", allocs, sink)
+		}
+	})
+
+	t.Run("ReverseNoRouteCachePopulation", func(t *testing.T) {
+		tt := buildTestThreeLevelVarlenTree(t, node.BuilderOptions{InternalBaseDelta: true}, true)
+		tt.pager.SetVerifyOnRead(false)
+
+		it := tt.tree.ReverseIterator(nil, nil)
+		count := 0
+		for ; it.Valid(); it.Next() {
+			wantIdx := len(tt.keys) - 1 - count
+			if !bytes.Equal(it.UnsafeKey(), tt.keys[wantIdx]) {
+				t.Fatalf("reverse key[%d] = %q, want %q", count, it.UnsafeKey(), tt.keys[wantIdx])
+			}
+			if !bytes.Equal(it.UnsafeValue(), tt.vals[wantIdx]) {
+				t.Fatalf("reverse val[%d] = %q, want %q", count, it.UnsafeValue(), tt.vals[wantIdx])
+			}
+			count++
+		}
+		if err := it.Error(); err != nil {
+			t.Fatalf("reverse iterator error: %v", err)
+		}
+		_ = it.Close()
+		if count != len(tt.keys) {
+			t.Fatalf("reverse scan count = %d, want %d", count, len(tt.keys))
+		}
+
+		// midIDs[last] was visited during seekRightMost(), whereas midIDs[:last]
+		// were visited only during sequential stepBackward transitions and must not be cached.
+		for i := 0; i < len(tt.midIDs)-1; i++ {
+			if got := tt.pager.GetInternalRoute(tt.midIDs[i]); got != nil {
+				t.Fatalf("stepBackward polluted route cache for internal page midIDs[%d]=%d", i, tt.midIDs[i])
+			}
+		}
+
+		// Warm pooled iterator and verify 0 allocs/op on full reverse scan.
+		var sink int
+		allocs := testing.AllocsPerRun(50, func() {
+			scanIt := tt.tree.ReverseIterator(nil, nil)
+			for ; scanIt.Valid(); scanIt.Next() {
+				sink += len(scanIt.UnsafeKey()) + len(scanIt.UnsafeValue())
+			}
+			if err := scanIt.Error(); err != nil {
+				t.Fatalf("reverse scan error: %v", err)
+			}
+			_ = scanIt.Close()
+		})
+		if allocs != 0 {
+			t.Fatalf("pooled full reverse scan allocs/op = %v, want 0 (sink=%d)", allocs, sink)
+		}
+	})
+
+	t.Run("CacheInternalRouteHonorsAdmissionGate", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := pager.Open(filepath.Join(dir, "iter_admit.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("pager.Open: %v", err)
+		}
+		defer p.Close()
+
+		seps := [][]byte{[]byte("k/001"), []byte("k/002"), []byte("k/003"), []byte("k/004")}
+		children := []uint64{10, 20, 30, 40}
+		n := buildTestInternalNode(t, 60000, node.BuilderOptions{InternalBaseDelta: true}, seps, children, nil, nil, false)
+
+		// Fill all 8192 x 2 ways in the pager route cache so every set is full.
+		for id := uint64(2); id < 2+32768; id++ {
+			if p.ShouldCacheInternalRoute(id) {
+				p.PutInternalRoute(id, &pager.InternalRouteEntry{PageID: id, Children: []uint64{1}})
+			}
+		}
+
+		tr := New(p, nil, 2)
+		it := &Iterator{tree: tr}
+		var coldID uint64 = 100000
+		allocs := testing.AllocsPerRun(200, func() {
+			coldID++
+			it.cacheInternalRoute(page.PageChildRef(coldID), n)
+			if p.GetInternalRoute(coldID) != nil {
+				t.Fatalf("expected cold 1-hit page %d to be rejected by admission gate", coldID)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("cold 1-hit Iterator.cacheInternalRoute allocs/op = %v, want 0", allocs)
+		}
+	})
+}
+
+func buildTestFullScanVarlenTree(b *testing.B) (*pager.Pager, *Tree, [][]byte, int) {
+	b.Helper()
+	dir := b.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "fullscan_50k.db"), 8*1024*1024)
+	if err != nil {
+		b.Fatalf("pager.Open: %v", err)
+	}
+	b.Cleanup(func() { _ = p.Close() })
+
+	// Reserve meta pages 0, 1.
+	if _, err := p.Alloc(2); err != nil {
+		b.Fatalf("Alloc meta: %v", err)
+	}
+
+	const (
+		numMids        = 40
+		leavesPerMid   = 40
+		keysPerLeaf    = 32
+		totalLeafPages = numMids * leavesPerMid // 1600 leaves -> 51,200 keys
+	)
+
+	leafOpts := node.BuilderOptions{
+		LeafPrefixCompression: true,
+		LeafColumnar:          true,
+		PackedValuePtr:        true,
+	}
+	internalOpts := node.BuilderOptions{
+		InternalBaseDelta: true,
+	}
+
+	leafIDs := make([]uint64, totalLeafPages)
+	leafMin := make([][]byte, totalLeafPages)
+	totalKeys := 0
+
+	for l := 0; l < totalLeafPages; l++ {
+		pid, err := p.Alloc(1)
+		if err != nil {
+			b.Fatalf("Alloc leaf %d: %v", l, err)
+		}
+		buf, err := p.Get(pid)
+		if err != nil {
+			b.Fatalf("Get leaf %d: %v", pid, err)
+		}
+		lb := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, leafOpts)
+		lb.SetPageID(pid)
+		for k := 0; k < keysPerLeaf; k++ {
+			key := []byte(fmt.Sprintf("app/v2/records/%04d/item-%02d", l, k))
+			val := []byte(fmt.Sprintf("val-%04d-%02d", l, k))
+			if k == 0 {
+				leafMin[l] = key
+			}
+			if err := lb.AddLeafEntry(key, val, node.FlagInline, page.ValuePtr{}); err != nil {
+				b.Fatalf("AddLeafEntry(%d,%d): %v", l, k, err)
+			}
+			totalKeys++
+		}
+		lb.Finish()
+		leafIDs[l] = pid
+	}
+
+	midIDs := make([]uint64, numMids)
+	midMin := make([][]byte, numMids)
+	for m := 0; m < numMids; m++ {
+		pid, err := p.Alloc(1)
+		if err != nil {
+			b.Fatalf("Alloc mid %d: %v", m, err)
+		}
+		buf, err := p.Get(pid)
+		if err != nil {
+			b.Fatalf("Get mid %d: %v", pid, err)
+		}
+		ib := node.NewBuilderWithOptions(buf, page.PageTypeInternal, internalOpts)
+		ib.SetPageID(pid)
+		base := m * leavesPerMid
+		for j := 0; j < leavesPerMid; j++ {
+			sep := leafMin[base+j]
+			if j == 0 {
+				midMin[m] = sep
+			}
+			if err := ib.AddInternalChildRef(sep, page.PageChildRef(leafIDs[base+j])); err != nil {
+				b.Fatalf("AddInternalChildRef mid %d[%d]: %v", m, j, err)
+			}
+		}
+		ib.Finish()
+		midIDs[m] = pid
+	}
+
+	rootID, err := p.Alloc(1)
+	if err != nil {
+		b.Fatalf("Alloc root: %v", err)
+	}
+	rootBuf, err := p.Get(rootID)
+	if err != nil {
+		b.Fatalf("Get root: %v", err)
+	}
+	rb := node.NewBuilderWithOptions(rootBuf, page.PageTypeInternal, internalOpts)
+	rb.SetPageID(rootID)
+	for m := 0; m < numMids; m++ {
+		if err := rb.AddInternalChildRef(midMin[m], page.PageChildRef(midIDs[m])); err != nil {
+			b.Fatalf("AddInternalChildRef root[%d]: %v", m, err)
+		}
+	}
+	rb.Finish()
+
+	return p, New(p, panicValueReader{}, rootID), midMin, totalKeys
+}
+
+func BenchmarkTreeFullScan(b *testing.B) {
+	p, tr, midMin, totalKeys := buildTestFullScanVarlenTree(b)
+	p.SetVerifyOnRead(false)
+
+	// Warm internal route cache via point seeks (simulating prior reads before
+	// a full scan) so both warm-route and leaf-transition paths are exercised
+	// identically.
+	warmSeekIt := tr.Iterator(nil, nil)
+	for _, k := range midMin {
+		warmSeekIt.Seek(k)
+	}
+	_ = warmSeekIt.Close()
+
+	b.Run("Forward", func(b *testing.B) {
+		// Warm pooled iterator.
+		warm := tr.Iterator(nil, nil)
+		for ; warm.Valid(); warm.Next() {
+		}
+		_ = warm.Close()
+
+		var sink int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			it := tr.Iterator(nil, nil)
+			count := 0
+			for ; it.Valid(); it.Next() {
+				sink += len(it.UnsafeKey()) + len(it.UnsafeValue())
+				count++
+			}
+			if err := it.Error(); err != nil {
+				b.Fatalf("forward scan error: %v", err)
+			}
+			_ = it.Close()
+			if count != totalKeys {
+				b.Fatalf("forward scan count=%d want=%d", count, totalKeys)
+			}
+		}
+		_ = sink
+	})
+
+	b.Run("Reverse", func(b *testing.B) {
+		// Warm pooled iterator.
+		warm := tr.ReverseIterator(nil, nil)
+		for ; warm.Valid(); warm.Next() {
+		}
+		_ = warm.Close()
+
+		var sink int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			it := tr.ReverseIterator(nil, nil)
+			count := 0
+			for ; it.Valid(); it.Next() {
+				sink += len(it.UnsafeKey()) + len(it.UnsafeValue())
+				count++
+			}
+			if err := it.Error(); err != nil {
+				b.Fatalf("reverse scan error: %v", err)
+			}
+			_ = it.Close()
+			if count != totalKeys {
+				b.Fatalf("reverse scan count=%d want=%d", count, totalKeys)
+			}
+		}
+		_ = sink
+	})
+}

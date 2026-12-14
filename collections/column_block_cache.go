@@ -2560,7 +2560,12 @@ func (c *columnBlockCache) evictBytes(
 		var idx int
 		if n == 1 {
 			idx = 0
-		} else if onlyColDict != 0 {
+		} else if skipDict != nil {
+			// Sweep every shard deterministically starting from preferredShard
+			// (adjacent to skipDict) so a protected tail can never starve
+			// eviction from other shards in small multi-shard caches.
+			idx = (preferredShard + attempt) & int(c.shardMask)
+		} else if onlyColDict != 0 || attempt >= n/2 {
 			idx = int(c.evictHand.Add(1) & c.shardMask)
 		} else {
 			// Power-of-4-choices approximate global LRU: lock-free sample of 4

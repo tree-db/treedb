@@ -490,3 +490,92 @@ func TestColumnBlockCache_W12_PartColZeroCopyAndParity(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestColumnBlockCache_W12_EvictBytesSkipDictFallback4Shards(t *testing.T) {
+	// Regression test: in a 4-shard cache (1-15 MiB), when the oldest shard
+	// holds only the protected skipDict entry and other shards hold evictable
+	// entries, getOrBuildDictXXH3HashesCompact must evict from another shard
+	// and successfully cache the computed hash table.
+	const maxBytes int64 = 1 << 20 // 1 MiB -> 4 shards
+	cache := newColumnBlockCache(maxBytes)
+	defer cache.Close()
+
+	// Insert the target dictionary FIRST so it has the oldest lastAccess across all 4 shards.
+	vals := make([]string, 2048) // ~80 KiB dict + 16 KiB xxh3Hashes
+	for i := range vals {
+		vals[i] = fmt.Sprintf("https://skipdict.example/item-%05d", i)
+	}
+	targetDict := newColumnBlockCachedDictFromFlat(nil, nil, vals, nil, nil)
+	targetPK := i5BlockCachePartKey("/tmp/w12_skipdict", "ns", 1, 0)
+	if !cache.putDict(targetPK, "url", columnBlockDictModeValuesByCode, targetDict) {
+		t.Fatalf("putDict target failed")
+	}
+	compactTarget := cache.internPartKey(targetPK)
+	colID := cache.internCol("url")
+	targetShard := cache.shardIndexCompact(columnBlockCompactKey{
+		part:     compactTarget,
+		colID:    colID,
+		kind:     columnBlockCacheKindDict,
+		dictMode: columnBlockDictModeValuesByCode,
+	})
+
+	// Fill the remaining budget using granules placed strictly in OTHER shards.
+	fillGranule := func(idx int) *columnBlockCachedGranule {
+		g := make([]int64, 4096) // 32 KiB
+		g[0] = int64(idx)
+		return newColumnBlockCachedInt64Granule(g, nil, nil)
+	}
+	filled := 0
+	for gIdx := 0; gIdx < 200 && cache.Stats().UsedBytes+36000 < maxBytes; gIdx++ {
+		gk := columnBlockCompactKey{
+			part:       compactTarget,
+			colID:      cache.internCol("other"),
+			granuleIdx: int32(gIdx),
+			kind:       columnBlockCacheKindGranule,
+		}
+		if cache.shardIndexCompact(gk) == targetShard {
+			continue
+		}
+		if !cache.putGranuleCompact(gk, fillGranule(gIdx)) {
+			t.Fatalf("putGranuleCompact(%d) failed", gIdx)
+		}
+		filled++
+	}
+	if filled == 0 {
+		t.Fatalf("failed to fill other shards")
+	}
+	// Top off remaining budget without triggering eviction so extraBytes (16 KiB)
+	// strictly requires eviction from non-protected shards.
+	for pad := 0; pad < 200 && cache.Stats().UsedBytes+4300 < maxBytes; pad++ {
+		gk := columnBlockCompactKey{
+			part:       compactTarget,
+			colID:      cache.internCol("pad"),
+			granuleIdx: int32(pad),
+			kind:       columnBlockCacheKindGranule,
+		}
+		if cache.shardIndexCompact(gk) == targetShard {
+			continue
+		}
+		vals := make([]int64, 512) // 4224 B incl. overhead
+		if !cache.putGranuleCompact(gk, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("pad putGranuleCompact(%d) failed", pad)
+		}
+	}
+	if st := cache.Stats(); st.Evictions != 0 {
+		t.Fatalf("setup unexpectedly evicted entries: %+v", st)
+	}
+	if st := cache.Stats(); st.UsedBytes+int64(len(vals))*8 <= maxBytes {
+		t.Fatalf("setup did not fill cache tightly enough to force eviction: used=%d extra=%d max=%d", st.UsedBytes, int64(len(vals))*8, maxBytes)
+	}
+
+	hashes := cache.getOrBuildDictXXH3HashesCompact(compactTarget, colID, targetDict)
+	if len(hashes) != len(vals) {
+		t.Fatalf("hashes len=%d want %d", len(hashes), len(vals))
+	}
+	if targetDict.xxh3Hashes.Load() == nil {
+		t.Fatalf("expected xxh3Hashes to be cached after evicting from non-protected shards (stats=%+v)", cache.Stats())
+	}
+	if st := cache.Stats(); st.UsedBytes < 0 || st.UsedBytes > maxBytes {
+		t.Fatalf("budget violated: stats=%+v", st)
+	}
+}

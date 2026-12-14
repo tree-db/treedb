@@ -93,18 +93,24 @@ type ColumnZonePredicate struct {
 }
 
 // ColumnTopKBound is a thread-safe dynamic threshold shared across workers
-// during columnar Top-K scans to skip parts whose [Min, Max] cannot enter the Top-K.
+// during columnar Top-K scans to skip parts (and optionally granules) whose
+// [Min, Max] cannot enter the Top-K. Callers must only tighten the bound once
+// a bounded heap of size K is full and the boundary entry is non-null /
+// non-missing.
 type ColumnTopKBound struct {
-	Column string
-	Desc   bool
-	mu     sync.Mutex
-	active atomic.Bool
-	bound  atomic.Int64
+	Column   string
+	Desc     bool
+	IsString bool
+	mu       sync.Mutex
+	active   atomic.Bool
+	bound    atomic.Int64
+	strBound atomic.Pointer[string]
 }
 
-// Update monotonically tightens the shared threshold once a worker's bounded
-// heap is full. Update is serialized under mu so concurrent initializations
-// never clobber a tighter bound, while Current remains lock-free.
+// Update monotonically tightens the shared int64 threshold once a worker's
+// bounded heap is full. Update is serialized under mu so concurrent
+// initializations never clobber a tighter bound, while Current remains
+// lock-free.
 func (b *ColumnTopKBound) Update(val int64) {
 	if b == nil {
 		return
@@ -131,12 +137,64 @@ func (b *ColumnTopKBound) Update(val int64) {
 	b.bound.Store(val)
 }
 
-// Current returns the current active bound if any worker has filled its heap.
+// Current returns the current active int64 bound if any worker has filled its
+// heap.
 func (b *ColumnTopKBound) Current() (int64, bool) {
 	if b == nil || !b.active.Load() {
 		return 0, false
 	}
 	return b.bound.Load(), true
+}
+
+// UpdateString monotonically tightens the shared string threshold once a
+// worker's bounded heap is full. UpdateString is serialized under mu so
+// concurrent initializations never clobber a tighter bound, while StringCutoff
+// remains lock-free.
+func (b *ColumnTopKBound) UpdateString(val string) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if curPtr := b.strBound.Load(); curPtr != nil {
+		cur := *curPtr
+		if b.Desc {
+			// DESC Top-K keeps largest strings; worst in heap is smallest -> tighten upward.
+			if val <= cur {
+				return
+			}
+		} else {
+			// ASC Top-K keeps smallest strings; worst in heap is largest -> tighten downward.
+			if val >= cur {
+				return
+			}
+		}
+	}
+	v := strings.Clone(val)
+	b.strBound.Store(&v)
+}
+
+// StringCutoff returns the current active string bound if any worker has
+// filled its heap.
+func (b *ColumnTopKBound) StringCutoff() (string, bool) {
+	if b == nil {
+		return "", false
+	}
+	p := b.strBound.Load()
+	if p == nil {
+		return "", false
+	}
+	return *p, true
+}
+
+func (b *ColumnTopKBound) hasActiveBound() bool {
+	if b == nil {
+		return false
+	}
+	if b.IsString {
+		return b.strBound.Load() != nil
+	}
+	return b.active.Load()
 }
 
 func signedInt128ToBigInt(lo uint64, hi int64) *big.Int {
@@ -194,6 +252,10 @@ func columnMetadataAggSupportsIntStats(vt ColumnStoreValueType) bool {
 	default:
 		return false
 	}
+}
+
+func columnMetadataAggSupportsStringStats(f TypedStorageField) bool {
+	return f.ValueType == ColumnStoreValueString && f.Dictionary
 }
 
 // ColumnStoreActivePartCount returns the number of active non-delete physical
@@ -502,30 +564,22 @@ func (c *Collection) QueryColumnMetadataAggregates(
 				missedCols = missedCols[:0]
 				if partCacheable {
 					allStringHits = true
-					baseKey := columnMetaStringMinMaxCacheKey{
-						rootDir:    view.ColumnAssetRootDir,
-						namespace:  ref.Namespace,
-						fileID:     ref.FileID,
-						offset:     ref.Offset,
-						length:     ref.Length,
-						checksum:   ref.Checksum,
-						partID:     ref.PartID,
-						generation: ref.Generation,
-					}
 					for si, colName := range stringCols {
-						baseKey.column = colName
-						if cv, ok := globalColumnMetaStringMinMaxCache.get(baseKey); ok {
-							partStrVals[si] = columnMetaStringMinMax{
-								found:    cv.found,
-								hasValue: cv.hasValue,
-								minStr:   cv.minStr,
-								maxStr:   cv.maxStr,
+						key, ok := columnMetaStringMinMaxCacheKeyForRef(view.ColumnAssetRootDir, ref, colName)
+						if ok {
+							if cv, hit := globalColumnMetaStringMinMaxCache.get(key); hit {
+								partStrVals[si] = columnMetaStringMinMax{
+									found:    cv.found,
+									hasValue: cv.hasValue,
+									minStr:   cv.minStr,
+									maxStr:   cv.maxStr,
+								}
+								cachedRows = cv.rows
+								continue
 							}
-							cachedRows = cv.rows
-						} else {
-							allStringHits = false
-							missedCols = append(missedCols, colName)
 						}
+						allStringHits = false
+						missedCols = append(missedCols, colName)
 					}
 				} else {
 					allStringHits = false
@@ -613,6 +667,7 @@ func (c *Collection) QueryColumnMetadataAggregates(
 							rowCount = image.Rows
 							haveRowCount = true
 						}
+						partGranules := columnPartImageGranuleCount(image)
 						if rowCount > 0 {
 							clear(missedIdx)
 							for mi, colName := range missedCols {
@@ -627,23 +682,16 @@ func (c *Collection) QueryColumnMetadataAggregates(
 								si := stringColsIdx[colName]
 								partStrVals[si] = subOut[mi]
 								if partCacheable {
-									globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
-										rootDir:    view.ColumnAssetRootDir,
-										namespace:  ref.Namespace,
-										fileID:     ref.FileID,
-										offset:     ref.Offset,
-										length:     ref.Length,
-										checksum:   ref.Checksum,
-										partID:     ref.PartID,
-										generation: ref.Generation,
-										column:     colName,
-									}, columnMetaStringMinMaxCacheVal{
-										rows:     rowCount,
-										found:    subOut[mi].found,
-										hasValue: subOut[mi].hasValue,
-										minStr:   subOut[mi].minStr,
-										maxStr:   subOut[mi].maxStr,
-									})
+									if k, ok := columnMetaStringMinMaxCacheKeyForRef(view.ColumnAssetRootDir, ref, colName); ok {
+										globalColumnMetaStringMinMaxCache.put(k, columnMetaStringMinMaxCacheVal{
+											rows:     rowCount,
+											granules: partGranules,
+											found:    subOut[mi].found,
+											hasValue: subOut[mi].hasValue,
+											minStr:   subOut[mi].minStr,
+											maxStr:   subOut[mi].maxStr,
+										})
+									}
 								}
 							}
 						} else {
@@ -651,17 +699,9 @@ func (c *Collection) QueryColumnMetadataAggregates(
 								si := stringColsIdx[colName]
 								partStrVals[si] = columnMetaStringMinMax{}
 								if partCacheable {
-									globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
-										rootDir:    view.ColumnAssetRootDir,
-										namespace:  ref.Namespace,
-										fileID:     ref.FileID,
-										offset:     ref.Offset,
-										length:     ref.Length,
-										checksum:   ref.Checksum,
-										partID:     ref.PartID,
-										generation: ref.Generation,
-										column:     colName,
-									}, columnMetaStringMinMaxCacheVal{rows: 0})
+									if k, ok := columnMetaStringMinMaxCacheKeyForRef(view.ColumnAssetRootDir, ref, colName); ok {
+										globalColumnMetaStringMinMaxCache.put(k, columnMetaStringMinMaxCacheVal{rows: 0, granules: partGranules})
+									}
 								}
 							}
 						}
@@ -1013,10 +1053,28 @@ type columnMetaStringMinMaxCacheKey struct {
 
 type columnMetaStringMinMaxCacheVal struct {
 	rows     int
+	granules int
 	found    bool
 	hasValue bool
 	minStr   string
 	maxStr   string
+}
+
+func columnMetaStringMinMaxCacheKeyForRef(rootDir string, ref ColumnAssetRef, colName string) (columnMetaStringMinMaxCacheKey, bool) {
+	if rootDir == "" || colName == "" || ref.Namespace == "" || ref.Length <= 0 || ref.Offset < 0 || ref.Checksum == 0 {
+		return columnMetaStringMinMaxCacheKey{}, false
+	}
+	return columnMetaStringMinMaxCacheKey{
+		rootDir:    filepath.Clean(rootDir),
+		namespace:  ref.Namespace,
+		fileID:     ref.FileID,
+		offset:     ref.Offset,
+		length:     ref.Length,
+		checksum:   ref.Checksum,
+		partID:     ref.PartID,
+		generation: ref.Generation,
+		column:     colName,
+	}, true
 }
 
 type columnMetaStringMinMaxCache struct {

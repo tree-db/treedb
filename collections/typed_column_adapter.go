@@ -10960,7 +10960,21 @@ func typedColumnAdapterComputeBlockMask(
 	part *typedColumnAdapterPart,
 	preds []ColumnZonePredicate,
 ) (keepBlock []bool, keptBlocks int, totalBlocks int, active bool) {
-	if part == nil || part.Part == nil || len(preds) == 0 {
+	return typedColumnAdapterComputeBlockMaskWithTopK(part, preds, nil, false)
+}
+
+// typedColumnAdapterComputeBlockMaskWithTopK computes a conservative per-block
+// keep mask from conjunctive ColumnZonePredicates intersected with an optional
+// active dynamic ColumnTopKBound (supporting both integer and dictionary-encoded
+// string columns with exact tie-safe and NULLS FIRST/LAST handling).
+func typedColumnAdapterComputeBlockMaskWithTopK(
+	part *typedColumnAdapterPart,
+	preds []ColumnZonePredicate,
+	topKBound *ColumnTopKBound,
+	topKNullsLast bool,
+) (keepBlock []bool, keptBlocks int, totalBlocks int, active bool) {
+	hasTopK := topKBound != nil && topKBound.Column != "" && topKBound.hasActiveBound()
+	if part == nil || part.Part == nil || (len(preds) == 0 && !hasTopK) {
 		return nil, 0, 0, false
 	}
 	for _, pred := range preds {
@@ -11255,6 +11269,109 @@ func typedColumnAdapterComputeBlockMask(
 			}
 		}
 	}
+
+	if hasTopK {
+		if col, ok := part.columnByName(topKBound.Column); ok {
+			if pc, hasPC := part.Part.Columns[col.Definition.Name]; hasPC && len(pc.Blocks) > 0 {
+				ensureMask := func() bool {
+					if keepBlock == nil {
+						totalBlocks = len(pc.Blocks)
+						keepBlock = make([]bool, totalBlocks)
+						for i := range keepBlock {
+							keepBlock[i] = true
+						}
+						return true
+					}
+					return len(pc.Blocks) == totalBlocks
+				}
+				if topKBound.IsString {
+					if boundStr, boundActive := topKBound.StringCutoff(); boundActive &&
+						col.Field.ValueType == ColumnStoreValueString &&
+						col.Field.Dictionary &&
+						(col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 ||
+							col.Definition.Encoding == typedcolumn.EncodingNullableInt64) {
+						lb, _, exact, hasDict := typedColumnAdapterStringDictLowerBound(col, boundStr)
+						if (hasDict || (col.Field.Nullable && topKNullsLast)) && ensureMask() {
+							lb64 := int64(lb)
+							ub := lb
+							if exact {
+								ub++
+							}
+							ub64 := int64(ub)
+							for bi, blk := range pc.Blocks {
+								if !keepBlock[bi] {
+									continue
+								}
+								nullOrMissing := blk.Granule.NullCount + blk.Granule.DefaultCount
+								if !topKNullsLast {
+									// NULLS FIRST: never prune any granule that may contain NULL or Missing rows.
+									if nullOrMissing > 0 || !hasDict || !blk.Granule.HasMinMax {
+										continue
+									}
+								} else {
+									// NULLS LAST: active cutoff means K non-null values are already known,
+									// so an all-NULL/Missing granule can never enter Top-K.
+									if blk.Granule.Rows > 0 && nullOrMissing >= blk.Granule.Rows {
+										keepBlock[bi] = false
+										continue
+									}
+									if !hasDict || !blk.Granule.HasMinMax {
+										continue
+									}
+								}
+								if topKBound.Desc {
+									// Keeping largest K values: prune only when every value is strictly < boundStr.
+									if blk.Granule.Max < lb64 {
+										keepBlock[bi] = false
+									}
+								} else {
+									// Keeping smallest K values: prune only when every value is strictly > boundStr.
+									if blk.Granule.Min >= ub64 {
+										keepBlock[bi] = false
+									}
+								}
+							}
+						}
+					}
+				} else {
+					if boundVal, boundActive := topKBound.Current(); boundActive &&
+						columnMetadataAggSupportsIntStats(col.Field.ValueType) &&
+						!col.Definition.StatsDisabled &&
+						ensureMask() {
+						for bi, blk := range pc.Blocks {
+							if !keepBlock[bi] {
+								continue
+							}
+							nullOrMissing := blk.Granule.NullCount + blk.Granule.DefaultCount
+							if !topKNullsLast {
+								if nullOrMissing > 0 || !blk.Granule.HasMinMax {
+									continue
+								}
+							} else {
+								if blk.Granule.Rows > 0 && nullOrMissing >= blk.Granule.Rows {
+									keepBlock[bi] = false
+									continue
+								}
+								if !blk.Granule.HasMinMax {
+									continue
+								}
+							}
+							if topKBound.Desc {
+								if blk.Granule.Max < boundVal {
+									keepBlock[bi] = false
+								}
+							} else {
+								if blk.Granule.Min > boundVal {
+									keepBlock[bi] = false
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	if keepBlock == nil {
 		return nil, 0, 0, false
 	}
@@ -12110,33 +12227,56 @@ func typedColumnAdapterCanPruneBlocksForProjectedScan(
 	fields []TypedStorageField,
 	keepBlock []bool,
 ) (pruned bool, keptRows int, keptBlocks int, decodedGranules int) {
+	return typedColumnAdapterCanPruneBlocksForProjectedScanWithNullable(part, names, fields, keepBlock, false)
+}
+
+func typedColumnAdapterCanPruneBlocksForProjectedScanWithNullable(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	keepBlock []bool,
+	allowNullableCached bool,
+) (pruned bool, keptRows int, keptBlocks int, decodedGranules int) {
 	if part == nil || part.Part == nil || len(keepBlock) == 0 || len(names) == 0 {
 		return false, 0, 0, 0
 	}
 	var firstCol typedcolumn.ColumnPartColumn
 	for i, name := range names {
 		field := fields[i]
-		if field.Nullable {
-			return false, 0, 0, 0
-		}
 		col, ok := part.columnByName(name)
 		if !ok {
 			return false, 0, 0, 0
 		}
-		supported := false
-		switch field.ValueType {
-		case ColumnStoreValueInt64, ColumnStoreValueBool:
-			supported = true
-		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
-			supported = col.Definition.Type == typedcolumn.ColumnTypeInt64
-		case ColumnStoreValueString:
-			supported = field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32
-		}
-		if !supported {
-			return false, 0, 0, 0
-		}
 		pc, ok := part.Part.Columns[col.Definition.Name]
 		if !ok || len(pc.Blocks) != len(keepBlock) {
+			return false, 0, 0, 0
+		}
+		supported := false
+		if field.Nullable {
+			if !allowNullableCached || pc.Definition.Encoding != typedcolumn.EncodingNullableInt64 {
+				return false, 0, 0, 0
+			}
+			switch field.ValueType {
+			case ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32, ColumnStoreValueBool:
+				supported = true
+			case ColumnStoreValueString:
+				supported = field.Dictionary && (col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0)
+			}
+		} else {
+			switch field.ValueType {
+			case ColumnStoreValueInt64, ColumnStoreValueBool:
+				supported = true
+			case ColumnStoreValueDouble:
+				supported = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
+					(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64)
+			case ColumnStoreValueFloat32:
+				supported = col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
+					(allowNullableCached && col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
+			case ColumnStoreValueString:
+				supported = field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32
+			}
+		}
+		if !supported {
 			return false, 0, 0, 0
 		}
 		if i == 0 {
@@ -12396,7 +12536,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 	compactPart := cache.internPartKey(partKey)
 	partHash := hashColumnBlockPartPrefix(compactPart)
 	rowCount := batch.Rows
-	prunedUsed, keptRows, keptBlocks, decodedGranules := typedColumnAdapterCanPruneBlocksForProjectedScan(part, names, fields, keepBlock)
+	prunedUsed, keptRows, keptBlocks, decodedGranules := typedColumnAdapterCanPruneBlocksForProjectedScanWithNullable(part, names, fields, keepBlock, true)
 	if prunedUsed {
 		rowCount = keptRows
 		batch.Rows = keptRows
@@ -12954,6 +13094,31 @@ func typedColumnAdapterInt64Stats(part *typedColumnAdapterPart, columnName strin
 	return part.Part.ColumnStats.Int64Column(columnName)
 }
 
+func typedColumnAdapterStringDictMinMax(col typedColumnAdapterColumn) (minStr, maxStr string, ok bool) {
+	if cd := col.cachedProjectedDict; cd != nil && cd.count() > 0 {
+		minStr, ok1 := cd.valueAt(0)
+		maxStr, ok2 := cd.valueAt(cd.count() - 1)
+		return minStr, maxStr, ok1 && ok2
+	}
+	if n := len(col.DictionaryValuesByCode); n > 0 {
+		return col.DictionaryValuesByCode[0], col.DictionaryValuesByCode[n-1], true
+	}
+	if len(col.Dictionary) > 0 {
+		first := true
+		for s := range col.Dictionary {
+			if first {
+				minStr, maxStr, first = s, s, false
+			} else if s < minStr {
+				minStr = s
+			} else if s > maxStr {
+				maxStr = s
+			}
+		}
+		return minStr, maxStr, !first
+	}
+	return "", "", false
+}
+
 // typedColumnAdapterPartMatchesZone evaluates conjunctive ColumnZonePredicates
 // and an optional dynamic ColumnTopKBound against part metadata (ColumnStats
 // Min/Max, block Granule Min/Max, and string Dictionary vocabularies) BEFORE
@@ -12962,6 +13127,7 @@ func typedColumnAdapterPartMatchesZone(
 	part *typedColumnAdapterPart,
 	preds []ColumnZonePredicate,
 	topKBound *ColumnTopKBound,
+	topKNullsLast bool,
 ) bool {
 	if part == nil || part.Part == nil {
 		return true
@@ -13065,49 +13231,135 @@ func typedColumnAdapterPartMatchesZone(
 		}
 	}
 
-	// Dynamic Top-K bound pruning: skip parts whose [Min, Max] cannot enter the heap.
-	// Require NullCount == 0 and ValueCount == Count (or all granules non-null) so
-	// neither NULL nor Missing rows can be pruned.
-	if boundVal, active := topKBound.Current(); active && topKBound.Column != "" {
+	// Dynamic Top-K bound pruning: skip parts whose [Min, Max] cannot enter the heap,
+	// preserving exact tie-safe (< / >) and NULLS FIRST/LAST semantics.
+	if topKBound != nil && topKBound.Column != "" && topKBound.hasActiveBound() {
 		colMeta, hasColMeta := part.columnByName(topKBound.Column)
-		if hasColMeta && projectedColumnKindForValueType(colMeta.Field.ValueType) == ProjectedColumnInt64 {
-			hasRange := false
-			var minV, maxV int64
-			if st, ok := part.Part.ColumnStats.Int64Column(topKBound.Column); ok && st.HasMinMax && st.NullCount == 0 && st.ValueCount == st.Count {
-				hasRange = true
-				minV = st.Min
-				maxV = st.Max
-			} else if pc, ok := part.Part.Columns[topKBound.Column]; ok && len(pc.Blocks) > 0 && !colMeta.Field.Nullable {
-				allHave := true
-				for bi, blk := range pc.Blocks {
-					if !blk.Granule.HasMinMax || blk.Granule.NullCount != 0 {
-						allHave = false
-						break
-					}
-					if bi == 0 {
-						minV = blk.Granule.Min
-						maxV = blk.Granule.Max
-					} else {
-						if blk.Granule.Min < minV {
-							minV = blk.Granule.Min
+		if hasColMeta {
+			if topKBound.IsString {
+				if boundStr, active := topKBound.StringCutoff(); active && columnMetadataAggSupportsStringStats(colMeta.Field) {
+					hasNull := false
+					allNull := false
+					nullCheckOK := true
+					if colMeta.Field.Nullable {
+						pc, hasPC := part.Part.Columns[colMeta.Definition.Name]
+						if !hasPC || len(pc.Blocks) == 0 {
+							nullCheckOK = false
+						} else {
+							totalRows := 0
+							nullOrMissing := 0
+							for _, blk := range pc.Blocks {
+								totalRows += blk.Granule.Rows
+								nullOrMissing += blk.Granule.NullCount + blk.Granule.DefaultCount
+							}
+							allNull = totalRows == 0 || nullOrMissing >= totalRows
+							hasNull = nullOrMissing > 0
 						}
-						if blk.Granule.Max > maxV {
-							maxV = blk.Granule.Max
+					}
+					if nullCheckOK {
+						if !topKNullsLast {
+							if !hasNull {
+								if minStr, maxStr, ok := typedColumnAdapterStringDictMinMax(colMeta); ok {
+									if topKBound.Desc {
+										if maxStr < boundStr {
+											return false
+										}
+									} else {
+										if minStr > boundStr {
+											return false
+										}
+									}
+								}
+							}
+						} else {
+							if allNull {
+								return false
+							}
+							if minStr, maxStr, ok := typedColumnAdapterStringDictMinMax(colMeta); ok {
+								if topKBound.Desc {
+									if maxStr < boundStr {
+										return false
+									}
+								} else {
+									if minStr > boundStr {
+										return false
+									}
+								}
+							}
 						}
 					}
 				}
-				hasRange = allHave
-			}
-			if hasRange {
-				if topKBound.Desc {
-					// Keeping largest K values; if part Max < current worst in heap, skip!
-					if maxV < boundVal {
-						return false
+			} else if boundVal, active := topKBound.Current(); active && columnMetadataAggSupportsIntStats(colMeta.Field.ValueType) {
+				hasRange := false
+				hasNull := false
+				allNull := false
+				var minV, maxV int64
+				if st, ok := part.Part.ColumnStats.Int64Column(colMeta.Definition.Name); ok {
+					rows := st.Count
+					hasRange = st.HasMinMax
+					allNull = st.ValueCount == 0
+					hasNull = st.NullCount > 0 || st.ValueCount < rows
+					minV = st.Min
+					maxV = st.Max
+				} else if pc, ok := part.Part.Columns[colMeta.Definition.Name]; ok && len(pc.Blocks) > 0 && !colMeta.Definition.StatsDisabled {
+					allNonNullHave := true
+					hasAnyMinMax := false
+					totalRows := 0
+					nullOrMissing := 0
+					for _, blk := range pc.Blocks {
+						g := blk.Granule
+						totalRows += g.Rows
+						blockNullOrMissing := g.NullCount + g.DefaultCount
+						nullOrMissing += blockNullOrMissing
+						if !g.HasMinMax {
+							if blockNullOrMissing < g.Rows {
+								allNonNullHave = false
+							}
+							continue
+						}
+						if !hasAnyMinMax {
+							minV = g.Min
+							maxV = g.Max
+							hasAnyMinMax = true
+						} else {
+							if g.Min < minV {
+								minV = g.Min
+							}
+							if g.Max > maxV {
+								maxV = g.Max
+							}
+						}
+					}
+					allNull = totalRows == 0 || nullOrMissing >= totalRows
+					hasNull = nullOrMissing > 0
+					hasRange = allNonNullHave && hasAnyMinMax
+				}
+				if !topKNullsLast {
+					if !hasNull && hasRange {
+						if topKBound.Desc {
+							if maxV < boundVal {
+								return false
+							}
+						} else {
+							if minV > boundVal {
+								return false
+							}
+						}
 					}
 				} else {
-					// Keeping smallest K values; if part Min > current worst in heap, skip!
-					if minV > boundVal {
+					if allNull {
 						return false
+					}
+					if hasRange {
+						if topKBound.Desc {
+							if maxV < boundVal {
+								return false
+							}
+						} else {
+							if minV > boundVal {
+								return false
+							}
+						}
 					}
 				}
 			}

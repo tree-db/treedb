@@ -862,9 +862,11 @@ func TestFixedWALRecycleTDBWAL4_DirectMmapPointAndCommandStopWitness(t *testing.
 		t.Fatalf("expected v4 writable mmap fixed writer, got fixed=%+v mmapLen=%d", w.fixed, len(w.fixed.mmap))
 	}
 
-	// 1. Direct-mmap relaxed point command append.
+	// 1. Direct-mmap relaxed point command append. Use >4 KiB value so end1 and
+	// end2 both land past writeRecycledFixedWAL's 8 KiB zeroed prefix in the
+	// 0x5a-filled stale prior-incarnation region.
 	key := []byte("tdbwal4-direct-mmap-point-key")
-	val := bytes.Repeat([]byte("p"), 96)
+	val := bytes.Repeat([]byte("p"), 5<<10)
 	valLen, payloadLen, frameSize, err := trustedRawKVPointCommandFrameLens(RawKVOpSet, key, val, 11)
 	if err != nil {
 		t.Fatalf("trustedRawKVPointCommandFrameLens: %v", err)
@@ -874,6 +876,9 @@ func TestFixedWALRecycleTDBWAL4_DirectMmapPointAndCommandStopWitness(t *testing.
 		t.Fatalf("tryAppendFixedRawKVPointCommandV2DirectMmap=(%v, %v), want (true, nil)", handled, err)
 	}
 	end1 := w.fixed.physical
+	if end1 < 2*fixedWALHeaderSize {
+		t.Fatalf("end1=%d must exceed writeRecycledFixedWAL 8 KiB zeroed prefix", end1)
+	}
 	if !allZeroBytes(w.fixed.mmap[end1 : end1+fixedWALWitnessSize]) {
 		t.Fatalf("expected 96-byte zero stop witness after direct-mmap point append at offset %d", end1)
 	}

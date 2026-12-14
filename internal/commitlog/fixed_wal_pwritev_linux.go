@@ -3,13 +3,17 @@
 package commitlog
 
 import (
+	"errors"
 	"io"
 	"os"
 
 	"golang.org/x/sys/unix"
 )
 
-const fixedWALSupportsPwritev = true
+const (
+	fixedWALSupportsPwritev       = true
+	fixedWALSupportsPwritev2DSync = true
+)
 
 func writeFixedAtParts(file *os.File, offset int64, header, frame, tail []byte) (uint64, error) {
 	if file == nil {
@@ -61,6 +65,72 @@ func writeFixedAtParts(file *os.File, offset int64, header, frame, tail []byte) 
 		return syscalls, ctrlErr
 	}
 	return syscalls, opErr
+}
+
+// pwritev2FixedAtPartsDSync fuses writing a fixed-WAL extent and syncing its
+// data into a single Linux pwritev2(..., RWF_DSYNC) syscall. When the very
+// first syscall returns ENOSYS, EINVAL, or EOPNOTSUPP with zero bytes written,
+// it reports supported=false, err=nil so the caller can latch per-writer
+// fallback to pwritev + fdatasync without poisoning fail-stop error state.
+// Any error after advancing offset (or any hard I/O error like EIO/ENOSPC)
+// returns supported=true with the error so callers latch fail-stop.
+func pwritev2FixedAtPartsDSync(file *os.File, offset int64, header, frame, tail []byte) (uint64, bool, error) {
+	if file == nil {
+		return 0, true, os.ErrInvalid
+	}
+	rawConn, err := file.SyscallConn()
+	if err != nil {
+		return 0, true, err
+	}
+	parts := [3][]byte{header, frame, tail}
+	remaining := parts[:]
+	var syscalls uint64
+	var totalWritten int64
+	var opErr error
+	supported := true
+	ctrlErr := rawConn.Control(func(fd uintptr) {
+		for len(remaining) > 0 {
+			for len(remaining) > 0 && len(remaining[0]) == 0 {
+				remaining = remaining[1:]
+			}
+			if len(remaining) == 0 {
+				return
+			}
+			syscalls++
+			n, werr := unix.Pwritev2(int(fd), remaining, offset, unix.RWF_DSYNC)
+			if werr != nil {
+				if werr == unix.EINTR || werr == unix.EAGAIN {
+					continue
+				}
+				if totalWritten == 0 && (errors.Is(werr, unix.ENOSYS) || errors.Is(werr, unix.EINVAL) || errors.Is(werr, unix.EOPNOTSUPP)) {
+					supported = false
+					return
+				}
+				opErr = werr
+				return
+			}
+			if n <= 0 {
+				opErr = io.ErrShortWrite
+				return
+			}
+			totalWritten += int64(n)
+			offset += int64(n)
+			written := n
+			for written > 0 && len(remaining) > 0 {
+				if written >= len(remaining[0]) {
+					written -= len(remaining[0])
+					remaining = remaining[1:]
+					continue
+				}
+				remaining[0] = remaining[0][written:]
+				written = 0
+			}
+		}
+	})
+	if ctrlErr != nil {
+		return syscalls, true, ctrlErr
+	}
+	return syscalls, supported, opErr
 }
 
 // hintFixedWALWriteback asynchronously initiates writeback for a bounded

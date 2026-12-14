@@ -212,6 +212,11 @@ var fixedWALUnacceptedSync = stableio.SyncFile
 var fixedWALRepairWrite = writeFixedAt
 var fixedWALRepairSync = stableio.SyncFile
 var fixedWALRepairOpen = rootpublication.OpenStableChildFile
+var fixedWALPwritev2DSyncFn = pwritev2FixedAtPartsDSync
+
+func writeFixedAtPartsDSync(file *os.File, offset int64, header, frame, tail []byte) (uint64, bool, error) {
+	return fixedWALPwritev2DSyncFn(file, offset, header, frame, tail)
+}
 
 var fixedWALMagic = [8]byte{'T', 'D', 'B', 'W', 'A', 'L', 3, 0}
 var fixedWALMagicV4 = [8]byte{'T', 'D', 'B', 'W', 'A', 'L', 4, 0}
@@ -247,6 +252,8 @@ type fixedWALValidatedFrame struct {
 type fixedWAL struct {
 	identity                    [16]byte
 	capacity, physical, logical int64
+	syncedPhysical              int64
+	dsyncedPhysical             int64
 	relaxedFrontier             int64
 	v4                          bool
 	dirtyRelaxedTail            bool
@@ -887,6 +894,7 @@ func writeInitializedFixedWALCancelable(file *os.File, capacity int64, cancelled
 		return nil, err
 	}
 	state.tailZeroed = true
+	state.syncedPhysical = fixedWALHeaderSize
 	return state, nil
 }
 
@@ -926,6 +934,7 @@ func writeRecycledFixedWALCancelable(file *os.File, capacity int64, cancelled fu
 	if err := syncWALData(file); err != nil {
 		return nil, err
 	}
+	state.syncedPhysical = fixedWALHeaderSize
 	return state, nil
 }
 func writeFixedAt(file io.WriterAt, p []byte, offset int64) error {
@@ -1880,6 +1889,163 @@ func (w *Writer) flushFixed() error {
 		return w.poisonCommandBuffer(err)
 	}
 	return nil
+}
+
+// tryFlushFixedDSync attempts Path A fused write+sync via pwritev2(RWF_DSYNC)
+// for a single pending fixed-WAL extent when all safety preconditions hold:
+//   - active fixed container with no prior unsynced bytes before state.physical
+//   - per-writer dsync support not latched false
+//   - no pending directory sync, dirty mmap, or relaxed frontier header update
+//   - durabilitycut disabled and default commitlog syncFn active
+//   - pending buffer contains exactly one complete frame fitting in capacity
+//
+// Returns (true, nil) when the extent was durably written and synced in one
+// fused syscall so Writer.Sync can skip the trailing fdatasync.
+func (w *Writer) tryFlushFixedDSync() (bool, error) {
+	if w == nil || w.f == nil || w.fixed == nil || w.dsyncUnsupported || w.dirSyncPending {
+		return false, nil
+	}
+	if durabilitycut.Enabled() || !isDefaultCommitlogSyncFn(w.syncFn) {
+		return false, nil
+	}
+	state := w.fixed
+	if state.mmapDirty || state.relaxedFrontier != 0 || len(state.pending) < segmentHeaderSize {
+		return false, nil
+	}
+	frameSize := segmentHeaderSize + int(binary.LittleEndian.Uint32(state.pending[:4]))
+	if frameSize != len(state.pending) {
+		return false, nil
+	}
+	end, geometryErr := fixedWALExtentEnd(state.physical, int64(frameSize))
+	if geometryErr != nil || end > state.capacity {
+		return false, nil
+	}
+	if err := w.waitPendingMmapSync(); err != nil {
+		return false, err
+	}
+	if state.mmapDirty {
+		return false, nil
+	}
+	// Ensure zero unsynced bytes precede state.physical; RWF_DSYNC only
+	// guarantees durability of the written extent [state.physical, end).
+	if w.journalFileSync != nil {
+		if err := w.journalFileSync.err(); err != nil {
+			return false, err
+		}
+		if state.syncedPhysical < state.physical &&
+			(w.segmentSeq == 0 || !w.journalFileSync.alreadySynced(w.segmentSeq, uint64(state.physical))) {
+			return false, nil
+		}
+	} else if state.syncedPhysical < state.physical {
+		return false, nil
+	}
+
+	// Validate the pending frame using the exact same checks as fixedWAL.flush.
+	state.extents = nil
+	state.validatedFrames = nil
+	if state.pendingTrustedEnd == len(state.pending) {
+		if err := validateTrustedFixedWALFrames(state.pending); err != nil {
+			return false, w.poisonCommandBuffer(err)
+		}
+	} else if _, _, err := validateFixedWALFrames(state.pending); err != nil {
+		return false, w.poisonCommandBuffer(err)
+	}
+
+	frame := state.pending
+	lsn := binary.LittleEndian.Uint64(frame[segmentHeaderSize+20 : segmentHeaderSize+28])
+	supported, err := state.flushExtentDSync(w, frame, lsn, end)
+	if !supported {
+		w.dsyncUnsupported = true
+		return false, nil
+	}
+	if err != nil {
+		state.pendingLogical = 0
+		state.pendingPhysical = 0
+		state.pendingTrustedEnd = 0
+		state.pendingTrustedLastLSN = 0
+		return false, w.poisonCommandBuffer(err)
+	}
+	state.pending = state.pending[:0]
+	state.pendingLogical = 0
+	state.pendingPhysical = 0
+	state.pendingTrustedEnd = 0
+	state.pendingTrustedLastLSN = 0
+	return true, nil
+}
+
+func (state *fixedWAL) flushExtentDSync(w *Writer, frame []byte, lsn uint64, end int64) (bool, error) {
+	var frameCRC uint32
+	if len(frame) >= 2048 {
+		frameCRC = crc32IEEECombine(crc.Checksum(frame[:segmentHeaderSize]), binary.LittleEndian.Uint32(frame[4:8]), len(frame)-segmentHeaderSize)
+	} else {
+		frameCRC = crc.Checksum(frame)
+	}
+	imageSize := int(end - state.physical)
+	stopWitnessSize := 0
+	if state.v4 && end+fixedWALWitnessSize <= state.capacity {
+		stopWitnessSize = fixedWALWitnessSize
+	}
+
+	var header [fixedWALWitnessSize]byte
+	copy(header[:], fixedWALExtentMagic[:])
+	copy(header[8:24], state.identity[:])
+	binary.LittleEndian.PutUint64(header[24:32], uint64(state.physical))
+	binary.LittleEndian.PutUint64(header[32:40], uint64(state.logical))
+	binary.LittleEndian.PutUint64(header[40:48], uint64(len(frame)))
+	binary.LittleEndian.PutUint64(header[48:56], uint64(end))
+	binary.LittleEndian.PutUint64(header[56:64], lsn)
+	binary.LittleEndian.PutUint64(header[64:72], lsn)
+	binary.LittleEndian.PutUint32(header[72:76], frameCRC)
+	headerCRC := crc.Checksum(header[:92])
+	binary.LittleEndian.PutUint32(header[92:96], headerCRC)
+
+	padLen := imageSize - 2*fixedWALWitnessSize - len(frame)
+	var tail [fixedWALAlignment - 1 + 2*fixedWALWitnessSize]byte
+	footer := tail[padLen : padLen+fixedWALWitnessSize]
+	copy(footer, header[:])
+	copy(footer, fixedWALEndMagic[:])
+	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
+	tailLen := padLen + fixedWALWitnessSize + stopWitnessSize
+
+	var (
+		syscalls  uint64
+		elapsed   time.Duration
+		attempted bool
+	)
+	supported, err := w.journalFileSync.runDSyncThrough(w.segmentSeq, uint64(end), func() (bool, error) {
+		attempted = true
+		started := time.Now()
+		sc, ok, werr := writeFixedAtPartsDSync(w.f, state.physical, header[:], frame, tail[:tailLen])
+		elapsed = time.Since(started)
+		syscalls = sc
+		return ok, werr
+	})
+	if !supported {
+		return false, nil
+	}
+	if !attempted {
+		return true, err
+	}
+	if syscalls == 0 {
+		syscalls = 1
+	}
+	w.observeWriteSyscalls(syscalls, uint64(imageSize+stopWitnessSize), elapsed, err)
+	w.fileSyncCalls.Add(1)
+	if ns := elapsed.Nanoseconds(); ns > 0 {
+		w.fileSyncNs.Add(uint64(ns))
+	}
+	if err != nil {
+		w.fileSyncErrors.Add(1)
+		state.tailZeroed = false
+		return true, err
+	}
+	w.dsyncFusedCalls.Add(1)
+	state.logical += int64(len(frame))
+	state.physical = end
+	state.syncedPhysical = end
+	state.dsyncedPhysical = end
+	state.lastLSN = lsn
+	return true, nil
 }
 
 // discardUnacceptedFixedSuccessor is only for an exact freshly created

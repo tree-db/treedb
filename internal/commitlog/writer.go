@@ -248,6 +248,7 @@ type Writer struct {
 	maxSegmentSize         int64
 	cleanEmptySynced       bool
 	dirSyncPending         bool
+	dsyncUnsupported       bool
 	writebackHintOffset    int64
 	writtenFileBytes       int64
 	compress               bool
@@ -263,6 +264,7 @@ type Writer struct {
 	fileSyncCalls          atomic.Uint64
 	fileSyncNs             atomic.Uint64
 	fileSyncErrors         atomic.Uint64
+	dsyncFusedCalls        atomic.Uint64
 	directorySyncCalls     atomic.Uint64
 	directorySyncNs        atomic.Uint64
 	directorySyncErrors    atomic.Uint64
@@ -340,11 +342,14 @@ type DurabilityStats struct {
 	FileSyncCalls       uint64
 	FileSyncNs          uint64
 	FileSyncErrors      uint64
+	DSyncFusedCalls     uint64
 	DirectorySyncCalls  uint64
 	DirectorySyncNs     uint64
 	DirectorySyncErrors uint64
 	FixedRotation       FixedWALRotationStats
 }
+
+func (s DurabilityStats) fusedCalls() uint64 { return s.DSyncFusedCalls }
 
 func (w *Writer) ActiveBytes() int64 {
 	if w == nil {
@@ -577,6 +582,7 @@ func (w *Writer) DurabilityStats() DurabilityStats {
 		FileSyncCalls:       w.fileSyncCalls.Load(),
 		FileSyncNs:          w.fileSyncNs.Load(),
 		FileSyncErrors:      w.fileSyncErrors.Load(),
+		DSyncFusedCalls:     w.dsyncFusedCalls.Load(),
 		DirectorySyncCalls:  w.directorySyncCalls.Load(),
 		DirectorySyncNs:     w.directorySyncNs.Load(),
 		DirectorySyncErrors: w.directorySyncErrors.Load(),
@@ -694,7 +700,12 @@ func (w *Writer) syncFile() error {
 			return err
 		}
 	}
-	return w.syncPinnedFileThrough(w.f, w.syncFn, w.segmentSeq, uint64(w.StableBytes()))
+	stable := w.StableBytes()
+	err := w.syncPinnedFileThrough(w.f, w.syncFn, w.segmentSeq, uint64(stable))
+	if err == nil && w.fixed != nil && stable > w.fixed.syncedPhysical {
+		w.fixed.syncedPhysical = stable
+	}
+	return err
 }
 
 func (w *Writer) syncPinnedFile(file *os.File, syncFile func(*os.File) error) error {
@@ -2957,6 +2968,11 @@ func (w *Writer) Sync() error {
 	}
 	if err := w.bw.Flush(); err != nil {
 		return err
+	}
+	if fused, err := w.tryFlushFixedDSync(); err != nil {
+		return err
+	} else if fused {
+		return nil
 	}
 	if err := w.flushFixed(); err != nil {
 		return err

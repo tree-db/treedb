@@ -34,6 +34,7 @@ type CapturedSync struct {
 	root, path, walDir string
 	LSN                uint64
 	Bytes              uint64
+	dsynced            bool
 	once               sync.Once
 }
 
@@ -77,7 +78,14 @@ func (j *CommandJournal) CaptureSyncInto(target *CapturedSync, rotated []*rootpu
 		}
 		j.writer.dirSyncPending = false
 	}
-	*target = CapturedSync{journal: j, writer: j.writer, root: j.root, path: j.path, walDir: j.walDir, LSN: j.activeSegmentMaxLSN, Bytes: uint64(j.writer.StableBytes())}
+	stableBytes := uint64(j.writer.StableBytes())
+	alreadyDSynced := j.writer.fixed != nil &&
+		j.writer.fixed.dsyncedPhysical == j.writer.fixed.physical &&
+		j.writer.fixed.physical > fixedWALHeaderSize &&
+		!durabilitycut.Enabled() &&
+		isDefaultCommitlogSyncFn(j.writer.syncFn) &&
+		j.fileSync.alreadySynced(j.segmentSeq, stableBytes)
+	*target = CapturedSync{journal: j, writer: j.writer, root: j.root, path: j.path, walDir: j.walDir, LSN: j.activeSegmentMaxLSN, Bytes: stableBytes, dsynced: alreadyDSynced}
 	defer func() {
 		if err != nil {
 			for _, token := range target.rotated {
@@ -162,6 +170,18 @@ func (target *CapturedSync) Sync() error {
 		}
 		if err := emit(durabilitycut.BeforeDependencyFileSync); err != nil {
 			return err
+		}
+		// Skip a redundant trailing fdatasync only when this exact active frontier
+		// was already durably flushed via Path A pwritev2(RWF_DSYNC) and fail-stop
+		// state remains clean.
+		if target.dsynced && !durabilitycut.Enabled() && isDefaultCommitlogSyncFn(target.active.syncFile) {
+			covered, err := target.writer.journalFileSync.alreadySyncedOrErr(target.active.seq, target.Bytes)
+			if err != nil {
+				return err
+			}
+			if covered {
+				return emit(durabilitycut.AfterDependencyFileSync)
+			}
 		}
 		// This zero-frontier handle is only a pin. A successful sync still
 		// performs physical I/O using the exact file's captured mode.

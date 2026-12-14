@@ -21,11 +21,14 @@ const (
 	radixWorkerBufBytes         = 8 * 1024  // 8 KiB per-worker per-partition L1 staging buffer (<= 256 parts)
 	radixHighPartWorkerBufBytes = 4 * 1024  // 4 KiB per-worker per-partition staging buffer (>= 512 parts)
 	radixMinWorkerBufBytes      = 512       // floor for very tight memory budgets
-	radixMemSlabSmallBytes      = 8 * 1024  // 8 KiB initial partition chunk slab
-	radixMemSlabMedBytes        = 16 * 1024 // 16 KiB second partition chunk slab
+	radixMemSlabTinyBytes       = 4 * 1024  // 4 KiB initial worker/partition chunk slab
+	radixMemSlabSmallBytes      = 8 * 1024  // 8 KiB small partition chunk slab
+	radixMemSlabMedBytes        = 16 * 1024 // 16 KiB medium partition chunk slab
 	radixMemSlabBytes           = 64 * 1024 // 64 KiB steady-state coalesced partition chunk slab
-	radixSpillIOBufBytes        = 64 * 1024 // 64 KiB buffered spill file reader/writer
-	radixMaxRecursiveDepth      = 4
+	radixSpillIOBufBytes              = 64 * 1024 // 64 KiB buffered spill file reader/writer
+	radixMaxRecursiveDepth            = 4
+	radixMaxZeroCopyWorkerBudgetBytes = 256 << 20 // 256 MiB ceiling across all workers
+	radixUnboundedZeroCopyBudgetBytes = 128 << 20 // 128 MiB default when maxMem == 0
 )
 
 // radixSpillTestHooks provides optional deterministic test instrumentation
@@ -53,6 +56,7 @@ type radixExecTelemetry struct {
 var radixTestHooks atomic.Pointer[radixSpillTestHooks]
 
 var (
+	radixSpillChunk4KPool  sync.Pool
 	radixSpillChunk8KPool  sync.Pool
 	radixSpillChunk16KPool sync.Pool
 	radixSpillChunk64KPool sync.Pool
@@ -60,6 +64,12 @@ var (
 
 func acquireRadixSpillChunk(slabCap int) []byte {
 	switch slabCap {
+	case radixMemSlabTinyBytes:
+		if v := radixSpillChunk4KPool.Get(); v != nil {
+			arr := v.(*[radixMemSlabTinyBytes]byte)
+			return arr[:0:radixMemSlabTinyBytes]
+		}
+		return new([radixMemSlabTinyBytes]byte)[:0:radixMemSlabTinyBytes]
 	case radixMemSlabSmallBytes:
 		if v := radixSpillChunk8KPool.Get(); v != nil {
 			arr := v.(*[radixMemSlabSmallBytes]byte)
@@ -82,19 +92,29 @@ func acquireRadixSpillChunk(slabCap int) []byte {
 	return make([]byte, 0, slabCap)
 }
 
+// releaseRadixSpillChunk returns a standalone owned chunk (allocated via
+// acquireRadixSpillChunk or make([]byte, ...), never a sub-slice of a larger
+// slab) back to the matching size-class pool.
+func releaseRadixSpillChunk(ch []byte) {
+	switch cap(ch) {
+	case radixMemSlabTinyBytes:
+		arr := (*[radixMemSlabTinyBytes]byte)(ch[:radixMemSlabTinyBytes])
+		radixSpillChunk4KPool.Put(arr)
+	case radixMemSlabSmallBytes:
+		arr := (*[radixMemSlabSmallBytes]byte)(ch[:radixMemSlabSmallBytes])
+		radixSpillChunk8KPool.Put(arr)
+	case radixMemSlabMedBytes:
+		arr := (*[radixMemSlabMedBytes]byte)(ch[:radixMemSlabMedBytes])
+		radixSpillChunk16KPool.Put(arr)
+	case radixMemSlabBytes:
+		arr := (*[radixMemSlabBytes]byte)(ch[:radixMemSlabBytes])
+		radixSpillChunk64KPool.Put(arr)
+	}
+}
+
 func releaseRadixSpillChunks(chunks [][]byte) {
 	for i, ch := range chunks {
-		switch cap(ch) {
-		case radixMemSlabSmallBytes:
-			arr := (*[radixMemSlabSmallBytes]byte)(ch[:radixMemSlabSmallBytes])
-			radixSpillChunk8KPool.Put(arr)
-		case radixMemSlabMedBytes:
-			arr := (*[radixMemSlabMedBytes]byte)(ch[:radixMemSlabMedBytes])
-			radixSpillChunk16KPool.Put(arr)
-		case radixMemSlabBytes:
-			arr := (*[radixMemSlabBytes]byte)(ch[:radixMemSlabBytes])
-			radixSpillChunk64KPool.Put(arr)
-		}
+		releaseRadixSpillChunk(ch)
 		chunks[i] = nil
 	}
 }
@@ -102,6 +122,7 @@ func releaseRadixSpillChunks(chunks [][]byte) {
 type radixPartition struct {
 	mu             sync.Mutex
 	chunks         [][]byte
+	chunksInline   [4][]byte
 	memBytes       int64
 	memBytesAtomic atomic.Int64
 	totalBytes     int64
@@ -181,6 +202,47 @@ func chooseRadixPartitionLayout(workers int, maxMem int64) (numParts int, worker
 		}
 	}
 	return numParts, workerBufBytes
+}
+
+// chooseRadixZeroCopyMaxSlab returns the maximum per-worker per-partition
+// pooled chunk size for zero-copy Phase-1 handoff, or 0 when the memory budget
+// is too tight for 4 KiB pooled slabs (falling back to compact staging slabs).
+func chooseRadixZeroCopyMaxSlab(workers, activeParts int, maxMem, spillTrigger int64) int {
+	if workers < 1 {
+		workers = 1
+	}
+	if activeParts < 1 {
+		return 0
+	}
+	slots := int64(workers) * int64(activeParts)
+	var budget int64
+	if maxMem > 0 {
+		budget = maxMem / 4
+		if budget > radixMaxZeroCopyWorkerBudgetBytes {
+			budget = radixMaxZeroCopyWorkerBudgetBytes
+		}
+	} else {
+		budget = radixUnboundedZeroCopyBudgetBytes
+	}
+	maxPerSlot := budget / slots
+	if spillTrigger > 0 {
+		perPartCap := spillTrigger / int64(activeParts*2)
+		if maxPerSlot > perPartCap {
+			maxPerSlot = perPartCap
+		}
+	}
+	switch {
+	case maxPerSlot >= radixMemSlabBytes:
+		return radixMemSlabBytes
+	case maxPerSlot >= radixMemSlabMedBytes:
+		return radixMemSlabMedBytes
+	case maxPerSlot >= radixMemSlabSmallBytes:
+		return radixMemSlabSmallBytes
+	case maxPerSlot >= radixMemSlabTinyBytes:
+		return radixMemSlabTinyBytes
+	default:
+		return 0
+	}
 }
 
 func newRadixSpillStore(numParts int, maxMemBytes int64, parentDir string) *radixSpillStore {
@@ -310,14 +372,16 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 		}
 	}
 	if !appended {
-		// Progressive slab sizing (8 KiB -> 16 KiB -> 64 KiB) avoids over-allocating
-		// 32-64 MiB of sparse slabs on small/medium queries with 512/1024 partitions
-		// while preserving 64 KiB coalescing for large high-cardinality partitions.
+		// Progressive slab sizing (4 KiB -> 8 KiB -> 16 KiB -> 64 KiB) avoids
+		// over-allocating sparse slabs on small/medium queries with 512/1024
+		// partitions while preserving 64 KiB coalescing for large partitions.
 		var slabCap int
 		switch len(p.chunks) {
 		case 0:
-			slabCap = radixMemSlabSmallBytes
+			slabCap = radixMemSlabTinyBytes
 		case 1:
+			slabCap = radixMemSlabSmallBytes
+		case 2:
 			slabCap = radixMemSlabMedBytes
 		default:
 			slabCap = radixMemSlabBytes
@@ -336,11 +400,83 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 		}
 		chunk := acquireRadixSpillChunk(slabCap)[:len(data)]
 		copy(chunk, data)
+		if p.chunks == nil {
+			p.chunks = p.chunksInline[:0]
+		}
 		p.chunks = append(p.chunks, chunk)
 		addedMem = int64(cap(chunk))
 		p.memBytes += addedMem
 		p.memBytesAtomic.Store(p.memBytes)
 	}
+	live := s.liveMemBytes.Add(addedMem)
+	p.mu.Unlock()
+
+	if s.spillTrigger > 0 && live > s.spillTrigger {
+		if err := s.evictToTarget(s.spillTrigger * 3 / 4); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AppendOwnedChunk transfers ownership of a standalone pooled/heap chunk
+// containing rows complete packed tuples directly into partition partIdx with
+// zero runtime.memmove on the in-memory path.
+//
+// Ownership contract: regardless of whether AppendOwnedChunk returns nil or an
+// error, the caller surrenders ownership of chunk and must never read, write,
+// or release it afterward. chunk must be a standalone slice starting at index 0
+// of its backing array (e.g. from acquireRadixSpillChunk or make([]byte, ...)),
+// never a sub-slice of a larger staging slab.
+func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64) error {
+	if len(chunk) == 0 || rows <= 0 {
+		releaseRadixSpillChunk(chunk)
+		return nil
+	}
+	if s.closed.Load() {
+		releaseRadixSpillChunk(chunk)
+		return errors.New("query: radix spill store closed")
+	}
+	p := &s.parts[partIdx]
+	n := int64(len(chunk))
+
+	p.mu.Lock()
+	p.rowCount += rows
+	p.totalBytes += n
+	if p.spilled {
+		err := writeFramedChunkLocked(p, chunk)
+		if err == nil {
+			p.diskBytes += n
+			s.spilledBytes.Add(n)
+			s.spillCount.Add(1)
+		}
+		p.mu.Unlock()
+		releaseRadixSpillChunk(chunk)
+		return err
+	}
+
+	// If this is a sparse under-filled chunk (e.g. final tail flush) and the
+	// partition's current tail chunk has room, coalesce it and immediately
+	// recycle chunk to avoid pinning mostly-empty slabs under 512/1024 parts.
+	if len(chunk) < cap(chunk)/2 && len(p.chunks) > 0 {
+		last := p.chunks[len(p.chunks)-1]
+		if cap(last)-len(last) >= len(chunk) {
+			p.chunks[len(p.chunks)-1] = append(last, chunk...)
+			p.mu.Unlock()
+			releaseRadixSpillChunk(chunk)
+			return nil
+		}
+	}
+
+	// Zero-copy ownership handoff: store chunk directly in p.chunks and charge
+	// its full backing-array capacity to liveMemBytes.
+	if p.chunks == nil {
+		p.chunks = p.chunksInline[:0]
+	}
+	p.chunks = append(p.chunks, chunk)
+	addedMem := int64(cap(chunk))
+	p.memBytes += addedMem
+	p.memBytesAtomic.Store(p.memBytes)
 	live := s.liveMemBytes.Add(addedMem)
 	p.mu.Unlock()
 
@@ -415,7 +551,7 @@ func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string) error {
 	freed := p.memBytes
 	p.diskBytes += written
 	chunks := p.chunks
-	p.chunks = nil
+	p.chunks = p.chunksInline[:0]
 	p.memBytes = 0
 	p.memBytesAtomic.Store(0)
 	releaseRadixSpillChunks(chunks)
@@ -563,6 +699,10 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 	}
 	chunks := p.chunks
 	p.chunks = nil
+	if len(chunks) <= len(p.chunksInline) {
+		releaseRadixSpillChunks(chunks)
+		chunks = nil
+	}
 	spillPath := p.spillPath
 	p.spillPath = ""
 	if p.spillBufBytes > 0 {
@@ -575,7 +715,9 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 		p.spillBuf = nil
 	}
 	p.mu.Unlock()
-	releaseRadixSpillChunks(chunks)
+	if len(chunks) > 0 {
+		releaseRadixSpillChunks(chunks)
+	}
 	if spillPath != "" {
 		_ = os.Remove(spillPath)
 	}
@@ -607,9 +749,15 @@ func (s *radixSpillStore) Close() {
 		}
 		chunks := p.chunks
 		p.chunks = nil
+		if len(chunks) <= len(p.chunksInline) {
+			releaseRadixSpillChunks(chunks)
+			chunks = nil
+		}
 		p.spillPath = ""
 		p.mu.Unlock()
-		releaseRadixSpillChunks(chunks)
+		if len(chunks) > 0 {
+			releaseRadixSpillChunks(chunks)
+		}
 	}
 	s.spillMu.Lock()
 	dir := s.spillDir

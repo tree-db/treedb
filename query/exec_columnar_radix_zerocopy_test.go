@@ -1,0 +1,823 @@
+package query
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math/bits"
+	"strings"
+	"sync"
+	"testing"
+
+	"treedb.dev/collections"
+)
+
+func TestRadixSpillStore_AppendOwnedChunkZeroCopyAndSpill(t *testing.T) {
+	t.Run("ZeroCopyPointerIdentityAndSparseCoalesce", func(t *testing.T) {
+		store := newRadixSpillStore(8, 0, "")
+		defer store.Close()
+
+		// Full chunk (>= cap/2): must be handed off zero-copy without memmove.
+		ch1 := acquireRadixSpillChunk(radixMemSlabTinyBytes)
+		ch1 = ch1[:radixMemSlabTinyBytes-16]
+		for i := range ch1 {
+			ch1[i] = byte(i*7 + 3)
+		}
+		ptr1 := &ch1[0]
+		if err := store.AppendOwnedChunk(2, ch1, 100); err != nil {
+			t.Fatalf("AppendOwnedChunk full: %v", err)
+		}
+		if len(store.parts[2].chunks) != 1 {
+			t.Fatalf("chunks=%d want=1", len(store.parts[2].chunks))
+		}
+		if &store.parts[2].chunks[0][0] != ptr1 {
+			t.Fatalf("expected zero-copy backing array pointer identity, got copy")
+		}
+		if store.LiveMemBytes() != radixMemSlabTinyBytes {
+			t.Fatalf("LiveMemBytes=%d want=%d", store.LiveMemBytes(), radixMemSlabTinyBytes)
+		}
+
+		// Second full chunk (16 KiB): also zero-copy.
+		ch2 := acquireRadixSpillChunk(radixMemSlabMedBytes)
+		ch2 = ch2[:radixMemSlabMedBytes-64]
+		for i := range ch2 {
+			ch2[i] = byte(i*11 + 5)
+		}
+		ptr2 := &ch2[0]
+		if err := store.AppendOwnedChunk(2, ch2, 200); err != nil {
+			t.Fatalf("AppendOwnedChunk med: %v", err)
+		}
+		if len(store.parts[2].chunks) != 2 {
+			t.Fatalf("chunks=%d want=2", len(store.parts[2].chunks))
+		}
+		if &store.parts[2].chunks[1][0] != ptr2 {
+			t.Fatalf("expected zero-copy pointer identity for 16K chunk")
+		}
+
+		// Tiny tail (< cap/2) that fits in trailing 64 bytes of ch2: must coalesce
+		// without adding a new chunk or increasing liveMemBytes.
+		beforeLive := store.LiveMemBytes()
+		ch3 := acquireRadixSpillChunk(radixMemSlabTinyBytes)
+		ch3 = ch3[:32]
+		for i := range ch3 {
+			ch3[i] = byte(0xA0 + i)
+		}
+		if err := store.AppendOwnedChunk(2, ch3, 1); err != nil {
+			t.Fatalf("AppendOwnedChunk tiny tail: %v", err)
+		}
+		if len(store.parts[2].chunks) != 2 {
+			t.Fatalf("expected tiny tail to coalesce into existing chunk, got chunks=%d", len(store.parts[2].chunks))
+		}
+		if store.LiveMemBytes() != beforeLive {
+			t.Fatalf("LiveMemBytes changed on coalesce: got=%d want=%d", store.LiveMemBytes(), beforeLive)
+		}
+		if store.PartitionRowCount(2) != 301 {
+			t.Fatalf("rowCount=%d want=301", store.PartitionRowCount(2))
+		}
+		wantTotal := int64((radixMemSlabTinyBytes - 16) + (radixMemSlabMedBytes - 64) + 32)
+		if store.PartitionTotalBytes(2) != wantTotal {
+			t.Fatalf("totalBytes=%d want=%d", store.PartitionTotalBytes(2), wantTotal)
+		}
+
+		var got []byte
+		var scratch []byte
+		if err := store.ForEachChunk(2, &scratch, func(ch []byte) error {
+			got = append(got, ch...)
+			return nil
+		}); err != nil {
+			t.Fatalf("ForEachChunk: %v", err)
+		}
+		if int64(len(got)) != wantTotal {
+			t.Fatalf("streamed bytes=%d want=%d", len(got), wantTotal)
+		}
+		store.ReleasePartition(2)
+		if store.LiveMemBytes() != 0 {
+			t.Fatalf("LiveMemBytes after ReleasePartition=%d want=0", store.LiveMemBytes())
+		}
+	})
+
+	t.Run("ConcurrentAppendOwnedChunkWithSpill", func(t *testing.T) {
+		const (
+			numParts    = 16
+			numWorkers  = 8
+			chunksEach  = 12
+			payloadSize = 3500
+		)
+		store := newRadixSpillStore(numParts, 256*1024, "")
+		defer store.Close()
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, numWorkers)
+		for wi := 0; wi < numWorkers; wi++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for p := 0; p < numParts; p++ {
+					for k := 0; k < chunksEach; k++ {
+						slabCap := radixMemSlabTinyBytes
+						if k%3 == 1 {
+							slabCap = radixMemSlabSmallBytes
+						}
+						ch := acquireRadixSpillChunk(slabCap)[:payloadSize]
+						fill := byte((p*31 + id*7 + k) & 0xFF)
+						for i := range ch {
+							ch[i] = fill
+						}
+						if err := store.AppendOwnedChunk(p, ch, 10); err != nil {
+							errCh <- err
+							return
+						}
+					}
+				}
+			}(wi)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent AppendOwnedChunk: %v", err)
+		}
+		if err := store.SealForRead(); err != nil {
+			t.Fatalf("SealForRead: %v", err)
+		}
+		if store.spilledParts.Load() == 0 {
+			t.Fatalf("expected disk spill under 256 KiB budget")
+		}
+		var scratch []byte
+		wantBytes := int64(numWorkers * chunksEach * payloadSize)
+		wantRows := int64(numWorkers * chunksEach * 10)
+		for p := 0; p < numParts; p++ {
+			if rc := store.PartitionRowCount(p); rc != wantRows {
+				t.Fatalf("part %d rows=%d want=%d", p, rc, wantRows)
+			}
+			if tb := store.PartitionTotalBytes(p); tb != wantBytes {
+				t.Fatalf("part %d bytes=%d want=%d", p, tb, wantBytes)
+			}
+			var seen int64
+			if err := store.ForEachChunk(p, &scratch, func(ch []byte) error {
+				if len(ch)%payloadSize != 0 {
+					return fmt.Errorf("unexpected chunk len %d", len(ch))
+				}
+				for off := 0; off < len(ch); off += payloadSize {
+					b0 := ch[off]
+					for i := 1; i < payloadSize; i++ {
+						if ch[off+i] != b0 {
+							return fmt.Errorf("corrupted chunk byte at off=%d+%d", off, i)
+						}
+					}
+				}
+				seen += int64(len(ch))
+				return nil
+			}); err != nil {
+				t.Fatalf("ForEachChunk(%d): %v", p, err)
+			}
+			if seen != wantBytes {
+				t.Fatalf("part %d streamed=%d want=%d", p, seen, wantBytes)
+			}
+			store.ReleasePartition(p)
+		}
+		if store.LiveMemBytes() != 0 {
+			t.Fatalf("LiveMemBytes after releasing all parts=%d want=0", store.LiveMemBytes())
+		}
+	})
+
+	t.Run("ClosedStoreReleasesOwnedChunk", func(t *testing.T) {
+		store := newRadixSpillStore(8, 0, "")
+		store.Close()
+		ch := acquireRadixSpillChunk(radixMemSlabTinyBytes)[:128]
+		if err := store.AppendOwnedChunk(0, ch, 1); err == nil {
+			t.Fatalf("expected error on closed store")
+		}
+	})
+}
+
+func TestRadixZeroCopyWorker_LayoutLazyProgressiveAndRelease(t *testing.T) {
+	// Verify slab sizing policy across budget regimes.
+	if got := chooseRadixZeroCopyMaxSlab(16, 1024, 4<<30, 2<<30); got != radixMemSlabMedBytes {
+		t.Fatalf("16x1024@4G maxSlab=%d want=%d (16 KiB)", got, radixMemSlabMedBytes)
+	}
+	if got := chooseRadixZeroCopyMaxSlab(4, 512, 512<<20, 256<<20); got != radixMemSlabBytes {
+		t.Fatalf("4x512@512M maxSlab=%d want=%d (64 KiB)", got, radixMemSlabBytes)
+	}
+	if got := chooseRadixZeroCopyMaxSlab(4, 16, 256<<10, 128<<10); got != 0 {
+		t.Fatalf("4x16@256K maxSlab=%d want=0 (compact staging)", got)
+	}
+	if got := chooseRadixZeroCopyMaxSlab(2, 8, 64<<10, 32<<10); got != 0 {
+		t.Fatalf("2x8@64K maxSlab=%d want=0 (compact staging)", got)
+	}
+
+	// Verify lazy allocation (untouched partitions remain nil), progressive
+	// step-up (4K -> 8K -> 16K), oversized tuple (> 64 KiB), and sparse tail
+	// compaction in flushAll.
+	const numParts = 32
+	store := newRadixSpillStore(numParts, 0, "")
+	defer store.Close()
+
+	zc := acquireRadixPhase1ZeroCopyBufs(numParts)
+	w := &radixPhase1Worker{
+		zcMeta:   zc,
+		zeroCopy: true,
+		maxSlab:  radixMemSlabMedBytes, // 16 KiB cap
+		bufs:     zc.bufs,
+		counts:   zc.counts,
+		flushes:  zc.flushes,
+	}
+	defer w.release()
+
+	// Write enough tuples into partition 3 to cross 4K -> 8K -> 16K.
+	const recBytes = 64
+	const totalRecs = 600 // 38,400 bytes -> flushes 4K, 8K, 16K, leaves tail
+	for i := 0; i < totalRecs; i++ {
+		b, n, err := w.reserveBufSlow(3, recBytes, store)
+		if err != nil {
+			t.Fatalf("reserveBufSlow(%d): %v", i, err)
+		}
+		binary.LittleEndian.PutUint64(b[n:], uint64(i))
+		w.bufs[3] = b
+		w.counts[3]++
+	}
+
+	// Untouched partitions must still be nil (0 bytes allocated).
+	for p := 0; p < numParts; p++ {
+		if p != 3 && w.bufs[p] != nil {
+			t.Fatalf("expected untouched partition %d to stay nil, got cap=%d", p, cap(w.bufs[p]))
+		}
+	}
+	if w.flushes[3] < 2 {
+		t.Fatalf("expected progressive flushes >= 2, got %d", w.flushes[3])
+	}
+	if cap(w.bufs[3]) != radixMemSlabMedBytes {
+		t.Fatalf("expected steady-state chunk cap=%d, got=%d", radixMemSlabMedBytes, cap(w.bufs[3]))
+	}
+
+	// Write an oversized tuple (> 64 KiB) into partition 7.
+	const bigNeed = 70 * 1024
+	bBig, nBig, err := w.reserveBufSlow(7, bigNeed, store)
+	if err != nil {
+		t.Fatalf("reserveBufSlow oversized: %v", err)
+	}
+	if nBig != 0 || len(bBig) != bigNeed {
+		t.Fatalf("oversized n=%d len=%d want 0/%d", nBig, len(bBig), bigNeed)
+	}
+	bBig[0] = 0x5A
+	bBig[bigNeed-1] = 0xA5
+	w.bufs[7] = bBig
+	w.counts[7]++
+
+	// Write a tiny 128-byte tail into partition 11 (will compact via AppendChunk on flushAll).
+	bTiny, _, err := w.reserveBufSlow(11, 128, store)
+	if err != nil {
+		t.Fatalf("reserveBufSlow tiny: %v", err)
+	}
+	bTiny[0] = 0x77
+	w.bufs[11] = bTiny
+	w.counts[11]++
+
+	if err := w.flushAll(store); err != nil {
+		t.Fatalf("flushAll: %v", err)
+	}
+	if store.PartitionRowCount(3) != totalRecs || store.PartitionTotalBytes(3) != totalRecs*recBytes {
+		t.Fatalf("part 3 rows=%d bytes=%d want=%d/%d", store.PartitionRowCount(3), store.PartitionTotalBytes(3), totalRecs, totalRecs*recBytes)
+	}
+	if store.PartitionRowCount(7) != 1 || store.PartitionTotalBytes(7) != bigNeed {
+		t.Fatalf("part 7 rows=%d bytes=%d want=1/%d", store.PartitionRowCount(7), store.PartitionTotalBytes(7), bigNeed)
+	}
+	if store.PartitionRowCount(11) != 1 || store.PartitionTotalBytes(11) != 128 {
+		t.Fatalf("part 11 rows=%d bytes=%d want=1/128", store.PartitionRowCount(11), store.PartitionTotalBytes(11))
+	}
+
+	// Verify early release without flushAll frees owned chunks cleanly (cancel path).
+	zc2 := acquireRadixPhase1ZeroCopyBufs(numParts)
+	w2 := &radixPhase1Worker{
+		zcMeta:   zc2,
+		zeroCopy: true,
+		maxSlab:  radixMemSlabMedBytes,
+		bufs:     zc2.bufs,
+		counts:   zc2.counts,
+		flushes:  zc2.flushes,
+	}
+	if _, _, err := w2.reserveBufSlow(5, 64, store); err != nil {
+		t.Fatalf("w2 reserveBufSlow: %v", err)
+	}
+	w2.counts[5] = 1
+	w2.release()
+	if w2.bufs != nil || w2.zcMeta != nil {
+		t.Fatalf("expected w2.release to clear state")
+	}
+}
+
+func TestRadixPartTable_PreSizeFromRowCountAndTotalBytes(t *testing.T) {
+	// Build a packed chunk for Int64Int64String + COUNT(*) with 2,500 unique
+	// keys and 64-byte strings (total string payload = 160,000 bytes).
+	plan := &radixGroupByPlan{
+		shape:            radixShapeInt64Int64String,
+		numIntKeys:       2,
+		hasStrKey:        true,
+		countStarOnly:    true,
+		packHashMask:     true,
+		keyOffset:        8,
+		fixedBytes:       28,
+		preAggFixedBytes: 36,
+		supportsLocalPreAgg: true,
+		preAggBit:        8,
+	}
+
+	const numRows = 2500
+	const strLen = 64
+	recSize := plan.fixedBytes + strLen
+	chunk := make([]byte, numRows*recSize)
+	pos := 0
+	for i := 0; i < numRows; i++ {
+		k0 := int64(i + 1)
+		k1 := int64(i % 60)
+		s := fmt.Sprintf("search-phrase-presize-%05d-%s", i, strings.Repeat("x", strLen-28))
+		if len(s) != strLen {
+			t.Fatalf("unexpected str len %d", len(s))
+		}
+		h := radixHashInt64Int64String(k0, k1, []byte(s), 0, 0)
+		binary.LittleEndian.PutUint64(chunk[pos:], packRadixHdr(h, 0))
+		binary.LittleEndian.PutUint64(chunk[pos+8:], uint64(k0))
+		binary.LittleEndian.PutUint64(chunk[pos+16:], uint64(k1))
+		binary.LittleEndian.PutUint32(chunk[pos+24:], uint32(strLen))
+		copy(chunk[pos+28:], s)
+		pos += recSize
+	}
+
+	tbl, err := newRadixPartTableWithBytes(plan, 0, numRows, int64(len(chunk)), 0, NullSemanticsSQL, false)
+	if err != nil {
+		t.Fatalf("newRadixPartTableWithBytes: %v", err)
+	}
+	wantArena := numRows * strLen
+	if cap(tbl.strArena) < wantArena {
+		t.Fatalf("strArena cap=%d want>=%d (from totalBytes)", cap(tbl.strArena), wantArena)
+	}
+	if cap(tbl.entI64I64Str) < numRows {
+		t.Fatalf("entI64I64Str cap=%d want>=%d", cap(tbl.entI64I64Str), numRows)
+	}
+	if cap(tbl.counts) < numRows {
+		t.Fatalf("counts cap=%d want>=%d", cap(tbl.counts), numRows)
+	}
+	initArenaCap := cap(tbl.strArena)
+	initEntCap := cap(tbl.entI64I64Str)
+
+	if err := tbl.consumeChunk(context.Background(), chunk); err != nil {
+		t.Fatalf("consumeChunk: %v", err)
+	}
+	if tbl.growCount != 0 {
+		t.Fatalf("expected 0 bucket rehashes with pre-sizing, got growCount=%d", tbl.growCount)
+	}
+	if cap(tbl.strArena) != initArenaCap {
+		t.Fatalf("strArena reallocated during consumeChunk: init=%d after=%d", initArenaCap, cap(tbl.strArena))
+	}
+	if cap(tbl.entI64I64Str) != initEntCap {
+		t.Fatalf("entI64I64Str reallocated during consumeChunk: init=%d after=%d", initEntCap, cap(tbl.entI64I64Str))
+	}
+	if tbl.count != numRows {
+		t.Fatalf("count=%d want=%d", tbl.count, numRows)
+	}
+
+	// Verify cross-shape reuse via resetForNextPartitionWithBytes pre-sizes
+	// when transitioning from a small Int64 table to a larger Int64Int64String table.
+	smallPlan := &radixGroupByPlan{shape: radixShapeInt64, numIntKeys: 1, countStarOnly: true, packHashMask: true, keyOffset: 8, fixedBytes: 16}
+	reused, err := newRadixPartTableWithBytes(smallPlan, 0, 16, 256, 0, NullSemanticsSQL, false)
+	if err != nil {
+		t.Fatalf("small table: %v", err)
+	}
+	reused.plan = plan
+	reused.resetForNextPartitionWithBytes(0, numRows, int64(len(chunk)), 0)
+	if cap(reused.strArena) < wantArena || cap(reused.entI64I64Str) < numRows {
+		t.Fatalf("resetForNextPartitionWithBytes did not pre-size: arena=%d ent=%d", cap(reused.strArena), cap(reused.entI64I64Str))
+	}
+	if err := reused.consumeChunk(context.Background(), chunk); err != nil {
+		t.Fatalf("reused consumeChunk: %v", err)
+	}
+	if reused.growCount != 0 {
+		t.Fatalf("expected 0 rehashes on reused table, got %d", reused.growCount)
+	}
+
+	// Verify tight budget pre-sizing never exceeds budget/2 and never causes
+	// false errRadixPartitionTooLarge on skewed/repeating keys.
+	const tightBudget = 64 * 1024
+	tightTbl, err := newRadixPartTableWithBytes(plan, 0, 100000, 10*1024*1024, tightBudget, NullSemanticsSQL, false)
+	if err != nil {
+		t.Fatalf("tight budget newRadixPartTableWithBytes failed: %v", err)
+	}
+	if tightTbl.memBytes() > tightBudget/2+64 {
+		t.Fatalf("tight pre-sizing exceeded budget/2: memBytes=%d budget=%d", tightTbl.memBytes(), tightBudget)
+	}
+}
+
+func TestColumnarRadixGroupBy_FilteredDenseAndZeroCopyParity(t *testing.T) {
+	const numRows = 8000
+	rows := make([]map[string]any, numRows)
+	longTail := strings.Repeat("z", 18*1024) // > 16 KiB oversized string key
+	for i := 0; i < numRows; i++ {
+		phrase := fmt.Sprintf("p-%04d", i%317)
+		if i%11 == 0 {
+			phrase = ""
+		} else if i == 123 || i == 4567 {
+			phrase = longTail
+		}
+		rows[i] = map[string]any{
+			"WatchID":         int64(100000 + (i % 2500)),
+			"UserID":          int64(5000 + (i % 701)),
+			"ClientIP":        int64(100 + (i % 193)),
+			"SearchEngineID":  int64(i % 9),
+			"IsRefresh":       int64(i & 1),
+			"ResolutionWidth": int64(640 + (i%8)*160),
+			"BigVal":          int64(i * 13),
+			"Score":           float64(i%29) * 0.75,
+			"EventTime":       fmt.Sprintf("2013-07-15 %02d:%02d:%02d", (i/3600)%24, (i/60)%60, i%60),
+			"SearchPhrase":    phrase,
+			"URL":             fmt.Sprintf("https://zero-copy.example/%04d", i%401),
+		}
+	}
+	fx := openCB4TestFixture(t, rows)
+	defer fx.close()
+
+	cases := []struct {
+		name string
+		plan QueryPlan
+		opts QueryOptions
+	}{
+		{
+			name: "filtered_dense_int64_count_star",
+			plan: QueryPlan{
+				Filter: Bin(OpGt, Field("SearchEngineID"), Lit(Int64Value(2))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "WatchID", Expr: Field("WatchID")}},
+					Aggs: []AggSpec{{Op: AggCountStar, Name: "c"}},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}, {Expr: Field("WatchID")}},
+				Limit:   20,
+			},
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8},
+		},
+		{
+			name: "filtered_dense_int64_pair_two_int_vals",
+			plan: QueryPlan{
+				Filter: Bin(OpNeq, Field("SearchPhrase"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "SearchEngineID", Expr: Field("SearchEngineID")},
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+					},
+					Aggs: []AggSpec{
+						{Op: AggCountStar, Name: "c"},
+						{Op: AggSum, Expr: Field("IsRefresh"), Name: "s"},
+						{Op: AggAvg, Expr: Field("ResolutionWidth"), Name: "a"},
+					},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}, {Expr: Field("SearchEngineID")}, {Expr: Field("ClientIP")}},
+				Limit:   20,
+			},
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8},
+		},
+		{
+			name: "filtered_dense_i64_str_with_oversized_key",
+			plan: QueryPlan{
+				Filter: Bin(OpNeq, Field("SearchPhrase"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{{Op: AggCountStar, Name: "c"}},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}, {Expr: Field("UserID")}, {Expr: Field("SearchPhrase")}},
+				Limit:   20,
+			},
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8},
+		},
+		{
+			name: "unfiltered_dense_i64_extract_str_q18_with_oversized_key",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "m", Expr: Call("EXTRACT", Lit(StringValue("minute")), Field("EventTime"))},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{{Op: AggCountStar, Name: "c"}},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}, {Expr: Field("UserID")}, {Expr: Field("m")}, {Expr: Field("SearchPhrase")}},
+				Limit:   20,
+			},
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8},
+		},
+		{
+			name: "filtered_dense_i64_extract_str_q18",
+			plan: QueryPlan{
+				Filter: Bin(OpGte, Field("SearchEngineID"), Lit(Int64Value(3))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "m", Expr: Call("EXTRACT", Lit(StringValue("minute")), Field("EventTime"))},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{{Op: AggCountStar, Name: "c"}},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("c"), Desc: true}, {Expr: Field("UserID")}, {Expr: Field("m")}, {Expr: Field("SearchPhrase")}},
+				Limit:   20,
+			},
+			opts: QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, tel := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, tc.plan, tc.opts, false)
+			if !tel.usedRadix {
+				t.Fatalf("%s: expected radix path", tc.name)
+			}
+			want, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, tc.plan, tc.opts, true)
+			assertRowsExactMatch(t, tc.name, got, want, true)
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Direct Phase-1 Scatter & Phase-2 Pre-Size Microbenchmarks (for A/B vs main)
+// ---------------------------------------------------------------------------
+
+func makeSyntheticRadixBatch(nRows int) *collections.ProjectedColumnBatch {
+	k0 := make([]int64, nRows)
+	k1 := make([]int64, nRows)
+	v0 := make([]int64, nRows)
+	v1 := make([]int64, nRows)
+	etCodes := make([]int64, nRows)
+	spCodes := make([]int64, nRows)
+
+	const etDictLen = 3600
+	var etArena bytes.Buffer
+	etOffs := make([]uint32, etDictLen+1)
+	for i := 0; i < etDictLen; i++ {
+		etOffs[i] = uint32(etArena.Len())
+		fmt.Fprintf(&etArena, "2013-07-15 %02d:%02d:%02d", (i/3600)%24, (i/60)%60, i%60)
+	}
+	etOffs[etDictLen] = uint32(etArena.Len())
+
+	const spDictLen = 4096
+	var spArena bytes.Buffer
+	spOffs := make([]uint32, spDictLen+1)
+	for i := 0; i < spDictLen; i++ {
+		spOffs[i] = uint32(spArena.Len())
+		fmt.Fprintf(&spArena, "search-phrase-query-term-%05d", i)
+	}
+	spOffs[spDictLen] = uint32(spArena.Len())
+
+	for r := 0; r < nRows; r++ {
+		// High-cardinality unique keys so adaptive local pre-agg bypasses immediately
+		// and pure Phase-1 scatter throughput is measured.
+		k0[r] = int64(r)*2654435761 + 17
+		k1[r] = int64(r%65536) * 40503
+		v0[r] = int64(r & 1)
+		v1[r] = int64(800 + (r%5)*160)
+		etCodes[r] = int64(r % etDictLen)
+		spCodes[r] = int64(r % spDictLen)
+	}
+
+	return &collections.ProjectedColumnBatch{
+		Rows: nRows,
+		Columns: []collections.ProjectedColumnSlice{
+			{Kind: collections.ProjectedColumnInt64, Int64s: k0},
+			{Kind: collections.ProjectedColumnInt64, Int64s: k1},
+			{Kind: collections.ProjectedColumnInt64, Int64s: v0},
+			{Kind: collections.ProjectedColumnInt64, Int64s: v1},
+			{Kind: collections.ProjectedColumnString, DictArena: etArena.Bytes(), DictOffsets: etOffs, DictCodes: etCodes},
+			{Kind: collections.ProjectedColumnString, DictArena: spArena.Bytes(), DictOffsets: spOffs, DictCodes: spCodes},
+		},
+	}
+}
+
+func BenchmarkRadixPhase1Scatter_Int64Pair_TwoVals(b *testing.B) {
+	const (
+		nRows    = 262144
+		numParts = 512
+	)
+	batch := makeSyntheticRadixBatch(nRows)
+	plan := &radixGroupByPlan{
+		shape:         radixShapeInt64Pair,
+		numIntKeys:    2,
+		intKeys:       [2]radixIntKeySource{{colSlot: 0}, {colSlot: 1}},
+		aggInputs:     []radixAggInput{{colSlot: 2, needVal: true, valPos: 0}, {colSlot: 3, needVal: true, valPos: 1}},
+		valInputCount: 2,
+		packHashMask:  true,
+		keyOffset:     8,
+		fixedBytes:    40,
+	}
+	cp := &CompiledPlan{}
+	ctx := context.Background()
+	shift := uint(64 - bits.TrailingZeros(uint(numParts)))
+
+	for _, mode := range []struct {
+		name     string
+		zeroCopy bool
+	}{
+		{"StagingCopy", false},
+		{"ZeroCopy", true},
+	} {
+		b.Run(mode.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(nRows) * 40)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				store := newRadixSpillStore(numParts, 0, "")
+				var w *radixPhase1Worker
+				if mode.zeroCopy {
+					zc := acquireRadixPhase1ZeroCopyBufs(numParts)
+					w = &radixPhase1Worker{
+						zcMeta:   zc,
+						zeroCopy: true,
+						maxSlab:  radixMemSlabMedBytes,
+						bufs:     zc.bufs,
+						counts:   zc.counts,
+						flushes:  zc.flushes,
+					}
+				} else {
+					st := acquireRadixPhase1Staging(numParts, radixHighPartWorkerBufBytes)
+					w = &radixPhase1Worker{
+						staging: st,
+						bufs:    st.bufs,
+						counts:  st.counts,
+					}
+				}
+				if err := cp.partitionBatchRadix(ctx, plan, batch, w, store, shift, numParts, false, -1, false, nil, nil); err != nil {
+					b.Fatalf("partitionBatchRadix: %v", err)
+				}
+				if err := w.flushAll(store); err != nil {
+					b.Fatalf("flushAll: %v", err)
+				}
+				w.release()
+				store.Close()
+			}
+		})
+	}
+}
+
+func BenchmarkRadixPhase1Scatter_Int64ExtractDictStr_Q18(b *testing.B) {
+	const (
+		nRows    = 262144
+		numParts = 512
+	)
+	batch := makeSyntheticRadixBatch(nRows)
+	plan := &radixGroupByPlan{
+		shape:         radixShapeInt64Int64String,
+		numIntKeys:    2,
+		hasStrKey:     true,
+		intKeys:       [2]radixIntKeySource{{colSlot: 0}, {colSlot: 4, isExtract: true, extractField: extractFieldMinute, isStrExtract: true}},
+		strKeySlot:    5,
+		countStarOnly: true,
+		packHashMask:  true,
+		keyOffset:     8,
+		fixedBytes:    28,
+	}
+	cp := &CompiledPlan{}
+	ctx := context.Background()
+	shift := uint(64 - bits.TrailingZeros(uint(numParts)))
+
+	for _, mode := range []struct {
+		name     string
+		zeroCopy bool
+	}{
+		{"StagingCopy", false},
+		{"ZeroCopy", true},
+	} {
+		b.Run(mode.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(nRows) * 58)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				store := newRadixSpillStore(numParts, 0, "")
+				var w *radixPhase1Worker
+				if mode.zeroCopy {
+					zc := acquireRadixPhase1ZeroCopyBufs(numParts)
+					w = &radixPhase1Worker{
+						zcMeta:   zc,
+						zeroCopy: true,
+						maxSlab:  radixMemSlabMedBytes,
+						bufs:     zc.bufs,
+						counts:   zc.counts,
+						flushes:  zc.flushes,
+					}
+				} else {
+					st := acquireRadixPhase1Staging(numParts, radixHighPartWorkerBufBytes)
+					w = &radixPhase1Worker{
+						staging: st,
+						bufs:    st.bufs,
+						counts:  st.counts,
+					}
+				}
+				if err := cp.partitionBatchRadix(ctx, plan, batch, w, store, shift, numParts, false, -1, false, nil, nil); err != nil {
+					b.Fatalf("partitionBatchRadix: %v", err)
+				}
+				if err := w.flushAll(store); err != nil {
+					b.Fatalf("flushAll: %v", err)
+				}
+				w.release()
+				store.Close()
+			}
+		})
+	}
+}
+
+func BenchmarkRadixPhase1Scatter_Int64DictStr_Filtered_Q16(b *testing.B) {
+	const (
+		nRows    = 262144
+		numParts = 512
+	)
+	batch := makeSyntheticRadixBatch(nRows)
+	matched := make([]int, 0, nRows/2)
+	for r := 0; r < nRows; r += 2 {
+		matched = append(matched, r)
+	}
+	plan := &radixGroupByPlan{
+		shape:         radixShapeInt64String,
+		numIntKeys:    1,
+		hasStrKey:     true,
+		intKeys:       [2]radixIntKeySource{{colSlot: 0}},
+		strKeySlot:    5,
+		countStarOnly: true,
+		packHashMask:  true,
+		keyOffset:     8,
+		fixedBytes:    20,
+	}
+	cp := &CompiledPlan{}
+	ctx := context.Background()
+	shift := uint(64 - bits.TrailingZeros(uint(numParts)))
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(matched)) * 50)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		store := newRadixSpillStore(numParts, 0, "")
+		zc := acquireRadixPhase1ZeroCopyBufs(numParts)
+		w := &radixPhase1Worker{
+			zcMeta:   zc,
+			zeroCopy: true,
+			maxSlab:  radixMemSlabMedBytes,
+			bufs:     zc.bufs,
+			counts:   zc.counts,
+			flushes:  zc.flushes,
+		}
+		if err := cp.partitionBatchRadix(ctx, plan, batch, w, store, shift, numParts, false, -1, true, matched, nil); err != nil {
+			b.Fatalf("partitionBatchRadix: %v", err)
+		}
+		if err := w.flushAll(store); err != nil {
+			b.Fatalf("flushAll: %v", err)
+		}
+		w.release()
+		store.Close()
+	}
+}
+
+func BenchmarkRadixPhase2ConsumeChunk_Int64Int64Str_PreSized(b *testing.B) {
+	const (
+		numRows = 50000
+		strLen  = 48
+	)
+	plan := &radixGroupByPlan{
+		shape:               radixShapeInt64Int64String,
+		numIntKeys:          2,
+		hasStrKey:           true,
+		countStarOnly:       true,
+		packHashMask:        true,
+		keyOffset:           8,
+		fixedBytes:          28,
+		preAggFixedBytes:    36,
+		supportsLocalPreAgg: true,
+		preAggBit:           8,
+	}
+	recSize := plan.fixedBytes + strLen
+	chunk := make([]byte, numRows*recSize)
+	pos := 0
+	for i := 0; i < numRows; i++ {
+		k0 := int64(uint64(i) * 11400714819323198485)
+		k1 := int64(i % 60)
+		s := fmt.Sprintf("bench-phrase-%06d-%s", i, strings.Repeat("a", strLen-20))
+		h := radixHashInt64Int64String(k0, k1, []byte(s), 0, 0)
+		binary.LittleEndian.PutUint64(chunk[pos:], packRadixHdr(h, 0))
+		binary.LittleEndian.PutUint64(chunk[pos+8:], uint64(k0))
+		binary.LittleEndian.PutUint64(chunk[pos+16:], uint64(k1))
+		binary.LittleEndian.PutUint32(chunk[pos+24:], uint32(strLen))
+		copy(chunk[pos+28:], s)
+		pos += recSize
+	}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(chunk)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tbl, err := newRadixPartTableWithBytes(plan, 0, numRows, int64(len(chunk)), 0, NullSemanticsSQL, false)
+		if err != nil {
+			b.Fatalf("newRadixPartTableWithBytes: %v", err)
+		}
+		if err := tbl.consumeChunk(ctx, chunk); err != nil {
+			b.Fatalf("consumeChunk: %v", err)
+		}
+		if tbl.count != numRows {
+			b.Fatalf("count=%d want=%d", tbl.count, numRows)
+		}
+	}
+}

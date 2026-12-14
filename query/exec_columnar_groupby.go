@@ -2798,14 +2798,19 @@ func (s *pairFlatSet) insert(k, v int64, maxMem int64, usedMem, peakMem *atomic.
 }
 
 func acquirePairFlatSet(maxMem int64, usedMem, peakMem *atomic.Int64, heldBytes *int64) *pairFlatSet {
-	if pooled := pairFlatSetPool.Get(); pooled != nil {
-		s := pooled.(*pairFlatSet)
-		tblBytes := int64(cap(s.tags)) + int64(cap(s.slots))*16
-		if tblBytes > 0 && pairHashChargeMem(usedMem, peakMem, maxMem, tblBytes) {
-			*heldBytes = tblBytes
-			return s
+	// Skip variable-capacity pooled tables for memory-bounded queries so a
+	// prior high-cardinality query cannot pin an oversized buffer against a
+	// tighter MaxMemoryBytes budget.
+	if maxMem <= 0 {
+		if pooled := pairFlatSetPool.Get(); pooled != nil {
+			s := pooled.(*pairFlatSet)
+			tblBytes := int64(cap(s.tags)) + int64(cap(s.slots))*16
+			if tblBytes > 0 && pairHashChargeMem(usedMem, peakMem, maxMem, tblBytes) {
+				*heldBytes = tblBytes
+				return s
+			}
+			pairFlatSetPool.Put(s)
 		}
-		pairFlatSetPool.Put(s)
 	}
 	return &pairFlatSet{}
 }

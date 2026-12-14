@@ -68,6 +68,30 @@ func TestPairFlatSetAndDictPairCacheUnit(t *testing.T) {
 		t.Fatalf("expected tightUsed refunded to 0, got %d", tightUsed.Load())
 	}
 
+	// Verify memory-bounded queries do not inherit oversized pooled tables
+	// populated by a previous high-cardinality unbounded query.
+	var bigUsed, bigPeak atomic.Int64
+	var bigHeld int64
+	big := &pairFlatSet{}
+	if err := big.resetFor(pairL2MaxPoolSlots, 0, &bigUsed, &bigPeak, &bigHeld); err != nil {
+		t.Fatalf("big resetFor: %v", err)
+	}
+	releasePairFlatSet(big, &bigUsed, &bigHeld)
+
+	var boundedUsed, boundedPeak atomic.Int64
+	var boundedHeld int64
+	bounded := acquirePairFlatSet(2_400_000, &boundedUsed, &boundedPeak, &boundedHeld)
+	defer releasePairFlatSet(bounded, &boundedUsed, &boundedHeld)
+	if boundedHeld != 0 {
+		t.Fatalf("expected bounded acquire not to adopt oversized pooled table, got held=%d", boundedHeld)
+	}
+	if err := bounded.resetFor(64, 2_400_000, &boundedUsed, &boundedPeak, &boundedHeld); err != nil {
+		t.Fatalf("bounded resetFor(64): %v", err)
+	}
+	if want := int64(64 * 17); boundedHeld != want {
+		t.Fatalf("bounded held=%d want %d", boundedHeld, want)
+	}
+
 	// Verify dictPairCache including uint32 generation wraparound.
 	dpc := acquireDictPairCache()
 	defer releaseDictPairCache(dpc)

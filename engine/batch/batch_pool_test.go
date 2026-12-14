@@ -123,9 +123,13 @@ func drainStrongLargeEntryBatchesForTest() {
 	for {
 		b := popStrongLargeEntryBatch()
 		if b == nil {
-			return
+			break
 		}
 	}
+	// Flush largeEntryBatchPool (both active and victim caches) so oversized
+	// batches released by earlier tests cannot leak into isolated pool tests.
+	runtime.GC()
+	runtime.GC()
 }
 
 func TestStrongLargeEntryBatchSurvivesGCAndClearsReferences(t *testing.T) {
@@ -148,8 +152,8 @@ func TestStrongLargeEntryBatchSurvivesGCAndClearsReferences(t *testing.T) {
 		if err := b.SetView(k, v); err != nil {
 			t.Fatalf("SetView(%d): %v", i, err)
 		}
-		if cap(b.entries) < batchSize {
-			t.Fatalf("batch %d cap=%d want >= %d", i, cap(b.entries), batchSize)
+		if cap(b.entries) != batchSize {
+			t.Fatalf("batch %d cap=%d want %d", i, cap(b.entries), batchSize)
 		}
 		origDataPtrs[unsafe.SliceData(b.entries)] = struct{}{}
 		capturedSlices[i] = b.entries

@@ -162,6 +162,7 @@ type Writer struct {
 	noBenefit              uint8
 	skipRemain             uint16
 	syncFn                 func(*os.File) error
+	dirSyncFn              func(dir string) error
 	closeRotateFn          func(*os.File) error
 	fileSyncCalls          atomic.Uint64
 	fileSyncNs             atomic.Uint64
@@ -318,7 +319,17 @@ func (w *Writer) syncDirectory(path string) error {
 		return syncDirFn(path)
 	}
 	start := time.Now()
-	err := syncDirFn(path)
+	var err error
+	if w.dirSyncFn != nil {
+		if runtime.GOOS != "windows" && path != "" {
+			dir := filepath.Dir(path)
+			if dir != "" && dir != "." {
+				err = w.dirSyncFn(dir)
+			}
+		}
+	} else {
+		err = syncDirFn(path)
+	}
 	w.directorySyncCalls.Add(1)
 	if ns := time.Since(start).Nanoseconds(); ns > 0 {
 		w.directorySyncNs.Add(uint64(ns))
@@ -413,6 +424,10 @@ func (w *Writer) flushNoTrim() error {
 			w.writtenFileBytes = w.size
 		}
 		w.notifyFlushedFileSize(w.writtenFileBytes)
+		if !durabilitycut.Enabled() && w.syncFn == nil && w.f != nil && w.writtenFileBytes-w.writebackBytes >= valuelogWritebackStrideBytes {
+			w.writebackBytes = w.writtenFileBytes
+			_ = stableio.BeginWriteback(w.f, uint64(w.writtenFileBytes))
+		}
 	}
 	return nil
 }
@@ -833,6 +848,13 @@ func NewStagingWriter(path string, fileID uint32) (*Writer, error) {
 func NewWriterWithMetadata(path string, fileID uint32, owner *retainedalloc.Owner) (*Writer, error) {
 	return newFileWriter(path, fileID, true, func(f *os.File) error { return f.Sync() }, nil, owner)
 }
+
+// NewWriterWithMetadataAndDirSync is like NewWriterWithMetadata, except when
+// customSyncDirFn is non-nil it invokes customSyncDirFn(filepath.Dir(path))
+// strictly after creating the segment file and before returning the writer.
+func NewWriterWithMetadataAndDirSync(path string, fileID uint32, owner *retainedalloc.Owner, customSyncDirFn func(dir string) error) (*Writer, error) {
+	return newFileWriterWithPreopenedAndDirSync(path, nil, fileID, true, func(f *os.File) error { return f.Sync() }, customSyncDirFn, nil, owner)
+}
 func NewStagingWriterWithMetadata(path string, fileID uint32, owner *retainedalloc.Owner) (*Writer, error) {
 	return newFileWriter(path, fileID, false, syncStagingFileData, nil, owner)
 }
@@ -853,6 +875,10 @@ func newFileWriter(path string, fileID uint32, syncDirectory bool, syncFn func(*
 }
 
 func newFileWriterWithPreopened(path string, preopened *os.File, fileID uint32, syncDirectory bool, syncFn func(*os.File) error, registry *rootpublication.IdentityPinRegistry, explicitOwner ...*retainedalloc.Owner) (result *Writer, resultErr error) {
+	return newFileWriterWithPreopenedAndDirSync(path, preopened, fileID, syncDirectory, syncFn, nil, registry, explicitOwner...)
+}
+
+func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileID uint32, syncDirectory bool, syncFn func(*os.File) error, customSyncDirFn func(dir string) error, registry *rootpublication.IdentityPinRegistry, explicitOwner ...*retainedalloc.Owner) (result *Writer, resultErr error) {
 	var owner *retainedalloc.Owner
 	if registry != nil {
 		owner = registry.MetadataOwner()
@@ -878,7 +904,7 @@ func newFileWriterWithPreopened(path string, preopened *os.File, fileID uint32, 
 			return nil, err
 		}
 	}
-	w := &Writer{metadata: owner, metadataCharge: charge, fileMetadataCharge: fileCharge, parentMetadataCharge: parentCharge, syncFn: syncFn}
+	w := &Writer{metadata: owner, metadataCharge: charge, fileMetadataCharge: fileCharge, parentMetadataCharge: parentCharge, syncFn: syncFn, dirSyncFn: customSyncDirFn}
 	w.cleanupFailure.writer = w
 	defer func() {
 		if resultErr != nil {

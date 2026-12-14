@@ -59,12 +59,16 @@ func (db *DB) initNativeRootValueLogAppendLanesWithWidth(width int) {
 	}
 	db.nativeRootValueLogAppendShared = width > 1
 	db.nativeRootValueLogAppendSeq.Store(uint32(canonical.vlogSeq))
+	canonical.vlogPrepMu.Lock()
+	prepMaxWorkers := canonical.vlogPrepMaxWorkers
+	canonical.vlogPrepMu.Unlock()
 	for len(db.nativeRootValueLogAppendLanes) < width {
 		db.nativeRootValueLogAppendLanes = append(db.nativeRootValueLogAppendLanes, &lane{
 			id:                      canonical.id,
 			vlogGenerationClass:     vlogGenerationClassHot,
 			vlogCompressionSelector: db.newValueLogCompressionSelector(),
 			vlogSeq:                 canonical.vlogSeq,
+			vlogPrepMaxWorkers:      prepMaxWorkers,
 		})
 	}
 }

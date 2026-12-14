@@ -455,7 +455,11 @@ func (p *FramePreparer) prepareBlockFrameBody(dst []byte, records []Record, offs
 	frameCodec := p.blockCodec
 	var splitMode byteSplit4Mode
 	if p.blockCodec == BlockCodecZSTD && rawPayloadBytes >= byteSplit4MinBytes && rawPayloadBytes&3 == 0 {
-		splitMode = detectByteSplit4Mode(payload)
+		if len(records) == 1 {
+			splitMode = detectByteSplit4Mode(records[0].Value)
+		} else if len(records[0].Value) >= byteSplit4MinBytes && len(records[0].Value)&3 == 0 {
+			splitMode = detectByteSplit4Mode(records[0].Value)
+		}
 	}
 	encodeStart := p.sampleEncodeStart()
 	var (

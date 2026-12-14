@@ -260,14 +260,15 @@ func (a *cachingValueLogAppender) appendRecordsToLane(l *lane, records []valuelo
 		err  error
 	)
 	autoFlushDeferred := durabilitycut.Enabled()
+	const offLockBlockPrep = true
 	if a.db.nativeBuildUseStagedDict.Load() && a.db.dictCurrentCached.Load() == 0 {
 		if stagedID, stagedBytes := a.db.loadStagedBootstrapDict(); stagedID != 0 && len(stagedBytes) > 0 {
-			ptrs, err = a.db.appendValueLogObservedWithAutoFlush(l, stagedID, stagedBytes, records, journalDurabilityNone, nil, autoFlushDeferred)
+			ptrs, err = a.db.appendValueLogObservedWithOptions(l, stagedID, stagedBytes, records, journalDurabilityNone, nil, autoFlushDeferred, offLockBlockPrep)
 		} else {
-			ptrs, err = a.db.appendValueLogForRecordsBuffered(l, records, journalDurabilityNone, autoFlushDeferred)
+			ptrs, err = a.db.appendValueLogForRecordsBuffered(l, records, journalDurabilityNone, autoFlushDeferred, offLockBlockPrep)
 		}
 	} else {
-		ptrs, err = a.db.appendValueLogForRecordsBuffered(l, records, journalDurabilityNone, autoFlushDeferred)
+		ptrs, err = a.db.appendValueLogForRecordsBuffered(l, records, journalDurabilityNone, autoFlushDeferred, offLockBlockPrep)
 	}
 	l.nativeRootAppendWallNs.Add(uint64(time.Since(start).Nanoseconds()))
 	if err != nil {

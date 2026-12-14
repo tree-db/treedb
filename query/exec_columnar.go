@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -207,6 +208,265 @@ func flipZoneBinOp(op BinaryOp) BinaryOp {
 	}
 }
 
+// columnarPreFilterForceDisable is a test-only toggle allowing parity tests
+// and microbenchmarks to compare identical queries with PREWHERE enabled vs disabled.
+var columnarPreFilterForceDisable atomic.Bool
+
+// columnarPreFilterStatsHook is an optional test-only observer invoked once
+// per completed columnar scan so unit tests can assert PREWHERE part/granule
+// pruning counts directly without adding overhead to production execution.
+var columnarPreFilterStatsHook atomic.Pointer[func(collections.ColumnarBatchScanStats)]
+
+func notifyColumnarPreFilterStatsHook(stats collections.ColumnarBatchScanStats) {
+	if h := columnarPreFilterStatsHook.Load(); h != nil && *h != nil {
+		(*h)(stats)
+	}
+}
+
+func columnarBatchVisibleRows(batch *collections.ProjectedColumnBatch) int64 {
+	if batch.Visible == nil {
+		return int64(batch.Rows)
+	}
+	var visCount int64
+	for _, v := range batch.Visible {
+		if v {
+			visCount++
+		}
+	}
+	return visCount
+}
+
+type columnarPreFilterWorkerState struct {
+	lutScratch  []uint8
+	luts        [][]uint8
+	order       []int
+	physStarts  []int // physical start row offset for each kept granule when trackPhysGranules is true
+	partIdx     int
+	gen         uint64
+	partID      uint64
+	valid       bool
+	physPartIdx int
+	physGen     uint64
+	physPartID  uint64
+}
+
+// columnarPreFilterSpec encapsulates PREWHERE filter-first column decoding for
+// ScanProjectedColumnsParallel when an infallible fast filter references a
+// strict subset of the scan's projected columns.
+type columnarPreFilterSpec struct {
+	preCols           []string
+	prePreds          []columnarFastPred
+	fullPreds         []columnarFastPred
+	semantics         NullSemantics
+	trackPhysGranules bool
+	workers           []columnarPreFilterWorkerState
+}
+
+// buildColumnarPreFilterSpec extracts filter-only columns and remapped fast
+// predicates whenever fastFilter is infallible and references a strict subset
+// of scanCols so non-matching parts and granules skip decoding remaining
+// payload columns and their dictionaries.
+func buildColumnarPreFilterSpec(
+	scanCols []string,
+	filterExpr *CompiledExpr,
+	fastFilter []columnarFastPred,
+	semantics NullSemantics,
+	workers int,
+	trackPhysGranules bool,
+) *columnarPreFilterSpec {
+	if columnarPreFilterForceDisable.Load() || len(scanCols) <= 1 || len(fastFilter) == 0 || !isInfallibleTopNExpr(filterExpr) {
+		return nil
+	}
+	slots := make([]int, 0, len(fastFilter))
+	for i := range fastFilter {
+		s := fastFilter[i].slotIdx
+		if s < 0 || s >= len(scanCols) {
+			return nil
+		}
+		slots = append(slots, s)
+	}
+	sort.Ints(slots)
+
+	colToPreIdx := make(map[string]int, len(slots))
+	preCols := make([]string, 0, len(slots))
+	for _, s := range slots {
+		name := scanCols[s]
+		if _, exists := colToPreIdx[name]; !exists {
+			colToPreIdx[name] = len(preCols)
+			preCols = append(preCols, name)
+		}
+	}
+	if len(preCols) == 0 {
+		return nil
+	}
+	hasPayloadCol := false
+	for _, name := range scanCols {
+		if _, inPre := colToPreIdx[name]; !inPre {
+			hasPayloadCol = true
+			break
+		}
+	}
+	if !hasPayloadCol {
+		return nil
+	}
+
+	prePreds := make([]columnarFastPred, len(fastFilter))
+	for i := range fastFilter {
+		prePreds[i] = fastFilter[i]
+		prePreds[i].slotIdx = colToPreIdx[scanCols[fastFilter[i].slotIdx]]
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	return &columnarPreFilterSpec{
+		preCols:           preCols,
+		prePreds:          prePreds,
+		fullPreds:         fastFilter,
+		semantics:         semantics,
+		trackPhysGranules: trackPhysGranules,
+		workers:           make([]columnarPreFilterWorkerState, workers),
+	}
+}
+
+func (pf *columnarPreFilterSpec) preFilterColumns() []string {
+	if pf == nil {
+		return nil
+	}
+	return pf.preCols
+}
+
+func (pf *columnarPreFilterSpec) makePreFilterFn(
+	ctx context.Context,
+	scanCount *atomic.Int64,
+	maxScan int64,
+	onErr func(error) error,
+) func(workerID int, batch *collections.ProjectedColumnBatch, keepGranules []bool) (bool, error) {
+	if pf == nil {
+		return nil
+	}
+	return func(workerID int, batch *collections.ProjectedColumnBatch, keepGranules []bool) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			if onErr != nil {
+				return false, onErr(err)
+			}
+			return false, err
+		}
+		var ws *columnarPreFilterWorkerState
+		if workerID >= 0 && workerID < len(pf.workers) {
+			ws = &pf.workers[workerID]
+			ws.valid = false
+			ws.physStarts = ws.physStarts[:0]
+		}
+		visCount := columnarBatchVisibleRows(batch)
+		if scanCount != nil {
+			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+				if onErr != nil {
+					return false, onErr(ErrScanLimitExceeded)
+				}
+				return false, ErrScanLimitExceeded
+			}
+		}
+		if batch.Rows == 0 || visCount == 0 {
+			return false, nil
+		}
+		if !validateDictFilterBatch(batch, pf.prePreds, pf.semantics) {
+			// Fail open: keep all granules so fn falls back to general EvalBool.
+			return true, nil
+		}
+		var lutScratch *[]uint8
+		if ws != nil {
+			lutScratch = &ws.lutScratch
+		}
+		luts, order, impossible := buildAllDictPredLUTs(batch, pf.prePreds, lutScratch)
+		if impossible {
+			return false, nil
+		}
+
+		anyMatch := false
+		if len(keepGranules) > 0 && len(batch.GranuleRowOffsets) == len(keepGranules)+1 {
+			offs := batch.GranuleRowOffsets
+			for g := 0; g < len(keepGranules); g++ {
+				if rangeHasColumnarDictFilterMatch(batch, pf.prePreds, luts, order, offs[g], offs[g+1]) {
+					keepGranules[g] = true
+					anyMatch = true
+					if pf.trackPhysGranules && ws != nil {
+						ws.physStarts = append(ws.physStarts, offs[g])
+					}
+				} else {
+					keepGranules[g] = false
+				}
+			}
+			if pf.trackPhysGranules && ws != nil && len(ws.physStarts) > 0 {
+				ws.physPartIdx = batch.PartIdx
+				ws.physGen = batch.Generation
+				ws.physPartID = batch.PartID
+			}
+		} else {
+			anyMatch = rangeHasColumnarDictFilterMatch(batch, pf.prePreds, luts, order, 0, batch.Rows)
+		}
+		if !anyMatch {
+			return false, nil
+		}
+		if ws != nil {
+			ws.luts = luts
+			ws.order = order
+			ws.partIdx = batch.PartIdx
+			ws.gen = batch.Generation
+			ws.partID = batch.PartID
+			ws.valid = true
+		}
+		return true, nil
+	}
+}
+
+// consumeCachedLUTs returns the per-part dictionary LUTs and selectivity order
+// computed during PreFilter for (workerID, batch), avoiding redundant O(dict)
+// string predicate scans in fn on surviving parts.
+func (pf *columnarPreFilterSpec) consumeCachedLUTs(
+	workerID int,
+	batch *collections.ProjectedColumnBatch,
+) (luts [][]uint8, order []int, ok bool) {
+	if pf == nil || workerID < 0 || workerID >= len(pf.workers) {
+		return nil, nil, false
+	}
+	ws := &pf.workers[workerID]
+	if !ws.valid || ws.partIdx != batch.PartIdx || ws.gen != batch.Generation || ws.partID != batch.PartID {
+		return nil, nil, false
+	}
+	ws.valid = false
+	if len(ws.luts) != len(pf.fullPreds) || len(ws.order) != len(pf.fullPreds) {
+		return nil, nil, false
+	}
+	if !validateDictFilterBatch(batch, pf.fullPreds, pf.semantics) {
+		return nil, nil, false
+	}
+	for i := range pf.fullPreds {
+		if isDictPredKind(pf.fullPreds[i].kind) {
+			if len(ws.luts[i]) != dictColumnLen(&batch.Columns[pf.fullPreds[i].slotIdx]) {
+				return nil, nil, false
+			}
+		}
+	}
+	return ws.luts, ws.order, true
+}
+
+// physGranuleStarts returns the physical part start row offset of each kept
+// granule in batch when sub-part PREWHERE pruning ran with trackPhysGranules.
+func (pf *columnarPreFilterSpec) physGranuleStarts(workerID int, batch *collections.ProjectedColumnBatch) []int {
+	if pf == nil || !pf.trackPhysGranules || workerID < 0 || workerID >= len(pf.workers) {
+		return nil
+	}
+	ws := &pf.workers[workerID]
+	if len(ws.physStarts) == 0 ||
+		ws.physPartIdx != batch.PartIdx ||
+		ws.physGen != batch.Generation ||
+		ws.physPartID != batch.PartID ||
+		len(batch.GranuleRowOffsets) != len(ws.physStarts)+1 {
+		return nil
+	}
+	return ws.physStarts
+}
+
 func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSlice, rowIdx int) {
 	for ci := range cols {
 		col := &cols[ci]
@@ -344,28 +604,29 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
 	fastKeySlot, fastAggs, hasFastSingleKey := cp.compileFastSingleKeyGroupBy()
 	dictEvalPlan, hasDictEvalPlan := cp.compileColumnarDictEvalPlan()
+	var preFilter *columnarPreFilterSpec
+	if hasFastFilter {
+		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+	}
 	emptyMeta := RowMeta{}
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PopulateDictRuneLens:          hasDictEvalPlan && dictEvalPlan.hasLenAgg,
+		PreFilterColumns:              preFilter.preFilterColumns(),
+		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		tbl, scratch, err := getWorkerState(workerID)
 		if err != nil {
 			return err
 		}
-		visCount := int64(batch.Rows)
-		if batch.Visible != nil {
-			visCount = 0
-			for _, v := range batch.Visible {
-				if v {
-					visCount++
-				}
+		if preFilter == nil {
+			visCount := columnarBatchVisibleRows(batch)
+			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+				return ErrScanLimitExceeded
 			}
-		}
-		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-			return ErrScanLimitExceeded
 		}
 		if cp.filterExpr == nil && hasFastSingleKey {
 			if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
@@ -383,7 +644,16 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		if hasFastFilter {
 			// Ultra-fast COUNT(*) with no group keys and no preProject: no row-index staging or tuple materialization.
 			if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar {
-				if cnt, ok := countColumnarDictFilterMatches(batch, fastFilter, &workerSelRows[workerID], &workerLutScratch[workerID], cp.opts.NullSemantics); ok {
+				var cnt int64
+				var ok bool
+				if luts, order, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+					matched := evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
+					workerSelRows[workerID] = matched[:0]
+					cnt, ok = int64(len(matched)), true
+				} else {
+					cnt, ok = countColumnarDictFilterMatches(batch, fastFilter, &workerSelRows[workerID], &workerLutScratch[workerID], cp.opts.NullSemantics)
+				}
+				if ok {
 					if cnt > 0 {
 						idx, err := tbl.findOrCreateGroupWithHash(0, nil)
 						if err != nil {
@@ -394,7 +664,15 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					return nil
 				}
 			}
-			if matched, ok := evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics); ok {
+			var matched []int
+			var ok bool
+			if luts, order, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
+				ok = true
+			} else {
+				matched, ok = evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics)
+			}
+			if ok {
 				workerSelRows[workerID] = matched[:0]
 				if hasFastSingleKey {
 					if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
@@ -472,6 +750,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
 	recordColumnarScanStats(stats, scanStats)
+	notifyColumnarPreFilterStatsHook(scanStats)
 
 	var nonEmpty []*arenaGroupTable
 	var nonEmptyIdx []int
@@ -641,6 +920,10 @@ func (cp *CompiledPlan) execColumnarRows(
 
 	emptyMeta := RowMeta{}
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	var preFilter *columnarPreFilterSpec
+	if hasFastFilter && (maxScan <= 0 || !canEarlyStop) {
+		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+	}
 	includeDocIDs := !cp.opts.OmitRowID || (len(cp.orderBy) > 0 && !cp.opts.SkipOrderByDocIDTieBreak)
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
@@ -652,6 +935,8 @@ func (cp *CompiledPlan) execColumnarRows(
 		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PreFilterColumns:              preFilter.preFilterColumns(),
+		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, recordFatal),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
@@ -791,20 +1076,22 @@ func (cp *CompiledPlan) execColumnarRows(
 		}
 
 		if hasFastFilter && (maxScan <= 0 || !canEarlyStop) {
-			var selRows []int
-			var lutScratch []uint8
-			if matched, ok := evalColumnarDictFilterMask(batch, fastFilter, selRows, &lutScratch, cp.opts.NullSemantics); ok {
-				visCount := int64(batch.Rows)
-				if batch.Visible != nil {
-					visCount = 0
-					for _, v := range batch.Visible {
-						if v {
-							visCount++
-						}
+			var matched []int
+			var ok bool
+			if luts, order, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, nil)
+				ok = true
+			} else {
+				var selRows []int
+				var lutScratch []uint8
+				matched, ok = evalColumnarDictFilterMask(batch, fastFilter, selRows, &lutScratch, cp.opts.NullSemantics)
+			}
+			if ok {
+				if preFilter == nil {
+					visCount := columnarBatchVisibleRows(batch)
+					if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+						return recordFatal(ErrScanLimitExceeded)
 					}
-				}
-				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-					return recordFatal(ErrScanLimitExceeded)
 				}
 				var boundCol *collections.ProjectedColumnSlice
 				if topKBound != nil && topKOrderSlot >= 0 && topKOrderSlot < len(batch.Columns) && batch.Columns[topKOrderSlot].Kind == collections.ProjectedColumnInt64 {
@@ -854,9 +1141,11 @@ func (cp *CompiledPlan) execColumnarRows(
 				}
 				return errUnnestEarlyStop
 			}
-			localScanned++
-			if maxScan > 0 && scanCount.Add(1) > maxScan {
-				return recordFatal(ErrScanLimitExceeded)
+			if preFilter == nil {
+				localScanned++
+				if maxScan > 0 && scanCount.Add(1) > maxScan {
+					return recordFatal(ErrScanLimitExceeded)
+				}
 			}
 			fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
 			if cp.filterExpr != nil {
@@ -891,6 +1180,7 @@ func (cp *CompiledPlan) execColumnarRows(
 	stats.FullDocsMaterialized = 0
 	stats.MemoryBytesUsed = totalMem.Load()
 	recordColumnarScanStats(stats, scanStats)
+	notifyColumnarPreFilterStatsHook(scanStats)
 
 	var totalStaged int
 	for _, lr := range workerRows {
@@ -1010,6 +1300,10 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 
 	fastPreds := cp.lateMatColumnarFastFilter
 	numFields := len(cp.lateMatScanFields)
+	var preFilter *columnarPreFilterSpec
+	if len(fastPreds) > 0 {
+		preFilter = buildColumnarPreFilterSpec(cp.lateMatColumnarCols, cp.lateMatFilter, fastPreds, cp.opts.NullSemantics, workers, false)
+	}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.lateMatColumnarCols, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
@@ -1017,6 +1311,8 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 		IncludeDocIDs:                 true,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PreFilterColumns:              preFilter.preFilterColumns(),
+		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, cp.opts.MaxScanDocs, nil),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if workerID < 0 || workerID >= len(workerHeaps) {
 			return errors.New("query: late-mat columnar workerID out of range")
@@ -1038,23 +1334,24 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 			return nil
 		}
 		vis := batch.Visible
-		var visCount int64
-		if vis == nil {
-			visCount = int64(batch.Rows)
-		} else {
-			for r := 0; r < batch.Rows; r++ {
-				if vis[r] {
-					visCount++
-				}
+		if preFilter == nil {
+			visCount := columnarBatchVisibleRows(batch)
+			if cp.opts.MaxScanDocs > 0 && scanCount.Add(visCount) > cp.opts.MaxScanDocs {
+				return ErrScanLimitExceeded
 			}
-		}
-		if cp.opts.MaxScanDocs > 0 && scanCount.Add(visCount) > cp.opts.MaxScanDocs {
-			return ErrScanLimitExceeded
 		}
 
 		// Fast path: compressed-domain + grep-style contiguous dictionary filter.
 		if len(fastPreds) > 0 {
-			if matched, ok := evalColumnarDictFilterMask(batch, fastPreds, workerMatch[workerID], &workerLUT[workerID], cp.opts.NullSemantics); ok {
+			var matched []int
+			var ok bool
+			if luts, order, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastPreds, luts, order, workerMatch[workerID][:0])
+				ok = true
+			} else {
+				matched, ok = evalColumnarDictFilterMask(batch, fastPreds, workerMatch[workerID][:0], &workerLUT[workerID], cp.opts.NullSemantics)
+			}
+			if ok {
 				workerMatch[workerID] = matched
 				for _, r := range matched {
 					if r < 0 || r >= len(batch.DocIDs) || len(batch.DocIDs[r]) == 0 {
@@ -1124,8 +1421,13 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 		return nil, false, err
 	}
 
-	stats.RowsExamined += scanStats.VisibleRows
+	if preFilter != nil {
+		stats.RowsExamined += scanCount.Load()
+	} else {
+		stats.RowsExamined += scanStats.VisibleRows
+	}
 	recordColumnarScanStats(stats, scanStats)
+	notifyColumnarPreFilterStatsHook(scanStats)
 	if used := heapMem.Load(); used > stats.MemoryBytesUsed {
 		stats.MemoryBytesUsed = used
 	}

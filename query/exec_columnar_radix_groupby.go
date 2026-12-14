@@ -6465,6 +6465,10 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	var preFilter *columnarPreFilterSpec
+	if hasFastFilter {
+		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+	}
 	sameColDictFilter := false
 	if hasFastFilter && len(fastFilter) > 0 &&
 		(plan.dictPreAggStr || plan.dictPreAggStrAggs || plan.dictPreAggStrNoAgg) {
@@ -6483,22 +6487,19 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PreFilterColumns:              preFilter.preFilterColumns(),
+		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		ws, err := getWorker(workerID)
 		if err != nil {
 			return err
 		}
-		visCount := int64(batch.Rows)
-		if batch.Visible != nil {
-			visCount = 0
-			for _, v := range batch.Visible {
-				if v {
-					visCount++
-				}
+		var visCount int64
+		if preFilter == nil {
+			visCount = columnarBatchVisibleRows(batch)
+			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+				return ErrScanLimitExceeded
 			}
-		}
-		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-			return ErrScanLimitExceeded
 		}
 		if batch.Rows == 0 {
 			return nil
@@ -6539,9 +6540,15 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 					}
 				}
 				if fitsPreAgg {
-					luts, _, impossible := buildAllDictPredLUTs(batch, fastFilter, &ws.lutScratch)
-					if impossible {
-						return nil
+					var luts [][]uint8
+					var impossible bool
+					if cachedLuts, _, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+						luts = cachedLuts
+					} else {
+						luts, _, impossible = buildAllDictPredLUTs(batch, fastFilter, &ws.lutScratch)
+						if impossible {
+							return nil
+						}
 					}
 					lut := luts[0]
 					for li := 1; li < len(luts); li++ {
@@ -6566,7 +6573,11 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				filtered = true
 				fastMatched := false
 				if hasFastFilter {
-					if m, fastOK := evalColumnarDictFilterMask(batch, fastFilter, ws.selRows[:0], &ws.lutScratch, cp.opts.NullSemantics); fastOK {
+					if cachedLuts, cachedOrder, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, cachedLuts, cachedOrder, ws.selRows[:0])
+						ws.selRows = matched[:0]
+						fastMatched = true
+					} else if m, fastOK := evalColumnarDictFilterMask(batch, fastFilter, ws.selRows[:0], &ws.lutScratch, cp.opts.NullSemantics); fastOK {
 						matched = m
 						ws.selRows = m[:0]
 						fastMatched = true
@@ -6611,6 +6622,9 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 			if filtered {
 				matchedRows.Add(int64(len(matched)))
 			} else {
+				if preFilter != nil {
+					visCount = columnarBatchVisibleRows(batch)
+				}
 				matchedRows.Add(visCount)
 			}
 		}
@@ -6666,6 +6680,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
 		recordColumnarScanStats(stats, scanStats)
+		notifyColumnarPreFilterStatsHook(scanStats)
 		stats.GroupsCreated = 0
 		stats.MemoryBytesUsed = 0
 		recordRadixTelemetry(numParts, store, 0, false, isSampled, isFallbackFromSample)
@@ -6941,6 +6956,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
 	recordColumnarScanStats(stats, scanStats)
+	notifyColumnarPreFilterStatsHook(scanStats)
 	stats.GroupsCreated = collector.totalGroups.Load()
 	if pm := collector.peakMem.Load(); pm > stats.MemoryBytesUsed {
 		stats.MemoryBytesUsed = pm

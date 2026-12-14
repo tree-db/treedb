@@ -347,7 +347,46 @@ func dictRuneCountString(s string) int {
 	return dictRuneCountBytes(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
+// dictRuneCountValidUTF8Bytes returns the exact UTF-8 rune count of b when b
+// is already known to be valid UTF-8, counting continuation bytes (0x80..0xBF)
+// via branchless 32-byte-unrolled SWAR POPCNT.
+func dictRuneCountValidUTF8Bytes(b []byte) int {
+	n := len(b)
+	cont := 0
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		w0 := binary.LittleEndian.Uint64(b[i : i+8])
+		w1 := binary.LittleEndian.Uint64(b[i+8 : i+16])
+		w2 := binary.LittleEndian.Uint64(b[i+16 : i+24])
+		w3 := binary.LittleEndian.Uint64(b[i+24 : i+32])
+		cont += bits.OnesCount64((w0&^(w0<<1))&swarHighBitMask) +
+			bits.OnesCount64((w1&^(w1<<1))&swarHighBitMask) +
+			bits.OnesCount64((w2&^(w2<<1))&swarHighBitMask) +
+			bits.OnesCount64((w3&^(w3<<1))&swarHighBitMask)
+	}
+	for ; i+8 <= n; i += 8 {
+		w := binary.LittleEndian.Uint64(b[i : i+8])
+		cont += bits.OnesCount64((w &^ (w << 1)) & swarHighBitMask)
+	}
+	for ; i < n; i++ {
+		if b[i]&0xC0 == 0x80 {
+			cont++
+		}
+	}
+	return n - cont
+}
+
+func dictRuneCountValidUTF8String(s string) int {
+	if len(s) == 0 {
+		return 0
+	}
+	return dictRuneCountValidUTF8Bytes(unsafe.Slice(unsafe.StringData(s), len(s)))
+}
+
 func dictColumnRuneLenAt(col *collections.ProjectedColumnSlice, code int) int64 {
+	if uint(code) < uint(len(col.DictRuneLens)) {
+		return int64(col.DictRuneLens[code])
+	}
 	if col.DictAllASCII {
 		if len(col.DictOffsets) > 1 {
 			return int64(col.DictOffsets[code+1] - col.DictOffsets[code])
@@ -356,6 +395,15 @@ func dictColumnRuneLenAt(col *collections.ProjectedColumnSlice, code int) int64 
 			return int64(len(col.DictBytes[code]))
 		}
 		return int64(len(col.Dict[code]))
+	}
+	if col.DictValidUTF8 {
+		if col.DictBytes != nil {
+			return int64(dictRuneCountValidUTF8Bytes(col.DictBytes[code]))
+		}
+		if len(col.DictOffsets) > 1 {
+			return int64(dictRuneCountValidUTF8Bytes(col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]]))
+		}
+		return int64(dictRuneCountValidUTF8String(col.Dict[code]))
 	}
 	if col.DictBytes != nil {
 		return int64(dictRuneCountBytes(col.DictBytes[code]))
@@ -367,12 +415,15 @@ func dictColumnRuneLenAt(col *collections.ProjectedColumnSlice, code int) int64 
 }
 
 // dictColumnRuneLenMemoAt returns the rune length of col's dictionary entry at
-// code. When col.DictAllASCII is true, it returns the exact rune length in O(1)
-// directly from DictOffsets/DictBytes/Dict with zero byte scanning and zero
-// memo cache usage. Otherwise it uses a lazy per-part []uint32 cache encoded as
-// (runeLen + 1) so the zero value represents an uncomputed entry (eliminating
-// any -1 init loop and halving cache memory compared to []int64).
+// code. When col.DictRuneLens is populated or col.DictAllASCII is true, it
+// returns the exact rune length in O(1) directly with zero byte scanning and
+// zero memo cache usage. Otherwise it uses a lazy per-part []uint32 cache
+// encoded as (runeLen + 1) so the zero value represents an uncomputed entry
+// (eliminating any -1 init loop and halving cache memory compared to []int64).
 func dictColumnRuneLenMemoAt(col *collections.ProjectedColumnSlice, code int, cache []uint32) int64 {
+	if uint(code) < uint(len(col.DictRuneLens)) {
+		return int64(col.DictRuneLens[code])
+	}
 	if col.DictAllASCII {
 		if len(col.DictOffsets) > 1 {
 			return int64(col.DictOffsets[code+1] - col.DictOffsets[code])
@@ -387,7 +438,15 @@ func dictColumnRuneLenMemoAt(col *collections.ProjectedColumnSlice, code int, ca
 			return int64(v - 1)
 		}
 		var l int64
-		if col.DictBytes != nil {
+		if col.DictValidUTF8 {
+			if col.DictBytes != nil {
+				l = int64(dictRuneCountValidUTF8Bytes(col.DictBytes[code]))
+			} else if len(col.DictOffsets) > 1 {
+				l = int64(dictRuneCountValidUTF8Bytes(col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]]))
+			} else {
+				l = int64(dictRuneCountValidUTF8String(col.Dict[code]))
+			}
+		} else if col.DictBytes != nil {
 			l = int64(dictRuneCountBytes(col.DictBytes[code]))
 		} else if len(col.DictOffsets) > 1 {
 			l = int64(dictRuneCountBytes(col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]]))
@@ -632,6 +691,7 @@ func buildAllDictPredLUTs(
 
 	bestDictIdx := -1
 	bestDictRatio := 2.0
+	usedScratch := false
 	for i := range preds {
 		p := &preds[i]
 		if !isDictPredKind(p.kind) {
@@ -643,13 +703,14 @@ func buildAllDictPredLUTs(
 			return nil, nil, true
 		}
 		var lut []uint8
-		if len(preds) == 1 && lutScratch != nil {
+		if !usedScratch && lutScratch != nil {
 			if cap(*lutScratch) < dLen {
 				*lutScratch = make([]uint8, dLen)
 			} else {
 				*lutScratch = (*lutScratch)[:dLen]
 			}
 			lut = *lutScratch
+			usedScratch = true
 		} else {
 			lut = make([]uint8, dLen)
 		}
@@ -700,6 +761,24 @@ func evalColumnarDictFilterMask(
 	luts, order, impossible := buildAllDictPredLUTs(batch, preds, lutScratch)
 	if impossible {
 		return dstRows[:0], true
+	}
+
+	return evalColumnarDictFilterMaskWithLUTs(batch, preds, luts, order, dstRows), true
+}
+
+// evalColumnarDictFilterMaskWithLUTs evaluates preds using already-built
+// dictionary LUTs and selectivity order (shared between direct fast-filter
+// evaluation and PREWHERE LUT reuse).
+func evalColumnarDictFilterMaskWithLUTs(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	luts [][]uint8,
+	order []int,
+	dstRows []int,
+) []int {
+	n := batch.Rows
+	if n == 0 || len(order) == 0 {
+		return dstRows[:0]
 	}
 
 	out := dstRows[:0]
@@ -938,7 +1017,283 @@ func evalColumnarDictFilterMask(
 		out = out[:w]
 	}
 
-	return out, true
+	return out
+}
+
+func rowMatchesColumnarFastPred(batch *collections.ProjectedColumnBatch, p *columnarFastPred, lut []uint8, r int) bool {
+	col := &batch.Columns[p.slotIdx]
+	if (col.Valid != nil || col.Missing != nil) && columnarRowIsNullOrMissing(col, r) {
+		return false
+	}
+	switch p.kind {
+	case colPredIntEq:
+		return col.Int64s[r] == p.intVal
+	case colPredIntNeq:
+		return col.Int64s[r] != p.intVal
+	case colPredIntLt:
+		return col.Int64s[r] < p.intVal
+	case colPredIntLte:
+		return col.Int64s[r] <= p.intVal
+	case colPredIntGt:
+		return col.Int64s[r] > p.intVal
+	case colPredIntGte:
+		return col.Int64s[r] >= p.intVal
+	case colPredIntIn:
+		_, ok := p.intSet[col.Int64s[r]]
+		return ok != p.negated
+	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+		c := col.DictCodes[r]
+		return uint64(c) < uint64(len(lut)) && lut[c] != 0
+	default:
+		return false
+	}
+}
+
+// rangeHasColumnarDictFilterMatch reports whether any visible row in
+// [start, end) satisfies all predicates in preds, short-circuiting immediately
+// on the first match with zero allocations. Used inside PREWHERE PreFilter
+// callbacks to prune non-matching granules and parts before payload decoding.
+func rangeHasColumnarDictFilterMatch(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	luts [][]uint8,
+	order []int,
+	start, end int,
+) bool {
+	if start < 0 {
+		start = 0
+	}
+	if end > batch.Rows {
+		end = batch.Rows
+	}
+	if start >= end || len(order) == 0 {
+		return false
+	}
+	vis := batch.Visible
+	p0Idx := order[0]
+	p0 := &preds[p0Idx]
+	col0 := &batch.Columns[p0.slotIdx]
+	nullable0 := col0.Valid != nil || col0.Missing != nil
+
+	if len(order) == 1 {
+		switch p0.kind {
+		case colPredIntEq:
+			v, vals := p0.intVal, col0.Int64s
+			if !nullable0 && vis == nil {
+				for _, x := range vals[start:end] {
+					if x == v {
+						return true
+					}
+				}
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] == v {
+					return true
+				}
+			}
+			return false
+		case colPredIntNeq:
+			v, vals := p0.intVal, col0.Int64s
+			if !nullable0 && vis == nil {
+				for _, x := range vals[start:end] {
+					if x != v {
+						return true
+					}
+				}
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] != v {
+					return true
+				}
+			}
+			return false
+		case colPredIntLt:
+			v, vals := p0.intVal, col0.Int64s
+			if !nullable0 && vis == nil {
+				for _, x := range vals[start:end] {
+					if x < v {
+						return true
+					}
+				}
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] < v {
+					return true
+				}
+			}
+			return false
+		case colPredIntLte:
+			v, vals := p0.intVal, col0.Int64s
+			if !nullable0 && vis == nil {
+				for _, x := range vals[start:end] {
+					if x <= v {
+						return true
+					}
+				}
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] <= v {
+					return true
+				}
+			}
+			return false
+		case colPredIntGt:
+			v, vals := p0.intVal, col0.Int64s
+			if !nullable0 && vis == nil {
+				for _, x := range vals[start:end] {
+					if x > v {
+						return true
+					}
+				}
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] > v {
+					return true
+				}
+			}
+			return false
+		case colPredIntGte:
+			v, vals := p0.intVal, col0.Int64s
+			if !nullable0 && vis == nil {
+				for _, x := range vals[start:end] {
+					if x >= v {
+						return true
+					}
+				}
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] >= v {
+					return true
+				}
+			}
+			return false
+		case colPredIntIn:
+			set, neg, vals := p0.intSet, p0.negated, col0.Int64s
+			if !nullable0 && vis == nil {
+				for _, x := range vals[start:end] {
+					if _, ok := set[x]; ok != neg {
+						return true
+					}
+				}
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+					continue
+				}
+				if _, ok := set[vals[r]]; ok != neg {
+					return true
+				}
+			}
+			return false
+		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+			codes, lut := col0.DictCodes, luts[p0Idx]
+			uLutLen := uint64(len(lut))
+			if !nullable0 && vis == nil {
+				for _, c := range codes[start:end] {
+					if uint64(c) < uLutLen && lut[c] != 0 {
+						return true
+					}
+				}
+				return false
+			}
+			for r := start; r < end; r++ {
+				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+					continue
+				}
+				if c := codes[r]; uint64(c) < uLutLen && lut[c] != 0 {
+					return true
+				}
+			}
+			return false
+		}
+		return false
+	}
+
+	// Multi-predicate conjunction: probe the selectivity-ordered seed predicate
+	// first and verify remaining conjuncts only on candidate rows.
+	restMatches := func(r int) bool {
+		for oi := 1; oi < len(order); oi++ {
+			pi := order[oi]
+			if !rowMatchesColumnarFastPred(batch, &preds[pi], luts[pi], r) {
+				return false
+			}
+		}
+		return true
+	}
+
+	switch p0.kind {
+	case colPredIntEq:
+		v, vals := p0.intVal, col0.Int64s
+		for r := start; r < end; r++ {
+			if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] == v && restMatches(r) {
+				return true
+			}
+		}
+	case colPredIntNeq:
+		v, vals := p0.intVal, col0.Int64s
+		for r := start; r < end; r++ {
+			if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] != v && restMatches(r) {
+				return true
+			}
+		}
+	case colPredIntLt:
+		v, vals := p0.intVal, col0.Int64s
+		for r := start; r < end; r++ {
+			if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] < v && restMatches(r) {
+				return true
+			}
+		}
+	case colPredIntLte:
+		v, vals := p0.intVal, col0.Int64s
+		for r := start; r < end; r++ {
+			if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] <= v && restMatches(r) {
+				return true
+			}
+		}
+	case colPredIntGt:
+		v, vals := p0.intVal, col0.Int64s
+		for r := start; r < end; r++ {
+			if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] > v && restMatches(r) {
+				return true
+			}
+		}
+	case colPredIntGte:
+		v, vals := p0.intVal, col0.Int64s
+		for r := start; r < end; r++ {
+			if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] >= v && restMatches(r) {
+				return true
+			}
+		}
+	case colPredIntIn:
+		set, neg, vals := p0.intSet, p0.negated, col0.Int64s
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+				continue
+			}
+			if _, ok := set[vals[r]]; ok != neg && restMatches(r) {
+				return true
+			}
+		}
+	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+		codes, lut := col0.DictCodes, luts[p0Idx]
+		uLutLen := uint64(len(lut))
+		for r := start; r < end; r++ {
+			if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+				continue
+			}
+			if c := codes[r]; uint64(c) < uLutLen && lut[c] != 0 && restMatches(r) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // countColumnarDictFilterMatches counts rows matching preds without allocating
@@ -1695,7 +2050,10 @@ func accumulateSameDictColPart(
 	dictOffsets := keyCol.DictOffsets
 	dictArena := keyCol.DictArena
 	hasFlat := len(dictOffsets) > 1
-	allASCII := plan.hasLenAgg && keyCol.DictAllASCII
+	dictRuneLens := keyCol.DictRuneLens
+	hasRuneLens := plan.hasLenAgg && len(dictRuneLens) >= dictLen
+	allASCII := plan.hasLenAgg && !hasRuneLens && keyCol.DictAllASCII
+	validUTF8 := plan.hasLenAgg && !hasRuneLens && !allASCII && keyCol.DictValidUTF8
 
 	if isRegexp {
 		hasStrExt := false
@@ -1758,8 +2116,12 @@ func accumulateSameDictColPart(
 
 			var runeLen int64
 			if plan.hasLenAgg {
-				if allASCII {
+				if hasRuneLens {
+					runeLen = int64(dictRuneLens[ci])
+				} else if allASCII {
 					runeLen = int64(len(rawBytes))
+				} else if validUTF8 {
+					runeLen = int64(dictRuneCountValidUTF8Bytes(rawBytes))
 				} else {
 					runeLen = int64(dictRuneCountBytes(rawBytes))
 				}
@@ -2028,8 +2390,12 @@ func accumulateSameDictColPart(
 
 			var runeLen int64
 			if plan.hasLenAgg {
-				if allASCII {
+				if hasRuneLens {
+					runeLen = int64(dictRuneLens[ci])
+				} else if allASCII {
 					runeLen = int64(len(rawBytes))
+				} else if validUTF8 {
+					runeLen = int64(dictRuneCountValidUTF8Bytes(rawBytes))
 				} else {
 					runeLen = int64(dictRuneCountBytes(rawBytes))
 				}
@@ -2122,9 +2488,9 @@ func prepareDictLenCaches(
 				releaseDictLenCaches(plan.aggs[:i], caches[:i])
 				return nil, false
 			}
-			// O(1) rune length via DictOffsets/DictBytes/Dict when DictAllASCII is set:
+			// O(1) rune length via cached DictRuneLens or DictAllASCII:
 			// zero memo slab allocation and zero byte scanning.
-			if col.DictAllASCII {
+			if col.DictAllASCII || len(col.DictRuneLens) >= dictColumnLen(col) {
 				continue
 			}
 			// Share a single cache slice when multiple aggregates reference the same dict slot
@@ -2348,7 +2714,10 @@ func accumulateGlobalDictLenPart(
 				dictOffsets := col.DictOffsets
 				dictArena := col.DictArena
 				hasFlat := len(dictOffsets) > 1
-				allASCII := col.DictAllASCII
+				dictRuneLens := col.DictRuneLens
+				hasRuneLens := len(dictRuneLens) >= dictLen
+				allASCII := !hasRuneLens && col.DictAllASCII
+				validUTF8 := !hasRuneLens && !allASCII && col.DictValidUTF8
 				for ci, cnt := range codeCounts {
 					if cnt == 0 {
 						continue
@@ -2359,13 +2728,23 @@ func accumulateGlobalDictLenPart(
 						}
 					}
 					var runeLen int64
-					if allASCII {
+					if hasRuneLens {
+						runeLen = int64(dictRuneLens[ci])
+					} else if allASCII {
 						if hasFlat {
 							runeLen = int64(dictOffsets[ci+1] - dictOffsets[ci])
 						} else if dictBytes != nil {
 							runeLen = int64(len(dictBytes[ci]))
 						} else {
 							runeLen = int64(len(col.Dict[ci]))
+						}
+					} else if validUTF8 {
+						if hasFlat {
+							runeLen = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
+						} else if dictBytes != nil {
+							runeLen = int64(dictRuneCountValidUTF8Bytes(dictBytes[ci]))
+						} else {
+							runeLen = int64(dictRuneCountValidUTF8String(col.Dict[ci]))
 						}
 					} else if hasFlat {
 						runeLen = int64(dictRuneCountBytes(dictArena[dictOffsets[ci]:dictOffsets[ci+1]]))
@@ -2517,12 +2896,16 @@ func accumulateInt64KeyDictLenPart(
 		if argCol.Valid == nil && argCol.Missing == nil {
 			codes := argCol.DictCodes
 			cache := lenCaches[0]
-			uDict := uint64(dictColumnLen(argCol))
+			dictLen := dictColumnLen(argCol)
+			uDict := uint64(dictLen)
+			dictRuneLens := argCol.DictRuneLens
+			hasRuneLens := len(dictRuneLens) >= dictLen
 			dictBytes := argCol.DictBytes
 			dictOffsets := argCol.DictOffsets
 			dictArena := argCol.DictArena
 			hasFlat := len(dictOffsets) > 1
-			allASCII := argCol.DictAllASCII
+			allASCII := !hasRuneLens && argCol.DictAllASCII
+			validUTF8 := !hasRuneLens && !allASCII && argCol.DictValidUTF8
 			maxMem := tbl.maxMemBytes
 			if filtered {
 				var lastKey int64
@@ -2553,7 +2936,9 @@ func accumulateInt64KeyDictLenPart(
 					base := gi * 2
 					if c := codes[r]; uint64(c) < uDict {
 						var l int64
-						if allASCII {
+						if hasRuneLens {
+							l = int64(dictRuneLens[c])
+						} else if allASCII {
 							if hasFlat {
 								l = int64(dictOffsets[c+1] - dictOffsets[c])
 							} else if dictBytes != nil {
@@ -2564,7 +2949,15 @@ func accumulateInt64KeyDictLenPart(
 						} else if v := cache[c]; v != 0 {
 							l = int64(v - 1)
 						} else {
-							if hasFlat {
+							if validUTF8 {
+								if hasFlat {
+									l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+								} else if dictBytes != nil {
+									l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
+								} else {
+									l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
+								}
+							} else if hasFlat {
 								l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
 							} else if dictBytes != nil {
 								l = int64(dictRuneCountBytes(dictBytes[c]))
@@ -2612,7 +3005,9 @@ func accumulateInt64KeyDictLenPart(
 					base := gi * 2
 					if c := codes[r]; uint64(c) < uDict {
 						var l int64
-						if allASCII {
+						if hasRuneLens {
+							l = int64(dictRuneLens[c])
+						} else if allASCII {
 							if hasFlat {
 								l = int64(dictOffsets[c+1] - dictOffsets[c])
 							} else if dictBytes != nil {
@@ -2623,7 +3018,15 @@ func accumulateInt64KeyDictLenPart(
 						} else if v := cache[c]; v != 0 {
 							l = int64(v - 1)
 						} else {
-							if hasFlat {
+							if validUTF8 {
+								if hasFlat {
+									l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+								} else if dictBytes != nil {
+									l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
+								} else {
+									l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
+								}
+							} else if hasFlat {
 								l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
 							} else if dictBytes != nil {
 								l = int64(dictRuneCountBytes(dictBytes[c]))
@@ -3676,11 +4079,17 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	}
 
 	// Phase 1: lock-free parallel columnar scan & 256-way hash partitioning.
+	var preFilter *columnarPreFilterSpec
+	if hasFastFilter {
+		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+	}
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PreFilterColumns:              preFilter.preFilterColumns(),
+		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, nil),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if fallbackNeeded.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
@@ -3695,17 +4104,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		col := &batch.Columns[colSlot]
 		vis := batch.Visible
-		visCount := int64(batch.Rows)
-		if vis != nil {
-			visCount = 0
-			for _, v := range vis {
-				if v {
-					visCount++
-				}
+		if preFilter == nil {
+			visCount := columnarBatchVisibleRows(batch)
+			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+				return ErrScanLimitExceeded
 			}
-		}
-		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-			return ErrScanLimitExceeded
 		}
 		if batch.Rows == 0 {
 			return nil
@@ -3714,12 +4117,16 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		var matched []int
 		if hasFastFilter {
 			selIn := workerSelRows[workerID][:0]
-			lutPtr := &workerLutScratch[workerID]
-			var ok bool
-			matched, ok = evalColumnarDictFilterMask(batch, fastFilter, selIn, lutPtr, cp.opts.NullSemantics)
-			if !ok {
-				fallbackNeeded.Store(true)
-				return collections.ErrColumnQueryPlanUnsupported
+			if luts, order, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, selIn)
+			} else {
+				lutPtr := &workerLutScratch[workerID]
+				var ok bool
+				matched, ok = evalColumnarDictFilterMask(batch, fastFilter, selIn, lutPtr, cp.opts.NullSemantics)
+				if !ok {
+					fallbackNeeded.Store(true)
+					return collections.ErrColumnQueryPlanUnsupported
+				}
 			}
 			workerSelRows[workerID] = matched[:0]
 			if len(matched) == 0 {
@@ -4100,6 +4507,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
 	recordColumnarScanStats(stats, scanStats)
+	notifyColumnarPreFilterStatsHook(scanStats)
 	stats.GroupsCreated = 1
 	stats.MemoryBytesUsed = peakMem.Load()
 	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)

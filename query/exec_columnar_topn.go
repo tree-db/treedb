@@ -588,11 +588,18 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 
 	emptyMeta := RowMeta{}
 
+	var preFilter *columnarPreFilterSpec
+	if spec.hasPhase1FastFilter {
+		preFilter = buildColumnarPreFilterSpec(spec.phase1Cols, spec.phase1Filter, spec.phase1FastFilter, cp.opts.NullSemantics, workers, true)
+	}
+
 	// NOTE: ZonePredicates is intentionally omitted here because
 	// ScanProjectedColumnsParallel packs surviving rows contiguously when
 	// block-level pruning activates, which shifts batch row indices away from
 	// physical part row indices. Part-level TopKBound pruning is safe because it
-	// only prunes whole parts without shifting within-part row indices.
+	// only prunes whole parts without shifting within-part row indices, and
+	// PREWHERE sub-part pruning is mapped back to exact physical row indices
+	// via preFilter.physGranuleStarts (since ZonePredicates is nil).
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, spec.phase1Cols, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
@@ -603,6 +610,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
+		PreFilterColumns:              preFilter.preFilterColumns(),
+		PreFilter:                     preFilter.makePreFilterFn(ctx, &scanCount, maxScan, recordFatal),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if workerID < 0 || workerID >= len(workerHeaps) {
 			return recordFatal(collections.ErrColumnQueryPlanUnsupported)
@@ -633,7 +642,20 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			workerKeys[workerID] = keyBuf
 		}
 
-		considerRow := func(r int) error {
+		physStarts := preFilter.physGranuleStarts(workerID, batch)
+		granuleOffs := batch.GranuleRowOffsets
+		gIdx := 0
+		physRowFor := func(r int) int {
+			if len(physStarts) == 0 {
+				return r
+			}
+			for gIdx+1 < len(granuleOffs) && r >= granuleOffs[gIdx+1] {
+				gIdx++
+			}
+			return physStarts[gIdx] + (r - granuleOffs[gIdx])
+		}
+
+		considerRow := func(r, physRow int) error {
 			// Fast pre-check against shared int64 Top-K bound before evaluating all keys.
 			if topKBound != nil && spec.topKBoundSlot >= 0 {
 				cand := scratch.Tuple[spec.topKBoundSlot]
@@ -663,7 +685,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				partIdx:    batch.PartIdx,
 				generation: batch.Generation,
 				partID:     batch.PartID,
-				rowIdx:     r,
+				rowIdx:     physRow,
 			}
 
 			// Zero-allocation rejection check when the heap is already full.
@@ -711,19 +733,21 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 
 		// Fast path: compressed-domain / contiguous dictionary filter.
 		if spec.hasPhase1FastFilter {
-			if matched, ok := evalColumnarDictFilterMask(batch, spec.phase1FastFilter, workerMatch[workerID], &workerLUT[workerID], cp.opts.NullSemantics); ok {
-				workerMatch[workerID] = matched
-				visCount := int64(batch.Rows)
-				if batch.Visible != nil {
-					visCount = 0
-					for _, v := range batch.Visible {
-						if v {
-							visCount++
-						}
+			var matched []int
+			var ok bool
+			if luts, order, cached := preFilter.consumeCachedLUTs(workerID, batch); cached {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, spec.phase1FastFilter, luts, order, workerMatch[workerID][:0])
+				ok = true
+			} else {
+				matched, ok = evalColumnarDictFilterMask(batch, spec.phase1FastFilter, workerMatch[workerID][:0], &workerLUT[workerID], cp.opts.NullSemantics)
+			}
+			if ok {
+				workerMatch[workerID] = matched[:0]
+				if preFilter == nil {
+					visCount := columnarBatchVisibleRows(batch)
+					if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+						return recordFatal(ErrScanLimitExceeded)
 					}
-				}
-				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-					return recordFatal(ErrScanLimitExceeded)
 				}
 				for i, r := range matched {
 					if i&1023 == 0 {
@@ -732,7 +756,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 						}
 					}
 					fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
-					if err := considerRow(r); err != nil {
+					if err := considerRow(r, physRowFor(r)); err != nil {
 						return err
 					}
 				}
@@ -751,9 +775,11 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			if batch.Visible != nil && !batch.Visible[r] {
 				continue
 			}
-			localScanned++
-			if maxScan > 0 && scanCount.Add(1) > maxScan {
-				return recordFatal(ErrScanLimitExceeded)
+			if preFilter == nil {
+				localScanned++
+				if maxScan > 0 && scanCount.Add(1) > maxScan {
+					return recordFatal(ErrScanLimitExceeded)
+				}
 			}
 			fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
 			if spec.phase1Filter != nil {
@@ -766,11 +792,11 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 					continue
 				}
 			}
-			if err := considerRow(r); err != nil {
+			if err := considerRow(r, physRowFor(r)); err != nil {
 				return err
 			}
 		}
-		if maxScan <= 0 {
+		if preFilter == nil && maxScan <= 0 {
 			scanCount.Add(localScanned)
 		}
 		return nil
@@ -823,6 +849,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			stats.MemoryBytesUsed = phase1Mem
 		}
 		recordColumnarScanStats(stats, scanStats)
+		notifyColumnarPreFilterStatsHook(scanStats)
 		return nil, nil
 	}
 	winners = winners[cp.plan.Offset:]
@@ -837,6 +864,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			stats.MemoryBytesUsed = phase1Mem
 		}
 		recordColumnarScanStats(stats, scanStats)
+		notifyColumnarPreFilterStatsHook(scanStats)
 		return nil, nil
 	}
 
@@ -1013,6 +1041,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		stats.MemoryBytesUsed = outMem
 	}
 	recordColumnarScanStats(stats, scanStats)
+	notifyColumnarPreFilterStatsHook(scanStats)
 	return rows, nil
 }
 

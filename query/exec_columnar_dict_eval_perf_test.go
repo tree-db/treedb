@@ -1110,6 +1110,134 @@ func TestGlobalStringCountDistinct_PartitionedMultiPartRaceAndParity(t *testing.
 	}
 }
 
+func TestGlobalStringCountDistinct_LowCardManyPartsBoundedMemory(t *testing.T) {
+	// 1. Direct unit test for distinctPartBuf.compactInPlace (small <=64 and large >64 paths).
+	for _, nUnique := range []int{12, 120} {
+		var pb distinctPartBuf
+		var comp partBufCompactor
+		want := make(map[string]struct{}, nUnique)
+		for rep := 0; rep < 5; rep++ {
+			for i := 0; i < nUnique; i++ {
+				s := fmt.Sprintf("partbuf-item-%04d-пример-%d", i, i%7)
+				b := []byte(s)
+				want[s] = struct{}{}
+				pb.hashes = append(pb.hashes, xxh3.Hash(b))
+				pb.lens = append(pb.lens, uint32(len(b)))
+				pb.arena = append(pb.arena, b...)
+			}
+		}
+		pb.compactInPlace(&comp)
+		if len(pb.hashes) != nUnique || len(pb.lens) != nUnique {
+			t.Fatalf("nUnique=%d: after compactInPlace len=%d want %d", nUnique, len(pb.hashes), nUnique)
+		}
+		got := make(map[string]struct{}, len(pb.hashes))
+		off := 0
+		for i, l := range pb.lens {
+			s := string(pb.arena[off : off+int(l)])
+			off += int(l)
+			if pb.hashes[i] != xxh3.Hash([]byte(s)) {
+				t.Fatalf("hash mismatch at %d for %q", i, s)
+			}
+			got[s] = struct{}{}
+		}
+		if off != len(pb.arena) || len(got) != len(want) {
+			t.Fatalf("nUnique=%d: arenaOff=%d arenaLen=%d gotUnique=%d want=%d", nUnique, off, len(pb.arena), len(got), len(want))
+		}
+		for s := range want {
+			if _, ok := got[s]; !ok {
+				t.Fatalf("nUnique=%d: missing %q after compactInPlace", nUnique, s)
+			}
+		}
+	}
+
+	// 2. End-to-end: 30 parts repeating the same 16 ~128-byte strings (total raw
+	// per-part copies > 60 KiB, distinct set ~2 KiB) must succeed under tight
+	// MaxMemoryBytes (16 KiB) with Phase 1 in-place compaction.
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "Phrase", "path": "Phrase", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cd_lowcard_parts", Options: colOpts}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("cd_lowcard_parts")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	const (
+		numDistinct = 16
+		parts       = 30
+		rowsPerPart = 64
+	)
+	pad := string(bytes.Repeat([]byte("x"), 110))
+	distinctVals := make([]string, numDistinct)
+	for i := 0; i < numDistinct; i++ {
+		distinctVals[i] = fmt.Sprintf("lowcard-%02d-%s", i, pad)
+	}
+	for p := 0; p < parts; p++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			ids[i] = []byte(fmt.Sprintf("lc-%03d-%03d", p, i))
+			docs[i] = []byte(fmt.Sprintf(`{"Phrase":%q}`, distinctVals[i%numDistinct]))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Aggs: []AggSpec{{Name: "cd", Op: AggCountDistinct, Expr: Field("Phrase")}},
+		},
+	}
+	for _, workers := range []int{1, 4} {
+		const budget int64 = 24 * 1024 // < 60 KiB uncompacted per-part copies across 30 parts
+		t.Run(fmt.Sprintf("lowcard_budget_w%d", workers), func(t *testing.T) {
+			cp, err := Compile(col, mgr, plan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        workers,
+				MaxMemoryBytes: budget,
+			})
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec w=%d budget=%d: %v", workers, budget, err)
+			}
+			if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != numDistinct {
+				t.Fatalf("got %+v want %d", res.Rows, numDistinct)
+			}
+			if res.Stats.MemoryBytesUsed > budget {
+				t.Fatalf("MemoryBytesUsed=%d exceeds budget=%d", res.Stats.MemoryBytesUsed, budget)
+			}
+		})
+	}
+}
+
 func BenchmarkDictRuneCountBytes(b *testing.B) {
 	cases := []struct {
 		name string

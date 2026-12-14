@@ -3112,15 +3112,27 @@ func (s *bytesOpenSet) insertWithHashBudget(
 const (
 	distinctStringPartitions      = 256
 	maxPooledDistinctPartBufBytes = 256 << 10 // 256 KiB per partition buffer
+	distinctPartCompactMinItems   = 2048
+	distinctPartCompactMinArena   = 64 << 10 // 64 KiB
 )
 
 // distinctPartBuf stores flat, pointer-free (hash, byte-length, raw-bytes)
 // records for one partition emitted by one scan worker in Phase 1.
 type distinctPartBuf struct {
-	hashes    []uint64
-	lens      []uint32
-	arena     []byte
-	accounted int64
+	hashes              []uint64
+	lens                []uint32
+	arena               []byte
+	accounted           int64
+	compactedCount      int
+	compactedArenaBytes int
+}
+
+// partBufCompactor holds reusable worker-private scratch slices for in-place
+// deduplication of a distinctPartBuf during Phase 1 (zero mutexes, zero GC pointers).
+type partBufCompactor struct {
+	tags    []uint8
+	slotIdx []int32
+	offs    []int
 }
 
 func (pb *distinctPartBuf) approxBytes() int64 {
@@ -3144,6 +3156,174 @@ func (pb *distinctPartBuf) projectedBytesAfterAppend(addLen int) int64 {
 	return hashesCap*8 + lensCap*4 + arenaCap
 }
 
+func (pb *distinctPartBuf) contains(h uint64, b []byte) bool {
+	blen := uint32(len(b))
+	hashes := pb.hashes
+	lens := pb.lens
+	arena := pb.arena
+	off := 0
+	for i, eh := range hashes {
+		el := lens[i]
+		if eh == h && el == blen && fastBytesEqualSameLen(arena[off:off+int(el)], b) {
+			return true
+		}
+		off += int(el)
+	}
+	return false
+}
+
+// compactInPlace deduplicates pb in place so Phase 1 staging memory stays
+// bounded to O(unique) even when identical strings recur across many parts.
+// Small buffers (<= 64 entries) run with zero scratch allocations; larger
+// buffers reuse the worker-private open-addressed index table in c.
+func (pb *distinctPartBuf) compactInPlace(c *partBufCompactor) {
+	n := len(pb.hashes)
+	if n <= 1 || n <= pb.compactedCount {
+		pb.compactedCount = n
+		pb.compactedArenaBytes = len(pb.arena)
+		return
+	}
+	hashes := pb.hashes
+	lens := pb.lens
+	arena := pb.arena
+
+	if n <= 64 {
+		writeCount := 0
+		writeOff := 0
+		readOff := 0
+		for i := 0; i < n; i++ {
+			h := hashes[i]
+			l := lens[i]
+			il := int(l)
+			start := readOff
+			cur := arena[start : start+il]
+			readOff += il
+
+			dup := false
+			scanOff := 0
+			for j := 0; j < writeCount; j++ {
+				jl := lens[j]
+				if hashes[j] == h && jl == l && fastBytesEqualSameLen(arena[scanOff:scanOff+int(jl)], cur) {
+					dup = true
+					break
+				}
+				scanOff += int(jl)
+			}
+			if dup {
+				continue
+			}
+			if writeOff != start {
+				copy(arena[writeOff:writeOff+il], cur)
+			}
+			hashes[writeCount] = h
+			lens[writeCount] = l
+			writeOff += il
+			writeCount++
+		}
+		pb.hashes = hashes[:writeCount]
+		pb.lens = lens[:writeCount]
+		pb.arena = arena[:writeOff]
+		pb.compactedCount = writeCount
+		pb.compactedArenaBytes = writeOff
+		return
+	}
+
+	needCap := pairHashCapForItems(n)
+	if len(c.tags) < needCap {
+		c.tags = make([]uint8, needCap)
+		c.slotIdx = make([]int32, needCap)
+	} else {
+		clear(c.tags[:needCap])
+	}
+	if cap(c.offs) < n {
+		c.offs = make([]int, n)
+	} else {
+		c.offs = c.offs[:n]
+	}
+	tags := c.tags[:needCap]
+	slotIdx := c.slotIdx[:needCap]
+	offs := c.offs
+	mask := uint64(needCap - 1)
+
+	writeCount := 0
+	writeOff := 0
+	readOff := 0
+	for i := 0; i < n; i++ {
+		h := hashes[i]
+		l := lens[i]
+		il := int(l)
+		start := readOff
+		cur := arena[start : start+il]
+		readOff += il
+
+		tag := uint8(h >> 48)
+		if tag == 0 {
+			tag = 1
+		}
+		pos := h & mask
+		dup := false
+		for {
+			tg := tags[pos]
+			if tg == 0 {
+				break
+			}
+			if tg == tag {
+				idx := int(slotIdx[pos])
+				if hashes[idx] == h && lens[idx] == l {
+					eo := offs[idx]
+					if fastBytesEqualSameLen(arena[eo:eo+il], cur) {
+						dup = true
+						break
+					}
+				}
+			}
+			pos = (pos + 1) & mask
+		}
+		if dup {
+			continue
+		}
+		if writeOff != start {
+			copy(arena[writeOff:writeOff+il], cur)
+		}
+		tags[pos] = tag
+		slotIdx[pos] = int32(writeCount)
+		hashes[writeCount] = h
+		lens[writeCount] = l
+		offs[writeCount] = writeOff
+		writeOff += il
+		writeCount++
+	}
+	pb.hashes = hashes[:writeCount]
+	pb.lens = lens[:writeCount]
+	pb.arena = arena[:writeOff]
+	pb.compactedCount = writeCount
+	pb.compactedArenaBytes = writeOff
+}
+
+func (pb *distinctPartBuf) shrinkToFit() {
+	if len(pb.hashes) == 0 {
+		pb.hashes = nil
+		pb.lens = nil
+		pb.arena = nil
+		return
+	}
+	if cap(pb.hashes) > len(pb.hashes) {
+		nh := make([]uint64, len(pb.hashes))
+		copy(nh, pb.hashes)
+		pb.hashes = nh
+	}
+	if cap(pb.lens) > len(pb.lens) {
+		nl := make([]uint32, len(pb.lens))
+		copy(nl, pb.lens)
+		pb.lens = nl
+	}
+	if cap(pb.arena) > len(pb.arena)+32 {
+		na := make([]byte, len(pb.arena))
+		copy(na, pb.arena)
+		pb.arena = na
+	}
+}
+
 type distinctWorkerPartBufs struct {
 	parts          [distinctStringPartitions]distinctPartBuf
 	cachedCapBytes int64
@@ -3161,6 +3341,8 @@ func acquireDistinctWorkerPartBufs(perWorkerMemCap int64) *distinctWorkerPartBuf
 				pb.hashes = pb.hashes[:0]
 				pb.lens = pb.lens[:0]
 				pb.arena = pb.arena[:0]
+				pb.compactedCount = 0
+				pb.compactedArenaBytes = 0
 				pb.accounted = pb.approxBytes()
 				sum += pb.accounted
 			}
@@ -3182,6 +3364,8 @@ func releaseDistinctWorkerPartBufs(wb *distinctWorkerPartBufs) {
 		pb.hashes = pb.hashes[:0]
 		pb.lens = pb.lens[:0]
 		pb.arena = pb.arena[:0]
+		pb.compactedCount = 0
+		pb.compactedArenaBytes = 0
 		pb.accounted = 0
 		b := pb.approxBytes()
 		if b > maxPooledDistinctPartBufBytes {
@@ -3270,6 +3454,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		workerSelRows    = make([][]int, workers)
 		workerLutScratch = make([][]uint8, workers)
 		workerBufs       = make([]*distinctWorkerPartBufs, workers)
+		workerCompactors = make([]partBufCompactor, workers)
 	)
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {
@@ -3299,7 +3484,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 	}()
 
-	appendPartitioned := func(wb *distinctWorkerPartBufs, b []byte) error {
+	appendPartitioned := func(workerID int, wb *distinctWorkerPartBufs, b []byte) error {
 		if len(b) == 0 {
 			hasEmpty.Store(true)
 			return nil
@@ -3316,10 +3501,65 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			pb.arena = append(pb.arena, b...)
 			return nil
 		}
+		// Proactively deduplicate pb in place before growing once it has
+		// accumulated enough uncompacted entries/bytes so Phase 1 memory stays
+		// O(unique) independent of total rows or part count.
+		comp := &workerCompactors[workerID]
+		uncompItems := len(pb.hashes) - pb.compactedCount
+		uncompArena := len(pb.arena) - pb.compactedArenaBytes
+		if uncompItems >= max(distinctPartCompactMinItems, pb.compactedCount) ||
+			uncompArena >= max(distinctPartCompactMinArena, pb.compactedArenaBytes) {
+			pb.compactInPlace(comp)
+			if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
+				pb.hashes = append(pb.hashes, h)
+				pb.lens = append(pb.lens, uint32(len(b)))
+				pb.arena = append(pb.arena, b...)
+				return nil
+			}
+		}
+		compactAllWorkerParts := func(wb *distinctWorkerPartBufs, comp *partBufCompactor) {
+			for pi := range wb.parts {
+				opb := &wb.parts[pi]
+				if len(opb.hashes) > opb.compactedCount {
+					opb.compactInPlace(comp)
+				}
+				opb.shrinkToFit()
+				nb := opb.approxBytes()
+				if nb != opb.accounted {
+					curMem.Add(nb - opb.accounted)
+					opb.accounted = nb
+				}
+			}
+		}
+
+		// Under MaxMemoryBytes pressure, deduplicate and reclaim spare staging
+		// capacity across this worker's partitions before growing or failing.
 		if maxMem > 0 {
 			proj := pb.projectedBytesAfterAppend(len(b))
 			if proj > pb.accounted && curMem.Load()+(proj-pb.accounted) > maxMem {
-				return ErrMemoryLimitExceeded
+				if len(pb.hashes) > pb.compactedCount {
+					pb.compactInPlace(comp)
+					if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
+						pb.hashes = append(pb.hashes, h)
+						pb.lens = append(pb.lens, uint32(len(b)))
+						pb.arena = append(pb.arena, b...)
+						return nil
+					}
+				}
+				if pb.contains(h, b) {
+					return nil
+				}
+				compactAllWorkerParts(wb, comp)
+				if len(pb.hashes) < cap(pb.hashes) && len(pb.lens) < cap(pb.lens) && len(pb.arena)+len(b) <= cap(pb.arena) {
+					pb.hashes = append(pb.hashes, h)
+					pb.lens = append(pb.lens, uint32(len(b)))
+					pb.arena = append(pb.arena, b...)
+					return nil
+				}
+				proj = pb.projectedBytesAfterAppend(len(b))
+				if proj > pb.accounted && curMem.Load()+(proj-pb.accounted) > maxMem {
+					return ErrMemoryLimitExceeded
+				}
 			}
 		}
 		pb.hashes = append(pb.hashes, h)
@@ -3331,7 +3571,15 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			nv := curMem.Add(delta)
 			if maxMem > 0 && nv > maxMem {
 				curMem.Add(-delta)
-				return ErrMemoryLimitExceeded
+				// Actual Go slice growth (size-class rounding) exceeded projected
+				// headroom: compact and shrink this worker's buffers before failing.
+				compactAllWorkerParts(wb, comp)
+				afterMem := curMem.Load()
+				if afterMem > maxMem {
+					return ErrMemoryLimitExceeded
+				}
+				updateAtomicPeakInt64(&peakMem, afterMem)
+				return nil
 			}
 			pb.accounted = curBytes
 			updateAtomicPeakInt64(&peakMem, nv)
@@ -3460,7 +3708,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							return err
 						}
 					}
-					if err := appendPartitioned(wb, dictArena[dictOffsets[ci]:dictOffsets[ci+1]]); err != nil {
+					if err := appendPartitioned(workerID, wb, dictArena[dictOffsets[ci]:dictOffsets[ci+1]]); err != nil {
 						return err
 					}
 				}
@@ -3477,7 +3725,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							return err
 						}
 					}
-					if err := appendPartitioned(wb, dictBytes[ci]); err != nil {
+					if err := appendPartitioned(workerID, wb, dictBytes[ci]); err != nil {
 						return err
 					}
 				}
@@ -3493,7 +3741,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 						return err
 					}
 				}
-				if err := appendPartitioned(wb, stringAsReadOnlyBytes(col.Dict[ci])); err != nil {
+				if err := appendPartitioned(workerID, wb, stringAsReadOnlyBytes(col.Dict[ci])); err != nil {
 					return err
 				}
 			}
@@ -3521,7 +3769,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 			lastStr = v
 			hasLast = true
-			return appendPartitioned(wb, stringAsReadOnlyBytes(v))
+			return appendPartitioned(workerID, wb, stringAsReadOnlyBytes(v))
 		}
 		if hasFastFilter {
 			for i, r := range matched {
@@ -3557,6 +3805,28 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 		return nil, true, err
 	}
+	// If Phase 1 memory crossed half the budget, compact & shrink any remaining
+	// uncompacted partition buffers before Phase 2 allocates bytesOpenSet tables.
+	if maxMem > 0 && curMem.Load() > maxMem/2 {
+		for w := 0; w < workers; w++ {
+			wb := workerBufs[w]
+			comp := &workerCompactors[w]
+			for pi := range wb.parts {
+				opb := &wb.parts[pi]
+				if len(opb.hashes) > opb.compactedCount {
+					opb.compactInPlace(comp)
+				}
+				opb.shrinkToFit()
+				nb := opb.approxBytes()
+				if nb != opb.accounted {
+					curMem.Add(nb - opb.accounted)
+					opb.accounted = nb
+				}
+			}
+		}
+	}
+	// Release Phase 1 compaction scratch before Phase 2 starts.
+	clear(workerCompactors)
 
 	// Identify non-empty partitions so Phase 2 spawns at most min(workers, nonEmpty).
 	var nonEmptyParts [distinctStringPartitions]int

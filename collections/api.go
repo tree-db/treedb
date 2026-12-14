@@ -26788,6 +26788,7 @@ type collectionGetManyBufferedItem struct {
 
 type collectionGetManyBufferedScratch struct {
 	buffered      []collectionGetManyBufferedItem
+	bufferedDedup map[string]int
 	unbufferedIdx []int
 	unbufferedIDs [][]byte
 	slab          []byte
@@ -26803,6 +26804,7 @@ var collectionGetManyBufferedScratchPool = sync.Pool{
 func getCollectionGetManyBufferedScratch() *collectionGetManyBufferedScratch {
 	sc := collectionGetManyBufferedScratchPool.Get().(*collectionGetManyBufferedScratch)
 	sc.buffered = sc.buffered[:0]
+	clear(sc.bufferedDedup)
 	sc.unbufferedIdx = sc.unbufferedIdx[:0]
 	sc.unbufferedIDs = sc.unbufferedIDs[:0]
 	sc.slab = sc.slab[:0]
@@ -26815,6 +26817,11 @@ func putCollectionGetManyBufferedScratch(sc *collectionGetManyBufferedScratch) {
 		return
 	}
 	clear(sc.unbufferedIDs)
+	if len(sc.bufferedDedup) > 1024 {
+		sc.bufferedDedup = nil
+	} else {
+		clear(sc.bufferedDedup)
+	}
 	sc.buffered = sc.buffered[:0]
 	sc.unbufferedIdx = sc.unbufferedIdx[:0]
 	sc.unbufferedIDs = sc.unbufferedIDs[:0]
@@ -26842,17 +26849,18 @@ func putCollectionGetManyBufferedScratch(sc *collectionGetManyBufferedScratch) {
 
 type collectionGetManyViewAdapter struct {
 	inlineSnap      backenddb.Snapshot
+	ctx             context.Context
 	fnNoFmt         func(index int, id, doc []byte, found bool) error
 	fnWithFmt       func(index int, id, doc []byte, format DocumentFormat, found bool) error
 	format          DocumentFormat
 	unbufferedIdx   []int
 	rlsActive       bool
-	rlsCtx          context.Context
 	rlsP            Principal
 	rlsPolicy       RLSPolicy
 	rlsNormFmt      DocumentFormat
 	rlsMat          *StoredDocumentJSONMaterializer
 	rlsScratch      []byte
+	rlsPredScratch  []byte
 	col             *Collection
 	reconstruct     bool
 	snap            *backenddb.Snapshot
@@ -26870,12 +26878,12 @@ var collectionGetManyViewAdapterPool = sync.Pool{
 }
 
 func (a *collectionGetManyViewAdapter) reset() {
+	a.ctx = nil
 	a.fnNoFmt = nil
 	a.fnWithFmt = nil
 	a.format = ""
 	a.unbufferedIdx = nil
 	a.rlsActive = false
-	a.rlsCtx = nil
 	a.rlsP = Principal{}
 	a.rlsPolicy = RLSPolicy{}
 	a.rlsNormFmt = ""
@@ -26885,6 +26893,11 @@ func (a *collectionGetManyViewAdapter) reset() {
 	} else {
 		a.rlsScratch = a.rlsScratch[:0]
 	}
+	if cap(a.rlsPredScratch) > 64<<10 {
+		a.rlsPredScratch = nil
+	} else {
+		a.rlsPredScratch = a.rlsPredScratch[:0]
+	}
 	a.col = nil
 	a.reconstruct = false
 	a.snap = nil
@@ -26892,7 +26905,45 @@ func (a *collectionGetManyViewAdapter) reset() {
 	a.reconstructView = nil
 }
 
+func (c *Collection) checkRLSReadBorrowed(
+	ctx context.Context,
+	p Principal,
+	policy RLSPolicy,
+	normFmt DocumentFormat,
+	doc []byte,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+	predScratch *[]byte,
+) (bool, error) {
+	evalDoc := doc
+	if policy.ReadPredicate != nil &&
+		len(doc) > 0 &&
+		normFmt != DocumentFormatTemplateV1 &&
+		!hasTemplateV1Magic(doc, templateV1StoredMagic) &&
+		!hasTemplateV1Magic(doc, templateV1InputMagic) {
+		var dst []byte
+		if predScratch != nil {
+			dst = (*predScratch)[:0]
+		}
+		copied := append(dst, doc...)
+		if predScratch != nil {
+			if cap(copied) <= 64<<10 {
+				*predScratch = copied[:0]
+			} else {
+				*predScratch = nil
+			}
+		}
+		evalDoc = copied[:len(copied):len(copied)]
+	}
+	return c.checkRLSReadWithMaterializer(ctx, p, policy, normFmt, evalDoc, mat, jsonScratch)
+}
+
 func (a *collectionGetManyViewAdapter) visit(subIdx int, id, doc []byte, found bool) error {
+	if a.ctx != nil {
+		if err := a.ctx.Err(); err != nil {
+			return err
+		}
+	}
 	origIdx := subIdx
 	if len(a.unbufferedIdx) > 0 {
 		origIdx = a.unbufferedIdx[subIdx]
@@ -26913,7 +26964,7 @@ func (a *collectionGetManyViewAdapter) visit(subIdx int, id, doc []byte, found b
 		doc = reconstructed
 	}
 	if found && a.rlsActive {
-		allowed, err := a.col.checkRLSReadWithMaterializer(a.rlsCtx, a.rlsP, a.rlsPolicy, a.rlsNormFmt, doc, a.rlsMat, &a.rlsScratch)
+		allowed, err := a.col.checkRLSReadBorrowed(a.ctx, a.rlsP, a.rlsPolicy, a.rlsNormFmt, doc, a.rlsMat, &a.rlsScratch, &a.rlsPredScratch)
 		if err != nil {
 			return err
 		}
@@ -26924,11 +26975,36 @@ func (a *collectionGetManyViewAdapter) visit(subIdx int, id, doc []byte, found b
 	}
 	if !found {
 		doc = nil
+	} else if len(doc) == 0 {
+		doc = emptyCollectionDocBytes
+	} else {
+		doc = doc[:len(doc):len(doc)]
 	}
 	if a.fnWithFmt != nil {
 		return a.fnWithFmt(origIdx, id, doc, a.format, found)
 	}
 	return a.fnNoFmt(origIdx, id, doc, found)
+}
+
+func (c *Collection) newGetManyTemplateV1Materializer(
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	bufferedTemplateRuns []memtable.Table,
+) (*StoredDocumentJSONMaterializer, error) {
+	plannerOptions, err := collectionPlannerOptionsForDB(c.db, catalog.meta)
+	if err != nil {
+		return nil, err
+	}
+	plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
+	if len(bufferedTemplateRuns) > 0 {
+		plannerOptions = collectionOptionsWithBufferedTemplateV1RunsResolver(plannerOptions, bufferedTemplateRuns)
+	}
+	return &StoredDocumentJSONMaterializer{
+		documentFormat:      DocumentFormatTemplateV1,
+		columnReconstructed: columnStoreCanReconstructDocument(catalog.meta),
+		templateResolver:    plannerOptions.templateResolver,
+		beginForegroundRead: c.db.BeginForegroundRead,
+	}, nil
 }
 
 // GetManyView reads multiple documents by primary ID under one shared snapshot
@@ -27021,12 +27097,14 @@ func (c *Collection) getManyViewCore(
 	}
 
 	var (
-		rlsMat     *StoredDocumentJSONMaterializer
-		rlsScratch []byte
+		rlsMat               *StoredDocumentJSONMaterializer
+		rlsScratch           []byte
+		rlsPredScratch       []byte
+		bufferedTemplateRuns []memtable.Table
 	)
 	defer func() {
-		if rlsMat != nil {
-			_ = rlsMat.Close()
+		if len(bufferedTemplateRuns) > 0 {
+			resetCollectionTables(bufferedTemplateRuns)
 		}
 	}()
 
@@ -27034,7 +27112,23 @@ func (c *Collection) getManyViewCore(
 		sc             *collectionGetManyBufferedScratch
 		allUnbuffered  = true
 		bufferedFormat = meta.Options.DocumentFormat
+		adapter        *collectionGetManyViewAdapter
+		snap           *backenddb.Snapshot
+		catalog        *collectionCatalog
+		tplSnapshots   []collectionRunTableSnapshot
 	)
+	defer func() {
+		if snap != nil {
+			reusable, _ := snap.CloseAndResetInline()
+			adapter.reset()
+			if reusable {
+				collectionGetManyViewAdapterPool.Put(adapter)
+			}
+		} else if adapter != nil {
+			adapter.reset()
+			collectionGetManyViewAdapterPool.Put(adapter)
+		}
+	}()
 	if c.writeDomain != nil && !c.writeDomain.bufferedEmpty.Load() {
 		sc = getCollectionGetManyBufferedScratch()
 		defer putCollectionGetManyBufferedScratch(sc)
@@ -27042,7 +27136,14 @@ func (c *Collection) getManyViewCore(
 			hasBuffered bool
 			bufErr      error
 		)
-		hasBuffered, bufferedFormat, bufErr = c.collectBufferedDocumentsMany(ids, sc)
+		hasBuffered, bufferedFormat, adapter, snap, tplSnapshots, bufErr = c.collectBufferedDocumentsManyAndPinSnapshot(ids, sc, rlsActive)
+		if len(tplSnapshots) > 0 {
+			var cloneErr error
+			bufferedTemplateRuns, cloneErr = cloneCollectionRunTableSnapshots(tplSnapshots)
+			if bufErr == nil && cloneErr != nil {
+				bufErr = cloneErr
+			}
+		}
 		if bufErr != nil {
 			return "", bufErr
 		}
@@ -27051,13 +27152,28 @@ func (c *Collection) getManyViewCore(
 			c.db.NotifyForegroundRead()
 			normFmt := normalizedDocumentFormat(bufferedFormat)
 			if rlsActive && normFmt == DocumentFormatTemplateV1 {
-				var matErr error
-				rlsMat, matErr = c.NewStoredDocumentJSONMaterializer()
-				if matErr != nil {
-					return "", matErr
+				var err error
+				catalog, err = c.catalogForSnapshot(snap)
+				if err != nil {
+					return "", err
+				}
+				if catalog == nil {
+					return "", errCollectionNotFound
+				}
+				if columnStoreOmitPrimaryKeyIndex(catalog.meta) {
+					return "", ErrPrimaryKeyIndexOmitted
+				}
+				rlsMat, err = c.newGetManyTemplateV1Materializer(snap, catalog, bufferedTemplateRuns)
+				if err != nil {
+					return "", err
 				}
 			}
 			for i := range sc.buffered {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return "", err
+					}
+				}
 				item := sc.buffered[i]
 				id := ids[item.index]
 				var doc []byte
@@ -27069,7 +27185,7 @@ func (c *Collection) getManyViewCore(
 						doc = sc.slab[item.off : item.off+item.n : item.off+item.n]
 					}
 					if rlsActive {
-						allowed, checkErr := c.checkRLSReadWithMaterializer(ctx, rlsP, rlsPolicy, normFmt, doc, rlsMat, &rlsScratch)
+						allowed, checkErr := c.checkRLSReadBorrowed(ctx, rlsP, rlsPolicy, normFmt, doc, rlsMat, &rlsScratch, &rlsPredScratch)
 						if checkErr != nil {
 							return "", checkErr
 						}
@@ -27095,7 +27211,7 @@ func (c *Collection) getManyViewCore(
 		}
 	}
 
-	if allUnbuffered && len(ids) == 1 && !rlsActive {
+	if snap == nil && allUnbuffered && len(ids) == 1 && !rlsActive {
 		var (
 			oneShotFormat DocumentFormat
 			oneShotOut    []byte
@@ -27137,6 +27253,17 @@ func (c *Collection) getManyViewCore(
 			return "", err
 		}
 		if !needFallback {
+			if ctx != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					if cap(oneShotOut) <= 64<<10 {
+						*bufPtr = oneShotOut[:0]
+					} else {
+						*bufPtr = nil
+					}
+					collectionGetManyOneShotBufPool.Put(bufPtr)
+					return "", ctxErr
+				}
+			}
 			var doc []byte
 			if oneShotFound {
 				if len(oneShotOut) == 0 {
@@ -27168,30 +27295,26 @@ func (c *Collection) getManyViewCore(
 		collectionGetManyOneShotBufPool.Put(bufPtr)
 	}
 
-	adapter := collectionGetManyViewAdapterPool.Get().(*collectionGetManyViewAdapter)
-	snap := c.db.AcquireSnapshotInto(&adapter.inlineSnap)
 	if snap == nil {
-		adapter.reset()
-		collectionGetManyViewAdapterPool.Put(adapter)
-		return "", backenddb.ErrClosed
-	}
-	defer func() {
-		reusable, _ := snap.CloseAndResetInline()
-		adapter.reset()
-		if reusable {
-			collectionGetManyViewAdapterPool.Put(adapter)
+		adapter = collectionGetManyViewAdapterPool.Get().(*collectionGetManyViewAdapter)
+		snap = c.db.AcquireSnapshotInto(&adapter.inlineSnap)
+		if snap == nil {
+			return "", backenddb.ErrClosed
 		}
-	}()
+	}
 
-	catalog, err := c.catalogForSnapshot(snap)
-	if err != nil {
-		return "", err
-	}
+	var err error
 	if catalog == nil {
-		return "", errCollectionNotFound
-	}
-	if columnStoreOmitPrimaryKeyIndex(catalog.meta) {
-		return "", ErrPrimaryKeyIndexOmitted
+		catalog, err = c.catalogForSnapshot(snap)
+		if err != nil {
+			return "", err
+		}
+		if catalog == nil {
+			return "", errCollectionNotFound
+		}
+		if columnStoreOmitPrimaryKeyIndex(catalog.meta) {
+			return "", ErrPrimaryKeyIndexOmitted
+		}
 	}
 	format := catalog.meta.Options.DocumentFormat
 	needsReconstruct := columnStoreCanReconstructDocument(catalog.meta)
@@ -27203,27 +27326,20 @@ func (c *Collection) getManyViewCore(
 		unbufferedIdx = sc.unbufferedIdx
 	}
 
-	if allUnbuffered && !rlsActive && !needsReconstruct && fnNoFmt != nil {
-		if err := collectionGetManyViewAtCatalogRoot(snap, catalog, catalog.primaryRootName, queryIDs, fnNoFmt); err != nil {
-			return "", err
-		}
-		return format, nil
-	}
-
 	normFmt := normalizedDocumentFormat(format)
 	if rlsActive && rlsMat == nil && normFmt == DocumentFormatTemplateV1 {
-		rlsMat, err = c.NewStoredDocumentJSONMaterializer()
+		rlsMat, err = c.newGetManyTemplateV1Materializer(snap, catalog, nil)
 		if err != nil {
 			return "", err
 		}
 	}
 
+	adapter.ctx = ctx
 	adapter.fnNoFmt = fnNoFmt
 	adapter.fnWithFmt = fnWithFmt
 	adapter.format = format
 	adapter.unbufferedIdx = unbufferedIdx
 	adapter.rlsActive = rlsActive
-	adapter.rlsCtx = ctx
 	adapter.rlsP = rlsP
 	adapter.rlsPolicy = rlsPolicy
 	adapter.rlsNormFmt = normFmt
@@ -27248,15 +27364,26 @@ func (c *Collection) getManyViewCore(
 	return format, nil
 }
 
-func (c *Collection) collectBufferedDocumentsMany(ids [][]byte, sc *collectionGetManyBufferedScratch) (bool, DocumentFormat, error) {
+// collectBufferedDocumentsManyAndPinSnapshot inspects buffered writes under
+// domain.mu and, whenever any requested IDs are not present in the buffer (or
+// buffered TemplateV1 RLS decoding needs the matching committed template root),
+// pins the base backend snapshot before releasing domain.mu. This guarantees
+// that buffered hits/tombstones and unbuffered base lookups belong to the same
+// consistent read cut even if concurrent writes or user callbacks mutate and
+// flush the collection.
+func (c *Collection) collectBufferedDocumentsManyAndPinSnapshot(
+	ids [][]byte,
+	sc *collectionGetManyBufferedScratch,
+	rlsActive bool,
+) (bool, DocumentFormat, *collectionGetManyViewAdapter, *backenddb.Snapshot, []collectionRunTableSnapshot, error) {
 	domain := c.writeDomain
 	if domain == nil || domain.bufferedEmpty.Load() {
-		return false, c.currentMeta().Options.DocumentFormat, nil
+		return false, c.currentMeta().Options.DocumentFormat, nil, nil, nil, nil
 	}
 	domain.mu.RLock()
 	if domain.count == 0 {
 		domain.mu.RUnlock()
-		return false, c.currentMeta().Options.DocumentFormat, nil
+		return false, c.currentMeta().Options.DocumentFormat, nil, nil, nil, nil
 	}
 	meta := domain.meta
 	if meta.Name == "" {
@@ -27265,20 +27392,24 @@ func (c *Collection) collectBufferedDocumentsMany(ids [][]byte, sc *collectionGe
 	needsColumnDocumentIndex := bufferedNonColumnJSONNeedsReconstruction(meta) && pendingBufferedColumnDocumentIndexNeedsBuildLocked(domain)
 	if (domain.primaryRunIndex == nil && hasBufferedPrimaryRootRuns(domain, c.currentMeta().Name)) || needsColumnDocumentIndex {
 		domain.mu.RUnlock()
-		return c.collectBufferedDocumentsManyWithPrimaryRunIndex(ids, sc)
+		return c.collectBufferedDocumentsManyAndPinSnapshotWithPrimaryRunIndex(ids, sc, rlsActive)
 	}
-	hasBuffered, err := c.collectBufferedDocumentsManyLocked(domain, ids, sc)
+	hasBuffered, adapter, snap, tplSnapshots, err := c.collectBufferedDocumentsManyAndPinSnapshotLocked(domain, meta, ids, sc, rlsActive)
 	format := meta.Options.DocumentFormat
 	domain.mu.RUnlock()
-	return hasBuffered, format, err
+	return hasBuffered, format, adapter, snap, tplSnapshots, err
 }
 
-func (c *Collection) collectBufferedDocumentsManyWithPrimaryRunIndex(ids [][]byte, sc *collectionGetManyBufferedScratch) (bool, DocumentFormat, error) {
+func (c *Collection) collectBufferedDocumentsManyAndPinSnapshotWithPrimaryRunIndex(
+	ids [][]byte,
+	sc *collectionGetManyBufferedScratch,
+	rlsActive bool,
+) (bool, DocumentFormat, *collectionGetManyViewAdapter, *backenddb.Snapshot, []collectionRunTableSnapshot, error) {
 	domain := c.writeDomain
 	domain.mu.Lock()
 	defer domain.mu.Unlock()
 	if domain.count == 0 {
-		return false, c.currentMeta().Options.DocumentFormat, nil
+		return false, c.currentMeta().Options.DocumentFormat, nil, nil, nil, nil
 	}
 	if domain.primaryRunIndex == nil && hasBufferedPrimaryRootRuns(domain, c.currentMeta().Name) {
 		collectionName := bufferedDomainCollectionName(domain, c.currentMeta().Name)
@@ -27297,19 +27428,59 @@ func (c *Collection) collectBufferedDocumentsManyWithPrimaryRunIndex(ids [][]byt
 	if bufferedNonColumnJSONNeedsReconstruction(meta) {
 		buildPendingBufferedColumnDocumentIndexesLocked(domain)
 	}
-	hasBuffered, err := c.collectBufferedDocumentsManyLocked(domain, ids, sc)
-	return hasBuffered, meta.Options.DocumentFormat, err
+	hasBuffered, adapter, snap, tplSnapshots, err := c.collectBufferedDocumentsManyAndPinSnapshotLocked(domain, meta, ids, sc, rlsActive)
+	return hasBuffered, meta.Options.DocumentFormat, adapter, snap, tplSnapshots, err
 }
 
-func (c *Collection) collectBufferedDocumentsManyLocked(domain *collectionWriteDomain, ids [][]byte, sc *collectionGetManyBufferedScratch) (bool, error) {
+func (c *Collection) collectBufferedDocumentsManyAndPinSnapshotLocked(
+	domain *collectionWriteDomain,
+	meta CollectionMeta,
+	ids [][]byte,
+	sc *collectionGetManyBufferedScratch,
+	rlsActive bool,
+) (bool, *collectionGetManyViewAdapter, *backenddb.Snapshot, []collectionRunTableSnapshot, error) {
 	hasBuffered := false
+	dedupEnabled := len(ids) > 1
 	for i, id := range ids {
+		if dedupEnabled && len(sc.buffered) > 0 {
+			if len(sc.bufferedDedup) > 0 {
+				if prevIdx, ok := sc.bufferedDedup[string(id)]; ok {
+					prev := sc.buffered[prevIdx]
+					sc.buffered = append(sc.buffered, collectionGetManyBufferedItem{
+						index: i,
+						off:   prev.off,
+						n:     prev.n,
+						found: prev.found,
+					})
+					continue
+				}
+			} else {
+				matched := false
+				for j := range sc.buffered {
+					if bytes.Equal(ids[sc.buffered[j].index], id) {
+						prev := sc.buffered[j]
+						sc.buffered = append(sc.buffered, collectionGetManyBufferedItem{
+							index: i,
+							off:   prev.off,
+							n:     prev.n,
+							found: prev.found,
+						})
+						matched = true
+						break
+					}
+				}
+				if matched {
+					continue
+				}
+			}
+		}
 		val, buffered, found, err := c.getBufferedDocumentIntoLocked(domain, id, sc.tmp[:0])
 		if err != nil {
-			return false, err
+			return false, nil, nil, nil, err
 		}
 		if buffered {
 			hasBuffered = true
+			bufIdx := len(sc.buffered)
 			if found {
 				off := len(sc.slab)
 				sc.slab = append(sc.slab, val...)
@@ -27325,6 +27496,18 @@ func (c *Collection) collectBufferedDocumentsManyLocked(domain *collectionWriteD
 					found: false,
 				})
 			}
+			if dedupEnabled {
+				if len(sc.bufferedDedup) > 0 {
+					sc.bufferedDedup[string(id)] = bufIdx
+				} else if len(sc.buffered) > 8 {
+					if sc.bufferedDedup == nil {
+						sc.bufferedDedup = make(map[string]int, len(ids))
+					}
+					for j := range sc.buffered {
+						sc.bufferedDedup[string(ids[sc.buffered[j].index])] = j
+					}
+				}
+			}
 			if cap(val) <= 64<<10 {
 				sc.tmp = val[:0]
 			} else {
@@ -27335,7 +27518,26 @@ func (c *Collection) collectBufferedDocumentsManyLocked(domain *collectionWriteD
 		sc.unbufferedIdx = append(sc.unbufferedIdx, i)
 		sc.unbufferedIDs = append(sc.unbufferedIDs, id)
 	}
-	return hasBuffered, nil
+	needsTemplateRLS := hasBuffered && rlsActive && normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1
+	var tplSnapshots []collectionRunTableSnapshot
+	if needsTemplateRLS {
+		tplSnapshots = bufferedTemplateRunSnapshotsLocked(domain, meta.Name)
+	}
+	// Pin the base snapshot while domain.mu is still held whenever any IDs must
+	// fall through to the committed B-tree (or buffered TemplateV1 RLS needs the
+	// matching committed template root) so buffered hits/tombstones and committed
+	// reads observe one consistent cut.
+	if needsTemplateRLS || (len(sc.unbufferedIDs) > 0 && (hasBuffered || len(ids) > 1)) {
+		adapter := collectionGetManyViewAdapterPool.Get().(*collectionGetManyViewAdapter)
+		snap := c.db.AcquireSnapshotInto(&adapter.inlineSnap)
+		if snap == nil {
+			adapter.reset()
+			collectionGetManyViewAdapterPool.Put(adapter)
+			return false, nil, nil, nil, backenddb.ErrClosed
+		}
+		return hasBuffered, adapter, snap, tplSnapshots, nil
+	}
+	return hasBuffered, nil, nil, nil, nil
 }
 
 func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bool, error) {

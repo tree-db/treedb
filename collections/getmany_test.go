@@ -135,6 +135,9 @@ func cbGetManyAssertParity(t *testing.T, ctx context.Context, col *Collection, i
 		seen[index]++
 		gotFound[index] = found
 		if found {
+			if cap(doc) != len(doc) {
+				t.Fatalf("GetManyView index=%d cap(doc)=%d != len(doc)=%d", index, cap(doc), len(doc))
+			}
 			gotDocs[index] = append([]byte(nil), doc...)
 		} else if doc != nil {
 			t.Fatalf("GetManyView index=%d found=false but doc=%x want nil", index, doc)
@@ -171,6 +174,9 @@ func cbGetManyAssertParity(t *testing.T, ctx context.Context, col *Collection, i
 		gotFound[index] = found
 		gotFmts[index] = format
 		if found {
+			if cap(doc) != len(doc) {
+				t.Fatalf("GetManyViewWithFormat index=%d cap(doc)=%d != len(doc)=%d", index, cap(doc), len(doc))
+			}
 			gotDocs[index] = append([]byte(nil), doc...)
 		} else if doc != nil {
 			t.Fatalf("GetManyViewWithFormat index=%d found=false but doc=%x want nil", index, doc)
@@ -417,7 +423,7 @@ func TestCollectionGetManyViewParity(t *testing.T) {
 					t.Fatalf("initial flushBufferedWrites: %v", err)
 				}
 
-				// Now stage active buffered writes (new rows, overwrite, tombstone) without flushing.
+				// Sub-case A: live buffered inserts and overwrites (verified live in buffer before batch read).
 				bufIDs := make([][]byte, 12)
 				bufDocs := make([][]byte, 12)
 				for i := range bufIDs {
@@ -433,12 +439,17 @@ func TestCollectionGetManyViewParity(t *testing.T) {
 				}); err != nil {
 					t.Fatalf("buffered Update(base-005): %v", err)
 				}
-				if _, err := col.DeleteDocument([]byte("base-010")); err != nil {
-					t.Fatalf("buffered DeleteDocument(base-010): %v", err)
-				}
 
 				if col.writeDomain == nil || col.writeDomain.bufferedEmpty.Load() {
 					t.Fatalf("expected active unflushed buffered writes in writeDomain")
+				}
+				for _, liveID := range [][]byte{[]byte("buf-000"), []byte("buf-011"), []byte("base-005")} {
+					if _, buffered, found, bErr := col.getBufferedDocumentInto(liveID, nil); bErr != nil || !buffered || !found {
+						t.Fatalf("expected %q to be live in buffer before read: buffered=%v found=%v err=%v", liveID, buffered, found, bErr)
+					}
+				}
+				if _, buffered, _, bErr := col.getBufferedDocumentInto([]byte("base-000"), nil); bErr != nil || buffered {
+					t.Fatalf("expected base-000 to be committed/unbuffered: buffered=%v err=%v", buffered, bErr)
 				}
 				beforeStats := mgr.StatsSnapshot()
 				col.writeDomain.mu.RLock()
@@ -449,27 +460,26 @@ func TestCollectionGetManyViewParity(t *testing.T) {
 				}
 
 				ctx := context.Background()
-				// 1. Mixed buffered + committed + overwrite + tombstone + missing + duplicates.
+				// 1. Mixed buffered + committed + overwrite + missing + duplicates.
 				mixedIDs := [][]byte{
 					[]byte("base-000"), // committed
 					[]byte("buf-000"),  // buffered new
 					[]byte("base-005"), // buffered overwrite of committed
-					[]byte("base-010"), // buffered tombstone of committed
 					[]byte("missing-1"),
-					[]byte("buf-000"),  // duplicate buffered
+					[]byte("buf-000"),  // duplicate buffered (dedup copy path)
 					[]byte("base-000"), // duplicate committed
-					[]byte("base-010"), // duplicate tombstoned
+					[]byte("base-005"), // duplicate buffered overwrite
 					[]byte("buf-011"),  // buffered new
 					[]byte("base-023"), // committed
 				}
 				cbGetManyAssertParity(t, ctx, col, mixedIDs, false)
 
-				// 2. All-buffered batch (should not even need a backend snapshot).
+				// 2. All-buffered batch (including duplicates).
 				cbGetManyAssertParity(t, ctx, col, [][]byte{
 					[]byte("buf-001"),
 					[]byte("buf-002"),
 					[]byte("base-005"),
-					[]byte("base-010"),
+					[]byte("buf-001"),
 				}, false)
 
 				// 3. All-unbuffered batch while buffer is non-empty.
@@ -521,7 +531,286 @@ func TestCollectionGetManyViewParity(t *testing.T) {
 				if afterCount != beforeCount {
 					t.Fatalf("writeDomain buffered count changed %d -> %d, want unchanged", beforeCount, afterCount)
 				}
+
+				// Sub-case B: live buffered tombstone (DeleteDocument flushes prior non-delete writes first,
+				// so stage the tombstone separately and verify it is live in the buffer before reading).
+				if _, err := col.DeleteDocument([]byte("base-010")); err != nil {
+					t.Fatalf("buffered DeleteDocument(base-010): %v", err)
+				}
+				if _, buffered, found, bErr := col.getBufferedDocumentInto([]byte("base-010"), nil); bErr != nil || !buffered || found {
+					t.Fatalf("expected base-010 to be live buffered tombstone: buffered=%v found=%v err=%v", buffered, found, bErr)
+				}
+				if _, buffered, _, bErr := col.getBufferedDocumentInto([]byte("base-000"), nil); bErr != nil || buffered {
+					t.Fatalf("expected base-000 to be committed/unbuffered before tombstone read: buffered=%v err=%v", buffered, bErr)
+				}
+				beforeTombStats := mgr.StatsSnapshot()
+				col.writeDomain.mu.RLock()
+				beforeTombCount := col.writeDomain.count
+				col.writeDomain.mu.RUnlock()
+				cbGetManyAssertParity(t, ctx, col, [][]byte{
+					[]byte("base-000"),
+					[]byte("base-010"), // live buffered tombstone
+					[]byte("base-010"), // duplicate live buffered tombstone
+					[]byte("missing-tomb"),
+				}, false)
+				afterTombStats := mgr.StatsSnapshot()
+				if got := afterTombStats.IndexedFlushForcedDrains - beforeTombStats.IndexedFlushForcedDrains; got != 0 {
+					t.Fatalf("tombstone IndexedFlushForcedDrains delta=%d, want 0", got)
+				}
+				if got := afterTombStats.IndexedFlushCalls - beforeTombStats.IndexedFlushCalls; got != 0 {
+					t.Fatalf("tombstone IndexedFlushCalls delta=%d, want 0", got)
+				}
+				col.writeDomain.mu.RLock()
+				afterTombCount := col.writeDomain.count
+				col.writeDomain.mu.RUnlock()
+				if afterTombCount != beforeTombCount {
+					t.Fatalf("tombstone buffered count changed %d -> %d, want unchanged", beforeTombCount, afterTombCount)
+				}
 			})
+		}
+	})
+
+	t.Run("PinnedCutAcrossBufferedCallbackMutationAndFlush", func(t *testing.T) {
+		_, mgr, cleanup := cbGetManyOpenLegacyManager(t)
+		defer cleanup()
+
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "pinned_cut",
+			Options: CollectionOptions{
+				DocumentFormat:                   DocumentFormatJSON,
+				BufferedIndexedWrites:            true,
+				BufferedIndexedWriteMaxDocuments: 10000,
+				BufferedIndexedWriteMaxRootRuns:  10000,
+				DisableBufferedIndexedAsyncFlush: true,
+			},
+			Indexes: []IndexDefinition{
+				{Name: "email_idx", Field: "email", ValueType: IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("pinned_cut")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		// Commit initial v1 state for both k1 and k2.
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("k1"), []byte("k2")},
+			[][]byte{
+				[]byte(`{"_id":"k1","email":"k1@v1","ver":1}`),
+				[]byte(`{"_id":"k2","email":"k2@v1","ver":1}`),
+			},
+		); err != nil {
+			t.Fatalf("InsertBatch v1: %v", err)
+		}
+		if err := col.flushBufferedWrites(); err != nil {
+			t.Fatalf("flushBufferedWrites v1: %v", err)
+		}
+
+		// Stage buffered v2 update for k1 only; k2 remains committed at v1.
+		if _, _, err := col.Update([]byte("k1"), func([]byte) ([]byte, bool, error) {
+			return []byte(`{"_id":"k1","email":"k1@v2","ver":2}`), true, nil
+		}); err != nil {
+			t.Fatalf("Update k1->v2: %v", err)
+		}
+
+		ctx := context.Background()
+		got := make(map[string]string, 2)
+		mutatedInCallback := false
+		if err := col.GetManyView(ctx, [][]byte{[]byte("k1"), []byte("k2")}, func(_ int, id, doc []byte, found bool) error {
+			if !found {
+				t.Fatalf("expected %q to be found", id)
+			}
+			got[string(id)] = string(doc)
+			if string(id) == "k1" && !mutatedInCallback {
+				mutatedInCallback = true
+				// Mutate both k1 and k2 to v3 and flush while GetManyView is in-flight!
+				// Because the base snapshot was pinned together with the buffered overlay,
+				// k2 in this batch MUST still observe v1, never v3.
+				if _, _, uErr := col.Update([]byte("k1"), func([]byte) ([]byte, bool, error) {
+					return []byte(`{"_id":"k1","email":"k1@v3","ver":3}`), true, nil
+				}); uErr != nil {
+					return uErr
+				}
+				if _, _, uErr := col.Update([]byte("k2"), func([]byte) ([]byte, bool, error) {
+					return []byte(`{"_id":"k2","email":"k2@v3","ver":3}`), true, nil
+				}); uErr != nil {
+					return uErr
+				}
+				if fErr := col.flushBufferedWrites(); fErr != nil {
+					return fErr
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("GetManyView pinned cut: %v", err)
+		}
+		if !mutatedInCallback {
+			t.Fatal("expected buffered callback for k1 to run")
+		}
+		if got["k1"] != `{"_id":"k1","email":"k1@v2","ver":2}` {
+			t.Fatalf("k1=%s, want v2", got["k1"])
+		}
+		if got["k2"] != `{"_id":"k2","email":"k2@v1","ver":1}` {
+			t.Fatalf("k2=%s, want v1 (mixed-cut read observed newer flushed v3!)", got["k2"])
+		}
+
+		// Repeat for GetManyViewWithFormat: stage k1->v4 in buffer, mutate+flush k2->v5 inside k1 callback.
+		if _, _, err := col.Update([]byte("k1"), func([]byte) ([]byte, bool, error) {
+			return []byte(`{"_id":"k1","email":"k1@v4","ver":4}`), true, nil
+		}); err != nil {
+			t.Fatalf("Update k1->v4: %v", err)
+		}
+		clear(got)
+		mutatedInCallback = false
+		if _, err := col.GetManyViewWithFormat(ctx, [][]byte{[]byte("k1"), []byte("k2")}, func(_ int, id, doc []byte, _ DocumentFormat, found bool) error {
+			if !found {
+				t.Fatalf("expected %q to be found", id)
+			}
+			got[string(id)] = string(doc)
+			if string(id) == "k1" && !mutatedInCallback {
+				mutatedInCallback = true
+				if _, _, uErr := col.Update([]byte("k2"), func([]byte) ([]byte, bool, error) {
+					return []byte(`{"_id":"k2","email":"k2@v5","ver":5}`), true, nil
+				}); uErr != nil {
+					return uErr
+				}
+				if fErr := col.flushBufferedWrites(); fErr != nil {
+					return fErr
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("GetManyViewWithFormat pinned cut: %v", err)
+		}
+		if got["k1"] != `{"_id":"k1","email":"k1@v4","ver":4}` {
+			t.Fatalf("GetManyViewWithFormat k1=%s, want v4", got["k1"])
+		}
+		if got["k2"] != `{"_id":"k2","email":"k2@v3","ver":3}` {
+			t.Fatalf("GetManyViewWithFormat k2=%s, want v3 (mixed-cut read observed newer flushed v5!)", got["k2"])
+		}
+
+		// Early abort during buffered callback when base snapshot is already pinned releases snapshot cleanly.
+		if _, _, err := col.Update([]byte("k1"), func([]byte) ([]byte, bool, error) {
+			return []byte(`{"_id":"k1","email":"k1@v6","ver":6}`), true, nil
+		}); err != nil {
+			t.Fatalf("Update k1->v6: %v", err)
+		}
+		errAbort := errors.New("cb-pinned-abort")
+		if err := col.GetManyView(ctx, [][]byte{[]byte("k1"), []byte("k2")}, func(_ int, id, _ []byte, _ bool) error {
+			if string(id) == "k1" {
+				return errAbort
+			}
+			t.Fatal("should not visit k2 after early abort in buffered callback")
+			return nil
+		}); !errors.Is(err, errAbort) {
+			t.Fatalf("early abort err=%v want errAbort", err)
+		}
+	})
+
+	t.Run("MidBatchCancellationAndRLSPredicateIsolation", func(t *testing.T) {
+		// 1. Mid-batch ctx cancellation stops remaining callbacks on legacy and nativeJSON.
+		for _, native := range []bool{false, true} {
+			name := "legacy"
+			if native {
+				name = "native_json"
+			}
+			t.Run("mid_cancel/"+name, func(t *testing.T) {
+				var (
+					mgr     *CollectionManager
+					cleanup func()
+				)
+				if native {
+					_, mgr, cleanup = cbGetManyOpenNativeManager(t)
+				} else {
+					_, mgr, cleanup = cbGetManyOpenLegacyManager(t)
+				}
+				defer cleanup()
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "mid_cancel",
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				col, err := mgr.OpenCollection("mid_cancel")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				ids := [][]byte{[]byte("c0"), []byte("c1"), []byte("c2"), []byte("c3")}
+				docs := [][]byte{
+					[]byte(`{"n":0}`),
+					[]byte(`{"n":1}`),
+					[]byte(`{"n":2}`),
+					[]byte(`{"n":3}`),
+				}
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("InsertBatch: %v", err)
+				}
+				cancelCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				calls := 0
+				err = col.GetManyView(cancelCtx, ids, func(_ int, _, _ []byte, _ bool) error {
+					calls++
+					cancel()
+					return nil
+				})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("mid-batch cancel err=%v want context.Canceled", err)
+				}
+				if calls != 1 {
+					t.Fatalf("mid-batch cancel invoked callback %d times, want 1", calls)
+				}
+			})
+		}
+
+		// 2. Mutating RLS ReadPredicate must not corrupt stored native pending generation bytes.
+		_, mgr, cleanup := cbGetManyOpenNativeManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "rls_mutating_pred",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("rls_mutating_pred")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		origDoc := `{"tenant_id":"tenant-a","secret":"intact"}`
+		if _, err := col.InsertBatch([][]byte{[]byte("p1")}, [][]byte{[]byte(origDoc)}); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		col.SetRLSPolicy(RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant_id",
+			ReadPredicate: func(_ context.Context, _ Principal, doc []byte) (bool, error) {
+				// Deliberately overwrite bytes inside ReadPredicate to test isolation.
+				for i := range doc {
+					doc[i] = 'X'
+				}
+				return true, nil
+			},
+		})
+		ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+		var gotFirst string
+		if err := col.GetManyView(ctxA, [][]byte{[]byte("p1")}, func(_ int, _, doc []byte, found bool) error {
+			if !found {
+				t.Fatal("expected p1 found")
+			}
+			gotFirst = string(doc)
+			return nil
+		}); err != nil {
+			t.Fatalf("GetManyView with mutating ReadPredicate: %v", err)
+		}
+		if gotFirst != origDoc {
+			t.Fatalf("doc returned after mutating ReadPredicate=%q, want %q", gotFirst, origDoc)
+		}
+		// Re-read with bypass to prove stored pending bytes were never mutated.
+		ctxBypass := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+		gotStored, _, found, err := col.GetIntoWithFormatContext(ctxBypass, []byte("p1"), nil)
+		if err != nil || !found || string(gotStored) != origDoc {
+			t.Fatalf("stored pending doc corrupted=%q found=%v err=%v, want %q", string(gotStored), found, err, origDoc)
 		}
 	})
 
@@ -834,6 +1123,7 @@ func TestCollectionGetManyViewParity(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
+					defer stop.Store(true)
 					for iter := 0; iter < 120; iter++ {
 						idx := iter % numKeys
 						id := seedIDs[idx]

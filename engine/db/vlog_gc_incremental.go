@@ -785,7 +785,10 @@ func (db *DB) persistValueLogRefTrackerWithPolicy(skipEmpty bool) error {
 			counts.metadata.RemovePending(charge)
 		}
 	}()
-	if err := writeFileAtomic(path, blob, 0o644); err != nil {
+	// vlog_ref_counts.meta is a strictly advisory rebuildable scan cache: if
+	// lost or stale after a crash, Open() falls back to rebuilding ref counts
+	// from the durable index tree.
+	if err := atomicfile.WriteNoSync(path, blob, 0o644); err != nil {
 		return err
 	}
 	db.valueLogRefTracker.markPersistedClean(commitSeq, incarnation, revision, counts.used == 0)

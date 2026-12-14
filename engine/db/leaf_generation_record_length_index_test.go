@@ -84,19 +84,27 @@ func TestLeafGenerationRecordLengthIndex_EmptyFilePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := leafGenerationRecordLengthIndexPath(dir, rawID)
+	cleanPath := filepath.Clean(path)
 	syncs := 0
+	renames := 0
 	defer durabilitycut.Install(func(e durabilitycut.Event) error {
-		if e.Point == durabilitycut.BeforeDependencyFileSync && strings.HasPrefix(e.Path, path+".tmp.") {
+		if (e.Point == durabilitycut.BeforeDependencyFileSync || e.Point == durabilitycut.AfterDependencyFileSync ||
+			e.Point == durabilitycut.BeforeNewFileDirectorySync || e.Point == durabilitycut.AfterNewFileDirectorySync) &&
+			strings.HasPrefix(e.Path, path+".tmp.") {
 			syncs++
+		}
+		if e.Namespace == durabilitycut.NamespaceRename && filepath.Clean(e.NewPath) == cleanPath {
+			renames++
 		}
 		return nil
 	})()
-	save := func(wantSyncs int) {
+	save := func(wantRenames int) {
 		t.Helper()
 		syncs = 0
+		renames = 0
 		sourceErr, indexErr := db.persistLeafGenerationRecordLengthIndex(rawID)
-		if sourceErr != nil || indexErr != nil || syncs != wantSyncs {
-			t.Errorf("persist: source=%v index=%v file syncs=%d, want %d", sourceErr, indexErr, syncs, wantSyncs)
+		if sourceErr != nil || indexErr != nil || renames != wantRenames || syncs != 0 {
+			t.Errorf("persist: source=%v index=%v renames=%d (want %d) file syncs=%d (want 0)", sourceErr, indexErr, renames, wantRenames, syncs)
 		}
 	}
 	save(0)

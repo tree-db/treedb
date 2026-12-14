@@ -35,7 +35,30 @@ const (
 // cache hits on clean reopen).
 var RIDWatermarkScannedSegments atomic.Uint64
 
-var ridWatermarkWriteMu sync.Mutex
+type ridWatermarkSavedState struct {
+	maxRID  uint64
+	entries map[uint32]RIDWatermarkEntry
+	info    os.FileInfo
+}
+
+const ridWatermarkLastSavedMaxEntries = 256
+
+var (
+	ridWatermarkWriteMu   sync.Mutex
+	ridWatermarkLastSaved = make(map[string]ridWatermarkSavedState)
+)
+
+func ridWatermarkEntriesEqual(a, b map[uint32]RIDWatermarkEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
 
 // RIDWatermarkEntry fingerprints one non-system value-log or leaf-log segment
 // in vlog_rid_watermark.json.
@@ -120,14 +143,18 @@ func LoadRIDWatermark(dir string) (*RIDWatermarkFile, bool) {
 }
 
 // SaveRIDWatermark atomically persists vlog_rid_watermark.json in dir using
-// the provided segments and high-water maxRID. Callers must stat segments
-// before capturing maxRID so every record reflected in (size, mtime_ns) is
-// guaranteed to have RID <= maxRID. System-lane segments are always omitted.
+// the provided segments and high-water maxRID without issuing an fsync (the
+// watermark is strictly an advisory reopen cache whose loss or staleness safely
+// falls back to segment scanning). Callers must stat segments before capturing
+// maxRID so every record reflected in (size, mtime_ns) is guaranteed to have
+// RID <= maxRID. System-lane segments are always omitted. Identical repeated
+// saves for the same directory and on-disk file are deduplicated in-process.
 func SaveRIDWatermark(dir string, maxRID uint64, segments []RIDWatermarkSegment) error {
 	path := RIDWatermarkPath(dir)
 	if path == "" {
 		return nil
 	}
+	cleanPath := filepath.Clean(path)
 	entries := make(map[uint32]RIDWatermarkEntry, len(segments))
 	if maxRID > 0 {
 		for _, seg := range segments {
@@ -145,6 +172,19 @@ func SaveRIDWatermark(dir string, maxRID uint64, segments []RIDWatermarkSegment)
 			}
 		}
 	}
+	ridWatermarkWriteMu.Lock()
+	defer ridWatermarkWriteMu.Unlock()
+	if prev, ok := ridWatermarkLastSaved[cleanPath]; ok &&
+		prev.maxRID == maxRID &&
+		ridWatermarkEntriesEqual(prev.entries, entries) {
+		if info, err := os.Stat(cleanPath); err == nil &&
+			prev.info != nil &&
+			os.SameFile(prev.info, info) &&
+			info.Size() == prev.info.Size() &&
+			info.ModTime().Equal(prev.info.ModTime()) {
+			return nil
+		}
+	}
 	payload := RIDWatermarkFile{
 		Version:  RIDWatermarkVersion,
 		MaxRID:   maxRID,
@@ -154,9 +194,22 @@ func SaveRIDWatermark(dir string, maxRID uint64, segments []RIDWatermarkSegment)
 	if err != nil {
 		return err
 	}
-	ridWatermarkWriteMu.Lock()
-	defer ridWatermarkWriteMu.Unlock()
-	return atomicfile.Write(path, data, 0o600)
+	if err := atomicfile.WriteNoSync(cleanPath, data, 0o600); err != nil {
+		return err
+	}
+	if info, err := os.Stat(cleanPath); err == nil {
+		if len(ridWatermarkLastSaved) >= ridWatermarkLastSavedMaxEntries {
+			clear(ridWatermarkLastSaved)
+		}
+		ridWatermarkLastSaved[cleanPath] = ridWatermarkSavedState{
+			maxRID:  maxRID,
+			entries: entries,
+			info:    info,
+		}
+	} else {
+		delete(ridWatermarkLastSaved, cleanPath)
+	}
+	return nil
 }
 
 // PruneRIDWatermarkFileIDs best-effort removes deleted segment file IDs from
@@ -169,6 +222,7 @@ func PruneRIDWatermarkFileIDs(dir string, fileIDs []uint32) {
 	if path == "" {
 		return
 	}
+	cleanPath := filepath.Clean(path)
 	ridWatermarkWriteMu.Lock()
 	defer ridWatermarkWriteMu.Unlock()
 	wf, ok := LoadRIDWatermark(dir)
@@ -189,7 +243,8 @@ func PruneRIDWatermarkFileIDs(dir string, fileIDs []uint32) {
 	if err != nil {
 		return
 	}
-	_ = atomicfile.Write(path, data, 0o600)
+	_ = atomicfile.WriteNoSync(cleanPath, data, 0o600)
+	delete(ridWatermarkLastSaved, cleanPath)
 }
 
 // MaxRIDFromSegmentsWithCacheStats returns the maximum RID across segments,

@@ -10,8 +10,9 @@ import (
 	"sort"
 	"sync"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/atomicfile"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -140,7 +141,9 @@ func saveLeafGenerationRecordLengthIndexFile(path string, rawFileID uint32, idx 
 			buf.Write(entry[:])
 		}
 	}
-	return writeFileAtomic(path, buf.Bytes(), 0o600)
+	// .lenidx is a strictly advisory rebuildable cache: if lost or stale after a
+	// crash, planning and reopen fall back to scanLeafGenerationRecordLengthIndexFromDisk.
+	return atomicfile.WriteNoSync(path, buf.Bytes(), 0o600)
 }
 
 func (db *DB) loadLeafGenerationRecordLengthIndex(rawFileID uint32) (*leafGenerationRecordLengthIndex, bool) {

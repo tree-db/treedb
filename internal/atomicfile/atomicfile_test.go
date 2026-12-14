@@ -125,3 +125,84 @@ func TestWriteDurableNamespaceBarrierAndAmbiguousFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteNoSyncReplacesAtomicallyWithoutSyncEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "advisory.cache")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	var points []durabilitycut.Point
+	var namespaces []durabilitycut.NamespaceOperation
+	restore := durabilitycut.Install(func(event durabilitycut.Event) error {
+		if event.Point != "" {
+			points = append(points, event.Point)
+		}
+		if event.Namespace != "" {
+			namespaces = append(namespaces, event.Namespace)
+		}
+		return nil
+	})
+	err := WriteNoSync(path, []byte("new"), 0o600)
+	restore()
+	if err != nil {
+		t.Fatalf("WriteNoSync: %v", err)
+	}
+	if len(points) != 0 {
+		t.Fatalf("WriteNoSync emitted sync cut points %v, want none", points)
+	}
+	if len(namespaces) != 2 || namespaces[0] != durabilitycut.NamespaceCreate || namespaces[1] != durabilitycut.NamespaceRename {
+		t.Fatalf("WriteNoSync namespace events=%v, want [create rename]", namespaces)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(data) != "new" {
+		t.Fatalf("content=%q, want %q", data, "new")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "advisory.cache" {
+		t.Fatalf("unexpected directory entries after WriteNoSync: %v", entries)
+	}
+
+	// Verify ReplacementMayHaveCommitted classifies create vs rename failures identically to Write.
+	for _, tc := range []struct {
+		name        string
+		failAt      durabilitycut.NamespaceOperation
+		mayCommit   bool
+		wantContent string
+	}{
+		{name: "create", failAt: durabilitycut.NamespaceCreate, mayCommit: false, wantContent: "before"},
+		{name: "rename", failAt: durabilitycut.NamespaceRename, mayCommit: true, wantContent: "after"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "advisory")
+			if err := os.WriteFile(p, []byte("before"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			injected := errors.New("injected no-sync cut")
+			restore := durabilitycut.Install(func(event durabilitycut.Event) error {
+				if event.Namespace == tc.failAt {
+					return injected
+				}
+				return nil
+			})
+			err := WriteNoSync(p, []byte("after"), 0o600)
+			restore()
+			if !errors.Is(err, injected) {
+				t.Fatalf("WriteNoSync error=%v, want injected", err)
+			}
+			if got := ReplacementMayHaveCommitted(err); got != tc.mayCommit {
+				t.Fatalf("ReplacementMayHaveCommitted=%v, want %v", got, tc.mayCommit)
+			}
+			got, readErr := os.ReadFile(p)
+			if readErr != nil || string(got) != tc.wantContent {
+				t.Fatalf("content=%q err=%v, want %q", got, readErr, tc.wantContent)
+			}
+		})
+	}
+}

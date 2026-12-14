@@ -32,10 +32,26 @@ func (e *replacementMayHaveCommittedError) Error() string {
 
 func (e *replacementMayHaveCommittedError) Unwrap() error { return e.err }
 
+type writeSyncMode uint8
+
+const (
+	writeSyncNone writeSyncMode = iota
+	writeSyncFile
+	writeSyncDurable
+)
+
 // Write atomically replaces path with data using a temp file in the same
 // directory. On Windows it retries rename on transient sharing/access errors.
 func Write(path string, data []byte, perm os.FileMode) error {
-	return write(path, data, perm, false)
+	return write(path, data, perm, writeSyncFile)
+}
+
+// WriteNoSync atomically replaces path with data using a temp file in the same
+// directory without calling f.Sync() or syncing the parent directory. It is
+// intended strictly for advisory, 100%-rebuildable caches whose loss or
+// staleness across a crash safely falls back to durable storage on reopen.
+func WriteNoSync(path string, data []byte, perm os.FileMode) error {
+	return write(path, data, perm, writeSyncNone)
 }
 
 // WriteDurable atomically replaces path and persists its parent namespace.
@@ -43,10 +59,10 @@ func Write(path string, data []byte, perm os.FileMode) error {
 // A failure after rename is ambiguous, including a failed parent-directory sync.
 // Write retains its existing file-sync-only contract.
 func WriteDurable(path string, data []byte, perm os.FileMode) error {
-	return write(path, data, perm, true)
+	return write(path, data, perm, writeSyncDurable)
 }
 
-func write(path string, data []byte, perm os.FileMode, durable bool) error {
+func write(path string, data []byte, perm os.FileMode, syncMode writeSyncMode) error {
 	if path == "" {
 		return nil
 	}
@@ -70,21 +86,23 @@ func write(path string, data []byte, perm os.FileMode, durable bool) error {
 		_ = f.Close()
 		return err
 	}
-	if err := durabilitycut.EmitStablePath(durabilitycut.BeforeDependencyFileSync, durabilitycut.ResourceAuxiliary, dir, tmp, f); err != nil {
-		_ = f.Close()
-		return err
-	}
-	syncFile := (*os.File).Sync
-	if durable {
-		syncFile = stableio.SyncFile
-	}
-	if err := syncFile(f); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := durabilitycut.EmitStablePath(durabilitycut.AfterDependencyFileSync, durabilitycut.ResourceAuxiliary, dir, tmp, f); err != nil {
-		_ = f.Close()
-		return err
+	if syncMode != writeSyncNone {
+		if err := durabilitycut.EmitStablePath(durabilitycut.BeforeDependencyFileSync, durabilitycut.ResourceAuxiliary, dir, tmp, f); err != nil {
+			_ = f.Close()
+			return err
+		}
+		syncFile := (*os.File).Sync
+		if syncMode == writeSyncDurable {
+			syncFile = stableio.SyncFile
+		}
+		if err := syncFile(f); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := durabilitycut.EmitStablePath(durabilitycut.AfterDependencyFileSync, durabilitycut.ResourceAuxiliary, dir, tmp, f); err != nil {
+			_ = f.Close()
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		return err
@@ -98,7 +116,7 @@ func write(path string, data []byte, perm os.FileMode, durable bool) error {
 			if err := durabilitycut.EmitNamespace(durabilitycut.NamespaceRename, durabilitycut.ResourceAuxiliary, dir, tmp, path); err != nil {
 				return &replacementMayHaveCommittedError{err: err}
 			}
-			if durable {
+			if syncMode == writeSyncDurable {
 				if err := SyncDirectory(dir); err != nil {
 					return &replacementMayHaveCommittedError{err: err}
 				}

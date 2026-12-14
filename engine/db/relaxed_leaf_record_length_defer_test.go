@@ -16,10 +16,16 @@ func TestRelaxedFinalizeDefersAdvisoryRecordLengthIndexSyncUntilCheckpoint(t *te
 	t.Cleanup(func() { closeLeafLogLaneGCTestDB(t, db, leafLog) })
 
 	var lenidxSyncs atomic.Int64
+	var lenidxRenames atomic.Int64
 	var manifestSyncs atomic.Int64
 	uninstall := durabilitycut.Install(func(e durabilitycut.Event) error {
-		if e.Point == durabilitycut.BeforeDependencyFileSync && strings.Contains(e.Path, leafGenerationRecordLengthIndexSuffix) {
+		if (e.Point == durabilitycut.BeforeDependencyFileSync || e.Point == durabilitycut.AfterDependencyFileSync ||
+			e.Point == durabilitycut.BeforeNewFileDirectorySync || e.Point == durabilitycut.AfterNewFileDirectorySync) &&
+			strings.Contains(e.Path, leafGenerationRecordLengthIndexSuffix) {
 			lenidxSyncs.Add(1)
+		}
+		if e.Namespace == durabilitycut.NamespaceRename && strings.Contains(e.NewPath, leafGenerationRecordLengthIndexSuffix) {
+			lenidxRenames.Add(1)
 		}
 		if (e.Point == durabilitycut.BeforeDependencyFileSync || e.Point == durabilitycut.BeforeNewFileDirectorySync) &&
 			(strings.Contains(e.Path, leafGenerationManifestFileName) || strings.Contains(e.Path, "manifest.durable.") || strings.Contains(e.Path, "manifest.stage.tmp.")) {
@@ -47,6 +53,9 @@ func TestRelaxedFinalizeDefersAdvisoryRecordLengthIndexSyncUntilCheckpoint(t *te
 	if got := lenidxSyncs.Load(); got != 0 {
 		t.Fatalf("relaxed commits synchronously synced %d advisory .lenidx files; want 0", got)
 	}
+	if got := lenidxRenames.Load(); got != 0 {
+		t.Fatalf("relaxed commits synchronously persisted %d advisory .lenidx files; want 0", got)
+	}
 	if got := manifestSyncs.Load(); got != 0 {
 		t.Fatalf("relaxed commits synchronously synced %d operational leaf-generation manifest files; want 0", got)
 	}
@@ -62,18 +71,26 @@ func TestRelaxedFinalizeDefersAdvisoryRecordLengthIndexSyncUntilCheckpoint(t *te
 		t.Fatalf("rejected LeafGenerationPlan flushed %d deferred operational manifest updates; want 0", got)
 	}
 	if got := lenidxSyncs.Load(); got != 0 {
-		t.Fatalf("rejected LeafGenerationPlan flushed %d deferred .lenidx files; want 0", got)
+		t.Fatalf("rejected LeafGenerationPlan synced %d deferred .lenidx files; want 0", got)
+	}
+	if got := lenidxRenames.Load(); got != 0 {
+		t.Fatalf("rejected LeafGenerationPlan persisted %d deferred .lenidx files; want 0", got)
 	}
 
-	// Checkpoint must flush both the deferred manifest and advisory .lenidx files to disk.
+	// Checkpoint must sync the deferred operational manifest and atomically
+	// persist advisory .lenidx files without fsyncing them (crash safety is
+	// preserved by scanLeafGenerationRecordLengthIndexFromDisk on reopen).
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
 	if got := manifestSyncs.Load(); got == 0 {
 		t.Fatalf("Checkpoint flushed %d deferred operational manifest updates; want >= 1", got)
 	}
-	if got := lenidxSyncs.Load(); got == 0 {
-		t.Fatalf("Checkpoint flushed %d deferred .lenidx files; want >= 1", got)
+	if got := lenidxRenames.Load(); got == 0 {
+		t.Fatalf("Checkpoint atomically persisted %d deferred .lenidx files; want >= 1", got)
+	}
+	if got := lenidxSyncs.Load(); got != 0 {
+		t.Fatalf("Checkpoint fsynced %d advisory .lenidx files; want 0", got)
 	}
 
 	plan, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{})
@@ -85,8 +102,12 @@ func TestRelaxedFinalizeDefersAdvisoryRecordLengthIndexSyncUntilCheckpoint(t *te
 		if gen.State == leafGenerationStateSealed && len(gen.FileIDs) > 0 {
 			foundSealed = true
 			path := leafGenerationRecordLengthIndexPath(opts.Dir, gen.FileIDs[0])
-			if _, err := os.Stat(path); err != nil {
+			info, err := os.Stat(path)
+			if err != nil {
 				t.Fatalf("expected persisted .lenidx %q after Checkpoint: %v", path, err)
+			}
+			if info.Size() <= 16 {
+				t.Fatalf("expected non-empty persisted .lenidx %q after Checkpoint, got size=%d", path, info.Size())
 			}
 		}
 	}

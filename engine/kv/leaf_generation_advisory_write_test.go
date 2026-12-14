@@ -33,10 +33,10 @@ func TestLeafGenerationAdvisoryWriteDoesNotFailPublishedStore(t *testing.T) {
 			opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationHotWarmCold
 			opts.ValueLog.Generational.LeafSegmentTargetBytes = 32 << 10
 
-			syncErr := errors.New("injected advisory index file sync error")
-			var notified, attempts atomic.Int64
+			writeErr := errors.New("injected advisory index file write error")
+			var notified, attempts, lenidxSyncs atomic.Int64
 			opts.NotifyError = func(err error) {
-				if errors.Is(err, syncErr) {
+				if errors.Is(err, writeErr) {
 					notified.Add(1)
 				}
 			}
@@ -53,16 +53,24 @@ func TestLeafGenerationAdvisoryWriteDoesNotFailPublishedStore(t *testing.T) {
 			key := func(i int) []byte { return []byte(fmt.Sprintf("advisory-%06d", i)) }
 			value := func(i int) []byte { return bytes.Repeat([]byte{byte(1 + i%251)}, 96) }
 			before := readMainMeta(t, dir)
+			leafDir := filepath.Join(dir, "leaf_vlog")
 			restore := sync.OnceFunc(durabilitycut.Install(func(event durabilitycut.Event) error {
-				if event.Point != durabilitycut.BeforeDependencyFileSync ||
+				if (event.Point == durabilitycut.BeforeDependencyFileSync || event.Point == durabilitycut.AfterDependencyFileSync) &&
+					event.Resource == durabilitycut.ResourceAuxiliary &&
+					filepath.Dir(event.Path) == leafDir &&
+					strings.Contains(filepath.Base(event.Path), ".log.lenidx.tmp.") {
+					lenidxSyncs.Add(1)
+					return nil
+				}
+				if event.Namespace != durabilitycut.NamespaceCreate ||
 					event.Resource != durabilitycut.ResourceAuxiliary ||
-					filepath.Dir(event.Path) != filepath.Join(dir, "leaf_vlog") ||
-					!strings.Contains(filepath.Base(event.Path), ".log.lenidx.tmp.") {
+					filepath.Dir(event.NewPath) != leafDir ||
+					!strings.Contains(filepath.Base(event.NewPath), ".log.lenidx.tmp.") {
 					return nil
 				}
 				attempts.Add(1)
 				if fault {
-					return syncErr
+					return writeErr
 				}
 				return nil
 			}))
@@ -87,7 +95,10 @@ func TestLeafGenerationAdvisoryWriteDoesNotFailPublishedStore(t *testing.T) {
 				t.Fatalf("no durable root advanced: before=%d after=%d", before.CommitSeq, after.CommitSeq)
 			}
 			if attempts.Load() == 0 {
-				t.Fatal("leaf rollover did not attempt an advisory file sync before Close")
+				t.Fatal("leaf rollover did not attempt an advisory index write before Close")
+			}
+			if got := lenidxSyncs.Load(); got != 0 {
+				t.Fatalf("advisory .lenidx write issued %d fsyncs, want 0", got)
 			}
 			closeErr := db.Close()
 			db = nil

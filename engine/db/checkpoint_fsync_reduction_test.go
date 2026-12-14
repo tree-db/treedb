@@ -825,3 +825,128 @@ func TestCommandWALCheckpointZeroFrontierSkipsStreamScanAndFlushesDirtyDir(t *te
 		}
 	})
 }
+
+func TestAdvisoryMetadataWritesSkipFsync(t *testing.T) {
+	dir := t.TempDir()
+	metaPath := filepath.Join(dir, valueLogRefCountsFileName)
+	watermarkPath := valuelog.RIDWatermarkPath(dir)
+
+	var (
+		refMetaSyncs    atomic.Int64
+		refMetaRenames  atomic.Int64
+		watermarkSyncs  atomic.Int64
+		watermarkRename atomic.Int64
+		formatSyncs     atomic.Int64
+	)
+	restore := sync.OnceFunc(durabilitycut.Install(func(e durabilitycut.Event) error {
+		isSync := e.Point == durabilitycut.BeforeDependencyFileSync ||
+			e.Point == durabilitycut.AfterDependencyFileSync ||
+			e.Point == durabilitycut.BeforeNewFileDirectorySync ||
+			e.Point == durabilitycut.AfterNewFileDirectorySync
+		if isSync {
+			base := filepath.Base(e.Path)
+			switch {
+			case bytes.Contains([]byte(base), []byte(valueLogRefCountsFileName)):
+				refMetaSyncs.Add(1)
+			case bytes.Contains([]byte(base), []byte(valuelog.RIDWatermarkFileName)):
+				watermarkSyncs.Add(1)
+			case bytes.Contains([]byte(base), []byte(formatConfigFileName)):
+				formatSyncs.Add(1)
+			}
+		}
+		if e.Namespace == durabilitycut.NamespaceRename {
+			switch filepath.Clean(e.NewPath) {
+			case filepath.Clean(metaPath):
+				refMetaRenames.Add(1)
+			case filepath.Clean(watermarkPath):
+				watermarkRename.Add(1)
+			}
+		}
+		return nil
+	}))
+	defer restore()
+
+	database, err := Open(Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if got := formatSyncs.Load(); got == 0 {
+		t.Fatalf("format.json write during Open emitted %d sync events, want >= 1 (writeFileAtomic must remain synced)", got)
+	}
+
+	ptrs, err := database.AppendValueLogValues([][]byte{bytes.Repeat([]byte("p"), 512)})
+	if err != nil {
+		t.Fatalf("AppendValueLogValues: %v", err)
+	}
+	b := database.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("ptr-advisory"), ptrs[0]); err != nil {
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := errors.Join(b.WriteSync(), b.Close()); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	restore()
+
+	if got := refMetaRenames.Load(); got == 0 {
+		t.Fatalf("%s atomic renames = %d, want >= 1", valueLogRefCountsFileName, got)
+	}
+	if got := refMetaSyncs.Load(); got != 0 {
+		t.Fatalf("%s sync events = %d, want 0", valueLogRefCountsFileName, got)
+	}
+	if got := watermarkRename.Load(); got == 0 {
+		t.Fatalf("%s atomic renames = %d, want >= 1", valuelog.RIDWatermarkFileName, got)
+	}
+	if got := watermarkSyncs.Load(); got != 0 {
+		t.Fatalf("%s sync events = %d, want 0", valuelog.RIDWatermarkFileName, got)
+	}
+
+	// Verify both persisted advisory caches are valid on disk and accelerate clean reopen.
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", valueLogRefCountsFileName, err)
+	}
+	decoded, err := decodeValueLogRefCounts(raw)
+	if err != nil {
+		t.Fatalf("decode %s: %v", valueLogRefCountsFileName, err)
+	}
+	if decoded.counts[ptrs[0].FileID] != 1 {
+		t.Fatalf("persisted ref count for file %d = %d, want 1", ptrs[0].FileID, decoded.counts[ptrs[0].FileID])
+	}
+	if wf, ok := valuelog.LoadRIDWatermark(dir); !ok || wf.MaxRID == 0 {
+		t.Fatalf("LoadRIDWatermark: ok=%v wf=%+v", ok, wf)
+	}
+
+	var refScans atomic.Int64
+	restoreRefScan := registerScanValueLogRefCountsHook(func() { refScans.Add(1) })
+	ridScansBefore := valuelog.RIDWatermarkScannedSegments.Load()
+	reopened, err := Open(Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		DisableBackgroundPrune: true,
+	})
+	restoreRefScan()
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("reopened Close: %v", err)
+		}
+	}()
+	if got := refScans.Load(); got != 0 {
+		t.Fatalf("clean reopen ref-count scans = %d, want 0", got)
+	}
+	if delta := valuelog.RIDWatermarkScannedSegments.Load() - ridScansBefore; delta != 0 {
+		t.Fatalf("clean reopen RID watermark scanned segments = %d, want 0", delta)
+	}
+}

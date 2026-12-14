@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"treedb.dev/internal/durabilitycut"
 )
 
 func writeTestRIDSegment(t testing.TB, dir string, lane, seq uint32, rids ...uint64) RIDWatermarkSegment {
@@ -281,5 +284,88 @@ func TestRIDWatermark_CorruptAndBadVersionFallback(t *testing.T) {
 				t.Fatalf("got (max=%d, scanned=%d) want (144, 2)", gotMax, scanned)
 			}
 		})
+	}
+}
+
+func TestRIDWatermark_WriteNoSyncAndDeduplicate(t *testing.T) {
+	// Not t.Parallel(): installs global durabilitycut observer.
+	dir := t.TempDir()
+	vlogDir := filepath.Join(dir, "value_vlog")
+	seg1 := writeTestRIDSegment(t, vlogDir, 0, 1, 10, 50)
+	seg2 := writeTestRIDSegment(t, vlogDir, 1, 2, 100)
+	segs := []RIDWatermarkSegment{seg1, seg2}
+
+	var syncEvents, createEvents, renameEvents atomic.Int64
+	restore := durabilitycut.Install(func(e durabilitycut.Event) error {
+		switch e.Point {
+		case durabilitycut.BeforeDependencyFileSync, durabilitycut.AfterDependencyFileSync,
+			durabilitycut.BeforeNewFileDirectorySync, durabilitycut.AfterNewFileDirectorySync:
+			syncEvents.Add(1)
+		}
+		switch e.Namespace {
+		case durabilitycut.NamespaceCreate:
+			createEvents.Add(1)
+		case durabilitycut.NamespaceRename:
+			renameEvents.Add(1)
+		}
+		return nil
+	})
+	defer restore()
+
+	// Three back-to-back identical saves (as in a single Checkpoint()) must
+	// collapse to 1 atomic rename and 0 fsyncs.
+	for i := 0; i < 3; i++ {
+		if err := SaveRIDWatermark(dir, 100, segs); err != nil {
+			t.Fatalf("SaveRIDWatermark(%d): %v", i, err)
+		}
+	}
+	if got := syncEvents.Load(); got != 0 {
+		t.Fatalf("SaveRIDWatermark emitted %d sync events, want 0", got)
+	}
+	if got := createEvents.Load(); got != 1 {
+		t.Fatalf("3 identical SaveRIDWatermark calls emitted %d creates, want 1", got)
+	}
+	if got := renameEvents.Load(); got != 1 {
+		t.Fatalf("3 identical SaveRIDWatermark calls emitted %d renames, want 1", got)
+	}
+
+	// Changing maxRID must rewrite once (still 0 fsyncs).
+	if err := SaveRIDWatermark(dir, 101, segs); err != nil {
+		t.Fatalf("SaveRIDWatermark(101): %v", err)
+	}
+	if got := renameEvents.Load(); got != 2 {
+		t.Fatalf("updated SaveRIDWatermark emitted %d total renames, want 2", got)
+	}
+	if got := syncEvents.Load(); got != 0 {
+		t.Fatalf("updated SaveRIDWatermark emitted %d sync events, want 0", got)
+	}
+
+	// External deletion must invalidate the in-process cache and trigger a rewrite.
+	if err := os.Remove(RIDWatermarkPath(dir)); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if err := SaveRIDWatermark(dir, 101, segs); err != nil {
+		t.Fatalf("SaveRIDWatermark after remove: %v", err)
+	}
+	if got := renameEvents.Load(); got != 3 {
+		t.Fatalf("SaveRIDWatermark after remove emitted %d total renames, want 3", got)
+	}
+	if wf, ok := LoadRIDWatermark(dir); !ok || wf.MaxRID != 101 || len(wf.Segments) != 2 {
+		t.Fatalf("LoadRIDWatermark after rewrite: ok=%v wf=%+v", ok, wf)
+	}
+
+	// PruneRIDWatermarkFileIDs must also avoid fsyncs and invalidate dedupe state.
+	PruneRIDWatermarkFileIDs(dir, []uint32{seg1.FileID})
+	if got := syncEvents.Load(); got != 0 {
+		t.Fatalf("PruneRIDWatermarkFileIDs emitted %d sync events, want 0", got)
+	}
+	if got := renameEvents.Load(); got != 4 {
+		t.Fatalf("PruneRIDWatermarkFileIDs emitted %d total renames, want 4", got)
+	}
+	if err := SaveRIDWatermark(dir, 101, segs); err != nil {
+		t.Fatalf("SaveRIDWatermark after prune: %v", err)
+	}
+	if got := renameEvents.Load(); got != 5 {
+		t.Fatalf("SaveRIDWatermark after prune emitted %d total renames, want 5", got)
 	}
 }

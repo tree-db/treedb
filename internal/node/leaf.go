@@ -46,18 +46,189 @@ func decodeEntryRevision(data []byte, off int, enabled bool) (page.EntryRevision
 }
 
 func compareLeafKey(a, b []byte) int {
-	if len(a) == 8 && len(b) == 8 {
-		av := binary.BigEndian.Uint64(a)
-		bv := binary.BigEndian.Uint64(b)
-		if av < bv {
+	la, lb := len(a), len(b)
+	minLen := la
+	if lb < minLen {
+		minLen = lb
+	}
+	if minLen >= 8 {
+		av0 := binary.BigEndian.Uint64(a[:8])
+		bv0 := binary.BigEndian.Uint64(b[:8])
+		if av0 != bv0 {
+			if av0 < bv0 {
+				return -1
+			}
+			return 1
+		}
+		if minLen <= 16 {
+			if minLen > 8 {
+				av1 := binary.BigEndian.Uint64(a[minLen-8 : minLen])
+				bv1 := binary.BigEndian.Uint64(b[minLen-8 : minLen])
+				if av1 != bv1 {
+					if av1 < bv1 {
+						return -1
+					}
+					return 1
+				}
+			}
+			if la < lb {
+				return -1
+			}
+			if la > lb {
+				return 1
+			}
+			return 0
+		}
+		av1 := binary.BigEndian.Uint64(a[8:16])
+		bv1 := binary.BigEndian.Uint64(b[8:16])
+		if av1 != bv1 {
+			if av1 < bv1 {
+				return -1
+			}
+			return 1
+		}
+		if minLen <= 24 {
+			av2 := binary.BigEndian.Uint64(a[minLen-8 : minLen])
+			bv2 := binary.BigEndian.Uint64(b[minLen-8 : minLen])
+			if av2 != bv2 {
+				if av2 < bv2 {
+					return -1
+				}
+				return 1
+			}
+			if la < lb {
+				return -1
+			}
+			if la > lb {
+				return 1
+			}
+			return 0
+		}
+		if minLen <= 32 {
+			av2 := binary.BigEndian.Uint64(a[16:24])
+			bv2 := binary.BigEndian.Uint64(b[16:24])
+			if av2 != bv2 {
+				if av2 < bv2 {
+					return -1
+				}
+				return 1
+			}
+			av3 := binary.BigEndian.Uint64(a[minLen-8 : minLen])
+			bv3 := binary.BigEndian.Uint64(b[minLen-8 : minLen])
+			if av3 != bv3 {
+				if av3 < bv3 {
+					return -1
+				}
+				return 1
+			}
+			if la < lb {
+				return -1
+			}
+			if la > lb {
+				return 1
+			}
+			return 0
+		}
+		return bytes.Compare(a[16:], b[16:])
+	}
+	if minLen >= 4 {
+		av0 := binary.BigEndian.Uint32(a[:4])
+		bv0 := binary.BigEndian.Uint32(b[:4])
+		if av0 != bv0 {
+			if av0 < bv0 {
+				return -1
+			}
+			return 1
+		}
+		if minLen > 4 {
+			av1 := binary.BigEndian.Uint32(a[minLen-4 : minLen])
+			bv1 := binary.BigEndian.Uint32(b[minLen-4 : minLen])
+			if av1 != bv1 {
+				if av1 < bv1 {
+					return -1
+				}
+				return 1
+			}
+		}
+		if la < lb {
 			return -1
 		}
-		if av > bv {
+		if la > lb {
 			return 1
 		}
 		return 0
 	}
-	return bytes.Compare(a, b)
+	for i := 0; i < minLen; i++ {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if la < lb {
+		return -1
+	}
+	if la > lb {
+		return 1
+	}
+	return 0
+}
+
+// compareLeafKeyFromWord compares a and b assuming a[:skip] == b[:skip] (where
+// skip is a multiple of 8 bytes) and returns (cmp, matchedWordBytes), where
+// matchedWordBytes is the largest multiple of 8 <= min(len(a), len(b)) proven
+// equal between a and b. If skip exceeds len(a) or len(b), it safely falls back
+// to compareLeafKey(a, b) from offset 0.
+func compareLeafKeyFromWord(a, b []byte, skip int) (int, int) {
+	la, lb := len(a), len(b)
+	if skip > la || skip > lb {
+		return compareLeafKey(a, b), 0
+	}
+	minLen := la
+	if lb < minLen {
+		minLen = lb
+	}
+	off := skip
+	for off+8 <= minLen {
+		av := binary.BigEndian.Uint64(a[off : off+8])
+		bv := binary.BigEndian.Uint64(b[off : off+8])
+		if av != bv {
+			if av < bv {
+				return -1, off
+			}
+			return 1, off
+		}
+		off += 8
+	}
+	if off < minLen {
+		if minLen >= 8 {
+			av := binary.BigEndian.Uint64(a[minLen-8 : minLen])
+			bv := binary.BigEndian.Uint64(b[minLen-8 : minLen])
+			if av != bv {
+				if av < bv {
+					return -1, off
+				}
+				return 1, off
+			}
+		} else {
+			for i := off; i < minLen; i++ {
+				if a[i] != b[i] {
+					if a[i] < b[i] {
+						return -1, off
+					}
+					return 1, off
+				}
+			}
+		}
+	}
+	if la < lb {
+		return -1, off
+	}
+	if la > lb {
+		return 1, off
+	}
+	return 0, off
 }
 
 func composePrefixVirtualKeyU64(prev uint64, prefixLen int, suffix []byte) (uint64, bool) {
@@ -836,50 +1007,69 @@ func (n *Node) SearchLeaf(key []byte) (uint16, bool, error) {
 		}
 		return count, false, nil
 	}
-	if fixedBE8 && len(data) > 0 {
-		if idx, found := searchLeafPlainBE8Asm(&data[0], len(data), int(count), targetBE8); idx >= 0 {
-			return uint16(idx), found != 0, nil
+	if len(data) > 0 {
+		if fixedBE8 {
+			if idx, found := searchLeafPlainBE8Asm(&data[0], len(data), int(count), targetBE8); idx >= 0 {
+				return uint16(idx), found != 0, nil
+			}
+		} else if len(key) == 16 {
+			targetHi := getUint64BEAt(key, 0)
+			targetLo := getUint64BEAt(key, 8)
+			if idx, found := searchLeafPlainBE16Asm(&data[0], len(data), int(count), targetHi, targetLo); idx >= 0 {
+				return uint16(idx), found != 0, nil
+			}
+		}
+		if len(key) >= 8 {
+			if idx, found := searchLeafPlainVarlenAsm(&data[0], len(data), int(count), &key[0], len(key)); idx >= 0 {
+				return uint16(idx), found != 0, nil
+			}
 		}
 	}
 	i, j := 0, int(count)
+	loLCP, hiLCP := 0, 0
+	dataLen := len(data)
 
 	for i < j {
 		h := int(uint(i+j) >> 1) // avoid overflow
 
-		// Read key at index h without full decode
+		// Read key at index h without full decode.
 		// Validate bounds to avoid panics on corrupted pages.
 		dirOff := NodeHeaderSize + h*2
-		if dirOff+2 > len(data) {
+		if dirOff+2 > dataLen {
 			return 0, false, ErrCorruptedNode
 		}
-		offset := getUint16(data[dirOff : dirOff+2])
-		ptr := int(offset)
-		if ptr < NodeHeaderSize || ptr+7 > len(data) {
+		ptr := int(getUint16(data[dirOff : dirOff+2]))
+		if ptr < NodeHeaderSize || ptr+7 > dataLen {
 			return 0, false, ErrCorruptedNode
 		}
-		keyLen := getUint16(data[ptr : ptr+2])
+		keyLen := int(getUint16(data[ptr : ptr+2]))
 		// Skip ValLen(4) + Flags(1)
 		keyPtr := ptr + 7
-		if keyPtr+int(keyLen) > len(data) {
+		if keyPtr+keyLen > dataLen {
 			return 0, false, ErrCorruptedNode
 		}
 
 		// Compare
-		cmp := 0
 		if fixedBE8 && keyLen == 8 {
 			entryBE8 := getUint64BEAt(data, keyPtr)
 			if entryBE8 < targetBE8 {
-				cmp = -1
-			} else if entryBE8 > targetBE8 {
-				cmp = 1
+				i = h + 1
+			} else {
+				j = h
 			}
-		} else {
-			cmp = compareLeafKey(data[keyPtr:keyPtr+int(keyLen)], key)
+			continue
 		}
+		skip := loLCP
+		if hiLCP < skip {
+			skip = hiLCP
+		}
+		cmp, matched := compareLeafKeyFromWord(data[keyPtr:keyPtr+keyLen], key, skip)
 		if cmp < 0 {
 			i = h + 1
+			loLCP = matched
 		} else {
 			j = h
+			hiLCP = matched
 		}
 	}
 
@@ -1505,41 +1695,24 @@ func (n *Node) searchLeafColumnarV2(key []byte) (uint16, bool, error) {
 	}
 
 	data := n.data
+	dataLen := len(data)
 	keyDirStart, _, _, _, headerEnd := n.leafColumnarV2MetaOffsets(uint16(count))
-	if headerEnd > len(data) {
+	if headerEnd > dataLen || keyDirStart < 0 || keyDirStart+count*2 > dataLen {
 		return 0, false, ErrCorruptedNode
 	}
-
-	keyAt := func(idx int) ([]byte, error) {
-		if idx < 0 || idx >= count {
-			return nil, ErrCorruptedNode
-		}
-		keyOff := keyDirStart + idx*2
-		nextKeyOff := keyOff + 2
-		if nextKeyOff > len(data) {
-			return nil, ErrCorruptedNode
-		}
-		keyStart := int(getUint16(data[keyOff : keyOff+2]))
-		keyEnd := len(data)
-		if idx+1 < count {
-			if nextKeyOff+2 > len(data) {
-				return nil, ErrCorruptedNode
-			}
-			keyEnd = int(getUint16(data[nextKeyOff : nextKeyOff+2]))
-		}
-		if keyStart < headerEnd || keyEnd < keyStart || keyEnd > len(data) {
-			return nil, ErrCorruptedNode
-		}
-		return data[keyStart:keyEnd], nil
-	}
+	keyDir := data[keyDirStart : keyDirStart+count*2]
 
 	if count <= smallSearchThreshold {
 		for idx := 0; idx < count; idx++ {
-			k, err := keyAt(idx)
-			if err != nil {
-				return 0, false, err
+			kStart := int(getUint16(keyDir[idx*2 : idx*2+2]))
+			kEnd := dataLen
+			if idx+1 < count {
+				kEnd = int(getUint16(keyDir[idx*2+2 : idx*2+4]))
 			}
-			cmp := compareLeafKey(k, key)
+			if kStart < headerEnd || kEnd < kStart || kEnd > dataLen {
+				return 0, false, ErrCorruptedNode
+			}
+			cmp := compareLeafKey(data[kStart:kEnd], key)
 			if cmp >= 0 {
 				return uint16(idx), cmp == 0, nil
 			}
@@ -1547,33 +1720,63 @@ func (n *Node) searchLeafColumnarV2(key []byte) (uint16, bool, error) {
 		return uint16(count), false, nil
 	}
 
-	if len(key) == 8 && len(data) > 0 {
-		targetBE8 := getUint64BEAt(key, 0)
-		if idx, found := searchLeafColumnarV2BE8Asm(&data[0], len(data), keyDirStart, headerEnd, count, targetBE8); idx >= 0 {
-			return uint16(idx), found != 0, nil
+	if dataLen > 0 {
+		if len(key) == 8 {
+			targetBE8 := getUint64BEAt(key, 0)
+			if idx, found := searchLeafColumnarV2BE8Asm(&data[0], dataLen, keyDirStart, headerEnd, count, targetBE8); idx >= 0 {
+				return uint16(idx), found != 0, nil
+			}
+		} else if len(key) == 16 {
+			targetHi := getUint64BEAt(key, 0)
+			targetLo := getUint64BEAt(key, 8)
+			if idx, found := searchLeafColumnarV2BE16Asm(&data[0], dataLen, keyDirStart, headerEnd, count, targetHi, targetLo); idx >= 0 {
+				return uint16(idx), found != 0, nil
+			}
+		}
+		if len(key) >= 8 {
+			if idx, found := searchLeafColumnarV2VarlenAsm(&data[0], dataLen, keyDirStart, headerEnd, count, &key[0], len(key)); idx >= 0 {
+				return uint16(idx), found != 0, nil
+			}
 		}
 	}
 
 	i, j := 0, count
+	loLCP, hiLCP := 0, 0
+
 	for i < j {
 		h := int(uint(i+j) >> 1)
-		k, err := keyAt(h)
-		if err != nil {
-			return 0, false, err
+		kStart := int(getUint16(keyDir[h*2 : h*2+2]))
+		kEnd := dataLen
+		if h+1 < count {
+			kEnd = int(getUint16(keyDir[h*2+2 : h*2+4]))
 		}
-		if compareLeafKey(k, key) < 0 {
+		if kStart < headerEnd || kEnd < kStart || kEnd > dataLen {
+			return 0, false, ErrCorruptedNode
+		}
+		skip := loLCP
+		if hiLCP < skip {
+			skip = hiLCP
+		}
+		cmp, matched := compareLeafKeyFromWord(data[kStart:kEnd], key, skip)
+		if cmp < 0 {
 			i = h + 1
+			loLCP = matched
 		} else {
 			j = h
+			hiLCP = matched
 		}
 	}
 
 	if i < count {
-		k, err := keyAt(i)
-		if err != nil {
-			return 0, false, err
+		kStart := int(getUint16(keyDir[i*2 : i*2+2]))
+		kEnd := dataLen
+		if i+1 < count {
+			kEnd = int(getUint16(keyDir[i*2+2 : i*2+4]))
 		}
-		if compareLeafKey(k, key) == 0 {
+		if kStart < headerEnd || kEnd < kStart || kEnd > dataLen {
+			return 0, false, ErrCorruptedNode
+		}
+		if compareLeafKey(data[kStart:kEnd], key) == 0 {
 			return uint16(i), true, nil
 		}
 	}

@@ -365,6 +365,192 @@ func TestSearchLeafBE8Asm_CorruptedPages(t *testing.T) {
 		if idx, found := searchLeafPlainBE8Asm(&buf[0], len(buf), 70000, 0); idx != -1 || found != 0 {
 			t.Fatalf("plain count>65535: got (%d,%d), want (-1,0)", idx, found)
 		}
+		if idx, found := searchLeafColumnarV2BE16Asm(&buf[0], len(buf), 16, 32, 0, 0, 0); idx != -1 || found != 0 {
+			t.Fatalf("be16 count=0: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafColumnarV2BE16Asm(&buf[0], len(buf), -1, 32, 4, 0, 0); idx != -1 || found != 0 {
+			t.Fatalf("be16 keyDirStart=-1: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafColumnarV2BE16Asm(&buf[0], len(buf), 16, 100, 4, 0, 0); idx != -1 || found != 0 {
+			t.Fatalf("be16 headerEnd>dataLen: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafColumnarV2BE16Asm(&buf[0], len(buf), 16, 32, 70000, 0, 0); idx != -1 || found != 0 {
+			t.Fatalf("be16 count>65535: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafPlainBE16Asm(&buf[0], len(buf), 0, 0, 0); idx != -1 || found != 0 {
+			t.Fatalf("plain16 count=0: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafPlainBE16Asm(&buf[0], len(buf), 100, 0, 0); idx != -1 || found != 0 {
+			t.Fatalf("plain16 dir overflow: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafPlainBE16Asm(&buf[0], len(buf), 70000, 0, 0); idx != -1 || found != 0 {
+			t.Fatalf("plain16 count>65535: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafColumnarV2VarlenAsm(&buf[0], len(buf), 16, 100, 4, &buf[0], 12); idx != -1 || found != 0 {
+			t.Fatalf("varlen col invalid headerEnd: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafColumnarV2VarlenAsm(&buf[0], len(buf), 16, 32, 4, &buf[0], 7); idx != -1 || found != 0 {
+			t.Fatalf("varlen col targetLen<8: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafPlainVarlenAsm(&buf[0], len(buf), 100, &buf[0], 12); idx != -1 || found != 0 {
+			t.Fatalf("varlen plain dir overflow: got (%d,%d), want (-1,0)", idx, found)
+		}
+		if idx, found := searchLeafPlainVarlenAsm(&buf[0], len(buf), 4, &buf[0], 7); idx != -1 || found != 0 {
+			t.Fatalf("varlen plain targetLen<8: got (%d,%d), want (-1,0)", idx, found)
+		}
+	})
+}
+
+func buildBE16Leaf(t *testing.T, bufSize int, opts BuilderOptions, keys [][2]uint64) *Node {
+	t.Helper()
+	buf := make([]byte, bufSize)
+	b := NewBuilderWithOptions(buf, page.PageTypeLeaf, opts)
+	b.SetPageID(1)
+	var k [16]byte
+	for i, kv := range keys {
+		binary.BigEndian.PutUint64(k[:8], kv[0])
+		binary.BigEndian.PutUint64(k[8:], kv[1])
+		if err := b.AddLeafEntry(k[:], []byte{byte(i)}, FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatalf("AddLeafEntry(%d): %v", i, err)
+		}
+	}
+	return b.Finish()
+}
+
+func TestSearchLeafBE16Asm_Counts0To512AndBoundaries(t *testing.T) {
+	counts := make([]int, 0, 64)
+	for c := 0; c <= 24; c++ {
+		counts = append(counts, c)
+	}
+	for _, c := range []int{31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 512} {
+		counts = append(counts, c)
+	}
+
+	shapes := []struct {
+		name     string
+		opts     BuilderOptions
+		columnar bool
+	}{
+		{name: "plain", opts: BuilderOptions{}, columnar: false},
+		{name: "columnarV2", opts: BuilderOptions{LeafColumnar: true}, columnar: true},
+		{name: "columnarV2_packed", opts: BuilderOptions{LeafColumnar: true, PackedValuePtr: true}, columnar: true},
+		{name: "columnarV2_revisions", opts: BuilderOptions{LeafColumnar: true, EntryRevisions: true}, columnar: true},
+	}
+
+	for _, shape := range shapes {
+		t.Run(shape.name, func(t *testing.T) {
+			for _, count := range counts {
+				bufSize := page.PageSize
+				if count > 64 {
+					bufSize = 32768
+				}
+				keys := make([][2]uint64, count)
+				// Span 128-bit unsigned boundaries: low hi, equal hi with carry across
+				// MaxUint64 lo, high-bit-set hi (1<<63), and MaxUint64 hi.
+				for i := 0; i < count; i++ {
+					switch {
+					case i < count/4:
+						keys[i] = [2]uint64{0, uint64(i*4 + 2)}
+					case i < count/2:
+						keys[i] = [2]uint64{0, math.MaxUint64 - uint64((count/2-i)*2)}
+					case i < 3*count/4:
+						keys[i] = [2]uint64{uint64(1)<<63 | uint64(i/4), uint64(i*7 + 3)}
+					default:
+						keys[i] = [2]uint64{math.MaxUint64, math.MaxUint64 - uint64((count-i)*2)}
+					}
+				}
+				n := buildBE16Leaf(t, bufSize, shape.opts, keys)
+
+				queries := make([][2]uint64, 0, count*3+8)
+				queries = append(queries,
+					[2]uint64{0, 0},
+					[2]uint64{0, 1},
+					[2]uint64{0, math.MaxUint64},
+					[2]uint64{1, 0},
+					[2]uint64{uint64(1)<<63 - 1, math.MaxUint64},
+					[2]uint64{uint64(1) << 63, 0},
+					[2]uint64{math.MaxUint64, 0},
+					[2]uint64{math.MaxUint64, math.MaxUint64},
+				)
+				for _, kv := range keys {
+					if kv[1] > 0 {
+						queries = append(queries, [2]uint64{kv[0], kv[1] - 1})
+					} else if kv[0] > 0 {
+						queries = append(queries, [2]uint64{kv[0] - 1, math.MaxUint64})
+					}
+					queries = append(queries, kv)
+					if kv[1] < math.MaxUint64 {
+						queries = append(queries, [2]uint64{kv[0], kv[1] + 1})
+					} else if kv[0] < math.MaxUint64 {
+						queries = append(queries, [2]uint64{kv[0] + 1, 0})
+					}
+				}
+
+				var qbuf [16]byte
+				for _, q := range queries {
+					binary.BigEndian.PutUint64(qbuf[:8], q[0])
+					binary.BigEndian.PutUint64(qbuf[8:], q[1])
+					gotIdx, gotFound, gotErr := n.SearchLeaf(qbuf[:])
+					var wantIdx uint16
+					var wantFound bool
+					var wantErr error
+					if shape.columnar {
+						wantIdx, wantFound, wantErr = scalarSearchLeafColumnarV2Reference(n, qbuf[:])
+					} else {
+						wantIdx, wantFound, wantErr = scalarSearchLeafPlainReference(n, qbuf[:])
+					}
+					if gotIdx != wantIdx || gotFound != wantFound || gotErr != wantErr {
+						t.Fatalf("shape=%s count=%d query=(%#x,%#x): got (%d,%v,%v), want (%d,%v,%v)",
+							shape.name, count, q[0], q[1], gotIdx, gotFound, gotErr, wantIdx, wantFound, wantErr)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSearchLeafBE16AndPrefix8Asm_CorruptedPages(t *testing.T) {
+	keys16 := make([][2]uint64, 32)
+	for i := range keys16 {
+		keys16[i] = [2]uint64{uint64(i * 10), uint64(i * 100)}
+	}
+	var q16 [16]byte
+	binary.BigEndian.PutUint64(q16[:8], 160)
+	binary.BigEndian.PutUint64(q16[8:], 1600)
+	q12 := q16[:12]
+
+	t.Run("columnarV2_be16_corrupt_keyEnd_before_keyStart", func(t *testing.T) {
+		n := buildBE16Leaf(t, page.PageSize, BuilderOptions{LeafColumnar: true}, keys16)
+		kStart := binary.LittleEndian.Uint16(n.data[NodeHeaderSize+16*2:])
+		binary.LittleEndian.PutUint16(n.data[NodeHeaderSize+17*2:], kStart-1)
+		for _, q := range [][]byte{q16[:], q12} {
+			if _, _, err := n.SearchLeaf(q); err != ErrCorruptedNode {
+				t.Fatalf("len=%d expected ErrCorruptedNode, got %v", len(q), err)
+			}
+		}
+	})
+
+	t.Run("columnarV2_be16_corrupt_keyStart_before_headerEnd", func(t *testing.T) {
+		n := buildBE16Leaf(t, page.PageSize, BuilderOptions{LeafColumnar: true}, keys16)
+		binary.LittleEndian.PutUint16(n.data[NodeHeaderSize+16*2:], 16)
+		binary.LittleEndian.PutUint16(n.data[NodeHeaderSize+17*2:], 32)
+		for _, q := range [][]byte{q16[:], q12} {
+			if _, _, err := n.SearchLeaf(q); err != ErrCorruptedNode {
+				t.Fatalf("len=%d expected ErrCorruptedNode, got %v", len(q), err)
+			}
+		}
+	})
+
+	t.Run("plain_be16_truncated_key", func(t *testing.T) {
+		n := buildBE16Leaf(t, page.PageSize, BuilderOptions{}, keys16)
+		off := len(n.data) - 18
+		binary.LittleEndian.PutUint16(n.data[off:off+2], 16)
+		binary.LittleEndian.PutUint16(n.data[NodeHeaderSize+16*2:], uint16(off))
+		for _, q := range [][]byte{q16[:], q12} {
+			if _, _, err := n.SearchLeaf(q); err != ErrCorruptedNode {
+				t.Fatalf("len=%d expected ErrCorruptedNode, got %v", len(q), err)
+			}
+		}
 	})
 }
 

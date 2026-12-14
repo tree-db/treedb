@@ -2,12 +2,32 @@ package tree
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 )
+
+// packPrefix4 packs the first 4 bytes of b into a big-endian uint32,
+// zero-padding on the right when len(b) < 4.
+func packPrefix4(b []byte) uint32 {
+	if len(b) >= 4 {
+		return binary.BigEndian.Uint32(b)
+	}
+	var v uint32
+	if len(b) > 0 {
+		v = uint32(b[0]) << 24
+		if len(b) > 1 {
+			v |= uint32(b[1]) << 16
+			if len(b) > 2 {
+				v |= uint32(b[2]) << 8
+			}
+		}
+	}
+	return v
+}
 
 func commonPrefixLen(a, b []byte) int {
 	n := len(a)
@@ -111,6 +131,7 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 	}
 
 	suffixEnds := make([]uint16, count)
+	keyPrefixes := make([]uint32, count)
 	children := make([]uint64, count)
 
 	pos := 0
@@ -126,6 +147,7 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 		copy(suffixData[pos:], suffix)
 		pos += len(suffix)
 		suffixEnds[i] = uint16(pos)
+		keyPrefixes[i] = packPrefix4(suffix)
 		children[i] = ref.Page
 	}
 
@@ -134,6 +156,7 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 		Prefix:         prefixCopy,
 		SuffixData:     suffixData,
 		SuffixEnds:     suffixEnds,
+		KeyPrefixes:    keyPrefixes,
 		Children:       children,
 		FenceLow:       fenceLow,
 		FenceHigh:      fenceHigh,
@@ -141,36 +164,7 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 	}
 }
 
-// searchInternalRoute performs a 100% key-agnostic binary search over the
-// packed suffix table in entry, returning the child page ID matching
-// Node.SearchInternalChildID for any arbitrary byte key.
-func searchInternalRoute(entry *pager.InternalRouteEntry, key []byte) uint64 {
-	children := entry.Children
-	if len(children) == 1 {
-		return children[0]
-	}
-
-	keySuffix := key
-	if prefixLen := len(entry.Prefix); prefixLen > 0 {
-		if len(key) < prefixLen {
-			if bytes.Compare(entry.Prefix[:len(key)], key) < 0 {
-				return children[len(children)-1]
-			}
-			return children[0]
-		}
-		cmp := bytes.Compare(entry.Prefix, key[:prefixLen])
-		if cmp != 0 {
-			if cmp < 0 {
-				return children[len(children)-1]
-			}
-			return children[0]
-		}
-		keySuffix = key[prefixLen:]
-	}
-
-	suffixData := entry.SuffixData
-	suffixEnds := entry.SuffixEnds
-	lo, hi := 0, len(suffixEnds)
+func searchInternalRouteSuffixBinary(suffixData []byte, suffixEnds []uint16, keySuffix []byte, lo, hi int) int {
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		start := 0
@@ -185,9 +179,206 @@ func searchInternalRoute(entry *pager.InternalRouteEntry, key []byte) uint64 {
 		}
 	}
 	if lo == 0 {
-		return children[0]
+		return 0
 	}
-	return children[lo-1]
+	return lo - 1
+}
+
+// searchKeyPrefixBoundsScalar returns the full tie range [lo, hi) in a sorted
+// non-decreasing slice prefixes where:
+//   - lo is the first index with prefixes[lo] >= kpfx (or len(prefixes))
+//   - hi is the first index with prefixes[hi] > kpfx (or len(prefixes))
+//
+// For n <= 32, uses a branch-free 8-way unrolled scan.
+// For n > 32, uses a two-level 32-entry block-sample + block scan tracking both
+// (bL, bU) block bounds so multi-block tie runs spanning block boundaries (e.g.
+// 31..32 or 63..64) resolve accurately with at most two 32-entry block scans.
+func searchKeyPrefixBoundsScalar(prefixes []uint32, kpfx uint32) (int, int) {
+	n := len(prefixes)
+	kp := uint64(kpfx)
+	kp1 := kp + 1
+	if n <= 32 {
+		return scanKeyPrefixBounds8(prefixes, kp, kp1)
+	}
+	numFull := n >> 5
+	var bL, bU uint64
+	for b := 0; b < numFull; b++ {
+		p := uint64(prefixes[(b<<5)+31])
+		bL += (p - kp) >> 63
+		bU += (p - kp1) >> 63
+	}
+	if bL == bU {
+		base := int(bL << 5)
+		end := base + 32
+		if end > n {
+			end = n
+		}
+		if base >= end {
+			return base, base
+		}
+		dL, dU := scanKeyPrefixBounds8(prefixes[base:end], kp, kp1)
+		return base + dL, base + dU
+	}
+	// Tie run spans one or more 32-entry block boundaries:
+	// lo lies in full block bL; hi lies in block bU (or tail when bU == numFull).
+	baseL := int(bL << 5)
+	dL := scanKeyPrefixLess8(prefixes[baseL:baseL+32], kp)
+	baseU := int(bU << 5)
+	endU := baseU + 32
+	if endU > n {
+		endU = n
+	}
+	var dU int
+	if baseU < endU {
+		dU = scanKeyPrefixLess8(prefixes[baseU:endU], kp1)
+	}
+	return baseL + dL, baseU + dU
+}
+
+func scanKeyPrefixBounds8(s []uint32, kp, kp1 uint64) (int, int) {
+	n := len(s)
+	var l, u uint64
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		c := s[i : i+8 : i+8]
+		p0, p1, p2, p3 := uint64(c[0]), uint64(c[1]), uint64(c[2]), uint64(c[3])
+		p4, p5, p6, p7 := uint64(c[4]), uint64(c[5]), uint64(c[6]), uint64(c[7])
+		l += ((p0 - kp) >> 63) + ((p1 - kp) >> 63) + ((p2 - kp) >> 63) + ((p3 - kp) >> 63) +
+			((p4 - kp) >> 63) + ((p5 - kp) >> 63) + ((p6 - kp) >> 63) + ((p7 - kp) >> 63)
+		u += ((p0 - kp1) >> 63) + ((p1 - kp1) >> 63) + ((p2 - kp1) >> 63) + ((p3 - kp1) >> 63) +
+			((p4 - kp1) >> 63) + ((p5 - kp1) >> 63) + ((p6 - kp1) >> 63) + ((p7 - kp1) >> 63)
+	}
+	for ; i < n; i++ {
+		p := uint64(s[i])
+		l += (p - kp) >> 63
+		u += (p - kp1) >> 63
+	}
+	return int(l), int(u)
+}
+
+func scanKeyPrefixLess8(s []uint32, bound uint64) int {
+	n := len(s)
+	var c uint64
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		b := s[i : i+8 : i+8]
+		c += ((uint64(b[0]) - bound) >> 63) + ((uint64(b[1]) - bound) >> 63) +
+			((uint64(b[2]) - bound) >> 63) + ((uint64(b[3]) - bound) >> 63) +
+			((uint64(b[4]) - bound) >> 63) + ((uint64(b[5]) - bound) >> 63) +
+			((uint64(b[6]) - bound) >> 63) + ((uint64(b[7]) - bound) >> 63)
+	}
+	for ; i < n; i++ {
+		c += (uint64(s[i]) - bound) >> 63
+	}
+	return int(c)
+}
+
+// searchInternalRouteIndex performs a 100% key-agnostic prefix-accelerated
+// search over the packed suffix table in entry, returning the child index
+// matching Node.SearchInternal(key) for any arbitrary byte key.
+func searchInternalRouteIndex(entry *pager.InternalRouteEntry, key []byte) int {
+	children := entry.Children
+	if len(children) <= 1 {
+		return 0
+	}
+
+	keySuffix := key
+	if prefixLen := len(entry.Prefix); prefixLen > 0 {
+		if len(key) < prefixLen {
+			if bytes.Compare(entry.Prefix[:len(key)], key) < 0 {
+				return len(children) - 1
+			}
+			return 0
+		}
+		cmp := bytes.Compare(entry.Prefix, key[:prefixLen])
+		if cmp != 0 {
+			if cmp < 0 {
+				return len(children) - 1
+			}
+			return 0
+		}
+		keySuffix = key[prefixLen:]
+	}
+
+	suffixData := entry.SuffixData
+	suffixEnds := entry.SuffixEnds
+	n := len(suffixEnds)
+	keyPrefixes := entry.KeyPrefixes
+	if len(keyPrefixes) != n {
+		return searchInternalRouteSuffixBinary(suffixData, suffixEnds, keySuffix, 0, n)
+	}
+
+	kpfx := packPrefix4(keySuffix)
+	lo, hi := searchKeyPrefixBounds(keyPrefixes, kpfx)
+	if lo == hi {
+		if lo == 0 {
+			return 0
+		}
+		return lo - 1
+	}
+
+	// Resolve ties inside [lo, hi) where every entry shares 4-byte prefix kpfx.
+	// When len(suffix) <= 4 or len(keySuffix) <= 4, equal zero-padded 4-byte
+	// prefixes guarantee the shorter slice is a prefix of the longer one, so
+	// suffix <= keySuffix iff len(suffix) <= len(keySuffix).
+	keySuffixLen := len(keySuffix)
+	if hi-lo == 1 {
+		start := 0
+		if lo > 0 {
+			start = int(suffixEnds[lo-1])
+		}
+		end := int(suffixEnds[lo])
+		sLen := end - start
+		var le bool
+		if sLen <= 4 || keySuffixLen <= 4 {
+			le = sLen <= keySuffixLen
+		} else {
+			le = bytes.Compare(suffixData[start+4:end], keySuffix[4:]) <= 0
+		}
+		if le {
+			return lo
+		}
+		if lo == 0 {
+			return 0
+		}
+		return lo - 1
+	}
+
+	var keyTail []byte
+	if keySuffixLen > 4 {
+		keyTail = keySuffix[4:]
+	}
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		start := 0
+		if mid > 0 {
+			start = int(suffixEnds[mid-1])
+		}
+		end := int(suffixEnds[mid])
+		sLen := end - start
+		var le bool
+		if sLen <= 4 || keySuffixLen <= 4 {
+			le = sLen <= keySuffixLen
+		} else {
+			le = bytes.Compare(suffixData[start+4:end], keyTail) <= 0
+		}
+		if le {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return 0
+	}
+	return lo - 1
+}
+
+// searchInternalRoute performs a 100% key-agnostic prefix-accelerated search
+// over the packed suffix table in entry, returning the child page ID matching
+// Node.SearchInternalChildID for any arbitrary byte key.
+func searchInternalRoute(entry *pager.InternalRouteEntry, key []byte) uint64 {
+	return entry.Children[searchInternalRouteIndex(entry, key)]
 }
 
 func (t *Tree) lookupCachedInternalChild(pageID uint64, key []byte, depth int, verifyAlways bool) (childID uint64, hit bool, outOfBounds bool) {

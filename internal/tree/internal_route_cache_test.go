@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 )
 
@@ -748,6 +748,463 @@ func BenchmarkInternalRouteCacheWideWorkingSet(b *testing.B) {
 				if err != nil {
 					b.Fatalf("GetAppend(%d): %v", idx, err)
 				}
+			}
+		})
+	}
+}
+
+func cbRoutePrefixBuildSepsDistinct(count int, sharedPrefix string) [][]byte {
+	seps := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		if count > 256 {
+			// Compact 3-byte suffixes so 370 entries fit comfortably in a 4KiB internal page.
+			b0 := byte('0' + (i/100)%10)
+			b1 := byte('0' + (i/10)%10)
+			b2 := byte('0' + i%10)
+			seps[i] = append([]byte(sharedPrefix), b0, b1, b2)
+		} else {
+			seps[i] = []byte(fmt.Sprintf("%s%04x/item-%04d", sharedPrefix, i*17, i))
+		}
+	}
+	return seps
+}
+
+func cbRoutePrefixBuildSepsWithTieRun(total, tieStart, tieLen int, sharedPrefix string) [][]byte {
+	seps := make([][]byte, total)
+	for i := 0; i < total; i++ {
+		switch {
+		case i < tieStart:
+			seps[i] = []byte(fmt.Sprintf("%sA%03d/k", sharedPrefix, i))
+		case i < tieStart+tieLen:
+			seps[i] = []byte(fmt.Sprintf("%sTIE4/item-%04d", sharedPrefix, i-tieStart))
+		default:
+			seps[i] = []byte(fmt.Sprintf("%sZ%03d/k", sharedPrefix, i))
+		}
+	}
+	return seps
+}
+
+func cbRoutePrefixVerifyParity(t *testing.T, n *node.Node, entry *pager.InternalRouteEntry, probes [][]byte) {
+	t.Helper()
+	if len(entry.KeyPrefixes) != len(entry.Children) {
+		t.Fatalf("KeyPrefixes len=%d, want %d", len(entry.KeyPrefixes), len(entry.Children))
+	}
+	for i := range entry.KeyPrefixes {
+		start := 0
+		if i > 0 {
+			start = int(entry.SuffixEnds[i-1])
+		}
+		end := int(entry.SuffixEnds[i])
+		wantPfx := packPrefix4(entry.SuffixData[start:end])
+		if entry.KeyPrefixes[i] != wantPfx {
+			t.Fatalf("KeyPrefixes[%d]=0x%08x, want 0x%08x", i, entry.KeyPrefixes[i], wantPfx)
+		}
+	}
+	for _, probe := range probes {
+		wantChild, _, err := n.SearchInternalChildID(probe)
+		if err != nil {
+			t.Fatalf("SearchInternalChildID(%q): %v", probe, err)
+		}
+		wantIdx, _ := n.SearchInternal(probe)
+		gotChild := searchInternalRoute(entry, probe)
+		if gotChild != wantChild {
+			t.Fatalf("probe=%x (%q): searchInternalRoute=%d, want %d", probe, probe, gotChild, wantChild)
+		}
+		gotIdx := searchInternalRouteIndex(entry, probe)
+		if gotIdx != int(wantIdx) {
+			t.Fatalf("probe=%x (%q): searchInternalRouteIndex=%d, want %d", probe, probe, gotIdx, wantIdx)
+		}
+		// Verify dispatch path matches scalar path on every probe's prefix.
+		if len(entry.KeyPrefixes) > 0 && len(probe) >= len(entry.Prefix) && bytes.Equal(probe[:len(entry.Prefix)], entry.Prefix) {
+			kpfx := packPrefix4(probe[len(entry.Prefix):])
+			lo, hi := searchKeyPrefixBounds(entry.KeyPrefixes, kpfx)
+			sLo, sHi := searchKeyPrefixBoundsScalar(entry.KeyPrefixes, kpfx)
+			if lo != sLo || hi != sHi {
+				t.Fatalf("probe=%x kpfx=0x%08x: searchKeyPrefixBounds=(%d,%d), scalar=(%d,%d)", probe, kpfx, lo, hi, sLo, sHi)
+			}
+		}
+	}
+}
+
+func TestInternalRoutePrefixTieAndZeroPadEdgeCases(t *testing.T) {
+	compactOpts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+
+	// 1. Multi-block 4-byte prefix tie runs (80+ keys with a 50+ key tie spanning
+	//    block boundaries 31..32 and 63..64, plus exact boundary starts/ends).
+	tieCases := []struct {
+		name         string
+		total        int
+		tieStart     int
+		tieLen       int
+		sharedPrefix string
+	}{
+		{name: "span_31_32_and_63_64_no_prefix", total: 90, tieStart: 10, tieLen: 60, sharedPrefix: ""},
+		{name: "span_31_32_and_63_64_with_prefix", total: 90, tieStart: 10, tieLen: 60, sharedPrefix: "tenant/prod/orders/"},
+		{name: "tie_ends_at_31", total: 80, tieStart: 20, tieLen: 12, sharedPrefix: ""},
+		{name: "tie_starts_at_32", total: 80, tieStart: 32, tieLen: 16, sharedPrefix: ""},
+		{name: "tie_ends_at_63", total: 80, tieStart: 48, tieLen: 16, sharedPrefix: ""},
+		{name: "tie_starts_at_64", total: 80, tieStart: 64, tieLen: 16, sharedPrefix: ""},
+		{name: "tie_all_entries_85", total: 85, tieStart: 0, tieLen: 85, sharedPrefix: ""},
+	}
+	for _, tc := range tieCases {
+		t.Run("tie/"+tc.name, func(t *testing.T) {
+			seps := cbRoutePrefixBuildSepsWithTieRun(tc.total, tc.tieStart, tc.tieLen, tc.sharedPrefix)
+			children := make([]uint64, len(seps))
+			for i := range children {
+				children[i] = uint64(1000 + i)
+			}
+			n := buildTestInternalNode(t, 42, compactOpts, seps, children, nil, nil, false)
+			entry := buildInternalRouteEntry(42, n)
+			if entry == nil {
+				t.Fatalf("buildInternalRouteEntry returned nil")
+			}
+
+			probes := make([][]byte, 0, len(seps)*2+16)
+			probes = append(probes,
+				[]byte{},
+				[]byte{0x00},
+				[]byte("tenant"),
+				[]byte("tenant/prod/orders"),
+				[]byte("tenant/prod/orderr"),
+				[]byte("tenant/prod/ordert"),
+				[]byte(tc.sharedPrefix),
+				[]byte(tc.sharedPrefix+"0000"),
+				[]byte(tc.sharedPrefix+"TIE3/zzzz"),
+				// Shorter / lexicographically less than all TIE4/item-* entries while sharing "TIE4".
+				[]byte(tc.sharedPrefix+"TIE4"),
+				[]byte(tc.sharedPrefix+"TIE4/"),
+				[]byte(tc.sharedPrefix+"TIE4/a"),
+				[]byte(tc.sharedPrefix+"TIE4/item-"),
+				// Greater than all TIE4/item-* entries while sharing "TIE4".
+				[]byte(tc.sharedPrefix+"TIE4/zzzz"),
+				[]byte(tc.sharedPrefix+"TIE5/aaaa"),
+				[]byte{0xff, 0xff, 0xff, 0xff},
+			)
+			for _, s := range seps {
+				probes = append(probes, s)
+				mid := append(append([]byte(nil), s...), '!')
+				probes = append(probes, mid)
+			}
+			cbRoutePrefixVerifyParity(t, n, entry, probes)
+		})
+	}
+
+	// 2. Zero-padded short suffixes ("a", "a\x00", "a\x00\x00\x00", etc.) + unsigned high-bit keys.
+	zeroPadSuffixes := [][]byte{
+		{},
+		{0x00},
+		{0x00, 0x00},
+		{0x00, 0x00, 0x00},
+		{0x00, 0x00, 0x00, 0x00},
+		{0x00, 0x00, 0x00, 0x00, 0x00},
+		{0x00, 0x00, 0x00, 0x00, 0x01},
+		[]byte("a"),
+		[]byte("a\x00"),
+		[]byte("a\x00\x00"),
+		[]byte("a\x00\x00\x00"),
+		[]byte("a\x00\x00\x00\x00"),
+		[]byte("a\x00\x00\x00\x01"),
+		[]byte("a\x00\x00\x00a"),
+		[]byte("a\x00\x00\x01"),
+		[]byte("a\x00\x01"),
+		[]byte("a\x01"),
+		[]byte("ab"),
+		[]byte("ab\x00"),
+		[]byte("ab\x00\x00"),
+		[]byte("ab\x00\x00\x00"),
+		[]byte("abc"),
+		[]byte("abc\x00"),
+		[]byte("abc\x00\x00"),
+		[]byte("abcd"),
+		[]byte("abcde"),
+		{0x7f, 0xff, 0xff, 0xfe},
+		{0x7f, 0xff, 0xff, 0xff},
+		{0x7f, 0xff, 0xff, 0xff, 0x00},
+		{0x80, 0x00, 0x00, 0x00},
+		{0x80, 0x00, 0x00, 0x00, 0x01},
+		{0x80, 0x00, 0x00, 0x01},
+		{0xff},
+		{0xff, 0x00},
+		{0xff, 0x00, 0x00, 0x00},
+		{0xff, 0xff, 0xff, 0xfe},
+		{0xff, 0xff, 0xff, 0xff},
+		{0xff, 0xff, 0xff, 0xff, 0x00},
+	}
+	for _, pfx := range []string{"", "shared/pfx/"} {
+		name := "no_prefix"
+		if pfx != "" {
+			name = "with_prefix"
+		}
+		t.Run("zeropad/"+name, func(t *testing.T) {
+			seps := make([][]byte, len(zeroPadSuffixes))
+			children := make([]uint64, len(zeroPadSuffixes))
+			for i, suf := range zeroPadSuffixes {
+				seps[i] = append([]byte(pfx), suf...)
+				children[i] = uint64(2000 + i)
+			}
+			n := buildTestInternalNode(t, 43, compactOpts, seps, children, nil, nil, false)
+			entry := buildInternalRouteEntry(43, n)
+			if entry == nil {
+				t.Fatalf("buildInternalRouteEntry returned nil")
+			}
+
+			probes := [][]byte{
+				{},
+				[]byte("s"),
+				[]byte("shared/pfw"),
+				[]byte("shared/pfx"),
+				[]byte("shared/pfy"),
+				[]byte("shared/pfx/"),
+				[]byte(pfx + "a"),
+				[]byte(pfx + "a\x00"),
+				[]byte(pfx + "a\x00\x00"),
+				[]byte(pfx + "a\x00\x00\x00"),
+				[]byte(pfx + "a\x00\x00\x00\x00"),
+				[]byte(pfx + "a\x00\x00\x00\x00\x00"),
+				[]byte(pfx + "a\x00\x00\x00\x02"),
+				[]byte(pfx + "aa"),
+				[]byte(pfx + "ab\x00\x00\x01"),
+				[]byte(pfx + "abc\x00\x01"),
+				[]byte(pfx + "abcdd"),
+				append([]byte(pfx), 0x7f, 0xff, 0xff, 0xff, 0x01),
+				append([]byte(pfx), 0x80),
+				append([]byte(pfx), 0x80, 0x00, 0x00, 0x00, 0x00),
+				append([]byte(pfx), 0xff, 0x00, 0x00),
+				append([]byte(pfx), 0xff, 0xff, 0xff, 0xff, 0xff),
+			}
+			probes = append(probes, seps...)
+			cbRoutePrefixVerifyParity(t, n, entry, probes)
+		})
+	}
+
+	// 3. Fanout boundary counts: 1, 31, 32, 33, 64, 65, 256, 370.
+	for _, count := range []int{1, 31, 32, 33, 64, 65, 256, 370} {
+		t.Run(fmt.Sprintf("count_%d", count), func(t *testing.T) {
+			seps := cbRoutePrefixBuildSepsDistinct(count, "pfx/")
+			children := make([]uint64, count)
+			for i := range children {
+				children[i] = uint64(3000 + i)
+			}
+			n := buildTestInternalNode(t, uint64(100+count), compactOpts, seps, children, nil, nil, false)
+			entry := buildInternalRouteEntry(uint64(100+count), n)
+			if entry == nil {
+				t.Fatalf("buildInternalRouteEntry returned nil for count=%d", count)
+			}
+
+			probes := make([][]byte, 0, count*2+8)
+			probes = append(probes,
+				[]byte{},
+				[]byte("p"),
+				[]byte("pfw"),
+				[]byte("pfx"),
+				[]byte("pfy"),
+				[]byte("pfx/"),
+				[]byte("pfx/zzzz"),
+				[]byte{0xff, 0xff},
+			)
+			for _, s := range seps {
+				probes = append(probes, s)
+				probes = append(probes, append(append([]byte(nil), s...), 0x00))
+			}
+			cbRoutePrefixVerifyParity(t, n, entry, probes)
+
+			// Verify 0 allocs/op on search paths.
+			probe := seps[count/2]
+			if allocs := testing.AllocsPerRun(200, func() {
+				_ = searchInternalRoute(entry, probe)
+			}); allocs != 0 {
+				t.Fatalf("count=%d searchInternalRoute allocs=%v, want 0", count, allocs)
+			}
+			if allocs := testing.AllocsPerRun(200, func() {
+				_ = searchInternalRouteIndex(entry, probe)
+			}); allocs != 0 {
+				t.Fatalf("count=%d searchInternalRouteIndex allocs=%v, want 0", count, allocs)
+			}
+		})
+	}
+
+	// 4. Exhaustive searchKeyPrefixBounds parity (AVX2 vs scalar vs reference linear count)
+	//    across lengths 1..130, 255, 256, 257, 370 with boundary values & multi-block ties.
+	t.Run("bounds_parity", func(t *testing.T) {
+		refBounds := func(s []uint32, kpfx uint32) (int, int) {
+			lo, hi := 0, 0
+			for _, v := range s {
+				if v < kpfx {
+					lo++
+				}
+				if v <= kpfx {
+					hi++
+				}
+			}
+			return lo, hi
+		}
+		lengths := make([]int, 0, 134)
+		for n := 1; n <= 130; n++ {
+			lengths = append(lengths, n)
+		}
+		lengths = append(lengths, 255, 256, 257, 370)
+		targets := []uint32{0, 1, 0x00000005, 0x7fffffff, 0x80000000, 0x80000001, 0xfffffffe, 0xffffffff}
+
+		for _, n := range lengths {
+			// Pattern A: distinct values spanning signed/unsigned boundary.
+			s := make([]uint32, n)
+			for i := 0; i < n; i++ {
+				if i < n/3 {
+					s[i] = uint32(i * 3)
+				} else if i < (2*n)/3 {
+					s[i] = 0x7ffffff0 + uint32(i)
+				} else {
+					s[i] = 0xfffffe00 + uint32(i)
+				}
+			}
+			for _, tgt := range append(targets, s[0], s[n/2], s[n-1]) {
+				wL, wU := refBounds(s, tgt)
+				sL, sU := searchKeyPrefixBoundsScalar(s, tgt)
+				if sL != wL || sU != wU {
+					t.Fatalf("patternA n=%d tgt=0x%08x: scalar=(%d,%d), want (%d,%d)", n, tgt, sL, sU, wL, wU)
+				}
+				gL, gU := searchKeyPrefixBounds(s, tgt)
+				if gL != wL || gU != wU {
+					t.Fatalf("patternA n=%d tgt=0x%08x: dispatch=(%d,%d), want (%d,%d)", n, tgt, gL, gU, wL, wU)
+				}
+			}
+
+			// Pattern B: wide tie run spanning into the tail block.
+			tie := make([]uint32, n)
+			tieVal := uint32(0x80000000)
+			for i := 0; i < n; i++ {
+				switch {
+				case i < n/5:
+					tie[i] = 0x7fffffff
+				case i < n-n/10:
+					tie[i] = tieVal
+				default:
+					tie[i] = 0xffffffff
+				}
+			}
+			for _, tgt := range []uint32{0, 0x7ffffffe, 0x7fffffff, tieVal, tieVal + 1, 0xfffffffe, 0xffffffff} {
+				wL, wU := refBounds(tie, tgt)
+				sL, sU := searchKeyPrefixBoundsScalar(tie, tgt)
+				if sL != wL || sU != wU {
+					t.Fatalf("patternB n=%d tgt=0x%08x: scalar=(%d,%d), want (%d,%d)", n, tgt, sL, sU, wL, wU)
+				}
+				gL, gU := searchKeyPrefixBounds(tie, tgt)
+				if gL != wL || gU != wU {
+					t.Fatalf("patternB n=%d tgt=0x%08x: dispatch=(%d,%d), want (%d,%d)", n, tgt, gL, gU, wL, wU)
+				}
+			}
+		}
+	})
+}
+
+func cbRoutePrefixBuildBenchEntry(b *testing.B, mode string, count int) (*node.Node, *pager.InternalRouteEntry, [][]byte) {
+	b.Helper()
+	seps := make([][]byte, count)
+	children := make([]uint64, count)
+	probes := make([][]byte, count*2)
+	for i := 0; i < count; i++ {
+		children[i] = uint64(10000 + i)
+		switch mode {
+		case "varlen":
+			// 24B..48B varlen keys with shared 15B prefix and distinct 4B suffix prefixes.
+			if count > 128 {
+				// Keep suffix <= 9B so 256 entries fit inside a single 4KiB internal page.
+				seps[i] = []byte(fmt.Sprintf("app/v2/records/%04x/k%03d", i*19, i))
+				probes[2*i] = seps[i]
+				probes[2*i+1] = []byte(fmt.Sprintf("app/v2/records/%04x/m%03d", i*19+9, i))
+			} else {
+				seps[i] = []byte(fmt.Sprintf("app/v2/records/%04x/item-%04d/%s", i*19, i, bytes.Repeat([]byte{'a' + byte(i%26)}, (i*5)%12)))
+				probes[2*i] = seps[i]
+				probes[2*i+1] = []byte(fmt.Sprintf("app/v2/records/%04x/item-%04d/mid", i*19+9, i))
+			}
+		case "key8B":
+			// 8-byte big-endian keys.
+			k := make([]byte, 8)
+			v := uint64(i+1) * 0x000102030405
+			k[0] = byte(v >> 56)
+			k[1] = byte(v >> 48)
+			k[2] = byte(v >> 40)
+			k[3] = byte(v >> 32)
+			k[4] = byte(v >> 24)
+			k[5] = byte(v >> 16)
+			k[6] = byte(v >> 8)
+			k[7] = byte(v)
+			seps[i] = k
+			probes[2*i] = k
+			p := make([]byte, 8)
+			v2 := v + 0x000080000000
+			p[0] = byte(v2 >> 56)
+			p[1] = byte(v2 >> 48)
+			p[2] = byte(v2 >> 40)
+			p[3] = byte(v2 >> 32)
+			p[4] = byte(v2 >> 24)
+			p[5] = byte(v2 >> 16)
+			p[6] = byte(v2 >> 8)
+			p[7] = byte(v2)
+			probes[2*i+1] = p
+		case "colliding":
+			// Groups of 8 entries share an identical 4-byte suffix prefix (100% 8-way tie fallback).
+			// Use a strictly increasing ASCII first byte ('0'+grp, valid for grp=0..31) so the
+			// page-wide common prefix stops at "app/v2/records/" and every group packs identically.
+			grp := i / 8
+			tag := fmt.Sprintf("%c___", byte('0'+grp))
+			seps[i] = []byte(fmt.Sprintf("app/v2/records/%s/%03d", tag, i))
+			probes[2*i] = seps[i]
+			probes[2*i+1] = []byte(fmt.Sprintf("app/v2/records/%s/%03dx", tag, i))
+		default:
+			b.Fatalf("unknown mode %q", mode)
+		}
+	}
+	opts := node.BuilderOptions{InternalPrefixCompression: true, InternalCompactChildRefs: true}
+	buf := make([]byte, page.PageSize)
+	nb := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+	nb.SetPageID(777)
+	for i := range seps {
+		if err := nb.AddInternalChildRef(seps[i], page.PageChildRef(children[i])); err != nil {
+			b.Fatalf("AddInternalChildRef(%s, %d, i=%d): %v", mode, count, i, err)
+		}
+	}
+	n := nb.Finish()
+	entry := buildInternalRouteEntry(777, n)
+	if entry == nil {
+		b.Fatalf("buildInternalRouteEntry returned nil for mode=%s count=%d", mode, count)
+	}
+	return n, entry, probes
+}
+
+func BenchmarkSearchInternalRoute(b *testing.B) {
+	for _, mode := range []string{"varlen", "key8B", "colliding"} {
+		for _, count := range []int{32, 64, 128, 256} {
+			b.Run(fmt.Sprintf("%s_%d", mode, count), func(b *testing.B) {
+				_, entry, probes := cbRoutePrefixBuildBenchEntry(b, mode, count)
+				nProbes := len(probes)
+				b.ReportAllocs()
+				b.ResetTimer()
+				var sink uint64
+				for i := 0; i < b.N; i++ {
+					sink ^= searchInternalRoute(entry, probes[((i%nProbes)*131)%nProbes])
+				}
+				if sink == 0xdeadbeefcafebabe {
+					b.Fatalf("unreachable")
+				}
+			})
+		}
+	}
+
+	for _, count := range []int{32, 64, 128, 256} {
+		b.Run(fmt.Sprintf("build_%d", count), func(b *testing.B) {
+			n, _, _ := cbRoutePrefixBuildBenchEntry(b, "varlen", count)
+			b.ReportAllocs()
+			b.ResetTimer()
+			var sink *pager.InternalRouteEntry
+			for i := 0; i < b.N; i++ {
+				sink = buildInternalRouteEntry(777, n)
+			}
+			if sink == nil {
+				b.Fatalf("nil entry")
 			}
 		})
 	}

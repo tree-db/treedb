@@ -319,3 +319,155 @@ func TestAppendQueryRejectsCStringNUL(t *testing.T) {
 		t.Fatalf("AppendQueryMessage err=%v want ErrMalformed", err)
 	}
 }
+
+func TestParseMsgIntoReusesScratchAndClearsReferences(t *testing.T) {
+	commandDoc := mustDocument(t, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "$db", Value: "app"},
+	})
+	docsA := make([]Document, 64)
+	docsB := make([]Document, 32)
+	for i := range docsA {
+		docsA[i] = mustDocument(t, bson.D{{Key: "_id", Value: int32(i)}, {Key: "payload", Value: "alpha"}})
+	}
+	for i := range docsB {
+		docsB[i] = mustDocument(t, bson.D{{Key: "_id", Value: int32(1000 + i)}, {Key: "payload", Value: "beta"}})
+	}
+	wireBytes, err := AppendMsgMessageWithSequences(nil, 1, 0, 0, commandDoc, []DocumentSequence{
+		{Identifier: "documents", Documents: docsA},
+		{Identifier: "updates", Documents: docsB},
+	})
+	if err != nil {
+		t.Fatalf("AppendMsgMessageWithSequences: %v", err)
+	}
+	body := wireBytes[HeaderLen:]
+
+	var scratch MsgScratch
+	msg, err := ParseMsgInto(body, &scratch)
+	if err != nil {
+		t.Fatalf("ParseMsgInto first: %v", err)
+	}
+	if len(msg.Sequences) != 2 {
+		t.Fatalf("sequences=%d want 2", len(msg.Sequences))
+	}
+	if msg.Sequences[0].Identifier != "documents" || len(msg.Sequences[0].Documents) != len(docsA) {
+		t.Fatalf("seq0=%q len=%d", msg.Sequences[0].Identifier, len(msg.Sequences[0].Documents))
+	}
+	if msg.Sequences[1].Identifier != "updates" || len(msg.Sequences[1].Documents) != len(docsB) {
+		t.Fatalf("seq1=%q len=%d", msg.Sequences[1].Identifier, len(msg.Sequences[1].Documents))
+	}
+	for i := range docsA {
+		if !bytes.Equal(msg.Sequences[0].Documents[i], docsA[i]) {
+			t.Fatalf("seq0[%d] mismatch", i)
+		}
+	}
+	for i := range docsB {
+		if !bytes.Equal(msg.Sequences[1].Documents[i], docsB[i]) {
+			t.Fatalf("seq1[%d] mismatch", i)
+		}
+	}
+
+	firstDocBacking := &scratch.Documents[0]
+	firstSeqBacking := &scratch.Sequences[0]
+	scratch.Reset()
+	if len(scratch.Documents) != 0 || len(scratch.Sequences) != 0 {
+		t.Fatalf("Reset did not zero lengths: docs=%d seqs=%d", len(scratch.Documents), len(scratch.Sequences))
+	}
+	// Verify backing elements were cleared so detached request bodies are not pinned.
+	for i, d := range scratch.Documents[:cap(scratch.Documents)] {
+		if d != nil {
+			t.Fatalf("scratch.Documents[%d] not cleared after Reset", i)
+		}
+	}
+	for i, s := range scratch.Sequences[:cap(scratch.Sequences)] {
+		if s.Identifier != "" || s.Documents != nil {
+			t.Fatalf("scratch.Sequences[%d] not cleared after Reset", i)
+		}
+	}
+
+	// Second parse must reuse the exact same backing arrays with 0 allocations.
+	allocs := testing.AllocsPerRun(50, func() {
+		parsed, parseErr := ParseMsgInto(body, &scratch)
+		if parseErr != nil {
+			t.Fatalf("ParseMsgInto reuse: %v", parseErr)
+		}
+		if len(parsed.Sequences) != 2 || len(parsed.Sequences[0].Documents) != len(docsA) {
+			t.Fatalf("unexpected reused parse result")
+		}
+		if &scratch.Documents[0] != firstDocBacking || &scratch.Sequences[0] != firstSeqBacking {
+			t.Fatalf("ParseMsgInto did not reuse scratch backing arrays")
+		}
+		scratch.Reset()
+	})
+	if allocs != 0 {
+		t.Fatalf("ParseMsgInto steady-state allocs=%.2f want 0", allocs)
+	}
+}
+
+func TestParseMsgIntoEmptySequencePreservesNonNilDocuments(t *testing.T) {
+	commandDoc := mustDocument(t, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "$db", Value: "app"},
+	})
+	wireBytes, err := AppendMsgMessageWithSequences(nil, 2, 0, 0, commandDoc, []DocumentSequence{
+		{Identifier: "documents", Documents: nil},
+	})
+	if err != nil {
+		t.Fatalf("AppendMsgMessageWithSequences: %v", err)
+	}
+	body := wireBytes[HeaderLen:]
+
+	for _, useScratch := range []bool{false, true} {
+		var scratch *MsgScratch
+		if useScratch {
+			scratch = &MsgScratch{}
+		}
+		msg, err := ParseMsgInto(body, scratch)
+		if err != nil {
+			t.Fatalf("useScratch=%v ParseMsgInto: %v", useScratch, err)
+		}
+		if len(msg.Sequences) != 1 || msg.Sequences[0].Identifier != "documents" {
+			t.Fatalf("useScratch=%v unexpected sequences: %+v", useScratch, msg.Sequences)
+		}
+		if msg.Sequences[0].Documents == nil || len(msg.Sequences[0].Documents) != 0 {
+			t.Fatalf("useScratch=%v expected non-nil empty Documents slice", useScratch)
+		}
+	}
+}
+
+func TestAppendMsgMessageWithSequencesPreAllocates(t *testing.T) {
+	commandDoc := mustDocument(t, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "$db", Value: "app"},
+	})
+	docs := make([]Document, 2500)
+	for i := range docs {
+		docs[i] = mustDocument(t, bson.D{
+			{Key: "_id", Value: int32(i)},
+			{Key: "payload", Value: "0123456789abcdef0123456789abcdef0123456789abcdef"},
+		})
+	}
+	seqs := []DocumentSequence{{Identifier: "documents", Documents: docs}}
+	msg, err := AppendMsgMessageWithSequences(nil, 1, 0, 0, commandDoc, seqs)
+	if err != nil {
+		t.Fatalf("AppendMsgMessageWithSequences: %v", err)
+	}
+	var scratch MsgScratch
+	parsed, err := ParseMsgInto(msg[HeaderLen:], &scratch)
+	if err != nil {
+		t.Fatalf("ParseMsgInto: %v", err)
+	}
+	if len(parsed.Sequences) != 1 || len(parsed.Sequences[0].Documents) != len(docs) {
+		t.Fatalf("parsed docs=%d want %d", len(parsed.Sequences[0].Documents), len(docs))
+	}
+	dst := make([]byte, 0, len(msg))
+	allocs := testing.AllocsPerRun(5, func() {
+		out, err := AppendMsgMessageWithSequences(dst[:0], 1, 0, 0, commandDoc, seqs)
+		if err != nil || len(out) != len(msg) {
+			t.Fatalf("AppendMsgMessageWithSequences reuse: len=%d err=%v", len(out), err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("AppendMsgMessageWithSequences with pre-sized dst allocs=%.2f want 0", allocs)
+	}
+}

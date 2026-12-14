@@ -43,9 +43,28 @@ const (
 	defaultInsertCoalescingIdleTTL = 30 * time.Second
 	maxRetainedWireReadBuffer      = 4 << 20
 	maxRetainedWireWriteBuffer     = 1 << 20
+	maxRetainedMsgScratchDocs      = 16384
+	maxRetainedMsgScratchSeqs      = 16
 	defaultWireReadBufferSize      = 32 * 1024
 	maxCoalescedWireResponses      = 64
 )
+
+var msgScratchPool = sync.Pool{
+	New: func() any {
+		return &wire.MsgScratch{}
+	},
+}
+
+func releaseMsgScratch(scratch *wire.MsgScratch) {
+	if scratch == nil {
+		return
+	}
+	scratch.Reset()
+	if cap(scratch.Documents) > maxRetainedMsgScratchDocs || cap(scratch.Sequences) > maxRetainedMsgScratchSeqs {
+		return
+	}
+	msgScratchPool.Put(scratch)
+}
 
 var (
 	errServerClosed       = errors.New("mongo gateway server is closed")
@@ -898,7 +917,9 @@ func (s *Server) handleMsgInto(ctx context.Context, dst []byte, h wire.Header, b
 }
 
 func (s *Server) handleMsgIntoWithID(ctx context.Context, dst []byte, h wire.Header, body []byte, cursorOwner int64, nextRespID *int32) (response []byte, retainRequestBody bool, err error) {
-	msg, err := wire.ParseMsg(body)
+	msgScratch := msgScratchPool.Get().(*wire.MsgScratch)
+	defer releaseMsgScratch(msgScratch)
+	msg, err := wire.ParseMsgInto(body, msgScratch)
 	if err != nil {
 		return nil, false, err
 	}
@@ -979,7 +1000,12 @@ func (s *Server) handleMsgIntoWithID(ctx context.Context, dst []byte, h wire.Hea
 		return nil, retainRequestBody, nil
 	}
 	base := len(dst)
-	msgResponse, err := wire.AppendMsgMessage(dst, s.nextResponseIDForConn(nextRespID), h.RequestID, 0, response)
+	var msgResponse []byte
+	if name == "insert" {
+		msgResponse, err = wire.AppendTrustedMsgMessage(dst, s.nextResponseIDForConn(nextRespID), h.RequestID, 0, response)
+	} else {
+		msgResponse, err = wire.AppendMsgMessage(dst, s.nextResponseIDForConn(nextRespID), h.RequestID, 0, response)
+	}
 	if err != nil || len(msgResponse)-base <= int(s.maxMessageLength()) {
 		return msgResponse, retainRequestBody, err
 	}

@@ -66,6 +66,52 @@ func (s *Server) insertResponseWithJournal(ctx context.Context, command wire.Doc
 	return s.insertResponseWithJournalOwned(ctx, command, sequences, journal, 0, nil)
 }
 
+const (
+	maxRetainedInsertScratchDocs     = 16384
+	maxRetainedInsertScratchKeyBytes = 2 << 20 // 2 MiB
+)
+
+type insertBatchScratch struct {
+	documents []wire.Document
+	ids       [][]byte
+	stored    [][]byte
+	keyArena  []byte
+}
+
+var insertBatchScratchPool = sync.Pool{
+	New: func() any {
+		return &insertBatchScratch{}
+	},
+}
+
+func releaseInsertBatchScratch(s *insertBatchScratch) {
+	if s == nil {
+		return
+	}
+	// Clear every populated slice header so pooled scratch never retains
+	// pointers to detached wire bodies (consumedBody == true) or temporary keys.
+	clear(s.documents)
+	s.documents = s.documents[:0]
+	clear(s.ids)
+	s.ids = s.ids[:0]
+	clear(s.stored)
+	s.stored = s.stored[:0]
+	s.keyArena = s.keyArena[:0]
+	if cap(s.documents) > maxRetainedInsertScratchDocs {
+		s.documents = nil
+	}
+	if cap(s.ids) > maxRetainedInsertScratchDocs {
+		s.ids = nil
+	}
+	if cap(s.stored) > maxRetainedInsertScratchDocs {
+		s.stored = nil
+	}
+	if cap(s.keyArena) > maxRetainedInsertScratchKeyBytes {
+		s.keyArena = nil
+	}
+	insertBatchScratchPool.Put(s)
+}
+
 func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wire.Document, sequences []wire.DocumentSequence, journal *standaloneOperationJournalOutcome, ownedBackingBytes uint64, consumedBody *bool) (wire.Document, error) {
 	if provider, ok := s.clusterRoutedCRUDProvider(); ok {
 		return s.clusterRoutedInsertResponse(ctx, provider, command, sequences)
@@ -79,19 +125,24 @@ func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wir
 	if doc, rejected, err := rejectTransactionalCommand(command, "insert"); rejected {
 		return doc, err
 	}
-	collection, err := commandString(command, "insert")
+	collectionBytes, err := commandStringBytes(command, "insert")
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
-	db, err := commandString(command, "$db")
+	dbBytes, err := commandStringBytes(command, "$db")
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
-	name, err := gatewayCollectionName(db, collection)
+	name, err := s.resolveGatewayCollectionNameBytes(dbBytes, collectionBytes)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	documents, err := commandDocuments(command, sequences, "documents")
+	scratch := insertBatchScratchPool.Get().(*insertBatchScratch)
+	defer releaseInsertBatchScratch(scratch)
+	documents, usedScratchDocs, err := commandDocumentsInto(command, sequences, "documents", scratch.documents[:0])
+	if usedScratchDocs && documents != nil {
+		scratch.documents = documents
+	}
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
@@ -102,8 +153,8 @@ func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wir
 	if len(documents) > defaultMaxWriteBatchSize {
 		return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway insert exceeds maxWriteBatchSize %d", defaultMaxWriteBatchSize))
 	}
-	budget, err := s.newMongoWriteBudgetForCommand(ctx, command)
-	if err != nil {
+	var budget mongoWriteBudget
+	if err := s.initMongoWriteBudgetForCommand(&budget, ctx, command); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	if err := budget.ensureMinimumResponse(); err != nil {
@@ -118,7 +169,11 @@ func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wir
 	} else if !errors.Is(err, collections.ErrCollectionNotFound) {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	ids, stored, allFromBody, err := prepareInsertDocumentsWithAliasing(documents, format)
+	var prepScratch *insertBatchScratch
+	if len(documents) > 1 {
+		prepScratch = scratch
+	}
+	ids, stored, allFromBody, err := prepareInsertDocumentsWithAliasingInto(documents, format, prepScratch)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
@@ -143,17 +198,17 @@ func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wir
 		// Auto-create has a catalog effect outside the insert publication.
 		journal = nil
 		if s.mongoWriteBeforeFirstCreateHook != nil {
-			s.mongoWriteBeforeFirstCreateHook(budget)
+			s.mongoWriteBeforeFirstCreateHook(&budget)
 		}
 		if err := budget.checkDeadline(); err != nil {
-			return mongoInsertPreMutationWriteErrorResponse(budget, 0, err)
+			return mongoInsertPreMutationWriteErrorResponse(&budget, 0, err)
 		}
 		col, releaseColdCollection, err = s.openOrCreateCollectionForFirstWrite(name)
 		if err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
 		if actualFormat := col.MetaView().Options.DocumentFormat; actualFormat != format {
-			ids, stored, allFromBody, err = prepareInsertDocumentsWithAliasing(documents, actualFormat)
+			ids, stored, allFromBody, err = prepareInsertDocumentsWithAliasingInto(documents, actualFormat, prepScratch)
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
@@ -164,7 +219,7 @@ func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wir
 			format = actualFormat
 		}
 	}
-	return s.runMongoInsertCommandWithJournalOwned(name, col, format, ids, stored, ordered, budget, journal, ownedBackingBytes, consumedBody)
+	return s.runMongoInsertCommandWithJournalOwned(name, col, format, ids, stored, ordered, &budget, journal, ownedBackingBytes, consumedBody)
 }
 
 // runMongoInsertCommand applies a fully parsed insert command.  A native
@@ -492,12 +547,37 @@ func prepareInsertDocuments(documents []wire.Document, format collections.Docume
 // batch with no generated _id re-marshaling), so callers can safely decide
 // whether the shared request body can be adopted zero-copy under COW budget.
 func prepareInsertDocumentsWithAliasing(documents []wire.Document, format collections.DocumentFormat) ([][]byte, [][]byte, bool, error) {
-	ids := make([][]byte, len(documents))
-	stored := make([][]byte, len(documents))
-	if format == collections.DocumentFormatBSON && len(documents) > 1 {
-		// Pack all primary keys into a single contiguous arena (1 allocation
-		// instead of N) and fast-path first-element _id lookup.
+	return prepareInsertDocumentsWithAliasingInto(documents, format, nil)
+}
+
+func prepareInsertDocumentsWithAliasingInto(documents []wire.Document, format collections.DocumentFormat, scratch *insertBatchScratch) ([][]byte, [][]byte, bool, error) {
+	n := len(documents)
+	var ids, stored [][]byte
+	if scratch != nil {
+		if cap(scratch.ids) < n {
+			scratch.ids = make([][]byte, n)
+		} else {
+			scratch.ids = scratch.ids[:n]
+		}
+		if cap(scratch.stored) < n {
+			scratch.stored = make([][]byte, n)
+		} else {
+			scratch.stored = scratch.stored[:n]
+		}
+		ids = scratch.ids
+		stored = scratch.stored
+	} else {
+		ids = make([][]byte, n)
+		stored = make([][]byte, n)
+	}
+	if format == collections.DocumentFormatBSON && n > 1 {
+		// Pack all primary keys into a single contiguous arena (reusing
+		// scratch.keyArena when provided) and fast-path first-element _id lookup.
 		var keyArena []byte
+		if scratch != nil {
+			keyArena = scratch.keyArena[:0]
+		}
+		keyArenaSized := false
 		allFromBody := true
 		for i, doc := range documents {
 			raw := bson.Raw(doc)
@@ -505,11 +585,17 @@ func prepareInsertDocumentsWithAliasing(documents []wire.Document, format collec
 			if id.IsZero() {
 				var decoded bson.D
 				if err := bson.Unmarshal(raw, &decoded); err != nil {
+					if scratch != nil {
+						scratch.keyArena = keyArena[:0]
+					}
 					return nil, nil, false, err
 				}
 				decoded = append(bson.D{{Key: "_id", Value: bson.NewObjectID()}}, decoded...)
 				encoded, err := bson.Marshal(decoded)
 				if err != nil {
+					if scratch != nil {
+						scratch.keyArena = keyArena[:0]
+					}
 					return nil, nil, false, err
 				}
 				raw = bson.Raw(encoded)
@@ -517,26 +603,42 @@ func prepareInsertDocumentsWithAliasing(documents []wire.Document, format collec
 				allFromBody = false
 			}
 			if id.IsZero() {
+				if scratch != nil {
+					scratch.keyArena = keyArena[:0]
+				}
 				return nil, nil, false, errors.New("Mongo document _id is required")
 			}
 			if id.Type == bson.TypeArray {
+				if scratch != nil {
+					scratch.keyArena = keyArena[:0]
+				}
 				return nil, nil, false, errors.New("Mongo document _id cannot be an array")
 			}
 			if err := id.Validate(); err != nil {
+				if scratch != nil {
+					scratch.keyArena = keyArena[:0]
+				}
 				return nil, nil, false, err
 			}
-			if keyArena == nil {
+			if !keyArenaSized {
 				estPerKey := len(id.Value) + 2
 				if estPerKey < 16 {
 					estPerKey = 16
 				}
-				keyArena = make([]byte, 0, len(documents)*estPerKey)
+				need := n * estPerKey
+				if cap(keyArena) < need {
+					keyArena = make([]byte, 0, need)
+				}
+				keyArenaSized = true
 			}
 			start := len(keyArena)
 			keyArena = append(keyArena, primaryKeyPrefixBSONValue, byte(id.Type))
 			keyArena = append(keyArena, id.Value...)
 			ids[i] = keyArena[start:len(keyArena):len(keyArena)]
 			stored[i] = raw
+		}
+		if scratch != nil {
+			scratch.keyArena = keyArena
 		}
 		return ids, stored, allFromBody, nil
 	}
@@ -7035,18 +7137,38 @@ func marshalUpdateResponseWithWriteErrors(matched, modified int32, upserted []mo
 	return marshalWriteErrorsResponse(response, writeErrors)
 }
 
+// insertOKResponseTemplate is the exact 24-byte BSON encoding of
+// {"ok": 1.0, "n": int32(0)}, where the int32 count occupies bytes [19:23].
+var insertOKResponseTemplate = [24]byte{
+	24, 0, 0, 0, // document length = 24
+	0x01, 'o', 'k', 0, // double "ok"
+	0, 0, 0, 0, 0, 0, 0xf0, 0x3f, // 1.0
+	0x10, 'n', 0, // int32 "n"
+	0, 0, 0, 0, // count (little-endian int32)
+	0, // document terminator
+}
+
+func marshalInsertOKResponse(count int32) wire.Document {
+	buf := insertOKResponseTemplate
+	binary.LittleEndian.PutUint32(buf[19:23], uint32(count))
+	return wire.Document(buf[:])
+}
+
 func marshalDeleteResponse(deleted int32) (wire.Document, error) {
-	return marshalDocument(bson.D{
-		{Key: "ok", Value: 1.0},
-		{Key: "n", Value: deleted},
-	})
+	return marshalInsertOKResponse(deleted), nil
 }
 
 func marshalInsertResponseWithWriteErrors(inserted int32, writeErrors []mongoWriteError) (wire.Document, error) {
+	if len(writeErrors) == 0 {
+		return marshalInsertOKResponse(inserted), nil
+	}
 	return marshalWriteErrorsResponse(bson.D{{Key: "ok", Value: 1.0}, {Key: "n", Value: inserted}}, writeErrors)
 }
 
 func marshalDeleteResponseWithWriteErrors(deleted int32, writeErrors []mongoWriteError) (wire.Document, error) {
+	if len(writeErrors) == 0 {
+		return marshalInsertOKResponse(deleted), nil
+	}
 	return marshalWriteErrorsResponse(bson.D{{Key: "ok", Value: 1.0}, {Key: "n", Value: deleted}}, writeErrors)
 }
 
@@ -8507,6 +8629,10 @@ func databaseNameFilter(filter wire.Document) (string, error) {
 }
 
 func commandDocumentArray(doc wire.Document, key string) ([]wire.Document, error) {
+	return commandDocumentArrayInto(doc, key, nil)
+}
+
+func commandDocumentArrayInto(doc wire.Document, key string, dst []wire.Document) ([]wire.Document, error) {
 	value := bson.Raw(doc).Lookup(key)
 	if value.IsZero() {
 		return nil, fmt.Errorf("Mongo command missing %q", key)
@@ -8540,7 +8666,12 @@ func commandDocumentArray(doc wire.Document, key string) ([]wire.Document, error
 	} else if capHint > 16384 {
 		capHint = 16384
 	}
-	out := make([]wire.Document, 0, capHint)
+	var out []wire.Document
+	if cap(dst) >= capHint {
+		out = dst[:0]
+	} else {
+		out = make([]wire.Document, 0, capHint)
+	}
 	for i := 0; len(rem) > 0; i++ {
 		// Fast path for well-formed array of embedded documents (type 0x03).
 		if rem[0] == byte(bson.TypeEmbeddedDocument) {
@@ -8562,17 +8693,17 @@ func commandDocumentArray(doc wire.Document, key string) ([]wire.Document, error
 		if !ok {
 			// Fall back to standard array.Values() for exact error reporting.
 			if _, err := array.Values(); err != nil {
-				return nil, err
+				return out, err
 			}
-			return nil, fmt.Errorf("Mongo command field %q[%d] is malformed", key, i)
+			return out, fmt.Errorf("Mongo command field %q[%d] is malformed", key, i)
 		}
 		val := elem.Value()
 		if bson.Type(val.Type) != bson.TypeEmbeddedDocument {
-			return nil, fmt.Errorf("Mongo command field %q[%d] must be a document", key, i)
+			return out, fmt.Errorf("Mongo command field %q[%d] must be a document", key, i)
 		}
 		docBytes, ok := val.DocumentOK()
 		if !ok {
-			return nil, fmt.Errorf("Mongo command field %q[%d] must be a document", key, i)
+			return out, fmt.Errorf("Mongo command field %q[%d] must be a document", key, i)
 		}
 		out = append(out, wire.Document(docBytes))
 		rem = next
@@ -8581,24 +8712,32 @@ func commandDocumentArray(doc wire.Document, key string) ([]wire.Document, error
 }
 
 func commandDocuments(doc wire.Document, sequences []wire.DocumentSequence, key string) ([]wire.Document, error) {
+	docs, _, err := commandDocumentsInto(doc, sequences, key, nil)
+	return docs, err
+}
+
+func commandDocumentsInto(doc wire.Document, sequences []wire.DocumentSequence, key string, dst []wire.Document) ([]wire.Document, bool, error) {
 	var sequenceDocs []wire.Document
+	foundSequence := false
 	for _, seq := range sequences {
 		if seq.Identifier != key {
 			continue
 		}
-		if sequenceDocs != nil {
-			return nil, fmt.Errorf("Mongo command contains multiple %q document sequences", key)
+		if foundSequence {
+			return nil, false, fmt.Errorf("Mongo command contains multiple %q document sequences", key)
 		}
+		foundSequence = true
 		sequenceDocs = seq.Documents
 	}
 	arrayValue := bson.Raw(doc).Lookup(key)
-	if sequenceDocs != nil {
+	if foundSequence {
 		if !arrayValue.IsZero() {
-			return nil, fmt.Errorf("Mongo command contains both %q array and document sequence", key)
+			return nil, false, fmt.Errorf("Mongo command contains both %q array and document sequence", key)
 		}
-		return sequenceDocs, nil
+		return sequenceDocs, false, nil
 	}
-	return commandDocumentArray(doc, key)
+	docs, err := commandDocumentArrayInto(doc, key, dst)
+	return docs, true, err
 }
 
 func idEqualityFilterValue(filter wire.Document, commandName string) (bson.RawValue, error) {

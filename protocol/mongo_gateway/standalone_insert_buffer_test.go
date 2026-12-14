@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
+	"net"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	treedb "treedb.dev"
@@ -232,5 +236,227 @@ func TestStandaloneInsertReadBufferFence(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestMarshalInsertOKResponseMatchesBSONMarshal(t *testing.T) {
+	for _, n := range []int32{0, 1, 42, 2500, 10000, 100000, math.MaxInt32} {
+		got := marshalInsertOKResponse(n)
+		want, err := bson.Marshal(bson.D{{Key: "ok", Value: 1.0}, {Key: "n", Value: n}})
+		if err != nil {
+			t.Fatalf("bson.Marshal(%d): %v", n, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("n=%d got=%x want=%x", n, []byte(got), want)
+		}
+	}
+}
+
+func TestStandaloneBulkInsertConcurrentReadBack(t *testing.T) {
+	for _, workers := range []int{8, 16} {
+		t.Run(fmt.Sprintf("w=%d", workers), func(t *testing.T) {
+			const (
+				batchesPerWorker = 2
+				docsPerBatch     = 300 // >= 256 so zero-copy consumedBody ownership activates
+			)
+			if testing.Short() && workers == 16 {
+				t.Skip("skipping w=16 in -short mode")
+			}
+
+			dir := t.TempDir()
+			opts := StandaloneOptions{
+				Dir:                      dir,
+				Profile:                  treedb.ProfileCommandWALRelaxed,
+				DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			}
+			s, err := OpenStandaloneServer(opts)
+			if err != nil {
+				t.Fatalf("OpenStandaloneServer: %v", err)
+			}
+			defer func() {
+				if s != nil {
+					if closeErr := s.Close(); closeErr != nil {
+						t.Errorf("Close: %v", closeErr)
+					}
+				}
+			}()
+			if _, err := s.Collections.CreateCollection(&collections.CollectionMeta{
+				Name:    "app.bulk_rows",
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("net.Listen: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			serveErrCh := make(chan error, 1)
+			go func() {
+				serveErrCh <- s.Server.Serve(ctx, ln)
+			}()
+
+			totalDocs := workers * batchesPerWorker * docsPerBatch
+			expectedIDs := make([]string, totalDocs)
+			expectedDocs := make([]wire.Document, totalDocs)
+
+			// Pre-build frames per worker: mix OP_MSG document sequences and inline
+			// documents arrays, plus variable-length _ids to exercise keyArena growth.
+			workerFrames := make([][][]byte, workers)
+			for w := 0; w < workers; w++ {
+				workerFrames[w] = make([][]byte, batchesPerWorker)
+				for bIdx := 0; bIdx < batchesPerWorker; bIdx++ {
+					docs := make([]wire.Document, docsPerBatch)
+					for j := 0; j < docsPerBatch; j++ {
+						globalIdx := (w*batchesPerWorker+bIdx)*docsPerBatch + j
+						var id string
+						if j == docsPerBatch-1 {
+							// Longer _id near end of batch exercises keyArena growth.
+							id = fmt.Sprintf("w%02d-b%02d-long-identifier-%s-%06d", w, bIdx, strings.Repeat("k", 48), globalIdx)
+						} else {
+							id = fmt.Sprintf("w%02d-b%02d-%06d", w, bIdx, globalIdx)
+						}
+						payload := fmt.Sprintf("payload-worker-%02d-batch-%02d-row-%06d-%s", w, bIdx, globalIdx, strings.Repeat("v", 128))
+						doc := mustDocument(t, bson.D{
+							{Key: "_id", Value: id},
+							{Key: "worker", Value: int32(w)},
+							{Key: "seq", Value: int32(globalIdx)},
+							{Key: "payload", Value: payload},
+						})
+						expectedIDs[globalIdx] = id
+						expectedDocs[globalIdx] = doc
+						docs[j] = doc
+					}
+					reqID := int32(w*1000 + bIdx + 1)
+					if (w+bIdx)%2 == 0 {
+						cmd := mustDocument(t, bson.D{
+							{Key: "insert", Value: "bulk_rows"},
+							{Key: "$db", Value: "app"},
+							{Key: "ordered", Value: false},
+						})
+						frame, err := wire.AppendMsgMessageWithSequences(nil, reqID, 0, 0, cmd, []wire.DocumentSequence{
+							{Identifier: "documents", Documents: docs},
+						})
+						if err != nil {
+							t.Fatalf("AppendMsgMessageWithSequences: %v", err)
+						}
+						workerFrames[w][bIdx] = frame
+					} else {
+						arr := make(bson.A, len(docs))
+						for j, d := range docs {
+							arr[j] = bson.Raw(d)
+						}
+						cmd := mustDocument(t, bson.D{
+							{Key: "insert", Value: "bulk_rows"},
+							{Key: "documents", Value: arr},
+							{Key: "$db", Value: "app"},
+							{Key: "ordered", Value: false},
+						})
+						frame, err := wire.AppendMsgMessage(nil, reqID, 0, 0, cmd)
+						if err != nil {
+							t.Fatalf("AppendMsgMessage: %v", err)
+						}
+						workerFrames[w][bIdx] = frame
+					}
+				}
+			}
+
+			var wg sync.WaitGroup
+			errCh := make(chan error, workers)
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(wid int) {
+					defer wg.Done()
+					conn, err := net.Dial("tcp", ln.Addr().String())
+					if err != nil {
+						errCh <- err
+						return
+					}
+					defer conn.Close()
+					for bIdx, frame := range workerFrames[wid] {
+						if err := writeFull(conn, frame); err != nil {
+							errCh <- fmt.Errorf("w=%d b=%d write: %w", wid, bIdx, err)
+							return
+						}
+						h, body, err := wire.ReadMessage(conn, wire.DefaultMaxMessageLength)
+						if err != nil {
+							errCh <- fmt.Errorf("w=%d b=%d read: %w", wid, bIdx, err)
+							return
+						}
+						if h.OpCode != wire.OpMsg {
+							errCh <- fmt.Errorf("w=%d b=%d opcode=%d", wid, bIdx, h.OpCode)
+							return
+						}
+						msg, err := wire.ParseMsg(body)
+						if err != nil {
+							errCh <- fmt.Errorf("w=%d b=%d parse: %w", wid, bIdx, err)
+							return
+						}
+						if !mongoCommandResponseOK(msg.Body) {
+							errCh <- fmt.Errorf("w=%d b=%d not ok: %s", wid, bIdx, bson.Raw(msg.Body))
+							return
+						}
+						if n, ok := bson.Raw(msg.Body).Lookup("n").Int32OK(); !ok || n != docsPerBatch {
+							errCh <- fmt.Errorf("w=%d b=%d n=%d want %d", wid, bIdx, n, docsPerBatch)
+							return
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			cancel()
+			_ = ln.Close()
+			<-serveErrCh
+
+			// Exercise GC while COW memtable still owns detached wire bodies, then
+			// verify every inserted document before and after checkpoint + reopen.
+			runtime.GC()
+
+			verifyAll := func(phase string, srv *StandaloneServer) {
+				t.Helper()
+				col, err := srv.Collections.OpenCollection("app.bulk_rows")
+				if err != nil {
+					t.Fatalf("%s OpenCollection: %v", phase, err)
+				}
+				for i, id := range expectedIDs {
+					key, err := encodePrimaryKey(bson.Raw(expectedDocs[i]).Lookup("_id"))
+					if err != nil {
+						t.Fatalf("%s encode key %q: %v", phase, id, err)
+					}
+					got, err := col.Get(key)
+					if err != nil {
+						t.Fatalf("%s Get(%q): %v", phase, id, err)
+					}
+					if !bytes.Equal(got, expectedDocs[i]) {
+						t.Fatalf("%s row %d (%q) byte mismatch: got len=%d want len=%d", phase, i, id, len(got), len(expectedDocs[i]))
+					}
+				}
+			}
+
+			verifyAll("pre-checkpoint", s)
+			if err := s.Collections.CheckpointStorage(); err != nil {
+				t.Fatalf("CheckpointStorage: %v", err)
+			}
+			verifyAll("post-checkpoint", s)
+			if err := s.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			s = nil
+			reopened, err := OpenStandaloneServer(opts)
+			if err != nil {
+				t.Fatalf("reopen OpenStandaloneServer: %v", err)
+			}
+			s = reopened
+			verifyAll("post-reopen", s)
+		})
 	}
 }

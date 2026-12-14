@@ -1,10 +1,14 @@
 package collections
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"runtime"
+	"slices"
 	"sync"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
@@ -174,113 +178,406 @@ func validateBSONDocumentFast(doc []byte, depth int) bool {
 	return true
 }
 
+type bsonScannedField struct {
+	valStart uint32
+	valEnd   uint32
+	elemType byte
+}
+
+func readBSONValueLenFast(elemType byte, doc []byte, vStart, end int) (int, bool) {
+	var vLen int
+	switch bson.Type(elemType) {
+	case bson.TypeDouble, bson.TypeDateTime, bson.TypeTimestamp, bson.TypeInt64:
+		vLen = 8
+	case bson.TypeInt32:
+		vLen = 4
+	case bson.TypeBoolean:
+		vLen = 1
+	case bson.TypeNull, bson.TypeUndefined, bson.TypeMinKey, bson.TypeMaxKey:
+		vLen = 0
+	case bson.TypeObjectID:
+		vLen = 12
+	case bson.TypeDecimal128:
+		vLen = 16
+	case bson.TypeString, bson.TypeJavaScript, bson.TypeSymbol:
+		if end-vStart < 4 {
+			return 0, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(doc[vStart : vStart+4])))
+		if n < 1 || n > end-vStart-4 {
+			return 0, false
+		}
+		vLen = 4 + n
+	case bson.TypeEmbeddedDocument, bson.TypeArray:
+		if end-vStart < 4 {
+			return 0, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(doc[vStart : vStart+4])))
+		if n < 5 {
+			return 0, false
+		}
+		vLen = n
+	case bson.TypeBinary:
+		if end-vStart < 5 {
+			return 0, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(doc[vStart : vStart+4])))
+		if n < 0 || n > end-vStart-5 {
+			return 0, false
+		}
+		vLen = 5 + n
+	default:
+		return 0, false
+	}
+	if vLen < 0 || vLen > end-vStart {
+		return 0, false
+	}
+	return vLen, true
+}
+
 func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []indexRuntime, opts collectionOptions, encoder *indexEncodeArena) (orderedDocumentIndexState, error) {
 	raw := bson.Raw(document)
 	state := encoder.appendState(len(runtimes))
-	if len(runtimes) >= 1 && len(runtimes) <= 64 && len(document) >= 5 && document[len(document)-1] == 0 && encoder.bsonFieldPlan.ensure(runtimes) {
-		var values [64]bson.RawValue
+	if len(runtimes) >= 1 && len(runtimes) <= 64 && len(document) >= 5 && len(document) <= math.MaxInt32 && document[len(document)-1] == 0 && encoder.bsonFieldPlan.ensure(runtimes) {
+		var values [64]bsonScannedField
 		var foundMask uint64
 		foundCount := 0
-		rem := document[4 : len(document)-1]
+		plan := &encoder.bsonFieldPlan
+		pos := 4
+		end := len(document) - 1
 		parsedOK := true
-		if encoder.bsonFieldPlan.useHash {
-			buckets := &encoder.bsonFieldPlan.buckets
-			next := &encoder.bsonFieldPlan.next
-			for len(rem) > 0 && foundCount < len(runtimes) {
-				elemType, keyBytes, valBytes, nextRem, ok := readBSONElementFast(rem)
-				if !ok {
-					parsedOK = false
-					break
-				}
-				rem = nextRem
-				keyLen := len(keyBytes)
-				h := bsonFieldKeyHashBytes(keyBytes) & 127
-				for i := buckets[h]; i >= 0; i = next[i] {
-					bit := uint64(1) << uint(i)
-					if foundMask&bit != 0 {
-						continue
+
+		// Homogeneous field-order fast path: match expected field sequence directly
+		// at its known length/NUL offset without scanning CStrings or hashing keys.
+		if plan.orderReady {
+			orderLen := plan.orderLen
+			for elemIdx := 0; elemIdx < orderLen && pos < end && foundCount < len(runtimes); elemIdx++ {
+				rtIdx := plan.orderRuntimeIdx[elemIdx]
+				if rtIdx >= 0 {
+					expected := plan.fieldNames[rtIdx]
+					if len(expected) >= end-pos-1 {
+						break
 					}
-					target := runtimes[i].path[0]
-					if keyLen == len(target) && string(keyBytes) == target {
-						values[i] = bson.RawValue{Type: bson.Type(elemType), Value: valBytes}
-						foundMask |= bit
-						foundCount++
+					kEnd := pos + 1 + len(expected)
+					if document[kEnd] != 0 || string(document[pos+1:kEnd]) != expected {
+						break
 					}
-				}
-			}
-		} else if len(runtimes) == 1 {
-			target := runtimes[0].path[0]
-			targetLen := len(target)
-			for len(rem) > 0 {
-				elemType, keyBytes, valBytes, nextRem, ok := readBSONElementFast(rem)
-				if !ok {
-					parsedOK = false
-					break
-				}
-				rem = nextRem
-				if len(keyBytes) == targetLen && string(keyBytes) == target {
-					values[0] = bson.RawValue{Type: bson.Type(elemType), Value: valBytes}
-					foundMask = 1
-					break
-				}
-			}
-		} else {
-			for len(rem) > 0 && foundCount < len(runtimes) {
-				elemType, keyBytes, valBytes, nextRem, ok := readBSONElementFast(rem)
-				if !ok {
-					parsedOK = false
-					break
-				}
-				rem = nextRem
-				keyLen := len(keyBytes)
-				for i, runtime := range runtimes {
-					bit := uint64(1) << uint(i)
-					if foundMask&bit != 0 {
-						continue
+					elemType := document[pos]
+					vStart := kEnd + 1
+					vLen, ok := readBSONValueLenFast(elemType, document, vStart, end)
+					if !ok {
+						break
 					}
-					target := runtime.path[0]
-					if keyLen == len(target) && string(keyBytes) == target {
-						values[i] = bson.RawValue{Type: bson.Type(elemType), Value: valBytes}
-						foundMask |= bit
-						foundCount++
+					vEnd := vStart + vLen
+					values[rtIdx] = bsonScannedField{
+						valStart: uint32(vStart),
+						valEnd:   uint32(vEnd),
+						elemType: elemType,
 					}
+					foundMask |= uint64(1) << uint(rtIdx)
+					foundCount++
+					pos = vEnd
+				} else {
+					off := int(plan.orderKeyOff[elemIdx])
+					kLen := int(plan.orderKeyLen[elemIdx])
+					if kLen >= end-pos-1 {
+						break
+					}
+					kEnd := pos + 1 + kLen
+					if document[kEnd] != 0 || !bytes.Equal(document[pos+1:kEnd], plan.orderKeyBuf[off:off+kLen]) {
+						break
+					}
+					vStart := kEnd + 1
+					vLen, ok := readBSONValueLenFast(document[pos], document, vStart, end)
+					if !ok {
+						break
+					}
+					pos = vStart + vLen
 				}
 			}
 		}
+
+		if pos < end && foundCount < len(runtimes) {
+			canLearn := !plan.orderReady && plan.uniqueFields
+			recLen := 0
+			recBufLen := 0
+			if plan.useHash {
+				buckets := &plan.buckets
+				next := &plan.next
+				fieldNames := &plan.fieldNames
+				for pos < end && foundCount < len(runtimes) {
+					if end-pos < 2 {
+						parsedOK = false
+						break
+					}
+					elemType := document[pos]
+					kStart := pos + 1
+					kEnd := kStart
+					for kEnd < end && document[kEnd] != 0 {
+						kEnd++
+					}
+					if kEnd >= end {
+						parsedOK = false
+						break
+					}
+					vStart := kEnd + 1
+					vLen, ok := readBSONValueLenFast(elemType, document, vStart, end)
+					if !ok {
+						parsedOK = false
+						break
+					}
+					vEnd := vStart + vLen
+					keyBytes := document[kStart:kEnd]
+					keyLen := len(keyBytes)
+					h := bsonFieldKeyHashBytes(keyBytes) & 127
+					matchedIdx := -1
+					dupIndexed := false
+					for i := buckets[h]; i >= 0; i = next[i] {
+						target := fieldNames[i]
+						if keyLen == len(target) && string(keyBytes) == target {
+							bit := uint64(1) << uint(i)
+							if foundMask&bit != 0 {
+								dupIndexed = true
+								continue
+							}
+							values[i] = bsonScannedField{
+								valStart: uint32(vStart),
+								valEnd:   uint32(vEnd),
+								elemType: elemType,
+							}
+							foundMask |= bit
+							foundCount++
+							matchedIdx = int(i)
+						}
+					}
+					if canLearn {
+						if dupIndexed {
+							canLearn = false
+						} else if matchedIdx >= 0 {
+							if recLen < len(plan.orderRuntimeIdx) {
+								plan.orderRuntimeIdx[recLen] = int8(matchedIdx)
+								recLen++
+							} else {
+								canLearn = false
+							}
+						} else if recLen < len(plan.orderRuntimeIdx) && keyLen <= len(plan.orderKeyBuf)-recBufLen {
+							plan.orderRuntimeIdx[recLen] = -1
+							plan.orderKeyOff[recLen] = uint16(recBufLen)
+							plan.orderKeyLen[recLen] = uint16(keyLen)
+							copy(plan.orderKeyBuf[recBufLen:], keyBytes)
+							recBufLen += keyLen
+							recLen++
+						} else {
+							canLearn = false
+						}
+					}
+					pos = vEnd
+				}
+			} else if len(runtimes) == 1 {
+				target := plan.fieldNames[0]
+				targetLen := len(target)
+				for pos < end {
+					if end-pos < 2 {
+						parsedOK = false
+						break
+					}
+					elemType := document[pos]
+					kStart := pos + 1
+					kEnd := kStart
+					for kEnd < end && document[kEnd] != 0 {
+						kEnd++
+					}
+					if kEnd >= end {
+						parsedOK = false
+						break
+					}
+					vStart := kEnd + 1
+					vLen, ok := readBSONValueLenFast(elemType, document, vStart, end)
+					if !ok {
+						parsedOK = false
+						break
+					}
+					vEnd := vStart + vLen
+					keyBytes := document[kStart:kEnd]
+					if len(keyBytes) == targetLen && string(keyBytes) == target {
+						values[0] = bsonScannedField{
+							valStart: uint32(vStart),
+							valEnd:   uint32(vEnd),
+							elemType: elemType,
+						}
+						foundMask = 1
+						foundCount = 1
+						if canLearn && recLen < len(plan.orderRuntimeIdx) {
+							plan.orderRuntimeIdx[recLen] = 0
+							recLen++
+						} else {
+							canLearn = false
+						}
+						break
+					}
+					if canLearn {
+						if recLen < len(plan.orderRuntimeIdx) && len(keyBytes) <= len(plan.orderKeyBuf)-recBufLen {
+							plan.orderRuntimeIdx[recLen] = -1
+							plan.orderKeyOff[recLen] = uint16(recBufLen)
+							plan.orderKeyLen[recLen] = uint16(len(keyBytes))
+							copy(plan.orderKeyBuf[recBufLen:], keyBytes)
+							recBufLen += len(keyBytes)
+							recLen++
+						} else {
+							canLearn = false
+						}
+					}
+					pos = vEnd
+				}
+			} else {
+				fieldNames := &plan.fieldNames
+				for pos < end && foundCount < len(runtimes) {
+					if end-pos < 2 {
+						parsedOK = false
+						break
+					}
+					elemType := document[pos]
+					kStart := pos + 1
+					kEnd := kStart
+					for kEnd < end && document[kEnd] != 0 {
+						kEnd++
+					}
+					if kEnd >= end {
+						parsedOK = false
+						break
+					}
+					vStart := kEnd + 1
+					vLen, ok := readBSONValueLenFast(elemType, document, vStart, end)
+					if !ok {
+						parsedOK = false
+						break
+					}
+					vEnd := vStart + vLen
+					keyBytes := document[kStart:kEnd]
+					keyLen := len(keyBytes)
+					matchedIdx := -1
+					dupIndexed := false
+					for i := range runtimes {
+						target := fieldNames[i]
+						if keyLen == len(target) && string(keyBytes) == target {
+							bit := uint64(1) << uint(i)
+							if foundMask&bit != 0 {
+								dupIndexed = true
+								continue
+							}
+							values[i] = bsonScannedField{
+								valStart: uint32(vStart),
+								valEnd:   uint32(vEnd),
+								elemType: elemType,
+							}
+							foundMask |= bit
+							foundCount++
+							matchedIdx = i
+						}
+					}
+					if canLearn {
+						if dupIndexed {
+							canLearn = false
+						} else if matchedIdx >= 0 {
+							if recLen < len(plan.orderRuntimeIdx) {
+								plan.orderRuntimeIdx[recLen] = int8(matchedIdx)
+								recLen++
+							} else {
+								canLearn = false
+							}
+						} else if recLen < len(plan.orderRuntimeIdx) && keyLen <= len(plan.orderKeyBuf)-recBufLen {
+							plan.orderRuntimeIdx[recLen] = -1
+							plan.orderKeyOff[recLen] = uint16(recBufLen)
+							plan.orderKeyLen[recLen] = uint16(keyLen)
+							copy(plan.orderKeyBuf[recBufLen:], keyBytes)
+							recBufLen += keyLen
+							recLen++
+						} else {
+							canLearn = false
+						}
+					}
+					pos = vEnd
+				}
+			}
+			if parsedOK && canLearn && recLen > 0 {
+				plan.orderLen = recLen
+				plan.orderReady = true
+			}
+		}
+
 		if parsedOK {
 			if encoder.admitBuf != nil {
 				const minNumericNeed = 6 + (bsonIndexKeyNumericV2MaxDigits+1)/2
 				need := 0
-				for runtimeIdx, runtime := range runtimes {
+				for runtimeIdx := range runtimes {
 					bit := uint64(1) << uint(runtimeIdx)
 					if foundMask&bit == 0 {
-						if runtime.def.valueType == IndexValueBSONOrderedV2 {
+						if runtimes[runtimeIdx].def.valueType == IndexValueBSONOrderedV2 {
 							need += 16
 						}
 						continue
 					}
-					v := values[runtimeIdx]
-					mult := 2
-					if v.Type == bson.TypeArray {
-						mult = 4
+					f := values[runtimeIdx]
+					valLen := int(f.valEnd - f.valStart)
+					switch bson.Type(f.elemType) {
+					case bson.TypeNull:
+						need += 2
+					case bson.TypeBoolean:
+						need += 3
+					case bson.TypeObjectID:
+						need += 14
+					case bson.TypeDateTime, bson.TypeTimestamp:
+						need += 10
+					case bson.TypeInt32, bson.TypeInt64:
+						need += 32
+					case bson.TypeString:
+						need += 2*valLen + 16
+					case bson.TypeArray:
+						need += max(4*valLen+16, minNumericNeed)
+					default:
+						need += max(2*valLen+16, minNumericNeed)
 					}
-					need += max(mult*len(v.Value)+16, minNumericNeed)
 				}
 				if err := encoder.admitBuf(need); err != nil {
 					return nil, err
 				}
 			}
-			for runtimeIdx, runtime := range runtimes {
+			if cap(encoder.valueRefs)-len(encoder.valueRefs) < len(runtimes) {
+				encoder.valueRefs = slices.Grow(encoder.valueRefs, len(runtimes))
+			}
+			for runtimeIdx := range runtimes {
+				rt := &runtimes[runtimeIdx]
 				bit := uint64(1) << uint(runtimeIdx)
 				if foundMask&bit == 0 {
-					if runtime.def.valueType == IndexValueBSONOrderedV2 {
-						if err := appendBSONIndexValueToState(state, runtimeIdx, runtime, bson.RawValue{}, opts, encoder); err != nil {
+					if rt.def.valueType == IndexValueBSONOrderedV2 {
+						var encoded []byte
+						var err error
+						encoder.buf, encoded, err = appendBSONIndexKeyComponentV2Fast(encoder.buf, 0, nil)
+						if err != nil {
 							return nil, err
 						}
+						refStart := len(encoder.valueRefs)
+						encoder.valueRefs = append(encoder.valueRefs, encoded)
+						state[runtimeIdx] = encoder.valueRefs[refStart : refStart+1 : refStart+1]
 					}
 					continue
 				}
-				if err := appendBSONIndexValueToState(state, runtimeIdx, runtime, values[runtimeIdx], opts, encoder); err != nil {
+				f := values[runtimeIdx]
+				valBytes := document[f.valStart:f.valEnd]
+				elemType := bson.Type(f.elemType)
+				if rt.def.valueType == IndexValueBSONOrderedV2 && elemType != bson.TypeArray {
+					var encoded []byte
+					var err error
+					encoder.buf, encoded, err = appendBSONIndexKeyComponentV2Fast(encoder.buf, elemType, valBytes)
+					if err != nil {
+						return nil, err
+					}
+					refStart := len(encoder.valueRefs)
+					encoder.valueRefs = append(encoder.valueRefs, encoded)
+					state[runtimeIdx] = encoder.valueRefs[refStart : refStart+1 : refStart+1]
+					continue
+				}
+				if err := appendBSONIndexValueToState(state, runtimeIdx, rt, bson.RawValue{Type: elemType, Value: valBytes}, opts, encoder); err != nil {
 					return nil, err
 				}
 			}
@@ -293,8 +590,8 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 			return nil, err
 		}
 	}
-	for runtimeIdx, runtime := range runtimes {
-		if err := appendBSONIndexRuntimeState(raw, state, runtimeIdx, runtime, opts, encoder); err != nil {
+	for runtimeIdx := range runtimes {
+		if err := appendBSONIndexRuntimeState(raw, state, runtimeIdx, runtimes[runtimeIdx], opts, encoder); err != nil {
 			return nil, err
 		}
 	}
@@ -387,7 +684,7 @@ func appendBSONIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, 
 		}
 	}
 	if len(runtime.def.components) > 1 || (len(runtime.def.components) == 1 && runtime.def.components[0].Direction == IndexDirectionDescending) {
-		return appendBSONCompoundIndexRuntimeState(raw, state, runtimeIdx, runtime, opts, encoder)
+		return appendBSONCompoundIndexRuntimeState(raw, state, runtimeIdx, &runtime, opts, encoder)
 	}
 	if len(runtime.path) == 1 {
 		value := raw.Lookup(runtime.path[0])
@@ -397,12 +694,12 @@ func appendBSONIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, 
 			}
 			if value.IsZero() {
 				if runtime.def.valueType == IndexValueBSONOrderedV2 {
-					return appendBSONIndexValueToState(state, runtimeIdx, runtime, bson.RawValue{}, opts, encoder)
+					return appendBSONIndexValueToState(state, runtimeIdx, &runtime, bson.RawValue{}, opts, encoder)
 				}
 				return nil
 			}
 		}
-		return appendBSONIndexValueToState(state, runtimeIdx, runtime, value, opts, encoder)
+		return appendBSONIndexValueToState(state, runtimeIdx, &runtime, value, opts, encoder)
 	}
 	values, found, fromArray, err := bsonIndexValuesForPath(raw, runtime.path)
 	if err != nil {
@@ -413,7 +710,7 @@ func appendBSONIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, 
 			return nil
 		}
 		if runtime.def.valueType == IndexValueBSONOrderedV2 {
-			return appendBSONIndexValueToState(state, runtimeIdx, runtime, bson.RawValue{}, opts, encoder)
+			return appendBSONIndexValueToState(state, runtimeIdx, &runtime, bson.RawValue{}, opts, encoder)
 		}
 		return nil
 	}
@@ -450,7 +747,7 @@ func appendBSONIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, 
 	return nil
 }
 
-func appendBSONCompoundIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, runtimeIdx int, runtime indexRuntime, opts collectionOptions, encoder *indexEncodeArena) error {
+func appendBSONCompoundIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, runtimeIdx int, runtime *indexRuntime, opts collectionOptions, encoder *indexEncodeArena) error {
 	if runtime.def.valueType != IndexValueBSONOrderedV2 {
 		return fmt.Errorf("collections: compound index requires BSON v2 key format")
 	}
@@ -568,47 +865,49 @@ func appendBSONCompoundIndexRuntimeState(raw bson.Raw, state orderedDocumentInde
 	return nil
 }
 
-func appendBSONIndexValueToState(state orderedDocumentIndexState, runtimeIdx int, runtime indexRuntime, value bson.RawValue, opts collectionOptions, encoder *indexEncodeArena) error {
-	if array, ok := value.ArrayOK(); ok {
-		if !runtime.def.multiKey && !opts.allowArrayValuesInIndex {
-			if err := array.Validate(); err != nil {
-				return err
+func appendBSONIndexValueToState(state orderedDocumentIndexState, runtimeIdx int, runtime *indexRuntime, value bson.RawValue, opts collectionOptions, encoder *indexEncodeArena) error {
+	if value.Type == bson.TypeArray {
+		if array, ok := value.ArrayOK(); ok {
+			if !runtime.def.multiKey && !opts.allowArrayValuesInIndex {
+				if err := array.Validate(); err != nil {
+					return err
+				}
+				return fmt.Errorf("collections: array value not allowed for index")
 			}
-			return fmt.Errorf("collections: array value not allowed for index")
-		}
-		values, err := array.Values()
-		if err != nil {
-			return err
-		}
-		var encodedInline [8][]byte
-		encoded := encodedInline[:0]
-		if len(values) > len(encodedInline) {
-			encoded = make([][]byte, 0, len(values))
-		}
-		for _, item := range values {
-			if runtime.def.sparse && (item.IsZero() || item.Type == bson.TypeNull) {
-				continue
-			}
-			var next []byte
-			var ok bool
-			var err error
-			encoder.buf, next, ok, err = appendBSONIndexScalar(encoder.buf, runtime.def.valueType, item)
+			values, err := array.Values()
 			if err != nil {
 				return err
 			}
-			if ok {
-				encoded = append(encoded, next)
+			var encodedInline [8][]byte
+			encoded := encodedInline[:0]
+			if len(values) > len(encodedInline) {
+				encoded = make([][]byte, 0, len(values))
 			}
-		}
-		switch len(encoded) {
-		case 0:
+			for _, item := range values {
+				if runtime.def.sparse && (item.IsZero() || item.Type == bson.TypeNull) {
+					continue
+				}
+				var next []byte
+				var ok bool
+				var err error
+				encoder.buf, next, ok, err = appendBSONIndexScalar(encoder.buf, runtime.def.valueType, item)
+				if err != nil {
+					return err
+				}
+				if ok {
+					encoded = append(encoded, next)
+				}
+			}
+			switch len(encoded) {
+			case 0:
+				return nil
+			case 1:
+				state[runtimeIdx] = encoder.appendSingleValueRef(encoded[0])
+			default:
+				state[runtimeIdx] = normalizeOwnedEncodedIndexValues(encoded)
+			}
 			return nil
-		case 1:
-			state[runtimeIdx] = encoder.appendSingleValueRef(encoded[0])
-		default:
-			state[runtimeIdx] = normalizeOwnedEncodedIndexValues(encoded)
 		}
-		return nil
 	}
 	var next []byte
 	var ok bool
@@ -682,6 +981,121 @@ func bsonLeafIndexValues(value bson.RawValue) ([]bson.RawValue, bool, bool, erro
 	return values, true, true, nil
 }
 
+// appendBSONIndexKeyComponentV2Fast encodes common ascending BSON v2 scalar
+// components using single-pass ASCII/UTF-8 validation and bulk copies while
+// remaining bit-for-bit identical to appendBSONIndexKeyComponentV2 (falling
+// back to appendBSONIndexKeyComponentV2 for rare types, NUL-containing strings,
+// floating-point/decimal numbers, or malformed payloads).
+func appendBSONIndexKeyComponentV2Fast(dst []byte, elemType bson.Type, valBytes []byte) ([]byte, []byte, error) {
+	start := len(dst)
+	if start > math.MaxInt-bsonIndexKeyComponentV2MaxBytes {
+		return dst, nil, errBSONIndexKeyV2TooLarge
+	}
+	switch elemType {
+	case bson.TypeString:
+		if len(valBytes) < 5 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		n := int(int32(binary.LittleEndian.Uint32(valBytes[:4])))
+		if n < 1 || n != len(valBytes)-4 || valBytes[len(valBytes)-1] != 0 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		text := valBytes[4 : len(valBytes)-1]
+		if len(text) > bsonIndexKeyComponentV2MaxBytes-4 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		if isASCIINoNulFast(text) || (!hasZeroByteFast(text) && utf8.Valid(text)) {
+			need := len(text) + 4
+			if cap(dst)-start < need {
+				dst = slices.Grow(dst, need)
+			}
+			end := start + need
+			dst = dst[:end]
+			out := dst[start:end:end]
+			out[0] = bsonIndexKeyComponentV2AscendingMarker
+			out[1] = bsonIndexKeyTagStringV2
+			copy(out[2:], text)
+			out[need-2] = 0
+			out[need-1] = 0
+			return dst, out, nil
+		}
+		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+	case 0:
+		if len(valBytes) != 0 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagMissingV2)
+		return dst, dst[start:len(dst):len(dst)], nil
+	case bson.TypeNull:
+		if len(valBytes) != 0 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagNullV2)
+		return dst, dst[start:len(dst):len(dst)], nil
+	case bson.TypeInt32:
+		if len(valBytes) != 4 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagNumberV2)
+		var err error
+		dst, err = appendBSONIndexIntegerV2(dst, int64(int32(binary.LittleEndian.Uint32(valBytes))))
+		if err != nil {
+			return dst[:start], nil, err
+		}
+		return dst, dst[start:len(dst):len(dst)], nil
+	case bson.TypeInt64:
+		if len(valBytes) != 8 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagNumberV2)
+		var err error
+		dst, err = appendBSONIndexIntegerV2(dst, int64(binary.LittleEndian.Uint64(valBytes)))
+		if err != nil {
+			return dst[:start], nil, err
+		}
+		return dst, dst[start:len(dst):len(dst)], nil
+	case bson.TypeBoolean:
+		if len(valBytes) != 1 || valBytes[0] > 1 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagBoolV2, valBytes[0])
+		return dst, dst[start:len(dst):len(dst)], nil
+	case bson.TypeObjectID:
+		if len(valBytes) != 12 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		const need = 14
+		if cap(dst)-start < need {
+			dst = slices.Grow(dst, need)
+		}
+		end := start + need
+		dst = dst[:end]
+		out := dst[start:end:end]
+		out[0] = bsonIndexKeyComponentV2AscendingMarker
+		out[1] = bsonIndexKeyTagObjectIDV2
+		copy(out[2:], valBytes)
+		return dst, out, nil
+	case bson.TypeDateTime:
+		if len(valBytes) != 8 {
+			return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+		}
+		const need = 10
+		if cap(dst)-start < need {
+			dst = slices.Grow(dst, need)
+		}
+		end := start + need
+		dst = dst[:end]
+		out := dst[start:end:end]
+		out[0] = bsonIndexKeyComponentV2AscendingMarker
+		out[1] = bsonIndexKeyTagDateTimeV2
+		ms := binary.LittleEndian.Uint64(valBytes)
+		binary.BigEndian.PutUint64(out[2:], ms^(uint64(1)<<63))
+		return dst, out, nil
+	default:
+		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: elemType, Value: valBytes})
+	}
+}
+
 func appendBSONIndexScalar(dst []byte, valueType IndexValueType, value bson.RawValue) ([]byte, []byte, bool, error) {
 	if value.Type == bson.TypeNull && valueType != IndexValueBSONOrderedV2 {
 		return dst, nil, false, nil
@@ -689,7 +1103,7 @@ func appendBSONIndexScalar(dst []byte, valueType IndexValueType, value bson.RawV
 	start := len(dst)
 	switch valueType {
 	case IndexValueBSONOrderedV2:
-		out, encoded, err := appendBSONIndexKeyComponentV2(dst, value)
+		out, encoded, err := appendBSONIndexKeyComponentV2Fast(dst, value.Type, value.Value)
 		if err != nil {
 			return dst, nil, false, err
 		}

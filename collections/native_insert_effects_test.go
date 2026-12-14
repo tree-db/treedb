@@ -888,6 +888,35 @@ func BenchmarkBuildDirectBufferedSecondaryRootPlans_32Indexes_2500Docs(b *testin
 	}
 }
 
+func BenchmarkExtractNativeInsertEffects_16Indexes_2500Docs(b *testing.B) {
+	const (
+		numDocs      = 2500
+		numSecondary = 16
+	)
+	plan, meta := nativeInsertEffectsTestBuildPlan("bench", numDocs, numSecondary, false, true)
+	// Mark secondary plans as pure inserts (sets == len(entries), deletes == 0), matching production insert plans.
+	for i := range plan.secondaryRootPlans {
+		plan.secondaryRootPlans[i].sets = len(plan.secondaryRootPlans[i].entries)
+		for j := range plan.secondaryRootPlans[i].entries {
+			plan.secondaryRootPlans[i].entries[j].tombstone = false
+		}
+	}
+	primary := make([]memtable.COWMutation, numDocs)
+	noAdmit := func(uint64) error { return nil }
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		additional, effects, err := extractNativeInsertEffectsAndTextPtr("bench", 1, plan, primary, noAdmit, nil, &meta)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(additional) != 1+numSecondary || len(effects) == 0 {
+			b.Fatalf("unexpected result: additional=%d effects=%d", len(additional), len(effects))
+		}
+	}
+}
+
 func BenchmarkExtractNativeInsertEffects_32Indexes_2500Docs(b *testing.B) {
 	const (
 		numDocs      = 2500
@@ -908,4 +937,258 @@ func BenchmarkExtractNativeInsertEffects_32Indexes_2500Docs(b *testing.B) {
 			b.Fatalf("unexpected result: additional=%d effects=%d", len(additional), len(effects))
 		}
 	}
+}
+
+func benchmarkPlannerDirectBufferedSecondaryRootPlans(b *testing.B, numRuntimes, numDocs int) {
+	runtimes := make([]indexRuntime, numRuntimes)
+	for r := 0; r < numRuntimes; r++ {
+		name := fmt.Sprintf("idx_%02d", r)
+		runtimes[r] = indexRuntime{
+			def: indexDefinition{
+				name:      name,
+				field:     name,
+				valueType: IndexValueBSONOrderedV2,
+			},
+			secondaryRootName: collectionSecondaryRootName("bench", name),
+		}
+	}
+	encodedPool := make([][]byte, 64)
+	for i := range encodedPool {
+		encodedPool[i] = nativeInsertEffectsTestEncodeBSONStringV2(b, fmt.Sprintf("val-%02d", i))
+	}
+	items := make([]insertBatchItem, numDocs)
+	for d := 0; d < numDocs; d++ {
+		st := make(orderedDocumentIndexState, numRuntimes)
+		for r := 0; r < numRuntimes; r++ {
+			st[r] = [][]byte{encodedPool[(d+r)%len(encodedPool)]}
+		}
+		items[d] = insertBatchItem{
+			id:    []byte(fmt.Sprintf("doc-%08d", d)),
+			state: st,
+		}
+	}
+	planner := insertBatchPlanner{collection: "bench"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		plans, _, err := planner.directBufferedSecondaryRootPlans(items, runtimes, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(plans) != numRuntimes {
+			b.Fatalf("len(plans)=%d, want %d", len(plans), numRuntimes)
+		}
+	}
+}
+
+func BenchmarkPlannerDirectBufferedSecondaryRootPlans_16Indexes_2500Docs(b *testing.B) {
+	benchmarkPlannerDirectBufferedSecondaryRootPlans(b, 16, 2500)
+}
+
+func BenchmarkPlannerDirectBufferedSecondaryRootPlans_32Indexes_2500Docs(b *testing.B) {
+	benchmarkPlannerDirectBufferedSecondaryRootPlans(b, 32, 2500)
+}
+
+func TestPlannerDirectBufferedSecondaryRootPlansBSONV2ExactSizingAndStats(t *testing.T) {
+	const (
+		numRuntimes = 8
+		numDocs     = 16
+	)
+	runtimes := make([]indexRuntime, numRuntimes)
+	for r := 0; r < numRuntimes; r++ {
+		name := fmt.Sprintf("idx_%02d", r)
+		vt := IndexValueBSONOrderedV2
+		if r%3 == 0 {
+			vt = IndexValueString
+		}
+		runtimes[r] = indexRuntime{
+			def: indexDefinition{
+				name:      name,
+				field:     name,
+				valueType: vt,
+			},
+			secondaryRootName: collectionSecondaryRootName("orders", name),
+		}
+	}
+	items := make([]insertBatchItem, numDocs)
+	for d := 0; d < numDocs; d++ {
+		docID := []byte(fmt.Sprintf("id\x00%04d", d))
+		st := make(orderedDocumentIndexState, numRuntimes)
+		for r := 0; r < numRuntimes; r++ {
+			if r == 2 {
+				continue // inactive runtime
+			}
+			var val string
+			if r == 1 {
+				// Sorted in ascending order across docs.
+				val = fmt.Sprintf("v-%04d", d)
+			} else {
+				// Unsorted across docs.
+				val = fmt.Sprintf("v-%04d", numDocs-d)
+			}
+			if runtimes[r].def.valueType == IndexValueBSONOrderedV2 {
+				st[r] = [][]byte{nativeInsertEffectsTestEncodeBSONStringV2(t, val)}
+			} else {
+				st[r] = [][]byte{[]byte(val + "\x00")}
+			}
+		}
+		items[d] = insertBatchItem{id: docID, state: st}
+	}
+	planner := insertBatchPlanner{collection: "orders"}
+	var stats CollectionInsertStats
+	plans, stagedBytes, err := planner.directBufferedSecondaryRootPlans(items, runtimes, &stats)
+	if err != nil {
+		t.Fatalf("directBufferedSecondaryRootPlans: %v", err)
+	}
+	if len(plans) != numRuntimes-1 {
+		t.Fatalf("len(plans)=%d, want %d", len(plans), numRuntimes-1)
+	}
+	if stats.SecondarySortedRuns != 1 || stats.SecondaryUnsortedRuns != numRuntimes-2 {
+		t.Fatalf("sorted/unsorted=%d/%d, want 1/%d", stats.SecondarySortedRuns, stats.SecondaryUnsortedRuns, numRuntimes-2)
+	}
+	var wantStaged int64
+	for _, p := range plans {
+		if cap(p.arena) != len(p.arena) {
+			t.Fatalf("runtime %d (%s): arena cap=%d != len=%d (reallocated or unisolated)", p.runtimeIdx, p.indexName, cap(p.arena), len(p.arena))
+		}
+		if cap(p.entries) != len(p.entries) {
+			t.Fatalf("runtime %d (%s): entries cap=%d != len=%d", p.runtimeIdx, p.indexName, cap(p.entries), len(p.entries))
+		}
+		if p.keyBytes != len(p.arena) {
+			t.Fatalf("runtime %d (%s): keyBytes=%d != len(arena)=%d", p.runtimeIdx, p.indexName, p.keyBytes, len(p.arena))
+		}
+		wantStaged += int64(p.keyBytes)
+	}
+	if stagedBytes != wantStaged {
+		t.Fatalf("stagedBytes=%d, want %d", stagedBytes, wantStaged)
+	}
+
+	// Single-item path also pre-sizes BSON v2 arenas exactly without reallocation.
+	var singleStats CollectionInsertStats
+	singlePlans, _, err := planner.singleDirectBufferedSecondaryRootPlans(&items[0], runtimes, &singleStats)
+	if err != nil {
+		t.Fatalf("singleDirectBufferedSecondaryRootPlans: %v", err)
+	}
+	for _, p := range singlePlans {
+		if cap(p.arena) != len(p.arena) || p.keyBytes != len(p.arena) {
+			t.Fatalf("single runtime %d: cap=%d len=%d keyBytes=%d", p.runtimeIdx, cap(p.arena), len(p.arena), p.keyBytes)
+		}
+	}
+
+	// Exercise the parallel worker fanout (len(runtimes) >= 2 && len(items) >= 2048),
+	// verifying deterministic runtime ordering, per-worker slab isolation, parity
+	// against single-runtime builds, and error propagation under -race.
+	t.Run("parallel_2048_docs_slab_isolation_and_error", func(t *testing.T) {
+		const (
+			parRuntimes = 12
+			parDocs     = 2048
+		)
+		pRuntimes := make([]indexRuntime, parRuntimes)
+		for r := 0; r < parRuntimes; r++ {
+			name := fmt.Sprintf("pidx_%02d", r)
+			vt := IndexValueBSONOrderedV2
+			if r%4 == 0 {
+				vt = IndexValueString
+			}
+			pRuntimes[r] = indexRuntime{
+				def: indexDefinition{
+					name:      name,
+					field:     name,
+					valueType: vt,
+				},
+				secondaryRootName: collectionSecondaryRootName("orders", name),
+			}
+		}
+		v2Pool := make([][]byte, 64)
+		for i := range v2Pool {
+			v2Pool[i] = nativeInsertEffectsTestEncodeBSONStringV2(t, fmt.Sprintf("pv-%02d", i))
+		}
+		pItems := make([]insertBatchItem, parDocs)
+		for d := 0; d < parDocs; d++ {
+			docID := []byte(fmt.Sprintf("pdoc-%06d", d))
+			if d%113 == 0 {
+				docID = []byte(fmt.Sprintf("pdoc-%06d\x00z", d))
+			}
+			st := make(orderedDocumentIndexState, parRuntimes)
+			for r := 0; r < parRuntimes; r++ {
+				if r == 5 {
+					continue // inactive runtime inside a worker chunk
+				}
+				if pRuntimes[r].def.valueType == IndexValueBSONOrderedV2 {
+					if r == 1 {
+						// Monotonically non-decreasing bucket for sorted run verification.
+						st[r] = [][]byte{v2Pool[d*len(v2Pool)/parDocs]}
+					} else {
+						st[r] = [][]byte{v2Pool[(d+r)%len(v2Pool)]}
+					}
+				} else {
+					st[r] = [][]byte{[]byte(fmt.Sprintf("s-%02d-%04d\x00", r, (parDocs-d)%64))}
+				}
+			}
+			pItems[d] = insertBatchItem{id: docID, state: st}
+		}
+
+		var parStats CollectionInsertStats
+		parPlans, parStaged, err := planner.directBufferedSecondaryRootPlans(pItems, pRuntimes, &parStats)
+		if err != nil {
+			t.Fatalf("parallel directBufferedSecondaryRootPlans (stats): %v", err)
+		}
+		parPlansNoStats, parStagedNoStats, err := planner.directBufferedSecondaryRootPlans(pItems, pRuntimes, nil)
+		if err != nil {
+			t.Fatalf("parallel directBufferedSecondaryRootPlans (nil stats): %v", err)
+		}
+		if len(parPlans) != parRuntimes-1 || len(parPlansNoStats) != parRuntimes-1 {
+			t.Fatalf("len(plans)=%d/%d, want %d", len(parPlans), len(parPlansNoStats), parRuntimes-1)
+		}
+		if parStaged != parStagedNoStats {
+			t.Fatalf("stagedBytes stats=%d vs nilStats=%d", parStaged, parStagedNoStats)
+		}
+		if parStats.SecondarySortedRuns != 1 || parStats.SecondaryUnsortedRuns != parRuntimes-2 {
+			t.Fatalf("parallel sorted/unsorted=%d/%d, want 1/%d", parStats.SecondarySortedRuns, parStats.SecondaryUnsortedRuns, parRuntimes-2)
+		}
+
+		prevRuntimeIdx := -1
+		for i, p := range parPlans {
+			if p.runtimeIdx <= prevRuntimeIdx {
+				t.Fatalf("plan[%d] runtimeIdx=%d not strictly ascending after %d", i, p.runtimeIdx, prevRuntimeIdx)
+			}
+			prevRuntimeIdx = p.runtimeIdx
+			if cap(p.arena) != len(p.arena) || cap(p.entries) != len(p.entries) || p.keyBytes != len(p.arena) {
+				t.Fatalf("plan[%d] (rt=%d): arena cap/len=%d/%d entries cap/len=%d/%d keyBytes=%d", i, p.runtimeIdx, cap(p.arena), len(p.arena), cap(p.entries), len(p.entries), p.keyBytes)
+			}
+			refPlan, _, hasRef, refErr := planner.buildDirectBufferedSecondaryRootPlan(pItems, p.runtimeIdx, pRuntimes[p.runtimeIdx])
+			if refErr != nil || !hasRef {
+				t.Fatalf("ref runtime %d: hasRef=%v err=%v", p.runtimeIdx, hasRef, refErr)
+			}
+			if !bytes.Equal(p.arena, refPlan.arena) || !bytes.Equal(parPlansNoStats[i].arena, refPlan.arena) {
+				t.Fatalf("plan[%d] (rt=%d): arena mismatch vs single-runtime reference", i, p.runtimeIdx)
+			}
+			if len(p.entries) != len(refPlan.entries) {
+				t.Fatalf("plan[%d] (rt=%d): entries=%d want %d", i, p.runtimeIdx, len(p.entries), len(refPlan.entries))
+			}
+		}
+
+		// Verify 3-index slab isolation across adjacent plans sharing a worker slab.
+		for i := 0; i+1 < len(parPlans); i++ {
+			nextEntry0 := parPlans[i+1].entries[0]
+			nextArena0 := parPlans[i+1].arena[0]
+			_ = append(parPlans[i].entries, directBufferedSecondaryRootEntry{key: []byte("clobber"), tombstone: true})
+			_ = append(parPlans[i].arena, 0xee)
+			if !bytes.Equal(parPlans[i+1].entries[0].key, nextEntry0.key) || parPlans[i+1].arena[0] != nextArena0 {
+				t.Fatalf("appending to plan[%d] clobbered plan[%d]", i, i+1)
+			}
+		}
+
+		// Error propagation from a parallel worker goroutine (malformed V2 component).
+		pItems[1500].state[9] = [][]byte{{0x00, 0x00}}
+		if _, _, err := planner.directBufferedSecondaryRootPlans(pItems, pRuntimes, nil); err == nil {
+			t.Fatal("expected error from malformed BSON v2 component in parallel worker, got nil")
+		}
+		// Error propagation from Pass 1 sizing check (encoded value > 65535 bytes).
+		pItems[1500].state[9] = [][]byte{make([]byte, 65536)}
+		if _, _, err := planner.directBufferedSecondaryRootPlans(pItems, pRuntimes, nil); err == nil {
+			t.Fatal("expected error from oversized encoded index key in parallel worker, got nil")
+		}
+	})
 }

@@ -461,12 +461,20 @@ type orderedDocumentIndexState [][][]byte
 // mutate runtimes in place while reusing the same slice backing across calls,
 // and pooled arenas must call reset() on acquire/release.
 type bsonTopLevelFieldPlan struct {
-	runtimesPtr *indexRuntime
-	runtimesLen int
-	allSimple   bool
-	useHash     bool
-	buckets     [128]int8
-	next        [64]int8
+	runtimesPtr     *indexRuntime
+	runtimesLen     int
+	allSimple       bool
+	useHash         bool
+	uniqueFields    bool
+	fieldNames      [64]string
+	buckets         [128]int8
+	next            [64]int8
+	orderReady      bool
+	orderLen        int
+	orderRuntimeIdx [64]int8
+	orderKeyOff     [64]uint16
+	orderKeyLen     [64]uint16
+	orderKeyBuf     [512]byte
 }
 
 func (p *bsonTopLevelFieldPlan) reset() {
@@ -474,6 +482,10 @@ func (p *bsonTopLevelFieldPlan) reset() {
 	p.runtimesLen = 0
 	p.allSimple = false
 	p.useHash = false
+	p.uniqueFields = false
+	clear(p.fieldNames[:])
+	p.orderReady = false
+	p.orderLen = 0
 }
 
 func (p *bsonTopLevelFieldPlan) ensure(runtimes []indexRuntime) bool {
@@ -485,6 +497,8 @@ func (p *bsonTopLevelFieldPlan) ensure(runtimes []indexRuntime) bool {
 	}
 	p.runtimesPtr = &runtimes[0]
 	p.runtimesLen = len(runtimes)
+	p.orderReady = false
+	p.orderLen = 0
 	allSimple := true
 	for i := range runtimes {
 		rt := &runtimes[i]
@@ -495,19 +509,41 @@ func (p *bsonTopLevelFieldPlan) ensure(runtimes []indexRuntime) bool {
 			allSimple = false
 			break
 		}
+		p.fieldNames[i] = rt.path[0]
 	}
 	p.allSimple = allSimple
 	p.useHash = allSimple && len(runtimes) > 4
+	uniqueFields := allSimple
 	if p.useHash {
 		for i := range p.buckets {
 			p.buckets[i] = -1
 		}
 		for i := range runtimes {
-			h := bsonFieldKeyHashString(runtimes[i].path[0]) & 127
+			name := p.fieldNames[i]
+			h := bsonFieldKeyHashString(name) & 127
+			if uniqueFields {
+				for existing := p.buckets[h]; existing >= 0; existing = p.next[existing] {
+					if p.fieldNames[existing] == name {
+						uniqueFields = false
+						break
+					}
+				}
+			}
 			p.next[i] = p.buckets[h]
 			p.buckets[h] = int8(i)
 		}
+	} else if allSimple && len(runtimes) > 1 {
+		for i := 1; i < len(runtimes) && uniqueFields; i++ {
+			name := p.fieldNames[i]
+			for j := 0; j < i; j++ {
+				if p.fieldNames[j] == name {
+					uniqueFields = false
+					break
+				}
+			}
+		}
 	}
+	p.uniqueFields = uniqueFields
 	return p.allSimple
 }
 
@@ -1926,29 +1962,78 @@ func (p insertBatchPlanner) singleDirectBufferedIndexStateRootEntry(item *insert
 }
 
 func (p insertBatchPlanner) buildDirectBufferedSecondaryRootPlan(items []insertBatchItem, runtimeIdx int, rt indexRuntime) (directBufferedSecondaryRootPlan, CollectionSecondaryRunStats, bool, error) {
-	runStart := time.Now()
-	entryCount, keyBytes, alreadySorted, err := secondaryEntryOrderStats(items, runtimeIdx, nil)
+	return p.buildDirectBufferedSecondaryRootPlanInto(items, runtimeIdx, &rt, nil, nil, true)
+}
+
+func fillDirectBufferedSecondaryRootPlan(plan *directBufferedSecondaryRootPlan, items []insertBatchItem, runtimeIdx int, valueType IndexValueType) error {
+	arena := plan.arena
+	entries := plan.entries
+	for i := range items {
+		vals := items[i].state.valuesAt(runtimeIdx)
+		if len(vals) == 0 {
+			continue
+		}
+		docID := items[i].id
+		for _, encoded := range vals {
+			var key []byte
+			var err error
+			arena, key, err = appendIndexEntryKeyForValueType(arena, valueType, encoded, docID)
+			if err != nil {
+				return err
+			}
+			entries = append(entries, directBufferedSecondaryRootEntry{key: key})
+		}
+	}
+	plan.arena = arena
+	plan.entries = entries
+	return nil
+}
+
+func (p insertBatchPlanner) buildDirectBufferedSecondaryRootPlanInto(
+	items []insertBatchItem,
+	runtimeIdx int,
+	rt *indexRuntime,
+	entryBuf []directBufferedSecondaryRootEntry,
+	arenaBuf []byte,
+	trackStats bool,
+) (directBufferedSecondaryRootPlan, CollectionSecondaryRunStats, bool, error) {
+	var runStart time.Time
+	if trackStats {
+		runStart = time.Now()
+	}
+	entryCount, keyBytes, alreadySorted, err := secondaryEntryOrderStatsForValueType(items, runtimeIdx, nil, rt.def.valueType, trackStats)
 	if err != nil {
 		return directBufferedSecondaryRootPlan{}, CollectionSecondaryRunStats{}, false, err
 	}
-	runStats := CollectionSecondaryRunStats{
-		IndexName:     rt.def.name,
-		Entries:       entryCount,
-		KeyBytes:      keyBytes,
-		AlreadySorted: alreadySorted,
+	var runStats CollectionSecondaryRunStats
+	if trackStats {
+		runStats = CollectionSecondaryRunStats{
+			IndexName:     rt.def.name,
+			Entries:       entryCount,
+			KeyBytes:      keyBytes,
+			AlreadySorted: alreadySorted,
+		}
 	}
 	if entryCount == 0 {
-		runStats.Build = time.Since(runStart)
+		if trackStats {
+			runStats.Build = time.Since(runStart)
+		}
 		return directBufferedSecondaryRootPlan{}, runStats, false, nil
 	}
 	rootName := rt.secondaryRootName
 	if rootName == "" {
 		rootName = collectionSecondaryRootName(p.collection, rt.def.name)
 	}
+	if entryBuf == nil {
+		entryBuf = make([]directBufferedSecondaryRootEntry, 0, entryCount)
+	}
+	if arenaBuf == nil {
+		arenaBuf = make([]byte, 0, keyBytes)
+	}
 	secondaryPlan := directBufferedSecondaryRootPlan{
 		rootName:   rootName,
-		entries:    make([]directBufferedSecondaryRootEntry, 0, entryCount),
-		arena:      make([]byte, 0, keyBytes),
+		entries:    entryBuf,
+		arena:      arenaBuf,
 		indexName:  rt.def.name,
 		valueType:  rt.def.valueType,
 		unique:     rt.def.unique,
@@ -1956,17 +2041,12 @@ func (p insertBatchPlanner) buildDirectBufferedSecondaryRootPlan(items []insertB
 		keyBytes:   keyBytes,
 		runtimeIdx: runtimeIdx,
 	}
-	for i := range items {
-		for _, encoded := range items[i].state.valuesAt(runtimeIdx) {
-			var key []byte
-			secondaryPlan.arena, key, err = appendIndexEntryKeyForValueType(secondaryPlan.arena, rt.def.valueType, encoded, items[i].id)
-			if err != nil {
-				return directBufferedSecondaryRootPlan{}, CollectionSecondaryRunStats{}, false, err
-			}
-			secondaryPlan.entries = append(secondaryPlan.entries, directBufferedSecondaryRootEntry{key: key})
-		}
+	if err := fillDirectBufferedSecondaryRootPlan(&secondaryPlan, items, runtimeIdx, rt.def.valueType); err != nil {
+		return directBufferedSecondaryRootPlan{}, CollectionSecondaryRunStats{}, false, err
 	}
-	runStats.Build = time.Since(runStart)
+	if trackStats {
+		runStats.Build = time.Since(runStart)
+	}
 	return secondaryPlan, runStats, true, nil
 }
 
@@ -1974,76 +2054,173 @@ func (p insertBatchPlanner) directBufferedSecondaryRootPlans(items []insertBatch
 	if len(items) == 0 || len(runtimes) == 0 {
 		return nil, 0, nil
 	}
-	if len(runtimes) >= 2 && len(items) >= 2048 && runtime.GOMAXPROCS(0) > 1 {
-		type secPlanResult struct {
-			plan     directBufferedSecondaryRootPlan
-			runStats CollectionSecondaryRunStats
-			hasPlan  bool
-			err      error
+	trackStats := stats != nil
+	type secPlanResult struct {
+		plan     directBufferedSecondaryRootPlan
+		runStats CollectionSecondaryRunStats
+		hasPlan  bool
+		err      error
+	}
+	var resultsInline [64]secPlanResult
+	var results []secPlanResult
+	if len(runtimes) <= len(resultsInline) {
+		results = resultsInline[:len(runtimes)]
+	} else {
+		results = make([]secPlanResult, len(runtimes))
+	}
+
+	const maxInt = int(^uint(0) >> 1)
+	buildRange := func(lo, hi int) {
+		count := hi - lo
+		type localMeta struct {
+			entryCount    int
+			keyBytes      int
+			alreadySorted bool
+			runStart      time.Time
 		}
-		results := make([]secPlanResult, len(runtimes))
-		var wg sync.WaitGroup
-		for runtimeIdx := 1; runtimeIdx < len(runtimes); runtimeIdx++ {
-			wg.Add(1)
-			go func(idx int, rt indexRuntime) {
-				defer wg.Done()
-				plan, runStats, hasPlan, err := p.buildDirectBufferedSecondaryRootPlan(items, idx, rt)
-				results[idx] = secPlanResult{plan: plan, runStats: runStats, hasPlan: hasPlan, err: err}
-			}(runtimeIdx, runtimes[runtimeIdx])
+		var metasInline [64]localMeta
+		var metas []localMeta
+		if count <= len(metasInline) {
+			metas = metasInline[:count]
+		} else {
+			metas = make([]localMeta, count)
 		}
-		plan0, runStats0, hasPlan0, err0 := p.buildDirectBufferedSecondaryRootPlan(items, 0, runtimes[0])
-		results[0] = secPlanResult{plan: plan0, runStats: runStats0, hasPlan: hasPlan0, err: err0}
-		wg.Wait()
-		plans := make([]directBufferedSecondaryRootPlan, 0, len(runtimes))
-		var stagedBytes int64
-		for i := range results {
-			if results[i].err != nil {
-				return nil, 0, results[i].err
+		totalEntries := 0
+		totalKeyBytes := 0
+		for i := 0; i < count; i++ {
+			idx := lo + i
+			rt := &runtimes[idx]
+			if trackStats {
+				metas[i].runStart = time.Now()
 			}
-			if stats != nil {
-				stats.SecondaryRuns = append(stats.SecondaryRuns, results[i].runStats)
+			c, kb, sorted, err := secondaryEntryOrderStatsForValueType(items, idx, nil, rt.def.valueType, trackStats)
+			if err != nil {
+				results[idx].err = err
+				return
 			}
-			if !results[i].hasPlan {
+			metas[i].entryCount = c
+			metas[i].keyBytes = kb
+			metas[i].alreadySorted = sorted
+			if c == 0 {
+				if trackStats {
+					results[idx].runStats = CollectionSecondaryRunStats{
+						IndexName:     rt.def.name,
+						AlreadySorted: sorted,
+						Build:         time.Since(metas[i].runStart),
+					}
+				}
 				continue
 			}
-			if stats != nil {
-				stats.SecondaryEntries += results[i].runStats.Entries
-				stats.SecondaryKeyBytes += results[i].runStats.KeyBytes
-				if results[i].runStats.AlreadySorted {
-					stats.SecondarySortedRuns++
-				} else {
-					stats.SecondaryUnsortedRuns++
+			if c > maxInt-totalEntries || kb > maxInt-totalKeyBytes {
+				results[idx].err = errors.New("collections: index key backing too large")
+				return
+			}
+			totalEntries += c
+			totalKeyBytes += kb
+		}
+		if totalEntries == 0 {
+			return
+		}
+		entrySlab := make([]directBufferedSecondaryRootEntry, 0, totalEntries)
+		arenaSlab := make([]byte, 0, totalKeyBytes)
+		entryOff := 0
+		arenaOff := 0
+		for i := 0; i < count; i++ {
+			c := metas[i].entryCount
+			if c == 0 {
+				continue
+			}
+			idx := lo + i
+			rt := &runtimes[idx]
+			kb := metas[i].keyBytes
+			rootName := rt.secondaryRootName
+			if rootName == "" {
+				rootName = collectionSecondaryRootName(p.collection, rt.def.name)
+			}
+			plan := directBufferedSecondaryRootPlan{
+				rootName:   rootName,
+				entries:    entrySlab[entryOff : entryOff : entryOff+c],
+				arena:      arenaSlab[arenaOff : arenaOff : arenaOff+kb],
+				indexName:  rt.def.name,
+				valueType:  rt.def.valueType,
+				unique:     rt.def.unique,
+				sets:       c,
+				keyBytes:   kb,
+				runtimeIdx: idx,
+			}
+			entryOff += c
+			arenaOff += kb
+			if err := fillDirectBufferedSecondaryRootPlan(&plan, items, idx, rt.def.valueType); err != nil {
+				results[idx].err = err
+				return
+			}
+			var runStats CollectionSecondaryRunStats
+			if trackStats {
+				runStats = CollectionSecondaryRunStats{
+					IndexName:     rt.def.name,
+					Entries:       c,
+					KeyBytes:      kb,
+					AlreadySorted: metas[i].alreadySorted,
+					Build:         time.Since(metas[i].runStart),
 				}
 			}
-			stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, int64(results[i].runStats.KeyBytes))
-			plans = append(plans, results[i].plan)
+			results[idx] = secPlanResult{
+				plan:     plan,
+				runStats: runStats,
+				hasPlan:  true,
+			}
 		}
-		return plans, stagedBytes, nil
 	}
+
+	if len(runtimes) >= 2 && len(items) >= 2048 {
+		if procs := runtime.GOMAXPROCS(0); procs > 1 {
+			workers := min(procs, len(runtimes))
+			chunk := (len(runtimes) + workers - 1) / workers
+			var wg sync.WaitGroup
+			for w := 1; w < workers; w++ {
+				lo := w * chunk
+				if lo >= len(runtimes) {
+					break
+				}
+				hi := min(lo+chunk, len(runtimes))
+				wg.Add(1)
+				go func(lo, hi int) {
+					defer wg.Done()
+					buildRange(lo, hi)
+				}(lo, hi)
+			}
+			buildRange(0, min(chunk, len(runtimes)))
+			wg.Wait()
+		} else {
+			buildRange(0, len(runtimes))
+		}
+	} else {
+		buildRange(0, len(runtimes))
+	}
+
 	plans := make([]directBufferedSecondaryRootPlan, 0, len(runtimes))
 	var stagedBytes int64
-	for runtimeIdx, rt := range runtimes {
-		secondaryPlan, runStats, hasPlan, err := p.buildDirectBufferedSecondaryRootPlan(items, runtimeIdx, rt)
-		if err != nil {
-			return nil, 0, err
+	for i := range results {
+		if results[i].err != nil {
+			return nil, 0, results[i].err
 		}
-		if stats != nil {
-			stats.SecondaryRuns = append(stats.SecondaryRuns, runStats)
+		if trackStats {
+			stats.SecondaryRuns = append(stats.SecondaryRuns, results[i].runStats)
 		}
-		if !hasPlan {
+		if !results[i].hasPlan {
 			continue
 		}
-		if stats != nil {
-			stats.SecondaryEntries += runStats.Entries
-			stats.SecondaryKeyBytes += runStats.KeyBytes
-			if runStats.AlreadySorted {
+		if trackStats {
+			stats.SecondaryEntries += results[i].runStats.Entries
+			stats.SecondaryKeyBytes += results[i].runStats.KeyBytes
+			if results[i].runStats.AlreadySorted {
 				stats.SecondarySortedRuns++
 			} else {
 				stats.SecondaryUnsortedRuns++
 			}
 		}
-		stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, int64(runStats.KeyBytes))
-		plans = append(plans, secondaryPlan)
+		stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, int64(results[i].plan.keyBytes))
+		plans = append(plans, results[i].plan)
 	}
 	return plans, stagedBytes, nil
 }
@@ -2052,10 +2229,15 @@ func (p insertBatchPlanner) singleDirectBufferedSecondaryRootPlans(item *insertB
 	if item == nil || len(runtimes) == 0 {
 		return nil, 0, nil
 	}
+	trackStats := stats != nil
 	plans := make([]directBufferedSecondaryRootPlan, 0, len(runtimes))
 	var stagedBytes int64
-	for runtimeIdx, runtime := range runtimes {
-		runStart := time.Now()
+	for runtimeIdx := range runtimes {
+		rt := &runtimes[runtimeIdx]
+		var runStart time.Time
+		if trackStats {
+			runStart = time.Now()
+		}
 		values := item.state.valuesAt(runtimeIdx)
 		entryCount := len(values)
 		keyBytes := 0
@@ -2063,32 +2245,39 @@ func (p insertBatchPlanner) singleDirectBufferedSecondaryRootPlans(item *insertB
 			if len(encoded) > 65535 {
 				return nil, 0, errors.New("collections: index key too large")
 			}
-			keyBytes += len(encoded) + len(item.id)
+			kb, err := indexEntryKeySizeForValueType(rt.def.valueType, encoded, item.id)
+			if err != nil {
+				return nil, 0, err
+			}
+			keyBytes += kb
 		}
-		runStats := CollectionSecondaryRunStats{
-			IndexName:     runtime.def.name,
-			Entries:       entryCount,
-			KeyBytes:      keyBytes,
-			AlreadySorted: true,
+		var runStats CollectionSecondaryRunStats
+		if trackStats {
+			runStats = CollectionSecondaryRunStats{
+				IndexName:     rt.def.name,
+				Entries:       entryCount,
+				KeyBytes:      keyBytes,
+				AlreadySorted: true,
+			}
 		}
 		if entryCount == 0 {
-			runStats.Build = time.Since(runStart)
-			if stats != nil {
+			if trackStats {
+				runStats.Build = time.Since(runStart)
 				stats.SecondaryRuns = append(stats.SecondaryRuns, runStats)
 			}
 			continue
 		}
-		rootName := runtime.secondaryRootName
+		rootName := rt.secondaryRootName
 		if rootName == "" {
-			rootName = collectionSecondaryRootName(p.collection, runtime.def.name)
+			rootName = collectionSecondaryRootName(p.collection, rt.def.name)
 		}
 		secondaryPlan := directBufferedSecondaryRootPlan{
 			rootName:   rootName,
 			entries:    make([]directBufferedSecondaryRootEntry, entryCount),
 			arena:      make([]byte, 0, keyBytes),
-			indexName:  runtime.def.name,
-			valueType:  runtime.def.valueType,
-			unique:     runtime.def.unique,
+			indexName:  rt.def.name,
+			valueType:  rt.def.valueType,
+			unique:     rt.def.unique,
 			sets:       entryCount,
 			keyBytes:   keyBytes,
 			runtimeIdx: runtimeIdx,
@@ -2096,14 +2285,14 @@ func (p insertBatchPlanner) singleDirectBufferedSecondaryRootPlans(item *insertB
 		for i, encoded := range values {
 			var key []byte
 			var err error
-			secondaryPlan.arena, key, err = appendIndexEntryKeyForValueType(secondaryPlan.arena, runtime.def.valueType, encoded, item.id)
+			secondaryPlan.arena, key, err = appendIndexEntryKeyForValueType(secondaryPlan.arena, rt.def.valueType, encoded, item.id)
 			if err != nil {
 				return nil, 0, err
 			}
 			secondaryPlan.entries[i] = directBufferedSecondaryRootEntry{key: key}
 		}
-		runStats.Build = time.Since(runStart)
-		if stats != nil {
+		if trackStats {
+			runStats.Build = time.Since(runStart)
 			stats.SecondaryRuns = append(stats.SecondaryRuns, runStats)
 			stats.SecondaryEntries += entryCount
 			stats.SecondaryKeyBytes += keyBytes
@@ -2740,22 +2929,57 @@ func (p insertBatchPlanner) emitGroupedSecondaryRunTableWithScratch(scratch *ins
 }
 
 func secondaryEntryOrderStats(items []insertBatchItem, runtimeIdx int, documentIDOrder []int) (entryCount int, keyBytes int, alreadySorted bool, err error) {
+	return secondaryEntryOrderStatsForValueType(items, runtimeIdx, documentIDOrder, IndexValueString, true)
+}
+
+func secondaryEntryOrderStatsForValueType(items []insertBatchItem, runtimeIdx int, documentIDOrder []int, valueType IndexValueType, checkSorted bool) (entryCount int, keyBytes int, alreadySorted bool, err error) {
 	alreadySorted = true
 	var lastValue []byte
 	var lastDocumentID []byte
+	isV2 := valueType == IndexValueBSONOrderedV2
+	const maxInt = int(^uint(0) >> 1)
 	for i := range items {
 		idx := orderedItemIndex(documentIDOrder, i)
-		for _, encoded := range items[idx].state.valuesAt(runtimeIdx) {
+		vals := items[idx].state.valuesAt(runtimeIdx)
+		if len(vals) == 0 {
+			continue
+		}
+		docID := items[idx].id
+		idBytes := len(docID)
+		if isV2 {
+			if idBytes > bsonIndexKeyComponentV2MaxBytes-3 {
+				return 0, 0, false, errBSONIndexKeyV2TooLarge
+			}
+			if hasZeroByteFast(docID) {
+				for _, b := range docID {
+					if b == 0 {
+						idBytes++
+					}
+				}
+				if idBytes > bsonIndexKeyComponentV2MaxBytes-3 {
+					return 0, 0, false, errBSONIndexKeyV2TooLarge
+				}
+			}
+			idBytes += 3
+		}
+		for _, encoded := range vals {
 			if len(encoded) > 65535 {
 				return 0, 0, false, errors.New("collections: index key too large")
 			}
-			if alreadySorted && entryCount > 0 && compareIndexEntryKeyParts(lastValue, lastDocumentID, encoded, items[idx].id) > 0 {
-				alreadySorted = false
+			if checkSorted && alreadySorted {
+				if entryCount > 0 && compareIndexEntryKeyParts(lastValue, lastDocumentID, encoded, docID) > 0 {
+					alreadySorted = false
+				} else {
+					lastValue = encoded
+					lastDocumentID = docID
+				}
 			}
-			lastValue = encoded
-			lastDocumentID = items[idx].id
+			kb := len(encoded) + idBytes
+			if kb > maxInt-keyBytes {
+				return 0, 0, false, errors.New("collections: index key too large")
+			}
 			entryCount++
-			keyBytes += len(encoded) + len(items[idx].id)
+			keyBytes += kb
 		}
 	}
 	return entryCount, keyBytes, alreadySorted, nil
@@ -3835,7 +4059,8 @@ func (a *indexEncodeArena) appendState(runtimeCount int) orderedDocumentIndexSta
 		return nil
 	}
 	if a.states == nil {
-		return make(orderedDocumentIndexState, runtimeCount)
+		a.states = make([][][]byte, runtimeCount)
+		return a.states[:runtimeCount:runtimeCount]
 	}
 	start := len(a.states)
 	end := start + runtimeCount
@@ -3849,6 +4074,7 @@ func (a *indexEncodeArena) appendState(runtimeCount int) orderedDocumentIndexSta
 		a.states = next
 	} else {
 		a.states = a.states[:end]
+		clear(a.states[start:end])
 	}
 	return a.states[start:end:end]
 }
@@ -4398,11 +4624,90 @@ func indexEntryKey(encodedValue, documentID []byte) ([]byte, error) {
 	return out, nil
 }
 
+func hasZeroByteFast(b []byte) bool {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		w := binary.LittleEndian.Uint64(b[i : i+8])
+		if ((w - 0x0101010101010101) & ^w & 0x8080808080808080) != 0 {
+			return true
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIINoNulFast(b []byte) bool {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		w := binary.LittleEndian.Uint64(b[i : i+8])
+		if ((w | (w - 0x0101010101010101)) & 0x8080808080808080) != 0 {
+			return false
+		}
+	}
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c == 0 || c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// validateBSONIndexKeyComponentV2Fast validates common single-component
+// ascending BSON v2 encoded values without closure/utf8.Valid overhead.
+// Returns true only when component is guaranteed valid per
+// validateBSONIndexKeyComponentsV2; callers fall back to the full validator on
+// false (compound keys, descending components, finite numbers, non-ASCII UTF-8,
+// NUL-escaped strings, or malformed inputs).
+func validateBSONIndexKeyComponentV2Fast(component []byte) bool {
+	n := len(component)
+	if n < 2 || component[0] != bsonIndexKeyComponentV2AscendingMarker || n > bsonIndexKeyComponentV2MaxBytes {
+		return false
+	}
+	switch component[1] {
+	case bsonIndexKeyTagStringV2:
+		if n < 4 || component[n-2] != 0 || component[n-1] != 0 {
+			return false
+		}
+		return isASCIINoNulFast(component[2 : n-2])
+	case bsonIndexKeyTagMissingV2, bsonIndexKeyTagNullV2:
+		return n == 2
+	case bsonIndexKeyTagBoolV2:
+		return n == 3 && component[2] <= 1
+	case bsonIndexKeyTagObjectIDV2:
+		return n == 14
+	case bsonIndexKeyTagDateTimeV2, bsonIndexKeyTagTimestampV2:
+		return n == 10
+	case bsonIndexKeyTagNumberV2:
+		if n == 3 {
+			c := component[2]
+			return c == bsonIndexNumberZeroV2 ||
+				c == bsonIndexNumberNaNV2 ||
+				c == bsonIndexNumberNegativeInfinityV2 ||
+				c == bsonIndexNumberPositiveInfinityV2
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func appendIndexEntryKey(dst, encodedValue, documentID []byte) ([]byte, []byte, error) {
+	need := len(encodedValue) + len(documentID)
 	start := len(dst)
-	dst = append(dst, encodedValue...)
-	dst = append(dst, documentID...)
-	return dst, dst[start:len(dst):len(dst)], nil
+	if cap(dst)-start < need {
+		dst = slices.Grow(dst, need)
+	}
+	end := start + need
+	dst = dst[:end]
+	out := dst[start:end:end]
+	copy(out, encodedValue)
+	copy(out[len(encodedValue):], documentID)
+	return dst, out, nil
 }
 
 // indexEntryKeySizeForValueType prices the exact maintained key image before
@@ -4411,16 +4716,21 @@ func indexEntryKeySizeForValueType(valueType IndexValueType, encodedValue, docum
 	limit := int(^uint(0) >> 1)
 	idBytes := len(documentID)
 	if valueType == IndexValueBSONOrderedV2 {
-		for _, b := range documentID {
-			if b == 0 {
-				if idBytes == limit {
-					return 0, errBSONIndexKeyV2TooLarge
-				}
-				idBytes++
-			}
-		}
 		if idBytes > bsonIndexKeyComponentV2MaxBytes-3 {
 			return 0, errBSONIndexKeyV2TooLarge
+		}
+		if hasZeroByteFast(documentID) {
+			for _, b := range documentID {
+				if b == 0 {
+					if idBytes == limit {
+						return 0, errBSONIndexKeyV2TooLarge
+					}
+					idBytes++
+				}
+			}
+			if idBytes > bsonIndexKeyComponentV2MaxBytes-3 {
+				return 0, errBSONIndexKeyV2TooLarge
+			}
 		}
 		idBytes += 3 // marker and the two-byte terminator
 	}
@@ -4436,6 +4746,24 @@ func indexEntryKeySizeForValueType(valueType IndexValueType, encodedValue, docum
 func appendIndexEntryKeyForValueType(dst []byte, valueType IndexValueType, encodedValue, documentID []byte) ([]byte, []byte, error) {
 	if valueType != IndexValueBSONOrderedV2 {
 		return appendIndexEntryKey(dst, encodedValue, documentID)
+	}
+	if len(documentID) <= bsonIndexKeyComponentV2MaxBytes-3 &&
+		validateBSONIndexKeyComponentV2Fast(encodedValue) &&
+		!hasZeroByteFast(documentID) {
+		n := len(encodedValue) + 1 + len(documentID) + 2
+		start := len(dst)
+		if cap(dst)-start < n {
+			dst = slices.Grow(dst, n)
+		}
+		end := start + n
+		dst = dst[:end]
+		out := dst[start:end:end]
+		copy(out, encodedValue)
+		out[len(encodedValue)] = bsonIndexKeyDocumentIDSuffixMarkerV2
+		copy(out[len(encodedValue)+1:], documentID)
+		out[n-2] = 0
+		out[n-1] = 0
+		return dst, out, nil
 	}
 	return appendBSONIndexEntryKeyV2(dst, encodedValue, documentID)
 }

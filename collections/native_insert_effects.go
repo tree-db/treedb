@@ -5,8 +5,8 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/txnhistory"
 )
 
 func trimCollectionDomainPrefix(root, name string) string {
@@ -61,7 +61,8 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 	if !count(len(plan.templateEntries)) || !count(len(plan.indexStateEntries)) {
 		return nil, nil, memtable.ErrCOWCapacity
 	}
-	for _, secondary := range plan.secondaryRootPlans {
+	for idx := range plan.secondaryRootPlans {
+		secondary := &plan.secondaryRootPlans[idx]
 		if secondary.runtimeIdx < 0 || !count(len(secondary.entries)) {
 			return nil, nil, memtable.ErrCOWCapacity
 		}
@@ -143,31 +144,40 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 		return txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: incarnation, Domain: domain, Interpretation: 1}
 	}
 	primaryNS := namespace(1)
-	if preCollapse {
-		for i, row := range plan.primaryEntries {
-			pm := &primary[i]
-			pm.Key = row.key
-			pm.Value = row.value
-			pm.Ptr = row.ptr
-			pm.Flags = row.flags
-		}
-		if len(plan.primaryEntries) > 0 {
+	if len(plan.primaryEntries) > 0 {
+		pRows := plan.primaryEntries
+		_ = primary[len(pRows)-1]
+		if preCollapse {
+			for i := range pRows {
+				row := &pRows[i]
+				pm := &primary[i]
+				pm.Key = row.key
+				pm.Value = row.value
+				pm.Ptr = row.ptr
+				pm.Flags = row.flags
+			}
 			appendCapacityBarrier(primaryNS)
-		}
-	} else {
-		for i, row := range plan.primaryEntries {
-			pm := &primary[i]
-			pm.Key = row.key
-			pm.Value = row.value
-			pm.Ptr = row.ptr
-			pm.Flags = row.flags
-			ef := &effects[i]
-			ef.Namespace = primaryNS
-			ef.Kind = txnhistory.PointEffect
-			ef.Key = row.key
+		} else {
+			_ = effects[len(pRows)-1]
+			for i := range pRows {
+				row := &pRows[i]
+				pm := &primary[i]
+				pm.Key = row.key
+				pm.Value = row.value
+				pm.Ptr = row.ptr
+				pm.Flags = row.flags
+				ef := &effects[i]
+				ef.Namespace = primaryNS
+				ef.Kind = txnhistory.PointEffect
+				ef.Key = row.key
+			}
 		}
 	}
 	effectOff := len(primary)
+	policyHint := 0
+	if len(plan.rootNames) > 0 && plan.rootNames[0] == plan.primaryRootName {
+		policyHint = 1
+	}
 	appendRows := func(root string, domain uint64, rows []directBufferedRootEntry) {
 		n := len(rows)
 		if n == 0 {
@@ -176,8 +186,10 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 		ns := namespace(domain)
 		entries := mutationSlab[mutationOff : mutationOff+n : mutationOff+n]
 		mutationOff += n
+		_ = entries[n-1]
 		if preCollapse {
-			for i, row := range rows {
+			for i := range rows {
+				row := &rows[i]
 				em := &entries[i]
 				em.Key = row.key
 				em.Value = row.value
@@ -187,7 +199,9 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 			appendCapacityBarrier(ns)
 		} else {
 			dst := effects[effectOff : effectOff+n]
-			for i, row := range rows {
+			_ = dst[n-1]
+			for i := range rows {
+				row := &rows[i]
 				em := &entries[i]
 				em.Key = row.key
 				em.Value = row.value
@@ -200,54 +214,86 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 			}
 			effectOff += n
 		}
-		additional = append(additional, nativeJSONDomainChange{name: trimCollectionDomainPrefix(root, name), policy: nativeInsertRootPolicy(plan, root), domain: domain, entries: entries})
+		additional = append(additional, nativeJSONDomainChange{name: trimCollectionDomainPrefix(root, name), policy: nativeInsertRootPolicyHint(plan, root, &policyHint), domain: domain, entries: entries})
 	}
 	appendRows(plan.templateRootName, 2, plan.templateEntries)
 	appendRows(plan.indexStateRootName, 3, plan.indexStateEntries)
-	secondaryDomain := func(index int) uint64 {
-		if meta != nil {
-			return nativeJSONSecondaryDomainNumber(*meta, index)
-		}
-		return uint64(index) + 4
+	secDomainBase := uint64(4)
+	if meta != nil {
+		secDomainBase = nativeJSONSecondaryDomainNumber(*meta, 0)
 	}
-	for _, secondary := range plan.secondaryRootPlans {
-		n := len(secondary.entries)
+	for idx := range plan.secondaryRootPlans {
+		secondary := &plan.secondaryRootPlans[idx]
+		rows := secondary.entries
+		n := len(rows)
 		if n == 0 {
 			continue
 		}
-		secDomain := secondaryDomain(secondary.runtimeIdx)
+		secDomain := secDomainBase + uint64(secondary.runtimeIdx)
 		ns := namespace(secDomain)
 		entries := mutationSlab[mutationOff : mutationOff+n : mutationOff+n]
 		mutationOff += n
+		_ = entries[n-1]
+		_ = rows[n-1]
+		noTombstones := secondary.deletes == 0 && secondary.sets == n
 		if preCollapse {
-			for i, row := range secondary.entries {
-				flags := byte(node.FlagInline)
-				if row.tombstone {
-					flags = node.FlagTombstone
+			if noTombstones {
+				for i := 0; i < n; i++ {
+					em := &entries[i]
+					em.Key = rows[i].key
+					em.Flags = node.FlagInline
 				}
-				em := &entries[i]
-				em.Key = row.key
-				em.Flags = flags
+			} else {
+				for i := 0; i < n; i++ {
+					flags := byte(node.FlagInline)
+					if rows[i].tombstone {
+						flags = node.FlagTombstone
+					}
+					em := &entries[i]
+					em.Key = rows[i].key
+					em.Flags = flags
+				}
 			}
 			appendCapacityBarrier(ns)
 		} else {
 			dst := effects[effectOff : effectOff+n]
-			for i, row := range secondary.entries {
-				flags := byte(node.FlagInline)
-				if row.tombstone {
-					flags = node.FlagTombstone
+			_ = dst[n-1]
+			if noTombstones {
+				for i := 0; i < n; i++ {
+					key := rows[i].key
+					em := &entries[i]
+					em.Key = key
+					em.Flags = node.FlagInline
+					ef := &dst[i]
+					ef.Namespace = ns
+					ef.Kind = txnhistory.PointEffect
+					ef.Key = key
 				}
-				em := &entries[i]
-				em.Key = row.key
-				em.Flags = flags
-				ef := &dst[i]
-				ef.Namespace = ns
-				ef.Kind = txnhistory.PointEffect
-				ef.Key = row.key
+			} else {
+				for i := 0; i < n; i++ {
+					row := &rows[i]
+					flags := byte(node.FlagInline)
+					if row.tombstone {
+						flags = node.FlagTombstone
+					}
+					key := row.key
+					em := &entries[i]
+					em.Key = key
+					em.Flags = flags
+					ef := &dst[i]
+					ef.Namespace = ns
+					ef.Kind = txnhistory.PointEffect
+					ef.Key = key
+				}
 			}
 			effectOff += n
 		}
-		additional = append(additional, nativeJSONDomainChange{name: trimCollectionDomainPrefix(secondary.rootName, name), policy: nativeInsertRootPolicy(plan, secondary.rootName), domain: secDomain, entries: entries})
+		additional = append(additional, nativeJSONDomainChange{
+			name:    trimCollectionDomainPrefix(secondary.rootName, name),
+			policy:  nativeInsertRootPolicyHint(plan, secondary.rootName, &policyHint),
+			domain:  secDomain,
+			entries: entries,
+		})
 	}
 	// Full-domain text ranges follow the unchanged non-text point prefix. They
 	// retain the original Interpretation=1 and nil start/end bounds.
@@ -267,6 +313,20 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 		return additional, effects, nil
 	}
 	return additional, effects[:effectOff], nil
+}
+
+func nativeInsertRootPolicyHint(plan *directBufferedInsertPlan, root string, hint *int) backenddb.OrderedRootStoragePolicy {
+	if h := *hint; h < len(plan.rootNames) && h < len(plan.policies) && plan.rootNames[h] == root {
+		*hint = h + 1
+		return plan.policies[h]
+	}
+	for i, candidate := range plan.rootNames {
+		if candidate == root && i < len(plan.policies) {
+			*hint = i + 1
+			return plan.policies[i]
+		}
+	}
+	return 0
 }
 
 func nativeInsertRootPolicy(plan *directBufferedInsertPlan, root string) backenddb.OrderedRootStoragePolicy {

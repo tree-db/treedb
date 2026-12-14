@@ -295,3 +295,131 @@ func BenchmarkBytesAllASCII(b *testing.B) {
 		}
 	}
 }
+
+func TestBytesAllASCIIAndValidUTF8(t *testing.T) {
+	if ascii, valid := BytesAllASCIIAndValidUTF8(nil); !ascii || !valid {
+		t.Fatalf("nil: got (%v, %v), want (true, true)", ascii, valid)
+	}
+	if ascii, valid := BytesAllASCIIAndValidUTF8([]byte{}); !ascii || !valid {
+		t.Fatalf("empty: got (%v, %v), want (true, true)", ascii, valid)
+	}
+	cases := []struct {
+		name      string
+		data      []byte
+		wantASCII bool
+		wantUTF8  bool
+	}{
+		{name: "short_ascii", data: []byte("hello"), wantASCII: true, wantUTF8: true},
+		{name: "long_ascii", data: []byte(strings.Repeat("abcdef0123456789", 8)), wantASCII: true, wantUTF8: true},
+		{name: "valid_utf8_start", data: []byte("café-日本語-🚀"), wantASCII: false, wantUTF8: true},
+		{name: "valid_utf8_after_40_ascii", data: []byte(strings.Repeat("a", 40) + "é日本語🚀"), wantASCII: false, wantUTF8: true},
+		{name: "invalid_lone_cont", data: []byte("abc\x80def"), wantASCII: false, wantUTF8: false},
+		{name: "invalid_truncated_2byte", data: []byte(strings.Repeat("x", 35) + "\xc3"), wantASCII: false, wantUTF8: false},
+		{name: "invalid_0xff", data: []byte("prefix-\xff-suffix"), wantASCII: false, wantUTF8: false},
+		{name: "invalid_surrogate", data: []byte("abc\xed\xa0\x80def"), wantASCII: false, wantUTF8: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotASCII, gotUTF8 := BytesAllASCIIAndValidUTF8(tc.data)
+			if gotASCII != tc.wantASCII || gotUTF8 != tc.wantUTF8 {
+				t.Fatalf("BytesAllASCIIAndValidUTF8(%q)=(%v, %v) want (%v, %v)", tc.data, gotASCII, gotUTF8, tc.wantASCII, tc.wantUTF8)
+			}
+		})
+	}
+}
+
+func TestFlatDictionaryClassifyUTF8_SplitBoundaryAndV1V2(t *testing.T) {
+	// Split UTF-8 across entry boundary: concatenated arena contains "\xc3\xa9"
+	// (valid "é"), but entry 0 ends with "\xc3" and entry 1 starts with "\xa9".
+	// Must classify ValidUTF8=false!
+	for _, padLen := range []int{0, 5, 31, 32, 39, 63, 64} {
+		prefix := strings.Repeat("a", padLen)
+		entries := []string{prefix + "\xc3", "\xa9suffix", "plain"}
+		flat, ok := buildFlatDictionaryFromValuesByCode(entries)
+		if !ok {
+			t.Fatalf("padLen=%d: buildFlatDictionaryFromValuesByCode failed", padLen)
+		}
+		if flat.AllASCII {
+			t.Fatalf("padLen=%d: expected AllASCII=false", padLen)
+		}
+		if flat.ValidUTF8 {
+			t.Fatalf("padLen=%d: split-boundary invalid UTF-8 misclassified as ValidUTF8=true", padLen)
+		}
+	}
+
+	cases := []struct {
+		name      string
+		values    []string
+		wantASCII bool
+		wantUTF8  bool
+	}{
+		{name: "empty_only", values: []string{""}, wantASCII: true, wantUTF8: true},
+		{name: "pure_ascii", values: []string{"", "alpha", "https://example.org/p?a=1", "zeta"}, wantASCII: true, wantUTF8: true},
+		{name: "valid_mixed_utf8", values: []string{"alpha", "café", "日本語", "rocket-🚀", strings.Repeat("z", 48) + "é"}, wantASCII: false, wantUTF8: true},
+		{name: "invalid_utf8_single", values: []string{"alpha", "bad-\xff-entry", "zeta"}, wantASCII: false, wantUTF8: false},
+		{name: "invalid_utf8_split_boundary", values: []string{"aaa\xc3", "\xa9bbb", "zzz"}, wantASCII: false, wantUTF8: false},
+	}
+
+	for _, perCol := range []bool{false, true} {
+		verLabel := "v1"
+		if perCol {
+			verLabel = "v2"
+		}
+		for _, tc := range cases {
+			t.Run(verLabel+"/"+tc.name, func(t *testing.T) {
+				rows := len(tc.values)
+				ids := make([]int64, rows)
+				codes := make([]int64, rows)
+				dict := make(map[string]int64, rows)
+				for i, v := range tc.values {
+					ids[i] = int64(i + 1)
+					codes[i] = int64(i)
+					dict[v] = int64(i)
+				}
+				opts := Options{
+					SchemaVersion: 1,
+					SchemaMode:    ColumnSchemaFixed,
+					Columns: []ColumnDefinition{
+						{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+						{Name: "s", Type: ColumnTypeLowCardinalityCode, Cardinality: uint32(rows)},
+					},
+					LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+					SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+					PartPolicy:        ColumnPartPolicy{RowsPerGranule: rows, DefaultCodecBlockRows: rows},
+				}
+				part, err := BuildColumnPart(7509, opts, Batch{
+					Rows:    rows,
+					Columns: map[string][]int64{"id": ids, "s": codes},
+				})
+				if err != nil {
+					t.Fatalf("BuildColumnPart: %v", err)
+				}
+				img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+					Dictionaries:              map[string]map[string]int64{"s": dict},
+					PerColumnDictionaryBlocks: perCol,
+				})
+				if err != nil {
+					t.Fatalf("BuildColumnPartImage: %v", err)
+				}
+				parsed, err := ParseColumnPartImage(img.Bytes)
+				if err != nil {
+					t.Fatalf("ParseColumnPartImage: %v", err)
+				}
+				decoded, err := parsed.DictionariesForModes(map[string]DictionaryDecodeMode{
+					"s": {FlatValuesByCode: true},
+				})
+				if err != nil {
+					t.Fatalf("DictionariesForModes: %v", err)
+				}
+				flat, ok := decoded.FlatValuesByCode["s"]
+				if !ok {
+					t.Fatalf("missing FlatValuesByCode[s]")
+				}
+				if flat.AllASCII != tc.wantASCII || flat.ValidUTF8 != tc.wantUTF8 {
+					t.Fatalf("FlatDictionary=(AllASCII=%v, ValidUTF8=%v) want (%v, %v)",
+						flat.AllASCII, flat.ValidUTF8, tc.wantASCII, tc.wantUTF8)
+				}
+			})
+		}
+	}
+}

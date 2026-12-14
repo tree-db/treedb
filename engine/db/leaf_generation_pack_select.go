@@ -17,6 +17,7 @@ type LeafGenerationPackSelectOptions struct {
 	MaxBytesToCopy             int64
 	MinReclaimPerByteCopiedPPM int
 	allowZeroDeadConsolidation bool
+	allowCodecUpgradeRepack    bool
 }
 
 // LeafGenerationPackSelection summarizes a bounded subset of pack candidates.
@@ -63,6 +64,10 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 	if len(plan.Candidates) == 0 {
 		return LeafGenerationPackSelection{}, fmt.Errorf("leaf generation pack selection: plan produced no candidate generations")
 	}
+	if opts.allowCodecUpgradeRepack && plan.CodecUpgradeCandidates > 0 && plan.ExpectedReclaimBytes == 0 {
+		opts.Force = true
+		return selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)
+	}
 	if opts.allowZeroDeadConsolidation && plan.ConsolidationCandidates > 0 && plan.ExpectedReclaimBytes == 0 {
 		opts.Force = true
 		sel, err := selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)
@@ -85,6 +90,7 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 func selectLeafGenerationPackCandidatesGreedy(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
 	var out LeafGenerationPackSelection
 	rejectedOversizeActionable := false
+	hasCodecUpgrade := false
 	var rejected leafGenerationPackSelectionThresholdRejections
 	for _, gen := range plan.Candidates {
 		if err := ctx.Err(); err != nil {
@@ -94,14 +100,16 @@ func selectLeafGenerationPackCandidatesGreedy(ctx context.Context, plan LeafGene
 			break
 		}
 		if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && out.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
-			if ok, flags := leafGenerationPackSelectionThresholdsOK(out.BytesDead+gen.BytesDead, out.BytesToCopy+gen.BytesToCopy, opts); ok {
+			if ok, flags := leafGenerationPackSelectionThresholdsOK(out.BytesDead+gen.BytesDead, out.BytesToCopy+gen.BytesToCopy, opts); ok || (opts.allowCodecUpgradeRepack && gen.CodecUpgradeEligible) {
 				rejectedOversizeActionable = true
 			} else {
 				rejected.merge(flags)
 			}
 			continue
 		}
-		if !opts.Force && opts.MinReclaimPerByteCopiedPPM > 0 {
+		if opts.allowCodecUpgradeRepack && gen.CodecUpgradeEligible {
+			hasCodecUpgrade = true
+		} else if !opts.Force && !hasCodecUpgrade && opts.MinReclaimPerByteCopiedPPM > 0 {
 			tentativeDead := out.BytesDead + gen.BytesDead
 			tentativeCopy := out.BytesToCopy + gen.BytesToCopy
 			if tentativeCopy > 0 && ratioPPM(tentativeDead, tentativeCopy) < opts.MinReclaimPerByteCopiedPPM {
@@ -111,7 +119,11 @@ func selectLeafGenerationPackCandidatesGreedy(ctx context.Context, plan LeafGene
 		}
 		appendLeafGenerationPackSelection(&out, gen)
 	}
-	return finalizeLeafGenerationPackSelection(out, opts, rejectedOversizeActionable, rejected)
+	finalizeOpts := opts
+	if opts.allowCodecUpgradeRepack && hasCodecUpgrade {
+		finalizeOpts.Force = true
+	}
+	return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
 }
 
 func selectLeafGenerationPackCandidatesBounded(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
@@ -173,9 +185,53 @@ func selectLeafGenerationPackCandidatesBounded(ctx context.Context, plan LeafGen
 		}
 	}
 	if !haveBest {
+		if opts.allowCodecUpgradeRepack && plan.CodecUpgradeCandidates > 0 {
+			var out LeafGenerationPackSelection
+			for _, gen := range plan.Candidates {
+				if !gen.CodecUpgradeEligible {
+					continue
+				}
+				if len(out.GenerationIDs) >= maxGenerations {
+					break
+				}
+				if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && out.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
+					rejectedOversizeActionable = true
+					continue
+				}
+				appendLeafGenerationPackSelection(&out, gen)
+			}
+			finalizeOpts := opts
+			if len(out.GenerationIDs) > 0 {
+				finalizeOpts.Force = true
+			}
+			return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
+		}
 		return finalizeLeafGenerationPackSelection(LeafGenerationPackSelection{}, opts, rejectedOversizeActionable, rejected)
 	}
 	chosen := append([]int(nil), bestState.indices...)
+	if opts.allowCodecUpgradeRepack && plan.CodecUpgradeCandidates > 0 && len(chosen) < maxGenerations {
+		inChosen := make([]bool, len(plan.Candidates))
+		for _, idx := range chosen {
+			inChosen[idx] = true
+		}
+		curCopy := bestState.bytesToCopy
+		for idx, gen := range plan.Candidates {
+			if len(chosen) >= maxGenerations {
+				break
+			}
+			if inChosen[idx] || !gen.CodecUpgradeEligible {
+				continue
+			}
+			tentativeCopy := curCopy + gen.BytesToCopy
+			if opts.MaxBytesToCopy > 0 && tentativeCopy > opts.MaxBytesToCopy {
+				continue
+			}
+			chosen = append(chosen, idx)
+			inChosen[idx] = true
+			curCopy = tentativeCopy
+		}
+		sort.Ints(chosen)
+	}
 	if opts.allowZeroDeadConsolidation && plan.ConsolidationCandidates > 0 && len(chosen) < maxGenerations {
 		inChosen := make([]bool, len(plan.Candidates))
 		for _, idx := range chosen {
@@ -204,10 +260,18 @@ func selectLeafGenerationPackCandidatesBounded(ctx context.Context, plan LeafGen
 		sort.Ints(chosen)
 	}
 	var out LeafGenerationPackSelection
+	hasCodecUpgrade := false
 	for _, idx := range chosen {
+		if plan.Candidates[idx].CodecUpgradeEligible {
+			hasCodecUpgrade = true
+		}
 		appendLeafGenerationPackSelection(&out, plan.Candidates[idx])
 	}
-	return finalizeLeafGenerationPackSelection(out, opts, rejectedOversizeActionable, rejected)
+	finalizeOpts := opts
+	if opts.allowCodecUpgradeRepack && hasCodecUpgrade {
+		finalizeOpts.Force = true
+	}
+	return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
 }
 
 var errLeafGenerationPackSelectionThreshold = errors.New("leaf generation pack selection threshold")

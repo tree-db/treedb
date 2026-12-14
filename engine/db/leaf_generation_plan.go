@@ -4,15 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/bits"
+	"os"
 	"sort"
 	"sync"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -59,6 +61,11 @@ type LeafGenerationPlanOptions struct {
 	consolidateSmallGenerationMaxBytes        int64
 	consolidateSmallGenerationMinCount        int
 	consolidateSmallGenerationStandaloneCount int
+
+	// Internal codec-upgrade knob enabled only by CompactStorageFull so sealed
+	// generations containing LZ4 outer-leaf frames are eligible for ZSTD repack
+	// when the database configures ZSTD compression (e.g. ProfileCommandWALDurable).
+	repackCodecUpgradeToZSTD bool
 }
 
 type LeafGenerationPlanGeneration struct {
@@ -79,6 +86,7 @@ type LeafGenerationPlanGeneration struct {
 	LiveRatioPPM              int
 	WholeGenerationGCEligible bool
 	Eligible                  bool
+	CodecUpgradeEligible      bool
 	SkipReason                string
 }
 
@@ -102,6 +110,7 @@ type LeafGenerationPlan struct {
 	RemoteImmutableSkippedGenerations int
 	RemoteImmutableSkippedBytes       int64
 	ConsolidationCandidates           int
+	CodecUpgradeCandidates            int
 
 	stateKey  treeReachabilityCacheKey
 	liveStats leafGenerationLiveScanStats
@@ -452,6 +461,35 @@ func (db *DB) leafGenerationPlanFromLiveStats(opts LeafGenerationPlanOptions, st
 		}
 	}
 
+	if !opts.Force && opts.repackCodecUpgradeToZSTD && db.leafGenerationPackTargetCodecIsZSTD() {
+		for i := range plan.Generations {
+			g := &plan.Generations[i]
+			if g.State != leafGenerationStateSealed || g.BytesLive <= 0 || g.WholeGenerationGCEligible || g.SkipReason == leafGenerationPlanSkipRemoteImmutable {
+				continue
+			}
+			if opts.MinPublishedAgeCommits > 0 && g.AgeCommits < opts.MinPublishedAgeCommits {
+				continue
+			}
+			if !db.leafGenerationHasLZ4Frames(set, g.FileIDs) {
+				continue
+			}
+			g.CodecUpgradeEligible = true
+			plan.CodecUpgradeCandidates++
+			if !g.Eligible {
+				g.Eligible = true
+				g.SkipReason = ""
+				plan.Candidates = append(plan.Candidates, *g)
+			} else {
+				for j := range plan.Candidates {
+					if plan.Candidates[j].GenerationID == g.GenerationID {
+						plan.Candidates[j].CodecUpgradeEligible = true
+						break
+					}
+				}
+			}
+		}
+	}
+
 	rankLeafGenerationPlanCandidates(plan.Candidates)
 	plan.CandidateGenerationIDs = make([]uint64, 0, len(plan.Candidates))
 	for _, gen := range plan.Candidates {
@@ -469,6 +507,90 @@ func (db *DB) leafGenerationPlanFromLiveStats(opts LeafGenerationPlanOptions, st
 	return plan
 }
 
+func (db *DB) leafGenerationPackTargetCodecIsZSTD() bool {
+	if db == nil || !db.indexOuterLeavesInValueLog || db.valueLogCompression == ValueLogCompressionOff {
+		return false
+	}
+	codec := leafPageBlockCodecFromOptionsWithZSTD(
+		db.valueLogCompression,
+		db.valueLogAutoPolicy,
+		db.valueLogBlockCodec,
+		db.indexOuterLeavesInValueLog,
+		db.allowOuterLeafZSTD,
+	)
+	return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
+}
+
+func (db *DB) leafGenerationHasLZ4Frames(set *valuelog.Set, fileIDs []uint32) bool {
+	for _, rawFileID := range fileIDs {
+		if rawFileID == 0 {
+			continue
+		}
+		if set != nil {
+			if f := set.Files[page.ValueLogFileID(rawFileID)]; f != nil && f.File != nil && !f.IsRemote() {
+				if info, err := f.File.Stat(); err == nil && valuelogReaderAtHasLZ4Frames(f.File, info.Size()) {
+					return true
+				}
+				continue
+			}
+		}
+		path := leafGenerationFallbackPath(db.dir, rawFileID)
+		if path == "" {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		info, statErr := f.Stat()
+		hasLZ4 := statErr == nil && valuelogReaderAtHasLZ4Frames(f, info.Size())
+		_ = f.Close()
+		if hasLZ4 {
+			return true
+		}
+	}
+	return false
+}
+
+func valuelogReaderAtHasLZ4Frames(r io.ReaderAt, size int64) bool {
+	if r == nil || size < int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) {
+		return false
+	}
+	const recordFlagGrouped byte = 1 << 0
+	var (
+		recordHeader [valuelog.HeaderSize]byte
+		frameHeader  [valuelog.FrameHeaderSize]byte
+		off          int64
+	)
+	for off+int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) <= size {
+		if _, err := r.ReadAt(recordHeader[:], off); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return false
+			}
+			return false
+		}
+		if recordHeader[4] != valuelog.Version {
+			return false
+		}
+		bodyLen := int64(binary.LittleEndian.Uint32(recordHeader[16:20]))
+		if bodyLen < 0 || off+int64(valuelog.HeaderSize)+bodyLen > size {
+			return false
+		}
+		if recordHeader[5]&recordFlagGrouped != 0 && bodyLen >= int64(valuelog.FrameHeaderSize) {
+			if _, err := r.ReadAt(frameHeader[:], off+int64(valuelog.HeaderSize)); err != nil {
+				return false
+			}
+			if frameHeader[0] == valuelog.FrameVersion &&
+				frameHeader[1]&valuelog.FrameFlagCompressed != 0 &&
+				valuelog.BlockCodec(frameHeader[3]) == valuelog.BlockCodecLZ4 {
+				return true
+			}
+		}
+		off += int64(valuelog.HeaderSize) + bodyLen
+	}
+	return false
+}
+
 func leafGenerationPlanAdmission(opts LeafGenerationPlanOptions, plan LeafGenerationPlan) string {
 	if len(plan.Candidates) == 0 {
 		return leafGenerationPlanAdmissionNoCandidates
@@ -480,6 +602,9 @@ func leafGenerationPlanAdmission(opts LeafGenerationPlanOptions, plan LeafGenera
 		return leafGenerationPlanAdmissionTooFewGenerations
 	}
 	if plan.ConsolidationCandidates > 0 && plan.ExpectedReclaimBytes == 0 && opts.consolidateSmallGenerationMaxBytes > 0 {
+		return leafGenerationPlanAdmissionEligible
+	}
+	if plan.CodecUpgradeCandidates > 0 && opts.repackCodecUpgradeToZSTD {
 		return leafGenerationPlanAdmissionEligible
 	}
 	if opts.MinExpectedReclaimBytes > 0 && plan.ExpectedReclaimBytes < opts.MinExpectedReclaimBytes {

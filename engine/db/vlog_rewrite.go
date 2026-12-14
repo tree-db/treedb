@@ -19,6 +19,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/collectionwal"
@@ -29,16 +30,15 @@ import (
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/outerleaf"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/transactionowner"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/template"
+	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 const defaultValueLogRewriteSegmentBytes = 128 << 20
@@ -5862,6 +5862,32 @@ func (w *rewriteWriter) Close() error {
 		err = joinOriginalWriterCleanup(err, actual)
 	}
 	return err
+}
+
+func (w *rewriteWriter) DetachSealedLeafPageLogSegments(sealedRawFileIDs map[uint32]struct{}) error {
+	if w == nil || len(sealedRawFileIDs) == 0 || w.leafW == nil {
+		return nil
+	}
+	rawID, ok := rawLeafGenerationFileID(w.leafCurrentFileID)
+	if !ok {
+		return nil
+	}
+	if _, sealed := sealedRawFileIDs[rawID]; !sealed {
+		return nil
+	}
+	if err := w.flushPendingBatches(); err != nil {
+		return err
+	}
+	if err := w.leafW.Sync(); err != nil {
+		return err
+	}
+	if err := w.leafW.Close(); err != nil {
+		return err
+	}
+	w.leafW = nil
+	w.leafCurrentPath = ""
+	w.leafCurrentFileID = 0
+	return nil
 }
 
 func (w *rewriteWriter) createdFileIDs() ([]uint32, error) {

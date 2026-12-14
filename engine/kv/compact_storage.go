@@ -110,10 +110,22 @@ func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions
 	return db.backend.CompactStoragePlan(ctx, treedbdb.CompactStorageOptions(opts))
 }
 
-// CompactStorage runs the recommended full storage compaction sequence:
-// value-log rewrite, value-log GC, leaf-generation pack, leaf-generation GC,
-// index vacuum, final GC settle passes, empty value-log file cleanup, and a
-// final audit.
+// CompactStorage runs the canonical full storage cleanup sequence across all
+// TreeDB storage domains: value_vlog rewrite & GC, leaf_vlog active-lane
+// sealing + ZSTD repack & GC (in CompactStorageFull / CompactStorageExhaustive),
+// system metadata GC, index.db online vacuum, final GC settle passes, empty
+// value-log file cleanup, and a final audit.
+//
+// Maintenance taxonomy (3 verbs):
+//   - Checkpoint: durability boundary that flushes buffered memtables and
+//     advances the durable root (does not repack or defragment storage).
+//   - CompactStorage (Mode: CompactStorageFull): canonical full storage cleanup
+//     across value_vlog, leaf_vlog (including sealing active lanes and
+//     upgrading LZ4 outer leaves to ZSTD when configured), and index.db. Use
+//     CompactStorageQuick for bounded/fast reclamation without active-lane
+//     sealing or codec-upgrade repack.
+//   - VacuumIndexOnline: low-level index.db-only B-tree defragmentation
+//     (< 1ms no-op when the published index root is already clean).
 func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
 	var out CompactStorageStats
 	if err := db.ensureOpen(); err != nil {

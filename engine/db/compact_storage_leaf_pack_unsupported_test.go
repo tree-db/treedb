@@ -9,9 +9,9 @@ import (
 	"sync"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func TestCompactStorageNonExhaustiveHandlesUnsupportedLeafPackPromotion(t *testing.T) {
@@ -429,12 +429,12 @@ func TestCompactStoragePrunesDeletedLeafGenerationsAfterGuardRelease(t *testing.
 	}
 
 	stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{
-		Mode:                            CompactStorageFull,
+		Mode:                            CompactStorageQuick,
 		LeafPackMinExpectedReclaimBytes: 1,
 		LeafPackMinReclaimPerCopyPPM:    1,
 	})
 	if err != nil {
-		t.Fatalf("CompactStorage(Full): %v", err)
+		t.Fatalf("CompactStorage(Quick): %v", err)
 	}
 
 	sawUnsupportedPack := false

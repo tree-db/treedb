@@ -13,14 +13,14 @@ import (
 	"time"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/freelist"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/zipper"
 )
@@ -499,13 +499,67 @@ func vacuumReplacementChunkSize(configuredChunkSize int64, gen *indexGen) int64 
 	return configuredChunkSize
 }
 
+type vacuumRootStamp struct {
+	commitSeq        uint64
+	rootPageID       uint64
+	systemRootPageID uint64
+}
+
+func vacuumRootStampForState(state *DBState) (vacuumRootStamp, bool) {
+	if state == nil || state.CommitSeq == 0 {
+		return vacuumRootStamp{}, false
+	}
+	return vacuumRootStamp{
+		commitSeq:        state.CommitSeq,
+		rootPageID:       state.RootPageID,
+		systemRootPageID: state.SystemRootPageID,
+	}, true
+}
+
+func (db *DB) recordVacuumedRootStamp(state *DBState) {
+	if db == nil {
+		return
+	}
+	stamp, ok := vacuumRootStampForState(state)
+	if !ok {
+		return
+	}
+	copied := stamp
+	db.lastVacuumedRoot.Store(&copied)
+}
+
+func (db *DB) matchesLastVacuumedRootStamp(state *DBState) bool {
+	if db == nil {
+		return false
+	}
+	last := db.lastVacuumedRoot.Load()
+	if last == nil {
+		return false
+	}
+	cur, ok := vacuumRootStampForState(state)
+	if !ok {
+		return false
+	}
+	return *last == cur
+}
+
 func (db *DB) vacuumIndexOnlineWithStats(ctx context.Context, lockMaintenance bool) (VacuumOnlineStats, error) {
 	var stats VacuumOnlineStats
-	err := db.vacuumIndexOnlineProductionV1WithHook(ctx, lockMaintenance, nil, &stats)
+	err := db.vacuumIndexOnlineProductionV1WithHookAndForce(ctx, lockMaintenance, false, nil, &stats)
+	return stats, err
+}
+
+func (db *DB) vacuumIndexOnlineWithStatsForced(ctx context.Context, lockMaintenance bool) (VacuumOnlineStats, error) {
+	var stats VacuumOnlineStats
+	err := db.vacuumIndexOnlineProductionV1WithHookAndForce(ctx, lockMaintenance, true, nil, &stats)
 	return stats, err
 }
 
 func (db *DB) vacuumIndexOnlineProductionV1WithHook(ctx context.Context, lockMaintenance bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
+	return db.vacuumIndexOnlineProductionV1WithHookAndForce(ctx, lockMaintenance, false, afterMaintenanceLock, result)
+}
+
+func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context, lockMaintenance bool, force bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -514,6 +568,29 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHook(ctx context.Context, lockMai
 	}
 	if runtime.GOOS == "windows" {
 		return ErrVacuumUnsupported
+	}
+	if !force && db.matchesLastVacuumedRootStamp(db.state.Load()) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := db.CheckStorageMaintenanceReady(); err != nil {
+			return err
+		}
+		attemptStarted := time.Now()
+		attemptID := db.vacuumOnlineAttemptID.Add(1)
+		db.vacuumNoopSkips.Add(1)
+		db.vacuumOnlinePhase.Store("noop")
+		published := VacuumOnlineStats{
+			AttemptID:     attemptID,
+			Phase:         "noop",
+			TotalDuration: time.Since(attemptStarted),
+			WorkCompleted: false,
+		}
+		db.publishVacuumOnlineStats(published)
+		if result != nil {
+			*result = published
+		}
+		return nil
 	}
 	if lockMaintenance {
 		db.vacuumOnlinePhase.Store("publication-drain")
@@ -608,7 +685,11 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		runStats.AttemptID = db.vacuumOnlineAttemptID.Add(1)
 	}
 	publicationCompleted := false
+	var publishedNewState *DBState
 	defer func() {
+		if publicationCompleted && retErr == nil && publishedNewState != nil {
+			db.recordVacuumedRootStamp(publishedNewState)
+		}
 		runStats.TotalDuration = time.Since(runStarted)
 		runStats.Canceled = errors.Is(retErr, context.Canceled)
 		runStats.WorkCompleted = publicationCompleted
@@ -651,6 +732,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		db.vacuumNoopSkips.Add(1)
 		runStats.Phase = "pristine"
 		db.vacuumOnlinePhase.Store(runStats.Phase)
 		return nil
@@ -1989,6 +2071,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			newState.LeafGenerationStateVersion = db.leafGenerationStateVersion
 		}
 		db.state.Store(newState)
+		publishedNewState = newState
 		// Vacuum rewrites physical index pages without changing logical value-log
 		// references, so advance the exact tracker with an empty delta.
 		if err := db.valueLogRefTracker.advanceIncarnation(newState.CommitSeq, oldGen.id, nextRefIncarnation); err != nil {

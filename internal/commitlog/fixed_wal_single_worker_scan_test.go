@@ -6,12 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
 func TestTryScanFixedWALFileLSNsSingleWorkerParity(t *testing.T) {
 	if !FixedWALCreationSupported() {
 		t.Skip("fixed WAL creation unsupported")
+	}
+	if prev := runtime.GOMAXPROCS(0); prev < 2 {
+		runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
 	}
 
 	buildV3 := func(t *testing.T, frames int) (string, []byte) {

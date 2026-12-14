@@ -7,6 +7,7 @@ import (
 	"sort"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/pierrec/lz4/v4"
@@ -2571,9 +2572,10 @@ func decodeDenseDictionarySectionForColumnInto(dictionaryBytes []byte, target st
 	return nil, scratch, false, nil
 }
 
-// BytesAllASCII reports whether every byte in data is 7-bit ASCII (< 0x80)
-// using an 8-byte SWAR scan (unrolled 4x to 32 bytes per iteration).
-func BytesAllASCII(data []byte) bool {
+// firstNonASCIIChunkOffset returns len(data) when every byte in data is 7-bit
+// ASCII (< 0x80), or an offset off <= first non-ASCII byte such that every byte
+// in data[:off] is guaranteed to be 7-bit ASCII.
+func firstNonASCIIChunkOffset(data []byte) int {
 	const hiBitMask = uint64(0x8080808080808080)
 	i := 0
 	for ; i+32 <= len(data); i += 32 {
@@ -2582,30 +2584,101 @@ func BytesAllASCII(data []byte) bool {
 			binary.LittleEndian.Uint64(data[i+16:i+24]) |
 			binary.LittleEndian.Uint64(data[i+24:i+32])
 		if w&hiBitMask != 0 {
-			return false
+			return i
 		}
 	}
 	for ; i+8 <= len(data); i += 8 {
 		if binary.LittleEndian.Uint64(data[i:i+8])&hiBitMask != 0 {
-			return false
+			return i
 		}
 	}
 	for ; i < len(data); i++ {
 		if data[i] >= 0x80 {
-			return false
+			return i
 		}
 	}
-	return true
+	return len(data)
+}
+
+// BytesAllASCII reports whether every byte in data is 7-bit ASCII (< 0x80)
+// using an 8-byte SWAR scan (unrolled 4x to 32 bytes per iteration).
+func BytesAllASCII(data []byte) bool {
+	return firstNonASCIIChunkOffset(data) == len(data)
+}
+
+// BytesAllASCIIAndValidUTF8 reports whether every byte in data is 7-bit ASCII
+// and whether data is valid UTF-8 in a single pass. Pure ASCII inputs always
+// return (true, true) at SWAR ASCII speed.
+func BytesAllASCIIAndValidUTF8(data []byte) (allASCII, validUTF8 bool) {
+	off := firstNonASCIIChunkOffset(data)
+	if off == len(data) {
+		return true, true
+	}
+	return false, utf8.Valid(data[off:])
+}
+
+// FlatDictionaryClassifyUTF8 computes (AllASCII, ValidUTF8) for a flat
+// dictionary represented by arena + N+1 byte offsets in a single pass.
+// Each dictionary entry arena[offsets[i]:offsets[i+1]] is validated
+// independently so invalid UTF-8 split across adjacent entry boundaries is
+// never misclassified as valid.
+func FlatDictionaryClassifyUTF8(arena []byte, offsets []uint32) (allASCII, validUTF8 bool) {
+	if len(offsets) <= 1 {
+		return BytesAllASCIIAndValidUTF8(arena)
+	}
+	n := len(offsets) - 1
+	start0 := int(offsets[0])
+	endN := int(offsets[n])
+	if start0 < 0 || endN > len(arena) || start0 > endN {
+		return false, false
+	}
+	relOff := firstNonASCIIChunkOffset(arena[start0:endN])
+	if relOff == endN-start0 {
+		return true, true
+	}
+	off := start0 + relOff
+	// Find the first entry whose end offset exceeds off; all prior entries lie
+	// strictly inside the verified 7-bit ASCII prefix arena[start0:off].
+	offU32 := uint32(off)
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if offsets[mid+1] <= offU32 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	for k := lo; k < n; k++ {
+		start, end := int(offsets[k]), int(offsets[k+1])
+		if start > end || end > len(arena) {
+			return false, false
+		}
+		if start == end {
+			continue
+		}
+		checkStart := start
+		if k == lo && off > checkStart {
+			checkStart = off
+		}
+		if !utf8.Valid(arena[checkStart:end]) {
+			return false, false
+		}
+	}
+	return false, true
 }
 
 // FlatDictionary stores an immutable, pointer-free dictionary as a single
 // contiguous byte arena plus N+1 uint32 offsets where entry j is
 // Arena[Offsets[j]:Offsets[j+1]]. AllASCII is true when every byte in Arena
-// is 7-bit ASCII (< 0x80), computed once at decode time.
+// is 7-bit ASCII (< 0x80), and ValidUTF8 is true when every dictionary entry
+// is valid UTF-8 (always true when AllASCII is true), computed once in a
+// single pass at decode time.
 type FlatDictionary struct {
-	Arena    []byte
-	Offsets  []uint32
-	AllASCII bool
+	Arena     []byte
+	Offsets   []uint32
+	AllASCII  bool
+	ValidUTF8 bool
 }
 
 func newFlatDictionary(arena []byte, offsets []uint32) FlatDictionary {
@@ -2617,10 +2690,12 @@ func newFlatDictionary(arena []byte, offsets []uint32) FlatDictionary {
 	if len(offsets) > 0 {
 		trimmedOffsets = offsets[:len(offsets):len(offsets)]
 	}
+	allASCII, validUTF8 := FlatDictionaryClassifyUTF8(trimmedArena, trimmedOffsets)
 	return FlatDictionary{
-		Arena:    trimmedArena,
-		Offsets:  trimmedOffsets,
-		AllASCII: BytesAllASCII(trimmedArena),
+		Arena:     trimmedArena,
+		Offsets:   trimmedOffsets,
+		AllASCII:  allASCII,
+		ValidUTF8: validUTF8,
 	}
 }
 
@@ -2635,7 +2710,7 @@ func (f FlatDictionary) Len() int {
 func buildFlatDictionaryFromValuesByCode(vals []string) (FlatDictionary, bool) {
 	n := len(vals)
 	if n == 0 {
-		return FlatDictionary{AllASCII: true}, true
+		return FlatDictionary{AllASCII: true, ValidUTF8: true}, true
 	}
 	totalBytes := 0
 	for _, s := range vals {

@@ -3,12 +3,14 @@ package collections
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -281,6 +283,8 @@ type columnBlockCachedDict struct {
 	reverse       map[int64]string
 	approxBytes   int64
 	allASCII      bool
+	validUTF8     bool
+	runeLens      atomic.Pointer[[]uint32] // lazy, immutable once stored; nil unless validUTF8 && !allASCII
 }
 
 func (d *columnBlockCachedDict) count() int {
@@ -615,9 +619,125 @@ func (d *columnBlockCachedDict) buildForwardMap() map[string]int64 {
 	return fwd
 }
 
-// columnBlockBytesAllASCII reports whether every byte in data is 7-bit ASCII
-// (< 0x80) using an 8-byte SWAR scan (unrolled 4x to 32 bytes per iteration).
-func columnBlockBytesAllASCII(data []byte) bool {
+// countValidUTF8RunesSWAR returns the exact rune count of a verified-valid
+// UTF-8 byte slice by subtracting the number of UTF-8 continuation bytes
+// (0b10xxxxxx) using branchless 8-byte SWAR POPCNT.
+func countValidUTF8RunesSWAR(b []byte) int {
+	const (
+		hiBit = uint64(0x8080808080808080)
+		bit6  = uint64(0x4040404040404040)
+	)
+	n := len(b)
+	cont := 0
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		w0 := binary.LittleEndian.Uint64(b[i : i+8])
+		w1 := binary.LittleEndian.Uint64(b[i+8 : i+16])
+		w2 := binary.LittleEndian.Uint64(b[i+16 : i+24])
+		w3 := binary.LittleEndian.Uint64(b[i+24 : i+32])
+		cont += bits.OnesCount64((w0&hiBit)&^((w0&bit6)<<1)) +
+			bits.OnesCount64((w1&hiBit)&^((w1&bit6)<<1)) +
+			bits.OnesCount64((w2&hiBit)&^((w2&bit6)<<1)) +
+			bits.OnesCount64((w3&hiBit)&^((w3&bit6)<<1))
+	}
+	for ; i+8 <= n; i += 8 {
+		w := binary.LittleEndian.Uint64(b[i : i+8])
+		cont += bits.OnesCount64((w&hiBit)&^((w&bit6)<<1))
+	}
+	for ; i < n; i++ {
+		if (b[i] & 0xC0) == 0x80 {
+			cont++
+		}
+	}
+	return n - cont
+}
+
+func computeDictRuneLensFlatInto(arena []byte, offsets []uint32, dst []uint32) []uint32 {
+	if len(offsets) <= 1 {
+		return nil
+	}
+	n := len(offsets) - 1
+	if cap(dst) < n {
+		dst = make([]uint32, n)
+	} else {
+		dst = dst[:n]
+	}
+	if len(arena) == 0 {
+		clear(dst)
+		return dst
+	}
+	offs := offsets[:n+1]
+	_ = dst[n-1]
+	_ = offs[n]
+	start := offs[0]
+	for code := 0; code < n; code++ {
+		end := offs[code+1]
+		if start < end {
+			dst[code] = uint32(countValidUTF8RunesSWAR(arena[start:end]))
+		} else {
+			dst[code] = 0
+		}
+		start = end
+	}
+	return dst
+}
+
+func (d *columnBlockCachedDict) computeRuneLens() []uint32 {
+	if d == nil || !d.validUTF8 || d.allASCII {
+		return nil
+	}
+	if len(d.dictOffsets) > 1 {
+		lens := computeDictRuneLensFlatInto(d.dictArena, d.dictOffsets, nil)
+		if len(lens) == 0 {
+			return nil
+		}
+		return lens[:len(lens):len(lens)]
+	}
+	if len(d.dictOffsets64) > 1 {
+		n := len(d.dictOffsets64) - 1
+		lens := make([]uint32, n)
+		if len(d.dictArena) == 0 {
+			return lens
+		}
+		offs := d.dictOffsets64[:n+1]
+		start := offs[0]
+		for code := 0; code < n; code++ {
+			end := offs[code+1]
+			if start < end {
+				r := countValidUTF8RunesSWAR(d.dictArena[start:end])
+				if uint64(r) > math.MaxUint32 {
+					return nil
+				}
+				lens[code] = uint32(r)
+			}
+			start = end
+		}
+		return lens
+	}
+	return nil
+}
+
+func (d *columnBlockCachedDict) getOrBuildRuneLensUncached() []uint32 {
+	if d == nil || !d.validUTF8 || d.allASCII {
+		return nil
+	}
+	if p := d.runeLens.Load(); p != nil {
+		return *p
+	}
+	lens := d.computeRuneLens()
+	if len(lens) == 0 {
+		return nil
+	}
+	if d.runeLens.CompareAndSwap(nil, &lens) {
+		return lens
+	}
+	if p := d.runeLens.Load(); p != nil {
+		return *p
+	}
+	return lens
+}
+
+func columnBlockFirstNonASCIIChunkOffset(data []byte) int {
 	const hiBitMask = uint64(0x8080808080808080)
 	i := 0
 	for ; i+32 <= len(data); i += 32 {
@@ -626,20 +746,98 @@ func columnBlockBytesAllASCII(data []byte) bool {
 			binary.LittleEndian.Uint64(data[i+16:i+24]) |
 			binary.LittleEndian.Uint64(data[i+24:i+32])
 		if w&hiBitMask != 0 {
-			return false
+			return i
 		}
 	}
 	for ; i+8 <= len(data); i += 8 {
 		if binary.LittleEndian.Uint64(data[i:i+8])&hiBitMask != 0 {
-			return false
+			return i
 		}
 	}
 	for ; i < len(data); i++ {
 		if data[i] >= 0x80 {
-			return false
+			return i
 		}
 	}
-	return true
+	return len(data)
+}
+
+// columnBlockBytesAllASCII reports whether every byte in data is 7-bit ASCII
+// (< 0x80) using an 8-byte SWAR scan (unrolled 4x to 32 bytes per iteration).
+func columnBlockBytesAllASCII(data []byte) bool {
+	return columnBlockFirstNonASCIIChunkOffset(data) == len(data)
+}
+
+func columnBlockBytesAllASCIIAndValidUTF8(data []byte) (allASCII, validUTF8 bool) {
+	off := columnBlockFirstNonASCIIChunkOffset(data)
+	if off == len(data) {
+		return true, true
+	}
+	return false, utf8.Valid(data[off:])
+}
+
+func columnBlockFlatDictClassifyUTF8(arena []byte, offsets []uint32) (allASCII, validUTF8 bool) {
+	if len(offsets) <= 1 {
+		return columnBlockBytesAllASCIIAndValidUTF8(arena)
+	}
+	n := len(offsets) - 1
+	start0 := int(offsets[0])
+	endN := int(offsets[n])
+	if start0 < 0 || endN > len(arena) || start0 > endN {
+		return false, false
+	}
+	relOff := columnBlockFirstNonASCIIChunkOffset(arena[start0:endN])
+	if relOff == endN-start0 {
+		return true, true
+	}
+	off := start0 + relOff
+	offU32 := uint32(off)
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if offsets[mid+1] <= offU32 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	for k := lo; k < n; k++ {
+		start, end := int(offsets[k]), int(offsets[k+1])
+		if start > end || end > len(arena) {
+			return false, false
+		}
+		if start == end {
+			continue
+		}
+		checkStart := start
+		if k == lo && off > checkStart {
+			checkStart = off
+		}
+		if !utf8.Valid(arena[checkStart:end]) {
+			return false, false
+		}
+	}
+	return false, true
+}
+
+func columnBlockDictClassifyUTF864(arena []byte, offsets []uint64) (allASCII, validUTF8 bool) {
+	if len(offsets) <= 1 {
+		return columnBlockBytesAllASCIIAndValidUTF8(arena)
+	}
+	if columnBlockBytesAllASCII(arena) {
+		return true, true
+	}
+	n := len(offsets) - 1
+	for i := 0; i < n; i++ {
+		start, end := offsets[i], offsets[i+1]
+		if start > end || end > uint64(len(arena)) {
+			return false, false
+		}
+		if start < end && !utf8.Valid(arena[start:end]) {
+			return false, false
+		}
+	}
+	return false, true
 }
 
 // newColumnBlockCachedDictFromFlat admits an already-decoded immutable flat
@@ -652,10 +850,15 @@ func newColumnBlockCachedDictFromFlat(
 	forward map[string]int64,
 	reverse map[int64]string,
 ) *columnBlockCachedDict {
-	return newColumnBlockCachedDictFromFlatWithASCII(
+	allASCII, validUTF8 := false, false
+	if len(offsets) > 1 {
+		allASCII, validUTF8 = columnBlockFlatDictClassifyUTF8(arena, offsets)
+	}
+	return newColumnBlockCachedDictFromFlatWithUTF8(
 		arena,
 		offsets,
-		len(offsets) > 1 && columnBlockBytesAllASCII(arena),
+		allASCII,
+		validUTF8,
 		fallbackValuesByCode,
 		forward,
 		reverse,
@@ -666,6 +869,30 @@ func newColumnBlockCachedDictFromFlatWithASCII(
 	arena []byte,
 	offsets []uint32,
 	allASCII bool,
+	fallbackValuesByCode []string,
+	forward map[string]int64,
+	reverse map[int64]string,
+) *columnBlockCachedDict {
+	validUTF8 := allASCII
+	if !allASCII && len(offsets) > 1 {
+		_, validUTF8 = columnBlockFlatDictClassifyUTF8(arena, offsets)
+	}
+	return newColumnBlockCachedDictFromFlatWithUTF8(
+		arena,
+		offsets,
+		allASCII,
+		validUTF8,
+		fallbackValuesByCode,
+		forward,
+		reverse,
+	)
+}
+
+func newColumnBlockCachedDictFromFlatWithUTF8(
+	arena []byte,
+	offsets []uint32,
+	allASCII bool,
+	validUTF8 bool,
 	fallbackValuesByCode []string,
 	forward map[string]int64,
 	reverse map[int64]string,
@@ -684,6 +911,7 @@ func newColumnBlockCachedDictFromFlatWithASCII(
 		}
 		d.dictOffsets = offsets[:len(offsets):len(offsets)]
 		d.allASCII = allASCII
+		d.validUTF8 = validUTF8 || allASCII
 		approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
 	} else if len(fallbackValuesByCode) > 0 {
 		hasByCode = true
@@ -711,7 +939,7 @@ func newColumnBlockCachedDictFromFlatWithASCII(
 				d.dictArena = flatArena[:len(flatArena):len(flatArena)]
 			}
 			d.dictOffsets = flatOffsets[:len(flatOffsets):len(flatOffsets)]
-			d.allASCII = columnBlockBytesAllASCII(d.dictArena)
+			d.allASCII, d.validUTF8 = columnBlockFlatDictClassifyUTF8(d.dictArena, d.dictOffsets)
 			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
 		} else {
 			flatOffsets := make([]uint64, n+1)
@@ -728,7 +956,7 @@ func newColumnBlockCachedDictFromFlatWithASCII(
 				d.dictArena = flatArena[:len(flatArena):len(flatArena)]
 			}
 			d.dictOffsets64 = flatOffsets[:len(flatOffsets):len(flatOffsets)]
-			d.allASCII = columnBlockBytesAllASCII(d.dictArena)
+			d.allASCII, d.validUTF8 = columnBlockDictClassifyUTF864(d.dictArena, d.dictOffsets64)
 			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets64))*8
 		}
 	}
@@ -766,41 +994,48 @@ func newColumnBlockCachedDictFromExisting(
 	if base == nil {
 		return newColumnBlockCachedDictFromFlat(nil, nil, nil, forward, reverse)
 	}
+	var d *columnBlockCachedDict
 	if len(base.dictOffsets) > 1 {
-		return newColumnBlockCachedDictFromFlatWithASCII(base.dictArena, base.dictOffsets, base.allASCII, nil, forward, reverse)
-	}
-	d := &columnBlockCachedDict{
-		dictArena:     base.dictArena,
-		dictOffsets64: base.dictOffsets64,
-		forward:       forward,
-		reverse:       reverse,
-		allASCII:      base.allASCII,
-	}
-	approx := columnBlockCacheEntryOverheadBytes
-	hasByCode := len(d.dictOffsets64) > 1
-	if hasByCode {
-		approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets64))*8
-	}
-	if len(forward) > 0 {
-		approx += int64(len(forward)) * columnBlockCacheMapEntryBytes
-		if !hasByCode {
-			for k := range forward {
-				approx += int64(len(k))
+		d = newColumnBlockCachedDictFromFlatWithUTF8(base.dictArena, base.dictOffsets, base.allASCII, base.validUTF8, nil, forward, reverse)
+	} else {
+		d = &columnBlockCachedDict{
+			dictArena:     base.dictArena,
+			dictOffsets64: base.dictOffsets64,
+			forward:       forward,
+			reverse:       reverse,
+			allASCII:      base.allASCII,
+			validUTF8:     base.validUTF8,
+		}
+		approx := columnBlockCacheEntryOverheadBytes
+		hasByCode := len(d.dictOffsets64) > 1
+		if hasByCode {
+			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets64))*8
+		}
+		if len(forward) > 0 {
+			approx += int64(len(forward)) * columnBlockCacheMapEntryBytes
+			if !hasByCode {
+				for k := range forward {
+					approx += int64(len(k))
+				}
 			}
 		}
-	}
-	if len(reverse) > 0 {
-		approx += int64(len(reverse)) * columnBlockCacheMapEntryBytes
-		if !hasByCode && len(forward) == 0 {
-			for _, v := range reverse {
-				approx += int64(len(v))
+		if len(reverse) > 0 {
+			approx += int64(len(reverse)) * columnBlockCacheMapEntryBytes
+			if !hasByCode && len(forward) == 0 {
+				for _, v := range reverse {
+					approx += int64(len(v))
+				}
 			}
 		}
+		if approx < columnBlockCacheEntryOverheadBytes {
+			approx = columnBlockCacheEntryOverheadBytes
+		}
+		d.approxBytes = approx
 	}
-	if approx < columnBlockCacheEntryOverheadBytes {
-		approx = columnBlockCacheEntryOverheadBytes
+	if p := base.runeLens.Load(); p != nil {
+		d.runeLens.Store(p)
+		d.approxBytes += int64(len(*p)) * 4
 	}
-	d.approxBytes = approx
 	return d
 }
 
@@ -1305,6 +1540,105 @@ func (c *columnBlockCache) putDictCompact(compactPart columnBlockCompactPartKey,
 		dictMode: mode,
 	}
 	return c.putEntryCompact(key, dict, nil, dict.approxBytes)
+}
+
+var columnBlockDictRuneLensSearchModes = [...]uint8{
+	columnBlockDictModeValuesByCode,
+	columnBlockDictModeValuesByCode | columnBlockDictModeForward,
+	columnBlockDictModeValuesByCode | columnBlockDictModeReverse,
+	columnBlockDictModeValuesByCode | columnBlockDictModeForward | columnBlockDictModeReverse,
+}
+
+// getOrBuildDictRuneLensCompact returns the cached pointer-free []uint32
+// per-code UTF-8 rune length table for a valid-UTF8 non-ASCII dictionary.
+// Repeated hot calls take a single lock-free atomic pointer load (0 allocs).
+// On first build, the exact byte weight (4 * len(lens)) is reserved from the
+// cache budget and added to the dictionary's cache slot before publication; if
+// the budget cannot accommodate the table (or the dict was concurrently
+// evicted), the computed slice is returned without attaching unaccounted bytes
+// to the cache.
+func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
+	compactPart columnBlockCompactPartKey,
+	colID uint32,
+	d *columnBlockCachedDict,
+) []uint32 {
+	if d == nil || !d.validUTF8 || d.allASCII {
+		return nil
+	}
+	if p := d.runeLens.Load(); p != nil {
+		return *p
+	}
+	lens := d.computeRuneLens()
+	if len(lens) == 0 {
+		return nil
+	}
+	if !c.enabled() {
+		if d.runeLens.CompareAndSwap(nil, &lens) {
+			return lens
+		}
+		if p := d.runeLens.Load(); p != nil {
+			return *p
+		}
+		return lens
+	}
+	extraBytes := int64(len(lens)) * 4
+	if extraBytes <= 0 || extraBytes > c.maxBytes {
+		return lens
+	}
+	baseKey := columnBlockCompactKey{
+		part:     compactPart,
+		colID:    colID,
+		kind:     columnBlockCacheKindDict,
+		dictMode: columnBlockDictModeValuesByCode,
+	}
+	preferredShard := c.shardIndexCompact(baseKey)
+	if len(c.shards) > 1 {
+		// Evict from an adjacent shard first to avoid evicting d itself when tight.
+		preferredShard = (preferredShard + 1) & int(c.shardMask)
+	}
+	if !c.reserveBytes(extraBytes, preferredShard) {
+		if p := d.runeLens.Load(); p != nil {
+			return *p
+		}
+		return lens
+	}
+	for _, mode := range columnBlockDictRuneLensSearchModes {
+		k := baseKey
+		k.dictMode = mode
+		shard := &c.shards[c.shardIndexCompact(k)]
+		shard.mu.Lock()
+		if c.closed.Load() {
+			shard.mu.Unlock()
+			c.usedBytes.Add(-extraBytes)
+			if p := d.runeLens.Load(); p != nil {
+				return *p
+			}
+			return lens
+		}
+		if idx, exists := shard.entries[k]; exists && shard.payloads[idx].dict == d {
+			if d.runeLens.CompareAndSwap(nil, &lens) {
+				shard.slots[idx].bytes += extraBytes
+				shard.usedBytes += extraBytes
+				shard.moveToFrontLocked(idx)
+				shard.mu.Unlock()
+				return lens
+			}
+			// Another goroutine won the CAS and accounted its bytes.
+			shard.mu.Unlock()
+			c.usedBytes.Add(-extraBytes)
+			if p := d.runeLens.Load(); p != nil {
+				return *p
+			}
+			return lens
+		}
+		shard.mu.Unlock()
+	}
+	// Dict is no longer resident in the cache; refund the byte reservation.
+	c.usedBytes.Add(-extraBytes)
+	if p := d.runeLens.Load(); p != nil {
+		return *p
+	}
+	return lens
 }
 
 func (c *columnBlockCache) getGranule(part columnBlockPartKey, colName string, granuleIdx int32) (*columnBlockCachedGranule, bool) {

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"treedb.dev/internal/columnsemantics"
@@ -10761,7 +10762,15 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 	}
 
 	if len(missIndices) == 0 {
-		parsed.part.Dictionary = forwardOut
+		if len(forwardOut) > 0 {
+			if parsed.part.Dictionary == nil {
+				parsed.part.Dictionary = forwardOut
+			} else {
+				for k, v := range forwardOut {
+					parsed.part.Dictionary[k] = v
+				}
+			}
+		}
 		return nil
 	}
 
@@ -10833,7 +10842,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			}
 		}
 
-		cached := newColumnBlockCachedDictFromFlatWithASCII(flat.Arena, flat.Offsets, flat.AllASCII, valuesByCode, fwd, rev)
+		cached := newColumnBlockCachedDictFromFlatWithUTF8(flat.Arena, flat.Offsets, flat.AllASCII, flat.ValidUTF8, valuesByCode, fwd, rev)
 		cache.putDictCompact(compactPart, colID, mask, cached)
 		columns[i].cachedProjectedDict = cached
 		if mode.Forward {
@@ -10848,13 +10857,105 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 		}
 	}
 
-	parsed.part.Dictionary = forwardOut
+	if len(forwardOut) > 0 {
+		if parsed.part.Dictionary == nil {
+			parsed.part.Dictionary = forwardOut
+		} else {
+			for k, v := range forwardOut {
+				parsed.part.Dictionary[k] = v
+			}
+		}
+	}
 	return nil
 }
 
-// typedColumnAdapterDecodeProjectedBatch decodes only the requested columns of
-// part into batch, reusing worker-local ScanProjectedInto buffers and
-// pre-converting dictionary strings to []byte once per part.
+// typedColumnAdapterNormalizeZoneOp folds pred.Negated into comparison
+// operators where logical negation has a direct dual (Eq<->Neq, Lt<->Gte,
+// Lte<->Gt). Operators without a single dual (In, Like) retain neg == true.
+func typedColumnAdapterNormalizeZoneOp(op ColumnZoneOp, negated bool) (ColumnZoneOp, bool) {
+	if !negated {
+		return op, false
+	}
+	switch op {
+	case ColumnZoneOpEq:
+		return ColumnZoneOpNeq, false
+	case ColumnZoneOpNeq:
+		return ColumnZoneOpEq, false
+	case ColumnZoneOpLt:
+		return ColumnZoneOpGte, false
+	case ColumnZoneOpLte:
+		return ColumnZoneOpGt, false
+	case ColumnZoneOpGt:
+		return ColumnZoneOpLte, false
+	case ColumnZoneOpGte:
+		return ColumnZoneOpLt, false
+	default:
+		return op, true
+	}
+}
+
+// typedColumnAdapterStringDictLowerBound finds the smallest dictionary code
+// lb in [0, n] whose string value is >= target (using O(log n) binary search on
+// sorted flat/slice dictionaries, or O(n) rank scan on a forward map). exact is
+// true iff lb < n and dict[lb] == target.
+func typedColumnAdapterStringDictLowerBound(col typedColumnAdapterColumn, target string) (lb int, n int, exact bool, ok bool) {
+	if cd := col.cachedProjectedDict; cd != nil && cd.count() > 0 {
+		n = cd.count()
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			s, _ := cd.valueAt(mid)
+			if s < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < n {
+			if s, has := cd.valueAt(lo); has && s == target {
+				return lo, n, true, true
+			}
+		}
+		return lo, n, false, true
+	}
+	if n = len(col.DictionaryValuesByCode); n > 0 {
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if col.DictionaryValuesByCode[mid] < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < n && col.DictionaryValuesByCode[lo] == target {
+			return lo, n, true, true
+		}
+		return lo, n, false, true
+	}
+	if n = len(col.Dictionary); n > 0 {
+		// Adapter string dictionaries are strictly bytewise ascending with
+		// dense codes [0, n), so the lower bound equals the count of entries
+		// strictly less than target.
+		if code, exists := col.Dictionary[target]; exists {
+			if code >= 0 && int(code) < n {
+				return int(code), n, true, true
+			}
+		}
+		less := 0
+		for s := range col.Dictionary {
+			if s < target {
+				less++
+			}
+		}
+		return less, n, false, true
+	}
+	return 0, 0, false, false
+}
+
+// typedColumnAdapterComputeBlockMask computes a conservative per-block keep
+// mask from conjunctive ColumnZonePredicates using per-granule Min/Max stats
+// for integer and dictionary-encoded string columns.
 func typedColumnAdapterComputeBlockMask(
 	part *typedColumnAdapterPart,
 	preds []ColumnZonePredicate,
@@ -10865,7 +10966,16 @@ func typedColumnAdapterComputeBlockMask(
 	for _, pred := range preds {
 		if pred.IsString {
 			col, ok := part.columnByName(pred.Column)
-			if !ok || !col.Field.Dictionary || col.Field.Nullable || col.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 || (len(col.Dictionary) == 0 && col.cachedProjectedDict.count() == 0 && len(col.DictionaryValuesByCode) == 0) {
+			if !ok || !col.Field.Dictionary ||
+				(col.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 &&
+					col.Definition.Encoding != typedcolumn.EncodingNullableInt64) ||
+				(len(col.Dictionary) == 0 && col.cachedProjectedDict.count() == 0 && len(col.DictionaryValuesByCode) == 0) {
+				continue
+			}
+			op, neg := typedColumnAdapterNormalizeZoneOp(pred.Op, pred.Negated)
+			// Preserve document-query null semantics: never prune nullable
+			// columns on negated or != predicates.
+			if col.Field.Nullable && (neg || op == ColumnZoneOpNeq) {
 				continue
 			}
 			pc, ok := part.Part.Columns[col.Definition.Name]
@@ -10888,52 +10998,192 @@ func typedColumnAdapterComputeBlockMask(
 				}
 				return typedColumnAdapterLookupDictCode(col, target)
 			}
-			switch pred.Op {
+			pruneAll := func() ([]bool, int, int, bool) {
+				for i := range keepBlock {
+					keepBlock[i] = false
+				}
+				return keepBlock, 0, totalBlocks, true
+			}
+			switch op {
 			case ColumnZoneOpEq:
 				code, exists := lookupCode(pred.StrVal)
 				if !exists {
-					for i := range keepBlock {
-						keepBlock[i] = false
-					}
-					return keepBlock, 0, totalBlocks, true
+					return pruneAll()
 				}
 				for bi, blk := range pc.Blocks {
-					if !keepBlock[bi] || !blk.Granule.HasMinMax {
+					if !keepBlock[bi] {
+						continue
+					}
+					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+						keepBlock[bi] = false
+						continue
+					}
+					if !blk.Granule.HasMinMax {
 						continue
 					}
 					if code < blk.Granule.Min || code > blk.Granule.Max {
 						keepBlock[bi] = false
 					}
 				}
-			case ColumnZoneOpIn:
-				if pred.Negated {
+			case ColumnZoneOpNeq:
+				if code, exists := lookupCode(pred.StrVal); exists {
+					for bi, blk := range pc.Blocks {
+						if !keepBlock[bi] || !blk.Granule.HasMinMax {
+							continue
+						}
+						if blk.Granule.Min == code && blk.Granule.Max == code && blk.Granule.NullCount == 0 && blk.Granule.DefaultCount == 0 {
+							keepBlock[bi] = false
+						}
+					}
+				}
+			case ColumnZoneOpLt:
+				lb, _, _, hasDict := typedColumnAdapterStringDictLowerBound(col, pred.StrVal)
+				if !hasDict {
 					continue
 				}
+				if lb == 0 {
+					return pruneAll()
+				}
+				lb64 := int64(lb)
+				for bi, blk := range pc.Blocks {
+					if !keepBlock[bi] {
+						continue
+					}
+					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+						keepBlock[bi] = false
+						continue
+					}
+					if !blk.Granule.HasMinMax {
+						continue
+					}
+					if blk.Granule.Min >= lb64 {
+						keepBlock[bi] = false
+					}
+				}
+			case ColumnZoneOpLte:
+				lb, _, exact, hasDict := typedColumnAdapterStringDictLowerBound(col, pred.StrVal)
+				if !hasDict {
+					continue
+				}
+				ub := lb
+				if exact {
+					ub++
+				}
+				if ub == 0 {
+					return pruneAll()
+				}
+				ub64 := int64(ub)
+				for bi, blk := range pc.Blocks {
+					if !keepBlock[bi] {
+						continue
+					}
+					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+						keepBlock[bi] = false
+						continue
+					}
+					if !blk.Granule.HasMinMax {
+						continue
+					}
+					if blk.Granule.Min >= ub64 {
+						keepBlock[bi] = false
+					}
+				}
+			case ColumnZoneOpGt:
+				lb, n, exact, hasDict := typedColumnAdapterStringDictLowerBound(col, pred.StrVal)
+				if !hasDict {
+					continue
+				}
+				ub := lb
+				if exact {
+					ub++
+				}
+				if ub >= n {
+					return pruneAll()
+				}
+				ub64 := int64(ub)
+				for bi, blk := range pc.Blocks {
+					if !keepBlock[bi] {
+						continue
+					}
+					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+						keepBlock[bi] = false
+						continue
+					}
+					if !blk.Granule.HasMinMax {
+						continue
+					}
+					if blk.Granule.Max < ub64 {
+						keepBlock[bi] = false
+					}
+				}
+			case ColumnZoneOpGte:
+				lb, n, _, hasDict := typedColumnAdapterStringDictLowerBound(col, pred.StrVal)
+				if !hasDict {
+					continue
+				}
+				if lb >= n {
+					return pruneAll()
+				}
+				lb64 := int64(lb)
+				for bi, blk := range pc.Blocks {
+					if !keepBlock[bi] {
+						continue
+					}
+					if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+						keepBlock[bi] = false
+						continue
+					}
+					if !blk.Granule.HasMinMax {
+						continue
+					}
+					if blk.Granule.Max < lb64 {
+						keepBlock[bi] = false
+					}
+				}
+			case ColumnZoneOpIn:
 				var codes []int64
 				for _, cand := range pred.StrSet {
 					if code, exists := lookupCode(cand); exists {
 						codes = append(codes, code)
 					}
 				}
-				if len(codes) == 0 {
-					for i := range keepBlock {
-						keepBlock[i] = false
+				if !neg {
+					if len(codes) == 0 {
+						return pruneAll()
 					}
-					return keepBlock, 0, totalBlocks, true
-				}
-				for bi, blk := range pc.Blocks {
-					if !keepBlock[bi] || !blk.Granule.HasMinMax {
-						continue
-					}
-					anyIn := false
-					for _, code := range codes {
-						if code >= blk.Granule.Min && code <= blk.Granule.Max {
-							anyIn = true
-							break
+					for bi, blk := range pc.Blocks {
+						if !keepBlock[bi] {
+							continue
+						}
+						if col.Field.Nullable && blk.Granule.Rows > 0 && blk.Granule.NullCount+blk.Granule.DefaultCount >= blk.Granule.Rows {
+							keepBlock[bi] = false
+							continue
+						}
+						if !blk.Granule.HasMinMax {
+							continue
+						}
+						anyIn := false
+						for _, code := range codes {
+							if code >= blk.Granule.Min && code <= blk.Granule.Max {
+								anyIn = true
+								break
+							}
+						}
+						if !anyIn {
+							keepBlock[bi] = false
 						}
 					}
-					if !anyIn {
-						keepBlock[bi] = false
+				} else if len(codes) > 0 {
+					for bi, blk := range pc.Blocks {
+						if !keepBlock[bi] || !blk.Granule.HasMinMax || blk.Granule.Min != blk.Granule.Max || blk.Granule.NullCount != 0 || blk.Granule.DefaultCount != 0 {
+							continue
+						}
+						for _, code := range codes {
+							if blk.Granule.Min == code {
+								keepBlock[bi] = false
+								break
+							}
+						}
 					}
 				}
 			}
@@ -10944,6 +11194,7 @@ func typedColumnAdapterComputeBlockMask(
 		if !hasColMeta || colMeta.Field.Nullable || projectedColumnKindForValueType(colMeta.Field.ValueType) != ProjectedColumnInt64 {
 			continue
 		}
+		op, neg := typedColumnAdapterNormalizeZoneOp(pred.Op, pred.Negated)
 		pc, ok := part.Part.Columns[colMeta.Definition.Name]
 		if !ok || len(pc.Blocks) <= 1 {
 			continue
@@ -10962,13 +11213,13 @@ func typedColumnAdapterComputeBlockMask(
 				continue
 			}
 			minV, maxV := blk.Granule.Min, blk.Granule.Max
-			switch pred.Op {
+			switch op {
 			case ColumnZoneOpEq:
 				if pred.IntVal < minV || pred.IntVal > maxV {
 					keepBlock[bi] = false
 				}
 			case ColumnZoneOpNeq:
-				if minV == maxV && minV == pred.IntVal && blk.Granule.NullCount == 0 {
+				if minV == maxV && minV == pred.IntVal && blk.Granule.NullCount == 0 && blk.Granule.DefaultCount == 0 {
 					keepBlock[bi] = false
 				}
 			case ColumnZoneOpLt:
@@ -10988,7 +11239,7 @@ func typedColumnAdapterComputeBlockMask(
 					keepBlock[bi] = false
 				}
 			case ColumnZoneOpIn:
-				if !pred.Negated && len(pred.IntSet) > 0 {
+				if !neg && len(pred.IntSet) > 0 {
 					anyIn := false
 					for _, cand := range pred.IntSet {
 						if cand >= minV && cand <= maxV {
@@ -11021,7 +11272,7 @@ func populateProjectedDictSlices(
 	col typedColumnAdapterColumn,
 	prev ProjectedColumnSlice,
 ) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, ok bool) {
-	dict, dictBytes, dictArena, dictOffsets, _, ok = populateProjectedDictSlicesWithOptions(col, prev, false, false)
+	dict, dictBytes, dictArena, dictOffsets, _, _, _, ok = populateProjectedDictSlicesWithOptions(col, prev, false, false, false)
 	return dict, dictBytes, dictArena, dictOffsets, ok
 }
 
@@ -11030,22 +11281,27 @@ func populateProjectedDictSlicesWithOptions(
 	prev ProjectedColumnSlice,
 	skipStringDict bool,
 	skipDictBytes bool,
-) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, allASCII bool, ok bool) {
+	populateDictRuneLens bool,
+) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, allASCII bool, validUTF8 bool, runeLens []uint32, ok bool) {
 	if col.cachedProjectedDict.count() > 0 {
 		allASCII = col.cachedProjectedDict.allASCII
+		validUTF8 = col.cachedProjectedDict.validUTF8
+		if populateDictRuneLens && validUTF8 && !allASCII {
+			runeLens = col.cachedProjectedDict.getOrBuildRuneLensUncached()
+		}
 		if skipStringDict && skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
-			return nil, nil, col.cachedProjectedDict.dictArena, col.cachedProjectedDict.dictOffsets, allASCII, true
+			return nil, nil, col.cachedProjectedDict.dictArena, col.cachedProjectedDict.dictOffsets, allASCII, validUTF8, runeLens, true
 		}
 		if skipStringDict {
 			dictBytes, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedBytesSlice(prev.DictBytes)
-			return nil, dictBytes, dictArena, dictOffsets, allASCII, true
+			return nil, dictBytes, dictArena, dictOffsets, allASCII, validUTF8, runeLens, true
 		}
 		if skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
 			dict, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedStringSlice(prev.Dict)
-			return dict, nil, dictArena, dictOffsets, allASCII, true
+			return dict, nil, dictArena, dictOffsets, allASCII, validUTF8, runeLens, true
 		}
 		dict, dictBytes, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedSlices(prev.Dict, prev.DictBytes)
-		return dict, dictBytes, dictArena, dictOffsets, allASCII, true
+		return dict, dictBytes, dictArena, dictOffsets, allASCII, validUTF8, runeLens, true
 	}
 	var srcStrings []string
 	need := 0
@@ -11093,7 +11349,7 @@ func populateProjectedDictSlicesWithOptions(
 		}
 	}
 	if !ok {
-		return nil, nil, nil, nil, false, false
+		return nil, nil, nil, nil, false, false, nil, false
 	}
 	// Pack all dictionary entries into one worker-reused contiguous byte arena
 	// (zero per-entry []byte heap allocations) and record DictOffsets for
@@ -11139,7 +11395,10 @@ func populateProjectedDictSlicesWithOptions(
 			}
 			dictOffsets[need] = uint32(len(dictArena))
 		}
-		allASCII = typedcolumn.BytesAllASCII(dictArena)
+		allASCII, validUTF8 = typedcolumn.FlatDictionaryClassifyUTF8(dictArena, dictOffsets)
+		if populateDictRuneLens && validUTF8 && !allASCII {
+			runeLens = computeDictRuneLensFlatInto(dictArena, dictOffsets, nil)
+		}
 		if skipStringDict {
 			dict = nil
 		}
@@ -11151,22 +11410,43 @@ func populateProjectedDictSlicesWithOptions(
 			dictBytes = dictBytes[:need]
 		}
 		allASCII = true
+		validUTF8 = true
 		for code := 0; code < need; code++ {
 			if s := srcStrings[code]; len(s) > 0 {
 				b := []byte(s)
 				if allASCII && !typedcolumn.BytesAllASCII(b) {
 					allASCII = false
 				}
+				if validUTF8 && !allASCII && !utf8.Valid(b) {
+					validUTF8 = false
+				}
 				dictBytes[code] = b
 			} else {
 				dictBytes[code] = nil
+			}
+		}
+		if populateDictRuneLens && validUTF8 && !allASCII {
+			lens := make([]uint32, need)
+			fits := true
+			for code := 0; code < need; code++ {
+				if len(dictBytes[code]) > 0 {
+					r := countValidUTF8RunesSWAR(dictBytes[code])
+					if uint64(r) > math.MaxUint32 {
+						fits = false
+						break
+					}
+					lens[code] = uint32(r)
+				}
+			}
+			if fits {
+				runeLens = lens
 			}
 		}
 		if skipStringDict {
 			dict = nil
 		}
 	}
-	return dict, dictBytes, dictArena, dictOffsets, allASCII, true
+	return dict, dictBytes, dictArena, dictOffsets, allASCII, validUTF8, runeLens, true
 }
 
 func typedColumnAdapterDecodeProjectedBatch(
@@ -11190,7 +11470,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 	keepBlock []bool,
 	batch *ProjectedColumnBatch,
 ) (int, bool, error) {
-	return typedColumnAdapterDecodeProjectedBatchWithMaskOptions(part, names, fields, scanDst, scanColNames, keepBlock, batch, false, false)
+	return typedColumnAdapterDecodeProjectedBatchWithMaskOptions(part, names, fields, scanDst, scanColNames, keepBlock, batch, false, false, false)
 }
 
 func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
@@ -11203,6 +11483,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
 	batch *ProjectedColumnBatch,
 	skipStringDict bool,
 	skipDictBytes bool,
+	populateDictRuneLens bool,
 ) (int, bool, error) {
 	scanner := part.Part.NewScanner()
 	rowCount := batch.Rows
@@ -11389,12 +11670,14 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
 
 			case ColumnStoreValueString:
 				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-					if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes); haveDict {
+					if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes, populateDictRuneLens); haveDict {
 						dst.Dict = dict
 						dst.DictBytes = dictBytes
 						dst.DictArena = dictArena
 						dst.DictOffsets = dictOffsets
 						dst.DictAllASCII = dictAllASCII
+						dst.DictValidUTF8 = dictValidUTF8
+						dst.DictRuneLens = dictRuneLens
 						dst.DictCodes = scanned.Columns[col.Definition.Name]
 						batch.Columns[i] = dst
 						continue
@@ -11588,7 +11871,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
 
 				case ColumnStoreValueString:
 					if field.Dictionary {
-						if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes); haveDict {
+						if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes, populateDictRuneLens); haveDict {
 							codes := prev.DictCodes
 							if cap(codes) < rowCount {
 								codes = make([]int64, rowCount)
@@ -11627,6 +11910,8 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
 							dst.DictArena = dictArena
 							dst.DictOffsets = dictOffsets
 							dst.DictAllASCII = dictAllASCII
+							dst.DictValidUTF8 = dictValidUTF8
+							dst.DictRuneLens = dictRuneLens
 							dst.DictCodes = codes
 							handled = true
 						}
@@ -11798,17 +12083,18 @@ type typedColumnProjectedColumnScratch struct {
 }
 
 type typedColumnProjectedBatchScratch struct {
-	cols           []typedColumnProjectedColumnScratch
-	reader         typedcolumn.GranuleReader
-	i64Scratch     []int64
-	u32Scratch     []uint32
-	f32Scratch     []float32
-	f64Scratch     []float64
-	boolScratch    []bool
-	nullScratch    []bool
-	defScratch     []bool
-	skipStringDict bool
-	skipDictBytes  bool
+	cols                 []typedColumnProjectedColumnScratch
+	reader               typedcolumn.GranuleReader
+	i64Scratch           []int64
+	u32Scratch           []uint32
+	f32Scratch           []float32
+	f64Scratch           []float64
+	boolScratch          []bool
+	nullScratch          []bool
+	defScratch           []bool
+	skipStringDict       bool
+	skipDictBytes        bool
+	populateDictRuneLens bool
 }
 
 func (s *typedColumnProjectedBatchScratch) ensureCols(n int) {
@@ -12096,7 +12382,8 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 	if !cacheable || cache == nil || !cache.enabled() || scratch == nil {
 		skipStr := scratch != nil && scratch.skipStringDict
 		skipBytes := scratch != nil && scratch.skipDictBytes
-		return typedColumnAdapterDecodeProjectedBatchWithMaskOptions(part, names, fields, scanDst, scanColNames, keepBlock, batch, skipStr, skipBytes)
+		popRuneLens := scratch != nil && scratch.populateDictRuneLens
+		return typedColumnAdapterDecodeProjectedBatchWithMaskOptions(part, names, fields, scanDst, scanColNames, keepBlock, batch, skipStr, skipBytes, popRuneLens)
 	}
 
 	scratch.ensureCols(len(names))
@@ -12154,11 +12441,17 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 			}
 		}
 
+		var cachedColID uint32
 		if canCacheGranules {
+			cachedColID = cache.internCol(col.Definition.Name)
 			// Populate dictionary slices for dictionary-encoded string columns.
 			if field.ValueType == ColumnStoreValueString {
 				if col.cachedProjectedDict.count() > 0 {
 					dst.DictAllASCII = col.cachedProjectedDict.allASCII
+					dst.DictValidUTF8 = col.cachedProjectedDict.validUTF8
+					if scratch.populateDictRuneLens && dst.DictValidUTF8 && !dst.DictAllASCII {
+						dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
+					}
 					if scratch.skipStringDict && scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
 						dst.DictArena = col.cachedProjectedDict.dictArena
 						dst.DictOffsets = col.cachedProjectedDict.dictOffsets
@@ -12190,7 +12483,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 						DictArena:   colScratch.dictArena,
 						DictOffsets: colScratch.dictOffsets,
 					}
-					dict, dictBytes, dictArena, dictOffsets, dictAllASCII, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes)
+					dict, dictBytes, dictArena, dictOffsets, dictAllASCII, dictValidUTF8, dictRuneLens, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes, scratch.populateDictRuneLens)
 					if !haveDict {
 						canCacheGranules = false
 					} else {
@@ -12203,6 +12496,8 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 						dst.DictArena = dictArena
 						dst.DictOffsets = dictOffsets
 						dst.DictAllASCII = dictAllASCII
+						dst.DictValidUTF8 = dictValidUTF8
+						dst.DictRuneLens = dictRuneLens
 					}
 				}
 			}
@@ -12211,7 +12506,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 		if canCacheGranules {
 			granuleKey := columnBlockCompactKey{
 				part:  compactPart,
-				colID: cache.internCol(col.Definition.Name),
+				colID: cachedColID,
 				kind:  columnBlockCacheKindGranule,
 			}
 			activeBlocks := len(partCol.Blocks)

@@ -56,21 +56,23 @@ func projectedColumnKindForValueType(vt ColumnStoreValueType) ProjectedColumnKin
 // without materializing a redundant Dict []string slice. Valid is nil when
 // every row in the batch is present and non-null.
 type ProjectedColumnSlice struct {
-	Name         string
-	Kind         ProjectedColumnKind
-	Int64s       []int64
-	Float64s     []float64
-	Bools        []bool
-	Strings      []string
-	Bytes        [][]byte
-	Dict         []string
-	DictBytes    [][]byte
-	DictArena    []byte   // contiguous backing bytes for DictBytes when non-nil
-	DictOffsets  []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
-	DictCodes    []int64
-	DictAllASCII bool // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
-	Valid        []bool
-	Missing      []bool // nil when no row in the batch is missing
+	Name          string
+	Kind          ProjectedColumnKind
+	Int64s        []int64
+	Float64s      []float64
+	Bools         []bool
+	Strings       []string
+	Bytes         [][]byte
+	Dict          []string
+	DictBytes     [][]byte
+	DictArena     []byte   // contiguous backing bytes for DictBytes when non-nil
+	DictOffsets   []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
+	DictCodes     []int64
+	DictAllASCII  bool     // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
+	DictValidUTF8 bool     // true when every dictionary entry is valid UTF-8 (always true when DictAllASCII is true)
+	DictRuneLens  []uint32 // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII
+	Valid         []bool
+	Missing       []bool // nil when no row in the batch is missing
 }
 
 // ProjectedColumnBatch is a batch of projected columnar slices for one physical
@@ -79,14 +81,15 @@ type ProjectedColumnSlice struct {
 // mutate any slice in batch and must copy any bytes/strings retained past the
 // callback return.
 type ProjectedColumnBatch struct {
-	Rows       int
-	Columns    []ProjectedColumnSlice
-	Visible    []bool   // nil when all rows in the batch are visible (insert-only)
-	DocIDs     [][]byte // populated only when ColumnarBatchScanOptions.IncludeDocIDs is true
-	PartIdx    int
-	Granules   int
-	Generation uint64
-	PartID     uint64
+	Rows              int
+	Columns           []ProjectedColumnSlice
+	Visible           []bool   // nil when all rows in the batch are visible (insert-only)
+	DocIDs            [][]byte // populated only when ColumnarBatchScanOptions.IncludeDocIDs is true
+	GranuleRowOffsets []int    // when non-nil, len == len(keepGranules)+1: block g covers batch rows [GranuleRowOffsets[g], GranuleRowOffsets[g+1])
+	PartIdx           int
+	Granules          int
+	Generation        uint64
+	PartID            uint64
 }
 
 // ColumnarBatchScanOptions controls parallel projected columnar scanning.
@@ -119,17 +122,46 @@ type ColumnarBatchScanOptions struct {
 	// both SkipStringDictMaterialization and SkipDictBytesMaterialization for
 	// O(1) zero-copy, allocation-free dictionary attachment.
 	SkipDictBytesMaterialization bool
+	// PopulateDictRuneLens lazily computes and attaches per-code UTF-8 rune
+	// lengths (ProjectedColumnSlice.DictRuneLens) for dictionary-encoded string
+	// columns whose dictionary is valid UTF-8 with non-ASCII entries
+	// (DictValidUTF8 && !DictAllASCII). Pure-ASCII dictionaries leave
+	// DictRuneLens nil because byte length equals rune length in O(1). When the
+	// column block cache is active, DictRuneLens is built once per cached
+	// dictionary block and reused lock-free across subsequent queries.
+	PopulateDictRuneLens bool
+	// PreFilterColumns and PreFilter enable PREWHERE filter-first column
+	// decoding. When PreFilter is non-nil, ScanProjectedColumnsParallel decodes
+	// ONLY PreFilterColumns (and only dictionaries required by PreFilterColumns
+	// and string ZonePredicates) first per surviving part, then invokes
+	// PreFilter with a batch whose Columns align 1:1 with PreFilterColumns.
+	//
+	// When sub-part granule pruning is available (insert-only, !IncludeDocIDs,
+	// and aligned prunable column blocks across prefilter + projected columns),
+	// keepGranules is pre-filled with true (len == len(batch.GranuleRowOffsets)-1)
+	// and PreFilter may set keepGranules[g] = false for non-matching granules.
+	// When sub-part granule pruning is unavailable, keepGranules is nil.
+	//
+	// If PreFilter returns anyMatch == false (or clears all keepGranules to
+	// false), the entire part is skipped without decoding remaining payload
+	// columns or their dictionaries, and fn is not invoked for that part. If
+	// only a subset of keepGranules remain true, remaining payload columns are
+	// decoded only for the kept granules and fn receives only those granules.
+	PreFilterColumns []string
+	PreFilter        func(workerID int, batch *ProjectedColumnBatch, keepGranules []bool) (anyMatch bool, err error)
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
 type ColumnarBatchScanStats struct {
-	RowsScanned     int64
-	VisibleRows     int64
-	GranulesScanned int64
-	GranulesPruned  int64
-	PartsTotal      int64
-	PartsScanned    int64
-	PartsPruned     int64
+	RowsScanned             int64
+	VisibleRows             int64
+	GranulesScanned         int64
+	GranulesPruned          int64
+	PartsTotal              int64
+	PartsScanned            int64
+	PartsPruned             int64
+	PreFilterPartsPruned    int64 // subset of PartsPruned skipped by PreFilter
+	PreFilterGranulesPruned int64 // subset of GranulesPruned skipped by PreFilter
 }
 
 // HasPreparedQueryReadyColumnGeneration reports whether the collection already
@@ -248,6 +280,72 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		resolvedFields[i] = f
 	}
 
+	hasPreFilter := opts.PreFilter != nil
+	var (
+		preNames         []string
+		preFields        []TypedStorageField
+		payloadNames     []string
+		payloadFields    []TypedStorageField
+		unionNames       []string
+		unionFields      []TypedStorageField
+		finalFromPre     []int
+		finalFromPayload []int
+	)
+	if hasPreFilter {
+		preNames = make([]string, len(opts.PreFilterColumns))
+		preFields = make([]TypedStorageField, len(opts.PreFilterColumns))
+		preIdxByName := make(map[string]int, len(opts.PreFilterColumns))
+		unionSeen := make(map[string]struct{}, len(opts.PreFilterColumns)+len(resolvedNames))
+		for i, name := range opts.PreFilterColumns {
+			f, ok := fieldByName[name]
+			if !ok {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: prefilter column %q not declared in typed storage", ErrColumnQueryPlanUnsupported, name)
+			}
+			if !ColumnarProjectedScanSupportsType(f.ValueType) {
+				return ColumnarBatchScanStats{}, fmt.Errorf("%w: prefilter column %q value_type %q unsupported for columnar projection", ErrColumnQueryPlanUnsupported, name, f.ValueType)
+			}
+			colName := f.Name
+			if colName == "" {
+				colName = f.Path
+			}
+			preNames[i] = colName
+			preFields[i] = f
+			if _, exists := preIdxByName[colName]; !exists {
+				preIdxByName[colName] = i
+			}
+			if _, exists := unionSeen[colName]; !exists {
+				unionSeen[colName] = struct{}{}
+				unionNames = append(unionNames, colName)
+				unionFields = append(unionFields, f)
+			}
+		}
+		finalFromPre = make([]int, len(resolvedNames))
+		finalFromPayload = make([]int, len(resolvedNames))
+		payloadIdxByName := make(map[string]int, len(resolvedNames))
+		for fi, name := range resolvedNames {
+			if pi, ok := preIdxByName[name]; ok {
+				finalFromPre[fi] = pi
+				finalFromPayload[fi] = -1
+				continue
+			}
+			finalFromPre[fi] = -1
+			if pli, ok := payloadIdxByName[name]; ok {
+				finalFromPayload[fi] = pli
+				continue
+			}
+			pli := len(payloadNames)
+			payloadIdxByName[name] = pli
+			payloadNames = append(payloadNames, name)
+			payloadFields = append(payloadFields, resolvedFields[fi])
+			finalFromPayload[fi] = pli
+			if _, exists := unionSeen[name]; !exists {
+				unionSeen[name] = struct{}{}
+				unionNames = append(unionNames, name)
+				unionFields = append(unionFields, resolvedFields[fi])
+			}
+		}
+	}
+
 	refsByGeneration, err := typedColumnPhysicalQueryRefsByGeneration(view)
 	if err != nil {
 		return ColumnarBatchScanStats{}, fmt.Errorf("%w: %v", ErrColumnQueryPlanUnsupported, err)
@@ -319,17 +417,19 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 
 	var (
-		nextTask        atomic.Int64
-		rowsScanned     atomic.Int64
-		visibleRows     atomic.Int64
-		granulesScanned atomic.Int64
-		granulesPruned  atomic.Int64
-		partsScanned    atomic.Int64
-		partsPruned     atomic.Int64
-		firstErr        error
-		errOnce         sync.Once
-		cancelFlag      atomic.Bool
-		wg              sync.WaitGroup
+		nextTask                atomic.Int64
+		rowsScanned             atomic.Int64
+		visibleRows             atomic.Int64
+		granulesScanned         atomic.Int64
+		granulesPruned          atomic.Int64
+		partsScanned            atomic.Int64
+		partsPruned             atomic.Int64
+		preFilterPartsPruned    atomic.Int64
+		preFilterGranulesPruned atomic.Int64
+		firstErr                error
+		errOnce                 sync.Once
+		cancelFlag              atomic.Bool
+		wg                      sync.WaitGroup
 	)
 	setErr := func(e error) {
 		if e != nil {
@@ -341,12 +441,24 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 
 	var dictModes map[string]typedColumnAdapterDictionaryMode
-	for i, f := range resolvedFields {
-		if projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
-			if dictModes == nil {
-				dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
+	var payloadDictModes map[string]typedColumnAdapterDictionaryMode
+	if hasPreFilter {
+		for i, f := range preFields {
+			if projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
+				if dictModes == nil {
+					dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(preNames)+len(opts.ZonePredicates))
+				}
+				dictModes[preNames[i]] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
 			}
-			dictModes[resolvedNames[i]] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
+		}
+	} else {
+		for i, f := range resolvedFields {
+			if projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
+				if dictModes == nil {
+					dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
+				}
+				dictModes[resolvedNames[i]] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
+			}
 		}
 	}
 	hasStringZonePred := false
@@ -370,10 +482,30 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			hasNonStringZonePred = true
 		}
 	}
+	if hasPreFilter {
+		for i, f := range payloadFields {
+			if projectedColumnKindForValueType(f.ValueType) != ProjectedColumnString {
+				continue
+			}
+			name := payloadNames[i]
+			if _, already := dictModes[name]; already {
+				continue
+			}
+			if payloadDictModes == nil {
+				payloadDictModes = make(map[string]typedColumnAdapterDictionaryMode, len(payloadNames))
+			}
+			payloadDictModes[name] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
+		}
+	}
 	adapterOpts := typedColumnAdapterOptions{
 		Fields:          fields,
 		SchemaVersion:   uint32(view.FullConfig.SchemaHash),
 		DictionaryModes: dictModes,
+	}
+	payloadAdapterOpts := typedColumnAdapterOptions{
+		Fields:          fields,
+		SchemaVersion:   uint32(view.FullConfig.SchemaHash),
+		DictionaryModes: payloadDictModes,
 	}
 
 	blockCache := activeColumnBlockCache()
@@ -436,15 +568,28 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 
 	type projectedWorkerState struct {
-		rc           columnPhysicalAssetReadCache
-		rawScratch   []byte
-		physScratch  []byte
-		docIDArena   []byte
-		docIDs       [][]byte
-		batchScratch typedColumnProjectedBatchScratch
-		scanDst      map[string][]int64
-		scanColNames []string
-		batch        ProjectedColumnBatch
+		rc                     columnPhysicalAssetReadCache
+		rawScratch             []byte
+		physScratch            []byte
+		docIDArena             []byte
+		docIDs                 [][]byte
+		batchScratch           typedColumnProjectedBatchScratch
+		scanDst                map[string][]int64
+		scanColNames           []string
+		batch                  ProjectedColumnBatch
+		preBatchScratch        typedColumnProjectedBatchScratch
+		preScanDst             map[string][]int64
+		preScanColNames        []string
+		preBatch               ProjectedColumnBatch
+		payloadBatch           ProjectedColumnBatch
+		compactScratch         []typedColumnProjectedColumnScratch
+		prePhysBlocks          []int
+		preBlockGranules       []int
+		preGranuleRowOffsets   []int
+		preKeepGranules        []bool
+		finalKeepBlock         []bool
+		finalGranuleRowOffsets []int
+		allBlocksTrue          []bool
 	}
 	newWorkerState := func() (*projectedWorkerState, error) {
 		rc, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
@@ -452,15 +597,32 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			return nil, err
 		}
 		rc.returnViews = true
+		scanCap := len(resolvedNames)
+		if hasPreFilter {
+			scanCap = len(payloadNames)
+		}
 		ws := &projectedWorkerState{
 			rc:      rc,
-			scanDst: make(map[string][]int64, len(resolvedNames)),
+			scanDst: make(map[string][]int64, scanCap),
 			batch: ProjectedColumnBatch{
 				Columns: make([]ProjectedColumnSlice, len(resolvedNames)),
 			},
 		}
 		ws.batchScratch.skipStringDict = opts.SkipStringDictMaterialization
 		ws.batchScratch.skipDictBytes = opts.SkipDictBytesMaterialization
+		ws.batchScratch.populateDictRuneLens = opts.PopulateDictRuneLens
+		if hasPreFilter {
+			ws.preBatchScratch.skipStringDict = opts.SkipStringDictMaterialization
+			ws.preBatchScratch.skipDictBytes = opts.SkipDictBytesMaterialization
+			ws.preBatchScratch.populateDictRuneLens = opts.PopulateDictRuneLens
+			ws.preScanDst = make(map[string][]int64, len(preNames))
+			ws.preBatch = ProjectedColumnBatch{
+				Columns: make([]ProjectedColumnSlice, len(preNames)),
+			}
+			ws.payloadBatch = ProjectedColumnBatch{
+				Columns: make([]ProjectedColumnSlice, len(payloadNames)),
+			}
+		}
 		return ws, nil
 	}
 	processTask := func(workerID int, ws *projectedWorkerState, task projectedScanPartTask) bool {
@@ -521,6 +683,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		ws.batch.PartID = task.typedRef.Ref.PartID
 		ws.batch.Visible = nil
 		ws.batch.DocIDs = nil
+		ws.batch.GranuleRowOffsets = nil
 
 		visCount := int64(rowCount)
 		if visState != nil && visState.resolver != nil {
@@ -568,21 +731,217 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 		}
 
-		// Decode typed columns before reading the physical TCS1 image for
-		// document IDs so ReadAt/Windows/remote-asset paths that reuse
-		// rc's internal scratch buffer cannot overwrite part's backing bytes.
-		decodedGranules, prunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCache(part, resolvedNames, resolvedFields, ws.scanDst, &ws.scanColNames, keepBlock, &ws.batch, blockCache, partKey, cacheable, &ws.batchScratch)
-		if err != nil {
-			setErr(err)
-			return false
-		}
-		if prunedUsed {
-			if decodedGranules < granuleCount {
-				granulesPruned.Add(int64(granuleCount - decodedGranules))
+		if hasPreFilter {
+			// Determine whether sub-part block pruning is valid across the union
+			// of prefilter and projected columns so both phases stay row-aligned.
+			canSubPrune := false
+			numBlocks := 0
+			preSurvivingGranules := granuleCount
+			preSurvivingRows := rowCount
+			var preKeepGranules []bool
+			var preGranuleRowOffsets []int
+			if visState == nil && !opts.IncludeDocIDs && len(unionNames) > 0 {
+				if firstCol, ok := part.columnByName(unionNames[0]); ok {
+					if pc, ok := part.Part.Columns[firstCol.Definition.Name]; ok && len(pc.Blocks) > 0 {
+						numBlocks = len(pc.Blocks)
+						testMask := keepBlock
+						if testMask == nil {
+							if cap(ws.allBlocksTrue) < numBlocks {
+								ws.allBlocksTrue = make([]bool, numBlocks)
+							} else {
+								ws.allBlocksTrue = ws.allBlocksTrue[:numBlocks]
+							}
+							for bi := range ws.allBlocksTrue {
+								ws.allBlocksTrue[bi] = true
+							}
+							testMask = ws.allBlocksTrue
+						}
+						if okPrune, keptRows, _, decGranules := typedColumnAdapterCanPruneBlocksForProjectedScan(part, unionNames, unionFields, testMask); okPrune {
+							canSubPrune = true
+							preSurvivingRows = keptRows
+							preSurvivingGranules = decGranules
+							ws.prePhysBlocks = ws.prePhysBlocks[:0]
+							ws.preBlockGranules = ws.preBlockGranules[:0]
+							ws.preGranuleRowOffsets = append(ws.preGranuleRowOffsets[:0], 0)
+							ws.preKeepGranules = ws.preKeepGranules[:0]
+							rowOff := 0
+							for bi, keep := range testMask {
+								if !keep {
+									continue
+								}
+								blk := pc.Blocks[bi]
+								ws.prePhysBlocks = append(ws.prePhysBlocks, bi)
+								ws.preBlockGranules = append(ws.preBlockGranules, blk.Descriptor.LastGranule-blk.Descriptor.FirstGranule+1)
+								rowOff += blk.Descriptor.RowCount
+								ws.preGranuleRowOffsets = append(ws.preGranuleRowOffsets, rowOff)
+								ws.preKeepGranules = append(ws.preKeepGranules, true)
+							}
+							preKeepGranules = ws.preKeepGranules
+							preGranuleRowOffsets = ws.preGranuleRowOffsets
+						}
+					}
+				}
 			}
-			ws.batch.Granules = decodedGranules
-			rowCount = ws.batch.Rows
-			visCount = int64(ws.batch.Rows)
+			if !canSubPrune {
+				// Clear zoneKeepBlock when any column in unionNames cannot prune
+				// blocks so prefilter and payload batches stay row-aligned.
+				keepBlock = nil
+			}
+
+			ws.preBatch.Rows = rowCount
+			ws.preBatch.PartIdx = task.partIdx
+			ws.preBatch.Granules = granuleCount
+			ws.preBatch.Generation = task.typedRef.Ref.Generation
+			ws.preBatch.PartID = task.typedRef.Ref.PartID
+			ws.preBatch.Visible = ws.batch.Visible
+			ws.preBatch.DocIDs = ws.batch.DocIDs
+			ws.preBatch.GranuleRowOffsets = preGranuleRowOffsets
+
+			if len(preNames) > 0 {
+				preDecodedGranules, prePrunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCache(part, preNames, preFields, ws.preScanDst, &ws.preScanColNames, keepBlock, &ws.preBatch, blockCache, partKey, cacheable, &ws.preBatchScratch)
+				if err != nil {
+					setErr(err)
+					return false
+				}
+				if prePrunedUsed {
+					ws.preBatch.Granules = preDecodedGranules
+				}
+			} else if keepBlock != nil && canSubPrune {
+				ws.preBatch.Rows = preSurvivingRows
+				ws.preBatch.Granules = preSurvivingGranules
+			}
+
+			anyMatch, err := opts.PreFilter(workerID, &ws.preBatch, preKeepGranules)
+			if err != nil {
+				setErr(err)
+				return false
+			}
+			keptBlockCount := 0
+			finalKeptGranules := 0
+			finalKeptRows := 0
+			if anyMatch && len(preKeepGranules) > 0 {
+				for g, keep := range preKeepGranules {
+					if keep {
+						keptBlockCount++
+						finalKeptGranules += ws.preBlockGranules[g]
+						finalKeptRows += preGranuleRowOffsets[g+1] - preGranuleRowOffsets[g]
+					}
+				}
+				if keptBlockCount == 0 {
+					anyMatch = false
+				}
+			}
+			if !anyMatch {
+				partsPruned.Add(1)
+				preFilterPartsPruned.Add(1)
+				granulesPruned.Add(int64(granuleCount))
+				preFilterGranulesPruned.Add(int64(preSurvivingGranules))
+				return true
+			}
+
+			preNarrowed := len(preKeepGranules) > 0 && keptBlockCount < len(preKeepGranules)
+			payloadKeepBlock := keepBlock
+			if preNarrowed {
+				if cap(ws.finalKeepBlock) < numBlocks {
+					ws.finalKeepBlock = make([]bool, numBlocks)
+				} else {
+					ws.finalKeepBlock = ws.finalKeepBlock[:numBlocks]
+					clear(ws.finalKeepBlock)
+				}
+				for g, keep := range preKeepGranules {
+					if keep {
+						ws.finalKeepBlock[ws.prePhysBlocks[g]] = true
+					}
+				}
+				payloadKeepBlock = ws.finalKeepBlock
+				if preSurvivingGranules > finalKeptGranules {
+					preFilterGranulesPruned.Add(int64(preSurvivingGranules - finalKeptGranules))
+				}
+			}
+
+			// Part survived PreFilter: decode remaining payload dictionaries and columns.
+			if len(payloadDictModes) > 0 {
+				if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, payloadAdapterOpts, blockCache, partKey, cacheable); err != nil {
+					setErr(fmt.Errorf("collections: columnar scan payload dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+					return false
+				}
+			}
+			if len(payloadNames) > 0 {
+				ws.payloadBatch.Rows = rowCount
+				ws.payloadBatch.Granules = granuleCount
+				if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(part, payloadNames, payloadFields, ws.scanDst, &ws.scanColNames, payloadKeepBlock, &ws.payloadBatch, blockCache, partKey, cacheable, &ws.batchScratch); err != nil {
+					setErr(err)
+					return false
+				}
+			}
+
+			if preNarrowed {
+				ws.finalGranuleRowOffsets = append(ws.finalGranuleRowOffsets[:0], 0)
+				off := 0
+				for g, keep := range preKeepGranules {
+					if keep {
+						off += preGranuleRowOffsets[g+1] - preGranuleRowOffsets[g]
+						ws.finalGranuleRowOffsets = append(ws.finalGranuleRowOffsets, off)
+					}
+				}
+				ws.batch.Rows = finalKeptRows
+				ws.batch.Granules = finalKeptGranules
+				ws.batch.GranuleRowOffsets = ws.finalGranuleRowOffsets
+				if finalKeptGranules < granuleCount {
+					granulesPruned.Add(int64(granuleCount - finalKeptGranules))
+				}
+				rowCount = finalKeptRows
+				visCount = int64(finalKeptRows)
+			} else if keepBlock != nil && canSubPrune {
+				ws.batch.Rows = preSurvivingRows
+				ws.batch.Granules = preSurvivingGranules
+				ws.batch.GranuleRowOffsets = preGranuleRowOffsets
+				if preSurvivingGranules < granuleCount {
+					granulesPruned.Add(int64(granuleCount - preSurvivingGranules))
+				}
+				rowCount = preSurvivingRows
+				visCount = int64(preSurvivingRows)
+			} else {
+				ws.batch.Rows = rowCount
+				ws.batch.Granules = granuleCount
+				ws.batch.GranuleRowOffsets = preGranuleRowOffsets
+			}
+
+			if preNarrowed && keptBlockCount > 1 && len(ws.compactScratch) < len(resolvedNames) {
+				ws.compactScratch = make([]typedColumnProjectedColumnScratch, len(resolvedNames))
+			}
+			for fi := range resolvedNames {
+				if pi := finalFromPre[fi]; pi >= 0 {
+					if preNarrowed {
+						var cs *typedColumnProjectedColumnScratch
+						if keptBlockCount > 1 {
+							cs = &ws.compactScratch[fi]
+						}
+						ws.batch.Columns[fi] = compactProjectedColumnSlice(ws.preBatch.Columns[pi], preGranuleRowOffsets, preKeepGranules, keptBlockCount, finalKeptRows, cs)
+					} else {
+						ws.batch.Columns[fi] = ws.preBatch.Columns[pi]
+					}
+				} else {
+					ws.batch.Columns[fi] = ws.payloadBatch.Columns[finalFromPayload[fi]]
+				}
+			}
+		} else {
+			// Decode typed columns before reading the physical TCS1 image for
+			// document IDs so ReadAt/Windows/remote-asset paths that reuse
+			// rc's internal scratch buffer cannot overwrite part's backing bytes.
+			decodedGranules, prunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCache(part, resolvedNames, resolvedFields, ws.scanDst, &ws.scanColNames, keepBlock, &ws.batch, blockCache, partKey, cacheable, &ws.batchScratch)
+			if err != nil {
+				setErr(err)
+				return false
+			}
+			if prunedUsed {
+				if decodedGranules < granuleCount {
+					granulesPruned.Add(int64(granuleCount - decodedGranules))
+				}
+				ws.batch.Granules = decodedGranules
+				rowCount = ws.batch.Rows
+				visCount = int64(ws.batch.Rows)
+			}
 		}
 
 		if (visState == nil || visState.resolver == nil) && opts.IncludeDocIDs {
@@ -739,18 +1098,212 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	}
 
 	stats := ColumnarBatchScanStats{
-		RowsScanned:     rowsScanned.Load(),
-		VisibleRows:     visibleRows.Load(),
-		GranulesScanned: granulesScanned.Load(),
-		GranulesPruned:  granulesPruned.Load(),
-		PartsTotal:      int64(totalParts),
-		PartsScanned:    partsScanned.Load(),
-		PartsPruned:     partsPruned.Load(),
+		RowsScanned:             rowsScanned.Load(),
+		VisibleRows:             visibleRows.Load(),
+		GranulesScanned:         granulesScanned.Load(),
+		GranulesPruned:          granulesPruned.Load(),
+		PartsTotal:              int64(totalParts),
+		PartsScanned:            partsScanned.Load(),
+		PartsPruned:             partsPruned.Load(),
+		PreFilterPartsPruned:    preFilterPartsPruned.Load(),
+		PreFilterGranulesPruned: preFilterGranulesPruned.Load(),
 	}
 	if firstErr != nil {
 		return stats, firstErr
 	}
 	return stats, nil
+}
+
+// compactProjectedColumnSlice narrows a prefilter-decoded ProjectedColumnSlice
+// to only the granules marked true in keepGranules without mutating src.
+// When exactly one granule is kept, it sub-slices src directly with zero copies.
+func compactProjectedColumnSlice(
+	src ProjectedColumnSlice,
+	granuleRowOffsets []int,
+	keepGranules []bool,
+	keptCount int,
+	totalKeptRows int,
+	scratch *typedColumnProjectedColumnScratch,
+) ProjectedColumnSlice {
+	dst := src
+	if keptCount == 1 {
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			if src.Int64s != nil {
+				dst.Int64s = src.Int64s[start:end]
+			}
+			if src.Float64s != nil {
+				dst.Float64s = src.Float64s[start:end]
+			}
+			if src.Bools != nil {
+				dst.Bools = src.Bools[start:end]
+			}
+			if src.Strings != nil {
+				dst.Strings = src.Strings[start:end]
+			}
+			if src.Bytes != nil {
+				dst.Bytes = src.Bytes[start:end]
+			}
+			if src.DictCodes != nil {
+				dst.DictCodes = src.DictCodes[start:end]
+			}
+			if src.Valid != nil {
+				dst.Valid = src.Valid[start:end]
+			}
+			if src.Missing != nil {
+				dst.Missing = src.Missing[start:end]
+			}
+			return dst
+		}
+	}
+	if src.Int64s != nil {
+		buf := scratch.int64s
+		if cap(buf) < totalKeptRows {
+			buf = make([]int64, totalKeptRows)
+		} else {
+			buf = buf[:totalKeptRows]
+		}
+		off := 0
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			off += copy(buf[off:], src.Int64s[start:end])
+		}
+		scratch.int64s = buf
+		dst.Int64s = buf
+	}
+	if src.DictCodes != nil {
+		buf := scratch.int64s
+		if cap(buf) < totalKeptRows {
+			buf = make([]int64, totalKeptRows)
+		} else {
+			buf = buf[:totalKeptRows]
+		}
+		off := 0
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			off += copy(buf[off:], src.DictCodes[start:end])
+		}
+		scratch.int64s = buf
+		dst.DictCodes = buf
+	}
+	if src.Float64s != nil {
+		buf := scratch.float64s
+		if cap(buf) < totalKeptRows {
+			buf = make([]float64, totalKeptRows)
+		} else {
+			buf = buf[:totalKeptRows]
+		}
+		off := 0
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			off += copy(buf[off:], src.Float64s[start:end])
+		}
+		scratch.float64s = buf
+		dst.Float64s = buf
+	}
+	if src.Bools != nil {
+		buf := scratch.bools
+		if cap(buf) < totalKeptRows {
+			buf = make([]bool, totalKeptRows)
+		} else {
+			buf = buf[:totalKeptRows]
+		}
+		off := 0
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			off += copy(buf[off:], src.Bools[start:end])
+		}
+		scratch.bools = buf
+		dst.Bools = buf
+	}
+	if src.Strings != nil {
+		buf := scratch.strings
+		if cap(buf) < totalKeptRows {
+			buf = make([]string, totalKeptRows)
+		} else {
+			buf = buf[:totalKeptRows]
+		}
+		off := 0
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			off += copy(buf[off:], src.Strings[start:end])
+		}
+		scratch.strings = buf
+		dst.Strings = buf
+	}
+	if src.Bytes != nil {
+		buf := scratch.bytes
+		if cap(buf) < totalKeptRows {
+			buf = make([][]byte, totalKeptRows)
+		} else {
+			buf = buf[:totalKeptRows]
+		}
+		off := 0
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			off += copy(buf[off:], src.Bytes[start:end])
+		}
+		scratch.bytes = buf
+		dst.Bytes = buf
+	}
+	if src.Valid != nil {
+		buf := scratch.valid
+		if cap(buf) < totalKeptRows {
+			buf = make([]bool, totalKeptRows)
+		} else {
+			buf = buf[:totalKeptRows]
+		}
+		off := 0
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			off += copy(buf[off:], src.Valid[start:end])
+		}
+		scratch.valid = buf
+		dst.Valid = buf
+	}
+	if src.Missing != nil {
+		buf := scratch.missing
+		if cap(buf) < totalKeptRows {
+			buf = make([]bool, totalKeptRows)
+		} else {
+			buf = buf[:totalKeptRows]
+		}
+		off := 0
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			off += copy(buf[off:], src.Missing[start:end])
+		}
+		scratch.missing = buf
+		dst.Missing = buf
+	}
+	return dst
 }
 
 type projectedScanPartTask struct {

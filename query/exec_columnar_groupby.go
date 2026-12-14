@@ -2768,11 +2768,6 @@ func (s *pairFlatSet) grow(maxMem int64, usedMem, peakMem *atomic.Int64, heldByt
 }
 
 func (s *pairFlatSet) insert(k, v int64, maxMem int64, usedMem, peakMem *atomic.Int64, heldBytes *int64) (bool, error) {
-	if s.count >= s.limit {
-		if err := s.grow(maxMem, usedMem, peakMem, heldBytes); err != nil {
-			return false, err
-		}
-	}
 	h := pairHash(k, v)
 	tag := pairFlatTag(h)
 	tags := s.tags
@@ -2782,6 +2777,18 @@ func (s *pairFlatSet) insert(k, v int64, maxMem int64, usedMem, peakMem *atomic.
 	for {
 		tg := tags[pos]
 		if tg == 0 {
+			if s.count >= s.limit {
+				if err := s.grow(maxMem, usedMem, peakMem, heldBytes); err != nil {
+					return false, err
+				}
+				tags = s.tags
+				slots = s.slots
+				mask = uint64(s.active - 1)
+				pos = h & mask
+				for tags[pos] != 0 {
+					pos = (pos + 1) & mask
+				}
+			}
 			tags[pos] = tag
 			slots[pos] = pairHashKV{k: k, v: v}
 			s.count++

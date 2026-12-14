@@ -92,6 +92,36 @@ func TestPairFlatSetAndDictPairCacheUnit(t *testing.T) {
 		t.Fatalf("bounded held=%d want %d", boundedHeld, want)
 	}
 
+	// Verify duplicate insertion at the load limit does not trigger grow() or
+	// ErrMemoryLimitExceeded under a tight memory budget.
+	var limUsed, limPeak atomic.Int64
+	var limHeld int64
+	limSet := &pairFlatSet{}
+	const limBudget = 3000 // fits 64 slots (1088B), but NOT 64+128 slots during grow (3264B)
+	if err := limSet.resetFor(64, limBudget, &limUsed, &limPeak, &limHeld); err != nil {
+		t.Fatalf("limSet resetFor(64): %v", err)
+	}
+	for i := int64(0); i < int64(limSet.limit); i++ {
+		ins, err := limSet.insert(1, i, limBudget, &limUsed, &limPeak, &limHeld)
+		if err != nil || !ins {
+			t.Fatalf("limSet insert %d: ins=%v err=%v", i, ins, err)
+		}
+	}
+	if limSet.count != limSet.limit {
+		t.Fatalf("limSet count=%d want limit=%d", limSet.count, limSet.limit)
+	}
+	// Duplicate insert must succeed without growing.
+	if ins, err := limSet.insert(1, 0, limBudget, &limUsed, &limPeak, &limHeld); err != nil || ins {
+		t.Fatalf("duplicate insert at load limit: ins=%v err=%v want (false, nil)", ins, err)
+	}
+	if limSet.active != 64 {
+		t.Fatalf("duplicate insert grew limSet: active=%d want 64", limSet.active)
+	}
+	// Genuinely new insert at load limit should attempt grow and hit ErrMemoryLimitExceeded.
+	if _, err := limSet.insert(1, int64(limSet.limit+1), limBudget, &limUsed, &limPeak, &limHeld); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("new insert exceeding budget: got %v want ErrMemoryLimitExceeded", err)
+	}
+
 	// Verify dictPairCache including uint32 generation wraparound.
 	dpc := acquireDictPairCache()
 	defer releaseDictPairCache(dpc)

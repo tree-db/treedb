@@ -255,6 +255,16 @@ func (c *cowCache) generationFrozenThrough() rootpublication.SealedPrefix {
 	return rootpublication.SealedPrefix{}
 }
 
+func (c *cowCache) hasFrozenSources() bool {
+	if c == nil {
+		return false
+	}
+	c.cutMu.Lock()
+	has := c.cut != nil && len(c.cut.frozen) > 0
+	c.cutMu.Unlock()
+	return has
+}
+
 func cowGenerationRetryableOnly(err error) bool {
 	for err != nil {
 		switch e := err.(type) {
@@ -444,6 +454,12 @@ func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic
 		db.checkpointing.Store(false)
 		db.checkpointCond.Broadcast()
 		db.checkpointMu.Unlock()
+		if !pressureOnly && db.nativeGenerationFlushCh != nil && db.cow != nil && db.cow.hasFrozenSources() {
+			select {
+			case db.nativeGenerationFlushCh <- struct{}{}:
+			default:
+			}
+		}
 	}()
 	// A prior accepted physical publication must complete its handoff first.
 	// Refusal keeps the covered prefix and never replays backend work.
@@ -536,6 +552,30 @@ func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic
 	}
 	// Preserve the original captured endpoint before the flush consumes frontier.
 	through := rootpublication.SealedPrefix{LogicalSequence: frontier.frozenLogicalSeq, CanonicalLSN: frontier.frozenCommandLSN}
+	// Pressure-only drains can wake immediately after an explicit checkpoint
+	// already sealed and retired the frontier. Short-circuit the empty sealed
+	// cut once before flushing value-log lanes so we never enter
+	// flushCOWFrozenCutWithColumnCompaction without first syncing value-log
+	// lanes (avoiding any TOCTOU window with concurrent StageSystemOps).
+	if pressureOnly &&
+		operation == nil &&
+		!durabilitycut.Enabled() &&
+		db.testBeforeCheckpointFrontierDrain == nil &&
+		frontier != nil &&
+		len(frontier.frozen) == 0 &&
+		frontier.frozenLogicalSeq <= frontier.basis.logicalSeq &&
+		(db.cow.prefix == nil || through == db.cow.prefix.LogicalFrontiers().S) &&
+		!db.backendHasPendingStagedSystemOps() {
+		releaseErr := db.cow.releaseCut(frontier)
+		frontier = nil
+		if releaseErr != nil {
+			return releaseErr
+		}
+		if db.cow.prefix == nil {
+			return nil
+		}
+		return db.cow.prefix.WaitAccepted(ctx, through)
+	}
 	// COW admits only the canonical command-WAL and NoWAL cached profiles. Their
 	// value log is independent persistent storage, synced before root coverage.
 	if err = db.checkpointFlushValueLogLanes(); err != nil {

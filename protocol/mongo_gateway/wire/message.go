@@ -134,6 +134,9 @@ func ReadMessageInto(r io.Reader, dst []byte, maxMessageLength int32) (Header, [
 		return Header{}, nil, fmt.Errorf("%w: length=%d max=%d", ErrMessageTooLarge, h.MessageLength, maxMessageLength)
 	}
 	bodyLen := int(h.MessageLength) - HeaderLen
+	if bodyLen == 0 {
+		return h, dst[:0], nil
+	}
 	if cap(dst) < bodyLen {
 		dst = make([]byte, bodyLen)
 	} else {

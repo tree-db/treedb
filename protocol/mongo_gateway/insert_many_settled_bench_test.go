@@ -416,3 +416,201 @@ func TestMongoGatewayInsertManyDurableUsesSharedJournalReceipt(t *testing.T) {
 		t.Fatalf("unexpected writeConcern stats: %+v", wcStats)
 	}
 }
+
+// BenchmarkMongoGatewayBulkInsert2500WireAndPrepare isolates the gateway wire
+// OP_MSG parse + document sequence extraction + prepareInsertDocuments +
+// response encoding path for 2,500-doc BSON batches (the exact W6-6 layer).
+func BenchmarkMongoGatewayBulkInsert2500WireAndPrepare(b *testing.B) {
+	const batchSize = 2500
+	cities := []string{"austin", "boston", "chicago", "denver", "miami", "seattle", "newyork", "atlanta"}
+	docs := make([]wire.Document, batchSize)
+	for j := 0; j < batchSize; j++ {
+		raw, err := bson.Marshal(bson.D{
+			{Key: "_id", Value: fmt.Sprintf("user-%06d", j)},
+			{Key: "email", Value: fmt.Sprintf("user-%06d@example.com", j)},
+			{Key: "city", Value: cities[j%len(cities)]},
+			{Key: "age", Value: int32(18 + (j % 65))},
+			{Key: "active", Value: j%2 == 0},
+			{Key: "score", Value: float64(j%1000) + 0.5},
+			{Key: "bio", Value: "benchmark user profile payload with steady length"},
+		})
+		if err != nil {
+			b.Fatalf("marshal doc %d: %v", j, err)
+		}
+		docs[j] = wire.Document(raw)
+	}
+	cmdBody, err := bson.Marshal(bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "$db", Value: "bench"},
+		{Key: "ordered", Value: false},
+	})
+	if err != nil {
+		b.Fatalf("marshal insert cmd: %v", err)
+	}
+	frame, err := wire.AppendMsgMessageWithSequences(nil, 1, 0, 0, wire.Document(cmdBody), []wire.DocumentSequence{
+		{Identifier: "documents", Documents: docs},
+	})
+	if err != nil {
+		b.Fatalf("AppendMsgMessageWithSequences: %v", err)
+	}
+	body := frame[wire.HeaderLen:]
+
+	b.Run("sequence_2500", func(b *testing.B) {
+		var dst []byte
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			msgScratch := msgScratchPool.Get().(*wire.MsgScratch)
+			msg, err := wire.ParseMsgInto(body, msgScratch)
+			if err != nil {
+				releaseMsgScratch(msgScratch)
+				b.Fatal(err)
+			}
+			insertScratch := insertBatchScratchPool.Get().(*insertBatchScratch)
+			parsedDocs, usedScratchDocs, err := commandDocumentsInto(msg.Body, msg.Sequences, "documents", insertScratch.documents[:0])
+			if usedScratchDocs && parsedDocs != nil {
+				insertScratch.documents = parsedDocs
+			}
+			if err != nil {
+				releaseInsertBatchScratch(insertScratch)
+				releaseMsgScratch(msgScratch)
+				b.Fatal(err)
+			}
+			ids, stored, _, err := prepareInsertDocumentsWithAliasingInto(parsedDocs, collections.DocumentFormatBSON, insertScratch)
+			if err != nil || len(ids) != batchSize || len(stored) != batchSize {
+				releaseInsertBatchScratch(insertScratch)
+				releaseMsgScratch(msgScratch)
+				b.Fatalf("prepare: len=%d/%d err=%v", len(ids), len(stored), err)
+			}
+			resp, err := marshalInsertResponseWithWriteErrors(int32(len(ids)), nil)
+			if err != nil {
+				releaseInsertBatchScratch(insertScratch)
+				releaseMsgScratch(msgScratch)
+				b.Fatal(err)
+			}
+			dst, err = wire.AppendTrustedMsgMessage(dst[:0], 1, 1, 0, resp)
+			if err != nil {
+				releaseInsertBatchScratch(insertScratch)
+				releaseMsgScratch(msgScratch)
+				b.Fatal(err)
+			}
+			releaseInsertBatchScratch(insertScratch)
+			releaseMsgScratch(msgScratch)
+		}
+	})
+}
+
+// BenchmarkMongoGatewayInsertMany2500BSON8Conns measures end-to-end 2,500-doc
+// bulk inserts across 8 concurrent workers (100k docs/op = 40 batches/op)
+// matching the W6-6 issue workload shape.
+func BenchmarkMongoGatewayInsertMany2500BSON8Conns(b *testing.B) {
+	const (
+		totalDocs = 100000
+		batchSize = 2500
+		producers = 8
+	)
+	cities := []string{"austin", "boston", "chicago", "denver", "miami", "seattle", "newyork", "atlanta"}
+	numBatches := totalDocs / batchSize
+	frames := make([][]byte, numBatches)
+	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
+		docs := make([]wire.Document, batchSize)
+		for j := 0; j < batchSize; j++ {
+			id := batchIdx*batchSize + j
+			raw, err := bson.Marshal(bson.D{
+				{Key: "_id", Value: fmt.Sprintf("user-%06d", id)},
+				{Key: "email", Value: fmt.Sprintf("user-%06d@example.com", id)},
+				{Key: "city", Value: cities[id%len(cities)]},
+				{Key: "age", Value: int32(18 + (id % 65))},
+				{Key: "active", Value: id%2 == 0},
+				{Key: "score", Value: float64(id%1000) + 0.5},
+				{Key: "bio", Value: "benchmark user profile payload with steady length"},
+			})
+			if err != nil {
+				b.Fatalf("marshal doc %d: %v", id, err)
+			}
+			docs[j] = wire.Document(raw)
+		}
+		cmdBody, err := bson.Marshal(bson.D{
+			{Key: "insert", Value: "users"},
+			{Key: "$db", Value: "bench"},
+			{Key: "ordered", Value: false},
+		})
+		if err != nil {
+			b.Fatalf("marshal insert cmd: %v", err)
+		}
+		msg, err := wire.AppendMsgMessageWithSequences(nil, int32(batchIdx+100), 0, 0, wire.Document(cmdBody), []wire.DocumentSequence{
+			{Identifier: "documents", Documents: docs},
+		})
+		if err != nil {
+			b.Fatalf("AppendMsgMessageWithSequences: %v", err)
+		}
+		frames[batchIdx] = msg
+	}
+
+	b.ReportAllocs()
+	var totalInsertNs int64
+	for iter := 0; iter < b.N; iter++ {
+		b.StopTimer()
+		s, err := OpenStandaloneServer(StandaloneOptions{
+			Dir:                      b.TempDir(),
+			Profile:                  treedb.ProfileCommandWALRelaxed,
+			DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		})
+		if err != nil {
+			b.Fatalf("OpenStandaloneServer: %v", err)
+		}
+		if _, err := s.Collections.CreateCollection(&collections.CollectionMeta{
+			Name:    "bench.users",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			_ = s.Close()
+			b.Fatalf("CreateCollection: %v", err)
+		}
+		b.StartTimer()
+
+		t0 := time.Now()
+		batchCh := make(chan int, numBatches)
+		for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
+			batchCh <- batchIdx
+		}
+		close(batchCh)
+		var wg sync.WaitGroup
+		errCh := make(chan error, producers)
+		for p := 0; p < producers; p++ {
+			wg.Add(1)
+			go func(pid int) {
+				defer wg.Done()
+				var input bytes.Reader
+				rw := &readWriter{r: &input}
+				var readBuf, writeBuf []byte
+				for batchIdx := range batchCh {
+					input.Reset(frames[batchIdx])
+					rw.w.Reset()
+					var err error
+					readBuf, writeBuf, err = s.Server.serveOneWithOwner(context.Background(), rw, int64(pid+1), readBuf, writeBuf)
+					if err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}(p)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				b.Fatalf("insert wire batch: %v", err)
+			}
+		}
+		totalInsertNs += time.Since(t0).Nanoseconds()
+
+		b.StopTimer()
+		if err := s.Close(); err != nil {
+			b.Fatalf("Close: %v", err)
+		}
+	}
+	if totalInsertNs > 0 {
+		docsPerSec := float64(totalDocs*b.N) / (float64(totalInsertNs) / 1e9)
+		b.ReportMetric(docsPerSec, "docs/s")
+	}
+}

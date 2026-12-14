@@ -1,8 +1,10 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -11,6 +13,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
 )
 
@@ -416,6 +419,474 @@ func (c *Collection) nativeGetIntoWithFormat(id, dst []byte) ([]byte, DocumentFo
 		return dst[:0], format, false, err
 	}
 	return value, format, true, nil
+}
+
+type nativeGetManyBatchScratch struct {
+	entries    []node.LeafEntry
+	found      []bool
+	baseKeys   [][]byte
+	baseIdx    []int
+	valSlab    []byte
+	ptrBuf     []byte
+	rlsScratch []byte
+}
+
+var nativeGetManyBatchScratchPool = sync.Pool{
+	New: func() any {
+		return &nativeGetManyBatchScratch{}
+	},
+}
+
+func getNativeGetManyBatchScratch() *nativeGetManyBatchScratch {
+	sc := nativeGetManyBatchScratchPool.Get().(*nativeGetManyBatchScratch)
+	sc.entries = sc.entries[:0]
+	sc.found = sc.found[:0]
+	sc.baseKeys = sc.baseKeys[:0]
+	sc.baseIdx = sc.baseIdx[:0]
+	sc.valSlab = sc.valSlab[:0]
+	sc.ptrBuf = sc.ptrBuf[:0]
+	return sc
+}
+
+func putNativeGetManyBatchScratch(sc *nativeGetManyBatchScratch) {
+	if sc == nil {
+		return
+	}
+	clear(sc.entries)
+	clear(sc.baseKeys)
+	if cap(sc.entries) > 1024 {
+		sc.entries = nil
+	} else {
+		sc.entries = sc.entries[:0]
+	}
+	if cap(sc.found) > 1024 {
+		sc.found = nil
+	} else {
+		sc.found = sc.found[:0]
+	}
+	if cap(sc.baseKeys) > 1024 {
+		sc.baseKeys = nil
+	} else {
+		sc.baseKeys = sc.baseKeys[:0]
+	}
+	if cap(sc.baseIdx) > 1024 {
+		sc.baseIdx = nil
+	} else {
+		sc.baseIdx = sc.baseIdx[:0]
+	}
+	if cap(sc.valSlab) > 256<<10 {
+		sc.valSlab = nil
+	} else {
+		sc.valSlab = sc.valSlab[:0]
+	}
+	if cap(sc.ptrBuf) > 64<<10 {
+		sc.ptrBuf = nil
+	} else {
+		sc.ptrBuf = sc.ptrBuf[:0]
+	}
+	if cap(sc.rlsScratch) > 64<<10 {
+		sc.rlsScratch = nil
+	} else {
+		sc.rlsScratch = sc.rlsScratch[:0]
+	}
+	nativeGetManyBatchScratchPool.Put(sc)
+}
+
+func (c *Collection) nativeDeliverGetManyRow(
+	ctx context.Context,
+	index int,
+	id, doc []byte,
+	format, normFmt DocumentFormat,
+	found bool,
+	fnNoFmt func(index int, id, doc []byte, found bool) error,
+	fnWithFmt func(index int, id, doc []byte, format DocumentFormat, found bool) error,
+	rlsActive bool,
+	rlsP Principal,
+	rlsPolicy RLSPolicy,
+	rlsMat *StoredDocumentJSONMaterializer,
+	rlsScratch *[]byte,
+) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if found && rlsActive {
+		allowed, err := c.checkRLSReadBorrowed(ctx, rlsP, rlsPolicy, normFmt, doc, rlsMat, rlsScratch)
+		if err != nil {
+			return err
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if !allowed {
+			doc = nil
+			found = false
+		}
+	}
+	if !found {
+		doc = nil
+	} else if len(doc) == 0 {
+		doc = emptyCollectionDocBytes
+	} else {
+		doc = doc[:len(doc):len(doc)]
+	}
+	if fnWithFmt != nil {
+		return fnWithFmt(index, id, doc, format, found)
+	}
+	return fnNoFmt(index, id, doc, found)
+}
+
+func (c *Collection) nativeGetManyViewWithFormat(
+	ctx context.Context,
+	ids [][]byte,
+	fnNoFmt func(index int, id, doc []byte, found bool) error,
+	fnWithFmt func(index int, id, doc []byte, format DocumentFormat, found bool) error,
+	rlsActive bool,
+	rlsP Principal,
+	rlsPolicy RLSPolicy,
+) (DocumentFormat, error) {
+	if c.manager.isClosing() || c.nativeJSON == nil || c.nativeJSON.db == nil {
+		return "", backenddb.ErrClosed
+	}
+	for _, id := range ids {
+		if len(id) == 0 {
+			return "", errors.New("collections: document id cannot be empty")
+		}
+	}
+	if len(ids) == 0 {
+		return c.currentMeta().Options.DocumentFormat, nil
+	}
+	var declinedReleaseErr error
+	if cut, err := c.nativeJSON.db.BorrowNativeSemanticCut(); err == nil {
+		format, handled, readErr := c.nativeGetManyViewBorrowedCut(ctx, cut, ids, fnNoFmt, fnWithFmt, rlsActive, rlsP, rlsPolicy)
+		if handled {
+			if readErr != nil {
+				return "", readErr
+			}
+			return format, nil
+		}
+		declinedReleaseErr = readErr
+	} else if errors.Is(err, backenddb.ErrClosed) {
+		return "", err
+	}
+	format, err := c.nativeGetManyViewCapture(ctx, ids, fnNoFmt, fnWithFmt, rlsActive, rlsP, rlsPolicy)
+	if err = joinReleaseErr(err, declinedReleaseErr); err != nil {
+		return "", err
+	}
+	return format, nil
+}
+
+func (c *Collection) nativeGetManyViewBorrowedCut(
+	ctx context.Context,
+	cut backenddb.NativeSemanticBorrowedCut,
+	ids [][]byte,
+	fnNoFmt func(index int, id, doc []byte, found bool) error,
+	fnWithFmt func(index int, id, doc []byte, format DocumentFormat, found bool) error,
+	rlsActive bool,
+	rlsP Principal,
+	rlsPolicy RLSPolicy,
+) (format DocumentFormat, handled bool, resultErr error) {
+	defer func() {
+		relErr := cut.Release()
+		resultErr = joinReleaseErr(resultErr, relErr)
+	}()
+
+	engine, ok := cut.State().(*nativeEngineVersion)
+	if !ok || engine == nil {
+		return "", false, nil
+	}
+	col, ok := engine.names.Get(c.name)
+	if !ok {
+		if err := ValidateCollectionName(c.name); err != nil {
+			handled = true
+			return "", true, err
+		}
+		handled = true
+		format = c.currentMeta().Options.DocumentFormat
+		normFmt := normalizedDocumentFormat(format)
+		for i, id := range ids {
+			if err := c.nativeDeliverGetManyRow(ctx, i, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); err != nil {
+				return "", true, err
+			}
+		}
+		return format, true, nil
+	}
+	meta := col.schema.meta
+	if columnStoreOmitPrimaryKeyIndex(*meta) {
+		handled = true
+		return "", true, ErrPrimaryKeyIndexOmitted
+	}
+	format = meta.Options.DocumentFormat
+	normFmt := normalizedDocumentFormat(format)
+	var typed bool
+	if enabled, retainedFull := nativeTypedStorageFlags(meta); enabled {
+		typed = nativeTypedMeta(*meta)
+		if (typed && !retainedFull) || columnStoreCanReconstructDocument(*meta) {
+			return "", false, nil
+		}
+	}
+	if rlsActive && normFmt == DocumentFormatTemplateV1 {
+		// Fall through to Capture so RLS template decoding shares the exact same cut.
+		return "", false, nil
+	}
+
+	handled = true
+	d, ok := col.domains.Get("primary")
+	if !ok {
+		for i, id := range ids {
+			if err := c.nativeDeliverGetManyRow(ctx, i, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); err != nil {
+				return "", true, err
+			}
+		}
+		return format, true, nil
+	}
+	if d == nil || d.refs.Load() <= 0 {
+		return "", true, backenddb.ErrNativeSemanticUnsupported
+	}
+
+	sc := getNativeGetManyBatchScratch()
+	defer putNativeGetManyBatchScratch(sc)
+
+	hasMemOverlay := typed || d.pending != nil || d.captured != nil
+	var (
+		queryKeys [][]byte
+		queryIdx  []int
+	)
+	if !hasMemOverlay {
+		if d.baseRoot == 0 {
+			for i, id := range ids {
+				if err := c.nativeDeliverGetManyRow(ctx, i, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); err != nil {
+					return "", true, err
+				}
+			}
+			return format, true, nil
+		}
+		queryKeys = ids
+	} else {
+		for i, id := range ids {
+			if typed {
+				if row, residual, found := d.typed.find(id); found {
+					if row == nil {
+						if err := c.nativeDeliverGetManyRow(ctx, i, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); err != nil {
+							return "", true, err
+						}
+					} else {
+						if err := c.nativeDeliverGetManyRow(ctx, i, id, residual, format, normFmt, true, fnNoFmt, fnWithFmt, rlsActive, rlsP, rlsPolicy, nil, &sc.rlsScratch); err != nil {
+							return "", true, err
+						}
+					}
+					continue
+				}
+			}
+			var entry node.LeafEntry
+			var resolved bool
+			if d.pending != nil {
+				if row, found := d.pending.Get(id); found {
+					entry, resolved = nativeDomainRecordEntry(row), true
+				}
+			}
+			if !resolved && d.captured != nil {
+				if row, found := d.captured.get(id); found {
+					entry, resolved = nativeDomainRecordEntry(row), true
+				}
+			}
+			if resolved {
+				if entry.Flags&node.FlagTombstone != 0 {
+					if err := c.nativeDeliverGetManyRow(ctx, i, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); err != nil {
+						return "", true, err
+					}
+					continue
+				}
+				var doc []byte
+				if entry.Flags&node.FlagPointer != 0 {
+					val, err := cut.NativeValueAtPointerInto(entry.ValuePtr, sc.ptrBuf[:0], nil)
+					if err != nil {
+						return "", true, err
+					}
+					if cap(val) <= 64<<10 {
+						sc.ptrBuf = val[:0]
+					}
+					doc = val
+				} else {
+					doc = entry.Value
+				}
+				if err := c.nativeDeliverGetManyRow(ctx, i, id, doc, format, normFmt, true, fnNoFmt, fnWithFmt, rlsActive, rlsP, rlsPolicy, nil, &sc.rlsScratch); err != nil {
+					return "", true, err
+				}
+				continue
+			}
+			if d.baseRoot == 0 {
+				if err := c.nativeDeliverGetManyRow(ctx, i, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); err != nil {
+					return "", true, err
+				}
+				continue
+			}
+			sc.baseIdx = append(sc.baseIdx, i)
+			sc.baseKeys = append(sc.baseKeys, id)
+		}
+		if len(sc.baseKeys) == 0 {
+			return format, true, nil
+		}
+		queryKeys = sc.baseKeys
+		queryIdx = sc.baseIdx
+	}
+
+	if batchInto, ok := cut.(nativePhysicalBatchEntryIntoReader); ok && len(queryKeys) > 1 {
+		n := len(queryKeys)
+		if cap(sc.entries) < n {
+			sc.entries = make([]node.LeafEntry, n)
+		} else {
+			sc.entries = sc.entries[:n]
+			clear(sc.entries)
+		}
+		if cap(sc.found) < n {
+			sc.found = make([]bool, n)
+		} else {
+			sc.found = sc.found[:n]
+			clear(sc.found)
+		}
+		var batchErr error
+		sc.valSlab, batchErr = batchInto.NativeEntriesAtRootInto(d.baseRoot, queryKeys, sc.entries, sc.found, sc.valSlab)
+		if batchErr != nil {
+			return "", true, batchErr
+		}
+		for j, id := range queryKeys {
+			origIdx := j
+			if len(queryIdx) > 0 {
+				origIdx = queryIdx[j]
+			}
+			if !sc.found[j] || sc.entries[j].Flags&node.FlagTombstone != 0 {
+				if err := c.nativeDeliverGetManyRow(ctx, origIdx, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); err != nil {
+					return "", true, err
+				}
+				continue
+			}
+			var doc []byte
+			if sc.entries[j].Flags&node.FlagPointer != 0 {
+				val, err := cut.NativeValueAtPointerInto(sc.entries[j].ValuePtr, sc.ptrBuf[:0], nil)
+				if err != nil {
+					return "", true, err
+				}
+				if cap(val) <= 64<<10 {
+					sc.ptrBuf = val[:0]
+				}
+				doc = val
+			} else {
+				doc = sc.entries[j].Value
+			}
+			if err := c.nativeDeliverGetManyRow(ctx, origIdx, id, doc, format, normFmt, true, fnNoFmt, fnWithFmt, rlsActive, rlsP, rlsPolicy, nil, &sc.rlsScratch); err != nil {
+				return "", true, err
+			}
+		}
+		return format, true, nil
+	}
+
+	for j, id := range queryKeys {
+		origIdx := j
+		if len(queryIdx) > 0 {
+			origIdx = queryIdx[j]
+		}
+		entry, err := cut.NativeEntryAtRootInto(d.baseRoot, id, sc.ptrBuf[:0])
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			if cbErr := c.nativeDeliverGetManyRow(ctx, origIdx, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); cbErr != nil {
+				return "", true, cbErr
+			}
+			continue
+		}
+		if err != nil {
+			return "", true, err
+		}
+		if entry.Flags&node.FlagTombstone != 0 {
+			if cbErr := c.nativeDeliverGetManyRow(ctx, origIdx, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); cbErr != nil {
+				return "", true, cbErr
+			}
+			continue
+		}
+		var doc []byte
+		if entry.Flags&node.FlagPointer != 0 {
+			val, vErr := cut.NativeValueAtPointerInto(entry.ValuePtr, sc.ptrBuf[:0], nil)
+			if vErr != nil {
+				return "", true, vErr
+			}
+			if cap(val) <= 64<<10 {
+				sc.ptrBuf = val[:0]
+			}
+			doc = val
+		} else {
+			doc = entry.Value
+			if cap(entry.Value) <= 64<<10 {
+				sc.ptrBuf = entry.Value[:0]
+			}
+		}
+		if cbErr := c.nativeDeliverGetManyRow(ctx, origIdx, id, doc, format, normFmt, true, fnNoFmt, fnWithFmt, rlsActive, rlsP, rlsPolicy, nil, &sc.rlsScratch); cbErr != nil {
+			return "", true, cbErr
+		}
+	}
+	return format, true, nil
+}
+
+func (c *Collection) nativeGetManyViewCapture(
+	ctx context.Context,
+	ids [][]byte,
+	fnNoFmt func(index int, id, doc []byte, found bool) error,
+	fnWithFmt func(index int, id, doc []byte, format DocumentFormat, found bool) error,
+	rlsActive bool,
+	rlsP Principal,
+	rlsPolicy RLSPolicy,
+) (format DocumentFormat, resultErr error) {
+	read, err := c.nativeJSON.Capture(c.name)
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		format = c.currentMeta().Options.DocumentFormat
+		normFmt := normalizedDocumentFormat(format)
+		for i, id := range ids {
+			if cbErr := c.nativeDeliverGetManyRow(ctx, i, id, nil, format, normFmt, false, fnNoFmt, fnWithFmt, false, Principal{}, RLSPolicy{}, nil, nil); cbErr != nil {
+				return "", cbErr
+			}
+		}
+		return format, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		resultErr = joinReleaseErr(resultErr, read.Close())
+		if resultErr != nil {
+			format = ""
+		}
+	}()
+	if columnStoreOmitPrimaryKeyIndex(read.meta) {
+		return "", ErrPrimaryKeyIndexOmitted
+	}
+	format = read.meta.Options.DocumentFormat
+	normFmt := normalizedDocumentFormat(format)
+	var rlsMat *StoredDocumentJSONMaterializer
+	if rlsActive && normFmt == DocumentFormatTemplateV1 {
+		matVal := StoredDocumentJSONMaterializer{
+			documentFormat: DocumentFormatTemplateV1,
+			nativeRead:     read,
+		}
+		rlsMat = &matVal
+	}
+	var (
+		docScratch []byte
+		rlsScratch []byte
+	)
+	for i, id := range ids {
+		val, _, found, readErr := read.getIntoWithFormat(id, docScratch[:0])
+		if readErr != nil {
+			return "", readErr
+		}
+		if cap(val) <= 64<<10 {
+			docScratch = val[:0]
+		}
+		if cbErr := c.nativeDeliverGetManyRow(ctx, i, id, val, format, normFmt, found, fnNoFmt, fnWithFmt, rlsActive, rlsP, rlsPolicy, rlsMat, &rlsScratch); cbErr != nil {
+			return "", cbErr
+		}
+	}
+	return format, nil
 }
 
 func (c *Collection) openNativeReadView() (*CollectionReadView, error) {

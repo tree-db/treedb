@@ -3,7 +3,6 @@ package page
 import (
 	"encoding/binary"
 	"errors"
-	"sync"
 	"unsafe"
 
 	"treedb.dev/internal/crc"
@@ -89,12 +88,37 @@ type EntryRevision uint64
 
 const LegacyEntryRevision EntryRevision = 0
 
-var checksumZeroField = [4]byte{}
-var checksumZeroBlock = [1024]byte{}
-var checksumPagePool = sync.Pool{
-	New: func() any {
-		return new([PageSize]byte)
-	},
+// pageChecksumFieldZeroNibble is the precomputed 4-bit nibble lookup table for
+// Z^(PageSize-8), cancelling a non-zero 4-byte checksum field at bytes [8:12]
+// of a standard PageSize page in 8 branchless table lookups.
+var pageChecksumFieldZeroNibble [8][16]uint32
+
+func init() {
+	var mat [32]uint32
+	for i := 0; i < 32; i++ {
+		mat[i] = crc.Combine(uint32(1)<<i, 0, PageSize-8)
+	}
+	for nib := 0; nib < 8; nib++ {
+		base := nib * 4
+		b0, b1, b2, b3 := mat[base], mat[base+1], mat[base+2], mat[base+3]
+		pageChecksumFieldZeroNibble[nib] = [16]uint32{
+			0, b0, b1, b0 ^ b1,
+			b2, b2 ^ b0, b2 ^ b1, b2 ^ b0 ^ b1,
+			b3, b3 ^ b0, b3 ^ b1, b3 ^ b0 ^ b1,
+			b3 ^ b2, b3 ^ b2 ^ b0, b3 ^ b2 ^ b1, b3 ^ b2 ^ b0 ^ b1,
+		}
+	}
+}
+
+func cancelPageChecksumField(stored uint32) uint32 {
+	return pageChecksumFieldZeroNibble[0][stored&0xf] ^
+		pageChecksumFieldZeroNibble[1][(stored>>4)&0xf] ^
+		pageChecksumFieldZeroNibble[2][(stored>>8)&0xf] ^
+		pageChecksumFieldZeroNibble[3][(stored>>12)&0xf] ^
+		pageChecksumFieldZeroNibble[4][(stored>>16)&0xf] ^
+		pageChecksumFieldZeroNibble[5][(stored>>20)&0xf] ^
+		pageChecksumFieldZeroNibble[6][(stored>>24)&0xf] ^
+		pageChecksumFieldZeroNibble[7][stored>>28]
 }
 
 // Checksum returns the CRC-32/IEEE checksum of data.
@@ -108,10 +132,18 @@ func CalculateChecksum(data []byte) uint32 {
 	if len(data) < PageHeaderSize {
 		return 0
 	}
-	// CRC over bytes 0-7, then the zeroed checksum field (bytes 8-11), then the rest.
-	sum := crc.Update(0, data[0:8])
-	sum = crc.Update(sum, checksumZeroField[:])
-	sum = crc.Update(sum, data[12:])
+	// Hash the full contiguous page once and cancel bytes 8-11 algebraically
+	// over GF(2) so non-mutating verification avoids splitting the page across
+	// unaligned chunks:
+	//   CRC(data with [8:12]=0) == CRC(data) ^ Z^(len(data)-8)(LE32(data[8:12])).
+	sum := crc.Checksum(data)
+	if stored := binary.LittleEndian.Uint32(data[8:12]); stored != 0 {
+		if len(data) == PageSize {
+			sum ^= cancelPageChecksumField(stored)
+		} else {
+			sum ^= crc.Combine(stored, 0, len(data)-8)
+		}
+	}
 	return sum
 }
 
@@ -125,36 +157,20 @@ func CalculateChecksumWithZeroGap(prefix []byte, gapLen int, suffix []byte) uint
 	if gapLen < 0 {
 		panic("page: checksum zero-gap length is negative")
 	}
-	totalLen := len(prefix) + gapLen + len(suffix)
-	if totalLen <= PageSize {
-		buf := checksumPagePool.Get().(*[PageSize]byte)
-		copy(buf[:8], prefix[:8])
-		buf[8], buf[9], buf[10], buf[11] = 0, 0, 0, 0
-		copy(buf[12:len(prefix)], prefix[12:])
-		clear(buf[len(prefix) : len(prefix)+gapLen])
-		copy(buf[len(prefix)+gapLen:totalLen], suffix)
-		sum := crc.Checksum(buf[:totalLen])
-		checksumPagePool.Put(buf)
-		return sum
+	sum := crc.Checksum(prefix)
+	stored := binary.LittleEndian.Uint32(prefix[8:12])
+	isFullPage := len(prefix) <= PageSize && gapLen <= PageSize-len(prefix) && len(suffix) == PageSize-len(prefix)-gapLen
+	if stored != 0 && !isFullPage {
+		sum ^= crc.Combine(stored, 0, len(prefix)-8)
 	}
-	sum := crc.Update(0, prefix[0:8])
-	sum = crc.Update(sum, checksumZeroField[:])
-	sum = crc.Update(sum, prefix[12:])
-	sum = updateChecksumZeroes(sum, gapLen)
+	if gapLen > 0 {
+		sum = crc.AppendZeros(sum, gapLen)
+	}
 	if len(suffix) > 0 {
 		sum = crc.Update(sum, suffix)
 	}
-	return sum
-}
-
-func updateChecksumZeroes(sum uint32, count int) uint32 {
-	for count > 0 {
-		n := count
-		if n > len(checksumZeroBlock) {
-			n = len(checksumZeroBlock)
-		}
-		sum = crc.Update(sum, checksumZeroBlock[:n])
-		count -= n
+	if stored != 0 && isFullPage {
+		sum ^= cancelPageChecksumField(stored)
 	}
 	return sum
 }

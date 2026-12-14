@@ -42,8 +42,6 @@ const (
 // per segment initialization and reduce pwrite syscall count for multi-MiB reserves.
 var fixedWALZeroBlock [1 << 20]byte
 
-var crc32IEEECombineMats [32][32]uint32
-
 // fixedWALExtentToEndMagicCRCDiff is the constant GF(2) XOR delta between
 // CRC32(header[:92]) (starting with fixedWALExtentMagic) and CRC32(footer[:92])
 // (identical bytes [8:92], starting with fixedWALEndMagic). Because CRC32-IEEE
@@ -52,56 +50,16 @@ var crc32IEEECombineMats [32][32]uint32
 var fixedWALExtentToEndMagicCRCDiff uint32
 
 func init() {
-	var odd, even [32]uint32
-	odd[0] = crc.IEEE
-	row := uint32(1)
-	for n := 1; n < 32; n++ {
-		odd[n] = row
-		row <<= 1
-	}
-	gf2MatrixSquare(&even, &odd)
-	gf2MatrixSquare(&odd, &even)
-	// odd is now the operator for 4 zero bits; square once more for 1 zero byte (8 bits).
-	gf2MatrixSquare(&crc32IEEECombineMats[0], &odd)
-	for i := 1; i < len(crc32IEEECombineMats); i++ {
-		gf2MatrixSquare(&crc32IEEECombineMats[i], &crc32IEEECombineMats[i-1])
-	}
 	var hdrZero, endZero [fixedWALWitnessSize - 4]byte
 	copy(hdrZero[:8], fixedWALExtentMagic[:])
 	copy(endZero[:8], fixedWALEndMagic[:])
 	fixedWALExtentToEndMagicCRCDiff = crc.Checksum(hdrZero[:]) ^ crc.Checksum(endZero[:])
 }
 
-func gf2MatrixTimes(mat *[32]uint32, vec uint32) uint32 {
-	var sum uint32
-	for i := 0; vec != 0; i++ {
-		if vec&1 != 0 {
-			sum ^= mat[i]
-		}
-		vec >>= 1
-	}
-	return sum
-}
-
-func gf2MatrixSquare(dst, src *[32]uint32) {
-	for n := 0; n < 32; n++ {
-		dst[n] = gf2MatrixTimes(src, src[n])
-	}
-}
-
 // crc32IEEECombine combines crc1 = CRC32_IEEE(a) and crc2 = CRC32_IEEE(b) where
 // len(b) == len2, returning CRC32_IEEE(a || b).
 func crc32IEEECombine(crc1, crc2 uint32, len2 int) uint32 {
-	if len2 <= 0 {
-		return crc1
-	}
-	rem := uint64(len2)
-	for bit := 0; rem != 0 && bit < len(crc32IEEECombineMats); bit, rem = bit+1, rem>>1 {
-		if rem&1 != 0 {
-			crc1 = gf2MatrixTimes(&crc32IEEECombineMats[bit], crc1)
-		}
-	}
-	return crc1 ^ crc2
+	return crc.Combine(crc1, crc2, len2)
 }
 
 var fixedWALExtentBufBucketCaps = [...]int{

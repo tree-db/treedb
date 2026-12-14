@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
@@ -728,4 +730,297 @@ func mustBSONCollectionDocument(tb testing.TB, doc bson.D) []byte {
 		tb.Fatalf("marshal BSON document: %v", err)
 	}
 	return raw
+}
+
+func TestBSONOrderedIndexStateFastPathsParity(t *testing.T) {
+	indexes := make([]IndexDefinition, 16)
+	for i := range indexes {
+		name := fmt.Sprintf("f%02d", i)
+		indexes[i] = IndexDefinition{
+			Name:      name,
+			Field:     name,
+			ValueType: IndexValueBSONOrderedV2,
+			MultiKey:  i == 15,
+		}
+	}
+	// Add a duplicate-field index to also test uniqueFields == false.
+	sharedIndexes := append(append([]IndexDefinition(nil), indexes[:6]...), IndexDefinition{
+		Name:      "f00_dup",
+		Field:     "f00",
+		ValueType: IndexValueBSONOrderedV2,
+	})
+
+	oid := bson.NewObjectID()
+	dt := bson.NewDateTimeFromTime(time.Unix(1700000000, 0).UTC())
+	ts := bson.Timestamp{T: 1700000000, I: 7}
+
+	docs := [][]byte{
+		// Doc 0: canonical homogeneous order with unindexed _id + mixed scalar types + array.
+		mustBSONCollectionDocument(t, bson.D{
+			{Key: "_id", Value: "doc-0"},
+			{Key: "f00", Value: "alpha"},
+			{Key: "f01", Value: "longer-ascii-string-1234567890"},
+			{Key: "f02", Value: "café-日本語"},
+			{Key: "f03", Value: "with\x00nul\x00bytes"},
+			{Key: "f04", Value: ""},
+			{Key: "f05", Value: int32(42)},
+			{Key: "f06", Value: int64(-9007199254740993)},
+			{Key: "f07", Value: float64(3.14159)},
+			{Key: "f08", Value: true},
+			{Key: "f09", Value: false},
+			{Key: "f10", Value: nil},
+			{Key: "f11", Value: oid},
+			{Key: "f12", Value: dt},
+			{Key: "f13", Value: ts},
+			{Key: "f14", Value: "tail"},
+			{Key: "f15", Value: bson.A{"k1", "k2", "k1"}},
+		}),
+		// Doc 1: same homogeneous order (exercises orderReady fast path).
+		mustBSONCollectionDocument(t, bson.D{
+			{Key: "_id", Value: "doc-1"},
+			{Key: "f00", Value: "beta"},
+			{Key: "f01", Value: "12345678"},
+			{Key: "f02", Value: "123456789"},
+			{Key: "f03", Value: "ok"},
+			{Key: "f04", Value: "z"},
+			{Key: "f05", Value: int32(0)},
+			{Key: "f06", Value: int64(0)},
+			{Key: "f07", Value: float64(-0.0)},
+			{Key: "f08", Value: false},
+			{Key: "f09", Value: true},
+			{Key: "f10", Value: "not-null"},
+			{Key: "f11", Value: oid},
+			{Key: "f12", Value: dt},
+			{Key: "f13", Value: ts},
+			{Key: "f14", Value: "tail-2"},
+			{Key: "f15", Value: "scalar-on-multikey"},
+		}),
+		// Doc 2: scrambled field order + missing fields + extra unindexed fields (triggers fallback mid-scan).
+		mustBSONCollectionDocument(t, bson.D{
+			{Key: "extra_before", Value: "ignored"},
+			{Key: "f14", Value: "out-of-order"},
+			{Key: "f00", Value: "gamma"},
+			{Key: "f05", Value: int32(-1)},
+			{Key: "extra_mid", Value: int64(999)},
+			{Key: "f15", Value: bson.A{int32(1), int64(1), "s"}},
+		}),
+		// Doc 3: duplicate top-level key (first occurrence must win).
+		mustBSONCollectionDocument(t, bson.D{
+			{Key: "_id", Value: "doc-3"},
+			{Key: "f00", Value: "first"},
+			{Key: "f00", Value: "second-must-ignore"},
+			{Key: "f01", Value: "v1"},
+		}),
+	}
+
+	for _, tc := range []struct {
+		name    string
+		indexes []IndexDefinition
+	}{
+		{name: "16_unique_fields", indexes: indexes},
+		{name: "shared_top_level_field", indexes: sharedIndexes},
+		{name: "single_index", indexes: indexes[:1]},
+		{name: "three_indexes_linear", indexes: indexes[:3]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := CollectionMeta{
+				Name:    "test",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+				Indexes: tc.indexes,
+			}
+			opts := collectionOptions{documentFormat: DocumentFormatBSON}
+			planner, err := nativeJSONInsertPlanner(meta)
+			if err != nil {
+				t.Fatalf("nativeJSONInsertPlanner: %v", err)
+			}
+			runtimes, err := planner.indexRuntimes()
+			if err != nil {
+				t.Fatalf("indexRuntimes: %v", err)
+			}
+
+			var fastArena indexEncodeArena
+			var admittedBytes int
+			fastArena.admitBuf = func(minNeed int) error {
+				admittedBytes += minNeed
+				return nil
+			}
+			for docIdx, doc := range docs {
+				fastArena.buf = fastArena.buf[:0]
+				fastArena.states = fastArena.states[:0]
+				fastArena.valueRefs = fastArena.valueRefs[:0]
+				gotState, err := bsonOrderedIndexStateForDocumentWithArena(doc, runtimes, opts, &fastArena)
+				if err != nil {
+					t.Fatalf("doc[%d] fast: %v", docIdx, err)
+				}
+
+				var refArena indexEncodeArena
+				refState := refArena.appendState(len(runtimes))
+				for rIdx := range runtimes {
+					if err := appendBSONIndexRuntimeState(bson.Raw(doc), refState, rIdx, runtimes[rIdx], opts, &refArena); err != nil {
+						t.Fatalf("doc[%d] ref runtime %d: %v", docIdx, rIdx, err)
+					}
+				}
+				for rIdx := range runtimes {
+					requireOrderedIndexValues(t, gotState, rIdx, refState.valuesAt(rIdx)...)
+				}
+			}
+			if admittedBytes == 0 {
+				t.Fatal("expected admitBuf to be invoked")
+			}
+		})
+	}
+}
+
+func TestBSONIndexKeyComponentV2FastMatchesCanonical(t *testing.T) {
+	oid := bson.NewObjectID()
+	dt := bson.NewDateTimeFromTime(time.Unix(1700000000, 123000000).UTC())
+	ts := bson.Timestamp{T: 42, I: 99}
+
+	values := []any{
+		"",
+		"a",
+		"1234567",
+		"12345678",
+		"123456789",
+		"1234567890123456",
+		"12345678901234567",
+		"hello\x00world",
+		"\x00",
+		"héllo 🌍",
+		"héllo\x00🌍",
+		int32(0),
+		int32(-1),
+		int32(1 << 30),
+		int64(0),
+		int64(-1 << 62),
+		int64(1 << 62),
+		float64(0),
+		float64(-123.456),
+		true,
+		false,
+		oid,
+		dt,
+		ts,
+	}
+
+	// Include missing (zero RawValue), null, and malformed raw values.
+	rawValues := []bson.RawValue{
+		{},
+		{Type: bson.TypeNull},
+		{Type: bson.TypeString, Value: []byte{0x04, 0x00, 0x00, 0x00, 0xff, 0xfe, 0xfd, 0x00}}, // invalid UTF-8
+		{Type: bson.TypeString, Value: []byte{0x01, 0x00}},                                     // truncated
+		{Type: bson.TypeBoolean, Value: []byte{0x02}},                                          // invalid bool
+		{Type: bson.TypeObjectID, Value: []byte{0x01, 0x02}},                                   // truncated oid
+		{Type: bson.TypeNull, Value: []byte{0x01}},                                             // malformed null
+		{Type: bson.TypeEmbeddedDocument, Value: []byte{0x05, 0x00, 0x00, 0x00, 0x00}},         // unsupported
+	}
+	for _, v := range values {
+		tpe, raw, err := bson.MarshalValue(v)
+		if err != nil {
+			t.Fatalf("bson.MarshalValue(%#v): %v", v, err)
+		}
+		rawValues = append(rawValues, bson.RawValue{Type: tpe, Value: raw})
+	}
+
+	for i, rv := range rawValues {
+		var fastDst, refDst []byte
+		_, fastComp, fastErr := appendBSONIndexKeyComponentV2Fast(fastDst, rv.Type, rv.Value)
+		_, refComp, refErr := appendBSONIndexKeyComponentV2(refDst, rv)
+		if (fastErr != nil) != (refErr != nil) {
+			t.Fatalf("case[%d] (%v): fastErr=%v refErr=%v", i, rv.Type, fastErr, refErr)
+		}
+		if fastErr != nil {
+			continue
+		}
+		if !bytes.Equal(fastComp, refComp) {
+			t.Fatalf("case[%d] (%v): fast=%x != ref=%x", i, rv.Type, fastComp, refComp)
+		}
+
+		// Also check appendIndexEntryKeyForValueType and indexEntryKeySizeForValueType parity.
+		for _, docID := range [][]byte{[]byte("doc-00000001"), []byte("a"), []byte("doc\x00with\x00nul"), []byte("")} {
+			sz, szErr := indexEntryKeySizeForValueType(IndexValueBSONOrderedV2, fastComp, docID)
+			_, fastEntry, fastEntryErr := appendIndexEntryKeyForValueType(make([]byte, 0, sz), IndexValueBSONOrderedV2, fastComp, docID)
+			_, refEntry, refEntryErr := appendBSONIndexEntryKeyV2(nil, refComp, docID)
+			if szErr != nil || fastEntryErr != nil || refEntryErr != nil {
+				t.Fatalf("case[%d] docID=%q: szErr=%v fastErr=%v refErr=%v", i, docID, szErr, fastEntryErr, refEntryErr)
+			}
+			if sz != len(refEntry) {
+				t.Fatalf("case[%d] docID=%q: size=%d != len(refEntry)=%d", i, docID, sz, len(refEntry))
+			}
+			if !bytes.Equal(fastEntry, refEntry) {
+				t.Fatalf("case[%d] docID=%q: fastEntry=%x != refEntry=%x", i, docID, fastEntry, refEntry)
+			}
+		}
+	}
+
+	// Malformed components must still fail closed in appendIndexEntryKeyForValueType.
+	for i, badComp := range [][]byte{
+		nil,
+		{bsonIndexKeyComponentV2AscendingMarker},
+		{bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagStringV2, 'a', 'b'}, // missing terminator
+		{bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagStringV2, 0xff, 0x00, 0x00},
+		{bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagBoolV2, 0x02},
+		{bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagObjectIDV2, 0x01, 0x02},
+		{0x00, 0x00},
+	} {
+		if _, _, err := appendIndexEntryKeyForValueType(nil, IndexValueBSONOrderedV2, badComp, []byte("id-1")); err == nil {
+			t.Fatalf("badComp[%d] (%x): expected error, got nil", i, badComp)
+		}
+	}
+}
+
+func benchmarkBSONOrderedIndexStateBatch(b *testing.B, numIndexes, numDocs int) {
+	indexes := make([]IndexDefinition, numIndexes)
+	for i := 0; i < numIndexes; i++ {
+		name := fmt.Sprintf("f%02d", i)
+		indexes[i] = IndexDefinition{Name: name, Field: name, ValueType: IndexValueBSONOrderedV2}
+	}
+	meta := CollectionMeta{
+		Name:    "bench",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+		Indexes: indexes,
+	}
+	opts := collectionOptions{documentFormat: DocumentFormatBSON}
+	planner, err := nativeJSONInsertPlanner(meta)
+	if err != nil {
+		b.Fatal(err)
+	}
+	runtimes, err := planner.indexRuntimes()
+	if err != nil {
+		b.Fatal(err)
+	}
+	docs := make([][]byte, numDocs)
+	for d := 0; d < numDocs; d++ {
+		fields := make(bson.D, 0, numIndexes+1)
+		fields = append(fields, bson.E{Key: "_id", Value: fmt.Sprintf("doc-%06d", d)})
+		for i := 0; i < numIndexes; i++ {
+			fields = append(fields, bson.E{Key: fmt.Sprintf("f%02d", i), Value: fmt.Sprintf("val-%02d-%04d", i, d%256)})
+		}
+		docs[d] = mustBSONCollectionDocument(b, fields)
+	}
+	arena := indexEncodeArena{
+		buf:       make([]byte, 0, numDocs*numIndexes*24),
+		states:    make([][][]byte, 0, numDocs*numIndexes),
+		valueRefs: make([][]byte, 0, numDocs*numIndexes),
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		arena.buf = arena.buf[:0]
+		arena.states = arena.states[:0]
+		arena.valueRefs = arena.valueRefs[:0]
+		for d := 0; d < numDocs; d++ {
+			if _, err := bsonOrderedIndexStateForDocumentWithArena(docs[d], runtimes, opts, &arena); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
+func BenchmarkBSONOrderedIndexState_16Indexes_2500Docs(b *testing.B) {
+	benchmarkBSONOrderedIndexStateBatch(b, 16, 2500)
+}
+
+func BenchmarkBSONOrderedIndexState_32Indexes_2500Docs(b *testing.B) {
+	benchmarkBSONOrderedIndexStateBatch(b, 32, 2500)
 }

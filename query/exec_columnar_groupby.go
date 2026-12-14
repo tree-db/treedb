@@ -928,11 +928,16 @@ type pairSeenCache struct {
 // dictCodeCacheEntry caches the worker-local group ID and canonical string
 // hash for a per-part dictionary code under a generation stamp, avoiding both
 // repeated xxh3 hashing and random keyHashes[gid] loads in hot row loops.
+// When gid == dictCodeRejected (-2) and gen matches the active part generation,
+// the dictionary code is known to fail the same-column dictionary filter,
+// combining filter evaluation and group-ID resolution into one array lookup.
 type dictCodeCacheEntry struct {
 	gen  uint32
 	gid  int32
 	hash uint64
 }
+
+const dictCodeRejected int32 = -2
 
 type dictKeyFilterMode uint8
 
@@ -942,6 +947,7 @@ const (
 	dictFilterSingleExcl
 	dictFilterSingleIncl
 	dictFilterLUTMode
+	dictFilterEmpty
 )
 
 type pairHashKV struct {
@@ -963,16 +969,27 @@ func keyMergeShardIdx(h uint64) int {
 }
 
 // fastBytesEqualSameLen compares two byte slices that are already known to have
-// the same length, using inline word-wise comparisons for short keys (<= 16 bytes)
+// the same length, using inline word-wise comparisons for short keys (<= 32 bytes)
 // to avoid runtime.memequal call overhead on hot group-table probes.
 func fastBytesEqualSameLen(a, b []byte) bool {
 	n := len(a)
 	if n == 0 {
 		return true
 	}
-	if n <= 16 {
+	if n <= 32 {
 		_ = a[n-1]
 		_ = b[n-1]
+		if n >= 16 {
+			if binary.LittleEndian.Uint64(a[:8]) != binary.LittleEndian.Uint64(b[:8]) ||
+				binary.LittleEndian.Uint64(a[8:16]) != binary.LittleEndian.Uint64(b[8:16]) {
+				return false
+			}
+			if n == 16 {
+				return true
+			}
+			return binary.LittleEndian.Uint64(a[n-16:n-8]) == binary.LittleEndian.Uint64(b[n-16:n-8]) &&
+				binary.LittleEndian.Uint64(a[n-8:]) == binary.LittleEndian.Uint64(b[n-8:])
+		}
 		if n >= 8 {
 			return binary.LittleEndian.Uint64(a[:8]) == binary.LittleEndian.Uint64(b[:8]) &&
 				binary.LittleEndian.Uint64(a[n-8:]) == binary.LittleEndian.Uint64(b[n-8:])
@@ -1193,6 +1210,8 @@ type int32CountTable struct {
 	limit   int
 }
 
+var int32CountTablePool sync.Pool // *int32CountTable
+
 func newInt32CountTable(initCap int) *int32CountTable {
 	if initCap < 64 {
 		initCap = 64
@@ -1201,11 +1220,34 @@ func newInt32CountTable(initCap int) *int32CountTable {
 	for c < initCap {
 		c <<= 1
 	}
+	limit := (c * 7) / 10
 	return &int32CountTable{
 		tags:    make([]uint8, c),
 		slotIdx: make([]int32, c),
-		limit:   (c * 7) / 10,
+		keys:    make([]int32, 0, limit),
+		counts:  make([]int64, 0, limit),
+		limit:   limit,
 	}
+}
+
+func acquireInt32CountTable(initCap int, maxBytes int64) *int32CountTable {
+	if maxBytes <= 0 {
+		if p := int32CountTablePool.Get(); p != nil {
+			t := p.(*int32CountTable)
+			t.reset()
+			return t
+		}
+	}
+	return newInt32CountTable(initCap)
+}
+
+func releaseInt32CountTable(t *int32CountTable) {
+	if t == nil || t.approxBytes() > 1<<20 {
+		return
+	}
+	t.keys = t.keys[:0]
+	t.counts = t.counts[:0]
+	int32CountTablePool.Put(t)
 }
 
 func (t *int32CountTable) approxBytes() int64 {
@@ -1871,8 +1913,7 @@ type bytesKeyTypedGroupTable struct {
 	tags        []uint8
 	slotIdx     []int32
 	keyHashes   []uint64
-	keyOff      []uint32
-	keyLen      []uint32 // bytesKeyNullSentinel when single-key is NULL
+	keySpan     []uint64 // low 32 = arena offset, high 32 = length (bytesKeyNullSentinel for NULL)
 	keyArena    []byte
 	aggs        []typedAggAccum
 	aggStrArena []byte
@@ -1880,9 +1921,16 @@ type bytesKeyTypedGroupTable struct {
 	limit       int
 }
 
-const maxPooledBytesKeyTableBytes = 8 << 20
+const (
+	bytesKeyNullSpan            uint64 = uint64(bytesKeyNullSentinel) << 32
+	maxPooledBytesKeyTableBytes        = 16 << 20
+	bytesKeySmallPoolMaxSlots          = 4096
+)
 
-var bytesKeyTypedGroupTablePool sync.Pool // *bytesKeyTypedGroupTable
+var (
+	bytesKeyTypedGroupTablePool      sync.Pool // *bytesKeyTypedGroupTable (<= 4096 slots, e.g. Phase-2a shards)
+	bytesKeyTypedGroupTableLargePool sync.Pool // *bytesKeyTypedGroupTable (> 4096 slots, e.g. Phase-1 worker tables)
+)
 
 func newBytesKeyTypedGroupTable(initCap int, numAggs int) *bytesKeyTypedGroupTable {
 	if initCap < 64 {
@@ -1902,8 +1950,7 @@ func newBytesKeyTypedGroupTable(initCap int, numAggs int) *bytesKeyTypedGroupTab
 		tags:      make([]uint8, c),
 		slotIdx:   make([]int32, c),
 		keyHashes: make([]uint64, 0, limit),
-		keyOff:    make([]uint32, 0, limit),
-		keyLen:    make([]uint32, 0, limit),
+		keySpan:   make([]uint64, 0, limit),
 		keyArena:  make([]byte, 0, arenaCap),
 		aggs:      aggs,
 		numAggs:   numAggs,
@@ -1924,11 +1971,15 @@ func acquireBytesKeyTypedGroupTable(initCap int, numAggs int, maxBytes int64) *b
 			c >>= 1
 		}
 	}
-	if p := bytesKeyTypedGroupTablePool.Get(); p != nil {
+	pool := &bytesKeyTypedGroupTablePool
+	if c > bytesKeySmallPoolMaxSlots {
+		pool = &bytesKeyTypedGroupTableLargePool
+	}
+	if p := pool.Get(); p != nil {
 		t := p.(*bytesKeyTypedGroupTable)
 		if maxBytes > 0 && t.approxBytes() > maxBytes {
 			// Oversized for tight budget; return to pool and allocate right-sized.
-			bytesKeyTypedGroupTablePool.Put(t)
+			pool.Put(t)
 		} else {
 			if len(t.tags) < c {
 				needTagBytes := int64(c) * 5
@@ -1943,8 +1994,7 @@ func acquireBytesKeyTypedGroupTable(initCap int, numAggs int, maxBytes int64) *b
 				clear(t.tags)
 			}
 			t.keyHashes = t.keyHashes[:0]
-			t.keyOff = t.keyOff[:0]
-			t.keyLen = t.keyLen[:0]
+			t.keySpan = t.keySpan[:0]
 			t.keyArena = t.keyArena[:0]
 			t.aggs = t.aggs[:0]
 			t.aggStrArena = t.aggStrArena[:0]
@@ -1954,7 +2004,7 @@ func acquireBytesKeyTypedGroupTable(initCap int, numAggs int, maxBytes int64) *b
 	}
 	limit := (c * 7) / 10
 	entryCap := limit
-	arenaCap := min(entryCap*16, 1<<20)
+	arenaCap := min(entryCap*24, 2<<20)
 	if maxBytes > 0 {
 		tagBytes := int64(c) * 5
 		rem := maxBytes - tagBytes
@@ -1984,8 +2034,7 @@ func acquireBytesKeyTypedGroupTable(initCap int, numAggs int, maxBytes int64) *b
 	}
 	if entryCap > 0 {
 		t.keyHashes = make([]uint64, 0, entryCap)
-		t.keyOff = make([]uint32, 0, entryCap)
-		t.keyLen = make([]uint32, 0, entryCap)
+		t.keySpan = make([]uint64, 0, entryCap)
 		if numAggs > 0 {
 			t.aggs = make([]typedAggAccum, 0, entryCap*numAggs)
 		}
@@ -2001,19 +2050,21 @@ func releaseBytesKeyTypedGroupTable(t *bytesKeyTypedGroupTable) {
 		return
 	}
 	t.keyHashes = t.keyHashes[:0]
-	t.keyOff = t.keyOff[:0]
-	t.keyLen = t.keyLen[:0]
+	t.keySpan = t.keySpan[:0]
 	t.keyArena = t.keyArena[:0]
 	t.aggs = t.aggs[:0]
 	t.aggStrArena = t.aggStrArena[:0]
-	bytesKeyTypedGroupTablePool.Put(t)
+	if len(t.tags) > bytesKeySmallPoolMaxSlots {
+		bytesKeyTypedGroupTableLargePool.Put(t)
+	} else {
+		bytesKeyTypedGroupTablePool.Put(t)
+	}
 }
 
 func (t *bytesKeyTypedGroupTable) approxBytes() int64 {
 	return int64(len(t.tags))*5 +
 		int64(cap(t.keyHashes))*8 +
-		int64(cap(t.keyOff))*4 +
-		int64(cap(t.keyLen))*4 +
+		int64(cap(t.keySpan))*8 +
 		int64(cap(t.keyArena)) +
 		int64(cap(t.aggs))*40
 }
@@ -2066,11 +2117,12 @@ func (t *bytesKeyTypedGroupTable) appendZeroAggs() {
 }
 
 func (t *bytesKeyTypedGroupTable) keyBytes(idx int) ([]byte, bool) {
-	l := t.keyLen[idx]
+	span := t.keySpan[idx]
+	l := uint32(span >> 32)
 	if l == bytesKeyNullSentinel {
 		return nil, true
 	}
-	off := t.keyOff[idx]
+	off := uint32(span)
 	return t.keyArena[off : off+l], false
 }
 
@@ -2079,8 +2131,7 @@ func (t *bytesKeyTypedGroupTable) findOrInsertBytes(b []byte, h uint64) (int, bo
 	tags := t.tags
 	slotIdx := t.slotIdx
 	keyHashes := t.keyHashes
-	keyLen := t.keyLen
-	keyOff := t.keyOff
+	keySpan := t.keySpan
 	keyArena := t.keyArena
 	blen := uint32(len(b))
 	mask := uint64(len(tags) - 1)
@@ -2107,15 +2158,15 @@ func (t *bytesKeyTypedGroupTable) findOrInsertBytes(b []byte, h uint64) (int, bo
 			t.keyHashes = append(keyHashes, h)
 			off := uint32(len(keyArena))
 			t.keyArena = append(keyArena, b...)
-			t.keyOff = append(keyOff, off)
-			t.keyLen = append(keyLen, blen)
+			t.keySpan = append(keySpan, uint64(off)|(uint64(blen)<<32))
 			t.appendZeroAggs()
 			return idx, true, true
 		}
 		if tg == tag {
 			idx := int(slotIdx[pos])
-			if keyHashes[idx] == h && keyLen[idx] == blen {
-				off := keyOff[idx]
+			span := keySpan[idx]
+			if uint32(span>>32) == blen {
+				off := uint32(span)
 				if fastBytesEqualSameLen(keyArena[off:off+blen], b) {
 					return idx, false, true
 				}
@@ -2133,7 +2184,7 @@ func (t *bytesKeyTypedGroupTable) findOrInsertNull() (int, bool) {
 	tag := bytesKeyTag(h)
 	tags := t.tags
 	slotIdx := t.slotIdx
-	keyLen := t.keyLen
+	keySpan := t.keySpan
 	mask := uint64(len(tags) - 1)
 	pos := h & mask
 	for {
@@ -2143,14 +2194,13 @@ func (t *bytesKeyTypedGroupTable) findOrInsertNull() (int, bool) {
 			tags[pos] = tag
 			slotIdx[pos] = int32(idx)
 			t.keyHashes = append(t.keyHashes, h)
-			t.keyOff = append(t.keyOff, 0)
-			t.keyLen = append(keyLen, bytesKeyNullSentinel)
+			t.keySpan = append(keySpan, bytesKeyNullSpan)
 			t.appendZeroAggs()
 			return idx, true
 		}
 		if tg == tag {
 			idx := int(slotIdx[pos])
-			if keyLen[idx] == bytesKeyNullSentinel {
+			if uint32(keySpan[idx]>>32) == bytesKeyNullSentinel {
 				return idx, false
 			}
 		}
@@ -2738,7 +2788,66 @@ var (
 	pairFlatSetPool   sync.Pool // *pairFlatSet
 	pairSeenCachePool sync.Pool // *pairSeenCache
 	dictPairCachePool sync.Pool // *dictPairCache
+	dictCodeCachePool sync.Pool // *dictCodeCache
 )
+
+// dictCodeCache holds a reusable generation-stamped per-part dictionary code
+// lookup table mapping dictCode -> (localGID, keyHash) or dictCodeRejected.
+// Pooling preserves gen across queries so reuse is O(1) with zero memclr.
+type dictCodeCache struct {
+	gen     uint32
+	entries []dictCodeCacheEntry
+}
+
+func (c *dictCodeCache) nextPart(needLen int) {
+	c.entries = c.entries[:needLen]
+	c.gen++
+	if c.gen == 0 {
+		clear(c.entries[:cap(c.entries)])
+		c.gen = 1
+	}
+}
+
+func acquireDictCodeCache(needLen int, maxBytes int64) *dictCodeCache {
+	if needLen <= 0 {
+		return nil
+	}
+	if maxBytes > 0 && int64(needLen)*16 > maxBytes {
+		return nil
+	}
+	if p := dictCodeCachePool.Get(); p != nil {
+		c := p.(*dictCodeCache)
+		capBytes := int64(cap(c.entries)) * 16
+		if maxBytes > 0 && capBytes > maxBytes {
+			// Oversized pooled buffer for tight budget; return and allocate right-sized.
+			dictCodeCachePool.Put(c)
+		} else if cap(c.entries) >= needLen {
+			c.nextPart(needLen)
+			return c
+		} else {
+			dictCodeCachePool.Put(c)
+		}
+	}
+	allocCap := 64
+	for allocCap < needLen {
+		allocCap <<= 1
+	}
+	if maxBytes > 0 && int64(allocCap)*16 > maxBytes {
+		allocCap = needLen
+	}
+	return &dictCodeCache{
+		gen:     1,
+		entries: make([]dictCodeCacheEntry, needLen, allocCap),
+	}
+}
+
+func releaseDictCodeCache(c *dictCodeCache) {
+	if c == nil || cap(c.entries) == 0 || int64(cap(c.entries))*16 > maxPooledColumnarSlabBytes {
+		return
+	}
+	c.entries = c.entries[:0]
+	dictCodeCachePool.Put(c)
+}
 
 func acquirePairHashChunk(chunkCap int) *pairHashChunk {
 	if chunkCap == pairL2DefaultChunk {
@@ -3180,13 +3289,120 @@ func evalPairHashSinglePredRange(
 	return false
 }
 
-func evalPairHashMultiPredRow(
+func evalPairHashDictModeRange(
+	col *collections.ProjectedColumnSlice,
+	mode dictKeyFilterMode,
+	code int64,
+	lut []uint8,
+	vis []bool,
+	start, end int,
+) bool {
+	nullable := col.Valid != nil || col.Missing != nil
+	codes := col.DictCodes
+	uDict := uint64(dictColumnLen(col))
+	switch mode {
+	case dictFilterAll:
+		if !nullable && vis == nil {
+			for r := start; r < end; r++ {
+				if uint64(codes[r]) < uDict {
+					return true
+				}
+			}
+		} else {
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable || !columnarRowIsNullOrMissing(col, r)) && uint64(codes[r]) < uDict {
+					return true
+				}
+			}
+		}
+	case dictFilterSingleExcl:
+		if !nullable && vis == nil {
+			for r := start; r < end; r++ {
+				c := codes[r]
+				if c != code && uint64(c) < uDict {
+					return true
+				}
+			}
+		} else {
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable || !columnarRowIsNullOrMissing(col, r)) {
+					c := codes[r]
+					if c != code && uint64(c) < uDict {
+						return true
+					}
+				}
+			}
+		}
+	case dictFilterSingleIncl:
+		if !nullable && vis == nil {
+			for r := start; r < end; r++ {
+				if codes[r] == code {
+					return true
+				}
+			}
+		} else {
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable || !columnarRowIsNullOrMissing(col, r)) && codes[r] == code {
+					return true
+				}
+			}
+		}
+	default:
+		uLut := uint64(len(lut))
+		if !nullable && vis == nil {
+			for r := start; r < end; r++ {
+				c := codes[r]
+				if uint64(c) < uLut && lut[c] != 0 {
+					return true
+				}
+			}
+		} else {
+			for r := start; r < end; r++ {
+				if (vis == nil || vis[r]) && (!nullable || !columnarRowIsNullOrMissing(col, r)) {
+					c := codes[r]
+					if uint64(c) < uLut && lut[c] != 0 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func classifyDictFilterLUT(lut []uint8, hits, dictLen int) (dictKeyFilterMode, int64) {
+	switch {
+	case hits <= 0:
+		return dictFilterEmpty, 0
+	case hits == dictLen:
+		return dictFilterAll, 0
+	case hits == 1:
+		for ci, b := range lut {
+			if b != 0 {
+				return dictFilterSingleIncl, int64(ci)
+			}
+		}
+		return dictFilterEmpty, 0
+	case hits == dictLen-1:
+		for ci, b := range lut {
+			if b == 0 {
+				return dictFilterSingleExcl, int64(ci)
+			}
+		}
+		return dictFilterAll, 0
+	default:
+		return dictFilterLUTMode, 0
+	}
+}
+
+func evalPairHashMultiPredRowOrdered(
 	batch *collections.ProjectedColumnBatch,
 	preds []columnarFastPred,
 	luts [][]uint8,
+	order []int,
 	r int,
 ) bool {
-	for i := range preds {
+	for _, i := range order {
 		p := &preds[i]
 		col := &batch.Columns[p.slotIdx]
 		if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) {
@@ -3225,7 +3441,7 @@ func evalPairHashMultiPredRow(
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
 			c := col.DictCodes[r]
 			lut := luts[i]
-			if c < 0 || int(c) >= len(lut) || lut[c] == 0 {
+			if uint64(c) >= uint64(len(lut)) || lut[c] == 0 {
 				return false
 			}
 		default:
@@ -3235,47 +3451,19 @@ func evalPairHashMultiPredRow(
 	return true
 }
 
-// evalPairHashPreFilter evaluates fast filter predicates over a pre-filter
-// batch and marks non-matching granules false in keepGranules, breaking out of
-// each granule as soon as the first matching row is observed.
-func evalPairHashPreFilter(
+// buildPairHashFilterLUTs validates batch against preds, builds per-predicate
+// dictionary LUTs into reusable lutsScratch slices (zero per-part allocations
+// after warmup), and computes a selectivity-ordered evaluation order.
+func buildPairHashFilterLUTs(
 	batch *collections.ProjectedColumnBatch,
 	preds []columnarFastPred,
-	keepGranules []bool,
-	lutScratch *[]uint8,
 	lutsScratch *[][]uint8,
+	orderScratch *[]int,
 	sem NullSemantics,
-) (anyMatch bool, ok bool) {
-	n := batch.Rows
-	if n == 0 {
-		clear(keepGranules)
-		return false, true
+) (luts [][]uint8, order []int, hits0 int, impossible bool, ok bool) {
+	if !validateDictFilterBatch(batch, preds, sem) {
+		return nil, nil, 0, false, false
 	}
-	// Validate every predicate identically to evalColumnarFastFilterMask.
-	for i := range preds {
-		p := &preds[i]
-		if p.slotIdx < 0 || p.slotIdx >= len(batch.Columns) {
-			return false, false
-		}
-		col := &batch.Columns[p.slotIdx]
-		if (col.Valid != nil || col.Missing != nil) && sem != NullSemanticsSQL {
-			return false, false
-		}
-		switch p.kind {
-		case colPredIntEq, colPredIntNeq, colPredIntLt, colPredIntLte, colPredIntGt, colPredIntGte, colPredIntIn:
-			if col.Kind != collections.ProjectedColumnInt64 || len(col.Int64s) != n {
-				return false, false
-			}
-		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
-			if !isDictStringColumn(col, n) {
-				return false, false
-			}
-		default:
-			return false, false
-		}
-	}
-
-	var luts [][]uint8
 	if lutsScratch != nil {
 		if cap(*lutsScratch) < len(preds) {
 			*lutsScratch = make([][]uint8, len(preds))
@@ -3286,42 +3474,144 @@ func evalPairHashPreFilter(
 	} else {
 		luts = make([][]uint8, len(preds))
 	}
+	if orderScratch != nil {
+		if cap(*orderScratch) < len(preds) {
+			*orderScratch = make([]int, len(preds))
+		} else {
+			*orderScratch = (*orderScratch)[:len(preds)]
+		}
+		order = *orderScratch
+	} else {
+		order = make([]int, len(preds))
+	}
+	for i := range preds {
+		order[i] = i
+	}
 
+	bestDictIdx := -1
+	bestDictRatio := 2.0
 	for i := range preds {
 		p := &preds[i]
-		if p.kind != colPredDictLike && p.kind != colPredDictMultiLike &&
-			p.kind != colPredDictEq && p.kind != colPredDictNeq && p.kind != colPredDictIn {
+		if !isDictPredKind(p.kind) {
 			luts[i] = nil
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
 		dictLen := dictColumnLen(col)
 		if dictLen == 0 {
-			clear(keepGranules)
-			return false, true
+			return luts, order, 0, true, true
 		}
 		var lut []uint8
-		if len(preds) == 1 && lutScratch != nil {
-			if cap(*lutScratch) < dictLen {
-				*lutScratch = make([]uint8, dictLen)
-			} else {
-				*lutScratch = (*lutScratch)[:dictLen]
-			}
-			lut = *lutScratch
-		} else if cap(luts[i]) >= dictLen {
+		if cap(luts[i]) >= dictLen {
 			lut = luts[i][:dictLen]
 		} else {
 			lut = make([]uint8, dictLen)
 		}
-		if buildDictPredLUT(col, p, lut) == 0 {
-			clear(keepGranules)
-			return false, true
-		}
+		hits := buildDictPredLUT(col, p, lut)
 		luts[i] = lut
+		if i == 0 {
+			hits0 = hits
+		}
+		if hits == 0 {
+			return luts, order, 0, true, true
+		}
+		if len(preds) > 1 {
+			ratio := float64(hits) / float64(dictLen)
+			if ratio < bestDictRatio {
+				bestDictRatio = ratio
+				bestDictIdx = i
+			}
+		}
+	}
+	if len(preds) > 1 && bestDictIdx > 0 {
+		if isDictPredKind(preds[0].kind) || bestDictRatio <= 0.25 {
+			order[0], order[bestDictIdx] = order[bestDictIdx], order[0]
+		}
+	}
+	return luts, order, hits0, false, true
+}
+
+// evalPairHashPreFilter evaluates fast filter predicates over a pre-filter
+// batch and marks non-matching granules false in keepGranules, breaking out of
+// each granule as soon as the first matching row is observed. It returns the
+// built per-part dictionary LUTs and selectivity order so fn can reuse them
+// directly on surviving parts without re-scanning dictionaries.
+func evalPairHashPreFilter(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	sameColDict bool,
+	keepGranules []bool,
+	lutsScratch *[][]uint8,
+	orderScratch *[]int,
+	sem NullSemantics,
+) (anyMatch bool, filterMode dictKeyFilterMode, filterCode int64, filterHits int, sameColLUT []uint8, luts [][]uint8, order []int, ok bool) {
+	n := batch.Rows
+	if n == 0 {
+		clear(keepGranules)
+		return false, dictFilterEmpty, 0, 0, nil, nil, nil, true
+	}
+	luts, order, hits0, impossible, valid := buildPairHashFilterLUTs(batch, preds, lutsScratch, orderScratch, sem)
+	if !valid {
+		return false, dictFilterNone, 0, 0, nil, nil, nil, false
+	}
+	if impossible {
+		clear(keepGranules)
+		return false, dictFilterEmpty, 0, 0, nil, luts, order, true
 	}
 
 	vis := batch.Visible
 	hasGranules := len(keepGranules) > 0 && len(batch.GranuleRowOffsets) == len(keepGranules)+1
+
+	if sameColDict && len(preds) >= 1 {
+		col0 := &batch.Columns[preds[0].slotIdx]
+		dictLen := dictColumnLen(col0)
+		combined := luts[0]
+		combinedHits := hits0
+		for i := 1; i < len(preds); i++ {
+			li := luts[i]
+			combinedHits = 0
+			for ci := 0; ci < dictLen; ci++ {
+				if combined[ci] != 0 && li[ci] != 0 {
+					combinedHits++
+				} else {
+					combined[ci] = 0
+				}
+			}
+			if combinedHits == 0 {
+				clear(keepGranules)
+				return false, dictFilterEmpty, 0, 0, nil, luts, order, true
+			}
+		}
+		fm, fc := classifyDictFilterLUT(combined, combinedHits, dictLen)
+		if fm == dictFilterEmpty {
+			clear(keepGranules)
+			return false, dictFilterEmpty, 0, 0, nil, luts, order, true
+		}
+		if hasGranules {
+			for g := range keepGranules {
+				start := batch.GranuleRowOffsets[g]
+				end := batch.GranuleRowOffsets[g+1]
+				if start < 0 {
+					start = 0
+				}
+				if end > n {
+					end = n
+				}
+				matched := start < end && evalPairHashDictModeRange(col0, fm, fc, combined, vis, start, end)
+				keepGranules[g] = matched
+				if matched {
+					anyMatch = true
+				}
+			}
+			return anyMatch, fm, fc, combinedHits, combined, luts, order, true
+		}
+		matched := evalPairHashDictModeRange(col0, fm, fc, combined, vis, 0, n)
+		if !matched {
+			clear(keepGranules)
+		}
+		return matched, fm, fc, combinedHits, combined, luts, order, true
+	}
+
 	if len(preds) == 1 {
 		p0 := &preds[0]
 		col0 := &batch.Columns[p0.slotIdx]
@@ -3342,13 +3632,13 @@ func evalPairHashPreFilter(
 					anyMatch = true
 				}
 			}
-			return anyMatch, true
+			return anyMatch, dictFilterNone, 0, 0, nil, luts, order, true
 		}
 		matched := evalPairHashSinglePredRange(col0, p0, lut0, vis, 0, n)
 		if !matched {
 			clear(keepGranules)
 		}
-		return matched, true
+		return matched, dictFilterNone, 0, 0, nil, luts, order, true
 	}
 
 	if hasGranules {
@@ -3366,7 +3656,7 @@ func evalPairHashPreFilter(
 				if vis != nil && !vis[r] {
 					continue
 				}
-				if evalPairHashMultiPredRow(batch, preds, luts, r) {
+				if evalPairHashMultiPredRowOrdered(batch, preds, luts, order, r) {
 					matched = true
 					break
 				}
@@ -3376,19 +3666,19 @@ func evalPairHashPreFilter(
 				anyMatch = true
 			}
 		}
-		return anyMatch, true
+		return anyMatch, dictFilterNone, 0, 0, nil, luts, order, true
 	}
 
 	for r := 0; r < n; r++ {
 		if vis != nil && !vis[r] {
 			continue
 		}
-		if evalPairHashMultiPredRow(batch, preds, luts, r) {
-			return true, true
+		if evalPairHashMultiPredRowOrdered(batch, preds, luts, order, r) {
+			return true, dictFilterNone, 0, 0, nil, luts, order, true
 		}
 	}
 	clear(keepGranules)
-	return false, true
+	return false, dictFilterNone, 0, 0, nil, luts, order, true
 }
 
 // execColumnarPairHashCountDistinct executes a lock-free 2-phase L2-partitioned
@@ -3468,19 +3758,20 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		nullDistBytes   int64
 
 		// Mode B (string/dict or multi-column key):
-		keys            *bytesKeyTypedGroupTable
-		keysBytes       int64
-		codeCache       []dictCodeCacheEntry
-		curCodeGen      uint32
-		hasLastDictPart bool
-		lastDictPartGen uint64
-		lastDictPartID  uint64
-		lastDictPartIdx int
-		lastDictLen     int
-		multiKeyBuf     []byte
-		selRows         []int
-		lutScratch      []uint8
-		lutScratch2     []uint8
+		keys                   *bytesKeyTypedGroupTable
+		keysBytes              int64
+		codeCache              *dictCodeCache
+		codeCacheBytes         int64
+		codeCacheFilterStamped bool
+		hasLastDictPart        bool
+		lastDictPartGen        uint64
+		lastDictPartID         uint64
+		lastDictPartIdx        int
+		lastDictLen            int
+		multiKeyBuf            []byte
+		selRows                []int
+		lutScratch             []uint8
+		lutScratch2            []uint8
 	}
 
 	workerStates := make([]*workerDistinctState, workers)
@@ -3536,6 +3827,14 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		if ws.dictPairCache != nil {
 			releaseDictPairCache(ws.dictPairCache)
 			ws.dictPairCache = nil
+		}
+		if ws.codeCache != nil {
+			releaseDictCodeCache(ws.codeCache)
+			ws.codeCache = nil
+		}
+		if ws.codeCacheBytes > 0 {
+			usedMem.Add(-ws.codeCacheBytes)
+			ws.codeCacheBytes = 0
 		}
 	}
 
@@ -3747,32 +4046,54 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	}
 
 	preFilterSpec := compilePairHashPreFilter(cp.columnarFields, fastFilter)
-	type preDictLUTCache struct {
+	type pairHashPreFilterCache struct {
+		valid       bool
+		gen         uint64
+		partID      uint64
+		partIdx     int
+		sameColDict bool
+		dictLen     int
+		filterMode  dictKeyFilterMode
+		filterCode  int64
+		filterHits  int
+		sameColLUT  []uint8
+		luts        [][]uint8
+		order       []int
+	}
+	type pairHashWorkerFilterCache struct {
 		valid      bool
+		empty      bool
 		gen        uint64
 		partID     uint64
+		partIdx    int
 		dictLen    int
 		filterMode dictKeyFilterMode
 		filterCode int64
 		filterHits int
-		lut        []uint8
+		sameColLUT []uint8
+		luts       [][]uint8
+		order      []int
+		selRows    []int
 	}
 	var (
-		preLutScratch  [][]uint8
-		preLutsScratch [][][]uint8
-		preDictCaches  []preDictLUTCache
+		preLutsScratch     [][][]uint8
+		preOrderScratch    [][]int
+		preFilterCaches    []pairHashPreFilterCache
+		workerFilterCaches []pairHashWorkerFilterCache
 	)
 	if preFilterSpec != nil {
-		preLutScratch = make([][]uint8, workers)
 		preLutsScratch = make([][][]uint8, workers)
-		if sameColDictFilter {
-			preDictCaches = make([]preDictLUTCache, workers)
-		}
+		preOrderScratch = make([][]int, workers)
+		preFilterCaches = make([]pairHashPreFilterCache, workers)
+	}
+	if hasFastFilter {
+		workerFilterCaches = make([]pairHashWorkerFilterCache, workers)
 	}
 
-	useZeroCopyGranules := preFilterSpec == nil &&
-		!sameColDictFilter &&
-		!(hasFastFilter && fastFilterHasDictPred(fastFilter))
+	// Enable ZeroCopyGranules whenever PREWHERE is not active: per-worker part
+	// caches preserve dict filter LUTs, codeCache mappings, and dictPairCache
+	// across all granules of the same part via (Generation, PartID, PartIdx).
+	useZeroCopyGranules := preFilterSpec == nil
 	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
@@ -3793,16 +4114,22 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				clear(keepGranules)
 				return false, nil
 			}
-			var lutPtr *[]uint8
 			var lutsPtr *[][]uint8
-			if workerID >= 0 && workerID < len(preLutScratch) {
-				lutPtr = &preLutScratch[workerID]
+			var orderPtr *[]int
+			if workerID >= 0 && workerID < len(preLutsScratch) {
 				lutsPtr = &preLutsScratch[workerID]
-				if preDictCaches != nil {
-					preDictCaches[workerID].valid = false
-				}
+				orderPtr = &preOrderScratch[workerID]
+				preFilterCaches[workerID].valid = false
 			}
-			anyMatch, ok := evalPairHashPreFilter(preBatch, preFilterSpec.preds, keepGranules, lutPtr, lutsPtr, sem)
+			anyMatch, fm, fc, fHits, scLUT, luts, order, ok := evalPairHashPreFilter(
+				preBatch,
+				preFilterSpec.preds,
+				sameColDictFilter,
+				keepGranules,
+				lutsPtr,
+				orderPtr,
+				sem,
+			)
 			if !ok {
 				fallbackHit.Store(true)
 				return false, errUnnestEarlyStop
@@ -3819,52 +4146,36 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
 				return false, ErrScanLimitExceeded
 			}
-			// Reuse single-predicate same-col dict LUT in fn for the surviving
-			// part so we never evaluate dictionary predicates twice per part.
-			if anyMatch && preDictCaches != nil && len(preFilterSpec.preds) == 1 && workerID >= 0 && workerID < len(preDictCaches) {
-				col0 := &preBatch.Columns[0]
-				dictLen := dictColumnLen(col0)
-				lut := (*lutsPtr)[0]
-				if dictLen > 0 && len(lut) == dictLen {
-					hits := 0
-					for _, b := range lut {
-						if b != 0 {
-							hits++
+			// Reuse per-part dict LUTs and selectivity order in fn for every
+			// surviving part (both same-col dict pushdown and cross-column
+			// multi-predicate filters) so dictionaries are never scanned twice.
+			if anyMatch && workerID >= 0 && workerID < len(preFilterCaches) {
+				if sameColDictFilter {
+					col0 := &preBatch.Columns[0]
+					dictLen := dictColumnLen(col0)
+					if dictLen > 0 && len(scLUT) == dictLen {
+						preFilterCaches[workerID] = pairHashPreFilterCache{
+							valid:       true,
+							gen:         preBatch.Generation,
+							partID:      preBatch.PartID,
+							partIdx:     preBatch.PartIdx,
+							sameColDict: true,
+							dictLen:     dictLen,
+							filterMode:  fm,
+							filterCode:  fc,
+							filterHits:  fHits,
+							sameColLUT:  scLUT,
 						}
 					}
-					var fm dictKeyFilterMode
-					var fc int64
-					switch {
-					case hits == dictLen:
-						fm = dictFilterAll
-					case hits == 1:
-						fm = dictFilterSingleIncl
-						for ci, b := range lut {
-							if b != 0 {
-								fc = int64(ci)
-								break
-							}
-						}
-					case hits == dictLen-1:
-						fm = dictFilterSingleExcl
-						for ci, b := range lut {
-							if b == 0 {
-								fc = int64(ci)
-								break
-							}
-						}
-					default:
-						fm = dictFilterLUTMode
-					}
-					preDictCaches[workerID] = preDictLUTCache{
-						valid:      true,
-						gen:        preBatch.Generation,
-						partID:     preBatch.PartID,
-						dictLen:    dictLen,
-						filterMode: fm,
-						filterCode: fc,
-						filterHits: hits,
-						lut:        lut,
+				} else {
+					preFilterCaches[workerID] = pairHashPreFilterCache{
+						valid:       true,
+						gen:         preBatch.Generation,
+						partID:      preBatch.PartID,
+						partIdx:     preBatch.PartIdx,
+						sameColDict: false,
+						luts:        luts,
+						order:       order,
 					}
 				}
 			}
@@ -3931,17 +4242,105 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			var selRows []int
 			if ws != nil {
 				selRows = ws.selRows[:0]
-				lutScratch = ws.lutScratch
+			} else if workerFilterCaches != nil {
+				selRows = workerFilterCaches[workerID].selRows[:0]
 			}
-			var ok bool
-			matched, ok = evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch, sem)
-			if !ok {
-				fallbackHit.Store(true)
-				return errUnnestEarlyStop
+			reusedFilterLUTs := false
+			var activeLUTs [][]uint8
+			var activeOrder []int
+			if preFilterCaches != nil {
+				pc := &preFilterCaches[workerID]
+				if pc.valid && !pc.sameColDict &&
+					pc.gen == batch.Generation && pc.partID == batch.PartID && pc.partIdx == batch.PartIdx &&
+					len(pc.luts) == len(fastFilter) && len(pc.order) == len(fastFilter) {
+					pc.valid = false
+					if !validateDictFilterBatch(batch, fastFilter, sem) {
+						fallbackHit.Store(true)
+						return errUnnestEarlyStop
+					}
+					lensMatch := true
+					for i := range fastFilter {
+						if isDictPredKind(fastFilter[i].kind) {
+							if len(pc.luts[i]) != dictColumnLen(&batch.Columns[fastFilter[i].slotIdx]) {
+								lensMatch = false
+								break
+							}
+						}
+					}
+					if lensMatch {
+						activeLUTs = pc.luts
+						activeOrder = pc.order
+						reusedFilterLUTs = true
+					}
+				}
+			}
+			if !reusedFilterLUTs && workerFilterCaches != nil {
+				fc := &workerFilterCaches[workerID]
+				sameFilterPart := fc.valid &&
+					(batch.Generation != 0 || batch.PartID != 0) &&
+					fc.gen == batch.Generation && fc.partID == batch.PartID && fc.partIdx == batch.PartIdx
+				if sameFilterPart {
+					if !validateDictFilterBatch(batch, fastFilter, sem) {
+						fallbackHit.Store(true)
+						return errUnnestEarlyStop
+					}
+					if fc.empty {
+						matched = selRows[:0]
+						reusedFilterLUTs = true
+					} else if len(fc.luts) == len(fastFilter) && len(fc.order) == len(fastFilter) {
+						lensMatch := true
+						for i := range fastFilter {
+							if isDictPredKind(fastFilter[i].kind) {
+								if len(fc.luts[i]) != dictColumnLen(&batch.Columns[fastFilter[i].slotIdx]) {
+									lensMatch = false
+									break
+								}
+							}
+						}
+						if lensMatch {
+							activeLUTs = fc.luts
+							activeOrder = fc.order
+							reusedFilterLUTs = true
+						}
+					}
+				}
+			}
+			if !reusedFilterLUTs {
+				var lutsPtr *[][]uint8
+				var orderPtr *[]int
+				if workerFilterCaches != nil {
+					lutsPtr = &workerFilterCaches[workerID].luts
+					orderPtr = &workerFilterCaches[workerID].order
+				}
+				luts, order, _, impossible, ok := buildPairHashFilterLUTs(batch, fastFilter, lutsPtr, orderPtr, sem)
+				if !ok {
+					fallbackHit.Store(true)
+					return errUnnestEarlyStop
+				}
+				if workerFilterCaches != nil {
+					fc := &workerFilterCaches[workerID]
+					fc.valid = batch.Generation != 0 || batch.PartID != 0
+					fc.empty = impossible
+					fc.gen = batch.Generation
+					fc.partID = batch.PartID
+					fc.partIdx = batch.PartIdx
+					fc.luts = luts
+					fc.order = order
+				}
+				if !impossible {
+					activeLUTs = luts
+					activeOrder = order
+				} else {
+					matched = selRows[:0]
+				}
+			}
+			if len(activeOrder) > 0 {
+				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, activeLUTs, activeOrder, selRows)
 			}
 			if ws != nil {
 				ws.selRows = matched[:0]
-				ws.lutScratch = lutScratch
+			} else if workerFilterCaches != nil {
+				workerFilterCaches[workerID].selRows = matched[:0]
 			}
 		}
 
@@ -3970,14 +4369,32 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				return nil
 			}
 			reusedPreLUT := false
-			if preDictCaches != nil && workerID >= 0 && workerID < len(preDictCaches) {
-				pc := &preDictCaches[workerID]
-				if pc.valid && pc.gen == batch.Generation && pc.partID == batch.PartID && pc.dictLen == dictLen {
+			if preFilterCaches != nil {
+				pc := &preFilterCaches[workerID]
+				if pc.valid && pc.sameColDict &&
+					pc.gen == batch.Generation && pc.partID == batch.PartID && pc.partIdx == batch.PartIdx &&
+					pc.dictLen == dictLen {
 					filterHits = pc.filterHits
 					filterMode = pc.filterMode
 					filterCode = pc.filterCode
-					filterLUT = pc.lut
+					filterLUT = pc.sameColLUT
 					pc.valid = false
+					reusedPreLUT = true
+				}
+			}
+			if !reusedPreLUT && workerFilterCaches != nil {
+				fc := &workerFilterCaches[workerID]
+				if fc.valid &&
+					(batch.Generation != 0 || batch.PartID != 0) &&
+					fc.gen == batch.Generation && fc.partID == batch.PartID && fc.partIdx == batch.PartIdx &&
+					fc.dictLen == dictLen {
+					if fc.empty || fc.filterMode == dictFilterEmpty {
+						return nil
+					}
+					filterHits = fc.filterHits
+					filterMode = fc.filterMode
+					filterCode = fc.filterCode
+					filterLUT = fc.sameColLUT
 					reusedPreLUT = true
 				}
 			}
@@ -3996,6 +4413,17 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					ws.lutScratch = lutScratch
 				}
 				if filterHits == 0 {
+					if workerFilterCaches != nil && (batch.Generation != 0 || batch.PartID != 0) {
+						workerFilterCaches[workerID] = pairHashWorkerFilterCache{
+							valid:      true,
+							empty:      true,
+							gen:        batch.Generation,
+							partID:     batch.PartID,
+							partIdx:    batch.PartIdx,
+							dictLen:    dictLen,
+							filterMode: dictFilterEmpty,
+						}
+					}
 					return nil
 				}
 				for fi := 1; fi < len(fastFilter); fi++ {
@@ -4009,6 +4437,17 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						ws.lutScratch2 = lutScratch2
 					}
 					if h2 == 0 {
+						if workerFilterCaches != nil && (batch.Generation != 0 || batch.PartID != 0) {
+							workerFilterCaches[workerID] = pairHashWorkerFilterCache{
+								valid:      true,
+								empty:      true,
+								gen:        batch.Generation,
+								partID:     batch.PartID,
+								partIdx:    batch.PartIdx,
+								dictLen:    dictLen,
+								filterMode: dictFilterEmpty,
+							}
+						}
 						return nil
 					}
 					filterHits = 0
@@ -4020,31 +4459,38 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						}
 					}
 					if filterHits == 0 {
+						if workerFilterCaches != nil && (batch.Generation != 0 || batch.PartID != 0) {
+							workerFilterCaches[workerID] = pairHashWorkerFilterCache{
+								valid:      true,
+								empty:      true,
+								gen:        batch.Generation,
+								partID:     batch.PartID,
+								partIdx:    batch.PartIdx,
+								dictLen:    dictLen,
+								filterMode: dictFilterEmpty,
+							}
+						}
 						return nil
 					}
 				}
 				filterLUT = lutScratch
-				switch {
-				case filterHits == dictLen:
-					filterMode = dictFilterAll
-				case filterHits == 1:
-					filterMode = dictFilterSingleIncl
-					for ci := 0; ci < dictLen; ci++ {
-						if filterLUT[ci] != 0 {
-							filterCode = int64(ci)
-							break
-						}
+				filterMode, filterCode = classifyDictFilterLUT(filterLUT, filterHits, dictLen)
+				if filterMode == dictFilterEmpty {
+					return nil
+				}
+				if workerFilterCaches != nil && (batch.Generation != 0 || batch.PartID != 0) {
+					workerFilterCaches[workerID] = pairHashWorkerFilterCache{
+						valid:      true,
+						empty:      false,
+						gen:        batch.Generation,
+						partID:     batch.PartID,
+						partIdx:    batch.PartIdx,
+						dictLen:    dictLen,
+						filterMode: filterMode,
+						filterCode: filterCode,
+						filterHits: filterHits,
+						sameColLUT: filterLUT,
 					}
-				case filterHits == dictLen-1:
-					filterMode = dictFilterSingleExcl
-					for ci := 0; ci < dictLen; ci++ {
-						if filterLUT[ci] == 0 {
-							filterCode = int64(ci)
-							break
-						}
-					}
-				default:
-					filterMode = dictFilterLUTMode
 				}
 			}
 		}
@@ -4090,7 +4536,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				initKeyCap := 64
 				if len(p.keySlots) == 1 && lockedKeyKinds[0] == collections.ProjectedColumnString && filterMode != dictFilterSingleIncl {
 					if dl := dictColumnLen(&batch.Columns[p.keySlots[0]]); dl > 64 {
-						cand := min(dl, 4096)
+						cand := min(pairHashCapForItems(dl), 1<<17)
 						if maxMem <= 0 || int64(cand)*24 <= maxMem/int64(workers*8) {
 							initKeyCap = cand
 						}
@@ -4473,10 +4919,14 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		// Mode B: single string/dict key or multi-column key.
 		isSingleStr := len(p.keySlots) == 1 && lockedKeyKinds[0] == collections.ProjectedColumnString
 
-		// Optional generation-stamped dict-code -> (localGID, keyHash) cache for
-		// single dict string key. Reusing an already-allocated cache is O(1)
-		// (just bump curCodeGen), so it stays enabled even on selective parts.
+		// Optional pooled generation-stamped dict-code -> (localGID, keyHash)
+		// cache for single dict string key. Reusing an already-allocated cache
+		// is O(1) (bump gen), and across granules of the same part under
+		// ZeroCopyGranules all resolved IDs and stamped filter rejections stay
+		// valid with zero re-hashing or re-probing.
 		var useDictLUT bool
+		var useCombinedLUT bool
+		var sameDictPart bool
 		var dictCodes []int64
 		var dictLen int
 		var keyNullable bool
@@ -4488,12 +4938,15 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			if isDictStringColumn(keyCol0, batch.Rows) {
 				dictCodes = keyCol0.DictCodes
 				dictLen = dictColumnLen(keyCol0)
-				sameDictPart := ws.hasLastDictPart &&
+				sameDictPart = ws.hasLastDictPart &&
 					(batch.Generation != 0 || batch.PartID != 0) &&
 					batch.Generation == ws.lastDictPartGen &&
 					batch.PartID == ws.lastDictPartID &&
 					batch.PartIdx == ws.lastDictPartIdx &&
 					dictLen == ws.lastDictLen
+				if !sameDictPart {
+					ws.codeCacheFilterStamped = false
+				}
 				if ws.dictPairCache != nil {
 					if !sameDictPart {
 						ws.dictPairCache.nextPart()
@@ -4505,20 +4958,44 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					estRows = len(matched)
 				}
 				if dictLen > 0 && filterMode != dictFilterSingleIncl {
-					if sameDictPart && len(ws.codeCache) == dictLen && ws.curCodeGen != 0 {
+					if sameDictPart && ws.codeCache != nil && len(ws.codeCache.entries) == dictLen && ws.codeCache.gen != 0 {
 						useDictLUT = true
-					} else if cap(ws.codeCache) >= dictLen {
+					} else if ws.codeCache != nil && cap(ws.codeCache.entries) >= dictLen {
+						ws.codeCache.nextPart(dictLen)
 						useDictLUT = true
-						ws.codeCache = ws.codeCache[:dictLen]
-						ws.curCodeGen++
-						if ws.curCodeGen == 0 {
-							clear(ws.codeCache)
-							ws.curCodeGen = 1
+					} else {
+						var codeBudget int64
+						if maxMem > 0 {
+							codeBudget = maxMem / 8
+							avail := maxMem - usedMem.Load() + ws.codeCacheBytes
+							if avail/2 < codeBudget {
+								codeBudget = avail / 2
+							}
 						}
-					} else if (dictLen <= 65536 || estRows*8 >= dictLen || (useZeroCopyGranules && batch.Granules == 1 && dictLen <= 262144)) && (maxMem <= 0 || int64(dictLen)*16 <= maxMem/8) {
-						useDictLUT = true
-						ws.codeCache = make([]dictCodeCacheEntry, dictLen)
-						ws.curCodeGen = 1
+						worthAlloc := dictLen <= 65536 ||
+							estRows*8 >= dictLen ||
+							(estRows >= 256 && dictLen <= 262144) ||
+							(useZeroCopyGranules && batch.Granules == 1 && dictLen <= 262144)
+						if worthAlloc && (maxMem <= 0 || int64(dictLen)*16 <= codeBudget) {
+							if ws.codeCache != nil {
+								releaseDictCodeCache(ws.codeCache)
+								ws.codeCache = nil
+							}
+							if ws.codeCacheBytes > 0 {
+								usedMem.Add(-ws.codeCacheBytes)
+								ws.codeCacheBytes = 0
+							}
+							if cand := acquireDictCodeCache(dictLen, codeBudget); cand != nil {
+								candBytes := int64(cap(cand.entries)) * 16
+								if pairHashChargeMem(&usedMem, &peakMem, maxMem, candBytes) {
+									ws.codeCache = cand
+									ws.codeCacheBytes = candBytes
+									useDictLUT = true
+								} else {
+									releaseDictCodeCache(cand)
+								}
+							}
+						}
 					}
 				}
 				ws.hasLastDictPart = true
@@ -4526,207 +5003,699 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				ws.lastDictPartID = batch.PartID
 				ws.lastDictPartIdx = batch.PartIdx
 				ws.lastDictLen = dictLen
+				if useSameColDictPushdown && filterMode == dictFilterLUTMode && useDictLUT && filterLUT != nil && len(filterLUT) >= dictLen {
+					if dictLen <= 16384 || filterHits*4 >= dictLen {
+						useCombinedLUT = true
+						if !sameDictPart || !ws.codeCacheFilterStamped {
+							entries := ws.codeCache.entries
+							cg := ws.codeCache.gen
+							for ci := 0; ci < dictLen; ci++ {
+								if filterLUT[ci] == 0 {
+									entries[ci].gen = cg
+									entries[ci].gid = dictCodeRejected
+								}
+							}
+							ws.codeCacheFilterStamped = true
+						}
+					}
+				}
 			}
 		}
 
 		// Fast inline path for single dict-encoded string key with 0 sibling aggs
 		// and non-null distinct value (e.g. Q13: GROUP BY SearchPhrase, COUNT(DISTINCT UserID)
-		// WHERE SearchPhrase <> ''). Per-part (dictCode, v) L1 cache drops repeated
-		// pairs before touching string arenas or partition staging buffers.
+		// WHERE SearchPhrase <> ''). Avoids closure indirections, computes pairHash
+		// once per non-deduped row for both pairSeenCache and L2 partition index,
+		// inlines stage scatter, and combines filter + group-ID lookup into a single
+		// codeCache array load when useCombinedLUT is active.
 		if isSingleStr && numSib == 0 && !valNullable && (useDictLUT || filterMode == dictFilterSingleIncl) && (!keyNullable || useSameColDictPushdown) {
 			n := batch.Rows
 			uDict := uint64(dictLen)
-			codeCache := ws.codeCache
-			curGen := ws.curCodeGen
+			var codeEntries []dictCodeCacheEntry
+			var curGen uint32
+			if useDictLUT {
+				codeEntries = ws.codeCache.entries
+				curGen = ws.codeCache.gen
+			}
 			keysTbl := ws.keys
+			stage := ws.stage
+			stageLen := &ws.stageLen
+			dictBytes := keyCol0.DictBytes
+			dictOffsets := keyCol0.DictOffsets
+			dictArena := keyCol0.DictArena
+			dictStrs := keyCol0.Dict
 			if len(dictCodes) >= n && len(vs) >= n {
 				dictCodes = dictCodes[:n]
 				vs = vs[:n]
 			}
 			var (
-				lastCode       int64
-				lastV          int64
-				hasLast        bool
+				lastPairCode   int64
+				lastPairV      int64
+				hasLastPair    bool
+				lastResCode    int64
+				lastResGID     int
+				lastResKH      uint64
+				hasLastRes     bool
 				singleResolved bool
 				singleGID      int
 				singleKH       uint64
 			)
-			insertDictRow := func(c int64, v int64) error {
-				if hasLast && c == lastCode && v == lastV {
-					return nil
+			dictSliceAt := func(ci int) []byte {
+				if dictBytes != nil {
+					return dictBytes[ci]
 				}
-				lastCode, lastV, hasLast = c, v, true
-
-				if dpc != nil && uint64(c) < uDict && uint64(c) <= math.MaxUint32 {
-					if dpc.seenOrRecord(uint32(c), v) {
-						return nil
-					}
+				if len(dictOffsets) > 1 {
+					return dictArena[dictOffsets[ci]:dictOffsets[ci+1]]
 				}
-
+				return []byte(dictStrs[ci])
+			}
+			resolveCodeSlow := func(c int64) (int, uint64, error) {
 				var gid int
 				var kh uint64
 				var inserted bool
-				if filterMode == dictFilterSingleIncl {
-					if !singleResolved {
-						b := dictColumnBytesAt(keyCol0, int(c))
-						kh = xxh3.Hash(b)
-						var fits bool
-						gid, inserted, fits = keysTbl.findOrInsertBytes(b, kh)
-						if !fits {
-							fallbackHit.Store(true)
-							return errUnnestEarlyStop
-						}
-						singleGID = gid
-						singleKH = kh
-						singleResolved = true
-					} else {
-						gid = singleGID
-						kh = singleKH
-					}
-				} else if uint64(c) >= uDict {
+				if uint64(c) >= uDict {
 					gid, inserted = keysTbl.findOrInsertNull()
 					kh = keysTbl.keyHashes[gid]
 				} else {
-					ent := &codeCache[c]
-					if ent.gen == curGen {
-						gid = int(ent.gid)
-						kh = ent.hash
-					} else {
-						b := dictColumnBytesAt(keyCol0, int(c))
-						kh = xxh3.Hash(b)
-						var fits bool
-						gid, inserted, fits = keysTbl.findOrInsertBytes(b, kh)
-						if !fits {
-							fallbackHit.Store(true)
-							return errUnnestEarlyStop
-						}
-						ent.gen = curGen
-						ent.gid = int32(gid)
-						ent.hash = kh
+					b := dictSliceAt(int(c))
+					kh = xxh3.Hash(b)
+					var fits bool
+					gid, inserted, fits = keysTbl.findOrInsertBytes(b, kh)
+					if !fits {
+						fallbackHit.Store(true)
+						return 0, 0, errUnnestEarlyStop
 					}
+					ent := &codeEntries[c]
+					ent.gen = curGen
+					ent.gid = int32(gid)
+					ent.hash = kh
 				}
 				if inserted && (len(keysTbl.keyHashes)&63 == 0 || len(keysTbl.keyHashes) == 1) {
 					if nb := keysTbl.approxBytes(); nb > ws.keysBytes {
 						if err := addMem(nb - ws.keysBytes); err != nil {
-							return err
+							return 0, 0, err
 						}
 						ws.keysBytes = nb
 					}
 				}
-				gid64 := int64(gid)
-				if sc != nil {
-					slotHash := pairHash(gid64, v)
-					ci := slotHash & pairSeenCacheMask
-					if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
-						return nil
-					}
-					sc.valid[ci] = 1
-					sc.pairs[ci] = pairHashKV{k: gid64, v: v}
-				}
-				pi := pairHash(int64(kh), v) >> partShift
-				return scatterPair(ws, pi, gid64, v)
+				return gid, kh, nil
 			}
 
 			vis := batch.Visible
-			if useSameColDictPushdown {
+			if useSameColDictPushdown && !keyNullable && vis == nil {
 				switch filterMode {
 				case dictFilterSingleExcl:
 					excl := filterCode
-					for r := 0; r < n; r++ {
-						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-							continue
+					for start := 0; start < n; start += 4096 {
+						end := start + 4096
+						if end > n {
+							end = n
 						}
-						c := dictCodes[r]
-						if c == excl || uint64(c) >= uDict {
-							continue
+						for r := start; r < end; r++ {
+							c := dictCodes[r]
+							if c == excl || uint64(c) >= uDict {
+								continue
+							}
+							v := vs[r]
+							if hasLastPair && c == lastPairCode && v == lastPairV {
+								continue
+							}
+							lastPairCode, lastPairV, hasLastPair = c, v, true
+							if dpc != nil && uint64(c) <= math.MaxUint32 && dpc.seenOrRecord(uint32(c), v) {
+								continue
+							}
+							var gid int
+							var kh uint64
+							if hasLastRes && c == lastResCode {
+								gid = lastResGID
+								kh = lastResKH
+							} else {
+								ent := &codeEntries[c]
+								if ent.gen == curGen {
+									gid = int(ent.gid)
+									kh = ent.hash
+								} else {
+									var err error
+									gid, kh, err = resolveCodeSlow(c)
+									if err != nil {
+										return err
+									}
+								}
+								lastResCode, lastResGID, lastResKH, hasLastRes = c, gid, kh, true
+							}
+							gid64 := int64(gid)
+							ph := pairHash(int64(kh), v)
+							if sc != nil {
+								ci := ph & pairSeenCacheMask
+								if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
+									continue
+								}
+								sc.valid[ci] = 1
+								sc.pairs[ci] = pairHashKV{k: gid64, v: v}
+							}
+							pi := ph >> partShift
+							sn := stageLen[pi]
+							base := int(pi) << stageShift
+							stage[base+int(sn)] = pairHashKV{k: gid64, v: v}
+							sn++
+							if int(sn) == stageCap {
+								if err := flushStageToChunk(ws, pi, stage[base:base+stageCap]); err != nil {
+									return err
+								}
+								sn = 0
+							}
+							stageLen[pi] = sn
 						}
-						if err := insertDictRow(c, vs[r]); err != nil {
+						if err := ctx.Err(); err != nil {
 							return err
 						}
-						if r&1023 == 1023 {
+					}
+				case dictFilterLUTMode:
+					if useCombinedLUT {
+						for start := 0; start < n; start += 4096 {
+							end := start + 4096
+							if end > n {
+								end = n
+							}
+							for r := start; r < end; r++ {
+								c := dictCodes[r]
+								if uint64(c) >= uDict {
+									continue
+								}
+								var gid int
+								var kh uint64
+								if hasLastRes && c == lastResCode {
+									if lastResGID < 0 {
+										continue
+									}
+									gid = lastResGID
+									kh = lastResKH
+								} else {
+									ent := &codeEntries[c]
+									if ent.gen == curGen {
+										if ent.gid < 0 {
+											lastResCode, lastResGID, hasLastRes = c, int(dictCodeRejected), true
+											continue
+										}
+										gid = int(ent.gid)
+										kh = ent.hash
+									} else {
+										var err error
+										gid, kh, err = resolveCodeSlow(c)
+										if err != nil {
+											return err
+										}
+									}
+									lastResCode, lastResGID, lastResKH, hasLastRes = c, gid, kh, true
+								}
+								v := vs[r]
+								if hasLastPair && c == lastPairCode && v == lastPairV {
+									continue
+								}
+								lastPairCode, lastPairV, hasLastPair = c, v, true
+								if dpc != nil && uint64(c) <= math.MaxUint32 && dpc.seenOrRecord(uint32(c), v) {
+									continue
+								}
+								gid64 := int64(gid)
+								ph := pairHash(int64(kh), v)
+								if sc != nil {
+									ci := ph & pairSeenCacheMask
+									if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
+										continue
+									}
+									sc.valid[ci] = 1
+									sc.pairs[ci] = pairHashKV{k: gid64, v: v}
+								}
+								pi := ph >> partShift
+								sn := stageLen[pi]
+								base := int(pi) << stageShift
+								stage[base+int(sn)] = pairHashKV{k: gid64, v: v}
+								sn++
+								if int(sn) == stageCap {
+									if err := flushStageToChunk(ws, pi, stage[base:base+stageCap]); err != nil {
+										return err
+									}
+									sn = 0
+								}
+								stageLen[pi] = sn
+							}
 							if err := ctx.Err(); err != nil {
 								return err
 							}
 						}
-					}
-				case dictFilterSingleIncl:
-					incl := filterCode
-					for r := 0; r < n; r++ {
-						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-							continue
-						}
-						c := dictCodes[r]
-						if c != incl {
-							continue
-						}
-						if err := insertDictRow(c, vs[r]); err != nil {
-							return err
-						}
-						if r&1023 == 1023 {
+					} else {
+						for start := 0; start < n; start += 4096 {
+							end := start + 4096
+							if end > n {
+								end = n
+							}
+							for r := start; r < end; r++ {
+								c := dictCodes[r]
+								if uint64(c) >= uDict || filterLUT[c] == 0 {
+									continue
+								}
+								v := vs[r]
+								if hasLastPair && c == lastPairCode && v == lastPairV {
+									continue
+								}
+								lastPairCode, lastPairV, hasLastPair = c, v, true
+								if dpc != nil && uint64(c) <= math.MaxUint32 && dpc.seenOrRecord(uint32(c), v) {
+									continue
+								}
+								var gid int
+								var kh uint64
+								if hasLastRes && c == lastResCode {
+									gid = lastResGID
+									kh = lastResKH
+								} else {
+									ent := &codeEntries[c]
+									if ent.gen == curGen {
+										gid = int(ent.gid)
+										kh = ent.hash
+									} else {
+										var err error
+										gid, kh, err = resolveCodeSlow(c)
+										if err != nil {
+											return err
+										}
+									}
+									lastResCode, lastResGID, lastResKH, hasLastRes = c, gid, kh, true
+								}
+								gid64 := int64(gid)
+								ph := pairHash(int64(kh), v)
+								if sc != nil {
+									ci := ph & pairSeenCacheMask
+									if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
+										continue
+									}
+									sc.valid[ci] = 1
+									sc.pairs[ci] = pairHashKV{k: gid64, v: v}
+								}
+								pi := ph >> partShift
+								sn := stageLen[pi]
+								base := int(pi) << stageShift
+								stage[base+int(sn)] = pairHashKV{k: gid64, v: v}
+								sn++
+								if int(sn) == stageCap {
+									if err := flushStageToChunk(ws, pi, stage[base:base+stageCap]); err != nil {
+										return err
+									}
+									sn = 0
+								}
+								stageLen[pi] = sn
+							}
 							if err := ctx.Err(); err != nil {
 								return err
 							}
 						}
 					}
 				case dictFilterAll:
-					for r := 0; r < n; r++ {
-						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-							continue
+					for start := 0; start < n; start += 4096 {
+						end := start + 4096
+						if end > n {
+							end = n
 						}
-						c := dictCodes[r]
-						if uint64(c) >= uDict {
-							continue
-						}
-						if err := insertDictRow(c, vs[r]); err != nil {
-							return err
-						}
-						if r&1023 == 1023 {
-							if err := ctx.Err(); err != nil {
-								return err
+						for r := start; r < end; r++ {
+							c := dictCodes[r]
+							if uint64(c) >= uDict {
+								continue
 							}
-						}
-					}
-				default: // dictFilterLUTMode
-					for r := 0; r < n; r++ {
-						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-							continue
-						}
-						c := dictCodes[r]
-						if uint64(c) >= uDict || filterLUT[c] == 0 {
-							continue
-						}
-						if err := insertDictRow(c, vs[r]); err != nil {
-							return err
-						}
-						if r&1023 == 1023 {
-							if err := ctx.Err(); err != nil {
-								return err
+							v := vs[r]
+							if hasLastPair && c == lastPairCode && v == lastPairV {
+								continue
 							}
+							lastPairCode, lastPairV, hasLastPair = c, v, true
+							if dpc != nil && uint64(c) <= math.MaxUint32 && dpc.seenOrRecord(uint32(c), v) {
+								continue
+							}
+							var gid int
+							var kh uint64
+							if hasLastRes && c == lastResCode {
+								gid = lastResGID
+								kh = lastResKH
+							} else {
+								ent := &codeEntries[c]
+								if ent.gen == curGen {
+									gid = int(ent.gid)
+									kh = ent.hash
+								} else {
+									var err error
+									gid, kh, err = resolveCodeSlow(c)
+									if err != nil {
+										return err
+									}
+								}
+								lastResCode, lastResGID, lastResKH, hasLastRes = c, gid, kh, true
+							}
+							gid64 := int64(gid)
+							ph := pairHash(int64(kh), v)
+							if sc != nil {
+								ci := ph & pairSeenCacheMask
+								if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
+									continue
+								}
+								sc.valid[ci] = 1
+								sc.pairs[ci] = pairHashKV{k: gid64, v: v}
+							}
+							pi := ph >> partShift
+							sn := stageLen[pi]
+							base := int(pi) << stageShift
+							stage[base+int(sn)] = pairHashKV{k: gid64, v: v}
+							sn++
+							if int(sn) == stageCap {
+								if err := flushStageToChunk(ws, pi, stage[base:base+stageCap]); err != nil {
+									return err
+								}
+								sn = 0
+							}
+							stageLen[pi] = sn
 						}
-					}
-				}
-			} else if hasFastFilter {
-				for i, r := range matched {
-					if err := insertDictRow(dictCodes[r], vs[r]); err != nil {
-						return err
-					}
-					if i&1023 == 1023 {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
+					}
+				case dictFilterSingleIncl:
+					incl := filterCode
+					for start := 0; start < n; start += 4096 {
+						end := start + 4096
+						if end > n {
+							end = n
+						}
+						for r := start; r < end; r++ {
+							c := dictCodes[r]
+							if c != incl {
+								continue
+							}
+							v := vs[r]
+							if hasLastPair && v == lastPairV {
+								continue
+							}
+							lastPairCode, lastPairV, hasLastPair = c, v, true
+							if dpc != nil && uint64(c) <= math.MaxUint32 && dpc.seenOrRecord(uint32(c), v) {
+								continue
+							}
+							if !singleResolved {
+								b := dictSliceAt(int(c))
+								singleKH = xxh3.Hash(b)
+								var inserted, fits bool
+								singleGID, inserted, fits = keysTbl.findOrInsertBytes(b, singleKH)
+								if !fits {
+									fallbackHit.Store(true)
+									return errUnnestEarlyStop
+								}
+								singleResolved = true
+								if inserted && (len(keysTbl.keyHashes)&63 == 0 || len(keysTbl.keyHashes) == 1) {
+									if nb := keysTbl.approxBytes(); nb > ws.keysBytes {
+										if err := addMem(nb - ws.keysBytes); err != nil {
+											return err
+										}
+										ws.keysBytes = nb
+									}
+								}
+							}
+							gid64 := int64(singleGID)
+							ph := pairHash(int64(singleKH), v)
+							if sc != nil {
+								ci := ph & pairSeenCacheMask
+								if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
+									continue
+								}
+								sc.valid[ci] = 1
+								sc.pairs[ci] = pairHashKV{k: gid64, v: v}
+							}
+							pi := ph >> partShift
+							sn := stageLen[pi]
+							base := int(pi) << stageShift
+							stage[base+int(sn)] = pairHashKV{k: gid64, v: v}
+							sn++
+							if int(sn) == stageCap {
+								if err := flushStageToChunk(ws, pi, stage[base:base+stageCap]); err != nil {
+									return err
+								}
+								sn = 0
+							}
+							stageLen[pi] = sn
+						}
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			} else if !useSameColDictPushdown && !hasFastFilter && vis == nil {
+				for start := 0; start < n; start += 4096 {
+					end := start + 4096
+					if end > n {
+						end = n
+					}
+					for r := start; r < end; r++ {
+						c := dictCodes[r]
+						v := vs[r]
+						if hasLastPair && c == lastPairCode && v == lastPairV {
+							continue
+						}
+						lastPairCode, lastPairV, hasLastPair = c, v, true
+						if dpc != nil && uint64(c) < uDict && uint64(c) <= math.MaxUint32 && dpc.seenOrRecord(uint32(c), v) {
+							continue
+						}
+						var gid int
+						var kh uint64
+						if hasLastRes && c == lastResCode {
+							gid = lastResGID
+							kh = lastResKH
+						} else if uint64(c) < uDict {
+							ent := &codeEntries[c]
+							if ent.gen == curGen {
+								gid = int(ent.gid)
+								kh = ent.hash
+							} else {
+								var err error
+								gid, kh, err = resolveCodeSlow(c)
+								if err != nil {
+									return err
+								}
+							}
+							lastResCode, lastResGID, lastResKH, hasLastRes = c, gid, kh, true
+						} else {
+							var err error
+							gid, kh, err = resolveCodeSlow(c)
+							if err != nil {
+								return err
+							}
+							lastResCode, lastResGID, lastResKH, hasLastRes = c, gid, kh, true
+						}
+						gid64 := int64(gid)
+						ph := pairHash(int64(kh), v)
+						if sc != nil {
+							ci := ph & pairSeenCacheMask
+							if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
+								continue
+							}
+							sc.valid[ci] = 1
+							sc.pairs[ci] = pairHashKV{k: gid64, v: v}
+						}
+						pi := ph >> partShift
+						sn := stageLen[pi]
+						base := int(pi) << stageShift
+						stage[base+int(sn)] = pairHashKV{k: gid64, v: v}
+						sn++
+						if int(sn) == stageCap {
+							if err := flushStageToChunk(ws, pi, stage[base:base+stageCap]); err != nil {
+								return err
+							}
+							sn = 0
+						}
+						stageLen[pi] = sn
+					}
+					if err := ctx.Err(); err != nil {
+						return err
 					}
 				}
 			} else {
-				for r := 0; r < n; r++ {
-					if vis != nil && !vis[r] {
-						continue
+				insertDictRow := func(c int64, v int64) error {
+					if hasLastPair && c == lastPairCode && v == lastPairV {
+						return nil
 					}
-					if err := insertDictRow(dictCodes[r], vs[r]); err != nil {
-						return err
+					lastPairCode, lastPairV, hasLastPair = c, v, true
+
+					if dpc != nil && uint64(c) < uDict && uint64(c) <= math.MaxUint32 {
+						if dpc.seenOrRecord(uint32(c), v) {
+							return nil
+						}
 					}
-					if r&1023 == 1023 {
-						if err := ctx.Err(); err != nil {
+
+					var gid int
+					var kh uint64
+					if filterMode == dictFilterSingleIncl {
+						if !singleResolved {
+							b := dictSliceAt(int(c))
+							singleKH = xxh3.Hash(b)
+							var inserted, fits bool
+							singleGID, inserted, fits = keysTbl.findOrInsertBytes(b, singleKH)
+							if !fits {
+								fallbackHit.Store(true)
+								return errUnnestEarlyStop
+							}
+							singleResolved = true
+							if inserted && (len(keysTbl.keyHashes)&63 == 0 || len(keysTbl.keyHashes) == 1) {
+								if nb := keysTbl.approxBytes(); nb > ws.keysBytes {
+									if err := addMem(nb - ws.keysBytes); err != nil {
+										return err
+									}
+									ws.keysBytes = nb
+								}
+							}
+						}
+						gid = singleGID
+						kh = singleKH
+					} else if hasLastRes && c == lastResCode {
+						gid = lastResGID
+						kh = lastResKH
+					} else if uint64(c) >= uDict {
+						var err error
+						gid, kh, err = resolveCodeSlow(c)
+						if err != nil {
 							return err
+						}
+						lastResCode, lastResGID, lastResKH, hasLastRes = c, gid, kh, true
+					} else {
+						ent := &codeEntries[c]
+						if ent.gen == curGen {
+							gid = int(ent.gid)
+							kh = ent.hash
+						} else {
+							var err error
+							gid, kh, err = resolveCodeSlow(c)
+							if err != nil {
+								return err
+							}
+						}
+						lastResCode, lastResGID, lastResKH, hasLastRes = c, gid, kh, true
+					}
+					gid64 := int64(gid)
+					ph := pairHash(int64(kh), v)
+					if sc != nil {
+						ci := ph & pairSeenCacheMask
+						if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
+							return nil
+						}
+						sc.valid[ci] = 1
+						sc.pairs[ci] = pairHashKV{k: gid64, v: v}
+					}
+					pi := ph >> partShift
+					sn := stageLen[pi]
+					base := int(pi) << stageShift
+					stage[base+int(sn)] = pairHashKV{k: gid64, v: v}
+					sn++
+					if int(sn) == stageCap {
+						if err := flushStageToChunk(ws, pi, stage[base:base+stageCap]); err != nil {
+							return err
+						}
+						sn = 0
+					}
+					stageLen[pi] = sn
+					return nil
+				}
+
+				if useSameColDictPushdown {
+					switch filterMode {
+					case dictFilterSingleExcl:
+						excl := filterCode
+						for r := 0; r < n; r++ {
+							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+								continue
+							}
+							c := dictCodes[r]
+							if c == excl || uint64(c) >= uDict {
+								continue
+							}
+							if err := insertDictRow(c, vs[r]); err != nil {
+								return err
+							}
+							if r&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						}
+					case dictFilterSingleIncl:
+						incl := filterCode
+						for r := 0; r < n; r++ {
+							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+								continue
+							}
+							c := dictCodes[r]
+							if c != incl {
+								continue
+							}
+							if err := insertDictRow(c, vs[r]); err != nil {
+								return err
+							}
+							if r&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						}
+					case dictFilterAll:
+						for r := 0; r < n; r++ {
+							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+								continue
+							}
+							c := dictCodes[r]
+							if uint64(c) >= uDict {
+								continue
+							}
+							if err := insertDictRow(c, vs[r]); err != nil {
+								return err
+							}
+							if r&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						}
+					default: // dictFilterLUTMode
+						for r := 0; r < n; r++ {
+							if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+								continue
+							}
+							c := dictCodes[r]
+							if uint64(c) >= uDict || filterLUT[c] == 0 {
+								continue
+							}
+							if err := insertDictRow(c, vs[r]); err != nil {
+								return err
+							}
+							if r&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+						}
+					}
+				} else if hasFastFilter {
+					for i, r := range matched {
+						if err := insertDictRow(dictCodes[r], vs[r]); err != nil {
+							return err
+						}
+						if i&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					}
+				} else {
+					for r := 0; r < n; r++ {
+						if vis != nil && !vis[r] {
+							continue
+						}
+						if err := insertDictRow(dictCodes[r], vs[r]); err != nil {
+							return err
+						}
+						if r&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -4744,8 +5713,20 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			singleResolved bool
 			singleGID      int
 			singleKH       uint64
+			codeEntriesB   []dictCodeCacheEntry
+			curGenB        uint32
+			lastResCodeB   int64
+			lastResGIDB    int
+			lastResKHB     uint64
+			hasLastResB    bool
 		)
+		if useDictLUT {
+			codeEntriesB = ws.codeCache.entries
+			curGenB = ws.codeCache.gen
+		}
 		uDict := uint64(dictLen)
+		stageB := ws.stage
+		stageLenB := &ws.stageLen
 		processRowB := func(r int) error {
 			var gid int
 			var kh uint64
@@ -4775,27 +5756,33 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					}
 				} else if useDictLUT {
 					c := dictCodes[r]
-					if c < 0 || int(c) >= dictLen {
+					if uint64(c) >= uDict {
 						gid, inserted = ws.keys.findOrInsertNull()
 						kh = ws.keys.keyHashes[gid]
 					} else {
 						rowDictCode = uint64(c)
-						ent := &ws.codeCache[c]
-						if ent.gen == ws.curCodeGen {
-							gid = int(ent.gid)
-							kh = ent.hash
+						if hasLastResB && c == lastResCodeB {
+							gid = lastResGIDB
+							kh = lastResKHB
 						} else {
-							b := dictColumnBytesAt(keyCol0, int(c))
-							kh = xxh3.Hash(b)
-							var fits bool
-							gid, inserted, fits = ws.keys.findOrInsertBytes(b, kh)
-							if !fits {
-								fallbackHit.Store(true)
-								return errUnnestEarlyStop
+							ent := &codeEntriesB[c]
+							if ent.gen == curGenB {
+								gid = int(ent.gid)
+								kh = ent.hash
+							} else {
+								b := dictColumnBytesAt(keyCol0, int(c))
+								kh = xxh3.Hash(b)
+								var fits bool
+								gid, inserted, fits = ws.keys.findOrInsertBytes(b, kh)
+								if !fits {
+									fallbackHit.Store(true)
+									return errUnnestEarlyStop
+								}
+								ent.gen = curGenB
+								ent.gid = int32(gid)
+								ent.hash = kh
 							}
-							ent.gen = ws.curCodeGen
-							ent.gid = int32(gid)
-							ent.hash = kh
+							lastResCodeB, lastResGIDB, lastResKHB, hasLastResB = c, gid, kh, true
 						}
 					}
 				} else {
@@ -4858,52 +5845,128 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					}
 				}
 				gid64 := int64(gid)
+				ph := pairHash(int64(kh), v)
 				if sc != nil {
-					slotHash := pairHash(gid64, v)
-					ci := slotHash & pairSeenCacheMask
+					ci := ph & pairSeenCacheMask
 					if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
 						return nil
 					}
 					sc.valid[ci] = 1
 					sc.pairs[ci] = pairHashKV{k: gid64, v: v}
 				}
-				pi := pairHash(int64(kh), v) >> partShift
-				return scatterPair(ws, pi, gid64, v)
+				pi := ph >> partShift
+				sn := stageLenB[pi]
+				base := int(pi) << stageShift
+				stageB[base+int(sn)] = pairHashKV{k: gid64, v: v}
+				sn++
+				if int(sn) == stageCap {
+					if err := flushStageToChunk(ws, pi, stageB[base:base+stageCap]); err != nil {
+						return err
+					}
+					sn = 0
+				}
+				stageLenB[pi] = sn
 			}
 			return nil
 		}
 
 		if useSameColDictPushdown {
 			vis := batch.Visible
-			for r := 0; r < batch.Rows; r++ {
-				if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
-					continue
-				}
-				c := dictCodes[r]
-				switch filterMode {
-				case dictFilterSingleExcl:
-					if c == filterCode || uint64(c) >= uDict {
+			switch filterMode {
+			case dictFilterSingleExcl:
+				excl := filterCode
+				for r := 0; r < batch.Rows; r++ {
+					if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
 						continue
 					}
-				case dictFilterSingleIncl:
-					if c != filterCode {
+					c := dictCodes[r]
+					if c == excl || uint64(c) >= uDict {
 						continue
 					}
-				case dictFilterAll:
-					if uint64(c) >= uDict {
-						continue
-					}
-				default:
-					if uint64(c) >= uDict || filterLUT[c] == 0 {
-						continue
-					}
-				}
-				if err := processRowB(r); err != nil {
-					return err
-				}
-				if r&1023 == 1023 {
-					if err := ctx.Err(); err != nil {
+					if err := processRowB(r); err != nil {
 						return err
+					}
+					if r&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			case dictFilterSingleIncl:
+				incl := filterCode
+				for r := 0; r < batch.Rows; r++ {
+					if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+						continue
+					}
+					if dictCodes[r] != incl {
+						continue
+					}
+					if err := processRowB(r); err != nil {
+						return err
+					}
+					if r&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			case dictFilterAll:
+				for r := 0; r < batch.Rows; r++ {
+					if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+						continue
+					}
+					if uint64(dictCodes[r]) >= uDict {
+						continue
+					}
+					if err := processRowB(r); err != nil {
+						return err
+					}
+					if r&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			default: // dictFilterLUTMode
+				if useCombinedLUT {
+					for r := 0; r < batch.Rows; r++ {
+						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+							continue
+						}
+						c := dictCodes[r]
+						if uint64(c) >= uDict {
+							continue
+						}
+						ent := &codeEntriesB[c]
+						if ent.gen == curGenB && ent.gid < 0 {
+							continue
+						}
+						if err := processRowB(r); err != nil {
+							return err
+						}
+						if r&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					}
+				} else {
+					for r := 0; r < batch.Rows; r++ {
+						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+							continue
+						}
+						c := dictCodes[r]
+						if uint64(c) >= uDict || filterLUT[c] == 0 {
+							continue
+						}
+						if err := processRowB(r); err != nil {
+							return err
+						}
+						if r&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
 					}
 				}
 			}
@@ -5778,7 +6841,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 		}
 
-		useDenseLocal := totalGroups <= 4096 && (maxMem <= 0 || int64(totalGroups)*8*int64(partWorkers) <= maxMem/8)
+		useDenseLocal := totalGroups <= 65536 && totalPairs <= math.MaxUint32 &&
+			(maxMem <= 0 || int64(totalGroups)*4*int64(partWorkers) <= maxMem/8)
 
 		for w := 0; w < partWorkers; w++ {
 			wg.Add(1)
@@ -5789,31 +6853,45 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				defer releasePairFlatSet(set, &usedMem, &heldBytes)
 
 				var (
-					localDense    []int64
+					localDense    []uint32
 					localCnt      *int32CountTable
 					localCntBytes int64
 				)
 				if useDenseLocal {
-					denseBytes := int64(totalGroups) * 8
+					denseBytes := int64(totalGroups) * 4
 					if err := addMem(denseBytes); err != nil {
 						recordErr(err)
 						return
 					}
 					localCntBytes = denseBytes
-					localDense = make([]int64, totalGroups)
+					if maxMem <= 0 {
+						localDense = acquireUint32Slab(totalGroups)
+					} else {
+						localDense = make([]uint32, totalGroups)
+					}
 				} else {
 					initCntCap := min(totalGroups, 4096)
 					if maxMem > 0 {
 						initCntCap = min(totalGroups, 64)
 					}
-					localCnt = newInt32CountTable(initCntCap)
+					localCnt = acquireInt32CountTable(initCntCap, maxMem)
 					localCntBytes = localCnt.approxBytes()
 					if err := addMem(localCntBytes); err != nil {
+						releaseInt32CountTable(localCnt)
+						localCnt = nil
 						recordErr(err)
 						return
 					}
 				}
 				defer func() {
+					if localDense != nil {
+						releaseUint32Slab(localDense)
+						localDense = nil
+					}
+					if localCnt != nil {
+						releaseInt32CountTable(localCnt)
+						localCnt = nil
+					}
 					if localCntBytes > 0 {
 						usedMem.Add(-localCntBytes)
 					}
@@ -5822,7 +6900,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					if useDenseLocal {
 						for ggid, cnt := range localDense {
 							if cnt != 0 {
-								globalDistinctCounts[ggid].Add(cnt)
+								globalDistinctCounts[ggid].Add(int64(cnt))
 								localDense[ggid] = 0
 							}
 						}

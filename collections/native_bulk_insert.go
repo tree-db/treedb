@@ -38,6 +38,9 @@ type nativeBulkUniqueCheck struct {
 // bulk producers overlap CPU work (validation, sorting, index extraction,
 // canonical WAL encoding) across cores while opening against the latest cut
 // immediately before CommitNative.
+// Optional test hook invoked immediately before spawning the async WAL encoder.
+var nativeBulkAsyncWALLaunchHook func()
+
 const (
 	nativeBulkWALPayloadPoolMaxCap    = 8 << 20
 	nativeBulkTempPoolMaxItems        = 16384
@@ -892,6 +895,9 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 						asyncWALAdmitted = peakCharge
 						asyncWALDone = make(chan struct{})
 						bufPtr := nativeBulkWALPayloadPool.Get().(*[]byte)
+						if hook := nativeBulkAsyncWALLaunchHook; hook != nil {
+							hook()
+						}
 						go func(name string, docs []commitlog.CollectionDocument, bufPtr *[]byte) {
 							defer close(asyncWALDone)
 							buf := (*bufPtr)[:0]

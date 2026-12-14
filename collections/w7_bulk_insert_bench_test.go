@@ -2,6 +2,7 @@ package collections
 
 import (
 	"fmt"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -203,11 +204,16 @@ func BenchmarkW7BulkInsert8ProducersBSONOwned(b *testing.B) {
 					}
 				}
 				totalDocs := float64(producers * waves * batchSize)
+				parentDir := b.TempDir()
 				var totalDur time.Duration
 				b.ReportAllocs()
 				b.ResetTimer()
 				for iter := 0; iter < b.N; iter++ {
 					b.StopTimer()
+					iterDir, err := os.MkdirTemp(parentDir, "iter-*")
+					if err != nil {
+						b.Fatalf("mkdirtemp: %v", err)
+					}
 					// Fresh contiguous backing per batch so OwnedNoResultIDs can take ownership cleanly.
 					batchDocs := make([][][][]byte, producers)
 					batchBacking := make([][]uint64, producers)
@@ -231,7 +237,7 @@ func BenchmarkW7BulkInsert8ProducersBSONOwned(b *testing.B) {
 							batchBacking[p][w] = uint64(cap(buf))
 						}
 					}
-					opts := treedb.OptionsForSemantic(prof.profile, b.TempDir())
+					opts := treedb.OptionsForSemantic(prof.profile, iterDir)
 					opts.BackgroundCheckpointInterval = -1
 					opts.BackgroundCheckpointIdleDuration = -1
 					owner, err := treedb.Open(opts)
@@ -293,6 +299,9 @@ func BenchmarkW7BulkInsert8ProducersBSONOwned(b *testing.B) {
 					}
 					_ = mgr.Close()
 					_ = owner.Close()
+					if err := os.RemoveAll(iterDir); err != nil {
+						b.Fatalf("remove iter dir: %v", err)
+					}
 				}
 				if totalDur > 0 {
 					b.ReportMetric((totalDocs*float64(b.N))/totalDur.Seconds(), "docs/s")

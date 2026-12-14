@@ -706,6 +706,18 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			lease.Close()
 		}
 	}()
+	afterCommit := t.beforeDurableWait
+	t.beforeDurableWait = nil
+	releaseAfterCommit := func() {
+		if afterCommit != nil {
+			fn := afterCommit
+			afterCommit = nil
+			fn()
+		}
+	}
+	if afterCommit != nil {
+		defer releaseAfterCommit()
+	}
 	if t.failure != nil {
 		return t.failure
 	}
@@ -868,6 +880,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		plan.changes = make([]nativeJSONPrimaryChange, t.count)
 	}
 	defer func(p *nativeJSONLogicalGroup) {
+		releaseAfterCommit()
 		// CommitNative and its finalizer are synchronous. Accepted sparse
 		// custody owns its replacement descriptors; this temporary ancestor
 		// belongs only to preparation. Drop borrowed aliases before refund,
@@ -884,34 +897,15 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			resultErr = errors.Join(resultErr, cleanupErr)
 		}
 	}(plan)
-	afterCommit := t.beforeDurableWait
-	t.beforeDurableWait = nil
-	if afterCommit != nil {
-		defer func() {
-			if afterCommit != nil {
-				fn := afterCommit
-				afterCommit = nil
-				fn()
-			}
-		}()
-	}
 	var beforeDurableWait func()
 	if afterCommit != nil {
 		if t.db != nil && t.db.NativeCommandWALGroupCommitActive() {
 			beforeDurableWait = func() {
 				t.releaseStageBuffersBeforeDurableWait()
-				if fn := afterCommit; fn != nil {
-					afterCommit = nil
-					fn()
-				}
+				releaseAfterCommit()
 			}
 		} else {
-			beforeDurableWait = func() {
-				if fn := afterCommit; fn != nil {
-					afterCommit = nil
-					fn()
-				}
-			}
+			beforeDurableWait = releaseAfterCommit
 		}
 	}
 	var prebuiltEffects *txnhistory.PrebuiltEffects
@@ -1053,11 +1047,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			coord.liveDocCount.endMutationNoop()
 		}
 	}
-	if afterCommit != nil {
-		fn := afterCommit
-		afterCommit = nil
-		fn()
-	}
+	releaseAfterCommit()
 	if journal != nil && journal.requested {
 		journal.completion = result.Journal
 	}

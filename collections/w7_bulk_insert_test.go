@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -383,12 +384,16 @@ func TestW7BulkInsertConcurrentModesUniqueConflictAndStatsNoAliasing(t *testing.
 					}
 				}(p)
 			}
+			var dropErr, createErr error
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				<-start
-				_, _ = mgr.DropCollection("w7_aba")
-				_, _ = mgr.CreateCollection(&CollectionMeta{
+				_, dropErr = mgr.DropCollection("w7_aba")
+				if dropErr != nil {
+					return
+				}
+				_, createErr = mgr.CreateCollection(&CollectionMeta{
 					Name:    "w7_aba",
 					Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
 					Indexes: w7BulkInsertIndexDefs(2),
@@ -396,9 +401,76 @@ func TestW7BulkInsertConcurrentModesUniqueConflictAndStatsNoAliasing(t *testing.
 			}()
 			close(start)
 			wg.Wait()
+			if dropErr != nil {
+				t.Fatalf("drop w7_aba: %v", dropErr)
+			}
+			if createErr != nil {
+				t.Fatalf("recreate w7_aba: %v", createErr)
+			}
 			for p, err := range errs {
 				if err != nil {
 					t.Fatalf("producer %d unexpected error during catalog ABA: %v", p, err)
+				}
+			}
+
+			// Deterministic catalog-ABA check: prepare a preimage against an old
+			// incarnation, drop & recreate the collection, assert stale commits fail,
+			// and verify none of the stale IDs appear in the replacement collection.
+			_, detMgr, oldCol := w7BulkInsertOpenTestCollection(t, prof.profile, "w7_aba_det", w7BulkInsertIndexDefs(1), 0)
+			staleIDs, staleDocs, _ := w7BulkInsertBuild37FieldBSONDocs(t, 999, 16)
+			pre, err := prepareNativeBulkInsertPreimageOwned(oldCol.nativeJSON, "w7_aba_det", staleIDs, staleDocs, false, true, false, 0)
+			if err != nil || pre == nil {
+				t.Fatalf("prepare stale preimage: pre=%v err=%v", pre, err)
+			}
+			if _, err := detMgr.DropCollection("w7_aba_det"); err != nil {
+				pre.Close()
+				t.Fatalf("drop w7_aba_det: %v", err)
+			}
+			if _, err := detMgr.CreateCollection(&CollectionMeta{
+				Name:    "w7_aba_det",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+				Indexes: w7BulkInsertIndexDefs(2),
+			}); err != nil {
+				pre.Close()
+				t.Fatalf("recreate w7_aba_det: %v", err)
+			}
+			// commitBulkInsertAttempt closes pre via defer.
+			_, _, commitErr := oldCol.nativeJSON.commitBulkInsertAttempt(
+				oldCol.collectionSchemaCoordinator(),
+				"w7_aba_det",
+				oldCol.nativeIncarnation,
+				staleIDs,
+				staleDocs,
+				pre,
+				0,
+				nil,
+				false,
+				nil,
+				nil,
+				nil,
+				true,
+				nil,
+			)
+			if !errors.Is(commitErr, ErrCollectionNotFound) {
+				t.Fatalf("expected ErrCollectionNotFound for stale preimage commit, got %v", commitErr)
+			}
+			if err := oldCol.InsertBatchValidatedBSONNoResultIDs(staleIDs, staleDocs); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("expected ErrCollectionNotFound for stale handle insert, got %v", err)
+			}
+			newCol, err := detMgr.OpenCollection("w7_aba_det")
+			if err != nil {
+				t.Fatalf("open replacement w7_aba_det: %v", err)
+			}
+			count, err := newCol.CountDocuments(context.Background(), DocumentFilter{}, CountOptions{})
+			if err != nil {
+				t.Fatalf("count replacement w7_aba_det: %v", err)
+			}
+			if count.Count != 0 {
+				t.Fatalf("replacement collection count=%d want 0 (stale IDs leaked)", count.Count)
+			}
+			for _, id := range staleIDs {
+				if _, _, found, err := newCol.GetIntoWithFormat(id, nil); err != nil || found {
+					t.Fatalf("stale id %q expected absent in replacement, got found=%v err=%v", id, found, err)
 				}
 			}
 		})
@@ -417,17 +489,30 @@ func TestW7BulkInsertAsyncWALEarlyErrorDocsLifetimeAndCapacityRefusal(t *testing
 		{name: "durable", profile: treedb.ProfileCommandWALDurable},
 	} {
 		t.Run(prof.name+"/intra_batch_unique_conflict_after_async_wal_launch", func(t *testing.T) {
+			if runtime.GOMAXPROCS(0) < 2 {
+				t.Skip("async WAL launch requires GOMAXPROCS >= 2")
+			}
 			indexes := []IndexDefinition{
 				{Name: "code_u", Field: "code", ValueType: IndexValueBSONOrderedV2, Unique: true},
 			}
 			_, _, col := w7BulkInsertOpenTestCollection(t, prof.profile, "w7_async_err", indexes, 0)
+			var launches atomic.Int64
+			prevHook := nativeBulkAsyncWALLaunchHook
+			nativeBulkAsyncWALLaunchHook = func() {
+				launches.Add(1)
+			}
+			t.Cleanup(func() {
+				nativeBulkAsyncWALLaunchHook = prevHook
+			})
 			const n = 300
+			const goroutines = 4
+			const iters = 5
 			var wg sync.WaitGroup
-			for g := 0; g < 4; g++ {
+			for g := 0; g < goroutines; g++ {
 				wg.Add(1)
 				go func(gid int) {
 					defer wg.Done()
-					for iter := 0; iter < 5; iter++ {
+					for iter := 0; iter < iters; iter++ {
 						ids := make([][]byte, n)
 						docs := make([][]byte, n)
 						for i := 0; i < n; i++ {
@@ -458,55 +543,135 @@ func TestW7BulkInsertAsyncWALEarlyErrorDocsLifetimeAndCapacityRefusal(t *testing
 				}(g)
 			}
 			wg.Wait()
+			if got := launches.Load(); got != goroutines*iters {
+				t.Fatalf("expected %d async WAL goroutine launches on failing batches, got %d", goroutines*iters, got)
+			}
 		})
 
 		t.Run(prof.name+"/precollapsed_capacity_barrier_flag", func(t *testing.T) {
-			// Verify hasCapacityBarrierKnown preserves validateWriteEffects when
-			// totalEffects > txnhistory.MaxJournalCapacity.
-			// With 3 indexes (4 effects/doc), MaxJournalCapacity/4 + 16 docs triggers pre-collapse.
-			indexes := w7BulkInsertIndexDefs(3)
-			_, _, col := w7BulkInsertOpenTestCollection(t, prof.profile, "w7_barrier", indexes, 0)
-			n := txnhistory.MaxJournalCapacity/4 + 32
-			if n > 8192 {
-				n = 8192
-			}
-			ids := make([][]byte, n)
-			docs := make([][]byte, n)
-			for i := 0; i < n; i++ {
-				id := fmt.Sprintf("bar-%06d", i)
-				ids[i] = []byte(id)
-				raw, err := bson.Marshal(bson.D{
-					{Key: "_id", Value: id},
-					{Key: "age", Value: int64(20 + i%50)},
-					{Key: "country", Value: "US"},
-					{Key: "score", Value: int64(i)},
-				})
-				if err != nil {
-					t.Fatalf("marshal: %v", err)
+			// Verify hasCapacityBarrierKnown preserves ValidateWriteEffects when
+			// totalEffects > txnhistory.MaxJournalCapacity (65,536).
+			// With 16 secondary indexes (17 effects/doc), n = MaxJournalCapacity/17 + 16
+			// crosses the pre-collapse threshold cleanly (~3,871 docs, >65,536 effects).
+			const numIndexes = 16
+			indexes := make([]IndexDefinition, numIndexes)
+			for i := 0; i < numIndexes; i++ {
+				field := fmt.Sprintf("f%02d", i)
+				indexes[i] = IndexDefinition{
+					Name:      field + "_1",
+					Field:     field,
+					ValueType: IndexValueBSONOrderedV2,
 				}
-				docs[i] = raw
 			}
-			pre, err := prepareNativeBulkInsertPreimageOwned(col.nativeJSON, "w7_barrier", ids, docs, false, true, false, 0)
-			if err != nil {
-				t.Fatalf("prepare preimage: %v", err)
+			_, _, col := w7BulkInsertOpenTestCollection(t, prof.profile, "w7_barrier", indexes, 0)
+			effectsPerDoc := 1 + numIndexes
+			n := txnhistory.MaxJournalCapacity/effectsPerDoc + 16
+			if n*effectsPerDoc <= txnhistory.MaxJournalCapacity {
+				t.Fatalf("test sizing bug: n*effectsPerDoc=%d <= MaxJournalCapacity=%d", n*effectsPerDoc, txnhistory.MaxJournalCapacity)
 			}
-			if pre == nil {
-				t.Fatalf("expected non-nil preimage")
+			buildBatch := func(prefix string) ([][]byte, [][]byte) {
+				ids := make([][]byte, n)
+				docs := make([][]byte, n)
+				for i := 0; i < n; i++ {
+					id := fmt.Sprintf("%s-%06d", prefix, i)
+					ids[i] = []byte(id)
+					doc := make(bson.D, 0, numIndexes+1)
+					doc = append(doc, bson.E{Key: "_id", Value: id})
+					for k := 0; k < numIndexes; k++ {
+						doc = append(doc, bson.E{Key: fmt.Sprintf("f%02d", k), Value: int64(i*numIndexes + k)})
+					}
+					raw, err := bson.Marshal(doc)
+					if err != nil {
+						t.Fatalf("marshal: %v", err)
+					}
+					docs[i] = raw
+				}
+				return ids, docs
 			}
-			wantBarrier := n*4 > txnhistory.MaxJournalCapacity
-			if !pre.hasCapacityBarrierKnown || pre.hasCapacityBarrier != wantBarrier {
-				pre.Close()
-				t.Fatalf("hasCapacityBarrierKnown=%v hasCapacityBarrier=%v want=%v (n=%d maxCap=%d)",
-					pre.hasCapacityBarrierKnown, pre.hasCapacityBarrier, wantBarrier, n, txnhistory.MaxJournalCapacity)
+			makeSingleDoc := func(id string, baseVal int64) ([]byte, []byte) {
+				doc := make(bson.D, 0, numIndexes+1)
+				doc = append(doc, bson.E{Key: "_id", Value: id})
+				for k := 0; k < numIndexes; k++ {
+					doc = append(doc, bson.E{Key: fmt.Sprintf("f%02d", k), Value: baseVal + int64(k)})
+				}
+				raw, err := bson.Marshal(doc)
+				if err != nil {
+					t.Fatalf("marshal single: %v", err)
+				}
+				return []byte(id), raw
 			}
-			pre.Close()
 
-			if err := col.InsertBatchValidatedBSONNoResultIDs(ids, docs); err != nil {
-				t.Fatalf("insert barrier batch: %v", err)
+			// 1. Disjoint concurrent commit between begin/attach and CommitNative
+			// advances logical sequence so COW publication invokes ValidateWriteEffects;
+			// because the write sets are disjoint, pre-collapsed validation must succeed
+			// instead of triggering a false namespace-wide CapacityBarrierEffect conflict.
+			ids1, docs1 := buildBatch("bar1")
+			pre1, err := prepareNativeBulkInsertPreimageOwned(col.nativeJSON, "w7_barrier", ids1, docs1, false, true, false, 0)
+			if err != nil || pre1 == nil {
+				t.Fatalf("prepare pre1: pre=%v err=%v", pre1, err)
 			}
-			// Re-inserting one conflicting doc must still fail with ErrDocumentExists.
-			if err := col.InsertBatchValidatedBSONNoResultIDs(ids[:2], docs[:2]); !errors.Is(err, ErrDocumentExists) {
-				t.Fatalf("expected ErrDocumentExists, got %v", err)
+			defer pre1.Close()
+			if !pre1.hasCapacityBarrierKnown || !pre1.hasCapacityBarrier {
+				t.Fatalf("expected hasCapacityBarrierKnown=true && hasCapacityBarrier=true, got known=%v barrier=%v (n=%d effects=%d maxCap=%d)",
+					pre1.hasCapacityBarrierKnown, pre1.hasCapacityBarrier, n, len(pre1.effects), txnhistory.MaxJournalCapacity)
+			}
+			if pre1.prebuiltEffects != nil {
+				t.Fatalf("expected prebuiltEffects=nil when hasCapacityBarrier=true")
+			}
+
+			tx1, err := col.nativeJSON.beginPreparedPooled("w7_barrier")
+			if err != nil {
+				t.Fatalf("begin tx1: %v", err)
+			}
+			attached, err := tx1.attachNativeBulkInsertPreimage(pre1, nil)
+			if err != nil || !attached {
+				_ = tx1.releasePooled()
+				t.Fatalf("attach pre1: attached=%v err=%v", attached, err)
+			}
+			// Advance logical sequence with a disjoint document before committing tx1.
+			disjointID, disjointDoc := makeSingleDoc("disjoint-seq-bump", 900000000)
+			if err := col.InsertBatchValidatedBSONNoResultIDs([][]byte{disjointID}, [][]byte{disjointDoc}); err != nil {
+				_ = tx1.releasePooled()
+				t.Fatalf("disjoint concurrent insert: %v", err)
+			}
+			err = tx1.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+			releaseErr := tx1.releasePooled()
+			if err != nil || releaseErr != nil {
+				t.Fatalf("disjoint pre-collapsed commit failed (ValidateWriteEffects not wired?): commit=%v release=%v", err, releaseErr)
+			}
+
+			// 2. Overlapping concurrent commit between begin/attach and CommitNative
+			// must be rejected by ValidateWriteEffects with ErrConcurrentModification.
+			ids2, docs2 := buildBatch("bar2")
+			pre2, err := prepareNativeBulkInsertPreimageOwned(col.nativeJSON, "w7_barrier", ids2, docs2, false, true, false, 0)
+			if err != nil || pre2 == nil {
+				t.Fatalf("prepare pre2: pre=%v err=%v", pre2, err)
+			}
+			defer pre2.Close()
+			if !pre2.hasCapacityBarrierKnown || !pre2.hasCapacityBarrier {
+				t.Fatalf("expected pre2 hasCapacityBarrier=true, got known=%v barrier=%v", pre2.hasCapacityBarrierKnown, pre2.hasCapacityBarrier)
+			}
+			tx2, err := col.nativeJSON.beginPreparedPooled("w7_barrier")
+			if err != nil {
+				t.Fatalf("begin tx2: %v", err)
+			}
+			attached, err = tx2.attachNativeBulkInsertPreimage(pre2, nil)
+			if err != nil || !attached {
+				_ = tx2.releasePooled()
+				t.Fatalf("attach pre2: attached=%v err=%v", attached, err)
+			}
+			// Commit one overlapping primary key before tx2 commits.
+			if err := col.InsertBatchValidatedBSONNoResultIDs([][]byte{ids2[0]}, [][]byte{docs2[0]}); err != nil {
+				_ = tx2.releasePooled()
+				t.Fatalf("overlapping concurrent insert: %v", err)
+			}
+			err = tx2.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+			releaseErr = tx2.releasePooled()
+			if releaseErr != nil {
+				t.Fatalf("tx2 releasePooled: %v", releaseErr)
+			}
+			if !errors.Is(err, backenddb.ErrConcurrentModification) {
+				t.Fatalf("expected ErrConcurrentModification for overlapping pre-collapsed commit, got %v", err)
 			}
 		})
 

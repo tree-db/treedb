@@ -1143,16 +1143,16 @@ func TestCollectionGetManyViewParity(t *testing.T) {
 				errCh := make(chan error, 8)
 				ctx := context.Background()
 
-				// Concurrent writers mutating, inserting, deleting, and periodically flushing.
+				// Concurrent writers mutating, deleting, and reinserting each key in turn.
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
 					defer stop.Store(true)
 					for iter := 0; iter < 120; iter++ {
-						idx := iter % numKeys
+						idx := (iter / 3) % numKeys
 						id := seedIDs[idx]
-						switch iter % 4 {
-						case 0, 1:
+						switch iter % 3 {
+						case 0:
 							doc := []byte(fmt.Sprintf(`{"_id":%q,"v":%d}`, string(id), 1000+iter))
 							if _, _, err := col.Update(id, func([]byte) ([]byte, bool, error) {
 								return doc, true, nil
@@ -1160,19 +1160,21 @@ func TestCollectionGetManyViewParity(t *testing.T) {
 								errCh <- fmt.Errorf("writer Update(%s): %w", id, err)
 								return
 							}
-						case 2:
-							if _, err := col.DeleteDocument(id); err != nil {
+						case 1:
+							deleted, err := col.DeleteDocument(id)
+							if err != nil {
 								errCh <- fmt.Errorf("writer Delete(%s): %w", id, err)
 								return
 							}
-						case 3:
+							if !deleted {
+								errCh <- fmt.Errorf("writer Delete(%s): expected existing document", id)
+								return
+							}
+						case 2:
 							doc := []byte(fmt.Sprintf(`{"_id":%q,"v":%d}`, string(id), 2000+iter))
 							if _, err := col.InsertBatch([][]byte{id}, [][]byte{doc}); err != nil {
-								// Ignore duplicate-key if still present from prior iteration.
-								if !errors.Is(err, ErrDocumentExists) {
-									errCh <- fmt.Errorf("writer Insert(%s): %w", id, err)
-									return
-								}
+								errCh <- fmt.Errorf("writer Insert(%s): %w", id, err)
+								return
 							}
 						}
 					}
@@ -1480,4 +1482,142 @@ func BenchmarkCollectionGetManyView(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestCollectionGetManyViewRLSPredicateIsolationAndPostEvalCancel(t *testing.T) {
+	t.Run("read_predicate_mutates_and_retains_slices", func(t *testing.T) {
+		for _, native := range []bool{false, true} {
+			name := "legacy"
+			if native {
+				name = "native"
+			}
+			t.Run(name, func(t *testing.T) {
+				var (
+					mgr     *CollectionManager
+					cleanup func()
+				)
+				if native {
+					_, mgr, cleanup = cbGetManyOpenNativeManager(t)
+				} else {
+					_, mgr, cleanup = cbGetManyOpenLegacyManager(t)
+				}
+				defer cleanup()
+
+				if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rls_iso"}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				col, err := mgr.OpenCollection("rls_iso")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				docs := map[string]string{
+					"k1": `{"_id":"k1","tenant_id":"t1","payload":"alpha-111"}`,
+					"k2": `{"_id":"k2","tenant_id":"t1","payload":"bravo-222"}`,
+					"k3": `{"_id":"k3","tenant_id":"t1","payload":"charlie-333"}`,
+				}
+				for id, body := range docs {
+					if _, err := col.Insert([]byte(id), []byte(body)); err != nil {
+						t.Fatalf("Insert(%s): %v", id, err)
+					}
+				}
+
+				var retained [][]byte
+				var retainedCopies []string
+				col.SetRLSPolicy(RLSPolicy{
+					Enabled: true,
+					ReadPredicate: func(_ context.Context, _ Principal, doc []byte) (bool, error) {
+						// Mutate the slice handed to ReadPredicate and retain it across rows.
+						if len(doc) > 0 {
+							doc[0] = 'X'
+						}
+						retained = append(retained, doc)
+						retainedCopies = append(retainedCopies, string(doc))
+						return true, nil
+					},
+				})
+
+				ctx := WithPrincipal(context.Background(), Principal{TenantID: "t1"})
+				ids := [][]byte{[]byte("k1"), []byte("k2"), []byte("k3")}
+				got := make(map[string]string, len(ids))
+				if err := col.GetManyView(ctx, ids, func(_ int, id, doc []byte, found bool) error {
+					if !found {
+						return fmt.Errorf("expected %s to be found", id)
+					}
+					got[string(id)] = string(doc)
+					return nil
+				}); err != nil {
+					t.Fatalf("GetManyView: %v", err)
+				}
+				for id, want := range docs {
+					if got[id] != want {
+						t.Fatalf("callback doc[%s] corrupted by ReadPredicate mutation: got=%q want=%q", id, got[id], want)
+					}
+				}
+				if len(retained) != len(ids) {
+					t.Fatalf("retained predicate slices=%d want %d", len(retained), len(ids))
+				}
+				for i := range retained {
+					if string(retained[i]) != retainedCopies[i] {
+						t.Fatalf("retained predicate slice[%d] overwritten by subsequent row: got=%q want=%q", i, string(retained[i]), retainedCopies[i])
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("cancel_during_read_predicate_skips_callback", func(t *testing.T) {
+		for _, native := range []bool{false, true} {
+			name := "legacy"
+			if native {
+				name = "native"
+			}
+			t.Run(name, func(t *testing.T) {
+				var (
+					mgr     *CollectionManager
+					cleanup func()
+				)
+				if native {
+					_, mgr, cleanup = cbGetManyOpenNativeManager(t)
+				} else {
+					_, mgr, cleanup = cbGetManyOpenLegacyManager(t)
+				}
+				defer cleanup()
+
+				if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rls_cancel"}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				col, err := mgr.OpenCollection("rls_cancel")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				if _, err := col.Insert([]byte("k1"), []byte(`{"_id":"k1","tenant_id":"t1"}`)); err != nil {
+					t.Fatalf("Insert: %v", err)
+				}
+
+				baseCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ctx := WithPrincipal(baseCtx, Principal{TenantID: "t1"})
+
+				col.SetRLSPolicy(RLSPolicy{
+					Enabled: true,
+					ReadPredicate: func(_ context.Context, _ Principal, _ []byte) (bool, error) {
+						cancel()
+						return true, nil
+					},
+				})
+
+				callbacks := 0
+				err = col.GetManyView(ctx, [][]byte{[]byte("k1")}, func(_ int, _, _ []byte, _ bool) error {
+					callbacks++
+					return nil
+				})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("GetManyView err=%v want context.Canceled", err)
+				}
+				if callbacks != 0 {
+					t.Fatalf("expected 0 callbacks after predicate canceled ctx, got %d", callbacks)
+				}
+			})
+		}
+	})
 }

@@ -1103,8 +1103,32 @@ func (b *Builder) finishInternalPrefix() bool {
 }
 
 func (b *Builder) releaseInternalPrefixScratch() {
-	b.internalPrefixEntries = b.internalPrefixEntries[:0]
-	b.internalPrefixFiles = b.internalPrefixFiles[:0]
+	if b.internalPrefixEntriesH != nil {
+		if cap(b.internalPrefixEntries) <= internalPrefixEntriesPoolMaxCap {
+			clear(b.internalPrefixEntries)
+			b.internalPrefixEntriesH.entries = b.internalPrefixEntries[:0]
+		} else {
+			b.internalPrefixEntriesH.entries = nil
+		}
+		internalPrefixEntriesPool.Put(b.internalPrefixEntriesH)
+		b.internalPrefixEntriesH = nil
+	} else if len(b.internalPrefixEntries) > 0 {
+		clear(b.internalPrefixEntries)
+	}
+	b.internalPrefixEntries = nil
+
+	if b.internalPrefixFilesH != nil {
+		if cap(b.internalPrefixFiles) <= internalPrefixFilesPoolMaxCap {
+			clear(b.internalPrefixFiles)
+			b.internalPrefixFilesH.files = b.internalPrefixFiles[:0]
+		} else {
+			b.internalPrefixFilesH.files = nil
+		}
+		internalPrefixFilesPool.Put(b.internalPrefixFilesH)
+		b.internalPrefixFilesH = nil
+	}
+	b.internalPrefixFiles = nil
+
 	b.internalPrefixStreamBytes = 0
 	b.internalPrefixState = internalPrefixChildDecodeState{}
 	b.releaseInternalBaseDeltaScratch()

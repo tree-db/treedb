@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/adaptive"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/zipper"
 )
 
@@ -187,8 +187,13 @@ func (db *DB) newBatchWithReserveHint(reserveHint int) batch.Interface {
 	if reserveHint < 0 {
 		reserveHint = 0
 	}
-	internal := batch.New(db.valueLogManager, threshold)
-	if threshold > 0 {
+	var internal *batch.Batch
+	if reserveHint >= batch.StrongLargeEntryBatchMinCap {
+		internal = batch.AcquireRetainingLargeEntries(db.valueLogManager, threshold)
+	} else {
+		internal = batch.New(db.valueLogManager, threshold)
+	}
+	if threshold > 0 && len(domains) > 0 {
 		internal.SetInlineThresholdResolver(func(key []byte) int {
 			return resolveBatchInlineThresholdForKey(threshold, key, domains)
 		})

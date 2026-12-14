@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/engine/page"
 )
@@ -515,5 +517,273 @@ func TestInternalChildCursor_MatchesGetInternalChildRef(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBuilderInternalPrefixPoolsScratchAndClearsKeyAliases(t *testing.T) {
+	opts := BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalBaseDelta:         true, // Must NOT borrow internalBaseEntriesPool when prefix compression is enabled.
+		InternalCompactChildRefs:  true,
+	}
+
+	buf1 := make([]byte, page.PageSize)
+	b := NewBuilderWithOptions(buf1, page.PageTypeInternal, opts)
+	defer b.ReleaseScratch()
+	b.SetPageID(101)
+
+	if b.internalBaseEntriesH != nil || b.internalBaseEntries != nil {
+		t.Fatalf("InternalPrefixCompression builder erroneously borrowed internalBaseEntriesPool (h=%p cap=%d)", b.internalBaseEntriesH, cap(b.internalBaseEntries))
+	}
+	if cap(b.internalPrefixEntries) == 0 {
+		t.Fatalf("expected internalPrefixEntries to be pre-borrowed from pool, got cap=0")
+	}
+	if cap(b.internalPrefixFiles) == 0 {
+		t.Fatalf("expected internalPrefixFiles to be pre-borrowed from pool, got cap=0")
+	}
+
+	const count = 64
+	keys1 := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		k := []byte(fmt.Sprintf("tenant-a/users/profile-%06d", i))
+		keys1[i] = k
+		ref := page.LeafLogChildRef(page.LogRecordRef{
+			FileID:           uint32(10 + (i / 16)),
+			Offset:           uint64((i + 1) * 4096),
+			RecordLengthHint: 4096,
+		})
+		if err := b.AddInternalChildRef(k, ref); err != nil {
+			t.Fatalf("build 1 AddInternalChildRef(%d): %v", i, err)
+		}
+	}
+
+	capturedEntries := b.internalPrefixEntries[:len(b.internalPrefixEntries)]
+	entriesPtr1 := unsafe.SliceData(b.internalPrefixEntries)
+	filesPtr1 := unsafe.SliceData(b.internalPrefixFiles)
+
+	n1 := b.Finish()
+
+	for i, e := range capturedEntries {
+		if e.key != nil || e.ref != (page.ChildRef{}) {
+			t.Fatalf("Finish() did not clear internalPrefixEntries[%d] (arena alias leak): %+v", i, e)
+		}
+	}
+	if b.internalPrefixEntries != nil || b.internalPrefixFiles != nil || b.internalBaseArena != nil {
+		t.Fatalf("Finish() left scratch slices attached: entries=%v files=%v arena=%v",
+			b.internalPrefixEntries != nil, b.internalPrefixFiles != nil, b.internalBaseArena != nil)
+	}
+
+	// Build subsequent pages on the same builder with completely different keys;
+	// backing slices must be reused from the pool (retry across a few cycles
+	// because Go's -race detector intentionally drops ~25% of sync.Pool.Put calls)
+	// and neither page may alias the other.
+	buf2 := make([]byte, page.PageSize)
+	keys2 := make([][]byte, count)
+	var n2 *Node
+	reusedEntries := false
+	reusedFiles := false
+	prevEntriesPtr := entriesPtr1
+	prevFilesPtr := filesPtr1
+	for attempt := 0; attempt < 16; attempt++ {
+		b.ResetWithOptions(buf2, page.PageTypeInternal, opts)
+		b.SetPageID(uint64(102 + attempt))
+
+		if b.internalBaseEntriesH != nil || b.internalBaseEntries != nil {
+			t.Fatalf("reset InternalPrefixCompression builder erroneously borrowed internalBaseEntriesPool")
+		}
+		if cap(b.internalPrefixEntries) == 0 || cap(b.internalPrefixFiles) == 0 {
+			t.Fatalf("expected pooled internalPrefixEntries/Files on reset, got caps=%d/%d",
+				cap(b.internalPrefixEntries), cap(b.internalPrefixFiles))
+		}
+		curEntriesPtr := unsafe.SliceData(b.internalPrefixEntries[:1])
+		curFilesPtr := unsafe.SliceData(b.internalPrefixFiles[:1])
+		if curEntriesPtr == prevEntriesPtr {
+			reusedEntries = true
+		}
+		if curFilesPtr == prevFilesPtr {
+			reusedFiles = true
+		}
+
+		for i := 0; i < count; i++ {
+			k := []byte(fmt.Sprintf("tenant-z/orders/invoice-%02d-%06d", attempt, i))
+			keys2[i] = k
+			ref := page.LeafLogChildRef(page.LogRecordRef{
+				FileID:           uint32(50 + (i / 16)),
+				Offset:           uint64((i + 1) * 8192),
+				RecordLengthHint: 2048,
+			})
+			if err := b.AddInternalChildRef(k, ref); err != nil {
+				t.Fatalf("build 2 attempt %d AddInternalChildRef(%d): %v", attempt, i, err)
+			}
+		}
+		prevEntriesPtr = unsafe.SliceData(b.internalPrefixEntries)
+		prevFilesPtr = unsafe.SliceData(b.internalPrefixFiles)
+		n2 = b.Finish()
+		if reusedEntries && reusedFiles {
+			break
+		}
+	}
+	if !reusedEntries {
+		t.Fatalf("expected internalPrefixEntries backing slice to be reused across ResetWithOptions")
+	}
+	if !reusedFiles {
+		t.Fatalf("expected internalPrefixFiles backing slice to be reused across ResetWithOptions")
+	}
+
+	for i := 0; i < count; i++ {
+		got1, _, err := n1.GetInternalEntryRefView(uint16(i))
+		if err != nil {
+			t.Fatalf("n1.GetInternalEntryRefView(%d): %v", i, err)
+		}
+		if !bytes.Equal(got1, keys1[i]) {
+			t.Fatalf("n1 key[%d] = %q want %q", i, got1, keys1[i])
+		}
+		got2, _, err := n2.GetInternalEntryRefView(uint16(i))
+		if err != nil {
+			t.Fatalf("n2.GetInternalEntryRefView(%d): %v", i, err)
+		}
+		if !bytes.Equal(got2, keys2[i]) {
+			t.Fatalf("n2 key[%d] = %q want %q", i, got2, keys2[i])
+		}
+	}
+}
+
+func TestBuilderInternalPrefixConcurrentResetAndFinish(t *testing.T) {
+	const (
+		goroutines = 8
+		iters      = 32
+	)
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := 0; g < goroutines; g++ {
+		go func(id int) {
+			defer wg.Done()
+			buf := make([]byte, page.PageSize)
+			var b Builder
+			defer b.ReleaseScratch()
+			for iter := 0; iter < iters; iter++ {
+				if (id+iter)%3 == 0 {
+					// Mix in InternalBaseDelta-only builds to test pool separation.
+					b.ResetWithOptions(buf, page.PageTypeInternal, BuilderOptions{
+						InternalBaseDelta: true,
+					})
+					b.SetPageID(uint64(id*1000 + iter))
+					for i := 0; i < 32; i++ {
+						k := []byte(fmt.Sprintf("bd-%02d-%03d-%04d", id, iter, i))
+						if err := b.AddInternalChildRef(k, page.PageChildRef(uint64(100+i))); err != nil {
+							t.Errorf("baseDelta AddInternalChildRef: %v", err)
+							return
+						}
+					}
+					n := b.Finish()
+					if n.Count() != 32 {
+						t.Errorf("baseDelta count=%d want 32", n.Count())
+						return
+					}
+					continue
+				}
+
+				b.ResetWithOptions(buf, page.PageTypeInternal, BuilderOptions{
+					InternalPrefixCompression: true,
+					InternalBaseDelta:         true,
+					InternalCompactChildRefs:  iter%2 == 0,
+				})
+				b.SetPageID(uint64(id*1000 + iter))
+				for i := 0; i < 48; i++ {
+					k := []byte(fmt.Sprintf("pfx-%02d-%03d/item-%04d", id, iter, i))
+					ref := page.LeafLogChildRef(page.LogRecordRef{
+						FileID:           uint32(1 + (i % 4)),
+						Offset:           uint64((i + 1) * 4096),
+						RecordLengthHint: 4096,
+					})
+					if err := b.AddInternalChildRef(k, ref); err != nil {
+						t.Errorf("prefix AddInternalChildRef: %v", err)
+						return
+					}
+				}
+				n := b.Finish()
+				if n.Count() != 48 {
+					t.Errorf("prefix count=%d want 48", n.Count())
+					return
+				}
+				got, _, err := n.GetInternalEntryRefView(47)
+				want := fmt.Sprintf("pfx-%02d-%03d/item-%04d", id, iter, 47)
+				if err != nil || string(got) != want {
+					t.Errorf("prefix key[47]=%q err=%v want %q", got, err, want)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestBuilderInternalPrefixScratchBoundsOversizedCapacity(t *testing.T) {
+	// Entries capacity cap
+	for _, capacity := range []int{internalPrefixEntriesPoolMaxCap, internalPrefixEntriesPoolMaxCap + 1} {
+		h := &internalPrefixEntriesHandle{}
+		entries := make([]internalPrefixEntry, 1, capacity)
+		entries[0] = internalPrefixEntry{key: []byte("alias-key"), ref: page.PageChildRef(7)}
+		b := &Builder{
+			internalPrefixEntriesH: h,
+			internalPrefixEntries:  entries,
+		}
+		b.releaseInternalPrefixScratch()
+
+		if capacity > internalPrefixEntriesPoolMaxCap {
+			if h.entries != nil {
+				t.Fatalf("oversized internalPrefixEntries cap=%d remained reachable from pooled handle", cap(h.entries))
+			}
+		} else {
+			if cap(h.entries) != capacity || len(h.entries) != 0 {
+				t.Fatalf("eligible internalPrefixEntries len=%d cap=%d want len=0 cap=%d", len(h.entries), cap(h.entries), capacity)
+			}
+			if entries[0].key != nil || entries[0].ref != (page.ChildRef{}) {
+				t.Fatalf("eligible internalPrefixEntries[0] not cleared before pooling: %+v", entries[0])
+			}
+		}
+	}
+
+	// Files capacity cap
+	for _, capacity := range []int{internalPrefixFilesPoolMaxCap, internalPrefixFilesPoolMaxCap + 1} {
+		h := &internalPrefixFilesHandle{}
+		files := make([]uint32, 1, capacity)
+		files[0] = 42
+		b := &Builder{
+			internalPrefixFilesH: h,
+			internalPrefixFiles:  files,
+		}
+		b.releaseInternalPrefixScratch()
+
+		if capacity > internalPrefixFilesPoolMaxCap {
+			if h.files != nil {
+				t.Fatalf("oversized internalPrefixFiles cap=%d remained reachable from pooled handle", cap(h.files))
+			}
+		} else {
+			if cap(h.files) != capacity || len(h.files) != 0 {
+				t.Fatalf("eligible internalPrefixFiles len=%d cap=%d want len=0 cap=%d", len(h.files), cap(h.files), capacity)
+			}
+			if files[0] != 0 {
+				t.Fatalf("eligible internalPrefixFiles[0] not cleared before pooling: %d", files[0])
+			}
+		}
+	}
+}
+
+func TestBuilderInternalBaseDeltaOnlyBorrowsBaseEntries(t *testing.T) {
+	buf := make([]byte, page.PageSize)
+	b := NewBuilderWithOptions(buf, page.PageTypeInternal, BuilderOptions{
+		InternalBaseDelta: true,
+	})
+	defer b.ReleaseScratch()
+
+	if b.internalBaseEntriesH == nil || cap(b.internalBaseEntries) == 0 {
+		t.Fatalf("expected InternalBaseDelta builder to borrow internalBaseEntriesPool")
+	}
+	if b.internalPrefixEntriesH != nil || b.internalPrefixEntries != nil {
+		t.Fatalf("InternalBaseDelta builder erroneously borrowed internalPrefixEntriesPool")
+	}
+	if b.internalPrefixFilesH != nil || b.internalPrefixFiles != nil {
+		t.Fatalf("InternalBaseDelta builder erroneously borrowed internalPrefixFilesPool")
 	}
 }

@@ -788,10 +788,183 @@ func unpackDeltaVarints(out []int64, raw []byte, rows int, doubleDelta bool) err
 		}
 		return nil
 	}
-	_ = out[rows-1]
-	pos := 0
 	nraw := len(raw)
-	for i := 0; i < rows; i++ {
+	if nraw < rows {
+		if doubleDelta {
+			return errMalformedDoubleDeltaVarint()
+		}
+		return errMalformedDeltaVarint()
+	}
+	_ = out[rows-1]
+	_ = raw[nraw-1]
+
+	// Fast path: when raw byte count equals row count, every delta must be a
+	// 1-byte varint (< 0x80). Verify and zigzag-decode 8 deltas at a time via SWAR.
+	if nraw == rows {
+		i := 0
+		for ; i+8 <= rows; i += 8 {
+			w := binary.LittleEndian.Uint64(raw[i : i+8])
+			if w&0x8080808080808080 != 0 {
+				if doubleDelta {
+					return errMalformedDoubleDeltaVarint()
+				}
+				return errMalformedDeltaVarint()
+			}
+			zz := ((w >> 1) & 0x7f7f7f7f7f7f7f7f) ^ ((w & 0x0101010101010101) * 0xff)
+			o := out[i : i+8 : i+8]
+			o[0] = int64(int8(zz))
+			o[1] = int64(int8(zz >> 8))
+			o[2] = int64(int8(zz >> 16))
+			o[3] = int64(int8(zz >> 24))
+			o[4] = int64(int8(zz >> 32))
+			o[5] = int64(int8(zz >> 40))
+			o[6] = int64(int8(zz >> 48))
+			o[7] = int64(int8(zz >> 56))
+		}
+		for ; i < rows; i++ {
+			b0 := raw[i]
+			if b0 >= 0x80 {
+				if doubleDelta {
+					return errMalformedDoubleDeltaVarint()
+				}
+				return errMalformedDeltaVarint()
+			}
+			u := uint64(b0)
+			out[i] = int64(u>>1) ^ -int64(u&1)
+		}
+		return nil
+	}
+
+	pos := 0
+	i := 0
+	// Fast path 2: when nraw == 2*rows, try 4x 2-byte SWAR (falls through to the
+	// general loop on any non-2-byte run, e.g., mixed 1-byte + 3-byte).
+	if nraw == rows*2 {
+		for i+4 <= rows && pos+8 <= nraw {
+			w := binary.LittleEndian.Uint64(raw[pos : pos+8])
+			if w&0x8080808080808080 != 0x0080008000800080 {
+				break
+			}
+			packed := (w & 0x007f007f007f007f) | ((w & 0x7f007f007f007f00) >> 1)
+			o := out[i : i+4 : i+4]
+			u0 := packed & 0x3fff
+			o[0] = int64(u0>>1) ^ -int64(u0&1)
+			u1 := (packed >> 16) & 0x3fff
+			o[1] = int64(u1>>1) ^ -int64(u1&1)
+			u2 := (packed >> 32) & 0x3fff
+			o[2] = int64(u2>>1) ^ -int64(u2&1)
+			u3 := packed >> 48
+			o[3] = int64(u3>>1) ^ -int64(u3&1)
+			pos += 8
+			i += 4
+		}
+	} else if nraw-rows <= rows>>4 {
+		// Fast path 3: when >= ~94% of deltas are 1-byte (sorted timestamps /
+		// counters with occasional jumps), unpack 8x 1-byte runs via SWAR.
+		for i < rows && pos+8 <= nraw {
+			w := binary.LittleEndian.Uint64(raw[pos : pos+8])
+			if w&0x8080808080808080 == 0 && i+8 <= rows {
+				zz := ((w >> 1) & 0x7f7f7f7f7f7f7f7f) ^ ((w & 0x0101010101010101) * 0xff)
+				o := out[i : i+8 : i+8]
+				o[0] = int64(int8(zz))
+				o[1] = int64(int8(zz >> 8))
+				o[2] = int64(int8(zz >> 16))
+				o[3] = int64(int8(zz >> 24))
+				o[4] = int64(int8(zz >> 32))
+				o[5] = int64(int8(zz >> 40))
+				o[6] = int64(int8(zz >> 48))
+				o[7] = int64(int8(zz >> 56))
+				pos += 8
+				i += 8
+				continue
+			}
+			b0 := raw[pos]
+			if b0 < 0x80 {
+				u := uint64(b0)
+				out[i] = int64(u>>1) ^ -int64(u&1)
+				pos++
+				i++
+				continue
+			}
+			b1 := raw[pos+1]
+			if b1 < 0x80 {
+				u := uint64(b0&0x7f) | uint64(b1)<<7
+				out[i] = int64(u>>1) ^ -int64(u&1)
+				pos += 2
+				i++
+				continue
+			}
+			u, n := binary.Uvarint(raw[pos:])
+			if n <= 0 {
+				if doubleDelta {
+					return errMalformedDoubleDeltaVarint()
+				}
+				return errMalformedDeltaVarint()
+			}
+			out[i] = unzigzag(u)
+			pos += n
+			i++
+		}
+	}
+
+	// Compact general bulk loop: keep 1-byte and 2-byte deltas on single-byte
+	// loads (minimal register pressure / zero unaligned word loads) and inline
+	// 3..5 byte deltas without calling binary.Uvarint.
+	for i < rows && pos+5 <= nraw {
+		b0 := raw[pos]
+		if b0 < 0x80 {
+			u := uint64(b0)
+			out[i] = int64(u>>1) ^ -int64(u&1)
+			pos++
+			i++
+			continue
+		}
+		b1 := raw[pos+1]
+		if b1 < 0x80 {
+			u := uint64(b0&0x7f) | uint64(b1)<<7
+			out[i] = int64(u>>1) ^ -int64(u&1)
+			pos += 2
+			i++
+			continue
+		}
+		b2 := raw[pos+2]
+		if b2 < 0x80 {
+			u := uint64(b0&0x7f) | uint64(b1&0x7f)<<7 | uint64(b2)<<14
+			out[i] = int64(u>>1) ^ -int64(u&1)
+			pos += 3
+			i++
+			continue
+		}
+		b3 := raw[pos+3]
+		if b3 < 0x80 {
+			u := uint64(b0&0x7f) | uint64(b1&0x7f)<<7 | uint64(b2&0x7f)<<14 | uint64(b3)<<21
+			out[i] = int64(u>>1) ^ -int64(u&1)
+			pos += 4
+			i++
+			continue
+		}
+		b4 := raw[pos+4]
+		if b4 < 0x80 {
+			u := uint64(b0&0x7f) | uint64(b1&0x7f)<<7 | uint64(b2&0x7f)<<14 | uint64(b3&0x7f)<<21 | uint64(b4)<<28
+			out[i] = int64(u>>1) ^ -int64(u&1)
+			pos += 5
+			i++
+			continue
+		}
+		u, n := binary.Uvarint(raw[pos:])
+		if n <= 0 {
+			if doubleDelta {
+				return errMalformedDoubleDeltaVarint()
+			}
+			return errMalformedDeltaVarint()
+		}
+		out[i] = unzigzag(u)
+		pos += n
+		i++
+	}
+
+	// Safe tail loop for the final < 8 bytes of input.
+	for ; i < rows; i++ {
 		if pos >= nraw {
 			if doubleDelta {
 				return errMalformedDoubleDeltaVarint()
@@ -1092,15 +1265,32 @@ func putZstdEncoder(enc *zstd.Encoder) {
 	}
 }
 
-const zstdDecoderRingMaxMemory = 8 << 20
+const (
+	zstdDecoderRingMaxMemory = 8 << 20
 
-var zstdDecoderRing = make(chan *zstd.Decoder, zstdRingCapacity())
+	zstdDecoderPoolNone uint8 = iota
+	zstdDecoderPoolSmall
+	zstdDecoderPoolLarge
+)
 
-func getZstdDecoder(rawBytes int) (*zstd.Decoder, bool, error) {
+var (
+	zstdDecoderRing      = make(chan *zstd.Decoder, zstdRingCapacity())
+	zstdDecoderPool      sync.Pool // decoders capped at zstdDecoderRingMaxMemory (8 MiB)
+	zstdLargeDecoderPool sync.Pool // decoders capped at DefaultAutoCodecMaxDecodeBytes (64 MiB)
+)
+
+func getZstdDecoder(rawBytes int) (*zstd.Decoder, uint8, error) {
 	if rawBytes <= zstdDecoderRingMaxMemory {
+		if v := zstdDecoderPool.Get(); v != nil {
+			if dec, ok := v.(*zstd.Decoder); ok && dec != nil {
+				return dec, zstdDecoderPoolSmall, nil
+			}
+		}
 		select {
 		case dec := <-zstdDecoderRing:
-			return dec, true, nil
+			if dec != nil {
+				return dec, zstdDecoderPoolSmall, nil
+			}
 		default:
 		}
 		dec, err := zstd.NewReader(nil,
@@ -1108,26 +1298,55 @@ func getZstdDecoder(rawBytes int) (*zstd.Decoder, bool, error) {
 			zstd.WithDecoderMaxMemory(zstdDecoderRingMaxMemory),
 			zstd.WithDecodeAllCapLimit(true),
 		)
-		return dec, err == nil, err
+		if err != nil {
+			return nil, zstdDecoderPoolNone, err
+		}
+		return dec, zstdDecoderPoolSmall, nil
+	}
+	if rawBytes <= DefaultAutoCodecMaxDecodeBytes {
+		if v := zstdLargeDecoderPool.Get(); v != nil {
+			if dec, ok := v.(*zstd.Decoder); ok && dec != nil {
+				return dec, zstdDecoderPoolLarge, nil
+			}
+		}
+		dec, err := zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxMemory(DefaultAutoCodecMaxDecodeBytes),
+			zstd.WithDecodeAllCapLimit(true),
+		)
+		if err != nil {
+			return nil, zstdDecoderPoolNone, err
+		}
+		return dec, zstdDecoderPoolLarge, nil
 	}
 	dec, err := zstd.NewReader(nil,
 		zstd.WithDecoderConcurrency(1),
 		zstd.WithDecoderMaxMemory(uint64(rawBytes)),
 		zstd.WithDecodeAllCapLimit(true),
 	)
-	return dec, false, err
+	return dec, zstdDecoderPoolNone, err
 }
 
-func putZstdDecoder(dec *zstd.Decoder, pooled bool) {
+func putZstdDecoder(dec *zstd.Decoder, poolClass uint8) {
 	if dec == nil {
 		return
 	}
-	if pooled {
-		select {
-		case zstdDecoderRing <- dec:
-			return
-		default:
+	switch poolClass {
+	case zstdDecoderPoolSmall:
+		// Keep zstdDecoderRing warm across GC cycles while steering steady-state
+		// parallel workers through lock-free per-P sync.Pool.
+		if len(zstdDecoderRing) < cap(zstdDecoderRing) {
+			select {
+			case zstdDecoderRing <- dec:
+				return
+			default:
+			}
 		}
+		zstdDecoderPool.Put(dec)
+		return
+	case zstdDecoderPoolLarge:
+		zstdLargeDecoderPool.Put(dec)
+		return
 	}
 	dec.Close()
 }
@@ -1141,11 +1360,11 @@ func decodeZstdPayload(label string, payload []byte, rawBytes int, dst []byte) (
 	if rawBytes < 0 {
 		return nil, fmt.Errorf("typedcolumn: %s zstd raw bytes=%d is invalid", label, rawBytes)
 	}
-	dec, pooled, err := getZstdDecoder(rawBytes)
+	dec, poolClass, err := getZstdDecoder(rawBytes)
 	if err != nil {
 		return nil, fmt.Errorf("typedcolumn: %s zstd decoder: %w", label, err)
 	}
-	defer putZstdDecoder(dec, pooled)
+	defer putZstdDecoder(dec, poolClass)
 	decodeDst := dst[:0]
 	needCap := rawBytes + zstdDecodeFastSlack
 	if rawBytes > math.MaxInt-zstdDecodeFastSlack {

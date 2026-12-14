@@ -3913,6 +3913,17 @@ func decompressDictionaryColumnBlockInto(name string, payload []byte, codec Comp
 		}
 		return out, nextScratch, nil
 	}
+	if codec == CompressionMinLZ {
+		out, err := decodeMinLZPayload("dictionary column "+name, payload, rawLen, scratch)
+		if err != nil {
+			return nil, scratch, err
+		}
+		nextScratch := scratch
+		if cap(out) <= zstdDecoderRingMaxMemory {
+			nextScratch = out[:0]
+		}
+		return out, nextScratch, nil
+	}
 	blockSection := ColumnPartImageSection{
 		Kind:        ColumnPartImageSectionDictionaries,
 		Compression: codec,
@@ -4058,8 +4069,13 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 		}
 		cardinality, isLowCard := lowCardinality[col.name]
 		if col.flags&dictionaryIndexedFlagDense != 0 {
-			if err := decodeIndexedDenseColumnBlockForMode(col.name, blockBytes, col.entryCount, mode, &out); err != nil {
+			ownedBlock := col.codec != CompressionNone
+			consumed, err := decodeIndexedDenseColumnBlockForModeOwned(col.name, blockBytes, col.entryCount, mode, ownedBlock, &out)
+			if err != nil {
 				return DecodedDictionaries{}, err
+			}
+			if consumed {
+				scratch = nil
 			}
 		} else {
 			if err := decodeIndexedRawColumnBlockForMode(col.name, blockBytes, col.entryCount, isLowCard, cardinality, mode, &out); err != nil {
@@ -4071,31 +4087,53 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 }
 
 func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entries int, mode DictionaryDecodeMode, out *DecodedDictionaries) error {
+	_, err := decodeIndexedDenseColumnBlockForModeOwned(name, blockBytes, entries, mode, false, out)
+	return err
+}
+
+func decodeIndexedDenseColumnBlockForModeOwned(name string, blockBytes []byte, entries int, mode DictionaryDecodeMode, ownedBlock bool, out *DecodedDictionaries) (bool, error) {
 	nData := len(blockBytes)
 	if entries < 0 || uint64(entries)*4 > uint64(nData) {
-		return fmt.Errorf("typedcolumn: truncated column part image: need %d bytes for %d entries, have %d", uint64(entries)*4, entries, nData)
+		return false, fmt.Errorf("typedcolumn: truncated column part image: need %d bytes for %d entries, have %d", uint64(entries)*4, entries, nData)
 	}
 	totalStrBytes := nData - entries*4
 	var arena []byte
+	consumedBlock := false
 	if totalStrBytes > 0 {
-		arena = make([]byte, totalStrBytes)
+		// Compact in-place inside freshly decompressed owned blocks when excess
+		// backing capacity is bounded (<= 64 KiB or <= 25% of capacity), avoiding
+		// a multi-megabyte allocation + zero-fill and halving cache footprint.
+		if ownedBlock && cap(blockBytes) >= totalStrBytes &&
+			(cap(blockBytes)-totalStrBytes <= 64<<10 || totalStrBytes*4 >= cap(blockBytes)*3) {
+			arena = blockBytes[:totalStrBytes]
+			consumedBlock = true
+		} else {
+			arena = make([]byte, totalStrBytes)
+		}
 	}
 	wantFlat := mode.FlatValuesByCode && totalStrBytes <= math.MaxUint32
 
 	// Ultra-fast single-pass flat path: zero []string, zero map, zero unsafe.String.
 	if !mode.Forward && !mode.Reverse && !mode.ValuesByCode && wantFlat {
 		offsets := make([]uint32, entries+1)
+		_ = offsets[entries]
+		if nData > 0 {
+			_ = blockBytes[nData-1]
+		}
+		if totalStrBytes > 0 {
+			_ = arena[totalStrBytes-1]
+		}
 		off := 0
 		pos := 0
 		for j := 0; j < entries; j++ {
 			strLenU32 := binary.LittleEndian.Uint32(blockBytes[off : off+4])
 			off += 4
 			if uint64(strLenU32) > uint64(maxColumnPartImageStringBytes) {
-				return fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", strLenU32, maxColumnPartImageStringBytes)
+				return false, fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", strLenU32, maxColumnPartImageStringBytes)
 			}
 			strLen := int(strLenU32)
 			if strLen > totalStrBytes-pos {
-				return fmt.Errorf("typedcolumn: truncated column part image: need %d bytes at offset %d, have %d", strLen, off, nData)
+				return false, fmt.Errorf("typedcolumn: truncated column part image: need %d bytes at offset %d, have %d", strLen, off, nData)
 			}
 			offsets[j] = uint32(pos)
 			if strLen > 0 {
@@ -4105,11 +4143,11 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 			}
 		}
 		if off != nData {
-			return fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+			return false, fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
 		}
 		offsets[entries] = uint32(pos)
 		out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation)
-		return nil
+		return consumedBlock, nil
 	}
 
 	var values map[string]int64
@@ -4123,6 +4161,7 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 	var offsets []uint32
 	if wantFlat {
 		offsets = make([]uint32, entries+1)
+		_ = offsets[entries]
 	}
 	var valuesByCode []string
 	if mode.ValuesByCode || (mode.FlatValuesByCode && !wantFlat) {
@@ -4134,11 +4173,11 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 		strLenU32 := binary.LittleEndian.Uint32(blockBytes[off : off+4])
 		off += 4
 		if uint64(strLenU32) > uint64(maxColumnPartImageStringBytes) {
-			return fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", strLenU32, maxColumnPartImageStringBytes)
+			return false, fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", strLenU32, maxColumnPartImageStringBytes)
 		}
 		strLen := int(strLenU32)
 		if strLen > totalStrBytes-pos {
-			return fmt.Errorf("typedcolumn: truncated column part image: need %d bytes at offset %d, have %d", strLen, off, nData)
+			return false, fmt.Errorf("typedcolumn: truncated column part image: need %d bytes at offset %d, have %d", strLen, off, nData)
 		}
 		if wantFlat {
 			offsets[j] = uint32(pos)
@@ -4153,7 +4192,7 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 		if mode.Forward {
 			values[value] = int64(j)
 			if len(values) != j+1 {
-				return fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
+				return false, fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
 			}
 		}
 		if reverse != nil {
@@ -4164,7 +4203,7 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 		}
 	}
 	if off != nData {
-		return fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+		return false, fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
 	}
 	if wantFlat {
 		offsets[entries] = uint32(pos)
@@ -4179,7 +4218,7 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 	if valuesByCode != nil {
 		out.ValuesByCode[name] = valuesByCode
 	}
-	return nil
+	return consumedBlock, nil
 }
 
 func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries int, isLowCard bool, cardinality uint32, mode DictionaryDecodeMode, out *DecodedDictionaries) error {

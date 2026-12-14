@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -33,6 +38,7 @@ jobs:
           GOOS=wasip1 GOARCH=wasm go build -o /dev/null ./examples/treedb_wasi
 
   pure-go-core:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -48,6 +54,7 @@ jobs:
           go test -short -timeout 25m ./engine/batch ./cmd/... ./examples/... ./internal/freelist ./internal/lifecycle ./internal/node ./objstore ./engine/page ./internal/pager ./protocol/pgwire ./query ./readonly ./internal/schemaadvisor ./sql ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper
 
   race-smoke:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

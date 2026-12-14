@@ -3,18 +3,18 @@ package pager
 import (
 	"errors" // Added import
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/stableio"
-	"treedb.dev/engine/page"
 )
 
 var (
@@ -54,6 +54,7 @@ type InternalRouteEntry struct {
 	Prefix         []byte
 	SuffixData     []byte
 	SuffixEnds     []uint16
+	KeyPrefixes    []uint32
 	Children       []uint64
 	FenceLow       []byte
 	FenceHigh      []byte

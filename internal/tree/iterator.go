@@ -7,9 +7,9 @@ import (
 	"sync"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
 )
 
@@ -19,55 +19,6 @@ type CursorItem struct {
 	Node   node.Node
 	Route  *pager.InternalRouteEntry
 	Index  int
-}
-
-// searchInternalRouteIndex performs a 100% key-agnostic binary search over the
-// packed suffix table in entry, returning the child index matching
-// Node.SearchInternal(key) for any arbitrary byte key.
-func searchInternalRouteIndex(entry *pager.InternalRouteEntry, key []byte) int {
-	children := entry.Children
-	if len(children) <= 1 {
-		return 0
-	}
-
-	keySuffix := key
-	if prefixLen := len(entry.Prefix); prefixLen > 0 {
-		if len(key) < prefixLen {
-			if bytes.Compare(entry.Prefix[:len(key)], key) < 0 {
-				return len(children) - 1
-			}
-			return 0
-		}
-		cmp := bytes.Compare(entry.Prefix, key[:prefixLen])
-		if cmp != 0 {
-			if cmp < 0 {
-				return len(children) - 1
-			}
-			return 0
-		}
-		keySuffix = key[prefixLen:]
-	}
-
-	suffixData := entry.SuffixData
-	suffixEnds := entry.SuffixEnds
-	lo, hi := 0, len(suffixEnds)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		start := 0
-		if mid > 0 {
-			start = int(suffixEnds[mid-1])
-		}
-		end := int(suffixEnds[mid])
-		if bytes.Compare(suffixData[start:end], keySuffix) <= 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo == 0 {
-		return 0
-	}
-	return lo - 1
 }
 
 var iteratorPool = sync.Pool{

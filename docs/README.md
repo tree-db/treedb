@@ -14,4 +14,4 @@ Cross-engine benchmark harnesses, comparative methodologies, and performance rep
 - **Benchmarks & Performance Docs:** [`tree-db/treedb-bench/docs`](https://github.com/tree-db/treedb-bench/tree/main/docs)
 - **Live Scorecards & Reports:** [treedb.dev/benchmarks](https://treedb.dev/benchmarks)
 
-`TestModulePurity_GoModAndTrackedSize` enforces this boundary in CI (banning `docs/benchmarks/`, `docs/performance/`, `docs/spec/`, `docs/evidence/`, `artifacts/`, bulky archives, and capping total `docs/` size at `< 384 KiB`).
+`TestGoModAndArtifactHygiene` in `internal/repoguards` enforces this boundary in CI (banning `benchmarks/`, `docs/benchmarks/`, `docs/performance/`, `docs/evidence/`, `docs/reports/`, `artifacts/`, `testdata/benchmarks/`, bulky report/profile/archive extensions outside `testdata/`, and capping total `docs/` size at `<= 384 KiB`).

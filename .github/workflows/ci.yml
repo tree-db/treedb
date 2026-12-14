@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  purity-and-wasm:
+  vet-guards-and-wasm:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -19,11 +19,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.0"
-      - name: Vet, Purity, Layout, Publication Guards & Wasm
+      - name: Vet, Guards & Wasm
         run: |
           umask 0022
           go vet ./...
-          go test -run '^Test(ModulePurity|RootDirectoryLayout|RootFacadeExports)' -v .
+          go test -v ./internal/repoguards
           go test ./objstore -v -run '^TestReadonlyPackageDoesNotImportObjstore$'
           go test ./internal/authorityinventory ./internal/raftentry ./internal/typedcolumn ./internal/powerlosscert
           go test ./engine/db -v -run '^(TestPublicationSourceGuard|TestCollectionPublicationPathsConvergeOnCoherentSnapshotPublication$|TestDurablePagerCandidateWriteLockContract$|TestHistoricalStaleBuildV1ArchiveExactLineageAndNoCurrentCoverage$)'

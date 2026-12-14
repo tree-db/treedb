@@ -1839,7 +1839,7 @@ func (w *Writer) tryAppendFixedCommandV2DirectMmap(plan commandFrameV2Encoding) 
 	}
 	binary.LittleEndian.PutUint32(seg[4:8], frameCRC)
 	var extentCRC uint32
-	if len(seg) >= 2048 {
+	if len(seg) >= fixedWALExtentCRCCombineMinLen {
 		extentCRC = crc32IEEECombine(crc.Checksum(seg[:segmentHeaderSize]), frameCRC, len(frame))
 	} else {
 		extentCRC = crc.Checksum(seg)
@@ -2005,8 +2005,14 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 	seg := image[fixedWALWitnessSize : fixedWALWitnessSize+int(total)]
 	frame := encodeTrustedRawKVPointCommandFrameV2SizedTo(seg[segmentHeaderSize:segmentHeaderSize], class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
 	binary.LittleEndian.PutUint32(seg[:4], uint32(len(frame)))
-	binary.LittleEndian.PutUint32(seg[4:8], crc.Checksum(frame))
-	extentCRC := crc.Checksum(seg)
+	frameCRC := crc.Checksum(frame)
+	binary.LittleEndian.PutUint32(seg[4:8], frameCRC)
+	var extentCRC uint32
+	if len(seg) >= fixedWALExtentCRCCombineMinLen {
+		extentCRC = crc32IEEECombine(crc.Checksum(seg[:segmentHeaderSize]), frameCRC, len(frame))
+	} else {
+		extentCRC = crc.Checksum(seg)
+	}
 
 	binary.LittleEndian.PutUint32(header[72:76], extentCRC)
 	headerCRC := crc.Checksum(header[:92])

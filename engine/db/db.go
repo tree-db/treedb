@@ -4381,6 +4381,9 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 			cleanupFailed(err)
 		}
 	}
+	if err := db.drainFixedWALRecyclePool(); err != nil {
+		cleanupFailed(err)
+	}
 	// Pending candidate handles and allocator transactions stay pinned through
 	// resource and index shutdown. Only now may the live-runtime clones and the
 	// coordinator's exact recovery handoff be released.
@@ -6379,6 +6382,13 @@ func (db *DB) runPostValueLogGCHook() error {
 		return hook()
 	}
 	return nil
+}
+
+func (db *DB) drainFixedWALRecyclePool() error {
+	if db == nil || db.readOnly || !db.commandWAL || db.dir == "" {
+		return nil
+	}
+	return commitlog.DrainFixedWALRecyclePool(WALDirPath(db.dir))
 }
 
 // SetValueLogSegmentRetiredHook registers an optional non-blocking notification

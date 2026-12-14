@@ -2809,6 +2809,11 @@ func (p *CommandJournalPool) Close() error {
 			closeErrs = append(closeErrs, err)
 		}
 	}
+	if p.walDir != "" {
+		if err := DrainFixedWALRecyclePool(p.walDir); err != nil {
+			closeErrs = append(closeErrs, err)
+		}
+	}
 	if p.stableParent != nil {
 		if err := p.stableParent.Close(); err != nil {
 			closeErrs = append(closeErrs, err)

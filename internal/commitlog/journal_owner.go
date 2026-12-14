@@ -2969,6 +2969,11 @@ func (j *CommandJournal) Close() error {
 		}
 		j.writer = nil
 	}
+	if !j.sharedOwner && j.walDir != "" {
+		if err := DrainFixedWALRecyclePool(j.walDir); err != nil {
+			closeErrs = append(closeErrs, err)
+		}
+	}
 	j.syncAdvisoryActiveBytesLocked()
 	if j.owner != nil {
 		if !j.sharedOwner {

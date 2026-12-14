@@ -458,7 +458,10 @@ func (db *DB) settleCompactStorageCommandWAL(ctx context.Context, opts CompactSt
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return db.CleanupCommandWALCoveredSegmentsAtCheckpoint(false)
+		if err := db.CleanupCommandWALCoveredSegmentsAtCheckpoint(false); err != nil {
+			return err
+		}
+		return db.drainFixedWALRecyclePool()
 	}); err != nil {
 		return err
 	}
@@ -1345,6 +1348,11 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			phase.Status = CompactStoragePhaseStatusFailed
 			phase.Reason = vacuumErr.Error()
 			return stats, vacuumErr
+		}
+	}
+	if !opts.DryRun {
+		if err := db.drainFixedWALRecyclePool(); err != nil {
+			return stats, err
 		}
 	}
 	after, err := db.compactStorageUsage()

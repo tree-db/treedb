@@ -256,8 +256,28 @@ var fixedWALRepairSync = stableio.SyncFile
 var fixedWALRepairOpen = rootpublication.OpenStableChildFile
 
 var fixedWALMagic = [8]byte{'T', 'D', 'B', 'W', 'A', 'L', 3, 0}
+var fixedWALMagicV4 = [8]byte{'T', 'D', 'B', 'W', 'A', 'L', 4, 0}
 var fixedWALExtentMagic = [8]byte{'T', 'D', 'B', 'E', 'X', 'T', 3, 0}
 var fixedWALEndMagic = [8]byte{'T', 'D', 'B', 'E', 'N', 'D', 3, 0}
+
+func isFixedWALMagic(prefix []byte) bool {
+	return len(prefix) >= 8 && (bytes.Equal(prefix[:8], fixedWALMagic[:]) || bytes.Equal(prefix[:8], fixedWALMagicV4[:]))
+}
+
+func isFixedWALV4Magic(prefix []byte) bool {
+	return len(prefix) >= 8 && bytes.Equal(prefix[:8], fixedWALMagicV4[:])
+}
+
+func fillFixedWALIdentity(dst *[16]byte) error {
+	for {
+		if _, err := rand.Read(dst[:]); err != nil {
+			return err
+		}
+		if !allZeroBytes(dst[:]) {
+			return nil
+		}
+	}
+}
 
 type fixedWALExtent struct{ physical, logical, length, end int64 }
 type fixedWALValidatedFrame struct {
@@ -270,6 +290,7 @@ type fixedWAL struct {
 	identity                    [16]byte
 	capacity, physical, logical int64
 	relaxedFrontier             int64
+	v4                          bool
 	dirtyRelaxedTail            bool
 	tailZeroed                  bool
 	mmapDirty                   bool
@@ -490,6 +511,19 @@ var fixedWALMsyncFn = msyncFixedWAL
 // dirty relaxed tail rather than "occupied bytes after gap".
 func (state *fixedWAL) clearDirtyRelaxedTail(file *os.File) error {
 	if state == nil || !state.dirtyRelaxedTail || file == nil {
+		return nil
+	}
+	if state.v4 {
+		witnessLen := min(int64(fixedWALWitnessSize), state.capacity-state.physical)
+		if witnessLen > 0 {
+			if err := writeFixedAt(file, fixedWALZeroBlock[:witnessLen], state.physical); err != nil {
+				return err
+			}
+			if err := syncWALData(file); err != nil {
+				return err
+			}
+		}
+		state.dirtyRelaxedTail = false
 		return nil
 	}
 	tailStart := min(state.physical+fixedWALWitnessSize, state.capacity)
@@ -750,6 +784,23 @@ func initializeFixedWALWithParentSync(file **os.File, capacity int64, parent *os
 		return nil, err
 	}
 	privateName := fmt.Sprintf(".wal-initialize-%x", nonce)
+	if !durabilitycut.Enabled() {
+		recycledFile, recycledCap, adopted, adoptErr := adoptRecycledFixedWAL(parent, capacity, privateName)
+		if adoptErr != nil {
+			return nil, adoptErr
+		}
+		if adopted {
+			defer func() {
+				_ = recycledFile.Close()
+				removePrivateFixedWAL(parent, privateName)
+			}()
+			state, err := writeRecycledFixedWAL(recycledFile, recycledCap)
+			if err != nil {
+				return nil, err
+			}
+			return publishFixedWALReplacementWithParentSync(file, parent, recycledFile, privateName, state, syncParent)
+		}
+	}
 	private, err := rootpublication.OpenStableChildFile(parent, privateName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
@@ -833,7 +884,7 @@ func writeInitializedFixedWALCancelable(file *os.File, capacity int64, cancelled
 		return nil, errFixedWALAheadCancelled
 	}
 	state := &fixedWAL{capacity: capacity, physical: fixedWALHeaderSize}
-	if _, err := rand.Read(state.identity[:]); err != nil {
+	if err := fillFixedWALIdentity(&state.identity); err != nil {
 		return nil, err
 	}
 	header := make([]byte, fixedWALHeaderSize)
@@ -880,6 +931,45 @@ func writeInitializedFixedWALCancelable(file *os.File, capacity int64, cancelled
 	state.tailZeroed = true
 	return state, nil
 }
+
+// writeRecycledFixedWAL re-initializes an already-allocated recycled fixed-WAL
+// file as an identity-fenced TDBWAL4 container by overwriting only the 4 KiB
+// header (with a fresh 128-bit cryptographic identity) and a 4 KiB zero
+// stop-witness at offset 4096 (8 KiB total), followed by a single data-only
+// fdatasync.
+func writeRecycledFixedWAL(file *os.File, capacity int64) (*fixedWAL, error) {
+	return writeRecycledFixedWALCancelable(file, capacity, nil)
+}
+
+func writeRecycledFixedWALCancelable(file *os.File, capacity int64, cancelled func() bool) (*fixedWAL, error) {
+	capacity, err := fixedWALCapacity(capacity)
+	if err != nil {
+		return nil, err
+	}
+	if cancelled != nil && cancelled() {
+		return nil, errFixedWALAheadCancelled
+	}
+	state := &fixedWAL{capacity: capacity, physical: fixedWALHeaderSize, v4: true, tailZeroed: false}
+	if err := fillFixedWALIdentity(&state.identity); err != nil {
+		return nil, err
+	}
+	var buf [2 * fixedWALHeaderSize]byte
+	copy(buf[:8], fixedWALMagicV4[:])
+	copy(buf[8:24], state.identity[:])
+	binary.LittleEndian.PutUint64(buf[24:32], uint64(capacity))
+	binary.LittleEndian.PutUint32(buf[32:36], crc.Checksum(buf[:32]))
+	writeLen := min(int64(len(buf)), capacity)
+	if err := fixedWALInitializeWrite(file, buf[:writeLen], 0); err != nil {
+		return nil, err
+	}
+	if cancelled != nil && cancelled() {
+		return nil, errFixedWALAheadCancelled
+	}
+	if err := syncWALData(file); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
 func writeFixedAt(file io.WriterAt, p []byte, offset int64) error {
 	for len(p) > 0 {
 		n, err := file.WriteAt(p, offset)
@@ -913,7 +1003,7 @@ func HasFixedWALMagic(file *os.File) (bool, error) {
 	if err != nil && err != io.EOF {
 		return false, err
 	}
-	return n == len(prefix) && prefix == fixedWALMagic, nil
+	return n == len(prefix) && (prefix == fixedWALMagic || prefix == fixedWALMagicV4), nil
 }
 
 // loadFixedWAL returns nil for the original stream format. For containers every
@@ -934,16 +1024,20 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 	if _, err = file.ReadAt(header, 0); err != nil {
 		return nil, nil, err
 	}
+	isV4 := isFixedWALV4Magic(header)
 	capacity := int64(binary.LittleEndian.Uint64(header[24:32]))
 	relaxedFrontier := int64(binary.LittleEndian.Uint64(header[fixedWALRelaxedFrontierOffset : fixedWALRelaxedFrontierOffset+8]))
 	if capacity != info.Size() || capacity < fixedWALHeaderSize || crc.Checksum(header[:32]) != binary.LittleEndian.Uint32(header[32:36]) ||
 		!allZeroBytes(header[36:fixedWALRelaxedFrontierOffset]) || !allZeroBytes(header[fixedWALRelaxedFrontierOffset+8:]) {
 		return nil, nil, ErrCorrupt
 	}
+	if isV4 && allZeroBytes(header[8:24]) {
+		return nil, nil, ErrCorrupt
+	}
 	if relaxedFrontier != 0 && (relaxedFrontier < fixedWALHeaderSize || relaxedFrontier > capacity || relaxedFrontier%32 != 0) {
 		return nil, nil, ErrCorrupt
 	}
-	state := &fixedWAL{capacity: capacity, physical: fixedWALHeaderSize, relaxedFrontier: relaxedFrontier}
+	state := &fixedWAL{capacity: capacity, physical: fixedWALHeaderSize, relaxedFrontier: relaxedFrontier, v4: isV4}
 	copy(state.identity[:], header[8:24])
 	if mapped, mapErr := mapFixedWALReadOnly(file, capacity); mapErr == nil && int64(len(mapped)) >= capacity {
 		defer unmapFixedWAL(mapped)
@@ -969,6 +1063,9 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 	var probe, footer [fixedWALWitnessSize]byte
 	var padding [fixedWALAlignment - 1]byte
 	for pos := int64(fixedWALHeaderSize); pos < capacity; {
+		if state.v4 && capacity-pos < 2*fixedWALWitnessSize {
+			break
+		}
 		// Read a bounded reserve window, rather than allocating physical capacity.
 		clear(probe[:])
 		count := min(int64(len(probe)), capacity-pos)
@@ -976,6 +1073,9 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 			return nil, nil, err
 		}
 		if allZeroBytes(probe[:count]) {
+			if state.v4 {
+				break
+			}
 			// Full remainder scan detects a lost header, stale suffix, or unknown data.
 			for off := pos + count; off < capacity; {
 				size := int(min(int64(fixedWALReadBufferSize), capacity-off))
@@ -994,6 +1094,9 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 				}
 				off += int64(size)
 			}
+			break
+		}
+		if state.v4 && (count < fixedWALWitnessSize || !bytes.Equal(probe[8:24], state.identity[:])) {
 			break
 		}
 		uncommittedTail := state.relaxedFrontier > 0 && pos == state.relaxedFrontier
@@ -1095,7 +1198,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 					state.dirtyRelaxedTail = true
 					break
 				}
-				if bytes.Equal(footer[:8], fixedWALEndMagic[:]) && binary.LittleEndian.Uint32(footer[92:96]) == crc.Checksum(footer[:92]) {
+				if bytes.Equal(footer[:8], fixedWALEndMagic[:]) && (!state.v4 || bytes.Equal(footer[8:24], state.identity[:])) && binary.LittleEndian.Uint32(footer[92:96]) == crc.Checksum(footer[:92]) {
 					return nil, nil, fmt.Errorf("%w: mismatched intact fixed WAL footer", ErrCorrupt)
 				}
 				if len(payload) < segmentHeaderSize+6 || binary.LittleEndian.Uint16(payload[segmentHeaderSize+4:segmentHeaderSize+6]) != CommandFrameVersionV2 {
@@ -1112,9 +1215,14 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 			dataComplete := crc.Checksum(payload) == wantExtentCRC
 			if !dataComplete {
 				// Only a positively bounded new extent whose end is still exactly
-				// initialized reserve can represent an interrupted relaxed frame.
-				// An intact or partly written end plus damaged data stays corrupt.
-				if !allZeroBytes(footer[:]) {
+				// initialized reserve (or stale non-current-identity bytes for
+				// TDBWAL4) can represent an interrupted relaxed frame.
+				// An intact or partly written current-identity end plus damaged data stays corrupt.
+				if state.v4 {
+					if bytes.Equal(footer[8:24], state.identity[:]) {
+						return nil, nil, ErrCorrupt
+					}
+				} else if !allZeroBytes(footer[:]) {
 					return nil, nil, ErrCorrupt
 				}
 				if len(payload) < segmentHeaderSize+56 || int(binary.LittleEndian.Uint32(payload[:4])) != len(payload)-segmentHeaderSize {
@@ -1147,7 +1255,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		if state.lastLSN != 0 && first <= state.lastLSN {
 			return nil, nil, ErrCommandWALDuplicateLSN
 		}
-		if !allZeroBytes(padding[:paddingBytes]) {
+		if !allZeroBytes(padding[:paddingBytes]) && (!state.v4 || state.incomplete[start] == nil) {
 			if uncommittedTail {
 				state.dirtyRelaxedTail = true
 				break
@@ -1160,7 +1268,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		state.lastLSN = last
 		pos = end
 	}
-	if !state.dirtyRelaxedTail {
+	if !state.dirtyRelaxedTail && !state.v4 {
 		state.tailZeroed = true
 	}
 	return state, nil, nil
@@ -1187,9 +1295,15 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 		scanPos := startPos
 		scanLogical := int64(0)
 		for scanPos < capacity {
+			if state.v4 && capacity-scanPos < 2*fixedWALWitnessSize {
+				break
+			}
 			count := min(int64(fixedWALWitnessSize), capacity-scanPos)
 			probe := mapped[scanPos : scanPos+count]
 			if probe[0] == 0 && allZeroBytes(probe) {
+				break
+			}
+			if state.v4 && (count < fixedWALWitnessSize || !bytes.Equal(probe[8:24], state.identity[:])) {
 				break
 			}
 			if state.relaxedFrontier > 0 && scanPos == state.relaxedFrontier {
@@ -1309,13 +1423,22 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 	}
 
 	for pos := startPos; pos < capacity; {
+		if state.v4 && capacity-pos < 2*fixedWALWitnessSize {
+			break
+		}
 		count := min(int64(fixedWALWitnessSize), capacity-pos)
 		probe := mapped[pos : pos+count]
 		if allZeroBytes(probe) {
+			if state.v4 {
+				break
+			}
 			rem := mapped[pos+count : capacity]
 			if len(rem) > 0 && bytes.Count(rem, []byte{0}) != len(rem) {
 				return nil, nil, fmt.Errorf("%w: fixed WAL occupied bytes after gap at %d", ErrCorrupt, pos)
 			}
+			break
+		}
+		if state.v4 && (count < fixedWALWitnessSize || !bytes.Equal(probe[8:24], state.identity[:])) {
 			break
 		}
 		uncommittedTail := state.relaxedFrontier > 0 && pos == state.relaxedFrontier
@@ -1378,7 +1501,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 					state.dirtyRelaxedTail = true
 					break
 				}
-				if bytes.Equal(footer[:8], fixedWALEndMagic[:]) && binary.LittleEndian.Uint32(footer[92:96]) == crc.Checksum(footer[:92]) {
+				if bytes.Equal(footer[:8], fixedWALEndMagic[:]) && (!state.v4 || bytes.Equal(footer[8:24], state.identity[:])) && binary.LittleEndian.Uint32(footer[92:96]) == crc.Checksum(footer[:92]) {
 					return nil, nil, fmt.Errorf("%w: mismatched intact fixed WAL footer", ErrCorrupt)
 				}
 				if len(payload) < segmentHeaderSize+6 || binary.LittleEndian.Uint16(payload[segmentHeaderSize+4:segmentHeaderSize+6]) != CommandFrameVersionV2 {
@@ -1394,7 +1517,11 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 			}
 			dataComplete := crc.Checksum(payload) == wantExtentCRC
 			if !dataComplete {
-				if !allZeroBytes(footer) {
+				if state.v4 {
+					if bytes.Equal(footer[8:24], state.identity[:]) {
+						return nil, nil, ErrCorrupt
+					}
+				} else if !allZeroBytes(footer) {
 					return nil, nil, ErrCorrupt
 				}
 				if len(payload) < segmentHeaderSize+56 || int(binary.LittleEndian.Uint32(payload[:4])) != len(payload)-segmentHeaderSize {
@@ -1427,7 +1554,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 		if state.lastLSN != 0 && first <= state.lastLSN {
 			return nil, nil, ErrCommandWALDuplicateLSN
 		}
-		if !allZeroBytes(padding) {
+		if !allZeroBytes(padding) && (!state.v4 || state.incomplete[start] == nil) {
 			if uncommittedTail {
 				state.dirtyRelaxedTail = true
 				break
@@ -1440,7 +1567,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 		state.lastLSN = last
 		pos = end
 	}
-	if !state.dirtyRelaxedTail {
+	if !state.dirtyRelaxedTail && !state.v4 {
 		state.tailZeroed = true
 	}
 	return state, nil, nil
@@ -1668,6 +1795,9 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 			copy(footer, fixedWALEndMagic[:])
 		}
 		binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
+		if state.v4 && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
+			clear(state.mmap[end : end+fixedWALWitnessSize])
+		}
 		storeFixedWALRelaxedFrontier(state.mmap, end)
 		state.relaxedFrontier = end
 		state.mmapDirty = true
@@ -1676,6 +1806,10 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		state.physical = end
 		state.lastLSN = lsn
 		return nil
+	}
+	stopWitnessSize := 0
+	if state.v4 && end+fixedWALWitnessSize <= state.capacity {
+		stopWitnessSize = fixedWALWitnessSize
 	}
 	if fixedWALSupportsPwritev && len(frame) >= 4096 {
 		var header [fixedWALWitnessSize]byte
@@ -1691,17 +1825,18 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		headerCRC := crc.Checksum(header[:92])
 		binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 		padLen := imageSize - 2*fixedWALWitnessSize - len(frame)
-		var tail [fixedWALAlignment - 1 + fixedWALWitnessSize]byte
+		var tail [fixedWALAlignment - 1 + 2*fixedWALWitnessSize]byte
 		footer := tail[padLen : padLen+fixedWALWitnessSize]
 		copy(footer, header[:])
 		copy(footer, fixedWALEndMagic[:])
 		binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
+		tailLen := padLen + fixedWALWitnessSize + stopWitnessSize
 		started := time.Now()
-		syscalls, err := writeFixedAtParts(w.f, state.physical, header[:], frame, tail[:padLen+fixedWALWitnessSize])
+		syscalls, err := writeFixedAtParts(w.f, state.physical, header[:], frame, tail[:tailLen])
 		if syscalls == 0 {
 			syscalls = 1
 		}
-		w.observeWriteSyscalls(syscalls, uint64(imageSize), time.Since(started), err)
+		w.observeWriteSyscalls(syscalls, uint64(imageSize+stopWitnessSize), time.Since(started), err)
 		if err != nil {
 			state.tailZeroed = false
 			return err
@@ -1719,20 +1854,21 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 	// Flush has already copied the writer's buffered frames into pending.
 	// Reuse its encode storage until synchronous WriteAt completes; captured
 	// syncs retain the file and physical prefix, never this mutable scratch.
+	writeSize := imageSize + stopWitnessSize
 	var (
 		image []byte
 		lease *fixedWALExtentBufLease
 	)
-	if (w.commandBufRetain > 0 && imageSize > w.commandBufRetain) || (cap(w.scratch) < imageSize && imageSize >= fixedWALExtentBufPoolMinSize) {
-		lease, image = acquireFixedWALExtentBuf(imageSize)
+	if (w.commandBufRetain > 0 && writeSize > w.commandBufRetain) || (cap(w.scratch) < writeSize && writeSize >= fixedWALExtentBufPoolMinSize) {
+		lease, image = acquireFixedWALExtentBuf(writeSize)
 		if lease != nil {
 			defer releaseFixedWALExtentBuf(lease)
 		}
 	} else {
-		if cap(w.scratch) < imageSize {
-			w.scratch = make([]byte, imageSize)
+		if cap(w.scratch) < writeSize {
+			w.scratch = make([]byte, writeSize)
 		}
-		image = w.scratch[:imageSize]
+		image = w.scratch[:writeSize]
 	}
 	header := image[:fixedWALWitnessSize]
 	clear(header) // Reserved witness bytes stay canonical.
@@ -1749,14 +1885,17 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 	binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 	copy(image[fixedWALWitnessSize:], frame)
 	padStart := fixedWALWitnessSize + len(frame)
-	footerStart := len(image) - fixedWALWitnessSize
+	footerStart := imageSize - fixedWALWitnessSize
 	if padStart < footerStart {
 		clear(image[padStart:footerStart]) // Alignment padding stays canonical zero.
 	}
-	footer := image[footerStart:]
+	footer := image[footerStart:imageSize]
 	copy(footer, header)
 	copy(footer, fixedWALEndMagic[:])
 	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
+	if stopWitnessSize > 0 {
+		clear(image[imageSize:writeSize])
+	}
 	started := time.Now()
 	err := writeFixedAt(w.f, image, state.physical)
 	w.observeWriteSyscalls(1, uint64(len(image)), time.Since(started), err)
@@ -1844,7 +1983,9 @@ func (w *Writer) prepareFixedSuccessorAheadWithParentSync(file **os.File, parent
 	}
 	needsCapacity := state != nil && state.logical == 0 && !state.fitsEmptyFrame(plan.incoming)
 	if (state == nil && selection.fixed) || needsCapacity {
-		if ahead != nil && state == nil && info.Size() == 0 && plan.capacity == ahead.state.capacity {
+		aheadCapacityOK := ahead != nil && ahead.state != nil &&
+			(plan.capacity == ahead.state.capacity || (ahead.state.v4 && ahead.state.capacity >= plan.capacity && ahead.state.capacity <= fixedWALDefaultPhysicalBudget))
+		if aheadCapacityOK && state == nil && info.Size() == 0 {
 			state, err = publishFixedWALReplacementWithParentSync(file, parent, ahead.file, ahead.name, ahead.state, syncParent)
 		} else {
 			initStart := time.Now()
@@ -2128,7 +2269,7 @@ func syncCommandWALFile(file *os.File) error {
 	if _, err := file.ReadAt(magic[:], 0); err != nil && err != io.EOF {
 		return err
 	}
-	if magic == fixedWALMagic {
+	if magic == fixedWALMagic || magic == fixedWALMagicV4 {
 		return syncWALData(file)
 	}
 	return stableio.SyncFile(file)

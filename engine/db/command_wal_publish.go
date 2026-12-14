@@ -6,25 +6,26 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/mvccadmission"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+	"treedb.dev/internal/mvccadmission"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
-	"treedb.dev/engine/page"
 )
 
 var (
@@ -1426,10 +1427,12 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 			return decisions, err
 		}
 	}
+	allowRecycle := !durabilitycut.Enabled() && commitlog.FixedWALCreationSupported() && isDefaultCommandWALSegmentRemoveFn()
 	if len(leases) > 1 && !durabilitycut.Enabled() {
 		type unlinkResult struct {
 			err     error
 			removed bool
+			staged  *commitlog.RecycledFixedWALStage
 		}
 		results := make([]unlinkResult, len(leases))
 		wCount := min(len(leases), 4)
@@ -1451,6 +1454,7 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 						continue
 					}
 					currentIdentity, identityErr := rootpublication.StableIdentityFromFile(current)
+					currentInfo, statErr := current.Stat()
 					closeErr := current.Close()
 					if identityErr != nil || closeErr != nil || !rootpublication.SamePhysicalIdentity(decision.identity, currentIdentity) {
 						revalidateErr := errors.Join(identityErr, closeErr)
@@ -1459,6 +1463,22 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 						}
 						results[leaseIndex].err = errors.Join(ErrRecoveryRequired, revalidateErr)
 						continue
+					}
+					if allowRecycle && statErr == nil && currentInfo.Mode().IsRegular() {
+						staged, ok, stageErr := commitlog.StageRecycledFixedWALSegment(decision.Path, decision.identity, currentInfo.Size())
+						if stageErr != nil {
+							if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
+								results[leaseIndex].err = errors.Join(ErrRecoveryRequired, stageErr)
+							} else {
+								results[leaseIndex].err = stageErr
+							}
+							continue
+						}
+						if ok {
+							results[leaseIndex].staged = staged
+							results[leaseIndex].removed = true
+							continue
+						}
 					}
 					removeErr := removeCommandWALSegmentWithRetry(decision.Path)
 					if removeErr != nil && !os.IsNotExist(removeErr) {
@@ -1477,6 +1497,7 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 			decision := &decisions[entry.decision]
 			res := results[leaseIndex]
 			if res.err != nil {
+				res.staged.Discard()
 				decision.Error = res.err.Error()
 				abortEntry(*entry)
 				entry.leases = nil
@@ -1493,6 +1514,13 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 				}
 			}
 			entry.leases = nil
+			if res.staged != nil {
+				if canPublishRecycledCommandWALIdentity(registries, decision.identity) {
+					res.staged.Publish()
+				} else {
+					res.staged.Discard()
+				}
+			}
 			decision.Removed = res.removed
 		}
 		if recoveryErr != nil {
@@ -1519,6 +1547,7 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 			return decisions, errors.Join(ErrRecoveryRequired, fmt.Errorf("revalidate command WAL cleanup target %s: %w", filepath.Base(decision.Path), openErr))
 		}
 		currentIdentity, identityErr := rootpublication.StableIdentityFromFile(current)
+		currentInfo, statErr := current.Stat()
 		closeErr := current.Close()
 		if identityErr != nil || closeErr != nil || !rootpublication.SamePhysicalIdentity(decision.identity, currentIdentity) {
 			revalidateErr := errors.Join(identityErr, closeErr)
@@ -1531,13 +1560,32 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 			}
 			return decisions, errors.Join(ErrRecoveryRequired, revalidateErr)
 		}
-		removeErr := removeCommandWALSegmentWithRetry(decision.Path)
-		if removeErr != nil && !os.IsNotExist(removeErr) {
-			decision.Error = removeErr.Error()
-			for i := leaseIndex; i < len(leases); i++ {
-				abortEntry(leases[i])
+		var staged *commitlog.RecycledFixedWALStage
+		var removeErr error
+		recycled := false
+		if allowRecycle && statErr == nil && currentInfo.Mode().IsRegular() {
+			var stageErr error
+			staged, recycled, stageErr = commitlog.StageRecycledFixedWALSegment(decision.Path, decision.identity, currentInfo.Size())
+			if stageErr != nil {
+				if errors.Is(stageErr, rootpublication.ErrResourceConflict) {
+					stageErr = errors.Join(ErrRecoveryRequired, stageErr)
+				}
+				decision.Error = stageErr.Error()
+				for i := leaseIndex; i < len(leases); i++ {
+					abortEntry(leases[i])
+				}
+				return decisions, stageErr
 			}
-			return decisions, removeErr
+		}
+		if !recycled {
+			removeErr = removeCommandWALSegmentWithRetry(decision.Path)
+			if removeErr != nil && !os.IsNotExist(removeErr) {
+				decision.Error = removeErr.Error()
+				for i := leaseIndex; i < len(leases); i++ {
+					abortEntry(leases[i])
+				}
+				return decisions, removeErr
+			}
 		}
 		for _, l := range entry.leases {
 			if l != nil {
@@ -1545,6 +1593,13 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 			}
 		}
 		entry.leases = nil
+		if staged != nil {
+			if canPublishRecycledCommandWALIdentity(registries, decision.identity) {
+				staged.Publish()
+			} else {
+				staged.Discard()
+			}
+		}
 		after := durabilitycut.Event{
 			Point:    durabilitycut.AfterWALOrAssetUnlink,
 			Resource: durabilitycut.ResourceCommandWAL,
@@ -1569,6 +1624,20 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 		}
 	}
 	return decisions, nil
+}
+
+func canPublishRecycledCommandWALIdentity(registries []*rootpublication.IdentityPinRegistry, identity rootpublication.StableIdentity) bool {
+	for _, registry := range registries {
+		if registry != nil && registry.IsRetired(identity) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDefaultCommandWALSegmentRemoveFn() bool {
+	return commandWALSegmentRemoveFn != nil &&
+		reflect.ValueOf(commandWALSegmentRemoveFn).Pointer() == reflect.ValueOf(os.Remove).Pointer()
 }
 
 func closeCommandWALCleanupDecisions(decisions []commandWALSegmentCleanupDecision) error {

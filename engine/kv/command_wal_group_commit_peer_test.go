@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -2246,6 +2247,174 @@ func TestPublicCommandWALGroupCommitCompressedBulkCohortBelow64KiBActivatesBulkA
 		}
 		if got := group.durableIntents.Load(); got != 0 {
 			t.Fatalf("durableIntents=%d, want 0", got)
+		}
+	})
+}
+
+func TestPublicCommandWALGroupCommitEWMAAdaptiveWindow(t *testing.T) {
+	t.Run("StatsExposePositiveFsyncEWMAAndSoloZeroWait", func(t *testing.T) {
+		db := peerSlidingTestOpenCOWDB(t)
+		defer func() { _ = db.Close() }()
+
+		for i := 0; i < 4; i++ {
+			if err := db.SetSync([]byte(fmt.Sprintf("ewma-solo-%d", i)), []byte("value")); err != nil {
+				t.Fatalf("SetSync %d: %v", i, err)
+			}
+		}
+		stats := db.Stats()
+		rawEWMA, ok := stats["treedb.command_wal.group_commit.fsync_ewma_ns"]
+		if !ok {
+			t.Fatalf("missing stat treedb.command_wal.group_commit.fsync_ewma_ns")
+		}
+		ewmaNs, err := strconv.ParseUint(rawEWMA, 10, 64)
+		if err != nil || ewmaNs == 0 {
+			t.Fatalf("treedb.command_wal.group_commit.fsync_ewma_ns=%q (parsed=%d err=%v), want > 0", rawEWMA, ewmaNs, err)
+		}
+		if rawArrival, ok := stats["treedb.command_wal.group_commit.arrival_wait_ns_total"]; ok {
+			arrivalNs, err := strconv.ParseUint(rawArrival, 10, 64)
+			if err != nil {
+				t.Fatalf("parse arrival_wait_ns_total=%q: %v", rawArrival, err)
+			}
+			if arrivalNs != 0 {
+				t.Fatalf("solo durable writer incurred arrival_wait_ns_total=%d, want 0", arrivalNs)
+			}
+		}
+		if rawPeer, ok := stats["treedb.command_wal.group_commit.peer_wait_ns_total"]; ok {
+			peerNs, err := strconv.ParseUint(rawPeer, 10, 64)
+			if err != nil {
+				t.Fatalf("parse peer_wait_ns_total=%q: %v", rawPeer, err)
+			}
+			if peerNs != 0 {
+				t.Fatalf("solo durable writer incurred peer_wait_ns_total=%d, want 0", peerNs)
+			}
+		}
+	})
+
+	t.Run("EWMAFormulaAndAdaptiveClampingBounds", func(t *testing.T) {
+		var g publicCommandWALGroupCommit
+		g.mu.Lock()
+		g.initLocked()
+		g.mu.Unlock()
+
+		// First sample initializes EWMA directly.
+		g.recordFsyncLatency(100 * time.Microsecond)
+		if got := g.fsyncEWMANs.Load(); got != uint64((100 * time.Microsecond).Nanoseconds()) {
+			t.Fatalf("first EWMA sample = %d ns, want %d ns", got, (100 * time.Microsecond).Nanoseconds())
+		}
+		// Second sample applies (ewma*7 + lat) / 8.
+		g.recordFsyncLatency(900 * time.Microsecond)
+		wantSecond := (uint64(100_000)*7 + uint64(900_000)) / 8
+		if got := g.fsyncEWMANs.Load(); got != wantSecond {
+			t.Fatalf("second EWMA sample = %d ns, want %d ns", got, wantSecond)
+		}
+
+		// Fast NVMe (100us fsync): deliberate arrival wait scales down to 25us
+		// (< 4 active peers) / 33.3us (>= 4 active peers), while COW preparation
+		// peerDelay preserves its 500us / 1500us preparation-safe floor.
+		g.fsyncEWMANs.Store(uint64((100 * time.Microsecond).Nanoseconds()))
+		g.durableIntents.Store(2)
+		g.mu.Lock()
+		g.pendingCount = 1
+		if got := g.arrivalDelayLocked(); got != 25*time.Microsecond {
+			g.mu.Unlock()
+			t.Fatalf("fast 100us arrivalDelay (3 peers) = %v, want 25us", got)
+		}
+		g.durableIntents.Store(3) // 3 + 1 = 4 active peers -> ewma/3 = 33.333us
+		if got := g.arrivalDelayLocked(); got != (100*time.Microsecond)/3 {
+			g.mu.Unlock()
+			t.Fatalf("fast 100us arrivalDelay (4 peers) = %v, want %v", got, (100*time.Microsecond)/3)
+		}
+		gotPeer, gotPeerMax := g.peerWaitLimitsLocked()
+		g.mu.Unlock()
+		if gotPeer != defaultPublicCommandWALGroupPeerMinDelay || gotPeerMax != defaultPublicCommandWALGroupPeerMaxMinDelay {
+			t.Fatalf("fast 100us peerWaitLimits = (%v, %v), want (%v, %v)",
+				gotPeer, gotPeerMax, defaultPublicCommandWALGroupPeerMinDelay, defaultPublicCommandWALGroupPeerMaxMinDelay)
+		}
+
+		// Mid disk (1.5ms fsync): arrival clamped at 200us, peerDelay scales to 1.5ms/3.0ms.
+		g.fsyncEWMANs.Store(uint64((1500 * time.Microsecond).Nanoseconds()))
+		g.mu.Lock()
+		if got := g.arrivalDelayLocked(); got != defaultPublicCommandWALGroupDelay {
+			g.mu.Unlock()
+			t.Fatalf("1.5ms arrivalDelay = %v, want %v", got, defaultPublicCommandWALGroupDelay)
+		}
+		gotPeer, gotPeerMax = g.peerWaitLimitsLocked()
+		g.mu.Unlock()
+		if gotPeer != 1500*time.Microsecond || gotPeerMax != 3000*time.Microsecond {
+			t.Fatalf("1.5ms peerWaitLimits = (%v, %v), want (1.5ms, 3ms)", gotPeer, gotPeerMax)
+		}
+
+		// Slow cloud disk (4ms fsync): clamped cleanly to default 200us arrival and 3.5ms/6ms peer limits.
+		g.fsyncEWMANs.Store(uint64((4 * time.Millisecond).Nanoseconds()))
+		g.mu.Lock()
+		if got := g.arrivalDelayLocked(); got != defaultPublicCommandWALGroupDelay {
+			g.mu.Unlock()
+			t.Fatalf("4ms arrivalDelay = %v, want %v", got, defaultPublicCommandWALGroupDelay)
+		}
+		gotPeer, gotPeerMax = g.peerWaitLimitsLocked()
+		g.mu.Unlock()
+		if gotPeer != defaultPublicCommandWALGroupPeerDelay || gotPeerMax != defaultPublicCommandWALGroupPeerMaxDelay {
+			t.Fatalf("4ms peerWaitLimits = (%v, %v), want (%v, %v)",
+				gotPeer, gotPeerMax, defaultPublicCommandWALGroupPeerDelay, defaultPublicCommandWALGroupPeerMaxDelay)
+		}
+
+		// Explicit caller/test overrides are NEVER overridden by EWMA.
+		g.fsyncEWMANs.Store(uint64((100 * time.Microsecond).Nanoseconds()))
+		g.mu.Lock()
+		g.delay = 750 * time.Microsecond
+		g.peerDelay = 12 * time.Millisecond
+		g.peerMaxDelay = 25 * time.Millisecond
+		if got := g.arrivalDelayLocked(); got != 750*time.Microsecond {
+			g.mu.Unlock()
+			t.Fatalf("explicit delay override = %v, want 750us", got)
+		}
+		gotPeer, gotPeerMax = g.peerWaitLimitsLocked()
+		g.mu.Unlock()
+		if gotPeer != 12*time.Millisecond || gotPeerMax != 25*time.Millisecond {
+			t.Fatalf("explicit peer override = (%v, %v), want (12ms, 25ms)", gotPeer, gotPeerMax)
+		}
+	})
+
+	t.Run("FastNVMEEWMAStillCoalescesCOWPeersAndCapsStall", func(t *testing.T) {
+		db := peerSlidingTestOpenCOWDB(t)
+		defer func() { _ = db.Close() }()
+
+		group := &db.commandWALGroupCommit
+		// Seed fast 100us NVMe EWMA with NO explicit peerDelay/peerMaxDelay override.
+		group.fsyncEWMANs.Store(uint64((100 * time.Microsecond).Nanoseconds()))
+
+		heldIntent := true
+		group.durableIntents.Add(1)
+		releaseHeld := func() {
+			if heldIntent {
+				heldIntent = false
+				group.releaseDurableIntent()
+			}
+		}
+		defer releaseHeld()
+
+		// First writer enters peer wait; a stalled peer intent never completes.
+		// Under fast 100us EWMA, the leader caps wait at 500us (well below legacy 3.5ms).
+		began := time.Now()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- db.SetSync([]byte("ewma-cap-0"), []byte("v0"))
+		}()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("SetSync failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("SetSync timed out")
+		}
+		elapsed := time.Since(began)
+		releaseHeld()
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("stalled peer wait took %v under 100us EWMA", elapsed)
+		}
+		if group.peerWaitNsTotal.Load() == 0 {
+			t.Fatalf("expected peerWaitNsTotal > 0 during announced peer wait")
 		}
 	})
 }

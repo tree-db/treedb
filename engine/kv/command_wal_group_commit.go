@@ -14,8 +14,11 @@ import (
 
 const (
 	defaultPublicCommandWALGroupDelay                    = 200 * time.Microsecond
+	defaultPublicCommandWALGroupArrivalMinDelay          = 25 * time.Microsecond
 	defaultPublicCommandWALGroupPeerDelay                = 3500 * time.Microsecond
+	defaultPublicCommandWALGroupPeerMinDelay             = 500 * time.Microsecond
 	defaultPublicCommandWALGroupPeerMaxDelay             = 6 * time.Millisecond
+	defaultPublicCommandWALGroupPeerMaxMinDelay          = 1500 * time.Microsecond
 	defaultPublicCommandWALGroupBulkMinBytes             = 64 << 10
 	defaultPublicCommandWALGroupBulkCohortMinBytes       = 4 << 10
 	defaultPublicCommandWALGroupBulkPeerDelay            = 25 * time.Millisecond
@@ -28,49 +31,49 @@ const (
 )
 
 type publicCommandWALGroupCommit struct {
-	mu                       sync.Mutex
-	cond                     sync.Cond
-	wake                     chan struct{}
-	capturedPrefix           backenddb.CommandWALCapturedPrefix // exclusively owned by the active leader
-	timer                    *time.Timer
-	leaderActive             bool
-	nextTicket               uint64
-	completedTicket          uint64
-	publishTicket            uint64
-	serializedHighWater      uint64
-	terminalErr              error
-	pendingSingleton         uint64    // an idle mutation can form an immediate one-ticket epoch
-	pendingFirstTicket       uint64    // first ticket belonging to the pending epoch
+	mu                        sync.Mutex
+	cond                      sync.Cond
+	wake                      chan struct{}
+	capturedPrefix            backenddb.CommandWALCapturedPrefix // exclusively owned by the active leader
+	timer                     *time.Timer
+	leaderActive              bool
+	nextTicket                uint64
+	completedTicket           uint64
+	publishTicket             uint64
+	serializedHighWater       uint64
+	terminalErr               error
+	pendingSingleton          uint64    // an idle mutation can form an immediate one-ticket epoch
+	pendingFirstTicket        uint64    // first ticket belonging to the pending epoch
 	pendingDeadline           time.Time // collection starts at first registration, including prior I/O
 	pendingLastJoin           time.Time // timestamp of the most recent durable join in the pending epoch
 	pendingQueuedBehindLeader bool      // pending epoch began while a prior physical sync was active
 	pendingBulkCohort         bool      // pending epoch includes a compressed bulk insert cohort commit
 	pendingSealed             bool      // caller-owned aggregate already completed its collection window
-	pendingCount             int
-	pendingCommits           int
-	pendingBarrier           rootpublication.AcceptedTicket // one original FIFO slot for this COW epoch
-	pendingBytes             int
-	pendingForceTickets      []uint64
-	pendingTriggered         bool
-	retryableErrors          map[uint64]error
-	delay                    time.Duration
-	peerDelay                time.Duration
-	peerMaxDelay             time.Duration
-	bulkPeerMinBytes         int
-	bulkPeerDelay            time.Duration
-	bulkPeerMaxDelay         time.Duration
-	bulkQueuedGraceDelay     time.Duration
-	maxCommits               int
-	maxBytes                 int
-	testBeforeSync           func(groupSize int)
-	testAfterRegister        func(ticket uint64, durable bool)
-	testAfterWait            func(ticket uint64)
-	testBeforeLeaderWait     func()
-	testBeforeNativeComplete func()
-	durableIntents           atomic.Int64
-	bulkDurableIntents       atomic.Int64
-	leaderWaitingPeer        atomic.Bool
-	publishTicketAtomic      atomic.Uint64
+	pendingCount              int
+	pendingCommits            int
+	pendingBarrier            rootpublication.AcceptedTicket // one original FIFO slot for this COW epoch
+	pendingBytes              int
+	pendingForceTickets       []uint64
+	pendingTriggered          bool
+	retryableErrors           map[uint64]error
+	delay                     time.Duration
+	peerDelay                 time.Duration
+	peerMaxDelay              time.Duration
+	bulkPeerMinBytes          int
+	bulkPeerDelay             time.Duration
+	bulkPeerMaxDelay          time.Duration
+	bulkQueuedGraceDelay      time.Duration
+	maxCommits                int
+	maxBytes                  int
+	testBeforeSync            func(groupSize int)
+	testAfterRegister         func(ticket uint64, durable bool)
+	testAfterWait             func(ticket uint64)
+	testBeforeLeaderWait      func()
+	testBeforeNativeComplete  func()
+	durableIntents            atomic.Int64
+	bulkDurableIntents        atomic.Int64
+	leaderWaitingPeer         atomic.Bool
+	publishTicketAtomic       atomic.Uint64
 
 	attempts             atomic.Uint64
 	groups               atomic.Uint64
@@ -92,6 +95,10 @@ type publicCommandWALGroupCommit struct {
 	dependencyCoveredMax atomic.Uint64
 	waitNsTotal          atomic.Uint64
 	waitNsMax            atomic.Uint64
+	fsyncEWMANs          atomic.Uint64
+	syncNsTotal          atomic.Uint64
+	arrivalWaitNsTotal   atomic.Uint64
+	peerWaitNsTotal      atomic.Uint64
 	bypassRelaxedNoGroup atomic.Uint64
 	bypassSoloDurable    atomic.Uint64
 }
@@ -591,7 +598,7 @@ func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, 
 	if group.pendingCount == 0 {
 		now = time.Now()
 		group.pendingFirstTicket = ticket
-		group.pendingDeadline = now.Add(group.delay)
+		group.pendingDeadline = now.Add(group.arrivalDelayLocked())
 		group.pendingQueuedBehindLeader = group.leaderActive
 	}
 	group.pendingCount++
@@ -890,6 +897,64 @@ func (group *publicCommandWALGroupCommit) bulkPeerWaitActiveLocked() bool {
 	return group.pendingBytes >= bulkMinBytes
 }
 
+func clampPublicCommandWALDuration(d, minD, maxD time.Duration) time.Duration {
+	if d < minD {
+		return minD
+	}
+	if d > maxD {
+		return maxD
+	}
+	return d
+}
+
+// recordFsyncLatency updates the lock-free EWMA of physical WAL sync duration
+// (alpha = 1/8) outside group.mu.
+func (group *publicCommandWALGroupCommit) recordFsyncLatency(d time.Duration) {
+	sample := uint64(d.Nanoseconds())
+	if sample == 0 {
+		sample = 1
+	}
+	group.syncNsTotal.Add(sample)
+	for {
+		prev := group.fsyncEWMANs.Load()
+		var next uint64
+		if prev == 0 {
+			next = sample
+		} else {
+			next = (prev*7 + sample) / 8
+			if next == 0 {
+				next = 1
+			}
+		}
+		if group.fsyncEWMANs.CompareAndSwap(prev, next) {
+			return
+		}
+	}
+}
+
+// arrivalDelayLocked returns the deliberate arrival collection window for
+// waiting on unannounced concurrent writers. Explicit caller/test delay
+// overrides and hooks are preserved verbatim; otherwise measured fsync EWMA
+// scales the arrival budget within [25us, 200us].
+func (group *publicCommandWALGroupCommit) arrivalDelayLocked() time.Duration {
+	if group.delay != defaultPublicCommandWALGroupDelay ||
+		group.testBeforeSync != nil || group.testBeforeLeaderWait != nil {
+		return group.delay
+	}
+	ewma := group.fsyncEWMANs.Load()
+	if ewma == 0 {
+		return group.delay
+	}
+	activePeers := int(group.durableIntents.Load()) + group.pendingCount
+	var adaptive time.Duration
+	if activePeers >= 4 {
+		adaptive = time.Duration(ewma / 3)
+	} else {
+		adaptive = time.Duration(ewma / 4)
+	}
+	return clampPublicCommandWALDuration(adaptive, defaultPublicCommandWALGroupArrivalMinDelay, defaultPublicCommandWALGroupDelay)
+}
+
 func (group *publicCommandWALGroupCommit) peerWaitLimitsLocked() (peerDelay, peerMaxDelay time.Duration) {
 	if group.bulkPeerWaitActiveLocked() {
 		peerDelay = group.bulkPeerDelay
@@ -912,6 +977,28 @@ func (group *publicCommandWALGroupCommit) peerWaitLimitsLocked() (peerDelay, pee
 			peerMaxDelay = peerDelay
 		}
 		return peerDelay, peerMaxDelay
+	}
+	if group.peerDelay <= 0 && group.peerMaxDelay <= 0 {
+		if ewma := group.fsyncEWMANs.Load(); ewma > 0 {
+			// Scale announced COW producer preparation wait with physical fsync
+			// latency while keeping a preparation-safe floor (500us / 1500us) so
+			// concurrent COW cohorts still coalesce without 3.5ms-6ms stalls on
+			// fast local NVMe.
+			peerDelay = clampPublicCommandWALDuration(
+				time.Duration(ewma),
+				defaultPublicCommandWALGroupPeerMinDelay,
+				defaultPublicCommandWALGroupPeerDelay,
+			)
+			peerMaxDelay = clampPublicCommandWALDuration(
+				time.Duration(ewma*2),
+				defaultPublicCommandWALGroupPeerMaxMinDelay,
+				defaultPublicCommandWALGroupPeerMaxDelay,
+			)
+			if peerMaxDelay < peerDelay {
+				peerMaxDelay = peerDelay
+			}
+			return peerDelay, peerMaxDelay
+		}
 	}
 	peerDelay = group.peerDelay
 	if peerDelay <= 0 {
@@ -1083,6 +1170,7 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	// physical I/O never starts another full collection delay.
 	if !immediate {
 		if waitingPeer {
+			peerWaitBegan := time.Now()
 		peerWaitLoop:
 			for {
 				select {
@@ -1141,13 +1229,16 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 					break peerWaitLoop
 				}
 			}
+			group.peerWaitNsTotal.Add(uint64(time.Since(peerWaitBegan).Nanoseconds()))
 		} else {
+			arrivalWaitBegan := time.Now()
 			select {
 			case <-timer.C:
 				group.triggerTimeout.Add(1)
 			case <-wake:
 				stopAndDrainTimer(timer)
 			}
+			group.arrivalWaitNsTotal.Add(uint64(time.Since(arrivalWaitBegan).Nanoseconds()))
 		}
 	}
 	if waitingPeer {
@@ -1296,7 +1387,12 @@ func (group *publicCommandWALGroupCommit) syncAndCompleteGroup(tdb *DB, batch *p
 	group.syncs.Add(1)
 	priorBarrierLSN := batch.barrier.LSN
 	if batch.err == nil {
+		syncStart := time.Now()
 		batch.barrier, batch.err = batch.target.Sync()
+		syncDur := time.Since(syncStart)
+		if batch.err == nil {
+			group.recordFsyncLatency(syncDur)
+		}
 		if batch.barrier.LSN != 0 && batch.barrier.LSN != priorBarrierLSN {
 			tdb.recordPublicCommandWALPendingLSN(batch.barrier.LSN)
 		}
@@ -1394,6 +1490,10 @@ func (tdb *DB) publicCommandWALGroupStatsInto(stats map[string]string) {
 	stats["treedb.command_wal.group_commit.dependency_entries_covered_max"] = fmt.Sprintf("%d", group.dependencyCoveredMax.Load())
 	stats["treedb.command_wal.group_commit.wait_ns_total"] = fmt.Sprintf("%d", group.waitNsTotal.Load())
 	stats["treedb.command_wal.group_commit.wait_ns_max"] = fmt.Sprintf("%d", group.waitNsMax.Load())
+	stats["treedb.command_wal.group_commit.fsync_ewma_ns"] = fmt.Sprintf("%d", group.fsyncEWMANs.Load())
+	stats["treedb.command_wal.group_commit.sync_ns_total"] = fmt.Sprintf("%d", group.syncNsTotal.Load())
+	stats["treedb.command_wal.group_commit.arrival_wait_ns_total"] = fmt.Sprintf("%d", group.arrivalWaitNsTotal.Load())
+	stats["treedb.command_wal.group_commit.peer_wait_ns_total"] = fmt.Sprintf("%d", group.peerWaitNsTotal.Load())
 	stats["treedb.command_wal.group_commit.trigger.timeout_total"] = fmt.Sprintf("%d", group.triggerTimeout.Load())
 	stats["treedb.command_wal.group_commit.trigger.commit_limit_total"] = fmt.Sprintf("%d", group.triggerCommits.Load())
 	stats["treedb.command_wal.group_commit.trigger.byte_limit_total"] = fmt.Sprintf("%d", group.triggerBytes.Load())

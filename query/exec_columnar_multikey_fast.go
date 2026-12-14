@@ -3227,14 +3227,25 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	// Detect fast primary integer ORDER BY slot for O(1) Top-K rejection.
+	// Guard on infallible secondary ORDER BY expressions so O(1) pruning never
+	// skips a fallible secondary expression (e.g. division/modulo by zero).
 	fastTopKSlot := -1
 	fastTopKDesc := false
 	if useTopK && len(cp.orderBy) > 0 && cp.orderBy[0].expr != nil &&
 		cp.orderBy[0].expr.kind == ExprFieldRef && len(cp.orderBy[0].expr.subPath) == 0 {
-		s := cp.orderBy[0].expr.slotIdx
-		if s >= 0 && s < len(plan.keys)+len(plan.aggs) {
-			fastTopKSlot = s
-			fastTopKDesc = cp.orderBy[0].desc
+		allOrderInfallible := true
+		for oi := 1; oi < len(cp.orderBy); oi++ {
+			if !isInfallibleRadixExpr(cp.orderBy[oi].expr) {
+				allOrderInfallible = false
+				break
+			}
+		}
+		if allOrderInfallible {
+			s := cp.orderBy[0].expr.slotIdx
+			if s >= 0 && s < len(plan.keys)+len(plan.aggs) {
+				fastTopKSlot = s
+				fastTopKDesc = cp.orderBy[0].desc
+			}
 		}
 	}
 

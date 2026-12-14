@@ -6,12 +6,14 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 const (
@@ -40,6 +42,17 @@ const (
 	hashSortedSlotPoolMinShift   = 7  // 128 (2 KiB)
 	hashSortedSlotPoolMaxShift   = 18 // 262144 (4 MiB)
 	hashSortedSlotPoolClassCount = hashSortedSlotPoolMaxShift - hashSortedSlotPoolMinShift + 1
+
+	// Strictly cap GC-surviving strong freelists across all HashSorted pool
+	// classes at 16 MiB total so quiescent heap-delta budgets remain bounded
+	// without requiring explicit external trim calls. Per-kind caps prevent any
+	// single buffer class from starving the others.
+	hashSortedStrongPoolMaxBytes  int64 = 16 << 20
+	hashSortedStrongArenaMaxBytes int64 = 10 << 20
+	hashSortedStrongEntryMaxBytes int64 = 6 << 20
+	hashSortedStrongSlotMaxBytes  int64 = 6 << 20
+	hashSortedEntryByteSize       int64 = int64(unsafe.Sizeof(hashSortedEntry{}))
+	hashSortedSlotByteSize        int64 = int64(unsafe.Sizeof(hashSortedHashSlot{}))
 
 	hashSortedHashMinCap    = 128
 	hashSortedHashInitSlots = 1024
@@ -92,7 +105,286 @@ func hashSortedEntryValueSize(flags byte, valLen int) int {
 	return valLen
 }
 
-// --- Bounded power-of-two sync.Pools for arena chunks, entries, and hash slots ---
+// --- Bounded GC-surviving strong freelists fronted over sync.Pools ---
+
+type hashSortedStrongPools struct {
+	mu         sync.Mutex
+	arenaBins  [hashArenaPoolClassCount][][]byte
+	entryBins  [hashSortedEntryPoolClassCount][][]hashSortedEntry
+	slotBins   [hashSortedSlotPoolClassCount][][]hashSortedHashSlot
+	arenaBytes int64
+	entryBytes int64
+	slotBytes  int64
+	totalBytes int64
+}
+
+var hashSortedStrong hashSortedStrongPools
+
+func (p *hashSortedStrongPools) getArena(idx, minCap int) []byte {
+	p.mu.Lock()
+	bin := p.arenaBins[idx]
+	if n := len(bin); n > 0 {
+		b := bin[n-1]
+		bin[n-1] = nil
+		p.arenaBins[idx] = bin[:n-1]
+		sz := int64(cap(b))
+		p.arenaBytes -= sz
+		p.totalBytes -= sz
+		p.mu.Unlock()
+		if cap(b) >= minCap {
+			return b
+		}
+		return nil
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *hashSortedStrongPools) putArena(idx int, b []byte) bool {
+	sz := int64(cap(b))
+	if sz <= 0 || sz > hashSortedStrongArenaMaxBytes {
+		return false
+	}
+	p.mu.Lock()
+	if p.arenaBytes+sz <= hashSortedStrongArenaMaxBytes && p.totalBytes+sz <= hashSortedStrongPoolMaxBytes {
+		p.arenaBins[idx] = append(p.arenaBins[idx], b)
+		p.arenaBytes += sz
+		p.totalBytes += sz
+		p.mu.Unlock()
+		return true
+	}
+	p.mu.Unlock()
+	return false
+}
+
+func (p *hashSortedStrongPools) getEntries(idx, minCap int) []hashSortedEntry {
+	p.mu.Lock()
+	bin := p.entryBins[idx]
+	if n := len(bin); n > 0 {
+		s := bin[n-1]
+		bin[n-1] = nil
+		p.entryBins[idx] = bin[:n-1]
+		sz := int64(cap(s)) * hashSortedEntryByteSize
+		p.entryBytes -= sz
+		p.totalBytes -= sz
+		p.mu.Unlock()
+		if cap(s) >= minCap {
+			return s
+		}
+		return nil
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *hashSortedStrongPools) putEntries(idx int, s []hashSortedEntry) bool {
+	sz := int64(cap(s)) * hashSortedEntryByteSize
+	if sz <= 0 || sz > hashSortedStrongEntryMaxBytes {
+		return false
+	}
+	p.mu.Lock()
+	if p.entryBytes+sz <= hashSortedStrongEntryMaxBytes && p.totalBytes+sz <= hashSortedStrongPoolMaxBytes {
+		p.entryBins[idx] = append(p.entryBins[idx], s)
+		p.entryBytes += sz
+		p.totalBytes += sz
+		p.mu.Unlock()
+		return true
+	}
+	p.mu.Unlock()
+	return false
+}
+
+func (p *hashSortedStrongPools) getSlots(idx, capacity int) []hashSortedHashSlot {
+	p.mu.Lock()
+	bin := p.slotBins[idx]
+	if n := len(bin); n > 0 {
+		s := bin[n-1]
+		bin[n-1] = nil
+		p.slotBins[idx] = bin[:n-1]
+		sz := int64(len(s)) * hashSortedSlotByteSize
+		p.slotBytes -= sz
+		p.totalBytes -= sz
+		p.mu.Unlock()
+		if len(s) == capacity {
+			return s
+		}
+		return nil
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *hashSortedStrongPools) putSlots(idx int, s []hashSortedHashSlot) bool {
+	sz := int64(len(s)) * hashSortedSlotByteSize
+	if sz <= 0 || sz > hashSortedStrongSlotMaxBytes {
+		return false
+	}
+	p.mu.Lock()
+	if p.slotBytes+sz <= hashSortedStrongSlotMaxBytes && p.totalBytes+sz <= hashSortedStrongPoolMaxBytes {
+		p.slotBins[idx] = append(p.slotBins[idx], s)
+		p.slotBytes += sz
+		p.totalBytes += sz
+		p.mu.Unlock()
+		return true
+	}
+	p.mu.Unlock()
+	return false
+}
+
+func (p *hashSortedStrongPools) retainedBytes() int64 {
+	p.mu.Lock()
+	n := p.totalBytes
+	p.mu.Unlock()
+	return n
+}
+
+func (p *hashSortedStrongPools) trim(maxBytes int64) int64 {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.totalBytes <= maxBytes {
+		return 0
+	}
+	if maxBytes == 0 {
+		dropped := p.totalBytes
+		for i := range p.arenaBins {
+			clear(p.arenaBins[i])
+			p.arenaBins[i] = nil
+		}
+		for i := range p.entryBins {
+			clear(p.entryBins[i])
+			p.entryBins[i] = nil
+		}
+		for i := range p.slotBins {
+			clear(p.slotBins[i])
+			p.slotBins[i] = nil
+		}
+		p.arenaBytes = 0
+		p.entryBytes = 0
+		p.slotBytes = 0
+		p.totalBytes = 0
+		return dropped
+	}
+
+	var dropped int64
+	for p.totalBytes > maxBytes {
+		const (
+			kindNone = iota
+			kindArena
+			kindEntry
+			kindSlot
+		)
+		bestKind := kindNone
+		bestIdx := -1
+		var bestSize int64
+
+		for i := len(p.arenaBins) - 1; i >= 0; i-- {
+			if len(p.arenaBins[i]) > 0 {
+				sz := int64(1) << (hashArenaPoolMinShift + i)
+				if sz > bestSize {
+					bestSize = sz
+					bestKind = kindArena
+					bestIdx = i
+				}
+				break
+			}
+		}
+		for i := len(p.entryBins) - 1; i >= 0; i-- {
+			if len(p.entryBins[i]) > 0 {
+				sz := (int64(1) << (hashSortedEntryPoolMinShift + i)) * hashSortedEntryByteSize
+				if sz > bestSize {
+					bestSize = sz
+					bestKind = kindEntry
+					bestIdx = i
+				}
+				break
+			}
+		}
+		for i := len(p.slotBins) - 1; i >= 0; i-- {
+			if len(p.slotBins[i]) > 0 {
+				sz := (int64(1) << (hashSortedSlotPoolMinShift + i)) * hashSortedSlotByteSize
+				if sz > bestSize {
+					bestSize = sz
+					bestKind = kindSlot
+					bestIdx = i
+				}
+				break
+			}
+		}
+		if bestKind == kindNone {
+			break
+		}
+
+		switch bestKind {
+		case kindArena:
+			bin := p.arenaBins[bestIdx]
+			for len(bin) > 0 && p.totalBytes > maxBytes {
+				last := len(bin) - 1
+				sz := int64(cap(bin[last]))
+				bin[last] = nil
+				bin = bin[:last]
+				p.arenaBytes -= sz
+				p.totalBytes -= sz
+				dropped += sz
+			}
+			if len(bin) == 0 {
+				p.arenaBins[bestIdx] = nil
+			} else {
+				p.arenaBins[bestIdx] = bin
+			}
+		case kindEntry:
+			bin := p.entryBins[bestIdx]
+			for len(bin) > 0 && p.totalBytes > maxBytes {
+				last := len(bin) - 1
+				sz := int64(cap(bin[last])) * hashSortedEntryByteSize
+				bin[last] = nil
+				bin = bin[:last]
+				p.entryBytes -= sz
+				p.totalBytes -= sz
+				dropped += sz
+			}
+			if len(bin) == 0 {
+				p.entryBins[bestIdx] = nil
+			} else {
+				p.entryBins[bestIdx] = bin
+			}
+		case kindSlot:
+			bin := p.slotBins[bestIdx]
+			for len(bin) > 0 && p.totalBytes > maxBytes {
+				last := len(bin) - 1
+				sz := int64(len(bin[last])) * hashSortedSlotByteSize
+				bin[last] = nil
+				bin = bin[:last]
+				p.slotBytes -= sz
+				p.totalBytes -= sz
+				dropped += sz
+			}
+			if len(bin) == 0 {
+				p.slotBins[bestIdx] = nil
+			} else {
+				p.slotBins[bestIdx] = bin
+			}
+		}
+	}
+	return dropped
+}
+
+// TrimHashSortedPools trims the package-level strong freelists for HashSorted
+// arena chunks, entry slices, and hash slot arrays down to at most maxBytes
+// (evicting largest size classes first). Passing maxBytes <= 0 drains all
+// strongly retained HashSorted pool buffers deterministically.
+func TrimHashSortedPools(maxBytes int64) int64 {
+	return hashSortedStrong.trim(maxBytes)
+}
+
+// HashSortedPoolRetainedBytes returns the total bytes currently retained in the
+// HashSorted GC-surviving strong freelists across arena, entry, and slot classes.
+func HashSortedPoolRetainedBytes() int64 {
+	return hashSortedStrong.retainedBytes()
+}
 
 var hashArenaPools [hashArenaPoolClassCount]sync.Pool
 
@@ -115,6 +407,9 @@ func getHashArenaChunk(capacity int) []byte {
 			pow2 = 1 << bits.Len(uint(pow2-1))
 		}
 		if idx, ok := hashArenaPoolClass(pow2); ok {
+			if b := hashSortedStrong.getArena(idx, pow2); b != nil {
+				return b[:cap(b)]
+			}
 			if v := hashArenaPools[idx].Get(); v != nil {
 				if bp, ok := v.(*[]byte); ok && bp != nil && cap(*bp) >= pow2 {
 					b := *bp
@@ -128,11 +423,18 @@ func getHashArenaChunk(capacity int) []byte {
 }
 
 func putHashArenaChunk(chunk []byte) {
+	putHashArenaChunkWithPolicy(chunk, true)
+}
+
+func putHashArenaChunkWithPolicy(chunk []byte, allowStrong bool) {
 	if chunk == nil {
 		return
 	}
 	if idx, ok := hashArenaPoolClass(cap(chunk)); ok {
 		b := chunk[:0]
+		if allowStrong && hashSortedStrong.putArena(idx, b) {
+			return
+		}
 		hashArenaPools[idx].Put(&b)
 	}
 }
@@ -160,6 +462,9 @@ func getHashSortedEntries(capacity int) []hashSortedEntry {
 		pow2 = 1 << bits.Len(uint(pow2-1))
 	}
 	if idx, ok := hashSortedEntryPoolClass(pow2); ok {
+		if s := hashSortedStrong.getEntries(idx, pow2); s != nil {
+			return s[:0]
+		}
 		if v := hashSortedEntryPools[idx].Get(); v != nil {
 			if sp, ok := v.(*[]hashSortedEntry); ok && sp != nil && cap(*sp) >= pow2 {
 				return (*sp)[:0]
@@ -171,11 +476,18 @@ func getHashSortedEntries(capacity int) []hashSortedEntry {
 }
 
 func putHashSortedEntries(entries []hashSortedEntry) {
+	putHashSortedEntriesWithPolicy(entries, true)
+}
+
+func putHashSortedEntriesWithPolicy(entries []hashSortedEntry, allowStrong bool) {
 	if cap(entries) == 0 {
 		return
 	}
 	if idx, ok := hashSortedEntryPoolClass(cap(entries)); ok {
 		s := entries[:0]
+		if allowStrong && hashSortedStrong.putEntries(idx, s) {
+			return
+		}
 		hashSortedEntryPools[idx].Put(&s)
 	}
 }
@@ -194,6 +506,10 @@ func hashSortedSlotPoolClass(capacity int) (int, bool) {
 
 func getHashSortedSlots(capacity int) []hashSortedHashSlot {
 	if idx, ok := hashSortedSlotPoolClass(capacity); ok {
+		if slots := hashSortedStrong.getSlots(idx, capacity); slots != nil {
+			clear(slots)
+			return slots
+		}
 		if v := hashSortedSlotPools[idx].Get(); v != nil {
 			if sp, ok := v.(*[]hashSortedHashSlot); ok && sp != nil && len(*sp) == capacity {
 				slots := *sp
@@ -206,10 +522,17 @@ func getHashSortedSlots(capacity int) []hashSortedHashSlot {
 }
 
 func putHashSortedSlots(slots []hashSortedHashSlot) {
+	putHashSortedSlotsWithPolicy(slots, true)
+}
+
+func putHashSortedSlotsWithPolicy(slots []hashSortedHashSlot, allowStrong bool) {
 	if len(slots) == 0 {
 		return
 	}
 	if idx, ok := hashSortedSlotPoolClass(len(slots)); ok {
+		if allowStrong && hashSortedStrong.putSlots(idx, slots) {
+			return
+		}
 		s := slots
 		hashSortedSlotPools[idx].Put(&s)
 	}
@@ -271,11 +594,35 @@ func (t *hashSortedHashIndex) clear() {
 }
 
 func (t *hashSortedHashIndex) drop(poolSlots bool) {
+	t.dropWithPolicy(poolSlots, true)
+}
+
+func (t *hashSortedHashIndex) dropWithPolicy(poolSlots, allowStrong bool) {
 	if poolSlots && len(t.slots) > 0 {
-		putHashSortedSlots(t.slots)
+		putHashSortedSlotsWithPolicy(t.slots, allowStrong)
 	}
 	t.slots = nil
 	t.count = 0
+}
+
+func (t *hashSortedHashIndex) reserve(targetEntries int) {
+	if targetEntries <= 0 {
+		return
+	}
+	if len(t.slots) > 0 && targetEntries <= hashSortedHashMaxLoad(len(t.slots)) {
+		return
+	}
+	needCap := hashSortedHashCapForEntries(targetEntries)
+	if len(t.slots) == 0 {
+		if needCap < hashSortedHashInitSlots {
+			needCap = hashSortedHashInitSlots
+		}
+		t.slots = getHashSortedSlots(needCap)
+		return
+	}
+	if needCap > len(t.slots) {
+		t.grow(needCap)
+	}
 }
 
 func (t *hashSortedHashIndex) grow(newCap int) {
@@ -539,9 +886,13 @@ func (a *hashArena) copyBytesWithLoc(src []byte) (chunkIdx uint32, off uint32, d
 }
 
 func (a *hashArena) releaseAll(poolChunks bool) {
+	a.releaseAllWithPolicy(poolChunks, true)
+}
+
+func (a *hashArena) releaseAllWithPolicy(poolChunks, allowStrong bool) {
 	if poolChunks {
 		for _, c := range a.chunks {
-			putHashArenaChunk(c)
+			putHashArenaChunkWithPolicy(c, allowStrong)
 		}
 	}
 	clear(a.chunks)
@@ -553,8 +904,12 @@ func (a *hashArena) releaseAll(poolChunks bool) {
 }
 
 func (a *hashArena) resetWithLimit(maxBytes int) {
-	if maxBytes <= 0 || len(a.chunks) == 0 {
-		a.releaseAll(true)
+	if maxBytes <= 0 {
+		a.releaseAllWithPolicy(true, false)
+		return
+	}
+	if len(a.chunks) == 0 {
+		a.releaseAllWithPolicy(false, false)
 		return
 	}
 	keep := 0
@@ -629,20 +984,23 @@ func (a *hashArena) resetKeepFirstChunk() {
 // --- HashSorted memtable ---
 
 type HashSorted struct {
-	mu            sync.RWMutex
-	indexTable    hashSortedHashIndex
-	entries       []hashSortedEntry
-	extKeys       [][]byte
-	extVals       [][]byte
-	extValFree    []uint32
-	sizeBytes     int64
-	maxKeyIdx     uint32
-	hasMaxKey     bool
-	sortedEntries []uint32
-	sortedValid   bool
-	frozen        bool
-	hasDeletes    bool
-	arena         hashArena
+	freezeMu       sync.Mutex
+	mu             sync.RWMutex
+	indexTable     hashSortedHashIndex
+	entries        []hashSortedEntry
+	retiredEntries [][]hashSortedEntry
+	extKeys        [][]byte
+	extVals        [][]byte
+	extValFree     []uint32
+	sizeBytes      int64
+	maxKeyIdx      uint32
+	hasMaxKey      bool
+	sortedEntries  []uint32
+	sortedValid    bool
+	frozen         bool
+	hasDeletes     bool
+	snapActive     int
+	arena          hashArena
 
 	// Incremental ordering:
 	// We record first-seen entry indices into pendingEntries and seal them into
@@ -662,11 +1020,12 @@ type HashSorted struct {
 func (*HashSorted) StableUnsafeIteratorSlices() bool { return true }
 
 type hashSortedIndex struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	waiters int
-	done    map[uint64]struct{}
-	doneTo  uint64
+	mu           sync.Mutex
+	cond         *sync.Cond
+	waiters      int
+	done         map[uint64]struct{}
+	doneTo       uint64
+	doneToAtomic atomic.Uint64
 
 	// runs stores sorted entry-index chunks indexed by sequence number (seq-1).
 	// When doneTo >= N, runs[0:N] are populated.
@@ -757,9 +1116,13 @@ func (m *HashSorted) Reset() {
 	// finish before reusing the arena memory.
 	m.waitIndexerAndFinalize()
 
+	m.freezeMu.Lock()
+	defer m.freezeMu.Unlock()
+
 	m.mu.Lock()
 	m.indexTable.clear()
 	m.entries = m.entries[:0]
+	m.drainRetiredEntriesLocked(true)
 	clear(m.extKeys)
 	m.extKeys = m.extKeys[:0]
 	clear(m.extVals)
@@ -786,9 +1149,13 @@ func (m *HashSorted) Reset() {
 // ResetWithCapacityLimit clears all entries after waiting for any pending
 // asynchronous indexer/finalizer work and bounds retained hash table, slice, and
 // arena capacity to the target byte budget. When capacity <= 0, all backing
-// storage is released (and eligible buffers are returned to bounded pools).
+// storage is released (returning eligible buffers only to GC-evictable sync.Pool,
+// never to the strong freelist).
 func (m *HashSorted) ResetWithCapacityLimit(capacity int) {
 	m.waitIndexerAndFinalize()
+
+	m.freezeMu.Lock()
+	defer m.freezeMu.Unlock()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -797,15 +1164,18 @@ func (m *HashSorted) ResetWithCapacityLimit(capacity int) {
 	clear(m.extVals)
 
 	if capacity <= 0 {
-		m.indexTable.drop(true)
-		putHashSortedEntries(m.entries)
+		m.indexTable.dropWithPolicy(true, false)
+		putHashSortedEntriesWithPolicy(m.entries, false)
 		m.entries = nil
+		m.drainRetiredEntriesLocked(false)
+		m.retiredEntries = nil
 		m.extKeys = nil
 		m.extVals = nil
 		m.extValFree = nil
 		m.sortedEntries = nil
-		m.arena.releaseAll(true)
+		m.arena.releaseAllWithPolicy(true, false)
 	} else {
+		m.drainRetiredEntriesLocked(true)
 		targetEntries := hashSortedInitialEntries(capacity)
 		maxRetainEntries := targetEntries * 2
 		if maxRetainEntries < hashSortedMinInitialEntries*2 {
@@ -813,7 +1183,7 @@ func (m *HashSorted) ResetWithCapacityLimit(capacity int) {
 		}
 		maxRetainSlots := hashSortedHashCapForEntries(maxRetainEntries)
 		if m.indexTable.cap() > maxRetainSlots {
-			m.indexTable.drop(true)
+			m.indexTable.dropWithPolicy(true, true)
 		} else {
 			m.indexTable.clear()
 		}
@@ -882,13 +1252,18 @@ func (m *HashSorted) TrimQuiescent() bool {
 	}
 	m.waitIndexerAndFinalize()
 
+	m.freezeMu.Lock()
+	defer m.freezeMu.Unlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.indexTable.len() != 0 || m.frozen {
 		return false
 	}
-	m.indexTable.drop(false)
+	m.indexTable.dropWithPolicy(false, false)
 	m.entries = nil
+	m.drainRetiredEntriesLocked(false)
+	m.retiredEntries = nil
 	clear(m.extKeys)
 	m.extKeys = nil
 	clear(m.extVals)
@@ -907,8 +1282,76 @@ func (m *HashSorted) TrimQuiescent() bool {
 	m.index.resetDropDone()
 	m.finalizeOnce = sync.Once{}
 	m.finalizeDone = nil
-	m.arena.releaseAll(false)
+	m.arena.releaseAllWithPolicy(false, false)
 	return true
+}
+
+// ReserveAdditionalEntries implements EntryCapacityReserver, pre-sizing both
+// m.entries and m.indexTable from pooled power-of-two classes before batch writes.
+func (m *HashSorted) ReserveAdditionalEntries(additional int) {
+	if m == nil || additional <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.reserveEntriesLocked(additional)
+	m.indexTable.reserve(m.indexTable.len() + additional)
+	m.mu.Unlock()
+}
+
+func (m *HashSorted) canRecycleOldEntriesLocked() bool {
+	return m.snapActive == 0 && (m.nextSeq == 0 || m.index.doneToAtomic.Load() >= m.nextSeq)
+}
+
+func (m *HashSorted) retireOldEntriesLocked(old []hashSortedEntry) {
+	if cap(old) == 0 {
+		return
+	}
+	if _, poolable := hashSortedEntryPoolClass(cap(old)); !poolable {
+		return
+	}
+	if m.canRecycleOldEntriesLocked() {
+		putHashSortedEntries(old)
+		if len(m.retiredEntries) > 0 {
+			m.drainRetiredEntriesLocked(true)
+		}
+		return
+	}
+	m.retiredEntries = append(m.retiredEntries, old)
+}
+
+func (m *HashSorted) drainRetiredEntriesLocked(pool bool) {
+	if len(m.retiredEntries) == 0 {
+		return
+	}
+	if pool {
+		for _, s := range m.retiredEntries {
+			putHashSortedEntries(s)
+		}
+	}
+	clear(m.retiredEntries)
+	m.retiredEntries = m.retiredEntries[:0]
+}
+
+func (m *HashSorted) reserveEntriesLocked(additional int) {
+	if additional <= 0 {
+		return
+	}
+	needed := len(m.entries) + additional
+	if needed <= cap(m.entries) {
+		return
+	}
+	nextCap := cap(m.entries) * 2
+	if nextCap < needed {
+		nextCap = needed
+	}
+	if nextCap < hashSortedMinInitialEntries {
+		nextCap = hashSortedMinInitialEntries
+	}
+	newEntries := getHashSortedEntries(nextCap)
+	newEntries = append(newEntries, m.entries...)
+	oldEntries := m.entries
+	m.entries = newEntries
+	m.retireOldEntriesLocked(oldEntries)
 }
 
 // ArenaRetainedBytes returns the total byte capacity of arena chunks retained
@@ -941,10 +1384,15 @@ func (m *HashSorted) ApplyStealSortedBatchTrusted(entries []batchpkg.Entry, onKe
 }
 
 func (m *HashSorted) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borrowValues bool, storeInlinePtrValues bool, onKey func(key []byte)) bool {
+	if len(entries) == 0 {
+		return false
+	}
 	borrowedValues := false
 	var chunks []hashSortedIndexWork
 
 	m.mu.Lock()
+	m.reserveEntriesLocked(len(entries))
+	m.indexTable.reserve(m.indexTable.len() + len(entries))
 	if m.canAppendAfterMaxLocked(entries) {
 		m.preparePendingAppendLocked(len(entries), entries[0].Key, true)
 		addedBytes := 0
@@ -983,9 +1431,14 @@ func (m *HashSorted) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borro
 }
 
 func (m *HashSorted) applyStealSortedBatch(entries []batchpkg.Entry, onKey func(key []byte), trustedOrder bool) {
+	if len(entries) == 0 {
+		return
+	}
 	var chunks []hashSortedIndexWork
 
 	m.mu.Lock()
+	m.reserveEntriesLocked(len(entries))
+	m.indexTable.reserve(m.indexTable.len() + len(entries))
 	canAppend := false
 	if trustedOrder {
 		canAppend = m.canAppendAfterMaxLocked(entries)
@@ -1209,6 +1662,9 @@ func (m *HashSorted) PutWithCallback(key, value []byte, cb func(k, v []byte) err
 			return err
 		}
 	}
+	if len(m.entries) == cap(m.entries) {
+		m.reserveEntriesLocked(1)
+	}
 	newIdx := uint32(len(m.entries))
 	m.entries = append(m.entries, hashSortedEntry{
 		revision: page.LegacyEntryRevision,
@@ -1282,6 +1738,9 @@ func (m *HashSorted) DeleteWithCallback(key []byte, cb func(k, v []byte) error) 
 			m.mu.Unlock()
 			return err
 		}
+	}
+	if len(m.entries) == cap(m.entries) {
+		m.reserveEntriesLocked(1)
 	}
 	newIdx := uint32(len(m.entries))
 	m.entries = append(m.entries, hashSortedEntry{
@@ -1632,70 +2091,125 @@ func (m *HashSorted) ensureIndexFrozen() {
 	}
 	m.mu.RUnlock()
 
+	m.freezeMu.Lock()
+	defer m.freezeMu.Unlock()
+
 	m.mu.Lock()
 	if m.sortedValid {
 		m.mu.Unlock()
 		return
 	}
-	target := m.nextSeq
+	prevSeq := m.nextSeq
 	pending := m.pendingEntries
 	pendingSorted := m.pendingSorted
 	dst := m.sortedEntries
-	snap := m.keySnapshotLocked()
+	m.sortedEntries = nil
 	m.pendingEntries = nil
 	m.pendingBytes = 0
 	m.pendingSorted = false
+	var finalSeq uint64
+	target := prevSeq
+	if len(pending) > 0 {
+		// Reserve finalSeq under m.mu.Lock() before unlocking so no concurrent
+		// writer sealing a chunk can collide on idx.runs[seq-1].
+		m.nextSeq++
+		finalSeq = m.nextSeq
+		target = finalSeq
+	}
+	snap := m.keySnapshotLocked()
+	m.snapActive++
 	m.mu.Unlock()
 
-	m.index.wait(target)
-
-	// Seal any remaining entries locally as a final chunk after prior chunks have
-	// completed to preserve the seq->run mapping.
+	// Sort and apply any remaining pending entries locally using the reserved
+	// finalSeq; hashSortedIndex tracks out-of-order completion via idx.done.
 	if len(pending) > 0 {
 		if !pendingSorted {
 			slices.SortFunc(pending, func(a, b uint32) int {
 				return bytes.Compare(snap.keyView(a), snap.keyView(b))
 			})
 		}
-		finalSeq := target + 1
 		m.index.apply(finalSeq, pending)
-		target = finalSeq
-		m.mu.Lock()
-		if m.nextSeq < target {
-			m.nextSeq = target
-		}
-		m.mu.Unlock()
 	}
 
+	m.index.wait(target)
+
 	runs, total := m.index.snapshotRuns(target)
+	var indicesComplete bool
+	if total > 0 {
+		dst, indicesComplete = mergeSortedEntryRunsInto(dst, runs, total, snap)
+	}
+
+	m.mu.Lock()
+	m.snapActive--
 	if total == 0 {
-		m.mu.Lock()
-		m.sortedEntries = m.sortedEntries[:0]
+		if m.nextSeq == target && len(m.pendingEntries) == 0 && m.indexTable.len() == 0 && len(m.entries) == 0 {
+			if dst != nil {
+				m.sortedEntries = dst[:0]
+			} else {
+				m.sortedEntries = m.sortedEntries[:0]
+			}
+			m.sortedValid = true
+			if m.canRecycleOldEntriesLocked() {
+				m.drainRetiredEntriesLocked(true)
+			}
+			m.mu.Unlock()
+			m.index.dropRuns()
+			return
+		}
+		m.rebuildSortedEntriesAndUnlock(dst)
+		m.index.dropRuns()
+		return
+	}
+
+	// O(1) completeness guard under m.mu.Lock(): when every entry index in
+	// [0, total) is accounted for and no concurrent writes or stale-index
+	// deletions changed m.nextSeq / m.pendingEntries / m.indexTable / m.entries,
+	// dst is guaranteed to match the exact sorted hash table.
+	if indicesComplete &&
+		m.nextSeq == target &&
+		len(m.pendingEntries) == 0 &&
+		m.indexTable.len() == total &&
+		len(m.entries) == total &&
+		len(dst) == total {
+		m.sortedEntries = dst
 		m.sortedValid = true
+		if m.canRecycleOldEntriesLocked() {
+			m.drainRetiredEntriesLocked(true)
+		}
 		m.mu.Unlock()
 		m.index.dropRuns()
 		return
 	}
 
-	dst = mergeSortedEntryRunsInto(dst, runs, total, snap)
+	m.rebuildSortedEntriesAndUnlock(dst)
+	m.index.dropRuns()
+}
 
-	m.mu.Lock()
-	if !m.sortedEntriesMatchItemsLocked(dst, total) {
-		// Safety fallback: if indexing missed or corrupted entries, rebuild
-		// directly from the hash table.
-		rebuilt := m.sortedEntries
+// rebuildSortedEntriesAndUnlock rebuilds m.sortedEntries directly from
+// m.indexTable. Caller must hold m.freezeMu and m.mu.Lock(); m.mu is unlocked
+// on return.
+func (m *HashSorted) rebuildSortedEntriesAndUnlock(reusable []uint32) {
+	rebuilt := reusable
+	if cap(m.sortedEntries) > cap(rebuilt) {
+		rebuilt = m.sortedEntries
+	}
+	m.sortedEntries = nil
+
+	for attempt := 0; attempt < 2; attempt++ {
 		count := m.indexTable.len()
+		entriesLen := len(m.entries)
 		if cap(rebuilt) < count {
 			rebuilt = make([]uint32, 0, count)
 		} else {
 			rebuilt = rebuilt[:0]
 		}
 		m.indexTable.forEach(func(idx uint32) {
-			if int(idx) < len(m.entries) {
+			if int(idx) < entriesLen {
 				rebuilt = append(rebuilt, idx)
 			}
 		})
 		curSnap := m.keySnapshotLocked()
+		m.snapActive++
 		m.mu.Unlock()
 
 		slices.SortFunc(rebuilt, func(a, b uint32) int {
@@ -1703,16 +2217,27 @@ func (m *HashSorted) ensureIndexFrozen() {
 		})
 
 		m.mu.Lock()
-		m.sortedEntries = rebuilt
-		m.sortedValid = true
-		m.mu.Unlock()
-		m.index.dropRuns()
-		return
+		m.snapActive--
+		if m.indexTable.len() == len(rebuilt) && len(m.entries) == entriesLen {
+			m.sortedEntries = rebuilt
+			m.sortedValid = true
+			if m.canRecycleOldEntriesLocked() {
+				m.drainRetiredEntriesLocked(true)
+			}
+			m.mu.Unlock()
+			return
+		}
 	}
-	m.sortedEntries = dst
-	m.sortedValid = true
+
+	// Concurrent writers continued mutating across unlocked rebuild attempts;
+	// finish under m.mu.Lock() to guarantee termination and exact completeness.
+	m.sortedEntries = rebuilt[:0]
+	m.sortedValid = false
+	m.ensureSortedLocked()
+	if m.canRecycleOldEntriesLocked() {
+		m.drainRetiredEntriesLocked(true)
+	}
 	m.mu.Unlock()
-	m.index.dropRuns()
 }
 
 func (m *HashSorted) sortedEntriesMatchItemsLocked(sorted []uint32, total int) bool {
@@ -1907,6 +2432,9 @@ func (m *HashSorted) setEntryLockedWithOwnership(key, value []byte, ptr page.Val
 	if flags&node.FlagPointer != 0 {
 		ent.ptr = ptr
 	}
+	if len(m.entries) == cap(m.entries) {
+		m.reserveEntriesLocked(1)
+	}
 	newIdx := uint32(len(m.entries))
 	m.entries = append(m.entries, ent)
 	m.indexTable.insertNewWithHash(h, newIdx)
@@ -1942,6 +2470,9 @@ func (m *HashSorted) setEntryNewCopyNoChunkLocked(op batchpkg.Entry, borrowValue
 	}
 	if flags&node.FlagPointer != 0 {
 		ent.ptr = ptr
+	}
+	if len(m.entries) == cap(m.entries) {
+		m.reserveEntriesLocked(1)
 	}
 	newIdx := uint32(len(m.entries))
 	m.entries = append(m.entries, ent)
@@ -1985,6 +2516,9 @@ func (m *HashSorted) setEntryNewStealNoChunkLocked(op batchpkg.Entry) (uint32, i
 	}
 	if flags&node.FlagPointer != 0 {
 		ent.ptr = ptr
+	}
+	if len(m.entries) == cap(m.entries) {
+		m.reserveEntriesLocked(1)
 	}
 	newIdx := uint32(len(m.entries))
 	m.entries = append(m.entries, ent)
@@ -2042,6 +2576,7 @@ func (idx *hashSortedIndex) reset() {
 	idx.mu.Lock()
 	idx.runs = nil
 	idx.doneTo = 0
+	idx.doneToAtomic.Store(0)
 	if idx.done != nil {
 		clear(idx.done)
 	}
@@ -2052,6 +2587,7 @@ func (idx *hashSortedIndex) resetDropDone() {
 	idx.mu.Lock()
 	idx.runs = nil
 	idx.doneTo = 0
+	idx.doneToAtomic.Store(0)
 	idx.done = nil
 	idx.mu.Unlock()
 }
@@ -2101,6 +2637,7 @@ func (idx *hashSortedIndex) markDoneLocked(seq uint64) {
 			delete(idx.done, next)
 			idx.doneTo = next
 		}
+		idx.doneToAtomic.Store(idx.doneTo)
 		return
 	}
 	if idx.done == nil {
@@ -2187,9 +2724,26 @@ func heapPopMerge(h []hashRunMergeItem) (hashRunMergeItem, []hashRunMergeItem) {
 	return out, h
 }
 
-func mergeSortedEntryRunsInto(dst []uint32, runs [][]uint32, total int, snap hashSortedKeySnapshot) []uint32 {
+func hashSortedExpectedIndexXor(n int) uint64 {
+	if n <= 1 {
+		return 0
+	}
+	k := uint64(n - 1)
+	switch k & 3 {
+	case 0:
+		return k
+	case 1:
+		return 1
+	case 2:
+		return k + 1
+	default:
+		return 0
+	}
+}
+
+func mergeSortedEntryRunsInto(dst []uint32, runs [][]uint32, total int, snap hashSortedKeySnapshot) ([]uint32, bool) {
 	if total <= 0 {
-		return dst[:0]
+		return dst[:0], true
 	}
 
 	if cap(dst) < total {
@@ -2198,9 +2752,27 @@ func mergeSortedEntryRunsInto(dst []uint32, runs [][]uint32, total int, snap has
 		dst = dst[:total]
 	}
 
+	limit := uint32(total)
+	expectedSum := uint64(total) * uint64(total-1) / 2
+	expectedXor := hashSortedExpectedIndexXor(total)
+
 	if len(runs) == 1 {
-		copy(dst, runs[0])
-		return dst
+		run := runs[0]
+		if len(run) != total {
+			n := copy(dst, run)
+			return dst[:n], false
+		}
+		var idxSum, idxXor uint64
+		valid := true
+		for i, entryIdx := range run {
+			dst[i] = entryIdx
+			if entryIdx >= limit {
+				valid = false
+			}
+			idxSum += uint64(entryIdx)
+			idxXor ^= uint64(entryIdx)
+		}
+		return dst, valid && idxSum == expectedSum && idxXor == expectedXor
 	}
 
 	h := make([]hashRunMergeItem, 0, len(runs))
@@ -2218,11 +2790,23 @@ func mergeSortedEntryRunsInto(dst []uint32, runs [][]uint32, total int, snap has
 	}
 
 	out := 0
+	var idxSum, idxXor uint64
+	valid := true
 	for len(h) > 0 {
 		var item hashRunMergeItem
 		item, h = heapPopMerge(h)
-		dst[out] = item.entryIdx
+		if out >= total {
+			valid = false
+			break
+		}
+		entryIdx := item.entryIdx
+		dst[out] = entryIdx
 		out++
+		if entryIdx >= limit {
+			valid = false
+		}
+		idxSum += uint64(entryIdx)
+		idxXor ^= uint64(entryIdx)
 
 		run := runs[item.run]
 		nextPos := item.pos + 1
@@ -2237,7 +2821,7 @@ func mergeSortedEntryRunsInto(dst []uint32, runs [][]uint32, total int, snap has
 		}
 	}
 
-	return dst[:out]
+	return dst[:out], valid && out == total && idxSum == expectedSum && idxXor == expectedXor
 }
 
 // --- Iterators (direct []uint32 entry-index access, zero hash lookups) ---

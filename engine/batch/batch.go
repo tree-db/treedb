@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/mvccadmission"
 	"slices"
 	"sync"
+	"treedb.dev/internal/mvccadmission"
+	"unsafe"
 
 	"treedb.dev/engine/page"
 )
@@ -112,9 +113,14 @@ var batchPool = sync.Pool{New: func() any { return newPooledBatch() }}
 var largeEntryBatchPool = sync.Pool{New: func() any { return newPooledBatch() }}
 
 const (
+	// StrongLargeEntryBatchMinCap is the minimum reserved entry capacity eligible
+	// for the GC-surviving large-entry batch freelist.
+	StrongLargeEntryBatchMinCap = strongLargeEntryBatchMinCap
+
 	strongLargeEntryBatchMinCap   = 4096
-	strongLargeEntryBatchMaxCount = 4
-	strongLargeEntryBatchMaxTotal = 1 << 17 // 131,072 entries (~18 MiB ceiling)
+	strongLargeEntryBatchMaxCount = 8
+	strongLargeEntryBatchMaxTotal = 1 << 17  // 131,072 entries
+	strongLargeEntryBatchMaxBytes = 18 << 20 // 18 MiB ceiling (entries + retained arenas)
 )
 
 var (
@@ -122,7 +128,20 @@ var (
 	strongLargeEntryBatches      [strongLargeEntryBatchMaxCount]*Batch
 	strongLargeEntryBatchCount   int
 	strongLargeEntryBatchEntries int
+	strongLargeEntryBatchBytes   int
 )
+
+func batchArenaRetainedBytes(b *Batch) int {
+	total := 0
+	for i := range b.arenaChunks {
+		total += cap(b.arenaChunks[i])
+	}
+	return total
+}
+
+func batchStrongRetainedBytes(b *Batch) int {
+	return cap(b.entries)*int(unsafe.Sizeof(Entry{})) + batchArenaRetainedBytes(b)
+}
 
 func popStrongLargeEntryBatch() *Batch {
 	strongLargeEntryBatchMu.Lock()
@@ -134,6 +153,7 @@ func popStrongLargeEntryBatch() *Batch {
 	b := strongLargeEntryBatches[strongLargeEntryBatchCount]
 	strongLargeEntryBatches[strongLargeEntryBatchCount] = nil
 	strongLargeEntryBatchEntries -= cap(b.entries)
+	strongLargeEntryBatchBytes -= batchStrongRetainedBytes(b)
 	strongLargeEntryBatchMu.Unlock()
 	return b
 }
@@ -146,14 +166,24 @@ func pushStrongLargeEntryBatch(b *Batch) bool {
 	if c < strongLargeEntryBatchMinCap || c > maxLargeEntryBatchPoolCap {
 		return false
 	}
+	entryBytes := c * int(unsafe.Sizeof(Entry{}))
+	arenaBytes := batchArenaRetainedBytes(b)
 	strongLargeEntryBatchMu.Lock()
-	if strongLargeEntryBatchCount >= strongLargeEntryBatchMaxCount || strongLargeEntryBatchEntries+c > strongLargeEntryBatchMaxTotal {
+	if strongLargeEntryBatchCount >= strongLargeEntryBatchMaxCount ||
+		strongLargeEntryBatchEntries+c > strongLargeEntryBatchMaxTotal ||
+		strongLargeEntryBatchBytes+entryBytes > strongLargeEntryBatchMaxBytes {
 		strongLargeEntryBatchMu.Unlock()
 		return false
+	}
+	if arenaBytes > 0 && strongLargeEntryBatchBytes+entryBytes+arenaBytes > strongLargeEntryBatchMaxBytes {
+		clear(b.arenaChunks)
+		b.arenaChunks = nil
+		arenaBytes = 0
 	}
 	strongLargeEntryBatches[strongLargeEntryBatchCount] = b
 	strongLargeEntryBatchCount++
 	strongLargeEntryBatchEntries += c
+	strongLargeEntryBatchBytes += entryBytes + arenaBytes
 	strongLargeEntryBatchMu.Unlock()
 	return true
 }
@@ -380,7 +410,7 @@ func (b *Batch) CloseWithoutPooling() error {
 
 // Release resets and returns the batch to the pool.
 func Release(b *Batch) {
-	if b == nil {
+	if b == nil || b.closed {
 		return
 	}
 	b.resetForPool()

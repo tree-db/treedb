@@ -72,7 +72,9 @@ type Builder struct {
 	internalBaseSharedPrefix  int
 
 	internalPrefixEntries     []internalPrefixEntry
+	internalPrefixEntriesH    *internalPrefixEntriesHandle
 	internalPrefixFiles       []uint32
+	internalPrefixFilesH      *internalPrefixFilesHandle
 	internalPrefixStreamBytes int
 	internalPrefixState       internalPrefixChildDecodeState
 	internalPrefixFinalized   bool
@@ -99,6 +101,14 @@ type internalBaseEntriesHandle struct {
 	entries []internalBaseDeltaEntry
 }
 
+type internalPrefixEntriesHandle struct {
+	entries []internalPrefixEntry
+}
+
+type internalPrefixFilesHandle struct {
+	files []uint32
+}
+
 var leafColumnarV2ArenaPool = sync.Pool{
 	New: func() any {
 		return &byteArenaHandle{buf: make([]byte, 0, page.PageSize)}
@@ -112,10 +122,14 @@ var leafColumnarPrefixV2ValueArenaPool = sync.Pool{
 }
 
 const (
-	leafColumnarEntriesPoolInitCap = 256
-	leafColumnarEntriesPoolMaxCap  = 1024
-	internalBaseEntriesPoolInitCap = 256
-	internalBaseEntriesPoolMaxCap  = 1024
+	leafColumnarEntriesPoolInitCap   = 256
+	leafColumnarEntriesPoolMaxCap    = 1024
+	internalBaseEntriesPoolInitCap   = 256
+	internalBaseEntriesPoolMaxCap    = 1024
+	internalPrefixEntriesPoolInitCap = 256
+	internalPrefixEntriesPoolMaxCap  = 512
+	internalPrefixFilesPoolInitCap   = 16
+	internalPrefixFilesPoolMaxCap    = 128
 	// A builder may grow an arena beyond the page size while copying full
 	// keys. Bound backing borrowed by the next builder, regardless of the
 	// size of a prior (possibly unrelated) write.
@@ -142,6 +156,22 @@ var internalBaseEntriesPool = sync.Pool{
 	New: func() any {
 		return &internalBaseEntriesHandle{
 			entries: make([]internalBaseDeltaEntry, 0, internalBaseEntriesPoolInitCap),
+		}
+	},
+}
+
+var internalPrefixEntriesPool = sync.Pool{
+	New: func() any {
+		return &internalPrefixEntriesHandle{
+			entries: make([]internalPrefixEntry, 0, internalPrefixEntriesPoolInitCap),
+		}
+	},
+}
+
+var internalPrefixFilesPool = sync.Pool{
+	New: func() any {
+		return &internalPrefixFilesHandle{
+			files: make([]uint32, 0, internalPrefixFilesPoolInitCap),
 		}
 	},
 }
@@ -345,20 +375,49 @@ func (b *Builder) ResetWithOptions(data []byte, pType page.PageType, opts Builde
 			}
 		}
 	}
-	if pType == page.PageTypeInternal && (opts.InternalBaseDelta || opts.InternalPrefixCompression) {
-		if pooled, ok := internalBaseEntriesPool.Get().(*internalBaseEntriesHandle); ok {
-			if cap(pooled.entries) == 0 {
-				pooled.entries = make([]internalBaseDeltaEntry, 0, internalBaseEntriesPoolInitCap)
+	if pType == page.PageTypeInternal {
+		if b.internalBaseDelta {
+			if pooled, ok := internalBaseEntriesPool.Get().(*internalBaseEntriesHandle); ok {
+				if cap(pooled.entries) == 0 {
+					pooled.entries = make([]internalBaseDeltaEntry, 0, internalBaseEntriesPoolInitCap)
+				}
+				b.internalBaseEntriesH = pooled
+				b.internalBaseEntries = pooled.entries[:0]
+				pooled.entries = nil
 			}
-			b.internalBaseEntriesH = pooled
-			b.internalBaseEntries = pooled.entries[:0]
-		}
-		if arena, ok := internalBaseArenaPool.Get().(*byteArenaHandle); ok {
-			if arena.buf == nil {
-				arena.buf = make([]byte, 0, page.PageSize)
+			if arena, ok := internalBaseArenaPool.Get().(*byteArenaHandle); ok {
+				if arena.buf == nil {
+					arena.buf = make([]byte, 0, page.PageSize)
+				}
+				b.internalBaseArenaH = arena
+				b.internalBaseArena = arena.buf[:0]
+				arena.buf = nil
 			}
-			b.internalBaseArenaH = arena
-			b.internalBaseArena = arena.buf[:0]
+		} else if b.internalPrefixCompression {
+			if pooled, ok := internalPrefixEntriesPool.Get().(*internalPrefixEntriesHandle); ok {
+				if cap(pooled.entries) == 0 {
+					pooled.entries = make([]internalPrefixEntry, 0, internalPrefixEntriesPoolInitCap)
+				}
+				b.internalPrefixEntriesH = pooled
+				b.internalPrefixEntries = pooled.entries[:0]
+				pooled.entries = nil
+			}
+			if pooled, ok := internalPrefixFilesPool.Get().(*internalPrefixFilesHandle); ok {
+				if cap(pooled.files) == 0 {
+					pooled.files = make([]uint32, 0, internalPrefixFilesPoolInitCap)
+				}
+				b.internalPrefixFilesH = pooled
+				b.internalPrefixFiles = pooled.files[:0]
+				pooled.files = nil
+			}
+			if arena, ok := internalBaseArenaPool.Get().(*byteArenaHandle); ok {
+				if arena.buf == nil {
+					arena.buf = make([]byte, 0, page.PageSize)
+				}
+				b.internalBaseArenaH = arena
+				b.internalBaseArena = arena.buf[:0]
+				arena.buf = nil
+			}
 		}
 	}
 }

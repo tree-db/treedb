@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/primaryarena"
 )
 
 type PageAllocator interface {
@@ -2016,6 +2016,10 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 		currentLevelNodes = append(currentLevelNodes, splits...)
 
 		// Iteratively build levels up until all nodes fit in one root.
+		var currentBuilder *node.Builder
+		defer func() {
+			releasePooledBuilder(currentBuilder)
+		}()
 		for {
 			// If we only have 1 node left, that is our new root.
 			if len(currentLevelNodes) == 1 {
@@ -2027,7 +2031,7 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 			var nextLevelNodes []Split
 
 			// Allocate a node for the current batch of children
-			var currentBuilder *node.Builder
+			currentBuilder = nil
 
 			// We need to track the "Start Key" of the current builder to promote it.
 			var currentStartKey []byte
@@ -2048,7 +2052,7 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 						return 0, nil, metrics, err
 					}
 
-					currentBuilder = z.newBuilderForType(data, page.PageTypeInternal, nil)
+					currentBuilder = z.newPooledBuilderForType(data, page.PageTypeInternal, nil)
 					currentBuilder.SetPageID(pid)
 
 					currentStartKey = child.Key
@@ -2079,11 +2083,14 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 					// Finish current
 					currentBuilder.FinishNoNode()
 					recordZipperInternalPageWrite(&metrics)
+					prevPageID := currentBuilder.PageID()
 					// Promote
-					nextLevelNodes = append(nextLevelNodes, Split{Key: currentStartKey, Ref: page.PageChildRef(currentBuilder.PageID())})
+					nextLevelNodes = append(nextLevelNodes, Split{Key: currentStartKey, Ref: page.PageChildRef(prevPageID)})
+					releasePooledBuilder(currentBuilder)
+					currentBuilder = nil
 
 					// Start new for THIS child (retry)
-					pid, err := z.allocator.Alloc(currentBuilder.PageID())
+					pid, err := z.allocator.Alloc(prevPageID)
 					if err != nil {
 						return 0, nil, metrics, err
 					}
@@ -2091,7 +2098,7 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 					if err != nil {
 						return 0, nil, metrics, err
 					}
-					currentBuilder = z.newBuilderForType(data, page.PageTypeInternal, nil)
+					currentBuilder = z.newPooledBuilderForType(data, page.PageTypeInternal, nil)
 					currentBuilder.SetPageID(pid)
 					currentStartKey = child.Key
 					currentBuilder.SetInternalFenceBoundsBorrowed(currentStartKey, nil)
@@ -2109,6 +2116,7 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 					currentBuilder.FinishNoNode()
 					recordZipperInternalPageWrite(&metrics)
 					nextLevelNodes = append(nextLevelNodes, Split{Key: currentStartKey, Ref: page.PageChildRef(currentBuilder.PageID())})
+					releasePooledBuilder(currentBuilder)
 					currentBuilder = nil
 				}
 			}
@@ -2559,7 +2567,8 @@ func (z *Zipper) ensureRootPage(key []byte, ref page.ChildRef, metrics *adaptive
 	if err != nil {
 		return 0, err
 	}
-	b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+	b := z.newPooledBuilderForType(data, page.PageTypeInternal, nil)
+	defer releasePooledBuilder(b)
 	b.SetPageID(rootID)
 	if key == nil {
 		key = []byte{}
@@ -3169,6 +3178,11 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 	}
 
 	target := builder
+	defer func() {
+		if target != nil && target != builder {
+			releasePooledBuilder(target)
+		}
+	}()
 	appendInternalMaybeCopied := func(sourceIndex uint16, key []byte, childRef page.ChildRef, first bool, copySourceLeafLog bool) error {
 		pageCount := z.pager.PageCount()
 		if childRef.Kind == page.ChildRefPage && childRef.Page >= pageCount {
@@ -4536,7 +4550,8 @@ func (z *Zipper) coalesceInternalChildren(entries []internalEntry, budget *maint
 		if err != nil {
 			return page.ChildRef{}, false, err
 		}
-		b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+		b := z.newPooledBuilderForType(data, page.PageTypeInternal, nil)
+		defer releasePooledBuilder(b)
 		b.SetPageID(pid)
 
 		addAll := func(n *node.Node) error {
@@ -4674,9 +4689,11 @@ func (z *Zipper) coalesceInternalChildren(entries []internalEntry, budget *maint
 		}
 
 		try := func(splitAt int) ([]byte, bool, error) {
-			lb2 := z.newBuilderForType(ldata, page.PageTypeInternal, nil)
+			lb2 := z.newPooledBuilderForType(ldata, page.PageTypeInternal, nil)
+			defer releasePooledBuilder(lb2)
 			lb2.SetPageID(lid)
-			rb2 := z.newBuilderForType(rdata, page.PageTypeInternal, nil)
+			rb2 := z.newPooledBuilderForType(rdata, page.PageTypeInternal, nil)
+			defer releasePooledBuilder(rb2)
 			rb2.SetPageID(rid)
 
 			if err := build(lb2, combined[:splitAt]); err != nil {
@@ -4821,14 +4838,16 @@ func (z *Zipper) coalesceInternalChildren(entries []internalEntry, budget *maint
 
 func (z *Zipper) createNewSplitInternal(currentTarget, rootBuilder *node.Builder, splits *[]Split, key []byte, val page.ChildRef, metrics *adaptive.Metrics, scratch *mergeScratch) (*node.Builder, error) {
 	// 1. Finish current (if not rootBuilder)
+	prevPageID := currentTarget.PageID()
 	if currentTarget != rootBuilder {
 		currentTarget.FinishNoNode()
 		metrics.IndexWriteBytes += page.PageSize
 		recordZipperInternalPageWrite(metrics)
+		releasePooledBuilder(currentTarget)
 	}
 
 	// 2. Alloc new
-	sid, err := z.allocator.Alloc(currentTarget.PageID())
+	sid, err := z.allocator.Alloc(prevPageID)
 	if err != nil {
 		return nil, err
 	}
@@ -4838,7 +4857,7 @@ func (z *Zipper) createNewSplitInternal(currentTarget, rootBuilder *node.Builder
 		return nil, err
 	}
 
-	sb := z.newBuilderForType(sdata, page.PageTypeInternal, nil)
+	sb := z.newPooledBuilderForType(sdata, page.PageTypeInternal, nil)
 	sb.SetPageID(sid)
 	sb.SetInternalFenceBoundsBorrowed(key, nil)
 
@@ -4846,6 +4865,7 @@ func (z *Zipper) createNewSplitInternal(currentTarget, rootBuilder *node.Builder
 
 	// Retry insert
 	if err := sb.AddInternalChildRef(key, val); err != nil {
+		releasePooledBuilder(sb)
 		return nil, fmt.Errorf("zipper: internal split retry page=%d key_len=%d ref=%+v: %w", sid, len(key), val, err)
 	}
 	recordZipperInternalChildRef(metrics, val)

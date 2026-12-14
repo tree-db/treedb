@@ -1875,11 +1875,13 @@ func buildBSONColumnarBodyWithActive(s *bsonColumnarEncodeScratch, collection st
 }
 
 // encodeBSONColumnarMinLZ compresses a columnar body with MinLZ
-// LevelFastestSIMD into dst (len >= minlz.MaxEncodedLen(len(src))).
-// Isolated so pooling a reusable minlz.BlockEncoder can drop in here once
-// tree-db/minlz v0.1.2 lands.
+// LevelFastestSIMD into dst (len >= minlz.MaxEncodedLen(len(src))), reusing
+// the bounded GC-surviving minlz.BlockEncoder pool.
 func encodeBSONColumnarMinLZ(dst, src []byte) ([]byte, error) {
-	return minlz.Encode(dst, src, minlz.LevelFastestSIMD)
+	enc := rawKVBatchMinLZSIMDPool.get()
+	out, err := enc.Encode(dst, src)
+	rawKVBatchMinLZSIMDPool.put(enc)
+	return out, err
 }
 
 // tryEncodeCollectionInsertBatchBSONColumnarMinLZTo attempts to encode a

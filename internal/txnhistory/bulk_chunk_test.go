@@ -1,8 +1,11 @@
 package txnhistory
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
+	"sync"
 	"testing"
 
 	"treedb.dev/engine/batch"
@@ -261,4 +264,332 @@ func BenchmarkHistoryBulkChunk3000Steady(b *testing.B) {
 			b.Fatal("Install failed")
 		}
 	}
+}
+
+func w7HistMakeSortedBatch(batchIdx, perNS int, namespaces []Namespace) []Effect {
+	effects := make([]Effect, 0, len(namespaces)*perNS)
+	for nsIdx, ns := range namespaces {
+		arena := make([]byte, perNS*24)
+		for i := 0; i < perNS; i++ {
+			k := arena[i*24 : (i+1)*24 : (i+1)*24]
+			binary.BigEndian.PutUint32(k[0:4], uint32(nsIdx+1))
+			binary.BigEndian.PutUint32(k[4:8], uint32(batchIdx))
+			binary.BigEndian.PutUint64(k[8:16], uint64(i))
+			binary.BigEndian.PutUint64(k[16:24], uint64(batchIdx*perNS+i))
+			effects = append(effects, Effect{
+				Namespace: ns,
+				Kind:      PointEffect,
+				Key:       k,
+			})
+		}
+	}
+	return effects
+}
+
+func TestW7HistBulk5000NoPrebuiltNeverDegradesToIndex(t *testing.T) {
+	t.Run("Steady5000WrapAround", func(t *testing.T) {
+		const (
+			ringSize   = MaxJournalCapacity // 65536
+			perNS      = 2500
+			numBatches = 30 // 150,000 effects > 2x ring capacity
+		)
+		ns0 := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 0, Interpretation: 1}
+		ns1 := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}
+		namespaces := []Namespace{ns0, ns1}
+
+		j, err := New(ringSize, 128<<20, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer j.Close()
+
+		batches := make([][]Effect, numBatches)
+		for b := 0; b < numBatches; b++ {
+			batches[b] = w7HistMakeSortedBatch(b, perNS, namespaces)
+		}
+
+		for b := 0; b < numBatches; b++ {
+			seq := uint64(b + 1)
+			p, err := j.PrepareEffects(nil, nil, false, batches[b])
+			if err != nil {
+				t.Fatalf("batch %d PrepareEffects: %v", b, err)
+			}
+			if !j.Install(p, seq) {
+				t.Fatalf("batch %d Install failed", b)
+			}
+			if j.points != 0 {
+				t.Fatalf("batch %d degraded to j.index: points=%d bulkCount=%d bulkPoints=%d", b, j.points, j.bulkCount, j.bulkPoints)
+			}
+			if j.bulkCount == 0 || j.bulkPoints != j.logicalCount {
+				t.Fatalf("batch %d unexpected bulk counts: bulkCount=%d bulkPoints=%d logicalCount=%d", b, j.bulkCount, j.bulkPoints, j.logicalCount)
+			}
+		}
+
+		_, _, floor := j.State()
+		if floor == 0 {
+			t.Fatalf("expected wrap-around floor > 0, got 0")
+		}
+		if err := j.Check(floor - 1); !errors.Is(err, ErrTooOld) {
+			t.Fatalf("Check(floor-1=%d)=%v want ErrTooOld", floor-1, err)
+		}
+		if err := j.Check(floor); err != nil {
+			t.Fatalf("Check(floor=%d)=%v want nil", floor, err)
+		}
+
+		// Evicted batches (seq <= floor) must not report changed at start=floor;
+		// surviving batches (seq > floor) must report changed for both PointChangedIn
+		// and RangeChangedIn at start=floor and unchanged at start=seq.
+		for b := 0; b < numBatches; b++ {
+			seq := uint64(b + 1)
+			sampleFirst := batches[b][0]
+			sampleMid := batches[b][perNS/2]
+			sampleLast := batches[b][len(batches[b])-1]
+			wantAtFloor := seq > floor
+			for _, eff := range []Effect{sampleFirst, sampleMid, sampleLast} {
+				if got := j.PointChangedIn(floor, eff.Namespace, eff.Key); got != wantAtFloor {
+					t.Fatalf("batch %d seq=%d floor=%d PointChangedIn=%v want %v", b, seq, floor, got, wantAtFloor)
+				}
+				lo := eff.Key
+				hi := append(append([]byte(nil), eff.Key...), 0x01)
+				if got := j.RangeChangedIn(floor, eff.Namespace, lo, hi); got != wantAtFloor {
+					t.Fatalf("batch %d seq=%d floor=%d RangeChangedIn=%v want %v", b, seq, floor, got, wantAtFloor)
+				}
+				if seq > floor {
+					if j.PointChangedIn(seq, eff.Namespace, eff.Key) {
+						t.Fatalf("batch %d seq=%d falsely changed at start=seq", b, seq)
+					}
+					if j.RangeChangedIn(seq, eff.Namespace, lo, hi) {
+						t.Fatalf("batch %d seq=%d range falsely changed at start=seq", b, seq)
+					}
+				}
+			}
+		}
+
+		j.Close()
+		if cnt, used, _ := j.State(); cnt != 0 || used != 0 {
+			t.Fatalf("post-close state=%d/%d want 0/0", cnt, used)
+		}
+	})
+
+	t.Run("SaturatedBulkChunksEvictsOldestChunk", func(t *testing.T) {
+		// Directly exercise the needBulkSlot eviction path when j.bulkCount reaches
+		// len(j.bulkChunks) while j.logicalCount + pointCount <= len(j.records).
+		const ringSize = 1024
+		var leases []*countedHistoryLease
+		j, err := New(ringSize, 32<<20, func(a, b, c, d, e uint64) (Lease, error) {
+			l := new(countedHistoryLease)
+			leases = append(leases, l)
+			return l, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer j.Close()
+
+		// Cap bulkChunks to 2 slots so bulkCount saturates before j.records fills.
+		j.bulkChunks = j.bulkChunks[:2]
+
+		ns0 := Namespace{Kind: CollectionNamespace, Collection: 3, Domain: 0, Interpretation: 1}
+		ns1 := Namespace{Kind: CollectionNamespace, Collection: 3, Domain: 1, Interpretation: 1}
+		namespaces := []Namespace{ns0, ns1}
+
+		const numBatches = 12
+		batches := make([][]Effect, numBatches)
+		for b := 0; b < numBatches; b++ {
+			batches[b] = w7HistMakeSortedBatch(b, 40, namespaces) // 80 effects >= 64
+		}
+
+		for b := 0; b < numBatches; b++ {
+			seq := uint64(b + 1)
+			p, err := j.PrepareEffects(nil, nil, false, batches[b])
+			if err != nil {
+				t.Fatalf("batch %d PrepareEffects: %v", b, err)
+			}
+			if !j.Install(p, seq) {
+				t.Fatalf("batch %d Install failed", b)
+			}
+			if j.points != 0 {
+				t.Fatalf("batch %d degraded into j.index (points=%d) instead of evicting bulk slot (bulkCount=%d/%d)",
+					b, j.points, j.bulkCount, len(j.bulkChunks))
+			}
+			if j.bulkCount > len(j.bulkChunks) {
+				t.Fatalf("batch %d bulkCount=%d exceeds cap=%d", b, j.bulkCount, len(j.bulkChunks))
+			}
+		}
+
+		_, _, floor := j.State()
+		if floor != uint64(numBatches-len(j.bulkChunks)) {
+			t.Fatalf("floor=%d want %d", floor, numBatches-len(j.bulkChunks))
+		}
+		if err := j.Check(floor - 1); !errors.Is(err, ErrTooOld) {
+			t.Fatalf("Check(floor-1)=%v want ErrTooOld", err)
+		}
+		if err := j.Check(floor); err != nil {
+			t.Fatalf("Check(floor)=%v want nil", err)
+		}
+		for b := 0; b < numBatches; b++ {
+			seq := uint64(b + 1)
+			want := seq > floor
+			eff := batches[b][len(batches[b])/2]
+			if got := j.PointChangedIn(floor, eff.Namespace, eff.Key); got != want {
+				t.Fatalf("batch %d PointChangedIn=%v want %v", b, got, want)
+			}
+			lo := eff.Key
+			hi := append(append([]byte(nil), eff.Key...), 0x01)
+			if got := j.RangeChangedIn(floor, eff.Namespace, lo, hi); got != want {
+				t.Fatalf("batch %d RangeChangedIn=%v want %v", b, got, want)
+			}
+		}
+
+		// Evicted leases (1..floor) must be closed once; live leases still open.
+		for s := uint64(1); s <= floor; s++ {
+			if leases[s].closes != 1 {
+				t.Fatalf("evicted lease[%d] closes=%d want 1", s, leases[s].closes)
+			}
+		}
+		for s := floor + 1; s <= numBatches; s++ {
+			if leases[s].closes != 0 {
+				t.Fatalf("live lease[%d] closes=%d want 0", s, leases[s].closes)
+			}
+		}
+	})
+}
+
+func TestW7HistBulk5000NoPrebuiltRace(t *testing.T) {
+	ns0 := Namespace{Kind: CollectionNamespace, Collection: 11, Domain: 0, Interpretation: 1}
+	ns1 := Namespace{Kind: CollectionNamespace, Collection: 11, Domain: 1, Interpretation: 1}
+	namespaces := []Namespace{ns0, ns1}
+
+	const workers = 4
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(workerID int) {
+			defer wg.Done()
+			j, err := New(16384, 64<<20, nil)
+			if err != nil {
+				t.Errorf("worker %d New: %v", workerID, err)
+				return
+			}
+			defer j.Close()
+			if workerID%2 == 1 {
+				j.bulkChunks = j.bulkChunks[:2]
+			}
+			for b := 0; b < 10; b++ {
+				effs := w7HistMakeSortedBatch(workerID*100+b, 1250, namespaces) // 2500 points
+				p, err := j.PrepareEffects(nil, nil, false, effs)
+				if err != nil {
+					t.Errorf("worker %d batch %d prepare: %v", workerID, b, err)
+					return
+				}
+				seq := uint64(b + 1)
+				if !j.Install(p, seq) {
+					t.Errorf("worker %d batch %d install failed", workerID, b)
+					return
+				}
+				if j.points != 0 {
+					t.Errorf("worker %d batch %d degraded to j.index: points=%d", workerID, b, j.points)
+					return
+				}
+				_, _, floor := j.State()
+				if err := j.Check(floor); err != nil {
+					t.Errorf("worker %d Check(floor): %v", workerID, err)
+					return
+				}
+				if !j.PointChangedIn(floor, effs[0].Namespace, effs[0].Key) {
+					t.Errorf("worker %d batch %d lost installed key", workerID, b)
+					return
+				}
+				if b%3 == 2 {
+					j.Evict()
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
+func BenchmarkHistoryInstallBulk5000_NoPrebuilt(b *testing.B) {
+	const (
+		ringSize = MaxJournalCapacity // 65536
+		perNS    = 2500               // 5,000 effects total (matching idx=0 batch=2500)
+		batches  = 32
+	)
+	ns0 := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 0, Interpretation: 1}
+	ns1 := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}
+	namespaces := []Namespace{ns0, ns1}
+
+	preparedBatches := make([][]Effect, batches)
+	for i := 0; i < batches; i++ {
+		preparedBatches[i] = w7HistMakeSortedBatch(i, perNS, namespaces)
+	}
+
+	b.Run("SteadyWrapAround", func(b *testing.B) {
+		j, err := New(ringSize, 128<<20, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer j.Close()
+
+		seq := uint64(0)
+		for i := 0; i < batches; i++ {
+			p, err := j.PrepareEffects(nil, nil, false, preparedBatches[i])
+			if err != nil {
+				b.Fatal(err)
+			}
+			seq++
+			if !j.Install(p, seq) {
+				b.Fatal("prefill Install failed")
+			}
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			p, err := j.PrepareEffects(nil, nil, false, preparedBatches[i%batches])
+			if err != nil {
+				b.Fatal(err)
+			}
+			seq++
+			if !j.Install(p, seq) {
+				b.Fatal("Install failed")
+			}
+		}
+	})
+
+	b.Run("SaturatedBulkChunks", func(b *testing.B) {
+		j, err := New(ringSize, 128<<20, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer j.Close()
+		// Cap bulkChunks so every steady-state install hits bulkCount == len(bulkChunks)
+		// while logicalCount + 5000 <= len(j.records), directly testing needBulkSlot.
+		j.bulkChunks = j.bulkChunks[:4]
+
+		seq := uint64(0)
+		for i := 0; i < 8; i++ {
+			p, err := j.PrepareEffects(nil, nil, false, preparedBatches[i])
+			if err != nil {
+				b.Fatal(err)
+			}
+			seq++
+			if !j.Install(p, seq) {
+				b.Fatal("prefill Install failed")
+			}
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			p, err := j.PrepareEffects(nil, nil, false, preparedBatches[i%batches])
+			if err != nil {
+				b.Fatal(err)
+			}
+			seq++
+			if !j.Install(p, seq) {
+				b.Fatal("Install failed")
+			}
+		}
+	})
 }

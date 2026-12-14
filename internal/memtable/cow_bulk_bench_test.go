@@ -210,4 +210,112 @@ func BenchmarkCowBulkMergePrebuiltDisjoint(b *testing.B) {
 			}
 		})
 	}
+
+	b.Run("PartiallyOverlapping8Runs_20000Each", func(b *testing.B) {
+		tail, pb, total := w7MergeMakePartiallyOverlappingRuns(8, 20000, 32)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out := cowBulkMergePrebuiltDisjoint(tail, pb, total)
+			if len(out) == 0 {
+				b.Fatal("empty merge")
+			}
+		}
+	})
+
+	b.Run("SharedPrefixTie8Runs_20000Each", func(b *testing.B) {
+		tail, pb, total := w7MergeMakeSharedPrefixTieRuns(8, 20000, 32)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out := cowBulkMergePrebuiltDisjoint(tail, pb, total)
+			if len(out) == 0 {
+				b.Fatal("empty merge")
+			}
+		}
+	})
+
+	b.Run("Overlapping2Runs_20000Each", func(b *testing.B) {
+		tail, pb, total := makeBenchOverlappingRuns(2, 20000, 32, 0, false)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out := cowBulkMergePrebuiltDisjoint(tail, pb, total)
+			if len(out) == 0 {
+				b.Fatal("empty merge")
+			}
+		}
+	})
+}
+
+func w7MergeMakePartiallyOverlappingRuns(numRuns, perRun, keyLen int) ([]cowBulkRun, *COWPrebuiltBulk, int) {
+	rng := rand.New(rand.NewSource(771122))
+	runs := make([]cowBulkRun, numRuns-1)
+	total := 0
+	var prebuilt *COWPrebuiltBulk
+	// Staggered concurrent-producer windows: run 0..numRuns-1 each span a
+	// 2.5*perRun ID window shifted by perRun, giving disjoint head/tail regions
+	// plus realistic multi-producer overlap in the middle.
+	for r := 0; r < numRuns; r++ {
+		keyArena := make([]byte, perRun*keyLen)
+		keys := make([]string, perRun)
+		base := uint64(r * perRun * 2)
+		span := uint64(perRun * 3)
+		for i := 0; i < perRun; i++ {
+			k := keyArena[i*keyLen : (i+1)*keyLen]
+			copy(k[0:8], "doc-id--")
+			binary.BigEndian.PutUint64(k[8:16], base+uint64(rng.Int63n(int64(span))))
+			binary.BigEndian.PutUint64(k[16:24], uint64(r)<<32|uint64(i))
+			binary.BigEndian.PutUint64(k[24:32], rng.Uint64())
+			keys[i] = string(k)
+		}
+		slices.Sort(keys)
+		keys = slices.Compact(keys)
+		ents := make([]cowDeltaEntry, len(keys))
+		for i, k := range keys {
+			ents[i] = cowDeltaEntry{key: k, value: cowEmptyInlineValue}
+		}
+		total += len(ents)
+		if r < numRuns-1 {
+			runs[r] = cowBulkRun{minKey: ents[0].key, maxKey: ents[len(ents)-1].key, entries: ents}
+		} else {
+			prebuilt = &COWPrebuiltBulk{entries: ents, minKey: ents[0].key, maxKey: ents[len(ents)-1].key}
+		}
+	}
+	return runs, prebuilt, total
+}
+
+func w7MergeMakeSharedPrefixTieRuns(numRuns, perRun, keyLen int) ([]cowBulkRun, *COWPrebuiltBulk, int) {
+	rng := rand.New(rand.NewSource(881122))
+	runs := make([]cowBulkRun, numRuns-1)
+	total := 0
+	var prebuilt *COWPrebuiltBulk
+	// Match secondary index keys (e.g. age_1): 4-byte index tag + 8-byte low-cardinality
+	// bucket (100 distinct values -> frequent exact 8-byte prefix ties) + 20-byte unique docID.
+	for r := 0; r < numRuns; r++ {
+		keyArena := make([]byte, perRun*keyLen)
+		keys := make([]string, perRun)
+		for i := 0; i < perRun; i++ {
+			k := keyArena[i*keyLen : (i+1)*keyLen]
+			copy(k[0:4], "age1")
+			binary.BigEndian.PutUint64(k[4:12], uint64(rng.Intn(100)))
+			binary.BigEndian.PutUint64(k[12:20], rng.Uint64())
+			binary.BigEndian.PutUint64(k[20:28], uint64(r)<<32|uint64(i))
+			binary.BigEndian.PutUint32(k[28:32], uint32(i))
+			keys[i] = string(k)
+		}
+		slices.Sort(keys)
+		keys = slices.Compact(keys)
+		ents := make([]cowDeltaEntry, len(keys))
+		for i, k := range keys {
+			ents[i] = cowDeltaEntry{key: k, value: cowEmptyInlineValue}
+		}
+		total += len(ents)
+		if r < numRuns-1 {
+			runs[r] = cowBulkRun{minKey: ents[0].key, maxKey: ents[len(ents)-1].key, entries: ents}
+		} else {
+			prebuilt = &COWPrebuiltBulk{entries: ents, minKey: ents[0].key, maxKey: ents[len(ents)-1].key}
+		}
+	}
+	return runs, prebuilt, total
 }

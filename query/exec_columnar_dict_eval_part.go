@@ -962,7 +962,10 @@ func (pb *dictEvalPartBuf) releaseAll(curMem *atomic.Int64) {
 
 func (pb *dictEvalPartBuf) shrinkToFit() {
 	if pb.count == 0 || pb.totalBytes == 0 {
+		// Preserve pb.accounted so callers reconcile curMem via nb < pb.accounted.
+		acc := pb.accounted
 		pb.releaseAll(nil)
+		pb.accounted = acc
 		return
 	}
 	if len(pb.buf) == 0 && cap(pb.buf) > 0 {
@@ -1145,6 +1148,8 @@ func (pb *dictEvalPartBuf) compactInPlace(
 		cIdx := uint32(len(compTbl.zeroCopyChunks))
 		compTbl.zeroCopyChunks = append(compTbl.zeroCopyChunks, ch.data)
 		if err := compTbl.consumeChunkZeroCopy(cIdx, ch.data, ch.recs, layout, maxMem, curMem, peakMem); err != nil {
+			clear(compTbl.zeroCopyChunks)
+			compTbl.zeroCopyChunks = compTbl.zeroCopyChunks[:0]
 			return err
 		}
 	}
@@ -1152,6 +1157,8 @@ func (pb *dictEvalPartBuf) compactInPlace(
 		cIdx := uint32(len(compTbl.zeroCopyChunks))
 		compTbl.zeroCopyChunks = append(compTbl.zeroCopyChunks, pb.buf)
 		if err := compTbl.consumeChunkZeroCopy(cIdx, pb.buf, pb.curRecs, layout, maxMem, curMem, peakMem); err != nil {
+			clear(compTbl.zeroCopyChunks)
+			compTbl.zeroCopyChunks = compTbl.zeroCopyChunks[:0]
 			return err
 		}
 	}
@@ -1165,6 +1172,15 @@ func (pb *dictEvalPartBuf) compactInPlace(
 	oldAccounted := pb.accounted
 
 	var fresh dictEvalPartBuf
+	var freshReserved int64
+	rollbackFresh := func() {
+		clear(compTbl.zeroCopyChunks)
+		compTbl.zeroCopyChunks = compTbl.zeroCopyChunks[:0]
+		fresh.releaseAll(nil)
+		if freshReserved > 0 && curMem != nil {
+			curMem.Add(-freshReserved)
+		}
+	}
 	stride := layout.scalarStride
 	numStr := layout.numStrExt
 	hdrSize := 12 + stride*8 + numStr*4
@@ -1205,9 +1221,29 @@ func (pb *dictEvalPartBuf) compactInPlace(
 				curVal = curMem.Load()
 			}
 			wantCap = chooseNextDictSlabCap(len(fresh.chunks), cap(fresh.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+			if curMem != nil {
+				if !tryReserveAtomicMem(curMem, peakMem, int64(wantCap), maxMem) {
+					rollbackFresh()
+					return ErrMemoryLimitExceeded
+				}
+				freshReserved += int64(wantCap)
+			}
 		}
 		fresh.appendRecordFast(km.hash, kb, sc, stride, recStrs, numStr, recSize, wantCap)
+		if curMem != nil && fresh.capBytes != freshReserved {
+			diff := fresh.capBytes - freshReserved
+			if diff > 0 {
+				if !tryReserveAtomicMem(curMem, peakMem, diff, maxMem) {
+					rollbackFresh()
+					return ErrMemoryLimitExceeded
+				}
+			} else {
+				curMem.Add(diff)
+			}
+			freshReserved = fresh.capBytes
+		}
 	}
+	clear(compTbl.zeroCopyChunks)
 	compTbl.zeroCopyChunks = compTbl.zeroCopyChunks[:0]
 
 	// Release old slabs now that compacted bytes are owned by fresh.
@@ -1222,17 +1258,20 @@ func (pb *dictEvalPartBuf) compactInPlace(
 
 	fresh.compactedCount = fresh.count
 	fresh.compactedBytes = fresh.totalBytes
-	fresh.accounted = oldAccounted
-	*pb = fresh
-	if curMem != nil && oldAccounted > 0 && pb.capBytes != pb.accounted {
-		delta := pb.capBytes - pb.accounted
-		if delta < 0 {
-			curMem.Add(delta)
-			pb.accounted = pb.capBytes
-		} else if tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
-			pb.accounted = pb.capBytes
+	if curMem != nil {
+		if oldAccounted > 0 {
+			curMem.Add(-oldAccounted)
+			fresh.accounted = freshReserved
+		} else {
+			if freshReserved > 0 {
+				curMem.Add(-freshReserved)
+			}
+			fresh.accounted = 0
 		}
+	} else {
+		fresh.accounted = oldAccounted
 	}
+	*pb = fresh
 	return nil
 }
 

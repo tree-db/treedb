@@ -533,7 +533,10 @@ func (pb *dictDistinctPartBuf) releaseAll(curMem *atomic.Int64) {
 
 func (pb *dictDistinctPartBuf) shrinkToFit() {
 	if pb.recCount == 0 || pb.totalBytes == 0 {
+		// Preserve pb.accounted so callers reconcile curMem via nb < pb.accounted.
+		acc := pb.accounted
 		pb.releaseAll(nil)
+		pb.accounted = acc
 		return
 	}
 	if len(pb.buf) == 0 && cap(pb.buf) > 0 {
@@ -1821,14 +1824,68 @@ func (pb *dictDistinctPartBuf) compactInPlaceBounded(
 	}
 
 	// Preserve old slabs until compacted records are materialized, then release them.
+	// Single-slab compaction (when compTbl owns all keys in keyArena) rewrites
+	// directly in place into pb.buf[:0] with zero extra slab allocation.
+	numSib := len(specs)
+	var singleVal [1]int64
+	if len(pb.chunks) == 0 && len(compTbl.zeroCopyChunks) == 0 {
+		pb.buf = pb.buf[:0]
+		pb.curRecs = 0
+		pb.recCount = 0
+		pb.valCount = 0
+		pb.totalBytes = 0
+		for gi := 0; gi < nGroups; gi++ {
+			km := compTbl.keys[gi]
+			isNull := km.length == dictDistinctNullKeyLen
+			var kb []byte
+			if !isNull {
+				kb = compTbl.keyBytesAt(gi, km)
+			}
+			var aggs []typedAggAccum
+			sibBytes := 0
+			if numSib > 0 {
+				aggs = compTbl.aggs[gi*numSib : (gi+1)*numSib]
+				sibBytes = dictDistinctSibEncodedBytes(specs, kinds, aggs)
+			}
+			var vals []int64
+			dc := compTbl.distinctCounts[gi]
+			if dc == 1 {
+				singleVal[0] = compTbl.firstVals[gi]
+				vals = singleVal[:]
+			} else if dc >= 2 && csrOffs != nil {
+				vals = csrVals[csrOffs[gi]:csrOffs[gi+1]]
+			}
+			recSize := 16 + len(kb) + sibBytes + len(vals)*8
+			wantCap := 0
+			if len(pb.buf)+recSize > cap(pb.buf) {
+				var curVal int64
+				if curMem != nil {
+					curVal = curMem.Load()
+				}
+				wantCap = chooseNextDictSlabCap(len(pb.chunks), cap(pb.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+			}
+			pb.appendSliceValsChunked(km.hash, kb, isNull, vals, specs, kinds, aggs, compTbl.aggStrArena, recSize, wantCap)
+		}
+		pb.compactedRecs = pb.recCount
+		pb.compactedBytes = pb.totalBytes
+		return true, nil
+	}
+
 	oldChunks := pb.chunks
 	oldCurKind := pb.curKind
 	oldCurRaw := pb.curRaw
 	oldAccounted := pb.accounted
 
 	var fresh dictDistinctPartBuf
-	numSib := len(specs)
-	var singleVal [1]int64
+	var freshReserved int64
+	rollbackFresh := func() {
+		clear(compTbl.zeroCopyChunks)
+		compTbl.zeroCopyChunks = compTbl.zeroCopyChunks[:0]
+		fresh.releaseAll(nil)
+		if freshReserved > 0 && curMem != nil {
+			curMem.Add(-freshReserved)
+		}
+	}
 	for gi := 0; gi < nGroups; gi++ {
 		km := compTbl.keys[gi]
 		isNull := km.length == dictDistinctNullKeyLen
@@ -1858,8 +1915,27 @@ func (pb *dictDistinctPartBuf) compactInPlaceBounded(
 				curVal = curMem.Load()
 			}
 			wantCap = chooseNextDictSlabCap(len(fresh.chunks), cap(fresh.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+			if curMem != nil {
+				if !tryReserveAtomicMem(curMem, peakMem, int64(wantCap), maxMem) {
+					rollbackFresh()
+					return true, ErrMemoryLimitExceeded
+				}
+				freshReserved += int64(wantCap)
+			}
 		}
 		fresh.appendSliceValsChunked(km.hash, kb, isNull, vals, specs, kinds, aggs, compTbl.aggStrArena, recSize, wantCap)
+		if curMem != nil && fresh.capBytes != freshReserved {
+			diff := fresh.capBytes - freshReserved
+			if diff > 0 {
+				if !tryReserveAtomicMem(curMem, peakMem, diff, maxMem) {
+					rollbackFresh()
+					return true, ErrMemoryLimitExceeded
+				}
+			} else {
+				curMem.Add(diff)
+			}
+			freshReserved = fresh.capBytes
+		}
 	}
 	clear(compTbl.zeroCopyChunks)
 	compTbl.zeroCopyChunks = compTbl.zeroCopyChunks[:0]
@@ -1874,17 +1950,20 @@ func (pb *dictDistinctPartBuf) compactInPlaceBounded(
 
 	fresh.compactedRecs = fresh.recCount
 	fresh.compactedBytes = fresh.totalBytes
-	fresh.accounted = oldAccounted
-	*pb = fresh
-	if curMem != nil && oldAccounted > 0 && pb.capBytes != pb.accounted {
-		delta := pb.capBytes - pb.accounted
-		if delta < 0 {
-			curMem.Add(delta)
-			pb.accounted = pb.capBytes
-		} else if tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
-			pb.accounted = pb.capBytes
+	if curMem != nil {
+		if oldAccounted > 0 {
+			curMem.Add(-oldAccounted)
+			fresh.accounted = freshReserved
+		} else {
+			if freshReserved > 0 {
+				curMem.Add(-freshReserved)
+			}
+			fresh.accounted = 0
 		}
+	} else {
+		fresh.accounted = oldAccounted
 	}
+	*pb = fresh
 	return true, nil
 }
 

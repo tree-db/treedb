@@ -4706,7 +4706,10 @@ func (pb *globalStrDistinctPartBuf) releaseAll(curMem *atomic.Int64) {
 
 func (pb *globalStrDistinctPartBuf) shrinkToFit() {
 	if pb.count == 0 || pb.totalBytes == 0 {
+		// Preserve pb.accounted so callers reconcile curMem via nb < pb.accounted.
+		acc := pb.accounted
 		pb.releaseAll(nil)
+		pb.accounted = acc
 		return
 	}
 	if len(pb.buf) == 0 && cap(pb.buf) > 0 {
@@ -4873,6 +4876,15 @@ func (pb *globalStrDistinctPartBuf) compactInPlace(
 	oldAccounted := pb.accounted
 
 	var fresh globalStrDistinctPartBuf
+	var freshReserved int64
+	rollbackFresh := func() {
+		clear(compSet.zeroCopyChunks)
+		compSet.zeroCopyChunks = compSet.zeroCopyChunks[:0]
+		fresh.releaseAll(nil)
+		if freshReserved > 0 && curMem != nil {
+			curMem.Add(-freshReserved)
+		}
+	}
 	for i := range compSet.entries {
 		em := compSet.entries[i]
 		b := compSet.zeroCopyChunks[compSet.entryChunk[i]][em.off : em.off+em.length]
@@ -4884,8 +4896,27 @@ func (pb *globalStrDistinctPartBuf) compactInPlace(
 				curVal = curMem.Load()
 			}
 			wantCap = chooseNextDictSlabCap(len(fresh.chunks), cap(fresh.buf), recSize, minSlabCap, maxSlabCap, maxMem, curVal)
+			if curMem != nil {
+				if !tryReserveAtomicMem(curMem, peakMem, int64(wantCap), maxMem) {
+					rollbackFresh()
+					return ErrMemoryLimitExceeded
+				}
+				freshReserved += int64(wantCap)
+			}
 		}
 		fresh.appendChunked(em.hash, b, recSize, wantCap)
+		if curMem != nil && fresh.capBytes != freshReserved {
+			diff := fresh.capBytes - freshReserved
+			if diff > 0 {
+				if !tryReserveAtomicMem(curMem, peakMem, diff, maxMem) {
+					rollbackFresh()
+					return ErrMemoryLimitExceeded
+				}
+			} else {
+				curMem.Add(diff)
+			}
+			freshReserved = fresh.capBytes
+		}
 	}
 	clear(compSet.zeroCopyChunks)
 	compSet.zeroCopyChunks = compSet.zeroCopyChunks[:0]
@@ -4900,17 +4931,20 @@ func (pb *globalStrDistinctPartBuf) compactInPlace(
 
 	fresh.compactedCount = fresh.count
 	fresh.compactedBytes = fresh.totalBytes
-	fresh.accounted = oldAccounted
-	*pb = fresh
-	if curMem != nil && oldAccounted > 0 && pb.capBytes != pb.accounted {
-		delta := pb.capBytes - pb.accounted
-		if delta < 0 {
-			curMem.Add(delta)
-			pb.accounted = pb.capBytes
-		} else if tryReserveAtomicMem(curMem, peakMem, delta, maxMem) {
-			pb.accounted = pb.capBytes
+	if curMem != nil {
+		if oldAccounted > 0 {
+			curMem.Add(-oldAccounted)
+			fresh.accounted = freshReserved
+		} else {
+			if freshReserved > 0 {
+				curMem.Add(-freshReserved)
+			}
+			fresh.accounted = 0
 		}
+	} else {
+		fresh.accounted = oldAccounted
 	}
+	*pb = fresh
 	return nil
 }
 

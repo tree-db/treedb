@@ -768,3 +768,207 @@ func BenchmarkW11_PartBufGrowth_LargeStream(b *testing.B) {
 		}
 	})
 }
+
+func TestW11_ShrinkToFitEmptyPreservesAccountedCharge(t *testing.T) {
+	t.Run("dictEvalPartBuf", func(t *testing.T) {
+		var curMem atomic.Int64
+		var pb dictEvalPartBuf
+		pb.sealAndAllocSlab(dictSlabTier0Size)
+		pb.accounted = pb.approxBytes()
+		curMem.Store(pb.accounted)
+
+		pb.shrinkToFit()
+		nb := pb.approxBytes()
+		if nb != 0 {
+			t.Fatalf("expected approxBytes=0 after shrinkToFit on empty buf, got %d", nb)
+		}
+		if nb < pb.accounted {
+			curMem.Add(nb - pb.accounted)
+			pb.accounted = nb
+		}
+		if curMem.Load() != 0 || pb.accounted != 0 {
+			t.Fatalf("empty slab charge leaked: curMem=%d accounted=%d", curMem.Load(), pb.accounted)
+		}
+	})
+
+	t.Run("dictDistinctPartBuf", func(t *testing.T) {
+		var curMem atomic.Int64
+		var pb dictDistinctPartBuf
+		pb.sealAndAllocSlab(dictSlabTier0Size)
+		pb.accounted = pb.approxBytes()
+		curMem.Store(pb.accounted)
+
+		pb.shrinkToFit()
+		nb := pb.approxBytes()
+		if nb != 0 {
+			t.Fatalf("expected approxBytes=0 after shrinkToFit on empty buf, got %d", nb)
+		}
+		if nb < pb.accounted {
+			curMem.Add(nb - pb.accounted)
+			pb.accounted = nb
+		}
+		if curMem.Load() != 0 || pb.accounted != 0 {
+			t.Fatalf("empty slab charge leaked: curMem=%d accounted=%d", curMem.Load(), pb.accounted)
+		}
+	})
+
+	t.Run("globalStrDistinctPartBuf", func(t *testing.T) {
+		var curMem atomic.Int64
+		var pb globalStrDistinctPartBuf
+		pb.sealAndAllocSlab(dictSlabTier0Size)
+		pb.accounted = pb.approxBytes()
+		curMem.Store(pb.accounted)
+
+		pb.shrinkToFit()
+		nb := pb.approxBytes()
+		if nb != 0 {
+			t.Fatalf("expected approxBytes=0 after shrinkToFit on empty buf, got %d", nb)
+		}
+		if nb < pb.accounted {
+			curMem.Add(nb - pb.accounted)
+			pb.accounted = nb
+		}
+		if curMem.Load() != 0 || pb.accounted != 0 {
+			t.Fatalf("empty slab charge leaked: curMem=%d accounted=%d", curMem.Load(), pb.accounted)
+		}
+	})
+}
+
+func TestW11_CompactInPlaceReservesOutputSlabsUnderBudget(t *testing.T) {
+	s1 := []byte("A" + strings.Repeat("a", 39999))
+	s2 := []byte("B" + strings.Repeat("b", 39999))
+
+	t.Run("globalStrDistinctPartBuf", func(t *testing.T) {
+		var curMem, peakMem atomic.Int64
+		var pb globalStrDistinctPartBuf
+		defer pb.releaseAll(&curMem)
+
+		pb.appendChunked(xxh3.Hash(s1), s1, 12+len(s1), 12+len(s1))
+		pb.appendChunked(xxh3.Hash(s2), s2, 12+len(s2), 12+len(s2))
+		pb.accounted = pb.approxBytes()
+		curMem.Store(pb.accounted)
+		peakMem.Store(pb.accounted)
+
+		compSet := newGlobalStrDistinctPhase2Set(64)
+		compSet.accounted = compSet.approxBytes()
+		curMem.Add(compSet.accounted)
+		peakMem.Store(curMem.Load())
+
+		// Budget (130 KiB) cannot fit both live old slabs (~80 KiB) and fresh slabs (~80 KiB).
+		const tightBudget int64 = 130000
+		beforeCur := curMem.Load()
+		beforeCount := pb.count
+		beforeBytes := pb.totalBytes
+		err := pb.compactInPlace(compSet, 256, 12+len(s1), tightBudget, &curMem, &peakMem)
+		if !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded, got %v (cur=%d peak=%d)", err, curMem.Load(), peakMem.Load())
+		}
+		if peakMem.Load() > tightBudget {
+			t.Fatalf("peakMem=%d exceeded tightBudget=%d", peakMem.Load(), tightBudget)
+		}
+		if pb.count != beforeCount || pb.totalBytes != beforeBytes {
+			t.Fatalf("declined compaction mutated pb: count=%d/%d bytes=%d/%d", pb.count, beforeCount, pb.totalBytes, beforeBytes)
+		}
+		if curMem.Load() != beforeCur+compSet.accounted-(beforeCur-pb.accounted) {
+			t.Fatalf("curMem leaked after declined compaction: cur=%d want=%d", curMem.Load(), pb.accounted+compSet.accounted)
+		}
+
+		// Generous budget succeeds and records simultaneous old+fresh live peak.
+		const ampleBudget int64 = 240000
+		peakMem.Store(curMem.Load())
+		if err := pb.compactInPlace(compSet, 256, 12+len(s1), ampleBudget, &curMem, &peakMem); err != nil {
+			t.Fatalf("ample budget compaction failed: %v", err)
+		}
+		if peakMem.Load() < 160000 {
+			t.Fatalf("expected peakMem >= 160000 reflecting simultaneous old+fresh slabs, got %d", peakMem.Load())
+		}
+		if curMem.Load() != pb.accounted+compSet.accounted {
+			t.Fatalf("post-compaction curMem=%d want=%d", curMem.Load(), pb.accounted+compSet.accounted)
+		}
+		curMem.Add(-compSet.accounted)
+	})
+
+	t.Run("dictEvalPartBuf", func(t *testing.T) {
+		layout, ok := buildDictEvalAggLayout(columnarDictEvalPlan{
+			keyKind: dictEvalKeyField,
+			aggs:    []dictEvalAggSpec{{kind: dictEvalAggCountStar, op: AggCountStar}},
+		})
+		if !ok {
+			t.Fatal("layout")
+		}
+		var curMem, peakMem atomic.Int64
+		var pb dictEvalPartBuf
+		defer pb.releaseAll(&curMem)
+
+		sc := []int64{1}
+		rec1 := 20 + len(s1)
+		rec2 := 20 + len(s2)
+		pb.appendRecordFast(xxh3.Hash(s1), s1, sc, 1, nil, 0, rec1, rec1)
+		pb.appendRecordFast(xxh3.Hash(s2), s2, sc, 1, nil, 0, rec2, rec2)
+		pb.accounted = pb.approxBytes()
+		curMem.Store(pb.accounted)
+		peakMem.Store(pb.accounted)
+
+		compTbl := newDictEvalPhase2Table(64, 1, 0)
+		compTbl.accounted = compTbl.approxBytes()
+		curMem.Add(compTbl.accounted)
+		peakMem.Store(curMem.Load())
+
+		// Budget allows compTbl.keyArena (80 KiB) + old slabs (80 KiB), NOT fresh output slabs (+80 KiB).
+		const tightBudget int64 = 200000
+		err := pb.compactInPlace(&layout, compTbl, 256, rec1, tightBudget, &curMem, &peakMem)
+		if !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded, got %v (cur=%d peak=%d)", err, curMem.Load(), peakMem.Load())
+		}
+		if peakMem.Load() > tightBudget {
+			t.Fatalf("peakMem=%d exceeded tightBudget=%d", peakMem.Load(), tightBudget)
+		}
+		if pb.count != 2 || len(pb.chunks) != 1 || pb.curRecs != 1 {
+			t.Fatalf("declined compaction mutated pb: count=%d chunks=%d curRecs=%d", pb.count, len(pb.chunks), pb.curRecs)
+		}
+		if curMem.Load() != pb.accounted+compTbl.accounted {
+			t.Fatalf("curMem leaked: got %d want %d", curMem.Load(), pb.accounted+compTbl.accounted)
+		}
+		curMem.Add(-compTbl.accounted)
+	})
+
+	t.Run("dictDistinctPartBuf", func(t *testing.T) {
+		var curMem, peakMem atomic.Int64
+		var pb dictDistinctPartBuf
+		defer pb.releaseAll(&curMem)
+
+		v1 := []int64{1}
+		v2 := []int64{2}
+		rec1 := 16 + len(s1) + 8
+		rec2 := 16 + len(s2) + 8
+		pb.appendSliceValsChunked(xxh3.Hash(s1), s1, false, v1, nil, nil, nil, nil, rec1, rec1)
+		pb.appendSliceValsChunked(xxh3.Hash(s2), s2, false, v2, nil, nil, nil, nil, rec2, rec2)
+		pb.accounted = pb.approxBytes()
+		curMem.Store(pb.accounted)
+		peakMem.Store(pb.accounted)
+
+		compTbl := newDictDistinctPhase2Table(64, 0)
+		compTbl.accounted = compTbl.approxBytes()
+		curMem.Add(compTbl.accounted)
+		peakMem.Store(curMem.Load())
+		var compSetHeld int64
+		compSet := &pairFlatSet{}
+		defer releasePairFlatSet(compSet, &curMem, &compSetHeld)
+
+		const tightBudget int64 = 200000
+		safe, err := pb.compactInPlaceBounded(nil, nil, NullSemanticsSQL, compTbl, compSet, &compSetHeld, 256, rec1, tightBudget, &curMem, &peakMem)
+		if !safe || !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded, got safe=%v err=%v (cur=%d peak=%d)", safe, err, curMem.Load(), peakMem.Load())
+		}
+		if peakMem.Load() > tightBudget {
+			t.Fatalf("peakMem=%d exceeded tightBudget=%d", peakMem.Load(), tightBudget)
+		}
+		if pb.recCount != 2 || len(pb.chunks) != 1 || pb.curRecs != 1 {
+			t.Fatalf("declined compaction mutated pb: recs=%d chunks=%d curRecs=%d", pb.recCount, len(pb.chunks), pb.curRecs)
+		}
+		if curMem.Load() != pb.accounted+compTbl.accounted+compSetHeld {
+			t.Fatalf("curMem leaked: got %d want %d", curMem.Load(), pb.accounted+compTbl.accounted+compSetHeld)
+		}
+		curMem.Add(-compTbl.accounted)
+	})
+}

@@ -3,9 +3,13 @@ package query
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 )
 
@@ -247,6 +251,120 @@ func TestW13ColumnarLateTopNAndDictStringTopKParity(t *testing.T) {
 			Offset:     2,
 			Limit:      15,
 		})
+	}
+}
+
+func TestW13DictStringTopKMongoNullsAcrossGranulesAndHeapCoalesce(t *testing.T) {
+	// 1. Regression test for Codex P2 / CodeRabbit Major:
+	// Under NullSemanticsMongo, a nullable string part whose first granule has
+	// no NULLs (all "excluded") and whose second granule has NULLs must not
+	// reuse the cached impossible/fast LUT on the nullable granule; NULL != "excluded"
+	// must evaluate true under Mongo semantics.
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+	mgr := collections.NewCollectionManager(d)
+
+	cols := []collections.ColumnStoreColumn{
+		{Name: "s", Path: "s", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: true, Owner: collections.TypedStorageOwnerColumnPart},
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "w13_mongo_row"}); err != nil {
+		t.Fatalf("CreateCollection row: %v", err)
+	}
+	rowCol, err := mgr.OpenCollection("w13_mongo_row")
+	if err != nil {
+		t.Fatalf("OpenCollection row: %v", err)
+	}
+	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+		DocumentFormat:      collections.DocumentFormatJSON,
+		Columns:             cols,
+		RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: true,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "w13_mongo_col", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection col: %v", err)
+	}
+	colCol, err := mgr.OpenCollection("w13_mongo_col")
+	if err != nil {
+		t.Fatalf("OpenCollection col: %v", err)
+	}
+
+	// Single part spanning 2 granules (8192 + 128 rows):
+	// granule 0: all "excluded" (Valid == nil, Missing == nil)
+	// granule 1: NULL rows (Valid != nil)
+	const totalRows = 8192 + 128
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	docExcluded, _ := json.Marshal(map[string]any{"s": "excluded"})
+	docNull, _ := json.Marshal(map[string]any{"s": nil})
+	for i := 0; i < totalRows; i++ {
+		ids[i] = []byte(fmt.Sprintf("r%06d", i))
+		if i < 8192 {
+			docs[i] = docExcluded
+		} else {
+			docs[i] = docNull
+		}
+	}
+	if _, err := rowCol.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("rowCol.InsertBatch: %v", err)
+	}
+	if _, err := colCol.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("colCol.InsertBatch: %v", err)
+	}
+
+	plan := QueryPlan{
+		Filter:      Neq(Field("s"), Lit(StringValue("excluded"))),
+		OrderBy:     []OrderBySpec{{Field: "s", Desc: false}},
+		PostProject: w13Proj("s"),
+		Limit:       5,
+	}
+	opts := QueryOptions{
+		Workers:                  1,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+		NullSemantics:            NullSemanticsMongo,
+	}
+	// Run twice so the second run exercises warm ZeroCopyGranules cache.
+	for run := 0; run < 2; run++ {
+		rowRes, _, err := w8bExec(ctx, rowCol, mgr, plan, opts)
+		if err != nil {
+			t.Fatalf("run %d row exec: %v", run, err)
+		}
+		colRes, _, err := w8bExec(ctx, colCol, mgr, plan, opts)
+		if err != nil {
+			t.Fatalf("run %d col exec: %v", run, err)
+		}
+		if len(colRes.Rows) != 5 || len(rowRes.Rows) != 5 {
+			t.Fatalf("run %d expected 5 NULL rows under NullSemanticsMongo, got col=%d row=%d", run, len(colRes.Rows), len(rowRes.Rows))
+		}
+		for i := range rowRes.Rows {
+			if colRes.Rows[i].Values[0].Kind != KindNull {
+				t.Fatalf("run %d row[%d]: got kind=%v want KindNull", run, i, colRes.Rows[i].Values[0].Kind)
+			}
+		}
+	}
+
+	// 2. Regression test for CodeRabbit Minor: repeated values across granules
+	// coalesce into a single dictStringTopKHeap entry without double-charging memory.
+	h := &dictStringTopKHeap{limit: 16384, desc: false}
+	var totalMem, peakMem atomic.Int64
+	val256 := strings.Repeat("a", 256)
+	const tightBudget = 500 // 1 entry = 256+48 = 304 bytes fits; 2 entries = 608 bytes would fail.
+	if _, _, err := h.push(val256, 8192, tightBudget, &totalMem, &peakMem); err != nil {
+		t.Fatalf("first push failed unexpectedly: %v", err)
+	}
+	if _, _, err := h.push(val256, 8192, tightBudget, &totalMem, &peakMem); err != nil {
+		t.Fatalf("second push of identical value failed under tight budget: %v", err)
+	}
+	if len(h.entries) != 1 || h.entries[0].count != 16384 || h.totalCount != 16384 {
+		t.Fatalf("expected coalesced single entry count=16384, got len=%d total=%d", len(h.entries), h.totalCount)
 	}
 }
 

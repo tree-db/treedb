@@ -857,6 +857,14 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				}
 			}
 
+			// Recheck live shared Top-K bound before allocating or charging memory
+			// so rows excluded by concurrent peer tightening never trigger spurious
+			// ErrMemoryLimitExceeded.
+			if topKBound != nil && len(keyBuf) > 0 && topKBoundRejectsValue(topKBound, keyBuf[0]) {
+				refreshLocalBound()
+				return nil
+			}
+
 			keysCopy := make([]Value, len(keyBuf))
 			entryBytes := int64(64) + int64(len(keysCopy))*valueElemSize
 			for oi := range keyBuf {
@@ -1459,6 +1467,41 @@ func (h *dictStringTopKHeap) push(
 	if h.canRejectString(val) {
 		return false, "", nil
 	}
+	prevFull := h.totalCount >= h.limit && len(h.entries) > 0
+	var prevWorst string
+	if prevFull {
+		prevWorst = h.entries[0].val
+	}
+	// Coalesce repeated values (e.g. across ZeroCopyGranules of the same part)
+	// before charging memory so identical strings share one heap entry.
+	if len(h.entries) <= 64 || (maxMem > 0 && totalMem != nil) {
+		for i := range h.entries {
+			if h.entries[i].val == val {
+				add := count
+				if h.entries[i].count+add > h.limit {
+					add = h.limit - h.entries[i].count
+				}
+				if add > 0 {
+					h.entries[i].count += add
+					h.totalCount += add
+				}
+				for len(h.entries) > 0 && h.totalCount-h.entries[0].count >= h.limit {
+					evicted := h.popRoot()
+					h.totalCount -= evicted.count
+					if totalMem != nil && evicted.bytes > 0 {
+						totalMem.Add(-evicted.bytes)
+					}
+				}
+				if h.totalCount >= h.limit && len(h.entries) > 0 {
+					curWorst := h.entries[0].val
+					if !prevFull || curWorst != prevWorst {
+						return true, curWorst, nil
+					}
+				}
+				return false, "", nil
+			}
+		}
+	}
 	entryBytes := int64(len(val)) + 48
 	if totalMem != nil {
 		cur := totalMem.Add(entryBytes)
@@ -1476,11 +1519,6 @@ func (h *dictStringTopKHeap) push(
 		if peakMem != nil {
 			globalIntDistinctRecordPeak(peakMem, cur)
 		}
-	}
-	prevFull := h.totalCount >= h.limit && len(h.entries) > 0
-	var prevWorst string
-	if prevFull {
-		prevWorst = h.entries[0].val
 	}
 	h.entries = append(h.entries, dictStringTopKEntry{val: val, count: count, bytes: entryBytes})
 	h.totalCount += count
@@ -1761,7 +1799,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
-		ZeroCopyGranules:              true,
+		ZeroCopyGranules:              infallibleFilter,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if fallbackNeeded.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
@@ -1817,10 +1855,11 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 
 		// Build (or reuse per-part cached) dictionary-level LUT for fast filters
 		// (LIKE / <> / = / IN / multi-LIKE). Under ZeroCopyGranules, all granules
-		// in a part share the exact same dictionary so the LUT is built once per part.
+		// in a part share the exact same dictionary, but validity/missing masks are
+		// per-granule, so revalidate each batch before reusing the cached LUT.
 		var lut []uint8
 		usedFastLUT := false
-		if hasFastFilter {
+		if hasFastFilter && validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
 			pc := &workerPartLUT[workerID]
 			if pc.valid && pc.generation == batch.Generation && pc.partID == batch.PartID && pc.dictLen == dictLen {
 				if pc.impossible {
@@ -1828,7 +1867,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				}
 				lut = pc.lut
 				usedFastLUT = pc.usedFastLUT
-			} else if validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
+			} else {
 				luts, _, impossible := buildAllDictPredLUTs(batch, fastFilter, &workerLUT[workerID])
 				if impossible {
 					// validateDictFilterBatch guarantees NullSemanticsSQL when nullable,
@@ -2211,6 +2250,12 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				}
 				tightened, worst, pErr := localHeap.push(string(b), cnt, maxMem, &totalMem, &peakMem)
 				if pErr != nil {
+					if errors.Is(pErr, ErrMemoryLimitExceeded) {
+						boundCur = sharedBound.cur.Load()
+						if boundCur != nil && dictStringBytesRejectedByCutoff(b, boundCur.s, boundCur.first, boundCur.hasFirst, desc) {
+							continue
+						}
+					}
 					return recordFatal(pErr)
 				}
 				if tightened {
@@ -2268,6 +2313,12 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 			}
 			tightened, worst, pErr := localHeap.push(string(b), cnt, maxMem, &totalMem, &peakMem)
 			if pErr != nil {
+				if errors.Is(pErr, ErrMemoryLimitExceeded) && infallibleFilter {
+					boundCur = sharedBound.cur.Load()
+					if boundCur != nil && dictStringBytesRejectedByCutoff(b, boundCur.s, boundCur.first, boundCur.hasFirst, desc) {
+						continue
+					}
+				}
 				return recordFatal(pErr)
 			}
 			if tightened {

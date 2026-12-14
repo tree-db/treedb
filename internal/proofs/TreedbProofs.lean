@@ -32,14 +32,29 @@ structure CapsuleSlot where
   durableSeq : Nat
   deriving DecidableEq, Repr
 
-/-- Deterministic A/B slot selector: picks the valid slot with the highest
-    `commitSeq` (breaking ties by `slotB` when both are valid and equal). -/
+/-- Deterministic A/B slot selector matching `SelectPrimaryCapsulesV6`
+    (`internal/rootpublication/primary_capsule_v6.go:228-238`): picks the valid
+    slot with strictly higher `commitSeq`, and fails closed (`none`,
+    `ErrPrimaryCapsuleV6`) when both valid slots carry equal `commitSeq`. -/
 def selectCapsule (slotA slotB : CapsuleSlot) : Option CapsuleSlot :=
   match slotA.valid, slotB.valid with
   | false, false => none
   | true,  false => some slotA
   | false, true  => some slotB
-  | true,  true  => if slotA.commitSeq > slotB.commitSeq then some slotA else some slotB
+  | true,  true  =>
+    if slotA.commitSeq == slotB.commitSeq then none
+    else if slotA.commitSeq > slotB.commitSeq then some slotA
+    else some slotB
+
+/-- Ambiguous equal `commitSeq` across both valid slots fails closed (`none`),
+    matching `SelectPrimaryCapsulesV6` (`primary_capsule_v6.go:228-229`). -/
+theorem v6_capsule_equal_commit_seq_rejected
+    (slotA slotB : CapsuleSlot)
+    (hA : slotA.valid = true)
+    (hB : slotB.valid = true)
+    (hEq : slotA.commitSeq = slotB.commitSeq) :
+    selectCapsule slotA slotB = none := by
+  simp [selectCapsule, hA, hB, hEq]
 
 /-- Corrupting / tearing one A/B slot leaves the intact slot selected. -/
 theorem v6_capsule_torn_slot_invariance_right
@@ -86,9 +101,11 @@ theorem v6_capsule_commit_monotonicity
     refine ⟨oldSlot, ?_, hOldValid, Nat.le_refl _⟩
     simp [selectCapsule, hOldValid, hNew]
   | true =>
+    have hNeq : (oldSlot.commitSeq == newSlot.commitSeq) = false :=
+      beq_false_of_ne (Nat.ne_of_lt hSeqInc)
     have hNotGt : ¬ (oldSlot.commitSeq > newSlot.commitSeq) := Nat.not_lt.mpr (Nat.le_of_lt hSeqInc)
     refine ⟨newSlot, ?_, hNew, Nat.le_of_lt hSeqInc⟩
-    simp [selectCapsule, hOldValid, hNew, hNotGt]
+    simp [selectCapsule, hOldValid, hNew, hNeq, hNotGt]
 
 /-! ## 2. Command WAL V2 Recovery & Torn-Tail Invariance -/
 
@@ -144,74 +161,101 @@ theorem command_wal_lsn_gap_rejected
       omega
   simp [replayStrictContiguous, hNotLt, hNeq]
 
-/-! ## 3. COW Cached Cut Frontier Ordering & Prefix Retirement -/
+/-! ## 3. COW Cached Cut Frontier Partial Order & Prefix Retirement -/
 
-structure COWFrontiers where
-  logicalVisibility      : Nat -- V
-  visibleCommandCoverage : Nat -- C
-  stableWALCoverage      : Nat -- durable WAL LSN
-  sealedRootCoverage     : Nat -- S (canonical LSN sealed in durable root)
+/-- Two-coordinate sealed prefix matching `rootpublication.SealedPrefix`
+    (`internal/rootpublication/accepted_prefix.go:94`). Logical sequence and
+    canonical command LSN are distinct coordinates (e.g. root-neutral commands
+    advance `canonicalLSN` without advancing `logicalSequence`, and a physical
+    root seal may advance `S.canonicalLSN` without advancing `W`). -/
+structure SealedPrefix where
+  logicalSequence : Nat
+  canonicalLSN    : Nat
   deriving DecidableEq, Repr
 
+structure COWFrontiers where
+  visibleLogicalSeq  : Nat          -- V
+  visibleCommandLSN  : Nat          -- C
+  stableWALCSN       : Nat          -- W (canonical WAL stable frontier)
+  sealed             : SealedPrefix -- S = (S.logicalSequence, S.canonicalLSN)
+  deriving DecidableEq, Repr
+
+/-- Partial-order invariant matching `rootpublication.LogicalFrontiers`:
+    - Sealed logical sequence never exceeds visible logical sequence (`S.logicalSequence ≤ V`).
+    - Sealed canonical LSN never exceeds visible command coverage (`S.canonicalLSN ≤ C`).
+    - Stable WAL frontier never exceeds visible command coverage (`W ≤ C`).
+    Both `V = 1, C = 3` (root-neutral suffix) and `S.canonicalLSN = 1, W = 0`
+    (physical seal without advancing W) satisfy `WellFormed`. -/
 def COWFrontiers.WellFormed (f : COWFrontiers) : Prop :=
-  f.sealedRootCoverage ≤ f.stableWALCoverage ∧
-  f.stableWALCoverage ≤ f.visibleCommandCoverage ∧
-  f.visibleCommandCoverage ≤ f.logicalVisibility
+  f.sealed.logicalSequence ≤ f.visibleLogicalSeq ∧
+  f.sealed.canonicalLSN ≤ f.visibleCommandLSN ∧
+  f.stableWALCSN ≤ f.visibleCommandLSN
 
 inductive COWTransition where
-  | acceptLogical (delta : Nat)
-  | acceptVisibleCommand (newC : Nat)
-  | flushStableWAL (newW : Nat)
-  | sealRoot (newS : Nat)
+  | installAccepted (newV newC : Nat) -- advances V and/or C independently (incl. root-neutral)
+  | advanceStableWAL (newW : Nat)     -- advances W up to C
+  | sealPhysicalPrefix (s : SealedPrefix) -- seals S up to (V, C) without inventing W
   deriving DecidableEq, Repr
 
 def stepCOWFrontiers (f : COWFrontiers) : COWTransition → COWFrontiers
-  | .acceptLogical delta =>
-    { f with logicalVisibility := f.logicalVisibility + delta }
-  | .acceptVisibleCommand newC =>
-    let c' := max f.visibleCommandCoverage newC
+  | .installAccepted newV newC =>
     { f with
-      visibleCommandCoverage := c'
-      logicalVisibility := max f.logicalVisibility c' }
-  | .flushStableWAL newW =>
-    let w' := min (max f.stableWALCoverage newW) f.visibleCommandCoverage
-    { f with stableWALCoverage := w' }
-  | .sealRoot newS =>
-    let s' := min (max f.sealedRootCoverage newS) f.stableWALCoverage
-    { f with sealedRootCoverage := s' }
+      visibleLogicalSeq := max f.visibleLogicalSeq newV
+      visibleCommandLSN := max f.visibleCommandLSN newC }
+  | .advanceStableWAL newW =>
+    { f with stableWALCSN := min (max f.stableWALCSN newW) f.visibleCommandLSN }
+  | .sealPhysicalPrefix s =>
+    { f with
+      sealed := {
+        logicalSequence := min (max f.sealed.logicalSequence s.logicalSequence) f.visibleLogicalSeq
+        canonicalLSN    := min (max f.sealed.canonicalLSN s.canonicalLSN) f.visibleCommandLSN
+      } }
 
-/-- Every valid COW frontier transition preserves the strict hierarchy
-    `logicalVisibility >= visibleCommandCoverage >= stableWALCoverage >= sealedRootCoverage`. -/
+/-- Every valid COW frontier transition preserves the two-coordinate partial order
+    (`S.logicalSequence ≤ V`, `S.canonicalLSN ≤ C`, `W ≤ C`) without artificially
+    coupling `V` to `C` or `S.canonicalLSN` to `W`. -/
 theorem cow_frontier_hierarchy_preserved
     (f : COWFrontiers) (tr : COWTransition)
     (hWF : f.WellFormed) :
     (stepCOWFrontiers f tr).WellFormed := by
-  rcases hWF with ⟨hSW, hWC, hCV⟩
+  rcases hWF with ⟨hSV, hSC, hWC⟩
   cases tr with
-  | acceptLogical delta =>
-    refine ⟨hSW, hWC, Nat.le_trans hCV (Nat.le_add_right _ _)⟩
-  | acceptVisibleCommand newC =>
+  | installAccepted newV newC =>
     simp only [stepCOWFrontiers, COWFrontiers.WellFormed]
-    refine ⟨hSW, Nat.le_trans hWC (Nat.le_max_left _ _), Nat.le_max_right _ _⟩
-  | flushStableWAL newW =>
+    exact ⟨Nat.le_trans hSV (Nat.le_max_left _ _),
+           Nat.le_trans hSC (Nat.le_max_left _ _),
+           Nat.le_trans hWC (Nat.le_max_left _ _)⟩
+  | advanceStableWAL newW =>
     simp only [stepCOWFrontiers, COWFrontiers.WellFormed]
-    refine ⟨?_, Nat.min_le_right _ _ , hCV⟩
-    exact Nat.le_min.mpr ⟨Nat.le_trans hSW (Nat.le_max_left _ _), Nat.le_trans hSW hWC⟩
-  | sealRoot newS =>
+    exact ⟨hSV, hSC, Nat.min_le_right _ _⟩
+  | sealPhysicalPrefix s =>
     simp only [stepCOWFrontiers, COWFrontiers.WellFormed]
-    refine ⟨Nat.min_le_right _ _, hWC, hCV⟩
+    exact ⟨Nat.min_le_right _ _, Nat.min_le_right _ _, hWC⟩
 
-/-- Retiring WAL/sources strictly `<= sealedRootCoverage` never drops any
-    unsealed visible command (`cmdLSN > sealedRootCoverage`). -/
+/-- Witness that root-neutral (`V = 1, C = 3`) and physical-seal-only
+    (`S.canonicalLSN = 1, W = 0`) states are valid under `COWFrontiers.WellFormed`. -/
+theorem cow_frontier_allows_root_neutral_and_physical_seal :
+    ({ visibleLogicalSeq := 1, visibleCommandLSN := 3, stableWALCSN := 0,
+       sealed := { logicalSequence := 1, canonicalLSN := 1 } } : COWFrontiers).WellFormed := by
+  simp [COWFrontiers.WellFormed]
+
+/-- Retiring only entries covered on BOTH coordinates (`entrySeq ≤ S.logicalSequence`
+    and `entryLSN ≤ S.canonicalLSN`) never drops any visible entry strictly beyond
+    the sealed prefix on either coordinate. -/
 theorem cow_prefix_retire_no_data_loss
-    (f : COWFrontiers) (retireLimit cmdLSN : Nat)
+    (f : COWFrontiers) (entrySeq entryLSN : Nat)
     (hWF : f.WellFormed)
-    (hRetire : retireLimit ≤ f.sealedRootCoverage)
-    (hUnsealed : f.sealedRootCoverage < cmdLSN)
-    (hVisible : cmdLSN ≤ f.visibleCommandCoverage) :
-    retireLimit < cmdLSN ∧ cmdLSN ≤ f.logicalVisibility := by
-  rcases hWF with ⟨_, _, hCV⟩
-  exact ⟨Nat.lt_of_le_of_lt hRetire hUnsealed, Nat.le_trans hVisible hCV⟩
+    (hUnsealed : f.sealed.logicalSequence < entrySeq ∨ f.sealed.canonicalLSN < entryLSN)
+    (hVisibleSeq : entrySeq ≤ f.visibleLogicalSeq)
+    (hVisibleLSN : entryLSN ≤ f.visibleCommandLSN) :
+    ¬ (entrySeq ≤ f.sealed.logicalSequence ∧ entryLSN ≤ f.sealed.canonicalLSN) ∧
+    entrySeq ≤ f.visibleLogicalSeq ∧ entryLSN ≤ f.visibleCommandLSN := by
+  have _ := hWF
+  refine ⟨?_, hVisibleSeq, hVisibleLSN⟩
+  intro ⟨hLeSeq, hLeLSN⟩
+  rcases hUnsealed with hGtSeq | hGtLSN
+  · exact Nat.not_le.mpr hGtSeq hLeSeq
+  · exact Nat.not_le.mpr hGtLSN hLeLSN
 
 /-! ## 4. GF(2) IEEE 802.3 CRC-32 Zero-Gap & Combine Algebra -/
 
@@ -459,11 +503,13 @@ end TreeDBProofs
 
 -- Audit axiom footprint: every exported theorem must depend ONLY on standard
 -- Lean 4 core axioms (zero placeholder or custom axioms).
+#print axioms TreeDBProofs.v6_capsule_equal_commit_seq_rejected
 #print axioms TreeDBProofs.v6_capsule_torn_slot_invariance
 #print axioms TreeDBProofs.v6_capsule_commit_monotonicity
 #print axioms TreeDBProofs.command_wal_torn_tail_invariance
 #print axioms TreeDBProofs.command_wal_lsn_gap_rejected
 #print axioms TreeDBProofs.cow_frontier_hierarchy_preserved
+#print axioms TreeDBProofs.cow_frontier_allows_root_neutral_and_physical_seal
 #print axioms TreeDBProofs.cow_prefix_retire_no_data_loss
 #print axioms TreeDBProofs.crc_append_zeros_additive
 #print axioms TreeDBProofs.crc_append_zeros_exact

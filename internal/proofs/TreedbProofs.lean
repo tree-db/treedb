@@ -159,8 +159,33 @@ def classifyV2Loop (applied frontier expected : Nat) (prevLSN : Option Nat)
         | Except.error e => Except.error e
         | Except.ok tail => Except.ok ((f.lsn, f.payloadHash) :: tail)
 
+/-- Stable ascending insertion sort by frame LSN, matching
+    `sort.SliceStable(ordered, ...)` in `engine/db/command_wal_v2_recovery.go:359-370`. -/
+def insertWALFrameByLSN (f : WALFrame) : List WALFrame → List WALFrame
+  | [] => [f]
+  | g :: gs =>
+    if f.lsn < g.lsn then f :: g :: gs
+    else g :: insertWALFrameByLSN f gs
+
+def sortWALFramesByLSN : List WALFrame → List WALFrame
+  | [] => []
+  | f :: fs => insertWALFrameByLSN f (sortWALFramesByLSN fs)
+
+/-- V2 recovery entry point matching `classifyCommandWALV2Frames`
+    (`engine/db/command_wal_v2_recovery.go:359-424`): sorts physical frames by
+    ascending LSN first (supporting out-of-order multi-lane WAL scans) before
+    running `classifyV2Loop` on the sorted `ordered` sequence. -/
 def classifyV2Frames (applied : Nat) (frames : List WALFrame) : Except String (List (Nat × Nat)) :=
-  classifyV2Loop applied (durableFrontier frames) (applied + 1) none false frames
+  let ordered := sortWALFramesByLSN frames
+  classifyV2Loop applied (durableFrontier ordered) (applied + 1) none false ordered
+
+/-- Witness that out-of-order multi-lane complete durable frames `[LSN 2, LSN 1]`
+    are sorted by LSN and recovered cleanly as `[(1, 10), (2, 20)]`. -/
+theorem command_wal_multilane_out_of_order_recovered :
+    classifyV2Frames 0
+      [{ lsn := 2, payloadHash := 20, durable := true, incomplete := false, missingDeps := false },
+       { lsn := 1, payloadHash := 10, durable := true, incomplete := false, missingDeps := false }]
+    = Except.ok [(1, 10), (2, 20)] := rfl
 
 /-- Helper: a tail consisting solely of non-durable frames strictly above both
     `applied` and `frontier` does not alter `durableFrontier`. -/
@@ -693,6 +718,7 @@ end TreeDBProofs
 #print axioms TreeDBProofs.v6_capsule_equal_commit_seq_rejected
 #print axioms TreeDBProofs.v6_capsule_torn_slot_invariance
 #print axioms TreeDBProofs.v6_capsule_commit_monotonicity
+#print axioms TreeDBProofs.command_wal_multilane_out_of_order_recovered
 #print axioms TreeDBProofs.command_wal_torn_tail_invariance
 #print axioms TreeDBProofs.command_wal_torn_within_durable_horizon_rejected
 #print axioms TreeDBProofs.command_wal_missing_deps_within_durable_horizon_rejected

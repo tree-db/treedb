@@ -94,11 +94,18 @@ func sha256HexForPrefetchTest(b []byte) string {
 
 func TestCachedRangeReaderAt_ParallelPrefetchAndReadAt_25msRTT(t *testing.T) {
 	const (
-		payloadSize = 16 << 20 // 16 MiB = 128 x 128 KiB blocks = 8 x 2 MiB chunks
-		rtt         = 25 * time.Millisecond
-		etag        = `"etag-o5-1-v1"`
-		key         = "objects/tca/pack.tca"
+		rtt  = 25 * time.Millisecond
+		etag = `"etag-o5-1-v1"`
+		key  = "objects/tca/pack.tca"
 	)
+	blockSize := int64(objstore.DefaultBlockSize)
+	payloadSize := 16 << 20 // 16 MiB = 128 x 128 KiB blocks = 8 x 2 MiB chunks
+	if testing.Short() {
+		// Keep the exact 128-block / 8-chunk geometry while avoiding -race
+		// loopback copy CPU swamping the 25ms simulated RTT on 2-vCPU CI runners.
+		blockSize = 16 << 10
+		payloadSize = 2 << 20 // 2 MiB = 128 x 16 KiB blocks = 8 x 256 KiB chunks
+	}
 	payload := deterministicPayload(payloadSize)
 	sha := sha256HexForPrefetchTest(payload)
 
@@ -108,10 +115,11 @@ func TestCachedRangeReaderAt_ParallelPrefetchAndReadAt_25msRTT(t *testing.T) {
 	client.Transport.(*http.Transport).MaxConnsPerHost = 16
 	backend := objstore.NewHTTPBackend(srv.URL, client, nil)
 
-	// 1. Serial ReadAt (PrefetchConcurrency: 1) vs Parallel ReadAt (PrefetchConcurrency: 8).
+	// 1. Serial ReadAt (PrefetchConcurrency: 1) vs Parallel ReadAt (PrefetchConcurrency: 8),
+	// measured on identical RAM-only configs so disk-cache writes do not skew the RTT ratio.
 	serialReader, err := objstore.NewCachedRangeReaderAt(backend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
-		BlockSize:           objstore.DefaultBlockSize,
-		PrefetchBlocks:      15, // 2 MiB per serial Range GET (matches parallel chunk size)
+		BlockSize:           blockSize,
+		PrefetchBlocks:      15, // 16 blocks per serial Range GET (matches parallel chunk size)
 		PrefetchConcurrency: 1,
 		RAMCache:            objstore.NewSharedRangeBlockCache(32 << 20),
 		ETag:                etag,
@@ -134,15 +142,10 @@ func TestCachedRangeReaderAt_ParallelPrefetchAndReadAt_25msRTT(t *testing.T) {
 	serialReadCalls := serialReader.Stats().RangeCalls
 
 	parallelRAM := objstore.NewSharedRangeBlockCache(32 << 20)
-	parallelDisk, err := objstore.NewDiskRangeBlockCache(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewDiskRangeBlockCache: %v", err)
-	}
 	parallelReader, err := objstore.NewCachedRangeReaderAt(backend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
-		BlockSize:           objstore.DefaultBlockSize,
+		BlockSize:           blockSize,
 		PrefetchConcurrency: 8,
 		RAMCache:            parallelRAM,
-		DiskCache:           parallelDisk,
 		ETag:                etag,
 	})
 	if err != nil {
@@ -163,8 +166,8 @@ func TestCachedRangeReaderAt_ParallelPrefetchAndReadAt_25msRTT(t *testing.T) {
 	}
 	parallelReadStats := parallelReader.Stats()
 	readSpeedup := float64(serialReadDur) / float64(parallelReadDur)
-	t.Logf("ReadAt 16MiB @25ms RTT: serial=%v (calls=%d) parallel=%v (calls=%d maxInFlight=%d) speedup=%.2fx",
-		serialReadDur, serialReadCalls, parallelReadDur, parallelReadStats.RangeCalls, maxFlight.Load(), readSpeedup)
+	t.Logf("ReadAt %dMiB @25ms RTT: serial=%v (calls=%d) parallel=%v (calls=%d maxInFlight=%d) speedup=%.2fx",
+		payloadSize>>20, serialReadDur, serialReadCalls, parallelReadDur, parallelReadStats.RangeCalls, maxFlight.Load(), readSpeedup)
 	if maxFlight.Load() < 4 {
 		t.Fatalf("expected parallel ReadAt maxInFlight >= 4, got %d", maxFlight.Load())
 	}
@@ -185,10 +188,28 @@ func TestCachedRangeReaderAt_ParallelPrefetchAndReadAt_25msRTT(t *testing.T) {
 		t.Fatalf("warm ReadAt issued %d unexpected origin calls", got-callsBeforeWarm)
 	}
 
-	// Verify DiskRangeBlockCache was populated with valid CRC32C blocks: a fresh
-	// reader with empty RAM cache + same DiskCache must read all 16 MiB with 0 origin calls.
+	// Populate DiskRangeBlockCache with parallel ReadAt, then verify a fresh
+	// reader with empty RAM cache + same DiskCache reads all blocks with 0 origin calls.
+	parallelDisk, err := objstore.NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+	diskPopulateReader, err := objstore.NewCachedRangeReaderAt(backend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize:           blockSize,
+		PrefetchConcurrency: 8,
+		RAMCache:            objstore.NewSharedRangeBlockCache(32 << 20),
+		DiskCache:           parallelDisk,
+		ETag:                etag,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt diskPopulate: %v", err)
+	}
+	defer func() { _ = diskPopulateReader.Close() }()
+	if n, err := diskPopulateReader.ReadAt(make([]byte, payloadSize), 0); err != nil || n != payloadSize {
+		t.Fatalf("diskPopulate ReadAt: n=%d err=%v", n, err)
+	}
 	diskWarmReader, err := objstore.NewCachedRangeReaderAt(backend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
-		BlockSize:           objstore.DefaultBlockSize,
+		BlockSize:           blockSize,
 		PrefetchConcurrency: 8,
 		RAMCache:            objstore.NewSharedRangeBlockCache(32 << 20),
 		DiskCache:           parallelDisk,
@@ -211,7 +232,7 @@ func TestCachedRangeReaderAt_ParallelPrefetchAndReadAt_25msRTT(t *testing.T) {
 
 	// 2. Serial PrefetchRange (PrefetchConcurrency: 1) vs Parallel PrefetchRange (PrefetchConcurrency: 8).
 	serialPrefetchReader, err := objstore.NewCachedRangeReaderAt(backend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
-		BlockSize:           objstore.DefaultBlockSize,
+		BlockSize:           blockSize,
 		PrefetchConcurrency: 1,
 		RAMCache:            objstore.NewSharedRangeBlockCache(32 << 20),
 		ETag:                etag,
@@ -222,13 +243,13 @@ func TestCachedRangeReaderAt_ParallelPrefetchAndReadAt_25msRTT(t *testing.T) {
 	defer func() { _ = serialPrefetchReader.Close() }()
 
 	t2 := time.Now()
-	if err := serialPrefetchReader.PrefetchRange(context.Background(), 0, payloadSize); err != nil {
+	if err := serialPrefetchReader.PrefetchRange(context.Background(), 0, int64(payloadSize)); err != nil {
 		t.Fatalf("serial PrefetchRange: %v", err)
 	}
 	serialPrefetchDur := time.Since(t2)
 
 	parallelPrefetchReader, err := objstore.NewCachedRangeReaderAt(backend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
-		BlockSize:           objstore.DefaultBlockSize,
+		BlockSize:           blockSize,
 		PrefetchConcurrency: 8,
 		RAMCache:            objstore.NewSharedRangeBlockCache(32 << 20),
 		ETag:                etag,
@@ -240,14 +261,14 @@ func TestCachedRangeReaderAt_ParallelPrefetchAndReadAt_25msRTT(t *testing.T) {
 
 	maxFlight.Store(0)
 	t3 := time.Now()
-	if err := parallelPrefetchReader.PrefetchRange(context.Background(), 0, payloadSize); err != nil {
+	if err := parallelPrefetchReader.PrefetchRange(context.Background(), 0, int64(payloadSize)); err != nil {
 		t.Fatalf("parallel PrefetchRange: %v", err)
 	}
 	parallelPrefetchDur := time.Since(t3)
 
 	prefetchSpeedup := float64(serialPrefetchDur) / float64(parallelPrefetchDur)
-	t.Logf("PrefetchRange 16MiB @25ms RTT: serial=%v (calls=%d) parallel=%v (calls=%d maxInFlight=%d) speedup=%.2fx",
-		serialPrefetchDur, serialPrefetchReader.Stats().RangeCalls, parallelPrefetchDur, parallelPrefetchReader.Stats().RangeCalls, maxFlight.Load(), prefetchSpeedup)
+	t.Logf("PrefetchRange %dMiB @25ms RTT: serial=%v (calls=%d) parallel=%v (calls=%d maxInFlight=%d) speedup=%.2fx",
+		payloadSize>>20, serialPrefetchDur, serialPrefetchReader.Stats().RangeCalls, parallelPrefetchDur, parallelPrefetchReader.Stats().RangeCalls, maxFlight.Load(), prefetchSpeedup)
 	if maxFlight.Load() < 4 {
 		t.Fatalf("expected parallel PrefetchRange maxInFlight >= 4, got %d", maxFlight.Load())
 	}

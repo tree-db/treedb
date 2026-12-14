@@ -363,76 +363,104 @@ func BenchmarkNativewireCollectionGetMany(b *testing.B) {
 
 func BenchmarkNativewireIndexLookupDocuments(b *testing.B) {
 	batchSizes := []int{1, 8, 32, 128, 256}
-	db, err := backenddb.Open(backenddb.Options{Dir: b.TempDir()})
-	if err != nil {
-		b.Fatalf("open db: %v", err)
-	}
-	mgr := collections.NewCollectionManager(db)
-	defer func() {
-		b.StopTimer()
-		_ = mgr.Close()
-		_ = db.Close()
-	}()
-	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
-		Name:    "bench_idx_docs",
-		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
-		Indexes: []collections.IndexDefinition{
-			{Name: "grp_idx", Field: "grp", ValueType: collections.IndexValueString},
-		},
-	}); err != nil {
-		b.Fatalf("create collection: %v", err)
-	}
-	col, err := mgr.OpenCollection("bench_idx_docs")
-	if err != nil {
-		b.Fatalf("open collection: %v", err)
-	}
+	for _, mode := range []struct {
+		name     string
+		buffered bool
+	}{
+		{name: "checkpointed", buffered: false},
+		{name: "buffered", buffered: true},
+	} {
+		b.Run(mode.name, func(b *testing.B) {
+			db, err := backenddb.Open(backenddb.Options{Dir: b.TempDir()})
+			if err != nil {
+				b.Fatalf("open db: %v", err)
+			}
+			mgr := collections.NewCollectionManager(db)
+			defer func() {
+				b.StopTimer()
+				_ = mgr.Close()
+				_ = db.Close()
+			}()
+			opts := collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON}
+			if mode.buffered {
+				opts.BufferedIndexedWrites = true
+				opts.BufferedIndexedWriteMaxDocuments = 4096
+				opts.BufferedIndexedWriteMaxRootRuns = 4096
+				opts.DisableBufferedIndexedAsyncFlush = true
+			}
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "bench_idx_docs",
+				Options: opts,
+				Indexes: []collections.IndexDefinition{
+					{Name: "grp_idx", Field: "grp", ValueType: collections.IndexValueString},
+				},
+			}); err != nil {
+				b.Fatalf("create collection: %v", err)
+			}
+			col, err := mgr.OpenCollection("bench_idx_docs")
+			if err != nil {
+				b.Fatalf("open collection: %v", err)
+			}
 
-	for _, bs := range batchSizes {
-		grp := fmt.Sprintf("grp-%d", bs)
-		ids := make([][]byte, bs)
-		docs := make([][]byte, bs)
-		for i := 0; i < bs; i++ {
-			id := fmt.Sprintf("%s-%04d", grp, i)
-			ids[i] = []byte(id)
-			docs[i] = []byte(fmt.Sprintf(`{"_id":%q,"grp":%q,"seq":%d,"payload":"0123456789abcdef0123456789abcdef"}`, id, grp, i))
-		}
-		if _, err := col.InsertBatch(ids, docs); err != nil {
-			b.Fatalf("InsertBatch(%s): %v", grp, err)
-		}
-	}
-	if err := col.Flush(); err != nil {
-		b.Fatalf("Flush: %v", err)
-	}
-
-	server := NewServer(ServerOptions{Collections: mgr, Backend: db})
-	defer server.Close()
-	state := benchmarkConnState()
-	handle := benchmarkAddCollectionHandle(b, state, server, "bench_idx_docs", col)
-	ref := CollectionRef{Handle: handle, UseHandle: true}
-	var sink benchmarkFrameSink
-	var sectionBuf [6]iwire.Section
-
-	for _, bs := range batchSizes {
-		grp := fmt.Sprintf("grp-%d", bs)
-		reqBody, err := appendIndexLookupDocumentsRequestBody(nil, ref, "grp_idx", grp, CursorLimits{MaxItems: bs + 16}, ReadOptions{})
-		if err != nil {
-			b.Fatalf("appendIndexLookupDocumentsRequestBody(%s): %v", grp, err)
-		}
-		b.Run(fmt.Sprintf("batch=%d/direct_dispatch", bs), func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				response := benchmarkDispatchRequest(b, server, state, &sink, reqBody)
-				sections, err := iwire.DecodeSectionsInto(sectionBuf[:0], response, server.limits)
-				if err != nil {
-					b.Fatalf("decode index_lookup_docs response: %v", err)
+			for _, bs := range batchSizes {
+				grp := fmt.Sprintf("grp-%d", bs)
+				ids := make([][]byte, bs)
+				docs := make([][]byte, bs)
+				for i := 0; i < bs; i++ {
+					id := fmt.Sprintf("%s-%04d", grp, i)
+					ids[i] = []byte(id)
+					docs[i] = []byte(fmt.Sprintf(`{"_id":%q,"grp":%q,"seq":%d,"payload":"0123456789abcdef0123456789abcdef"}`, id, grp, i))
 				}
-				if _, err := decodeDocumentsResult(sections, server.limits); err != nil {
-					b.Fatalf("decodeDocumentsResult: %v", err)
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					b.Fatalf("InsertBatch(%s): %v", grp, err)
 				}
 			}
-			b.StopTimer()
-			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*bs), "ns/key")
+			if !mode.buffered {
+				if err := col.Flush(); err != nil {
+					b.Fatalf("Flush: %v", err)
+				}
+			}
+
+			server := NewServer(ServerOptions{Collections: mgr, Backend: db})
+			defer server.Close()
+			state := benchmarkConnState()
+			handle := benchmarkAddCollectionHandle(b, state, server, "bench_idx_docs", col)
+			ref := CollectionRef{Handle: handle, UseHandle: true}
+			var sink benchmarkFrameSink
+			var sectionBuf [6]iwire.Section
+
+			for _, bs := range batchSizes {
+				grp := fmt.Sprintf("grp-%d", bs)
+				reqBody, err := appendIndexLookupDocumentsRequestBody(nil, ref, "grp_idx", grp, CursorLimits{MaxItems: bs + 16}, ReadOptions{})
+				if err != nil {
+					b.Fatalf("appendIndexLookupDocumentsRequestBody(%s): %v", grp, err)
+				}
+				b.Run(fmt.Sprintf("batch=%d/direct_dispatch", bs), func(b *testing.B) {
+					beforeStats := mgr.StatsSnapshot()
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						response := benchmarkDispatchRequest(b, server, state, &sink, reqBody)
+						sections, err := iwire.DecodeSectionsInto(sectionBuf[:0], response, server.limits)
+						if err != nil {
+							b.Fatalf("decode index_lookup_docs response: %v", err)
+						}
+						if _, err := decodeDocumentsResult(sections, server.limits); err != nil {
+							b.Fatalf("decodeDocumentsResult: %v", err)
+						}
+					}
+					b.StopTimer()
+					b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*bs), "ns/key")
+					if mode.buffered {
+						afterStats := mgr.StatsSnapshot()
+						if afterStats.IndexedFlushForcedDrains != beforeStats.IndexedFlushForcedDrains || afterStats.IndexedFlushCalls != beforeStats.IndexedFlushCalls {
+							b.Fatalf("unexpected flush during buffered index lookup benchmark: forced=%d->%d calls=%d->%d",
+								beforeStats.IndexedFlushForcedDrains, afterStats.IndexedFlushForcedDrains,
+								beforeStats.IndexedFlushCalls, afterStats.IndexedFlushCalls)
+						}
+					}
+				})
+			}
 		})
 	}
 }

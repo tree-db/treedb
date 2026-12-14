@@ -579,6 +579,158 @@ func TestNativewireExplicitGetManyAndIndexDocsBatchParity(t *testing.T) {
 		} else if !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "canceled") {
 			t.Fatalf("IndexRangeDocuments cancelled ctx err=%v, want canceled error", err)
 		}
+
+		// Controlled post-dispatch cancellation: allow handleRequest's entry
+		// ctx.Err() guard to pass (call 1) and cancel on the next Err() check
+		// inside collection.GetManyView, proving all 3 handlers forward ctx.
+		for _, tc := range []struct {
+			name string
+			req  []byte
+		}{
+			{name: "GetMany", req: getManyReq},
+			{name: "IndexLookupDocuments", req: lookupReq},
+			{name: "IndexRangeDocuments", req: rangeReq},
+		} {
+			delayedCtx := &cb134AfterFirstErrCtx{Context: context.Background()}
+			if _, err := cb134DispatchWithContext(delayedCtx, server, state, tc.req); err == nil {
+				t.Fatalf("%s: expected cancellation error after passing handleRequest guard (Err calls=%d)", tc.name, delayedCtx.calls.Load())
+			} else if !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "canceled") {
+				t.Fatalf("%s: delayed cancelled ctx err=%v, want canceled error", tc.name, err)
+			}
+			if got := delayedCtx.calls.Load(); got < 2 {
+				t.Fatalf("%s: expected >=2 ctx.Err() checks (handleRequest + GetManyView), got %d", tc.name, got)
+			}
+		}
+	})
+
+	t.Run("MaxBytesStagingCapAndUnreadSuffixError", func(t *testing.T) {
+		server, client, mgr, _, cleanup := cb134OpenServerClient(t, ServerOptions{})
+		defer cleanup()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "prefix_cap_col",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "grp_idx", Field: "grp", ValueType: collections.IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("prefix_cap_col")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		// Seed 32 large docs (~2 KiB each = ~64 KiB window) in one index group
+		// so a tiny MaxBytes budget exercises staging-cap fallback to ordered GetInto.
+		largePayload := strings.Repeat("x", 2048)
+		bigIDs := make([][]byte, 32)
+		bigDocs := make([][]byte, 32)
+		for i := 0; i < 32; i++ {
+			id := fmt.Sprintf("big-%03d", i)
+			bigIDs[i] = []byte(id)
+			bigDocs[i] = []byte(fmt.Sprintf(`{"_id":%q,"grp":"big","pad":%q}`, id, largePayload))
+		}
+		if _, err := col.InsertBatch(bigIDs, bigDocs); err != nil {
+			t.Fatalf("InsertBatch big: %v", err)
+		}
+		if err := col.Flush(); err != nil {
+			t.Fatalf("Flush big: %v", err)
+		}
+
+		ctx := context.Background()
+		ref := CollectionRef{Name: "prefix_cap_col"}
+		exactFirstBig := len(bigIDs[0]) + len(bigDocs[0])
+		bigRes, err := client.IndexLookupDocuments(ctx, ref, "grp_idx", "big", CursorLimits{MaxItems: 32, MaxBytes: exactFirstBig})
+		if err != nil {
+			t.Fatalf("IndexLookupDocuments big cap: %v", err)
+		}
+		if !bigRes.Truncated || len(bigRes.IDs) != 1 || !bytes.Equal(bigRes.IDs[0], bigIDs[0]) || !bytes.Equal(bigRes.Docs[0], bigDocs[0]) {
+			t.Fatalf("big cap result mismatch: truncated=%v ids=%q", bigRes.Truncated, bigRes.IDs)
+		}
+
+		// Verify unread-suffix primary read error preserves a valid MaxBytes
+		// prefix: use an RLS ReadPredicate that errors only on err-002 so
+		// GetManyView fails on the window and the ordered retry returns row 0
+		// with Truncated=true (and exercises the RLS ordered-retry branch).
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "corrupt_suffix_col",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "grp_idx", Field: "grp", ValueType: collections.IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection corrupt_suffix_col: %v", err)
+		}
+		corruptCol, err := mgr.OpenCollection("corrupt_suffix_col")
+		if err != nil {
+			t.Fatalf("OpenCollection corrupt_suffix_col: %v", err)
+		}
+		c0ID := []byte("err-001")
+		c0Doc := []byte(`{"_id":"err-001","tenant_id":"t1","grp":"corrupt","v":"ok"}`)
+		c1ID := []byte("err-002")
+		c1Doc := []byte(`{"_id":"err-002","tenant_id":"t1","grp":"corrupt","v":"boom"}`)
+		if _, err := corruptCol.InsertBatch([][]byte{c0ID, c1ID}, [][]byte{c0Doc, c1Doc}); err != nil {
+			t.Fatalf("InsertBatch corrupt: %v", err)
+		}
+		if err := corruptCol.Flush(); err != nil {
+			t.Fatalf("Flush corrupt: %v", err)
+		}
+		suffixBoom := errors.New("unread suffix primary read boom")
+		corruptCol.SetRLSPolicy(collections.RLSPolicy{
+			Enabled:     true,
+			TenantField: "tenant_id",
+			ReadPredicate: func(_ context.Context, _ collections.Principal, doc []byte) (bool, error) {
+				if bytes.Contains(doc, []byte(`"v":"boom"`)) {
+					return false, suffixBoom
+				}
+				return true, nil
+			},
+		})
+		rlsCtx := collections.WithPrincipal(ctx, collections.Principal{TenantID: "t1", SubjectID: "u1"})
+		st := benchmarkConnState()
+		// Sanity: reading both rows (MaxBytes large) must surface the error on err-002.
+		if _, err := server.appendIndexDocumentsBody(rlsCtx, st, corruptCol, nil, [][]byte{c0ID, c1ID}, 4096, false, ReadMetadata{}); !errors.Is(err, suffixBoom) {
+			t.Fatalf("expected suffixBoom when err-002 is within MaxBytes, got %v", err)
+		}
+		// With MaxBytes equal to row 0's exact size, row 0 must still be returned
+		// with Truncated=true despite err-002 failing in the unread suffix.
+		exactFirstCorrupt := len(c0ID) + len(c0Doc)
+		body, err := server.appendIndexDocumentsBody(rlsCtx, st, corruptCol, nil, [][]byte{c0ID, c1ID}, exactFirstCorrupt, false, ReadMetadata{})
+		if err != nil {
+			t.Fatalf("appendIndexDocumentsBody exact prefix with failing suffix: %v", err)
+		}
+		secs, err := iwire.DecodeSections(body, server.limits)
+		if err != nil {
+			t.Fatalf("DecodeSections: %v", err)
+		}
+		rawIDs, ok, err := singletonSection(secs, iwire.SectionDocumentIDs)
+		if err != nil || !ok {
+			t.Fatalf("document_ids section ok=%v err=%v", ok, err)
+		}
+		gotIDs, err := decodeByteVectorBorrowed(rawIDs, server.limits)
+		if err != nil {
+			t.Fatalf("decode ids: %v", err)
+		}
+		rawDocs, ok, err := singletonSection(secs, iwire.SectionDocuments)
+		if err != nil || !ok {
+			t.Fatalf("documents section ok=%v err=%v", ok, err)
+		}
+		gotDocs, err := decodeByteVectorBorrowed(rawDocs, server.limits)
+		if err != nil {
+			t.Fatalf("decode docs: %v", err)
+		}
+		rawTrunc, ok, err := singletonSection(secs, iwire.SectionTruncated)
+		if err != nil || !ok {
+			t.Fatalf("truncated section ok=%v err=%v", ok, err)
+		}
+		if len(rawTrunc) != 1 {
+			t.Fatalf("truncated len=%d want 1", len(rawTrunc))
+		}
+		gotTrunc := rawTrunc[0] != 0
+		if !gotTrunc || len(gotIDs) != 1 || !bytes.Equal(gotIDs[0], c0ID) || len(gotDocs) != 1 || !bytes.Equal(gotDocs[0], c0Doc) {
+			t.Fatalf("prefix result mismatch: truncated=%v ids=%q docs=%q", gotTrunc, gotIDs, gotDocs)
+		}
 	})
 
 	t.Run("ConcurrentMutationsRace", func(t *testing.T) {
@@ -707,4 +859,16 @@ func TestNativewireExplicitGetManyAndIndexDocsBatchParity(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+type cb134AfterFirstErrCtx struct {
+	context.Context
+	calls atomic.Int32
+}
+
+func (c *cb134AfterFirstErrCtx) Err() error {
+	if c.calls.Add(1) <= 1 {
+		return nil
+	}
+	return context.Canceled
 }

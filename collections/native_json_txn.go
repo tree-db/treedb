@@ -11,10 +11,10 @@ import (
 	"treedb.dev/internal/commandwalapply"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
+	"treedb.dev/internal/valuelog"
 )
 
 // NativeJSONTxn uses the existing conditional transaction's single opening cut.
@@ -28,40 +28,42 @@ type nativeTypedUpdateImage struct {
 }
 
 type nativeJSONTxnBinding struct {
-	name               string
-	incarnation        uint64
-	probe              NativeJSONRead
-	plan               *nativeJSONLogicalInsert
-	typed              *nativeTypedDelta
-	typedUpdateImages  map[string]nativeTypedUpdateImage
-	projection         *trustedFloat32Projection
-	effects            []txnhistory.Effect
-	prebuiltEffects    *txnhistory.PrebuiltEffects
-	rows               nativeJSONRows
-	stageCharge        uint64
-	validation         indexEncodeArena
-	retainedScalar     indexEncodeArena
-	validationLease    *memtable.COWExternalLease
-	validationCharge   uint64
-	resolvedFinal      nativeJSONResolvedFinalRows
-	templates          templateV1Resolver
-	templateRecords    []templateV1Record
-	templateLearned    []templateV1LearnedTemplate
-	allowSourceImport  bool
-	allowStored        bool
-	learnTemplates     bool
-	primaryOnlyBSONSet bool
-	trustedBSON        bool
-	docCountDelta      int64
-	docCountInvalidate bool
-	singlePlan         nativeJSONLogicalInsert
-	singleMutation     [1]memtable.COWMutation
-	singleEffect       [1]txnhistory.Effect
-	inlineValStates    [4][][]byte
-	inlineValRefs      [4][]byte
-	inlineScalarBuf    [64]byte
-	inlineScalarStates [4][][]byte
-	inlineScalarRefs   [4][]byte
+	name                    string
+	incarnation             uint64
+	probe                   NativeJSONRead
+	plan                    *nativeJSONLogicalInsert
+	typed                   *nativeTypedDelta
+	typedUpdateImages       map[string]nativeTypedUpdateImage
+	projection              *trustedFloat32Projection
+	effects                 []txnhistory.Effect
+	prebuiltEffects         *txnhistory.PrebuiltEffects
+	hasCapacityBarrier      bool
+	hasCapacityBarrierKnown bool
+	rows                    nativeJSONRows
+	stageCharge             uint64
+	validation              indexEncodeArena
+	retainedScalar          indexEncodeArena
+	validationLease         *memtable.COWExternalLease
+	validationCharge        uint64
+	resolvedFinal           nativeJSONResolvedFinalRows
+	templates               templateV1Resolver
+	templateRecords         []templateV1Record
+	templateLearned         []templateV1LearnedTemplate
+	allowSourceImport       bool
+	allowStored             bool
+	learnTemplates          bool
+	primaryOnlyBSONSet      bool
+	trustedBSON             bool
+	docCountDelta           int64
+	docCountInvalidate      bool
+	singlePlan              nativeJSONLogicalInsert
+	singleMutation          [1]memtable.COWMutation
+	singleEffect            [1]txnhistory.Effect
+	inlineValStates         [4][][]byte
+	inlineValRefs           [4][]byte
+	inlineScalarBuf         [64]byte
+	inlineScalarStates      [4][][]byte
+	inlineScalarRefs        [4][]byte
 }
 type NativeJSONTxn struct {
 	mu                       sync.Mutex
@@ -704,6 +706,18 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			lease.Close()
 		}
 	}()
+	afterCommit := t.beforeDurableWait
+	t.beforeDurableWait = nil
+	releaseAfterCommit := func() {
+		if afterCommit != nil {
+			fn := afterCommit
+			afterCommit = nil
+			fn()
+		}
+	}
+	if afterCommit != nil {
+		defer releaseAfterCommit()
+	}
 	if t.failure != nil {
 		return t.failure
 	}
@@ -866,6 +880,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		plan.changes = make([]nativeJSONPrimaryChange, t.count)
 	}
 	defer func(p *nativeJSONLogicalGroup) {
+		releaseAfterCommit()
 		// CommitNative and its finalizer are synchronous. Accepted sparse
 		// custody owns its replacement descriptors; this temporary ancestor
 		// belongs only to preparation. Drop borrowed aliases before refund,
@@ -882,29 +897,29 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			resultErr = errors.Join(resultErr, cleanupErr)
 		}
 	}(plan)
-	afterCommit := t.beforeDurableWait
-	t.beforeDurableWait = nil
-	var beforeDurableWait func()
-	if afterCommit != nil && t.db != nil && t.db.NativeCommandWALGroupCommitActive() {
-		beforeDurableWait = func() {
-			t.releaseStageBuffersBeforeDurableWait()
-			afterCommit()
-		}
-	}
 	var prebuiltEffects *txnhistory.PrebuiltEffects
 	if len(t.bindings) == 1 && !t.rawStaged && t.bindings[0].prebuiltEffects != nil && len(effects) == len(t.bindings[0].effects) {
 		prebuiltEffects = t.bindings[0].prebuiltEffects
 	}
 	var validateWriteEffects func(uint64, *txnhistory.History) (bool, error)
 	// PrebuiltEffects is only constructed off-lock when !hasCapacityBarrierEffects(effects);
-	// skip the O(N*indexes) linear scan inside coord.nativeBulkInsertMu.
-	if prebuiltEffects == nil && hasCapacityBarrierEffects(effects) {
-		if err := admit(2 * uint64(unsafe.Sizeof(uintptr(0)))); err != nil {
-			return err
+	// skip the O(N*indexes) linear scan inside coord.nativeBulkInsertMu when
+	// prepareNativeBulkInsertPreimageOwned already computed hasCapacityBarrier off-lock.
+	if prebuiltEffects == nil {
+		var hasBarrier bool
+		if t.count == 1 && !t.rawStaged && len(t.bindings) == 1 && t.bindings[0].hasCapacityBarrierKnown && len(effects) == len(t.bindings[0].effects) {
+			hasBarrier = t.bindings[0].hasCapacityBarrier
+		} else {
+			hasBarrier = hasCapacityBarrierEffects(effects)
 		}
-		validateWriteEffects = t.validatePreCollapsedWriteEffects
+		if hasBarrier {
+			if err := admit(2 * uint64(unsafe.Sizeof(uintptr(0)))); err != nil {
+				return err
+			}
+			validateWriteEffects = t.validatePreCollapsedWriteEffects
+		}
 	}
-	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, PrebuiltEffects: prebuiltEffects, Dependencies: t.dependencies, ValidateWriteEffects: validateWriteEffects, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: beforeDurableWait}
+	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, PrebuiltEffects: prebuiltEffects, Dependencies: t.dependencies, ValidateWriteEffects: validateWriteEffects, ReturnCustodyOnInstall: returnCustodyOnInstall}
 	native := &t.preparedPub
 	if retry != nil && len(t.dependencies) >= 2 {
 		// The singleton's original catalog dependency precedes the point read
@@ -998,32 +1013,80 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			countCoords[i] = coord
 		}
 	}
-	t.custody = nil
-	committing = native
-	commitNativeAttempted = true
-	result, err := t.core.CommitNative(native, intent, sync)
-	committing = nil
-	for i := 0; i < t.count; i++ {
-		coord := countCoords[i]
-		if coord == nil {
-			continue
+	countAppliedEarly := false
+	applyInstalledLiveDocCount := func() {
+		if countAppliedEarly {
+			return
 		}
-		g := &t.bindings[i]
-		if err == nil {
+		countAppliedEarly = true
+		for i := 0; i < t.count; i++ {
+			coord := countCoords[i]
+			if coord == nil {
+				continue
+			}
+			g := &t.bindings[i]
 			if g.docCountInvalidate {
 				coord.liveDocCount.endMutationInvalidate()
 			} else {
 				coord.liveDocCount.endMutation(g.docCountDelta)
 			}
-		} else if result.Assigned || result.LogicalInstalled || result.Uncertain || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
-			coord.liveDocCount.endMutationInvalidate()
-		} else {
-			coord.liveDocCount.endMutationNoop()
 		}
 	}
 	if afterCommit != nil {
-		afterCommit()
+		if t.db != nil && t.db.NativeCommandWALGroupCommitActive() {
+			native.BeforeDurableWait = func() {
+				// Apply the installed live document count before releasing
+				// coord.nativeBulkInsertMu so readers and subsequent bulk
+				// inserts never observe cached CountDocuments omitting rows
+				// that are already logically installed.
+				applyInstalledLiveDocCount()
+				t.releaseStageBuffersBeforeDurableWait()
+				releaseAfterCommit()
+			}
+		} else {
+			native.BeforeDurableWait = func() {
+				applyInstalledLiveDocCount()
+				releaseAfterCommit()
+			}
+		}
 	}
+	t.custody = nil
+	committing = native
+	commitNativeAttempted = true
+	result, err := t.core.CommitNative(native, intent, sync)
+	committing = nil
+	if countAppliedEarly {
+		if err != nil {
+			// Logical install succeeded before BeforeDurableWait, but a later
+			// durability/completion step failed; invalidate any cached count
+			// without double-decrementing liveDocCount.inFlight.
+			for i := 0; i < t.count; i++ {
+				if coord := countCoords[i]; coord != nil {
+					coord.liveDocCount.invalidate()
+				}
+			}
+		}
+	} else {
+		for i := 0; i < t.count; i++ {
+			coord := countCoords[i]
+			if coord == nil {
+				continue
+			}
+			g := &t.bindings[i]
+			if err == nil {
+				if g.docCountInvalidate {
+					coord.liveDocCount.endMutationInvalidate()
+				} else {
+					coord.liveDocCount.endMutation(g.docCountDelta)
+				}
+			} else if result.Assigned || result.LogicalInstalled || result.Uncertain || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}
+	}
+	releaseAfterCommit()
 	if journal != nil && journal.requested {
 		journal.completion = result.Journal
 	}
@@ -1293,13 +1356,21 @@ func hasCapacityBarrierEffects(effects []txnhistory.Effect) bool {
 	return false
 }
 
+// Optional test hook invoked when validatePreCollapsedWriteEffects completes.
+var nativeValidatePreCollapsedWriteEffectsHook func(changed bool, err error)
+
 // validatePreCollapsedWriteEffects validates exact write-effect keys against
 // journal when a transaction pre-collapsed >MaxJournalCapacity journal-install
 // effects into CapacityBarrierEffect and a concurrent commit advanced the
 // logical sequence after start. It allocates nothing and falls back
 // conservatively to RangeChangedIn for any namespace not backed by exact point
 // mutations (such as full-domain text indexes).
-func (t *NativeJSONTxn) validatePreCollapsedWriteEffects(start uint64, journal *txnhistory.History) (bool, error) {
+func (t *NativeJSONTxn) validatePreCollapsedWriteEffects(start uint64, journal *txnhistory.History) (changed bool, err error) {
+	if hook := nativeValidatePreCollapsedWriteEffectsHook; hook != nil {
+		defer func() {
+			hook(changed, err)
+		}()
+	}
 	if err := journal.Check(start); err != nil {
 		return false, err
 	}

@@ -454,6 +454,10 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		return result, ErrCOWUnsupported
 	}
 	owner := db.cow.txnOwner
+	defer func() {
+		native.ObserveAssigned = nil
+		native.BeforeDurableWait = nil
+	}()
 	if intent == nil {
 		if db.externalCommandWAL || native.Finalizer != nil {
 			return result, ErrCOWUnsupported
@@ -498,6 +502,11 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 				native.ObserveAssigned == nil && !native.RequireInlineCompositeRaw && len(b.entries) == 0
 			err = b.Write()
 		}
+		if err == nil && native.BeforeDurableWait != nil {
+			fn := native.BeforeDurableWait
+			native.BeforeDurableWait = nil
+			fn()
+		}
 		receipt := b.COWReceipt()
 		result.LogicalInstalled, result.LogicalSequence = receipt.LogicalInstalled, receipt.LogicalSeq
 		result.OnlyPointConflict = receipt.OnlyPointConflict
@@ -507,10 +516,6 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 		}
 		return result, err
 	}
-	defer func() {
-		native.ObserveAssigned = nil
-		native.BeforeDurableWait = nil
-	}()
 	if !db.externalCommandWAL {
 		return result, ErrCOWUnsupported
 	}
@@ -605,12 +610,12 @@ func (db *DB) writeNativePublication(b *Batch, native *backenddb.NativePreparedP
 	intent.PrecomputePayloadCRC()
 	err = b.WriteAfterCommandWALAppendWithPreparedRevision(effectiveDurable, r.registerFn)
 	cancelUnconsumedSpare()
+	if err == nil && native.BeforeDurableWait != nil {
+		fn := native.BeforeDurableWait
+		native.BeforeDurableWait = nil
+		fn()
+	}
 	if r.completion != nil {
-		if err == nil && effectiveDurable && native.BeforeDurableWait != nil {
-			fn := native.BeforeDurableWait
-			native.BeforeDurableWait = nil
-			fn()
-		}
 		r.result, err = r.completion.CompleteNativeCommandWAL(err)
 		r.completion = nil
 	}

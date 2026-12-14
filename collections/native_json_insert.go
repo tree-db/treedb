@@ -15,10 +15,10 @@ import (
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
+	"treedb.dev/internal/valuelog"
 )
 
 // One reconstruction bounds work under sustained history pressure. Explicit
@@ -79,6 +79,10 @@ func finishNativeJSONInsertWithPreimage(tx *NativeJSONTxn, err error, expectedIn
 		return false, false, err
 	}
 	defer func() {
+		if unlock := tx.beforeDurableWait; unlock != nil {
+			tx.beforeDurableWait = nil
+			unlock()
+		}
 		cleanupErr := tx.releasePooled()
 		if cleanupErr != nil {
 			clearNativeCommitRetry(&retry, nil, projected)

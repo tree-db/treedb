@@ -826,3 +826,126 @@ func TestFixedWALRecycleTDBWAL4_PoolCapAndDurabilityCutDisable(t *testing.T) {
 		t.Fatalf("expected 0 recycled files after drain, got %v", got)
 	}
 }
+
+func TestFixedWALRecycleTDBWAL4_DirectMmapPointAndCommandStopWitness(t *testing.T) {
+	if !FixedWALCreationSupported() || !fixedWALWritableMmapArchSupported() {
+		t.Skip("fixed WAL writable mmap unsupported on this platform")
+	}
+	const capacity = 64 << 10
+	dir := t.TempDir()
+	path := filepath.Join(dir, CommandSegmentName(0, 1))
+
+	// Populate a segment with non-zero prior-incarnation bytes across its entire capacity.
+	prior := bytes.Repeat([]byte{0x5a}, capacity)
+	if err := os.WriteFile(path, prior, 0o600); err != nil {
+		t.Fatalf("WriteFile prior: %v", err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := writeRecycledFixedWAL(f, capacity); err != nil {
+		_ = f.Close()
+		t.Fatalf("writeRecycledFixedWAL: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close prior: %v", err)
+	}
+
+	w, err := NewWriterWithOptions(path, Options{fixedCapacity: capacity})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions: %v", err)
+	}
+	defer w.Close()
+
+	if w.fixed == nil || !w.fixed.v4 || len(w.fixed.mmap) < capacity {
+		t.Fatalf("expected v4 writable mmap fixed writer, got fixed=%+v mmapLen=%d", w.fixed, len(w.fixed.mmap))
+	}
+
+	// 1. Direct-mmap relaxed point command append.
+	key := []byte("tdbwal4-direct-mmap-point-key")
+	val := bytes.Repeat([]byte("p"), 96)
+	valLen, payloadLen, frameSize, err := trustedRawKVPointCommandFrameLens(RawKVOpSet, key, val, 11)
+	if err != nil {
+		t.Fatalf("trustedRawKVPointCommandFrameLens: %v", err)
+	}
+	handled, err := w.tryAppendFixedRawKVPointCommandV2DirectMmap(CommandDurabilityRelaxed, 1, 0, RawKVOpSet, key, val, 11, valLen, payloadLen, frameSize)
+	if err != nil || !handled {
+		t.Fatalf("tryAppendFixedRawKVPointCommandV2DirectMmap=(%v, %v), want (true, nil)", handled, err)
+	}
+	end1 := w.fixed.physical
+	if !allZeroBytes(w.fixed.mmap[end1 : end1+fixedWALWitnessSize]) {
+		t.Fatalf("expected 96-byte zero stop witness after direct-mmap point append at offset %d", end1)
+	}
+
+	// 2. Direct-mmap relaxed batch/command append.
+	batchPayload, err := EncodeRawKVBatchPayload([]RawKVOperation{
+		{Op: RawKVOpSet, Key: []byte("tdbwal4-direct-mmap-batch-k1"), Value: bytes.Repeat([]byte("b"), 80)},
+		{Op: RawKVOpSet, Key: []byte("tdbwal4-direct-mmap-batch-k2"), Value: bytes.Repeat([]byte("c"), 80)},
+	})
+	if err != nil {
+		t.Fatalf("EncodeRawKVBatchPayload: %v", err)
+	}
+	plan, err := prepareCommandFrameV2Encoding(CommandEnvelope{
+		Version:         CommandFrameVersionV2,
+		LSN:             2,
+		Kind:            CommandKindRawKVBatch,
+		Scope:           CommandScopeRawKV,
+		PayloadFormat:   PayloadFormatRawKVBatchV1,
+		DurabilityClass: CommandDurabilityRelaxed,
+		Payload:         batchPayload,
+	})
+	if err != nil {
+		t.Fatalf("prepareCommandFrameV2Encoding: %v", err)
+	}
+	handled, err = w.tryAppendFixedCommandV2DirectMmap(plan)
+	if err != nil || !handled {
+		t.Fatalf("tryAppendFixedCommandV2DirectMmap=(%v, %v), want (true, nil)", handled, err)
+	}
+	end2 := w.fixed.physical
+	if !allZeroBytes(w.fixed.mmap[end2 : end2+fixedWALWitnessSize]) {
+		t.Fatalf("expected 96-byte zero stop witness after direct-mmap command append at offset %d", end2)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+
+	// Verify both NewReader and TryScanFixedWALFileLSNs recover exactly LSNs [1, 2].
+	r, err := NewReader(path)
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
+	}
+	defer r.Close()
+	var gotLSNs []uint64
+	for {
+		env, rerr := r.ReadCommandFrameV2()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			t.Fatalf("ReadCommandFrameV2: %v", rerr)
+		}
+		gotLSNs = append(gotLSNs, env.LSN)
+	}
+	if len(gotLSNs) != 2 || gotLSNs[0] != 1 || gotLSNs[1] != 2 {
+		t.Fatalf("NewReader LSNs=%v want [1 2]", gotLSNs)
+	}
+
+	rf, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer rf.Close()
+	var scanned []uint64
+	_, emptyFixed, scanHandled, scanErr := TryScanFixedWALFileLSNs(rf, Options{}, 2, func(lsn uint64, _ int64) error {
+		scanned = append(scanned, lsn)
+		return nil
+	})
+	if scanErr != nil || !scanHandled || emptyFixed {
+		t.Fatalf("TryScanFixedWALFileLSNs=(empty=%v handled=%v err=%v), want (false, true, nil)", emptyFixed, scanHandled, scanErr)
+	}
+	if len(scanned) != 2 || scanned[0] != 1 || scanned[1] != 2 {
+		t.Fatalf("TryScanFixedWALFileLSNs LSNs=%v want [1 2]", scanned)
+	}
+}

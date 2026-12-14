@@ -1969,16 +1969,16 @@ func (w *Writer) prepareFixedSuccessorAheadWithParentSync(file **os.File, parent
 	if err != nil {
 		return nil, 0, walContainerSelection{}, err
 	}
-	selection := existingWALContainer(*file, state, w.productionMediumPolicy, w.preferExt4Stream)
+	selection := existingWALContainer(*file, state, w.productionMediumPolicy, w.preferExt4Stream, w.allowFixedOnAPFS)
 	info, err := (*file).Stat()
 	if err != nil {
 		return nil, 0, selection, err
 	}
 	if state == nil && info.Size() == 0 {
 		if plan.bulkStream {
-			selection = bulkStreamWALContainer(*file)
+			selection = bulkStreamWALContainer(*file, w.allowFixedOnAPFS)
 		} else {
-			selection = selectWALContainer(*file, plan.capacity, w.productionMediumPolicy, w.preferExt4Stream)
+			selection = selectWALContainer(*file, plan.capacity, w.productionMediumPolicy, w.preferExt4Stream, w.allowFixedOnAPFS)
 		}
 	}
 	needsCapacity := state != nil && state.logical == 0 && !state.fitsEmptyFrame(plan.incoming)

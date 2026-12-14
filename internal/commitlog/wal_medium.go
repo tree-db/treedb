@@ -27,7 +27,7 @@ func walContainerName(fixed bool) string {
 	return "stream"
 }
 
-func existingWALContainer(file *os.File, state *fixedWAL, production, preferExt4Stream bool) walContainerSelection {
+func existingWALContainer(file *os.File, state *fixedWAL, production, preferExt4Stream, allowFixedOnAPFS bool) walContainerSelection {
 	selected := walContainerSelection{
 		fixed:  state != nil,
 		reason: "existing_format",
@@ -35,14 +35,14 @@ func existingWALContainer(file *os.File, state *fixedWAL, production, preferExt4
 	if state != nil && production {
 		if preferExt4Stream && IsExt4WALFilesystem(file) {
 			selected.ext4Stream = true
-		} else if walIsAPFSMount(file) {
+		} else if !allowFixedOnAPFS && walIsAPFSMount(file) {
 			selected.apfsStream = true
 		}
 	}
 	return selected
 }
 
-func selectWALContainer(file *os.File, capacity int64, production, preferExt4Stream bool) walContainerSelection {
+func selectWALContainer(file *os.File, capacity int64, production, preferExt4Stream, allowFixedOnAPFS bool) walContainerSelection {
 	selected := walContainerSelection{fixed: capacity > 0 && FixedWALCreationSupported(), reason: "explicit_stream"}
 	if selected.fixed {
 		selected.reason = "explicit_fixed"
@@ -52,10 +52,11 @@ func selectWALContainer(file *os.File, capacity int64, production, preferExt4Str
 	}
 	probe, err := walProbeFilesystem(file)
 	ext4Stream := preferExt4Stream && err == nil && walIsExt4Mount(file, probe.kind)
-	return productionWALContainer(capacity, FixedWALCreationSupported(), probe.kind, err, ext4Stream, err == nil && probe.apfs, err == nil && probe.memory)
+	apfsStream := !allowFixedOnAPFS && err == nil && probe.apfs
+	return productionWALContainer(capacity, FixedWALCreationSupported(), probe.kind, err, ext4Stream, apfsStream, err == nil && probe.memory)
 }
 
-func bulkStreamWALContainer(file *os.File) walContainerSelection {
+func bulkStreamWALContainer(file *os.File, allowFixedOnAPFS bool) walContainerSelection {
 	probe, err := walProbeFilesystem(file)
 	if err == nil && probe.memory {
 		return walContainerSelection{
@@ -65,7 +66,7 @@ func bulkStreamWALContainer(file *os.File) walContainerSelection {
 			memory:         true,
 		}
 	}
-	if err == nil && probe.apfs {
+	if !allowFixedOnAPFS && err == nil && probe.apfs {
 		return walContainerSelection{
 			fixed:          false,
 			reason:         "apfs_stream",

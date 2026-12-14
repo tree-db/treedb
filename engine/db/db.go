@@ -3560,6 +3560,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		}
 		commandJournalOpts := commitlog.CommandJournalOptions{
 			PreferExt4Stream:                preferExt4Stream,
+			AllowFixedOnAPFS:                (opts.ResolvedProfile == ProfileCommandWALRelaxed || opts.Durability == DurabilityWALOnRelaxed) && !preferExt4Stream,
 			MaxSegmentSize:                  commitlog.EffectiveMaxFrameSize(opts.WALMaxSegmentBytes),
 			SegmentTargetBytes:              segmentTargetBytes,
 			BufferSize:                      commandWALWriterBufferSize,

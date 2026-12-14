@@ -223,6 +223,7 @@ type Writer struct {
 	fixedRelaxedRotation   bool
 	productionMediumPolicy bool
 	preferExt4Stream       bool
+	allowFixedOnAPFS       bool
 	containerSelection     walContainerSelection
 	bw                     *bufio.Writer
 	bwPooledSize           int
@@ -415,7 +416,7 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 			return nil, err
 		}
 	}
-	selection := existingWALContainer(f, state, opts.productionMediumPolicy, opts.preferExt4Stream)
+	selection := existingWALContainer(f, state, opts.productionMediumPolicy, opts.preferExt4Stream, opts.allowFixedOnAPFS)
 	if state == nil {
 		info, e := f.Stat()
 		if e != nil {
@@ -423,7 +424,7 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 			return nil, e
 		}
 		if info.Size() == 0 {
-			selection = selectWALContainer(f, opts.fixedCapacity, opts.productionMediumPolicy, opts.preferExt4Stream)
+			selection = selectWALContainer(f, opts.fixedCapacity, opts.productionMediumPolicy, opts.preferExt4Stream, opts.allowFixedOnAPFS)
 			if selection.fixed {
 				state, loadErr = initializeFixedWAL(&f, opts.fixedCapacity, nil)
 				if loadErr != nil {
@@ -438,6 +439,7 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 	w.fixedBudget = opts.fixedCapacity
 	w.productionMediumPolicy = opts.productionMediumPolicy
 	w.preferExt4Stream = opts.productionMediumPolicy && opts.preferExt4Stream
+	w.allowFixedOnAPFS = opts.productionMediumPolicy && opts.allowFixedOnAPFS
 	w.containerSelection = selection
 	if state != nil {
 		w.syncFn = syncWALData
@@ -1861,6 +1863,9 @@ func (w *Writer) tryAppendFixedCommandV2DirectMmap(plan commandFrameV2Encoding) 
 		copy(footer, fixedWALEndMagic[:])
 	}
 	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
+	if state.v4 && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
+		clear(state.mmap[end : end+fixedWALWitnessSize])
+	}
 
 	storeFixedWALRelaxedFrontier(state.mmap, end)
 	state.relaxedFrontier = end
@@ -2021,6 +2026,9 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 		copy(footer, fixedWALEndMagic[:])
 	}
 	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
+	if state.v4 && end+fixedWALWitnessSize <= state.capacity && int64(len(state.mmap)) >= end+fixedWALWitnessSize {
+		clear(state.mmap[end : end+fixedWALWitnessSize])
+	}
 
 	storeFixedWALRelaxedFrontier(state.mmap, end)
 	state.relaxedFrontier = end

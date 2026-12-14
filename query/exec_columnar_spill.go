@@ -256,6 +256,21 @@ func newRadixSpillStore(numParts int, maxMemBytes int64, parentDir string) *radi
 	readerBuf := radixSpillIOBufBytes
 	if maxMemBytes > 0 {
 		trigger = maxMemBytes / 2
+		if maxMemBytes >= 1<<30 {
+			// On large budgets (>= 1 GiB), worker staging is capped at
+			// radixMaxZeroCopyWorkerBudgetBytes (256 MiB) and 512/1024 partitions
+			// keep Phase-2 tables compact, so reserving half of maxMem (e.g. 2 GiB
+			// out of 4 GiB) triggers premature disk spilling on multi-GB tuple sets.
+			// Reserve at least max(maxMemBytes/8, 2*radixMaxZeroCopyWorkerBudgetBytes)
+			// for worker staging and Phase-2 headroom.
+			headroom := maxMemBytes / 8
+			if minHeadroom := int64(2) * radixMaxZeroCopyWorkerBudgetBytes; headroom < minHeadroom {
+				headroom = minHeadroom
+			}
+			if largeTrigger := maxMemBytes - headroom; largeTrigger > trigger {
+				trigger = largeTrigger
+			}
+		}
 		if trigger < 16*1024 {
 			trigger = 16 * 1024
 		}
@@ -425,7 +440,7 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 	p.mu.Unlock()
 
 	if s.spillTrigger > 0 && live > s.spillTrigger {
-		if err := s.evictToTarget(s.spillTrigger * 3 / 4); err != nil {
+		if err := s.evictToTarget(s.spillEvictTarget()); err != nil {
 			return err
 		}
 	}
@@ -491,11 +506,18 @@ func (s *radixSpillStore) AppendOwnedChunk(partIdx int, chunk []byte, rows int64
 	p.mu.Unlock()
 
 	if s.spillTrigger > 0 && live > s.spillTrigger {
-		if err := s.evictToTarget(s.spillTrigger * 3 / 4); err != nil {
+		if err := s.evictToTarget(s.spillEvictTarget()); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *radixSpillStore) spillEvictTarget() int64 {
+	if s.spillTrigger >= 512<<20 {
+		return s.spillTrigger * 7 / 8
+	}
+	return s.spillTrigger * 3 / 4
 }
 
 // evictToTarget spills the largest in-memory partitions to disk until

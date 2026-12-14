@@ -3727,6 +3727,19 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 	}
 
+	// 2-Phase L2-partitioned dict-key COUNT(DISTINCT) fast path: eliminates
+	// per-worker global string hash tables and cross-worker string-table merges
+	// for single string-key queries (e.g. Q13, Q22) except single-value `k = c`
+	// predicates where 512-way pair-hash partitioning maximizes parallelism.
+	if !dictDistinctPartForceDisable.Load() &&
+		len(p.keySlots) == 1 &&
+		isColumnarStringField(cp.col.MetaView(), cp.projectedFields, cp.columnarFields, p.keySlots[0]) &&
+		!hasSingleKeyEqConstPred(fastFilter, p.keySlots[0]) {
+		return cp.execColumnarDictKeyPartitionedCountDistinct(
+			ctx, p, fastFilter, hasFastFilter, sameColDictFilter, zonePreds, workers, maxMem, maxScan, stats,
+		)
+	}
+
 	numParts, stageCap, chunkCap := choosePairL2Layout(workers, maxMem)
 	partShift := uint(64 - bits.TrailingZeros(uint(numParts)))
 	stageShift := uint(bits.TrailingZeros(uint(stageCap)))

@@ -509,6 +509,69 @@ func TestW7HistBulk5000NoPrebuiltRace(t *testing.T) {
 	wg.Wait()
 }
 
+func TestW7HistBulkChunkHighNamespaceKindConflict(t *testing.T) {
+	// Namespace.Kind is an exported uint8; Kind >= 8 shifts uint8(1)<<Kind to 0.
+	// Verify both PointChangedIn and RangeChangedIn detect conflicts in
+	// non-prebuilt compact-arena and prebuilt external bulk chunks for Kind >= 8.
+	highNS := Namespace{Kind: NamespaceKind(8), Collection: 42, Domain: 1, Interpretation: 1}
+	otherHighNS := Namespace{Kind: NamespaceKind(9), Collection: 42, Domain: 2, Interpretation: 1}
+
+	j, err := New(1024, 32<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	// 1. Non-prebuilt multi-namespace bulk chunk with Kind=8 and Kind=9.
+	effs := w7HistMakeSortedBatch(1, 64, []Namespace{highNS, otherHighNS})
+	p, err := j.PrepareEffects(nil, nil, false, effs)
+	if err != nil {
+		t.Fatalf("PrepareEffects: %v", err)
+	}
+	if !j.Install(p, 1) {
+		t.Fatal("Install failed")
+	}
+	target := effs[32]
+	lo := target.Key
+	hi := append(append([]byte(nil), target.Key...), 0x01)
+	if !j.PointChangedIn(0, target.Namespace, target.Key) {
+		t.Fatalf("PointChangedIn missed Kind=8 key in non-prebuilt bulk chunk")
+	}
+	if !j.RangeChangedIn(0, target.Namespace, lo, hi) {
+		t.Fatalf("RangeChangedIn missed Kind=8 range in non-prebuilt bulk chunk")
+	}
+	if j.PointChangedIn(1, target.Namespace, target.Key) {
+		t.Fatalf("PointChangedIn falsely matched Kind=8 key at start=1")
+	}
+	if j.RangeChangedIn(1, target.Namespace, lo, hi) {
+		t.Fatalf("RangeChangedIn falsely matched Kind=8 range at start=1")
+	}
+
+	// 2. Prebuilt external bulk chunk with Kind=8.
+	effs2 := w7HistMakeSortedBatch(2, 64, []Namespace{highNS})
+	pb, err := BuildPrebuiltEffects(effs2)
+	if err != nil || pb == nil {
+		t.Fatalf("BuildPrebuiltEffects: %v", err)
+	}
+	defer pb.Release()
+	p2, err := j.PreparePrebuiltEffects(pb)
+	if err != nil {
+		t.Fatalf("PreparePrebuiltEffects: %v", err)
+	}
+	if !j.Install(p2, 2) {
+		t.Fatal("prebuilt Install failed")
+	}
+	target2 := effs2[40]
+	lo2 := target2.Key
+	hi2 := append(append([]byte(nil), target2.Key...), 0x01)
+	if !j.PointChangedIn(1, target2.Namespace, target2.Key) {
+		t.Fatalf("PointChangedIn missed Kind=8 key in prebuilt bulk chunk")
+	}
+	if !j.RangeChangedIn(1, target2.Namespace, lo2, hi2) {
+		t.Fatalf("RangeChangedIn missed Kind=8 range in prebuilt bulk chunk")
+	}
+}
+
 func BenchmarkHistoryInstallBulk5000_NoPrebuilt(b *testing.B) {
 	const (
 		ringSize = MaxJournalCapacity // 65536

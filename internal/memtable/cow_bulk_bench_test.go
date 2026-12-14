@@ -290,15 +290,19 @@ func w7MergeMakeSharedPrefixTieRuns(numRuns, perRun, keyLen int) ([]cowBulkRun, 
 	runs := make([]cowBulkRun, numRuns-1)
 	total := 0
 	var prebuilt *COWPrebuiltBulk
-	// Match secondary index keys (e.g. age_1): 4-byte index tag + 8-byte low-cardinality
-	// bucket (100 distinct values -> frequent exact 8-byte prefix ties) + 20-byte unique docID.
+	// Match secondary index keys (e.g. age_1): 4-byte shared index tag ("age1",
+	// skipped via global LCP) + 8-byte low-cardinality bucket whose leading byte
+	// varies across buckets (so skip stops at 4 and the compared 8-byte prefix
+	// k[4:12] takes only 64 values, producing heavy exact 8-byte prefix ties that
+	// exercise cowMergeTieLoserBeats) + 20-byte varying docID suffix.
 	for r := 0; r < numRuns; r++ {
 		keyArena := make([]byte, perRun*keyLen)
 		keys := make([]string, perRun)
 		for i := 0; i < perRun; i++ {
 			k := keyArena[i*keyLen : (i+1)*keyLen]
 			copy(k[0:4], "age1")
-			binary.BigEndian.PutUint64(k[4:12], uint64(rng.Intn(100)))
+			bucket := uint64(rng.Intn(64))
+			binary.BigEndian.PutUint64(k[4:12], (bucket<<56)|0x00a1b2c3d4e5f600|bucket)
 			binary.BigEndian.PutUint64(k[12:20], rng.Uint64())
 			binary.BigEndian.PutUint64(k[20:28], uint64(r)<<32|uint64(i))
 			binary.BigEndian.PutUint32(k[28:32], uint32(i))

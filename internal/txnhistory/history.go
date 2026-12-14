@@ -96,7 +96,7 @@ type mutation struct {
 	releaseBytes uint64
 	lease        Lease
 	indexSlot    int32 // -1 when not indexed or superseded
-	bulkSlot     int32 // valid when indexSlot == bulkExternalSlot
+	bulkSlot     int32 // valid when indexSlot == bulkExternalSlot || indexSlot == bulkIndexSlot
 	// Short singleton keys belong to their original FIFO slot. The slot is
 	// not reused until its record and any matching latest-index alias retire.
 	inlineKey [32]byte
@@ -152,7 +152,6 @@ type preparation struct {
 	inline          bool
 	borrowed        bool
 	allPoints       bool
-	metaReady       bool
 	pointNSKindMask uint8
 	pointSingleNS   bool
 	pointFirstNS    Namespace
@@ -2115,7 +2114,6 @@ func (j *History) PrepareEffects(entries []batch.Entry, ranges []batch.DeleteRan
 				lease:           lease,
 				token:           j.nextToken,
 				allPoints:       true,
-				metaReady:       true,
 				pointNSKindMask: nsKindMask,
 				pointSingleNS:   singleNS,
 				pointFirstNS:    firstNS,
@@ -2739,7 +2737,7 @@ func (j *History) pointWrittenAfter(start uint64, namespace Namespace, key strin
 		if ch.seq <= start {
 			break
 		}
-		if ch.nsKindMask&nsBit == 0 {
+		if nsBit != 0 && ch.nsKindMask&nsBit == 0 {
 			continue
 		}
 		if ch.singleNS && ch.ns != namespace {
@@ -2883,11 +2881,12 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 		return false
 	}
 	mask := len(j.records) - 1
+	nsBit := uint8(1) << namespace.Kind
 	for k := j.firstNewer(start); k < j.count; {
 		pointsEnd, end := j.chunkBounds(k)
 		if k < pointsEnd && j.records[(j.head+k)&mask].indexSlot == bulkExternalSlot {
 			ch := &j.bulkChunks[j.records[(j.head+k)&mask].bulkSlot]
-			if ch.nsKindMask&(uint8(1)<<namespace.Kind) != 0 && (!ch.singleNS || ch.ns == namespace) {
+			if (nsBit == 0 || ch.nsKindMask&nsBit != 0) && (!ch.singleNS || ch.ns == namespace) {
 				if ch.prebuilt != nil && ch.prebuilt.compactPoints != nil {
 					pb := ch.prebuilt
 					var nr prebuiltNSRange
@@ -2899,11 +2898,10 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 					}
 					if ok {
 						pts := pb.compactPoints[nr.start:nr.end]
-						loStr := string(lo)
 						lower, upper := 0, len(pts)
 						for lower < upper {
 							mid := lower + (upper-lower)/2
-							if pb.keyAt(pts[mid]) < loStr {
+							if pb.keyAt(pts[mid]) < string(lo) {
 								lower = mid + 1
 							} else {
 								upper = mid
@@ -2936,15 +2934,14 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 			}
 		} else if k < pointsEnd && j.records[(j.head+k)&mask].indexSlot == bulkIndexSlot {
 			ch := &j.bulkChunks[j.records[(j.head+k)&mask].bulkSlot]
-			if ch.nsKindMask&(uint8(1)<<namespace.Kind) != 0 && (!ch.singleNS || ch.ns == namespace) {
+			if (nsBit == 0 || ch.nsKindMask&nsBit != 0) && (!ch.singleNS || ch.ns == namespace) {
 				lower, upper := k, pointsEnd
-				loStr := string(lo)
 				if ch.compactArena {
 					for lower < upper {
 						mid := lower + (upper-lower)/2
 						e := &j.records[(j.head+mid)&mask]
 						c := compareNamespace(e.namespace, namespace)
-						if c < 0 || c == 0 && ch.compactKeyAt(e) < loStr {
+						if c < 0 || c == 0 && ch.compactKeyAt(e) < string(lo) {
 							lower = mid + 1
 						} else {
 							upper = mid
@@ -2961,7 +2958,7 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 						mid := lower + (upper-lower)/2
 						e := &j.records[(j.head+mid)&mask]
 						c := compareNamespace(e.namespace, namespace)
-						if c < 0 || c == 0 && e.key < loStr {
+						if c < 0 || c == 0 && e.key < string(lo) {
 							lower = mid + 1
 						} else {
 							upper = mid
@@ -2977,12 +2974,11 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 			}
 		} else {
 			lower, upper := k, pointsEnd
-			loStr := string(lo)
 			for lower < upper {
 				mid := lower + (upper-lower)/2
 				e := &j.records[(j.head+mid)&mask]
 				c := compareNamespace(e.namespace, namespace)
-				if c < 0 || c == 0 && e.key < loStr {
+				if c < 0 || c == 0 && e.key < string(lo) {
 					lower = mid + 1
 				} else {
 					upper = mid

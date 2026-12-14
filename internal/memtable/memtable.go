@@ -6,10 +6,10 @@ import (
 	"sync"
 
 	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/skiplist"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/skiplist"
 )
 
 type Mode uint8
@@ -177,12 +177,30 @@ type CopySortedBatchApplier interface {
 	ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borrowValues bool, storeInlinePtrValues bool, onKey func(key []byte)) (borrowedValues bool)
 }
 
+// CopySortedBatchBorrowedChunksApplier is a pointer-free fast path for sorted
+// batch callers whose borrowed values live inside known arena chunks. Each
+// backing chunk is registered once on the memtable and values are addressed by
+// (chunkIdx, off, len) inside pointer-free entry metadata, falling back to
+// external slices only for values outside borrowChunks.
+type CopySortedBatchBorrowedChunksApplier interface {
+	ApplyCopySortedBatchFromChunksTrusted(entries []batchpkg.Entry, borrowChunks [][]byte, storeInlinePtrValues bool, onKey func(key []byte)) (borrowedValues bool)
+}
+
 // CopySortedBatchValueCopier is an optional fast path for sorted batch callers
 // that cannot retain caller-owned values but can provide an owner/lifetime-aware
 // value copier. Implementations must still copy keys into table-owned storage.
 // The copied value slices may be retained by the memtable until it is retired.
 type CopySortedBatchValueCopier interface {
 	ApplyCopySortedBatchWithValueCopierTrusted(entries []batchpkg.Entry, copyValue func(value []byte) []byte, storeInlinePtrValues bool, onKey func(key []byte)) (copiedValues bool)
+}
+
+// CopySortedBatchValueChunkCopier is a pointer-free fast path for sorted batch
+// callers whose value copier allocates into stable chunked arenas. Instead of
+// retaining one []byte slice header per entry, the memtable stores each arena
+// chunk slice once and records (chunkIdx, off, length) directly inside
+// pointer-free entry metadata.
+type CopySortedBatchValueChunkCopier interface {
+	ApplyCopySortedBatchWithValueChunkCopierTrusted(entries []batchpkg.Entry, copyValue func(value []byte) (chunk []byte, off uint32, length uint32), storeInlinePtrValues bool, onKey func(key []byte)) (copiedValues bool)
 }
 
 // CopySelectedSortedBatchApplier is the selected-entry form of
@@ -197,6 +215,12 @@ type CopySelectedSortedBatchApplier interface {
 // CopySortedBatchValueCopier.
 type CopySelectedSortedBatchValueCopier interface {
 	ApplyCopySelectedSortedBatchWithValueCopierTrusted(entries []batchpkg.Entry, selectors []int, selector int, count int, firstKey []byte, copyValue func(value []byte) []byte, storeInlinePtrValues bool, onKey func(key []byte)) (copiedValues bool)
+}
+
+// CopySelectedSortedBatchValueChunkCopier is the selected-entry form of
+// CopySortedBatchValueChunkCopier.
+type CopySelectedSortedBatchValueChunkCopier interface {
+	ApplyCopySelectedSortedBatchWithValueChunkCopierTrusted(entries []batchpkg.Entry, selectors []int, selector int, count int, firstKey []byte, copyValue func(value []byte) (chunk []byte, off uint32, length uint32), storeInlinePtrValues bool, onKey func(key []byte)) (copiedValues bool)
 }
 
 type Memtable struct {

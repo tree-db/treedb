@@ -11,9 +11,9 @@ import (
 	"unsafe"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 const (
@@ -70,11 +70,20 @@ const (
 
 	// valLoc bit layout (uint32):
 	//   bits 24..31: entry flags byte (node.FlagInline / FlagTombstone / FlagPointer)
-	//   bit 23:      1 = external slice in AppendOnly.extVals, 0 = AppendOnly.valueArena.chunks
-	//   bits 0..22:  chunk or external slice index (up to 8,388,607)
-	appendOnlyValLocFlagsShift = 24
-	appendOnlyValLocExtBit     = uint32(1 << 23)
-	appendOnlyValLocIdxMask    = appendOnlyValLocExtBit - 1
+	//   bit 23:      1 = external slice in AppendOnly.extVals
+	//   bit 22:      1 = borrowed external chunk slice in AppendOnly.borrowedValChunks
+	//   bits 0..21:  chunk or external slice index (up to 4,194,303)
+	appendOnlyValLocFlagsShift       = 24
+	appendOnlyValLocExtBit           = uint32(1 << 23)
+	appendOnlyValLocBorrowedChunkBit = uint32(1 << 22)
+	appendOnlyValLocIdxMask          = appendOnlyValLocBorrowedChunkBit - 1
+
+	// Bounded GC-surviving strong freelists fronting appendOnlyKeyArenaPools and
+	// appendOnlyValueArenaPoolPtrs. Total strong retention across both pools is
+	// capped at 16 MiB and drained to 0 on quiescent/pressure/close hooks.
+	appendOnlyArenaStrongPoolMaxBytes      = uint64(16 << 20)
+	appendOnlyKeyArenaStrongPoolMaxBytes   = uint64(8 << 20)
+	appendOnlyValueArenaStrongPoolMaxBytes = uint64(12 << 20)
 )
 
 var appendOnlyEmptyKey = []byte{}
@@ -104,6 +113,11 @@ var appendOnlyEntryReserveGrowBytesTotal atomic.Uint64
 var appendOnlyEntryReserveSkippedGrowthAllocsTotal atomic.Uint64
 var appendOnlyEntryReserveSkippedGrowthBytesTotal atomic.Uint64
 var appendOnlyValueArenaPoolPtrs [appendOnlyValueArenaClassCount]atomic.Pointer[sync.Pool]
+var appendOnlyArenaStrongMu sync.Mutex
+var appendOnlyKeyArenaStrongBins [appendOnlyKeyArenaPoolClassCount][][]byte
+var appendOnlyKeyArenaStrongBytes atomic.Uint64
+var appendOnlyValueArenaStrongBins [appendOnlyValueArenaClassCount][][]byte
+var appendOnlyValueArenaStrongBytes atomic.Uint64
 var appendOnlyValueArenaPoolRetainedBytes atomic.Uint64
 var appendOnlyValueArenaPoolRetainedBytesMax atomic.Uint64
 var appendOnlyValueArenaPoolGetTotal atomic.Uint64
@@ -166,10 +180,11 @@ func (e *appendOnlyEntry) flags() byte {
 }
 
 type appendOnlyDataView struct {
-	keyChunks [][]byte
-	extKeys   [][]byte
-	valChunks [][]byte
-	extVals   [][]byte
+	keyChunks         [][]byte
+	extKeys           [][]byte
+	valChunks         [][]byte
+	borrowedValChunks [][]byte
+	extVals           [][]byte
 }
 
 // appendOnlyEntryKeyView returns a read-only view of ent's key bytes for
@@ -202,7 +217,7 @@ func appendOnlyEntryKeyFrom(ent *appendOnlyEntry, keyChunks, extKeys [][]byte) [
 	return keyChunks[loc][off : off+n : off+n]
 }
 
-func appendOnlyEntryValueFrom(ent *appendOnlyEntry, valChunks, extVals [][]byte) []byte {
+func appendOnlyEntryValueFrom(ent *appendOnlyEntry, valChunks, borrowedValChunks, extVals [][]byte) []byte {
 	n := ent.valLen
 	if n == 0 {
 		return nil
@@ -213,6 +228,9 @@ func appendOnlyEntryValueFrom(ent *appendOnlyEntry, valChunks, extVals [][]byte)
 		return extVals[idx]
 	}
 	off := ent.valOff
+	if loc&appendOnlyValLocBorrowedChunkBit != 0 {
+		return borrowedValChunks[idx][off : off+n : off+n]
+	}
 	return valChunks[idx][off : off+n : off+n]
 }
 
@@ -227,7 +245,7 @@ func (v appendOnlyDataView) entryValue(ent *appendOnlyEntry) []byte {
 	if ent == nil {
 		return nil
 	}
-	return appendOnlyEntryValueFrom(ent, v.valChunks, v.extVals)
+	return appendOnlyEntryValueFrom(ent, v.valChunks, v.borrowedValChunks, v.extVals)
 }
 
 type appendOnlyValueArena struct {
@@ -272,6 +290,27 @@ func appendOnlyKeyArenaPoolClass(capacity int) (int, bool) {
 
 func getAppendOnlyKeyArenaChunk(capacity int) []byte {
 	if idx, ok := appendOnlyKeyArenaPoolClass(capacity); ok {
+		if appendOnlyKeyArenaStrongBytes.Load() > 0 {
+			appendOnlyArenaStrongMu.Lock()
+			bin := appendOnlyKeyArenaStrongBins[idx]
+			if n := len(bin); n > 0 {
+				b := bin[n-1]
+				bin[n-1] = nil
+				appendOnlyKeyArenaStrongBins[idx] = bin[:n-1]
+				sz := uint64(cap(b))
+				if cur := appendOnlyKeyArenaStrongBytes.Load(); cur >= sz {
+					appendOnlyKeyArenaStrongBytes.Store(cur - sz)
+				} else {
+					appendOnlyKeyArenaStrongBytes.Store(0)
+				}
+				appendOnlyArenaStrongMu.Unlock()
+				if cap(b) >= capacity {
+					return b[:cap(b)]
+				}
+			} else {
+				appendOnlyArenaStrongMu.Unlock()
+			}
+		}
 		if v := appendOnlyKeyArenaPools[idx].Get(); v != nil {
 			if bp, ok := v.(*[]byte); ok && bp != nil && cap(*bp) >= capacity {
 				b := *bp
@@ -288,31 +327,102 @@ func putAppendOnlyKeyArenaChunk(chunk []byte) {
 	}
 	if idx, ok := appendOnlyKeyArenaPoolClass(cap(chunk)); ok {
 		b := chunk[:0]
+		sz := uint64(cap(b))
+		if sz > 0 && sz <= appendOnlyKeyArenaStrongPoolMaxBytes {
+			appendOnlyArenaStrongMu.Lock()
+			keyBytes := appendOnlyKeyArenaStrongBytes.Load()
+			valBytes := appendOnlyValueArenaStrongBytes.Load()
+			if keyBytes+sz <= appendOnlyKeyArenaStrongPoolMaxBytes && keyBytes+valBytes+sz <= appendOnlyArenaStrongPoolMaxBytes {
+				appendOnlyKeyArenaStrongBins[idx] = append(appendOnlyKeyArenaStrongBins[idx], b)
+				appendOnlyKeyArenaStrongBytes.Store(keyBytes + sz)
+				appendOnlyArenaStrongMu.Unlock()
+				return
+			}
+			appendOnlyArenaStrongMu.Unlock()
+		}
 		appendOnlyKeyArenaPools[idx].Put(&b)
 	}
+}
+
+// AppendOnlyKeyArenaStrongRetainedBytes returns the total bytes currently held
+// in the bounded strong key-arena freelist.
+func AppendOnlyKeyArenaStrongRetainedBytes() uint64 {
+	return appendOnlyKeyArenaStrongBytes.Load()
+}
+
+// ReleaseQuiescentAppendOnlyKeyArenaPools trims the bounded strong key-arena
+// freelist down to at most maxBytes, evicting largest size classes first.
+func ReleaseQuiescentAppendOnlyKeyArenaPools(maxBytes uint64) uint64 {
+	if appendOnlyKeyArenaStrongBytes.Load() <= maxBytes {
+		return 0
+	}
+	appendOnlyArenaStrongMu.Lock()
+	defer appendOnlyArenaStrongMu.Unlock()
+	var dropped uint64
+	if maxBytes == 0 {
+		for class := range appendOnlyKeyArenaStrongBins {
+			bin := appendOnlyKeyArenaStrongBins[class]
+			for j := range bin {
+				dropped += uint64(cap(bin[j]))
+				bin[j] = nil
+			}
+			appendOnlyKeyArenaStrongBins[class] = nil
+		}
+		appendOnlyKeyArenaStrongBytes.Store(0)
+		return dropped
+	}
+	cur := appendOnlyKeyArenaStrongBytes.Load()
+	for class := len(appendOnlyKeyArenaStrongBins) - 1; class >= 0 && cur > maxBytes; class-- {
+		bin := appendOnlyKeyArenaStrongBins[class]
+		for len(bin) > 0 && cur > maxBytes {
+			last := len(bin) - 1
+			sz := uint64(cap(bin[last]))
+			bin[last] = nil
+			bin = bin[:last]
+			if cur >= sz {
+				cur -= sz
+			} else {
+				cur = 0
+			}
+			dropped += sz
+		}
+		if len(bin) == 0 {
+			appendOnlyKeyArenaStrongBins[class] = nil
+		} else {
+			appendOnlyKeyArenaStrongBins[class] = bin
+		}
+	}
+	appendOnlyKeyArenaStrongBytes.Store(cur)
+	return dropped
+}
+
+// DropAppendOnlyKeyArenaPools drains the bounded strong key-arena freelist.
+func DropAppendOnlyKeyArenaPools() {
+	ReleaseQuiescentAppendOnlyKeyArenaPools(0)
 }
 
 type AppendOnly struct {
 	mu sync.RWMutex
 
-	entries        []appendOnlyEntry
-	baseEntriesLen int
-	orderedKey64   []uint64
-	latest         appendOnlyHashIndex
-	latest64       map[uint64]int
-	sortedRuns     []appendOnlySortedRun
-	runCursorBuf   []appendOnlySortedRunCursor
-	runMergeBuf    []appendOnlySortedRunCursor
-	snapshot       []*appendOnlyEntry
-	indexBuf       []int
-	keyArena       appendOnlyKeyArena
-	valueArena     appendOnlyValueArena
-	extKeys        [][]byte
-	extVals        [][]byte
-	count          int
-	reserveHint    int
-	snapCount      int
-	sizeBytes      int64
+	entries           []appendOnlyEntry
+	baseEntriesLen    int
+	orderedKey64      []uint64
+	latest            appendOnlyHashIndex
+	latest64          map[uint64]int
+	sortedRuns        []appendOnlySortedRun
+	runCursorBuf      []appendOnlySortedRunCursor
+	runMergeBuf       []appendOnlySortedRunCursor
+	snapshot          []*appendOnlyEntry
+	indexBuf          []int
+	keyArena          appendOnlyKeyArena
+	valueArena        appendOnlyValueArena
+	borrowedValChunks [][]byte
+	extKeys           [][]byte
+	extVals           [][]byte
+	count             int
+	reserveHint       int
+	snapCount         int
+	sizeBytes         int64
 
 	ordered     bool
 	latestDirty bool
@@ -692,7 +802,15 @@ func subtractAppendOnlyValueArenaPoolRetainedBytes(bytes uint64) {
 	}
 }
 
-func dropAppendOnlyValueArenaPools() {
+func dropAppendOnlyValueArenaPoolsLocked() {
+	for i := range appendOnlyValueArenaStrongBins {
+		bin := appendOnlyValueArenaStrongBins[i]
+		for j := range bin {
+			bin[j] = nil
+		}
+		appendOnlyValueArenaStrongBins[i] = nil
+	}
+	appendOnlyValueArenaStrongBytes.Store(0)
 	for i := range appendOnlyValueArenaPoolPtrs {
 		appendOnlyValueArenaPoolPtrs[i].Store(&sync.Pool{})
 	}
@@ -702,10 +820,81 @@ func dropAppendOnlyValueArenaPools() {
 	appendOnlyValueArenaPoolDropTotal.Add(1)
 }
 
+func dropAppendOnlyValueArenaPools() {
+	appendOnlyArenaStrongMu.Lock()
+	defer appendOnlyArenaStrongMu.Unlock()
+	dropAppendOnlyValueArenaPoolsLocked()
+}
+
 // DropAppendOnlyValueArenaPools abandons package-level append-only value-arena
-// chunk pools. Per-memtable active/retained arenas are unaffected.
+// chunk pools and strong freelists. Per-memtable active/retained arenas are unaffected.
 func DropAppendOnlyValueArenaPools() {
 	dropAppendOnlyValueArenaPools()
+}
+
+// AppendOnlyValueArenaStrongRetainedBytes returns the total bytes currently held
+// in the bounded strong value-arena freelist.
+func AppendOnlyValueArenaStrongRetainedBytes() uint64 {
+	return appendOnlyValueArenaStrongBytes.Load()
+}
+
+// ReleaseQuiescentAppendOnlyValueArenaStrongPools trims only the bounded strong
+// value-arena freelist down to maxBytes while preserving pool stats accounting.
+func ReleaseQuiescentAppendOnlyValueArenaStrongPools(maxBytes uint64) uint64 {
+	if appendOnlyValueArenaStrongBytes.Load() <= maxBytes {
+		return 0
+	}
+	appendOnlyArenaStrongMu.Lock()
+	defer appendOnlyArenaStrongMu.Unlock()
+	cur := appendOnlyValueArenaStrongBytes.Load()
+	if cur <= maxBytes {
+		return 0
+	}
+	var dropped uint64
+	for class := len(appendOnlyValueArenaStrongBins) - 1; class >= 0 && cur > maxBytes; class-- {
+		bin := appendOnlyValueArenaStrongBins[class]
+		for len(bin) > 0 && cur > maxBytes {
+			last := len(bin) - 1
+			sz := uint64(cap(bin[last]))
+			bin[last] = nil
+			bin = bin[:last]
+			if cur >= sz {
+				cur -= sz
+			} else {
+				cur = 0
+			}
+			subtractAppendOnlyValueArenaPoolRetainedBytes(sz)
+			dropped += sz
+		}
+		if len(bin) == 0 {
+			appendOnlyValueArenaStrongBins[class] = nil
+		} else {
+			appendOnlyValueArenaStrongBins[class] = bin
+		}
+	}
+	appendOnlyValueArenaStrongBytes.Store(cur)
+	if dropped > 0 {
+		appendOnlyValueArenaPoolDropBytesTotal.Add(dropped)
+		appendOnlyValueArenaPoolDropTotal.Add(1)
+	}
+	return dropped
+}
+
+// ReleaseQuiescentAppendOnlyValueArenaPools trims the package-level value-arena
+// strong freelist down to maxBytes. Passing 0 drops both the strong freelist
+// and underlying sync.Pools.
+func ReleaseQuiescentAppendOnlyValueArenaPools(maxBytes uint64) uint64 {
+	if maxBytes == 0 {
+		appendOnlyArenaStrongMu.Lock()
+		defer appendOnlyArenaStrongMu.Unlock()
+		dropped := appendOnlyValueArenaPoolRetainedBytes.Load()
+		if dropped == 0 && appendOnlyValueArenaStrongBytes.Load() == 0 {
+			return 0
+		}
+		dropAppendOnlyValueArenaPoolsLocked()
+		return dropped
+	}
+	return ReleaseQuiescentAppendOnlyValueArenaStrongPools(maxBytes)
 }
 
 func AppendOnlyValueArenaPoolDropTotal() uint64 {
@@ -749,10 +938,22 @@ func getAppendOnlyEntriesFromPool(length int, pool *sync.Pool) []appendOnlyEntry
 }
 
 func getAppendOnlyEntries(length int) []appendOnlyEntry {
+	return getAppendOnlyEntriesWithPolicy(length, false, false)
+}
+
+func getAppendOnlyEntriesForGrowth(length int) []appendOnlyEntry {
+	return getAppendOnlyEntriesWithPolicy(length, true, false)
+}
+
+func getAppendOnlyEntriesExact(length int) []appendOnlyEntry {
+	return getAppendOnlyEntriesWithPolicy(length, false, true)
+}
+
+func getAppendOnlyEntriesWithPolicy(length int, roundToClassCap bool, exactCap bool) []appendOnlyEntry {
 	if length < 0 {
 		length = 0
 	}
-	class, _, ok := appendOnlyEntryPoolClassForLength(length)
+	class, classCap, ok := appendOnlyEntryPoolClassForLength(length)
 	if !ok {
 		return make([]appendOnlyEntry, length)
 	}
@@ -761,6 +962,9 @@ func getAppendOnlyEntries(length int) []appendOnlyEntry {
 	best := -1
 	bestCap := 0
 	maxReuse := appendOnlyMaxReuseEntries(length)
+	if exactCap {
+		maxReuse = length
+	}
 	// Preserve smaller same-class buffers for future smaller requests instead
 	// of popping and discarding them while looking for a larger backing.
 	for i := len(bin) - 1; i >= 0; i-- {
@@ -789,6 +993,9 @@ func getAppendOnlyEntries(length int) []appendOnlyEntry {
 		return entries[:length]
 	}
 	appendOnlyEntryPoolMu.Unlock()
+	if roundToClassCap && classCap > length {
+		return make([]appendOnlyEntry, length, classCap)
+	}
 	return make([]appendOnlyEntry, length)
 }
 
@@ -940,10 +1147,11 @@ func newAppendOnlyWithInitialEntriesHint(n int) *AppendOnly {
 
 func (m *AppendOnly) dataViewLocked() appendOnlyDataView {
 	return appendOnlyDataView{
-		keyChunks: m.keyArena.chunks,
-		extKeys:   m.extKeys,
-		valChunks: m.valueArena.chunks,
-		extVals:   m.extVals,
+		keyChunks:         m.keyArena.chunks,
+		extKeys:           m.extKeys,
+		valChunks:         m.valueArena.chunks,
+		borrowedValChunks: m.borrowedValChunks,
+		extVals:           m.extVals,
 	}
 }
 
@@ -958,7 +1166,29 @@ func (m *AppendOnly) entryValueLocked(ent *appendOnlyEntry) []byte {
 	if ent == nil {
 		return nil
 	}
-	return appendOnlyEntryValueFrom(ent, m.valueArena.chunks, m.extVals)
+	return appendOnlyEntryValueFrom(ent, m.valueArena.chunks, m.borrowedValChunks, m.extVals)
+}
+
+// ExtValsLen reports the number of per-entry external value slice headers
+// currently retained in m.extVals.
+func (m *AppendOnly) ExtValsLen() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.extVals)
+}
+
+// BorrowedValChunkCount reports the number of borrowed external arena chunks
+// registered on m.
+func (m *AppendOnly) BorrowedValChunkCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.borrowedValChunks)
 }
 
 func cloneBytes(src []byte) []byte {
@@ -1014,6 +1244,29 @@ func getAppendOnlyValueArenaChunk(capacity int) []byte {
 		capacity = appendOnlyValueArenaDefaultChunk
 	}
 	if idx, classCap, ok := appendOnlyValueArenaClassForLen(capacity); ok {
+		if appendOnlyValueArenaStrongBytes.Load() > 0 {
+			appendOnlyArenaStrongMu.Lock()
+			bin := appendOnlyValueArenaStrongBins[idx]
+			if n := len(bin); n > 0 {
+				b := bin[n-1]
+				bin[n-1] = nil
+				appendOnlyValueArenaStrongBins[idx] = bin[:n-1]
+				sz := appendOnlyValueArenaPoolBytes(cap(b))
+				if cur := appendOnlyValueArenaStrongBytes.Load(); cur >= sz {
+					appendOnlyValueArenaStrongBytes.Store(cur - sz)
+				} else {
+					appendOnlyValueArenaStrongBytes.Store(0)
+				}
+				appendOnlyArenaStrongMu.Unlock()
+				appendOnlyValueArenaPoolGetTotal.Add(1)
+				subtractAppendOnlyValueArenaPoolRetainedBytes(sz)
+				if cap(b) >= classCap {
+					return b[:0]
+				}
+			} else {
+				appendOnlyArenaStrongMu.Unlock()
+			}
+		}
 		if pool := appendOnlyValueArenaPoolForClass(idx); pool != nil {
 			if v := pool.Get(); v != nil {
 				if b, ok := v.([]byte); ok {
@@ -1039,6 +1292,19 @@ func putAppendOnlyValueArenaChunk(chunk []byte) {
 		if !tryAddAppendOnlyValueArenaPoolRetainedBytes(bytes) {
 			recordAppendOnlyValueArenaPoolAdmissionDrop(bytes)
 			return
+		}
+		if bytes > 0 && bytes <= appendOnlyValueArenaStrongPoolMaxBytes {
+			appendOnlyArenaStrongMu.Lock()
+			keyBytes := appendOnlyKeyArenaStrongBytes.Load()
+			valBytes := appendOnlyValueArenaStrongBytes.Load()
+			if valBytes+bytes <= appendOnlyValueArenaStrongPoolMaxBytes && keyBytes+valBytes+bytes <= appendOnlyArenaStrongPoolMaxBytes {
+				appendOnlyValueArenaStrongBins[idx] = append(appendOnlyValueArenaStrongBins[idx], chunk[:0])
+				appendOnlyValueArenaStrongBytes.Store(valBytes + bytes)
+				appendOnlyValueArenaPoolPutTotal.Add(1)
+				appendOnlyArenaStrongMu.Unlock()
+				return
+			}
+			appendOnlyArenaStrongMu.Unlock()
 		}
 		if pool := appendOnlyValueArenaPoolForClass(idx); pool != nil {
 			appendOnlyValueArenaPoolPutTotal.Add(1)
@@ -1331,7 +1597,7 @@ func (m *AppendOnly) growEntriesLocked(length int, poolPrev bool) bool {
 		return false
 	}
 	prev := m.entries
-	grown := getAppendOnlyEntries(length)
+	grown := getAppendOnlyEntriesForGrowth(length)
 	copy(grown, m.entries[:m.count])
 	m.entries = grown
 	if poolPrev {
@@ -1385,6 +1651,11 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 	m.extKeys = reserveByteSliceTable(m.extKeys, additional)
 	m.extVals = reserveByteSliceTable(m.extVals, additional)
 	if needed <= len(m.entries) {
+		m.reserveLatestHashLocked(additional)
+		return false
+	}
+	if needed <= cap(m.entries) {
+		m.entries = m.entries[:cap(m.entries)]
 		m.reserveLatestHashLocked(additional)
 		return false
 	}
@@ -1821,13 +2092,35 @@ func (m *AppendOnly) updateLatestIndexWithHashLocked(key []byte, keyHash uint64,
 	m.latest.set(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, idx, m.latestIndexReserveHintLocked(idx+1))
 }
 
+func (m *AppendOnly) registerBorrowedValChunkLocked(chunk []byte, end uint64) (uint32, bool) {
+	if len(chunk) == 0 || end > uint64(len(chunk)) {
+		return 0, false
+	}
+	n := len(m.borrowedValChunks)
+	if n > 0 {
+		last := m.borrowedValChunks[n-1]
+		if len(last) > 0 && &last[0] == &chunk[0] && end <= uint64(len(last)) {
+			return uint32(n - 1), true
+		}
+	}
+	if n >= int(appendOnlyValLocIdxMask) {
+		return 0, false
+	}
+	m.borrowedValChunks = append(m.borrowedValChunks, chunk)
+	return uint32(n), true
+}
+
 func (m *AppendOnly) appendEntryCoreLocked(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, steal bool, borrowValue bool) (idx int, ent *appendOnlyEntry, storedKey []byte) {
 	if m.count == len(m.entries) {
-		nextCap := appendOnlyNextCapacity(len(m.entries))
-		if nextCap < m.baseEntriesLen {
-			nextCap = m.baseEntriesLen
+		if m.count < cap(m.entries) {
+			m.entries = m.entries[:cap(m.entries)]
+		} else {
+			nextCap := appendOnlyNextCapacity(len(m.entries))
+			if nextCap < m.baseEntriesLen {
+				nextCap = m.baseEntriesLen
+			}
+			m.growEntriesLocked(nextCap, true)
 		}
-		m.growEntriesLocked(nextCap, true)
 	}
 	idx = m.count
 	m.count++
@@ -1893,6 +2186,113 @@ func (m *AppendOnly) appendEntryCoreLocked(key, value []byte, ptr page.ValuePtr,
 	}
 	m.sizeBytes += int64(len(storedKey) + entryValueSizeLen(flags, int(valLen)))
 	return idx, ent, storedKey
+}
+
+func (m *AppendOnly) appendEntryBorrowedChunkCoreLocked(key []byte, chunk []byte, valOff uint32, valLen uint32, fallbackValue []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision) (idx int, ent *appendOnlyEntry, storedKey []byte) {
+	if m.count == len(m.entries) {
+		if m.count < cap(m.entries) {
+			m.entries = m.entries[:cap(m.entries)]
+		} else {
+			nextCap := appendOnlyNextCapacity(len(m.entries))
+			if nextCap < m.baseEntriesLen {
+				nextCap = m.baseEntriesLen
+			}
+			m.growEntriesLocked(nextCap, true)
+		}
+	}
+	idx = m.count
+	m.count++
+	ent = &m.entries[idx]
+
+	var (
+		keyLoc uint32
+		keyOff uint32
+		keyLen uint32
+	)
+	if n := len(key); n > 0 {
+		keyLen = uint32(n)
+		chunkIdx, off, dst := m.keyArena.allocLoc(n)
+		copy(dst, key)
+		keyLoc = chunkIdx
+		keyOff = off
+		storedKey = dst
+	} else {
+		storedKey = appendOnlyEmptyKey
+	}
+
+	var (
+		valLocLow  uint32
+		storedOff  uint32
+		storedVLen uint32
+	)
+	if flags&node.FlagTombstone != 0 {
+		ptr = page.ValuePtr{}
+	} else if valLen > 0 {
+		storedVLen = valLen
+		if chunkIdx, ok := m.registerBorrowedValChunkLocked(chunk, uint64(valOff)+uint64(valLen)); ok {
+			valLocLow = appendOnlyValLocBorrowedChunkBit | chunkIdx
+			storedOff = valOff
+		} else if len(chunk) > 0 && uint64(valOff)+uint64(valLen) <= uint64(len(chunk)) {
+			sub := chunk[valOff : valOff+valLen : valOff+valLen]
+			if len(m.extVals) < int(appendOnlyValLocIdxMask) {
+				extIdx := uint32(len(m.extVals))
+				m.extVals = append(m.extVals, sub)
+				valLocLow = appendOnlyValLocExtBit | extIdx
+			} else {
+				vChunkIdx, vOff, dst := m.valueArena.allocLoc(int(valLen))
+				copy(dst, sub)
+				valLocLow = vChunkIdx
+				storedOff = vOff
+			}
+		} else if len(fallbackValue) > 0 {
+			storedVLen = uint32(len(fallbackValue))
+			vChunkIdx, vOff, dst := m.valueArena.allocLoc(len(fallbackValue))
+			copy(dst, fallbackValue)
+			valLocLow = vChunkIdx
+			storedOff = vOff
+		} else {
+			storedVLen = 0
+		}
+	} else if len(fallbackValue) > 0 {
+		storedVLen = uint32(len(fallbackValue))
+		vChunkIdx, vOff, dst := m.valueArena.allocLoc(len(fallbackValue))
+		copy(dst, fallbackValue)
+		valLocLow = vChunkIdx
+		storedOff = vOff
+	}
+
+	*ent = appendOnlyEntry{
+		ptr:      ptr,
+		revision: revision,
+		keyLoc:   keyLoc,
+		keyOff:   keyOff,
+		keyLen:   keyLen,
+		valLoc:   (uint32(flags) << appendOnlyValLocFlagsShift) | valLocLow,
+		valOff:   storedOff,
+		valLen:   storedVLen,
+	}
+	if flags&node.FlagPointer != 0 {
+		m.hasPointers.Store(true)
+	}
+	m.sizeBytes += int64(len(storedKey) + entryValueSizeLen(flags, int(storedVLen)))
+	return idx, ent, storedKey
+}
+
+func (m *AppendOnly) appendEntryBorrowedChunkTrustedOrderedLocked(key []byte, chunk []byte, valOff uint32, valLen uint32, fallbackValue []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision) *appendOnlyEntry {
+	idx, ent, k := m.appendEntryBorrowedChunkCoreLocked(key, chunk, valOff, valLen, fallbackValue, ptr, flags, revision)
+	m.lastIdx = idx
+	m.lastKey = k
+	m.hasLast = true
+	return ent
+}
+
+func (m *AppendOnly) appendEntryBorrowedChunkWithHashLocked(key []byte, chunk []byte, valOff uint32, valLen uint32, fallbackValue []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, keyHash uint64, hasHash bool) *appendOnlyEntry {
+	idx, ent, k := m.appendEntryBorrowedChunkCoreLocked(key, chunk, valOff, valLen, fallbackValue, ptr, flags, revision)
+	return m.finalizeAppendedEntryLocked(idx, ent, k, keyHash, hasHash)
+}
+
+func (m *AppendOnly) appendEntryBorrowedChunkLocked(key []byte, chunk []byte, valOff uint32, valLen uint32, fallbackValue []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision) *appendOnlyEntry {
+	return m.appendEntryBorrowedChunkWithHashLocked(key, chunk, valOff, valLen, fallbackValue, ptr, flags, revision, 0, false)
 }
 
 func (m *AppendOnly) appendEntryKeyPartsLocked(first, second []byte, flags byte) *appendOnlyEntry {
@@ -2187,6 +2587,144 @@ func (m *AppendOnly) canAppendTrustedSortedFirstKeyLocked(firstKey []byte) bool 
 	return bytes.Compare(firstKey, m.lastKey) > 0
 }
 
+type appendOnlyBorrowChunkMatch struct {
+	full       []byte
+	base       uintptr
+	length     uintptr
+	chunkIdx   uint32
+	registered bool
+}
+
+func (m *AppendOnly) matchBorrowChunkLocked(
+	borrowChunks [][]byte,
+	cached *appendOnlyBorrowChunkMatch,
+	value []byte,
+) (chunkIdx uint32, off uint32, ok bool) {
+	vlen := len(value)
+	if vlen == 0 || len(borrowChunks) == 0 {
+		return 0, 0, false
+	}
+	const maxUint32 = uintptr(^uint32(0))
+	if uintptr(vlen) > maxUint32 {
+		return 0, 0, false
+	}
+	vptr := uintptr(unsafe.Pointer(unsafe.SliceData(value)))
+	if cached.registered && vptr >= cached.base {
+		delta := vptr - cached.base
+		if delta <= cached.length && uintptr(vlen) <= cached.length-delta && delta <= maxUint32 {
+			return cached.chunkIdx, uint32(delta), true
+		}
+	}
+	for i := range borrowChunks {
+		c := borrowChunks[i]
+		if cap(c) == 0 {
+			continue
+		}
+		full := c[:cap(c)]
+		base := uintptr(unsafe.Pointer(unsafe.SliceData(full)))
+		if vptr < base {
+			continue
+		}
+		delta := vptr - base
+		fullLen := uintptr(len(full))
+		if delta > fullLen || uintptr(vlen) > fullLen-delta || delta > maxUint32 {
+			continue
+		}
+		idx, regOK := m.registerBorrowedValChunkLocked(full, uint64(delta)+uint64(vlen))
+		if !regOK {
+			return 0, 0, false
+		}
+		*cached = appendOnlyBorrowChunkMatch{
+			full:       full,
+			base:       base,
+			length:     fullLen,
+			chunkIdx:   idx,
+			registered: true,
+		}
+		return idx, uint32(delta), true
+	}
+	return 0, 0, false
+}
+
+func (m *AppendOnly) appendEntryRegisteredBorrowedChunkCoreLocked(key []byte, chunkIdx uint32, valOff uint32, valLen uint32, ptr page.ValuePtr, flags byte, revision page.EntryRevision) (idx int, ent *appendOnlyEntry, storedKey []byte) {
+	if m.count == len(m.entries) {
+		if m.count < cap(m.entries) {
+			m.entries = m.entries[:cap(m.entries)]
+		} else {
+			nextCap := appendOnlyNextCapacity(len(m.entries))
+			if nextCap < m.baseEntriesLen {
+				nextCap = m.baseEntriesLen
+			}
+			m.growEntriesLocked(nextCap, true)
+		}
+	}
+	idx = m.count
+	m.count++
+	ent = &m.entries[idx]
+
+	var (
+		keyLoc uint32
+		keyOff uint32
+		keyLen uint32
+	)
+	if n := len(key); n > 0 {
+		keyLen = uint32(n)
+		kChunkIdx, kOff, dst := m.keyArena.allocLoc(n)
+		copy(dst, key)
+		keyLoc = kChunkIdx
+		keyOff = kOff
+		storedKey = dst
+	} else {
+		storedKey = appendOnlyEmptyKey
+	}
+
+	var (
+		valLocLow  uint32
+		storedOff  uint32
+		storedVLen uint32
+	)
+	if flags&node.FlagTombstone != 0 {
+		ptr = page.ValuePtr{}
+	} else if valLen > 0 {
+		valLocLow = appendOnlyValLocBorrowedChunkBit | chunkIdx
+		storedOff = valOff
+		storedVLen = valLen
+	}
+
+	*ent = appendOnlyEntry{
+		ptr:      ptr,
+		revision: revision,
+		keyLoc:   keyLoc,
+		keyOff:   keyOff,
+		keyLen:   keyLen,
+		valLoc:   (uint32(flags) << appendOnlyValLocFlagsShift) | valLocLow,
+		valOff:   storedOff,
+		valLen:   storedVLen,
+	}
+	if flags&node.FlagPointer != 0 {
+		m.hasPointers.Store(true)
+	}
+	m.sizeBytes += int64(len(storedKey) + entryValueSizeLen(flags, int(storedVLen)))
+	return idx, ent, storedKey
+}
+
+func (m *AppendOnly) appendEntryRegisteredBorrowedChunkTrustedOrderedLocked(key []byte, chunkIdx uint32, valOff uint32, valLen uint32, ptr page.ValuePtr, flags byte, revision page.EntryRevision) *appendOnlyEntry {
+	idx, ent, k := m.appendEntryRegisteredBorrowedChunkCoreLocked(key, chunkIdx, valOff, valLen, ptr, flags, revision)
+	m.lastIdx = idx
+	m.lastKey = k
+	m.hasLast = true
+	return ent
+}
+
+func (m *AppendOnly) appendEntryRegisteredBorrowedChunkWithHashLocked(key []byte, chunkIdx uint32, valOff uint32, valLen uint32, ptr page.ValuePtr, flags byte, revision page.EntryRevision, keyHash uint64, hasHash bool) *appendOnlyEntry {
+	idx, ent, k := m.appendEntryRegisteredBorrowedChunkCoreLocked(key, chunkIdx, valOff, valLen, ptr, flags, revision)
+	return m.finalizeAppendedEntryLocked(idx, ent, k, keyHash, hasHash)
+}
+
+func (m *AppendOnly) appendEntryRegisteredBorrowedChunkLocked(key []byte, chunkIdx uint32, valOff uint32, valLen uint32, ptr page.ValuePtr, flags byte, revision page.EntryRevision) *appendOnlyEntry {
+	return m.appendEntryRegisteredBorrowedChunkWithHashLocked(key, chunkIdx, valOff, valLen, ptr, flags, revision, 0, false)
+}
+
 func (m *AppendOnly) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borrowValues bool, storeInlinePtrValues bool, onKey func(key []byte)) bool {
 	if len(entries) == 0 {
 		return false
@@ -2213,6 +2751,102 @@ func (m *AppendOnly) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borro
 	}
 	m.mu.Unlock()
 	return borrowedValues
+}
+
+func (m *AppendOnly) ApplyCopySortedBatchFromChunksTrusted(entries []batchpkg.Entry, borrowChunks [][]byte, storeInlinePtrValues bool, onKey func(key []byte)) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	borrowedValues := false
+	m.mu.Lock()
+	m.reserveAdditionalEntriesLocked(len(entries))
+	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	var cached appendOnlyBorrowChunkMatch
+	for i := range entries {
+		op := entries[i]
+		value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
+		if len(value) > 0 {
+			borrowedValues = true
+			if chunkIdx, off, ok := m.matchBorrowChunkLocked(borrowChunks, &cached, value); ok {
+				if trustedOrdered {
+					m.appendEntryRegisteredBorrowedChunkTrustedOrderedLocked(op.Key, chunkIdx, off, uint32(len(value)), ptr, flags, op.Revision)
+				} else {
+					m.appendEntryRegisteredBorrowedChunkLocked(op.Key, chunkIdx, off, uint32(len(value)), ptr, flags, op.Revision)
+				}
+				if onKey != nil {
+					onKey(op.Key)
+				}
+				continue
+			}
+		}
+		borrowValue := len(value) > 0
+		if trustedOrdered {
+			m.appendEntryTrustedOrderedLocked(op.Key, value, ptr, flags, op.Revision, false, borrowValue)
+		} else {
+			m.appendEntryLocked(op.Key, value, ptr, flags, op.Revision, false, borrowValue)
+		}
+		if onKey != nil {
+			onKey(op.Key)
+		}
+	}
+	m.mu.Unlock()
+	return borrowedValues
+}
+
+func (m *AppendOnly) ApplyIndexedBatchFromChunks(
+	entries []batchpkg.Entry,
+	idxs []int,
+	hashes []uint64,
+	hasHashes bool,
+	trustedSorted bool,
+	borrowChunks [][]byte,
+	storeInlinePtrValues bool,
+) (borrowed bool) {
+	if m == nil || len(idxs) == 0 {
+		return false
+	}
+	m.mu.Lock()
+	m.reserveAdditionalEntriesLocked(len(idxs))
+	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	var cached appendOnlyBorrowChunkMatch
+	if trustedOrdered {
+		for _, idx := range idxs {
+			op := entries[idx]
+			value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
+			if len(value) > 0 {
+				borrowed = true
+				if chunkIdx, off, ok := m.matchBorrowChunkLocked(borrowChunks, &cached, value); ok {
+					m.appendEntryRegisteredBorrowedChunkTrustedOrderedLocked(op.Key, chunkIdx, off, uint32(len(value)), ptr, flags, op.Revision)
+					continue
+				}
+				m.appendEntryTrustedOrderedLocked(op.Key, value, ptr, flags, op.Revision, false, true)
+				continue
+			}
+			m.appendEntryTrustedOrderedLocked(op.Key, value, ptr, flags, op.Revision, false, false)
+		}
+	} else {
+		for _, idx := range idxs {
+			op := entries[idx]
+			value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
+			var keyHash uint64
+			useHash := hasHashes && idx < len(hashes)
+			if useHash {
+				keyHash = hashes[idx]
+			}
+			if len(value) > 0 {
+				borrowed = true
+				if chunkIdx, off, ok := m.matchBorrowChunkLocked(borrowChunks, &cached, value); ok {
+					m.appendEntryRegisteredBorrowedChunkWithHashLocked(op.Key, chunkIdx, off, uint32(len(value)), ptr, flags, op.Revision, keyHash, useHash)
+					continue
+				}
+				m.appendEntryWithHashLocked(op.Key, value, ptr, flags, op.Revision, false, true, keyHash, useHash)
+				continue
+			}
+			m.appendEntryWithHashLocked(op.Key, value, ptr, flags, op.Revision, false, false, keyHash, useHash)
+		}
+	}
+	m.mu.Unlock()
+	return borrowed
 }
 
 func (m *AppendOnly) ApplyIndexedBatch(
@@ -2277,6 +2911,67 @@ func (m *AppendOnly) ApplyIndexedBatch(
 	return borrowed
 }
 
+func (m *AppendOnly) ApplyIndexedBatchWithValueChunkCopier(
+	entries []batchpkg.Entry,
+	idxs []int,
+	hashes []uint64,
+	hasHashes bool,
+	trustedSorted bool,
+	copyValue func([]byte) (chunk []byte, off uint32, length uint32),
+	storeInlinePtrValues bool,
+) (copiedValues bool) {
+	if m == nil || len(idxs) == 0 {
+		return false
+	}
+	m.mu.Lock()
+	m.reserveAdditionalEntriesLocked(len(idxs))
+	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	if trustedOrdered {
+		for _, idx := range idxs {
+			op := entries[idx]
+			value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
+			var (
+				chunk  []byte
+				valOff uint32
+				valLen uint32
+			)
+			if len(value) > 0 && copyValue != nil {
+				c, off, n := copyValue(value)
+				if int(n) == len(value) && uint64(off)+uint64(n) <= uint64(len(c)) {
+					chunk, valOff, valLen = c, off, n
+					copiedValues = true
+				}
+			}
+			m.appendEntryBorrowedChunkTrustedOrderedLocked(op.Key, chunk, valOff, valLen, value, ptr, flags, op.Revision)
+		}
+	} else {
+		for _, idx := range idxs {
+			op := entries[idx]
+			value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
+			var (
+				chunk  []byte
+				valOff uint32
+				valLen uint32
+			)
+			if len(value) > 0 && copyValue != nil {
+				c, off, n := copyValue(value)
+				if int(n) == len(value) && uint64(off)+uint64(n) <= uint64(len(c)) {
+					chunk, valOff, valLen = c, off, n
+					copiedValues = true
+				}
+			}
+			var keyHash uint64
+			useHash := hasHashes && idx < len(hashes)
+			if useHash {
+				keyHash = hashes[idx]
+			}
+			m.appendEntryBorrowedChunkWithHashLocked(op.Key, chunk, valOff, valLen, value, ptr, flags, op.Revision, keyHash, useHash)
+		}
+	}
+	m.mu.Unlock()
+	return copiedValues
+}
+
 func (m *AppendOnly) ApplyCopySelectedSortedBatchTrusted(entries []batchpkg.Entry, selectors []int, selector int, count int, firstKey []byte, borrowValues bool, storeInlinePtrValues bool, onKey func(key []byte)) bool {
 	if count <= 0 {
 		return false
@@ -2331,6 +3026,81 @@ func (m *AppendOnly) ApplyCopySortedBatchWithValueCopierTrusted(entries []batchp
 			m.appendEntryTrustedOrderedLocked(op.Key, value, ptr, flags, op.Revision, false, borrowValue)
 		} else {
 			m.appendEntryLocked(op.Key, value, ptr, flags, op.Revision, false, borrowValue)
+		}
+		if onKey != nil {
+			onKey(op.Key)
+		}
+	}
+	m.mu.Unlock()
+	return copiedValues
+}
+
+func (m *AppendOnly) ApplyCopySortedBatchWithValueChunkCopierTrusted(entries []batchpkg.Entry, copyValue func(value []byte) (chunk []byte, off uint32, length uint32), storeInlinePtrValues bool, onKey func(key []byte)) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	copiedValues := false
+	m.mu.Lock()
+	m.reserveAdditionalEntriesLocked(len(entries))
+	trustedOrdered := m.canAppendTrustedSortedBatchLocked(entries)
+	for i := range entries {
+		op := entries[i]
+		value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
+		var (
+			chunk  []byte
+			valOff uint32
+			valLen uint32
+		)
+		if len(value) > 0 && copyValue != nil {
+			c, off, n := copyValue(value)
+			if int(n) == len(value) && uint64(off)+uint64(n) <= uint64(len(c)) {
+				chunk, valOff, valLen = c, off, n
+				copiedValues = true
+			}
+		}
+		if trustedOrdered {
+			m.appendEntryBorrowedChunkTrustedOrderedLocked(op.Key, chunk, valOff, valLen, value, ptr, flags, op.Revision)
+		} else {
+			m.appendEntryBorrowedChunkLocked(op.Key, chunk, valOff, valLen, value, ptr, flags, op.Revision)
+		}
+		if onKey != nil {
+			onKey(op.Key)
+		}
+	}
+	m.mu.Unlock()
+	return copiedValues
+}
+
+func (m *AppendOnly) ApplyCopySelectedSortedBatchWithValueChunkCopierTrusted(entries []batchpkg.Entry, selectors []int, selector int, count int, firstKey []byte, copyValue func(value []byte) (chunk []byte, off uint32, length uint32), storeInlinePtrValues bool, onKey func(key []byte)) bool {
+	if count <= 0 {
+		return false
+	}
+	copiedValues := false
+	m.mu.Lock()
+	m.reserveAdditionalEntriesLocked(count)
+	trustedOrdered := m.canAppendTrustedSortedFirstKeyLocked(firstKey)
+	for i := range entries {
+		if i >= len(selectors) || selectors[i] != selector {
+			continue
+		}
+		op := entries[i]
+		value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
+		var (
+			chunk  []byte
+			valOff uint32
+			valLen uint32
+		)
+		if len(value) > 0 && copyValue != nil {
+			c, off, n := copyValue(value)
+			if int(n) == len(value) && uint64(off)+uint64(n) <= uint64(len(c)) {
+				chunk, valOff, valLen = c, off, n
+				copiedValues = true
+			}
+		}
+		if trustedOrdered {
+			m.appendEntryBorrowedChunkTrustedOrderedLocked(op.Key, chunk, valOff, valLen, value, ptr, flags, op.Revision)
+		} else {
+			m.appendEntryBorrowedChunkLocked(op.Key, chunk, valOff, valLen, value, ptr, flags, op.Revision)
 		}
 		if onKey != nil {
 			onKey(op.Key)
@@ -2916,7 +3686,7 @@ func (m *AppendOnly) TrimEntryCapacity(maxEntries int) (before, after int64) {
 	}
 
 	prev := m.entries
-	next := getAppendOnlyEntries(maxEntries)
+	next := getAppendOnlyEntriesExact(maxEntries)
 	copy(next, m.entries[:m.count])
 	m.entries = next
 	if m.baseEntriesLen > maxEntries {
@@ -3040,6 +3810,8 @@ func (m *AppendOnly) release(poolEntries bool) {
 	m.keyArena.dropRetained()
 	m.valueArena.reset()
 	m.valueArena.dropRetained()
+	clear(m.borrowedValChunks)
+	m.borrowedValChunks = nil
 	clear(m.extKeys)
 	m.extKeys = nil
 	clear(m.extVals)
@@ -3128,6 +3900,16 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 			retainedEntries = maxRetainedEntries
 		}
 	}
+	if len(m.borrowedValChunks) > 0 {
+		clear(m.borrowedValChunks)
+		if !retainObserved || cap(m.borrowedValChunks) >= appendOnlyResetDropThresholdEntries {
+			m.borrowedValChunks = nil
+		} else {
+			m.borrowedValChunks = m.borrowedValChunks[:0]
+		}
+	} else if !retainObserved {
+		m.borrowedValChunks = nil
+	}
 	if len(m.extKeys) > 0 {
 		clear(m.extKeys)
 		if !retainObserved || cap(m.extKeys) >= appendOnlyResetDropThresholdEntries {
@@ -3200,7 +3982,9 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 			return
 		}
 		if cap(m.entries) != retainedEntries {
-			m.replaceEntriesSliceWithPolicy(retainedEntries, true)
+			prev := m.entries
+			m.entries = getAppendOnlyEntriesExact(retainedEntries)
+			putAppendOnlyEntries(prev)
 			return
 		}
 		if len(m.entries) != retainedEntries {
@@ -3817,7 +4601,7 @@ func (it *appendOnlyIterator) UnsafeValue() []byte {
 	if it.cur.flags()&node.FlagTombstone != 0 {
 		return nil
 	}
-	return appendOnlyEntryValueFrom(it.cur, it.view.valChunks, it.view.extVals)
+	return appendOnlyEntryValueFrom(it.cur, it.view.valChunks, it.view.borrowedValChunks, it.view.extVals)
 }
 
 func (it *appendOnlyIterator) UnsafeEntry() ([]byte, page.ValuePtr, byte) {
@@ -3829,7 +4613,7 @@ func (it *appendOnlyIterator) UnsafeEntryWithRevision() ([]byte, page.ValuePtr, 
 	if it.cur == nil {
 		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision
 	}
-	return appendOnlyEntryValueFrom(it.cur, it.view.valChunks, it.view.extVals), it.cur.ptr, it.cur.flags(), it.cur.revision
+	return appendOnlyEntryValueFrom(it.cur, it.view.valChunks, it.view.borrowedValChunks, it.view.extVals), it.cur.ptr, it.cur.flags(), it.cur.revision
 }
 
 func (it *appendOnlyIterator) IsDeleted() bool {

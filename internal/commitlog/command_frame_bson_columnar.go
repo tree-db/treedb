@@ -232,7 +232,7 @@ func releaseBSONColumnarScratch(s *bsonColumnarEncodeScratch) {
 		return
 	}
 	s.specs = s.specs[:0]
-	clear(s.coldSpecs)
+	clear(s.coldSpecs[:cap(s.coldSpecs)])
 	s.coldSpecs = s.coldSpecs[:0]
 	s.workSpecs = nil
 	s.workColdSpecs = nil
@@ -364,11 +364,15 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec, coldDst [
 		}
 		switch typ {
 		case 0x02: // UTF-8 string: uint32 len (includes trailing NUL) + bytes
-			if pos+4 > end {
+			if pos+5 > end {
 				return nil, nil, 0, false
 			}
-			l := int(binary.LittleEndian.Uint32(doc0[pos : pos+4]))
-			if l < 1 || pos+4+l > end || doc0[pos+4+l-1] != 0 {
+			l32 := binary.LittleEndian.Uint32(doc0[pos : pos+4])
+			if uint(l32)-1 >= uint(end-(pos+4)) {
+				return nil, nil, 0, false
+			}
+			l := int(l32)
+			if doc0[pos+4+l-1] != 0 {
 				return nil, nil, 0, false
 			}
 			sp, cold := makeBSONColumnarFieldSpec(typ, -1, l+1, hdr)
@@ -379,8 +383,12 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec, coldDst [
 			if pos+5 > end {
 				return nil, nil, 0, false
 			}
-			l := int(binary.LittleEndian.Uint32(doc0[pos : pos+4]))
-			if l < 5 || pos+l > end || doc0[pos+l-1] != 0 {
+			l32 := binary.LittleEndian.Uint32(doc0[pos : pos+4])
+			if l32 < 5 || uint(l32) > uint(end-pos) {
+				return nil, nil, 0, false
+			}
+			l := int(l32)
+			if doc0[pos+l-1] != 0 {
 				return nil, nil, 0, false
 			}
 			sp, cold := makeBSONColumnarFieldSpec(typ, -1, l-3, hdr)
@@ -391,10 +399,11 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec, coldDst [
 			if pos+5 > end {
 				return nil, nil, 0, false
 			}
-			l := int(binary.LittleEndian.Uint32(doc0[pos : pos+4]))
-			if l < 0 || pos+5+l > end {
+			l32 := binary.LittleEndian.Uint32(doc0[pos : pos+4])
+			if uint(l32) > uint(end-pos-5) {
 				return nil, nil, 0, false
 			}
+			l := int(l32)
 			sp, cold := makeBSONColumnarFieldSpec(typ, -1, l+2, hdr)
 			specs = append(specs, sp)
 			coldSpecs = append(coldSpecs, cold)
@@ -1046,7 +1055,7 @@ func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, orde
 	}
 	// Fail fast before allocating if rawTotal cannot even hold len(ordered)
 	// minimum-sized documents matching this schema.
-	if uint64(len(ordered))*uint64(8+1+minDocBytes) > uint64(rawTotal) {
+	if rawTotal <= 0 || uint64(len(ordered))*uint64(8+1+minDocBytes) > uint64(rawTotal) {
 		return nil, false
 	}
 	s.specs = specs

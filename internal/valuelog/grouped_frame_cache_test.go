@@ -3,6 +3,7 @@ package valuelog
 import (
 	"bytes"
 	"errors"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -830,4 +831,328 @@ func TestGroupedFrameCacheReadByOffsetTo_VerifySemanticsAndValidation(t *testing
 	if _, _, err, hit := c.readByOffsetTo(start, false, ptrSub0, 0, nil, nil); hit || err != nil {
 		t.Fatalf("legacy slot without expectedRecordLen=(err=%v, hit=%v) want (nil, false)", err, hit)
 	}
+}
+
+func cb122FrameStart(id int) int64 {
+	return int64(id+1) * 4096
+}
+
+func cb122AccessFrame(f *File, start int64, raw []byte, offsets [MaxFrameK + 1]uint32, dst []byte) (hit bool) {
+	if _, _, err, ok := f.groupedFrameCacheReadTo(start, false, 1, &offsets, uint32(len(raw)), 0, dst); err != nil {
+		panic(err)
+	} else if ok {
+		return true
+	}
+	_ = f.groupedFrameCacheStore(start, false, 1, offsets, raw, false)
+	return false
+}
+
+func TestGroupedFrameCacheScanResistance(t *testing.T) {
+	const (
+		cacheEntries = 256
+		frameBytes   = 2048
+		hotFrames    = 128
+		scanFrames   = 2 * cacheEntries // 2x cache capacity sequential scan
+	)
+
+	f := newTestGroupedCacheFile(cacheEntries, frameBytes*2, int64(cacheEntries*frameBytes))
+	offsets := groupedCacheOffsets(frameBytes)
+	raw := bytes.Repeat([]byte("H"), frameBytes)
+	dst := make([]byte, 0, frameBytes)
+
+	// 1. Warm a Zipfian hot working set (128 frames = 50% of cache capacity).
+	rng := rand.New(rand.NewSource(122))
+	zipf := rand.NewZipf(rng, 1.05, 1.0, uint64(hotFrames-1))
+	for i := 0; i < hotFrames; i++ {
+		for rep := 0; rep < 4; rep++ {
+			cb122AccessFrame(f, cb122FrameStart(i), raw, offsets, dst)
+		}
+	}
+	for i := 0; i < hotFrames*24; i++ {
+		id := int(zipf.Uint64())
+		cb122AccessFrame(f, cb122FrameStart(id), raw, offsets, dst)
+	}
+
+	// 2. Stream a 2x-cache sequential scan of cold one-hit frames.
+	for i := 0; i < scanFrames; i++ {
+		coldStart := cb122FrameStart(100000 + i)
+		cb122AccessFrame(f, coldStart, raw, offsets, dst)
+	}
+
+	// 3. Re-probe the hot working set: TinyLFU + CLOCK must retain >= 80%.
+	hotHits := 0
+	for i := 0; i < hotFrames; i++ {
+		if _, _, err, hit := f.groupedFrameCacheReadTo(cb122FrameStart(i), false, 1, &offsets, frameBytes, 0, dst); err != nil {
+			t.Fatalf("hot probe %d: %v", i, err)
+		} else if hit {
+			hotHits++
+		}
+	}
+	hitRate := float64(hotHits) / float64(hotFrames)
+	stats := f.groupedFrameCacheDetailedStats()
+	if hitRate < 0.80 {
+		t.Fatalf("hot-set retention after 2x sequential scan = %.1f%% (%d/%d), want >= 80.0%% (stats=%+v)",
+			hitRate*100, hotHits, hotFrames, stats)
+	}
+	if stats.SkippedAdmission == 0 {
+		t.Fatalf("expected SkippedAdmission > 0 under 2x sequential scan, got stats=%+v", stats)
+	}
+	if stats.SketchBytes == 0 {
+		t.Fatalf("expected SketchBytes > 0 after admission, got stats=%+v", stats)
+	}
+
+	t.Run("shard_associativity_multi_slot", func(t *testing.T) {
+		for _, entries := range []int{1, 2, 4, 8, 15, 16, 32, 64, 256, 512, 2048, 4096} {
+			shards := groupedFrameShardCount(entries)
+			if shards <= 0 || shards > groupedFrameCacheMaxShards {
+				t.Fatalf("entries=%d: shards=%d out of range", entries, shards)
+			}
+			if shards&(shards-1) != 0 {
+				t.Fatalf("entries=%d: shards=%d not power of two", entries, shards)
+			}
+			slotsPerShard := entries / shards
+			if entries >= 16 && slotsPerShard < 4 {
+				t.Fatalf("entries=%d: slotsPerShard=%d want >= 4 (shards=%d)", entries, slotsPerShard, shards)
+			}
+			if slotsPerShard < 1 {
+				t.Fatalf("entries=%d: slotsPerShard=%d want >= 1", entries, slotsPerShard)
+			}
+		}
+	})
+
+	t.Run("lazy_sketch_not_allocated_until_first_admission", func(t *testing.T) {
+		lf := newTestGroupedCacheFile(256, 4096, 64)
+		cache := lf.ensureGroupedFrameCache()
+		if cache.sketch.Load() != nil {
+			t.Fatalf("sketch allocated eagerly in newGroupedFrameCache")
+		}
+		if _, _, err, hit := lf.groupedFrameCacheReadTo(cb122FrameStart(1), false, 1, &offsets, frameBytes, 0, dst); err != nil || hit {
+			t.Fatalf("idle read: hit=%v err=%v", hit, err)
+		}
+		if cache.sketch.Load() != nil {
+			t.Fatalf("sketch allocated on read miss")
+		}
+		if st := lf.groupedFrameCacheDetailedStats(); st.SketchBytes != 0 {
+			t.Fatalf("idle stats reported SketchBytes=%d want 0", st.SketchBytes)
+		}
+		if cache.sketch.Load() != nil {
+			t.Fatalf("sketch allocated on Stats()")
+		}
+		// Over-budget store must NOT allocate sketch.
+		if lf.groupedFrameCacheStore(cb122FrameStart(1), false, 1, offsets, raw, false) {
+			t.Fatalf("over-budget store unexpectedly succeeded")
+		}
+		if cache.sketch.Load() != nil {
+			t.Fatalf("sketch allocated on budget skip")
+		}
+		// First valid admission allocates sketch lazily.
+		smallOffsets := groupedCacheOffsets(32)
+		if !lf.groupedFrameCacheStore(cb122FrameStart(2), false, 1, smallOffsets, bytes.Repeat([]byte{'a'}, 32), false) {
+			t.Fatalf("first valid store failed")
+		}
+		if cache.sketch.Load() == nil || lf.groupedFrameCacheDetailedStats().SketchBytes == 0 {
+			t.Fatalf("sketch not lazily allocated on first admission")
+		}
+	})
+
+	t.Run("shifting_hot_set_recovers_after_halving", func(t *testing.T) {
+		sf := newTestGroupedCacheFile(cacheEntries, frameBytes*2, int64(cacheEntries*frameBytes))
+		sRng := rand.New(rand.NewSource(12299))
+		sZipf := rand.NewZipf(sRng, 1.05, 1.0, uint64(hotFrames-1))
+
+		// Phase 1: heavily warm hot set A [0..hotFrames).
+		for i := 0; i < hotFrames; i++ {
+			for rep := 0; rep < 6; rep++ {
+				cb122AccessFrame(sf, cb122FrameStart(i), raw, offsets, dst)
+			}
+		}
+		for i := 0; i < 6000; i++ {
+			cb122AccessFrame(sf, cb122FrameStart(int(sZipf.Uint64())), raw, offsets, dst)
+		}
+
+		// Phase 2: shift exclusively to hot set B [50000..50000+hotFrames) for enough
+		// accesses to drive multiple periodic halvings (> 4 * 10 * width).
+		for round := 0; round < 32; round++ {
+			for i := 0; i < hotFrames; i++ {
+				cb122AccessFrame(sf, cb122FrameStart(50000+i), raw, offsets, dst)
+			}
+			for i := 0; i < 512; i++ {
+				cb122AccessFrame(sf, cb122FrameStart(50000+int(sZipf.Uint64())), raw, offsets, dst)
+			}
+		}
+
+		cache := sf.ensureGroupedFrameCache()
+		if sk := cache.sketch.Load(); sk == nil || sk.resets.Load() == 0 {
+			t.Fatalf("expected periodic halving resets > 0 during hot-set shift")
+		}
+
+		hitsB := 0
+		for i := 0; i < hotFrames; i++ {
+			if _, _, err, hit := sf.groupedFrameCacheReadTo(cb122FrameStart(50000+i), false, 1, &offsets, frameBytes, 0, dst); err != nil {
+				t.Fatalf("hot set B probe %d: %v", i, err)
+			} else if hit {
+				hitsB++
+			}
+		}
+		rateB := float64(hitsB) / float64(hotFrames)
+		if rateB < 0.80 {
+			t.Fatalf("shifted hot set B retention = %.1f%% (%d/%d), want >= 80.0%%", rateB*100, hitsB, hotFrames)
+		}
+	})
+
+	t.Run("concurrent_tinylfu_clock_race", func(t *testing.T) {
+		rf := newTestGroupedCacheFile(64, frameBytes*2, int64(48*frameBytes))
+		cache := rf.ensureGroupedFrameCache()
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				localDst := make([]byte, 0, frameBytes)
+				for i := 0; i < 1500; i++ {
+					var fid int
+					if i%4 == 0 {
+						fid = 10000 + id*2000 + i
+					} else {
+						fid = (id*7 + i) % 32
+					}
+					cb122AccessFrame(rf, cb122FrameStart(fid), raw, offsets, localDst)
+					if i%128 == 0 {
+						_ = cache.tryEvictOldestFromShard((id + i) % len(cache.shards))
+						_ = rf.groupedFrameCacheDetailedStats()
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		st := rf.groupedFrameCacheDetailedStats()
+		if st.RetainedBytes > st.BudgetBytes && st.BudgetBytes > 0 {
+			t.Fatalf("concurrent retained bytes %d exceeded budget %d", st.RetainedBytes, st.BudgetBytes)
+		}
+	})
+}
+
+func BenchmarkGroupedFrameCache_MixedZipfScan(b *testing.B) {
+	const (
+		totalBudgetBytes = 512 << 10 // 512 KiB strict equal-memory budget
+		frameBytes       = 2048
+		baseEntries      = totalBudgetBytes / frameBytes // 256 frames
+	)
+	offsets := groupedCacheOffsets(frameBytes)
+	raw := bytes.Repeat([]byte("M"), frameBytes)
+
+	runWorkload := func(b *testing.B, name string, buildTrace func(n int) []int64, simulateDecodeOnMiss bool) {
+		b.Run(name, func(b *testing.B) {
+			var compressed []byte
+			if simulateDecodeOnMiss {
+				compressed = bytes.Repeat([]byte("S"), frameBytes)
+			}
+
+			// Reserve exact equal-memory budget (any sketch metadata bytes are deducted
+			// from frame byte budget so total memory <= totalBudgetBytes).
+			f := newTestGroupedCacheFile(baseEntries, frameBytes*2, totalBudgetBytes)
+			// Prime one entry so any lazily allocated metadata is measured and deducted
+			// from the frame budget for strict equal-memory accounting.
+			_ = f.groupedFrameCacheStore(cb122FrameStart(0), false, 1, offsets, raw, false)
+			var sketchBytes int64
+			cache := f.ensureGroupedFrameCache()
+			if cache != nil {
+				if sb, ok := any(cache).(interface{ metadataBytes() uint64 }); ok {
+					sketchBytes = int64(sb.metadataBytes())
+				}
+			}
+			frameBudget := int64(totalBudgetBytes) - sketchBytes
+			if frameBudget < frameBytes {
+				frameBudget = frameBytes
+			}
+			adjEntries := int(frameBudget / frameBytes)
+			f = newTestGroupedCacheFile(adjEntries, frameBytes*2, frameBudget)
+
+			const traceLen = 65536
+			trace := buildTrace(traceLen)
+			dst := make([]byte, 0, frameBytes)
+			decScratch := make([]byte, frameBytes)
+
+			// Warmup 16K ops before timing.
+			for i := 0; i < 16384; i++ {
+				cb122AccessFrame(f, trace[i%traceLen], raw, offsets, dst)
+			}
+
+			var hits, misses uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				start := trace[i%traceLen]
+				if _, _, err, hit := f.groupedFrameCacheReadTo(start, false, 1, &offsets, frameBytes, 0, dst); err != nil {
+					b.Fatal(err)
+				} else if hit {
+					hits++
+				} else {
+					misses++
+					if simulateDecodeOnMiss && len(compressed) == frameBytes {
+						// Deterministic ~400ns miss work representing decompression/CRC overhead.
+						var acc byte
+						for j := 0; j < len(compressed); j += 8 {
+							acc ^= compressed[j]
+							decScratch[j] = acc
+						}
+					}
+					_ = f.groupedFrameCacheStore(start, false, 1, offsets, raw, false)
+				}
+			}
+			b.StopTimer()
+			total := hits + misses
+			if total > 0 {
+				b.ReportMetric(100.0*float64(hits)/float64(total), "hit%")
+			}
+			b.ReportMetric(float64(sketchBytes), "sketch_B")
+			if decScratch[0] == 255 && compressed != nil {
+				b.Log(decScratch[0])
+			}
+		})
+	}
+
+	// 1. Hot Zipfian working set (128 frames) + 25% sequential scan pollution (4096 cold frames).
+	mixedZipfScanTrace := func(n int) []int64 {
+		rng := rand.New(rand.NewSource(12201))
+		zipf := rand.NewZipf(rng, 1.05, 1.0, 127)
+		out := make([]int64, n)
+		scanCursor := 0
+		for i := 0; i < n; i++ {
+			if i&3 == 0 {
+				out[i] = cb122FrameStart(100000 + (scanCursor % 4096))
+				scanCursor++
+			} else {
+				out[i] = cb122FrameStart(int(zipf.Uint64()))
+			}
+		}
+		return out
+	}
+	runWorkload(b, "HotZipf_Plus_Scan_CacheOnly", mixedZipfScanTrace, false)
+	runWorkload(b, "HotZipf_Plus_Scan_WithMissCost", mixedZipfScanTrace, true)
+
+	// 2. Shifting hot set (alternates between disjoint 128-frame hot sets every 8192 ops).
+	shiftingTrace := func(n int) []int64 {
+		rng := rand.New(rand.NewSource(12202))
+		zipf := rand.NewZipf(rng, 1.05, 1.0, 127)
+		out := make([]int64, n)
+		for i := 0; i < n; i++ {
+			phase := (i / 8192) & 1
+			out[i] = cb122FrameStart(phase*10000 + int(zipf.Uint64()))
+		}
+		return out
+	}
+	runWorkload(b, "ShiftingHotSet", shiftingTrace, true)
+
+	// 3. Working set 1.3x cache capacity (332 Zipfian frames for 256-entry cache).
+	oversubscribedTrace := func(n int) []int64 {
+		rng := rand.New(rand.NewSource(12203))
+		zipf := rand.NewZipf(rng, 1.05, 1.0, 331)
+		out := make([]int64, n)
+		for i := 0; i < n; i++ {
+			out[i] = cb122FrameStart(int(zipf.Uint64()))
+		}
+		return out
+	}
+	runWorkload(b, "WorkingSet_1.3x_Capacity", oversubscribedTrace, true)
 }

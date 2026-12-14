@@ -5,8 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"treedb.dev/internal/limits"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/limits"
 	templ "treedb.dev/internal/template"
 )
 
@@ -36,6 +36,8 @@ type GroupedFrameCacheStats struct {
 	SkippedOversize   uint64
 	SkippedBudget     uint64
 	SkippedContention uint64
+	SkippedAdmission  uint64
+	SketchBytes       uint64
 	Entries           int
 	Capacity          int
 	AllocatedShards   int
@@ -138,16 +140,61 @@ type groupedFrameCache struct {
 	skippedOversize   atomic.Uint64
 	skippedBudget     atomic.Uint64
 	skippedContention atomic.Uint64
+	skippedAdmission  atomic.Uint64
+
+	sketchMu sync.Mutex
+	sketch   atomic.Pointer[groupedFrameTinyLFU]
 }
 
-func (c *groupedFrameCache) recordHit(start int64) {
-	idx := ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
-	c.hitStripes[idx].hits.Add(1)
+func (c *groupedFrameCache) ensureTinyLFU() *groupedFrameTinyLFU {
+	if c == nil || c.capacity <= 0 {
+		return nil
+	}
+	if sk := c.sketch.Load(); sk != nil {
+		return sk
+	}
+	c.sketchMu.Lock()
+	defer c.sketchMu.Unlock()
+	if sk := c.sketch.Load(); sk != nil {
+		return sk
+	}
+	sk := newGroupedFrameTinyLFU(c.capacity)
+	c.sketch.Store(sk)
+	return sk
 }
 
-func (c *groupedFrameCache) recordMiss(start int64) {
+func (c *groupedFrameCache) metadataBytes() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.sketch.Load().memoryBytes()
+}
+
+func (c *groupedFrameCache) recordHit(start int64, verifyCRC bool, wasRef bool) {
 	idx := ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
-	c.hitStripes[idx].misses.Add(1)
+	n := c.hitStripes[idx].hits.Add(1)
+	// Always record the first hit after admission/CLOCK-sweep (!wasRef), and
+	// sample 1-in-8 steady-state hot hits so hot entries stay refreshed across
+	// halvings while keeping pure hot-hit fast paths near zero overhead.
+	if !wasRef || n&7 == 0 {
+		if sk := c.sketch.Load(); sk != nil {
+			sk.increment(groupedFrameCacheHash(start, verifyCRC))
+			if n&(tinyLFUAccessBatch-1) == 0 {
+				sk.advanceWindow(tinyLFUAccessBatch, c)
+			}
+		}
+	}
+}
+
+func (c *groupedFrameCache) recordMiss(start int64, verifyCRC bool) {
+	idx := ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
+	n := c.hitStripes[idx].misses.Add(1)
+	if sk := c.sketch.Load(); sk != nil {
+		sk.increment(groupedFrameCacheHash(start, verifyCRC))
+		if n&(tinyLFUAccessBatch-1) == 0 {
+			sk.advanceWindow(tinyLFUAccessBatch, c)
+		}
+	}
 }
 
 func (c *groupedFrameCache) totalHits() uint64 {
@@ -167,20 +214,24 @@ func (c *groupedFrameCache) totalMisses() uint64 {
 }
 
 type groupedFrameCacheShard struct {
-	mu        sync.Mutex
-	cap       int
-	clock     uint64
-	allocated atomic.Bool
-	liveCount atomic.Int32
-	slots     []groupedFrameCacheSlot
+	mu           sync.Mutex
+	cap          int
+	clock        uint64
+	clockHand    int
+	allocated    atomic.Bool
+	liveCount    atomic.Int32
+	admitFloor   atomic.Uint32
+	rejectStreak atomic.Uint32
+	slots        []groupedFrameCacheSlot
 }
 
 type groupedFrameCacheSlot struct {
 	// fp is zero when the slot is empty or being mutated. Readers check fp before
 	// taking the slot lock so non-matching slots are cheap and hit-path contention
 	// is bounded to the target slot only.
-	fp atomic.Uint64
-	mu sync.RWMutex
+	fp  atomic.Uint64
+	ref atomic.Bool // CLOCK second-chance reference bit (test-before-set on hits)
+	mu  sync.RWMutex
 
 	valid             bool
 	start             int64
@@ -240,6 +291,11 @@ func groupedFrameShardCount(entries int) int {
 		return 1
 	}
 	max := entries
+	if entries >= 8 {
+		// Target 4 slots/shard associativity so CLOCK second-chance and TinyLFU
+		// admission operate over real intra-shard candidate sets.
+		max = entries / 4
+	}
 	if max > groupedFrameCacheMaxShards {
 		max = groupedFrameCacheMaxShards
 	}
@@ -474,14 +530,18 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 		rawLen := slot.rawLen
 		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
 			slot.mu.RUnlock()
-			c.recordHit(start)
+			c.recordHit(start, verifyCRC, true)
 			return nil, false, ErrCorrupt, true
+		}
+		wasRef := slot.ref.Load()
+		if !wasRef {
+			slot.ref.Store(true)
 		}
 		val := slot.raw[valStart:valEnd]
 		if f != nil && f.templateLookup != nil && templ.IsEncodedPayload(val) {
 			encoded := append([]byte(nil), val...)
 			slot.mu.RUnlock()
-			c.recordHit(start)
+			c.recordHit(start, verifyCRC, wasRef)
 			if !appendDst {
 				// ReadTo's existing template result is independently owned and
 				// reports usedDst=false; append callers may reuse their full dst.
@@ -500,7 +560,7 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 			out := dst[:oldLen+len(val)]
 			copy(out[oldLen:], val)
 			slot.mu.RUnlock()
-			c.recordHit(start)
+			c.recordHit(start, verifyCRC, wasRef)
 			return out, true, nil, true
 		}
 		// Materialize directly into the final owned append result while the
@@ -509,7 +569,7 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 		copy(out, dst)
 		copy(out[oldLen:], val)
 		slot.mu.RUnlock()
-		c.recordHit(start)
+		c.recordHit(start, verifyCRC, wasRef)
 		return out, false, nil, true
 	}
 	// Stored slots are validated before publication, and hits match their full
@@ -518,7 +578,7 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 		return nil, false, ErrCorrupt, true
 	}
 	if countMiss {
-		c.recordMiss(start)
+		c.recordMiss(start, verifyCRC)
 	}
 	return nil, false, nil, false
 }
@@ -547,7 +607,7 @@ func (c *groupedFrameCache) readBatchAppend(
 		return false, nil
 	}
 	if !s.allocated.Load() {
-		c.recordMiss(start)
+		c.recordMiss(start, verifyCRC)
 		return false, nil
 	}
 	slots := s.slots
@@ -569,26 +629,30 @@ func (c *groupedFrameCache) readBatchAppend(
 		}
 		if uint32(len(slot.raw)) != expectedRawLen || slot.offsets[slot.k] != expectedRawLen {
 			slot.mu.RUnlock()
-			c.recordHit(start)
+			c.recordHit(start, verifyCRC, true)
 			return true, ErrCorrupt
+		}
+		wasRef := slot.ref.Load()
+		if !wasRef {
+			slot.ref.Store(true)
 		}
 		raw = slot.raw
 		if len(raw) > 0 {
 			pinned = slot.buf
 			if pinned == nil {
 				slot.mu.RUnlock()
-				c.recordMiss(start)
+				c.recordMiss(start, verifyCRC)
 				return false, nil
 			}
 			pinned.refs.Add(1)
 		}
 		slot.mu.RUnlock()
-		c.recordHit(start)
+		c.recordHit(start, verifyCRC, wasRef)
 		found = true
 		break
 	}
 	if !found {
-		c.recordMiss(start)
+		c.recordMiss(start, verifyCRC)
 		return false, nil
 	}
 	if pinned != nil {
@@ -633,43 +697,47 @@ func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page
 			}
 			if !page.ValuePtrRecordLengthHintMatches(ptr, slot.expectedRecordLen) {
 				slot.mu.RUnlock()
-				c.recordHit(start)
+				c.recordHit(start, shardVerifyCRC, true)
 				return nil, false, ErrCorrupt, true
 			}
 			if subIndex < 0 || subIndex >= slot.k {
 				slot.mu.RUnlock()
-				c.recordHit(start)
+				c.recordHit(start, shardVerifyCRC, true)
 				return nil, false, ErrCorrupt, true
 			}
 			if slot.expectedRecordLen < uint32(headerWithoutCRC) {
 				slot.mu.RUnlock()
-				c.recordHit(start)
+				c.recordHit(start, shardVerifyCRC, true)
 				return nil, false, ErrCorrupt, true
 			}
 			valueLen := slot.expectedRecordLen - uint32(headerWithoutCRC)
 			if recordSizeExceedsMax(valueLen) {
 				slot.mu.RUnlock()
-				c.recordHit(start)
+				c.recordHit(start, shardVerifyCRC, true)
 				return nil, false, ErrRecordTooLarge, true
 			}
 			rawLen := slot.rawLen
 			if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
 				slot.mu.RUnlock()
-				c.recordHit(start)
+				c.recordHit(start, shardVerifyCRC, true)
 				return nil, false, ErrRecordTooLarge, true
 			}
 			valStart := slot.offsets[subIndex]
 			valEnd := slot.offsets[subIndex+1]
 			if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
 				slot.mu.RUnlock()
-				c.recordHit(start)
+				c.recordHit(start, shardVerifyCRC, true)
 				return nil, false, ErrCorrupt, true
+			}
+			wasRef := slot.ref.Load()
+			if !wasRef {
+				slot.ref.Store(true)
 			}
 			val := slot.raw[valStart:valEnd]
 			if f != nil && f.templateLookup != nil && templ.IsEncodedPayload(val) {
 				encoded := append([]byte(nil), val...)
 				slot.mu.RUnlock()
-				c.recordHit(start)
+				c.recordHit(start, shardVerifyCRC, wasRef)
 				decoded, decErr := templ.DecodePayloadAppend(nil, encoded, func(id uint64) (templ.TemplateDef, error) {
 					return resolveTemplateDef(id, f.templateLookup, f.templateDefCache)
 				}, f.templateDecodeOpts)
@@ -682,13 +750,13 @@ func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page
 				out := dst[:len(val)]
 				copy(out, val)
 				slot.mu.RUnlock()
-				c.recordHit(start)
+				c.recordHit(start, shardVerifyCRC, wasRef)
 				return out, true, nil, true
 			}
 			out := make([]byte, len(val))
 			copy(out, val)
 			slot.mu.RUnlock()
-			c.recordHit(start)
+			c.recordHit(start, shardVerifyCRC, wasRef)
 			return out, false, nil, true
 		}
 		return nil, false, nil, false
@@ -735,7 +803,7 @@ func (c *groupedFrameCache) readCOWVerified(
 		return nil, false
 	}
 	if !s.allocated.Load() {
-		c.recordMiss(start)
+		c.recordMiss(start, true)
 		return nil, false
 	}
 	slots := s.slots
@@ -753,12 +821,12 @@ func (c *groupedFrameCache) readCOWVerified(
 		}
 		if recordLenHint != 0 && uint64(recordLenHint)+4 != slot.cowRecordBytes {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, false
 		}
 		if subIndex < 0 || subIndex >= slot.k {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, false
 		}
 		valStart := slot.offsets[subIndex]
@@ -766,18 +834,18 @@ func (c *groupedFrameCache) readCOWVerified(
 		rawLen := slot.rawLen
 		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, false
 		}
 		valLen := uint64(valEnd - valStart)
 		if slot.cowRecordBytes > limits.MaxRecordBytes || uint64(rawLen) > limits.MaxRawBytes || valLen > limits.MaxValueBytes {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, false
 		}
 		if slot.cowDictID != 0 && !cowReadLimitsDominate(limits, slot.cowLimits) {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, false
 		}
 		if checkShape != nil {
@@ -796,20 +864,20 @@ func (c *groupedFrameCache) readCOWVerified(
 			}
 			if !checkShape(shape) {
 				slot.mu.RUnlock()
-				c.recordMiss(start)
+				c.recordMiss(start, true)
 				return nil, false
 			}
 		}
 		val := slot.raw[valStart:valEnd]
 		if templ.IsEncodedPayload(val) || HasCompactLeafLogPayload(val) {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, false
 		}
 		if useDst {
 			if requireDstCap && cap(dst) < len(val) {
 				slot.mu.RUnlock()
-				c.recordMiss(start)
+				c.recordMiss(start, true)
 				return nil, false
 			}
 			out = append(dst[:0], val...)
@@ -817,11 +885,15 @@ func (c *groupedFrameCache) readCOWVerified(
 			out = make([]byte, len(val))
 			copy(out, val)
 		}
+		wasRef := slot.ref.Load()
+		if !wasRef {
+			slot.ref.Store(true)
+		}
 		slot.mu.RUnlock()
-		c.recordHit(start)
+		c.recordHit(start, true, wasRef)
 		return out, true
 	}
-	c.recordMiss(start)
+	c.recordMiss(start, true)
 	return nil, false
 }
 
@@ -848,7 +920,7 @@ func (c *groupedFrameCache) pinCOWVerified(
 		return nil, nil, false
 	}
 	if !s.allocated.Load() {
-		c.recordMiss(start)
+		c.recordMiss(start, true)
 		return nil, nil, false
 	}
 	slots := s.slots
@@ -866,12 +938,12 @@ func (c *groupedFrameCache) pinCOWVerified(
 		}
 		if recordLenHint != 0 && uint64(recordLenHint)+4 != slot.cowRecordBytes {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, nil, false
 		}
 		if subIndex < 0 || subIndex >= slot.k {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, nil, false
 		}
 		valStart := slot.offsets[subIndex]
@@ -879,18 +951,18 @@ func (c *groupedFrameCache) pinCOWVerified(
 		rawLen := slot.rawLen
 		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, nil, false
 		}
 		valLen := uint64(valEnd - valStart)
 		if slot.cowRecordBytes > limits.MaxRecordBytes || uint64(rawLen) > limits.MaxRawBytes || valLen > limits.MaxValueBytes {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, nil, false
 		}
 		if slot.cowDictID != 0 && !cowReadLimitsDominate(limits, slot.cowLimits) {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, nil, false
 		}
 		if checkShape != nil {
@@ -909,14 +981,14 @@ func (c *groupedFrameCache) pinCOWVerified(
 			}
 			if !checkShape(shape) {
 				slot.mu.RUnlock()
-				c.recordMiss(start)
+				c.recordMiss(start, true)
 				return nil, nil, false
 			}
 		}
 		rawVal := slot.raw[valStart:valEnd:valEnd]
 		if templ.IsEncodedPayload(rawVal) || HasCompactLeafLogPayload(rawVal) {
 			slot.mu.RUnlock()
-			c.recordMiss(start)
+			c.recordMiss(start, true)
 			return nil, nil, false
 		}
 		var pinned *groupedFrameRawBuf
@@ -924,18 +996,22 @@ func (c *groupedFrameCache) pinCOWVerified(
 			pinned = slot.buf
 			if pinned == nil {
 				slot.mu.RUnlock()
-				c.recordMiss(start)
+				c.recordMiss(start, true)
 				return nil, nil, false
 			}
 			pinned.refs.Add(1)
 		} else {
 			rawVal = emptyBorrowedValueBytes
 		}
+		wasRef := slot.ref.Load()
+		if !wasRef {
+			slot.ref.Store(true)
+		}
 		slot.mu.RUnlock()
-		c.recordHit(start)
+		c.recordHit(start, true, wasRef)
 		return rawVal, pinned, true
 	}
-	c.recordMiss(start)
+	c.recordMiss(start, true)
 	return nil, nil, false
 }
 
@@ -981,6 +1057,16 @@ func (c *groupedFrameCache) storeCOWVerified(start int64, shape COWRecordShape, 
 	return c.storeEntry(start, true, expectedRecordLen, int(shape.frame.K), offsets, raw, pooled, true, shape)
 }
 
+func tinyLFUShouldAdmit(candEst, victimEst uint8, victimRef bool) bool {
+	if victimEst == 0 {
+		return true
+	}
+	if uint16(candEst) >= uint16(victimEst)+uint16(tinyLFUAdmitMargin) {
+		return true
+	}
+	return !victimRef && candEst > victimEst
+}
+
 func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape) bool {
 	if c == nil || c.capacity <= 0 || len(c.shards) == 0 {
 		if c != nil {
@@ -1001,11 +1087,45 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 		c.skippedDisabled.Add(1)
 		return false
 	}
+	h := groupedFrameCacheHash(start, verifyCRC)
+	wantFP := h | 1
+
+	// Pre-lock fast-reject when the shard is already full and populated with
+	// hot entries: avoid taking s.mu on cold 1-hit scan candidates while
+	// resampling admitFloor every 64th rejected miss and never blocking
+	// same-key replacements/upgrades.
+	if s.cap > 1 && s.allocated.Load() && int(s.liveCount.Load()) >= s.cap {
+		if sk := c.sketch.Load(); sk != nil {
+			if floor := s.admitFloor.Load(); floor >= 2 {
+				sameKey := false
+				slots := s.slots
+				for i := range slots {
+					if slots[i].fp.Load() == wantFP {
+						sameKey = true
+						break
+					}
+				}
+				if !sameKey && uint32(sk.estimate(h)) <= floor {
+					if s.rejectStreak.Add(1)&(tinyLFUAccessBatch-1) != 0 {
+						c.skippedAdmission.Add(1)
+						return false
+					}
+				}
+			}
+		}
+	}
+
 	if !s.mu.TryLock() {
 		c.skippedContention.Add(1)
 		return false
 	}
 	defer s.mu.Unlock()
+
+	victimIdx := -1
+	replaced := false
+	var sk *groupedFrameTinyLFU
+	var candEst uint8
+
 	if !s.allocated.Load() {
 		if !c.reserveWithPeerEvict(len(raw)) {
 			c.skippedBudget.Add(1)
@@ -1013,6 +1133,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 		}
 		s.slots = make([]groupedFrameCacheSlot, s.cap)
 		s.allocated.Store(true)
+		sk = c.ensureTinyLFU()
 	} else {
 		// Replace any existing entry for the same identity in this shard. The new
 		// entry includes K/raw length/offsets, so stale state cannot be reused across
@@ -1026,11 +1147,47 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 					shape.limits = slot.cowLimits
 				}
 				s.evictSlotLocked(c, i)
+				replaced = true
+			}
+		}
+
+		sk = c.ensureTinyLFU()
+		candEstReady := false
+		getCandEst := func() uint8 {
+			if !candEstReady {
+				candEst = sk.estimate(h)
+				candEstReady = true
+			}
+			return candEst
+		}
+		if s.cap > 1 && !replaced && s.emptyIndexLocked() < 0 {
+			var victimRef bool
+			var victimEst uint8
+			victimIdx, victimRef, victimEst = s.clockVictimLocked(sk)
+			if victimIdx >= 0 && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
+				c.skippedAdmission.Add(1)
+				return false
 			}
 		}
 
 		for !c.reserve(len(raw)) {
-			idx := s.oldestIndexLocked()
+			idx := victimIdx
+			victimIdx = -1
+			if idx >= 0 && !s.slots[idx].valid {
+				idx = -1
+			}
+			if idx < 0 {
+				var victimRef bool
+				var victimEst uint8
+				idx, victimRef, victimEst = s.clockVictimLocked(sk)
+				if idx >= 0 && s.cap > 1 && !replaced && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
+					if c.reserveWithPeerEvict(len(raw)) {
+						break
+					}
+					c.skippedAdmission.Add(1)
+					return false
+				}
+			}
 			if idx < 0 {
 				if c.reserveWithPeerEvict(len(raw)) {
 					break
@@ -1044,9 +1201,21 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 
 	idx := s.emptyIndexLocked()
 	if idx < 0 {
-		idx = s.oldestIndexLocked()
-		if idx >= 0 {
+		if victimIdx >= 0 && s.slots[victimIdx].valid {
+			idx = victimIdx
 			s.evictSlotLocked(c, idx)
+		} else {
+			var victimRef bool
+			var victimEst uint8
+			idx, victimRef, victimEst = s.clockVictimLocked(sk)
+			if idx >= 0 {
+				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(sk.estimate(h), victimEst, victimRef) {
+					c.releaseRetained(len(raw))
+					c.skippedAdmission.Add(1)
+					return false
+				}
+				s.evictSlotLocked(c, idx)
+			}
 		}
 	}
 	if idx < 0 {
@@ -1076,6 +1245,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	// Block new readers while publishing; evictSlotLocked already clears fp, but
 	// empty slots may still hold zero from initialization.
 	slot.fp.Store(0)
+	slot.ref.Store(false)
 	slot.start = start
 	slot.verifyCRC = verifyCRC
 	slot.expectedRecordLen = expectedRecordLen
@@ -1102,7 +1272,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	}
 	slot.valid = true
 	s.liveCount.Add(1)
-	slot.fp.Store(groupedFrameCacheHash(start, verifyCRC) | 1)
+	slot.fp.Store(wantFP)
 	slot.mu.Unlock()
 	if releaseZeroPooled != nil {
 		c.releaseRaw(releaseZeroPooled, true)
@@ -1129,9 +1299,9 @@ func (c *groupedFrameCache) reserveWithPeerEvict(n int) bool {
 	return false
 }
 
-// tryEvictOldestFromShard performs strictly non-blocking eviction of the oldest
-// unlocked entry in one shard so peer files sharing a manager byte budget can
-// reclaim stale frames without any deadlock or blocking wait.
+// tryEvictOldestFromShard performs strictly non-blocking eviction of a CLOCK-
+// preferred unlocked entry in one shard so peer files sharing a manager byte
+// budget can reclaim stale frames without any deadlock or blocking wait.
 func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 	if c == nil || shardIdx < 0 || shardIdx >= len(c.shards) {
 		return 0
@@ -1140,21 +1310,40 @@ func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 	if !s.allocated.Load() || s.liveCount.Load() <= 0 || !s.mu.TryLock() {
 		return 0
 	}
-	idx := s.oldestIndexLocked()
-	if idx < 0 {
+	n := len(s.slots)
+	if n == 0 {
 		s.mu.Unlock()
 		return 0
 	}
-	slot := &s.slots[idx]
-	if !slot.valid {
-		s.mu.Unlock()
-		return 0
+	if s.clockHand < 0 || s.clockHand >= n {
+		s.clockHand = 0
 	}
-	if !slot.mu.TryLock() {
+	var slot *groupedFrameCacheSlot
+	for pass := 0; pass < 2 && slot == nil; pass++ {
+		for step := 0; step < n; step++ {
+			i := (s.clockHand + step) % n
+			cand := &s.slots[i]
+			if !cand.valid {
+				continue
+			}
+			if pass == 0 && cand.ref.Load() {
+				cand.ref.Store(false)
+				continue
+			}
+			if !cand.mu.TryLock() {
+				continue
+			}
+			s.clockHand = (i + 1) % n
+			slot = cand
+			break
+		}
+	}
+	if slot == nil {
 		s.mu.Unlock()
 		return 0
 	}
 	slot.fp.Store(0)
+	slot.ref.Store(false)
 	buf := slot.buf
 	freed := len(slot.raw)
 	slot.valid = false
@@ -1184,20 +1373,57 @@ func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 	return freed
 }
 
-func (s *groupedFrameCacheShard) oldestIndexLocked() int {
-	idx := -1
-	var oldest uint64
-	for i := range s.slots {
-		slot := &s.slots[i]
-		if !slot.valid {
-			continue
-		}
-		if idx < 0 || slot.used < oldest {
+// clockVictimLocked runs a CLOCK second-chance sweep starting at s.clockHand,
+// clearing ref once per cycle before selecting a victim and refreshing
+// s.admitFloor to the shard's minimum estimated frequency.
+func (s *groupedFrameCacheShard) clockVictimLocked(sk *groupedFrameTinyLFU) (idx int, victimRef bool, victimEst uint8) {
+	n := len(s.slots)
+	if n == 0 {
+		return -1, false, 0
+	}
+	if s.clockHand < 0 || s.clockHand >= n {
+		s.clockHand = 0
+	}
+	idx = -1
+	for pass := 0; pass < 2; pass++ {
+		for step := 0; step < n; step++ {
+			i := (s.clockHand + step) % n
+			slot := &s.slots[i]
+			if !slot.valid {
+				continue
+			}
+			if pass == 0 && slot.ref.Load() {
+				slot.ref.Store(false)
+				continue
+			}
 			idx = i
-			oldest = slot.used
+			victimRef = slot.ref.Load()
+			s.clockHand = (i + 1) % n
+			break
+		}
+		if idx >= 0 {
+			break
 		}
 	}
-	return idx
+	if idx < 0 {
+		return -1, false, 0
+	}
+	if sk != nil {
+		slot := &s.slots[idx]
+		victimEst = sk.estimate(groupedFrameCacheHash(slot.start, slot.verifyCRC))
+		minEst := victimEst
+		for i := range s.slots {
+			sl := &s.slots[i]
+			if !sl.valid || i == idx {
+				continue
+			}
+			if e := sk.estimate(groupedFrameCacheHash(sl.start, sl.verifyCRC)); e < minEst {
+				minEst = e
+			}
+		}
+		s.admitFloor.Store(uint32(minEst))
+	}
+	return idx, victimRef, victimEst
 }
 
 func (s *groupedFrameCacheShard) emptyIndexLocked() int {
@@ -1220,6 +1446,7 @@ func (s *groupedFrameCacheShard) evictSlotLocked(c *groupedFrameCache, idx int) 
 	// Clear the fingerprint before taking the writer lock so new readers skip the
 	// slot while we wait for existing readers to finish copying from raw.
 	slot.fp.Store(0)
+	slot.ref.Store(false)
 	slot.mu.Lock()
 	buf := slot.buf
 	slot.valid = false
@@ -1257,7 +1484,13 @@ func (c *groupedFrameCache) clear() {
 			s.evictSlotLocked(c, j)
 		}
 		s.clock = 0
+		s.clockHand = 0
+		s.admitFloor.Store(0)
+		s.rejectStreak.Store(0)
 		s.mu.Unlock()
+	}
+	if sk := c.sketch.Load(); sk != nil {
+		sk.clear()
 	}
 }
 
@@ -1277,6 +1510,8 @@ func (c *groupedFrameCache) stats() GroupedFrameCacheStats {
 		SkippedOversize:   c.skippedOversize.Load(),
 		SkippedBudget:     c.skippedBudget.Load(),
 		SkippedContention: c.skippedContention.Load(),
+		SkippedAdmission:  c.skippedAdmission.Load(),
+		SketchBytes:       c.metadataBytes(),
 		Capacity:          c.capacity,
 	}
 	for i := range c.shards {
@@ -1315,6 +1550,8 @@ func (st *GroupedFrameCacheStats) add(other GroupedFrameCacheStats) {
 	st.SkippedOversize += other.SkippedOversize
 	st.SkippedBudget += other.SkippedBudget
 	st.SkippedContention += other.SkippedContention
+	st.SkippedAdmission += other.SkippedAdmission
+	st.SketchBytes += other.SketchBytes
 	st.Entries += other.Entries
 	st.Capacity += other.Capacity
 	st.AllocatedShards += other.AllocatedShards

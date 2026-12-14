@@ -1,6 +1,7 @@
 package memtable
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"runtime"
@@ -69,7 +70,8 @@ func MeasureCOWPrebuiltBulk(entries []COWMutation) (payloadCharge, sliceCharge u
 	}
 	var perKeyAdmitted, perValAdmitted, totalKeyBytes, totalValBytes uint64
 	add := func(dst *uint64, n uint64) bool { v, ok := cowAdd(*dst, n); *dst = v; return ok }
-	for _, e := range entries {
+	for i := range entries {
+		e := &entries[i]
 		valueSize, vok := cowValueSize(len(e.Value))
 		if !vok {
 			return 0, 0, false
@@ -78,7 +80,7 @@ func MeasureCOWPrebuiltBulk(entries []COWMutation) (payloadCharge, sliceCharge u
 		if !add(&totalKeyBytes, kLen) || !add(&perKeyAdmitted, cowAllocation(kLen)) {
 			return 0, 0, false
 		}
-		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+		if !(len(e.Value) == 0 && e.Revision == 0 && e.Ptr == (page.ValuePtr{}) && (e.Flags == node.FlagInline || e.Flags == node.FlagTombstone)) {
 			vLen := uint64(valueSize)
 			if !add(&totalValBytes, vLen) || !add(&perValAdmitted, cowAllocation(vLen)) {
 				return 0, 0, false
@@ -106,6 +108,130 @@ func MeasureCOWPrebuiltBulk(entries []COWMutation) (payloadCharge, sliceCharge u
 	return payload, cowDeltaCharge(len(entries)), true
 }
 
+//go:noinline
+func cowCopyKeyBytesSlow(dst, src []byte) {
+	kl := len(src)
+	dp := unsafe.Pointer(unsafe.SliceData(dst))
+	sp := unsafe.Pointer(unsafe.SliceData(src))
+	switch {
+	case kl > 32 && kl <= 64:
+		*(*[16]byte)(dp) = *(*[16]byte)(sp)
+		*(*[16]byte)(unsafe.Add(dp, 16)) = *(*[16]byte)(unsafe.Add(sp, 16))
+		*(*[16]byte)(unsafe.Add(dp, kl-32)) = *(*[16]byte)(unsafe.Add(sp, kl-32))
+		*(*[16]byte)(unsafe.Add(dp, kl-16)) = *(*[16]byte)(unsafe.Add(sp, kl-16))
+	case kl >= 8 && kl < 16:
+		*(*[8]byte)(dp) = *(*[8]byte)(sp)
+		*(*[8]byte)(unsafe.Add(dp, kl-8)) = *(*[8]byte)(unsafe.Add(sp, kl-8))
+	case kl >= 4 && kl < 8:
+		*(*[4]byte)(dp) = *(*[4]byte)(sp)
+		*(*[4]byte)(unsafe.Add(dp, kl-4)) = *(*[4]byte)(unsafe.Add(sp, kl-4))
+	default:
+		copy(dst, src)
+	}
+}
+
+func cowCopyKeyBytes(arena []byte, off int, src []byte) string {
+	kl := len(src)
+	if kl == 0 {
+		return ""
+	}
+	dst := arena[off : off+kl]
+	if kl >= 16 && kl <= 32 {
+		dp := unsafe.Pointer(unsafe.SliceData(dst))
+		sp := unsafe.Pointer(unsafe.SliceData(src))
+		*(*[16]byte)(dp) = *(*[16]byte)(sp)
+		*(*[16]byte)(unsafe.Add(dp, kl-16)) = *(*[16]byte)(unsafe.Add(sp, kl-16))
+		return bytesToStringNoCopy(dst)
+	}
+	cowCopyKeyBytesSlow(dst, src)
+	return bytesToStringNoCopy(dst)
+}
+
+// cowPackChunkedKeysEmptyInline encodes entries whose values are all
+// cowEmptyInlineValue into runEntries using page-aligned (>=32KiB) and
+// zero-overhead <=512B key arenas so total cowAllocation(chunk) never exceeds
+// min(perKeyAdmitted, keyBudget).
+func cowPackChunkedKeysEmptyInline(entries []COWMutation, runEntries []cowDeltaEntry, totalKeyBytes, perKeyAdmitted, keyBudget uint64) {
+	limit := perKeyAdmitted
+	if keyBudget < limit {
+		limit = keyBudget
+	}
+	start := 0
+	if totalKeyBytes >= 32768 && limit >= 32768 {
+		slab := limit &^ 8191
+		if maxSlab := totalKeyBytes &^ 8191; maxSlab < slab {
+			slab = maxSlab
+		}
+		if slab >= 32768 {
+			var pBytes uint64
+			end := 0
+			for end < len(entries) {
+				kl := uint64(len(entries[end].Key))
+				if pBytes+kl > slab {
+					break
+				}
+				pBytes += kl
+				end++
+			}
+			// Because cowAllocation(kl) >= kl for every key, an exact 8KiB-aligned
+			// slab >= 32KiB (where cowAllocation(slab) == slab) automatically
+			// satisfies cowAllocation(pBytes) <= sum(cowAllocation(kl)) without
+			// recomputing per-key charges.
+			canPack := end > 1 && pBytes > 0
+			if canPack && pBytes < slab {
+				var pAdmitted uint64
+				for i := 0; i < end; i++ {
+					pAdmitted += cowAllocation(uint64(len(entries[i].Key)))
+				}
+				canPack = cowAllocation(pBytes) <= pAdmitted
+			}
+			if canPack {
+				arena := make([]byte, pBytes)
+				off := 0
+				for i := 0; i < end; i++ {
+					k := entries[i].Key
+					ownedKey := cowCopyKeyBytes(arena, off, k)
+					off += len(k)
+					runEntries[i] = cowDeltaEntry{key: ownedKey, value: cowEmptyInlineValue}
+				}
+				start = end
+			}
+		}
+	}
+	for i := start; i < len(entries); {
+		var cBytes, cAdmitted uint64
+		j := i
+		for j < len(entries) {
+			kl := uint64(len(entries[j].Key))
+			if cBytes+kl > 512 {
+				break
+			}
+			cBytes += kl
+			cAdmitted += cowAllocation(kl)
+			j++
+		}
+		if j-i > 1 && cBytes > 0 && cowAllocation(cBytes) <= cAdmitted {
+			chunk := make([]byte, cBytes)
+			off := 0
+			for kIdx := i; kIdx < j; kIdx++ {
+				k := entries[kIdx].Key
+				ownedKey := cowCopyKeyBytes(chunk, off, k)
+				off += len(k)
+				runEntries[kIdx] = cowDeltaEntry{key: ownedKey, value: cowEmptyInlineValue}
+			}
+			i = j
+			continue
+		}
+		if j == i {
+			j = i + 1
+		}
+		for kIdx := i; kIdx < j; kIdx++ {
+			runEntries[kIdx] = cowDeltaEntry{key: string(entries[kIdx].Key), value: cowEmptyInlineValue}
+		}
+		i = j
+	}
+}
+
 // BuildCOWPrebuiltBulk encodes entries into immutable arenas off-gate so
 // COWWriter.prepare can adopt the sorted run without per-entry copies under
 // the writer lock. Callers must first admit payloadCharge + sliceCharge from
@@ -117,23 +243,34 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 	mid := len(entries) / 2
 	var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
 	var midKeyOff, midValOff uint64
-	for i, e := range entries {
+	allEmptyInline := true
+	for i := range entries {
 		if i == mid {
 			midKeyOff = totalKeyBytes
 			midValOff = totalValBytes
 		}
+		e := &entries[i]
 		kLen := uint64(len(e.Key))
 		totalKeyBytes += kLen
 		perKeyAdmitted += cowAllocation(kLen)
-		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
-			vSize := uint64(cowValueMetadataBytes + len(e.Value))
-			totalValBytes += vSize
-			perValAdmitted += cowAllocation(vSize)
+		if len(e.Value) == 0 && e.Revision == 0 && e.Ptr == (page.ValuePtr{}) {
+			if e.Flags == node.FlagInline {
+				continue
+			}
+			allEmptyInline = false
+			if e.Flags == node.FlagTombstone {
+				continue
+			}
+		} else {
+			allEmptyInline = false
 		}
+		vSize := uint64(cowValueMetadataBytes + len(e.Value))
+		totalValBytes += vSize
+		perValAdmitted += cowAllocation(vSize)
 	}
 	var valArena, keyArena []byte
+	valSide := perValAdmitted
 	if bytesToStringZeroCopy {
-		valSide := perValAdmitted
 		if totalValBytes > 0 {
 			valCharge := cowAllocation(totalValBytes)
 			if valCharge <= perValAdmitted && valCharge <= payloadCharge {
@@ -149,24 +286,59 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 		}
 	}
 	runEntries := make([]cowDeltaEntry, len(entries))
+	if allEmptyInline {
+		var logicalDelta cowLogicalDelta
+		if totalKeyBytes > math.MaxInt64 {
+			logicalDelta.overflow = true
+		} else {
+			logicalDelta.bytes = int64(totalKeyBytes)
+		}
+		if keyArena != nil {
+			kOff := 0
+			for i := range entries {
+				k := entries[i].Key
+				ownedKey := cowCopyKeyBytes(keyArena, kOff, k)
+				kOff += len(k)
+				runEntries[i] = cowDeltaEntry{key: ownedKey, value: cowEmptyInlineValue}
+			}
+		} else if bytesToStringZeroCopy && totalKeyBytes > 0 && valSide < payloadCharge {
+			cowPackChunkedKeysEmptyInline(entries, runEntries, totalKeyBytes, perKeyAdmitted, payloadCharge-valSide)
+		} else {
+			for i := range entries {
+				runEntries[i] = cowDeltaEntry{key: string(entries[i].Key), value: cowEmptyInlineValue}
+			}
+		}
+		return &COWPrebuiltBulk{
+			entries:       runEntries,
+			minKey:        runEntries[0].key,
+			maxKey:        runEntries[len(runEntries)-1].key,
+			payloadCharge: payloadCharge,
+			sliceCharge:   cowDeltaCharge(len(entries)),
+			logicalDelta:  logicalDelta,
+		}
+	}
 	encodeRange := func(lo, hi, kOff, vOff int) cowLogicalDelta {
 		var delta cowLogicalDelta
 		for i := lo; i < hi; i++ {
-			e := entries[i]
+			e := &entries[i]
 			var ownedKey string
 			if keyArena != nil && len(e.Key) > 0 {
-				dst := keyArena[kOff : kOff+len(e.Key)]
-				copy(dst, e.Key)
+				ownedKey = cowCopyKeyBytes(keyArena, kOff, e.Key)
 				kOff += len(e.Key)
-				ownedKey = bytesToStringNoCopy(dst)
 			} else {
 				ownedKey = string(e.Key)
 			}
 			var val cowValue
-			if valArena != nil {
-				val, vOff = cowEncodeValueInto(valArena, vOff, e)
+			if len(e.Value) == 0 && e.Revision == 0 && e.Ptr == (page.ValuePtr{}) && (e.Flags == node.FlagInline || e.Flags == node.FlagTombstone) {
+				if e.Flags == node.FlagInline {
+					val = cowEmptyInlineValue
+				} else {
+					val = cowEmptyTombstoneValue
+				}
+			} else if valArena != nil {
+				val, vOff = cowEncodeValueInto(valArena, vOff, *e)
 			} else {
-				val = cowEncodeValue(e)
+				val = cowEncodeValue(*e)
 			}
 			runEntries[i] = cowDeltaEntry{key: ownedKey, value: val}
 			delta.replace(len(e.Key), val, "")
@@ -926,6 +1098,43 @@ func cowBulkBuildAppend(
 	return next, added, logicalDelta, plan.nodeCharge
 }
 
+//go:noinline
+func cowKeyPrefix8AtSlow(s string, skip int) uint64 {
+	n := len(s) - skip
+	if n <= 0 {
+		return 0
+	}
+	var v uint64
+	for i := 0; i < n; i++ {
+		v |= uint64(s[skip+i]) << uint(56-i*8)
+	}
+	return v
+}
+
+// cowKeyPrefix8At returns the 8 bytes of s starting at skip as a big-endian
+// uint64, zero-padded on the right if len(s)-skip < 8. For any two strings
+// sharing s[:skip], pA < pB strictly implies A < B, and pA > pB strictly
+// implies A > B (for all binary strings, including zero bytes and short keys).
+func cowKeyPrefix8At(s string, skip int) uint64 {
+	if len(s)-skip >= 8 {
+		return binary.BigEndian.Uint64(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s)), skip)), 8))
+	}
+	return cowKeyPrefix8AtSlow(s, skip)
+}
+
+// cowMergeTieLoserBeats resolves loser-tree precedence when lKey and wKey have
+// identical 8-byte prefixes at skip: returns lKey < wKey || (loser > w && lKey == wKey).
+func cowMergeTieLoserBeats(lKey, wKey string, skip, loser, w int) bool {
+	if len(lKey) >= skip+8 && len(wKey) >= skip+8 {
+		ls := lKey[skip+8:]
+		ws := wKey[skip+8:]
+		return ls < ws || (loser > w && ls == ws)
+	}
+	ls := lKey[skip:]
+	ws := wKey[skip:]
+	return ls < ws || (loser > w && ls == ws)
+}
+
 // cowBulkMergePrebuiltDisjoint compacts tailRuns (oldest..newest) plus a
 // prebuilt brand-new run (newest, strictly disjoint from all older layers
 // including tailRuns) into a single sorted slice of capacity mergeMaxLen.
@@ -934,8 +1143,8 @@ func cowBulkBuildAppend(
 // ascending order or after sorting the <= cowBulkMaxRuns+1 run indices by
 // minKey), it concatenates runs via O(N) slice copy with zero per-entry key
 // comparisons. Otherwise it merges them via a zero-alloc fixed-stack
-// tournament loser tree with newest-run-wins tie-breaking so any internal
-// duplicates among older tailRuns remain exact.
+// prefix-accelerated tournament loser tree with newest-run-wins tie-breaking
+// so any internal duplicates among older tailRuns remain exact.
 func cowBulkMergePrebuiltDisjoint(
 	tailRuns []cowBulkRun,
 	prebuilt *COWPrebuiltBulk,
@@ -1006,21 +1215,125 @@ func cowBulkMergePrebuiltDisjoint(
 		return merged[:off]
 	}
 
-	// Overlapping runs: zero-alloc fixed-stack tournament loser tree.
+	// Every key k across all runs satisfies globalMin <= k <= globalMax, so
+	// lcp(globalMin, globalMax) is a guaranteed common prefix of all keys.
+	globalMin := minKeys[order[0]]
+	globalMax := maxKeys[0]
+	for i := 1; i < numRuns; i++ {
+		if maxKeys[i] > globalMax {
+			globalMax = maxKeys[i]
+		}
+	}
+	skip := 0
+	minLen := len(globalMin)
+	if len(globalMax) < minLen {
+		minLen = len(globalMax)
+	}
+	for skip < minLen && globalMin[skip] == globalMax[skip] {
+		skip++
+	}
+
+	// Fast path 3: direct 2-way merge with inline uint64 prefix comparisons.
+	if numRuns == 2 {
+		r0 := entries[0]
+		r1 := entries[1]
+		merged := make([]cowDeltaEntry, mergeMaxLen)
+		outLen := 0
+		i0, i1 := 0, 0
+		e0, e1 := r0[0], r1[0]
+		p0 := cowKeyPrefix8At(e0.key, skip)
+		p1 := cowKeyPrefix8At(e1.key, skip)
+		for {
+			if p0 < p1 {
+				merged[outLen] = e0
+				outLen++
+				i0++
+				if i0 >= len(r0) {
+					outLen += copy(merged[outLen:], r1[i1:])
+					return merged[:outLen]
+				}
+				e0 = r0[i0]
+				p0 = cowKeyPrefix8At(e0.key, skip)
+			} else if p0 > p1 {
+				merged[outLen] = e1
+				outLen++
+				i1++
+				if i1 >= len(r1) {
+					outLen += copy(merged[outLen:], r0[i0:])
+					return merged[:outLen]
+				}
+				e1 = r1[i1]
+				p1 = cowKeyPrefix8At(e1.key, skip)
+			} else {
+				var k0, k1 string
+				if len(e0.key) >= skip+8 && len(e1.key) >= skip+8 {
+					k0, k1 = e0.key[skip+8:], e1.key[skip+8:]
+				} else {
+					k0, k1 = e0.key[skip:], e1.key[skip:]
+				}
+				if k0 < k1 {
+					merged[outLen] = e0
+					outLen++
+					i0++
+					if i0 >= len(r0) {
+						outLen += copy(merged[outLen:], r1[i1:])
+						return merged[:outLen]
+					}
+					e0 = r0[i0]
+					p0 = cowKeyPrefix8At(e0.key, skip)
+				} else if k0 > k1 {
+					merged[outLen] = e1
+					outLen++
+					i1++
+					if i1 >= len(r1) {
+						outLen += copy(merged[outLen:], r0[i0:])
+						return merged[:outLen]
+					}
+					e1 = r1[i1]
+					p1 = cowKeyPrefix8At(e1.key, skip)
+				} else {
+					// Equal key: run 1 (newer) wins and shadows run 0.
+					merged[outLen] = e1
+					outLen++
+					i0++
+					i1++
+					if i0 >= len(r0) {
+						outLen += copy(merged[outLen:], r1[i1:])
+						return merged[:outLen]
+					}
+					if i1 >= len(r1) {
+						outLen += copy(merged[outLen:], r0[i0:])
+						return merged[:outLen]
+					}
+					e0 = r0[i0]
+					p0 = cowKeyPrefix8At(e0.key, skip)
+					e1 = r1[i1]
+					p1 = cowKeyPrefix8At(e1.key, skip)
+				}
+			}
+		}
+	}
+
+	// Overlapping runs: zero-alloc fixed-stack tournament loser tree
+	// accelerated by an L1-resident uint64 key-prefix array at offset skip.
 	// Total order: (exhausted, key asc, runIdx desc) so equal keys across older
 	// tailRuns always emit the highest-precedence (newest) run first, and any
 	// shadowed older duplicates arrive immediately after and are skipped.
-	var curKey [cowBulkMaxRuns + 1]string
+	var curEntry [cowBulkMaxRuns + 1]cowDeltaEntry
+	var curPrefix [cowBulkMaxRuns + 1]uint64
 	var pos [cowBulkMaxRuns + 1]int
 	var tree [cowBulkMaxRuns + 1]int
 	for i := 0; i < numRuns; i++ {
-		curKey[i] = entries[i][0].key
+		e := entries[i][0]
+		curEntry[i] = e
+		curPrefix[i] = cowKeyPrefix8At(e.key, skip)
 		tree[i] = -1
 	}
 
 	for r := 0; r < numRuns; r++ {
 		w := r
-		wKey := curKey[w]
+		wPref := curPrefix[w]
+		wKey := curEntry[w].key
 		p := (numRuns + r) >> 1
 		for p > 0 {
 			loser := tree[p]
@@ -1029,11 +1342,12 @@ func cowBulkMergePrebuiltDisjoint(
 				w = -1
 				break
 			}
-			lKey := curKey[loser]
-			if lKey < wKey || (loser > w && lKey == wKey) {
+			lPref := curPrefix[loser]
+			if lPref < wPref || (lPref == wPref && cowMergeTieLoserBeats(curEntry[loser].key, wKey, skip, loser, w)) {
 				tree[p] = w
 				w = loser
-				wKey = lKey
+				wPref = lPref
+				wKey = curEntry[loser].key
 			}
 			p >>= 1
 		}
@@ -1045,38 +1359,43 @@ func cowBulkMergePrebuiltDisjoint(
 	merged := make([]cowDeltaEntry, mergeMaxLen)
 	outLen := 0
 	var lastKey string
+	var lastPref uint64
 
 	w := tree[0]
 	if numRuns == 8 {
 		for {
-			runEntries := entries[w]
-			idx := pos[w]
-			e := runEntries[idx]
-			if outLen == 0 || e.key != lastKey {
+			e := curEntry[w]
+			wPref := curPrefix[w]
+			if outLen == 0 || wPref != lastPref || e.key != lastKey {
 				merged[outLen] = e
 				outLen++
 				lastKey = e.key
+				lastPref = wPref
 			}
-			idx++
+			runEntries := entries[w]
+			idx := pos[w] + 1
 			if idx >= len(runEntries) {
 				pos[w] = idx
 				// First run exhausted; replay exhaustion and finish in general loop.
 				p := (8 + w) >> 1
 				w = -1
-				var wKey string
+				var remPref uint64
+				var remKey string
 				for p > 0 {
 					loser := tree[p]
 					if loser >= 0 {
 						if w < 0 {
 							tree[p] = -1
 							w = loser
-							wKey = curKey[loser]
+							remPref = curPrefix[loser]
+							remKey = curEntry[loser].key
 						} else {
-							lKey := curKey[loser]
-							if lKey < wKey || (loser > w && lKey == wKey) {
+							lPref := curPrefix[loser]
+							if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(curEntry[loser].key, remKey, skip, loser, w)) {
 								tree[p] = w
 								w = loser
-								wKey = lKey
+								remPref = lPref
+								remKey = curEntry[loser].key
 							}
 						}
 					}
@@ -1084,201 +1403,243 @@ func cowBulkMergePrebuiltDisjoint(
 				}
 				break
 			}
-			wKey := runEntries[idx].key
+			nextEntry := runEntries[idx]
+			wKey := nextEntry.key
+			wPref = cowKeyPrefix8At(wKey, skip)
+			pos[w] = idx
+			curEntry[w] = nextEntry
+			curPrefix[w] = wPref
 
-			// Strictly-dominant 3-level loser tree replay: when w still beats
-			// all 3 ancestors (wKey < lKey1, lKey2, lKey3), bulk-copy the entire
-			// winning suffix < min(lKey1, lKey2, lKey3) in one memmove without
-			// replaying the tree; when w loses at any level, zero extra compares
-			// are performed compared to standard replay.
+			// Single-pass 3-level loser tree replay using L1-resident uint64
+			// key prefixes. Zero double comparisons on losses; string bytes
+			// are touched only on exact 8-byte prefix ties.
+			origW := w
 			p1 := (8 + w) >> 1
 			loser1 := tree[p1]
-			lKey1 := curKey[loser1]
-			if wKey < lKey1 {
-				p2 := p1 >> 1
-				loser2 := tree[p2]
-				lKey2 := curKey[loser2]
-				if wKey < lKey2 {
-					loser3 := tree[1]
-					lKey3 := curKey[loser3]
-					if wKey < lKey3 {
-						bound := lKey1
-						if lKey2 < bound {
-							bound = lKey2
-						}
-						if lKey3 < bound {
-							bound = lKey3
-						}
-						startIdx := idx
-						idx++
-						for idx < len(runEntries) && runEntries[idx].key < bound {
-							idx++
-						}
-						outLen += copy(merged[outLen:], runEntries[startIdx:idx])
-						lastKey = runEntries[idx-1].key
-						pos[w] = idx
-						if idx >= len(runEntries) {
-							p := p1
-							w = -1
-							var remKey string
-							for p > 0 {
-								loser := tree[p]
-								if loser >= 0 {
-									if w < 0 {
-										tree[p] = -1
-										w = loser
-										remKey = curKey[loser]
-									} else {
-										lKey := curKey[loser]
-										if lKey < remKey || (loser > w && lKey == remKey) {
-											tree[p] = w
-											w = loser
-											remKey = lKey
-										}
-									}
-								}
-								p >>= 1
-							}
-							break
-						}
-						wKey = runEntries[idx].key
-						curKey[w] = wKey
-						// Replay the boundary key (>= bound) through all 3 levels.
-						if lKey1 < wKey || (loser1 > w && lKey1 == wKey) {
-							tree[p1] = w
-							w = loser1
-							wKey = lKey1
-						}
-						if lKey2 < wKey || (loser2 > w && lKey2 == wKey) {
-							tree[p2] = w
-							w = loser2
-							wKey = lKey2
-						}
-						if lKey3 < wKey || (loser3 > w && lKey3 == wKey) {
-							tree[1] = w
-							w = loser3
-						}
-						continue
-					}
-					// Beat levels 1 & 2, lost/tied level 3.
-					pos[w] = idx
-					curKey[w] = wKey
-					if lKey3 < wKey || (loser3 > w && lKey3 == wKey) {
-						tree[1] = w
-						w = loser3
-					}
-					continue
-				}
-				// Beat level 1, lost/tied level 2.
-				pos[w] = idx
-				curKey[w] = wKey
-				if lKey2 < wKey || (loser2 > w && lKey2 == wKey) {
-					tree[p2] = w
-					w = loser2
-					wKey = lKey2
-				}
-				loser3 := tree[1]
-				lKey3 := curKey[loser3]
-				if lKey3 < wKey || (loser3 > w && lKey3 == wKey) {
-					tree[1] = w
-					w = loser3
-				}
-				continue
-			}
-			// Lost/tied at level 1.
-			pos[w] = idx
-			curKey[w] = wKey
-			if lKey1 < wKey || (loser1 > w && lKey1 == wKey) {
+			lPref1 := curPrefix[loser1]
+			if lPref1 < wPref || (lPref1 == wPref && cowMergeTieLoserBeats(curEntry[loser1].key, wKey, skip, loser1, w)) {
 				tree[p1] = w
 				w = loser1
-				wKey = lKey1
+				wPref = lPref1
+				wKey = curEntry[loser1].key
 			}
 			p2 := p1 >> 1
 			loser2 := tree[p2]
-			lKey2 := curKey[loser2]
-			if lKey2 < wKey || (loser2 > w && lKey2 == wKey) {
+			lPref2 := curPrefix[loser2]
+			if lPref2 < wPref || (lPref2 == wPref && cowMergeTieLoserBeats(curEntry[loser2].key, wKey, skip, loser2, w)) {
 				tree[p2] = w
 				w = loser2
-				wKey = lKey2
+				wPref = lPref2
+				wKey = curEntry[loser2].key
 			}
 			loser3 := tree[1]
-			lKey3 := curKey[loser3]
-			if lKey3 < wKey || (loser3 > w && lKey3 == wKey) {
+			lPref3 := curPrefix[loser3]
+			if lPref3 < wPref || (lPref3 == wPref && cowMergeTieLoserBeats(curEntry[loser3].key, wKey, skip, loser3, w)) {
 				tree[1] = w
 				w = loser3
+			}
+
+			// Dominant-suffix burst copy: when origW beat all 3 ancestors and
+			// at least two consecutive entries strictly precede min(lPref1..3),
+			// bulk-copy the entire winning burst in one memmove.
+			if w == origW && idx+1 < len(runEntries) {
+				boundPref := lPref1
+				if lPref2 < boundPref {
+					boundPref = lPref2
+				}
+				if lPref3 < boundPref {
+					boundPref = lPref3
+				}
+				if wPref < boundPref && cowKeyPrefix8At(runEntries[idx+1].key, skip) < boundPref {
+					startIdx := idx
+					idx += 2
+					for idx < len(runEntries) && cowKeyPrefix8At(runEntries[idx].key, skip) < boundPref {
+						idx++
+					}
+					outLen += copy(merged[outLen:], runEntries[startIdx:idx])
+					lastEntry := runEntries[idx-1]
+					lastKey = lastEntry.key
+					lastPref = cowKeyPrefix8At(lastKey, skip)
+					pos[w] = idx
+					if idx >= len(runEntries) {
+						p := p1
+						w = -1
+						var remPref uint64
+						var remKey string
+						for p > 0 {
+							loser := tree[p]
+							if loser >= 0 {
+								if w < 0 {
+									tree[p] = -1
+									w = loser
+									remPref = curPrefix[loser]
+									remKey = curEntry[loser].key
+								} else {
+									lPref := curPrefix[loser]
+									if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(curEntry[loser].key, remKey, skip, loser, w)) {
+										tree[p] = w
+										w = loser
+										remPref = lPref
+										remKey = curEntry[loser].key
+									}
+								}
+							}
+							p >>= 1
+						}
+						break
+					}
+					nextEntry = runEntries[idx]
+					wKey = nextEntry.key
+					wPref = cowKeyPrefix8At(wKey, skip)
+					curEntry[w] = nextEntry
+					curPrefix[w] = wPref
+					if lPref1 < wPref || (lPref1 == wPref && cowMergeTieLoserBeats(curEntry[loser1].key, wKey, skip, loser1, w)) {
+						tree[p1] = w
+						w = loser1
+						wPref = lPref1
+						wKey = curEntry[loser1].key
+					}
+					if lPref2 < wPref || (lPref2 == wPref && cowMergeTieLoserBeats(curEntry[loser2].key, wKey, skip, loser2, w)) {
+						tree[p2] = w
+						w = loser2
+						wPref = lPref2
+						wKey = curEntry[loser2].key
+					}
+					if lPref3 < wPref || (lPref3 == wPref && cowMergeTieLoserBeats(curEntry[loser3].key, wKey, skip, loser3, w)) {
+						tree[1] = w
+						w = loser3
+					}
+				}
 			}
 		}
 	}
 	for w >= 0 {
-		runEntries := entries[w]
-		idx := pos[w]
-		e := runEntries[idx]
-		if outLen == 0 || e.key != lastKey {
+		e := curEntry[w]
+		wPref := curPrefix[w]
+		if outLen == 0 || wPref != lastPref || e.key != lastKey {
 			merged[outLen] = e
 			outLen++
 			lastKey = e.key
+			lastPref = wPref
 		}
-		idx++
-		if idx < len(runEntries) {
-			hasBound := false
-			var bound string
-			for bp := (numRuns + w) >> 1; bp > 0; bp >>= 1 {
-				if opp := tree[bp]; opp >= 0 {
-					k := curKey[opp]
-					if !hasBound || k < bound {
-						hasBound = true
-						bound = k
-					}
-				}
-			}
-			if !hasBound {
-				// Last remaining active run: copy entire tail in one memmove.
-				outLen += copy(merged[outLen:], runEntries[idx:])
-				break
-			}
-			if runEntries[idx].key < bound {
-				startIdx := idx
-				idx++
-				for idx < len(runEntries) && runEntries[idx].key < bound {
-					idx++
-				}
-				outLen += copy(merged[outLen:], runEntries[startIdx:idx])
-				lastKey = runEntries[idx-1].key
-			}
-		}
-		pos[w] = idx
+		runEntries := entries[w]
+		idx := pos[w] + 1
 		p := (numRuns + w) >> 1
 		if idx < len(runEntries) {
-			wKey := runEntries[idx].key
-			curKey[w] = wKey
+			nextEntry := runEntries[idx]
+			wKey := nextEntry.key
+			wPref = cowKeyPrefix8At(wKey, skip)
+			pos[w] = idx
+			curEntry[w] = nextEntry
+			curPrefix[w] = wPref
+
+			origW := w
+			stillOrig := true
+			hasBound := false
+			var boundPref uint64
 			for p > 0 {
 				loser := tree[p]
 				if loser >= 0 {
-					lKey := curKey[loser]
-					if lKey < wKey || (loser > w && lKey == wKey) {
+					lPref := curPrefix[loser]
+					if lPref < wPref || (lPref == wPref && cowMergeTieLoserBeats(curEntry[loser].key, wKey, skip, loser, w)) {
 						tree[p] = w
 						w = loser
-						wKey = lKey
+						wPref = lPref
+						wKey = curEntry[loser].key
+						stillOrig = false
+					} else if stillOrig {
+						if !hasBound || lPref < boundPref {
+							boundPref = lPref
+							hasBound = true
+						}
 					}
 				}
 				p >>= 1
 			}
+			if stillOrig {
+				if !hasBound {
+					// Last remaining active run: copy entire tail in one memmove.
+					outLen += copy(merged[outLen:], runEntries[idx:])
+					break
+				}
+				if idx+1 < len(runEntries) && wPref < boundPref && cowKeyPrefix8At(runEntries[idx+1].key, skip) < boundPref {
+					startIdx := idx
+					idx += 2
+					for idx < len(runEntries) && cowKeyPrefix8At(runEntries[idx].key, skip) < boundPref {
+						idx++
+					}
+					outLen += copy(merged[outLen:], runEntries[startIdx:idx])
+					lastEntry := runEntries[idx-1]
+					lastKey = lastEntry.key
+					lastPref = cowKeyPrefix8At(lastKey, skip)
+					pos[origW] = idx
+					p = (numRuns + origW) >> 1
+					if idx < len(runEntries) {
+						nextEntry = runEntries[idx]
+						wKey = nextEntry.key
+						wPref = cowKeyPrefix8At(wKey, skip)
+						curEntry[origW] = nextEntry
+						curPrefix[origW] = wPref
+						for p > 0 {
+							loser := tree[p]
+							if loser >= 0 {
+								lPref := curPrefix[loser]
+								if lPref < wPref || (lPref == wPref && cowMergeTieLoserBeats(curEntry[loser].key, wKey, skip, loser, w)) {
+									tree[p] = w
+									w = loser
+									wPref = lPref
+									wKey = curEntry[loser].key
+								}
+							}
+							p >>= 1
+						}
+					} else {
+						w = -1
+						var remPref uint64
+						var remKey string
+						for p > 0 {
+							loser := tree[p]
+							if loser >= 0 {
+								if w < 0 {
+									tree[p] = -1
+									w = loser
+									remPref = curPrefix[loser]
+									remKey = curEntry[loser].key
+								} else {
+									lPref := curPrefix[loser]
+									if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(curEntry[loser].key, remKey, skip, loser, w)) {
+										tree[p] = w
+										w = loser
+										remPref = lPref
+										remKey = curEntry[loser].key
+									}
+								}
+							}
+							p >>= 1
+						}
+					}
+				}
+			}
 		} else {
+			pos[w] = idx
 			w = -1
-			var wKey string
+			var remPref uint64
+			var remKey string
 			for p > 0 {
 				loser := tree[p]
 				if loser >= 0 {
 					if w < 0 {
 						tree[p] = -1
 						w = loser
-						wKey = curKey[loser]
+						remPref = curPrefix[loser]
+						remKey = curEntry[loser].key
 					} else {
-						lKey := curKey[loser]
-						if lKey < wKey || (loser > w && lKey == wKey) {
+						lPref := curPrefix[loser]
+						if lPref < remPref || (lPref == remPref && cowMergeTieLoserBeats(curEntry[loser].key, remKey, skip, loser, w)) {
 							tree[p] = w
 							w = loser
-							wKey = lKey
+							remPref = lPref
+							remKey = curEntry[loser].key
 						}
 					}
 				}

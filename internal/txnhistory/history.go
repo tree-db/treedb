@@ -151,9 +151,37 @@ const (
 	prebuiltEffectsPoolMinCap = 64
 	prebuiltEffectsPoolMaxCap = 65536
 	prebuiltEffectsPoolCount  = 11 // 64, 128, 256, ..., 65536
+
+	prebuiltPointsPoolMinCap = 64
+	prebuiltPointsPoolMaxCap = 131072
+	prebuiltPointsPoolCount  = 12 // 64, 128, 256, ..., 131072
+
+	prebuiltArenaPoolMinCap = 4096
+	prebuiltArenaPoolMaxCap = 4 << 20 // 4 MiB
+	prebuiltArenaPoolCount  = 21      // 4K, 6K, 8K, 12K, ..., 3M, 4M
 )
 
-var prebuiltEffectsSlicePools [prebuiltEffectsPoolCount]sync.Pool
+var (
+	prebuiltEffectsSlicePools [prebuiltEffectsPoolCount]sync.Pool
+	prebuiltPointsSlicePools  [prebuiltPointsPoolCount]sync.Pool
+	prebuiltArenaPools        [prebuiltArenaPoolCount]sync.Pool
+)
+
+// prebuiltPoint is a compact, pointer-free representation of a PointEffect
+// whose key bytes live in PrebuiltEffects.arena and whose namespace lives in
+// PrebuiltEffects.nsRanges[nsIdx]. Keeping bulk point slices pointer-free
+// eliminates GC scanning, write barriers, and clear() work on pool reuse.
+type prebuiltPoint struct {
+	nsIdx  uint32
+	keyOff uint32
+	keyLen uint32
+}
+
+type prebuiltNSRange struct {
+	ns    Namespace
+	start uint32
+	end   uint32
+}
 
 func prebuiltEffectsPoolBucket(n int) (bucket int, capSize int, ok bool) {
 	if n <= 0 || n > prebuiltEffectsPoolMaxCap {
@@ -169,10 +197,103 @@ func prebuiltEffectsPoolBucket(n int) (bucket int, capSize int, ok bool) {
 	return -1, n, false
 }
 
+func prebuiltPointsPoolBucket(n int) (bucket int, capSize int, ok bool) {
+	if n <= 0 || n > prebuiltPointsPoolMaxCap {
+		return -1, n, false
+	}
+	capSize = prebuiltPointsPoolMinCap
+	for bucket = 0; bucket < prebuiltPointsPoolCount; bucket++ {
+		if n <= capSize {
+			return bucket, capSize, true
+		}
+		capSize <<= 1
+	}
+	return -1, n, false
+}
+
+func prebuiltArenaPoolBucket(n uint64) (bucket int, capSize int, ok bool) {
+	if n == 0 || n > prebuiltArenaPoolMaxCap {
+		return -1, int(n), false
+	}
+	base := uint64(prebuiltArenaPoolMinCap)
+	for k := 0; k <= 10; k++ {
+		if n <= base {
+			return 2 * k, int(base), true
+		}
+		if k < 10 {
+			half := base + (base >> 1)
+			if n <= half {
+				return 2*k + 1, int(half), true
+			}
+		}
+		base <<= 1
+	}
+	return -1, int(n), false
+}
+
+//go:noinline
+func prebuiltCopyKeyBytesSlow(dst, src []byte) {
+	kl := len(src)
+	dp := unsafe.Pointer(unsafe.SliceData(dst))
+	sp := unsafe.Pointer(unsafe.SliceData(src))
+	switch {
+	case kl > 32 && kl <= 64:
+		*(*[16]byte)(dp) = *(*[16]byte)(sp)
+		*(*[16]byte)(unsafe.Add(dp, 16)) = *(*[16]byte)(unsafe.Add(sp, 16))
+		*(*[16]byte)(unsafe.Add(dp, kl-32)) = *(*[16]byte)(unsafe.Add(sp, kl-32))
+		*(*[16]byte)(unsafe.Add(dp, kl-16)) = *(*[16]byte)(unsafe.Add(sp, kl-16))
+	case kl >= 8 && kl < 16:
+		*(*[8]byte)(dp) = *(*[8]byte)(sp)
+		*(*[8]byte)(unsafe.Add(dp, kl-8)) = *(*[8]byte)(unsafe.Add(sp, kl-8))
+	case kl >= 4 && kl < 8:
+		*(*[4]byte)(dp) = *(*[4]byte)(sp)
+		*(*[4]byte)(unsafe.Add(dp, kl-4)) = *(*[4]byte)(unsafe.Add(sp, kl-4))
+	default:
+		copy(dst, src)
+	}
+}
+
+func prebuiltCopyKeyBytes(arena []byte, off int, src []byte) {
+	kl := len(src)
+	dst := arena[off : off+kl]
+	if kl >= 16 && kl <= 32 {
+		dp := unsafe.Pointer(unsafe.SliceData(dst))
+		sp := unsafe.Pointer(unsafe.SliceData(src))
+		*(*[16]byte)(dp) = *(*[16]byte)(sp)
+		*(*[16]byte)(unsafe.Add(dp, kl-16)) = *(*[16]byte)(unsafe.Add(sp, kl-16))
+		return
+	}
+	prebuiltCopyKeyBytesSlow(dst, src)
+}
+
+//go:noinline
+func prebuiltBytesPrefix8Slow(b []byte) uint64 {
+	var v uint64
+	for i, c := range b {
+		v |= uint64(c) << uint(56-i*8)
+	}
+	return v
+}
+
+func prebuiltBytesPrefix8(b []byte) uint64 {
+	if len(b) >= 8 {
+		return binary.BigEndian.Uint64(b)
+	}
+	return prebuiltBytesPrefix8Slow(b)
+}
+
 type PrebuiltEffects struct {
 	effects         []effect
 	pooled          *[]effect
 	poolBucket      int
+	compactPoints   []prebuiltPoint
+	pooledPoints    *[]prebuiltPoint
+	pointsBucket    int
+	arena           []byte
+	pooledArena     *[]byte
+	arenaBucket     int
+	arenaLeaked     atomic.Bool
+	nsRanges        []prebuiltNSRange
 	namespaces      []Namespace
 	rawCount        int
 	pointCount      int
@@ -180,6 +301,7 @@ type PrebuiltEffects struct {
 	pointSingleNS   bool
 	pointFirstNS    Namespace
 	keyBytes        uint64
+	arenaBytes      uint64
 	effBytes        uint64
 	nsBytes         uint64
 	wrapBytes       uint64
@@ -190,10 +312,55 @@ type PrebuiltEffects struct {
 	callerReleased  atomic.Bool
 }
 
+func (p *PrebuiltEffects) effectCount() int {
+	if p == nil {
+		return 0
+	}
+	if p.compactPoints != nil {
+		return len(p.compactPoints)
+	}
+	return len(p.effects)
+}
+
+func (p *PrebuiltEffects) keyAt(pt prebuiltPoint) string {
+	if pt.keyLen == 0 {
+		return ""
+	}
+	return unsafe.String(&p.arena[pt.keyOff], pt.keyLen)
+}
+
+func (p *PrebuiltEffects) effectAt(i int) effect {
+	if p.compactPoints != nil {
+		pt := p.compactPoints[i]
+		return effect{
+			namespace: p.nsRanges[pt.nsIdx].ns,
+			key:       p.keyAt(pt),
+		}
+	}
+	return p.effects[i]
+}
+
+func (p *PrebuiltEffects) findNSRange(ns Namespace) (prebuiltNSRange, bool) {
+	ranges := p.nsRanges
+	lo, hi := 0, len(ranges)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		c := compareNamespace(ranges[mid].ns, ns)
+		if c < 0 {
+			lo = mid + 1
+		} else if c > 0 {
+			hi = mid
+		} else {
+			return ranges[mid], true
+		}
+	}
+	return prebuiltNSRange{}, false
+}
+
 // Release relinquishes the caller's ownership of the PrebuiltEffects. When no
-// History chunk retains a reference, the temporary []effect slice backing is
-// returned to its size-classed pool. Key strings copied into History records
-// reference the separately allocated immutable arena and remain valid.
+// History chunk retains a reference, pooled slice/arena backings are returned
+// to their size-classed pools. Key strings copied into non-bulk History records
+// mark arenaLeaked so the immutable arena stays alive for GC.
 func (p *PrebuiltEffects) Release() {
 	if p == nil || !p.callerReleased.CompareAndSwap(false, true) {
 		return
@@ -210,6 +377,31 @@ func (p *PrebuiltEffects) retainRef() {
 func (p *PrebuiltEffects) releaseRef(clearOnPool bool) {
 	if p == nil || p.refs.Add(-1) != 0 {
 		return
+	}
+	if pp := p.pooledPoints; pp != nil {
+		bucket := p.pointsBucket
+		p.pooledPoints = nil
+		p.compactPoints = nil
+		s := *pp
+		if bucket >= 0 && bucket < len(prebuiltPointsSlicePools) && cap(s) == (prebuiltPointsPoolMinCap<<bucket) {
+			*pp = s[:0]
+			prebuiltPointsSlicePools[bucket].Put(pp)
+		}
+	} else {
+		p.compactPoints = nil
+	}
+	if ap := p.pooledArena; ap != nil {
+		bucket := p.arenaBucket
+		p.pooledArena = nil
+		p.arena = nil
+		if !p.arenaLeaked.Load() {
+			if bucket >= 0 && bucket < len(prebuiltArenaPools) {
+				*ap = (*ap)[:0]
+				prebuiltArenaPools[bucket].Put(ap)
+			}
+		}
+	} else {
+		p.arena = nil
 	}
 	sp := p.pooled
 	bucket := p.poolBucket
@@ -232,23 +424,23 @@ func (p *PrebuiltEffects) releaseRef(clearOnPool bool) {
 // PreparePrebuiltEffects will admit for a History with the given ring capacity
 // and byte limit, in O(1) time without rescanning the source Effect slice.
 func (p *PrebuiltEffects) PreparationAllocationSizes(capacity int, maxBytes uint64) [5]uint64 {
-	if p == nil || len(p.effects) == 0 {
+	if p == nil || p.effectCount() == 0 {
 		return [5]uint64{}
 	}
 	if p.rawCount > capacity || p.keyBytes > maxBytes/2 || p.rawCharge > maxBytes {
 		return [5]uint64{}
 	}
 	if p.pointCount >= bulkPointChunkThreshold {
-		return [5]uint64{p.keyBytes, p.effBytes, p.nsBytes, p.wrapBytes, p.hdrBytes}
+		return [5]uint64{p.arenaBytes, p.effBytes, p.nsBytes, p.wrapBytes, p.hdrBytes}
 	}
-	if p.keyBytes == 0 {
+	if p.arenaBytes == 0 {
 		return [5]uint64{}
 	}
-	return [5]uint64{0, 0, p.keyBytes, 0, 0}
+	return [5]uint64{0, 0, p.arenaBytes, 0, 0}
 }
 
 // MeasurePrebuiltEffects returns the per-allocation backing sizes required to
-// build a PrebuiltEffects for native (key arena, full-capacity effect slice,
+// build a PrebuiltEffects for native (key arena, full-capacity effect/point slice,
 // namespace slice, pooled slice wrapper, and PrebuiltEffects header) so callers
 // can round and admit each allocation separately.
 func MeasurePrebuiltEffects(native []Effect) ([5]uint64, bool) {
@@ -256,21 +448,61 @@ func MeasurePrebuiltEffects(native []Effect) ([5]uint64, bool) {
 		return [5]uint64{}, false
 	}
 	var keyBytes uint64
-	var uniqueNS [8]Namespace
+	var uniqueNS [40]Namespace
 	var lastNS Namespace
 	nsCount := 0
 	var extraNS []Namespace
+	allPoints := true
+	nsMonotone := true
 	for i := range native {
 		e := &native[i]
 		kind := e.Kind
-		if kind < PointEffect || kind > CapacityBarrierEffect {
-			return [5]uint64{}, false
+		if kind == PointEffect {
+			kl := uint64(len(e.Key))
+			if kl > ^uint64(0)-keyBytes {
+				return [5]uint64{}, false
+			}
+			keyBytes += kl
+		} else {
+			if kind < PointEffect || kind > CapacityBarrierEffect {
+				return [5]uint64{}, false
+			}
+			allPoints = false
+			if kind == RangeEffect {
+				kl := uint64(len(e.Key))
+				if kl > ^uint64(0)-keyBytes {
+					return [5]uint64{}, false
+				}
+				keyBytes += kl
+				el := uint64(len(e.End))
+				if el > ^uint64(0)-keyBytes {
+					return [5]uint64{}, false
+				}
+				keyBytes += el
+			}
 		}
-		ns := e.Namespace
-		if nsCount == 0 || ns != lastNS {
+		if nsCount == 0 || e.Namespace != lastNS {
+			ns := e.Namespace
+			if nsCount > 0 && nsMonotone {
+				if compareNamespace(lastNS, ns) < 0 {
+					lastNS = ns
+					if nsCount < len(uniqueNS) {
+						uniqueNS[nsCount] = ns
+					} else {
+						extraNS = append(extraNS, ns)
+					}
+					nsCount++
+					continue
+				}
+				nsMonotone = false
+			}
 			lastNS = ns
 			seen := false
-			for j := 0; j < nsCount && j < len(uniqueNS); j++ {
+			limit := nsCount
+			if limit > len(uniqueNS) {
+				limit = len(uniqueNS)
+			}
+			for j := 0; j < limit; j++ {
 				if uniqueNS[j] == ns {
 					seen = true
 					break
@@ -293,24 +525,31 @@ func MeasurePrebuiltEffects(native []Effect) ([5]uint64, bool) {
 				nsCount++
 			}
 		}
-		if kind == PointEffect {
-			kl := uint64(len(e.Key))
-			if kl > ^uint64(0)-keyBytes {
-				return [5]uint64{}, false
-			}
-			keyBytes += kl
-		} else if kind == RangeEffect {
-			kl := uint64(len(e.Key))
-			if kl > ^uint64(0)-keyBytes {
-				return [5]uint64{}, false
-			}
-			keyBytes += kl
-			el := uint64(len(e.End))
-			if el > ^uint64(0)-keyBytes {
-				return [5]uint64{}, false
-			}
-			keyBytes += el
+	}
+	hdrBytes := uint64(unsafe.Sizeof(PrebuiltEffects{}))
+	useCompact := allPoints && len(native) >= bulkPointChunkThreshold && keyBytes <= uint64(^uint32(0)) && uint64(nsCount) <= uint64(^uint32(0))
+	if useCompact {
+		arenaBytes := keyBytes
+		var wrapBytes uint64
+		if _, arenaCap, useArenaPool := prebuiltArenaPoolBucket(keyBytes); useArenaPool {
+			arenaBytes = uint64(arenaCap)
+			wrapBytes += uint64(unsafe.Sizeof([]byte{}))
 		}
+		_, ptsCap, usePtsPool := prebuiltPointsPoolBucket(len(native))
+		ptSize := uint64(unsafe.Sizeof(prebuiltPoint{}))
+		if uint64(ptsCap) > ^uint64(0)/ptSize {
+			return [5]uint64{}, false
+		}
+		effBytes := uint64(ptsCap) * ptSize
+		if usePtsPool {
+			wrapBytes += uint64(unsafe.Sizeof([]prebuiltPoint{}))
+		}
+		nsRangeSize := uint64(unsafe.Sizeof(prebuiltNSRange{}))
+		if uint64(nsCount) > ^uint64(0)/nsRangeSize {
+			return [5]uint64{}, false
+		}
+		nsBytes := uint64(nsCount) * nsRangeSize
+		return [5]uint64{arenaBytes, effBytes, nsBytes, wrapBytes, hdrBytes}, true
 	}
 	_, allocCap, usePool := prebuiltEffectsPoolBucket(len(native))
 	effSize := uint64(unsafe.Sizeof(effect{}))
@@ -327,8 +566,33 @@ func MeasurePrebuiltEffects(native []Effect) ([5]uint64, bool) {
 	if usePool {
 		wrapBytes = uint64(unsafe.Sizeof([]effect{}))
 	}
-	hdrBytes := uint64(unsafe.Sizeof(PrebuiltEffects{}))
 	return [5]uint64{keyBytes, effBytes, nsBytes, wrapBytes, hdrBytes}, true
+}
+
+func sortAndDedupCompactBucket(pts []prebuiltPoint, arena []byte) []prebuiltPoint {
+	if len(pts) <= 1 {
+		return pts
+	}
+	keyOf := func(pt prebuiltPoint) string {
+		if pt.keyLen == 0 {
+			return ""
+		}
+		return unsafe.String(&arena[pt.keyOff], pt.keyLen)
+	}
+	slices.SortFunc(pts, func(a, b prebuiltPoint) int {
+		return strings.Compare(keyOf(a), keyOf(b))
+	})
+	out := 1
+	prevKey := keyOf(pts[0])
+	for i := 1; i < len(pts); i++ {
+		k := keyOf(pts[i])
+		if k != prevKey {
+			pts[out] = pts[i]
+			out++
+			prevKey = k
+		}
+	}
+	return pts[:out]
 }
 
 // BuildPrebuiltEffects validates, copies into a single contiguous key arena,
@@ -338,46 +602,20 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 		return nil, nil
 	}
 	var keyBytes uint64
-	// Collect unique namespaces into a stack scratch first, then copy once to an
-	// exact-capacity slice matching MeasurePrebuiltEffects's nsBytes charge.
-	var uniqueNS [8]Namespace
+	// Collect unique namespaces and per-namespace counts into stack scratch
+	// first to avoid heap allocations for typical <=40 namespace batches.
+	var uniqueNS [40]Namespace
+	var uniqueCounts [40]uint32
 	var lastNS Namespace
+	lastUniqueIdx := -1
 	nsCount := 0
 	var extraNS []Namespace
+	var extraCounts []uint32
 	allPoints := true
+	nsMonotone := true
 	for i := range native {
 		e := &native[i]
 		kind := e.Kind
-		if kind < PointEffect || kind > CapacityBarrierEffect {
-			return nil, ErrInvalidEffect
-		}
-		ns := e.Namespace
-		if nsCount == 0 || ns != lastNS {
-			lastNS = ns
-			seen := false
-			for j := 0; j < nsCount && j < len(uniqueNS); j++ {
-				if uniqueNS[j] == ns {
-					seen = true
-					break
-				}
-			}
-			if !seen {
-				for _, existing := range extraNS {
-					if existing == ns {
-						seen = true
-						break
-					}
-				}
-			}
-			if !seen {
-				if nsCount < len(uniqueNS) {
-					uniqueNS[nsCount] = ns
-				} else {
-					extraNS = append(extraNS, ns)
-				}
-				nsCount++
-			}
-		}
 		if kind == PointEffect {
 			kl := uint64(len(e.Key))
 			if kl > ^uint64(0)-keyBytes {
@@ -385,6 +623,9 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 			}
 			keyBytes += kl
 		} else {
+			if kind < PointEffect || kind > CapacityBarrierEffect {
+				return nil, ErrInvalidEffect
+			}
 			allPoints = false
 			if kind == RangeEffect {
 				kl := uint64(len(e.Key))
@@ -399,12 +640,72 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 				keyBytes += el
 			}
 		}
+		if lastUniqueIdx >= 0 && e.Namespace == lastNS {
+			if lastUniqueIdx < len(uniqueCounts) {
+				uniqueCounts[lastUniqueIdx]++
+			} else {
+				extraCounts[lastUniqueIdx-len(uniqueCounts)]++
+			}
+			continue
+		}
+		ns := e.Namespace
+		if nsCount > 0 && nsMonotone {
+			if compareNamespace(lastNS, ns) < 0 {
+				idx := nsCount
+				if idx < len(uniqueNS) {
+					uniqueNS[idx] = ns
+					uniqueCounts[idx] = 1
+				} else {
+					extraNS = append(extraNS, ns)
+					extraCounts = append(extraCounts, 1)
+				}
+				nsCount++
+				lastNS = ns
+				lastUniqueIdx = idx
+				continue
+			}
+			nsMonotone = false
+		}
+		lastNS = ns
+		foundIdx := -1
+		limit := nsCount
+		if limit > len(uniqueNS) {
+			limit = len(uniqueNS)
+		}
+		for j := 0; j < limit; j++ {
+			if uniqueNS[j] == ns {
+				foundIdx = j
+				break
+			}
+		}
+		if foundIdx < 0 {
+			for j, existing := range extraNS {
+				if existing == ns {
+					foundIdx = len(uniqueNS) + j
+					break
+				}
+			}
+		}
+		if foundIdx >= 0 {
+			if foundIdx < len(uniqueCounts) {
+				uniqueCounts[foundIdx]++
+			} else {
+				extraCounts[foundIdx-len(uniqueCounts)]++
+			}
+			lastUniqueIdx = foundIdx
+		} else {
+			idx := nsCount
+			if idx < len(uniqueNS) {
+				uniqueNS[idx] = ns
+				uniqueCounts[idx] = 1
+			} else {
+				extraNS = append(extraNS, ns)
+				extraCounts = append(extraCounts, 1)
+			}
+			nsCount++
+			lastUniqueIdx = idx
+		}
 	}
-	namespaces := make([]Namespace, 0, nsCount)
-	for i := 0; i < nsCount && i < len(uniqueNS); i++ {
-		namespaces = append(namespaces, uniqueNS[i])
-	}
-	namespaces = append(namespaces, extraNS...)
 	rawCount := len(native)
 	effSize := uint64(unsafe.Sizeof(effect{}))
 	if uint64(rawCount) > (^uint64(0)-256)/effSize {
@@ -416,6 +717,303 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 	}
 	rawCharge := rawEffBytes + keyBytes + 256
 
+	useCompact := allPoints && rawCount >= bulkPointChunkThreshold && keyBytes <= uint64(^uint32(0)) && uint64(nsCount) <= uint64(^uint32(0))
+	if useCompact {
+		var arena []byte
+		var pooledArena *[]byte
+		arenaBucket, arenaCap, useArenaPool := prebuiltArenaPoolBucket(keyBytes)
+		arenaBytes := keyBytes
+		var wrapBytes uint64
+		if keyBytes > 0 {
+			if useArenaPool {
+				arenaBytes = uint64(arenaCap)
+				wrapBytes += uint64(unsafe.Sizeof([]byte{}))
+				if v := prebuiltArenaPools[arenaBucket].Get(); v != nil {
+					pooledArena = v.(*[]byte)
+					if cap(*pooledArena) == arenaCap {
+						arena = (*pooledArena)[:keyBytes]
+					} else {
+						arena = make([]byte, keyBytes, arenaCap)
+						*pooledArena = arena
+					}
+				} else {
+					arena = make([]byte, keyBytes, arenaCap)
+					pooledArena = &arena
+				}
+			} else {
+				arena = make([]byte, keyBytes)
+			}
+		}
+
+		var points []prebuiltPoint
+		var pooledPoints *[]prebuiltPoint
+		ptsBucket, ptsCap, usePtsPool := prebuiltPointsPoolBucket(rawCount)
+		if usePtsPool {
+			wrapBytes += uint64(unsafe.Sizeof([]prebuiltPoint{}))
+			if v := prebuiltPointsSlicePools[ptsBucket].Get(); v != nil {
+				pooledPoints = v.(*[]prebuiltPoint)
+				if cap(*pooledPoints) == ptsCap {
+					points = (*pooledPoints)[:rawCount]
+				} else {
+					points = make([]prebuiltPoint, rawCount, ptsCap)
+					*pooledPoints = points
+				}
+			} else {
+				points = make([]prebuiltPoint, rawCount, ptsCap)
+				pooledPoints = &points
+			}
+		} else {
+			points = make([]prebuiltPoint, rawCount)
+		}
+
+		nsRanges := make([]prebuiltNSRange, nsCount)
+		for i := 0; i < nsCount; i++ {
+			if i < len(uniqueNS) {
+				nsRanges[i].ns = uniqueNS[i]
+				nsRanges[i].end = uniqueCounts[i] // temporarily store count in .end
+			} else {
+				nsRanges[i].ns = extraNS[i-len(uniqueNS)]
+				nsRanges[i].end = extraCounts[i-len(uniqueNS)]
+			}
+		}
+
+		off := 0
+		var pointCount int
+		if nsMonotone {
+			// Common bulk-insert path: namespaces are grouped and strictly
+			// ascending. Process each namespace span directly without reloading
+			// e.Namespace in the inner loop.
+			inStart := 0
+			outOff := 0
+			for nsIdx := 0; nsIdx < nsCount; nsIdx++ {
+				cnt := int(nsRanges[nsIdx].end)
+				span := native[inStart : inStart+cnt]
+				dst := points[outOff : outOff+cnt]
+				nsIdxU32 := uint32(nsIdx)
+				strictSorted := true
+				var prevPref uint64
+				var prevOff, prevLen uint32
+				for j := range span {
+					k := span[j].Key
+					kl := len(k)
+					kOff := uint32(off)
+					var curPref uint64
+					if kl != 0 {
+						prebuiltCopyKeyBytes(arena, off, k)
+						curPref = prebuiltBytesPrefix8(k)
+						off += kl
+					}
+					dst[j] = prebuiltPoint{
+						nsIdx:  nsIdxU32,
+						keyOff: kOff,
+						keyLen: uint32(kl),
+					}
+					if strictSorted && j > 0 {
+						if curPref <= prevPref {
+							if curPref < prevPref {
+								strictSorted = false
+							} else {
+								var prevStr, curStr string
+								if prevLen != 0 {
+									prevStr = unsafe.String(&arena[prevOff], prevLen)
+								}
+								if kl != 0 {
+									curStr = unsafe.String(&arena[kOff], kl)
+								}
+								if prevStr >= curStr {
+									strictSorted = false
+								}
+							}
+						}
+					}
+					prevPref = curPref
+					prevOff = kOff
+					prevLen = uint32(kl)
+				}
+				actual := cnt
+				if !strictSorted {
+					deduped := sortAndDedupCompactBucket(dst, arena)
+					actual = len(deduped)
+				}
+				nsRanges[nsIdx].start = uint32(outOff)
+				nsRanges[nsIdx].end = uint32(outOff + actual)
+				outOff += actual
+				inStart += cnt
+			}
+			pointCount = outOff
+			points = points[:pointCount]
+		} else {
+			// Out-of-order or interleaved namespaces: sort the tiny nsRanges
+			// table, scatter points directly into their sorted namespace
+			// buckets in O(N), and sort only buckets that are not already
+			// strictly sorted.
+			slices.SortFunc(nsRanges, func(a, b prebuiltNSRange) int {
+				return compareNamespace(a.ns, b.ns)
+			})
+			var writePosInline [40]uint32
+			var bucketSortedInline [40]bool
+			var prevPrefInline [40]uint64
+			var prevOffInline [40]uint32
+			var prevLenInline [40]uint32
+			var writePos []uint32
+			var bucketSorted []bool
+			var prevPref []uint64
+			var prevOff []uint32
+			var prevLen []uint32
+			if nsCount <= len(writePosInline) {
+				writePos = writePosInline[:nsCount]
+				bucketSorted = bucketSortedInline[:nsCount]
+				prevPref = prevPrefInline[:nsCount]
+				prevOff = prevOffInline[:nsCount]
+				prevLen = prevLenInline[:nsCount]
+			} else {
+				writePos = make([]uint32, nsCount)
+				bucketSorted = make([]bool, nsCount)
+				prevPref = make([]uint64, nsCount)
+				prevOff = make([]uint32, nsCount)
+				prevLen = make([]uint32, nsCount)
+			}
+			var cursor uint32
+			for i := 0; i < nsCount; i++ {
+				cnt := nsRanges[i].end
+				nsRanges[i].start = cursor
+				nsRanges[i].end = cursor + cnt
+				writePos[i] = cursor
+				bucketSorted[i] = true
+				cursor += cnt
+			}
+			findSortedNS := func(ns Namespace) uint32 {
+				lo, hi := 0, nsCount
+				for lo < hi {
+					mid := lo + (hi-lo)/2
+					c := compareNamespace(nsRanges[mid].ns, ns)
+					if c < 0 {
+						lo = mid + 1
+					} else if c > 0 {
+						hi = mid
+					} else {
+						return uint32(mid)
+					}
+				}
+				return 0
+			}
+			var cachedNS Namespace
+			var cachedNSIdx uint32
+			hasCached := false
+			for i := range native {
+				e := &native[i]
+				var nsIdx uint32
+				if hasCached && e.Namespace == cachedNS {
+					nsIdx = cachedNSIdx
+				} else {
+					cachedNS = e.Namespace
+					cachedNSIdx = findSortedNS(cachedNS)
+					hasCached = true
+					nsIdx = cachedNSIdx
+				}
+				k := e.Key
+				kl := len(k)
+				kOff := uint32(off)
+				var curPref uint64
+				if kl != 0 {
+					prebuiltCopyKeyBytes(arena, off, k)
+					curPref = prebuiltBytesPrefix8(k)
+					off += kl
+				}
+				pos := writePos[nsIdx]
+				points[pos] = prebuiltPoint{
+					nsIdx:  nsIdx,
+					keyOff: kOff,
+					keyLen: uint32(kl),
+				}
+				if bucketSorted[nsIdx] && pos > nsRanges[nsIdx].start {
+					pPref := prevPref[nsIdx]
+					if curPref <= pPref {
+						if curPref < pPref {
+							bucketSorted[nsIdx] = false
+						} else {
+							var prevStr, curStr string
+							if prevLen[nsIdx] != 0 {
+								prevStr = unsafe.String(&arena[prevOff[nsIdx]], prevLen[nsIdx])
+							}
+							if kl != 0 {
+								curStr = unsafe.String(&arena[kOff], kl)
+							}
+							if prevStr >= curStr {
+								bucketSorted[nsIdx] = false
+							}
+						}
+					}
+				}
+				prevPref[nsIdx] = curPref
+				prevOff[nsIdx] = kOff
+				prevLen[nsIdx] = uint32(kl)
+				writePos[nsIdx] = pos + 1
+			}
+			outOff := 0
+			for b := 0; b < nsCount; b++ {
+				s := int(nsRanges[b].start)
+				e := int(nsRanges[b].end)
+				bucket := points[s:e]
+				if !bucketSorted[b] {
+					bucket = sortAndDedupCompactBucket(bucket, arena)
+				}
+				if outOff != s {
+					copy(points[outOff:], bucket)
+				}
+				nsRanges[b].start = uint32(outOff)
+				nsRanges[b].end = uint32(outOff + len(bucket))
+				outOff += len(bucket)
+			}
+			pointCount = outOff
+			points = points[:pointCount]
+		}
+
+		if pooledPoints != nil {
+			*pooledPoints = points
+		}
+		if pooledArena != nil {
+			*pooledArena = arena
+		}
+		var pointNSKindMask uint8
+		for i := range nsRanges {
+			pointNSKindMask |= uint8(1) << nsRanges[i].ns.Kind
+		}
+		effBytes := uint64(cap(points)) * uint64(unsafe.Sizeof(prebuiltPoint{}))
+		nsBytes := uint64(len(nsRanges)) * uint64(unsafe.Sizeof(prebuiltNSRange{}))
+		hdrBytes := uint64(unsafe.Sizeof(PrebuiltEffects{}))
+		pb := &PrebuiltEffects{
+			compactPoints:   points,
+			pooledPoints:    pooledPoints,
+			pointsBucket:    ptsBucket,
+			arena:           arena,
+			pooledArena:     pooledArena,
+			arenaBucket:     arenaBucket,
+			nsRanges:        nsRanges,
+			rawCount:        rawCount,
+			pointCount:      pointCount,
+			pointNSKindMask: pointNSKindMask,
+			pointSingleNS:   len(nsRanges) == 1,
+			pointFirstNS:    nsRanges[0].ns,
+			keyBytes:        keyBytes,
+			arenaBytes:      arenaBytes,
+			effBytes:        effBytes,
+			nsBytes:         nsBytes,
+			wrapBytes:       wrapBytes,
+			hdrBytes:        hdrBytes,
+			charge:          rawCharge,
+			rawCharge:       rawCharge,
+		}
+		pb.refs.Store(1)
+		return pb, nil
+	}
+
+	namespaces := make([]Namespace, 0, nsCount)
+	for i := 0; i < nsCount && i < len(uniqueNS); i++ {
+		namespaces = append(namespaces, uniqueNS[i])
+	}
+	namespaces = append(namespaces, extraNS...)
+
 	var arena []byte
 	if keyBytes > 0 {
 		arena = make([]byte, keyBytes)
@@ -425,7 +1023,7 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 		if len(key) == 0 {
 			return ""
 		}
-		copy(arena[off:], key)
+		prebuiltCopyKeyBytes(arena, off, key)
 		part := arena[off : off+len(key)]
 		off += len(key)
 		return unsafe.String(unsafe.SliceData(part), len(part))
@@ -463,8 +1061,8 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 			ns := e.Namespace
 			var kStr string
 			if kl := len(e.Key); kl != 0 {
+				prebuiltCopyKeyBytes(arena, off, e.Key)
 				part := arena[off : off+kl]
-				copy(part, e.Key)
 				off += kl
 				kStr = unsafe.String(unsafe.SliceData(part), kl)
 			}
@@ -578,6 +1176,7 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 		pointSingleNS:   pointSingleNS,
 		pointFirstNS:    pointFirstNS,
 		keyBytes:        keyBytes,
+		arenaBytes:      keyBytes,
 		effBytes:        effBytes,
 		nsBytes:         nsBytes,
 		wrapBytes:       wrapBytes,
@@ -1115,7 +1714,7 @@ func (j *History) evictBulkPointsHead() {
 	start := j.head
 	var releaseBytes uint64
 	var lease Lease
-	if ch.external != nil {
+	if ch.prebuilt != nil {
 		releaseBytes = j.records[start].releaseBytes
 		lease = j.records[start].lease
 		j.records[start] = mutation{}
@@ -1242,7 +1841,7 @@ func (j *History) PreparePrebuiltEffects(prebuilt *PrebuiltEffects) (Prepared, e
 	if j.nextToken == ^uint64(0) {
 		return Prepared{}, errors.New("treedb: transaction history preparation identity exhausted")
 	}
-	if prebuilt == nil || len(prebuilt.effects) == 0 {
+	if prebuilt == nil || prebuilt.effectCount() == 0 {
 		return Prepared{}, nil
 	}
 	collapse := false
@@ -1255,21 +1854,31 @@ func (j *History) PreparePrebuiltEffects(prebuilt *PrebuiltEffects) (Prepared, e
 		reason = barrierByteCapacity
 	}
 	if collapse {
-		if len(prebuilt.namespaces) > len(j.records) {
+		nsCount := len(prebuilt.namespaces)
+		if prebuilt.nsRanges != nil {
+			nsCount = len(prebuilt.nsRanges)
+		}
+		if nsCount > len(j.records) {
 			return Prepared{}, ErrEffectCapacity
 		}
 		effects := j.staging[:0]
-		for _, ns := range prebuilt.namespaces {
-			effects = append(effects, effect{namespace: ns, barrier: true, barrierReason: reason})
+		if prebuilt.nsRanges != nil {
+			for i := range prebuilt.nsRanges {
+				effects = append(effects, effect{namespace: prebuilt.nsRanges[i].ns, barrier: true, barrierReason: reason})
+			}
+		} else {
+			for _, ns := range prebuilt.namespaces {
+				effects = append(effects, effect{namespace: ns, barrier: true, barrierReason: reason})
+			}
+			slices.SortFunc(effects, func(a, b effect) int {
+				return compareNamespace(a.namespace, b.namespace)
+			})
 		}
 		charge := uint64(len(effects))*uint64(unsafe.Sizeof(effect{})) + 256
 		if charge > j.maxBytes {
 			clear(effects)
 			return Prepared{}, ErrEffectCapacity
 		}
-		slices.SortFunc(effects, func(a, b effect) int {
-			return compareNamespace(a.namespace, b.namespace)
-		})
 		j.pending = preparation{effects: effects, bytes: charge}
 		j.nextToken++
 		j.pending.token = j.nextToken
@@ -1548,8 +2157,10 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 	// installation retires old records. Callers keep writer exclusion here and
 	// invoke Install outside the view-install latch; lease release may lock.
 	var pointCount int
+	totalEffects := len(j.pending.effects)
 	if j.pending.prebuilt != nil {
 		pointCount = j.pending.prebuilt.pointCount
+		totalEffects = j.pending.prebuilt.effectCount()
 	} else {
 		pointCount = len(j.pending.effects)
 		for pointCount > 0 && (j.pending.effects[pointCount-1].rangeEffect || j.pending.effects[pointCount-1].barrier) {
@@ -1557,19 +2168,19 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 		}
 	}
 	externalBulk := j.pending.prebuilt != nil && pointCount >= bulkPointChunkThreshold && len(j.bulkChunks) > 0
-	physicalNeeded := len(j.pending.effects)
+	physicalNeeded := totalEffects
 	if externalBulk {
-		physicalNeeded = 1 + (len(j.pending.effects) - pointCount)
+		physicalNeeded = 1 + (totalEffects - pointCount)
 	}
-	if j.count > 0 && (j.logicalCount+len(j.pending.effects) > len(j.records) || j.count+physicalNeeded > len(j.records) || j.bytes > j.maxBytes-j.pending.bytes || (externalBulk && j.bulkCount >= len(j.bulkChunks))) {
-		j.evictForInstall(len(j.pending.effects), physicalNeeded, j.pending.bytes, externalBulk)
+	if j.count > 0 && (j.logicalCount+totalEffects > len(j.records) || j.count+physicalNeeded > len(j.records) || j.bytes > j.maxBytes-j.pending.bytes || (externalBulk && j.bulkCount >= len(j.bulkChunks))) {
+		j.evictForInstall(totalEffects, physicalNeeded, j.pending.bytes, externalBulk)
 	}
 	recordMask := len(j.records) - 1
 	indexMask := uint32(len(j.index) - 1)
 	end := (j.head + j.count + physicalNeeded - 1) & recordMask
 	j.bytes += j.pending.bytes
 	if externalBulk {
-		// PrebuiltEffects already holds a sorted, immutable []effect slice and
+		// PrebuiltEffects already holds sorted, immutable point data and
 		// precomputed namespace metadata from off-lock construction. Retaining a
 		// reference in one ring slot + one bulkPointChunk installs and evicts
 		// large native batches in O(1) time under writer exclusion.
@@ -1580,6 +2191,10 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 		j.records[slot] = mutation{seq: seq, chunkEnd: end, indexSlot: bulkExternalSlot, bulkSlot: int32(bulkSlot)}
 		j.count++
 		j.logicalCount += pointCount
+		var external []effect
+		if pb.compactPoints == nil {
+			external = pb.effects[:pointCount]
+		}
 		j.bulkChunks[bulkSlot] = bulkPointChunk{
 			seq:         seq,
 			startSlot:   int32(slot),
@@ -1587,33 +2202,35 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 			nsKindMask:  pb.pointNSKindMask,
 			singleNS:    pb.pointSingleNS,
 			ns:          pb.pointFirstNS,
-			external:    pb.effects[:pointCount],
+			external:    external,
 			prebuilt:    pb,
 		}
 		j.bulkCount++
 		j.bulkPoints += pointCount
 		j.bulkMaxSeq = seq
-		for _, e := range j.pending.effects[pointCount:] {
-			slot := (j.head + j.count) & recordMask
-			j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
-			j.count++
-			j.logicalCount++
-			if e.barrier {
-				if e.namespace == (Namespace{}) {
-					j.barrierSeq = seq
+		if pb.compactPoints == nil {
+			for _, e := range j.pending.effects[pointCount:] {
+				slot := (j.head + j.count) & recordMask
+				j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
+				j.count++
+				j.logicalCount++
+				if e.barrier {
+					if e.namespace == (Namespace{}) {
+						j.barrierSeq = seq
+					}
+					j.rangeSeq = seq
+					switch e.barrierReason {
+					case barrierEffectCapacity:
+						j.barriers.EffectCapacity++
+					case barrierByteCapacity:
+						j.barriers.ByteCapacity++
+					case barrierLogicalReplacement:
+						j.barriers.LogicalReplacement++
+					}
+				} else if e.rangeEffect {
+					j.ranges++
+					j.rangeSeq = seq
 				}
-				j.rangeSeq = seq
-				switch e.barrierReason {
-				case barrierEffectCapacity:
-					j.barriers.EffectCapacity++
-				case barrierByteCapacity:
-					j.barriers.ByteCapacity++
-				case barrierLogicalReplacement:
-					j.barriers.LogicalReplacement++
-				}
-			} else if e.rangeEffect {
-				j.ranges++
-				j.rangeSeq = seq
 			}
 		}
 	} else if pointCount >= bulkPointChunkThreshold && len(j.bulkChunks) > 0 && j.bulkCount < len(j.bulkChunks) {
@@ -1622,12 +2239,27 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 		// O(N) hash-table inserts on install and O(N) backward-shift deletes on
 		// eviction while preserving exact point/range conflict detection via
 		// O(log N) binary search over active chunks.
+		pb := j.pending.prebuilt
+		compact := pb != nil && pb.compactPoints != nil
+		if compact {
+			pb.arenaLeaked.Store(true)
+		}
 		chunkStart := (j.head + j.count) & recordMask
-		firstNS := j.pending.effects[0].namespace
+		var firstNS Namespace
+		if compact {
+			firstNS = pb.effectAt(0).namespace
+		} else {
+			firstNS = j.pending.effects[0].namespace
+		}
 		singleNS := true
 		nsKindMask := uint8(0)
 		for i := 0; i < pointCount; i++ {
-			e := j.pending.effects[i]
+			var e effect
+			if compact {
+				e = pb.effectAt(i)
+			} else {
+				e = j.pending.effects[i]
+			}
 			slot := (j.head + j.count) & recordMask
 			j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: bulkIndexSlot}
 			j.count++
@@ -1649,35 +2281,48 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 		j.bulkCount++
 		j.bulkPoints += pointCount
 		j.bulkMaxSeq = seq
-		for _, e := range j.pending.effects[pointCount:] {
-			slot := (j.head + j.count) & recordMask
-			j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
-			j.count++
-			j.logicalCount++
-			if e.barrier {
-				if e.namespace == (Namespace{}) {
-					j.barrierSeq = seq
+		if !compact {
+			for _, e := range j.pending.effects[pointCount:] {
+				slot := (j.head + j.count) & recordMask
+				j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
+				j.count++
+				j.logicalCount++
+				if e.barrier {
+					if e.namespace == (Namespace{}) {
+						j.barrierSeq = seq
+					}
+					j.rangeSeq = seq
+					switch e.barrierReason {
+					case barrierEffectCapacity:
+						j.barriers.EffectCapacity++
+					case barrierByteCapacity:
+						j.barriers.ByteCapacity++
+					case barrierLogicalReplacement:
+						j.barriers.LogicalReplacement++
+					}
+				} else if e.rangeEffect {
+					j.ranges++
+					j.rangeSeq = seq
 				}
-				j.rangeSeq = seq
-				switch e.barrierReason {
-				case barrierEffectCapacity:
-					j.barriers.EffectCapacity++
-				case barrierByteCapacity:
-					j.barriers.ByteCapacity++
-				case barrierLogicalReplacement:
-					j.barriers.LogicalReplacement++
-				}
-			} else if e.rangeEffect {
-				j.ranges++
-				j.rangeSeq = seq
 			}
 		}
 	} else {
+		pb := j.pending.prebuilt
+		compact := pb != nil && pb.compactPoints != nil
+		if compact {
+			pb.arenaLeaked.Store(true)
+		}
 		var cachedNS Namespace
 		var cachedNSID uint16
 		var cachedNSHash uint64
 		hasCachedNS := false
-		for _, e := range j.pending.effects {
+		for idx := 0; idx < totalEffects; idx++ {
+			var e effect
+			if compact {
+				e = pb.effectAt(idx)
+			} else {
+				e = j.pending.effects[idx]
+			}
 			var nsID uint16
 			var nsHash uint64
 			if !e.barrier && !e.rangeEffect {
@@ -1831,6 +2476,33 @@ func (j *History) pointWrittenAfter(start uint64, namespace Namespace, key strin
 		if ch.singleNS && ch.ns != namespace {
 			continue
 		}
+		if ch.prebuilt != nil && ch.prebuilt.compactPoints != nil {
+			pb := ch.prebuilt
+			var nr prebuiltNSRange
+			if ch.singleNS {
+				nr = pb.nsRanges[0]
+			} else {
+				var ok bool
+				nr, ok = pb.findNSRange(namespace)
+				if !ok {
+					continue
+				}
+			}
+			pts := pb.compactPoints[nr.start:nr.end]
+			lo, hi := 0, len(pts)
+			for lo < hi {
+				mid := lo + (hi-lo)/2
+				if pb.keyAt(pts[mid]) < key {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			if lo < len(pts) && pb.keyAt(pts[lo]) == key {
+				return true
+			}
+			continue
+		}
 		if ch.external != nil {
 			effs := ch.external[:ch.pointsCount]
 			lo, hi := 0, len(effs)
@@ -1926,22 +2598,49 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 		if k < pointsEnd && j.records[(j.head+k)&mask].indexSlot == bulkExternalSlot {
 			ch := &j.bulkChunks[j.records[(j.head+k)&mask].bulkSlot]
 			if ch.nsKindMask&(uint8(1)<<namespace.Kind) != 0 && (!ch.singleNS || ch.ns == namespace) {
-				effs := ch.external[:ch.pointsCount]
-				lower, upper := 0, len(effs)
-				for lower < upper {
-					mid := lower + (upper-lower)/2
-					e := &effs[mid]
-					c := compareNamespace(e.namespace, namespace)
-					if c < 0 || c == 0 && e.key < string(lo) {
-						lower = mid + 1
+				if ch.prebuilt != nil && ch.prebuilt.compactPoints != nil {
+					pb := ch.prebuilt
+					var nr prebuiltNSRange
+					ok := true
+					if ch.singleNS {
+						nr = pb.nsRanges[0]
 					} else {
-						upper = mid
+						nr, ok = pb.findNSRange(namespace)
 					}
-				}
-				if lower < len(effs) {
-					e := &effs[lower]
-					if e.namespace == namespace && (hi == nil || e.key < string(hi)) {
-						return true
+					if ok {
+						pts := pb.compactPoints[nr.start:nr.end]
+						loStr := string(lo)
+						lower, upper := 0, len(pts)
+						for lower < upper {
+							mid := lower + (upper-lower)/2
+							if pb.keyAt(pts[mid]) < loStr {
+								lower = mid + 1
+							} else {
+								upper = mid
+							}
+						}
+						if lower < len(pts) && (hi == nil || pb.keyAt(pts[lower]) < string(hi)) {
+							return true
+						}
+					}
+				} else {
+					effs := ch.external[:ch.pointsCount]
+					lower, upper := 0, len(effs)
+					for lower < upper {
+						mid := lower + (upper-lower)/2
+						e := &effs[mid]
+						c := compareNamespace(e.namespace, namespace)
+						if c < 0 || c == 0 && e.key < string(lo) {
+							lower = mid + 1
+						} else {
+							upper = mid
+						}
+					}
+					if lower < len(effs) {
+						e := &effs[lower]
+						if e.namespace == namespace && (hi == nil || e.key < string(hi)) {
+							return true
+						}
 					}
 				}
 			}

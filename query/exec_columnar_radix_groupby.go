@@ -22,6 +22,7 @@ import (
 var (
 	errRadixFallback          = errors.New("query: radix groupby fallback")
 	errRadixPartitionTooLarge = errors.New("query: radix partition exceeds memory budget")
+	errRadixL2BudgetExceeded  = errors.New("query: radix L2 sub-split exceeds budget")
 )
 
 type radixKeyShape uint8
@@ -8674,14 +8675,14 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						_ = dictOffsets[dictLen]
 						_ = preHashes[dictLen-1]
 						for ci, cnt := range dc {
-							if cnt == 0 {
-								continue
-							}
 							if ci&4095 == 0 {
 								if err := ctx.Err(); err != nil {
 									w.syncVarCursors(cursors)
 									return err
 								}
+							}
+							if cnt == 0 {
+								continue
 							}
 							h := preHashes[ci]
 							partIdx := int(h >> shift)
@@ -8714,14 +8715,14 @@ func (cp *CompiledPlan) partitionBatchRadix(
 							dictArenaBase = unsafe.Pointer(unsafe.SliceData(dictArena))
 						}
 						for ci, cnt := range dc {
-							if cnt == 0 || (dictFilterLUT != nil && dictFilterLUT[ci] == 0) {
-								continue
-							}
 							if ci&4095 == 0 {
 								if err := ctx.Err(); err != nil {
 									w.syncVarCursors(cursors)
 									return err
 								}
+							}
+							if cnt == 0 || (dictFilterLUT != nil && dictFilterLUT[ci] == 0) {
+								continue
 							}
 							var h uint64
 							var strLen int
@@ -11037,6 +11038,22 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	}()
 
 	zeroCopyMaxSlab := chooseRadixZeroCopyMaxSlab(workers, activeParts, maxMem, store.spillTrigger)
+	if maxMem > 0 && zeroCopyMaxSlab == 0 {
+		// Compact staging can consume up to maxMem/4 (exceeding the 256 MiB
+		// zero-copy staging cap on very high worker counts); reserve actual
+		// compact-staging capacity + headroom before spilling.
+		compactStaging := int64(workers) * int64(activeParts) * int64(workerBufBytes)
+		reserve := compactStaging + maxMem/8
+		if minReserve := int64(2) * radixMaxZeroCopyWorkerBudgetBytes; reserve < minReserve {
+			reserve = minReserve
+		}
+		if maxTrigger := maxMem - reserve; maxTrigger < store.spillTrigger {
+			if maxTrigger < maxMem/2 {
+				maxTrigger = maxMem / 2
+			}
+			store.spillTrigger = maxTrigger
+		}
+	}
 
 	getWorker := func(workerID int) (*radixPhase1Worker, error) {
 		if workerID < 0 || workerID >= len(wStates) {
@@ -11509,34 +11526,58 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 				splitter.prepare(l2SubParts, estPerSub)
 				subMask := uint64(l2SubParts - 1)
 				scatErr := st.ForEachChunk(partIdx, chunkScratch, func(ch []byte) error {
-					return splitter.scatterChunk(wCtx, plan, ch, subMask)
+					if err := splitter.scatterChunk(wCtx, plan, ch, subMask); err != nil {
+						return err
+					}
+					if budget > 0 {
+						curBufMem := splitter.totalCapBytes()
+						if curBufMem > budget {
+							return errRadixL2BudgetExceeded
+						}
+						var curMaxCnt, curMaxTB int64
+						for sp := 0; sp < l2SubParts; sp++ {
+							if sc := splitter.counts[sp]; sc > curMaxCnt {
+								curMaxCnt = sc
+								curMaxTB = int64(len(splitter.bufs[sp]))
+							}
+						}
+						if curMaxCnt > 0 {
+							canSubZC := plan.hasStrKey && uint64(curMaxTB) <= math.MaxUint32
+							if curBufMem+plan.worstCasePhase2TableBytes(curMaxCnt, curMaxTB, canSubZC) > budget {
+								return errRadixL2BudgetExceeded
+							}
+						}
+					}
+					return nil
 				})
-				if scatErr != nil {
+				if scatErr != nil && !errors.Is(scatErr, errRadixL2BudgetExceeded) {
 					splitter.shrinkIfOversized(radixMaxRetainedL2SubBufBytes)
 					st.ReleasePartition(partIdx)
 					return scatErr
 				}
 
-				subBufMem := splitter.totalCapBytes()
-				canRunL2 := true
-				var maxSubCnt, maxSubTB int64
-				for sp := 0; sp < l2SubParts; sp++ {
-					sc := splitter.counts[sp]
-					if sc == 0 {
-						continue
-					}
-					sbLen := int64(len(splitter.bufs[sp]))
-					if sc > maxSubCnt {
-						maxSubCnt = sc
-					}
-					if sbLen > maxSubTB {
-						maxSubTB = sbLen
-					}
-					if budget > 0 {
-						canSubZC := plan.hasStrKey && uint64(sbLen) <= math.MaxUint32
-						if subBufMem+plan.worstCasePhase2TableBytes(sc, sbLen, canSubZC) > budget {
-							canRunL2 = false
-							break
+				canRunL2 := scatErr == nil
+				var subBufMem, maxSubCnt, maxSubTB int64
+				if canRunL2 {
+					subBufMem = splitter.totalCapBytes()
+					for sp := 0; sp < l2SubParts; sp++ {
+						sc := splitter.counts[sp]
+						if sc == 0 {
+							continue
+						}
+						sbLen := int64(len(splitter.bufs[sp]))
+						if sc > maxSubCnt {
+							maxSubCnt = sc
+						}
+						if sbLen > maxSubTB {
+							maxSubTB = sbLen
+						}
+						if budget > 0 {
+							canSubZC := plan.hasStrKey && uint64(sbLen) <= math.MaxUint32
+							if subBufMem+plan.worstCasePhase2TableBytes(sc, sbLen, canSubZC) > budget {
+								canRunL2 = false
+								break
+							}
 						}
 					}
 				}

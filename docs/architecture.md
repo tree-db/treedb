@@ -208,8 +208,10 @@ parent and reader references remain distinct physical edges.
 Store inputs describe their actual accepted logical postimage. A constant-size
 pre-compaction summary survives ordinary batch and cache backend-bypass routes;
 existing physical flushes retain their physical semantics. Raw or mixed input
-remains unqualified. Combiner input binds to a validated owned key copy because
-the queue can survive the caller's stop result. Exact floor metadata follows the
+remains unqualified. Flat-combiner callers block synchronously until the active
+leader completes or drains their request before returning, so borrowed caller
+keys, values, and producer inputs remain valid through publication without
+per-op copying or surviving past return. Exact floor metadata follows the
 same ordinary Write or WriteSync route without changing its ACK boundary.
 
 This ordinary prerequisite exports no Request, Capture, protected-floor issuer

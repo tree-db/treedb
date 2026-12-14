@@ -321,10 +321,14 @@ type DB struct {
 	maintenanceMu                   sync.Mutex
 	stableIndexCaptures             atomic.Int64
 	durableCandidateIndexCaptures   atomic.Int64
-	combineMu                       sync.RWMutex
-	combineReqCh                    chan *commitCombineReq
-	combineStopCh                   chan struct{}
-	combineDoneCh                   chan struct{}
+	combineMu                       sync.Mutex
+	combineCond                     *sync.Cond
+	combineActive                   bool
+	combineClosing                  bool
+	combineLeaderActive             bool
+	combineQueueCap                 int
+	combineQueue                    []*commitCombineReq
+	combineQueueHead                int
 	vacuumInProgress                atomic.Bool
 	// initializedThisOpen distinguishes a new index from a recovered index
 	// with an unusable alternate slot. Immutable after Open.
@@ -4195,6 +4199,10 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 	db.drainOneShotReadCache()
 	db.mvccAdmission.Close()
 	db.maintenanceMu.Unlock()
+	// Stop and drain the flat commit combiner before acquiring writeMu or
+	// teardownMu so an active leader executing applyCombinedBatch cannot block
+	// behind Close() on teardownMu.RLock()/writeMu.Lock().
+	db.stopCommitCombiner()
 	// Wait for every already-admitted writer to finish constructing and handing
 	// off its immutable root candidate.
 	db.writeMu.Lock()

@@ -13,12 +13,14 @@ import (
 )
 
 const (
-	collectionBatchBSONColumnarInnerVersion = uint16(1)
-	collectionBatchBSONColumnarMaxFields    = 256
-	collectionBatchBSONColumnarMaxColCap    = 4 << 20
-	collectionBatchBSONColumnarMaxBodyCap   = 16 << 20
-	collectionBatchBSONColumnarRingMaxBytes = 6 << 20
-	collectionBatchColumnarZstdWindowSize   = 32 << 10
+	collectionBatchBSONColumnarInnerVersion       = uint16(1)
+	collectionBatchBSONColumnarMaxFields          = 256
+	collectionBatchBSONColumnarMaxColCap          = 4 << 20
+	collectionBatchBSONColumnarMaxBodyCap         = 16 << 20
+	collectionBatchBSONColumnarMaxCompCap         = 16 << 20
+	collectionBatchBSONColumnarRingMaxBytes       = 12 << 20
+	collectionBatchBSONColumnarWorkerRingMaxBytes = 4 << 20
+	collectionBatchColumnarZstdWindowSize         = 32 << 10
 )
 
 const (
@@ -44,6 +46,10 @@ const (
 	bsonOpGeneric uint8 = iota
 	bsonOpHdr8String
 	bsonOpHdr9String
+	bsonOpHdr9String8to15
+	bsonOpHdr16String
+	bsonOpHdr8Subdoc
+	bsonOpHdr9Subdoc
 	bsonOpHdr8Fixed8
 	bsonOpHdr8Fixed4
 	bsonOpHdr8Fixed1
@@ -66,20 +72,22 @@ var collectionBatchColumnarZstdEncPool = sync.Pool{
 	},
 }
 
-// bsonColumnarFieldSpec holds hot per-column metadata packed tightly (40 bytes)
+// bsonColumnarFieldSpec holds hot per-column metadata packed tightly (48 bytes)
 // for the inner document-extraction loop.
 type bsonColumnarFieldSpec struct {
-	hdrLo    uint64 // little-endian first min(8, hdrLen) bytes of hdr
-	hdrHi    uint64 // little-endian bytes 8..min(16, hdrLen) of hdr (low byte when hdrLen == 9)
-	hdrMask  uint64 // bitmask for hdrLo (hdrLen <= 8) or hdrHi (9 <= hdrLen <= 16)
-	hdrLen   uint32 // len(hdr) == 1 + len(key)
-	minCheck uint32 // minimum remaining doc bytes required at start of this field
-	runEnd   uint16 // last consecutive column index sharing the same specialized string op
-	hdrMode  uint8
-	kind     uint8
-	op       uint8
-	width    int8 // >= 0 for fixed-width types, -1 for varlen types
-	typ      byte
+	hdrLo       uint64 // little-endian first min(8, hdrLen) bytes of hdr
+	hdrHi       uint64 // little-endian bytes 8..min(16, hdrLen); for bsonOpHdr9String8to15: byte(hdr[8]) | (uint64(expLen)<<8)
+	hdrMask     uint64 // bitmask for hdrLo (hdrLen <= 8) or hdrHi (9 <= hdrLen <= 16)
+	hdrLen      uint32 // len(hdr) == 1 + len(key)
+	minCheck    uint32 // minimum remaining doc bytes required at start of this field
+	runExpBytes uint32 // for bsonOpHdr9String8to15: sum of (13+expLen) from this col through runEnd
+	runEnd      uint16 // last consecutive column index sharing the same specialized string op
+	expLen      uint16 // expected string byte length (incl. NUL) from doc0 for bsonOpHdr9String8to15
+	hdrMode     uint8
+	kind        uint8
+	op          uint8
+	width       int8 // >= 0 for fixed-width types, -1 for varlen types
+	typ         byte
 }
 
 // bsonColumnarFieldCold holds cold schema metadata used only during schema
@@ -157,12 +165,16 @@ func makeBSONColumnarFieldSpec(typ byte, width int8, firstLen int, hdr []byte) (
 }
 
 type bsonColumnarEncodeScratch struct {
-	specs     []bsonColumnarFieldSpec
-	coldSpecs []bsonColumnarFieldCold
-	cols      [][]byte
-	maxCols   int
-	idsCol    []byte
-	body      []byte
+	specs         []bsonColumnarFieldSpec
+	coldSpecs     []bsonColumnarFieldCold
+	cols          [][]byte
+	maxCols       int
+	colArena      []byte
+	learnedPerDoc []int
+	learnedCols   int
+	idsCol        []byte
+	body          []byte
+	compBuf       []byte
 
 	wg            sync.WaitGroup
 	workerFn      func()
@@ -175,7 +187,7 @@ type bsonColumnarEncodeScratch struct {
 	workerOK      bool
 
 	copyBody     []byte
-	copyShards   [4]*bsonColumnarEncodeScratch
+	copyShards   [8]*bsonColumnarEncodeScratch
 	copyNShards  int
 	copyStartCol int
 	copyEndCol   int
@@ -206,11 +218,27 @@ var bsonColumnarScratchRing = make(chan *bsonColumnarEncodeScratch, 16)
 var bsonColumnarScratchPool = sync.Pool{
 	New: func() any {
 		s := &bsonColumnarEncodeScratch{
-			specs:     make([]bsonColumnarFieldSpec, 0, 64),
-			coldSpecs: make([]bsonColumnarFieldCold, 0, 64),
-			cols:      make([][]byte, 0, 64),
-			idsCol:    make([]byte, 0, 64<<10),
-			body:      make([]byte, 0, 256<<10),
+			specs:         make([]bsonColumnarFieldSpec, 0, 64),
+			coldSpecs:     make([]bsonColumnarFieldCold, 0, 64),
+			cols:          make([][]byte, 0, 64),
+			learnedPerDoc: make([]int, 0, 64),
+			idsCol:        make([]byte, 0, 64<<10),
+			body:          make([]byte, 0, 256<<10),
+		}
+		s.workerFn = s.runWorker
+		s.copyFn = s.runCopyWorker
+		return s
+	},
+}
+
+var bsonColumnarWorkerRing = make(chan *bsonColumnarEncodeScratch, 24)
+
+var bsonColumnarWorkerPool = sync.Pool{
+	New: func() any {
+		s := &bsonColumnarEncodeScratch{
+			cols:          make([][]byte, 0, 64),
+			learnedPerDoc: make([]int, 0, 64),
+			idsCol:        make([]byte, 0, 16<<10),
 		}
 		s.workerFn = s.runWorker
 		s.copyFn = s.runCopyWorker
@@ -227,13 +255,21 @@ func acquireBSONColumnarScratch() *bsonColumnarEncodeScratch {
 	}
 }
 
-func releaseBSONColumnarScratch(s *bsonColumnarEncodeScratch) {
-	if s == nil {
-		return
+func acquireBSONColumnarWorkerScratch() *bsonColumnarEncodeScratch {
+	select {
+	case s := <-bsonColumnarWorkerRing:
+		return s
+	default:
+		return bsonColumnarWorkerPool.Get().(*bsonColumnarEncodeScratch)
 	}
+}
+
+func resetBSONColumnarScratchCommon(s *bsonColumnarEncodeScratch) int {
 	s.specs = s.specs[:0]
-	clear(s.coldSpecs[:cap(s.coldSpecs)])
-	s.coldSpecs = s.coldSpecs[:0]
+	if cap(s.coldSpecs) > 0 {
+		clear(s.coldSpecs[:cap(s.coldSpecs)])
+		s.coldSpecs = s.coldSpecs[:0]
+	}
 	s.workSpecs = nil
 	s.workColdSpecs = nil
 	s.workSlice = nil
@@ -241,22 +277,23 @@ func releaseBSONColumnarScratch(s *bsonColumnarEncodeScratch) {
 	s.workBudget = 0
 	s.workerOK = false
 	s.copyBody = nil
-	s.copyShards = [4]*bsonColumnarEncodeScratch{}
+	s.copyShards = [8]*bsonColumnarEncodeScratch{}
 	s.copyNShards = 0
 	s.copyStartCol = 0
 	s.copyEndCol = 0
 	s.copyOff = 0
-	retained := 0
 	if s.maxCols > 0 {
-		cols := s.cols[:s.maxCols]
-		for i := range cols {
-			if cap(cols[i]) > collectionBatchBSONColumnarMaxColCap {
-				cols[i] = nil
-			} else {
-				cols[i] = cols[i][:0]
-				retained += cap(cols[i])
-			}
-		}
+		clear(s.cols[:s.maxCols])
+		s.cols = s.cols[:0]
+		s.maxCols = 0
+	}
+	retained := 0
+	if cap(s.colArena) > collectionBatchBSONColumnarMaxBodyCap {
+		s.colArena = nil
+		s.learnedCols = 0
+	} else {
+		s.colArena = s.colArena[:0]
+		retained += cap(s.colArena)
 	}
 	if cap(s.idsCol) > collectionBatchBSONColumnarMaxColCap {
 		s.idsCol = nil
@@ -264,11 +301,25 @@ func releaseBSONColumnarScratch(s *bsonColumnarEncodeScratch) {
 		s.idsCol = s.idsCol[:0]
 		retained += cap(s.idsCol)
 	}
+	return retained
+}
+
+func releaseBSONColumnarScratch(s *bsonColumnarEncodeScratch) {
+	if s == nil {
+		return
+	}
+	retained := resetBSONColumnarScratchCommon(s)
 	if cap(s.body) > collectionBatchBSONColumnarMaxBodyCap {
 		s.body = nil
 	} else {
 		s.body = s.body[:0]
 		retained += cap(s.body)
+	}
+	if cap(s.compBuf) > collectionBatchBSONColumnarMaxCompCap {
+		s.compBuf = nil
+	} else {
+		s.compBuf = s.compBuf[:0]
+		retained += cap(s.compBuf)
 	}
 	if retained <= collectionBatchBSONColumnarRingMaxBytes {
 		select {
@@ -278,6 +329,23 @@ func releaseBSONColumnarScratch(s *bsonColumnarEncodeScratch) {
 		}
 	}
 	bsonColumnarScratchPool.Put(s)
+}
+
+func releaseBSONColumnarWorkerScratch(s *bsonColumnarEncodeScratch) {
+	if s == nil {
+		return
+	}
+	retained := resetBSONColumnarScratchCommon(s)
+	s.body = nil
+	s.compBuf = nil
+	if retained <= collectionBatchBSONColumnarWorkerRingMaxBytes {
+		select {
+		case bsonColumnarWorkerRing <- s:
+			return
+		default:
+		}
+	}
+	bsonColumnarWorkerPool.Put(s)
 }
 
 func loadU64LE(p unsafe.Pointer) uint64 {
@@ -450,6 +518,8 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec, coldDst [
 			switch sp.kind {
 			case bsonColKindString:
 				sp.op = bsonOpHdr8String
+			case bsonColKindSubdoc:
+				sp.op = bsonOpHdr8Subdoc
 			case bsonColKindFixed8:
 				sp.op = bsonOpHdr8Fixed8
 			case bsonColKindFixed4:
@@ -463,21 +533,41 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec, coldDst [
 			if sp.minCheck < 9 {
 				sp.minCheck = 9
 			}
-			if sp.kind == bsonColKindString {
-				sp.op = bsonOpHdr9String
+			switch sp.kind {
+			case bsonColKindString:
+				expL := coldSpecs[c].firstLen - 1
+				if expL >= 8 && expL <= 15 {
+					sp.op = bsonOpHdr9String8to15
+					sp.expLen = uint16(expL)
+					sp.hdrHi = uint64(byte(sp.hdrHi)) | (uint64(expL) << 8)
+				} else {
+					sp.op = bsonOpHdr9String
+				}
+			case bsonColKindSubdoc:
+				sp.op = bsonOpHdr9Subdoc
 			}
 		case bsonHdrMode16:
 			if sp.minCheck < 16 {
 				sp.minCheck = 16
 			}
-			if sp.kind == bsonColKindFixed8 {
+			switch sp.kind {
+			case bsonColKindFixed8:
 				sp.op = bsonOpHdr16Fixed8
+			case bsonColKindString:
+				sp.op = bsonOpHdr16String
 			}
 		}
-		if c < len(specs)-1 && specs[c+1].op == sp.op && (sp.op == bsonOpHdr9String || sp.op == bsonOpHdr8String) {
+		if c < len(specs)-1 && specs[c+1].op == sp.op &&
+			((sp.op == bsonOpHdr9String8to15 && specs[c+1].expLen == sp.expLen) || sp.op == bsonOpHdr9String || sp.op == bsonOpHdr8String) {
 			sp.runEnd = specs[c+1].runEnd
+			if sp.op == bsonOpHdr9String8to15 {
+				sp.runExpBytes = uint32(13+int(sp.expLen)) + specs[c+1].runExpBytes
+			}
 		} else {
 			sp.runEnd = uint16(c)
+			if sp.op == bsonOpHdr9String8to15 {
+				sp.runExpBytes = uint32(13 + int(sp.expLen))
+			}
 		}
 	}
 	return specs, coldSpecs, 5 + minRem, true
@@ -510,18 +600,116 @@ func appendBSONColumnarIDSlow(idBuf []byte, pos int, id []byte) ([]byte, int) {
 	return col[:cap(col)], len(col)
 }
 
+type bsonHdr9FastEntry struct {
+	hdrLo uint64
+	hdrHi uint64
+	base  unsafe.Pointer
+}
+
+//go:noinline
+func extractBSONHdr9Uniform11Run(docPtr unsafe.Pointer, entries []bsonHdr9FastEntry, runPos uintptr) int {
+	for k := range entries {
+		e := &entries[k]
+		w0 := loadU64LE(docPtr)
+		w1 := loadU64LE(unsafe.Add(docPtr, 8))
+		w2 := loadU64LE(unsafe.Add(docPtr, 16))
+		if (w0^e.hdrLo)|((w1&0x0000_00ff_ffff_ffff)^e.hdrHi)|(w2>>56) != 0 {
+			return k
+		}
+		dstPtr := unsafe.Add(e.base, runPos)
+		storeU32LE(dstPtr, 11|uint32((w1>>32)&0xffffff00))
+		storeU64LE(unsafe.Add(dstPtr, 4), w2)
+		docPtr = unsafe.Add(docPtr, 24)
+	}
+	return len(entries)
+}
+
+//go:noinline
+func extractBSONHdr9Uniform8to10Run(docPtr unsafe.Pointer, entries []bsonHdr9FastEntry, runPos uintptr, expL int) int {
+	step := uintptr(13 + expL)
+	hiOff := uintptr(5 + expL)
+	dstHiOff := uintptr(expL - 7)
+	lenPrefix := uint32(expL)
+	for k := range entries {
+		e := &entries[k]
+		w0 := loadU64LE(docPtr)
+		w1 := loadU64LE(unsafe.Add(docPtr, 8))
+		vHi := loadU64LE(unsafe.Add(docPtr, hiOff))
+		if (w0^e.hdrLo)|((w1&0x0000_00ff_ffff_ffff)^e.hdrHi)|(vHi>>56) != 0 {
+			return k
+		}
+		dstPtr := unsafe.Add(e.base, runPos)
+		storeU32LE(dstPtr, lenPrefix|uint32((w1>>32)&0xffffff00))
+		storeU64LE(unsafe.Add(dstPtr, dstHiOff), vHi)
+		docPtr = unsafe.Add(docPtr, step)
+	}
+	return len(entries)
+}
+
+//go:noinline
+func extractBSONHdr9Uniform12to15Run(docPtr unsafe.Pointer, entries []bsonHdr9FastEntry, runPos uintptr, expL int) int {
+	step := uintptr(13 + expL)
+	hiOff := uintptr(5 + expL)
+	dstHiOff := uintptr(expL - 7)
+	lenPrefix := uint64(expL)
+	for k := range entries {
+		e := &entries[k]
+		w0 := loadU64LE(docPtr)
+		w1 := loadU64LE(unsafe.Add(docPtr, 8))
+		w2 := loadU64LE(unsafe.Add(docPtr, 16))
+		vHi := loadU64LE(unsafe.Add(docPtr, hiOff))
+		if (w0^e.hdrLo)|((w1&0x0000_00ff_ffff_ffff)^e.hdrHi)|(vHi>>56) != 0 {
+			return k
+		}
+		dstPtr := unsafe.Add(e.base, runPos)
+		storeU64LE(dstPtr, lenPrefix|((w1>>32)&0xffffff00)|(w2<<32))
+		storeU64LE(unsafe.Add(dstPtr, dstHiOff), vHi)
+		docPtr = unsafe.Add(docPtr, step)
+	}
+	return len(entries)
+}
+
+func copyBSONColumnarShortBytes(valDst, srcPtr unsafe.Pointer, l int) {
+	if l <= 16 {
+		if l >= 8 {
+			storeU64LE(valDst, loadU64LE(srcPtr))
+			storeU64LE(unsafe.Add(valDst, l-8), loadU64LE(unsafe.Add(srcPtr, l-8)))
+			return
+		}
+		if l >= 4 {
+			storeU32LE(valDst, loadU32LE(srcPtr))
+			storeU32LE(unsafe.Add(valDst, l-4), loadU32LE(unsafe.Add(srcPtr, l-4)))
+			return
+		}
+		*(*byte)(valDst) = *(*byte)(srcPtr)
+		if l >= 2 {
+			*(*byte)(unsafe.Add(valDst, 1)) = *(*byte)(unsafe.Add(srcPtr, 1))
+			if l == 3 {
+				*(*byte)(unsafe.Add(valDst, 2)) = *(*byte)(unsafe.Add(srcPtr, 2))
+			}
+		}
+		return
+	}
+	if l <= 32 {
+		storeU64LE(valDst, loadU64LE(srcPtr))
+		storeU64LE(unsafe.Add(valDst, 8), loadU64LE(unsafe.Add(srcPtr, 8)))
+		storeU64LE(unsafe.Add(valDst, l-16), loadU64LE(unsafe.Add(srcPtr, l-16)))
+		storeU64LE(unsafe.Add(valDst, l-8), loadU64LE(unsafe.Add(srcPtr, l-8)))
+		return
+	}
+	copy(unsafe.Slice((*byte)(valDst), l), unsafe.Slice((*byte)(srcPtr), l))
+}
+
 type bsonColCursor struct {
 	base unsafe.Pointer
-	cap  int
-	pos  int
+	pos  uint32
+	cap  uint32
 }
 
 func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumnarFieldSpec, coldSpecs []bsonColumnarFieldCold, slice []CollectionDocument, doc0Len, budget int) bool {
 	ncols := len(specs)
 	if cap(dst.cols) < ncols {
-		newCols := make([][]byte, ncols)
-		copy(newCols, dst.cols[:dst.maxCols])
-		dst.cols = newCols
+		dst.cols = make([][]byte, ncols)
 	} else {
 		dst.cols = dst.cols[:ncols]
 	}
@@ -533,82 +721,237 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 	if nSlice == 0 {
 		dst.idsCol = dst.idsCol[:0]
 		for c := 0; c < ncols; c++ {
-			cols[c] = cols[c][:0]
+			cols[c] = nil
 		}
 		return true
 	}
+
+	if dst.learnedCols != ncols {
+		if cap(dst.learnedPerDoc) < ncols {
+			dst.learnedPerDoc = make([]int, ncols)
+		} else {
+			dst.learnedPerDoc = dst.learnedPerDoc[:ncols]
+			clear(dst.learnedPerDoc)
+		}
+		dst.learnedCols = ncols
+	}
+	learned := dst.learnedPerDoc
 
 	avgDocLen := budget / nSlice
 	if doc0Len < 1 {
 		doc0Len = 1
 	}
 
-	// Pre-size columns cleanly:
-	// - Fixed-width columns get exact length nSlice*w (zero cap checks / header writes in loop).
-	// - Variable-length columns retain their learned capacity across calls (never shrunk) and
-	//   cold-allocate with avgDocLen/doc0Len scaling + slack to prevent growslice reallocations.
+	// Pre-size columns inside a single contiguous cache-set-colored arena:
+	// - Eliminates per-column large-object 8 KiB page alignment (which caused
+	//   all uniform columns to alias the same L1d cache sets).
+	// - Avoids oversized 2x + nSlice*16 cold-start allocation churn while
+	//   learning true per-doc sizes on any column whose doc0 was unusually tiny.
 	var cur [collectionBatchBSONColumnarMaxFields]bsonColCursor
-	varlenBudget := budget*2 + nSlice*ncols*16
+	var colSizes [collectionBatchBSONColumnarMaxFields]int
+	var colOffsets [collectionBatchBSONColumnarMaxFields]int
+	var runUniform [collectionBatchBSONColumnarMaxFields]bool
+	var fastHdr9 [collectionBatchBSONColumnarMaxFields]bsonHdr9FastEntry
+	varlenBudget := budget + budget/2 + nSlice*ncols*2
 	if varlenBudget > collectionBatchBSONColumnarMaxBodyCap {
 		varlenBudget = collectionBatchBSONColumnarMaxBodyCap
 	}
+	var learnedWant [collectionBatchBSONColumnarMaxFields]int
+	var firstWant [collectionBatchBSONColumnarMaxFields]int
+	var learnedTotal uint64
 	for c := 0; c < ncols; c++ {
 		if w := int(specs[c].width); w >= 0 {
-			exact := nSlice * w
-			if exact == 0 {
-				cols[c] = cols[c][:0]
-				continue
-			}
-			if cap(cols[c]) < exact {
-				cols[c] = make([]byte, exact)
-			} else {
-				cols[c] = cols[c][:exact]
-			}
-			cur[c] = bsonColCursor{
-				base: unsafe.Pointer(unsafe.SliceData(cols[c])),
-				cap:  exact,
-			}
+			colSizes[c] = nSlice * w
 			continue
+		}
+		if lp := learned[c]; lp > 0 {
+			estU64 := uint64(nSlice) * uint64(lp)
+			estU64 = estU64 + estU64/4 + 256
+			if estU64 > collectionBatchBSONColumnarMaxColCap {
+				estU64 = collectionBatchBSONColumnarMaxColCap
+			}
+			est := int(estU64)
+			if est < 64 {
+				est = 64
+			}
+			learnedWant[c] = est
+			learnedTotal += uint64(est)
 		}
 		fl := coldSpecs[c].firstLen
 		if fl < 1 {
 			fl = 1
 		}
-		est := nSlice * fl
-		if avgDocLen > doc0Len {
-			est = (est/doc0Len)*avgDocLen + (est%doc0Len)*avgDocLen/doc0Len
+		estU64 := uint64(nSlice) * uint64(fl)
+		if learned[c] == 0 && avgDocLen > doc0Len {
+			estU64 = (estU64/uint64(doc0Len))*uint64(avgDocLen) + (estU64%uint64(doc0Len))*uint64(avgDocLen)/uint64(doc0Len)
 		}
-		est = est*2 + nSlice*16
-		if est > varlenBudget {
-			est = varlenBudget
+		estU64 = estU64 + estU64/4 + 256
+		if estU64 > collectionBatchBSONColumnarMaxColCap {
+			estU64 = collectionBatchBSONColumnarMaxColCap
 		}
-		if est > collectionBatchBSONColumnarMaxColCap {
-			est = collectionBatchBSONColumnarMaxColCap
-		}
+		est := int(estU64)
 		if est < 64 {
 			est = 64
 		}
-		if cap(cols[c]) < est {
-			cols[c] = make([]byte, est)
-			if varlenBudget > est {
-				varlenBudget -= est
-			} else {
-				varlenBudget = 0
+		firstWant[c] = est
+	}
+	// Pass 1: reserve budget for columns with observed learnedPerDoc sizes first
+	// (scaling proportionally if total exceeds varlenBudget) so an early outlier
+	// doc0 field cannot starve later columns.
+	remBudget := varlenBudget
+	learnedBudget := remBudget
+	var extraTotal uint64
+	for c := 0; c < ncols; c++ {
+		if specs[c].width < 0 {
+			sz := 0
+			if lw := learnedWant[c]; lw > 0 {
+				sz = lw
+				if learnedTotal > uint64(learnedBudget) {
+					if learnedBudget > 0 {
+						sz = int((uint64(sz) * uint64(learnedBudget)) / learnedTotal)
+					} else {
+						sz = 0
+					}
+				}
+				if sz > remBudget {
+					sz = remBudget
+				}
+				if sz < 64 {
+					sz = 64
+				}
+				if remBudget > sz {
+					remBudget -= sz
+				} else {
+					remBudget = 0
+				}
 			}
-		} else {
-			cols[c] = cols[c][:cap(cols[c])]
+			colSizes[c] = sz
+			if firstWant[c] > sz {
+				extraTotal += uint64(firstWant[c] - sz)
+			}
 		}
-		cur[c] = bsonColCursor{
-			base: unsafe.Pointer(unsafe.SliceData(cols[c])),
-			cap:  len(cols[c]),
+	}
+	// Pass 2: distribute remaining budget proportionally across unlearned
+	// columns and discretionary firstLen headroom.
+	extraRem := remBudget
+	for c := 0; c < ncols; c++ {
+		if specs[c].width < 0 {
+			base := colSizes[c]
+			if firstWant[c] > base {
+				add := firstWant[c] - base
+				if extraTotal > uint64(extraRem) {
+					if extraRem > 0 {
+						add = int((uint64(add) * uint64(extraRem)) / extraTotal)
+					} else {
+						add = 0
+					}
+				}
+				if add > remBudget {
+					add = remBudget
+				}
+				if remBudget > add {
+					remBudget -= add
+				} else {
+					remBudget = 0
+				}
+				base += add
+			}
+			if base < 64 {
+				base = 64
+			}
+			colSizes[c] = base
+		}
+	}
+	unpaddedTotal := 0
+	arenaOff := 0
+	prevOff := -1
+	for c := 0; c < ncols; c++ {
+		sz := colSizes[c]
+		if sz == 0 {
+			continue
+		}
+		unpaddedTotal += sz
+		arenaOff = (arenaOff + 63) &^ 63
+		if prevOff >= 0 && ((arenaOff-prevOff)&4095) == 0 {
+			arenaOff += 64
+		}
+		colOffsets[c] = arenaOff
+		prevOff = arenaOff
+		arenaOff += sz
+	}
+	if unpaddedTotal <= collectionBatchBSONColumnarMaxBodyCap && arenaOff > collectionBatchBSONColumnarMaxBodyCap {
+		// Optional alignment/anti-4K-alias padding crossed the release retention
+		// cap; pack tightly so the arena remains retainable across calls.
+		arenaOff = 0
+		for c := 0; c < ncols; c++ {
+			sz := colSizes[c]
+			if sz == 0 {
+				continue
+			}
+			colOffsets[c] = arenaOff
+			arenaOff += sz
+		}
+	}
+	for c := 0; c < ncols; c++ {
+		if specs[c].op == bsonOpHdr9String8to15 {
+			endC := int(specs[c].runEnd)
+			needTotal := nSlice * (1 + int(specs[c].expLen))
+			okCap := true
+			for k := c; k <= endC; k++ {
+				if colSizes[k] < needTotal {
+					okCap = false
+					break
+				}
+			}
+			runUniform[c] = okCap
+			c = endC
+		}
+	}
+	if arenaOff > 0 {
+		if cap(dst.colArena) < arenaOff {
+			dst.colArena = make([]byte, arenaOff)
+		} else {
+			dst.colArena = dst.colArena[:arenaOff]
+		}
+		arena := dst.colArena
+		for c := 0; c < ncols; c++ {
+			sz := colSizes[c]
+			if sz == 0 {
+				cols[c] = nil
+				continue
+			}
+			off := colOffsets[c]
+			sCol := arena[off : off+sz : off+sz]
+			cols[c] = sCol
+			cur[c] = bsonColCursor{
+				base: unsafe.Pointer(unsafe.SliceData(sCol)),
+				cap:  uint32(sz),
+			}
+		}
+	} else {
+		for c := 0; c < ncols; c++ {
+			cols[c] = nil
+		}
+	}
+	for c := 0; c < ncols; c++ {
+		if runUniform[c] {
+			endC := int(specs[c].runEnd)
+			for k := c; k <= endC; k++ {
+				fastHdr9[k] = bsonHdr9FastEntry{
+					hdrLo: specs[k].hdrLo,
+					hdrHi: specs[k].hdrHi,
+					base:  cur[k].base,
+				}
+			}
+			c = endC
 		}
 	}
 
-	idUnit := len(slice[0].ID) + 2
-	if len(slice[nSlice-1].ID)+2 > idUnit {
-		idUnit = len(slice[nSlice-1].ID) + 2
+	idUnit := len(slice[0].ID) + 1
+	if len(slice[nSlice-1].ID)+1 > idUnit {
+		idUnit = len(slice[nSlice-1].ID) + 1
 	}
-	estIDs := nSlice*idUnit + nSlice*4
+	estIDs := nSlice*idUnit + nSlice/4 + 256
 	if estIDs > collectionBatchBSONColumnarMaxColCap {
 		estIDs = collectionBatchBSONColumnarMaxColCap
 	}
@@ -634,20 +977,28 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 		idLen := len(id)
 		if idLen < 128 && idCap-idPos >= 1+idLen {
 			dstPtr := unsafe.Add(idBase, idPos)
-			*(*byte)(dstPtr) = byte(idLen)
-			if idLen > 0 {
-				valDst := unsafe.Add(dstPtr, 1)
+			if idLen >= 8 && idLen <= 15 {
 				idSrc := unsafe.Pointer(unsafe.SliceData(id))
-				if idLen >= 8 && idLen <= 16 {
-					storeU64LE(valDst, loadU64LE(idSrc))
-					storeU64LE(unsafe.Add(valDst, idLen-8), loadU64LE(unsafe.Add(idSrc, idLen-8)))
-				} else if idLen > 16 && idLen <= 32 {
-					storeU64LE(valDst, loadU64LE(idSrc))
-					storeU64LE(unsafe.Add(valDst, 8), loadU64LE(unsafe.Add(idSrc, 8)))
-					storeU64LE(unsafe.Add(valDst, idLen-16), loadU64LE(unsafe.Add(idSrc, idLen-16)))
-					storeU64LE(unsafe.Add(valDst, idLen-8), loadU64LE(unsafe.Add(idSrc, idLen-8)))
-				} else {
-					copy(unsafe.Slice((*byte)(valDst), idLen), id)
+				storeU64LE(dstPtr, uint64(idLen)|(loadU64LE(idSrc)<<8))
+				storeU64LE(unsafe.Add(dstPtr, idLen-7), loadU64LE(unsafe.Add(idSrc, idLen-8)))
+			} else if idLen == 16 {
+				idSrc := unsafe.Pointer(unsafe.SliceData(id))
+				*(*byte)(dstPtr) = 16
+				valDst := unsafe.Add(dstPtr, 1)
+				storeU64LE(valDst, loadU64LE(idSrc))
+				storeU64LE(unsafe.Add(valDst, 8), loadU64LE(unsafe.Add(idSrc, 8)))
+			} else if idLen > 16 && idLen <= 32 {
+				idSrc := unsafe.Pointer(unsafe.SliceData(id))
+				*(*byte)(dstPtr) = byte(idLen)
+				valDst := unsafe.Add(dstPtr, 1)
+				storeU64LE(valDst, loadU64LE(idSrc))
+				storeU64LE(unsafe.Add(valDst, 8), loadU64LE(unsafe.Add(idSrc, 8)))
+				storeU64LE(unsafe.Add(valDst, idLen-16), loadU64LE(unsafe.Add(idSrc, idLen-16)))
+				storeU64LE(unsafe.Add(valDst, idLen-8), loadU64LE(unsafe.Add(idSrc, idLen-8)))
+			} else {
+				*(*byte)(dstPtr) = byte(idLen)
+				if idLen > 0 {
+					copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), unsafe.Pointer(unsafe.SliceData(id)), idLen)
 				}
 			}
 			idPos += 1 + idLen
@@ -671,17 +1022,64 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 		p := 4
 		e := bn - 1
 
-		for c := 0; c < ncols; c++ {
-			sp := (*bsonColumnarFieldSpec)(unsafe.Add(specsBase, uintptr(c)*specSize))
+		sp := (*bsonColumnarFieldSpec)(specsBase)
+		cc := (*bsonColCursor)(curBase)
+		c := 0
+		for {
 			switch sp.op {
-			case bsonOpHdr9String:
+			case bsonOpHdr9String8to15:
 				endC := int(sp.runEnd)
+				if runUniform[c] {
+					expL := int(sp.expLen)
+					if e-p >= int(sp.runExpBytes) {
+						count := endC - c + 1
+						runPos := uintptr(i * (1 + expL))
+						entries := fastHdr9[c : endC+1]
+						var done int
+						if expL == 11 {
+							done = extractBSONHdr9Uniform11Run(unsafe.Add(docBase, p), entries, runPos)
+						} else if expL < 11 {
+							done = extractBSONHdr9Uniform8to10Run(unsafe.Add(docBase, p), entries, runPos, expL)
+						} else {
+							done = extractBSONHdr9Uniform12to15Run(unsafe.Add(docBase, p), entries, runPos, expL)
+						}
+						if done == count {
+							p += int(sp.runExpBytes)
+							if count > 1 {
+								c = endC
+								sp = (*bsonColumnarFieldSpec)(unsafe.Add(specsBase, uintptr(c)*specSize))
+								cc = (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
+							}
+							break
+						}
+						runUniform[c] = false
+						prevPos := uint32(i * (1 + expL))
+						nextPos := uint32((i + 1) * (1 + expL))
+						for k := c; k < c+done; k++ {
+							cur[k].pos = nextPos
+						}
+						for k := c + done; k <= endC; k++ {
+							cur[k].pos = prevPos
+						}
+						p += done * (13 + expL)
+						c += done
+						sp = (*bsonColumnarFieldSpec)(unsafe.Add(specsBase, uintptr(c)*specSize))
+						cc = (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
+					} else {
+						runUniform[c] = false
+						prevPos := uint32(i * (1 + expL))
+						for k := c; k <= endC; k++ {
+							cur[k].pos = prevPos
+						}
+					}
+				}
 				for {
-					if e-p < 14 || loadU64LE(unsafe.Add(docBase, p)) != sp.hdrLo || *(*byte)(unsafe.Add(docBase, p+8)) != byte(sp.hdrHi) {
+					docPtr := unsafe.Add(docBase, p)
+					if e-p < 14 || loadU64LE(docPtr) != sp.hdrLo || *(*byte)(unsafe.Add(docPtr, 8)) != byte(sp.hdrHi) {
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					l32 := loadU32LE(unsafe.Add(docBase, p+9))
+					l32 := loadU32LE(unsafe.Add(docPtr, 9))
 					valStart := p + 13
 					if uint(l32)-1 >= uint(e-valStart) {
 						dst.idsCol = idBuf[:idPos]
@@ -693,61 +1091,45 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					cc := (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
-					pos := cc.pos
-					if l < 128 && cc.cap-pos >= 1+l {
+					pos := int(cc.pos)
+					if l < 128 && int(cc.cap)-pos >= 1+l {
 						dstPtr := unsafe.Add(cc.base, pos)
-						*(*byte)(dstPtr) = byte(l)
-						valDst := unsafe.Add(dstPtr, 1)
-						srcPtr := unsafe.Add(docBase, valStart)
-						if l <= 16 {
-							if l >= 8 {
-								storeU64LE(valDst, loadU64LE(srcPtr))
-								storeU64LE(unsafe.Add(valDst, l-8), loadU64LE(unsafe.Add(srcPtr, l-8)))
-							} else if l >= 4 {
-								storeU32LE(valDst, loadU32LE(srcPtr))
-								storeU32LE(unsafe.Add(valDst, l-4), loadU32LE(unsafe.Add(srcPtr, l-4)))
-							} else {
-								*(*byte)(valDst) = *(*byte)(srcPtr)
-								if l >= 2 {
-									*(*byte)(unsafe.Add(valDst, 1)) = *(*byte)(unsafe.Add(srcPtr, 1))
-									if l == 3 {
-										*(*byte)(unsafe.Add(valDst, 2)) = *(*byte)(unsafe.Add(srcPtr, 2))
-									}
-								}
-							}
-						} else if l <= 32 {
-							storeU64LE(valDst, loadU64LE(srcPtr))
-							storeU64LE(unsafe.Add(valDst, 8), loadU64LE(unsafe.Add(srcPtr, 8)))
-							storeU64LE(unsafe.Add(valDst, l-16), loadU64LE(unsafe.Add(srcPtr, l-16)))
-							storeU64LE(unsafe.Add(valDst, l-8), loadU64LE(unsafe.Add(srcPtr, l-8)))
+						srcPtr := unsafe.Add(docPtr, 13)
+						if l >= 8 && l <= 15 {
+							storeU64LE(dstPtr, uint64(l)|(loadU64LE(srcPtr)<<8))
+							storeU64LE(unsafe.Add(dstPtr, l-7), loadU64LE(unsafe.Add(srcPtr, l-8)))
+						} else if l > 32 {
+							*(*byte)(dstPtr) = byte(l)
+							copy(unsafe.Slice((*byte)(unsafe.Add(dstPtr, 1)), l), unsafe.Slice((*byte)(srcPtr), l))
 						} else {
-							copy(unsafe.Slice((*byte)(valDst), l), unsafe.Slice((*byte)(srcPtr), l))
+							*(*byte)(dstPtr) = byte(l)
+							copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), srcPtr, l)
 						}
-						cc.pos = pos + 1 + l
+						cc.pos = uint32(pos + 1 + l)
 					} else {
-						cc.pos = appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valStart:end])
+						cc.pos = uint32(appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valStart:end]))
 						cc.base = unsafe.Pointer(unsafe.SliceData(cols[c]))
-						cc.cap = len(cols[c])
+						cc.cap = uint32(len(cols[c]))
 					}
 					p = end
 					if c >= endC {
 						break
 					}
 					c++
-					sp = (*bsonColumnarFieldSpec)(unsafe.Add(specsBase, uintptr(c)*specSize))
+					sp = (*bsonColumnarFieldSpec)(unsafe.Add(unsafe.Pointer(sp), specSize))
+					cc = (*bsonColCursor)(unsafe.Add(unsafe.Pointer(cc), curSize))
 				}
 
-			case bsonOpHdr8String:
+			case bsonOpHdr9String:
 				endC := int(sp.runEnd)
 				for {
-					hl := int(sp.hdrLen)
-					valStart := p + hl + 4
-					if e-p < hl+5 || (loadU64LE(unsafe.Add(docBase, p))&sp.hdrMask) != sp.hdrLo {
+					docPtr := unsafe.Add(docBase, p)
+					if e-p < 14 || loadU64LE(docPtr) != sp.hdrLo || *(*byte)(unsafe.Add(docPtr, 8)) != byte(sp.hdrHi) {
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					l32 := loadU32LE(unsafe.Add(docBase, p+hl))
+					l32 := loadU32LE(unsafe.Add(docPtr, 9))
+					valStart := p + 13
 					if uint(l32)-1 >= uint(e-valStart) {
 						dst.idsCol = idBuf[:idPos]
 						return false
@@ -758,102 +1140,268 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					cc := (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
-					pos := cc.pos
-					if l < 128 && cc.cap-pos >= 1+l {
+					pos := int(cc.pos)
+					if l < 128 && int(cc.cap)-pos >= 1+l {
 						dstPtr := unsafe.Add(cc.base, pos)
-						*(*byte)(dstPtr) = byte(l)
-						valDst := unsafe.Add(dstPtr, 1)
-						srcPtr := unsafe.Add(docBase, valStart)
-						if l <= 16 {
-							if l >= 8 {
-								storeU64LE(valDst, loadU64LE(srcPtr))
-								storeU64LE(unsafe.Add(valDst, l-8), loadU64LE(unsafe.Add(srcPtr, l-8)))
-							} else if l >= 4 {
-								storeU32LE(valDst, loadU32LE(srcPtr))
-								storeU32LE(unsafe.Add(valDst, l-4), loadU32LE(unsafe.Add(srcPtr, l-4)))
-							} else {
-								*(*byte)(valDst) = *(*byte)(srcPtr)
-								if l >= 2 {
-									*(*byte)(unsafe.Add(valDst, 1)) = *(*byte)(unsafe.Add(srcPtr, 1))
-									if l == 3 {
-										*(*byte)(unsafe.Add(valDst, 2)) = *(*byte)(unsafe.Add(srcPtr, 2))
-									}
-								}
-							}
-						} else if l <= 32 {
-							storeU64LE(valDst, loadU64LE(srcPtr))
-							storeU64LE(unsafe.Add(valDst, 8), loadU64LE(unsafe.Add(srcPtr, 8)))
-							storeU64LE(unsafe.Add(valDst, l-16), loadU64LE(unsafe.Add(srcPtr, l-16)))
-							storeU64LE(unsafe.Add(valDst, l-8), loadU64LE(unsafe.Add(srcPtr, l-8)))
+						srcPtr := unsafe.Add(docPtr, 13)
+						if l >= 8 && l <= 15 {
+							storeU64LE(dstPtr, uint64(l)|(loadU64LE(srcPtr)<<8))
+							storeU64LE(unsafe.Add(dstPtr, l-7), loadU64LE(unsafe.Add(srcPtr, l-8)))
 						} else {
-							copy(unsafe.Slice((*byte)(valDst), l), unsafe.Slice((*byte)(srcPtr), l))
+							*(*byte)(dstPtr) = byte(l)
+							copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), srcPtr, l)
 						}
-						cc.pos = pos + 1 + l
+						cc.pos = uint32(pos + 1 + l)
 					} else {
-						cc.pos = appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valStart:end])
+						cc.pos = uint32(appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valStart:end]))
 						cc.base = unsafe.Pointer(unsafe.SliceData(cols[c]))
-						cc.cap = len(cols[c])
+						cc.cap = uint32(len(cols[c]))
 					}
 					p = end
 					if c >= endC {
 						break
 					}
 					c++
-					sp = (*bsonColumnarFieldSpec)(unsafe.Add(specsBase, uintptr(c)*specSize))
+					sp = (*bsonColumnarFieldSpec)(unsafe.Add(unsafe.Pointer(sp), specSize))
+					cc = (*bsonColCursor)(unsafe.Add(unsafe.Pointer(cc), curSize))
 				}
 
-			case bsonOpHdr8Fixed8:
+			case bsonOpHdr8String:
+				endC := int(sp.runEnd)
+				for {
+					hl := int(sp.hdrLen)
+					docPtr := unsafe.Add(docBase, p)
+					valStart := p + hl + 4
+					if e-p < hl+5 || (loadU64LE(docPtr)&sp.hdrMask) != sp.hdrLo {
+						dst.idsCol = idBuf[:idPos]
+						return false
+					}
+					l32 := loadU32LE(unsafe.Add(docPtr, hl))
+					if uint(l32)-1 >= uint(e-valStart) {
+						dst.idsCol = idBuf[:idPos]
+						return false
+					}
+					l := int(l32)
+					end := valStart + l
+					pos := int(cc.pos)
+					if l < 128 && int(cc.cap)-pos >= 1+l {
+						dstPtr := unsafe.Add(cc.base, pos)
+						srcPtr := unsafe.Add(docPtr, hl+4)
+						if l >= 8 && l <= 15 {
+							vLo := loadU64LE(srcPtr)
+							vHi := loadU64LE(unsafe.Add(srcPtr, l-8))
+							if vHi>>56 != 0 {
+								dst.idsCol = idBuf[:idPos]
+								return false
+							}
+							storeU64LE(dstPtr, uint64(l)|(vLo<<8))
+							storeU64LE(unsafe.Add(dstPtr, l-7), vHi)
+						} else if l >= 16 && l <= 32 {
+							v0 := loadU64LE(srcPtr)
+							v1 := loadU64LE(unsafe.Add(srcPtr, 8))
+							v2 := loadU64LE(unsafe.Add(srcPtr, l-16))
+							v3 := loadU64LE(unsafe.Add(srcPtr, l-8))
+							if v3>>56 != 0 {
+								dst.idsCol = idBuf[:idPos]
+								return false
+							}
+							*(*byte)(dstPtr) = byte(l)
+							valDst := unsafe.Add(dstPtr, 1)
+							storeU64LE(valDst, v0)
+							storeU64LE(unsafe.Add(valDst, 8), v1)
+							storeU64LE(unsafe.Add(valDst, l-16), v2)
+							storeU64LE(unsafe.Add(valDst, l-8), v3)
+						} else {
+							if *(*byte)(unsafe.Add(docBase, end-1)) != 0 {
+								dst.idsCol = idBuf[:idPos]
+								return false
+							}
+							*(*byte)(dstPtr) = byte(l)
+							copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), srcPtr, l)
+						}
+						cc.pos = uint32(pos + 1 + l)
+					} else {
+						if *(*byte)(unsafe.Add(docBase, end-1)) != 0 {
+							dst.idsCol = idBuf[:idPos]
+							return false
+						}
+						cc.pos = uint32(appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valStart:end]))
+						cc.base = unsafe.Pointer(unsafe.SliceData(cols[c]))
+						cc.cap = uint32(len(cols[c]))
+					}
+					p = end
+					if c >= endC {
+						break
+					}
+					c++
+					sp = (*bsonColumnarFieldSpec)(unsafe.Add(unsafe.Pointer(sp), specSize))
+					cc = (*bsonColCursor)(unsafe.Add(unsafe.Pointer(cc), curSize))
+				}
+
+			case bsonOpHdr16String:
 				hl := int(sp.hdrLen)
-				if e-p < hl+8 || (loadU64LE(unsafe.Add(docBase, p))&sp.hdrMask) != sp.hdrLo {
+				docPtr := unsafe.Add(docBase, p)
+				if e-p < int(sp.minCheck) || loadU64LE(docPtr) != sp.hdrLo || (loadU64LE(unsafe.Add(docPtr, 8))&sp.hdrMask) != sp.hdrHi {
 					dst.idsCol = idBuf[:idPos]
 					return false
 				}
-				cc := (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
-				storeU64LE(unsafe.Add(cc.base, off8), loadU64LE(unsafe.Add(docBase, p+hl)))
+				l32 := loadU32LE(unsafe.Add(docPtr, hl))
+				valStart := p + hl + 4
+				if uint(l32)-1 >= uint(e-valStart) {
+					dst.idsCol = idBuf[:idPos]
+					return false
+				}
+				l := int(l32)
+				end := valStart + l
+				if *(*byte)(unsafe.Add(docBase, end-1)) != 0 {
+					dst.idsCol = idBuf[:idPos]
+					return false
+				}
+				pos := int(cc.pos)
+				if l < 128 && int(cc.cap)-pos >= 1+l {
+					dstPtr := unsafe.Add(cc.base, pos)
+					srcPtr := unsafe.Add(docPtr, hl+4)
+					if l >= 8 && l <= 15 {
+						storeU64LE(dstPtr, uint64(l)|(loadU64LE(srcPtr)<<8))
+						storeU64LE(unsafe.Add(dstPtr, l-7), loadU64LE(unsafe.Add(srcPtr, l-8)))
+					} else {
+						*(*byte)(dstPtr) = byte(l)
+						copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), srcPtr, l)
+					}
+					cc.pos = uint32(pos + 1 + l)
+				} else {
+					cc.pos = uint32(appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valStart:end]))
+					cc.base = unsafe.Pointer(unsafe.SliceData(cols[c]))
+					cc.cap = uint32(len(cols[c]))
+				}
+				p = end
+
+			case bsonOpHdr8Subdoc:
+				hl := int(sp.hdrLen)
+				docPtr := unsafe.Add(docBase, p)
+				if e-p < int(sp.minCheck) || (loadU64LE(docPtr)&sp.hdrMask) != sp.hdrLo {
+					dst.idsCol = idBuf[:idPos]
+					return false
+				}
+				l32 := loadU32LE(unsafe.Add(docPtr, hl))
+				valOff := p + hl
+				if l32 < 5 || uint(l32) > uint(e-valOff) {
+					dst.idsCol = idBuf[:idPos]
+					return false
+				}
+				l := int(l32)
+				end := valOff + l
+				if *(*byte)(unsafe.Add(docBase, end-1)) != 0 {
+					dst.idsCol = idBuf[:idPos]
+					return false
+				}
+				bodyLen := l - 4
+				pos := int(cc.pos)
+				if l < 128 && int(cc.cap)-pos >= 1+bodyLen {
+					dstPtr := unsafe.Add(cc.base, pos)
+					*(*byte)(dstPtr) = byte(l)
+					srcPtr := unsafe.Add(docPtr, hl+4)
+					if bodyLen > 32 {
+						copy(unsafe.Slice((*byte)(unsafe.Add(dstPtr, 1)), bodyLen), unsafe.Slice((*byte)(srcPtr), bodyLen))
+					} else {
+						copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), srcPtr, bodyLen)
+					}
+					cc.pos = uint32(pos + 1 + bodyLen)
+				} else {
+					cc.pos = uint32(appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valOff+4:end]))
+					cc.base = unsafe.Pointer(unsafe.SliceData(cols[c]))
+					cc.cap = uint32(len(cols[c]))
+				}
+				p = end
+
+			case bsonOpHdr9Subdoc:
+				docPtr := unsafe.Add(docBase, p)
+				if e-p < 14 || loadU64LE(docPtr) != sp.hdrLo || *(*byte)(unsafe.Add(docPtr, 8)) != byte(sp.hdrHi) {
+					dst.idsCol = idBuf[:idPos]
+					return false
+				}
+				l32 := loadU32LE(unsafe.Add(docPtr, 9))
+				valOff := p + 9
+				if l32 < 5 || uint(l32) > uint(e-valOff) {
+					dst.idsCol = idBuf[:idPos]
+					return false
+				}
+				l := int(l32)
+				end := valOff + l
+				if *(*byte)(unsafe.Add(docBase, end-1)) != 0 {
+					dst.idsCol = idBuf[:idPos]
+					return false
+				}
+				bodyLen := l - 4
+				pos := int(cc.pos)
+				if l < 128 && int(cc.cap)-pos >= 1+bodyLen {
+					dstPtr := unsafe.Add(cc.base, pos)
+					*(*byte)(dstPtr) = byte(l)
+					srcPtr := unsafe.Add(docPtr, 13)
+					if bodyLen > 32 {
+						copy(unsafe.Slice((*byte)(unsafe.Add(dstPtr, 1)), bodyLen), unsafe.Slice((*byte)(srcPtr), bodyLen))
+					} else {
+						copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), srcPtr, bodyLen)
+					}
+					cc.pos = uint32(pos + 1 + bodyLen)
+				} else {
+					cc.pos = uint32(appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valOff+4:end]))
+					cc.base = unsafe.Pointer(unsafe.SliceData(cols[c]))
+					cc.cap = uint32(len(cols[c]))
+				}
+				p = end
+
+			case bsonOpHdr8Fixed8:
+				hl := int(sp.hdrLen)
+				docPtr := unsafe.Add(docBase, p)
+				if e-p < hl+8 || (loadU64LE(docPtr)&sp.hdrMask) != sp.hdrLo {
+					dst.idsCol = idBuf[:idPos]
+					return false
+				}
+				storeU64LE(unsafe.Add(cc.base, off8), loadU64LE(unsafe.Add(docPtr, hl)))
 				p += hl + 8
 
 			case bsonOpHdr8Fixed4:
 				hl := int(sp.hdrLen)
-				if e-p < int(sp.minCheck) || (loadU64LE(unsafe.Add(docBase, p))&sp.hdrMask) != sp.hdrLo {
+				docPtr := unsafe.Add(docBase, p)
+				if e-p < int(sp.minCheck) || (loadU64LE(docPtr)&sp.hdrMask) != sp.hdrLo {
 					dst.idsCol = idBuf[:idPos]
 					return false
 				}
-				cc := (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
-				storeU32LE(unsafe.Add(cc.base, off4), loadU32LE(unsafe.Add(docBase, p+hl)))
+				storeU32LE(unsafe.Add(cc.base, off4), loadU32LE(unsafe.Add(docPtr, hl)))
 				p += hl + 4
 
 			case bsonOpHdr8Fixed1:
 				hl := int(sp.hdrLen)
-				if e-p < int(sp.minCheck) || (loadU64LE(unsafe.Add(docBase, p))&sp.hdrMask) != sp.hdrLo {
+				docPtr := unsafe.Add(docBase, p)
+				if e-p < int(sp.minCheck) || (loadU64LE(docPtr)&sp.hdrMask) != sp.hdrLo {
 					dst.idsCol = idBuf[:idPos]
 					return false
 				}
-				cc := (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
-				*(*byte)(unsafe.Add(cc.base, i)) = *(*byte)(unsafe.Add(docBase, p+hl))
+				*(*byte)(unsafe.Add(cc.base, i)) = *(*byte)(unsafe.Add(docPtr, hl))
 				p += hl + 1
 
 			case bsonOpHdr8Fixed12:
 				hl := int(sp.hdrLen)
-				if e-p < hl+12 || (loadU64LE(unsafe.Add(docBase, p))&sp.hdrMask) != sp.hdrLo {
+				docPtr := unsafe.Add(docBase, p)
+				if e-p < hl+12 || (loadU64LE(docPtr)&sp.hdrMask) != sp.hdrLo {
 					dst.idsCol = idBuf[:idPos]
 					return false
 				}
-				cc := (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
 				dst12 := unsafe.Add(cc.base, off12)
-				src12 := unsafe.Add(docBase, p+hl)
+				src12 := unsafe.Add(docPtr, hl)
 				storeU64LE(dst12, loadU64LE(src12))
 				storeU32LE(unsafe.Add(dst12, 8), loadU32LE(unsafe.Add(src12, 8)))
 				p += hl + 12
 
 			case bsonOpHdr16Fixed8:
 				hl := int(sp.hdrLen)
-				if e-p < hl+8 || loadU64LE(unsafe.Add(docBase, p)) != sp.hdrLo || (loadU64LE(unsafe.Add(docBase, p+8))&sp.hdrMask) != sp.hdrHi {
+				docPtr := unsafe.Add(docBase, p)
+				if e-p < hl+8 || loadU64LE(docPtr) != sp.hdrLo || (loadU64LE(unsafe.Add(docPtr, 8))&sp.hdrMask) != sp.hdrHi {
 					dst.idsCol = idBuf[:idPos]
 					return false
 				}
-				cc := (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
-				storeU64LE(unsafe.Add(cc.base, off8), loadU64LE(unsafe.Add(docBase, p+hl)))
+				storeU64LE(unsafe.Add(cc.base, off8), loadU64LE(unsafe.Add(docPtr, hl)))
 				p += hl + 8
 
 			default:
@@ -862,19 +1410,20 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 					dst.idsCol = idBuf[:idPos]
 					return false
 				}
+				docPtr := unsafe.Add(docBase, p)
 				switch sp.hdrMode {
 				case bsonHdrMode8:
-					if (loadU64LE(unsafe.Add(docBase, p)) & sp.hdrMask) != sp.hdrLo {
+					if (loadU64LE(docPtr) & sp.hdrMask) != sp.hdrLo {
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
 				case bsonHdrMode9:
-					if loadU64LE(unsafe.Add(docBase, p)) != sp.hdrLo || *(*byte)(unsafe.Add(docBase, p+8)) != byte(sp.hdrHi) {
+					if loadU64LE(docPtr) != sp.hdrLo || *(*byte)(unsafe.Add(docPtr, 8)) != byte(sp.hdrHi) {
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
 				case bsonHdrMode16:
-					if loadU64LE(unsafe.Add(docBase, p)) != sp.hdrLo || (loadU64LE(unsafe.Add(docBase, p+8))&sp.hdrMask) != sp.hdrHi {
+					if loadU64LE(docPtr) != sp.hdrLo || (loadU64LE(unsafe.Add(docPtr, 8))&sp.hdrMask) != sp.hdrHi {
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
@@ -885,7 +1434,7 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 					}
 				}
 				p += hl
-				cc := (*bsonColCursor)(unsafe.Add(curBase, uintptr(c)*curSize))
+				valPtr := unsafe.Add(docBase, p)
 				switch sp.kind {
 				case bsonColKindNull:
 					// zero payload bytes
@@ -894,21 +1443,21 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					*(*byte)(unsafe.Add(cc.base, i)) = *(*byte)(unsafe.Add(docBase, p))
+					*(*byte)(unsafe.Add(cc.base, i)) = *(*byte)(valPtr)
 					p++
 				case bsonColKindFixed4:
 					if e-p < 4 {
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					storeU32LE(unsafe.Add(cc.base, off4), loadU32LE(unsafe.Add(docBase, p)))
+					storeU32LE(unsafe.Add(cc.base, off4), loadU32LE(valPtr))
 					p += 4
 				case bsonColKindFixed8:
 					if e-p < 8 {
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					storeU64LE(unsafe.Add(cc.base, off8), loadU64LE(unsafe.Add(docBase, p)))
+					storeU64LE(unsafe.Add(cc.base, off8), loadU64LE(valPtr))
 					p += 8
 				case bsonColKindFixed12:
 					if e-p < 12 {
@@ -916,9 +1465,8 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 						return false
 					}
 					dst12 := unsafe.Add(cc.base, off12)
-					src12 := unsafe.Add(docBase, p)
-					storeU64LE(dst12, loadU64LE(src12))
-					storeU32LE(unsafe.Add(dst12, 8), loadU32LE(unsafe.Add(src12, 8)))
+					storeU64LE(dst12, loadU64LE(valPtr))
+					storeU32LE(unsafe.Add(dst12, 8), loadU32LE(unsafe.Add(valPtr, 8)))
 					p += 12
 				case bsonColKindFixed16:
 					if e-p < 16 {
@@ -926,16 +1474,15 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 						return false
 					}
 					dst16 := unsafe.Add(cc.base, off16)
-					src16 := unsafe.Add(docBase, p)
-					storeU64LE(dst16, loadU64LE(src16))
-					storeU64LE(unsafe.Add(dst16, 8), loadU64LE(unsafe.Add(src16, 8)))
+					storeU64LE(dst16, loadU64LE(valPtr))
+					storeU64LE(unsafe.Add(dst16, 8), loadU64LE(unsafe.Add(valPtr, 8)))
 					p += 16
 				case bsonColKindString:
 					if e-p < 5 {
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					l32 := loadU32LE(unsafe.Add(docBase, p))
+					l32 := loadU32LE(valPtr)
 					valStart := p + 4
 					if uint(l32)-1 >= uint(e-valStart) {
 						dst.idsCol = idBuf[:idPos]
@@ -947,16 +1494,16 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					pos := cc.pos
-					if l < 128 && cc.cap-pos >= 1+l {
+					pos := int(cc.pos)
+					if l < 128 && int(cc.cap)-pos >= 1+l {
 						dstPtr := unsafe.Add(cc.base, pos)
 						*(*byte)(dstPtr) = byte(l)
-						copy(unsafe.Slice((*byte)(unsafe.Add(dstPtr, 1)), l), unsafe.Slice((*byte)(unsafe.Add(docBase, valStart)), l))
-						cc.pos = pos + 1 + l
+						copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), unsafe.Add(valPtr, 4), l)
+						cc.pos = uint32(pos + 1 + l)
 					} else {
-						cc.pos = appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valStart:end])
+						cc.pos = uint32(appendBSONColumnarVarlenSlow(cols, c, pos, l, b[valStart:end]))
 						cc.base = unsafe.Pointer(unsafe.SliceData(cols[c]))
-						cc.cap = len(cols[c])
+						cc.cap = uint32(len(cols[c]))
 					}
 					p = end
 				case bsonColKindSubdoc:
@@ -964,7 +1511,7 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					l32 := loadU32LE(unsafe.Add(docBase, p))
+					l32 := loadU32LE(valPtr)
 					if l32 < 5 || uint(l32) > uint(e-p) {
 						dst.idsCol = idBuf[:idPos]
 						return false
@@ -976,16 +1523,16 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 						return false
 					}
 					bodyLen := l - 4
-					pos := cc.pos
-					if l < 128 && cc.cap-pos >= 1+bodyLen {
+					pos := int(cc.pos)
+					if l < 128 && int(cc.cap)-pos >= 1+bodyLen {
 						dstPtr := unsafe.Add(cc.base, pos)
 						*(*byte)(dstPtr) = byte(l)
-						copy(unsafe.Slice((*byte)(unsafe.Add(dstPtr, 1)), bodyLen), unsafe.Slice((*byte)(unsafe.Add(docBase, p+4)), bodyLen))
-						cc.pos = pos + 1 + bodyLen
+						copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), unsafe.Add(valPtr, 4), bodyLen)
+						cc.pos = uint32(pos + 1 + bodyLen)
 					} else {
-						cc.pos = appendBSONColumnarVarlenSlow(cols, c, pos, l, b[p+4:end])
+						cc.pos = uint32(appendBSONColumnarVarlenSlow(cols, c, pos, l, b[p+4:end]))
 						cc.base = unsafe.Pointer(unsafe.SliceData(cols[c]))
-						cc.cap = len(cols[c])
+						cc.cap = uint32(len(cols[c]))
 					}
 					p = end
 				case bsonColKindBinary:
@@ -993,7 +1540,7 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 						dst.idsCol = idBuf[:idPos]
 						return false
 					}
-					l32 := loadU32LE(unsafe.Add(docBase, p))
+					l32 := loadU32LE(valPtr)
 					if uint(l32) > uint(e-p-5) {
 						dst.idsCol = idBuf[:idPos]
 						return false
@@ -1001,16 +1548,16 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 					l := int(l32)
 					payloadLen := 1 + l
 					end := p + 5 + l
-					pos := cc.pos
-					if l < 128 && cc.cap-pos >= 1+payloadLen {
+					pos := int(cc.pos)
+					if l < 128 && int(cc.cap)-pos >= 1+payloadLen {
 						dstPtr := unsafe.Add(cc.base, pos)
 						*(*byte)(dstPtr) = byte(l)
-						copy(unsafe.Slice((*byte)(unsafe.Add(dstPtr, 1)), payloadLen), unsafe.Slice((*byte)(unsafe.Add(docBase, p+4)), payloadLen))
-						cc.pos = pos + 1 + payloadLen
+						copyBSONColumnarShortBytes(unsafe.Add(dstPtr, 1), unsafe.Add(valPtr, 4), payloadLen)
+						cc.pos = uint32(pos + 1 + payloadLen)
 					} else {
-						cc.pos = appendBSONColumnarVarlenSlow(cols, c, pos, l, b[p+4:end])
+						cc.pos = uint32(appendBSONColumnarVarlenSlow(cols, c, pos, l, b[p+4:end]))
 						cc.base = unsafe.Pointer(unsafe.SliceData(cols[c]))
-						cc.cap = len(cols[c])
+						cc.cap = uint32(len(cols[c]))
 					}
 					p = end
 				default:
@@ -1018,6 +1565,12 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 					return false
 				}
 			}
+			c++
+			if c >= ncols {
+				break
+			}
+			sp = (*bsonColumnarFieldSpec)(unsafe.Add(unsafe.Pointer(sp), specSize))
+			cc = (*bsonColCursor)(unsafe.Add(unsafe.Pointer(cc), curSize))
 		}
 		if p != e {
 			dst.idsCol = idBuf[:idPos]
@@ -1029,10 +1582,30 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 		off16 += 16
 	}
 
-	// Trim variable-length columns to their exact written lengths.
+	// Flush cursor positions for runs that stayed on the uniform fast path.
+	for c := 0; c < ncols; c++ {
+		if runUniform[c] {
+			finalPos := uint32(nSlice * (1 + int(specs[c].expLen)))
+			endC := int(specs[c].runEnd)
+			for k := c; k <= endC; k++ {
+				cur[k].pos = finalPos
+			}
+			c = endC
+		}
+	}
+
+	// Trim variable-length columns to their exact written lengths and rebase
+	// learned per-doc sizes to the current batch's observed widths so stale high
+	// estimates decay immediately when workload column widths shift.
 	for c := 0; c < ncols; c++ {
 		if specs[c].width < 0 {
-			cols[c] = cols[c][:cur[c].pos]
+			written := int(cur[c].pos)
+			cols[c] = cols[c][:written]
+			perDoc := (written + nSlice - 1) / nSlice
+			if perDoc < 1 {
+				perDoc = 1
+			}
+			learned[c] = perDoc
 		}
 	}
 	dst.idsCol = idBuf[:idPos]
@@ -1040,6 +1613,12 @@ func extractBSONColumnarSlice(dst *bsonColumnarEncodeScratch, specs []bsonColumn
 }
 
 func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
+	active := bsonColumnarActiveEncoders.Add(1)
+	defer bsonColumnarActiveEncoders.Add(-1)
+	return buildBSONColumnarBodyWithActive(s, collection, ordered, rawTotal, active)
+}
+
+func buildBSONColumnarBodyWithActive(s *bsonColumnarEncodeScratch, collection string, ordered []CollectionDocument, rawTotal int, active int32) ([]byte, bool) {
 	if len(ordered) < 2 || len(collection) == 0 {
 		return nil, false
 	}
@@ -1063,25 +1642,75 @@ func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, orde
 	ncols := len(specs)
 	doc0Len := len(doc0)
 
-	active := bsonColumnarActiveEncoders.Add(1)
-	defer bsonColumnarActiveEncoders.Add(-1)
 	maxProcs := runtime.GOMAXPROCS(0)
 	nShards := 1
-	if maxProcs >= 4 && len(ordered) >= 1024 && int(active) <= 2 {
+	if maxProcs >= 8 && len(ordered) >= 2048 && int(active) == 1 {
+		nShards = 8
+	} else if maxProcs >= 4 && len(ordered) >= 1024 && int(active) <= 2 {
 		nShards = 4
-	} else if maxProcs > 1 && len(ordered) >= 512 && int(active) <= maxProcs/2 {
-		nShards = 2
+	} else if maxProcs > 1 && len(ordered) >= 512 {
+		twoLimit := maxProcs / 4
+		if twoLimit < 1 {
+			twoLimit = 1
+		}
+		if int(active) <= twoLimit {
+			nShards = 2
+		}
 	}
 
-	var shards [4]*bsonColumnarEncodeScratch
+	var shards [8]*bsonColumnarEncodeScratch
 	shards[0] = s
-	if nShards == 4 {
-		s2 := acquireBSONColumnarScratch()
-		defer releaseBSONColumnarScratch(s2)
-		s3 := acquireBSONColumnarScratch()
-		defer releaseBSONColumnarScratch(s3)
-		s4 := acquireBSONColumnarScratch()
-		defer releaseBSONColumnarScratch(s4)
+	if nShards == 8 {
+		n := len(ordered)
+		sBudget := rawTotal / 8
+		launched := 0
+		defer func() {
+			for k := 1; k <= launched; k++ {
+				shards[k].wg.Wait()
+				releaseBSONColumnarWorkerScratch(shards[k])
+			}
+		}()
+		for k := 1; k < 8; k++ {
+			sk := acquireBSONColumnarWorkerScratch()
+			shards[k] = sk
+			lo := (k * n) / 8
+			hi := ((k + 1) * n) / 8
+			bgt := sBudget
+			if k == 7 {
+				bgt = rawTotal - 7*sBudget
+			}
+			sk.workSpecs, sk.workColdSpecs, sk.workSlice, sk.workDoc0Len, sk.workBudget = specs, coldSpecs, ordered[lo:hi], doc0Len, bgt
+			sk.wg.Add(1)
+			launched = k
+			go sk.workerFn()
+		}
+		leftOK := extractBSONColumnarSlice(s, specs, coldSpecs, ordered[:n/8], doc0Len, sBudget)
+		allOK := leftOK
+		for k := 1; k < 8; k++ {
+			shards[k].wg.Wait()
+			if !shards[k].workerOK {
+				allOK = false
+			}
+		}
+		if !allOK {
+			return nil, false
+		}
+	} else if nShards == 4 {
+		s2 := acquireBSONColumnarWorkerScratch()
+		defer func() {
+			s2.wg.Wait()
+			releaseBSONColumnarWorkerScratch(s2)
+		}()
+		s3 := acquireBSONColumnarWorkerScratch()
+		defer func() {
+			s3.wg.Wait()
+			releaseBSONColumnarWorkerScratch(s3)
+		}()
+		s4 := acquireBSONColumnarWorkerScratch()
+		defer func() {
+			s4.wg.Wait()
+			releaseBSONColumnarWorkerScratch(s4)
+		}()
 		shards[1], shards[2], shards[3] = s2, s3, s4
 
 		n := len(ordered)
@@ -1108,8 +1737,11 @@ func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, orde
 			return nil, false
 		}
 	} else if nShards == 2 {
-		s2 := acquireBSONColumnarScratch()
-		defer releaseBSONColumnarScratch(s2)
+		s2 := acquireBSONColumnarWorkerScratch()
+		defer func() {
+			s2.wg.Wait()
+			releaseBSONColumnarWorkerScratch(s2)
+		}()
 		shards[1] = s2
 		mid := len(ordered) / 2
 		halfBudget := rawTotal / 2
@@ -1136,19 +1768,29 @@ func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, orde
 	for c := 0; c < ncols; c++ {
 		headerLen += 1 + 2 + len(coldSpecs[c].key) - 1 // exclude trailing NUL
 	}
-	idsBytes := 0
-	for k := 0; k < nShards; k++ {
-		idsBytes += len(shards[k].idsCol)
-	}
 	var colOffsets [collectionBatchBSONColumnarMaxFields]int
-	curOff := headerLen + idsBytes
-	for c := 0; c < ncols; c++ {
-		colOffsets[c] = curOff
-		for k := 0; k < nShards; k++ {
-			curOff += len(shards[k].cols[c])
+	var bodyLen int
+	if nShards == 1 {
+		curOff := headerLen + len(s.idsCol)
+		cols := s.cols[:ncols]
+		for c := 0; c < ncols; c++ {
+			curOff += len(cols[c])
 		}
+		bodyLen = curOff
+	} else {
+		idsBytes := 0
+		for k := 0; k < nShards; k++ {
+			idsBytes += len(shards[k].idsCol)
+		}
+		curOff := headerLen + idsBytes
+		for c := 0; c < ncols; c++ {
+			colOffsets[c] = curOff
+			for k := 0; k < nShards; k++ {
+				curOff += len(shards[k].cols[c])
+			}
+		}
+		bodyLen = curOff
 	}
-	bodyLen := curOff
 	if uint64(bodyLen) > collectionBatchS2MaxDecodedBytes {
 		return nil, false
 	}
@@ -1175,6 +1817,15 @@ func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, orde
 		binary.LittleEndian.PutUint16(body[off:off+2], uint16(len(keyNoNul)))
 		off += 2
 		off += copy(body[off:], keyNoNul)
+	}
+
+	if nShards == 1 {
+		off += copy(body[off:], s.idsCol)
+		cols := s.cols[:ncols]
+		for c := 0; c < ncols; c++ {
+			off += copy(body[off:], cols[c])
+		}
+		return body, true
 	}
 
 	// For multi-shard batches with large bodies, split the column copy across
@@ -1223,13 +1874,24 @@ func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, orde
 	return body, true
 }
 
+// encodeBSONColumnarMinLZ compresses a columnar body with MinLZ
+// LevelFastestSIMD into dst (len >= minlz.MaxEncodedLen(len(src))).
+// Isolated so pooling a reusable minlz.BlockEncoder can drop in here once
+// tree-db/minlz v0.1.2 lands.
+func encodeBSONColumnarMinLZ(dst, src []byte) ([]byte, error) {
+	return minlz.Encode(dst, src, minlz.LevelFastestSIMD)
+}
+
 // tryEncodeCollectionInsertBatchBSONColumnarMinLZTo attempts to encode a
 // uniform-schema BSON insert batch using payload version 7 (lossless
 // BSON-columnar layout + MinLZ LevelFastestSIMD).
 func tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
+	active := bsonColumnarActiveEncoders.Add(1)
+	defer bsonColumnarActiveEncoders.Add(-1)
+
 	s := acquireBSONColumnarScratch()
 	defer releaseBSONColumnarScratch(s)
-	body, ok := buildBSONColumnarBody(s, collection, ordered, rawTotal)
+	body, ok := buildBSONColumnarBodyWithActive(s, collection, ordered, rawTotal, active)
 	if !ok || len(body) > minlz.MaxBlockSize {
 		return nil, false
 	}
@@ -1240,7 +1902,7 @@ func tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst []byte, collection st
 	}
 	if cap(dst) >= collectionBatchS2HeaderSize+maxComp {
 		compDst := dst[collectionBatchS2HeaderSize : collectionBatchS2HeaderSize+maxComp]
-		comp, err := minlz.Encode(compDst, body, minlz.LevelFastestSIMD)
+		comp, err := encodeBSONColumnarMinLZ(compDst, body)
 		if err != nil || len(comp) == 0 {
 			return nil, false
 		}
@@ -1256,9 +1918,10 @@ func tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst []byte, collection st
 		}
 		return nil, false
 	}
-	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxComp)
-	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compBuf)
-	comp, err := minlz.Encode((*compBuf)[:maxComp], body, minlz.LevelFastestSIMD)
+	if cap(s.compBuf) < maxComp {
+		s.compBuf = make([]byte, maxComp)
+	}
+	comp, err := encodeBSONColumnarMinLZ(s.compBuf[:maxComp], body)
 	if err != nil || len(comp) == 0 {
 		return nil, false
 	}
@@ -1282,9 +1945,12 @@ func tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst []byte, collection st
 // uniform-schema BSON insert batch using payload version 6 (lossless
 // BSON-columnar layout + pooled 32 KiB Zstd SpeedFastest).
 func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
+	active := bsonColumnarActiveEncoders.Add(1)
+	defer bsonColumnarActiveEncoders.Add(-1)
+
 	s := acquireBSONColumnarScratch()
 	defer releaseBSONColumnarScratch(s)
-	body, ok := buildBSONColumnarBody(s, collection, ordered, rawTotal)
+	body, ok := buildBSONColumnarBodyWithActive(s, collection, ordered, rawTotal, active)
 	if !ok {
 		return nil, false
 	}
@@ -1307,10 +1973,11 @@ func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection str
 		return nil, false
 	}
 
-	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, bodyLen)
-	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compBuf)
-	comp := enc.EncodeAll(body, (*compBuf)[:0])
-	*compBuf = comp
+	if cap(s.compBuf) < bodyLen {
+		s.compBuf = make([]byte, 0, bodyLen)
+	}
+	comp := enc.EncodeAll(body, s.compBuf[:0])
+	s.compBuf = comp
 
 	outLen := collectionBatchS2HeaderSize + len(comp)
 	if outLen <= rawTotal-rawTotal/8 {

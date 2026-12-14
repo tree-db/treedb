@@ -16,6 +16,7 @@ package crc
 
 import (
 	"hash"
+	"runtime"
 
 	crc32 "github.com/tree-db/go-crc32-asm"
 )
@@ -46,6 +47,9 @@ func NewCastagnoli() hash.Hash32 {
 
 // Checksum returns the CRC-32/IEEE checksum of data.
 func Checksum(data []byte) uint32 {
+	if runtime.GOARCH == "amd64" && len(data) > 256 && len(data)&511 >= 128 {
+		return updateAMD64Stepped(0, data)
+	}
 	return crc32.Checksum(data, table)
 }
 
@@ -56,7 +60,7 @@ func ChecksumParts(parts ...[]byte) uint32 {
 		if len(p) == 0 {
 			continue
 		}
-		sum = crc32.Update(sum, table, p)
+		sum = Update(sum, p)
 	}
 	return sum
 }
@@ -66,7 +70,35 @@ func Update(sum uint32, data []byte) uint32 {
 	if len(data) == 0 {
 		return sum
 	}
+	if runtime.GOARCH == "arm64" && sum != 0 && len(data) >= 576 {
+		return Combine(sum, crc32.Checksum(data, table), len(data))
+	}
+	if runtime.GOARCH == "amd64" && len(data) > 256 && len(data)&511 >= 128 {
+		return updateAMD64Stepped(sum, data)
+	}
 	return crc32.Update(sum, table, data)
+}
+
+// updateAMD64Stepped splits non-512B-aligned amd64 buffers into 512B/256B/128B
+// aligned chunks so go-crc32-asm uses VPCLMUL512/VPCLMUL256/PCLMUL8 for the
+// tail instead of falling back to slicing-by-8 for 128..511B remainders.
+func updateAMD64Stepped(sum uint32, data []byte) uint32 {
+	if n := len(data) &^ 511; n > 0 {
+		sum = crc32.Update(sum, table, data[:n])
+		data = data[n:]
+	}
+	if len(data) >= 256 {
+		sum = crc32.Update(sum, table, data[:256])
+		data = data[256:]
+	}
+	if len(data) >= 128 {
+		sum = crc32.Update(sum, table, data[:128])
+		data = data[128:]
+	}
+	if len(data) > 0 {
+		sum = crc32.Update(sum, table, data)
+	}
+	return sum
 }
 
 // ChecksumCastagnoli returns the CRC-32C (Castagnoli) checksum of data.

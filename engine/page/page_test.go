@@ -2,6 +2,7 @@ package page
 
 import (
 	"encoding/binary"
+	"math/rand"
 	"testing"
 	"unsafe"
 )
@@ -266,6 +267,94 @@ func TestCalculateChecksumWithZeroGapPanicsOnInvalidInput(t *testing.T) {
 	})
 	assertPanic("negative gap", func() {
 		_ = CalculateChecksumWithZeroGap(make([]byte, PageHeaderSize), -1, nil)
+	})
+}
+
+func TestCalculateChecksumWithZeroGapExhaustiveAndRandomizedParity(t *testing.T) {
+	t.Run("header_only_and_edge_gaps", func(t *testing.T) {
+		cases := []struct {
+			prefixLen int
+			gapLen    int
+			suffixLen int
+		}{
+			{PageHeaderSize, 0, 0},
+			{PageHeaderSize, 1, 0},
+			{PageHeaderSize, 0, 1},
+			{PageHeaderSize, PageSize - PageHeaderSize, 0},
+			{PageHeaderSize, 0, PageSize - PageHeaderSize},
+			{PageHeaderSize, 63, PageSize - PageHeaderSize - 63},
+			{PageHeaderSize, 64, PageSize - PageHeaderSize - 64},
+			{PageHeaderSize, 512, PageSize - PageHeaderSize - 512},
+			{PageHeaderSize, 2047, PageSize - PageHeaderSize - 2047},
+			{PageHeaderSize, 2048, PageSize - PageHeaderSize - 2048},
+			{PageHeaderSize, 3584, PageSize - PageHeaderSize - 3584},
+			{PageSize, 0, 0},
+			{64, 65535, 64},
+			{64, 65536, 64},
+			{64, 65537, 64},
+		}
+		for i, tc := range cases {
+			total := tc.prefixLen + tc.gapLen + tc.suffixLen
+			canonical := make([]byte, total)
+			for j := 0; j < tc.prefixLen; j++ {
+				canonical[j] = byte((j*29 + i*11 + 5) & 0xff)
+			}
+			for j := tc.prefixLen + tc.gapLen; j < total; j++ {
+				canonical[j] = byte((j*43 + i*17 + 9) & 0xff)
+			}
+			binary.LittleEndian.PutUint32(canonical[8:12], 0xcafebabe^uint32(i))
+
+			want := CalculateChecksum(canonical)
+			got := CalculateChecksumWithZeroGap(
+				canonical[:tc.prefixLen],
+				tc.gapLen,
+				canonical[tc.prefixLen+tc.gapLen:],
+			)
+			if got != want {
+				t.Fatalf("case %d (prefix=%d gap=%d suffix=%d): got=0x%08x want=0x%08x",
+					i, tc.prefixLen, tc.gapLen, tc.suffixLen, got, want)
+			}
+		}
+	})
+
+	t.Run("randomized_pages_and_verify_non_mutating", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(0x0c1b4a9e))
+		for iter := 0; iter < 500; iter++ {
+			total := PageSize
+			if iter%4 == 0 {
+				total = PageHeaderSize + rng.Intn(3*PageSize)
+			}
+			prefixLen := PageHeaderSize + rng.Intn(total-PageHeaderSize+1)
+			rem := total - prefixLen
+			gapLen := rng.Intn(rem + 1)
+			suffixLen := rem - gapLen
+
+			canonical := make([]byte, total)
+			_, _ = rng.Read(canonical[:prefixLen])
+			_, _ = rng.Read(canonical[prefixLen+gapLen:])
+
+			want := CalculateChecksum(canonical)
+			got := CalculateChecksumWithZeroGap(
+				canonical[:prefixLen],
+				gapLen,
+				canonical[prefixLen+gapLen:],
+			)
+			if got != want {
+				t.Fatalf("iter=%d total=%d prefix=%d gap=%d suffix=%d: got=0x%08x want=0x%08x",
+					iter, total, prefixLen, gapLen, suffixLen, got, want)
+			}
+			binary.LittleEndian.PutUint32(canonical[8:12], got)
+			if !VerifyChecksumNonMutating(canonical) {
+				t.Fatalf("iter=%d: VerifyChecksumNonMutating failed for zero-gap checksum", iter)
+			}
+			// VerifyChecksumNonMutating must still detect corruption inside the zero gap.
+			if gapLen > 0 {
+				canonical[prefixLen+gapLen/2] ^= 0x01
+				if VerifyChecksumNonMutating(canonical) {
+					t.Fatalf("iter=%d: VerifyChecksumNonMutating failed to detect zero-gap bit flip", iter)
+				}
+			}
+		}
 	})
 }
 

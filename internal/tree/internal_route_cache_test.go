@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"time"
 	"weak"
 
 	"treedb.dev/engine/page"
@@ -1489,7 +1489,7 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 			t.Fatalf("expected root route cached")
 		}
 		mid0ID := tt.midIDs[0]
-		var cleaned atomic.Bool
+		cleaned := make(chan struct{}, 1)
 		var mid0WP weak.Pointer[pager.InternalRouteEntry]
 		func() {
 			mid0 := rootRoute.SwizzledChild(0)
@@ -1497,7 +1497,12 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 				t.Fatalf("expected swizzled mid0")
 			}
 			mid0WP = weak.Make(mid0)
-			runtime.AddCleanup(mid0, func(flag *atomic.Bool) { flag.Store(true) }, &cleaned)
+			runtime.AddCleanup(mid0, func(ch chan struct{}) {
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}, cleaned)
 		}()
 
 		// Hash-evict mid0 from pager.internalRoutes while rootRoute remains live and
@@ -1515,12 +1520,17 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 		for i := 0; i < 20; i++ {
 			runtime.GC()
 			runtime.Gosched()
-			if mid0WP.Value() == nil && cleaned.Load() {
+			if mid0WP.Value() == nil {
 				break
 			}
 		}
-		if mid0WP.Value() != nil || !cleaned.Load() {
-			t.Fatalf("evicted swizzled mid0 was retained by live rootRoute (weak=%v cleaned=%v)", mid0WP.Value() != nil, cleaned.Load())
+		if mid0WP.Value() != nil {
+			t.Fatalf("evicted swizzled mid0 was retained by live rootRoute (weak still non-nil)")
+		}
+		select {
+		case <-cleaned:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for AddCleanup callback after mid0 weak.Pointer cleared")
 		}
 		if rootRoute.SwizzledChild(0) != nil {
 			t.Fatalf("expected rootRoute.SwizzledChild(0) == nil after GC reclamation")

@@ -61,7 +61,8 @@ type InternalRouteEntry struct {
 	FenceLow       []byte
 	FenceHigh      []byte
 	HasFenceBounds bool
-	parentLinks    [2]atomic.Pointer[atomic.Pointer[InternalRouteEntry]]
+	parentMu       sync.Mutex
+	parentLinks    [2]*atomic.Pointer[InternalRouteEntry]
 	invalidated    atomic.Bool
 	published      atomic.Bool
 }
@@ -77,45 +78,54 @@ func (e *InternalRouteEntry) SwizzledChild(idx int) *InternalRouteEntry {
 // SwizzleChild installs a bounded, eviction-unlinked swizzled pointer from
 // e.ChildRoutes[idx] to child. Returns true if installed.
 //
-// Ordering guarantees zero heap retention on eviction even under concurrent
-// Invalidate():
-//  1. Register &e.ChildRoutes[idx] in child.parentLinks.
-//  2. CAS e.ChildRoutes[idx] from nil to child.
-//  3. Re-check invalidated/epoch on both parent and child; unlink if stale.
+// Single-lock invariant: only child.parentMu is ever acquired here (never two
+// parentMu locks simultaneously), keeping warm ChildRoutes[idx].Load() reads
+// 100% lock-free while making parent-link registration linearizable with
+// Invalidate() and unlinkParentSlot().
 func (e *InternalRouteEntry) SwizzleChild(idx int, child *InternalRouteEntry, curEpoch uint64) bool {
 	if e == nil || child == nil || idx < 0 || idx >= len(e.ChildRoutes) {
 		return false
 	}
-	if e.invalidated.Load() || child.invalidated.Load() || child.Epoch != curEpoch {
+	if e.invalidated.Load() || e.Epoch != curEpoch || child.invalidated.Load() || child.Epoch != curEpoch {
 		return false
 	}
 	slot := &e.ChildRoutes[idx]
+
+	child.parentMu.Lock()
+	if e.invalidated.Load() || e.Epoch != curEpoch || child.invalidated.Load() || child.Epoch != curEpoch {
+		child.parentMu.Unlock()
+		return false
+	}
+	freeIdx := -1
 	registered := false
-	for i := range child.parentLinks {
-		cur := child.parentLinks[i].Load()
+	for i, cur := range child.parentLinks {
 		if cur == slot {
 			registered = true
 			break
 		}
-		if cur == nil && child.parentLinks[i].CompareAndSwap(nil, slot) {
-			registered = true
-			break
+		if cur == nil && freeIdx < 0 {
+			freeIdx = i
 		}
 	}
-	if !registered {
+	if !registered && freeIdx < 0 {
+		child.parentMu.Unlock()
 		return false
 	}
 	if !slot.CompareAndSwap(nil, child) {
-		if slot.Load() != child {
-			child.unlinkParentSlot(slot)
+		child.parentMu.Unlock()
+		return false
+	}
+	if !registered {
+		child.parentLinks[freeIdx] = slot
+	}
+	if e.invalidated.Load() {
+		if slot.CompareAndSwap(child, nil) && !registered {
+			child.parentLinks[freeIdx] = nil
 		}
+		child.parentMu.Unlock()
 		return false
 	}
-	if e.invalidated.Load() || child.invalidated.Load() || child.Epoch != curEpoch {
-		slot.CompareAndSwap(child, nil)
-		child.unlinkParentSlot(slot)
-		return false
-	}
+	child.parentMu.Unlock()
 	return true
 }
 
@@ -132,9 +142,15 @@ func (e *InternalRouteEntry) ClearSwizzledChild(idx int, child *InternalRouteEnt
 }
 
 func (e *InternalRouteEntry) unlinkParentSlot(slot *atomic.Pointer[InternalRouteEntry]) {
-	for i := range e.parentLinks {
-		e.parentLinks[i].CompareAndSwap(slot, nil)
+	e.parentMu.Lock()
+	if slot.Load() != e {
+		for i, cur := range e.parentLinks {
+			if cur == slot {
+				e.parentLinks[i] = nil
+			}
+		}
 	}
+	e.parentMu.Unlock()
 }
 
 // IsInvalidated reports whether this cached route entry has been invalidated
@@ -147,12 +163,15 @@ func (e *InternalRouteEntry) IsInvalidated() bool {
 // both incoming parent swizzle slots and outgoing child links so neither
 // evicted children nor evicted parents are retained on the heap.
 func (e *InternalRouteEntry) Invalidate() {
+	e.parentMu.Lock()
 	e.invalidated.Store(true)
-	for i := range e.parentLinks {
-		if slot := e.parentLinks[i].Swap(nil); slot != nil {
+	for i, slot := range e.parentLinks {
+		if slot != nil {
+			e.parentLinks[i] = nil
 			slot.CompareAndSwap(e, nil)
 		}
 	}
+	e.parentMu.Unlock()
 	for i := range e.ChildRoutes {
 		if child := e.ChildRoutes[i].Swap(nil); child != nil {
 			child.unlinkParentSlot(&e.ChildRoutes[i])

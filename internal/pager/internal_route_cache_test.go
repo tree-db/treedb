@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"weak"
 
 	"treedb.dev/engine/page"
@@ -519,16 +520,26 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 		parent := makeTestRouteEntry(parentID, childID)
 		p.PutInternalRoute(parentID, parent)
 
-		var childCleaned atomic.Bool
-		var grandchildCleaned atomic.Bool
+		childCleaned := make(chan struct{}, 1)
+		grandchildCleaned := make(chan struct{}, 1)
 		var childWP, grandchildWP weak.Pointer[InternalRouteEntry]
 		func() {
 			child := makeTestRouteEntry(childID, grandchildID)
 			grandchild := makeTestRouteEntry(grandchildID, 99)
 			p.PutInternalRoute(childID, child)
 			p.PutInternalRoute(grandchildID, grandchild)
-			runtime.AddCleanup(child, func(flag *atomic.Bool) { flag.Store(true) }, &childCleaned)
-			runtime.AddCleanup(grandchild, func(flag *atomic.Bool) { flag.Store(true) }, &grandchildCleaned)
+			runtime.AddCleanup(child, func(ch chan struct{}) {
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}, childCleaned)
+			runtime.AddCleanup(grandchild, func(ch chan struct{}) {
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}, grandchildCleaned)
 			// Swizzle parent -> child -> grandchild via eviction-unlinked SwizzleChild.
 			if !parent.SwizzleChild(0, child, p.RouteEpoch()) {
 				t.Fatalf("expected parent.SwizzleChild(0, child) to succeed")
@@ -556,19 +567,52 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 		for i := 0; i < 20; i++ {
 			runtime.GC()
 			runtime.Gosched()
-			if childWP.Value() == nil && grandchildWP.Value() == nil && childCleaned.Load() && grandchildCleaned.Load() {
+			if childWP.Value() == nil && grandchildWP.Value() == nil {
 				break
 			}
 		}
-		if childWP.Value() != nil || !childCleaned.Load() {
-			t.Fatalf("evicted swizzled child was retained by parent (weak=%v cleaned=%v)", childWP.Value() != nil, childCleaned.Load())
+		if childWP.Value() != nil {
+			t.Fatalf("evicted swizzled child was retained by parent (weak still non-nil)")
 		}
-		if grandchildWP.Value() != nil || !grandchildCleaned.Load() {
-			t.Fatalf("evicted swizzled grandchild was retained (weak=%v cleaned=%v)", grandchildWP.Value() != nil, grandchildCleaned.Load())
+		if grandchildWP.Value() != nil {
+			t.Fatalf("evicted swizzled grandchild was retained (weak still non-nil)")
+		}
+		// Wait briefly for asynchronous runtime.AddCleanup callbacks to fire.
+		deadline := time.After(2 * time.Second)
+		for _, ch := range []chan struct{}{childCleaned, grandchildCleaned} {
+			select {
+			case <-ch:
+			case <-deadline:
+				t.Fatalf("timed out waiting for AddCleanup callback after weak.Pointer cleared")
+			}
 		}
 		if parent.SwizzledChild(0) != nil {
 			t.Fatalf("expected parent.SwizzledChild(0) == nil after GC reclamation")
 		}
 		runtime.KeepAlive(parent)
+	})
+
+	t.Run("swizzle_rejects_mismatched_parent_epoch", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := Open(filepath.Join(dir, "epoch_swizzle.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		oldParent := makeTestRouteEntry(3, 4)
+		p.PutInternalRoute(3, oldParent) // Epoch E
+
+		p.ClearInternalRouteCache() // Epoch E+1
+		newEpoch := p.RouteEpoch()
+		newChild := makeTestRouteEntry(4, 99)
+		p.PutInternalRoute(4, newChild) // Epoch E+1
+
+		if oldParent.SwizzleChild(0, newChild, newEpoch) {
+			t.Fatalf("SwizzleChild must reject parent from stale epoch %d when curEpoch=%d", oldParent.Epoch, newEpoch)
+		}
+		if oldParent.SwizzledChild(0) != nil {
+			t.Fatalf("expected oldParent.SwizzledChild(0) == nil after rejected swizzle")
+		}
 	})
 }

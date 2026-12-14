@@ -1130,6 +1130,13 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		}
 		return rows, err
 	}
+	if rows, used, err := cp.tryExecColumnarMultiKeyGroupBy(ctx, workers, maxMem, maxScan, stats); err != nil || used {
+		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+			stats.Route = RouteParallelProjectedScan
+			return cp.execParallelProjectedScan(ctx, stats)
+		}
+		return rows, err
+	}
 
 	var (
 		scanCount        atomic.Int64

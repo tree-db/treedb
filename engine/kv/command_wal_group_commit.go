@@ -910,7 +910,10 @@ func clampPublicCommandWALDuration(d, minD, maxD time.Duration) time.Duration {
 // recordFsyncLatency updates the lock-free EWMA of physical WAL sync duration
 // (alpha = 1/8) outside group.mu.
 func (group *publicCommandWALGroupCommit) recordFsyncLatency(d time.Duration) {
-	sample := uint64(d.Nanoseconds())
+	var sample uint64
+	if d > 0 {
+		sample = uint64(d.Nanoseconds())
+	}
 	if sample == 0 {
 		sample = 1
 	}
@@ -1391,6 +1394,9 @@ func (group *publicCommandWALGroupCommit) syncAndCompleteGroup(tdb *DB, batch *p
 		batch.barrier, batch.err = batch.target.Sync()
 		syncDur := time.Since(syncStart)
 		if batch.err == nil {
+			if batch.barrier.PhysicalSyncMeasured {
+				syncDur = batch.barrier.PhysicalSyncDuration
+			}
 			group.recordFsyncLatency(syncDur)
 		}
 		if batch.barrier.LSN != 0 && batch.barrier.LSN != priorBarrierLSN {

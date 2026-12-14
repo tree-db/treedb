@@ -596,6 +596,11 @@ type CommandWALBarrierResult struct {
 	LSN                        uint64
 	AttemptedDependencyEntries uint64
 	CoveredDependencyEntries   uint64
+	// PhysicalSyncDuration records the elapsed physical WAL file-sync time
+	// inside CommandWALCapturedPrefix.Sync, excluding deferred rotation
+	// namespace stabilization, publication locking, and capture cleanup.
+	PhysicalSyncDuration time.Duration
+	PhysicalSyncMeasured bool
 }
 
 // FlushCommandWALBarrierWithLSN has the same durability semantics as

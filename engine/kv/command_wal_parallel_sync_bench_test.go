@@ -31,6 +31,10 @@ func BenchmarkCommandWALParallelSync(b *testing.B) {
 }
 
 func benchmarkCommandWALParallelSync(b *testing.B, mode, layout string, workers int) {
+	benchmarkCommandWALParallelSyncWithStagger(b, mode, layout, workers, 0)
+}
+
+func benchmarkCommandWALParallelSyncWithStagger(b *testing.B, mode, layout string, workers int, stagger time.Duration) {
 	b.StopTimer()
 	opts := syncBoundaryIsolatedOptions(ProfileCommandWALRelaxed, b.TempDir())
 	opts.MemtableMode, opts.MemtableShards = mode, 2
@@ -77,18 +81,26 @@ func benchmarkCommandWALParallelSync(b *testing.B, mode, layout string, workers 
 	done.Add(workers)
 	start := make(chan struct{})
 	for worker := range workers {
-		go func() {
+		go func(workerID int) {
 			defer done.Done()
 			ready.Done()
 			<-start
+			if stagger > 0 && workers > 1 && workerID > 0 {
+				time.Sleep(time.Duration(workerID) * stagger)
+			}
+			firstOp := true
 			for !failed.Load() {
+				if !firstOp && stagger > 0 && workers > 1 {
+					time.Sleep(stagger)
+				}
+				firstOp = false
 				i := int(next.Add(1)) - 1
 				if i >= b.N {
 					return
 				}
-				binary.LittleEndian.PutUint64(values[worker], uint64(i+1))
+				binary.LittleEndian.PutUint64(values[workerID], uint64(i+1))
 				began := time.Now()
-				err := database.SetSync(keys[worker], values[worker])
+				err := database.SetSync(keys[workerID], values[workerID])
 				latencies[i] = time.Since(began).Nanoseconds()
 				if err != nil {
 					if failed.CompareAndSwap(false, true) {
@@ -97,7 +109,7 @@ func benchmarkCommandWALParallelSync(b *testing.B, mode, layout string, workers 
 					return
 				}
 			}
-		}()
+		}(worker)
 	}
 	ready.Wait()
 	b.ReportAllocs()
@@ -176,14 +188,16 @@ func benchmarkCommandWALParallelSync(b *testing.B, mode, layout string, workers 
 }
 
 // BenchmarkCommandWALParallelSync_Staggered measures durable writes across
-// raw KV (btree) and COW (cow_ordered) at 1, 2, 4, 8, 16 writers with mild
-// producer stagger so adaptive arrival & peer-prep windows can be compared
-// against static windows on throughput, p50/p99/p99.9, and commits/fence.
+// raw KV (btree) and COW (cow_ordered) at 1, 2, 4, 8, 16 writers with explicit
+// per-worker phase offsets and inter-write producer pacing (25us) so adaptive
+// arrival & peer-prep windows can be compared against static windows on
+// genuinely staggered arrivals.
 func BenchmarkCommandWALParallelSync_Staggered(b *testing.B) {
+	const producerStagger = 25 * time.Microsecond
 	for _, mode := range []string{"btree", "cow_ordered"} {
 		for _, workers := range []int{1, 2, 4, 8, 16} {
 			b.Run(fmt.Sprintf("%s/Inline64/G=%d", mode, workers), func(b *testing.B) {
-				benchmarkCommandWALParallelSync(b, mode, "Inline64", workers)
+				benchmarkCommandWALParallelSyncWithStagger(b, mode, "Inline64", workers, producerStagger)
 			})
 		}
 	}

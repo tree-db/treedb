@@ -248,9 +248,12 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 			retiredPhysicalDebt = db.commandWALDebt.releaseCapture()
 		}()
 		started := time.Now()
+		var physSyncDur time.Duration
+		var physSyncMeasured bool
 		var err error
 		preBarrierDepErr := false
 		if target.journalPool != nil {
+			physStart := time.Now()
 			closedErr := target.journalPool.SyncRecoveredClosedSegments()
 			var activeCaptures []*commitlog.CapturedSync
 			for _, capSync := range target.poolCaptures {
@@ -288,6 +291,8 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 				}
 				err = errors.Join(errs...)
 			}
+			physSyncDur = time.Since(physStart)
+			physSyncMeasured = true
 			if err == nil {
 				target.journalPool.MarkCapturedPrefixSynced(target.poolCaptures, target.poolFrontier)
 				if target.poolNeedsDurableBarrier && target.poolFrontier != 0 {
@@ -331,7 +336,10 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 						if barrierCap != nil {
 							syncErr := func() error {
 								defer barrierCap.Release()
-								return barrierCap.Sync()
+								barrierSyncStart := time.Now()
+								sErr := barrierCap.Sync()
+								physSyncDur += time.Since(barrierSyncStart)
+								return sErr
 							}()
 							barrierErr = target.journalPool.CompleteContiguousDurableBarrier(barrierLSN, syncErr)
 						}
@@ -366,7 +374,10 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 				}()
 				nsErrCh <- db.commandWALDebt.stabilizeRotationNamespacesThrough(db.dir, db.commandWALDir, target.journal.LSN)
 			}()
+			physStart := time.Now()
 			syncErr := target.journal.Sync()
+			physSyncDur = time.Since(physStart)
+			physSyncMeasured = true
 			nsErr := <-nsErrCh
 			if nsPanic != nil {
 				panic(nsPanic)
@@ -376,8 +387,13 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 			}
 			err = errors.Join(syncErr, nsErr)
 		} else {
+			physStart := time.Now()
 			err = target.journal.Sync()
+			physSyncDur = time.Since(physStart)
+			physSyncMeasured = true
 		}
+		target.result.PhysicalSyncDuration = physSyncDur
+		target.result.PhysicalSyncMeasured = physSyncMeasured
 		if err == nil && db.testFailCommandWALFlush.Load() {
 			err = errTestCommandWALFlushFailpoint
 		}

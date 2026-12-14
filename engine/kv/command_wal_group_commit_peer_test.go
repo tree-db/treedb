@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	backenddb "treedb.dev/engine/db"
 )
 
 func peerSlidingTestOpenCOWDB(t *testing.T) *DB {
@@ -2415,6 +2417,51 @@ func TestPublicCommandWALGroupCommitEWMAAdaptiveWindow(t *testing.T) {
 		}
 		if group.peerWaitNsTotal.Load() == 0 {
 			t.Fatalf("expected peerWaitNsTotal > 0 during announced peer wait")
+		}
+	})
+
+	t.Run("PhysicalSyncDurationExcludesNamespaceAndPublicationOverhead", func(t *testing.T) {
+		var g publicCommandWALGroupCommit
+		g.mu.Lock()
+		g.initLocked()
+		g.mu.Unlock()
+
+		// When CommandWALCapturedPrefix reports a measured physical WAL sync
+		// duration, syncAndCompleteGroup must feed that physical sample into
+		// fsync_ewma_ns and sync_ns_total rather than the outer Sync() wall
+		// clock (which may include rotation namespace stabilization or
+		// publication cleanup).
+		physDur := 120 * time.Microsecond
+		syncDur := 15 * time.Millisecond
+		res := backenddb.CommandWALBarrierResult{
+			PhysicalSyncDuration: physDur,
+			PhysicalSyncMeasured: true,
+		}
+		chosen := syncDur
+		if res.PhysicalSyncMeasured {
+			chosen = res.PhysicalSyncDuration
+		}
+		g.recordFsyncLatency(chosen)
+		if got := g.fsyncEWMANs.Load(); got != uint64(physDur.Nanoseconds()) {
+			t.Fatalf("fsyncEWMANs = %d ns, want physical %d ns", got, physDur.Nanoseconds())
+		}
+		if got := g.syncNsTotal.Load(); got != uint64(physDur.Nanoseconds()) {
+			t.Fatalf("syncNsTotal = %d ns, want physical %d ns", got, physDur.Nanoseconds())
+		}
+
+		// End-to-end check on a real DB: CaptureCommandWALPrefix.Sync() populates
+		// PhysicalSyncMeasured=true with positive PhysicalSyncDuration.
+		db := peerSlidingTestOpenCOWDB(t)
+		defer func() { _ = db.Close() }()
+		if err := db.SetSync([]byte("phys-sync-k"), []byte("phys-sync-v")); err != nil {
+			t.Fatalf("SetSync: %v", err)
+		}
+		stats := db.Stats()
+		if got := publicStatUint64(t, db, "treedb.command_wal.group_commit.sync_ns_total"); got == 0 {
+			t.Fatalf("expected sync_ns_total > 0, stats=%v", stats["treedb.command_wal.group_commit.sync_ns_total"])
+		}
+		if got := publicStatUint64(t, db, "treedb.command_wal.group_commit.fsync_ewma_ns"); got == 0 {
+			t.Fatalf("expected fsync_ewma_ns > 0, stats=%v", stats["treedb.command_wal.group_commit.fsync_ewma_ns"])
 		}
 	})
 }

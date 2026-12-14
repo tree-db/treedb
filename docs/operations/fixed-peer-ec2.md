@@ -13,7 +13,7 @@ no alternate cluster manager is required. Build from the exact clean admitted
 commit with the repository's Go toolchain:
 
 ```sh
-GOWORK=off go build -trimpath -buildvcs=true -o /absolute/artifacts/treedb-fixed-peer ./internal/internal/cmd/treedb-fixed-peer
+GOWORK=off go build -trimpath -buildvcs=true -o /absolute/artifacts/treedb-fixed-peer ./internal/cmd/treedb-fixed-peer
 /absolute/artifacts/treedb-fixed-peer -mode version
 /absolute/artifacts/treedb-fixed-peer -mode inspect -config /absolute/config/node.json
 /absolute/artifacts/treedb-fixed-peer -config /absolute/config/node.json -expected-binary-sha256 SHA256 -diagnostics-interval 10s

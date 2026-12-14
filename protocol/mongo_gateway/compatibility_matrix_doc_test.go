@@ -70,7 +70,7 @@ func TestMongoCompatibilityMatrixDocumentationUpToDate(t *testing.T) {
 				return
 			}
 			if string(raw) != want {
-				t.Fatalf("%s generated capability surface is stale; run: GOWORK=off go test ./TreeDB/mongo_gateway -run %s -update-mongo-capability-docs", tc.path, strings.Split(t.Name(), "/")[0])
+				t.Fatalf("%s generated capability surface is stale; run: GOWORK=off go test ./protocol/mongo_gateway -run %s -update-mongo-capability-docs", tc.path, strings.Split(t.Name(), "/")[0])
 			}
 		})
 	}

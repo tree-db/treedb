@@ -37,10 +37,6 @@ declarations from source documents in a fresh directory.
 - [Collections quickstart](collections-quickstart.md) — choose document-only,
   typed-row, typed-column, or hybrid layouts; insert fixture data; point-get;
   run a typed-column int64 aggregate; checkpoint/reopen when durability matters.
-  table, benchmark/profile commands, counter interpretation, troubleshooting,
-  and performance-engineering playbooks.
-  — reproduce the preferred 10M TreeDB column-store vs ClickHouse comparison
-  and interpret the current results.
 - [Vector typed-column guide](vector-search-typed-column.md) — place vector
   payloads in dense typed-column sections, keep metadata ownership explicit, and
   separate search/scoring from final document fetch.
@@ -48,17 +44,13 @@ declarations from source documents in a fresh directory.
   — choose between exact buffered no-document serving, quantized route states,
   response-owned convenience calls, explicit materialization, and reusable searchers
   without overclaiming beyond measured routes.
-  — reproduce the dated Tier S/Tier F comparison workflow, required fast-path
-  counters, USearch bootstrap, artifact directories, profile capture, and the
-  #2483 closeout link without blurring exact no-document rows with
-  materialization or quantized evidence.
 - [Hybrid search guide](hybrid-search.md) — create text, vector, and scalar
   indexes for `SearchHybrid`, issue bounded hybrid queries, interpret counters,
   and keep score-fusion/analyzer/vector-route/reranking caveats explicit.
 - [Collection JSONL migration runbook](jsonl-migration.md) — portable,
   checksummed NDJSON export/import (`ExportManagerJSONL` / `ImportManagerJSONL`
   and `treedb collections-export-jsonl` / `collections-import-jsonl`) for
-  cross-version `gomap` upgrades, `JSON -> template-v1` upgrades, BSON and
+  cross-version TreeDB upgrades, `JSON -> template-v1` upgrades, BSON and
   typed-storage preservation, and rollback verification.
 
 ## Deeper specs

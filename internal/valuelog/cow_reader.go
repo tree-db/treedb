@@ -1332,7 +1332,7 @@ func decodeCOWRecordInput(ptr page.ValuePtr, shape COWRecordShape, verifyCRC, le
 // COWDecoderAllocationSizes reports separately rounded raw retained capacities
 // BEFORE constructor allocation. Original definition bytes belong to the
 // caller's existing read owner; DefinitionCopy accounts for zstd's parse copy.
-// This intentionally loose envelope is pinned to snissn/compress 87fb149e4721,
+// This intentionally loose envelope is pinned to tree-db/compress 87fb149e4721,
 // 64-bit Go, nil reader, concurrency=1 and stateless DecodeAll only. It covers
 // retained owner storage, not process RSS or transient GC allocation peaks.
 type COWDecoderAllocationSizes struct {

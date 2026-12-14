@@ -81,15 +81,6 @@ func claimPrimaryComponent(a *primaryarena.Arena, w *iterator.OrdinalScanWork) (
 	}
 	return r, err
 }
-func primaryDataRetired(ids []uint64) []uint64 {
-	out := ids[:0]
-	for _, id := range ids {
-		if !primaryarena.IsPage(id) {
-			out = append(out, id)
-		}
-	}
-	return out
-}
 
 // PRIMARY-only scratch uses the same arena governor as its final construction.
 // Slice aliases are cleared before capacity is refunded, including refusal unwind.

@@ -1669,7 +1669,7 @@ func preparedSemanticStreamBlockFixedReserve(ids, documents [][]byte, columns in
 		idBytes += int64(len(ids[i]))
 		maxDocumentBytes = max(maxDocumentBytes, len(document))
 	}
-	// Pinned snissn/compress SpeedFastest uses 64 KiB blocks. The extra
+	// Pinned tree-db/compress SpeedFastest uses 64 KiB blocks. The extra
 	// fourteen bytes cover its CRC-free frame header in MaxEncodedSize.
 	const zstdAccountingBlockBytes = 1 << 16
 	rawMaximum := sourceBytes +

@@ -1,5 +1,3 @@
-//go:build !numkong || !cgo
-
 package collections
 
 import (

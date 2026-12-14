@@ -106,7 +106,7 @@ Use the hashing embedder for deterministic local checks, then verify text, scala
 The focused benchmark is bounded to 10,000 documents and 256 dimensions:
 
 ```sh
-go test ./TreeDB/collections -run '^$' -bench '^BenchmarkIngestSources10K$' -benchtime=1x -count=1
+go test ./collections -run '^$' -bench '^BenchmarkIngestSources10K$' -benchtime=1x -count=1
 ```
 
 Measured on an Apple M3 (one iteration, hashing embedder, 256 dimensions):
@@ -126,7 +126,7 @@ the prefix-scan change. Run from the repository root:
 PATH="$HOME/.gvm/gos/go1.26.0/bin:$PATH" \
 GOROOT="$HOME/.gvm/gos/go1.26.0" CGO_ENABLED=1 \
 GOCACHE="${GOCACHE:-$HOME/.cache/gomap-go126}" \
-go test ./TreeDB/collections -run '^$' \
+go test ./collections -run '^$' \
   -bench '^BenchmarkIngestSources10K$' -benchtime=1x -count=1 -benchmem \
   -cpuprofile=/tmp/c8-prefix.cpu -memprofile=/tmp/c8-prefix.mem
 ```

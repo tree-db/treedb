@@ -6,7 +6,7 @@ collections to MongoDB clients.
 The standalone server can be run directly from this directory-level entrypoint:
 
 ```sh
-GOWORK=off go run ./TreeDB/mongo_gateway/server.go \
+GOWORK=off go run ./protocol/mongo_gateway/server.go \
   -addr 127.0.0.1:27017 \
   -dir /tmp/treedb-mongo-gateway \
   -profile command_wal_durable \
@@ -84,7 +84,7 @@ without `_id`, one-field
 inclusion, one-field exclusion and dotted fallback:
 
 ```sh
-GOWORK=off go test ./TreeDB/mongo_gateway -run '^$' \
+GOWORK=off go test ./protocol/mongo_gateway -run '^$' \
   -bench '^BenchmarkProjectionCompileAndApply$' -benchmem -count=5
 ```
 
@@ -97,7 +97,7 @@ warmed 16-row fixture with ten binary 100-byte fields, both standalone profiles,
 one or 16 official-driver clients, and projected/unprojected requests:
 
 ```sh
-GOWORK=off go test ./TreeDB/mongo_gateway -run '^$' \
+GOWORK=off go test ./protocol/mongo_gateway -run '^$' \
   -bench '^BenchmarkStandalonePointProjection$' -benchmem -count=5
 ```
 
@@ -121,7 +121,7 @@ A finite native wire-to-ACK allocation comparison uses prebuilt ~1KB BSON
 requests; fixture construction, checkpoint and checked Close are outside timing:
 
 ```sh
-GOWORK=off go test ./TreeDB/mongo_gateway -run '^$' \
+GOWORK=off go test ./protocol/mongo_gateway -run '^$' \
   -bench '^BenchmarkStandaloneInsertReadBufferReuse$' \
   -benchmem -benchtime=1000x -count=3
 ```
@@ -255,7 +255,7 @@ each compatibility-differential artifact additionally records its effective
 TreeDB listener mode (the bundled harness is `plaintext-loopback`).
 
 ```sh
-GOWORK=off go run ./TreeDB/mongo_gateway/server.go \
+GOWORK=off go run ./protocol/mongo_gateway/server.go \
   -addr 0.0.0.0:27017 -dir /var/lib/treedb-mongo \
   -tls-cert-file /etc/treedb/tls/server.pem \
   -tls-key-file /etc/treedb/tls/server-key.pem \
@@ -300,7 +300,7 @@ This summary and the factual table in `COMPATIBILITY.md` are generated from the
 same versioned executable capability manifest. Regenerate both with:
 
 ```sh
-GOWORK=off go test ./TreeDB/mongo_gateway \
+GOWORK=off go test ./protocol/mongo_gateway \
   -run TestMongoCompatibilityMatrixDocumentationUpToDate \
   -update-mongo-capability-docs
 ```

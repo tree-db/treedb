@@ -1102,6 +1102,19 @@ func TestEncodeBSONColumnarMinLZ_ZeroAllocAcrossGC(t *testing.T) {
 	runtime.GC()
 	runtime.GC()
 
+	// Measure the very first encode after GC directly (AllocsPerRun runs an
+	// unmeasured warm-up call that would hide a sync.Pool-only miss).
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	firstOut, firstErr := encodeBSONColumnarMinLZ(dst, src)
+	runtime.ReadMemStats(&after)
+	if firstErr != nil || len(firstOut) == 0 {
+		t.Fatalf("first post-GC encodeBSONColumnarMinLZ: len=%d err=%v", len(firstOut), firstErr)
+	}
+	if delta := after.Mallocs - before.Mallocs; delta != 0 {
+		t.Fatalf("first post-GC encodeBSONColumnarMinLZ mallocs = %d, want 0", delta)
+	}
+
 	allocs := testing.AllocsPerRun(50, func() {
 		got, encErr := encodeBSONColumnarMinLZ(dst, src)
 		if encErr != nil || len(got) == 0 {

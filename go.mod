@@ -15,11 +15,11 @@ require (
 	github.com/tphakala/simd v1.0.22
 	github.com/tree-db/compress v1.20.5-treedb.1
 	github.com/tree-db/go-crc32-asm v0.1.0
-	github.com/tree-db/minlz v0.1.1
+	github.com/tree-db/minlz v0.2.0
 	github.com/tree-db/raft v1.7.3-treedb.1
 	github.com/tree-db/raft-boltdb/v2 v2.3.1-treedb.1
 	github.com/xdg-go/stringprep v1.0.4
-	github.com/zeebo/xxh3 v1.1.1-0.20261202184556-c6fdb4dbc380
+	github.com/zeebo/xxh3 v1.2.0
 	go.mongodb.org/mongo-driver/v2 v2.6.0
 	go.uber.org/goleak v1.3.0
 	golang.org/x/crypto v0.39.0

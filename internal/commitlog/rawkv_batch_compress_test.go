@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tree-db/compress/s2"
@@ -439,5 +441,223 @@ func TestRawKVBatchCompressV2FrameRoundTrip(t *testing.T) {
 	}
 	if len(gotOps) != len(wantOps) {
 		t.Fatalf("decoded ops=%d want %d", len(gotOps), len(wantOps))
+	}
+}
+
+func TestRawKVBatchCompressBitIdenticalAndRoundTrip(t *testing.T) {
+	wantOps, raw := rawKVWALCompressTestBuildBatch(t, 8000, 256, true, true, "repeat_tail64")
+	dst := make([]byte, 0, RawKVBatchCompressedScratchCap(len(raw)))
+	comp, ok := CompressRawKVBatchPayloadTo(dst, raw)
+	if !ok {
+		t.Fatalf("expected compressible batch (%d bytes) to compress", len(raw))
+	}
+	if gotVer := binary.LittleEndian.Uint16(comp[0:2]); gotVer != rawKVBatchPayloadVersionMinLZ {
+		t.Fatalf("compressed version=%d want %d", gotVer, rawKVBatchPayloadVersionMinLZ)
+	}
+	if gotRawLen := int(binary.LittleEndian.Uint32(comp[2:6])); gotRawLen != len(raw) {
+		t.Fatalf("compressed rawLen=%d want %d", gotRawLen, len(raw))
+	}
+
+	refDst := make([]byte, minlz.MaxEncodedLen(len(raw)))
+	refComp := minlz.TryEncode(refDst, raw, rawKVBatchMinLZLevel)
+	if !bytes.Equal(comp[rawKVBatchCompressedHeaderSize:], refComp) {
+		t.Fatalf("pooled MinLZ output differs from minlz.TryEncode reference (got %d bytes, want %d bytes)",
+			len(comp)-rawKVBatchCompressedHeaderSize, len(refComp))
+	}
+
+	gotOps, err := DecodeRawKVBatchPayload(comp)
+	if err != nil {
+		t.Fatalf("DecodeRawKVBatchPayload: %v", err)
+	}
+	if len(gotOps) != len(wantOps) {
+		t.Fatalf("decoded len=%d want %d", len(gotOps), len(wantOps))
+	}
+	for i := range wantOps {
+		if gotOps[i].Op != wantOps[i].Op || gotOps[i].RID != wantOps[i].RID || gotOps[i].Revision != wantOps[i].Revision ||
+			!bytes.Equal(gotOps[i].Key, wantOps[i].Key) || !bytes.Equal(gotOps[i].Value, wantOps[i].Value) {
+			t.Fatalf("op[%d] mismatch: got=%+v want=%+v", i, gotOps[i], wantOps[i])
+		}
+	}
+}
+
+func TestRawKVBatchCompressZeroAllocAcrossGCAndVarLen(t *testing.T) {
+	TrimRawKVBatchCompressPools()
+	defer TrimRawKVBatchCompressPools()
+
+	// Build 12 incrementing ~2.52 MB (+~1 KiB steps) compressible payloads and
+	// 1 ~2.52 MB incompressible payload so both the LevelFastestSIMD compressor
+	// and the LevelFastest 3x32 KiB compressibility probe are exercised.
+	const numSteps = 12
+	payloads := make([][]byte, numSteps)
+	maxRawLen := 0
+	for i := 0; i < numSteps; i++ {
+		// Each op with revisions + 42B key + 256B value is 315 bytes;
+		// +4 ops adds ~1260 bytes (~1.2 KiB) per step from ~2.52 MB upward.
+		p := rawKVCompressBenchBuildPayload(t, "repeat_tail64_pool2048", 8000+i*4, 256)
+		payloads[i] = p
+		if len(p) > maxRawLen {
+			maxRawLen = len(p)
+		}
+	}
+	incomp := rawKVCompressBenchBuildPayload(t, "random_incompressible", 8000, 256)
+	if len(incomp) > maxRawLen {
+		maxRawLen = len(incomp)
+	}
+
+	dst := make([]byte, 0, RawKVBatchCompressedScratchCap(maxRawLen))
+
+	// Match testing.AllocsPerRun: run with GOMAXPROCS(1) during MemStats
+	// sampling so background runtime/race goroutines cannot inject unrelated
+	// allocations into the before/after delta.
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	// Warm up both the SIMD encoder (at largest payload length) and the
+	// LevelFastest probe encoder so internal scratch buffers reach steady state.
+	if out, ok := CompressRawKVBatchPayloadTo(dst, payloads[len(payloads)-1]); !ok || len(out) == 0 {
+		t.Fatalf("warmup compressible failed: ok=%v len=%d", ok, len(out))
+	}
+	if _, ok := CompressRawKVBatchPayloadTo(dst, incomp); ok {
+		t.Fatalf("warmup incompressible unexpectedly compressed")
+	}
+
+	// Verify steady-state 0 allocs across periodic runtime.GC() and varying
+	// payload lengths for both compressible and incompressible batches.
+	var before, after runtime.MemStats
+	for i := 0; i < len(payloads); i++ {
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		out, ok := CompressRawKVBatchPayloadTo(dst, payloads[i])
+		runtime.ReadMemStats(&after)
+		if !ok || len(out) == 0 {
+			t.Fatalf("step %d: expected compressible payload (%d bytes) to compress", i, len(payloads[i]))
+		}
+		if delta := after.Mallocs - before.Mallocs; delta != 0 {
+			t.Fatalf("step %d (len=%d): expected 0 mallocs across GC+varlen, got %d (alloc_bytes=%d)",
+				i, len(payloads[i]), delta, after.TotalAlloc-before.TotalAlloc)
+		}
+
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		outIncomp, okIncomp := CompressRawKVBatchPayloadTo(dst, incomp)
+		runtime.ReadMemStats(&after)
+		if okIncomp || len(outIncomp) != len(incomp) {
+			t.Fatalf("step %d: expected incompressible payload not to compress", i)
+		}
+		if delta := after.Mallocs - before.Mallocs; delta != 0 {
+			t.Fatalf("step %d (incompressible probe): expected 0 mallocs across GC, got %d (alloc_bytes=%d)",
+				i, delta, after.TotalAlloc-before.TotalAlloc)
+		}
+	}
+}
+
+func TestRawKVBatchCompressTrimPools(t *testing.T) {
+	TrimRawKVBatchCompressPools()
+
+	compRaw := rawKVCompressBenchBuildPayload(t, "repeat_tail64_pool2048", 8000, 256)
+	incompRaw := rawKVCompressBenchBuildPayload(t, "random_incompressible", 8000, 256)
+	dst := make([]byte, 0, RawKVBatchCompressedScratchCap(len(compRaw)))
+
+	wantComp, ok := CompressRawKVBatchPayloadTo(dst, compRaw)
+	if !ok {
+		t.Fatalf("expected compressible payload to compress")
+	}
+	wantCompCopy := append([]byte(nil), wantComp...)
+	if _, ok := CompressRawKVBatchPayloadTo(dst, incompRaw); ok {
+		t.Fatalf("expected incompressible payload not to compress")
+	}
+
+	if got := len(rawKVBatchMinLZSIMDPool.strong); got == 0 {
+		t.Fatalf("expected SIMD strong pool to retain an encoder before trim, got 0")
+	}
+	if got := len(rawKVBatchMinLZFastestPool.strong); got == 0 {
+		t.Fatalf("expected Fastest probe strong pool to retain an encoder before trim, got 0")
+	}
+
+	TrimRawKVBatchCompressPools()
+
+	if got := len(rawKVBatchMinLZSIMDPool.strong); got != 0 {
+		t.Fatalf("expected SIMD strong pool drained after TrimRawKVBatchCompressPools, got %d", got)
+	}
+	if got := len(rawKVBatchMinLZFastestPool.strong); got != 0 {
+		t.Fatalf("expected Fastest probe strong pool drained after TrimRawKVBatchCompressPools, got %d", got)
+	}
+
+	// Subsequent encodes must continue producing identical output and repopulate pools.
+	gotComp, ok := CompressRawKVBatchPayloadTo(dst, compRaw)
+	if !ok {
+		t.Fatalf("expected post-trim compressible payload to compress")
+	}
+	if !bytes.Equal(gotComp, wantCompCopy) {
+		t.Fatalf("post-trim compressed output mismatch")
+	}
+	if _, ok := CompressRawKVBatchPayloadTo(dst, incompRaw); ok {
+		t.Fatalf("expected post-trim incompressible payload not to compress")
+	}
+	if len(rawKVBatchMinLZSIMDPool.strong) == 0 || len(rawKVBatchMinLZFastestPool.strong) == 0 {
+		t.Fatalf("expected pools to repopulate after post-trim encodes")
+	}
+	TrimRawKVBatchCompressPools()
+}
+
+func TestRawKVBatchCompressPoolConcurrentStress(t *testing.T) {
+	TrimRawKVBatchCompressPools()
+	defer TrimRawKVBatchCompressPools()
+
+	compRaw := rawKVCompressBenchBuildPayload(t, "repeat_tail64_pool2048", 1200, 256)
+	incompRaw := rawKVCompressBenchBuildPayload(t, "random_incompressible", 1200, 256)
+
+	refDst := make([]byte, 0, RawKVBatchCompressedScratchCap(len(compRaw)))
+	refComp, ok := CompressRawKVBatchPayloadTo(refDst, compRaw)
+	if !ok {
+		t.Fatalf("expected reference payload to compress")
+	}
+	wantComp := append([]byte(nil), refComp...)
+
+	const (
+		workers = 12 // > rawKVBatchMinLZPoolCap (4) to exercise both strong channel and sync.Pool overflow
+		iters   = 16
+	)
+	var stopTrim atomic.Bool
+	var trimWG sync.WaitGroup
+	trimWG.Add(1)
+	go func() {
+		defer trimWG.Done()
+		for !stopTrim.Load() {
+			TrimRawKVBatchCompressPools()
+			runtime.Gosched()
+		}
+	}()
+
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(id int) {
+			defer wg.Done()
+			dst := make([]byte, 0, RawKVBatchCompressedScratchCap(len(compRaw)))
+			for i := 0; i < iters; i++ {
+				if (id+i)%3 == 0 {
+					out, compressed := CompressRawKVBatchPayloadTo(dst, incompRaw)
+					if compressed || !bytes.Equal(out, incompRaw) {
+						errCh <- errors.New("incompressible payload compressed or mutated under concurrency")
+						return
+					}
+					continue
+				}
+				out, compressed := CompressRawKVBatchPayloadTo(dst, compRaw)
+				if !compressed || !bytes.Equal(out, wantComp) {
+					errCh <- errors.New("compressible payload mismatch under concurrency")
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	stopTrim.Store(true)
+	trimWG.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

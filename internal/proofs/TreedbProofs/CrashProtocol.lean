@@ -6,8 +6,9 @@
   V2 replay (`TreedbProofs.CommandWAL`), aligned 1:1 with:
     - `internal/durabilitycut/durabilitycut.go` (`Point`)
     - `internal/powerlossoracle/scenario.go` (`Scenario.Validate`)
-    - `internal/powerlossoracle/variant.go` (`VariantFamily`)
+    - `internal/powerlossoracle/variant.go` (`VariantFamily`, stable vs dirty slots)
     - `internal/powerlossreopen/reopen.go` (`Stable`, `StableChild`)
+    - `engine/db/wal_recovery.go` (`appliedCommandLSN` distinct from `durableSeq`)
 -/
 
 import TreedbProofs.CapsuleStoreID
@@ -163,13 +164,38 @@ def CrashWriteback.canonicalName : CrashWriteback → String
   | .tornFormat           => "torn-format"
   | .oldPageReuse         => "old-page-reuse"
 
-/-! ## 3. Physical Disk State, Fence Ordering & Allowed Crash Outcomes -/
+/-! ## 3. Physical Disk State, Resource-Scoped Fence Ordering & Allowed Crash Outcomes -/
 
+/-- Modeled V6 primary capsule carrying `appliedCommandLSN` separately from
+    `slot.durableSeq`, matching `engine/db/wal_recovery.go:380-400`. -/
+structure ProtocolCapsule where
+  slot              : CapsuleSlot
+  appliedCommandLSN : Nat
+  deriving DecidableEq, Repr
+
+/-- Deterministic A/B capsule selection over `ProtocolCapsule`, preserving the
+    selected capsule's `appliedCommandLSN` and agreeing 1:1 with `selectCapsule`. -/
+def selectProtocolCapsule (slotA slotB : ProtocolCapsule) : Option ProtocolCapsule :=
+  match slotA.slot.valid, slotB.slot.valid with
+  | false, false => none
+  | true,  false => some slotA
+  | false, true  => some slotB
+  | true,  true  =>
+    if slotA.slot.commitSeq == slotB.slot.commitSeq then none
+    else if slotA.slot.commitSeq > slotB.slot.commitSeq then some slotA
+    else some slotB
+
+/-- Physical disk state tracking stable vs dirty A/B slot metadata separately
+    (matching `internal/powerlossoracle/variant.go:201-210, 251-259`), so
+    `syncedOnly` evaluates the stable slot pair while `fullWriteback` evaluates
+    the dirty promoted target slot. -/
 structure DiskState where
   stableResources   : List Nat
   volatileResources : List Nat
-  slotA             : CapsuleSlot
-  slotB             : CapsuleSlot
+  stableSlotA       : ProtocolCapsule
+  stableSlotB       : ProtocolCapsule
+  dirtySlotA        : ProtocolCapsule
+  dirtySlotB        : ProtocolCapsule
   durableAcks       : List Nat
   relaxedAcks       : List Nat
   livePagesByGen    : List (Nat × List Nat)
@@ -178,42 +204,60 @@ structure DiskState where
   deriving DecidableEq, Repr
 
 inductive CrashOutcome where
-  | accepted (selectedSlot : CapsuleSlot) (replayed : List (Nat × Nat))
+  | accepted (selectedSlot : ProtocolCapsule) (replayed : List (Nat × Nat))
   | rejected (reason : String)
   deriving DecidableEq, Repr
 
-/-- Per-round fence ordering predicate: whenever a publication round emits
-    `beforeIndexDataSync` or `beforeDependencyFileSync`, the corresponding
-    `afterIndexDataSync` / `afterDependencyFileSync` must precede
-    `beforeMetaWrite` / `afterMetaWrite`. -/
-def protocolWellOrderedLoop (indexSyncPending depSyncPending : Bool) : List ProtocolStep → Bool
+/-- Cut event annotated with its target dependency resource suffix (e.g.
+    `"command-wal"`, `"value-log"`, `"auxiliary"`). -/
+structure ProtocolEvent where
+  step     : ProtocolStep
+  resource : String := ""
+  deriving DecidableEq, Repr
+
+private def addUniqueStr (xs : List String) (s : String) : List String :=
+  if xs.contains s then xs else s :: xs
+
+/-- Per-round resource-scoped fence ordering predicate: whenever a publication
+    round emits `beforeIndexDataSync` or `beforeDependencyFileSync:<res>`, the
+    matching `afterIndexDataSync` and `afterDependencyFileSync:<res>` for EVERY
+    pending resource `<res>` must precede `beforeMetaWrite` / `afterMetaWrite`. -/
+def protocolEventsWellOrderedLoop (indexSyncPending : Bool) (pendingDeps : List String) :
+    List ProtocolEvent → Bool
   | [] => true
-  | step :: rest =>
-    match step with
-    | .beforeIndexDataSync      => protocolWellOrderedLoop true depSyncPending rest
-    | .afterIndexDataSync       => protocolWellOrderedLoop false depSyncPending rest
-    | .beforeDependencyFileSync => protocolWellOrderedLoop indexSyncPending true rest
-    | .afterDependencyFileSync  => protocolWellOrderedLoop indexSyncPending false rest
+  | ev :: rest =>
+    match ev.step with
+    | .beforeIndexDataSync      => protocolEventsWellOrderedLoop true pendingDeps rest
+    | .afterIndexDataSync       => protocolEventsWellOrderedLoop false pendingDeps rest
+    | .beforeDependencyFileSync =>
+      protocolEventsWellOrderedLoop indexSyncPending (addUniqueStr pendingDeps ev.resource) rest
+    | .afterDependencyFileSync  =>
+      protocolEventsWellOrderedLoop indexSyncPending (pendingDeps.filter (fun r => r != ev.resource)) rest
     | .beforeMetaWrite          =>
-      if indexSyncPending || depSyncPending then false
-      else protocolWellOrderedLoop false false rest
+      if indexSyncPending || !pendingDeps.isEmpty then false
+      else protocolEventsWellOrderedLoop false [] rest
     | .afterMetaWrite           =>
-      if indexSyncPending || depSyncPending then false
-      else protocolWellOrderedLoop false false rest
-    | _                         => protocolWellOrderedLoop indexSyncPending depSyncPending rest
+      if indexSyncPending || !pendingDeps.isEmpty then false
+      else protocolEventsWellOrderedLoop false [] rest
+    | _                         => protocolEventsWellOrderedLoop indexSyncPending pendingDeps rest
+
+def ProtocolEventsWellOrdered (events : List ProtocolEvent) : Bool :=
+  protocolEventsWellOrderedLoop false [] events
 
 def ProtocolWellOrdered (steps : List ProtocolStep) : Bool :=
-  protocolWellOrderedLoop false false steps
+  ProtocolEventsWellOrdered (steps.map fun s => { step := s, resource := "" })
 
-/-- Returns `true` if `page` is live in any recoverable generation (`slotA` or
-    `slotB` when valid). -/
+/-- Returns `true` if `page` is live in any recoverable generation present in
+    either the stable or dirty capsule slot pair. -/
 def isProtectedLivePage (st : DiskState) (page : Nat) : Bool :=
   st.livePagesByGen.any fun entry =>
     let gen := entry.1
     let pages := entry.2
     let recoverable :=
-      (st.slotA.valid && st.slotA.commitSeq == gen) ||
-      (st.slotB.valid && st.slotB.commitSeq == gen)
+      (st.stableSlotA.slot.valid && st.stableSlotA.slot.commitSeq == gen) ||
+      (st.stableSlotB.slot.valid && st.stableSlotB.slot.commitSeq == gen) ||
+      (st.dirtySlotA.slot.valid && st.dirtySlotA.slot.commitSeq == gen) ||
+      (st.dirtySlotB.slot.valid && st.dirtySlotB.slot.commitSeq == gen)
     recoverable && pages.contains page
 
 def hasPageReuseViolation (st : DiskState) : Bool :=
@@ -225,36 +269,45 @@ def verifyProtocolSafety (steps : List ProtocolStep) (st : DiskState) : Bool :=
 /-- A candidate primary capsule slot is dependency-complete under `wb` iff it is
     valid and its generation's resource closure is present in `stableResources`
     (or in `volatileResources` when `wb == .fullWriteback`), or `commitSeq == 0`. -/
-def slotResourcesAvailable (st : DiskState) (wb : CrashWriteback) (slot : CapsuleSlot) : Bool :=
-  slot.valid &&
-    (slot.commitSeq == 0 ||
-     st.stableResources.contains slot.commitSeq ||
-     (wb == .fullWriteback && st.volatileResources.contains slot.commitSeq))
+def slotResourcesAvailable (st : DiskState) (wb : CrashWriteback) (c : ProtocolCapsule) : Bool :=
+  c.slot.valid &&
+    (c.slot.commitSeq == 0 ||
+     st.stableResources.contains c.slot.commitSeq ||
+     (wb == .fullWriteback && st.volatileResources.contains c.slot.commitSeq))
 
-def filterSlotForWriteback (st : DiskState) (wb : CrashWriteback) (slot : CapsuleSlot) : CapsuleSlot :=
-  { slot with valid := slotResourcesAvailable st wb slot }
+def filterSlotForWriteback (st : DiskState) (wb : CrashWriteback) (c : ProtocolCapsule) : ProtocolCapsule :=
+  { c with slot := { c.slot with valid := slotResourcesAvailable st wb c } }
 
-/-- Compose `selectCapsule` (`CapsuleStoreID`) and `classifyV2Frames`
-    (`CommandWAL`) into a single crash-recovery outcome. -/
-def evalCapsuleAndWAL (slotA slotB : CapsuleSlot) (frames : List WALFrame) : CrashOutcome :=
-  match selectCapsule slotA slotB with
+/-- Select the stable vs dirty slot image exposed by `wb`, matching
+    `internal/powerlossoracle/variant.go:201-210, 251-259`. -/
+def effectiveSlotPair (st : DiskState) (wb : CrashWriteback) : ProtocolCapsule × ProtocolCapsule :=
+  match wb with
+  | .syncedOnly | .oldPageReuse => (st.stableSlotA, st.stableSlotB)
+  | _                           => (st.dirtySlotA, st.dirtySlotB)
+
+/-- Compose `selectProtocolCapsule` (V6 capsule selection) and `classifyV2Frames`
+    (`CommandWAL`) using `chosen.appliedCommandLSN` (NOT `chosen.slot.durableSeq`),
+    matching `engine/db/wal_recovery.go:380-400`. -/
+def evalCapsuleAndWAL (slotA slotB : ProtocolCapsule) (frames : List WALFrame) : CrashOutcome :=
+  match selectProtocolCapsule slotA slotB with
   | none => .rejected "no valid primary capsule"
   | some chosen =>
-    match classifyV2Frames chosen.durableSeq frames with
+    match classifyV2Frames chosen.appliedCommandLSN frames with
     | .error err => .rejected err
     | .ok replayed => .accepted chosen replayed
 
 /-- Legal crash-recovery outcomes for `(st, wb)` composing V6 capsule selection
-    and Command WAL V2 replay. -/
+    over the stable/dirty slot image for `wb` and Command WAL V2 replay. -/
 def allowedCrashOutcomes (st : DiskState) (wb : CrashWriteback) : List CrashOutcome :=
-  let a := filterSlotForWriteback st wb st.slotA
-  let b := filterSlotForWriteback st wb st.slotB
+  let (rawA, rawB) := effectiveSlotPair st wb
+  let a := filterSlotForWriteback st wb rawA
+  let b := filterSlotForWriteback st wb rawB
   match wb with
   | .syncedOnly | .fullWriteback =>
     [evalCapsuleAndWAL a b st.walFrames]
   | .tornFormat =>
-    [evalCapsuleAndWAL { a with valid := false } b st.walFrames,
-     evalCapsuleAndWAL a { b with valid := false } st.walFrames,
+    [evalCapsuleAndWAL { a with slot := { a.slot with valid := false } } b st.walFrames,
+     evalCapsuleAndWAL a { b with slot := { b.slot with valid := false } } st.walFrames,
      evalCapsuleAndWAL a b st.walFrames]
   | .targetMetaOnly | .oneMissingDependency | .dataWithoutNamespace | .namespaceWithoutData =>
     [evalCapsuleAndWAL a b st.walFrames,
@@ -265,7 +318,67 @@ def allowedCrashOutcomes (st : DiskState) (wb : CrashWriteback) : List CrashOutc
     else
       [evalCapsuleAndWAL a b st.walFrames]
 
+/-- State-level well-formedness invariant for `DiskState`: every durable
+    acknowledgement in `st.durableAcks` is covered either by the
+    `appliedCommandLSN` of every valid capsule slot in `st` (both stable and
+    dirty pairs) OR by the durable WAL frontier
+    `durableFrontier (sortWALFramesByLSN st.walFrames)`. -/
+def DiskStateWellFormed (st : DiskState) : Prop :=
+  ∀ seq ∈ st.durableAcks,
+    (∀ c ∈ [st.stableSlotA, st.stableSlotB, st.dirtySlotA, st.dirtySlotB],
+      c.slot.valid = true → seq ≤ c.appliedCommandLSN) ∨
+    seq ≤ durableFrontier (sortWALFramesByLSN st.walFrames)
+
 /-! ## 4. End-to-End Crash-Protocol Safety Theorems -/
+
+private theorem mem_insertWALFrameByLSN (x : WALFrame) (xs : List WALFrame) (y : WALFrame) :
+    y ∈ insertWALFrameByLSN x xs ↔ y = x ∨ y ∈ xs := by
+  induction xs with
+  | nil =>
+    simp [insertWALFrameByLSN]
+  | cons z zs ih =>
+    unfold insertWALFrameByLSN
+    split
+    · simp only [List.mem_cons]
+    · simp only [List.mem_cons, ih]
+      constructor
+      · intro h
+        rcases h with rfl | rfl | hZs
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inl rfl
+        · exact Or.inr (Or.inr hZs)
+      · intro h
+        rcases h with rfl | hZ
+        · exact Or.inr (Or.inl rfl)
+        · rcases hZ with rfl | hZs
+          · exact Or.inl rfl
+          · exact Or.inr (Or.inr hZs)
+
+private theorem mem_sortWALFramesByLSN (xs : List WALFrame) (y : WALFrame) :
+    y ∈ sortWALFramesByLSN xs ↔ y ∈ xs := by
+  induction xs with
+  | nil =>
+    simp [sortWALFramesByLSN]
+  | cons x xs ih =>
+    unfold sortWALFramesByLSN
+    rw [mem_insertWALFrameByLSN, ih, List.mem_cons]
+
+private theorem durableFrontier_ge_of_mem (xs : List WALFrame) (f : WALFrame)
+    (hMem : f ∈ xs) (hDur : (!f.incomplete && f.durable) = true) :
+    f.lsn ≤ durableFrontier xs := by
+  induction xs with
+  | nil => cases hMem
+  | cons x xs ih =>
+    unfold durableFrontier
+    rcases List.mem_cons.mp hMem with rfl | hTail
+    · simp only [hDur, ↓reduceIte]
+      exact Nat.le_max_left _ _
+    · have hTailLe := ih hTail
+      cases hXD : (!x.incomplete && x.durable)
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        exact hTailLe
+      · simp only [↓reduceIte]
+        exact Nat.le_trans hTailLe (Nat.le_max_right _ _)
 
 private theorem durableFrontier_has_witness (xs : List WALFrame) :
     durableFrontier xs = 0 ∨
@@ -289,6 +402,41 @@ private theorem durableFrontier_has_witness (xs : List WALFrame) :
         rcases ih with h0 | ⟨f, hf, hFD, hEq⟩
         · exact Or.inl h0
         · exact Or.inr ⟨f, List.mem_cons_of_mem _ hf, hFD, hEq⟩
+
+private theorem durableFrontier_le_of_subset (xs ys : List WALFrame)
+    (hSub : ∀ f ∈ xs, f ∈ ys) :
+    durableFrontier xs ≤ durableFrontier ys := by
+  rcases durableFrontier_has_witness xs with hZero | ⟨f, hf, hFD, hEq⟩
+  · omega
+  · rw [← hEq]
+    exact durableFrontier_ge_of_mem ys f (hSub f hf) hFD
+
+/-- Transition-preservation theorem for `DiskStateWellFormed`: appending a
+    complete durable WAL frame `f` (`f.incomplete = false`, `f.durable = true`)
+    and recording `f.lsn` in `durableAcks` preserves `DiskStateWellFormed`. -/
+theorem diskState_durableAck_append_preserves_wf
+    (st : DiskState) (f : WALFrame)
+    (hWF : DiskStateWellFormed st)
+    (hComplete : f.incomplete = false)
+    (hDurable : f.durable = true) :
+    DiskStateWellFormed { st with
+      durableAcks := f.lsn :: st.durableAcks,
+      walFrames   := f :: st.walFrames } := by
+  intro seq hMem
+  have hSub : ∀ g ∈ sortWALFramesByLSN st.walFrames,
+      g ∈ sortWALFramesByLSN (f :: st.walFrames) := by
+    intro g hg
+    rw [mem_sortWALFramesByLSN] at hg ⊢
+    exact List.mem_cons_of_mem _ hg
+  rcases List.mem_cons.mp hMem with rfl | hOld
+  · right
+    have hfMem : f ∈ sortWALFramesByLSN (f :: st.walFrames) := by
+      rw [mem_sortWALFramesByLSN]
+      exact List.mem_cons_self ..
+    exact durableFrontier_ge_of_mem _ f hfMem (by simp [hComplete, hDurable])
+  · rcases hWF seq hOld with hSlots | hFr
+    · exact Or.inl hSlots
+    · exact Or.inr (Nat.le_trans hFr (durableFrontier_le_of_subset _ _ hSub))
 
 private theorem classifyV2Loop_covers_durable_horizon
     (applied frontier : Nat) (xs : List WALFrame) :
@@ -372,96 +520,12 @@ private theorem classifyV2Frames_covers_durable_frontier
       (sortWALFramesByLSN frames) (applied + 1) none replayed
       (Nat.lt_succ_self applied) hOk hWit seq hAbove hBelow
 
-private theorem evalCapsuleAndWAL_accepted_spec
-    (slotA slotB : CapsuleSlot) (frames : List WALFrame)
-    (chosen : CapsuleSlot) (replayed : List (Nat × Nat))
-    (hAcc : evalCapsuleAndWAL slotA slotB frames = .accepted chosen replayed) :
-    selectCapsule slotA slotB = some chosen ∧
-    classifyV2Frames chosen.durableSeq frames = .ok replayed := by
-  unfold evalCapsuleAndWAL at hAcc
-  cases hSel : selectCapsule slotA slotB with
-  | none => simp [hSel] at hAcc
-  | some c =>
-    simp only [hSel] at hAcc
-    cases hCls : classifyV2Frames c.durableSeq frames with
-    | error e => simp [hCls] at hAcc
-    | ok r =>
-      simp only [hCls, CrashOutcome.accepted.injEq] at hAcc
-      rcases hAcc with ⟨rfl, rfl⟩
-      exact ⟨rfl, hCls⟩
-
-private theorem allowedCrashOutcomes_accepted_origin
-    (st : DiskState) (wb : CrashWriteback)
-    (chosen : CapsuleSlot) (replayed : List (Nat × Nat))
-    (hMem : CrashOutcome.accepted chosen replayed ∈ allowedCrashOutcomes st wb) :
-    ∃ (a b : CapsuleSlot),
-      (a = filterSlotForWriteback st wb st.slotA ∨ a = { filterSlotForWriteback st wb st.slotA with valid := false }) ∧
-      (b = filterSlotForWriteback st wb st.slotB ∨ b = { filterSlotForWriteback st wb st.slotB with valid := false }) ∧
-      evalCapsuleAndWAL a b st.walFrames = .accepted chosen replayed := by
-  unfold allowedCrashOutcomes at hMem
-  cases wb <;> dsimp only at hMem
-  · simp only [List.mem_singleton] at hMem
-    exact ⟨_, _, Or.inl rfl, Or.inl rfl, hMem.symm⟩
-  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
-    rcases hMem with h1 | h2
-    · exact ⟨_, _, Or.inl rfl, Or.inl rfl, h1.symm⟩
-    · cases h2
-  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
-    rcases hMem with h1 | h2
-    · exact ⟨_, _, Or.inl rfl, Or.inl rfl, h1.symm⟩
-    · cases h2
-  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
-    rcases hMem with h1 | h2
-    · exact ⟨_, _, Or.inl rfl, Or.inl rfl, h1.symm⟩
-    · cases h2
-  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
-    rcases hMem with h1 | h2
-    · exact ⟨_, _, Or.inl rfl, Or.inl rfl, h1.symm⟩
-    · cases h2
-  · simp only [List.mem_singleton] at hMem
-    exact ⟨_, _, Or.inl rfl, Or.inl rfl, hMem.symm⟩
-  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
-    rcases hMem with h1 | h2 | h3
-    · exact ⟨_, _, Or.inr rfl, Or.inl rfl, h1.symm⟩
-    · exact ⟨_, _, Or.inl rfl, Or.inr rfl, h2.symm⟩
-    · exact ⟨_, _, Or.inl rfl, Or.inl rfl, h3.symm⟩
-  · cases hReuse : hasPageReuseViolation st
-    · simp only [hReuse, Bool.false_eq_true, ↓reduceIte, List.mem_singleton] at hMem
-      exact ⟨_, _, Or.inl rfl, Or.inl rfl, hMem.symm⟩
-    · simp only [hReuse, ↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hMem
-      rcases hMem with h1 | h2
-      · cases h1
-      · exact ⟨_, _, Or.inl rfl, Or.inl rfl, h2.symm⟩
-
-/-- Theorem 1 (End-to-End Durable Ack Preservation):
-    For any accepted crash-recovery outcome in `allowedCrashOutcomes st wb`,
-    every durable acknowledgement covered either by the selected capsule's
-    `durableSeq` or by the durable WAL frontier is guaranteed to be preserved
-    (either at/below `chosen.durableSeq` or replayed in `replayed`). -/
-theorem crash_cut_preserves_durable_acks
-    (st : DiskState) (wb : CrashWriteback)
-    (chosen : CapsuleSlot) (replayed : List (Nat × Nat))
-    (hAcc : CrashOutcome.accepted chosen replayed ∈ allowedCrashOutcomes st wb)
-    (hCovered : ∀ seq ∈ st.durableAcks,
-      seq ≤ chosen.durableSeq ∨ seq ≤ durableFrontier (sortWALFramesByLSN st.walFrames)) :
-    ∀ seq ∈ st.durableAcks,
-      seq ≤ chosen.durableSeq ∨ ∃ h, (seq, h) ∈ replayed := by
-  obtain ⟨a, b, _, _, hEval⟩ := allowedCrashOutcomes_accepted_origin st wb chosen replayed hAcc
-  obtain ⟨_, hWAL⟩ := evalCapsuleAndWAL_accepted_spec a b st.walFrames chosen replayed hEval
-  intro seq hSeq
-  by_cases hLe : seq ≤ chosen.durableSeq
-  · exact Or.inl hLe
-  · have hGt : chosen.durableSeq < seq := Nat.not_le.mp hLe
-    rcases hCovered seq hSeq with hLe2 | hFr
-    · exact Or.inl hLe2
-    · exact Or.inr (classifyV2Frames_covers_durable_frontier chosen.durableSeq st.walFrames replayed hWAL seq hGt hFr)
-
-private theorem selectCapsule_mem_valid
-    (a b chosen : CapsuleSlot)
-    (hSel : selectCapsule a b = some chosen) :
-    (chosen = a ∧ a.valid = true) ∨ (chosen = b ∧ b.valid = true) := by
-  unfold selectCapsule at hSel
-  cases hA : a.valid <;> cases hB : b.valid
+private theorem selectProtocolCapsule_mem_valid
+    (a b chosen : ProtocolCapsule)
+    (hSel : selectProtocolCapsule a b = some chosen) :
+    (chosen = a ∧ a.slot.valid = true) ∨ (chosen = b ∧ b.slot.valid = true) := by
+  unfold selectProtocolCapsule at hSel
+  cases hA : a.slot.valid <;> cases hB : b.slot.valid
   · simp [hA, hB] at hSel
   · simp only [hA, hB, Option.some.injEq] at hSel
     exact Or.inr ⟨hSel.symm, rfl⟩
@@ -474,22 +538,92 @@ private theorem selectCapsule_mem_valid
       · exact Or.inl ⟨(Option.some.inj hSel).symm, rfl⟩
       · exact Or.inr ⟨(Option.some.inj hSel).symm, rfl⟩
 
-/-- Theorem 2 (No Incomplete Generation Selection):
-    Every accepted crash outcome in `allowedCrashOutcomes st wb` selects a capsule
-    slot whose dependency closure is complete under `wb` (`slotResourcesAvailable
-    st wb chosen = true`). Incomplete generations are never selected. -/
-theorem crash_cut_never_selects_incomplete_generation
+private theorem evalCapsuleAndWAL_accepted_spec
+    (slotA slotB : ProtocolCapsule) (frames : List WALFrame)
+    (chosen : ProtocolCapsule) (replayed : List (Nat × Nat))
+    (hAcc : evalCapsuleAndWAL slotA slotB frames = .accepted chosen replayed) :
+    selectProtocolCapsule slotA slotB = some chosen ∧
+    classifyV2Frames chosen.appliedCommandLSN frames = .ok replayed := by
+  unfold evalCapsuleAndWAL at hAcc
+  cases hSel : selectProtocolCapsule slotA slotB with
+  | none => simp [hSel] at hAcc
+  | some c =>
+    simp only [hSel] at hAcc
+    cases hCls : classifyV2Frames c.appliedCommandLSN frames with
+    | error e => simp [hCls] at hAcc
+    | ok r =>
+      simp only [hCls, CrashOutcome.accepted.injEq] at hAcc
+      rcases hAcc with ⟨rfl, rfl⟩
+      exact ⟨rfl, hCls⟩
+
+private theorem effectiveSlotPair_mem (st : DiskState) (wb : CrashWriteback) :
+    (effectiveSlotPair st wb).1 ∈ [st.stableSlotA, st.stableSlotB, st.dirtySlotA, st.dirtySlotB] ∧
+    (effectiveSlotPair st wb).2 ∈ [st.stableSlotA, st.stableSlotB, st.dirtySlotA, st.dirtySlotB] := by
+  cases wb <;> simp [effectiveSlotPair]
+
+private theorem allowedCrashOutcomes_accepted_origin
     (st : DiskState) (wb : CrashWriteback)
-    (chosen : CapsuleSlot) (replayed : List (Nat × Nat))
+    (chosen : ProtocolCapsule) (replayed : List (Nat × Nat))
+    (hMem : CrashOutcome.accepted chosen replayed ∈ allowedCrashOutcomes st wb) :
+    ∃ (rawA rawB a b : ProtocolCapsule),
+      (rawA, rawB) = effectiveSlotPair st wb ∧
+      (a = filterSlotForWriteback st wb rawA ∨ a = { filterSlotForWriteback st wb rawA with slot := { (filterSlotForWriteback st wb rawA).slot with valid := false } }) ∧
+      (b = filterSlotForWriteback st wb rawB ∨ b = { filterSlotForWriteback st wb rawB with slot := { (filterSlotForWriteback st wb rawB).slot with valid := false } }) ∧
+      evalCapsuleAndWAL a b st.walFrames = .accepted chosen replayed := by
+  unfold allowedCrashOutcomes at hMem
+  cases wb <;> dsimp only at hMem
+  · simp only [List.mem_singleton] at hMem
+    exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, hMem.symm⟩
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
+    rcases hMem with h1 | h2
+    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, h1.symm⟩
+    · cases h2
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
+    rcases hMem with h1 | h2
+    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, h1.symm⟩
+    · cases h2
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
+    rcases hMem with h1 | h2
+    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, h1.symm⟩
+    · cases h2
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
+    rcases hMem with h1 | h2
+    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, h1.symm⟩
+    · cases h2
+  · simp only [List.mem_singleton] at hMem
+    exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, hMem.symm⟩
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
+    rcases hMem with h1 | h2 | h3
+    · exact ⟨_, _, _, _, rfl, Or.inr rfl, Or.inl rfl, h1.symm⟩
+    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inr rfl, h2.symm⟩
+    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, h3.symm⟩
+  · cases hReuse : hasPageReuseViolation st
+    · simp only [hReuse, Bool.false_eq_true, ↓reduceIte, List.mem_singleton] at hMem
+      exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, hMem.symm⟩
+    · simp only [hReuse, ↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hMem
+      rcases hMem with h1 | h2
+      · cases h1
+      · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, h2.symm⟩
+
+private theorem chosen_origin_in_diskState
+    (st : DiskState) (wb : CrashWriteback)
+    (chosen : ProtocolCapsule) (replayed : List (Nat × Nat))
     (hAcc : CrashOutcome.accepted chosen replayed ∈ allowedCrashOutcomes st wb) :
-    slotResourcesAvailable st wb chosen = true := by
-  obtain ⟨a, b, hAOpt, hBOpt, hEval⟩ := allowedCrashOutcomes_accepted_origin st wb chosen replayed hAcc
+    ∃ raw ∈ [st.stableSlotA, st.stableSlotB, st.dirtySlotA, st.dirtySlotB],
+      raw.slot.valid = true ∧
+      chosen.appliedCommandLSN = raw.appliedCommandLSN ∧
+      slotResourcesAvailable st wb chosen = true := by
+  obtain ⟨rawA, rawB, a, b, hPair, hAOpt, hBOpt, hEval⟩ :=
+    allowedCrashOutcomes_accepted_origin st wb chosen replayed hAcc
   obtain ⟨hSel, _⟩ := evalCapsuleAndWAL_accepted_spec a b st.walFrames chosen replayed hEval
-  rcases selectCapsule_mem_valid a b chosen hSel with ⟨rfl, hValid⟩ | ⟨rfl, hValid⟩
+  have hPairMem := effectiveSlotPair_mem st wb
+  rw [← hPair] at hPairMem
+  rcases selectProtocolCapsule_mem_valid a b chosen hSel with ⟨rfl, hValid⟩ | ⟨rfl, hValid⟩
   · rcases hAOpt with rfl | rfl
     · unfold filterSlotForWriteback at hValid
       dsimp only at hValid
       have hRes := (Bool.and_eq_true _ _).mp hValid
+      refine ⟨rawA, hPairMem.1, hRes.1, rfl, ?_⟩
       unfold slotResourcesAvailable filterSlotForWriteback
       simp only [hValid, Bool.true_and]
       exact hRes.2
@@ -498,10 +632,50 @@ theorem crash_cut_never_selects_incomplete_generation
     · unfold filterSlotForWriteback at hValid
       dsimp only at hValid
       have hRes := (Bool.and_eq_true _ _).mp hValid
+      refine ⟨rawB, hPairMem.2, hRes.1, rfl, ?_⟩
       unfold slotResourcesAvailable filterSlotForWriteback
       simp only [hValid, Bool.true_and]
       exact hRes.2
     · simp at hValid
+
+/-- Theorem 1 (End-to-End Durable Ack Preservation):
+    Assuming `DiskStateWellFormed st` (every durable acknowledgement in
+    `st.durableAcks` is either at/below the `appliedCommandLSN` of every valid
+    slot in `st` or bounded by `durableFrontier (sortWALFramesByLSN st.walFrames)`),
+    for any accepted crash-recovery outcome in `allowedCrashOutcomes st wb`,
+    every durable acknowledgement in `st.durableAcks` is preserved — either
+    already applied in `chosen.appliedCommandLSN` or replayed in `replayed`. -/
+theorem crash_cut_preserves_durable_acks
+    (st : DiskState) (wb : CrashWriteback)
+    (chosen : ProtocolCapsule) (replayed : List (Nat × Nat))
+    (hWF : DiskStateWellFormed st)
+    (hAcc : CrashOutcome.accepted chosen replayed ∈ allowedCrashOutcomes st wb) :
+    ∀ seq ∈ st.durableAcks,
+      seq ≤ chosen.appliedCommandLSN ∨ ∃ h, (seq, h) ∈ replayed := by
+  obtain ⟨_, _, a, b, _, _, _, hEval⟩ := allowedCrashOutcomes_accepted_origin st wb chosen replayed hAcc
+  obtain ⟨_, hWAL⟩ := evalCapsuleAndWAL_accepted_spec a b st.walFrames chosen replayed hEval
+  obtain ⟨raw, hRawMem, hRawValid, hAppEq, _⟩ := chosen_origin_in_diskState st wb chosen replayed hAcc
+  intro seq hSeq
+  by_cases hLe : seq ≤ chosen.appliedCommandLSN
+  · exact Or.inl hLe
+  · have hGt : chosen.appliedCommandLSN < seq := Nat.not_le.mp hLe
+    rcases hWF seq hSeq with hSlots | hFr
+    · have hLeRaw : seq ≤ raw.appliedCommandLSN := hSlots raw hRawMem hRawValid
+      rw [← hAppEq] at hLeRaw
+      exact Or.inl hLeRaw
+    · exact Or.inr (classifyV2Frames_covers_durable_frontier chosen.appliedCommandLSN st.walFrames replayed hWAL seq hGt hFr)
+
+/-- Theorem 2 (No Incomplete Generation Selection):
+    Every accepted crash outcome in `allowedCrashOutcomes st wb` selects a capsule
+    slot whose dependency closure is complete under `wb` (`slotResourcesAvailable
+    st wb chosen = true`). Incomplete generations are never selected. -/
+theorem crash_cut_never_selects_incomplete_generation
+    (st : DiskState) (wb : CrashWriteback)
+    (chosen : ProtocolCapsule) (replayed : List (Nat × Nat))
+    (hAcc : CrashOutcome.accepted chosen replayed ∈ allowedCrashOutcomes st wb) :
+    slotResourcesAvailable st wb chosen = true := by
+  obtain ⟨_, _, _, _, hAvail⟩ := chosen_origin_in_diskState st wb chosen replayed hAcc
+  exact hAvail
 
 private theorem classifyV2Loop_discarding_nil
     (applied frontier : Nat) (xs : List WALFrame) :
@@ -597,24 +771,25 @@ private theorem classifyV2Loop_replayed_contiguous
 
 /-- Theorem 3 (Relaxed Loss Is Strictly Suffix-Only):
     For any accepted crash outcome in `allowedCrashOutcomes st wb` and any two
-    sequences `a < b` strictly above `chosen.durableSeq`, if `b` is recovered in
-    `replayed`, then `a` MUST also be recovered in `replayed`. Relaxed crash
-    loss can only drop a trailing suffix and can never create a non-suffix hole. -/
+    sequences `a < b` strictly above `chosen.appliedCommandLSN`, if `b` is
+    recovered in `replayed`, then `a` MUST also be recovered in `replayed`.
+    Relaxed crash loss can only drop a trailing suffix and can never create a
+    non-suffix hole. -/
 theorem crash_cut_relaxed_loss_is_suffix_only
     (st : DiskState) (wb : CrashWriteback)
-    (chosen : CapsuleSlot) (replayed : List (Nat × Nat))
+    (chosen : ProtocolCapsule) (replayed : List (Nat × Nat))
     (hAcc : CrashOutcome.accepted chosen replayed ∈ allowedCrashOutcomes st wb)
-    (a b : Nat) (hAbove : chosen.durableSeq < a) (hLt : a < b)
+    (a b : Nat) (hAbove : chosen.appliedCommandLSN < a) (hLt : a < b)
     (hRecB : ∃ hb, (b, hb) ∈ replayed) :
     ∃ ha, (a, ha) ∈ replayed := by
-  obtain ⟨slotA, slotB, _, _, hEval⟩ := allowedCrashOutcomes_accepted_origin st wb chosen replayed hAcc
+  obtain ⟨_, _, slotA, slotB, _, _, _, hEval⟩ := allowedCrashOutcomes_accepted_origin st wb chosen replayed hAcc
   obtain ⟨_, hWAL⟩ := evalCapsuleAndWAL_accepted_spec slotA slotB st.walFrames chosen replayed hEval
   unfold classifyV2Frames at hWAL
   dsimp only at hWAL
-  obtain ⟨hBounds, hCov⟩ := classifyV2Loop_replayed_contiguous chosen.durableSeq
+  obtain ⟨hBounds, hCov⟩ := classifyV2Loop_replayed_contiguous chosen.appliedCommandLSN
     (durableFrontier (sortWALFramesByLSN st.walFrames))
     (sortWALFramesByLSN st.walFrames)
-    (chosen.durableSeq + 1) none false replayed hWAL
+    (chosen.appliedCommandLSN + 1) none false replayed hWAL
   obtain ⟨hb, hMemB⟩ := hRecB
   have hBnd := hBounds (b, hb) hMemB
   exact hCov a (by omega) (by omega)
@@ -851,36 +1026,107 @@ private def evaluateScenarioModel (s : ScenarioModel) : Option (String × String
 
 /-! ## 6. Observed Evidence Verification (Bridging All 29 Continuous Witnesses) -/
 
-private def extractCutPointFromEvent (ev : String) : Option ProtocolStep :=
+private def recognizedNonCutEventPrefixes : List String :=
+  ["create", "create-captured", "create-dir", "create-observed",
+   "overlay", "promote-range", "rename", "replay-window",
+   "sync-dir", "sync-file", "unlink"]
+
+private def splitFirstColon (s : String) : Option (String × String) :=
+  match s.splitOn ":" with
+  | [] | [_] => none
+  | head :: tail => some (head, String.intercalate ":" tail)
+
+private def isRecognizedTraceEvent (ev : String) : Bool :=
+  match splitFirstColon ev with
+  | none => false
+  | some (kind, rest) =>
+    if kind == "cut" then
+      match splitFirstColon rest with
+      | none => false
+      | some (pointStr, _) =>
+        if pointStr.isEmpty then true
+        else (ProtocolStep.parse pointStr).isSome
+    else
+      recognizedNonCutEventPrefixes.contains kind
+
+private def extractCutEventFromTrace (ev : String) : Option ProtocolEvent :=
   if ev.startsWith "cut:" then
-    let rest := (ev.drop 4)
-    let pointStr := (rest.splitOn ":").headD ""
-    ProtocolStep.parse pointStr
+    match splitFirstColon (ev.drop 4) with
+    | none => none
+    | some (pointStr, resStr) =>
+      if pointStr.isEmpty then none
+      else
+        match ProtocolStep.parse pointStr with
+        | none => none
+        | some step => some { step := step, resource := resStr }
   else
     none
 
 /-- Partition `operation_trace.json` `events` into individual publication rounds
-    bounded by `replay-window:` and `cut:after-meta-sync:` markers. -/
-private def partitionEventRounds (events : List String) : List (List ProtocolStep) :=
+    bounded by `replay-window:` and `cut:after-meta-sync:` markers while
+    preserving the resource suffix on every cut event. -/
+private def partitionEventRounds (events : List String) : List (List ProtocolEvent) :=
   let (rounds, cur) :=
-    events.foldl (fun (acc : List (List ProtocolStep) × List ProtocolStep) ev =>
+    events.foldl (fun (acc : List (List ProtocolEvent) × List ProtocolEvent) ev =>
       let (done, current) := acc
       if ev.startsWith "replay-window:" then
         if current.isEmpty then (done, [])
         else (done ++ [current.reverse], [])
       else
-        match extractCutPointFromEvent ev with
+        match extractCutEventFromTrace ev with
         | none => (done, current)
-        | some step =>
-          let current' := step :: current
-          if step == .afterMetaSync then
+        | some pe =>
+          let current' := pe :: current
+          if pe.step == .afterMetaSync then
             (done ++ [current'.reverse], [])
           else
             (done, current')) ([], [])
   if cur.isEmpty then rounds else rounds ++ [cur.reverse]
 
-private def checkRoundsWellOrdered (rounds : List (List ProtocolStep)) : Bool :=
-  rounds.all ProtocolWellOrdered
+private def checkRoundsWellOrdered (rounds : List (List ProtocolEvent)) : Bool :=
+  rounds.all ProtocolEventsWellOrdered
+
+/-- Parse `cut/<name>/<cut-point>/<occ>` (matching `powerlosscert.parseCutAddress`). -/
+private def parseCutIDAddress (cutID : String) : Option (String × Nat) :=
+  match cutID.splitOn "/" with
+  | "cut" :: _ :: cutPoint :: occStr :: _ =>
+    match occStr.toNat? with
+    | some occ => some (cutPoint, occ)
+    | none => none
+  | _ => none
+
+/-- Exact port of `internal/powerlosscert/bundle.go:replayWindowCutCount`.
+    Returns `.ok count` or `.error (violation, detail)`. -/
+private def replayWindowCutCount (events : List String) (cutPoint replayWindow : String) :
+    Except (String × String) Nat := do
+  let cutPrefix := s!"cut:{cutPoint}:"
+  let windowMarker := s!"replay-window:{replayWindow}"
+  let mut matching : Nat := 0
+  let mut markerCount : Nat := 0
+  let mut inWindow : Bool := replayWindow.isEmpty
+  for ev in events do
+    if ev.startsWith "replay-window:" then
+      if replayWindow.isEmpty then
+        throw ("replay-window-marker-mismatch", "operation trace contains replay-window marker without declared replay_window")
+      if ev != windowMarker then
+        throw ("replay-window-marker-mismatch", s!"replay-window marker '{ev}' does not match '{windowMarker}'")
+      markerCount := markerCount + 1
+      if markerCount > 1 then
+        throw ("replay-window-marker-mismatch", s!"duplicate replay-window marker '{windowMarker}'")
+      inWindow := true
+    else if inWindow && ev.startsWith cutPrefix then
+      matching := matching + 1
+  if !replayWindow.isEmpty && markerCount != 1 then
+    throw ("replay-window-marker-mismatch", s!"expected exactly one replay-window marker '{windowMarker}', found {markerCount}")
+  if matching == 0 then
+    throw ("declared-cut-not-observed", s!"declared cut_point '{cutPoint}' was never observed in active trace window")
+  return matching
+
+private def parseProfileWALEnabled : String → Except String Bool
+  | "command_wal_durable" => .ok true
+  | "command_wal_relaxed" => .ok true
+  | "no_wal_fast"         => .ok false
+  | other                 => .error s!"unknown profile: {other}"
 
 /-! ## 7. JSON Decoding & `CrashProtocol.handleOracle` -/
 
@@ -988,19 +1234,24 @@ private def parseCommandFrame (j : Json) : Except String ScenarioCommandFrame :=
     applied       := app
   }
 
+/-- Parses `expected_kv_by_prefix` / `observed_kv_by_prefix`. A present prefix
+    mapped to JSON `null` is normalized to an empty map `{}` (matching Go
+    `map[string]map[string]string` where a present nil inner map is distinct
+    from an absent prefix). -/
 private def parseKVMap (fields : List (String × Json)) (key : String) : Except String (List (String × List (String × String))) :=
   match findField fields key with
   | none | some .null => .ok []
   | some (.obj prefixes) =>
     prefixes.mapM fun (pfx, val) =>
       match val with
+      | .null => .ok (pfx, [])
       | .obj kvs => do
         let entries ← kvs.mapM fun (k, v) =>
           match v.getStr? with
           | some s => .ok (k, s)
           | none => .error s!"expected string value for key '{k}' in '{key}'"
         .ok (pfx, entries)
-      | _ => .error s!"expected object for prefix '{pfx}' in '{key}'"
+      | _ => .error s!"expected object or null for prefix '{pfx}' in '{key}'"
   | some _ => .error s!"expected object for '{key}'"
 
 private def parseScenarioModel (payload : Json) : Except String ScenarioModel := do
@@ -1068,6 +1319,111 @@ private def handleEvalScenario (payload : Json) : Except String Json := do
       ("detail", .str detail)
     ])
 
+private def parseProtocolCapsule (ctx : String) (j : Json) : Except String ProtocolCapsule := do
+  let fields ← requireObj ctx j
+  let slotId ← parseOptUint64 fields "slot_id"
+  let valid ← parseOptBool fields "valid"
+  let commitSeq ← parseOptUint64 fields "commit_seq"
+  let durableSeq ← parseOptUint64 fields "durable_seq"
+  let appliedLSN ← parseOptUint64 fields "applied_command_lsn"
+  return {
+    slot := {
+      slotId := slotId
+      valid := valid
+      commitSeq := commitSeq
+      durableSeq := durableSeq
+    }
+    appliedCommandLSN := appliedLSN
+  }
+
+private def parseWALFrameModel (j : Json) : Except String WALFrame := do
+  let fields ← requireObj "wal_frame" j
+  let lsn ← parseOptUint64 fields "lsn"
+  let lane ← parseOptUint64 fields "lane"
+  let durable ← parseOptBool fields "durable"
+  let incomplete ← parseOptBool fields "incomplete"
+  let missingDeps ← parseOptBool fields "missing_deps"
+  let payloadHash ← parseOptUint64 fields "payload_hash"
+  return {
+    lsn := lsn
+    lane := lane
+    durable := durable
+    incomplete := incomplete
+    missingDeps := missingDeps
+    payloadHash := payloadHash
+  }
+
+private def renderCrashOutcome (o : CrashOutcome) : Json :=
+  match o with
+  | .rejected reason =>
+    .obj [
+      ("kind", .str "rejected"),
+      ("reason", .str reason)
+    ]
+  | .accepted chosen replayed =>
+    .obj [
+      ("kind", .str "accepted"),
+      ("slot_id", .num (Int.ofNat chosen.slot.slotId)),
+      ("commit_seq", .num (Int.ofNat chosen.slot.commitSeq)),
+      ("durable_seq", .num (Int.ofNat chosen.slot.durableSeq)),
+      ("applied_command_lsn", .num (Int.ofNat chosen.appliedCommandLSN)),
+      ("replayed_lsns", .arr (replayed.map fun p => .num (Int.ofNat p.1)))
+    ]
+
+/-- Evaluates the formal `allowedCrashOutcomes` state machine directly over
+    separate stable/dirty slots and `appliedCommandLSN` vs `durableSeq`. -/
+private def handleEvalCrashCut (payload : Json) : Except String Json := do
+  let fields ← requireObj "eval_crash_cut payload" payload
+  let wbRaw ← parseOptStr fields "writeback_variant"
+  let wb ←
+    match CrashWriteback.normalize wbRaw with
+    | some w => .ok w
+    | none => .error s!"unknown writeback_variant: {wbRaw}"
+  let stableRes ← parseNatList fields "stable_resources"
+  let volatileRes ← parseNatList fields "volatile_resources"
+  let stableA ←
+    match findField fields "stable_slot_a" with
+    | some v => parseProtocolCapsule "stable_slot_a" v
+    | none => .error "missing required field 'stable_slot_a'"
+  let stableB ←
+    match findField fields "stable_slot_b" with
+    | some v => parseProtocolCapsule "stable_slot_b" v
+    | none => .error "missing required field 'stable_slot_b'"
+  let dirtyA ←
+    match findField fields "dirty_slot_a" with
+    | some v => parseProtocolCapsule "dirty_slot_a" v
+    | none => .error "missing required field 'dirty_slot_a'"
+  let dirtyB ←
+    match findField fields "dirty_slot_b" with
+    | some v => parseProtocolCapsule "dirty_slot_b" v
+    | none => .error "missing required field 'dirty_slot_b'"
+  let durableAcks ← parseNatList fields "durable_acks"
+  let relaxedAcks ← parseNatList fields "relaxed_acks"
+  let reusedPages ← parseNatList fields "reused_pages"
+  let walFrames ←
+    match findField fields "wal_frames" with
+    | none | some .null => .ok []
+    | some (.arr xs) => xs.mapM parseWALFrameModel
+    | some _ => .error "expected array for 'wal_frames'"
+  let st : DiskState := {
+    stableResources := stableRes
+    volatileResources := volatileRes
+    stableSlotA := stableA
+    stableSlotB := stableB
+    dirtySlotA := dirtyA
+    dirtySlotB := dirtyB
+    durableAcks := durableAcks
+    relaxedAcks := relaxedAcks
+    livePagesByGen := []
+    reusedPages := reusedPages
+    walFrames := walFrames
+  }
+  let outcomes := allowedCrashOutcomes st wb
+  .ok (.obj [
+    ("normalized_writeback", .str wb.canonicalName),
+    ("outcomes", .arr (outcomes.map renderCrashOutcome))
+  ])
+
 private def handleCheckObservedEvidence (payload : Json) : Except String Json := do
   let fields ← requireObj "check_observed_evidence payload" payload
   let _caseID ← parseOptStr fields "case_id"
@@ -1075,13 +1431,27 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
   let wbRaw ← parseOptStr fields "writeback_variant"
   let cutRaw ← parseOptStr fields "cut_point"
   let expectedOutcome ← parseOptStr fields "expected_outcome"
+  let expectedTypedError ← parseOptStr fields "expected_typed_error"
+  let expectedCutID ← parseOptStr fields "expected_cut_id"
+  let expectedVariantID ← parseOptStr fields "expected_variant_id"
+  let expectedReplayWindow ← parseOptStr fields "expected_replay_window"
+  let observedCutID ← parseOptStr fields "observed_cut_id"
+  let observedVariantID ← parseOptStr fields "observed_variant_id"
+  let declaredCutPoint ← parseOptStr fields "declared_cut_point"
+  let observedReplayWindow ← parseOptStr fields "observed_replay_window"
+  let observedEventCount ← parseOptUint64 fields "observed_event_count"
   let _negativeControl ← parseOptBool fields "negative_control"
   let events ← parseStrList fields "events"
+  let expRecFields ←
+    match findField fields "expected_recovery" with
+    | some r => requireObj "expected_recovery" r
+    | none => .error "missing required field 'expected_recovery'"
   let recFields ←
     match findField fields "recovery" with
     | some r => requireObj "recovery" r
     | none => .error "missing required field 'recovery'"
 
+  let walEnabled ← parseProfileWALEnabled profile
   let wb ←
     match CrashWriteback.normalize wbRaw with
     | some w => .ok w
@@ -1091,7 +1461,13 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
     | some c => .ok c
     | none => .error s!"unknown cut_point: {cutRaw}"
 
+  let expRejected ← parseOptBool expRecFields "rejected"
+  let expErrType ← parseOptStr expRecFields "error_type"
+  let expCommitSeq ← parseOptUint64 expRecFields "commit_seq"
+  let expAppliedLSN ← parseOptUint64 expRecFields "applied_lsn"
+
   let rejected ← parseOptBool recFields "rejected"
+  let obsErrType ← parseOptStr recFields "error_type"
   let commitSeq ← parseOptUint64 recFields "commit_seq"
   let appliedLSN ← parseOptUint64 recFields "applied_lsn"
   let selectedSlot ← parseOptUint64 recFields "selected_slot"
@@ -1101,23 +1477,73 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
   let slot1Seq ← parseOptUint64 recFields "slot1_commit_seq"
   let durableWALLSN ← parseOptUint64 recFields "durable_wal_lsn"
 
+  -- 1. Trace identity, recognized event kinds, replay-window occurrence count
+  let traceErr : Option (String × String) :=
+    if observedCutID.isEmpty || observedCutID != expectedCutID then
+      some ("cut-id-mismatch", s!"observed_cut_id='{observedCutID}' want='{expectedCutID}'")
+    else if observedVariantID.isEmpty || observedVariantID != expectedVariantID then
+      some ("variant-id-mismatch", s!"observed_variant_id='{observedVariantID}' want='{expectedVariantID}'")
+    else if declaredCutPoint != cutRaw then
+      some ("declared-cut-point-mismatch", s!"declared_cut_point='{declaredCutPoint}' want='{cutRaw}'")
+    else if observedReplayWindow != expectedReplayWindow then
+      some ("replay-window-mismatch", s!"observed_replay_window='{observedReplayWindow}' want='{expectedReplayWindow}'")
+    else if !observedReplayWindow.isEmpty && observedReplayWindow != observedVariantID then
+      some ("replay-window-variant-mismatch", s!"replay_window='{observedReplayWindow}' != variant_id='{observedVariantID}'")
+    else if events.isEmpty then
+      some ("empty-event-trace", "operation_trace events must not be empty")
+    else
+      match events.find? (fun ev => !isRecognizedTraceEvent ev) with
+      | some badEv =>
+        some ("unrecognized-trace-event", s!"unrecognized trace event '{badEv}'")
+      | none =>
+        match replayWindowCutCount events cutRaw observedReplayWindow with
+        | .error (v, d) => some (v, d)
+        | .ok matchingCount =>
+          if matchingCount != observedEventCount then
+            some ("observed-event-count-mismatch", s!"matching={matchingCount} observed_event_count={observedEventCount}")
+          else
+            match parseCutIDAddress observedCutID with
+            | none =>
+              some ("cut-id-format-invalid", s!"cut_id '{observedCutID}' is not a valid cut/<name>/<point>/<occ> address")
+            | some (addrCut, occ) =>
+              if addrCut != cutRaw then
+                some ("cut-id-point-mismatch", s!"cut_id point '{addrCut}' != cut_point '{cutRaw}'")
+              else if matchingCount != occ + 1 then
+                some ("cut-id-occurrence-mismatch", s!"matching={matchingCount} want occurrence+1={occ + 1}")
+              else
+                none
+
+  -- 2. Resource-scoped per-round fence ordering
   let rounds := partitionEventRounds events
   let fenceOK := checkRoundsWellOrdered rounds
 
-  let walEnabled := profile == "command_wal_durable" || profile == "command_wal_relaxed"
+  -- 3. Recovery contract & independent capsule/WAL verification
   let expectRejected := expectedOutcome.startsWith "rejected:"
-
-  let (slotOK, violation, detail) : (Bool × String × String) :=
-    if rejected then
+  let (slotOK, slotViolation, slotDetail) : (Bool × String × String) :=
+    if expectRejected != expRejected then
+      (false, "expected-outcome-contract-mismatch", s!"expected_outcome='{expectedOutcome}' disagrees with expected_recovery.rejected={expRejected}")
+    else if rejected then
       if !expectRejected then
         (false, "unexpected-rejection", "accepted expectation was rejected")
       else if commitSeq != 0 || appliedLSN != 0 then
         (false, "rejected-nonzero-state", "rejected recovery reported non-zero commit_seq or applied_lsn")
+      else if expCommitSeq != 0 || expAppliedLSN != 0 then
+        (false, "expected-rejected-nonzero-state", "expected_recovery for rejected outcome has non-zero commit_seq or applied_lsn")
+      else if obsErrType.isEmpty then
+        (false, "rejection-error-type-missing", "rejected recovery missing observed error_type")
+      else if obsErrType != expErrType then
+        (false, "rejection-error-type-mismatch", s!"observed error_type='{obsErrType}' want='{expErrType}'")
+      else if !expectedTypedError.isEmpty && expectedTypedError != "none" && obsErrType != expectedTypedError then
+        (false, "rejection-error-type-mismatch", s!"observed error_type='{obsErrType}' want expected_typed_error='{expectedTypedError}'")
       else
         (true, "", "")
     else
       if expectRejected then
         (false, "expected-rejection-not-observed", "expected rejected outcome but recovery succeeded")
+      else if !obsErrType.isEmpty then
+        (false, "unexpected-error-type-on-accepted", s!"accepted recovery reported non-empty error_type='{obsErrType}'")
+      else if !expectedTypedError.isEmpty && expectedTypedError != "none" then
+        (false, "expected-typed-error-on-accepted", s!"accepted recovery expected_typed_error='{expectedTypedError}'")
       else
         let slot0 : CapsuleSlot := { slotId := 0, valid := slot0Seq != 0, commitSeq := slot0Seq, durableSeq := slot0Seq }
         let slot1 : CapsuleSlot := { slotId := 1, valid := slot1Seq != 0, commitSeq := slot1Seq, durableSeq := slot1Seq }
@@ -1133,16 +1559,23 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
             (false, "commit-seq-behind-durable-root", s!"commit_seq={commitSeq} < durable_root.commit_seq={durableRootCommitSeq}")
           else if walEnabled && appliedLSN < durableWALLSN then
             (false, "applied-lsn-behind-durable-wal", s!"applied_lsn={appliedLSN} < durable_wal_lsn={durableWALLSN}")
+          else if commitSeq != expCommitSeq then
+            (false, "commit-seq-contract-mismatch", s!"commit_seq={commitSeq} want expected_recovery.commit_seq={expCommitSeq}")
+          else if appliedLSN != expAppliedLSN then
+            (false, "applied-lsn-contract-mismatch", s!"applied_lsn={appliedLSN} want expected_recovery.applied_lsn={expAppliedLSN}")
           else
             (true, "", "")
 
   let (finalValid, finalViolation, finalDetail) :=
-    if !slotOK then
-      (false, violation, detail)
-    else if !fenceOK then
-      (false, "protocol-fence-order-violation", "meta write preceded completion of index or dependency file sync")
-    else
-      (true, "", "")
+    match traceErr with
+    | some (v, d) => (false, v, d)
+    | none =>
+      if !slotOK then
+        (false, slotViolation, slotDetail)
+      else if !fenceOK then
+        (false, "protocol-fence-order-violation", "meta write preceded completion of index or resource-scoped dependency file sync")
+      else
+        (true, "", "")
 
   .ok (.obj [
     ("valid", .bool finalValid),
@@ -1157,11 +1590,13 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
 def CrashProtocol.handleOracle (op : String) (payload : OracleJSON.Json) : Except String OracleJSON.Json :=
   match op with
   | "eval_scenario" => handleEvalScenario payload
+  | "eval_crash_cut" => handleEvalCrashCut payload
   | "check_observed_evidence" => handleCheckObservedEvidence payload
   | _ => .error s!"unsupported crash_protocol op: {op}"
 
 end TreeDBProofs
 
+#print axioms TreeDBProofs.diskState_durableAck_append_preserves_wf
 #print axioms TreeDBProofs.crash_cut_preserves_durable_acks
 #print axioms TreeDBProofs.crash_cut_never_selects_incomplete_generation
 #print axioms TreeDBProofs.crash_cut_relaxed_loss_is_suffix_only

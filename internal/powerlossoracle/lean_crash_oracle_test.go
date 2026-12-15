@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -34,40 +35,40 @@ type leanResource struct {
 type leanGeneration struct {
 	Sequence    uint64         `json:"sequence"`
 	Recoverable bool           `json:"recoverable"`
-	Resources   []leanResource `json:"resources"`
-	AppliedLSN  uint64         `json:"applied_lsn"`
-	LivePages   []uint64       `json:"live_pages"`
+	Resources   []leanResource `json:"resources,omitempty"`
+	AppliedLSN  uint64         `json:"applied_lsn,omitempty"`
+	LivePages   []uint64       `json:"live_pages,omitempty"`
 }
 
 type leanAck struct {
 	Sequence uint64 `json:"sequence"`
-	Durable  bool   `json:"durable"`
+	Durable  bool   `json:"durable,omitempty"`
 }
 
 type leanCommandFrame struct {
 	LSN           uint64         `json:"lsn"`
-	ChecksumValid bool           `json:"checksum_valid"`
-	Dependencies  []leanResource `json:"dependencies"`
-	Applied       bool           `json:"applied"`
+	ChecksumValid bool           `json:"checksum_valid,omitempty"`
+	Dependencies  []leanResource `json:"dependencies,omitempty"`
+	Applied       bool           `json:"applied,omitempty"`
 }
 
 type leanScenarioInput struct {
 	Name                      string                       `json:"name"`
 	Cut                       string                       `json:"cut"`
-	Generations               []leanGeneration             `json:"generations"`
-	Acknowledged              []leanAck                    `json:"acknowledged"`
-	RecoveredAcknowledgements []uint64                     `json:"recovered_acknowledgements"`
-	LatestSealedSequence      uint64                       `json:"latest_sealed_sequence"`
-	SelectedSequence          uint64                       `json:"selected_sequence"`
-	OpenedSequence            uint64                       `json:"opened_sequence"`
-	OpenedAppliedLSN          uint64                       `json:"opened_applied_lsn"`
-	ExpectedKeyValuesByPrefix map[string]map[string]string `json:"expected_kv_by_prefix"`
-	ObservedKeyValuesByPrefix map[string]map[string]string `json:"observed_kv_by_prefix"`
-	CommandFrames             []leanCommandFrame           `json:"command_frames"`
-	ReusedPages               []uint64                     `json:"reused_pages"`
-	RemovedResources          []leanResource               `json:"removed_resources"`
-	ReopenAttempted           bool                         `json:"reopen_attempted"`
-	ReopenRejected            bool                         `json:"reopen_rejected"`
+	Generations               []leanGeneration             `json:"generations,omitempty"`
+	Acknowledged              []leanAck                    `json:"acknowledged,omitempty"`
+	RecoveredAcknowledgements []uint64                     `json:"recovered_acknowledgements,omitempty"`
+	LatestSealedSequence      uint64                       `json:"latest_sealed_sequence,omitempty"`
+	SelectedSequence          uint64                       `json:"selected_sequence,omitempty"`
+	OpenedSequence            uint64                       `json:"opened_sequence,omitempty"`
+	OpenedAppliedLSN          uint64                       `json:"opened_applied_lsn,omitempty"`
+	ExpectedKeyValuesByPrefix map[string]map[string]string `json:"expected_kv_by_prefix,omitempty"`
+	ObservedKeyValuesByPrefix map[string]map[string]string `json:"observed_kv_by_prefix,omitempty"`
+	CommandFrames             []leanCommandFrame           `json:"command_frames,omitempty"`
+	ReusedPages               []uint64                     `json:"reused_pages,omitempty"`
+	RemovedResources          []leanResource               `json:"removed_resources,omitempty"`
+	ReopenAttempted           bool                         `json:"reopen_attempted,omitempty"`
+	ReopenRejected            bool                         `json:"reopen_rejected,omitempty"`
 }
 
 type leanScenarioResult struct {
@@ -76,8 +77,62 @@ type leanScenarioResult struct {
 	Detail    string `json:"detail"`
 }
 
+type leanProtocolCapsule struct {
+	SlotID            uint64 `json:"slot_id"`
+	Valid             bool   `json:"valid"`
+	CommitSeq         uint64 `json:"commit_seq"`
+	DurableSeq        uint64 `json:"durable_seq"`
+	AppliedCommandLSN uint64 `json:"applied_command_lsn"`
+}
+
+type leanWALFrame struct {
+	LSN         uint64 `json:"lsn"`
+	Lane        uint64 `json:"lane"`
+	Durable     bool   `json:"durable"`
+	Incomplete  bool   `json:"incomplete"`
+	MissingDeps bool   `json:"missing_deps"`
+	PayloadHash uint64 `json:"payload_hash"`
+}
+
+type leanCrashCutInput struct {
+	WritebackVariant  string              `json:"writeback_variant"`
+	StableResources   []uint64            `json:"stable_resources"`
+	VolatileResources []uint64            `json:"volatile_resources"`
+	StableSlotA       leanProtocolCapsule `json:"stable_slot_a"`
+	StableSlotB       leanProtocolCapsule `json:"stable_slot_b"`
+	DirtySlotA        leanProtocolCapsule `json:"dirty_slot_a"`
+	DirtySlotB        leanProtocolCapsule `json:"dirty_slot_b"`
+	DurableAcks       []uint64            `json:"durable_acks"`
+	RelaxedAcks       []uint64            `json:"relaxed_acks"`
+	ReusedPages       []uint64            `json:"reused_pages"`
+	WALFrames         []leanWALFrame      `json:"wal_frames"`
+}
+
+type leanCrashOutcome struct {
+	Kind              string   `json:"kind"`
+	Reason            string   `json:"reason,omitempty"`
+	SlotID            uint64   `json:"slot_id,omitempty"`
+	CommitSeq         uint64   `json:"commit_seq,omitempty"`
+	DurableSeq        uint64   `json:"durable_seq,omitempty"`
+	AppliedCommandLSN uint64   `json:"applied_command_lsn,omitempty"`
+	ReplayedLSNs      []uint64 `json:"replayed_lsns,omitempty"`
+}
+
+type leanCrashCutResult struct {
+	NormalizedWriteback string             `json:"normalized_writeback"`
+	Outcomes            []leanCrashOutcome `json:"outcomes"`
+}
+
+type leanExpectedRecovery struct {
+	Rejected   bool   `json:"rejected"`
+	ErrorType  string `json:"error_type"`
+	CommitSeq  uint64 `json:"commit_seq"`
+	AppliedLSN uint64 `json:"applied_lsn"`
+}
+
 type leanObservedRecovery struct {
 	Rejected              bool   `json:"rejected"`
+	ErrorType             string `json:"error_type"`
 	CommitSeq             uint64 `json:"commit_seq"`
 	AppliedLSN            uint64 `json:"applied_lsn"`
 	SelectedSlot          uint64 `json:"selected_slot"`
@@ -89,14 +144,24 @@ type leanObservedRecovery struct {
 }
 
 type leanObservedEvidenceInput struct {
-	CaseID           string               `json:"case_id"`
-	Profile          string               `json:"profile"`
-	WritebackVariant string               `json:"writeback_variant"`
-	CutPoint         string               `json:"cut_point"`
-	ExpectedOutcome  string               `json:"expected_outcome"`
-	NegativeControl  bool                 `json:"negative_control"`
-	Events           []string             `json:"events"`
-	Recovery         leanObservedRecovery `json:"recovery"`
+	CaseID               string               `json:"case_id"`
+	Profile              string               `json:"profile"`
+	WritebackVariant     string               `json:"writeback_variant"`
+	CutPoint             string               `json:"cut_point"`
+	ExpectedOutcome      string               `json:"expected_outcome"`
+	ExpectedTypedError   string               `json:"expected_typed_error"`
+	ExpectedCutID        string               `json:"expected_cut_id"`
+	ExpectedVariantID    string               `json:"expected_variant_id"`
+	ExpectedReplayWindow string               `json:"expected_replay_window"`
+	ObservedCutID        string               `json:"observed_cut_id"`
+	ObservedVariantID    string               `json:"observed_variant_id"`
+	DeclaredCutPoint     string               `json:"declared_cut_point"`
+	ObservedReplayWindow string               `json:"observed_replay_window"`
+	ObservedEventCount   uint64               `json:"observed_event_count"`
+	NegativeControl      bool                 `json:"negative_control"`
+	Events               []string             `json:"events"`
+	ExpectedRecovery     leanExpectedRecovery `json:"expected_recovery"`
+	Recovery             leanObservedRecovery `json:"recovery"`
 }
 
 type leanObservedEvidenceResult struct {
@@ -118,6 +183,22 @@ func toLeanResources(rs []Resource) []leanResource {
 			Stable: r.Stable,
 			Live:   r.Live,
 		})
+	}
+	return out
+}
+
+func normalizeKVPrefixMap(in map[string]map[string]string) map[string]map[string]string {
+	out := make(map[string]map[string]string, len(in))
+	for pfx, inner := range in {
+		if inner == nil {
+			out[pfx] = map[string]string{}
+			continue
+		}
+		cp := make(map[string]string, len(inner))
+		for k, v := range inner {
+			cp[k] = v
+		}
+		out[pfx] = cp
 	}
 	return out
 }
@@ -158,14 +239,6 @@ func scenarioToLeanInput(s Scenario) leanScenarioInput {
 	if reused == nil {
 		reused = []uint64{}
 	}
-	expKV := s.ExpectedKeyValuesByPrefix
-	if expKV == nil {
-		expKV = map[string]map[string]string{}
-	}
-	obsKV := s.ObservedKeyValuesByPrefix
-	if obsKV == nil {
-		obsKV = map[string]map[string]string{}
-	}
 	return leanScenarioInput{
 		Name:                      s.Name,
 		Cut:                       string(s.Cut),
@@ -176,8 +249,8 @@ func scenarioToLeanInput(s Scenario) leanScenarioInput {
 		SelectedSequence:          s.SelectedSequence,
 		OpenedSequence:            s.OpenedSequence,
 		OpenedAppliedLSN:          s.OpenedAppliedLSN,
-		ExpectedKeyValuesByPrefix: expKV,
-		ObservedKeyValuesByPrefix: obsKV,
+		ExpectedKeyValuesByPrefix: normalizeKVPrefixMap(s.ExpectedKeyValuesByPrefix),
+		ObservedKeyValuesByPrefix: normalizeKVPrefixMap(s.ObservedKeyValuesByPrefix),
 		CommandFrames:             frames,
 		ReusedPages:               reused,
 		RemovedResources:          toLeanResources(s.RemovedResources),
@@ -330,12 +403,33 @@ func exhaustiveScenarioCases() []scenarioCase {
 		ReopenRejected:       true,
 	}
 
-	// 4. InvariantPublicReopenMissing
-	missingReopen := validBase
+	// 4. Valid present-but-empty/nil inner KV prefix map parity
+	validEmptyPrefix := Scenario{
+		Name:                      "valid-empty-kv-prefix",
+		Cut:                       durabilitycut.AfterMetaSync,
+		Generations:               []Generation{makeCompleteGen(1, 2, 10)},
+		LatestSealedSequence:      1,
+		SelectedSequence:          1,
+		OpenedSequence:            1,
+		OpenedAppliedLSN:          2,
+		ReopenAttempted:           true,
+		ExpectedKeyValuesByPrefix: map[string]map[string]string{"empty/": nil},
+		ObservedKeyValuesByPrefix: map[string]map[string]string{"empty/": {}},
+	}
+
+	// 5. Missing observed prefix when expected prefix has nil/empty inner map
+	missingEmptyPrefix := validEmptyPrefix
+	missingEmptyPrefix.Name = "viol-missing-empty-kv-prefix"
+	missingEmptyPrefix.ObservedKeyValuesByPrefix = map[string]map[string]string{}
+
+	// 6. InvariantPublicReopenMissing
+	missingReopen := validEmptyPrefix
 	missingReopen.Name = "viol-public-reopen-missing"
+	missingReopen.ExpectedKeyValuesByPrefix = nil
+	missingReopen.ObservedKeyValuesByPrefix = nil
 	missingReopen.ReopenAttempted = false
 
-	// 5. InvariantIncompleteRecoverableRoot
+	// 7. InvariantIncompleteRecoverableRoot
 	incompleteGen := makeCompleteGen(2, 5, 12)
 	incompleteGen.Resources[0].Stable = false
 	incompleteRoot := Scenario{
@@ -349,7 +443,7 @@ func exhaustiveScenarioCases() []scenarioCase {
 		ReopenAttempted:      true,
 	}
 
-	// 6. InvariantDurableAckLost
+	// 8. InvariantDurableAckLost
 	durableAckLost := Scenario{
 		Name:                 "viol-durable-ack-lost",
 		Cut:                  durabilitycut.AfterMetaSync,
@@ -362,7 +456,7 @@ func exhaustiveScenarioCases() []scenarioCase {
 		ReopenAttempted:      true,
 	}
 
-	// 7. InvariantSelectedRootInvalid (older root selected when newer sealed complete exists)
+	// 9. InvariantSelectedRootInvalid (older root selected when newer sealed complete exists)
 	selectedOld := Scenario{
 		Name:                 "viol-selected-root-invalid",
 		Cut:                  durabilitycut.AfterMetaSync,
@@ -374,19 +468,26 @@ func exhaustiveScenarioCases() []scenarioCase {
 		ReopenAttempted:      true,
 	}
 
-	// 8. InvariantKeyStateMismatch
-	kvMismatch := validBase
-	kvMismatch.Name = "viol-key-state-mismatch"
-	kvMismatch.ObservedKeyValuesByPrefix = map[string]map[string]string{
-		"k/": {"a": "1", "b": "WRONG"},
+	// 10. InvariantKeyStateMismatch
+	kvMismatch := Scenario{
+		Name:                      "viol-key-state-mismatch",
+		Cut:                       durabilitycut.AfterMetaSync,
+		Generations:               []Generation{makeCompleteGen(1, 2)},
+		LatestSealedSequence:      1,
+		SelectedSequence:          1,
+		OpenedSequence:            1,
+		OpenedAppliedLSN:          2,
+		ReopenAttempted:           true,
+		ExpectedKeyValuesByPrefix: map[string]map[string]string{"k/": {"a": "1", "b": "2"}},
+		ObservedKeyValuesByPrefix: map[string]map[string]string{"k/": {"a": "1", "b": "WRONG"}},
 	}
 
-	// 9. InvariantRecoverablePageReused
+	// 11. InvariantRecoverablePageReused
 	pageReused := validBase
 	pageReused.Name = "viol-recoverable-page-reused"
 	pageReused.ReusedPages = []uint64{10}
 
-	// 10. InvariantCommandReplayHole
+	// 12. InvariantCommandReplayHole
 	replayHole := Scenario{
 		Name:                 "viol-command-replay-hole",
 		Cut:                  durabilitycut.AfterAppliedLSNAdvance,
@@ -401,7 +502,7 @@ func exhaustiveScenarioCases() []scenarioCase {
 		},
 	}
 
-	// 11. InvariantRelaxedNonSuffixLoss
+	// 13. InvariantRelaxedNonSuffixLoss
 	nonSuffixLoss := Scenario{
 		Name:                      "viol-relaxed-non-suffix-loss",
 		Cut:                       durabilitycut.AfterUserspaceFlush,
@@ -415,12 +516,20 @@ func exhaustiveScenarioCases() []scenarioCase {
 		ReopenAttempted:           true,
 	}
 
-	// 12. InvariantEarlySourceDeletion
-	earlyDel := validBase
-	earlyDel.Name = "viol-early-source-deletion"
-	earlyDel.RemovedResources = []Resource{{Kind: ResourceValueLog, ID: "value-log-1"}}
+	// 14. InvariantEarlySourceDeletion
+	earlyDel := Scenario{
+		Name:                 "viol-early-source-deletion",
+		Cut:                  durabilitycut.AfterMetaSync,
+		Generations:          []Generation{makeCompleteGen(1, 2)},
+		LatestSealedSequence: 1,
+		SelectedSequence:     1,
+		OpenedSequence:       1,
+		OpenedAppliedLSN:     2,
+		ReopenAttempted:      true,
+		RemovedResources:     []Resource{{Kind: ResourceValueLog, ID: "value-log-1"}},
+	}
 
-	// 13. Valid MaxUint64 boundary (no uint64 overflow/wraparound drift between Go and Lean)
+	// 15. Valid MaxUint64 boundary (no uint64 overflow/wraparound drift between Go and Lean)
 	validMaxUint64 := Scenario{
 		Name:                 "valid-max-uint64-boundary",
 		Cut:                  durabilitycut.AfterMetaSync,
@@ -440,7 +549,9 @@ func exhaustiveScenarioCases() []scenarioCase {
 		{name: validBase.Name, scenario: validBase, wantInvariant: ""},
 		{name: validWALReplay.Name, scenario: validWALReplay, wantInvariant: ""},
 		{name: validRejected.Name, scenario: validRejected, wantInvariant: ""},
+		{name: validEmptyPrefix.Name, scenario: validEmptyPrefix, wantInvariant: ""},
 		{name: validMaxUint64.Name, scenario: validMaxUint64, wantInvariant: ""},
+		{name: missingEmptyPrefix.Name, scenario: missingEmptyPrefix, wantInvariant: InvariantKeyStateMismatch},
 		{name: missingReopen.Name, scenario: missingReopen, wantInvariant: InvariantPublicReopenMissing},
 		{name: incompleteRoot.Name, scenario: incompleteRoot, wantInvariant: InvariantIncompleteRecoverableRoot},
 		{name: durableAckLost.Name, scenario: durableAckLost, wantInvariant: InvariantDurableAckLost},
@@ -450,6 +561,77 @@ func exhaustiveScenarioCases() []scenarioCase {
 		{name: replayHole.Name, scenario: replayHole, wantInvariant: InvariantCommandReplayHole},
 		{name: nonSuffixLoss.Name, scenario: nonSuffixLoss, wantInvariant: InvariantRelaxedNonSuffixLoss},
 		{name: earlyDel.Name, scenario: earlyDel, wantInvariant: InvariantEarlySourceDeletion},
+	}
+}
+
+type crashCutModelCase struct {
+	name             string
+	input            leanCrashCutInput
+	wantCommitSeq    uint64
+	wantAppliedLSN   uint64
+	wantReplayedLSNs []uint64
+}
+
+func crashCutModelCases() []crashCutModelCase {
+	// Cut after alternate meta write (slot B written dirty with commit 2) and before meta sync.
+	// Stable image only has commit 1 on slot A; dirty image promotes slot B to commit 2.
+	stableDirtyMetaSplitBase := leanCrashCutInput{
+		StableResources:   []uint64{1},
+		VolatileResources: []uint64{2},
+		StableSlotA:       leanProtocolCapsule{SlotID: 0, Valid: true, CommitSeq: 1, DurableSeq: 1, AppliedCommandLSN: 1},
+		StableSlotB:       leanProtocolCapsule{SlotID: 1, Valid: false, CommitSeq: 0, DurableSeq: 0, AppliedCommandLSN: 0},
+		DirtySlotA:        leanProtocolCapsule{SlotID: 0, Valid: true, CommitSeq: 1, DurableSeq: 1, AppliedCommandLSN: 1},
+		DirtySlotB:        leanProtocolCapsule{SlotID: 1, Valid: true, CommitSeq: 2, DurableSeq: 2, AppliedCommandLSN: 2},
+		DurableAcks:       []uint64{1},
+		RelaxedAcks:       []uint64{},
+		ReusedPages:       []uint64{},
+		WALFrames:         []leanWALFrame{},
+	}
+	syncedOnlySplit := stableDirtyMetaSplitBase
+	syncedOnlySplit.WritebackVariant = "synced-only"
+	fullWritebackSplit := stableDirtyMetaSplitBase
+	fullWritebackSplit.WritebackVariant = "full-writeback"
+
+	// Regression: durableSeq (5) > appliedCommandLSN (3) with a durable WAL frame at LSN 4.
+	// Replay MUST start from appliedCommandLSN (3) and replay LSN 4 (not skip it via durableSeq=5).
+	durableSeqAboveApplied := leanCrashCutInput{
+		WritebackVariant:  "synced-only",
+		StableResources:   []uint64{5},
+		VolatileResources: []uint64{},
+		StableSlotA:       leanProtocolCapsule{SlotID: 0, Valid: true, CommitSeq: 5, DurableSeq: 5, AppliedCommandLSN: 3},
+		StableSlotB:       leanProtocolCapsule{SlotID: 1, Valid: true, CommitSeq: 4, DurableSeq: 4, AppliedCommandLSN: 3},
+		DirtySlotA:        leanProtocolCapsule{SlotID: 0, Valid: true, CommitSeq: 5, DurableSeq: 5, AppliedCommandLSN: 3},
+		DirtySlotB:        leanProtocolCapsule{SlotID: 1, Valid: true, CommitSeq: 4, DurableSeq: 4, AppliedCommandLSN: 3},
+		DurableAcks:       []uint64{3, 4},
+		RelaxedAcks:       []uint64{},
+		ReusedPages:       []uint64{},
+		WALFrames: []leanWALFrame{
+			{LSN: 4, Lane: 0, Durable: true, Incomplete: false, MissingDeps: false, PayloadHash: 404},
+		},
+	}
+
+	return []crashCutModelCase{
+		{
+			name:             "durable_seq_above_applied_lsn_replays_lsn4",
+			input:            durableSeqAboveApplied,
+			wantCommitSeq:    5,
+			wantAppliedLSN:   3,
+			wantReplayedLSNs: []uint64{4},
+		},
+		{
+			name:             "meta_split_synced_only_recovers_stable_commit1",
+			input:            syncedOnlySplit,
+			wantCommitSeq:    1,
+			wantAppliedLSN:   1,
+			wantReplayedLSNs: []uint64{},
+		},
+		{
+			name:             "meta_split_full_writeback_recovers_dirty_commit2",
+			input:            fullWritebackSplit,
+			wantCommitSeq:    2,
+			wantAppliedLSN:   2,
+			wantReplayedLSNs: []uint64{},
+		},
 	}
 }
 
@@ -467,6 +649,17 @@ func buildSeedVectors(t *testing.T) []proofs.GoldenVector {
 			Input: raw,
 		})
 	}
+	for _, cc := range crashCutModelCases() {
+		raw, err := json.Marshal(cc.input)
+		if err != nil {
+			t.Fatalf("marshal crash cut case %q: %v", cc.name, err)
+		}
+		vecs = append(vecs, proofs.GoldenVector{
+			Name:  "crashcut_" + cc.name,
+			Op:    "eval_crash_cut",
+			Input: raw,
+		})
+	}
 	for _, fix := range builtInWitnessFixtures() {
 		raw, err := json.Marshal(fix.input)
 		if err != nil {
@@ -481,13 +674,47 @@ func buildSeedVectors(t *testing.T) []proofs.GoldenVector {
 	return vecs
 }
 
-func TestLeanCrashOracleScenarioParity(t *testing.T) {
-	client := proofs.OpenOracle(t)
+func envUpdateVectorsEnabled() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(proofs.EnvUpdateLeanVectors)))
+	return v == "1" || v == "true" || v == "yes"
+}
 
-	// Always verify golden vectors (live Lean recomputes and checks drift;
-	// zero-Lean mode checks committed golden vectors against Go Scenario.Validate).
-	seedVecs := buildSeedVectors(t)
-	golden := proofs.CheckOrUpdateVectors(t, client, crashProtocolDomain, seedVecs)
+func publishFileAtomic(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".crash-protocol-vectors-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func verifyCrashProtocolGoldenVectors(t *testing.T, golden []proofs.GoldenVector) {
+	t.Helper()
 	if len(golden) == 0 {
 		t.Fatal("expected non-empty golden vectors for crash_protocol")
 	}
@@ -496,8 +723,14 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 	for _, fix := range builtInWitnessFixtures() {
 		fixtureWant["evidence_"+fix.name] = fix.wantValid
 	}
-	checkedScenarioGolden := 0
-	checkedEvidenceGolden := 0
+	crashCutWant := make(map[string]crashCutModelCase)
+	for _, cc := range crashCutModelCases() {
+		crashCutWant["crashcut_"+cc.name] = cc
+	}
+
+	checkedScenario := 0
+	checkedCrashCut := 0
+	checkedEvidence := 0
 	for _, v := range golden {
 		switch v.Op {
 		case "eval_scenario":
@@ -515,7 +748,27 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 				t.Fatalf("golden vector %q parity mismatch: Go=(valid=%t inv=%q err=%v) Golden=(valid=%t inv=%q detail=%q)",
 					v.Name, goErr == nil, goInv, goErr, want.Valid, want.Invariant, want.Detail)
 			}
-			checkedScenarioGolden++
+			checkedScenario++
+		case "eval_crash_cut":
+			var got leanCrashCutResult
+			if err := json.Unmarshal(v.Expected, &got); err != nil {
+				t.Fatalf("golden vector %q: decode expected: %v", v.Name, err)
+			}
+			if want, ok := crashCutWant[v.Name]; ok {
+				if len(got.Outcomes) != 1 || got.Outcomes[0].Kind != "accepted" {
+					t.Fatalf("golden vector %q: expected single accepted outcome, got %+v", v.Name, got.Outcomes)
+				}
+				o := got.Outcomes[0]
+				replayed := o.ReplayedLSNs
+				if replayed == nil {
+					replayed = []uint64{}
+				}
+				if o.CommitSeq != want.wantCommitSeq || o.AppliedCommandLSN != want.wantAppliedLSN || !reflect.DeepEqual(replayed, want.wantReplayedLSNs) {
+					t.Fatalf("golden vector %q mismatch: got=(commit=%d applied=%d replayed=%v) want=(commit=%d applied=%d replayed=%v)",
+						v.Name, o.CommitSeq, o.AppliedCommandLSN, replayed, want.wantCommitSeq, want.wantAppliedLSN, want.wantReplayedLSNs)
+				}
+			}
+			checkedCrashCut++
 		case "check_observed_evidence":
 			var want leanObservedEvidenceResult
 			if err := json.Unmarshal(v.Expected, &want); err != nil {
@@ -525,14 +778,45 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 				t.Fatalf("golden vector %q: valid=%t want=%t (violation=%q detail=%q)",
 					v.Name, want.Valid, expValid, want.Violation, want.Detail)
 			}
-			checkedEvidenceGolden++
+			checkedEvidence++
 		default:
 			t.Fatalf("unexpected golden vector op %q in %q", v.Op, v.Name)
 		}
 	}
-	if checkedScenarioGolden == 0 || checkedEvidenceGolden == 0 {
-		t.Fatalf("expected both eval_scenario (%d) and check_observed_evidence (%d) golden vectors",
-			checkedScenarioGolden, checkedEvidenceGolden)
+	if checkedScenario == 0 || checkedCrashCut == 0 || checkedEvidence == 0 {
+		t.Fatalf("expected eval_scenario (%d), eval_crash_cut (%d), and check_observed_evidence (%d) golden vectors",
+			checkedScenario, checkedCrashCut, checkedEvidence)
+	}
+}
+
+func TestLeanCrashOracleScenarioParity(t *testing.T) {
+	client := proofs.OpenOracle(t)
+
+	// When TREEDB_UPDATE_LEAN_VECTORS=1, stage regenerated vectors into a temp file,
+	// verify Go<->Lean parity and the 64 KiB cap FIRST, and only then atomically
+	// publish to internal/proofs/testdata/crash_protocol_vectors.json.
+	seedVecs := buildSeedVectors(t)
+	if envUpdateVectorsEnabled() {
+		stagedPath := filepath.Join(t.TempDir(), crashProtocolDomain+"_vectors.json")
+		golden := proofs.CheckOrUpdateVectorsAt(t, client, stagedPath, crashProtocolDomain, seedVecs)
+		stagedRaw, err := os.ReadFile(stagedPath)
+		if err != nil {
+			t.Fatalf("read staged golden vectors: %v", err)
+		}
+		if len(stagedRaw) > proofs.MaxGoldenVectorFileSize {
+			t.Fatalf("staged golden vector file size %d exceeds %d byte cap", len(stagedRaw), proofs.MaxGoldenVectorFileSize)
+		}
+		verifyCrashProtocolGoldenVectors(t, golden)
+		targetPath, err := proofs.DefaultVectorsPath(crashProtocolDomain)
+		if err != nil {
+			t.Fatalf("resolve target golden vector path: %v", err)
+		}
+		if err := publishFileAtomic(targetPath, stagedRaw); err != nil {
+			t.Fatalf("publish verified golden vectors to %q: %v", targetPath, err)
+		}
+	} else {
+		golden := proofs.LoadVectorFile(t, client, crashProtocolDomain)
+		verifyCrashProtocolGoldenVectors(t, golden)
 	}
 
 	// Verify all 9 invariant classes + valid cases in Go and against Lean.
@@ -582,8 +866,60 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 		}
 	}
 
-	// Randomized parity fuzzing (deterministic seed) when live Lean oracle is active.
 	if client != nil {
+		// Verify Lean accepts raw JSON `null` for a present empty KV prefix map while
+		// still rejecting absent observed prefixes.
+		t.Run("raw_null_inner_kv_prefix_map", func(t *testing.T) {
+			base := scenarioToLeanInput(exhaustiveScenarioCases()[0].scenario)
+			base.ExpectedKeyValuesByPrefix = map[string]map[string]string{"empty/": {}}
+			base.ObservedKeyValuesByPrefix = map[string]map[string]string{"empty/": {}}
+			rawBytes, err := json.Marshal(base)
+			if err != nil {
+				t.Fatalf("marshal base: %v", err)
+			}
+			withNull := strings.Replace(string(rawBytes), `"observed_kv_by_prefix":{"empty/":{}}`, `"observed_kv_by_prefix":{"empty/":null}`, 1)
+			resp, err := client.CallRaw(crashProtocolDomain, "eval_scenario", json.RawMessage(withNull))
+			if err != nil {
+				t.Fatalf("Lean eval_scenario with null inner KV map failed: %v", err)
+			}
+			var res leanScenarioResult
+			if err := json.Unmarshal(resp, &res); err != nil {
+				t.Fatalf("decode result: %v", err)
+			}
+			if !res.Valid {
+				t.Fatalf("expected present null inner KV prefix map to validate cleanly, got %+v", res)
+			}
+		})
+
+		// Verify formal crash-cut model regressions:
+		//  - durableSeq > appliedCommandLSN replays LSN 4
+		//  - stable vs dirty slot split (synced-only -> commit 1 vs full-writeback -> commit 2)
+		for _, cc := range crashCutModelCases() {
+			t.Run("crashcut_"+cc.name, func(t *testing.T) {
+				raw, err := client.Call(crashProtocolDomain, "eval_crash_cut", cc.input)
+				if err != nil {
+					t.Fatalf("Lean eval_crash_cut failed: %v", err)
+				}
+				var got leanCrashCutResult
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatalf("decode eval_crash_cut result: %v", err)
+				}
+				if len(got.Outcomes) != 1 || got.Outcomes[0].Kind != "accepted" {
+					t.Fatalf("expected single accepted outcome, got %+v", got.Outcomes)
+				}
+				o := got.Outcomes[0]
+				replayed := o.ReplayedLSNs
+				if replayed == nil {
+					replayed = []uint64{}
+				}
+				if o.CommitSeq != cc.wantCommitSeq || o.AppliedCommandLSN != cc.wantAppliedLSN || !reflect.DeepEqual(replayed, cc.wantReplayedLSNs) {
+					t.Fatalf("eval_crash_cut %s mismatch: got=(commit=%d applied=%d replayed=%v) want=(commit=%d applied=%d replayed=%v)",
+						cc.name, o.CommitSeq, o.AppliedCommandLSN, replayed, cc.wantCommitSeq, cc.wantAppliedLSN, cc.wantReplayedLSNs)
+				}
+			})
+		}
+
+		// Randomized parity fuzzing (deterministic seed) when live Lean oracle is active.
 		rng := rand.New(rand.NewSource(2452026))
 		for i := 0; i < 80; i++ {
 			s := randomScenario(rng, i)
@@ -672,17 +1008,39 @@ func randomScenario(rng *rand.Rand, idx int) Scenario {
 // and internal/powerlosscert/bundle.go).
 
 type witnessContractFile struct {
-	SchemaVersion string                `json:"schema_version"`
-	Cases         []witnessContractCase `json:"cases"`
+	SchemaVersion       string                `json:"schema_version"`
+	Cases               []witnessContractCase `json:"cases"`
+	StreamFallbackCases []witnessContractCase `json:"stream_fallback_cases,omitempty"`
+}
+
+type witnessContractExpectedRecovery struct {
+	Rejected   bool   `json:"rejected"`
+	ErrorType  string `json:"error_type"`
+	CommitSeq  uint64 `json:"commit_seq"`
+	AppliedLSN uint64 `json:"applied_lsn"`
 }
 
 type witnessContractCase struct {
-	ID                string `json:"id"`
-	Profile           string `json:"profile"`
-	WritebackVariant  string `json:"writeback_variant"`
-	CutPoint          string `json:"cut_point"`
-	ExpectedOutcome   string `json:"expected_outcome"`
-	NegativeControlID string `json:"negative_control_id,omitempty"`
+	ID                 string                          `json:"id"`
+	Profile            string                          `json:"profile"`
+	WritebackVariant   string                          `json:"writeback_variant"`
+	CutID              string                          `json:"cut_id"`
+	VariantID          string                          `json:"variant_id"`
+	CutPoint           string                          `json:"cut_point"`
+	ReplayWindow       string                          `json:"replay_window,omitempty"`
+	ExpectedOutcome    string                          `json:"expected_outcome"`
+	ExpectedTypedError string                          `json:"expected_typed_error"`
+	ExpectedRecovery   witnessContractExpectedRecovery `json:"expected_recovery"`
+	NegativeControlID  string                          `json:"negative_control_id,omitempty"`
+}
+
+type continuousSummaryFile struct {
+	WALContainer        string `json:"wal_container"`
+	RelaxedWALContainer string `json:"relaxed_wal_container"`
+	CasesTotal          int    `json:"cases_total"`
+	CasesPassed         int    `json:"cases_passed"`
+	CasesSkipped        int    `json:"cases_skipped"`
+	CasesFailed         int    `json:"cases_failed"`
 }
 
 type observedOperationTrace struct {
@@ -691,7 +1049,7 @@ type observedOperationTrace struct {
 	VariantID          string   `json:"variant_id"`
 	DeclaredCutPoint   string   `json:"declared_cut_point"`
 	ReplayWindow       string   `json:"replay_window,omitempty"`
-	ObservedEventCount int      `json:"observed_event_count"`
+	ObservedEventCount uint64   `json:"observed_event_count"`
 	Events             []string `json:"events"`
 }
 
@@ -703,6 +1061,20 @@ type observedRecoveryTrace struct {
 	CommitSeq     uint64            `json:"commit_seq"`
 	AppliedLSN    uint64            `json:"applied_lsn"`
 	Stats         map[string]string `json:"stats"`
+}
+
+var requiredAcceptedRecoveryStats = []string{
+	"treedb.profile.resolved",
+	"treedb.commit_seq",
+	"treedb.applied_command_lsn",
+	"treedb.durable_root.selected_slot",
+	"treedb.durable_root.commit_seq",
+	"treedb.durable_root.durable_seq",
+	"treedb.durable_root.freelist.generation",
+	"treedb.durable_root.manifest.entries",
+	"treedb.durable_root.slot0.commit_seq",
+	"treedb.durable_root.slot1.commit_seq",
+	"treedb.command_wal.durable_wal_lsn",
 }
 
 func repoRootFromTest(t *testing.T) string {
@@ -729,43 +1101,86 @@ func repoRootFromTest(t *testing.T) string {
 	}
 }
 
-func parseStatUint64(t *testing.T, stats map[string]string, key string) uint64 {
-	t.Helper()
+func parseRequiredStatUint64(stats map[string]string, key string) (uint64, error) {
 	v, ok := stats[key]
-	if !ok || v == "" {
-		return 0
+	if !ok || strings.TrimSpace(v) == "" {
+		return 0, fmt.Errorf("missing or empty required recovery stat %q", key)
 	}
 	n, err := strconv.ParseUint(v, 10, 64)
 	if err != nil {
-		t.Fatalf("parse stat %s=%q: %v", key, v, err)
+		return 0, fmt.Errorf("parse required stat %s=%q: %w", key, v, err)
 	}
-	return n
+	return n, nil
+}
+
+func extractObservedRecovery(recTrace observedRecoveryTrace) (leanObservedRecovery, error) {
+	rec := leanObservedRecovery{
+		Rejected:   recTrace.Rejected,
+		ErrorType:  recTrace.ErrorType,
+		CommitSeq:  recTrace.CommitSeq,
+		AppliedLSN: recTrace.AppliedLSN,
+	}
+	if recTrace.Rejected {
+		return rec, nil
+	}
+	for _, key := range requiredAcceptedRecoveryStats {
+		v, ok := recTrace.Stats[key]
+		if !ok || strings.TrimSpace(v) == "" {
+			return leanObservedRecovery{}, fmt.Errorf("accepted recovery missing required stat %q", key)
+		}
+	}
+	var err error
+	if rec.SelectedSlot, err = parseRequiredStatUint64(recTrace.Stats, "treedb.durable_root.selected_slot"); err != nil {
+		return leanObservedRecovery{}, err
+	}
+	if rec.DurableRootCommitSeq, err = parseRequiredStatUint64(recTrace.Stats, "treedb.durable_root.commit_seq"); err != nil {
+		return leanObservedRecovery{}, err
+	}
+	if rec.DurableRootDurableSeq, err = parseRequiredStatUint64(recTrace.Stats, "treedb.durable_root.durable_seq"); err != nil {
+		return leanObservedRecovery{}, err
+	}
+	if rec.Slot0CommitSeq, err = parseRequiredStatUint64(recTrace.Stats, "treedb.durable_root.slot0.commit_seq"); err != nil {
+		return leanObservedRecovery{}, err
+	}
+	if rec.Slot1CommitSeq, err = parseRequiredStatUint64(recTrace.Stats, "treedb.durable_root.slot1.commit_seq"); err != nil {
+		return leanObservedRecovery{}, err
+	}
+	if rec.DurableWALLSN, err = parseRequiredStatUint64(recTrace.Stats, "treedb.command_wal.durable_wal_lsn"); err != nil {
+		return leanObservedRecovery{}, err
+	}
+	return rec, nil
 }
 
 func buildObservedEvidenceInput(t *testing.T, wc witnessContractCase, opTrace observedOperationTrace, recTrace observedRecoveryTrace) leanObservedEvidenceInput {
 	t.Helper()
-	rec := leanObservedRecovery{
-		Rejected:   recTrace.Rejected,
-		CommitSeq:  recTrace.CommitSeq,
-		AppliedLSN: recTrace.AppliedLSN,
-	}
-	if !recTrace.Rejected {
-		rec.SelectedSlot = parseStatUint64(t, recTrace.Stats, "treedb.durable_root.selected_slot")
-		rec.DurableRootCommitSeq = parseStatUint64(t, recTrace.Stats, "treedb.durable_root.commit_seq")
-		rec.DurableRootDurableSeq = parseStatUint64(t, recTrace.Stats, "treedb.durable_root.durable_seq")
-		rec.Slot0CommitSeq = parseStatUint64(t, recTrace.Stats, "treedb.durable_root.slot0.commit_seq")
-		rec.Slot1CommitSeq = parseStatUint64(t, recTrace.Stats, "treedb.durable_root.slot1.commit_seq")
-		rec.DurableWALLSN = parseStatUint64(t, recTrace.Stats, "treedb.command_wal.durable_wal_lsn")
+	rec, err := extractObservedRecovery(recTrace)
+	if err != nil {
+		t.Fatalf("case %q: %v", wc.ID, err)
 	}
 	return leanObservedEvidenceInput{
-		CaseID:           wc.ID,
-		Profile:          wc.Profile,
-		WritebackVariant: wc.WritebackVariant,
-		CutPoint:         wc.CutPoint,
-		ExpectedOutcome:  wc.ExpectedOutcome,
-		NegativeControl:  wc.NegativeControlID != "",
-		Events:           opTrace.Events,
-		Recovery:         rec,
+		CaseID:               wc.ID,
+		Profile:              wc.Profile,
+		WritebackVariant:     wc.WritebackVariant,
+		CutPoint:             wc.CutPoint,
+		ExpectedOutcome:      wc.ExpectedOutcome,
+		ExpectedTypedError:   wc.ExpectedTypedError,
+		ExpectedCutID:        wc.CutID,
+		ExpectedVariantID:    wc.VariantID,
+		ExpectedReplayWindow: wc.ReplayWindow,
+		ObservedCutID:        opTrace.CutID,
+		ObservedVariantID:    opTrace.VariantID,
+		DeclaredCutPoint:     opTrace.DeclaredCutPoint,
+		ObservedReplayWindow: opTrace.ReplayWindow,
+		ObservedEventCount:   opTrace.ObservedEventCount,
+		NegativeControl:      wc.NegativeControlID != "",
+		Events:               opTrace.Events,
+		ExpectedRecovery: leanExpectedRecovery{
+			Rejected:   wc.ExpectedRecovery.Rejected,
+			ErrorType:  wc.ExpectedRecovery.ErrorType,
+			CommitSeq:  wc.ExpectedRecovery.CommitSeq,
+			AppliedLSN: wc.ExpectedRecovery.AppliedLSN,
+		},
+		Recovery: rec,
 	}
 }
 
@@ -780,12 +1195,21 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 		{
 			name: "durable_ordinary_ack",
 			input: leanObservedEvidenceInput{
-				CaseID:           "durable-ordinary-ack",
-				Profile:          "command_wal_durable",
-				WritebackVariant: "stable_bytes_only",
-				CutPoint:         "after-meta-sync",
-				ExpectedOutcome:  "accepted:stable-root",
-				NegativeControl:  false,
+				CaseID:               "durable-ordinary-ack",
+				Profile:              "command_wal_durable",
+				WritebackVariant:     "stable_bytes_only",
+				CutPoint:             "after-meta-sync",
+				ExpectedOutcome:      "accepted:stable-root",
+				ExpectedTypedError:   "none",
+				ExpectedCutID:        "cut/public-ack-ordinary-write-batch-stable-image/after-meta-sync/000",
+				ExpectedVariantID:    "public-ack-ordinary-write-batch-stable-image",
+				ExpectedReplayWindow: "",
+				ObservedCutID:        "cut/public-ack-ordinary-write-batch-stable-image/after-meta-sync/000",
+				ObservedVariantID:    "public-ack-ordinary-write-batch-stable-image",
+				DeclaredCutPoint:     "after-meta-sync",
+				ObservedReplayWindow: "",
+				ObservedEventCount:   1,
+				NegativeControl:      false,
 				Events: []string{
 					"cut:before-dependency-file-sync:command-wal",
 					"cut:after-dependency-file-sync:command-wal",
@@ -796,8 +1220,15 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 					"cut:before-meta-sync:meta",
 					"cut:after-meta-sync:meta",
 				},
+				ExpectedRecovery: leanExpectedRecovery{
+					Rejected:   false,
+					ErrorType:  "",
+					CommitSeq:  5,
+					AppliedLSN: 3,
+				},
 				Recovery: leanObservedRecovery{
 					Rejected:              false,
+					ErrorType:             "",
 					CommitSeq:             5,
 					AppliedLSN:            3,
 					SelectedSlot:          0,
@@ -813,20 +1244,36 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 		{
 			name: "empty_sync_rotated_wal",
 			input: leanObservedEvidenceInput{
-				CaseID:           "empty-sync-rotated-wal",
-				Profile:          "command_wal_relaxed",
-				WritebackVariant: "synced-only",
-				CutPoint:         "after-dependency-file-sync",
-				ExpectedOutcome:  "accepted:stable-root",
-				NegativeControl:  false,
+				CaseID:               "empty-sync-rotated-wal",
+				Profile:              "command_wal_relaxed",
+				WritebackVariant:     "synced-only",
+				CutPoint:             "after-dependency-file-sync",
+				ExpectedOutcome:      "accepted:stable-root",
+				ExpectedTypedError:   "none",
+				ExpectedCutID:        "cut/public-ack-empty-explicit-sync-stable-image/after-dependency-file-sync/000",
+				ExpectedVariantID:    "public-ack-empty-explicit-sync-stable-image",
+				ExpectedReplayWindow: "",
+				ObservedCutID:        "cut/public-ack-empty-explicit-sync-stable-image/after-dependency-file-sync/000",
+				ObservedVariantID:    "public-ack-empty-explicit-sync-stable-image",
+				DeclaredCutPoint:     "after-dependency-file-sync",
+				ObservedReplayWindow: "",
+				ObservedEventCount:   1,
+				NegativeControl:      false,
 				Events: []string{
 					"cut:before-dependency-file-sync:command-wal",
 					"cut:after-dependency-file-sync:command-wal",
 					"cut:before-new-file-directory-sync:command-wal",
 					"cut:after-new-file-directory-sync:command-wal",
 				},
+				ExpectedRecovery: leanExpectedRecovery{
+					Rejected:   false,
+					ErrorType:  "",
+					CommitSeq:  3,
+					AppliedLSN: 2,
+				},
 				Recovery: leanObservedRecovery{
 					Rejected:              false,
+					ErrorType:             "",
 					CommitSeq:             3,
 					AppliedLSN:            2,
 					SelectedSlot:          0,
@@ -842,20 +1289,36 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 		{
 			name: "retained_torn_meta_fallback",
 			input: leanObservedEvidenceInput{
-				CaseID:           "retained-torn-meta",
-				Profile:          "no_wal_fast",
-				WritebackVariant: "bounded_format_tear",
-				CutPoint:         "after-meta-write",
-				ExpectedOutcome:  "accepted:old-root",
-				NegativeControl:  true,
+				CaseID:               "retained-torn-meta",
+				Profile:              "no_wal_fast",
+				WritebackVariant:     "bounded_format_tear",
+				CutPoint:             "after-meta-write",
+				ExpectedOutcome:      "accepted:old-root",
+				ExpectedTypedError:   "none",
+				ExpectedCutID:        "cut/checkpoint-generation-2/after-meta-write/000",
+				ExpectedVariantID:    "cut/checkpoint-generation-2/after-meta-write/000/variant/torn-format/index%2Ftarget-meta",
+				ExpectedReplayWindow: "",
+				ObservedCutID:        "cut/checkpoint-generation-2/after-meta-write/000",
+				ObservedVariantID:    "cut/checkpoint-generation-2/after-meta-write/000/variant/torn-format/index%2Ftarget-meta",
+				DeclaredCutPoint:     "after-meta-write",
+				ObservedReplayWindow: "",
+				ObservedEventCount:   1,
+				NegativeControl:      true,
 				Events: []string{
 					"cut:before-index-data-sync:index",
 					"cut:after-index-data-sync:index",
 					"cut:before-meta-write:meta",
 					"cut:after-meta-write:meta",
 				},
+				ExpectedRecovery: leanExpectedRecovery{
+					Rejected:   false,
+					ErrorType:  "",
+					CommitSeq:  2,
+					AppliedLSN: 0,
+				},
 				Recovery: leanObservedRecovery{
 					Rejected:              false,
+					ErrorType:             "",
 					CommitSeq:             2,
 					AppliedLSN:            0,
 					SelectedSlot:          1,
@@ -871,20 +1334,36 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 		{
 			name: "durable_prefix_rid_hole_rejected",
 			input: leanObservedEvidenceInput{
-				CaseID:           "durable-prefix-rid-hole",
-				Profile:          "command_wal_durable",
-				WritebackVariant: "stable_bytes_only",
-				CutPoint:         "after-deletion-directory-sync",
-				ExpectedOutcome:  "rejected:missing-value-log-rid",
-				NegativeControl:  true,
+				CaseID:               "durable-prefix-rid-hole",
+				Profile:              "command_wal_durable",
+				WritebackVariant:     "stable_bytes_only",
+				CutPoint:             "after-deletion-directory-sync",
+				ExpectedOutcome:      "rejected:missing-value-log-rid",
+				ExpectedTypedError:   "*errors.joinError",
+				ExpectedCutID:        "cut/public-durable-prefix-hole-stable-image/after-deletion-directory-sync/000",
+				ExpectedVariantID:    "public-durable-prefix-hole-stable-image",
+				ExpectedReplayWindow: "",
+				ObservedCutID:        "cut/public-durable-prefix-hole-stable-image/after-deletion-directory-sync/000",
+				ObservedVariantID:    "public-durable-prefix-hole-stable-image",
+				DeclaredCutPoint:     "after-deletion-directory-sync",
+				ObservedReplayWindow: "",
+				ObservedEventCount:   1,
+				NegativeControl:      true,
 				Events: []string{
 					"cut:before-wal-or-asset-unlink:value-log",
 					"cut:after-wal-or-asset-unlink:value-log",
 					"cut:before-deletion-directory-sync:value-log",
 					"cut:after-deletion-directory-sync:value-log",
 				},
+				ExpectedRecovery: leanExpectedRecovery{
+					Rejected:   true,
+					ErrorType:  "*errors.joinError",
+					CommitSeq:  0,
+					AppliedLSN: 0,
+				},
 				Recovery: leanObservedRecovery{
 					Rejected:   true,
+					ErrorType:  "*errors.joinError",
 					CommitSeq:  0,
 					AppliedLSN: 0,
 				},
@@ -894,12 +1373,21 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 		{
 			name: "neg_early_meta_before_index_sync",
 			input: leanObservedEvidenceInput{
-				CaseID:           "neg-early-meta-index",
-				Profile:          "no_wal_fast",
-				WritebackVariant: "stable_bytes_only",
-				CutPoint:         "after-meta-sync",
-				ExpectedOutcome:  "accepted:stable-root",
-				NegativeControl:  false,
+				CaseID:               "neg-early-meta-index",
+				Profile:              "no_wal_fast",
+				WritebackVariant:     "stable_bytes_only",
+				CutPoint:             "after-meta-sync",
+				ExpectedOutcome:      "accepted:stable-root",
+				ExpectedTypedError:   "none",
+				ExpectedCutID:        "cut/neg-early-meta-index/after-meta-sync/000",
+				ExpectedVariantID:    "neg-early-meta-index",
+				ExpectedReplayWindow: "",
+				ObservedCutID:        "cut/neg-early-meta-index/after-meta-sync/000",
+				ObservedVariantID:    "neg-early-meta-index",
+				DeclaredCutPoint:     "after-meta-sync",
+				ObservedReplayWindow: "",
+				ObservedEventCount:   1,
+				NegativeControl:      false,
 				Events: []string{
 					"cut:before-index-data-sync:index",
 					"cut:before-meta-write:meta",
@@ -907,8 +1395,15 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 					"cut:after-meta-write:meta",
 					"cut:after-meta-sync:meta",
 				},
+				ExpectedRecovery: leanExpectedRecovery{
+					Rejected:   false,
+					ErrorType:  "",
+					CommitSeq:  3,
+					AppliedLSN: 0,
+				},
 				Recovery: leanObservedRecovery{
 					Rejected:              false,
+					ErrorType:             "",
 					CommitSeq:             3,
 					AppliedLSN:            0,
 					SelectedSlot:          0,
@@ -923,12 +1418,21 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 		{
 			name: "neg_early_meta_before_dep_sync",
 			input: leanObservedEvidenceInput{
-				CaseID:           "neg-early-meta-dep",
-				Profile:          "command_wal_durable",
-				WritebackVariant: "stable_bytes_only",
-				CutPoint:         "after-meta-sync",
-				ExpectedOutcome:  "accepted:stable-root",
-				NegativeControl:  false,
+				CaseID:               "neg-early-meta-dep",
+				Profile:              "command_wal_durable",
+				WritebackVariant:     "stable_bytes_only",
+				CutPoint:             "after-meta-sync",
+				ExpectedOutcome:      "accepted:stable-root",
+				ExpectedTypedError:   "none",
+				ExpectedCutID:        "cut/neg-early-meta-dep/after-meta-sync/000",
+				ExpectedVariantID:    "neg-early-meta-dep",
+				ExpectedReplayWindow: "",
+				ObservedCutID:        "cut/neg-early-meta-dep/after-meta-sync/000",
+				ObservedVariantID:    "neg-early-meta-dep",
+				DeclaredCutPoint:     "after-meta-sync",
+				ObservedReplayWindow: "",
+				ObservedEventCount:   1,
+				NegativeControl:      false,
 				Events: []string{
 					"cut:before-dependency-file-sync:value-log",
 					"cut:before-meta-write:meta",
@@ -936,8 +1440,15 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 					"cut:after-meta-write:meta",
 					"cut:after-meta-sync:meta",
 				},
+				ExpectedRecovery: leanExpectedRecovery{
+					Rejected:   false,
+					ErrorType:  "",
+					CommitSeq:  4,
+					AppliedLSN: 2,
+				},
 				Recovery: leanObservedRecovery{
 					Rejected:              false,
+					ErrorType:             "",
 					CommitSeq:             4,
 					AppliedLSN:            2,
 					SelectedSlot:          1,
@@ -952,12 +1463,21 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 		{
 			name: "neg_selected_older_valid_slot",
 			input: leanObservedEvidenceInput{
-				CaseID:           "neg-selected-older-slot",
-				Profile:          "no_wal_fast",
-				WritebackVariant: "all_dirty_bytes",
-				CutPoint:         "after-meta-sync",
-				ExpectedOutcome:  "accepted:new-root",
-				NegativeControl:  false,
+				CaseID:               "neg-selected-older-slot",
+				Profile:              "no_wal_fast",
+				WritebackVariant:     "all_dirty_bytes",
+				CutPoint:             "after-meta-sync",
+				ExpectedOutcome:      "accepted:new-root",
+				ExpectedTypedError:   "none",
+				ExpectedCutID:        "cut/neg-selected-older-slot/after-meta-sync/000",
+				ExpectedVariantID:    "neg-selected-older-slot",
+				ExpectedReplayWindow: "",
+				ObservedCutID:        "cut/neg-selected-older-slot/after-meta-sync/000",
+				ObservedVariantID:    "neg-selected-older-slot",
+				DeclaredCutPoint:     "after-meta-sync",
+				ObservedReplayWindow: "",
+				ObservedEventCount:   1,
+				NegativeControl:      false,
 				Events: []string{
 					"cut:before-index-data-sync:index",
 					"cut:after-index-data-sync:index",
@@ -965,8 +1485,15 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 					"cut:after-meta-write:meta",
 					"cut:after-meta-sync:meta",
 				},
+				ExpectedRecovery: leanExpectedRecovery{
+					Rejected:   false,
+					ErrorType:  "",
+					CommitSeq:  4,
+					AppliedLSN: 0,
+				},
 				Recovery: leanObservedRecovery{
 					Rejected:              false,
+					ErrorType:             "",
 					CommitSeq:             4,
 					AppliedLSN:            0,
 					SelectedSlot:          1, // older slot (slot1=4 < slot0=5)
@@ -979,6 +1506,49 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 			wantValid: false,
 		},
 	}
+}
+
+func resolveWitnessContractsForEvidence(t *testing.T, contracts witnessContractFile, evidRoot string) []witnessContractCase {
+	t.Helper()
+	resolved := append([]witnessContractCase(nil), contracts.Cases...)
+	fallbackByID := make(map[string]witnessContractCase, len(contracts.StreamFallbackCases))
+	for _, fb := range contracts.StreamFallbackCases {
+		fallbackByID[fb.ID] = fb
+	}
+
+	fixedDurable := true
+	fixedRelaxed := true
+	summaryPath := filepath.Join(evidRoot, "continuous_summary.json")
+	if raw, err := os.ReadFile(summaryPath); err == nil {
+		var summary continuousSummaryFile
+		if err := json.Unmarshal(raw, &summary); err != nil {
+			t.Fatalf("decode %q: %v", summaryPath, err)
+		}
+		if summary.CasesTotal != 29 || summary.CasesPassed != 29 || summary.CasesSkipped != 0 || summary.CasesFailed != 0 {
+			t.Fatalf("continuous_summary.json unexpected counts: %+v", summary)
+		}
+		fixedDurable = summary.WALContainer == "fixed"
+		if summary.RelaxedWALContainer != "" {
+			fixedRelaxed = summary.RelaxedWALContainer == "fixed"
+		} else {
+			fixedRelaxed = fixedDurable
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read %q: %v", summaryPath, err)
+	}
+
+	for i, wc := range resolved {
+		useFixed := fixedDurable
+		if wc.Profile == "command_wal_relaxed" {
+			useFixed = fixedRelaxed
+		}
+		if !useFixed {
+			if fb, ok := fallbackByID[wc.ID]; ok {
+				resolved[i] = fb
+			}
+		}
+	}
+	return resolved
 }
 
 func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
@@ -1003,9 +1573,11 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 		if client == nil {
 			t.Fatalf("%s is set (%q) but Lean oracle binary is unavailable", envPowerLossEvidenceRoot, evidRoot)
 		}
+		resolvedCases := resolveWitnessContractsForEvidence(t, contracts, evidRoot)
 		verified := 0
 		var sampleAccepted *leanObservedEvidenceInput
-		for _, wc := range contracts.Cases {
+		var sampleRejected *leanObservedEvidenceInput
+		for _, wc := range resolvedCases {
 			caseDir := filepath.Join(evidRoot, "evidence", wc.ID)
 			opRaw, err := os.ReadFile(filepath.Join(caseDir, "operation_trace.json"))
 			if err != nil {
@@ -1044,9 +1616,13 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 					wc.ID, res.Violation, res.Detail, res.NormalizedWriteback, res.RoundsChecked)
 			}
 			verified++
-			if sampleAccepted == nil && !recTrace.Rejected && !inp.NegativeControl && inp.Recovery.Slot0CommitSeq != 0 && inp.Recovery.Slot1CommitSeq != 0 {
+			if sampleAccepted == nil && !recTrace.Rejected && !inp.NegativeControl && inp.Recovery.Slot0CommitSeq != 0 && inp.Recovery.Slot1CommitSeq != 0 && inp.Recovery.AppliedLSN > 0 {
 				cp := inp
 				sampleAccepted = &cp
+			}
+			if sampleRejected == nil && recTrace.Rejected {
+				cp := inp
+				sampleRejected = &cp
 			}
 		}
 		if verified != 29 {
@@ -1054,17 +1630,17 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 		}
 		t.Logf("verified %d/29 live continuous power-loss witnesses against Lean CrashProtocol oracle", verified)
 
-		if sampleAccepted == nil {
-			t.Fatal("failed to locate an accepted non-negative-control witness with two valid slots for mutation negative controls")
+		if sampleAccepted == nil || sampleRejected == nil {
+			t.Fatalf("failed to locate live accepted (%v) and rejected (%v) witnesses for negative controls", sampleAccepted != nil, sampleRejected != nil)
 		}
-		runObservedNegativeControls(t, client, *sampleAccepted)
+		runObservedNegativeControls(t, client, *sampleAccepted, *sampleRejected)
 		return
 	}
 
 	// Deterministic built-in representative trace fixtures when TREEDB_POWERLOSS_EVIDENCE_ROOT is unset
 	// (never silently skipping!).
 	if client == nil {
-		// Zero-Lean fallback: validate witness contract variants/cuts locally and
+		// Zero-Lean fallback: validate witness contract variants/cuts/profiles locally and
 		// verify committed evidence golden vectors in read-only mode.
 		knownVariants := map[string]bool{
 			string(VariantSyncedOnly): true, "stable_bytes_only": true,
@@ -1076,7 +1652,15 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 			string(VariantTornFormat): true, "bounded_format_tear": true,
 			string(VariantOldPageReuse): true, "old_live_page_reuse": true,
 		}
+		knownProfiles := map[string]bool{
+			"command_wal_durable": true,
+			"command_wal_relaxed": true,
+			"no_wal_fast":         true,
+		}
 		for _, wc := range contracts.Cases {
+			if !knownProfiles[wc.Profile] {
+				t.Fatalf("witness contract %q has unrecognized profile %q", wc.ID, wc.Profile)
+			}
 			if !knownVariants[wc.WritebackVariant] {
 				t.Fatalf("witness contract %q has unrecognized writeback_variant %q", wc.ID, wc.WritebackVariant)
 			}
@@ -1121,7 +1705,9 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 		{string(VariantTornFormat), "bounded_format_tear"},
 		{string(VariantOldPageReuse), "old_live_page_reuse"},
 	}
-	base := builtInWitnessFixtures()[0].input
+	fixtures := builtInWitnessFixtures()
+	base := fixtures[0].input
+	rejectedBase := fixtures[3].input
 	for _, pair := range variantPairs {
 		kebabIn := base
 		kebabIn.WritebackVariant = pair[0]
@@ -1149,16 +1735,44 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 		}
 	}
 
-	runObservedNegativeControls(t, client, base)
+	runObservedNegativeControls(t, client, base, rejectedBase)
 }
 
-func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, validSample leanObservedEvidenceInput) {
+func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, validAccepted, validRejected leanObservedEvidenceInput) {
 	t.Helper()
 
-	// Negative control 1: mutate operation_trace.json so cut:before-meta-write: precedes cut:after-index-data-sync:
+	checkViolation := func(t *testing.T, inp leanObservedEvidenceInput, wantViolation string, checkFenceFalse, checkSlotFalse bool) {
+		t.Helper()
+		raw, err := client.Call(crashProtocolDomain, "check_observed_evidence", inp)
+		if err != nil {
+			t.Fatalf("RPC error: %v", err)
+		}
+		var res leanObservedEvidenceResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode result: %v", err)
+		}
+		if res.Valid || res.Violation != wantViolation {
+			t.Fatalf("expected valid=false violation=%q, got %+v", wantViolation, res)
+		}
+		if checkFenceFalse && res.FenceOrderOK {
+			t.Fatalf("expected fence_order_ok=false, got %+v", res)
+		}
+		if checkSlotFalse && res.SelectedSlotOK {
+			t.Fatalf("expected selected_slot_ok=false, got %+v", res)
+		}
+	}
+
+	// Negative control 1: early meta before index sync
 	t.Run("negative_control_early_meta_before_index_sync", func(t *testing.T) {
-		mut := validSample
+		mut := validAccepted
 		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-sync"
+		mut.DeclaredCutPoint = "after-meta-sync"
+		mut.ExpectedCutID = "cut/neg-early-meta-index/after-meta-sync/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
 		mut.Events = []string{
 			"cut:before-index-data-sync:index",
 			"cut:before-meta-write:meta",
@@ -1166,23 +1780,20 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			"cut:after-meta-write:meta",
 			"cut:after-meta-sync:meta",
 		}
-		raw, err := client.Call(crashProtocolDomain, "check_observed_evidence", mut)
-		if err != nil {
-			t.Fatalf("RPC error: %v", err)
-		}
-		var res leanObservedEvidenceResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode result: %v", err)
-		}
-		if res.Valid || res.FenceOrderOK {
-			t.Fatalf("expected fail-closed rejection for early meta before index sync, got %+v", res)
-		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
 	})
 
-	// Negative control 2: mutate operation_trace.json so cut:before-meta-write: precedes cut:after-dependency-file-sync:
+	// Negative control 2: early meta before dependency sync
 	t.Run("negative_control_early_meta_before_dependency_sync", func(t *testing.T) {
-		mut := validSample
+		mut := validAccepted
 		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-sync"
+		mut.DeclaredCutPoint = "after-meta-sync"
+		mut.ExpectedCutID = "cut/neg-early-meta-dep/after-meta-sync/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
 		mut.Events = []string{
 			"cut:before-dependency-file-sync:value-log",
 			"cut:before-meta-write:meta",
@@ -1190,22 +1801,36 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			"cut:after-meta-write:meta",
 			"cut:after-meta-sync:meta",
 		}
-		raw, err := client.Call(crashProtocolDomain, "check_observed_evidence", mut)
-		if err != nil {
-			t.Fatalf("RPC error: %v", err)
-		}
-		var res leanObservedEvidenceResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode result: %v", err)
-		}
-		if res.Valid || res.FenceOrderOK {
-			t.Fatalf("expected fail-closed rejection for early meta before dependency sync, got %+v", res)
-		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
 	})
 
-	// Negative control 3: mutate recovery_trace.json so selected_slot picks the older valid slot
+	// Negative control 3: resource-scoped dependency sync mismatch
+	// (`after-dependency-file-sync:auxiliary` must NOT clear pending `command-wal`!)
+	t.Run("negative_control_cross_resource_dep_sync_does_not_clear", func(t *testing.T) {
+		mut := validAccepted
+		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-sync"
+		mut.DeclaredCutPoint = "after-meta-sync"
+		mut.ExpectedCutID = "cut/neg-cross-res-dep/after-meta-sync/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
+		mut.Events = []string{
+			"cut:before-dependency-file-sync:command-wal",
+			"cut:after-dependency-file-sync:auxiliary",
+			"cut:before-index-data-sync:index",
+			"cut:after-index-data-sync:index",
+			"cut:before-meta-write:meta",
+			"cut:after-meta-write:meta",
+			"cut:after-meta-sync:meta",
+		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
+	})
+
+	// Negative control 4: selected older valid slot
 	t.Run("negative_control_selected_older_valid_slot", func(t *testing.T) {
-		mut := validSample
+		mut := validAccepted
 		if mut.Recovery.SelectedSlot == 0 {
 			mut.Recovery.SelectedSlot = 1
 			mut.Recovery.DurableRootCommitSeq = mut.Recovery.Slot1CommitSeq
@@ -1213,55 +1838,79 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			mut.Recovery.SelectedSlot = 0
 			mut.Recovery.DurableRootCommitSeq = mut.Recovery.Slot0CommitSeq
 		}
-		raw, err := client.Call(crashProtocolDomain, "check_observed_evidence", mut)
-		if err != nil {
-			t.Fatalf("RPC error: %v", err)
-		}
-		var res leanObservedEvidenceResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode result: %v", err)
-		}
-		if res.Valid || res.SelectedSlotOK {
-			t.Fatalf("expected fail-closed rejection for older valid slot selection, got %+v", res)
-		}
+		checkViolation(t, mut, "selected-slot-mismatch", false, true)
 	})
 
-	// Negative control 4: command WAL enabled with applied_lsn < durable_wal_lsn
+	// Negative control 5: applied_lsn < durable_wal_lsn with command WAL enabled
 	t.Run("negative_control_applied_lsn_behind_durable_wal", func(t *testing.T) {
-		mut := validSample
+		mut := validAccepted
 		mut.Profile = "command_wal_durable"
 		mut.Recovery.AppliedLSN = 2
 		mut.Recovery.DurableWALLSN = 5
-		raw, err := client.Call(crashProtocolDomain, "check_observed_evidence", mut)
-		if err != nil {
-			t.Fatalf("RPC error: %v", err)
-		}
-		var res leanObservedEvidenceResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode result: %v", err)
-		}
-		if res.Valid || res.SelectedSlotOK || res.Violation != "applied-lsn-behind-durable-wal" {
-			t.Fatalf("expected fail-closed rejection for applied_lsn < durable_wal_lsn, got %+v", res)
-		}
+		checkViolation(t, mut, "applied-lsn-behind-durable-wal", false, true)
 	})
 
-	// Negative control 5: unexpected rejection on a negative_control witness expecting accepted outcome
+	// Negative control 6: lost applied_lsn against witness contract expected_recovery
+	t.Run("negative_control_lost_applied_lsn_vs_contract", func(t *testing.T) {
+		mut := validAccepted
+		if mut.ExpectedRecovery.AppliedLSN == 0 {
+			mut.ExpectedRecovery.AppliedLSN = 3
+		}
+		mut.Recovery.AppliedLSN = 0
+		mut.Recovery.DurableWALLSN = 0
+		checkViolation(t, mut, "applied-lsn-contract-mismatch", false, true)
+	})
+
+	// Negative control 7: unexpected rejection on accepted expectation
 	t.Run("negative_control_unexpected_rejection_on_accepted_expectation", func(t *testing.T) {
-		mut := validSample
+		mut := validAccepted
 		mut.NegativeControl = true
 		mut.ExpectedOutcome = "accepted:old-root"
-		mut.Recovery = leanObservedRecovery{Rejected: true}
-		raw, err := client.Call(crashProtocolDomain, "check_observed_evidence", mut)
-		if err != nil {
-			t.Fatalf("RPC error: %v", err)
-		}
-		var res leanObservedEvidenceResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode result: %v", err)
-		}
-		if res.Valid || res.Violation != "unexpected-rejection" {
-			t.Fatalf("expected unexpected-rejection violation, got %+v", res)
-		}
+		mut.ExpectedRecovery.Rejected = false
+		mut.Recovery = leanObservedRecovery{Rejected: true, ErrorType: "*errors.errorString"}
+		checkViolation(t, mut, "unexpected-rejection", false, true)
+	})
+
+	// Negative control 8: wrong rejection error_type on durable-prefix-rid-hole
+	t.Run("negative_control_wrong_rejection_error_type", func(t *testing.T) {
+		mut := validRejected
+		mut.Recovery.ErrorType = "*os.PathError"
+		checkViolation(t, mut, "rejection-error-type-mismatch", false, true)
+	})
+
+	// Negative control 9: empty event trace
+	t.Run("negative_control_empty_trace", func(t *testing.T) {
+		mut := validAccepted
+		mut.Events = []string{}
+		checkViolation(t, mut, "empty-event-trace", false, false)
+	})
+
+	// Negative control 10: unrecognized event kind in trace
+	t.Run("negative_control_unrecognized_event", func(t *testing.T) {
+		mut := validAccepted
+		mut.Events = append([]string{"bogus-event:unexpected"}, mut.Events...)
+		checkViolation(t, mut, "unrecognized-trace-event", false, false)
+	})
+
+	// Negative control 11: mismatched cut_id
+	t.Run("negative_control_mismatched_cut_id", func(t *testing.T) {
+		mut := validAccepted
+		mut.ObservedCutID = "cut/wrong-witness/after-meta-sync/000"
+		checkViolation(t, mut, "cut-id-mismatch", false, false)
+	})
+
+	// Negative control 12: mismatched variant_id
+	t.Run("negative_control_mismatched_variant_id", func(t *testing.T) {
+		mut := validAccepted
+		mut.ObservedVariantID = "wrong-variant-id"
+		checkViolation(t, mut, "variant-id-mismatch", false, false)
+	})
+
+	// Negative control 13: mismatched observed_event_count
+	t.Run("negative_control_mismatched_event_count", func(t *testing.T) {
+		mut := validAccepted
+		mut.ObservedEventCount = mut.ObservedEventCount + 1
+		checkViolation(t, mut, "observed-event-count-mismatch", false, false)
 	})
 }
 
@@ -1298,8 +1947,6 @@ func validateScenarioWithBug(s Scenario, bug string) error {
 	}
 	protected := make(map[uint64]uint64)
 	if bug == "only_protect_selected_gen_pages" {
-		// Realistic bug: protect only the selected generation's pages instead of
-		// every recoverable generation (allowing reuse of the fallback slot's live pages).
 		if sel := s.selectedGeneration(); sel != nil && sel.Recoverable {
 			for _, page := range sel.LivePages {
 				protected[page] = sel.Sequence
@@ -1332,7 +1979,8 @@ func validateScenarioWithBug(s Scenario, bug string) error {
 
 // TestLeanCrashOracleMutationControls proves that both the Go<->Lean Scenario.Validate
 // differential harness and the Lean CrashProtocol oracle catch real implementation
-// bugs, protocol fence/slot violations, and invalid JSON wire inputs.
+// bugs, protocol fence/slot/trace/contract violations, missing recovery statistics,
+// unknown profiles, and invalid JSON wire inputs.
 func TestLeanCrashOracleMutationControls(t *testing.T) {
 	client := proofs.OpenOracle(t)
 
@@ -1376,9 +2024,7 @@ func TestLeanCrashOracleMutationControls(t *testing.T) {
 		scenarioByName[tc.name] = tc.scenario
 	}
 
-	// Production Scenario.Validate() mutants: each mutant injects one realistic
-	// validation defect (e.g., protecting only the selected slot's pages instead
-	// of all recoverable generations) and must diverge from Lean/golden.
+	// 1. Production Scenario.Validate() mutants
 	mutants := []struct {
 		name     string
 		caseName string
@@ -1435,65 +2081,149 @@ func TestLeanCrashOracleMutationControls(t *testing.T) {
 		})
 	}
 
+	// 2. Required recovery stat extraction fail-closed controls (runs in both live & zero-Lean modes)
+	t.Run("required_recovery_stats_fail_closed", func(t *testing.T) {
+		completeStats := map[string]string{
+			"treedb.profile.resolved":                 "command_wal_durable",
+			"treedb.commit_seq":                       "5",
+			"treedb.applied_command_lsn":              "3",
+			"treedb.durable_root.selected_slot":       "0",
+			"treedb.durable_root.commit_seq":          "5",
+			"treedb.durable_root.durable_seq":         "5",
+			"treedb.durable_root.freelist.generation": "10",
+			"treedb.durable_root.manifest.entries":    "1",
+			"treedb.durable_root.slot0.commit_seq":    "5",
+			"treedb.durable_root.slot1.commit_seq":    "0",
+			"treedb.command_wal.durable_wal_lsn":      "0",
+		}
+		if _, err := extractObservedRecovery(observedRecoveryTrace{Rejected: false, CommitSeq: 5, AppliedLSN: 3, Stats: completeStats}); err != nil {
+			t.Fatalf("explicit zero stats should succeed, got: %v", err)
+		}
+		// Missing required stat must fail closed.
+		missingStat := make(map[string]string, len(completeStats))
+		for k, v := range completeStats {
+			if k != "treedb.command_wal.durable_wal_lsn" {
+				missingStat[k] = v
+			}
+		}
+		if _, err := extractObservedRecovery(observedRecoveryTrace{Rejected: false, CommitSeq: 5, Stats: missingStat}); err == nil {
+			t.Fatal("expected error when treedb.command_wal.durable_wal_lsn is missing")
+		}
+		// Empty required stat must fail closed.
+		emptyStat := make(map[string]string, len(completeStats))
+		for k, v := range completeStats {
+			emptyStat[k] = v
+		}
+		emptyStat["treedb.durable_root.selected_slot"] = ""
+		if _, err := extractObservedRecovery(observedRecoveryTrace{Rejected: false, CommitSeq: 5, Stats: emptyStat}); err == nil {
+			t.Fatal("expected error when treedb.durable_root.selected_slot is empty")
+		}
+		// Rejected recovery does not require stats.
+		if _, err := extractObservedRecovery(observedRecoveryTrace{Rejected: true, ErrorType: "*errors.joinError"}); err != nil {
+			t.Fatalf("rejected recovery without stats should succeed, got: %v", err)
+		}
+	})
+
 	if client == nil {
 		return
 	}
 
-	// Observed-evidence negative controls against live Lean.
-	runObservedNegativeControls(t, client, builtInWitnessFixtures()[0].input)
+	// 3. Observed-evidence negative controls against live Lean
+	fixtures := builtInWitnessFixtures()
+	runObservedNegativeControls(t, client, fixtures[0].input, fixtures[3].input)
 
-	// Strict JSON wire-bounds and type-validation negative controls against live Lean.
+	// 4. Strict Lean JSON wire-bounds, unknown-profile, and type-validation negative controls.
+	//    Each case asserts a genuine field-specific Lean oracle validation error (not a
+	//    transport/closed-client error), followed by a valid call on the SAME client.
 	malformedCases := []struct {
-		name    string
-		op      string
-		rawJSON string
+		name          string
+		op            string
+		rawJSON       string
+		wantErrSubstr string
 	}{
 		{
-			name:    "scenario_uint64_overflow",
-			op:      "eval_scenario",
-			rawJSON: `{"reopen_attempted":true,"latest_sealed_sequence":18446744073709551616}`,
+			name:          "scenario_uint64_overflow",
+			op:            "eval_scenario",
+			rawJSON:       `{"reopen_attempted":true,"latest_sealed_sequence":18446744073709551616}`,
+			wantErrSubstr: "field 'latest_sealed_sequence' out of range",
 		},
 		{
-			name:    "scenario_negative_uint64",
-			op:      "eval_scenario",
-			rawJSON: `{"reopen_attempted":true,"selected_sequence":-1}`,
+			name:          "scenario_negative_uint64",
+			op:            "eval_scenario",
+			rawJSON:       `{"reopen_attempted":true,"selected_sequence":-1}`,
+			wantErrSubstr: "field 'selected_sequence' must be a uint64 integer",
 		},
 		{
-			name:    "scenario_wrong_bool_type",
-			op:      "eval_scenario",
-			rawJSON: `{"reopen_attempted":"true"}`,
+			name:          "scenario_wrong_bool_type",
+			op:            "eval_scenario",
+			rawJSON:       `{"reopen_attempted":"true"}`,
+			wantErrSubstr: "field 'reopen_attempted' must be a boolean",
 		},
 		{
-			name:    "scenario_live_pages_uint64_overflow",
-			op:      "eval_scenario",
-			rawJSON: `{"reopen_attempted":true,"generations":[{"sequence":1,"recoverable":true,"live_pages":[18446744073709551616]}]}`,
+			name:          "scenario_live_pages_uint64_overflow",
+			op:            "eval_scenario",
+			rawJSON:       `{"reopen_attempted":true,"generations":[{"sequence":1,"recoverable":true,"live_pages":[18446744073709551616]}]}`,
+			wantErrSubstr: "field 'live_pages' out of range",
 		},
 		{
-			name:    "scenario_non_object_payload",
-			op:      "eval_scenario",
-			rawJSON: `123`,
+			name:          "scenario_non_object_payload",
+			op:            "eval_scenario",
+			rawJSON:       `123`,
+			wantErrSubstr: "eval_scenario payload must be a JSON object",
 		},
 		{
-			name:    "evidence_recovery_uint64_overflow",
-			op:      "check_observed_evidence",
-			rawJSON: `{"profile":"no_wal_fast","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","events":[],"recovery":{"rejected":false,"commit_seq":18446744073709551616}}`,
+			name:          "evidence_unknown_misspelled_profile",
+			op:            "check_observed_evidence",
+			rawJSON:       `{"profile":"command_wal_durabl","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","events":[],"expected_recovery":{"rejected":false},"recovery":{"rejected":false}}`,
+			wantErrSubstr: "unknown profile: command_wal_durabl",
 		},
 		{
-			name:    "evidence_wrong_bool_type",
-			op:      "check_observed_evidence",
-			rawJSON: `{"profile":"no_wal_fast","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","negative_control":"yes","events":[],"recovery":{"rejected":false}}`,
+			name:          "evidence_recovery_uint64_overflow",
+			op:            "check_observed_evidence",
+			rawJSON:       `{"profile":"no_wal_fast","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","events":[],"expected_recovery":{"rejected":false},"recovery":{"rejected":false,"commit_seq":18446744073709551616}}`,
+			wantErrSubstr: "field 'commit_seq' out of range",
 		},
 		{
-			name:    "evidence_non_object_recovery",
-			op:      "check_observed_evidence",
-			rawJSON: `{"profile":"no_wal_fast","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","events":[],"recovery":123}`,
+			name:          "evidence_wrong_bool_type",
+			op:            "check_observed_evidence",
+			rawJSON:       `{"profile":"no_wal_fast","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","negative_control":"yes","events":[],"expected_recovery":{"rejected":false},"recovery":{"rejected":false}}`,
+			wantErrSubstr: "field 'negative_control' must be a boolean",
+		},
+		{
+			name:          "evidence_non_object_recovery",
+			op:            "check_observed_evidence",
+			rawJSON:       `{"profile":"no_wal_fast","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","events":[],"expected_recovery":{"rejected":false},"recovery":123}`,
+			wantErrSubstr: "recovery must be a JSON object",
 		},
 	}
 	for _, tc := range malformedCases {
 		t.Run("wire_reject_"+tc.name, func(t *testing.T) {
-			if _, err := client.CallRaw(crashProtocolDomain, tc.op, json.RawMessage(tc.rawJSON)); err == nil {
+			_, err := client.CallRaw(crashProtocolDomain, tc.op, json.RawMessage(tc.rawJSON))
+			if err == nil {
 				t.Fatalf("expected Lean %s to reject malformed wire input %s, but call succeeded", tc.op, tc.rawJSON)
+			}
+			wantPrefix := fmt.Sprintf("lean oracle error (domain=%s op=%s): ", crashProtocolDomain, tc.op)
+			if !strings.Contains(err.Error(), wantPrefix) {
+				t.Fatalf("expected genuine Lean oracle validation error with prefix %q, got: %v", wantPrefix, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("expected Lean oracle error containing %q, got: %v", tc.wantErrSubstr, err)
 			}
 		})
 	}
+
+	// Prove the persistent oracle client stayed alive and healthy after all malformed calls.
+	t.Run("persistent_oracle_healthy_after_wire_rejections", func(t *testing.T) {
+		raw, err := client.Call(crashProtocolDomain, "eval_scenario", scenarioToLeanInput(exhaustiveScenarioCases()[0].scenario))
+		if err != nil {
+			t.Fatalf("follow-up valid request on same oracle client failed: %v", err)
+		}
+		var res leanScenarioResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode follow-up result: %v", err)
+		}
+		if !res.Valid {
+			t.Fatalf("expected follow-up valid scenario to pass, got %+v", res)
+		}
+	})
 }

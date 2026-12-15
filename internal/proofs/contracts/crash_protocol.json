@@ -2,6 +2,7 @@
   "domain": "crash_protocol",
   "lean_module": "TreedbProofs.CrashProtocol",
   "theorems": [
+    "TreeDBProofs.diskState_durableAck_append_preserves_wf",
     "TreeDBProofs.crash_cut_preserves_durable_acks",
     "TreeDBProofs.crash_cut_never_selects_incomplete_generation",
     "TreeDBProofs.crash_cut_relaxed_loss_is_suffix_only",

@@ -152,6 +152,25 @@ func samePrivateCOWLeafLogicalBasis(a, b backenddb.StateToken) bool {
 		a.SystemRootPageID == b.SystemRootPageID && a.AppliedCommandLSN == b.AppliedCommandLSN && a.MaxEntryRevision == b.MaxEntryRevision
 }
 
+func (db *DB) privateCOWLeafPackAllowCodecUpgrade(now time.Time) bool {
+	if db == nil {
+		return false
+	}
+	if db.checkpointing.Load() || db.cowHasPendingFrozenCut() || db.activeForegroundIterators.Load() > 0 {
+		return false
+	}
+	if bulk, ok := db.backend.(backendBulkIngestStatus); ok && bulk.BulkIngestActive() {
+		return false
+	}
+	if grace := privateCOWLeafPackWriteBurstGrace(); grace > 0 && !db.foregroundWriteQuietFor(now, grace) {
+		return false
+	}
+	if readQuiet := privateCOWVlogCodecUpgradeReadQuiet(); readQuiet > 0 && !db.foregroundReadQuietFor(now, readQuiet) {
+		return false
+	}
+	return true
+}
+
 // runPrivateCOWLeafPackSlice performs one planner/selection/pack pass and at most
 // one ensuing GC. It never drains a plan to completion, waits for quiet traffic,
 // or retries until useful work appears. Both no-progress and failures back off.
@@ -180,7 +199,8 @@ func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 	if db.closing.Load() || db.maintenanceActive.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() {
 		return false, nil
 	}
-	return db.runPrivateCOWLeafPackLocked(context.Background(), maxGenerations, maxCopyBytes)
+	allowCodecUpgrade := db.privateCOWLeafPackAllowCodecUpgrade(time.Now())
+	return db.runPrivateCOWLeafPackLocked(context.Background(), maxGenerations, maxCopyBytes, allowCodecUpgrade)
 }
 
 // maybeRunPrivateCOWLeafPackAtCheckpointLocked reclaims dead sealed leaf-log
@@ -265,7 +285,7 @@ func (db *DB) maybeRunPrivateCOWLeafPackAtCheckpointLocked(parentCtx context.Con
 			}
 		}
 		maxGenerations := max(privateCOWLeafPackDebtGenerationsBatch, min(sealedGenerations, privateCOWCheckpointLeafPackMaxGenerations))
-		_, hitSliceCap, err := db.runPrivateCOWLeafPackWithTimeoutLocked(parentCtx, privateCOWCheckpointLeafPackTimeout, maxGenerations, privateCOWCheckpointLeafPackCopyBytes)
+		_, hitSliceCap, err := db.runPrivateCOWLeafPackWithTimeoutLocked(parentCtx, privateCOWCheckpointLeafPackTimeout, maxGenerations, privateCOWCheckpointLeafPackCopyBytes, false)
 		passesRan++
 		cumDeletedGens += db.vlogGenerationLeafPackGCLastDeletedGenerations.Load()
 		cumDeletedFiles += db.vlogGenerationLeafPackGCLastDeletedFiles.Load()
@@ -426,12 +446,12 @@ func (db *DB) runPrivateCOWLeafGCOnlyLocked(parentCtx context.Context) (deletedG
 	return deletedGens, deletedFiles, deletedBytes, nil
 }
 
-func (db *DB) runPrivateCOWLeafPackLocked(parentCtx context.Context, maxGenerations int, maxCopyBytes int64) (attempted bool, retErr error) {
-	attempted, _, retErr = db.runPrivateCOWLeafPackWithTimeoutLocked(parentCtx, privateCOWLeafPackTimeout, maxGenerations, maxCopyBytes)
+func (db *DB) runPrivateCOWLeafPackLocked(parentCtx context.Context, maxGenerations int, maxCopyBytes int64, allowCodecUpgrade bool) (attempted bool, retErr error) {
+	attempted, _, retErr = db.runPrivateCOWLeafPackWithTimeoutLocked(parentCtx, privateCOWLeafPackTimeout, maxGenerations, maxCopyBytes, allowCodecUpgrade)
 	return attempted, retErr
 }
 
-func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, timeout time.Duration, maxGenerations int, maxCopyBytes int64) (attempted bool, hitSliceCap bool, retErr error) {
+func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, timeout time.Duration, maxGenerations int, maxCopyBytes int64, allowCodecUpgrade bool) (attempted bool, hitSliceCap bool, retErr error) {
 	// A failed accepted handoff must not be retried at every scheduler tick.
 	db.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
 	defer func() {
@@ -501,7 +521,8 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 		Sync: true, MinPublishedAgeCommits: 1, MinCandidateGenerations: 1,
 		MinReclaimPerByteCopiedPPM: leafGenerationPackMaintenanceDefaultMinReclaimPerByteCopiedPPM,
 		MaxGenerations:             maxGenerations, MaxBytesToCopy: maxCopyBytes,
-		ReserveRIDs: db.ReserveValueLogRIDs, ProtectedRootIDs: roots, ProtectedSystemRootIDs: systemRoots,
+		RepackCodecUpgradeToZSTD: allowCodecUpgrade,
+		ReserveRIDs:              db.ReserveValueLogRIDs, ProtectedRootIDs: roots, ProtectedSystemRootIDs: systemRoots,
 		OnAfterDictPrepare: func() error {
 			return db.adoptPrivateCOWLeafBasis(original)
 		},

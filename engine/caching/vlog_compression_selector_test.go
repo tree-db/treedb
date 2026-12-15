@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestVlogCompressionSelector_EntersHoldAndProbes(t *testing.T) {
@@ -1603,10 +1603,16 @@ func TestChooseValueLogLeafBlockCodec_HonorsZSTDAndAutoPolicy(t *testing.T) {
 	}
 	db.leafLog = lane{id: leafLogLaneID}
 
-	// Block ZSTD downgrades live outer-leaf writes to LZ4 without AllowOuterLeafZSTD opt-in.
-	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("block zstd without opt-in: codec=%v ok=%t want (lz4, true)", got, ok)
+	// Block ZSTD downgrades live outer-leaf writes to MinLZ by default without
+	// AllowOuterLeafZSTD opt-in, and falls back to LZ4 when TREEDB_LEAF_VLOG_HOT_MINLZ disables it.
+	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || got != valuelog.BlockCodecMinLZ {
+		t.Fatalf("block zstd without opt-in: codec=%v ok=%t want (minlz, true)", got, ok)
 	}
+	db.valueLogLeafHotMinLZDisabled = true
+	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("block zstd without opt-in (hot MinLZ disabled): codec=%v ok=%t want (lz4, true)", got, ok)
+	}
+	db.valueLogLeafHotMinLZDisabled = false
 
 	// With AllowOuterLeafZSTD opt-in, ZSTD is preserved for block and dict modes.
 	db.valueLogAllowOuterLeafZSTD = true
@@ -1624,6 +1630,25 @@ func TestChooseValueLogLeafBlockCodec_HonorsZSTDAndAutoPolicy(t *testing.T) {
 	}
 	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecLZ4); ok || got != valuelog.BlockCodecLZ4 {
 		t.Fatalf("auto/lz4: codec=%v ok=%t want (lz4, false)", got, ok)
+	}
+}
+
+func TestEnvBoolDefaultTrue_LeafVlogHotMinLZ(t *testing.T) {
+	t.Setenv(envLeafVlogHotMinLZ, "")
+	if !envBoolDefaultTrue(envLeafVlogHotMinLZ) {
+		t.Fatal("empty env should default true")
+	}
+	for _, truthy := range []string{"1", "true", "TRUE", "on", "yes", "y", "t"} {
+		t.Setenv(envLeafVlogHotMinLZ, truthy)
+		if !envBoolDefaultTrue(envLeafVlogHotMinLZ) {
+			t.Fatalf("env=%q: got false, want true", truthy)
+		}
+	}
+	for _, falsy := range []string{"0", "false", "FALSE", "off", "OFF", "no", "n", "f"} {
+		t.Setenv(envLeafVlogHotMinLZ, falsy)
+		if envBoolDefaultTrue(envLeafVlogHotMinLZ) {
+			t.Fatalf("env=%q: got true, want false", falsy)
+		}
 	}
 }
 

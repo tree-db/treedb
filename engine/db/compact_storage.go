@@ -2009,7 +2009,7 @@ func compactStorageLeafPackFromPlanOptions(opts CompactStorageOptions, protected
 		out.consolidateSmallGenerationMaxBytes = compactStorageFullConsolidateSmallGenMaxBytes
 		out.consolidateSmallGenerationMinCount = compactStorageFullConsolidateSmallGenMinCount
 		out.consolidateSmallGenerationStandaloneCount = compactStorageFullConsolidateSmallGenStandaloneCount
-		out.repackCodecUpgradeToZSTD = true
+		out.RepackCodecUpgradeToZSTD = true
 	}
 	if !out.Force && out.MinExpectedReclaimBytes == 0 && out.MinExpectedReclaimRatioPPM == 0 && out.MinReclaimPerByteCopiedPPM == 0 {
 		out.MinReclaimPerByteCopiedPPM = leafGenerationPackDefaultMinReclaimPerByteCopiedPPM

@@ -1134,6 +1134,46 @@ func actionableCoreValueLogRewriteDebt(corePlan CompactStorageStats) (segments i
 	return d.ValueLogRewriteSegments, d.ValueLogRewriteBytes
 }
 
+// actionableCoreLeafPackDebt computes the non-pure-codec-upgrade leaf-pack
+// generation count and dead reclaimable bytes from corePlan. Pure 0%-dead
+// fast-codec (LZ4/MinLZ) leaf-generation codec-upgrade candidates are excluded
+// so background storage compaction does not trigger coarse Band-1/Band-2 stalls
+// during active workloads, while real dead-byte leaf bloat in stale fast-codec
+// or ZSTD generations is always preserved.
+func actionableCoreLeafPackDebt(corePlan CompactStorageStats) (generations int, bytes int64) {
+	d := corePlan.RemainingDebt
+	plan := corePlan.LeafGenerationPlan
+	if len(plan.Candidates) > 0 || plan.CodecUpgradeCandidates > 0 {
+		realDeadBytes := d.LeafPackBytes
+		if realDeadBytes < 0 {
+			realDeadBytes = 0
+		}
+		if realDeadBytes == 0 && plan.CodecUpgradeCandidates > 0 && len(plan.Candidates) == plan.CodecUpgradeCandidates {
+			return 0, 0
+		}
+		if len(plan.Candidates) > 0 {
+			for _, gen := range plan.Candidates {
+				if gen.BytesDead > 0 || !gen.CodecUpgradeEligible {
+					generations++
+				}
+			}
+			if d.LeafPackGenerations > 0 && generations > d.LeafPackGenerations {
+				generations = d.LeafPackGenerations
+			}
+			return generations, realDeadBytes
+		}
+		generations = d.LeafPackGenerations
+		if realDeadBytes == 0 && plan.CodecUpgradeCandidates > 0 {
+			generations -= plan.CodecUpgradeCandidates
+			if generations < 0 {
+				generations = 0
+			}
+		}
+		return generations, realDeadBytes
+	}
+	return d.LeafPackGenerations, d.LeafPackBytes
+}
+
 func corePlanReclaimableBytes(corePlan CompactStorageStats) int64 {
 	var total int64
 	_, vlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
@@ -1144,8 +1184,9 @@ func corePlanReclaimableBytes(corePlan CompactStorageStats) int64 {
 	if d.ValueLogGCBytes > 0 {
 		total = saturatingAddInt64(total, d.ValueLogGCBytes)
 	}
-	if d.LeafPackBytes > 0 {
-		total = saturatingAddInt64(total, d.LeafPackBytes)
+	_, leafPackBytes := actionableCoreLeafPackDebt(corePlan)
+	if leafPackBytes > 0 {
+		total = saturatingAddInt64(total, leafPackBytes)
 	}
 	if d.LeafGCBytes > 0 {
 		total = saturatingAddInt64(total, d.LeafGCBytes)
@@ -1203,14 +1244,15 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 	}
 
 	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
+	nonCodecLeafPackGenerations, nonCodecLeafPackBytes := actionableCoreLeafPackDebt(corePlan)
 	coreActionable := hasActionableBackgroundStorageDebtForPlan(corePlan) &&
 		(!corePlan.RemainingDebt.IndexVacuumRequired || indexVacuumActionable ||
 			nonCodecVlogRewriteSegments > 0 ||
 			nonCodecVlogRewriteBytes > 0 ||
 			corePlan.RemainingDebt.ValueLogGCSegments > 0 ||
 			corePlan.RemainingDebt.ValueLogGCBytes > 0 ||
-			corePlan.RemainingDebt.LeafPackGenerations > 0 ||
-			corePlan.RemainingDebt.LeafPackBytes > 0 ||
+			nonCodecLeafPackGenerations > 0 ||
+			nonCodecLeafPackBytes > 0 ||
 			corePlan.RemainingDebt.LeafGCGenerations > 0 ||
 			corePlan.RemainingDebt.LeafGCBytes > 0)
 
@@ -1301,12 +1343,13 @@ func isBenignBackgroundStorageCompactionError(err error) bool {
 func hasActionableBackgroundStorageDebtForPlan(corePlan CompactStorageStats) bool {
 	d := corePlan.RemainingDebt
 	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
+	nonCodecLeafPackGenerations, nonCodecLeafPackBytes := actionableCoreLeafPackDebt(corePlan)
 	if nonCodecVlogRewriteSegments > 0 ||
 		nonCodecVlogRewriteBytes > 0 ||
 		d.ValueLogGCSegments > 0 ||
 		d.ValueLogGCBytes > 0 ||
-		d.LeafPackGenerations > 0 ||
-		d.LeafPackBytes > 0 ||
+		nonCodecLeafPackGenerations > 0 ||
+		nonCodecLeafPackBytes > 0 ||
 		d.LeafGCGenerations > 0 ||
 		d.LeafGCBytes > 0 {
 		return true

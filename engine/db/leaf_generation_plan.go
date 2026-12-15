@@ -61,9 +61,10 @@ type LeafGenerationPlanOptions struct {
 	consolidateSmallGenerationMinCount        int
 	consolidateSmallGenerationStandaloneCount int
 
-	// Internal codec-upgrade knob enabled only by CompactStorageFull so sealed
-	// generations containing LZ4 outer-leaf frames are eligible for ZSTD repack
-	// when the database configures ZSTD compression (e.g. ProfileCommandWALDurable).
+	// Internal codec-upgrade knob enabled by CompactStorageFull and quiet
+	// background private-COW leaf-pack so sealed generations containing fast
+	// outer-leaf frames (LZ4 or MinLZ) are eligible for ZSTD repack when the
+	// database configures ZSTD compression (e.g. ProfileCommandWALDurable).
 	repackCodecUpgradeToZSTD bool
 }
 
@@ -469,7 +470,7 @@ func (db *DB) leafGenerationPlanFromLiveStats(opts LeafGenerationPlanOptions, st
 			if opts.MinPublishedAgeCommits > 0 && g.AgeCommits < opts.MinPublishedAgeCommits {
 				continue
 			}
-			if !db.leafGenerationHasLZ4Frames(set, g.FileIDs) {
+			if !db.leafGenerationHasFastCodecFrames(set, g.FileIDs) {
 				continue
 			}
 			g.CodecUpgradeEligible = true
@@ -520,15 +521,29 @@ func (db *DB) leafGenerationPackTargetCodecIsZSTD() bool {
 	return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
 }
 
-func (db *DB) leafGenerationHasLZ4Frames(set *valuelog.Set, fileIDs []uint32) bool {
+func (db *DB) leafGenerationHasFastCodecFrames(set *valuelog.Set, fileIDs []uint32) bool {
 	for _, rawFileID := range fileIDs {
 		if rawFileID == 0 {
 			continue
 		}
 		if set != nil {
 			if f := set.Files[page.ValueLogFileID(rawFileID)]; f != nil && f.File != nil && !f.IsRemote() {
-				if info, err := f.File.Stat(); err == nil && valuelogReaderAtHasLZ4Frames(f.File, info.Size()) {
-					return true
+				if has, known := f.CachedSealedHasFastBlockCodec(); known {
+					if has {
+						return true
+					}
+					continue
+				}
+				if info, err := f.File.Stat(); err == nil {
+					has, complete, scanErr := valuelog.ReaderAtHasAnyBlockCodecFramesContext(
+						context.Background(), f.File, info.Size(), valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ,
+					)
+					if scanErr == nil && complete {
+						f.SetCachedSealedHasFastBlockCodec(has)
+					}
+					if has {
+						return true
+					}
 				}
 				continue
 			}
@@ -542,17 +557,17 @@ func (db *DB) leafGenerationHasLZ4Frames(set *valuelog.Set, fileIDs []uint32) bo
 			continue
 		}
 		info, statErr := f.Stat()
-		hasLZ4 := statErr == nil && valuelogReaderAtHasLZ4Frames(f, info.Size())
+		hasFast := statErr == nil && valuelogReaderAtHasFastBlockCodecFrames(f, info.Size())
 		_ = f.Close()
-		if hasLZ4 {
+		if hasFast {
 			return true
 		}
 	}
 	return false
 }
 
-func valuelogReaderAtHasLZ4Frames(r io.ReaderAt, size int64) bool {
-	return valuelog.ReaderAtHasBlockCodecFrames(r, size, valuelog.BlockCodecLZ4)
+func valuelogReaderAtHasFastBlockCodecFrames(r io.ReaderAt, size int64) bool {
+	return valuelog.ReaderAtHasAnyBlockCodecFrames(r, size, valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ)
 }
 
 func leafGenerationPlanAdmission(opts LeafGenerationPlanOptions, plan LeafGenerationPlan) string {

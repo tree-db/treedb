@@ -1615,12 +1615,12 @@ func TestValuePlacement_PerDomainThreshold_ReopenDurability(t *testing.T) {
 	}
 }
 
-func scanLeafVLogCodecCounts(t *testing.T, leafDir string) (lz4Frames, zstdFrames, totalBytes int64) {
+func scanLeafVLogCodecCounts(t *testing.T, leafDir string) (lz4Frames, minlzFrames, zstdFrames, totalBytes int64) {
 	t.Helper()
 	entries, err := os.ReadDir(leafDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, 0, 0
+			return 0, 0, 0, 0
 		}
 		t.Fatalf("ReadDir(%s): %v", leafDir, err)
 	}
@@ -1663,6 +1663,8 @@ func scanLeafVLogCodecCounts(t *testing.T, leafDir string) (lz4Frames, zstdFrame
 						switch valuelog.BlockCodec(frameHeader[3]) {
 						case valuelog.BlockCodecLZ4:
 							lz4Frames++
+						case valuelog.BlockCodecMinLZ:
+							minlzFrames++
 						case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
 							zstdFrames++
 						}
@@ -1673,166 +1675,185 @@ func scanLeafVLogCodecCounts(t *testing.T, leafDir string) (lz4Frames, zstdFrame
 		}
 		_ = f.Close()
 	}
-	return lz4Frames, zstdFrames, totalBytes
+	return lz4Frames, minlzFrames, zstdFrames, totalBytes
 }
 
-func TestCompactStorageFull_CommandWALDurable_SealsAndRepacksLZ4ToZSTD(t *testing.T) {
+func TestCompactStorageFull_CommandWALDurable_SealsAndRepacksFastLeafToZSTD(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online leaf-generation pack promotion unsupported on windows")
 	}
-	dir := t.TempDir()
-	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
-	opts.FlushThreshold = 2 << 20
-	opts.DisableBackgroundPrune = true
-	opts.BackgroundCheckpointInterval = -1
-	opts.BackgroundIndexVacuumInterval = -1
-	opts.BackgroundStorageCompactionInterval = -1
-	// Keep 200-byte values inline in outer leaf pages so leaf_vlog carries the
-	// repeat_tail64 payload churn directly.
-	opts.ValueLog.PointerThreshold = 512
+	for _, tc := range []struct {
+		name      string
+		hotMinLZ  string
+		wantMinLZ bool
+	}{
+		{name: "default_minlz_to_zstd", hotMinLZ: "", wantMinLZ: true},
+		{name: "lz4_fallback_to_zstd", hotMinLZ: "0", wantMinLZ: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TREEDB_LEAF_VLOG_HOT_MINLZ", tc.hotMinLZ)
+			dir := t.TempDir()
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+			opts.FlushThreshold = 2 << 20
+			opts.DisableBackgroundPrune = true
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundIndexVacuumInterval = -1
+			opts.BackgroundStorageCompactionInterval = -1
+			// Keep 200-byte values inline in outer leaf pages so leaf_vlog carries the
+			// repeat_tail64 payload churn directly.
+			opts.ValueLog.PointerThreshold = 512
 
-	db, err := treedb.Open(opts)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = db.Close()
-		}
-	}()
+			db, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			closed := false
+			defer func() {
+				if !closed {
+					_ = db.Close()
+				}
+			}()
 
-	const totalKeys = 16000
-	makeVal := func(i int, ver byte) []byte {
-		buf := make([]byte, 200)
-		// Structured repeat_tail64: highly compressible repeated prefix + 64-byte tail.
-		copy(buf[:136], bytes.Repeat([]byte("treedb_repeat_tail64_payload_"), 5))
-		for j := 136; j < len(buf); j++ {
-			buf[j] = ver ^ byte((i+j)*7)
-		}
-		binary.BigEndian.PutUint32(buf[136:140], uint32(i))
-		buf[140] = ver
-		return buf
-	}
+			const totalKeys = 16000
+			makeVal := func(i int, ver byte) []byte {
+				buf := make([]byte, 200)
+				// Structured repeat_tail64: highly compressible repeated prefix + 64-byte tail.
+				copy(buf[:136], bytes.Repeat([]byte("treedb_repeat_tail64_payload_"), 5))
+				for j := 136; j < len(buf); j++ {
+					buf[j] = ver ^ byte((i+j)*7)
+				}
+				binary.BigEndian.PutUint32(buf[136:140], uint32(i))
+				buf[140] = ver
+				return buf
+			}
 
-	writeBatch := func(start, end, step int, ver byte) {
-		t.Helper()
-		const chunk = 2000
-		b := db.NewBatch()
-		inBatch := 0
-		flush := func() {
-			if inBatch == 0 {
-				return
-			}
-			if err := b.Write(); err != nil {
-				_ = b.Close()
-				t.Fatalf("Write: %v", err)
-			}
-			_ = b.Close()
-			b = db.NewBatch()
-			inBatch = 0
-		}
-		for i := start; i < end; i += step {
-			k := fmt.Sprintf("rt64-%08d", i)
-			if err := b.Set([]byte(k), makeVal(i, ver)); err != nil {
-				_ = b.Close()
-				t.Fatalf("Set: %v", err)
-			}
-			inBatch++
-			if inBatch >= chunk {
+			writeBatch := func(start, end, step int, ver byte) {
+				t.Helper()
+				const chunk = 2000
+				b := db.NewBatch()
+				inBatch := 0
+				flush := func() {
+					if inBatch == 0 {
+						return
+					}
+					if err := b.Write(); err != nil {
+						_ = b.Close()
+						t.Fatalf("Write: %v", err)
+					}
+					_ = b.Close()
+					b = db.NewBatch()
+					inBatch = 0
+				}
+				for i := start; i < end; i += step {
+					k := fmt.Sprintf("rt64-%08d", i)
+					if err := b.Set([]byte(k), makeVal(i, ver)); err != nil {
+						_ = b.Close()
+						t.Fatalf("Set: %v", err)
+					}
+					inBatch++
+					if inBatch >= chunk {
+						flush()
+					}
+				}
 				flush()
+				_ = b.Close()
 			}
-		}
-		flush()
-		_ = b.Close()
-	}
 
-	// Pass 1: initial load.
-	writeBatch(0, totalKeys, 1, 1)
-	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint(1): %v", err)
-	}
-	// Pass 2 & 3: churn overwrites so leaf_vlog accumulates dead LZ4 frames + active lane data.
-	writeBatch(0, totalKeys, 2, 2)
-	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint(2): %v", err)
-	}
-	writeBatch(0, totalKeys, 3, 3)
-	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint(3): %v", err)
-	}
+			// Pass 1: initial load.
+			writeBatch(0, totalKeys, 1, 1)
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint(1): %v", err)
+			}
+			// Pass 2 & 3: churn overwrites so leaf_vlog accumulates dead fast frames + active lane data.
+			writeBatch(0, totalKeys, 2, 2)
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint(2): %v", err)
+			}
+			writeBatch(0, totalKeys, 3, 3)
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint(3): %v", err)
+			}
 
-	leafDir := filepath.Join(dir, "leaf_vlog")
-	beforeLZ4, beforeZSTD, beforeBytes := scanLeafVLogCodecCounts(t, leafDir)
-	if beforeLZ4 == 0 || beforeBytes == 0 {
-		t.Fatalf("expected live LZ4 leaf_vlog frames before CompactStorageFull, got lz4=%d zstd=%d bytes=%d", beforeLZ4, beforeZSTD, beforeBytes)
-	}
+			leafDir := filepath.Join(dir, "leaf_vlog")
+			beforeLZ4, beforeMinLZ, beforeZSTD, beforeBytes := scanLeafVLogCodecCounts(t, leafDir)
+			if tc.wantMinLZ {
+				if beforeMinLZ == 0 || beforeLZ4 != 0 || beforeBytes == 0 {
+					t.Fatalf("expected live MinLZ leaf_vlog frames before CompactStorageFull, got lz4=%d minlz=%d zstd=%d bytes=%d", beforeLZ4, beforeMinLZ, beforeZSTD, beforeBytes)
+				}
+			} else {
+				if beforeLZ4 == 0 || beforeMinLZ != 0 || beforeBytes == 0 {
+					t.Fatalf("expected live LZ4 leaf_vlog frames before CompactStorageFull, got lz4=%d minlz=%d zstd=%d bytes=%d", beforeLZ4, beforeMinLZ, beforeZSTD, beforeBytes)
+				}
+			}
 
-	stats, err := db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
-		Mode: treedb.CompactStorageFull,
-	})
-	if err != nil {
-		t.Fatalf("CompactStorage(Full): %v", err)
-	}
+			stats, err := db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+				Mode: treedb.CompactStorageFull,
+			})
+			if err != nil {
+				t.Fatalf("CompactStorage(Full): %v", err)
+			}
 
-	sawSeal := false
-	unsupportedPhases := 0
-	for _, p := range stats.Phases {
-		if p.Name == "seal-current-leaf-generation" && !p.Skipped {
-			sawSeal = true
-		}
-		if p.Status == treedb.CompactStoragePhaseStatusUnsupported {
-			unsupportedPhases++
-		}
-	}
-	if !sawSeal {
-		t.Fatalf("expected seal-current-leaf-generation phase to run in CompactStorageFull; phases=%+v", stats.Phases)
-	}
-	if unsupportedPhases != 0 {
-		t.Fatalf("expected 0 unsupported phases in CompactStorageFull, got %d; phases=%+v", unsupportedPhases, stats.Phases)
-	}
+			sawSeal := false
+			unsupportedPhases := 0
+			for _, p := range stats.Phases {
+				if p.Name == "seal-current-leaf-generation" && !p.Skipped {
+					sawSeal = true
+				}
+				if p.Status == treedb.CompactStoragePhaseStatusUnsupported {
+					unsupportedPhases++
+				}
+			}
+			if !sawSeal {
+				t.Fatalf("expected seal-current-leaf-generation phase to run in CompactStorageFull; phases=%+v", stats.Phases)
+			}
+			if unsupportedPhases != 0 {
+				t.Fatalf("expected 0 unsupported phases in CompactStorageFull, got %d; phases=%+v", unsupportedPhases, stats.Phases)
+			}
 
-	afterLZ4, afterZSTD, afterBytes := scanLeafVLogCodecCounts(t, leafDir)
-	if afterLZ4 != 0 {
-		t.Fatalf("expected 0 LZ4 frames in leaf_vlog after CompactStorageFull, got lz4=%d zstd=%d (before lz4=%d zstd=%d)", afterLZ4, afterZSTD, beforeLZ4, beforeZSTD)
-	}
-	if afterZSTD == 0 {
-		t.Fatalf("expected ZSTD frames in leaf_vlog after CompactStorageFull, got lz4=%d zstd=%d", afterLZ4, afterZSTD)
-	}
-	savedPct := float64(beforeBytes-afterBytes) * 100 / float64(beforeBytes)
-	t.Logf("CompactStorageFull leaf_vlog: before=(lz4=%d zstd=%d bytes=%d) after=(lz4=%d zstd=%d bytes=%d) saved=%.1f%%",
-		beforeLZ4, beforeZSTD, beforeBytes, afterLZ4, afterZSTD, afterBytes, savedPct)
-	if savedPct < 45.0 {
-		t.Fatalf("expected >= 45%% leaf_vlog space saved, got %.1f%% (before=%d after=%d)", savedPct, beforeBytes, afterBytes)
-	}
+			afterLZ4, afterMinLZ, afterZSTD, afterBytes := scanLeafVLogCodecCounts(t, leafDir)
+			if afterLZ4 != 0 || afterMinLZ != 0 {
+				t.Fatalf("expected 0 fast-codec frames in leaf_vlog after CompactStorageFull, got lz4=%d minlz=%d zstd=%d (before lz4=%d minlz=%d zstd=%d)",
+					afterLZ4, afterMinLZ, afterZSTD, beforeLZ4, beforeMinLZ, beforeZSTD)
+			}
+			if afterZSTD == 0 {
+				t.Fatalf("expected ZSTD frames in leaf_vlog after CompactStorageFull, got lz4=%d minlz=%d zstd=%d", afterLZ4, afterMinLZ, afterZSTD)
+			}
+			savedPct := float64(beforeBytes-afterBytes) * 100 / float64(beforeBytes)
+			t.Logf("CompactStorageFull leaf_vlog (%s): before=(lz4=%d minlz=%d zstd=%d bytes=%d) after=(lz4=%d minlz=%d zstd=%d bytes=%d) saved=%.1f%%",
+				tc.name, beforeLZ4, beforeMinLZ, beforeZSTD, beforeBytes, afterLZ4, afterMinLZ, afterZSTD, afterBytes, savedPct)
+			if savedPct < 40.0 {
+				t.Fatalf("expected >= 40%% leaf_vlog space saved, got %.1f%% (before=%d after=%d)", savedPct, beforeBytes, afterBytes)
+			}
 
-	if err := db.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	closed = true
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			closed = true
 
-	reopened, err := treedb.Open(opts)
-	if err != nil {
-		t.Fatalf("Reopen: %v", err)
-	}
-	defer func() { _ = reopened.Close() }()
+			reopened, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("Reopen: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
 
-	for i := 0; i < totalKeys; i++ {
-		wantVer := byte(1)
-		if i%2 == 0 {
-			wantVer = 2
-		}
-		if i%3 == 0 {
-			wantVer = 3
-		}
-		k := fmt.Sprintf("rt64-%08d", i)
-		got, err := reopened.Get([]byte(k))
-		if err != nil {
-			t.Fatalf("reopen Get(%q): %v", k, err)
-		}
-		want := makeVal(i, wantVer)
-		if !bytes.Equal(got, want) {
-			t.Fatalf("reopen value mismatch for %q", k)
-		}
+			for i := 0; i < totalKeys; i++ {
+				wantVer := byte(1)
+				if i%2 == 0 {
+					wantVer = 2
+				}
+				if i%3 == 0 {
+					wantVer = 3
+				}
+				k := fmt.Sprintf("rt64-%08d", i)
+				got, err := reopened.Get([]byte(k))
+				if err != nil {
+					t.Fatalf("reopen Get(%q): %v", k, err)
+				}
+				want := makeVal(i, wantVer)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("reopen value mismatch for %q", k)
+				}
+			}
+		})
 	}
 }

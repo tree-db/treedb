@@ -121,9 +121,9 @@ func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions
 //     advances the durable root (does not repack or defragment storage).
 //   - CompactStorage (Mode: CompactStorageFull): canonical full storage cleanup
 //     across value_vlog, leaf_vlog (including sealing active lanes and
-//     upgrading LZ4 outer leaves to ZSTD when configured), and index.db. Use
-//     CompactStorageQuick for bounded/fast reclamation without active-lane
-//     sealing or codec-upgrade repack.
+//     upgrading fast MinLZ/LZ4 outer leaves to ZSTD when configured), and
+//     index.db. Use CompactStorageQuick for bounded/fast reclamation without
+//     active-lane sealing or codec-upgrade repack.
 //   - VacuumIndexOnline: low-level index.db-only B-tree defragmentation
 //     (< 1ms no-op when the published index root is already clean).
 func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {

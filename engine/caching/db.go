@@ -2706,6 +2706,29 @@ func SetPointSuccessorDebug(enabled bool) {
 	pointSuccessorDebugEnabled.Store(enabled)
 }
 
+const envLeafVlogHotMinLZ = "TREEDB_LEAF_VLOG_HOT_MINLZ"
+
+func envBoolDefaultTrue(name string) bool {
+	v, ok := os.LookupEnv(name)
+	if !ok {
+		return true
+	}
+	v = strings.TrimSpace(strings.ToLower(v))
+	if v == "" {
+		return true
+	}
+	switch v {
+	case "1", "true", "t", "yes", "y", "on":
+		return true
+	case "0", "false", "f", "no", "n", "off":
+		return false
+	}
+	if n, err := strconv.Atoi(v); err == nil {
+		return n != 0
+	}
+	return true
+}
+
 func envBool(name string) bool {
 	v, ok := os.LookupEnv(name)
 	if !ok {
@@ -10252,9 +10275,10 @@ type DB struct {
 	valueLogRotatedFileSyncNs     atomic.Uint64
 	valueLogRotatedFileSyncErrors atomic.Uint64
 
-	indexOuterLeavesInValueLog bool
-	valueLogAllowOuterLeafZSTD bool
-	allowZSTDLeafLogForTest    bool
+	indexOuterLeavesInValueLog   bool
+	valueLogAllowOuterLeafZSTD   bool
+	valueLogLeafHotMinLZDisabled bool
+	allowZSTDLeafLogForTest      bool
 
 	inlineThreshold                      int
 	valueLogThreshold                    int
@@ -14832,6 +14856,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogCompressionMode:                    uint8(valueLogCompressionMode),
 		valueLogBlockCodec:                         valueLogBlockCodec,
 		valueLogAllowOuterLeafZSTD:                 opts.ValueLogAllowOuterLeafZSTD,
+		valueLogLeafHotMinLZDisabled:               !envBoolDefaultTrue(envLeafVlogHotMinLZ),
 		valueLogBlockTargetBytes:                   valueLogBlockTargetBytes,
 		valueLogIncompressibleHold:                 uint64(valueLogIncompressibleHold),
 		valueLogIncompressibleProbe:                uint64(valueLogIncompressibleProbe),

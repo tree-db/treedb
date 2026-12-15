@@ -7,8 +7,8 @@ import (
 	"os"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 // Check the persisted byte boundary and pointer order through both planners,
@@ -223,9 +223,14 @@ func TestValueLogBlockRawLimitEligibility(t *testing.T) {
 			t.Fatalf("frame lz4 raw limit=%d want %d", got, 32<<10)
 		}
 		db.leafLog.id = leafLogLaneID
-		if codec, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || codec != valuelog.BlockCodecLZ4 {
-			t.Fatalf("preferLeafPageBlockCodec(leaf, zstd, opt-in=false)=(%v,%t) want (%v,true)", codec, ok, valuelog.BlockCodecLZ4)
+		if codec, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("preferLeafPageBlockCodec(leaf, zstd, opt-in=false)=(%v,%t) want (%v,true)", codec, ok, valuelog.BlockCodecMinLZ)
 		}
+		db.valueLogLeafHotMinLZDisabled = true
+		if codec, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || codec != valuelog.BlockCodecLZ4 {
+			t.Fatalf("preferLeafPageBlockCodec(leaf, zstd, opt-in=false, hot-minlz-disabled)=(%v,%t) want (%v,true)", codec, ok, valuelog.BlockCodecLZ4)
+		}
+		db.valueLogLeafHotMinLZDisabled = false
 		db.valueLogAllowOuterLeafZSTD = true
 		if codec, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); ok || codec != valuelog.BlockCodecZSTD {
 			t.Fatalf("preferLeafPageBlockCodec(leaf, zstd, opt-in=true)=(%v,%t) want (%v,false)", codec, ok, valuelog.BlockCodecZSTD)

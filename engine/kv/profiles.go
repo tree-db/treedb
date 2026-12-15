@@ -68,15 +68,17 @@ const (
 	//
 	// ProfileCommandWALDurable enables command WAL with durable ordinary ACKs,
 	// verified read integrity, and ZSTD block compression with
-	// AllowOuterLeafZSTD=false so live leaf_vlog flushes use fast LZ4 while
-	// CompactStorage (CompactStorageFull) seals active leaf lanes and repacks
-	// outer leaves with ZSTD.
+	// AllowOuterLeafZSTD=false so live leaf_vlog flushes use fast MinLZ (with
+	// TREEDB_LEAF_VLOG_HOT_MINLZ=0 LZ4 fallback) while quiet background
+	// leaf-pack and CompactStorage (CompactStorageFull) seal/repack outer
+	// leaves with ZSTD.
 	ProfileCommandWALDurable = db.ProfileCommandWALDurable
 	// ProfileCommandWALRelaxed enables command WAL with relaxed ordinary ACKs
 	// (explicit *Sync calls remain durable), verified read integrity, and ZSTD
 	// block compression with AllowOuterLeafZSTD=false so live leaf_vlog flushes
-	// use fast LZ4 while CompactStorage (CompactStorageFull) seals active leaf
-	// lanes and repacks outer leaves with ZSTD.
+	// use fast MinLZ (with TREEDB_LEAF_VLOG_HOT_MINLZ=0 LZ4 fallback) while
+	// quiet background leaf-pack and CompactStorage (CompactStorageFull)
+	// seal/repack outer leaves with ZSTD.
 	ProfileCommandWALRelaxed = db.ProfileCommandWALRelaxed
 	// ProfileNoWALFast supports authoritative data without command WAL and uses
 	// LZ4 block compression with verified read integrity. Ordinary ACKs are

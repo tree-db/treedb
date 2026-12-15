@@ -483,7 +483,7 @@ func TestApplyProfile_CommandWALDurableSetsCommandWALAndFastDurablePolicy(t *tes
 		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockZSTD for command_wal_durable profile, got %v", opts.ValueLog.BlockCodec)
 	}
 	if opts.ValueLog.AllowOuterLeafZSTD {
-		t.Fatalf("expected ValueLog.AllowOuterLeafZSTD=false for command_wal_durable profile so live leaf_vlog flushes use fast LZ4")
+		t.Fatalf("expected ValueLog.AllowOuterLeafZSTD=false for command_wal_durable profile so live leaf_vlog flushes use fast MinLZ")
 	}
 	if opts.WALMaxSegmentBytes != commandWALProfileSegmentBytes {
 		t.Fatalf("WALMaxSegmentBytes=%d want %d", opts.WALMaxSegmentBytes, commandWALProfileSegmentBytes)

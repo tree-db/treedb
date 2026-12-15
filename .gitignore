@@ -4,3 +4,4 @@ bin/
 *.pprof
 go.work
 go.work.sum
+internal/proofs/.lake/

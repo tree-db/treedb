@@ -13,12 +13,15 @@ import (
 )
 
 func ensureRestoreTargetEmpty(cleanDstDir string) error {
-	info, err := os.Stat(cleanDstDir)
+	info, err := os.Lstat(cleanDstDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("objstore: stat restore target %q: %w", cleanDstDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("objstore: restore target %q must not be a symlink", cleanDstDir)
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("objstore: restore target %q already exists and is not a directory", cleanDstDir)
@@ -104,20 +107,27 @@ func RestoreSnapshotWithOptions(
 		return nil, "", err
 	}
 
+	authBackend, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return nil, "", err
+	}
 	manifestFullKey := joinPrefixKey(prefix, DefaultManifestFileName)
 	var (
 		manifestRaw []byte
 		etag        string
-		err         error
 	)
-	if gwe, ok := backend.(GetWithETagBackend); ok {
+	if _, authHasGWE := authBackend.(GetWithETagBackend); authHasGWE {
+		gwe, ok := backend.(GetWithETagBackend)
+		if !ok {
+			return nil, "", errors.New("objstore: ConditionalBackend must implement GetWithETagBackend for atomic manifest+ETag restore")
+		}
 		manifestRaw, etag, err = gwe.GetWithETag(ctx, manifestFullKey)
 		if err != nil {
 			return nil, "", fmt.Errorf("objstore: fetch manifest %q: %w", manifestFullKey, err)
 		}
 		etag = normalizeETag(etag)
 	} else {
-		if _, isCond := backend.(ConditionalBackend); isCond {
+		if _, authIsCond := authBackend.(ConditionalBackend); authIsCond {
 			return nil, "", errors.New("objstore: ConditionalBackend must implement GetWithETagBackend for atomic manifest+ETag restore")
 		}
 		manifestRaw, err = backend.Get(ctx, manifestFullKey)

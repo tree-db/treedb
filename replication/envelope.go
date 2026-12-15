@@ -192,17 +192,18 @@ func DecodeEnvelope(raw []byte) (CommandEnvelope, error) {
 		return CommandEnvelope{}, fmt.Errorf("%w: length mismatch (header expects %d bytes, got %d)", ErrCorruptEnvelope, expectedTotal, len(raw))
 	}
 
+	if partLen > MaxPartitionIDBytes {
+		return CommandEnvelope{}, fmt.Errorf("%w: partition_id length %d exceeds %d", ErrInvalidWatermark, partLen, MaxPartitionIDBytes)
+	}
+	if idemLen > MaxIdempotencyKeyBytesV1 {
+		return CommandEnvelope{}, fmt.Errorf("%w: length %d exceeds %d", ErrInvalidIdempotency, idemLen, MaxIdempotencyKeyBytesV1)
+	}
+
 	off := uint64(envelopeHeaderBytes)
 	partID := string(raw[off : off+partLen])
 	off += partLen
 	idemKey := string(raw[off : off+idemLen])
 	off += idemLen
-
-	var payload []byte
-	if payloadLen > 0 {
-		payload = make([]byte, payloadLen)
-		copy(payload, raw[off:off+payloadLen])
-	}
 
 	env := CommandEnvelope{
 		Version: ver,
@@ -213,13 +214,16 @@ func DecodeEnvelope(raw []byte) (CommandEnvelope, error) {
 			Index:       index,
 		},
 		IdempotencyKey: idemKey,
-		Payload:        payload,
 	}
 	if err := validateWatermark(env.Watermark); err != nil {
 		return CommandEnvelope{}, err
 	}
 	if err := validateIdempotencyKey(env.IdempotencyKey, false); err != nil {
 		return CommandEnvelope{}, err
+	}
+	if payloadLen > 0 {
+		env.Payload = make([]byte, payloadLen)
+		copy(env.Payload, raw[off:off+payloadLen])
 	}
 	return env, nil
 }

@@ -11,12 +11,12 @@ import (
 	"treedb.dev/engine/batch"
 	"treedb.dev/engine/caching"
 	"treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/mvccadmission"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
-	"treedb.dev/engine/page"
 )
 
 func (tdb *DB) commandWALOrdinaryWriteRequiresSync() bool {
@@ -1722,6 +1722,67 @@ func (b *commandWALPublicBatch) writeCOW(explicitSync, commandSync bool) error {
 	}
 	err := b.submitCOWWrite(commandSync)
 	return b.completeCOWWrite(commandSync, err)
+}
+
+func (b *commandWALPublicBatch) writeCOWWithOnSubmitted(explicitSync, commandSync bool, onSubmitted func()) error {
+	if !b.dirty {
+		if onSubmitted != nil {
+			onSubmitted()
+		}
+		if explicitSync {
+			return b.db.syncPublicCommandWAL()
+		}
+		return b.inner.Write()
+	}
+	if _, ok := b.inner.(*caching.Batch); !ok {
+		if onSubmitted != nil {
+			onSubmitted()
+		}
+		return caching.ErrCOWUnsupported
+	}
+	err := b.submitCOWWrite(commandSync)
+	if onSubmitted != nil {
+		onSubmitted()
+	}
+	return b.completeCOWWrite(commandSync, err)
+}
+
+func (b *commandWALPublicBatch) writeWithCOWOnSubmitted(explicitSync, commandSync bool, onSubmitted func()) (err error) {
+	if b != nil && b.cowState != nil && b.cowState.batchError != nil {
+		if onSubmitted != nil {
+			onSubmitted()
+		}
+		return b.cowState.batchError
+	}
+	if b == nil || b.inner == nil {
+		if onSubmitted != nil {
+			onSubmitted()
+		}
+		return ErrClosed
+	}
+	start := time.Now()
+	if b.db != nil {
+		defer func() {
+			b.db.observePublicBatchWrite(explicitSync, start, err)
+		}()
+		if err := b.db.beginPublicOperation(); err != nil {
+			if onSubmitted != nil {
+				onSubmitted()
+			}
+			return err
+		}
+		defer b.db.lifecycleMu.RUnlock()
+	}
+	if b.isCOW() {
+		return b.writeCOWWithOnSubmitted(explicitSync, commandSync, onSubmitted)
+	}
+	if onSubmitted != nil {
+		onSubmitted()
+	}
+	if explicitSync {
+		return b.WriteSync()
+	}
+	return b.Write()
 }
 
 // submitCOWWrite stops at the existing installed-cut boundary. Its caller owns

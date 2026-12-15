@@ -14,12 +14,12 @@ import (
 	"time"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/adaptive"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/adaptive"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 type MockAllocator struct {
@@ -723,6 +723,105 @@ func TestZipperLoadNodeRefAttributesLeafPageReaderCacheHit(t *testing.T) {
 	if reader.calls != 1 {
 		t.Fatalf("reader calls=%d want 1", reader.calls)
 	}
+}
+
+type zeroCopyViewTestLease struct {
+	releases int
+}
+
+func (l *zeroCopyViewTestLease) ReleaseLeafLogPageView() {
+	l.releases++
+}
+
+type zeroCopyViewTestReader struct {
+	leaf        []byte
+	lease       *zeroCopyViewTestLease
+	viewCalls   int
+	copyToCalls int
+}
+
+func (r *zeroCopyViewTestReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
+	r.copyToCalls++
+	return r.leaf, nil
+}
+
+func (r *zeroCopyViewTestReader) ReadUnsafeToWithCacheHit(ptr page.ValuePtr, dst []byte) ([]byte, bool, bool, error) {
+	r.copyToCalls++
+	dst = append(dst[:0], r.leaf...)
+	return dst, true, true, nil
+}
+
+func (r *zeroCopyViewTestReader) ReadUnsafeView(ptr page.ValuePtr) ([]byte, LeafPageViewLease, bool, error) {
+	r.viewCalls++
+	return r.leaf, r.lease, true, nil
+}
+
+func TestZipperLoadNodeRefView_UsesZeroCopyViewAndReleasesLease(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+	z.SetOuterLeavesInValueLog(true)
+
+	ptr := page.LeafLogPtr{FileID: 1, Offset: 128, RecordLengthHint: page.PageSize}
+
+	t.Run("valid_leaf_hit_skips_copy_and_returns_lease", func(t *testing.T) {
+		leaf := make([]byte, page.PageSize)
+		leafNode := node.NewNode(leaf)
+		leafNode.SetPageID(0)
+		leafNode.SetType(page.PageTypeLeaf)
+		leafNode.UpdateChecksum()
+		lease := &zeroCopyViewTestLease{}
+		reader := &zeroCopyViewTestReader{leaf: leaf, lease: lease}
+		z.SetLeafPageReader(reader)
+
+		loaded, fromPager, leafScratch, leafScratchRef, gotLease, loadSource, err := z.loadNodeRefView(page.LeafLogChildRef(ptr), nil)
+		if err != nil {
+			t.Fatalf("loadNodeRefView: %v", err)
+		}
+		if gotLease == nil {
+			t.Fatal("expected non-nil view lease")
+		}
+		gotLease.ReleaseLeafLogPageView()
+		if fromPager || leafScratchRef || leafScratch != nil {
+			t.Fatalf("expected zero-copy view without scratch, got fromPager=%t scratchRef=%t", fromPager, leafScratchRef)
+		}
+		if loadSource != zipperNodeLoadLeafLogCache {
+			t.Fatalf("loadSource=%d want leaf-log cache", loadSource)
+		}
+		if loaded.Type() != page.PageTypeLeaf {
+			t.Fatalf("loaded.Type()=%d want leaf", loaded.Type())
+		}
+		if reader.viewCalls != 1 || reader.copyToCalls != 0 {
+			t.Fatalf("viewCalls=%d copyToCalls=%d, want 1 and 0", reader.viewCalls, reader.copyToCalls)
+		}
+		if lease.releases != 1 {
+			t.Fatalf("lease releases=%d, want 1", lease.releases)
+		}
+	})
+
+	t.Run("invalid_leaf_releases_lease_on_error", func(t *testing.T) {
+		bad := make([]byte, page.PageSize) // invalid page type / checksum
+		lease := &zeroCopyViewTestLease{}
+		reader := &zeroCopyViewTestReader{leaf: bad, lease: lease}
+		z.SetLeafPageReader(reader)
+
+		_, _, _, _, gotLease, _, err := z.loadNodeRefView(page.LeafLogChildRef(ptr), nil)
+		if err == nil {
+			t.Fatal("expected validation error for corrupt leaf page")
+		}
+		if gotLease != nil {
+			t.Fatal("expected nil returned lease on error")
+		}
+		if lease.releases != 1 {
+			t.Fatalf("lease releases=%d on validation error, want 1", lease.releases)
+		}
+	})
 }
 
 func TestZipperLoadNodeRefAnnotatesLeafPageReaderCacheValidationError(t *testing.T) {

@@ -1019,11 +1019,14 @@ func matchWildcardRunes(s, p []rune) bool {
 }
 
 const (
-	columnMetaDictDenseMagic           uint32 = 0x54434944 // "DICT", little-endian
-	columnMetaDictDenseVersion         uint16 = 1
-	columnMetaDictIndexedVersion       uint16 = 2
-	columnMetaDictIndexedFlagDense     uint16 = 1 << 0
-	columnMetaDictIndexedMinEntryBytes        = 36
+	columnMetaDictDenseMagic              uint32 = 0x54434944 // "DICT", little-endian
+	columnMetaDictDenseVersion            uint16 = 1
+	columnMetaDictIndexedVersion          uint16 = 2
+	columnMetaDictIndexedFlagDense        uint16 = 1 << 0
+	columnMetaDictIndexedFlagFrontCoded      uint16 = 1 << 1
+	columnMetaDictFrontCodedHeaderBytes             = 8
+	columnMetaDictMaxFrontCodedExpansion            = 8
+	columnMetaDictIndexedMinEntryBytes              = 36
 	columnMetaMaxDictSectionRawBytes          = 256 << 20
 	columnMetaMaxDictStringBytes              = 1 << 20
 	columnMetaDictStreamBufBytes              = 64 << 10
@@ -1031,6 +1034,13 @@ const (
 	columnMetaStringCacheMaxEntries           = 4096
 	columnMetaStringCacheMaxValBytes          = 4096
 )
+
+func columnMetaFrontCodedExpandedBound(rawLen, maxBytes uint64) uint64 {
+	if rawLen > maxBytes/columnMetaDictMaxFrontCodedExpansion {
+		return maxBytes
+	}
+	return rawLen * columnMetaDictMaxFrontCodedExpansion
+}
 
 type columnMetaStringMinMax struct {
 	found    bool
@@ -1546,7 +1556,7 @@ func scanColumnMetaDictIndexedV2(
 		rawLenU64 := binary.LittleEndian.Uint64(data[off+24 : off+32])
 		off += 32
 
-		if flags&^columnMetaDictIndexedFlagDense != 0 {
+		if flags != 0 && flags != columnMetaDictIndexedFlagDense && flags != columnMetaDictIndexedFlagFrontCoded {
 			return fmt.Errorf("indexed dictionary %q unsupported flags=0x%x", name, flags)
 		}
 		if codecU16 > math.MaxUint8 {
@@ -1580,12 +1590,23 @@ func scanColumnMetaDictIndexedV2(
 				return fmt.Errorf("indexed dictionary %q raw bytes=%d exceeds max=%d", name, rawLen, columnMetaMaxDictSectionRawBytes)
 			}
 		}
-		entryMinBytes := uint64(12)
-		if flags&columnMetaDictIndexedFlagDense != 0 {
-			entryMinBytes = 4
-		}
-		if uint64(entryCount)*entryMinBytes > uint64(rawLen) {
-			return fmt.Errorf("indexed dictionary %q entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+		switch flags {
+		case columnMetaDictIndexedFlagFrontCoded:
+			minRaw := uint64(0)
+			if entryCount > 0 || rawLen > 0 {
+				minRaw = uint64(columnMetaDictFrontCodedHeaderBytes) + uint64(entryCount)*2
+			}
+			if minRaw > uint64(rawLen) {
+				return fmt.Errorf("indexed dictionary %q entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
+		case columnMetaDictIndexedFlagDense:
+			if uint64(entryCount)*4 > uint64(rawLen) {
+				return fmt.Errorf("indexed dictionary %q entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
+		default:
+			if uint64(entryCount)*12 > uint64(rawLen) {
+				return fmt.Errorf("indexed dictionary %q entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
 		}
 		entries = append(entries, columnMetaDictIndexedEntry{
 			name:          name,
@@ -1635,11 +1656,105 @@ func scanColumnMetaDictIndexedV2(
 			ws.trimDictScratch()
 			return err
 		}
-		isDense := entry.flags&columnMetaDictIndexedFlagDense != 0
 		blockOff := 0
 		var hasVal bool
 		var minB, maxB []byte
-		if isDense {
+		if entry.flags == columnMetaDictIndexedFlagFrontCoded {
+			if len(blockBytes) < columnMetaDictFrontCodedHeaderBytes {
+				ws.trimDictScratch()
+				return fmt.Errorf("truncated indexed front-coded dictionary %q header", entry.name)
+			}
+			totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:columnMetaDictFrontCodedHeaderBytes])
+			if totalStrBytesU64 > columnMetaMaxDictSectionRawBytes {
+				ws.trimDictScratch()
+				return fmt.Errorf("indexed front-coded dictionary %q total_str_bytes=%d exceeds max=%d", entry.name, totalStrBytesU64, columnMetaMaxDictSectionRawBytes)
+			}
+			if maxExpanded := columnMetaFrontCodedExpandedBound(uint64(len(blockBytes)), columnMetaMaxDictSectionRawBytes); totalStrBytesU64 > maxExpanded {
+				ws.trimDictScratch()
+				return fmt.Errorf("indexed front-coded dictionary %q total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", entry.name, totalStrBytesU64, maxExpanded, len(blockBytes))
+			}
+			totalStrBytes := int(totalStrBytesU64)
+			blockOff = columnMetaDictFrontCodedHeaderBytes
+			pos := 0
+			prevLen := 0
+			var curBuf []byte
+			for j := uint32(0); j < entry.entryCount; j++ {
+				if blockOff >= len(blockBytes) {
+					ws.trimDictScratch()
+					return fmt.Errorf("truncated indexed front-coded dictionary %q at entry %d", entry.name, j)
+				}
+				var sharedU64 uint64
+				if b := blockBytes[blockOff]; b < 0x80 {
+					sharedU64 = uint64(b)
+					blockOff++
+				} else {
+					var n int
+					sharedU64, n = binary.Uvarint(blockBytes[blockOff:])
+					if n <= 0 {
+						ws.trimDictScratch()
+						return fmt.Errorf("malformed indexed front-coded dictionary %q shared varint at entry %d", entry.name, j)
+					}
+					blockOff += n
+				}
+				if blockOff >= len(blockBytes) {
+					ws.trimDictScratch()
+					return fmt.Errorf("truncated indexed front-coded dictionary %q at entry %d", entry.name, j)
+				}
+				var suffixLenU64 uint64
+				if b := blockBytes[blockOff]; b < 0x80 {
+					suffixLenU64 = uint64(b)
+					blockOff++
+				} else {
+					var n int
+					suffixLenU64, n = binary.Uvarint(blockBytes[blockOff:])
+					if n <= 0 {
+						ws.trimDictScratch()
+						return fmt.Errorf("malformed indexed front-coded dictionary %q suffix varint at entry %d", entry.name, j)
+					}
+					blockOff += n
+				}
+				if j == 0 && sharedU64 != 0 {
+					ws.trimDictScratch()
+					return fmt.Errorf("indexed front-coded dictionary %q entry 0 non-zero shared=%d", entry.name, sharedU64)
+				}
+				if sharedU64 > uint64(prevLen) {
+					ws.trimDictScratch()
+					return fmt.Errorf("indexed front-coded dictionary %q entry %d shared=%d exceeds prev=%d", entry.name, j, sharedU64, prevLen)
+				}
+				if suffixLenU64 > uint64(len(blockBytes)-blockOff) {
+					ws.trimDictScratch()
+					return fmt.Errorf("truncated indexed front-coded dictionary %q suffix payload", entry.name)
+				}
+				shared := int(sharedU64)
+				suffixLen := int(suffixLenU64)
+				entryLen := shared + suffixLen
+				if uint64(entryLen) > columnMetaMaxDictStringBytes {
+					ws.trimDictScratch()
+					return fmt.Errorf("indexed front-coded dictionary %q string bytes=%d exceeds max=%d", entry.name, entryLen, columnMetaMaxDictStringBytes)
+				}
+				if entryLen > totalStrBytes-pos {
+					ws.trimDictScratch()
+					return fmt.Errorf("indexed front-coded dictionary %q entry %d overflows total_str_bytes=%d", entry.name, j, totalStrBytes)
+				}
+				curBuf = append(curBuf[:shared], blockBytes[blockOff:blockOff+suffixLen]...)
+				blockOff += suffixLen
+				pos += entryLen
+				prevLen = entryLen
+				if !hasVal {
+					minB = append(minB[:0], curBuf...)
+					maxB = append(maxB[:0], curBuf...)
+					hasVal = true
+				} else if bytes.Compare(curBuf, minB) < 0 {
+					minB = append(minB[:0], curBuf...)
+				} else if bytes.Compare(curBuf, maxB) > 0 {
+					maxB = append(maxB[:0], curBuf...)
+				}
+			}
+			if pos != totalStrBytes {
+				ws.trimDictScratch()
+				return fmt.Errorf("indexed front-coded dictionary %q decoded bytes=%d want %d", entry.name, pos, totalStrBytes)
+			}
+		} else if entry.flags&columnMetaDictIndexedFlagDense != 0 {
 			for j := uint32(0); j < entry.entryCount; j++ {
 				if len(blockBytes)-blockOff < 4 {
 					ws.trimDictScratch()

@@ -1876,7 +1876,7 @@ func nativeTypedIndexedDictionarySectionBounds(asset []byte, section typedcolumn
 		rawLen := binary.LittleEndian.Uint64(payload[off+24 : off+32])
 		off += 32
 
-		if flags&^columnMetaDictIndexedFlagDense != 0 {
+		if flags != 0 && flags != columnMetaDictIndexedFlagDense && flags != columnMetaDictIndexedFlagFrontCoded {
 			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary unsupported flags=0x%x", flags)
 		}
 		if codecU16 > math.MaxUint8 {
@@ -1899,7 +1899,14 @@ func nativeTypedIndexedDictionarySectionBounds(asset []byte, section typedcolumn
 		} else if compLen == 0 || rawLen == 0 {
 			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary compressed/raw len=(%d,%d) invalid", compLen, rawLen)
 		}
-		if err := nativeTypedCheckedAdd(&totalRaw, rawLen); err != nil {
+		entryBound := rawLen
+		if flags == columnMetaDictIndexedFlagFrontCoded {
+			entryBound = columnMetaFrontCodedExpandedBound(rawLen, columnMetaMaxDictSectionRawBytes)
+			if err := nativeTypedCheckedAdd(&entryBound, uint64(entryCount)*4); err != nil {
+				return 0, 0, false, err
+			}
+		}
+		if err := nativeTypedCheckedAdd(&totalRaw, entryBound); err != nil {
 			return 0, 0, false, err
 		}
 		if err := nativeTypedCheckedAdd(&totalEntries, uint64(entryCount)); err != nil {

@@ -709,10 +709,12 @@ func TestI4PerColDictCorruptionFailsClosed(t *testing.T) {
 	entry0FixedOff := dictionaryIndexedHeaderBytes + 4 + len(table[0].name)
 
 	t.Run("unsupported_flags", func(t *testing.T) {
-		p := append([]byte(nil), validPayload...)
-		binary.LittleEndian.PutUint16(p[entry0FixedOff+4:entry0FixedOff+6], 0x0002)
-		if err := decodeWithPayload(p, nil); err == nil || !strings.Contains(err.Error(), "unsupported flags") {
-			t.Fatalf("err=%v want unsupported flags", err)
+		for _, badFlags := range []uint16{0x0004, dictionaryIndexedFlagDense | dictionaryIndexedFlagFrontCoded} {
+			p := append([]byte(nil), validPayload...)
+			binary.LittleEndian.PutUint16(p[entry0FixedOff+4:entry0FixedOff+6], badFlags)
+			if err := decodeWithPayload(p, nil); err == nil || !strings.Contains(err.Error(), "unsupported flags") {
+				t.Fatalf("badFlags=0x%x err=%v want unsupported flags", badFlags, err)
+			}
 		}
 	})
 

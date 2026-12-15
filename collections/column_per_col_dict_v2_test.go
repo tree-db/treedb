@@ -637,3 +637,87 @@ func TestI4bDictV2PublishedCollectionMultiColumnDefaultAndSelectiveDecompression
 		t.Fatalf("Get after reopen=%s want %s", gotDoc, docs[totalRows-1])
 	}
 }
+
+func TestW16FrontCodedDictV2DirectParsers(t *testing.T) {
+	urlDict := make(map[string]int64, 32)
+	wantVals := make([]string, 32)
+	for i := 0; i < 32; i++ {
+		u := fmt.Sprintf("https://www.example-news.com/articles/2026/section-%02d/item-%04d?utm_source=feed&page=%02d&ref=home", i%4, i, i%10)
+		urlDict[u] = int64(i)
+		wantVals[i] = u
+	}
+	dicts := map[string]map[string]int64{
+		"URL": urlDict,
+	}
+	img := i4bDictV2BuildPartImage(t, dicts, typedcolumn.CompressionMinLZ, true)
+	sec := i4bDictV2FindSection(t, img)
+	secPayload := img.Bytes[sec.Offset : sec.Offset+sec.Length]
+	nameLenCheck := int(binary.LittleEndian.Uint32(secPayload[12:16]))
+	gotFlags := binary.LittleEndian.Uint16(secPayload[12+4+nameLenCheck+4 : 12+4+nameLenCheck+6])
+	if gotFlags != columnMetaDictIndexedFlagFrontCoded {
+		t.Fatalf("URL flags=0x%x want front-coded (0x%x)", gotFlags, columnMetaDictIndexedFlagFrontCoded)
+	}
+
+	// 1. column_zone_meta.go: extractColumnPartStringDictMinMax
+	var ws columnMetaWorkerScratch
+	defer ws.close()
+	out := make([]columnMetaStringMinMax, 1)
+	if err := extractColumnPartStringDictMinMax(img, img.Bytes, map[string]int{"URL": 0}, out, &ws); err != nil {
+		t.Fatalf("extractColumnPartStringDictMinMax: %v", err)
+	}
+	if !out[0].found || !out[0].hasValue || out[0].minStr != wantVals[0] || out[0].maxStr != wantVals[len(wantVals)-1] {
+		t.Fatalf("min/max=%+v want (%q, %q)", out[0], wantVals[0], wantVals[len(wantVals)-1])
+	}
+
+	// 2. typed_column_prepared_state.go: decodeTypedColumnPreparedDictionariesForModes
+	decoded, err := decodeTypedColumnPreparedDictionariesForModes(sec.Encoding, secPayload, map[string]typedColumnPreparedDictionaryRequestMode{
+		"URL": {Forward: true, Reverse: true, ValuesByCode: true},
+	})
+	if err != nil {
+		t.Fatalf("decodeTypedColumnPreparedDictionariesForModes: %v", err)
+	}
+	if len(decoded.ValuesByCode["URL"]) != len(wantVals) {
+		t.Fatalf("ValuesByCode len=%d want %d", len(decoded.ValuesByCode["URL"]), len(wantVals))
+	}
+	for i, want := range wantVals {
+		if decoded.ValuesByCode["URL"][i] != want {
+			t.Fatalf("ValuesByCode[%d]=%q want %q", i, decoded.ValuesByCode["URL"][i], want)
+		}
+		if decoded.Forward["URL"][want] != int64(i) {
+			t.Fatalf("Forward[%q]=%d want %d", want, decoded.Forward["URL"][want], i)
+		}
+		if decoded.Reverse["URL"][int64(i)] != want {
+			t.Fatalf("Reverse[%d]=%q want %q", i, decoded.Reverse["URL"][int64(i)], want)
+		}
+	}
+
+	// 3. native_typed_materialize.go: nativeTypedIndexedDictionarySectionBounds
+	var expandedStrBytes uint64
+	for _, v := range wantVals {
+		expandedStrBytes += uint64(len(v))
+	}
+	totalRaw, totalEntries, ok, err := nativeTypedIndexedDictionarySectionBounds(img.Bytes, sec)
+	if err != nil || !ok || totalEntries != uint64(len(wantVals)) || totalRaw < expandedStrBytes+uint64(len(wantVals))*4 {
+		t.Fatalf("nativeTypedIndexedDictionarySectionBounds=(%d, %d, %v, %v) want entries=%d totalRaw>=%d",
+			totalRaw, totalEntries, ok, err, len(wantVals), expandedStrBytes+uint64(len(wantVals))*4)
+	}
+
+	// 4. Fail-closed expansion cap check: a tiny front-coded block claiming 256 MiB
+	// totalStrBytes must fail immediately before allocating in both collections direct parsers.
+	uncompImg := i4bDictV2BuildPartImage(t, dicts, typedcolumn.CompressionNone, true)
+	uncompSec := i4bDictV2FindSection(t, uncompImg)
+	corruptSec := append([]byte(nil), uncompImg.Bytes[uncompSec.Offset:uncompSec.Offset+uncompSec.Length]...)
+	nameLen := int(binary.LittleEndian.Uint32(corruptSec[12:16]))
+	entryMetaOff := 12 + 4 + nameLen
+	blockOff := int(binary.LittleEndian.Uint64(corruptSec[entryMetaOff+8 : entryMetaOff+16]))
+	binary.LittleEndian.PutUint64(corruptSec[blockOff:blockOff+8], columnMetaMaxDictSectionRawBytes)
+
+	if err := scanColumnMetaDictBytes(corruptSec, typedcolumn.EncodingDictionaryDense, map[string]int{"URL": 0}, make([]columnMetaStringMinMax, 1), &ws); err == nil || !strings.Contains(err.Error(), "exceeds max expansion") {
+		t.Fatalf("scanColumnMetaDictBytes expansion cap err=%v want exceeds max expansion", err)
+	}
+	if _, err := decodeTypedColumnPreparedDictionariesForModes(typedcolumn.EncodingDictionaryDense, corruptSec, map[string]typedColumnPreparedDictionaryRequestMode{
+		"URL": {ValuesByCode: true},
+	}); err == nil || !strings.Contains(err.Error(), "exceeds max expansion") {
+		t.Fatalf("decodeTypedColumnPreparedDictionariesForModes expansion cap err=%v want exceeds max expansion", err)
+	}
+}

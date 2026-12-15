@@ -23,6 +23,8 @@ const maxCompressedRowLocatorSectionRawBytes = maxCompressedImageSectionRawBytes
 
 const maxCompressedDictionarySectionRawBytes = maxCompressedImageSectionRawBytes
 
+const maxDictionaryDecodedBytes = maxCompressedDictionarySectionRawBytes
+
 const maxCompressedPruningMetadataSectionRawBytes = maxCompressedImageSectionRawBytes
 
 const ColumnPartImageManifestHeaderBytes = 32
@@ -2526,7 +2528,7 @@ func decodeDenseDictionarySectionForColumnInto(dictionaryBytes []byte, target st
 			if err != nil {
 				return nil, nextScratch, false, err
 			}
-			entries, err := decodeIndexedDictionaryColumnCodeValues(blockBytes, col.entryCount, col.flags&dictionaryIndexedFlagDense != 0)
+			entries, err := decodeIndexedDictionaryColumnCodeValues(col.name, blockBytes, col.entryCount, col.flags)
 			if err != nil {
 				return nil, nextScratch, false, err
 			}
@@ -3798,7 +3800,7 @@ func parseIndexedDictionaryTable(dictionaryBytes []byte, dec *columnPartImageDec
 		if err != nil {
 			return nil, err
 		}
-		if flags&^dictionaryIndexedFlagDense != 0 {
+		if flags != 0 && flags != dictionaryIndexedFlagDense && flags != dictionaryIndexedFlagFrontCoded {
 			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s unsupported flags=0x%x", name, flags)
 		}
 		codecU16, err := dec.u16()
@@ -3850,12 +3852,23 @@ func parseIndexedDictionaryTable(dictionaryBytes []byte, dec *columnPartImageDec
 				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s raw bytes=%d exceeds max=%d", name, rawLen, maxCompressedDictionarySectionRawBytes)
 			}
 		}
-		minEntryBytes := uint64(12)
-		if flags&dictionaryIndexedFlagDense != 0 {
-			minEntryBytes = 4
-		}
-		if uint64(entryCount)*minEntryBytes > uint64(rawLen) {
-			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+		switch flags {
+		case dictionaryIndexedFlagFrontCoded:
+			minRaw := uint64(0)
+			if entryCount > 0 || rawLen > 0 {
+				minRaw = uint64(dictionaryFrontCodedHeaderBytes) + uint64(entryCount)*2
+			}
+			if minRaw > uint64(rawLen) {
+				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
+		case dictionaryIndexedFlagDense:
+			if uint64(entryCount)*4 > uint64(rawLen) {
+				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
+		default:
+			if uint64(entryCount)*12 > uint64(rawLen) {
+				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
 		}
 		entries = append(entries, indexedDictionaryColumnEntry{
 			name:          name,
@@ -3934,10 +3947,23 @@ func decompressDictionaryColumnBlockInto(name string, payload []byte, codec Comp
 	return out, scratch, err
 }
 
-func decodeIndexedDictionaryColumnCodeValues(blockBytes []byte, entries int, dense bool) ([]dictCodeValue, error) {
+func decodeIndexedDictionaryColumnCodeValues(name string, blockBytes []byte, entries int, flags uint16) ([]dictCodeValue, error) {
+	if flags == dictionaryIndexedFlagFrontCoded {
+		var tmpOut DecodedDictionaries
+		tmpOut.ValuesByCode = make(map[string][]string, 1)
+		if err := decodeIndexedFrontCodedColumnBlockForMode(name, blockBytes, entries, DictionaryDecodeMode{ValuesByCode: true}, &tmpOut); err != nil {
+			return nil, err
+		}
+		vals := tmpOut.ValuesByCode[name]
+		out := make([]dictCodeValue, len(vals))
+		for j, v := range vals {
+			out[j] = dictCodeValue{code: int64(j), value: v}
+		}
+		return out, nil
+	}
 	dec := columnPartImageDecoder{data: blockBytes}
 	out := make([]dictCodeValue, entries)
-	if dense {
+	if flags&dictionaryIndexedFlagDense != 0 {
 		for j := 0; j < entries; j++ {
 			value, err := dec.str()
 			if err != nil {
@@ -3976,6 +4002,16 @@ func decodeIndexedDictionarySection(dictionaryBytes []byte, dec *columnPartImage
 		scratch = nextScratch
 		if err != nil {
 			return nil, err
+		}
+		if col.flags == dictionaryIndexedFlagFrontCoded {
+			tmpOut := DecodedDictionaries{
+				Forward: make(map[string]map[string]int64, 1),
+			}
+			if err := decodeIndexedFrontCodedColumnBlockForMode(col.name, blockBytes, col.entryCount, DictionaryDecodeMode{Forward: true}, &tmpOut); err != nil {
+				return nil, err
+			}
+			out[col.name] = tmpOut.Forward[col.name]
+			continue
 		}
 		blockDec := columnPartImageDecoder{data: blockBytes}
 		values := make(map[string]int64, col.entryCount)
@@ -4068,7 +4104,11 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 			return DecodedDictionaries{}, err
 		}
 		cardinality, isLowCard := lowCardinality[col.name]
-		if col.flags&dictionaryIndexedFlagDense != 0 {
+		if col.flags == dictionaryIndexedFlagFrontCoded {
+			if err := decodeIndexedFrontCodedColumnBlockForMode(col.name, blockBytes, col.entryCount, mode, &out); err != nil {
+				return DecodedDictionaries{}, err
+			}
+		} else if col.flags&dictionaryIndexedFlagDense != 0 {
 			ownedBlock := col.codec != CompressionNone
 			consumed, err := decodeIndexedDenseColumnBlockForModeOwned(col.name, blockBytes, col.entryCount, mode, ownedBlock, &out)
 			if err != nil {
@@ -4084,6 +4124,349 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 		}
 	}
 	return out, nil
+}
+
+func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, entries int, mode DictionaryDecodeMode, out *DecodedDictionaries) error {
+	if entries < 0 {
+		return fmt.Errorf("typedcolumn: front-coded dictionary %s negative entry count=%d", name, entries)
+	}
+	nData := len(blockBytes)
+	if entries == 0 {
+		if nData == dictionaryFrontCodedHeaderBytes {
+			if total := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes]); total != 0 {
+				return fmt.Errorf("typedcolumn: front-coded dictionary %s empty entries with total_str_bytes=%d", name, total)
+			}
+		} else if nData != 0 {
+			return fmt.Errorf("typedcolumn: front-coded dictionary %s trailing bytes=%d", name, nData)
+		}
+		if mode.FlatValuesByCode {
+			out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(nil, []uint32{0}, mode.SkipUTF8Validation)
+		}
+		if mode.Forward {
+			out.Forward[name] = make(map[string]int64)
+		}
+		if mode.Reverse {
+			out.Reverse[name] = make(map[int64]string)
+		}
+		if mode.ValuesByCode {
+			out.ValuesByCode[name] = []string{}
+		}
+		return nil
+	}
+	if nData < dictionaryFrontCodedHeaderBytes {
+		return fmt.Errorf("typedcolumn: truncated front-coded dictionary %s header: have %d bytes", name, nData)
+	}
+	totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes])
+	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
+		return fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max=%d", name, totalStrBytesU64, maxDictionaryDecodedBytes)
+	}
+	if maxExpanded := frontCodedDictExpandedBound(uint64(nData), uint64(maxDictionaryDecodedBytes)); totalStrBytesU64 > maxExpanded {
+		return fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", name, totalStrBytesU64, maxExpanded, nData)
+	}
+	totalStrBytes := int(totalStrBytesU64)
+	var arena []byte
+	if totalStrBytes > 0 {
+		arena = make([]byte, totalStrBytes)
+	}
+	wantFlat := mode.FlatValuesByCode && totalStrBytes <= math.MaxUint32
+
+	// Ultra-fast single-pass flat path: zero []string, zero map, zero unsafe.String.
+	if !mode.Forward && !mode.Reverse && !mode.ValuesByCode && wantFlat {
+		offsets := make([]uint32, entries+1)
+		_ = offsets[entries]
+		_ = blockBytes[nData-1]
+		if totalStrBytes > 0 {
+			_ = arena[totalStrBytes-1]
+		}
+		off := dictionaryFrontCodedHeaderBytes
+		pos := 0
+		prevStart := 0
+		prevLen := 0
+		for j := 0; j < entries; j++ {
+			if off >= nData {
+				return fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", name, j)
+			}
+			var sharedU64 uint64
+			if b := blockBytes[off]; b < 0x80 {
+				sharedU64 = uint64(b)
+				off++
+			} else {
+				var n int
+				sharedU64, n = binary.Uvarint(blockBytes[off:])
+				if n <= 0 {
+					return fmt.Errorf("typedcolumn: malformed front-coded dictionary %s shared varint at entry %d", name, j)
+				}
+				off += n
+			}
+			if off >= nData {
+				return fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", name, j)
+			}
+			var suffixLenU64 uint64
+			if b := blockBytes[off]; b < 0x80 {
+				suffixLenU64 = uint64(b)
+				off++
+			} else {
+				var n int
+				suffixLenU64, n = binary.Uvarint(blockBytes[off:])
+				if n <= 0 {
+					return fmt.Errorf("typedcolumn: malformed front-coded dictionary %s suffix varint at entry %d", name, j)
+				}
+				off += n
+			}
+			if j == 0 && sharedU64 != 0 {
+				return fmt.Errorf("typedcolumn: front-coded dictionary %s entry 0 has non-zero shared prefix=%d", name, sharedU64)
+			}
+			if sharedU64 > uint64(prevLen) {
+				return fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d shared prefix=%d exceeds previous length=%d", name, j, sharedU64, prevLen)
+			}
+			if suffixLenU64 > uint64(nData-off) {
+				return fmt.Errorf("typedcolumn: truncated front-coded dictionary %s suffix at entry %d: need %d bytes, have %d", name, j, suffixLenU64, nData-off)
+			}
+			shared := int(sharedU64)
+			suffixLen := int(suffixLenU64)
+			entryLen := shared + suffixLen
+			if entryLen > maxColumnPartImageStringBytes {
+				return fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", entryLen, maxColumnPartImageStringBytes)
+			}
+			if entryLen > totalStrBytes-pos {
+				return fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d overflows total_str_bytes=%d", name, j, totalStrBytes)
+			}
+			entryStart := pos
+			offsets[j] = uint32(entryStart)
+			if shared > 0 {
+				copy(arena[pos:pos+shared], arena[prevStart:prevStart+shared])
+				pos += shared
+			}
+			if suffixLen > 0 {
+				copy(arena[pos:pos+suffixLen], blockBytes[off:off+suffixLen])
+				pos += suffixLen
+				off += suffixLen
+			}
+			prevStart = entryStart
+			prevLen = entryLen
+		}
+		if off != nData {
+			return fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+		}
+		if pos != totalStrBytes {
+			return fmt.Errorf("typedcolumn: front-coded dictionary %s decoded bytes=%d want total_str_bytes=%d", name, pos, totalStrBytes)
+		}
+		offsets[entries] = uint32(pos)
+		out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation)
+		return nil
+	}
+
+	var values map[string]int64
+	if mode.Forward {
+		values = make(map[string]int64, entries)
+	}
+	var reverse map[int64]string
+	if mode.Reverse {
+		reverse = make(map[int64]string, entries)
+	}
+	var offsets []uint32
+	if wantFlat {
+		offsets = make([]uint32, entries+1)
+		_ = offsets[entries]
+	}
+	var valuesByCode []string
+	if mode.ValuesByCode || (mode.FlatValuesByCode && !wantFlat) {
+		valuesByCode = make([]string, entries)
+	}
+	off := dictionaryFrontCodedHeaderBytes
+	pos := 0
+	prevStart := 0
+	prevLen := 0
+	for j := 0; j < entries; j++ {
+		if off >= nData {
+			return fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", name, j)
+		}
+		var sharedU64 uint64
+		if b := blockBytes[off]; b < 0x80 {
+			sharedU64 = uint64(b)
+			off++
+		} else {
+			var n int
+			sharedU64, n = binary.Uvarint(blockBytes[off:])
+			if n <= 0 {
+				return fmt.Errorf("typedcolumn: malformed front-coded dictionary %s shared varint at entry %d", name, j)
+			}
+			off += n
+		}
+		if off >= nData {
+			return fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", name, j)
+		}
+		var suffixLenU64 uint64
+		if b := blockBytes[off]; b < 0x80 {
+			suffixLenU64 = uint64(b)
+			off++
+		} else {
+			var n int
+			suffixLenU64, n = binary.Uvarint(blockBytes[off:])
+			if n <= 0 {
+				return fmt.Errorf("typedcolumn: malformed front-coded dictionary %s suffix varint at entry %d", name, j)
+			}
+			off += n
+		}
+		if j == 0 && sharedU64 != 0 {
+			return fmt.Errorf("typedcolumn: front-coded dictionary %s entry 0 has non-zero shared prefix=%d", name, sharedU64)
+		}
+		if sharedU64 > uint64(prevLen) {
+			return fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d shared prefix=%d exceeds previous length=%d", name, j, sharedU64, prevLen)
+		}
+		if suffixLenU64 > uint64(nData-off) {
+			return fmt.Errorf("typedcolumn: truncated front-coded dictionary %s suffix at entry %d: need %d bytes, have %d", name, j, suffixLenU64, nData-off)
+		}
+		shared := int(sharedU64)
+		suffixLen := int(suffixLenU64)
+		entryLen := shared + suffixLen
+		if entryLen > maxColumnPartImageStringBytes {
+			return fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", entryLen, maxColumnPartImageStringBytes)
+		}
+		if entryLen > totalStrBytes-pos {
+			return fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d overflows total_str_bytes=%d", name, j, totalStrBytes)
+		}
+		entryStart := pos
+		if wantFlat {
+			offsets[j] = uint32(entryStart)
+		}
+		if shared > 0 {
+			copy(arena[pos:pos+shared], arena[prevStart:prevStart+shared])
+			pos += shared
+		}
+		if suffixLen > 0 {
+			copy(arena[pos:pos+suffixLen], blockBytes[off:off+suffixLen])
+			pos += suffixLen
+			off += suffixLen
+		}
+		prevStart = entryStart
+		prevLen = entryLen
+		var value string
+		if entryLen > 0 {
+			value = unsafe.String(&arena[entryStart], entryLen)
+		}
+		if mode.Forward {
+			values[value] = int64(j)
+			if len(values) != j+1 {
+				return fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
+			}
+		}
+		if reverse != nil {
+			reverse[int64(j)] = value
+		}
+		if valuesByCode != nil {
+			valuesByCode[j] = value
+		}
+	}
+	if off != nData {
+		return fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+	}
+	if pos != totalStrBytes {
+		return fmt.Errorf("typedcolumn: front-coded dictionary %s decoded bytes=%d want total_str_bytes=%d", name, pos, totalStrBytes)
+	}
+	if wantFlat {
+		offsets[entries] = uint32(pos)
+		out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation)
+	}
+	if mode.Forward {
+		out.Forward[name] = values
+	}
+	if mode.Reverse {
+		out.Reverse[name] = reverse
+	}
+	if valuesByCode != nil {
+		out.ValuesByCode[name] = valuesByCode
+	}
+	return nil
+}
+
+func lookupIndexedFrontCodedValueAtCode(name string, blockBytes []byte, entries, targetIdx int) (string, error) {
+	if targetIdx < 0 || targetIdx >= entries {
+		return "", fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", name, targetIdx, entries)
+	}
+	nData := len(blockBytes)
+	if nData < dictionaryFrontCodedHeaderBytes {
+		return "", fmt.Errorf("typedcolumn: truncated front-coded dictionary %s header: have %d bytes", name, nData)
+	}
+	totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes])
+	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
+		return "", fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max=%d", name, totalStrBytesU64, maxDictionaryDecodedBytes)
+	}
+	if maxExpanded := frontCodedDictExpandedBound(uint64(nData), uint64(maxDictionaryDecodedBytes)); totalStrBytesU64 > maxExpanded {
+		return "", fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", name, totalStrBytesU64, maxExpanded, nData)
+	}
+	totalStrBytes := int(totalStrBytesU64)
+	off := dictionaryFrontCodedHeaderBytes
+	pos := 0
+	prevLen := 0
+	var curBuf []byte
+	var foundVal string
+	for j := 0; j < entries; j++ {
+		if off >= nData {
+			return "", fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", name, j)
+		}
+		var sharedU64 uint64
+		if b := blockBytes[off]; b < 0x80 {
+			sharedU64 = uint64(b)
+			off++
+		} else {
+			var n int
+			sharedU64, n = binary.Uvarint(blockBytes[off:])
+			if n <= 0 {
+				return "", fmt.Errorf("typedcolumn: malformed front-coded dictionary %s shared varint at entry %d", name, j)
+			}
+			off += n
+		}
+		if off >= nData {
+			return "", fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", name, j)
+		}
+		var suffixLenU64 uint64
+		if b := blockBytes[off]; b < 0x80 {
+			suffixLenU64 = uint64(b)
+			off++
+		} else {
+			var n int
+			suffixLenU64, n = binary.Uvarint(blockBytes[off:])
+			if n <= 0 {
+				return "", fmt.Errorf("typedcolumn: malformed front-coded dictionary %s suffix varint at entry %d", name, j)
+			}
+			off += n
+		}
+		if j == 0 && sharedU64 != 0 {
+			return "", fmt.Errorf("typedcolumn: front-coded dictionary %s entry 0 has non-zero shared prefix=%d", name, sharedU64)
+		}
+		if sharedU64 > uint64(prevLen) {
+			return "", fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d shared prefix=%d exceeds previous length=%d", name, j, sharedU64, prevLen)
+		}
+		if suffixLenU64 > uint64(nData-off) {
+			return "", fmt.Errorf("typedcolumn: truncated front-coded dictionary %s suffix at entry %d: need %d bytes, have %d", name, j, suffixLenU64, nData-off)
+		}
+		shared := int(sharedU64)
+		suffixLen := int(suffixLenU64)
+		entryLen := shared + suffixLen
+		if entryLen > maxColumnPartImageStringBytes {
+			return "", fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", entryLen, maxColumnPartImageStringBytes)
+		}
+		if entryLen > totalStrBytes-pos {
+			return "", fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d overflows total_str_bytes=%d", name, j, totalStrBytes)
+		}
+		if j <= targetIdx {
+			curBuf = append(curBuf[:shared], blockBytes[off:off+suffixLen]...)
+			if j == targetIdx {
+				foundVal = string(curBuf)
+			}
+		}
+		off += suffixLen
+		pos += entryLen
+		prevLen = entryLen
+	}
+	if off != nData {
+		return "", fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+	}
+	if pos != totalStrBytes {
+		return "", fmt.Errorf("typedcolumn: front-coded dictionary %s decoded bytes=%d want total_str_bytes=%d", name, pos, totalStrBytes)
+	}
+	return foundVal, nil
 }
 
 func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entries int, mode DictionaryDecodeMode, out *DecodedDictionaries) error {
@@ -4447,7 +4830,7 @@ func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *co
 		if cardinality, isLowCard := lowCardinality[col.name]; isLowCard && uint64(col.entryCount) != uint64(cardinality) {
 			return nil, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", col.name, col.entryCount, cardinality)
 		}
-		if col.flags&dictionaryIndexedFlagDense != 0 {
+		if col.flags&(dictionaryIndexedFlagDense|dictionaryIndexedFlagFrontCoded) != 0 {
 			if targetCode < 0 || uint64(targetCode) >= uint64(col.entryCount) {
 				return nil, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", col.name, targetCode, col.entryCount)
 			}
@@ -4456,6 +4839,14 @@ func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *co
 		scratch = nextScratch
 		if err != nil {
 			return nil, err
+		}
+		if col.flags == dictionaryIndexedFlagFrontCoded {
+			val, err := lookupIndexedFrontCodedValueAtCode(col.name, blockBytes, col.entryCount, int(targetCode))
+			if err != nil {
+				return nil, err
+			}
+			out[col.name] = val
+			continue
 		}
 		blockDec := columnPartImageDecoder{data: blockBytes}
 		if col.flags&dictionaryIndexedFlagDense != 0 {

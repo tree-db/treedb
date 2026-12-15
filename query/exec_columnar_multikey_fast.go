@@ -3914,15 +3914,15 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				}
 			} else {
 				var ok bool
-				if useLazyDictLike {
+				if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, ws.selRows[:0])
+					useMatched = true
+					ok = true
+				} else if useLazyDictLike {
 					matched, ok = ws.lazyLike.evalFilter(batch, fastFilter, ws.selRows[:0], semantics)
 					if ok {
 						useMatched = true
 					}
-				} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
-					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, ws.selRows[:0])
-					useMatched = true
-					ok = true
 				} else if (useZeroCopyGranules || usePreFilterGranule) && fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := ws.partLUTs.evalActiveLUTs(batch, fastFilter, semantics)
 					if valid {

@@ -357,17 +357,17 @@ func openW15LazyLikeFixture(tb testing.TB, parts, rowsPerPart int, withNulls boo
 		tb.Fatalf("open backend: %v", err)
 	}
 	mgr := collections.NewCollectionManager(d)
+	tb.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	})
 
 	rowColJSON := `{"document_format":"json"}`
 	var rowOpts collections.CollectionOptions
 	if err := json.Unmarshal([]byte(rowColJSON), &rowOpts); err != nil {
-		_ = mgr.Close()
-		_ = cleanupDB()
 		tb.Fatalf("unmarshal row opts: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "hits_w15_row", Options: rowOpts}); err != nil {
-		_ = mgr.Close()
-		_ = cleanupDB()
 		tb.Fatalf("create row col: %v", err)
 	}
 
@@ -388,18 +388,20 @@ func openW15LazyLikeFixture(tb testing.TB, parts, rowsPerPart int, withNulls boo
 	}`
 	var colOpts collections.CollectionOptions
 	if err := json.Unmarshal([]byte(colJSON), &colOpts); err != nil {
-		_ = mgr.Close()
-		_ = cleanupDB()
 		tb.Fatalf("unmarshal col opts: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "hits_w15_col", Options: colOpts}); err != nil {
-		_ = mgr.Close()
-		_ = cleanupDB()
 		tb.Fatalf("create col: %v", err)
 	}
 
-	rowCol, _ := mgr.OpenCollection("hits_w15_row")
-	colCol, _ := mgr.OpenCollection("hits_w15_col")
+	rowCol, err := mgr.OpenCollection("hits_w15_row")
+	if err != nil {
+		tb.Fatalf("open row col: %v", err)
+	}
+	colCol, err := mgr.OpenCollection("hits_w15_col")
+	if err != nil {
+		tb.Fatalf("open col: %v", err)
+	}
 
 	var deleteIDs [][]byte
 	for p := 0; p < parts; p++ {
@@ -473,13 +475,10 @@ func openW15LazyLikeFixture(tb testing.TB, parts, rowsPerPart int, withNulls boo
 	}
 
 	return &w15LazyLikeFixture{
-		mgr:    mgr,
-		rowCol: rowCol,
-		colCol: colCol,
-		cleanup: func() {
-			_ = mgr.Close()
-			_ = cleanupDB()
-		},
+		mgr:     mgr,
+		rowCol:  rowCol,
+		colCol:  colCol,
+		cleanup: func() {},
 	}
 }
 
@@ -640,6 +639,9 @@ func runW15LazyLikeParitySuite(t *testing.T, highSelectivity bool) {
 				if lazyDictLikeLazyHits.Load() <= beforeLazy {
 					t.Fatalf("%s: expected lazy 3-state dict-LIKE hits > 0", tc.name)
 				}
+				if eagerFB := lazyDictLikeEagerFallbacks.Load() - beforeEagerFB; eagerFB != 0 {
+					t.Fatalf("%s: expected 0 eager LIKE fallbacks on low-selectivity fixture, got %d", tc.name, eagerFB)
+				}
 				// Verify we skipped the vast majority of the 3*4096 = 12,288 active-part dict entries.
 				tested := lazyDictLikeCodesTested.Load() - beforeCodes
 				if tested >= 4096 {
@@ -690,6 +692,10 @@ func openW15RealisticQ21Q22BenchCol(b *testing.B, parts, rowsPerPart int) (*coll
 		b.Fatalf("open backend: %v", err)
 	}
 	mgr := collections.NewCollectionManager(d)
+	b.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	})
 
 	colJSON := `{
 		"document_format": "json",
@@ -707,16 +713,15 @@ func openW15RealisticQ21Q22BenchCol(b *testing.B, parts, rowsPerPart int) (*coll
 	}`
 	var colOpts collections.CollectionOptions
 	if err := json.Unmarshal([]byte(colJSON), &colOpts); err != nil {
-		_ = mgr.Close()
-		_ = cleanupDB()
 		b.Fatalf("unmarshal: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "hits_w15_bench", Options: colOpts}); err != nil {
-		_ = mgr.Close()
-		_ = cleanupDB()
 		b.Fatalf("create col: %v", err)
 	}
-	col, _ := mgr.OpenCollection("hits_w15_bench")
+	col, err := mgr.OpenCollection("hits_w15_bench")
+	if err != nil {
+		b.Fatalf("open col: %v", err)
+	}
 
 	// Realistic ClickBench Q21/Q22 distribution:
 	//   - ~8% SearchPhrase <> '' selectivity (92% empty string)
@@ -753,10 +758,7 @@ func openW15RealisticQ21Q22BenchCol(b *testing.B, parts, rowsPerPart int) (*coll
 			b.Fatalf("Flush: %v", err)
 		}
 	}
-	return mgr, col, func() {
-		_ = mgr.Close()
-		_ = cleanupDB()
-	}
+	return mgr, col, func() {}
 }
 
 func BenchmarkW15LazyDictLike_Q21_Q22(b *testing.B) {

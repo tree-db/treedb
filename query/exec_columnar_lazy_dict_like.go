@@ -559,10 +559,22 @@ func filterMatchedByLazyDictLike(
 			}
 			var m bool
 			if p.kind == colPredDictMultiLike {
-				for _, needle := range p.acNeedles {
-					if bytes.Contains(b, needle) {
-						m = true
-						break
+				if p.ac != nil && len(p.ac.nodes) > 0 {
+					nodes := p.ac.nodes
+					state := int32(0)
+					m = nodes[0].match
+					for i := 0; i < len(b) && !m; i++ {
+						state = nodes[state].next[b[i]]
+						if nodes[state].match {
+							m = true
+						}
+					}
+				} else {
+					for _, needle := range p.acNeedles {
+						if bytes.Contains(b, needle) {
+							m = true
+							break
+						}
 					}
 				}
 				if p.negated {

@@ -73,9 +73,31 @@ type SigV4Transport struct {
 	Config SigV4Config
 }
 
+func sameOriginRedirectCheck(baseURL string, next func(*http.Request, []*http.Request) error) (func(*http.Request, []*http.Request) error, error) {
+	parsedBase, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || parsedBase.Scheme == "" || parsedBase.Host == "" {
+		return nil, fmt.Errorf("objstore: invalid S3 baseURL %q", baseURL)
+	}
+	return func(req *http.Request, via []*http.Request) error {
+		if req == nil || req.URL == nil ||
+			!strings.EqualFold(req.URL.Scheme, parsedBase.Scheme) ||
+			!strings.EqualFold(req.URL.Host, parsedBase.Host) {
+			return fmt.Errorf("objstore: refused cross-origin redirect from %s://%s to %v", parsedBase.Scheme, parsedBase.Host, req.URL)
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}, nil
+}
+
 // NewS3SigV4Backend constructs an HTTPBackend whose HTTP client signs every
 // request with AWS SigV4 (compatible with AWS S3, S3 Express One Zone,
-// Cloudflare R2, Latitude.sh Object Storage, and MinIO).
+// Cloudflare R2, Latitude.sh Object Storage, and MinIO). Cross-origin redirects
+// are refused so signed credentials are never forwarded to another origin.
 func NewS3SigV4Backend(baseURL string, cfg SigV4Config, client *http.Client, headers map[string]string) (*HTTPBackend, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		return nil, errors.New("objstore: S3 baseURL is empty")
@@ -87,6 +109,11 @@ func NewS3SigV4Backend(baseURL string, cfg SigV4Config, client *http.Client, hea
 	if client != nil {
 		cloned = *client
 	}
+	checkRedirect, err := sameOriginRedirectCheck(baseURL, cloned.CheckRedirect)
+	if err != nil {
+		return nil, err
+	}
+	cloned.CheckRedirect = checkRedirect
 	baseRT := cloned.Transport
 	if baseRT == nil {
 		baseRT = http.DefaultTransport

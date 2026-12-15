@@ -589,8 +589,8 @@ func (n nonSeekableReader) Read(p []byte) (int, error) {
 	return n.r.Read(p)
 }
 
-// syntheticReadSeeker simulates an arbitrary-size seekable stream without
-// allocating a backing byte slice of that size in memory.
+// syntheticReadSeeker simulates an arbitrary-size seekable + ReaderAt stream
+// without allocating a backing byte slice of that size in memory.
 type syntheticReadSeeker struct {
 	size int64
 	pos  int64
@@ -611,6 +611,26 @@ func (s *syntheticReadSeeker) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (s *syntheticReadSeeker) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
+	if off >= s.size {
+		return 0, io.EOF
+	}
+	rem := s.size - off
+	want := int64(len(p))
+	var err error
+	if want > rem {
+		p = p[:rem]
+		err = io.EOF
+	}
+	for i := range p {
+		p[i] = byte((off + int64(i)) & 0xff)
+	}
+	return len(p), err
+}
+
 func (s *syntheticReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	var next int64
 	switch whence {
@@ -620,6 +640,41 @@ func (s *syntheticReadSeeker) Seek(offset int64, whence int) (int64, error) {
 		next = s.pos + offset
 	case io.SeekEnd:
 		next = s.size + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative seek position")
+	}
+	s.pos = next
+	return next, nil
+}
+
+// seekOnlyReader implements io.ReadSeeker without io.ReaderAt so tests can
+// verify PutReader never installs an unsynchronized rewinding GetBody.
+type seekOnlyReader struct {
+	data []byte
+	pos  int64
+}
+
+func (s *seekOnlyReader) Read(p []byte) (int, error) {
+	if s.pos >= int64(len(s.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data[s.pos:])
+	s.pos += int64(n)
+	return n, nil
+}
+
+func (s *seekOnlyReader) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = s.pos + offset
+	case io.SeekEnd:
+		next = int64(len(s.data)) + offset
 	default:
 		return 0, errors.New("invalid whence")
 	}
@@ -1118,14 +1173,14 @@ func TestS3Express_ConditionalHeadersAndUnsignedPayloadPreservedAcross403Retry(t
 		t.Fatalf("S3Express io.Pipe streaming failed: etag=%q sha=%q err=%v", ePipeETag, expressPipeSHA, err)
 	}
 
-	// 5. Large seekable (>16 MiB) PutReader with UNSIGNED-PAYLOAD across 403 session refresh!
+	// 5. Large ReaderAt (>16 MiB) PutReader with UNSIGNED-PAYLOAD across 403 session refresh!
 	mu.Lock()
 	activeToken = "revoked-3"
 	attempts = nil
 	mu.Unlock()
 	const largeSize int64 = (16 << 20) + 1024
 	if _, err := backend.PutReader(ctx, "stream/express-large.bin", &syntheticReadSeeker{size: largeSize}, largeSize, "application/octet-stream"); err != nil {
-		t.Fatalf("S3Express large seekable PutReader across 403 failed: %v", err)
+		t.Fatalf("S3Express large ReaderAt PutReader across 403 failed: %v", err)
 	}
 	mu.Lock()
 	if len(attempts) != 2 {
@@ -1139,6 +1194,272 @@ func TestS3Express_ConditionalHeadersAndUnsignedPayloadPreservedAcross403Retry(t
 		}
 	}
 	mu.Unlock()
+
+	// 6. Seek-only reader (io.ReadSeeker without io.ReaderAt) must NOT install
+	// an unsynchronized rewinding GetBody, so 403 is returned rather than racing.
+	mu.Lock()
+	activeToken = "revoked-4"
+	attempts = nil
+	mu.Unlock()
+	seekOnlyPayload := []byte("seek-only-no-readerat")
+	if _, err := backend.PutReader(ctx, "stream/express-seekonly.bin", &seekOnlyReader{data: seekOnlyPayload}, int64(len(seekOnlyPayload)), "application/octet-stream"); err == nil {
+		t.Fatal("expected seek-only PutReader without io.ReaderAt not to auto-replay 403")
+	}
+	mu.Lock()
+	if len(attempts) != 1 {
+		mu.Unlock()
+		t.Fatalf("seek-only PutReader attempts=%d want 1 (no unsynchronized replay)", len(attempts))
+	}
+	mu.Unlock()
+}
+
+type slowChunkReaderAt struct {
+	data []byte
+}
+
+func (s *slowChunkReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
+	if off >= int64(len(s.data)) {
+		return 0, io.EOF
+	}
+	// Limit chunk size + brief yield so attempt 1's HTTP writer goroutine is
+	// still actively reading while the server sends an early 403 response.
+	if len(p) > 4096 {
+		p = p[:4096]
+	}
+	n := copy(p, s.data[off:])
+	if off+int64(n) >= int64(len(s.data)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (s *slowChunkReaderAt) Read([]byte) (int, error) {
+	return 0, errors.New("unexpected sequential Read on io.ReaderAt")
+}
+
+func TestS3Express_PutReader_Early403ConcurrentReaderAtReplay(t *testing.T) {
+	baseNow := time.Date(2026, 12, 15, 7, 15, 0, 0, time.UTC)
+	payload := bytes.Repeat([]byte("readerat-race-free-replay-"), 4096) // ~106 KiB
+	wantETag := `"` + testSHA256(payload) + `"`
+
+	var (
+		mu          sync.Mutex
+		createCalls int
+		activeToken string
+		putCalls    int
+		committed   []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.Query().Has("session") {
+			mu.Lock()
+			createCalls++
+			tok := fmt.Sprintf("early403-tok-%d", createCalls)
+			activeToken = tok
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<CreateSessionResult><Credentials>
+<AccessKeyId>ASIA_E403_%d</AccessKeyId>
+<SecretAccessKey>SECRET_E403_%d</SecretAccessKey>
+<SessionToken>%s</SessionToken>
+<Expiration>%s</Expiration>
+</Credentials></CreateSessionResult>`, createCalls, createCalls, tok, baseNow.Add(5*time.Minute).Format(time.RFC3339))
+			return
+		}
+		mu.Lock()
+		putCalls++
+		callNo := putCalls
+		wantTok := activeToken
+		mu.Unlock()
+
+		// Return an immediate 403 on attempt 1 WITHOUT draining r.Body so the
+		// transport's write loop is still reading attempt 1 concurrently when
+		// s3ExpressTransport builds attempt 2 via req.GetBody!
+		if r.Header.Get("x-amz-s3session-token") != wantTok || callNo == 1 {
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("early 403"))
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		committed = body
+		mu.Unlock()
+		w.Header().Set("ETag", `"`+testSHA256(body)+`"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	backend, err := objstore.NewS3ExpressBackend(objstore.S3ExpressConfig{
+		Bucket:          "my-bucket--usw2-az1--x-s3",
+		Region:          "us-west-2",
+		AccessKeyID:     "AKIA_IAM",
+		SecretAccessKey: "SECRET_IAM",
+		EndpointURL:     srv.URL,
+		Now:             func() time.Time { return baseNow },
+	}, srv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3ExpressBackend: %v", err)
+	}
+
+	etag, err := backend.PutReader(context.Background(), "early/replay.bin", &slowChunkReaderAt{data: payload}, int64(len(payload)), "application/octet-stream")
+	if err != nil {
+		t.Fatalf("PutReader early 403 replay failed: %v", err)
+	}
+	if etag != wantETag {
+		t.Fatalf("PutReader etag=%q want %q", etag, wantETag)
+	}
+	mu.Lock()
+	gotCalls := putCalls
+	gotBody := committed
+	mu.Unlock()
+	if gotCalls != 2 || !bytes.Equal(gotBody, payload) {
+		t.Fatalf("PutReader early 403 mismatch: calls=%d bodyMatch=%v", gotCalls, bytes.Equal(gotBody, payload))
+	}
+}
+
+func TestHTTPBackend_RejectsPUTRedirectToGETAndCrossOriginSigV4(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 302 redirect converting PUT -> GET returning 200 MUST fail on Put,
+	//    PutIfAbsent, PutIfMatch, and PutReader (and never issue the GET).
+	var getTargetHits atomic.Int32
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/get-target" {
+			getTargetHits.Add(1)
+			w.Header().Set("ETag", `"fake-get-etag"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		if r.Method == http.MethodPut {
+			http.Redirect(w, r, "/get-target", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	defer redirSrv.Close()
+
+	hb := objstore.NewHTTPBackend(redirSrv.URL, redirSrv.Client(), nil)
+	if err := hb.Put(ctx, "k1", []byte("v1"), "text/plain"); err == nil {
+		t.Fatal("expected Put to reject 302 PUT->GET redirect")
+	}
+	if _, err := hb.PutIfAbsent(ctx, "k2", []byte("v2"), "text/plain"); err == nil {
+		t.Fatal("expected PutIfAbsent to reject 302 PUT->GET redirect")
+	}
+	if _, err := hb.PutIfMatch(ctx, "k3", []byte("v3"), "text/plain", `"e1"`); err == nil {
+		t.Fatal("expected PutIfMatch to reject 302 PUT->GET redirect")
+	}
+	if _, err := hb.PutReader(ctx, "k4", strings.NewReader("v4"), 2, "text/plain"); err == nil {
+		t.Fatal("expected PutReader to reject 302 PUT->GET redirect")
+	}
+	if hits := getTargetHits.Load(); hits != 0 {
+		t.Fatalf("redirected GET endpoint should receive 0 hits, got %d", hits)
+	}
+
+	// 2. Cross-origin redirect MUST be refused by NewS3SigV4Backend and
+	//    NewS3ExpressBackend so Authorization / session tokens never leak.
+	var foreignHits atomic.Int32
+	foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		foreignHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer foreignSrv.Close()
+
+	baseNow := time.Date(2026, 12, 15, 7, 20, 0, 0, time.UTC)
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.Query().Has("session") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<CreateSessionResult><Credentials>
+<AccessKeyId>ASIA_REDIR</AccessKeyId>
+<SecretAccessKey>SECRET_REDIR</SecretAccessKey>
+<SessionToken>secret-express-tok</SessionToken>
+<Expiration>%s</Expiration>
+</Credentials></CreateSessionResult>`, baseNow.Add(5*time.Minute).Format(time.RFC3339))
+			return
+		}
+		http.Redirect(w, r, foreignSrv.URL+"/stolen", http.StatusTemporaryRedirect)
+	}))
+	defer originSrv.Close()
+
+	sigBackend, err := objstore.NewS3SigV4Backend(originSrv.URL, objstore.SigV4Config{
+		AccessKeyID:     "AKIA_SECRET",
+		SecretAccessKey: "SECRET_KEY",
+		SessionToken:    "sts-secret-token",
+		Region:          "us-east-1",
+		Now:             func() time.Time { return baseNow },
+	}, originSrv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3SigV4Backend: %v", err)
+	}
+	if _, err := sigBackend.Get(ctx, "secret-obj"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected SigV4 Get cross-origin redirect refusal, got %v", err)
+	}
+	if _, err := sigBackend.PutIfAbsent(ctx, "secret-put", []byte("x"), "text/plain"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected SigV4 PutIfAbsent cross-origin redirect refusal, got %v", err)
+	}
+
+	expBackend, err := objstore.NewS3ExpressBackend(objstore.S3ExpressConfig{
+		Bucket:          "my-bucket--usw2-az1--x-s3",
+		Region:          "us-west-2",
+		AccessKeyID:     "AKIA_IAM",
+		SecretAccessKey: "SECRET_IAM",
+		EndpointURL:     originSrv.URL,
+		Now:             func() time.Time { return baseNow },
+	}, originSrv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3ExpressBackend: %v", err)
+	}
+	if _, err := expBackend.Get(ctx, "secret-obj"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected S3Express Get cross-origin redirect refusal, got %v", err)
+	}
+	if hits := foreignHits.Load(); hits != 0 {
+		t.Fatalf("foreign origin received %d leaked requests (want 0)", hits)
+	}
+}
+
+func TestFSBackend_GetRangeDirectAndBoundsChecks(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	writer, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend writer: %v", err)
+	}
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 1024)
+	if err := writer.Put(ctx, "range/blob.bin", payload, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	reader, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend reader: %v", err)
+	}
+	got, err := reader.GetRange(ctx, "range/blob.bin", 16, 32)
+	if err != nil || !bytes.Equal(got, payload[16:48]) {
+		t.Fatalf("GetRange mismatch: err=%v len=%d", err, len(got))
+	}
+	gotEOF, err := reader.GetRange(ctx, "range/blob.bin", int64(len(payload))-10, 100)
+	if err != nil || !bytes.Equal(gotEOF, payload[len(payload)-10:]) {
+		t.Fatalf("GetRange clipped EOF mismatch: err=%v len=%d", err, len(gotEOF))
+	}
+	if _, err := reader.GetRange(ctx, "range/blob.bin", int64(len(payload)), 4); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("GetRange OOB err=%v want ErrRemoteSnapshotStale", err)
+	}
+	if _, err := reader.GetRange(ctx, "range/missing.bin", 0, 4); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("GetRange missing err=%v want ErrNotFound", err)
+	}
+	if _, err := reader.GetRangeVerified(ctx, "range/blob.bin", 0, 4, int64(len(payload))+1, ""); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("GetRangeVerified size mismatch err=%v want ErrRemoteSnapshotStale", err)
+	}
+	if _, err := reader.GetRangeVerified(ctx, "range/blob.bin", int64(len(payload)), 4, int64(len(payload)), ""); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("GetRangeVerified OOB err=%v want ErrRemoteSnapshotStale", err)
+	}
 }
 
 func makeValidTestManifest(snapID string, createdAt time.Time, segs []objstore.RemoteObjectRef, assets []objstore.RemoteObjectRef) *objstore.SnapshotManifest {

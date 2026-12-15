@@ -21,6 +21,10 @@ const (
 	fsCASLockStaleAfter        = 60 * time.Second
 )
 
+func isNotDirError(err error) bool {
+	return false
+}
+
 func openRegularNoBlock(full string) (*os.File, os.FileInfo, error) {
 	info, err := os.Stat(full)
 	if err != nil {

@@ -1073,8 +1073,8 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 			curRaw []byte
 			getErr error
 		)
-		if gwe, ok := authAny.(getWithETagBackend); ok {
-			curRaw, _, getErr = gwe.getWithETag(ctx, pointerKey)
+		if gwe, ok := authAny.(GetWithETagBackend); ok {
+			curRaw, _, getErr = gwe.GetWithETag(ctx, pointerKey)
 		} else {
 			curRaw, getErr = getter.Get(ctx, pointerKey)
 		}
@@ -1112,6 +1112,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 	}
 
+	createdVersioned := false
 	versionedKey := joinPrefixKey(prefix, "snapshots", manifest.SnapshotID, DefaultManifestFileName)
 	if _, err := backend.PutIfAbsent(ctx, versionedKey, versionedJSON, "application/json"); err != nil {
 		if !errors.Is(err, ErrPreconditionFailed) {
@@ -1127,6 +1128,8 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		if !bytes.Equal(existing, versionedJSON) {
 			return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
 		}
+	} else {
+		createdVersioned = true
 	}
 
 	if expected == "" {
@@ -1135,6 +1138,29 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", expected)
 	}
 	if err != nil {
+		// If we newly created the versioned manifest and the atomic pointer
+		// update lost a CAS race (e.g., a stale rollback attempting to
+		// resurrect a GC-deleted snapshot), best-effort delete the newly
+		// created versioned manifest unless the live pointer now references
+		// the same SnapshotID.
+		if createdVersioned && errors.Is(err, ErrPreconditionFailed) {
+			if db, ok := authAny.(DeleteBackend); ok {
+				safeToDelete := true
+				if hasGetter {
+					if curRaw, gErr := getter.Get(ctx, pointerKey); gErr == nil {
+						var curPtr SnapshotManifest
+						if json.Unmarshal(curRaw, &curPtr) == nil && curPtr.SnapshotID == manifest.SnapshotID {
+							safeToDelete = false
+						}
+					} else if !errors.Is(gErr, ErrNotFound) {
+						safeToDelete = false
+					}
+				}
+				if safeToDelete {
+					_ = db.Delete(ctx, versionedKey)
+				}
+			}
+		}
 		return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 	}
 	return newETag, nil

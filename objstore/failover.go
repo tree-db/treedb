@@ -83,6 +83,7 @@ type FailoverBackend struct {
 var (
 	_ Backend              = (*FailoverBackend)(nil)
 	_ VerifiedRangeBackend = (*FailoverBackend)(nil)
+	_ GetWithETagBackend   = (*FailoverBackend)(nil)
 	_ ConditionalBackend   = (*FailoverBackend)(nil)
 	_ DeleteBackend        = (*FailoverBackend)(nil)
 	_ StreamingPutBackend  = (*FailoverBackend)(nil)
@@ -201,6 +202,19 @@ func (f *FailoverBackend) List(ctx context.Context, prefix, cursor string, maxKe
 		return ListPage{}, fmt.Errorf("objstore: failover primary backend does not support ListBackend: %w", errors.ErrUnsupported)
 	}
 	return lb.List(ctx, prefix, cursor, maxKeys)
+}
+
+// GetWithETag forwards coherent bytes+ETag reads directly to the authoritative
+// primary backend (never failing over to a potentially stale fallback).
+func (f *FailoverBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	gwe, ok := f.primary.(GetWithETagBackend)
+	if !ok {
+		return nil, "", fmt.Errorf("objstore: failover primary backend does not support GetWithETagBackend: %w", errors.ErrUnsupported)
+	}
+	return gwe.GetWithETag(ctx, key)
 }
 
 func (f *FailoverBackend) acquirePrimaryAttempt() (tryPrimary bool, isProbe bool) {

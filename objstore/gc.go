@@ -76,6 +76,7 @@ func listAllObjects(ctx context.Context, lb ListBackend, prefix string) ([]Objec
 		all    []ObjectEntry
 		cursor string
 	)
+	seen := make(map[string]struct{})
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -91,6 +92,10 @@ func listAllObjects(ctx context.Context, lb ListBackend, prefix string) ([]Objec
 		if page.NextCursor == "" || page.NextCursor == cursor {
 			return nil, fmt.Errorf("objstore: gc list %q stalled on cursor %q", prefix, page.NextCursor)
 		}
+		if _, dup := seen[page.NextCursor]; dup {
+			return nil, fmt.Errorf("objstore: gc list %q encountered cursor cycle %q", prefix, page.NextCursor)
+		}
+		seen[page.NextCursor] = struct{}{}
 		cursor = page.NextCursor
 	}
 }
@@ -195,36 +200,19 @@ func readAuthoritativeManifestWithETag(ctx context.Context, authBackend Backend,
 		raw, err := authBackend.Get(ctx, key)
 		return raw, "", err
 	}
-	if gwe, ok := authBackend.(getWithETagBackend); ok {
-		raw, etag, err := gwe.getWithETag(ctx, key)
-		if err != nil {
-			return nil, "", err
-		}
-		etag = normalizeETag(etag)
-		if etag == "" {
-			return nil, "", fmt.Errorf("objstore: gc authoritative backend returned empty ETag for %q", key)
-		}
-		return raw, etag, nil
+	gwe, ok := authBackend.(GetWithETagBackend)
+	if !ok {
+		return nil, "", fmt.Errorf("objstore: gc authoritative backend does not implement GetWithETagBackend: %w", errors.ErrUnsupported)
 	}
-	preMeta, err := authBackend.Stat(ctx, key)
+	raw, etag, err := gwe.GetWithETag(ctx, key)
 	if err != nil {
 		return nil, "", err
 	}
-	raw, err := authBackend.Get(ctx, key)
-	if err != nil {
-		return nil, "", err
-	}
-	postMeta, err := authBackend.Stat(ctx, key)
-	if err != nil {
-		return nil, "", err
-	}
-	if preMeta.ETag == "" || postMeta.ETag == "" {
+	etag = normalizeETag(etag)
+	if etag == "" {
 		return nil, "", fmt.Errorf("objstore: gc authoritative backend returned empty ETag for %q", key)
 	}
-	if !etagsMatch(preMeta.ETag, postMeta.ETag) || preMeta.Size != postMeta.Size || int64(len(raw)) != preMeta.Size {
-		return nil, "", fmt.Errorf("objstore: pointer manifest %q changed concurrently during GC read: %w", key, ErrPreconditionFailed)
-	}
-	return raw, normalizeETag(postMeta.ETag), nil
+	return raw, etag, nil
 }
 
 // isTreeDBManagedGCKey reports whether key (already validated as canonical)
@@ -304,8 +292,14 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return GCStats{}, errors.New("objstore: GarbageCollectRemote requires a backend implementing both ListBackend and DeleteBackend")
 	}
 	cb, okCond := authBackend.(ConditionalBackend)
-	if !opts.DryRun && !okCond && !opts.AllowUnfenced {
-		return GCStats{}, errors.New("objstore: GarbageCollectRemote requires ConditionalBackend for CAS manifest fencing (or set GCOptions.AllowUnfenced=true when publishers are serialized externally)")
+	_, okGetWithETag := authBackend.(GetWithETagBackend)
+	if !opts.DryRun && !opts.AllowUnfenced {
+		if !okCond {
+			return GCStats{}, errors.New("objstore: GarbageCollectRemote requires ConditionalBackend for CAS manifest fencing (or set GCOptions.AllowUnfenced=true when publishers are serialized externally)")
+		}
+		if !okGetWithETag {
+			return GCStats{}, fmt.Errorf("objstore: GarbageCollectRemote requires GetWithETagBackend for coherent CAS manifest fencing (or set GCOptions.AllowUnfenced=true when publishers are serialized externally): %w", errors.ErrUnsupported)
+		}
 	}
 
 	if opts.MinRetentionAge < 0 {
@@ -353,7 +347,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return GCStats{}, fmt.Errorf("objstore: gc invalid ManifestKey %q: %w", opts.ManifestKey, err)
 	}
 	liveManifestKey := joinPrefixKey(canonicalPrefix, cleanManifestRel)
-	needFence := !opts.DryRun && okCond
+	needFence := !opts.DryRun && okCond && okGetWithETag
 	rawLive, liveETag, err := readAuthoritativeManifestWithETag(ctx, authBackend, liveManifestKey, needFence)
 	if err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc fetch live manifest %q: %w", liveManifestKey, err)

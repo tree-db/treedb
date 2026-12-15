@@ -160,15 +160,20 @@ func (b *HTTPBackend) List(ctx context.Context, prefix, cursor string, maxKeys i
 	if err != nil {
 		return ListPage{}, err
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.CopyN(io.Discard, resp.Body, 4<<10)
+		_ = resp.Body.Close()
 		return ListPage{}, fmt.Errorf("objstore: LIST %q failed with status %d", cleanPrefix, resp.StatusCode)
 	}
 
-	return decodeListObjectsV2XML(resp.Body)
+	page, err := decodeListObjectsV2XML(resp.Body)
+	if err != nil {
+		_ = resp.Body.Close()
+		return ListPage{}, err
+	}
+	_, _ = io.CopyN(io.Discard, resp.Body, 4<<10)
+	_ = resp.Body.Close()
+	return page, nil
 }
 
 func decodeListObjectsV2XML(r io.Reader) (ListPage, error) {
@@ -176,9 +181,10 @@ func decodeListObjectsV2XML(r io.Reader) (ListPage, error) {
 	dec := xml.NewDecoder(lr)
 
 	var (
-		page         ListPage
-		sawRoot      bool
-		encodingType string
+		page           ListPage
+		sawRoot        bool
+		sawIsTruncated bool
+		encodingType   string
 	)
 
 	// Locate root element.
@@ -247,6 +253,12 @@ func decodeListObjectsV2XML(r io.Reader) (ListPage, error) {
 				if page.Truncated && page.NextCursor == "" {
 					return ListPage{}, errors.New("objstore: ListObjectsV2 response truncated without NextContinuationToken")
 				}
+				if !page.Truncated && page.NextCursor != "" {
+					if !sawIsTruncated {
+						return ListPage{}, errors.New("objstore: ListObjectsV2 response missing <IsTruncated> with non-empty NextContinuationToken")
+					}
+					return ListPage{}, errors.New("objstore: ListObjectsV2 response has IsTruncated=false with non-empty NextContinuationToken")
+				}
 				return page, nil
 			}
 		case xml.StartElement:
@@ -281,7 +293,15 @@ func decodeListObjectsV2XML(r io.Reader) (ListPage, error) {
 					}
 					return ListPage{}, fmt.Errorf("objstore: decode ListObjectsV2 <IsTruncated>: %w", err)
 				}
-				page.Truncated = strings.EqualFold(strings.TrimSpace(raw), "true")
+				switch strings.ToLower(strings.TrimSpace(raw)) {
+				case "true", "1":
+					page.Truncated = true
+				case "false", "0":
+					page.Truncated = false
+				default:
+					return ListPage{}, fmt.Errorf("objstore: invalid ListObjectsV2 <IsTruncated> value %q", raw)
+				}
+				sawIsTruncated = true
 			case "NextContinuationToken":
 				var raw string
 				if err := dec.DecodeElement(&raw, &t); err != nil {
@@ -352,7 +372,7 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 
 	info, err := os.Stat(walkRoot)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || (walkRoot != root && isNotDirError(err)) {
 			return ListPage{}, nil
 		}
 		return ListPage{}, err
@@ -430,6 +450,10 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 	pageObjs := make([]ObjectEntry, 0, min(maxKeys, len(candidates)-start))
 	truncated := false
 	for i := start; i < len(candidates); i++ {
+		if len(pageObjs) >= maxKeys {
+			truncated = true
+			break
+		}
 		if ctx != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				return ListPage{}, cerr
@@ -442,11 +466,6 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 				continue
 			}
 			return ListPage{}, openErr
-		}
-		if len(pageObjs) == maxKeys {
-			_ = f.Close()
-			truncated = true
-			break
 		}
 		etag, etagErr := b.objectETagFromFile(cand.key, f, fi)
 		_ = f.Close()

@@ -64,6 +64,7 @@ type StreamingPutBackend interface {
 var (
 	_ Backend              = (*HTTPBackend)(nil)
 	_ VerifiedRangeBackend = (*HTTPBackend)(nil)
+	_ GetWithETagBackend   = (*HTTPBackend)(nil)
 	_ ConditionalBackend   = (*HTTPBackend)(nil)
 	_ DeleteBackend        = (*HTTPBackend)(nil)
 	_ StreamingPutBackend  = (*HTTPBackend)(nil)
@@ -71,6 +72,7 @@ var (
 
 	_ Backend              = (*FSBackend)(nil)
 	_ VerifiedRangeBackend = (*FSBackend)(nil)
+	_ GetWithETagBackend   = (*FSBackend)(nil)
 	_ ConditionalBackend   = (*FSBackend)(nil)
 	_ DeleteBackend        = (*FSBackend)(nil)
 	_ StreamingPutBackend  = (*FSBackend)(nil)
@@ -154,6 +156,29 @@ func (e *exactSizeReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (b *HTTPBackend) putHTTPClient() *http.Client {
+	base := b.httpClient()
+	cloned := *base
+	prev := cloned.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req == nil || req.Method != http.MethodPut {
+			method := ""
+			if req != nil {
+				method = req.Method
+			}
+			return fmt.Errorf("objstore: refused method-changing redirect from PUT to %s", method)
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cloned
+}
+
 func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, contentType, condHeader, condValue string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -177,7 +202,7 @@ func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, con
 		req.Header.Set(condHeader, condValue)
 	}
 
-	resp, err := b.httpClient().Do(req)
+	resp, err := b.putHTTPClient().Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -185,6 +210,9 @@ func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, con
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}()
+	if resp.Request != nil && resp.Request.Method != http.MethodPut {
+		return "", fmt.Errorf("objstore: PUT %q unexpectedly redirected to %s (status %d)", key, resp.Request.Method, resp.StatusCode)
+	}
 
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
@@ -265,35 +293,81 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 		}
 	} else {
 		configured := false
-		if rs, ok := r.(io.ReadSeeker); ok {
-			if startPos, seekErr := rs.Seek(0, io.SeekCurrent); seekErr == nil {
+		// When r supports io.ReaderAt (e.g. *os.File on a regular file,
+		// *bytes.Reader, *strings.Reader, *io.SectionReader), build independent
+		// SectionReaders per attempt so concurrent retries (such as S3 Express
+		// 403 session refresh) never rewind/race with an in-flight attempt.
+		if ra, ok := r.(io.ReaderAt); ok {
+			baseOff := int64(0)
+			usable := true
+			if s, isSeeker := r.(io.Seeker); isSeeker {
+				pos, seekErr := s.Seek(0, io.SeekCurrent)
+				if seekErr != nil {
+					// e.g. pipe/socket *os.File: fall through to streaming path.
+					usable = false
+				} else {
+					baseOff = pos
+				}
+			}
+			if usable {
 				if presetHash == "" {
 					if size <= maxStreamingSeekHashBytes {
 						h := sha256.New()
-						n, copyErr := io.Copy(h, io.LimitReader(rs, size))
+						n, copyErr := io.Copy(h, io.NewSectionReader(ra, baseOff, size))
 						if copyErr != nil {
 							return "", copyErr
 						}
 						if n != size {
 							return "", fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
 						}
-						if _, rewindErr := rs.Seek(startPos, io.SeekStart); rewindErr != nil {
-							return "", rewindErr
-						}
 						req.Header.Set("X-Amz-Content-Sha256", hex.EncodeToString(h.Sum(nil)))
 					} else {
 						req.Header.Set("X-Amz-Content-Sha256", unsignedPayloadSHA256)
 					}
 				}
-				req.Body = io.NopCloser(&exactSizeReader{r: rs, remaining: size})
+				newSectionBody := func() io.ReadCloser {
+					return io.NopCloser(&exactSizeReader{
+						r:         io.NewSectionReader(ra, baseOff, size),
+						remaining: size,
+					})
+				}
+				req.Body = newSectionBody()
 				req.ContentLength = size
 				req.GetBody = func() (io.ReadCloser, error) {
-					if _, err := rs.Seek(startPos, io.SeekStart); err != nil {
-						return nil, err
-					}
-					return io.NopCloser(&exactSizeReader{r: rs, remaining: size}), nil
+					return newSectionBody(), nil
 				}
 				configured = true
+			}
+		}
+		if !configured {
+			if rs, ok := r.(io.ReadSeeker); ok {
+				if startPos, seekErr := rs.Seek(0, io.SeekCurrent); seekErr == nil {
+					if presetHash == "" {
+						if size <= maxStreamingSeekHashBytes {
+							h := sha256.New()
+							n, copyErr := io.Copy(h, io.LimitReader(rs, size))
+							if copyErr != nil {
+								return "", copyErr
+							}
+							if n != size {
+								return "", fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
+							}
+							if _, rewindErr := rs.Seek(startPos, io.SeekStart); rewindErr != nil {
+								return "", rewindErr
+							}
+							req.Header.Set("X-Amz-Content-Sha256", hex.EncodeToString(h.Sum(nil)))
+						} else {
+							req.Header.Set("X-Amz-Content-Sha256", unsignedPayloadSHA256)
+						}
+					}
+					// Do not install an unsynchronized rewinding GetBody when r
+					// lacks io.ReaderAt, avoiding data races with an in-flight
+					// transport read loop on early retries.
+					req.Body = io.NopCloser(&exactSizeReader{r: rs, remaining: size})
+					req.ContentLength = size
+					req.GetBody = nil
+					configured = true
+				}
 			}
 		}
 		if !configured {
@@ -306,7 +380,7 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 		}
 	}
 
-	resp, err := b.httpClient().Do(req)
+	resp, err := b.putHTTPClient().Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -314,6 +388,9 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}()
+	if resp.Request != nil && resp.Request.Method != http.MethodPut {
+		return "", fmt.Errorf("objstore: PUT %q unexpectedly redirected to %s (status %d)", key, resp.Request.Method, resp.StatusCode)
+	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		return normalizeETag(resp.Header.Get("ETag")), nil

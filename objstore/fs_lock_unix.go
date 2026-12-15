@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+func isNotDirError(err error) bool {
+	return errors.Is(err, syscall.ENOTDIR)
+}
+
 // openRegularNoBlock opens full without blocking on POSIX FIFOs or special
 // device nodes, verifies it is a regular file via f.Stat(), and returns
 // errFSNonRegular if it is a directory, FIFO, socket, or device.

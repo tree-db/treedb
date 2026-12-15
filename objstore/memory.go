@@ -20,9 +20,9 @@ type memoryObject struct {
 }
 
 // MemoryBackend is a thread-safe in-memory object-storage backend implementing
-// Backend, VerifiedRangeBackend, ConditionalBackend, DeleteBackend,
-// ListBackend, and StreamingPutBackend. All stored and returned byte slices
-// are defensively copied so callers cannot mutate internal state.
+// Backend, VerifiedRangeBackend, GetWithETagBackend, ConditionalBackend,
+// DeleteBackend, ListBackend, and StreamingPutBackend. All stored and returned
+// byte slices are defensively copied so callers cannot mutate internal state.
 type MemoryBackend struct {
 	mu      sync.RWMutex
 	objects map[string]memoryObject
@@ -32,6 +32,7 @@ type MemoryBackend struct {
 var (
 	_ Backend              = (*MemoryBackend)(nil)
 	_ VerifiedRangeBackend = (*MemoryBackend)(nil)
+	_ GetWithETagBackend   = (*MemoryBackend)(nil)
 	_ ConditionalBackend   = (*MemoryBackend)(nil)
 	_ DeleteBackend        = (*MemoryBackend)(nil)
 	_ ListBackend          = (*MemoryBackend)(nil)
@@ -206,11 +207,13 @@ func (b *MemoryBackend) PutReader(ctx context.Context, key string, r io.Reader, 
 
 // Get returns a defensive copy of the object stored at key.
 func (b *MemoryBackend) Get(ctx context.Context, key string) ([]byte, error) {
-	data, _, err := b.getWithETag(ctx, key)
+	data, _, err := b.GetWithETag(ctx, key)
 	return data, err
 }
 
-func (b *MemoryBackend) getWithETag(ctx context.Context, key string) ([]byte, string, error) {
+// GetWithETag returns a defensive copy of the object stored at key together
+// with its ETag atomically under a single read lock.
+func (b *MemoryBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err

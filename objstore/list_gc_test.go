@@ -327,6 +327,49 @@ func TestListBackend_MemoryFSHTTPAndSigV4ListObjectsV2(t *testing.T) {
 		runListBackendSuite(t, "FSBackend", fb, fb)
 	})
 
+	t.Run("FSBackend_FilePrefixENOTDIRAndLazyPage2", func(t *testing.T) {
+		ctx := context.Background()
+		root := t.TempDir()
+		fb, err := objstore.NewFSBackend(root)
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		// Listing beneath a regular file ("a/missing/") hits ENOTDIR on Unix
+		// and must return an empty ListPage cleanly rather than an error.
+		if err := fb.Put(ctx, "a", []byte("regular-file"), "text/plain"); err != nil {
+			t.Fatalf("Put a: %v", err)
+		}
+		emptyPage, err := fb.List(ctx, "a/missing/", "", 10)
+		if err != nil || len(emptyPage.Objects) != 0 || emptyPage.Truncated {
+			t.Fatalf("List under regular file prefix: page=%+v err=%v", emptyPage, err)
+		}
+
+		// Page 1 (maxKeys=1) MUST NOT open page 2's file ("p/b"), so an
+		// unreadable file on page 2 never causes page 1 to fail.
+		if err := fb.Put(ctx, "p/a", []byte("alpha"), "text/plain"); err != nil {
+			t.Fatalf("Put p/a: %v", err)
+		}
+		if err := fb.Put(ctx, "p/b", []byte("bravo"), "text/plain"); err != nil {
+			t.Fatalf("Put p/b: %v", err)
+		}
+		bPath := filepath.Join(root, "p", "b")
+		if err := os.Chmod(bPath, 0o000); err != nil {
+			t.Skipf("chmod 000 unsupported: %v", err)
+		}
+		defer func() { _ = os.Chmod(bPath, 0o644) }()
+		if f, openErr := os.Open(bPath); openErr == nil {
+			_ = f.Close()
+			t.Skip("running with privilege that bypasses chmod 000")
+		}
+		page1, err := fb.List(ctx, "p/", "", 1)
+		if err != nil {
+			t.Fatalf("List page 1 with unreadable page 2 file failed: %v", err)
+		}
+		if len(page1.Objects) != 1 || page1.Objects[0].Key != "p/a" || !page1.Truncated || page1.NextCursor != "p/a" {
+			t.Fatalf("unexpected page 1 result: %+v", page1)
+		}
+	})
+
 	t.Run("FSBackend_SymlinkedRoot", func(t *testing.T) {
 		realRoot := filepath.Join(t.TempDir(), "real-root")
 		if err := os.MkdirAll(realRoot, 0o755); err != nil {
@@ -521,6 +564,66 @@ func TestHTTPBackend_ListObjectsV2_XMLAndLimitEdgeCases(t *testing.T) {
 		}
 		if gotSecondToken != opaqueToken {
 			t.Fatalf("server received continuation-token=%q want %q", gotSecondToken, opaqueToken)
+		}
+	})
+
+	t.Run("StrictIsTruncatedParsing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			body          string
+			wantErr       bool
+			wantTruncated bool
+			wantCursor    string
+		}{
+			{
+				name:    "MalformedValueRejected",
+				body:    `<ListBucketResult><IsTruncated>tru</IsTruncated><NextContinuationToken>tok</NextContinuationToken></ListBucketResult>`,
+				wantErr: true,
+			},
+			{
+				name:          "NumericOneAccepted",
+				body:          `<ListBucketResult><IsTruncated>1</IsTruncated><NextContinuationToken>tok-1</NextContinuationToken></ListBucketResult>`,
+				wantTruncated: true,
+				wantCursor:    "tok-1",
+			},
+			{
+				name:          "NumericZeroAccepted",
+				body:          `<ListBucketResult><IsTruncated>0</IsTruncated></ListBucketResult>`,
+				wantTruncated: false,
+				wantCursor:    "",
+			},
+			{
+				name:    "MissingIsTruncatedWithTokenRejected",
+				body:    `<ListBucketResult><NextContinuationToken>dangling</NextContinuationToken></ListBucketResult>`,
+				wantErr: true,
+			},
+			{
+				name:    "FalseIsTruncatedWithTokenRejected",
+				body:    `<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken>dangling</NextContinuationToken></ListBucketResult>`,
+				wantErr: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+				hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+				page, err := hb.List(ctx, "", "", 10)
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("expected error for %s, got page=%+v", tc.name, page)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error for %s: %v", tc.name, err)
+				}
+				if page.Truncated != tc.wantTruncated || page.NextCursor != tc.wantCursor {
+					t.Fatalf("%s: got truncated=%v cursor=%q want truncated=%v cursor=%q", tc.name, page.Truncated, page.NextCursor, tc.wantTruncated, tc.wantCursor)
+				}
+			})
 		}
 	})
 
@@ -1098,6 +1201,16 @@ func (b *failingToggleBackend) Get(ctx context.Context, key string) ([]byte, err
 		return nil, err
 	}
 	return b.mb.Get(ctx, key)
+}
+
+func (b *failingToggleBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	b.mu.Lock()
+	err := b.failGet
+	b.mu.Unlock()
+	if err != nil {
+		return nil, "", err
+	}
+	return b.mb.GetWithETag(ctx, key)
 }
 
 func (b *failingToggleBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
@@ -1696,6 +1809,91 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 			t.Fatalf("AllowUnfenced=true GC failed: stats=%+v err=%v", stats, err)
 		}
 	})
+
+	// ConditionalBackend without coherent GetWithETagBackend MUST fail closed
+	// in fenced mode (no Stat -> Get -> Stat ABA fallback).
+	t.Run("ConditionalWithoutGetWithETagFailsClosed", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: "nogwe", now: time.Now().UTC()}
+		env.publishSyntheticSnapshot(t, "snap-1", env.now.Add(-1*time.Hour), env.now.Add(-1*time.Hour), nil, nil, true)
+		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
+
+		noGWE := &conditionalWithoutGetWithETagBackend{mb: mb}
+		_, err := objstore.GarbageCollectRemote(ctx, noGWE, "nogwe", objstore.GCOptions{KeepRecentSnapshots: 1})
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("expected ErrUnsupported for ConditionalBackend without GetWithETagBackend, got %v", err)
+		}
+		if !env.exists("objects/aa/deadbeef/orphan.log") {
+			t.Fatal("orphan deleted despite missing GetWithETagBackend")
+		}
+	})
+
+	// Cursor cycle (c1 -> c2 -> c1) in List MUST fail closed with 0 deletions.
+	t.Run("CursorCycleAbortsWithZeroDeletions", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: "cycle", now: time.Now().UTC()}
+		env.publishSyntheticSnapshot(t, "snap-1", env.now.Add(-1*time.Hour), env.now.Add(-1*time.Hour), nil, nil, true)
+		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
+
+		cb := &cursorCycleBackend{MemoryBackend: mb}
+		_, err := objstore.GarbageCollectRemote(ctx, cb, "cycle", objstore.GCOptions{KeepRecentSnapshots: 1})
+		if err == nil || !strings.Contains(err.Error(), "cursor cycle") {
+			t.Fatalf("expected cursor cycle error, got %v", err)
+		}
+		if cb.deleteCalls != 0 || !env.exists("objects/aa/deadbeef/orphan.log") {
+			t.Fatalf("cursor cycle caused deletions (deleteCalls=%d)", cb.deleteCalls)
+		}
+	})
+}
+
+type conditionalWithoutGetWithETagBackend struct {
+	mb *objstore.MemoryBackend
+}
+
+func (b *conditionalWithoutGetWithETagBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.mb.Put(ctx, key, data, ct)
+}
+func (b *conditionalWithoutGetWithETagBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.mb.Get(ctx, key)
+}
+func (b *conditionalWithoutGetWithETagBackend) GetRange(ctx context.Context, key string, off, length int64) ([]byte, error) {
+	return b.mb.GetRange(ctx, key, off, length)
+}
+func (b *conditionalWithoutGetWithETagBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.mb.Stat(ctx, key)
+}
+func (b *conditionalWithoutGetWithETagBackend) Delete(ctx context.Context, key string) error {
+	return b.mb.Delete(ctx, key)
+}
+func (b *conditionalWithoutGetWithETagBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	return b.mb.List(ctx, prefix, cursor, maxKeys)
+}
+func (b *conditionalWithoutGetWithETagBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	return b.mb.PutIfAbsent(ctx, key, data, ct)
+}
+func (b *conditionalWithoutGetWithETagBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return b.mb.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+
+type cursorCycleBackend struct {
+	*objstore.MemoryBackend
+	deleteCalls int
+}
+
+func (b *cursorCycleBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	switch cursor {
+	case "":
+		return objstore.ListPage{Truncated: true, NextCursor: "c1"}, nil
+	case "c1":
+		return objstore.ListPage{Truncated: true, NextCursor: "c2"}, nil
+	default:
+		return objstore.ListPage{Truncated: true, NextCursor: "c1"}, nil
+	}
+}
+
+func (b *cursorCycleBackend) Delete(ctx context.Context, key string) error {
+	b.deleteCalls++
+	return b.MemoryBackend.Delete(ctx, key)
 }
 
 type pausePointerPutBackend struct {
@@ -1851,12 +2049,27 @@ func TestGarbageCollectRemote_GCGenerationPreventsStalePreGCETagReuse(t *testing
 		t.Fatal("timed out waiting for resumed rollback result")
 	}
 
-	// Live pointer must still point cleanly to snap-A.
+	// Live pointer must still point cleanly to snap-A, and snap-B's deleted
+	// versioned manifest must remain absent.
 	rawFinal, _ := mb.Get(ctx, prefix+"/manifest.json")
 	var finalManifest objstore.SnapshotManifest
 	_ = json.Unmarshal(rawFinal, &finalManifest)
 	if finalManifest.SnapshotID != mA.SnapshotID {
 		t.Fatalf("live manifest corrupted by stale rollback: got %q want %q", finalManifest.SnapshotID, mA.SnapshotID)
+	}
+	if env.exists("snapshots/snap-B/manifest.json") {
+		t.Fatal("snapshots/snap-B/manifest.json unexpectedly exists after paused stale rollback")
+	}
+
+	// A post-GC stale rollback holding pre-GC ETag eA that calls
+	// PublishManifestConditional from scratch MUST fail with
+	// ErrPreconditionFailed AND clean up the newly created
+	// snapshots/snap-B/manifest.json so it is never left resurrected!
+	if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mB, eA); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("post-GC stale rollback err=%v, want ErrPreconditionFailed", err)
+	}
+	if env.exists("snapshots/snap-B/manifest.json") {
+		t.Fatal("failed stale rollback resurrected deleted snapshots/snap-B/manifest.json!")
 	}
 }
 

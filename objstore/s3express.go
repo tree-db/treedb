@@ -150,6 +150,11 @@ func NewS3ExpressBackend(cfg S3ExpressConfig, client *http.Client, headers map[s
 	if client != nil {
 		cloned = *client
 	}
+	checkRedirect, err := sameOriginRedirectCheck(resolved.endpointURL, cloned.CheckRedirect)
+	if err != nil {
+		return nil, err
+	}
+	cloned.CheckRedirect = checkRedirect
 	baseRT := cloned.Transport
 	if baseRT == nil {
 		baseRT = http.DefaultTransport

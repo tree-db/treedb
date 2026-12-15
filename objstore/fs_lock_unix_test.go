@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -21,9 +22,12 @@ func TestFSBackend_LiveFlockNeverStolenByAgeAndLockOutsideRoot(t *testing.T) {
 
 	// Simulate an external live process holding flock(LOCK_EX) directly on the
 	// canonical root directory descriptor whose mtime is 2 hours in the past.
-	// Age alone MUST NOT steal the live kernel lock, and changing TMPDIR must
-	// not split-brain locking across processes.
+	// Pre-create the "locked" subdir before backdating canonRoot so PutIfAbsent
+	// does not update canonRoot's mtime while creating its temp file.
 	canonRoot := canonicalFSRoot(root)
+	if err := os.MkdirAll(filepath.Join(canonRoot, "locked"), 0o755); err != nil {
+		t.Fatalf("MkdirAll locked: %v", err)
+	}
 	dirFile, err := os.Open(canonRoot)
 	if err != nil {
 		t.Fatalf("open canonRoot: %v", err)

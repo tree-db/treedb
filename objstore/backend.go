@@ -167,19 +167,22 @@ func (b *HTTPBackend) Delete(ctx context.Context, key string) error {
 	return fmt.Errorf("objstore: DELETE %q failed with status %d", key, resp.StatusCode)
 }
 
-// getWithETagBackend is an internal interface implemented by backends that can
-// return an object's bytes and ETag coherently from a single read operation.
-type getWithETagBackend interface {
-	getWithETag(ctx context.Context, key string) (data []byte, etag string, err error)
+// GetWithETagBackend is an optional Backend extension implemented by backends
+// that return an object's bytes and ETag coherently from a single read
+// operation, eliminating Stat -> Get -> Stat ABA windows.
+type GetWithETagBackend interface {
+	GetWithETag(ctx context.Context, key string) (data []byte, etag string, err error)
 }
 
 // Get downloads the full object at key.
 func (b *HTTPBackend) Get(ctx context.Context, key string) ([]byte, error) {
-	data, _, err := b.getWithETag(ctx, key)
+	data, _, err := b.GetWithETag(ctx, key)
 	return data, err
 }
 
-func (b *HTTPBackend) getWithETag(ctx context.Context, key string) ([]byte, string, error) {
+// GetWithETag downloads key and returns its bytes together with the normalized
+// ETag header from the same HTTP GET response.
+func (b *HTTPBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -374,9 +377,12 @@ func parseContentRange(header string) (start, end, total int64, err error) {
 	return start, end, total, nil
 }
 
-// FSBackend implements Backend, VerifiedRangeBackend, ConditionalBackend,
-// DeleteBackend, ListBackend, and StreamingPutBackend backed by a local
-// filesystem directory (useful for tests, staging, and local mirrors).
+// FSBackend implements Backend, VerifiedRangeBackend, GetWithETagBackend,
+// ConditionalBackend, DeleteBackend, ListBackend, and StreamingPutBackend
+// backed by a local filesystem directory (useful for tests, staging, and local
+// mirrors). FSBackend targets local POSIX and Windows filesystems; it is not
+// intended for multi-client NFS or network mounts where kernel directory
+// flock(2) is local to a single host.
 type FSBackend struct {
 	Root string
 
@@ -680,7 +686,9 @@ func (b *FSBackend) Get(ctx context.Context, key string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-func (b *FSBackend) getWithETag(ctx context.Context, key string) ([]byte, string, error) {
+// GetWithETag reads key and computes its quoted SHA-256 ETag from the same
+// open regular file descriptor.
+func (b *FSBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
@@ -741,13 +749,47 @@ func (b *FSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	}, nil
 }
 
-// GetRange reads [offset, offset+length) from key.
+// GetRange reads [offset, offset+length) directly from key without computing
+// a full-file SHA-256 ETag hash.
 func (b *FSBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
-	res, err := b.GetRangeVerified(ctx, key, offset, length, -1, "")
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if offset < 0 || length <= 0 {
+		return nil, fmt.Errorf("objstore: invalid range offset=%d length=%d", offset, length)
+	}
+	full, err := b.resolvePath(key)
 	if err != nil {
 		return nil, err
 	}
-	return res.Data, nil
+	f, info, err := openRegularNoBlock(full)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, key)
+		}
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	size := info.Size()
+	if offset >= size {
+		return nil, fmt.Errorf("%w: offset %d >= size %d for %q", ErrRemoteSnapshotStale, offset, size, key)
+	}
+	avail := size - offset
+	want := length
+	if want > avail {
+		want = avail
+	}
+	buf := make([]byte, want)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if int64(n) != want {
+		return nil, fmt.Errorf("%w: short read %d != %d for %q", ErrRemoteSnapshotStale, n, want, key)
+	}
+	return buf, nil
 }
 
 // Delete removes key from the local filesystem backend. Missing objects are
@@ -804,18 +846,18 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	}
 	defer func() { _ = f.Close() }()
 	size := info.Size()
+	if expectedSize >= 0 && size != expectedSize {
+		return RangeResponse{}, fmt.Errorf("%w: size %d != expected %d for %q", ErrRemoteSnapshotStale, size, expectedSize, key)
+	}
+	if offset >= size {
+		return RangeResponse{}, fmt.Errorf("%w: offset %d >= size %d for %q", ErrRemoteSnapshotStale, offset, size, key)
+	}
 	etag, err := b.objectETagFromFile(cleanKey, f, info)
 	if err != nil {
 		return RangeResponse{}, err
 	}
-	if expectedSize >= 0 && size != expectedSize {
-		return RangeResponse{}, fmt.Errorf("%w: size %d != expected %d for %q", ErrRemoteSnapshotStale, size, expectedSize, key)
-	}
 	if expectedETag != "" && !etagsMatch(etag, expectedETag) {
 		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, etag, expectedETag, key)
-	}
-	if offset >= size {
-		return RangeResponse{}, fmt.Errorf("%w: offset %d >= size %d for %q", ErrRemoteSnapshotStale, offset, size, key)
 	}
 	avail := size - offset
 	want := length

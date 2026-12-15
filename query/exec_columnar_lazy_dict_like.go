@@ -1,0 +1,600 @@
+package query
+
+import (
+	"bytes"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"treedb.dev/collections"
+)
+
+// ============================================================================
+// Cheap-Predicate-First + Lazy 3-State Dict-LIKE Evaluation
+// ============================================================================
+//
+// When a columnar fast filter combines cheap predicate(s) (integer comparisons,
+// non-LIKE dictionary comparisons such as `SearchPhrase <> ''` or `col = 'x'`)
+// with expensive substring dictionary `LIKE` / `NOT LIKE` predicate(s) on
+// high-cardinality dictionaries (`dictLen >= lazyDictLikeMinDictLen`), eagerly
+// scanning 100% of every part's dictionary wastes gigabytes of string scans on
+// dictionary entries that never appear in any row surviving the cheap filter.
+//
+// Instead, `columnarLazyDictLikeCache` maintains a per-worker, per-part 3-state
+// lookup table per LIKE predicate:
+//
+//   0 = untested, 1 = false, 2 = true
+//
+// Execution on each granule:
+//   1. Evaluate all active cheap predicates first into `matched []int`.
+//      If `len(matched) == 0`, return immediately with zero LIKE work.
+//   2. Order active expensive dict-LIKE predicates with positive `LIKE` ahead
+//      of negated `NOT LIKE` so selective positive predicates prune `matched`
+//      before testing less-selective negated predicates.
+//   3. For each active expensive dict-LIKE predicate:
+//      - If `dictLen >= lazyDictLikeMinDictLen`, `len(matched)*4 < dictLen`,
+//        and cumulative lazy tests in this part are `<= dictLen/2`:
+//        test ONLY `codes[r]` for `r ∈ matched`, caching each verdict in the
+//        per-part 3-state LUT so every touched dict code is tested at most
+//        once per part.
+//      - Otherwise (small dict, high-selectivity granule, or cumulative lazy
+//        tests exceeding `dictLen/2`), seamlessly promote to eager full-dict
+//        evaluation (`buildDictPredLUT`) so high-selectivity queries never
+//        regress.
+
+const (
+	lazyDictLikeMinDictLen = 2048
+	lazyDictLUTPoolMaxCap  = 4 << 20 // 4 MiB max pooled LUT capacity
+
+	lazyDictStateUntested uint8 = 0
+	lazyDictStateFalse    uint8 = 1
+	lazyDictStateTrue     uint8 = 2
+)
+
+var (
+	// Internal test/benchmark hooks (unexported).
+	lazyDictLikeForceDisable   atomic.Bool
+	lazyDictLikeLazyHits       atomic.Int64
+	lazyDictLikeEagerFallbacks atomic.Int64
+	lazyDictLikeCodesTested    atomic.Int64
+)
+
+type lazyDictLUTBuf struct {
+	b []uint8
+}
+
+var lazyDictLUTPool sync.Pool
+
+func acquireLazyDictLUT(n int, zero bool) []uint8 {
+	if p := lazyDictLUTPool.Get(); p != nil {
+		holder := p.(*lazyDictLUTBuf)
+		if cap(holder.b) >= n {
+			b := holder.b[:n]
+			if zero {
+				clear(b)
+			}
+			return b
+		}
+	}
+	return make([]uint8, n)
+}
+
+func releaseLazyDictLUT(b []uint8) {
+	if cap(b) == 0 || cap(b) > lazyDictLUTPoolMaxCap {
+		return
+	}
+	lazyDictLUTPool.Put(&lazyDictLUTBuf{b: b[:0]})
+}
+
+// isExpensiveDictLikePred reports whether p is a dictionary LIKE / NOT LIKE /
+// multi-LIKE predicate that scans dictionary string contents.
+func isExpensiveDictLikePred(p *columnarFastPred) bool {
+	if p.kind == colPredDictMultiLike {
+		return true
+	}
+	if p.kind == colPredDictLike {
+		return p.likeFast != likeFastMatchAll || p.caseInsensitive
+	}
+	return false
+}
+
+// fastFilterHasCheapAndExpensiveDictLike reports whether preds contains at
+// least one cheap (non-LIKE) predicate AND at least one expensive dict-LIKE
+// predicate.
+func fastFilterHasCheapAndExpensiveDictLike(preds []columnarFastPred) bool {
+	if len(preds) < 2 {
+		return false
+	}
+	hasCheap := false
+	hasLike := false
+	for i := range preds {
+		if isExpensiveDictLikePred(&preds[i]) {
+			hasLike = true
+		} else {
+			hasCheap = true
+		}
+		if hasCheap && hasLike {
+			return true
+		}
+	}
+	return false
+}
+
+type lazyDictPredSlot struct {
+	partIdx    int
+	gen        uint64
+	partID     uint64
+	dictLen    int
+	valid      bool
+	eager      bool
+	impossible bool
+	evaluated  int
+	lut        []uint8
+}
+
+func (s *lazyDictPredSlot) matchesPart(canCache bool, batch *collections.ProjectedColumnBatch, dLen int) bool {
+	return canCache && s.valid &&
+		s.partIdx == batch.PartIdx &&
+		s.gen == batch.Generation &&
+		s.partID == batch.PartID &&
+		s.dictLen == dLen
+}
+
+func (s *lazyDictPredSlot) ensureLUT(dLen int, zero bool) []uint8 {
+	if cap(s.lut) >= dLen {
+		s.lut = s.lut[:dLen]
+		if zero {
+			clear(s.lut)
+		}
+		return s.lut
+	}
+	if cap(s.lut) > 0 {
+		releaseLazyDictLUT(s.lut)
+	}
+	s.lut = acquireLazyDictLUT(dLen, zero)
+	return s.lut
+}
+
+// columnarLazyDictLikeCache holds per-worker, per-part cached LUTs (eager 0/1
+// for cheap dict predicates and 3-state lazy or promoted eager 0/1 for
+// expensive dict LIKE predicates) reused across granules of the same part.
+type columnarLazyDictLikeCache struct {
+	slots      []lazyDictPredSlot
+	cheapLUTs  [][]uint8
+	cheapOrder []int
+	likeOrder  []int
+}
+
+func (c *columnarLazyDictLikeCache) reset() {
+	for i := range c.slots {
+		c.slots[i].valid = false
+		c.slots[i].eager = false
+		c.slots[i].impossible = false
+		c.slots[i].evaluated = 0
+		c.slots[i].dictLen = 0
+	}
+}
+
+func (c *columnarLazyDictLikeCache) release() {
+	for i := range c.slots {
+		if cap(c.slots[i].lut) > 0 {
+			releaseLazyDictLUT(c.slots[i].lut)
+			c.slots[i].lut = nil
+		}
+		c.slots[i] = lazyDictPredSlot{}
+	}
+	c.slots = c.slots[:0]
+	clear(c.cheapLUTs)
+	c.cheapLUTs = c.cheapLUTs[:0]
+	c.cheapOrder = c.cheapOrder[:0]
+	c.likeOrder = c.likeOrder[:0]
+}
+
+func (c *columnarLazyDictLikeCache) ensurePredCapacity(n int) {
+	if len(c.slots) < n {
+		next := make([]lazyDictPredSlot, n)
+		copy(next, c.slots)
+		c.slots = next
+	}
+	if cap(c.cheapLUTs) < n {
+		c.cheapLUTs = make([][]uint8, n)
+	} else {
+		c.cheapLUTs = c.cheapLUTs[:n]
+	}
+}
+
+// evalFilter evaluates preds on batch using cheap-predicate-first filtering and
+// per-part 3-state lazy dict-LIKE evaluation on surviving rows. Returns
+// (matched, true) on success, or (nil, false) when batch fails fast-filter
+// validation so the caller can fall back to general expression evaluation.
+func (c *columnarLazyDictLikeCache) evalFilter(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	dstRows []int,
+	semantics NullSemantics,
+) ([]int, bool) {
+	if batch.Rows == 0 {
+		return dstRows[:0], true
+	}
+	if !validateDictFilterBatch(batch, preds, semantics) {
+		return nil, false
+	}
+
+	c.ensurePredCapacity(len(preds))
+	c.cheapOrder = c.cheapOrder[:0]
+	c.likeOrder = c.likeOrder[:0]
+
+	hasZoneMask := batch.AlwaysTrueZoneMask != 0 || len(batch.AlwaysTrueZonePreds) > 0
+	for i := range preds {
+		p := &preds[i]
+		if hasZoneMask && fastPredAlwaysTrue(batch, p, semantics) {
+			continue
+		}
+		if isExpensiveDictLikePred(p) {
+			c.likeOrder = append(c.likeOrder, i)
+		} else {
+			c.cheapOrder = append(c.cheapOrder, i)
+		}
+	}
+
+	if len(c.cheapOrder) == 0 && len(c.likeOrder) == 0 {
+		return fillAllVisibleRowIndices(batch, dstRows), true
+	}
+
+	canCachePart := batch.Generation != 0 || batch.PartID != 0
+
+	// If zone maps proved all cheap predicates always-true on this granule,
+	// evaluate the remaining LIKE predicates eagerly (still reusing per-part LUTs).
+	if len(c.cheapOrder) == 0 {
+		for _, pi := range c.likeOrder {
+			p := &preds[pi]
+			col := &batch.Columns[p.slotIdx]
+			dLen := dictColumnLen(col)
+			if dLen == 0 {
+				return dstRows[:0], true
+			}
+			slot := &c.slots[pi]
+			if !slot.matchesPart(canCachePart, batch, dLen) || !slot.eager {
+				lut := slot.ensureLUT(dLen, false)
+				hits := buildDictPredLUT(col, p, lut)
+				slot.partIdx = batch.PartIdx
+				slot.gen = batch.Generation
+				slot.partID = batch.PartID
+				slot.dictLen = dLen
+				slot.valid = canCachePart
+				slot.eager = true
+				slot.impossible = hits == 0
+				slot.evaluated = dLen
+				lazyDictLikeEagerFallbacks.Add(1)
+			}
+			if slot.impossible {
+				return dstRows[:0], true
+			}
+			c.cheapLUTs[pi] = slot.lut
+		}
+		return evalColumnarDictFilterMaskWithLUTs(batch, preds, c.cheapLUTs, c.likeOrder, dstRows[:0]), true
+	}
+
+	// Step 1: Build/reuse eager LUTs for cheap dictionary predicates and select
+	// the most selective cheap predicate first.
+	bestCheapDictPos := -1
+	bestCheapDictRatio := 2.0
+	for oi, pi := range c.cheapOrder {
+		p := &preds[pi]
+		if !isDictPredKind(p.kind) {
+			continue
+		}
+		col := &batch.Columns[p.slotIdx]
+		dLen := dictColumnLen(col)
+		if dLen == 0 {
+			return dstRows[:0], true
+		}
+		slot := &c.slots[pi]
+		if !slot.matchesPart(canCachePart, batch, dLen) || !slot.eager {
+			lut := slot.ensureLUT(dLen, false)
+			hits := buildDictPredLUT(col, p, lut)
+			slot.partIdx = batch.PartIdx
+			slot.gen = batch.Generation
+			slot.partID = batch.PartID
+			slot.dictLen = dLen
+			slot.valid = canCachePart
+			slot.eager = true
+			slot.impossible = hits == 0
+			slot.evaluated = hits
+		}
+		if slot.impossible {
+			return dstRows[:0], true
+		}
+		c.cheapLUTs[pi] = slot.lut
+		if len(c.cheapOrder) > 1 {
+			ratio := float64(slot.evaluated) / float64(dLen)
+			if ratio < bestCheapDictRatio {
+				bestCheapDictRatio = ratio
+				bestCheapDictPos = oi
+			}
+		}
+	}
+	if len(c.cheapOrder) > 1 && bestCheapDictPos > 0 {
+		if isDictPredKind(preds[c.cheapOrder[0]].kind) || bestCheapDictRatio <= 0.25 {
+			c.cheapOrder[0], c.cheapOrder[bestCheapDictPos] = c.cheapOrder[bestCheapDictPos], c.cheapOrder[0]
+		}
+	}
+
+	// Evaluate all cheap predicates first into matched.
+	matched := evalColumnarDictFilterMaskWithLUTs(batch, preds, c.cheapLUTs, c.cheapOrder, dstRows[:0])
+	if len(matched) == 0 || len(c.likeOrder) == 0 {
+		return matched, true
+	}
+
+	// Step 2: Order expensive dict-LIKE predicates with positive LIKE ahead of
+	// negated NOT LIKE so selective positive predicates prune `matched` first
+	// (e.g., Q22: `Title LIKE '%Google%'` before `URL NOT LIKE '%.google.%'`).
+	if len(c.likeOrder) > 1 {
+		pos := 0
+		for i := 0; i < len(c.likeOrder); i++ {
+			if !preds[c.likeOrder[i]].negated {
+				if i != pos {
+					c.likeOrder[pos], c.likeOrder[i] = c.likeOrder[i], c.likeOrder[pos]
+				}
+				pos++
+			}
+		}
+	}
+
+	// Step 3: Refine `matched` in-place through each expensive dict-LIKE
+	// predicate using per-part 3-state lazy evaluation with seamless eager
+	// fallback.
+	for _, pi := range c.likeOrder {
+		if len(matched) == 0 {
+			break
+		}
+		p := &preds[pi]
+		col := &batch.Columns[p.slotIdx]
+		dLen := dictColumnLen(col)
+		if dLen == 0 {
+			return matched[:0], true
+		}
+		slot := &c.slots[pi]
+		samePart := slot.matchesPart(canCachePart, batch, dLen)
+
+		if samePart && slot.eager {
+			if slot.impossible {
+				return matched[:0], true
+			}
+			matched = filterMatchedByEagerDictLUT(col, slot.lut, matched)
+			continue
+		}
+
+		// Decide whether to stay/start in lazy 3-state mode or use/promote to
+		// eager full-dict evaluation.
+		wantLazy := dLen >= lazyDictLikeMinDictLen && len(matched)*4 < dLen
+		if samePart && slot.evaluated > dLen/2 {
+			wantLazy = false
+		}
+
+		if !wantLazy {
+			lut := slot.ensureLUT(dLen, false)
+			hits := buildDictPredLUT(col, p, lut)
+			slot.partIdx = batch.PartIdx
+			slot.gen = batch.Generation
+			slot.partID = batch.PartID
+			slot.dictLen = dLen
+			slot.valid = canCachePart
+			slot.eager = true
+			slot.impossible = hits == 0
+			slot.evaluated = dLen
+			lazyDictLikeEagerFallbacks.Add(1)
+			if hits == 0 {
+				return matched[:0], true
+			}
+			matched = filterMatchedByEagerDictLUT(col, lut, matched)
+			continue
+		}
+
+		var lut []uint8
+		if !samePart {
+			lut = slot.ensureLUT(dLen, true)
+			slot.partIdx = batch.PartIdx
+			slot.gen = batch.Generation
+			slot.partID = batch.PartID
+			slot.dictLen = dLen
+			slot.valid = canCachePart
+			slot.eager = false
+			slot.impossible = false
+			slot.evaluated = 0
+		} else {
+			lut = slot.lut
+		}
+
+		var newlyTested int
+		matched, newlyTested = filterMatchedByLazyDictLike(col, p, lut, matched)
+		slot.evaluated += newlyTested
+		lazyDictLikeLazyHits.Add(1)
+		if newlyTested > 0 {
+			lazyDictLikeCodesTested.Add(int64(newlyTested))
+		}
+	}
+
+	return matched, true
+}
+
+func filterMatchedByEagerDictLUT(col *collections.ProjectedColumnSlice, lut []uint8, matched []int) []int {
+	codes := col.DictCodes
+	uLutLen := uint64(len(lut))
+	nullable := col.Valid != nil || col.Missing != nil
+	w := 0
+	if !nullable {
+		for _, r := range matched {
+			c := codes[r]
+			if uint64(c) < uLutLen && lut[c] != 0 {
+				matched[w] = r
+				w++
+			}
+		}
+	} else {
+		for _, r := range matched {
+			if columnarRowIsNullOrMissing(col, r) {
+				continue
+			}
+			c := codes[r]
+			if uint64(c) < uLutLen && lut[c] != 0 {
+				matched[w] = r
+				w++
+			}
+		}
+	}
+	return matched[:w]
+}
+
+// filterMatchedByLazyDictLike filters `matched` in-place against dict LIKE or
+// MultiLike predicate p, caching per-code verdicts in the 3-state LUT
+// (0=untested, 1=false, 2=true). Returns the compacted `matched` slice and the
+// count of newly evaluated dictionary entries.
+func filterMatchedByLazyDictLike(
+	col *collections.ProjectedColumnSlice,
+	p *columnarFastPred,
+	lut []uint8,
+	matched []int,
+) ([]int, int) {
+	codes := col.DictCodes
+	dLen := len(lut)
+	uLen := uint64(dLen)
+	nullable := col.Valid != nil || col.Missing != nil
+	w := 0
+	tested := 0
+
+	// Hottest fast path: contiguous DictArena+DictOffsets with case-sensitive
+	// substring LIKE '%needle%' or NOT LIKE '%needle%' on non-nullable column.
+	if p.kind == colPredDictLike && !p.caseInsensitive && p.likeFast == likeFastContains && len(col.DictOffsets) == dLen+1 {
+		arena := col.DictArena
+		offs := col.DictOffsets
+		needle := p.likeNeedle
+		neg := p.negated
+		if !nullable {
+			for _, r := range matched {
+				c := codes[r]
+				if uint64(c) >= uLen {
+					continue
+				}
+				st := lut[c]
+				if st == lazyDictStateUntested {
+					m := bytes.Contains(arena[offs[c]:offs[c+1]], needle)
+					if neg {
+						m = !m
+					}
+					tested++
+					if m {
+						lut[c] = lazyDictStateTrue
+						matched[w] = r
+						w++
+					} else {
+						lut[c] = lazyDictStateFalse
+					}
+				} else if st == lazyDictStateTrue {
+					matched[w] = r
+					w++
+				}
+			}
+			return matched[:w], tested
+		}
+		for _, r := range matched {
+			if columnarRowIsNullOrMissing(col, r) {
+				continue
+			}
+			c := codes[r]
+			if uint64(c) >= uLen {
+				continue
+			}
+			st := lut[c]
+			if st == lazyDictStateUntested {
+				m := bytes.Contains(arena[offs[c]:offs[c+1]], needle)
+				if neg {
+					m = !m
+				}
+				tested++
+				if m {
+					lut[c] = lazyDictStateTrue
+					matched[w] = r
+					w++
+				} else {
+					lut[c] = lazyDictStateFalse
+				}
+			} else if st == lazyDictStateTrue {
+				matched[w] = r
+				w++
+			}
+		}
+		return matched[:w], tested
+	}
+
+	// General lazy path: supports DictOffsets, DictBytes, Dict ([]string),
+	// ILIKE, general LIKE patterns, prefix/suffix/exact, and colPredDictMultiLike.
+	hasOffsets := len(col.DictOffsets) == dLen+1
+	hasDictBytes := col.DictBytes != nil
+	arena := col.DictArena
+	offs := col.DictOffsets
+	dictBytes := col.DictBytes
+	dictStrs := col.Dict
+
+	for _, r := range matched {
+		if nullable && columnarRowIsNullOrMissing(col, r) {
+			continue
+		}
+		c := codes[r]
+		if uint64(c) >= uLen {
+			continue
+		}
+		st := lut[c]
+		if st == lazyDictStateUntested {
+			var b []byte
+			if hasOffsets {
+				b = arena[offs[c]:offs[c+1]]
+			} else if hasDictBytes {
+				b = dictBytes[c]
+			} else {
+				s := dictStrs[c]
+				if len(s) > 0 {
+					b = unsafe.Slice(unsafe.StringData(s), len(s))
+				}
+			}
+			var m bool
+			if p.kind == colPredDictMultiLike {
+				if p.ac != nil && len(p.ac.nodes) > 0 {
+					nodes := p.ac.nodes
+					state := int32(0)
+					m = nodes[0].match
+					for i := 0; i < len(b) && !m; i++ {
+						state = nodes[state].next[b[i]]
+						if nodes[state].match {
+							m = true
+						}
+					}
+				} else {
+					for _, needle := range p.acNeedles {
+						if bytes.Contains(b, needle) {
+							m = true
+							break
+						}
+					}
+				}
+				if p.negated {
+					m = !m
+				}
+			} else {
+				m = evalDictLikeEntry(b, p)
+			}
+			tested++
+			if m {
+				lut[c] = lazyDictStateTrue
+				matched[w] = r
+				w++
+			} else {
+				lut[c] = lazyDictStateFalse
+			}
+		} else if st == lazyDictStateTrue {
+			matched[w] = r
+			w++
+		}
+	}
+	return matched[:w], tested
+}

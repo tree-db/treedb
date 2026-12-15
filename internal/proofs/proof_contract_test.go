@@ -407,6 +407,33 @@ func stripLeanComments(src string) string {
 				}
 				out.WriteByte(src[i])
 				i++
+			} else if src[i] == 'r' && !isPrecededByLeanIdentChar(src, i) {
+				if hashes, ok := leanRawStringOpen(src[i:]); ok {
+					openLen := 1 + hashes + 1 // 'r' + k*'#' + '"'
+					for k := 0; k < openLen; k++ {
+						out.WriteByte(' ')
+					}
+					i += openLen
+					for i < len(src) {
+						if src[i] == '"' && hasExactHashes(src[i+1:], hashes) {
+							closeLen := 1 + hashes
+							for k := 0; k < closeLen; k++ {
+								out.WriteByte(' ')
+							}
+							i += closeLen
+							break
+						}
+						if src[i] == '\n' {
+							out.WriteByte('\n')
+						} else {
+							out.WriteByte(' ')
+						}
+						i++
+					}
+					continue
+				}
+				out.WriteByte(src[i])
+				i++
 			} else if src[i] == '"' {
 				inStr = true
 				out.WriteByte(' ')
@@ -418,6 +445,34 @@ func stripLeanComments(src string) string {
 		}
 	}
 	return out.String()
+}
+
+// leanRawStringOpen checks whether s starts with a Lean raw string opener
+// r#*" (r followed by k >= 0 '#' characters and '"') and returns k.
+func leanRawStringOpen(s string) (int, bool) {
+	if len(s) < 2 || s[0] != 'r' {
+		return 0, false
+	}
+	j := 1
+	for j < len(s) && s[j] == '#' {
+		j++
+	}
+	if j < len(s) && s[j] == '"' {
+		return j - 1, true
+	}
+	return 0, false
+}
+
+func hasExactHashes(s string, count int) bool {
+	if len(s) < count {
+		return false
+	}
+	for i := 0; i < count; i++ {
+		if s[i] != '#' {
+			return false
+		}
+	}
+	return true
 }
 
 // isPrecededByLeanIdentChar reports whether the byte at index i is immediately

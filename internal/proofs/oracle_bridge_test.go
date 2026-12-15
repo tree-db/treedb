@@ -462,7 +462,26 @@ end TreeDBProofs
 		t.Fatalf("expected contract guard to handle #check'\"' before theorem: %v", err)
 	}
 
-	// 11. Missing or empty contracts directory must fail closed.
+	// 11. Lean raw string literals (r#"..."#) containing embedded quotes, theorem, and #print axioms
+	// must not spoof contracts.
+	leanRawStringSpoof := `namespace TreeDBProofs
+def rawSpoof : String := r#" "
+theorem ghost : True := trivial
+#print axioms TreeDBProofs.ghost
+"#
+end TreeDBProofs
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanRawStringSpoof), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ghostContract := validContract
+	ghostContract.Theorems = []string{"TreeDBProofs.ghost"}
+	writeContract(ghostContract)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to ignore theorem/#print axioms inside Lean raw string literal")
+	}
+
+	// 12. Missing or empty contracts directory must fail closed.
 	if err := verifyProofContracts(root, filepath.Join(root, "does-not-exist-contracts")); err == nil {
 		t.Fatalf("expected contract guard to fail closed on missing contracts directory")
 	}
@@ -812,6 +831,35 @@ func TestOracleBridgeTimeoutDuringLargeWrite(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("write timeout took too long: %v (want < 2s)", elapsed)
+	}
+}
+
+type discardWriteCloser struct{}
+
+func (discardWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (discardWriteCloser) Close() error                { return nil }
+
+func TestOracleBridgeCallRawResultPresence(t *testing.T) {
+	c := &OracleClient{
+		stdin:   discardWriteCloser{},
+		respCh:  make(chan readLineResult, 2),
+		timeout: time.Second,
+	}
+
+	// 1. ok=true with omitted 'result' field must be rejected.
+	c.respCh <- readLineResult{line: []byte(`{"id":1,"ok":true}`)}
+	if _, err := c.CallRaw("ping", "", json.RawMessage(`{}`)); err == nil || !strings.Contains(err.Error(), "missing required 'result'") {
+		t.Fatalf("expected missing-result error for {\"id\":1,\"ok\":true}, got: %v", err)
+	}
+
+	// 2. ok=true with explicit '"result": null' must be accepted.
+	c.respCh <- readLineResult{line: []byte(`{"id":2,"ok":true,"result":null}`)}
+	got, err := c.CallRaw("ping", "", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("expected explicit null result to be accepted, got error: %v", err)
+	}
+	if string(got) != "null" {
+		t.Fatalf("expected result \"null\", got %q", string(got))
 	}
 }
 

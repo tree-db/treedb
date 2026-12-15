@@ -308,6 +308,9 @@ func (c *OracleClient) CallRaw(domain, op string, payload json.RawMessage) (json
 	if !resp.OK {
 		return nil, fmt.Errorf("lean oracle error (domain=%s op=%s): %s", domain, op, resp.Error)
 	}
+	if len(bytes.TrimSpace(resp.Result)) == 0 {
+		return nil, fmt.Errorf("lean oracle response missing required 'result' field (domain=%s op=%s)", domain, op)
+	}
 	return resp.Result, nil
 }
 

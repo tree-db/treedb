@@ -102,7 +102,7 @@ func TestColumnBlockCache_W12_MemoryLimitAdaptiveShedding(t *testing.T) {
 
 	makeGran := func(seed int64) *columnBlockCachedGranule {
 		vals := make([]int64, 16384) // 128 KiB
-		vals[0] = seed
+		vals[0] = (int64(1) << 40) + seed
 		return newColumnBlockCachedInt64Granule(vals, nil, nil)
 	}
 
@@ -285,7 +285,7 @@ func TestColumnBlockCache_W12_PartColZeroCopyAndParity(t *testing.T) {
 	rows := make([]typedColumnAdapterRow, totalRows)
 	for i := range rows {
 		vals := map[string]columnDeclaredValue{
-			"id":    {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i * 11)},
+			"id":    {Type: ColumnStoreValueInt64, Present: true, Int64: (int64(1) << 40) + int64(i*11)},
 			"score": {Type: ColumnStoreValueDouble, Present: true, Double: float64(i) * 0.125},
 			"flag":  {Type: ColumnStoreValueBool, Present: true, Bool: i%3 == 0},
 			"url":   {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("https://partcol.example/u/%04d", i%317)},
@@ -541,7 +541,7 @@ func TestColumnBlockCache_W12_EvictBytesSkipDictFallback4Shards(t *testing.T) {
 	// Fill the remaining budget using granules placed strictly in OTHER shards.
 	fillGranule := func(idx int) *columnBlockCachedGranule {
 		g := make([]int64, 4096) // 32 KiB
-		g[0] = int64(idx)
+		g[0] = (int64(1) << 40) + int64(idx)
 		return newColumnBlockCachedInt64Granule(g, nil, nil)
 	}
 	filled := 0
@@ -565,7 +565,7 @@ func TestColumnBlockCache_W12_EvictBytesSkipDictFallback4Shards(t *testing.T) {
 	}
 	// Top off remaining budget without triggering eviction so extraBytes (16 KiB)
 	// strictly requires eviction from non-protected shards.
-	for pad := 0; pad < 200 && cache.Stats().UsedBytes+4300 < maxBytes; pad++ {
+	for pad := 0; pad < 200 && cache.Stats().UsedBytes+4500 < maxBytes; pad++ {
 		gk := columnBlockCompactKey{
 			part:       compactTarget,
 			colID:      cache.internCol("pad"),
@@ -576,6 +576,7 @@ func TestColumnBlockCache_W12_EvictBytesSkipDictFallback4Shards(t *testing.T) {
 			continue
 		}
 		vals := make([]int64, 512) // 4224 B incl. overhead
+		vals[0] = int64(1) << 40
 		if !cache.putGranuleCompact(gk, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
 			t.Fatalf("pad putGranuleCompact(%d) failed", pad)
 		}
@@ -652,7 +653,7 @@ func TestColumnBlockCache_W12_ZeroCopyScanChecksMemoryPressure(t *testing.T) {
 	for i := 0; i < 64; i++ {
 		cpk := i5BlockCachePartKey("/tmp/w12_zc_mem", "ns", uint32(100+i), 0)
 		vals := make([]int64, 16384) // 128 KiB
-		vals[0] = int64(i)
+		vals[0] = (int64(1) << 40) + int64(i)
 		if !cache.putGranule(cpk, "cold_num", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
 			t.Fatalf("put cold granule %d failed", i)
 		}
@@ -705,10 +706,16 @@ func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testin
 	cache.memLimitFn = func() int64 { return 20 << 20 }
 	cache.memUsageFn = func() (int64, uint64, bool) { return 18 << 20, 1, true }
 
+	makeWideGranule := func(n int) *columnBlockCachedGranule {
+		vals := make([]int64, n)
+		if n > 0 {
+			vals[0] = int64(1) << 40
+		}
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
 	for i := 0; i < 2; i++ {
 		pk := i5BlockCachePartKey("/tmp/w12_floor", "ns", uint32(i+1), 0)
-		vals := make([]int64, (3<<20)/8) // 3 MiB
-		if !cache.putGranule(pk, "big", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+		if !cache.putGranule(pk, "big", 0, makeWideGranule((3<<20)/8)) {
 			t.Fatalf("putGranule %d failed", i)
 		}
 	}
@@ -727,7 +734,7 @@ func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testin
 		defer c2.Close()
 
 		pkBig := i5BlockCachePartKey("/tmp/w12_skip", "ns", 1, 0)
-		if !c2.putGranule(pkBig, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (180<<10)/8), nil, nil)) {
+		if !c2.putGranule(pkBig, "c", 0, makeWideGranule((180<<10)/8)) {
 			t.Fatalf("put big failed")
 		}
 		// Find which shard holds pkBig so pkSmall lands in the exact same shard.
@@ -752,7 +759,7 @@ func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testin
 				break
 			}
 		}
-		if !c2.putGranule(pkSmall, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (30<<10)/8), nil, nil)) {
+		if !c2.putGranule(pkSmall, "c", 0, makeWideGranule((30<<10)/8)) {
 			t.Fatalf("put small failed")
 		}
 		// Populate newer oversized (> 44 KiB) entries in other shards so the
@@ -769,7 +776,7 @@ func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testin
 				continue
 			}
 			otherShardsSeen[si] = true
-			if !c2.putGranule(pk, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (64<<10)/8), nil, nil)) {
+			if !c2.putGranule(pk, "c", 0, makeWideGranule((64<<10)/8)) {
 				t.Fatalf("put other shard %d failed", si)
 			}
 		}
@@ -793,10 +800,10 @@ func TestColumnBlockCache_W12_MemoryLimitFloorPreservedForLargeVictims(t *testin
 		defer c3.Close()
 		pkBig := i5BlockCachePartKey("/tmp/w12_skip1", "ns", 1, 0)
 		pkSmall := i5BlockCachePartKey("/tmp/w12_skip1", "ns", 2, 0)
-		if !c3.putGranule(pkBig, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (180<<10)/8), nil, nil)) {
+		if !c3.putGranule(pkBig, "c", 0, makeWideGranule((180<<10)/8)) {
 			t.Fatalf("put big failed")
 		}
-		if !c3.putGranule(pkSmall, "c", 0, newColumnBlockCachedInt64Granule(make([]int64, (30<<10)/8), nil, nil)) {
+		if !c3.putGranule(pkSmall, "c", 0, makeWideGranule((30<<10)/8)) {
 			t.Fatalf("put small failed")
 		}
 		freed := c3.evictColdBytes(44<<10, 44<<10)
@@ -820,12 +827,18 @@ func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {
 	cache := newColumnBlockCache(maxBytes)
 	defer cache.Close()
 
+	makeWideGranule := func(n int) *columnBlockCachedGranule {
+		vals := make([]int64, n)
+		if n > 0 {
+			vals[0] = int64(1) << 40
+		}
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
 	// Populate ~640 KiB of older unrelated entries (10 x 64 KiB).
 	otherPKs := make([]columnBlockPartKey, 10)
 	for i := range otherPKs {
 		otherPKs[i] = i5BlockCachePartKey("/tmp/w12_net", "ns", uint32(100+i), 0)
-		vals := make([]int64, (64<<10)/8)
-		if !cache.putGranule(otherPKs[i], "other", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+		if !cache.putGranule(otherPKs[i], "other", 0, makeWideGranule((64<<10)/8)) {
 			t.Fatalf("put other granule %d failed", i)
 		}
 	}
@@ -834,8 +847,7 @@ func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {
 	hotPK := i5BlockCachePartKey("/tmp/w12_net", "ns", 1, 0)
 	const numGranules = 5
 	for g := int32(0); g < numGranules; g++ {
-		vals := make([]int64, (64<<10)/8)
-		if !cache.putGranule(hotPK, "hot", g, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+		if !cache.putGranule(hotPK, "hot", g, makeWideGranule((64<<10)/8)) {
 			t.Fatalf("put hot granule %d failed", g)
 		}
 	}
@@ -844,8 +856,7 @@ func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {
 	compactPart := cache.internPartKey(hotPK)
 	partHash := hashColumnBlockPartPrefix(compactPart)
 	colID := cache.cols.intern("hot")
-	partVals := make([]int64, (numGranules*(64<<10))/8)
-	partEntry := newColumnBlockCachedInt64Granule(partVals, nil, nil)
+	partEntry := makeWideGranule((numGranules * (64 << 10)) / 8)
 	if !cache.promotePartColCompact(partHash, compactPart, colID, numGranules, partEntry) {
 		t.Fatalf("promotePartColCompact failed")
 	}
@@ -883,16 +894,14 @@ func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {
 		other2 := make([]columnBlockPartKey, 9) // ~576 KiB
 		for i := range other2 {
 			other2[i] = i5BlockCachePartKey("/tmp/w12_net2", "ns", uint32(200+i), 0)
-			vals := make([]int64, (64<<10)/8)
-			if !c2.putGranule(other2[i], "other", 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			if !c2.putGranule(other2[i], "other", 0, makeWideGranule((64<<10)/8)) {
 				t.Fatalf("put other2 %d failed", i)
 			}
 		}
 		pk2 := i5BlockCachePartKey("/tmp/w12_net2", "ns", 2, 0)
 		// 4 of 5 granules resident (~256 KiB); total ~832 KiB, ~192 KiB free.
 		for g := int32(0); g < 4; g++ {
-			vals := make([]int64, (64<<10)/8)
-			if !c2.putGranule(pk2, "hot", g, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			if !c2.putGranule(pk2, "hot", g, makeWideGranule((64<<10)/8)) {
 				t.Fatalf("put hot2 %d failed", g)
 			}
 		}
@@ -900,7 +909,7 @@ func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {
 		ph2 := hashColumnBlockPartPrefix(cp2)
 		cid2 := c2.cols.intern("hot")
 		// Promoting 5-granule (~320 KiB) PartCol needs only ~64 KiB net (< 192 KiB free).
-		pe2 := newColumnBlockCachedInt64Granule(make([]int64, (5*(64<<10))/8), nil, nil)
+		pe2 := makeWideGranule((5 * (64 << 10)) / 8)
 		if !c2.promotePartColCompact(ph2, cp2, cid2, 5, pe2) {
 			t.Fatalf("partial-resident promotePartColCompact failed")
 		}
@@ -919,15 +928,14 @@ func TestColumnBlockCache_W12_PromotePartColReservesNetBytes(t *testing.T) {
 
 		pk3 := i5BlockCachePartKey("/tmp/w12_net3", "ns", 3, 0)
 		for g := int32(0); g < 3; g++ {
-			vals := make([]int64, (64<<10)/8)
-			if !c3.putGranule(pk3, "hot", g, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			if !c3.putGranule(pk3, "hot", g, makeWideGranule((64<<10)/8)) {
 				t.Fatalf("put hot3 %d failed", g)
 			}
 		}
 		cp3 := c3.internPartKey(pk3)
 		ph3 := hashColumnBlockPartPrefix(cp3)
 		cid3 := c3.cols.intern("hot")
-		oversized := newColumnBlockCachedInt64Granule(make([]int64, (600<<10)/8), nil, nil)
+		oversized := makeWideGranule((600 << 10) / 8)
 		if c3.promotePartColCompact(ph3, cp3, cid3, 3, oversized) {
 			t.Fatalf("expected oversized promotePartColCompact to fail")
 		}

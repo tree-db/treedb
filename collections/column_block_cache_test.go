@@ -191,16 +191,16 @@ func TestColumnBlockCache_EnvParsingAndDisabled(t *testing.T) {
 }
 
 func TestColumnBlockCache_StrictByteBudgetAndLRUEviction(t *testing.T) {
-	// Each 100-int64 granule is ~928 bytes (128 overhead + 800 payload).
-	// Budget of 2048 bytes can hold at most 2 such granules.
-	const maxBytes int64 = 2048
+	// Each 100-int64 granule is ~1088 bytes (288 struct overhead + 800 payload).
+	// Budget of 2300 bytes can hold at most 2 such granules.
+	const maxBytes int64 = 2300
 	cache := newColumnBlockCache(maxBytes)
 	pk := i5BlockCachePartKey("/tmp/budget", "ns", 1, 0)
 
 	makeGranule := func(seed int64) *columnBlockCachedGranule {
 		vals := make([]int64, 100)
 		for i := range vals {
-			vals[i] = seed + int64(i)
+			vals[i] = (int64(1) << 40) + seed + int64(i)
 		}
 		return newColumnBlockCachedInt64Granule(vals, nil, nil)
 	}
@@ -216,7 +216,7 @@ func TestColumnBlockCache_StrictByteBudgetAndLRUEviction(t *testing.T) {
 	}
 
 	// Touch granule 0 so granule 1 becomes LRU.
-	if got, ok := cache.getGranule(pk, "c", 0); !ok || got.int64s[0] != 0 {
+	if got, ok := cache.getGranule(pk, "c", 0); !ok || got.int64At(0) != (int64(1)<<40) {
 		t.Fatalf("expected hit on granule 0, got ok=%v", ok)
 	}
 
@@ -242,7 +242,9 @@ func TestColumnBlockCache_StrictByteBudgetAndLRUEviction(t *testing.T) {
 	}
 
 	// Oversize entry (> maxBytes) must be rejected without exceeding budget.
-	huge := newColumnBlockCachedInt64Granule(make([]int64, 1024), nil, nil)
+	hugeVals := make([]int64, 1024)
+	hugeVals[0] = int64(1) << 40
+	huge := newColumnBlockCachedInt64Granule(hugeVals, nil, nil)
 	if cache.putGranule(pk, "c", 99, huge) {
 		t.Fatalf("oversize granule should have been rejected")
 	}
@@ -370,7 +372,7 @@ func TestColumnBlockCache_ConcurrentRaceAndBudgetCeiling(t *testing.T) {
 				}
 				cache.putGranule(pk, col, gi, newColumnBlockCachedInt64Granule(vals, nil, nil))
 				if got, ok := cache.getGranule(pk, col, gi); ok {
-					_ = got.int64s[0]
+					_ = got.int64At(0)
 				}
 
 				if iter%7 == 0 {
@@ -1301,7 +1303,7 @@ func TestColumnBlockCache_InternerReclamation(t *testing.T) {
 			t.Fatalf("putGranule(%s) failed", colName)
 		}
 		got, ok := tight.getGranule(pkTight, colName, 0)
-		if !ok || got.int64s[0] != int64(i) {
+		if !ok || got.int64At(0) != int64(i) {
 			t.Fatalf("immediate getGranule(%s) missed after eviction/prune: ok=%v", colName, ok)
 		}
 	}

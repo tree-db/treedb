@@ -803,7 +803,7 @@ func TestTypedColumnAdapterDecodeProjectedBatch_SingleGranuleZeroCopyReadOnlySaf
 			rows[i] = typedColumnAdapterRow{
 				PrimaryID: int64(i),
 				Values: map[string]columnDeclaredValue{
-					"id":      {Type: ColumnStoreValueInt64, Present: true, Int64: seed*10000 + int64(i)},
+					"id":      {Type: ColumnStoreValueInt64, Present: true, Int64: (int64(1) << 40) + seed*10000 + int64(i)},
 					"score":   {Type: ColumnStoreValueDouble, Present: true, Double: float64(seed)*100 + float64(i)*0.25},
 					"flag":    {Type: ColumnStoreValueBool, Present: true, Bool: (i+int(seed))%2 == 0},
 					"label":   {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("part%d-val-%02d", seed, i%8)},
@@ -883,8 +883,16 @@ func TestTypedColumnAdapterDecodeProjectedBatch_SingleGranuleZeroCopyReadOnlySaf
 		}
 		switch fields[ci].ValueType {
 		case ColumnStoreValueInt64:
-			if &batch.Columns[ci].Int64s[0] != &g.int64s[0] {
-				t.Fatalf("col %s did not borrow cached single-granule int64s zero-copy", colName)
+			if g.int64s != nil {
+				if &batch.Columns[ci].Int64s[0] != &g.int64s[0] {
+					t.Fatalf("col %s did not borrow cached single-granule int64s zero-copy", colName)
+				}
+			} else {
+				for j, v := range batch.Columns[ci].Int64s {
+					if v != g.int64At(j) {
+						t.Fatalf("col %s compact single-granule row %d = %d, want %d", colName, j, v, g.int64At(j))
+					}
+				}
 			}
 		case ColumnStoreValueDouble:
 			if &batch.Columns[ci].Float64s[0] != &g.float64s[0] {
@@ -895,8 +903,16 @@ func TestTypedColumnAdapterDecodeProjectedBatch_SingleGranuleZeroCopyReadOnlySaf
 				t.Fatalf("col %s did not borrow cached single-granule bools zero-copy", colName)
 			}
 		case ColumnStoreValueString:
-			if &batch.Columns[ci].DictCodes[0] != &g.int64s[0] {
-				t.Fatalf("col %s did not borrow cached single-granule dictCodes zero-copy", colName)
+			if g.int64s != nil {
+				if &batch.Columns[ci].DictCodes[0] != &g.int64s[0] {
+					t.Fatalf("col %s did not borrow cached single-granule dictCodes zero-copy", colName)
+				}
+			} else {
+				for j, v := range batch.Columns[ci].DictCodes {
+					if v != g.int64At(j) {
+						t.Fatalf("col %s compact single-granule dictCode row %d = %d, want %d", colName, j, v, g.int64At(j))
+					}
+				}
 			}
 		}
 		if len(g.valid) > 0 && &batch.Columns[ci].Valid[0] != &g.valid[0] {

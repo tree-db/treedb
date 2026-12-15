@@ -1,9 +1,9 @@
-//go:build arm64 && !purego
+//go:build arm64 && !purego && !noasm
 
 #include "textflag.h"
 
-// func PrefetchT0(ptr unsafe.Pointer)
-TEXT ·PrefetchT0(SB), NOSPLIT, $0-8
+// func T0(ptr unsafe.Pointer)
+TEXT ·T0(SB), NOSPLIT, $0-8
 	MOVD ptr+0(FP), R0
 	CBZ R0, done
 	// PRFM PLDL1KEEP, [X0]
@@ -11,8 +11,8 @@ TEXT ·PrefetchT0(SB), NOSPLIT, $0-8
 done:
 	RET
 
-// func PrefetchRangeT0(ptr unsafe.Pointer, n int)
-TEXT ·PrefetchRangeT0(SB), NOSPLIT, $0-16
+// func RangeT0(ptr unsafe.Pointer, n int)
+TEXT ·RangeT0(SB), NOSPLIT, $0-16
 	MOVD ptr+0(FP), R0
 	MOVD n+8(FP), R1
 	CBZ R0, done

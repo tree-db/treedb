@@ -167,15 +167,27 @@ func TestW16FrontCodedDictRoundTripAllModesAndAPIs(t *testing.T) {
 	}
 
 	encodeCases := []struct {
-		name        string
-		compression Compression
-		autoCodec   bool
-		profile     AutoCodecProfile
+		name          string
+		compression   Compression
+		autoCodec     bool
+		profile       AutoCodecProfile
+		flagOverrides map[string]uint16
 	}{
 		{name: "none", compression: CompressionNone},
 		{name: "minlz", compression: CompressionMinLZ},
 		{name: "zstd", compression: CompressionZSTD},
-		{name: "auto_balanced", autoCodec: true, profile: AutoCodecBalanced},
+		{
+			name:      "auto_balanced",
+			autoCodec: true,
+			profile:   AutoCodecBalanced,
+			// Under AutoCodecBalanced, col_urls (64 entries) only saves ~8.7%
+			// compressed with ZSTD (< 12% same-tier bar), so it stays dense to
+			// avoid front-coded unpack CPU, while col_utf8 (-43.3% compressed)
+			// still selects front-coding.
+			flagOverrides: map[string]uint16{
+				"col_urls": dictionaryIndexedFlagDense,
+			},
+		},
 		{name: "auto_density", autoCodec: true, profile: AutoCodecDensity},
 	}
 
@@ -203,7 +215,11 @@ func TestW16FrontCodedDictRoundTripAllModesAndAPIs(t *testing.T) {
 				t.Fatalf("table len=%d want %d", len(table), len(wantFlags))
 			}
 			for _, entry := range table {
-				if got, want := entry.flags, wantFlags[entry.name]; got != want {
+				want := wantFlags[entry.name]
+				if ov, ok := ec.flagOverrides[entry.name]; ok {
+					want = ov
+				}
+				if got := entry.flags; got != want {
 					t.Fatalf("col %s flags=0x%x want 0x%x", entry.name, got, want)
 				}
 			}

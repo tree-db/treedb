@@ -355,11 +355,15 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 	// payloads with repeated field names and prefixes. Use bounded Zstd block
 	// compression (no dict training overhead, ~3x-4x faster point-read decode
 	// and tighter ratio than Zstd dict on 8-16 KiB frames) as the settled
-	// codec, with tiered hot MinLZ writes upgraded to Zstd in quiet windows
-	// and CompactStorageFull.
+	// codec. Tiered hot MinLZ writes (upgraded to Zstd in quiet windows and
+	// CompactStorageFull) are enabled by default only on ProfileNoWALFast
+	// (no fsync penalty for larger temporary MinLZ segments); fsync-backed
+	// durable/relaxed profiles keep settled Zstd by default and support opt-in
+	// via ValueLog.Generational.HotBlockCodecMinLZ=true or TREEDB_VLOG_HOT_MINLZ=1.
 	opts.ValueLog.Compression = ValueLogCompressionBlock
 	opts.ValueLog.BlockCodec = ValueLogBlockZSTD
-	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
+	resolved, _, _ := resolveProfile(profile)
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = resolved == ProfileNoWALFast
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
 		opts.LeafPageReadCacheEntries = defaultSemanticLeafPageReadCacheEntries
 	}
@@ -408,6 +412,7 @@ func ApplyEmbeddedSizing(opts *Options) {
 	opts.CommandWALSegmentTargetBytes = embeddedWALSegmentTargetBytes
 	opts.FlushBuildConcurrency = embeddedFlushBuildConcurrency
 	opts.ValueLog.Generational.Policy = ValueLogGenerationOff
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = false
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
 		opts.LeafPageReadCacheEntries = embeddedLeafPageReadCacheEntries
 	}
@@ -618,6 +623,7 @@ func applyBenchUnsafeProfile(opts *Options) {
 	}
 	if opts.ValueLog.Generational.Policy == ValueLogGenerationDefault {
 		opts.ValueLog.Generational.Policy = ValueLogGenerationOff
+		opts.ValueLog.Generational.HotBlockCodecMinLZ = false
 	}
 
 	// Background pruner: disable concurrent pruning to avoid allocator work in the

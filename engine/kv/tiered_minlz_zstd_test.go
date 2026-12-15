@@ -132,6 +132,29 @@ func statUint64(stats map[string]string, key string) uint64 {
 	return v
 }
 
+func TestOptionsForSemantic_HotBlockCodecMinLZProfileDefaults(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
+
+	for _, prof := range []Profile{ProfileNoWALFast, ProfileFast} {
+		opts := OptionsForSemantic(prof, t.TempDir())
+		if !opts.ValueLog.Generational.HotBlockCodecMinLZ {
+			t.Fatalf("OptionsForSemantic(%q): expected HotBlockCodecMinLZ=true", prof)
+		}
+		ApplyEmbeddedSizing(&opts)
+		if opts.ValueLog.Generational.HotBlockCodecMinLZ || opts.ValueLog.Generational.Policy != ValueLogGenerationOff {
+			t.Fatalf("ApplyEmbeddedSizing(%q): expected HotBlockCodecMinLZ=false and Policy=Off, got hot=%v policy=%v",
+				prof, opts.ValueLog.Generational.HotBlockCodecMinLZ, opts.ValueLog.Generational.Policy)
+		}
+	}
+	for _, prof := range []Profile{ProfileCommandWALDurable, ProfileDurable, ProfileCommandWALRelaxed, ProfileWALOnFast} {
+		opts := OptionsForSemantic(prof, t.TempDir())
+		if opts.ValueLog.Generational.HotBlockCodecMinLZ {
+			t.Fatalf("OptionsForSemantic(%q): expected HotBlockCodecMinLZ=false by default on fsync-backed profile", prof)
+		}
+	}
+}
+
 func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
 	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
@@ -139,11 +162,11 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 	// we inspect the raw hot-flush codec directly.
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
 
-	t.Run("OptionsForSemantic_writes_MinLZ", func(t *testing.T) {
+	t.Run("OptionsForSemantic_NoWALFast_writes_MinLZ", func(t *testing.T) {
 		dir := t.TempDir()
-		opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+		opts := OptionsForSemantic(ProfileNoWALFast, dir)
 		if !opts.ValueLog.Generational.HotBlockCodecMinLZ {
-			t.Fatalf("expected OptionsForSemantic to enable HotBlockCodecMinLZ")
+			t.Fatalf("expected OptionsForSemantic(ProfileNoWALFast) to enable HotBlockCodecMinLZ")
 		}
 		if opts.ValueLog.Compression != ValueLogCompressionBlock || opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
 			t.Fatalf("expected OptionsForSemantic to keep Block+ZSTD, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
@@ -189,7 +212,7 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 
 	t.Run("ValueLogGenerationOff_opt_out", func(t *testing.T) {
 		dir := t.TempDir()
-		opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+		opts := OptionsForSemantic(ProfileNoWALFast, dir)
 		opts.ValueLog.Generational.Policy = ValueLogGenerationOff
 		opts.ValueLog.PointerThreshold = 64
 		db, err := Open(opts)
@@ -209,7 +232,7 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 
 	t.Run("ApplyEmbeddedSizing_opt_out", func(t *testing.T) {
 		dir := t.TempDir()
-		opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+		opts := OptionsForSemantic(ProfileNoWALFast, dir)
 		ApplyEmbeddedSizing(&opts)
 		opts.ValueLog.PointerThreshold = 64
 		db, err := Open(opts)
@@ -229,7 +252,7 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 
 	t.Run("Explicit_LZ4_and_Env_Override", func(t *testing.T) {
 		dir := t.TempDir()
-		opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+		opts := OptionsForSemantic(ProfileNoWALFast, dir)
 		opts.ValueLog.BlockCodec = ValueLogBlockLZ4
 		opts.ValueLog.PointerThreshold = 64
 		db, err := Open(opts)
@@ -248,7 +271,7 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 
 		t.Setenv("TREEDB_VLOG_HOT_MINLZ", "0")
 		dir2 := t.TempDir()
-		opts2 := OptionsForSemantic(ProfileCommandWALRelaxed, dir2)
+		opts2 := OptionsForSemantic(ProfileNoWALFast, dir2)
 		opts2.ValueLog.PointerThreshold = 64
 		db2, err := Open(opts2)
 		if err != nil {
@@ -279,6 +302,7 @@ func TestTieredHotMinLZ_QuietWindowUpgradesAndConverges(t *testing.T) {
 
 	dir := t.TempDir()
 	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
 	opts.ValueLog.PointerThreshold = 64
 	db, err := Open(opts)
 	if err != nil {
@@ -378,6 +402,7 @@ func TestTieredHotMinLZ_ForegroundActivitySuppressesAndPreemptsUnderRace(t *test
 
 	dir := t.TempDir()
 	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
 	opts.ValueLog.PointerThreshold = 64
 	db, err := Open(opts)
 	if err != nil {
@@ -462,6 +487,7 @@ func TestTieredHotMinLZ_CompactStorageFullVsQuick(t *testing.T) {
 
 	dir := t.TempDir()
 	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
 	opts.ValueLog.PointerThreshold = 64
 	db, err := Open(opts)
 	if err != nil {
@@ -727,6 +753,7 @@ func TestTieredHotMinLZ_PinnedSnapshotBacksOffCleanly(t *testing.T) {
 
 	dir := t.TempDir()
 	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
 	opts.ValueLog.PointerThreshold = 64
 	db, err := Open(opts)
 	if err != nil {
@@ -806,6 +833,7 @@ func TestTieredHotMinLZ_ReopenThenCompactStorageFullUpgradesToZSTD(t *testing.T)
 
 	dir := t.TempDir()
 	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
 	opts.ValueLog.PointerThreshold = 64
 
 	db, err := Open(opts)
@@ -853,6 +881,7 @@ func TestTieredHotMinLZ_ReopenThenQuietWindowUpgradesToZSTD(t *testing.T) {
 
 	dir := t.TempDir()
 	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
 	opts.ValueLog.PointerThreshold = 64
 
 	// Write hot MinLZ data with background loop disabled, then close.

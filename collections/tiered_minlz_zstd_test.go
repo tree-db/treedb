@@ -77,6 +77,7 @@ func TestCollectionsTieredHotMinLZ_RoundTripAndCompactStorageFull(t *testing.T) 
 
 	dir := t.TempDir()
 	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
 	opts.ValueLog.PointerThreshold = 64
 	db, err := treedb.Open(opts)
 	if err != nil {

@@ -22,16 +22,16 @@ import (
 	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestCollectionErrorsAreClassifiable(t *testing.T) {
@@ -5352,7 +5352,33 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompactStoragePlan after: %v", err)
 	}
-	assertStorageCompacted("post-compact plan", again.Storage)
+	// Online index vacuum runs after pre-vacuum leaf-pack and can supersede a
+	// couple of outer-leaf metadata pages (~1-2 KiB) inside the freshly-packed
+	// generation. Under the 1-byte test floor, verify all non-pack debt is zero
+	// and any post-vacuum leaf-pack residue stays strictly bounded.
+	const maxPostVacuumOuterLeafResidueBytes = int64(8 << 10)
+	rem := again.Storage.RemainingDebt
+	if rem.LeafPackGenerations > 1 || rem.LeafPackBytes > maxPostVacuumOuterLeafResidueBytes {
+		t.Fatalf("post-compact plan retained excessive leaf-pack residue: gens=%d bytes=%d > %d (debt=%+v leafPlan=%+v)",
+			rem.LeafPackGenerations, rem.LeafPackBytes, maxPostVacuumOuterLeafResidueBytes, rem, again.Storage.LeafGenerationPlan)
+	}
+	nonPackCheck := again.Storage
+	nonPackCheck.RemainingDebt.LeafPackGenerations = 0
+	nonPackCheck.RemainingDebt.LeafPackBytes = 0
+	nonPackCheck.FullyCompacted = nonPackCheck.RemainingDebt.Empty()
+	assertStorageCompacted("post-compact plan (non-pack debt)", nonPackCheck)
+
+	prodPlan, err := col.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		LeafPackMinExpectedReclaimBytes:    64 << 10,
+		LeafPackMinExpectedReclaimRatioPPM: 250_000,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(production leaf-pack thresholds) after: %v", err)
+	}
+	assertStorageCompacted("post-compact production plan", prodPlan.Storage)
+	if prodPlan.HasDebt() && !(runtime.GOOS == "windows" && compactStoragePhaseUnsupported(prodPlan.Storage.Phases, "index-vacuum")) {
+		t.Fatalf("post-compact production plan still has debt: %+v", prodPlan)
+	}
 }
 
 func TestCollectionIndexedWriteMemtablesReadFlushedDocumentWithBufferedRuns(t *testing.T) {

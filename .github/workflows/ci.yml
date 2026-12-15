@@ -174,4 +174,7 @@ jobs:
           go test -trimpath -v ./internal/proofs/...
           go test -trimpath -v ./engine/db -run '^(TestClassifyCommandWALV2LeanDifferential|TestClassifyCommandWALV2MaxUint64NoWraparound|TestClassifyCommandWALV2LeanMutationControls)$'
           go test -trimpath -v ./internal/rootpublication
-          go test -trimpath -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestPowerLossContinuousWitnessesMatchLeanCrashOracle|TestLeanCrashOracleMutationControls)$'
+          PL_EVIDENCE="$(mktemp -d)"
+          trap 'rm -rf "$PL_EVIDENCE"' EXIT
+          go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
+          TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestPowerLossContinuousWitnessesMatchLeanCrashOracle|TestLeanCrashOracleMutationControls)$'

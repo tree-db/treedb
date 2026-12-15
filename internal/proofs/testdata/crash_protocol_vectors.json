@@ -2285,12 +2285,12 @@
           "slot0_commit_seq": 5,
           "slot1_commit_seq": 4
         },
-        "writeback_variant": "all_dirty_bytes"
+        "writeback_variant": "stable_bytes_only"
       },
       "expected": {
         "detail": "selected_slot=1 want=0 (slot0=5 slot1=4)",
         "fence_order_ok": true,
-        "normalized_writeback": "full-writeback",
+        "normalized_writeback": "synced-only",
         "rounds_checked": 1,
         "selected_slot_ok": false,
         "valid": false,

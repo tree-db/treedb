@@ -73,9 +73,29 @@ type leanScenarioInput struct {
 }
 
 type leanScenarioResult struct {
-	Valid     bool   `json:"valid"`
+	Valid     *bool  `json:"valid"`
 	Invariant string `json:"invariant"`
 	Detail    string `json:"detail"`
+}
+
+func parseLeanScenarioResult(raw []byte) (leanScenarioResult, error) {
+	var res leanScenarioResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return leanScenarioResult{}, err
+	}
+	if res.Valid == nil {
+		return leanScenarioResult{}, fmt.Errorf("missing required field 'valid' in eval_scenario result")
+	}
+	return res, nil
+}
+
+func decodeLeanScenarioResult(t *testing.T, label string, raw []byte) leanScenarioResult {
+	t.Helper()
+	res, err := parseLeanScenarioResult(raw)
+	if err != nil {
+		t.Fatalf("%s: decode eval_scenario result: %v", label, err)
+	}
+	return res
 }
 
 type leanProtocolCapsule struct {
@@ -109,6 +129,7 @@ type leanCrashCutInput struct {
 	DirtySlotA        leanProtocolCapsule  `json:"dirty_slot_a"`
 	DirtySlotB        leanProtocolCapsule  `json:"dirty_slot_b"`
 	TargetSlot        *uint64              `json:"target_slot,omitempty"`
+	TornResource      *uint64              `json:"torn_resource,omitempty"`
 	DurableAcks       []uint64             `json:"durable_acks,omitempty"`
 	RelaxedAcks       []uint64             `json:"relaxed_acks,omitempty"`
 	LivePagesByGen    []leanLivePagesByGen `json:"live_pages_by_gen,omitempty"`
@@ -175,13 +196,42 @@ type leanObservedEvidenceInput struct {
 }
 
 type leanObservedEvidenceResult struct {
-	Valid               bool   `json:"valid"`
+	Valid               *bool  `json:"valid"`
 	NormalizedWriteback string `json:"normalized_writeback"`
-	SelectedSlotOK      bool   `json:"selected_slot_ok"`
-	FenceOrderOK        bool   `json:"fence_order_ok"`
-	RoundsChecked       int    `json:"rounds_checked"`
+	SelectedSlotOK      *bool  `json:"selected_slot_ok"`
+	FenceOrderOK        *bool  `json:"fence_order_ok"`
+	RoundsChecked       *int   `json:"rounds_checked"`
 	Violation           string `json:"violation"`
 	Detail              string `json:"detail"`
+}
+
+func parseLeanObservedEvidenceResult(raw []byte) (leanObservedEvidenceResult, error) {
+	var res leanObservedEvidenceResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return leanObservedEvidenceResult{}, err
+	}
+	if res.Valid == nil {
+		return leanObservedEvidenceResult{}, fmt.Errorf("missing required field 'valid' in check_observed_evidence result")
+	}
+	if res.SelectedSlotOK == nil {
+		return leanObservedEvidenceResult{}, fmt.Errorf("missing required field 'selected_slot_ok' in check_observed_evidence result")
+	}
+	if res.FenceOrderOK == nil {
+		return leanObservedEvidenceResult{}, fmt.Errorf("missing required field 'fence_order_ok' in check_observed_evidence result")
+	}
+	if res.RoundsChecked == nil {
+		return leanObservedEvidenceResult{}, fmt.Errorf("missing required field 'rounds_checked' in check_observed_evidence result")
+	}
+	return res, nil
+}
+
+func decodeLeanObservedEvidenceResult(t *testing.T, label string, raw []byte) leanObservedEvidenceResult {
+	t.Helper()
+	res, err := parseLeanObservedEvidenceResult(raw)
+	if err != nil {
+		t.Fatalf("%s: decode check_observed_evidence result: %v", label, err)
+	}
+	return res
 }
 
 func toLeanResources(rs []Resource) []leanResource {
@@ -871,13 +921,16 @@ func canonicalJSONBytes(t *testing.T, raw []byte) []byte {
 
 func assertObservedFixtureResult(t *testing.T, label string, got leanObservedEvidenceResult, want builtInWitnessFixture) {
 	t.Helper()
-	if got.Valid != want.wantValid ||
-		got.FenceOrderOK != want.wantFenceOK ||
-		got.SelectedSlotOK != want.wantSlotOK ||
-		got.RoundsChecked != want.wantRounds ||
+	if got.Valid == nil || got.FenceOrderOK == nil || got.SelectedSlotOK == nil || got.RoundsChecked == nil {
+		t.Fatalf("%s: missing required verdict fields in %+v", label, got)
+	}
+	if *got.Valid != want.wantValid ||
+		*got.FenceOrderOK != want.wantFenceOK ||
+		*got.SelectedSlotOK != want.wantSlotOK ||
+		*got.RoundsChecked != want.wantRounds ||
 		got.Violation != want.wantViolation {
 		t.Fatalf("%s mismatch: got=(valid=%t fence=%t slot=%t rounds=%d violation=%q detail=%q) want=(valid=%t fence=%t slot=%t rounds=%d violation=%q)",
-			label, got.Valid, got.FenceOrderOK, got.SelectedSlotOK, got.RoundsChecked, got.Violation, got.Detail,
+			label, *got.Valid, *got.FenceOrderOK, *got.SelectedSlotOK, *got.RoundsChecked, got.Violation, got.Detail,
 			want.wantValid, want.wantFenceOK, want.wantSlotOK, want.wantRounds, want.wantViolation)
 	}
 }
@@ -941,15 +994,12 @@ func verifyCrashProtocolGoldenVectors(t *testing.T, golden []proofs.GoldenVector
 			if err := json.Unmarshal(v.Input, &in); err != nil {
 				t.Fatalf("golden vector %q: decode input: %v", v.Name, err)
 			}
-			var want leanScenarioResult
-			if err := json.Unmarshal(v.Expected, &want); err != nil {
-				t.Fatalf("golden vector %q: decode expected: %v", v.Name, err)
-			}
+			want := decodeLeanScenarioResult(t, "golden vector "+v.Name, v.Expected)
 			goErr := leanInputToScenario(in).Validate()
 			goInv := goScenarioInvariant(goErr)
-			if want.Valid != (goErr == nil) || want.Invariant != goInv {
+			if *want.Valid != (goErr == nil) || want.Invariant != goInv {
 				t.Fatalf("golden vector %q parity mismatch: Go=(valid=%t inv=%q err=%v) Golden=(valid=%t inv=%q detail=%q)",
-					v.Name, goErr == nil, goInv, goErr, want.Valid, want.Invariant, want.Detail)
+					v.Name, goErr == nil, goInv, goErr, *want.Valid, want.Invariant, want.Detail)
 			}
 			checkedScenario++
 		case "eval_crash_cut":
@@ -962,10 +1012,7 @@ func verifyCrashProtocolGoldenVectors(t *testing.T, golden []proofs.GoldenVector
 			}
 			checkedCrashCut++
 		case "check_observed_evidence":
-			var got leanObservedEvidenceResult
-			if err := json.Unmarshal(v.Expected, &got); err != nil {
-				t.Fatalf("golden vector %q: decode expected: %v", v.Name, err)
-			}
+			got := decodeLeanObservedEvidenceResult(t, "golden vector "+v.Name, v.Expected)
 			if want, ok := fixtureWant[v.Name]; ok {
 				assertObservedFixtureResult(t, "golden vector "+v.Name, got, want)
 			}
@@ -1031,13 +1078,10 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Lean eval_scenario failed: %v", err)
 			}
-			var res leanScenarioResult
-			if err := json.Unmarshal(raw, &res); err != nil {
-				t.Fatalf("decode Lean eval_scenario result: %v", err)
-			}
-			if res.Valid != (goErr == nil) || res.Invariant != goInv {
+			res := decodeLeanScenarioResult(t, tc.name, raw)
+			if *res.Valid != (goErr == nil) || res.Invariant != goInv {
 				t.Fatalf("parity mismatch for %s: Go=(valid=%t inv=%q) Lean=(valid=%t inv=%q detail=%q)",
-					tc.name, goErr == nil, goInv, res.Valid, res.Invariant, res.Detail)
+					tc.name, goErr == nil, goInv, *res.Valid, res.Invariant, res.Detail)
 			}
 		})
 	}
@@ -1075,12 +1119,48 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Lean eval_scenario with null inner KV map failed: %v", err)
 			}
-			var res leanScenarioResult
-			if err := json.Unmarshal(resp, &res); err != nil {
-				t.Fatalf("decode result: %v", err)
-			}
-			if !res.Valid {
+			res := decodeLeanScenarioResult(t, "raw_null_inner_kv_prefix_map", resp)
+			if !*res.Valid {
 				t.Fatalf("expected present null inner KV prefix map to validate cleanly, got %+v", res)
+			}
+		})
+
+		// Regression (sort.SliceStable parity): equal-LSN duplicate command frames must
+		// preserve input order in Go matching Lean's stable insertion sort.
+		t.Run("equal_lsn_duplicate_command_frames_stable_sort_parity", func(t *testing.T) {
+			lsns := []uint64{1, 0, 11, 0, 0, 7, 5, 0, 0, 9, 0, 1, 3}
+			frames := make([]CommandFrame, len(lsns))
+			for i, lsn := range lsns {
+				frames[i] = CommandFrame{
+					LSN:           lsn,
+					ChecksumValid: i == 0,
+					Applied:       i == 0,
+				}
+			}
+			s := Scenario{
+				Name:                 "equal-lsn-duplicate-stable-sort",
+				Cut:                  durabilitycut.AfterMetaSync,
+				Generations:          []Generation{makeCompleteGen(1, 0, 10)},
+				LatestSealedSequence: 1,
+				SelectedSequence:     1,
+				OpenedSequence:       1,
+				OpenedAppliedLSN:     1,
+				CommandFrames:        frames,
+				ReopenAttempted:      true,
+			}
+			goErr := s.Validate()
+			goInv := goScenarioInvariant(goErr)
+			if goErr != nil {
+				t.Fatalf("expected equal-LSN stable-sort scenario to validate cleanly in Go, got err=%v", goErr)
+			}
+			raw, err := client.Call(crashProtocolDomain, "eval_scenario", scenarioToLeanInput(s))
+			if err != nil {
+				t.Fatalf("Lean eval_scenario equal-LSN stable sort failed: %v", err)
+			}
+			res := decodeLeanScenarioResult(t, "equal_lsn_duplicate_command_frames_stable_sort_parity", raw)
+			if *res.Valid != (goErr == nil) || res.Invariant != goInv {
+				t.Fatalf("equal-LSN stable-sort parity mismatch: Go=(valid=%t inv=%q) Lean=(valid=%t inv=%q detail=%q)",
+					goErr == nil, goInv, *res.Valid, res.Invariant, res.Detail)
 			}
 		})
 
@@ -1189,6 +1269,58 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 			assertCrashCutResult(t, "omitted_slot_id", got, crashCutModelCases()[2])
 		})
 
+		// Regression (torn_resource): under torn-format, a tear on an unrelated resource
+		// outside generation 2's closure promotes gen 2 cleanly (commit 2 eligible), whereas
+		// a tear on generation 2 itself excludes gen 2 and falls back to stable commit 1.
+		t.Run("crashcut_torn_format_unrelated_vs_closure_tear", func(t *testing.T) {
+			base := leanCrashCutInput{
+				WritebackVariant:  "torn-format",
+				StableResources:   []uint64{1},
+				VolatileResources: []uint64{2},
+				StableSlotA:       leanProtocolCapsule{SlotID: 0, Valid: true, CommitSeq: 1, DurableSeq: 1, AppliedCommandLSN: 1},
+				StableSlotB:       leanProtocolCapsule{SlotID: 1, Valid: false},
+				DirtySlotA:        leanProtocolCapsule{SlotID: 0, Valid: true, CommitSeq: 1, DurableSeq: 1, AppliedCommandLSN: 1},
+				DirtySlotB:        leanProtocolCapsule{SlotID: 1, Valid: true, CommitSeq: 2, DurableSeq: 2, AppliedCommandLSN: 2},
+				DurableAcks:       []uint64{1},
+			}
+			unrelated := base
+			unrelated.TornResource = uint64Ptr(99)
+			rawUnrel, err := client.Call(crashProtocolDomain, "eval_crash_cut", unrelated)
+			if err != nil {
+				t.Fatalf("Lean eval_crash_cut torn unrelated resource failed: %v", err)
+			}
+			var gotUnrel leanCrashCutResult
+			if err := json.Unmarshal(rawUnrel, &gotUnrel); err != nil {
+				t.Fatalf("decode unrelated torn result: %v", err)
+			}
+			foundCommit2 := false
+			for _, o := range gotUnrel.Outcomes {
+				if o.Kind == "accepted" && o.SlotID != nil && *o.SlotID == 1 && o.CommitSeq == 2 {
+					foundCommit2 = true
+					break
+				}
+			}
+			if !foundCommit2 {
+				t.Fatalf("expected unrelated torn_resource=99 to allow commit 2 from slot 1, got %+v", gotUnrel.Outcomes)
+			}
+
+			inClosure := base
+			inClosure.TornResource = uint64Ptr(2)
+			rawIn, err := client.Call(crashProtocolDomain, "eval_crash_cut", inClosure)
+			if err != nil {
+				t.Fatalf("Lean eval_crash_cut torn in-closure resource failed: %v", err)
+			}
+			var gotIn leanCrashCutResult
+			if err := json.Unmarshal(rawIn, &gotIn); err != nil {
+				t.Fatalf("decode in-closure torn result: %v", err)
+			}
+			for _, o := range gotIn.Outcomes {
+				if o.Kind == "accepted" && o.CommitSeq == 2 {
+					t.Fatalf("expected in-closure torn_resource=2 to exclude commit 2, got %+v", gotIn.Outcomes)
+				}
+			}
+		})
+
 		// Randomized parity fuzzing (deterministic seed) when live Lean oracle is active.
 		rng := rand.New(rand.NewSource(2452026))
 		for i := 0; i < 80; i++ {
@@ -1199,13 +1331,10 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("randomized case %d: Lean eval_scenario error: %v", i, err)
 			}
-			var res leanScenarioResult
-			if err := json.Unmarshal(raw, &res); err != nil {
-				t.Fatalf("randomized case %d: decode result: %v", i, err)
-			}
-			if res.Valid != (goErr == nil) || res.Invariant != goInv {
+			res := decodeLeanScenarioResult(t, fmt.Sprintf("randomized case %d", i), raw)
+			if *res.Valid != (goErr == nil) || res.Invariant != goInv {
 				t.Fatalf("randomized parity mismatch #%d: Go=(valid=%t inv=%q err=%v) Lean=(valid=%t inv=%q detail=%q)",
-					i, goErr == nil, goInv, goErr, res.Valid, res.Invariant, res.Detail)
+					i, goErr == nil, goInv, goErr, *res.Valid, res.Invariant, res.Detail)
 			}
 		}
 	}
@@ -1296,6 +1425,7 @@ type witnessContractCase struct {
 	WritebackVariant   string                          `json:"writeback_variant"`
 	CutID              string                          `json:"cut_id"`
 	VariantID          string                          `json:"variant_id"`
+	Seed               *uint64                         `json:"seed"`
 	CutPoint           string                          `json:"cut_point"`
 	ReplayWindow       string                          `json:"replay_window,omitempty"`
 	ExpectedOutcome    string                          `json:"expected_outcome"`
@@ -1317,11 +1447,14 @@ type observedOperationTrace struct {
 	SchemaVersion      string   `json:"schema_version"`
 	CutID              string   `json:"cut_id"`
 	VariantID          string   `json:"variant_id"`
+	Seed               *string  `json:"seed"`
 	DeclaredCutPoint   string   `json:"declared_cut_point"`
 	ReplayWindow       string   `json:"replay_window,omitempty"`
 	ObservedEventCount uint64   `json:"observed_event_count"`
 	Events             []string `json:"events"`
 }
+
+func strPtr(v string) *string { return &v }
 
 type observedRecoveryTrace struct {
 	SchemaVersion string            `json:"schema_version"`
@@ -1469,8 +1602,28 @@ func extractObservedRecovery(expectedProfile string, recTrace observedRecoveryTr
 	return rec, nil
 }
 
+func verifyObservedSeed(wc witnessContractCase, opTrace observedOperationTrace) error {
+	if wc.Seed == nil {
+		return fmt.Errorf("witness contract missing required field 'seed'")
+	}
+	if opTrace.Seed == nil || strings.TrimSpace(*opTrace.Seed) == "" {
+		return fmt.Errorf("operation_trace.json missing or empty required field 'seed'")
+	}
+	obsSeed, err := strconv.ParseUint(strings.TrimSpace(*opTrace.Seed), 10, 64)
+	if err != nil {
+		return fmt.Errorf("operation_trace.json invalid uint64 seed %q: %w", *opTrace.Seed, err)
+	}
+	if obsSeed != *wc.Seed {
+		return fmt.Errorf("operation_trace.json seed=%d does not match witness contract seed=%d", obsSeed, *wc.Seed)
+	}
+	return nil
+}
+
 func buildObservedEvidenceInput(t *testing.T, wc witnessContractCase, opTrace observedOperationTrace, recTrace observedRecoveryTrace) leanObservedEvidenceInput {
 	t.Helper()
+	if err := verifyObservedSeed(wc, opTrace); err != nil {
+		t.Fatalf("case %q: %v", wc.ID, err)
+	}
 	rec, err := extractObservedRecovery(wc.Profile, recTrace)
 	if err != nil {
 		t.Fatalf("case %q: %v", wc.ID, err)
@@ -1811,7 +1964,7 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 			input: leanObservedEvidenceInput{
 				CaseID:               "neg-selected-older-slot",
 				Profile:              "no_wal_fast",
-				WritebackVariant:     "all_dirty_bytes",
+				WritebackVariant:     "stable_bytes_only",
 				CutPoint:             "after-meta-sync",
 				ExpectedOutcome:      "accepted:new-root",
 				ExpectedTypedError:   "none",
@@ -2001,13 +2154,10 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("case %q: Lean check_observed_evidence RPC error: %v", wc.ID, err)
 			}
-			var res leanObservedEvidenceResult
-			if err := json.Unmarshal(raw, &res); err != nil {
-				t.Fatalf("case %q: decode Lean result: %v", wc.ID, err)
-			}
-			if !res.Valid {
+			res := decodeLeanObservedEvidenceResult(t, "case "+wc.ID, raw)
+			if !*res.Valid {
 				t.Fatalf("case %q failed Lean CrashProtocol verification: violation=%q detail=%q (normalized_wb=%q rounds=%d)",
-					wc.ID, res.Violation, res.Detail, res.NormalizedWriteback, res.RoundsChecked)
+					wc.ID, res.Violation, res.Detail, res.NormalizedWriteback, *res.RoundsChecked)
 			}
 			verified++
 			if sampleAccepted == nil && !inp.Recovery.Rejected && !inp.NegativeControl && inp.Recovery.Slot0CommitSeq != 0 && inp.Recovery.Slot1CommitSeq != 0 && inp.Recovery.AppliedLSN > 0 {
@@ -2085,10 +2235,7 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 			if !bytes.Equal(canonicalJSONBytes(t, v.Input), canonicalJSONBytes(t, wantRaw)) {
 				t.Fatalf("zero-Lean golden vector %q input drifted from built-in fixture", vecName)
 			}
-			var got leanObservedEvidenceResult
-			if err := json.Unmarshal(v.Expected, &got); err != nil {
-				t.Fatalf("zero-Lean golden vector %q decode expected: %v", vecName, err)
-			}
+			got := decodeLeanObservedEvidenceResult(t, "zero-Lean golden vector "+vecName, v.Expected)
 			assertObservedFixtureResult(t, "zero-Lean golden vector "+vecName, got, fix)
 		}
 		t.Log("Lean oracle binary absent and TREEDB_REQUIRE_LEAN_ORACLE unset; verified 29 witness contracts and committed golden evidence vectors")
@@ -2101,10 +2248,7 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Lean check_observed_evidence RPC error: %v", err)
 			}
-			var res leanObservedEvidenceResult
-			if err := json.Unmarshal(raw, &res); err != nil {
-				t.Fatalf("decode Lean result: %v", err)
-			}
+			res := decodeLeanObservedEvidenceResult(t, "live fixture "+fix.name, raw)
 			assertObservedFixtureResult(t, "live fixture "+fix.name, res, fix)
 		})
 	}
@@ -2138,13 +2282,8 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("snake variant %q failed: %v", pair[1], err)
 		}
-		var resK, resS leanObservedEvidenceResult
-		if err := json.Unmarshal(rawK, &resK); err != nil {
-			t.Fatalf("decode kebab result: %v", err)
-		}
-		if err := json.Unmarshal(rawS, &resS); err != nil {
-			t.Fatalf("decode snake result: %v", err)
-		}
+		resK := decodeLeanObservedEvidenceResult(t, "kebab variant "+pair[0], rawK)
+		resS := decodeLeanObservedEvidenceResult(t, "snake variant "+pair[1], rawS)
 		if resK.NormalizedWriteback != pair[0] || resS.NormalizedWriteback != pair[0] {
 			t.Fatalf("variant normalization mismatch for (%q, %q): got (%q, %q), want %q",
 				pair[0], pair[1], resK.NormalizedWriteback, resS.NormalizedWriteback, pair[0])
@@ -2175,11 +2314,8 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Lean check_observed_evidence RPC error: %v", err)
 		}
-		var res leanObservedEvidenceResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode result: %v", err)
-		}
-		if !res.Valid || !res.FenceOrderOK || !res.SelectedSlotOK || res.RoundsChecked != 1 {
+		res := decodeLeanObservedEvidenceResult(t, "primary_capsule_index_sync_in_meta_sync_valid", raw)
+		if !*res.Valid || !*res.FenceOrderOK || !*res.SelectedSlotOK || *res.RoundsChecked != 1 {
 			t.Fatalf("expected primary-capsule index.db.primary sync in .metaSync to validate cleanly, got %+v", res)
 		}
 	})
@@ -2209,11 +2345,8 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Lean check_observed_evidence RPC error: %v", err)
 		}
-		var res leanObservedEvidenceResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode result: %v", err)
-		}
-		if !res.Valid || !res.FenceOrderOK || !res.SelectedSlotOK || res.RoundsChecked != 1 {
+		res := decodeLeanObservedEvidenceResult(t, "crash_truncated_primary_capsule_before_index_sync_in_meta_sync_valid", raw)
+		if !*res.Valid || !*res.FenceOrderOK || !*res.SelectedSlotOK || *res.RoundsChecked != 1 {
 			t.Fatalf("expected crash-truncated primary-capsule before-index-data-sync in .metaSyncing to validate cleanly, got %+v", res)
 		}
 	})
@@ -2228,11 +2361,8 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Lean check_observed_evidence RPC error: %v", err)
 		}
-		var res leanObservedEvidenceResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode result: %v", err)
-		}
-		if !res.Valid {
+		res := decodeLeanObservedEvidenceResult(t, "cut_id_url_escaped_and_plus_zero_occurrence", raw)
+		if !*res.Valid {
 			t.Fatalf("expected URL-escaped +0 cut_id to validate cleanly, got %+v", res)
 		}
 	})
@@ -2247,17 +2377,14 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 		if err != nil {
 			t.Fatalf("RPC error: %v", err)
 		}
-		var res leanObservedEvidenceResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode result: %v", err)
-		}
-		if res.Valid || res.Violation != wantViolation {
+		res := decodeLeanObservedEvidenceResult(t, wantViolation, raw)
+		if *res.Valid || res.Violation != wantViolation {
 			t.Fatalf("expected valid=false violation=%q, got %+v", wantViolation, res)
 		}
-		if checkFenceFalse && res.FenceOrderOK {
+		if checkFenceFalse && *res.FenceOrderOK {
 			t.Fatalf("expected fence_order_ok=false, got %+v", res)
 		}
-		if checkSlotFalse && res.SelectedSlotOK {
+		if checkSlotFalse && *res.SelectedSlotOK {
 			t.Fatalf("expected selected_slot_ok=false, got %+v", res)
 		}
 	}
@@ -2574,8 +2701,7 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
 	})
 
-	// Negative control 26: resource-scoped index sync mismatch
-	// (`after-index-data-sync:value-log` must NOT clear pending `before-index-data-sync:index`!)
+	// Negative control 26: non-"index" resource on index-data-sync cut event rejected upfront
 	t.Run("negative_control_cross_resource_index_sync_does_not_clear", func(t *testing.T) {
 		mut := validAccepted
 		mut.NegativeControl = false
@@ -2594,7 +2720,7 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			"cut:before-meta-sync:meta",
 			"cut:after-meta-sync:meta",
 		}
-		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
+		checkViolation(t, mut, "unrecognized-trace-event", true, false)
 	})
 
 	// Negative control 27: variant_id `/variant/<family>` disagrees with writeback_variant
@@ -2806,6 +2932,72 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 		}
 		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
 	})
+
+	// Negative control 37: substituting sync-file:index.db.primary for sync-file:index.db
+	// after a pre-meta publication-seal write must NOT clear the publication-seal fence.
+	t.Run("negative_control_primary_capsule_sync_does_not_clear_seal_fence", func(t *testing.T) {
+		mut := validAccepted
+		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-sync"
+		mut.DeclaredCutPoint = "after-meta-sync"
+		mut.ExpectedCutID = "cut/neg-primary-sync-seal/after-meta-sync/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
+		mut.Events = []string{
+			"cut:before-dependency-file-sync:command-wal",
+			"cut:after-dependency-file-sync:command-wal",
+			"cut:before-publication-seal-write:publication-seal",
+			"cut:after-publication-seal-write:publication-seal",
+			"cut:before-index-data-sync:index",
+			"sync-file:index.db.primary",
+			"cut:after-index-data-sync:index",
+			"cut:before-meta-write:meta",
+			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
+			"cut:after-meta-sync:meta",
+		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
+	})
+
+	// Negative control 38: spoofed cut:before-index-data-sync:index:primary with sync-file:index.db rejected
+	t.Run("negative_control_spoofed_index_primary_resource_rejected", func(t *testing.T) {
+		mut := validAccepted
+		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-sync"
+		mut.DeclaredCutPoint = "after-meta-sync"
+		mut.ExpectedCutID = "cut/neg-spoof-index-primary/after-meta-sync/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
+		mut.Events = []string{
+			"cut:before-index-data-sync:index",
+			"sync-file:index.db",
+			"cut:after-index-data-sync:index",
+			"cut:before-meta-write:meta",
+			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
+			"cut:before-index-data-sync:index:primary",
+			"sync-file:index.db",
+			"cut:after-index-data-sync:index:primary",
+			"cut:after-meta-sync:meta",
+		}
+		checkViolation(t, mut, "unrecognized-trace-event", false, false)
+	})
+
+	// Negative control 39: bare variant_id (without /variant/<family>) must fail closed
+	// if writeback_variant is anything other than syncedOnly.
+	t.Run("negative_control_bare_variant_id_non_synced_writeback", func(t *testing.T) {
+		mut := validAccepted
+		mut.ExpectedVariantID = "public-ack-ordinary-write-batch-stable-image"
+		mut.ObservedVariantID = mut.ExpectedVariantID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.WritebackVariant = "all_dirty_bytes"
+		checkViolation(t, mut, "variant-id-writeback-mismatch", false, false)
+	})
 }
 
 // validateScenarioWithBug mirrors Scenario.Validate() using the package's real
@@ -2886,11 +3078,7 @@ func TestLeanCrashOracleMutationControls(t *testing.T) {
 		if v.Op != "eval_scenario" {
 			continue
 		}
-		var res leanScenarioResult
-		if err := json.Unmarshal(v.Expected, &res); err != nil {
-			t.Fatalf("decode golden %q: %v", v.Name, err)
-		}
-		goldenByName[v.Name] = res
+		goldenByName[v.Name] = decodeLeanScenarioResult(t, "golden "+v.Name, v.Expected)
 	}
 
 	evalReference := func(t *testing.T, vecName string, s Scenario) leanScenarioResult {
@@ -2900,11 +3088,7 @@ func TestLeanCrashOracleMutationControls(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Lean eval_scenario error: %v", err)
 			}
-			var res leanScenarioResult
-			if err := json.Unmarshal(raw, &res); err != nil {
-				t.Fatalf("decode Lean eval_scenario result: %v", err)
-			}
-			return res
+			return decodeLeanScenarioResult(t, "Lean eval_scenario "+vecName, raw)
 		}
 		res, ok := goldenByName[vecName]
 		if !ok {
@@ -2960,16 +3144,16 @@ func TestLeanCrashOracleMutationControls(t *testing.T) {
 			ref := evalReference(t, "scenario_"+mc.caseName, s)
 			realErr := s.Validate()
 			realInv := goScenarioInvariant(realErr)
-			if ref.Valid || ref.Invariant != mc.wantInv {
+			if *ref.Valid || ref.Invariant != mc.wantInv {
 				t.Fatalf("reference did not reject %q with %q: got %+v", mc.caseName, mc.wantInv, ref)
 			}
-			if (realErr == nil) != ref.Valid || realInv != ref.Invariant {
+			if (realErr == nil) != *ref.Valid || realInv != ref.Invariant {
 				t.Fatalf("real Scenario.Validate() disagreed with reference: Go=(valid=%t inv=%q) Ref=%+v",
 					realErr == nil, realInv, ref)
 			}
 			mutErr := validateScenarioWithBug(s, mc.bugMode)
 			mutInv := goScenarioInvariant(mutErr)
-			if (mutErr == nil) == ref.Valid && mutInv == ref.Invariant {
+			if (mutErr == nil) == *ref.Valid && mutInv == ref.Invariant {
 				t.Fatalf("mutation control %q was NOT caught (mutant matched reference %+v)", mc.name, ref)
 			}
 		})
@@ -3076,6 +3260,50 @@ func TestLeanCrashOracleMutationControls(t *testing.T) {
 		}
 		if err := validateDistinctWitnessIDs("test", []witnessContractCase{{ID: ""}}); err == nil {
 			t.Fatal("expected empty witness ID to fail validateDistinctWitnessIDs")
+		}
+	})
+
+	// 2c. Replay seed & presence-aware verdict decoder controls (runs in both live & zero-Lean modes)
+	t.Run("seed_and_verdict_decoder_fail_closed", func(t *testing.T) {
+		highSeed := uint64(15947516725309267809) // > math.MaxInt64
+		if err := verifyObservedSeed(witnessContractCase{Seed: &highSeed}, observedOperationTrace{Seed: strPtr("15947516725309267809")}); err != nil {
+			t.Fatalf("matching uint64 seed should succeed, got: %v", err)
+		}
+		if err := verifyObservedSeed(witnessContractCase{}, observedOperationTrace{Seed: strPtr("3674")}); err == nil {
+			t.Fatal("expected missing contract seed to fail closed")
+		}
+		if err := verifyObservedSeed(witnessContractCase{Seed: uint64Ptr(3674)}, observedOperationTrace{}); err == nil {
+			t.Fatal("expected missing trace seed to fail closed")
+		}
+		if err := verifyObservedSeed(witnessContractCase{Seed: uint64Ptr(3674)}, observedOperationTrace{Seed: strPtr("not-a-uint64")}); err == nil {
+			t.Fatal("expected non-uint64 trace seed to fail closed")
+		}
+		if err := verifyObservedSeed(witnessContractCase{Seed: uint64Ptr(3674)}, observedOperationTrace{Seed: strPtr("3675")}); err == nil {
+			t.Fatal("expected mismatched trace seed to fail closed")
+		}
+
+		// Explicit false / 0 verdicts succeed; missing fields fail closed.
+		if _, err := parseLeanScenarioResult([]byte(`{"valid":false,"invariant":"x","detail":""}`)); err != nil {
+			t.Fatalf("explicit valid=false scenario result should succeed, got: %v", err)
+		}
+		if _, err := parseLeanScenarioResult([]byte(`{"invariant":"x","detail":""}`)); err == nil {
+			t.Fatal("expected missing 'valid' in scenario result to fail closed")
+		}
+		if _, err := parseLeanObservedEvidenceResult([]byte(`{"valid":false,"selected_slot_ok":false,"fence_order_ok":false,"rounds_checked":0}`)); err != nil {
+			t.Fatalf("explicit false/0 observed evidence result should succeed, got: %v", err)
+		}
+		for _, missing := range []struct {
+			name string
+			raw  string
+		}{
+			{"missing_valid", `{"selected_slot_ok":true,"fence_order_ok":true,"rounds_checked":1}`},
+			{"missing_selected_slot_ok", `{"valid":true,"fence_order_ok":true,"rounds_checked":1}`},
+			{"missing_fence_order_ok", `{"valid":true,"selected_slot_ok":true,"rounds_checked":1}`},
+			{"missing_rounds_checked", `{"valid":true,"selected_slot_ok":true,"fence_order_ok":true}`},
+		} {
+			if _, err := parseLeanObservedEvidenceResult([]byte(missing.raw)); err == nil {
+				t.Fatalf("expected %s in observed evidence result to fail closed", missing.name)
+			}
 		}
 	})
 
@@ -3215,11 +3443,8 @@ func TestLeanCrashOracleMutationControls(t *testing.T) {
 		if err != nil {
 			t.Fatalf("follow-up valid request on same oracle client failed: %v", err)
 		}
-		var res leanScenarioResult
-		if err := json.Unmarshal(raw, &res); err != nil {
-			t.Fatalf("decode follow-up result: %v", err)
-		}
-		if !res.Valid {
+		res := decodeLeanScenarioResult(t, "persistent_oracle_healthy_after_wire_rejections", raw)
+		if !*res.Valid {
 			t.Fatalf("expected follow-up valid scenario to pass, got %+v", res)
 		}
 	})

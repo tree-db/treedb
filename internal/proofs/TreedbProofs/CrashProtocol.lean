@@ -202,6 +202,7 @@ structure DiskState where
   reusedPages       : List Nat
   walFrames         : List WALFrame := []
   targetSlot        : Option Nat := none
+  tornResource      : Option Nat := none
   deriving DecidableEq, Repr
 
 inductive CrashOutcome where
@@ -285,7 +286,7 @@ def protocolEventsWellOrderedLoop (phase : RoundPhase)
         match removeOneStr ev.resource pendingIndexSyncs with
         | none => false
         | some remaining =>
-          if phase == .preMeta then
+          if phase == .preMeta && ev.resource == dataIndexResource then
             protocolEventsWellOrderedLoop phase false true remaining pendingDeps pendingNamespaceSyncs rest
           else
             protocolEventsWellOrderedLoop phase sealNeedsIndexSync preMetaIndexSynced
@@ -360,13 +361,20 @@ def verifyProtocolSafety (events : List ProtocolEvent) (st : DiskState) : Bool :
   ProtocolEventsWellOrdered events && !hasPageReuseViolation st
 
 /-- A candidate primary capsule slot is dependency-complete under `wb` iff it is
-    valid and its generation's resource closure is present in `stableResources`
-    (or in `volatileResources` when `wb == .fullWriteback`), or `commitSeq == 0`. -/
+    valid and its generation's resource closure is present in `stableResources`,
+    or in `volatileResources` when `wb == .fullWriteback`, or (under `tornFormat`
+    when `st.tornResource = some tornRes`) when `commitSeq != tornRes` and its
+    generation is in `volatileResources` (matching `variant.go:265-280`, which
+    promotes all resources other than the torn resource), or `commitSeq == 0`. -/
 def slotResourcesAvailable (st : DiskState) (wb : CrashWriteback) (c : ProtocolCapsule) : Bool :=
   c.slot.valid &&
     (c.slot.commitSeq == 0 ||
      st.stableResources.contains c.slot.commitSeq ||
-     (wb == .fullWriteback && st.volatileResources.contains c.slot.commitSeq))
+     (wb == .fullWriteback && st.volatileResources.contains c.slot.commitSeq) ||
+     (wb == .tornFormat &&
+      match st.tornResource with
+      | some tornRes => c.slot.commitSeq != tornRes && st.volatileResources.contains c.slot.commitSeq
+      | none => false))
 
 def filterSlotForWriteback (st : DiskState) (wb : CrashWriteback) (c : ProtocolCapsule) : ProtocolCapsule :=
   { c with slot := { c.slot with valid := slotResourcesAvailable st wb c } }
@@ -1186,9 +1194,13 @@ private def isRecognizedTraceEvent (ev : String) : Bool :=
     if kind == "cut" then
       match splitFirstColon rest with
       | none => false
-      | some (pointStr, _) =>
+      | some (pointStr, resStr) =>
         if pointStr.isEmpty then true
-        else (ProtocolStep.parse pointStr).isSome
+        else
+          match ProtocolStep.parse pointStr with
+          | none => false
+          | some .beforeIndexDataSync | some .afterIndexDataSync => resStr == "index"
+          | some _ => true
     else
       recognizedNonCutEventPrefixes.contains kind
 
@@ -1731,9 +1743,17 @@ private def parseOptTargetSlot (fields : List (String × Json)) : Except String 
     if n == 0 || n == 1 then .ok (some n)
     else .error s!"field 'target_slot' must be 0 or 1, got {n}"
 
+private def parseOptTornResource (fields : List (String × Json)) : Except String (Option Nat) :=
+  match findField fields "torn_resource" with
+  | none | some .null => .ok none
+  | some v => do
+    let n ← parseBoundedUint64 "torn_resource" v
+    .ok (some n)
+
 /-- Evaluates the formal `allowedCrashOutcomes` state machine directly over
     separate stable/dirty slots, `appliedCommandLSN` vs `durableSeq`,
-    optional `target_slot`, and per-generation `live_pages_by_gen`. -/
+    optional `target_slot`, optional `torn_resource`, and per-generation
+    `live_pages_by_gen`. -/
 private def handleEvalCrashCut (payload : Json) : Except String Json := do
   let fields ← requireObj "eval_crash_cut payload" payload
   let wbRaw ← parseOptStr fields "writeback_variant"
@@ -1760,6 +1780,7 @@ private def handleEvalCrashCut (payload : Json) : Except String Json := do
     | some v => parseProtocolCapsule "dirty_slot_b" 1 v
     | none => .error "missing required field 'dirty_slot_b'"
   let targetSlot ← parseOptTargetSlot fields
+  let tornResource ← parseOptTornResource fields
   if (wb == .targetMetaOnly || wb == .oneMissingDependency) &&
      targetSlot.isNone &&
      (dirtyA != stableA && dirtyB != stableB) then
@@ -1786,6 +1807,7 @@ private def handleEvalCrashCut (payload : Json) : Except String Json := do
     reusedPages := reusedPages
     walFrames := walFrames
     targetSlot := targetSlot
+    tornResource := tornResource
   }
   let outcomes := allowedCrashOutcomes st wb
   .ok (.obj [
@@ -1853,7 +1875,7 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
     else if observedVariantID.isEmpty || observedVariantID != expectedVariantID then
       some ("variant-id-mismatch", s!"observed_variant_id='{observedVariantID}' want='{expectedVariantID}'")
     else if (match extractVariantFamilyFromID observedVariantID with
-      | none => false
+      | none => wb != .syncedOnly
       | some rawFam =>
         match CrashWriteback.normalize rawFam with
         | some idWb => idWb != wb

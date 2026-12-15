@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -123,7 +124,7 @@ func verifyProofContracts(repoRoot, contractsDir string) error {
 		modName = strings.TrimSuffix(modName, ".lean")
 		modParts := strings.Split(modName, ".")
 		leanPath := filepath.Join(append([]string{repoRoot, "internal", "proofs", "TreedbProofs"}, modParts...)...) + ".lean"
-		declaredThms, printedAxioms, err := collectLeanTheoremsAndAxioms(leanPath)
+		declaredThms, printedAxioms, err := collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s (%s): inspect Lean module %q: %v", filepath.Base(path), c.Domain, leanPath, err))
 		} else {
@@ -364,9 +365,93 @@ var (
 	reLeanEnd         = regexp.MustCompile(`^\s*end(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
 	reLeanAttrOnly    = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)+$`)
 	reLeanPrivateOnly = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*private(?:\s+@\[[^\]]*\])*\s*$`)
+	reLeanSingleIdent = regexp.MustCompile(`^\s*((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)\s*$`)
 	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:[\s:({\[⦃,=]|$)`)
 	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
+	reLeanAxiomLine   = regexp.MustCompile(`^'([^']+)' (?:depends on axioms: \[[^\]]*\]|does not depend on any axioms)$`)
 )
+
+func findLakeBinary() string {
+	if p, err := exec.LookPath("lake"); err == nil {
+		return p
+	}
+	candidates := []string{"/opt/homebrew/bin/lake"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append([]string{filepath.Join(home, ".elan", "bin", "lake")}, candidates...)
+	}
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
+	proofsDir := filepath.Join(repoRoot, "internal", "proofs")
+	hasLakeWorkspace := false
+	if _, statErr := os.Stat(filepath.Join(proofsDir, "lakefile.toml")); statErr == nil {
+		hasLakeWorkspace = true
+	}
+	if hasLakeWorkspace {
+		lakeBin := findLakeBinary()
+		if lakeBin != "" {
+			return collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath)
+		}
+		if envBool(EnvRequireLeanOracle) {
+			return nil, nil, fmt.Errorf("%s=1: 'lake' not found on PATH for authoritative Lean contract verification", EnvRequireLeanOracle)
+		}
+	}
+	return collectLeanTheoremsAndAxiomsFallback(leanPath)
+}
+
+func collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
+	fullMod := "TreedbProofs." + modName
+
+	// 1. Run `lake env lean <leanPath>` to collect authoritative `#print axioms` output.
+	axCmd := exec.Command(lakeBin, "env", "lean", leanPath)
+	axCmd.Dir = proofsDir
+	axOut, err := axCmd.CombinedOutput()
+	if err != nil {
+		return nil, nil, fmt.Errorf("lake env lean %s failed: %w\n%s", leanPath, err, string(axOut))
+	}
+	audited = make(map[string]bool)
+	for _, line := range strings.Split(string(axOut), "\n") {
+		if m := reLeanAxiomLine.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			audited[normalizeLeanIdent(m[1])] = true
+		}
+	}
+
+	// 2. Query Lean's elaborated Environment for exported user-declared theorems in `fullMod`.
+	query := fmt.Sprintf(`import Lean
+import %s
+open Lean
+
+#eval show CoreM Unit from do
+  let env ← getEnv
+  for idx in [:env.header.moduleNames.size] do
+    if env.header.moduleNames[idx]!.toString == %q then
+      for cname in env.header.moduleData[idx]!.constNames do
+        if let some (.thmInfo _) := env.find? cname then
+          if !isPrivateName cname && !cname.hasMacroScopes && (← Lean.findDeclarationRanges? cname).isSome then
+            IO.println s!"USER_THM={cname.toString}"
+`, fullMod, fullMod)
+
+	envCmd := exec.Command(lakeBin, "env", "lean", "--stdin")
+	envCmd.Dir = proofsDir
+	envCmd.Stdin = strings.NewReader(query)
+	envOut, err := envCmd.CombinedOutput()
+	if err != nil {
+		return nil, nil, fmt.Errorf("lake env lean elaborated query for %s failed: %w\n%s", fullMod, err, string(envOut))
+	}
+	declared = make(map[string]bool)
+	for _, line := range strings.Split(string(envOut), "\n") {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "USER_THM="); ok && name != "" {
+			declared[normalizeLeanIdent(name)] = true
+		}
+	}
+	return declared, audited, nil
+}
 
 type leanScopeFrame struct {
 	isNamespace bool
@@ -376,6 +461,20 @@ type leanScopeFrame struct {
 
 func parseLeanOpenDirective(rest string) (namespaces [][]string, isScoped bool, remainder string) {
 	fields := strings.Fields(rest)
+	if len(fields) > 0 && fields[0] == "scoped" {
+		// `open scoped Foo` opens scoped notations/attributes/instances only,
+		// never theorem namespaces; still preserve any trailing `in <cmd>`.
+		for j := 1; j < len(fields); j++ {
+			if fields[j] == "in" {
+				isScoped = true
+				if j+1 < len(fields) {
+					remainder = strings.Join(fields[j+1:], " ")
+				}
+				break
+			}
+		}
+		return nil, isScoped, remainder
+	}
 	for i := 0; i < len(fields); i++ {
 		tok := fields[i]
 		if tok == "in" {
@@ -384,9 +483,6 @@ func parseLeanOpenDirective(rest string) (namespaces [][]string, isScoped bool, 
 				remainder = strings.Join(fields[i+1:], " ")
 			}
 			break
-		}
-		if tok == "scoped" {
-			continue
 		}
 		if tok == "hiding" || tok == "renaming" || strings.HasPrefix(tok, "(") {
 			// Scan ahead to see if this open ends with `in ...` on the same line.
@@ -504,7 +600,33 @@ func popLeanScope(stack []leanScopeFrame, endName string) []leanScopeFrame {
 	return stack
 }
 
-func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
+func scopeTopMatchesEnd(stack []leanScopeFrame, endName string) bool {
+	if len(stack) == 0 || endName == "" {
+		return false
+	}
+	target := splitLeanIdent(endName)
+	if len(target) == 0 {
+		return false
+	}
+	// Check that every component of target matches the trailing components on stack.
+	si := len(stack) - 1
+	ci := len(stack[si].components) - 1
+	for t := len(target) - 1; t >= 0; t-- {
+		for si >= 0 && ci < 0 {
+			si--
+			if si >= 0 {
+				ci = len(stack[si].components) - 1
+			}
+		}
+		if si < 0 || stack[si].components[ci] != target[t] {
+			return false
+		}
+		ci--
+	}
+	return true
+}
+
+func collectLeanTheoremsAndAxiomsFallback(leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
 	raw, err := os.ReadFile(leanPath)
 	if err != nil {
 		return nil, nil, err
@@ -517,7 +639,9 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 	var rootOpens [][]string
 	var scopedOpens [][]string
 	pendingPrivate := false
-	for _, line := range strings.Split(stripped, "\n") {
+	lines := strings.Split(stripped, "\n")
+	for idx := 0; idx < len(lines); idx++ {
+		line := lines[idx]
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -579,7 +703,22 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 		if m := reLeanEnd.FindStringSubmatch(line); m != nil {
 			pendingPrivate = false
 			scopedOpens = nil
-			scopeStack = popLeanScope(scopeStack, m[1])
+			endTarget := m[1]
+			if endTarget == "" {
+				// Look ahead for multiline `end\n  Name` where the next non-empty
+				// line is a single identifier matching the top of the scope stack.
+				for nextIdx := idx + 1; nextIdx < len(lines); nextIdx++ {
+					if strings.TrimSpace(lines[nextIdx]) == "" {
+						continue
+					}
+					if sm := reLeanSingleIdent.FindStringSubmatch(lines[nextIdx]); sm != nil && scopeTopMatchesEnd(scopeStack, sm[1]) {
+						endTarget = sm[1]
+						idx = nextIdx
+					}
+					break
+				}
+			}
+			scopeStack = popLeanScope(scopeStack, endTarget)
 			continue
 		}
 		nsComps := activeNamespaceComponents(scopeStack)

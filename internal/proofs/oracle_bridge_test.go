@@ -732,6 +732,48 @@ end
 		t.Fatalf("expected contract guard to stop resolving open TreeDBProofs after enclosing section ends")
 	}
 
+	// 12k. `open scoped TreeDBProofs` must NOT open TreeDBProofs as a theorem namespace,
+	// and multiline `end\n  B` must peel only B from `namespace A.B`.
+	leanOpenScoped := `namespace TreeDBProofs
+theorem sample_a : True := trivial
+end TreeDBProofs
+
+open scoped TreeDBProofs
+#print axioms sample_a
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanOpenScoped), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	openScopedBad := validContract
+	openScopedBad.Theorems = []string{"TreeDBProofs.sample_a"}
+	writeContract(openScopedBad)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to ignore 'open scoped TreeDBProofs' for theorem name resolution")
+	}
+
+	leanMultilineEnd := `namespace A.B
+end
+  B
+theorem in_a : True := trivial
+end A
+#print axioms A.in_a
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanMultilineEnd), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mlEndGood := validContract
+	mlEndGood.Theorems = []string{"A.in_a"}
+	writeContract(mlEndGood)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to handle multiline 'end\\n  B': %v", err)
+	}
+	mlEndBad := validContract
+	mlEndBad.Theorems = []string{"A.B.in_a"}
+	writeContract(mlEndBad)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject A.B.in_a after multiline 'end\\n  B'")
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",

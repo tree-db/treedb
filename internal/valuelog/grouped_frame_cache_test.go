@@ -3,10 +3,12 @@ package valuelog
 import (
 	"bytes"
 	"errors"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -830,4 +832,799 @@ func TestGroupedFrameCacheReadByOffsetTo_VerifySemanticsAndValidation(t *testing
 	if _, _, err, hit := c.readByOffsetTo(start, false, ptrSub0, 0, nil, nil); hit || err != nil {
 		t.Fatalf("legacy slot without expectedRecordLen=(err=%v, hit=%v) want (nil, false)", err, hit)
 	}
+}
+
+func cb122FrameStart(id int) int64 {
+	return int64(id+1) * 4096
+}
+
+func cb122AccessFrame(f *File, start int64, raw []byte, offsets [MaxFrameK + 1]uint32, dst []byte) (hit bool) {
+	if _, _, err, ok := f.groupedFrameCacheReadTo(start, false, 1, &offsets, uint32(len(raw)), 0, dst); err != nil {
+		panic(err)
+	} else if ok {
+		return true
+	}
+	_ = f.groupedFrameCacheStore(start, false, 1, offsets, raw, false)
+	return false
+}
+
+func TestGroupedFrameCacheScanResistance(t *testing.T) {
+	const (
+		cacheEntries = 256
+		frameBytes   = 2048
+		hotFrames    = 128
+		scanFrames   = 2 * cacheEntries // 2x cache capacity sequential scan
+	)
+
+	f := newTestGroupedCacheFile(cacheEntries, frameBytes*2, int64(cacheEntries*frameBytes))
+	offsets := groupedCacheOffsets(frameBytes)
+	raw := bytes.Repeat([]byte("H"), frameBytes)
+	dst := make([]byte, 0, frameBytes)
+
+	// 1. Warm a Zipfian hot working set (128 frames = 50% of cache capacity).
+	rng := rand.New(rand.NewSource(122))
+	zipf := rand.NewZipf(rng, 1.05, 1.0, uint64(hotFrames-1))
+	for i := 0; i < hotFrames; i++ {
+		for rep := 0; rep < 4; rep++ {
+			cb122AccessFrame(f, cb122FrameStart(i), raw, offsets, dst)
+		}
+	}
+	for i := 0; i < hotFrames*24; i++ {
+		id := int(zipf.Uint64())
+		cb122AccessFrame(f, cb122FrameStart(id), raw, offsets, dst)
+	}
+
+	// 2. Stream a 2x-cache sequential scan of cold one-hit frames.
+	for i := 0; i < scanFrames; i++ {
+		coldStart := cb122FrameStart(100000 + i)
+		cb122AccessFrame(f, coldStart, raw, offsets, dst)
+	}
+
+	// 3. Re-probe the hot working set: TinyLFU + CLOCK must retain >= 80%.
+	hotHits := 0
+	for i := 0; i < hotFrames; i++ {
+		if _, _, err, hit := f.groupedFrameCacheReadTo(cb122FrameStart(i), false, 1, &offsets, frameBytes, 0, dst); err != nil {
+			t.Fatalf("hot probe %d: %v", i, err)
+		} else if hit {
+			hotHits++
+		}
+	}
+	hitRate := float64(hotHits) / float64(hotFrames)
+	stats := f.groupedFrameCacheDetailedStats()
+	if hitRate < 0.80 {
+		t.Fatalf("hot-set retention after 2x sequential scan = %.1f%% (%d/%d), want >= 80.0%% (stats=%+v)",
+			hitRate*100, hotHits, hotFrames, stats)
+	}
+	if stats.SkippedAdmission == 0 {
+		t.Fatalf("expected SkippedAdmission > 0 under 2x sequential scan, got stats=%+v", stats)
+	}
+	if stats.SketchBytes == 0 {
+		t.Fatalf("expected SketchBytes > 0 after admission, got stats=%+v", stats)
+	}
+
+	t.Run("shard_associativity_multi_slot", func(t *testing.T) {
+		for _, entries := range []int{1, 2, 4, 8, 15, 16, 32, 64, 256, 512, 2048, 4096} {
+			shards := groupedFrameShardCount(entries)
+			if shards <= 0 || shards > groupedFrameCacheMaxShards {
+				t.Fatalf("entries=%d: shards=%d out of range", entries, shards)
+			}
+			if shards&(shards-1) != 0 {
+				t.Fatalf("entries=%d: shards=%d not power of two", entries, shards)
+			}
+			slotsPerShard := entries / shards
+			if entries >= 16 && slotsPerShard < 4 {
+				t.Fatalf("entries=%d: slotsPerShard=%d want >= 4 (shards=%d)", entries, slotsPerShard, shards)
+			}
+			if slotsPerShard < 1 {
+				t.Fatalf("entries=%d: slotsPerShard=%d want >= 1", entries, slotsPerShard)
+			}
+		}
+	})
+
+	t.Run("lazy_sketch_not_allocated_until_first_admission", func(t *testing.T) {
+		lf := newTestGroupedCacheFile(256, 4096, 64)
+		cache := lf.ensureGroupedFrameCache()
+		if cache.sketch.Load() != nil {
+			t.Fatalf("sketch allocated eagerly in newGroupedFrameCache")
+		}
+		if _, _, err, hit := lf.groupedFrameCacheReadTo(cb122FrameStart(1), false, 1, &offsets, frameBytes, 0, dst); err != nil || hit {
+			t.Fatalf("idle read: hit=%v err=%v", hit, err)
+		}
+		if cache.sketch.Load() != nil {
+			t.Fatalf("sketch allocated on read miss")
+		}
+		if st := lf.groupedFrameCacheDetailedStats(); st.SketchBytes != 0 {
+			t.Fatalf("idle stats reported SketchBytes=%d want 0", st.SketchBytes)
+		}
+		if cache.sketch.Load() != nil {
+			t.Fatalf("sketch allocated on Stats()")
+		}
+		// Over-budget store must NOT allocate sketch.
+		if lf.groupedFrameCacheStore(cb122FrameStart(1), false, 1, offsets, raw, false) {
+			t.Fatalf("over-budget store unexpectedly succeeded")
+		}
+		if cache.sketch.Load() != nil {
+			t.Fatalf("sketch allocated on budget skip")
+		}
+		// First valid admission allocates sketch lazily.
+		smallOffsets := groupedCacheOffsets(32)
+		if !lf.groupedFrameCacheStore(cb122FrameStart(2), false, 1, smallOffsets, bytes.Repeat([]byte{'a'}, 32), false) {
+			t.Fatalf("first valid store failed")
+		}
+		if cache.sketch.Load() == nil || lf.groupedFrameCacheDetailedStats().SketchBytes == 0 {
+			t.Fatalf("sketch not lazily allocated on first admission")
+		}
+	})
+
+	t.Run("shifting_hot_set_recovers_after_halving", func(t *testing.T) {
+		sf := newTestGroupedCacheFile(cacheEntries, frameBytes*2, int64(cacheEntries*frameBytes))
+		sRng := rand.New(rand.NewSource(12299))
+		sZipf := rand.NewZipf(sRng, 1.05, 1.0, uint64(hotFrames-1))
+
+		// Phase 1: heavily warm hot set A [0..hotFrames).
+		for i := 0; i < hotFrames; i++ {
+			for rep := 0; rep < 6; rep++ {
+				cb122AccessFrame(sf, cb122FrameStart(i), raw, offsets, dst)
+			}
+		}
+		for i := 0; i < 6000; i++ {
+			cb122AccessFrame(sf, cb122FrameStart(int(sZipf.Uint64())), raw, offsets, dst)
+		}
+
+		// Phase 2: shift exclusively to hot set B [50000..50000+hotFrames) for enough
+		// accesses to drive multiple periodic halvings (> 4 * 10 * width).
+		for round := 0; round < 32; round++ {
+			for i := 0; i < hotFrames; i++ {
+				cb122AccessFrame(sf, cb122FrameStart(50000+i), raw, offsets, dst)
+			}
+			for i := 0; i < 512; i++ {
+				cb122AccessFrame(sf, cb122FrameStart(50000+int(sZipf.Uint64())), raw, offsets, dst)
+			}
+		}
+
+		cache := sf.ensureGroupedFrameCache()
+		if sk := cache.sketch.Load(); sk == nil || sk.resets.Load() == 0 {
+			t.Fatalf("expected periodic halving resets > 0 during hot-set shift")
+		}
+
+		hitsB := 0
+		for i := 0; i < hotFrames; i++ {
+			if _, _, err, hit := sf.groupedFrameCacheReadTo(cb122FrameStart(50000+i), false, 1, &offsets, frameBytes, 0, dst); err != nil {
+				t.Fatalf("hot set B probe %d: %v", i, err)
+			} else if hit {
+				hitsB++
+			}
+		}
+		rateB := float64(hitsB) / float64(hotFrames)
+		if rateB < 0.80 {
+			t.Fatalf("shifted hot set B retention = %.1f%% (%d/%d), want >= 80.0%%", rateB*100, hitsB, hotFrames)
+		}
+	})
+
+	t.Run("concurrent_tinylfu_clock_race", func(t *testing.T) {
+		rf := newTestGroupedCacheFile(64, frameBytes*2, int64(48*frameBytes))
+		cache := rf.ensureGroupedFrameCache()
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				localDst := make([]byte, 0, frameBytes)
+				for i := 0; i < 1500; i++ {
+					var fid int
+					if i%4 == 0 {
+						fid = 10000 + id*2000 + i
+					} else {
+						fid = (id*7 + i) % 32
+					}
+					cb122AccessFrame(rf, cb122FrameStart(fid), raw, offsets, localDst)
+					if i%128 == 0 {
+						_ = cache.tryEvictOldestFromShard((id + i) % len(cache.shards))
+						_ = rf.groupedFrameCacheDetailedStats()
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		st := rf.groupedFrameCacheDetailedStats()
+		if st.RetainedBytes > st.BudgetBytes && st.BudgetBytes > 0 {
+			t.Fatalf("concurrent retained bytes %d exceeded budget %d", st.RetainedBytes, st.BudgetBytes)
+		}
+	})
+}
+
+func BenchmarkGroupedFrameCache_MixedZipfScan(b *testing.B) {
+	const (
+		totalBudgetBytes = 512 << 10 // 512 KiB strict equal-memory budget
+		frameBytes       = 2048
+		baseEntries      = totalBudgetBytes / frameBytes // 256 frames
+	)
+	offsets := groupedCacheOffsets(frameBytes)
+	// Pre-allocate distinct backing slices so resident cached frames occupy
+	// distinct heap buffers rather than aliasing one shared []byte.
+	const distinctRawCount = 512
+	rawPool := make([][]byte, distinctRawCount)
+	for i := range rawPool {
+		buf := make([]byte, frameBytes)
+		buf[0] = byte(i)
+		buf[frameBytes-1] = byte(i >> 8)
+		rawPool[i] = buf
+	}
+	rawFor := func(start int64) []byte {
+		return rawPool[int((uint64(start)/4096)%distinctRawCount)]
+	}
+
+	runWorkload := func(b *testing.B, name string, buildTrace func(n int) []int64, simulateDecodeOnMiss bool) {
+		b.Run(name, func(b *testing.B) {
+			var compressed []byte
+			if simulateDecodeOnMiss {
+				compressed = bytes.Repeat([]byte("S"), frameBytes)
+			}
+
+			// Reserve exact equal-memory budget: deduct sketch metadata bytes
+			// (plus any extra shard/slot structural metadata beyond baseline)
+			// from the frame byte budget so total memory <= totalBudgetBytes.
+			f := newTestGroupedCacheFile(baseEntries, frameBytes*2, totalBudgetBytes)
+			_ = f.groupedFrameCacheStore(cb122FrameStart(0), false, 1, offsets, rawFor(cb122FrameStart(0)), false)
+			var sketchBytes int64
+			cache := f.ensureGroupedFrameCache()
+			if cache != nil {
+				if sb, ok := any(cache).(interface{ metadataBytes() uint64 }); ok {
+					sketchBytes = int64(sb.metadataBytes())
+				}
+			}
+			frameBudget := int64(totalBudgetBytes) - sketchBytes
+			if frameBudget < frameBytes {
+				frameBudget = frameBytes
+			}
+			adjEntries := int(frameBudget / frameBytes)
+			f = newTestGroupedCacheFile(adjEntries, frameBytes*2, frameBudget)
+
+			const traceLen = 65536
+			trace := buildTrace(traceLen)
+			dst := make([]byte, 0, frameBytes)
+			decScratch := make([]byte, frameBytes)
+
+			// Warmup 16K ops before timing.
+			for i := 0; i < 16384; i++ {
+				start := trace[i%traceLen]
+				cb122AccessFrame(f, start, rawFor(start), offsets, dst)
+			}
+
+			var hits, misses uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				start := trace[i%traceLen]
+				if _, _, err, hit := f.groupedFrameCacheReadTo(start, false, 1, &offsets, frameBytes, 0, dst); err != nil {
+					b.Fatal(err)
+				} else if hit {
+					hits++
+				} else {
+					misses++
+					if simulateDecodeOnMiss && len(compressed) == frameBytes {
+						// Deterministic ~400ns miss work representing decompression/CRC overhead.
+						var acc byte
+						for j := 0; j < len(compressed); j += 8 {
+							acc ^= compressed[j]
+							decScratch[j] = acc
+						}
+					}
+					_ = f.groupedFrameCacheStore(start, false, 1, offsets, rawFor(start), false)
+				}
+			}
+			b.StopTimer()
+			total := hits + misses
+			if total > 0 {
+				b.ReportMetric(100.0*float64(hits)/float64(total), "hit%")
+			}
+			b.ReportMetric(float64(sketchBytes), "sketch_B")
+			if decScratch[0] == 255 && compressed != nil {
+				b.Log(decScratch[0])
+			}
+		})
+	}
+
+	// 1. Hot Zipfian working set (128 frames) + 25% sequential scan pollution (4096 cold frames).
+	mixedZipfScanTrace := func(n int) []int64 {
+		rng := rand.New(rand.NewSource(12201))
+		zipf := rand.NewZipf(rng, 1.05, 1.0, 127)
+		out := make([]int64, n)
+		scanCursor := 0
+		for i := 0; i < n; i++ {
+			if i&3 == 0 {
+				out[i] = cb122FrameStart(100000 + (scanCursor % 4096))
+				scanCursor++
+			} else {
+				out[i] = cb122FrameStart(int(zipf.Uint64()))
+			}
+		}
+		return out
+	}
+	runWorkload(b, "HotZipf_Plus_Scan_CacheOnly", mixedZipfScanTrace, false)
+	runWorkload(b, "HotZipf_Plus_Scan_WithMissCost", mixedZipfScanTrace, true)
+
+	// 2. Shifting hot set (alternates between disjoint 128-frame hot sets every 8192 ops).
+	shiftingTrace := func(n int) []int64 {
+		rng := rand.New(rand.NewSource(12202))
+		zipf := rand.NewZipf(rng, 1.05, 1.0, 127)
+		out := make([]int64, n)
+		for i := 0; i < n; i++ {
+			phase := (i / 8192) & 1
+			out[i] = cb122FrameStart(phase*10000 + int(zipf.Uint64()))
+		}
+		return out
+	}
+	runWorkload(b, "ShiftingHotSet", shiftingTrace, true)
+
+	// 3. Working set 1.3x cache capacity (332 Zipfian frames for 256-entry cache).
+	oversubscribedTrace := func(n int) []int64 {
+		rng := rand.New(rand.NewSource(12203))
+		zipf := rand.NewZipf(rng, 1.05, 1.0, 331)
+		out := make([]int64, n)
+		for i := 0; i < n; i++ {
+			out[i] = cb122FrameStart(int(zipf.Uint64()))
+		}
+		return out
+	}
+	runWorkload(b, "WorkingSet_1.3x_Capacity", oversubscribedTrace, true)
+}
+
+func TestGroupedFrameCacheTinyLFUCodeRabbitInvariants(t *testing.T) {
+	t.Run("AdvanceWindowConcurrentNoDoubleHalve", func(t *testing.T) {
+		s := newGroupedFrameTinyLFU(256)
+		key := groupedFrameCacheHash(4096, false)
+		for i := 0; i < 32; i++ {
+			s.increment(key)
+		}
+		before := s.estimate(key)
+		if before < 12 {
+			t.Fatalf("seeded estimate=%d, want >= 12", before)
+		}
+		// Pre-fill strictly to resetThreshold - tinyLFUAccessBatch, then have
+		// TWO concurrent callers cross resetThreshold together (adding 2 *
+		// tinyLFUAccessBatch total = 1 full window + 1 excess batch).
+		s.accesses.Store(s.resetThreshold - tinyLFUAccessBatch)
+		start := make(chan struct{})
+		var ready, wg sync.WaitGroup
+		ready.Add(2)
+		wg.Add(2)
+		for w := 0; w < 2; w++ {
+			go func() {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				s.advanceWindow(tinyLFUAccessBatch, nil)
+			}()
+		}
+		ready.Wait()
+		close(start)
+		wg.Wait()
+		if resets := s.resets.Load(); resets != 1 {
+			t.Fatalf("resets after concurrent threshold cross = %d, want 1", resets)
+		}
+		if rem := s.accesses.Load(); rem != tinyLFUAccessBatch {
+			t.Fatalf("retained excess accesses = %d, want %d", rem, tinyLFUAccessBatch)
+		}
+		after := s.estimate(key)
+		if after < (before>>1) || after > (before>>1)+1 {
+			t.Fatalf("after single-window concurrent advance: estimate=%d (before=%d), want %d..%d (no double halve)",
+				after, before, before>>1, (before>>1)+1)
+		}
+		// Feeding the remaining (resetThreshold - tinyLFUAccessBatch) must
+		// trigger reset #2 immediately, proving excess was preserved.
+		s.advanceWindow(s.resetThreshold-tinyLFUAccessBatch, nil)
+		if resets := s.resets.Load(); resets != 2 {
+			t.Fatalf("resets after completing second window = %d, want 2", resets)
+		}
+	})
+
+	t.Run("AlternatingSameStripeHotKeysBothSampled", func(t *testing.T) {
+		f := newTestGroupedCacheFile(16, 4096, 16*4096)
+		c := f.ensureGroupedFrameCache()
+		sk := c.ensureTinyLFU()
+		offsets := groupedCacheOffsets(128)
+		raw := bytes.Repeat([]byte("A"), 128)
+		dst := make([]byte, 0, 128)
+
+		stripeOf := func(start int64) uint64 {
+			return ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
+		}
+		k0 := cb122FrameStart(0)
+		stripe0 := stripeOf(k0)
+		var k1 int64
+		for id := 1; id < 10000; id++ {
+			cand := cb122FrameStart(id)
+			if stripeOf(cand) == stripe0 {
+				k1 = cand
+				break
+			}
+		}
+		if k1 == 0 {
+			t.Fatal("failed to find same-stripe key")
+		}
+		if !c.store(k0, false, 1, offsets, raw, false) || !c.store(k1, false, 1, offsets, raw, false) {
+			t.Fatal("initial stores failed")
+		}
+		for i := 0; i < 128; i++ {
+			if _, _, err, hit := f.groupedFrameCacheReadTo(k0, false, 1, &offsets, 128, 0, dst); err != nil || !hit {
+				t.Fatalf("read k0 failed: hit=%v err=%v", hit, err)
+			}
+			if _, _, err, hit := f.groupedFrameCacheReadTo(k1, false, 1, &offsets, 128, 0, dst); err != nil || !hit {
+				t.Fatalf("read k1 failed: hit=%v err=%v", hit, err)
+			}
+		}
+		est0 := sk.estimate(groupedFrameCacheHash(k0, false))
+		est1 := sk.estimate(groupedFrameCacheHash(k1, false))
+		if est0 < 4 || est1 < 4 {
+			t.Fatalf("alternating same-stripe hot keys under-sampled: est0=%d est1=%d, want both >= 4", est0, est1)
+		}
+	})
+
+	t.Run("RejectedScanDoesNotEvictPeerShardHotFrame", func(t *testing.T) {
+		const frameBytes = 1024
+		const entries = 8
+		var peerEvictCalls atomic.Int64
+		var peerCache *groupedFrameCache
+		sharedBudget := newGroupedFrameCacheBudgetWithEvict(int64(4*frameBytes), func(exclude *groupedFrameCache, _ int) bool {
+			peerEvictCalls.Add(1)
+			if peerCache == nil || peerCache == exclude {
+				return false
+			}
+			for i := range peerCache.shards {
+				if peerCache.tryEvictOldestFromShard(i) > 0 {
+					return true
+				}
+			}
+			return false
+		})
+		fMain := &File{}
+		cMain := newGroupedFrameCache(fMain, entries, frameBytes*2, 0, sharedBudget)
+		fMain.groupedFrameCache.Store(cMain)
+		cMain.ensureTinyLFU()
+
+		fPeer := &File{}
+		peerCache = newGroupedFrameCache(fPeer, entries, frameBytes*2, 0, sharedBudget)
+		fPeer.groupedFrameCache.Store(peerCache)
+		peerCache.ensureTinyLFU()
+
+		offsets := groupedCacheOffsets(frameBytes)
+		raw := bytes.Repeat([]byte("P"), frameBytes)
+		dst := make([]byte, 0, frameBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 3; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(cMain.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		for _, k := range shard0Keys {
+			if !cMain.store(k, false, 1, offsets, append([]byte(nil), raw...), false) {
+				t.Fatalf("store shard0 key %d failed", k)
+			}
+		}
+		peerHot := cb122FrameStart(999)
+		if !peerCache.store(peerHot, false, 1, offsets, append([]byte(nil), raw...), false) {
+			t.Fatalf("store peerHot failed")
+		}
+		for rep := 0; rep < 64; rep++ {
+			for _, k := range shard0Keys {
+				_, _, _, _ = fMain.groupedFrameCacheReadTo(k, false, 1, &offsets, frameBytes, 0, dst)
+			}
+			_, _, _, _ = fPeer.groupedFrameCacheReadTo(peerHot, false, 1, &offsets, frameBytes, 0, dst)
+		}
+
+		var coldShard0 int64
+		for id := 50000; id < 60000; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(cMain.shards)-1)) == 0 {
+				coldShard0 = start
+				break
+			}
+		}
+		if coldShard0 == 0 {
+			t.Fatal("failed to find cold shard0 key")
+		}
+		if admitted := cMain.store(coldShard0, false, 1, offsets, append([]byte(nil), raw...), false); admitted {
+			t.Fatalf("expected cold scan key to be rejected by TinyLFU against hot local victim")
+		}
+		if got := peerEvictCalls.Load(); got != 0 {
+			t.Fatalf("TinyLFU-rejected scan invoked peer eviction callback %d times, want 0", got)
+		}
+		if _, _, err, hit := fPeer.groupedFrameCacheReadTo(peerHot, false, 1, &offsets, frameBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("peer hot frame was evicted by TinyLFU-rejected scan miss! hit=%v err=%v", hit, err)
+		}
+	})
+
+	t.Run("MultiVictimBudgetRejectionLeavesFirstResidentIntact", func(t *testing.T) {
+		const smallBytes = 1024
+		const largeBytes = 2048
+		// Budget holds exactly 2 small frames (2048 B); admitting a 2048 B cold
+		// frame requires evicting BOTH residents in shard 0.
+		f := newTestGroupedCacheFile(8, largeBytes*2, int64(2*smallBytes))
+		c := f.ensureGroupedFrameCache()
+		c.ensureTinyLFU()
+		smallOffsets := groupedCacheOffsets(smallBytes)
+		largeOffsets := groupedCacheOffsets(largeBytes)
+		dst := make([]byte, 0, largeBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 3; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		// Victim 0 is cold (freq 1); Victim 1 is hot (freq ~15).
+		if !c.store(shard0Keys[0], false, 1, smallOffsets, bytes.Repeat([]byte("C"), smallBytes), false) {
+			t.Fatal("store cold resident failed")
+		}
+		if !c.store(shard0Keys[1], false, 1, smallOffsets, bytes.Repeat([]byte("H"), smallBytes), false) {
+			t.Fatal("store hot resident failed")
+		}
+		for rep := 0; rep < 64; rep++ {
+			_, _, _, _ = f.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &smallOffsets, smallBytes, 0, dst)
+		}
+		// Warm candidate slightly above victim 0 (freq ~3) but well below victim 1.
+		candHash := groupedFrameCacheHash(shard0Keys[2], false)
+		sk := c.sketch.Load()
+		for i := 0; i < 4; i++ {
+			sk.increment(candHash)
+		}
+		// Candidate must be rejected (cannot displace hot victim 1), and cold
+		// victim 0 must remain resident (not prematurely evicted!).
+		if admitted := c.store(shard0Keys[2], false, 1, largeOffsets, bytes.Repeat([]byte("L"), largeBytes), false); admitted {
+			t.Fatal("expected large candidate to be rejected against hot 2nd victim")
+		}
+		if _, _, err, hit := f.groupedFrameCacheReadTo(shard0Keys[0], false, 1, &smallOffsets, smallBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("first resident was prematurely evicted on multi-victim rejection! hit=%v err=%v", hit, err)
+		}
+		if _, _, err, hit := f.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &smallOffsets, smallBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("hot second resident was evicted! hit=%v err=%v", hit, err)
+		}
+	})
+
+	t.Run("AdmitFloorInvalidatedOnMembershipChange", func(t *testing.T) {
+		const frameBytes = 1024
+		f := newTestGroupedCacheFile(8, frameBytes*2, int64(8*frameBytes))
+		c := f.ensureGroupedFrameCache()
+		c.ensureTinyLFU()
+		offsets := groupedCacheOffsets(frameBytes)
+		raw := bytes.Repeat([]byte("F"), frameBytes)
+		dst := make([]byte, 0, frameBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 5; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		for _, k := range shard0Keys[:4] {
+			if !c.store(k, false, 1, offsets, raw, false) {
+				t.Fatalf("store %d failed", k)
+			}
+			for rep := 0; rep < 64; rep++ {
+				_, _, _, _ = f.groupedFrameCacheReadTo(k, false, 1, &offsets, frameBytes, 0, dst)
+			}
+		}
+		_ = c.store(shard0Keys[4], false, 1, offsets, raw, false)
+		if freed := c.tryEvictOldestFromShard(0); freed == 0 {
+			t.Fatal("expected tryEvictOldestFromShard(0) to free a frame")
+		}
+		if got := c.shards[0].admitFloor.Load(); got != 0 {
+			t.Fatalf("admitFloor after peer eviction = %d, want 0", got)
+		}
+	})
+
+	t.Run("PartialBudgetDeficitOnlyEvictsRequiredLocalVictims", func(t *testing.T) {
+		const smallBytes = 1024
+		const largeBytes = 2048
+		// Budget = 3072 B with 2 x 1024 B residents -> 1024 B already free!
+		// Admitting a 2048 B candidate has deficit = 1024 B (needs ONLY 1 local
+		// victim, not 2!), so the hot 2nd resident must NOT block admission.
+		f := newTestGroupedCacheFile(8, largeBytes*2, int64(3*smallBytes))
+		c := f.ensureGroupedFrameCache()
+		c.ensureTinyLFU()
+		smallOffsets := groupedCacheOffsets(smallBytes)
+		largeOffsets := groupedCacheOffsets(largeBytes)
+		dst := make([]byte, 0, largeBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 3; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		if !c.store(shard0Keys[0], false, 1, smallOffsets, bytes.Repeat([]byte("C"), smallBytes), false) {
+			t.Fatal("store cold resident failed")
+		}
+		if !c.store(shard0Keys[1], false, 1, smallOffsets, bytes.Repeat([]byte("H"), smallBytes), false) {
+			t.Fatal("store hot resident failed")
+		}
+		for rep := 0; rep < 64; rep++ {
+			_, _, _, _ = f.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &smallOffsets, smallBytes, 0, dst)
+		}
+		candHash := groupedFrameCacheHash(shard0Keys[2], false)
+		sk := c.sketch.Load()
+		for i := 0; i < 4; i++ {
+			sk.increment(candHash)
+		}
+		if admitted := c.store(shard0Keys[2], false, 1, largeOffsets, bytes.Repeat([]byte("L"), largeBytes), false); !admitted {
+			t.Fatal("expected large candidate to be admitted by evicting only cold resident (deficit=1024B)")
+		}
+		if _, _, err, hit := f.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &smallOffsets, smallBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("hot resident should remain cached when deficit needed only 1 victim: hit=%v err=%v", hit, err)
+		}
+	})
+
+	t.Run("PinnedCOWFrameAndHotLocalResidentDoesNotPeerEvict", func(t *testing.T) {
+		const frameBytes = 1024
+		var peerEvictCalls atomic.Int64
+		var peerCache *groupedFrameCache
+		sharedBudget := newGroupedFrameCacheBudgetWithEvict(int64(3*frameBytes), func(exclude *groupedFrameCache, _ int) bool {
+			peerEvictCalls.Add(1)
+			if peerCache == nil || peerCache == exclude {
+				return false
+			}
+			for i := range peerCache.shards {
+				if peerCache.tryEvictOldestFromShard(i) > 0 {
+					return true
+				}
+			}
+			return false
+		})
+		fMain := &File{}
+		cMain := newGroupedFrameCache(fMain, 8, frameBytes*2, 0, sharedBudget)
+		fMain.groupedFrameCache.Store(cMain)
+		cMain.ensureTinyLFU()
+
+		fPeer := &File{}
+		peerCache = newGroupedFrameCache(fPeer, 8, frameBytes*2, 0, sharedBudget)
+		fPeer.groupedFrameCache.Store(peerCache)
+		peerCache.ensureTinyLFU()
+
+		offsets := groupedCacheOffsets(frameBytes)
+		dst := make([]byte, 0, frameBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 3; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(cMain.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		if !cMain.store(shard0Keys[0], false, 1, offsets, bytes.Repeat([]byte("B"), frameBytes), false) {
+			t.Fatal("store pinned cold frame failed")
+		}
+		if !cMain.store(shard0Keys[1], false, 1, offsets, bytes.Repeat([]byte("H"), frameBytes), false) {
+			t.Fatal("store hot local frame failed")
+		}
+		peerHot := cb122FrameStart(888)
+		if !peerCache.store(peerHot, false, 1, offsets, bytes.Repeat([]byte("P"), frameBytes), false) {
+			t.Fatal("store peerHot failed")
+		}
+		// Simulate an active COW borrow on shard0Keys[0] so evicting it reclaims 0 bytes.
+		s0 := &cMain.shards[0]
+		s0.mu.Lock()
+		var pinnedBuf *groupedFrameRawBuf
+		for i := range s0.slots {
+			if s0.slots[i].valid && s0.slots[i].start == shard0Keys[0] {
+				pinnedBuf = s0.slots[i].buf
+				pinnedBuf.refs.Add(1)
+				break
+			}
+		}
+		s0.mu.Unlock()
+		if pinnedBuf == nil {
+			t.Fatal("expected non-nil buf for shard0Keys[0]")
+		}
+		defer pinnedBuf.refs.Add(-1)
+
+		for rep := 0; rep < 64; rep++ {
+			_, _, _, _ = fMain.groupedFrameCacheReadTo(shard0Keys[1], false, 1, &offsets, frameBytes, 0, dst)
+		}
+		// Candidate is warmer than pinned cold slot (freq ~4) but colder than hot local slot (freq ~15).
+		sk := cMain.sketch.Load()
+		candHash := groupedFrameCacheHash(shard0Keys[2], false)
+		for i := 0; i < 4; i++ {
+			sk.increment(candHash)
+		}
+		// Because pinned slot yields 0 reclaimable bytes, planner must also
+		// check hot local resident and reject WITHOUT calling peer eviction!
+		if admitted := cMain.store(shard0Keys[2], false, 1, offsets, bytes.Repeat([]byte("C"), frameBytes), false); admitted {
+			t.Fatal("expected rejection against hot local resident when cold slot is COW-pinned")
+		}
+		if got := peerEvictCalls.Load(); got != 0 {
+			t.Fatalf("peerEvictCalls=%d, want 0 when hot local resident rejects candidate", got)
+		}
+		if _, _, err, hit := fPeer.groupedFrameCacheReadTo(peerHot, false, 1, &offsets, frameBytes, 0, dst); err != nil || !hit {
+			t.Fatalf("peer hot frame evicted: hit=%v err=%v", hit, err)
+		}
+	})
+
+	t.Run("ClockSecondChanceRefClearInMultiVictimPlan", func(t *testing.T) {
+		const smallBytes = 1024
+		const largeBytes = 2048
+		// 2 x 1024 B cold residents both with ref=true; candidate is warmer
+		// (freq ~5) and needs both slots (2048 B). Pass 0 skips ref=true,
+		// Pass 1 evaluates effRef=false (matching clockVictimLocked) so admission
+		// succeeds instead of permanently rejecting on ref=true!
+		f := newTestGroupedCacheFile(8, largeBytes*2, int64(2*smallBytes))
+		c := f.ensureGroupedFrameCache()
+		c.ensureTinyLFU()
+		smallOffsets := groupedCacheOffsets(smallBytes)
+		largeOffsets := groupedCacheOffsets(largeBytes)
+		dst := make([]byte, 0, largeBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 3; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		for _, k := range shard0Keys[:2] {
+			if !c.store(k, false, 1, smallOffsets, bytes.Repeat([]byte("R"), smallBytes), false) {
+				t.Fatalf("store %d failed", k)
+			}
+			// Single hit sets ref=true with low TinyLFU frequency (~1-2).
+			_, _, _, _ = f.groupedFrameCacheReadTo(k, false, 1, &smallOffsets, smallBytes, 0, dst)
+		}
+		sk := c.sketch.Load()
+		candHash := groupedFrameCacheHash(shard0Keys[2], false)
+		for i := 0; i < 6; i++ {
+			sk.increment(candHash)
+		}
+		if admitted := c.store(shard0Keys[2], false, 1, largeOffsets, bytes.Repeat([]byte("W"), largeBytes), false); !admitted {
+			t.Fatal("expected warmer candidate to admit via CLOCK Pass 1 (effRef=false) across ref=true residents")
+		}
+	})
+
+	t.Run("GenerationTaggedAdmitFloorBypassedOnAging", func(t *testing.T) {
+		const frameBytes = 1024
+		f := newTestGroupedCacheFile(8, frameBytes*2, int64(8*frameBytes))
+		c := f.ensureGroupedFrameCache()
+		sk := c.ensureTinyLFU()
+		offsets := groupedCacheOffsets(frameBytes)
+		dst := make([]byte, 0, frameBytes)
+
+		var shard0Keys []int64
+		for id := 1; len(shard0Keys) < 5; id++ {
+			start := cb122FrameStart(id)
+			if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+				shard0Keys = append(shard0Keys, start)
+			}
+		}
+		for _, k := range shard0Keys[:4] {
+			if !c.store(k, false, 1, offsets, bytes.Repeat([]byte("G"), frameBytes), false) {
+				t.Fatalf("store %d failed", k)
+			}
+			for rep := 0; rep < 32; rep++ {
+				_, _, _, _ = f.groupedFrameCacheReadTo(k, false, 1, &offsets, frameBytes, 0, dst)
+			}
+		}
+		// Trigger a rejection so shard 0 records a generation-tagged admitFloor.
+		_ = c.store(shard0Keys[4], false, 1, offsets, bytes.Repeat([]byte("X"), frameBytes), false)
+		packedBefore := c.shards[0].admitFloor.Load()
+		genBefore := sk.gen.Load()
+		if (packedBefore & 0xF) < 2 {
+			t.Fatalf("expected non-trivial admitFloor before aging, got packed=%#x", packedBefore)
+		}
+		if (packedBefore >> 4) != genBefore {
+			t.Fatalf("admitFloor gen=%d want %d", packedBefore>>4, genBefore)
+		}
+		// Aging bumps sk.gen by 2 (odd -> even), invalidating packedBefore in O(1)
+		// without needing a cross-shard clear sweep.
+		sk.halve()
+		genAfter := sk.gen.Load()
+		if genAfter != genBefore+2 {
+			t.Fatalf("sk.gen after halve = %d, want %d", genAfter, genBefore+2)
+		}
+		if (packedBefore >> 4) == genAfter {
+			t.Fatalf("stale packed admitFloor still matches new generation %d", genAfter)
+		}
+	})
 }

@@ -4194,6 +4194,16 @@ func (m *AppendOnly) replaceEntriesSliceWithPolicy(length int, poolPrev bool) {
 	}
 }
 
+func (m *AppendOnly) prepareLatestIndexForSortLocked() int {
+	if len(m.sortedRuns) > 0 {
+		m.rebuildLatestIndexLocked()
+	}
+	if m.latestDirty || (m.latest.len() == 0 && len(m.latest64) == 0) {
+		m.rebuildLatestIndexLocked()
+	}
+	return m.latest.len() + len(m.latest64)
+}
+
 func (m *AppendOnly) buildSortedLatestSnapshotLocked() []*appendOnlyEntry {
 	if m.count == 0 {
 		return nil
@@ -4207,18 +4217,63 @@ func (m *AppendOnly) buildSortedLatestSnapshotLocked() []*appendOnlyEntry {
 	if m.snapshot != nil && m.snapCount == m.count {
 		return m.snapshot
 	}
+	need := m.prepareLatestIndexForSortLocked()
 	active := m.entries[:m.count]
-	indices := m.buildSortedLatestIndicesLocked()
 	snapshot := m.snapshot
-	if cap(snapshot) < len(indices) {
-		snapshot = make([]*appendOnlyEntry, len(indices))
+	if m.latest.len() == 0 && len(m.latest64) > 0 {
+		itemsPtr, items := getAppendOnlySortItems64(need)
+		for k64, idx := range m.latest64 {
+			if idx >= 0 && idx < len(active) {
+				items = append(items, appendOnlySortItem64{key: k64, idx: idx})
+			}
+		}
+		sortAppendOnlySortItems64(items)
+		if cap(snapshot) < len(items) {
+			snapshot = make([]*appendOnlyEntry, len(items))
+		} else {
+			snapshot = snapshot[:len(items)]
+		}
+		for i, item := range items {
+			snapshot[i] = &active[item.idx]
+		}
+		putAppendOnlySortItems64(itemsPtr, items)
+		m.snapshot = snapshot
+		m.snapCount = m.count
+		return snapshot
+	}
+
+	itemsPtr, items := getAppendOnlySortItems(need)
+	keyChunks := m.keyArena.chunks
+	extKeys := m.extKeys
+	for _, slot := range m.latest.slots {
+		if slot.entryPlus1 != 0 {
+			idx := slot.entryPlus1 - 1
+			if idx >= 0 && idx < len(active) {
+				items = append(items, appendOnlySortItem{
+					key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
+					idx: idx,
+				})
+			}
+		}
+	}
+	for _, idx := range m.latest64 {
+		if idx >= 0 && idx < len(active) {
+			items = append(items, appendOnlySortItem{
+				key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
+				idx: idx,
+			})
+		}
+	}
+	sortAppendOnlySortItems(items)
+	if cap(snapshot) < len(items) {
+		snapshot = make([]*appendOnlyEntry, len(items))
 	} else {
-		snapshot = snapshot[:len(indices)]
+		snapshot = snapshot[:len(items)]
 	}
-	for i, idx := range indices {
-		snapshot[i] = &active[idx]
+	for i, item := range items {
+		snapshot[i] = &active[item.idx]
 	}
-	m.indexBuf = indices[:0]
+	putAppendOnlySortItems(itemsPtr, items)
 	m.snapshot = snapshot
 	m.snapCount = m.count
 	return snapshot
@@ -4234,13 +4289,53 @@ func (m *AppendOnly) buildMutableSortedIteratorEntriesLocked() []appendOnlyEntry
 		m.clearSnapshotLocked()
 		return entries
 	}
-	indices := m.buildSortedLatestIndicesLocked()
+	need := m.prepareLatestIndexForSortLocked()
 	active := m.entries[:m.count]
-	entries := getAppendOnlyIteratorEntries(len(indices))
-	for i, idx := range indices {
-		entries[i] = active[idx]
+	if m.latest.len() == 0 && len(m.latest64) > 0 {
+		itemsPtr, items := getAppendOnlySortItems64(need)
+		for k64, idx := range m.latest64 {
+			if idx >= 0 && idx < len(active) {
+				items = append(items, appendOnlySortItem64{key: k64, idx: idx})
+			}
+		}
+		sortAppendOnlySortItems64(items)
+		entries := getAppendOnlyIteratorEntries(len(items))
+		for i, item := range items {
+			entries[i] = active[item.idx]
+		}
+		putAppendOnlySortItems64(itemsPtr, items)
+		m.clearSnapshotLocked()
+		return entries
 	}
-	m.indexBuf = indices[:0]
+
+	itemsPtr, items := getAppendOnlySortItems(need)
+	keyChunks := m.keyArena.chunks
+	extKeys := m.extKeys
+	for _, slot := range m.latest.slots {
+		if slot.entryPlus1 != 0 {
+			idx := slot.entryPlus1 - 1
+			if idx >= 0 && idx < len(active) {
+				items = append(items, appendOnlySortItem{
+					key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
+					idx: idx,
+				})
+			}
+		}
+	}
+	for _, idx := range m.latest64 {
+		if idx >= 0 && idx < len(active) {
+			items = append(items, appendOnlySortItem{
+				key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
+				idx: idx,
+			})
+		}
+	}
+	sortAppendOnlySortItems(items)
+	entries := getAppendOnlyIteratorEntries(len(items))
+	for i, item := range items {
+		entries[i] = active[item.idx]
+	}
+	putAppendOnlySortItems(itemsPtr, items)
 	m.clearSnapshotLocked()
 	return entries
 }

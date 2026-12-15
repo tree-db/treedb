@@ -774,6 +774,14 @@ end A
 		t.Fatalf("expected contract guard to reject A.B.in_a after multiline 'end\\n  B'")
 	}
 
+	// 12l. Lean `#print axioms` output regex must parse theorem names containing apostrophes (foo').
+	if m := reLeanAxiomLine.FindStringSubmatch("'TreeDBProofs.foo'' depends on axioms: [propext]"); m == nil || m[1] != "TreeDBProofs.foo'" {
+		t.Fatalf("expected reLeanAxiomLine to extract TreeDBProofs.foo', got %v", m)
+	}
+	if m := reLeanAxiomLine.FindStringSubmatch("'TreeDBProofs.foo'' does not depend on any axioms"); m == nil || m[1] != "TreeDBProofs.foo'" {
+		t.Fatalf("expected reLeanAxiomLine to extract TreeDBProofs.foo' (no axioms), got %v", m)
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",

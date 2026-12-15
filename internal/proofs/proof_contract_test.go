@@ -368,7 +368,7 @@ var (
 	reLeanSingleIdent = regexp.MustCompile(`^\s*((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)\s*$`)
 	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:[\s:({\[⦃,=]|$)`)
 	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
-	reLeanAxiomLine   = regexp.MustCompile(`^'([^']+)' (?:depends on axioms: \[[^\]]*\]|does not depend on any axioms)$`)
+	reLeanAxiomLine   = regexp.MustCompile(`^'(.+)' (?:depends on axioms: \[[^\]]*\]|does not depend on any axioms)$`)
 )
 
 func findLakeBinary() string {
@@ -394,12 +394,19 @@ func collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath string) (declared 
 		hasLakeWorkspace = true
 	}
 	if hasLakeWorkspace {
-		lakeBin := findLakeBinary()
-		if lakeBin != "" {
-			return collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath)
+		required := envBool(EnvRequireLeanOracle)
+		hasPrebuiltOleans := false
+		if info, statErr := os.Stat(filepath.Join(proofsDir, ".lake", "build", "lib", "lean")); statErr == nil && info.IsDir() {
+			hasPrebuiltOleans = true
 		}
-		if envBool(EnvRequireLeanOracle) {
-			return nil, nil, fmt.Errorf("%s=1: 'lake' not found on PATH for authoritative Lean contract verification", EnvRequireLeanOracle)
+		if required || hasPrebuiltOleans {
+			lakeBin := findLakeBinary()
+			if lakeBin != "" {
+				return collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath)
+			}
+			if required {
+				return nil, nil, fmt.Errorf("%s=1: 'lake' not found on PATH for authoritative Lean contract verification", EnvRequireLeanOracle)
+			}
 		}
 	}
 	return collectLeanTheoremsAndAxiomsFallback(leanPath)

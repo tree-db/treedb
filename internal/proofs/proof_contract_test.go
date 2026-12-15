@@ -299,6 +299,7 @@ func isRunnableGoTestFunc(fn *ast.FuncDecl, testingAlias string) bool {
 var (
 	reLeanNamespace   = regexp.MustCompile(`^\s*namespace\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
 	reLeanSection     = regexp.MustCompile(`^\s*section(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
+	reLeanMutual      = regexp.MustCompile(`^\s*mutual(?:\s|$)`)
 	reLeanEnd         = regexp.MustCompile(`^\s*end(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
 	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:[\s:({\[⦃,=]|$)`)
 	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
@@ -397,6 +398,12 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 			scopeStack = append(scopeStack, leanScopeFrame{
 				isNamespace: false,
 				components:  comps,
+			})
+			continue
+		}
+		if reLeanMutual.MatchString(line) {
+			scopeStack = append(scopeStack, leanScopeFrame{
+				isNamespace: false,
 			})
 			continue
 		}

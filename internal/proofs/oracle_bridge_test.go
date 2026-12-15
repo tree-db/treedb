@@ -541,6 +541,31 @@ theorem at_root : True := trivial
 		t.Fatalf("expected contract guard to reject Outer.at_root after unnamed 'end'")
 	}
 
+	// 12c. mutual ... end inside namespace Outer must pop mutual, not Outer.
+	leanMutualInNS := `namespace Outer
+mutual
+  def f : Nat := 0
+end
+theorem sample : True := trivial
+end Outer
+#print axioms Outer.sample
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanMutualInNS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mutualGood := validContract
+	mutualGood.Theorems = []string{"Outer.sample"}
+	writeContract(mutualGood)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to preserve Outer after mutual ... end: %v", err)
+	}
+	mutualBad := validContract
+	mutualBad.Theorems = []string{"sample"}
+	writeContract(mutualBad)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject bare 'sample' when declared inside namespace Outer after mutual ... end")
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",

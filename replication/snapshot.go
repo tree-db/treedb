@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	treedb "treedb.dev"
@@ -35,6 +36,47 @@ func joinObjstoreKey(prefix, name string) string {
 		return p
 	}
 	return path.Join(p, n)
+}
+
+func verifyDBDirMatches(db *treedb.DB, dbDir string) error {
+	openDir := strings.TrimSpace(db.Dir())
+	if openDir == "" {
+		return errors.New("replication: db has empty directory")
+	}
+	cleanOpen := filepath.Clean(openDir)
+	cleanArg := filepath.Clean(dbDir)
+	openInfo, err := os.Stat(cleanOpen)
+	if err != nil {
+		return fmt.Errorf("replication: stat db directory %q: %w", cleanOpen, err)
+	}
+	argInfo, err := os.Stat(cleanArg)
+	if err != nil {
+		return fmt.Errorf("replication: stat dbDir %q: %w", cleanArg, err)
+	}
+	if !os.SameFile(openInfo, argInfo) {
+		return fmt.Errorf("replication: dbDir %q does not match open DB directory %q", cleanArg, cleanOpen)
+	}
+	return nil
+}
+
+func verifyPersistedWatermarkMatches(db *treedb.DB, keyPrefix string, wm Watermark) error {
+	persistedMeta, hasCur, err := readPersistedWatermark(db, keyPrefix, wm.PartitionID)
+	if err != nil {
+		return err
+	}
+	if !hasCur {
+		return fmt.Errorf("%w: partition %q has no persisted watermark (want %+v)", ErrWatermarkMismatch, wm.PartitionID, wm)
+	}
+	persistedWM := Watermark{
+		PartitionID: wm.PartitionID,
+		Epoch:       persistedMeta.epoch,
+		Term:        persistedMeta.term,
+		Index:       persistedMeta.index,
+	}
+	if persistedWM != wm {
+		return fmt.Errorf("%w: partition %q persisted watermark %+v != requested %+v", ErrWatermarkMismatch, wm.PartitionID, persistedWM, wm)
+	}
+	return nil
 }
 
 // ExportSnapshotCut publishes a validated, consensus-watermarked whole-dbDir
@@ -69,34 +111,39 @@ func ExportSnapshotCut(
 	if err := validateWatermark(wm); err != nil {
 		return nil, "", err
 	}
+	if err := verifyDBDirMatches(db, dbDir); err != nil {
+		return nil, "", err
+	}
 
-	keyPrefix := opts.KeyPrefix
+	var keyPrefix string
 	if opts.Applier != nil {
 		if opts.Applier.db != db {
 			return nil, "", errors.New("replication: opts.Applier does not match db")
 		}
-		if keyPrefix != "" && keyPrefix != opts.Applier.keyPrefix {
-			return nil, "", fmt.Errorf("replication: opts.KeyPrefix %q does not match Applier KeyPrefix %q", keyPrefix, opts.Applier.keyPrefix)
+		if opts.KeyPrefix != "" {
+			normPrefix, prefixErr := normalizeAndValidateKeyPrefix(opts.KeyPrefix)
+			if prefixErr != nil {
+				return nil, "", prefixErr
+			}
+			if normPrefix != opts.Applier.keyPrefix {
+				return nil, "", fmt.Errorf("replication: opts.KeyPrefix %q does not match Applier KeyPrefix %q", normPrefix, opts.Applier.keyPrefix)
+			}
 		}
 		keyPrefix = opts.Applier.keyPrefix
-	}
-	if keyPrefix == "" {
-		keyPrefix = defaultKeyPrefix
+	} else {
+		var prefixErr error
+		keyPrefix, prefixErr = normalizeAndValidateKeyPrefix(opts.KeyPrefix)
+		if prefixErr != nil {
+			return nil, "", prefixErr
+		}
 	}
 
-	var (
-		unlock func()
-		locked bool
-	)
+	var unlock func()
 	if opts.Applier != nil {
-		mu := opts.Applier.partitionMutex(wm.PartitionID)
-		mu.Lock()
-		locked = true
-		unlock = func() {
-			if locked {
-				locked = false
-				mu.Unlock()
-			}
+		var lockErr error
+		unlock, lockErr = acquirePartitionLock(ctx, db, keyPrefix, wm.PartitionID)
+		if lockErr != nil {
+			return nil, "", lockErr
 		}
 		defer unlock()
 	}
@@ -105,21 +152,8 @@ func ExportSnapshotCut(
 		return nil, "", err
 	}
 
-	persistedMeta, hasCur, err := readPersistedWatermark(db, keyPrefix, wm.PartitionID)
-	if err != nil {
+	if err := verifyPersistedWatermarkMatches(db, keyPrefix, wm); err != nil {
 		return nil, "", err
-	}
-	if !hasCur {
-		return nil, "", fmt.Errorf("%w: partition %q has no persisted watermark (want %+v)", ErrWatermarkMismatch, wm.PartitionID, wm)
-	}
-	persistedWM := Watermark{
-		PartitionID: wm.PartitionID,
-		Epoch:       persistedMeta.epoch,
-		Term:        persistedMeta.term,
-		Index:       persistedMeta.index,
-	}
-	if persistedWM != wm {
-		return nil, "", fmt.Errorf("%w: partition %q persisted watermark %+v != requested %+v", ErrWatermarkMismatch, wm.PartitionID, persistedWM, wm)
 	}
 
 	pubOpts := opts.PublishOpts
@@ -137,7 +171,14 @@ func ExportSnapshotCut(
 	manifest.ConsensusTerm = wm.Term
 	manifest.ConsensusIndex = wm.Index
 
-	// Release the partition apply mutex once the checkpoint and archive/segment
+	// Re-verify the persisted watermark after staging (before publishing
+	// <prefix>/manifest.json) so callers with opts.Applier == nil fail closed if
+	// the partition advanced concurrently during checkpoint/upload.
+	if err := verifyPersistedWatermarkMatches(db, keyPrefix, wm); err != nil {
+		return nil, "", err
+	}
+
+	// Release the partition apply lock once the checkpoint and archive/segment
 	// staging cut are complete so network manifest publication does not stall
 	// subsequent applies on the partition.
 	if unlock != nil {
@@ -165,16 +206,24 @@ func ExportSnapshotCut(
 }
 
 // InstallSnapshotCut restores a verified whole-dbDir snapshot via
-// objstore.RestoreSnapshot into dstDir and returns the restored SnapshotManifest,
-// its embedded consensus Watermark, and the manifest's observed ETag (for subsequent
-// CAS-fenced ExportSnapshotCut calls without a TOCTOU re-read).
+// objstore.RestoreSnapshotWithValidator into dstDir and returns the restored
+// SnapshotManifest, its embedded consensus Watermark, and the manifest's
+// observed ETag (for subsequent CAS-fenced ExportSnapshotCut calls without a
+// TOCTOU re-read). Watermark validation runs before staging or modifying dstDir.
 func InstallSnapshotCut(
 	ctx context.Context,
 	backend objstore.Backend,
 	prefix string,
 	dstDir string,
 ) (manifest *objstore.SnapshotManifest, wm Watermark, etag string, err error) {
-	manifest, etag, err = objstore.RestoreSnapshot(ctx, backend, prefix, dstDir)
+	manifest, etag, err = objstore.RestoreSnapshotWithValidator(ctx, backend, prefix, dstDir, func(m *objstore.SnapshotManifest) error {
+		return validateWatermark(Watermark{
+			PartitionID: m.PartitionID,
+			Epoch:       m.ConsensusEpoch,
+			Term:        m.ConsensusTerm,
+			Index:       m.ConsensusIndex,
+		})
+	})
 	if err != nil {
 		return nil, Watermark{}, "", err
 	}
@@ -183,10 +232,6 @@ func InstallSnapshotCut(
 		Epoch:       manifest.ConsensusEpoch,
 		Term:        manifest.ConsensusTerm,
 		Index:       manifest.ConsensusIndex,
-	}
-	if err := validateWatermark(wm); err != nil {
-		_ = os.RemoveAll(dstDir)
-		return nil, Watermark{}, "", err
 	}
 	return manifest, wm, etag, nil
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -20,11 +22,14 @@ const (
 	// preserving exact parity with collections/vectorpartition.
 	MaxIdempotencyKeyBytesV1 = 1024
 
+	// MaxPartitionIDBytes bounds the maximum UTF-8 byte length of a Watermark
+	// PartitionID so replication metadata keys stay well below storage key limits.
+	MaxPartitionIDBytes = 1024
+
 	envelopeMagic         = "TDBE"
 	envelopeHeaderBytes   = 4 + 1 + 8 + 8 + 8 + 4 + 4 + 4 // magic + ver + epoch + term + index + 3 lengths = 41
 	envelopeChecksumBytes = 4
 	envelopeMinBytes      = envelopeHeaderBytes + envelopeChecksumBytes
-	maxPartitionIDBytes   = 64 << 10
 )
 
 var (
@@ -37,8 +42,8 @@ var (
 	// ErrCorruptEnvelope is returned when an encoded CommandEnvelope fails
 	// framing, version, length, or CRC32C verification.
 	ErrCorruptEnvelope = errors.New("replication: corrupt command envelope")
-	// ErrInvalidWatermark is returned when a Watermark has an empty PartitionID
-	// or a zero Index.
+	// ErrInvalidWatermark is returned when a Watermark has an empty, invalid UTF-8,
+	// NUL-containing, or oversized PartitionID, or a zero Index.
 	ErrInvalidWatermark = errors.New("replication: invalid watermark")
 	// ErrInvalidIdempotency is returned when an IdempotencyKey equals
 	// NoIdempotencyTokenV1 or exceeds MaxIdempotencyKeyBytesV1 bytes.
@@ -46,6 +51,9 @@ var (
 	// ErrWatermarkMismatch is returned by ExportSnapshotCut when the DB's
 	// persisted watermark for wm.PartitionID does not match wm.
 	ErrWatermarkMismatch = errors.New("replication: snapshot watermark does not match DB state")
+	// ErrBatchCommitForbidden is returned when an ApplyFunc attempts to call Write,
+	// WriteSync, or Close on the StateApplier-managed treedb.Batch.
+	ErrBatchCommitForbidden = errors.New("replication: ApplyFunc must not commit or close the apply batch")
 
 	castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 )
@@ -67,12 +75,25 @@ type CommandEnvelope struct {
 	Payload        []byte // opaque application/collection command payload
 }
 
-func validateWatermark(wm Watermark) error {
-	if wm.PartitionID == "" {
+func validatePartitionID(partitionID string) error {
+	if partitionID == "" {
 		return fmt.Errorf("%w: partition_id is empty", ErrInvalidWatermark)
 	}
-	if len(wm.PartitionID) > maxPartitionIDBytes {
-		return fmt.Errorf("%w: partition_id length %d exceeds %d", ErrInvalidWatermark, len(wm.PartitionID), maxPartitionIDBytes)
+	if len(partitionID) > MaxPartitionIDBytes {
+		return fmt.Errorf("%w: partition_id length %d exceeds %d", ErrInvalidWatermark, len(partitionID), MaxPartitionIDBytes)
+	}
+	if !utf8.ValidString(partitionID) {
+		return fmt.Errorf("%w: partition_id is not valid UTF-8", ErrInvalidWatermark)
+	}
+	if strings.IndexByte(partitionID, 0) >= 0 {
+		return fmt.Errorf("%w: partition_id must not contain NUL byte", ErrInvalidWatermark)
+	}
+	return nil
+}
+
+func validateWatermark(wm Watermark) error {
+	if err := validatePartitionID(wm.PartitionID); err != nil {
+		return err
 	}
 	if wm.Index == 0 {
 		return fmt.Errorf("%w: index must be >= 1", ErrInvalidWatermark)

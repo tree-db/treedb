@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -294,15 +295,126 @@ func TestExportSnapshotCutNonConditionalFallbackAndUnwatermarkedInstallRejection
 		t.Fatalf("unexpected non-conditional result: m=%+v etag=%q", m, etag)
 	}
 
-	// Unwatermarked plain objstore snapshot must be rejected by InstallSnapshotCut.
+	// Unwatermarked plain objstore snapshot must be rejected by InstallSnapshotCut
+	// BEFORE staging or touching dstDir.
 	unwmBackend := objstore.NewMemoryBackend()
 	if _, err := objstore.PublishSnapshot(ctx, srcDB, srcDir, unwmBackend, "unwm/p", objstore.PublishOptions{
 		SnapshotID: "no-wm",
 	}); err != nil {
 		t.Fatalf("PublishSnapshot: %v", err)
 	}
-	dstDir := filepath.Join(t.TempDir(), "unwm-dst")
+	unwmParent := t.TempDir()
+	dstDir := filepath.Join(unwmParent, "unwm-dst")
 	if _, _, _, err := replication.InstallSnapshotCut(ctx, unwmBackend, "unwm/p", dstDir); !errors.Is(err, replication.ErrInvalidWatermark) {
 		t.Fatalf("InstallSnapshotCut(unwatermarked): err=%v, want ErrInvalidWatermark", err)
+	}
+	if _, statErr := os.Stat(dstDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("dstDir should not exist after rejected InstallSnapshotCut: statErr=%v", statErr)
+	}
+	if entries, err := os.ReadDir(unwmParent); err != nil || len(entries) != 0 {
+		t.Fatalf("expected zero leftover entries in parent dir, got len=%d err=%v", len(entries), err)
+	}
+
+	// Pre-existing empty dstDir must remain untouched (not removed!) on invalid manifest.
+	preExistingEmpty := filepath.Join(t.TempDir(), "preexisting-empty")
+	if err := os.MkdirAll(preExistingEmpty, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if _, _, _, err := replication.InstallSnapshotCut(ctx, unwmBackend, "unwm/p", preExistingEmpty); !errors.Is(err, replication.ErrInvalidWatermark) {
+		t.Fatalf("InstallSnapshotCut(preexisting empty): err=%v, want ErrInvalidWatermark", err)
+	}
+	if info, statErr := os.Stat(preExistingEmpty); statErr != nil || !info.IsDir() {
+		t.Fatalf("pre-existing empty dstDir must remain intact after rejected InstallSnapshotCut: info=%v err=%v", info, statErr)
+	}
+}
+
+func TestExportSnapshotCutRejectsMismatchedDBDir(t *testing.T) {
+	ctx := context.Background()
+	dir1 := filepath.Join(t.TempDir(), "db1")
+	dir2 := filepath.Join(t.TempDir(), "db2")
+	db1 := openTestDB(t, dir1)
+	defer func() { _ = db1.Close() }()
+	db2 := openTestDB(t, dir2)
+	defer func() { _ = db2.Close() }()
+
+	applier1, err := replication.NewStateApplier(db1, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+	wm := replication.Watermark{PartitionID: "p-mismatch", Epoch: 1, Term: 1, Index: 1}
+	if _, err := applier1.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("k1"), []byte("v1"))
+	}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	backend := objstore.NewMemoryBackend()
+	_, _, err = replication.ExportSnapshotCut(ctx, db1, dir2, backend, "mismatch/p", wm, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "cut-mismatch"},
+		Applier:     applier1,
+	})
+	if err == nil || !strings.Contains(err.Error(), "does not match open DB directory") {
+		t.Fatalf("ExportSnapshotCut(db1, dir2) err=%v, want directory mismatch error", err)
+	}
+	if _, getErr := backend.Get(ctx, "mismatch/p/"+objstore.DefaultManifestFileName); !errors.Is(getErr, objstore.ErrNotFound) {
+		t.Fatalf("manifest should not be published on dbDir mismatch: getErr=%v", getErr)
+	}
+}
+
+func TestExportSnapshotCutWithoutApplierDetectsConcurrentWatermarkAdvance(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	srcDB := openTestDB(t, srcDir)
+	defer func() { _ = srcDB.Close() }()
+
+	applier, err := replication.NewStateApplier(srcDB, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+
+	wm1 := replication.Watermark{PartitionID: "p-race", Epoch: 1, Term: 1, Index: 1}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm1,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("k1"), []byte("v1"))
+	}); err != nil {
+		t.Fatalf("Apply(wm1): %v", err)
+	}
+
+	var once sync.Once
+	var applyErr error
+	backend := &hookConditionalBackend{
+		MemoryBackend: objstore.NewMemoryBackend(),
+		onPut: func(_ context.Context, key string) {
+			if strings.HasSuffix(key, "meta.tar.zst") {
+				once.Do(func() {
+					_, applyErr = applier.Apply(ctx, replication.CommandEnvelope{
+						Version:   replication.EnvelopeVersionV1,
+						Watermark: replication.Watermark{PartitionID: "p-race", Epoch: 1, Term: 1, Index: 2},
+					}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+						return nil, batch.Set([]byte("k2"), []byte("v2"))
+					})
+				})
+			}
+		},
+	}
+
+	// opts.Applier is nil, so staging is not serialized against Apply; the post-stage
+	// watermark re-check MUST fail closed with ErrWatermarkMismatch and NOT publish manifest.json.
+	_, _, err = replication.ExportSnapshotCut(ctx, srcDB, srcDir, backend, "race/p", wm1, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "cut-race"},
+	})
+	if applyErr != nil {
+		t.Fatalf("concurrent Apply during staging failed: %v", applyErr)
+	}
+	if !errors.Is(err, replication.ErrWatermarkMismatch) {
+		t.Fatalf("ExportSnapshotCut(Applier=nil with concurrent advance) err=%v, want ErrWatermarkMismatch", err)
+	}
+	if _, getErr := backend.Get(ctx, "race/p/"+objstore.DefaultManifestFileName); !errors.Is(getErr, objstore.ErrNotFound) {
+		t.Fatalf("pointer manifest published despite concurrent watermark advance: getErr=%v", getErr)
 	}
 }

@@ -6,11 +6,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/replication"
@@ -62,8 +64,12 @@ func TestEnvelopeCodecRoundTripAndCorruption(t *testing.T) {
 
 	// Mutating raw bytes after decode must not alias decoded Payload.
 	enc1Copy := append([]byte(nil), enc1...)
+	gotCopy, err := replication.DecodeEnvelope(enc1Copy)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope(copy): %v", err)
+	}
 	enc1Copy[len(enc1Copy)-5] ^= 0xff
-	if !bytes.Equal(got.Payload, orig.Payload) {
+	if !bytes.Equal(gotCopy.Payload, orig.Payload) {
 		t.Fatal("DecodeEnvelope payload aliased caller buffer")
 	}
 
@@ -93,6 +99,24 @@ func TestEnvelopeCodecRoundTripAndCorruption(t *testing.T) {
 		{
 			name: "empty_partition",
 			env:  replication.CommandEnvelope{Watermark: replication.Watermark{Index: 1}},
+			want: replication.ErrInvalidWatermark,
+		},
+		{
+			name: "invalid_utf8_partition",
+			env:  replication.CommandEnvelope{Watermark: replication.Watermark{PartitionID: "\xff", Index: 1}},
+			want: replication.ErrInvalidWatermark,
+		},
+		{
+			name: "nul_byte_partition",
+			env:  replication.CommandEnvelope{Watermark: replication.Watermark{PartitionID: "part\x001", Index: 1}},
+			want: replication.ErrInvalidWatermark,
+		},
+		{
+			name: "oversized_partition",
+			env: replication.CommandEnvelope{Watermark: replication.Watermark{
+				PartitionID: strings.Repeat("a", replication.MaxPartitionIDBytes+1),
+				Index:       1,
+			}},
 			want: replication.ErrInvalidWatermark,
 		},
 		{
@@ -131,6 +155,40 @@ func TestEnvelopeCodecRoundTripAndCorruption(t *testing.T) {
 				t.Fatalf("EncodeEnvelope(%s): err=%v, want %v", tc.name, err, tc.want)
 			}
 		})
+	}
+
+	// Exact MaxPartitionIDBytes boundary MUST be accepted.
+	maxPartEnv := replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: replication.Watermark{PartitionID: strings.Repeat("p", replication.MaxPartitionIDBytes), Index: 1},
+	}
+	rawMax, err := replication.EncodeEnvelope(maxPartEnv)
+	if err != nil {
+		t.Fatalf("EncodeEnvelope(MaxPartitionIDBytes): %v", err)
+	}
+	if decodedMax, err := replication.DecodeEnvelope(rawMax); err != nil || decodedMax.Watermark.PartitionID != maxPartEnv.Watermark.PartitionID {
+		t.Fatalf("DecodeEnvelope(MaxPartitionIDBytes): got=%+v err=%v", decodedMax, err)
+	}
+
+	// Craft raw wire frames with valid CRC32C carrying invalid UTF-8 / NUL / oversized PartitionIDs
+	// to verify DecodeEnvelope rejects them with ErrInvalidWatermark.
+	craftRawEnvelope := func(partID string) []byte {
+		buf := make([]byte, 41+len(partID)+4)
+		copy(buf[0:4], "TDBE")
+		buf[4] = replication.EnvelopeVersionV1
+		binary.BigEndian.PutUint64(buf[5:13], 1)
+		binary.BigEndian.PutUint64(buf[13:21], 1)
+		binary.BigEndian.PutUint64(buf[21:29], 1)
+		binary.BigEndian.PutUint32(buf[29:33], uint32(len(partID)))
+		copy(buf[41:], partID)
+		sum := crc32.Checksum(buf[:41+len(partID)], crc32.MakeTable(crc32.Castagnoli))
+		binary.BigEndian.PutUint32(buf[41+len(partID):], sum)
+		return buf
+	}
+	for _, badPart := range []string{"\xff", "p\x001", strings.Repeat("z", replication.MaxPartitionIDBytes+1)} {
+		if _, err := replication.DecodeEnvelope(craftRawEnvelope(badPart)); !errors.Is(err, replication.ErrInvalidWatermark) {
+			t.Fatalf("DecodeEnvelope(badPart len=%d): err=%v, want ErrInvalidWatermark", len(badPart), err)
+		}
 	}
 }
 
@@ -463,5 +521,306 @@ func TestStateApplierPerPartitionLinearizableRMWConcurrency(t *testing.T) {
 	gotCounter := binary.BigEndian.Uint64(raw)
 	if gotCounter != uint64(appliedCount.Load()) || gotCounter == 0 {
 		t.Fatalf("counter=%d != appliedCount=%d (lost RMW update!)", gotCounter, appliedCount.Load())
+	}
+}
+
+func TestStateApplierSharedLockAcrossInstancesAndContextCancel(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t, filepath.Join(t.TempDir(), "db"))
+	defer func() { _ = db.Close() }()
+
+	// Two separate StateApplier instances sharing the same (db, KeyPrefix) must
+	// serialize RMW operations on the same partition without losing increments.
+	applierA, err := replication.NewStateApplier(db, replication.Options{KeyPrefix: "shared/", Sync: false})
+	if err != nil {
+		t.Fatalf("NewStateApplier(A): %v", err)
+	}
+	applierB, err := replication.NewStateApplier(db, replication.Options{KeyPrefix: "shared/", Sync: false})
+	if err != nil {
+		t.Fatalf("NewStateApplier(B): %v", err)
+	}
+
+	const workers = 8
+	const opsPerWorker = 20
+	var nextIdx atomic.Uint64
+	var appliedCount atomic.Int64
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*opsPerWorker)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		ap := applierA
+		if w%2 == 1 {
+			ap = applierB
+		}
+		go func(ap *replication.StateApplier) {
+			defer wg.Done()
+			for i := 0; i < opsPerWorker; i++ {
+				idx := nextIdx.Add(1)
+				res, err := ap.Apply(ctx, replication.CommandEnvelope{
+					Version:   replication.EnvelopeVersionV1,
+					Watermark: replication.Watermark{PartitionID: "shared-part", Epoch: 1, Term: 1, Index: idx},
+				}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+					raw, getErr := db.Get([]byte("shared-counter"))
+					if getErr != nil {
+						return nil, getErr
+					}
+					var cur uint64
+					if len(raw) == 8 {
+						cur = binary.BigEndian.Uint64(raw)
+					}
+					var next [8]byte
+					binary.BigEndian.PutUint64(next[:], cur+1)
+					return nil, batch.Set([]byte("shared-counter"), next[:])
+				})
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if res.Applied {
+					appliedCount.Add(1)
+				}
+			}
+		}(ap)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("shared-instance Apply error: %v", err)
+	}
+	raw, err := db.Get([]byte("shared-counter"))
+	if err != nil || len(raw) != 8 {
+		t.Fatalf("db.Get(shared-counter): len=%d err=%v", len(raw), err)
+	}
+	if got := binary.BigEndian.Uint64(raw); got != uint64(appliedCount.Load()) || got == 0 {
+		t.Fatalf("shared-counter=%d != appliedCount=%d (shared lock failed to serialize instances)", got, appliedCount.Load())
+	}
+
+	// Queued Apply must unblock immediately when its context cancels while another
+	// Apply holds the partition lock.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	holderErr := make(chan error, 1)
+	go func() {
+		_, err := applierA.Apply(ctx, replication.CommandEnvelope{
+			Version:   replication.EnvelopeVersionV1,
+			Watermark: replication.Watermark{PartitionID: "cancel-part", Epoch: 1, Term: 1, Index: 1},
+		}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+			close(entered)
+			<-release
+			return nil, batch.Set([]byte("cancel-k1"), []byte("v1"))
+		})
+		holderErr <- err
+	}()
+
+	<-entered
+
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, waitErr := applierB.Apply(waitCtx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: replication.Watermark{PartitionID: "cancel-part", Epoch: 1, Term: 1, Index: 2},
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("cancel-k2"), []byte("v2"))
+	})
+	elapsed := time.Since(start)
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		close(release)
+		t.Fatalf("queued Apply err=%v, want context.DeadlineExceeded", waitErr)
+	}
+	if elapsed > 2*time.Second {
+		close(release)
+		t.Fatalf("queued Apply did not unblock promptly on ctx cancel (elapsed=%v)", elapsed)
+	}
+
+	close(release)
+	if err := <-holderErr; err != nil {
+		t.Fatalf("holder Apply failed: %v", err)
+	}
+}
+
+func TestStateApplierUnambiguousPrefixBoundaryAndNULRejection(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t, filepath.Join(t.TempDir(), "db"))
+	defer func() { _ = db.Close() }()
+
+	if _, err := replication.NewStateApplier(db, replication.Options{KeyPrefix: "bad\x00prefix"}); err == nil {
+		t.Fatal("expected NewStateApplier to reject KeyPrefix containing NUL byte")
+	}
+
+	applierA, err := replication.NewStateApplier(db, replication.Options{KeyPrefix: "r/", Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier(A): %v", err)
+	}
+	applierB, err := replication.NewStateApplier(db, replication.Options{KeyPrefix: "r/wm/", Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier(B): %v", err)
+	}
+
+	wmA := replication.Watermark{PartitionID: "wm/p", Epoch: 1, Term: 1, Index: 7}
+	wmB := replication.Watermark{PartitionID: "p", Epoch: 2, Term: 3, Index: 9}
+
+	if _, err := applierA.Apply(ctx, replication.CommandEnvelope{
+		Version:        replication.EnvelopeVersionV1,
+		Watermark:      wmA,
+		IdempotencyKey: "k-shared",
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return []byte("resp-A"), batch.Set([]byte("dataA"), []byte("A"))
+	}); err != nil {
+		t.Fatalf("Apply(A): %v", err)
+	}
+	if _, err := applierB.Apply(ctx, replication.CommandEnvelope{
+		Version:        replication.EnvelopeVersionV1,
+		Watermark:      wmB,
+		IdempotencyKey: "k-shared",
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return []byte("resp-B"), batch.Set([]byte("dataB"), []byte("B"))
+	}); err != nil {
+		t.Fatalf("Apply(B): %v", err)
+	}
+
+	gotA, err := applierA.AppliedWatermark("wm/p")
+	if err != nil || gotA != wmA {
+		t.Fatalf("AppliedWatermark(A) = %+v (err=%v), want %+v", gotA, err, wmA)
+	}
+	gotB, err := applierB.AppliedWatermark("p")
+	if err != nil || gotB != wmB {
+		t.Fatalf("AppliedWatermark(B) = %+v (err=%v), want %+v", gotB, err, wmB)
+	}
+
+	foundA, respA, err := applierA.LookupIdempotency("wm/p", "k-shared")
+	if err != nil || !foundA || string(respA) != "resp-A" {
+		t.Fatalf("LookupIdempotency(A) = (%v, %q, %v)", foundA, respA, err)
+	}
+	foundB, respB, err := applierB.LookupIdempotency("p", "k-shared")
+	if err != nil || !foundB || string(respB) != "resp-B" {
+		t.Fatalf("LookupIdempotency(B) = (%v, %q, %v)", foundB, respB, err)
+	}
+}
+
+func TestStateApplierForbidsCallbackCommitAndClose(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t, filepath.Join(t.TempDir(), "db"))
+	defer func() { _ = db.Close() }()
+
+	applier, err := replication.NewStateApplier(db, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		fn   replication.ApplyFunc
+	}{
+		{
+			name: "write_return_err",
+			fn: func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+				if err := batch.Set([]byte("leaked"), []byte("1")); err != nil {
+					return nil, err
+				}
+				return nil, batch.Write()
+			},
+		},
+		{
+			name: "write_sync_return_err",
+			fn: func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+				if err := batch.Set([]byte("leaked"), []byte("1")); err != nil {
+					return nil, err
+				}
+				return nil, batch.WriteSync()
+			},
+		},
+		{
+			name: "close_return_err",
+			fn: func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+				if err := batch.Set([]byte("leaked"), []byte("1")); err != nil {
+					return nil, err
+				}
+				return nil, batch.Close()
+			},
+		},
+		{
+			name: "write_ignored_error",
+			fn: func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+				if err := batch.Set([]byte("leaked"), []byte("1")); err != nil {
+					return nil, err
+				}
+				_ = batch.Write()
+				return []byte("ignored"), nil
+			},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			partID := fmt.Sprintf("forbid-%d", i)
+			_, err := applier.Apply(ctx, replication.CommandEnvelope{
+				Version:   replication.EnvelopeVersionV1,
+				Watermark: replication.Watermark{PartitionID: partID, Epoch: 1, Term: 1, Index: 1},
+			}, tc.fn)
+			if !errors.Is(err, replication.ErrBatchCommitForbidden) {
+				t.Fatalf("Apply(%s) err=%v, want ErrBatchCommitForbidden", tc.name, err)
+			}
+			if val, getErr := db.Get([]byte("leaked")); getErr != nil || len(val) != 0 {
+				t.Fatalf("Apply(%s) leaked uncommitted write: val=%q err=%v", tc.name, val, getErr)
+			}
+			if wm, wmErr := applier.AppliedWatermark(partID); wmErr != nil || wm != (replication.Watermark{}) {
+				t.Fatalf("Apply(%s) advanced watermark: wm=%+v err=%v", tc.name, wm, wmErr)
+			}
+		})
+	}
+}
+
+func TestStateApplierCallbackSafeReads(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t, filepath.Join(t.TempDir(), "db"))
+	defer func() { _ = db.Close() }()
+
+	applier, err := replication.NewStateApplier(db, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+
+	wm1 := replication.Watermark{PartitionID: "cb-part", Epoch: 1, Term: 1, Index: 1}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:        replication.EnvelopeVersionV1,
+		Watermark:      wm1,
+		IdempotencyKey: "k1",
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return []byte("resp-1"), batch.Set([]byte("cb/1"), []byte("one"))
+	}); err != nil {
+		t.Fatalf("Apply(1): %v", err)
+	}
+
+	// Calling AppliedWatermark and LookupIdempotency inside ApplyFunc must not deadlock
+	// and must observe the previously committed watermark and idempotency entry.
+	wm2 := replication.Watermark{PartitionID: "cb-part", Epoch: 1, Term: 1, Index: 2}
+	var observedWM replication.Watermark
+	var observedFound bool
+	var observedResp []byte
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:        replication.EnvelopeVersionV1,
+		Watermark:      wm2,
+		IdempotencyKey: "k2",
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		var readErr error
+		observedWM, readErr = applier.AppliedWatermark("cb-part")
+		if readErr != nil {
+			return nil, readErr
+		}
+		observedFound, observedResp, readErr = applier.LookupIdempotency("cb-part", "k1")
+		if readErr != nil {
+			return nil, readErr
+		}
+		return []byte("resp-2"), batch.Set([]byte("cb/2"), []byte("two"))
+	}); err != nil {
+		t.Fatalf("Apply(2): %v", err)
+	}
+	if observedWM != wm1 {
+		t.Fatalf("observedWM inside ApplyFunc = %+v, want %+v", observedWM, wm1)
+	}
+	if !observedFound || string(observedResp) != "resp-1" {
+		t.Fatalf("observed LookupIdempotency inside ApplyFunc = (%v, %q), want (true, resp-1)", observedFound, observedResp)
 	}
 }

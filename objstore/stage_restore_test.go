@@ -353,3 +353,168 @@ func TestRestoreSnapshotFailsOnNonEmptyDstAndCleansStagingOnError(t *testing.T) 
 		}
 	}
 }
+
+type conditionalNoGetWithETagBackend struct {
+	inner *objstore.MemoryBackend
+}
+
+var _ objstore.ConditionalBackend = (*conditionalNoGetWithETagBackend)(nil)
+
+func (b *conditionalNoGetWithETagBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+
+func (b *conditionalNoGetWithETagBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+
+func (b *conditionalNoGetWithETagBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+
+func (b *conditionalNoGetWithETagBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func (b *conditionalNoGetWithETagBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType string, expectedETag string) (string, error) {
+	return b.inner.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+
+func (b *conditionalNoGetWithETagBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	return b.inner.PutIfAbsent(ctx, key, data, contentType)
+}
+
+type nonConditionalNoGetWithETagBackend struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *nonConditionalNoGetWithETagBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+
+func (b *nonConditionalNoGetWithETagBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+
+func (b *nonConditionalNoGetWithETagBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+
+func (b *nonConditionalNoGetWithETagBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestRestoreSnapshotConditionalWithoutGetWithETagFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	srcDB := openTestStandaloneDB(t, srcDir)
+	if err := srcDB.SetSync([]byte("k1"), []byte("v1")); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	mem := objstore.NewMemoryBackend()
+	const prefix = "tenant/cond-nogwe"
+	if _, err := objstore.PublishSnapshot(ctx, srcDB, srcDir, mem, prefix, objstore.PublishOptions{
+		SnapshotID: "snap-1",
+	}); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	_ = srcDB.Close()
+
+	// ConditionalBackend without GetWithETagBackend MUST fail closed.
+	condNoGWE := &conditionalNoGetWithETagBackend{inner: mem}
+	dstFail := filepath.Join(t.TempDir(), "dst-fail")
+	_, _, err := objstore.RestoreSnapshot(ctx, condNoGWE, prefix, dstFail)
+	if err == nil || !strings.Contains(err.Error(), "GetWithETagBackend") {
+		t.Fatalf("RestoreSnapshot(conditional without GetWithETagBackend) err=%v, want GetWithETagBackend error", err)
+	}
+	if _, statErr := os.Stat(dstFail); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("dstFail should not exist after fail-closed error: statErr=%v", statErr)
+	}
+
+	// Non-conditional backend without GetWithETagBackend succeeds with empty ETag (no racy Stat fallback).
+	plainNoGWE := &nonConditionalNoGetWithETagBackend{inner: mem}
+	dstPlain := filepath.Join(t.TempDir(), "dst-plain")
+	gotManifest, gotETag, err := objstore.RestoreSnapshot(ctx, plainNoGWE, prefix, dstPlain)
+	if err != nil {
+		t.Fatalf("RestoreSnapshot(plain without GetWithETagBackend): %v", err)
+	}
+	if gotManifest.SnapshotID != "snap-1" {
+		t.Fatalf("SnapshotID = %q, want snap-1", gotManifest.SnapshotID)
+	}
+	if gotETag != "" {
+		t.Fatalf("expected empty ETag for non-conditional backend without GetWithETagBackend, got %q", gotETag)
+	}
+}
+
+func TestRestoreSnapshotWithValidatorRejectsBeforeTouchingDstDir(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	srcDB := openTestStandaloneDB(t, srcDir)
+	if err := srcDB.SetSync([]byte("k1"), []byte("v1")); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	mem := objstore.NewMemoryBackend()
+	const prefix = "tenant/validate"
+	if _, err := objstore.PublishSnapshot(ctx, srcDB, srcDir, mem, prefix, objstore.PublishOptions{
+		SnapshotID: "snap-val-1",
+	}); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	_ = srcDB.Close()
+
+	wantErr := errors.New("rejected manifest")
+	parent := t.TempDir()
+	missingDst := filepath.Join(parent, "missing")
+	if _, _, err := objstore.RestoreSnapshotWithValidator(ctx, mem, prefix, missingDst, func(*objstore.SnapshotManifest) error {
+		return wantErr
+	}); !errors.Is(err, wantErr) {
+		t.Fatalf("RestoreSnapshotWithValidator(missing) err=%v, want %v", err, wantErr)
+	}
+	if _, statErr := os.Stat(missingDst); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("missingDst should not exist after validator rejection: statErr=%v", statErr)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatalf("ReadDir(parent): %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected zero entries in parent dir after early validator rejection, got %d", len(entries))
+	}
+
+	// Pre-existing empty dstDir must remain intact (neither removed nor populated).
+	existingEmpty := filepath.Join(t.TempDir(), "empty-existing")
+	if err := os.MkdirAll(existingEmpty, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if _, _, err := objstore.RestoreSnapshotWithValidator(ctx, mem, prefix, existingEmpty, func(*objstore.SnapshotManifest) error {
+		return wantErr
+	}); !errors.Is(err, wantErr) {
+		t.Fatalf("RestoreSnapshotWithValidator(empty) err=%v, want %v", err, wantErr)
+	}
+	info, statErr := os.Stat(existingEmpty)
+	if statErr != nil || !info.IsDir() {
+		t.Fatalf("pre-existing empty dstDir should remain untouched: info=%v err=%v", info, statErr)
+	}
+}
+
+func TestStageIncrementalSnapshotRejectsMismatchedDBDir(t *testing.T) {
+	ctx := context.Background()
+	dir1 := filepath.Join(t.TempDir(), "db1")
+	dir2 := filepath.Join(t.TempDir(), "db2")
+	db1 := openTestStandaloneDB(t, dir1)
+	defer func() { _ = db1.Close() }()
+	db2 := openTestStandaloneDB(t, dir2)
+	defer func() { _ = db2.Close() }()
+
+	mem := objstore.NewMemoryBackend()
+	_, err := objstore.StageIncrementalSnapshot(ctx, db1, dir2, mem, "tenant/mismatch", nil, objstore.PublishOptions{
+		SnapshotID: "snap-mismatch",
+	})
+	if err == nil || !strings.Contains(err.Error(), "does not match open DB directory") {
+		t.Fatalf("StageIncrementalSnapshot(db1, dir2) err=%v, want directory mismatch error", err)
+	}
+}

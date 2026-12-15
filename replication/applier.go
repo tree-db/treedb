@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	treedb "treedb.dev"
 )
@@ -23,6 +25,7 @@ const (
 // the same atomic treedb.Batch that persists the Watermark and idempotency entry.
 // StateApplier serializes Apply per partition so read-modify-write ApplyFuncs
 // (e.g. CAS or Elle list-append) reading from db are strictly linearizable.
+// ApplyFunc must not call Write, WriteSync, or Close on batch.
 type ApplyFunc func(batch treedb.Batch, env CommandEnvelope) (resp []byte, err error)
 
 // ApplyResult reports the deterministic outcome of applying a CommandEnvelope.
@@ -44,6 +47,7 @@ type Applier interface {
 type Options struct {
 	// KeyPrefix isolates replication metadata keys (watermarks + idempotency ring)
 	// inside a shared key-prefixed TreeDB instance. Defaults to "__treedb_repl/".
+	// Must not contain NUL ('\x00') bytes.
 	KeyPrefix string
 	// MaxIdempotencyEntries bounds retained idempotency entries per partition
 	// (FIFO eviction inside the atomic apply batch). Defaults to 4096.
@@ -55,18 +59,92 @@ type Options struct {
 
 // StateApplier implements Applier over *treedb.DB using single-batch atomic
 // writes of (user mutation + Watermark + bounded idempotency window), serialized
-// per partition via mutex.
+// per (db, KeyPrefix, partitionID) via a shared context-aware lock registry.
 type StateApplier struct {
 	db        *treedb.DB
 	keyPrefix string
 	maxIdem   int
 	sync      bool
-
-	partMu sync.Mutex
-	locks  map[string]*sync.Mutex
 }
 
 var _ Applier = (*StateApplier)(nil)
+
+type partitionLockKey struct {
+	db          *treedb.DB
+	keyPrefix   string
+	partitionID string
+}
+
+type partitionLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
+var (
+	globalPartitionLocksMu sync.Mutex
+	globalPartitionLocks   = make(map[partitionLockKey]*partitionLockEntry)
+)
+
+func acquirePartitionLock(ctx context.Context, db *treedb.DB, keyPrefix, partitionID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := partitionLockKey{
+		db:          db,
+		keyPrefix:   keyPrefix,
+		partitionID: partitionID,
+	}
+
+	globalPartitionLocksMu.Lock()
+	entry, ok := globalPartitionLocks[key]
+	if !ok {
+		entry = &partitionLockEntry{
+			ch: make(chan struct{}, 1),
+		}
+		globalPartitionLocks[key] = entry
+	}
+	entry.refs++
+	globalPartitionLocksMu.Unlock()
+
+	releaseRef := func() {
+		globalPartitionLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(globalPartitionLocks, key)
+		}
+		globalPartitionLocksMu.Unlock()
+	}
+
+	select {
+	case entry.ch <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-entry.ch
+			releaseRef()
+			return nil, err
+		}
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-entry.ch
+			releaseRef()
+		})
+	}, nil
+}
+
+func normalizeAndValidateKeyPrefix(prefix string) (string, error) {
+	if prefix == "" {
+		return defaultKeyPrefix, nil
+	}
+	if strings.IndexByte(prefix, 0) >= 0 {
+		return "", errors.New("replication: KeyPrefix must not contain NUL byte")
+	}
+	return prefix, nil
+}
 
 // NewStateApplier constructs a StateApplier backed by db.
 func NewStateApplier(db *treedb.DB, opts Options) (*StateApplier, error) {
@@ -76,9 +154,9 @@ func NewStateApplier(db *treedb.DB, opts Options) (*StateApplier, error) {
 	if opts.MaxIdempotencyEntries < 0 {
 		return nil, fmt.Errorf("replication: MaxIdempotencyEntries must be >= 0 (got %d)", opts.MaxIdempotencyEntries)
 	}
-	prefix := opts.KeyPrefix
-	if prefix == "" {
-		prefix = defaultKeyPrefix
+	prefix, err := normalizeAndValidateKeyPrefix(opts.KeyPrefix)
+	if err != nil {
+		return nil, err
 	}
 	maxIdem := opts.MaxIdempotencyEntries
 	if maxIdem == 0 {
@@ -89,19 +167,45 @@ func NewStateApplier(db *treedb.DB, opts Options) (*StateApplier, error) {
 		keyPrefix: prefix,
 		maxIdem:   maxIdem,
 		sync:      opts.Sync,
-		locks:     make(map[string]*sync.Mutex),
 	}, nil
 }
 
-func (a *StateApplier) partitionMutex(partitionID string) *sync.Mutex {
-	a.partMu.Lock()
-	mu, ok := a.locks[partitionID]
-	if !ok {
-		mu = &sync.Mutex{}
-		a.locks[partitionID] = mu
+type innerApplyBatch interface {
+	treedb.Batch
+}
+
+type guardedApplyBatch struct {
+	innerApplyBatch
+	forbade atomic.Bool
+}
+
+func (b *guardedApplyBatch) Write() error {
+	b.forbade.Store(true)
+	return ErrBatchCommitForbidden
+}
+
+func (b *guardedApplyBatch) WriteSync() error {
+	b.forbade.Store(true)
+	return ErrBatchCommitForbidden
+}
+
+func (b *guardedApplyBatch) Close() error {
+	b.forbade.Store(true)
+	return ErrBatchCommitForbidden
+}
+
+func (b *guardedApplyBatch) SetView(key, value []byte) error {
+	if v, ok := b.innerApplyBatch.(interface{ SetView(key, value []byte) error }); ok {
+		return v.SetView(key, value)
 	}
-	a.partMu.Unlock()
-	return mu
+	return b.innerApplyBatch.Set(key, value)
+}
+
+func (b *guardedApplyBatch) DeleteView(key []byte) error {
+	if v, ok := b.innerApplyBatch.(interface{ DeleteView(key []byte) error }); ok {
+		return v.DeleteView(key)
+	}
+	return b.innerApplyBatch.Delete(key)
 }
 
 type watermarkMeta struct {
@@ -136,20 +240,25 @@ func decodeWatermarkMeta(raw []byte) (watermarkMeta, error) {
 	}, nil
 }
 
+// watermarkKey separates keyPrefix (which cannot contain '\x00') from metadata
+// sub-keys with a NUL delimiter so prefixes and partition IDs can never collide.
 func watermarkKey(prefix, partitionID string) []byte {
-	key := make([]byte, 0, len(prefix)+3+len(partitionID))
+	key := make([]byte, 0, len(prefix)+4+len(partitionID))
 	key = append(key, prefix...)
+	key = append(key, 0)
 	key = append(key, "wm/"...)
 	key = append(key, partitionID...)
 	return key
 }
 
-// idempotencyKey uses an unambiguous length-prefixed partition encoding so
-// arbitrary partition IDs (including '/' or NUL bytes) can never collide.
+// idempotencyKey separates keyPrefix with '\x00' and length-prefixes partitionID
+// so arbitrary key prefixes, partition IDs (including '/'), and idempotency keys
+// can never collide.
 func idempotencyKey(prefix, partitionID, idemKey string) []byte {
 	partLen := strconv.Itoa(len(partitionID))
-	key := make([]byte, 0, len(prefix)+5+len(partLen)+1+len(partitionID)+1+len(idemKey))
+	key := make([]byte, 0, len(prefix)+6+len(partLen)+1+len(partitionID)+1+len(idemKey))
 	key = append(key, prefix...)
+	key = append(key, 0)
 	key = append(key, "idem/"...)
 	key = append(key, partLen...)
 	key = append(key, ':')
@@ -161,8 +270,9 @@ func idempotencyKey(prefix, partitionID, idemKey string) []byte {
 
 func idempotencyRingKey(prefix, partitionID string, seq uint64) []byte {
 	partLen := strconv.Itoa(len(partitionID))
-	key := make([]byte, 0, len(prefix)+5+len(partLen)+1+len(partitionID)+1+8)
+	key := make([]byte, 0, len(prefix)+6+len(partLen)+1+len(partitionID)+1+8)
 	key = append(key, prefix...)
+	key = append(key, 0)
 	key = append(key, "ring/"...)
 	key = append(key, partLen...)
 	key = append(key, ':')
@@ -273,9 +383,11 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 	}
 
 	partID := env.Watermark.PartitionID
-	mu := a.partitionMutex(partID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock, err := acquirePartitionLock(ctx, a.db, a.keyPrefix, partID)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	defer unlock()
 
 	if err := ctx.Err(); err != nil {
 		return ApplyResult{}, err
@@ -363,9 +475,13 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 	}
 	defer func() { _ = batch.Close() }()
 
-	resp, err := fn(batch, env)
+	guarded := &guardedApplyBatch{innerApplyBatch: batch}
+	resp, err := fn(guarded, env)
 	if err != nil {
 		return ApplyResult{}, err
+	}
+	if guarded.forbade.Load() {
+		return ApplyResult{}, ErrBatchCommitForbidden
 	}
 
 	nextMeta := curMeta
@@ -426,21 +542,16 @@ func (a *StateApplier) Apply(ctx context.Context, env CommandEnvelope, fn ApplyF
 }
 
 // AppliedWatermark returns the last applied Watermark for partitionID, or the
-// zero Watermark if no command has been applied to partitionID yet.
+// zero Watermark if no command has been applied to partitionID yet. It performs
+// a direct point read of committed DB state without acquiring the per-partition
+// apply lock so it is safe to call from inside an ApplyFunc callback.
 func (a *StateApplier) AppliedWatermark(partitionID string) (Watermark, error) {
 	if a == nil || a.db == nil {
 		return Watermark{}, errors.New("replication: StateApplier is nil")
 	}
-	if partitionID == "" {
-		return Watermark{}, fmt.Errorf("%w: partition_id is empty", ErrInvalidWatermark)
+	if err := validatePartitionID(partitionID); err != nil {
+		return Watermark{}, err
 	}
-	if len(partitionID) > maxPartitionIDBytes {
-		return Watermark{}, fmt.Errorf("%w: partition_id length %d exceeds %d", ErrInvalidWatermark, len(partitionID), maxPartitionIDBytes)
-	}
-
-	mu := a.partitionMutex(partitionID)
-	mu.Lock()
-	defer mu.Unlock()
 
 	meta, ok, err := readPersistedWatermark(a.db, a.keyPrefix, partitionID)
 	if err != nil {
@@ -458,24 +569,19 @@ func (a *StateApplier) AppliedWatermark(partitionID string) (Watermark, error) {
 }
 
 // LookupIdempotency returns whether key is retained in partitionID's bounded
-// idempotency window together with its cached deterministic response bytes.
+// idempotency window together with its cached deterministic response bytes. It
+// performs a direct point read of committed DB state without acquiring the
+// per-partition apply lock so it is safe to call from inside an ApplyFunc callback.
 func (a *StateApplier) LookupIdempotency(partitionID, key string) (bool, []byte, error) {
 	if a == nil || a.db == nil {
 		return false, nil, errors.New("replication: StateApplier is nil")
 	}
-	if partitionID == "" {
-		return false, nil, fmt.Errorf("%w: partition_id is empty", ErrInvalidWatermark)
-	}
-	if len(partitionID) > maxPartitionIDBytes {
-		return false, nil, fmt.Errorf("%w: partition_id length %d exceeds %d", ErrInvalidWatermark, len(partitionID), maxPartitionIDBytes)
+	if err := validatePartitionID(partitionID); err != nil {
+		return false, nil, err
 	}
 	if err := validateIdempotencyKey(key, true); err != nil {
 		return false, nil, err
 	}
-
-	mu := a.partitionMutex(partitionID)
-	mu.Lock()
-	defer mu.Unlock()
 
 	found, _, resp, err := readPersistedIdempotency(a.db, a.keyPrefix, partitionID, key)
 	if err != nil {

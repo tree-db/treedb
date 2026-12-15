@@ -833,6 +833,14 @@ func Open(opts Options) (*DB, error) {
 	return openResolved(opts)
 }
 
+// Dir returns the resolved root directory used to open db, or "" when db is nil.
+func (db *DB) Dir() string {
+	if db == nil {
+		return ""
+	}
+	return db.dir
+}
+
 func openResolved(opts Options) (*DB, error) {
 	return openResolvedWithCacheRole(opts, false)
 }

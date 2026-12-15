@@ -552,6 +552,30 @@ func StageSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend B
 	return StageIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
 }
 
+func verifyDBDirMatches(d *treedb.DB, localDir string) error {
+	if d == nil {
+		return nil
+	}
+	dbDir := strings.TrimSpace(d.Dir())
+	if dbDir == "" {
+		return errors.New("objstore: open DB has empty directory")
+	}
+	cleanDBDir := filepath.Clean(dbDir)
+	cleanLocalDir := filepath.Clean(localDir)
+	dbInfo, err := os.Stat(cleanDBDir)
+	if err != nil {
+		return fmt.Errorf("objstore: stat open DB directory %q: %w", cleanDBDir, err)
+	}
+	localInfo, err := os.Stat(cleanLocalDir)
+	if err != nil {
+		return fmt.Errorf("objstore: stat localDir %q: %w", cleanLocalDir, err)
+	}
+	if !os.SameFile(dbInfo, localInfo) {
+		return fmt.Errorf("objstore: localDir %q does not match open DB directory %q", cleanLocalDir, cleanDBDir)
+	}
+	return nil
+}
+
 // StageIncrementalSnapshot runs d.Checkpoint() (when d is non-nil), diffs
 // localDir against prev for O(delta) immutable segment/asset reuse, uploads
 // new content-addressed segments/assets and snapshots/<snapID>/meta.tar.zst,
@@ -571,6 +595,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		return nil, errors.New("objstore: backend is nil")
 	}
 	if d != nil {
+		if err := verifyDBDirMatches(d, localDir); err != nil {
+			return nil, err
+		}
 		if err := d.Checkpoint(); err != nil {
 			return nil, fmt.Errorf("objstore: checkpoint before publish: %w", err)
 		}

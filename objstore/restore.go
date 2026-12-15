@@ -33,8 +33,9 @@ func ensureRestoreTargetEmpty(cleanDstDir string) error {
 	return nil
 }
 
-// RestoreSnapshot fetches <prefix>/manifest.json (using GetWithETagBackend when
-// available so etag is atomic with the manifest bytes), validates the manifest,
+// RestoreSnapshot fetches <prefix>/manifest.json (atomically with its ETag
+// via GetWithETagBackend when available; failing closed if backend implements
+// ConditionalBackend without GetWithETagBackend), validates the manifest,
 // downloads and SHA-256 verifies meta.tar.zst plus all RemoteSegments and
 // RemoteColumnAssets into a temporary staging directory, rebinds durable-root
 // snapshot identities for standalone local read-write ownership, and atomically
@@ -44,6 +45,20 @@ func ensureRestoreTargetEmpty(cleanDstDir string) error {
 // exists and is non-empty (or is not a directory), and removes the temporary
 // staging directory on any error.
 func RestoreSnapshot(ctx context.Context, backend Backend, prefix string, dstDir string) (*SnapshotManifest, string, error) {
+	return RestoreSnapshotWithValidator(ctx, backend, prefix, dstDir, nil)
+}
+
+// RestoreSnapshotWithValidator behaves like RestoreSnapshot, except that when
+// validate is non-nil it invokes validate(manifest) immediately after decoding
+// and validating the manifest and BEFORE staging, downloading objects, or
+// modifying dstDir.
+func RestoreSnapshotWithValidator(
+	ctx context.Context,
+	backend Backend,
+	prefix string,
+	dstDir string,
+	validate func(*SnapshotManifest) error,
+) (*SnapshotManifest, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -75,13 +90,14 @@ func RestoreSnapshot(ctx context.Context, backend Backend, prefix string, dstDir
 		}
 		etag = normalizeETag(etag)
 	} else {
+		if _, isCond := backend.(ConditionalBackend); isCond {
+			return nil, "", errors.New("objstore: ConditionalBackend must implement GetWithETagBackend for atomic manifest+ETag restore")
+		}
 		manifestRaw, err = backend.Get(ctx, manifestFullKey)
 		if err != nil {
 			return nil, "", fmt.Errorf("objstore: fetch manifest %q: %w", manifestFullKey, err)
 		}
-		if meta, statErr := backend.Stat(ctx, manifestFullKey); statErr == nil {
-			etag = normalizeETag(meta.ETag)
-		}
+		etag = ""
 	}
 
 	var manifest SnapshotManifest
@@ -90,6 +106,11 @@ func RestoreSnapshot(ctx context.Context, backend Backend, prefix string, dstDir
 	}
 	if err := validateManifest(&manifest); err != nil {
 		return nil, "", err
+	}
+	if validate != nil {
+		if err := validate(&manifest); err != nil {
+			return nil, "", err
+		}
 	}
 
 	metaFullKey := joinPrefixKey(prefix, manifest.MetaFile)

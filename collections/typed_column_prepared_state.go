@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"time"
+	"unsafe"
 
 	"github.com/tree-db/minlz"
 	"github.com/pierrec/lz4/v4"
@@ -1804,8 +1805,10 @@ func decodeTypedColumnPreparedDenseDictionariesSection(raw []byte, modes map[str
 }
 
 const (
-	typedColumnPreparedDictIndexedFlagDense     uint16 = 1 << 0
-	typedColumnPreparedDictIndexedMinEntryBytes        = 36
+	typedColumnPreparedDictIndexedFlagDense      uint16 = 1 << 0
+	typedColumnPreparedDictIndexedFlagFrontCoded uint16 = 1 << 1
+	typedColumnPreparedDictFrontCodedHeaderBytes        = 8
+	typedColumnPreparedDictIndexedMinEntryBytes         = 36
 )
 
 type typedColumnPreparedIndexedDictionaryEntry struct {
@@ -1850,7 +1853,7 @@ func decodeTypedColumnPreparedIndexedDictionariesSection(
 		if err != nil {
 			return typedColumnPreparedDecodedDictionaries{}, err
 		}
-		if flags&^typedColumnPreparedDictIndexedFlagDense != 0 {
+		if flags != 0 && flags != typedColumnPreparedDictIndexedFlagDense && flags != typedColumnPreparedDictIndexedFlagFrontCoded {
 			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s unsupported flags=0x%x", name, flags)
 		}
 		codecU16, err := dec.u16()
@@ -1900,12 +1903,23 @@ func decodeTypedColumnPreparedIndexedDictionariesSection(
 				return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s raw bytes=%d exceeds max=%d", name, rawLen, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
 			}
 		}
-		entryMinBytes := uint64(12)
-		if flags&typedColumnPreparedDictIndexedFlagDense != 0 {
-			entryMinBytes = 4
-		}
-		if uint64(entryCount)*entryMinBytes > uint64(rawLen) {
-			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s entries=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+		switch flags {
+		case typedColumnPreparedDictIndexedFlagFrontCoded:
+			minRaw := uint64(0)
+			if entryCount > 0 || rawLen > 0 {
+				minRaw = uint64(typedColumnPreparedDictFrontCodedHeaderBytes) + uint64(entryCount)*2
+			}
+			if minRaw > uint64(rawLen) {
+				return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s entries=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
+		case typedColumnPreparedDictIndexedFlagDense:
+			if uint64(entryCount)*4 > uint64(rawLen) {
+				return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s entries=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
+		default:
+			if uint64(entryCount)*12 > uint64(rawLen) {
+				return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s entries=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+			}
 		}
 		entries = append(entries, typedColumnPreparedIndexedDictionaryEntry{
 			name:          name,
@@ -1959,7 +1973,8 @@ func decodeTypedColumnPreparedIndexedDictionariesSection(
 			}
 		}
 		blockDec := typedColumnPreparedDictionaryDecoder{data: blockBytes}
-		isDense := entry.flags&typedColumnPreparedDictIndexedFlagDense != 0
+		isFrontCoded := entry.flags == typedColumnPreparedDictIndexedFlagFrontCoded
+		isDense := entry.flags&typedColumnPreparedDictIndexedFlagDense != 0 || isFrontCoded
 		var values map[string]int64
 		if mode.Forward {
 			values = make(map[string]int64, entry.entryCount)
@@ -1976,7 +1991,113 @@ func decodeTypedColumnPreparedIndexedDictionariesSection(
 				valuesByCodeSeen = make([]bool, entry.entryCount)
 			}
 		}
-		if isDense {
+		if isFrontCoded {
+			if entry.entryCount > 0 {
+				if len(blockBytes) < typedColumnPreparedDictFrontCodedHeaderBytes {
+					return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s truncated header", entry.name)
+				}
+				totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:typedColumnPreparedDictFrontCodedHeaderBytes])
+				if totalStrBytesU64 > maxTypedColumnPreparedCompressedDictionarySectionRawBytes {
+					return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s total_str_bytes=%d exceeds max=%d", entry.name, totalStrBytesU64, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
+				}
+				totalStrBytes := int(totalStrBytesU64)
+				var arena []byte
+				if totalStrBytes > 0 {
+					arena = make([]byte, totalStrBytes)
+				}
+				off := typedColumnPreparedDictFrontCodedHeaderBytes
+				pos := 0
+				prevStart := 0
+				prevLen := 0
+				for j := 0; j < entry.entryCount; j++ {
+					if off >= len(blockBytes) {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s truncated at entry %d", entry.name, j)
+					}
+					var sharedU64 uint64
+					if b := blockBytes[off]; b < 0x80 {
+						sharedU64 = uint64(b)
+						off++
+					} else {
+						var n int
+						sharedU64, n = binary.Uvarint(blockBytes[off:])
+						if n <= 0 {
+							return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s malformed shared varint at entry %d", entry.name, j)
+						}
+						off += n
+					}
+					if off >= len(blockBytes) {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s truncated at entry %d", entry.name, j)
+					}
+					var suffixLenU64 uint64
+					if b := blockBytes[off]; b < 0x80 {
+						suffixLenU64 = uint64(b)
+						off++
+					} else {
+						var n int
+						suffixLenU64, n = binary.Uvarint(blockBytes[off:])
+						if n <= 0 {
+							return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s malformed suffix varint at entry %d", entry.name, j)
+						}
+						off += n
+					}
+					if j == 0 && sharedU64 != 0 {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s entry 0 non-zero shared=%d", entry.name, sharedU64)
+					}
+					if sharedU64 > uint64(prevLen) {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s entry %d shared=%d exceeds prev=%d", entry.name, j, sharedU64, prevLen)
+					}
+					if suffixLenU64 > uint64(len(blockBytes)-off) {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s truncated suffix at entry %d", entry.name, j)
+					}
+					shared := int(sharedU64)
+					suffixLen := int(suffixLenU64)
+					entryLen := shared + suffixLen
+					if uint64(entryLen) > columnMetaMaxDictStringBytes {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s string bytes=%d exceeds max=%d", entry.name, entryLen, columnMetaMaxDictStringBytes)
+					}
+					if entryLen > totalStrBytes-pos {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s entry %d overflows total_str_bytes=%d", entry.name, j, totalStrBytes)
+					}
+					entryStart := pos
+					if shared > 0 {
+						copy(arena[pos:pos+shared], arena[prevStart:prevStart+shared])
+						pos += shared
+					}
+					if suffixLen > 0 {
+						copy(arena[pos:pos+suffixLen], blockBytes[off:off+suffixLen])
+						pos += suffixLen
+						off += suffixLen
+					}
+					prevStart = entryStart
+					prevLen = entryLen
+					var value string
+					if entryLen > 0 {
+						value = unsafe.String(&arena[entryStart], entryLen)
+					}
+					if mode.Forward {
+						if _, exists := values[value]; exists {
+							return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared duplicate dictionary value %s in %s", value, entry.name)
+						}
+						values[value] = int64(j)
+					}
+					if mode.Reverse {
+						codes[int64(j)] = value
+					}
+					if valuesByCode != nil {
+						valuesByCode[j] = value
+					}
+				}
+				if pos != totalStrBytes {
+					return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s decoded bytes=%d want %d", entry.name, pos, totalStrBytes)
+				}
+				blockDec.off = off
+			} else if len(blockBytes) == typedColumnPreparedDictFrontCodedHeaderBytes {
+				if total := binary.LittleEndian.Uint64(blockBytes[:typedColumnPreparedDictFrontCodedHeaderBytes]); total != 0 {
+					return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s empty entries with total_str_bytes=%d", entry.name, total)
+				}
+				blockDec.off = typedColumnPreparedDictFrontCodedHeaderBytes
+			}
+		} else if isDense {
 			for j := 0; j < entry.entryCount; j++ {
 				value, err := blockDec.str()
 				if err != nil {

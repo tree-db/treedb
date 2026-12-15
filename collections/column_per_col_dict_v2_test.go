@@ -637,3 +637,58 @@ func TestI4bDictV2PublishedCollectionMultiColumnDefaultAndSelectiveDecompression
 		t.Fatalf("Get after reopen=%s want %s", gotDoc, docs[totalRows-1])
 	}
 }
+
+func TestW16FrontCodedDictV2DirectParsers(t *testing.T) {
+	urlDict := make(map[string]int64, 32)
+	wantVals := make([]string, 32)
+	for i := 0; i < 32; i++ {
+		u := fmt.Sprintf("https://www.example-news.com/articles/2026/front-coded-entry-%04d", i)
+		urlDict[u] = int64(i)
+		wantVals[i] = u
+	}
+	dicts := map[string]map[string]int64{
+		"URL": urlDict,
+	}
+	img := i4bDictV2BuildPartImage(t, dicts, typedcolumn.CompressionMinLZ, true)
+	sec := i4bDictV2FindSection(t, img)
+	secPayload := img.Bytes[sec.Offset : sec.Offset+sec.Length]
+
+	// 1. column_zone_meta.go: extractColumnPartStringDictMinMax
+	var ws columnMetaWorkerScratch
+	defer ws.close()
+	out := make([]columnMetaStringMinMax, 1)
+	if err := extractColumnPartStringDictMinMax(img, img.Bytes, map[string]int{"URL": 0}, out, &ws); err != nil {
+		t.Fatalf("extractColumnPartStringDictMinMax: %v", err)
+	}
+	if !out[0].found || !out[0].hasValue || out[0].minStr != wantVals[0] || out[0].maxStr != wantVals[len(wantVals)-1] {
+		t.Fatalf("min/max=%+v want (%q, %q)", out[0], wantVals[0], wantVals[len(wantVals)-1])
+	}
+
+	// 2. typed_column_prepared_state.go: decodeTypedColumnPreparedDictionariesForModes
+	decoded, err := decodeTypedColumnPreparedDictionariesForModes(sec.Encoding, secPayload, map[string]typedColumnPreparedDictionaryRequestMode{
+		"URL": {Forward: true, Reverse: true, ValuesByCode: true},
+	})
+	if err != nil {
+		t.Fatalf("decodeTypedColumnPreparedDictionariesForModes: %v", err)
+	}
+	if len(decoded.ValuesByCode["URL"]) != len(wantVals) {
+		t.Fatalf("ValuesByCode len=%d want %d", len(decoded.ValuesByCode["URL"]), len(wantVals))
+	}
+	for i, want := range wantVals {
+		if decoded.ValuesByCode["URL"][i] != want {
+			t.Fatalf("ValuesByCode[%d]=%q want %q", i, decoded.ValuesByCode["URL"][i], want)
+		}
+		if decoded.Forward["URL"][want] != int64(i) {
+			t.Fatalf("Forward[%q]=%d want %d", want, decoded.Forward["URL"][want], i)
+		}
+		if decoded.Reverse["URL"][int64(i)] != want {
+			t.Fatalf("Reverse[%d]=%q want %q", i, decoded.Reverse["URL"][int64(i)], want)
+		}
+	}
+
+	// 3. native_typed_materialize.go: nativeTypedIndexedDictionarySectionBounds
+	totalRaw, totalEntries, ok, err := nativeTypedIndexedDictionarySectionBounds(img.Bytes, sec)
+	if err != nil || !ok || totalEntries != uint64(len(wantVals)) || totalRaw == 0 {
+		t.Fatalf("nativeTypedIndexedDictionarySectionBounds=(%d, %d, %v, %v) want entries=%d", totalRaw, totalEntries, ok, err, len(wantVals))
+	}
+}

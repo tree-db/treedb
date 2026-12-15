@@ -1053,5 +1053,12 @@ func TestValidateContinuousSummaryPathsRejectsOverlapsAndConflicts(t *testing.T)
 		if err := validateContinuousSummaryPaths(workDir, realWorkDir, filepath.Join(linkToEvidence, "summary.json"), "", true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
 			t.Fatalf("symlinked summary-json into evidence err=%v", err)
 		}
+		danglingMD := filepath.Join(t.TempDir(), "dangling-summary.md")
+		if err := os.Symlink(filepath.Join(workDir, "continuous_summary.json"), danglingMD); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateContinuousSummaryPaths(workDir, realWorkDir, "", danglingMD, true); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("dangling symlink summary-md to continuous_summary.json err=%v", err)
+		}
 	}
 }

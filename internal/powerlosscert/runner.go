@@ -1702,14 +1702,21 @@ func resolveSummaryTargetPath(rawPath string) (string, error) {
 		return "", fmt.Errorf("powerlosscert: resolve summary path %q: %w", rawPath, err)
 	}
 	absPath = filepath.Clean(absPath)
+	if info, lstatErr := os.Lstat(absPath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("powerlosscert: summary path %q must not be a symlink", rawPath)
+	}
 	// Walk upward to the deepest existing ancestor so symlinks in existing
-	// parent directories are resolved before checking containment/conflicts.
+	// parent directories are resolved before checking containment/conflicts,
+	// while rejecting any dangling symlink encountered along the way.
 	cur := absPath
 	var tail []string
 	for {
 		if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
 			parts := append([]string{resolved}, tail...)
 			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		if info, lstatErr := os.Lstat(cur); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("powerlosscert: summary path %q traverses a dangling or invalid symlink %q", rawPath, cur)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

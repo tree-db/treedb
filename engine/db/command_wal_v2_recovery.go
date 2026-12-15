@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -383,6 +384,7 @@ func classifyCommandWALV2Frames(frames []commandWALV2PhysicalFrame, applied uint
 	result.Diagnostic.DurableFrontier = result.DurableFrontier
 
 	expected := applied + 1
+	expectedOverflow := applied == math.MaxUint64
 	discardAt := -1
 	for i := range ordered {
 		frame := &ordered[i]
@@ -390,10 +392,10 @@ func classifyCommandWALV2Frames(frames []commandWALV2PhysicalFrame, applied uint
 		if lsn <= applied {
 			continue
 		}
-		contiguous := lsn == expected
+		contiguous := !expectedOverflow && lsn == expected
 		duplicate := i > 0 && ordered[i-1].Envelope.LSN == lsn
 		missing := commandWALV2MissingRIDs(frame.RequiredRIDs, hasRID)
-		atOrBelowFrontier := lsn <= result.DurableFrontier || expected <= result.DurableFrontier
+		atOrBelowFrontier := lsn <= result.DurableFrontier || (!expectedOverflow && expected <= result.DurableFrontier)
 		if frame.Incomplete {
 			if atOrBelowFrontier || frame.Envelope.DurabilityClass == commitlog.CommandDurabilityDurable {
 				return result, fmt.Errorf("%w: incomplete command frame lsn=%d durable_frontier=%d", commitlog.ErrCorrupt, lsn, result.DurableFrontier)
@@ -404,7 +406,11 @@ func classifyCommandWALV2Frames(frames []commandWALV2PhysicalFrame, applied uint
 		}
 		if duplicate || !contiguous {
 			if atOrBelowFrontier {
-				return result, fmt.Errorf("%w: current=%d next=%d durable_frontier=%d", ErrCommandWALAppliedLSNNonContig, expected-1, lsn, result.DurableFrontier)
+				current := expected - 1
+				if expectedOverflow {
+					current = math.MaxUint64
+				}
+				return result, fmt.Errorf("%w: current=%d next=%d durable_frontier=%d", ErrCommandWALAppliedLSNNonContig, current, lsn, result.DurableFrontier)
 			}
 			if discardAt < 0 {
 				discardAt = i
@@ -419,7 +425,12 @@ func classifyCommandWALV2Frames(frames []commandWALV2PhysicalFrame, applied uint
 			}
 		}
 		if discardAt < 0 {
-			expected = lsn + 1
+			if lsn == math.MaxUint64 {
+				expected = 0
+				expectedOverflow = true
+			} else {
+				expected = lsn + 1
+			}
 		}
 	}
 

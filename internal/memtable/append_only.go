@@ -4696,6 +4696,46 @@ func (it *appendOnlyIterator) Next() {
 	it.refresh()
 }
 
+// AdvanceUnbounded advances a forward, unbounded iterator by one entry and
+// returns the next key directly, avoiding reverse/range checks and separate
+// Valid()+UnsafeKey() interface dispatches on hot flush-merge paths.
+func (it *appendOnlyIterator) AdvanceUnbounded() ([]byte, bool) {
+	if it.reverse || it.start != nil || it.end != nil {
+		it.Next()
+		if it.cur == nil {
+			return nil, false
+		}
+		return it.curKey, true
+	}
+	nextIdx := it.idx + 1
+	if it.entryPtrs != nil {
+		if nextIdx >= len(it.entryPtrs) {
+			it.idx = len(it.entryPtrs)
+			it.cur = nil
+			it.curKey = nil
+			return nil, false
+		}
+		it.idx = nextIdx
+		ent := it.entryPtrs[nextIdx]
+		key := appendOnlyEntryKeyFrom(ent, it.view.keyChunks, it.view.extKeys)
+		it.cur = ent
+		it.curKey = key
+		return key, true
+	}
+	if nextIdx >= len(it.entries) {
+		it.idx = len(it.entries)
+		it.cur = nil
+		it.curKey = nil
+		return nil, false
+	}
+	it.idx = nextIdx
+	ent := &it.entries[nextIdx]
+	key := appendOnlyEntryKeyFrom(ent, it.view.keyChunks, it.view.extKeys)
+	it.cur = ent
+	it.curKey = key
+	return key, true
+}
+
 func (it *appendOnlyIterator) Seek(key []byte) {
 	if !it.reverse {
 		it.idx = sort.Search(it.len(), func(i int) bool {

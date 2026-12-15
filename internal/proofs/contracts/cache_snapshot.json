@@ -1,0 +1,72 @@
+{
+  "domain": "cache_snapshot",
+  "lean_module": "TreedbProofs.Contracts",
+  "theorems": [
+    "TreeDBProofs.acknowledged_durability_covers_dependencies",
+    "TreeDBProofs.empty_required_deps_acknowledged",
+    "TreeDBProofs.missing_required_dep_rejected",
+    "TreeDBProofs.retained_snapshot_prevents_page_reuse",
+    "TreeDBProofs.swizzle_invalidated_or_epoch_mismatch_never_followed",
+    "TreeDBProofs.swizzle_trace_never_returns_stale_version",
+    "TreeDBProofs.swizzle_hash_eviction_invalidates_victim",
+    "TreeDBProofs.snapshot_boundary_retired_page_remains_protected",
+    "TreeDBProofs.inflight_acquire_blocks_all_reclamation"
+  ],
+  "go_symbols": [
+    {
+      "file": "internal/pager/pager.go",
+      "symbol": "Pager.PutInternalRoute"
+    },
+    {
+      "file": "internal/pager/pager.go",
+      "symbol": "Pager.InvalidateInternalRoute"
+    },
+    {
+      "file": "internal/pager/pager.go",
+      "symbol": "Pager.ClearInternalRouteCache"
+    },
+    {
+      "file": "internal/pager/pager.go",
+      "symbol": "InternalRouteEntry.SwizzleChild"
+    },
+    {
+      "file": "internal/tree/internal_route_cache.go",
+      "symbol": "Tree.descendCachedInternalRoutes"
+    },
+    {
+      "file": "engine/db/snapshot_pins.go",
+      "symbol": "DB.MinPinnedSnapshotCommitSeq"
+    },
+    {
+      "file": "internal/freelist/generation_snapshot_v1.go",
+      "symbol": "FreelistGenerationV1.SnapshotPageUnusedV1"
+    }
+  ],
+  "diff_tests": [
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestCacheSnapshotGoldenVectors"
+    },
+    {
+      "package": "treedb.dev/internal/pager",
+      "test_name": "TestSwizzleLeanDiff"
+    },
+    {
+      "package": "treedb.dev/internal/tree",
+      "test_name": "TestSwizzleLeanTreeDiff"
+    },
+    {
+      "package": "treedb.dev/internal/freelist",
+      "test_name": "TestSnapshotRetentionLeanDiff"
+    },
+    {
+      "package": "treedb.dev/engine/db",
+      "test_name": "TestSnapshotPinsLeanDiff"
+    }
+  ],
+  "mutation_tests": [
+    "treedb.dev/internal/pager:TestSwizzleLeanMutationNegativeControl",
+    "treedb.dev/internal/tree:TestSwizzleLeanTreeEpochMutationNegativeControl",
+    "treedb.dev/internal/freelist:TestSnapshotRetentionLeanMutationNegativeControl"
+  ]
+}

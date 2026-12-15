@@ -622,8 +622,773 @@ theorem command_wal_lsn_gap_rejected
   unfold classifyV2Loop
   simp [hNotApp, hComplete, hNotEq, hFrBool]
 
-def CommandWAL.handleOracle (op : String) (_payload : OracleJSON.Json) : Except String OracleJSON.Json :=
-  .error s!"unsupported command_wal op: {op}"
+/-! ## Full Physical Command WAL V2 Classifier (`classifyCommandWALV2Frames`) -/
+
+/-- Command frame kind distinguishing normal payload frames from durable-prefix
+    barriers (`commitlog.CommandKindDurablePrefixBarrier`). -/
+inductive V2FrameKind where
+  | normal
+  | durablePrefixBarrier
+  deriving DecidableEq, Repr
+
+/-- Typed error classes matching the Go error sentinels returned by
+    `classifyCommandWALV2Frames`:
+    - `.corrupt` -> `commitlog.ErrCorrupt`
+    - `.nonContiguous` -> `ErrCommandWALAppliedLSNNonContig`
+    - `.missingRID` -> `ErrCommandWALMissingValueLogRID` -/
+inductive V2ErrorClass where
+  | corrupt
+  | nonContiguous
+  | missingRID
+  deriving DecidableEq, Repr
+
+def V2ErrorClass.toString : V2ErrorClass → String
+  | .corrupt => "corrupt"
+  | .nonContiguous => "non_contiguous"
+  | .missingRID => "missing_rid"
+
+/-- Full physical V2 command-WAL frame matching `commandWALV2PhysicalFrame`
+    in `engine/db/command_wal_v2_recovery.go`. -/
+structure V2PhysicalFrame where
+  version         : Nat := 2
+  durabilityClass : Nat := 1 -- 1 = CommandDurabilityDurable, 2 = CommandDurabilityRelaxed
+  kind            : V2FrameKind := .normal
+  lsn             : Nat
+  lane            : Nat := 0
+  segSeq          : Nat := 0
+  startOffset     : Nat := 0
+  endOffset       : Nat := 0
+  incomplete      : Bool := false
+  sourceSegment   : String := ""
+  requiredRIDs    : List Nat := []
+  missingRIDs     : List Nat := []
+  deriving DecidableEq, Repr
+
+/-- Recovery diagnostic fields computed by `classifyCommandWALV2Frames`. -/
+structure V2Diagnostic where
+  durableFrontier     : Nat
+  firstDiscardedLSN   : Nat
+  discardedFrameCount : Nat
+  missingRIDCount     : Nat
+  discardedBytes      : Nat
+  sourceSegment       : String := ""
+  deriving DecidableEq, Repr
+
+/-- Full output of `classifyV2PhysicalFrames`, matching
+    `commandWALV2Classification` in `engine/db/command_wal_v2_recovery.go`. -/
+structure V2Classification where
+  durableFrontier : Nat
+  completePrefix  : List V2PhysicalFrame
+  discardSuffix   : List V2PhysicalFrame
+  diagnostic      : V2Diagnostic
+  deriving DecidableEq, Repr
+
+/-- Lexicographic coordinate comparison matching `sort.SliceStable(ordered, ...)`
+    in `engine/db/command_wal_v2_recovery.go:359-370`:
+    `(lsn, lane, segSeq, startOffset)`. -/
+def v2PhysicalFrameLessEq (f g : V2PhysicalFrame) : Bool :=
+  if f.lsn != g.lsn then f.lsn < g.lsn
+  else if f.lane != g.lane then f.lane < g.lane
+  else if f.segSeq != g.segSeq then f.segSeq < g.segSeq
+  else f.startOffset ≤ g.startOffset
+
+/-- Stable ascending insertion sort by `(lsn, lane, segSeq, startOffset)`. -/
+def insertV2PhysicalFrame (f : V2PhysicalFrame) : List V2PhysicalFrame → List V2PhysicalFrame
+  | [] => [f]
+  | g :: gs =>
+    if v2PhysicalFrameLessEq f g then f :: g :: gs
+    else g :: insertV2PhysicalFrame f gs
+
+def sortV2PhysicalFrames : List V2PhysicalFrame → List V2PhysicalFrame
+  | [] => []
+  | f :: fs => insertV2PhysicalFrame f (sortV2PhysicalFrames fs)
+
+/-- Preflight metadata validation matching
+    `engine/db/command_wal_v2_recovery.go:371-378`. -/
+def preflightFrameValid (f : V2PhysicalFrame) : Bool :=
+  if f.version != 2 || (f.durabilityClass != 1 && f.durabilityClass != 2) then
+    false
+  else if !f.incomplete && f.kind == .durablePrefixBarrier &&
+      (f.durabilityClass != 1 || !f.requiredRIDs.isEmpty || !f.missingRIDs.isEmpty) then
+    false
+  else
+    true
+
+def preflightCheck : List V2PhysicalFrame → Except V2ErrorClass Unit
+  | [] => Except.ok ()
+  | f :: rest =>
+    if preflightFrameValid f then preflightCheck rest
+    else Except.error .corrupt
+
+/-- Durable frontier initialized at `applied` and raised by every complete
+    durable frame (`engine/db/command_wal_v2_recovery.go:353, 379-381`). -/
+def durableFrontierFrom (applied : Nat) : List V2PhysicalFrame → Nat
+  | [] => applied
+  | f :: rest =>
+    let next := if !f.incomplete && f.durabilityClass == 1 && f.lsn > applied then f.lsn else applied
+    durableFrontierFrom next rest
+
+/-- Full physical V2 classification loop returning `(completePrefix, discardSuffix)`
+    or a typed error class, matching `engine/db/command_wal_v2_recovery.go:385-431`. -/
+def classifyV2PhysicalLoop
+    (applied frontier expected : Nat) (prevLSN : Option Nat) (discarding : Bool) :
+    List V2PhysicalFrame → Except V2ErrorClass (List V2PhysicalFrame × List V2PhysicalFrame)
+  | [] => Except.ok ([], [])
+  | f :: rest =>
+    if f.lsn ≤ applied then
+      match classifyV2PhysicalLoop applied frontier expected (some f.lsn) discarding rest with
+      | Except.error e => Except.error e
+      | Except.ok (pfx, sfx) =>
+        if discarding then Except.ok (pfx, f :: sfx)
+        else Except.ok (f :: pfx, sfx)
+    else
+      let contiguous := f.lsn == expected
+      let duplicate := prevLSN == some f.lsn
+      let hasMissing := !f.missingRIDs.isEmpty
+      let atOrBelowFrontier := f.lsn ≤ frontier || expected ≤ frontier
+      let isDurable := f.durabilityClass == 1
+      if f.incomplete && (atOrBelowFrontier || isDurable) then
+        Except.error .corrupt
+      else
+        let disc1 := discarding || f.incomplete
+        if (duplicate || !contiguous) && atOrBelowFrontier then
+          Except.error .nonContiguous
+        else
+          let disc2 := disc1 || duplicate || !contiguous
+          if hasMissing && (f.lsn ≤ frontier || isDurable) then
+            Except.error .missingRID
+          else
+            let disc3 := disc2 || hasMissing
+            let nextExpected := if disc3 then expected else f.lsn + 1
+            match classifyV2PhysicalLoop applied frontier nextExpected (some f.lsn) disc3 rest with
+            | Except.error e => Except.error e
+            | Except.ok (pfx, sfx) =>
+              if disc3 then Except.ok (pfx, f :: sfx)
+              else Except.ok (f :: pfx, sfx)
+
+def insertUniqueNat (x : Nat) : List Nat → List Nat
+  | [] => [x]
+  | y :: ys => if x == y then y :: ys else y :: insertUniqueNat x ys
+
+def uniqueNats (xs : List Nat) : List Nat :=
+  xs.foldl (fun acc x => insertUniqueNat x acc) []
+
+def suffixMissingRIDCount (suffix : List V2PhysicalFrame) : Nat :=
+  (uniqueNats (suffix.foldl (fun acc f => acc ++ f.missingRIDs) [])).length
+
+def suffixDiscardedBytes (suffix : List V2PhysicalFrame) : Nat :=
+  suffix.foldl (fun acc f => if f.endOffset > f.startOffset then acc + (f.endOffset - f.startOffset) else acc) 0
+
+/-- POSIX `filepath.Base` semantics matching `engine/db/command_wal_v2_recovery.go:446`:
+    - `""` -> `"."`
+    - Strip trailing `'/'`; if nothing remains -> `"/"`
+    - Otherwise return the component after the final `'/'`. -/
+def posixBaseName (s : String) : String :=
+  if s.isEmpty then
+    "."
+  else
+    let strippedRev := s.data.reverse.dropWhile (· == '/')
+    if strippedRev.isEmpty then
+      "/"
+    else
+      String.mk (strippedRev.takeWhile (· != '/')).reverse
+
+/-- Full physical V2 recovery classifier matching `classifyCommandWALV2Frames`
+    (`engine/db/command_wal_v2_recovery.go:352-453`). -/
+def classifyV2PhysicalFrames (applied : Nat) (frames : List V2PhysicalFrame) :
+    Except V2ErrorClass V2Classification :=
+  let ordered := sortV2PhysicalFrames frames
+  match preflightCheck ordered with
+  | Except.error e => Except.error e
+  | Except.ok () =>
+    let frontier := durableFrontierFrom applied ordered
+    match classifyV2PhysicalLoop applied frontier (applied + 1) none false ordered with
+    | Except.error e => Except.error e
+    | Except.ok (pfx, sfx) =>
+      let diag : V2Diagnostic :=
+        match sfx with
+        | [] =>
+          { durableFrontier := frontier
+            firstDiscardedLSN := 0
+            discardedFrameCount := 0
+            missingRIDCount := 0
+            discardedBytes := 0
+            sourceSegment := "" }
+        | first :: _ =>
+          { durableFrontier := frontier
+            firstDiscardedLSN := first.lsn
+            discardedFrameCount := sfx.length
+            missingRIDCount := suffixMissingRIDCount sfx
+            discardedBytes := suffixDiscardedBytes sfx
+            sourceSegment := posixBaseName first.sourceSegment }
+      Except.ok
+        { durableFrontier := frontier
+          completePrefix := pfx
+          discardSuffix := sfx
+          diagnostic := diag }
+
+private theorem mem_insertV2PhysicalFrame (x f : V2PhysicalFrame) (ys : List V2PhysicalFrame) :
+    x ∈ insertV2PhysicalFrame f ys ↔ x = f ∨ x ∈ ys := by
+  induction ys with
+  | nil => simp [insertV2PhysicalFrame]
+  | cons y ys ih =>
+    unfold insertV2PhysicalFrame
+    split
+    · simp
+    · simp only [List.mem_cons, ih]
+      constructor
+      · intro h
+        rcases h with rfl | rfl | hm
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inl rfl
+        · exact Or.inr (Or.inr hm)
+      · intro h
+        rcases h with rfl | rfl | hm
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inl rfl
+        · exact Or.inr (Or.inr hm)
+
+private theorem mem_sortV2PhysicalFrames (x : V2PhysicalFrame) (xs : List V2PhysicalFrame) :
+    x ∈ sortV2PhysicalFrames xs ↔ x ∈ xs := by
+  induction xs with
+  | nil => simp [sortV2PhysicalFrames]
+  | cons y ys ih =>
+    simp only [sortV2PhysicalFrames, mem_insertV2PhysicalFrame, List.mem_cons, ih]
+
+private theorem preflightCheck_error_of_invalid (xs : List V2PhysicalFrame)
+    (hInv : ∃ f ∈ xs, preflightFrameValid f = false) :
+    preflightCheck xs = Except.error .corrupt := by
+  induction xs with
+  | nil =>
+    obtain ⟨_, hMem, _⟩ := hInv
+    cases hMem
+  | cons x rest ih =>
+    unfold preflightCheck
+    cases hValid : preflightFrameValid x with
+    | false => simp
+    | true =>
+      simp only [↓reduceIte]
+      apply ih
+      obtain ⟨f, hMem, hFInv⟩ := hInv
+      rcases List.mem_cons.mp hMem with rfl | hRest
+      · rw [hValid] at hFInv; cases hFInv
+      · exact ⟨f, hRest, hFInv⟩
+
+/-- Any complete durable-prefix barrier frame that is not marked durable or that
+    carries required/missing value-log RIDs is rejected during preflight as
+    `.corrupt` (`commitlog.ErrCorrupt`). -/
+theorem command_wal_preflight_invalid_barrier_rejected
+    (applied : Nat) (frames : List V2PhysicalFrame) (f : V2PhysicalFrame)
+    (hMem : f ∈ frames)
+    (hComplete : f.incomplete = false)
+    (hBarrier : f.kind = .durablePrefixBarrier)
+    (hInvalid : f.durabilityClass ≠ 1 ∨ f.requiredRIDs ≠ [] ∨ f.missingRIDs ≠ []) :
+    classifyV2PhysicalFrames applied frames = Except.error .corrupt := by
+  have hInv : preflightFrameValid f = false := by
+    unfold preflightFrameValid
+    split
+    · rfl
+    · split
+      · rfl
+      · rename_i hNot1 hNot2
+        exfalso
+        apply hNot2
+        have hBad : ((f.durabilityClass != 1) || !f.requiredRIDs.isEmpty || !f.missingRIDs.isEmpty) = true := by
+          rcases hInvalid with hDur | hReq | hMiss
+          · have hNe : (f.durabilityClass != 1) = true := bne_iff_ne.mpr hDur
+            simp [hNe]
+          · cases hR : f.requiredRIDs with
+            | nil => exact absurd hR hReq
+            | cons _ _ => simp
+          · cases hM : f.missingRIDs with
+            | nil => exact absurd hM hMiss
+            | cons _ _ => simp
+        simp [hComplete, hBarrier, hBad]
+  have hMemSorted : f ∈ sortV2PhysicalFrames frames := (mem_sortV2PhysicalFrames f frames).mpr hMem
+  have hPre : preflightCheck (sortV2PhysicalFrames frames) = Except.error .corrupt :=
+    preflightCheck_error_of_invalid (sortV2PhysicalFrames frames) ⟨f, hMemSorted, hInv⟩
+  unfold classifyV2PhysicalFrames
+  simp [hPre]
+
+/-- `durableFrontierFrom` is initialized at `applied` and never decreases below
+    `applied`. -/
+theorem command_wal_durable_frontier_ge_applied
+    (applied : Nat) (frames : List V2PhysicalFrame) :
+    applied ≤ durableFrontierFrom applied frames := by
+  induction frames generalizing applied with
+  | nil => exact Nat.le_refl applied
+  | cons f rest ih =>
+    unfold durableFrontierFrom
+    by_cases hCond : (!f.incomplete && (f.durabilityClass == 1) && decide (f.lsn > applied)) = true
+    · simp only [hCond, ↓reduceIte]
+      have hGt : applied < f.lsn := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+        exact hCond.2
+      exact Nat.le_trans (Nat.le_of_lt hGt) (ih f.lsn)
+    · simp only [hCond]
+      exact ih applied
+
+private theorem durableFrontierFrom_ge_durable
+    (applied : Nat) (xs : List V2PhysicalFrame) :
+    ∀ f ∈ xs, f.incomplete = false → f.durabilityClass = 1 → f.lsn ≤ durableFrontierFrom applied xs := by
+  induction xs generalizing applied with
+  | nil => intro _ h; cases h
+  | cons x rest ih =>
+    intro f hMem hInc hDur
+    unfold durableFrontierFrom
+    rcases List.mem_cons.mp hMem with rfl | hRest
+    · by_cases hGt : f.lsn > applied
+      · have hCond : (!f.incomplete && (f.durabilityClass == 1) && decide (f.lsn > applied)) = true := by
+          simp [hInc, hDur, hGt]
+        simp only [hCond, ↓reduceIte]
+        exact command_wal_durable_frontier_ge_applied f.lsn rest
+      · have hLe : f.lsn ≤ applied := Nat.le_of_not_lt hGt
+        have hCond : (!f.incomplete && (f.durabilityClass == 1) && decide (f.lsn > applied)) = false := by
+          simp [hInc, hDur, hGt]
+        simp only [hCond]
+        exact Nat.le_trans hLe (command_wal_durable_frontier_ge_applied applied rest)
+    · split
+      · exact ih x.lsn f hRest hInc hDur
+      · exact ih applied f hRest hInc hDur
+
+private theorem classifyV2PhysicalLoop_partition
+    (applied frontier expected : Nat) (prevLSN : Option Nat) (discarding : Bool)
+    (xs pfx sfx : List V2PhysicalFrame)
+    (hOk : classifyV2PhysicalLoop applied frontier expected prevLSN discarding xs = Except.ok (pfx, sfx)) :
+    (discarding = true → pfx = []) ∧ pfx ++ sfx = xs := by
+  induction xs generalizing expected prevLSN discarding pfx sfx with
+  | nil =>
+    simp only [classifyV2PhysicalLoop, Except.ok.injEq, Prod.mk.injEq] at hOk
+    obtain ⟨rfl, rfl⟩ := hOk
+    exact ⟨fun _ => rfl, rfl⟩
+  | cons f rest ih =>
+    unfold classifyV2PhysicalLoop at hOk
+    by_cases hApp : f.lsn ≤ applied
+    · simp only [hApp, ↓reduceIte] at hOk
+      cases hRec : classifyV2PhysicalLoop applied frontier expected (some f.lsn) discarding rest with
+      | error e => rw [hRec] at hOk; cases hOk
+      | ok pair =>
+        rcases pair with ⟨rpfx, rsfx⟩
+        rw [hRec] at hOk
+        obtain ⟨hDiscEmpty, hPart⟩ := ih expected (some f.lsn) discarding rpfx rsfx hRec
+        cases discarding with
+        | true =>
+          simp only [↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hOk
+          obtain ⟨rfl, rfl⟩ := hOk
+          have hPfxNil : rpfx = [] := hDiscEmpty rfl
+          subst hPfxNil
+          exact ⟨fun _ => rfl, by simpa using hPart⟩
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hOk
+          obtain ⟨rfl, rfl⟩ := hOk
+          exact ⟨(fun h => by cases h), by simp [hPart]⟩
+    · simp only [hApp, ↓reduceIte] at hOk
+      split at hOk
+      · cases hOk
+      · split at hOk
+        · cases hOk
+        · split at hOk
+          · cases hOk
+          · cases hD3 : (discarding || f.incomplete || (prevLSN == some f.lsn) || !(f.lsn == expected) || !f.missingRIDs.isEmpty) with
+            | true =>
+              simp only [hD3, ↓reduceIte] at hOk
+              cases hRec : classifyV2PhysicalLoop applied frontier expected (some f.lsn) true rest with
+              | error e => rw [hRec] at hOk; cases hOk
+              | ok pair =>
+                rcases pair with ⟨rpfx, rsfx⟩
+                rw [hRec] at hOk
+                simp only [Except.ok.injEq, Prod.mk.injEq] at hOk
+                obtain ⟨rfl, rfl⟩ := hOk
+                obtain ⟨hDiscEmpty, hPart⟩ := ih expected (some f.lsn) true rpfx rsfx hRec
+                have hPfxNil : rpfx = [] := hDiscEmpty rfl
+                subst hPfxNil
+                exact ⟨fun _ => rfl, by simpa using hPart⟩
+            | false =>
+              simp only [hD3, Bool.false_eq_true, ↓reduceIte] at hOk
+              cases hRec : classifyV2PhysicalLoop applied frontier (f.lsn + 1) (some f.lsn) false rest with
+              | error e => rw [hRec] at hOk; cases hOk
+              | ok pair =>
+                rcases pair with ⟨rpfx, rsfx⟩
+                rw [hRec] at hOk
+                simp only [Except.ok.injEq, Prod.mk.injEq] at hOk
+                obtain ⟨rfl, rfl⟩ := hOk
+                obtain ⟨_, hPart⟩ := ih (f.lsn + 1) (some f.lsn) false rpfx rsfx hRec
+                have hDiscFalse : discarding = false := by
+                  cases discarding
+                  · rfl
+                  · simp at hD3
+                exact ⟨(fun h => by rw [hDiscFalse] at h; cases h), by simp [hPart]⟩
+
+/-- Whenever `classifyV2PhysicalFrames` succeeds, `completePrefix ++ discardSuffix`
+    is an exact partition of the stably-sorted physical frame sequence. -/
+theorem command_wal_prefix_suffix_partition
+    (applied : Nat) (frames : List V2PhysicalFrame) (res : V2Classification)
+    (hOk : classifyV2PhysicalFrames applied frames = Except.ok res) :
+    res.completePrefix ++ res.discardSuffix = sortV2PhysicalFrames frames := by
+  unfold classifyV2PhysicalFrames at hOk
+  dsimp only at hOk
+  cases hPre : preflightCheck (sortV2PhysicalFrames frames) with
+  | error e => rw [hPre] at hOk; cases hOk
+  | ok u =>
+    rw [hPre] at hOk
+    dsimp only at hOk
+    cases hLoop : classifyV2PhysicalLoop applied (durableFrontierFrom applied (sortV2PhysicalFrames frames)) (applied + 1) none false (sortV2PhysicalFrames frames) with
+    | error e => rw [hLoop] at hOk; cases hOk
+    | ok pair =>
+      rcases pair with ⟨pfx, sfx⟩
+      rw [hLoop] at hOk
+      simp only [Except.ok.injEq] at hOk
+      subst hOk
+      exact (classifyV2PhysicalLoop_partition _ _ _ _ _ _ _ _ hLoop).2
+
+private theorem v2PhysicalFrameLessEq_lsn_le {f g : V2PhysicalFrame}
+    (h : v2PhysicalFrameLessEq f g = true) : f.lsn ≤ g.lsn := by
+  unfold v2PhysicalFrameLessEq at h
+  by_cases hNe : f.lsn ≠ g.lsn
+  · have hB : (f.lsn != g.lsn) = true := bne_iff_ne.mpr hNe
+    simp only [hB, ↓reduceIte, decide_eq_true_eq] at h
+    exact Nat.le_of_lt h
+  · have hEq : f.lsn = g.lsn := Classical.byContradiction hNe
+    omega
+
+private theorem v2PhysicalFrameLessEq_false_lsn_le {f g : V2PhysicalFrame}
+    (h : v2PhysicalFrameLessEq f g = false) : g.lsn ≤ f.lsn := by
+  unfold v2PhysicalFrameLessEq at h
+  by_cases hNe : f.lsn ≠ g.lsn
+  · have hB : (f.lsn != g.lsn) = true := bne_iff_ne.mpr hNe
+    simp only [hB, ↓reduceIte, decide_eq_false_iff_not] at h
+    omega
+  · have hEq : f.lsn = g.lsn := Classical.byContradiction hNe
+    omega
+
+private theorem pairwise_insertV2PhysicalFrame (f : V2PhysicalFrame) (ys : List V2PhysicalFrame)
+    (hSorted : List.Pairwise (fun a b => a.lsn ≤ b.lsn) ys) :
+    List.Pairwise (fun a b => a.lsn ≤ b.lsn) (insertV2PhysicalFrame f ys) := by
+  induction ys with
+  | nil => simp [insertV2PhysicalFrame]
+  | cons y ys ih =>
+    unfold insertV2PhysicalFrame
+    cases hCmp : v2PhysicalFrameLessEq f y with
+    | true =>
+      simp only [↓reduceIte]
+      have hFY : f.lsn ≤ y.lsn := v2PhysicalFrameLessEq_lsn_le hCmp
+      refine List.pairwise_cons.mpr ⟨?_, hSorted⟩
+      intro z hz
+      rcases List.mem_cons.mp hz with rfl | hMem
+      · exact hFY
+      · exact Nat.le_trans hFY ((List.pairwise_cons.mp hSorted).1 z hMem)
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hYF : y.lsn ≤ f.lsn := v2PhysicalFrameLessEq_false_lsn_le hCmp
+      obtain ⟨hYAll, hYsSorted⟩ := List.pairwise_cons.mp hSorted
+      refine List.pairwise_cons.mpr ⟨?_, ih hYsSorted⟩
+      intro z hz
+      rcases (mem_insertV2PhysicalFrame z f ys).mp hz with rfl | hMem
+      · exact hYF
+      · exact hYAll z hMem
+
+private theorem pairwise_sortV2PhysicalFrames (xs : List V2PhysicalFrame) :
+    List.Pairwise (fun a b => a.lsn ≤ b.lsn) (sortV2PhysicalFrames xs) := by
+  induction xs with
+  | nil => simp [sortV2PhysicalFrames]
+  | cons x rest ih =>
+    exact pairwise_insertV2PhysicalFrame x (sortV2PhysicalFrames rest) ih
+
+private theorem classifyV2PhysicalLoop_no_durable_in_suffix
+    (applied frontier expected : Nat) (prevLSN : Option Nat) (discarding : Bool)
+    (xs pfx sfx : List V2PhysicalFrame)
+    (hSorted : List.Pairwise (fun a b => a.lsn ≤ b.lsn) xs)
+    (hBound : ∀ f ∈ xs, f.incomplete = false → f.durabilityClass = 1 → f.lsn ≤ frontier)
+    (hDisc : discarding = true → ∀ f ∈ xs, applied < f.lsn ∧ frontier < f.lsn)
+    (hOk : classifyV2PhysicalLoop applied frontier expected prevLSN discarding xs = Except.ok (pfx, sfx)) :
+    ∀ f ∈ sfx, f.durabilityClass ≠ 1 := by
+  induction xs generalizing expected prevLSN discarding pfx sfx with
+  | nil =>
+    simp only [classifyV2PhysicalLoop, Except.ok.injEq, Prod.mk.injEq] at hOk
+    obtain ⟨rfl, rfl⟩ := hOk
+    intro _ h; cases h
+  | cons f rest ih =>
+    obtain ⟨hFLeRest, hRestSorted⟩ := List.pairwise_cons.mp hSorted
+    have hRestBound : ∀ g ∈ rest, g.incomplete = false → g.durabilityClass = 1 → g.lsn ≤ frontier :=
+      fun g hg => hBound g (List.mem_cons_of_mem _ hg)
+    unfold classifyV2PhysicalLoop at hOk
+    by_cases hApp : f.lsn ≤ applied
+    · simp only [hApp, ↓reduceIte] at hOk
+      cases hRec : classifyV2PhysicalLoop applied frontier expected (some f.lsn) discarding rest with
+      | error e => rw [hRec] at hOk; cases hOk
+      | ok pair =>
+        rcases pair with ⟨rpfx, rsfx⟩
+        rw [hRec] at hOk
+        cases hD : discarding with
+        | true =>
+          exfalso
+          have hAppLt := (hDisc hD f (List.mem_cons_self ..)).1
+          omega
+        | false =>
+          rw [hD] at hRec
+          simp only [hD, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hOk
+          obtain ⟨rfl, rfl⟩ := hOk
+          exact ih expected (some f.lsn) false rpfx rsfx hRestSorted hRestBound (fun h => by cases h) hRec
+    · simp only [hApp, ↓reduceIte] at hOk
+      have hAppLt : applied < f.lsn := Nat.not_le.mp hApp
+      split at hOk
+      · cases hOk
+      · split at hOk
+        · cases hOk
+        · split at hOk
+          · cases hOk
+          · rename_i hNotErr1 hNotErr2 hNotErr3
+            cases hD3 : (discarding || f.incomplete || (prevLSN == some f.lsn) || !(f.lsn == expected) || !f.missingRIDs.isEmpty) with
+            | false =>
+              simp only [hD3, Bool.false_eq_true, ↓reduceIte] at hOk
+              cases hRec : classifyV2PhysicalLoop applied frontier (f.lsn + 1) (some f.lsn) false rest with
+              | error e => rw [hRec] at hOk; cases hOk
+              | ok pair =>
+                rcases pair with ⟨rpfx, rsfx⟩
+                rw [hRec] at hOk
+                simp only [Except.ok.injEq, Prod.mk.injEq] at hOk
+                obtain ⟨rfl, rfl⟩ := hOk
+                exact ih (f.lsn + 1) (some f.lsn) false rpfx rsfx hRestSorted hRestBound (fun h => by cases h) hRec
+            | true =>
+              simp only [hD3, ↓reduceIte] at hOk
+              cases hRec : classifyV2PhysicalLoop applied frontier expected (some f.lsn) true rest with
+              | error e => rw [hRec] at hOk; cases hOk
+              | ok pair =>
+                rcases pair with ⟨rpfx, rsfx⟩
+                rw [hRec] at hOk
+                simp only [Except.ok.injEq, Prod.mk.injEq] at hOk
+                obtain ⟨rfl, rfl⟩ := hOk
+                have hFrontierLtF : frontier < f.lsn := by
+                  by_cases hD : discarding = true
+                  · exact (hDisc hD f (List.mem_cons_self ..)).2
+                  · have hDFalse : discarding = false := Bool.eq_false_iff.mpr hD
+                    by_cases hFLt : frontier < f.lsn
+                    · exact hFLt
+                    · exfalso
+                      have hFLe : f.lsn ≤ frontier := Nat.not_lt.mp hFLt
+                      have hAtOrBelow : (decide (f.lsn ≤ frontier) || decide (expected ≤ frontier)) = true := by
+                        simp [hFLe]
+                      by_cases hInc : f.incomplete = true
+                      · apply hNotErr1; simp [hInc, hAtOrBelow]
+                      · have hIncF : f.incomplete = false := Bool.eq_false_iff.mpr hInc
+                        by_cases hDupGap : ((prevLSN == some f.lsn) || !(f.lsn == expected)) = true
+                        · apply hNotErr2; simp [hDupGap, hAtOrBelow]
+                        · have hDupGapF : ((prevLSN == some f.lsn) || !(f.lsn == expected)) = false :=
+                            Bool.eq_false_iff.mpr hDupGap
+                          have hDupF : (prevLSN == some f.lsn) = false := by
+                            cases h1 : (prevLSN == some f.lsn)
+                            · rfl
+                            · simp [h1] at hDupGapF
+                          have hGapF : (!(f.lsn == expected)) = false := by
+                            cases h2 : (!(f.lsn == expected))
+                            · rfl
+                            · simp [h2] at hDupGapF
+                          have hMiss : (!f.missingRIDs.isEmpty) = true := by
+                            simp only [hDFalse, hIncF, hDupF, hGapF, Bool.false_or] at hD3
+                            exact hD3
+                          apply hNotErr3; simp [hMiss, hFLe]
+                have hFNotDur : f.durabilityClass ≠ 1 := by
+                  intro hDur
+                  cases hInc : f.incomplete with
+                  | true =>
+                    apply hNotErr1; simp [hInc, hDur]
+                  | false =>
+                    have hFLe : f.lsn ≤ frontier := hBound f (List.mem_cons_self ..) hInc hDur
+                    omega
+                have hRestDisc : ∀ g ∈ rest, applied < g.lsn ∧ frontier < g.lsn := by
+                  intro g hg
+                  have hLe := hFLeRest g hg
+                  exact ⟨Nat.lt_of_lt_of_le hAppLt hLe, Nat.lt_of_lt_of_le hFrontierLtF hLe⟩
+                have hRestNoDur := ih expected (some f.lsn) true rpfx rsfx hRestSorted hRestBound (fun _ => hRestDisc) hRec
+                intro g hg
+                rcases List.mem_cons.mp hg with rfl | hInRest
+                · exact hFNotDur
+                · exact hRestNoDur g hInRest
+
+/-- No durable frame (`durabilityClass = 1`) ever appears in `discardSuffix` of
+    a successful `classifyV2PhysicalFrames` classification. -/
+theorem command_wal_no_durable_frame_discarded
+    (applied : Nat) (frames : List V2PhysicalFrame) (res : V2Classification)
+    (hOk : classifyV2PhysicalFrames applied frames = Except.ok res) :
+    ∀ f ∈ res.discardSuffix, f.durabilityClass ≠ 1 := by
+  unfold classifyV2PhysicalFrames at hOk
+  dsimp only at hOk
+  cases hPre : preflightCheck (sortV2PhysicalFrames frames) with
+  | error e => rw [hPre] at hOk; cases hOk
+  | ok u =>
+    rw [hPre] at hOk
+    dsimp only at hOk
+    cases hLoop : classifyV2PhysicalLoop applied (durableFrontierFrom applied (sortV2PhysicalFrames frames)) (applied + 1) none false (sortV2PhysicalFrames frames) with
+    | error e => rw [hLoop] at hOk; cases hOk
+    | ok pair =>
+      rcases pair with ⟨pfx, sfx⟩
+      rw [hLoop] at hOk
+      simp only [Except.ok.injEq] at hOk
+      subst hOk
+      exact classifyV2PhysicalLoop_no_durable_in_suffix
+        applied (durableFrontierFrom applied (sortV2PhysicalFrames frames)) (applied + 1) none false
+        (sortV2PhysicalFrames frames) pfx sfx
+        (pairwise_sortV2PhysicalFrames frames)
+        (durableFrontierFrom_ge_durable applied (sortV2PhysicalFrames frames))
+        (fun h => by cases h)
+        hLoop
+
+/-! ## NDJSON Oracle Handler (`domain = "command_wal"`, `op = "classify_v2"`) -/
+
+private def maxUint16 : Nat := (1 <<< 16) - 1
+private def maxInt32  : Nat := (1 <<< 31) - 1
+private def maxInt64  : Nat := (1 <<< 63) - 1
+private def maxUint64 : Nat := (1 <<< 64) - 1
+private def uint64Mod : Nat := 1 <<< 64
+
+private def findObjField (fields : List (String × OracleJSON.Json)) (key : String) : Option OracleJSON.Json :=
+  (fields.find? (fun p => p.1 == key)).map Prod.snd
+
+private def parseBoundedNat (fieldName : String) (bound : Nat) (v : OracleJSON.Json) : Except String Nat :=
+  match v.getNat? with
+  | some n =>
+    if n ≤ bound then pure n
+    else throw s!"field '{fieldName}' out of range: {n} > {bound}"
+  | none => throw s!"field '{fieldName}' must be a non-negative integer"
+
+private def parseRequiredBoundedNat (fields : List (String × OracleJSON.Json)) (fieldName : String) (bound : Nat) : Except String Nat :=
+  match findObjField fields fieldName with
+  | none => throw s!"missing required field '{fieldName}'"
+  | some v => parseBoundedNat fieldName bound v
+
+private def parseOptionalBoundedNat (fields : List (String × OracleJSON.Json)) (fieldName : String) (bound default : Nat) : Except String Nat :=
+  match findObjField fields fieldName with
+  | none => pure default
+  | some v => parseBoundedNat fieldName bound v
+
+private def parseOptionalBool (fields : List (String × OracleJSON.Json)) (fieldName : String) (default : Bool) : Except String Bool :=
+  match findObjField fields fieldName with
+  | none => pure default
+  | some v =>
+    match v.getBool? with
+    | some b => pure b
+    | none => throw s!"field '{fieldName}' must be a boolean"
+
+private def parseOptionalString (fields : List (String × OracleJSON.Json)) (fieldName : String) (default : String) : Except String String :=
+  match findObjField fields fieldName with
+  | none => pure default
+  | some v =>
+    match v.getStr? with
+    | some s => pure s
+    | none => throw s!"field '{fieldName}' must be a string"
+
+private def parseUint64List (fieldName : String) (v : OracleJSON.Json) : Except String (List Nat) :=
+  match v.getArr? with
+  | none => throw s!"field '{fieldName}' must be an array of uint64"
+  | some xs => xs.mapM (parseBoundedNat fieldName maxUint64)
+
+private def parseOptionalUint64List (fields : List (String × OracleJSON.Json)) (fieldName : String) : Except String (List Nat) :=
+  match findObjField fields fieldName with
+  | none => pure []
+  | some v => parseUint64List fieldName v
+
+private def parseV2FrameKind (s : String) : Except String V2FrameKind :=
+  match s with
+  | "normal" => pure .normal
+  | "durablePrefixBarrier" => pure .durablePrefixBarrier
+  | other => throw s!"unknown command_wal frame kind: {other}"
+
+private def renderV2FrameKind : V2FrameKind → String
+  | .normal => "normal"
+  | .durablePrefixBarrier => "durablePrefixBarrier"
+
+private def parseV2PhysicalFrame (requestMissingRIDs : List Nat) (j : OracleJSON.Json) : Except String V2PhysicalFrame := do
+  let fields ← match j.getObj? with
+    | some fs => pure fs
+    | none => throw "frame must be a JSON object"
+  if (findObjField fields "missing_rids").isSome then
+    throw "per-frame 'missing_rids' is not supported; pass request-wide 'missing_rids'"
+  let version ← parseRequiredBoundedNat fields "version" maxUint16
+  let durabilityClass ← parseRequiredBoundedNat fields "durability_class" maxUint16
+  let kindStr ← match findObjField fields "kind" with
+    | none => throw "missing required field 'kind'"
+    | some v =>
+      match v.getStr? with
+      | some s => pure s
+      | none => throw "field 'kind' must be a string"
+  let kind ← parseV2FrameKind kindStr
+  let lsn ← parseRequiredBoundedNat fields "lsn" maxUint64
+  let lane ← parseOptionalBoundedNat fields "lane" maxInt32 0
+  let segSeq ← parseOptionalBoundedNat fields "seg_seq" maxUint64 0
+  let startOffset ← parseOptionalBoundedNat fields "start_offset" maxInt64 0
+  let endOffset ← parseOptionalBoundedNat fields "end_offset" maxInt64 0
+  let incomplete ← parseOptionalBool fields "incomplete" false
+  let sourceSegment ← parseOptionalString fields "source_segment" ""
+  let requiredRIDs ← parseOptionalUint64List fields "required_rids"
+  let missingRIDs := requiredRIDs.filter (fun rid => requestMissingRIDs.contains rid)
+  pure {
+    version := version
+    durabilityClass := durabilityClass
+    kind := kind
+    lsn := lsn
+    lane := lane
+    segSeq := segSeq
+    startOffset := startOffset
+    endOffset := endOffset
+    incomplete := incomplete
+    sourceSegment := sourceSegment
+    requiredRIDs := requiredRIDs
+    missingRIDs := missingRIDs
+  }
+
+private def renderFrameRef (f : V2PhysicalFrame) : OracleJSON.Json :=
+  .obj [
+    ("lsn", .num (Int.ofNat f.lsn)),
+    ("lane", .num (Int.ofNat f.lane)),
+    ("seg_seq", .num (Int.ofNat f.segSeq)),
+    ("start_offset", .num (Int.ofNat f.startOffset)),
+    ("end_offset", .num (Int.ofNat f.endOffset)),
+    ("incomplete", .bool f.incomplete),
+    ("durability_class", .num (Int.ofNat f.durabilityClass)),
+    ("kind", .str (renderV2FrameKind f.kind)),
+    ("source_segment", .str f.sourceSegment)
+  ]
+
+private def renderV2Diagnostic (d : V2Diagnostic) : OracleJSON.Json :=
+  .obj [
+    ("durable_frontier", .num (Int.ofNat d.durableFrontier)),
+    ("first_discarded_lsn", .num (Int.ofNat d.firstDiscardedLSN)),
+    ("discarded_frame_count", .num (Int.ofNat d.discardedFrameCount)),
+    ("missing_rid_count", .num (Int.ofNat d.missingRIDCount)),
+    ("discarded_bytes", .num (Int.ofNat (d.discardedBytes % uint64Mod))),
+    ("source_segment", .str d.sourceSegment)
+  ]
+
+def CommandWAL.handleOracle (op : String) (payload : OracleJSON.Json) : Except String OracleJSON.Json := do
+  match op with
+  | "classify_v2" =>
+    let fields ← match payload.getObj? with
+      | some fs => pure fs
+      | none => throw "classify_v2 payload must be a JSON object"
+    let applied ← parseRequiredBoundedNat fields "applied" maxUint64
+    let requestMissingRIDs ← parseOptionalUint64List fields "missing_rids"
+    let frameItems ← match findObjField fields "frames" with
+      | none => pure []
+      | some v =>
+        match v.getArr? with
+        | some xs => pure xs
+        | none => throw "field 'frames' must be an array"
+    let frames ← frameItems.mapM (parseV2PhysicalFrame requestMissingRIDs)
+    match classifyV2PhysicalFrames applied frames with
+    | Except.error errClass =>
+      pure (.obj [
+        ("status", .str "error"),
+        ("error_class", .str errClass.toString)
+      ])
+    | Except.ok res =>
+      pure (.obj [
+        ("status", .str "ok"),
+        ("durable_frontier", .num (Int.ofNat res.durableFrontier)),
+        ("complete_prefix", .arr (res.completePrefix.map renderFrameRef)),
+        ("discard_suffix", .arr (res.discardSuffix.map renderFrameRef)),
+        ("diagnostic", renderV2Diagnostic res.diagnostic)
+      ])
+  | _ => .error s!"unsupported command_wal op: {op}"
 
 end TreeDBProofs
 
@@ -637,3 +1402,7 @@ end TreeDBProofs
 #print axioms TreeDBProofs.command_wal_torn_within_durable_horizon_rejected
 #print axioms TreeDBProofs.command_wal_duplicate_above_applied_rejected
 #print axioms TreeDBProofs.command_wal_lsn_gap_rejected
+#print axioms TreeDBProofs.command_wal_preflight_invalid_barrier_rejected
+#print axioms TreeDBProofs.command_wal_durable_frontier_ge_applied
+#print axioms TreeDBProofs.command_wal_prefix_suffix_partition
+#print axioms TreeDBProofs.command_wal_no_durable_frame_discarded

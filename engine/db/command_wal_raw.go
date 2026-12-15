@@ -3192,9 +3192,9 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 		if db.closing.Load() || db.commandJournal == nil {
 			return 0, db.commandWALJournalUnavailableError()
 		}
-		if err := db.commandWALPoisonedError(); err != nil {
-			return 0, err
-		}
+	}
+	if err := db.commandWALPoisonedError(); err != nil {
+		return 0, err
 	}
 	sync := mode.sync()
 	capturedDurable := mode == RawKVCommandWALAppendCapturedDurable

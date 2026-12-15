@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -786,5 +787,36 @@ func TestCommandWALRelaxedPointFastPathStatsParity(t *testing.T) {
 	}
 	if got := db.commandWALLiveAcceptedMax.Load(); got < lastLSN {
 		t.Fatalf("commandWALLiveAcceptedMax=%d, want >= %d", got, lastLSN)
+	}
+}
+
+func TestCommandWALRelaxedPointRejectsRecoveryRequiredDuringAssignRevision(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		Durability:             DurabilityWALOnRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	lsn, _, err := db.AppendRawKVPointCommandWALTrustedReturningRevision(
+		commitlog.RawKVOpSet,
+		[]byte("k"),
+		[]byte("v"),
+		func() page.EntryRevision {
+			db.MarkCommandWALRecoveryRequired()
+			return 42
+		},
+		RawKVCommandWALAppendRelaxed,
+	)
+	if !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("expected ErrRecoveryRequired, got err=%v lsn=%d", err, lsn)
+	}
+	if lsn != 0 {
+		t.Fatalf("expected lsn=0 on poisoned append, got %d", lsn)
 	}
 }

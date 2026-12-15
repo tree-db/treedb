@@ -1521,8 +1521,10 @@
           {
             "applied_command_lsn": 3,
             "commit_seq": 5,
+            "durable_acks_preserved": true,
             "durable_seq": 5,
             "kind": "accepted",
+            "lost_durable_acks": [],
             "replayed_lsns": [
               4
             ],
@@ -1580,8 +1582,10 @@
           {
             "applied_command_lsn": 1,
             "commit_seq": 1,
+            "durable_acks_preserved": true,
             "durable_seq": 1,
             "kind": "accepted",
+            "lost_durable_acks": [],
             "replayed_lsns": [],
             "slot_id": 0
           }
@@ -1637,8 +1641,10 @@
           {
             "applied_command_lsn": 2,
             "commit_seq": 2,
+            "durable_acks_preserved": true,
             "durable_seq": 2,
             "kind": "accepted",
+            "lost_durable_acks": [],
             "replayed_lsns": [],
             "slot_id": 1
           }
@@ -1695,8 +1701,10 @@
           {
             "applied_command_lsn": 1,
             "commit_seq": 1,
+            "durable_acks_preserved": true,
             "durable_seq": 1,
             "kind": "accepted",
+            "lost_durable_acks": [],
             "replayed_lsns": [],
             "slot_id": 0
           },
@@ -1757,8 +1765,10 @@
           {
             "applied_command_lsn": 1,
             "commit_seq": 1,
+            "durable_acks_preserved": true,
             "durable_seq": 1,
             "kind": "accepted",
+            "lost_durable_acks": [],
             "replayed_lsns": [],
             "slot_id": 0
           },
@@ -1827,8 +1837,10 @@
           {
             "applied_command_lsn": 1,
             "commit_seq": 1,
+            "durable_acks_preserved": true,
             "durable_seq": 1,
             "kind": "accepted",
+            "lost_durable_acks": [],
             "replayed_lsns": [],
             "slot_id": 0
           }
@@ -1889,8 +1901,10 @@
           {
             "applied_command_lsn": 1,
             "commit_seq": 1,
+            "durable_acks_preserved": true,
             "durable_seq": 1,
             "kind": "accepted",
+            "lost_durable_acks": [],
             "replayed_lsns": [],
             "slot_id": 0
           }

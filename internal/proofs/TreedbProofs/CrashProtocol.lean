@@ -225,13 +225,21 @@ private def removeOneStr (target : String) : List String → Option (List String
       | none => none
       | some rest => some (x :: rest)
 
+/-- Canonical resource labels for classifying `before/after-index-data-sync`
+    events according to the `sync-file:` target(s) observed inside the bracket. -/
+def primaryCapsuleIndexResource : String := "index:primary"
+def dataIndexResource : String := "index:data"
+
 /-- Publication round phase for fence-ordering enforcement:
-    - `preMeta`: dependency and DATA index syncs run before metadata publication.
-    - `metaWrite`: entered on `beforeMetaWrite`/`afterMetaWrite`; neither
-      dependency syncs nor index syncs may occur until `beforeMetaSync`.
-    - `metaSync`: entered on `beforeMetaSync`; dependency syncs remain forbidden,
-      while V6 primary-capsule `index.db.primary` pager syncs (`before/after-index-data-sync`)
-      are tracked with resource-scoped multiplicity and must finish before `afterMetaSync`. -/
+    - `preMeta`: dependency, namespace directory, and DATA index syncs run before
+      metadata publication.
+    - `metaWrite`: entered on `beforeMetaWrite`/`afterMetaWrite`; dependency,
+      namespace directory, and index syncs are forbidden until `beforeMetaSync`.
+    - `metaSync`: entered on `beforeMetaSync`; returning to `metaWrite`,
+      dependency syncs, namespace directory syncs, and DATA index syncs are
+      forbidden, while V6 primary-capsule `index.db.primary` pager syncs
+      (`ev.resource == "index:primary"`) are tracked with multiplicity and must
+      finish before `afterMetaSync`. -/
 inductive RoundPhase where
   | preMeta
   | metaWrite
@@ -239,52 +247,68 @@ inductive RoundPhase where
   deriving DecidableEq, Repr
 
 /-- Per-round phase-aware, resource-scoped, multiplicity-preserving fence ordering:
-    - Each `beforeIndexDataSync:<res>` / `beforeDependencyFileSync:<res>` pushes
-      `<res>` onto its pending list (preserving duplicates) and each matching
-      `after*:<res>` removes exactly one `<res>` (failing closed if none pending).
+    - Each `beforeIndexDataSync:<res>`, `beforeDependencyFileSync:<res>`, and
+      `beforeNewFileDirectorySync:<res>` pushes `<res>` onto its pending list
+      (preserving duplicates) and each matching `after*:<res>` removes exactly
+      one `<res>` (failing closed if none pending).
     - Entering `beforeMetaWrite`, `afterMetaWrite`, `beforeMetaSync`, or
-      round-closing `afterMetaSync` requires `pendingIndexSyncs.isEmpty && pendingDeps.isEmpty`.
-    - Once `metaWrite` starts, neither dependency syncs nor index syncs may occur
-      before `beforeMetaSync`; once `metaSync` starts, dependency syncs remain
-      forbidden and any primary-capsule index sync must complete before `afterMetaSync`.
+      round-closing `afterMetaSync` requires all pending index, dependency, and
+      namespace-directory sync lists to be empty.
+    - Once `metaWrite` starts, dependency, namespace-directory, and index syncs
+      are forbidden before `beforeMetaSync`.
+    - Once `metaSync` starts, returning to `beforeMetaWrite`/`afterMetaWrite`,
+      dependency syncs, namespace-directory syncs, and non-primary index syncs
+      are forbidden; only primary-capsule index syncs (`"index:primary"`) may
+      occur in `metaSync` and must complete before `afterMetaSync`.
     - Crash-truncated final rounds ending before `afterMetaSync` remain valid. -/
 def protocolEventsWellOrderedLoop (phase : RoundPhase)
-    (pendingIndexSyncs pendingDeps : List String) :
+    (pendingIndexSyncs pendingDeps pendingNamespaceSyncs : List String) :
     List ProtocolEvent → Bool
   | [] => true
   | ev :: rest =>
     match ev.step with
     | .beforeIndexDataSync =>
       if phase == .metaWrite then false
-      else protocolEventsWellOrderedLoop phase (ev.resource :: pendingIndexSyncs) pendingDeps rest
+      else if phase == .metaSync && ev.resource != primaryCapsuleIndexResource then false
+      else protocolEventsWellOrderedLoop phase (ev.resource :: pendingIndexSyncs) pendingDeps pendingNamespaceSyncs rest
     | .afterIndexDataSync =>
       if phase == .metaWrite then false
+      else if phase == .metaSync && ev.resource != primaryCapsuleIndexResource then false
       else
         match removeOneStr ev.resource pendingIndexSyncs with
         | none => false
-        | some remaining => protocolEventsWellOrderedLoop phase remaining pendingDeps rest
+        | some remaining => protocolEventsWellOrderedLoop phase remaining pendingDeps pendingNamespaceSyncs rest
     | .beforeDependencyFileSync =>
       if phase != .preMeta then false
-      else protocolEventsWellOrderedLoop phase pendingIndexSyncs (ev.resource :: pendingDeps) rest
+      else protocolEventsWellOrderedLoop phase pendingIndexSyncs (ev.resource :: pendingDeps) pendingNamespaceSyncs rest
     | .afterDependencyFileSync =>
       if phase != .preMeta then false
       else
         match removeOneStr ev.resource pendingDeps with
         | none => false
-        | some remaining => protocolEventsWellOrderedLoop phase pendingIndexSyncs remaining rest
+        | some remaining => protocolEventsWellOrderedLoop phase pendingIndexSyncs remaining pendingNamespaceSyncs rest
+    | .beforeNewFileDirectorySync =>
+      if phase != .preMeta then false
+      else protocolEventsWellOrderedLoop phase pendingIndexSyncs pendingDeps (ev.resource :: pendingNamespaceSyncs) rest
+    | .afterNewFileDirectorySync =>
+      if phase != .preMeta then false
+      else
+        match removeOneStr ev.resource pendingNamespaceSyncs with
+        | none => false
+        | some remaining => protocolEventsWellOrderedLoop phase pendingIndexSyncs pendingDeps remaining rest
     | .beforeMetaWrite | .afterMetaWrite =>
-      if !pendingIndexSyncs.isEmpty || !pendingDeps.isEmpty then false
-      else protocolEventsWellOrderedLoop .metaWrite [] [] rest
+      if phase == .metaSync || !pendingIndexSyncs.isEmpty || !pendingDeps.isEmpty || !pendingNamespaceSyncs.isEmpty then false
+      else protocolEventsWellOrderedLoop .metaWrite [] [] [] rest
     | .beforeMetaSync =>
-      if !pendingIndexSyncs.isEmpty || !pendingDeps.isEmpty then false
-      else protocolEventsWellOrderedLoop .metaSync [] [] rest
+      if !pendingIndexSyncs.isEmpty || !pendingDeps.isEmpty || !pendingNamespaceSyncs.isEmpty then false
+      else protocolEventsWellOrderedLoop .metaSync [] [] [] rest
     | .afterMetaSync =>
-      if !pendingIndexSyncs.isEmpty || !pendingDeps.isEmpty then false
-      else protocolEventsWellOrderedLoop .preMeta [] [] rest
-    | _ => protocolEventsWellOrderedLoop phase pendingIndexSyncs pendingDeps rest
+      if !pendingIndexSyncs.isEmpty || !pendingDeps.isEmpty || !pendingNamespaceSyncs.isEmpty then false
+      else protocolEventsWellOrderedLoop .preMeta [] [] [] rest
+    | _ => protocolEventsWellOrderedLoop phase pendingIndexSyncs pendingDeps pendingNamespaceSyncs rest
 
 def ProtocolEventsWellOrdered (events : List ProtocolEvent) : Bool :=
-  protocolEventsWellOrderedLoop .preMeta [] [] events
+  protocolEventsWellOrderedLoop .preMeta [] [] [] events
 
 /-- Returns `true` if `page` is live in any recoverable generation present in
     either the stable or dirty capsule slot pair. -/
@@ -1167,23 +1191,84 @@ private def activeWindowEvents (events : List String) (replayWindow : String) : 
         else dropUntilMarker rest
     dropUntilMarker events
 
-/-- Partition the active replay-window `operation_trace.json` `events` into
-    individual publication rounds bounded by `cut:after-meta-sync:` markers
-    while preserving the resource suffix on every cut event. -/
+private def isPrimaryCapsuleSyncTarget (target : String) : Bool :=
+  target == "index.db.primary" || target.endsWith "/index.db.primary"
+
+private def extractSyncFileTarget (ev : String) : Option String :=
+  if ev.startsWith "sync-file:" then some (ev.drop 10) else none
+
+/-- Linear-time classification of plain `"index"` on `before/after-index-data-sync`
+    cut events using the `sync-file:` target(s) observed inside each bracket:
+    - `"index:primary"` iff at least one `sync-file:` target appears inside the
+      bracket and every target is `index.db.primary` (or ends with `/index.db.primary`);
+    - `"index:data"` otherwise (including `sync-file:index.db` or no `sync-file:`).
+    Any explicit non-`"index"` resource suffix (e.g. `"value-log"`, `"index:primary"`)
+    is preserved verbatim. Any unclosed plain-`"index"` bracket is flushed before
+    a nested `before-index-data-sync:index`, before `after-meta-sync`, or at end of trace. -/
+private def classifyIndexSyncEvents (windowEvents : List String) : List ProtocolEvent :=
+  let flushOpen (outRev : List ProtocolEvent) (bufRev : List ProtocolEvent) (sawSync allPrimary : Bool) :
+      List ProtocolEvent :=
+    let res := if sawSync && allPrimary then primaryCapsuleIndexResource else dataIndexResource
+    let openEv : ProtocolEvent := { step := .beforeIndexDataSync, resource := res }
+    bufRev ++ (openEv :: outRev)
+  let (outRev, openBracket) :=
+    windowEvents.foldl
+      (fun (acc : List ProtocolEvent × Option (List ProtocolEvent × Bool × Bool)) ev =>
+        let (outRev, openOpt) := acc
+        match extractCutEventFromTrace ev with
+        | none =>
+          match openOpt, extractSyncFileTarget ev with
+          | some (bufRev, _, allPrimary), some target =>
+            (outRev, some (bufRev, true, allPrimary && isPrimaryCapsuleSyncTarget target))
+          | _, _ => (outRev, openOpt)
+        | some pe =>
+          if pe.step == .beforeIndexDataSync && pe.resource == "index" then
+            let outRev' :=
+              match openOpt with
+              | none => outRev
+              | some (bufRev, sawSync, allPrimary) => flushOpen outRev bufRev sawSync allPrimary
+            (outRev', some ([], false, true))
+          else if pe.step == .afterIndexDataSync && pe.resource == "index" then
+            match openOpt with
+            | none =>
+              ({ step := .afterIndexDataSync, resource := dataIndexResource } :: outRev, none)
+            | some (bufRev, sawSync, allPrimary) =>
+              let res := if sawSync && allPrimary then primaryCapsuleIndexResource else dataIndexResource
+              let openEv : ProtocolEvent := { step := .beforeIndexDataSync, resource := res }
+              let closeEv : ProtocolEvent := { step := .afterIndexDataSync, resource := res }
+              (closeEv :: (bufRev ++ (openEv :: outRev)), none)
+          else if pe.step == .afterMetaSync then
+            let outRev' :=
+              match openOpt with
+              | none => outRev
+              | some (bufRev, sawSync, allPrimary) => flushOpen outRev bufRev sawSync allPrimary
+            (pe :: outRev', none)
+          else
+            match openOpt with
+            | none => (pe :: outRev, none)
+            | some (bufRev, sawSync, allPrimary) => (outRev, some (pe :: bufRev, sawSync, allPrimary)))
+      ([], none)
+  let finalRev :=
+    match openBracket with
+    | none => outRev
+    | some (bufRev, sawSync, allPrimary) => flushOpen outRev bufRev sawSync allPrimary
+  finalRev.reverse
+
+/-- Linear-time partitioning of the active replay-window `operation_trace.json`
+    `events` into individual publication rounds bounded by `cut:after-meta-sync:`
+    markers while preserving resource labels and primary-vs-data index sync targets. -/
 private def partitionEventRounds (events : List String) (replayWindow : String) : List (List ProtocolEvent) :=
-  let windowEvents := activeWindowEvents events replayWindow
-  let (rounds, cur) :=
-    windowEvents.foldl (fun (acc : List (List ProtocolEvent) × List ProtocolEvent) ev =>
-      let (done, current) := acc
-      match extractCutEventFromTrace ev with
-      | none => (done, current)
-      | some pe =>
-        let current' := pe :: current
-        if pe.step == .afterMetaSync then
-          (done ++ [current'.reverse], [])
-        else
-          (done, current')) ([], [])
-  if cur.isEmpty then rounds else rounds ++ [cur.reverse]
+  let cutEvents := classifyIndexSyncEvents (activeWindowEvents events replayWindow)
+  let (roundsRev, curRev) :=
+    cutEvents.foldl (fun (acc : List (List ProtocolEvent) × List ProtocolEvent) pe =>
+      let (doneRev, currentRev) := acc
+      let currentRev' := pe :: currentRev
+      if pe.step == .afterMetaSync then
+        (currentRev'.reverse :: doneRev, [])
+      else
+        (doneRev, currentRev')) ([], [])
+  let allRev := if curRev.isEmpty then roundsRev else curRev.reverse :: roundsRev
+  allRev.reverse
 
 private def checkRoundsWellOrdered (rounds : List (List ProtocolEvent)) : Bool :=
   rounds.all ProtocolEventsWellOrdered
@@ -1480,6 +1565,8 @@ private def parseProtocolCapsule (ctx : String) (j : Json) : Except String Proto
   let commitSeq ← parseOptUint64 fields "commit_seq"
   let durableSeq ← parseOptUint64 fields "durable_seq"
   let appliedLSN ← parseOptUint64 fields "applied_command_lsn"
+  if valid && (durableSeq == 0 || durableSeq > commitSeq) then
+    throw s!"{ctx}: valid capsule durable_seq={durableSeq} must satisfy 1 <= durable_seq <= commit_seq ({commitSeq})"
   return {
     slot := {
       slotId := slotId
@@ -1507,7 +1594,7 @@ private def parseWALFrameModel (j : Json) : Except String WALFrame := do
     payloadHash := payloadHash
   }
 
-private def renderCrashOutcome (o : CrashOutcome) : Json :=
+private def renderCrashOutcome (durableAcks : List Nat) (o : CrashOutcome) : Json :=
   match o with
   | .rejected reason =>
     .obj [
@@ -1515,13 +1602,17 @@ private def renderCrashOutcome (o : CrashOutcome) : Json :=
       ("reason", .str reason)
     ]
   | .accepted chosen replayed =>
+    let lostAcks := durableAcks.filter fun ack =>
+      !(ack ≤ chosen.appliedCommandLSN || replayed.any (fun p => p.1 == ack))
     .obj [
       ("kind", .str "accepted"),
       ("slot_id", .num (Int.ofNat chosen.slot.slotId)),
       ("commit_seq", .num (Int.ofNat chosen.slot.commitSeq)),
       ("durable_seq", .num (Int.ofNat chosen.slot.durableSeq)),
       ("applied_command_lsn", .num (Int.ofNat chosen.appliedCommandLSN)),
-      ("replayed_lsns", .arr (replayed.map fun p => .num (Int.ofNat p.1)))
+      ("replayed_lsns", .arr (replayed.map fun p => .num (Int.ofNat p.1))),
+      ("durable_acks_preserved", .bool lostAcks.isEmpty),
+      ("lost_durable_acks", .arr (lostAcks.map fun n => .num (Int.ofNat n)))
     ]
 
 private def parseLivePagesByGenEntry (j : Json) : Except String (Nat × List Nat) := do
@@ -1607,7 +1698,7 @@ private def handleEvalCrashCut (payload : Json) : Except String Json := do
   let outcomes := allowedCrashOutcomes st wb
   .ok (.obj [
     ("normalized_writeback", .str wb.canonicalName),
-    ("outcomes", .arr (outcomes.map renderCrashOutcome))
+    ("outcomes", .arr (outcomes.map (renderCrashOutcome durableAcks)))
   ])
 
 private def handleCheckObservedEvidence (payload : Json) : Except String Json := do

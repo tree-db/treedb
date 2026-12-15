@@ -53,7 +53,7 @@
     }
   ],
   "mutation_tests": [
-    "treedb.dev/internal/pager.TestSwizzleLeanMutationNegativeControl",
-    "treedb.dev/internal/freelist.TestSnapshotRetentionLeanMutationNegativeControl"
+    "treedb.dev/internal/pager:TestSwizzleLeanMutationNegativeControl",
+    "treedb.dev/internal/freelist:TestSnapshotRetentionLeanMutationNegativeControl"
   ]
 }

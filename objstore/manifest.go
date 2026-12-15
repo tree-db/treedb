@@ -1213,6 +1213,9 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 		authAny = unwrapped
 	}
+	if _, ok := authAny.(ConditionalBackend); !ok {
+		return "", fmt.Errorf("objstore: authoritative primary backend does not support ConditionalBackend: %w", errors.ErrUnsupported)
+	}
 	getter, hasGetter := authAny.(interface {
 		Get(context.Context, string) ([]byte, error)
 	})

@@ -715,4 +715,55 @@ func TestExportSnapshotCutNonConditionalExpectedETagFailsBeforeStagingAndPreserv
 	if gotWM != wm1 {
 		t.Fatalf("restored watermark = %+v, want %+v", gotWM, wm1)
 	}
+
+	// FailoverBackend wrapping a non-conditional primary must also support
+	// repeated unfenced ExportSnapshotCut calls AND InstallSnapshotCut, while
+	// still rejecting ExpectedETag before staging.
+	failoverMem := objstore.NewMemoryBackend()
+	failoverFallback := objstore.NewMemoryBackend()
+	failoverNonCond, err := objstore.NewFailoverBackend(
+		&plainNonConditionalBackend{inner: failoverMem},
+		failoverFallback,
+		objstore.FailoverOptions{},
+	)
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+	const foPrefix = "cluster/failover-noncond"
+	if _, _, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, failoverNonCond, foPrefix, wm2, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "fo-cut-1"},
+		Applier:     applier,
+	}); err != nil {
+		t.Fatalf("ExportSnapshotCut(failover non-cond #1): %v", err)
+	}
+	wm3 := replication.Watermark{PartitionID: "p-noncond", Epoch: 1, Term: 1, Index: 3}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm3,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/k3"), []byte("v3"))
+	}); err != nil {
+		t.Fatalf("Apply(wm3): %v", err)
+	}
+	if _, _, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, failoverNonCond, foPrefix, wm3, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "fo-cut-2"},
+		Applier:     applier,
+	}); err != nil {
+		t.Fatalf("ExportSnapshotCut(failover non-cond #2): %v", err)
+	}
+	if _, _, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, failoverNonCond, foPrefix, wm3, replication.SnapshotCutOptions{
+		PublishOpts:  objstore.PublishOptions{SnapshotID: "fo-cut-3"},
+		ExpectedETag: "etag-unsupported",
+		Applier:      applier,
+	}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("ExportSnapshotCut(failover non-cond with ExpectedETag) err=%v, want ErrUnsupported", err)
+	}
+	foDst := filepath.Join(t.TempDir(), "fo-dst")
+	_, gotFOWM, gotFOETag, err := replication.InstallSnapshotCut(ctx, failoverNonCond, foPrefix, foDst)
+	if err != nil {
+		t.Fatalf("InstallSnapshotCut(failover non-cond): %v", err)
+	}
+	if gotFOWM != wm3 || gotFOETag != "" {
+		t.Fatalf("InstallSnapshotCut(failover non-cond) wm=%+v etag=%q, want wm=%+v etag=\"\"", gotFOWM, gotFOETag, wm3)
+	}
 }

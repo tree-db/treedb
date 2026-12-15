@@ -464,17 +464,17 @@ func adoptRecycledFixedWAL(parent *os.File, minCapacity int64, dstName string) (
 // append owner touches reserve. Unclaimed slots remain occupied until the
 // worker has joined.
 type fixedWALAheadSlot struct {
-	generation, sequence, namespace, parentGeneration uint64
-	reason                                            fixedWALRotationReason
-	currentInfo                                       os.FileInfo
-	identity                                          [16]byte
-	capacity, plannedCapacity, budget, target         int64
-	reserve                                           *fixedWALAheadReserve
-	signal                                            chan struct{}
-	initDone                                          chan struct{}
-	initErr                                           error
-	cancelledAtomic                                   atomic.Bool
-	fromBulkStream, ready, cancelled, claimed, done   bool
+	generation, sequence, namespace, parentGeneration             uint64
+	reason                                                        fixedWALRotationReason
+	currentInfo                                                   os.FileInfo
+	identity                                                      [16]byte
+	capacity, plannedCapacity, budget, target                     int64
+	reserve                                                       *fixedWALAheadReserve
+	signal                                                        chan struct{}
+	initDone                                                      chan struct{}
+	initErr                                                       error
+	cancelledAtomic                                               atomic.Bool
+	fromBulkStream, fastPrealloc, ready, cancelled, claimed, done bool
 }
 
 type fixedWALAheadReserve struct {
@@ -701,7 +701,7 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 		if plan.capacity <= 0 || plan.capacity > fixedWALDefaultPhysicalBudget {
 			return nil
 		}
-		return j.startFixedWALAheadSlotLocked(fixedWALForcedRotation, plan.capacity)
+		return j.startFixedWALAheadSlotLocked(fixedWALForcedRotation, plan.capacity, relaxed || w.allowFixedOnAPFS)
 	}
 	current := w.fixed
 	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(current, fixedWALPressureRotation, incoming, relaxed) {
@@ -768,10 +768,10 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 	if plan.capacity <= 0 || plan.capacity > fixedWALDefaultPhysicalBudget {
 		return nil
 	}
-	return j.startFixedWALAheadSlotLocked(fixedWALPressureRotation, plan.capacity)
+	return j.startFixedWALAheadSlotLocked(fixedWALPressureRotation, plan.capacity, relaxed || w.allowFixedOnAPFS)
 }
 
-func (j *CommandJournal) startFixedWALAheadSlotLocked(reason fixedWALRotationReason, plannedCapacity int64) error {
+func (j *CommandJournal) startFixedWALAheadSlotLocked(reason fixedWALRotationReason, plannedCapacity int64, fastPrealloc bool) error {
 	w := j.writer
 	current := w.fixed
 	var (
@@ -803,6 +803,7 @@ func (j *CommandJournal) startFixedWALAheadSlotLocked(reason fixedWALRotationRea
 		reserve: &fixedWALAheadReserve{parent: parent, state: &fixedWAL{capacity: plannedCapacity, storeID: w.storeID}},
 		signal:  make(chan struct{}), initDone: make(chan struct{}),
 		fromBulkStream: fromBulkStream,
+		fastPrealloc:   fastPrealloc,
 	}
 	j.fixedAhead = slot
 	j.fixedAheadWorkers++
@@ -850,7 +851,7 @@ func (j *CommandJournal) PrepareFixedWALCheckpointReserve() error {
 		j.pendingCheckpointReserveSeq = j.segmentSeq
 		return nil
 	}
-	return j.startFixedWALAheadSlotLocked(fixedWALForcedRotation, plan.capacity)
+	return j.startFixedWALAheadSlotLocked(fixedWALForcedRotation, plan.capacity, w.allowFixedOnAPFS || (j.sawRelaxedAppend && !j.sawDurableAppend))
 }
 
 func (j *CommandJournal) runFixedWALAhead(slot *fixedWALAheadSlot) {
@@ -872,7 +873,11 @@ func (j *CommandJournal) runFixedWALAhead(slot *fixedWALAheadSlot) {
 				err = durabilitycut.EmitStableNamespace(durabilitycut.NamespaceCreate, durabilitycut.ResourceCommandWAL, r.parent.Name(), "", r.file.Name(), r.parent, r.file, "", r.name)
 			}
 			if err == nil {
-				r.state, err = writeInitializedFixedWALCancelableWithStoreID(r.file, r.state.capacity, r.state.storeID, slot.cancelledAtomic.Load)
+				if slot.fastPrealloc {
+					r.state, err = writePreallocatedFixedWALCancelableWithStoreID(r.file, r.state.capacity, r.state.storeID, slot.cancelledAtomic.Load)
+				} else {
+					r.state, err = writeInitializedFixedWALCancelableWithStoreID(r.file, r.state.capacity, r.state.storeID, slot.cancelledAtomic.Load)
+				}
 			}
 		}
 	}
@@ -909,7 +914,7 @@ func (j *CommandJournal) runFixedWALAhead(slot *fixedWALAheadSlot) {
 			j.pendingStableSuccessor == nil && len(j.pendingStableRotations) == 0 &&
 			j.segmentSeq != ^uint64(0) && j.fixedAheadGeneration != ^uint64(0) && w.ActiveBytes() > 0 {
 			if plan, planErr := fixedSuccessorSizePlan(w.fixed, w.fixedBudget, fixedWALForcedRotation, 0); planErr == nil && plan.capacity > 0 && plan.capacity <= fixedWALDefaultPhysicalBudget {
-				if startErr := j.startFixedWALAheadSlotLocked(fixedWALForcedRotation, plan.capacity); startErr != nil {
+				if startErr := j.startFixedWALAheadSlotLocked(fixedWALForcedRotation, plan.capacity, w.allowFixedOnAPFS || (j.sawRelaxedAppend && !j.sawDurableAppend)); startErr != nil {
 					j.fixedAheadErr = errors.Join(j.fixedAheadErr, startErr)
 				}
 			}

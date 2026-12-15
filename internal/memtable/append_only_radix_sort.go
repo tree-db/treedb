@@ -2,6 +2,8 @@ package memtable
 
 import (
 	"bytes"
+	"encoding/binary"
+	"math/bits"
 	"slices"
 	"sync"
 )
@@ -225,50 +227,87 @@ func sortAppendOnlySortItems(items []appendOnlySortItem) {
 	msdRadixSortAppendOnlyItems(items, scratch, 0)
 }
 
+func appendOnlyCommonPrefixLen(a, b []byte, start int) int {
+	limit := len(a)
+	if len(b) < limit {
+		limit = len(b)
+	}
+	i := start
+	for i+8 <= limit {
+		diff := binary.LittleEndian.Uint64(a[i:i+8]) ^ binary.LittleEndian.Uint64(b[i:i+8])
+		if diff != 0 {
+			return i + bits.TrailingZeros64(diff)/8
+		}
+		i += 8
+	}
+	for i < limit && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
 func msdRadixSortAppendOnlyItems(items, scratch []appendOnlySortItem, depth int) {
-	n := len(items)
+	msdRadixSortAppendOnlyItemsPingPong(items, scratch, depth, false)
+}
+
+func msdRadixSortAppendOnlyItemsPingPong(src, dst []appendOnlySortItem, depth int, resultInDst bool) {
+	n := len(src)
 	if n <= 32 {
-		insertionSortAppendOnlySortItems(items, depth)
+		insertionSortAppendOnlySortItems(src, depth)
+		if resultInDst {
+			copy(dst[:n], src)
+		}
 		return
 	}
-	// Skip shared common prefix across this bucket (fast-paths prefixed keys).
-	first := items[0].key
-	for depth < len(first) {
-		b0 := first[depth]
-		same := true
-		for i := 1; i < n; i++ {
-			k := items[i].key
-			if depth >= len(k) || k[depth] != b0 {
-				same = false
-				break
+	// Skip shared common prefix across this bucket in a single pass.
+	first := src[0].key
+	commonLen := len(first)
+	allEqual := true
+	for i := 1; i < n; i++ {
+		k := src[i].key
+		if len(k) < commonLen {
+			commonLen = len(k)
+			allEqual = false
+		} else if len(k) != len(first) {
+			allEqual = false
+		}
+		if commonLen > depth {
+			lcp := appendOnlyCommonPrefixLen(first[:commonLen], k, depth)
+			if lcp < commonLen {
+				commonLen = lcp
+				allEqual = false
 			}
 		}
-		if !same {
+		if commonLen == depth && !allEqual {
 			break
 		}
-		depth++
+	}
+	depth = commonLen
+	if allEqual {
+		if resultInDst {
+			copy(dst[:n], src)
+		}
+		return
 	}
 
 	// 257 buckets: 0 = key exhausted (len <= depth), 1..256 = byte value + 1.
 	var counts [257]int
 	for i := 0; i < n; i++ {
-		k := items[i].key
+		k := src[i].key
 		if depth >= len(k) {
 			counts[0]++
 		} else {
 			counts[int(k[depth])+1]++
 		}
 	}
-	var starts [257]int
 	var curs [257]int
 	sum := 0
 	for b := 0; b < 257; b++ {
-		starts[b] = sum
 		curs[b] = sum
 		sum += counts[b]
 	}
 	for i := 0; i < n; i++ {
-		item := items[i]
+		item := src[i]
 		k := item.key
 		var b int
 		if depth < len(k) {
@@ -276,22 +315,34 @@ func msdRadixSortAppendOnlyItems(items, scratch []appendOnlySortItem, depth int)
 		}
 		pos := curs[b]
 		curs[b] = pos + 1
-		scratch[pos] = item
+		dst[pos] = item
 	}
-	copy(items, scratch[:n])
+
+	if !resultInDst && counts[0] > 0 {
+		copy(src[:counts[0]], dst[:counts[0]])
+	}
 
 	nextDepth := depth + 1
 	for b := 1; b < 257; b++ {
 		c := counts[b]
-		if c <= 1 {
+		if c == 0 {
 			continue
 		}
-		lo := starts[b]
-		hi := lo + c
+		hi := curs[b]
+		lo := hi - c
+		if c == 1 {
+			if !resultInDst {
+				src[lo] = dst[lo]
+			}
+			continue
+		}
 		if c <= 32 {
-			insertionSortAppendOnlySortItems(items[lo:hi], nextDepth)
+			insertionSortAppendOnlySortItems(dst[lo:hi], nextDepth)
+			if !resultInDst {
+				copy(src[lo:hi], dst[lo:hi])
+			}
 		} else {
-			msdRadixSortAppendOnlyItems(items[lo:hi], scratch[:c], nextDepth)
+			msdRadixSortAppendOnlyItemsPingPong(dst[lo:hi], src[lo:hi], nextDepth, !resultInDst)
 		}
 	}
 }

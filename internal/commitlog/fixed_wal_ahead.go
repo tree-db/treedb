@@ -102,17 +102,15 @@ func removeRecycledFixedWALFiles(walDir string, names []string) {
 		return
 	}
 	defer parent.Close()
-	removedAny := false
 	for _, name := range names {
 		if !isFixedWALRecycleName(name) {
 			continue
 		}
-		if err := rootpublication.RemoveStableChildFile(parent, name); err == nil {
-			removedAny = true
-		}
-	}
-	if removedAny {
-		_ = rootpublication.SyncStableNamespace(parent)
+		// Evicted/discarded .wal-recycle-* files are private non-canonical
+		// files ignored by WAL replay and swept durably by DrainFixedWALRecyclePool
+		// on open/compaction, so unlinking them does not need a foreground
+		// SyncStableNamespace (F_FULLFSYNC) barrier during Checkpoint cleanup.
+		_ = rootpublication.RemoveStableChildFile(parent, name)
 	}
 }
 

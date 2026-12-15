@@ -524,6 +524,9 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 	if fileData.Domain != domain {
 		t.Fatalf("golden vector file %q domain mismatch: got %q, want %q", path, fileData.Domain, domain)
 	}
+	if len(fileData.Vectors) == 0 {
+		t.Fatalf("golden vector file %q contains no vectors", path)
+	}
 
 	for _, v := range fileData.Vectors {
 		if len(bytes.TrimSpace(v.Expected)) == 0 {

@@ -855,6 +855,31 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	if string(afterRaw) != sentinelContent {
 		t.Fatalf("seedless update modified existing golden vector file: got %q", string(afterRaw))
 	}
+
+	// 12. Missing or empty 'vectors' collection must fail closed even during seedless verification.
+	t.Setenv(EnvUpdateLeanVectors, "")
+	for _, emptyVecJSON := range []string{
+		`{"domain":"ping"}`,
+		`{"domain":"ping","vectors":[]}`,
+	} {
+		if err := os.WriteFile(vecPath, []byte(emptyVecJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		capEmpty := &fatalCaptureTB{TB: t}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, ok := r.(fatalSentinel); !ok {
+						panic(r)
+					}
+				}
+			}()
+			_ = CheckOrUpdateVectorsAt(capEmpty, client, vecPath, "ping", nil)
+		}()
+		if !capEmpty.fatalCalled {
+			t.Fatalf("expected CheckOrUpdateVectorsAt to reject empty/missing vectors in %s", emptyVecJSON)
+		}
+	}
 }
 
 func TestProofsNonTestFilesStdlibOnly(t *testing.T) {

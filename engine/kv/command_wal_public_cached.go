@@ -13,6 +13,7 @@ import (
 	"treedb.dev/engine/db"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/mvccadmission"
 	"treedb.dev/internal/rootpublication"
@@ -392,7 +393,13 @@ func (tdb *DB) snapshotPublicCommandWALCheckpointCutover() {
 		return
 	}
 	if tdb.backend.CommandWALActiveBytes() > 0 {
-		tdb.commandWALCheckpointCutoverErr = tdb.backend.RotateCommandWALActiveSegment(true)
+		// In relaxed command-WAL profiles, ordinary writes do not require a WAL
+		// fsync prior to durable root publication (and any prior explicit
+		// SetSync/WriteSync already synced the WAL before returning). Avoid a
+		// redundant msync(MS_SYNC) + fsync on the superseded segment right
+		// before Checkpoint publishes the durable root and unlinks it.
+		syncCutover := tdb.commandWALOrdinaryWriteRequiresSync() || durabilitycut.Enabled()
+		tdb.commandWALCheckpointCutoverErr = tdb.backend.RotateCommandWALActiveSegment(syncCutover)
 	}
 }
 

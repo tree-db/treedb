@@ -92,24 +92,24 @@ type radixGroupByPlan struct {
 	derivedKeyExpr        []*CompiledExpr // len == len(origKeyRole); non-nil when origKeyRole[i] == radixKeyRoleDerived; references base int64 key at slot 0
 	derivedValidateExprs  []*CompiledExpr // slot-0-remapped potentially-erroring PreProject + derived key exprs to validate eagerly in order
 	aggs                  []radixAggSpec
-	aggInputs           []radixAggInput
-	aggFastKind         radixAggFastKind
-	allAggNullMask      uint64 // bitwise OR of spec.nullBit for all aggs
-	fastValPos          [4]int // precomputed valPos for fast-path aggs
-	countStarOnly       bool
-	dictPreAggStr       bool   // single string key + COUNT(*)-only: per-part O(dictLen) pre-agg
-	dictPreAggStrAggs   bool   // single string key + general aggs: per-part O(dictLen) pre-agg
-	dictPreAggStrNoAgg  bool   // single string key + 0 aggs: per-part O(dictLen) dedup
-	supportsLocalPreAgg bool   // Int64 / Int64Pair / Int64String / Int64Int64String adaptive local pre-agg
-	preAggBit           uint64 // bit in byte 0 of nullMask marking a pre-aggregated tuple
-	preAggFixedBytes    int    // fixed header bytes of a pre-aggregated tuple (before variable string)
-	aggWireBytes        int    // total wire bytes for agg states when pre-aggregating general aggs
-	nullMaskBytes       int    // 1, 4, or 8 bytes
-	packHashMask        bool   // true: 8B packed [mask<<56 | h&56b]; false: 16B [mask uint64][h uint64]
-	keyOffset           int    // byte offset of first key/payload after header (8 or 16)
-	aggNullBase         uint   // first bit index in nullMask for aggInputs
-	valInputCount       int
-	fixedBytes          int // bytes before variable string payload (includes strLen4 if hasStrKey)
+	aggInputs             []radixAggInput
+	aggFastKind           radixAggFastKind
+	allAggNullMask        uint64 // bitwise OR of spec.nullBit for all aggs
+	fastValPos            [4]int // precomputed valPos for fast-path aggs
+	countStarOnly         bool
+	dictPreAggStr         bool   // single string key + COUNT(*)-only: per-part O(dictLen) pre-agg
+	dictPreAggStrAggs     bool   // single string key + general aggs: per-part O(dictLen) pre-agg
+	dictPreAggStrNoAgg    bool   // single string key + 0 aggs: per-part O(dictLen) dedup
+	supportsLocalPreAgg   bool   // Int64 / Int64Pair / Int64String / Int64Int64String adaptive local pre-agg
+	preAggBit             uint64 // bit in byte 0 of nullMask marking a pre-aggregated tuple
+	preAggFixedBytes      int    // fixed header bytes of a pre-aggregated tuple (before variable string)
+	aggWireBytes          int    // total wire bytes for agg states when pre-aggregating general aggs
+	nullMaskBytes         int    // 1, 4, or 8 bytes
+	packHashMask          bool   // true: 8B packed [mask<<56 | h&56b]; false: 16B [mask uint64][h uint64]
+	keyOffset             int    // byte offset of first key/payload after header (8 or 16)
+	aggNullBase           uint   // first bit index in nullMask for aggInputs
+	valInputCount         int
+	fixedBytes            int // bytes before variable string payload (includes strLen4 if hasStrKey)
 }
 
 func isRadixIntColumnType(vt collections.ColumnStoreValueType) bool {
@@ -1480,7 +1480,17 @@ func chunkAsUint64Words(chunk []byte, scratch *[]uint64) []uint64 {
 // Fixed-stride / aligned record header helpers (carrying precomputed hash)
 // ---------------------------------------------------------------------------
 
-const radixHashPayloadMask uint64 = 0x00FFFFFFFFFFFFFF
+const (
+	radixHashPayloadMask uint64 = 0x00FFFFFFFFFFFFFF
+	// radixRawI64BlockFlag marks a self-delimiting raw 8-byte int64 key block
+	// inside radixShapeInt64 + countStarOnly chunks:
+	//   [ (radixRawI64BlockFlag<<56) | uint64(numKeys) ][ k0_0 ][ k0_1 ]...[ k0_{N-1} ]
+	// Bits 0..1 of the top mask byte are reserved for isNull (1) and preAggBit (2),
+	// so bit 7 (0x80) is strictly disjoint from all standard/pre-agg records and
+	// lets raw 8-byte blocks coalesce freely with 16B/24B records inside the same
+	// partition chunk and spill file.
+	radixRawI64BlockFlag uint8 = 0x80
+)
 
 // packRadixHdr packs an 8-bit null/preAgg mask into bits 56..63 alongside
 // bits 0..55 of the precomputed 64-bit hash h. Phase 2 hash-table probing
@@ -1855,6 +1865,244 @@ func (w *radixPhase1Worker) syncRec5Cursors(cursors []radixRec5Cursor) {
 			counts[p] += int64((newLen - oldLen) / 40)
 		}
 	}
+}
+
+// initRawI64Cursors initializes compact 16-byte per-partition write cursors
+// (reusing w.rec5Cursors) for raw 8-byte int64 key-only block scattering.
+// Each active cursor reserves an 8-byte block header at len(w.bufs[p]) and
+// writes raw uint64(k0) words starting at len(w.bufs[p])+8; refillRawI64Cursor
+// and syncRawI64Cursors patch the block header only when >= 1 key was written.
+func (w *radixPhase1Worker) initRawI64Cursors(limit int) []radixRec5Cursor {
+	if cap(w.rec5Cursors) < limit {
+		if w.zcMeta != nil && cap(w.zcMeta.rec5Cursors) >= limit {
+			w.rec5Cursors = w.zcMeta.rec5Cursors[:limit]
+			w.zcMeta.rec5Cursors = nil
+		} else {
+			w.rec5Cursors = make([]radixRec5Cursor, limit)
+		}
+	} else {
+		w.rec5Cursors = w.rec5Cursors[:limit]
+	}
+	cursors := w.rec5Cursors
+	bufs := w.bufs[:limit]
+	for p, b := range bufs {
+		n := len(b)
+		if b != nil && n+16 <= cap(b) {
+			cursors[p] = radixRec5Cursor{
+				base: unsafe.Pointer(unsafe.SliceData(b)),
+				off:  uint32(n + 8),
+				cap:  uint32(cap(b)),
+			}
+		} else {
+			cursors[p] = radixRec5Cursor{}
+		}
+	}
+	return cursors
+}
+
+func (w *radixPhase1Worker) syncRawI64Cursors(cursors []radixRec5Cursor) {
+	bufs := w.bufs
+	counts := w.counts
+	for p := range cursors {
+		c := &cursors[p]
+		if c.base == nil {
+			continue
+		}
+		oldLen := len(bufs[p])
+		newLen := int(c.off)
+		keys := (newLen - (oldLen + 8)) >> 3
+		if keys > 0 {
+			b := bufs[p][:newLen]
+			binary.LittleEndian.PutUint64(b[oldLen:], (uint64(radixRawI64BlockFlag)<<56)|uint64(keys))
+			bufs[p] = b
+			counts[p] += int64(keys)
+		}
+		c.base = nil
+		c.off = 0
+		c.cap = 0
+	}
+}
+
+func (w *radixPhase1Worker) refillRawI64Cursor(partIdx int, c *radixRec5Cursor, store *radixSpillStore) error {
+	if c.base != nil {
+		oldLen := len(w.bufs[partIdx])
+		newLen := int(c.off)
+		keys := (newLen - (oldLen + 8)) >> 3
+		if keys > 0 {
+			b := w.bufs[partIdx][:newLen]
+			binary.LittleEndian.PutUint64(b[oldLen:], (uint64(radixRawI64BlockFlag)<<56)|uint64(keys))
+			w.bufs[partIdx] = b
+			w.counts[partIdx] += int64(keys)
+		}
+	}
+	if len(w.bufs[partIdx]) > 0 {
+		if err := w.flushPart(partIdx, store); err != nil {
+			c.base = nil
+			c.off = 0
+			c.cap = 0
+			return err
+		}
+	} else if w.zeroCopy && w.bufs[partIdx] != nil {
+		ch := w.bufs[partIdx]
+		w.bufs[partIdx] = nil
+		releaseRadixSpillChunk(ch)
+	}
+	if w.zeroCopy {
+		slabCap := w.nextSlabCap(partIdx)
+		var ch []byte
+		if 16 <= slabCap {
+			ch = acquireRadixSpillChunk(slabCap)
+		} else {
+			ch = make([]byte, 0, 16)
+		}
+		w.bufs[partIdx] = ch
+		c.base = unsafe.Pointer(unsafe.SliceData(ch))
+		c.off = 8
+		c.cap = uint32(cap(ch))
+		return nil
+	}
+	b := w.bufs[partIdx]
+	if cap(b) < 16 {
+		b = make([]byte, 0, 16)
+		w.bufs[partIdx] = b
+	}
+	c.base = unsafe.Pointer(unsafe.SliceData(b))
+	c.off = uint32(len(b) + 8)
+	c.cap = uint32(cap(b))
+	return nil
+}
+
+func (w *radixPhase1Worker) scatterDenseInt64Raw(
+	ctx context.Context,
+	vals []int64,
+	startRow, endRow int,
+	shift uint,
+	partLimit int,
+	store *radixSpillStore,
+) error {
+	if startRow >= endRow || partLimit <= 0 {
+		return nil
+	}
+	vals = vals[:endRow]
+	cursors := w.initRawI64Cursors(partLimit)
+	cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
+	numParts := 1 << (64 - shift)
+	checkLimit := partLimit < numParts
+	partMask := uint64(numParts - 1)
+
+	for blk := startRow; blk < endRow; blk += 4096 {
+		if err := ctx.Err(); err != nil {
+			w.syncRawI64Cursors(cursors)
+			return err
+		}
+		blkEnd := min(blk+4096, endRow)
+		if !checkLimit {
+			for r := blk; r < blkEnd; r++ {
+				k0 := vals[r]
+				h := fmix64(uint64(k0))
+				partIdx := int((h >> shift) & partMask)
+				c := (*radixRec5Cursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixRec5Cursor{})))
+				off := c.off
+				if off+8 > c.cap {
+					if err := w.refillRawI64Cursor(partIdx, c, store); err != nil {
+						w.syncRawI64Cursors(cursors)
+						return err
+					}
+					off = c.off
+				}
+				*(*uint64)(unsafe.Add(c.base, uintptr(off))) = uint64(k0)
+				c.off = off + 8
+			}
+		} else {
+			for r := blk; r < blkEnd; r++ {
+				k0 := vals[r]
+				h := fmix64(uint64(k0))
+				partIdx := int(h >> shift)
+				if partIdx >= partLimit {
+					continue
+				}
+				c := (*radixRec5Cursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixRec5Cursor{})))
+				off := c.off
+				if off+8 > c.cap {
+					if err := w.refillRawI64Cursor(partIdx, c, store); err != nil {
+						w.syncRawI64Cursors(cursors)
+						return err
+					}
+					off = c.off
+				}
+				*(*uint64)(unsafe.Add(c.base, uintptr(off))) = uint64(k0)
+				c.off = off + 8
+			}
+		}
+	}
+	w.syncRawI64Cursors(cursors)
+	return nil
+}
+
+func (w *radixPhase1Worker) scatterDenseInt64RawFiltered(
+	ctx context.Context,
+	vals []int64,
+	matched []int,
+	shift uint,
+	partLimit int,
+	store *radixSpillStore,
+) error {
+	if len(matched) == 0 || partLimit <= 0 {
+		return nil
+	}
+	cursors := w.initRawI64Cursors(partLimit)
+	cursorBase := unsafe.Pointer(unsafe.SliceData(cursors))
+	numParts := 1 << (64 - shift)
+	checkLimit := partLimit < numParts
+	partMask := uint64(numParts - 1)
+
+	for blk := 0; blk < len(matched); blk += 4096 {
+		if err := ctx.Err(); err != nil {
+			w.syncRawI64Cursors(cursors)
+			return err
+		}
+		blkEnd := min(blk+4096, len(matched))
+		if !checkLimit {
+			for _, r := range matched[blk:blkEnd] {
+				k0 := vals[r]
+				h := fmix64(uint64(k0))
+				partIdx := int((h >> shift) & partMask)
+				c := (*radixRec5Cursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixRec5Cursor{})))
+				off := c.off
+				if off+8 > c.cap {
+					if err := w.refillRawI64Cursor(partIdx, c, store); err != nil {
+						w.syncRawI64Cursors(cursors)
+						return err
+					}
+					off = c.off
+				}
+				*(*uint64)(unsafe.Add(c.base, uintptr(off))) = uint64(k0)
+				c.off = off + 8
+			}
+		} else {
+			for _, r := range matched[blk:blkEnd] {
+				k0 := vals[r]
+				h := fmix64(uint64(k0))
+				partIdx := int(h >> shift)
+				if partIdx >= partLimit {
+					continue
+				}
+				c := (*radixRec5Cursor)(unsafe.Add(cursorBase, uintptr(partIdx)*unsafe.Sizeof(radixRec5Cursor{})))
+				off := c.off
+				if off+8 > c.cap {
+					if err := w.refillRawI64Cursor(partIdx, c, store); err != nil {
+						w.syncRawI64Cursors(cursors)
+						return err
+					}
+					off = c.off
+				}
+				*(*uint64)(unsafe.Add(c.base, uintptr(off))) = uint64(k0)
+				c.off = off + 8
+			}
+		}
+	}
+	w.syncRawI64Cursors(cursors)
+	return nil
 }
 
 func (w *radixPhase1Worker) initVarCursors(limit int) []radixVarCursor {
@@ -2958,8 +3206,17 @@ type radixAggState struct {
 	hi    int64 // int64 sumHi (for exact 128-bit int64 SUM/AVG)
 }
 
+// radixFlatI64Slot is a 16-byte direct-addressed hash table slot for
+// radixShapeInt64 + countStarOnly. count == 0 marks an empty slot (valid groups
+// always have count >= 1); NULL keys are tracked separately in flatNullCount.
+type radixFlatI64Slot struct {
+	key   int64
+	count uint64
+}
+
 const (
 	radixBucketBytes          = 6 // 2 bytes slotMeta (epoch<<8 | h2) + 4 bytes slots (entryIdx)
+	radixFlatI64SlotBytes     = 16
 	radixAggStateBytes        = 24
 	radixEntryI64Bytes        = 16
 	radixEntryPairBytes       = 24
@@ -2970,6 +3227,10 @@ const (
 	radixMaxPreSizeEntries    = 262144   // cap eager entry/agg slice pre-size
 	radixMaxPreSizeArenaBytes = 16 << 20 // 16 MiB cap for eager string arena pre-size
 )
+
+func (p *radixGroupByPlan) useFlatI64Table() bool {
+	return p != nil && p.shape == radixShapeInt64 && p.countStarOnly && p.packHashMask && p.keyOffset == 8 && p.fixedBytes == 16
+}
 
 func radixGrowAt(buckets int) int {
 	return (buckets * 6) / 10
@@ -2983,31 +3244,34 @@ func radixH2(h uint64) uint8 {
 }
 
 type radixPartTable struct {
-	plan           *radixGroupByPlan
-	seed           uint64
-	semantics      NullSemantics
-	exactSumStr    bool
-	budgetBytes    int64
-	slotMeta       []uint16 // packed (epoch<<8) | h2; 32 slots per 64B cache line
-	slots          []uint32 // entry index into ent* / counts / aggs
-	gen            uint8    // active epoch in [1, 255]; 0 triggers full-cap clear
-	count          int
-	growAt         int
-	growCount      int64
-	allSingleRow   bool  // true while every group in this partition has COUNT(*) == 1
-	maxCountStar   int64 // upper bound on COUNT(*) in countStarOnly mode (0 if untracked)
-	zeroCopyChunks bool  // true when string offsets point directly into chunkRefs (unspilled partition)
-	chunkRefs      [][]byte
-	entI64         []radixEntryI64
-	entPair        []radixEntryI64Pair
-	entStr         []radixEntryStr
-	entI64Str      []radixEntryI64Str
-	entI64I64Str   []radixEntryI64I64Str
-	strArena       []byte
-	counts         []int64
-	aggs           []radixAggState
-	valBufScratch  []uint64
-	wordsScratch   []uint64
+	plan             *radixGroupByPlan
+	seed             uint64
+	semantics        NullSemantics
+	exactSumStr      bool
+	budgetBytes      int64
+	slotMeta         []uint16           // packed (epoch<<8) | h2; 32 slots per 64B cache line
+	slots            []uint32           // entry index into ent* / counts / aggs
+	flatI64          []radixFlatI64Slot // direct-addressed 16B slots for radixShapeInt64 + countStarOnly
+	flatNonNullCount int                // occupied non-null slots in flatI64
+	flatNullCount    uint64             // COUNT(*) for NULL key when using flatI64 (0 = absent)
+	gen              uint8              // active epoch in [1, 255]; 0 triggers full-cap clear
+	count            int
+	growAt           int
+	growCount        int64
+	allSingleRow     bool  // true while every group in this partition has COUNT(*) == 1
+	maxCountStar     int64 // upper bound on COUNT(*) in countStarOnly mode (0 if untracked)
+	zeroCopyChunks   bool  // true when string offsets point directly into chunkRefs (unspilled partition)
+	chunkRefs        [][]byte
+	entI64           []radixEntryI64
+	entPair          []radixEntryI64Pair
+	entStr           []radixEntryStr
+	entI64Str        []radixEntryI64Str
+	entI64I64Str     []radixEntryI64I64Str
+	strArena         []byte
+	counts           []int64
+	aggs             []radixAggState
+	valBufScratch    []uint64
+	wordsScratch     []uint64
 }
 
 func (t *radixPartTable) entryStrBytes(off uint64, length uint32) []byte {
@@ -3023,6 +3287,10 @@ func (t *radixPartTable) entryStrBytes(off uint64, length uint32) []byte {
 }
 
 func (p *radixGroupByPlan) entryBytesEstimate() int64 {
+	if p.useFlatI64Table() {
+		// 16-byte direct-addressed slots at ~60% load (~27 B/entry).
+		return 28
+	}
 	var kb int64
 	switch p.shape {
 	case radixShapeInt64:
@@ -3306,6 +3574,38 @@ func newRadixPartTableWithOpts(
 	return newRadixPartTableInternal(plan, seed, estRows, estTotalBytes, budgetBytes, semantics, exactSumStr, zeroCopyChunks, false)
 }
 
+func computeRadixFlatI64InitBuckets(estRows, budgetBytes int64, exactPreSize bool) int {
+	initBuckets := computeRadixInitBuckets(estRows, 0)
+	if exactPreSize {
+		for int64(radixGrowAt(initBuckets)) <= estRows && initBuckets < (1<<30) {
+			initBuckets <<= 1
+		}
+		if budgetBytes > 0 {
+			maxB := int(budgetBytes / radixFlatI64SlotBytes)
+			for initBuckets > maxB && initBuckets > 16 {
+				initBuckets >>= 1
+			}
+		}
+		return initBuckets
+	}
+	if budgetBytes > 0 {
+		// Cap eager initial sizing at budgetBytes/2 on normal partitions so
+		// skewed/low-cardinality partitions stay well under budget while
+		// high-cardinality partitions can still double up to budgetBytes.
+		maxB := int(budgetBytes / (radixFlatI64SlotBytes * 2))
+		if maxB < 16 {
+			maxB = int(budgetBytes / radixFlatI64SlotBytes)
+		}
+		if maxB < 16 {
+			maxB = 16
+		}
+		for initBuckets > maxB && initBuckets > 16 {
+			initBuckets >>= 1
+		}
+	}
+	return initBuckets
+}
+
 func newRadixPartTableInternal(
 	plan *radixGroupByPlan,
 	seed uint64,
@@ -3317,6 +3617,26 @@ func newRadixPartTableInternal(
 	zeroCopyChunks bool,
 	exactPreSize bool,
 ) (*radixPartTable, error) {
+	if plan.useFlatI64Table() {
+		initBuckets := computeRadixFlatI64InitBuckets(estRows, budgetBytes, exactPreSize)
+		if budgetBytes > 0 && int64(initBuckets)*radixFlatI64SlotBytes > budgetBytes {
+			return nil, errRadixPartitionTooLarge
+		}
+		t := &radixPartTable{
+			plan:        plan,
+			seed:        seed,
+			semantics:   semantics,
+			exactSumStr: exactSumStr,
+			budgetBytes: budgetBytes,
+			flatI64:     make([]radixFlatI64Slot, initBuckets),
+			growAt:      radixGrowAt(initBuckets),
+		}
+		if budgetBytes > 0 && t.memBytes() > budgetBytes {
+			return nil, errRadixPartitionTooLarge
+		}
+		return t, nil
+	}
+
 	var initBuckets int
 	if exactPreSize {
 		initBuckets = computeRadixInitBuckets(estRows, 0)
@@ -3411,28 +3731,42 @@ func acquireRadixPartTableInternal(
 		t.budgetBytes = budgetBytes
 		if budgetBytes > 0 {
 			// Drop slices from other shapes so memory accounting is exact under tight budgets.
-			if plan.shape != radixShapeInt64 {
+			if plan.useFlatI64Table() {
+				t.slotMeta = nil
+				t.slots = nil
 				t.entI64 = nil
-			}
-			if plan.shape != radixShapeInt64Pair {
 				t.entPair = nil
-			}
-			if plan.shape != radixShapeString {
 				t.entStr = nil
-			}
-			if plan.shape != radixShapeInt64String {
 				t.entI64Str = nil
-			}
-			if plan.shape != radixShapeInt64Int64String {
 				t.entI64I64Str = nil
-			}
-			if !plan.hasStrKey || zeroCopyChunks {
 				t.strArena = nil
-			}
-			if plan.countStarOnly {
+				t.counts = nil
 				t.aggs = nil
 			} else {
-				t.counts = nil
+				t.flatI64 = nil
+				if plan.shape != radixShapeInt64 {
+					t.entI64 = nil
+				}
+				if plan.shape != radixShapeInt64Pair {
+					t.entPair = nil
+				}
+				if plan.shape != radixShapeString {
+					t.entStr = nil
+				}
+				if plan.shape != radixShapeInt64String {
+					t.entI64Str = nil
+				}
+				if plan.shape != radixShapeInt64Int64String {
+					t.entI64I64Str = nil
+				}
+				if !plan.hasStrKey || zeroCopyChunks {
+					t.strArena = nil
+				}
+				if plan.countStarOnly {
+					t.aggs = nil
+				} else {
+					t.counts = nil
+				}
 			}
 		}
 		if budgetBytes <= 0 || (t.memBytes() <= budgetBytes && reusableTableFitsBudget(t, plan, estRows, estTotalBytes, zeroCopyChunks, budgetBytes)) {
@@ -3460,8 +3794,11 @@ func releaseRadixPartTable(t *radixPartTable) {
 	t.zeroCopyChunks = false
 	t.allSingleRow = false
 	t.maxCountStar = 0
+	t.flatNonNullCount = 0
+	t.flatNullCount = 0
 	totalCap := int64(cap(t.slotMeta))*2 +
 		int64(cap(t.slots))*4 +
+		int64(cap(t.flatI64))*radixFlatI64SlotBytes +
 		int64(cap(t.counts))*8 +
 		int64(cap(t.aggs))*radixAggStateBytes +
 		int64(cap(t.strArena)) +
@@ -3475,6 +3812,10 @@ func releaseRadixPartTable(t *radixPartTable) {
 	}
 	t.plan = nil
 	t.count = 0
+	if len(t.flatI64) > 0 {
+		clear(t.flatI64)
+		t.flatI64 = t.flatI64[:0]
+	}
 	t.entI64 = t.entI64[:0]
 	t.entPair = t.entPair[:0]
 	t.entStr = t.entStr[:0]
@@ -3524,6 +3865,35 @@ func (t *radixPartTable) resetForNextPartitionInternal(seed uint64, estRows, est
 	t.zeroCopyChunks = zeroCopyChunks && t.plan != nil && t.plan.hasStrKey
 	t.allSingleRow = false
 	t.maxCountStar = 0
+	t.flatNonNullCount = 0
+	t.flatNullCount = 0
+	if len(t.flatI64) > 0 {
+		clear(t.flatI64)
+		t.flatI64 = t.flatI64[:0]
+	}
+	if t.plan.useFlatI64Table() {
+		wantBuckets := computeRadixFlatI64InitBuckets(estRows, budgetBytes, exactPreSize)
+		if wantBuckets <= cap(t.flatI64) {
+			t.flatI64 = t.flatI64[:wantBuckets]
+		} else {
+			if budgetBytes > 0 {
+				curFlatMem := int64(cap(t.flatI64)) * radixFlatI64SlotBytes
+				avail := budgetBytes - (t.memBytes() - curFlatMem)
+				maxB := int(avail / radixFlatI64SlotBytes)
+				for wantBuckets > maxB && wantBuckets > 16 {
+					wantBuckets >>= 1
+				}
+			}
+			if wantBuckets <= cap(t.flatI64) {
+				t.flatI64 = t.flatI64[:wantBuckets]
+			} else {
+				t.flatI64 = make([]radixFlatI64Slot, wantBuckets)
+			}
+		}
+		t.growAt = radixGrowAt(len(t.flatI64))
+		t.count = 0
+		return
+	}
 	var wantBuckets int
 	if exactPreSize {
 		wantBuckets = computeRadixInitBuckets(estRows, 0)
@@ -3569,6 +3939,7 @@ func (t *radixPartTable) resetForNextPartitionInternal(seed uint64, estRows, est
 func (t *radixPartTable) memBytes() int64 {
 	n := int64(cap(t.slotMeta))*2 +
 		int64(cap(t.slots))*4 +
+		int64(cap(t.flatI64))*radixFlatI64SlotBytes +
 		int64(cap(t.counts))*8 +
 		int64(cap(t.aggs))*radixAggStateBytes +
 		int64(cap(t.strArena))
@@ -3585,6 +3956,49 @@ func (t *radixPartTable) memBytes() int64 {
 		n += int64(cap(t.entI64I64Str)) * radixEntryPairStrBytes
 	}
 	return n
+}
+
+func (t *radixPartTable) growFlatI64() error {
+	newCap := len(t.flatI64) * 2
+	if newCap < 16 {
+		newCap = 16
+	}
+	if t.budgetBytes > 0 {
+		otherMem := t.memBytes() - int64(cap(t.flatI64))*radixFlatI64SlotBytes
+		if otherMem+int64(newCap)*radixFlatI64SlotBytes > t.budgetBytes {
+			return errRadixPartitionTooLarge
+		}
+	}
+	t.growCount++
+	newTbl := make([]radixFlatI64Slot, newCap)
+	mask := uint64(newCap - 1)
+	seed := t.seed
+	if seed == 0 {
+		for _, s := range t.flatI64 {
+			if s.count == 0 {
+				continue
+			}
+			slot := fmix64(uint64(s.key)) & mask
+			for newTbl[slot].count != 0 {
+				slot = (slot + 1) & mask
+			}
+			newTbl[slot] = s
+		}
+	} else {
+		for _, s := range t.flatI64 {
+			if s.count == 0 {
+				continue
+			}
+			slot := fmix64(uint64(s.key)^seed) & mask
+			for newTbl[slot].count != 0 {
+				slot = (slot + 1) & mask
+			}
+			newTbl[slot] = s
+		}
+	}
+	t.flatI64 = newTbl
+	t.growAt = radixGrowAt(newCap)
+	return nil
 }
 
 func (t *radixPartTable) checkBudget(extra int64) error {
@@ -4559,7 +4973,353 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 	return nil
 }
 
+func (t *radixPartTable) consumeChunkInt64Flat(ctx context.Context, chunk []byte) error {
+	words := chunkAsUint64Words(chunk, &t.wordsScratch)
+	wn := len(words)
+	if wn == 0 {
+		return nil
+	}
+	tbl := t.flatI64
+	tblBase := unsafe.Pointer(unsafe.SliceData(tbl))
+	mask := uint64(len(tbl) - 1)
+	growAt := t.growAt
+	nonNullCount := t.flatNonNullCount
+	totalCount := t.count
+	flatNullCount := t.flatNullCount
+	maxCountStar := uint64(t.maxCountStar)
+	seed := t.seed
+	preBitMask := uint64(byte(t.plan.preAggBit)) << 56
+	const rawFlagMask uint64 = uint64(radixRawI64BlockFlag) << 56
+	const slotSize = unsafe.Sizeof(radixFlatI64Slot{})
+
+	syncOut := func() {
+		t.count = totalCount
+		t.flatNonNullCount = nonNullCount
+		t.flatNullCount = flatNullCount
+		if totalCount > 0 && maxCountStar == 0 {
+			maxCountStar = 1
+		}
+		t.maxCountStar = int64(maxCountStar)
+		t.allSingleRow = maxCountStar <= 1
+	}
+
+	wi := 0
+	stdIter := 0
+	for wi < wn {
+		hdr := words[wi]
+		if hdr&rawFlagMask != 0 {
+			nKeys := int(hdr & radixHashPayloadMask)
+			wi++
+			keys := words[wi : wi+nKeys]
+			wi += nKeys
+			if nKeys == 0 {
+				continue
+			}
+			if seed == 0 {
+				for blk := 0; blk < nKeys; blk += 4096 {
+					if err := ctx.Err(); err != nil {
+						syncOut()
+						return err
+					}
+					blkEnd := min(blk+4096, nKeys)
+					_ = keys[blkEnd-1]
+					j := blk
+					for j < blkEnd {
+						// 4-way unrolled key load + hash computation to hide fmix64
+						// latency and overlap direct-addressed 16-byte slot probes
+						// when at least 4 inserts remain before growAt.
+						for j+3 < blkEnd && nonNullCount+4 <= growAt {
+							k0 := int64(keys[j])
+							k1 := int64(keys[j+1])
+							k2 := int64(keys[j+2])
+							k3 := int64(keys[j+3])
+							h0 := fmix64(uint64(k0))
+							h1 := fmix64(uint64(k1))
+							h2 := fmix64(uint64(k2))
+							h3 := fmix64(uint64(k3))
+
+							slot := h0 & mask
+							for {
+								s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+								c := s.count
+								if c == 0 {
+									s.key = k0
+									s.count = 1
+									nonNullCount++
+									totalCount++
+									break
+								}
+								if s.key == k0 {
+									c++
+									s.count = c
+									if c > maxCountStar {
+										maxCountStar = c
+									}
+									break
+								}
+								slot = (slot + 1) & mask
+							}
+
+							slot = h1 & mask
+							for {
+								s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+								c := s.count
+								if c == 0 {
+									s.key = k1
+									s.count = 1
+									nonNullCount++
+									totalCount++
+									break
+								}
+								if s.key == k1 {
+									c++
+									s.count = c
+									if c > maxCountStar {
+										maxCountStar = c
+									}
+									break
+								}
+								slot = (slot + 1) & mask
+							}
+
+							slot = h2 & mask
+							for {
+								s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+								c := s.count
+								if c == 0 {
+									s.key = k2
+									s.count = 1
+									nonNullCount++
+									totalCount++
+									break
+								}
+								if s.key == k2 {
+									c++
+									s.count = c
+									if c > maxCountStar {
+										maxCountStar = c
+									}
+									break
+								}
+								slot = (slot + 1) & mask
+							}
+
+							slot = h3 & mask
+							for {
+								s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+								c := s.count
+								if c == 0 {
+									s.key = k3
+									s.count = 1
+									nonNullCount++
+									totalCount++
+									break
+								}
+								if s.key == k3 {
+									c++
+									s.count = c
+									if c > maxCountStar {
+										maxCountStar = c
+									}
+									break
+								}
+								slot = (slot + 1) & mask
+							}
+							j += 4
+						}
+						for j < blkEnd {
+							k := int64(keys[j])
+							h := fmix64(uint64(k))
+							slot := h & mask
+							for {
+								s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+								c := s.count
+								if c == 0 {
+									if nonNullCount >= growAt {
+										t.flatNonNullCount = nonNullCount
+										t.count = totalCount
+										if err := t.growFlatI64(); err != nil {
+											syncOut()
+											return err
+										}
+										tbl = t.flatI64
+										tblBase = unsafe.Pointer(unsafe.SliceData(tbl))
+										mask = uint64(len(tbl) - 1)
+										growAt = t.growAt
+										slot = h & mask
+										for {
+											s = (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+											if s.count == 0 {
+												break
+											}
+											slot = (slot + 1) & mask
+										}
+									}
+									s.key = k
+									s.count = 1
+									nonNullCount++
+									totalCount++
+									break
+								}
+								if s.key == k {
+									c++
+									s.count = c
+									if c > maxCountStar {
+										maxCountStar = c
+									}
+									break
+								}
+								slot = (slot + 1) & mask
+							}
+							j++
+							if nonNullCount+4 <= growAt && j+3 < blkEnd {
+								break
+							}
+						}
+					}
+				}
+			} else {
+				for blk := 0; blk < nKeys; blk += 4096 {
+					if err := ctx.Err(); err != nil {
+						syncOut()
+						return err
+					}
+					blkEnd := min(blk+4096, nKeys)
+					for j := blk; j < blkEnd; j++ {
+						k := int64(keys[j])
+						h := fmix64(uint64(k) ^ seed)
+						slot := h & mask
+						for {
+							s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+							c := s.count
+							if c == 0 {
+								if nonNullCount >= growAt {
+									t.flatNonNullCount = nonNullCount
+									t.count = totalCount
+									if err := t.growFlatI64(); err != nil {
+										syncOut()
+										return err
+									}
+									tbl = t.flatI64
+									tblBase = unsafe.Pointer(unsafe.SliceData(tbl))
+									mask = uint64(len(tbl) - 1)
+									growAt = t.growAt
+									slot = h & mask
+									for {
+										s = (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+										if s.count == 0 {
+											break
+										}
+										slot = (slot + 1) & mask
+									}
+								}
+								s.key = k
+								s.count = 1
+								nonNullCount++
+								totalCount++
+								break
+							}
+							if s.key == k {
+								c++
+								s.count = c
+								if c > maxCountStar {
+									maxCountStar = c
+								}
+								break
+							}
+							slot = (slot + 1) & mask
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		// Standard 16B or pre-aggregated 24B record (including NULLs).
+		if stdIter&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				syncOut()
+				return err
+			}
+		}
+		stdIter++
+		isNull := uint8((hdr >> 56) & 1)
+		isPre := preBitMask != 0 && hdr&preBitMask != 0
+		k0 := int64(words[wi+1])
+		var rowCnt uint64 = 1
+		if isPre {
+			rowCnt = words[wi+2]
+			wi += 3
+		} else {
+			wi += 2
+		}
+		if rowCnt == 0 {
+			continue
+		}
+		if isNull != 0 {
+			if flatNullCount == 0 {
+				totalCount++
+			}
+			flatNullCount += rowCnt
+			if flatNullCount > maxCountStar {
+				maxCountStar = flatNullCount
+			}
+			continue
+		}
+		h := fmix64(uint64(k0) ^ seed)
+		slot := h & mask
+		for {
+			s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+			c := s.count
+			if c == 0 {
+				if nonNullCount >= growAt {
+					t.flatNonNullCount = nonNullCount
+					t.count = totalCount
+					if err := t.growFlatI64(); err != nil {
+						syncOut()
+						return err
+					}
+					tbl = t.flatI64
+					tblBase = unsafe.Pointer(unsafe.SliceData(tbl))
+					mask = uint64(len(tbl) - 1)
+					growAt = t.growAt
+					slot = h & mask
+					for {
+						s = (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+						if s.count == 0 {
+							break
+						}
+						slot = (slot + 1) & mask
+					}
+				}
+				s.key = k0
+				s.count = rowCnt
+				nonNullCount++
+				totalCount++
+				if rowCnt > maxCountStar {
+					maxCountStar = rowCnt
+				}
+				break
+			}
+			if s.key == k0 {
+				c += rowCnt
+				s.count = c
+				if c > maxCountStar {
+					maxCountStar = c
+				}
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	syncOut()
+	return nil
+}
+
 func (t *radixPartTable) consumeChunkInt64(ctx context.Context, chunk []byte) error {
+	if t.plan.useFlatI64Table() {
+		return t.consumeChunkInt64Flat(ctx, chunk)
+	}
 	words := chunkAsUint64Words(chunk, &t.wordsScratch)
 	wn := len(words)
 	if wn == 0 {
@@ -6448,6 +7208,12 @@ func (t *radixPartTable) consumeChunkI64I64Str(ctx context.Context, chunk []byte
 
 func (t *radixPartTable) finalizeAggValue(entryIdx, ai int) Value {
 	if t.plan.countStarOnly {
+		if t.plan.useFlatI64Table() {
+			if entryIdx == len(t.flatI64) {
+				return Int64Value(int64(t.flatNullCount))
+			}
+			return Int64Value(int64(t.flatI64[entryIdx].count))
+		}
 		return Int64Value(t.counts[entryIdx])
 	}
 	spec := t.plan.aggs[ai]
@@ -6507,10 +7273,11 @@ func (t *radixPartTable) finalizeAggValue(entryIdx, ai int) Value {
 	}
 }
 
-// validateDerivedKeys verifies that no distinct key in t.entI64 triggers an
-// evaluation error (e.g. int64 overflow or division by zero) in any derived
-// functional-dependency key expression. Called only when plan.hasDerivedKeys &&
-// !plan.derivedKeysInfallible, before Top-K pruning can skip entries.
+// validateDerivedKeys verifies that no distinct key in t.entI64 / t.flatI64
+// triggers an evaluation error (e.g. int64 overflow or division by zero) in any
+// derived functional-dependency key expression. Called only when
+// plan.hasDerivedKeys && !plan.derivedKeysInfallible, before Top-K pruning can
+// skip entries.
 func (t *radixPartTable) validateDerivedKeys(ctx context.Context, arena *ByteArena) error {
 	p := t.plan
 	if !p.hasDerivedKeys || p.derivedKeysInfallible {
@@ -6520,6 +7287,43 @@ func (t *radixPartTable) validateDerivedKeys(ctx context.Context, arena *ByteAre
 	safeMax := p.derivedSafeMax
 	var baseTup [1]Value
 	emptyMeta := RowMeta{}
+	if p.useFlatI64Table() {
+		flat := t.flatI64
+		for blk := 0; blk < len(flat); blk += 4096 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			end := min(blk+4096, len(flat))
+			for i := blk; i < end; i++ {
+				if flat[i].count == 0 {
+					continue
+				}
+				k := flat[i].key
+				if k >= safeMin && k <= safeMax {
+					continue
+				}
+				baseTup[0] = Int64Value(k)
+				for _, expr := range p.derivedValidateExprs {
+					if _, err := expr.Eval(baseTup[:], emptyMeta, arena, t.semantics); err != nil {
+						arena.Reset()
+						return err
+					}
+					arena.Reset()
+				}
+			}
+		}
+		if t.flatNullCount > 0 {
+			baseTup[0] = NullValue()
+			for _, expr := range p.derivedValidateExprs {
+				if _, err := expr.Eval(baseTup[:], emptyMeta, arena, t.semantics); err != nil {
+					arena.Reset()
+					return err
+				}
+				arena.Reset()
+			}
+		}
+		return nil
+	}
 	for i := 0; i < t.count; i++ {
 		if i&1023 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -6551,11 +7355,19 @@ func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool,
 	var k0Val, k1Val, strVal Value
 	switch p.shape {
 	case radixShapeInt64:
-		e := &t.entI64[entryIdx]
-		if e.isNull != 0 {
-			k0Val = NullValue()
+		if p.useFlatI64Table() {
+			if entryIdx == len(t.flatI64) {
+				k0Val = NullValue()
+			} else {
+				k0Val = Int64Value(t.flatI64[entryIdx].key)
+			}
 		} else {
-			k0Val = Int64Value(e.key)
+			e := &t.entI64[entryIdx]
+			if e.isNull != 0 {
+				k0Val = NullValue()
+			} else {
+				k0Val = Int64Value(e.key)
+			}
 		}
 	case radixShapeInt64Pair:
 		e := &t.entPair[entryIdx]
@@ -6676,17 +7488,31 @@ func (t *radixPartTable) readSlotValue(entryIdx, slot int, arena *ByteArena) (Va
 	}
 	role := p.origKeyRole[slot]
 	if role == radixKeyRoleDerived {
-		e := &t.entI64[entryIdx]
 		var baseTup [1]Value
-		if e.isNull != 0 {
-			baseTup[0] = NullValue()
+		if p.useFlatI64Table() {
+			if entryIdx == len(t.flatI64) {
+				baseTup[0] = NullValue()
+			} else {
+				baseTup[0] = Int64Value(t.flatI64[entryIdx].key)
+			}
 		} else {
-			baseTup[0] = Int64Value(e.key)
+			e := &t.entI64[entryIdx]
+			if e.isNull != 0 {
+				baseTup[0] = NullValue()
+			} else {
+				baseTup[0] = Int64Value(e.key)
+			}
 		}
 		return p.derivedKeyExpr[slot].Eval(baseTup[:], RowMeta{}, arena, t.semantics)
 	}
 	switch p.shape {
 	case radixShapeInt64:
+		if p.useFlatI64Table() {
+			if entryIdx == len(t.flatI64) {
+				return NullValue(), nil
+			}
+			return Int64Value(t.flatI64[entryIdx].key), nil
+		}
 		e := &t.entI64[entryIdx]
 		if e.isNull != 0 {
 			return NullValue(), nil
@@ -6774,6 +7600,9 @@ func (p *radixGroupByPlan) estimatePhase2TableBytes(rows int64) int64 {
 		return 0
 	}
 	buckets := computeRadixInitBuckets(rows, 0)
+	if p.useFlatI64Table() {
+		return int64(buckets) * radixFlatI64SlotBytes
+	}
 	perRow := p.entryStructBytes()
 	if p.countStarOnly {
 		perRow += 8
@@ -6795,6 +7624,9 @@ func (p *radixGroupByPlan) worstCasePhase2TableBytes(rows, totalBytes int64, zer
 	buckets := computeRadixInitBuckets(rows, 0)
 	for int64(radixGrowAt(buckets)) <= rows && buckets < (1<<30) {
 		buckets <<= 1
+	}
+	if p.useFlatI64Table() {
+		return alignGoAllocBytes(int64(buckets) * radixFlatI64SlotBytes)
 	}
 	entCap := max(int64(64), rows+rows/8)
 	n := int64(buckets)*radixBucketBytes + alignGoAllocBytes(entCap*p.entryStructBytes())
@@ -6823,6 +7655,11 @@ func reusableTableFitsBudget(t *radixPartTable, plan *radixGroupByPlan, rows, to
 	needBuckets := computeRadixInitBuckets(rows, 0)
 	for int64(radixGrowAt(needBuckets)) <= rows && needBuckets < (1<<30) {
 		needBuckets <<= 1
+	}
+	if plan.useFlatI64Table() {
+		otherMem := t.memBytes() - int64(cap(t.flatI64))*radixFlatI64SlotBytes
+		flatMem := max(int64(cap(t.flatI64))*radixFlatI64SlotBytes, alignGoAllocBytes(int64(needBuckets)*radixFlatI64SlotBytes))
+		return otherMem+flatMem <= budget
 	}
 	bCap := max(int64(cap(t.slotMeta)), int64(needBuckets))
 	sCap := max(int64(cap(t.slots)), int64(needBuckets))
@@ -7181,6 +8018,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 				}
 				return nil
 			case 2:
+				const rawFlagMask uint64 = uint64(radixRawI64BlockFlag) << 56
 				for wi < wn {
 					if rowIter&4095 == 0 {
 						if err := ctx.Err(); err != nil {
@@ -7189,6 +8027,70 @@ func (s *radixL2SubSplitter) scatterChunk(
 					}
 					rowIter++
 					hdr := words[wi]
+					if hdr&rawFlagMask != 0 {
+						nKeys := int(hdr & radixHashPayloadMask)
+						wi++
+						keys := words[wi : wi+nKeys]
+						wi += nKeys
+						if nKeys == 0 {
+							continue
+						}
+						k := len(bufs)
+						var hdrOffStack [radixPhase2L2MaxSubParts]int
+						var startCntStack [radixPhase2L2MaxSubParts]int64
+						var hdrOff []int
+						var startCnt []int64
+						if k <= len(hdrOffStack) {
+							hdrOff = hdrOffStack[:k]
+							startCnt = startCntStack[:k]
+						} else {
+							hdrOff = make([]int, k)
+							startCnt = make([]int64, k)
+						}
+						for sp := 0; sp < k; sp++ {
+							dst := bufs[sp]
+							dLen := len(dst)
+							if dLen+8 > cap(dst) {
+								dst = growRadixL2SubBuf(dst, 8)
+							}
+							bufs[sp] = dst[:dLen+8]
+							hdrOff[sp] = dLen
+							startCnt[sp] = counts[sp]
+						}
+						finalizeRawSubBlocks := func() {
+							for sp := 0; sp < k; sp++ {
+								written := counts[sp] - startCnt[sp]
+								if written > 0 {
+									binary.LittleEndian.PutUint64(bufs[sp][hdrOff[sp]:], (uint64(radixRawI64BlockFlag)<<56)|uint64(written))
+								} else {
+									bufs[sp] = bufs[sp][:hdrOff[sp]]
+								}
+							}
+						}
+						for blk := 0; blk < nKeys; blk += 4096 {
+							if err := ctx.Err(); err != nil {
+								finalizeRawSubBlocks()
+								return err
+							}
+							blkEnd := min(blk+4096, nKeys)
+							for j := blk; j < blkEnd; j++ {
+								k0 := keys[j]
+								h := fmix64(k0)
+								sp := int((h >> radixPhase2L2SubShift) & subMask)
+								dst := bufs[sp]
+								dLen := len(dst)
+								if dLen+8 > cap(dst) {
+									dst = growRadixL2SubBuf(dst, 8)
+								}
+								dst = dst[:dLen+8]
+								binary.LittleEndian.PutUint64(dst[dLen:], k0)
+								bufs[sp] = dst
+								counts[sp]++
+							}
+						}
+						finalizeRawSubBlocks()
+						continue
+					}
 					if preFlag != 0 && byte(hdr>>56)&preFlag != 0 {
 						sp := int((hdr >> radixPhase2L2SubShift) & subMask)
 						dst := bufs[sp]
@@ -7406,6 +8308,67 @@ func repartitionRadixChunk(
 		rowIter++
 		start := pos
 		mask, _ := readRadixRecordHeader(chunk[pos:], packHdr)
+		if packHdr && plan.shape == radixShapeInt64 && byte(mask)&radixRawI64BlockFlag != 0 {
+			nKeys := int(binary.LittleEndian.Uint64(chunk[pos:]) & radixHashPayloadMask)
+			pos += 8
+			k := len(subBufs)
+			var rawHdrOffStack [16]int
+			var rawBlkCntStack [16]int64
+			var rawHdrOff []int
+			var rawBlkCnt []int64
+			if k <= len(rawHdrOffStack) {
+				rawHdrOff = rawHdrOffStack[:k]
+				rawBlkCnt = rawBlkCntStack[:k]
+			} else {
+				rawHdrOff = make([]int, k)
+				rawBlkCnt = make([]int64, k)
+			}
+			for sp := 0; sp < k; sp++ {
+				rawHdrOff[sp] = -1
+			}
+			closeRawBlocks := func() {
+				for sp := 0; sp < k; sp++ {
+					if rawHdrOff[sp] >= 0 {
+						binary.LittleEndian.PutUint64(subBufs[sp][rawHdrOff[sp]:], (uint64(radixRawI64BlockFlag)<<56)|uint64(rawBlkCnt[sp]))
+						rawHdrOff[sp] = -1
+						rawBlkCnt[sp] = 0
+					}
+				}
+			}
+			for ki := 0; ki < nKeys; ki++ {
+				if ki&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						closeRawBlocks()
+						return err
+					}
+				}
+				k0 := int64(binary.LittleEndian.Uint64(chunk[pos:]))
+				pos += 8
+				h := radixHashInt64(k0, false, nextSeed)
+				sp := int(h >> shift)
+				if rawHdrOff[sp] < 0 {
+					rawHdrOff[sp] = len(subBufs[sp])
+					subBufs[sp] = append(subBufs[sp], 0, 0, 0, 0, 0, 0, 0, 0)
+					rawBlkCnt[sp] = 0
+				}
+				subBufs[sp] = binary.LittleEndian.AppendUint64(subBufs[sp], uint64(k0))
+				rawBlkCnt[sp]++
+				subCounts[sp]++
+				if len(subBufs[sp]) >= subBufLimit {
+					binary.LittleEndian.PutUint64(subBufs[sp][rawHdrOff[sp]:], (uint64(radixRawI64BlockFlag)<<56)|uint64(rawBlkCnt[sp]))
+					rawHdrOff[sp] = -1
+					rawBlkCnt[sp] = 0
+					if err := subStore.AppendChunk(sp, subBufs[sp], subCounts[sp]); err != nil {
+						closeRawBlocks()
+						return err
+					}
+					subBufs[sp] = subBufs[sp][:0]
+					subCounts[sp] = 0
+				}
+			}
+			closeRawBlocks()
+			continue
+		}
 		isPre := preFlag != 0 && byte(mask)&preFlag != 0
 		hdrBytes := plan.fixedBytes
 		strLenOff := lenOff
@@ -7683,17 +8646,31 @@ func (c *radixPhase2Collector) harvestTable(
 		tupScratch = make([]Value, numCols)
 	}
 	emptyMeta := RowMeta{}
+	useFlatI64 := tbl.plan.useFlatI64Table()
+	flat := tbl.flatI64
+	flatLen := len(flat)
+	flatNullCount := int64(tbl.flatNullCount)
+	scanEnd := n
+	if useFlatI64 {
+		scanEnd = flatLen
+		if flatNullCount > 0 {
+			scanEnd++
+		}
+	}
 
 	switch c.mode {
 	case radixOutUnorderedLimit:
 		var local [][]Value
 		var localMem int64
 		keep64 := int64(c.keep)
-		for i := 0; i < n; i++ {
+		for i := 0; i < scanEnd; i++ {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+			}
+			if useFlatI64 && i < flatLen && flat[i].count == 0 {
+				continue
 			}
 			if c.foundGroups.Load() >= keep64 {
 				c.earlyStop.Store(true)
@@ -7995,7 +8972,7 @@ func (c *radixPhase2Collector) harvestTable(
 			}
 		}
 
-		for i := 0; i < n; i++ {
+		for i := 0; i < scanEnd; i++ {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -8004,7 +8981,41 @@ func (c *radixPhase2Collector) harvestTable(
 					refreshThresh(c.globalBound.Load())
 				}
 			}
-			if hasIntCut {
+			if useFlatI64 && i < flatLen {
+				if hasIntCut && pruneKind == pruneAggCountStarOnly {
+					chunkEnd := (i &^ 4095) + 4096
+					if chunkEnd > flatLen {
+						chunkEnd = flatLen
+					}
+					if ob0Desc {
+						if intCut >= 0 {
+							uCut := uint64(intCut)
+							for i < chunkEnd && flat[i].count <= uCut {
+								i++
+							}
+						} else {
+							for i < chunkEnd && flat[i].count == 0 {
+								i++
+							}
+						}
+					} else {
+						if intCut > 0 {
+							uCut := uint64(intCut)
+							for i < chunkEnd && (flat[i].count == 0 || flat[i].count >= uCut) {
+								i++
+							}
+						} else {
+							i = chunkEnd
+						}
+					}
+					if i >= chunkEnd {
+						i--
+						continue
+					}
+				} else if flat[i].count == 0 {
+					continue
+				}
+			} else if hasIntCut && !useFlatI64 {
 				chunkEnd := (i &^ 4095) + 4096
 				if chunkEnd > n {
 					chunkEnd = n
@@ -8101,7 +9112,16 @@ func (c *radixPhase2Collector) harvestTable(
 				switch pruneKind {
 				case pruneAggCountStarOnly:
 					if threshKind == KindInt64 {
-						v := counts[i]
+						var v int64
+						if useFlatI64 {
+							if i == flatLen {
+								v = flatNullCount
+							} else {
+								v = int64(flat[i].count)
+							}
+						} else {
+							v = counts[i]
+						}
 						if ob0Desc {
 							if v < threshI64 || (threshPruneEq && v == threshI64) {
 								continue
@@ -8190,9 +9210,19 @@ func (c *radixPhase2Collector) harvestTable(
 				case pruneKeyInt0:
 					switch tbl.plan.shape {
 					case radixShapeInt64:
-						e := &tbl.entI64[i]
-						if pruneInt64(e.key, e.isNull != 0) {
-							continue
+						if useFlatI64 {
+							if i == flatLen {
+								if pruneInt64(0, true) {
+									continue
+								}
+							} else if pruneInt64(flat[i].key, false) {
+								continue
+							}
+						} else {
+							e := &tbl.entI64[i]
+							if pruneInt64(e.key, e.isNull != 0) {
+								continue
+							}
 						}
 					case radixShapeInt64Pair:
 						e := &tbl.entPair[i]
@@ -8415,11 +9445,15 @@ func (c *radixPhase2Collector) harvestTable(
 		var localMem int64
 		var valSlab []Value
 		slabPos := 0
-		for i := 0; i < n; i++ {
+		emitted := 0
+		for i := 0; i < scanEnd; i++ {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+			}
+			if useFlatI64 && i < flatLen && flat[i].count == 0 {
+				continue
 			}
 			if cp.havingExpr != nil {
 				if err := tbl.fillTuple(i, tupScratch, false, &scratch.RowArena); err != nil {
@@ -8432,17 +9466,22 @@ func (c *radixPhase2Collector) harvestTable(
 					return err
 				}
 				if !ok {
+					emitted++
 					continue
 				}
 			}
 			if slabPos+numCols > len(valSlab) {
-				rem := n - i
+				rem := n - emitted
+				if rem < 1 {
+					rem = 1
+				}
 				if rem > 256 {
 					rem = 256
 				}
 				valSlab = make([]Value, rem*numCols)
 				slabPos = 0
 			}
+			emitted++
 			row := valSlab[slabPos : slabPos+numCols : slabPos+numCols]
 			slabPos += numCols
 			if err := tbl.fillTuple(i, row, true, &scratch.RowArena); err != nil {
@@ -10133,6 +11172,12 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		if kc.Valid == nil && kc.Missing == nil {
 			if plan.countStarOnly {
 				vals := kc.Int64s
+				if radixNativeLE && plan.keyOffset == 8 && plan.fixedBytes == 16 {
+					if filtered {
+						return w.scatterDenseInt64RawFiltered(ctx, vals, matched, shift, partLimit, store)
+					}
+					return w.scatterDenseInt64Raw(ctx, vals, startRow, len(vals), shift, partLimit, store)
+				}
 				bufs := w.bufs
 				counts := w.counts
 				if filtered {

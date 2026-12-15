@@ -1,15 +1,19 @@
 package db
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/crc"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/proofs"
@@ -74,7 +78,8 @@ func (e *testCleanupRefusalError) Error() string {
 
 func (e *testCleanupRefusalError) LinkPriorCleanupError(error) {}
 
-func evalGoSelectCandidateSet(req leanSelectCandidateSetReq) leanSelectCandidateSetResp {
+func evalGoSelectCandidateSet(t *testing.T, req leanSelectCandidateSetReq) leanSelectCandidateSetResp {
+	t.Helper()
 	var candidates []durableMetaCandidateV1
 	var reasons [2]error
 
@@ -87,6 +92,7 @@ func evalGoSelectCandidateSet(req leanSelectCandidateSetReq) leanSelectCandidate
 		}
 		meta := page.DurableMetaV1{
 			CommitSeq:        s.CommitSeq,
+			DurableSeq:       s.DurableSeq,
 			RootRecordPageID: 10,
 		}
 		if i == 1 && !req.MetaEqual {
@@ -118,13 +124,16 @@ func evalGoSelectCandidateSet(req leanSelectCandidateSetReq) leanSelectCandidate
 		if originalRecoveryCleanupRefused(err) {
 			return leanSelectCandidateSetResp{Outcome: "cleanup_refused"}
 		}
-		return leanSelectCandidateSetResp{Outcome: "rejected"}
+		if errors.Is(err, ErrNoRecoverableMeta) {
+			return leanSelectCandidateSetResp{Outcome: "rejected"}
+		}
+		t.Fatalf("selectDurableRootCandidateSetV1 returned unexpected error %v (want cleanup refusal or ErrNoRecoverableMeta)", err)
 	}
 	return leanSelectCandidateSetResp{
 		Outcome:    "selected",
 		SlotID:     selected.Slot,
 		CommitSeq:  selected.Meta.CommitSeq,
-		DurableSeq: slots[selected.Slot].DurableSeq,
+		DurableSeq: selected.Meta.DurableSeq,
 	}
 }
 
@@ -178,13 +187,27 @@ func shrinkCandidateSetReq(initial leanSelectCandidateSetReq, stillFails func(le
 		if r.Slot0.CommitSeq > 1 {
 			c := r
 			c.Slot0.CommitSeq--
-			c.Slot0.DurableSeq = c.Slot0.CommitSeq
+			if c.Slot0.DurableSeq > c.Slot0.CommitSeq {
+				c.Slot0.DurableSeq = c.Slot0.CommitSeq
+			}
+			out = append(out, c)
+		}
+		if r.Slot0.DurableSeq > 1 {
+			c := r
+			c.Slot0.DurableSeq--
 			out = append(out, c)
 		}
 		if r.Slot1.CommitSeq > 1 {
 			c := r
 			c.Slot1.CommitSeq--
-			c.Slot1.DurableSeq = c.Slot1.CommitSeq
+			if c.Slot1.DurableSeq > c.Slot1.CommitSeq {
+				c.Slot1.DurableSeq = c.Slot1.CommitSeq
+			}
+			out = append(out, c)
+		}
+		if r.Slot1.DurableSeq > 1 {
+			c := r
+			c.Slot1.DurableSeq--
 			out = append(out, c)
 		}
 		return out
@@ -198,13 +221,48 @@ func shrinkAdmitStoreOpenReq(initial leanAdmitStoreOpenReq, stillFails func(lean
 		var out []leanAdmitStoreOpenReq
 		for i := range r.WALSegments {
 			c := r
-			c.WALSegments = append(append([]leanWALSegInput(nil), r.WALSegments[:i]...), r.WALSegments[i+1:]...)
+			segs := make([]leanWALSegInput, 0, len(r.WALSegments)-1)
+			segs = append(segs, r.WALSegments[:i]...)
+			segs = append(segs, r.WALSegments[i+1:]...)
+			c.WALSegments = segs
 			out = append(out, c)
 		}
 		return out
 	}
 	minReq, _ := proofs.Shrink(initial, next, stillFails, 32)
 	return minReq
+}
+
+func TestStoreIDShrinkAdmitStoreOpenPreservesEmptyWALArray(t *testing.T) {
+	initial := leanAdmitStoreOpenReq{
+		RootStoreID:   1001,
+		FormatStoreID: 2002,
+		WALSegments: []leanWALSegInput{
+			{WALStoreID: 1001, CRCValid: true},
+		},
+	}
+	minReq := shrinkAdmitStoreOpenReq(initial, func(cand leanAdmitStoreOpenReq) bool {
+		return cand.RootStoreID != cand.FormatStoreID
+	})
+	if minReq.WALSegments == nil {
+		t.Fatalf("shrunk WALSegments must be non-nil empty slice so JSON encodes [], got nil")
+	}
+	if len(minReq.WALSegments) != 0 {
+		t.Fatalf("expected shrunk WALSegments length 0, got %d (%+v)", len(minReq.WALSegments), minReq.WALSegments)
+	}
+	encoded, err := json.Marshal(minReq)
+	if err != nil {
+		t.Fatalf("marshal shrunk admitStoreOpen request: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"wal_segments":[]`) || strings.Contains(string(encoded), `"wal_segments":null`) {
+		t.Fatalf("shrunk request JSON must encode empty array []: got %s", string(encoded))
+	}
+	if client := proofs.OpenOracle(t); client != nil {
+		resp := callLeanAdmitStoreOpen(t, client, minReq)
+		if resp.Outcome != "mismatch" {
+			t.Fatalf("Lean oracle returned unexpected outcome %+v for shrunk request %s", resp, string(encoded))
+		}
+	}
 }
 
 func TestStoreIDAndCapsuleLeanCandidateSetDiff(t *testing.T) {
@@ -218,6 +276,31 @@ func TestStoreIDAndCapsuleLeanCandidateSetDiff(t *testing.T) {
 	statuses := []string{"unreadable", "invalid", "valid", "cleanup_refused"}
 	seqs := []uint64{1, 2, 3}
 	metaEquals := []bool{false, true}
+	durableSeqFor := func(seq uint64) uint64 {
+		// Use DurableSeq != CommitSeq for seq > 1 while remaining deterministic
+		// per CommitSeq so MetaEqual=true keeps both slots' DurableMetaV1 equal.
+		if seq > 1 {
+			return seq - 1
+		}
+		return seq
+	}
+
+	checkCase := func(req leanSelectCandidateSetReq) {
+		goResp := evalGoSelectCandidateSet(t, req)
+		leanResp := callLeanSelectCandidateSet(t, client, req)
+		if goResp != leanResp {
+			minReq := shrinkCandidateSetReq(req, func(cand leanSelectCandidateSetReq) bool {
+				return evalGoSelectCandidateSet(t, cand) != callLeanSelectCandidateSet(t, client, cand)
+			})
+			minGo := evalGoSelectCandidateSet(t, minReq)
+			minLean := callLeanSelectCandidateSet(t, client, minReq)
+			inJSON, _ := json.Marshal(minReq)
+			leanJSON, _ := json.Marshal(minLean)
+			goJSON, _ := json.Marshal(minGo)
+			scaffold := proofs.FormatCounterexampleScaffold("capsule_storeid", "select_candidate_set", inJSON, leanJSON, goJSON)
+			t.Fatalf("selectDurableRootCandidateSetV1 diverged from Lean:\n%s", scaffold)
+		}
+	}
 
 	checked := 0
 	for _, st0 := range statuses {
@@ -234,29 +317,45 @@ func TestStoreIDAndCapsuleLeanCandidateSetDiff(t *testing.T) {
 				for _, seq1 := range seq1s {
 					for _, metaEq := range metaEquals {
 						req := leanSelectCandidateSetReq{
-							Slot0:     leanSlotEvalInput{Status: st0, SlotID: 0, CommitSeq: seq0, DurableSeq: seq0},
-							Slot1:     leanSlotEvalInput{Status: st1, SlotID: 1, CommitSeq: seq1, DurableSeq: seq1},
+							Slot0:     leanSlotEvalInput{Status: st0, SlotID: 0, CommitSeq: seq0, DurableSeq: durableSeqFor(seq0)},
+							Slot1:     leanSlotEvalInput{Status: st1, SlotID: 1, CommitSeq: seq1, DurableSeq: durableSeqFor(seq1)},
 							MetaEqual: metaEq,
 						}
-						goResp := evalGoSelectCandidateSet(req)
-						leanResp := callLeanSelectCandidateSet(t, client, req)
+						checkCase(req)
 						checked++
-						if goResp != leanResp {
-							minReq := shrinkCandidateSetReq(req, func(cand leanSelectCandidateSetReq) bool {
-								return evalGoSelectCandidateSet(cand) != callLeanSelectCandidateSet(t, client, cand)
-							})
-							minGo := evalGoSelectCandidateSet(minReq)
-							minLean := callLeanSelectCandidateSet(t, client, minReq)
-							inJSON, _ := json.Marshal(minReq)
-							leanJSON, _ := json.Marshal(minLean)
-							goJSON, _ := json.Marshal(minGo)
-							scaffold := proofs.FormatCounterexampleScaffold("capsule_storeid", "select_candidate_set", inJSON, leanJSON, goJSON)
-							t.Fatalf("selectDurableRootCandidateSetV1 diverged from Lean:\n%s", scaffold)
-						}
 					}
 				}
 			}
 		}
+	}
+
+	// Explicitly exercise cross-slot cases where DurableSeq != CommitSeq and
+	// the higher-CommitSeq winner carries a smaller DurableSeq than the loser.
+	distinctDurableCases := []leanSelectCandidateSetReq{
+		{
+			Slot0:     leanSlotEvalInput{Status: "valid", SlotID: 0, CommitSeq: 3, DurableSeq: 1},
+			Slot1:     leanSlotEvalInput{Status: "valid", SlotID: 1, CommitSeq: 2, DurableSeq: 2},
+			MetaEqual: false,
+		},
+		{
+			Slot0:     leanSlotEvalInput{Status: "valid", SlotID: 0, CommitSeq: 2, DurableSeq: 2},
+			Slot1:     leanSlotEvalInput{Status: "valid", SlotID: 1, CommitSeq: 3, DurableSeq: 1},
+			MetaEqual: false,
+		},
+		{
+			Slot0:     leanSlotEvalInput{Status: "invalid", SlotID: 0, CommitSeq: 3, DurableSeq: 1},
+			Slot1:     leanSlotEvalInput{Status: "valid", SlotID: 1, CommitSeq: 2, DurableSeq: 0},
+			MetaEqual: false,
+		},
+		{
+			Slot0:     leanSlotEvalInput{Status: "valid", SlotID: 0, CommitSeq: 2, DurableSeq: 0},
+			Slot1:     leanSlotEvalInput{Status: "invalid", SlotID: 1, CommitSeq: 3, DurableSeq: 1},
+			MetaEqual: false,
+		},
+	}
+	for _, req := range distinctDurableCases {
+		checkCase(req)
+		checked++
 	}
 	t.Logf("verified %d exhaustive selectDurableRootCandidateSetV1 cases against Lean oracle", checked)
 }
@@ -309,6 +408,58 @@ func buildStoreFixtureDir(t *testing.T, rootStoreID, formatStoreID uint64) strin
 	return dir
 }
 
+func buildValidFixedWALHeader(storeID uint64) []byte {
+	hdr := make([]byte, 4096)
+	copy(hdr[:8], []byte{'T', 'D', 'B', 'W', 'A', 'L', 3, 0})
+	hdr[8] = 1 // non-zero 16-byte segment identity in [8:24]
+	binary.LittleEndian.PutUint64(hdr[24:32], uint64(len(hdr)))
+	binary.LittleEndian.PutUint32(hdr[32:36], crc.Checksum(hdr[:32]))
+	// [36:48] remain zero (padding + relaxed frontier).
+	copy(hdr[48:56], []byte{'T', 'D', 'B', 'S', 'I', 'D', '1', 0})
+	binary.LittleEndian.PutUint64(hdr[56:64], storeID)
+	binary.LittleEndian.PutUint32(hdr[64:68], crc.Checksum(hdr[48:64]))
+	return hdr
+}
+
+func writeIsolatedCorruptFixedWALStoreID(t *testing.T, path string, probeStoreID uint64, crcByteOffset int) {
+	t.Helper()
+	if probeStoreID == 0 {
+		t.Fatalf("probeStoreID must be non-zero")
+	}
+	if crcByteOffset < 0 || crcByteOffset >= 4 {
+		t.Fatalf("crcByteOffset %d out of range [0, 4)", crcByteOffset)
+	}
+	validFixed := buildValidFixedWALHeader(probeStoreID)
+	if err := os.WriteFile(path, validFixed, 0o600); err != nil {
+		t.Fatalf("WriteFile valid fixed WAL: %v", err)
+	}
+	gotID, err := commitlog.ReadSegmentStoreID(path, commitlog.Options{})
+	if err != nil {
+		t.Fatalf("ReadSegmentStoreID on valid fixed WAL header failed: %v", err)
+	}
+	if gotID != probeStoreID {
+		t.Fatalf("ReadSegmentStoreID on valid fixed WAL header got %d, want %d", gotID, probeStoreID)
+	}
+
+	corruptFixed := append([]byte(nil), validFixed...)
+	corruptFixed[64+crcByteOffset] ^= 0xff
+	if err := os.WriteFile(path, corruptFixed, 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt fixed WAL: %v", err)
+	}
+	if _, err := commitlog.ReadSegmentStoreID(path, commitlog.Options{}); !errors.Is(err, commitlog.ErrCorrupt) {
+		t.Fatalf("ReadSegmentStoreID after flipping only StoreID CRC byte %d got %v, want commitlog.ErrCorrupt", crcByteOffset, err)
+	}
+}
+
+func TestStoreIDFixedWALIsolatedStoreIDCRCCorruption(t *testing.T) {
+	dir := t.TempDir()
+	const probeStoreID uint64 = 0x1020304050607080
+	for off := 0; off < 4; off++ {
+		path := filepath.Join(dir, fmt.Sprintf("fixed_wal_crc_%d.wal", off))
+		writeIsolatedCorruptFixedWALStoreID(t, path, probeStoreID, off)
+	}
+}
+
 func buildWALSegmentFixture(t *testing.T, dir string, seq uint32, walStoreID uint64, crcValid bool) logSegment {
 	t.Helper()
 	path := filepath.Join(dir, commitlog.CommandSegmentName(0, uint64(seq)))
@@ -339,29 +490,29 @@ func buildWALSegmentFixture(t *testing.T, dir string, seq uint32, walStoreID uin
 		t.Fatalf("sw.Close: %v", err)
 	}
 	if !crcValid {
-		// Corrupt the TDBSID1 StoreID frame header CRC (or initial frame CRC for
-		// unbound segments) so ReadSegmentStoreID deterministically returns ErrCorrupt.
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("ReadFile(%s): %v", path, err)
-		}
-		if len(raw) < 16 {
-			t.Fatalf("unexpected short WAL segment (%d bytes)", len(raw))
-		}
 		if walStoreID == 0 {
-			// For an unbound segment (no TDBSID1 header), overwrite with a corrupt
-			// TDBSID1 fixed-WAL-style header so ReadSegmentStoreID sees a bad CRC.
-			corruptFixed := make([]byte, 4096)
-			copy(corruptFixed[:8], []byte{'T', 'D', 'B', 'W', 'A', 'L', 3, 0})
-			copy(corruptFixed[48:56], []byte{'T', 'D', 'B', 'S', 'I', 'D', '1', 0})
-			corruptFixed[56] = 1 // non-zero storeID with invalid CRC=0
-			raw = corruptFixed
+			// Build a fully valid fixed-WAL header (valid capacity, valid outer
+			// header CRC, valid non-zero StoreID + CRC), verify ReadSegmentStoreID
+			// returns the exact StoreID, then flip ONLY the StoreID CRC bytes.
+			writeIsolatedCorruptFixedWALStoreID(t, path, 1001, 0)
 		} else {
-			// Flip a byte in the CRC32 field [4:8] of the first (TDBSID1) frame header.
+			// Verify the uncorrupted TDBSID1 stream segment parses cleanly first,
+			// then flip ONLY the CRC32 field [4:8] of the first (TDBSID1) frame.
+			gotID, err := commitlog.ReadSegmentStoreID(path, commitlog.Options{})
+			if err != nil || gotID != walStoreID {
+				t.Fatalf("ReadSegmentStoreID before corruption got (%d, %v), want (%d, nil)", gotID, err, walStoreID)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", path, err)
+			}
+			if len(raw) < 16 {
+				t.Fatalf("unexpected short WAL segment (%d bytes)", len(raw))
+			}
 			raw[4] ^= 0xff
-		}
-		if err := os.WriteFile(path, raw, 0o600); err != nil {
-			t.Fatalf("WriteFile corrupt WAL: %v", err)
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatalf("WriteFile corrupt WAL: %v", err)
+			}
 		}
 	}
 	return logSegment{path: path, lane: 0, seq: uint64(seq)}
@@ -542,9 +693,37 @@ func TestStoreIDAndCapsuleLeanStoreAdmissionDiff(t *testing.T) {
 	t.Logf("verified %d ReadSegmentStoreID cases and %d admitStoreOpen cases against Lean oracle", readChecked, admitChecked)
 }
 
+func loadCapsuleStoreIDVectorsReadOnly(t *testing.T) []proofs.GoldenVector {
+	t.Helper()
+	path, err := proofs.DefaultVectorsPath("capsule_storeid")
+	if err != nil {
+		t.Fatalf("resolve capsule_storeid golden vector path: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read golden vector file %q: %v", path, err)
+	}
+	var fileData proofs.GoldenVectorFile
+	if err := json.Unmarshal(raw, &fileData); err != nil {
+		t.Fatalf("decode golden vector file %q: %v", path, err)
+	}
+	if fileData.Domain != "capsule_storeid" {
+		t.Fatalf("golden vector file %q domain mismatch: got %q, want %q", path, fileData.Domain, "capsule_storeid")
+	}
+	if len(fileData.Vectors) == 0 {
+		t.Fatalf("golden vector file %q contains no vectors", path)
+	}
+	for _, v := range fileData.Vectors {
+		if len(bytes.TrimSpace(v.Expected)) == 0 {
+			t.Fatalf("golden vector %q in %q is missing required 'expected' field", v.Name, path)
+		}
+	}
+	return fileData.Vectors
+}
+
 func TestStoreIDAndCapsuleLeanGoldenVectors(t *testing.T) {
 	client := proofs.OpenOracle(t)
-	vectors := proofs.CheckOrUpdateVectors(t, client, "capsule_storeid", nil)
+	vectors := loadCapsuleStoreIDVectorsReadOnly(t)
 
 	walDir := t.TempDir()
 	segSeq := uint32(1)
@@ -566,7 +745,12 @@ func TestStoreIDAndCapsuleLeanGoldenVectors(t *testing.T) {
 			if err := json.Unmarshal(v.Expected, &want); err != nil {
 				t.Fatalf("vector %q: decode expected: %v", v.Name, err)
 			}
-			got := evalGoSelectCandidateSet(req)
+			if client != nil {
+				if leanGot := callLeanSelectCandidateSet(t, client, req); leanGot != want {
+					t.Fatalf("vector %q: live Lean oracle got %+v, want %+v", v.Name, leanGot, want)
+				}
+			}
+			got := evalGoSelectCandidateSet(t, req)
 			if got != want {
 				t.Fatalf("vector %q: selectDurableRootCandidateSetV1 got %+v, want %+v", v.Name, got, want)
 			}
@@ -579,6 +763,11 @@ func TestStoreIDAndCapsuleLeanGoldenVectors(t *testing.T) {
 			var want leanReadSegmentStoreIDResp
 			if err := json.Unmarshal(v.Expected, &want); err != nil {
 				t.Fatalf("vector %q: decode expected: %v", v.Name, err)
+			}
+			if client != nil {
+				if leanGot := callLeanReadSegmentStoreID(t, client, req); leanGot != want {
+					t.Fatalf("vector %q: live Lean oracle got %+v, want %+v", v.Name, leanGot, want)
+				}
 			}
 			seg := makeSeg(req.WALStoreID, req.CRCValid)
 			got := evalGoReadSegmentStoreID(t, seg.path)
@@ -594,6 +783,11 @@ func TestStoreIDAndCapsuleLeanGoldenVectors(t *testing.T) {
 			var want leanAdmitStoreOpenResp
 			if err := json.Unmarshal(v.Expected, &want); err != nil {
 				t.Fatalf("vector %q: decode expected: %v", v.Name, err)
+			}
+			if client != nil {
+				if leanGot := callLeanAdmitStoreOpen(t, client, req); leanGot != want {
+					t.Fatalf("vector %q: live Lean oracle got %+v, want %+v", v.Name, leanGot, want)
+				}
 			}
 			dir := buildStoreFixtureDir(t, req.RootStoreID, req.FormatStoreID)
 			var segs []logSegment

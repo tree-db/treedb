@@ -56,6 +56,10 @@
     {
       "package": "treedb.dev/engine/db",
       "test_name": "TestStoreIDAndCapsuleLeanGoldenVectors"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestCapsuleStoreIDGoldenVectors"
     }
   ],
   "mutation_tests": [

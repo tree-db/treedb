@@ -6,16 +6,16 @@
       "op": "select_capsule",
       "input": {
         "slot_a": {
-          "slot_id": 0,
-          "valid": false,
           "commit_seq": 1,
-          "durable_seq": 1
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": false
         },
         "slot_b": {
-          "slot_id": 1,
-          "valid": false,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 2,
+          "slot_id": 1,
+          "valid": false
         }
       },
       "expected": {
@@ -27,23 +27,23 @@
       "op": "select_capsule",
       "input": {
         "slot_a": {
-          "slot_id": 0,
-          "valid": true,
           "commit_seq": 1,
-          "durable_seq": 1
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
         },
         "slot_b": {
-          "slot_id": 1,
-          "valid": false,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 2,
+          "slot_id": 1,
+          "valid": false
         }
       },
       "expected": {
-        "selected": true,
-        "slot_id": 0,
         "commit_seq": 1,
-        "durable_seq": 1
+        "durable_seq": 1,
+        "selected": true,
+        "slot_id": 0
       }
     },
     {
@@ -51,23 +51,23 @@
       "op": "select_capsule",
       "input": {
         "slot_a": {
-          "slot_id": 0,
-          "valid": false,
           "commit_seq": 1,
-          "durable_seq": 1
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": false
         },
         "slot_b": {
-          "slot_id": 1,
-          "valid": true,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 2,
+          "slot_id": 1,
+          "valid": true
         }
       },
       "expected": {
-        "selected": true,
-        "slot_id": 1,
         "commit_seq": 2,
-        "durable_seq": 2
+        "durable_seq": 2,
+        "selected": true,
+        "slot_id": 1
       }
     },
     {
@@ -75,16 +75,16 @@
       "op": "select_capsule",
       "input": {
         "slot_a": {
-          "slot_id": 0,
-          "valid": true,
           "commit_seq": 1,
-          "durable_seq": 1
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
         },
         "slot_b": {
-          "slot_id": 1,
-          "valid": true,
           "commit_seq": 1,
-          "durable_seq": 1
+          "durable_seq": 1,
+          "slot_id": 1,
+          "valid": true
         }
       },
       "expected": {
@@ -96,16 +96,16 @@
       "op": "select_capsule",
       "input": {
         "slot_a": {
-          "slot_id": 0,
-          "valid": true,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 2,
+          "slot_id": 0,
+          "valid": true
         },
         "slot_b": {
-          "slot_id": 1,
-          "valid": true,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 2,
+          "slot_id": 1,
+          "valid": true
         }
       },
       "expected": {
@@ -117,23 +117,23 @@
       "op": "select_capsule",
       "input": {
         "slot_a": {
-          "slot_id": 0,
-          "valid": true,
           "commit_seq": 1,
-          "durable_seq": 1
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
         },
         "slot_b": {
-          "slot_id": 1,
-          "valid": true,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 2,
+          "slot_id": 1,
+          "valid": true
         }
       },
       "expected": {
-        "selected": true,
-        "slot_id": 1,
         "commit_seq": 2,
-        "durable_seq": 2
+        "durable_seq": 2,
+        "selected": true,
+        "slot_id": 1
       }
     },
     {
@@ -141,42 +141,42 @@
       "op": "select_capsule",
       "input": {
         "slot_a": {
-          "slot_id": 0,
-          "valid": true,
           "commit_seq": 3,
-          "durable_seq": 2
+          "durable_seq": 2,
+          "slot_id": 0,
+          "valid": true
         },
         "slot_b": {
-          "slot_id": 1,
-          "valid": true,
           "commit_seq": 1,
-          "durable_seq": 1
+          "durable_seq": 1,
+          "slot_id": 1,
+          "valid": true
         }
       },
       "expected": {
-        "selected": true,
-        "slot_id": 0,
         "commit_seq": 3,
-        "durable_seq": 2
+        "durable_seq": 2,
+        "selected": true,
+        "slot_id": 0
       }
     },
     {
       "name": "cand_both_unreadable",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": false,
         "slot0": {
-          "status": "unreadable",
-          "slot_id": 0,
           "commit_seq": 0,
-          "durable_seq": 0
+          "durable_seq": 0,
+          "slot_id": 0,
+          "status": "unreadable"
         },
         "slot1": {
-          "status": "unreadable",
-          "slot_id": 1,
           "commit_seq": 0,
-          "durable_seq": 0
-        },
-        "meta_equal": false
+          "durable_seq": 0,
+          "slot_id": 1,
+          "status": "unreadable"
+        }
       },
       "expected": {
         "outcome": "rejected"
@@ -186,94 +186,94 @@
       "name": "cand_unreadable_and_valid",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": false,
         "slot0": {
-          "status": "unreadable",
-          "slot_id": 0,
           "commit_seq": 0,
-          "durable_seq": 0
+          "durable_seq": 0,
+          "slot_id": 0,
+          "status": "unreadable"
         },
         "slot1": {
-          "status": "valid",
-          "slot_id": 1,
           "commit_seq": 2,
-          "durable_seq": 2
-        },
-        "meta_equal": false
+          "durable_seq": 1,
+          "slot_id": 1,
+          "status": "valid"
+        }
       },
       "expected": {
-        "outcome": "selected",
-        "slot_id": 1,
         "commit_seq": 2,
-        "durable_seq": 2
+        "durable_seq": 1,
+        "outcome": "selected",
+        "slot_id": 1
       }
     },
     {
       "name": "cand_valid_ascending",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": false,
         "slot0": {
-          "status": "valid",
-          "slot_id": 0,
           "commit_seq": 1,
-          "durable_seq": 1
+          "durable_seq": 1,
+          "slot_id": 0,
+          "status": "valid"
         },
         "slot1": {
-          "status": "valid",
-          "slot_id": 1,
           "commit_seq": 3,
-          "durable_seq": 3
-        },
-        "meta_equal": false
+          "durable_seq": 2,
+          "slot_id": 1,
+          "status": "valid"
+        }
       },
       "expected": {
-        "outcome": "selected",
-        "slot_id": 1,
         "commit_seq": 3,
-        "durable_seq": 3
+        "durable_seq": 2,
+        "outcome": "selected",
+        "slot_id": 1
       }
     },
     {
       "name": "cand_valid_descending",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": false,
         "slot0": {
-          "status": "valid",
-          "slot_id": 0,
           "commit_seq": 3,
-          "durable_seq": 3
+          "durable_seq": 1,
+          "slot_id": 0,
+          "status": "valid"
         },
         "slot1": {
-          "status": "valid",
-          "slot_id": 1,
           "commit_seq": 2,
-          "durable_seq": 2
-        },
-        "meta_equal": false
+          "durable_seq": 2,
+          "slot_id": 1,
+          "status": "valid"
+        }
       },
       "expected": {
-        "outcome": "selected",
-        "slot_id": 0,
         "commit_seq": 3,
-        "durable_seq": 3
+        "durable_seq": 1,
+        "outcome": "selected",
+        "slot_id": 0
       }
     },
     {
       "name": "cand_equal_seq_divergent_meta_both_valid",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": false,
         "slot0": {
-          "status": "valid",
-          "slot_id": 0,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 1,
+          "slot_id": 0,
+          "status": "valid"
         },
         "slot1": {
-          "status": "valid",
-          "slot_id": 1,
           "commit_seq": 2,
-          "durable_seq": 2
-        },
-        "meta_equal": false
+          "durable_seq": 1,
+          "slot_id": 1,
+          "status": "valid"
+        }
       },
       "expected": {
         "outcome": "rejected"
@@ -283,19 +283,19 @@
       "name": "cand_equal_seq_divergent_meta_valid_invalid",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": false,
         "slot0": {
-          "status": "valid",
-          "slot_id": 0,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 1,
+          "slot_id": 0,
+          "status": "valid"
         },
         "slot1": {
-          "status": "invalid",
-          "slot_id": 1,
           "commit_seq": 2,
-          "durable_seq": 2
-        },
-        "meta_equal": false
+          "durable_seq": 1,
+          "slot_id": 1,
+          "status": "invalid"
+        }
       },
       "expected": {
         "outcome": "rejected"
@@ -305,69 +305,69 @@
       "name": "cand_equal_seq_identical_meta_both_valid",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": true,
         "slot0": {
-          "status": "valid",
-          "slot_id": 0,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 1,
+          "slot_id": 0,
+          "status": "valid"
         },
         "slot1": {
-          "status": "valid",
-          "slot_id": 1,
           "commit_seq": 2,
-          "durable_seq": 2
-        },
-        "meta_equal": true
+          "durable_seq": 1,
+          "slot_id": 1,
+          "status": "valid"
+        }
       },
       "expected": {
-        "outcome": "selected",
-        "slot_id": 0,
         "commit_seq": 2,
-        "durable_seq": 2
+        "durable_seq": 1,
+        "outcome": "selected",
+        "slot_id": 0
       }
     },
     {
       "name": "cand_equal_seq_identical_meta_slot0_invalid",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": true,
         "slot0": {
-          "status": "invalid",
-          "slot_id": 0,
           "commit_seq": 2,
-          "durable_seq": 2
+          "durable_seq": 1,
+          "slot_id": 0,
+          "status": "invalid"
         },
         "slot1": {
-          "status": "valid",
-          "slot_id": 1,
           "commit_seq": 2,
-          "durable_seq": 2
-        },
-        "meta_equal": true
+          "durable_seq": 1,
+          "slot_id": 1,
+          "status": "valid"
+        }
       },
       "expected": {
-        "outcome": "selected",
-        "slot_id": 1,
         "commit_seq": 2,
-        "durable_seq": 2
+        "durable_seq": 1,
+        "outcome": "selected",
+        "slot_id": 1
       }
     },
     {
       "name": "cand_cleanup_refused_higher_blocks_lower_valid",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": false,
         "slot0": {
-          "status": "cleanup_refused",
-          "slot_id": 0,
           "commit_seq": 3,
-          "durable_seq": 3
+          "durable_seq": 2,
+          "slot_id": 0,
+          "status": "cleanup_refused"
         },
         "slot1": {
-          "status": "valid",
-          "slot_id": 1,
           "commit_seq": 1,
-          "durable_seq": 1
-        },
-        "meta_equal": false
+          "durable_seq": 1,
+          "slot_id": 1,
+          "status": "valid"
+        }
       },
       "expected": {
         "outcome": "cleanup_refused"
@@ -377,19 +377,19 @@
       "name": "cand_cleanup_refused_lower_blocks_higher_valid",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": false,
         "slot0": {
-          "status": "valid",
-          "slot_id": 0,
           "commit_seq": 3,
-          "durable_seq": 3
+          "durable_seq": 2,
+          "slot_id": 0,
+          "status": "valid"
         },
         "slot1": {
-          "status": "cleanup_refused",
-          "slot_id": 1,
           "commit_seq": 1,
-          "durable_seq": 1
-        },
-        "meta_equal": false
+          "durable_seq": 1,
+          "slot_id": 1,
+          "status": "cleanup_refused"
+        }
       },
       "expected": {
         "outcome": "cleanup_refused"
@@ -399,19 +399,19 @@
       "name": "cand_unreadable_and_cleanup_refused",
       "op": "select_candidate_set",
       "input": {
+        "meta_equal": false,
         "slot0": {
-          "status": "unreadable",
-          "slot_id": 0,
           "commit_seq": 0,
-          "durable_seq": 0
+          "durable_seq": 0,
+          "slot_id": 0,
+          "status": "unreadable"
         },
         "slot1": {
-          "status": "cleanup_refused",
-          "slot_id": 1,
           "commit_seq": 2,
-          "durable_seq": 2
-        },
-        "meta_equal": false
+          "durable_seq": 1,
+          "slot_id": 1,
+          "status": "cleanup_refused"
+        }
       },
       "expected": {
         "outcome": "cleanup_refused"
@@ -479,84 +479,84 @@
       "name": "admit_legacy_skip_foreign_wal",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 0,
         "format_store_id": 0,
+        "root_store_id": 0,
         "wal_segments": [
           {
-            "wal_store_id": 1001,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 1001
           }
         ]
       },
       "expected": {
-        "outcome": "admitted",
-        "effective_store_id": 0
+        "effective_store_id": 0,
+        "outcome": "admitted"
       }
     },
     {
       "name": "admit_legacy_skip_corrupt_wal",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 0,
         "format_store_id": 0,
+        "root_store_id": 0,
         "wal_segments": [
           {
-            "wal_store_id": 1001,
-            "crc_valid": false
+            "crc_valid": false,
+            "wal_store_id": 1001
           }
         ]
       },
       "expected": {
-        "outcome": "admitted",
-        "effective_store_id": 0
+        "effective_store_id": 0,
+        "outcome": "admitted"
       }
     },
     {
       "name": "admit_root_zero_adopts_format_matching_wal",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 0,
         "format_store_id": 1001,
+        "root_store_id": 0,
         "wal_segments": [
           {
-            "wal_store_id": 1001,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 1001
           }
         ]
       },
       "expected": {
-        "outcome": "admitted",
-        "effective_store_id": 1001
+        "effective_store_id": 1001,
+        "outcome": "admitted"
       }
     },
     {
       "name": "admit_root_zero_adopts_format_unbound_wal",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 0,
         "format_store_id": 1001,
+        "root_store_id": 0,
         "wal_segments": [
           {
-            "wal_store_id": 0,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 0
           }
         ]
       },
       "expected": {
-        "outcome": "admitted",
-        "effective_store_id": 1001
+        "effective_store_id": 1001,
+        "outcome": "admitted"
       }
     },
     {
       "name": "admit_root_zero_adopts_format_rejects_foreign_wal",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 0,
         "format_store_id": 1001,
+        "root_store_id": 0,
         "wal_segments": [
           {
-            "wal_store_id": 2002,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 2002
           }
         ]
       },
@@ -568,12 +568,12 @@
       "name": "admit_root_zero_adopts_format_corrupt_wal",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 0,
         "format_store_id": 1001,
+        "root_store_id": 0,
         "wal_segments": [
           {
-            "wal_store_id": 2002,
-            "crc_valid": false
+            "crc_valid": false,
+            "wal_store_id": 2002
           }
         ]
       },
@@ -585,30 +585,30 @@
       "name": "admit_root_nonzero_format_zero_matching",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 1001,
         "format_store_id": 0,
+        "root_store_id": 1001,
         "wal_segments": [
           {
-            "wal_store_id": 1001,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 1001
           }
         ]
       },
       "expected": {
-        "outcome": "admitted",
-        "effective_store_id": 1001
+        "effective_store_id": 1001,
+        "outcome": "admitted"
       }
     },
     {
       "name": "admit_root_nonzero_format_zero_foreign",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 1001,
         "format_store_id": 0,
+        "root_store_id": 1001,
         "wal_segments": [
           {
-            "wal_store_id": 2002,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 2002
           }
         ]
       },
@@ -620,8 +620,8 @@
       "name": "admit_root_format_mismatch_empty_wal",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 1001,
         "format_store_id": 2002,
+        "root_store_id": 1001,
         "wal_segments": []
       },
       "expected": {
@@ -632,16 +632,16 @@
       "name": "admit_corrupt_wal_never_mismatch",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 1001,
         "format_store_id": 1001,
+        "root_store_id": 1001,
         "wal_segments": [
           {
-            "wal_store_id": 2002,
-            "crc_valid": false
+            "crc_valid": false,
+            "wal_store_id": 2002
           },
           {
-            "wal_store_id": 2002,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 2002
           }
         ]
       },
@@ -653,12 +653,12 @@
       "name": "admit_rebind_rejects_source_wal",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 2002,
         "format_store_id": 2002,
+        "root_store_id": 2002,
         "wal_segments": [
           {
-            "wal_store_id": 1001,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 1001
           }
         ]
       },
@@ -670,22 +670,22 @@
       "name": "admit_rebind_accepts_unbound_and_new_wal",
       "op": "admit_store_open",
       "input": {
-        "root_store_id": 2002,
         "format_store_id": 2002,
+        "root_store_id": 2002,
         "wal_segments": [
           {
-            "wal_store_id": 0,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 0
           },
           {
-            "wal_store_id": 2002,
-            "crc_valid": true
+            "crc_valid": true,
+            "wal_store_id": 2002
           }
         ]
       },
       "expected": {
-        "outcome": "admitted",
-        "effective_store_id": 2002
+        "effective_store_id": 2002,
+        "outcome": "admitted"
       }
     }
   ]

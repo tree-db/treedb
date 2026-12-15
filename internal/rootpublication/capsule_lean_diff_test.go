@@ -1,9 +1,11 @@
 package rootpublication
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -279,17 +281,47 @@ func TestSelectPrimaryCapsulesV6LeanDiff(t *testing.T) {
 	t.Logf("verified %d exhaustive SelectPrimaryCapsulesV6 cases against Lean oracle", checked)
 }
 
+func loadCapsuleStoreIDVectorsReadOnly(t *testing.T) []proofs.GoldenVector {
+	t.Helper()
+	path, err := proofs.DefaultVectorsPath("capsule_storeid")
+	if err != nil {
+		t.Fatalf("resolve capsule_storeid golden vector path: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read golden vector file %q: %v", path, err)
+	}
+	var fileData proofs.GoldenVectorFile
+	if err := json.Unmarshal(raw, &fileData); err != nil {
+		t.Fatalf("decode golden vector file %q: %v", path, err)
+	}
+	if fileData.Domain != "capsule_storeid" {
+		t.Fatalf("golden vector file %q domain mismatch: got %q, want %q", path, fileData.Domain, "capsule_storeid")
+	}
+	if len(fileData.Vectors) == 0 {
+		t.Fatalf("golden vector file %q contains no vectors", path)
+	}
+	for _, v := range fileData.Vectors {
+		if len(bytes.TrimSpace(v.Expected)) == 0 {
+			t.Fatalf("golden vector %q in %q is missing required 'expected' field", v.Name, path)
+		}
+	}
+	return fileData.Vectors
+}
+
 func TestSelectPrimaryCapsulesV6LeanMutationNegativeControls(t *testing.T) {
 	client := proofs.OpenOracle(t)
+	var cachedVectors []proofs.GoldenVector
+	if client == nil {
+		cachedVectors = loadCapsuleStoreIDVectorsReadOnly(t)
+	}
 
 	// Reference evaluator: live Lean oracle when available, else committed golden vectors.
 	evalRef := func(req leanSelectCapsuleReq) (leanSelectCapsuleResp, bool) {
 		if client != nil {
 			return callLeanSelectCapsule(t, client, req), true
 		}
-		vectors := proofs.CheckOrUpdateVectors(t, nil, "capsule_storeid", nil)
-		wantIn, _ := json.Marshal(req)
-		for _, v := range vectors {
+		for _, v := range cachedVectors {
 			if v.Op != "select_capsule" {
 				continue
 			}
@@ -301,8 +333,27 @@ func TestSelectPrimaryCapsulesV6LeanMutationNegativeControls(t *testing.T) {
 				}
 			}
 		}
-		_ = wantIn
 		return leanSelectCapsuleResp{}, false
+	}
+
+	caseFromReq := func(r leanSelectCapsuleReq) capsuleCase {
+		kindA := capsuleKindCorruptHeader
+		if r.SlotA.Valid {
+			kindA = capsuleKindValid
+		}
+		kindB := capsuleKindCorruptHeader
+		if r.SlotB.Valid {
+			kindB = capsuleKindValid
+		}
+		seqA := r.SlotA.CommitSeq
+		if seqA == 0 {
+			seqA = 1
+		}
+		seqB := r.SlotB.CommitSeq
+		if seqB == 0 {
+			seqB = 1
+		}
+		return capsuleCase{kindA: kindA, seqA: seqA, kindB: kindB, seqB: seqB}
 	}
 
 	// Mutation (a): buggy selector that accepts equal CommitSeq instead of failing closed.
@@ -336,22 +387,44 @@ func TestSelectPrimaryCapsulesV6LeanMutationNegativeControls(t *testing.T) {
 	if mutRespEq == refEq {
 		t.Fatalf("mutation negative control (a) failed: harness did not detect accepting equal CommitSeq (got %+v)", mutRespEq)
 	}
-	// Verify shrinker + scaffold generation on the detected mutation.
+	// Verify shrinker + scaffold generation on the detected mutation by re-evaluating
+	// both mutant and reference oracle on candidate shrunk inputs.
 	minEq := shrinkCapsuleReq(reqEq, func(r leanSelectCapsuleReq) bool {
-		if !r.SlotA.Valid || !r.SlotB.Valid || r.SlotA.CommitSeq != r.SlotB.CommitSeq {
+		if r.SlotA.CommitSeq == 0 || r.SlotB.CommitSeq == 0 {
 			return false
 		}
-		return true
+		ref, ok := evalRef(r)
+		if !ok {
+			return false
+		}
+		actualReq, mutResp := evalGoSelectCapsule(t, caseFromReq(r), mutAcceptEqual)
+		if actualReq != r {
+			return false
+		}
+		return mutResp != ref
 	})
 	if minEq.SlotA.CommitSeq != 1 || minEq.SlotB.CommitSeq != 1 {
 		t.Fatalf("expected shrunk equal-CommitSeq counterexample to reach seq=1, got %+v", minEq)
 	}
+	minRefEq, ok := evalRef(minEq)
+	if !ok {
+		t.Fatalf("reference oracle missing shrunk equal-CommitSeq vector %+v", minEq)
+	}
+	minActualReq, minMutRespEq := evalGoSelectCapsule(t, caseFromReq(minEq), mutAcceptEqual)
+	if minActualReq != minEq {
+		t.Fatalf("shrunk request mismatch: got %+v, want %+v", minActualReq, minEq)
+	}
+	if minMutRespEq == minRefEq {
+		t.Fatalf("shrunk equal-CommitSeq counterexample %+v no longer diverges from reference (got %+v)", minEq, minMutRespEq)
+	}
 	inJSON, _ := json.Marshal(minEq)
-	leanJSON, _ := json.Marshal(refEq)
-	goJSON, _ := json.Marshal(mutRespEq)
+	leanJSON, _ := json.Marshal(minRefEq)
+	goJSON, _ := json.Marshal(minMutRespEq)
 	scaffold := proofs.FormatCounterexampleScaffold("capsule_storeid", "select_capsule", inJSON, leanJSON, goJSON)
-	if len(scaffold) == 0 {
-		t.Fatalf("expected non-empty counterexample scaffold")
+	if !strings.Contains(scaffold, "-- input: "+string(inJSON)) ||
+		!strings.Contains(scaffold, "-- lean:  "+string(leanJSON)) ||
+		!strings.Contains(scaffold, "-- go:    "+string(goJSON)) {
+		t.Fatalf("counterexample scaffold did not reflect shrunk input and results:\n%s", scaffold)
 	}
 
 	// Mutation (b): buggy selector that selects older valid slot over newer valid slot.
@@ -392,7 +465,7 @@ func TestSelectPrimaryCapsulesV6LeanMutationNegativeControls(t *testing.T) {
 
 func TestSelectPrimaryCapsulesV6LeanGoldenVectors(t *testing.T) {
 	client := proofs.OpenOracle(t)
-	vectors := proofs.CheckOrUpdateVectors(t, client, "capsule_storeid", nil)
+	vectors := loadCapsuleStoreIDVectorsReadOnly(t)
 
 	matched := 0
 	for _, v := range vectors {
@@ -406,6 +479,11 @@ func TestSelectPrimaryCapsulesV6LeanGoldenVectors(t *testing.T) {
 		var want leanSelectCapsuleResp
 		if err := json.Unmarshal(v.Expected, &want); err != nil {
 			t.Fatalf("vector %q: decode expected: %v", v.Name, err)
+		}
+		if client != nil {
+			if leanGot := callLeanSelectCapsule(t, client, req); leanGot != want {
+				t.Fatalf("vector %q: live Lean oracle got %+v, want %+v (input=%s)", v.Name, leanGot, want, string(v.Input))
+			}
 		}
 
 		kindA := capsuleKindCorruptHeader
@@ -435,5 +513,3 @@ func TestSelectPrimaryCapsulesV6LeanGoldenVectors(t *testing.T) {
 	}
 	t.Logf("verified %d select_capsule golden vectors against real SelectPrimaryCapsulesV6 (live_lean=%v)", matched, client != nil)
 }
-
-var _ = fmt.Sprintf

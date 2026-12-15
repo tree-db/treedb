@@ -2,6 +2,7 @@ package memtable
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
 
 	"treedb.dev/internal/node"
@@ -261,13 +262,19 @@ func TestCOWPrebuiltBulkChunkedKeyStringsCliffAndParity(t *testing.T) {
 			t.Fatalf("precondition failed: cowAllocation(%d)=%d <= perKeyAdmitted=%d", totalKeyBytes, cowAllocation(totalKeyBytes), perKeyAdmitted)
 		}
 		// Confirm the 32 KiB slab packs the first 2183 keys (32,745B <= 32,752B)
-		// into a single arena and total allocations stay tiny (well under 25).
+		// into a single arena. On 64-bit, the 317 tail keys also pack into <=512B
+		// chunks (<= 25 total allocs); on 32-bit, AllocationCharge adds +16 above
+		// 128B so tail chunks fall back to per-key strings (<= 350 allocs vs 2500).
 		runEntries := make([]cowDeltaEntry, n)
 		allocs := testing.AllocsPerRun(5, func() {
 			cowPackChunkedKeyStrings(entries, runEntries, totalKeyBytes, perKeyAdmitted, perKeyAdmitted)
 		})
-		if bytesToStringZeroCopy && allocs > 25 {
-			t.Fatalf("cowPackChunkedKeyStrings allocs=%v want <= 25 (cliff step-back should pack 32KiB slab + ~10 small chunks)", allocs)
+		maxAllocs := 25.0
+		if strconv.IntSize < 64 {
+			maxAllocs = 350
+		}
+		if bytesToStringZeroCopy && allocs > maxAllocs {
+			t.Fatalf("cowPackChunkedKeyStrings allocs=%v want <= %v (intSize=%d; cliff step-back should pack 32KiB slab)", allocs, maxAllocs, strconv.IntSize)
 		}
 		for i := range wantKeys {
 			if runEntries[i].key != wantKeys[i] {

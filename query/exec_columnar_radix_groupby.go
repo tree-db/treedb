@@ -36,10 +36,21 @@ const (
 )
 
 type radixIntKeySource struct {
-	colSlot      int
-	isExtract    bool
-	extractField extractFieldKind
-	isStrExtract bool // true if source column is string (e.g. ClickBench EventTime)
+	colSlot        int
+	isExtract      bool
+	extractField   extractFieldKind
+	isStrExtract   bool // true if source column is string (e.g. ClickBench EventTime)
+	isDateTrunc    bool
+	dateTruncUnit  dateTruncUnit
+	isStrDateTrunc bool // true if source column is string (e.g. ClickBench EventTime)
+}
+
+func (s radixIntKeySource) isComputed() bool {
+	return s.isExtract || s.isDateTrunc
+}
+
+func (s radixIntKeySource) isStrComputed() bool {
+	return s.isStrExtract || s.isStrDateTrunc
 }
 
 type radixAggInput struct {
@@ -86,6 +97,7 @@ type radixGroupByPlan struct {
 	strKeySlot            int
 	origKeyRole           []uint8 // 0=int0, 1=int1, 2=str, 3=derived(int0); length == len(cp.groupKeys)
 	hasDerivedKeys        bool
+	hasDateTruncKey       bool
 	derivedKeysInfallible bool
 	derivedSafeMin        int64
 	derivedSafeMax        int64
@@ -233,6 +245,11 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 				preProjCost[pp.slotIdx] = cost
 				continue
 			}
+			if _, ok := matchRadixDateTruncExpr(resolved, nCols, colValid, colTypes); ok {
+				preProjBySlot[pp.slotIdx] = resolved
+				preProjCost[pp.slotIdx] = cost
+				continue
+			}
 			if cp.opts.NullSemantics == NullSemanticsSQL {
 				if baseSlot, ok := matchRadixSingleIntDerivedExpr(resolved, nCols, colValid, colTypes); ok {
 					preProjBySlot[pp.slotIdx] = resolved
@@ -331,6 +348,17 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 			plan.intKeys[idx] = ext
 			plan.origKeyRole[i] = uint8(idx)
 			plan.numIntKeys++
+			continue
+		}
+		if dt, ok := matchRadixDateTruncExpr(ke, nCols, colValid, colTypes); ok {
+			if plan.numIntKeys >= 2 {
+				return nil, false
+			}
+			idx := plan.numIntKeys
+			plan.intKeys[idx] = dt
+			plan.origKeyRole[i] = uint8(idx)
+			plan.numIntKeys++
+			plan.hasDateTruncKey = true
 			continue
 		}
 		return nil, false
@@ -641,6 +669,44 @@ func matchRadixExtractIntExpr(
 			isExtract:    true,
 			extractField: ce.extractField,
 			isStrExtract: false,
+		}, true
+	}
+	return radixIntKeySource{}, false
+}
+
+func matchRadixDateTruncExpr(
+	ce *CompiledExpr,
+	nCols int,
+	colValid []bool,
+	colTypes []collections.ColumnStoreValueType,
+) (radixIntKeySource, bool) {
+	if ce == nil || ce.kind != ExprFunc || ce.fn != fnDateTrunc || len(ce.args) != 2 {
+		return radixIntKeySource{}, false
+	}
+	if ce.dateUnit < dateUnitSecond || ce.dateUnit > dateUnitYear {
+		return radixIntKeySource{}, false
+	}
+	arg := ce.args[1]
+	if arg == nil || arg.kind != ExprFieldRef || arg.slotIdx < 0 || arg.slotIdx >= nCols || len(arg.subPath) != 0 || !colValid[arg.slotIdx] {
+		return radixIntKeySource{}, false
+	}
+	vt := colTypes[arg.slotIdx]
+	if vt == collections.ColumnStoreValueString {
+		return radixIntKeySource{
+			colSlot:        arg.slotIdx,
+			isDateTrunc:    true,
+			dateTruncUnit:  ce.dateUnit,
+			isStrDateTrunc: true,
+		}, true
+	}
+	// Exclude ColumnStoreValueUint64 because values > math.MaxInt64 map to NULL
+	// under parseTimestampValue whereas ProjectedColumnInt64 wraps them to negative int64.
+	if isRadixIntColumnType(vt) && vt != collections.ColumnStoreValueUint64 {
+		return radixIntKeySource{
+			colSlot:        arg.slotIdx,
+			isDateTrunc:    true,
+			dateTruncUnit:  ce.dateUnit,
+			isStrDateTrunc: false,
 		}, true
 	}
 	return radixIntKeySource{}, false
@@ -1170,6 +1236,210 @@ func evalRadixExtractInt64(field extractFieldKind, sec int64) (int64, bool) {
 		return v.I64, false
 	}
 	return 0, true
+}
+
+const (
+	radixDateTruncMinUnix int64 = -62167219200 // 0000-01-01 00:00:00 UTC
+	radixDateTruncMaxUnix int64 = 253402300799 // 9999-12-31 23:59:59 UTC
+)
+
+// civilDaysFromYMD returns days since 1970-01-01 (Unix epoch) for proleptic
+// Gregorian date (y, m, d) with y in [0, 9999], m in [1, 12], d in [1, 31].
+func civilDaysFromYMD(y, m, d int) int64 {
+	if m <= 2 {
+		y--
+	}
+	var era int
+	if y >= 0 {
+		era = y / 400
+	} else {
+		era = (y - 399) / 400
+	}
+	yoe := y - era*400
+	var mp int
+	if m > 2 {
+		mp = m - 3
+	} else {
+		mp = m + 9
+	}
+	doy := (153*mp+2)/5 + d - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return int64(era)*146097 + int64(doe) - 719468
+}
+
+// civilYMDFromDays converts days since 1970-01-01 to proleptic Gregorian (y, m, d).
+func civilYMDFromDays(z int64) (y, m, d int) {
+	z += 719468
+	var era int64
+	if z >= 0 {
+		era = z / 146097
+	} else {
+		era = (z - 146096) / 146097
+	}
+	doe := uint64(z - era*146097)
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	y64 := int64(yoe) + era*400
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	d = int(doy - (153*mp+2)/5 + 1)
+	if mp < 10 {
+		m = int(mp) + 3
+	} else {
+		m = int(mp) - 9
+	}
+	if m <= 2 {
+		y64++
+	}
+	return int(y64), m, d
+}
+
+// evalRadixDateTruncBytes mirrors CompiledExpr.evalDateTrunc for standard
+// space-separated 4-digit-year ASCII timestamps ("YYYY-MM-DD HH:MM:SS...") and
+// ASCII dates ("YYYY-MM-DD"). Returns ok=false for 'T' separators or any
+// non-standard/invalid non-empty input so callers fall back to evalDateTrunc
+// with 100% bit-for-bit parity.
+func evalRadixDateTruncBytes(unit dateTruncUnit, b []byte) (sec int64, isNull bool, ok bool) {
+	if len(b) == 0 {
+		return 0, true, true
+	}
+	if y, mo, d, h, mi, s, sep, parsed := parseASCIIDateTimePrefix(b); parsed {
+		if sep != ' ' {
+			return 0, false, false
+		}
+		switch unit {
+		case dateUnitSecond:
+			return civilDaysFromYMD(y, mo, d)*86400 + int64(h*3600+mi*60+s), false, true
+		case dateUnitMinute:
+			return civilDaysFromYMD(y, mo, d)*86400 + int64(h*3600+mi*60), false, true
+		case dateUnitHour:
+			return civilDaysFromYMD(y, mo, d)*86400 + int64(h*3600), false, true
+		case dateUnitDay:
+			return civilDaysFromYMD(y, mo, d) * 86400, false, true
+		case dateUnitMonth:
+			return civilDaysFromYMD(y, mo, 1) * 86400, false, true
+		case dateUnitYear:
+			return civilDaysFromYMD(y, 1, 1) * 86400, false, true
+		default:
+			return 0, false, false
+		}
+	}
+	if y, mo, d, parsed := parseASCIIDate(b); parsed {
+		switch unit {
+		case dateUnitSecond, dateUnitMinute, dateUnitHour, dateUnitDay:
+			return civilDaysFromYMD(y, mo, d) * 86400, false, true
+		case dateUnitMonth:
+			return civilDaysFromYMD(y, mo, 1) * 86400, false, true
+		case dateUnitYear:
+			return civilDaysFromYMD(y, 1, 1) * 86400, false, true
+		default:
+			return 0, false, false
+		}
+	}
+	return 0, false, false
+}
+
+// evalRadixDateTruncInt64 mirrors CompiledExpr.evalDateTrunc for UTC Unix-second
+// int64 inputs in [0000-01-01 00:00:00, 9999-12-31 23:59:59]. Returns ok=false
+// for out-of-range years where lexicographical order diverges from chronological order.
+func evalRadixDateTruncInt64(unit dateTruncUnit, sec int64) (int64, bool) {
+	if sec < radixDateTruncMinUnix || sec > radixDateTruncMaxUnix {
+		return 0, false
+	}
+	switch unit {
+	case dateUnitSecond:
+		return sec, true
+	case dateUnitMinute:
+		rem := sec % 60
+		if rem < 0 {
+			rem += 60
+		}
+		return sec - rem, true
+	case dateUnitHour:
+		rem := sec % 3600
+		if rem < 0 {
+			rem += 3600
+		}
+		return sec - rem, true
+	case dateUnitDay:
+		rem := sec % 86400
+		if rem < 0 {
+			rem += 86400
+		}
+		return sec - rem, true
+	case dateUnitMonth:
+		rem := sec % 86400
+		if rem < 0 {
+			rem += 86400
+		}
+		days := (sec - rem) / 86400
+		y, m, _ := civilYMDFromDays(days)
+		return civilDaysFromYMD(y, m, 1) * 86400, true
+	case dateUnitYear:
+		rem := sec % 86400
+		if rem < 0 {
+			rem += 86400
+		}
+		days := (sec - rem) / 86400
+		y, _, _ := civilYMDFromDays(days)
+		return civilDaysFromYMD(y, 1, 1) * 86400, true
+	default:
+		return 0, false
+	}
+}
+
+func writeDateTruncUnix19(dst []byte, sec int64) {
+	rem := sec % 86400
+	if rem < 0 {
+		rem += 86400
+	}
+	days := (sec - rem) / 86400
+	y, mo, d := civilYMDFromDays(days)
+	sod := int(rem)
+	h := sod / 3600
+	sod -= h * 3600
+	mi := sod / 60
+	s := sod - mi*60
+
+	dst[0] = byte('0' + y/1000)
+	dst[1] = byte('0' + (y/100)%10)
+	dst[2] = byte('0' + (y/10)%10)
+	dst[3] = byte('0' + y%10)
+	dst[4] = '-'
+	dst[5] = byte('0' + mo/10)
+	dst[6] = byte('0' + mo%10)
+	dst[7] = '-'
+	dst[8] = byte('0' + d/10)
+	dst[9] = byte('0' + d%10)
+	dst[10] = ' '
+	dst[11] = byte('0' + h/10)
+	dst[12] = byte('0' + h%10)
+	dst[13] = ':'
+	dst[14] = byte('0' + mi/10)
+	dst[15] = byte('0' + mi%10)
+	dst[16] = ':'
+	dst[17] = byte('0' + s/10)
+	dst[18] = byte('0' + s%10)
+}
+
+func formatRadixDateTruncUnix(sec int64, arena *ByteArena, clone bool) (Value, error) {
+	if clone || arena == nil {
+		var buf [19]byte
+		writeDateTruncUnix19(buf[:], sec)
+		return StringValue(string(buf[:])), nil
+	}
+	dst, err := arena.Alloc(19)
+	if err != nil {
+		return Value{}, err
+	}
+	writeDateTruncUnix19(dst, sec)
+	return StringBytesValue(dst), nil
+}
+
+func materializeRadixIntKeyVal(k int64, isDateTrunc bool, cloneStrings bool, arena *ByteArena) (Value, error) {
+	if !isDateTrunc {
+		return Int64Value(k), nil
+	}
+	return formatRadixDateTruncUnix(k, arena, cloneStrings)
 }
 
 // ---------------------------------------------------------------------------
@@ -8243,20 +8513,27 @@ func (t *radixPartTable) validateDerivedKeys(ctx context.Context, arena *ByteAre
 func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool, arena *ByteArena) error {
 	p := t.plan
 	var k0Val, k1Val, strVal Value
+	var err error
 	switch p.shape {
 	case radixShapeInt64:
 		if p.useFlatI64Table() {
 			if entryIdx == len(t.flatI64) {
 				k0Val = NullValue()
 			} else {
-				k0Val = Int64Value(t.flatI64[entryIdx].key)
+				k0Val, err = materializeRadixIntKeyVal(t.flatI64[entryIdx].key, p.intKeys[0].isDateTrunc, cloneStrings, arena)
+				if err != nil {
+					return err
+				}
 			}
 		} else {
 			e := &t.entI64[entryIdx]
 			if e.isNull != 0 {
 				k0Val = NullValue()
 			} else {
-				k0Val = Int64Value(e.key)
+				k0Val, err = materializeRadixIntKeyVal(e.key, p.intKeys[0].isDateTrunc, cloneStrings, arena)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	case radixShapeInt64Pair:
@@ -8264,12 +8541,18 @@ func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool,
 		if e.nullMask&1 != 0 {
 			k0Val = NullValue()
 		} else {
-			k0Val = Int64Value(e.k0)
+			k0Val, err = materializeRadixIntKeyVal(e.k0, p.intKeys[0].isDateTrunc, cloneStrings, arena)
+			if err != nil {
+				return err
+			}
 		}
 		if e.nullMask&2 != 0 {
 			k1Val = NullValue()
 		} else {
-			k1Val = Int64Value(e.k1)
+			k1Val, err = materializeRadixIntKeyVal(e.k1, p.intKeys[1].isDateTrunc, cloneStrings, arena)
+			if err != nil {
+				return err
+			}
 		}
 	case radixShapeString:
 		e := &t.entStr[entryIdx]
@@ -8288,7 +8571,10 @@ func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool,
 		if e.nullMask&1 != 0 {
 			k0Val = NullValue()
 		} else {
-			k0Val = Int64Value(e.k0)
+			k0Val, err = materializeRadixIntKeyVal(e.k0, p.intKeys[0].isDateTrunc, cloneStrings, arena)
+			if err != nil {
+				return err
+			}
 		}
 		if e.nullMask&2 != 0 {
 			strVal = NullValue()
@@ -8305,12 +8591,18 @@ func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool,
 		if e.nullMask&1 != 0 {
 			k0Val = NullValue()
 		} else {
-			k0Val = Int64Value(e.k0)
+			k0Val, err = materializeRadixIntKeyVal(e.k0, p.intKeys[0].isDateTrunc, cloneStrings, arena)
+			if err != nil {
+				return err
+			}
 		}
 		if e.nullMask&2 != 0 {
 			k1Val = NullValue()
 		} else {
-			k1Val = Int64Value(e.k1)
+			k1Val, err = materializeRadixIntKeyVal(e.k1, p.intKeys[1].isDateTrunc, cloneStrings, arena)
+			if err != nil {
+				return err
+			}
 		}
 		if e.nullMask&4 != 0 {
 			strVal = NullValue()
@@ -8358,7 +8650,7 @@ func (t *radixPartTable) fillTuple(entryIdx int, dst []Value, cloneStrings bool,
 func (t *radixPartTable) materializeEntryOwned(entryIdx int, arena *ByteArena) ([]Value, error) {
 	row := make([]Value, len(t.plan.origKeyRole)+len(t.plan.aggs))
 	err := t.fillTuple(entryIdx, row, true, arena)
-	if arena != nil && t.plan.hasDerivedKeys {
+	if arena != nil && (t.plan.hasDerivedKeys || t.plan.hasDateTruncKey) {
 		arena.Reset()
 	}
 	if err != nil {
@@ -8401,25 +8693,25 @@ func (t *radixPartTable) readSlotValue(entryIdx, slot int, arena *ByteArena) (Va
 			if entryIdx == len(t.flatI64) {
 				return NullValue(), nil
 			}
-			return Int64Value(t.flatI64[entryIdx].key), nil
+			return materializeRadixIntKeyVal(t.flatI64[entryIdx].key, p.intKeys[0].isDateTrunc, false, arena)
 		}
 		e := &t.entI64[entryIdx]
 		if e.isNull != 0 {
 			return NullValue(), nil
 		}
-		return Int64Value(e.key), nil
+		return materializeRadixIntKeyVal(e.key, p.intKeys[0].isDateTrunc, false, arena)
 	case radixShapeInt64Pair:
 		e := &t.entPair[entryIdx]
 		if role == 0 {
 			if e.nullMask&1 != 0 {
 				return NullValue(), nil
 			}
-			return Int64Value(e.k0), nil
+			return materializeRadixIntKeyVal(e.k0, p.intKeys[0].isDateTrunc, false, arena)
 		}
 		if e.nullMask&2 != 0 {
 			return NullValue(), nil
 		}
-		return Int64Value(e.k1), nil
+		return materializeRadixIntKeyVal(e.k1, p.intKeys[1].isDateTrunc, false, arena)
 	case radixShapeString:
 		e := &t.entStr[entryIdx]
 		if e.isNull != 0 {
@@ -8432,7 +8724,7 @@ func (t *radixPartTable) readSlotValue(entryIdx, slot int, arena *ByteArena) (Va
 			if e.nullMask&1 != 0 {
 				return NullValue(), nil
 			}
-			return Int64Value(e.k0), nil
+			return materializeRadixIntKeyVal(e.k0, p.intKeys[0].isDateTrunc, false, arena)
 		}
 		if e.nullMask&2 != 0 {
 			return NullValue(), nil
@@ -8445,12 +8737,12 @@ func (t *radixPartTable) readSlotValue(entryIdx, slot int, arena *ByteArena) (Va
 			if e.nullMask&1 != 0 {
 				return NullValue(), nil
 			}
-			return Int64Value(e.k0), nil
+			return materializeRadixIntKeyVal(e.k0, p.intKeys[0].isDateTrunc, false, arena)
 		case 1:
 			if e.nullMask&2 != 0 {
 				return NullValue(), nil
 			}
-			return Int64Value(e.k1), nil
+			return materializeRadixIntKeyVal(e.k1, p.intKeys[1].isDateTrunc, false, arena)
 		default:
 			if e.nullMask&4 != 0 {
 				return NullValue(), nil
@@ -9725,6 +10017,8 @@ func (c *radixPhase2Collector) harvestTable(
 			pruneAggMinMaxFloat
 			pruneKeyInt0
 			pruneKeyInt1
+			pruneKeyDateTrunc0
+			pruneKeyDateTrunc1
 			pruneKeyStr
 		)
 		var (
@@ -9785,9 +10079,17 @@ func (c *radixPhase2Collector) harvestTable(
 				} else if slot >= 0 && slot < numKeys {
 					switch tbl.plan.origKeyRole[slot] {
 					case radixKeyRoleInt0:
-						pruneKind = pruneKeyInt0
+						if tbl.plan.intKeys[0].isDateTrunc {
+							pruneKind = pruneKeyDateTrunc0
+						} else {
+							pruneKind = pruneKeyInt0
+						}
 					case radixKeyRoleInt1:
-						pruneKind = pruneKeyInt1
+						if tbl.plan.intKeys[1].isDateTrunc {
+							pruneKind = pruneKeyDateTrunc1
+						} else {
+							pruneKind = pruneKeyInt1
+						}
 					case radixKeyRoleStr:
 						pruneKind = pruneKeyStr
 					default:
@@ -9800,23 +10102,32 @@ func (c *radixPhase2Collector) harvestTable(
 		// Scalar-hoisted effective Top-K threshold combining the local heap root
 		// (when full) and the monotonic cross-partition global Top-K bound.
 		var (
-			threshActive  bool
-			threshKind    ValueKind
-			threshI64     int64
-			threshF64     float64
-			threshStr     string
-			threshPruneEq bool
-			hasIntCut     bool
-			intCut        int64
-			sem           = cp.opts.NullSemantics
+			threshActive       bool
+			threshKind         ValueKind
+			threshI64          int64
+			threshF64          float64
+			threshStr          string
+			threshPruneEq      bool
+			hasIntCut          bool
+			intCut             int64
+			hasDateTruncThresh bool
+			threshDateTruncI64 int64
+			sem                = cp.opts.NullSemantics
 		)
 		setThresh := func(k Value, pruneEq bool) {
 			threshActive = true
 			threshKind = k.Kind
 			threshI64 = k.I64
 			threshF64 = k.F64
+			hasDateTruncThresh = false
 			if k.Kind == KindString {
 				threshStr = k.AsString()
+				if pruneKind == pruneKeyDateTrunc0 || pruneKind == pruneKeyDateTrunc1 {
+					if sec, isNull, ok := evalRadixDateTruncBytes(dateUnitSecond, []byte(threshStr)); ok && !isNull {
+						threshDateTruncI64 = sec
+						hasDateTruncThresh = true
+					}
+				}
 			} else {
 				threshStr = ""
 			}
@@ -9901,6 +10212,24 @@ func (c *radixPhase2Collector) harvestTable(
 					return f < threshF64 || (threshPruneEq && f == threshF64)
 				}
 				return f > threshF64 || (threshPruneEq && f == threshF64)
+			}
+			return false
+		}
+		pruneDateTruncInt64 := func(v int64, isNull bool) bool {
+			if isNull {
+				if threshKind == KindNull {
+					return threshPruneEq
+				}
+				return ob0NullsLast
+			}
+			if threshKind == KindNull {
+				return !ob0NullsLast
+			}
+			if hasDateTruncThresh {
+				if ob0Desc {
+					return v < threshDateTruncI64 || (threshPruneEq && v == threshDateTruncI64)
+				}
+				return v > threshDateTruncI64 || (threshPruneEq && v == threshDateTruncI64)
 			}
 			return false
 		}
@@ -10225,6 +10554,52 @@ func (c *radixPhase2Collector) harvestTable(
 							continue
 						}
 					}
+				case pruneKeyDateTrunc0:
+					switch tbl.plan.shape {
+					case radixShapeInt64:
+						if useFlatI64 {
+							if i == flatLen {
+								if pruneDateTruncInt64(0, true) {
+									continue
+								}
+							} else if pruneDateTruncInt64(flat[i].key, false) {
+								continue
+							}
+						} else {
+							e := &tbl.entI64[i]
+							if pruneDateTruncInt64(e.key, e.isNull != 0) {
+								continue
+							}
+						}
+					case radixShapeInt64Pair:
+						e := &tbl.entPair[i]
+						if pruneDateTruncInt64(e.k0, e.nullMask&1 != 0) {
+							continue
+						}
+					case radixShapeInt64String:
+						e := &tbl.entI64Str[i]
+						if pruneDateTruncInt64(e.k0, e.nullMask&1 != 0) {
+							continue
+						}
+					case radixShapeInt64Int64String:
+						e := &tbl.entI64I64Str[i]
+						if pruneDateTruncInt64(e.k0, e.nullMask&1 != 0) {
+							continue
+						}
+					}
+				case pruneKeyDateTrunc1:
+					switch tbl.plan.shape {
+					case radixShapeInt64Pair:
+						e := &tbl.entPair[i]
+						if pruneDateTruncInt64(e.k1, e.nullMask&2 != 0) {
+							continue
+						}
+					case radixShapeInt64Int64String:
+						e := &tbl.entI64I64Str[i]
+						if pruneDateTruncInt64(e.k1, e.nullMask&2 != 0) {
+							continue
+						}
+					}
 				case pruneKeyStr:
 					switch tbl.plan.shape {
 					case radixShapeString:
@@ -10312,7 +10687,7 @@ func (c *radixPhase2Collector) harvestTable(
 					owned[oi] = CloneValueOwned(keyScratch[oi])
 					kb += ValueApproxBytes(owned[oi])
 				}
-				if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys {
+				if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey {
 					scratch.RowArena.Reset()
 				}
 				lhMem += kb
@@ -10341,7 +10716,7 @@ func (c *radixPhase2Collector) harvestTable(
 					owned[oi] = CloneValueOwned(keyScratch[oi])
 					newKB += ValueApproxBytes(owned[oi])
 				}
-				if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys {
+				if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey {
 					scratch.RowArena.Reset()
 				}
 				lhMem += newKB - lh[0].keyBytes
@@ -10369,7 +10744,7 @@ func (c *radixPhase2Collector) harvestTable(
 				if pruneKind != pruneNone {
 					refreshThresh(c.globalBound.Load())
 				}
-			} else if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys {
+			} else if !allDirectOrder || cp.havingExpr != nil || tbl.plan.hasDerivedKeys || tbl.plan.hasDateTruncKey {
 				scratch.RowArena.Reset()
 			}
 		}
@@ -10495,8 +10870,8 @@ func batchMatchesRadixPlan(batch *collections.ProjectedColumnBatch, plan *radixG
 			return false
 		}
 		c := &batch.Columns[src.colSlot]
-		if src.isExtract {
-			if src.isStrExtract {
+		if src.isComputed() {
+			if src.isStrComputed() {
 				if !stringColReady(c, n) {
 					return false
 				}
@@ -10571,18 +10946,22 @@ func stringColReady(c *collections.ProjectedColumnSlice, n int) bool {
 }
 
 type radixHoistedIntKey struct {
-	int64s       []int64
-	valid        []bool
-	missing      []bool
-	dictCodes    []int64
-	lutVals      []int64
-	lutNulls     []uint8
-	strings      []string
-	extractField extractFieldKind
-	hasNull      bool
-	isExtract    bool
-	hasLUT       bool
-	isStrExtract bool
+	int64s         []int64
+	valid          []bool
+	missing        []bool
+	dictCodes      []int64
+	lutVals        []int64
+	lutNulls       []uint8
+	strings        []string
+	extractField   extractFieldKind
+	dateTruncUnit  dateTruncUnit
+	hasNull        bool
+	isExtract      bool
+	isDateTrunc    bool
+	hasLUT         bool
+	isStrExtract   bool
+	isStrDateTrunc bool
+	fallback       bool
 }
 
 func hoistRadixIntKey(
@@ -10593,23 +10972,26 @@ func hoistRadixIntKey(
 	lutNulls []uint8,
 ) radixHoistedIntKey {
 	return radixHoistedIntKey{
-		int64s:       c.Int64s,
-		valid:        c.Valid,
-		missing:      c.Missing,
-		dictCodes:    c.DictCodes,
-		lutVals:      lutVals,
-		lutNulls:     lutNulls,
-		strings:      c.Strings,
-		extractField: src.extractField,
-		hasNull:      c.Valid != nil || c.Missing != nil,
-		isExtract:    src.isExtract,
-		hasLUT:       hasLUT,
-		isStrExtract: src.isStrExtract,
+		int64s:         c.Int64s,
+		valid:          c.Valid,
+		missing:        c.Missing,
+		dictCodes:      c.DictCodes,
+		lutVals:        lutVals,
+		lutNulls:       lutNulls,
+		strings:        c.Strings,
+		extractField:   src.extractField,
+		dateTruncUnit:  src.dateTruncUnit,
+		hasNull:        c.Valid != nil || c.Missing != nil,
+		isExtract:      src.isExtract,
+		isDateTrunc:    src.isDateTrunc,
+		hasLUT:         hasLUT,
+		isStrExtract:   src.isStrExtract,
+		isStrDateTrunc: src.isStrDateTrunc,
 	}
 }
 
 func (k *radixHoistedIntKey) read(r int) (int64, bool) {
-	if !k.hasNull && !k.isExtract {
+	if !k.hasNull && !k.isExtract && !k.isDateTrunc {
 		return k.int64s[r], false
 	}
 	return k.readSlow(r)
@@ -10619,15 +11001,31 @@ func (k *radixHoistedIntKey) readSlow(r int) (int64, bool) {
 	if k.hasNull && ((k.missing != nil && k.missing[r]) || (k.valid != nil && !k.valid[r])) {
 		return 0, true
 	}
-	if !k.isExtract {
+	if !k.isExtract && !k.isDateTrunc {
 		return k.int64s[r], false
 	}
 	if k.hasLUT {
 		code := k.dictCodes[r]
-		if uint32(code) >= uint32(len(k.lutVals)) || k.lutNulls[code] != 0 {
+		if uint64(code) >= uint64(len(k.lutVals)) || k.lutNulls[code] != 0 {
 			return 0, true
 		}
 		return k.lutVals[code], false
+	}
+	if k.isDateTrunc {
+		if k.isStrDateTrunc {
+			v, isNull, ok := evalRadixDateTruncBytes(k.dateTruncUnit, []byte(k.strings[r]))
+			if !ok {
+				k.fallback = true
+				return 0, true
+			}
+			return v, isNull
+		}
+		v, ok := evalRadixDateTruncInt64(k.dateTruncUnit, k.int64s[r])
+		if !ok {
+			k.fallback = true
+			return 0, true
+		}
+		return v, false
 	}
 	if k.isStrExtract {
 		return evalRadixExtractBytes(k.extractField, []byte(k.strings[r]))
@@ -10919,6 +11317,73 @@ func prepareExtractLUT(c *collections.ProjectedColumnSlice, field extractFieldKi
 	return true
 }
 
+// prepareDateTruncLUT precomputes DATE_TRUNC(unit, dict[code]) as UTC Unix
+// seconds once per part when the source column is dictionary-encoded (Q42
+// EventTime). Returns (false, true) when the column is not dictionary-encoded,
+// and (false, false) when any entry uses a 'T' separator or non-standard/invalid
+// format so the caller falls back cleanly with 100% bit-exact evalDateTrunc parity.
+func prepareDateTruncLUT(c *collections.ProjectedColumnSlice, unit dateTruncUnit, vals *[]int64, nulls *[]uint8) (hasLUT bool, ok bool) {
+	if c.Kind != collections.ProjectedColumnString {
+		return false, true
+	}
+	dictLen := radixDictLen(c)
+	if dictLen == 0 {
+		return false, true
+	}
+	if cap(*vals) < dictLen {
+		*vals = make([]int64, dictLen)
+		*nulls = make([]uint8, dictLen)
+	} else {
+		*vals = (*vals)[:dictLen]
+		*nulls = (*nulls)[:dictLen]
+	}
+	vs := *vals
+	ns := *nulls
+	if c.DictBytes != nil {
+		for ci, b := range c.DictBytes {
+			v, isNull, valid := evalRadixDateTruncBytes(unit, b)
+			if !valid {
+				return false, false
+			}
+			vs[ci] = v
+			if isNull {
+				ns[ci] = 1
+			} else {
+				ns[ci] = 0
+			}
+		}
+	} else if len(c.DictOffsets) > 1 {
+		arena := c.DictArena
+		offs := c.DictOffsets
+		for ci := 0; ci < dictLen; ci++ {
+			v, isNull, valid := evalRadixDateTruncBytes(unit, arena[offs[ci]:offs[ci+1]])
+			if !valid {
+				return false, false
+			}
+			vs[ci] = v
+			if isNull {
+				ns[ci] = 1
+			} else {
+				ns[ci] = 0
+			}
+		}
+	} else {
+		for ci, s := range c.Dict {
+			v, isNull, valid := evalRadixDateTruncBytes(unit, []byte(s))
+			if !valid {
+				return false, false
+			}
+			vs[ci] = v
+			if isNull {
+				ns[ci] = 1
+			} else {
+				ns[ci] = 0
+			}
+		}
+	}
+	return true, true
+}
+
 func (w *radixPhase1Worker) handleFlatI64PreAggNewKey(
 	ctx context.Context,
 	store *radixSpillStore,
@@ -11178,6 +11643,191 @@ func (cp *CompiledPlan) tryLocalPreAggDenseFlatI64(
 	return true, 0, nil, nil
 }
 
+// tryLocalPreAggDenseLUTFlatI64 is the dictionary-LUT counterpart of
+// tryLocalPreAggDenseFlatI64 for single-key EXTRACT/DATE_TRUNC + COUNT(*)
+// queries over non-null dictionary-encoded timestamp columns (e.g. ClickBench Q42).
+func (cp *CompiledPlan) tryLocalPreAggDenseLUTFlatI64(
+	ctx context.Context,
+	codes []int64,
+	lutVals []int64,
+	batchRows int,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	filtered bool,
+	matched []int,
+) (done bool, startRow int, remMatched []int, err error) {
+	n := batchRows
+	if filtered {
+		n = len(matched)
+	}
+	if n == 0 {
+		return true, 0, nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, 0, nil, err
+	}
+	uLut := uint64(len(lutVals))
+	if uLut == 0 {
+		return false, 0, matched, nil
+	}
+
+	lp := w.localPreAgg
+	tbl := lp.flatI64
+	tblBase := unsafe.Pointer(unsafe.SliceData(tbl))
+	mask := lp.flatMask
+	const slotSize = unsafe.Sizeof(radixFlatI64Slot{})
+
+	earlyCheck := lp.earlyCheck
+	maxEntries := lp.maxEntries
+	nonNullCount := lp.flatNonNullCount
+	count := lp.count
+	windowRows := lp.windowRows
+	earlyChecked := lp.earlyChecked
+
+	var firstCode uint64
+	if filtered {
+		firstCode = uint64(codes[matched[0]])
+	} else {
+		firstCode = uint64(codes[0])
+	}
+	if firstCode >= uLut {
+		return false, 0, matched, nil
+	}
+	prevKey := lutVals[firstCode]
+	var prevCount uint64 = 1
+
+	flushRun := func(k int64, cnt uint64) (bailed bool, herr error) {
+		slot := fmix64(uint64(k)) & mask
+		isNew := false
+		for {
+			s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+			c := s.count
+			if c == 0 {
+				s.key = k
+				s.count = cnt
+				nonNullCount++
+				count++
+				isNew = true
+				break
+			}
+			if s.key == k {
+				s.count = c + cnt
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+		windowRows += int(cnt)
+		if isNew && ((!earlyChecked && count == earlyCheck) || count == maxEntries) {
+			lp.flatNonNullCount = nonNullCount
+			lp.count = count
+			lp.windowRows = windowRows
+			lp.earlyChecked = earlyChecked
+			var flushed bool
+			bailed, flushed, herr = w.handleFlatI64PreAggNewKey(ctx, store, shift)
+			if herr != nil {
+				return false, herr
+			}
+			earlyChecked = lp.earlyChecked
+			if flushed {
+				nonNullCount = 0
+				count = 0
+				windowRows = 0
+			}
+			return bailed, nil
+		}
+		return false, nil
+	}
+
+	if filtered {
+		for blk := 1; blk < n; {
+			if blk > 1 {
+				if err := ctx.Err(); err != nil {
+					return false, 0, nil, err
+				}
+			}
+			blkEnd := min(blk+4096, n)
+			_ = matched[blkEnd-1]
+			for iter := blk; iter < blkEnd; iter++ {
+				code := uint64(codes[matched[iter]])
+				if code >= uLut {
+					if _, herr := flushRun(prevKey, prevCount); herr != nil {
+						return false, 0, nil, herr
+					}
+					lp.flatNonNullCount = nonNullCount
+					lp.count = count
+					lp.windowRows = windowRows
+					lp.earlyChecked = earlyChecked
+					return false, 0, matched[iter:], nil
+				}
+				k0 := lutVals[code]
+				if k0 == prevKey {
+					prevCount++
+					continue
+				}
+				bailed, herr := flushRun(prevKey, prevCount)
+				if herr != nil {
+					return false, 0, nil, herr
+				}
+				if bailed {
+					return false, 0, matched[iter:], nil
+				}
+				prevKey = k0
+				prevCount = 1
+			}
+			blk = blkEnd
+		}
+	} else {
+		codes = codes[:n]
+		for blk := 1; blk < n; {
+			if blk > 1 {
+				if err := ctx.Err(); err != nil {
+					return false, 0, nil, err
+				}
+			}
+			blkEnd := min(blk+4096, n)
+			_ = codes[blkEnd-1]
+			for iter := blk; iter < blkEnd; iter++ {
+				code := uint64(codes[iter])
+				if code >= uLut {
+					if _, herr := flushRun(prevKey, prevCount); herr != nil {
+						return false, 0, nil, herr
+					}
+					lp.flatNonNullCount = nonNullCount
+					lp.count = count
+					lp.windowRows = windowRows
+					lp.earlyChecked = earlyChecked
+					return false, iter, nil, nil
+				}
+				k0 := lutVals[code]
+				if k0 == prevKey {
+					prevCount++
+					continue
+				}
+				bailed, herr := flushRun(prevKey, prevCount)
+				if herr != nil {
+					return false, 0, nil, herr
+				}
+				if bailed {
+					return false, iter, nil, nil
+				}
+				prevKey = k0
+				prevCount = 1
+			}
+			blk = blkEnd
+		}
+	}
+
+	if _, herr := flushRun(prevKey, prevCount); herr != nil {
+		return false, 0, nil, herr
+	}
+	lp.flatNonNullCount = nonNullCount
+	lp.count = count
+	lp.windowRows = windowRows
+	lp.earlyChecked = earlyChecked
+	return true, 0, nil, nil
+}
+
 func (cp *CompiledPlan) tryLocalPreAggBatch(
 	ctx context.Context,
 	plan *radixGroupByPlan,
@@ -11240,10 +11890,17 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	}
 
 	useFlatI64 := plan.useFlatI64Table()
-	if useFlatI64 && !plan.intKeys[0].isExtract && batch.Visible == nil {
+	if useFlatI64 && !plan.intKeys[0].isComputed() && batch.Visible == nil {
 		kc := &batch.Columns[plan.intKeys[0].colSlot]
 		if kc.Valid == nil && kc.Missing == nil && (filtered || len(kc.Int64s) >= batch.Rows) {
 			return cp.tryLocalPreAggDenseFlatI64(ctx, kc.Int64s, batch.Rows, w, store, shift, filtered, matched)
+		}
+	}
+	if useFlatI64 && hasExtLUT[0] && batch.Visible == nil {
+		kc := &batch.Columns[plan.intKeys[0].colSlot]
+		if kc.Valid == nil && kc.Missing == nil && (filtered || len(kc.DictCodes) >= batch.Rows) &&
+			len(w.extractVals[0]) > 0 && bytes.IndexByte(w.extractNull[0], 1) < 0 {
+			return cp.tryLocalPreAggDenseLUTFlatI64(ctx, kc.DictCodes, w.extractVals[0], batch.Rows, w, store, shift, filtered, matched)
 		}
 	}
 
@@ -11358,6 +12015,9 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 				nm |= 4
 			}
 			idx, isNew = lp.findOrInsertI64I64Dict(k0, k1, code, nm)
+		}
+		if hk0.fallback || hk1.fallback {
+			return false, 0, nil, errRadixFallback
 		}
 
 		if !useFlatI64 {
@@ -12489,16 +13149,28 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		}
 	}
 
-	// Precompute extract LUTs for dictionary-encoded timestamp columns (e.g. Q18).
+	// Precompute extract/DATE_TRUNC LUTs for dictionary-encoded timestamp columns (e.g. Q18, Q42).
 	var hasExtLUT [2]bool
 	for i := 0; i < plan.numIntKeys; i++ {
-		if plan.intKeys[i].isExtract && plan.intKeys[i].isStrExtract {
+		src := plan.intKeys[i]
+		if src.isExtract && src.isStrExtract {
 			hasExtLUT[i] = prepareExtractLUT(
-				&batch.Columns[plan.intKeys[i].colSlot],
-				plan.intKeys[i].extractField,
+				&batch.Columns[src.colSlot],
+				src.extractField,
 				&w.extractVals[i],
 				&w.extractNull[i],
 			)
+		} else if src.isDateTrunc && src.isStrDateTrunc {
+			hasLUT, ok := prepareDateTruncLUT(
+				&batch.Columns[src.colSlot],
+				src.dateTruncUnit,
+				&w.extractVals[i],
+				&w.extractNull[i],
+			)
+			if !ok {
+				return errRadixFallback
+			}
+			hasExtLUT[i] = hasLUT
 		}
 	}
 
@@ -12527,7 +13199,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 
 	// Fast inner loops for the hottest non-null dense fixed-stride shapes with
 	// 8-byte aligned records carrying the precomputed 64-bit hash.
-	if batch.Visible == nil && plan.shape == radixShapeInt64 && !plan.intKeys[0].isExtract && plan.packHashMask {
+	if batch.Visible == nil && plan.shape == radixShapeInt64 && !plan.intKeys[0].isComputed() && plan.packHashMask {
 		kc := &batch.Columns[plan.intKeys[0].colSlot]
 		if kc.Valid == nil && kc.Missing == nil {
 			if plan.countStarOnly {
@@ -12751,7 +13423,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		}
 	}
 
-	if batch.Visible == nil && plan.shape == radixShapeInt64Pair && !plan.intKeys[0].isExtract && !plan.intKeys[1].isExtract && plan.packHashMask {
+	if batch.Visible == nil && plan.shape == radixShapeInt64Pair && !plan.intKeys[0].isComputed() && !plan.intKeys[1].isComputed() && plan.packHashMask {
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		c1 := &batch.Columns[plan.intKeys[1].colSlot]
 		allDense := c0.Valid == nil && c0.Missing == nil && c1.Valid == nil && c1.Missing == nil
@@ -13088,7 +13760,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 	}
 
 	// Fast dense path for (Int64, DictBytes/FlatDict String) + COUNT(*) (e.g. Q16, Q17).
-	if batch.Visible == nil && plan.shape == radixShapeInt64String && plan.countStarOnly && !plan.intKeys[0].isExtract {
+	if batch.Visible == nil && plan.shape == radixShapeInt64String && plan.countStarOnly && !plan.intKeys[0].isComputed() {
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		sc := &batch.Columns[plan.strKeySlot]
 		if c0.Valid == nil && c0.Missing == nil && sc.Valid == nil && sc.Missing == nil && (sc.DictBytes != nil || len(sc.DictOffsets) > 1) {
@@ -13098,13 +13770,13 @@ func (cp *CompiledPlan) partitionBatchRadix(
 
 	// Fast dense path for (Int64, Int64/LUT-Extract, DictBytes/FlatDict String) + COUNT(*) (e.g. Q18).
 	if batch.Visible == nil && plan.shape == radixShapeInt64Int64String && plan.countStarOnly &&
-		!plan.intKeys[0].isExtract && (!plan.intKeys[1].isExtract || hasExtLUT[1]) {
+		!plan.intKeys[0].isComputed() && (!plan.intKeys[1].isComputed() || hasExtLUT[1]) {
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		c1 := &batch.Columns[plan.intKeys[1].colSlot]
 		sc := &batch.Columns[plan.strKeySlot]
 		if c0.Valid == nil && c0.Missing == nil && c1.Valid == nil && c1.Missing == nil &&
 			sc.Valid == nil && sc.Missing == nil && (sc.DictBytes != nil || len(sc.DictOffsets) > 1) {
-			return scatterDenseI64I64Str(ctx, w, store, shift, partLimit, perWorkerPreAggBudget, c0.Int64s, c1, plan.intKeys[1].isExtract, sc, startRow, batch.Rows, filtered, matched)
+			return scatterDenseI64I64Str(ctx, w, store, shift, partLimit, perWorkerPreAggBudget, c0.Int64s, c1, plan.intKeys[1].isComputed(), sc, startRow, batch.Rows, filtered, matched)
 		}
 	}
 
@@ -13191,6 +13863,9 @@ func (cp *CompiledPlan) partitionBatchRadix(
 			} else {
 				k1 = v
 			}
+		}
+		if hk0.fallback || hk1.fallback {
+			return errRadixFallback
 		}
 		var strHash uint64
 		var hasStrHash bool
@@ -14756,7 +15431,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	useLeadingKeySample := isSampled &&
 		keep <= 1024 &&
 		plan.numIntKeys >= 1 &&
-		!plan.intKeys[0].isExtract &&
+		!plan.intKeys[0].isComputed() &&
 		(plan.shape != radixShapeInt64 || len(plan.aggInputs) > 0) &&
 		(cp.filterExpr == nil || isInfallibleRadixExpr(cp.filterExpr) || hasFastFilter)
 
@@ -14926,8 +15601,8 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		plan.dictPreAggStrNoAgg ||
 		plan.shape == radixShapeInt64String ||
 		plan.shape == radixShapeInt64Int64String ||
-		(plan.numIntKeys >= 1 && plan.intKeys[0].isStrExtract) ||
-		(plan.numIntKeys >= 2 && plan.intKeys[1].isStrExtract)
+		(plan.numIntKeys >= 1 && plan.intKeys[0].isStrComputed()) ||
+		(plan.numIntKeys >= 2 && plan.intKeys[1].isStrComputed())
 
 	var (
 		preCols             []string

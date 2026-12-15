@@ -79,6 +79,10 @@ type SnapshotManifest struct {
 	BlockSize          int64             `json:"block_size"`
 	RemoteSegments     []RemoteObjectRef `json:"remote_segments,omitempty"`
 	RemoteColumnAssets []RemoteObjectRef `json:"remote_column_assets,omitempty"`
+	PartitionID        string            `json:"partition_id,omitempty"`
+	ConsensusEpoch     uint64            `json:"consensus_epoch,omitempty"`
+	ConsensusTerm      uint64            `json:"consensus_term,omitempty"`
+	ConsensusIndex     uint64            `json:"consensus_index,omitempty"`
 }
 
 // PublishOptions configures PublishSnapshot.
@@ -94,6 +98,18 @@ type PublishOptions struct {
 	// for zero-call O(delta) reuse when the destination guarantees retention of
 	// objects referenced by prev's versioned manifest.
 	VerifyPriorObjects bool
+	// PartitionID optionally records the partition identifier for consensus-backed
+	// snapshots. Omitted from JSON when empty.
+	PartitionID string
+	// ConsensusEpoch optionally records the consensus reconfiguration/fencing epoch.
+	// Omitted from JSON when zero.
+	ConsensusEpoch uint64
+	// ConsensusTerm optionally records the consensus term of the published cut.
+	// Omitted from JSON when zero.
+	ConsensusTerm uint64
+	// ConsensusIndex optionally records the committed log index of the published cut.
+	// Omitted from JSON when zero.
+	ConsensusIndex uint64
 }
 
 // OpenOptions configures OpenRemoteSnapshot, OpenHybridSnapshot, and OpenRemoteBackend.
@@ -930,6 +946,10 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 		BlockSize:          blockSize,
 		RemoteSegments:     remoteSegments,
 		RemoteColumnAssets: remoteColAssets,
+		PartitionID:        strings.TrimSpace(opts.PartitionID),
+		ConsensusEpoch:     opts.ConsensusEpoch,
+		ConsensusTerm:      opts.ConsensusTerm,
+		ConsensusIndex:     opts.ConsensusIndex,
 	}
 
 	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
@@ -948,6 +968,71 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 		return nil, fmt.Errorf("objstore: upload pointer manifest %q: %w", pointerKey, err)
 	}
 	return manifest, nil
+}
+
+// PublishManifestConditional atomically publishes a validated SnapshotManifest
+// using conditional object-store writes for leader/writer fencing.
+//
+// It first publishes the immutable versioned manifest at
+// <prefix>/snapshots/<snapshot_id>/manifest.json via PutIfAbsent (ignoring
+// ErrPreconditionFailed only when identical manifest bytes already exist on the
+// backend), and then atomically updates the pointer manifest at
+// <prefix>/manifest.json via PutIfAbsent (when expectedETag == "") or PutIfMatch
+// (when expectedETag != "").
+func PublishManifestConditional(ctx context.Context, backend ConditionalBackend, prefix string, manifest *SnapshotManifest, expectedETag string) (newETag string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if backend == nil {
+		return "", errors.New("objstore: backend is nil")
+	}
+	if err := validateManifest(manifest); err != nil {
+		return "", err
+	}
+	if _, err := validateSafeRelPath(manifest.SnapshotID); err != nil || strings.Contains(manifest.SnapshotID, "/") {
+		return "", fmt.Errorf("objstore: invalid snapshot_id %q", manifest.SnapshotID)
+	}
+
+	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("objstore: marshal manifest: %w", err)
+	}
+	manifestJSON = append(manifestJSON, '\n')
+
+	versionedKey := joinPrefixKey(prefix, "snapshots", manifest.SnapshotID, DefaultManifestFileName)
+	if _, err := backend.PutIfAbsent(ctx, versionedKey, manifestJSON, "application/json"); err != nil {
+		if !errors.Is(err, ErrPreconditionFailed) {
+			return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
+		}
+		getter, ok := backend.(interface {
+			Get(context.Context, string) ([]byte, error)
+		})
+		if !ok {
+			return "", fmt.Errorf("objstore: versioned manifest %q already exists and backend does not support Get verification: %w", versionedKey, err)
+		}
+		existing, getErr := getter.Get(ctx, versionedKey)
+		if getErr != nil {
+			return "", fmt.Errorf("objstore: verify existing versioned manifest %q: %w", versionedKey, getErr)
+		}
+		if !bytes.Equal(existing, manifestJSON) {
+			return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
+		}
+	}
+
+	pointerKey := joinPrefixKey(prefix, DefaultManifestFileName)
+	expected := strings.TrimSpace(expectedETag)
+	if expected == "" {
+		newETag, err = backend.PutIfAbsent(ctx, pointerKey, manifestJSON, "application/json")
+	} else {
+		newETag, err = backend.PutIfMatch(ctx, pointerKey, manifestJSON, "application/json", expected)
+	}
+	if err != nil {
+		return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
+	}
+	return newETag, nil
 }
 
 func validateManifest(m *SnapshotManifest) error {

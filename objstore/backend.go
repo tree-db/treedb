@@ -4,8 +4,9 @@
 package objstore
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 var (
@@ -131,36 +133,8 @@ func (b *HTTPBackend) applyHeaders(req *http.Request) {
 
 // Put uploads data to key using HTTP PUT.
 func (b *HTTPBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	u, err := b.resolveURL(key)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.ContentLength = int64(len(data))
-	b.applyHeaders(req)
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	resp, err := b.httpClient().Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
-	switch resp.StatusCode {
-	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
-		return nil
-	default:
-		return fmt.Errorf("objstore: PUT %q failed with status %d", key, resp.StatusCode)
-	}
+	_, err := b.putBytes(ctx, key, data, contentType, "", "")
+	return err
 }
 
 // Delete removes key from the HTTP backend using HTTP DELETE. HTTP 200, 204,
@@ -255,7 +229,7 @@ func (b *HTTPBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) 
 	}
 	return ObjectMeta{
 		Size: resp.ContentLength,
-		ETag: strings.TrimSpace(resp.Header.Get("ETag")),
+		ETag: normalizeETag(resp.Header.Get("ETag")),
 	}, nil
 }
 
@@ -325,7 +299,7 @@ func (b *HTTPBackend) GetRangeVerified(ctx context.Context, key string, offset, 
 		return RangeResponse{}, fmt.Errorf("%w: Content-Range total %d != expected %d for %q", ErrRemoteSnapshotStale, crTotal, expectedSize, key)
 	}
 
-	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	respETag := normalizeETag(resp.Header.Get("ETag"))
 	if expectedETag != "" && respETag != expectedETag {
 		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, respETag, expectedETag, key)
 	}
@@ -381,11 +355,22 @@ func parseContentRange(header string) (start, end, total int64, err error) {
 	return start, end, total, nil
 }
 
-// FSBackend implements Backend and VerifiedRangeBackend backed by a local
+// FSBackend implements Backend, VerifiedRangeBackend, ConditionalBackend,
+// DeleteBackend, ListBackend, and StreamingPutBackend backed by a local
 // filesystem directory (useful for tests, staging, and local mirrors).
 type FSBackend struct {
 	Root string
+
+	mu        sync.Mutex
+	etagCache map[string]fsETagCacheEntry
 }
+
+type fsETagCacheEntry struct {
+	info os.FileInfo
+	etag string
+}
+
+const maxFSETagCacheEntries = 65536
 
 // NewFSBackend creates a filesystem-backed Backend rooted at root.
 func NewFSBackend(root string) (*FSBackend, error) {
@@ -399,25 +384,158 @@ func NewFSBackend(root string) (*FSBackend, error) {
 	return &FSBackend{Root: cleaned}, nil
 }
 
-func (b *FSBackend) resolvePath(key string) (string, error) {
+func (b *FSBackend) resolveKeyAndPath(key string) (string, string, error) {
 	if b == nil || strings.TrimSpace(b.Root) == "" {
-		return "", errors.New("objstore: FSBackend root is empty")
+		return "", "", errors.New("objstore: FSBackend root is empty")
 	}
 	cleaned, err := cleanObjectKey(key)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	root := filepath.Clean(b.Root)
 	full := filepath.Join(root, filepath.FromSlash(cleaned))
 	rel, err := filepath.Rel(root, full)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("objstore: object key %q escapes root", key)
+		return "", "", fmt.Errorf("objstore: object key %q escapes root", key)
 	}
-	return full, nil
+	return cleaned, full, nil
 }
 
-func fsObjectETag(info os.FileInfo) string {
-	return fmt.Sprintf("\"%d-%d\"", info.Size(), info.ModTime().UnixNano())
+func (b *FSBackend) resolvePath(key string) (string, error) {
+	_, full, err := b.resolveKeyAndPath(key)
+	return full, err
+}
+
+func (b *FSBackend) getCachedETagLocked(cleanKey string, info os.FileInfo) (string, bool) {
+	if b.etagCache == nil || info == nil {
+		return "", false
+	}
+	entry, ok := b.etagCache[cleanKey]
+	if !ok || entry.info == nil {
+		return "", false
+	}
+	if entry.info.Size() == info.Size() &&
+		entry.info.ModTime().Equal(info.ModTime()) &&
+		os.SameFile(entry.info, info) {
+		return entry.etag, true
+	}
+	return "", false
+}
+
+func (b *FSBackend) putCachedETagLocked(cleanKey string, info os.FileInfo, etag string) {
+	if info == nil || etag == "" {
+		return
+	}
+	if b.etagCache == nil {
+		b.etagCache = make(map[string]fsETagCacheEntry)
+	} else if len(b.etagCache) >= maxFSETagCacheEntries {
+		if _, exists := b.etagCache[cleanKey]; !exists {
+			clear(b.etagCache)
+		}
+	}
+	b.etagCache[cleanKey] = fsETagCacheEntry{
+		info: info,
+		etag: etag,
+	}
+}
+
+func hashReaderSHA256ETag(r io.Reader) (string, int64, error) {
+	h := sha256.New()
+	n, err := io.Copy(h, r)
+	if err != nil {
+		return "", n, err
+	}
+	return `"` + hex.EncodeToString(h.Sum(nil)) + `"`, n, nil
+}
+
+func hashFileSHA256ETag(full string) (string, error) {
+	f, err := os.Open(full)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	etag, _, err := hashReaderSHA256ETag(f)
+	return etag, err
+}
+
+func (b *FSBackend) objectETagLocked(cleanKey, full string, info os.FileInfo) (string, error) {
+	if etag, ok := b.getCachedETagLocked(cleanKey, info); ok {
+		return etag, nil
+	}
+	etag, err := hashFileSHA256ETag(full)
+	if err != nil {
+		return "", err
+	}
+	b.putCachedETagLocked(cleanKey, info, etag)
+	return etag, nil
+}
+
+func (b *FSBackend) objectETag(cleanKey, full string, info os.FileInfo) (string, error) {
+	b.mu.Lock()
+	etag, ok := b.getCachedETagLocked(cleanKey, info)
+	b.mu.Unlock()
+	if ok {
+		return etag, nil
+	}
+	etag, err := hashFileSHA256ETag(full)
+	if err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	b.putCachedETagLocked(cleanKey, info, etag)
+	b.mu.Unlock()
+	return etag, nil
+}
+
+func (b *FSBackend) objectETagFromFile(cleanKey string, f *os.File, info os.FileInfo) (string, error) {
+	b.mu.Lock()
+	etag, ok := b.getCachedETagLocked(cleanKey, info)
+	b.mu.Unlock()
+	if ok {
+		return etag, nil
+	}
+	sr := io.NewSectionReader(f, 0, info.Size())
+	etag, _, err := hashReaderSHA256ETag(sr)
+	if err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	b.putCachedETagLocked(cleanKey, info, etag)
+	b.mu.Unlock()
+	return etag, nil
+}
+
+func writeTempFileBytes(dir string, data []byte) (tmpPath string, etag string, err error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".objstore-*.tmp")
+	if err != nil {
+		return "", "", err
+	}
+	tmpPath = tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	sum := sha256.Sum256(data)
+	if len(data) > 0 {
+		if _, err := tmp.Write(data); err != nil {
+			_ = tmp.Close()
+			return "", "", err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", "", err
+	}
+	cleanup = false
+	return tmpPath, formatSHA256ETag(sum), nil
 }
 
 // Put atomically writes data to key using a temporary file and rename.
@@ -427,40 +545,32 @@ func (b *FSBackend) Put(ctx context.Context, key string, data []byte, _ string) 
 			return err
 		}
 	}
-	full, err := b.resolvePath(key)
+	cleanKey, full, err := b.resolveKeyAndPath(key)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(full)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".objstore-*.tmp")
+	tmpPath, etag, err := writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err := os.Rename(tmpPath, full); err != nil {
 		return err
 	}
 	cleanup = false
+	if info, statErr := os.Stat(full); statErr == nil {
+		b.putCachedETagLocked(cleanKey, info, etag)
+	} else {
+		delete(b.etagCache, cleanKey)
+	}
 	return nil
 }
 
@@ -492,7 +602,7 @@ func (b *FSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 			return ObjectMeta{}, err
 		}
 	}
-	full, err := b.resolvePath(key)
+	cleanKey, full, err := b.resolveKeyAndPath(key)
 	if err != nil {
 		return ObjectMeta{}, err
 	}
@@ -503,9 +613,19 @@ func (b *FSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 		}
 		return ObjectMeta{}, err
 	}
+	if info.IsDir() {
+		return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
+	}
+	etag, err := b.objectETag(cleanKey, full, info)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
+		}
+		return ObjectMeta{}, err
+	}
 	return ObjectMeta{
 		Size: info.Size(),
-		ETag: fsObjectETag(info),
+		ETag: etag,
 	}, nil
 }
 
@@ -526,13 +646,16 @@ func (b *FSBackend) Delete(ctx context.Context, key string) error {
 			return err
 		}
 	}
-	full, err := b.resolvePath(key)
+	cleanKey, full, err := b.resolveKeyAndPath(key)
 	if err != nil {
 		return err
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	delete(b.etagCache, cleanKey)
 	return nil
 }
 
@@ -547,7 +670,7 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	if offset < 0 || length <= 0 {
 		return RangeResponse{}, fmt.Errorf("objstore: invalid range offset=%d length=%d", offset, length)
 	}
-	full, err := b.resolvePath(key)
+	cleanKey, full, err := b.resolveKeyAndPath(key)
 	if err != nil {
 		return RangeResponse{}, err
 	}
@@ -567,12 +690,21 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	if err != nil {
 		return RangeResponse{}, err
 	}
+	if info.IsDir() {
+		if expectedSize >= 0 || expectedETag != "" {
+			return RangeResponse{}, fmt.Errorf("%w: %s", ErrRemoteSnapshotStale, key)
+		}
+		return RangeResponse{}, fmt.Errorf("%w: %s", ErrNotFound, key)
+	}
 	size := info.Size()
-	etag := fsObjectETag(info)
+	etag, err := b.objectETagFromFile(cleanKey, f, info)
+	if err != nil {
+		return RangeResponse{}, err
+	}
 	if expectedSize >= 0 && size != expectedSize {
 		return RangeResponse{}, fmt.Errorf("%w: size %d != expected %d for %q", ErrRemoteSnapshotStale, size, expectedSize, key)
 	}
-	if expectedETag != "" && etag != expectedETag {
+	if expectedETag != "" && !etagsMatch(etag, expectedETag) {
 		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, etag, expectedETag, key)
 	}
 	if offset >= size {

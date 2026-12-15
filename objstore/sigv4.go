@@ -286,7 +286,7 @@ func canonicalHeadersAndSigned(h http.Header, host string) (canonicalHeaders, si
 		if lk == "authorization" || lk == "host" || lk == "user-agent" || lk == "accept-encoding" {
 			continue
 		}
-		if strings.HasPrefix(lk, "x-amz-") || lk == "content-type" || lk == "range" {
+		if strings.HasPrefix(lk, "x-amz-") || lk == "content-type" || lk == "range" || lk == "if-match" || lk == "if-none-match" {
 			cleanVals := make([]string, len(vals))
 			for i, v := range vals {
 				cleanVals[i] = trimAllSpaces(v)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -82,6 +83,10 @@ type FailoverBackend struct {
 var (
 	_ Backend              = (*FailoverBackend)(nil)
 	_ VerifiedRangeBackend = (*FailoverBackend)(nil)
+	_ ConditionalBackend   = (*FailoverBackend)(nil)
+	_ DeleteBackend        = (*FailoverBackend)(nil)
+	_ StreamingPutBackend  = (*FailoverBackend)(nil)
+	_ ListBackend          = (*FailoverBackend)(nil)
 )
 
 // NewFailoverBackend constructs a FailoverBackend routing reads to primary and
@@ -136,6 +141,88 @@ func (f *FailoverBackend) Put(ctx context.Context, key string, data []byte, cont
 		ctx = context.Background()
 	}
 	return f.primary.Put(ctx, key, data, contentType)
+}
+
+// PutIfAbsent forwards conditional create writes to the primary backend.
+func (f *FailoverBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cb, ok := f.primary.(ConditionalBackend)
+	if !ok {
+		return "", fmt.Errorf("objstore: failover primary backend does not support ConditionalBackend: %w", errors.ErrUnsupported)
+	}
+	return cb.PutIfAbsent(ctx, key, data, contentType)
+}
+
+// PutIfMatch forwards conditional CAS writes to the primary backend.
+func (f *FailoverBackend) PutIfMatch(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cb, ok := f.primary.(ConditionalBackend)
+	if !ok {
+		return "", fmt.Errorf("objstore: failover primary backend does not support ConditionalBackend: %w", errors.ErrUnsupported)
+	}
+	return cb.PutIfMatch(ctx, key, data, contentType, expectedETag)
+}
+
+// Delete forwards object deletion to the primary backend.
+func (f *FailoverBackend) Delete(ctx context.Context, key string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	db, ok := f.primary.(DeleteBackend)
+	if !ok {
+		return fmt.Errorf("objstore: failover primary backend does not support DeleteBackend: %w", errors.ErrUnsupported)
+	}
+	return db.Delete(ctx, key)
+}
+
+// PutReader forwards streaming uploads to the primary backend.
+func (f *FailoverBackend) PutReader(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sb, ok := f.primary.(StreamingPutBackend)
+	if !ok {
+		return "", fmt.Errorf("objstore: failover primary backend does not support StreamingPutBackend: %w", errors.ErrUnsupported)
+	}
+	return sb.PutReader(ctx, key, r, size, contentType)
+}
+
+// List forwards prefix listing to the primary backend.
+func (f *FailoverBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (ListPage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lb, ok := f.primary.(ListBackend)
+	if !ok {
+		return ListPage{}, fmt.Errorf("objstore: failover primary backend does not support ListBackend: %w", errors.ErrUnsupported)
+	}
+	return lb.List(ctx, prefix, cursor, maxKeys)
+}
+
+func (f *FailoverBackend) supportsList() bool {
+	if f == nil || f.primary == nil {
+		return false
+	}
+	if nested, ok := f.primary.(*FailoverBackend); ok {
+		return nested.supportsList()
+	}
+	_, ok := f.primary.(ListBackend)
+	return ok
+}
+
+func (f *FailoverBackend) supportsDelete() bool {
+	if f == nil || f.primary == nil {
+		return false
+	}
+	if nested, ok := f.primary.(*FailoverBackend); ok {
+		return nested.supportsDelete()
+	}
+	_, ok := f.primary.(DeleteBackend)
+	return ok
 }
 
 func (f *FailoverBackend) acquirePrimaryAttempt() (tryPrimary bool, isProbe bool) {

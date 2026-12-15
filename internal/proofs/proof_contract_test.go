@@ -292,10 +292,10 @@ func isRunnableGoTestFunc(fn *ast.FuncDecl, testingAlias string) bool {
 }
 
 var (
-	reLeanNamespace   = regexp.MustCompile(`^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)`)
-	reLeanEnd         = regexp.MustCompile(`^\s*end\s+([A-Za-z_][A-Za-z0-9_.]*)`)
-	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+([A-Za-z_][A-Za-z0-9_.']*)`)
-	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+([A-Za-z_][A-Za-z0-9_.']*)`)
+	reLeanNamespace   = regexp.MustCompile(`^\s*namespace\s+((?:«[^»]+»|[^\s:(){}\[\],=])+)(?:\s|$)`)
+	reLeanEnd         = regexp.MustCompile(`^\s*end\s+((?:«[^»]+»|[^\s:(){}\[\],=])+)(?:\s|$)`)
+	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+((?:«[^»]+»|[^\s:(){}\[\],=])+)(?:[\s:({\[,=]|$)`)
+	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+((?:«[^»]+»|[^\s:(){}\[\],=])+)(?:\s|$)`)
 )
 
 func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, audited map[string]bool, err error) {

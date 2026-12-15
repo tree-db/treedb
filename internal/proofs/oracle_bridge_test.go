@@ -402,6 +402,21 @@ end TreeDBProofs
 	if err := verifyProofContracts(root, contractsDir); err != nil {
 		t.Fatalf("expected contract guard to recognize theorem after Lean char literal '\"': %v", err)
 	}
+
+	// 7. Renaming a theorem with a Unicode suffix (sample_thm -> sample_thm₂) must fail closed
+	// for a contract still referencing TreeDBProofs.sample_thm.
+	leanUnicodeSuffix := `namespace TreeDBProofs
+theorem sample_thm₂ : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.sample_thm₂
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanUnicodeSuffix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeContract(validContract)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject TreeDBProofs.sample_thm when Lean only declares sample_thm₂")
+	}
 }
 
 func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {

@@ -59,8 +59,8 @@ type File struct {
 	stableIdentity     rootpublication.StableIdentity
 	stableNamespace    string
 	stableObserved     bool
-	// pendingRetiredReconcile packs into the 7-byte alignment hole after
-	// stableObserved so File keeps its exact 3104-byte layout.
+	// pendingRetiredReconcile packs into the alignment hole after
+	// stableObserved so File keeps its exact layout.
 	pendingRetiredReconcile atomic.Bool
 	// Registered parent authority is immutable and independent of pin observation.
 	// Registration closes its short-lived handle; retirement retains its own.
@@ -138,7 +138,10 @@ type File struct {
 	closeAttempted              bool
 	terminalWalk                atomic.Bool
 	producerDetached            atomic.Bool
-	producerDeleteGuards        atomic.Int64
+	// sealedHasMinLZ packs into the 4-byte alignment hole after producerDetached
+	// before producerDeleteGuards (8-byte aligned) so File does not grow.
+	sealedHasMinLZ       atomic.Bool
+	producerDeleteGuards atomic.Int64
 	deleteMu                    sync.Mutex
 	deleteCompleted             bool // protected by deleteMu; never recheck a retired inode
 
@@ -162,6 +165,10 @@ type File struct {
 	sealedMapDeniedByCount atomic.Uint64
 	sealedMapDeniedByBytes atomic.Uint64
 	sealedLazyMmapDenied   atomic.Bool
+	// sealedMinLZChecked packs into the 4-byte alignment hole after
+	// sealedLazyMmapDenied before sealedLazyMmapDeniedCountCap (8-byte aligned)
+	// so File does not grow.
+	sealedMinLZChecked atomic.Bool
 	// Deny-budget snapshot used to preserve cheap deny fast-paths while still
 	// allowing recovery when global sealed mmap budgets are raised.
 	sealedLazyMmapDeniedCountCap atomic.Int64
@@ -193,6 +200,26 @@ func (f *File) RegisteredParentIdentity() rootpublication.StableIdentity {
 
 func (f *File) IsCurrentWritable() bool {
 	return f != nil && !f.IsZombie.Load() && f.currentWritable.Load()
+}
+
+// CachedSealedHasMinLZ returns the cached MinLZ frame-presence result for a
+// sealed segment. Active writable or uncached segments return (false, false).
+func (f *File) CachedSealedHasMinLZ() (has bool, known bool) {
+	if f == nil || f.currentWritable.Load() || !f.sealedMinLZChecked.Load() {
+		return false, false
+	}
+	return f.sealedHasMinLZ.Load(), true
+}
+
+// SetCachedSealedHasMinLZ latches the MinLZ frame-presence scan result for a
+// sealed segment. Active writable segments are never latched because new frames
+// may still be appended.
+func (f *File) SetCachedSealedHasMinLZ(has bool) {
+	if f == nil || f.currentWritable.Load() {
+		return
+	}
+	f.sealedHasMinLZ.Store(has)
+	f.sealedMinLZChecked.Store(true)
 }
 
 func (f *File) allowsCompactLeafPayload() bool {
@@ -3008,6 +3035,7 @@ func (m *Manager) PromoteCurrentWritableReplacing(fileID, previousFileID uint32)
 		m.demoteCurrentWritableLocked(prevID, fileID)
 	}
 	f.currentWritable.Store(true)
+	f.sealedMinLZChecked.Store(false)
 	m.currentWritableByLane[key] = fileID
 	if f.currentWritablePersistentMmapEnabled() {
 		f.reserveCurrentWritableMmapLocked()
@@ -3039,6 +3067,7 @@ func (m *Manager) demoteCurrentWritableLocked(fileID, nextCurrentID uint32) {
 		return
 	}
 	prev.remapMu.Lock()
+	prev.sealedMinLZChecked.Store(false)
 	prev.currentWritable.Store(false)
 	if data, _ := prev.mmapData.Load().([]byte); len(data) > 0 {
 		if nextCurrentID != 0 && m.allowDemotedCurrentMmapLocked(prev, nextCurrentID) {

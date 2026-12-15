@@ -284,6 +284,8 @@ type CompactStorageUsage struct {
 type CompactStorageDebt struct {
 	ValueLogRewriteSegments        int   `json:"value_log_rewrite_segments"`
 	ValueLogRewriteBytes           int64 `json:"value_log_rewrite_bytes"`
+	ValueLogCodecUpgradeSegments   int   `json:"value_log_codec_upgrade_segments,omitempty"`
+	ValueLogCodecUpgradeBytes      int64 `json:"value_log_codec_upgrade_bytes,omitempty"`
 	ValueLogGCSegments             int   `json:"value_log_gc_segments"`
 	ValueLogGCBytes                int64 `json:"value_log_gc_bytes"`
 	LeafPackGenerations            int   `json:"leaf_pack_generations"`
@@ -1977,6 +1979,7 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 		MinSegmentStaleBytes:         staleBytes,
 		MinSegmentStaleBytesCapRatio: staleBytesCapRatio,
 		ProtectedPaths:               protectedPaths,
+		CodecUpgradeToZSTD:           opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive,
 	}
 }
 
@@ -2287,17 +2290,23 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	stats.Audit = auditStats
 	protectedPaths := in.protectedPaths
 	set := in.snap.state.ValueLogSet
-	rewritePlan := db.compactStorageRewritePlanFromAudit(
+	rewritePlan, err := db.compactStorageRewritePlanFromAudit(
+		ctx,
 		compactStorageRewritePlanOptions(opts, protectedPaths),
 		set,
 		raw.valueLogLiveBytesBySegment,
 	)
+	if err != nil {
+		return debt, err
+	}
 	stats.ValueLogRewritePlan = rewritePlan
 	debt.ValueLogRewriteSegments = rewritePlan.SegmentsSelected
 	debt.ValueLogRewriteBytes = rewritePlan.SelectedBytesStale
 	if debt.ValueLogRewriteBytes == 0 {
 		debt.ValueLogRewriteBytes = rewritePlan.SelectedBytesTotal
 	}
+	debt.ValueLogCodecUpgradeSegments = rewritePlan.CodecUpgradeSegments
+	debt.ValueLogCodecUpgradeBytes = rewritePlan.CodecUpgradeBytes
 
 	valueGC, err := db.compactStorageValueLogGCFromAudit(ctx, set, raw.valueLogReferencedSegments, protectedPaths)
 	if err != nil {

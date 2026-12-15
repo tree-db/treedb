@@ -7,9 +7,10 @@ import (
 	"strconv"
 	"sync"
 
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/limits"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 type vlogCompressionMode uint8
@@ -1889,6 +1890,29 @@ func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured
 		return configured, false
 	default:
 		return configured, false
+	}
+}
+
+func (db *DB) preferHotValueLogBlockCodec(l *lane, codec valuelog.BlockCodec) (valuelog.BlockCodec, bool) {
+	if db == nil || l == nil || !db.valueLogHotBlockCodecMinLZ ||
+		db.valueLogGenerationPolicy != uint8(backenddb.ValueLogGenerationHotWarmCold) ||
+		db.valueLogBlockCodec != valuelog.BlockCodecZSTD ||
+		db.isLeafLogAppendLane(l) {
+		return codec, false
+	}
+	if codec != valuelog.BlockCodecZSTD {
+		return codec, false
+	}
+	switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
+	case vlogCompressionBlock:
+		return valuelog.BlockCodecMinLZ, true
+	case vlogCompressionDefault, vlogCompressionAuto:
+		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize {
+			return codec, false
+		}
+		return valuelog.BlockCodecMinLZ, true
+	default:
+		return codec, false
 	}
 }
 

@@ -9724,6 +9724,11 @@ type Options struct {
 	// 0=default(unset; normalized to hot_warm_cold by Open),
 	// 1=off, 2=hot_warm_cold.
 	ValueLogGenerationPolicy uint8
+	// ValueLogGenerationHotBlockCodecMinLZ routes live hot ordinary value_vlog
+	// flushes through BlockCodecMinLZ when Policy != ValueLogGenerationOff and
+	// ValueLogBlockCodec is ZSTD, upgrading hot MinLZ segments to ZSTD during
+	// quiet background maintenance and CompactStorageFull / Exhaustive.
+	ValueLogGenerationHotBlockCodecMinLZ bool
 	// ValueLogGenerationLeafSegmentTargetBytes configures leaf_vlog segment target size.
 	ValueLogGenerationLeafSegmentTargetBytes int64
 	// ValueLogGenerationHotSegmentTargetBytes configures hot segment target size.
@@ -10268,6 +10273,8 @@ type DB struct {
 	valueLogIncompressibleProbe    uint64
 	valueLogAutoPolicy             uint8
 	valueLogGenerationPolicy       uint8
+	valueLogHotBlockCodecMinLZ     bool
+	vlogCodecUpgrade               vlogCodecUpgradeState
 	valueLogGenerationLeafTarget   int64
 	valueLogGenerationHotTarget    int64
 	valueLogGenerationWarmTarget   int64
@@ -10277,7 +10284,8 @@ type DB struct {
 	valueLogRewriteTriggerRatioPPM uint32
 	valueLogRewriteTriggerBytes    int64
 	valueLogRewriteTriggerChurn    int64
-	valueLogRewriteMinSegmentAge   time.Duration
+	valueLogRewriteMinSegmentAge         time.Duration
+	valueLogRewriteMinSegmentAgeExplicit bool
 	valueLogReaderMu               sync.RWMutex
 	valueLogReader                 *valuelog.Manager
 	frameCipher                    *crypto.FrameCipher
@@ -14818,6 +14826,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogIncompressibleProbe:                uint64(valueLogIncompressibleProbe),
 		valueLogAutoPolicy:                         uint8(valueLogAutoPolicy),
 		valueLogGenerationPolicy:                   valueLogGenerationPolicyUint8,
+		valueLogHotBlockCodecMinLZ:                 opts.ValueLogGenerationHotBlockCodecMinLZ,
 		valueLogGenerationLeafTarget:               valueLogGenerationLeafTarget,
 		valueLogGenerationHotTarget:                valueLogGenerationHotTarget,
 		valueLogGenerationWarmTarget:               valueLogGenerationWarmTarget,
@@ -14828,6 +14837,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogRewriteTriggerBytes:                valueLogRewriteTriggerBytes,
 		valueLogRewriteTriggerChurn:                valueLogRewriteTriggerChurn,
 		valueLogRewriteMinSegmentAge:               valueLogRewriteMinSegmentAge,
+		valueLogRewriteMinSegmentAgeExplicit:       opts.ValueLogRewriteMinSegmentAge > 0,
 		indexOuterLeavesInValueLog:                 opts.IndexOuterLeavesInValueLog,
 		valueLogReader:                             valueLogReader,
 		frameCipher:                                frameCipher,
@@ -19845,6 +19855,11 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 			blockMode = writeMode == vlogWriteBlock
 		}
 	}
+	if blockMode && dictID == 0 {
+		if hotCodec, ok := db.preferHotValueLogBlockCodec(l, blockCodec); ok {
+			blockCodec = hotCodec
+		}
+	}
 	if !templateOnly {
 		switch mode {
 		case vlogCompressionDefault, vlogCompressionDict:
@@ -19921,6 +19936,8 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 	finalBlockCodec := blockCodec
 	if finalWriteMode != vlogWriteBlock {
 		finalBlockCodec = db.valueLogBlockCodec
+	} else if hotCodec, ok := db.preferHotValueLogBlockCodec(l, finalBlockCodec); ok {
+		finalBlockCodec = hotCodec
 	}
 	ioNsPerStoredForWriter := ioNsPerStored
 	encodeNsPerRawForWriter := encodeNsPerRaw
@@ -20797,6 +20814,8 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 	finalBlockCodec := blockCodec
 	if finalWriteMode != vlogWriteBlock {
 		finalBlockCodec = db.valueLogBlockCodec
+	} else if hotCodec, ok := db.preferHotValueLogBlockCodec(l, finalBlockCodec); ok {
+		finalBlockCodec = hotCodec
 	}
 	retainedStorageFirstBlockAttempt := finalWriteMode == vlogWriteBlock &&
 		retainedStorageFirstValue
@@ -22124,7 +22143,7 @@ func (db *DB) startVlogGenerationLoop() {
 		db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerDisabled)
 		return
 	}
-	if !db.disableJournal && !db.privateCOWLeafPackEnabled() {
+	if !db.disableJournal && !db.privateCOWLeafPackEnabled() && !db.privateCOWValueLogCodecUpgradeEnabled() {
 		// Other WAL-on profiles start with the periodic scheduler disabled and re-enable
 		// it only after the caller transitions back to steady phase. The loop still
 		// starts here so later steady-phase arming never needs to spawn a new
@@ -22184,6 +22203,7 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 	}
 	// The bounded private-COW path owns no full cache maintenance fence. It
 	// runs on the existing non-GC tick after foreground admission gating.
+	leafPackSkipped := false
 	if !runGC && db.privateCOWLeafPackEnabled() {
 		if db.closing.Load() || db.maintenanceActive.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() ||
 			db.coalesceDeferredVectorBuildVlogMaintenance() || db.vlogGenerationMaintenanceActive.Load() {
@@ -22191,15 +22211,44 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 		}
 		if ok, reason := db.shouldRunPeriodicPrivateCOWLeafPack(time.Now()); !ok {
 			db.observeVlogGenerationLeafPackAdmissionSkip(reason)
+			leafPackSkipped = true
+		} else {
+			attempted, err := db.runPrivateCOWLeafPackSlice()
+			if err != nil && db.notifyError != nil {
+				db.notifyError(fmt.Errorf("cachingdb: private COW leaf maintenance: %w", err))
+			}
+			if attempted {
+				return true
+			}
+		}
+	}
+	if !runGC && db.privateCOWValueLogCodecUpgradeEnabled() {
+		if db.closing.Load() || db.maintenanceActive.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() ||
+			db.coalesceDeferredVectorBuildVlogMaintenance() || db.vlogGenerationMaintenanceActive.Load() {
 			return false
 		}
-		attempted, err := db.runPrivateCOWLeafPackSlice()
-		if err != nil && db.notifyError != nil {
-			db.notifyError(fmt.Errorf("cachingdb: private COW leaf maintenance: %w", err))
+		if ok, reason := db.shouldRunPeriodicPrivateCOWValueLogCodecUpgrade(time.Now()); !ok {
+			db.observeVlogCodecUpgradeSkip(reason)
+		} else {
+			attempted, err := db.runPrivateCOWValueLogCodecUpgradeSlice()
+			if err != nil && db.notifyError != nil {
+				notify := db.notifyError
+				wrapped := fmt.Errorf("cachingdb: private COW value-log codec upgrade: %w", err)
+				go notify(wrapped)
+			}
+			if attempted {
+				return true
+			}
 		}
-		if attempted {
-			return true
+		// On WAL-on stores, the vlogGenerationLoop is armed solely for
+		// private-COW maintenance unless legacy periodic maintenance was
+		// explicitly enabled; do not fall through to legacy non-COW rewrite.
+		if !db.disableJournal {
+			return false
 		}
+	}
+	if leafPackSkipped {
+		return false
 	}
 
 	if db.coalesceDeferredVectorBuildVlogMaintenance() {
@@ -37350,6 +37399,7 @@ func (db *DB) Stats() map[string]string {
 	stats["treedb.cache.vlog_generation.leaf_pack.canceled_last_unix_nano"] = fmt.Sprintf("%d", db.vlogGenerationLeafPackCanceledLastNS.Load())
 	stats["treedb.cache.vlog_generation.leaf_pack.deadline_last_unix_nano"] = fmt.Sprintf("%d", db.vlogGenerationLeafPackDeadlineLastNS.Load())
 	stats["treedb.cache.vlog_generation.leaf_pack.last_skip_reason"] = atomicValueString(&db.vlogGenerationLeafPackLastSkipReason)
+	db.appendVlogCodecUpgradeStats(stats)
 	stats["treedb.cache.vlog_generation.maintenance.pass.total_ms"] = fmt.Sprintf("%.3f", float64(maintenancePassTotalNS)/float64(time.Millisecond))
 	stats["treedb.cache.vlog_generation.maintenance.pass.max_ms"] = fmt.Sprintf("%.3f", float64(maintenancePassMaxNS)/float64(time.Millisecond))
 	if maintenancePasses > 0 {

@@ -1129,6 +1129,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		ValueLogIncompressibleProbeBytes:           opts.ValueLog.IncompressibleProbeIntervalBytes,
 		ValueLogAutoPolicy:                         uint8(opts.ValueLog.AutoPolicy),
 		ValueLogGenerationPolicy:                   uint8(opts.ValueLog.Generational.Policy),
+		ValueLogGenerationHotBlockCodecMinLZ:       opts.ValueLog.Generational.HotBlockCodecMinLZ,
 		ValueLogGenerationLeafSegmentTargetBytes:   opts.ValueLog.Generational.LeafSegmentTargetBytes,
 		ValueLogGenerationHotSegmentTargetBytes:    opts.ValueLog.Generational.HotSegmentTargetBytes,
 		ValueLogGenerationWarmSegmentTargetBytes:   opts.ValueLog.Generational.WarmSegmentTargetBytes,
@@ -1326,6 +1327,7 @@ const (
 	envVlogAutoPolicy       = "TREEDB_VLOG_AUTO_POLICY"        // balanced|throughput|size
 	envVlogBlockCodec       = "TREEDB_VLOG_BLOCK_CODEC"        // snappy|lz4|zstd|minlz
 	envVlogBlockTargetBytes = "TREEDB_VLOG_BLOCK_TARGET_BYTES" // int (compressed target bytes)
+	envVlogHotMinLZ         = "TREEDB_VLOG_HOT_MINLZ"          // bool
 
 	// Value-log dictionary compression knobs (cached mode).
 	//
@@ -1426,6 +1428,9 @@ func applyEnvMaintenanceOverrides(opts *Options) {
 	}
 	if v, ok := envInt(envVlogBlockTargetBytes); ok {
 		opts.ValueLog.BlockTargetCompressedBytes = v
+	}
+	if enabled, ok := envBoolSet(envVlogHotMinLZ); ok {
+		opts.ValueLog.Generational.HotBlockCodecMinLZ = enabled
 	}
 
 	if enabled, ok := envBoolSet(envVlogDictEnable); ok {

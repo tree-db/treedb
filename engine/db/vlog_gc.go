@@ -833,6 +833,15 @@ func recentValueLogIDs(set *valuelog.Set, keepPerLane int) map[uint32]struct{} {
 	return kept
 }
 
+// IsValueLogSegmentTrackedZombie reports whether id is currently tracked as a
+// retired zombie waiting on pinned readers/snapshots to drain before unlink.
+func (db *DB) IsValueLogSegmentTrackedZombie(id uint32) bool {
+	if db == nil || db.valueLogManager == nil {
+		return false
+	}
+	return db.valueLogManager.IsTrackedZombie(id)
+}
+
 func recentValueLogIDsForProtectedPaths(set *valuelog.Set, keepPerLane int, protectedPaths []string) map[uint32]struct{} {
 	if keepPerLane <= 1 || set == nil || len(set.Files) == 0 {
 		return nil

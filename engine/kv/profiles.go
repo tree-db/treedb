@@ -354,10 +354,12 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 	// Semantic document/collection workloads store structured BSON/JSON
 	// payloads with repeated field names and prefixes. Use bounded Zstd block
 	// compression (no dict training overhead, ~3x-4x faster point-read decode
-	// and tighter ratio than Zstd dict on 8-16 KiB frames) for both value-log
-	// payloads and outer-leaf pages.
+	// and tighter ratio than Zstd dict on 8-16 KiB frames) as the settled
+	// codec, with tiered hot MinLZ writes upgraded to Zstd in quiet windows
+	// and CompactStorageFull.
 	opts.ValueLog.Compression = ValueLogCompressionBlock
 	opts.ValueLog.BlockCodec = ValueLogBlockZSTD
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
 		opts.LeafPageReadCacheEntries = defaultSemanticLeafPageReadCacheEntries
 	}

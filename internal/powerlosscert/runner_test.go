@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"treedb.dev/internal/commitlog"
 )
 
 func TestResolveRunnerPathsRequiresOutputDisjointFromRepository(t *testing.T) {
@@ -550,7 +552,7 @@ func TestReadExactCertificationInputsIgnoresMutableWorktreeAfterCheckout(t *test
 	if string(inputs.contractsData) != string(contractsData) || string(inputs.ledgerData) != string(ledgerData) {
 		t.Fatal("mutable worktree certification input entered exact-SHA inputs")
 	}
-	expected, err := ResolveWitnessContracts(committedContracts, inputs.walContainer.Container == "fixed")
+	expected, err := ResolveWitnessContractsForContainers(committedContracts, inputs.walContainer.Container == "fixed", inputs.relaxedWALContainer.Container == "fixed")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -863,4 +865,41 @@ func TestRunContinuousRejectsNonEmptyAndSymlinkedOutputDir(t *testing.T) {
 			t.Fatalf("target sentinel file modified or deleted: got=%q err=%v", string(got), readErr)
 		}
 	})
+}
+
+func TestExactCertificationWALContainerForProfileSplit(t *testing.T) {
+	durableStream := commitlog.WriterBufferStats{Container: "stream"}
+	relaxedFixed := commitlog.WriterBufferStats{Container: "fixed"}
+	if got := walContainerForProfile("command_wal_durable", durableStream, relaxedFixed); got != "stream" {
+		t.Fatalf("durable container=%q want stream", got)
+	}
+	if got := walContainerForProfile("command_wal_relaxed", durableStream, relaxedFixed); got != "fixed" {
+		t.Fatalf("relaxed container=%q want fixed", got)
+	}
+	if got := walContainerForProfile("no_wal_fast", durableStream, relaxedFixed); got != "stream" {
+		t.Fatalf("no_wal_fast container=%q want stream", got)
+	}
+
+	data, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_witness_contracts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contracts, err := ParseWitnessContracts(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := ResolveWitnessContractsForContainers(contracts, durableStream.Container == "fixed", relaxedFixed.Container == "fixed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cuts := make(map[string]string, len(resolved.Cases))
+	for _, c := range resolved.Cases {
+		cuts[c.ID] = c.CutID
+	}
+	if !strings.HasSuffix(cuts["grouped-rotation-external-closure"], "/002") {
+		t.Fatalf("APFS durable case cut=%q want /002", cuts["grouped-rotation-external-closure"])
+	}
+	if !strings.HasSuffix(cuts["empty-sync-rotated-wal"], "/005") {
+		t.Fatalf("APFS relaxed case cut=%q want /005", cuts["empty-sync-rotated-wal"])
+	}
 }

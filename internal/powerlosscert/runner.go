@@ -139,12 +139,20 @@ type executedCase struct {
 }
 
 type exactCertificationInputs struct {
-	inventoryData []byte
-	inventory     RiskInventory
-	contractsData []byte
-	contracts     WitnessContracts
-	ledgerData    []byte
-	walContainer  commitlog.WriterBufferStats
+	inventoryData       []byte
+	inventory           RiskInventory
+	contractsData       []byte
+	contracts           WitnessContracts
+	ledgerData          []byte
+	walContainer        commitlog.WriterBufferStats
+	relaxedWALContainer commitlog.WriterBufferStats
+}
+
+func walContainerForProfile(profile string, durable, relaxed commitlog.WriterBufferStats) string {
+	if profile == "command_wal_relaxed" {
+		return relaxed.Container
+	}
+	return durable.Container
 }
 
 // Run executes an immutable certification plan from a clean exact repository
@@ -204,10 +212,11 @@ func Run(config RunnerConfig) (RunnerResult, error) {
 		return RunnerResult{}, err
 	}
 	if err := writeJSONExclusive(filepath.Join(outputRoot, "inputs", "command_wal_container.json"), struct {
-		Origin    string                      `json:"origin"`
-		TMPDIR    string                      `json:"tmpdir"`
-		Selection commitlog.WriterBufferStats `json:"selection"`
-	}{"runner-linked production preflight; exact child agreement required", certificationRuntimeEnvironment(nil)["TMPDIR"], inputs.walContainer}); err != nil {
+		Origin           string                      `json:"origin"`
+		TMPDIR           string                      `json:"tmpdir"`
+		Selection        commitlog.WriterBufferStats `json:"selection"`
+		RelaxedSelection commitlog.WriterBufferStats `json:"relaxed_selection"`
+	}{"runner-linked production preflight; exact child agreement required", certificationRuntimeEnvironment(nil)["TMPDIR"], inputs.walContainer, inputs.relaxedWALContainer}); err != nil {
 		return RunnerResult{}, err
 	}
 	if err := writeJSONExclusive(filepath.Join(outputRoot, "run_plan.json"), plan); err != nil {
@@ -250,7 +259,8 @@ func Run(config RunnerConfig) (RunnerResult, error) {
 	var peakBytes uint64
 	peakAvailable := false
 	for _, runCase := range plan.Cases {
-		result, err := executeRunCase(outputRoot, plan, runCase, binaries[runCase.Package], binaryPaths[runCase.Package], inputs.walContainer.Container)
+		caseWALContainer := walContainerForProfile(runCase.Profile, inputs.walContainer, inputs.relaxedWALContainer)
+		result, err := executeRunCase(outputRoot, plan, runCase, binaries[runCase.Package], binaryPaths[runCase.Package], caseWALContainer)
 		if err != nil {
 			return RunnerResult{}, err
 		}
@@ -419,7 +429,11 @@ func readExactCertificationInputs(sourceRoot, suppliedInventoryPath string) (exa
 	if err != nil {
 		return exactCertificationInputs{}, err
 	}
-	contracts, err = ResolveWitnessContracts(contracts, container.Container == "fixed")
+	relaxedContainer, err := certificationRelaxedWALContainer()
+	if err != nil {
+		return exactCertificationInputs{}, err
+	}
+	contracts, err = ResolveWitnessContractsForContainers(contracts, container.Container == "fixed", relaxedContainer.Container == "fixed")
 	if err != nil {
 		return exactCertificationInputs{}, err
 	}
@@ -428,12 +442,13 @@ func readExactCertificationInputs(sourceRoot, suppliedInventoryPath string) (exa
 		return exactCertificationInputs{}, fmt.Errorf("powerlosscert: read committed counterexample ledger: %w", err)
 	}
 	return exactCertificationInputs{
-		inventoryData: inventoryData,
-		inventory:     inventory,
-		contractsData: contractsData,
-		contracts:     contracts,
-		ledgerData:    ledgerData,
-		walContainer:  container,
+		inventoryData:       inventoryData,
+		inventory:           inventory,
+		contractsData:       contractsData,
+		contracts:           contracts,
+		ledgerData:          ledgerData,
+		walContainer:        container,
+		relaxedWALContainer: relaxedContainer,
 	}, nil
 }
 
@@ -1484,10 +1499,7 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 	var firstErr error
 	for _, runCase := range selectedCases {
 		caseStart := time.Now()
-		caseWALContainer := durableWAL.Container
-		if runCase.Profile == "command_wal_relaxed" {
-			caseWALContainer = relaxedWAL.Container
-		}
+		caseWALContainer := walContainerForProfile(runCase.Profile, durableWAL, relaxedWAL)
 		caseResult, execErr := executeContinuousRunCase(
 			workDir,
 			manifestRepoSHA,

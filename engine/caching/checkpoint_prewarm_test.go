@@ -1,0 +1,77 @@
+package caching
+
+import (
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type prewarmSpyBackend struct {
+	*MockBackend
+	called chan struct{}
+	calls  atomic.Int32
+	err    error
+}
+
+func (b *prewarmSpyBackend) PrepareFixedWALCheckpointReserve() error {
+	if b.calls.Add(1) == 1 && b.called != nil {
+		close(b.called)
+	}
+	return b.err
+}
+
+func TestCheckpointContext_PrewarmsFixedWALCheckpointReserveBeforeFlushMu(t *testing.T) {
+	spy := &prewarmSpyBackend{
+		MockBackend: NewMockBackend(),
+		called:      make(chan struct{}),
+	}
+	db, err := Open(t.TempDir(), spy, Options{
+		AllowUnsafe:        true,
+		ExternalCommandWAL: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	db.SetCommandWALCheckpointCutoverHook(func() {})
+	if err := db.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	// Hold flushMu before calling Checkpoint so we can prove that
+	// PrepareFixedWALCheckpointReserve fires BEFORE Checkpoint blocks on flushMu.
+	db.flushMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- db.Checkpoint()
+	}()
+
+	select {
+	case <-spy.called:
+	case <-time.After(3 * time.Second):
+		db.flushMu.Unlock()
+		t.Fatal("PrepareFixedWALCheckpointReserve was not called before waiting on flushMu")
+	}
+
+	db.flushMu.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Checkpoint did not complete after releasing flushMu")
+	}
+	if got := spy.calls.Load(); got != 1 {
+		t.Fatalf("PrepareFixedWALCheckpointReserve calls=%d, want 1", got)
+	}
+
+	// Verify prewarm error propagates cleanly.
+	wantErr := errors.New("injected prewarm error")
+	spy.err = wantErr
+	if err := db.Checkpoint(); !errors.Is(err, wantErr) {
+		t.Fatalf("Checkpoint err=%v, want %v", err, wantErr)
+	}
+}

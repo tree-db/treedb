@@ -28449,6 +28449,20 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 	db.checkpointFlushPreemptActive.Add(1)
 	db.checkpointFlushPreemptRequests.Add(1)
 	defer addAtomicInt64FloorZero(&db.checkpointFlushPreemptActive, -1)
+	// Pre-initialize the 4 MiB fixed-WAL checkpoint successor asynchronously
+	// before waiting on db.flushMu so successor initialization overlaps with
+	// any in-flight background flush and snapshotCommandWALCheckpointCutover
+	// adopts a ready reserve instead of blocking synchronously in
+	// RotateActiveSegment.
+	if db.externalCommandWAL && db.loadCommandWALCheckpointCutoverHook() != nil && !durabilitycut.Enabled() {
+		if prewarm, ok := db.backend.(interface {
+			PrepareFixedWALCheckpointReserve() error
+		}); ok {
+			if err := prewarm.PrepareFixedWALCheckpointReserve(); err != nil {
+				return err
+			}
+		}
+	}
 	barrierWaitStart := time.Now()
 	flushMuWaitStart := barrierWaitStart
 	if err := lockCheckpointMutexContext(ctx, &db.flushMu); err != nil {

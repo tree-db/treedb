@@ -7,6 +7,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/valuelog"
 )
 
 // RefreshCOWCommandWALCheckpointFallback converges recovery slots through the
@@ -327,6 +328,139 @@ func (db *DB) RotateActiveValueLogLanesIfCOWIdle(minActiveBytes int64) (rotated 
 		for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
 			if rotErr := rotateLaneIfLarge(l); rotErr != nil {
 				return rotErr
+			}
+		}
+		return nil
+	})
+	return rotated, clean, err
+}
+
+func (db *DB) rotateValueLogForCodecUpgradeMuHeld(l *lane) error {
+	if db.isSharedNativeRootValueLogAppendLane(l) {
+		// Advance by 2 sequence numbers so the newly sealed segment is outside
+		// the recent-segment guard (valueLogKeepRecentSegmentsPerLane = 2)
+		// while remaining protected until all live pointers are rewritten.
+		if _, err := db.nextNativeRootValueLogAppendSeq(); err != nil {
+			return err
+		}
+		nextSeq, err := db.nextNativeRootValueLogAppendSeq()
+		if err != nil {
+			return err
+		}
+		return db.rotateValueLogMuHeldToSeqCapture(l, nextSeq, nil)
+	}
+	return db.rotateValueLogMuHeldToSeqCapture(l, l.vlogSeq+2, nil)
+}
+
+func fileHasBlockCodecFrames(ctx context.Context, path string, codec valuelog.BlockCodec) (bool, error) {
+	if path == "" {
+		return false, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	has, _, scanErr := valuelog.ReaderAtHasBlockCodecFramesContext(ctx, f, info.Size(), codec)
+	return has, scanErr
+}
+
+// SealActiveMinLZValueLogLanesIfCOWIdle seals any active ordinary value-log
+// lane whose current segment size is at least minActiveBytes and contains
+// BlockCodecMinLZ frames under the COW maintenance writer fence, and only when
+// the COW memtables are completely empty so no unflushed pointers can reference
+// any newly sealed segment.
+func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdle(minActiveBytes int64) (rotated int, clean bool, err error) {
+	if db == nil || db.cow == nil {
+		return 0, false, nil
+	}
+	err = db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{skipCheckpoint: true, completeAdmittedCOW: true}, func() error {
+		if db.closing.Load() {
+			return backenddb.ErrClosed
+		}
+		if !db.cowHasNoUnflushedWritesLocked() {
+			return nil
+		}
+		clean = true
+		activePaths := make(map[string]struct{})
+		sealLaneIfMinLZ := func(l *lane) error {
+			if l == nil || db.isLeafLogAppendLane(l) {
+				return nil
+			}
+			l.vlogMu.Lock()
+			path := l.vlogPath
+			if path == "" {
+				l.vlogMu.Unlock()
+				return nil
+			}
+			var size int64
+			if l.vlog != nil {
+				size = l.vlog.Size()
+			}
+			if info, statErr := os.Stat(path); statErr == nil && info.Size() > size {
+				size = info.Size()
+			}
+			if minActiveBytes > 0 && size < minActiveBytes {
+				activePaths[path] = struct{}{}
+				l.vlogMu.Unlock()
+				return nil
+			}
+			if l.vlog != nil {
+				if flushErr := l.vlog.Flush(); flushErr != nil {
+					activePaths[path] = struct{}{}
+					l.vlogMu.Unlock()
+					return flushErr
+				}
+			}
+			hasMinLZ, scanErr := fileHasBlockCodecFrames(context.Background(), path, valuelog.BlockCodecMinLZ)
+			if scanErr != nil || !hasMinLZ {
+				activePaths[path] = struct{}{}
+				l.vlogMu.Unlock()
+				return scanErr
+			}
+			if l.vlogRetainedPath == path {
+				l.vlogRetainedPath = ""
+			}
+			rotErr := db.rotateValueLogForCodecUpgradeMuHeld(l)
+			newPath := l.vlogPath
+			l.vlogMu.Unlock()
+			if newPath != "" {
+				activePaths[newPath] = struct{}{}
+			}
+			if rotErr != nil {
+				return rotErr
+			}
+			db.forgetValueLogRetain(path)
+			rotated++
+			return nil
+		}
+		for i := range db.lanes {
+			if rotErr := sealLaneIfMinLZ(&db.lanes[i]); rotErr != nil {
+				return rotErr
+			}
+		}
+		for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+			if rotErr := sealLaneIfMinLZ(l); rotErr != nil {
+				return rotErr
+			}
+		}
+		// Since cowHasNoUnflushedWritesLocked() holds under the COW maintenance
+		// fence, no unflushed pointers reference any already-closed ordinary
+		// MinLZ segment either; drop retained pins on closed MinLZ segments so
+		// CompactStorageFull can rewrite and GC them in the same pass.
+		for _, retainedPath := range db.valueOnlyLogPaths(db.valueLogRetainedPaths()) {
+			if _, isActive := activePaths[retainedPath]; isActive {
+				continue
+			}
+			if hasMinLZ, _ := fileHasBlockCodecFrames(context.Background(), retainedPath, valuelog.BlockCodecMinLZ); hasMinLZ {
+				db.forgetValueLogRetain(retainedPath)
 			}
 		}
 		return nil

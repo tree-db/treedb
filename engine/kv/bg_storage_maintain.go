@@ -1092,10 +1092,29 @@ func coreStorageBytes(stats CompactStorageStats) int64 {
 	return total
 }
 
+func nonCodecUpgradeValueLogRewriteDebt(d CompactStorageDebt) (segments int, bytes int64) {
+	segments = d.ValueLogRewriteSegments
+	if d.ValueLogCodecUpgradeSegments > 0 {
+		segments -= d.ValueLogCodecUpgradeSegments
+		if segments < 0 {
+			segments = 0
+		}
+	}
+	bytes = d.ValueLogRewriteBytes
+	if d.ValueLogCodecUpgradeBytes > 0 {
+		bytes -= d.ValueLogCodecUpgradeBytes
+		if bytes < 0 {
+			bytes = 0
+		}
+	}
+	return segments, bytes
+}
+
 func coreDebtReclaimableBytes(d CompactStorageDebt) int64 {
 	var total int64
-	if d.ValueLogRewriteBytes > 0 {
-		total = saturatingAddInt64(total, d.ValueLogRewriteBytes)
+	_, vlogRewriteBytes := nonCodecUpgradeValueLogRewriteDebt(d)
+	if vlogRewriteBytes > 0 {
+		total = saturatingAddInt64(total, vlogRewriteBytes)
 	}
 	if d.ValueLogGCBytes > 0 {
 		total = saturatingAddInt64(total, d.ValueLogGCBytes)
@@ -1154,10 +1173,11 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 		bloatRatio = float64(totalBytes) / float64(denom)
 	}
 
+	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := nonCodecUpgradeValueLogRewriteDebt(corePlan.RemainingDebt)
 	coreActionable := hasActionableBackgroundStorageDebt(corePlan.RemainingDebt) &&
 		(!corePlan.RemainingDebt.IndexVacuumRequired || indexVacuumActionable ||
-			corePlan.RemainingDebt.ValueLogRewriteSegments > 0 ||
-			corePlan.RemainingDebt.ValueLogRewriteBytes > 0 ||
+			nonCodecVlogRewriteSegments > 0 ||
+			nonCodecVlogRewriteBytes > 0 ||
 			corePlan.RemainingDebt.ValueLogGCSegments > 0 ||
 			corePlan.RemainingDebt.ValueLogGCBytes > 0 ||
 			corePlan.RemainingDebt.LeafPackGenerations > 0 ||
@@ -1250,8 +1270,9 @@ func isBenignBackgroundStorageCompactionError(err error) bool {
 }
 
 func hasActionableBackgroundStorageDebt(d CompactStorageDebt) bool {
-	if d.ValueLogRewriteSegments > 0 ||
-		d.ValueLogRewriteBytes > 0 ||
+	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := nonCodecUpgradeValueLogRewriteDebt(d)
+	if nonCodecVlogRewriteSegments > 0 ||
+		nonCodecVlogRewriteBytes > 0 ||
 		d.ValueLogGCSegments > 0 ||
 		d.ValueLogGCBytes > 0 ||
 		d.LeafPackGenerations > 0 ||

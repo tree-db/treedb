@@ -163,6 +163,18 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	if err := db.applyCachedCompactStorageOptions(ctx, &opts, true); err != nil {
 		return out, err
 	}
+	if db.cached != nil && db.cached.COWMode() && db.cached.HotBlockCodecMinLZEnabled() &&
+		(opts.Mode == CompactStorageDefault || opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive) {
+		rotated, _, rotErr := db.cached.SealActiveMinLZValueLogLanesIfCOWIdle(1)
+		if rotErr != nil {
+			return out, rotErr
+		}
+		if rotated > 0 {
+			if err := db.backend.RefreshValueLogSet(); err != nil {
+				return out, err
+			}
+		}
+	}
 	finishValueLogFence := func() {}
 	if db.cached != nil && opts.UnsafeValueLogReclaimFencedUnreferenced {
 		var err error

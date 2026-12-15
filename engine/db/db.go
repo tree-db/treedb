@@ -1152,6 +1152,13 @@ type ValueLogGenerationConfig struct {
 	//
 	// 0 uses the implementation default.
 	RewriteMinSegmentAge time.Duration
+	// HotBlockCodecMinLZ routes live hot ordinary value_vlog flushes through
+	// BlockCodecMinLZ when Policy != ValueLogGenerationOff and ValueLog.BlockCodec
+	// is ValueLogBlockZSTD (under ValueLogCompressionBlock or
+	// ValueLogCompressionAuto with AutoPolicy != ValueLogAutoSize), while quiet
+	// background maintenance and CompactStorageFull / CompactStorageExhaustive
+	// upgrade hot MinLZ segments to BlockCodecZSTD.
+	HotBlockCodecMinLZ bool
 }
 
 // ValueLogDomainThreshold overrides inline-vs-pointer placement policy for keys

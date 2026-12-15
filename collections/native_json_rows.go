@@ -1168,96 +1168,28 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 			}
 			numFrames := len(frameStarts)
 			frameStarts = append(frameStarts, len(ptrTasks))
-			prefetchFrameRun := func(cursor backenddb.NativeGroupedValueCursor, copyBuf *[]byte, start, end int, admitFn func(uint64) error) {
+			prefetchFrameRun := func(cursor backenddb.NativeGroupedValueCursor, start, end int, admitFn func(uint64) error) {
 				if cursor != nil && page.ValuePtrIsGrouped(ptrTasks[start].ptr) {
-					runLen := end - start
-					if runLen == 1 {
-						val, ok, err := cursor.BorrowGroupedValue(ptrTasks[start].ptr)
+					for k := start; k < end; k++ {
+						val, ok, err := cursor.BorrowGroupedValue(ptrTasks[k].ptr)
 						if err != nil {
-							ptrErrs[start] = err
+							ptrErrs[k] = err
 							return
 						}
 						if ok {
 							if len(val) == 0 {
-								ptrVals[start] = []byte{}
-								return
+								ptrVals[k] = []byte{}
+								continue
 							}
 							if err := admitFn(memtable.COWAllocationCharge(uint64(len(val)))); err != nil {
-								ptrErrs[start] = err
+								ptrErrs[k] = err
 								return
 							}
 							owned := make([]byte, len(val))
 							copy(owned, val)
-							ptrVals[start] = owned
-							return
-						}
-						ptrVals[start], ptrErrs[start] = physical.NativeValueAtPointer(ptrTasks[start].ptr, admitFn)
-						return
-					}
-					var inlineLens [32]int
-					var lens []int
-					if runLen <= len(inlineLens) {
-						lens = inlineLens[:runLen]
-					} else {
-						lens = make([]int, runLen)
-					}
-					buf := (*copyBuf)[:0]
-					anyBorrowed := false
-					for idx := 0; idx < runLen; idx++ {
-						k := start + idx
-						val, ok, err := cursor.BorrowGroupedValue(ptrTasks[k].ptr)
-						if err != nil {
-							ptrErrs[k] = err
-							*copyBuf = buf[:0]
-							return
-						}
-						if ok {
-							// Copy borrowed bytes immediately before the next
-							// BorrowGroupedValue call to strictly respect the
-							// NativeGroupedValueCursor borrow-lifetime contract.
-							lens[idx] = len(val)
-							buf = append(buf, val...)
-							anyBorrowed = true
-						} else {
-							lens[idx] = -1
-						}
-					}
-					*copyBuf = buf
-					if anyBorrowed {
-						totalBytes := uint64(len(buf))
-						if totalBytes > 0 {
-							if err := admitFn(memtable.COWAllocationCharge(totalBytes)); err != nil {
-								ptrErrs[start] = err
-								return
-							}
-							slab := make([]byte, totalBytes)
-							copy(slab, buf)
-							off := 0
-							for idx := 0; idx < runLen; idx++ {
-								n := lens[idx]
-								if n < 0 {
-									continue
-								}
-								if n == 0 {
-									ptrVals[start+idx] = []byte{}
-									continue
-								}
-								ptrVals[start+idx] = slab[off : off+n : off+n]
-								off += n
-							}
-						} else {
-							for idx := 0; idx < runLen; idx++ {
-								if lens[idx] == 0 {
-									ptrVals[start+idx] = []byte{}
-								}
-							}
-						}
-					}
-					for idx := 0; idx < runLen; idx++ {
-						if lens[idx] >= 0 {
+							ptrVals[k] = owned
 							continue
 						}
-						k := start + idx
 						ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
 						if ptrErrs[k] != nil {
 							return
@@ -1284,9 +1216,8 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 						defer cursor.Close()
 					}
 				}
-				var copyBuf []byte
 				for f := 0; f < numFrames; f++ {
-					prefetchFrameRun(cursor, &copyBuf, frameStarts[f], frameStarts[f+1], admitStage)
+					prefetchFrameRun(cursor, frameStarts[f], frameStarts[f+1], admitStage)
 				}
 			} else {
 				var admitMu sync.Mutex
@@ -1305,13 +1236,12 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 							defer cursor.Close()
 						}
 					}
-					var copyBuf []byte
 					for {
 						f := int(nextFrame.Add(1) - 1)
 						if f >= numFrames {
 							return
 						}
-						prefetchFrameRun(cursor, &copyBuf, frameStarts[f], frameStarts[f+1], admitLocked)
+						prefetchFrameRun(cursor, frameStarts[f], frameStarts[f+1], admitLocked)
 					}
 				}
 				var wg sync.WaitGroup

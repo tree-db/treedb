@@ -2286,6 +2286,7 @@ func (c *leafPageReadCache) retireLeafPtrs(ptrs []page.LeafLogPtr) uint64 {
 			continue
 		}
 		bucketEvicted := false
+		var recycledBuf []byte
 		for i := start; i < end; i++ {
 			slot := &tbl.slots[i]
 			if slot.keyFP.Load() != fp {
@@ -2304,6 +2305,11 @@ func (c *leafPageReadCache) retireLeafPtrs(ptrs []page.LeafLogPtr) uint64 {
 				slot.pageChecksumVerified.Store(false)
 				slot.copiedPageChecksumVerified.Store(false)
 				slot.recent.Store(false)
+				if cap(slot.data) >= page.PageSize {
+					recycledBuf = slot.data[:page.PageSize:page.PageSize]
+					slot.data = nil
+					c.backingBytes.Add(^uint64(page.PageSize - 1))
+				}
 				c.entries.Add(^uint64(0))
 				c.evictions.Add(1)
 				evicted++
@@ -2312,6 +2318,16 @@ func (c *leafPageReadCache) retireLeafPtrs(ptrs []page.LeafLogPtr) uint64 {
 				break
 			}
 			slot.mu.Unlock()
+		}
+		if recycledBuf != nil {
+			// Recycle while still holding bucket.mu (matching clearAndReleaseBacking's
+			// bucket.mu -> slabShard.mu lock order) so concurrent clearAndReleaseBacking
+			// cannot advance slabShard.gen before this page is accounted in freePages.
+			slabShard := &c.slabShards[bucketIndex&(leafPageReadCacheSlabShards-1)]
+			slabShard.mu.Lock()
+			slabShard.freePages = append(slabShard.freePages, recycledBuf)
+			slabShard.wakeWaitersLocked()
+			slabShard.mu.Unlock()
 		}
 		if bucketEvicted {
 			bucket.resetReadMissCandidateLocked()

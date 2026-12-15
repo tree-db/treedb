@@ -188,10 +188,27 @@ func evalFastURLHostRegexpReplace(src []byte, arena *ByteArena) (Value, error) {
 // DictBytes, and Dict slices)
 // ============================================================================
 
+func colDictCodesLen(col *collections.ProjectedColumnSlice) int {
+	if len(col.DictCodesU32) > 0 {
+		return len(col.DictCodesU32)
+	}
+	return len(col.DictCodes)
+}
+
+func colDictCodeAt(col *collections.ProjectedColumnSlice, r int) (int64, bool) {
+	if r < len(col.DictCodesU32) {
+		return int64(col.DictCodesU32[r]), true
+	}
+	if r < len(col.DictCodes) {
+		return col.DictCodes[r], true
+	}
+	return 0, false
+}
+
 func isDictStringColumn(col *collections.ProjectedColumnSlice, rows int) bool {
 	return col.Kind == collections.ProjectedColumnString &&
 		(col.DictBytes != nil || len(col.DictOffsets) > 1 || col.Dict != nil) &&
-		len(col.DictCodes) == rows
+		(len(col.DictCodesU32) == rows || len(col.DictCodes) == rows)
 }
 
 func dictColumnLen(col *collections.ProjectedColumnSlice) int {
@@ -1040,34 +1057,11 @@ func evalColumnarDictFilterMaskWithLUTs(
 			}
 		}
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-		codes, lut := col0.DictCodes, luts[p0Idx]
-		uLutLen := uint64(len(lut))
-		if !nullable0 && vis == nil {
-			for r, c := range codes {
-				if uint64(c) < uLutLen && lut[c] != 0 {
-					out = append(out, r)
-				}
-			}
-		} else if !nullable0 {
-			for r := 0; r < n; r++ {
-				if !vis[r] {
-					continue
-				}
-				c := codes[r]
-				if uint64(c) < uLutLen && lut[c] != 0 {
-					out = append(out, r)
-				}
-			}
+		lut := luts[p0Idx]
+		if codesU32 := col0.DictCodesU32; len(codesU32) == n {
+			out = evalDictPredFirst(codesU32, col0, lut, vis, nullable0, n, out)
 		} else {
-			for r := 0; r < n; r++ {
-				if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(col0, r) {
-					continue
-				}
-				c := codes[r]
-				if uint64(c) < uLutLen && lut[c] != 0 {
-					out = append(out, r)
-				}
-			}
+			out = evalDictPredFirst(col0.DictCodes, col0, lut, vis, nullable0, n, out)
 		}
 	}
 
@@ -1140,27 +1134,11 @@ func evalColumnarDictFilterMaskWithLUTs(
 				}
 			}
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-			codes, lut := col.DictCodes, luts[pi]
-			uLutLen := uint64(len(lut))
-			if !nullable {
-				for _, r := range out {
-					c := codes[r]
-					if uint64(c) < uLutLen && lut[c] != 0 {
-						out[w] = r
-						w++
-					}
-				}
+			lut := luts[pi]
+			if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
+				w = evalDictPredRefine(codesU32, col, lut, nullable, out)
 			} else {
-				for _, r := range out {
-					if columnarRowIsNullOrMissing(col, r) {
-						continue
-					}
-					c := codes[r]
-					if uint64(c) < uLutLen && lut[c] != 0 {
-						out[w] = r
-						w++
-					}
-				}
+				w = evalDictPredRefine(col.DictCodes, col, lut, nullable, out)
 			}
 		}
 		out = out[:w]
@@ -1191,8 +1169,8 @@ func rowMatchesColumnarFastPred(batch *collections.ProjectedColumnBatch, p *colu
 		_, ok := p.intSet[col.Int64s[r]]
 		return ok != p.negated
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-		c := col.DictCodes[r]
-		return uint64(c) < uint64(len(lut)) && lut[c] != 0
+		c, ok := colDictCodeAt(col, r)
+		return ok && uint64(c) < uint64(len(lut)) && lut[c] != 0
 	default:
 		return false
 	}
@@ -1371,25 +1349,11 @@ func rangeHasColumnarDictFilterMatch(
 			}
 			return false
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-			codes, lut := col0.DictCodes, luts[p0Idx]
-			uLutLen := uint64(len(lut))
-			if !nullable0 && vis == nil {
-				for _, c := range codes[start:end] {
-					if uint64(c) < uLutLen && lut[c] != 0 {
-						return true
-					}
-				}
-				return false
+			lut := luts[p0Idx]
+			if codesU32 := col0.DictCodesU32; len(codesU32) >= end {
+				return rangeHasDictPredSingle(codesU32, col0, lut, vis, nullable0, start, end)
 			}
-			for r := start; r < end; r++ {
-				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
-					continue
-				}
-				if c := codes[r]; uint64(c) < uLutLen && lut[c] != 0 {
-					return true
-				}
-			}
-			return false
+			return rangeHasDictPredSingle(col0.DictCodes, col0, lut, vis, nullable0, start, end)
 		}
 		return false
 	}
@@ -1460,14 +1424,27 @@ func rangeHasColumnarDictFilterMatch(
 			}
 		}
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictLt, colPredDictLte, colPredDictGt, colPredDictGte, colPredDictIn:
-		codes, lut := col0.DictCodes, luts[p0Idx]
-		uLutLen := uint64(len(lut))
-		for r := start; r < end; r++ {
-			if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
-				continue
+		lut := luts[p0Idx]
+		if codesU32 := col0.DictCodesU32; len(codesU32) >= end {
+			uLutLen32 := uint32(len(lut))
+			for r := start; r < end; r++ {
+				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+					continue
+				}
+				if c := codesU32[r]; c < uLutLen32 && lut[c] != 0 && restMatches(r) {
+					return true
+				}
 			}
-			if c := codes[r]; uint64(c) < uLutLen && lut[c] != 0 && restMatches(r) {
-				return true
+		} else {
+			codes := col0.DictCodes
+			uLutLen := uint64(len(lut))
+			for r := start; r < end; r++ {
+				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+					continue
+				}
+				if c := codes[r]; uint64(c) < uLutLen && lut[c] != 0 && restMatches(r) {
+					return true
+				}
 			}
 		}
 	}
@@ -1532,36 +1509,10 @@ func countColumnarDictFilterMatches(
 			if buildDictPredLUT(col0, p0, lut) == 0 {
 				return 0, true
 			}
-			codes := col0.DictCodes
-			uLutLen := uint64(len(lut))
-			var cnt int64
-			if !nullable0 && vis == nil {
-				for _, c := range codes {
-					if uint64(c) < uLutLen {
-						cnt += int64(lut[c])
-					}
-				}
-				return cnt, true
+			if codesU32 := col0.DictCodesU32; len(codesU32) == n {
+				return countDictPredSingle(codesU32, col0, lut, vis, nullable0, n), true
 			}
-			if !nullable0 {
-				for r := 0; r < n; r++ {
-					if vis[r] {
-						if c := codes[r]; uint64(c) < uLutLen {
-							cnt += int64(lut[c])
-						}
-					}
-				}
-				return cnt, true
-			}
-			for r := 0; r < n; r++ {
-				if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(col0, r) {
-					continue
-				}
-				if c := codes[r]; uint64(c) < uLutLen {
-					cnt += int64(lut[c])
-				}
-			}
-			return cnt, true
+			return countDictPredSingle(col0.DictCodes, col0, lut, vis, nullable0, n), true
 		}
 		// Single int64 predicate count without row-index staging.
 		vals := col0.Int64s
@@ -2240,62 +2191,11 @@ func accumulateSameDictColPart(
 
 	codeCounts := acquireInt64Slab(dictLen)
 	defer releaseInt64Slab(codeCounts)
-	codes := keyCol.DictCodes
-	uDict := uint64(dictLen)
-	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
 	var nullRows int64
-
-	if filtered {
-		if !keyNullable {
-			for _, r := range matched {
-				c := codes[r]
-				if uint64(c) < uDict {
-					codeCounts[c]++
-				} else {
-					nullRows++
-				}
-			}
-		} else {
-			for _, r := range matched {
-				if columnarRowIsNullOrMissing(keyCol, r) {
-					nullRows++
-					continue
-				}
-				c := codes[r]
-				if uint64(c) < uDict {
-					codeCounts[c]++
-				} else {
-					nullRows++
-				}
-			}
-		}
+	if codesU32 := keyCol.DictCodesU32; len(codesU32) == batch.Rows {
+		nullRows = countDictKeyHistogram(codesU32, keyCol, batch.Visible, filtered, matched, codeCounts, true)
 	} else {
-		vis := batch.Visible
-		if !keyNullable && vis == nil {
-			for _, c := range codes {
-				if uint64(c) < uDict {
-					codeCounts[c]++
-				} else {
-					nullRows++
-				}
-			}
-		} else {
-			for r := 0; r < batch.Rows; r++ {
-				if vis != nil && !vis[r] {
-					continue
-				}
-				if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
-					nullRows++
-					continue
-				}
-				c := codes[r]
-				if uint64(c) < uDict {
-					codeCounts[c]++
-				} else {
-					nullRows++
-				}
-			}
-		}
+		nullRows = countDictKeyHistogram(keyCol.DictCodes, keyCol, batch.Visible, filtered, matched, codeCounts, true)
 	}
 
 	numAggs := len(plan.aggs)
@@ -2850,8 +2750,8 @@ func updateDictLenAggsRow(
 			if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) {
 				continue
 			}
-			c := col.DictCodes[r]
-			if uint64(c) >= uint64(dictColumnLen(col)) {
+			c, ok := colDictCodeAt(col, r)
+			if !ok || uint64(c) >= uint64(dictColumnLen(col)) {
 				continue
 			}
 			if a.op == AggCount {
@@ -2942,51 +2842,11 @@ func accumulateGlobalDictLenPart(
 			if tbl.maxMemBytes <= 0 || int64(dictLen)*8 <= tbl.maxMemBytes/2 {
 				codeCounts := acquireInt64Slab(dictLen)
 				defer releaseInt64Slab(codeCounts)
-				codes := col.DictCodes
-				uDict := uint64(dictLen)
-				nullable := col.Valid != nil || col.Missing != nil
 				var rowsSeen int64
-				if filtered {
-					rowsSeen = int64(len(matched))
-					if !nullable {
-						for _, r := range matched {
-							if c := codes[r]; uint64(c) < uDict {
-								codeCounts[c]++
-							}
-						}
-					} else {
-						for _, r := range matched {
-							if columnarRowIsNullOrMissing(col, r) {
-								continue
-							}
-							if c := codes[r]; uint64(c) < uDict {
-								codeCounts[c]++
-							}
-						}
-					}
+				if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+					rowsSeen = countDictKeyHistogramRows(codesU32, col, batch.Rows, batch.Visible, filtered, matched, codeCounts)
 				} else {
-					vis := batch.Visible
-					if !nullable && vis == nil {
-						rowsSeen = int64(batch.Rows)
-						for _, c := range codes {
-							if uint64(c) < uDict {
-								codeCounts[c]++
-							}
-						}
-					} else {
-						for r := 0; r < batch.Rows; r++ {
-							if vis != nil && !vis[r] {
-								continue
-							}
-							rowsSeen++
-							if nullable && columnarRowIsNullOrMissing(col, r) {
-								continue
-							}
-							if c := codes[r]; uint64(c) < uDict {
-								codeCounts[c]++
-							}
-						}
-					}
+					rowsSeen = countDictKeyHistogramRows(col.DictCodes, col, batch.Rows, batch.Visible, filtered, matched, codeCounts)
 				}
 				if rowsSeen == 0 {
 					return true, nil
@@ -3188,9 +3048,6 @@ func accumulateConstInt64KeySingleDictLenPart(
 	}
 	dictLen := dictColumnLen(col)
 	numAggs := len(plan.aggs)
-	codes := col.DictCodes
-	uDict := uint64(dictLen)
-	nullable := col.Valid != nil || col.Missing != nil
 	dictRuneLens := col.DictRuneLens
 	hasRuneLens := len(dictRuneLens) >= dictLen
 	if hasRuneLens {
@@ -3226,120 +3083,22 @@ func accumulateConstInt64KeySingleDictLenPart(
 	}
 
 	if !hasMinMax && (hasRuneLens || (allASCII && hasFlat)) && batch.Rows <= 1<<30 {
-		var rowsSeen int64
-		var validCnt int64
-		var sumLen uint64
-		if filtered {
-			rowsSeen = int64(len(matched))
-			if rowsSeen == 0 {
-				return true, nil
-			}
-			if !nullable {
-				if hasRuneLens {
-					for i, r := range matched {
-						if i&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-						}
-						if c := codes[r]; uint64(c) < uint64(len(dictRuneLens)) {
-							sumLen += uint64(dictRuneLens[c])
-							validCnt++
-						}
-					}
-				} else {
-					for i, r := range matched {
-						if i&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-						}
-						if c := codes[r]; uint64(c) < uDict {
-							sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
-							validCnt++
-						}
-					}
-				}
-			} else {
-				for i, r := range matched {
-					if i&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							return true, err
-						}
-					}
-					if columnarRowIsNullOrMissing(col, r) {
-						continue
-					}
-					if c := codes[r]; uint64(c) < uDict {
-						if hasRuneLens {
-							sumLen += uint64(dictRuneLens[c])
-						} else {
-							sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
-						}
-						validCnt++
-					}
-				}
-			}
+		var (
+			rowsSeen int64
+			validCnt int64
+			sumLen   uint64
+			err      error
+		)
+		if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+			rowsSeen, validCnt, sumLen, err = sumGlobalDictLenFast(ctx, codesU32, col, batch.Rows, batch.Visible, filtered, matched, dictRuneLens, hasRuneLens, dictOffsets, dictLen)
 		} else {
-			vis := batch.Visible
-			if !nullable && vis == nil {
-				rowsSeen = int64(batch.Rows)
-				if rowsSeen == 0 {
-					return true, nil
-				}
-				cSlice := codes[:batch.Rows]
-				if hasRuneLens {
-					for i, c := range cSlice {
-						if i&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-						}
-						if uint64(c) < uint64(len(dictRuneLens)) {
-							sumLen += uint64(dictRuneLens[c])
-							validCnt++
-						}
-					}
-				} else {
-					for i, c := range cSlice {
-						if i&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-						}
-						if uint64(c) < uDict {
-							sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
-							validCnt++
-						}
-					}
-				}
-			} else {
-				for r := 0; r < batch.Rows; r++ {
-					if r&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							return true, err
-						}
-					}
-					if vis != nil && !vis[r] {
-						continue
-					}
-					rowsSeen++
-					if nullable && columnarRowIsNullOrMissing(col, r) {
-						continue
-					}
-					if c := codes[r]; uint64(c) < uDict {
-						if hasRuneLens {
-							sumLen += uint64(dictRuneLens[c])
-						} else {
-							sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
-						}
-						validCnt++
-					}
-				}
-				if rowsSeen == 0 {
-					return true, nil
-				}
-			}
+			rowsSeen, validCnt, sumLen, err = sumGlobalDictLenFast(ctx, col.DictCodes, col, batch.Rows, batch.Visible, filtered, matched, dictRuneLens, hasRuneLens, dictOffsets, dictLen)
+		}
+		if err != nil {
+			return true, err
+		}
+		if rowsSeen == 0 {
+			return true, nil
 		}
 
 		for ai, a := range plan.aggs {
@@ -3375,68 +3134,17 @@ func accumulateConstInt64KeySingleDictLenPart(
 		}
 		codeCounts := acquireInt64Slab(dictLen)
 		defer releaseInt64Slab(codeCounts)
-		var rowsSeen int64
-		if filtered {
-			rowsSeen = int64(len(matched))
-			if !nullable {
-				for i, r := range matched {
-					if i&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							return true, err
-						}
-					}
-					if c := codes[r]; uint64(c) < uDict {
-						codeCounts[c]++
-					}
-				}
-			} else {
-				for i, r := range matched {
-					if i&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							return true, err
-						}
-					}
-					if columnarRowIsNullOrMissing(col, r) {
-						continue
-					}
-					if c := codes[r]; uint64(c) < uDict {
-						codeCounts[c]++
-					}
-				}
-			}
+		var (
+			rowsSeen int64
+			err      error
+		)
+		if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+			rowsSeen, err = countDictKeyHistogramRowsCtx(ctx, codesU32, col, batch.Rows, batch.Visible, filtered, matched, codeCounts)
 		} else {
-			vis := batch.Visible
-			if !nullable && vis == nil {
-				rowsSeen = int64(batch.Rows)
-				for i, c := range codes[:batch.Rows] {
-					if i&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							return true, err
-						}
-					}
-					if uint64(c) < uDict {
-						codeCounts[c]++
-					}
-				}
-			} else {
-				for r := 0; r < batch.Rows; r++ {
-					if r&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							return true, err
-						}
-					}
-					if vis != nil && !vis[r] {
-						continue
-					}
-					rowsSeen++
-					if nullable && columnarRowIsNullOrMissing(col, r) {
-						continue
-					}
-					if c := codes[r]; uint64(c) < uDict {
-						codeCounts[c]++
-					}
-				}
-			}
+			rowsSeen, err = countDictKeyHistogramRowsCtx(ctx, col.DictCodes, col, batch.Rows, batch.Visible, filtered, matched, codeCounts)
+		}
+		if err != nil {
+			return true, err
 		}
 		if rowsSeen == 0 {
 			return true, nil
@@ -3623,325 +3331,10 @@ func accumulateInt64KeyDictLenPart(
 	if specLenIdx >= 0 {
 		argCol := &batch.Columns[plan.aggs[specLenIdx].colSlot]
 		if argCol.Valid == nil && argCol.Missing == nil {
-			codes := argCol.DictCodes
-			var cache []uint32
-			if lenCaches != nil {
-				cache = lenCaches[specLenIdx]
+			if codesU32 := argCol.DictCodesU32; len(codesU32) == batch.Rows {
+				return accumulateInt64KeySpecDictLen(ctx, codesU32, batch, keys, argCol, lenCaches, specLenIdx, specCntIdx, numAggs, plan, filtered, matched, local, tbl, scratch)
 			}
-			dictLen := dictColumnLen(argCol)
-			uDict := uint64(dictLen)
-			dictRuneLens := argCol.DictRuneLens
-			hasRuneLens := len(dictRuneLens) >= dictLen
-			if hasRuneLens {
-				dictRuneLens = dictRuneLens[:dictLen]
-			}
-			dictBytes := argCol.DictBytes
-			dictOffsets := argCol.DictOffsets
-			dictArena := argCol.DictArena
-			hasFlat := len(dictOffsets) >= dictLen+1 && dictLen > 0
-			if hasFlat {
-				dictOffsets = dictOffsets[:dictLen+1]
-			}
-			allASCII := !hasRuneLens && argCol.DictAllASCII
-			validUTF8 := !hasRuneLens && !allASCII && argCol.DictValidUTF8
-			maxMem := tbl.maxMemBytes
-			lenOp := plan.aggs[specLenIdx].op
-
-			flushRun := func(gi int, runSum uint64, runValid, runTotal int64) {
-				base := gi * numAggs
-				if runValid > 0 {
-					delta := fastIntAggAccum{count: runValid, sumLo: runSum, sumHi: 0}
-					local.aggs[base+specLenIdx].mergeInt(&delta, lenOp)
-				}
-				if specCntIdx >= 0 {
-					local.aggs[base+specCntIdx].count += runTotal
-				}
-			}
-
-			if filtered {
-				var lastKey int64
-				var lastValid bool
-				var lastGroupIdx int
-				var runSum uint64
-				var runValid, runTotal int64
-				switch {
-				case hasRuneLens && len(matched) <= 1<<30:
-					for i, r := range matched {
-						if i&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-						}
-						k := keys[r]
-						if !lastValid || k != lastKey {
-							if lastValid {
-								flushRun(lastGroupIdx, runSum, runValid, runTotal)
-								runSum, runValid, runTotal = 0, 0, 0
-							}
-							prevLen := len(local.keys)
-							gi := local.findOrInsert(k)
-							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-								if err := tbl.checkMemory(local.approxBytes()); err != nil {
-									return true, err
-								}
-							}
-							lastKey = k
-							lastValid = true
-							lastGroupIdx = gi
-						}
-						if c := codes[r]; uint64(c) < uint64(len(dictRuneLens)) {
-							runSum += uint64(dictRuneLens[c])
-							runValid++
-						}
-						runTotal++
-					}
-					if lastValid {
-						flushRun(lastGroupIdx, runSum, runValid, runTotal)
-					}
-				case allASCII && hasFlat && len(matched) <= 1<<30:
-					for i, r := range matched {
-						if i&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-						}
-						k := keys[r]
-						if !lastValid || k != lastKey {
-							if lastValid {
-								flushRun(lastGroupIdx, runSum, runValid, runTotal)
-								runSum, runValid, runTotal = 0, 0, 0
-							}
-							prevLen := len(local.keys)
-							gi := local.findOrInsert(k)
-							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-								if err := tbl.checkMemory(local.approxBytes()); err != nil {
-									return true, err
-								}
-							}
-							lastKey = k
-							lastValid = true
-							lastGroupIdx = gi
-						}
-						if c := codes[r]; uint64(c) < uDict {
-							runSum += uint64(dictOffsets[c+1] - dictOffsets[c])
-							runValid++
-						}
-						runTotal++
-					}
-					if lastValid {
-						flushRun(lastGroupIdx, runSum, runValid, runTotal)
-					}
-				default:
-					for i, r := range matched {
-						if i&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-						}
-						k := keys[r]
-						var gi int
-						if lastValid && k == lastKey {
-							gi = lastGroupIdx
-						} else {
-							prevLen := len(local.keys)
-							gi = local.findOrInsert(k)
-							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-								if err := tbl.checkMemory(local.approxBytes()); err != nil {
-									return true, err
-								}
-							}
-							lastKey = k
-							lastValid = true
-							lastGroupIdx = gi
-						}
-						base := gi * numAggs
-						if c := codes[r]; uint64(c) < uDict {
-							var l int64
-							if hasRuneLens {
-								l = int64(dictRuneLens[c])
-							} else if allASCII {
-								if hasFlat {
-									l = int64(dictOffsets[c+1] - dictOffsets[c])
-								} else if dictBytes != nil {
-									l = int64(len(dictBytes[c]))
-								} else {
-									l = int64(len(argCol.Dict[c]))
-								}
-							} else if v := cache[c]; v != 0 {
-								l = int64(v - 1)
-							} else {
-								if validUTF8 {
-									if hasFlat {
-										l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-									} else if dictBytes != nil {
-										l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
-									} else {
-										l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
-									}
-								} else if hasFlat {
-									l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-								} else if dictBytes != nil {
-									l = int64(dictRuneCountBytes(dictBytes[c]))
-								} else {
-									l = int64(dictRuneCountString(argCol.Dict[c]))
-								}
-								if uint64(l) < math.MaxUint32 {
-									cache[c] = uint32(l + 1)
-								}
-							}
-							local.aggs[base+specLenIdx].addInt(l)
-						}
-						if specCntIdx >= 0 {
-							local.aggs[base+specCntIdx].count++
-						}
-					}
-				}
-			} else {
-				vis := batch.Visible
-				var lastKey int64
-				var lastValid bool
-				var lastGroupIdx int
-				var runSum uint64
-				var runValid, runTotal int64
-				n := batch.Rows
-				if vis == nil && len(keys) >= n && len(codes) >= n && n <= 1<<30 && (hasRuneLens || (allASCII && hasFlat)) {
-					kSlice := keys[:n]
-					cSlice := codes[:n]
-					if hasRuneLens {
-						for r, k := range kSlice {
-							if r&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									return true, err
-								}
-							}
-							if !lastValid || k != lastKey {
-								if lastValid {
-									flushRun(lastGroupIdx, runSum, runValid, runTotal)
-									runSum, runValid, runTotal = 0, 0, 0
-								}
-								prevLen := len(local.keys)
-								gi := local.findOrInsert(k)
-								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-									if err := tbl.checkMemory(local.approxBytes()); err != nil {
-										return true, err
-									}
-								}
-								lastKey = k
-								lastValid = true
-								lastGroupIdx = gi
-							}
-							if c := cSlice[r]; uint64(c) < uint64(len(dictRuneLens)) {
-								runSum += uint64(dictRuneLens[c])
-								runValid++
-							}
-							runTotal++
-						}
-						if lastValid {
-							flushRun(lastGroupIdx, runSum, runValid, runTotal)
-						}
-					} else {
-						for r, k := range kSlice {
-							if r&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									return true, err
-								}
-							}
-							if !lastValid || k != lastKey {
-								if lastValid {
-									flushRun(lastGroupIdx, runSum, runValid, runTotal)
-									runSum, runValid, runTotal = 0, 0, 0
-								}
-								prevLen := len(local.keys)
-								gi := local.findOrInsert(k)
-								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-									if err := tbl.checkMemory(local.approxBytes()); err != nil {
-										return true, err
-									}
-								}
-								lastKey = k
-								lastValid = true
-								lastGroupIdx = gi
-							}
-							if c := cSlice[r]; uint64(c) < uDict {
-								runSum += uint64(dictOffsets[c+1] - dictOffsets[c])
-								runValid++
-							}
-							runTotal++
-						}
-						if lastValid {
-							flushRun(lastGroupIdx, runSum, runValid, runTotal)
-						}
-					}
-				} else {
-					for r := 0; r < n; r++ {
-						if r&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-						}
-						if vis != nil && !vis[r] {
-							continue
-						}
-						k := keys[r]
-						var gi int
-						if lastValid && k == lastKey {
-							gi = lastGroupIdx
-						} else {
-							prevLen := len(local.keys)
-							gi = local.findOrInsert(k)
-							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-								if err := tbl.checkMemory(local.approxBytes()); err != nil {
-									return true, err
-								}
-							}
-							lastKey = k
-							lastValid = true
-							lastGroupIdx = gi
-						}
-						base := gi * numAggs
-						if c := codes[r]; uint64(c) < uDict {
-							var l int64
-							if hasRuneLens {
-								l = int64(dictRuneLens[c])
-							} else if allASCII {
-								if hasFlat {
-									l = int64(dictOffsets[c+1] - dictOffsets[c])
-								} else if dictBytes != nil {
-									l = int64(len(dictBytes[c]))
-								} else {
-									l = int64(len(argCol.Dict[c]))
-								}
-							} else if v := cache[c]; v != 0 {
-								l = int64(v - 1)
-							} else {
-								if validUTF8 {
-									if hasFlat {
-										l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-									} else if dictBytes != nil {
-										l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
-									} else {
-										l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
-									}
-								} else if hasFlat {
-									l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-								} else if dictBytes != nil {
-									l = int64(dictRuneCountBytes(dictBytes[c]))
-								} else {
-									l = int64(dictRuneCountString(argCol.Dict[c]))
-								}
-								if uint64(l) < math.MaxUint32 {
-									cache[c] = uint32(l + 1)
-								}
-							}
-							local.aggs[base+specLenIdx].addInt(l)
-						}
-						if specCntIdx >= 0 {
-							local.aggs[base+specCntIdx].count++
-						}
-					}
-				}
-			}
-			return flushInt64TagLocalToArena(local, false, nil, plan.aggs, tbl, scratch)
+			return accumulateInt64KeySpecDictLen(ctx, argCol.DictCodes, batch, keys, argCol, lenCaches, specLenIdx, specCntIdx, numAggs, plan, filtered, matched, local, tbl, scratch)
 		}
 	}
 
@@ -4300,389 +3693,18 @@ func accumulateInt64KeyDictLenFusedNeqPart(
 
 	if specLenIdx >= 0 && filterSlot == plan.aggs[specLenIdx].colSlot {
 		argCol := &batch.Columns[filterSlot]
-		codes := argCol.DictCodes
-		var cache []uint32
-		if lenCaches != nil {
-			cache = lenCaches[specLenIdx]
+		if codesU32 := argCol.DictCodesU32; len(codesU32) == n {
+			return accumulateInt64KeySpecDictLenNeq(ctx, codesU32, keys, argCol, lenCaches, specLenIdx, specCntIdx, numAggs, plan, vis, n, filterNullable, exclCode, local, tbl, scratch)
 		}
-		dictLen := dictColumnLen(argCol)
-		uDict := uint64(dictLen)
-		dictRuneLens := argCol.DictRuneLens
-		hasRuneLens := len(dictRuneLens) >= dictLen
-		if hasRuneLens {
-			dictRuneLens = dictRuneLens[:dictLen]
-		}
-		dictBytes := argCol.DictBytes
-		dictOffsets := argCol.DictOffsets
-		dictArena := argCol.DictArena
-		hasFlat := len(dictOffsets) >= dictLen+1 && dictLen > 0
-		if hasFlat {
-			dictOffsets = dictOffsets[:dictLen+1]
-		}
-		allASCII := !hasRuneLens && argCol.DictAllASCII
-		validUTF8 := !hasRuneLens && !allASCII && argCol.DictValidUTF8
-		maxMem := tbl.maxMemBytes
-		lenOp := plan.aggs[specLenIdx].op
-
-		flushRun := func(gi int, runSum uint64, runCount int64) {
-			base := gi * numAggs
-			if runCount > 0 {
-				delta := fastIntAggAccum{count: runCount, sumLo: runSum, sumHi: 0}
-				local.aggs[base+specLenIdx].mergeInt(&delta, lenOp)
-				if specCntIdx >= 0 {
-					local.aggs[base+specCntIdx].count += runCount
-				}
-			}
-		}
-
-		lookupLen := func(c int64) int64 {
-			if hasRuneLens {
-				return int64(dictRuneLens[c])
-			}
-			if allASCII {
-				if hasFlat {
-					return int64(dictOffsets[c+1] - dictOffsets[c])
-				}
-				if dictBytes != nil {
-					return int64(len(dictBytes[c]))
-				}
-				return int64(len(argCol.Dict[c]))
-			}
-			if uint64(c) < uint64(len(cache)) {
-				if v := cache[c]; v != 0 {
-					return int64(v - 1)
-				}
-			}
-			var l int64
-			if validUTF8 {
-				if hasFlat {
-					l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-				} else if dictBytes != nil {
-					l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
-				} else {
-					l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
-				}
-			} else if hasFlat {
-				l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
-			} else if dictBytes != nil {
-				l = int64(dictRuneCountBytes(dictBytes[c]))
-			} else {
-				l = int64(dictRuneCountString(argCol.Dict[c]))
-			}
-			if uint64(c) < uint64(len(cache)) && uint64(l) < math.MaxUint32 {
-				cache[c] = uint32(l + 1)
-			}
-			return l
-		}
-
-		if !filterNullable && vis == nil && len(keys) >= n && len(codes) >= n && n <= 1<<30 {
-			kSlice := keys[:n]
-			cSlice := codes[:n]
-			switch {
-			case hasRuneLens:
-				dLens := dictRuneLens
-				uLens := uint64(len(dLens))
-				startRow := 0
-				for ; startRow < n; startRow++ {
-					c := cSlice[startRow]
-					if c != exclCode && uint64(c) < uLens {
-						break
-					}
-				}
-				if startRow >= n {
-					return true, nil
-				}
-				lastKey := kSlice[startRow]
-				lastGroupIdx := local.findOrInsert(lastKey)
-				if maxMem > 0 {
-					if err := tbl.checkMemory(local.approxBytes()); err != nil {
-						return true, err
-					}
-				}
-				runSum := uint64(dLens[cSlice[startRow]])
-				runCount := int64(1)
-				for base := startRow + 1; base < n; base += 4096 {
-					if err := ctx.Err(); err != nil {
-						return true, err
-					}
-					end := base + 4096
-					if end > n {
-						end = n
-					}
-					ks := kSlice[base:end]
-					cs := cSlice[base:end]
-					m := len(ks)
-					_ = cs[m-1]
-					i := 0
-					for ; i+3 < m; i += 4 {
-						k0, k1, k2, k3 := ks[i], ks[i+1], ks[i+2], ks[i+3]
-						c0, c1, c2, c3 := cs[i], cs[i+1], cs[i+2], cs[i+3]
-						if ((k0^lastKey)|(k1^lastKey)|(k2^lastKey)|(k3^lastKey)) == 0 &&
-							c0 != exclCode && c1 != exclCode && c2 != exclCode && c3 != exclCode &&
-							uint64(c0) < uLens && uint64(c1) < uLens && uint64(c2) < uLens && uint64(c3) < uLens {
-							runSum += uint64(dLens[c0]) + uint64(dLens[c1]) + uint64(dLens[c2]) + uint64(dLens[c3])
-							runCount += 4
-							continue
-						}
-						for j := i; j < i+4; j++ {
-							c := cs[j]
-							if c == exclCode || uint64(c) >= uLens {
-								continue
-							}
-							k := ks[j]
-							if k != lastKey {
-								flushRun(lastGroupIdx, runSum, runCount)
-								runSum, runCount = 0, 0
-								prevLen := len(local.keys)
-								gi := local.findOrInsert(k)
-								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-									if err := tbl.checkMemory(local.approxBytes()); err != nil {
-										return true, err
-									}
-								}
-								lastKey = k
-								lastGroupIdx = gi
-							}
-							runSum += uint64(dLens[c])
-							runCount++
-						}
-					}
-					for ; i < m; i++ {
-						c := cs[i]
-						if c == exclCode || uint64(c) >= uLens {
-							continue
-						}
-						k := ks[i]
-						if k != lastKey {
-							flushRun(lastGroupIdx, runSum, runCount)
-							runSum, runCount = 0, 0
-							prevLen := len(local.keys)
-							gi := local.findOrInsert(k)
-							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-								if err := tbl.checkMemory(local.approxBytes()); err != nil {
-									return true, err
-								}
-							}
-							lastKey = k
-							lastGroupIdx = gi
-						}
-						runSum += uint64(dLens[c])
-						runCount++
-					}
-				}
-				flushRun(lastGroupIdx, runSum, runCount)
-			case allASCII && hasFlat:
-				offs := dictOffsets
-				startRow := 0
-				for ; startRow < n; startRow++ {
-					c := cSlice[startRow]
-					if c != exclCode && uint64(c) < uDict {
-						break
-					}
-				}
-				if startRow >= n {
-					return true, nil
-				}
-				lastKey := kSlice[startRow]
-				lastGroupIdx := local.findOrInsert(lastKey)
-				if maxMem > 0 {
-					if err := tbl.checkMemory(local.approxBytes()); err != nil {
-						return true, err
-					}
-				}
-				c0 := cSlice[startRow]
-				runSum := uint64(offs[c0+1] - offs[c0])
-				runCount := int64(1)
-				for base := startRow + 1; base < n; base += 4096 {
-					if err := ctx.Err(); err != nil {
-						return true, err
-					}
-					end := base + 4096
-					if end > n {
-						end = n
-					}
-					ks := kSlice[base:end]
-					cs := cSlice[base:end]
-					m := len(ks)
-					_ = cs[m-1]
-					i := 0
-					for ; i+3 < m; i += 4 {
-						k0, k1, k2, k3 := ks[i], ks[i+1], ks[i+2], ks[i+3]
-						c0, c1, c2, c3 := cs[i], cs[i+1], cs[i+2], cs[i+3]
-						if ((k0^lastKey)|(k1^lastKey)|(k2^lastKey)|(k3^lastKey)) == 0 &&
-							c0 != exclCode && c1 != exclCode && c2 != exclCode && c3 != exclCode &&
-							uint64(c0) < uDict && uint64(c1) < uDict && uint64(c2) < uDict && uint64(c3) < uDict {
-							runSum += uint64(offs[c0+1]-offs[c0]) + uint64(offs[c1+1]-offs[c1]) + uint64(offs[c2+1]-offs[c2]) + uint64(offs[c3+1]-offs[c3])
-							runCount += 4
-							continue
-						}
-						for j := i; j < i+4; j++ {
-							c := cs[j]
-							if c == exclCode || uint64(c) >= uDict {
-								continue
-							}
-							k := ks[j]
-							if k != lastKey {
-								flushRun(lastGroupIdx, runSum, runCount)
-								runSum, runCount = 0, 0
-								prevLen := len(local.keys)
-								gi := local.findOrInsert(k)
-								if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-									if err := tbl.checkMemory(local.approxBytes()); err != nil {
-										return true, err
-									}
-								}
-								lastKey = k
-								lastGroupIdx = gi
-							}
-							runSum += uint64(offs[c+1] - offs[c])
-							runCount++
-						}
-					}
-					for ; i < m; i++ {
-						c := cs[i]
-						if c == exclCode || uint64(c) >= uDict {
-							continue
-						}
-						k := ks[i]
-						if k != lastKey {
-							flushRun(lastGroupIdx, runSum, runCount)
-							runSum, runCount = 0, 0
-							prevLen := len(local.keys)
-							gi := local.findOrInsert(k)
-							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-								if err := tbl.checkMemory(local.approxBytes()); err != nil {
-									return true, err
-								}
-							}
-							lastKey = k
-							lastGroupIdx = gi
-						}
-						runSum += uint64(offs[c+1] - offs[c])
-						runCount++
-					}
-				}
-				flushRun(lastGroupIdx, runSum, runCount)
-			default:
-				startRow := 0
-				for ; startRow < n; startRow++ {
-					c := cSlice[startRow]
-					if c != exclCode && uint64(c) < uDict {
-						break
-					}
-				}
-				if startRow >= n {
-					return true, nil
-				}
-				lastKey := kSlice[startRow]
-				lastGroupIdx := local.findOrInsert(lastKey)
-				if maxMem > 0 {
-					if err := tbl.checkMemory(local.approxBytes()); err != nil {
-						return true, err
-					}
-				}
-				runSum := uint64(lookupLen(cSlice[startRow]))
-				runCount := int64(1)
-				for base := startRow + 1; base < n; base += 4096 {
-					if err := ctx.Err(); err != nil {
-						return true, err
-					}
-					end := base + 4096
-					if end > n {
-						end = n
-					}
-					ks := kSlice[base:end]
-					cs := cSlice[base:end]
-					_ = cs[len(ks)-1]
-					for i, k := range ks {
-						c := cs[i]
-						if c == exclCode || uint64(c) >= uDict {
-							continue
-						}
-						if k != lastKey {
-							flushRun(lastGroupIdx, runSum, runCount)
-							runSum, runCount = 0, 0
-							prevLen := len(local.keys)
-							gi := local.findOrInsert(k)
-							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-								if err := tbl.checkMemory(local.approxBytes()); err != nil {
-									return true, err
-								}
-							}
-							lastKey = k
-							lastGroupIdx = gi
-						}
-						runSum += uint64(lookupLen(c))
-						runCount++
-					}
-				}
-				flushRun(lastGroupIdx, runSum, runCount)
-			}
-			return flushInt64TagLocalToArena(local, false, nil, plan.aggs, tbl, scratch)
-		}
-
-		// Nullable filter column or deleted rows (vis != nil) or n > 1<<30.
-		var lastKey int64
-		var lastValid bool
-		var lastGroupIdx int
-		var runSum uint64
-		var runCount int64
-		canBufferRun := n <= 1<<30
-		for r := 0; r < n; r++ {
-			if r&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return true, err
-				}
-			}
-			if vis != nil && !vis[r] {
-				continue
-			}
-			if filterNullable && columnarRowIsNullOrMissing(argCol, r) {
-				continue
-			}
-			c := codes[r]
-			if c == exclCode || uint64(c) >= uDict {
-				continue
-			}
-			k := keys[r]
-			if !lastValid || k != lastKey {
-				if canBufferRun && lastValid {
-					flushRun(lastGroupIdx, runSum, runCount)
-					runSum, runCount = 0, 0
-				}
-				prevLen := len(local.keys)
-				gi := local.findOrInsert(k)
-				if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-					if err := tbl.checkMemory(local.approxBytes()); err != nil {
-						return true, err
-					}
-				}
-				lastKey = k
-				lastValid = true
-				lastGroupIdx = gi
-			}
-			l := lookupLen(c)
-			if canBufferRun {
-				runSum += uint64(l)
-				runCount++
-			} else {
-				base := lastGroupIdx * numAggs
-				local.aggs[base+specLenIdx].addInt(l)
-				if specCntIdx >= 0 {
-					local.aggs[base+specCntIdx].count++
-				}
-			}
-		}
-		if canBufferRun && lastValid {
-			flushRun(lastGroupIdx, runSum, runCount)
-		}
-		return flushInt64TagLocalToArena(local, false, nil, plan.aggs, tbl, scratch)
+		return accumulateInt64KeySpecDictLenNeq(ctx, argCol.DictCodes, keys, argCol, lenCaches, specLenIdx, specCntIdx, numAggs, plan, vis, n, filterNullable, exclCode, local, tbl, scratch)
 	}
 
 	// General path: nullable int64 key, MIN/MAX/COUNT(length), >2 aggs, or
 	// filter on a different dictionary column than length(...).
 	filterCol := &batch.Columns[filterSlot]
+	filterCodesU32 := filterCol.DictCodesU32
 	filterCodes := filterCol.DictCodes
+	useFilterU32 := len(filterCodesU32) == n
 	uFilterDict := uint64(dictColumnLen(filterCol))
 	var hasNullKey bool
 	var nullAggs []fastIntAggAccum
@@ -4701,7 +3723,13 @@ func accumulateInt64KeyDictLenFusedNeqPart(
 		if filterNullable && columnarRowIsNullOrMissing(filterCol, r) {
 			continue
 		}
-		if fc := filterCodes[r]; fc == exclCode || uint64(fc) >= uFilterDict {
+		var fc int64
+		if useFilterU32 {
+			fc = int64(filterCodesU32[r])
+		} else {
+			fc = filterCodes[r]
+		}
+		if fc == exclCode || uint64(fc) >= uFilterDict {
 			continue
 		}
 		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
@@ -4769,7 +3797,9 @@ func accumulateDictKeyDictLenPart(
 	defer releaseUint8Slab(active)
 	partAggs := acquireFastIntAggSlab(dictLen * numAggs)
 	defer releaseFastIntAggSlab(partAggs)
+	codesU32 := keyCol.DictCodesU32
 	codes := keyCol.DictCodes
+	useKeyU32 := len(codesU32) == batch.Rows
 	uDict := uint64(dictLen)
 	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
 	var hasNullKey bool
@@ -4784,7 +3814,12 @@ func accumulateDictKeyDictLenPart(
 			updateDictLenAggsRow(batch, plan.aggs, lenCaches, nullAggs, r)
 			return
 		}
-		c := codes[r]
+		var c int64
+		if useKeyU32 {
+			c = int64(codesU32[r])
+		} else {
+			c = codes[r]
+		}
 		if uint64(c) >= uDict {
 			if !hasNullKey {
 				hasNullKey = true
@@ -7590,6 +6625,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		SkipDictBytesMaterialization:  true,
 		PopulateDictHashes:            wantPopulateDictHashes(true),
 		ZeroCopyGranules:              preFilter == nil,
+		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 	}
 	if preFilter != nil {
 		scanOpts.PreFilterColumns = preFilter.preFilterColumns()
@@ -7683,8 +6719,6 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				tr.dictOffPtr = nil
 			}
 			seen := workerSeen[workerID][:dictLen]
-			codes := col.DictCodes
-			uDict := uint64(len(seen))
 			pinDictRef := func() (uint32, bool) {
 				if !col.DictImmutable || len(col.DictOffsets) != dictLen+1 || len(col.DictHashes) < dictLen || globalStrDistinctDictRefForceDisable.Load() {
 					return 0, false
@@ -7763,107 +6797,10 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 			if useNewCodes {
 				newCodes := workerNewCodes[workerID][:0]
-				if filtered {
-					if !nullable {
-						var prevCode int64
-						hasPrev := false
-						for _, r := range matched {
-							c := codes[r]
-							if hasPrev && c == prevCode {
-								continue
-							}
-							prevCode = c
-							hasPrev = true
-							if uc := uint64(c); uc < uDict && seen[uc] == 0 {
-								seen[uc] = 1
-								newCodes = append(newCodes, uint32(uc))
-							}
-						}
-					} else {
-						var prevCode int64
-						hasPrev := false
-						for _, r := range matched {
-							if columnarRowIsNullOrMissing(col, r) {
-								continue
-							}
-							c := codes[r]
-							if hasPrev && c == prevCode {
-								continue
-							}
-							prevCode = c
-							hasPrev = true
-							if uc := uint64(c); uc < uDict && seen[uc] == 0 {
-								seen[uc] = 1
-								newCodes = append(newCodes, uint32(uc))
-							}
-						}
-					}
-				} else if !nullable && vis == nil {
-					n := len(codes)
-					if n > 0 {
-						prev := ^codes[0]
-						i := 0
-						for ; i+3 < n; i += 4 {
-							s := codes[i : i+4 : i+4]
-							c0, c1, c2, c3 := s[0], s[1], s[2], s[3]
-							if c0 != prev {
-								prev = c0
-								if uc := uint64(c0); uc < uDict && seen[uc] == 0 {
-									seen[uc] = 1
-									newCodes = append(newCodes, uint32(uc))
-								}
-							}
-							if c1 != prev {
-								prev = c1
-								if uc := uint64(c1); uc < uDict && seen[uc] == 0 {
-									seen[uc] = 1
-									newCodes = append(newCodes, uint32(uc))
-								}
-							}
-							if c2 != prev {
-								prev = c2
-								if uc := uint64(c2); uc < uDict && seen[uc] == 0 {
-									seen[uc] = 1
-									newCodes = append(newCodes, uint32(uc))
-								}
-							}
-							if c3 != prev {
-								prev = c3
-								if uc := uint64(c3); uc < uDict && seen[uc] == 0 {
-									seen[uc] = 1
-									newCodes = append(newCodes, uint32(uc))
-								}
-							}
-						}
-						for ; i < n; i++ {
-							c := codes[i]
-							if c != prev {
-								prev = c
-								if uc := uint64(c); uc < uDict && seen[uc] == 0 {
-									seen[uc] = 1
-									newCodes = append(newCodes, uint32(uc))
-								}
-							}
-						}
-					}
+				if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+					newCodes = collectGlobalStrDistinctNewCodes(codesU32, col, batch.Rows, vis, nullable, filtered, matched, seen, newCodes)
 				} else {
-					var prevCode int64
-					hasPrev := false
-					for r := 0; r < batch.Rows; r++ {
-						if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
-							continue
-						}
-						c := codes[r]
-						if hasPrev && c == prevCode {
-							continue
-						}
-						prevCode = c
-						hasPrev = true
-						if uc := uint64(c); uc < uDict && seen[uc] == 0 {
-							seen[uc] = 1
-							newCodes = append(newCodes, uint32(uc))
-						}
-					}
+					newCodes = collectGlobalStrDistinctNewCodes(col.DictCodes, col, batch.Rows, vis, nullable, filtered, matched, seen, newCodes)
 				}
 				workerNewCodes[workerID] = newCodes[:0]
 				if len(newCodes) == 0 {
@@ -8001,108 +6938,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			}
 
 			// Tight-memory 2-state seen scan (0=unseen, 1=newly seen in granule, 2=already emitted).
-			anyNew := false
-			if filtered {
-				if !nullable {
-					var prevCode int64
-					hasPrev := false
-					for _, r := range matched {
-						c := codes[r]
-						if hasPrev && c == prevCode {
-							continue
-						}
-						prevCode = c
-						hasPrev = true
-						if uc := uint64(c); uc < uDict && seen[uc] == 0 {
-							seen[uc] = 1
-							anyNew = true
-						}
-					}
-				} else {
-					var prevCode int64
-					hasPrev := false
-					for _, r := range matched {
-						if columnarRowIsNullOrMissing(col, r) {
-							continue
-						}
-						c := codes[r]
-						if hasPrev && c == prevCode {
-							continue
-						}
-						prevCode = c
-						hasPrev = true
-						if uc := uint64(c); uc < uDict && seen[uc] == 0 {
-							seen[uc] = 1
-							anyNew = true
-						}
-					}
-				}
-			} else if !nullable && vis == nil {
-				n := len(codes)
-				if n > 0 {
-					prev := ^codes[0]
-					i := 0
-					for ; i+3 < n; i += 4 {
-						s := codes[i : i+4 : i+4]
-						c0, c1, c2, c3 := s[0], s[1], s[2], s[3]
-						if c0 != prev {
-							prev = c0
-							if uc := uint64(c0); uc < uDict && seen[uc] == 0 {
-								seen[uc] = 1
-								anyNew = true
-							}
-						}
-						if c1 != prev {
-							prev = c1
-							if uc := uint64(c1); uc < uDict && seen[uc] == 0 {
-								seen[uc] = 1
-								anyNew = true
-							}
-						}
-						if c2 != prev {
-							prev = c2
-							if uc := uint64(c2); uc < uDict && seen[uc] == 0 {
-								seen[uc] = 1
-								anyNew = true
-							}
-						}
-						if c3 != prev {
-							prev = c3
-							if uc := uint64(c3); uc < uDict && seen[uc] == 0 {
-								seen[uc] = 1
-								anyNew = true
-							}
-						}
-					}
-					for ; i < n; i++ {
-						c := codes[i]
-						if c != prev {
-							prev = c
-							if uc := uint64(c); uc < uDict && seen[uc] == 0 {
-								seen[uc] = 1
-								anyNew = true
-							}
-						}
-					}
-				}
+			var anyNew bool
+			if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+				anyNew = markGlobalStrDistinctSeen2State(codesU32, col, batch.Rows, vis, nullable, filtered, matched, seen)
 			} else {
-				var prevCode int64
-				hasPrev := false
-				for r := 0; r < batch.Rows; r++ {
-					if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
-						continue
-					}
-					c := codes[r]
-					if hasPrev && c == prevCode {
-						continue
-					}
-					prevCode = c
-					hasPrev = true
-					if uc := uint64(c); uc < uDict && seen[uc] == 0 {
-						seen[uc] = 1
-						anyNew = true
-					}
-				}
+				anyNew = markGlobalStrDistinctSeen2State(col.DictCodes, col, batch.Rows, vis, nullable, filtered, matched, seen)
 			}
 			if !anyNew {
 				return nil
@@ -8708,4 +7548,1444 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	stats.MemoryBytesUsed = peakMem.Load()
 	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)
 	return rows, true, err
+}
+
+func evalDictPredFirst[C ~int64 | ~uint32](
+	codes []C,
+	col0 *collections.ProjectedColumnSlice,
+	lut []uint8,
+	vis []bool,
+	nullable0 bool,
+	n int,
+	out []int,
+) []int {
+	uLutLen := uint64(len(lut))
+	if !nullable0 && vis == nil {
+		for r, c := range codes {
+			if uint64(c) < uLutLen && lut[c] != 0 {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	if !nullable0 {
+		for r := 0; r < n; r++ {
+			if !vis[r] {
+				continue
+			}
+			c := codes[r]
+			if uint64(c) < uLutLen && lut[c] != 0 {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	for r := 0; r < n; r++ {
+		if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(col0, r) {
+			continue
+		}
+		c := codes[r]
+		if uint64(c) < uLutLen && lut[c] != 0 {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func evalDictPredRefine[C ~int64 | ~uint32](
+	codes []C,
+	col *collections.ProjectedColumnSlice,
+	lut []uint8,
+	nullable bool,
+	out []int,
+) int {
+	uLutLen := uint64(len(lut))
+	w := 0
+	if !nullable {
+		for _, r := range out {
+			c := codes[r]
+			if uint64(c) < uLutLen && lut[c] != 0 {
+				out[w] = r
+				w++
+			}
+		}
+		return w
+	}
+	for _, r := range out {
+		if columnarRowIsNullOrMissing(col, r) {
+			continue
+		}
+		c := codes[r]
+		if uint64(c) < uLutLen && lut[c] != 0 {
+			out[w] = r
+			w++
+		}
+	}
+	return w
+}
+
+func rangeHasDictPredSingle[C ~int64 | ~uint32](
+	codes []C,
+	col0 *collections.ProjectedColumnSlice,
+	lut []uint8,
+	vis []bool,
+	nullable0 bool,
+	start, end int,
+) bool {
+	uLutLen := uint64(len(lut))
+	if !nullable0 && vis == nil {
+		for _, c := range codes[start:end] {
+			if uint64(c) < uLutLen && lut[c] != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for r := start; r < end; r++ {
+		if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+			continue
+		}
+		if c := codes[r]; uint64(c) < uLutLen && lut[c] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func countDictPredSingle[C ~int64 | ~uint32](
+	codes []C,
+	col0 *collections.ProjectedColumnSlice,
+	lut []uint8,
+	vis []bool,
+	nullable0 bool,
+	n int,
+) int64 {
+	uLutLen := uint64(len(lut))
+	var cnt int64
+	if !nullable0 && vis == nil {
+		for _, c := range codes {
+			if uint64(c) < uLutLen {
+				cnt += int64(lut[c])
+			}
+		}
+		return cnt
+	}
+	if !nullable0 {
+		for r := 0; r < n; r++ {
+			if vis[r] {
+				if c := codes[r]; uint64(c) < uLutLen {
+					cnt += int64(lut[c])
+				}
+			}
+		}
+		return cnt
+	}
+	for r := 0; r < n; r++ {
+		if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(col0, r) {
+			continue
+		}
+		if c := codes[r]; uint64(c) < uLutLen {
+			cnt += int64(lut[c])
+		}
+	}
+	return cnt
+}
+
+func countDictKeyHistogram[C ~int64 | ~uint32](
+	codes []C,
+	keyCol *collections.ProjectedColumnSlice,
+	vis []bool,
+	filtered bool,
+	matched []int,
+	codeCounts []int64,
+	countNulls bool,
+) int64 {
+	uDict := uint64(len(codeCounts))
+	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+	var nullRows int64
+	if filtered {
+		if !keyNullable {
+			for _, r := range matched {
+				c := codes[r]
+				if uint64(c) < uDict {
+					codeCounts[c]++
+				} else if countNulls {
+					nullRows++
+				}
+			}
+		} else {
+			for _, r := range matched {
+				if columnarRowIsNullOrMissing(keyCol, r) {
+					if countNulls {
+						nullRows++
+					}
+					continue
+				}
+				c := codes[r]
+				if uint64(c) < uDict {
+					codeCounts[c]++
+				} else if countNulls {
+					nullRows++
+				}
+			}
+		}
+		return nullRows
+	}
+	if !keyNullable && vis == nil {
+		for _, c := range codes {
+			if uint64(c) < uDict {
+				codeCounts[c]++
+			} else if countNulls {
+				nullRows++
+			}
+		}
+		return nullRows
+	}
+	for r := 0; r < len(codes); r++ {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+			if countNulls {
+				nullRows++
+			}
+			continue
+		}
+		c := codes[r]
+		if uint64(c) < uDict {
+			codeCounts[c]++
+		} else if countNulls {
+			nullRows++
+		}
+	}
+	return nullRows
+}
+
+func countDictKeyHistogramRows[C ~int64 | ~uint32](
+	codes []C,
+	col *collections.ProjectedColumnSlice,
+	batchRows int,
+	vis []bool,
+	filtered bool,
+	matched []int,
+	codeCounts []int64,
+) int64 {
+	uDict := uint64(len(codeCounts))
+	nullable := col.Valid != nil || col.Missing != nil
+	var rowsSeen int64
+	if filtered {
+		rowsSeen = int64(len(matched))
+		if !nullable {
+			for _, r := range matched {
+				if c := codes[r]; uint64(c) < uDict {
+					codeCounts[c]++
+				}
+			}
+		} else {
+			for _, r := range matched {
+				if columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
+				if c := codes[r]; uint64(c) < uDict {
+					codeCounts[c]++
+				}
+			}
+		}
+		return rowsSeen
+	}
+	if !nullable && vis == nil {
+		rowsSeen = int64(batchRows)
+		for _, c := range codes[:batchRows] {
+			if uint64(c) < uDict {
+				codeCounts[c]++
+			}
+		}
+		return rowsSeen
+	}
+	for r := 0; r < batchRows; r++ {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		rowsSeen++
+		if nullable && columnarRowIsNullOrMissing(col, r) {
+			continue
+		}
+		if c := codes[r]; uint64(c) < uDict {
+			codeCounts[c]++
+		}
+	}
+	return rowsSeen
+}
+
+func countDictKeyHistogramRowsCtx[C ~int64 | ~uint32](
+	ctx context.Context,
+	codes []C,
+	col *collections.ProjectedColumnSlice,
+	batchRows int,
+	vis []bool,
+	filtered bool,
+	matched []int,
+	codeCounts []int64,
+) (int64, error) {
+	uDict := uint64(len(codeCounts))
+	nullable := col.Valid != nil || col.Missing != nil
+	var rowsSeen int64
+	if filtered {
+		rowsSeen = int64(len(matched))
+		if !nullable {
+			for i, r := range matched {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return 0, err
+					}
+				}
+				if c := codes[r]; uint64(c) < uDict {
+					codeCounts[c]++
+				}
+			}
+		} else {
+			for i, r := range matched {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return 0, err
+					}
+				}
+				if columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
+				if c := codes[r]; uint64(c) < uDict {
+					codeCounts[c]++
+				}
+			}
+		}
+		return rowsSeen, nil
+	}
+	if !nullable && vis == nil {
+		rowsSeen = int64(batchRows)
+		for i, c := range codes[:batchRows] {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+			}
+			if uint64(c) < uDict {
+				codeCounts[c]++
+			}
+		}
+		return rowsSeen, nil
+	}
+	for r := 0; r < batchRows; r++ {
+		if r&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
+		if vis != nil && !vis[r] {
+			continue
+		}
+		rowsSeen++
+		if nullable && columnarRowIsNullOrMissing(col, r) {
+			continue
+		}
+		if c := codes[r]; uint64(c) < uDict {
+			codeCounts[c]++
+		}
+	}
+	return rowsSeen, nil
+}
+
+func sumGlobalDictLenFast[C ~int64 | ~uint32](
+	ctx context.Context,
+	codes []C,
+	col *collections.ProjectedColumnSlice,
+	batchRows int,
+	vis []bool,
+	filtered bool,
+	matched []int,
+	dictRuneLens []uint32,
+	hasRuneLens bool,
+	dictOffsets []uint32,
+	dictLen int,
+) (rowsSeen, validCnt int64, sumLen uint64, err error) {
+	uDict := uint64(dictLen)
+	nullable := col.Valid != nil || col.Missing != nil
+	if filtered {
+		rowsSeen = int64(len(matched))
+		if rowsSeen == 0 {
+			return 0, 0, 0, nil
+		}
+		if !nullable {
+			if hasRuneLens {
+				for i, r := range matched {
+					if i&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return 0, 0, 0, err
+						}
+					}
+					if c := codes[r]; uint64(c) < uint64(len(dictRuneLens)) {
+						sumLen += uint64(dictRuneLens[c])
+						validCnt++
+					}
+				}
+			} else {
+				for i, r := range matched {
+					if i&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return 0, 0, 0, err
+						}
+					}
+					if c := codes[r]; uint64(c) < uDict {
+						sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
+						validCnt++
+					}
+				}
+			}
+		} else {
+			for i, r := range matched {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return 0, 0, 0, err
+					}
+				}
+				if columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
+				if c := codes[r]; uint64(c) < uDict {
+					if hasRuneLens {
+						sumLen += uint64(dictRuneLens[c])
+					} else {
+						sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
+					}
+					validCnt++
+				}
+			}
+		}
+		return rowsSeen, validCnt, sumLen, nil
+	}
+	if !nullable && vis == nil {
+		rowsSeen = int64(batchRows)
+		if rowsSeen == 0 {
+			return 0, 0, 0, nil
+		}
+		cSlice := codes[:batchRows]
+		if hasRuneLens {
+			for i, c := range cSlice {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return 0, 0, 0, err
+					}
+				}
+				if uint64(c) < uint64(len(dictRuneLens)) {
+					sumLen += uint64(dictRuneLens[c])
+					validCnt++
+				}
+			}
+		} else {
+			for i, c := range cSlice {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return 0, 0, 0, err
+					}
+				}
+				if uint64(c) < uDict {
+					sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
+					validCnt++
+				}
+			}
+		}
+		return rowsSeen, validCnt, sumLen, nil
+	}
+	for r := 0; r < batchRows; r++ {
+		if r&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, 0, err
+			}
+		}
+		if vis != nil && !vis[r] {
+			continue
+		}
+		rowsSeen++
+		if nullable && columnarRowIsNullOrMissing(col, r) {
+			continue
+		}
+		if c := codes[r]; uint64(c) < uDict {
+			if hasRuneLens {
+				sumLen += uint64(dictRuneLens[c])
+			} else {
+				sumLen += uint64(dictOffsets[c+1] - dictOffsets[c])
+			}
+			validCnt++
+		}
+	}
+	return rowsSeen, validCnt, sumLen, nil
+}
+
+func accumulateInt64KeySpecDictLen[C ~int64 | ~uint32](
+	ctx context.Context,
+	codes []C,
+	batch *collections.ProjectedColumnBatch,
+	keys []int64,
+	argCol *collections.ProjectedColumnSlice,
+	lenCaches [][]uint32,
+	specLenIdx int,
+	specCntIdx int,
+	numAggs int,
+	plan columnarDictEvalPlan,
+	filtered bool,
+	matched []int,
+	local *int64TagGroupTable,
+	tbl *arenaGroupTable,
+	scratch *ExecutorScratch,
+) (bool, error) {
+	var cache []uint32
+	if lenCaches != nil {
+		cache = lenCaches[specLenIdx]
+	}
+	dictLen := dictColumnLen(argCol)
+	uDict := uint64(dictLen)
+	dictRuneLens := argCol.DictRuneLens
+	hasRuneLens := len(dictRuneLens) >= dictLen
+	if hasRuneLens {
+		dictRuneLens = dictRuneLens[:dictLen]
+	}
+	dictBytes := argCol.DictBytes
+	dictOffsets := argCol.DictOffsets
+	dictArena := argCol.DictArena
+	hasFlat := len(dictOffsets) >= dictLen+1 && dictLen > 0
+	if hasFlat {
+		dictOffsets = dictOffsets[:dictLen+1]
+	}
+	allASCII := !hasRuneLens && argCol.DictAllASCII
+	validUTF8 := !hasRuneLens && !allASCII && argCol.DictValidUTF8
+	maxMem := tbl.maxMemBytes
+	lenOp := plan.aggs[specLenIdx].op
+
+	flushRun := func(gi int, runSum uint64, runValid, runTotal int64) {
+		base := gi * numAggs
+		if runValid > 0 {
+			delta := fastIntAggAccum{count: runValid, sumLo: runSum, sumHi: 0}
+			local.aggs[base+specLenIdx].mergeInt(&delta, lenOp)
+		}
+		if specCntIdx >= 0 {
+			local.aggs[base+specCntIdx].count += runTotal
+		}
+	}
+
+	if filtered {
+		var lastKey int64
+		var lastValid bool
+		var lastGroupIdx int
+		var runSum uint64
+		var runValid, runTotal int64
+		switch {
+		case hasRuneLens && len(matched) <= 1<<30:
+			for i, r := range matched {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				k := keys[r]
+				if !lastValid || k != lastKey {
+					if lastValid {
+						flushRun(lastGroupIdx, runSum, runValid, runTotal)
+						runSum, runValid, runTotal = 0, 0, 0
+					}
+					prevLen := len(local.keys)
+					gi := local.findOrInsert(k)
+					if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+						if err := tbl.checkMemory(local.approxBytes()); err != nil {
+							return true, err
+						}
+					}
+					lastKey = k
+					lastValid = true
+					lastGroupIdx = gi
+				}
+				if c := codes[r]; uint64(c) < uint64(len(dictRuneLens)) {
+					runSum += uint64(dictRuneLens[c])
+					runValid++
+				}
+				runTotal++
+			}
+			if lastValid {
+				flushRun(lastGroupIdx, runSum, runValid, runTotal)
+			}
+		case allASCII && hasFlat && len(matched) <= 1<<30:
+			for i, r := range matched {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				k := keys[r]
+				if !lastValid || k != lastKey {
+					if lastValid {
+						flushRun(lastGroupIdx, runSum, runValid, runTotal)
+						runSum, runValid, runTotal = 0, 0, 0
+					}
+					prevLen := len(local.keys)
+					gi := local.findOrInsert(k)
+					if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+						if err := tbl.checkMemory(local.approxBytes()); err != nil {
+							return true, err
+						}
+					}
+					lastKey = k
+					lastValid = true
+					lastGroupIdx = gi
+				}
+				if c := codes[r]; uint64(c) < uDict {
+					runSum += uint64(dictOffsets[c+1] - dictOffsets[c])
+					runValid++
+				}
+				runTotal++
+			}
+			if lastValid {
+				flushRun(lastGroupIdx, runSum, runValid, runTotal)
+			}
+		default:
+			for i, r := range matched {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				k := keys[r]
+				var gi int
+				if lastValid && k == lastKey {
+					gi = lastGroupIdx
+				} else {
+					prevLen := len(local.keys)
+					gi = local.findOrInsert(k)
+					if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+						if err := tbl.checkMemory(local.approxBytes()); err != nil {
+							return true, err
+						}
+					}
+					lastKey = k
+					lastValid = true
+					lastGroupIdx = gi
+				}
+				base := gi * numAggs
+				if c := codes[r]; uint64(c) < uDict {
+					var l int64
+					if hasRuneLens {
+						l = int64(dictRuneLens[c])
+					} else if allASCII {
+						if hasFlat {
+							l = int64(dictOffsets[c+1] - dictOffsets[c])
+						} else if dictBytes != nil {
+							l = int64(len(dictBytes[c]))
+						} else {
+							l = int64(len(argCol.Dict[c]))
+						}
+					} else if v := cache[c]; v != 0 {
+						l = int64(v - 1)
+					} else {
+						if validUTF8 {
+							if hasFlat {
+								l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+							} else if dictBytes != nil {
+								l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
+							} else {
+								l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
+							}
+						} else if hasFlat {
+							l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+						} else if dictBytes != nil {
+							l = int64(dictRuneCountBytes(dictBytes[c]))
+						} else {
+							l = int64(dictRuneCountString(argCol.Dict[c]))
+						}
+						if uint64(l) < math.MaxUint32 {
+							cache[c] = uint32(l + 1)
+						}
+					}
+					local.aggs[base+specLenIdx].addInt(l)
+				}
+				if specCntIdx >= 0 {
+					local.aggs[base+specCntIdx].count++
+				}
+			}
+		}
+	} else {
+		vis := batch.Visible
+		var lastKey int64
+		var lastValid bool
+		var lastGroupIdx int
+		var runSum uint64
+		var runValid, runTotal int64
+		n := batch.Rows
+		if vis == nil && len(keys) >= n && len(codes) >= n && n <= 1<<30 && (hasRuneLens || (allASCII && hasFlat)) {
+			kSlice := keys[:n]
+			cSlice := codes[:n]
+			if hasRuneLens {
+				for r, k := range kSlice {
+					if r&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if !lastValid || k != lastKey {
+						if lastValid {
+							flushRun(lastGroupIdx, runSum, runValid, runTotal)
+							runSum, runValid, runTotal = 0, 0, 0
+						}
+						prevLen := len(local.keys)
+						gi := local.findOrInsert(k)
+						if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+							if err := tbl.checkMemory(local.approxBytes()); err != nil {
+								return true, err
+							}
+						}
+						lastKey = k
+						lastValid = true
+						lastGroupIdx = gi
+					}
+					if c := cSlice[r]; uint64(c) < uint64(len(dictRuneLens)) {
+						runSum += uint64(dictRuneLens[c])
+						runValid++
+					}
+					runTotal++
+				}
+				if lastValid {
+					flushRun(lastGroupIdx, runSum, runValid, runTotal)
+				}
+			} else {
+				for r, k := range kSlice {
+					if r&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if !lastValid || k != lastKey {
+						if lastValid {
+							flushRun(lastGroupIdx, runSum, runValid, runTotal)
+							runSum, runValid, runTotal = 0, 0, 0
+						}
+						prevLen := len(local.keys)
+						gi := local.findOrInsert(k)
+						if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+							if err := tbl.checkMemory(local.approxBytes()); err != nil {
+								return true, err
+							}
+						}
+						lastKey = k
+						lastValid = true
+						lastGroupIdx = gi
+					}
+					if c := cSlice[r]; uint64(c) < uDict {
+						runSum += uint64(dictOffsets[c+1] - dictOffsets[c])
+						runValid++
+					}
+					runTotal++
+				}
+				if lastValid {
+					flushRun(lastGroupIdx, runSum, runValid, runTotal)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if r&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+				}
+				if vis != nil && !vis[r] {
+					continue
+				}
+				k := keys[r]
+				var gi int
+				if lastValid && k == lastKey {
+					gi = lastGroupIdx
+				} else {
+					prevLen := len(local.keys)
+					gi = local.findOrInsert(k)
+					if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+						if err := tbl.checkMemory(local.approxBytes()); err != nil {
+							return true, err
+						}
+					}
+					lastKey = k
+					lastValid = true
+					lastGroupIdx = gi
+				}
+				base := gi * numAggs
+				if c := codes[r]; uint64(c) < uDict {
+					var l int64
+					if hasRuneLens {
+						l = int64(dictRuneLens[c])
+					} else if allASCII {
+						if hasFlat {
+							l = int64(dictOffsets[c+1] - dictOffsets[c])
+						} else if dictBytes != nil {
+							l = int64(len(dictBytes[c]))
+						} else {
+							l = int64(len(argCol.Dict[c]))
+						}
+					} else if v := cache[c]; v != 0 {
+						l = int64(v - 1)
+					} else {
+						if validUTF8 {
+							if hasFlat {
+								l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+							} else if dictBytes != nil {
+								l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
+							} else {
+								l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
+							}
+						} else if hasFlat {
+							l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+						} else if dictBytes != nil {
+							l = int64(dictRuneCountBytes(dictBytes[c]))
+						} else {
+							l = int64(dictRuneCountString(argCol.Dict[c]))
+						}
+						if uint64(l) < math.MaxUint32 {
+							cache[c] = uint32(l + 1)
+						}
+					}
+					local.aggs[base+specLenIdx].addInt(l)
+				}
+				if specCntIdx >= 0 {
+					local.aggs[base+specCntIdx].count++
+				}
+			}
+		}
+	}
+	return flushInt64TagLocalToArena(local, false, nil, plan.aggs, tbl, scratch)
+}
+
+func accumulateInt64KeySpecDictLenNeq[C ~int64 | ~uint32](
+	ctx context.Context,
+	codes []C,
+	keys []int64,
+	argCol *collections.ProjectedColumnSlice,
+	lenCaches [][]uint32,
+	specLenIdx int,
+	specCntIdx int,
+	numAggs int,
+	plan columnarDictEvalPlan,
+	vis []bool,
+	n int,
+	filterNullable bool,
+	exclCode int64,
+	local *int64TagGroupTable,
+	tbl *arenaGroupTable,
+	scratch *ExecutorScratch,
+) (bool, error) {
+	var cache []uint32
+	if lenCaches != nil {
+		cache = lenCaches[specLenIdx]
+	}
+	dictLen := dictColumnLen(argCol)
+	uDict := uint64(dictLen)
+	dictRuneLens := argCol.DictRuneLens
+	hasRuneLens := len(dictRuneLens) >= dictLen
+	if hasRuneLens {
+		dictRuneLens = dictRuneLens[:dictLen]
+	}
+	dictBytes := argCol.DictBytes
+	dictOffsets := argCol.DictOffsets
+	dictArena := argCol.DictArena
+	hasFlat := len(dictOffsets) >= dictLen+1 && dictLen > 0
+	if hasFlat {
+		dictOffsets = dictOffsets[:dictLen+1]
+	}
+	allASCII := !hasRuneLens && argCol.DictAllASCII
+	validUTF8 := !hasRuneLens && !allASCII && argCol.DictValidUTF8
+	maxMem := tbl.maxMemBytes
+	lenOp := plan.aggs[specLenIdx].op
+
+	flushRun := func(gi int, runSum uint64, runCount int64) {
+		base := gi * numAggs
+		if runCount > 0 {
+			delta := fastIntAggAccum{count: runCount, sumLo: runSum, sumHi: 0}
+			local.aggs[base+specLenIdx].mergeInt(&delta, lenOp)
+			if specCntIdx >= 0 {
+				local.aggs[base+specCntIdx].count += runCount
+			}
+		}
+	}
+
+	lookupLen := func(c int64) int64 {
+		if hasRuneLens {
+			return int64(dictRuneLens[c])
+		}
+		if allASCII {
+			if hasFlat {
+				return int64(dictOffsets[c+1] - dictOffsets[c])
+			}
+			if dictBytes != nil {
+				return int64(len(dictBytes[c]))
+			}
+			return int64(len(argCol.Dict[c]))
+		}
+		if uint64(c) < uint64(len(cache)) {
+			if v := cache[c]; v != 0 {
+				return int64(v - 1)
+			}
+		}
+		var l int64
+		if validUTF8 {
+			if hasFlat {
+				l = int64(dictRuneCountValidUTF8Bytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+			} else if dictBytes != nil {
+				l = int64(dictRuneCountValidUTF8Bytes(dictBytes[c]))
+			} else {
+				l = int64(dictRuneCountValidUTF8String(argCol.Dict[c]))
+			}
+		} else if hasFlat {
+			l = int64(dictRuneCountBytes(dictArena[dictOffsets[c]:dictOffsets[c+1]]))
+		} else if dictBytes != nil {
+			l = int64(dictRuneCountBytes(dictBytes[c]))
+		} else {
+			l = int64(dictRuneCountString(argCol.Dict[c]))
+		}
+		if uint64(c) < uint64(len(cache)) && uint64(l) < math.MaxUint32 {
+			cache[c] = uint32(l + 1)
+		}
+		return l
+	}
+
+	if !filterNullable && vis == nil && len(keys) >= n && len(codes) >= n && n <= 1<<30 {
+		kSlice := keys[:n]
+		cSlice := codes[:n]
+		switch {
+		case hasRuneLens:
+			dLens := dictRuneLens
+			uLens := uint64(len(dLens))
+			startRow := 0
+			for ; startRow < n; startRow++ {
+				c := cSlice[startRow]
+				if int64(c) != exclCode && uint64(c) < uLens {
+					break
+				}
+			}
+			if startRow >= n {
+				return true, nil
+			}
+			lastKey := kSlice[startRow]
+			lastGroupIdx := local.findOrInsert(lastKey)
+			if maxMem > 0 {
+				if err := tbl.checkMemory(local.approxBytes()); err != nil {
+					return true, err
+				}
+			}
+			runSum := uint64(dLens[cSlice[startRow]])
+			runCount := int64(1)
+			for base := startRow + 1; base < n; base += 4096 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+				end := base + 4096
+				if end > n {
+					end = n
+				}
+				ks := kSlice[base:end]
+				cs := cSlice[base:end]
+				m := len(ks)
+				_ = cs[m-1]
+				i := 0
+				for ; i+3 < m; i += 4 {
+					k0, k1, k2, k3 := ks[i], ks[i+1], ks[i+2], ks[i+3]
+					c0, c1, c2, c3 := cs[i], cs[i+1], cs[i+2], cs[i+3]
+					if ((k0^lastKey)|(k1^lastKey)|(k2^lastKey)|(k3^lastKey)) == 0 &&
+						int64(c0) != exclCode && int64(c1) != exclCode && int64(c2) != exclCode && int64(c3) != exclCode &&
+						uint64(c0) < uLens && uint64(c1) < uLens && uint64(c2) < uLens && uint64(c3) < uLens {
+						runSum += uint64(dLens[c0]) + uint64(dLens[c1]) + uint64(dLens[c2]) + uint64(dLens[c3])
+						runCount += 4
+						continue
+					}
+					for j := i; j < i+4; j++ {
+						c := cs[j]
+						if int64(c) == exclCode || uint64(c) >= uLens {
+							continue
+						}
+						k := ks[j]
+						if k != lastKey {
+							flushRun(lastGroupIdx, runSum, runCount)
+							runSum, runCount = 0, 0
+							prevLen := len(local.keys)
+							gi := local.findOrInsert(k)
+							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+								if err := tbl.checkMemory(local.approxBytes()); err != nil {
+									return true, err
+								}
+							}
+							lastKey = k
+							lastGroupIdx = gi
+						}
+						runSum += uint64(dLens[c])
+						runCount++
+					}
+				}
+				for ; i < m; i++ {
+					c := cs[i]
+					if int64(c) == exclCode || uint64(c) >= uLens {
+						continue
+					}
+					k := ks[i]
+					if k != lastKey {
+						flushRun(lastGroupIdx, runSum, runCount)
+						runSum, runCount = 0, 0
+						prevLen := len(local.keys)
+						gi := local.findOrInsert(k)
+						if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+							if err := tbl.checkMemory(local.approxBytes()); err != nil {
+								return true, err
+							}
+						}
+						lastKey = k
+						lastGroupIdx = gi
+					}
+					runSum += uint64(dLens[c])
+					runCount++
+				}
+			}
+			flushRun(lastGroupIdx, runSum, runCount)
+		case allASCII && hasFlat:
+			offs := dictOffsets
+			startRow := 0
+			for ; startRow < n; startRow++ {
+				c := cSlice[startRow]
+				if int64(c) != exclCode && uint64(c) < uDict {
+					break
+				}
+			}
+			if startRow >= n {
+				return true, nil
+			}
+			lastKey := kSlice[startRow]
+			lastGroupIdx := local.findOrInsert(lastKey)
+			if maxMem > 0 {
+				if err := tbl.checkMemory(local.approxBytes()); err != nil {
+					return true, err
+				}
+			}
+			c0 := cSlice[startRow]
+			runSum := uint64(offs[c0+1] - offs[c0])
+			runCount := int64(1)
+			for base := startRow + 1; base < n; base += 4096 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+				end := base + 4096
+				if end > n {
+					end = n
+				}
+				ks := kSlice[base:end]
+				cs := cSlice[base:end]
+				m := len(ks)
+				_ = cs[m-1]
+				i := 0
+				for ; i+3 < m; i += 4 {
+					k0, k1, k2, k3 := ks[i], ks[i+1], ks[i+2], ks[i+3]
+					c0, c1, c2, c3 := cs[i], cs[i+1], cs[i+2], cs[i+3]
+					if ((k0^lastKey)|(k1^lastKey)|(k2^lastKey)|(k3^lastKey)) == 0 &&
+						int64(c0) != exclCode && int64(c1) != exclCode && int64(c2) != exclCode && int64(c3) != exclCode &&
+						uint64(c0) < uDict && uint64(c1) < uDict && uint64(c2) < uDict && uint64(c3) < uDict {
+						runSum += uint64(offs[c0+1]-offs[c0]) + uint64(offs[c1+1]-offs[c1]) + uint64(offs[c2+1]-offs[c2]) + uint64(offs[c3+1]-offs[c3])
+						runCount += 4
+						continue
+					}
+					for j := i; j < i+4; j++ {
+						c := cs[j]
+						if int64(c) == exclCode || uint64(c) >= uDict {
+							continue
+						}
+						k := ks[j]
+						if k != lastKey {
+							flushRun(lastGroupIdx, runSum, runCount)
+							runSum, runCount = 0, 0
+							prevLen := len(local.keys)
+							gi := local.findOrInsert(k)
+							if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+								if err := tbl.checkMemory(local.approxBytes()); err != nil {
+									return true, err
+								}
+							}
+							lastKey = k
+							lastGroupIdx = gi
+						}
+						runSum += uint64(offs[c+1] - offs[c])
+						runCount++
+					}
+				}
+				for ; i < m; i++ {
+					c := cs[i]
+					if int64(c) == exclCode || uint64(c) >= uDict {
+						continue
+					}
+					k := ks[i]
+					if k != lastKey {
+						flushRun(lastGroupIdx, runSum, runCount)
+						runSum, runCount = 0, 0
+						prevLen := len(local.keys)
+						gi := local.findOrInsert(k)
+						if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+							if err := tbl.checkMemory(local.approxBytes()); err != nil {
+								return true, err
+							}
+						}
+						lastKey = k
+						lastGroupIdx = gi
+					}
+					runSum += uint64(offs[c+1] - offs[c])
+					runCount++
+				}
+			}
+			flushRun(lastGroupIdx, runSum, runCount)
+		default:
+			startRow := 0
+			for ; startRow < n; startRow++ {
+				c := cSlice[startRow]
+				if int64(c) != exclCode && uint64(c) < uDict {
+					break
+				}
+			}
+			if startRow >= n {
+				return true, nil
+			}
+			lastKey := kSlice[startRow]
+			lastGroupIdx := local.findOrInsert(lastKey)
+			if maxMem > 0 {
+				if err := tbl.checkMemory(local.approxBytes()); err != nil {
+					return true, err
+				}
+			}
+			runSum := uint64(lookupLen(int64(cSlice[startRow])))
+			runCount := int64(1)
+			for base := startRow + 1; base < n; base += 4096 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+				end := base + 4096
+				if end > n {
+					end = n
+				}
+				ks := kSlice[base:end]
+				cs := cSlice[base:end]
+				_ = cs[len(ks)-1]
+				for i, k := range ks {
+					c := cs[i]
+					if int64(c) == exclCode || uint64(c) >= uDict {
+						continue
+					}
+					if k != lastKey {
+						flushRun(lastGroupIdx, runSum, runCount)
+						runSum, runCount = 0, 0
+						prevLen := len(local.keys)
+						gi := local.findOrInsert(k)
+						if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+							if err := tbl.checkMemory(local.approxBytes()); err != nil {
+								return true, err
+							}
+						}
+						lastKey = k
+						lastGroupIdx = gi
+					}
+					runSum += uint64(lookupLen(int64(c)))
+					runCount++
+				}
+			}
+			flushRun(lastGroupIdx, runSum, runCount)
+		}
+		return flushInt64TagLocalToArena(local, false, nil, plan.aggs, tbl, scratch)
+	}
+
+	var lastKey int64
+	var lastValid bool
+	var lastGroupIdx int
+	var runSum uint64
+	var runCount int64
+	canBufferRun := n <= 1<<30
+	for r := 0; r < n; r++ {
+		if r&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return true, err
+			}
+		}
+		if vis != nil && !vis[r] {
+			continue
+		}
+		if filterNullable && columnarRowIsNullOrMissing(argCol, r) {
+			continue
+		}
+		c := int64(codes[r])
+		if c == exclCode || uint64(c) >= uDict {
+			continue
+		}
+		k := keys[r]
+		if !lastValid || k != lastKey {
+			if canBufferRun && lastValid {
+				flushRun(lastGroupIdx, runSum, runCount)
+				runSum, runCount = 0, 0
+			}
+			prevLen := len(local.keys)
+			gi := local.findOrInsert(k)
+			if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+				if err := tbl.checkMemory(local.approxBytes()); err != nil {
+					return true, err
+				}
+			}
+			lastKey = k
+			lastValid = true
+			lastGroupIdx = gi
+		}
+		l := lookupLen(c)
+		if canBufferRun {
+			runSum += uint64(l)
+			runCount++
+		} else {
+			base := lastGroupIdx * numAggs
+			local.aggs[base+specLenIdx].addInt(l)
+			if specCntIdx >= 0 {
+				local.aggs[base+specCntIdx].count++
+			}
+		}
+	}
+	if canBufferRun && lastValid {
+		flushRun(lastGroupIdx, runSum, runCount)
+	}
+	return flushInt64TagLocalToArena(local, false, nil, plan.aggs, tbl, scratch)
+}
+
+func collectGlobalStrDistinctNewCodes[C ~int64 | ~uint32](
+	codes []C,
+	col *collections.ProjectedColumnSlice,
+	batchRows int,
+	vis []bool,
+	nullable bool,
+	filtered bool,
+	matched []int,
+	seen []uint8,
+	newCodes []uint32,
+) []uint32 {
+	uDict := uint64(len(seen))
+	if filtered {
+		if !nullable {
+			var prevCode C
+			hasPrev := false
+			for _, r := range matched {
+				c := codes[r]
+				if hasPrev && c == prevCode {
+					continue
+				}
+				prevCode = c
+				hasPrev = true
+				if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+					seen[uc] = 1
+					newCodes = append(newCodes, uint32(uc))
+				}
+			}
+		} else {
+			var prevCode C
+			hasPrev := false
+			for _, r := range matched {
+				if columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
+				c := codes[r]
+				if hasPrev && c == prevCode {
+					continue
+				}
+				prevCode = c
+				hasPrev = true
+				if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+					seen[uc] = 1
+					newCodes = append(newCodes, uint32(uc))
+				}
+			}
+		}
+		return newCodes
+	}
+	if !nullable && vis == nil {
+		n := len(codes)
+		if n > 0 {
+			prev := ^codes[0]
+			i := 0
+			for ; i+3 < n; i += 4 {
+				s := codes[i : i+4 : i+4]
+				c0, c1, c2, c3 := s[0], s[1], s[2], s[3]
+				if c0 != prev {
+					prev = c0
+					if uc := uint64(c0); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						newCodes = append(newCodes, uint32(uc))
+					}
+				}
+				if c1 != prev {
+					prev = c1
+					if uc := uint64(c1); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						newCodes = append(newCodes, uint32(uc))
+					}
+				}
+				if c2 != prev {
+					prev = c2
+					if uc := uint64(c2); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						newCodes = append(newCodes, uint32(uc))
+					}
+				}
+				if c3 != prev {
+					prev = c3
+					if uc := uint64(c3); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						newCodes = append(newCodes, uint32(uc))
+					}
+				}
+			}
+			for ; i < n; i++ {
+				c := codes[i]
+				if c != prev {
+					prev = c
+					if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						newCodes = append(newCodes, uint32(uc))
+					}
+				}
+			}
+		}
+		return newCodes
+	}
+	var prevCode C
+	hasPrev := false
+	for r := 0; r < batchRows; r++ {
+		if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+			continue
+		}
+		c := codes[r]
+		if hasPrev && c == prevCode {
+			continue
+		}
+		prevCode = c
+		hasPrev = true
+		if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+			seen[uc] = 1
+			newCodes = append(newCodes, uint32(uc))
+		}
+	}
+	return newCodes
+}
+
+func markGlobalStrDistinctSeen2State[C ~int64 | ~uint32](
+	codes []C,
+	col *collections.ProjectedColumnSlice,
+	batchRows int,
+	vis []bool,
+	nullable bool,
+	filtered bool,
+	matched []int,
+	seen []uint8,
+) bool {
+	uDict := uint64(len(seen))
+	anyNew := false
+	if filtered {
+		if !nullable {
+			var prevCode C
+			hasPrev := false
+			for _, r := range matched {
+				c := codes[r]
+				if hasPrev && c == prevCode {
+					continue
+				}
+				prevCode = c
+				hasPrev = true
+				if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+					seen[uc] = 1
+					anyNew = true
+				}
+			}
+		} else {
+			var prevCode C
+			hasPrev := false
+			for _, r := range matched {
+				if columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
+				c := codes[r]
+				if hasPrev && c == prevCode {
+					continue
+				}
+				prevCode = c
+				hasPrev = true
+				if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+					seen[uc] = 1
+					anyNew = true
+				}
+			}
+		}
+		return anyNew
+	}
+	if !nullable && vis == nil {
+		n := len(codes)
+		if n > 0 {
+			prev := ^codes[0]
+			i := 0
+			for ; i+3 < n; i += 4 {
+				s := codes[i : i+4 : i+4]
+				c0, c1, c2, c3 := s[0], s[1], s[2], s[3]
+				if c0 != prev {
+					prev = c0
+					if uc := uint64(c0); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						anyNew = true
+					}
+				}
+				if c1 != prev {
+					prev = c1
+					if uc := uint64(c1); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						anyNew = true
+					}
+				}
+				if c2 != prev {
+					prev = c2
+					if uc := uint64(c2); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						anyNew = true
+					}
+				}
+				if c3 != prev {
+					prev = c3
+					if uc := uint64(c3); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						anyNew = true
+					}
+				}
+			}
+			for ; i < n; i++ {
+				c := codes[i]
+				if c != prev {
+					prev = c
+					if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+						seen[uc] = 1
+						anyNew = true
+					}
+				}
+			}
+		}
+		return anyNew
+	}
+	var prevCode C
+	hasPrev := false
+	for r := 0; r < batchRows; r++ {
+		if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+			continue
+		}
+		c := codes[r]
+		if hasPrev && c == prevCode {
+			continue
+		}
+		prevCode = c
+		hasPrev = true
+		if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+			seen[uc] = 1
+			anyNew = true
+		}
+	}
+	return anyNew
 }

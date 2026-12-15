@@ -550,54 +550,25 @@ func (pf *topKOrderFirstPreFilter) makePreFilterGranuleFn(
 					return true, nil
 				}
 				dictLen := int64(dictColumnLen(sortCol))
-				codes := sortCol.DictCodes
-				if vis == nil && !sortNullable && len(activePreInt) == 0 && len(sortCol.DictOffsets) == int(dictLen)+1 {
-					arena := sortCol.DictArena
-					offs := sortCol.DictOffsets
-					for r, c := range codes {
-						if c < 0 || c >= dictLen {
-							if !pf.nullsLast {
-								surviving = append(surviving, r)
-								if earlyKeepFull() {
-									return true, nil
-								}
-							}
-							continue
-						}
-						b := arena[offs[c]:offs[c+1]]
-						if !dictStringBytesStrictlyWorseThanCutoff(b, strCutoff, strCutoffFirst, strCutoffHasFirst, pf.desc) {
-							surviving = append(surviving, r)
-							if earlyKeepFull() {
-								return true, nil
-							}
-						}
+				if codesU32 := sortCol.DictCodesU32; len(codesU32) == batch.Rows {
+					var earlyFull bool
+					surviving, earlyFull = topKOrderFirstFilterDictCodes(
+						codesU32, sortCol, vis, sortNullable, activePreInt, checkPreInt,
+						dictLen, strCutoff, strCutoffFirst, strCutoffHasFirst, pf.desc, pf.nullsLast,
+						surviving, earlyKeepFull,
+					)
+					if earlyFull {
+						return true, nil
 					}
 				} else {
-					for r, c := range codes {
-						if vis != nil && !vis[r] {
-							continue
-						}
-						if sortNullable && columnarRowIsNullOrMissing(sortCol, r) {
-							if pf.nullsLast {
-								continue
-							}
-						} else if c < 0 || c >= dictLen {
-							if pf.nullsLast {
-								continue
-							}
-						} else if dictStringBytesStrictlyWorseThanCutoff(
-							dictColumnBytesAt(sortCol, int(c)),
-							strCutoff, strCutoffFirst, strCutoffHasFirst, pf.desc,
-						) {
-							continue
-						}
-						if len(activePreInt) > 0 && !checkPreInt(r) {
-							continue
-						}
-						surviving = append(surviving, r)
-						if earlyKeepFull() {
-							return true, nil
-						}
+					var earlyFull bool
+					surviving, earlyFull = topKOrderFirstFilterDictCodes(
+						sortCol.DictCodes, sortCol, vis, sortNullable, activePreInt, checkPreInt,
+						dictLen, strCutoff, strCutoffFirst, strCutoffHasFirst, pf.desc, pf.nullsLast,
+						surviving, earlyKeepFull,
+					)
+					if earlyFull {
+						return true, nil
 					}
 				}
 			}
@@ -1185,22 +1156,22 @@ func fillSingleValueFromProjectedColumn(col *collections.ProjectedColumnSlice, r
 		return BoolValue(col.Bools[rowIdx])
 	case collections.ProjectedColumnString:
 		if col.DictBytes != nil {
-			code := col.DictCodes[rowIdx]
-			if code >= 0 && int(code) < len(col.DictBytes) {
+			code, ok := colDictCodeAt(col, rowIdx)
+			if ok && code >= 0 && int(code) < len(col.DictBytes) {
 				return StringBytesValue(col.DictBytes[code])
 			}
 			return NullValue()
 		}
 		if len(col.DictOffsets) > 1 {
-			code := col.DictCodes[rowIdx]
-			if code >= 0 && int(code)+1 < len(col.DictOffsets) {
+			code, ok := colDictCodeAt(col, rowIdx)
+			if ok && code >= 0 && int(code)+1 < len(col.DictOffsets) {
 				return StringBytesValue(col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]])
 			}
 			return NullValue()
 		}
 		if col.Dict != nil {
-			code := col.DictCodes[rowIdx]
-			if code >= 0 && int(code) < len(col.Dict) {
+			code, ok := colDictCodeAt(col, rowIdx)
+			if ok && code >= 0 && int(code) < len(col.Dict) {
 				return StringValue(col.Dict[code])
 			}
 			return NullValue()
@@ -1249,14 +1220,14 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	}
 
 	var (
-		scanCount       atomic.Int64
-		totalMem        atomic.Int64
-		fatalErr        atomic.Pointer[error]
-		workerHeaps     = make([]*colLateTopNHeap, workers)
-		workerScrat     = make([]*ExecutorScratch, workers)
-		workerKeys      = make([][]Value, workers)
-		workerMatch     = make([][]int, workers)
-		workerLUT       = make([][]uint8, workers)
+		scanCount         atomic.Int64
+		totalMem          atomic.Int64
+		fatalErr          atomic.Pointer[error]
+		workerHeaps       = make([]*colLateTopNHeap, workers)
+		workerScrat       = make([]*ExecutorScratch, workers)
+		workerKeys        = make([][]Value, workers)
+		workerMatch       = make([][]int, workers)
+		workerLUT         = make([][]uint8, workers)
 		workerPartLUTs    = make([]columnarPartLUTCache, workers)
 		workerLazyMemos   [][]topKLazyDictPredMemo
 		workerSeedScratch []topKProgressiveSeedScratch
@@ -1385,6 +1356,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		ZeroCopyGranules:              useZeroCopyGranules,
+		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilterCols,
 	}
 	if orderFirstPF != nil {
@@ -1516,8 +1488,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				if sortColNullable && columnarRowIsNullOrMissing(sortCol, r) {
 					return spec.topKBoundNullsLast
 				}
-				c := sortCol.DictCodes[r]
-				if c < 0 || c >= sortColDictLen {
+				c, ok := colDictCodeAt(sortCol, r)
+				if !ok || c < 0 || c >= sortColDictLen {
 					return spec.topKBoundNullsLast
 				}
 				return dictStringBytesStrictlyWorseThanCutoff(
@@ -1759,10 +1731,10 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 								}
 								return a > b
 							}
-							aCode := sortCol.DictCodes[a]
-							bCode := sortCol.DictCodes[b]
-							aNull := (sortColNullable && columnarRowIsNullOrMissing(sortCol, a)) || aCode < 0 || aCode >= sortColDictLen
-							bNull := (sortColNullable && columnarRowIsNullOrMissing(sortCol, b)) || bCode < 0 || bCode >= sortColDictLen
+							aCode, aOK := colDictCodeAt(sortCol, a)
+							bCode, bOK := colDictCodeAt(sortCol, b)
+							aNull := !aOK || (sortColNullable && columnarRowIsNullOrMissing(sortCol, a)) || aCode < 0 || aCode >= sortColDictLen
+							bNull := !bOK || (sortColNullable && columnarRowIsNullOrMissing(sortCol, b)) || bCode < 0 || bCode >= sortColDictLen
 							if aNull != bNull {
 								if spec.topKBoundNullsLast {
 									return aNull
@@ -1821,7 +1793,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 									return nil
 								}
 								dLen := dictColumnLen(col)
-								if !memos[pi].eval(batch, col, p, col.DictCodes[r], dLen) {
+								c, ok := colDictCodeAt(col, r)
+								if !ok || !memos[pi].eval(batch, col, p, c, dLen) {
 									return nil
 								}
 							}
@@ -1833,7 +1806,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 										return nil
 									}
 									dLen := dictColumnLen(col)
-									if !memos[pi].eval(batch, col, p, col.DictCodes[r], dLen) {
+									c, ok := colDictCodeAt(col, r)
+									if !ok || !memos[pi].eval(batch, col, p, c, dLen) {
 										return nil
 									}
 								}
@@ -2374,9 +2348,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 									pass = false
 									break
 								}
-								c := col.DictCodes[r]
+								c, ok := colDictCodeAt(col, r)
 								lut := pl.luts[pi]
-								if c < 0 || int(c) >= len(lut) || lut[c] == 0 {
+								if !ok || c < 0 || int(c) >= len(lut) || lut[c] == 0 {
 									pass = false
 									break
 								}
@@ -2389,9 +2363,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 										pass = false
 										break
 									}
-									c := col.DictCodes[r]
+									c, ok := colDictCodeAt(col, r)
 									lut := pl.luts[pi]
-									if c < 0 || int(c) >= len(lut) || lut[c] == 0 {
+									if !ok || c < 0 || int(c) >= len(lut) || lut[c] == 0 {
 										pass = false
 										break
 									}
@@ -2492,7 +2466,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 									break
 								}
 								dLen := dictColumnLen(col)
-								if !memos[pi].eval(batch, col, p, col.DictCodes[r], dLen) {
+								c, ok := colDictCodeAt(col, r)
+								if !ok || !memos[pi].eval(batch, col, p, c, dLen) {
 									pass = false
 									break
 								}
@@ -2506,7 +2481,8 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 										break
 									}
 									dLen := dictColumnLen(col)
-									if !memos[pi].eval(batch, col, p, col.DictCodes[r], dLen) {
+									c, ok := colDictCodeAt(col, r)
+									if !ok || !memos[pi].eval(batch, col, p, c, dLen) {
 										pass = false
 										break
 									}
@@ -3364,8 +3340,8 @@ func sortedDictSelectExtremeWindow(
 // countSortedDictExtremeWindow counts occurrences of codes inside the sorted
 // extreme window [aStart, aEnd) U [bStart, bEnd) into winCounts (length
 // (aEnd-aStart)+(bEnd-bStart)) and returns the total matched row count.
-func countSortedDictExtremeWindow(
-	codes []int64,
+func countSortedDictExtremeWindow[C ~int64 | ~uint32](
+	codes []C,
 	aStart, aEnd, bStart, bEnd int,
 	winCounts []uint32,
 ) int64 {
@@ -3383,25 +3359,25 @@ func countSortedDictExtremeWindow(
 		n := len(codes)
 		i := 0
 		for ; i+3 < n; i += 4 {
-			if u := uint64(codes[i] - base); u < span {
+			if u := uint64(int64(codes[i]) - base); u < span {
 				winCounts[u]++
 				winTotal++
 			}
-			if u := uint64(codes[i+1] - base); u < span {
+			if u := uint64(int64(codes[i+1]) - base); u < span {
 				winCounts[u]++
 				winTotal++
 			}
-			if u := uint64(codes[i+2] - base); u < span {
+			if u := uint64(int64(codes[i+2]) - base); u < span {
 				winCounts[u]++
 				winTotal++
 			}
-			if u := uint64(codes[i+3] - base); u < span {
+			if u := uint64(int64(codes[i+3]) - base); u < span {
 				winCounts[u]++
 				winTotal++
 			}
 		}
 		for ; i < n; i++ {
-			if u := uint64(codes[i] - base); u < span {
+			if u := uint64(int64(codes[i]) - base); u < span {
 				winCounts[u]++
 				winTotal++
 			}
@@ -3412,10 +3388,10 @@ func countSortedDictExtremeWindow(
 	bBase, bSpan := int64(bStart), uint64(bLen)
 	uALen := uint64(aLen)
 	for _, c := range codes {
-		if u := uint64(c - bBase); u < bSpan {
+		if u := uint64(int64(c) - bBase); u < bSpan {
 			winCounts[uALen+u]++
 			winTotal++
-		} else if u := uint64(c - aBase); u < aSpan {
+		} else if u := uint64(int64(c) - aBase); u < aSpan {
 			winCounts[u]++
 			winTotal++
 		}
@@ -3626,6 +3602,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		ZeroCopyGranules:              infallibleFilter && disableW14,
+		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if fallbackNeeded.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
@@ -3708,90 +3685,17 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		countSmallCandsAndPush := func(cands []int64, boundActive bool) error {
 			var smallCnt [4]int64
 			var bNulls, bMissings int64
-			codes := col.DictCodes
-			if vis == nil && valid == nil && missing == nil {
-				switch len(cands) {
-				case 1:
-					c0 := cands[0]
-					var n0 int64
-					for _, c := range codes {
-						if c == c0 {
-							n0++
-						}
-					}
-					smallCnt[0] = n0
-				case 2:
-					c0, c1 := cands[0], cands[1]
-					var n0, n1 int64
-					for _, c := range codes {
-						if c == c0 {
-							n0++
-						} else if c == c1 {
-							n1++
-						}
-					}
-					smallCnt[0], smallCnt[1] = n0, n1
-				case 3:
-					c0, c1, c2 := cands[0], cands[1], cands[2]
-					var n0, n1, n2 int64
-					for _, c := range codes {
-						if c == c0 {
-							n0++
-						} else if c == c1 {
-							n1++
-						} else if c == c2 {
-							n2++
-						}
-					}
-					smallCnt[0], smallCnt[1], smallCnt[2] = n0, n1, n2
-				default:
-					c0, c1, c2, c3 := cands[0], cands[1], cands[2], cands[3]
-					var n0, n1, n2, n3 int64
-					for _, c := range codes {
-						if c == c0 {
-							n0++
-						} else if c == c1 {
-							n1++
-						} else if c == c2 {
-							n2++
-						} else if c == c3 {
-							n3++
-						}
-					}
-					smallCnt[0], smallCnt[1], smallCnt[2], smallCnt[3] = n0, n1, n2, n3
-				}
+			trackNulls := (!boundActive || !nullsLast) && (nullPassesFilter || missingPassesFilter)
+			if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+				bNulls, bMissings = countDictTopKSmallCands(codesU32, cands, batch.Rows, vis, valid, missing, trackNulls, &smallCnt)
 			} else {
-				trackNulls := (!boundActive || !nullsLast) && (nullPassesFilter || missingPassesFilter)
-				for r := 0; r < batch.Rows; r++ {
-					if vis != nil && !vis[r] {
-						continue
-					}
-					if missing != nil && missing[r] {
-						if trackNulls {
-							bMissings++
-						}
-						continue
-					}
-					if valid != nil && !valid[r] {
-						if trackNulls {
-							bNulls++
-						}
-						continue
-					}
-					c := codes[r]
-					for j, target := range cands {
-						if c == target {
-							smallCnt[j]++
-							break
-						}
-					}
-				}
-				if bNulls > 0 && nullPassesFilter {
-					totalNulls.Add(bNulls)
-				}
-				if bMissings > 0 && missingPassesFilter {
-					totalMissings.Add(bMissings)
-				}
+				bNulls, bMissings = countDictTopKSmallCands(col.DictCodes, cands, batch.Rows, vis, valid, missing, trackNulls, &smallCnt)
+			}
+			if bNulls > 0 && nullPassesFilter {
+				totalNulls.Add(bNulls)
+			}
+			if bMissings > 0 && missingPassesFilter {
+				totalMissings.Add(bMissings)
 			}
 			for j, code := range cands {
 				if smallCnt[j] <= 0 {
@@ -3923,7 +3827,12 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 
 					handledExtreme := false
 					runExtremeWindow := func(winCounts []uint32) error {
-						winTotal := countSortedDictExtremeWindow(col.DictCodes, aStart, aEnd, bStart, bEnd, winCounts)
+						var winTotal int64
+						if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+							winTotal = countSortedDictExtremeWindow(codesU32, aStart, aEnd, bStart, bEnd, winCounts)
+						} else {
+							winTotal = countSortedDictExtremeWindow(col.DictCodes, aStart, aEnd, bStart, bEnd, winCounts)
+						}
 						if winTotal < topKCap && !coversAll {
 							return nil
 						}
@@ -4238,66 +4147,10 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		}
 
 		var batchNulls, batchMissings int64
-		codes := col.DictCodes
-		if vis == nil && valid == nil && missing == nil {
-			uDictLen := uint64(dictLen)
-			n := len(codes)
-			i := 0
-			for ; i+3 < n; i += 4 {
-				c0 := uint64(codes[i])
-				c1 := uint64(codes[i+1])
-				c2 := uint64(codes[i+2])
-				c3 := uint64(codes[i+3])
-				if c0 < uDictLen {
-					counts[c0]++
-				} else {
-					batchNulls++
-				}
-				if c1 < uDictLen {
-					counts[c1]++
-				} else {
-					batchNulls++
-				}
-				if c2 < uDictLen {
-					counts[c2]++
-				} else {
-					batchNulls++
-				}
-				if c3 < uDictLen {
-					counts[c3]++
-				} else {
-					batchNulls++
-				}
-			}
-			for ; i < n; i++ {
-				c := uint64(codes[i])
-				if c < uDictLen {
-					counts[c]++
-				} else {
-					batchNulls++
-				}
-			}
+		if codesU32 := col.DictCodesU32; len(codesU32) == batch.Rows {
+			batchNulls, batchMissings = countDictTopKAllCodes(codesU32, batch.Rows, vis, valid, missing, counts)
 		} else {
-			uDictLen := uint64(dictLen)
-			for r := 0; r < batch.Rows; r++ {
-				if vis != nil && !vis[r] {
-					continue
-				}
-				if missing != nil && missing[r] {
-					batchMissings++
-					continue
-				}
-				if valid != nil && !valid[r] {
-					batchNulls++
-					continue
-				}
-				c := uint64(codes[r])
-				if c < uDictLen {
-					counts[c]++
-				} else {
-					batchNulls++
-				}
-			}
+			batchNulls, batchMissings = countDictTopKAllCodes(col.DictCodes, batch.Rows, vis, valid, missing, counts)
 		}
 
 		// Account for NULL and Missing rows passing the filter.
@@ -4628,4 +4481,237 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 	recordColumnarScanStats(stats, scanStats)
 	notifyColumnarPreFilterStatsHook(scanStats)
 	return rows, true, nil
+}
+
+func topKOrderFirstFilterDictCodes[C ~int64 | ~uint32](
+	codes []C,
+	sortCol *collections.ProjectedColumnSlice,
+	vis []bool,
+	sortNullable bool,
+	activePreInt []int,
+	checkPreInt func(int) bool,
+	dictLen int64,
+	strCutoff string,
+	strCutoffFirst byte,
+	strCutoffHasFirst bool,
+	desc bool,
+	nullsLast bool,
+	surviving []int,
+	earlyKeepFull func() bool,
+) ([]int, bool) {
+	if vis == nil && !sortNullable && len(activePreInt) == 0 && len(sortCol.DictOffsets) == int(dictLen)+1 {
+		arena := sortCol.DictArena
+		offs := sortCol.DictOffsets
+		for r, c := range codes {
+			c64 := int64(c)
+			if c64 < 0 || c64 >= dictLen {
+				if !nullsLast {
+					surviving = append(surviving, r)
+					if earlyKeepFull() {
+						return surviving, true
+					}
+				}
+				continue
+			}
+			b := arena[offs[c64]:offs[c64+1]]
+			if !dictStringBytesStrictlyWorseThanCutoff(b, strCutoff, strCutoffFirst, strCutoffHasFirst, desc) {
+				surviving = append(surviving, r)
+				if earlyKeepFull() {
+					return surviving, true
+				}
+			}
+		}
+		return surviving, false
+	}
+	for r, c := range codes {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		c64 := int64(c)
+		if sortNullable && columnarRowIsNullOrMissing(sortCol, r) {
+			if nullsLast {
+				continue
+			}
+		} else if c64 < 0 || c64 >= dictLen {
+			if nullsLast {
+				continue
+			}
+		} else if dictStringBytesStrictlyWorseThanCutoff(
+			dictColumnBytesAt(sortCol, int(c64)),
+			strCutoff, strCutoffFirst, strCutoffHasFirst, desc,
+		) {
+			continue
+		}
+		if len(activePreInt) > 0 && !checkPreInt(r) {
+			continue
+		}
+		surviving = append(surviving, r)
+		if earlyKeepFull() {
+			return surviving, true
+		}
+	}
+	return surviving, false
+}
+
+func countDictTopKSmallCands[C ~int64 | ~uint32](
+	codes []C,
+	cands []int64,
+	batchRows int,
+	vis []bool,
+	valid []bool,
+	missing []bool,
+	trackNulls bool,
+	smallCnt *[4]int64,
+) (bNulls, bMissings int64) {
+	if vis == nil && valid == nil && missing == nil {
+		switch len(cands) {
+		case 1:
+			c0 := cands[0]
+			var n0 int64
+			for _, c := range codes {
+				if int64(c) == c0 {
+					n0++
+				}
+			}
+			smallCnt[0] = n0
+		case 2:
+			c0, c1 := cands[0], cands[1]
+			var n0, n1 int64
+			for _, c := range codes {
+				c64 := int64(c)
+				if c64 == c0 {
+					n0++
+				} else if c64 == c1 {
+					n1++
+				}
+			}
+			smallCnt[0], smallCnt[1] = n0, n1
+		case 3:
+			c0, c1, c2 := cands[0], cands[1], cands[2]
+			var n0, n1, n2 int64
+			for _, c := range codes {
+				c64 := int64(c)
+				if c64 == c0 {
+					n0++
+				} else if c64 == c1 {
+					n1++
+				} else if c64 == c2 {
+					n2++
+				}
+			}
+			smallCnt[0], smallCnt[1], smallCnt[2] = n0, n1, n2
+		default:
+			c0, c1, c2, c3 := cands[0], cands[1], cands[2], cands[3]
+			var n0, n1, n2, n3 int64
+			for _, c := range codes {
+				c64 := int64(c)
+				if c64 == c0 {
+					n0++
+				} else if c64 == c1 {
+					n1++
+				} else if c64 == c2 {
+					n2++
+				} else if c64 == c3 {
+					n3++
+				}
+			}
+			smallCnt[0], smallCnt[1], smallCnt[2], smallCnt[3] = n0, n1, n2, n3
+		}
+		return 0, 0
+	}
+	for r := 0; r < batchRows; r++ {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		if missing != nil && missing[r] {
+			if trackNulls {
+				bMissings++
+			}
+			continue
+		}
+		if valid != nil && !valid[r] {
+			if trackNulls {
+				bNulls++
+			}
+			continue
+		}
+		c64 := int64(codes[r])
+		for j, target := range cands {
+			if c64 == target {
+				smallCnt[j]++
+				break
+			}
+		}
+	}
+	return bNulls, bMissings
+}
+
+func countDictTopKAllCodes[C ~int64 | ~uint32](
+	codes []C,
+	batchRows int,
+	vis []bool,
+	valid []bool,
+	missing []bool,
+	counts []uint32,
+) (batchNulls, batchMissings int64) {
+	uDictLen := uint64(len(counts))
+	if vis == nil && valid == nil && missing == nil {
+		n := len(codes)
+		i := 0
+		for ; i+3 < n; i += 4 {
+			c0 := uint64(codes[i])
+			c1 := uint64(codes[i+1])
+			c2 := uint64(codes[i+2])
+			c3 := uint64(codes[i+3])
+			if c0 < uDictLen {
+				counts[c0]++
+			} else {
+				batchNulls++
+			}
+			if c1 < uDictLen {
+				counts[c1]++
+			} else {
+				batchNulls++
+			}
+			if c2 < uDictLen {
+				counts[c2]++
+			} else {
+				batchNulls++
+			}
+			if c3 < uDictLen {
+				counts[c3]++
+			} else {
+				batchNulls++
+			}
+		}
+		for ; i < n; i++ {
+			c := uint64(codes[i])
+			if c < uDictLen {
+				counts[c]++
+			} else {
+				batchNulls++
+			}
+		}
+		return batchNulls, 0
+	}
+	for r := 0; r < batchRows; r++ {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		if missing != nil && missing[r] {
+			batchMissings++
+			continue
+		}
+		if valid != nil && !valid[r] {
+			batchNulls++
+			continue
+		}
+		c := uint64(codes[r])
+		if c < uDictLen {
+			counts[c]++
+		} else {
+			batchNulls++
+		}
+	}
+	return batchNulls, batchMissings
 }

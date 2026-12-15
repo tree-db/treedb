@@ -704,7 +704,7 @@ func countValidUTF8RunesSWAR(b []byte) int {
 	}
 	for ; i+8 <= n; i += 8 {
 		w := binary.LittleEndian.Uint64(b[i : i+8])
-		cont += bits.OnesCount64((w&hiBit)&^((w&bit6)<<1))
+		cont += bits.OnesCount64((w & hiBit) &^ ((w & bit6) << 1))
 	}
 	for ; i < n; i++ {
 		if (b[i] & 0xC0) == 0x80 {
@@ -1688,6 +1688,33 @@ func (g *columnBlockCachedGranule) sliceOrWidenInt64(scratch []int64, start, end
 	return scratch, scratch, false
 }
 
+// copyUint32Range copies [start, end) uint32 values from g into dst[:end-start]
+// when g stores native uint32s. Returns false if g does not store uint32s.
+func (g *columnBlockCachedGranule) copyUint32Range(dst []uint32, start, end int) bool {
+	if g == nil || g.uint32s == nil {
+		return false
+	}
+	n := end - start
+	if n <= 0 {
+		return true
+	}
+	copy(dst[:n], g.uint32s[start:end])
+	return true
+}
+
+// sliceOrCopyUint32 returns a read-only []uint32 view over [start, end) with
+// borrowed=true when g stores native uint32s (100% zero-copy, scratch untouched).
+// Returns (nil, scratch, false) when g does not store uint32s (e.g., negative
+// sentinel or >MaxUint32 values stored in int64s), signaling the caller to fall
+// back to sliceOrWidenInt64.
+func (g *columnBlockCachedGranule) sliceOrCopyUint32(scratch []uint32, start, end int) (vals []uint32, nextScratch []uint32, borrowed bool) {
+	n := end - start
+	if n <= 0 || g == nil || g.uint32s == nil {
+		return nil, scratch, false
+	}
+	return g.uint32s[start:end:end], scratch, true
+}
+
 func compactInt64ElemBytes(minV, maxV int64, compact32 bool) int64 {
 	switch {
 	case minV >= math.MinInt8 && maxV <= math.MaxInt8:
@@ -1979,6 +2006,123 @@ func newColumnBlockCachedUint32GranuleWithPolicy(codes []uint32, valid, missing 
 			}
 			g.int64s = dst
 			approx += int64(cap(dst)) * 8
+		}
+	}
+	if n := len(valid); n > 0 {
+		approx += int64(cap(valid))
+		g.valid = valid[:n:n]
+	}
+	if n := len(missing); n > 0 {
+		approx += int64(cap(missing))
+		g.missing = missing[:n:n]
+	}
+	g.approxBytes = approx
+	return g
+}
+
+// newColumnBlockCachedDictCodesGranule constructs a cached granule for
+// dictionary-encoded string codes. Whenever all values fit in [0, MaxUint32],
+// it ALWAYS stores directly as uint32s (4B/row, never int8/int16/int32, and
+// regardless of shouldCompact32Bit()) so callers opting in to AcceptDictCodesU32
+// can borrow []uint32 zero-copy with zero widening. Falls back to int64s only
+// when any value is < 0 or > math.MaxUint32.
+func newColumnBlockCachedDictCodesGranule(values []int64, valid, missing []bool) *columnBlockCachedGranule {
+	g := &columnBlockCachedGranule{
+		kind: ProjectedColumnInt64,
+		rows: len(values),
+	}
+	approx := columnBlockCacheGranuleOverheadBytes
+	if n := len(values); n > 0 {
+		minV, maxV := values[0], values[0]
+		_ = values[n-1]
+		i := 1
+		for ; i+3 < n; i += 4 {
+			v0, v1, v2, v3 := values[i], values[i+1], values[i+2], values[i+3]
+			if v0 < minV {
+				minV = v0
+			}
+			if v0 > maxV {
+				maxV = v0
+			}
+			if v1 < minV {
+				minV = v1
+			}
+			if v1 > maxV {
+				maxV = v1
+			}
+			if v2 < minV {
+				minV = v2
+			}
+			if v2 > maxV {
+				maxV = v2
+			}
+			if v3 < minV {
+				minV = v3
+			}
+			if v3 > maxV {
+				maxV = v3
+			}
+		}
+		for ; i < n; i++ {
+			v := values[i]
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
+		if minV >= 0 && maxV <= math.MaxUint32 {
+			dst := make([]uint32, n)
+			_ = dst[n-1]
+			j := 0
+			for ; j+3 < n; j += 4 {
+				dst[j] = uint32(values[j])
+				dst[j+1] = uint32(values[j+1])
+				dst[j+2] = uint32(values[j+2])
+				dst[j+3] = uint32(values[j+3])
+			}
+			for ; j < n; j++ {
+				dst[j] = uint32(values[j])
+			}
+			g.uint32s = dst[:n:n]
+			approx += int64(cap(dst)) * 4
+		} else {
+			approx += int64(cap(values)) * 8
+			g.int64s = values[:n:n]
+		}
+	}
+	if n := len(valid); n > 0 {
+		approx += int64(cap(valid))
+		g.valid = valid[:n:n]
+	}
+	if n := len(missing); n > 0 {
+		approx += int64(cap(missing))
+		g.missing = missing[:n:n]
+	}
+	g.approxBytes = approx
+	return g
+}
+
+// newColumnBlockCachedDictCodesFromUint32Granule constructs a cached granule
+// directly from uint32 dictionary codes, always storing native uint32s (4B/row)
+// so AcceptDictCodesU32 scans borrow []uint32 zero-copy. When takeOwnership is
+// false, codes are copied so the caller may reuse the source scratch slice.
+func newColumnBlockCachedDictCodesFromUint32Granule(codes []uint32, valid, missing []bool, takeOwnership bool) *columnBlockCachedGranule {
+	g := &columnBlockCachedGranule{
+		kind: ProjectedColumnInt64,
+		rows: len(codes),
+	}
+	approx := columnBlockCacheGranuleOverheadBytes
+	if n := len(codes); n > 0 {
+		if takeOwnership {
+			approx += int64(cap(codes)) * 4
+			g.uint32s = codes[:n:n]
+		} else {
+			dst := make([]uint32, n)
+			copy(dst, codes)
+			g.uint32s = dst[:n:n]
+			approx += int64(cap(dst)) * 4
 		}
 	}
 	if n := len(valid); n > 0 {

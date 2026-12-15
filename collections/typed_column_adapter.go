@@ -12717,6 +12717,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMaskOptionsAndSkip(
 
 type typedColumnProjectedColumnScratch struct {
 	int64s      []int64
+	uint32s     []uint32
 	float64s    []float64
 	bools       []bool
 	strings     []string
@@ -12730,27 +12731,50 @@ type typedColumnProjectedColumnScratch struct {
 }
 
 type typedColumnProjectedBatchScratch struct {
-	cols                 []typedColumnProjectedColumnScratch
-	reader               typedcolumn.GranuleReader
-	i64Scratch           []int64
-	u32Scratch           []uint32
-	f32Scratch           []float32
-	f64Scratch           []float64
-	boolScratch          []bool
-	nullScratch          []bool
-	defScratch           []bool
+	cols                   []typedColumnProjectedColumnScratch
+	reader                 typedcolumn.GranuleReader
+	i64Scratch             []int64
+	u32Scratch             []uint32
+	f32Scratch             []float32
+	f64Scratch             []float64
+	boolScratch            []bool
+	nullScratch            []bool
+	defScratch             []bool
 	zcCols                 []*typedColumnAdapterColumn
 	zcPartCols             []typedcolumn.ColumnPartColumn
 	zcColIDs               []uint32
 	zcPartColEntries       []*columnBlockCachedGranule
 	zcRowOffsets           [2]int
-	zcPhysFirst          [1]int
-	zcAlwaysTrueBuf      []bool
+	zcPhysFirst            [1]int
+	zcAlwaysTrueBuf        []bool
 	skipStringDict         bool
 	skipDictBytes          bool
 	populateDictRuneLens   bool
 	populateDictHashes     bool
+	acceptDictCodesU32     bool
 	batchHasBorrowedSlices bool
+}
+
+func assignCachedDictCodes(
+	dst *ProjectedColumnSlice,
+	entry *columnBlockCachedGranule,
+	colScratch *typedColumnProjectedColumnScratch,
+	start, end int,
+	acceptU32 bool,
+) bool {
+	if acceptU32 {
+		if vals, nextScratch, borrowed := entry.sliceOrCopyUint32(colScratch.uint32s, start, end); vals != nil {
+			colScratch.uint32s = nextScratch
+			dst.DictCodesU32 = vals
+			dst.DictCodes = nil
+			return borrowed
+		}
+	}
+	vals, nextScratch, borrowed := entry.sliceOrWidenInt64(colScratch.int64s, start, end)
+	colScratch.int64s = nextScratch
+	dst.DictCodes = vals
+	dst.DictCodesU32 = nil
+	return borrowed
 }
 
 func (s *typedColumnProjectedBatchScratch) ensureCols(n int) {
@@ -12912,7 +12936,7 @@ func typedColumnAdapterDecodeGranuleMiss(
 			if n != block.Descriptor.RowCount {
 				return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", block.Descriptor.RowCount, n)
 			}
-			entry = newColumnBlockCachedUint32GranuleWithPolicy(codes, nil, nil, cache.shouldCompact32Bit())
+			entry = newColumnBlockCachedDictCodesFromUint32Granule(codes, nil, nil, false)
 
 		case ColumnStoreValueBool:
 			owned := make([]bool, 0, block.Descriptor.RowCount)
@@ -13023,7 +13047,7 @@ func typedColumnAdapterDecodeGranuleMiss(
 		}
 
 		switch field.ValueType {
-		case ColumnStoreValueInt64, ColumnStoreValueString:
+		case ColumnStoreValueInt64:
 			owned := make([]int64, n)
 			for j, raw := range dVals {
 				if !dDefs[j] && !dNulls[j] {
@@ -13031,6 +13055,14 @@ func typedColumnAdapterDecodeGranuleMiss(
 				}
 			}
 			entry = newColumnBlockCachedInt64GranuleWithPolicy(owned, valid, missing, cache.shouldCompact32Bit())
+		case ColumnStoreValueString:
+			owned := make([]int64, n)
+			for j, raw := range dVals {
+				if !dDefs[j] && !dNulls[j] {
+					owned[j] = raw
+				}
+			}
+			entry = newColumnBlockCachedDictCodesGranule(owned, valid, missing)
 		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 			owned := make([]float64, n)
 			isF32 := field.ValueType == ColumnStoreValueFloat32
@@ -13138,7 +13170,7 @@ func typedColumnAdapterDecodePartColMiss(
 			entry = newColumnBlockCachedInt64GranuleWithPolicy(owned, nil, nil, cache.shouldCompact32Bit())
 
 		case ColumnStoreValueString:
-			owned := make([]int64, rowCount)
+			owned := make([]uint32, rowCount)
 			for bi := range partCol.Blocks {
 				block := &partCol.Blocks[bi]
 				start := block.Descriptor.FirstRow
@@ -13147,38 +13179,27 @@ func typedColumnAdapterDecodePartColMiss(
 					continue
 				}
 				granuleKey.granuleIdx = int32(bi)
-				if ge, hit := cache.peekGranuleCompactWithPartHash(partHash, granuleKey); hit && ge.rows == n && ge.int64Len() == n {
+				if ge, hit := cache.peekGranuleCompactWithPartHash(partHash, granuleKey); hit && ge.rows == n && ge.uint32s != nil {
 					foundAnyGranule = true
-					ge.copyInt64Range(owned[start:start+n], 0, n)
+					copy(owned[start:start+n], ge.uint32s)
 					continue
 				}
 				granule, err := part.resolveBlockGranule(colName, bi, block)
 				if err != nil {
 					return nil, err
 				}
-				codes, err := scratch.reader.DecodeUint32CodesInto(scratch.u32Scratch[:0], granule)
+				codes, err := scratch.reader.DecodeUint32CodesInto(owned[start:start:start+n], granule)
 				if err != nil {
 					return nil, err
 				}
-				scratch.u32Scratch = codes
 				if len(codes) != n {
 					return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", n, len(codes))
 				}
-				dst := owned[start : start+n]
-				_ = dst[n-1]
-				_ = codes[n-1]
-				j := 0
-				for ; j+3 < n; j += 4 {
-					dst[j] = int64(codes[j])
-					dst[j+1] = int64(codes[j+1])
-					dst[j+2] = int64(codes[j+2])
-					dst[j+3] = int64(codes[j+3])
-				}
-				for ; j < n; j++ {
-					dst[j] = int64(codes[j])
+				if &codes[0] != &owned[start] {
+					copy(owned[start:start+n], codes)
 				}
 			}
-			entry = newColumnBlockCachedInt64GranuleWithPolicy(owned, nil, nil, cache.shouldCompact32Bit())
+			entry = newColumnBlockCachedDictCodesFromUint32Granule(owned, nil, nil, true)
 
 		case ColumnStoreValueBool:
 			owned := make([]bool, rowCount)
@@ -13458,8 +13479,10 @@ func typedColumnAdapterDecodePartColMiss(
 			}
 		}
 		switch field.ValueType {
-		case ColumnStoreValueInt64, ColumnStoreValueString:
+		case ColumnStoreValueInt64:
 			entry = newColumnBlockCachedInt64GranuleWithPolicy(ownedI64, valid, missing, cache.shouldCompact32Bit())
+		case ColumnStoreValueString:
+			entry = newColumnBlockCachedDictCodesGranule(ownedI64, valid, missing)
 		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 			entry = newColumnBlockCachedFloat64Granule(ownedF64, valid, missing)
 		case ColumnStoreValueBool:
@@ -13886,6 +13909,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				dst := &zcBatch.Columns[i]
 				dst.Int64s = nil
 				dst.DictCodes = nil
+				dst.DictCodesU32 = nil
 				dst.Float64s = nil
 				dst.Bools = nil
 				dst.Valid = nil
@@ -13902,9 +13926,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 					colScratch.int64s = nextScratch
 					dst.Int64s = vals
 				case ColumnStoreValueString:
-					vals, nextScratch, _ := pe.sliceOrWidenInt64(colScratch.int64s, firstRow, endRow)
-					colScratch.int64s = nextScratch
-					dst.DictCodes = vals
+					assignCachedDictCodes(dst, pe, colScratch, firstRow, endRow, scratch.acceptDictCodesU32)
 				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 					dst.Float64s = pe.float64s[firstRow:endRow:endRow]
 				case ColumnStoreValueBool:
@@ -13946,9 +13968,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				colScratch.int64s = nextScratch
 				dst.Int64s = vals
 			case ColumnStoreValueString:
-				vals, nextScratch, _ := entry.sliceOrWidenInt64(colScratch.int64s, 0, entry.rows)
-				colScratch.int64s = nextScratch
-				dst.DictCodes = vals
+				assignCachedDictCodes(dst, entry, colScratch, 0, entry.rows, scratch.acceptDictCodesU32)
 			case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 				dst.Float64s = entry.float64s
 			case ColumnStoreValueBool:
@@ -14404,6 +14424,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				dst := &zcPreBatch.Columns[i]
 				dst.Int64s = nil
 				dst.DictCodes = nil
+				dst.DictCodesU32 = nil
 				dst.Float64s = nil
 				dst.Bools = nil
 				dst.Valid = nil
@@ -14420,9 +14441,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 					colScratch.int64s = nextScratch
 					dst.Int64s = vals
 				case ColumnStoreValueString:
-					vals, nextScratch, _ := pe.sliceOrWidenInt64(colScratch.int64s, firstRow, endRow)
-					colScratch.int64s = nextScratch
-					dst.DictCodes = vals
+					assignCachedDictCodes(dst, pe, colScratch, firstRow, endRow, preScratch.acceptDictCodesU32)
 				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 					dst.Float64s = pe.float64s[firstRow:endRow:endRow]
 				case ColumnStoreValueBool:
@@ -14464,9 +14483,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				colScratch.int64s = nextScratch
 				dst.Int64s = vals
 			case ColumnStoreValueString:
-				vals, nextScratch, _ := entry.sliceOrWidenInt64(colScratch.int64s, 0, entry.rows)
-				colScratch.int64s = nextScratch
-				dst.DictCodes = vals
+				assignCachedDictCodes(dst, entry, colScratch, 0, entry.rows, preScratch.acceptDictCodesU32)
 			case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 				dst.Float64s = entry.float64s
 			case ColumnStoreValueBool:
@@ -14561,9 +14578,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 					colScratch.int64s = nextScratch
 					dst.Int64s = vals
 				case ColumnStoreValueString:
-					vals, nextScratch, _ := pe.sliceOrWidenInt64(colScratch.int64s, firstRow, endRow)
-					colScratch.int64s = nextScratch
-					dst.DictCodes = vals
+					assignCachedDictCodes(dst, pe, colScratch, firstRow, endRow, payloadScratch.acceptDictCodesU32)
 				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 					dst.Float64s = pe.float64s[firstRow:endRow:endRow]
 				case ColumnStoreValueBool:
@@ -14605,9 +14620,7 @@ func typedColumnAdapterScanZeroCopyGranulesWithPreFilter(
 				colScratch.int64s = nextScratch
 				dst.Int64s = vals
 			case ColumnStoreValueString:
-				vals, nextScratch, _ := entry.sliceOrWidenInt64(colScratch.int64s, 0, entry.rows)
-				colScratch.int64s = nextScratch
-				dst.DictCodes = vals
+				assignCachedDictCodes(dst, entry, colScratch, 0, entry.rows, payloadScratch.acceptDictCodesU32)
 			case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 				dst.Float64s = entry.float64s
 			case ColumnStoreValueBool:
@@ -14852,10 +14865,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 							dst.Int64s = vals
 							borrowed = b
 						case ColumnStoreValueString:
-							vals, nextScratch, b := pe.sliceOrWidenInt64(colScratch.int64s, firstRow, endRow)
-							colScratch.int64s = nextScratch
-							dst.DictCodes = vals
-							borrowed = b
+							borrowed = assignCachedDictCodes(&dst, pe, colScratch, firstRow, endRow, scratch.acceptDictCodesU32)
 						case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 							dst.Float64s = pe.float64s[firstRow:endRow:endRow]
 							borrowed = true
@@ -14902,10 +14912,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 					dst.Int64s = vals
 					borrowed = b
 				case ColumnStoreValueString:
-					vals, nextScratch, b := entry.sliceOrWidenInt64(colScratch.int64s, 0, entry.rows)
-					colScratch.int64s = nextScratch
-					dst.DictCodes = vals
-					borrowed = b
+					borrowed = assignCachedDictCodes(&dst, entry, colScratch, 0, entry.rows, scratch.acceptDictCodesU32)
 				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 					dst.Float64s = entry.float64s
 					borrowed = true
@@ -14939,22 +14946,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 					case ColumnStoreValueBool:
 						elemBytes = 1
 					case ColumnStoreValueString:
-						dictN := col.cachedProjectedDict.count()
-						if dictN == 0 {
-							dictN = len(col.DictionaryValuesByCode)
-						}
-						if dictN == 0 {
-							dictN = len(col.Dictionary)
-						}
-						if dictN > 0 && dictN-1 <= math.MaxInt8 {
-							elemBytes = 1
-						} else if dictN > 0 && dictN-1 <= math.MaxInt16 {
-							elemBytes = 2
-						} else if compact32 {
-							elemBytes = 4
-						} else {
-							elemBytes = 8
-						}
+						elemBytes = 4
 					case ColumnStoreValueInt64:
 						elemBytes = estimateCompactInt64ElemBytes(part, col, &partCol, field.Nullable, compact32)
 					}
@@ -14980,10 +14972,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 								dst.Int64s = vals
 								borrowed = b
 							case ColumnStoreValueString:
-								vals, nextScratch, b := pe.sliceOrWidenInt64(colScratch.int64s, 0, pe.rows)
-								colScratch.int64s = nextScratch
-								dst.DictCodes = vals
-								borrowed = b
+								borrowed = assignCachedDictCodes(&dst, pe, colScratch, 0, pe.rows, scratch.acceptDictCodesU32)
 							case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 								dst.Float64s = pe.float64s
 								borrowed = true
@@ -15033,10 +15022,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 							dst.Int64s = vals
 							borrowed = b
 						case ColumnStoreValueString:
-							vals, nextScratch, b := pe.sliceOrWidenInt64(colScratch.int64s, firstStart, prevEnd)
-							colScratch.int64s = nextScratch
-							dst.DictCodes = vals
-							borrowed = b
+							borrowed = assignCachedDictCodes(&dst, pe, colScratch, firstStart, prevEnd, scratch.acceptDictCodesU32)
 						case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 							dst.Float64s = pe.float64s[firstStart:prevEnd:prevEnd]
 							borrowed = true
@@ -15064,20 +15050,32 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						// from PartCol without per-granule shard locks or re-decode.
 						var (
 							pInts    []int64
+							pU32s    []uint32
 							pFlts    []float64
 							pBools   []bool
 							pValid   []bool
 							pMissing []bool
 						)
+						useU32 := field.ValueType == ColumnStoreValueString && scratch.acceptDictCodesU32 && pe.uint32s != nil
 						switch field.ValueType {
 						case ColumnStoreValueInt64, ColumnStoreValueString:
-							pInts = colScratch.int64s
-							if cap(pInts) < rowCount {
-								pInts = make([]int64, rowCount)
+							if useU32 {
+								pU32s = colScratch.uint32s
+								if cap(pU32s) < rowCount {
+									pU32s = make([]uint32, rowCount)
+								} else {
+									pU32s = pU32s[:rowCount]
+								}
+								colScratch.uint32s = pU32s
 							} else {
-								pInts = pInts[:rowCount]
+								pInts = colScratch.int64s
+								if cap(pInts) < rowCount {
+									pInts = make([]int64, rowCount)
+								} else {
+									pInts = pInts[:rowCount]
+								}
+								colScratch.int64s = pInts
 							}
-							colScratch.int64s = pInts
 						case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 							pFlts = colScratch.float64s
 							if cap(pFlts) < rowCount {
@@ -15122,7 +15120,11 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 							s, e := desc.FirstRow, desc.FirstRow+desc.RowCount
 							switch field.ValueType {
 							case ColumnStoreValueInt64, ColumnStoreValueString:
-								pe.copyInt64Range(pInts[off:], s, e)
+								if useU32 {
+									copy(pU32s[off:], pe.uint32s[s:e])
+								} else {
+									pe.copyInt64Range(pInts[off:], s, e)
+								}
 							case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 								copy(pFlts[off:], pe.float64s[s:e])
 							case ColumnStoreValueBool:
@@ -15140,7 +15142,13 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						case ColumnStoreValueInt64:
 							dst.Int64s = pInts
 						case ColumnStoreValueString:
-							dst.DictCodes = pInts
+							if useU32 {
+								dst.DictCodesU32 = pU32s
+								dst.DictCodes = nil
+							} else {
+								dst.DictCodes = pInts
+								dst.DictCodesU32 = nil
+							}
 						case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 							dst.Float64s = pFlts
 						case ColumnStoreValueBool:
@@ -15157,6 +15165,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 			// Multi-granule assembly from cached granules into worker-owned scratch.
 			var (
 				ints       []int64
+				u32s       []uint32
 				flts       []float64
 				bools      []bool
 				valid      []bool
@@ -15164,15 +15173,26 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 				allValid   = true
 				anyMissing = false
 			)
+			useU32Assembly := field.ValueType == ColumnStoreValueString && scratch.acceptDictCodesU32
 			switch field.ValueType {
 			case ColumnStoreValueInt64, ColumnStoreValueString:
-				ints = colScratch.int64s
-				if cap(ints) < rowCount {
-					ints = make([]int64, rowCount)
+				if useU32Assembly {
+					u32s = colScratch.uint32s
+					if cap(u32s) < rowCount {
+						u32s = make([]uint32, rowCount)
+					} else {
+						u32s = u32s[:rowCount]
+					}
+					colScratch.uint32s = u32s
 				} else {
-					ints = ints[:rowCount]
+					ints = colScratch.int64s
+					if cap(ints) < rowCount {
+						ints = make([]int64, rowCount)
+					} else {
+						ints = ints[:rowCount]
+					}
+					colScratch.int64s = ints
 				}
-				colScratch.int64s = ints
 			case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 				flts = colScratch.float64s
 				if cap(flts) < rowCount {
@@ -15211,12 +15231,35 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 						if start < 0 || start+entry.rows > rowCount {
 							return 0, false, fmt.Errorf("collections: typed-column adapter column %q block %d rows [%d,%d) outside rows=%d", col.Definition.Name, bi, start, start+entry.rows, rowCount)
 						}
-						entry.copyInt64Range(ints[start:], 0, entry.rows)
+						if useU32Assembly {
+							if entry.uint32s != nil {
+								copy(u32s[start:], entry.uint32s)
+							} else {
+								useU32Assembly = false
+								ints = colScratch.int64s
+								if cap(ints) < rowCount {
+									ints = make([]int64, rowCount)
+								} else {
+									ints = ints[:rowCount]
+								}
+								colScratch.int64s = ints
+								for k := 0; k < start; k++ {
+									ints[k] = int64(u32s[k])
+								}
+								entry.copyInt64Range(ints[start:], 0, entry.rows)
+							}
+						} else {
+							entry.copyInt64Range(ints[start:], 0, entry.rows)
+						}
 					}
 					if field.ValueType == ColumnStoreValueInt64 {
 						dst.Int64s = ints
+					} else if useU32Assembly {
+						dst.DictCodesU32 = u32s
+						dst.DictCodes = nil
 					} else {
 						dst.DictCodes = ints
+						dst.DictCodesU32 = nil
 					}
 					batch.Columns[i] = dst
 					continue
@@ -15289,7 +15332,26 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 				}
 				switch field.ValueType {
 				case ColumnStoreValueInt64, ColumnStoreValueString:
-					entry.copyInt64Range(ints[start:], 0, entry.rows)
+					if useU32Assembly {
+						if entry.uint32s != nil {
+							copy(u32s[start:], entry.uint32s)
+						} else {
+							useU32Assembly = false
+							ints = colScratch.int64s
+							if cap(ints) < rowCount {
+								ints = make([]int64, rowCount)
+							} else {
+								ints = ints[:rowCount]
+							}
+							colScratch.int64s = ints
+							for k := 0; k < start; k++ {
+								ints[k] = int64(u32s[k])
+							}
+							entry.copyInt64Range(ints[start:], 0, entry.rows)
+						}
+					} else {
+						entry.copyInt64Range(ints[start:], 0, entry.rows)
+					}
 				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 					copy(flts[start:], entry.float64s)
 				case ColumnStoreValueBool:
@@ -15334,7 +15396,13 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 			case ColumnStoreValueInt64:
 				dst.Int64s = ints
 			case ColumnStoreValueString:
-				dst.DictCodes = ints
+				if useU32Assembly {
+					dst.DictCodesU32 = u32s
+					dst.DictCodes = nil
+				} else {
+					dst.DictCodes = ints
+					dst.DictCodesU32 = nil
+				}
 			case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 				dst.Float64s = flts
 			case ColumnStoreValueBool:

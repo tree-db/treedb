@@ -47,15 +47,15 @@ import (
 //      surviving owned tuples to finalizeGroupedTuples.
 
 const (
-	mkPartBits        = 6
-	mkPartCount       = 1 << mkPartBits // 64 L2-resident partitions
-	mkPartShift       = 64 - mkPartBits // top 6 bits: h >> 58
-	mkMaxGroupsPerTbl = (1 << 24) - 2   // 24-bit group index in 4-byte packed bucket
-	mkLocalBuckets    = 2048            // 8 KiB buckets -> L1d resident
-	mkLocalMaxEntries = 1024            // 50% load factor -> zero rehashes
-	mkLocalEarlyCheck = 256             // bail early on near-unique streams
-	mkSlabSmallCap    = 4 << 10         // 4 KiB first chunk per partition
-	mkSlabLargeCap    = 64 << 10        // 64 KiB subsequent chunks per partition
+	mkPartBits           = 6
+	mkPartCount          = 1 << mkPartBits // 64 L2-resident partitions
+	mkPartShift          = 64 - mkPartBits // top 6 bits: h >> 58
+	mkMaxGroupsPerTbl    = (1 << 24) - 2   // 24-bit group index in 4-byte packed bucket
+	mkLocalBuckets       = 2048            // 8 KiB buckets -> L1d resident
+	mkLocalMaxEntries    = 1024            // 50% load factor -> zero rehashes
+	mkLocalEarlyCheck    = 256             // bail early on near-unique streams
+	mkSlabSmallCap       = 4 << 10         // 4 KiB first chunk per partition
+	mkSlabLargeCap       = 64 << 10        // 64 KiB subsequent chunks per partition
 	mkTopKMaxKeep        = 65536
 	mkMaxPooledP2Mem     = 4 << 20
 	mkDictRefMaxPinBytes = int64(32 << 20)
@@ -1174,19 +1174,20 @@ const (
 )
 
 type mkBatchStrCol struct {
-	repr        mkStrRepr
-	nullable    bool
-	valid       []bool
-	missing     []bool
-	dictCodes   []int64
-	dictArena   []byte
-	dictOffsets []uint32
-	dictBytes   [][]byte
-	dictStrs    []string
-	dictHashes  []uint64
-	flatStrs    []string
-	dictRefID   uint32 // >0 when backed by a query-scoped pinned immutable flat dictionary
-	emptyCode   uint64 // code of "" when known (e.g. 0), else ^uint64(0)
+	repr         mkStrRepr
+	nullable     bool
+	valid        []bool
+	missing      []bool
+	dictCodes    []int64
+	dictCodesU32 []uint32
+	dictArena    []byte
+	dictOffsets  []uint32
+	dictBytes    [][]byte
+	dictStrs     []string
+	dictHashes   []uint64
+	flatStrs     []string
+	dictRefID    uint32 // >0 when backed by a query-scoped pinned immutable flat dictionary
+	emptyCode    uint64 // code of "" when known (e.g. 0), else ^uint64(0)
 }
 
 func prepareMKBatchStrCol(col *collections.ProjectedColumnSlice) mkBatchStrCol {
@@ -1201,21 +1202,38 @@ func prepareMKBatchStrCol(col *collections.ProjectedColumnSlice) mkBatchStrCol {
 	case len(col.DictOffsets) > 1:
 		sc.repr = mkStrReprFlatDict
 		sc.dictCodes = col.DictCodes
+		sc.dictCodesU32 = col.DictCodesU32
 		sc.dictArena = col.DictArena
 		sc.dictOffsets = col.DictOffsets
 	case col.DictBytes != nil:
 		sc.repr = mkStrReprDictBytes
 		sc.dictCodes = col.DictCodes
+		sc.dictCodesU32 = col.DictCodesU32
 		sc.dictBytes = col.DictBytes
 	case col.Dict != nil:
 		sc.repr = mkStrReprDictStr
 		sc.dictCodes = col.DictCodes
+		sc.dictCodesU32 = col.DictCodesU32
 		sc.dictStrs = col.Dict
 	default:
 		sc.repr = mkStrReprFlatStr
 		sc.flatStrs = col.Strings
 	}
 	return sc
+}
+
+func (sc *mkBatchStrCol) hasCodes(rows int) bool {
+	return len(sc.dictCodesU32) >= rows || len(sc.dictCodes) >= rows
+}
+
+func (sc *mkBatchStrCol) codeAt(r int) (int64, bool) {
+	if r < len(sc.dictCodesU32) {
+		return int64(sc.dictCodesU32[r]), true
+	}
+	if r < len(sc.dictCodes) {
+		return sc.dictCodes[r], true
+	}
+	return 0, false
 }
 
 // readWithHash returns (bytes, str, useStr, strHash, ok). ok==false means NULL/Missing.
@@ -1229,8 +1247,7 @@ func (sc *mkBatchStrCol) readWithHash(r int) ([]byte, string, bool, uint64, bool
 	}
 	switch sc.repr {
 	case mkStrReprFlatDict:
-		if r < len(sc.dictCodes) {
-			code := sc.dictCodes[r]
+		if code, ok := sc.codeAt(r); ok {
 			if uint64(code) < uint64(len(sc.dictOffsets)-1) {
 				b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
 				if uint64(code) < uint64(len(sc.dictHashes)) {
@@ -1241,8 +1258,7 @@ func (sc *mkBatchStrCol) readWithHash(r int) ([]byte, string, bool, uint64, bool
 		}
 		return nil, "", false, 0, false
 	case mkStrReprDictBytes:
-		if r < len(sc.dictCodes) {
-			code := sc.dictCodes[r]
+		if code, ok := sc.codeAt(r); ok {
 			if uint64(code) < uint64(len(sc.dictBytes)) {
 				b := sc.dictBytes[code]
 				if uint64(code) < uint64(len(sc.dictHashes)) {
@@ -1253,8 +1269,7 @@ func (sc *mkBatchStrCol) readWithHash(r int) ([]byte, string, bool, uint64, bool
 		}
 		return nil, "", false, 0, false
 	case mkStrReprDictStr:
-		if r < len(sc.dictCodes) {
-			code := sc.dictCodes[r]
+		if code, ok := sc.codeAt(r); ok {
 			if uint64(code) < uint64(len(sc.dictStrs)) {
 				s := sc.dictStrs[code]
 				if uint64(code) < uint64(len(sc.dictHashes)) {
@@ -1282,24 +1297,21 @@ func (sc *mkBatchStrCol) read(r int) ([]byte, string, bool, bool) {
 	}
 	switch sc.repr {
 	case mkStrReprFlatDict:
-		if r < len(sc.dictCodes) {
-			code := sc.dictCodes[r]
+		if code, ok := sc.codeAt(r); ok {
 			if code >= 0 && int(code)+1 < len(sc.dictOffsets) {
 				return sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]], "", false, true
 			}
 		}
 		return nil, "", false, false
 	case mkStrReprDictBytes:
-		if r < len(sc.dictCodes) {
-			code := sc.dictCodes[r]
+		if code, ok := sc.codeAt(r); ok {
 			if code >= 0 && int(code) < len(sc.dictBytes) {
 				return sc.dictBytes[code], "", false, true
 			}
 		}
 		return nil, "", false, false
 	case mkStrReprDictStr:
-		if r < len(sc.dictCodes) {
-			code := sc.dictCodes[r]
+		if code, ok := sc.codeAt(r); ok {
 			if code >= 0 && int(code) < len(sc.dictStrs) {
 				return nil, sc.dictStrs[code], true, true
 			}
@@ -1709,6 +1721,7 @@ type mkBoundKey struct {
 
 	// mkBoundFlatDictStrNN / mkBoundFlatDictStrNNHash / DictRef / CASE flat-dict branch
 	codes          []int64
+	codesU32       []uint32
 	arena          []byte
 	offs           []uint32
 	hashes         []uint64
@@ -1727,6 +1740,13 @@ type mkBoundKey struct {
 	hasHashes  bool   // true: len(hashes) >= int(uDict)
 	constBytes []byte // const branch bytes
 	constHash  uint64 // precomputed xxh3 hash of constBytes
+}
+
+func (bk *mkBoundKey) codeAt(r int) int64 {
+	if bk.codesU32 != nil {
+		return int64(bk.codesU32[r])
+	}
+	return bk.codes[r]
 }
 
 func bindMKBatchKeys(
@@ -1759,14 +1779,22 @@ func bindMKBatchKeys(
 			}
 		case mkKeyDirectString:
 			sc := &strCols[ks.slot]
-			if sc.repr == mkStrReprFlatDict && !sc.nullable && len(sc.dictCodes) >= rows && len(sc.dictOffsets) > 1 {
+			if sc.repr == mkStrReprFlatDict && !sc.nullable && sc.hasCodes(rows) && len(sc.dictOffsets) > 1 {
 				dLen := len(sc.dictOffsets) - 1
+				var codes64 []int64
+				var codes32 []uint32
+				if len(sc.dictCodesU32) >= rows {
+					codes32 = sc.dictCodesU32[:rows]
+				} else {
+					codes64 = sc.dictCodes[:rows]
+				}
 				if useDictRef && sc.dictRefID != 0 {
 					si := plan.strKeyIdx[ki]
 					if len(sc.dictHashes) >= dLen {
 						bk = mkBoundKey{
 							kind:           mkBoundFlatDictStrNNHashDictRef,
-							codes:          sc.dictCodes[:rows],
+							codes:          codes64,
+							codesU32:       codes32,
 							hashes:         sc.dictHashes[:dLen],
 							uDict:          uint64(dLen),
 							refIDHi:        uint64(sc.dictRefID) << 32,
@@ -1777,7 +1805,8 @@ func bindMKBatchKeys(
 					} else {
 						bk = mkBoundKey{
 							kind:           mkBoundFlatDictStrNNDictRef,
-							codes:          sc.dictCodes[:rows],
+							codes:          codes64,
+							codesU32:       codes32,
 							arena:          sc.dictArena,
 							offs:           sc.dictOffsets[:dLen+1],
 							uDict:          uint64(dLen),
@@ -1789,20 +1818,22 @@ func bindMKBatchKeys(
 					}
 				} else if len(sc.dictHashes) >= dLen {
 					bk = mkBoundKey{
-						kind:   mkBoundFlatDictStrNNHash,
-						codes:  sc.dictCodes[:rows],
-						arena:  sc.dictArena,
-						offs:   sc.dictOffsets[:dLen+1],
-						hashes: sc.dictHashes[:dLen],
-						uDict:  uint64(dLen),
+						kind:     mkBoundFlatDictStrNNHash,
+						codes:    codes64,
+						codesU32: codes32,
+						arena:    sc.dictArena,
+						offs:     sc.dictOffsets[:dLen+1],
+						hashes:   sc.dictHashes[:dLen],
+						uDict:    uint64(dLen),
 					}
 				} else {
 					bk = mkBoundKey{
-						kind:  mkBoundFlatDictStrNN,
-						codes: sc.dictCodes[:rows],
-						arena: sc.dictArena,
-						offs:  sc.dictOffsets[:dLen+1],
-						uDict: uint64(dLen),
+						kind:     mkBoundFlatDictStrNN,
+						codes:    codes64,
+						codesU32: codes32,
+						arena:    sc.dictArena,
+						offs:     sc.dictOffsets[:dLen+1],
+						uDict:    uint64(dLen),
 					}
 				}
 			}
@@ -1814,15 +1845,23 @@ func bindMKBatchKeys(
 					ev := &ks.elseVal
 					if tv.kind == mkCaseValColString && ev.kind == mkCaseValConstString {
 						sc := &strCols[tv.slot]
-						if sc.repr == mkStrReprFlatDict && !sc.nullable && len(sc.dictCodes) >= rows && len(sc.dictOffsets) > 1 {
+						if sc.repr == mkStrReprFlatDict && !sc.nullable && sc.hasCodes(rows) && len(sc.dictOffsets) > 1 {
 							dLen := len(sc.dictOffsets) - 1
+							var codes64 []int64
+							var codes32 []uint32
+							if len(sc.dictCodesU32) >= rows {
+								codes32 = sc.dictCodesU32[:rows]
+							} else {
+								codes64 = sc.dictCodes[:rows]
+							}
 							bk = mkBoundKey{
 								kind:       mkBoundCaseEqFlatDictOrConstNN,
 								isEq2:      br.isSimpleEq2,
 								eq0:        cols[br.eqSlot0].Int64s[:rows],
 								v0:         br.eqVal0,
 								thenIsCol:  true,
-								codes:      sc.dictCodes[:rows],
+								codes:      codes64,
+								codesU32:   codes32,
 								arena:      sc.dictArena,
 								offs:       sc.dictOffsets[:dLen+1],
 								uDict:      uint64(dLen),
@@ -1847,15 +1886,23 @@ func bindMKBatchKeys(
 						}
 					} else if tv.kind == mkCaseValConstString && ev.kind == mkCaseValColString {
 						sc := &strCols[ev.slot]
-						if sc.repr == mkStrReprFlatDict && !sc.nullable && len(sc.dictCodes) >= rows && len(sc.dictOffsets) > 1 {
+						if sc.repr == mkStrReprFlatDict && !sc.nullable && sc.hasCodes(rows) && len(sc.dictOffsets) > 1 {
 							dLen := len(sc.dictOffsets) - 1
+							var codes64 []int64
+							var codes32 []uint32
+							if len(sc.dictCodesU32) >= rows {
+								codes32 = sc.dictCodesU32[:rows]
+							} else {
+								codes64 = sc.dictCodes[:rows]
+							}
 							bk = mkBoundKey{
 								kind:       mkBoundCaseEqFlatDictOrConstNN,
 								isEq2:      br.isSimpleEq2,
 								eq0:        cols[br.eqSlot0].Int64s[:rows],
 								v0:         br.eqVal0,
 								thenIsCol:  false,
-								codes:      sc.dictCodes[:rows],
+								codes:      codes64,
+								codesU32:   codes32,
 								arena:      sc.dictArena,
 								offs:       sc.dictOffsets[:dLen+1],
 								uDict:      uint64(dLen),
@@ -1911,7 +1958,7 @@ func encodeAndHashMKRowKeyFixed(buf []byte, boundKeys []mkBoundKey, hdr int, r i
 			pos += 8
 			eh = uint64(v)
 		case mkBoundFlatDictStrNNHashDictRef:
-			code := bk.codes[r]
+			code := bk.codeAt(r)
 			if uint64(code) < bk.uDict {
 				if uint64(code) == bk.emptyCode {
 					buf[pos] = 0
@@ -1928,7 +1975,7 @@ func encodeAndHashMKRowKeyFixed(buf []byte, boundKeys []mkBoundKey, hdr int, r i
 				eh = mkHashNullVal
 			}
 		case mkBoundFlatDictStrNNDictRef:
-			code := bk.codes[r]
+			code := bk.codeAt(r)
 			if uint64(code) < bk.uDict {
 				if uint64(code) == bk.emptyCode {
 					buf[pos] = 0
@@ -1952,7 +1999,7 @@ func encodeAndHashMKRowKeyFixed(buf []byte, boundKeys []mkBoundKey, hdr int, r i
 				hit = bk.eq0[r] == bk.v0
 			}
 			if hit == bk.thenIsCol {
-				code := bk.codes[r]
+				code := bk.codeAt(r)
 				if uint64(code) < bk.uDict {
 					if uint64(code) == bk.emptyCode {
 						buf[pos] = 0
@@ -2038,7 +2085,7 @@ func encodeAndHashMKRowKeyBound(
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(v))
 			eh = uint64(v)
 		case mkBoundFlatDictStrNNHashDictRef:
-			code := bk.codes[r]
+			code := bk.codeAt(r)
 			if uint64(code) < bk.uDict {
 				if uint64(code) == bk.emptyCode {
 					dst = append(dst, 0)
@@ -2053,7 +2100,7 @@ func encodeAndHashMKRowKeyBound(
 				eh = mkHashNullVal
 			}
 		case mkBoundFlatDictStrNNDictRef:
-			code := bk.codes[r]
+			code := bk.codeAt(r)
 			if uint64(code) < bk.uDict {
 				if uint64(code) == bk.emptyCode {
 					dst = append(dst, 0)
@@ -2068,7 +2115,7 @@ func encodeAndHashMKRowKeyBound(
 				eh = mkHashNullVal
 			}
 		case mkBoundFlatDictStrNNHash:
-			code := bk.codes[r]
+			code := bk.codeAt(r)
 			if uint64(code) < bk.uDict {
 				b := bk.arena[bk.offs[code]:bk.offs[code+1]]
 				dst = appendMKStrBytes(dst, b)
@@ -2078,7 +2125,7 @@ func encodeAndHashMKRowKeyBound(
 				eh = mkHashNullVal
 			}
 		case mkBoundFlatDictStrNN:
-			code := bk.codes[r]
+			code := bk.codeAt(r)
 			if uint64(code) < bk.uDict {
 				b := bk.arena[bk.offs[code]:bk.offs[code+1]]
 				dst = appendMKStrBytes(dst, b)
@@ -2095,7 +2142,7 @@ func encodeAndHashMKRowKeyBound(
 				hit = bk.eq0[r] == bk.v0
 			}
 			if hit == bk.thenIsCol {
-				code := bk.codes[r]
+				code := bk.codeAt(r)
 				if uint64(code) < bk.uDict {
 					if bk.refIDHi != 0 {
 						if uint64(code) == bk.emptyCode {
@@ -2146,8 +2193,7 @@ func appendMKDictRefStrCol(dst []byte, nb, ki int, plan *mkPlan, sc *mkBatchStrC
 			return dst, mkHashNullVal
 		}
 	}
-	if r < len(sc.dictCodes) {
-		code := sc.dictCodes[r]
+	if code, ok := sc.codeAt(r); ok {
 		if uint64(code) < uint64(len(sc.dictOffsets)-1) {
 			if uint64(code) == sc.emptyCode {
 				return append(dst, 0), radixEmptyStrHash
@@ -2267,8 +2313,8 @@ func encodeSingleMKKeyGeneral(
 				return appendMKDictRefStrCol(dst, nb, ki, plan, sc, r)
 			}
 			if sc.repr == mkStrReprFlatDict && !sc.nullable {
-				code := sc.dictCodes[r]
-				if uint64(code) < uint64(len(sc.dictOffsets)-1) {
+				code, ok := sc.codeAt(r)
+				if ok && uint64(code) < uint64(len(sc.dictOffsets)-1) {
 					b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
 					dst = appendMKStrBytes(dst, b)
 					if uint64(code) < uint64(len(sc.dictHashes)) {
@@ -2358,8 +2404,8 @@ func encodeAndHashMKRowKey(
 		case mkKeyDirectString:
 			sc := &strCols[ks.slot]
 			if sc.repr == mkStrReprFlatDict && !sc.nullable {
-				code := sc.dictCodes[r]
-				if uint64(code) < uint64(len(sc.dictOffsets)-1) {
+				code, ok := sc.codeAt(r)
+				if ok && uint64(code) < uint64(len(sc.dictOffsets)-1) {
 					b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
 					dst = appendMKStrBytes(dst, b)
 					if uint64(code) < uint64(len(sc.dictHashes)) {
@@ -2437,8 +2483,8 @@ func encodeAndHashMKRowKey(
 			case mkCaseValColString:
 				sc := &strCols[chosen.slot]
 				if sc.repr == mkStrReprFlatDict && !sc.nullable {
-					code := sc.dictCodes[r]
-					if uint64(code) < uint64(len(sc.dictOffsets)-1) {
+					code, ok := sc.codeAt(r)
+					if ok && uint64(code) < uint64(len(sc.dictOffsets)-1) {
 						b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
 						dst = appendMKStrBytes(dst, b)
 						if uint64(code) < uint64(len(sc.dictHashes)) {
@@ -3112,8 +3158,7 @@ func mkAccumulateRowStrAggs(
 		sc := &strCols[spec.slot]
 		isMax := spec.kind == mkAggMaxString
 		if sc.repr == mkStrReprFlatDict && !sc.nullable {
-			if r < len(sc.dictCodes) {
-				code := sc.dictCodes[r]
+			if code, ok := sc.codeAt(r); ok {
 				if uint64(code) < uint64(len(sc.dictOffsets)-1) {
 					b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
 					mkUpdateStrAggBytes(&dst[i], arena, b, isMax)
@@ -4558,6 +4603,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		SkipDictBytesMaterialization:  true,
 		PopulateDictHashes:            wantPopulateDictHashes(populateHashes),
 		ZeroCopyGranules:              useZeroCopyGranules,
+		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
 	if usePreFilterGranule {
@@ -4994,13 +5040,13 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	if nonEmptyCount == 0 {
 		// Release pinned dictionary references immediately now that all surviving
-	// tuples have been cloned as owned values.
-	dictRefs = nil
-	if dictReg != nil {
-		dictReg.release()
-	}
+		// tuples have been cloned as owned values.
+		dictRefs = nil
+		if dictReg != nil {
+			dictReg.release()
+		}
 
-	multiKeyFastExecHits.Add(1)
+		multiKeyFastExecHits.Add(1)
 		stats.RowsExamined = scanCount.Load()
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0

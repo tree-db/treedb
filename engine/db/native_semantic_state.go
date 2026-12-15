@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/txnhistory"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 var ErrNativeSemanticUnsupported = errors.New("treedb: command kind has no native semantic preparation")
@@ -165,6 +165,23 @@ type NativeSemanticLeafPackBasisRefresher interface {
 // typed column-graph roots inspect this under flushMu before mutating storage.
 type NativeSemanticTypedColumnGraphObserver interface {
 	HasActiveTypedColumnGraph() bool
+}
+
+// NativePreSpillBackend provides bounded-concurrency value-log appends with
+// isolated per-FileID GC pins for opportunistic background pre-spilling of
+// immutable frozen native generations.
+type NativePreSpillBackend interface {
+	AppendValueLogValuesWithFilePin(values [][]byte, maxWorkers int) (ptrs []page.ValuePtr, pinnedFileIDs []uint32, err error)
+	ReleaseValueLogFilePins(fileIDs []uint32)
+	NativePreSpillInlineThreshold(key []byte) int
+}
+
+// NativeSemanticPreSpillStarter is an optional capability on
+// NativeSemanticState that collects self-contained, retained pre-spill tasks
+// for immutable frozen sources so the caller can release the enclosing cut
+// immediately before executing any background compression.
+type NativeSemanticPreSpillStarter interface {
+	CollectBackgroundValueLogPreSpillTasks() []func(stop func() bool, backend NativePreSpillBackend, maxWorkers int)
 }
 
 // NativePreparedPublication is admitted and owned before canonical assignment.

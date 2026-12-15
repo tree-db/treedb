@@ -1,19 +1,21 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 type maintenanceReachabilityCollectors uint8
@@ -284,15 +286,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		ptr    page.LeafLogPtr
 	}
 	var pendingOuterLeaves []pendingOuterLeaf
-	var leafScratch []byte
-	var leafBatchPtrs []page.LeafLogPtr
-	var leafBatchBuffers [][]byte
-	var leafBatchArena []byte
-	var leafBatchScratch uncheckedLeafPageBatchScratch
-	uncheckedLeafBatch := collectValueLog && !snap.reader.ReadChecksumEnabled()
-	if collectValueLog {
-		leafScratch = make([]byte, 0, page.PageSize)
-	}
 
 	scanLeafValues := func(n node.Node, entry *memoEntry, isOuterLeaf bool) error {
 		count := n.Count()
@@ -409,53 +402,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			entry.valueLogTallies[ptr.FileID] = tally
 		}
 		return nil
-	}
-
-	scanOuterLeafData := func(ptr page.LeafLogPtr, data []byte, state tree.LeafLogPageReadState, lease tree.LeafLogPageViewLease, entry *memoEntry) error {
-		if len(data) != page.PageSize {
-			return fmt.Errorf("maintenance reachability: invalid outer leaf size %d for file=%d offset=%d", len(data), ptr.FileID, ptr.Offset)
-		}
-		result.counters.PhysicalBytesRead += uint64(len(data))
-		n := node.NewNodeView(data)
-		if snap.reader.ReadChecksumEnabled() && !(state.PageChecksumVerified && state.RecordChecksumVerified) {
-			if !n.VerifyChecksum() {
-				return fmt.Errorf("maintenance reachability: checksum mismatch on outer leaf file=%d offset=%d", ptr.FileID, ptr.Offset)
-			}
-			if state.RecordChecksumVerified && state.CacheEntryPresent {
-				if marker, ok := lease.(tree.LeafLogPageViewChecksumMarker); ok {
-					marker.MarkLeafLogPageViewChecksumVerified()
-				} else {
-					snap.reader.MarkLeafLogPageChecksumVerified(ptr)
-				}
-			}
-		}
-		if n.Type() != page.PageTypeLeaf {
-			return fmt.Errorf("maintenance reachability: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), ptr.FileID, ptr.Offset)
-		}
-		result.outerLeafRecords++
-		result.outerLeafBytes += int64(len(data))
-		if err := scanLeafValues(n, entry, true); err != nil {
-			return err
-		}
-		return nil
-	}
-	scanOuterLeaf := func(ptr page.LeafLogPtr, entry *memoEntry) error {
-		if data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(ptr); err != nil {
-			return err
-		} else if ok {
-			err = scanOuterLeafData(ptr, data, state, lease, entry)
-			if lease != nil {
-				lease.ReleaseLeafLogPageView()
-			}
-			return err
-		}
-		data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithState(ptr, leafScratch[:0])
-		if err != nil {
-			return err
-		}
-		err = scanOuterLeafData(ptr, data, state, nil, entry)
-		leafScratch = leafScratch[:0]
-		return err
 	}
 
 	var recordMemoLeafFiles func(uint64)
@@ -575,7 +521,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				childStacks = append(childStacks, nil)
 			}
 			children := childStacks[depth][:0]
-			leafBatchPtrs = leafBatchPtrs[:0]
 			err := n.WalkInternalChildren(&children, func(ptr page.LeafLogPtr) error {
 				if collectLeafFiles && ptr.FileID != 0 {
 					if recordLeafFiles {
@@ -593,43 +538,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 				}
 				if valueLogProjection {
-					if uncheckedLeafBatch {
-						leafBatchPtrs = append(leafBatchPtrs, ptr)
-						return nil
-					}
 					pendingOuterLeaves = append(pendingOuterLeaves, pendingOuterLeaf{pageID: pageID, ptr: ptr})
-					return nil
 				}
 				return nil
 			})
 			if err != nil {
 				return nil, err
-			}
-			if len(leafBatchPtrs) > 0 {
-				bytesNeeded := len(leafBatchPtrs) * page.PageSize
-				if cap(leafBatchArena) < bytesNeeded {
-					leafBatchArena = make([]byte, bytesNeeded)
-				} else {
-					leafBatchArena = leafBatchArena[:bytesNeeded]
-				}
-				if cap(leafBatchBuffers) < len(leafBatchPtrs) {
-					leafBatchBuffers = make([][]byte, len(leafBatchPtrs))
-				} else {
-					leafBatchBuffers = leafBatchBuffers[:len(leafBatchPtrs)]
-				}
-				for i := range leafBatchPtrs {
-					start := i * page.PageSize
-					leafBatchBuffers[i] = leafBatchArena[start : start : start+page.PageSize]
-				}
-				leafBatchBuffers, err = snap.reader.readLeafLogPagesUncheckedBatch(leafBatchPtrs, leafBatchBuffers, &leafBatchScratch)
-				if err != nil {
-					return nil, err
-				}
-				for i, ptr := range leafBatchPtrs {
-					if err := scanOuterLeafData(ptr, leafBatchBuffers[i], tree.LeafLogPageReadState{}, nil, &entry); err != nil {
-						return nil, err
-					}
-				}
 			}
 			entry.children = append(entry.children, children...)
 			childStacks[depth] = children[:0]
@@ -704,47 +618,56 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			return nil
 		}
 		defer func() { pendingOuterLeaves = pendingOuterLeaves[:0] }()
+		// Sort pending outer leaves in physical (FileID, Offset, SubIndex) order
+		// so sequential ReadAheadWindow I/O and grouped-frame batch decoding
+		// read, decrypt, and decompress each leaf_vlog frame at most once.
+		if len(pendingOuterLeaves) > 1 {
+			slices.SortFunc(pendingOuterLeaves, func(a, b pendingOuterLeaf) int {
+				if a.ptr.FileID != b.ptr.FileID {
+					return cmp.Compare(a.ptr.FileID, b.ptr.FileID)
+				}
+				if a.ptr.Offset != b.ptr.Offset {
+					return cmp.Compare(a.ptr.Offset, b.ptr.Offset)
+				}
+				if a.ptr.SubIndex != b.ptr.SubIndex {
+					return cmp.Compare(a.ptr.SubIndex, b.ptr.SubIndex)
+				}
+				return cmp.Compare(a.pageID, b.pageID)
+			})
+		}
+
 		workers := runtime.GOMAXPROCS(0)
 		if workers > 8 {
 			workers = 8
 		}
-		if workers <= 1 || len(pendingOuterLeaves) < 32 {
-			for _, item := range pendingOuterLeaves {
-				if directValueLogProjection {
-					if err := scanOuterLeaf(item.ptr, nil); err != nil {
-						return err
-					}
-				} else {
-					entry := memo[item.pageID]
-					if err := scanOuterLeaf(item.ptr, &entry); err != nil {
-						return err
-					}
-					memo[item.pageID] = entry
-				}
-			}
-			return nil
+		if len(pendingOuterLeaves) < 32 {
+			workers = 1
 		}
-		// Partition pendingOuterLeaves across workers on (FileID, Offset) frame
-		// boundaries so grouped frames stay contiguous within one worker.
+		// Partition sorted pendingOuterLeaves across workers on (FileID, Offset)
+		// frame boundaries so grouped frames stay contiguous within one worker.
 		type chunkRange struct{ start, end int }
 		chunks := make([]chunkRange, 0, workers)
 		nItems := len(pendingOuterLeaves)
-		pos := 0
-		for w := 0; w < workers && pos < nItems; w++ {
-			end := nItems * (w + 1) / workers
-			if end <= pos {
-				end = pos + 1
+		if workers <= 1 {
+			chunks = append(chunks, chunkRange{start: 0, end: nItems})
+		} else {
+			pos := 0
+			for w := 0; w < workers && pos < nItems; w++ {
+				end := nItems * (w + 1) / workers
+				if end <= pos {
+					end = pos + 1
+				}
+				for end < nItems &&
+					pendingOuterLeaves[end].ptr.FileID == pendingOuterLeaves[end-1].ptr.FileID &&
+					pendingOuterLeaves[end].ptr.Offset == pendingOuterLeaves[end-1].ptr.Offset {
+					end++
+				}
+				if end > nItems {
+					end = nItems
+				}
+				chunks = append(chunks, chunkRange{start: pos, end: end})
+				pos = end
 			}
-			for end < nItems &&
-				pendingOuterLeaves[end].ptr.FileID == pendingOuterLeaves[end-1].ptr.FileID &&
-				pendingOuterLeaves[end].ptr.Offset == pendingOuterLeaves[end-1].ptr.Offset {
-				end++
-			}
-			if end > nItems {
-				end = nItems
-			}
-			chunks = append(chunks, chunkRange{start: pos, end: end})
-			pos = end
 		}
 		type scannedPtr struct {
 			pageID uint64
@@ -760,104 +683,184 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 		results := make([]workerResult, len(chunks))
 		readChecksum := snap.reader.ReadChecksumEnabled()
-		var wg sync.WaitGroup
-		for ci, ch := range chunks {
-			wg.Add(1)
-			go func(idx int, r chunkRange) {
-				defer wg.Done()
-				var wr workerResult
-				scratch := make([]byte, 0, page.PageSize)
-				for j := r.start; j < r.end; j++ {
-					if j&63 == 0 {
-						if err := ctx.Err(); err != nil {
-							wr.err = err
-							results[idx] = wr
-							return
+
+		processRange := func(r chunkRange) workerResult {
+			var wr workerResult
+			var win valuelog.ReadAheadWindow
+			scratch := make([]byte, 0, page.PageSize)
+			var (
+				missItems []pendingOuterLeaf
+				missVPtrs []page.ValuePtr
+				missDst   [][]byte
+				missArena []byte
+			)
+			scanLeafBytes := func(item pendingOuterLeaf, data []byte, state tree.LeafLogPageReadState, lease tree.LeafLogPageViewLease) error {
+				if len(data) != page.PageSize {
+					return fmt.Errorf("maintenance reachability: invalid outer leaf size %d for file=%d offset=%d", len(data), item.ptr.FileID, item.ptr.Offset)
+				}
+				wr.physicalBytesRead += uint64(len(data))
+				n := node.NewNodeView(data)
+				if readChecksum && !(state.PageChecksumVerified && state.RecordChecksumVerified) {
+					if !n.VerifyChecksum() {
+						return fmt.Errorf("maintenance reachability: checksum mismatch on outer leaf file=%d offset=%d", item.ptr.FileID, item.ptr.Offset)
+					}
+					if state.RecordChecksumVerified && state.CacheEntryPresent {
+						if marker, ok := lease.(tree.LeafLogPageViewChecksumMarker); ok {
+							marker.MarkLeafLogPageViewChecksumVerified()
+						} else {
+							snap.reader.MarkLeafLogPageChecksumVerified(item.ptr)
 						}
 					}
-					item := pendingOuterLeaves[j]
-					var data []byte
-					var lease tree.LeafLogPageViewLease
-					var state tree.LeafLogPageReadState
-					var ok bool
-					var err error
-					data, lease, ok, state, err = snap.reader.ReadLeafLogPageUnsafeViewWithState(item.ptr)
+				}
+				if n.Type() != page.PageTypeLeaf {
+					return fmt.Errorf("maintenance reachability: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), item.ptr.FileID, item.ptr.Offset)
+				}
+				wr.outerLeafRecords++
+				wr.outerLeafBytes += int64(len(data))
+				count := n.Count()
+				wr.recordsScanned += int64(count)
+				for k := uint16(0); k < count; k++ {
+					_, ptr, flags, err := n.GetLeafValueView(k)
+					if err != nil {
+						return err
+					}
+					if flags&node.FlagPointer == 0 || !page.IsValueLogFileID(ptr.FileID) {
+						continue
+					}
+					wr.ptrs = append(wr.ptrs, scannedPtr{pageID: item.pageID, ptr: ptr})
+				}
+				return nil
+			}
+
+			for j := r.start; j < r.end; {
+				if (j-r.start)&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						wr.err = err
+						return wr
+					}
+				}
+				first := pendingOuterLeaves[j]
+				runEnd := j + 1
+				if first.ptr.IsGrouped() {
+					for runEnd < r.end &&
+						pendingOuterLeaves[runEnd].ptr.FileID == first.ptr.FileID &&
+						pendingOuterLeaves[runEnd].ptr.Offset == first.ptr.Offset {
+						runEnd++
+					}
+				}
+
+				if runEnd-j == 1 {
+					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(first.ptr)
 					if err != nil {
 						wr.err = err
-						results[idx] = wr
-						return
+						return wr
 					}
 					if !ok {
-						data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithState(item.ptr, scratch[:0])
+						data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(first.ptr, scratch[:0], &win)
 						if err != nil {
 							wr.err = err
-							results[idx] = wr
-							return
+							return wr
 						}
 					}
-					if len(data) != page.PageSize {
-						if lease != nil {
-							lease.ReleaseLeafLogPageView()
-						}
-						wr.err = fmt.Errorf("maintenance reachability: invalid outer leaf size %d for file=%d offset=%d", len(data), item.ptr.FileID, item.ptr.Offset)
-						results[idx] = wr
-						return
-					}
-					wr.physicalBytesRead += uint64(len(data))
-					n := node.NewNodeView(data)
-					if readChecksum && !(state.PageChecksumVerified && state.RecordChecksumVerified) {
-						if !n.VerifyChecksum() {
-							if lease != nil {
-								lease.ReleaseLeafLogPageView()
-							}
-							wr.err = fmt.Errorf("maintenance reachability: checksum mismatch on outer leaf file=%d offset=%d", item.ptr.FileID, item.ptr.Offset)
-							results[idx] = wr
-							return
-						}
-						if state.RecordChecksumVerified && state.CacheEntryPresent {
-							if marker, ok := lease.(tree.LeafLogPageViewChecksumMarker); ok {
-								marker.MarkLeafLogPageViewChecksumVerified()
-							} else {
-								snap.reader.MarkLeafLogPageChecksumVerified(item.ptr)
-							}
-						}
-					}
-					if n.Type() != page.PageTypeLeaf {
-						if lease != nil {
-							lease.ReleaseLeafLogPageView()
-						}
-						wr.err = fmt.Errorf("maintenance reachability: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), item.ptr.FileID, item.ptr.Offset)
-						results[idx] = wr
-						return
-					}
-					wr.outerLeafRecords++
-					wr.outerLeafBytes += int64(len(data))
-					count := n.Count()
-					wr.recordsScanned += int64(count)
-					for k := uint16(0); k < count; k++ {
-						_, ptr, flags, err := n.GetLeafValueView(k)
-						if err != nil {
-							if lease != nil {
-								lease.ReleaseLeafLogPageView()
-							}
-							wr.err = err
-							results[idx] = wr
-							return
-						}
-						if flags&node.FlagPointer == 0 || !page.IsValueLogFileID(ptr.FileID) {
-							continue
-						}
-						wr.ptrs = append(wr.ptrs, scannedPtr{pageID: item.pageID, ptr: ptr})
-					}
+					scanErr := scanLeafBytes(first, data, state, lease)
 					if lease != nil {
 						lease.ReleaseLeafLogPageView()
 					}
+					if scanErr != nil {
+						wr.err = scanErr
+						return wr
+					}
 					scratch = scratch[:0]
+					j = runEnd
+					continue
 				}
-				results[idx] = wr
-			}(ci, ch)
+
+				// Contiguous grouped-frame run: serve cache hits directly and
+				// batch-read all cache misses in a single frame decode/decrypt
+				// using the worker's sequential ReadAheadWindow.
+				missItems = missItems[:0]
+				missVPtrs = missVPtrs[:0]
+				for idx := j; idx < runEnd; idx++ {
+					item := pendingOuterLeaves[idx]
+					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(item.ptr)
+					if err != nil {
+						wr.err = err
+						return wr
+					}
+					if ok {
+						scanErr := scanLeafBytes(item, data, state, lease)
+						if lease != nil {
+							lease.ReleaseLeafLogPageView()
+						}
+						if scanErr != nil {
+							wr.err = scanErr
+							return wr
+						}
+						continue
+					}
+					missItems = append(missItems, item)
+					missVPtrs = append(missVPtrs, item.ptr.ValuePtr())
+				}
+
+				if len(missItems) == 1 {
+					item := missItems[0]
+					data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(item.ptr, scratch[:0], &win)
+					if err != nil {
+						wr.err = err
+						return wr
+					}
+					if scanErr := scanLeafBytes(item, data, state, nil); scanErr != nil {
+						wr.err = scanErr
+						return wr
+					}
+					scratch = scratch[:0]
+				} else if len(missItems) > 1 {
+					needBytes := len(missItems) * page.PageSize
+					if cap(missArena) < needBytes {
+						missArena = make([]byte, needBytes)
+					} else {
+						missArena = missArena[:needBytes]
+					}
+					if cap(missDst) < len(missItems) {
+						missDst = make([][]byte, len(missItems))
+					} else {
+						missDst = missDst[:len(missItems)]
+					}
+					for mi := range missItems {
+						off := mi * page.PageSize
+						missDst[mi] = missArena[off : off : off+page.PageSize]
+					}
+					vals, err := snap.reader.ReadUnsafeAppendBatchWithWindow(missVPtrs, missDst, &win)
+					if err != nil {
+						wr.err = err
+						return wr
+					}
+					batchState := tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
+					for mi, item := range missItems {
+						if scanErr := scanLeafBytes(item, vals[mi], batchState, nil); scanErr != nil {
+							wr.err = scanErr
+							return wr
+						}
+					}
+				}
+				j = runEnd
+			}
+			return wr
 		}
-		wg.Wait()
+
+		if len(chunks) == 1 {
+			results[0] = processRange(chunks[0])
+		} else {
+			var wg sync.WaitGroup
+			for ci, ch := range chunks {
+				wg.Add(1)
+				go func(idx int, r chunkRange) {
+					defer wg.Done()
+					results[idx] = processRange(r)
+				}(ci, ch)
+			}
+			wg.Wait()
+		}
 		for i := range results {
 			if results[i].err != nil {
 				return results[i].err

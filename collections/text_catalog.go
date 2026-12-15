@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -354,11 +355,24 @@ func (c *Collection) TextIndexStorageStats(indexName string) (TextIndexStorageSt
 }
 
 func (c *Collection) textIndexStorageStatsForMaintenance(indexName string) (TextIndexStorageStats, error) {
-	return c.textIndexStorageStatsWithOptions(indexName, false)
+	return c.textIndexStorageStatsWithOptionsContext(context.Background(), indexName, false)
+}
+
+func (c *Collection) textIndexStorageStatsForMaintenanceContext(ctx context.Context, indexName string) (TextIndexStorageStats, error) {
+	return c.textIndexStorageStatsWithOptionsContext(ctx, indexName, false)
 }
 
 func (c *Collection) textIndexStorageStatsWithOptions(indexName string, validatePositions bool) (TextIndexStorageStats, error) {
+	return c.textIndexStorageStatsWithOptionsContext(context.Background(), indexName, validatePositions)
+}
+
+func (c *Collection) textIndexStorageStatsWithOptionsContext(ctx context.Context, indexName string, validatePositions bool) (TextIndexStorageStats, error) {
 	var stats TextIndexStorageStats
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+	}
 	if err := ValidateIndexName(indexName); err != nil {
 		return stats, err
 	}
@@ -388,7 +402,7 @@ func (c *Collection) textIndexStorageStatsWithOptions(indexName string, validate
 		return stats, ErrIndexNotFound
 	}
 	if def.Version == TextIndexVersionV2 {
-		return inspectTextV2IndexStorageWithOptions(snap, catalog, def, nil, validatePositions)
+		return inspectTextV2IndexStorageWithOptionsContext(ctx, snap, catalog, def, nil, validatePositions)
 	}
 	return inspectTextIndexStorage(snap, catalog, def)
 }

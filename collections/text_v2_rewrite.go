@@ -576,7 +576,7 @@ func prepareTextV2RewriteRun(ctx context.Context, snap *backenddb.Snapshot, cata
 	}
 	if run.NeedStorageStats || run.Decide != nil {
 		var err error
-		beforeStats, err = inspectTextV2IndexStorageWithBudget(snap, catalog, def, budget)
+		beforeStats, err = inspectTextV2IndexStorageWithBudgetContext(ctx, snap, catalog, def, budget)
 		if err != nil {
 			if errors.Is(err, errTextV2RewriteBudgetExhausted) {
 				return &textV2RewritePlan{stats: textV2BudgetExhaustedRewriteStats(indexName, beforeStats, budget.reason)}, beforeStats, budget.reason, nil

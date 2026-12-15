@@ -597,6 +597,14 @@ func (db *DB) compactStorageSharedAudit(ctx context.Context, opts CompactStorage
 			}
 			return in, raw, aggregate, nil
 		}
+		if opts.DryRun && opts.AllowStaleAuditSnapshot {
+			// The scan already completed against a pinned MVCC snapshot (and did
+			// not publish to valueLogRefTracker because valid is false). For
+			// read-only debt planning under continuous writes, return this
+			// snapshot-consistent plan without retrying or caching it in session.
+			raw.countRecords.close()
+			return in, raw, aggregate, nil
+		}
 		raw.countRecords.close()
 		in.close()
 		if attempt == 0 {

@@ -113,6 +113,7 @@ type bgStorageMaintainWorker struct {
 	backoffUntilUnix       atomic.Int64
 	lastBloatRatioMilli    atomic.Uint64
 	lastReclaimableBytes   atomic.Int64
+	staleAuditStreak       atomic.Uint64
 }
 
 func saturatingAddInt64(a, b int64) int64 {
@@ -757,18 +758,33 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	var err error
 	const maxStalePlanAttempts = 2
 	for attempt := 0; attempt < maxStalePlanAttempts; attempt++ {
-		corePlan, err = w.planCore(runCtx, db, CompactStorageOptions{Mode: CompactStorageDefault})
+		corePlan, err = w.planCore(runCtx, db, CompactStorageOptions{
+			Mode:                    CompactStorageDefault,
+			AllowStaleAuditSnapshot: true,
+		})
 		if err == nil || !errors.Is(err, ErrCompactStorageAuditStale) {
 			break
 		}
 	}
 	if err != nil {
-		// Under continuous writes (backlog > 0 after deferral ceiling bypass),
-		// planning audits can repeatedly fail with ErrCompactStorageAuditStale.
-		// Rather than starving compaction forever, fall back directly to
-		// CompactStorageFull (which owns internal fencing and revalidation).
-		if autonomous && backlog > 0 && errors.Is(err, ErrCompactStorageAuditStale) {
-			return w.runFallbackFullCompactionOnStalePlan(runCtx, db, now, beforeFgBytes)
+		// Under continuous writes (in either cached mode with backlog > 0 or
+		// backend mode with backlog == 0), planning audits can still fail with
+		// ErrCompactStorageAuditStale (e.g. protected-basis drift). Rather than
+		// starving compaction forever, fall back directly to CompactStorageFull
+		// (which owns internal fencing and revalidation).
+		if errors.Is(err, ErrCompactStorageAuditStale) {
+			streak := w.staleAuditStreak.Add(1)
+			if autonomous {
+				return w.runFallbackFullCompactionOnStalePlan(runCtx, db, now, beforeFgBytes)
+			}
+			w.runs.Add(1)
+			w.lastRunUnix.Store(now.Unix())
+			if streak >= 2 {
+				w.lastErr.Store(err.Error())
+			} else {
+				w.lastErr.Store("")
+			}
+			return false, nil
 		}
 		w.runs.Add(1)
 		w.lastRunUnix.Store(now.Unix())
@@ -785,6 +801,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		w.lastErr.Store(err.Error())
 		return false, err
 	}
+	w.staleAuditStreak.Store(0)
 
 	assessment := assessBgStorageDebt(corePlan, hookPlan)
 	w.lastBand.Store(int32(assessment.band))
@@ -1026,6 +1043,10 @@ func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx conte
 		w.clearBacklogRetryLocked()
 		w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
 		w.stateMu.Unlock()
+		if errors.Is(err, ErrCompactStorageAuditStale) && w.staleAuditStreak.Load() >= 2 {
+			w.lastErr.Store(err.Error())
+			return false, nil
+		}
 		if isBenignBackgroundStorageCompactionError(err) {
 			w.lastErr.Store("")
 			return false, nil
@@ -1035,6 +1056,7 @@ func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx conte
 	}
 
 	didWork := compactStorageDidWork(coreStats)
+	w.staleAuditStreak.Store(0)
 	w.lastErr.Store("")
 	if didWork {
 		w.compactions.Add(1)
@@ -1301,6 +1323,7 @@ func bgStorageMaintainStatsInto(out map[string]string, w *bgStorageMaintainWorke
 	}
 	out["treedb.bg_storage_compact.last_bloat_ratio_milli"] = fmt.Sprintf("%d", ratioMilli)
 	out["treedb.bg_storage_compact.last_reclaimable_bytes"] = fmt.Sprintf("%d", w.lastReclaimableBytes.Load())
+	out["treedb.bg_storage_compact.stale_audit_streak"] = fmt.Sprintf("%d", w.staleAuditStreak.Load())
 	if v := w.lastErr.Load(); v != nil {
 		if s, ok := v.(string); ok && s != "" {
 			out["treedb.bg_storage_compact.last_err"] = s

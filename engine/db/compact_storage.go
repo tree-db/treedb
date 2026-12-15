@@ -183,6 +183,13 @@ type CompactStorageOptions struct {
 	// DryRun reports the current compaction plan without mutating storage.
 	DryRun bool
 
+	// AllowStaleAuditSnapshot allows read-only DryRun planning to return a
+	// consistent pinned-snapshot audit when concurrent writes advance CommitSeq
+	// during the scan. When accepted on a stale CommitSeq, the audit does not
+	// update the live value-log reference tracker or populate the audit reuse
+	// session. Ignored when DryRun is false.
+	AllowStaleAuditSnapshot bool
+
 	// SyncEachPhase asks rewrite/pack phases to fsync each durable batch.
 	SyncEachPhase bool
 

@@ -203,28 +203,6 @@ func (f *FailoverBackend) List(ctx context.Context, prefix, cursor string, maxKe
 	return lb.List(ctx, prefix, cursor, maxKeys)
 }
 
-func (f *FailoverBackend) supportsList() bool {
-	if f == nil || f.primary == nil {
-		return false
-	}
-	if nested, ok := f.primary.(*FailoverBackend); ok {
-		return nested.supportsList()
-	}
-	_, ok := f.primary.(ListBackend)
-	return ok
-}
-
-func (f *FailoverBackend) supportsDelete() bool {
-	if f == nil || f.primary == nil {
-		return false
-	}
-	if nested, ok := f.primary.(*FailoverBackend); ok {
-		return nested.supportsDelete()
-	}
-	_, ok := f.primary.(DeleteBackend)
-	return ok
-}
-
 func (f *FailoverBackend) acquirePrimaryAttempt() (tryPrimary bool, isProbe bool) {
 	now := f.nowFn()
 	f.mu.Lock()

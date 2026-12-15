@@ -2,15 +2,21 @@ package objstore
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"time"
 )
 
-const defaultGCKeepRecentSnapshots = 2
+const (
+	defaultGCKeepRecentSnapshots = 2
+	defaultGCLeaseTTL            = 5 * time.Minute
+)
 
 // GCOptions configures GarbageCollectRemote.
 type GCOptions struct {
@@ -37,6 +43,15 @@ type GCOptions struct {
 	// MaxDeletes caps the total number of deletions (expired manifests plus
 	// unreferenced objects) performed in a single GC pass when > 0. Must be >= 0.
 	MaxDeletes int
+	// LeaseTTL controls how long GarbageCollectRemote fences the pointer
+	// manifest with an active GC lease before sweeping expired manifests and
+	// unreferenced objects. Defaults to 5m when <= 0; must be >= 0.
+	LeaseTTL time.Duration
+	// AllowUnfenced permits GarbageCollectRemote to sweep a backend that does
+	// not implement ConditionalBackend when the caller serializes publishers
+	// externally. When false (default), GC fails closed if the authoritative
+	// backend cannot CAS-fence the pointer manifest.
+	AllowUnfenced bool
 	// Now optionally overrides the wall clock (UTC). Defaults to time.Now.
 	Now func() time.Time
 }
@@ -105,6 +120,99 @@ func parseManifestCreatedAt(raw string, fallback time.Time) time.Time {
 	return time.Time{}
 }
 
+func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
+	cur := b
+	for {
+		fb, ok := cur.(*FailoverBackend)
+		if !ok {
+			break
+		}
+		if fb == nil || fb.primary == nil {
+			return nil, errors.New("objstore: failover primary backend is nil")
+		}
+		cur = fb.primary
+	}
+	if cur == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
+	return cur, nil
+}
+
+func canonicalizeGCPrefix(prefix string) (string, error) {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(prefix, "\\", "/"))
+	trimmed = strings.TrimPrefix(trimmed, "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("objstore: invalid gc prefix %q", prefix)
+		}
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." {
+		return "", nil
+	}
+	return cleanObjectKey(cleaned)
+}
+
+func validateListedGCKey(key, requiredPrefix string) error {
+	if key == "" {
+		return errors.New("objstore: gc listed empty object key")
+	}
+	if strings.ContainsRune(key, '\\') || strings.TrimSpace(key) != key {
+		return fmt.Errorf("objstore: gc listed noncanonical object key %q", key)
+	}
+	if strings.HasPrefix(key, "/") || strings.HasSuffix(key, "/") {
+		return fmt.Errorf("objstore: gc listed noncanonical object key %q", key)
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("objstore: gc listed noncanonical object key %q", key)
+		}
+	}
+	cleaned, err := cleanObjectKey(key)
+	if err != nil || cleaned != key {
+		return fmt.Errorf("objstore: gc listed noncanonical object key %q", key)
+	}
+	if requiredPrefix != "" && !strings.HasPrefix(key, requiredPrefix) {
+		return fmt.Errorf("objstore: gc listed key %q outside prefix %q", key, requiredPrefix)
+	}
+	return nil
+}
+
+func newGCLeaseID(now time.Time) string {
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	return fmt.Sprintf("gc-%d-%s", now.UTC().UnixNano(), hex.EncodeToString(rnd[:]))
+}
+
+func readAuthoritativeManifestWithETag(ctx context.Context, authBackend Backend, key string, needETag bool) ([]byte, string, error) {
+	if !needETag {
+		raw, err := authBackend.Get(ctx, key)
+		return raw, "", err
+	}
+	preMeta, err := authBackend.Stat(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	raw, err := authBackend.Get(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	postMeta, err := authBackend.Stat(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	if preMeta.ETag == "" || postMeta.ETag == "" {
+		return nil, "", fmt.Errorf("objstore: gc authoritative backend returned empty ETag for %q", key)
+	}
+	if !etagsMatch(preMeta.ETag, postMeta.ETag) || preMeta.Size != postMeta.Size || int64(len(raw)) != preMeta.Size {
+		return nil, "", fmt.Errorf("objstore: pointer manifest %q changed concurrently during GC read: %w", key, ErrPreconditionFailed)
+	}
+	return raw, normalizeETag(postMeta.ETag), nil
+}
+
 func isObjectTooNew(now time.Time, lastModified time.Time, minAge time.Duration) bool {
 	if minAge <= 0 {
 		return false
@@ -136,7 +244,7 @@ func isObjectTooNew(now time.Time, lastModified time.Time, minAge time.Duration)
 //  6. Deletes expired snapshot manifests BEFORE deleting unreferenced
 //     segment/asset/meta objects so an interrupted GC pass never leaves a
 //     dangling manifest.
-func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, opts GCOptions) (GCStats, error) {
+func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, opts GCOptions) (stats GCStats, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -147,14 +255,19 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return GCStats{}, errors.New("objstore: backend is nil")
 	}
 
-	lb, okList := backend.(ListBackend)
-	db, okDel := backend.(DeleteBackend)
-	if fb, isFailover := backend.(*FailoverBackend); isFailover {
-		okList = fb.supportsList()
-		okDel = fb.supportsDelete()
+	authBackend, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return GCStats{}, err
 	}
+
+	lb, okList := authBackend.(ListBackend)
+	db, okDel := authBackend.(DeleteBackend)
 	if !okList || !okDel {
 		return GCStats{}, errors.New("objstore: GarbageCollectRemote requires a backend implementing both ListBackend and DeleteBackend")
+	}
+	cb, okCond := authBackend.(ConditionalBackend)
+	if !opts.DryRun && !okCond && !opts.AllowUnfenced {
+		return GCStats{}, errors.New("objstore: GarbageCollectRemote requires ConditionalBackend for CAS manifest fencing (or set GCOptions.AllowUnfenced=true when publishers are serialized externally)")
 	}
 
 	if opts.MinRetentionAge < 0 {
@@ -166,26 +279,44 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	if opts.MaxDeletes < 0 {
 		return GCStats{}, fmt.Errorf("objstore: gc MaxDeletes must be >= 0 (got %d)", opts.MaxDeletes)
 	}
-
-	now := time.Now().UTC()
-	if opts.Now != nil {
-		now = opts.Now().UTC()
+	if opts.LeaseTTL < 0 {
+		return GCStats{}, fmt.Errorf("objstore: gc LeaseTTL must be >= 0 (got %s)", opts.LeaseTTL)
 	}
+
+	canonicalPrefix, err := canonicalizeGCPrefix(prefix)
+	if err != nil {
+		return GCStats{}, err
+	}
+
+	nowFn := func() time.Time {
+		if opts.Now != nil {
+			return opts.Now().UTC()
+		}
+		return time.Now().UTC()
+	}
+	now := nowFn()
 	keepRecent := opts.KeepRecentSnapshots
 	if keepRecent <= 0 {
 		keepRecent = defaultGCKeepRecentSnapshots
 	}
+	leaseTTL := opts.LeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultGCLeaseTTL
+	}
 
-	// Step 1: Fail-closed fetch & validate live pointer manifest FIRST.
+	// Step 1: Fail-closed fetch & validate live pointer manifest FIRST from the
+	// authoritative backend (never from a FailoverBackend fallback).
 	manifestRelKey := strings.TrimSpace(opts.ManifestKey)
 	if manifestRelKey == "" {
 		manifestRelKey = DefaultManifestFileName
 	}
-	if _, err := validateSafeRelPath(manifestRelKey); err != nil {
+	cleanManifestRel, err := validateSafeRelPath(manifestRelKey)
+	if err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc invalid ManifestKey %q: %w", opts.ManifestKey, err)
 	}
-	liveManifestKey := joinPrefixKey(prefix, manifestRelKey)
-	rawLive, err := backend.Get(ctx, liveManifestKey)
+	liveManifestKey := joinPrefixKey(canonicalPrefix, cleanManifestRel)
+	needFence := !opts.DryRun && okCond
+	rawLive, liveETag, err := readAuthoritativeManifestWithETag(ctx, authBackend, liveManifestKey, needFence)
 	if err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc fetch live manifest %q: %w", liveManifestKey, err)
 	}
@@ -197,24 +328,35 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return GCStats{}, fmt.Errorf("objstore: gc validate live manifest %q: %w", liveManifestKey, err)
 	}
 
-	basePrefix := strings.Trim(strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/"), "/")
 	var listRootPrefix, snapshotsPrefix string
-	if basePrefix != "" {
-		listRootPrefix = basePrefix + "/"
-		snapshotsPrefix = basePrefix + "/snapshots/"
+	if canonicalPrefix != "" {
+		listRootPrefix = canonicalPrefix + "/"
+		snapshotsPrefix = canonicalPrefix + "/snapshots/"
 	} else {
 		listRootPrefix = ""
 		snapshotsPrefix = "snapshots/"
 	}
 
-	// Step 2: List <prefix>/snapshots/ and <prefix>/.
+	// Step 2: List <canonicalPrefix>/snapshots/ and <canonicalPrefix>/, and
+	// fail closed on any noncanonical or out-of-prefix listed key BEFORE any
+	// deletion can occur.
 	snapEntries, err := listAllObjects(ctx, lb, snapshotsPrefix)
 	if err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc list snapshots %q: %w", snapshotsPrefix, err)
 	}
+	for _, entry := range snapEntries {
+		if err := validateListedGCKey(entry.Key, snapshotsPrefix); err != nil {
+			return GCStats{}, err
+		}
+	}
 	allEntries, err := listAllObjects(ctx, lb, listRootPrefix)
 	if err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc list prefix %q: %w", listRootPrefix, err)
+	}
+	for _, entry := range allEntries {
+		if err := validateListedGCKey(entry.Key, listRootPrefix); err != nil {
+			return GCStats{}, err
+		}
 	}
 
 	objectsByKey := make(map[string]ObjectEntry, len(allEntries)+len(snapEntries))
@@ -227,18 +369,24 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 	}
 
-	var stats GCStats
 	stats.ObjectsScanned = len(objectsByKey)
 
 	pinnedSet := make(map[string]struct{}, len(opts.PinnedSnapshotIDs))
+	pinnedIDsSorted := make([]string, 0, len(opts.PinnedSnapshotIDs))
 	for _, id := range opts.PinnedSnapshotIDs {
 		trimmed := strings.TrimSpace(id)
 		if trimmed != "" {
-			pinnedSet[trimmed] = struct{}{}
+			if _, dup := pinnedSet[trimmed]; !dup {
+				pinnedSet[trimmed] = struct{}{}
+				pinnedIDsSorted = append(pinnedIDsSorted, trimmed)
+			}
 		}
 	}
+	sort.Strings(pinnedIDsSorted)
 
-	// Step 3: Parse snapshot manifests discovered under <prefix>/snapshots/.
+	// Step 3: Parse snapshot manifests discovered under <canonicalPrefix>/snapshots/.
+	// Fail closed if ANY listed snapshot manifest cannot be fetched (including
+	// ErrNotFound) or parsed/validated.
 	type snapshotRecord struct {
 		snapID       string
 		manifestKey  string
@@ -258,6 +406,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 
 	validSnaps := make([]snapshotRecord, 0, len(manifestKeys))
 	validSnapByKey := make(map[string]snapshotRecord, len(manifestKeys))
+	fetchedSnapIDs := make(map[string]struct{}, len(manifestKeys))
 	sawLiveInSnapshots := false
 
 	for _, mKey := range manifestKeys {
@@ -265,11 +414,8 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		entry := objectsByKey[mKey]
 		stats.SnapshotsScanned++
 
-		raw, getErr := backend.Get(ctx, mKey)
+		raw, getErr := authBackend.Get(ctx, mKey)
 		if getErr != nil {
-			if errors.Is(getErr, ErrNotFound) {
-				continue
-			}
 			return GCStats{}, fmt.Errorf("objstore: gc fetch snapshot manifest %q: %w", mKey, getErr)
 		}
 
@@ -285,6 +431,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 
 		effectiveID := m.SnapshotID
+		fetchedSnapIDs[effectiveID] = struct{}{}
 		if effectiveID == liveManifest.SnapshotID || snapID == liveManifest.SnapshotID {
 			sawLiveInSnapshots = true
 		}
@@ -298,6 +445,13 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 		validSnaps = append(validSnaps, rec)
 		validSnapByKey[mKey] = rec
+	}
+
+	// Verify every pinned snapshot ID resolved to a fetched manifest before sweeping.
+	for _, pinnedID := range pinnedIDsSorted {
+		if _, ok := fetchedSnapIDs[pinnedID]; !ok {
+			return GCStats{}, fmt.Errorf("objstore: gc pinned snapshot %q manifest not found under %q", pinnedID, snapshotsPrefix)
+		}
 	}
 
 	// Step 4: Sort valid snapshots newest-first and determine retention set.
@@ -327,7 +481,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 	}
 
-	// Step 5: Build exact live key set.
+	// Step 5: Build exact live key set using canonicalPrefix.
 	liveKeys := make(map[string]struct{})
 	liveKeys[liveManifestKey] = struct{}{}
 
@@ -338,19 +492,19 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		if m == nil {
 			return
 		}
-		liveKeys[joinPrefixKey(prefix, "snapshots", m.SnapshotID, DefaultManifestFileName)] = struct{}{}
-		liveKeys[joinPrefixKey(prefix, m.MetaFile)] = struct{}{}
+		liveKeys[joinPrefixKey(canonicalPrefix, "snapshots", m.SnapshotID, DefaultManifestFileName)] = struct{}{}
+		liveKeys[joinPrefixKey(canonicalPrefix, m.MetaFile)] = struct{}{}
 		for _, seg := range m.RemoteSegments {
-			liveKeys[joinPrefixKey(prefix, seg.ObjectKey)] = struct{}{}
+			liveKeys[joinPrefixKey(canonicalPrefix, seg.ObjectKey)] = struct{}{}
 		}
 		for _, asset := range m.RemoteColumnAssets {
-			liveKeys[joinPrefixKey(prefix, asset.ObjectKey)] = struct{}{}
+			liveKeys[joinPrefixKey(canonicalPrefix, asset.ObjectKey)] = struct{}{}
 		}
 	}
 
 	markManifestLive(&liveManifest, "")
 	for id := range pinnedSet {
-		liveKeys[joinPrefixKey(prefix, "snapshots", id, DefaultManifestFileName)] = struct{}{}
+		liveKeys[joinPrefixKey(canonicalPrefix, "snapshots", id, DefaultManifestFileName)] = struct{}{}
 	}
 
 	retainedValidCount := 0
@@ -386,25 +540,9 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		expiredManifestCandidates = append(expiredManifestCandidates, entry)
 	}
 
-	// Delete expired manifests first. If MaxDeletes stops before all expired
-	// manifests are removed, we stop before unreferenced objects so no remaining
-	// manifest can dangle.
-	totalDeleted := 0
-	for _, entry := range expiredManifestCandidates {
-		if opts.MaxDeletes > 0 && totalDeleted >= opts.MaxDeletes {
-			return stats, nil
-		}
-		if !opts.DryRun {
-			if err := db.Delete(ctx, entry.Key); err != nil {
-				return stats, fmt.Errorf("objstore: gc delete expired manifest %q: %w", entry.Key, err)
-			}
-		}
-		totalDeleted++
-		stats.ExpiredManifestsDeleted++
-		stats.BytesReclaimed += entry.Size
-	}
-
-	// Now collect unreferenced segment/asset/meta/other objects not in liveKeys.
+	// Collect eligible unreferenced candidates (respecting MinObjectAge) so we
+	// know before acquiring the pointer-manifest CAS fence whether any actual
+	// deletions will be executed.
 	unreferencedKeys := make([]string, 0)
 	for key := range objectsByKey {
 		if _, live := liveKeys[key]; live {
@@ -417,6 +555,93 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	}
 	sort.Strings(unreferencedKeys)
 
+	hasUnrefDeletable := false
+	for _, key := range unreferencedKeys {
+		if !isObjectTooNew(now, objectsByKey[key].LastModified, opts.MinObjectAge) {
+			hasUnrefDeletable = true
+			break
+		}
+	}
+
+	// Step 7: Acquire CAS GC lease on the authoritative pointer manifest before
+	// deleting any expired manifest or unreferenced object, fencing concurrent
+	// publish/rollback writers (and concurrent GC runs).
+	var (
+		leaseID      string
+		leaseExpires time.Time
+		fenced       bool
+	)
+	if needFence && (len(expiredManifestCandidates) > 0 || hasUnrefDeletable) {
+		leaseNow := nowFn()
+		if leaseErr := checkActiveGCLease(&liveManifest, leaseNow); leaseErr != nil {
+			return GCStats{}, leaseErr
+		}
+		leaseID = newGCLeaseID(leaseNow)
+		leaseExpires = leaseNow.Add(leaseTTL)
+
+		fencedManifest := liveManifest
+		fencedManifest.GCLeaseID = leaseID
+		fencedManifest.GCLeaseExpiresAtUTC = leaseExpires.UTC().Format(time.RFC3339Nano)
+		fencedJSON, marshalErr := marshalManifestJSON(&fencedManifest)
+		if marshalErr != nil {
+			return GCStats{}, marshalErr
+		}
+
+		unfencedManifest := liveManifest
+		unfencedManifest.GCLeaseID = ""
+		unfencedManifest.GCLeaseExpiresAtUTC = ""
+		unfencedJSON, marshalErr := marshalManifestJSON(&unfencedManifest)
+		if marshalErr != nil {
+			return GCStats{}, marshalErr
+		}
+
+		fencedETag, fenceErr := cb.PutIfMatch(ctx, liveManifestKey, fencedJSON, "application/json", liveETag)
+		if fenceErr != nil {
+			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q: %w", liveManifestKey, fenceErr)
+		}
+		if fencedETag == "" {
+			if st, stErr := authBackend.Stat(ctx, liveManifestKey); stErr == nil {
+				fencedETag = normalizeETag(st.ETag)
+			}
+		}
+		fenced = true
+		defer func() {
+			if !fenced || fencedETag == "" {
+				return
+			}
+			releaseCtx := ctx
+			if releaseCtx.Err() != nil {
+				var cancel context.CancelFunc
+				releaseCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+			}
+			if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && retErr == nil {
+				retErr = fmt.Errorf("objstore: gc release lease on %q: %w", liveManifestKey, relErr)
+			}
+		}()
+	}
+
+	// Delete expired manifests first. If MaxDeletes stops before all expired
+	// manifests are removed, we stop before unreferenced objects so no remaining
+	// manifest can dangle.
+	totalDeleted := 0
+	for _, entry := range expiredManifestCandidates {
+		if opts.MaxDeletes > 0 && totalDeleted >= opts.MaxDeletes {
+			return stats, nil
+		}
+		if !opts.DryRun {
+			if fenced && !nowFn().Before(leaseExpires) {
+				return stats, fmt.Errorf("objstore: gc lease %q expired at %s during sweep: %w", leaseID, leaseExpires.Format(time.RFC3339Nano), ErrPreconditionFailed)
+			}
+			if err := db.Delete(ctx, entry.Key); err != nil {
+				return stats, fmt.Errorf("objstore: gc delete expired manifest %q: %w", entry.Key, err)
+			}
+		}
+		totalDeleted++
+		stats.ExpiredManifestsDeleted++
+		stats.BytesReclaimed += entry.Size
+	}
+
 	for _, key := range unreferencedKeys {
 		if opts.MaxDeletes > 0 && totalDeleted >= opts.MaxDeletes {
 			return stats, nil
@@ -427,6 +652,9 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			continue
 		}
 		if !opts.DryRun {
+			if fenced && !nowFn().Before(leaseExpires) {
+				return stats, fmt.Errorf("objstore: gc lease %q expired at %s during sweep: %w", leaseID, leaseExpires.Format(time.RFC3339Nano), ErrPreconditionFailed)
+			}
 			if err := db.Delete(ctx, entry.Key); err != nil {
 				return stats, fmt.Errorf("objstore: gc delete unreferenced object %q: %w", entry.Key, err)
 			}

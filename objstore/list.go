@@ -315,8 +315,8 @@ func decodeListObjectsV2XML(r io.Reader) (ListPage, error) {
 	}
 }
 
-func isFSTempFileName(base string) bool {
-	return strings.HasPrefix(base, ".objstore-") && strings.HasSuffix(base, ".tmp")
+func isFSInternalFileName(base string) bool {
+	return base == fsCASLockFileName || (strings.HasPrefix(base, ".objstore-") && strings.HasSuffix(base, ".tmp"))
 }
 
 // List walks <Root>/<prefix> (pruning non-matching directories), converts
@@ -390,7 +390,7 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 			}
 			return nil
 		}
-		if isFSTempFileName(d.Name()) {
+		if isFSInternalFileName(d.Name()) {
 			return nil
 		}
 		if !d.Type().IsRegular() {
@@ -399,18 +399,28 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 		if cleanPrefix != "" && !strings.HasPrefix(relSlash, cleanPrefix) {
 			return nil
 		}
-		fi, infoErr := d.Info()
+		f, openErr := os.Open(absPath)
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrNotExist) {
+				return nil
+			}
+			return openErr
+		}
+		fi, infoErr := f.Stat()
 		if infoErr != nil {
+			_ = f.Close()
 			if errors.Is(infoErr, os.ErrNotExist) {
 				return nil
 			}
 			return infoErr
 		}
-		etag, etagErr := b.objectETag(relSlash, absPath, fi)
+		if !fi.Mode().IsRegular() {
+			_ = f.Close()
+			return nil
+		}
+		etag, etagErr := b.objectETagFromFile(relSlash, f, fi)
+		_ = f.Close()
 		if etagErr != nil {
-			if errors.Is(etagErr, os.ErrNotExist) {
-				return nil
-			}
 			return etagErr
 		}
 		entries = append(entries, ObjectEntry{

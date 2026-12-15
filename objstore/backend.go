@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -370,7 +371,114 @@ type fsETagCacheEntry struct {
 	etag string
 }
 
-const maxFSETagCacheEntries = 65536
+const (
+	maxFSETagCacheEntries = 65536
+	fsCASLockFileName     = ".objstore-cas.lock"
+	fsCASLockStaleAfter   = 60 * time.Second
+)
+
+type fsRootLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	fsRootLocksMu sync.Mutex
+	fsRootLocks   = make(map[string]*fsRootLockEntry)
+)
+
+func canonicalFSRoot(root string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(root))
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = resolved
+	}
+	return cleaned
+}
+
+func acquireFSRootMutex(canonRoot string) func() {
+	fsRootLocksMu.Lock()
+	entry := fsRootLocks[canonRoot]
+	if entry == nil {
+		entry = &fsRootLockEntry{}
+		fsRootLocks[canonRoot] = entry
+	}
+	entry.refs++
+	fsRootLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		fsRootLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && fsRootLocks[canonRoot] == entry {
+			delete(fsRootLocks, canonRoot)
+		}
+		fsRootLocksMu.Unlock()
+	}
+}
+
+// lockRootForMutation serializes all FSBackend mutations sharing the same
+// canonical root both in-process (across independent FSBackend instances via
+// fsRootLocks) and cross-process (via an atomic exclusive lockfile in Root).
+// Callers must invoke the returned unlock function via defer.
+func (b *FSBackend) lockRootForMutation(ctx context.Context) (func(), error) {
+	if b == nil || strings.TrimSpace(b.Root) == "" {
+		return nil, errors.New("objstore: FSBackend root is empty")
+	}
+	root := filepath.Clean(strings.TrimSpace(b.Root))
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return nil, err
+	}
+	canonRoot := canonicalFSRoot(root)
+	unlockMem := acquireFSRootMutex(canonRoot)
+
+	lockPath := filepath.Join(canonRoot, fsCASLockFileName)
+	backoff := time.Millisecond
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				unlockMem()
+				return nil, err
+			}
+		}
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return func() {
+				_ = os.Remove(lockPath)
+				unlockMem()
+			}, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			unlockMem()
+			return nil, fmt.Errorf("objstore: acquire FSBackend lock %q: %w", lockPath, err)
+		}
+		// Reclaim clearly stale lockfiles left by a crashed external process.
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > fsCASLockStaleAfter {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if ctx == nil {
+			time.Sleep(backoff)
+		} else {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				unlockMem()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if backoff < 10*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
 
 // NewFSBackend creates a filesystem-backed Backend rooted at root.
 func NewFSBackend(root string) (*FSBackend, error) {
@@ -448,45 +556,6 @@ func hashReaderSHA256ETag(r io.Reader) (string, int64, error) {
 	return `"` + hex.EncodeToString(h.Sum(nil)) + `"`, n, nil
 }
 
-func hashFileSHA256ETag(full string) (string, error) {
-	f, err := os.Open(full)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	etag, _, err := hashReaderSHA256ETag(f)
-	return etag, err
-}
-
-func (b *FSBackend) objectETagLocked(cleanKey, full string, info os.FileInfo) (string, error) {
-	if etag, ok := b.getCachedETagLocked(cleanKey, info); ok {
-		return etag, nil
-	}
-	etag, err := hashFileSHA256ETag(full)
-	if err != nil {
-		return "", err
-	}
-	b.putCachedETagLocked(cleanKey, info, etag)
-	return etag, nil
-}
-
-func (b *FSBackend) objectETag(cleanKey, full string, info os.FileInfo) (string, error) {
-	b.mu.Lock()
-	etag, ok := b.getCachedETagLocked(cleanKey, info)
-	b.mu.Unlock()
-	if ok {
-		return etag, nil
-	}
-	etag, err := hashFileSHA256ETag(full)
-	if err != nil {
-		return "", err
-	}
-	b.mu.Lock()
-	b.putCachedETagLocked(cleanKey, info, etag)
-	b.mu.Unlock()
-	return etag, nil
-}
-
 func (b *FSBackend) objectETagFromFile(cleanKey string, f *os.File, info os.FileInfo) (string, error) {
 	b.mu.Lock()
 	etag, ok := b.getCachedETagLocked(cleanKey, info)
@@ -505,7 +574,7 @@ func (b *FSBackend) objectETagFromFile(cleanKey string, f *os.File, info os.File
 	return etag, nil
 }
 
-func writeTempFileBytes(dir string, data []byte) (tmpPath string, etag string, err error) {
+func writeTempFileBytes(dir string, data []byte) (string, string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", err
 	}
@@ -513,11 +582,11 @@ func writeTempFileBytes(dir string, data []byte) (tmpPath string, etag string, e
 	if err != nil {
 		return "", "", err
 	}
-	tmpPath = tmp.Name()
-	cleanup := true
+	tmpName := tmp.Name()
+	keep := false
 	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+		if !keep {
+			_ = os.Remove(tmpName)
 		}
 	}()
 	sum := sha256.Sum256(data)
@@ -534,8 +603,8 @@ func writeTempFileBytes(dir string, data []byte) (tmpPath string, etag string, e
 	if err := tmp.Close(); err != nil {
 		return "", "", err
 	}
-	cleanup = false
-	return tmpPath, formatSHA256ETag(sum), nil
+	keep = true
+	return tmpName, formatSHA256ETag(sum), nil
 }
 
 // Put atomically writes data to key using a temporary file and rename.
@@ -560,17 +629,24 @@ func (b *FSBackend) Put(ctx context.Context, key string, data []byte, _ string) 
 		}
 	}()
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	unlock, err := b.lockRootForMutation(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if err := os.Rename(tmpPath, full); err != nil {
 		return err
 	}
 	cleanup = false
-	if info, statErr := os.Stat(full); statErr == nil {
+	info, statErr := os.Stat(full)
+	b.mu.Lock()
+	if statErr == nil {
 		b.putCachedETagLocked(cleanKey, info, etag)
 	} else {
 		delete(b.etagCache, cleanKey)
 	}
+	b.mu.Unlock()
 	return nil
 }
 
@@ -596,6 +672,8 @@ func (b *FSBackend) Get(ctx context.Context, key string) ([]byte, error) {
 }
 
 // Stat returns size and ETag metadata for key, mapping os.ErrNotExist to ErrNotFound.
+// Both size and ETag are derived from the same open file descriptor so concurrent
+// updates cannot mix metadata and content hash across versions.
 func (b *FSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -606,21 +684,24 @@ func (b *FSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	info, err := os.Stat(full)
+	f, err := os.Open(full)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
 		}
 		return ObjectMeta{}, err
 	}
-	if info.IsDir() {
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
 		return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
 	}
-	etag, err := b.objectETag(cleanKey, full, info)
+	etag, err := b.objectETagFromFile(cleanKey, f, info)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
-		}
 		return ObjectMeta{}, err
 	}
 	return ObjectMeta{
@@ -650,12 +731,18 @@ func (b *FSBackend) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	unlock, err := b.lockRootForMutation(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	b.mu.Lock()
 	delete(b.etagCache, cleanKey)
+	b.mu.Unlock()
 	return nil
 }
 

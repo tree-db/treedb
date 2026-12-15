@@ -219,12 +219,32 @@ func (s *s3ListMockServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		var buf bytes.Buffer
 		_, _ = buf.ReadFrom(r.Body)
-		if err := s.mb.Put(ctx, key, buf.Bytes(), r.Header.Get("Content-Type")); err != nil {
+		ct := r.Header.Get("Content-Type")
+		var (
+			etag string
+			err  error
+		)
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == "*" {
+			etag, err = s.mb.PutIfAbsent(ctx, key, buf.Bytes(), ct)
+		} else if im := strings.TrimSpace(r.Header.Get("If-Match")); im != "" {
+			etag, err = s.mb.PutIfMatch(ctx, key, buf.Bytes(), ct, im)
+		} else {
+			err = s.mb.Put(ctx, key, buf.Bytes(), ct)
+			if err == nil {
+				if meta, stErr := s.mb.Stat(ctx, key); stErr == nil {
+					etag = meta.ETag
+				}
+			}
+		}
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		meta, _ := s.mb.Stat(ctx, key)
-		w.Header().Set("ETag", meta.ETag)
+		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet:
 		if rangeHdr := r.Header.Get("Range"); strings.HasPrefix(rangeHdr, "bytes=") {
@@ -1011,5 +1031,557 @@ func TestGarbageCollectRemote_EndToEndFSAndHTTPWithRealTreeDB(t *testing.T) {
 		defer srv.Close()
 		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
 		runE2E(t, "HTTPBackend", hb)
+	})
+}
+
+type failingToggleBackend struct {
+	*objstore.MemoryBackend
+	mu      sync.Mutex
+	failGet error
+}
+
+func (b *failingToggleBackend) setFailGet(err error) {
+	b.mu.Lock()
+	b.failGet = err
+	b.mu.Unlock()
+}
+
+func (b *failingToggleBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	err := b.failGet
+	b.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return b.MemoryBackend.Get(ctx, key)
+}
+
+func TestGarbageCollectRemote_FailoverUsesAuthoritativePrimaryOnly(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+
+	primary := &failingToggleBackend{MemoryBackend: objstore.NewMemoryBackend()}
+	fallback := objstore.NewMemoryBackend()
+
+	// Primary has active live snap-primary with seg-primary + an old orphan.
+	primaryEnv := &gcTestEnv{mb: primary.MemoryBackend, prefix: "cluster/db", now: baseNow}
+	mPrimary := primaryEnv.publishSyntheticSnapshot(t, "snap-primary", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
+		map[string][]byte{"value_vlog/value-l0-000001.log": []byte("primary-live-segment")}, nil, true)
+	primaryEnv.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), baseNow.Add(-2*time.Hour))
+
+	// Fallback has a DIVERGENT stale snapshot pointing at a completely different segment!
+	fallbackEnv := &gcTestEnv{mb: fallback, prefix: "cluster/db", now: baseNow}
+	fallbackEnv.publishSyntheticSnapshot(t, "snap-fallback-stale", baseNow.Add(-5*time.Hour), baseNow.Add(-5*time.Hour),
+		map[string][]byte{"value_vlog/value-l0-000009.log": []byte("fallback-stale-segment")}, nil, true)
+
+	fb, err := objstore.NewFailoverBackend(primary, fallback, objstore.FailoverOptions{
+		Cooldown:         10 * time.Minute,
+		FailureThreshold: 1,
+		Now:              func() time.Time { return baseNow },
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+
+	// 1. Trip the circuit breaker OPEN via a primary read error.
+	primary.setFailGet(errors.New("simulated primary 503"))
+	if _, err := fb.Get(ctx, "cluster/db/manifest.json"); err != nil {
+		t.Fatalf("expected failover Get to serve fallback and open circuit: %v", err)
+	}
+	if !fb.Stats().CircuitOpen {
+		t.Fatal("expected failover circuit to be OPEN")
+	}
+
+	// 2. While primary Get is still failing, GC MUST fail closed with 0 deletions
+	//    (must NEVER read fallback's stale manifest and sweep primary's live objects!).
+	if _, err := objstore.GarbageCollectRemote(ctx, fb, "cluster/db", objstore.GCOptions{
+		KeepRecentSnapshots: 1,
+		Now:                 func() time.Time { return baseNow },
+	}); err == nil {
+		t.Fatal("expected GC to fail closed when authoritative primary Get fails")
+	}
+	if !primaryEnv.exists(mPrimary.RemoteSegments[0].ObjectKey) || !primaryEnv.exists("objects/aa/deadbeef/orphan.log") {
+		t.Fatal("primary must have 0 deletions when primary Get fails")
+	}
+
+	// 3. Even while the FailoverBackend circuit is STILL OPEN (cooldown active, so
+	//    fb.Get would still serve fallback!), once primary is healthy, GC unwraps
+	//    directly to primary, preserves primary's live segment, and deletes only the orphan.
+	primary.setFailGet(nil)
+	if !fb.Stats().CircuitOpen {
+		t.Fatal("expected circuit to still be open during cooldown")
+	}
+	stats, err := objstore.GarbageCollectRemote(ctx, fb, "cluster/db", objstore.GCOptions{
+		KeepRecentSnapshots: 1,
+		Now:                 func() time.Time { return baseNow },
+	})
+	if err != nil {
+		t.Fatalf("GC on FailoverBackend with healthy primary during open circuit: %v", err)
+	}
+	if stats.UnreferencedObjectsDeleted != 1 || !primaryEnv.exists(mPrimary.RemoteSegments[0].ObjectKey) || primaryEnv.exists("objects/aa/deadbeef/orphan.log") {
+		t.Fatalf("unexpected GC result on FailoverBackend: stats=%+v primaryLive=%v orphanExists=%v",
+			stats, primaryEnv.exists(mPrimary.RemoteSegments[0].ObjectKey), primaryEnv.exists("objects/aa/deadbeef/orphan.log"))
+	}
+}
+
+type customListGetBackend struct {
+	*objstore.MemoryBackend
+	extraEntries []objstore.ObjectEntry
+	vanishKeys   map[string]bool
+	deleteCalls  int
+}
+
+func (b *customListGetBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	page, err := b.MemoryBackend.List(ctx, prefix, cursor, maxKeys)
+	if err != nil {
+		return objstore.ListPage{}, err
+	}
+	if cursor == "" && prefix != "" && !strings.HasSuffix(prefix, "/snapshots/") {
+		page.Objects = append(page.Objects, b.extraEntries...)
+	}
+	return page, nil
+}
+
+func (b *customListGetBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	if b.vanishKeys[key] {
+		return nil, fmt.Errorf("%w: %s", objstore.ErrNotFound, key)
+	}
+	return b.MemoryBackend.Get(ctx, key)
+}
+
+func (b *customListGetBackend) Delete(ctx context.Context, key string) error {
+	b.deleteCalls++
+	return b.MemoryBackend.Delete(ctx, key)
+}
+
+func TestGarbageCollectRemote_FailClosedOnVanishedOrMissingPinnedManifest(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 15, 16, 30, 0, 0, time.UTC)
+
+	t.Run("VanishedListedManifestAbortsWithZeroDeletions", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: "db", now: baseNow}
+		env.publishSyntheticSnapshot(t, "snap-1", baseNow.Add(-2*time.Hour), baseNow.Add(-2*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("s1")}, nil, false)
+		env.publishSyntheticSnapshot(t, "snap-2", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("s2")}, nil, true)
+		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), baseNow.Add(-3*time.Hour))
+
+		wrapped := &customListGetBackend{
+			MemoryBackend: mb,
+			vanishKeys:    map[string]bool{"db/snapshots/snap-1/manifest.json": true},
+		}
+		if _, err := objstore.GarbageCollectRemote(ctx, wrapped, "db", objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			Now:                 func() time.Time { return baseNow },
+		}); err == nil {
+			t.Fatal("expected GC to abort when a listed versioned manifest returns ErrNotFound")
+		}
+		if wrapped.deleteCalls != 0 || !env.exists("objects/aa/deadbeef/orphan.log") {
+			t.Fatalf("expected 0 deletions when listed manifest vanished, got deleteCalls=%d", wrapped.deleteCalls)
+		}
+	})
+
+	t.Run("UnresolvedPinnedSnapshotAbortsWithZeroDeletions", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: "db", now: baseNow}
+		env.publishSyntheticSnapshot(t, "snap-live", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("live")}, nil, true)
+		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), baseNow.Add(-3*time.Hour))
+
+		wrapped := &customListGetBackend{MemoryBackend: mb}
+		if _, err := objstore.GarbageCollectRemote(ctx, wrapped, "db", objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			PinnedSnapshotIDs:   []string{"snap-nonexistent-pin"},
+			Now:                 func() time.Time { return baseNow },
+		}); err == nil {
+			t.Fatal("expected GC to fail closed when PinnedSnapshotIDs contains an unresolved snapshot ID")
+		}
+		if wrapped.deleteCalls != 0 || !env.exists("objects/aa/deadbeef/orphan.log") {
+			t.Fatalf("expected 0 deletions for unresolved pinned snapshot, got deleteCalls=%d", wrapped.deleteCalls)
+		}
+	})
+}
+
+func TestGarbageCollectRemote_NonCanonicalPrefixAndListedKeysFailClosed(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 15, 17, 0, 0, 0, time.UTC)
+
+	// 1. Noncanonical caller prefixes ("tenant//db" and "./tenant/db/") canonicalize
+	//    to "tenant/db" so versioned manifests are discovered and retained properly.
+	for _, rawPrefix := range []string{"tenant//db", "./tenant/db/", "/tenant/db/"} {
+		t.Run("CanonicalizePrefix_"+rawPrefix, func(t *testing.T) {
+			mb := objstore.NewMemoryBackend()
+			env := &gcTestEnv{mb: mb, prefix: "tenant/db", now: baseNow}
+			m1 := env.publishSyntheticSnapshot(t, "snap-1", baseNow.Add(-3*time.Hour), baseNow.Add(-3*time.Hour),
+				map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-1")}, nil, false)
+			m2 := env.publishSyntheticSnapshot(t, "snap-2", baseNow.Add(-2*time.Hour), baseNow.Add(-2*time.Hour),
+				map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-2")}, nil, false)
+			m3 := env.publishSyntheticSnapshot(t, "snap-3", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
+				map[string][]byte{"value_vlog/value-l0-000003.log": []byte("seg-3")}, nil, true)
+
+			stats, err := objstore.GarbageCollectRemote(ctx, mb, rawPrefix, objstore.GCOptions{
+				KeepRecentSnapshots: 2,
+				Now:                 func() time.Time { return baseNow },
+			})
+			if err != nil {
+				t.Fatalf("GC(%q): %v", rawPrefix, err)
+			}
+			if stats.SnapshotsScanned != 3 || stats.SnapshotsRetained != 2 || stats.ExpiredManifestsDeleted != 1 {
+				t.Fatalf("GC(%q) stats=%+v want scanned=3 retained=2 expired=1", rawPrefix, stats)
+			}
+			if env.exists("snapshots/snap-1/manifest.json") || env.exists(m1.RemoteSegments[0].ObjectKey) {
+				t.Fatalf("GC(%q) did not delete expired snap-1", rawPrefix)
+			}
+			if !env.exists("snapshots/snap-2/manifest.json") || !env.exists(m2.RemoteSegments[0].ObjectKey) ||
+				!env.exists("snapshots/snap-3/manifest.json") || !env.exists(m3.RemoteSegments[0].ObjectKey) {
+				t.Fatalf("GC(%q) deleted retained snap-2 or live snap-3!", rawPrefix)
+			}
+		})
+	}
+
+	// Invalid traversal prefixes must fail closed.
+	mbInvalid := objstore.NewMemoryBackend()
+	for _, badPrefix := range []string{"../escape", "tenant/../db"} {
+		if _, err := objstore.GarbageCollectRemote(ctx, mbInvalid, badPrefix, objstore.GCOptions{}); err == nil {
+			t.Fatalf("expected error for invalid prefix %q", badPrefix)
+		}
+	}
+
+	// 2. Noncanonical or out-of-prefix listed keys from a buggy/malicious backend
+	//    MUST abort with 0 deletions (preventing live-object deletion via cleanObjectKey aliasing).
+	badListedKeys := []string{
+		"db//manifest.json",
+		"db/../other/manifest.json",
+		"db/./manifest.json",
+		"/db/manifest.json",
+		" db/manifest.json",
+		"other/orphan.log",
+	}
+	for _, badKey := range badListedKeys {
+		t.Run("RejectBadListedKey_"+badKey, func(t *testing.T) {
+			mb := objstore.NewMemoryBackend()
+			env := &gcTestEnv{mb: mb, prefix: "db", now: baseNow}
+			env.publishSyntheticSnapshot(t, "snap-live", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
+				map[string][]byte{"value_vlog/value-l0-000001.log": []byte("live")}, nil, true)
+			env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), baseNow.Add(-3*time.Hour))
+
+			wrapped := &customListGetBackend{
+				MemoryBackend: mb,
+				extraEntries: []objstore.ObjectEntry{
+					{Key: badKey, Size: 100, ETag: `"bad"`, LastModified: baseNow.Add(-4 * time.Hour)},
+				},
+			}
+			if _, err := objstore.GarbageCollectRemote(ctx, wrapped, "db", objstore.GCOptions{
+				KeepRecentSnapshots: 1,
+				Now:                 func() time.Time { return baseNow },
+			}); err == nil {
+				t.Fatalf("expected GC to fail closed on bad listed key %q", badKey)
+			}
+			if wrapped.deleteCalls != 0 || !env.exists("manifest.json") || !env.exists("objects/aa/deadbeef/orphan.log") {
+				t.Fatalf("bad listed key %q caused deletions (deleteCalls=%d)", badKey, wrapped.deleteCalls)
+			}
+		})
+	}
+}
+
+// hookBackend wraps MemoryBackend with optional callbacks invoked right before
+// PutIfMatch or Delete to deterministically test concurrent GC vs publish races.
+type hookBackend struct {
+	*objstore.MemoryBackend
+	mu              sync.Mutex
+	onBeforeFence   func()
+	onFirstDelete   func()
+	fenceHookFired  bool
+	deleteHookFired bool
+	deleteCalls     int
+}
+
+func (b *hookBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	b.mu.Lock()
+	fn := b.onBeforeFence
+	fired := b.fenceHookFired
+	if fn != nil && !fired && strings.HasSuffix(key, "/manifest.json") && !strings.Contains(key, "/snapshots/") {
+		b.fenceHookFired = true
+		b.mu.Unlock()
+		fn()
+		return b.MemoryBackend.PutIfMatch(ctx, key, data, ct, expectedETag)
+	}
+	b.mu.Unlock()
+	return b.MemoryBackend.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+
+func (b *hookBackend) Delete(ctx context.Context, key string) error {
+	b.mu.Lock()
+	b.deleteCalls++
+	fn := b.onFirstDelete
+	fired := b.deleteHookFired
+	if fn != nil && !fired {
+		b.deleteHookFired = true
+		b.mu.Unlock()
+		fn()
+		return b.MemoryBackend.Delete(ctx, key)
+	}
+	b.mu.Unlock()
+	return b.MemoryBackend.Delete(ctx, key)
+}
+
+// nonConditionalListDeleteBackend implements Backend + ListBackend + DeleteBackend
+// WITHOUT ConditionalBackend to test GCOptions.AllowUnfenced.
+type nonConditionalListDeleteBackend struct {
+	mb *objstore.MemoryBackend
+}
+
+func (b *nonConditionalListDeleteBackend) Put(ctx context.Context, key string, data []byte, ct string) error {
+	return b.mb.Put(ctx, key, data, ct)
+}
+func (b *nonConditionalListDeleteBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.mb.Get(ctx, key)
+}
+func (b *nonConditionalListDeleteBackend) GetRange(ctx context.Context, key string, off, length int64) ([]byte, error) {
+	return b.mb.GetRange(ctx, key, off, length)
+}
+func (b *nonConditionalListDeleteBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.mb.Stat(ctx, key)
+}
+func (b *nonConditionalListDeleteBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	return b.mb.List(ctx, prefix, cursor, maxKeys)
+}
+func (b *nonConditionalListDeleteBackend) Delete(ctx context.Context, key string) error {
+	return b.mb.Delete(ctx, key)
+}
+
+func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	const prefix = "fenced/db"
+
+	setupPair := func(t *testing.T) (*hookBackend, *gcTestEnv, *objstore.SnapshotManifest, *objstore.SnapshotManifest, string) {
+		t.Helper()
+		now := time.Now().UTC()
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+
+		// Snapshot B: older, outside KeepRecentSnapshots=1, has unique segment segB.
+		mB := env.publishSyntheticSnapshot(t, "snap-B", now.Add(-4*time.Hour), now.Add(-4*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("unique-segment-B")}, nil, false)
+		// Snapshot A: newer, currently live pointer manifest.json.
+		mA := env.publishSyntheticSnapshot(t, "snap-A", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("unique-segment-A")}, nil, true)
+
+		metaA, err := mb.Stat(ctx, prefix+"/manifest.json")
+		if err != nil {
+			t.Fatalf("Stat manifest.json: %v", err)
+		}
+		return &hookBackend{MemoryBackend: mb}, env, mA, mB, metaA.ETag
+	}
+
+	// Ordering A: Concurrent rollback commits A -> B right BEFORE GC acquires its
+	// CAS lease fence on manifest.json -> GC MUST abort with ErrPreconditionFailed,
+	// perform 0 deletions, and leave B + segB intact!
+	t.Run("OrderingA_RollbackBeforeGCFenceAbortsGC", func(t *testing.T) {
+		hb, env, _, mB, eA := setupPair(t)
+		var rollbackErr error
+		hb.onBeforeFence = func() {
+			_, rollbackErr = objstore.PublishManifestConditional(ctx, hb.MemoryBackend, prefix, mB, eA)
+		}
+
+		_, gcErr := objstore.GarbageCollectRemote(ctx, hb, prefix, objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			LeaseTTL:            2 * time.Minute,
+		})
+		if rollbackErr != nil {
+			t.Fatalf("rollback PublishManifestConditional failed: %v", rollbackErr)
+		}
+		if !errors.Is(gcErr, objstore.ErrPreconditionFailed) {
+			t.Fatalf("expected GC to abort with ErrPreconditionFailed after concurrent rollback, got %v", gcErr)
+		}
+		if hb.deleteCalls != 0 {
+			t.Fatalf("expected 0 deletions when GC lost CAS fence, got %d", hb.deleteCalls)
+		}
+		if !env.exists("snapshots/snap-B/manifest.json") || !env.exists(mB.RemoteSegments[0].ObjectKey) {
+			t.Fatal("rollback target snap-B or segB was deleted!")
+		}
+	})
+
+	// Ordering B: GC acquires fence (eA -> eFence); during sweep, rollback attempts
+	// BOTH PublishManifestConditional(B, eA) AND PublishManifestConditional(B, eFence)
+	// -> BOTH MUST fail with ErrPreconditionFailed, GC completes and clears the lease,
+	// and a subsequent fresh publish succeeds!
+	t.Run("OrderingB_GCFenceBlocksRollbackDuringSweepThenReleases", func(t *testing.T) {
+		hb, env, mA, mB, eA := setupPair(t)
+		var (
+			rollbackStaleETagErr  error
+			rollbackFencedETagErr error
+			observedLeaseActive   bool
+		)
+		hb.onFirstDelete = func() {
+			// Inspect live manifest.json during active sweep: lease must be stamped!
+			raw, err := hb.MemoryBackend.Get(ctx, prefix+"/manifest.json")
+			if err == nil {
+				var cur objstore.SnapshotManifest
+				if json.Unmarshal(raw, &cur) == nil && cur.GCLeaseID != "" && cur.GCLeaseExpiresAtUTC != "" {
+					observedLeaseActive = true
+				}
+			}
+			fencedMeta, _ := hb.MemoryBackend.Stat(ctx, prefix+"/manifest.json")
+			_, rollbackStaleETagErr = objstore.PublishManifestConditional(ctx, hb.MemoryBackend, prefix, mB, eA)
+			_, rollbackFencedETagErr = objstore.PublishManifestConditional(ctx, hb.MemoryBackend, prefix, mB, fencedMeta.ETag)
+		}
+
+		stats, err := objstore.GarbageCollectRemote(ctx, hb, prefix, objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			LeaseTTL:            2 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("fenced GC failed: %v", err)
+		}
+		if !observedLeaseActive {
+			t.Fatal("expected active GC lease on manifest.json during sweep")
+		}
+		if !errors.Is(rollbackStaleETagErr, objstore.ErrPreconditionFailed) {
+			t.Fatalf("rollback with stale eA err=%v, want ErrPreconditionFailed", rollbackStaleETagErr)
+		}
+		if !errors.Is(rollbackFencedETagErr, objstore.ErrPreconditionFailed) {
+			t.Fatalf("rollback with fenced ETag during active lease err=%v, want ErrPreconditionFailed", rollbackFencedETagErr)
+		}
+		if stats.ExpiredManifestsDeleted != 1 || env.exists("snapshots/snap-B/manifest.json") || env.exists(mB.RemoteSegments[0].ObjectKey) {
+			t.Fatalf("expected snap-B and segB reclaimed after fenced GC: stats=%+v", stats)
+		}
+
+		// Lease must be cleared on manifest.json after GC returns!
+		rawAfter, err := hb.MemoryBackend.Get(ctx, prefix+"/manifest.json")
+		if err != nil {
+			t.Fatalf("Get manifest.json after GC: %v", err)
+		}
+		var afterManifest objstore.SnapshotManifest
+		if err := json.Unmarshal(rawAfter, &afterManifest); err != nil {
+			t.Fatalf("Unmarshal afterManifest: %v", err)
+		}
+		if afterManifest.GCLeaseID != "" || afterManifest.GCLeaseExpiresAtUTC != "" || afterManifest.SnapshotID != mA.SnapshotID {
+			t.Fatalf("expected cleared GC lease on snap-A after GC, got %+v", afterManifest)
+		}
+
+		// Subsequent fresh conditional publish must now succeed!
+		postMeta, err := hb.MemoryBackend.Stat(ctx, prefix+"/manifest.json")
+		if err != nil {
+			t.Fatalf("Stat after GC: %v", err)
+		}
+		mC := makeValidTestManifest("snap-C", time.Now().UTC(), nil, nil)
+		if _, err := objstore.PublishManifestConditional(ctx, hb.MemoryBackend, prefix, mC, postMeta.ETag); err != nil {
+			t.Fatalf("fresh PublishManifestConditional after GC lease release failed: %v", err)
+		}
+	})
+
+	// Lease-expiry mid-sweep guard: if clock advances past LeaseExpires mid-sweep,
+	// GC must immediately stop deleting and return ErrPreconditionFailed.
+	t.Run("StalledGCStopsOnLeaseExpiry", func(t *testing.T) {
+		var (
+			clockMu sync.Mutex
+			now     = time.Now().UTC()
+		)
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		hb, env, _, mB, _ := setupPair(t)
+		hb.onFirstDelete = func() {
+			// Advance clock past the 1m lease right before the first delete executes!
+			clockMu.Lock()
+			now = now.Add(5 * time.Minute)
+			clockMu.Unlock()
+		}
+		_, err := objstore.GarbageCollectRemote(ctx, hb, prefix, objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			LeaseTTL:            time.Minute,
+			Now:                 getNow,
+		})
+		if !errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Fatalf("expected ErrPreconditionFailed when lease expires mid-sweep, got %v", err)
+		}
+		// Snap-B's segment must NOT have been deleted after lease expiry!
+		if !env.exists(mB.RemoteSegments[0].ObjectKey) {
+			t.Fatal("GC continued deleting after lease expiry!")
+		}
+	})
+
+	// Crash-recovery test: simulate a crashed GC leaving an EXPIRED lease on a real
+	// TreeDB snapshot's manifest.json -> OpenRemoteSnapshot still reads cleanly AND
+	// PublishManifestConditional succeeds once now >= GCLeaseExpiresAtUTC (and
+	// rejects caller-supplied manifests carrying GC lease fields).
+	t.Run("CrashRecovery_ExpiredLeaseReadableAndPublishable", func(t *testing.T) {
+		srcDir := t.TempDir()
+		dbOpts := treedb.OptionsFor(treedb.ProfileDurable, srcDir)
+		dbOpts.ValueLog.PointerThreshold = 64
+		d, err := treedb.Open(dbOpts)
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		if err := d.SetSync([]byte("crash-k"), bytes.Repeat([]byte("crash-v"), 32)); err != nil {
+			_ = d.Close()
+			t.Fatalf("SetSync: %v", err)
+		}
+		mb := objstore.NewMemoryBackend()
+		mReal, err := objstore.PublishSnapshot(ctx, d, srcDir, mb, "crash/db", objstore.PublishOptions{SnapshotID: "snap-real-1"})
+		_ = d.Close()
+		if err != nil {
+			t.Fatalf("PublishSnapshot: %v", err)
+		}
+
+		// Simulate crashed GC leaving an expired lease on manifest.json.
+		crashedManifest := *mReal
+		crashedManifest.GCLeaseID = "gc-crashed-1"
+		crashedManifest.GCLeaseExpiresAtUTC = time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339Nano)
+		crashedJSON, _ := json.MarshalIndent(&crashedManifest, "", "  ")
+		crashedJSON = append(crashedJSON, '\n')
+		if err := mb.Put(ctx, "crash/db/manifest.json", crashedJSON, "application/json"); err != nil {
+			t.Fatalf("Put crashed manifest: %v", err)
+		}
+
+		// OpenRemoteSnapshot must still open and read cleanly!
+		h, err := objstore.OpenRemoteSnapshot(ctx, t.TempDir(), mb, "crash/db", objstore.OpenOptions{})
+		if err != nil {
+			t.Fatalf("OpenRemoteSnapshot with expired GC lease: %v", err)
+		}
+		got, err := h.DB.Get([]byte("crash-k"))
+		_ = h.Close()
+		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte("crash-v"), 32)) {
+			t.Fatalf("OpenRemoteSnapshot Get mismatch: err=%v", err)
+		}
+
+		// Caller-supplied manifest with GC lease fields must be rejected.
+		crashedMeta, _ := mb.Stat(ctx, "crash/db/manifest.json")
+		if _, err := objstore.PublishManifestConditional(ctx, mb, "crash/db", &crashedManifest, crashedMeta.ETag); err == nil {
+			t.Fatal("expected PublishManifestConditional to reject manifest carrying GC lease fields")
+		}
+
+		// PublishManifestConditional with clean manifest succeeds once lease expired!
+		mClean := makeValidTestManifest("snap-real-2", time.Now().UTC(), nil, nil)
+		if _, err := objstore.PublishManifestConditional(ctx, mb, "crash/db", mClean, crashedMeta.ETag); err != nil {
+			t.Fatalf("PublishManifestConditional after expired GC lease failed: %v", err)
+		}
+	})
+
+	// Non-conditional backend requires explicit AllowUnfenced=true.
+	t.Run("NonConditionalBackendRequiresAllowUnfenced", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: "unfence", now: time.Now().UTC()}
+		env.publishSyntheticSnapshot(t, "snap-1", env.now.Add(-1*time.Hour), env.now.Add(-1*time.Hour), nil, nil, true)
+		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
+
+		nc := &nonConditionalListDeleteBackend{mb: mb}
+		if _, err := objstore.GarbageCollectRemote(ctx, nc, "unfence", objstore.GCOptions{KeepRecentSnapshots: 1}); err == nil {
+			t.Fatal("expected non-conditional backend GC to fail closed when AllowUnfenced=false")
+		}
+		if !env.exists("objects/aa/deadbeef/orphan.log") {
+			t.Fatal("orphan deleted despite AllowUnfenced=false failure")
+		}
+		stats, err := objstore.GarbageCollectRemote(ctx, nc, "unfence", objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			AllowUnfenced:       true,
+		})
+		if err != nil || stats.UnreferencedObjectsDeleted != 1 {
+			t.Fatalf("AllowUnfenced=true GC failed: stats=%+v err=%v", stats, err)
+		}
 	})
 }

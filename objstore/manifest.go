@@ -70,19 +70,21 @@ func remoteObjectRefMatchesLocal(prevRef RemoteObjectRef, info fs.FileInfo) bool
 // snapshot. Its JSON fields are additive and compatible with TreeDB/readonly
 // release/manifest.json conventions.
 type SnapshotManifest struct {
-	SchemaVersion      int               `json:"schema_version"`
-	SnapshotID         string            `json:"snapshot_id"`
-	CreatedAtUTC       string            `json:"created_at_utc"`
-	MetaFile           string            `json:"meta_file"`
-	MetaSHA256         string            `json:"meta_sha256"`
-	MetaBytes          int64             `json:"meta_bytes"`
-	BlockSize          int64             `json:"block_size"`
-	RemoteSegments     []RemoteObjectRef `json:"remote_segments,omitempty"`
-	RemoteColumnAssets []RemoteObjectRef `json:"remote_column_assets,omitempty"`
-	PartitionID        string            `json:"partition_id,omitempty"`
-	ConsensusEpoch     uint64            `json:"consensus_epoch,omitempty"`
-	ConsensusTerm      uint64            `json:"consensus_term,omitempty"`
-	ConsensusIndex     uint64            `json:"consensus_index,omitempty"`
+	SchemaVersion       int               `json:"schema_version"`
+	SnapshotID          string            `json:"snapshot_id"`
+	CreatedAtUTC        string            `json:"created_at_utc"`
+	MetaFile            string            `json:"meta_file"`
+	MetaSHA256          string            `json:"meta_sha256"`
+	MetaBytes           int64             `json:"meta_bytes"`
+	BlockSize           int64             `json:"block_size"`
+	RemoteSegments      []RemoteObjectRef `json:"remote_segments,omitempty"`
+	RemoteColumnAssets  []RemoteObjectRef `json:"remote_column_assets,omitempty"`
+	PartitionID         string            `json:"partition_id,omitempty"`
+	ConsensusEpoch      uint64            `json:"consensus_epoch,omitempty"`
+	ConsensusTerm       uint64            `json:"consensus_term,omitempty"`
+	ConsensusIndex      uint64            `json:"consensus_index,omitempty"`
+	GCLeaseID           string            `json:"gc_lease_id,omitempty"`
+	GCLeaseExpiresAtUTC string            `json:"gc_lease_expires_at_utc,omitempty"`
 }
 
 // PublishOptions configures PublishSnapshot.
@@ -970,15 +972,47 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 	return manifest, nil
 }
 
+func checkActiveGCLease(m *SnapshotManifest, now time.Time) error {
+	if m == nil {
+		return nil
+	}
+	leaseID := strings.TrimSpace(m.GCLeaseID)
+	rawExp := strings.TrimSpace(m.GCLeaseExpiresAtUTC)
+	if leaseID == "" && rawExp == "" {
+		return nil
+	}
+	if rawExp == "" {
+		return fmt.Errorf("objstore: garbage collection lease %q active (missing expiry): %w", leaseID, ErrPreconditionFailed)
+	}
+	exp, err := time.Parse(time.RFC3339Nano, rawExp)
+	if err != nil {
+		return fmt.Errorf("objstore: invalid garbage collection lease expiry %q: %w", rawExp, ErrPreconditionFailed)
+	}
+	if now.UTC().Before(exp.UTC()) {
+		return fmt.Errorf("objstore: garbage collection lease %q active until %s: %w", leaseID, exp.UTC().Format(time.RFC3339Nano), ErrPreconditionFailed)
+	}
+	return nil
+}
+
+func marshalManifestJSON(m *SnapshotManifest) ([]byte, error) {
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("objstore: marshal manifest: %w", err)
+	}
+	return append(raw, '\n'), nil
+}
+
 // PublishManifestConditional atomically publishes a validated SnapshotManifest
 // using conditional object-store writes for leader/writer fencing.
 //
-// It first publishes the immutable versioned manifest at
-// <prefix>/snapshots/<snapshot_id>/manifest.json via PutIfAbsent (ignoring
-// ErrPreconditionFailed only when identical manifest bytes already exist on the
-// backend), and then atomically updates the pointer manifest at
-// <prefix>/manifest.json via PutIfAbsent (when expectedETag == "") or PutIfMatch
-// (when expectedETag != "").
+// It first checks that manifest does not carry GC lease fields and, when
+// expectedETag != "", verifies that the current pointer manifest does not hold
+// an active (unexpired) GC lease. It then publishes the immutable versioned
+// manifest at <prefix>/snapshots/<snapshot_id>/manifest.json via PutIfAbsent
+// (ignoring ErrPreconditionFailed only when identical manifest bytes already
+// exist on the authoritative backend), and atomically updates the pointer
+// manifest at <prefix>/manifest.json via PutIfAbsent (when expectedETag == "")
+// or PutIfMatch (when expectedETag != "").
 func PublishManifestConditional(ctx context.Context, backend ConditionalBackend, prefix string, manifest *SnapshotManifest, expectedETag string) (newETag string, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -995,22 +1029,53 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	if _, err := validateSafeRelPath(manifest.SnapshotID); err != nil || strings.Contains(manifest.SnapshotID, "/") {
 		return "", fmt.Errorf("objstore: invalid snapshot_id %q", manifest.SnapshotID)
 	}
-
-	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("objstore: marshal manifest: %w", err)
+	if strings.TrimSpace(manifest.GCLeaseID) != "" || strings.TrimSpace(manifest.GCLeaseExpiresAtUTC) != "" {
+		return "", errors.New("objstore: PublishManifestConditional manifest must not set gc_lease_id or gc_lease_expires_at_utc")
 	}
-	manifestJSON = append(manifestJSON, '\n')
+
+	// Resolve authoritative getter when backend is a FailoverBackend so lease
+	// checks and idempotency verification never read stale fallback state.
+	var authAny any = backend
+	if b, ok := backend.(Backend); ok {
+		unwrapped, unwrapErr := unwrapAuthoritativeBackend(b)
+		if unwrapErr != nil {
+			return "", unwrapErr
+		}
+		authAny = unwrapped
+	}
+	getter, hasGetter := authAny.(interface {
+		Get(context.Context, string) ([]byte, error)
+	})
+
+	pointerKey := joinPrefixKey(prefix, DefaultManifestFileName)
+	expected := strings.TrimSpace(expectedETag)
+	if expected != "" && hasGetter {
+		curRaw, getErr := getter.Get(ctx, pointerKey)
+		if getErr != nil {
+			if errors.Is(getErr, ErrNotFound) {
+				return "", fmt.Errorf("objstore: pointer manifest %q does not exist: %w", pointerKey, ErrPreconditionFailed)
+			}
+			return "", fmt.Errorf("objstore: check pointer manifest %q GC lease: %w", pointerKey, getErr)
+		}
+		var curManifest SnapshotManifest
+		if err := json.Unmarshal(curRaw, &curManifest); err == nil {
+			if leaseErr := checkActiveGCLease(&curManifest, time.Now().UTC()); leaseErr != nil {
+				return "", leaseErr
+			}
+		}
+	}
+
+	manifestJSON, err := marshalManifestJSON(manifest)
+	if err != nil {
+		return "", err
+	}
 
 	versionedKey := joinPrefixKey(prefix, "snapshots", manifest.SnapshotID, DefaultManifestFileName)
 	if _, err := backend.PutIfAbsent(ctx, versionedKey, manifestJSON, "application/json"); err != nil {
 		if !errors.Is(err, ErrPreconditionFailed) {
 			return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 		}
-		getter, ok := backend.(interface {
-			Get(context.Context, string) ([]byte, error)
-		})
-		if !ok {
+		if !hasGetter {
 			return "", fmt.Errorf("objstore: versioned manifest %q already exists and backend does not support Get verification: %w", versionedKey, err)
 		}
 		existing, getErr := getter.Get(ctx, versionedKey)
@@ -1022,8 +1087,6 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		}
 	}
 
-	pointerKey := joinPrefixKey(prefix, DefaultManifestFileName)
-	expected := strings.TrimSpace(expectedETag)
 	if expected == "" {
 		newETag, err = backend.PutIfAbsent(ctx, pointerKey, manifestJSON, "application/json")
 	} else {

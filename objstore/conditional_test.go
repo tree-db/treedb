@@ -1261,3 +1261,280 @@ func TestPublishManifestConditional_FencingAndConsensusWatermark(t *testing.T) {
 		t.Fatalf("conflicting versioned manifest err=%v, want ErrPreconditionFailed", err)
 	}
 }
+
+func TestFSBackend_CrossInstanceConcurrentCASSerialization(t *testing.T) {
+	ctx := context.Background()
+	realRoot := filepath.Join(t.TempDir(), "bucket-root")
+	fb1, err := objstore.NewFSBackend(realRoot)
+	if err != nil {
+		t.Fatalf("NewFSBackend fb1: %v", err)
+	}
+	// Construct an independent second FSBackend via a symlink (fallback to cleaned path
+	// with trailing slash if symlinks are unsupported).
+	aliasRoot := filepath.Join(t.TempDir(), "bucket-symlink")
+	if err := os.Symlink(realRoot, aliasRoot); err != nil {
+		aliasRoot = realRoot + string(filepath.Separator)
+	}
+	fb2, err := objstore.NewFSBackend(aliasRoot)
+	if err != nil {
+		t.Fatalf("NewFSBackend fb2: %v", err)
+	}
+
+	const workers = 32
+	startCreate := make(chan struct{})
+	var (
+		wgCreate     sync.WaitGroup
+		createWins   atomic.Int64
+		createFails  atomic.Int64
+		winETag      string
+		winMu        sync.Mutex
+		unexpectedCh = make(chan error, workers)
+	)
+	for i := 0; i < workers; i++ {
+		wgCreate.Add(1)
+		go func(id int) {
+			defer wgCreate.Done()
+			<-startCreate
+			b := fb1
+			if id%2 == 1 {
+				b = fb2
+			}
+			etag, err := b.PutIfAbsent(ctx, "shared/cas.json", []byte(fmt.Sprintf("init-%02d", id)), "application/json")
+			if err == nil {
+				createWins.Add(1)
+				winMu.Lock()
+				winETag = etag
+				winMu.Unlock()
+				return
+			}
+			if errors.Is(err, objstore.ErrPreconditionFailed) {
+				createFails.Add(1)
+				return
+			}
+			unexpectedCh <- fmt.Errorf("worker %d PutIfAbsent err: %v", id, err)
+		}(i)
+	}
+	close(startCreate)
+	wgCreate.Wait()
+	close(unexpectedCh)
+	for err := range unexpectedCh {
+		t.Fatal(err)
+	}
+	if createWins.Load() != 1 || createFails.Load() != workers-1 {
+		t.Fatalf("cross-instance PutIfAbsent wins=%d fails=%d, want 1 and %d", createWins.Load(), createFails.Load(), workers-1)
+	}
+
+	// 5 rounds of 32-goroutine PutIfMatch split across independent fb1 and fb2 instances.
+	curETag := winETag
+	for round := 0; round < 5; round++ {
+		startMatch := make(chan struct{})
+		var (
+			wgMatch    sync.WaitGroup
+			matchWins  atomic.Int64
+			matchFails atomic.Int64
+			nextETag   string
+			roundMu    sync.Mutex
+			roundErrs  = make(chan error, workers)
+		)
+		for i := 0; i < workers; i++ {
+			wgMatch.Add(1)
+			go func(id int) {
+				defer wgMatch.Done()
+				<-startMatch
+				b := fb1
+				if id%2 == 1 {
+					b = fb2
+				}
+				etag, err := b.PutIfMatch(ctx, "shared/cas.json", []byte(fmt.Sprintf("r%02d-w%02d", round, id)), "application/json", curETag)
+				if err == nil {
+					matchWins.Add(1)
+					roundMu.Lock()
+					nextETag = etag
+					roundMu.Unlock()
+					return
+				}
+				if errors.Is(err, objstore.ErrPreconditionFailed) {
+					matchFails.Add(1)
+					return
+				}
+				roundErrs <- fmt.Errorf("round %d worker %d PutIfMatch err: %v", round, id, err)
+			}(i)
+		}
+		close(startMatch)
+		wgMatch.Wait()
+		close(roundErrs)
+		for err := range roundErrs {
+			t.Fatal(err)
+		}
+		if matchWins.Load() != 1 || matchFails.Load() != workers-1 {
+			t.Fatalf("round %d cross-instance PutIfMatch wins=%d fails=%d, want 1 and %d", round, matchWins.Load(), matchFails.Load(), workers-1)
+		}
+		if nextETag == "" || nextETag == curETag {
+			t.Fatalf("round %d ETag did not advance: old=%q new=%q", round, curETag, nextETag)
+		}
+		curETag = nextETag
+	}
+
+	// List must never expose internal lock or temp files, and none may remain on disk.
+	page, err := fb1.List(ctx, "", "", 100)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(page.Objects) != 1 || page.Objects[0].Key != "shared/cas.json" {
+		t.Fatalf("unexpected List objects: %+v", page.Objects)
+	}
+	assertNoFSInternalFiles(t, realRoot)
+}
+
+func TestFSBackend_StatSizeAndETagAtomicPerVersion(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	writer, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend writer: %v", err)
+	}
+	// Separate reader instance exercises cold Stat hashing from the opened fd.
+	reader, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend reader: %v", err)
+	}
+
+	payloadA := bytes.Repeat([]byte("A"), 4096)
+	payloadB := bytes.Repeat([]byte("B"), 12288)
+	etagA := `"` + testSHA256(payloadA) + `"`
+	etagB := `"` + testSHA256(payloadB) + `"`
+
+	if err := writer.Put(ctx, "atomic/obj.bin", payloadA, "application/octet-stream"); err != nil {
+		t.Fatalf("initial Put: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 120; i++ {
+			p := payloadA
+			if i%2 == 1 {
+				p = payloadB
+			}
+			if err := writer.Put(ctx, "atomic/obj.bin", p, "application/octet-stream"); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		close(stop)
+	}()
+
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				meta, err := reader.Stat(ctx, "atomic/obj.bin")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				matchA := meta.Size == int64(len(payloadA)) && meta.ETag == etagA
+				matchB := meta.Size == int64(len(payloadB)) && meta.ETag == etagB
+				if !matchA && !matchB {
+					errCh <- fmt.Errorf("Stat mixed version metadata: size=%d etag=%q (want A=(%d,%s) or B=(%d,%s))",
+						meta.Size, meta.ETag, len(payloadA), etagA, len(payloadB), etagB)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+type failingReader struct {
+	prefix []byte
+	sent   bool
+	err    error
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent && len(f.prefix) > 0 {
+		f.sent = true
+		n := copy(p, f.prefix)
+		return n, nil
+	}
+	return 0, f.err
+}
+
+func assertNoFSInternalFiles(t *testing.T, root string) {
+	t.Helper()
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		base := d.Name()
+		if strings.HasPrefix(base, ".objstore-") {
+			t.Fatalf("leaked internal FSBackend file: %s", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+}
+
+func TestFSBackend_FailedWritesLeakNoTempOrLockFiles(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	fb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	// 1. Failing reader mid-stream in PutReader.
+	if _, err := fb.PutReader(ctx, "fail/reader.bin", &failingReader{
+		prefix: []byte("partial-bytes"),
+		err:    errors.New("simulated read error"),
+	}, 1024, "application/octet-stream"); err == nil {
+		t.Fatal("expected PutReader error on failing reader")
+	}
+
+	// 2. Short reader in PutReader.
+	if _, err := fb.PutReader(ctx, "fail/short.bin", strings.NewReader("too-short"), 1024, "application/octet-stream"); err == nil {
+		t.Fatal("expected PutReader error on short reader")
+	}
+
+	// 3. Failed PutIfAbsent and PutIfMatch.
+	if _, err := fb.PutIfAbsent(ctx, "fail/cas.bin", []byte("v1"), ""); err != nil {
+		t.Fatalf("initial PutIfAbsent: %v", err)
+	}
+	if _, err := fb.PutIfAbsent(ctx, "fail/cas.bin", []byte("v2"), ""); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed on duplicate PutIfAbsent, got %v", err)
+	}
+	if _, err := fb.PutIfMatch(ctx, "fail/cas.bin", []byte("v2"), "", `"wrong-etag"`); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed on stale PutIfMatch, got %v", err)
+	}
+
+	// 4. Failed rename onto an existing non-empty directory.
+	if err := fb.Put(ctx, "fail/dir-collision/child.bin", []byte("child"), ""); err != nil {
+		t.Fatalf("seed child: %v", err)
+	}
+	if err := fb.Put(ctx, "fail/dir-collision", []byte("cannot-replace-dir"), ""); err == nil {
+		t.Fatal("expected Put error when target path is a non-empty directory")
+	}
+
+	assertNoFSInternalFiles(t, root)
+}

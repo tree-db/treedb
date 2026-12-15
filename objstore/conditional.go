@@ -345,8 +345,12 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 		}
 	}()
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	unlock, err := b.lockRootForMutation(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
 	if _, statErr := os.Stat(full); statErr == nil {
 		return "", fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
@@ -358,8 +362,8 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 			return "", fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
 		}
 		// Fallback for filesystems without hard-link support (e.g. some Windows
-		// or FUSE mounts): b.mu serializes same-process writers and os.Rename
-		// publishes complete synced bytes atomically.
+		// or FUSE mounts): root lock serializes writers and os.Rename publishes
+		// complete synced bytes atomically.
 		if _, statErr := os.Stat(full); statErr == nil {
 			return "", fmt.Errorf("%w: key %q already exists", ErrPreconditionFailed, key)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
@@ -374,11 +378,14 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 		cleanup = false
 	}
 
-	if info, statErr := os.Stat(full); statErr == nil {
+	info, statErr := os.Stat(full)
+	b.mu.Lock()
+	if statErr == nil {
 		b.putCachedETagLocked(cleanKey, info, etag)
 	} else {
 		delete(b.etagCache, cleanKey)
 	}
+	b.mu.Unlock()
 	return etag, nil
 }
 
@@ -409,24 +416,32 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 		}
 	}()
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	curInfo, statErr := os.Stat(full)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
+	unlock, err := b.lockRootForMutation(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	curFile, openErr := os.Open(full)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
 			return "", fmt.Errorf("%w: key %q does not exist", ErrPreconditionFailed, key)
 		}
+		return "", openErr
+	}
+	curInfo, statErr := curFile.Stat()
+	if statErr != nil {
+		_ = curFile.Close()
 		return "", statErr
 	}
-	if curInfo.IsDir() {
+	if curInfo.IsDir() || !curInfo.Mode().IsRegular() {
+		_ = curFile.Close()
 		return "", fmt.Errorf("%w: key %q does not exist", ErrPreconditionFailed, key)
 	}
-	curETag, err := b.objectETagLocked(cleanKey, full, curInfo)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("%w: key %q does not exist", ErrPreconditionFailed, key)
-		}
-		return "", err
+	curETag, etagErr := b.objectETagFromFile(cleanKey, curFile, curInfo)
+	_ = curFile.Close()
+	if etagErr != nil {
+		return "", etagErr
 	}
 	if !etagsMatch(curETag, expected) {
 		return "", fmt.Errorf("%w: key %q etag %s != expected %s", ErrPreconditionFailed, key, curETag, expected)
@@ -435,11 +450,14 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 		return "", err
 	}
 	cleanup = false
-	if info, statErr := os.Stat(full); statErr == nil {
+	info, statErr := os.Stat(full)
+	b.mu.Lock()
+	if statErr == nil {
 		b.putCachedETagLocked(cleanKey, info, etag)
 	} else {
 		delete(b.etagCache, cleanKey)
 	}
+	b.mu.Unlock()
 	return etag, nil
 }
 
@@ -499,16 +517,23 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 	}
 	etag := `"` + hex.EncodeToString(h.Sum(nil)) + `"`
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	unlock, err := b.lockRootForMutation(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
 	if err := os.Rename(tmpPath, full); err != nil {
 		return "", err
 	}
 	cleanup = false
-	if info, statErr := os.Stat(full); statErr == nil {
+	info, statErr := os.Stat(full)
+	b.mu.Lock()
+	if statErr == nil {
 		b.putCachedETagLocked(cleanKey, info, etag)
 	} else {
 		delete(b.etagCache, cleanKey)
 	}
+	b.mu.Unlock()
 	return etag, nil
 }

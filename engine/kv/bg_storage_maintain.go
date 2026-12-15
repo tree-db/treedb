@@ -1157,7 +1157,7 @@ func actionableCoreLeafPackDebt(corePlan CompactStorageStats) (generations int, 
 					generations++
 				}
 			}
-			if d.LeafPackGenerations > 0 && generations > d.LeafPackGenerations {
+			if d.LeafPackGenerations >= 0 && generations > d.LeafPackGenerations {
 				generations = d.LeafPackGenerations
 			}
 			return generations, realDeadBytes

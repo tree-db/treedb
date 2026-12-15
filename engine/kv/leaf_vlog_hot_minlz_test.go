@@ -210,6 +210,37 @@ func TestLeafVlogHotMinLZ_BgStorageMaintainIgnoresPureCodecUpgradeDebt(t *testin
 	if mixedAssessment.coreReclaimableBytes != 40<<20 {
 		t.Fatalf("expected mixed leaf_vlog coreReclaimableBytes=40MiB, got %d", mixedAssessment.coreReclaimableBytes)
 	}
+
+	// 4. Aged ZSTD leaf generation with BytesDead > 0 that failed selection
+	// thresholds (RemainingDebt.LeafPackGenerations == 0, LeafPackBytes == 0)
+	// must NOT report actionable leaf-pack debt or trigger Full compaction.
+	thresholdRejectedZSTDPlan := CompactStorageStats{
+		Before: []CompactStorageUsage{
+			{Name: "leaf_vlog", Bytes: 128 << 20},
+		},
+		LeafGenerationPlan: treedbdb.LeafGenerationPlan{
+			CodecUpgradeCandidates: 0,
+			ExpectedReclaimBytes:   1 << 20,
+			Candidates: []treedbdb.LeafGenerationPlanGeneration{
+				{GenerationID: 7, BytesTotal: 64 << 20, BytesLive: 63 << 20, BytesDead: 1 << 20, CodecUpgradeEligible: false},
+			},
+		},
+		RemainingDebt: CompactStorageDebt{
+			LeafPackGenerations: 0,
+			LeafPackBytes:       0,
+		},
+	}
+	if gens, bytes := actionableCoreLeafPackDebt(thresholdRejectedZSTDPlan); gens != 0 || bytes != 0 {
+		t.Fatalf("expected actionableCoreLeafPackDebt=(0, 0) when RemainingDebt.LeafPackGenerations==0, got (%d, %d)", gens, bytes)
+	}
+	rejectedAssessment := assessBgStorageDebt(thresholdRejectedZSTDPlan, treedbdb.CollectionMaintenancePlan{})
+	if rejectedAssessment.coreActionable || rejectedAssessment.band != bgStorageBandConverged {
+		t.Fatalf("expected Band 0 non-actionable for threshold-rejected ZSTD leaf candidate, got actionable=%v band=%d",
+			rejectedAssessment.coreActionable, rejectedAssessment.band)
+	}
+	if hasActionableBackgroundStorageDebtForPlan(thresholdRejectedZSTDPlan) {
+		t.Fatal("expected hasActionableBackgroundStorageDebtForPlan == false for threshold-rejected ZSTD leaf candidate")
+	}
 }
 
 func TestLeafVlogHotMinLZ_QuickNoRewriteBgMaintainNoStormFullUpgradesAfterReopen(t *testing.T) {
@@ -436,11 +467,18 @@ func TestLeafVlogHotMinLZ_QuietBackgroundPrivateCOWLeafPackUpgradesAndConverges(
 	defer func() { _ = db2.Close() }()
 
 	deadline := time.Now().Add(15 * time.Second)
-	var after leafVlogCodecSummary
+	var (
+		after leafVlogCodecSummary
+		plan  CompactStorageStats
+	)
 	for time.Now().Before(deadline) {
 		after = scanLeafVlogCodecsForTest(t, dir)
 		if after.zstdFrames > 0 && after.minlzFiles < before.minlzFiles {
-			break
+			var planErr error
+			plan, planErr = db2.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
+			if planErr == nil && plan.LeafGenerationPlan.CodecUpgradeCandidates == 0 {
+				break
+			}
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
@@ -452,12 +490,30 @@ func TestLeafVlogHotMinLZ_QuietBackgroundPrivateCOWLeafPackUpgradesAndConverges(
 			st["treedb.cache.vlog_generation.leaf_pack.last_skip_reason"])
 	}
 
-	// Wait briefly and verify convergence (no unbounded rewrite loop).
+	// Deterministic convergence check: full-mode leaf plan (RepackCodecUpgradeToZSTD=true)
+	// must report 0 codec-upgrade candidates and 0 packable leaf generations.
+	finalPlan, err := db2.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Full) after quiet upgrade: %v", err)
+	}
+	if finalPlan.LeafGenerationPlan.CodecUpgradeCandidates != 0 || len(finalPlan.LeafGenerationPlan.Candidates) != 0 || finalPlan.RemainingDebt.LeafPackGenerations != 0 {
+		t.Fatalf("expected 0 remaining leaf-pack/codec-upgrade candidates after quiet upgrade, got codec_upgrade=%d candidates=%d debt=%+v",
+			finalPlan.LeafGenerationPlan.CodecUpgradeCandidates, len(finalPlan.LeafGenerationPlan.Candidates), finalPlan.RemainingDebt)
+	}
+	// Exercise an autonomous bgStorageMaintain check and another scheduler tick
+	// to verify zero rewrite loops and Band-0 convergence.
+	didWork, err := db2.bgStorageMaintain.runOnceMode(context.Background(), db2, true)
+	if err != nil {
+		t.Fatalf("bgStorageMaintain.runOnceMode after quiet upgrade: %v", err)
+	}
+	if didWork || bgStorageBand(db2.bgStorageMaintain.lastBand.Load()) != bgStorageBandConverged {
+		t.Fatalf("expected converged Band-0 no-op after quiet upgrade, got didWork=%v band=%d", didWork, db2.bgStorageMaintain.lastBand.Load())
+	}
 	runs1 := statUint64(db2.Stats(), "treedb.cache.vlog_generation.leaf_pack.runs")
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(1200 * time.Millisecond)
 	runs2 := statUint64(db2.Stats(), "treedb.cache.vlog_generation.leaf_pack.runs")
-	if runs2 > runs1+1 {
-		t.Fatalf("suspected rewrite loop after quiet leaf-pack upgrade: runs %d -> %d", runs1, runs2)
+	if runs2 != runs1 {
+		t.Fatalf("rewrite loop detected after converged quiet leaf-pack upgrade: runs %d -> %d", runs1, runs2)
 	}
 
 	for k, want := range expected {

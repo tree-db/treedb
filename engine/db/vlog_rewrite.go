@@ -510,6 +510,7 @@ func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, er
 			return false, err
 		}
 	}
+	epoch, cacheable := f.SealedCodecEpoch()
 	r := f.ReaderAt()
 	if r == nil {
 		return false, nil
@@ -519,8 +520,8 @@ func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, er
 	if err != nil {
 		return false, err
 	}
-	if complete {
-		f.SetCachedSealedHasMinLZ(has)
+	if complete && cacheable {
+		f.SetCachedSealedHasMinLZIfEpoch(epoch, has)
 	}
 	return has, nil
 }

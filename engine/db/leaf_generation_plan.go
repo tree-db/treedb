@@ -551,6 +551,7 @@ func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelo
 					}
 					continue
 				}
+				epoch, cacheable := f.SealedCodecEpoch()
 				if info, err := f.File.Stat(); err == nil {
 					has, complete, scanErr := valuelog.ReaderAtHasAnyBlockCodecFramesContext(
 						ctx, f.File, info.Size(), valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ,
@@ -561,8 +562,8 @@ func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelo
 						}
 						continue
 					}
-					if complete {
-						f.SetCachedSealedHasFastBlockCodec(has)
+					if complete && cacheable {
+						f.SetCachedSealedHasFastBlockCodecIfEpoch(epoch, has)
 					}
 					if has {
 						return true, nil

@@ -49,7 +49,7 @@ func normalizeDictCodec(codec BlockCodec) BlockCodec {
 	return BlockCodecNone
 }
 
-const blockZstdSmallMaxBytes = 64 << 10
+const blockZstdSmallMaxBytes = 256 << 10
 
 var (
 	blockZstdEncoderPool      sync.Pool

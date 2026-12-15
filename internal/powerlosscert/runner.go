@@ -1420,6 +1420,9 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 	if err != nil {
 		return ContinuousResult{}, err
 	}
+	if err := ValidateContinuousCounterexampleBindings(resolved, ledger); err != nil {
+		return ContinuousResult{}, err
+	}
 
 	selectedCases, err := selectContinuousCases(resolved.Cases, subset)
 	if err != nil {
@@ -1452,18 +1455,10 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 		}
 	}
 	keepDir := cfg.KeepEvidence
-	if !keepDir {
-		if createdTempDir {
-			defer func() {
-				_ = os.RemoveAll(workDir)
-			}()
-		} else {
-			defer func() {
-				for _, sub := range []string{"binaries", "evidence", "inputs"} {
-					_ = os.RemoveAll(filepath.Join(workDir, sub))
-				}
-			}()
-		}
+	if !keepDir && createdTempDir {
+		defer func() {
+			_ = os.RemoveAll(workDir)
+		}()
 	}
 
 	for _, dir := range []string{
@@ -1496,8 +1491,20 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 			return ContinuousResult{}, fmt.Errorf("powerlosscert: continuous workdir %q resolves outside output root", sub)
 		}
 	}
+	if err := validateContinuousSummaryPaths(workDir, realWorkDir, cfg.SummaryJSONPath, cfg.SummaryMDPath, keepDir); err != nil {
+		return ContinuousResult{}, err
+	}
 	if err := writeExclusive(filepath.Join(workDir, "inputs", "power_loss_counterexamples.json"), ledgerData, 0o600); err != nil {
 		return ContinuousResult{}, fmt.Errorf("powerlosscert: stage counterexample ledger: %w", err)
+	}
+	// Only register cleanup of caller-supplied OutputDir subdirs after this
+	// invocation has exclusively claimed inputs/power_loss_counterexamples.json.
+	if !keepDir && !createdTempDir {
+		defer func() {
+			for _, sub := range []string{"binaries", "evidence", "inputs"} {
+				_ = os.RemoveAll(filepath.Join(workDir, sub))
+			}
+		}()
 	}
 
 	binaries, binaryPaths, err := buildContinuousTestBinaries(absRepoRoot, workDir, goBinary, selectedCases)
@@ -1645,10 +1652,17 @@ func buildContinuousTestBinaries(repoRoot, outputRoot, goBinary string, cases []
 	sort.Strings(ordered)
 	artifacts := make(map[string]Artifact, len(ordered))
 	absolutePaths := make(map[string]string, len(ordered))
+	usedRelPaths := make(map[string]bool, len(ordered))
 	buildEnv := continuousBuildEnvironment()
-	for _, pkg := range ordered {
-		name := strings.NewReplacer("./", "", "/", "_", "\\", "_").Replace(pkg) + ".test"
+	for idx, pkg := range ordered {
+		base := strings.NewReplacer("./", "", "/", "_", "\\", "_").Replace(pkg)
+		name := base + ".test"
 		relPath := filepath.ToSlash(filepath.Join("binaries", name))
+		if usedRelPaths[relPath] {
+			name = fmt.Sprintf("%s_%d.test", base, idx)
+			relPath = filepath.ToSlash(filepath.Join("binaries", name))
+		}
+		usedRelPaths[relPath] = true
 		absolute := filepath.Join(outputRoot, filepath.FromSlash(relPath))
 		output, err := commandOutputWithEnvironment(repoRoot, buildEnv, goBinary, "test", "-c", "-trimpath", "-o", absolute, pkg)
 		if err != nil {
@@ -1670,6 +1684,7 @@ func bestEffortHeadSHA(repoRoot string) string {
 		return "unknown"
 	}
 	cmd := exec.Command(gitPath, "-C", repoRoot, "rev-parse", "HEAD")
+	cmd.Env = certificationGitEnvironment()
 	out, err := cmd.Output()
 	if err != nil {
 		return "unknown"
@@ -1679,6 +1694,72 @@ func bestEffortHeadSHA(repoRoot string) string {
 		return "unknown"
 	}
 	return sha
+}
+
+func resolveSummaryTargetPath(rawPath string) (string, error) {
+	absPath, err := filepath.Abs(rawPath)
+	if err != nil {
+		return "", fmt.Errorf("powerlosscert: resolve summary path %q: %w", rawPath, err)
+	}
+	absPath = filepath.Clean(absPath)
+	// Walk upward to the deepest existing ancestor so symlinks in existing
+	// parent directories are resolved before checking containment/conflicts.
+	cur := absPath
+	var tail []string
+	for {
+		if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath, nil
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+}
+
+func validateContinuousSummaryPaths(workDir, realWorkDir, summaryJSONPath, summaryMDPath string, keepEvidence bool) error {
+	managedDirs := make([]string, 0, 3)
+	for _, sub := range []string{"binaries", "evidence", "inputs"} {
+		managedDirs = append(managedDirs, filepath.Join(realWorkDir, sub))
+	}
+	var resolvedJSON, resolvedMD string
+	if summaryJSONPath != "" {
+		p, err := resolveSummaryTargetPath(summaryJSONPath)
+		if err != nil {
+			return err
+		}
+		for _, managed := range managedDirs {
+			if p == managed || pathWithin(managed, p) {
+				return fmt.Errorf("powerlosscert: summary-json path %q overlaps runner-managed directory %q", summaryJSONPath, managed)
+			}
+		}
+		resolvedJSON = p
+	}
+	if summaryMDPath != "" {
+		p, err := resolveSummaryTargetPath(summaryMDPath)
+		if err != nil {
+			return err
+		}
+		for _, managed := range managedDirs {
+			if p == managed || pathWithin(managed, p) {
+				return fmt.Errorf("powerlosscert: summary-md path %q overlaps runner-managed directory %q", summaryMDPath, managed)
+			}
+		}
+		if keepEvidence {
+			pinnedSummary := filepath.Join(realWorkDir, "continuous_summary.json")
+			if p == pinnedSummary {
+				return fmt.Errorf("powerlosscert: summary-md path %q conflicts with pinned continuous_summary.json", summaryMDPath)
+			}
+		}
+		resolvedMD = p
+	}
+	if resolvedJSON != "" && resolvedMD != "" && resolvedJSON == resolvedMD {
+		return fmt.Errorf("powerlosscert: summary-json and summary-md resolve to the same path %q", resolvedJSON)
+	}
+	return nil
 }
 
 func verifyTestCaseStdout(testName, stdout string) error {

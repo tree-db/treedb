@@ -231,6 +231,35 @@ func TestValidateContinuousCounterexampleBindingsRejectsSubstitutedSelector(t *t
 	if err := ValidateContinuousCounterexampleBindings(mutated, ledger); err == nil || !strings.Contains(err.Error(), "does not match ledger") {
 		t.Fatalf("expected substituted counterexample replay selector to be rejected, got err=%v", err)
 	}
+
+	// Substituting a stream fallback CutID on a retained counterexample case must fail closed.
+	fallbackMut := contracts
+	fallbackMut.Cases = cloneContractCases(contracts.Cases)
+	fallbackMut.StreamFallbackCases = cloneContractCases(contracts.StreamFallbackCases)
+	var relaxedCase RunCase
+	foundRelaxed := false
+	for _, c := range fallbackMut.Cases {
+		if c.ID == "retained-relaxed-rid-suffix" {
+			relaxedCase = c
+			foundRelaxed = true
+			break
+		}
+	}
+	if !foundRelaxed {
+		t.Fatal("missing retained-relaxed-rid-suffix in committed contracts")
+	}
+	relaxedCase.CutID = strings.TrimSuffix(relaxedCase.CutID, "/000") + "/001"
+	fallbackMut.StreamFallbackCases = append(fallbackMut.StreamFallbackCases, relaxedCase)
+	if err := ValidateContinuousCounterexampleBindings(fallbackMut, ledger); err == nil || !strings.Contains(err.Error(), "does not match ledger") {
+		t.Fatalf("expected stream fallback counterexample cut substitution to be rejected, got err=%v", err)
+	}
+
+	// Duplicate ledger entries must also fail closed.
+	dupLedger := ledger
+	dupLedger.Entries = append(append([]powerlossoracle.CounterexampleLedgerEntry(nil), ledger.Entries...), ledger.Entries[0])
+	if err := ValidateContinuousCounterexampleBindings(contracts, dupLedger); err == nil || !strings.Contains(err.Error(), "duplicates entry") {
+		t.Fatalf("expected duplicate ledger entry to be rejected, got err=%v", err)
+	}
 }
 
 func testWitnessContracts(plan RunPlan) WitnessContracts {

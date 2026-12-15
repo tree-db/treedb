@@ -1004,3 +1004,54 @@ func TestContinuousTimeoutArgAndWALContainerSummaryAndTempCleanupOnFailure(t *te
 		}
 	}
 }
+
+func TestValidateContinuousSummaryPathsRejectsOverlapsAndConflicts(t *testing.T) {
+	workDir := t.TempDir()
+	for _, sub := range []string{"binaries", "evidence", "inputs"} {
+		if err := os.MkdirAll(filepath.Join(workDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realWorkDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid distinct summary paths directly under workDir are accepted.
+	if err := validateContinuousSummaryPaths(workDir, realWorkDir, filepath.Join(workDir, "summary.json"), filepath.Join(workDir, "summary.md"), true); err != nil {
+		t.Fatalf("valid summary paths rejected: %v", err)
+	}
+
+	// Identical JSON and MD paths are rejected.
+	samePath := filepath.Join(workDir, "summary.out")
+	if err := validateContinuousSummaryPaths(workDir, realWorkDir, samePath, samePath, false); err == nil || !strings.Contains(err.Error(), "same path") {
+		t.Fatalf("identical summary paths err=%v", err)
+	}
+
+	// Summary paths inside binaries/, evidence/, or inputs/ are rejected.
+	for _, sub := range []string{"binaries", "evidence", "inputs"} {
+		badJSON := filepath.Join(workDir, sub, "summary.json")
+		if err := validateContinuousSummaryPaths(workDir, realWorkDir, badJSON, "", true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+			t.Fatalf("summary-json in %s err=%v", sub, err)
+		}
+		badMD := filepath.Join(workDir, sub, "case", "operation_trace.json")
+		if err := validateContinuousSummaryPaths(workDir, realWorkDir, "", badMD, true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+			t.Fatalf("summary-md in %s err=%v", sub, err)
+		}
+	}
+
+	// SummaryMDPath conflicting with pinned continuous_summary.json when KeepEvidence=true is rejected.
+	if err := validateContinuousSummaryPaths(workDir, realWorkDir, "", filepath.Join(workDir, "continuous_summary.json"), true); err == nil || !strings.Contains(err.Error(), "continuous_summary.json") {
+		t.Fatalf("summary-md colliding with continuous_summary.json err=%v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		linkToEvidence := filepath.Join(t.TempDir(), "ev-link")
+		if err := os.Symlink(filepath.Join(workDir, "evidence"), linkToEvidence); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateContinuousSummaryPaths(workDir, realWorkDir, filepath.Join(linkToEvidence, "summary.json"), "", true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+			t.Fatalf("symlinked summary-json into evidence err=%v", err)
+		}
+	}
+}

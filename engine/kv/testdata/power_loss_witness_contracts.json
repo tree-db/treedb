@@ -1022,7 +1022,7 @@
       "failure_classes": [
         "group_dependency_failure_no_ack"
       ],
-      "expected_durable_horizon": "the complete dirty command-WAL prefix through LSN 4 replays all four unacknowledged mutations atomically as commit 5",
+      "expected_durable_horizon": "the complete dirty command-WAL prefix through LSN 5 replays all four unacknowledged mutations atomically as commit 6",
       "expected_outcome": "accepted:new-root",
       "expected_typed_error": "none",
       "state": {

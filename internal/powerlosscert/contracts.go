@@ -237,10 +237,26 @@ func ValidateContinuousCounterexampleBindings(contracts WitnessContracts, ledger
 	}
 	ledgerByID := make(map[string]powerlossoracle.CounterexampleLedgerEntry, len(ledger.Entries))
 	for _, entry := range ledger.Entries {
+		if _, dup := ledgerByID[entry.ID]; dup {
+			return fmt.Errorf("powerlosscert: counterexample ledger duplicates entry %q", entry.ID)
+		}
 		ledgerByID[entry.ID] = entry
 	}
+	for _, pair := range [][2]bool{{true, true}, {false, false}, {false, true}} {
+		resolved, err := ResolveWitnessContractsForContainers(contracts, pair[0], pair[1])
+		if err != nil {
+			return err
+		}
+		if err := validateCaseCounterexampleBindings(resolved.Cases, ledgerByID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateCaseCounterexampleBindings(cases []RunCase, ledgerByID map[string]powerlossoracle.CounterexampleLedgerEntry) error {
 	claimed := make(map[string]string)
-	for _, runCase := range contracts.Cases {
+	for _, runCase := range cases {
 		if runCase.CounterexampleID == "" {
 			continue
 		}

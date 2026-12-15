@@ -140,7 +140,7 @@ func TestW16_CompactInt64GranuleBoundariesAndTails(t *testing.T) {
 		{name: "int16", wantKind: "int16", gen: func(i int) int64 { return int64(i*1500 - 10000) }},
 		{name: "int32", wantKind: "int32", gen: func(i int) int64 { return int64(i*100000 - 500000) }},
 		{name: "uint32", wantKind: "uint32", gen: func(i int) int64 { return int64(math.MaxInt32) + 1 + int64(i*13) }},
-		{name: "int64", wantKind: "int64", gen: func(i int) int64 { return (int64(1) << 45) + int64(i*97) - int64((i%2)*1000000000000) }},
+		{name: "int64", wantKind: "int64", gen: func(i int) int64 { return (int64(1) << 45) + int64(i*97) - int64(i%2)*1000000000000 }},
 	}
 	for _, s := range seeds {
 		for n := 1; n <= 17; n++ {

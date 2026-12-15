@@ -537,14 +537,32 @@ func TestVerifiedCOWGroupedFramePin_DetachedAdmissionDeniedAndValueRejectZeroLea
 		defer dec.Close()
 		payloadScratch := make([]byte, shape.PayloadBytes())
 		rawScratch := make([]byte, 0, shape.RawBytes)
+		// Seed pin with a valid cached frame first, clear the cache so retained()
+		// tracks only this pin, and verify ErrCOWReadUnsupported releases it.
+		_, priorFile, priorPtrs, _, priorLimits := setupMultiFramePinFixture(t, 1, 4, 16)
 		var pin VerifiedCOWGroupedFramePin
 		defer pin.Release()
+		if _, ok := decodeAndPinFrame(t, priorFile, priorPtrs[0][0], priorLimits, &pin); !ok || !pin.valid {
+			t.Fatal("failed to seed prior cached pin")
+		}
+		priorCache := priorFile.groupedFrameCache.Load()
+		if priorCache == nil {
+			t.Fatal("expected prior groupedFrameCache")
+		}
+		priorCache.clear()
+		if priorCache.retained() == 0 {
+			t.Fatal("expected priorCache.retained() > 0 before unsupported call")
+		}
+
 		val, ok, err := f.ReadCOWGroupedFrameFromInputAndPin(ptrs[0], shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode, nil, nil, &pin)
 		if err != nil || ok || val != nil {
 			t.Fatalf("template payload in compressed frame: val=%v ok=%v err=%v want nil,false,nil", val, ok, err)
 		}
-		if pin.valid {
-			t.Fatal("expected pin.valid=false on template payload fallback")
+		if pin.valid || pin.buf != nil || pin.cache != nil {
+			t.Fatalf("expected prior pin to be released on ErrCOWReadUnsupported: valid=%v buf=%v", pin.valid, pin.buf != nil)
+		}
+		if got := priorCache.retained(); got != 0 {
+			t.Fatalf("expected priorCache.retained() == 0 after ErrCOWReadUnsupported, got %d", got)
 		}
 	})
 }

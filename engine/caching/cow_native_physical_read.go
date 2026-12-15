@@ -2,6 +2,7 @@ package caching
 
 import (
 	"bytes"
+	"errors"
 	"math/bits"
 	"sync"
 
@@ -892,6 +893,17 @@ func (cur *cowGroupedValueCursor) BorrowGroupedValue(ptr page.ValuePtr) ([]byte,
 
 	cur.admitSlot = slot
 	val, ok, err := cur.basis.readNativeGroupedValueAndPin(cur.cache, cur.provider, f, ptr, cur.limits, cur.checkShape, cur.admitDetachedFn, pin)
+	if errors.Is(err, memtable.ErrCOWCapacity) && cur.detachedCharge != 0 {
+		// Earlier detached pins held by this cursor in other slots may have
+		// consumed COWBudget headroom needed for this frame's workspace/decoder.
+		// Evict all detached pins on this cursor and retry once.
+		for idx := uint32(0); idx < cowGroupedValueCursorSlots; idx++ {
+			if cur.detachedSlotCharge[idx] != 0 {
+				cur.releaseSlot(idx)
+			}
+		}
+		val, ok, err = cur.basis.readNativeGroupedValueAndPin(cur.cache, cur.provider, f, ptr, cur.limits, cur.checkShape, cur.admitDetachedFn, pin)
+	}
 	if pin.Match(ptr) {
 		cur.activeMask |= bit
 	} else if cur.detachedSlotCharge[slot] != 0 {

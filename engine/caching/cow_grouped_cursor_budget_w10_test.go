@@ -54,16 +54,18 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 		t.Fatal(err)
 	}
 
-	// Insert multiple grouped frames worth of values and checkpoint so pointers
-	// live on sealed value-log segments.
-	const totalKeys = 384
-	want := make(map[string][]byte, totalKeys)
-	pad := bytes.Repeat([]byte("w10-budget-"), 96)
-	for start := 0; start < totalKeys; start += 64 {
+	// Write two distinct checkpoints so values land in at least two different
+	// value-log segments (distinct FileIDs -> distinct cursor slots).
+	// Checkpoint 1 writes large grouped frames (~256 KiB); Checkpoint 2 writes
+	// a small grouped frame (~2 KiB) so evicting Checkpoint 1's detached pin
+	// frees far more COWBudget headroom than Checkpoint 2's decoder needs.
+	want := make(map[string][]byte, 272)
+	largePad := bytes.Repeat([]byte("w10-large-frame-"), 128) // ~2 KiB/value
+	for start := 0; start < 256; start += 128 {
 		b := db.NewBatch()
-		for i := start; i < start+64; i++ {
-			k := fmt.Sprintf("k-%05d", i)
-			v := append([]byte(fmt.Sprintf("v-%05d-", i)), pad...)
+		for i := start; i < start+128; i++ {
+			k := fmt.Sprintf("k1-%05d", i)
+			v := append([]byte(fmt.Sprintf("v1-%05d-", i)), largePad...)
 			want[k] = v
 			if err := b.Set([]byte(k), v); err != nil {
 				_ = b.Close()
@@ -79,14 +81,36 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 		}
 	}
 	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint: %v", err)
+		t.Fatalf("Checkpoint 1: %v", err)
+	}
+
+	smallPad := bytes.Repeat([]byte("w10-small-"), 16) // ~160 B/value
+	b2 := db.NewBatch()
+	for i := 0; i < 16; i++ {
+		k := fmt.Sprintf("k2-%05d", i)
+		v := append([]byte(fmt.Sprintf("v2-%05d-", i)), smallPad...)
+		want[k] = v
+		if err := b2.Set([]byte(k), v); err != nil {
+			_ = b2.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := b2.Write(); err != nil {
+		_ = b2.Close()
+		t.Fatal(err)
+	}
+	if err := b2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 2: %v", err)
 	}
 	if err := backend.ActivateNativeSemanticOwner(); err != nil {
 		t.Fatalf("ActivateNativeSemanticOwner: %v", err)
 	}
 
 	// Capture physical pointers from the settled backend snapshot across
-	// distinct grouped frames.
+	// distinct grouped frames and cursor slots.
 	capIface, err := backend.CaptureNativeSemanticState()
 	if err != nil {
 		t.Fatalf("CaptureNativeSemanticState: %v", err)
@@ -99,23 +123,44 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 		key string
 		ptr page.ValuePtr
 	}
-	var ptrs []kvPtr
-	frameSeen := make(map[uint64]int)
-	for i := 0; i < totalKeys; i++ {
-		k := fmt.Sprintf("k-%05d", i)
+	var ptrs1, ptrs2 []kvPtr
+	for i := 0; i < 256; i++ {
+		k := fmt.Sprintf("k1-%05d", i)
 		entry, err := snap.GetEntryExact([]byte(k))
 		if err != nil {
 			t.Fatalf("GetEntryExact(%s): %v", k, err)
 		}
 		if entry.Flags&node.FlagPointer != 0 && page.ValuePtrIsGrouped(entry.ValuePtr) {
-			ptrs = append(ptrs, kvPtr{key: k, ptr: entry.ValuePtr})
-			frameKey := (uint64(entry.ValuePtr.FileID) << 32) ^ (entry.ValuePtr.Offset & 0xffffffff)
-			frameSeen[frameKey]++
+			ptrs1 = append(ptrs1, kvPtr{key: k, ptr: entry.ValuePtr})
 		}
 	}
-	if len(ptrs) < 64 || len(frameSeen) < 2 {
-		t.Fatalf("expected >=64 grouped pointers across >=2 frames, got ptrs=%d frames=%d", len(ptrs), len(frameSeen))
+	for i := 0; i < 16; i++ {
+		k := fmt.Sprintf("k2-%05d", i)
+		entry, err := snap.GetEntryExact([]byte(k))
+		if err != nil {
+			t.Fatalf("GetEntryExact(%s): %v", k, err)
+		}
+		if entry.Flags&node.FlagPointer != 0 && page.ValuePtrIsGrouped(entry.ValuePtr) {
+			ptrs2 = append(ptrs2, kvPtr{key: k, ptr: entry.ValuePtr})
+		}
 	}
+	if len(ptrs1) < 64 || len(ptrs2) < 4 {
+		t.Fatalf("expected grouped pointers in both checkpoints, got ptrs1=%d ptrs2=%d", len(ptrs1), len(ptrs2))
+	}
+	// Locate a pointer from Checkpoint 2 that maps to a distinct cursor slot
+	// from ptrs1[0] so ptrs1[0]'s detached pin remains held when borrowing it.
+	slot1 := cowGroupedValueCursorSlot(ptrs1[0].ptr.FileID)
+	var otherSlotPtr kvPtr
+	for _, item := range ptrs2 {
+		if cowGroupedValueCursorSlot(item.ptr.FileID) != slot1 {
+			otherSlotPtr = item
+			break
+		}
+	}
+	if otherSlotPtr.key == "" {
+		t.Fatalf("expected Checkpoint 2 pointer on a distinct cursor slot from slot %d (fileID=%d)", slot1, ptrs1[0].ptr.FileID)
+	}
+	ptrs := append(append([]kvPtr(nil), ptrs1...), ptrs2...)
 
 	// Verify *nativeConditionalTxn also exposes OpenNativeGroupedValueCursor.
 	condTxn, err := backend.BeginNativeConditionalTxn()
@@ -190,7 +235,7 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 	// must stay strictly within MaxInFlightBytes, release prior detached slots
 	// on retry, decline cleanly if still over budget, and leak 0 bytes on Close.
 	cur2 := capObj.OpenNativeGroupedValueCursor().(*cowGroupedValueCursor)
-	if _, ok, err := cur2.BorrowGroupedValue(ptrs[0].ptr); err != nil || !ok {
+	if _, ok, err := cur2.BorrowGroupedValue(ptrs1[0].ptr); err != nil || !ok {
 		cur2.Close()
 		t.Fatalf("initial cur2 borrow failed: ok=%v err=%v", ok, err)
 	}
@@ -206,21 +251,7 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 		}
 		filler = lease
 	}
-	var other kvPtr
-	for _, item := range ptrs {
-		if item.ptr.FileID != ptrs[0].ptr.FileID || item.ptr.Offset != ptrs[0].ptr.Offset {
-			other = item
-			break
-		}
-	}
-	if other.key == "" {
-		if filler != nil {
-			filler.Close()
-		}
-		cur2.Close()
-		t.Fatal("failed to locate second grouped frame")
-	}
-	val, ok, err := cur2.BorrowGroupedValue(other.ptr)
+	val, ok, err := cur2.BorrowGroupedValue(otherSlotPtr.ptr)
 	if err != nil {
 		if filler != nil {
 			filler.Close()
@@ -228,7 +259,7 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 		cur2.Close()
 		t.Fatalf("tight-budget borrow returned error: %v", err)
 	}
-	if ok && !bytes.Equal(val, want[other.key]) {
+	if ok && !bytes.Equal(val, want[otherSlotPtr.key]) {
 		if filler != nil {
 			filler.Close()
 		}
@@ -248,5 +279,56 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 	}
 	if got := db.cow.budget.Stats().ReservedBytes; got != baseReserved {
 		t.Fatalf("COWBudget leaked after tight-budget close: reserved=%d want=%d", got, baseReserved)
+	}
+
+	// 3. When frame 1's detached pin in slot1 consumes COWBudget headroom
+	// needed by frame 2's workspace/decoder admission in slot2 (simulated by
+	// holding frame 2's physical lane lock and leaving < inspectCharge of
+	// headroom), BorrowGroupedValue must evict frame 1's detached pin and retry
+	// cleanly instead of failing with ErrCOWCapacity.
+	cur3 := capObj.OpenNativeGroupedValueCursor().(*cowGroupedValueCursor)
+	if _, ok, err := cur3.BorrowGroupedValue(ptrs1[0].ptr); err != nil || !ok {
+		cur3.Close()
+		t.Fatalf("initial cur3 borrow failed: ok=%v err=%v", ok, err)
+	}
+	if cur3.detachedCharge == 0 {
+		cur3.Close()
+		t.Fatal("expected cur3.detachedCharge > 0 after frame 1 borrow")
+	}
+	laneMu, _, locked := db.cow.tryLockPhysicalLane(cowValuePtrStripe(otherSlotPtr.ptr))
+	if !locked {
+		cur3.Close()
+		t.Fatal("expected uncontended physical lane lock for frame 2")
+	}
+	stats3 := db.cow.budget.Stats()
+	inspectCharge := cowReadWorkspaceInspectionCharge()
+	var tightFiller interface{ Close() }
+	if limit > stats3.ReservedBytes+inspectCharge {
+		// Leave headroom strictly smaller than inspectCharge so the first
+		// attempt hits ErrCOWCapacity while slot1 holds its large detached pin,
+		// and succeeds once cur3 evicts slot1 and retries.
+		fillerBytes := limit - stats3.ReservedBytes - (inspectCharge / 2)
+		lease, err := db.cow.budget.AcquireExternal(fillerBytes)
+		if err != nil {
+			laneMu.Unlock()
+			cur3.Close()
+			t.Fatalf("AcquireExternal tightFiller: %v", err)
+		}
+		tightFiller = lease
+	}
+	val3, ok3, err3 := cur3.BorrowGroupedValue(otherSlotPtr.ptr)
+	laneMu.Unlock()
+	if tightFiller != nil {
+		tightFiller.Close()
+	}
+	cur3.Close()
+	if err3 != nil {
+		t.Fatalf("BorrowGroupedValue should evict prior detached pin and retry on ErrCOWCapacity, got err=%v", err3)
+	}
+	if ok3 && !bytes.Equal(val3, want[otherSlotPtr.key]) {
+		t.Fatal("retry borrow returned corrupt value")
+	}
+	if got := db.cow.budget.Stats().ReservedBytes; got != baseReserved {
+		t.Fatalf("COWBudget leaked after ErrCOWCapacity retry close: reserved=%d want=%d", got, baseReserved)
 	}
 }

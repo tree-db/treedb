@@ -1025,6 +1025,7 @@ func (f *File) ReadCOWGroupedFrameFromInputAndPin(
 	}
 	if decodeErr != nil {
 		if errors.Is(decodeErr, ErrCOWReadUnsupported) {
+			dst.Release()
 			return nil, false, nil
 		}
 		return nil, false, decodeErr

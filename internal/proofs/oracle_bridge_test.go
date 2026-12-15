@@ -431,9 +431,10 @@ func TestDisabled(t *testing.T) {}
 }
 
 func TestProofContractGuardWithLiveLeanCompiler(t *testing.T) {
+	required := envBool(EnvRequireLeanOracle)
 	lakeBin := findLakeBinary()
 	if lakeBin == "" {
-		if envBool(EnvRequireLeanOracle) {
+		if required {
 			t.Fatalf("%s=1: 'lake' not found for live Lean compiler contract test", EnvRequireLeanOracle)
 		}
 		t.Logf("lake binary absent and %s unset; skipping live Lean compiler contract test", EnvRequireLeanOracle)
@@ -443,6 +444,14 @@ func TestProofContractGuardWithLiveLeanCompiler(t *testing.T) {
 	repoRoot, err := findRepoRoot()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !required {
+		_, oracleExists := ResolveOracleBinary()
+		oleanInfo, oleanErr := os.Stat(filepath.Join(repoRoot, "internal", "proofs", ".lake", "build", "lib", "lean"))
+		if !oracleExists || oleanErr != nil || !oleanInfo.IsDir() {
+			t.Logf("prebuilt Lean workspace/oracle absent and %s unset; skipping live Lean compiler contract test", EnvRequireLeanOracle)
+			return
+		}
 	}
 	toolchainBytes, err := os.ReadFile(filepath.Join(repoRoot, "internal", "proofs", "lean-toolchain"))
 	if err != nil {

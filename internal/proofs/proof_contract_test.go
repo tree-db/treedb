@@ -360,6 +360,7 @@ var (
 	reLeanNamespace   = regexp.MustCompile(`^\s*namespace\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
 	reLeanSection     = regexp.MustCompile(`^\s*section(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
 	reLeanMutual      = regexp.MustCompile(`^\s*mutual(?:\s|$)`)
+	reLeanOpen        = regexp.MustCompile(`^\s*open\s+(.+?)\s*$`)
 	reLeanEnd         = regexp.MustCompile(`^\s*end(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
 	reLeanAttrOnly    = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)+$`)
 	reLeanPrivateOnly = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*private(?:\s+@\[[^\]]*\])*\s*$`)
@@ -370,6 +371,58 @@ var (
 type leanScopeFrame struct {
 	isNamespace bool
 	components  []string
+	opens       [][]string
+}
+
+func parseLeanOpenDirective(rest string) (namespaces [][]string, isScoped bool, remainder string) {
+	fields := strings.Fields(rest)
+	for i := 0; i < len(fields); i++ {
+		tok := fields[i]
+		if tok == "in" {
+			isScoped = true
+			if i+1 < len(fields) {
+				remainder = strings.Join(fields[i+1:], " ")
+			}
+			break
+		}
+		if tok == "scoped" {
+			continue
+		}
+		if tok == "hiding" || tok == "renaming" || strings.HasPrefix(tok, "(") {
+			// Scan ahead to see if this open ends with `in ...` on the same line.
+			for j := i + 1; j < len(fields); j++ {
+				if fields[j] == "in" {
+					isScoped = true
+					if j+1 < len(fields) {
+						remainder = strings.Join(fields[j+1:], " ")
+					}
+					break
+				}
+			}
+			break
+		}
+		if comps := splitLeanIdent(tok); len(comps) > 0 {
+			namespaces = append(namespaces, comps)
+		}
+	}
+	return namespaces, isScoped, remainder
+}
+
+func activeLeanOpens(rootOpens [][]string, stack []leanScopeFrame, scopedOpens [][]string) [][]string {
+	var out [][]string
+	// Innermost first: scopedOpens, then stack top-to-bottom, then rootOpens.
+	for i := len(scopedOpens) - 1; i >= 0; i-- {
+		out = append(out, scopedOpens[i])
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		for j := len(stack[i].opens) - 1; j >= 0; j-- {
+			out = append(out, stack[i].opens[j])
+		}
+	}
+	for i := len(rootOpens) - 1; i >= 0; i-- {
+		out = append(out, rootOpens[i])
+	}
+	return out
 }
 
 func normalizeLeanComponent(comp string) string {
@@ -461,6 +514,8 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 	audited = make(map[string]bool)
 
 	var scopeStack []leanScopeFrame
+	var rootOpens [][]string
+	var scopedOpens [][]string
 	pendingPrivate := false
 	for _, line := range strings.Split(stripped, "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -473,8 +528,27 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 			pendingPrivate = true
 			continue
 		}
+		if m := reLeanOpen.FindStringSubmatch(line); m != nil {
+			pendingPrivate = false
+			opened, isScoped, rem := parseLeanOpenDirective(m[1])
+			if isScoped {
+				scopedOpens = append(scopedOpens, opened...)
+				if rem == "" {
+					continue
+				}
+				line = rem
+			} else {
+				if len(scopeStack) > 0 {
+					scopeStack[len(scopeStack)-1].opens = append(scopeStack[len(scopeStack)-1].opens, opened...)
+				} else {
+					rootOpens = append(rootOpens, opened...)
+				}
+				continue
+			}
+		}
 		if m := reLeanNamespace.FindStringSubmatch(line); m != nil {
 			pendingPrivate = false
+			scopedOpens = nil
 			scopeStack = append(scopeStack, leanScopeFrame{
 				isNamespace: true,
 				components:  splitLeanIdent(m[1]),
@@ -483,6 +557,7 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 		}
 		if m := reLeanSection.FindStringSubmatch(line); m != nil {
 			pendingPrivate = false
+			scopedOpens = nil
 			var comps []string
 			if m[1] != "" {
 				comps = splitLeanIdent(m[1])
@@ -495,6 +570,7 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 		}
 		if reLeanMutual.MatchString(line) {
 			pendingPrivate = false
+			scopedOpens = nil
 			scopeStack = append(scopeStack, leanScopeFrame{
 				isNamespace: false,
 			})
@@ -502,6 +578,7 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 		}
 		if m := reLeanEnd.FindStringSubmatch(line); m != nil {
 			pendingPrivate = false
+			scopedOpens = nil
 			scopeStack = popLeanScope(scopeStack, m[1])
 			continue
 		}
@@ -509,6 +586,7 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 		if m := reLeanTheorem.FindStringSubmatch(line); m != nil {
 			isPrivate := m[1] == "private" || pendingPrivate
 			pendingPrivate = false
+			scopedOpens = nil
 			if isPrivate {
 				continue
 			}
@@ -527,6 +605,7 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 			name := normalizeLeanIdent(m[1])
 			if rootName, isRoot := strings.CutPrefix(name, "_root_."); isRoot {
 				audited[rootName] = true
+				scopedOpens = nil
 				continue
 			}
 			matched := false
@@ -539,13 +618,26 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 				}
 			}
 			if !matched {
+				for _, op := range activeLeanOpens(rootOpens, scopeStack, scopedOpens) {
+					cand := strings.Join(op, ".") + "." + name
+					if declared[cand] {
+						audited[cand] = true
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
 				if declared[name] || len(nsComps) == 0 {
 					audited[name] = true
 				} else {
 					audited[strings.Join(nsComps, ".")+"."+name] = true
 				}
 			}
+			scopedOpens = nil
+			continue
 		}
+		scopedOpens = nil
 	}
 	return declared, audited, nil
 }

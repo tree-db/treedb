@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -597,6 +598,9 @@ func rejectDuplicateJSONKeysCaseInsensitive(raw []byte) error {
 }
 
 func rejectDuplicateJSONKeysWithFoldDepth(raw []byte, foldObjectDepth int) error {
+	if !utf8.Valid(raw) {
+		return errors.New("invalid UTF-8 in JSON")
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return errors.New("empty JSON document")
@@ -619,6 +623,9 @@ func rejectDuplicateJSONKeysWithFoldDepth(raw []byte, foldObjectDepth int) error
 }
 
 func canonicalJSON(raw []byte) (json.RawMessage, error) {
+	if !utf8.Valid(raw) {
+		return nil, errors.New("invalid UTF-8 in JSON")
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return json.RawMessage("null"), nil

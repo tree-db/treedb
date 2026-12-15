@@ -689,6 +689,49 @@ end TreeDBProofs
 		t.Fatalf("expected contract guard to accept TreeDBProofs.«a.b»: %v", err)
 	}
 
+	// 12j. `open TreeDBProofs` (scoped to enclosing section and `open ... in`) must resolve `#print axioms sample`.
+	leanOpenScope := `namespace TreeDBProofs
+theorem sample_a : True := trivial
+theorem sample_b : True := trivial
+end TreeDBProofs
+
+section
+open TreeDBProofs
+#print axioms sample_a
+end
+
+open TreeDBProofs in
+#print axioms sample_b
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanOpenScope), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	openGood := validContract
+	openGood.Theorems = []string{"TreeDBProofs.sample_a", "TreeDBProofs.sample_b"}
+	writeContract(openGood)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to resolve opened namespaces for #print axioms: %v", err)
+	}
+
+	leanOpenClosed := `namespace TreeDBProofs
+theorem sample_a : True := trivial
+end TreeDBProofs
+
+section
+open TreeDBProofs
+end
+#print axioms sample_a
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanOpenClosed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	openClosedBad := validContract
+	openClosedBad.Theorems = []string{"TreeDBProofs.sample_a"}
+	writeContract(openClosedBad)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to stop resolving open TreeDBProofs after enclosing section ends")
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",
@@ -1042,6 +1085,27 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	loadedDistinct := CheckOrUpdateVectorsAt(t, client, vecPath, "ping", nil)
 	if len(loadedDistinct) != 1 || loadedDistinct[0].Name != "distinct_case" {
 		t.Fatalf("expected distinct-case payload keys to be accepted, got %+v", loadedDistinct)
+	}
+
+	// 10. Invalid UTF-8 bytes in golden vector JSON must be rejected before encoding/json replaces them with U+FFFD.
+	rawInvalidUTF8 := append([]byte(`{"domain":"ping","vectors":[{"name":"ping_basic","op":"echo","input":{"bad":"`), 0xff)
+	rawInvalidUTF8 = append(rawInvalidUTF8, []byte(`"},"expected":{"bad":"x"}}]}`)...)
+	if err := os.WriteFile(vecPath, rawInvalidUTF8, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	capUTF8 := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capUTF8, client, vecPath, "ping", nil)
+	}()
+	if !capUTF8.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to reject invalid UTF-8 bytes in golden vector file")
 	}
 }
 

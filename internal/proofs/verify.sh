@@ -304,7 +304,7 @@ $extra_code
           errs := s!"theorem {cname} ({src}) uses disallowed axiom {ax}" :: errs
       let hasRange := (← Lean.findDeclarationRanges? cname).isSome
       let userName :=
-        if !isPrivateName cname && !cname.isInternal && !cname.hasMacroScopes && hasRange then
+        if !isPrivateName cname && !cname.hasMacroScopes && hasRange then
           some cname.toString
         else
           none
@@ -617,21 +617,22 @@ if ! grep -q "TreeDBProofs.unaudited_after_end" "$NEG5_ERR"; then
 fi
 echo "    Negative control 5 passed (TreeDBProofs.unaudited_after_end caught as missing #print axioms)"
 
-echo "==> Running automated negative control 6: unaudited user theorem named eq_replay must fail"
+echo "==> Running automated negative control 6: unaudited user theorems named eq_replay and _replay must fail"
 NEG6_THMS="$TMP_DIR/neg6_thms.txt"
 run_elaborated_env_audit "local" "$NEG6_THMS" "namespace TreeDBProofs
 theorem eq_replay : True := trivial
+theorem _replay : True := trivial
 end TreeDBProofs" >/dev/null
 NEG6_ERR="$TMP_DIR/neg6.err"
 if parse_and_check_axioms "full" "$NEG6_THMS" "$AXIOMS_OUT" 1 >/dev/null 2>"$NEG6_ERR"; then
-  echo "ERROR: negative control 6 failed — missing #print axioms for TreeDBProofs.eq_replay was not caught" >&2
+  echo "ERROR: negative control 6 failed — missing #print axioms for eq_replay/_replay was not caught" >&2
   exit 1
 fi
-if ! grep -q "TreeDBProofs.eq_replay" "$NEG6_ERR"; then
-  echo "ERROR: negative control 6 failed without naming TreeDBProofs.eq_replay:" >&2
+if ! grep -q "TreeDBProofs.eq_replay" "$NEG6_ERR" || ! grep -q "TreeDBProofs._replay" "$NEG6_ERR"; then
+  echo "ERROR: negative control 6 failed without naming both TreeDBProofs.eq_replay and TreeDBProofs._replay:" >&2
   cat "$NEG6_ERR" >&2
   exit 1
 fi
-echo "    Negative control 6 passed (TreeDBProofs.eq_replay caught as missing #print axioms)"
+echo "    Negative control 6 passed (TreeDBProofs.eq_replay and TreeDBProofs._replay caught as missing #print axioms)"
 
 echo "==> All Lean proof verification checks passed!"

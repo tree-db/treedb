@@ -8,12 +8,12 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 type cowReadAllocation struct {
@@ -933,6 +933,28 @@ func (w *cowReadWorkspace) appendInspectedAndCache(f *valuelog.File, ptr page.Va
 		decode = codec.decode
 	}
 	return f.AppendCOWRecordFromInputAndCache(ptr, shape, recordInput, fromMmap, input, raw, dst, decode)
+}
+
+func (w *cowReadWorkspace) readInspectedGroupedAndPin(
+	f *valuelog.File,
+	ptr page.ValuePtr,
+	shape valuelog.COWRecordShape,
+	recordInput []byte,
+	fromMmap bool,
+	independent *cowCacheDictionaryRead,
+	checkShape func(valuelog.COWRecordShape) bool,
+	admitDetached func(capBytes uint64) bool,
+	dst *valuelog.VerifiedCOWGroupedFramePin,
+) ([]byte, bool, error) {
+	input, raw, codec, err := w.prepareRead(shape, 0, independent)
+	if err != nil {
+		return nil, false, err
+	}
+	var decode valuelog.COWDecodeFunc
+	if codec != nil {
+		decode = codec.decode
+	}
+	return f.ReadCOWGroupedFrameFromInputAndPin(ptr, shape, recordInput, fromMmap, input, raw, decode, checkShape, admitDetached, dst)
 }
 
 func (w *cowReadWorkspace) readLeaf(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {

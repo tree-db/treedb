@@ -6,13 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"math"
 	"strings"
 	"unsafe"
 
-	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/commitlog"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commitlog"
 )
 
 // BSONSetField describes one top-level BSON field assignment for UpdateBSONSet.
@@ -23,14 +24,30 @@ type BSONSetField struct {
 	Value bson.RawValue
 }
 
-// BSONSetUpdateSpec is an immutable, pre-validated BSON $set field
-// specification produced by PrepareBSONSetUpdateSpec. Passing it on
-// BSONSetUpdateBatchItem lets concurrent callers run field-key, BSON raw-value,
-// and duplicate-key validation off the serialized batch combiner path.
+type bsonIncFieldOp struct {
+	isInc      bool
+	incInt64   int64
+	incFloat64 float64
+}
+
+var (
+	// ErrBSONIncInvalidTarget is returned when a structured BSON $inc targets a
+	// non-numeric or null field.
+	ErrBSONIncInvalidTarget = errors.New("collections: BSON $inc target must be numeric and not null")
+	// ErrBSONIncOverflow is returned when a structured BSON $inc overflows int64.
+	ErrBSONIncOverflow = errors.New("collections: BSON $inc overflow")
+)
+
+// BSONSetUpdateSpec is an immutable, pre-validated BSON $set/$inc field
+// specification produced by PrepareBSONSetUpdateSpec or
+// PrepareBSONSetIncUpdateSpec. Passing it on BSONSetUpdateBatchItem lets
+// concurrent callers run field-key, BSON raw-value, and duplicate-key
+// validation off the serialized batch combiner path.
 // Callers must not mutate the underlying fields slice or RawValue byte slices
 // until the update call returns.
 type BSONSetUpdateSpec struct {
 	fields       []BSONSetField
+	incOps       []bsonIncFieldOp
 	fieldIndexes map[string]int
 	prepared     bool
 }
@@ -47,6 +64,63 @@ func PrepareBSONSetUpdateSpec(fields []BSONSetField) (BSONSetUpdateSpec, error) 
 	}
 	return BSONSetUpdateSpec{
 		fields:       u.fields,
+		fieldIndexes: u.fieldIndexes,
+		prepared:     true,
+	}, nil
+}
+
+// PrepareBSONSetIncUpdateSpec validates top-level BSON $set and $inc fields
+// (which must be disjoint; $inc values must be int32, int64, or double) and
+// returns a pre-validated spec usable with BSONSetUpdateBatchItem (with
+// Fields left nil so effectiveFields uses Spec.Fields).
+func PrepareBSONSetIncUpdateSpec(setFields, incFields []BSONSetField) (BSONSetUpdateSpec, error) {
+	if len(incFields) == 0 {
+		return PrepareBSONSetUpdateSpec(setFields)
+	}
+	total := len(setFields) + len(incFields)
+	combined := make([]BSONSetField, 0, total)
+	incOps := make([]bsonIncFieldOp, 0, total)
+	for _, f := range setFields {
+		combined = append(combined, f)
+		incOps = append(incOps, bsonIncFieldOp{})
+	}
+	for _, f := range incFields {
+		var op bsonIncFieldOp
+		op.isInc = true
+		switch f.Value.Type {
+		case bson.TypeInt32:
+			n, ok := f.Value.Int32OK()
+			if !ok {
+				return BSONSetUpdateSpec{}, fmt.Errorf("collections: BSON $inc field %q value: invalid int32", f.Key)
+			}
+			op.incInt64 = int64(n)
+			op.incFloat64 = float64(n)
+		case bson.TypeInt64:
+			n, ok := f.Value.Int64OK()
+			if !ok {
+				return BSONSetUpdateSpec{}, fmt.Errorf("collections: BSON $inc field %q value: invalid int64", f.Key)
+			}
+			op.incInt64 = n
+			op.incFloat64 = float64(n)
+		case bson.TypeDouble:
+			d, ok := f.Value.DoubleOK()
+			if !ok {
+				return BSONSetUpdateSpec{}, fmt.Errorf("collections: BSON $inc field %q value: invalid double", f.Key)
+			}
+			op.incFloat64 = d
+		default:
+			return BSONSetUpdateSpec{}, fmt.Errorf("collections: BSON $inc field %q value: unsupported type %s", f.Key, f.Value.Type)
+		}
+		combined = append(combined, f)
+		incOps = append(incOps, op)
+	}
+	u, err := newBSONSetUpdate(combined)
+	if err != nil {
+		return BSONSetUpdateSpec{}, err
+	}
+	return BSONSetUpdateSpec{
+		fields:       u.fields,
+		incOps:       incOps,
 		fieldIndexes: u.fieldIndexes,
 		prepared:     true,
 	}, nil
@@ -111,10 +185,11 @@ func resolveBSONSetUpdate(item BSONSetUpdateBatchItem) (bsonSetUpdate, error) {
 		if item.Fields == nil {
 			return bsonSetUpdate{
 				fields:       item.Spec.fields,
+				incOps:       item.Spec.incOps,
 				fieldIndexes: item.Spec.fieldIndexes,
 			}, nil
 		}
-		if len(item.Fields) == len(item.Spec.fields) && unsafe.SliceData(item.Fields) == unsafe.SliceData(item.Spec.fields) {
+		if len(item.Spec.incOps) == 0 && len(item.Fields) == len(item.Spec.fields) && unsafe.SliceData(item.Fields) == unsafe.SliceData(item.Spec.fields) {
 			return bsonSetUpdate{
 				fields:       item.Spec.fields,
 				fieldIndexes: item.Spec.fieldIndexes,
@@ -126,7 +201,66 @@ func resolveBSONSetUpdate(item BSONSetUpdateBatchItem) (bsonSetUpdate, error) {
 
 type bsonSetUpdate struct {
 	fields       []BSONSetField
+	incOps       []bsonIncFieldOp
 	fieldIndexes map[string]int
+}
+
+func (u bsonSetUpdate) hasInc() bool {
+	return len(u.incOps) != 0
+}
+
+func bsonSetIncrement(curType bsoncore.Type, curVal []byte, deltaType bson.Type, incInt64 int64, incFloat64 float64, buf *[8]byte) (bsoncore.Type, []byte, bool, error) {
+	if curType != bsoncore.TypeInt32 && curType != bsoncore.TypeInt64 && curType != bsoncore.TypeDouble {
+		return 0, nil, false, ErrBSONIncInvalidTarget
+	}
+	if curType == bsoncore.TypeDouble || deltaType == bson.TypeDouble {
+		var a float64
+		switch curType {
+		case bsoncore.TypeDouble:
+			if len(curVal) != 8 {
+				return 0, nil, false, ErrBSONIncInvalidTarget
+			}
+			a = math.Float64frombits(binary.LittleEndian.Uint64(curVal))
+		case bsoncore.TypeInt64:
+			if len(curVal) != 8 {
+				return 0, nil, false, ErrBSONIncInvalidTarget
+			}
+			a = float64(int64(binary.LittleEndian.Uint64(curVal)))
+		default:
+			if len(curVal) != 4 {
+				return 0, nil, false, ErrBSONIncInvalidTarget
+			}
+			a = float64(int32(binary.LittleEndian.Uint32(curVal)))
+		}
+		binary.LittleEndian.PutUint64(buf[:8], math.Float64bits(a+incFloat64))
+		changed := curType != bsoncore.TypeDouble || !bytes.Equal(curVal, buf[:8])
+		return bsoncore.TypeDouble, buf[:8], changed, nil
+	}
+	var a int64
+	if curType == bsoncore.TypeInt64 {
+		if len(curVal) != 8 {
+			return 0, nil, false, ErrBSONIncInvalidTarget
+		}
+		a = int64(binary.LittleEndian.Uint64(curVal))
+	} else {
+		if len(curVal) != 4 {
+			return 0, nil, false, ErrBSONIncInvalidTarget
+		}
+		a = int64(int32(binary.LittleEndian.Uint32(curVal)))
+	}
+	b := incInt64
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, nil, false, ErrBSONIncOverflow
+	}
+	sum := a + b
+	if curType == bsoncore.TypeInt32 && deltaType == bson.TypeInt32 && sum >= math.MinInt32 && sum <= math.MaxInt32 {
+		binary.LittleEndian.PutUint32(buf[:4], uint32(int32(sum)))
+		changed := !bytes.Equal(curVal, buf[:4])
+		return bsoncore.TypeInt32, buf[:4], changed, nil
+	}
+	binary.LittleEndian.PutUint64(buf[:8], uint64(sum))
+	changed := curType != bsoncore.TypeInt64 || !bytes.Equal(curVal, buf[:8])
+	return bsoncore.TypeInt64, buf[:8], changed, nil
 }
 
 var errBSONSetRequiresBSONFormat = errors.New("collections: BSON $set update requires BSON document format")
@@ -567,6 +701,44 @@ func prepareBSONSetUpdateBatchItems(items []BSONSetUpdateBatchItem) ([]updateBat
 	return out, nil
 }
 
+// validateSharedBSONSetUpdateSpec checks whether every item in a strictly
+// ascending unique batch shares the exact same pre-validated Spec. When true,
+// callers can skip allocating a per-item []bsonSetUpdate slice.
+func validateSharedBSONSetUpdateSpec(items []BSONSetUpdateBatchItem) (bsonSetUpdate, bool, error) {
+	n := len(items)
+	if n == 0 || !items[0].Spec.prepared || items[0].Fields != nil {
+		return bsonSetUpdate{}, false, nil
+	}
+	baseFieldsPtr := unsafe.SliceData(items[0].Spec.fields)
+	baseFieldsLen := len(items[0].Spec.fields)
+	baseIncPtr := unsafe.SliceData(items[0].Spec.incOps)
+	baseIncLen := len(items[0].Spec.incOps)
+	for i := 0; i < n; i++ {
+		if len(items[i].DocumentID) == 0 {
+			return bsonSetUpdate{}, false, fmt.Errorf("collections: document id cannot be empty at index %d", i)
+		}
+		if i > 0 {
+			c := bytes.Compare(items[i-1].DocumentID, items[i].DocumentID)
+			if c == 0 {
+				return bsonSetUpdate{}, false, fmt.Errorf("%w at index %d", ErrDuplicateDocumentID, i)
+			}
+			if c > 0 {
+				return bsonSetUpdate{}, false, nil
+			}
+		}
+		if !items[i].Spec.prepared || items[i].Fields != nil ||
+			len(items[i].Spec.fields) != baseFieldsLen || unsafe.SliceData(items[i].Spec.fields) != baseFieldsPtr ||
+			len(items[i].Spec.incOps) != baseIncLen || unsafe.SliceData(items[i].Spec.incOps) != baseIncPtr {
+			return bsonSetUpdate{}, false, nil
+		}
+	}
+	return bsonSetUpdate{
+		fields:       items[0].Spec.fields,
+		incOps:       items[0].Spec.incOps,
+		fieldIndexes: items[0].Spec.fieldIndexes,
+	}, true, nil
+}
+
 func prepareBSONSetUpdateSpecsInto(items []BSONSetUpdateBatchItem, dst []bsonSetUpdate) ([]bsonSetUpdate, error) {
 	n := len(items)
 	if cap(dst) < n {
@@ -968,8 +1140,25 @@ func (u bsonSetUpdate) appendReplacementNoSameShape(dst, current []byte) (return
 		}
 		used[replacementFieldIndex] = true
 		field := u.fields[replacementFieldIndex]
-		value := field.Value
-		if elemType == bsoncore.Type(value.Type) && bytes.Equal(valData, value.Value) {
+		var (
+			nextType     bsoncore.Type
+			nextVal      []byte
+			fieldChanged bool
+			incBuf       [8]byte
+		)
+		if len(u.incOps) > replacementFieldIndex && u.incOps[replacementFieldIndex].isInc {
+			op := u.incOps[replacementFieldIndex]
+			var incErr error
+			nextType, nextVal, fieldChanged, incErr = bsonSetIncrement(elemType, valData, field.Value.Type, op.incInt64, op.incFloat64, &incBuf)
+			if incErr != nil {
+				return resetDst(), nil, false, incErr
+			}
+		} else {
+			nextType = bsoncore.Type(field.Value.Type)
+			nextVal = field.Value.Value
+			fieldChanged = elemType != nextType || !bytes.Equal(valData, nextVal)
+		}
+		if !fieldChanged {
 			if changed {
 				out = append(out, elem...)
 			}
@@ -979,8 +1168,8 @@ func (u bsonSetUpdate) appendReplacementNoSameShape(dst, current []byte) (return
 			initOut(elemStart)
 		}
 		out = bsoncore.AppendValueElement(out, field.Key, bsoncore.Value{
-			Type: bsoncore.Type(value.Type),
-			Data: value.Value,
+			Type: nextType,
+			Data: nextVal,
 		})
 	}
 	for i, field := range u.fields {
@@ -1009,29 +1198,33 @@ func (u bsonSetUpdate) appendReplacementNoSameShape(dst, current []byte) (return
 	return raw, raw[start:len(raw):len(raw)], true, nil
 }
 
-// patchSameShapeInPlace mutates current in place when every $set field already
-// exists in current with the exact same BSON type and byte length. Callers MUST
-// exclusively own current and must not retain any immutable alias to it.
+// patchSameShapeInPlace mutates current in place when every $set/$inc field
+// already exists in current with the exact same BSON type and byte length.
+// Callers MUST exclusively own current and must not retain any immutable alias
+// to it.
 func (u bsonSetUpdate) patchSameShapeInPlace(current []byte) (changed bool, ok bool) {
-	changed, ok, _ = u.patchSameShapeOrDetectPureAppend(current)
+	changed, ok, _, err := u.patchSameShapeOrDetectPureAppend(current)
+	if err != nil {
+		return false, false
+	}
 	return changed, ok
 }
 
-// patchSameShapeOrDetectPureAppend mutates current in place when every $set
-// field already exists in current with the exact same BSON type and byte
-// length. When current is a validated BSON document and none of u.fields exist
-// in it, it returns pureAppend=true (without mutating current) so callers can
-// append the new fields directly without rescanning current.
-func (u bsonSetUpdate) patchSameShapeOrDetectPureAppend(current []byte) (changed bool, ok bool, pureAppend bool) {
+// patchSameShapeOrDetectPureAppend mutates current in place when every
+// $set/$inc field already exists in current with the exact same BSON type and
+// byte length. When current is a validated BSON document and none of u.fields
+// exist in it, it returns pureAppend=true (without mutating current) so callers
+// can append the new fields directly without rescanning current.
+func (u bsonSetUpdate) patchSameShapeOrDetectPureAppend(current []byte) (changed bool, ok bool, pureAppend bool, err error) {
 	if len(u.fields) == 0 {
-		return false, true, false
+		return false, true, false, nil
 	}
 	if len(current) < 5 {
-		return false, false, false
+		return false, false, false, nil
 	}
 	docEnd := int(int32(binary.LittleEndian.Uint32(current[:4])))
 	if docEnd < 5 || docEnd > len(current) || current[docEnd-1] != 0x00 {
-		return false, false, false
+		return false, false, false, nil
 	}
 	var usedInline [8]bool
 	used := usedInline[:]
@@ -1043,17 +1236,20 @@ func (u bsonSetUpdate) patchSameShapeOrDetectPureAppend(current []byte) (changed
 	type sameShapePatch struct {
 		offset   int
 		fieldIdx int
+		valLen   uint8
+		valBuf   [8]byte
 	}
 	var patchesInline [8]sameShapePatch
 	patchCount := 0
 	patchesOverflow := false
 	anyUsed := false
+	hasInc := len(u.incOps) != 0
 	remaining := current[4:docEnd]
 	for len(remaining) > 1 {
 		elemStart := docEnd - len(remaining)
 		elemType, elemKey, valData, elemLen, elemOK := nextBSONElement(remaining)
 		if !elemOK {
-			return false, false, false
+			return false, false, false, nil
 		}
 		remaining = remaining[elemLen:]
 		fieldIdx := u.fieldIndexBytes(elemKey)
@@ -1063,15 +1259,40 @@ func (u bsonSetUpdate) patchSameShapeOrDetectPureAppend(current []byte) (changed
 		used[fieldIdx] = true
 		anyUsed = true
 		field := u.fields[fieldIdx]
-		if elemType == bsoncore.Type(field.Value.Type) && bytes.Equal(valData, field.Value.Value) {
+		var (
+			nextType     bsoncore.Type
+			nextVal      []byte
+			fieldChanged bool
+			incBuf       [8]byte
+			useInlineBuf bool
+		)
+		if hasInc && u.incOps[fieldIdx].isInc {
+			op := u.incOps[fieldIdx]
+			var incErr error
+			nextType, nextVal, fieldChanged, incErr = bsonSetIncrement(elemType, valData, field.Value.Type, op.incInt64, op.incFloat64, &incBuf)
+			if incErr != nil {
+				return false, false, false, incErr
+			}
+			useInlineBuf = true
+		} else {
+			nextType = bsoncore.Type(field.Value.Type)
+			nextVal = field.Value.Value
+			fieldChanged = elemType != nextType || !bytes.Equal(valData, nextVal)
+		}
+		if !fieldChanged {
 			continue
 		}
-		if elemType != bsoncore.Type(field.Value.Type) || len(valData) != len(field.Value.Value) {
-			return false, false, false
+		if elemType != nextType || len(valData) != len(nextVal) {
+			return false, false, false, nil
 		}
 		valueOffset := elemStart + elemLen - len(valData)
 		if patchCount < len(patchesInline) {
-			patchesInline[patchCount] = sameShapePatch{offset: valueOffset, fieldIdx: fieldIdx}
+			p := sameShapePatch{offset: valueOffset, fieldIdx: fieldIdx}
+			if useInlineBuf {
+				p.valLen = uint8(len(nextVal))
+				copy(p.valBuf[:], nextVal)
+			}
+			patchesInline[patchCount] = p
 			patchCount++
 		} else {
 			patchesOverflow = true
@@ -1079,24 +1300,28 @@ func (u bsonSetUpdate) patchSameShapeOrDetectPureAppend(current []byte) (changed
 		changed = true
 	}
 	if len(remaining) != 1 || remaining[0] != 0x00 {
-		return false, false, false
+		return false, false, false, nil
 	}
 	if !anyUsed {
-		return false, false, true
+		return false, false, true, nil
 	}
 	for _, fieldUsed := range used {
 		if !fieldUsed {
-			return false, false, false
+			return false, false, false, nil
 		}
 	}
 	if !changed {
-		return false, true, false
+		return false, true, false, nil
 	}
 	if !patchesOverflow {
 		for i := 0; i < patchCount; i++ {
-			p := patchesInline[i]
-			val := u.fields[p.fieldIdx].Value.Value
-			copy(current[p.offset:p.offset+len(val)], val)
+			p := &patchesInline[i]
+			if p.valLen != 0 {
+				copy(current[p.offset:p.offset+int(p.valLen)], p.valBuf[:p.valLen])
+			} else {
+				val := u.fields[p.fieldIdx].Value.Value
+				copy(current[p.offset:p.offset+len(val)], val)
+			}
 		}
 	} else {
 		remaining = current[4:docEnd]
@@ -1109,14 +1334,28 @@ func (u bsonSetUpdate) patchSameShapeOrDetectPureAppend(current []byte) (changed
 				continue
 			}
 			field := u.fields[fieldIdx]
-			if elemType == bsoncore.Type(field.Value.Type) && bytes.Equal(valData, field.Value.Value) {
+			var (
+				nextType     bsoncore.Type
+				nextVal      []byte
+				fieldChanged bool
+				incBuf       [8]byte
+			)
+			if hasInc && u.incOps[fieldIdx].isInc {
+				op := u.incOps[fieldIdx]
+				nextType, nextVal, fieldChanged, _ = bsonSetIncrement(elemType, valData, field.Value.Type, op.incInt64, op.incFloat64, &incBuf)
+			} else {
+				nextType = bsoncore.Type(field.Value.Type)
+				nextVal = field.Value.Value
+				fieldChanged = elemType != nextType || !bytes.Equal(valData, nextVal)
+			}
+			if !fieldChanged {
 				continue
 			}
 			valueOffset := elemStart + elemLen - len(valData)
-			copy(current[valueOffset:valueOffset+len(field.Value.Value)], field.Value.Value)
+			copy(current[valueOffset:valueOffset+len(nextVal)], nextVal)
 		}
 	}
-	return true, true, false
+	return true, true, false, nil
 }
 
 // appendPureAppendReplacementWithCapHint builds a replacement document for a
@@ -1166,10 +1405,13 @@ func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned
 	type sameShapePatch struct {
 		offset   int
 		fieldIdx int
+		valLen   uint8
+		valBuf   [8]byte
 	}
 	var patchesInline [8]sameShapePatch
 	patchCount := 0
 	patchesOverflow := false
+	hasInc := len(u.incOps) != 0
 	remaining := current[4:docEnd]
 	for len(remaining) > 1 {
 		elemStart := docEnd - len(remaining)
@@ -1184,15 +1426,40 @@ func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned
 		}
 		used[fieldIdx] = true
 		field := u.fields[fieldIdx]
-		if elemType == bsoncore.Type(field.Value.Type) && bytes.Equal(valData, field.Value.Value) {
+		var (
+			nextType     bsoncore.Type
+			nextVal      []byte
+			fieldChanged bool
+			incBuf       [8]byte
+			useInlineBuf bool
+		)
+		if hasInc && u.incOps[fieldIdx].isInc {
+			op := u.incOps[fieldIdx]
+			var incErr error
+			nextType, nextVal, fieldChanged, incErr = bsonSetIncrement(elemType, valData, field.Value.Type, op.incInt64, op.incFloat64, &incBuf)
+			if incErr != nil {
+				return dst[:start], nil, false, false, incErr
+			}
+			useInlineBuf = true
+		} else {
+			nextType = bsoncore.Type(field.Value.Type)
+			nextVal = field.Value.Value
+			fieldChanged = elemType != nextType || !bytes.Equal(valData, nextVal)
+		}
+		if !fieldChanged {
 			continue
 		}
-		if elemType != bsoncore.Type(field.Value.Type) || len(valData) != len(field.Value.Value) {
+		if elemType != nextType || len(valData) != len(nextVal) {
 			return dst[:start], nil, false, false, nil
 		}
 		valueOffset := elemStart + elemLen - len(valData)
 		if patchCount < len(patchesInline) {
-			patchesInline[patchCount] = sameShapePatch{offset: valueOffset, fieldIdx: fieldIdx}
+			p := sameShapePatch{offset: valueOffset, fieldIdx: fieldIdx}
+			if useInlineBuf {
+				p.valLen = uint8(len(nextVal))
+				copy(p.valBuf[:], nextVal)
+			}
+			patchesInline[patchCount] = p
 			patchCount++
 		} else {
 			patchesOverflow = true
@@ -1213,9 +1480,13 @@ func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned
 	out := append(dst, current[:docEnd]...)
 	if !patchesOverflow {
 		for i := 0; i < patchCount; i++ {
-			p := patchesInline[i]
-			val := u.fields[p.fieldIdx].Value.Value
-			copy(out[start+p.offset:start+p.offset+len(val)], val)
+			p := &patchesInline[i]
+			if p.valLen != 0 {
+				copy(out[start+p.offset:start+p.offset+int(p.valLen)], p.valBuf[:p.valLen])
+			} else {
+				val := u.fields[p.fieldIdx].Value.Value
+				copy(out[start+p.offset:start+p.offset+len(val)], val)
+			}
 		}
 	} else {
 		remaining = current[4:docEnd]
@@ -1228,11 +1499,25 @@ func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned
 				continue
 			}
 			field := u.fields[fieldIdx]
-			if elemType == bsoncore.Type(field.Value.Type) && bytes.Equal(valData, field.Value.Value) {
+			var (
+				nextType     bsoncore.Type
+				nextVal      []byte
+				fieldChanged bool
+				incBuf       [8]byte
+			)
+			if hasInc && u.incOps[fieldIdx].isInc {
+				op := u.incOps[fieldIdx]
+				nextType, nextVal, fieldChanged, _ = bsonSetIncrement(elemType, valData, field.Value.Type, op.incInt64, op.incFloat64, &incBuf)
+			} else {
+				nextType = bsoncore.Type(field.Value.Type)
+				nextVal = field.Value.Value
+				fieldChanged = elemType != nextType || !bytes.Equal(valData, nextVal)
+			}
+			if !fieldChanged {
 				continue
 			}
 			valueOffset := elemStart + elemLen - len(valData)
-			copy(out[start+valueOffset:start+valueOffset+len(field.Value.Value)], field.Value.Value)
+			copy(out[start+valueOffset:start+valueOffset+len(nextVal)], nextVal)
 		}
 	}
 	return out, out[start:len(out):len(out)], true, true, nil
@@ -1257,8 +1542,7 @@ func callBSONSetUpdatePatchInPlaceOrPureAppend(update bsonSetUpdate, current []b
 			err = collectionUpdatePanicError("structured", recovered)
 		}
 	}()
-	modified, sameShape, pureAppend = update.patchSameShapeOrDetectPureAppend(current)
-	return modified, sameShape, pureAppend, nil
+	return update.patchSameShapeOrDetectPureAppend(current)
 }
 
 func callBSONSetUpdatePatchInPlace(update bsonSetUpdate, current []byte) (modified bool, sameShape bool, err error) {

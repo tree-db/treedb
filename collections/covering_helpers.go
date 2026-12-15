@@ -13,14 +13,14 @@ import (
 	"unsafe"
 
 	"github.com/buger/jsonparser"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // CountOptions configures Collection.CountDocuments.
@@ -1877,12 +1877,19 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 			operationErr = errors.Join(operationErr, physical.close())
 			cursor, start, curEnd, valueScratch, reverseScratch = nil, nil, nil, nil, nil
 		}()
+		var groupedCursor lazyGroupedScanCursor
+		defer groupedCursor.close()
 		admit := func(n uint64) error {
 			if n > ^uint64(0)-charge {
 				return memtable.ErrCOWCapacity
 			}
 			if err := lease.Resize(charge + n); err != nil {
-				return err
+				if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+					err = lease.Resize(charge + n)
+				}
+				if err != nil {
+					return err
+				}
 			}
 			charge += n
 			return nil
@@ -1891,6 +1898,10 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 		typed := nativeTypedMeta(r.meta)
 		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
 		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
+		physicalValCursorOpener, hasValCursor := r.capture.(nativePhysicalGroupedValueCursorOpener)
+		if hasValCursor && !reconstruct {
+			groupedCursor.opener = physicalValCursorOpener
+		}
 		scanned := 0
 		forward := false
 		doneReverse := false
@@ -1944,24 +1955,43 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 			if !handled {
 				if !reconstruct {
 					if entry.Flags&node.FlagPointer != 0 {
-						if hasValInto {
+						borrowedOK := false
+						if groupedCursor.opener != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
 							var val []byte
-							val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+							val, borrowedOK, err = groupedCursor.borrow(entry.ValuePtr)
 							if err != nil {
 								return false, err
 							}
-							if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
-								if err := admit(newCharge - valueScratchCharge); err != nil {
+							if borrowedOK {
+								doc = val
+							}
+						}
+						if !borrowedOK {
+							if hasValInto {
+								var val []byte
+								val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+								}
+								if err != nil {
 									return false, err
 								}
-								valueScratchCharge = newCharge
-							}
-							valueScratch = val
-							doc = val
-						} else {
-							doc, err = r.readValue(entry.ValuePtr, nil)
-							if err != nil {
-								return false, err
+								if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+									if err := admit(newCharge - valueScratchCharge); err != nil {
+										return false, err
+									}
+									valueScratchCharge = newCharge
+								}
+								valueScratch = val
+								doc = val
+							} else {
+								doc, err = r.readValue(entry.ValuePtr, nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									doc, err = r.readValue(entry.ValuePtr, nil)
+								}
+								if err != nil {
+									return false, err
+								}
 							}
 						}
 					} else {

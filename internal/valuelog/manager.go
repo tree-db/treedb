@@ -782,6 +782,20 @@ func (f *File) groupedFrameCacheStoreCOWVerified(start int64, shape COWRecordSha
 	return stored
 }
 
+func (f *File) groupedFrameCacheStoreCOWVerifiedAndPin(start int64, shape COWRecordShape, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) (bool, *groupedFrameCache, *groupedFrameRawBuf, COWReadLimits) {
+	if f == nil || f.closed.Load() || f.IsZombie.Load() {
+		return false, nil, nil, COWReadLimits{}
+	}
+	cache := f.ensureGroupedFrameCache()
+	stored, buf, cowLimits := cache.storeCOWVerifiedAndPin(start, shape, offsets, raw, pooled)
+	if stored && (f.closed.Load() || f.IsZombie.Load() || f.groupedFrameCache.Load() != cache) {
+		// cache.clear() drops the cache slot's reference; when buf != nil, the
+		// caller still owns its independent pin (refs >= 1) until Release().
+		cache.clear()
+	}
+	return stored, cache, buf, cowLimits
+}
+
 // BorrowVerifiedCOWGroupedValueCached invokes fn with a pin-scoped borrowed
 // slice of a verified COW grouped value from this pinned segment's decoded
 // grouped-frame cache when its COW certificate satisfies ptr, limits
@@ -808,6 +822,40 @@ func (f *File) BorrowVerifiedCOWGroupedValueCached(
 		return false, nil
 	}
 	return cache.readCOWVerifiedBorrowed(ptr, limits, checkShape, fn)
+}
+
+// PinVerifiedCOWGroupedFrameCached resolves ptr from this pinned segment's
+// decoded grouped-frame cache into cursor-local dst, retaining a single buffer
+// pin across subsequent records in the same (FileID, Offset) frame.
+//
+// matched=true, hit=false reports that the frame is cached but rejected by
+// policy/template/compact-leaf checks so the caller should fall back without
+// re-decoding the frame. Callers MUST call dst.Release() when done.
+func (f *File) PinVerifiedCOWGroupedFrameCached(
+	ptr page.ValuePtr,
+	limits COWReadLimits,
+	checkShape func(COWRecordShape) bool,
+	dst *VerifiedCOWGroupedFramePin,
+) (val []byte, matched bool, hit bool) {
+	if dst == nil {
+		return nil, false, false
+	}
+	if dst.Match(ptr) {
+		v, ok := dst.Value(ptr, limits, checkShape)
+		return v, true, ok
+	}
+	dst.Release()
+	if f == nil || f.ID != ptr.FileID || !page.ValuePtrIsGrouped(ptr) || f.closed.Load() {
+		return nil, false, false
+	}
+	cache := f.groupedFrameCache.Load()
+	if cache == nil {
+		return nil, false, false
+	}
+	if err := f.cowCheckReadSource(ptr, limits, false); err != nil {
+		return nil, false, false
+	}
+	return cache.pinFrameCOWVerified(ptr, limits, checkShape, dst)
 }
 
 func (f *File) groupedFrameCacheStats() (hits, misses uint64, entries, capacity int) {

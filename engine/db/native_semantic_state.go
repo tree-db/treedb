@@ -410,6 +410,17 @@ func (db *DB) CaptureNativeSemanticState() (NativeSemanticCapture, error) {
 	return db.nativeSemanticBridge.CaptureNativeCut()
 }
 
+// NativeGroupedValueCursor holds a bounded cursor-local table of pinned decoded
+// grouped value-log frames across consecutive borrowed reads sharing
+// (FileID, Offset). Slices returned by BorrowGroupedValue remain valid only
+// until the next BorrowGroupedValue call on the same cursor or Close, and must
+// not be mutated or retained. Callers must always call Close before returning
+// or closing the owning capture/cut.
+type NativeGroupedValueCursor interface {
+	BorrowGroupedValue(ptr page.ValuePtr) (val []byte, ok bool, err error)
+	Close()
+}
+
 // NativeSemanticBorrowedCut borrows an already-admitted live cut directly for
 // one-shot point reads without allocating a NativeSemanticCapture wrapper or
 // acquiring a COWBudget external lease. Callers must call Release exactly once

@@ -11,10 +11,10 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
 )
 
@@ -943,6 +943,7 @@ func nativeParRunRanges(
 
 	readLeaf := nativeParReadLeafFunc(capture, snap)
 	physicalValInto, hasValInto := capture.(nativePhysicalValueIntoReader)
+	physicalValCursorOpener, hasValCursor := capture.(nativePhysicalGroupedValueCursorOpener)
 	physicalVal, _ := capture.(backenddb.NativePhysicalValueReader)
 
 	scanCtx, cancel := context.WithCancel(ctx)
@@ -978,6 +979,10 @@ func nativeParRunRanges(
 			charge := initialCharge
 			valueScratchCharge := initialValueScratchCharge
 			valueScratch := make([]byte, 0, initialValueScratchCap)
+			var groupedCursor lazyGroupedScanCursor
+			if hasValCursor {
+				groupedCursor.opener = physicalValCursorOpener
+			}
 
 			closeCur := func() error {
 				if curIt == nil {
@@ -990,6 +995,7 @@ func nativeParRunRanges(
 				return err
 			}
 			defer func() {
+				groupedCursor.close()
 				if err := closeCur(); err != nil {
 					recordErr(err)
 				}
@@ -1009,7 +1015,12 @@ func nativeParRunRanges(
 					return memtable.ErrCOWCapacity
 				}
 				if err := lease.Resize(charge + delta); err != nil {
-					return err
+					if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+						err = lease.Resize(charge + delta)
+					}
+					if err != nil {
+						return err
+					}
 				}
 				charge += delta
 				return nil
@@ -1084,28 +1095,48 @@ func nativeParRunRanges(
 						recID := curIt.UnsafeKey()
 						var doc []byte
 						if flags&node.FlagPointer != 0 {
-							if hasValInto {
-								val, err := physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+							borrowedOK := false
+							if groupedCursor.opener != nil && page.ValuePtrIsGrouped(ptr) {
+								val, ok, err := groupedCursor.borrow(ptr)
 								if err != nil {
 									_ = closeCur()
 									return BorrowedDocumentRecord{}, false, err
 								}
-								if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
-									if err := admit(newCharge - valueScratchCharge); err != nil {
+								if ok {
+									doc = val
+									borrowedOK = true
+								}
+							}
+							if !borrowedOK {
+								if hasValInto {
+									val, err := physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+									if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+										val, err = physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+									}
+									if err != nil {
 										_ = closeCur()
 										return BorrowedDocumentRecord{}, false, err
 									}
-									valueScratchCharge = newCharge
+									if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+										if err := admit(newCharge - valueScratchCharge); err != nil {
+											_ = closeCur()
+											return BorrowedDocumentRecord{}, false, err
+										}
+										valueScratchCharge = newCharge
+									}
+									valueScratch = val
+									doc = val
+								} else {
+									val, err := physicalVal.NativeValueAtPointer(ptr, nil)
+									if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+										val, err = physicalVal.NativeValueAtPointer(ptr, nil)
+									}
+									if err != nil {
+										_ = closeCur()
+										return BorrowedDocumentRecord{}, false, err
+									}
+									doc = val
 								}
-								valueScratch = val
-								doc = val
-							} else {
-								val, err := physicalVal.NativeValueAtPointer(ptr, nil)
-								if err != nil {
-									_ = closeCur()
-									return BorrowedDocumentRecord{}, false, err
-								}
-								doc = val
 							}
 						} else {
 							doc = value
@@ -1360,6 +1391,7 @@ func nativeParRunPartitions(
 
 	readLeaf := nativeParReadLeafFunc(capture, snap)
 	physicalValInto, hasValInto := capture.(nativePhysicalValueIntoReader)
+	physicalValCursorOpener, hasValCursor := capture.(nativePhysicalGroupedValueCursorOpener)
 	physicalVal, _ := capture.(backenddb.NativePhysicalValueReader)
 
 	scanCtx, cancel := context.WithCancel(ctx)
@@ -1397,9 +1429,14 @@ func nativeParRunPartitions(
 		charge := initialCharge
 		valueScratchCharge := initialValueScratchCharge
 		valueScratch := make([]byte, 0, initialValueScratchCap)
+		var groupedCursor lazyGroupedScanCursor
+		if hasValCursor {
+			groupedCursor.opener = physicalValCursorOpener
+		}
 		completedNormally := false
 
 		defer func() {
+			groupedCursor.close()
 			projection = tree.OwnedPointerProjectionWorkspace{}
 			valueScratch = nil
 			if keepLease && completedNormally {
@@ -1423,7 +1460,12 @@ func nativeParRunPartitions(
 				return memtable.ErrCOWCapacity
 			}
 			if err := lease.Resize(charge + delta); err != nil {
-				return err
+				if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+					err = lease.Resize(charge + delta)
+				}
+				if err != nil {
+					return err
+				}
 			}
 			charge += delta
 			return nil
@@ -1532,28 +1574,48 @@ func nativeParRunPartitions(
 					recID := curIt.UnsafeKey()
 					var doc []byte
 					if flags&node.FlagPointer != 0 {
-						if hasValInto {
-							val, err := physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+						borrowedOK := false
+						if groupedCursor.opener != nil && page.ValuePtrIsGrouped(ptr) {
+							val, ok, err := groupedCursor.borrow(ptr)
 							if err != nil {
 								done = true
 								return BorrowedDocumentRecord{}, false, err
 							}
-							if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
-								if err := admit(newCharge - valueScratchCharge); err != nil {
+							if ok {
+								doc = val
+								borrowedOK = true
+							}
+						}
+						if !borrowedOK {
+							if hasValInto {
+								val, err := physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									val, err = physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+								}
+								if err != nil {
 									done = true
 									return BorrowedDocumentRecord{}, false, err
 								}
-								valueScratchCharge = newCharge
+								if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+									if err := admit(newCharge - valueScratchCharge); err != nil {
+										done = true
+										return BorrowedDocumentRecord{}, false, err
+									}
+									valueScratchCharge = newCharge
+								}
+								valueScratch = val
+								doc = val
+							} else {
+								val, err := physicalVal.NativeValueAtPointer(ptr, nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									val, err = physicalVal.NativeValueAtPointer(ptr, nil)
+								}
+								if err != nil {
+									done = true
+									return BorrowedDocumentRecord{}, false, err
+								}
+								doc = val
 							}
-							valueScratch = val
-							doc = val
-						} else {
-							val, err := physicalVal.NativeValueAtPointer(ptr, nil)
-							if err != nil {
-								done = true
-								return BorrowedDocumentRecord{}, false, err
-							}
-							doc = val
 						}
 					} else {
 						doc = value

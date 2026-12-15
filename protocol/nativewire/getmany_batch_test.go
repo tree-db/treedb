@@ -580,9 +580,11 @@ func TestNativewireExplicitGetManyAndIndexDocsBatchParity(t *testing.T) {
 			t.Fatalf("IndexRangeDocuments cancelled ctx err=%v, want canceled error", err)
 		}
 
-		// Controlled post-dispatch cancellation: allow handleRequest's entry
-		// ctx.Err() guard to pass (call 1) and cancel on the next Err() check
-		// inside collection.GetManyView, proving all 3 handlers forward ctx.
+		// Controlled post-dispatch cancellation: allow BOTH handleRequest's
+		// entry ctx.Err() guard (call 1) and the read handler's entry guard
+		// (call 2) to pass, cancelling on call 3 inside collection.GetManyView.
+		// Verify negative control (context.Background()) succeeds so this test
+		// genuinely fails if any handler stops forwarding ctx to GetManyView.
 		for _, tc := range []struct {
 			name string
 			req  []byte
@@ -591,14 +593,17 @@ func TestNativewireExplicitGetManyAndIndexDocsBatchParity(t *testing.T) {
 			{name: "IndexLookupDocuments", req: lookupReq},
 			{name: "IndexRangeDocuments", req: rangeReq},
 		} {
-			delayedCtx := &cb134AfterFirstErrCtx{Context: context.Background()}
+			if _, err := cb134DispatchWithContext(context.Background(), server, state, tc.req); err != nil {
+				t.Fatalf("%s: negative control (context.Background) failed: %v", tc.name, err)
+			}
+			delayedCtx := &cb134AfterNErrCtx{Context: context.Background(), allow: 2}
 			if _, err := cb134DispatchWithContext(delayedCtx, server, state, tc.req); err == nil {
-				t.Fatalf("%s: expected cancellation error after passing handleRequest guard (Err calls=%d)", tc.name, delayedCtx.calls.Load())
+				t.Fatalf("%s: expected cancellation error inside GetManyView (Err calls=%d)", tc.name, delayedCtx.calls.Load())
 			} else if !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "canceled") {
 				t.Fatalf("%s: delayed cancelled ctx err=%v, want canceled error", tc.name, err)
 			}
-			if got := delayedCtx.calls.Load(); got < 2 {
-				t.Fatalf("%s: expected >=2 ctx.Err() checks (handleRequest + GetManyView), got %d", tc.name, got)
+			if got := delayedCtx.calls.Load(); got < 3 {
+				t.Fatalf("%s: expected >=3 ctx.Err() checks (handleRequest + handler + GetManyView), got %d", tc.name, got)
 			}
 		}
 	})
@@ -861,13 +866,14 @@ func TestNativewireExplicitGetManyAndIndexDocsBatchParity(t *testing.T) {
 	})
 }
 
-type cb134AfterFirstErrCtx struct {
+type cb134AfterNErrCtx struct {
 	context.Context
+	allow int32
 	calls atomic.Int32
 }
 
-func (c *cb134AfterFirstErrCtx) Err() error {
-	if c.calls.Add(1) <= 1 {
+func (c *cb134AfterNErrCtx) Err() error {
+	if c.calls.Add(1) <= c.allow {
 		return nil
 	}
 	return context.Canceled

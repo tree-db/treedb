@@ -336,8 +336,6 @@ func (s *Server) handleGetMany(state *connState, sections []iwire.Section) ([]iw
 
 var errNativewireBatchLimit = errors.New("nativewire: batch byte limit reached")
 
-const indexDocumentsMaxBytesWindow = 64
-
 type nativewireGetManyBatchScratch struct {
 	offsets    []int
 	present    []bool
@@ -543,6 +541,11 @@ func (s *Server) handleGetManyBodyContext(ctx context.Context, state *connState,
 			}
 		}
 		return s.appendGetManyBody(state, dst, lengths, presence, payload, readMeta)
+	}
+
+	if collection.RLSEnabled() {
+		retainGetManyScratch(state, lengths, presence, payload)
+		return nil, metadataWrap(collections.ErrRLSMissingPrincipal)
 	}
 
 	bs := getNativewireGetManyBatchScratch(len(ids), false)
@@ -1037,141 +1040,68 @@ func (s *Server) appendIndexDocumentsBody(ctx context.Context, state *connState,
 		}
 		keptOffsets = bs.offsets[:kept]
 	} else if len(ids) > 1 {
-		window := min(len(ids), indexDocumentsMaxBytesWindow)
-		bs := getNativewireGetManyBatchScratch(window, true)
-		defer putNativewireGetManyBatchScratch(bs)
-
-		done := false
-		for winStart := 0; winStart < len(ids) && !done; winStart += window {
-			winEnd := min(winStart+window, len(ids))
-			winIDs := ids[winStart:winEnd]
-			winLen := len(winIDs)
-			clear(bs.present[:winLen])
-			clear(bs.lens[:winLen])
-			clear(bs.offsets[:winLen])
-			bs.payload = bs.stage[:0]
-			remaining := uint64(maxBytes - matchedBytes)
-			if s.limits.MaxByteVectorBytes > 0 {
-				vecRem := s.limits.MaxByteVectorBytes - uint64(len(payload))
-				if vecRem < remaining {
-					remaining = vecRem
+		// When MaxBytes is set, read in exact input order so temporary staging
+		// never exceeds maxBytes plus the single row needed to decide truncation
+		// (including buffered writes) and unread-suffix read errors never
+		// discard a valid truncated prefix.
+		for j, id := range ids {
+			if ctx != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					retainIndexDocumentsScratch(state, lengths, payload)
+					return nil, metadataWrap(ctxErr)
 				}
 			}
-			bs.maxVec = remaining
-			bs.checkLimit = true
-			bs.inOrder = true
-			bs.lastIdx = -1
-			bs.limitErr = nil
-
-			err := collection.GetManyView(ctx, winIDs, bs.visitFn)
-			bs.stage = bs.payload
+			start := len(payload)
+			var (
+				doc   []byte
+				found bool
+				err   error
+			)
+			if collection.RLSEnabled() {
+				err = collection.GetManyView(ctx, ids[j:j+1], func(_ int, _ []byte, val []byte, ok bool) error {
+					found = ok
+					if ok && len(val) > 0 {
+						doc = append(payload[start:start], val...)
+					}
+					return nil
+				})
+			} else {
+				doc, found, err = collection.GetInto(id, payload[start:start])
+			}
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil) {
-					retainIndexDocumentsScratch(state, lengths, payload)
-					return nil, metadataWrap(err)
-				}
-				// Either temporary staging exceeded the remaining byte cap or a
-				// batch read error occurred on a row that may lie after the
-				// MaxBytes cutoff. Retry this uncommitted window in exact input
-				// order so peak staging stays bounded and valid prefixes are
-				// preserved with Truncated=true.
-				for j := 0; j < winLen; j++ {
-					if ctx != nil {
-						if ctxErr := ctx.Err(); ctxErr != nil {
-							retainIndexDocumentsScratch(state, lengths, payload)
-							return nil, metadataWrap(ctxErr)
-						}
-					}
-					id := winIDs[j]
-					start := len(payload)
-					var (
-						doc   []byte
-						found bool
-					)
-					if collection.RLSEnabled() {
-						err = collection.GetManyView(ctx, winIDs[j:j+1], func(_ int, _ []byte, val []byte, ok bool) error {
-							found = ok
-							if ok && len(val) > 0 {
-								doc = append(payload[start:start], val...)
-							}
-							return nil
-						})
-					} else {
-						doc, found, err = collection.GetInto(id, payload[start:start])
-					}
-					if err != nil {
-						retainIndexDocumentsScratch(state, lengths, payload)
-						return nil, metadataWrap(err)
-					}
-					if !found {
-						continue
-					}
-					nextBytes := len(id) + len(doc)
-					if matchedBytes+nextBytes > maxBytes {
-						payload = payload[:start]
-						truncated = true
-						done = true
-						break
-					}
-					if s.limits.MaxByteVectorBytes > 0 && uint64(len(doc)) > s.limits.MaxByteVectorBytes-uint64(start) {
-						retainIndexDocumentsScratch(state, lengths, payload[:start])
-						return nil, protocolError(iwire.ErrResourceExhausted, "documents byte-vector length exceeds limit %d", s.limits.MaxByteVectorBytes)
-					}
-					if len(doc) > 0 {
-						if cap(payload)-start >= len(doc) && &doc[0] == &payload[start : start+len(doc)][0] {
-							payload = payload[:start+len(doc)]
-						} else {
-							payload = append(payload[:start], doc...)
-						}
-					}
-					ids[kept] = id
-					lengths[kept] = len(doc)
-					idsPayloadLen += len(id)
-					kept++
-					matchedBytes += nextBytes
-					if matchedBytes >= maxBytes {
-						if winStart+j+1 < len(ids) {
-							truncated = true
-						}
-						done = true
-						break
-					}
-				}
+				retainIndexDocumentsScratch(state, lengths, payload)
+				return nil, metadataWrap(err)
+			}
+			if !found {
 				continue
 			}
-
-			for j := 0; j < winLen; j++ {
-				if !bs.present[j] {
-					continue
+			nextBytes := len(id) + len(doc)
+			if matchedBytes+nextBytes > maxBytes {
+				payload = payload[:start]
+				truncated = true
+				break
+			}
+			if s.limits.MaxByteVectorBytes > 0 && uint64(len(doc)) > s.limits.MaxByteVectorBytes-uint64(start) {
+				retainIndexDocumentsScratch(state, lengths, payload[:start])
+				return nil, protocolError(iwire.ErrResourceExhausted, "documents byte-vector length exceeds limit %d", s.limits.MaxByteVectorBytes)
+			}
+			if len(doc) > 0 {
+				if cap(payload)-start >= len(doc) && &doc[0] == &payload[start : start+len(doc)][0] {
+					payload = payload[:start+len(doc)]
+				} else {
+					payload = append(payload[:start], doc...)
 				}
-				id := winIDs[j]
-				docLen := bs.lens[j]
-				nextBytes := len(id) + docLen
-				if matchedBytes+nextBytes > maxBytes {
+			}
+			ids[kept] = id
+			lengths[kept] = len(doc)
+			idsPayloadLen += len(id)
+			kept++
+			matchedBytes += nextBytes
+			if matchedBytes >= maxBytes {
+				if j+1 < len(ids) {
 					truncated = true
-					done = true
-					break
 				}
-				if s.limits.MaxByteVectorBytes > 0 && uint64(docLen) > s.limits.MaxByteVectorBytes-uint64(len(payload)) {
-					retainIndexDocumentsScratch(state, lengths, payload)
-					return nil, protocolError(iwire.ErrResourceExhausted, "documents byte-vector length exceeds limit %d", s.limits.MaxByteVectorBytes)
-				}
-				if docLen > 0 {
-					off := bs.offsets[j]
-					payload = append(payload, bs.stage[off:off+docLen]...)
-				}
-				ids[kept] = id
-				lengths[kept] = docLen
-				idsPayloadLen += len(id)
-				kept++
-				matchedBytes += nextBytes
-				if matchedBytes >= maxBytes {
-					if winStart+j+1 < len(ids) {
-						truncated = true
-					}
-					done = true
-					break
-				}
+				break
 			}
 		}
 	}

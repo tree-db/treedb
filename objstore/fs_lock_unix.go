@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && !aix && !solaris
 
 package objstore
 
@@ -17,6 +17,9 @@ import (
 func openRegularNoBlock(full string) (*os.File, os.FileInfo, error) {
 	f, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EOPNOTSUPP) {
+			return nil, nil, errFSNonRegular
+		}
 		return nil, nil, err
 	}
 	info, err := f.Stat()
@@ -31,39 +34,41 @@ func openRegularNoBlock(full string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
-// acquireFSProcessLock acquires an advisory exclusive OS kernel lock on an
-// external temp-directory lockfile keyed by sha256(canonRoot) via flock(2).
-// Storing the lockfile outside FSBackend.Root keeps the object namespace clean,
-// and keeping the lockfile in place ensures all processes contend on the same
-// inode while the kernel releases the lock automatically on close or crash.
+// acquireFSProcessLock acquires an advisory exclusive OS kernel lock directly
+// on the canonical FSBackend root directory descriptor via flock(2). Locking
+// the root directory inode itself creates zero files inside FSBackend.Root or
+// /tmp, avoids TMPDIR split-brain across processes, and is automatically
+// released by the kernel on close or process exit/crash.
 func acquireFSProcessLock(ctx context.Context, canonRoot string) (func(), error) {
-	lockPath := fsProcessLockPath(canonRoot)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err := os.MkdirAll(canonRoot, 0o755); err != nil {
+		return nil, fmt.Errorf("objstore: create FSBackend root %q: %w", canonRoot, err)
+	}
+	dir, err := os.Open(canonRoot)
 	if err != nil {
-		return nil, fmt.Errorf("objstore: open FSBackend lock %q: %w", lockPath, err)
+		return nil, fmt.Errorf("objstore: open FSBackend root %q for flock: %w", canonRoot, err)
 	}
 
 	backoff := time.Millisecond
 	for {
 		if ctx != nil {
 			if cerr := ctx.Err(); cerr != nil {
-				_ = f.Close()
+				_ = dir.Close()
 				return nil, cerr
 			}
 		}
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
 			return func() {
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-				_ = f.Close()
+				_ = syscall.Flock(int(dir.Fd()), syscall.LOCK_UN)
+				_ = dir.Close()
 			}, nil
 		}
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-			_ = f.Close()
-			return nil, fmt.Errorf("objstore: flock %q: %w", lockPath, err)
+			_ = dir.Close()
+			return nil, fmt.Errorf("objstore: flock %q: %w", canonRoot, err)
 		}
 		if ctx == nil {
 			time.Sleep(backoff)
@@ -72,7 +77,7 @@ func acquireFSProcessLock(ctx context.Context, canonRoot string) (func(), error)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				_ = f.Close()
+				_ = dir.Close()
 				return nil, ctx.Err()
 			case <-timer.C:
 			}

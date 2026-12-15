@@ -1064,6 +1064,7 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 
 	pointerKey := joinPrefixKey(prefix, DefaultManifestFileName)
 	expected := strings.TrimSpace(expectedETag)
+	var curGCGen uint64
 	if expected != "" {
 		if !hasGetter {
 			return "", fmt.Errorf("objstore: PublishManifestConditional with expectedETag requires Get on authoritative backend for GC lease verification: %w", errors.ErrUnsupported)
@@ -1088,16 +1089,31 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 			if leaseErr := checkActiveGCLease(&curManifest, time.Now().UTC()); leaseErr != nil {
 				return "", leaseErr
 			}
+			curGCGen = curManifest.GCGeneration
 		}
 	}
 
-	manifestJSON, err := marshalManifestJSON(manifest)
+	versionedJSON, err := marshalManifestJSON(manifest)
 	if err != nil {
 		return "", err
 	}
 
+	// Keep the immutable versioned manifest bytes unchanged for idempotency,
+	// while preserving the monotonic GCGeneration on the pointer manifest so
+	// republishing an older snapshot after GC can never reset GCGeneration back
+	// to 0 and resurrect a stale pre-GC ETag.
+	pointerJSON := versionedJSON
+	if expected != "" && curGCGen > manifest.GCGeneration {
+		ptrManifest := *manifest
+		ptrManifest.GCGeneration = curGCGen
+		pointerJSON, err = marshalManifestJSON(&ptrManifest)
+		if err != nil {
+			return "", err
+		}
+	}
+
 	versionedKey := joinPrefixKey(prefix, "snapshots", manifest.SnapshotID, DefaultManifestFileName)
-	if _, err := backend.PutIfAbsent(ctx, versionedKey, manifestJSON, "application/json"); err != nil {
+	if _, err := backend.PutIfAbsent(ctx, versionedKey, versionedJSON, "application/json"); err != nil {
 		if !errors.Is(err, ErrPreconditionFailed) {
 			return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 		}
@@ -1108,15 +1124,15 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		if getErr != nil {
 			return "", fmt.Errorf("objstore: verify existing versioned manifest %q: %w", versionedKey, getErr)
 		}
-		if !bytes.Equal(existing, manifestJSON) {
+		if !bytes.Equal(existing, versionedJSON) {
 			return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
 		}
 	}
 
 	if expected == "" {
-		newETag, err = backend.PutIfAbsent(ctx, pointerKey, manifestJSON, "application/json")
+		newETag, err = backend.PutIfAbsent(ctx, pointerKey, pointerJSON, "application/json")
 	} else {
-		newETag, err = backend.PutIfMatch(ctx, pointerKey, manifestJSON, "application/json", expected)
+		newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", expected)
 	}
 	if err != nil {
 		return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)

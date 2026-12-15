@@ -1,4 +1,4 @@
-//go:build !unix
+//go:build !unix || aix || solaris
 
 package objstore
 
@@ -6,10 +6,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -48,12 +51,40 @@ func newFSLockToken() []byte {
 	return []byte(fmt.Sprintf("%d:%s\n", os.Getpid(), hex.EncodeToString(rnd[:])))
 }
 
-// acquireFSProcessLock provides a pure-stdlib ownership-verified lockfile in
-// os.TempDir() with periodic heartbeat renewal for non-Unix platforms lacking
-// flock(2). Storing the lockfile outside FSBackend.Root keeps the object
-// namespace clean.
+func sanitizeLockBaseName(base string) string {
+	var b strings.Builder
+	b.Grow(len(base))
+	for i := 0; i < len(base); i++ {
+		c := base[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), ".")
+	if out == "" {
+		return "root"
+	}
+	return out
+}
+
+func fsSiblingLockPath(canonRoot string) string {
+	sum := sha256.Sum256([]byte(canonRoot))
+	parent := filepath.Dir(canonRoot)
+	if parent == canonRoot {
+		return filepath.Join(os.TempDir(), "treedb-objstore-fs-"+hex.EncodeToString(sum[:16])+".lock")
+	}
+	base := sanitizeLockBaseName(filepath.Base(canonRoot))
+	return filepath.Join(parent, "."+base+"-objstore-cas-"+hex.EncodeToString(sum[:8])+".lock")
+}
+
+// acquireFSProcessLock provides a pure-stdlib ownership-verified sibling
+// lockfile in filepath.Dir(canonRoot) with periodic heartbeat renewal for
+// platforms lacking syscall.Flock. Storing the lockfile as a sibling outside
+// FSBackend.Root keeps the object namespace clean while avoiding shared /tmp.
 func acquireFSProcessLock(ctx context.Context, canonRoot string) (func(), error) {
-	lockPath := fsProcessLockPath(canonRoot)
+	lockPath := fsSiblingLockPath(canonRoot)
 	token := newFSLockToken()
 	backoff := time.Millisecond
 
@@ -105,8 +136,9 @@ func acquireFSProcessLock(ctx context.Context, canonRoot string) (func(), error)
 			if staleBody, rErr := os.ReadFile(lockPath); rErr == nil {
 				if info2, s2Err := os.Stat(lockPath); s2Err == nil && info2.ModTime().Equal(info.ModTime()) {
 					if curBody, r2Err := os.ReadFile(lockPath); r2Err == nil && bytes.Equal(staleBody, curBody) {
-						_ = os.Remove(lockPath)
-						continue
+						if rmErr := os.Remove(lockPath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+							continue
+						}
 					}
 				}
 			}

@@ -521,9 +521,38 @@ func TestMemoryBackend_DefensiveCopiesAndRangeVerification(t *testing.T) {
 	if err != nil || !bytes.Equal(fsMaxRR.Data, orig[1:]) {
 		t.Fatalf("FSBackend GetRangeVerified(1, MaxInt64): err=%v len=%d want %d", err, len(fsMaxRR.Data), len(orig)-1)
 	}
-	hbOverflow := objstore.NewHTTPBackend("http://127.0.0.1:1", nil, nil)
-	if _, err := hbOverflow.GetRangeVerified(ctx, "obj/a.bin", 1, math.MaxInt64, -1, ""); err == nil {
-		t.Fatal("expected HTTPBackend.GetRangeVerified to reject int64 range overflow")
+	var httpCalls atomic.Int32
+	var recordedRange string
+	overflowClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			recordedRange = req.Header.Get("Range")
+			body := orig[1:]
+			hdr := make(http.Header)
+			hdr.Set("Content-Range", fmt.Sprintf("bytes 1-%d/%d", len(orig)-1, len(orig)))
+			hdr.Set("ETag", wantETag)
+			return &http.Response{
+				StatusCode:    http.StatusPartialContent,
+				Header:        hdr,
+				ContentLength: int64(len(body)),
+				Body:          io.NopCloser(bytes.NewReader(body)),
+				Request:       req,
+			}, nil
+		}),
+	}
+	hbOverflow := objstore.NewHTTPBackend("http://example.invalid", overflowClient, nil)
+	if _, err := hbOverflow.GetRangeVerified(ctx, "obj/a.bin", 2, math.MaxInt64, -1, ""); err == nil || !strings.Contains(err.Error(), "overflow") {
+		t.Fatalf("expected HTTPBackend.GetRangeVerified(2, MaxInt64) range overflow error, got %v", err)
+	}
+	if got := httpCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP requests on range overflow, got %d", got)
+	}
+	httpMaxRR, err := hbOverflow.GetRangeVerified(ctx, "obj/a.bin", 1, math.MaxInt64, int64(len(orig)), wantETag)
+	if err != nil || !bytes.Equal(httpMaxRR.Data, orig[1:]) {
+		t.Fatalf("HTTPBackend GetRangeVerified(1, MaxInt64) control failed: err=%v len=%d", err, len(httpMaxRR.Data))
+	}
+	if got := httpCalls.Load(); got != 1 || recordedRange != "bytes=1-9223372036854775807" {
+		t.Fatalf("control HTTP range request mismatch: calls=%d Range=%q", got, recordedRange)
 	}
 
 	// PutReader with explicit size, zero-size nil reader, negative size error, and short-read error.
@@ -1474,6 +1503,7 @@ func TestFSBackend_StatSizeAndETagAtomicPerVersion(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(stop)
 		for i := 0; i < 120; i++ {
 			p := payloadA
 			if i%2 == 1 {
@@ -1484,7 +1514,6 @@ func TestFSBackend_StatSizeAndETagAtomicPerVersion(t *testing.T) {
 				return
 			}
 		}
-		close(stop)
 	}()
 
 	for g := 0; g < 4; g++ {

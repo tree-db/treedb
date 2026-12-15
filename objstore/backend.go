@@ -414,11 +414,6 @@ func canonicalFSRoot(root string) string {
 	return cleaned
 }
 
-func fsProcessLockPath(canonRoot string) string {
-	sum := sha256.Sum256([]byte(canonRoot))
-	return filepath.Join(os.TempDir(), "treedb-objstore-fs-"+hex.EncodeToString(sum[:16])+".lock")
-}
-
 func acquireFSRootLock(ctx context.Context, canonRoot string) (func(), error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -462,9 +457,9 @@ func acquireFSRootLock(ctx context.Context, canonRoot string) (func(), error) {
 // lockRootForMutation serializes all FSBackend mutations sharing the same
 // canonical root both in-process (context-aware across independent FSBackend
 // instances via fsRootLocks) and cross-process (via acquireFSProcessLock, using
-// OS kernel flock(2) on an external temp-dir lockfile on Unix and an
-// ownership-verified heartbeated lockfile elsewhere). Callers must invoke the
-// returned unlock function via defer.
+// OS kernel flock(2) on the canonical root directory descriptor on Unix and a
+// sibling ownership-verified heartbeated lockfile elsewhere). Callers must
+// invoke the returned unlock function via defer.
 func (b *FSBackend) lockRootForMutation(ctx context.Context) (func(), error) {
 	if b == nil || strings.TrimSpace(b.Root) == "" {
 		return nil, errors.New("objstore: FSBackend root is empty")

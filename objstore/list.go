@@ -290,7 +290,7 @@ func decodeListObjectsV2XML(r io.Reader) (ListPage, error) {
 					}
 					return ListPage{}, fmt.Errorf("objstore: decode ListObjectsV2 <NextContinuationToken>: %w", err)
 				}
-				page.NextCursor = strings.TrimSpace(raw)
+				page.NextCursor = raw
 			case "EncodingType":
 				var raw string
 				if err := dec.DecodeElement(&raw, &t); err != nil {

@@ -654,26 +654,6 @@ func TestInstallSnapshotCutRejectsForgedManifestWatermark(t *testing.T) {
 	}
 }
 
-type plainNonConditionalBackend struct {
-	inner *objstore.MemoryBackend
-}
-
-func (b *plainNonConditionalBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
-	return b.inner.Put(ctx, key, data, contentType)
-}
-
-func (b *plainNonConditionalBackend) Get(ctx context.Context, key string) ([]byte, error) {
-	return b.inner.Get(ctx, key)
-}
-
-func (b *plainNonConditionalBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
-	return b.inner.GetRange(ctx, key, offset, length)
-}
-
-func (b *plainNonConditionalBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
-	return b.inner.Stat(ctx, key)
-}
-
 func TestExportSnapshotCutNonConditionalExpectedETagFailsBeforeStagingAndPreservesArchive(t *testing.T) {
 	ctx := context.Background()
 	srcDir := filepath.Join(t.TempDir(), "src")

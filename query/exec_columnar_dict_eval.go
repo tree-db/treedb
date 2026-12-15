@@ -533,19 +533,16 @@ func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred
 	if len(col.DictOffsets) == dictLen+1 {
 		if p.kind == colPredDictLike && !p.caseInsensitive {
 			if p.likeFast == likeFastContains {
-				evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.likeNeedle, p.negated, nil, lut)
-				return countNonZeroBytes(lut[:dictLen])
+				return evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.likeNeedle, p.negated, nil, lut)
 			}
 			if p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2 {
-				evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.prefilterLiteral, p.negated, func(b []byte) bool {
+				return evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.prefilterLiteral, p.negated, func(b []byte) bool {
 					return matchSQLLike(b, p.likePattern, false)
 				}, lut)
-				return countNonZeroBytes(lut[:dictLen])
 			}
 		}
 		if p.kind == colPredDictMultiLike {
-			evalDictMultiLikeContiguous(col.DictArena, col.DictOffsets, p.acNeedles, p.ac, p.negated, lut)
-			return countNonZeroBytes(lut[:dictLen])
+			return evalDictMultiLikeContiguous(col.DictArena, col.DictOffsets, p.acNeedles, p.ac, p.negated, lut)
 		}
 	}
 
@@ -685,19 +682,6 @@ func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred
 		}
 	}
 	return hits
-}
-
-func countNonZeroBytes(b []byte) int {
-	if bytes.IndexByte(b, 1) < 0 {
-		return 0
-	}
-	n := 0
-	for _, v := range b {
-		if v != 0 {
-			n++
-		}
-	}
-	return n
 }
 
 func isDictPredKind(k columnarFastPredKind) bool {

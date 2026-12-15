@@ -26,9 +26,9 @@ import (
 //   - Constant literal keys, and/or
 //   - Conditional CASE WHEN ... THEN ... ELSE ... END expressions (either
 //     inline in groupKeys or via preProject aliases),
-// with COUNT(*) and/or basic numeric aggregates (COUNT(col), SUM, MIN, MAX,
-// AVG), including arbitrary fast WHERE filters with ZonePredicates,
-// FilterOnlyColumns, PreFilterGranule, ZeroCopyGranules, and
+// with COUNT(*), numeric aggregates (COUNT(col), SUM, MIN, MAX, AVG), and
+// string MIN/MAX aggregates, including arbitrary fast WHERE filters with
+// ZonePredicates, FilterOnlyColumns, PreFilterGranule, ZeroCopyGranules, and
 // allColumnarFastPredsAlwaysTrue.
 //
 // Execution eliminates per-row fillTupleFromColumnBatch, []Value boxing,
@@ -198,6 +198,8 @@ const (
 	mkAggMaxInt64                    // 2 words: [count, maxInt64]
 	mkAggMinFloat64                  // 2 words: [count, float64bits]
 	mkAggMaxFloat64                  // 2 words: [count, float64bits]
+	mkAggMinString                   // 0 words in aggWords; stored in strAggs[strAggIdx]
+	mkAggMaxString                   // 0 words in aggWords; stored in strAggs[strAggIdx]
 )
 
 type mkAggSpec struct {
@@ -205,6 +207,7 @@ type mkAggSpec struct {
 	slot      int
 	colKind   mkValKind // expected ProjectedColumnKind for slot (or mkValUnknown for COUNT(*))
 	wordOff   int
+	strAggIdx int         // >= 0 for mkAggMinString / mkAggMaxString, -1 otherwise
 	arithKind aggFastKind // aggFastField, aggFastFieldAddInt, aggFastFieldSubInt, aggFastFieldMulInt
 	arithVal  int64
 }
@@ -212,8 +215,10 @@ type mkAggSpec struct {
 type mkPlan struct {
 	keys             []mkKeySpec
 	aggs             []mkAggSpec
-	nullBytes        int // (len(keys) + 7) / 8
-	aggStride        int // total uint64 words across all aggs
+	strAggs          []mkAggSpec // subset of aggs with mkAggMinString / mkAggMaxString
+	nullBytes        int         // (len(keys) + 7) / 8
+	aggStride        int         // total uint64 words across numeric/count aggs
+	numStrAggs       int         // len(strAggs)
 	countStarOnly    bool
 	countStarAggIdx  int
 	hasStrColKey     bool // true when any group key reads a string column (direct or CASE)
@@ -760,14 +765,15 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 		}
 	}
 
-	// Compile aggregates: COUNT(*), COUNT(col), SUM, AVG, MIN, MAX.
+	// Compile aggregates: COUNT(*), COUNT(col), SUM, AVG, MIN, MAX (numeric & string).
 	aggs := make([]mkAggSpec, len(cp.groupAggs))
+	var strAggs []mkAggSpec
 	wordOff := 0
 	countStarOnly := len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar
 	for i, a := range cp.groupAggs {
 		switch a.op {
 		case AggCountStar:
-			aggs[i] = mkAggSpec{kind: mkAggCountStar, slot: -1, wordOff: wordOff}
+			aggs[i] = mkAggSpec{kind: mkAggCountStar, slot: -1, wordOff: wordOff, strAggIdx: -1}
 			wordOff++
 		case AggCount:
 			ae, ok := resolvePreProj(a.expr, 0)
@@ -778,7 +784,7 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			if !recordSlot(ae.slotIdx, sk) {
 				return nil, false
 			}
-			aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: ae.slotIdx, colKind: sk, wordOff: wordOff}
+			aggs[i] = mkAggSpec{kind: mkAggCountCol, slot: ae.slotIdx, colKind: sk, wordOff: wordOff, strAggIdx: -1}
 			wordOff++
 		case AggSum, AggAvg, AggMin, AggMax:
 			// Resolve PreProject alias if agg references a PreProject slot directly.
@@ -790,13 +796,33 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			if fk == aggFastNone || fslot < 0 || fslot >= numCols {
 				return nil, false
 			}
+			sk := slotKinds[fslot]
 			// Arithmetic fast exprs (col +/-/* const) only apply to int64 SUM/AVG under non-Mongo semantics.
 			if fk != aggFastField {
-				if cp.opts.NullSemantics == NullSemanticsMongo || slotKinds[fslot] != mkValInt64 || (a.op != AggSum && a.op != AggAvg) {
+				if cp.opts.NullSemantics == NullSemanticsMongo || sk != mkValInt64 || (a.op != AggSum && a.op != AggAvg) {
 					return nil, false
 				}
 			}
-			sk := slotKinds[fslot]
+			if sk == mkValString && (a.op == AggMin || a.op == AggMax) {
+				if !recordSlot(fslot, mkValString) {
+					return nil, false
+				}
+				k := mkAggMinString
+				if a.op == AggMax {
+					k = mkAggMaxString
+				}
+				spec := mkAggSpec{
+					kind:      k,
+					slot:      fslot,
+					colKind:   mkValString,
+					wordOff:   -1,
+					strAggIdx: len(strAggs),
+					arithKind: fk,
+				}
+				strAggs = append(strAggs, spec)
+				aggs[i] = spec
+				continue
+			}
 			if sk != mkValInt64 && sk != mkValFloat64 {
 				return nil, false
 			}
@@ -807,6 +833,7 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 				slot:      fslot,
 				colKind:   sk,
 				wordOff:   wordOff,
+				strAggIdx: -1,
 				arithKind: fk,
 				arithVal:  fconst,
 			}
@@ -881,8 +908,10 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 	return &mkPlan{
 		keys:             keys,
 		aggs:             aggs,
+		strAggs:          strAggs,
 		nullBytes:        (len(keys) + 7) / 8,
 		aggStride:        wordOff,
+		numStrAggs:       len(strAggs),
 		countStarOnly:    countStarOnly,
 		countStarAggIdx:  0,
 		hasStrColKey:     hasStrColKey,
@@ -2347,7 +2376,177 @@ func mkFinalizeSigned128Sum(lo uint64, hi int64, semantics NullSemantics, exactI
 	return Float64Value(f)
 }
 
-func mkFinalizeAggs(words []uint64, plan *mkPlan, semantics NullSemantics, exactIntSumString bool, dst []Value) {
+const (
+	mkStrAggUnset    uint64 = ^uint64(0)
+	mkStrAggSlotSize int64  = 24
+)
+
+// mkStrAggSlot is a 24-byte pointer-free slot storing the current best string
+// for a MIN(str) / MAX(str) aggregate in an accompanying byte arena.
+// off == mkStrAggUnset represents SQL/Mongo NULL (no non-null value seen).
+type mkStrAggSlot struct {
+	off     uint64
+	len     uint32
+	cap     uint32
+	prefix8 uint64
+}
+
+func mkBePrefix8String(s string) uint64 {
+	if len(s) >= 8 {
+		return uint64(s[0])<<56 | uint64(s[1])<<48 | uint64(s[2])<<40 | uint64(s[3])<<32 |
+			uint64(s[4])<<24 | uint64(s[5])<<16 | uint64(s[6])<<8 | uint64(s[7])
+	}
+	var v uint64
+	for i := 0; i < len(s); i++ {
+		v |= uint64(s[i]) << (56 - uint(i)*8)
+	}
+	return v
+}
+
+func mkCompareStringBytesAfterPrefix8(s string, b []byte) int {
+	if len(s) >= 8 && len(b) >= 8 {
+		s = s[8:]
+		b = b[8:]
+	}
+	if s < string(b) {
+		return -1
+	}
+	if s > string(b) {
+		return 1
+	}
+	return 0
+}
+
+func mkUpdateStrAggBytes(slot *mkStrAggSlot, arena *[]byte, cand []byte, isMax bool) {
+	candPfx := bePrefix8(cand)
+	if slot.off == mkStrAggUnset {
+		off := uint64(len(*arena))
+		*arena = append(*arena, cand...)
+		*slot = mkStrAggSlot{
+			off:     off,
+			len:     uint32(len(cand)),
+			cap:     uint32(len(cand)),
+			prefix8: candPfx,
+		}
+		return
+	}
+	if !isMax {
+		if candPfx > slot.prefix8 {
+			return
+		}
+		if candPfx == slot.prefix8 {
+			cur := (*arena)[slot.off : slot.off+uint64(slot.len)]
+			if compareBytesAfterPrefix8(cand, cur) >= 0 {
+				return
+			}
+		}
+	} else {
+		if candPfx < slot.prefix8 {
+			return
+		}
+		if candPfx == slot.prefix8 {
+			cur := (*arena)[slot.off : slot.off+uint64(slot.len)]
+			if compareBytesAfterPrefix8(cand, cur) <= 0 {
+				return
+			}
+		}
+	}
+	if uint32(len(cand)) <= slot.cap {
+		copy((*arena)[slot.off:slot.off+uint64(len(cand))], cand)
+		slot.len = uint32(len(cand))
+		slot.prefix8 = candPfx
+		return
+	}
+	off := uint64(len(*arena))
+	*arena = append(*arena, cand...)
+	slot.off = off
+	slot.len = uint32(len(cand))
+	slot.cap = uint32(len(cand))
+	slot.prefix8 = candPfx
+}
+
+func mkUpdateStrAggString(slot *mkStrAggSlot, arena *[]byte, cand string, isMax bool) {
+	candPfx := mkBePrefix8String(cand)
+	if slot.off == mkStrAggUnset {
+		off := uint64(len(*arena))
+		*arena = append(*arena, cand...)
+		*slot = mkStrAggSlot{
+			off:     off,
+			len:     uint32(len(cand)),
+			cap:     uint32(len(cand)),
+			prefix8: candPfx,
+		}
+		return
+	}
+	if !isMax {
+		if candPfx > slot.prefix8 {
+			return
+		}
+		if candPfx == slot.prefix8 {
+			cur := (*arena)[slot.off : slot.off+uint64(slot.len)]
+			if mkCompareStringBytesAfterPrefix8(cand, cur) >= 0 {
+				return
+			}
+		}
+	} else {
+		if candPfx < slot.prefix8 {
+			return
+		}
+		if candPfx == slot.prefix8 {
+			cur := (*arena)[slot.off : slot.off+uint64(slot.len)]
+			if mkCompareStringBytesAfterPrefix8(cand, cur) <= 0 {
+				return
+			}
+		}
+	}
+	if uint32(len(cand)) <= slot.cap {
+		copy((*arena)[slot.off:slot.off+uint64(len(cand))], cand)
+		slot.len = uint32(len(cand))
+		slot.prefix8 = candPfx
+		return
+	}
+	off := uint64(len(*arena))
+	*arena = append(*arena, cand...)
+	slot.off = off
+	slot.len = uint32(len(cand))
+	slot.cap = uint32(len(cand))
+	slot.prefix8 = candPfx
+}
+
+func mkAccumulateRowStrAggs(
+	dst []mkStrAggSlot,
+	arena *[]byte,
+	strSpecs []mkAggSpec,
+	strCols []mkBatchStrCol,
+	r int,
+) {
+	for i := range strSpecs {
+		spec := &strSpecs[i]
+		sc := &strCols[spec.slot]
+		isMax := spec.kind == mkAggMaxString
+		if sc.repr == mkStrReprFlatDict && !sc.nullable {
+			if r < len(sc.dictCodes) {
+				code := sc.dictCodes[r]
+				if uint64(code) < uint64(len(sc.dictOffsets)-1) {
+					b := sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]]
+					mkUpdateStrAggBytes(&dst[i], arena, b, isMax)
+				}
+			}
+			continue
+		}
+		b, s, useStr, ok := sc.read(r)
+		if !ok {
+			continue
+		}
+		if !useStr {
+			mkUpdateStrAggBytes(&dst[i], arena, b, isMax)
+		} else {
+			mkUpdateStrAggString(&dst[i], arena, s, isMax)
+		}
+	}
+}
+
+func mkFinalizeAggs(words []uint64, strAggs []mkStrAggSlot, strArena []byte, plan *mkPlan, semantics NullSemantics, exactIntSumString bool, dst []Value) {
 	for i := range plan.aggs {
 		a := &plan.aggs[i]
 		off := a.wordOff
@@ -2391,6 +2590,15 @@ func mkFinalizeAggs(words []uint64, plan *mkPlan, semantics NullSemantics, exact
 				dst[i] = NullValue()
 			} else {
 				dst[i] = Float64Value(math.Float64frombits(words[off+1]))
+			}
+		case mkAggMinString, mkAggMaxString:
+			slot := &strAggs[a.strAggIdx]
+			if slot.off == mkStrAggUnset {
+				dst[i] = NullValue()
+			} else if slot.len == 0 {
+				dst[i] = StringBytesValue(mkEmptyNonNilBytes)
+			} else {
+				dst[i] = StringBytesValue(strArena[slot.off : slot.off+uint64(slot.len)])
 			}
 		}
 	}
@@ -2598,31 +2806,136 @@ func (pb *mkPartBuf) appendGeneralRec(h uint64, keyBytes []byte, aggWords []uint
 	return true
 }
 
+func (pb *mkPartBuf) appendGeneralStrRec(h uint64, keyBytes []byte, aggWords []uint64, strAggs []mkStrAggSlot, strArena []byte, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	need := 8 + binary.MaxVarintLen64 + len(keyBytes) + len(aggWords)*8
+	for i := range strAggs {
+		need += binary.MaxVarintLen64
+		if strAggs[i].off != mkStrAggUnset {
+			need += int(strAggs[i].len)
+		}
+	}
+	if pb.cur == nil || cap(pb.cur.data)-len(pb.cur.data) < need {
+		if !pb.ensureSpace(need, largeSlabOK, maxMem, curMem, peakMem) {
+			return false
+		}
+	}
+	b := pb.cur.data
+	b = binary.LittleEndian.AppendUint64(b, h)
+	b = appendMKStrBytes(b, keyBytes)
+	for _, w := range aggWords {
+		b = binary.LittleEndian.AppendUint64(b, w)
+	}
+	for i := range strAggs {
+		slot := &strAggs[i]
+		if slot.off == mkStrAggUnset {
+			b = append(b, 0)
+			continue
+		}
+		b = appendUvarintFast(b, uint64(slot.len)+1)
+		if slot.len > 0 {
+			b = append(b, strArena[slot.off:slot.off+uint64(slot.len)]...)
+		}
+	}
+	pb.cur.data = b
+	pb.count++
+	return true
+}
+
+type mkRawStrVal struct {
+	b      []byte
+	s      string
+	useStr bool
+	ok     bool
+}
+
+func (pb *mkPartBuf) appendGeneralStrRowRec(h uint64, keyBytes []byte, aggWords []uint64, strSpecs []mkAggSpec, strCols []mkBatchStrCol, r int, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	var valsStack [8]mkRawStrVal
+	var vals []mkRawStrVal
+	if len(strSpecs) <= len(valsStack) {
+		vals = valsStack[:len(strSpecs)]
+	} else {
+		vals = make([]mkRawStrVal, len(strSpecs))
+	}
+	need := 8 + binary.MaxVarintLen64 + len(keyBytes) + len(aggWords)*8
+	for i := range strSpecs {
+		b, s, useStr, ok := strCols[strSpecs[i].slot].read(r)
+		vals[i] = mkRawStrVal{b: b, s: s, useStr: useStr, ok: ok}
+		need += binary.MaxVarintLen64
+		if ok {
+			if !useStr {
+				need += len(b)
+			} else {
+				need += len(s)
+			}
+		}
+	}
+	if pb.cur == nil || cap(pb.cur.data)-len(pb.cur.data) < need {
+		if !pb.ensureSpace(need, largeSlabOK, maxMem, curMem, peakMem) {
+			return false
+		}
+	}
+	b := pb.cur.data
+	b = binary.LittleEndian.AppendUint64(b, h)
+	b = appendMKStrBytes(b, keyBytes)
+	for _, w := range aggWords {
+		b = binary.LittleEndian.AppendUint64(b, w)
+	}
+	for i := range vals {
+		v := &vals[i]
+		if !v.ok {
+			b = append(b, 0)
+			continue
+		}
+		if !v.useStr {
+			b = appendUvarintFast(b, uint64(len(v.b))+1)
+			if len(v.b) > 0 {
+				b = append(b, v.b...)
+			}
+		} else {
+			b = appendUvarintFast(b, uint64(len(v.s))+1)
+			if len(v.s) > 0 {
+				b = append(b, v.s...)
+			}
+		}
+	}
+	pb.cur.data = b
+	pb.count++
+	return true
+}
+
 // ============================================================================
 // Adaptive L1-Resident Worker-Local Pre-Aggregation Table
 // ============================================================================
 
 type mkLocalTable struct {
-	buckets   []uint32 // 2048 slots -> 8 KiB
-	hashes    []uint64
-	keyOffs   []uint64 // len == numEntries + 1
-	keyArena  []byte
-	aggWords  []uint64
-	stride    int
-	rowsSeen  int
-	accounted int64
+	buckets    []uint32 // 2048 slots -> 8 KiB
+	hashes     []uint64
+	keyOffs    []uint64 // len == numEntries + 1
+	keyArena   []byte
+	aggWords   []uint64
+	strAggs    []mkStrAggSlot
+	strArena   []byte
+	stride     int
+	numStrAggs int
+	rowsSeen   int
+	accounted  int64
 }
 
-func newMKLocalTable(stride int) *mkLocalTable {
+func newMKLocalTable(stride, numStrAggs int) *mkLocalTable {
 	t := &mkLocalTable{
-		buckets:  make([]uint32, mkLocalBuckets),
-		hashes:   make([]uint64, 0, mkLocalMaxEntries),
-		keyOffs:  make([]uint64, 1, mkLocalMaxEntries+1),
-		keyArena: make([]byte, 0, 32<<10),
-		stride:   stride,
+		buckets:    make([]uint32, mkLocalBuckets),
+		hashes:     make([]uint64, 0, mkLocalMaxEntries),
+		keyOffs:    make([]uint64, 1, mkLocalMaxEntries+1),
+		keyArena:   make([]byte, 0, 32<<10),
+		stride:     stride,
+		numStrAggs: numStrAggs,
 	}
 	if stride > 0 {
 		t.aggWords = make([]uint64, 0, mkLocalMaxEntries*stride)
+	}
+	if numStrAggs > 0 {
+		t.strAggs = make([]mkStrAggSlot, 0, mkLocalMaxEntries*numStrAggs)
+		t.strArena = make([]byte, 0, 32<<10)
 	}
 	return t
 }
@@ -2632,7 +2945,9 @@ func (t *mkLocalTable) approxBytes() int64 {
 		int64(cap(t.hashes))*8 +
 		int64(cap(t.keyOffs))*8 +
 		int64(cap(t.keyArena)) +
-		int64(cap(t.aggWords))*8
+		int64(cap(t.aggWords))*8 +
+		int64(cap(t.strAggs))*mkStrAggSlotSize +
+		int64(cap(t.strArena))
 }
 
 func (t *mkLocalTable) reset() {
@@ -2642,6 +2957,8 @@ func (t *mkLocalTable) reset() {
 	t.keyOffs[0] = 0
 	t.keyArena = t.keyArena[:0]
 	t.aggWords = t.aggWords[:0]
+	t.strAggs = t.strAggs[:0]
+	t.strArena = t.strArena[:0]
 	t.rowsSeen = 0
 }
 
@@ -2674,6 +2991,20 @@ func (t *mkLocalTable) findOrInsert(h uint64, keyBytes []byte) (idx int, isNew b
 				base := len(t.aggWords)
 				t.aggWords = t.aggWords[:base+t.stride]
 			}
+			if t.numStrAggs > 0 {
+				base := len(t.strAggs)
+				need := base + t.numStrAggs
+				if cap(t.strAggs) < need {
+					next := make([]mkStrAggSlot, need, need*2)
+					copy(next, t.strAggs)
+					t.strAggs = next
+				} else {
+					t.strAggs = t.strAggs[:need]
+				}
+				for k := 0; k < t.numStrAggs; k++ {
+					t.strAggs[base+k] = mkStrAggSlot{off: mkStrAggUnset}
+				}
+			}
 			t.buckets[pos] = tag | uint32(idx+1)
 			return idx, true
 		}
@@ -2704,6 +3035,22 @@ func (t *mkLocalTable) flushToParts(parts *[mkPartCount]mkPartBuf, countStarOnly
 				return false
 			}
 		}
+	} else if t.numStrAggs > 0 {
+		stride := t.stride
+		nsa := t.numStrAggs
+		for gi := 0; gi < n; gi++ {
+			h := t.hashes[gi]
+			kb := t.keyArena[t.keyOffs[gi]:t.keyOffs[gi+1]]
+			p := int(h >> mkPartShift)
+			var aw []uint64
+			if stride > 0 {
+				aw = t.aggWords[gi*stride : (gi+1)*stride]
+			}
+			sa := t.strAggs[gi*nsa : (gi+1)*nsa]
+			if !parts[p].appendGeneralStrRec(h, kb, aw, sa, t.strArena, largeSlabOK, maxMem, curMem, peakMem) {
+				return false
+			}
+		}
 	} else {
 		stride := t.stride
 		for gi := 0; gi < n; gi++ {
@@ -2728,18 +3075,21 @@ func (t *mkLocalTable) flushToParts(parts *[mkPartCount]mkPartBuf, countStarOnly
 // ============================================================================
 
 type mkPhase2Table struct {
-	buckets   []uint32 // 0=empty; else (topByteHash<<24) | (groupIdx+1)
-	hashes    []uint64
-	keyOffs   []uint64
-	keyArena  []byte
-	aggWords  []uint64
-	stride    int
-	accounted int64
+	buckets    []uint32 // 0=empty; else (topByteHash<<24) | (groupIdx+1)
+	hashes     []uint64
+	keyOffs    []uint64
+	keyArena   []byte
+	aggWords   []uint64
+	strAggs    []mkStrAggSlot
+	strArena   []byte
+	stride     int
+	numStrAggs int
+	accounted  int64
 }
 
 var mkPhase2TablePool sync.Pool
 
-func newMKPhase2Table(initBuckets, stride int) *mkPhase2Table {
+func newMKPhase2Table(initBuckets, stride, numStrAggs int) *mkPhase2Table {
 	if initBuckets < 64 {
 		initBuckets = 64
 	}
@@ -2748,29 +3098,35 @@ func newMKPhase2Table(initBuckets, stride int) *mkPhase2Table {
 		entCap = 32
 	}
 	t := &mkPhase2Table{
-		buckets:  make([]uint32, initBuckets),
-		hashes:   make([]uint64, 0, entCap),
-		keyOffs:  make([]uint64, 1, entCap+1),
-		keyArena: make([]byte, 0, entCap*32),
-		stride:   stride,
+		buckets:    make([]uint32, initBuckets),
+		hashes:     make([]uint64, 0, entCap),
+		keyOffs:    make([]uint64, 1, entCap+1),
+		keyArena:   make([]byte, 0, entCap*32),
+		stride:     stride,
+		numStrAggs: numStrAggs,
 	}
 	if stride > 0 {
 		t.aggWords = make([]uint64, 0, entCap*stride)
 	}
+	if numStrAggs > 0 {
+		t.strAggs = make([]mkStrAggSlot, 0, entCap*numStrAggs)
+		t.strArena = make([]byte, 0, entCap*32)
+	}
 	return t
 }
 
-func acquireMKPhase2Table(stride int, maxBudget int64) *mkPhase2Table {
+func acquireMKPhase2Table(stride, numStrAggs int, maxBudget int64) *mkPhase2Table {
 	if p := mkPhase2TablePool.Get(); p != nil {
 		t := p.(*mkPhase2Table)
 		t.stride = stride
+		t.numStrAggs = numStrAggs
 		t.reset()
 		if maxBudget <= 0 || t.approxBytes() <= maxBudget {
 			return t
 		}
 		mkPhase2TablePool.Put(t)
 	}
-	return newMKPhase2Table(256, stride)
+	return newMKPhase2Table(256, stride, numStrAggs)
 }
 
 func releaseMKPhase2Table(t *mkPhase2Table) {
@@ -2788,7 +3144,9 @@ func (t *mkPhase2Table) approxBytes() int64 {
 		int64(cap(t.hashes))*8 +
 		int64(cap(t.keyOffs))*8 +
 		int64(cap(t.keyArena)) +
-		int64(cap(t.aggWords))*8
+		int64(cap(t.aggWords))*8 +
+		int64(cap(t.strAggs))*mkStrAggSlotSize +
+		int64(cap(t.strArena))
 }
 
 func (t *mkPhase2Table) reset() {
@@ -2798,6 +3156,8 @@ func (t *mkPhase2Table) reset() {
 	t.keyOffs[0] = 0
 	t.keyArena = t.keyArena[:0]
 	t.aggWords = t.aggWords[:0]
+	t.strAggs = t.strAggs[:0]
+	t.strArena = t.strArena[:0]
 }
 
 func (t *mkPhase2Table) syncMem(maxMem int64, curMem, peakMem *atomic.Int64) bool {
@@ -3034,6 +3394,156 @@ func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, recAggs 
 	return nil
 }
 
+func (t *mkPhase2Table) consumeChunkGeneralWithStr(
+	chunk []byte,
+	plan *mkPlan,
+	recAggs []uint64,
+	recStrs [][]byte,
+	recStrValid []bool,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	pos := 0
+	n := len(chunk)
+	stride := plan.aggStride
+	numStrAggs := plan.numStrAggs
+	strSpecs := plan.strAggs
+	buckets := t.buckets
+	mask := uint32(len(buckets) - 1)
+	growAt := (len(buckets) * 7) / 10
+	hashes := t.hashes
+	keyOffs := t.keyOffs
+	keyArena := t.keyArena
+	aggWords := t.aggWords
+	strAggs := t.strAggs
+	strArena := t.strArena
+
+	for pos < n {
+		h := binary.LittleEndian.Uint64(chunk[pos : pos+8])
+		pos += 8
+		kLen, vn := readUvarintFast(chunk[pos:])
+		pos += vn
+		kEnd := pos + int(kLen)
+		kb := chunk[pos:kEnd]
+		pos = kEnd
+		for w := 0; w < stride; w++ {
+			recAggs[w] = binary.LittleEndian.Uint64(chunk[pos : pos+8])
+			pos += 8
+		}
+		for sa := 0; sa < numStrAggs; sa++ {
+			encLen, sn := readUvarintFast(chunk[pos:])
+			pos += sn
+			if encLen == 0 {
+				recStrValid[sa] = false
+				recStrs[sa] = nil
+			} else {
+				sLen := int(encLen - 1)
+				recStrValid[sa] = true
+				recStrs[sa] = chunk[pos : pos+sLen]
+				pos += sLen
+			}
+		}
+
+		tag := uint32(((h >> 48) & 0xFF) << 24)
+		bi := uint32(h) & mask
+		found := -1
+		for {
+			b := buckets[bi]
+			if b == 0 {
+				break
+			}
+			if (b & 0xFF000000) == tag {
+				gi := int((b & 0x00FFFFFF) - 1)
+				if hashes[gi] == h {
+					s, e := keyOffs[gi], keyOffs[gi+1]
+					if int(e-s) == len(kb) && dictEvalBytesEqualSameLen(keyArena[s:e], kb) {
+						found = gi
+						break
+					}
+				}
+			}
+			bi = (bi + 1) & mask
+		}
+		if found >= 0 {
+			if stride > 0 {
+				base := found * stride
+				mkMergeAggWords(aggWords[base:base+stride], recAggs, plan)
+			}
+			prevStrArenaCap := cap(strArena)
+			sBase := found * numStrAggs
+			for sa := 0; sa < numStrAggs; sa++ {
+				if recStrValid[sa] {
+					mkUpdateStrAggBytes(&strAggs[sBase+sa], &strArena, recStrs[sa], strSpecs[sa].kind == mkAggMaxString)
+				}
+			}
+			if maxMem > 0 && cap(strArena) != prevStrArenaCap {
+				t.hashes, t.keyOffs, t.keyArena, t.aggWords, t.strAggs, t.strArena = hashes, keyOffs, keyArena, aggWords, strAggs, strArena
+				if !t.syncMem(maxMem, curMem, peakMem) {
+					return errMultiKeyFallback
+				}
+			}
+			continue
+		}
+
+		if len(hashes) >= mkMaxGroupsPerTbl {
+			t.hashes, t.keyOffs, t.keyArena, t.aggWords, t.strAggs, t.strArena = hashes, keyOffs, keyArena, aggWords, strAggs, strArena
+			return errMultiKeyFallback
+		}
+		if len(hashes)+1 > growAt {
+			t.hashes, t.keyOffs, t.keyArena, t.aggWords, t.strAggs, t.strArena = hashes, keyOffs, keyArena, aggWords, strAggs, strArena
+			if err := t.grow(maxMem, curMem, peakMem); err != nil {
+				return err
+			}
+			buckets = t.buckets
+			mask = uint32(len(buckets) - 1)
+			growAt = (len(buckets) * 7) / 10
+			bi = uint32(h) & mask
+			for buckets[bi] != 0 {
+				bi = (bi + 1) & mask
+			}
+		}
+
+		gi := len(hashes)
+		prevArenaCap := cap(keyArena)
+		prevStrArenaCap := cap(strArena)
+		prevStrAggsCap := cap(strAggs)
+		hashes = append(hashes, h)
+		keyArena = append(keyArena, kb...)
+		keyOffs = append(keyOffs, uint64(len(keyArena)))
+		if stride > 0 {
+			aggWords = append(aggWords, recAggs...)
+		}
+		for sa := 0; sa < numStrAggs; sa++ {
+			if !recStrValid[sa] {
+				strAggs = append(strAggs, mkStrAggSlot{off: mkStrAggUnset})
+			} else {
+				b := recStrs[sa]
+				off := uint64(len(strArena))
+				strArena = append(strArena, b...)
+				strAggs = append(strAggs, mkStrAggSlot{
+					off:     off,
+					len:     uint32(len(b)),
+					cap:     uint32(len(b)),
+					prefix8: bePrefix8(b),
+				})
+			}
+		}
+		buckets[bi] = tag | uint32(gi+1)
+
+		if maxMem > 0 && (gi&63 == 0 || cap(keyArena) != prevArenaCap || cap(strArena) != prevStrArenaCap || cap(strAggs) != prevStrAggsCap) {
+			t.hashes, t.keyOffs, t.keyArena, t.aggWords, t.strAggs, t.strArena = hashes, keyOffs, keyArena, aggWords, strAggs, strArena
+			if !t.syncMem(maxMem, curMem, peakMem) {
+				return errMultiKeyFallback
+			}
+		}
+	}
+	t.hashes, t.keyOffs, t.keyArena, t.aggWords, t.strAggs, t.strArena = hashes, keyOffs, keyArena, aggWords, strAggs, strArena
+	if maxMem > 0 && !t.syncMem(maxMem, curMem, peakMem) {
+		return errMultiKeyFallback
+	}
+	return nil
+}
+
 // ============================================================================
 // Owned Tuple Cloning & Top-K Helpers (Self-Contained, Zero Sibling Coupling)
 // ============================================================================
@@ -3143,24 +3653,34 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 
 var mkLocalTablePool sync.Pool
 
-func acquireMKLocalTable(stride int) *mkLocalTable {
+func acquireMKLocalTable(stride, numStrAggs int) *mkLocalTable {
 	if p := mkLocalTablePool.Get(); p != nil {
 		t := p.(*mkLocalTable)
 		t.stride = stride
+		t.numStrAggs = numStrAggs
 		if stride > 0 && cap(t.aggWords) < mkLocalMaxEntries*stride {
 			t.aggWords = make([]uint64, 0, mkLocalMaxEntries*stride)
+		}
+		if numStrAggs > 0 {
+			if cap(t.strAggs) < mkLocalMaxEntries*numStrAggs {
+				t.strAggs = make([]mkStrAggSlot, 0, mkLocalMaxEntries*numStrAggs)
+			}
+			if cap(t.strArena) == 0 {
+				t.strArena = make([]byte, 0, 32<<10)
+			}
 		}
 		t.reset()
 		return t
 	}
-	return newMKLocalTable(stride)
+	return newMKLocalTable(stride, numStrAggs)
 }
 
 func releaseMKLocalTable(t *mkLocalTable) {
 	if t == nil {
 		return
 	}
-	if cap(t.keyArena) <= 512<<10 && cap(t.aggWords) <= mkLocalMaxEntries*16 {
+	if cap(t.keyArena) <= 512<<10 && cap(t.strArena) <= 512<<10 &&
+		cap(t.aggWords) <= mkLocalMaxEntries*16 && cap(t.strAggs) <= mkLocalMaxEntries*8 {
 		t.reset()
 		mkLocalTablePool.Put(t)
 	}
@@ -3291,7 +3811,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 		}
 		// Enable adaptive L1 local pre-agg when budget comfortably permits it.
-		lt := acquireMKLocalTable(plan.aggStride)
+		lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs)
 		ltBytes := lt.approxBytes()
 		if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, ltBytes, maxMem) {
 			lt.accounted = ltBytes
@@ -3304,13 +3824,28 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		return ws, nil
 	}
 
+	populateHashes := plan.hasStrColKey
+	if populateHashes && preFilter != nil {
+		// PreFilterColumns carries filter-only dict columns (e.g. URL/Title for
+		// LIKE '%needle%'). PopulateDictHashes hashes every dict column decoded
+		// during pre-filtering (even on 0-hit parts), so skip it when a dict
+		// substring filter is active and hash only surviving key rows on demand.
+		for i := range fastFilter {
+			k := fastFilter[i].kind
+			if k == colPredDictLike || k == colPredDictMultiLike {
+				populateHashes = false
+				break
+			}
+		}
+	}
+
 	scanOpts := collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		ZonePredicates:                zonePreds,
 		FilterOnlyColumns:             filterOnlyCols,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
-		PopulateDictHashes:            wantPopulateDictHashes(plan.hasStrColKey),
+		PopulateDictHashes:            wantPopulateDictHashes(populateHashes),
 		ZeroCopyGranules:              useZeroCopyGranules,
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
@@ -3321,6 +3856,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	semantics := cp.opts.NullSemantics
 	countStarOnly := plan.countStarOnly
 	aggStride := plan.aggStride
+	numStrAggs := plan.numStrAggs
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, scanOpts, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if preFilter == nil {
@@ -3477,12 +4013,8 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r)
 
 				prevArenaCap := cap(lt.keyArena)
+				prevStrArenaCap := cap(lt.strArena)
 				gi, isNew := lt.findOrInsert(h, keyBuf)
-				if isNew && maxMem > 0 && cap(lt.keyArena) != prevArenaCap {
-					if !lt.syncMem(maxMem, &curMem, &peakMem) {
-						return errMultiKeyFallback
-					}
-				}
 				lt.rowsSeen++
 				if countStarOnly {
 					if isNew {
@@ -3490,9 +4022,20 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					} else {
 						lt.aggWords[gi]++
 					}
-				} else if aggStride > 0 {
-					base := gi * aggStride
-					mkAccumulateRowAggs(lt.aggWords[base:base+aggStride], plan, cols, strCols, semantics, r, isNew)
+				} else {
+					if aggStride > 0 {
+						base := gi * aggStride
+						mkAccumulateRowAggs(lt.aggWords[base:base+aggStride], plan, cols, strCols, semantics, r, isNew)
+					}
+					if numStrAggs > 0 {
+						sBase := gi * numStrAggs
+						mkAccumulateRowStrAggs(lt.strAggs[sBase:sBase+numStrAggs], &lt.strArena, plan.strAggs, strCols, r)
+					}
+				}
+				if maxMem > 0 && (cap(lt.keyArena) != prevArenaCap || cap(lt.strArena) != prevStrArenaCap) {
+					if !lt.syncMem(maxMem, &curMem, &peakMem) {
+						return errMultiKeyFallback
+					}
 				}
 				nEnt := len(lt.hashes)
 				if nEnt == mkLocalEarlyCheck && lt.rowsSeen*100 < nEnt*115 {
@@ -3509,7 +4052,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					ws.localDisabled = true
 					i++
 					break
-				} else if nEnt >= mkLocalMaxEntries || len(lt.keyArena) >= 512<<10 {
+				} else if nEnt >= mkLocalMaxEntries || len(lt.keyArena)+len(lt.strArena) >= 512<<10 {
 					keepLocal := lt.rowsSeen*100 >= nEnt*115
 					if !lt.flushToParts(&ws.parts, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
 						return errMultiKeyFallback
@@ -3556,6 +4099,26 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 						cur.data = b
 						pb.count++
 					} else if !pb.appendCountStarRec(h, keyBuf, 1, largeSlabOK, maxMem, &curMem, &peakMem) {
+						return errMultiKeyFallback
+					}
+				}
+			} else if numStrAggs > 0 {
+				for ; i < rowCount; i++ {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					r := i
+					if useMatched {
+						r = matched[i]
+					}
+					var h uint64
+					keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r)
+					if aggStride > 0 {
+						mkExtractRowAggWords(ws.aggScratch, plan, cols, strCols, semantics, r)
+					}
+					if !ws.parts[h>>mkPartShift].appendGeneralStrRowRec(h, keyBuf, ws.aggScratch, plan.strAggs, strCols, r, largeSlabOK, maxMem, &curMem, &peakMem) {
 						return errMultiKeyFallback
 					}
 				}
@@ -3720,19 +4283,33 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	numAggs := len(plan.aggs)
 	exactIntSumString := cp.opts.ExactIntSumString
 
+	fastTopKCountWordOff := -1
+	if fastTopKSlot >= numKeys && fastTopKSlot < numKeys+numAggs {
+		a := &plan.aggs[fastTopKSlot-numKeys]
+		if a.kind == mkAggCountStar || a.kind == mkAggCountCol {
+			fastTopKCountWordOff = a.wordOff
+		}
+	}
+
 	runPhase2Worker := func(pw int) {
 		var (
-			tbl        *mkPhase2Table
-			tupScratch = make([]Value, numKeys+numAggs)
-			recAggs    []uint64
-			keyScratch []Value
-			rowArena   ByteArena
-			heapItems  []mkTopKItem
-			outTuples  [][]Value
-			seqCounter int
+			tbl         *mkPhase2Table
+			tupScratch  = make([]Value, numKeys+numAggs)
+			recAggs     []uint64
+			recStrs     [][]byte
+			recStrValid []bool
+			keyScratch  []Value
+			rowArena    ByteArena
+			heapItems   []mkTopKItem
+			outTuples   [][]Value
+			seqCounter  int
 		)
 		if !countStarOnly && aggStride > 0 {
 			recAggs = make([]uint64, aggStride)
+		}
+		if numStrAggs > 0 {
+			recStrs = make([][]byte, numStrAggs)
+			recStrValid = make([]bool, numStrAggs)
 		}
 		if useTopK {
 			keyScratch = make([]Value, len(cp.orderBy))
@@ -3796,11 +4373,11 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			p := nonEmptyParts[idx]
 
 			if tbl == nil {
-				tbl = acquireMKPhase2Table(aggStride, p2PoolBudget)
+				tbl = acquireMKPhase2Table(aggStride, numStrAggs, p2PoolBudget)
 				initBytes := tbl.approxBytes()
 				if !mkTryReserveMem(&curMem, &peakMem, initBytes, maxMem) {
 					releaseMKPhase2Table(tbl)
-					tbl = newMKPhase2Table(64, aggStride)
+					tbl = newMKPhase2Table(64, aggStride, numStrAggs)
 					initBytes = tbl.approxBytes()
 					if !mkTryReserveMem(&curMem, &peakMem, initBytes, maxMem) {
 						tbl = nil
@@ -3833,6 +4410,11 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 							setPhase2Err(err)
 							return
 						}
+					} else if numStrAggs > 0 {
+						if err := tbl.consumeChunkGeneralWithStr(pb.chunks[ci].data, plan, recAggs, recStrs, recStrValid, maxMem, &curMem, &peakMem); err != nil {
+							setPhase2Err(err)
+							return
+						}
 					} else {
 						if err := tbl.consumeChunkGeneral(pb.chunks[ci].data, plan, recAggs, maxMem, &curMem, &peakMem); err != nil {
 							setPhase2Err(err)
@@ -3857,11 +4439,12 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					}
 				}
 
-				// Fast primary int64 Top-K pre-check for COUNT(*)-only queries
-				// BEFORE decoding composite string keys!
-				if countStarOnly && cp.havingExpr == nil && useTopK && len(heapItems) == keep &&
-					fastTopKSlot == numKeys && heapItems[0].keys[0].Kind == KindInt64 {
-					cnt := int64(tbl.aggWords[gi])
+				// Fast primary int64 Top-K pre-check for COUNT(*)/COUNT(col)
+				// ORDER BY queries BEFORE decoding composite string keys or
+				// finalizing string aggregates!
+				if fastTopKCountWordOff >= 0 && cp.havingExpr == nil && useTopK && len(heapItems) == keep &&
+					heapItems[0].keys[0].Kind == KindInt64 {
+					cnt := int64(tbl.aggWords[gi*aggStride+fastTopKCountWordOff])
 					worst := heapItems[0].keys[0].I64
 					if fastTopKDesc {
 						if cnt < worst {
@@ -3877,8 +4460,17 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				if countStarOnly {
 					tupScratch[numKeys] = Int64Value(int64(tbl.aggWords[gi]))
 				} else if numAggs > 0 {
-					base := gi * aggStride
-					mkFinalizeAggs(tbl.aggWords[base:base+aggStride], plan, semantics, exactIntSumString, tupScratch[numKeys:])
+					var words []uint64
+					if aggStride > 0 {
+						base := gi * aggStride
+						words = tbl.aggWords[base : base+aggStride]
+					}
+					var sAggs []mkStrAggSlot
+					if numStrAggs > 0 {
+						sBase := gi * numStrAggs
+						sAggs = tbl.strAggs[sBase : sBase+numStrAggs]
+					}
+					mkFinalizeAggs(words, sAggs, tbl.strArena, plan, semantics, exactIntSumString, tupScratch[numKeys:])
 				}
 
 				if cp.havingExpr != nil {

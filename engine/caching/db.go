@@ -13045,6 +13045,7 @@ func appendOnlyEntryCapacityForBytes(capacity, estimatedBytesPerEntry int) int {
 
 const (
 	appendOnlyEntryStructBytes            = 48
+	appendOnlyEntryPoolRetainMaxEntries   = 1 << 17
 	appendOnlySparseTrimNonCheckpointMult = 8
 )
 
@@ -13069,6 +13070,9 @@ func appendOnlySparseMutableTrimTargetEntries(liveEntries, retainCapacity, estim
 	pow2 := 1 << bits.Len(uint(target-1))
 	if pow2 < appendOnlyEntryHintMinEntries {
 		pow2 = appendOnlyEntryHintMinEntries
+	}
+	if pow2 > appendOnlyEntryPoolRetainMaxEntries {
+		return target
 	}
 	if retainCapacity > 0 && minTarget*appendOnlyEntryStructBytes <= retainCapacity && pow2*appendOnlyEntryStructBytes > retainCapacity {
 		if half := pow2 >> 1; half >= minTarget && half*appendOnlyEntryStructBytes <= retainCapacity {

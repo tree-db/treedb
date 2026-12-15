@@ -101,5 +101,10 @@ func TestTrimSparseAppendOnlyMutableShards_SkipsActiveNonSparseShardAndAlignsPow
 		if exact != 10000 {
 			t.Fatalf("exact target=%d, want 10000 (within 512 KiB byte budget)", exact)
 		}
+		// Never round above the 131072-slot entry pool limit where reuse is impossible.
+		abovePool := appendOnlySparseMutableTrimTargetEntries(104859, 0, appendOnlyEstimatedBytesPerEntryDefault)
+		if abovePool != 131073 {
+			t.Fatalf("above-pool target=%d, want exact 131073", abovePool)
+		}
 	})
 }

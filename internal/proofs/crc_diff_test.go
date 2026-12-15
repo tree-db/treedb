@@ -352,6 +352,68 @@ func verifyGoldenVectorAgainstGo(t *testing.T, v proofs.GoldenVector) {
 	}
 }
 
+func verifyCRCZeroShiftBasis(
+	t testing.TB,
+	client *proofs.OracleClient,
+	shiftFn func(sum uint32, n int) uint32,
+	appendZerosFn func(sum uint32, n int) uint32,
+) error {
+	t.Helper()
+
+	maxPow := bits.UintSize - 2 // 62 on 64-bit, 30 on 32-bit
+	var lengths []uint64
+	lengths = append(lengths, 0, 1, 2, 3, 4, 7, 8, 15, 16, page.PageSize-8, page.PageSize, 65535, (1<<32)+7, uint64(math.MaxInt), math.MaxInt64)
+	for k := 0; k <= 62; k++ {
+		lengths = append(lengths, uint64(1)<<k)
+	}
+
+	if client != nil {
+		for _, n := range lengths {
+			basis := callLeanShiftBasis(t, client, n)
+			if n > uint64(math.MaxInt) {
+				// On 32-bit platforms, skip Go int-parameterized calls while retaining Lean oracle coverage.
+				for _, seedCRC := range []uint32{0, 0xffffffff, 0x12345678} {
+					_ = callLeanCRC(t, client, "append_zeros", crcAppendZerosReq{CRC: seedCRC, N: n})
+				}
+				continue
+			}
+			for b := 0; b < 32; b++ {
+				got := shiftFn(uint32(1)<<b, int(n))
+				if got != basis[b] {
+					return fmt.Errorf("shift_basis mismatch n=%d bit=%d: lean=%#x got=%#x", n, b, basis[b], got)
+				}
+			}
+			// Also verify AppendZeros against Lean for each boundary/power-of-two n.
+			if appendZerosFn != nil {
+				for _, seedCRC := range []uint32{0, 0xffffffff, 0x12345678} {
+					leanAZ := callLeanCRC(t, client, "append_zeros", crcAppendZerosReq{CRC: seedCRC, N: n})
+					goAZ := appendZerosFn(seedCRC, int(n))
+					if goAZ != leanAZ {
+						return fmt.Errorf("append_zeros mismatch crc=%#x n=%d: lean=%#x got=%#x", seedCRC, n, leanAZ, goAZ)
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	// Zero-Lean fallback: verify algebraic squaring consistency Z^(2^(k+1)) == Z^(2^k) ∘ Z^(2^k)
+	// across all k=0..maxPow-1 and all 32 basis vectors.
+	for k := 0; k < maxPow; k++ {
+		n := 1 << k
+		n2 := 1 << (k + 1)
+		for b := 0; b < 32; b++ {
+			v1 := shiftFn(uint32(1)<<b, n)
+			v2 := shiftFn(v1, n)
+			direct := shiftFn(uint32(1)<<b, n2)
+			if v2 != direct {
+				return fmt.Errorf("squaring recurrence mismatch k=%d bit=%d: composed=%#x direct=%#x", k, b, v2, direct)
+			}
+		}
+	}
+	return nil
+}
+
 func TestCRCLeanDifferential(t *testing.T) {
 	client := proofs.OpenOracle(t)
 
@@ -408,53 +470,11 @@ func TestCRCLeanDifferential(t *testing.T) {
 	})
 
 	t.Run("ExhaustiveBasis2Pow62", func(t *testing.T) {
-		maxPow := bits.UintSize - 2 // 62 on 64-bit, 30 on 32-bit
-		var lengths []uint64
-		lengths = append(lengths, 0, 1, 2, 3, 4, 7, 8, 15, 16, page.PageSize-8, page.PageSize, 65535, (1<<32)+7, uint64(math.MaxInt), math.MaxInt64)
-		for k := 0; k <= 62; k++ {
-			lengths = append(lengths, uint64(1)<<k)
+		prodShift := func(sum uint32, n int) uint32 {
+			return crc.Combine(sum, 0, n)
 		}
-
-		if client != nil {
-			for _, n := range lengths {
-				basis := callLeanShiftBasis(t, client, n)
-				if n > uint64(math.MaxInt) {
-					// On 32-bit platforms, skip Go int-parameterized calls while retaining Lean oracle coverage.
-					for _, seedCRC := range []uint32{0, 0xffffffff, 0x12345678} {
-						_ = callLeanCRC(t, client, "append_zeros", crcAppendZerosReq{CRC: seedCRC, N: n})
-					}
-					continue
-				}
-				for b := 0; b < 32; b++ {
-					got := crc.Combine(uint32(1)<<b, 0, int(n))
-					if got != basis[b] {
-						t.Fatalf("shift_basis mismatch n=%d bit=%d: lean=%#x treedb=%#x", n, b, basis[b], got)
-					}
-				}
-				// Also verify AppendZeros against Lean for each boundary/power-of-two n
-				for _, seedCRC := range []uint32{0, 0xffffffff, 0x12345678} {
-					leanAZ := callLeanCRC(t, client, "append_zeros", crcAppendZerosReq{CRC: seedCRC, N: n})
-					goAZ := crc.AppendZeros(seedCRC, int(n))
-					if goAZ != leanAZ {
-						t.Fatalf("append_zeros mismatch crc=%#x n=%d: lean=%#x treedb=%#x", seedCRC, n, leanAZ, goAZ)
-					}
-				}
-			}
-		} else {
-			// Zero-Lean fallback: verify algebraic squaring consistency Z^(2^(k+1)) == Z^(2^k) ∘ Z^(2^k)
-			// across all k=0..maxPow-1 and all 32 basis vectors.
-			for k := 0; k < maxPow; k++ {
-				n := 1 << k
-				n2 := 1 << (k + 1)
-				for b := 0; b < 32; b++ {
-					v1 := crc.Combine(uint32(1)<<b, 0, n)
-					v2 := crc.Combine(v1, 0, n)
-					direct := crc.Combine(uint32(1)<<b, 0, n2)
-					if v2 != direct {
-						t.Fatalf("squaring recurrence mismatch k=%d bit=%d: composed=%#x direct=%#x", k, b, v2, direct)
-					}
-				}
-			}
+		if err := verifyCRCZeroShiftBasis(t, client, prodShift, crc.AppendZeros); err != nil {
+			t.Fatal(err)
 		}
 	})
 
@@ -800,24 +820,23 @@ func TestCRCMutationKillsWrongPageCancelShift(t *testing.T) {
 }
 
 // Mutation negative control (c): flipping 1 bit in a GF(2) basis shift must be
-// caught and killed by the exhaustive basis check.
+// caught and killed by the shared exhaustive basis verification helper.
 func TestCRCMutationKillsFlippedBasisBit(t *testing.T) {
 	client := proofs.OpenOracle(t)
 
-	const n = uint64(page.PageSize - 8)
 	const targetBit = 7
+	const targetLen = 1 << 10
 
-	expected := crc.Combine(uint32(1)<<targetBit, 0, int(n))
-	if client != nil {
-		basis := callLeanShiftBasis(t, client, n)
-		if basis[targetBit] != expected {
-			t.Fatalf("oracle/treedb disagreement: lean=%#x treedb=%#x", basis[targetBit], expected)
+	mutatedShift := func(sum uint32, n int) uint32 {
+		got := crc.Combine(sum, 0, n)
+		if sum == uint32(1)<<targetBit && n == targetLen {
+			return got ^ 1
 		}
+		return got
 	}
 
-	// Buggy mutant: flips LSB of the basis image.
-	gotMutant := expected ^ 1
-	if gotMutant == expected {
-		t.Fatalf("mutation survived: flipped basis bit unexpectedly matched %#x", expected)
+	err := verifyCRCZeroShiftBasis(t, client, mutatedShift, crc.AppendZeros)
+	if err == nil {
+		t.Fatalf("mutation survived: flipped LSB for basis bit %d at n=%d was not caught by verifyCRCZeroShiftBasis", targetBit, targetLen)
 	}
 }

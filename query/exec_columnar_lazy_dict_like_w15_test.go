@@ -50,12 +50,16 @@ func TestW15BuildPreFilterSpec_CheapPredFirst(t *testing.T) {
 	columnarPreFilterForceDisable.Store(false)
 
 	// 1. Q21 shape: scanCols=[SearchPhrase, URL], WHERE URL LIKE '%google%' AND SearchPhrase <> ''.
-	// Cheap pred (SearchPhrase <> '') goes into PreFilterColumns so URL is treated as payload
-	// and skipped on granules with 0 non-empty SearchPhrase rows.
+	// Lazy-enabled PREWHERE puts cheap pred (SearchPhrase <> '') in PreFilterColumns so URL is treated
+	// as payload and skipped on granules with 0 non-empty SearchPhrase rows, while non-lazy callers
+	// (buildColumnarPreFilterSpec) remain unchanged.
 	q21Cols := []string{"SearchPhrase", "URL"}
 	q21Expr := And(Like(Field("URL"), "%google%"), Neq(Field("SearchPhrase"), Lit(StringValue(""))))
 	ce, fp := compileFilter(t, q21Cols, q21Expr)
-	pf := buildColumnarPreFilterSpec(q21Cols, ce, fp, NullSemanticsSQL, 4, false)
+	if nonLazyPF := buildColumnarPreFilterSpec(q21Cols, ce, fp, NullSemanticsSQL, 4, false); nonLazyPF != nil {
+		t.Fatalf("Q21 non-lazy buildColumnarPreFilterSpec = %+v, want nil", nonLazyPF)
+	}
+	pf := buildColumnarPreFilterSpecWithLazyLike(q21Cols, ce, fp, NullSemanticsSQL, 4, false)
 	if pf == nil {
 		t.Fatalf("Q21: expected non-nil preFilterSpec when cheap pred separates from LIKE col")
 	}
@@ -76,7 +80,7 @@ func TestW15BuildPreFilterSpec_CheapPredFirst(t *testing.T) {
 		Neq(Field("SearchPhrase"), Lit(StringValue(""))),
 	)
 	ce, fp = compileFilter(t, q22Cols, q22Expr)
-	pf = buildColumnarPreFilterSpec(q22Cols, ce, fp, NullSemanticsSQL, 4, false)
+	pf = buildColumnarPreFilterSpecWithLazyLike(q22Cols, ce, fp, NullSemanticsSQL, 4, false)
 	if pf == nil {
 		t.Fatalf("Q22: expected non-nil preFilterSpec")
 	}
@@ -87,10 +91,18 @@ func TestW15BuildPreFilterSpec_CheapPredFirst(t *testing.T) {
 		t.Fatalf("Q22 prePreds=%d fullPreds=%d, want 1 and 3", len(pf.prePreds), len(pf.fullPreds))
 	}
 
+	// 2b. Non-lazy callers (e.g. LateTopN / row scan with payload col) keep all filter predicates in prePreds.
+	topNCols := []string{"SearchPhrase", "URL", "Payload"}
+	ce, fp = compileFilter(t, topNCols, q21Expr)
+	nonLazyTopN := buildColumnarPreFilterSpec(topNCols, ce, fp, NullSemanticsSQL, 4, true)
+	if nonLazyTopN == nil || len(nonLazyTopN.prePreds) != 2 || !reflect.DeepEqual(nonLazyTopN.preCols, []string{"SearchPhrase", "URL"}) {
+		t.Fatalf("non-lazy TopN preFilterSpec = %+v, want preCols=[SearchPhrase URL] prePreds=2", nonLazyTopN)
+	}
+
 	// 3. Only LIKE (no cheap pred): keeps URL in preCols as before.
 	onlyLikeExpr := Like(Field("URL"), "%google%")
 	ce, fp = compileFilter(t, q21Cols, onlyLikeExpr)
-	pf = buildColumnarPreFilterSpec(q21Cols, ce, fp, NullSemanticsSQL, 4, false)
+	pf = buildColumnarPreFilterSpecWithLazyLike(q21Cols, ce, fp, NullSemanticsSQL, 4, false)
 	if pf == nil || !reflect.DeepEqual(pf.preCols, []string{"URL"}) {
 		t.Fatalf("OnlyLike preCols = %v, want [URL]", pf)
 	}
@@ -99,7 +111,7 @@ func TestW15BuildPreFilterSpec_CheapPredFirst(t *testing.T) {
 	cheapOnlyCols := []string{"CounterID", "SearchPhrase", "URL"}
 	cheapOnlyExpr := And(Eq(Field("CounterID"), Lit(Int64Value(62))), Neq(Field("SearchPhrase"), Lit(StringValue(""))))
 	ce, fp = compileFilter(t, cheapOnlyCols, cheapOnlyExpr)
-	pf = buildColumnarPreFilterSpec(cheapOnlyCols, ce, fp, NullSemanticsSQL, 4, false)
+	pf = buildColumnarPreFilterSpecWithLazyLike(cheapOnlyCols, ce, fp, NullSemanticsSQL, 4, false)
 	if pf == nil || !reflect.DeepEqual(pf.preCols, []string{"CounterID", "SearchPhrase"}) {
 		t.Fatalf("CheapOnly preCols = %v, want [CounterID SearchPhrase]", pf)
 	}

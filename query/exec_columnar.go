@@ -559,6 +559,32 @@ func buildColumnarPreFilterSpec(
 	workers int,
 	trackPhysGranules bool,
 ) *columnarPreFilterSpec {
+	return buildColumnarPreFilterSpecWithOptions(scanCols, filterExpr, fastFilter, semantics, workers, trackPhysGranules, false)
+}
+
+// buildColumnarPreFilterSpecWithLazyLike is the lazy-dict-LIKE-aware variant
+// of buildColumnarPreFilterSpec for executors that evaluate deferred
+// other-column dict LIKE/NOT LIKE predicates via columnarLazyDictLikeCache.
+func buildColumnarPreFilterSpecWithLazyLike(
+	scanCols []string,
+	filterExpr *CompiledExpr,
+	fastFilter []columnarFastPred,
+	semantics NullSemantics,
+	workers int,
+	trackPhysGranules bool,
+) *columnarPreFilterSpec {
+	return buildColumnarPreFilterSpecWithOptions(scanCols, filterExpr, fastFilter, semantics, workers, trackPhysGranules, true)
+}
+
+func buildColumnarPreFilterSpecWithOptions(
+	scanCols []string,
+	filterExpr *CompiledExpr,
+	fastFilter []columnarFastPred,
+	semantics NullSemantics,
+	workers int,
+	trackPhysGranules bool,
+	deferOtherColDictLike bool,
+) *columnarPreFilterSpec {
 	if columnarPreFilterForceDisable.Load() || len(scanCols) <= 1 || len(fastFilter) == 0 || !isInfallibleTopNExpr(filterExpr) {
 		return nil
 	}
@@ -568,15 +594,15 @@ func buildColumnarPreFilterSpec(
 		}
 	}
 
-	// When fastFilter combines cheap non-LIKE predicate(s) with expensive dict
-	// LIKE/NOT LIKE predicate(s) on *other* columns, omit those other-column
-	// LIKE predicates from PREWHERE so granules with 0 cheap matches skip
-	// decoding the LIKE columns completely, and surviving granules can evaluate
-	// dict LIKE lazily on surviving rows. Keep any LIKE predicate whose column
-	// is already decoded by a cheap predicate so PREWHERE still prunes payload
-	// columns (e.g. `SearchPhrase <> '' AND SearchPhrase LIKE '%x%'`).
+	// When a lazy-dict-LIKE-enabled executor combines cheap non-LIKE
+	// predicate(s) with expensive dict LIKE/NOT LIKE predicate(s) on *other*
+	// columns, omit those other-column LIKE predicates from PREWHERE so
+	// granules with 0 cheap matches skip decoding the LIKE columns completely,
+	// and surviving granules evaluate dict LIKE lazily on surviving rows. Keep
+	// any LIKE predicate whose column is already decoded by a cheap predicate
+	// so PREWHERE still prunes payload columns.
 	preSource := fastFilter
-	if !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter) {
+	if deferOtherColDictLike && !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter) {
 		cheapCols := make(map[string]struct{}, len(fastFilter))
 		for i := range fastFilter {
 			if !isExpensiveDictLikePred(&fastFilter[i]) {

@@ -3771,7 +3771,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 
 	var preFilter *columnarPreFilterSpec
 	if hasFastFilter {
-		preFilter = buildColumnarPreFilterSpec(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
+		preFilter = buildColumnarPreFilterSpecWithLazyLike(cp.columnarFields, cp.filterExpr, fastFilter, cp.opts.NullSemantics, workers, false)
 	}
 
 	// Always prefer zero-copy granule decoding: PreFilterGranule when preFilter

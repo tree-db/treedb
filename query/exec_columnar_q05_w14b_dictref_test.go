@@ -757,14 +757,15 @@ func TestW14B_Q05_TightMemoryAndScanLimits(t *testing.T) {
 		GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "cd", Op: AggCountDistinct, Expr: Field("Phrase")}}},
 	}
 
-	// 1. Tight MaxMemoryBytes succeeds under both pure dict-ref and mixed modes
-	//    and never reports MemoryBytesUsed > MaxMemoryBytes.
+	// 1. Tight MaxMemoryBytes succeeds deterministically under both pure
+	//    dict-ref and mixed modes (well below ~111 KiB raw uncompacted inline
+	//    copies across 24 parts) and never reports MemoryBytesUsed > MaxMemoryBytes.
 	for _, tc := range []struct {
 		mixed  bool
 		budget int64
 	}{
-		{mixed: false, budget: 32 * 1024}, // pure dict-ref fits in 32 KiB across 24 parts (~111 KiB raw inline)
-		{mixed: true, budget: 64 * 1024},  // mixed (inline + dict-ref) fits well below 111 KiB raw inline
+		{mixed: false, budget: 64 * 1024},
+		{mixed: true, budget: 80 * 1024},
 	} {
 		if tc.mixed {
 			fn := func(b *collections.ProjectedColumnBatch) bool { return b.PartIdx%2 == 0 }

@@ -7,6 +7,8 @@
   swizzle guard (`internal/tree/internal_route_cache.go`).
 -/
 
+import TreedbProofs.OracleJSON
+
 namespace TreeDBProofs
 
 /-! ## Dependency Fencing, Snapshot Retention & Observed Swizzle Guard -/
@@ -107,6 +109,9 @@ theorem swizzle_invalidated_or_epoch_mismatch_never_followed
     simp [hE]
   · have hP : (entry.pageId == expectedPageId) = false := beq_false_of_ne hPage
     simp [hP]
+
+def Contracts.handleOracle (op : String) (_payload : OracleJSON.Json) : Except String OracleJSON.Json :=
+  .error s!"unsupported cache_snapshot op: {op}"
 
 end TreeDBProofs
 

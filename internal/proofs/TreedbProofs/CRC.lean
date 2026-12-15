@@ -6,6 +6,8 @@
   and shared GF(2) helpers in `internal/crc/`.
 -/
 
+import TreedbProofs.OracleJSON
+
 namespace TreeDBProofs
 
 /-! ## GF(2) IEEE 802.3 CRC-32 Zero-Gap & Combine Algebra -/
@@ -198,6 +200,9 @@ theorem crc_combine_exact (a b : List UInt8) :
   apply BitVec.eq_of_getLsbD_eq
   intro i
   simp
+
+def CRC.handleOracle (op : String) (_payload : OracleJSON.Json) : Except String OracleJSON.Json :=
+  .error s!"unsupported crc op: {op}"
 
 end TreeDBProofs
 

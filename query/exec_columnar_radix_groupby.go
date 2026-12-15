@@ -1601,20 +1601,27 @@ func (r *radixDictRefRegistry) register(arena []byte, offsets []uint32) (uint32,
 		r.mu.Unlock()
 		return 0, false
 	}
-	if r.maxPinBytes > 0 {
-		nextCap := cap(r.refs)
-		if len(r.refs)+1 > nextCap {
-			if nextCap < 16 {
-				nextCap = 16
-			} else {
-				nextCap *= 2
-			}
+	var nextCap int
+	needGrow := len(r.refs)+1 > cap(r.refs)
+	if needGrow {
+		nextCap = cap(r.refs) * 2
+		if nextCap < 16 {
+			nextCap = 16
 		}
+	} else {
+		nextCap = cap(r.refs)
+	}
+	if r.maxPinBytes > 0 {
 		projected := r.pinnedData + entryData + int64(nextCap)*refElemBytes
 		if projected > r.maxPinBytes {
 			r.mu.Unlock()
 			return 0, false
 		}
+	}
+	if needGrow {
+		grown := make([]radixDictRef, len(r.refs), nextCap)
+		copy(grown, r.refs)
+		r.refs = grown
 	}
 	id := uint32(len(r.refs))
 	r.refs = append(r.refs, radixDictRef{
@@ -14356,14 +14363,25 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	defer store.Close()
 
 	var dictReg *radixDictRefRegistry
+	var dictPinCap int64
 	if plan.supportsDictRef() {
 		if maxMem == 0 {
 			dictReg = newRadixDictRefRegistry(0)
 		} else if maxMem >= 4096 {
-			// Cap cumulative pinned dictionary backing bytes at maxMem/4 so
-			// tight MaxMemoryBytes queries always leave >= 75% headroom for
-			// Phase-1 buffers, spill store, and Phase-2 hash tables.
-			dictReg = newRadixDictRefRegistry(maxMem / 4)
+			// Cap cumulative pinned dictionary backing bytes at maxMem/4 and
+			// deduct dictPinCap from store.spillTrigger so Phase-1 live chunks
+			// plus pinned dictionary backing storage stay strictly within maxMem.
+			dictPinCap = maxMem / 4
+			dictReg = newRadixDictRefRegistry(dictPinCap)
+			if store.spillTrigger > 0 {
+				if reduced := store.spillTrigger - dictPinCap; reduced >= 4096 {
+					store.spillTrigger = reduced
+				} else if maxMem/4 >= 1024 {
+					store.spillTrigger = maxMem / 4
+				} else {
+					store.spillTrigger = 1024
+				}
+			}
 		}
 	}
 
@@ -14385,15 +14403,23 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 	if maxMem > 0 && zeroCopyMaxSlab == 0 {
 		// Compact staging can consume up to maxMem/4 (exceeding the 256 MiB
 		// zero-copy staging cap on very high worker counts); reserve actual
-		// compact-staging capacity + headroom before spilling.
+		// compact-staging capacity + pinned dict cap + headroom before spilling.
 		compactStaging := int64(workers) * int64(activeParts) * int64(workerBufBytes)
-		reserve := compactStaging + maxMem/8
+		reserve := compactStaging + dictPinCap + maxMem/8
 		if minReserve := int64(2) * radixMaxZeroCopyWorkerBudgetBytes; reserve < minReserve {
 			reserve = minReserve
 		}
 		if maxTrigger := maxMem - reserve; maxTrigger < store.spillTrigger {
-			if maxTrigger < maxMem/2 {
-				maxTrigger = maxMem / 2
+			minTrigger := maxMem / 2
+			if dictPinCap > 0 {
+				if adj := minTrigger - dictPinCap; adj >= 1024 {
+					minTrigger = adj
+				} else {
+					minTrigger = 1024
+				}
+			}
+			if maxTrigger < minTrigger {
+				maxTrigger = minTrigger
 			}
 			store.spillTrigger = maxTrigger
 		}
@@ -14858,11 +14884,19 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		}
 	}
 
+	collectorMaxMem := maxMem
+	if maxMem > 0 && pinnedDictMem > 0 {
+		if collectorMaxMem > pinnedDictMem {
+			collectorMaxMem -= pinnedDictMem
+		} else {
+			collectorMaxMem = 1
+		}
+	}
 	collector := &radixPhase2Collector{
 		cp:     cp,
 		mode:   mode,
 		keep:   keep,
-		maxMem: maxMem,
+		maxMem: collectorMaxMem,
 	}
 	collector.observePeakMem(store.LiveMemBytes() + pinnedDictMem)
 

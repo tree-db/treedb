@@ -373,7 +373,11 @@ func TestRadixW14B_ForcedCollisionsEmptyMixedAndL2Repartition(t *testing.T) {
 					case radixShapeInt64Int64String:
 						key = fmt.Sprintf("%d|%d|%s", row[0].I64, row[1].I64, fmtStr(row[2]))
 					}
-					dst[key] += row[len(plan.origKeyRole)].I64
+					cnt := row[len(plan.origKeyRole)].I64
+					if prev, dup := dst[key]; dup {
+						t.Fatalf("duplicate group key %s emitted across entries/partitions (prev=%d, dup=%d)", key, prev, cnt)
+					}
+					dst[key] = cnt
 				}
 			}
 
@@ -1044,6 +1048,7 @@ func TestRadixW14B_EndToEndSQLParityAndSpillL2Uncached(t *testing.T) {
 							forcePartitions: 4,
 							onComplete:      func(s radixExecTelemetry) { spillTel = s },
 						})
+						radixDictRefLastPassRefs.Store(-1)
 						radixDictRefLastPassPinnedBytes.Store(0)
 						spillRows, _ := execPlan(q.plan, tightBudget)
 						radixTestHooks.Store(nil)
@@ -1055,6 +1060,49 @@ func TestRadixW14B_EndToEndSQLParityAndSpillL2Uncached(t *testing.T) {
 						}
 						if gotCanon := canonicalizeRows(spillRows); gotCanon != refCanon {
 							t.Fatalf("tight-budget spill/repart dictRef mismatch:\ngot:\n%s\nwant:\n%s", gotCanon, refCanon)
+						}
+					}
+				})
+			}
+
+			// 3b. Dedicated dict-ref + disk spill verification: pick a budget where
+			// immutable dicts fit inside maxMem/4 (so dict-ref records are actively
+			// emitted) while tuple volume exceeds store.spillTrigger (forcing dict-ref
+			// records to spill to disk and be read back across spill boundaries).
+			if !withNulls && cacheOn {
+				t.Run("DictRefActiveWithDiskSpill", func(t *testing.T) {
+					const spillWithRefsBudget = int64(192 << 10) // 192 KiB -> 48 KiB dict pin cap, 48 KiB spillTrigger
+					for _, q := range queries {
+						if q.name != "Q16_UserID_SearchPhrase_TopK" && q.name != "Q18_UserID_Minute_SearchPhrase_TopK" {
+							continue
+						}
+						radixTestHooks.Store(&radixSpillTestHooks{forceDisable: true})
+						refRows, _ := execPlan(q.plan, 0)
+						radixTestHooks.Store(nil)
+
+						var spillTel radixExecTelemetry
+						radixTestHooks.Store(&radixSpillTestHooks{
+							forcePartitions: 4,
+							onComplete:      func(s radixExecTelemetry) { spillTel = s },
+						})
+						radixDictRefLastPassRefs.Store(-1)
+						radixDictRefLastPassPinnedBytes.Store(0)
+						gotRows, _ := execPlan(q.plan, spillWithRefsBudget)
+						radixTestHooks.Store(nil)
+
+						gotRefs := radixDictRefLastPassRefs.Load()
+						gotPinned := radixDictRefLastPassPinnedBytes.Load()
+						if gotRefs <= 0 {
+							t.Fatalf("%s: expected dict-ref records emitted (refs > 0) under budget=%d, got %d", q.name, spillWithRefsBudget, gotRefs)
+						}
+						if gotPinned > spillWithRefsBudget/4 {
+							t.Fatalf("%s: pinnedDictBytes=%d exceeded maxMem/4=%d", q.name, gotPinned, spillWithRefsBudget/4)
+						}
+						if spillTel.spillCount == 0 {
+							t.Fatalf("%s: expected disk spillCount > 0 with active dict-refs (tel=%+v)", q.name, spillTel)
+						}
+						if canonicalizeRows(gotRows) != canonicalizeRows(refRows) {
+							t.Fatalf("%s: dict-ref + disk spill parity mismatch", q.name)
 						}
 					}
 				})

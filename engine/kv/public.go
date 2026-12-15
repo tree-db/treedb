@@ -18,16 +18,16 @@ import (
 	"treedb.dev/engine/batch"
 	"treedb.dev/engine/caching"
 	"treedb.dev/engine/db"
+	publiciterator "treedb.dev/engine/iterator"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/limits"
 	"treedb.dev/internal/mvccadmission"
+	"treedb.dev/internal/template"
 	"treedb.dev/internal/templatedb"
 	"treedb.dev/internal/transactionowner"
-	publiciterator "treedb.dev/engine/iterator"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/template"
 )
 
 // Options configures TreeDB. It is re-exported from TreeDB/db for convenience.
@@ -251,6 +251,8 @@ type DB struct {
 	valueLogReadIntegrity                     string
 	dir                                       string
 	maintenance                               maintenanceCoordinator
+	cowPointAsync                             cowPointCombinerLane
+	cowPointSync                              cowPointCombinerLane
 }
 
 type publicOperationStats struct {
@@ -3186,6 +3188,19 @@ func (db *DB) writeCOWPointAdmitted(key, value []byte, put, syncWrite bool) erro
 	return db.writeCOWPointAdmittedWithMVCCInput(key, value, put, syncWrite, mvccadmission.Input{})
 }
 func (db *DB) writeCOWPointAdmittedWithMVCCInput(key, value []byte, put, syncWrite bool, input mvccadmission.Input) error {
+	// Combine concurrent COW point writes on Command WAL profiles (durable &
+	// relaxed Set/SetSync/Delete/DeleteSync) and NoWALFast explicit SetSync/
+	// DeleteSync. Unsynced NoWALFast Set/Delete stays on the zero-alloc
+	// WritePrivateCOWInlinePoint fast path (1.08 us/op, 2 allocs/op) so light
+	// concurrency never pays goroutine channel-handoff overhead.
+	if !input.Present() && (db.commandWALCached || syncWrite) && len(key)+len(value) <= cowPointCombinerMaxItemBytes &&
+		(!db.commandWALCached || db.commandWALPointMaxPayloadBytes <= 0 || int64(len(key)) <= db.commandWALPointMaxPayloadBytes-int64(len(value))) {
+		return db.writeCOWPointCombinedAdmitted(key, value, put, syncWrite)
+	}
+	return db.writeCOWPointSingleAdmitted(key, value, put, syncWrite, input)
+}
+
+func (db *DB) writeCOWPointSingleAdmitted(key, value []byte, put, syncWrite bool, input mvccadmission.Input) error {
 	if !syncWrite && !db.commandWALCached && !input.Present() {
 		cached, owner := db.cached, db.txnOwner
 		if cached != nil && owner != nil {

@@ -350,7 +350,7 @@ IDENT = rf"{IDENT_PART}(?:\.{IDENT_PART})*"
 re_decl = re.compile(
     r'(?:^|\n)[ \t]*(?:'
     rf'(?P<ns>namespace)\s+(?P<ns_name>{IDENT})'
-    rf'|(?P<end>end)\s+(?P<end_name>{IDENT})'
+    rf'|(?P<end>end)[ \t]+(?P<end_name>{IDENT})'
     rf'|(?:@\[[^\]]*\]\s*)*(?:(?P<vis>private|protected)\s+)?theorem\s+(?P<thm_name>{IDENT})'
     r')'
 )

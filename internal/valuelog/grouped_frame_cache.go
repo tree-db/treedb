@@ -1283,6 +1283,9 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 						continue
 					}
 					s.evictSlotLocked(c, idx)
+					if len(s.slots) > 0 {
+						s.clockHand = (idx + 1) % len(s.slots)
+					}
 					if idx == victimIdx {
 						victimIdx = -1
 					}

@@ -1,6 +1,7 @@
 package powerlosscert
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -761,5 +762,46 @@ func TestBuildChildManifestFreezesNormalizedRecoveryDirectory(t *testing.T) {
 				t.Fatalf("ExpectedRecoveryDir=%q want=%q", got, expected.want)
 			}
 		})
+	}
+}
+
+func TestRunContinuousRejectsSkippedWitnessAndStaleTreeDBPackage(t *testing.T) {
+	inv := testRiskInventory()
+	for _, validPkg := range []string{"./engine/kv", "./engine/db", "./internal/powerlosscert"} {
+		plan := testRunPlan()
+		plan.Cases[0].Package = validPkg
+		if err := validateRunCase(inv, plan.Cases[0]); err != nil {
+			t.Fatalf("validateRunCase rejected canonical package %q: %v", validPkg, err)
+		}
+	}
+	for _, badPkg := range []string{"./TreeDB", "./TreeDB/db", "/engine/kv", "./engine/../kv", "./engine//kv", "engine/kv", ""} {
+		plan := testRunPlan()
+		plan.Cases[0].Package = badPkg
+		if err := validateRunCase(inv, plan.Cases[0]); err == nil || !strings.Contains(err.Error(), "unsupported package") {
+			t.Fatalf("validateRunCase accepted invalid package %q: err=%v", badPkg, err)
+		}
+	}
+
+	skipErr := verifyTestCaseStdout("TestSkippedWitness", "=== RUN   TestSkippedWitness\n--- SKIP: TestSkippedWitness (0.00s)\nPASS\n")
+	if !errors.Is(skipErr, ErrWitnessSkipped) {
+		t.Fatalf("expected ErrWitnessSkipped, got %v", skipErr)
+	}
+	missingPassErr := verifyTestCaseStdout("TestMissingPass", "PASS\n")
+	if !errors.Is(missingPassErr, ErrWitnessFailed) {
+		t.Fatalf("expected ErrWitnessFailed when PASS line missing, got %v", missingPassErr)
+	}
+	if err := verifyTestCaseStdout("TestRealWitness", "=== RUN   TestRealWitness\n--- PASS: TestRealWitness (0.01s)\nPASS\n"); err != nil {
+		t.Fatalf("verifyTestCaseStdout rejected valid PASS output: %v", err)
+	}
+
+	// Continuous Go resolution preserves caller PATH/GOROOT while legacy resolveGoBinary stays strict.
+	t.Setenv("GOROOT", "/nonexistent-goroot-allowed-in-continuous-resolution")
+	if _, err := resolveContinuousGoBinary("go"); err != nil {
+		t.Fatalf("resolveContinuousGoBinary failed with inherited GOROOT: %v", err)
+	}
+
+	_, err := RunContinuous(ContinuousConfig{RepoRoot: t.TempDir(), Subset: "unknown-subset"})
+	if err == nil || !strings.Contains(err.Error(), "unsupported continuous subset") {
+		t.Fatalf("RunContinuous invalid subset err=%v", err)
 	}
 }

@@ -47,7 +47,7 @@ func TestValidateWitnessContractsRejectsCoverageRelabeling(t *testing.T) {
 func TestValidateWitnessContractsRejectsPriorSchema(t *testing.T) {
 	plan := testRunPlan()
 	contracts := testWitnessContracts(plan)
-	contracts.SchemaVersion = "treedb-power-loss-witness-contracts/v3"
+	contracts.SchemaVersion = "treedb-power-loss-witness-contracts/v4"
 	if err := ValidateWitnessContracts(plan, contracts); err == nil || !strings.Contains(err.Error(), "schema_version") {
 		t.Fatalf("ValidateWitnessContracts prior schema error=%v", err)
 	}
@@ -138,18 +138,39 @@ func TestCommittedWitnessContractsOwnCompleteFrozenInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := testRunPlan()
-	plan.Issue = contracts.Issue
-	plan.PullRequests = make([]PullRequest, len(contracts.RequiredPullRequests))
-	for index, number := range contracts.RequiredPullRequests {
-		plan.PullRequests[index] = PullRequest{Number: number, HeadSHA: testRepositorySHA, MergeSHA: testRepositorySHA}
+	if err := ValidateContinuousContracts(inventory, contracts); err != nil {
+		t.Fatal(err)
 	}
+	plan := testRunPlan()
 	plan.Cases = contracts.Cases
 	if err := ValidateRunPlan(inventory, plan); err != nil {
 		t.Fatal(err)
 	}
 	if err := ValidateWitnessContracts(plan, contracts); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestValidateContinuousContractsRejectsIncompleteCoverageAndPriorSchema(t *testing.T) {
+	inv := testRiskInventory()
+	contracts := testWitnessContracts(testRunPlan())
+	contracts.Issue = 0
+	contracts.RequiredPullRequests = nil
+	if err := ValidateContinuousContracts(inv, contracts); err != nil {
+		t.Fatalf("ValidateContinuousContracts valid v5: %v", err)
+	}
+
+	prior := contracts
+	prior.SchemaVersion = "treedb-power-loss-witness-contracts/v4"
+	if err := ValidateContinuousContracts(inv, prior); err == nil || !strings.Contains(err.Error(), "schema_version") {
+		t.Fatalf("ValidateContinuousContracts prior schema err=%v", err)
+	}
+
+	incomplete := contracts
+	incomplete.Cases = cloneContractCases(contracts.Cases)
+	incomplete.Cases[0].NegativeControlID = ""
+	if err := ValidateContinuousContracts(inv, incomplete); err == nil || !strings.Contains(err.Error(), "incomplete frozen risk coverage") {
+		t.Fatalf("ValidateContinuousContracts incomplete coverage err=%v", err)
 	}
 }
 
@@ -228,9 +249,20 @@ func TestResolveWitnessContractsPhysicalPlatforms(t *testing.T) {
 	}
 	// Caller mutation of a projected plan cannot relabel the parsed contract.
 	stream.Cases[0].ResourceShapes[0] = "wrong-risk"
-	stream.RequiredPullRequests[0] = 99999
 	if mustJSON(t, contracts) != before {
 		t.Fatal("projected plan aliases the original contract")
+	}
+
+	// Non-empty RequiredPullRequests slice is also cloned independently.
+	withPRs := testWitnessContracts(testRunPlan())
+	withPRsBefore := mustJSON(t, withPRs)
+	projectedWithPRs, err := ResolveWitnessContracts(withPRs, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectedWithPRs.RequiredPullRequests[0] = 99999
+	if mustJSON(t, withPRs) != withPRsBefore {
+		t.Fatal("projected plan aliases RequiredPullRequests slice")
 	}
 }
 

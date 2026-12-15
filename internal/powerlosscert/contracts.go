@@ -4,19 +4,19 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 )
 
-const WitnessContractsSchemaVersion = "treedb-power-loss-witness-contracts/v4"
+const WitnessContractsSchemaVersion = "treedb-power-loss-witness-contracts/v5"
 
-// WitnessContracts is the committed binding between the certification issue,
-// required graph PRs, replay selectors, and the risk dimensions they are
-// allowed to own. A caller-supplied plan adds exact PR head/merge SHAs and
-// resource bounds, but it may not omit or substitute graph provenance or
-// relabel coverage.
+// WitnessContracts is the committed binding between replay selectors and the
+// risk dimensions they are allowed to own. Continuous v5 contracts omit legacy
+// issue and PR provenance lists; exact-SHA plans that retain them continue to
+// enforce issue/PR matching when present.
 type WitnessContracts struct {
 	SchemaVersion        string    `json:"schema_version"`
-	Issue                int       `json:"issue"`
-	RequiredPullRequests []int     `json:"required_pull_requests"`
+	Issue                int       `json:"issue,omitempty"`
+	RequiredPullRequests []int     `json:"required_pull_requests,omitempty"`
 	Cases                []RunCase `json:"cases"`
 	StreamFallbackCases  []RunCase `json:"stream_fallback_cases,omitempty"`
 }
@@ -89,28 +89,27 @@ func ValidateWitnessContracts(plan RunPlan, contracts WitnessContracts) error {
 	if contracts.SchemaVersion != WitnessContractsSchemaVersion {
 		return fmt.Errorf("powerlosscert: witness contracts schema_version=%q want=%q", contracts.SchemaVersion, WitnessContractsSchemaVersion)
 	}
-	if contracts.Issue <= 0 {
+	if contracts.Issue < 0 {
 		return fmt.Errorf("powerlosscert: committed witness contracts have invalid issue %d", contracts.Issue)
 	}
-	if plan.Issue != contracts.Issue {
+	if contracts.Issue > 0 && plan.Issue != contracts.Issue {
 		return fmt.Errorf("powerlosscert: run plan issue=%d want committed certification issue=%d", plan.Issue, contracts.Issue)
 	}
-	if len(contracts.RequiredPullRequests) == 0 {
-		return fmt.Errorf("powerlosscert: committed witness contracts have no required pull requests")
-	}
-	seenPRs := make(map[int]bool, len(contracts.RequiredPullRequests))
-	for index, number := range contracts.RequiredPullRequests {
-		if number <= 0 || seenPRs[number] {
-			return fmt.Errorf("powerlosscert: committed required pull request %d has invalid or duplicate number %d", index, number)
+	if len(contracts.RequiredPullRequests) > 0 {
+		seenPRs := make(map[int]bool, len(contracts.RequiredPullRequests))
+		for index, number := range contracts.RequiredPullRequests {
+			if number <= 0 || seenPRs[number] {
+				return fmt.Errorf("powerlosscert: committed required pull request %d has invalid or duplicate number %d", index, number)
+			}
+			seenPRs[number] = true
 		}
-		seenPRs[number] = true
-	}
-	if len(plan.PullRequests) != len(contracts.RequiredPullRequests) {
-		return fmt.Errorf("powerlosscert: run plan pull-request provenance entries=%d want committed graph entries=%d", len(plan.PullRequests), len(contracts.RequiredPullRequests))
-	}
-	for index, number := range contracts.RequiredPullRequests {
-		if plan.PullRequests[index].Number != number {
-			return fmt.Errorf("powerlosscert: run plan pull-request provenance index %d has number=%d want committed graph PR=%d", index, plan.PullRequests[index].Number, number)
+		if len(plan.PullRequests) != len(contracts.RequiredPullRequests) {
+			return fmt.Errorf("powerlosscert: run plan pull-request provenance entries=%d want committed graph entries=%d", len(plan.PullRequests), len(contracts.RequiredPullRequests))
+		}
+		for index, number := range contracts.RequiredPullRequests {
+			if plan.PullRequests[index].Number != number {
+				return fmt.Errorf("powerlosscert: run plan pull-request provenance index %d has number=%d want committed graph PR=%d", index, plan.PullRequests[index].Number, number)
+			}
 		}
 	}
 	if len(contracts.Cases) != len(plan.Cases) {
@@ -124,6 +123,71 @@ func ValidateWitnessContracts(plan RunPlan, contracts WitnessContracts) error {
 		seen[contract.ID] = true
 		if !reflect.DeepEqual(plan.Cases[index], contract) {
 			return fmt.Errorf("powerlosscert: run plan case %d (%q) is not identical to the committed replay and risk-ownership contract", index, plan.Cases[index].ID)
+		}
+	}
+	return nil
+}
+
+// ValidateContinuousContracts validates v5 continuous witness contracts against
+// the frozen risk inventory without requiring legacy exact-SHA issue/PR lists.
+// It checks schema version, ResolveWitnessContracts for both fixed and stream
+// WAL platforms, every RunCase via validateRunCase, and 100% frozen risk
+// inventory coverage (0 gaps across dimensions, retained counterexamples,
+// negative controls, and required interactions).
+func ValidateContinuousContracts(inventory RiskInventory, contracts WitnessContracts) error {
+	if err := validateRiskInventory(inventory); err != nil {
+		return err
+	}
+	if contracts.SchemaVersion != WitnessContractsSchemaVersion {
+		return fmt.Errorf("powerlosscert: witness contracts schema_version=%q want=%q", contracts.SchemaVersion, WitnessContractsSchemaVersion)
+	}
+	if contracts.Issue < 0 {
+		return fmt.Errorf("powerlosscert: committed witness contracts have invalid issue %d", contracts.Issue)
+	}
+	seenPRs := make(map[int]bool, len(contracts.RequiredPullRequests))
+	for index, number := range contracts.RequiredPullRequests {
+		if number <= 0 || seenPRs[number] {
+			return fmt.Errorf("powerlosscert: committed required pull request %d has invalid or duplicate number %d", index, number)
+		}
+		seenPRs[number] = true
+	}
+	if len(contracts.Cases) == 0 {
+		return fmt.Errorf("powerlosscert: continuous witness contracts have no cases")
+	}
+	for _, fixedWAL := range []bool{true, false} {
+		resolved, err := ResolveWitnessContracts(contracts, fixedWAL)
+		if err != nil {
+			return err
+		}
+		seenCases := make(map[string]bool, len(resolved.Cases))
+		coverageManifest := ChildManifest{Witnesses: make([]Witness, 0, len(resolved.Cases))}
+		for _, runCase := range resolved.Cases {
+			if seenCases[runCase.ID] {
+				return fmt.Errorf("powerlosscert: continuous witness contracts duplicate case id %q", runCase.ID)
+			}
+			seenCases[runCase.ID] = true
+			if err := validateRunCase(inventory, runCase); err != nil {
+				return err
+			}
+			coverageManifest.Witnesses = append(coverageManifest.Witnesses, Witness{
+				ID:                runCase.ID,
+				EvidenceTier:      EvidenceTierModeledCrash,
+				Profile:           runCase.Profile,
+				Acknowledgement:   runCase.Acknowledgement,
+				ResourceShapes:    runCase.ResourceShapes,
+				StorageBoundaries: runCase.StorageBoundaries,
+				WritebackVariant:  runCase.WritebackVariant,
+				FailureClasses:    runCase.FailureClasses,
+				CounterexampleID:  runCase.CounterexampleID,
+				NegativeControlID: runCase.NegativeControlID,
+			})
+		}
+		coverage, err := BuildCoverageReport(inventory, []ChildManifest{coverageManifest})
+		if err != nil {
+			return err
+		}
+		if !coverage.Complete {
+			return fmt.Errorf("powerlosscert: continuous witness contracts have incomplete frozen risk coverage: %s", strings.Join(coverage.Gaps, ", "))
 		}
 	}
 	return nil

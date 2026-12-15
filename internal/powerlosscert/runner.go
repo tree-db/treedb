@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -20,8 +21,78 @@ import (
 
 const (
 	PerformanceReportSchemaVersion = "treedb-power-loss-performance/v1"
+	ContinuousSummarySchemaVersion = "treedb-power-loss-continuous-summary/v1"
 	ManifestIDCurrentMain          = "dur-11-current-main"
+	defaultContinuousCaseTimeout   = 60 * time.Second
+	defaultContinuousOutputLimit   = 8 << 20
+	defaultContinuousEvidenceLimit = 64 << 20
 )
+
+var (
+	// ErrWitnessSkipped is returned by RunContinuous when a witness emits
+	// "--- SKIP:" instead of executing its modeled crash cut.
+	ErrWitnessSkipped = errors.New("powerlosscert: witness was skipped")
+	// ErrWitnessFailed is returned by RunContinuous when a witness fails or
+	// does not emit an explicit "--- PASS: <TestName>" line.
+	ErrWitnessFailed = errors.New("powerlosscert: witness failed")
+)
+
+// ContinuousSmokeCaseIDs is the deterministic covering subset for "-subset smoke".
+// It covers all 3 durability profiles (command_wal_durable, command_wal_relaxed,
+// no_wal_fast), both owning packages (./engine/kv and ./engine/db), negative
+// controls, V6 capsule, WAL recovery, and group commit.
+var ContinuousSmokeCaseIDs = []string{
+	"durable-ordinary-ack",
+	"explicit-sync-forced-pointers",
+	"empty-sync-rotated-wal",
+	"durable-prefix-rid-hole",
+	"retained-new-meta-index",
+	"retained-torn-meta",
+	"grouped-multi-waiter-ack",
+	"retained-stale-build-base-retry-primary-capsule-v6",
+}
+
+type ContinuousConfig struct {
+	RepoRoot        string
+	Subset          string
+	OutputDir       string
+	KeepEvidence    bool
+	GoBinary        string
+	CaseTimeout     time.Duration
+	SummaryJSONPath string
+	SummaryMDPath   string
+}
+
+type ContinuousCaseResult struct {
+	ID          string `json:"id"`
+	Package     string `json:"package"`
+	TestName    string `json:"test_name"`
+	Profile     string `json:"profile"`
+	CutID       string `json:"cut_id"`
+	CutPoint    string `json:"cut_point"`
+	Status      string `json:"status"`
+	DurationMS  int64  `json:"duration_ms"`
+	CommitSeq   uint64 `json:"commit_seq"`
+	AppliedLSN  uint64 `json:"applied_lsn"`
+	Rejected    bool   `json:"rejected"`
+	ErrorType   string `json:"error_type,omitempty"`
+	EvidenceDir string `json:"evidence_dir,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+type ContinuousResult struct {
+	SchemaVersion string                 `json:"schema_version"`
+	HeadSHA       string                 `json:"head_sha"`
+	Subset        string                 `json:"subset"`
+	WALContainer  string                 `json:"wal_container"`
+	CasesTotal    int                    `json:"cases_total"`
+	CasesPassed   int                    `json:"cases_passed"`
+	CasesSkipped  int                    `json:"cases_skipped"`
+	CasesFailed   int                    `json:"cases_failed"`
+	DurationMS    int64                  `json:"duration_ms"`
+	OutputDir     string                 `json:"output_dir,omitempty"`
+	Cases         []ContinuousCaseResult `json:"cases"`
+}
 
 type RunnerConfig struct {
 	RepoRoot      string
@@ -1237,4 +1308,553 @@ func directoryRegularBytes(root string) (int64, error) {
 		return nil
 	})
 	return total, err
+}
+
+// RunContinuous executes the committed v5 power-loss witness matrix (or the
+// deterministic smoke subset) directly against RepoRoot on any clean or dirty
+// worktree, PR branch, or main commit, with zero-skip fail-closed verification
+// and full modeled-evidence validation.
+func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
+	started := time.Now()
+	repoRoot := cfg.RepoRoot
+	if repoRoot == "" {
+		repoRoot = "."
+	}
+	absRepoRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: resolve repo root: %w", err)
+	}
+	absRepoRoot = filepath.Clean(absRepoRoot)
+
+	subset := cfg.Subset
+	if subset == "" {
+		subset = "all"
+	}
+	if subset != "all" && subset != "smoke" {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: unsupported continuous subset %q (want \"all\" or \"smoke\")", subset)
+	}
+
+	caseTimeout := cfg.CaseTimeout
+	if caseTimeout <= 0 {
+		caseTimeout = defaultContinuousCaseTimeout
+	}
+
+	inventoryData, err := os.ReadFile(filepath.Join(absRepoRoot, "engine", "kv", "testdata", "power_loss_risk_inventory.json"))
+	if err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: read committed risk inventory: %w", err)
+	}
+	inventory, err := ParseRiskInventory(inventoryData)
+	if err != nil {
+		return ContinuousResult{}, err
+	}
+	contractsData, err := os.ReadFile(filepath.Join(absRepoRoot, "engine", "kv", "testdata", "power_loss_witness_contracts.json"))
+	if err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: read committed witness contracts: %w", err)
+	}
+	contracts, err := ParseWitnessContracts(contractsData)
+	if err != nil {
+		return ContinuousResult{}, err
+	}
+	if err := ValidateContinuousContracts(inventory, contracts); err != nil {
+		return ContinuousResult{}, err
+	}
+	ledgerData, err := os.ReadFile(filepath.Join(absRepoRoot, "engine", "kv", "testdata", "power_loss_counterexamples.json"))
+	if err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: read committed counterexample ledger: %w", err)
+	}
+
+	walContainer, err := certificationWALContainer()
+	if err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: probe WAL container: %w", err)
+	}
+	resolved, err := ResolveWitnessContracts(contracts, walContainer.Container == "fixed")
+	if err != nil {
+		return ContinuousResult{}, err
+	}
+
+	selectedCases, err := selectContinuousCases(resolved.Cases, subset)
+	if err != nil {
+		return ContinuousResult{}, err
+	}
+
+	goBinary, err := resolveContinuousGoBinary(cfg.GoBinary)
+	if err != nil {
+		return ContinuousResult{}, err
+	}
+
+	headSHA := bestEffortHeadSHA(absRepoRoot)
+
+	workDir := cfg.OutputDir
+	createdTempDir := false
+	if workDir == "" {
+		workDir, err = os.MkdirTemp("", "treedb-powerloss-continuous-*")
+		if err != nil {
+			return ContinuousResult{}, fmt.Errorf("powerlosscert: create continuous temp dir: %w", err)
+		}
+		createdTempDir = true
+	} else {
+		workDir, err = filepath.Abs(workDir)
+		if err != nil {
+			return ContinuousResult{}, fmt.Errorf("powerlosscert: resolve output dir: %w", err)
+		}
+		workDir = filepath.Clean(workDir)
+	}
+	keepDir := cfg.KeepEvidence
+	cleanupOnPass := createdTempDir && !keepDir
+	runPassed := false
+	defer func() {
+		if cleanupOnPass && runPassed {
+			_ = os.RemoveAll(workDir)
+		}
+	}()
+
+	for _, dir := range []string{
+		workDir,
+		filepath.Join(workDir, "binaries"),
+		filepath.Join(workDir, "evidence"),
+		filepath.Join(workDir, "inputs"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return ContinuousResult{}, fmt.Errorf("powerlosscert: create continuous workdir %q: %w", dir, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "inputs", "power_loss_counterexamples.json"), ledgerData, 0o600); err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: stage counterexample ledger: %w", err)
+	}
+
+	binaries, binaryPaths, err := buildContinuousTestBinaries(absRepoRoot, workDir, goBinary, selectedCases)
+	if err != nil {
+		return ContinuousResult{}, err
+	}
+
+	manifestRepoSHA := headSHA
+	if !validHex(manifestRepoSHA, 40) {
+		manifestRepoSHA = strings.Repeat("0", 40)
+	}
+
+	result := ContinuousResult{
+		SchemaVersion: ContinuousSummarySchemaVersion,
+		HeadSHA:       headSHA,
+		Subset:        subset,
+		WALContainer:  walContainer.Container,
+		CasesTotal:    len(selectedCases),
+		Cases:         make([]ContinuousCaseResult, 0, len(selectedCases)),
+	}
+	if keepDir {
+		result.OutputDir = workDir
+	}
+
+	var firstErr error
+	for _, runCase := range selectedCases {
+		caseStart := time.Now()
+		caseResult, execErr := executeContinuousRunCase(
+			workDir,
+			manifestRepoSHA,
+			caseTimeout,
+			runCase,
+			binaries[runCase.Package],
+			binaryPaths[runCase.Package],
+			walContainer.Container,
+			keepDir,
+		)
+		caseResult.DurationMS = time.Since(caseStart).Milliseconds()
+		if execErr != nil {
+			caseResult.Error = execErr.Error()
+			if errors.Is(execErr, ErrWitnessSkipped) {
+				caseResult.Status = "skipped"
+				result.CasesSkipped++
+			} else {
+				caseResult.Status = "failed"
+				result.CasesFailed++
+			}
+			result.Cases = append(result.Cases, caseResult)
+			firstErr = execErr
+			break
+		}
+		caseResult.Status = "passed"
+		result.CasesPassed++
+		result.Cases = append(result.Cases, caseResult)
+	}
+
+	result.DurationMS = time.Since(started).Milliseconds()
+
+	if keepDir {
+		if err := writeContinuousSummaryJSON(filepath.Join(workDir, "continuous_summary.json"), result); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if cfg.SummaryJSONPath != "" {
+		if err := writeContinuousSummaryJSON(cfg.SummaryJSONPath, result); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if cfg.SummaryMDPath != "" {
+		if err := writeContinuousSummaryMD(cfg.SummaryMDPath, result); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return result, firstErr
+	}
+	runPassed = true
+	return result, nil
+}
+
+func selectContinuousCases(cases []RunCase, subset string) ([]RunCase, error) {
+	if subset == "all" {
+		return cloneContractCases(cases), nil
+	}
+	byID := make(map[string]RunCase, len(cases))
+	for _, runCase := range cases {
+		byID[runCase.ID] = runCase
+	}
+	selected := make([]RunCase, 0, len(ContinuousSmokeCaseIDs))
+	for _, id := range ContinuousSmokeCaseIDs {
+		runCase, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("powerlosscert: smoke subset case %q not found in witness contracts", id)
+		}
+		selected = append(selected, runCase)
+	}
+	return cloneContractCases(selected), nil
+}
+
+func resolveContinuousGoBinary(name string) (string, error) {
+	if name == "" {
+		name = "go"
+	}
+	var resolved string
+	if filepath.IsAbs(name) {
+		resolved = filepath.Clean(name)
+	} else {
+		lookedUp, err := exec.LookPath(name)
+		if err != nil {
+			return "", fmt.Errorf("powerlosscert: resolve Go binary %q: %w", name, err)
+		}
+		absPath, err := filepath.Abs(lookedUp)
+		if err != nil {
+			return "", fmt.Errorf("powerlosscert: resolve Go binary %q: %w", lookedUp, err)
+		}
+		resolved = filepath.Clean(absPath)
+	}
+	if err := requireExecutableFile(resolved); err != nil {
+		return "", fmt.Errorf("powerlosscert: Go binary %q: %w", resolved, err)
+	}
+	return resolved, nil
+}
+
+func continuousBuildEnvironment() []string {
+	envMap := make(map[string]string)
+	for _, entry := range os.Environ() {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			envMap[k] = v
+		}
+	}
+	envMap["GOWORK"] = "off"
+	return environmentList(envMap)
+}
+
+func buildContinuousTestBinaries(repoRoot, outputRoot, goBinary string, cases []RunCase) (map[string]Artifact, map[string]string, error) {
+	packages := make(map[string]bool)
+	for _, runCase := range cases {
+		packages[runCase.Package] = true
+	}
+	ordered := make([]string, 0, len(packages))
+	for pkg := range packages {
+		ordered = append(ordered, pkg)
+	}
+	sort.Strings(ordered)
+	artifacts := make(map[string]Artifact, len(ordered))
+	absolutePaths := make(map[string]string, len(ordered))
+	buildEnv := continuousBuildEnvironment()
+	for _, pkg := range ordered {
+		name := strings.NewReplacer("./", "", "/", "_", "\\", "_").Replace(pkg) + ".test"
+		relPath := filepath.ToSlash(filepath.Join("binaries", name))
+		absolute := filepath.Join(outputRoot, filepath.FromSlash(relPath))
+		output, err := commandOutputWithEnvironment(repoRoot, buildEnv, goBinary, "test", "-c", "-trimpath", "-o", absolute, pkg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("powerlosscert: build test binary for %s: %w\n%s", pkg, err, output)
+		}
+		digest, err := fileSHA256(absolute)
+		if err != nil {
+			return nil, nil, fmt.Errorf("powerlosscert: hash test binary for %s: %w", pkg, err)
+		}
+		artifacts[pkg] = Artifact{Kind: ArtifactKindTestBinary, Path: relPath, SHA256: digest}
+		absolutePaths[pkg] = absolute
+	}
+	return artifacts, absolutePaths, nil
+}
+
+func bestEffortHeadSHA(repoRoot string) string {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		return "unknown"
+	}
+	cmd := exec.Command(gitPath, "-C", repoRoot, "rev-parse", "HEAD")
+	out, err := cmd.Output()
+	if err != nil {
+		return "unknown"
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "" {
+		return "unknown"
+	}
+	return sha
+}
+
+func verifyTestCaseStdout(testName, stdout string) error {
+	if strings.Contains(stdout, "--- SKIP:") {
+		return fmt.Errorf("%w: %s emitted SKIP line:\n%s", ErrWitnessSkipped, testName, stdout)
+	}
+	passPrefix := "--- PASS: " + testName
+	for _, line := range strings.Split(stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == passPrefix || strings.HasPrefix(trimmed, passPrefix+" ") {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s did not emit PASS line:\n%s", ErrWitnessFailed, testName, stdout)
+}
+
+func executeContinuousRunCase(
+	workDir string,
+	manifestRepoSHA string,
+	caseTimeout time.Duration,
+	runCase RunCase,
+	binary Artifact,
+	binaryPath string,
+	walContainer string,
+	keepEvidence bool,
+) (ContinuousCaseResult, error) {
+	res := ContinuousCaseResult{
+		ID:       runCase.ID,
+		Package:  runCase.Package,
+		TestName: runCase.TestName,
+		Profile:  runCase.Profile,
+		CutID:    runCase.CutID,
+		CutPoint: runCase.CutPoint,
+	}
+
+	evidenceRelDir := filepath.ToSlash(filepath.Join("evidence", runCase.ID))
+	evidenceAbsDir := filepath.Join(workDir, filepath.FromSlash(evidenceRelDir))
+	if err := os.RemoveAll(evidenceAbsDir); err != nil {
+		return res, fmt.Errorf("powerlosscert: reset evidence dir for %q: %w", runCase.ID, err)
+	}
+	if keepEvidence {
+		res.EvidenceDir = evidenceAbsDir
+	}
+
+	timeoutSeconds := int(caseTimeout.Seconds())
+	if timeoutSeconds < 1 {
+		timeoutSeconds = 1
+	}
+	args := []string{
+		"-test.run", "^" + runCase.TestName + "$",
+		"-test.v",
+		"-test.count=1",
+		"-test.timeout=" + strconv.Itoa(timeoutSeconds) + "s",
+	}
+	env := map[string]string{
+		"GOWORK":                                 "off",
+		"TREEDB_POWERLOSS_CASE_ID":               runCase.ID,
+		"TREEDB_POWERLOSS_CUT_ID":                runCase.CutID,
+		"TREEDB_POWERLOSS_VARIANT_ID":            runCase.VariantID,
+		"TREEDB_POWERLOSS_SEED":                  strconv.FormatUint(runCase.Seed, 10),
+		"TREEDB_POWERLOSS_EXPECT_CUT_POINT":      runCase.CutPoint,
+		"TREEDB_POWERLOSS_EVIDENCE_DIR":          evidenceRelDir,
+		"TREEDB_POWERLOSS_REOPEN_MODE":           runCase.ReopenMode,
+		powerLossProfileEnv:                      runCase.Profile,
+		"TREEDB_POWERLOSS_WAL_CONTAINER":         walContainer,
+		"TREEDB_POWERLOSS_COUNTEREXAMPLE_LEDGER": "inputs/power_loss_counterexamples.json",
+	}
+	if runCase.ReplayWindow != "" {
+		env[powerLossReplayWindowEnv] = runCase.ReplayWindow
+	}
+	runtimeEnv := certificationRuntimeEnvironment(env)
+
+	ctx, cancel := context.WithTimeout(context.Background(), caseTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binaryPath, args...)
+	cmd.Dir = workDir
+	cmd.Env = environmentList(runtimeEnv)
+	stdout := boundedBuffer{limit: defaultContinuousOutputLimit}
+	stderr := boundedBuffer{limit: defaultContinuousOutputLimit}
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		exitCode = -1
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		}
+		if ctx.Err() != nil {
+			return res, fmt.Errorf("%w: case %q exceeded timeout %s: %v", ErrWitnessFailed, runCase.ID, caseTimeout, ctx.Err())
+		}
+		return res, fmt.Errorf("%w: case %q exited with code %d: %v\nstdout:\n%s\nstderr:\n%s", ErrWitnessFailed, runCase.ID, exitCode, err, stdout.String(), stderr.String())
+	}
+	if stdout.overflow || stderr.overflow || stdout.total+stderr.total > defaultContinuousOutputLimit {
+		return res, fmt.Errorf("%w: case %q captured output bytes=%d exceed limit=%d", ErrWitnessFailed, runCase.ID, stdout.total+stderr.total, defaultContinuousOutputLimit)
+	}
+	if err := verifyTestCaseStdout(runCase.TestName, stdout.String()); err != nil {
+		return res, fmt.Errorf("case %q: %w", runCase.ID, err)
+	}
+
+	evidenceBytes, err := directoryRegularBytes(evidenceAbsDir)
+	if err != nil {
+		return res, fmt.Errorf("%w: case %q inspect evidence bytes: %v", ErrWitnessFailed, runCase.ID, err)
+	}
+	if evidenceBytes > defaultContinuousEvidenceLimit {
+		return res, fmt.Errorf("%w: case %q evidence bytes=%d exceed limit=%d", ErrWitnessFailed, runCase.ID, evidenceBytes, defaultContinuousEvidenceLimit)
+	}
+
+	trace, err := readStrictJSON[operationTraceArtifact](filepath.Join(evidenceAbsDir, "operation_trace.json"))
+	if err != nil {
+		return res, fmt.Errorf("%w: case %q operation trace: %v", ErrWitnessFailed, runCase.ID, err)
+	}
+	recovery, err := readStrictJSON[recoveryTraceArtifact](filepath.Join(evidenceAbsDir, "recovery_trace.json"))
+	if err != nil {
+		return res, fmt.Errorf("%w: case %q recovery trace: %v", ErrWitnessFailed, runCase.ID, err)
+	}
+	if _, err := readStrictJSON[metricsArtifact](filepath.Join(evidenceAbsDir, "metrics.json")); err != nil {
+		return res, fmt.Errorf("%w: case %q metrics: %v", ErrWitnessFailed, runCase.ID, err)
+	}
+
+	res.CommitSeq = recovery.CommitSeq
+	res.AppliedLSN = recovery.AppliedLSN
+	res.Rejected = recovery.Rejected
+	res.ErrorType = recovery.ErrorType
+
+	if err := validateExecutedRecovery(runCase, trace, recovery); err != nil {
+		return res, fmt.Errorf("%w: %v", ErrWitnessFailed, err)
+	}
+
+	logArtifact := commandLogArtifact{
+		SchemaVersion: commandLogSchemaVersion,
+		RepositorySHA: manifestRepoSHA,
+		BinaryPath:    binary.Path,
+		BinarySHA256:  binary.SHA256,
+		Package:       runCase.Package,
+		TestName:      runCase.TestName,
+		Args:          args,
+		Env:           runtimeEnv,
+		Outcome:       runCase.ExpectedOutcome,
+		Completed:     true,
+		ExitCode:      exitCode,
+		Stdout:        stdout.String(),
+		Stderr:        stderr.String(),
+	}
+	logBytes, err := json.MarshalIndent(logArtifact, "", "  ")
+	if err != nil {
+		return res, fmt.Errorf("%w: case %q marshal command log: %v", ErrWitnessFailed, runCase.ID, err)
+	}
+	if err := os.WriteFile(filepath.Join(evidenceAbsDir, "command_log.json"), append(logBytes, '\n'), 0o600); err != nil {
+		return res, fmt.Errorf("%w: case %q write command log: %v", ErrWitnessFailed, runCase.ID, err)
+	}
+
+	_, occurrence, err := parseCutAddress(runCase.CutID)
+	if err != nil {
+		return res, fmt.Errorf("%w: %v", ErrWitnessFailed, err)
+	}
+	expectedRecoveryDir, err := normalizeRecoveryDir(runCase.ExpectedRecovery.Dir)
+	if err != nil {
+		return res, fmt.Errorf("%w: %v", ErrWitnessFailed, err)
+	}
+	state, err := observedWitnessStateForComparison(recovery, runCase.StateComparison)
+	if err != nil {
+		return res, fmt.Errorf("%w: %v", ErrWitnessFailed, err)
+	}
+
+	witness := Witness{
+		ID:                     runCase.ID,
+		EvidenceTier:           EvidenceTierModeledCrash,
+		Profile:                runCase.Profile,
+		Acknowledgement:        runCase.Acknowledgement,
+		ResourceShapes:         append([]string(nil), runCase.ResourceShapes...),
+		DependencyGraph:        runCase.DependencyGraph,
+		StorageBoundaries:      append([]string(nil), runCase.StorageBoundaries...),
+		WritebackVariant:       runCase.WritebackVariant,
+		FailureClasses:         append([]string(nil), runCase.FailureClasses...),
+		ExpectedDurableHorizon: runCase.ExpectedDurableHorizon,
+		ExpectedOutcome:        runCase.ExpectedOutcome,
+		ActualOutcome:          runCase.ExpectedOutcome,
+		TypedError:             runCase.ExpectedTypedError,
+		ExpectedRecoveryDir:    expectedRecoveryDir,
+		State:                  state,
+		StateComparison:        runCase.StateComparison,
+		ReplayWindow:           runCase.ReplayWindow,
+		CounterexampleID:       runCase.CounterexampleID,
+		NegativeControlID:      runCase.NegativeControlID,
+		Seed:                   runCase.Seed,
+		CutID:                  runCase.CutID,
+		CutPoint:               runCase.CutPoint,
+		CutOccurrence:          occurrence,
+		ObservedEventCount:     trace.ObservedEventCount,
+		Command: TestCommand{
+			BinaryPath: binary.Path,
+			Package:    runCase.Package,
+			TestName:   runCase.TestName,
+			Args:       args,
+			Env:        runtimeEnv,
+		},
+		CutExercised:  true,
+		ClaimBoundary: runCase.ClaimBoundary,
+	}
+	for _, kind := range requiredModeledArtifactKinds {
+		name := modeledArtifactNames[kind]
+		relArtifactPath := filepath.ToSlash(filepath.Join(evidenceRelDir, name))
+		digest, err := fileSHA256(filepath.Join(workDir, filepath.FromSlash(relArtifactPath)))
+		if err != nil {
+			return res, fmt.Errorf("%w: case %q hash artifact %q: %v", ErrWitnessFailed, runCase.ID, relArtifactPath, err)
+		}
+		witness.Artifacts = append(witness.Artifacts, Artifact{Kind: kind, Path: relArtifactPath, SHA256: digest})
+	}
+	dummyManifest := ChildManifest{
+		SchemaVersion: ChildManifestSchemaVersion,
+		ManifestID:    "continuous",
+		RepositorySHA: manifestRepoSHA,
+		TestBinaries:  []Artifact{binary},
+		Witnesses:     []Witness{witness},
+	}
+	if err := verifyModeledEvidence(workDir, dummyManifest, witness); err != nil {
+		return res, fmt.Errorf("%w: %v", ErrWitnessFailed, err)
+	}
+	return res, nil
+}
+
+func writeContinuousSummaryJSON(path string, result ContinuousResult) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("powerlosscert: create summary dir: %w", err)
+	}
+	data, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return fmt.Errorf("powerlosscert: marshal continuous summary: %w", err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		return fmt.Errorf("powerlosscert: write continuous summary JSON: %w", err)
+	}
+	return nil
+}
+
+func writeContinuousSummaryMD(path string, result ContinuousResult) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("powerlosscert: create summary dir: %w", err)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# TreeDB Continuous Power-Loss Verification Summary\n\n")
+	fmt.Fprintf(&sb, "- Head SHA: `%s`\n", result.HeadSHA)
+	fmt.Fprintf(&sb, "- Subset: `%s`\n", result.Subset)
+	fmt.Fprintf(&sb, "- WAL container: `%s`\n", result.WALContainer)
+	fmt.Fprintf(&sb, "- Results: **%d/%d passed**, %d skipped, %d failed\n", result.CasesPassed, result.CasesTotal, result.CasesSkipped, result.CasesFailed)
+	fmt.Fprintf(&sb, "- Duration: %d ms\n\n", result.DurationMS)
+	fmt.Fprintf(&sb, "| Case ID | Package | Profile | Status | CommitSeq | AppliedLSN | Duration (ms) |\n")
+	fmt.Fprintf(&sb, "| --- | --- | --- | --- | ---: | ---: | ---: |\n")
+	for _, c := range result.Cases {
+		fmt.Fprintf(&sb, "| `%s` | `%s` | `%s` | `%s` | %d | %d | %d |\n",
+			c.ID, c.Package, c.Profile, c.Status, c.CommitSeq, c.AppliedLSN, c.DurationMS)
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		return fmt.Errorf("powerlosscert: write continuous summary markdown: %w", err)
+	}
+	return nil
 }

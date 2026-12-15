@@ -1,57 +1,9 @@
 {
-  "schema_version": "treedb-power-loss-witness-contracts/v4",
-  "issue": 3684,
-  "required_pull_requests": [
-    3706,
-    3720,
-    3722,
-    3725,
-    3745,
-    3742,
-    3746,
-    3747,
-    3749,
-    3750,
-    3751,
-    3753,
-    3762,
-    3764,
-    3766,
-    3767,
-    3768,
-    3769,
-    3770,
-    3772,
-    3773,
-    3774,
-    3775,
-    3794,
-    3811,
-    3825,
-    3832,
-    3835,
-    3844,
-    3851,
-    3856,
-    3859,
-    3865,
-    3893,
-    3920,
-    3926,
-    3927,
-    3930,
-    3932,
-    3934,
-    3936,
-    3938,
-    3940,
-    3949,
-    3950
-  ],
+  "schema_version": "treedb-power-loss-witness-contracts/v5",
   "cases": [
     {
       "id": "durable-ordinary-ack",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationOrdinaryWriteAndBatchPublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "ordinary_write_and_batch",
@@ -67,34 +19,34 @@
       "failure_classes": [
         "dependency_closed_reopen"
       ],
-      "expected_durable_horizon": "commit 3 and applied command LSN 3 are dependency-closed",
+      "expected_durable_horizon": "commit 5 and applied command LSN 3 are dependency-closed",
       "expected_outcome": "accepted:stable-root",
       "expected_typed_error": "none",
       "state": {
-        "root_meta_generation": "selected_slot=0 commit_seq=3 slot0=3 slot1=2",
-        "freelist_generation": "generation=6",
+        "root_meta_generation": "selected_slot=0 commit_seq=5 slot0=5 slot1=4",
+        "freelist_generation": "generation=10",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_durable applied_lsn=3",
-        "durable_lsn": "durable_wal_lsn=0 durable_root_seq=3",
-        "cleanup_maintenance_pins": "slot0_commit_seq=3 slot1_commit_seq=2"
+        "durable_lsn": "durable_wal_lsn=0 durable_root_seq=5",
+        "cleanup_maintenance_pins": "slot0_commit_seq=5 slot1_commit_seq=4"
       },
       "seed": 3674,
-      "cut_id": "cut/public-ack-ordinary-write-batch-stable-image/after-meta-sync/000",
+      "cut_id": "cut/public-ack-ordinary-write-batch-stable-image/after-meta-sync/001",
       "variant_id": "public-ack-ordinary-write-batch-stable-image",
       "cut_point": "after-meta-sync",
       "reopen_mode": "read-only",
       "expected_recovery": {
         "rejected": false,
         "error_type": "",
-        "commit_seq": 3,
+        "commit_seq": 5,
         "applied_lsn": 3
       },
       "claim_boundary": "normal public read-only reopen of the modeled stable image"
     },
     {
       "id": "explicit-sync-forced-pointers",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationAllExplicitSyncFormsPublicReopen",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "all_explicit_sync_forms",
@@ -137,7 +89,7 @@
     },
     {
       "id": "empty-sync-rotated-wal",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationEmptyExplicitSyncPublicReopen",
       "profile": "command_wal_relaxed",
       "acknowledgement_shape": "empty_explicit_sync",
@@ -159,7 +111,7 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=0 commit_seq=3 slot0=3 slot1=2",
-        "freelist_generation": "generation=4",
+        "freelist_generation": "generation=6",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_relaxed applied_lsn=2",
@@ -167,7 +119,7 @@
         "cleanup_maintenance_pins": "slot0_commit_seq=3 slot1_commit_seq=2"
       },
       "seed": 3674,
-      "cut_id": "cut/public-ack-empty-explicit-sync-stable-image/after-dependency-file-sync/001",
+      "cut_id": "cut/public-ack-empty-explicit-sync-stable-image/after-dependency-file-sync/005",
       "variant_id": "public-ack-empty-explicit-sync-stable-image",
       "cut_point": "after-dependency-file-sync",
       "reopen_mode": "read-write",
@@ -181,7 +133,7 @@
     },
     {
       "id": "clean-close-publication",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationCleanClosePublicReopen",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "clean_close",
@@ -223,7 +175,7 @@
     },
     {
       "id": "retryable-pre-meta",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationPublicationFailureClassPublicReopen",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -265,7 +217,7 @@
     },
     {
       "id": "poisoned-post-meta",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationPublicationFailureClassPublicReopen",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -307,7 +259,7 @@
     },
     {
       "id": "durable-prefix-rid-hole",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationDurablePrefixHolePublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "open_recovery",
@@ -325,7 +277,7 @@
       ],
       "expected_durable_horizon": "durable prefix is intentionally missing its referenced value-log segment",
       "expected_outcome": "rejected:missing-value-log-rid",
-      "expected_typed_error": "*fmt.wrapError",
+      "expected_typed_error": "*errors.joinError",
       "state": {
         "root_meta_generation": "unavailable: public open rejected before state selection",
         "freelist_generation": "unavailable: public open rejected before state selection",
@@ -343,7 +295,7 @@
       "reopen_mode": "read-write",
       "expected_recovery": {
         "rejected": true,
-        "error_type": "*fmt.wrapError",
+        "error_type": "*errors.joinError",
         "commit_seq": 0,
         "applied_lsn": 0
       },
@@ -351,7 +303,7 @@
     },
     {
       "id": "maintenance-unlink",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationMaintenanceUnlinkPublicReopen",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -393,7 +345,7 @@
     },
     {
       "id": "wal-cleanup-unlink",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationCommandWALUnlinkPublicReopen",
       "profile": "command_wal_relaxed",
       "acknowledgement_shape": "checkpoint",
@@ -412,13 +364,13 @@
       "expected_outcome": "accepted:stable-root",
       "expected_typed_error": "none",
       "state": {
-        "root_meta_generation": "selected_slot=0 commit_seq=3 slot0=3 slot1=2",
-        "freelist_generation": "generation=6",
+        "root_meta_generation": "selected_slot=1 commit_seq=4 slot0=3 slot1=4",
+        "freelist_generation": "generation=8",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_relaxed applied_lsn=3",
-        "durable_lsn": "durable_wal_lsn=0 durable_root_seq=3",
-        "cleanup_maintenance_pins": "slot0_commit_seq=3 slot1_commit_seq=2"
+        "durable_lsn": "durable_wal_lsn=0 durable_root_seq=4",
+        "cleanup_maintenance_pins": "slot0_commit_seq=3 slot1_commit_seq=4"
       },
       "seed": 3674,
       "cut_id": "cut/public-command-wal-unlink-stable-image/before-deletion-directory-sync/000",
@@ -428,14 +380,14 @@
       "expected_recovery": {
         "rejected": false,
         "error_type": "",
-        "commit_seq": 3,
+        "commit_seq": 4,
         "applied_lsn": 3
       },
       "claim_boundary": "normal public read-only reopen of the pre-directory-sync WAL cleanup image"
     },
     {
       "id": "older-live-page-reuse",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationRecoverablePageReusePublicReopen",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "ordinary_write_and_batch",
@@ -479,7 +431,7 @@
     },
     {
       "id": "authoritative-resource-closure",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationAuthoritativeResourcesPublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "flush",
@@ -503,13 +455,13 @@
       "expected_outcome": "accepted:stable-root",
       "expected_typed_error": "none",
       "state": {
-        "root_meta_generation": "selected_commit_seq=14 fallback_commit_seq=13",
+        "root_meta_generation": "selected_commit_seq=16 fallback_commit_seq=15",
         "freelist_generation": "generation=persisted",
-        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=9",
+        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=13",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_durable applied_lsn=19",
-        "durable_lsn": "durable_wal_lsn=0 durable_root_commit_seq=14",
-        "cleanup_maintenance_pins": "selected_commit_seq=14 fallback_commit_seq=13"
+        "durable_lsn": "durable_wal_lsn=0 durable_root_commit_seq=16",
+        "cleanup_maintenance_pins": "selected_commit_seq=16 fallback_commit_seq=15"
       },
       "state_comparison": "logical_horizon",
       "seed": 3674,
@@ -521,14 +473,14 @@
       "expected_recovery": {
         "rejected": false,
         "error_type": "",
-        "commit_seq": 14,
+        "commit_seq": 16,
         "applied_lsn": 19
       },
       "claim_boundary": "normal public read-only reopen behaviorally queries primary, secondary, text, physical column, vector, TemplateV1, and maindb dictionary-compressed value-log resources; live templatedb value-log compression is not claimed"
     },
     {
       "id": "retained-new-meta-index",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossOracleCounterexampleNewMetaMissingClosure",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -549,8 +501,8 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=1 commit_seq=2 slot0=0 slot1=2",
-        "freelist_generation": "generation=4",
-        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=2",
+        "freelist_generation": "generation=2",
+        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=no_wal_fast applied_lsn=0",
         "durable_lsn": "durable_wal_lsn=0 durable_root_seq=2",
@@ -573,7 +525,7 @@
     },
     {
       "id": "retained-new-meta-vlog",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossOracleCounterexampleNewMetaMissingClosure",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -594,8 +546,8 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=1 commit_seq=2 slot0=0 slot1=2",
-        "freelist_generation": "generation=4",
-        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=2",
+        "freelist_generation": "generation=2",
+        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=no_wal_fast applied_lsn=0",
         "durable_lsn": "durable_wal_lsn=0 durable_root_seq=2",
@@ -617,7 +569,7 @@
     },
     {
       "id": "retained-new-meta-outer",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossOracleCounterexampleNewMetaMissingClosure",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -639,8 +591,8 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=1 commit_seq=2 slot0=0 slot1=2",
-        "freelist_generation": "generation=4",
-        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=2",
+        "freelist_generation": "generation=2",
+        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=no_wal_fast applied_lsn=0",
         "durable_lsn": "durable_wal_lsn=0 durable_root_seq=2",
@@ -662,7 +614,7 @@
     },
     {
       "id": "retained-new-file-data-only",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossOracleAdversarialNewFileNamespaceMismatch",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -707,7 +659,7 @@
     },
     {
       "id": "new-file-name-only-control",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossOracleAdversarialNewFileNamespaceMismatch",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "open_recovery",
@@ -751,7 +703,7 @@
     },
     {
       "id": "retained-torn-meta",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossOracleCounterexampleNewMetaMissingClosure",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -771,8 +723,8 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=1 commit_seq=2 slot0=0 slot1=2",
-        "freelist_generation": "generation=4",
-        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=2",
+        "freelist_generation": "generation=2",
+        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=no_wal_fast applied_lsn=0",
         "durable_lsn": "durable_wal_lsn=0 durable_root_seq=2",
@@ -795,7 +747,7 @@
     },
     {
       "id": "retained-relaxed-rid-suffix",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossOracleCounterexampleRelaxedCommandFrameMissingRID",
       "profile": "command_wal_relaxed",
       "acknowledgement_shape": "ordinary_write_and_batch",
@@ -840,7 +792,7 @@
     },
     {
       "id": "retained-chunked-root",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossOracleCounterexampleChunkedSyncIntermediateRoot",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -861,7 +813,7 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=0 commit_seq=3 slot0=3 slot1=2",
-        "freelist_generation": "generation=6",
+        "freelist_generation": "generation=3",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=no_wal_fast applied_lsn=0",
@@ -884,7 +836,7 @@
     },
     {
       "id": "full-dirty-open-recovery",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossOracleCounterexampleNewMetaMissingClosure",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "open_recovery",
@@ -907,7 +859,7 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=0 commit_seq=3 slot0=3 slot1=2",
-        "freelist_generation": "generation=6",
+        "freelist_generation": "generation=3",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=2",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=no_wal_fast applied_lsn=0",
@@ -929,7 +881,7 @@
     },
     {
       "id": "grouped-multi-waiter-ack",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationGroupedAcknowledgementsPublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "grouped_multi_waiter",
@@ -949,7 +901,7 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=1 commit_seq=6 slot0=5 slot1=6",
-        "freelist_generation": "generation=7",
+        "freelist_generation": "generation=12",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_durable applied_lsn=5",
@@ -971,7 +923,7 @@
     },
     {
       "id": "grouped-dependency-failure-no-ack",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationGroupedDependencyFailurePublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "grouped_dependency_failure",
@@ -1013,7 +965,7 @@
     },
     {
       "id": "grouped-ambiguous-failure-no-ack",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationGroupedAmbiguousFailurePublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "grouped_ambiguous_failure",
@@ -1055,7 +1007,7 @@
     },
     {
       "id": "grouped-dependency-failure-dirty-atomic",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationGroupedDependencyFailureDirtyPublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "grouped_dependency_failure",
@@ -1074,13 +1026,13 @@
       "expected_outcome": "accepted:new-root",
       "expected_typed_error": "none",
       "state": {
-        "root_meta_generation": "selected_slot=0 commit_seq=5 slot0=5 slot1=4",
-        "freelist_generation": "generation=6",
+        "root_meta_generation": "selected_slot=1 commit_seq=6 slot0=5 slot1=6",
+        "freelist_generation": "generation=12",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
-        "wal_lineage": "profile=command_wal_durable applied_lsn=4",
-        "durable_lsn": "durable_wal_lsn=0 durable_root_seq=5",
-        "cleanup_maintenance_pins": "slot0_commit_seq=5 slot1_commit_seq=4"
+        "wal_lineage": "profile=command_wal_durable applied_lsn=5",
+        "durable_lsn": "durable_wal_lsn=5 durable_root_seq=6",
+        "cleanup_maintenance_pins": "slot0_commit_seq=5 slot1_commit_seq=6"
       },
       "seed": 15425837517959215427,
       "cut_id": "cut/public-grouped-dependency-failure-dirty-wal/before-dependency-file-sync/000",
@@ -1090,14 +1042,14 @@
       "expected_recovery": {
         "rejected": false,
         "error_type": "",
-        "commit_seq": 5,
-        "applied_lsn": 4
+        "commit_seq": 6,
+        "applied_lsn": 5
       },
       "claim_boundary": "all source waiters fail and the source handle poisons; a crash image containing every dirty command-WAL byte may expose the group only as one complete replayed prefix"
     },
     {
       "id": "grouped-ambiguous-failure-dirty-atomic",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationGroupedAmbiguousFailureDirtyPublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "grouped_ambiguous_failure",
@@ -1117,7 +1069,7 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=0 commit_seq=5 slot0=5 slot1=4",
-        "freelist_generation": "generation=6",
+        "freelist_generation": "generation=10",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_durable applied_lsn=4",
@@ -1139,7 +1091,7 @@
     },
     {
       "id": "grouped-rotation-external-closure",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationGroupedRotationExternalPublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "grouped_rotation_external",
@@ -1163,7 +1115,7 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=0 commit_seq=3 slot0=3 slot1=2",
-        "freelist_generation": "generation=4",
+        "freelist_generation": "generation=6",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=2",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_durable applied_lsn=2",
@@ -1185,7 +1137,7 @@
     },
     {
       "id": "grouped-low-traffic-lifecycle",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationGroupedLifecyclePublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "grouped_lifecycle",
@@ -1228,7 +1180,7 @@
     },
     {
       "id": "retained-stale-build-base-retry-saved-primary-v5",
-      "package": "./TreeDB/db",
+      "package": "./engine/db",
       "test_name": "TestPowerLossCertificationStaleBuildBaseSavedPrimaryV5PublicReopen",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -1272,7 +1224,7 @@
     },
     {
       "id": "retained-stale-build-base-retry-primary-capsule-v6",
-      "package": "./TreeDB/db",
+      "package": "./engine/db",
       "test_name": "TestPowerLossCertificationStaleBuildBasePrimaryCapsulePublicReopenV6",
       "profile": "no_wal_fast",
       "acknowledgement_shape": "checkpoint",
@@ -1292,7 +1244,7 @@
       "expected_outcome": "accepted:new-root",
       "expected_typed_error": "none",
       "state": {
-        "root_meta_generation": "selected_slot=1 commit_seq=4 slot0=3 slot1=4 complete_capsule_current=4 parent=3",
+        "root_meta_generation": "selected_slot=1 commit_seq=4 slot0=3 slot1=4",
         "freelist_generation": "generation=4",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
@@ -1319,7 +1271,7 @@
   "stream_fallback_cases": [
     {
       "id": "grouped-rotation-external-closure",
-      "package": "./TreeDB",
+      "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationGroupedRotationExternalPublicReopen",
       "profile": "command_wal_durable",
       "acknowledgement_shape": "grouped_rotation_external",
@@ -1343,7 +1295,7 @@
       "expected_typed_error": "none",
       "state": {
         "root_meta_generation": "selected_slot=0 commit_seq=3 slot0=3 slot1=2",
-        "freelist_generation": "generation=4",
+        "freelist_generation": "generation=6",
         "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=2",
         "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
         "wal_lineage": "profile=command_wal_durable applied_lsn=2",

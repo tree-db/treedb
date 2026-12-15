@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path"
 	"sort"
 	"strings"
 )
@@ -102,16 +103,33 @@ type CounterexampleWitness struct {
 // CounterexampleWitnesses is the code-owned registry of real integration
 // witnesses. The checked-in ledger must match it exactly in both directions.
 var CounterexampleWitnesses = []CounterexampleWitness{
-	{ID: "new-meta-before-index-closure", Package: "./TreeDB", TestName: "TestPowerLossOracleCounterexampleNewMetaMissingClosure"},
-	{ID: "new-meta-before-value-log-closure", Package: "./TreeDB", TestName: "TestPowerLossOracleCounterexampleNewMetaMissingClosure"},
-	{ID: "new-meta-before-outer-leaf-closure", Package: "./TreeDB", TestName: "TestPowerLossOracleCounterexampleNewMetaMissingClosure"},
-	{ID: "new-file-bytes-before-namespace", Package: "./TreeDB", TestName: "TestPowerLossOracleAdversarialNewFileNamespaceMismatch"},
-	{ID: "torn-target-meta", Package: "./TreeDB", TestName: "TestPowerLossOracleCounterexampleNewMetaMissingClosure"},
-	{ID: "relaxed-command-frame-before-rid", Package: "./TreeDB", TestName: "TestPowerLossOracleCounterexampleRelaxedCommandFrameMissingRID"},
-	{ID: "chunked-sync-intermediate-root", Package: "./TreeDB", TestName: "TestPowerLossOracleCounterexampleChunkedSyncIntermediateRoot"},
-	{ID: "older-meta-live-page-reused", Package: "./TreeDB/db", TestName: "TestPowerLossOracleCounterexampleRecoverablePageReuse"},
-	{ID: "stale-build-base-saved-primary-v5", Package: "./TreeDB/db", TestName: "TestPowerLossCertificationStaleBuildBaseSavedPrimaryV5PublicReopen"},
-	{ID: "stale-build-base-primary-capsule-v6", Package: "./TreeDB/db", TestName: "TestPowerLossCertificationStaleBuildBasePrimaryCapsulePublicReopenV6"},
+	{ID: "new-meta-before-index-closure", Package: "./engine/kv", TestName: "TestPowerLossOracleCounterexampleNewMetaMissingClosure"},
+	{ID: "new-meta-before-value-log-closure", Package: "./engine/kv", TestName: "TestPowerLossOracleCounterexampleNewMetaMissingClosure"},
+	{ID: "new-meta-before-outer-leaf-closure", Package: "./engine/kv", TestName: "TestPowerLossOracleCounterexampleNewMetaMissingClosure"},
+	{ID: "new-file-bytes-before-namespace", Package: "./engine/kv", TestName: "TestPowerLossOracleAdversarialNewFileNamespaceMismatch"},
+	{ID: "torn-target-meta", Package: "./engine/kv", TestName: "TestPowerLossOracleCounterexampleNewMetaMissingClosure"},
+	{ID: "relaxed-command-frame-before-rid", Package: "./engine/kv", TestName: "TestPowerLossOracleCounterexampleRelaxedCommandFrameMissingRID"},
+	{ID: "chunked-sync-intermediate-root", Package: "./engine/kv", TestName: "TestPowerLossOracleCounterexampleChunkedSyncIntermediateRoot"},
+	{ID: "older-meta-live-page-reused", Package: "./engine/db", TestName: "TestPowerLossOracleCounterexampleRecoverablePageReuse"},
+	{ID: "stale-build-base-saved-primary-v5", Package: "./engine/db", TestName: "TestPowerLossCertificationStaleBuildBaseSavedPrimaryV5PublicReopen"},
+	{ID: "stale-build-base-primary-capsule-v6", Package: "./engine/db", TestName: "TestPowerLossCertificationStaleBuildBasePrimaryCapsulePublicReopenV6"},
+}
+
+func validateReplayPackage(pkg string) error {
+	if pkg == "" || strings.Contains(pkg, `\`) || strings.HasPrefix(pkg, "/") || strings.Contains(pkg, "..") {
+		return errorsf("unsupported replay package %q", pkg)
+	}
+	if !strings.HasPrefix(pkg, "./") {
+		return errorsf("unsupported replay package %q", pkg)
+	}
+	trimmed := strings.TrimPrefix(pkg, "./")
+	if trimmed == "" || path.Clean(trimmed) != trimmed {
+		return errorsf("unsupported replay package %q", pkg)
+	}
+	if strings.HasPrefix(trimmed, "engine/") || strings.HasPrefix(trimmed, "internal/") {
+		return nil
+	}
+	return errorsf("unsupported replay package %q", pkg)
 }
 
 // VariantObservation is the structured result of one real public Open. Tests
@@ -220,6 +238,9 @@ func ValidateCounterexampleLedger(ledger CounterexampleLedger, generated map[str
 		if entry.Replay.CutID != entry.CutID || entry.Replay.VariantID != entry.VariantID || entry.Replay.Seed != entry.Seed {
 			return errorsf("counterexample ledger entry %q replay does not address its exact cut/variant/seed", entry.ID)
 		}
+		if err := validateReplayPackage(entry.Replay.Package); err != nil {
+			return fmt.Errorf("entry %s: %w", entry.ID, err)
+		}
 		variants := generated[entry.CutID]
 		foundVariant := false
 		generatedExpected := ExpectedResult("")
@@ -268,6 +289,9 @@ func ValidateCounterexampleWitnessRegistry(ledger CounterexampleLedger) error {
 	for _, witness := range CounterexampleWitnesses {
 		if witness.ID == "" || witness.Package == "" || witness.TestName == "" {
 			return errorsf("code-owned counterexample witness has an empty field: %+v", witness)
+		}
+		if err := validateReplayPackage(witness.Package); err != nil {
+			return fmt.Errorf("witness %s: %w", witness.ID, err)
 		}
 		if _, duplicate := registered[witness.ID]; duplicate {
 			return errorsf("code-owned counterexample witness %q is duplicated", witness.ID)

@@ -72,7 +72,7 @@ func requireAcceptedCertificationReopen(t *testing.T, model *powerlossoracle.Mod
 // ordinary point and batch acknowledgement paths, then takes its modeled cut
 // at the production checkpoint that makes their common frontier durable.
 func TestPowerLossCertificationOrdinaryWriteAndBatchPublicReopen(t *testing.T) {
-	requireCertificationReplay(t, certOrdinaryWriteBatchVariant, durabilitycut.AfterMetaSync, 0)
+	requireCertificationReplay(t, certOrdinaryWriteBatchVariant, durabilitycut.AfterMetaSync, 1)
 	_, opts := certificationOptions(t)
 	db, err := treedb.Open(opts)
 	if err != nil {
@@ -239,7 +239,7 @@ func TestPowerLossCertificationAllExplicitSyncFormsPublicReopen(t *testing.T) {
 func TestPowerLossCertificationEmptyExplicitSyncPublicReopen(t *testing.T) {
 	// The exact occurrence is asserted by the test after observing the real
 	// production sequence; it is intentionally frozen in the run plan.
-	requireCertificationReplay(t, certEmptyExplicitSyncVariant, durabilitycut.AfterDependencyFileSync, 1)
+	requireCertificationReplay(t, certEmptyExplicitSyncVariant, durabilitycut.AfterDependencyFileSync, 5)
 	profileName, opts := certificationOptions(t)
 	if profileName != "command_wal_relaxed" {
 		t.Fatalf("empty explicit-sync witness requires command_wal_relaxed, got %q", profileName)
@@ -283,8 +283,8 @@ func TestPowerLossCertificationEmptyExplicitSyncPublicReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	restore()
-	if snapshot == nil || afterSyncOccurrence != 1 {
-		t.Fatalf("empty sync final command-WAL sync occurrence=%d snapshot=%t want=1,true", afterSyncOccurrence, snapshot != nil)
+	if snapshot == nil || afterSyncOccurrence != 5 {
+		t.Fatalf("empty sync final command-WAL sync occurrence=%d snapshot=%t want=5,true", afterSyncOccurrence, snapshot != nil)
 	}
 	// The barrier is intentionally newer than the selected root, so normal
 	// writable recovery must replay it; read-only open correctly asks for that

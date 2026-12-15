@@ -11,11 +11,11 @@ import (
 	"sync"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (
@@ -69,6 +69,7 @@ func (sc *mongoFilterUpdateManyBatchScratch) resetForPool(used, usedBSONSet int)
 	sc.state.col = nil
 	sc.state.materializer = nil
 	sc.state.update = mongoUpdateItem{}
+	sc.state.bsonMatchFn = nil
 	sc.state.fastPlan = rawBSONSetIncPlan{}
 	sc.state.hasFastPlan = false
 	sc.state.chunk = nil
@@ -951,12 +952,75 @@ func isUnconditionalFindPlan(plan findPlan) bool {
 }
 
 func mongoFilterUpdateManyCanUseBSONSetBatch(format collections.DocumentFormat, update mongoUpdateItem) bool {
-	return format == collections.DocumentFormatBSON &&
-		len(update.elemMatchPreds) == 0 &&
-		update.pureSet &&
-		update.bsonSetFieldsOK &&
-		len(update.bsonSetFields) > 0 &&
-		!mongoUpdateItemNeedsNestingValidation(update)
+	if format != collections.DocumentFormatBSON || len(update.elemMatchPreds) != 0 {
+		return false
+	}
+	if update.pureSet {
+		return update.bsonSetFieldsOK &&
+			len(update.bsonSetFields) > 0 &&
+			!mongoUpdateItemNeedsNestingValidation(update)
+	}
+	m := update.mutation
+	if len(m.replace) != 0 || len(m.positional) != 0 ||
+		len(m.setOnInsert) != 0 ||
+		len(m.push) != 0 || len(m.addToSet) != 0 ||
+		len(m.mul) != 0 || len(m.rename) != 0 ||
+		len(m.pop) != 0 || len(m.pull) != 0 || len(m.pullAll) != 0 ||
+		len(m.min) != 0 || len(m.max) != 0 || len(m.currentDate) != 0 || len(m.unset) != 0 {
+		return false
+	}
+	if len(m.set)+len(m.inc) == 0 {
+		return false
+	}
+	for _, f := range m.set {
+		if f.name == "" || f.name == "_id" || strings.Contains(f.name, ".") || !mongoBSONSetFieldFitsResultNesting(f.value) {
+			return false
+		}
+	}
+	for _, f := range m.inc {
+		if f.name == "" || f.name == "_id" || strings.Contains(f.name, ".") {
+			return false
+		}
+		switch f.value.Type {
+		case bson.TypeInt32:
+			if _, ok := f.value.Int32OK(); !ok {
+				return false
+			}
+		case bson.TypeInt64:
+			if _, ok := f.value.Int64OK(); !ok {
+				return false
+			}
+		case bson.TypeDouble:
+			if _, ok := f.value.DoubleOK(); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func prepareMongoFilterUpdateManyBSONSetSpec(update mongoUpdateItem) (collections.BSONSetUpdateSpec, error) {
+	if update.pureSet {
+		return collections.PrepareBSONSetUpdateSpec(update.bsonSetFields)
+	}
+	m := update.mutation
+	var setFields []collections.BSONSetField
+	if len(m.set) > 0 {
+		setFields = make([]collections.BSONSetField, len(m.set))
+		for i, f := range m.set {
+			setFields[i] = collections.BSONSetField{Key: f.name, Value: f.value}
+		}
+	}
+	var incFields []collections.BSONSetField
+	if len(m.inc) > 0 {
+		incFields = make([]collections.BSONSetField, len(m.inc))
+		for i, f := range m.inc {
+			incFields[i] = collections.BSONSetField{Key: f.name, Value: f.value}
+		}
+	}
+	return collections.PrepareBSONSetIncUpdateSpec(setFields, incFields)
 }
 
 func bsonTypeSupportsExactByteEquality(t bson.Type) bool {
@@ -973,26 +1037,109 @@ func buildMongoFilterBSONMatchFunc(plan findPlan) func([]byte) (bool, error) {
 	if isUnconditionalFindPlan(plan) {
 		return nil
 	}
-	if len(plan.predicates) == 1 && len(plan.orBranches) == 0 && len(plan.norBranches) == 0 {
-		pred := plan.predicates[0]
-		if !pred.negate && pred.op == findPredicateEq && len(pred.values) == 1 &&
-			pred.field != "" && strings.IndexByte(pred.field, '.') < 0 &&
-			bsonTypeSupportsExactByteEquality(pred.values[0].Type) {
-			field := pred.field
-			targetType := pred.values[0].Type
-			targetValue := pred.values[0].Value
-			return func(stored []byte) (bool, error) {
-				if err := validateStoredBSONFrame(stored); err != nil {
-					return false, err
+	if len(plan.orBranches) == 0 && len(plan.norBranches) == 0 {
+		if len(plan.predicates) == 1 {
+			pred := plan.predicates[0]
+			if !pred.negate && pred.field != "" && strings.IndexByte(pred.field, '.') < 0 {
+				if pred.op == findPredicateEq && len(pred.values) == 1 && bsonTypeSupportsExactByteEquality(pred.values[0].Type) {
+					field := pred.field
+					targetType := pred.values[0].Type
+					targetValue := pred.values[0].Value
+					return func(stored []byte) (bool, error) {
+						if err := validateStoredBSONFrame(stored); err != nil {
+							return false, err
+						}
+						val, ok := lookupTopLevelRawValue(bson.Raw(stored), field)
+						if !ok {
+							return false, nil
+						}
+						if val.Type == targetType {
+							return bytes.Equal(val.Value, targetValue), nil
+						}
+						return documentMatchesPlan(wire.Document(stored), plan)
+					}
 				}
-				val, ok := lookupTopLevelRawValue(bson.Raw(stored), field)
-				if !ok {
-					return false, nil
+				if pred.op == findPredicateIn && len(pred.values) > 0 && len(pred.values) <= 16 {
+					allExact := true
+					firstType := pred.values[0].Type
+					for _, v := range pred.values {
+						if v.Type != firstType || !bsonTypeSupportsExactByteEquality(v.Type) {
+							allExact = false
+							break
+						}
+					}
+					if allExact {
+						field := pred.field
+						targetType := firstType
+						targets := make([][]byte, len(pred.values))
+						for i, v := range pred.values {
+							targets[i] = v.Value
+						}
+						return func(stored []byte) (bool, error) {
+							if err := validateStoredBSONFrame(stored); err != nil {
+								return false, err
+							}
+							val, ok := lookupTopLevelRawValue(bson.Raw(stored), field)
+							if !ok {
+								return false, nil
+							}
+							if val.Type == targetType {
+								for _, target := range targets {
+									if bytes.Equal(val.Value, target) {
+										return true, nil
+									}
+								}
+								return false, nil
+							}
+							return documentMatchesPlan(wire.Document(stored), plan)
+						}
+					}
 				}
-				if val.Type == targetType {
-					return bytes.Equal(val.Value, targetValue), nil
+			}
+		} else if len(plan.predicates) <= 4 {
+			// Fast path for multi-predicate top-level exact scalar equality
+			// (e.g. {city: "nyc", age: 25}) in a single scan without generic
+			// plan evaluation unless a type mismatch requires cross-type/array rules.
+			type fastEqCond struct {
+				field string
+				typ   bson.Type
+				val   []byte
+			}
+			allEq := true
+			conds := make([]fastEqCond, len(plan.predicates))
+			for i, pred := range plan.predicates {
+				if pred.negate || pred.op != findPredicateEq || len(pred.values) != 1 ||
+					pred.field == "" || strings.IndexByte(pred.field, '.') >= 0 ||
+					!bsonTypeSupportsExactByteEquality(pred.values[0].Type) {
+					allEq = false
+					break
 				}
-				return documentMatchesPlan(wire.Document(stored), plan)
+				conds[i] = fastEqCond{
+					field: pred.field,
+					typ:   pred.values[0].Type,
+					val:   pred.values[0].Value,
+				}
+			}
+			if allEq {
+				return func(stored []byte) (bool, error) {
+					if err := validateStoredBSONFrame(stored); err != nil {
+						return false, err
+					}
+					raw := bson.Raw(stored)
+					for i := range conds {
+						val, ok := lookupTopLevelRawValue(raw, conds[i].field)
+						if !ok {
+							return false, nil
+						}
+						if val.Type != conds[i].typ {
+							return documentMatchesPlan(wire.Document(stored), plan)
+						}
+						if !bytes.Equal(val.Value, conds[i].val) {
+							return false, nil
+						}
+					}
+					return true, nil
+				}
 			}
 		}
 	}
@@ -1454,6 +1601,7 @@ type mongoFilterUpdateManyState struct {
 	materializer     *collections.StoredDocumentJSONMaterializer
 	update           mongoUpdateItem
 	unconditional    bool
+	bsonMatchFn      func([]byte) (bool, error)
 	fastPlan         rawBSONSetIncPlan
 	hasFastPlan      bool
 	chunk            [][]byte
@@ -1462,23 +1610,36 @@ type mongoFilterUpdateManyState struct {
 
 func (st *mongoFilterUpdateManyState) updateDoc(key []byte, stored []byte, predMatched *bool) ([]byte, bool, error) {
 	resetMongoFilterWriteAttempt(predMatched)
-	var raw wire.Document
 	if st.format == collections.DocumentFormatBSON {
-		if err := validateStoredBSONFrame(stored); err != nil {
+		if !st.unconditional {
+			var (
+				match    bool
+				matchErr error
+			)
+			if st.bsonMatchFn != nil {
+				match, matchErr = st.bsonMatchFn(stored)
+			} else {
+				if err := validateStoredBSONFrame(stored); err != nil {
+					return nil, false, err
+				}
+				match, matchErr = documentMatchesPlan(wire.Document(stored), st.update.plan)
+			}
+			if matchErr != nil || !match {
+				return nil, false, matchErr
+			}
+		} else if err := validateStoredBSONFrame(stored); err != nil {
 			return nil, false, err
 		}
-		raw = wire.Document(stored)
 	} else {
-		var matchErr error
-		raw, matchErr = storedDocumentToBSONWithFormat(st.col, st.format, st.materializer, stored)
+		raw, matchErr := storedDocumentToBSONWithFormat(st.col, st.format, st.materializer, stored)
 		if matchErr != nil {
 			return nil, false, matchErr
 		}
-	}
-	if !st.unconditional {
-		match, matchErr := documentMatchesPlan(raw, st.update.plan)
-		if matchErr != nil || !match {
-			return nil, false, matchErr
+		if !st.unconditional {
+			match, matchErr := documentMatchesPlan(raw, st.update.plan)
+			if matchErr != nil || !match {
+				return nil, false, matchErr
+			}
 		}
 	}
 	*predMatched = true
@@ -1570,12 +1731,17 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 		scratch.resetForPool(usedChunkItems, usedBSONSetItems)
 		mongoFilterUpdateManyScratchPool.Put(scratch)
 	}()
+	var bsonMatchFn func([]byte) (bool, error)
+	if format == collections.DocumentFormatBSON {
+		bsonMatchFn = buildMongoFilterBSONMatchFunc(update.plan)
+	}
 	state := &scratch.state
 	state.col = col
 	state.format = format
 	state.materializer = nil
 	state.update = update
 	state.unconditional = isUnconditionalFindPlan(update.plan)
+	state.bsonMatchFn = bsonMatchFn
 	state.fastPlan = fastPlan
 	state.hasFastPlan = hasFastPlan
 
@@ -1613,8 +1779,7 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 	}
 
 	if mongoFilterUpdateManyCanUseBSONSetBatch(format, update) {
-		if bsonSetSpec, specErr := collections.PrepareBSONSetUpdateSpec(update.bsonSetFields); specErr == nil {
-			matchFn := buildMongoFilterBSONMatchFunc(update.plan)
+		if bsonSetSpec, specErr := prepareMongoFilterUpdateManyBSONSetSpec(update); specErr == nil {
 			scratch.ensureBSONSetCap(chunkCap)
 			bsonSetItems := scratch.bsonSetItems
 			for offset := 0; offset < len(keys); {
@@ -1629,9 +1794,8 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 				for i, key := range chunk {
 					bsonSetItems[i] = collections.BSONSetUpdateBatchItem{
 						DocumentID: key,
-						Fields:     update.bsonSetFields,
 						Spec:       bsonSetSpec,
-						Match:      matchFn,
+						Match:      bsonMatchFn,
 					}
 				}
 				var (
@@ -1663,7 +1827,7 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 						chunkSize = max(n/2, 1)
 						continue
 					}
-					if n > 1 && preCommit {
+					if preCommit && (n > 1 || errors.Is(batchErr, collections.ErrBSONIncInvalidTarget) || errors.Is(batchErr, collections.ErrBSONIncOverflow)) {
 						if seqErr := runSequentialChunk(chunk); seqErr != nil {
 							return matched, modified, false, seqErr
 						}

@@ -18,12 +18,12 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
 )
 
 // A row owns its first captured document, latest staged document and optional
@@ -1147,6 +1147,7 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 			ptrErrs = make([]error, len(ptrTasks))
 		}
 		physical, canParallel := g.probe.capture.(backenddb.NativePhysicalValueReader)
+		cursorOpener, hasCursor := g.probe.capture.(nativePhysicalGroupedValueCursorOpener)
 		if canParallel && len(ptrTasks) >= 2 {
 			// Partition into contiguous (FileID, Offset) frame runs so each
 			// grouped frame is owned by a single worker.
@@ -1167,13 +1168,104 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 			}
 			numFrames := len(frameStarts)
 			frameStarts = append(frameStarts, len(ptrTasks))
+			prefetchFrameRun := func(cursor backenddb.NativeGroupedValueCursor, start, end int, admitFn func(uint64) error) {
+				if cursor != nil && page.ValuePtrIsGrouped(ptrTasks[start].ptr) {
+					runLen := end - start
+					var inlineBorrowed [32][]byte
+					var borrowed [][]byte
+					if runLen <= len(inlineBorrowed) {
+						borrowed = inlineBorrowed[:runLen]
+					} else {
+						borrowed = make([][]byte, runLen)
+					}
+					var inlineNeedFallback [32]bool
+					var needFallback []bool
+					if runLen <= len(inlineNeedFallback) {
+						needFallback = inlineNeedFallback[:runLen]
+					} else {
+						needFallback = make([]bool, runLen)
+					}
+					var totalBytes uint64
+					anyBorrowed := false
+					for idx := 0; idx < runLen; idx++ {
+						k := start + idx
+						val, ok, err := cursor.BorrowGroupedValue(ptrTasks[k].ptr)
+						if err != nil {
+							ptrErrs[k] = err
+							return
+						}
+						if ok {
+							borrowed[idx] = val
+							totalBytes += uint64(len(val))
+							anyBorrowed = true
+						} else {
+							needFallback[idx] = true
+						}
+					}
+					if anyBorrowed {
+						if totalBytes > 0 {
+							if err := admitFn(memtable.COWAllocationCharge(totalBytes)); err != nil {
+								ptrErrs[start] = err
+								return
+							}
+							slab := make([]byte, totalBytes)
+							off := 0
+							for idx := 0; idx < runLen; idx++ {
+								if needFallback[idx] {
+									continue
+								}
+								val := borrowed[idx]
+								n := len(val)
+								if n == 0 {
+									ptrVals[start+idx] = []byte{}
+									continue
+								}
+								dst := slab[off : off+n : off+n]
+								copy(dst, val)
+								off += n
+								ptrVals[start+idx] = dst
+							}
+						} else {
+							for idx := 0; idx < runLen; idx++ {
+								if !needFallback[idx] {
+									ptrVals[start+idx] = []byte{}
+								}
+							}
+						}
+					}
+					for idx := 0; idx < runLen; idx++ {
+						if !needFallback[idx] {
+							continue
+						}
+						k := start + idx
+						ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
+						if ptrErrs[k] != nil {
+							return
+						}
+					}
+					return
+				}
+				for k := start; k < end; k++ {
+					ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
+					if ptrErrs[k] != nil {
+						return
+					}
+				}
+			}
 			workers := min(numFrames, runtime.GOMAXPROCS(0))
 			if workers > 16 {
 				workers = 16
 			}
 			if workers < 2 {
-				for k, task := range ptrTasks {
-					ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(task.ptr, admitStage)
+				var cursor backenddb.NativeGroupedValueCursor
+				if hasCursor {
+					cursor = cursorOpener.OpenNativeGroupedValueCursor()
+					if cursor != nil {
+						defer cursor.Close()
+					}
+				}
+				for f := 0; f < numFrames; f++ {
+					prefetchFrameRun(cursor, frameStarts[f], frameStarts[f+1], admitStage)
 				}
 			} else {
 				var admitMu sync.Mutex
@@ -1185,15 +1277,19 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 				}
 				var nextFrame atomic.Int64
 				runWorker := func() {
+					var cursor backenddb.NativeGroupedValueCursor
+					if hasCursor {
+						cursor = cursorOpener.OpenNativeGroupedValueCursor()
+						if cursor != nil {
+							defer cursor.Close()
+						}
+					}
 					for {
 						f := int(nextFrame.Add(1) - 1)
 						if f >= numFrames {
 							return
 						}
-						start, end := frameStarts[f], frameStarts[f+1]
-						for k := start; k < end; k++ {
-							ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitLocked)
-						}
+						prefetchFrameRun(cursor, frameStarts[f], frameStarts[f+1], admitLocked)
 					}
 				}
 				var wg sync.WaitGroup
@@ -1281,16 +1377,33 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 	if err := t.admitRowControlsAndExtra(g, len(input), extraCharge); err != nil {
 		return nil, err
 	}
-	var specsBuf [64]bsonSetUpdate
-	var specs []bsonSetUpdate
-	if len(input) <= len(specsBuf) {
-		specs = specsBuf[:0]
-	} else {
-		specs = make([]bsonSetUpdate, 0, len(input))
+	// Fast path: when every item in a large sorted batch shares the exact same
+	// pre-validated Spec (common for UpdateMany), validate strict ascending
+	// unique DocumentIDs in O(N) without allocating a per-item specs slice.
+	var (
+		sharedSpec    bsonSetUpdate
+		useSharedSpec bool
+		specsBuf      [64]bsonSetUpdate
+		specs         []bsonSetUpdate
+	)
+	if len(input) > len(specsBuf) {
+		if s, ok, shareErr := validateSharedBSONSetUpdateSpec(input); shareErr != nil {
+			return nil, shareErr
+		} else if ok {
+			sharedSpec = s
+			useSharedSpec = true
+		}
 	}
-	specs, err = prepareBSONSetUpdateSpecsInto(input, specs)
-	if err != nil {
-		return nil, err
+	if !useSharedSpec {
+		if len(input) <= len(specsBuf) {
+			specs = specsBuf[:0]
+		} else {
+			specs = make([]bsonSetUpdate, 0, len(input))
+		}
+		specs, err = prepareBSONSetUpdateSpecsInto(input, specs)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	g.resolvedFinal = nativeJSONResolvedFinalRows{}
@@ -1331,110 +1444,140 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 		g.probe.meta.Options.ColumnSidecars == nil &&
 		g.probe.meta.Options.RowSchema == nil &&
 		nativeBSONSetMeta(&g.probe.meta)
-	for i := range input {
-		var row *nativeJSONRow
-		if prefetched {
-			if directRowOrder {
-				row = &g.rows.rows[i]
-			} else {
-				row = g.rows.find(input[i].DocumentID)
+	applyItems := func() (loopErr error) {
+		activeIdx := -1
+		inUserCallback := false
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				if inUserCallback && activeIdx >= 0 {
+					loopErr = updateBatchItemError(activeIdx, collectionUpdatePanicError("structured", recovered))
+					return
+				}
+				panic(recovered)
 			}
-		} else {
-			row, err = t.touchNativeRowWithOptions(g, input[i].DocumentID, false, true)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if row == nil || row.current == nil {
-			continue
-		}
-		if input[i].Match != nil {
-			matched, matchErr := callBSONSetMatchCallback(input[i].Match, row.current)
-			if matchErr != nil {
-				return nil, updateBatchItemError(i, matchErr)
-			}
-			if !matched {
-				continue
-			}
-		}
-		result[i].Matched = true
-		spec := specs[i]
-		triedSameShape := false
-		pureAppend := false
-		if row.currentExclusive && len(row.current) >= 4 && int(binary.LittleEndian.Uint32(row.current[:4])) == len(row.current) {
-			if len(row.opening) > 0 && &row.opening[0] == &row.current[0] {
-				if skipOpeningClone {
-					row.opening = nonNilEmptyOpeningSentinel
+		}()
+		for i := range input {
+			var row *nativeJSONRow
+			if prefetched {
+				if directRowOrder {
+					row = &g.rows.rows[i]
 				} else {
-					row.opening = bytes.Clone(row.opening)
+					row = g.rows.find(input[i].DocumentID)
+				}
+			} else {
+				row, err = t.touchNativeRowWithOptions(g, input[i].DocumentID, false, true)
+				if err != nil {
+					return err
 				}
 			}
-			triedSameShape = true
-			modified, sameShape, isPureAppend, patchErr := callBSONSetUpdatePatchInPlaceOrPureAppend(spec, row.current)
-			if patchErr != nil {
-				return nil, updateBatchItemError(i, patchErr)
+			if row == nil || row.current == nil {
+				continue
 			}
-			if sameShape {
-				if !modified {
+			if matchFn := input[i].Match; matchFn != nil {
+				activeIdx = i
+				inUserCallback = true
+				matched, matchErr := matchFn(row.current)
+				inUserCallback = false
+				if matchErr != nil {
+					return updateBatchItemError(i, matchErr)
+				}
+				if !matched {
 					continue
 				}
-				// Once appended to docs, row.current is aliased by the staged
-				// WAL member; clear currentExclusive so any duplicate key later
-				// in the same batch allocates a fresh buffer instead of mutating
-				// the earlier staged doc bytes.
-				row.currentExclusive = false
-				row.currentState = nil
-				row.modified = true
-				result[i].Modified = true
-				docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
-				continue
 			}
-			pureAppend = isPureAppend
-		}
-		n := uint64(len(row.current)) + uint64(bsonSetReplacementSlackBytes)
-		for _, field := range spec.fields {
-			for _, size := range [...]uint64{2, uint64(len(field.Key)), uint64(len(field.Value.Value))} {
-				if err := nativeTypedCheckedAdd(&n, size); err != nil {
-					return nil, updateBatchItemError(i, err)
+			result[i].Matched = true
+			var spec bsonSetUpdate
+			if useSharedSpec {
+				spec = sharedSpec
+			} else {
+				spec = specs[i]
+			}
+			triedSameShape := false
+			pureAppend := false
+			if row.currentExclusive && len(row.current) >= 4 && int(binary.LittleEndian.Uint32(row.current[:4])) == len(row.current) {
+				if len(row.opening) > 0 && &row.opening[0] == &row.current[0] {
+					if skipOpeningClone {
+						row.opening = nonNilEmptyOpeningSentinel
+					} else {
+						row.opening = bytes.Clone(row.opening)
+					}
+				}
+				triedSameShape = true
+				modified, sameShape, isPureAppend, patchErr := spec.patchSameShapeOrDetectPureAppend(row.current)
+				if patchErr != nil {
+					return updateBatchItemError(i, patchErr)
+				}
+				if sameShape {
+					if !modified {
+						continue
+					}
+					// Once appended to docs, row.current is aliased by the staged
+					// WAL member; clear currentExclusive so any duplicate key later
+					// in the same batch allocates a fresh buffer instead of mutating
+					// the earlier staged doc bytes.
+					row.currentExclusive = false
+					row.currentState = nil
+					row.modified = true
+					result[i].Modified = true
+					docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
+					continue
+				}
+				pureAppend = isPureAppend
+			}
+			n := uint64(len(row.current)) + uint64(bsonSetReplacementSlackBytes)
+			hasInc := spec.hasInc()
+			for _, field := range spec.fields {
+				valSize := uint64(len(field.Value.Value))
+				if hasInc && valSize < 8 {
+					valSize = 8
+				}
+				for _, size := range [...]uint64{2, uint64(len(field.Key)), valSize} {
+					if err := nativeTypedCheckedAdd(&n, size); err != nil {
+						return updateBatchItemError(i, err)
+					}
 				}
 			}
-		}
-		if n > uint64(int(^uint(0)>>1)) {
-			return nil, updateBatchItemError(i, memtable.ErrCOWCapacity)
-		}
-		if err := t.admitStage(g, memtable.COWAllocationCharge(n)); err != nil {
-			return nil, updateBatchItemError(i, err)
-		}
-		var document []byte
-		var modified bool
-		if pureAppend {
-			document = spec.appendPureAppendReplacementWithCapHint(row.current, int(n))
-			modified = true
-		} else if triedSameShape {
-			document, modified, err = callBSONSetUpdateAppendReplacementNoSameShapeWithCapHint(spec, row.current, int(n))
-		} else {
-			document, modified, err = callBSONSetUpdateAppendReplacementWithCapHint(spec, row.current, int(n))
-		}
-		if err != nil {
-			return nil, updateBatchItemError(i, err)
-		}
-		if !modified {
-			continue
-		}
-		if len(document) == 0 {
-			return nil, updateBatchItemError(i, errors.New("changed replacement document cannot be empty"))
-		}
-		if len(row.current) < 4 || int(binary.LittleEndian.Uint32(row.current[:4])) != len(row.current) {
-			if err := validateBSONReplacementPreservesID(row.current, document, collectionOptions{documentFormat: DocumentFormatBSON}); err != nil {
-				return nil, updateBatchItemError(i, err)
+			if n > uint64(int(^uint(0)>>1)) {
+				return updateBatchItemError(i, memtable.ErrCOWCapacity)
 			}
+			if err := t.admitStage(g, memtable.COWAllocationCharge(n)); err != nil {
+				return updateBatchItemError(i, err)
+			}
+			var document []byte
+			var modified bool
+			if pureAppend {
+				document = spec.appendPureAppendReplacementWithCapHint(row.current, int(n))
+				modified = true
+			} else if triedSameShape {
+				document, modified, err = callBSONSetUpdateAppendReplacementNoSameShapeWithCapHint(spec, row.current, int(n))
+			} else {
+				document, modified, err = callBSONSetUpdateAppendReplacementWithCapHint(spec, row.current, int(n))
+			}
+			if err != nil {
+				return updateBatchItemError(i, err)
+			}
+			if !modified {
+				continue
+			}
+			if len(document) == 0 {
+				return updateBatchItemError(i, errors.New("changed replacement document cannot be empty"))
+			}
+			if len(row.current) < 4 || int(binary.LittleEndian.Uint32(row.current[:4])) != len(row.current) {
+				if err := validateBSONReplacementPreservesID(row.current, document, collectionOptions{documentFormat: DocumentFormatBSON}); err != nil {
+					return updateBatchItemError(i, err)
+				}
+			}
+			row.current = document
+			row.currentExclusive = false
+			row.currentState = nil
+			row.modified = true
+			result[i].Modified = true
+			docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
 		}
-		row.current = document
-		row.currentExclusive = false
-		row.currentState = nil
-		row.modified = true
-		result[i].Modified = true
-		docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
+		return nil
+	}
+	if err = applyItems(); err != nil {
+		return nil, err
 	}
 	if len(docs) == 0 {
 		return result, nil

@@ -2,15 +2,16 @@ package caching
 
 import (
 	"bytes"
+	"math/bits"
 	"sync"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 // nativeEntryAtRoot shares only physical decoding/traversal, never logical
@@ -163,6 +164,13 @@ func (c *cowReadCut) NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]b
 		return false, backenddb.ErrClosed
 	}
 	return c.basis.nativeValueAtPointerBorrowed(c.cache, c.dictionaryProvider(), ptr, fn)
+}
+
+func (c *cowReadCut) OpenNativeGroupedValueCursor() backenddb.NativeGroupedValueCursor {
+	if c == nil || c.basis == nil || c.cache == nil {
+		return nil
+	}
+	return openCOWGroupedValueCursor(c.basis, c.cache, c.dictionaryProvider())
 }
 
 func (c *NativeSemanticCapture) NativeEntryAtRoot(root uint64, key []byte, copyValue bool) (node.LeafEntry, error) {
@@ -696,6 +704,207 @@ func (c *NativeSemanticCapture) NativeValueAtPointerBorrowed(ptr page.ValuePtr, 
 		return false, backenddb.ErrClosed
 	}
 	return c.cut.basis.nativeValueAtPointerBorrowed(c.cache, c.dictionary, ptr, fn)
+}
+
+func (c *NativeSemanticCapture) OpenNativeGroupedValueCursor() backenddb.NativeGroupedValueCursor {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return nil
+	}
+	return openCOWGroupedValueCursor(c.cut.basis, c.cache, c.dictionary)
+}
+
+const cowGroupedValueCursorSlots = 32
+
+type cowGroupedCursorFile struct {
+	fileID uint32
+	file   *valuelog.File
+}
+
+type cowGroupedValueCursor struct {
+	basis      *cowBackendBasis
+	cache      *cowCache
+	provider   cowDictionaryReadProvider
+	limits     valuelog.COWReadLimits
+	checkShape func(valuelog.COWRecordShape) bool
+	activeMask uint32
+	fileMask   uint32
+	files      [cowGroupedValueCursorSlots]cowGroupedCursorFile
+	pins       [cowGroupedValueCursorSlots]valuelog.VerifiedCOWGroupedFramePin
+	closed     bool
+}
+
+var cowGroupedValueCursorPool = sync.Pool{
+	New: func() any {
+		return new(cowGroupedValueCursor)
+	},
+}
+
+func openCOWGroupedValueCursor(basis *cowBackendBasis, cache *cowCache, provider cowDictionaryReadProvider) backenddb.NativeGroupedValueCursor {
+	if basis == nil || cache == nil {
+		return nil
+	}
+	cur := cowGroupedValueCursorPool.Get().(*cowGroupedValueCursor)
+	limit := cache.budget.Limits().MaxInFlightBytes
+	cur.basis = basis
+	cur.cache = cache
+	cur.provider = provider
+	cur.limits = valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
+	if provider == nil {
+		cur.checkShape = cowNativeValueCheckShapeNoProvider
+	} else {
+		cur.checkShape = nil
+	}
+	cur.activeMask = 0
+	cur.fileMask = 0
+	cur.closed = false
+	return cur
+}
+
+func cowGroupedValueCursorSlot(fileID uint32) uint32 {
+	lane, seq := valuelog.DecodeFileID(fileID)
+	// Mix lane (odd multiplier 7 is coprime to 32) with seq so both multi-lane
+	// (varying lane, constant seq) and single-lane multi-segment (constant lane,
+	// varying seq) strided scans map to distinct slots without thrashing.
+	return ((lane * 7) ^ seq) & (cowGroupedValueCursorSlots - 1)
+}
+
+func (cur *cowGroupedValueCursor) BorrowGroupedValue(ptr page.ValuePtr) ([]byte, bool, error) {
+	if cur == nil || cur.closed || cur.basis == nil || cur.cache == nil {
+		return nil, false, backenddb.ErrClosed
+	}
+	if !page.ValuePtrIsGrouped(ptr) {
+		return nil, false, nil
+	}
+	// Per-lane direct-mapped slot: sequential scans over 16-lane strided value
+	// logs keep one pinned frame per active lane without thrashing, so ~127/128
+	// records per frame hit locally with zero locks, zero atomics, zero cache
+	// probes, and zero value-log segment lookups.
+	slot := cowGroupedValueCursorSlot(ptr.FileID)
+	pin := &cur.pins[slot]
+	if pin.Match(ptr) {
+		val, ok := pin.Value(ptr, cur.limits, cur.checkShape)
+		return val, ok, nil
+	}
+	bit := uint32(1) << slot
+	if cur.activeMask&bit != 0 {
+		pin.Release()
+		cur.activeMask &^= bit
+	}
+
+	fc := &cur.files[slot]
+	f := fc.file
+	if f == nil || fc.fileID != ptr.FileID {
+		var err error
+		f, _, err = cur.basis.snapshot.PinnedValueLogSegment(ptr.FileID)
+		if err != nil {
+			fc.fileID = 0
+			fc.file = nil
+			cur.fileMask &^= bit
+			return nil, false, err
+		}
+		fc.fileID = ptr.FileID
+		fc.file = f
+		cur.fileMask |= bit
+	}
+
+	if val, matched, hit := f.PinVerifiedCOWGroupedFrameCached(ptr, cur.limits, cur.checkShape, pin); matched {
+		if hit {
+			cur.activeMask |= bit
+			return val, true, nil
+		}
+		return nil, false, nil
+	}
+
+	val, ok, err := cur.basis.readNativeGroupedValueAndPin(cur.cache, cur.provider, f, ptr, cur.limits, cur.checkShape, pin)
+	if pin.Match(ptr) {
+		cur.activeMask |= bit
+	}
+	return val, ok, err
+}
+
+func (cur *cowGroupedValueCursor) Close() {
+	if cur == nil || cur.closed {
+		return
+	}
+	for m := cur.activeMask; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros32(m)
+		cur.pins[idx].Release()
+	}
+	cur.activeMask = 0
+	for m := cur.fileMask; m != 0; m &= m - 1 {
+		idx := bits.TrailingZeros32(m)
+		cur.files[idx] = cowGroupedCursorFile{}
+	}
+	cur.fileMask = 0
+	cur.basis = nil
+	cur.cache = nil
+	cur.provider = nil
+	cur.limits = valuelog.COWReadLimits{}
+	cur.checkShape = nil
+	cur.closed = true
+	cowGroupedValueCursorPool.Put(cur)
+}
+
+func (b *cowBackendBasis) readNativeGroupedValueAndPin(
+	cache *cowCache,
+	provider cowDictionaryReadProvider,
+	f *valuelog.File,
+	ptr page.ValuePtr,
+	limits valuelog.COWReadLimits,
+	checkShape func(valuelog.COWRecordShape) bool,
+	dst *valuelog.VerifiedCOWGroupedFramePin,
+) ([]byte, bool, error) {
+	if mu, slotReader, ok := cache.tryLockPhysicalLane(cowValuePtrStripe(ptr)); ok {
+		defer mu.Unlock()
+		fresh := *slotReader == nil
+		w, err := cache.physicalWorkspaceSlotLocked(slotReader, limits)
+		if err != nil {
+			return nil, false, err
+		}
+		val, handled, err := b.readNativeGroupedValueWithWorkspaceAndPin(cache, w, provider, f, ptr, checkShape, dst)
+		if err != nil && fresh && *slotReader == w && len(w.codecs) == 0 && w.allocations == nil {
+			*slotReader = nil
+			w.close()
+		}
+		return val, handled, err
+	}
+	inspectLease, err := cache.budget.AcquireExternalValue(cowReadWorkspaceInspectionCharge())
+	if err != nil {
+		return nil, false, err
+	}
+	w := cowReadWorkspace{budget: cache.budget, limits: limits}
+	defer func() {
+		w.closeValueScratch()
+		w.budget = nil
+		inspectLease.Close()
+	}()
+	return b.readNativeGroupedValueWithWorkspaceAndPin(cache, &w, provider, f, ptr, checkShape, dst)
+}
+
+func (b *cowBackendBasis) readNativeGroupedValueWithWorkspaceAndPin(
+	cache *cowCache,
+	w *cowReadWorkspace,
+	provider cowDictionaryReadProvider,
+	f *valuelog.File,
+	ptr page.ValuePtr,
+	checkShape func(valuelog.COWRecordShape) bool,
+	dst *valuelog.VerifiedCOWGroupedFramePin,
+) ([]byte, bool, error) {
+	shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(ptr, w.limits, w.cachedLeafReadScratch())
+	if err != nil {
+		return nil, false, err
+	}
+	if !f.CanPinCOWGroupedFrame(ptr, shape) {
+		return nil, false, nil
+	}
+	var definition *cowCacheDictionaryRead
+	if shape.Compressed && shape.DictID != 0 {
+		if provider == nil {
+			return nil, false, valuelog.ErrCOWReadUnsupported
+		}
+		definition = &cowCacheDictionaryRead{provider: provider, cache: cache}
+	}
+	return w.readInspectedGroupedAndPin(f, ptr, shape, recordInput, fromMmap, definition, checkShape, dst)
 }
 
 func (tx *nativeConditionalTxn) NativeValueAtPointer(ptr page.ValuePtr, admitOutput func(uint64) error) ([]byte, error) {

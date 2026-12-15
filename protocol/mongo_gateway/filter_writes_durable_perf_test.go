@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 var benchmarkDurableUpdateManyReplySink []byte
@@ -352,8 +352,8 @@ func TestMongoFilterUpdateManyCOWCapacityHalvingFallback(t *testing.T) {
 		var observed []int
 		prevHook := mongoFilterUpdateManyChunkHook
 		mongoFilterUpdateManyChunkHook = func(chunkLen int, bsonSetBatch bool) error {
-			if bsonSetBatch {
-				t.Errorf("expected generic filtered batch path (bsonSetBatch=false)")
+			if !bsonSetBatch {
+				t.Errorf("expected structured BSON $set/$inc batch path (bsonSetBatch=true)")
 			}
 			observed = append(observed, chunkLen)
 			if chunkLen > 512 {
@@ -368,6 +368,49 @@ func TestMongoFilterUpdateManyCOWCapacityHalvingFallback(t *testing.T) {
 			{Key: "updates", Value: bson.A{bson.D{
 				{Key: "q", Value: bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: int32(20)}, {Key: "$lt", Value: int32(50)}}}}},
 				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "status", Value: int32(8)}}}}},
+				{Key: "multi", Value: true},
+			}}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, resp)
+		assertInt32(t, resp, "n", 1500)
+		assertInt32(t, resp, "nModified", 1500)
+
+		wantObserved := []int{1500, 750, 375, 375, 375, 375}
+		if !reflect.DeepEqual(observed, wantObserved) {
+			t.Fatalf("observed chunk sizes=%v want %v", observed, wantObserved)
+		}
+	})
+
+	t.Run("filtered_generic_batch_halves_on_cow_capacity", func(t *testing.T) {
+		standalone := openDurableUpdateManyStandalone(t, t.TempDir(), 20_000, treedb.COWMemtableLimits{})
+		t.Cleanup(func() {
+			if err := standalone.Close(); err != nil {
+				t.Errorf("close standalone: %v", err)
+			}
+		})
+
+		durableUpdateManySeedDocs(t, standalone.Server, "items", 3000)
+
+		var observed []int
+		prevHook := mongoFilterUpdateManyChunkHook
+		mongoFilterUpdateManyChunkHook = func(chunkLen int, bsonSetBatch bool) error {
+			if bsonSetBatch {
+				t.Errorf("expected generic filtered batch path (bsonSetBatch=false)")
+			}
+			observed = append(observed, chunkLen)
+			if chunkLen > 512 {
+				return memtable.ErrCOWCapacity
+			}
+			return nil
+		}
+		defer func() { mongoFilterUpdateManyChunkHook = prevHook }()
+
+		resp := serveCommand(t, standalone.Server, 501, bson.D{
+			{Key: "update", Value: "items"},
+			{Key: "updates", Value: bson.A{bson.D{
+				{Key: "q", Value: bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: int32(20)}, {Key: "$lt", Value: int32(50)}}}}},
+				{Key: "u", Value: bson.D{{Key: "$max", Value: bson.D{{Key: "status", Value: int32(99)}}}}},
 				{Key: "multi", Value: true},
 			}}},
 			{Key: "$db", Value: "app"},

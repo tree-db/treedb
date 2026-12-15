@@ -8,9 +8,9 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func nativeScanNeedsReconstruct(meta CollectionMeta, typed bool) bool {
@@ -239,9 +239,17 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 		typed := nativeTypedMeta(r.meta)
 		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
 		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
+		physicalValCursorOpener, hasValCursor := r.capture.(nativePhysicalGroupedValueCursorOpener)
+		var borrowedCursor backenddb.NativeGroupedValueCursor
+		if hasValCursor && !reconstruct {
+			borrowedCursor = physicalValCursorOpener.OpenNativeGroupedValueCursor()
+			if borrowedCursor != nil {
+				defer borrowedCursor.Close()
+			}
+		}
 		physicalValBorrowed, hasValBorrowed := r.capture.(nativePhysicalValueBorrowedReader)
 		var borrowedCB *nativeBorrowedScanCallback
-		if hasValBorrowed && !reconstruct {
+		if borrowedCursor == nil && hasValBorrowed && !reconstruct {
 			borrowedCB = nativeBorrowedScanCallbackPool.Get().(*nativeBorrowedScanCallback)
 			borrowedCB.fn = fn
 			defer func() {
@@ -284,7 +292,17 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 			if !handled {
 				if !reconstruct {
 					if entry.Flags&node.FlagPointer != 0 {
-						if borrowedCB != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
+						borrowedOK := false
+						if borrowedCursor != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
+							var val []byte
+							val, borrowedOK, err = borrowedCursor.BorrowGroupedValue(entry.ValuePtr)
+							if err != nil {
+								return false, err
+							}
+							if borrowedOK {
+								doc = val
+							}
+						} else if borrowedCB != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
 							borrowedCB.id = id
 							borrowedCB.next = false
 							borrowedHandled, err := physicalValBorrowed.NativeValueAtPointerBorrowed(entry.ValuePtr, borrowedCB.call)
@@ -301,24 +319,26 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 								continue
 							}
 						}
-						if hasValInto {
-							var val []byte
-							val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
-							if err != nil {
-								return false, err
-							}
-							if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
-								if err := admit(newCharge - valueScratchCharge); err != nil {
+						if !borrowedOK {
+							if hasValInto {
+								var val []byte
+								val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+								if err != nil {
 									return false, err
 								}
-								valueScratchCharge = newCharge
-							}
-							valueScratch = val
-							doc = val
-						} else {
-							doc, err = r.readValue(entry.ValuePtr, nil)
-							if err != nil {
-								return false, err
+								if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+									if err := admit(newCharge - valueScratchCharge); err != nil {
+										return false, err
+									}
+									valueScratchCharge = newCharge
+								}
+								valueScratch = val
+								doc = val
+							} else {
+								doc, err = r.readValue(entry.ValuePtr, nil)
+								if err != nil {
+									return false, err
+								}
 							}
 						}
 					} else {

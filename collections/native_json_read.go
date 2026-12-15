@@ -6,12 +6,12 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 // NativeJSONRead owns one exact complete-cut capture. It exposes no mutable
@@ -52,6 +52,10 @@ type nativePhysicalValueIntoReader interface {
 
 type nativePhysicalValueBorrowedReader interface {
 	NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]byte) error) (bool, error)
+}
+
+type nativePhysicalGroupedValueCursorOpener interface {
+	OpenNativeGroupedValueCursor() backenddb.NativeGroupedValueCursor
 }
 
 func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, resultErr error) {

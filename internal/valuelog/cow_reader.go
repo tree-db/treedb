@@ -13,13 +13,13 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/tree-db/minlz"
 	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
-	"treedb.dev/engine/page"
 	templ "treedb.dev/internal/template"
 )
 
@@ -947,6 +947,129 @@ func (f *File) AppendCOWRecordFromInputAndCache(ptr page.ValuePtr, shape COWReco
 		return dst, err
 	}
 	return append(dst, value...), nil
+}
+
+const detachedGroupedFramePinMaxRawBytes = 4 << 20
+
+// CanPinCOWGroupedFrame reports whether shape is eligible for
+// ReadCOWGroupedFrameFromInputAndPin without risking a redundant decode.
+func (f *File) CanPinCOWGroupedFrame(ptr page.ValuePtr, shape COWRecordShape) bool {
+	if f == nil || !shape.valid || shape.leaf || !shape.Compressed || !page.ValuePtrIsGrouped(ptr) || shape.frame.K == 0 {
+		return false
+	}
+	if shape.RawBytes <= detachedGroupedFramePinMaxRawBytes {
+		return true
+	}
+	return shape.RawBytes <= uint64(math.MaxInt) && f.groupedFrameCacheAllowsRaw(int(shape.RawBytes))
+}
+
+// ReadCOWGroupedFrameFromInputAndPin verifies and decodes a grouped compressed
+// COW value-log frame once from recordInput, stores+pins it into the segment's
+// grouped-frame cache (or attaches a bounded cursor-local detached buffer when
+// cache admission is declined), and returns the borrowed slice for ptr.
+//
+// Template-encoded or compact-leaf values return val=nil, handled=false, err=nil
+// so callers fall back cleanly to the canonical copy/decode path.
+func (f *File) ReadCOWGroupedFrameFromInputAndPin(
+	ptr page.ValuePtr,
+	shape COWRecordShape,
+	recordInput []byte,
+	fromMmap bool,
+	payloadScratch, rawScratch []byte,
+	decode COWDecodeFunc,
+	checkShape func(COWRecordShape) bool,
+	dst *VerifiedCOWGroupedFramePin,
+) ([]byte, bool, error) {
+	if dst == nil || !f.CanPinCOWGroupedFrame(ptr, shape) {
+		return nil, false, nil
+	}
+	if !cowRecordScratchFits(ptr, shape, payloadScratch, rawScratch, false) {
+		return nil, false, ErrCOWReadCapacity
+	}
+	if f.ID != ptr.FileID {
+		return nil, false, ErrCOWReadUnsupported
+	}
+	if err := f.cowCheckReadSource(ptr, shape.limits, false); err != nil {
+		return nil, false, err
+	}
+	if uint64(len(recordInput)) != shape.RecordBytes {
+		return nil, false, ErrCorrupt
+	}
+	k := int(shape.frame.K)
+	offStart := HeaderSize + FrameHeaderSize + k*8
+	offEnd := offStart + (k+1)*4
+	if len(recordInput) < offEnd || uint64(cap(rawScratch)) < shape.RawBytes {
+		return nil, false, nil
+	}
+
+	var decoderInput []byte
+	if fromMmap {
+		f.recordPinnedMmapReadHit(ptr.Offset)
+		decoderInput = payloadScratch
+	}
+	skipDigest := shape.metadata == (cowMetadataDigest{})
+	if _, err := decodeCOWRecordInput(ptr, shape, true, false, skipDigest, recordInput, nil, decoderInput, rawScratch, decode, f.cipher); err != nil {
+		return nil, false, err
+	}
+
+	var offsets [MaxFrameK + 1]uint32
+	for i := 0; i <= k; i++ {
+		offsets[i] = binary.LittleEndian.Uint32(recordInput[offStart+i*4:])
+	}
+	rawLen := int(shape.RawBytes)
+	var rawCopy []byte
+	if rawLen > 0 {
+		rawCopy = f.takeDecodeScratch(rawLen)
+		rawCopy = rawCopy[:rawLen]
+		copy(rawCopy, rawScratch[:rawLen])
+	}
+
+	dst.Release()
+	stored := false
+	if f.groupedFrameCacheAllowsRaw(rawLen) {
+		var (
+			cache     *groupedFrameCache
+			buf       *groupedFrameRawBuf
+			cowLimits COWReadLimits
+		)
+		stored, cache, buf, cowLimits = f.groupedFrameCacheStoreCOWVerifiedAndPin(int64(ptr.Offset-4), shape, offsets, rawCopy, rawLen > 0)
+		if stored {
+			cachedRaw := rawCopy
+			if rawLen == 0 {
+				cachedRaw = nil
+			}
+			dst.setCached(
+				cache,
+				buf,
+				ptr.FileID,
+				ptr.Offset,
+				cachedRaw,
+				k,
+				&offsets,
+				uint32(rawLen),
+				shape.RecordBytes,
+				shape.DictID,
+				shape.Codec,
+				shape.frame,
+				cowLimits,
+			)
+		}
+	}
+	if !stored {
+		if rawLen <= detachedGroupedFramePinMaxRawBytes && validateGroupedFrameCacheState(k, &offsets, rawLen) {
+			dst.setDetached(f, rawCopy, ptr.FileID, ptr.Offset, k, &offsets, shape)
+		} else {
+			if rawCopy != nil {
+				f.releaseDecodeScratch(rawCopy)
+			}
+			return nil, false, nil
+		}
+	}
+	val, ok := dst.Value(ptr, shape.limits, checkShape)
+	if !ok {
+		return nil, false, nil
+	}
+	return val, true, nil
 }
 
 func (f *File) cacheDecodedCOWGroupedFrame(ptr page.ValuePtr, shape COWRecordShape, verifiedInput, rawScratch []byte) {

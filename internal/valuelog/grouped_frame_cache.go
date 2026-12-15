@@ -1403,6 +1403,361 @@ func (c *groupedFrameCache) readCOWVerifiedBorrowed(
 	return true, fn(val)
 }
 
+// VerifiedCOWGroupedFramePin holds a cursor-local pin on one decoded,
+// COW-verified grouped value-log frame so sequential scans over adjacent
+// records sharing (FileID, Offset) avoid repeated groupedFrameCache shard
+// lookups, slot RWMutex acquisitions, atomic refcount traffic, and segment
+// lookups.
+//
+// Callers MUST call Release when finished with the pin (and before closing the
+// owning snapshot) so the backing buffer refcount or detached decode scratch is
+// deterministically returned. Not safe for concurrent use; each scan cursor
+// owns its own pin.
+type VerifiedCOWGroupedFramePin struct {
+	cache          *groupedFrameCache
+	buf            *groupedFrameRawBuf
+	detachedOwner  *File
+	detachedRaw    []byte
+	fileID         uint32
+	offset         uint64
+	raw            []byte
+	offsets        [MaxFrameK + 1]uint32
+	k              int
+	rawLen         uint32
+	cowRecordBytes uint64
+	cowDictID      uint64
+	cowCodec       BlockCodec
+	cowFrame       FrameHeader
+	cowLimits      COWReadLimits
+	valid          bool
+}
+
+// Match reports whether this pin currently holds the decoded grouped frame for
+// ptr's (FileID, Offset).
+func (p *VerifiedCOWGroupedFramePin) Match(ptr page.ValuePtr) bool {
+	return p != nil && p.valid && p.fileID == ptr.FileID && p.offset == ptr.Offset && page.ValuePtrIsGrouped(ptr)
+}
+
+// Release deterministically drops any pinned cache buffer or detached decode
+// scratch held by this pin. Release is idempotent.
+func (p *VerifiedCOWGroupedFramePin) Release() {
+	if p == nil {
+		return
+	}
+	if p.buf != nil {
+		p.cache.releaseRawBuf(p.buf, false)
+	} else if p.detachedRaw != nil {
+		if p.detachedOwner != nil && !p.detachedOwner.closed.Load() {
+			p.detachedOwner.releaseDecodeScratch(p.detachedRaw)
+		}
+	}
+	p.cache = nil
+	p.buf = nil
+	p.detachedOwner = nil
+	p.detachedRaw = nil
+	p.raw = nil
+	p.fileID = 0
+	p.offset = 0
+	p.k = 0
+	p.rawLen = 0
+	p.cowRecordBytes = 0
+	p.cowDictID = 0
+	p.cowCodec = 0
+	p.cowFrame = FrameHeader{}
+	p.cowLimits = COWReadLimits{}
+	p.valid = false
+}
+
+// Value returns a zero-copy borrowed slice for ptr from this pinned frame after
+// checking COW record length, sub-index bounds, COWReadLimits (including
+// dictionary credit dominance), checkShape, and template/compact-leaf exclusion.
+//
+// Returned bytes remain valid only until the next Release or overwrite of p.
+func (p *VerifiedCOWGroupedFramePin) Value(
+	ptr page.ValuePtr,
+	limits COWReadLimits,
+	checkShape func(COWRecordShape) bool,
+) ([]byte, bool) {
+	if p == nil || !p.valid || p.fileID != ptr.FileID || p.offset != ptr.Offset || !page.ValuePtrIsGrouped(ptr) {
+		return nil, false
+	}
+	recordLenHint := page.ValuePtrRecordLength(ptr)
+	if recordLenHint != 0 && uint64(recordLenHint)+4 != p.cowRecordBytes {
+		return nil, false
+	}
+	subIndex := int(page.ValuePtrSubIndex(ptr))
+	if subIndex < 0 || subIndex >= p.k {
+		return nil, false
+	}
+	valStart := p.offsets[subIndex]
+	valEnd := p.offsets[subIndex+1]
+	rawLen := p.rawLen
+	if valEnd < valStart || valEnd > rawLen || uint32(len(p.raw)) != rawLen || p.offsets[p.k] != rawLen {
+		return nil, false
+	}
+	valLen := uint64(valEnd - valStart)
+	if p.cowRecordBytes > limits.MaxRecordBytes || uint64(rawLen) > limits.MaxRawBytes || valLen > limits.MaxValueBytes {
+		return nil, false
+	}
+	if p.cowDictID != 0 && !cowReadLimitsDominate(limits, p.cowLimits) {
+		return nil, false
+	}
+	if checkShape != nil {
+		shape := COWRecordShape{
+			RecordBytes: p.cowRecordBytes,
+			RawBytes:    uint64(rawLen),
+			ValueBytes:  valLen,
+			DictID:      p.cowDictID,
+			Compressed:  true,
+			Codec:       p.cowCodec,
+			ptr:         ptr,
+			limits:      limits,
+			frame:       p.cowFrame,
+			valueStart:  valStart,
+			valid:       true,
+		}
+		if !checkShape(shape) {
+			return nil, false
+		}
+	}
+	rawVal := p.raw[valStart:valEnd:valEnd]
+	if templ.IsEncodedPayload(rawVal) || HasCompactLeafLogPayload(rawVal) {
+		return nil, false
+	}
+	if len(rawVal) == 0 {
+		rawVal = emptyBorrowedValueBytes
+	}
+	return rawVal, true
+}
+
+func (p *VerifiedCOWGroupedFramePin) setCached(
+	c *groupedFrameCache,
+	buf *groupedFrameRawBuf,
+	fileID uint32,
+	offset uint64,
+	raw []byte,
+	k int,
+	offsets *[MaxFrameK + 1]uint32,
+	rawLen uint32,
+	cowRecordBytes uint64,
+	cowDictID uint64,
+	cowCodec BlockCodec,
+	cowFrame FrameHeader,
+	cowLimits COWReadLimits,
+) {
+	p.cache = c
+	p.buf = buf
+	p.detachedOwner = nil
+	p.detachedRaw = nil
+	p.fileID = fileID
+	p.offset = offset
+	p.raw = raw
+	copy(p.offsets[:k+1], offsets[:k+1])
+	p.k = k
+	p.rawLen = rawLen
+	p.cowRecordBytes = cowRecordBytes
+	p.cowDictID = cowDictID
+	p.cowCodec = cowCodec
+	p.cowFrame = cowFrame
+	p.cowLimits = cowLimits
+	p.valid = true
+}
+
+func (p *VerifiedCOWGroupedFramePin) setDetached(
+	owner *File,
+	raw []byte,
+	fileID uint32,
+	offset uint64,
+	k int,
+	offsets *[MaxFrameK + 1]uint32,
+	shape COWRecordShape,
+) {
+	p.cache = nil
+	p.buf = nil
+	p.detachedOwner = owner
+	p.detachedRaw = raw
+	p.fileID = fileID
+	p.offset = offset
+	p.raw = raw
+	copy(p.offsets[:k+1], offsets[:k+1])
+	p.k = k
+	p.rawLen = uint32(len(raw))
+	p.cowRecordBytes = shape.RecordBytes
+	p.cowDictID = shape.DictID
+	p.cowCodec = shape.Codec
+	p.cowFrame = shape.frame
+	p.cowLimits = shape.limits
+	p.valid = true
+}
+
+// pinFrameCOWVerified locates a verified COW grouped frame entry matching ptr,
+// limits, and checkShape, pins its backing buffer into dst, releases
+// slot.mu.RLock(), and returns the borrowed value slice for ptr's sub-index.
+// matched=true, hit=false means the frame is present in the cache but rejected
+// by policy/template/compact-leaf checks so the caller should fall back without
+// re-decoding the frame.
+func (c *groupedFrameCache) pinFrameCOWVerified(
+	ptr page.ValuePtr,
+	limits COWReadLimits,
+	checkShape func(COWRecordShape) bool,
+	dst *VerifiedCOWGroupedFramePin,
+) (val []byte, matched bool, hit bool) {
+	if c == nil || dst == nil || c.capacity <= 0 || len(c.shards) == 0 || ptr.Offset < 4 || !page.ValuePtrIsGrouped(ptr) {
+		return nil, false, false
+	}
+	start := int64(ptr.Offset - 4)
+	subIndex := int(page.ValuePtrSubIndex(ptr))
+	s := c.shardFor(start, true)
+	if s == nil || s.cap <= 0 {
+		return nil, false, false
+	}
+	var slots []groupedFrameCacheSlot
+	if s.allocated.Load() {
+		slots = s.slots
+	}
+	wantFP := groupedFrameCacheHash(start, true) | 1
+	recordLenHint := page.ValuePtrRecordLength(ptr)
+	if rawVal, foundSlot, ok := c.pinSlotsFrameCOWVerified(slots, ptr, start, subIndex, wantFP, recordLenHint, limits, checkShape, false, dst); foundSlot {
+		if !ok {
+			c.recordMiss(start, true)
+		}
+		return rawVal, true, ok
+	}
+	if c.windowCap > 0 && c.windowHasEntries.Load() {
+		if winIdx := c.findWindowSlotByFP(wantFP); winIdx >= 0 {
+			if rawVal, foundSlot, ok := c.pinSlotsFrameCOWVerified(c.windowSlots[winIdx:winIdx+1], ptr, start, subIndex, wantFP, recordLenHint, limits, checkShape, true, dst); foundSlot {
+				if !ok {
+					c.recordMiss(start, true)
+				}
+				return rawVal, true, ok
+			}
+			if rawVal, foundSlot, ok := c.pinSlotsFrameCOWVerified(c.windowSlots[:c.windowCap], ptr, start, subIndex, wantFP, recordLenHint, limits, checkShape, true, dst); foundSlot {
+				if !ok {
+					c.recordMiss(start, true)
+				}
+				return rawVal, true, ok
+			}
+		}
+	}
+	c.recordMiss(start, true)
+	return nil, false, false
+}
+
+func (c *groupedFrameCache) pinSlotsFrameCOWVerified(
+	slots []groupedFrameCacheSlot,
+	ptr page.ValuePtr,
+	start int64,
+	subIndex int,
+	wantFP uint64,
+	recordLenHint uint32,
+	limits COWReadLimits,
+	checkShape func(COWRecordShape) bool,
+	isWindow bool,
+	dst *VerifiedCOWGroupedFramePin,
+) (val []byte, matched bool, hit bool) {
+	for i := range slots {
+		slot := &slots[i]
+		if slot.fp.Load() != wantFP {
+			continue
+		}
+		slot.mu.RLock()
+		if slot.fp.Load() != wantFP || !slot.valid || !slot.cowVerified || !slot.verifyCRC || slot.start != start {
+			slot.mu.RUnlock()
+			continue
+		}
+		if recordLenHint != 0 && uint64(recordLenHint)+4 != slot.cowRecordBytes {
+			slot.mu.RUnlock()
+			return nil, true, false
+		}
+		if subIndex < 0 || subIndex >= slot.k {
+			slot.mu.RUnlock()
+			return nil, true, false
+		}
+		valStart := slot.offsets[subIndex]
+		valEnd := slot.offsets[subIndex+1]
+		rawLen := slot.rawLen
+		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
+			slot.mu.RUnlock()
+			return nil, true, false
+		}
+		valLen := uint64(valEnd - valStart)
+		if slot.cowRecordBytes > limits.MaxRecordBytes || uint64(rawLen) > limits.MaxRawBytes || valLen > limits.MaxValueBytes {
+			slot.mu.RUnlock()
+			return nil, true, false
+		}
+		if slot.cowDictID != 0 && !cowReadLimitsDominate(limits, slot.cowLimits) {
+			slot.mu.RUnlock()
+			return nil, true, false
+		}
+		if checkShape != nil {
+			shape := COWRecordShape{
+				RecordBytes: slot.cowRecordBytes,
+				RawBytes:    uint64(rawLen),
+				ValueBytes:  valLen,
+				DictID:      slot.cowDictID,
+				Compressed:  true,
+				Codec:       slot.cowCodec,
+				ptr:         ptr,
+				limits:      limits,
+				frame:       slot.cowFrame,
+				valueStart:  valStart,
+				valid:       true,
+			}
+			if !checkShape(shape) {
+				slot.mu.RUnlock()
+				return nil, true, false
+			}
+		}
+		rawVal := slot.raw[valStart:valEnd:valEnd]
+		if templ.IsEncodedPayload(rawVal) || HasCompactLeafLogPayload(rawVal) {
+			slot.mu.RUnlock()
+			return nil, true, false
+		}
+		var pinned *groupedFrameRawBuf
+		if rawLen > 0 {
+			pinned = slot.buf
+			if pinned == nil {
+				slot.mu.RUnlock()
+				return nil, true, false
+			}
+			pinned.refs.Add(1)
+		}
+		if len(rawVal) == 0 {
+			rawVal = emptyBorrowedValueBytes
+		}
+		dst.setCached(
+			c,
+			pinned,
+			ptr.FileID,
+			ptr.Offset,
+			slot.raw,
+			slot.k,
+			&slot.offsets,
+			rawLen,
+			slot.cowRecordBytes,
+			slot.cowDictID,
+			slot.cowCodec,
+			slot.cowFrame,
+			slot.cowLimits,
+		)
+		wasRef := true
+		if !isWindow {
+			wasRef = slot.ref.Load()
+			if !wasRef {
+				slot.ref.Store(true)
+			}
+		}
+		slot.mu.RUnlock()
+		if isWindow {
+			c.recordWindowHit(start, true)
+		} else {
+			c.recordHit(start, true, wasRef)
+		}
+		return rawVal, true, true
+	}
+	return nil, false, false
+}
+
 func (c *groupedFrameCache) store(start int64, verifyCRC bool, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
 	return c.storeEntry(start, verifyCRC, 0, k, offsets, raw, pooled, false, COWRecordShape{})
 }
@@ -1419,7 +1774,24 @@ func (c *groupedFrameCache) storeCOWVerified(start int64, shape COWRecordShape, 
 	if shape.RecordBytes >= 4 && shape.RecordBytes-4 <= math.MaxUint32 {
 		expectedRecordLen = uint32(shape.RecordBytes - 4)
 	}
-	return c.storeEntry(start, true, expectedRecordLen, int(shape.frame.K), offsets, raw, pooled, true, shape)
+	return c.storeEntryWithPin(start, true, expectedRecordLen, int(shape.frame.K), offsets, raw, pooled, true, shape, nil, nil)
+}
+
+func (c *groupedFrameCache) storeCOWVerifiedAndPin(start int64, shape COWRecordShape, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) (bool, *groupedFrameRawBuf, COWReadLimits) {
+	if !shape.valid || shape.leaf || !shape.Compressed || shape.frame.K == 0 {
+		return false, nil, COWReadLimits{}
+	}
+	var expectedRecordLen uint32
+	if shape.RecordBytes >= 4 && shape.RecordBytes-4 <= math.MaxUint32 {
+		expectedRecordLen = uint32(shape.RecordBytes - 4)
+	}
+	var pinned *groupedFrameRawBuf
+	limitsOut := shape.limits
+	stored := c.storeEntryWithPin(start, true, expectedRecordLen, int(shape.frame.K), offsets, raw, pooled, true, shape, &pinned, &limitsOut)
+	if !stored {
+		return false, nil, COWReadLimits{}
+	}
+	return true, pinned, limitsOut
 }
 
 func tinyLFUShouldAdmit(candEst, victimEst uint8, victimRef bool) bool {
@@ -1433,6 +1805,10 @@ func tinyLFUShouldAdmit(candEst, victimEst uint8, victimRef bool) bool {
 }
 
 func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape) bool {
+	return c.storeEntryWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, nil, nil)
+}
+
+func (c *groupedFrameCache) storeEntryWithPin(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits) bool {
 	if c == nil || c.capacity <= 0 || len(c.shards) == 0 {
 		if c != nil {
 			c.skippedDisabled.Add(1)
@@ -1475,7 +1851,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 				}
 				if !sameKey && uint32(sk.estimate(h)) <= floor {
 					if s.rejectStreak.Add(1)&(tinyLFUAccessBatch-1) != 0 {
-						if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+						if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
 							return true
 						}
 						c.skippedAdmission.Add(1)
@@ -1561,7 +1937,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 			allowReclaim := (!hasResident && cand >= 2) || (hasResident && (minEst == 0 || (cand >= 2 && cand >= minEst)))
 			if !allowReclaim {
 				unlockShard()
-				if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
 					return true
 				}
 				c.skippedAdmission.Add(1)
@@ -1574,7 +1950,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 			victimIdx, victimRef, victimEst = s.clockVictimLocked(sk)
 			if victimIdx >= 0 && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
 				unlockShard()
-				if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+				if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
 					return true
 				}
 				c.skippedAdmission.Add(1)
@@ -1627,7 +2003,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 						vEst := sk.estimate(groupedFrameCacheHash(s.slots[i].start, s.slots[i].verifyCRC))
 						if !tinyLFUShouldAdmit(cand, vEst, effRef) {
 							unlockShard()
-							if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+							if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
 								return true
 							}
 							c.skippedAdmission.Add(1)
@@ -1704,7 +2080,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(sk.estimate(h), victimEst, victimRef) {
 					c.releaseRetained(len(raw))
 					unlockShard()
-					if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+					if k > 1 && c.windowCap > 0 && c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, pinOut, limitsOut) {
 						return true
 					}
 					c.skippedAdmission.Add(1)
@@ -1733,6 +2109,13 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	var buf *groupedFrameRawBuf
 	if len(raw) > 0 {
 		buf = getGroupedFrameRawBuf(raw, pooled)
+		if pinOut != nil {
+			buf.refs.Store(2)
+			*pinOut = buf
+		}
+	}
+	if limitsOut != nil && cowVerified {
+		*limitsOut = shape.limits
 	}
 
 	s.clock++
@@ -1794,6 +2177,10 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 // reads hit without evicting hot main-cache residents or inflating sketch
 // counters. Callers MUST NOT hold any shard mutex.
 func (c *groupedFrameCache) storeScanWindow(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape) bool {
+	return c.storeScanWindowWithPin(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape, nil, nil)
+}
+
+func (c *groupedFrameCache) storeScanWindowWithPin(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape, pinOut **groupedFrameRawBuf, limitsOut *COWReadLimits) bool {
 	if c == nil || c.windowCap <= 0 || k <= 1 {
 		return false
 	}
@@ -1882,6 +2269,13 @@ func (c *groupedFrameCache) storeScanWindow(start int64, verifyCRC bool, expecte
 	var buf *groupedFrameRawBuf
 	if len(raw) > 0 {
 		buf = getGroupedFrameRawBuf(raw, pooled)
+		if pinOut != nil {
+			buf.refs.Store(2)
+			*pinOut = buf
+		}
+	}
+	if limitsOut != nil && cowVerified {
+		*limitsOut = shape.limits
 	}
 
 	slot := &c.windowSlots[idx]

@@ -13,14 +13,14 @@ import (
 	"unsafe"
 
 	"github.com/buger/jsonparser"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // CountOptions configures Collection.CountDocuments.
@@ -1891,6 +1891,14 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 		typed := nativeTypedMeta(r.meta)
 		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
 		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
+		physicalValCursorOpener, hasValCursor := r.capture.(nativePhysicalGroupedValueCursorOpener)
+		var borrowedCursor backenddb.NativeGroupedValueCursor
+		if hasValCursor && !reconstruct {
+			borrowedCursor = physicalValCursorOpener.OpenNativeGroupedValueCursor()
+			if borrowedCursor != nil {
+				defer borrowedCursor.Close()
+			}
+		}
 		scanned := 0
 		forward := false
 		doneReverse := false
@@ -1944,24 +1952,37 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 			if !handled {
 				if !reconstruct {
 					if entry.Flags&node.FlagPointer != 0 {
-						if hasValInto {
+						borrowedOK := false
+						if borrowedCursor != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
 							var val []byte
-							val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+							val, borrowedOK, err = borrowedCursor.BorrowGroupedValue(entry.ValuePtr)
 							if err != nil {
 								return false, err
 							}
-							if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
-								if err := admit(newCharge - valueScratchCharge); err != nil {
+							if borrowedOK {
+								doc = val
+							}
+						}
+						if !borrowedOK {
+							if hasValInto {
+								var val []byte
+								val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+								if err != nil {
 									return false, err
 								}
-								valueScratchCharge = newCharge
-							}
-							valueScratch = val
-							doc = val
-						} else {
-							doc, err = r.readValue(entry.ValuePtr, nil)
-							if err != nil {
-								return false, err
+								if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+									if err := admit(newCharge - valueScratchCharge); err != nil {
+										return false, err
+									}
+									valueScratchCharge = newCharge
+								}
+								valueScratch = val
+								doc = val
+							} else {
+								doc, err = r.readValue(entry.ValuePtr, nil)
+								if err != nil {
+									return false, err
+								}
 							}
 						}
 					} else {

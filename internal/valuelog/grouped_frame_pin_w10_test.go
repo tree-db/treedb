@@ -80,7 +80,7 @@ func decodeAndPinFrame(t *testing.T, f *File, ptr page.ValuePtr, limits COWReadL
 	defer dec.Close()
 	payloadScratch := make([]byte, shape.PayloadBytes())
 	rawScratch := make([]byte, 0, shape.RawBytes)
-	val, ok, err := f.ReadCOWGroupedFrameFromInputAndPin(ptr, shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode, nil, pin)
+	val, ok, err := f.ReadCOWGroupedFrameFromInputAndPin(ptr, shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode, nil, nil, pin)
 	if err != nil {
 		t.Fatalf("ReadCOWGroupedFrameFromInputAndPin: %v", err)
 	}
@@ -276,7 +276,7 @@ func TestVerifiedCOWGroupedFramePin_ConcurrentClearAndRace(t *testing.T) {
 							}
 							payloadScratch := make([]byte, shape.PayloadBytes())
 							rawScratch := make([]byte, 0, shape.RawBytes)
-							val, hit, err = f.ReadCOWGroupedFrameFromInputAndPin(ptrs[i], shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode, nil, &pin)
+							val, hit, err = f.ReadCOWGroupedFrameFromInputAndPin(ptrs[i], shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode, nil, nil, &pin)
 							dec.Close()
 							if err != nil {
 								errCh <- err
@@ -316,4 +316,235 @@ func TestVerifiedCOWGroupedFramePin_ConcurrentClearAndRace(t *testing.T) {
 			t.Fatalf("expected 0 retained bytes after all pins released and cache cleared, got %d", got)
 		}
 	}
+}
+
+func TestVerifiedCOWGroupedFramePin_UnmappedReadAtFallback(t *testing.T) {
+	// Disable sealed mmap so InspectCOWRecordInto with nil scratch returns
+	// (shape, nil, false, nil) and ReadCOWGroupedFrameFromInputAndPin exercises
+	// the positional ReadAt fallback instead of returning ErrCorrupt.
+	oldSealed := MaxMappedSealedSegments
+	MaxMappedSealedSegments = 0
+	t.Cleanup(func() { MaxMappedSealedSegments = oldSealed })
+
+	for _, tc := range []struct {
+		name         string
+		cacheEntries int
+	}{
+		{name: "cached", cacheEntries: 64},
+		{name: "detached_cache_disabled", cacheEntries: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				numFrames = 3
+				frameK    = 16
+			)
+			_, f, allPtrs, allWant, limits := setupMultiFramePinFixture(t, numFrames, frameK, tc.cacheEntries)
+
+			var pin VerifiedCOWGroupedFramePin
+			defer pin.Release()
+
+			for fIdx := 0; fIdx < numFrames; fIdx++ {
+				ptrs := allPtrs[fIdx]
+				want := allWant[fIdx]
+				shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(ptrs[0], limits, nil)
+				if err != nil {
+					t.Fatalf("frame %d InspectCOWRecordInto: %v", fIdx, err)
+				}
+				if recordInput != nil || fromMmap {
+					t.Fatalf("frame %d expected unmapped nil recordInput, got len=%d fromMmap=%v", fIdx, len(recordInput), fromMmap)
+				}
+				dec, err := NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.PayloadBytes(), func(COWDecoderAllocationSizes) error { return nil })
+				if err != nil {
+					t.Fatalf("frame %d NewCOWBlockDecoder: %v", fIdx, err)
+				}
+				payloadScratch := make([]byte, shape.PayloadBytes())
+				rawScratch := make([]byte, 0, shape.RawBytes)
+				beforeFallback := f.mmapReadFallbackReadAt.Load()
+				val0, ok, err := f.ReadCOWGroupedFrameFromInputAndPin(ptrs[0], shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode, nil, nil, &pin)
+				dec.Close()
+				if err != nil {
+					t.Fatalf("frame %d ReadCOWGroupedFrameFromInputAndPin: %v", fIdx, err)
+				}
+				if !ok || !bytes.Equal(val0, want[0]) {
+					t.Fatalf("frame %d rec 0 mismatch: ok=%v", fIdx, ok)
+				}
+				if f.mmapReadFallbackReadAt.Load() == beforeFallback {
+					t.Fatalf("frame %d expected ReadAt fallback counter increment", fIdx)
+				}
+				for i := 1; i < frameK; i++ {
+					got, ok := pin.Value(ptrs[i], limits, nil)
+					if !ok || !bytes.Equal(got, want[i]) {
+						t.Fatalf("frame %d rec %d pinned mismatch: ok=%v", fIdx, i, ok)
+					}
+				}
+			}
+			pin.Release()
+			if c := f.groupedFrameCache.Load(); c != nil {
+				c.clear()
+				if got := c.retained(); got != 0 {
+					t.Fatalf("expected 0 retained cache bytes after Release, got %d", got)
+				}
+			}
+		})
+	}
+}
+
+func TestVerifiedCOWGroupedFramePin_DetachedAdmissionDeniedAndValueRejectZeroLeak(t *testing.T) {
+	t.Run("detached_admission_denied", func(t *testing.T) {
+		_, f, allPtrs, _, limits := setupMultiFramePinFixture(t, 1, 8, 0)
+		shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(allPtrs[0][0], limits, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec, err := NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.PayloadBytes(), func(COWDecoderAllocationSizes) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dec.Close()
+		payloadScratch := make([]byte, shape.PayloadBytes())
+		rawScratch := make([]byte, 0, shape.RawBytes)
+
+		var sawCap uint64
+		var pin VerifiedCOWGroupedFramePin
+		defer pin.Release()
+		val, ok, err := f.ReadCOWGroupedFrameFromInputAndPin(
+			allPtrs[0][0], shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode, nil,
+			func(capBytes uint64) bool {
+				sawCap = capBytes
+				return false
+			},
+			&pin,
+		)
+		if err != nil || ok || val != nil {
+			t.Fatalf("denied detached admission: val=%v ok=%v err=%v want nil,false,nil", val, ok, err)
+		}
+		if sawCap < shape.RawBytes {
+			t.Fatalf("admitDetached saw capBytes=%d < shape.RawBytes=%d", sawCap, shape.RawBytes)
+		}
+		if pin.valid || pin.detachedRaw != nil || pin.buf != nil {
+			t.Fatalf("denied detached admission leaked pin state: valid=%v detached=%v buf=%v", pin.valid, pin.detachedRaw != nil, pin.buf != nil)
+		}
+	})
+
+	t.Run("cached_value_reject_releases_pin", func(t *testing.T) {
+		_, f, allPtrs, _, limits := setupMultiFramePinFixture(t, 1, 8, 64)
+		shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(allPtrs[0][0], limits, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec, err := NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.PayloadBytes(), func(COWDecoderAllocationSizes) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dec.Close()
+		payloadScratch := make([]byte, shape.PayloadBytes())
+		rawScratch := make([]byte, 0, shape.RawBytes)
+
+		var pin VerifiedCOWGroupedFramePin
+		val, ok, err := f.ReadCOWGroupedFrameFromInputAndPin(
+			allPtrs[0][0], shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode,
+			func(COWRecordShape) bool { return false },
+			nil,
+			&pin,
+		)
+		if err != nil || ok || val != nil {
+			t.Fatalf("rejected checkShape (cached): val=%v ok=%v err=%v want nil,false,nil", val, ok, err)
+		}
+		if pin.valid || pin.buf != nil || pin.cache != nil {
+			t.Fatalf("rejected checkShape leaked cached pin: valid=%v buf=%v", pin.valid, pin.buf != nil)
+		}
+		if c := f.groupedFrameCache.Load(); c != nil {
+			c.clear()
+			if got := c.retained(); got != 0 {
+				t.Fatalf("expected 0 retained bytes after checkShape rejection, got %d", got)
+			}
+		}
+	})
+
+	t.Run("detached_value_reject_releases_pin", func(t *testing.T) {
+		_, f, allPtrs, _, limits := setupMultiFramePinFixture(t, 1, 8, 0)
+		shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(allPtrs[0][0], limits, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec, err := NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.PayloadBytes(), func(COWDecoderAllocationSizes) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dec.Close()
+		payloadScratch := make([]byte, shape.PayloadBytes())
+		rawScratch := make([]byte, 0, shape.RawBytes)
+
+		var pin VerifiedCOWGroupedFramePin
+		val, ok, err := f.ReadCOWGroupedFrameFromInputAndPin(
+			allPtrs[0][0], shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode,
+			func(COWRecordShape) bool { return false },
+			func(uint64) bool { return true },
+			&pin,
+		)
+		if err != nil || ok || val != nil {
+			t.Fatalf("rejected checkShape (detached): val=%v ok=%v err=%v want nil,false,nil", val, ok, err)
+		}
+		if pin.valid || pin.detachedRaw != nil || pin.buf != nil {
+			t.Fatalf("rejected checkShape leaked detached pin: valid=%v detached=%v", pin.valid, pin.detachedRaw != nil)
+		}
+	})
+
+	t.Run("template_payload_unsupported_returns_unhandled_without_error", func(t *testing.T) {
+		dir := t.TempDir()
+		fileID, err := EncodeFileID(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := NewWriter(filepath.Join(dir, "value-l0-000001.log"), fileID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.SetBlockCompression(BlockCodecLZ4, true)
+		templPayload, err := templ.EncodePayload(7, [][]byte{bytes.Repeat([]byte("gap-"), 64)})
+		if err != nil {
+			_ = w.Close()
+			t.Fatal(err)
+		}
+		recs := []Record{
+			{RID: 1, Value: templPayload},
+			{RID: 2, Value: bytes.Repeat([]byte("plain-value-"), 32)},
+		}
+		ptrs, err := w.AppendFrame(0, nil, recs)
+		if err != nil {
+			_ = w.Close()
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		m, err := NewManager(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = m.Close() }()
+		m.SetGroupedFrameCacheEntries(16)
+		f := m.files[fileID]
+		limits := COWReadLimits{MaxRecordBytes: 1 << 20, MaxRawBytes: 1 << 20, MaxValueBytes: 1 << 20}
+		shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(ptrs[0], limits, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec, err := NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.PayloadBytes(), func(COWDecoderAllocationSizes) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dec.Close()
+		payloadScratch := make([]byte, shape.PayloadBytes())
+		rawScratch := make([]byte, 0, shape.RawBytes)
+		var pin VerifiedCOWGroupedFramePin
+		defer pin.Release()
+		val, ok, err := f.ReadCOWGroupedFrameFromInputAndPin(ptrs[0], shape, recordInput, fromMmap, payloadScratch, rawScratch, dec.Decode, nil, nil, &pin)
+		if err != nil || ok || val != nil {
+			t.Fatalf("template payload in compressed frame: val=%v ok=%v err=%v want nil,false,nil", val, ok, err)
+		}
+		if pin.valid {
+			t.Fatal("expected pin.valid=false on template payload fallback")
+		}
+	})
 }

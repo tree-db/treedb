@@ -9,7 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
+	"treedb.dev/internal/valuelog"
 )
 
 func openBorrowedScanW10Fixture(tb testing.TB, dir string, cacheEntries int, blockCodec treedb.ValueLogBlockCodec) (*treedb.DB, *CollectionManager, *Collection) {
@@ -302,6 +304,288 @@ func TestScanBorrowedDocuments_W10_CacheDisabledDetachedPin(t *testing.T) {
 	})
 	if err != nil || count != nDocs {
 		t.Fatalf("detached pin scan: count=%d err=%v want %d", count, err, nDocs)
+	}
+}
+
+func TestScanBorrowedDocuments_W10_CacheDisabledTightCOWBudgetAndUnmapped(t *testing.T) {
+	dir := t.TempDir()
+	openFixture := func(tightBudget bool) (*treedb.DB, *CollectionManager, *Collection) {
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		opts.ValueLog.PointerThreshold = 64
+		opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
+		opts.ValueLog.BlockCodec = treedb.ValueLogBlockMinLZ
+		opts.ValueLog.GroupedFrameCacheEntries = -1
+		if tightBudget {
+			limits := treedb.DefaultCOWMemtableLimits()
+			limits.MaxInFlightBytes = 8 << 20
+			limits.MaxTotalBytes = 16 << 20
+			limits.MaxRetiredBytes = 16 << 20
+			limits.MaxGenerationBytes = 4 << 20
+			opts.COWMemtableLimits = limits
+		}
+		db, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend, err := db.NativeSemanticBackend()
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		mgr := NewCollectionManager(backend)
+		col, err := mgr.OpenCollection("docs_tight_w10")
+		if err != nil {
+			if _, createErr := mgr.CreateCollection(&CollectionMeta{
+				Name: "docs_tight_w10",
+				Options: CollectionOptions{
+					DocumentFormat: DocumentFormatJSON,
+				},
+			}); createErr != nil {
+				_ = mgr.Close()
+				_ = db.Close()
+				t.Fatal(createErr)
+			}
+			col, err = mgr.OpenCollection("docs_tight_w10")
+			if err != nil {
+				_ = mgr.Close()
+				_ = db.Close()
+				t.Fatal(err)
+			}
+		}
+		return db, mgr, col
+	}
+
+	// Build and checkpoint the multi-frame dataset first, then reopen under a
+	// constrained COWBudget with GroupedFrameCacheEntries disabled.
+	db, mgr, col := openFixture(false)
+	const nDocs = 512
+	pad := string(bytes.Repeat([]byte("t"), 1024))
+	for start := 0; start < nDocs; start += 64 {
+		end := min(start+64, nDocs)
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			ids = append(ids, []byte(fmt.Sprintf("doc-%06d", i)))
+			docs = append(docs, makeBorrowedScan7444Doc(i, pad))
+		}
+		if err := col.nativeJSON.InsertBatch(col.name, ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	verifyTightScans := func(stage string, c *Collection) {
+		t.Helper()
+		// Multiple sequential + parallel scans under tight COWBudget must
+		// succeed with zero accumulated external-lease leaks.
+		for round := 0; round < 3; round++ {
+			seqCount := 0
+			_, err := c.ScanBorrowedDocumentsFunc(nDocs+1, func(rec BorrowedDocumentRecord) (bool, error) {
+				if len(rec.Document) < 64 || rec.Document[0] != '{' || rec.Document[len(rec.Document)-1] != '}' {
+					return false, fmt.Errorf("%s round %d corrupt seq doc %q", stage, round, rec.ID)
+				}
+				seqCount++
+				return true, nil
+			})
+			if err != nil || seqCount != nDocs {
+				t.Fatalf("%s round %d seq scan: count=%d err=%v want %d", stage, round, seqCount, err, nDocs)
+			}
+
+			var parCount atomic.Int64
+			err = c.ScanBorrowedDocumentsParallelPartitions(context.Background(), ParallelRowScanOptions{
+				Workers:       4,
+				MinPartitions: 8,
+			}, func(_ int, _ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+				for {
+					rec, ok, err := next()
+					if err != nil {
+						return err
+					}
+					if !ok {
+						return nil
+					}
+					if len(rec.Document) < 64 || rec.Document[0] != '{' || rec.Document[len(rec.Document)-1] != '}' {
+						return fmt.Errorf("%s round %d corrupt par doc %q", stage, round, rec.ID)
+					}
+					parCount.Add(1)
+				}
+			})
+			if err != nil || parCount.Load() != nDocs {
+				t.Fatalf("%s round %d par scan: count=%d err=%v want %d", stage, round, parCount.Load(), err, nDocs)
+			}
+		}
+	}
+
+	db, mgr, col = openFixture(true)
+	verifyTightScans("mapped_tight_budget", col)
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	// Reopen with sealed mmap disabled so scans exercise the unmapped ReadAt
+	// path inside ReadCOWGroupedFrameFromInputAndPin end-to-end.
+	oldSealed := valuelog.MaxMappedSealedSegments
+	valuelog.MaxMappedSealedSegments = 0
+	t.Cleanup(func() { valuelog.MaxMappedSealedSegments = oldSealed })
+
+	db, mgr, col = openFixture(true)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+	verifyTightScans("unmapped_tight_budget", col)
+}
+
+func TestNativeUpdateBatchPrefetch_W10_ConditionalTxnCursorActivation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cacheEntries int
+	}{
+		{name: "cache_enabled", cacheEntries: 64},
+		{name: "cache_disabled", cacheEntries: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+			opts.MemtableMode = "cow_btree"
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			opts.ValueLog.PointerThreshold = 64
+			opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
+			opts.ValueLog.BlockCodec = treedb.ValueLogBlockMinLZ
+			opts.ValueLog.GroupedFrameCacheEntries = tc.cacheEntries
+
+			db, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			backend, err := db.NativeSemanticBackend()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Verify *nativeConditionalTxn exposes OpenNativeGroupedValueCursor
+			// so prefetchNativeBatchRows activates the cursor path.
+			rawTxn, err := backend.BeginNativeConditionalTxn()
+			if err != nil {
+				t.Fatalf("BeginNativeConditionalTxn: %v", err)
+			}
+			opener, ok := rawTxn.(nativePhysicalGroupedValueCursorOpener)
+			if !ok {
+				_ = rawTxn.Close()
+				t.Fatal("expected NativeConditionalTxn to implement nativePhysicalGroupedValueCursorOpener")
+			}
+			cur := opener.OpenNativeGroupedValueCursor()
+			if cur == nil {
+				_ = rawTxn.Close()
+				t.Fatal("expected OpenNativeGroupedValueCursor() on NativeConditionalTxn to return non-nil cursor")
+			}
+			cur.Close()
+			if err := rawTxn.Close(); err != nil {
+				t.Fatalf("rawTxn.Close: %v", err)
+			}
+
+			mgr := NewCollectionManager(backend)
+			defer func() { _ = mgr.Close() }()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "bson_prefetch_w10",
+				Options: CollectionOptions{
+					DocumentFormat: DocumentFormatBSON,
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			col, err := mgr.OpenCollection("bson_prefetch_w10")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			const nDocs = 256
+			pad := string(bytes.Repeat([]byte("b"), 768))
+			ids := make([][]byte, 0, nDocs)
+			docs := make([][]byte, 0, nDocs)
+			for i := 0; i < nDocs; i++ {
+				id := fmt.Sprintf("doc-%04d", i)
+				raw, err := bson.Marshal(bson.D{
+					{Key: "_id", Value: id},
+					{Key: "idx", Value: int32(i)},
+					{Key: "tag", Value: int32(0)},
+					{Key: "pad", Value: fmt.Sprintf("%s-%04d", pad, i)},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids = append(ids, []byte(id))
+				docs = append(docs, raw)
+			}
+			if err := col.nativeJSON.InsertBatch(col.name, ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint: %v", err)
+			}
+
+			spec, err := PrepareBSONSetUpdateSpec([]BSONSetField{
+				{Key: "tag", Value: bson.RawValue{Type: bson.TypeInt32, Value: []byte{42, 0, 0, 0}}},
+			})
+			if err != nil {
+				t.Fatalf("PrepareBSONSetUpdateSpec: %v", err)
+			}
+			items := make([]BSONSetUpdateBatchItem, 0, nDocs/2)
+			for i := 0; i < nDocs; i += 2 {
+				items = append(items, BSONSetUpdateBatchItem{
+					DocumentID: ids[i],
+					Spec:       spec,
+				})
+			}
+			results, usedFast, err := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items)
+			if err != nil {
+				t.Fatalf("UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges: %v", err)
+			}
+			if !usedFast || len(results) != len(items) {
+				t.Fatalf("usedFast=%v len(results)=%d want true, %d", usedFast, len(results), len(items))
+			}
+
+			// Verify every doc (updated evens and untouched odds) has exact payload
+			// without cross-record slice aliasing in prefetchFrameRun.
+			for i := 0; i < nDocs; i++ {
+				got, err := col.Get(ids[i])
+				if err != nil {
+					t.Fatalf("Get(%d): %v", i, err)
+				}
+				raw := bson.Raw(got)
+				gotIdx, ok := raw.Lookup("idx").Int32OK()
+				if !ok || int(gotIdx) != i {
+					t.Fatalf("doc %d idx=%d ok=%v want %d", i, gotIdx, ok, i)
+				}
+				wantTag := int32(0)
+				if i%2 == 0 {
+					wantTag = 42
+				}
+				gotTag, ok := raw.Lookup("tag").Int32OK()
+				if !ok || gotTag != wantTag {
+					t.Fatalf("doc %d tag=%d ok=%v want %d", i, gotTag, ok, wantTag)
+				}
+				wantPad := fmt.Sprintf("%s-%04d", pad, i)
+				if gotPad, ok := raw.Lookup("pad").StringValueOK(); !ok || gotPad != wantPad {
+					t.Fatalf("doc %d pad mismatch (ok=%v len=%d)", i, ok, len(gotPad))
+				}
+			}
+		})
 	}
 }
 

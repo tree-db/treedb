@@ -713,7 +713,10 @@ func (c *NativeSemanticCapture) OpenNativeGroupedValueCursor() backenddb.NativeG
 	return openCOWGroupedValueCursor(c.cut.basis, c.cache, c.dictionary)
 }
 
-const cowGroupedValueCursorSlots = 32
+const (
+	cowGroupedValueCursorSlots            = 32
+	cowGroupedValueCursorMaxDetachedBytes = 4 << 20
+)
 
 type cowGroupedCursorFile struct {
 	fileID uint32
@@ -721,21 +724,29 @@ type cowGroupedCursorFile struct {
 }
 
 type cowGroupedValueCursor struct {
-	basis      *cowBackendBasis
-	cache      *cowCache
-	provider   cowDictionaryReadProvider
-	limits     valuelog.COWReadLimits
-	checkShape func(valuelog.COWRecordShape) bool
-	activeMask uint32
-	fileMask   uint32
-	files      [cowGroupedValueCursorSlots]cowGroupedCursorFile
-	pins       [cowGroupedValueCursorSlots]valuelog.VerifiedCOWGroupedFramePin
-	closed     bool
+	basis              *cowBackendBasis
+	cache              *cowCache
+	provider           cowDictionaryReadProvider
+	limits             valuelog.COWReadLimits
+	checkShape         func(valuelog.COWRecordShape) bool
+	activeMask         uint32
+	fileMask           uint32
+	detachedCharge     uint64
+	maxDetachedBytes   uint64
+	admitSlot          uint32
+	admitDetachedFn    func(uint64) bool
+	files              [cowGroupedValueCursorSlots]cowGroupedCursorFile
+	pins               [cowGroupedValueCursorSlots]valuelog.VerifiedCOWGroupedFramePin
+	detachedLeases     [cowGroupedValueCursorSlots]memtable.COWExternalLease
+	detachedSlotCharge [cowGroupedValueCursorSlots]uint64
+	closed             bool
 }
 
 var cowGroupedValueCursorPool = sync.Pool{
 	New: func() any {
-		return new(cowGroupedValueCursor)
+		cur := new(cowGroupedValueCursor)
+		cur.admitDetachedFn = cur.admitDetachedCurrentSlot
+		return cur
 	},
 }
 
@@ -745,6 +756,10 @@ func openCOWGroupedValueCursor(basis *cowBackendBasis, cache *cowCache, provider
 	}
 	cur := cowGroupedValueCursorPool.Get().(*cowGroupedValueCursor)
 	limit := cache.budget.Limits().MaxInFlightBytes
+	maxDetached := uint64(cowGroupedValueCursorMaxDetachedBytes)
+	if limit < maxDetached {
+		maxDetached = limit
+	}
 	cur.basis = basis
 	cur.cache = cache
 	cur.provider = provider
@@ -756,8 +771,71 @@ func openCOWGroupedValueCursor(basis *cowBackendBasis, cache *cowCache, provider
 	}
 	cur.activeMask = 0
 	cur.fileMask = 0
+	cur.detachedCharge = 0
+	cur.maxDetachedBytes = maxDetached
+	cur.admitSlot = 0
 	cur.closed = false
 	return cur
+}
+
+func (cur *cowGroupedValueCursor) admitDetachedCurrentSlot(capBytes uint64) bool {
+	if cur == nil || cur.cache == nil || capBytes == 0 {
+		return false
+	}
+	charge := memtable.COWAllocationCharge(capBytes)
+	if charge == 0 || charge > cur.maxDetachedBytes {
+		return false
+	}
+	slot := cur.admitSlot
+	if cur.detachedSlotCharge[slot] != 0 {
+		cur.releaseSlot(slot)
+	}
+	if cur.detachedCharge > cur.maxDetachedBytes-charge {
+		for off := uint32(1); off < cowGroupedValueCursorSlots && cur.detachedCharge > cur.maxDetachedBytes-charge; off++ {
+			idx := (slot + off) & (cowGroupedValueCursorSlots - 1)
+			if cur.detachedSlotCharge[idx] != 0 {
+				cur.releaseSlot(idx)
+			}
+		}
+		if cur.detachedCharge > cur.maxDetachedBytes-charge {
+			return false
+		}
+	}
+	lease, err := cur.cache.budget.AcquireExternalValue(charge)
+	if err != nil {
+		// Global COWBudget is tight; release any other detached pins held by
+		// this cursor and retry admission once before falling back cleanly.
+		if cur.detachedCharge != 0 {
+			for off := uint32(1); off < cowGroupedValueCursorSlots; off++ {
+				idx := (slot + off) & (cowGroupedValueCursorSlots - 1)
+				if cur.detachedSlotCharge[idx] != 0 {
+					cur.releaseSlot(idx)
+				}
+			}
+			lease, err = cur.cache.budget.AcquireExternalValue(charge)
+		}
+		if err != nil {
+			return false
+		}
+	}
+	cur.detachedLeases[slot] = lease
+	cur.detachedSlotCharge[slot] = charge
+	cur.detachedCharge += charge
+	return true
+}
+
+func (cur *cowGroupedValueCursor) releaseSlot(slot uint32) {
+	bit := uint32(1) << slot
+	if cur.activeMask&bit != 0 {
+		cur.pins[slot].Release()
+		cur.activeMask &^= bit
+	}
+	if slotCharge := cur.detachedSlotCharge[slot]; slotCharge != 0 {
+		cur.detachedLeases[slot].Close()
+		cur.detachedLeases[slot] = memtable.COWExternalLease{}
+		cur.detachedCharge -= slotCharge
+		cur.detachedSlotCharge[slot] = 0
+	}
 }
 
 func cowGroupedValueCursorSlot(fileID uint32) uint32 {
@@ -775,10 +853,10 @@ func (cur *cowGroupedValueCursor) BorrowGroupedValue(ptr page.ValuePtr) ([]byte,
 	if !page.ValuePtrIsGrouped(ptr) {
 		return nil, false, nil
 	}
-	// Per-lane direct-mapped slot: sequential scans over 16-lane strided value
-	// logs keep one pinned frame per active lane without thrashing, so ~127/128
-	// records per frame hit locally with zero locks, zero atomics, zero cache
-	// probes, and zero value-log segment lookups.
+	// Per-(lane,seq) direct-mapped slot: sequential scans over 16-lane strided
+	// value logs keep one pinned frame per active stream without thrashing, so
+	// ~127/128 records per frame hit locally with zero locks, zero atomics,
+	// zero cache probes, and zero value-log segment lookups.
 	slot := cowGroupedValueCursorSlot(ptr.FileID)
 	pin := &cur.pins[slot]
 	if pin.Match(ptr) {
@@ -786,10 +864,7 @@ func (cur *cowGroupedValueCursor) BorrowGroupedValue(ptr page.ValuePtr) ([]byte,
 		return val, ok, nil
 	}
 	bit := uint32(1) << slot
-	if cur.activeMask&bit != 0 {
-		pin.Release()
-		cur.activeMask &^= bit
-	}
+	cur.releaseSlot(slot)
 
 	fc := &cur.files[slot]
 	f := fc.file
@@ -815,9 +890,14 @@ func (cur *cowGroupedValueCursor) BorrowGroupedValue(ptr page.ValuePtr) ([]byte,
 		return nil, false, nil
 	}
 
-	val, ok, err := cur.basis.readNativeGroupedValueAndPin(cur.cache, cur.provider, f, ptr, cur.limits, cur.checkShape, pin)
+	cur.admitSlot = slot
+	val, ok, err := cur.basis.readNativeGroupedValueAndPin(cur.cache, cur.provider, f, ptr, cur.limits, cur.checkShape, cur.admitDetachedFn, pin)
 	if pin.Match(ptr) {
 		cur.activeMask |= bit
+	} else if cur.detachedSlotCharge[slot] != 0 {
+		// Release any detached lease if the pin was discarded (e.g. template or
+		// compact-leaf fallback after detached admission).
+		cur.releaseSlot(slot)
 	}
 	return val, ok, err
 }
@@ -827,8 +907,15 @@ func (cur *cowGroupedValueCursor) Close() {
 		return
 	}
 	for m := cur.activeMask; m != 0; m &= m - 1 {
-		idx := bits.TrailingZeros32(m)
-		cur.pins[idx].Release()
+		idx := uint32(bits.TrailingZeros32(m))
+		cur.releaseSlot(idx)
+	}
+	if cur.detachedCharge != 0 {
+		for idx := uint32(0); idx < cowGroupedValueCursorSlots; idx++ {
+			if cur.detachedSlotCharge[idx] != 0 {
+				cur.releaseSlot(idx)
+			}
+		}
 	}
 	cur.activeMask = 0
 	for m := cur.fileMask; m != 0; m &= m - 1 {
@@ -841,6 +928,8 @@ func (cur *cowGroupedValueCursor) Close() {
 	cur.provider = nil
 	cur.limits = valuelog.COWReadLimits{}
 	cur.checkShape = nil
+	cur.maxDetachedBytes = 0
+	cur.admitSlot = 0
 	cur.closed = true
 	cowGroupedValueCursorPool.Put(cur)
 }
@@ -852,6 +941,7 @@ func (b *cowBackendBasis) readNativeGroupedValueAndPin(
 	ptr page.ValuePtr,
 	limits valuelog.COWReadLimits,
 	checkShape func(valuelog.COWRecordShape) bool,
+	admitDetached func(capBytes uint64) bool,
 	dst *valuelog.VerifiedCOWGroupedFramePin,
 ) ([]byte, bool, error) {
 	if mu, slotReader, ok := cache.tryLockPhysicalLane(cowValuePtrStripe(ptr)); ok {
@@ -861,7 +951,7 @@ func (b *cowBackendBasis) readNativeGroupedValueAndPin(
 		if err != nil {
 			return nil, false, err
 		}
-		val, handled, err := b.readNativeGroupedValueWithWorkspaceAndPin(cache, w, provider, f, ptr, checkShape, dst)
+		val, handled, err := b.readNativeGroupedValueWithWorkspaceAndPin(cache, w, provider, f, ptr, checkShape, admitDetached, dst)
 		if err != nil && fresh && *slotReader == w && len(w.codecs) == 0 && w.allocations == nil {
 			*slotReader = nil
 			w.close()
@@ -878,7 +968,7 @@ func (b *cowBackendBasis) readNativeGroupedValueAndPin(
 		w.budget = nil
 		inspectLease.Close()
 	}()
-	return b.readNativeGroupedValueWithWorkspaceAndPin(cache, &w, provider, f, ptr, checkShape, dst)
+	return b.readNativeGroupedValueWithWorkspaceAndPin(cache, &w, provider, f, ptr, checkShape, admitDetached, dst)
 }
 
 func (b *cowBackendBasis) readNativeGroupedValueWithWorkspaceAndPin(
@@ -888,6 +978,7 @@ func (b *cowBackendBasis) readNativeGroupedValueWithWorkspaceAndPin(
 	f *valuelog.File,
 	ptr page.ValuePtr,
 	checkShape func(valuelog.COWRecordShape) bool,
+	admitDetached func(capBytes uint64) bool,
 	dst *valuelog.VerifiedCOWGroupedFramePin,
 ) ([]byte, bool, error) {
 	shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(ptr, w.limits, w.cachedLeafReadScratch())
@@ -904,7 +995,7 @@ func (b *cowBackendBasis) readNativeGroupedValueWithWorkspaceAndPin(
 		}
 		definition = &cowCacheDictionaryRead{provider: provider, cache: cache}
 	}
-	return w.readInspectedGroupedAndPin(f, ptr, shape, recordInput, fromMmap, definition, checkShape, dst)
+	return w.readInspectedGroupedAndPin(f, ptr, shape, recordInput, fromMmap, definition, checkShape, admitDetached, dst)
 }
 
 func (tx *nativeConditionalTxn) NativeValueAtPointer(ptr page.ValuePtr, admitOutput func(uint64) error) ([]byte, error) {
@@ -916,4 +1007,15 @@ func (tx *nativeConditionalTxn) NativeValueAtPointer(ptr page.ValuePtr, admitOut
 	}
 	provider, _ := tx.db.dictStore.(cowDictionaryReadProvider)
 	return tx.snap.cowCut.basis.nativeValueAtPointer(tx.db.cow, provider, ptr, admitOutput)
+}
+
+func (tx *nativeConditionalTxn) OpenNativeGroupedValueCursor() backenddb.NativeGroupedValueCursor {
+	if tx == nil || tx.nativeClosed {
+		return nil
+	}
+	if err := tx.ensureOpen(); err != nil {
+		return nil
+	}
+	provider, _ := tx.db.dictStore.(cowDictionaryReadProvider)
+	return openCOWGroupedValueCursor(tx.snap.cowCut.basis, tx.db.cow, provider)
 }

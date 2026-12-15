@@ -1168,73 +1168,93 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 			}
 			numFrames := len(frameStarts)
 			frameStarts = append(frameStarts, len(ptrTasks))
-			prefetchFrameRun := func(cursor backenddb.NativeGroupedValueCursor, start, end int, admitFn func(uint64) error) {
+			prefetchFrameRun := func(cursor backenddb.NativeGroupedValueCursor, copyBuf *[]byte, start, end int, admitFn func(uint64) error) {
 				if cursor != nil && page.ValuePtrIsGrouped(ptrTasks[start].ptr) {
 					runLen := end - start
-					var inlineBorrowed [32][]byte
-					var borrowed [][]byte
-					if runLen <= len(inlineBorrowed) {
-						borrowed = inlineBorrowed[:runLen]
-					} else {
-						borrowed = make([][]byte, runLen)
+					if runLen == 1 {
+						val, ok, err := cursor.BorrowGroupedValue(ptrTasks[start].ptr)
+						if err != nil {
+							ptrErrs[start] = err
+							return
+						}
+						if ok {
+							if len(val) == 0 {
+								ptrVals[start] = []byte{}
+								return
+							}
+							if err := admitFn(memtable.COWAllocationCharge(uint64(len(val)))); err != nil {
+								ptrErrs[start] = err
+								return
+							}
+							owned := make([]byte, len(val))
+							copy(owned, val)
+							ptrVals[start] = owned
+							return
+						}
+						ptrVals[start], ptrErrs[start] = physical.NativeValueAtPointer(ptrTasks[start].ptr, admitFn)
+						return
 					}
-					var inlineNeedFallback [32]bool
-					var needFallback []bool
-					if runLen <= len(inlineNeedFallback) {
-						needFallback = inlineNeedFallback[:runLen]
+					var inlineLens [32]int
+					var lens []int
+					if runLen <= len(inlineLens) {
+						lens = inlineLens[:runLen]
 					} else {
-						needFallback = make([]bool, runLen)
+						lens = make([]int, runLen)
 					}
-					var totalBytes uint64
+					buf := (*copyBuf)[:0]
 					anyBorrowed := false
 					for idx := 0; idx < runLen; idx++ {
 						k := start + idx
 						val, ok, err := cursor.BorrowGroupedValue(ptrTasks[k].ptr)
 						if err != nil {
 							ptrErrs[k] = err
+							*copyBuf = buf[:0]
 							return
 						}
 						if ok {
-							borrowed[idx] = val
-							totalBytes += uint64(len(val))
+							// Copy borrowed bytes immediately before the next
+							// BorrowGroupedValue call to strictly respect the
+							// NativeGroupedValueCursor borrow-lifetime contract.
+							lens[idx] = len(val)
+							buf = append(buf, val...)
 							anyBorrowed = true
 						} else {
-							needFallback[idx] = true
+							lens[idx] = -1
 						}
 					}
+					*copyBuf = buf
 					if anyBorrowed {
+						totalBytes := uint64(len(buf))
 						if totalBytes > 0 {
 							if err := admitFn(memtable.COWAllocationCharge(totalBytes)); err != nil {
 								ptrErrs[start] = err
 								return
 							}
 							slab := make([]byte, totalBytes)
+							copy(slab, buf)
 							off := 0
 							for idx := 0; idx < runLen; idx++ {
-								if needFallback[idx] {
+								n := lens[idx]
+								if n < 0 {
 									continue
 								}
-								val := borrowed[idx]
-								n := len(val)
 								if n == 0 {
 									ptrVals[start+idx] = []byte{}
 									continue
 								}
-								dst := slab[off : off+n : off+n]
-								copy(dst, val)
+								ptrVals[start+idx] = slab[off : off+n : off+n]
 								off += n
-								ptrVals[start+idx] = dst
 							}
 						} else {
 							for idx := 0; idx < runLen; idx++ {
-								if !needFallback[idx] {
+								if lens[idx] == 0 {
 									ptrVals[start+idx] = []byte{}
 								}
 							}
 						}
 					}
 					for idx := 0; idx < runLen; idx++ {
-						if !needFallback[idx] {
+						if lens[idx] >= 0 {
 							continue
 						}
 						k := start + idx
@@ -1264,8 +1284,9 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 						defer cursor.Close()
 					}
 				}
+				var copyBuf []byte
 				for f := 0; f < numFrames; f++ {
-					prefetchFrameRun(cursor, frameStarts[f], frameStarts[f+1], admitStage)
+					prefetchFrameRun(cursor, &copyBuf, frameStarts[f], frameStarts[f+1], admitStage)
 				}
 			} else {
 				var admitMu sync.Mutex
@@ -1284,12 +1305,13 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 							defer cursor.Close()
 						}
 					}
+					var copyBuf []byte
 					for {
 						f := int(nextFrame.Add(1) - 1)
 						if f >= numFrames {
 							return
 						}
-						prefetchFrameRun(cursor, frameStarts[f], frameStarts[f+1], admitLocked)
+						prefetchFrameRun(cursor, &copyBuf, frameStarts[f], frameStarts[f+1], admitLocked)
 					}
 				}
 				var wg sync.WaitGroup

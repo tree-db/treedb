@@ -943,6 +943,7 @@ func (w *cowReadWorkspace) readInspectedGroupedAndPin(
 	fromMmap bool,
 	independent *cowCacheDictionaryRead,
 	checkShape func(valuelog.COWRecordShape) bool,
+	admitDetached func(capBytes uint64) bool,
 	dst *valuelog.VerifiedCOWGroupedFramePin,
 ) ([]byte, bool, error) {
 	input, raw, codec, err := w.prepareRead(shape, 0, independent)
@@ -953,7 +954,7 @@ func (w *cowReadWorkspace) readInspectedGroupedAndPin(
 	if codec != nil {
 		decode = codec.decode
 	}
-	return f.ReadCOWGroupedFrameFromInputAndPin(ptr, shape, recordInput, fromMmap, input, raw, decode, checkShape, dst)
+	return f.ReadCOWGroupedFrameFromInputAndPin(ptr, shape, recordInput, fromMmap, input, raw, decode, checkShape, admitDetached, dst)
 }
 
 func (w *cowReadWorkspace) readLeaf(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {

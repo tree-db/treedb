@@ -201,6 +201,147 @@ func TestMongoFilterUpdateMany_W10_SetIncFastPathAndEdgeCases(t *testing.T) {
 	}
 }
 
+func TestBuildMongoFilterBSONMatchFunc_W10_ArrayAndCrossTypeNumericFallback(t *testing.T) {
+	dec25, err := bson.ParseDecimal128("25.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec30, err := bson.ParseDecimal128("30.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyCmd, err := bson.Marshal(bson.D{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildMatch := func(filter bson.D) (findPlan, func([]byte) (bool, error)) {
+		t.Helper()
+		rawFilter, err := bson.Marshal(filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := parseFindPlan(wire.Document(emptyCmd), wire.Document(rawFilter))
+		if err != nil {
+			t.Fatalf("parseFindPlan(%v): %v", filter, err)
+		}
+		fn := buildMongoFilterBSONMatchFunc(plan)
+		if fn == nil {
+			t.Fatalf("expected non-nil match func for filter %v", filter)
+		}
+		return plan, fn
+	}
+
+	type docCase struct {
+		name string
+		doc  bson.D
+		want bool
+	}
+
+	checkCases := func(name string, filter bson.D, cases []docCase) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			plan, matchFn := buildMatch(filter)
+			for _, tc := range cases {
+				raw, err := bson.Marshal(tc.doc)
+				if err != nil {
+					t.Fatalf("%s marshal: %v", tc.name, err)
+				}
+				got, err := matchFn(raw)
+				if err != nil {
+					t.Fatalf("%s matchFn err: %v", tc.name, err)
+				}
+				wantGeneric, err := documentMatchesPlan(wire.Document(raw), plan)
+				if err != nil {
+					t.Fatalf("%s generic err: %v", tc.name, err)
+				}
+				if got != tc.want || got != wantGeneric {
+					t.Fatalf("%s: matchFn=%v generic=%v want=%v", tc.name, got, wantGeneric, tc.want)
+				}
+			}
+		})
+	}
+
+	checkCases("in_int32_array_and_cross_type", bson.D{
+		{Key: "age", Value: bson.D{{Key: "$in", Value: bson.A{int32(25), int32(30)}}}},
+	}, []docCase{
+		{name: "exact_int32_25", doc: bson.D{{Key: "_id", Value: 1}, {Key: "age", Value: int32(25)}}, want: true},
+		{name: "exact_int32_30", doc: bson.D{{Key: "_id", Value: 2}, {Key: "age", Value: int32(30)}}, want: true},
+		{name: "exact_int32_miss", doc: bson.D{{Key: "_id", Value: 3}, {Key: "age", Value: int32(26)}}, want: false},
+		{name: "cross_type_int64", doc: bson.D{{Key: "_id", Value: 4}, {Key: "age", Value: int64(25)}}, want: true},
+		{name: "cross_type_double", doc: bson.D{{Key: "_id", Value: 5}, {Key: "age", Value: float64(30.0)}}, want: true},
+		{name: "cross_type_decimal128", doc: bson.D{{Key: "_id", Value: 6}, {Key: "age", Value: dec25}}, want: true},
+		{name: "array_contains_int64", doc: bson.D{{Key: "_id", Value: 7}, {Key: "age", Value: bson.A{int32(10), int64(25)}}}, want: true},
+		{name: "array_contains_double", doc: bson.D{{Key: "_id", Value: 8}, {Key: "age", Value: bson.A{float64(30.0)}}}, want: true},
+		{name: "array_contains_decimal128", doc: bson.D{{Key: "_id", Value: 9}, {Key: "age", Value: bson.A{dec30}}}, want: true},
+		{name: "array_no_match", doc: bson.D{{Key: "_id", Value: 10}, {Key: "age", Value: bson.A{int32(10), int32(20)}}}, want: false},
+		{name: "missing_field", doc: bson.D{{Key: "_id", Value: 11}}, want: false},
+		{name: "null_field", doc: bson.D{{Key: "_id", Value: 12}, {Key: "age", Value: nil}}, want: false},
+		{name: "string_field", doc: bson.D{{Key: "_id", Value: 13}, {Key: "age", Value: "25"}}, want: false},
+	})
+
+	checkCases("multi_eq_array_and_cross_type", bson.D{
+		{Key: "age", Value: int32(25)},
+		{Key: "city", Value: "nyc"},
+	}, []docCase{
+		{name: "exact_both", doc: bson.D{{Key: "_id", Value: 1}, {Key: "age", Value: int32(25)}, {Key: "city", Value: "nyc"}}, want: true},
+		{name: "cross_type_int64", doc: bson.D{{Key: "_id", Value: 2}, {Key: "age", Value: int64(25)}, {Key: "city", Value: "nyc"}}, want: true},
+		{name: "cross_type_double", doc: bson.D{{Key: "_id", Value: 3}, {Key: "age", Value: float64(25.0)}, {Key: "city", Value: "nyc"}}, want: true},
+		{name: "cross_type_decimal128", doc: bson.D{{Key: "_id", Value: 4}, {Key: "age", Value: dec25}, {Key: "city", Value: "nyc"}}, want: true},
+		{name: "array_first_pred", doc: bson.D{{Key: "_id", Value: 5}, {Key: "age", Value: bson.A{int32(20), int32(25)}}, {Key: "city", Value: "nyc"}}, want: true},
+		{name: "array_second_pred", doc: bson.D{{Key: "_id", Value: 6}, {Key: "age", Value: int32(25)}, {Key: "city", Value: bson.A{"sfo", "nyc"}}}, want: true},
+		{name: "array_both_preds", doc: bson.D{{Key: "_id", Value: 7}, {Key: "age", Value: bson.A{int64(25)}}, {Key: "city", Value: bson.A{"nyc"}}}, want: true},
+		{name: "array_first_second_miss", doc: bson.D{{Key: "_id", Value: 8}, {Key: "age", Value: bson.A{int32(25)}}, {Key: "city", Value: "sfo"}}, want: false},
+		{name: "cross_type_second_missing", doc: bson.D{{Key: "_id", Value: 9}, {Key: "age", Value: int64(25)}}, want: false},
+		{name: "exact_first_miss", doc: bson.D{{Key: "_id", Value: 10}, {Key: "age", Value: int32(26)}, {Key: "city", Value: "nyc"}}, want: false},
+		{name: "exact_first_hit_second_miss", doc: bson.D{{Key: "_id", Value: 11}, {Key: "age", Value: int32(25)}, {Key: "city", Value: "bos"}}, want: false},
+	})
+
+	// End-to-end UpdateMany through BSONSetBatch verifying array + cross-type docs match.
+	t.Run("end_to_end_update_many", func(t *testing.T) {
+		server := openUpdateManyIndexedTestServer(t, true, treedb.ProfileNoWALFast)
+		assertOK(t, serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: "mixed"},
+			{Key: "documents", Value: bson.A{
+				bson.D{{Key: "_id", Value: "i64"}, {Key: "age", Value: int64(25)}, {Key: "city", Value: "nyc"}, {Key: "hits", Value: int32(0)}},
+				bson.D{{Key: "_id", Value: "f64"}, {Key: "age", Value: float64(30.0)}, {Key: "city", Value: "sfo"}, {Key: "hits", Value: int32(0)}},
+				bson.D{{Key: "_id", Value: "arr"}, {Key: "age", Value: bson.A{int32(18), int64(25)}}, {Key: "city", Value: bson.A{"bos", "nyc"}}, {Key: "hits", Value: int32(0)}},
+				bson.D{{Key: "_id", Value: "dec"}, {Key: "age", Value: dec25}, {Key: "city", Value: "nyc"}, {Key: "hits", Value: int32(0)}},
+				bson.D{{Key: "_id", Value: "miss"}, {Key: "age", Value: bson.A{int32(18), int32(20)}}, {Key: "city", Value: "nyc"}, {Key: "hits", Value: int32(0)}},
+			}},
+			{Key: "$db", Value: "app"},
+		}))
+
+		// 1. $in filter matches i64, f64, arr, dec (4 docs).
+		res := serveCommand(t, server, 2, bson.D{
+			{Key: "update", Value: "mixed"},
+			{Key: "updates", Value: bson.A{bson.D{
+				{Key: "q", Value: bson.D{{Key: "age", Value: bson.D{{Key: "$in", Value: bson.A{int32(25), int32(30)}}}}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "hits", Value: int32(1)}}}}},
+				{Key: "multi", Value: true},
+			}}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, res)
+		assertInt32(t, res, "n", 4)
+		assertInt32(t, res, "nModified", 4)
+
+		// 2. Multi-predicate $eq {age: 25, city: "nyc"} matches i64, arr, dec (3 docs).
+		res = serveCommand(t, server, 3, bson.D{
+			{Key: "update", Value: "mixed"},
+			{Key: "updates", Value: bson.A{bson.D{
+				{Key: "q", Value: bson.D{{Key: "age", Value: int32(25)}, {Key: "city", Value: "nyc"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "hits", Value: int32(10)}}}}},
+				{Key: "multi", Value: true},
+			}}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, res)
+		assertInt32(t, res, "n", 3)
+		assertInt32(t, res, "nModified", 3)
+	})
+}
+
 func TestMongoFilterUpdateMany_W10_ConcurrentRace(t *testing.T) {
 	server := openUpdateManyIndexedTestServer(t, true, treedb.ProfileNoWALFast)
 	assertOK(t, serveCommand(t, server, 1, bson.D{

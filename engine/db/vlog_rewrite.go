@@ -1695,8 +1695,13 @@ func selectRewriteSourceSegmentsWithStatsForCodec(ctx context.Context, opts Valu
 		if a.staleBytes != b.staleBytes {
 			return a.staleBytes > b.staleBytes
 		}
-		if a.codecUpgrade && b.codecUpgrade && a.staleBytes == 0 && b.staleBytes == 0 {
-			return a.fileID < b.fileID
+		if a.staleBytes == 0 && b.staleBytes == 0 {
+			if a.codecUpgrade != b.codecUpgrade {
+				return a.codecUpgrade
+			}
+			if a.codecUpgrade {
+				return a.fileID < b.fileID
+			}
 		}
 		if a.liveBytes != b.liveBytes {
 			return a.liveBytes < b.liveBytes

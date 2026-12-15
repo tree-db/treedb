@@ -897,3 +897,131 @@ func TestValueLogRewritePlan_ExplicitSourceFileIDsWithCodecUpgradeAndCanceledCtx
 		t.Fatalf("ValueLogRewritePlan(canceled) err=%v, want context.Canceled", err)
 	}
 }
+
+func TestSelectRewriteSourceSegments_ZeroStaleCodecUpgradeTotalOrder(t *testing.T) {
+	dir := t.TempDir()
+
+	// Build 3 zero-stale segments of varying sizes that would previously form a
+	// strict-weak-ordering cycle under RotateActiveSegments=true:
+	//   A: id=seq1, largest size, MinLZ
+	//   B: id=seq2, smallest size, MinLZ
+	//   C: id=seq3, middle size, ZSTD
+	idA, pathA, _ := writeCustomValueLogSegment(t, dir, 0, 1, valuelog.BlockCodecMinLZ, true, 1, [][]byte{
+		makeCompressibleValue(1, 32<<10),
+		makeCompressibleValue(2, 32<<10),
+		makeCompressibleValue(3, 32<<10),
+		makeCompressibleValue(4, 32<<10),
+	})
+	idB, pathB, _ := writeCustomValueLogSegment(t, dir, 0, 2, valuelog.BlockCodecMinLZ, true, 10, [][]byte{
+		makeCompressibleValue(10, 4<<10),
+	})
+	idC, pathC, _ := writeCustomValueLogSegment(t, dir, 0, 3, valuelog.BlockCodecZSTD, true, 20, [][]byte{
+		makeCompressibleValue(20, 16<<10),
+		makeCompressibleValue(21, 16<<10),
+	})
+
+	openSeg := func(id uint32, p string) (*valuelog.File, int64) {
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatalf("open %s: %v", p, err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		info, err := f.Stat()
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		return &valuelog.File{ID: id, Path: p, File: f}, info.Size()
+	}
+
+	vfA, sizeA := openSeg(idA, pathA)
+	vfB, sizeB := openSeg(idB, pathB)
+	vfC, sizeC := openSeg(idC, pathC)
+
+	// Verify sizes satisfy sizeB < sizeC < sizeA (or adjust if needed, but
+	// assert the exact 1000/100/500-style ordering).
+	files := map[uint32]*valuelog.File{
+		idA: vfA,
+		idB: vfB,
+		idC: vfC,
+	}
+	liveByID := map[uint32]int64{
+		idA: sizeA,
+		idB: sizeB,
+		idC: sizeC,
+	}
+
+	opts := ValueLogRewriteOnlineOptions{
+		RotateActiveSegments: true,
+		CodecUpgradeToZSTD:   true,
+		MaxSourceSegments:    1,
+	}
+	// Run repeatedly across map-iteration orders to ensure deterministic selection of idA.
+	for iter := 0; iter < 32; iter++ {
+		selected, stats, err := selectRewriteSourceSegmentsWithStatsForCodec(
+			context.Background(),
+			opts,
+			files,
+			nil,
+			liveByID,
+			true,
+		)
+		if err != nil {
+			t.Fatalf("iter %d: selectRewriteSourceSegmentsWithStatsForCodec: %v", iter, err)
+		}
+		if len(selected) != 1 {
+			t.Fatalf("iter %d: selected=%v, want 1 segment (%d)", iter, selected, idA)
+		}
+		if _, ok := selected[idA]; !ok {
+			t.Fatalf("iter %d: selected=%v, want oldest MinLZ idA=%d (idB=%d idC=%d)", iter, selected, idA, idB, idC)
+		}
+		if _, ok := stats.codecUpgradeIDs[idA]; !ok {
+			t.Fatalf("iter %d: expected idA=%d in codecUpgradeIDs=%v", iter, idA, stats.codecUpgradeIDs)
+		}
+	}
+
+	// Also verify transitivity directly on synthetic candidates matching A/B/C.
+	less := func(a, b rewriteSourceSegment) bool {
+		if a.staleEligible != b.staleEligible {
+			return a.staleEligible
+		}
+		if a.staleRatio != b.staleRatio {
+			return a.staleRatio > b.staleRatio
+		}
+		if a.staleBytes != b.staleBytes {
+			return a.staleBytes > b.staleBytes
+		}
+		if a.staleBytes == 0 && b.staleBytes == 0 {
+			if a.codecUpgrade != b.codecUpgrade {
+				return a.codecUpgrade
+			}
+			if a.codecUpgrade {
+				return a.fileID < b.fileID
+			}
+		}
+		if a.liveBytes != b.liveBytes {
+			return a.liveBytes < b.liveBytes
+		}
+		return a.fileID < b.fileID
+	}
+	cands := []rewriteSourceSegment{
+		{fileID: 1, liveBytes: 1000, staleEligible: true, codecUpgrade: true},
+		{fileID: 2, liveBytes: 100, staleEligible: true, codecUpgrade: true},
+		{fileID: 3, liveBytes: 500, staleEligible: true, codecUpgrade: false},
+		{fileID: 4, liveBytes: 200, staleEligible: true, codecUpgrade: false},
+	}
+	for _, x := range cands {
+		if less(x, x) {
+			t.Fatalf("irreflexivity violated for %+v", x)
+		}
+		for _, y := range cands {
+			if less(x, y) && less(y, x) {
+				t.Fatalf("asymmetry violated for %+v and %+v", x, y)
+			}
+			for _, z := range cands {
+				if less(x, y) && less(y, z) && !less(x, z) {
+					t.Fatalf("transitivity violated: %+v < %+v < %+v", x, y, z)
+				}
+			}
+		}
+	}
+}

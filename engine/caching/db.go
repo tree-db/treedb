@@ -28463,23 +28463,25 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 		if prewarm, ok := db.backend.(interface {
 			PrepareFixedWALCheckpointReserve() error
 		}); ok {
+			runPrewarm := func() error {
+				db.mu.Lock()
+				if db.closing.Load() {
+					db.mu.Unlock()
+					return backenddb.ErrClosed
+				}
+				db.wg.Add(1)
+				db.mu.Unlock()
+				defer db.wg.Done()
+				return prewarm.PrepareFixedWALCheckpointReserve()
+			}
 			if ctx.Done() == nil {
-				if err := prewarm.PrepareFixedWALCheckpointReserve(); err != nil {
+				if err := runPrewarm(); err != nil {
 					return err
 				}
 			} else {
 				prewarmErrCh := make(chan error, 1)
 				go func() {
-					db.mu.Lock()
-					if db.closing.Load() {
-						db.mu.Unlock()
-						prewarmErrCh <- backenddb.ErrClosed
-						return
-					}
-					db.wg.Add(1)
-					db.mu.Unlock()
-					defer db.wg.Done()
-					prewarmErrCh <- prewarm.PrepareFixedWALCheckpointReserve()
+					prewarmErrCh <- runPrewarm()
 				}()
 				select {
 				case err := <-prewarmErrCh:

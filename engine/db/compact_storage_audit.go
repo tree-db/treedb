@@ -625,10 +625,10 @@ func addCompactStorageAuditStats(dst *CompactStorageAuditStats, src CompactStora
 	}
 }
 
-func (db *DB) compactStorageRewritePlanFromAudit(opts ValueLogRewriteOnlineOptions, set *valuelog.Set, liveByID map[uint32]int64) ValueLogRewritePlan {
+func (db *DB) compactStorageRewritePlanFromAudit(ctx context.Context, opts ValueLogRewriteOnlineOptions, set *valuelog.Set, liveByID map[uint32]int64) (ValueLogRewritePlan, error) {
 	var plan ValueLogRewritePlan
 	if set == nil {
-		return plan
+		return plan, nil
 	}
 	files := db.valueOnlyValueLogFiles(set.Files)
 	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
@@ -636,7 +636,7 @@ func (db *DB) compactStorageRewritePlanFromAudit(opts ValueLogRewriteOnlineOptio
 	plan.RemoteImmutableSkippedBytes = remoteBytes
 	files = localFiles
 	if len(files) == 0 {
-		return plan
+		return plan, nil
 	}
 	plan.SegmentsTotal = len(files)
 	for _, f := range files {
@@ -652,7 +652,11 @@ func (db *DB) compactStorageRewritePlanFromAudit(opts ValueLogRewriteOnlineOptio
 		sourceIDs = selectExplicitRewriteSourceIDs(opts.SourceFileIDs, files)
 	} else if hasRewriteSourceSelection(opts) {
 		active := currentValueLogIDs(&valuelog.Set{Files: files})
-		sourceIDs, selectionStats = selectRewriteSourceSegmentsWithStatsForCodec(opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTD())
+		var err error
+		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTD())
+		if err != nil {
+			return plan, err
+		}
 	}
 	plan.AgeBlockedSegments = selectionStats.ageBlockedSegments
 	plan.AgeBlockedBytesTotal = selectionStats.ageBlockedBytesTotal
@@ -679,7 +683,7 @@ func (db *DB) compactStorageRewritePlanFromAudit(opts ValueLogRewriteOnlineOptio
 	}
 
 	if len(sourceIDs) == 0 {
-		return plan
+		return plan, nil
 	}
 	plan.SourceFileIDs = make([]uint32, 0, len(sourceIDs))
 	for id := range sourceIDs {
@@ -731,7 +735,7 @@ func (db *DB) compactStorageRewritePlanFromAudit(opts ValueLogRewriteOnlineOptio
 			CodecUpgradeEligible: codecUpgradeEligible,
 		})
 	}
-	return plan
+	return plan, nil
 }
 
 func (db *DB) compactStorageValueLogGCFromAudit(ctx context.Context, set *valuelog.Set, referenced map[uint32]struct{}, protected []string) (ValueLogGCStats, error) {

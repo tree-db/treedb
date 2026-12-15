@@ -2,7 +2,10 @@ package valuelog
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -216,5 +219,66 @@ func TestFileCachedSealedHasMinLZ(t *testing.T) {
 	vf.SetCachedSealedHasMinLZ(false)
 	if has, known := vf.CachedSealedHasMinLZ(); has || !known {
 		t.Fatalf("re-latched post-demote CachedSealedHasMinLZ() = (%v, %v), want (false, true)", has, known)
+	}
+}
+
+type faultInjectReaderAt struct {
+	inner     io.ReaderAt
+	failUntil int
+	calls     int
+	err       error
+}
+
+func (f *faultInjectReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	f.calls++
+	if f.calls <= f.failUntil {
+		return 0, f.err
+	}
+	return f.inner.ReadAt(p, off)
+}
+
+func TestReaderAtHasBlockCodecFramesContext_TransientIOErrorAndCancel(t *testing.T) {
+	compressible := [][]byte{
+		bytes.Repeat([]byte("alpha-beta-gamma-delta-0123456789-"), 128),
+		bytes.Repeat([]byte("epsilon-zeta-eta-theta-9876543210-"), 128),
+	}
+	minlzData := writeTestBlockCodecSegmentBytes(t, BlockCodecMinLZ, true, compressible)
+
+	// 1. Transient I/O error must report complete=false and err!=nil so callers
+	// do not cache a false negative, and a subsequent healthy scan must succeed.
+	ioErr := errors.New("simulated transient EIO")
+	faulty := &faultInjectReaderAt{
+		inner:     bytes.NewReader(minlzData),
+		failUntil: 1,
+		err:       ioErr,
+	}
+	vf := &File{}
+	has, complete, err := ReaderAtHasBlockCodecFramesContext(context.Background(), faulty, int64(len(minlzData)), BlockCodecMinLZ)
+	if has || complete || !errors.Is(err, ioErr) {
+		t.Fatalf("transient I/O scan = (has=%v complete=%v err=%v), want (false, false, %v)", has, complete, err, ioErr)
+	}
+	if complete {
+		vf.SetCachedSealedHasMinLZ(has)
+	}
+	if cachedHas, known := vf.CachedSealedHasMinLZ(); cachedHas || known {
+		t.Fatalf("transient error must not latch cache: got (%v, %v)", cachedHas, known)
+	}
+
+	// Subsequent healthy scan on the same reader discovers MinLZ and latches.
+	has, complete, err = ReaderAtHasBlockCodecFramesContext(context.Background(), faulty, int64(len(minlzData)), BlockCodecMinLZ)
+	if !has || !complete || err != nil {
+		t.Fatalf("healthy retry scan = (has=%v complete=%v err=%v), want (true, true, nil)", has, complete, err)
+	}
+	vf.SetCachedSealedHasMinLZ(has)
+	if cachedHas, known := vf.CachedSealedHasMinLZ(); !cachedHas || !known {
+		t.Fatalf("healthy scan should latch (true, true), got (%v, %v)", cachedHas, known)
+	}
+
+	// 2. Canceled context must return (false, false, context.Canceled) without caching.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	has, complete, err = ReaderAtHasBlockCodecFramesContext(canceledCtx, bytes.NewReader(minlzData), int64(len(minlzData)), BlockCodecMinLZ)
+	if has || complete || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled scan = (has=%v complete=%v err=%v), want (false, false, context.Canceled)", has, complete, err)
 	}
 }

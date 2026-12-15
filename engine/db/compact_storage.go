@@ -2290,11 +2290,15 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	stats.Audit = auditStats
 	protectedPaths := in.protectedPaths
 	set := in.snap.state.ValueLogSet
-	rewritePlan := db.compactStorageRewritePlanFromAudit(
+	rewritePlan, err := db.compactStorageRewritePlanFromAudit(
+		ctx,
 		compactStorageRewritePlanOptions(opts, protectedPaths),
 		set,
 		raw.valueLogLiveBytesBySegment,
 	)
+	if err != nil {
+		return debt, err
+	}
 	stats.ValueLogRewritePlan = rewritePlan
 	debt.ValueLogRewriteSegments = rewritePlan.SegmentsSelected
 	debt.ValueLogRewriteBytes = rewritePlan.SelectedBytesStale

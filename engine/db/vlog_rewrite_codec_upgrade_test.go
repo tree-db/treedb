@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -732,5 +733,167 @@ func TestCompactStorage_CodecUpgradeFullVsQuick(t *testing.T) {
 		if !bytes.Equal(got, vals[i]) {
 			t.Fatalf("Reopen value mismatch for %q", k)
 		}
+	}
+}
+
+func TestValueLogRewriteOffline_GroupedMinLZTranscodesToZSTD(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			Compression:      ValueLogCompressionAuto,
+			AutoPolicy:       ValueLogAutoBalanced,
+			PointerThreshold: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Write 32 compressible 16 KiB values (512 KiB raw > 256 KiB cap) in grouped
+	// K=8 dictionary-free MinLZ frames.
+	const count = 32
+	keys := make([][]byte, count)
+	vals := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		keys[i] = []byte(fmt.Sprintf("offline-minlz-%04d", i))
+		vals[i] = makeCompressibleValue(1200+i, 16<<10)
+	}
+	_, oldPath, ptrs := writeCustomValueLogSegment(t, dir, 0, 1, valuelog.BlockCodecMinLZ, true, 1, vals)
+	oldStats := scanValueLogSegmentCodecStats(t, oldPath)
+	if oldStats.codecCounts[valuelog.BlockCodecMinLZ] == 0 {
+		t.Fatalf("expected MinLZ frames in source segment %s, got %+v", oldPath, oldStats.codecCounts)
+	}
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if err := d.publishValueLogSetNoRefresh(); err != nil {
+		t.Fatalf("publishValueLogSetNoRefresh: %v", err)
+	}
+	commitPointersToDB(t, d, keys, ptrs)
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close before offline rewrite: %v", err)
+	}
+
+	stats, err := ValueLogRewriteOffline(Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			Compression:      ValueLogCompressionAuto,
+			AutoPolicy:       ValueLogAutoBalanced,
+			PointerThreshold: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOffline: %v", err)
+	}
+	if stats.RecordsCopied == 0 {
+		t.Fatalf("expected RecordsCopied > 0, got %+v", stats)
+	}
+
+	// Inspect all value-log segments left on disk: must contain ZSTD frames,
+	// zero MinLZ frames, and multi-record ZSTD frames <= 256 KiB raw.
+	entries, err := os.ReadDir(ValueLogDirPath(dir))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	totalZSTD := 0
+	totalMinLZ := 0
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".log" {
+			continue
+		}
+		p := filepath.Join(ValueLogDirPath(dir), entry.Name())
+		info, statErr := os.Stat(p)
+		if statErr != nil || info.Size() == 0 {
+			continue
+		}
+		fs := scanValueLogSegmentCodecStats(t, p)
+		totalZSTD += fs.codecCounts[valuelog.BlockCodecZSTD]
+		totalMinLZ += fs.codecCounts[valuelog.BlockCodecMinLZ]
+		if fs.maxZSTDMultiRaw > rewriteBlockBatchZSTDMaxRawBytes {
+			t.Fatalf("offline rewritten segment %s has ZSTD multi-frame raw=%d > cap=%d", p, fs.maxZSTDMultiRaw, rewriteBlockBatchZSTDMaxRawBytes)
+		}
+	}
+	if totalZSTD == 0 {
+		t.Fatalf("expected ZSTD frames after ValueLogRewriteOffline, got 0")
+	}
+	if totalMinLZ != 0 {
+		t.Fatalf("expected 0 MinLZ frames after ValueLogRewriteOffline, got %d", totalMinLZ)
+	}
+
+	reopened, err := Open(Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			Compression:      ValueLogCompressionAuto,
+			AutoPolicy:       ValueLogAutoBalanced,
+			PointerThreshold: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Reopen after offline rewrite: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	for i, k := range keys {
+		got, err := reopened.Get(k)
+		if err != nil {
+			t.Fatalf("Reopen Get(%q): %v", k, err)
+		}
+		if !bytes.Equal(got, vals[i]) {
+			t.Fatalf("Reopen value mismatch for %q: got len=%d want len=%d", k, len(got), len(vals[i]))
+		}
+	}
+}
+
+func TestValueLogRewritePlan_ExplicitSourceFileIDsWithCodecUpgradeAndCanceledCtx(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			Compression:      ValueLogCompressionAuto,
+			AutoPolicy:       ValueLogAutoBalanced,
+			PointerThreshold: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	vals := [][]byte{makeCompressibleValue(1, 4096), makeCompressibleValue(2, 4096)}
+	keys := [][]byte{[]byte("explicit-1"), []byte("explicit-2")}
+	zstdID, _, ptrs := writeCustomValueLogSegment(t, dir, 0, 1, valuelog.BlockCodecZSTD, true, 1, vals)
+	_, _, activePtrs := writeCustomValueLogSegment(t, dir, 0, 2, valuelog.BlockCodecMinLZ, true, 100, [][]byte{makeCompressibleValue(3, 4096)})
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if err := d.publishValueLogSetNoRefresh(); err != nil {
+		t.Fatalf("publishValueLogSetNoRefresh: %v", err)
+	}
+	commitPointersToDB(t, d, keys, ptrs)
+	commitPointersToDB(t, d, [][]byte{[]byte("active-k")}, activePtrs)
+
+	// Explicit SourceFileIDs + CodecUpgradeToZSTD without stale filters must preserve explicit selection.
+	plan, err := d.ValueLogRewritePlan(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs:      []uint32{zstdID},
+		CodecUpgradeToZSTD: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewritePlan(explicit): %v", err)
+	}
+	if len(plan.SourceFileIDs) != 1 || plan.SourceFileIDs[0] != zstdID {
+		t.Fatalf("explicit SourceFileIDs=%v, want [%d]", plan.SourceFileIDs, zstdID)
+	}
+
+	// Canceled context must propagate context.Canceled rather than returning empty-selection success.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := d.ValueLogRewritePlan(canceledCtx, ValueLogRewriteOnlineOptions{
+		CodecUpgradeToZSTD: true,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ValueLogRewritePlan(canceled) err=%v, want context.Canceled", err)
 	}
 }

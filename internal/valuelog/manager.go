@@ -3067,6 +3067,7 @@ func (m *Manager) demoteCurrentWritableLocked(fileID, nextCurrentID uint32) {
 		return
 	}
 	prev.remapMu.Lock()
+	prev.sealedMinLZChecked.Store(false)
 	prev.currentWritable.Store(false)
 	if data, _ := prev.mmapData.Load().([]byte); len(data) > 0 {
 		if nextCurrentID != 0 && m.allowDemotedCurrentMmapLocked(prev, nextCurrentID) {

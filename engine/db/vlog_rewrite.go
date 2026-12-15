@@ -498,21 +498,31 @@ func (db *DB) valueLogRewriteTargetCodecIsZSTD() bool {
 	return c == valuelog.BlockCodecZSTD || c == valuelog.BlockCodecZSTDByteSplit4
 }
 
-func valueLogFileHasMinLZFrames(f *valuelog.File) bool {
+func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, error) {
 	if f == nil || f.IsRemote() {
-		return false
+		return false, nil
 	}
 	if has, known := f.CachedSealedHasMinLZ(); known {
-		return has
+		return has, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 	}
 	r := f.ReaderAt()
 	if r == nil {
-		return false
+		return false, nil
 	}
 	size := fileSize(f)
-	has := valuelog.ReaderAtHasBlockCodecFrames(r, size, valuelog.BlockCodecMinLZ)
-	f.SetCachedSealedHasMinLZ(has)
-	return has
+	has, complete, err := valuelog.ReaderAtHasBlockCodecFramesContext(ctx, r, size, valuelog.BlockCodecMinLZ)
+	if err != nil {
+		return false, err
+	}
+	if complete {
+		f.SetCachedSealedHasMinLZ(has)
+	}
+	return has, nil
 }
 
 func leafPageBlockCodecFromOptions(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool) valuelog.BlockCodec {
@@ -970,8 +980,7 @@ func hasOnlyExplicitRewriteSources(opts ValueLogRewriteOnlineOptions) bool {
 		opts.MaxSourceBytes <= 0 &&
 		opts.MinSegmentStaleRatio <= 0 &&
 		opts.MinSegmentStaleBytes <= 0 &&
-		opts.MinSegmentAge <= 0 &&
-		!opts.CodecUpgradeToZSTD
+		opts.MinSegmentAge <= 0
 }
 
 func selectExplicitRewriteSourceIDs(sourceFileIDs []uint32, files map[uint32]*valuelog.File) map[uint32]struct{} {
@@ -1050,7 +1059,7 @@ func rewritePlanNeedsLiveEstimate(opts ValueLogRewriteOnlineOptions) bool {
 	if len(opts.SourceFileIDs) == 0 {
 		return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0 || opts.MaxSourceSegments > 0 || opts.MaxSourceBytes > 0 || opts.CodecUpgradeToZSTD
 	}
-	return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0 || opts.CodecUpgradeToZSTD
+	return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0
 }
 
 func normalizeStaleRatio(v float64) float64 {
@@ -1132,7 +1141,10 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 		sourceIDs = selectExplicitRewriteSourceIDs(opts.SourceFileIDs, files)
 	} else if hasRewriteSourceSelection(opts) {
 		active := currentValueLogIDs(&valuelog.Set{Files: files})
-		sourceIDs, selectionStats = selectRewriteSourceSegmentsWithStatsForCodec(opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTD())
+		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTD())
+		if err != nil {
+			return plan, err
+		}
 	}
 	plan.AgeBlockedSegments = selectionStats.ageBlockedSegments
 	plan.AgeBlockedBytesTotal = selectionStats.ageBlockedBytesTotal
@@ -1468,10 +1480,11 @@ func selectRewriteSourceSegments(opts ValueLogRewriteOnlineOptions, files map[ui
 }
 
 func selectRewriteSourceSegmentsWithStats(opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByID map[uint32]int64) (map[uint32]struct{}, rewriteSourceSelectionStats) {
-	return selectRewriteSourceSegmentsWithStatsForCodec(opts, files, active, liveByID, false)
+	selected, stats, _ := selectRewriteSourceSegmentsWithStatsForCodec(context.Background(), opts, files, active, liveByID, false)
+	return selected, stats
 }
 
-func selectRewriteSourceSegmentsWithStatsForCodec(opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByID map[uint32]int64, targetIsZSTD bool) (map[uint32]struct{}, rewriteSourceSelectionStats) {
+func selectRewriteSourceSegmentsWithStatsForCodec(ctx context.Context, opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByID map[uint32]int64, targetIsZSTD bool) (map[uint32]struct{}, rewriteSourceSelectionStats, error) {
 	var stats rewriteSourceSelectionStats
 
 	minStaleRatio := normalizeStaleRatio(opts.MinSegmentStaleRatio)
@@ -1539,6 +1552,11 @@ func selectRewriteSourceSegmentsWithStatsForCodec(opts ValueLogRewriteOnlineOpti
 	candidates := make([]rewriteSourceSegment, 0, len(candidateFileIDs))
 	explicitSources := len(opts.SourceFileIDs) > 0
 	for _, id := range candidateFileIDs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, stats, err
+			}
+		}
 		f := files[id]
 		if f == nil {
 			continue
@@ -1637,7 +1655,16 @@ func selectRewriteSourceSegmentsWithStatsForCodec(opts ValueLogRewriteOnlineOpti
 		}
 		codecUpgrade := false
 		if opts.CodecUpgradeToZSTD && targetIsZSTD && !f.IsRemote() && liveBytes > 0 {
-			codecUpgrade = valueLogFileHasMinLZFrames(f)
+			hasMinLZ, scanErr := valueLogFileHasMinLZFrames(ctx, f)
+			if scanErr != nil {
+				if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
+					return nil, stats, scanErr
+				}
+				// Transient ReadAt I/O error: do not cache a false negative;
+				// leave codecUpgrade false for this pass so the next scan retries.
+			} else {
+				codecUpgrade = hasMinLZ
+			}
 		}
 		if !staleEligible && !codecUpgrade {
 			continue
@@ -1653,7 +1680,7 @@ func selectRewriteSourceSegmentsWithStatsForCodec(opts ValueLogRewriteOnlineOpti
 	}
 
 	if len(candidates) == 0 {
-		return map[uint32]struct{}{}, stats
+		return map[uint32]struct{}{}, stats, nil
 	}
 
 	sort.SliceStable(candidates, func(i, j int) bool {
@@ -1668,7 +1695,7 @@ func selectRewriteSourceSegmentsWithStatsForCodec(opts ValueLogRewriteOnlineOpti
 		if a.staleBytes != b.staleBytes {
 			return a.staleBytes > b.staleBytes
 		}
-		if !a.staleEligible && a.codecUpgrade && a.staleBytes == 0 {
+		if a.codecUpgrade && b.codecUpgrade && a.staleBytes == 0 && b.staleBytes == 0 {
 			return a.fileID < b.fileID
 		}
 		if a.liveBytes != b.liveBytes {
@@ -1703,7 +1730,7 @@ func selectRewriteSourceSegmentsWithStatsForCodec(opts ValueLogRewriteOnlineOpti
 			stats.codecUpgradeIDs[candidate.fileID] = struct{}{}
 		}
 	}
-	return selected, stats
+	return selected, stats, nil
 }
 
 // ValueLogRewriteOnline rewrites pointer-backed values in bounded commit
@@ -1904,7 +1931,11 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				return stats, err
 			}
 		}
-		sourceIDs, _ = selectRewriteSourceSegmentsWithStatsForCodec(opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTD())
+		sourceIDs, _, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTD())
+		if err != nil {
+			releaseSet()
+			return stats, err
+		}
 		restrictSource = true
 		sourceSegmentCount = len(sourceIDs)
 		stats.SourceSegmentsRequested = sourceSegmentCount
@@ -5837,7 +5868,7 @@ func (w *rewriteWriter) appendValueWithDictClass(class rewriteTemplateClass, dic
 		maxK = valuelog.MaxFrameK
 	}
 	if w.hasPendingDictBatch() &&
-		(len(w.pendingDictRecords) >= maxK || w.pendingDictRaw+len(value) > rewriteBlockBatchMaxRawBytes) {
+		(len(w.pendingDictRecords) >= maxK || w.pendingDictRaw+len(value) > rewriteBlockBatchZSTDMaxRawBytes) {
 		if err := w.flushPendingDictBatch(); err != nil {
 			return page.ValuePtr{}, err
 		}
@@ -5889,7 +5920,7 @@ func (w *rewriteWriter) appendValueWithDictClass(class rewriteTemplateClass, dic
 		FileID: w.w.FileID(),
 	}
 	w.pendingDictPtrs = append(w.pendingDictPtrs, ptr)
-	if len(w.pendingDictRecords) >= maxK {
+	if len(w.pendingDictRecords) >= maxK || w.pendingDictRaw >= rewriteBlockBatchZSTDMaxRawBytes {
 		if err := w.flushPendingDictBatch(); err != nil {
 			return page.ValuePtr{}, err
 		}
@@ -6223,6 +6254,12 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 			return page.ValuePtr{}, err
 		}
 		if !ok {
+			reencoded, ok, err = it.reencodeGroupedMinLZFrameToZSTD(ptr, frameHeader, rids, offsets)
+		}
+		if err != nil {
+			return page.ValuePtr{}, err
+		}
+		if !ok {
 			reencoded, ok, err = it.reencodeSingleRecord(ptr, frameHeader, rids, offsets, payload)
 		}
 		if err != nil {
@@ -6419,6 +6456,67 @@ func (it *rewriteIterator) reencodeGroupedBlockFrameWithDict(ptr page.ValuePtr, 
 	}
 	return page.ValuePtr{}, false, fmt.Errorf(
 		"vlog-rewrite: missing mapped grouped block subrecord file=%d offset=%d sub=%d",
+		ptr.FileID,
+		ptr.Offset,
+		page.ValuePtrSubIndex(ptr),
+	)
+}
+
+func (it *rewriteIterator) reencodeGroupedMinLZFrameToZSTD(ptr page.ValuePtr, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32) (page.ValuePtr, bool, error) {
+	if it == nil || it.writer == nil || !it.writer.blockCompression || it.readValue == nil {
+		return page.ValuePtr{}, false, nil
+	}
+	if it.writer.blockCodec != valuelog.BlockCodecZSTD && it.writer.blockCodec != valuelog.BlockCodecZSTDByteSplit4 {
+		return page.ValuePtr{}, false, nil
+	}
+	if frameHeader.DictID != 0 || frameHeader.K <= 1 {
+		return page.ValuePtr{}, false, nil
+	}
+	if frameHeader.Flags&valuelog.FrameFlagCompressed == 0 || valuelog.BlockCodec(frameHeader.Reserved) != valuelog.BlockCodecMinLZ {
+		return page.ValuePtr{}, false, nil
+	}
+	k := int(frameHeader.K)
+	if k <= 0 || k > valuelog.MaxFrameK || k > len(rids) || len(offsets) != k+1 || k > 255 {
+		return page.ValuePtr{}, false, nil
+	}
+	for i := 0; i < k; i++ {
+		src := page.ValuePtr{
+			Offset: ptr.Offset,
+			FileID: ptr.FileID,
+			Length: page.ValuePtrMarkGrouped(0, uint8(i)),
+		}
+		value, err := it.readValue(src)
+		if err != nil {
+			return page.ValuePtr{}, false, err
+		}
+		dst, err := it.writer.appendValueWithDict(0, nil, rids[i], value)
+		if err != nil {
+			return page.ValuePtr{}, false, err
+		}
+		it.ptrMap[recordKey{
+			fileID: ptr.FileID,
+			offset: ptr.Offset,
+			subIdx: uint8(i),
+		}] = recordLoc{
+			fileID: dst.FileID,
+			offset: dst.Offset,
+			length: dst.Length,
+		}
+	}
+	key := recordKey{
+		fileID: ptr.FileID,
+		offset: ptr.Offset,
+		subIdx: page.ValuePtrSubIndex(ptr),
+	}
+	if mapped, ok := it.ptrMap[key]; ok {
+		return page.ValuePtr{
+			Offset: mapped.offset,
+			FileID: mapped.fileID,
+			Length: mapped.length,
+		}, true, nil
+	}
+	return page.ValuePtr{}, false, fmt.Errorf(
+		"vlog-rewrite: missing mapped grouped minlz subrecord file=%d offset=%d sub=%d",
 		ptr.FileID,
 		ptr.Offset,
 		page.ValuePtrSubIndex(ptr),

@@ -211,6 +211,9 @@ forbidden = [
     ("sorry", re.compile(r'\bsorry\b')),
     ("admit", re.compile(r'\badmit\b')),
     ("axiom", re.compile(r'\baxiom(?:\s|$)')),
+    ("implemented_by", re.compile(r'\bimplemented_by\b')),
+    ("extern", re.compile(r'\bextern\b')),
+    ("unsafe", re.compile(r'\bunsafe\b')),
 ]
 
 violations = []
@@ -228,11 +231,11 @@ if violations:
         print(f"ERROR: {v}", file=sys.stderr)
     sys.exit(1)
 
-print(f"    Scanned {len(lean_files)} Lean files: 0 'sorry', 0 'admit', and 0 'axiom' declarations")
+print(f"    Scanned {len(lean_files)} Lean files: 0 'sorry', 0 'admit', 0 'axiom', 0 'implemented_by', 0 'extern', and 0 'unsafe' declarations")
 PY
 }
 
-echo "==> Scanning Lean sources for forbidden 'sorry' or custom 'axiom' declarations"
+echo "==> Scanning Lean sources for forbidden 'sorry', 'admit', 'axiom', 'implemented_by', 'extern', or 'unsafe' declarations"
 scan_lean_sources "$PROOFS_DIR"
 
 discover_submodule_files() {
@@ -280,6 +283,7 @@ run_elaborated_env_audit() {
       mod="${mod//\//.}"
       imports_block+="import ${mod}"$'\n'
     done < <(discover_submodule_files "$PROOFS_DIR")
+    imports_block+="import OracleMain"$'\n'
   fi
   local raw_out rc=0
   raw_out="$(cd "$PROOFS_DIR" && lake env lean --stdin <<EOF
@@ -321,7 +325,7 @@ $extra_code
     for idx in [:env.header.moduleNames.size] do
       let modName := env.header.moduleNames[idx]!
       let modStr := modName.toString
-      if modStr == "TreedbProofs" || modStr.startsWith "TreedbProofs." then
+      if modStr == "TreedbProofs" || modStr.startsWith "TreedbProofs." || modStr == "OracleMain" then
         let modData := env.header.moduleData[idx]!
         for cname in modData.constNames do
           if let some cinfo := env.find? cname then
@@ -435,18 +439,19 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 ELABORATED_THMS="$TMP_DIR/elaborated_thms.txt"
 AXIOMS_OUT="$TMP_DIR/axioms.txt"
 
-echo "==> Running Lean elaborated-environment audit across all discovered TreedbProofs modules"
+echo "==> Running Lean elaborated-environment audit across all discovered TreedbProofs modules and OracleMain"
 run_elaborated_env_audit "project" "$ELABORATED_THMS"
 
 echo "==> Running Lean #print axioms audit across all submodules (recursive) and root library"
 collect_axioms_for_dir "$PROOFS_DIR" "$AXIOMS_OUT" 1
-parse_and_check_axioms "full" "$ELABORATED_THMS" "$AXIOMS_OUT" 30
+parse_and_check_axioms "full" "$ELABORATED_THMS" "$AXIOMS_OUT" 61
 
 echo "==> Running positive control 1: apostrophe, guillemet, escaped keyword, anonymous/multiline end, & string literal"
 POS_DIR="$TMP_DIR/pos_ctrl"
 mkdir -p "$POS_DIR"
 cat > "$POS_DIR/PosCtrl.lean" <<'EOF'
-def diagnosticLabel : String := "sorry"
+def diagnosticLabel : String := "sorry implemented_by extern unsafe"
+-- comment mentioning implemented_by, extern, and unsafe must be ignored
 namespace Example
 section
 end
@@ -694,5 +699,79 @@ if ! grep -q "uses disallowed axiom sorryAx" "$NEG8_ENV_OUT"; then
   exit 1
 fi
 echo "    Negative control 8(ii) passed (def using admit rejected non-zero by elaborated-environment audit)"
+
+echo "==> Running automated negative control 9: implemented_by, extern, and unsafe stubs must fail"
+NEG9_IMPL_DIR="$TMP_DIR/neg9_implemented_by"
+mkdir -p "$NEG9_IMPL_DIR"
+cat > "$NEG9_IMPL_DIR/ImplBy.lean" <<'EOF'
+def fakeImpl : Nat := 1
+@[inline, implemented_by fakeImpl]
+def stubbed : Nat := 0
+EOF
+NEG9_IMPL_ERR="$TMP_DIR/neg9_impl.err"
+if scan_lean_sources "$NEG9_IMPL_DIR" >/dev/null 2>"$NEG9_IMPL_ERR"; then
+  echo "ERROR: negative control 9(i) failed — source scanner accepted @[inline, implemented_by ...]" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'implemented_by'" "$NEG9_IMPL_ERR"; then
+  echo "ERROR: negative control 9(i) failed without expected implemented_by diagnostic:" >&2
+  cat "$NEG9_IMPL_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(i) passed (@[inline, implemented_by ...] rejected non-zero by source scanner)"
+
+NEG9_ATTR_DIR="$TMP_DIR/neg9_attr_impl"
+mkdir -p "$NEG9_ATTR_DIR"
+cat > "$NEG9_ATTR_DIR/AttrImpl.lean" <<'EOF'
+def fakeImpl : Nat := 1
+def stubbed : Nat := 0
+attribute [implemented_by fakeImpl] stubbed
+EOF
+NEG9_ATTR_ERR="$TMP_DIR/neg9_attr.err"
+if scan_lean_sources "$NEG9_ATTR_DIR" >/dev/null 2>"$NEG9_ATTR_ERR"; then
+  echo "ERROR: negative control 9(ii) failed — source scanner accepted attribute [implemented_by ...]" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'implemented_by'" "$NEG9_ATTR_ERR"; then
+  echo "ERROR: negative control 9(ii) failed without expected implemented_by diagnostic:" >&2
+  cat "$NEG9_ATTR_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(ii) passed (attribute [implemented_by ...] rejected non-zero by source scanner)"
+
+NEG9_EXT_DIR="$TMP_DIR/neg9_extern"
+mkdir -p "$NEG9_EXT_DIR"
+cat > "$NEG9_EXT_DIR/ExternStub.lean" <<'EOF'
+@[extern "treedb_fake_c_stub"]
+opaque fakeExtern : Nat → Nat
+EOF
+NEG9_EXT_ERR="$TMP_DIR/neg9_ext.err"
+if scan_lean_sources "$NEG9_EXT_DIR" >/dev/null 2>"$NEG9_EXT_ERR"; then
+  echo "ERROR: negative control 9(iii) failed — source scanner accepted @[extern ...]" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'extern'" "$NEG9_EXT_ERR"; then
+  echo "ERROR: negative control 9(iii) failed without expected extern diagnostic:" >&2
+  cat "$NEG9_EXT_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(iii) passed (@[extern ...] rejected non-zero by source scanner)"
+
+NEG9_UNSAFE_DIR="$TMP_DIR/neg9_unsafe"
+mkdir -p "$NEG9_UNSAFE_DIR"
+cat > "$NEG9_UNSAFE_DIR/UnsafeStub.lean" <<'EOF'
+unsafe def bogusUnsafe : Nat := 42
+EOF
+NEG9_UNSAFE_ERR="$TMP_DIR/neg9_unsafe.err"
+if scan_lean_sources "$NEG9_UNSAFE_DIR" >/dev/null 2>"$NEG9_UNSAFE_ERR"; then
+  echo "ERROR: negative control 9(iv) failed — source scanner accepted unsafe declaration" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'unsafe'" "$NEG9_UNSAFE_ERR"; then
+  echo "ERROR: negative control 9(iv) failed without expected unsafe diagnostic:" >&2
+  cat "$NEG9_UNSAFE_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(iv) passed (unsafe declaration rejected non-zero by source scanner)"
 
 echo "==> All Lean proof verification checks passed!"

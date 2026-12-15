@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"math/rand"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -403,7 +405,11 @@ func TestSwizzleLeanTreeDiff(t *testing.T) {
 			parentID++
 		}
 
-		for iter := 0; iter < 150; iter++ {
+		numIters := 150
+		if v := strings.TrimSpace(os.Getenv("TREEDB_LEAN_DEEP")); v == "1" || strings.EqualFold(v, "true") {
+			numIters = 1000
+		}
+		for iter := 0; iter < numIters; iter++ {
 			primary.ClearInternalRouteCache()
 			overlay.ClearInternalRouteCache()
 

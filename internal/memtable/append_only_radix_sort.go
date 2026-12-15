@@ -18,10 +18,45 @@ func getAppendOnlySortItems64(need int) (*[]appendOnlySortItem64, []appendOnlySo
 		return nil, nil
 	}
 	if need <= appendOnlyResetDropThresholdEntries {
+		maxReuse := appendOnlyMaxReuseEntries(need)
+		if appendOnlySortItemStrongBytes.Load() > 0 {
+			appendOnlySortItemStrongMu.Lock()
+			best := -1
+			bestCap := 0
+			for i := len(appendOnlySortItem64Strong) - 1; i >= 0; i-- {
+				c := cap(*appendOnlySortItem64Strong[i])
+				if c < need || c > maxReuse {
+					continue
+				}
+				if best < 0 || c < bestCap {
+					best = i
+					bestCap = c
+					if c == need {
+						break
+					}
+				}
+			}
+			if best >= 0 {
+				p := appendOnlySortItem64Strong[best]
+				last := len(appendOnlySortItem64Strong) - 1
+				appendOnlySortItem64Strong[best] = appendOnlySortItem64Strong[last]
+				appendOnlySortItem64Strong[last] = nil
+				appendOnlySortItem64Strong = appendOnlySortItem64Strong[:last]
+				sz := uint64(cap(*p)) * appendOnlySortItem64Size
+				if cur := appendOnlySortItemStrongBytes.Load(); cur >= sz {
+					appendOnlySortItemStrongBytes.Store(cur - sz)
+				} else {
+					appendOnlySortItemStrongBytes.Store(0)
+				}
+				appendOnlySortItemStrongMu.Unlock()
+				return p, (*p)[:0]
+			}
+			appendOnlySortItemStrongMu.Unlock()
+		}
 		if v := appendOnlySortItem64Pool.Get(); v != nil {
 			if ptr, ok := v.(*[]appendOnlySortItem64); ok && ptr != nil {
 				s := *ptr
-				if cap(s) >= need && cap(s) <= appendOnlyMaxReuseEntries(need) {
+				if cap(s) >= need && cap(s) <= maxReuse {
 					return ptr, s[:0]
 				}
 			}
@@ -36,6 +71,18 @@ func putAppendOnlySortItems64(ptr *[]appendOnlySortItem64, items []appendOnlySor
 		return
 	}
 	*ptr = items[:0]
+	sz := uint64(cap(items)) * appendOnlySortItem64Size
+	if sz > 0 && sz <= appendOnlySortItemStrongPoolMaxBytes {
+		appendOnlySortItemStrongMu.Lock()
+		cur := appendOnlySortItemStrongBytes.Load()
+		if cur+sz <= appendOnlySortItemStrongPoolMaxBytes {
+			appendOnlySortItem64Strong = append(appendOnlySortItem64Strong, ptr)
+			appendOnlySortItemStrongBytes.Store(cur + sz)
+			appendOnlySortItemStrongMu.Unlock()
+			return
+		}
+		appendOnlySortItemStrongMu.Unlock()
+	}
 	appendOnlySortItem64Pool.Put(ptr)
 }
 
@@ -174,10 +221,7 @@ func sortAppendOnlySortItems(items []appendOnlySortItem) {
 	}
 	scratchPtr, scratchBuf := getAppendOnlySortItems(n)
 	scratch := scratchBuf[:n]
-	defer func() {
-		clear(scratch)
-		putAppendOnlySortItems(scratchPtr, scratchBuf)
-	}()
+	defer putAppendOnlySortItems(scratchPtr, scratch)
 	msdRadixSortAppendOnlyItems(items, scratch, 0)
 }
 

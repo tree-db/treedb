@@ -84,6 +84,9 @@ const (
 	appendOnlyArenaStrongPoolMaxBytes      = uint64(16 << 20)
 	appendOnlyKeyArenaStrongPoolMaxBytes   = uint64(8 << 20)
 	appendOnlyValueArenaStrongPoolMaxBytes = uint64(12 << 20)
+	// Bounded GC-surviving strong freelist fronting appendOnlySortItemPool and
+	// appendOnlySortItem64Pool. Drained to 0 on quiescent/pressure hooks.
+	appendOnlySortItemStrongPoolMaxBytes = uint64(8 << 20)
 )
 
 var appendOnlyEmptyKey = []byte{}
@@ -129,21 +132,65 @@ var appendOnlyValueArenaPoolAdmissionDropBytesTotal atomic.Uint64
 var appendOnlyIteratorPool sync.Pool
 var appendOnlyIteratorPtrPool sync.Pool
 var appendOnlySortItemPool sync.Pool
+var appendOnlySortItemStrongMu sync.Mutex
+var appendOnlySortItemStrong []*[]appendOnlySortItem
+var appendOnlySortItem64Strong []*[]appendOnlySortItem64
+var appendOnlySortItemStrongBytes atomic.Uint64
 
 type appendOnlySortItem struct {
 	key []byte
 	idx int
 }
 
+const (
+	appendOnlySortItemSize   = uint64(unsafe.Sizeof(appendOnlySortItem{}))
+	appendOnlySortItem64Size = uint64(unsafe.Sizeof(appendOnlySortItem64{}))
+)
+
 func getAppendOnlySortItems(capacity int) (*[]appendOnlySortItem, []appendOnlySortItem) {
 	if capacity <= 0 {
 		return nil, nil
 	}
 	if capacity <= appendOnlyResetDropThresholdEntries {
+		maxReuse := appendOnlyMaxReuseEntries(capacity)
+		if appendOnlySortItemStrongBytes.Load() > 0 {
+			appendOnlySortItemStrongMu.Lock()
+			best := -1
+			bestCap := 0
+			for i := len(appendOnlySortItemStrong) - 1; i >= 0; i-- {
+				c := cap(*appendOnlySortItemStrong[i])
+				if c < capacity || c > maxReuse {
+					continue
+				}
+				if best < 0 || c < bestCap {
+					best = i
+					bestCap = c
+					if c == capacity {
+						break
+					}
+				}
+			}
+			if best >= 0 {
+				p := appendOnlySortItemStrong[best]
+				last := len(appendOnlySortItemStrong) - 1
+				appendOnlySortItemStrong[best] = appendOnlySortItemStrong[last]
+				appendOnlySortItemStrong[last] = nil
+				appendOnlySortItemStrong = appendOnlySortItemStrong[:last]
+				sz := uint64(cap(*p)) * appendOnlySortItemSize
+				if cur := appendOnlySortItemStrongBytes.Load(); cur >= sz {
+					appendOnlySortItemStrongBytes.Store(cur - sz)
+				} else {
+					appendOnlySortItemStrongBytes.Store(0)
+				}
+				appendOnlySortItemStrongMu.Unlock()
+				return p, (*p)[:0]
+			}
+			appendOnlySortItemStrongMu.Unlock()
+		}
 		if v := appendOnlySortItemPool.Get(); v != nil {
 			if p, ok := v.(*[]appendOnlySortItem); ok && p != nil {
 				items := *p
-				if cap(items) >= capacity && cap(items) <= appendOnlyMaxReuseEntries(capacity) {
+				if cap(items) >= capacity && cap(items) <= maxReuse {
 					return p, items[:0]
 				}
 			}
@@ -157,9 +204,102 @@ func putAppendOnlySortItems(p *[]appendOnlySortItem, items []appendOnlySortItem)
 	if p == nil || cap(items) == 0 || cap(items) > appendOnlyResetDropThresholdEntries {
 		return
 	}
+	// Clear key slice headers so neither the strong freelist nor sync.Pool
+	// ever pins external memtable key arenas across flushes.
 	clear(items)
 	*p = items[:0]
+	sz := uint64(cap(items)) * appendOnlySortItemSize
+	if sz > 0 && sz <= appendOnlySortItemStrongPoolMaxBytes {
+		appendOnlySortItemStrongMu.Lock()
+		cur := appendOnlySortItemStrongBytes.Load()
+		if cur+sz <= appendOnlySortItemStrongPoolMaxBytes {
+			appendOnlySortItemStrong = append(appendOnlySortItemStrong, p)
+			appendOnlySortItemStrongBytes.Store(cur + sz)
+			appendOnlySortItemStrongMu.Unlock()
+			return
+		}
+		appendOnlySortItemStrongMu.Unlock()
+	}
 	appendOnlySortItemPool.Put(p)
+}
+
+// AppendOnlySortItemStrongRetainedBytes returns total bytes currently held in
+// the bounded GC-surviving sort-item strong freelist.
+func AppendOnlySortItemStrongRetainedBytes() uint64 {
+	return appendOnlySortItemStrongBytes.Load()
+}
+
+// ReleaseQuiescentAppendOnlySortItemPools trims the bounded strong sort-item
+// freelist down to at most maxBytes.
+func ReleaseQuiescentAppendOnlySortItemPools(maxBytes uint64) uint64 {
+	if appendOnlySortItemStrongBytes.Load() <= maxBytes {
+		return 0
+	}
+	appendOnlySortItemStrongMu.Lock()
+	defer appendOnlySortItemStrongMu.Unlock()
+	var dropped uint64
+	if maxBytes == 0 {
+		for i, p := range appendOnlySortItemStrong {
+			if p != nil {
+				dropped += uint64(cap(*p)) * appendOnlySortItemSize
+			}
+			appendOnlySortItemStrong[i] = nil
+		}
+		appendOnlySortItemStrong = nil
+		for i, p := range appendOnlySortItem64Strong {
+			if p != nil {
+				dropped += uint64(cap(*p)) * appendOnlySortItem64Size
+			}
+			appendOnlySortItem64Strong[i] = nil
+		}
+		appendOnlySortItem64Strong = nil
+		appendOnlySortItemStrongBytes.Store(0)
+		return dropped
+	}
+	cur := appendOnlySortItemStrongBytes.Load()
+	for len(appendOnlySortItemStrong) > 0 && cur > maxBytes {
+		last := len(appendOnlySortItemStrong) - 1
+		p := appendOnlySortItemStrong[last]
+		appendOnlySortItemStrong[last] = nil
+		appendOnlySortItemStrong = appendOnlySortItemStrong[:last]
+		if p != nil {
+			sz := uint64(cap(*p)) * appendOnlySortItemSize
+			if cur >= sz {
+				cur -= sz
+			} else {
+				cur = 0
+			}
+			dropped += sz
+		}
+	}
+	if len(appendOnlySortItemStrong) == 0 {
+		appendOnlySortItemStrong = nil
+	}
+	for len(appendOnlySortItem64Strong) > 0 && cur > maxBytes {
+		last := len(appendOnlySortItem64Strong) - 1
+		p := appendOnlySortItem64Strong[last]
+		appendOnlySortItem64Strong[last] = nil
+		appendOnlySortItem64Strong = appendOnlySortItem64Strong[:last]
+		if p != nil {
+			sz := uint64(cap(*p)) * appendOnlySortItem64Size
+			if cur >= sz {
+				cur -= sz
+			} else {
+				cur = 0
+			}
+			dropped += sz
+		}
+	}
+	if len(appendOnlySortItem64Strong) == 0 {
+		appendOnlySortItem64Strong = nil
+	}
+	appendOnlySortItemStrongBytes.Store(cur)
+	return dropped
+}
+
+// DropAppendOnlySortItemPools drains the bounded strong sort-item freelist.
+func DropAppendOnlySortItemPools() {
+	ReleaseQuiescentAppendOnlySortItemPools(0)
 }
 
 // appendOnlyEntry is a compact (48 B), 100% pointer-free (noscan) record so
@@ -655,6 +795,7 @@ func dropAppendOnlyEntryPoolsLocked() {
 // where retaining restore-sized warm buffers hurts steady-state RSS more than it
 // helps near-term reuse.
 func DropAppendOnlyEntryPools() {
+	DropAppendOnlySortItemPools()
 	appendOnlyEntryPoolMu.Lock()
 	defer appendOnlyEntryPoolMu.Unlock()
 
@@ -666,6 +807,7 @@ func DropAppendOnlyEntryPools() {
 // first so small warm buffers remain available for post-trim bursts while
 // oversized spike arenas are released back to the Go runtime.
 func ReleaseQuiescentAppendOnlyEntryPools(maxBytes uint64) uint64 {
+	ReleaseQuiescentAppendOnlySortItemPools(0)
 	appendOnlyEntryPoolMu.Lock()
 	defer appendOnlyEntryPoolMu.Unlock()
 

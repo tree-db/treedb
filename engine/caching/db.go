@@ -867,12 +867,14 @@ func maybeTrimEntrySliceLeasesUnderPressure(level poolPressureLevel, sampledAt t
 	maybeDropAppendOnlyValueArenaPoolsUnderPressure(level)
 	drainAppendOnlyDirectValueArenaStrongFreelist()
 	memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
+	memtable.ReleaseQuiescentAppendOnlySortItemPools(0)
 }
 
 func maybeDropAppendOnlyEntryPoolsUnderPressure(level poolPressureLevel) {
 	if level == poolPressureNormal {
 		return
 	}
+	memtable.ReleaseQuiescentAppendOnlySortItemPools(0)
 	stats := memtable.AppendOnlyEntryPoolStatsSnapshot()
 	retainedBytes := stats.RetainedBytesEstimate
 	if retainedBytes == 0 {
@@ -915,6 +917,7 @@ func publishPoolPressureSnapshot(snap poolPressureSnapshot, sampledAt time.Time)
 	if snap.level != poolPressureNormal {
 		drainAppendOnlyDirectValueArenaStrongFreelist()
 		memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
+		memtable.ReleaseQuiescentAppendOnlySortItemPools(0)
 		commitlog.TrimRawKVBatchCompressPools()
 	}
 	maybeTrimEntrySliceLeasesUnderPressure(snap.level, sampledAt)

@@ -125,6 +125,9 @@ func callLeanSwizzleTrace(t testing.TB, client *proofs.OracleClient, ops []treeS
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("decode lean run_swizzle_trace output: %v (raw=%s)", err, string(raw))
 	}
+	if len(out.Steps) != len(ops) {
+		t.Fatalf("lean run_swizzle_trace returned %d steps for %d ops (raw=%s)", len(out.Steps), len(ops), string(raw))
+	}
 	return out
 }
 
@@ -536,6 +539,9 @@ func TestSwizzleLeanTreeEpochMutationNegativeControl(t *testing.T) {
 				var exp treeSwizzleTraceOutput
 				if err := json.Unmarshal(v.Expected, &exp); err != nil {
 					t.Fatalf("decode golden vector: %v", err)
+				}
+				if len(exp.Steps) <= 7 {
+					t.Fatalf("golden vector %q has %d steps, expected at least 8", "swizzle_epoch_bump_clear_cache", len(exp.Steps))
 				}
 				refFollow = exp.Steps[7]
 				found = true

@@ -3,12 +3,13 @@ package proofs
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
 const (
-	cacheSnapshotDomain      = "cache_snapshot"
-	cacheSnapshotMaxFileSize = 64 * 1024
+	cacheSnapshotDomain = "cache_snapshot"
 )
 
 func cacheSnapshotGoldenSeeds() []GoldenVector {
@@ -367,7 +368,73 @@ func TestCacheSnapshotGoldenVectors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat %q: %v", path, err)
 	}
-	if info.Size() > cacheSnapshotMaxFileSize {
-		t.Fatalf("golden vector file %q size %d exceeds %d byte cap", path, info.Size(), cacheSnapshotMaxFileSize)
+	if info.Size() > MaxGoldenVectorFileSize {
+		t.Fatalf("golden vector file %q size %d exceeds %d byte cap", path, info.Size(), MaxGoldenVectorFileSize)
+	}
+}
+
+func TestCheckOrUpdateVectorsSizeCapAndAtomicPublish(t *testing.T) {
+	dir := t.TempDir()
+	vecPath := filepath.Join(dir, "sample_vectors.json")
+
+	// Atomic publish creates the file cleanly with no leftover temp files.
+	initial := []byte("{\"domain\":\"ping\",\"vectors\":[{\"name\":\"p0\",\"op\":\"\",\"input\":{},\"expected\":{\"lean_version\":\"v\",\"protocol\":\"treedb-lean-oracle/v1\"}}]}\n")
+	if err := writeFileAtomic(vecPath, initial, 0o644); err != nil {
+		t.Fatalf("writeFileAtomic: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "sample_vectors.json" {
+		t.Fatalf("unexpected files after atomic write: %v", entries)
+	}
+
+	// Read-only LoadVectorFileAt succeeds even when TREEDB_UPDATE_LEAN_VECTORS=1.
+	t.Setenv(EnvUpdateLeanVectors, "1")
+	loaded := LoadVectorFileAt(t, nil, vecPath, "ping")
+	if len(loaded) != 1 || loaded[0].Name != "p0" {
+		t.Fatalf("LoadVectorFileAt returned %+v", loaded)
+	}
+
+	// Oversized regenerated output must fail BEFORE replacing vecPath.
+	client := OpenOracle(t)
+	if client == nil {
+		return
+	}
+	bigVal := strings.Repeat("a", MaxGoldenVectorFileSize+1024)
+	bigIn, err := json.Marshal(map[string]string{"pad": bigVal})
+	if err != nil {
+		t.Fatalf("marshal oversized input: %v", err)
+	}
+	capTB := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capTB, client, vecPath, "ping", []GoldenVector{
+			{Name: "oversized_ping", Op: "", Input: bigIn},
+		})
+	}()
+	if !capTB.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to reject regenerated vector file > %d bytes", MaxGoldenVectorFileSize)
+	}
+	gotAfter, err := os.ReadFile(vecPath)
+	if err != nil {
+		t.Fatalf("read preserved vector file: %v", err)
+	}
+	if string(gotAfter) != string(initial) {
+		t.Fatalf("oversized regeneration modified existing vector file on disk")
+	}
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir after failed regen: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "sample_vectors.json" {
+		t.Fatalf("unexpected leftover files after oversized regen rejection: %v", entries)
 	}
 }

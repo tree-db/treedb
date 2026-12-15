@@ -540,12 +540,14 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 			return false, nil
 		}
 		var fbErr error
+		ranFallback := false
 		if !db.closing.Load() && !db.maintenanceActive.Load() && !db.checkpointing.Load() && !db.cowHasPendingFrozenCut() && ctx.Err() == nil {
 			if err := db.completeCOWHandoff(); err != nil {
 				fbErr = err
 			} else if db.cow.refreshRequired.Load() {
 				fbErr = backenddb.ErrRecoveryRequired
 			} else {
+				ranFallback = true
 				fbErr = db.convergePrivateCOWVlogCodecFallbackLocked(ctx)
 			}
 		} else if ctx.Err() != nil {
@@ -564,6 +566,9 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 			}
 			db.recordVlogCodecUpgradeBackoff(time.Now(), initialToken.CommitSeq, fbErr.Error())
 			return true, fbErr
+		}
+		if !ranFallback {
+			return false, nil
 		}
 		if ctx.Err() == nil && !db.closing.Load() {
 			db.vlogCodecUpgrade.mu.Lock()

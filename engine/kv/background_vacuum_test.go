@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -1787,10 +1788,17 @@ func TestBackgroundIndexVacuumErrorOutcomes(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var reports atomic.Int64
+			var (
+				reports    atomic.Int64
+				reportedMu sync.Mutex
+				reported   []error
+			)
 			d := openBackgroundVacuumTestDB(t, Options{
 				BackgroundIndexVacuumInterval: -1,
-				NotifyError: func(error) {
+				NotifyError: func(err error) {
+					reportedMu.Lock()
+					reported = append(reported, err)
+					reportedMu.Unlock()
 					reports.Add(1)
 				},
 			})
@@ -1820,7 +1828,18 @@ func TestBackgroundIndexVacuumErrorOutcomes(t *testing.T) {
 				t.Fatalf("unexpected counters: %+v", stats)
 			}
 			if got := reports.Load(); got != tc.wantReports {
-				t.Fatalf("NotifyError calls=%d want %d", got, tc.wantReports)
+				reportedMu.Lock()
+				errs := append([]error(nil), reported...)
+				reportedMu.Unlock()
+				t.Fatalf("NotifyError calls=%d want %d (errors=%v)", got, tc.wantReports, errs)
+			}
+			if tc.wantReports == 1 {
+				reportedMu.Lock()
+				firstErr := reported[0]
+				reportedMu.Unlock()
+				if !errors.Is(firstErr, tc.err) {
+					t.Fatalf("NotifyError[0]=%v want %v", firstErr, tc.err)
+				}
 			}
 			publicStats := d.Stats()
 			if got := publicStats["treedb.bg_vacuum.last_retry_reason"]; got != tc.wantRetryReason {
@@ -1861,10 +1880,17 @@ func TestBackgroundIndexVacuumPermanentProbeErrorReportedOncePerState(t *testing
 	if runtime.GOOS == "windows" {
 		t.Skip("online vacuum not supported on windows")
 	}
-	var reports atomic.Int64
+	var (
+		reports    atomic.Int64
+		reportedMu sync.Mutex
+		reported   []error
+	)
 	d := openBackgroundVacuumTestDB(t, Options{
 		BackgroundIndexVacuumInterval: -1,
-		NotifyError: func(error) {
+		NotifyError: func(err error) {
+			reportedMu.Lock()
+			reported = append(reported, err)
+			reportedMu.Unlock()
 			reports.Add(1)
 		},
 	})
@@ -1883,7 +1909,16 @@ func TestBackgroundIndexVacuumPermanentProbeErrorReportedOncePerState(t *testing
 		t.Fatalf("unchanged-state trigger probes=%d want 1", got)
 	}
 	if got := reports.Load(); got != 1 {
-		t.Fatalf("unchanged-state NotifyError calls=%d want 1", got)
+		reportedMu.Lock()
+		errs := append([]error(nil), reported...)
+		reportedMu.Unlock()
+		t.Fatalf("unchanged-state NotifyError calls=%d want 1 (errors=%v)", got, errs)
+	}
+	reportedMu.Lock()
+	firstErr := reported[0]
+	reportedMu.Unlock()
+	if !errors.Is(firstErr, probeErr) {
+		t.Fatalf("unchanged-state NotifyError[0]=%v want %v", firstErr, probeErr)
 	}
 	stats := d.bgVac.Stats()
 	if stats.PermanentFailuresTotal != 1 || stats.LastOutcome != backgroundIndexVacuumOutcomeUnchanged || stats.LastErr != probeErr.Error() {
@@ -1901,7 +1936,16 @@ func TestBackgroundIndexVacuumPermanentProbeErrorReportedOncePerState(t *testing
 		t.Fatalf("changed-state trigger probes=%d want 2", got)
 	}
 	if got := reports.Load(); got != 2 {
-		t.Fatalf("changed-state NotifyError calls=%d want 2", got)
+		reportedMu.Lock()
+		errs := append([]error(nil), reported...)
+		reportedMu.Unlock()
+		t.Fatalf("changed-state NotifyError calls=%d want 2 (errors=%v)", got, errs)
+	}
+	reportedMu.Lock()
+	secondErr := reported[1]
+	reportedMu.Unlock()
+	if !errors.Is(secondErr, probeErr) {
+		t.Fatalf("changed-state NotifyError[1]=%v want %v", secondErr, probeErr)
 	}
 }
 
@@ -2153,6 +2197,14 @@ func openBackgroundVacuumTestDB(tb testing.TB, opts Options) *DB {
 	tb.Helper()
 	if opts.Dir == "" {
 		opts.Dir = tb.TempDir()
+		if runtime.GOOS != "windows" {
+			// Go's tb.TempDir creates per-test subdirs under the process umask;
+			// under Linux default umask 0002 the subdir is 0775 (group-writable),
+			// causing Open's warnInsecureDir to emit an extra NotifyError.
+			if err := os.Chmod(opts.Dir, 0o700); err != nil {
+				tb.Fatalf("chmod temp dir: %v", err)
+			}
+		}
 	}
 	if opts.BackgroundIndexVacuumInterval == 0 {
 		opts.BackgroundIndexVacuumInterval = -1

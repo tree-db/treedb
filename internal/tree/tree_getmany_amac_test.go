@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -810,11 +809,10 @@ func BenchmarkTreeGetManyAMAC_1M(b *testing.B) {
 			}
 
 			// Parallel random GetManyView at batch sizes 16, 32 (paired scalar vs amac).
-			procs := runtime.GOMAXPROCS(0)
 			for _, bs := range []int{16, 32} {
 				batches := makeKeyPool(bs, false)
 				for _, mode := range modes {
-					b.Run(fmt.Sprintf("View_random_%dT_batch_%d/%s", procs, bs, mode.name), func(b *testing.B) {
+					b.Run(fmt.Sprintf("View_random_parallel_batch_%d/%s", bs, mode.name), func(b *testing.B) {
 						amacDisabledForTest = mode.disableAMAC
 						defer func() { amacDisabledForTest = false }()
 						var seq atomic.Uint64

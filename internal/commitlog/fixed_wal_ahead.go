@@ -953,7 +953,8 @@ func (j *CommandJournal) takeFixedWALAheadLocked(plan fixedWALSizePlan) (*fixedW
 	} else {
 		currentMismatch = j.writer.fixed == nil || slot.identity != j.writer.fixed.identity || slot.capacity != j.writer.fixed.capacity
 	}
-	fastPreallocMismatch := slot.fastPrealloc && !j.writer.fixedRelaxedRotation && !j.writer.allowFixedOnAPFS
+	relaxedCheckpointRotation := j.writer.fixedRotationReason == fixedWALForcedRotation && j.sawRelaxedAppend && !j.sawDurableAppend
+	fastPreallocMismatch := slot.fastPrealloc && !j.writer.fixedRelaxedRotation && !j.writer.allowFixedOnAPFS && !relaxedCheckpointRotation
 	if slot.cancelled || slot.claimed || slot.done || slot.reason != j.writer.fixedRotationReason ||
 		slot.generation != j.fixedAheadGeneration || slot.sequence != j.segmentSeq || slot.namespace != j.namespaceGeneration ||
 		slot.budget != j.writer.fixedBudget || slot.target != j.segmentTargetBytes || currentMismatch || fastPreallocMismatch ||

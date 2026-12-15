@@ -217,3 +217,91 @@ func TestDurableAheadReserve_PreservesFullZeroFill(t *testing.T) {
 		t.Fatalf("durable ahead-reserve wrote only %d bytes, want full zero-fill >= %d", got, fixedWALDefaultCapacity)
 	}
 }
+
+func TestRelaxedCheckpointReserve_AdoptedByExplicitRotation(t *testing.T) {
+	if !FixedWALCreationSupported() {
+		t.Skip("fixed creation unsupported")
+	}
+	dir := t.TempDir()
+	j, err := OpenCommandJournal(dir, CommandJournalOptions{
+		SegmentTargetBytes: 64 << 20,
+		AllowFixedOnAPFS:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = j.Close() }()
+	if j.writer.fixed == nil {
+		t.Skip("filesystem does not use fixed WAL containers")
+	}
+
+	// Simulate non-APFS (AllowFixedOnAPFS: false) relaxed-only journal so the
+	// fastPreallocMismatch predicate is exercised on all platforms including macOS.
+	j.mu.Lock()
+	j.writer.allowFixedOnAPFS = false
+	j.mu.Unlock()
+
+	relaxedFrame := fixedWALLifecycleFrame(t, 4<<10)
+	relaxedFrame.Version = CommandFrameVersionV2
+	relaxedFrame.DurabilityClass = CommandDurabilityRelaxed
+	if _, err := j.AppendCommand(relaxedFrame); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.PrepareFixedWALCheckpointReserve(); err != nil {
+		t.Fatal(err)
+	}
+	aheadWait(t, j, func(s *fixedWALAheadSlot) bool {
+		return s != nil && s.reason == fixedWALForcedRotation && s.fastPrealloc && s.ready
+	})
+
+	if err := j.RotateActiveSegment(true); err != nil {
+		t.Fatal(err)
+	}
+	snap := j.writer.fixedRotation.snapshot()
+	if snap.AheadMismatches != 0 {
+		t.Fatalf("relaxed-only checkpoint rotation rejected fastPrealloc reserve: aheadMismatches=%d", snap.AheadMismatches)
+	}
+	if snap.AheadClaims < 1 {
+		t.Fatalf("relaxed-only checkpoint rotation did not adopt fastPrealloc reserve: aheadClaims=%d", snap.AheadClaims)
+	}
+
+	// Once a durable append arrives on a non-APFS journal, a fastPrealloc
+	// checkpoint reserve must be cancelled/rejected instead of adopted.
+	dir2 := t.TempDir()
+	j2, err := OpenCommandJournal(dir2, CommandJournalOptions{
+		SegmentTargetBytes: 64 << 20,
+		AllowFixedOnAPFS:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = j2.Close() }()
+	j2.mu.Lock()
+	j2.writer.allowFixedOnAPFS = false
+	j2.mu.Unlock()
+	if _, err := j2.AppendCommand(relaxedFrame); err != nil {
+		t.Fatal(err)
+	}
+	if err := j2.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j2.PrepareFixedWALCheckpointReserve(); err != nil {
+		t.Fatal(err)
+	}
+	aheadWait(t, j2, func(s *fixedWALAheadSlot) bool {
+		return s != nil && s.reason == fixedWALForcedRotation && s.fastPrealloc && s.ready
+	})
+	durableFrame := fixedWALLifecycleFrame(t, 4<<10)
+	if _, err := j2.AppendCommand(durableFrame); err != nil {
+		t.Fatal(err)
+	}
+	j2.mu.Lock()
+	afterDurableSlot := j2.fixedAhead
+	j2.mu.Unlock()
+	if afterDurableSlot != nil && afterDurableSlot.fastPrealloc && !afterDurableSlot.cancelled {
+		t.Fatal("expected durable append to cancel pending fastPrealloc ahead reserve")
+	}
+}

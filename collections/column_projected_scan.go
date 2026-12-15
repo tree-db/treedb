@@ -70,6 +70,8 @@ type ProjectedColumnSlice struct {
 	DictCodes     []int64
 	DictAllASCII  bool     // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
 	DictValidUTF8 bool     // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
+	DictImmutable bool     // true ONLY when DictArena and DictOffsets point directly into an immutable columnBlockCachedDict (never worker-reused scratch buffers), guaranteeing callers may retain read-only references to (DictArena, DictOffsets) across batches for the lifetime of the scan without copying string bytes
+	DictSorted    bool     // true when dictionary entries [0..N-1] are verified lexicographically non-decreasing (bytes.Compare(dict[i-1], dict[i]) <= 0 for all i)
 	DictRuneLens  []uint32 // read-only per-code UTF-8 rune lengths when PopulateDictRuneLens && DictValidUTF8 && !DictAllASCII
 	DictHashes    []uint64 // read-only per-code XXH3-64 hashes (empty string = xxh3.Hash(nil) = 0x2d06800538d394c2) when PopulateDictHashes is true
 	Valid         []bool

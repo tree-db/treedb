@@ -3,12 +3,13 @@ package db
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 var ErrValueLogAppenderUnavailable = errors.New("value-log appender unavailable")
@@ -69,6 +70,15 @@ type ValueLogRecordReader interface {
 type ValueLogExternalRefFlusher interface {
 	FlushValueLogExternalRefs(fileIDs []uint32, sync bool) error
 }
+
+// ValueLogBoundedWorkerAppender is an optional appender extension that bounds
+// the number of concurrent value-log lanes/workers used for a single append
+// batch (e.g. background pre-spilling).
+type ValueLogBoundedWorkerAppender interface {
+	AppendValuesWithMaxWorkers(values [][]byte, maxWorkers int) ([]page.ValuePtr, error)
+}
+
+var _ NativePreSpillBackend = (*DB)(nil)
 
 type valueLogAppenderHolder struct {
 	appender ValueLogAppender
@@ -150,6 +160,139 @@ func (db *DB) AppendValueLogValues(values [][]byte) ([]page.ValuePtr, error) {
 		db.protectPendingValueLogAppendPtrs(ptrs)
 		return nil
 	})
+}
+
+// AppendValueLogValuesWithFilePin appends values through the configured
+// persistent value-log appender with an optional worker concurrency cap and
+// pins each unique referenced value-log FileID in an isolated pre-spill GC pin
+// map until ReleaseValueLogFilePins is called.
+func (db *DB) AppendValueLogValuesWithFilePin(values [][]byte, maxWorkers int) ([]page.ValuePtr, []uint32, error) {
+	if len(values) == 0 {
+		return nil, nil, nil
+	}
+	if db == nil {
+		return nil, nil, ErrClosed
+	}
+	appender := db.currentValueLogAppender()
+	if appender == nil {
+		return nil, nil, ErrValueLogAppenderUnavailable
+	}
+	db.publishPrepareMu.RLock()
+	defer db.publishPrepareMu.RUnlock()
+	if err := durabilitycut.EmitBasic(durabilitycut.BeforeDependencyAppend, durabilitycut.ResourceValueLog, db.dir); err != nil {
+		return nil, nil, err
+	}
+	var (
+		ptrs []page.ValuePtr
+		err  error
+	)
+	if maxWorkers > 0 {
+		if bounded, ok := appender.(ValueLogBoundedWorkerAppender); ok {
+			ptrs, err = bounded.AppendValuesWithMaxWorkers(values, maxWorkers)
+		} else {
+			ptrs, err = appender.AppendValues(values)
+		}
+	} else {
+		ptrs, err = appender.AppendValues(values)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := db.emitValueLogDependencyAppend(ptrs); err != nil {
+		return nil, nil, err
+	}
+	if len(ptrs) != len(values) {
+		return nil, nil, fmt.Errorf("treedb: value-log appender returned %d ptrs for %d values", len(ptrs), len(values))
+	}
+	pinnedFileIDs := make([]uint32, 0, 4)
+	var seenLarge map[uint32]struct{}
+	for i, ptr := range ptrs {
+		if ptr.FileID == 0 || !page.IsValueLogFileID(ptr.FileID) {
+			return nil, nil, fmt.Errorf("treedb: value-log appender returned invalid file id %d at index %d", ptr.FileID, i)
+		}
+		if seenLarge != nil {
+			if _, ok := seenLarge[ptr.FileID]; ok {
+				continue
+			}
+			seenLarge[ptr.FileID] = struct{}{}
+			pinnedFileIDs = append(pinnedFileIDs, ptr.FileID)
+			continue
+		}
+		dup := false
+		for _, existing := range pinnedFileIDs {
+			if existing == ptr.FileID {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		pinnedFileIDs = append(pinnedFileIDs, ptr.FileID)
+		if len(pinnedFileIDs) == 8 {
+			seenLarge = make(map[uint32]struct{}, 16)
+			for _, fid := range pinnedFileIDs {
+				seenLarge[fid] = struct{}{}
+			}
+		}
+	}
+	if len(pinnedFileIDs) > 0 {
+		db.pendingValueLogAppendMu.Lock()
+		if db.pendingValueLogPreSpillFileIDRefs == nil {
+			db.pendingValueLogPreSpillFileIDRefs = make(map[uint32]int, len(pinnedFileIDs))
+		}
+		for _, fid := range pinnedFileIDs {
+			db.pendingValueLogPreSpillFileIDRefs[fid]++
+		}
+		db.pendingValueLogAppendMu.Unlock()
+	}
+	return ptrs, pinnedFileIDs, nil
+}
+
+// ReleaseValueLogFilePins releases isolated pre-spill GC file-ID pins acquired
+// by AppendValueLogValuesWithFilePin.
+func (db *DB) ReleaseValueLogFilePins(fileIDs []uint32) {
+	if db == nil || len(fileIDs) == 0 {
+		return
+	}
+	db.pendingValueLogAppendMu.Lock()
+	defer db.pendingValueLogAppendMu.Unlock()
+	if len(db.pendingValueLogPreSpillFileIDRefs) == 0 {
+		return
+	}
+	for _, fid := range fileIDs {
+		if fid == 0 || !page.IsValueLogFileID(fid) {
+			continue
+		}
+		refs := db.pendingValueLogPreSpillFileIDRefs[fid]
+		if refs <= 1 {
+			delete(db.pendingValueLogPreSpillFileIDRefs, fid)
+		} else {
+			db.pendingValueLogPreSpillFileIDRefs[fid] = refs - 1
+		}
+	}
+	if len(db.pendingValueLogPreSpillFileIDRefs) == 0 {
+		db.pendingValueLogPreSpillFileIDRefs = nil
+	}
+}
+
+// NativePreSpillInlineThreshold returns the maximum inline value length for key
+// matching BuildNativeOrderedRootColdScan. Values strictly longer than this
+// threshold will be spilled to the value log.
+func (db *DB) NativePreSpillInlineThreshold(key []byte) int {
+	if db == nil {
+		return 0
+	}
+	const maxInlineBase = page.PageSize - node.NodeHeaderSize - node.DirectoryEntrySize - 7 - page.EntryRevisionSize
+	threshold := max(0, maxInlineBase-len(key))
+	inlineLimit := db.InlineThreshold()
+	if len(db.valueLogDomainThresholds) > 0 {
+		inlineLimit = ResolveInlineThresholdForKey(inlineLimit, key, db.valueLogDomainThresholds)
+	}
+	if inlineLimit < threshold {
+		threshold = inlineLimit
+	}
+	return threshold
 }
 
 func (db *DB) appendValueLogValuesWithProtect(values [][]byte, protect func([]page.ValuePtr) error) ([]page.ValuePtr, error) {
@@ -510,11 +653,15 @@ func (db *DB) pendingValueLogAppendFileIDs() map[uint32]struct{} {
 	}
 	db.pendingValueLogAppendMu.Lock()
 	defer db.pendingValueLogAppendMu.Unlock()
-	if len(db.pendingValueLogAppendFileIDRefs) == 0 {
+	total := len(db.pendingValueLogAppendFileIDRefs) + len(db.pendingValueLogPreSpillFileIDRefs)
+	if total == 0 {
 		return nil
 	}
-	out := make(map[uint32]struct{}, len(db.pendingValueLogAppendFileIDRefs))
+	out := make(map[uint32]struct{}, total)
 	for fileID := range db.pendingValueLogAppendFileIDRefs {
+		out[fileID] = struct{}{}
+	}
+	for fileID := range db.pendingValueLogPreSpillFileIDRefs {
 		out[fileID] = struct{}{}
 	}
 	return out

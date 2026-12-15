@@ -313,23 +313,24 @@ type DB struct {
 	// valueLogPublicationMu prevents snapshots and RefreshValueLogSet from
 	// observing segments while maintenance is promoting/registering them before
 	// the root/meta publication that makes them authoritative.
-	valueLogPublicationMu           sync.RWMutex
-	pendingValueLogAppendMu         sync.Mutex
-	pendingValueLogAppendFileIDRefs map[uint32]int
-	pendingValueLogAppendPtrRefs    map[page.ValuePtr]int
-	updateLocks                     keyupdate.Locks
-	maintenanceMu                   sync.Mutex
-	stableIndexCaptures             atomic.Int64
-	durableCandidateIndexCaptures   atomic.Int64
-	combineMu                       sync.Mutex
-	combineCond                     *sync.Cond
-	combineActive                   bool
-	combineClosing                  bool
-	combineLeaderActive             bool
-	combineQueueCap                 int
-	combineQueue                    []*commitCombineReq
-	combineQueueHead                int
-	vacuumInProgress                atomic.Bool
+	valueLogPublicationMu             sync.RWMutex
+	pendingValueLogAppendMu           sync.Mutex
+	pendingValueLogAppendFileIDRefs   map[uint32]int
+	pendingValueLogPreSpillFileIDRefs map[uint32]int
+	pendingValueLogAppendPtrRefs      map[page.ValuePtr]int
+	updateLocks                       keyupdate.Locks
+	maintenanceMu                     sync.Mutex
+	stableIndexCaptures               atomic.Int64
+	durableCandidateIndexCaptures     atomic.Int64
+	combineMu                         sync.Mutex
+	combineCond                       *sync.Cond
+	combineActive                     bool
+	combineClosing                    bool
+	combineLeaderActive               bool
+	combineQueueCap                   int
+	combineQueue                      []*commitCombineReq
+	combineQueueHead                  int
+	vacuumInProgress                  atomic.Bool
 	// initializedThisOpen distinguishes a new index from a recovered index
 	// with an unusable alternate slot. Immutable after Open.
 	initializedThisOpen bool

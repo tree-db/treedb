@@ -2716,6 +2716,14 @@ type radixLocalPreAgg struct {
 	gen      uint8
 	count    int
 
+	// Direct-addressed 16-byte flat table for plan.useFlatI64Table()
+	// (radixShapeInt64 + countStarOnly). count == 0 marks an empty slot;
+	// NULL keys are tracked separately in flatNullCount.
+	flatI64          []radixFlatI64Slot
+	flatMask         uint64
+	flatNonNullCount int
+	flatNullCount    uint64
+
 	entI64        []radixEntryI64
 	entPair       []radixEntryI64Pair
 	entI64Dict    []radixLocalEntryI64Dict
@@ -2738,6 +2746,9 @@ type radixLocalPreAgg struct {
 var radixLocalPreAggPool sync.Pool
 
 func (p *radixGroupByPlan) localPreAggBytes(buckets, maxEntries int) int64 {
+	if p.useFlatI64Table() {
+		return int64(buckets) * radixFlatI64SlotBytes
+	}
 	n := int64(buckets) * 4 // slotMeta (2B) + slots (2B)
 	switch p.shape {
 	case radixShapeInt64:
@@ -2790,6 +2801,8 @@ func acquireRadixLocalPreAgg(plan *radixGroupByPlan, sem NullSemantics, budget i
 	lp.earlyCheck = min(radixLocalPreAggEarlyCheck, maxEntries/2)
 	lp.mask = uint64(buckets - 1)
 	lp.count = 0
+	lp.flatNonNullCount = 0
+	lp.flatNullCount = 0
 	lp.windowRows = 0
 	lp.earlyChecked = false
 	lp.bypassLeft = 0
@@ -2799,6 +2812,18 @@ func acquireRadixLocalPreAgg(plan *radixGroupByPlan, sem NullSemantics, budget i
 	lp.nearUniqueStrikes = 0
 	lp.lowHitStrikes = 0
 	lp.disabled = false
+
+	if plan.useFlatI64Table() {
+		if cap(lp.flatI64) < buckets {
+			lp.flatI64 = make([]radixFlatI64Slot, buckets)
+		} else {
+			lp.flatI64 = lp.flatI64[:buckets]
+			clear(lp.flatI64)
+		}
+		lp.flatMask = uint64(buckets - 1)
+		return lp
+	}
+	lp.flatMask = 0
 
 	if cap(lp.slotMeta) < buckets || cap(lp.slots) < buckets {
 		lp.slotMeta = make([]uint16, buckets)
@@ -2856,11 +2881,12 @@ func releaseRadixLocalPreAgg(lp *radixLocalPreAgg) {
 	if lp == nil {
 		return
 	}
-	if lp.disabled && cap(lp.slotMeta) == 0 {
+	if lp.disabled && cap(lp.slotMeta) == 0 && cap(lp.flatI64) == 0 {
 		return
 	}
 	totalCap := int64(cap(lp.slotMeta))*2 +
 		int64(cap(lp.slots))*2 +
+		int64(cap(lp.flatI64))*radixFlatI64SlotBytes +
 		int64(cap(lp.counts))*8 +
 		int64(cap(lp.aggs))*radixAggStateBytes +
 		int64(cap(lp.entI64))*radixEntryI64Bytes +
@@ -2872,6 +2898,8 @@ func releaseRadixLocalPreAgg(lp *radixLocalPreAgg) {
 	}
 	lp.plan = nil
 	lp.count = 0
+	lp.flatNonNullCount = 0
+	lp.flatNullCount = 0
 	lp.windowRows = 0
 	radixLocalPreAggPool.Put(lp)
 }
@@ -2887,10 +2915,48 @@ func (lp *radixLocalPreAgg) advanceEpoch(wantBuckets int) {
 }
 
 func (lp *radixLocalPreAgg) resetWindow() {
-	lp.advanceEpoch(lp.buckets)
+	if lp.plan != nil && lp.plan.useFlatI64Table() {
+		if lp.flatNonNullCount > 0 {
+			clear(lp.flatI64)
+		}
+		lp.flatNonNullCount = 0
+		lp.flatNullCount = 0
+	} else {
+		lp.advanceEpoch(lp.buckets)
+	}
 	lp.count = 0
 	lp.windowRows = 0
 	lp.earlyChecked = false
+}
+
+func (lp *radixLocalPreAgg) addFlatI64(k int64, isNull bool, delta uint64) bool {
+	if isNull {
+		wasEmpty := lp.flatNullCount == 0
+		lp.flatNullCount += delta
+		if wasEmpty {
+			lp.count++
+			return true
+		}
+		return false
+	}
+	tbl := lp.flatI64
+	mask := lp.flatMask
+	slot := fmix64(uint64(k)) & mask
+	for {
+		s := &tbl[slot]
+		if s.count == 0 {
+			s.key = k
+			s.count = delta
+			lp.flatNonNullCount++
+			lp.count++
+			return true
+		}
+		if s.key == k {
+			s.count += delta
+			return false
+		}
+		slot = (slot + 1) & mask
+	}
 }
 
 func (lp *radixLocalPreAgg) findOrInsertI64(k int64, isNull uint8) (idx int, isNew bool) {
@@ -3045,6 +3111,63 @@ func (w *radixPhase1Worker) flushLocalPreAggCrossPart(
 
 	switch plan.shape {
 	case radixShapeInt64:
+		if plan.useFlatI64Table() {
+			if lp.flatNonNullCount > 0 {
+				tbl := lp.flatI64
+				rem := lp.flatNonNullCount
+				for i := range tbl {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					s := tbl[i]
+					if s.count == 0 {
+						continue
+					}
+					h := fmix64(uint64(s.key))
+					partIdx := int(h >> shift)
+					b := bufs[partIdx]
+					n := len(b)
+					if n+24 <= cap(b) {
+						b = b[:n+24]
+					} else {
+						var err error
+						b, n, err = w.reserveBufSlow(partIdx, 24, store)
+						if err != nil {
+							return err
+						}
+					}
+					writeRadixRec3U64(b, n, packRadixHdr(h, preFlag), uint64(s.key), s.count)
+					bufs[partIdx] = b
+					counts[partIdx]++
+					rem--
+					if rem == 0 {
+						break
+					}
+				}
+			}
+			if lp.flatNullCount > 0 {
+				h := radixHashInt64(0, true, 0)
+				partIdx := int(h >> shift)
+				b := bufs[partIdx]
+				n := len(b)
+				if n+24 <= cap(b) {
+					b = b[:n+24]
+				} else {
+					var err error
+					b, n, err = w.reserveBufSlow(partIdx, 24, store)
+					if err != nil {
+						return err
+					}
+				}
+				writeRadixRec3U64(b, n, packRadixHdr(h, 1|preFlag), 0, lp.flatNullCount)
+				bufs[partIdx] = b
+				counts[partIdx]++
+			}
+			lp.resetWindow()
+			return nil
+		}
 		for i := 0; i < lp.count; i++ {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -10768,6 +10891,265 @@ func prepareExtractLUT(c *collections.ProjectedColumnSlice, field extractFieldKi
 	return true
 }
 
+func (w *radixPhase1Worker) handleFlatI64PreAggNewKey(
+	ctx context.Context,
+	store *radixSpillStore,
+	shift uint,
+) (bailed bool, flushed bool, err error) {
+	lp := w.localPreAgg
+	if !lp.earlyChecked && lp.count == lp.earlyCheck {
+		lp.earlyChecked = true
+		nearUnique := lp.windowRows*20 < lp.count*21
+		// Require >= 11.1% hit rate (>= 1.125x reduction) at earlyCheck so
+		// 12–25% duplicate streams stay pre-aggregated while near-unique
+		// streams (< 4.8% hit rate) fast-bail immediately.
+		lowHitRate := nearUnique || lp.windowRows*8 < lp.count*9
+		if lowHitRate {
+			if ferr := w.flushLocalPreAggCrossPart(ctx, store, shift); ferr != nil {
+				return false, false, ferr
+			}
+			lp.lowHitStrikes++
+			if nearUnique {
+				lp.nearUniqueStrikes++
+			} else {
+				lp.nearUniqueStrikes = 0
+			}
+			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+				lp.disabled = true
+			}
+			if !lp.disabled {
+				lp.bypassLeft = lp.bypassStep
+				lp.bypassStep = min(lp.bypassStep*2, radixLocalPreAggBypassMax)
+			}
+			return true, true, nil
+		}
+		lp.nearUniqueStrikes = 0
+	}
+	if lp.count == lp.maxEntries {
+		nearUnique := lp.windowRows*20 < lp.maxEntries*21
+		// Require >= 12.5% hit rate (>= 1.143x cardinality reduction) at full
+		// table flush while preserving fast-bail for near-unique streams.
+		lowHitRate := nearUnique || lp.windowRows*7 < lp.maxEntries*8
+		if ferr := w.flushLocalPreAggCrossPart(ctx, store, shift); ferr != nil {
+			return false, false, ferr
+		}
+		if lowHitRate {
+			lp.lowHitStrikes++
+			if nearUnique {
+				lp.nearUniqueStrikes++
+			} else {
+				lp.nearUniqueStrikes = 0
+			}
+			if lp.nearUniqueStrikes >= radixLocalPreAggNearUniqueStrikes || lp.lowHitStrikes >= radixLocalPreAggLowHitStrikes {
+				lp.disabled = true
+			}
+			if !lp.disabled {
+				lp.bypassLeft = lp.bypassStep
+				lp.bypassStep = min(lp.bypassStep*2, radixLocalPreAggBypassMax)
+			}
+			return true, true, nil
+		}
+		lp.nearUniqueStrikes = 0
+		lp.lowHitStrikes = 0
+		lp.bypassStep = radixLocalPreAggBypassInit
+		return false, true, nil
+	}
+	return false, false, nil
+}
+
+func (cp *CompiledPlan) tryLocalPreAggDenseFlatI64(
+	ctx context.Context,
+	vals []int64,
+	batchRows int,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	filtered bool,
+	matched []int,
+) (done bool, startRow int, remMatched []int, err error) {
+	n := batchRows
+	if filtered {
+		n = len(matched)
+	}
+	if n == 0 {
+		return true, 0, nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, 0, nil, err
+	}
+
+	lp := w.localPreAgg
+	tbl := lp.flatI64
+	tblBase := unsafe.Pointer(unsafe.SliceData(tbl))
+	mask := lp.flatMask
+	const slotSize = unsafe.Sizeof(radixFlatI64Slot{})
+
+	earlyCheck := lp.earlyCheck
+	maxEntries := lp.maxEntries
+	nonNullCount := lp.flatNonNullCount
+	count := lp.count
+	windowRows := lp.windowRows
+	earlyChecked := lp.earlyChecked
+
+	var prevKey int64
+	var prevCount uint64 = 1
+
+	if filtered {
+		prevKey = vals[matched[0]]
+		for blk := 1; blk < n; {
+			if blk > 1 {
+				if err := ctx.Err(); err != nil {
+					return false, 0, nil, err
+				}
+			}
+			blkEnd := min(blk+4096, n)
+			_ = matched[blkEnd-1]
+			for iter := blk; iter < blkEnd; iter++ {
+				k0 := vals[matched[iter]]
+				if k0 == prevKey {
+					prevCount++
+					continue
+				}
+				slot := fmix64(uint64(prevKey)) & mask
+				isNew := false
+				for {
+					s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+					c := s.count
+					if c == 0 {
+						s.key = prevKey
+						s.count = prevCount
+						nonNullCount++
+						count++
+						isNew = true
+						break
+					}
+					if s.key == prevKey {
+						s.count = c + prevCount
+						break
+					}
+					slot = (slot + 1) & mask
+				}
+				windowRows += int(prevCount)
+				if isNew && ((!earlyChecked && count == earlyCheck) || count == maxEntries) {
+					lp.flatNonNullCount = nonNullCount
+					lp.count = count
+					lp.windowRows = windowRows
+					lp.earlyChecked = earlyChecked
+					bailed, flushed, herr := w.handleFlatI64PreAggNewKey(ctx, store, shift)
+					if herr != nil {
+						return false, 0, nil, herr
+					}
+					if bailed {
+						return false, 0, matched[iter:], nil
+					}
+					earlyChecked = lp.earlyChecked
+					if flushed {
+						nonNullCount = 0
+						count = 0
+						windowRows = 0
+					}
+				}
+				prevKey = k0
+				prevCount = 1
+			}
+			blk = blkEnd
+		}
+	} else {
+		vals = vals[:n]
+		prevKey = vals[0]
+		for blk := 1; blk < n; {
+			if blk > 1 {
+				if err := ctx.Err(); err != nil {
+					return false, 0, nil, err
+				}
+			}
+			blkEnd := min(blk+4096, n)
+			_ = vals[blkEnd-1]
+			for iter := blk; iter < blkEnd; iter++ {
+				k0 := vals[iter]
+				if k0 == prevKey {
+					prevCount++
+					continue
+				}
+				slot := fmix64(uint64(prevKey)) & mask
+				isNew := false
+				for {
+					s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+					c := s.count
+					if c == 0 {
+						s.key = prevKey
+						s.count = prevCount
+						nonNullCount++
+						count++
+						isNew = true
+						break
+					}
+					if s.key == prevKey {
+						s.count = c + prevCount
+						break
+					}
+					slot = (slot + 1) & mask
+				}
+				windowRows += int(prevCount)
+				if isNew && ((!earlyChecked && count == earlyCheck) || count == maxEntries) {
+					lp.flatNonNullCount = nonNullCount
+					lp.count = count
+					lp.windowRows = windowRows
+					lp.earlyChecked = earlyChecked
+					bailed, flushed, herr := w.handleFlatI64PreAggNewKey(ctx, store, shift)
+					if herr != nil {
+						return false, 0, nil, herr
+					}
+					if bailed {
+						return false, iter, nil, nil
+					}
+					earlyChecked = lp.earlyChecked
+					if flushed {
+						nonNullCount = 0
+						count = 0
+						windowRows = 0
+					}
+				}
+				prevKey = k0
+				prevCount = 1
+			}
+			blk = blkEnd
+		}
+	}
+
+	// Flush the final coalesced run into flatI64.
+	slot := fmix64(uint64(prevKey)) & mask
+	isNew := false
+	for {
+		s := (*radixFlatI64Slot)(unsafe.Add(tblBase, uintptr(slot)*slotSize))
+		c := s.count
+		if c == 0 {
+			s.key = prevKey
+			s.count = prevCount
+			nonNullCount++
+			count++
+			isNew = true
+			break
+		}
+		if s.key == prevKey {
+			s.count = c + prevCount
+			break
+		}
+		slot = (slot + 1) & mask
+	}
+	windowRows += int(prevCount)
+	lp.flatNonNullCount = nonNullCount
+	lp.count = count
+	lp.windowRows = windowRows
+	lp.earlyChecked = earlyChecked
+	if isNew && ((!earlyChecked && count == earlyCheck) || count == maxEntries) {
+		if _, _, herr := w.handleFlatI64PreAggNewKey(ctx, store, shift); herr != nil {
+			return false, 0, nil, herr
+		}
+	}
+	return true, 0, nil, nil
+}
+
 func (cp *CompiledPlan) tryLocalPreAggBatch(
 	ctx context.Context,
 	plan *radixGroupByPlan,
@@ -10829,6 +11211,14 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		}
 	}
 
+	useFlatI64 := plan.useFlatI64Table()
+	if useFlatI64 && !plan.intKeys[0].isExtract && batch.Visible == nil {
+		kc := &batch.Columns[plan.intKeys[0].colSlot]
+		if kc.Valid == nil && kc.Missing == nil && (filtered || len(kc.Int64s) >= batch.Rows) {
+			return cp.tryLocalPreAggDenseFlatI64(ctx, kc.Int64s, batch.Rows, w, store, shift, filtered, matched)
+		}
+	}
+
 	var hk0, hk1 radixHoistedIntKey
 	if plan.numIntKeys >= 1 {
 		hk0 = hoistRadixIntKey(&batch.Columns[plan.intKeys[0].colSlot], plan.intKeys[0], hasExtLUT[0], w.extractVals[0], w.extractNull[0])
@@ -10880,12 +11270,16 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 		switch shape {
 		case radixShapeInt64:
 			k0, isNull := hk0.read(r)
-			var nm uint8
-			if isNull {
-				nm = 1
-				k0 = 0
+			if useFlatI64 {
+				isNew = lp.addFlatI64(k0, isNull, 1)
+			} else {
+				var nm uint8
+				if isNull {
+					nm = 1
+					k0 = 0
+				}
+				idx, isNew = lp.findOrInsertI64(k0, nm)
 			}
-			idx, isNew = lp.findOrInsertI64(k0, nm)
 		case radixShapeInt64Pair:
 			k0, n0 := hk0.read(r)
 			k1, n1 := hk1.read(r)
@@ -10938,19 +11332,21 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 			idx, isNew = lp.findOrInsertI64I64Dict(k0, k1, code, nm)
 		}
 
-		if countStarOnly {
-			if isNew {
-				lp.counts[idx] = 1
-			} else {
-				lp.counts[idx]++
+		if !useFlatI64 {
+			if countStarOnly {
+				if isNew {
+					lp.counts[idx] = 1
+				} else {
+					lp.counts[idx]++
+				}
+			} else if numAggs > 0 {
+				base := idx * numAggs
+				dst := lp.aggs[base : base+numAggs]
+				if isNew {
+					clear(dst)
+				}
+				accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
 			}
-		} else if numAggs > 0 {
-			base := idx * numAggs
-			dst := lp.aggs[base : base+numAggs]
-			if isNew {
-				clear(dst)
-			}
-			accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
 		}
 
 		lp.windowRows++

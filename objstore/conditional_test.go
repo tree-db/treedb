@@ -1,0 +1,2232 @@
+package objstore_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/objstore"
+)
+
+// s3MockServer provides an in-memory S3-compatible HTTP handler supporting
+// conditional PUTs (If-None-Match: * -> 412, If-Match: <etag> -> 412/404),
+// GET, HEAD, DELETE, and ListObjectsV2.
+type s3MockObject struct {
+	data         []byte
+	etag         string
+	contentType  string
+	lastModified time.Time
+}
+
+type s3MockServer struct {
+	mu               sync.Mutex
+	objects          map[string]s3MockObject
+	conflictOnExists bool // return 409 instead of 412 on If-None-Match conflict
+	conflictBody     string
+	nowFn            func() time.Time
+	lastPutHeaders   http.Header
+	lastPutBodyLen   int64
+}
+
+func newS3MockServer() *s3MockServer {
+	return &s3MockServer{
+		objects: make(map[string]s3MockObject),
+		nowFn:   func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (s *s3MockServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimPrefix(r.URL.Path, "/")
+	switch r.Method {
+	case http.MethodPut:
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sum := sha256.Sum256(body)
+		newETag := `"` + hex.EncodeToString(sum[:]) + `"`
+
+		s.mu.Lock()
+		s.lastPutHeaders = r.Header.Clone()
+		s.lastPutBodyLen = int64(len(body))
+		existing, exists := s.objects[key]
+
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == "*" {
+			if exists {
+				status := http.StatusPreconditionFailed
+				conflictBody := ""
+				if s.conflictOnExists {
+					status = http.StatusConflict
+					conflictBody = s.conflictBody
+				}
+				s.mu.Unlock()
+				w.WriteHeader(status)
+				if conflictBody != "" {
+					_, _ = w.Write([]byte(conflictBody))
+				}
+				return
+			}
+		}
+		if im := strings.TrimSpace(r.Header.Get("If-Match")); im != "" {
+			if !exists {
+				s.mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if existing.etag != im {
+				s.mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+		}
+
+		s.objects[key] = s3MockObject{
+			data:         body,
+			etag:         newETag,
+			contentType:  r.Header.Get("Content-Type"),
+			lastModified: s.nowFn().UTC(),
+		}
+		s.mu.Unlock()
+
+		w.Header().Set("ETag", newETag)
+		w.WriteHeader(http.StatusOK)
+
+	case http.MethodGet:
+		s.mu.Lock()
+		obj, exists := s.objects[key]
+		s.mu.Unlock()
+		if !exists {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("ETag", obj.etag)
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(obj.data)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(obj.data)
+
+	case http.MethodHead:
+		s.mu.Lock()
+		obj, exists := s.objects[key]
+		s.mu.Unlock()
+		if !exists {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("ETag", obj.etag)
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(obj.data)))
+		w.WriteHeader(http.StatusOK)
+
+	case http.MethodDelete:
+		s.mu.Lock()
+		delete(s.objects, key)
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func runConditionalBackendSuite(t *testing.T, name string, b objstore.Backend, cb objstore.ConditionalBackend) {
+	t.Helper()
+	ctx := context.Background()
+
+	// 1. Validation: PutIfMatch rejects empty and wildcard expectedETag.
+	if _, err := cb.PutIfMatch(ctx, "validate/k", []byte("x"), "text/plain", ""); err == nil || errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("%s: expected validation error (not ErrPreconditionFailed) for empty expectedETag, got %v", name, err)
+	}
+	if _, err := cb.PutIfMatch(ctx, "validate/k", []byte("x"), "text/plain", "   "); err == nil || errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("%s: expected validation error for whitespace expectedETag, got %v", name, err)
+	}
+	if _, err := cb.PutIfMatch(ctx, "validate/k", []byte("x"), "text/plain", "*"); err == nil || errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("%s: expected validation error for wildcard expectedETag, got %v", name, err)
+	}
+
+	// 2. PutIfMatch on missing key returns ErrPreconditionFailed.
+	if _, err := cb.PutIfMatch(ctx, "missing/k", []byte("v1"), "text/plain", `"nonexistent"`); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("%s: PutIfMatch on missing key err=%v, want ErrPreconditionFailed", name, err)
+	}
+
+	// 3. Same-size rapid sequential PutIfMatch must produce distinct ETags and fence stale ETag.
+	etag1, err := cb.PutIfAbsent(ctx, "cas/seq", []byte("payload-0001"), "text/plain")
+	if err != nil {
+		t.Fatalf("%s: PutIfAbsent: %v", name, err)
+	}
+	if etag1 == "" {
+		t.Fatalf("%s: PutIfAbsent returned empty ETag", name)
+	}
+	// Duplicate PutIfAbsent fails with ErrPreconditionFailed.
+	if _, err := cb.PutIfAbsent(ctx, "cas/seq", []byte("payload-0002"), "text/plain"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("%s: second PutIfAbsent err=%v, want ErrPreconditionFailed", name, err)
+	}
+	// Update with identical length payload in same timestamp tick.
+	etag2, err := cb.PutIfMatch(ctx, "cas/seq", []byte("payload-0002"), "text/plain", etag1)
+	if err != nil {
+		t.Fatalf("%s: PutIfMatch valid etag1: %v", name, err)
+	}
+	if etag2 == "" || etag2 == etag1 {
+		t.Fatalf("%s: expected distinct non-empty ETag on same-size update: etag1=%q etag2=%q", name, etag1, etag2)
+	}
+	// Stale writer using etag1 must fail with ErrPreconditionFailed!
+	if _, err := cb.PutIfMatch(ctx, "cas/seq", []byte("payload-0003"), "text/plain", etag1); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("%s: stale PutIfMatch err=%v, want ErrPreconditionFailed", name, err)
+	}
+	got, err := b.Get(ctx, "cas/seq")
+	if err != nil || string(got) != "payload-0002" {
+		t.Fatalf("%s: Get after stale PutIfMatch got=%q err=%v, want payload-0002", name, got, err)
+	}
+
+	// 4. 32-goroutine concurrent PutIfAbsent race: strictly 1 winner, 31 ErrPreconditionFailed.
+	const workers = 32
+	startAbsent := make(chan struct{})
+	var (
+		wgAbsent     sync.WaitGroup
+		absentWins   atomic.Int64
+		absentFails  atomic.Int64
+		winnerVal    string
+		winnerETag   string
+		winnerMu     sync.Mutex
+		unexpectedCh = make(chan error, workers)
+	)
+	for i := 0; i < workers; i++ {
+		wgAbsent.Add(1)
+		go func(id int) {
+			defer wgAbsent.Done()
+			<-startAbsent
+			val := fmt.Sprintf("creator-%02d", id)
+			etag, err := cb.PutIfAbsent(ctx, "race/create", []byte(val), "text/plain")
+			if err == nil {
+				absentWins.Add(1)
+				winnerMu.Lock()
+				winnerVal = val
+				winnerETag = etag
+				winnerMu.Unlock()
+				return
+			}
+			if errors.Is(err, objstore.ErrPreconditionFailed) {
+				absentFails.Add(1)
+				return
+			}
+			unexpectedCh <- fmt.Errorf("worker %d unexpected PutIfAbsent err: %v", id, err)
+		}(i)
+	}
+	close(startAbsent)
+	wgAbsent.Wait()
+	close(unexpectedCh)
+	for err := range unexpectedCh {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if absentWins.Load() != 1 || absentFails.Load() != workers-1 {
+		t.Fatalf("%s: 32-goroutine PutIfAbsent wins=%d fails=%d, want 1 and %d", name, absentWins.Load(), absentFails.Load(), workers-1)
+	}
+	gotWinner, err := b.Get(ctx, "race/create")
+	if err != nil || string(gotWinner) != winnerVal {
+		t.Fatalf("%s: stored winner=%q err=%v, want %q", name, gotWinner, err, winnerVal)
+	}
+
+	// 5. 32-goroutine concurrent PutIfMatch race across 5 CAS rounds: strictly 1 winner per round.
+	currentETag := winnerETag
+	for round := 0; round < 5; round++ {
+		startMatch := make(chan struct{})
+		var (
+			wgMatch    sync.WaitGroup
+			matchWins  atomic.Int64
+			matchFails atomic.Int64
+			nextETag   string
+			nextVal    string
+			roundMu    sync.Mutex
+			roundErrCh = make(chan error, workers)
+		)
+		for i := 0; i < workers; i++ {
+			wgMatch.Add(1)
+			go func(id int) {
+				defer wgMatch.Done()
+				<-startMatch
+				val := fmt.Sprintf("round-%02d-writer-%02d", round, id)
+				etag, err := cb.PutIfMatch(ctx, "race/create", []byte(val), "text/plain", currentETag)
+				if err == nil {
+					matchWins.Add(1)
+					roundMu.Lock()
+					nextETag = etag
+					nextVal = val
+					roundMu.Unlock()
+					return
+				}
+				if errors.Is(err, objstore.ErrPreconditionFailed) {
+					matchFails.Add(1)
+					return
+				}
+				roundErrCh <- fmt.Errorf("round %d worker %d unexpected PutIfMatch err: %v", round, id, err)
+			}(i)
+		}
+		close(startMatch)
+		wgMatch.Wait()
+		close(roundErrCh)
+		for err := range roundErrCh {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if matchWins.Load() != 1 || matchFails.Load() != workers-1 {
+			t.Fatalf("%s: round %d 32-goroutine PutIfMatch wins=%d fails=%d, want 1 and %d", name, round, matchWins.Load(), matchFails.Load(), workers-1)
+		}
+		if nextETag == "" || nextETag == currentETag {
+			t.Fatalf("%s: round %d ETag did not advance: old=%q new=%q", name, round, currentETag, nextETag)
+		}
+		gotRound, err := b.Get(ctx, "race/create")
+		if err != nil || string(gotRound) != nextVal {
+			t.Fatalf("%s: round %d stored=%q err=%v, want %q", name, round, gotRound, err, nextVal)
+		}
+		currentETag = nextETag
+	}
+}
+
+func TestConditionalCAS_32GoroutineRace_MemoryFSHTTPFailover(t *testing.T) {
+	t.Run("MemoryBackend", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		runConditionalBackendSuite(t, "MemoryBackend", mb, mb)
+	})
+
+	t.Run("FSBackend", func(t *testing.T) {
+		fb, err := objstore.NewFSBackend(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		runConditionalBackendSuite(t, "FSBackend", fb, fb)
+	})
+
+	t.Run("HTTPBackend_S3Mock412", func(t *testing.T) {
+		mock := newS3MockServer()
+		srv := httptest.NewServer(mock)
+		defer srv.Close()
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		runConditionalBackendSuite(t, "HTTPBackend", hb, hb)
+	})
+
+	t.Run("HTTPBackend_409ConflictOnlyConditionalRequestConflictMapped", func(t *testing.T) {
+		mock := newS3MockServer()
+		mock.conflictOnExists = true
+		mock.conflictBody = `<?xml version="1.0" encoding="UTF-8"?><Error><Code>ConditionalRequestConflict</Code><Message>conflict</Message></Error>`
+		srv := httptest.NewServer(mock)
+		defer srv.Close()
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		ctx := context.Background()
+		if _, err := hb.PutIfAbsent(ctx, "k409", []byte("v1"), "text/plain"); err != nil {
+			t.Fatalf("first PutIfAbsent: %v", err)
+		}
+		if _, err := hb.PutIfAbsent(ctx, "k409", []byte("v2"), "text/plain"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Fatalf("S3 ConditionalRequestConflict 409 err=%v, want ErrPreconditionFailed", err)
+		}
+
+		// Arbitrary non-S3 proxy 409 must NOT be mapped to ErrPreconditionFailed.
+		mock.mu.Lock()
+		mock.conflictBody = "proxy conflict"
+		mock.mu.Unlock()
+		if _, err := hb.PutIfAbsent(ctx, "k409", []byte("v3"), "text/plain"); err == nil || errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Fatalf("arbitrary proxy 409 err=%v, want non-ErrPreconditionFailed error", err)
+		}
+	})
+
+	t.Run("FSBackend_SameMTimeSameSizeConsecutiveCAS", func(t *testing.T) {
+		root := t.TempDir()
+		fb, err := objstore.NewFSBackend(root)
+		if err != nil {
+			t.Fatalf("NewFSBackend: %v", err)
+		}
+		ctx := context.Background()
+		fixedTS := time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC)
+
+		etag1, err := fb.PutIfAbsent(ctx, "cas/fixed-mtime", []byte("value-AAAA"), "text/plain")
+		if err != nil {
+			t.Fatalf("PutIfAbsent: %v", err)
+		}
+		fullPath := filepath.Join(root, "cas", "fixed-mtime")
+		if err := os.Chtimes(fullPath, fixedTS, fixedTS); err != nil {
+			t.Fatalf("Chtimes #1: %v", err)
+		}
+		// Update with exact same size and pin identical mtime: ETag must still be strictly distinct.
+		etag2, err := fb.PutIfMatch(ctx, "cas/fixed-mtime", []byte("value-BBBB"), "text/plain", etag1)
+		if err != nil {
+			t.Fatalf("PutIfMatch #1: %v", err)
+		}
+		if err := os.Chtimes(fullPath, fixedTS, fixedTS); err != nil {
+			t.Fatalf("Chtimes #2: %v", err)
+		}
+		if etag2 == etag1 {
+			t.Fatalf("same-size same-mtime update collided on ETag %q", etag1)
+		}
+		// Stale contender holding etag1 must fail with ErrPreconditionFailed.
+		if _, err := fb.PutIfMatch(ctx, "cas/fixed-mtime", []byte("value-CCCC"), "text/plain", etag1); !errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Fatalf("stale contender err=%v want ErrPreconditionFailed", err)
+		}
+		// Unquoted strong ETag matches; weak ETag W/"..." is rejected for CAS.
+		unquoted2 := strings.Trim(etag2, `"`)
+		if _, err := fb.PutIfMatch(ctx, "cas/fixed-mtime", []byte("value-DDDD"), "text/plain", "W/"+etag2); !errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Fatalf("weak ETag err=%v want ErrPreconditionFailed", err)
+		}
+		etag3, err := fb.PutIfMatch(ctx, "cas/fixed-mtime", []byte("value-DDDD"), "text/plain", unquoted2)
+		if err != nil || !strings.HasPrefix(etag3, `"`) || !strings.HasSuffix(etag3, `"`) {
+			t.Fatalf("PutIfMatch unquoted strong ETag: etag3=%q err=%v", etag3, err)
+		}
+	})
+
+	t.Run("FailoverBackend", func(t *testing.T) {
+		primary := objstore.NewMemoryBackend()
+		fallback := objstore.NewMemoryBackend()
+		fb, err := objstore.NewFailoverBackend(primary, fallback, objstore.FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend: %v", err)
+		}
+		runConditionalBackendSuite(t, "FailoverBackend", fb, fb)
+
+		// ErrPreconditionFailed on primary must NEVER trip circuit or write to fallback.
+		ctx := context.Background()
+		if _, err := fb.PutIfAbsent(ctx, "race/create", []byte("conflict"), "text/plain"); !errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Fatalf("expected ErrPreconditionFailed, got %v", err)
+		}
+		if st := fb.Stats(); st.CircuitOpen || st.CircuitTrips != 0 || st.PrimaryErrors != 0 {
+			t.Fatalf("ErrPreconditionFailed must not trip circuit: %+v", st)
+		}
+		if _, err := fallback.Stat(ctx, "race/create"); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("conditional writes must not mirror to fallback, Stat err=%v", err)
+		}
+
+		// Delete and PutReader also delegate to primary.
+		etag, err := fb.PutReader(ctx, "stream/k", strings.NewReader("streamed-via-failover"), 21, "text/plain")
+		if err != nil || etag == "" {
+			t.Fatalf("Failover PutReader: etag=%q err=%v", etag, err)
+		}
+		if err := fb.Delete(ctx, "stream/k"); err != nil {
+			t.Fatalf("Failover Delete: %v", err)
+		}
+		if _, err := primary.Stat(ctx, "stream/k"); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("primary Stat after Delete: err=%v want ErrNotFound", err)
+		}
+
+		// Minimal primary lacking optional interfaces returns errors.ErrUnsupported.
+		minimal := &minimalOnlyBackend{Backend: objstore.NewMemoryBackend()}
+		fbMin, err := objstore.NewFailoverBackend(minimal, minimal, objstore.FailoverOptions{})
+		if err != nil {
+			t.Fatalf("NewFailoverBackend minimal: %v", err)
+		}
+		if _, err := fbMin.PutIfAbsent(ctx, "k", []byte("v"), ""); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("minimal PutIfAbsent err=%v want ErrUnsupported", err)
+		}
+		if _, err := fbMin.PutIfMatch(ctx, "k", []byte("v"), "", `"e"`); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("minimal PutIfMatch err=%v want ErrUnsupported", err)
+		}
+		if _, err := fbMin.PutReader(ctx, "k", nil, 0, ""); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("minimal PutReader err=%v want ErrUnsupported", err)
+		}
+		if err := fbMin.Delete(ctx, "k"); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("minimal Delete err=%v want ErrUnsupported", err)
+		}
+		if _, err := fbMin.List(ctx, "", "", 10); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("minimal List err=%v want ErrUnsupported", err)
+		}
+	})
+}
+
+func TestMemoryBackend_DefensiveCopiesAndRangeVerification(t *testing.T) {
+	ctx := context.Background()
+	mb := objstore.NewMemoryBackend()
+
+	orig := []byte("0123456789abcdef-immutable-memory-object")
+	input := bytes.Clone(orig)
+	etag, err := mb.PutIfAbsent(ctx, "obj/a.bin", input, "application/octet-stream")
+	if err != nil {
+		t.Fatalf("PutIfAbsent: %v", err)
+	}
+	wantETag := `"` + testSHA256(orig) + `"`
+	if etag != wantETag {
+		t.Fatalf("ETag=%q want %q", etag, wantETag)
+	}
+
+	// Mutating input slice must not mutate stored bytes.
+	input[0] = 'X'
+	got, err := mb.Get(ctx, "obj/a.bin")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !bytes.Equal(got, orig) {
+		t.Fatalf("input mutation leaked into MemoryBackend: got %q", got)
+	}
+
+	// Mutating returned Get slice must not mutate stored bytes.
+	got[1] = 'Y'
+	gotAgain, err := mb.Get(ctx, "obj/a.bin")
+	if err != nil {
+		t.Fatalf("Get #2: %v", err)
+	}
+	if !bytes.Equal(gotAgain, orig) {
+		t.Fatalf("output mutation leaked into MemoryBackend: got %q", gotAgain)
+	}
+
+	// GetRangeVerified checks size and ETag and returns defensive copy.
+	rr, err := mb.GetRangeVerified(ctx, "obj/a.bin", 4, 8, int64(len(orig)), wantETag)
+	if err != nil {
+		t.Fatalf("GetRangeVerified: %v", err)
+	}
+	if string(rr.Data) != "456789ab" || rr.TotalSize != int64(len(orig)) || rr.ETag != wantETag {
+		t.Fatalf("unexpected RangeResponse: %+v", rr)
+	}
+	rr.Data[0] = 'Z'
+	rr2, err := mb.GetRange(ctx, "obj/a.bin", 4, 8)
+	if err != nil || string(rr2) != "456789ab" {
+		t.Fatalf("range output mutation leaked: got %q err=%v", rr2, err)
+	}
+
+	if _, err := mb.GetRangeVerified(ctx, "obj/a.bin", 0, 4, int64(len(orig))+1, wantETag); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("size mismatch err=%v want ErrRemoteSnapshotStale", err)
+	}
+	if _, err := mb.GetRangeVerified(ctx, "obj/a.bin", 0, 4, int64(len(orig)), `"wrong"`); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("etag mismatch err=%v want ErrRemoteSnapshotStale", err)
+	}
+	if _, err := mb.GetRangeVerified(ctx, "obj/missing.bin", 0, 4, 10, ""); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("missing verified range err=%v want ErrRemoteSnapshotStale", err)
+	}
+	if _, err := mb.GetRangeVerified(ctx, "obj/missing.bin", 0, 4, -1, ""); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("missing unverified range err=%v want ErrNotFound", err)
+	}
+
+	// Overflow-safe int64 clipping: offset > 0 with length = math.MaxInt64 must
+	// never wrap negative or panic on MemoryBackend, FSBackend, or HTTPBackend.
+	maxRR, err := mb.GetRangeVerified(ctx, "obj/a.bin", 1, math.MaxInt64, int64(len(orig)), wantETag)
+	if err != nil || !bytes.Equal(maxRR.Data, orig[1:]) {
+		t.Fatalf("MemoryBackend GetRangeVerified(1, MaxInt64): err=%v len=%d want %d", err, len(maxRR.Data), len(orig)-1)
+	}
+	fsOverflow, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend overflow: %v", err)
+	}
+	if err := fsOverflow.Put(ctx, "obj/a.bin", orig, "application/octet-stream"); err != nil {
+		t.Fatalf("FSBackend Put overflow: %v", err)
+	}
+	fsMaxRR, err := fsOverflow.GetRangeVerified(ctx, "obj/a.bin", 1, math.MaxInt64, int64(len(orig)), wantETag)
+	if err != nil || !bytes.Equal(fsMaxRR.Data, orig[1:]) {
+		t.Fatalf("FSBackend GetRangeVerified(1, MaxInt64): err=%v len=%d want %d", err, len(fsMaxRR.Data), len(orig)-1)
+	}
+	var httpCalls atomic.Int32
+	var recordedRange string
+	overflowClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			recordedRange = req.Header.Get("Range")
+			body := orig[1:]
+			hdr := make(http.Header)
+			hdr.Set("Content-Range", fmt.Sprintf("bytes 1-%d/%d", len(orig)-1, len(orig)))
+			hdr.Set("ETag", wantETag)
+			return &http.Response{
+				StatusCode:    http.StatusPartialContent,
+				Header:        hdr,
+				ContentLength: int64(len(body)),
+				Body:          io.NopCloser(bytes.NewReader(body)),
+				Request:       req,
+			}, nil
+		}),
+	}
+	hbOverflow := objstore.NewHTTPBackend("http://example.invalid", overflowClient, nil)
+	if _, err := hbOverflow.GetRangeVerified(ctx, "obj/a.bin", 2, math.MaxInt64, -1, ""); err == nil || !strings.Contains(err.Error(), "overflow") {
+		t.Fatalf("expected HTTPBackend.GetRangeVerified(2, MaxInt64) range overflow error, got %v", err)
+	}
+	if got := httpCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP requests on range overflow, got %d", got)
+	}
+	httpMaxRR, err := hbOverflow.GetRangeVerified(ctx, "obj/a.bin", 1, math.MaxInt64, int64(len(orig)), wantETag)
+	if err != nil || !bytes.Equal(httpMaxRR.Data, orig[1:]) {
+		t.Fatalf("HTTPBackend GetRangeVerified(1, MaxInt64) control failed: err=%v len=%d", err, len(httpMaxRR.Data))
+	}
+	if got := httpCalls.Load(); got != 1 || recordedRange != "bytes=1-9223372036854775807" {
+		t.Fatalf("control HTTP range request mismatch: calls=%d Range=%q", got, recordedRange)
+	}
+
+	// PutReader with explicit size, zero-size nil reader, negative size error, and short-read error.
+	if _, err := mb.PutReader(ctx, "obj/r1", strings.NewReader("hello-reader"), 12, "text/plain"); err != nil {
+		t.Fatalf("PutReader sized: %v", err)
+	}
+	if _, err := mb.PutReader(ctx, "obj/empty", nil, 0, "text/plain"); err != nil {
+		t.Fatalf("PutReader nil+zero: %v", err)
+	}
+	if _, err := mb.PutReader(ctx, "obj/neg", strings.NewReader("nope"), -1, "text/plain"); err == nil {
+		t.Fatal("expected error for negative PutReader size")
+	}
+	if _, err := mb.PutReader(ctx, "obj/nilnonzero", nil, 4, "text/plain"); err == nil {
+		t.Fatal("expected error for nil reader with non-zero size")
+	}
+	if _, err := mb.PutReader(ctx, "obj/short", strings.NewReader("tiny"), 100, "text/plain"); err == nil {
+		t.Fatal("expected error for short PutReader stream")
+	}
+
+	// Idempotent Delete.
+	if err := mb.Delete(ctx, "obj/a.bin"); err != nil {
+		t.Fatalf("Delete existing: %v", err)
+	}
+	if err := mb.Delete(ctx, "obj/a.bin"); err != nil {
+		t.Fatalf("Delete missing idempotent: %v", err)
+	}
+}
+
+type nonSeekableReader struct {
+	r io.Reader
+}
+
+func (n nonSeekableReader) Read(p []byte) (int, error) {
+	return n.r.Read(p)
+}
+
+// syntheticReadSeeker simulates an arbitrary-size seekable + ReaderAt stream
+// without allocating a backing byte slice of that size in memory.
+type syntheticReadSeeker struct {
+	size int64
+	pos  int64
+}
+
+func (s *syntheticReadSeeker) Read(p []byte) (int, error) {
+	if s.pos >= s.size {
+		return 0, io.EOF
+	}
+	rem := s.size - s.pos
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	for i := range p {
+		p[i] = byte((s.pos + int64(i)) & 0xff)
+	}
+	s.pos += int64(len(p))
+	return len(p), nil
+}
+
+func (s *syntheticReadSeeker) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
+	if off >= s.size {
+		return 0, io.EOF
+	}
+	rem := s.size - off
+	want := int64(len(p))
+	var err error
+	if want > rem {
+		p = p[:rem]
+		err = io.EOF
+	}
+	for i := range p {
+		p[i] = byte((off + int64(i)) & 0xff)
+	}
+	return len(p), err
+}
+
+func (s *syntheticReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = s.pos + offset
+	case io.SeekEnd:
+		next = s.size + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative seek position")
+	}
+	s.pos = next
+	return next, nil
+}
+
+// seekOnlyReader implements io.ReadSeeker without io.ReaderAt so tests can
+// verify PutReader never installs an unsynchronized rewinding GetBody.
+type seekOnlyReader struct {
+	data []byte
+	pos  int64
+}
+
+func (s *seekOnlyReader) Read(p []byte) (int, error) {
+	if s.pos >= int64(len(s.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data[s.pos:])
+	s.pos += int64(n)
+	return n, nil
+}
+
+func (s *seekOnlyReader) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = s.pos + offset
+	case io.SeekEnd:
+		next = int64(len(s.data)) + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative seek position")
+	}
+	s.pos = next
+	return next, nil
+}
+
+func TestSigV4Transport_ConditionalHeadersAndStreamingPutReader(t *testing.T) {
+	fixedTime := time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC)
+
+	// 1. Verify if-match and if-none-match are included in SignedHeaders AND alter signature.
+	signHeader := func(hdrName, hdrVal string) (auth string) {
+		rt := &objstore.SigV4Transport{
+			Config: objstore.SigV4Config{
+				AccessKeyID:     "AKIA_COND",
+				SecretAccessKey: "SECRET_COND",
+				Region:          "us-east-1",
+				Now:             func() time.Time { return fixedTime },
+			},
+			Base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				auth = req.Header.Get("Authorization")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}),
+		}
+		req, err := http.NewRequest(http.MethodPut, "https://bucket.s3.amazonaws.com/prefix/manifest.json", bytes.NewReader([]byte(`{"ok":true}`)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdrName != "" {
+			req.Header.Set(hdrName, hdrVal)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		_ = resp.Body.Close()
+		return auth
+	}
+
+	authNone := signHeader("", "")
+	authINM := signHeader("If-None-Match", "*")
+	authIM1 := signHeader("If-Match", `"etag-1"`)
+	authIM2 := signHeader("If-Match", `"etag-2"`)
+
+	if !strings.Contains(authINM, "SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date") {
+		t.Fatalf("If-None-Match missing from SignedHeaders: %s", authINM)
+	}
+	if !strings.Contains(authIM1, "SignedHeaders=host;if-match;x-amz-content-sha256;x-amz-date") {
+		t.Fatalf("If-Match missing from SignedHeaders: %s", authIM1)
+	}
+	if authINM == authNone || authIM1 == authNone || authIM1 == authIM2 {
+		t.Fatalf("conditional headers must cryptographically alter SigV4 signature:\nnone=%s\ninm =%s\nim1 =%s\nim2 =%s", authNone, authINM, authIM1, authIM2)
+	}
+
+	// 2. Verify HTTPBackend.PutReader through SigV4Transport for:
+	//    (a) non-seekable reader -> UNSIGNED-PAYLOAD + exact Content-Length
+	//    (b) seekable reader <= 16 MiB -> computed SHA-256 hex
+	//    (c) seekable reader > 16 MiB -> UNSIGNED-PAYLOAD without heap buffering
+	var (
+		mu         sync.Mutex
+		seenSHA    string
+		seenAuth   string
+		seenCL     int64
+		seenBytes  int64
+		seenExpect []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		seenSHA = r.Header.Get("X-Amz-Content-Sha256")
+		seenAuth = r.Header.Get("Authorization")
+		seenCL = r.ContentLength
+		seenBytes = n
+		mu.Unlock()
+		w.Header().Set("ETag", `"stream-etag"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	backend, err := objstore.NewS3SigV4Backend(srv.URL, objstore.SigV4Config{
+		AccessKeyID:     "AKIA_STREAM",
+		SecretAccessKey: "SECRET_STREAM",
+		Region:          "us-east-1",
+		Now:             func() time.Time { return fixedTime },
+	}, srv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3SigV4Backend: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// (a) Non-seekable stream -> UNSIGNED-PAYLOAD.
+	nonSeekPayload := bytes.Repeat([]byte("stream-chunk-"), 1024)
+	etag, err := backend.PutReader(ctx, "stream/nonseek.bin", nonSeekableReader{r: bytes.NewReader(nonSeekPayload)}, int64(len(nonSeekPayload)), "application/octet-stream")
+	if err != nil || etag != `"stream-etag"` {
+		t.Fatalf("non-seekable PutReader: etag=%q err=%v", etag, err)
+	}
+	mu.Lock()
+	if seenSHA != "UNSIGNED-PAYLOAD" || seenCL != int64(len(nonSeekPayload)) || seenBytes != int64(len(nonSeekPayload)) {
+		mu.Unlock()
+		t.Fatalf("non-seekable PutReader saw sha=%q cl=%d bytes=%d", seenSHA, seenCL, seenBytes)
+	}
+	if !strings.Contains(seenAuth, "x-amz-content-sha256") {
+		mu.Unlock()
+		t.Fatalf("non-seekable PutReader auth missing x-amz-content-sha256: %q", seenAuth)
+	}
+	mu.Unlock()
+
+	// (b) Seekable stream <= 16 MiB -> strict SHA-256 hex.
+	seekPayload := []byte("strict-sigv4-seekable-payload-bytes")
+	seenExpect = seekPayload
+	wantSHA := testSHA256(seenExpect)
+	etag, err = backend.PutReader(ctx, "stream/seeksmall.bin", bytes.NewReader(seekPayload), int64(len(seekPayload)), "application/octet-stream")
+	if err != nil || etag != `"stream-etag"` {
+		t.Fatalf("small seekable PutReader: etag=%q err=%v", etag, err)
+	}
+	mu.Lock()
+	if seenSHA != wantSHA || seenCL != int64(len(seekPayload)) || seenBytes != int64(len(seekPayload)) {
+		mu.Unlock()
+		t.Fatalf("small seekable PutReader saw sha=%q (want %q) cl=%d bytes=%d", seenSHA, wantSHA, seenCL, seenBytes)
+	}
+	mu.Unlock()
+
+	// (c) Large seekable stream (> 16 MiB) -> UNSIGNED-PAYLOAD without buffering 17 MiB in heap.
+	const largeSize int64 = (16 << 20) + 4096
+	etag, err = backend.PutReader(ctx, "stream/seeklarge.bin", &syntheticReadSeeker{size: largeSize}, largeSize, "application/octet-stream")
+	if err != nil || etag != `"stream-etag"` {
+		t.Fatalf("large seekable PutReader: etag=%q err=%v", etag, err)
+	}
+	mu.Lock()
+	if seenSHA != "UNSIGNED-PAYLOAD" || seenCL != largeSize || seenBytes != largeSize {
+		mu.Unlock()
+		t.Fatalf("large seekable PutReader saw sha=%q cl=%d bytes=%d want %d", seenSHA, seenCL, seenBytes, largeSize)
+	}
+	mu.Unlock()
+
+	// (d) Validation: negative size fails closed; nil reader with size==0 succeeds; nil reader with size>0 fails.
+	if _, err := backend.PutReader(ctx, "stream/neg.bin", strings.NewReader("x"), -1, "application/octet-stream"); err == nil {
+		t.Fatal("expected HTTPBackend.PutReader to fail closed on size < 0")
+	}
+	if _, err := backend.PutReader(ctx, "stream/nil-nonzero.bin", nil, 5, "application/octet-stream"); err == nil {
+		t.Fatal("expected HTTPBackend.PutReader to fail on nil reader with size > 0")
+	}
+	if etag, err := backend.PutReader(ctx, "stream/empty.bin", nil, 0, "application/octet-stream"); err != nil || etag != `"stream-etag"` {
+		t.Fatalf("HTTPBackend.PutReader nil+zero: etag=%q err=%v", etag, err)
+	}
+
+	// (e) FSBackend.PutReader also streams accurately and enforces size >= 0.
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	if _, err := fsb.PutReader(ctx, "stream/fs-neg.bin", strings.NewReader("x"), -1, ""); err == nil {
+		t.Fatal("expected FSBackend.PutReader to fail closed on size < 0")
+	}
+	if _, err := fsb.PutReader(ctx, "stream/fs-empty.bin", nil, 0, ""); err != nil {
+		t.Fatalf("FSBackend.PutReader nil+zero: %v", err)
+	}
+	fsETag, err := fsb.PutReader(ctx, "stream/fs.bin", nonSeekableReader{r: bytes.NewReader(seekPayload)}, int64(len(seekPayload)), "application/octet-stream")
+	if err != nil || fsETag != `"`+wantSHA+`"` {
+		t.Fatalf("FSBackend.PutReader: etag=%q (want %q) err=%v", fsETag, `"`+wantSHA+`"`, err)
+	}
+	fsGot, err := fsb.Get(ctx, "stream/fs.bin")
+	if err != nil || !bytes.Equal(fsGot, seekPayload) {
+		t.Fatalf("FSBackend.Get after PutReader: got=%q err=%v", fsGot, err)
+	}
+
+	// (f) True zero-buffering proof via io.Pipe through SigV4Transport:
+	// writer blocks chunk 2 until the HTTP server reads chunk 1 from r.Body.
+	// If SigV4Transport or PutReader buffered the whole stream before sending,
+	// this would deadlock until context timeout!
+	chunk1 := bytes.Repeat([]byte("A"), 32<<10)
+	chunk2 := bytes.Repeat([]byte("B"), 32<<10)
+	firstChunkReceived := make(chan struct{})
+	var pipeSeenSHA string
+	pipeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pipeSeenSHA = r.Header.Get("X-Amz-Content-Sha256")
+		buf := make([]byte, len(chunk1))
+		if _, err := io.ReadFull(r.Body, buf); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		close(firstChunkReceived)
+		rest, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(buf, chunk1) || !bytes.Equal(rest, chunk2) {
+			http.Error(w, "body mismatch", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("ETag", `"pipe-etag"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer pipeSrv.Close()
+
+	pipeBackend, err := objstore.NewS3SigV4Backend(pipeSrv.URL, objstore.SigV4Config{
+		AccessKeyID:     "AKIA_PIPE",
+		SecretAccessKey: "SECRET_PIPE",
+		Region:          "us-east-1",
+		Now:             func() time.Time { return fixedTime },
+	}, pipeSrv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3SigV4Backend pipe: %v", err)
+	}
+	pr, pw := io.Pipe()
+	pipeCtx, pipeCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer pipeCancel()
+	go func() {
+		if _, err := pw.Write(chunk1); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		select {
+		case <-firstChunkReceived:
+		case <-pipeCtx.Done():
+			_ = pw.CloseWithError(pipeCtx.Err())
+			return
+		}
+		if _, err := pw.Write(chunk2); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_ = pw.Close()
+	}()
+	pipeETag, err := pipeBackend.PutReader(pipeCtx, "stream/pipe.bin", pr, int64(len(chunk1)+len(chunk2)), "application/octet-stream")
+	if err != nil || pipeETag != `"pipe-etag"` || pipeSeenSHA != "UNSIGNED-PAYLOAD" {
+		t.Fatalf("SigV4 io.Pipe streaming failed: etag=%q sha=%q err=%v", pipeETag, pipeSeenSHA, err)
+	}
+}
+
+func TestS3Express_ConditionalHeadersAndUnsignedPayloadPreservedAcross403Retry(t *testing.T) {
+	baseNow := time.Date(2026, 12, 15, 7, 10, 0, 0, time.UTC)
+
+	type recordedAttempt struct {
+		token        string
+		auth         string
+		ifNoneMatch  string
+		ifMatch      string
+		contentSHA   string
+		bodyLen      int64
+		bodySnapshot string
+	}
+
+	var (
+		mu          sync.Mutex
+		createCalls int
+		activeToken string
+		objects     = make(map[string]s3MockObject)
+		attempts    []recordedAttempt
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.Query().Has("session") {
+			mu.Lock()
+			createCalls++
+			tok := fmt.Sprintf("express-tok-%d", createCalls)
+			activeToken = tok
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<CreateSessionResult><Credentials>
+<AccessKeyId>ASIA_EXP_%d</AccessKeyId>
+<SecretAccessKey>SECRET_EXP_%d</SecretAccessKey>
+<SessionToken>%s</SessionToken>
+<Expiration>%s</Expiration>
+</Credentials></CreateSessionResult>`, createCalls, createCalls, tok, baseNow.Add(5*time.Minute).Format(time.RFC3339))
+			return
+		}
+
+		body, _ := io.ReadAll(r.Body)
+		tok := r.Header.Get("x-amz-s3session-token")
+
+		mu.Lock()
+		snap := ""
+		if len(body) <= 128 {
+			snap = string(body)
+		}
+		attempts = append(attempts, recordedAttempt{
+			token:        tok,
+			auth:         r.Header.Get("Authorization"),
+			ifNoneMatch:  r.Header.Get("If-None-Match"),
+			ifMatch:      r.Header.Get("If-Match"),
+			contentSHA:   r.Header.Get("X-Amz-Content-Sha256"),
+			bodyLen:      int64(len(body)),
+			bodySnapshot: snap,
+		})
+		wantTok := activeToken
+		mu.Unlock()
+
+		if tok != wantTok {
+			http.Error(w, "session revoked", http.StatusForbidden)
+			return
+		}
+
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		if r.Method == http.MethodPut {
+			sum := sha256.Sum256(body)
+			newETag := `"` + hex.EncodeToString(sum[:]) + `"`
+			mu.Lock()
+			existing, exists := objects[key]
+			if r.Header.Get("If-None-Match") == "*" && exists {
+				mu.Unlock()
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			if im := r.Header.Get("If-Match"); im != "" {
+				if !exists {
+					mu.Unlock()
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if existing.etag != im {
+					mu.Unlock()
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			objects[key] = s3MockObject{data: body, etag: newETag}
+			mu.Unlock()
+			w.Header().Set("ETag", newETag)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	defer srv.Close()
+
+	backend, err := objstore.NewS3ExpressBackend(objstore.S3ExpressConfig{
+		Bucket:          "my-bucket--usw2-az1--x-s3",
+		Region:          "us-west-2",
+		AccessKeyID:     "AKIA_IAM",
+		SecretAccessKey: "SECRET_IAM",
+		EndpointURL:     srv.URL,
+		Now:             func() time.Time { return baseNow },
+	}, srv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3ExpressBackend: %v", err)
+	}
+
+	ctx := context.Background()
+	// Prime session 1.
+	if err := backend.Put(ctx, "prime", []byte("ok"), "text/plain"); err != nil {
+		t.Fatalf("prime Put: %v", err)
+	}
+
+	// 1. Revoke session -> PutIfAbsent must replay with If-None-Match: * preserved and signed!
+	mu.Lock()
+	activeToken = "revoked-1"
+	attempts = nil
+	mu.Unlock()
+
+	etag1, err := backend.PutIfAbsent(ctx, "cas/express.json", []byte(`{"gen":1}`), "application/json")
+	if err != nil {
+		t.Fatalf("S3Express PutIfAbsent across 403 failed: %v", err)
+	}
+	mu.Lock()
+	if len(attempts) != 2 {
+		mu.Unlock()
+		t.Fatalf("PutIfAbsent attempts=%d want 2", len(attempts))
+	}
+	for i, a := range attempts {
+		if a.ifNoneMatch != "*" || !strings.Contains(a.auth, "if-none-match") {
+			mu.Unlock()
+			t.Fatalf("PutIfAbsent attempt %d lost If-None-Match or signature: %+v", i, a)
+		}
+		if a.bodySnapshot != `{"gen":1}` {
+			mu.Unlock()
+			t.Fatalf("PutIfAbsent attempt %d body=%q", i, a.bodySnapshot)
+		}
+	}
+	mu.Unlock()
+
+	// 2. Revoke session -> PutIfMatch must replay with If-Match: <etag1> preserved and signed!
+	mu.Lock()
+	activeToken = "revoked-2"
+	attempts = nil
+	mu.Unlock()
+
+	etag2, err := backend.PutIfMatch(ctx, "cas/express.json", []byte(`{"gen":2}`), "application/json", etag1)
+	if err != nil || etag2 == "" || etag2 == etag1 {
+		t.Fatalf("S3Express PutIfMatch across 403 failed: etag2=%q err=%v", etag2, err)
+	}
+	mu.Lock()
+	if len(attempts) != 2 {
+		mu.Unlock()
+		t.Fatalf("PutIfMatch attempts=%d want 2", len(attempts))
+	}
+	for i, a := range attempts {
+		if a.ifMatch != etag1 || !strings.Contains(a.auth, "if-match") {
+			mu.Unlock()
+			t.Fatalf("PutIfMatch attempt %d lost If-Match or signature: %+v", i, a)
+		}
+		if a.bodySnapshot != `{"gen":2}` {
+			mu.Unlock()
+			t.Fatalf("PutIfMatch attempt %d body=%q", i, a.bodySnapshot)
+		}
+	}
+	mu.Unlock()
+
+	// 3. Non-seekable streaming PutReader on S3Express preserves UNSIGNED-PAYLOAD!
+	mu.Lock()
+	attempts = nil
+	mu.Unlock()
+	streamData := []byte("non-seekable-express-stream-body")
+	if _, err := backend.PutReader(ctx, "stream/express-nonseek.bin", nonSeekableReader{r: bytes.NewReader(streamData)}, int64(len(streamData)), "application/octet-stream"); err != nil {
+		t.Fatalf("S3Express non-seekable PutReader: %v", err)
+	}
+	mu.Lock()
+	if len(attempts) != 1 || attempts[0].contentSHA != "UNSIGNED-PAYLOAD" || attempts[0].bodySnapshot != string(streamData) {
+		mu.Unlock()
+		t.Fatalf("S3Express non-seekable PutReader lost UNSIGNED-PAYLOAD: %+v", attempts)
+	}
+	mu.Unlock()
+
+	// 4. True zero-buffering proof via io.Pipe through S3ExpressBackend:
+	// writer blocks chunk 2 until the server reads chunk 1, proving neither
+	// PutReader nor s3ExpressTransport buffers the full payload in RAM and
+	// UNSIGNED-PAYLOAD is preserved.
+	chunk1 := bytes.Repeat([]byte("E"), 32<<10)
+	chunk2 := bytes.Repeat([]byte("X"), 32<<10)
+	expressFirstSeen := make(chan struct{})
+	var expressPipeSHA string
+	pipeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.Query().Has("session") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<CreateSessionResult><Credentials>
+<AccessKeyId>ASIA_PIPE</AccessKeyId>
+<SecretAccessKey>SECRET_PIPE</SecretAccessKey>
+<SessionToken>pipe-express-tok</SessionToken>
+<Expiration>%s</Expiration>
+</Credentials></CreateSessionResult>`, baseNow.Add(5*time.Minute).Format(time.RFC3339))
+			return
+		}
+		if r.Header.Get("x-amz-s3session-token") != "pipe-express-tok" {
+			http.Error(w, "bad token", http.StatusForbidden)
+			return
+		}
+		expressPipeSHA = r.Header.Get("X-Amz-Content-Sha256")
+		buf := make([]byte, len(chunk1))
+		if _, err := io.ReadFull(r.Body, buf); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		close(expressFirstSeen)
+		rest, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(buf, chunk1) || !bytes.Equal(rest, chunk2) {
+			http.Error(w, "body mismatch", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("ETag", `"express-pipe-etag"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer pipeSrv.Close()
+
+	pipeExpress, err := objstore.NewS3ExpressBackend(objstore.S3ExpressConfig{
+		Bucket:          "my-bucket--usw2-az1--x-s3",
+		Region:          "us-west-2",
+		AccessKeyID:     "AKIA_IAM",
+		SecretAccessKey: "SECRET_IAM",
+		EndpointURL:     pipeSrv.URL,
+		Now:             func() time.Time { return baseNow },
+	}, pipeSrv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3ExpressBackend pipe: %v", err)
+	}
+	epr, epw := io.Pipe()
+	pipeCtx, pipeCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer pipeCancel()
+	go func() {
+		if _, err := epw.Write(chunk1); err != nil {
+			_ = epw.CloseWithError(err)
+			return
+		}
+		select {
+		case <-expressFirstSeen:
+		case <-pipeCtx.Done():
+			_ = epw.CloseWithError(pipeCtx.Err())
+			return
+		}
+		if _, err := epw.Write(chunk2); err != nil {
+			_ = epw.CloseWithError(err)
+			return
+		}
+		_ = epw.Close()
+	}()
+	ePipeETag, err := pipeExpress.PutReader(pipeCtx, "stream/express-pipe.bin", epr, int64(len(chunk1)+len(chunk2)), "application/octet-stream")
+	if err != nil || ePipeETag != `"express-pipe-etag"` || expressPipeSHA != "UNSIGNED-PAYLOAD" {
+		t.Fatalf("S3Express io.Pipe streaming failed: etag=%q sha=%q err=%v", ePipeETag, expressPipeSHA, err)
+	}
+
+	// 5. Large ReaderAt (>16 MiB) PutReader with UNSIGNED-PAYLOAD across 403 session refresh!
+	mu.Lock()
+	activeToken = "revoked-3"
+	attempts = nil
+	mu.Unlock()
+	const largeSize int64 = (16 << 20) + 1024
+	if _, err := backend.PutReader(ctx, "stream/express-large.bin", &syntheticReadSeeker{size: largeSize}, largeSize, "application/octet-stream"); err != nil {
+		t.Fatalf("S3Express large ReaderAt PutReader across 403 failed: %v", err)
+	}
+	mu.Lock()
+	if len(attempts) != 2 {
+		mu.Unlock()
+		t.Fatalf("large PutReader attempts=%d want 2", len(attempts))
+	}
+	for i, a := range attempts {
+		if a.contentSHA != "UNSIGNED-PAYLOAD" || a.bodyLen != largeSize {
+			mu.Unlock()
+			t.Fatalf("large PutReader attempt %d lost UNSIGNED-PAYLOAD or bodyLen: %+v", i, a)
+		}
+	}
+	mu.Unlock()
+
+	// 6. Seek-only reader (io.ReadSeeker without io.ReaderAt) must NOT install
+	// an unsynchronized rewinding GetBody, so 403 is returned rather than racing.
+	mu.Lock()
+	activeToken = "revoked-4"
+	attempts = nil
+	mu.Unlock()
+	seekOnlyPayload := []byte("seek-only-no-readerat")
+	if _, err := backend.PutReader(ctx, "stream/express-seekonly.bin", &seekOnlyReader{data: seekOnlyPayload}, int64(len(seekOnlyPayload)), "application/octet-stream"); err == nil {
+		t.Fatal("expected seek-only PutReader without io.ReaderAt not to auto-replay 403")
+	}
+	mu.Lock()
+	if len(attempts) != 1 {
+		mu.Unlock()
+		t.Fatalf("seek-only PutReader attempts=%d want 1 (no unsynchronized replay)", len(attempts))
+	}
+	mu.Unlock()
+}
+
+type slowChunkReaderAt struct {
+	data []byte
+	pos  int64
+}
+
+func (s *slowChunkReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
+	if off >= int64(len(s.data)) {
+		return 0, io.EOF
+	}
+	// Limit chunk size so attempt 1's HTTP writer goroutine is still actively
+	// reading while the server sends an early 403 response.
+	if len(p) > 4096 {
+		p = p[:4096]
+	}
+	n := copy(p, s.data[off:])
+	if off+int64(n) >= int64(len(s.data)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (s *slowChunkReaderAt) Read([]byte) (int, error) {
+	return 0, errors.New("unexpected sequential Read on io.ReaderAt+io.Seeker")
+}
+
+func (s *slowChunkReaderAt) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = s.pos + offset
+	case io.SeekEnd:
+		next = int64(len(s.data)) + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative seek position")
+	}
+	s.pos = next
+	return next, nil
+}
+
+func TestS3Express_PutReader_Early403ConcurrentReaderAtReplay(t *testing.T) {
+	baseNow := time.Date(2026, 12, 15, 7, 15, 0, 0, time.UTC)
+	payload := bytes.Repeat([]byte("readerat-race-free-replay-"), 4096) // ~106 KiB
+	wantETag := `"` + testSHA256(payload) + `"`
+
+	var (
+		mu          sync.Mutex
+		createCalls int
+		activeToken string
+		putCalls    int
+		committed   []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.Query().Has("session") {
+			mu.Lock()
+			createCalls++
+			tok := fmt.Sprintf("early403-tok-%d", createCalls)
+			activeToken = tok
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<CreateSessionResult><Credentials>
+<AccessKeyId>ASIA_E403_%d</AccessKeyId>
+<SecretAccessKey>SECRET_E403_%d</SecretAccessKey>
+<SessionToken>%s</SessionToken>
+<Expiration>%s</Expiration>
+</Credentials></CreateSessionResult>`, createCalls, createCalls, tok, baseNow.Add(5*time.Minute).Format(time.RFC3339))
+			return
+		}
+		mu.Lock()
+		putCalls++
+		callNo := putCalls
+		wantTok := activeToken
+		mu.Unlock()
+
+		// Return an immediate 403 on attempt 1 WITHOUT draining r.Body so the
+		// transport's write loop is still reading attempt 1 concurrently when
+		// s3ExpressTransport builds attempt 2 via req.GetBody!
+		if r.Header.Get("x-amz-s3session-token") != wantTok || callNo == 1 {
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("early 403"))
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		committed = body
+		mu.Unlock()
+		w.Header().Set("ETag", `"`+testSHA256(body)+`"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	backend, err := objstore.NewS3ExpressBackend(objstore.S3ExpressConfig{
+		Bucket:          "my-bucket--usw2-az1--x-s3",
+		Region:          "us-west-2",
+		AccessKeyID:     "AKIA_IAM",
+		SecretAccessKey: "SECRET_IAM",
+		EndpointURL:     srv.URL,
+		Now:             func() time.Time { return baseNow },
+	}, srv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3ExpressBackend: %v", err)
+	}
+
+	readerAtSeeker := &slowChunkReaderAt{data: payload}
+	etag, err := backend.PutReader(context.Background(), "early/replay.bin", readerAtSeeker, int64(len(payload)), "application/octet-stream")
+	if err != nil {
+		t.Fatalf("PutReader early 403 replay failed: %v", err)
+	}
+	if etag != wantETag {
+		t.Fatalf("PutReader etag=%q want %q", etag, wantETag)
+	}
+	if curPos, seekErr := readerAtSeeker.Seek(0, io.SeekCurrent); seekErr != nil || curPos != int64(len(payload)) {
+		t.Fatalf("expected PutReader to advance seeker cursor to %d, got pos=%d err=%v", len(payload), curPos, seekErr)
+	}
+	mu.Lock()
+	gotCalls := putCalls
+	gotBody := committed
+	mu.Unlock()
+	if gotCalls != 2 || !bytes.Equal(gotBody, payload) {
+		t.Fatalf("PutReader early 403 mismatch: calls=%d bodyMatch=%v", gotCalls, bytes.Equal(gotBody, payload))
+	}
+}
+
+type readerAtWithoutSeeker struct {
+	data []byte
+	pos  int
+}
+
+func (r *readerAtWithoutSeeker) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func (r *readerAtWithoutSeeker) ReadAt(p []byte, off int64) (int, error) {
+	return 0, errors.New("unexpected ReadAt on non-Seeker io.ReaderAt")
+}
+
+func TestPutReader_ConsecutiveSequentialConsumption(t *testing.T) {
+	ctx := context.Background()
+
+	s3Mock := newS3MockServer()
+	srv := httptest.NewServer(s3Mock)
+	defer srv.Close()
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	mb := objstore.NewMemoryBackend()
+
+	type putReaderGetter interface {
+		objstore.Backend
+		objstore.StreamingPutBackend
+	}
+	for _, tc := range []struct {
+		name string
+		b    putReaderGetter
+	}{
+		{name: "HTTPBackend", b: hb},
+		{name: "FSBackend", b: fsb},
+		{name: "MemoryBackend", b: mb},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Consecutive PutReader calls on one *bytes.Reader MUST upload "abc" then "def".
+			br := bytes.NewReader([]byte("abcdef"))
+			if _, err := tc.b.PutReader(ctx, "seq/part1", br, 3, "text/plain"); err != nil {
+				t.Fatalf("PutReader part1: %v", err)
+			}
+			if _, err := tc.b.PutReader(ctx, "seq/part2", br, 3, "text/plain"); err != nil {
+				t.Fatalf("PutReader part2: %v", err)
+			}
+			got1, err := tc.b.Get(ctx, "seq/part1")
+			if err != nil || string(got1) != "abc" {
+				t.Fatalf("part1 got=%q err=%v want abc", got1, err)
+			}
+			got2, err := tc.b.Get(ctx, "seq/part2")
+			if err != nil || string(got2) != "def" {
+				t.Fatalf("part2 got=%q err=%v want def", got2, err)
+			}
+
+			// io.ReaderAt without io.Seeker MUST fall back to sequential Read.
+			noSeek := &readerAtWithoutSeeker{data: []byte("abcdef")}
+			if _, err := tc.b.PutReader(ctx, "seq/noseek1", noSeek, 3, "text/plain"); err != nil {
+				t.Fatalf("PutReader noseek1: %v", err)
+			}
+			if _, err := tc.b.PutReader(ctx, "seq/noseek2", noSeek, 3, "text/plain"); err != nil {
+				t.Fatalf("PutReader noseek2: %v", err)
+			}
+			gotNS1, err := tc.b.Get(ctx, "seq/noseek1")
+			if err != nil || string(gotNS1) != "abc" {
+				t.Fatalf("noseek1 got=%q err=%v want abc", gotNS1, err)
+			}
+			gotNS2, err := tc.b.Get(ctx, "seq/noseek2")
+			if err != nil || string(gotNS2) != "def" {
+				t.Fatalf("noseek2 got=%q err=%v want def", gotNS2, err)
+			}
+		})
+	}
+}
+
+func TestHTTPBackend_ConditionalPutRequiresETagHeader(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK) // intentionally omit ETag header
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	// Unconditional Put still succeeds when server omits ETag.
+	if err := hb.Put(ctx, "uncond", []byte("ok"), "text/plain"); err != nil {
+		t.Fatalf("unconditional Put without ETag failed: %v", err)
+	}
+	// Conditional PutIfAbsent and PutIfMatch MUST fail when 2xx omits ETag.
+	if _, err := hb.PutIfAbsent(ctx, "cond-absent", []byte("ok"), "text/plain"); err == nil || !strings.Contains(err.Error(), "ETag") {
+		t.Fatalf("PutIfAbsent without ETag err=%v, want error mentioning ETag", err)
+	}
+	if _, err := hb.PutIfMatch(ctx, "cond-match", []byte("ok"), "text/plain", `"e1"`); err == nil || !strings.Contains(err.Error(), "ETag") {
+		t.Fatalf("PutIfMatch without ETag err=%v, want error mentioning ETag", err)
+	}
+}
+
+func TestHTTPBackend_RejectsPUTRedirectToGETAndCrossOriginSigV4(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 302 redirect converting PUT -> GET returning 200 MUST fail on Put,
+	//    PutIfAbsent, PutIfMatch, and PutReader (and never issue the GET).
+	var getTargetHits atomic.Int32
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/get-target" {
+			getTargetHits.Add(1)
+			w.Header().Set("ETag", `"fake-get-etag"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		if r.Method == http.MethodPut {
+			http.Redirect(w, r, "/get-target", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	defer redirSrv.Close()
+
+	hb := objstore.NewHTTPBackend(redirSrv.URL, redirSrv.Client(), nil)
+	if err := hb.Put(ctx, "k1", []byte("v1"), "text/plain"); err == nil {
+		t.Fatal("expected Put to reject 302 PUT->GET redirect")
+	}
+	if _, err := hb.PutIfAbsent(ctx, "k2", []byte("v2"), "text/plain"); err == nil {
+		t.Fatal("expected PutIfAbsent to reject 302 PUT->GET redirect")
+	}
+	if _, err := hb.PutIfMatch(ctx, "k3", []byte("v3"), "text/plain", `"e1"`); err == nil {
+		t.Fatal("expected PutIfMatch to reject 302 PUT->GET redirect")
+	}
+	if _, err := hb.PutReader(ctx, "k4", strings.NewReader("v4"), 2, "text/plain"); err == nil {
+		t.Fatal("expected PutReader to reject 302 PUT->GET redirect")
+	}
+	if hits := getTargetHits.Load(); hits != 0 {
+		t.Fatalf("redirected GET endpoint should receive 0 hits, got %d", hits)
+	}
+
+	// 2. Cross-origin redirect MUST be refused by NewS3SigV4Backend and
+	//    NewS3ExpressBackend so Authorization / session tokens never leak.
+	var foreignHits atomic.Int32
+	foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		foreignHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer foreignSrv.Close()
+
+	baseNow := time.Date(2026, 12, 15, 7, 20, 0, 0, time.UTC)
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.Query().Has("session") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<CreateSessionResult><Credentials>
+<AccessKeyId>ASIA_REDIR</AccessKeyId>
+<SecretAccessKey>SECRET_REDIR</SecretAccessKey>
+<SessionToken>secret-express-tok</SessionToken>
+<Expiration>%s</Expiration>
+</Credentials></CreateSessionResult>`, baseNow.Add(5*time.Minute).Format(time.RFC3339))
+			return
+		}
+		http.Redirect(w, r, foreignSrv.URL+"/stolen", http.StatusTemporaryRedirect)
+	}))
+	defer originSrv.Close()
+
+	sigBackend, err := objstore.NewS3SigV4Backend(originSrv.URL, objstore.SigV4Config{
+		AccessKeyID:     "AKIA_SECRET",
+		SecretAccessKey: "SECRET_KEY",
+		SessionToken:    "sts-secret-token",
+		Region:          "us-east-1",
+		Now:             func() time.Time { return baseNow },
+	}, originSrv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3SigV4Backend: %v", err)
+	}
+	if _, err := sigBackend.Get(ctx, "secret-obj"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected SigV4 Get cross-origin redirect refusal, got %v", err)
+	}
+	if _, err := sigBackend.PutIfAbsent(ctx, "secret-put", []byte("x"), "text/plain"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected SigV4 PutIfAbsent cross-origin redirect refusal, got %v", err)
+	}
+
+	expBackend, err := objstore.NewS3ExpressBackend(objstore.S3ExpressConfig{
+		Bucket:          "my-bucket--usw2-az1--x-s3",
+		Region:          "us-west-2",
+		AccessKeyID:     "AKIA_IAM",
+		SecretAccessKey: "SECRET_IAM",
+		EndpointURL:     originSrv.URL,
+		Now:             func() time.Time { return baseNow },
+	}, originSrv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewS3ExpressBackend: %v", err)
+	}
+	if _, err := expBackend.Get(ctx, "secret-obj"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected S3Express Get cross-origin redirect refusal, got %v", err)
+	}
+
+	// Plain HTTPBackend with Bearer header must ALSO refuse cross-origin
+	// redirects on Get and List (without mutating caller's http.Client), and
+	// plain PUT without headers must refuse cross-origin redirects too.
+	bearerBackend := objstore.NewHTTPBackend(originSrv.URL, originSrv.Client(), map[string]string{
+		"Authorization": "Bearer super-secret-token",
+	})
+	if _, err := bearerBackend.Get(ctx, "secret-obj"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected bearer HTTPBackend Get cross-origin redirect refusal, got %v", err)
+	}
+	if _, err := bearerBackend.List(ctx, "", "", 10); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected bearer HTTPBackend List cross-origin redirect refusal, got %v", err)
+	}
+	plainPutBackend := objstore.NewHTTPBackend(originSrv.URL, originSrv.Client(), nil)
+	if err := plainPutBackend.Put(ctx, "k", []byte("v"), "text/plain"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected plain HTTPBackend Put cross-origin redirect refusal, got %v", err)
+	}
+	if hits := foreignHits.Load(); hits != 0 {
+		t.Fatalf("foreign origin received %d leaked requests (want 0)", hits)
+	}
+
+	// 3. Default-port normalization (https://host -> https://host:443 allowed)
+	//    and HTTPS -> HTTP scheme downgrade refusal (CWE-319).
+	var downgradeHits atomic.Int32
+	portClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Scheme == "http" {
+				downgradeHits.Add(1)
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("leaked")), Request: req}, nil
+			}
+			switch req.URL.Path {
+			case "/norm-port":
+				hdr := make(http.Header)
+				hdr.Set("Location", "https://bucket.example:443/norm-port-final")
+				return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: hdr, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+			case "/norm-port-final":
+				hdr := make(http.Header)
+				hdr.Set("ETag", `"norm-ok"`)
+				return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(strings.NewReader("port-normalized")), Request: req}, nil
+			case "/downgrade":
+				hdr := make(http.Header)
+				hdr.Set("Location", "http://bucket.example/downgraded")
+				return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: hdr, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+			}
+		}),
+	}
+	httpsSig, err := objstore.NewS3SigV4Backend("https://bucket.example", objstore.SigV4Config{
+		AccessKeyID:     "AKIA_HTTPS",
+		SecretAccessKey: "SECRET_HTTPS",
+		Region:          "us-east-1",
+		Now:             func() time.Time { return baseNow },
+	}, portClient, nil)
+	if err != nil {
+		t.Fatalf("NewS3SigV4Backend https: %v", err)
+	}
+	normGot, err := httpsSig.Get(ctx, "norm-port")
+	if err != nil || string(normGot) != "port-normalized" {
+		t.Fatalf("expected https://host -> https://host:443 redirect allowed, got=%q err=%v", normGot, err)
+	}
+	if _, err := httpsSig.Get(ctx, "downgrade"); err == nil || !strings.Contains(err.Error(), "scheme-changing") {
+		t.Fatalf("expected HTTPS->HTTP downgrade refusal, got %v", err)
+	}
+	if hits := downgradeHits.Load(); hits != 0 {
+		t.Fatalf("HTTP downgrade target received %d hits (want 0)", hits)
+	}
+}
+
+func TestFSBackend_GetRangeDirectAndBoundsChecks(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	writer, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend writer: %v", err)
+	}
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 1024)
+	if err := writer.Put(ctx, "range/blob.bin", payload, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	reader, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend reader: %v", err)
+	}
+	got, err := reader.GetRange(ctx, "range/blob.bin", 16, 32)
+	if err != nil || !bytes.Equal(got, payload[16:48]) {
+		t.Fatalf("GetRange mismatch: err=%v len=%d", err, len(got))
+	}
+	gotEOF, err := reader.GetRange(ctx, "range/blob.bin", int64(len(payload))-10, 100)
+	if err != nil || !bytes.Equal(gotEOF, payload[len(payload)-10:]) {
+		t.Fatalf("GetRange clipped EOF mismatch: err=%v len=%d", err, len(gotEOF))
+	}
+	if _, err := reader.GetRange(ctx, "range/blob.bin", int64(len(payload)), 4); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("GetRange OOB err=%v want ErrRemoteSnapshotStale", err)
+	}
+	if _, err := reader.GetRange(ctx, "range/missing.bin", 0, 4); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("GetRange missing err=%v want ErrNotFound", err)
+	}
+	if _, err := reader.GetRangeVerified(ctx, "range/blob.bin", 0, 4, int64(len(payload))+1, ""); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("GetRangeVerified size mismatch err=%v want ErrRemoteSnapshotStale", err)
+	}
+	if _, err := reader.GetRangeVerified(ctx, "range/blob.bin", int64(len(payload)), 4, int64(len(payload)), ""); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("GetRangeVerified OOB err=%v want ErrRemoteSnapshotStale", err)
+	}
+}
+
+func makeValidTestManifest(snapID string, createdAt time.Time, segs []objstore.RemoteObjectRef, assets []objstore.RemoteObjectRef) *objstore.SnapshotManifest {
+	metaHash := testSHA256([]byte("meta-" + snapID))
+	return &objstore.SnapshotManifest{
+		SchemaVersion:      objstore.SnapshotManifestSchemaVersion,
+		SnapshotID:         snapID,
+		CreatedAtUTC:       createdAt.UTC().Format(time.RFC3339),
+		MetaFile:           fmt.Sprintf("snapshots/%s/meta.tar.zst", snapID),
+		MetaSHA256:         metaHash,
+		MetaBytes:          128,
+		BlockSize:          objstore.DefaultBlockSize,
+		RemoteSegments:     segs,
+		RemoteColumnAssets: assets,
+	}
+}
+
+func TestPublishManifestConditional_FencingAndConsensusWatermark(t *testing.T) {
+	ctx := context.Background()
+	mb := objstore.NewMemoryBackend()
+	const prefix = "cluster/part-07"
+	t0 := time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC)
+
+	// 1. Additive consensus watermark fields omit when zero and populate when set.
+	plainManifest := makeValidTestManifest("snap-plain", t0, nil, nil)
+	plainJSON, err := json.Marshal(plainManifest)
+	if err != nil {
+		t.Fatalf("marshal plain: %v", err)
+	}
+	for _, field := range []string{"partition_id", "consensus_epoch", "consensus_term", "consensus_index"} {
+		if strings.Contains(string(plainJSON), field) {
+			t.Fatalf("zero-value consensus field %q must be omitted from JSON: %s", field, plainJSON)
+		}
+	}
+
+	// Verify PublishSnapshot populates consensus watermark fields from PublishOptions.
+	dbDir := t.TempDir()
+	dbOpts := treedb.OptionsFor(treedb.ProfileDurable, dbDir)
+	dbOpts.ValueLog.PointerThreshold = 64
+	d, err := treedb.Open(dbOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	if err := d.SetSync([]byte("k1"), bytes.Repeat([]byte("v"), 128)); err != nil {
+		_ = d.Close()
+		t.Fatalf("SetSync: %v", err)
+	}
+	pubManifest, err := objstore.PublishSnapshot(ctx, d, dbDir, mb, "wm-test", objstore.PublishOptions{
+		SnapshotID:     "snap-wm-1",
+		PartitionID:    "part-07",
+		ConsensusEpoch: 3,
+		ConsensusTerm:  11,
+		ConsensusIndex: 4200,
+	})
+	_ = d.Close()
+	if err != nil {
+		t.Fatalf("PublishSnapshot with watermark: %v", err)
+	}
+	if pubManifest.PartitionID != "part-07" || pubManifest.ConsensusEpoch != 3 || pubManifest.ConsensusTerm != 11 || pubManifest.ConsensusIndex != 4200 {
+		t.Fatalf("unexpected published watermark fields: %+v", pubManifest)
+	}
+	rawPub, err := mb.Get(ctx, "wm-test/manifest.json")
+	if err != nil {
+		t.Fatalf("Get published manifest: %v", err)
+	}
+	var roundTripped objstore.SnapshotManifest
+	if err := json.Unmarshal(rawPub, &roundTripped); err != nil {
+		t.Fatalf("Unmarshal published manifest: %v", err)
+	}
+	if roundTripped.PartitionID != "part-07" || roundTripped.ConsensusEpoch != 3 || roundTripped.ConsensusTerm != 11 || roundTripped.ConsensusIndex != 4200 {
+		t.Fatalf("watermark round-trip mismatch: %+v", roundTripped)
+	}
+
+	// 2. Competing publishers fencing on initial publish (expectedETag == "").
+	const racers = 16
+	startCh := make(chan struct{})
+	var (
+		wg         sync.WaitGroup
+		wins       atomic.Int64
+		fenced     atomic.Int64
+		winETag    string
+		winSnapID  string
+		winMu      sync.Mutex
+		otherErrCh = make(chan error, racers)
+	)
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-startCh
+			snapID := fmt.Sprintf("snap-init-%02d", id)
+			m := makeValidTestManifest(snapID, t0, nil, nil)
+			m.PartitionID = "part-07"
+			m.ConsensusEpoch = 1
+			m.ConsensusTerm = uint64(id + 1)
+			m.ConsensusIndex = 100
+			etag, err := objstore.PublishManifestConditional(ctx, mb, prefix, m, "")
+			if err == nil {
+				wins.Add(1)
+				winMu.Lock()
+				winETag = etag
+				winSnapID = snapID
+				winMu.Unlock()
+				return
+			}
+			if errors.Is(err, objstore.ErrPreconditionFailed) {
+				fenced.Add(1)
+				return
+			}
+			otherErrCh <- err
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+	close(otherErrCh)
+	for err := range otherErrCh {
+		t.Fatalf("unexpected PublishManifestConditional error: %v", err)
+	}
+	if wins.Load() != 1 || fenced.Load() != racers-1 {
+		t.Fatalf("initial fencing wins=%d fenced=%d, want 1 and %d", wins.Load(), fenced.Load(), racers-1)
+	}
+
+	// 3. Epoch 2: valid leader advances pointer using winETag; stale writer with winETag is fenced!
+	mNext := makeValidTestManifest("snap-epoch-2", t0.Add(time.Minute), nil, nil)
+	mNext.PartitionID = "part-07"
+	mNext.ConsensusEpoch = 2
+	mNext.ConsensusTerm = 20
+	mNext.ConsensusIndex = 200
+	etag2, err := objstore.PublishManifestConditional(ctx, mb, prefix, mNext, winETag)
+	if err != nil || etag2 == "" || etag2 == winETag {
+		t.Fatalf("leader advance failed: etag2=%q err=%v", etag2, err)
+	}
+
+	mStale := makeValidTestManifest("snap-stale-leader", t0.Add(2*time.Minute), nil, nil)
+	mStale.PartitionID = "part-07"
+	mStale.ConsensusEpoch = 1
+	if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mStale, winETag); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("stale writer err=%v, want ErrPreconditionFailed", err)
+	}
+
+	// Pointer must still be snap-epoch-2 (not snap-stale-leader or winSnapID).
+	rawLive, err := mb.Get(ctx, prefix+"/manifest.json")
+	if err != nil {
+		t.Fatalf("Get live manifest: %v", err)
+	}
+	var live objstore.SnapshotManifest
+	if err := json.Unmarshal(rawLive, &live); err != nil {
+		t.Fatalf("Unmarshal live manifest: %v", err)
+	}
+	if live.SnapshotID != "snap-epoch-2" || live.ConsensusEpoch != 2 || winSnapID == "" {
+		t.Fatalf("unexpected live manifest after stale fencing: %+v", live)
+	}
+
+	// 4. Idempotent retry when versioned manifest already exists with IDENTICAL bytes,
+	//    plus A -> B -> A rollback MUST increment GCGeneration and never restore an old ETag.
+	mInitRollback := makeValidTestManifest(winSnapID, t0, nil, nil)
+	mInitRollback.PartitionID = "part-07"
+	mInitRollback.ConsensusEpoch = 1
+	// Read immutable versioned manifest of winSnapID so bytes match exactly for rollback.
+	rawWinVer, err := mb.Get(ctx, prefix+"/snapshots/"+winSnapID+"/manifest.json")
+	if err != nil {
+		t.Fatalf("Get versioned winSnapID: %v", err)
+	}
+	if err := json.Unmarshal(rawWinVer, mInitRollback); err != nil {
+		t.Fatalf("Unmarshal winSnapID: %v", err)
+	}
+	etagRollback, err := objstore.PublishManifestConditional(ctx, mb, prefix, mInitRollback, etag2)
+	if err != nil || etagRollback == "" || etagRollback == winETag || etagRollback == etag2 {
+		t.Fatalf("A->B->A rollback must produce strictly new ETag: win=%q etag2=%q rollback=%q err=%v", winETag, etag2, etagRollback, err)
+	}
+	rawRolled, _ := mb.Get(ctx, prefix+"/manifest.json")
+	var rolledManifest objstore.SnapshotManifest
+	_ = json.Unmarshal(rawRolled, &rolledManifest)
+	if rolledManifest.GCGeneration < 2 {
+		t.Fatalf("expected strictly incremented GCGeneration >= 2 after A->B->A rollback, got %d", rolledManifest.GCGeneration)
+	}
+	// Stale writer holding winETag MUST still fail with ErrPreconditionFailed even after rollback to winSnapID!
+	if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mStale, winETag); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("stale writer with pre-rollback winETag err=%v, want ErrPreconditionFailed", err)
+	}
+	etag2 = etagRollback
+
+	mRetry := makeValidTestManifest("snap-epoch-3", t0.Add(3*time.Minute), nil, nil)
+	mRetry.PartitionID = "part-07"
+	mRetry.ConsensusEpoch = 3
+	mRetryJSON, _ := json.MarshalIndent(mRetry, "", "  ")
+	mRetryJSON = append(mRetryJSON, '\n')
+	if _, err := mb.PutIfAbsent(ctx, prefix+"/snapshots/snap-epoch-3/manifest.json", mRetryJSON, "application/json"); err != nil {
+		t.Fatalf("pre-seed versioned manifest: %v", err)
+	}
+	etag3, err := objstore.PublishManifestConditional(ctx, mb, prefix, mRetry, etag2)
+	if err != nil || etag3 == "" {
+		t.Fatalf("idempotent retry of identical versioned manifest failed: etag3=%q err=%v", etag3, err)
+	}
+
+	// 5. Conflicting versioned manifest (same SnapshotID, DIFFERENT content) MUST fail closed!
+	mConflict := makeValidTestManifest("snap-epoch-3", t0.Add(4*time.Minute), nil, nil)
+	mConflict.ConsensusEpoch = 999
+	if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mConflict, etag3); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("conflicting versioned manifest err=%v, want ErrPreconditionFailed", err)
+	}
+
+	// 6. Strict single-component canonical SnapshotID validation rejects backslashes,
+	//    slashes, leading/trailing whitespace, ".", "..", and empty IDs.
+	for _, badID := range []string{"", " snap1 ", "snap1\t", `group\snap`, "group/snap", ".", ".."} {
+		mBad := makeValidTestManifest("valid-placeholder", t0, nil, nil)
+		mBad.SnapshotID = badID
+		if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mBad, etag3); err == nil {
+			t.Fatalf("expected PublishManifestConditional to reject invalid snapshot_id %q", badID)
+		}
+	}
+
+	// 7. ConditionalBackend-only wrapper (without Get): expectedETag=="" succeeds,
+	//    while expectedETag!="" fails closed with errors.ErrUnsupported so GC lease
+	//    verification cannot be bypassed.
+	condOnly := conditionalOnlyBackend{cb: objstore.NewMemoryBackend()}
+	mInit := makeValidTestManifest("snap-cond-only-1", t0, nil, nil)
+	initETag, err := objstore.PublishManifestConditional(ctx, condOnly, "cond-only", mInit, "")
+	if err != nil || initETag == "" {
+		t.Fatalf("PublishManifestConditional initial without Get: etag=%q err=%v", initETag, err)
+	}
+	mUpdate := makeValidTestManifest("snap-cond-only-2", t0.Add(time.Minute), nil, nil)
+	if _, err := objstore.PublishManifestConditional(ctx, condOnly, "cond-only", mUpdate, initETag); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("PublishManifestConditional update without Get err=%v, want ErrUnsupported", err)
+	}
+}
+
+type conditionalOnlyBackend struct {
+	cb objstore.ConditionalBackend
+}
+
+func (c conditionalOnlyBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	return c.cb.PutIfAbsent(ctx, key, data, ct)
+}
+
+func (c conditionalOnlyBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return c.cb.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+
+func TestFSBackend_CrossInstanceConcurrentCASSerialization(t *testing.T) {
+	ctx := context.Background()
+	realRoot := filepath.Join(t.TempDir(), "bucket-root")
+	fb1, err := objstore.NewFSBackend(realRoot)
+	if err != nil {
+		t.Fatalf("NewFSBackend fb1: %v", err)
+	}
+	// Construct an independent second FSBackend via a symlink (fallback to cleaned path
+	// with trailing slash if symlinks are unsupported).
+	aliasRoot := filepath.Join(t.TempDir(), "bucket-symlink")
+	if err := os.Symlink(realRoot, aliasRoot); err != nil {
+		aliasRoot = realRoot + string(filepath.Separator)
+	}
+	fb2, err := objstore.NewFSBackend(aliasRoot)
+	if err != nil {
+		t.Fatalf("NewFSBackend fb2: %v", err)
+	}
+
+	const workers = 32
+	startCreate := make(chan struct{})
+	var (
+		wgCreate     sync.WaitGroup
+		createWins   atomic.Int64
+		createFails  atomic.Int64
+		winETag      string
+		winMu        sync.Mutex
+		unexpectedCh = make(chan error, workers)
+	)
+	for i := 0; i < workers; i++ {
+		wgCreate.Add(1)
+		go func(id int) {
+			defer wgCreate.Done()
+			<-startCreate
+			b := fb1
+			if id%2 == 1 {
+				b = fb2
+			}
+			etag, err := b.PutIfAbsent(ctx, "shared/cas.json", []byte(fmt.Sprintf("init-%02d", id)), "application/json")
+			if err == nil {
+				createWins.Add(1)
+				winMu.Lock()
+				winETag = etag
+				winMu.Unlock()
+				return
+			}
+			if errors.Is(err, objstore.ErrPreconditionFailed) {
+				createFails.Add(1)
+				return
+			}
+			unexpectedCh <- fmt.Errorf("worker %d PutIfAbsent err: %v", id, err)
+		}(i)
+	}
+	close(startCreate)
+	wgCreate.Wait()
+	close(unexpectedCh)
+	for err := range unexpectedCh {
+		t.Fatal(err)
+	}
+	if createWins.Load() != 1 || createFails.Load() != workers-1 {
+		t.Fatalf("cross-instance PutIfAbsent wins=%d fails=%d, want 1 and %d", createWins.Load(), createFails.Load(), workers-1)
+	}
+
+	// 5 rounds of 32-goroutine PutIfMatch split across independent fb1 and fb2 instances.
+	curETag := winETag
+	for round := 0; round < 5; round++ {
+		startMatch := make(chan struct{})
+		var (
+			wgMatch    sync.WaitGroup
+			matchWins  atomic.Int64
+			matchFails atomic.Int64
+			nextETag   string
+			roundMu    sync.Mutex
+			roundErrs  = make(chan error, workers)
+		)
+		for i := 0; i < workers; i++ {
+			wgMatch.Add(1)
+			go func(id int) {
+				defer wgMatch.Done()
+				<-startMatch
+				b := fb1
+				if id%2 == 1 {
+					b = fb2
+				}
+				etag, err := b.PutIfMatch(ctx, "shared/cas.json", []byte(fmt.Sprintf("r%02d-w%02d", round, id)), "application/json", curETag)
+				if err == nil {
+					matchWins.Add(1)
+					roundMu.Lock()
+					nextETag = etag
+					roundMu.Unlock()
+					return
+				}
+				if errors.Is(err, objstore.ErrPreconditionFailed) {
+					matchFails.Add(1)
+					return
+				}
+				roundErrs <- fmt.Errorf("round %d worker %d PutIfMatch err: %v", round, id, err)
+			}(i)
+		}
+		close(startMatch)
+		wgMatch.Wait()
+		close(roundErrs)
+		for err := range roundErrs {
+			t.Fatal(err)
+		}
+		if matchWins.Load() != 1 || matchFails.Load() != workers-1 {
+			t.Fatalf("round %d cross-instance PutIfMatch wins=%d fails=%d, want 1 and %d", round, matchWins.Load(), matchFails.Load(), workers-1)
+		}
+		if nextETag == "" || nextETag == curETag {
+			t.Fatalf("round %d ETag did not advance: old=%q new=%q", round, curETag, nextETag)
+		}
+		curETag = nextETag
+	}
+
+	// List must never expose internal lock or temp files, and none may remain on disk.
+	page, err := fb1.List(ctx, "", "", 100)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(page.Objects) != 1 || page.Objects[0].Key != "shared/cas.json" {
+		t.Fatalf("unexpected List objects: %+v", page.Objects)
+	}
+	assertNoFSInternalFiles(t, realRoot)
+}
+
+func TestFSBackend_StatSizeAndETagAtomicPerVersion(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	writer, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend writer: %v", err)
+	}
+	// Separate reader instance exercises cold Stat hashing from the opened fd.
+	reader, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend reader: %v", err)
+	}
+
+	payloadA := bytes.Repeat([]byte("A"), 4096)
+	payloadB := bytes.Repeat([]byte("B"), 12288)
+	etagA := `"` + testSHA256(payloadA) + `"`
+	etagB := `"` + testSHA256(payloadB) + `"`
+
+	if err := writer.Put(ctx, "atomic/obj.bin", payloadA, "application/octet-stream"); err != nil {
+		t.Fatalf("initial Put: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(stop)
+		for i := 0; i < 120; i++ {
+			p := payloadA
+			if i%2 == 1 {
+				p = payloadB
+			}
+			if err := writer.Put(ctx, "atomic/obj.bin", p, "application/octet-stream"); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				meta, err := reader.Stat(ctx, "atomic/obj.bin")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				matchA := meta.Size == int64(len(payloadA)) && meta.ETag == etagA
+				matchB := meta.Size == int64(len(payloadB)) && meta.ETag == etagB
+				if !matchA && !matchB {
+					errCh <- fmt.Errorf("Stat mixed version metadata: size=%d etag=%q (want A=(%d,%s) or B=(%d,%s))",
+						meta.Size, meta.ETag, len(payloadA), etagA, len(payloadB), etagB)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+type failingReader struct {
+	prefix []byte
+	sent   bool
+	err    error
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent && len(f.prefix) > 0 {
+		f.sent = true
+		n := copy(p, f.prefix)
+		return n, nil
+	}
+	return 0, f.err
+}
+
+func assertNoFSInternalFiles(t *testing.T, root string) {
+	t.Helper()
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		base := d.Name()
+		if strings.HasPrefix(base, ".objstore-") && strings.HasSuffix(base, ".tmp") {
+			t.Fatalf("leaked temporary FSBackend file: %s", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+}
+
+func TestFSBackend_FailedWritesLeakNoTempOrLockFiles(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	fb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	// 1. Failing reader mid-stream in PutReader.
+	if _, err := fb.PutReader(ctx, "fail/reader.bin", &failingReader{
+		prefix: []byte("partial-bytes"),
+		err:    errors.New("simulated read error"),
+	}, 1024, "application/octet-stream"); err == nil {
+		t.Fatal("expected PutReader error on failing reader")
+	}
+
+	// 2. Short reader in PutReader.
+	if _, err := fb.PutReader(ctx, "fail/short.bin", strings.NewReader("too-short"), 1024, "application/octet-stream"); err == nil {
+		t.Fatal("expected PutReader error on short reader")
+	}
+
+	// 3. Failed PutIfAbsent and PutIfMatch.
+	if _, err := fb.PutIfAbsent(ctx, "fail/cas.bin", []byte("v1"), ""); err != nil {
+		t.Fatalf("initial PutIfAbsent: %v", err)
+	}
+	if _, err := fb.PutIfAbsent(ctx, "fail/cas.bin", []byte("v2"), ""); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed on duplicate PutIfAbsent, got %v", err)
+	}
+	if _, err := fb.PutIfMatch(ctx, "fail/cas.bin", []byte("v2"), "", `"wrong-etag"`); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("expected ErrPreconditionFailed on stale PutIfMatch, got %v", err)
+	}
+
+	// 4. Failed rename onto an existing non-empty directory.
+	if err := fb.Put(ctx, "fail/dir-collision/child.bin", []byte("child"), ""); err != nil {
+		t.Fatalf("seed child: %v", err)
+	}
+	if err := fb.Put(ctx, "fail/dir-collision", []byte("cannot-replace-dir"), ""); err == nil {
+		t.Fatal("expected Put error when target path is a non-empty directory")
+	}
+
+	assertNoFSInternalFiles(t, root)
+}
+
+func TestFSBackend_PutIfMatchRejectsStaleCacheOnInPlaceOverwriteWithRestoredMTime(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	fb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	origPayload := []byte("AAAA")
+	if err := fb.Put(ctx, "cas/inplace.bin", origPayload, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	meta, err := fb.Stat(ctx, "cas/inplace.bin")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	origETag := meta.ETag
+
+	fullPath := filepath.Join(root, "cas", "inplace.bin")
+	origInfo, err := os.Stat(fullPath)
+	if err != nil {
+		t.Fatalf("os.Stat: %v", err)
+	}
+	origMod := origInfo.ModTime()
+
+	// Overwrite the file in-place with same size and restore exact mtime so
+	// (inode, size, mtime) matches fb's etagCache entry!
+	inPlacePayload := []byte("BBBB")
+	f, err := os.OpenFile(fullPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("OpenFile in-place: %v", err)
+	}
+	if _, err := f.WriteAt(inPlacePayload, 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt in-place: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close in-place: %v", err)
+	}
+	if err := os.Chtimes(fullPath, origMod, origMod); err != nil {
+		t.Fatalf("Chtimes restore: %v", err)
+	}
+
+	// PutIfMatch with stale origETag MUST hash the open FD directly and reject!
+	if _, err := fb.PutIfMatch(ctx, "cas/inplace.bin", []byte("CCCC"), "application/octet-stream", origETag); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutIfMatch with stale cached ETag after in-place overwrite err=%v, want ErrPreconditionFailed", err)
+	}
+	got, err := fb.Get(ctx, "cas/inplace.bin")
+	if err != nil || !bytes.Equal(got, inPlacePayload) {
+		t.Fatalf("file corrupted by stale PutIfMatch: got=%q err=%v want %q", got, err, inPlacePayload)
+	}
+
+	// PutIfMatch with the actual on-disk content ETag MUST succeed.
+	etagB := `"` + testSHA256(inPlacePayload) + `"`
+	if _, err := fb.PutIfMatch(ctx, "cas/inplace.bin", []byte("CCCC"), "application/octet-stream", etagB); err != nil {
+		t.Fatalf("PutIfMatch with true on-disk ETag failed: %v", err)
+	}
+	got2, err := fb.Get(ctx, "cas/inplace.bin")
+	if err != nil || string(got2) != "CCCC" {
+		t.Fatalf("Get after valid PutIfMatch: got=%q err=%v want CCCC", got2, err)
+	}
+}

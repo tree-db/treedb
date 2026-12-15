@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -70,15 +71,22 @@ func remoteObjectRefMatchesLocal(prevRef RemoteObjectRef, info fs.FileInfo) bool
 // snapshot. Its JSON fields are additive and compatible with TreeDB/readonly
 // release/manifest.json conventions.
 type SnapshotManifest struct {
-	SchemaVersion      int               `json:"schema_version"`
-	SnapshotID         string            `json:"snapshot_id"`
-	CreatedAtUTC       string            `json:"created_at_utc"`
-	MetaFile           string            `json:"meta_file"`
-	MetaSHA256         string            `json:"meta_sha256"`
-	MetaBytes          int64             `json:"meta_bytes"`
-	BlockSize          int64             `json:"block_size"`
-	RemoteSegments     []RemoteObjectRef `json:"remote_segments,omitempty"`
-	RemoteColumnAssets []RemoteObjectRef `json:"remote_column_assets,omitempty"`
+	SchemaVersion       int               `json:"schema_version"`
+	SnapshotID          string            `json:"snapshot_id"`
+	CreatedAtUTC        string            `json:"created_at_utc"`
+	MetaFile            string            `json:"meta_file"`
+	MetaSHA256          string            `json:"meta_sha256"`
+	MetaBytes           int64             `json:"meta_bytes"`
+	BlockSize           int64             `json:"block_size"`
+	RemoteSegments      []RemoteObjectRef `json:"remote_segments,omitempty"`
+	RemoteColumnAssets  []RemoteObjectRef `json:"remote_column_assets,omitempty"`
+	PartitionID         string            `json:"partition_id,omitempty"`
+	ConsensusEpoch      uint64            `json:"consensus_epoch,omitempty"`
+	ConsensusTerm       uint64            `json:"consensus_term,omitempty"`
+	ConsensusIndex      uint64            `json:"consensus_index,omitempty"`
+	GCGeneration        uint64            `json:"gc_generation,omitempty"`
+	GCLeaseID           string            `json:"gc_lease_id,omitempty"`
+	GCLeaseExpiresAtUTC string            `json:"gc_lease_expires_at_utc,omitempty"`
 }
 
 // PublishOptions configures PublishSnapshot.
@@ -94,6 +102,18 @@ type PublishOptions struct {
 	// for zero-call O(delta) reuse when the destination guarantees retention of
 	// objects referenced by prev's versioned manifest.
 	VerifyPriorObjects bool
+	// PartitionID optionally records the partition identifier for consensus-backed
+	// snapshots. Omitted from JSON when empty.
+	PartitionID string
+	// ConsensusEpoch optionally records the consensus reconfiguration/fencing epoch.
+	// Omitted from JSON when zero.
+	ConsensusEpoch uint64
+	// ConsensusTerm optionally records the consensus term of the published cut.
+	// Omitted from JSON when zero.
+	ConsensusTerm uint64
+	// ConsensusIndex optionally records the committed log index of the published cut.
+	// Omitted from JSON when zero.
+	ConsensusIndex uint64
 }
 
 // OpenOptions configures OpenRemoteSnapshot, OpenHybridSnapshot, and OpenRemoteBackend.
@@ -739,12 +759,12 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 	metaSHA := sha256HexBytes(metaBytes)
 
 	nowUTC := time.Now().UTC()
-	snapID := strings.TrimSpace(opts.SnapshotID)
+	snapID := opts.SnapshotID
 	if snapID == "" {
 		snapID = fmt.Sprintf("%s-%s", nowUTC.Format("20060102T150405Z"), metaSHA[:12])
 	}
-	if _, err := validateSafeRelPath(snapID); err != nil || strings.Contains(snapID, "/") {
-		return nil, fmt.Errorf("objstore: invalid snapshot_id %q", snapID)
+	if err := validateSnapshotID(snapID); err != nil {
+		return nil, err
 	}
 
 	uploadImmutable := func(files []walkedFile, prevByPath map[string]RemoteObjectRef) ([]RemoteObjectRef, error) {
@@ -930,6 +950,10 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 		BlockSize:          blockSize,
 		RemoteSegments:     remoteSegments,
 		RemoteColumnAssets: remoteColAssets,
+		PartitionID:        strings.TrimSpace(opts.PartitionID),
+		ConsensusEpoch:     opts.ConsensusEpoch,
+		ConsensusTerm:      opts.ConsensusTerm,
+		ConsensusIndex:     opts.ConsensusIndex,
 	}
 
 	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
@@ -950,6 +974,310 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 	return manifest, nil
 }
 
+func validateSnapshotID(id string) error {
+	if id == "" || strings.TrimSpace(id) != id {
+		return fmt.Errorf("objstore: invalid snapshot_id %q", id)
+	}
+	if id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
+		return fmt.Errorf("objstore: invalid snapshot_id %q", id)
+	}
+	cleaned, err := validateSafeRelPath(id)
+	if err != nil || cleaned != id || strings.Contains(cleaned, "/") {
+		return fmt.Errorf("objstore: invalid snapshot_id %q", id)
+	}
+	return nil
+}
+
+func checkActiveGCLease(m *SnapshotManifest, now time.Time) error {
+	if m == nil {
+		return nil
+	}
+	leaseID := strings.TrimSpace(m.GCLeaseID)
+	rawExp := strings.TrimSpace(m.GCLeaseExpiresAtUTC)
+	if leaseID == "" && rawExp == "" {
+		return nil
+	}
+	if rawExp == "" {
+		return fmt.Errorf("objstore: garbage collection lease %q active (missing expiry): %w", leaseID, ErrPreconditionFailed)
+	}
+	exp, err := time.Parse(time.RFC3339Nano, rawExp)
+	if err != nil {
+		return fmt.Errorf("objstore: invalid garbage collection lease expiry %q: %w", rawExp, ErrPreconditionFailed)
+	}
+	if now.UTC().Before(exp.UTC()) {
+		return fmt.Errorf("objstore: garbage collection lease %q active until %s: %w", leaseID, exp.UTC().Format(time.RFC3339Nano), ErrPreconditionFailed)
+	}
+	return nil
+}
+
+func marshalManifestJSON(m *SnapshotManifest) ([]byte, error) {
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("objstore: marshal manifest: %w", err)
+	}
+	return append(raw, '\n'), nil
+}
+
+const defaultPublishLeaseTTL = 30 * time.Second
+
+// PublishManifestConditional atomically publishes a validated SnapshotManifest
+// using conditional object-store writes for leader/writer fencing.
+//
+// It first checks that manifest does not carry GC/publish lease fields.
+//
+// When expectedETag != "", it reads, parses, and validates the current pointer
+// manifest on the authoritative backend, verifies that no active lease is held
+// and that the ETag matches expectedETag, and strictly increments GCGeneration
+// on the pointer manifest (keeping immutable versioned manifest bytes untouched
+// for idempotency):
+//   - Fast path (existing versioned manifest): if
+//     <prefix>/snapshots/<snapshot_id>/manifest.json already exists with
+//     identical bytes, PublishManifestConditional skips PutIfAbsent on the
+//     versioned key and atomically commits <prefix>/manifest.json via PutIfMatch.
+//     If GC ran concurrently, PutIfMatch fails closed without recreating any
+//     deleted versioned manifest.
+//   - Fenced creation path (new versioned manifest): if the versioned manifest
+//     does not yet exist, PublishManifestConditional first acquires a short CAS
+//     publish lease on <prefix>/manifest.json via PutIfMatch(expectedETag)
+//     (blocking concurrent GC and writers), verifies the lease has not expired,
+//     creates <prefix>/snapshots/<snapshot_id>/manifest.json via PutIfAbsent
+//     bounded by the publish lease deadline, and atomically commits the new
+//     pointer manifest while clearing the lease in a single PutIfMatch. If any
+//     step fails after acquiring the publish lease, a deferred PutIfMatch clears
+//     the lease using an independent bounded cleanup context.
+//
+// When expectedETag == "", it verifies (when Get is available) that
+// <prefix>/manifest.json does not already exist, writes the immutable versioned
+// manifest via PutIfAbsent, and atomically creates <prefix>/manifest.json via
+// PutIfAbsent.
+func PublishManifestConditional(ctx context.Context, backend ConditionalBackend, prefix string, manifest *SnapshotManifest, expectedETag string) (newETag string, retErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if backend == nil {
+		return "", errors.New("objstore: backend is nil")
+	}
+	if err := validateManifest(manifest); err != nil {
+		return "", err
+	}
+	if err := validateSnapshotID(manifest.SnapshotID); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(manifest.GCLeaseID) != "" || strings.TrimSpace(manifest.GCLeaseExpiresAtUTC) != "" {
+		return "", errors.New("objstore: PublishManifestConditional manifest must not set gc_lease_id or gc_lease_expires_at_utc")
+	}
+
+	// Resolve authoritative getter when backend is a FailoverBackend so lease
+	// checks and idempotency verification never read stale fallback state.
+	var authAny any = backend
+	if b, ok := backend.(Backend); ok {
+		unwrapped, unwrapErr := unwrapAuthoritativeBackend(b)
+		if unwrapErr != nil {
+			return "", unwrapErr
+		}
+		authAny = unwrapped
+	}
+	getter, hasGetter := authAny.(interface {
+		Get(context.Context, string) ([]byte, error)
+	})
+
+	pointerKey := joinPrefixKey(prefix, DefaultManifestFileName)
+	versionedKey := joinPrefixKey(prefix, "snapshots", manifest.SnapshotID, DefaultManifestFileName)
+	expected := strings.TrimSpace(expectedETag)
+
+	versionedJSON, err := marshalManifestJSON(manifest)
+	if err != nil {
+		return "", err
+	}
+
+	if expected == "" {
+		if hasGetter {
+			if _, getErr := getter.Get(ctx, pointerKey); getErr == nil {
+				return "", fmt.Errorf("objstore: pointer manifest %q already exists: %w", pointerKey, ErrPreconditionFailed)
+			} else if !errors.Is(getErr, ErrNotFound) {
+				return "", fmt.Errorf("objstore: check existing pointer manifest %q: %w", pointerKey, getErr)
+			}
+		}
+		if _, err := backend.PutIfAbsent(ctx, versionedKey, versionedJSON, "application/json"); err != nil {
+			if !errors.Is(err, ErrPreconditionFailed) {
+				return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
+			}
+			if !hasGetter {
+				return "", fmt.Errorf("objstore: versioned manifest %q already exists and backend does not support Get verification: %w", versionedKey, err)
+			}
+			existing, getErr := getter.Get(ctx, versionedKey)
+			if getErr != nil {
+				return "", fmt.Errorf("objstore: verify existing versioned manifest %q: %w", versionedKey, getErr)
+			}
+			if !bytes.Equal(existing, versionedJSON) {
+				return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
+			}
+		}
+		newETag, err = backend.PutIfAbsent(ctx, pointerKey, versionedJSON, "application/json")
+		if err != nil {
+			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
+		}
+		return newETag, nil
+	}
+
+	if !hasGetter {
+		return "", fmt.Errorf("objstore: PublishManifestConditional with expectedETag requires Get on authoritative backend for GC lease verification: %w", errors.ErrUnsupported)
+	}
+	var (
+		curRaw  []byte
+		curETag string
+		getErr  error
+	)
+	if gwe, ok := authAny.(GetWithETagBackend); ok {
+		curRaw, curETag, getErr = gwe.GetWithETag(ctx, pointerKey)
+	} else {
+		curRaw, getErr = getter.Get(ctx, pointerKey)
+	}
+	if getErr != nil {
+		if errors.Is(getErr, ErrNotFound) {
+			return "", fmt.Errorf("objstore: pointer manifest %q does not exist: %w", pointerKey, ErrPreconditionFailed)
+		}
+		return "", fmt.Errorf("objstore: check pointer manifest %q GC lease: %w", pointerKey, getErr)
+	}
+	var curManifest SnapshotManifest
+	if err := json.Unmarshal(curRaw, &curManifest); err != nil {
+		return "", fmt.Errorf("objstore: parse pointer manifest %q: %w", pointerKey, err)
+	}
+	if err := validateManifest(&curManifest); err != nil {
+		return "", fmt.Errorf("objstore: validate pointer manifest %q: %w", pointerKey, err)
+	}
+	now := time.Now().UTC()
+	if leaseErr := checkActiveGCLease(&curManifest, now); leaseErr != nil {
+		return "", leaseErr
+	}
+	if curETag != "" && !etagsMatch(curETag, expected) {
+		return "", fmt.Errorf("objstore: pointer manifest %q ETag %s != expected %s: %w", pointerKey, curETag, expected, ErrPreconditionFailed)
+	}
+
+	baseGen := curManifest.GCGeneration
+	if manifest.GCGeneration > baseGen {
+		baseGen = manifest.GCGeneration
+	}
+	if baseGen == math.MaxUint64 {
+		return "", errors.New("objstore: manifest gc_generation overflow")
+	}
+	nextGen := baseGen + 1
+	ptrManifest := *manifest
+	ptrManifest.GCGeneration = nextGen
+	pointerJSON, err := marshalManifestJSON(&ptrManifest)
+	if err != nil {
+		return "", err
+	}
+
+	// Check whether the immutable versioned manifest already exists.
+	existing, verGetErr := getter.Get(ctx, versionedKey)
+	if verGetErr == nil {
+		if !bytes.Equal(existing, versionedJSON) {
+			return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
+		}
+		// Fast path: versioned manifest already exists with identical bytes.
+		// Commit pointerKey directly via PutIfMatch without calling
+		// PutIfAbsent(versionedKey), so any intervening GC fails this CAS cleanly.
+		newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", expected)
+		if err != nil {
+			return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
+		}
+		return newETag, nil
+	}
+	if !errors.Is(verGetErr, ErrNotFound) {
+		return "", fmt.Errorf("objstore: check existing versioned manifest %q: %w", versionedKey, verGetErr)
+	}
+
+	// Fenced creation path: acquire a short CAS publish lease on pointerKey
+	// BEFORE creating versionedKey so a publisher paused after the read-only
+	// precheck can never recreate a GC-deleted manifest and concurrent GC is
+	// blocked while the new versioned manifest is uploaded.
+	leaseNow := time.Now().UTC()
+	pubLeaseExpires := leaseNow.Add(defaultPublishLeaseTTL)
+	if dl, hasDeadline := ctx.Deadline(); hasDeadline {
+		if !dl.After(leaseNow) {
+			if cerr := ctx.Err(); cerr != nil {
+				return "", cerr
+			}
+			return "", context.DeadlineExceeded
+		}
+		if dl.Before(pubLeaseExpires) {
+			pubLeaseExpires = dl.UTC()
+		}
+	}
+	pubLeaseID := newPublishLeaseID(leaseNow)
+
+	fencedCur := curManifest
+	fencedCur.GCGeneration = nextGen
+	fencedCur.GCLeaseID = pubLeaseID
+	fencedCur.GCLeaseExpiresAtUTC = pubLeaseExpires.UTC().Format(time.RFC3339Nano)
+	fencedCurJSON, err := marshalManifestJSON(&fencedCur)
+	if err != nil {
+		return "", err
+	}
+
+	unfencedCur := curManifest
+	unfencedCur.GCGeneration = nextGen
+	unfencedCur.GCLeaseID = ""
+	unfencedCur.GCLeaseExpiresAtUTC = ""
+	unfencedCurJSON, err := marshalManifestJSON(&unfencedCur)
+	if err != nil {
+		return "", err
+	}
+
+	pubFenceETag, err := backend.PutIfMatch(ctx, pointerKey, fencedCurJSON, "application/json", expected)
+	if err != nil {
+		return "", fmt.Errorf("objstore: acquire publish lease on %q: %w", pointerKey, err)
+	}
+	pubFenceETag = normalizeETag(pubFenceETag)
+	if pubFenceETag == "" {
+		return "", fmt.Errorf("objstore: acquire publish lease on %q returned empty ETag", pointerKey)
+	}
+
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if _, relErr := backend.PutIfMatch(releaseCtx, pointerKey, unfencedCurJSON, "application/json", pubFenceETag); relErr != nil && retErr == nil {
+			retErr = fmt.Errorf("objstore: release publish lease on %q: %w", pointerKey, relErr)
+		}
+	}()
+
+	if !time.Now().UTC().Before(pubLeaseExpires) {
+		return "", fmt.Errorf("objstore: publish lease %q expired at %s before creating %q: %w", pubLeaseID, pubLeaseExpires.Format(time.RFC3339Nano), versionedKey, ErrPreconditionFailed)
+	}
+	putCtx, putCancel := context.WithDeadline(ctx, pubLeaseExpires)
+	defer putCancel()
+	if _, err := backend.PutIfAbsent(putCtx, versionedKey, versionedJSON, "application/json"); err != nil {
+		if !errors.Is(err, ErrPreconditionFailed) {
+			return "", fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
+		}
+		existing, getErr := getter.Get(putCtx, versionedKey)
+		if getErr != nil {
+			return "", fmt.Errorf("objstore: verify existing versioned manifest %q: %w", versionedKey, getErr)
+		}
+		if !bytes.Equal(existing, versionedJSON) {
+			return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
+		}
+	}
+
+	if !time.Now().UTC().Before(pubLeaseExpires) {
+		return "", fmt.Errorf("objstore: publish lease %q expired at %s before committing %q: %w", pubLeaseID, pubLeaseExpires.Format(time.RFC3339Nano), pointerKey, ErrPreconditionFailed)
+	}
+	newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", pubFenceETag)
+	if err != nil {
+		return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
+	}
+	committed = true
+	return newETag, nil
+}
+
 func validateManifest(m *SnapshotManifest) error {
 	if m == nil {
 		return errors.New("objstore: manifest is nil")
@@ -957,8 +1285,8 @@ func validateManifest(m *SnapshotManifest) error {
 	if m.SchemaVersion != SnapshotManifestSchemaVersion {
 		return fmt.Errorf("objstore: unsupported manifest schema_version %d (want %d)", m.SchemaVersion, SnapshotManifestSchemaVersion)
 	}
-	if strings.TrimSpace(m.SnapshotID) == "" {
-		return errors.New("objstore: manifest snapshot_id is empty")
+	if err := validateSnapshotID(m.SnapshotID); err != nil {
+		return fmt.Errorf("objstore: manifest %w", err)
 	}
 	if _, err := validateSafeRelPath(m.MetaFile); err != nil {
 		return fmt.Errorf("objstore: invalid manifest meta_file: %w", err)

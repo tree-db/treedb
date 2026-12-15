@@ -150,6 +150,11 @@ func NewS3ExpressBackend(cfg S3ExpressConfig, client *http.Client, headers map[s
 	if client != nil {
 		cloned = *client
 	}
+	checkRedirect, err := sameOriginRedirectCheck(resolved.endpointURL, cloned.CheckRedirect)
+	if err != nil {
+		return nil, err
+	}
+	cloned.CheckRedirect = checkRedirect
 	baseRT := cloned.Transport
 	if baseRT == nil {
 		baseRT = http.DefaultTransport
@@ -345,7 +350,13 @@ func (t *s3ExpressTransport) signObjectRequest(req *http.Request, sess s3Express
 	req.Header.Del("X-Amz-Security-Token")
 	req.Header.Del("Authorization")
 	req.Header.Del("X-Amz-Date")
-	req.Header.Del("X-Amz-Content-Sha256")
+	if payloadHash := strings.TrimSpace(req.Header.Get("X-Amz-Content-Sha256")); payloadHash != "" {
+		if strings.EqualFold(payloadHash, unsignedPayloadSHA256) {
+			req.Header.Set("X-Amz-Content-Sha256", unsignedPayloadSHA256)
+		} else if !isValidSHA256Hex(payloadHash) {
+			req.Header.Del("X-Amz-Content-Sha256")
+		}
+	}
 	req.Header.Set("x-amz-s3session-token", sess.sessionToken)
 
 	return signRequestV4(req, SigV4Config{

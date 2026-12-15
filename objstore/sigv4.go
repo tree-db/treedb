@@ -73,9 +73,60 @@ type SigV4Transport struct {
 	Config SigV4Config
 }
 
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameOriginURLs(base, target *url.URL) bool {
+	if base == nil || target == nil || base.Scheme == "" || target.Scheme == "" || base.Hostname() == "" || target.Hostname() == "" {
+		return false
+	}
+	if !strings.EqualFold(base.Scheme, target.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(base.Hostname(), target.Hostname()) {
+		return false
+	}
+	return effectiveURLPort(base) == effectiveURLPort(target)
+}
+
+func sameOriginRedirectCheck(baseURL string, next func(*http.Request, []*http.Request) error) (func(*http.Request, []*http.Request) error, error) {
+	parsedBase, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || parsedBase.Scheme == "" || parsedBase.Hostname() == "" {
+		return nil, fmt.Errorf("objstore: invalid baseURL %q", baseURL)
+	}
+	return func(req *http.Request, via []*http.Request) error {
+		if req == nil || req.URL == nil || !sameOriginURLs(parsedBase, req.URL) {
+			target := "<nil>"
+			if req != nil && req.URL != nil {
+				target = req.URL.Scheme + "://" + req.URL.Host
+			}
+			return fmt.Errorf("objstore: refused cross-origin or scheme-changing redirect from %s://%s to %s", parsedBase.Scheme, parsedBase.Host, target)
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}, nil
+}
+
 // NewS3SigV4Backend constructs an HTTPBackend whose HTTP client signs every
 // request with AWS SigV4 (compatible with AWS S3, S3 Express One Zone,
-// Cloudflare R2, Latitude.sh Object Storage, and MinIO).
+// Cloudflare R2, Latitude.sh Object Storage, and MinIO). Cross-origin redirects
+// are refused so signed credentials are never forwarded to another origin.
 func NewS3SigV4Backend(baseURL string, cfg SigV4Config, client *http.Client, headers map[string]string) (*HTTPBackend, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		return nil, errors.New("objstore: S3 baseURL is empty")
@@ -87,6 +138,11 @@ func NewS3SigV4Backend(baseURL string, cfg SigV4Config, client *http.Client, hea
 	if client != nil {
 		cloned = *client
 	}
+	checkRedirect, err := sameOriginRedirectCheck(baseURL, cloned.CheckRedirect)
+	if err != nil {
+		return nil, err
+	}
+	cloned.CheckRedirect = checkRedirect
 	baseRT := cloned.Transport
 	if baseRT == nil {
 		baseRT = http.DefaultTransport
@@ -286,7 +342,7 @@ func canonicalHeadersAndSigned(h http.Header, host string) (canonicalHeaders, si
 		if lk == "authorization" || lk == "host" || lk == "user-agent" || lk == "accept-encoding" {
 			continue
 		}
-		if strings.HasPrefix(lk, "x-amz-") || lk == "content-type" || lk == "range" {
+		if strings.HasPrefix(lk, "x-amz-") || lk == "content-type" || lk == "range" || lk == "if-match" || lk == "if-none-match" {
 			cleanVals := make([]string, len(vals))
 			for i, v := range vals {
 				cleanVals[i] = trimAllSpaces(v)

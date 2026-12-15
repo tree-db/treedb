@@ -10639,12 +10639,16 @@ func (c *radixPhase2Collector) harvestTable(
 					return err
 				}
 				ok, err := cp.havingExpr.EvalBool(tupScratch, emptyMeta, &scratch.RowArena, sem)
-				scratch.RowArena.Reset()
 				if err != nil {
+					scratch.RowArena.Reset()
 					return err
 				}
 				if !ok {
+					scratch.RowArena.Reset()
 					continue
+				}
+				if !tbl.plan.hasDateTruncKey && !tbl.plan.hasDerivedKeys {
+					scratch.RowArena.Reset()
 				}
 				for oi, ob := range cp.orderBy {
 					v, err := ob.expr.Eval(tupScratch, emptyMeta, &scratch.RowArena, sem)

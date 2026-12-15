@@ -235,6 +235,10 @@ func TestRadixW15B_DateTruncExhaustiveParity(t *testing.T) {
 	cols := []string{"EventTime", "PlainEventTime", "EventTS"}
 	for _, colName := range cols {
 		for _, unit := range units {
+			offset := 3
+			if unit == "month" || unit == "year" {
+				offset = 0
+			}
 			for _, desc := range []bool{false, true} {
 				for _, nullsLast := range []bool{false, true} {
 					plan := QueryPlan{
@@ -249,7 +253,7 @@ func TestRadixW15B_DateTruncExhaustiveParity(t *testing.T) {
 						OrderBy: []OrderBySpec{
 							{Expr: Field("M"), Desc: desc, NullsLast: nullsLast},
 						},
-						Offset: 3,
+						Offset: offset,
 						Limit:  12,
 					}
 					got, _, tel := runPlanWithRadixToggle(t, col, mgr, plan, opts, false)
@@ -257,6 +261,9 @@ func TestRadixW15B_DateTruncExhaustiveParity(t *testing.T) {
 					label := fmt.Sprintf("col=%s unit=%s desc=%v nullsLast=%v", colName, unit, desc, nullsLast)
 					if !tel.usedRadix {
 						t.Fatalf("%s: expected radix fast path to execute, got usedRadix=false", label)
+					}
+					if len(got) == 0 {
+						t.Fatalf("%s: expected non-empty rows", label)
 					}
 					assertRowsEqual(t, label, got, want)
 				}
@@ -336,12 +343,46 @@ func TestRadixW15B_DateTruncExhaustiveParity(t *testing.T) {
 	}
 	assertRowsEqual(t, "multiPlan", gotMulti, wantMulti)
 
-	// 4. Tight MaxMemoryBytes verifies RowArena reset on direct-order Top-K.
+	// 4. HAVING + allocating ORDER BY expression (e.g. CONCAT('x', M)) verifies
+	//    RowArena is NOT reset between HAVING and ORDER BY while tupScratch holds
+	//    arena-backed DATE_TRUNC string keys.
+	for _, desc := range []bool{false, true} {
+		havingAllocOrderPlan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{
+					{Name: "M", Expr: Call("DATE_TRUNC", Lit(StringValue("hour")), Field("EventTime"))},
+				},
+				Aggs: []AggSpec{
+					{Name: "PageViews", Op: AggCountStar},
+				},
+			},
+			Having: Gte(Field("PageViews"), Lit(Int64Value(2))),
+			OrderBy: []OrderBySpec{
+				{Expr: Call("CONCAT", Lit(StringValue("x")), Field("M")), Desc: desc},
+			},
+			Limit: 15,
+		}
+		gotHO, _, telHO := runPlanWithRadixToggle(t, col, mgr, havingAllocOrderPlan, opts, false)
+		wantHO, _, _ := runPlanWithRadixToggle(t, col, mgr, havingAllocOrderPlan, opts, true)
+		label := fmt.Sprintf("having_concat_order_desc=%v", desc)
+		if !telHO.usedRadix {
+			t.Fatalf("%s: expected radix fast path to execute", label)
+		}
+		if len(gotHO) == 0 {
+			t.Fatalf("%s: expected non-empty rows", label)
+		}
+		assertRowsEqual(t, label, gotHO, wantHO)
+	}
+
+	// 5. Tight MaxMemoryBytes verifies RowArena reset on direct-order Top-K.
 	tightOpts := QueryOptions{
 		NullSemantics:  NullSemanticsSQL,
 		MaxMemoryBytes: 512 << 10,
 	}
-	gotTight, _, _ := runPlanWithRadixToggle(t, col, mgr, q42Plan, tightOpts, false)
+	gotTight, _, telTight := runPlanWithRadixToggle(t, col, mgr, q42Plan, tightOpts, false)
+	if !telTight.usedRadix {
+		t.Fatalf("Q42_tight_mem: expected radix fast path to execute")
+	}
 	assertRowsEqual(t, "Q42_tight_mem", gotTight, wantQ42)
 }
 

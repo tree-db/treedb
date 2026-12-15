@@ -240,14 +240,73 @@ func TestPGWire_PG17_TransactionsRegress(t *testing.T) {
 				mustExecOK(t, c, `COMMIT`, 'I')
 				mustScalarEq(t, c, `SELECT COUNT(*) FROM tx_ro`, "2")
 
-				// SET TRANSACTION outside tx fails with 25P01 and stays idle.
-				mustExecErrCode(t, c, `SET TRANSACTION READ ONLY`, SQLStateNoActiveSQLTransaction, 'I')
+				// SET TRANSACTION outside tx has no effect and stays idle.
+				mustExecOK(t, c, `SET TRANSACTION READ ONLY`, 'I')
 
 				// SET TRANSACTION after first query fails with 25001 and enters 'E'.
 				mustExecOK(t, c, `BEGIN`, 'T')
 				mustScalarEq(t, c, `SELECT 1`, "1")
 				mustExecErrCode(t, c, `SET TRANSACTION READ ONLY`, SQLStateActiveSQLTransaction, 'E')
 				mustExecOK(t, c, `ROLLBACK`, 'I')
+			})
+
+			t.Run("PlainBeginReadCommitted", func(t *testing.T) {
+				env := startPG17TestEnv(t, eng)
+				a := dialPG(t, "tcp", env.addr, false)
+				defer a.close()
+				b := dialPG(t, "tcp", env.addr, false)
+				defer b.close()
+				mustExecOK(t, a, eng.createDDL("tx_default"), 'I')
+				mustExecOK(t, a, eng.insertSQL("tx_default", "k1", 10), 'I')
+				read := fmt.Sprintf("SELECT v FROM tx_default WHERE %s = 'k1'", eng.pkCol)
+				mustExecOK(t, a, "BEGIN", 'T')
+				mustScalarEq(t, a, read, "10")
+				mustExecOK(t, b, fmt.Sprintf("UPDATE tx_default SET v=42 WHERE %s = 'k1'", eng.pkCol), 'I')
+				mustScalarEq(t, a, read, "42")
+				mustScalarEq(t, a, "SHOW transaction_isolation", "read committed")
+				mustExecOK(t, a, "COMMIT", 'I')
+			})
+
+			t.Run("SessionIsolation", func(t *testing.T) {
+				env := startPG17TestEnv(t, eng)
+				c := dialPG(t, "tcp", env.addr, false)
+				defer c.close()
+				const current = "SHOW transaction_isolation"
+				const def = "SHOW default_transaction_isolation"
+				mustScalarEq(t, c, current, "read committed")
+				mustScalarEq(t, c, def, "read committed")
+				mustExecOK(t, c, "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ", 'I')
+				mustExecOK(t, c, "BEGIN", 'T')
+				mustScalarEq(t, c, current, "repeatable read")
+				mustExecOK(t, c, "SET LOCAL transaction_isolation TO 'read uncommitted'", 'T')
+				mustScalarEq(t, c, current, "read uncommitted")
+				mustExecOK(t, c, "SET SESSION default_transaction_isolation TO 'serializable'", 'T')
+				mustExecOK(t, c, "SAVEPOINT sp", 'T')
+				mustExecOK(t, c, "RESET default_transaction_isolation", 'T')
+				mustScalarEq(t, c, def, "read committed")
+				mustExecOK(t, c, "ROLLBACK TO sp", 'T')
+				mustScalarEq(t, c, def, "serializable")
+				mustExecOK(t, c, "ROLLBACK AND CHAIN", 'T')
+				mustScalarEq(t, c, current, "read uncommitted")
+				mustScalarEq(t, c, def, "repeatable read")
+				mustExecOK(t, c, "SET default_transaction_isolation='serializable'", 'T')
+				mustExecOK(t, c, "SET LOCAL default_transaction_isolation='read committed'", 'T')
+				mustScalarEq(t, c, def, "read committed")
+				mustExecOK(t, c, "COMMIT AND CHAIN", 'T')
+				mustScalarEq(t, c, current, "read uncommitted")
+				mustScalarEq(t, c, def, "serializable")
+				mustExecOK(t, c, "COMMIT", 'I')
+				mustScalarEq(t, c, current, "serializable")
+				mustExecOK(t, c, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", 'I')
+				mustExecOK(t, c, "SET LOCAL default_transaction_isolation='read committed'", 'I')
+				mustScalarEq(t, c, def, "serializable")
+				mustExecErrCode(t, c, "SET default_transaction_isolation='invalid'", "22023", 'I')
+				mustExecOK(t, c, "RESET ALL", 'I')
+				mustScalarEq(t, c, def, "read committed")
+				mustExecOK(t, c, "BEGIN", 'T')
+				mustScalarEq(t, c, "SELECT 1", "1")
+				mustExecErrCode(t, c, "SET LOCAL transaction_isolation='serializable'", "25001", 'E')
+				mustExecOK(t, c, "ROLLBACK", 'I')
 			})
 
 			t.Run("IsolationLevel_ReadCommitted_vs_RepeatableRead", func(t *testing.T) {
@@ -915,4 +974,38 @@ func TestPGWire_PG17_InsertConflictRegress(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Statement refresh must preserve local DDL, including a table with no
+// committed handle yet. Exercise both rollback and durable reopen.
+func TestPGWire_PG17_ReadCommittedDDLReopen(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{DefaultEngine: "row"}
+	const ddl = "CREATE TABLE rc_ddl (id TEXT PRIMARY KEY NOT NULL, v INT NOT NULL) ENGINE = row"
+	const read = "SELECT v FROM rc_ddl WHERE id='foo'"
+	if !t.Run("rollbackAndCommit", func(t *testing.T) {
+		env := startNativeTestServerInDir(t, cfg, dir)
+		c := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+		mustExecOK(t, c, "BEGIN", 'T')
+		mustExecOK(t, c, ddl, 'T')
+		mustExecOK(t, c, "INSERT INTO rc_ddl VALUES ('foo', 1)", 'T')
+		mustScalarEq(t, c, read, "1")
+		mustExecOK(t, c, "ROLLBACK", 'I')
+		mustExecOK(t, c, "BEGIN", 'T')
+		mustExecOK(t, c, ddl, 'T')
+		mustExecOK(t, c, "INSERT INTO rc_ddl VALUES ('foo', 2)", 'T')
+		mustScalarEq(t, c, read, "2")
+		mustExecOK(t, c, "COMMIT", 'I')
+		mustExecOK(t, c, "BEGIN", 'T')
+		mustExecOK(t, c, "DROP TABLE rc_ddl", 'T')
+		mustExecOK(t, c, "ROLLBACK", 'I')
+		mustScalarEq(t, c, read, "2")
+	}) {
+		return
+	}
+	env := startNativeTestServerInDir(t, cfg, dir)
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustScalarEq(t, c, read, "2")
 }

@@ -11,7 +11,11 @@ import (
 
 func startNativeTestServer(tb testing.TB, cfg Config) *testEnv {
 	tb.Helper()
-	dir := tb.TempDir()
+	return startNativeTestServerInDir(tb, cfg, tb.TempDir())
+}
+
+func startNativeTestServerInDir(tb testing.TB, cfg Config, dir string) *testEnv {
+	tb.Helper()
 	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
 	opts.MemtableMode = "cow_btree"
 	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
@@ -139,7 +143,7 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 
 			// Probe whether this table format supports multi-document MVCC txns.
 			reset(t)
-			if err := hermitageExec(c1, `BEGIN`); err != nil {
+			if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 				t.Fatalf("BEGIN: %v", err)
 			}
 			probeErr := hermitageExec(c1, `UPDATE hermitage SET v = 11 WHERE id = '1'`)
@@ -189,10 +193,10 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 
 			t.Run("G1a_AbortedRead", func(t *testing.T) {
 				reset(t)
-				if err := hermitageExec(c1, `BEGIN`); err != nil {
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c1 BEGIN: %v", err)
 				}
-				if err := hermitageExec(c2, `BEGIN`); err != nil {
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c2 BEGIN: %v", err)
 				}
 				if err := hermitageExec(c1, `UPDATE hermitage SET v = 101 WHERE id = '1'`); err != nil {
@@ -219,10 +223,10 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 
 			t.Run("G1b_IntermediateRead", func(t *testing.T) {
 				reset(t)
-				if err := hermitageExec(c1, `BEGIN`); err != nil {
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c1 BEGIN: %v", err)
 				}
-				if err := hermitageExec(c2, `BEGIN`); err != nil {
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c2 BEGIN: %v", err)
 				}
 				if err := hermitageExec(c1, `UPDATE hermitage SET v = 101 WHERE id = '1'`); err != nil {
@@ -252,10 +256,10 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 
 			t.Run("G1c_CircularInformationFlow", func(t *testing.T) {
 				reset(t)
-				if err := hermitageExec(c1, `BEGIN`); err != nil {
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c1 BEGIN: %v", err)
 				}
-				if err := hermitageExec(c2, `BEGIN`); err != nil {
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c2 BEGIN: %v", err)
 				}
 				if err := hermitageExec(c1, `UPDATE hermitage SET v = 11 WHERE id = '1'`); err != nil {
@@ -285,10 +289,10 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 
 			t.Run("P4_LostUpdate", func(t *testing.T) {
 				reset(t)
-				if err := hermitageExec(c1, `BEGIN`); err != nil {
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c1 BEGIN: %v", err)
 				}
-				if err := hermitageExec(c2, `BEGIN`); err != nil {
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c2 BEGIN: %v", err)
 				}
 				if _, err := hermitageScalar(t, c1, `SELECT v FROM hermitage WHERE id = '1'`); err != nil {
@@ -321,10 +325,10 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 
 			t.Run("G_single_ReadSkew", func(t *testing.T) {
 				reset(t)
-				if err := hermitageExec(c1, `BEGIN`); err != nil {
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c1 BEGIN: %v", err)
 				}
-				if err := hermitageExec(c2, `BEGIN`); err != nil {
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c2 BEGIN: %v", err)
 				}
 				r1, err := hermitageScalar(t, c1, `SELECT v FROM hermitage WHERE id = '1'`)
@@ -388,14 +392,14 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 
 			t.Run("G2_PredicatePhantom", func(t *testing.T) {
 				reset(t)
-				if err := hermitageExec(c1, `BEGIN`); err != nil {
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c1 BEGIN: %v", err)
 				}
 				cnt1, err := hermitageScalar(t, c1, `SELECT COUNT(*) FROM hermitage WHERE v = 10`)
 				if err != nil {
 					t.Fatalf("c1 COUNT before: %v", err)
 				}
-				if err := hermitageExec(c2, `BEGIN`); err != nil {
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 					t.Fatalf("c2 BEGIN: %v", err)
 				}
 				if err := hermitageExec(c2, spec.insert3); err != nil {
@@ -416,7 +420,7 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 				}
 			})
 
-			t.Run("ReadOnly_And_UnsupportedIsolationLevels", func(t *testing.T) {
+			t.Run("ReadOnly_And_ReadUncommitted", func(t *testing.T) {
 				reset(t)
 				if err := hermitageExec(c1, `BEGIN READ ONLY`); err != nil {
 					t.Fatalf("BEGIN READ ONLY: %v", err)
@@ -426,12 +430,11 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 				}
 				_ = hermitageExec(c1, `ROLLBACK`)
 
-				for _, level := range []string{"READ UNCOMMITTED"} {
-					err := hermitageExec(c1, fmt.Sprintf("BEGIN ISOLATION LEVEL %s", level))
-					if err == nil || err.Code != "0A000" {
-						t.Fatalf("BEGIN ISOLATION LEVEL %s: got %v, want fail-closed 0A000", level, err)
-					}
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ UNCOMMITTED`); err != nil {
+					t.Fatal(err)
 				}
+				mustScalarEq(t, c1, "SHOW transaction_isolation", "read uncommitted")
+				mustExecOK(t, c1, "ROLLBACK", 'I')
 			})
 		})
 	}
@@ -493,8 +496,8 @@ func TestPGWire_HermitageReadCommitted(t *testing.T) {
 			t.Run("ShowTransactionIsolation_And_SetTransaction", func(t *testing.T) {
 				reset(t)
 				iso, err := hermitageScalar(t, c1, `SHOW transaction_isolation`)
-				if err != nil || iso != "repeatable read" {
-					t.Fatalf("default SHOW transaction_isolation = %q, %v (want repeatable read)", iso, err)
+				if err != nil || iso != "read committed" {
+					t.Fatalf("default SHOW transaction_isolation = %q, %v (want read committed)", iso, err)
 				}
 				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
 					t.Fatalf("BEGIN READ COMMITTED: %v", err)
@@ -507,8 +510,8 @@ func TestPGWire_HermitageReadCommitted(t *testing.T) {
 					t.Fatalf("COMMIT: %v", err)
 				}
 				iso, err = hermitageScalar(t, c1, `SHOW transaction_isolation`)
-				if err != nil || iso != "repeatable read" {
-					t.Fatalf("post-commit SHOW transaction_isolation = %q, %v (want repeatable read)", iso, err)
+				if err != nil || iso != "read committed" {
+					t.Fatalf("post-commit SHOW transaction_isolation = %q, %v (want read committed)", iso, err)
 				}
 
 				// SET TRANSACTION ISOLATION LEVEL READ COMMITTED before first query.
@@ -864,8 +867,8 @@ func TestPGWire_HermitageSerializable(t *testing.T) {
 			t.Run("ShowTransactionIsolation_And_SetTransaction", func(t *testing.T) {
 				reset(t)
 				iso, err := hermitageScalar(t, c1, `SHOW transaction_isolation`)
-				if err != nil || iso != "repeatable read" {
-					t.Fatalf("default SHOW transaction_isolation = %q, %v (want repeatable read)", iso, err)
+				if err != nil || iso != "read committed" {
+					t.Fatalf("default SHOW transaction_isolation = %q, %v (want read committed)", iso, err)
 				}
 				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL SERIALIZABLE`); err != nil {
 					t.Fatalf("BEGIN SERIALIZABLE: %v", err)

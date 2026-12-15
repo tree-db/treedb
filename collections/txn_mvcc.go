@@ -464,6 +464,11 @@ func (tx *Transaction) RefreshSnapshot() error {
 	}
 
 	for name, st := range tx.collections {
+		// An uncommitted CREATE has no backing collection or snapshot view.
+		// Its schema and data live entirely in the transaction overlay.
+		if !st.existedInSnap && st.col == nil {
+			continue
+		}
 		var (
 			view        *CollectionReadView
 			meta        CollectionMeta
@@ -515,12 +520,17 @@ func (tx *Transaction) RefreshSnapshot() error {
 
 	var closeErr error
 	for name, st := range tx.collections {
+		rv, ok := rebuilt[name]
+		if !ok {
+			continue
+		}
 		if st.view != nil {
 			closeErr = errors.Join(closeErr, st.view.Close())
 		}
-		rv := rebuilt[name]
 		st.view = rv.view
-		st.meta = rv.meta
+		if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && !st.indexAltered {
+			st.meta = rv.meta
+		}
 		st.nativeIncarnation = rv.incarnation
 		st.nativeDocGen = rv.docGen
 

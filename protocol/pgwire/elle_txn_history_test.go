@@ -86,7 +86,7 @@ func TestPGWire_ElleBankConservation(t *testing.T) {
 						to := (from + 1 + rng.Intn(numAccounts-1)) % numAccounts
 						amt := 1 + rng.Intn(10)
 
-						if err := hermitageExec(c, `BEGIN`); err != nil {
+						if err := hermitageExec(c, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 							otherErrs.Add(1)
 							continue
 						}
@@ -132,7 +132,7 @@ func TestPGWire_ElleBankConservation(t *testing.T) {
 					c := dialPG(t, "tcp", env.addr, false)
 					defer c.close()
 					for i := 0; i < auditReads; i++ {
-						if err := hermitageExec(c, `BEGIN READ ONLY`); err != nil {
+						if err := hermitageExec(c, `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`); err != nil {
 							otherErrs.Add(1)
 							continue
 						}
@@ -315,7 +315,7 @@ func TestPGWire_ElleListAppendHistory(t *testing.T) {
 							reads:  make(map[string][]int),
 							writes: make(map[string]int),
 						}
-						if err := hermitageExec(c, `BEGIN`); err != nil {
+						if err := hermitageExec(c, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 							otherErrs.Add(1)
 							continue
 						}
@@ -637,7 +637,7 @@ func TestPGWire_ElleSavepointAndOnConflict(t *testing.T) {
 								recMu.Unlock()
 							}
 
-							if err := hermitageExec(c, `BEGIN`); err != nil {
+							if err := hermitageExec(c, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 								otherErrs.Add(1)
 								continue
 							}
@@ -785,7 +785,7 @@ func TestPGWire_ElleSavepointAndOnConflict(t *testing.T) {
 					c := dialPG(t, "tcp", env.addr, false)
 					defer c.close()
 					for i := 0; i < auditorReads; i++ {
-						if err := hermitageExec(c, `BEGIN READ ONLY`); err != nil {
+						if err := hermitageExec(c, `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`); err != nil {
 							otherErrs.Add(1)
 							continue
 						}
@@ -957,7 +957,7 @@ func TestPGWire_ElleSavepointAndOnConflict(t *testing.T) {
 							to := (from + 1 + rng.Intn(numAccounts-1)) % numAccounts
 							amt := 1 + rng.Intn(10)
 
-							if err := hermitageExec(c, `BEGIN`); err != nil {
+							if err := hermitageExec(c, `BEGIN ISOLATION LEVEL REPEATABLE READ`); err != nil {
 								otherErrs.Add(1)
 								continue
 							}
@@ -1057,7 +1057,7 @@ func TestPGWire_ElleSavepointAndOnConflict(t *testing.T) {
 						c := dialPG(t, "tcp", env.addr, false)
 						defer c.close()
 						for i := 0; i < auditReads; i++ {
-							if err := hermitageExec(c, `BEGIN READ ONLY`); err != nil {
+							if err := hermitageExec(c, `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`); err != nil {
 								otherErrs.Add(1)
 								continue
 							}

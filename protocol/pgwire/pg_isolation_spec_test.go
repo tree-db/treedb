@@ -183,7 +183,7 @@ func TestPGWire_PostgresIsolationSpecs(t *testing.T) {
 			},
 			sessions: []string{"s1", "s2", "s3"},
 			steps: map[string]isolationStep{
-				"s1_begin":    {name: "s1_begin", session: "s1", sql: `BEGIN READ ONLY`},
+				"s1_begin":    {name: "s1_begin", session: "s1", sql: `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`},
 				"s1_sum_init": {name: "s1_sum_init", session: "s1", sql: `SELECT SUM(v) FROM t`, wantScalar: "30"},
 				"s2_begin":    {name: "s2_begin", session: "s2", sql: `BEGIN`},
 				"s2_ins":      {name: "s2_ins", session: "s2", sql: `INSERT INTO t (_id, id, v) VALUES ('3', '3', 30)`},
@@ -334,7 +334,7 @@ func TestPGWire_PostgresIsolationSpecs(t *testing.T) {
 			},
 			sessions: []string{"s1", "s2", "s3"},
 			steps: map[string]isolationStep{
-				"s1_begin":    {name: "s1_begin", session: "s1", sql: `BEGIN READ ONLY`},
+				"s1_begin":    {name: "s1_begin", session: "s1", sql: `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`},
 				"s1_sum_init": {name: "s1_sum_init", session: "s1", sql: `SELECT SUM(v) FROM t`, wantScalar: "30"},
 				"s2_begin":    {name: "s2_begin", session: "s2", sql: `BEGIN`},
 				"s2_ins":      {name: "s2_ins", session: "s2", sql: `INSERT INTO t (id, v) VALUES ('3', 30)`},

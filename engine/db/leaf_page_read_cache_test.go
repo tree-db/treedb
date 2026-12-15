@@ -1698,7 +1698,7 @@ func TestLeafPageReadCacheVerifiedRecordUpgradeExistingOnly(t *testing.T) {
 }
 
 func TestLeafPageReadCache_RetireLeafPtrsReusesBackingWithoutAlloc(t *testing.T) {
-	cache := newLeafPageReadCache(64)
+	cache := newLeafPageReadCache(256)
 	leafA := bytes.Repeat([]byte{0x11}, page.PageSize)
 	leafB := bytes.Repeat([]byte{0x22}, page.PageSize)
 
@@ -1714,14 +1714,32 @@ func TestLeafPageReadCache_RetireLeafPtrsReusesBackingWithoutAlloc(t *testing.T)
 		t.Fatalf("initial stats=%+v, want entries=16 backing=%d", before, 16*page.PageSize)
 	}
 
-	// Retire all 16 pointers: entries drop to 0 while backing buffers remain warm.
+	countFreePages := func() int {
+		total := 0
+		for i := range cache.slabShards {
+			shard := &cache.slabShards[i]
+			shard.mu.Lock()
+			total += len(shard.freePages)
+			shard.mu.Unlock()
+		}
+		return total
+	}
+
+	// Retire all 16 pointers: entries and active BackingBytes drop to 0 while
+	// backing buffers are recycled into their slab shard's freePages freelist.
 	evicted := cache.retireLeafPtrs(ptrs)
 	if evicted != 16 {
 		t.Fatalf("retireLeafPtrs evicted=%d, want 16", evicted)
 	}
 	afterRetire := cache.stats()
-	if afterRetire.Entries != 0 || afterRetire.BackingBytes != before.BackingBytes {
-		t.Fatalf("after retire stats=%+v, want entries=0 backing=%d", afterRetire, before.BackingBytes)
+	if afterRetire.Entries != 0 || afterRetire.BackingBytes != 0 {
+		t.Fatalf("after retire stats=%+v, want entries=0 backing=0", afterRetire)
+	}
+	if got := countFreePages(); got != 16 {
+		t.Fatalf("after retire freePages=%d, want 16", got)
+	}
+	if got := cache.slabAllocatedBytes.Load(); got != beforeSlabAllocated {
+		t.Fatalf("slabAllocatedBytes changed on retire: got=%d want=%d", got, beforeSlabAllocated)
 	}
 	for _, ptr := range ptrs {
 		if _, ok := cache.get(ptr); ok {
@@ -1729,16 +1747,18 @@ func TestLeafPageReadCache_RetireLeafPtrsReusesBackingWithoutAlloc(t *testing.T)
 		}
 	}
 
-	// Re-storing into the same buckets must reuse warm backing buffers with 0
-	// new BackingBytes or slabAllocatedBytes.
+	// Re-storing 16 new pointers into DIFFERENT buckets within the same slab
+	// shard must reuse recycled backing pages from shard.freePages with 0 new
+	// slabAllocatedBytes.
 	usedOffsets := make(map[uint64]struct{}, len(ptrs))
 	for i := range ptrs {
+		origBucket := cache.bucketIndex(newLeafPageReadCacheKey(ptrs[i]))
+		origShard := origBucket & (leafPageReadCacheSlabShards - 1)
 		nextPtr := page.LeafLogPtr{FileID: 2, Offset: uint64((i + 1) * page.PageSize)}
-		// Pick a distinct replacement pointer in the exact same bucket as ptrs[i].
-		wantBucket := cache.bucketIndex(newLeafPageReadCacheKey(ptrs[i]))
 		for {
 			_, dup := usedOffsets[nextPtr.Offset]
-			if !dup && cache.bucketIndex(newLeafPageReadCacheKey(nextPtr)) == wantBucket {
+			b := cache.bucketIndex(newLeafPageReadCacheKey(nextPtr))
+			if !dup && b != origBucket && (b&(leafPageReadCacheSlabShards-1)) == origShard {
 				usedOffsets[nextPtr.Offset] = struct{}{}
 				break
 			}
@@ -1751,9 +1771,57 @@ func TestLeafPageReadCache_RetireLeafPtrsReusesBackingWithoutAlloc(t *testing.T)
 	if afterReuse.Entries != 16 {
 		t.Fatalf("after reuse entries=%d, want 16", afterReuse.Entries)
 	}
+	if got := countFreePages(); got != 0 {
+		t.Fatalf("after cross-bucket reuse freePages=%d, want 0 (freelist bypassed)", got)
+	}
 	if afterReuse.BackingBytes != before.BackingBytes || afterSlabAllocated != beforeSlabAllocated {
-		t.Fatalf("expected warm backing reuse without new allocs: before(backing=%d slab=%d) after(backing=%d slab=%d)",
+		t.Fatalf("expected cross-bucket shard freelist reuse without new allocs: before(backing=%d slab=%d) after(backing=%d slab=%d)",
 			before.BackingBytes, beforeSlabAllocated, afterReuse.BackingBytes, afterSlabAllocated)
+	}
+}
+
+func TestLeafPageReadCache_RetireLeafPtrsConcurrentClearAndStoreBudget(t *testing.T) {
+	cache := newLeafPageReadCache(512)
+	leaf := bytes.Repeat([]byte{0x33}, page.PageSize)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var dst [page.PageSize]byte
+			ptrs := make([]page.LeafLogPtr, 0, 32)
+			for round := 0; round < 20; round++ {
+				ptrs = ptrs[:0]
+				for i := 0; i < 32; i++ {
+					ptr := page.LeafLogPtr{
+						FileID: uint32(id + 1),
+						Offset: uint64((round*32 + i + 1) * page.PageSize),
+					}
+					cache.storeWrite(ptr, leaf)
+					ptrs = append(ptrs, ptr)
+					_, _, _ = cache.getTo(ptr, dst[:0])
+				}
+				cache.retireLeafPtrs(ptrs)
+				if round%5 == 0 {
+					cache.clearAndReleaseBacking()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Final quiescent clear must conserve 100% of the slab page budget with zero leaks.
+	cache.clearAndReleaseBacking()
+	st := cache.stats()
+	if st.Entries != 0 || st.BackingBytes != 0 {
+		t.Fatalf("after quiescent clear: entries=%d backing=%d, want 0/0", st.Entries, st.BackingBytes)
+	}
+	if got := cache.slabAllocatedBytes.Load(); got != 0 {
+		t.Fatalf("after quiescent clear: slabAllocatedBytes=%d, want 0", got)
+	}
+	if got := cache.remainingSlabPages.Load(); got != int64(cache.capacity) {
+		t.Fatalf("after quiescent clear: remainingSlabPages=%d, want %d", got, cache.capacity)
 	}
 }
 

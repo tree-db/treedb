@@ -69,6 +69,47 @@ func (s *journalFileSync) alreadySynced(seq, stableBytes uint64) bool {
 	return s.err() == nil && s.syncedSeq == seq && s.syncedBytes >= stableBytes
 }
 
+// alreadySyncedOrErr checks under s.mu whether (seq, stableBytes) is already
+// durably synced while strictly surfacing any latched fail-stop sync failure.
+func (s *journalFileSync) alreadySyncedOrErr(seq, stableBytes uint64) (bool, error) {
+	if s == nil || seq == 0 {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.err(); err != nil {
+		return false, err
+	}
+	return s.syncedSeq == seq && s.syncedBytes >= stableBytes, nil
+}
+
+// runDSyncThrough executes a fused write+dsync operation serialized with other
+// file syncs on this journal. Callers probe RWF_DSYNC support before invoking
+// runDSyncThrough; any error returned by fn latches fail-stop via
+// recordFailureLocked.
+func (s *journalFileSync) runDSyncThrough(seq, stableBytes uint64, fn func() error) error {
+	if s == nil {
+		return fn()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.err(); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		return s.recordFailureLocked(err)
+	}
+	if seq != 0 {
+		if seq > s.syncedSeq {
+			s.syncedSeq = seq
+			s.syncedBytes = stableBytes
+		} else if seq == s.syncedSeq && stableBytes > s.syncedBytes {
+			s.syncedBytes = stableBytes
+		}
+	}
+	return nil
+}
+
 // recordFailure retains an error from an operation that already ran, even
 // when a captured sync has independently failed.
 func (s *journalFileSync) recordFailure(cause error) error {

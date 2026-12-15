@@ -114,6 +114,20 @@ type leafPageUnsafeToReaderWithCacheHit interface {
 	ReadUnsafeToWithCacheHit(ptr page.ValuePtr, dst []byte) ([]byte, bool, bool, error)
 }
 
+// LeafPageViewLease releases a zero-copy read-only view borrowed from a
+// LeafPageUnsafeViewReader (for example, a leafPageReadCache slot RLock).
+type LeafPageViewLease interface {
+	ReleaseLeafLogPageView()
+}
+
+// LeafPageUnsafeViewReader is an optional zero-copy read fast path for
+// LeafPageReader implementations that can pin a cached outer-leaf page without
+// copying it into scratch memory. Callers must release the returned lease
+// before the slice can escape or be invalidated.
+type LeafPageUnsafeViewReader interface {
+	ReadUnsafeView(ptr page.ValuePtr) ([]byte, LeafPageViewLease, bool, error)
+}
+
 var leafPageScratchPool = sync.Pool{
 	New: func() any {
 		return make([]byte, 0, page.PageSize)
@@ -2257,6 +2271,36 @@ func (z *Zipper) loadNode(id uint64, scratchCtx *mergeScratch) (node.Node, bool,
 	return z.loadNodeRef(page.PageChildRef(id), scratchCtx)
 }
 
+func (z *Zipper) loadNodeRefView(ref page.ChildRef, scratchCtx *mergeScratch) (node.Node, bool, []byte, bool, LeafPageViewLease, zipperNodeLoadSource, error) {
+	if z == nil || z.pager == nil {
+		return node.Node{}, false, nil, false, nil, zipperNodeLoadPager, errors.New("zipper: missing pager")
+	}
+	if ref.Kind == page.ChildRefLeafLog && !(z.outerLeavesInValueLog && z.leafRefCacheActive.Load()) && z.leafPageReader != nil {
+		if vr, ok := z.leafPageReader.(LeafPageUnsafeViewReader); ok {
+			ptr := ref.Log
+			data, lease, hit, err := vr.ReadUnsafeView(ptr.ValuePtr())
+			if err != nil {
+				if lease != nil {
+					lease.ReleaseLeafLogPageView()
+				}
+				return node.Node{}, false, nil, false, nil, zipperNodeLoadLeafLogView, err
+			}
+			if hit {
+				n, err := validateLoadedLeafLogNodeFrom("leaf-page reader cache", data)
+				if err != nil {
+					if lease != nil {
+						lease.ReleaseLeafLogPageView()
+					}
+					return node.Node{}, false, nil, false, nil, zipperNodeLoadLeafLogCache, fmt.Errorf("%w ptr=(file=%d off=%d len=0x%08x sub=%d)", err, ptr.FileID, ptr.Offset, ptr.RecordLengthHint, ptr.SubIndex)
+				}
+				return n, false, nil, false, lease, zipperNodeLoadLeafLogCache, nil
+			}
+		}
+	}
+	n, fromPager, scratch, scratchRef, source, err := z.loadNodeRef(ref, scratchCtx)
+	return n, fromPager, scratch, scratchRef, nil, source, err
+}
+
 func (z *Zipper) loadNodeRef(ref page.ChildRef, scratchCtx *mergeScratch) (node.Node, bool, []byte, bool, zipperNodeLoadSource, error) {
 	if z == nil || z.pager == nil {
 		return node.Node{}, false, nil, false, zipperNodeLoadPager, errors.New("zipper: missing pager")
@@ -2706,11 +2750,14 @@ func (z *Zipper) ensureRootPage(key []byte, ref page.ChildRef, metrics *adaptive
 // writeRecursive handles the COW merge.
 // Returns: newPageID, splits, error.
 func (z *Zipper) writeRecursive(ref page.ChildRef, ops []batch.Entry, ranges []batch.DeleteRange, maintenance bool, budget *maintenanceBudget, metrics *adaptive.Metrics, low, high []byte, retired *[]uint64, scratch *mergeScratch, isRoot bool, cfg applyRunConfig) (page.ChildRef, []Split, error) {
-	oldNode, oldFromPager, leafScratch, leafScratchRef, loadSource, err := z.loadNodeRef(ref, scratch)
+	oldNode, oldFromPager, leafScratch, leafScratchRef, leafViewLease, loadSource, err := z.loadNodeRefView(ref, scratch)
 	if err != nil {
 		return page.ChildRef{}, nil, err
 	}
 	recordZipperNodeLoad(metrics, ref, oldNode, loadSource)
+	if leafViewLease != nil {
+		defer leafViewLease.ReleaseLeafLogPageView()
+	}
 	if leafScratchRef {
 		defer releaseLeafPageScratch(scratch, leafScratch)
 	}

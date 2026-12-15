@@ -50,9 +50,12 @@ func (z *Zipper) CensusRootReadOnly(rootID uint64, limits ReadOnlyRootCensusLimi
 		if depth > result.MaxDepth {
 			result.MaxDepth = depth
 		}
-		n, _, leafScratch, leafScratchRef, _, err := z.loadNodeRef(ref, scratch)
+		n, _, leafScratch, leafScratchRef, leafViewLease, _, err := z.loadNodeRefView(ref, scratch)
 		if err != nil {
 			return err
+		}
+		if leafViewLease != nil {
+			defer leafViewLease.ReleaseLeafLogPageView()
 		}
 		if leafScratchRef {
 			defer releaseLeafPageScratch(scratch, leafScratch)

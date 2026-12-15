@@ -2482,6 +2482,25 @@ func (r *cachedLeafPageReader) ReadUnsafeTo(ptr page.ValuePtr, dst []byte) ([]by
 	return data, usedDst, err
 }
 
+// ReadUnsafeView borrows a zero-copy read-only view from leafPageReadCache on
+// cache hits when adaptive write admission is active. Adaptive write admission
+// uses strictly non-blocking TryLock() on cache buckets and slots, preventing
+// self-deadlock if a zipper merge writes a new leaf that hashes to the same
+// cache slot while the old leaf's read lease is still held.
+func (r *cachedLeafPageReader) ReadUnsafeView(ptr page.ValuePtr) ([]byte, zipper.LeafPageViewLease, bool, error) {
+	if r == nil || r.cache == nil || r.cache.writeAdmissionPolicy != LeafPageReadCacheWriteAdmissionAdaptive {
+		return nil, nil, false, nil
+	}
+	key, err := page.LeafLogPtrFromValuePtr(ptr)
+	if err != nil {
+		return nil, nil, false, nil
+	}
+	if data, slot, ok := r.cache.getViewLocked(key); ok {
+		return data, slot, true, nil
+	}
+	return nil, nil, false, nil
+}
+
 func (r *cachedLeafPageReader) ReadUnsafeToWithCacheHit(ptr page.ValuePtr, dst []byte) ([]byte, bool, bool, error) {
 	var key page.LeafLogPtr
 	var keyOK bool

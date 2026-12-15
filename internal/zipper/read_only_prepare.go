@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // ApplyOptions configures a root apply attempt.
@@ -1316,11 +1316,14 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 		result.addLeafSpan(ref, low, high, ops, opBase, ranges, rangeBase)
 		return nil
 	}
-	oldNode, _, leafScratch, leafScratchRef, loadSource, err := z.loadNodeRef(ref, scratch)
+	oldNode, _, leafScratch, leafScratchRef, leafViewLease, loadSource, err := z.loadNodeRefView(ref, scratch)
 	if err != nil {
 		return err
 	}
 	recordZipperNodeLoad(&result.Metrics, ref, oldNode, loadSource)
+	if leafViewLease != nil {
+		defer leafViewLease.ReleaseLeafLogPageView()
+	}
 	if leafScratchRef {
 		defer releaseLeafPageScratch(scratch, leafScratch)
 	}

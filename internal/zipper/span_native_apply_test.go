@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func TestSpanNativeApplyEligibilityStrictPointSpans(t *testing.T) {
@@ -210,5 +210,41 @@ func BenchmarkStitchSpanNativeBaseDelta(b *testing.B) {
 			b.Fatal(err)
 		}
 		scratch.reset()
+	}
+}
+
+func TestStitchSpanNative_ClonesEachInternalKeyOnce(t *testing.T) {
+	const numChildren = 64
+	z, rootID, leafIDs, keys := buildTestInternalTreeForStitch(t, true, numChildren)
+	scratch := newMergeScratch()
+	var metrics adaptive.Metrics
+	retired := make([]uint64, 0, 16)
+
+	targetIdx := numChildren / 2
+	repl := spanNativeLeafReplacements{
+		spans: []ReadOnlyLeafSpan{{
+			Ref:     page.PageChildRef(leafIDs[targetIdx]),
+			LowKey:  keys[targetIdx],
+			HighKey: keys[targetIdx+1],
+		}},
+		outputs: &spanNativeLeafOutputs{
+			pageIDs: []uint64{leafIDs[targetIdx]},
+		},
+	}
+
+	if _, _, changed, err := z.stitchSpanNativeRecursive(page.PageChildRef(rootID), nil, nil, repl, &metrics, &retired, scratch); err != nil {
+		t.Fatalf("stitchSpanNativeRecursive: %v", err)
+	} else if !changed {
+		t.Fatalf("expected stitchSpanNativeRecursive to report changed=true")
+	}
+
+	// Each non-empty separator key (indices 1..numChildren-1) must be cloned
+	// at most once into scratch.internalKeyScratch (not twice for key + nextKey).
+	wantMaxBytes := 0
+	for i := 1; i < numChildren; i++ {
+		wantMaxBytes += len(keys[i])
+	}
+	if got := len(scratch.internalKeyScratch); got != wantMaxBytes {
+		t.Fatalf("internalKeyScratch bytes = %d, want exactly %d (each separator cloned once)", got, wantMaxBytes)
 	}
 }

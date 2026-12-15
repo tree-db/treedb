@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
 	"strconv"
@@ -1348,6 +1349,28 @@ func newColumnBlockCachedDictFromFlatWithUTF8State(
 	forward map[string]int64,
 	reverse map[int64]string,
 ) *columnBlockCachedDict {
+	return newColumnBlockCachedDictFromFlatWithState(
+		arena,
+		offsets,
+		allASCII,
+		validUTF8State,
+		false,
+		fallbackValuesByCode,
+		forward,
+		reverse,
+	)
+}
+
+func newColumnBlockCachedDictFromFlatWithState(
+	arena []byte,
+	offsets []uint32,
+	allASCII bool,
+	validUTF8State int32,
+	knownSorted bool,
+	fallbackValuesByCode []string,
+	forward map[string]int64,
+	reverse map[int64]string,
+) *columnBlockCachedDict {
 	d := &columnBlockCachedDict{
 		forward: forward,
 		reverse: reverse,
@@ -1362,7 +1385,11 @@ func newColumnBlockCachedDictFromFlatWithUTF8State(
 		}
 		d.dictOffsets = offsets[:len(offsets):len(offsets)]
 		d.allASCII = allASCII
-		d.sorted = isFlatDictSorted(d.dictArena, d.dictOffsets)
+		if knownSorted {
+			d.sorted = true
+		} else {
+			d.sorted = isFlatDictSorted(d.dictArena, d.dictOffsets)
+		}
 		if allASCII {
 			d.validUTF8.Store(columnBlockDictUTF8Valid)
 		} else {
@@ -2213,7 +2240,8 @@ type columnBlockCacheShard struct {
 	granuleHits   uint64
 	granuleMisses uint64
 	tailAccess    atomic.Uint64 // lastAccess of shard.tail (0 when empty)
-	_             [56]byte      // prevent false sharing between adjacent shards
+	dictEntries   atomic.Int32  // resident dictionary entries in this shard
+	_             [52]byte      // prevent false sharing between adjacent shards
 }
 
 func (s *columnBlockCacheShard) updateTailAccessLocked() {
@@ -2285,6 +2313,25 @@ func (s *columnBlockCacheShard) removeLocked(idx int32) {
 	s.slots[idx].next = columnBlockCacheNoIdx
 }
 
+// removeLockedNoTailUpdate unlinks idx without storing to s.tailAccess.
+// Callers MUST invoke s.updateTailAccessLocked() before releasing s.mu.
+func (s *columnBlockCacheShard) removeLockedNoTailUpdate(idx int32) {
+	prev := s.slots[idx].prev
+	next := s.slots[idx].next
+	if prev != columnBlockCacheNoIdx {
+		s.slots[prev].next = next
+	} else {
+		s.head = next
+	}
+	if next != columnBlockCacheNoIdx {
+		s.slots[next].prev = prev
+	} else {
+		s.tail = prev
+	}
+	s.slots[idx].prev = columnBlockCacheNoIdx
+	s.slots[idx].next = columnBlockCacheNoIdx
+}
+
 func (s *columnBlockCacheShard) moveToFrontLocked(idx int32, accessSeq uint64) {
 	s.slots[idx].lastAccess = accessSeq
 	if s.head == idx {
@@ -2341,9 +2388,18 @@ type columnBlockCache struct {
 	colDictMu  sync.Mutex
 	colDictMap atomic.Pointer[map[uint32]*columnBlockColDictState]
 
-	usedBytes        atomic.Int64
-	evictHand        atomic.Uint64
-	accessClock      atomic.Uint64
+	// Hot global atomics isolated onto distinct 64-byte cache lines to prevent
+	// MESI false sharing between concurrent lookups, admissions, and evictions.
+	_              [56]byte
+	usedBytes      atomic.Int64
+	_              [56]byte
+	evictHand      atomic.Uint64
+	_              [56]byte
+	accessClock    atomic.Uint64
+	_              [56]byte
+	lastMemCheckNS atomic.Int64
+	_              [56]byte
+
 	closed           atomic.Bool
 	dictMisses       atomic.Uint64
 	granuleMisses    atomic.Uint64
@@ -2355,7 +2411,6 @@ type columnBlockCache struct {
 	// GOMEMLIMIT-aware adaptive cold-entry shedding state.
 	memTrimMu       sync.Mutex
 	memSamples      [3]metrics.Sample
-	lastMemCheckNS  atomic.Int64
 	lastTrimGCCycle atomic.Uint64
 	hasTrimmed      atomic.Bool
 	memLimitFn      func() int64                 // optional test hook; nil -> debug.SetMemoryLimit(-1)
@@ -2879,6 +2934,7 @@ func (c *columnBlockCache) deleteDictModeCompact(compactPart columnBlockCompactP
 		delete(shard.entries, key)
 		shard.freeSlotLocked(idx)
 		shard.usedBytes -= freed
+		shard.dictEntries.Add(-1)
 		c.adjustColDictStateUsage(c.lookupColDictState(colID), -freed, -1)
 	}
 	shard.mu.Unlock()
@@ -3288,6 +3344,7 @@ func (c *columnBlockCache) putEntryCompact(
 		target.usedBytes -= oldBytes
 		c.usedBytes.Add(-oldBytes)
 		if isDict {
+			target.dictEntries.Add(-1)
 			c.adjustColDictStateUsage(colState, -oldBytes, -1)
 		}
 		target.mu.Unlock()
@@ -3373,6 +3430,7 @@ func (c *columnBlockCache) putEntryCompact(
 	target.entries[key] = idx
 	target.usedBytes += entryBytes
 	if isDict {
+		target.dictEntries.Add(1)
 		c.adjustColDictStateUsage(colState, entryBytes, 1)
 	}
 	target.mu.Unlock()
@@ -3389,38 +3447,110 @@ func (c *columnBlockCache) reserveBytesWithOpts(
 	skipDict *columnBlockCachedDict,
 	onlyColDict uint32,
 ) bool {
+	if need <= 0 || need > c.maxBytes || c.closed.Load() {
+		return false
+	}
+	// Fast path: claim entire need from free headroom with a single CAS.
+	const maxFastCAS = 8
+	for casTry := 0; casTry < maxFastCAS; casTry++ {
+		cur := c.usedBytes.Load()
+		if cur+need > c.maxBytes {
+			break
+		}
+		if c.usedBytes.CompareAndSwap(cur, cur+need) {
+			return true
+		}
+	}
+
+	// Credit-based reservation: accumulate evicted bytes directly into a
+	// private reservation so concurrent small-entry inserters cannot steal
+	// headroom out from under a large-entry (multi-MiB dict) inserter, and
+	// concurrent evictors never over-evict each other's targets.
+	var reserved int64
+	deficit := need
+	// Compute a fixed per-shard target chunk once from initial need so large
+	// entries spread across ~4 shards instead of geometrically decaying into
+	// 25-40 tiny shard locks.
+	baseChunk := need / 4
+	const minEvictChunk int64 = 256 << 10
+	if baseChunk < minEvictChunk {
+		baseChunk = minEvictChunk
+	}
+
+	const maxRetriesAfterRefund = 1
+	refundRetries := 0
 	maxPasses := len(c.shards)*2 + 4
-	const maxCASRetriesPerPass = 64
-	for pass := 0; pass < maxPasses; pass++ {
+	for pass := 0; pass < maxPasses && deficit > 0; pass++ {
 		if c.closed.Load() {
+			if reserved > 0 {
+				c.usedBytes.Add(-reserved)
+			}
 			return false
 		}
-		for casTry := 0; casTry < maxCASRetriesPerPass; casTry++ {
+		// First absorb any currently free global headroom into our credit.
+		for casTry := 0; casTry < 16 && deficit > 0; casTry++ {
 			cur := c.usedBytes.Load()
-			if cur+need > c.maxBytes {
+			avail := c.maxBytes - cur
+			if avail <= 0 {
 				break
 			}
-			if c.usedBytes.CompareAndSwap(cur, cur+need) {
-				return true
+			claim := deficit
+			if claim > avail {
+				claim = avail
+			}
+			if c.usedBytes.CompareAndSwap(cur, cur+claim) {
+				reserved += claim
+				deficit -= claim
+				break
 			}
 		}
-		if c.usedBytes.Load()+need <= c.maxBytes {
+		if deficit == 0 {
+			return true
+		}
+		absorbed, evictedAny := c.evictForReservation(deficit, baseChunk, preferredShard, skipDict, onlyColDict)
+		if absorbed > 0 {
+			reserved += absorbed
+			deficit -= absorbed
+			if deficit == 0 {
+				return true
+			}
 			continue
 		}
-		freed := c.evictBytes(need, preferredShard, skipDict, onlyColDict)
-		if freed == 0 {
-			// Recheck once in case concurrent eviction/invalidation freed space.
-			for casTry := 0; casTry < maxCASRetriesPerPass; casTry++ {
+		if !evictedAny {
+			// Recheck global headroom in case concurrent eviction or
+			// invalidation freed bytes.
+			for casTry := 0; casTry < 8; casTry++ {
 				cur := c.usedBytes.Load()
-				if cur+need > c.maxBytes {
-					return false
+				if avail := c.maxBytes - cur; avail < deficit {
+					break
 				}
-				if c.usedBytes.CompareAndSwap(cur, cur+need) {
+				if c.usedBytes.CompareAndSwap(cur, cur+deficit) {
 					return true
 				}
 			}
+			// If we hold partial credit while shards have no more eligible
+			// victims (e.g. concurrent >50% maxBytes reservations split the
+			// cache), release our credit and retry once to avoid mutual
+			// starvation without risking deadlock.
+			if reserved > 0 && refundRetries < maxRetriesAfterRefund && skipDict == nil && onlyColDict == 0 && c.usedBytes.Load() > reserved {
+				c.usedBytes.Add(-reserved)
+				reserved = 0
+				deficit = need
+				refundRetries++
+				runtime.Gosched()
+				continue
+			}
+			if reserved > 0 {
+				c.usedBytes.Add(-reserved)
+			}
 			return false
 		}
+	}
+	if deficit == 0 {
+		return true
+	}
+	if reserved > 0 {
+		c.usedBytes.Add(-reserved)
 	}
 	return false
 }
@@ -3440,6 +3570,9 @@ func (c *columnBlockCache) evictColDictBytes(targetBytes int64, colID uint32) in
 			idx = int(c.evictHand.Add(1) & c.shardMask)
 		}
 		shard := &c.shards[idx]
+		if shard.dictEntries.Load() == 0 {
+			continue
+		}
 		shard.mu.Lock()
 		var shardFreed int64
 		var shardEvicts uint64
@@ -3452,7 +3585,7 @@ func (c *columnBlockCache) evictColDictBytes(targetBytes int64, colID uint32) in
 				continue
 			}
 			victimBytes := shard.slots[victimIdx].bytes
-			shard.removeLocked(victimIdx)
+			shard.removeLockedNoTailUpdate(victimIdx)
 			delete(shard.entries, victimKey)
 			shard.freeSlotLocked(victimIdx)
 			shard.usedBytes -= victimBytes
@@ -3462,6 +3595,8 @@ func (c *columnBlockCache) evictColDictBytes(targetBytes int64, colID uint32) in
 			victimIdx = prev
 		}
 		if shardFreed > 0 {
+			shard.updateTailAccessLocked()
+			shard.dictEntries.Add(-int32(dictEntries))
 			c.adjustColDictStateUsage(c.lookupColDictState(colID), -shardFreed, -dictEntries)
 		}
 		shard.mu.Unlock()
@@ -3474,66 +3609,26 @@ func (c *columnBlockCache) evictColDictBytes(targetBytes int64, colID uint32) in
 	return totalFreed
 }
 
-func (c *columnBlockCache) evictBytes(
-	need int64,
+// evictForReservation evicts cold entries across shards and transfers up to
+// deficit freed bytes directly into the caller's private reservation credit
+// (returning any surplus above deficit to c.usedBytes). It prefers non-blocking
+// TryLock across power-of-4 coldest shards ordered oldest-first to eliminate
+// mutex convoys under high concurrency, falling back to blocking Lock only
+// when non-blocking attempts cannot complete the deficit.
+func (c *columnBlockCache) evictForReservation(
+	deficit int64,
+	baseChunk int64,
 	preferredShard int,
 	skipDict *columnBlockCachedDict,
 	onlyColDict uint32,
-) int64 {
-	var totalFreed int64
+) (absorbed int64, evictedAny bool) {
 	n := len(c.shards)
-	for attempt := 0; attempt < n; attempt++ {
-		// Re-check global headroom before locking each shard so concurrent
-		// evictors stop immediately once enough space exists.
-		remaining := (c.usedBytes.Load() + need) - c.maxBytes
-		if remaining <= 0 {
-			break
-		}
-		var idx int
-		if n == 1 {
-			idx = 0
-		} else if skipDict != nil {
-			// Sweep every shard deterministically starting from preferredShard
-			// (adjacent to skipDict) so a protected tail can never starve
-			// eviction from other shards in small multi-shard caches.
-			idx = (preferredShard + attempt) & int(c.shardMask)
-		} else if onlyColDict != 0 || attempt >= n/2 {
-			idx = int(c.evictHand.Add(1) & c.shardMask)
-		} else {
-			// Power-of-4-choices approximate global LRU: lock-free sample of 4
-			// shards picking the oldest LRU tail timestamp so working-set shifts
-			// evict genuinely cold entries before freshly admitted ones.
-			base := c.evictHand.Add(1)
-			idx = int(base & c.shardMask)
-			bestAccess := c.shards[idx].tailAccess.Load()
-			stride := uint64(1)
-			if n >= 16 {
-				stride = 7 // coprime to power-of-2 shard counts
-			}
-			for k := uint64(1); k < 4; k++ {
-				cand := int((base + k*stride) & c.shardMask)
-				ta := c.shards[cand].tailAccess.Load()
-				if ta == 0 {
-					continue
-				}
-				if bestAccess == 0 || ta < bestAccess {
-					bestAccess = ta
-					idx = cand
-				}
-			}
-		}
-		shardLimit := remaining
-		if n > 1 && onlyColDict == 0 {
-			// Spread eviction across shards rather than draining a single shard
-			// dry when admitting a large entry.
-			if q := remaining / 4; q > 0 {
-				shardLimit = q
-			}
-		}
-		shard := &c.shards[idx]
-		shard.mu.Lock()
+	remaining := deficit
+
+	evictShardLocked := func(shard *columnBlockCacheShard, shardLimit int64) (int64, uint64) {
 		var shardFreed int64
 		var shardEvicts uint64
+		var shardDictEvicts int32
 		for victimIdx := shard.tail; victimIdx != columnBlockCacheNoIdx && shardFreed < shardLimit; {
 			prev := shard.slots[victimIdx].prev
 			victimKey := shard.slots[victimIdx].key
@@ -3546,30 +3641,140 @@ func (c *columnBlockCache) evictBytes(
 				continue
 			}
 			victimBytes := shard.slots[victimIdx].bytes
-			shard.removeLocked(victimIdx)
+			shard.removeLockedNoTailUpdate(victimIdx)
 			delete(shard.entries, victimKey)
 			shard.freeSlotLocked(victimIdx)
 			shard.usedBytes -= victimBytes
 			shardFreed += victimBytes
 			shardEvicts++
 			if victimKey.kind == columnBlockCacheKindDict {
+				shardDictEvicts++
 				c.adjustColDictStateUsage(c.lookupColDictState(victimKey.colID), -victimBytes, -1)
 			}
 			victimIdx = prev
 		}
-		shard.mu.Unlock()
-		if shardFreed > 0 {
-			c.usedBytes.Add(-shardFreed)
-			c.evictions.Add(shardEvicts)
-			totalFreed += shardFreed
+		if shardEvicts > 0 {
+			shard.updateTailAccessLocked()
+			if shardDictEvicts > 0 {
+				shard.dictEntries.Add(-shardDictEvicts)
+			}
+		}
+		return shardFreed, shardEvicts
+	}
+
+	creditShardFreed := func(shardFreed int64, shardEvicts uint64) {
+		if shardFreed <= 0 {
+			return
+		}
+		evictedAny = true
+		c.evictions.Add(shardEvicts)
+		take := shardFreed
+		if take > remaining {
+			take = remaining
+		}
+		absorbed += take
+		remaining -= take
+		if surplus := shardFreed - take; surplus > 0 {
+			c.usedBytes.Add(-surplus)
 		}
 	}
-	if totalFreed > 0 && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||
+
+	computeShardLimit := func(rem int64) int64 {
+		if n <= 1 || onlyColDict != 0 || rem <= baseChunk {
+			return rem
+		}
+		return baseChunk
+	}
+
+	// Phase 1 (multi-shard, general eviction): power-of-4 approximate global
+	// LRU with non-blocking TryLock across sampled candidates ordered oldest
+	// tail first. Applies to both normal insertions and metadata attachments
+	// (skipDict != nil) so hot adjacent shards are not blindly drained and
+	// concurrent workers never form lock convoys on the single coldest shard.
+	if n > 1 && onlyColDict == 0 {
+		stride := uint64(1)
+		if n >= 16 {
+			stride = 7 // coprime to power-of-2 shard counts
+		}
+		for attempt := 0; attempt < n && remaining > 0; attempt++ {
+			base := c.evictHand.Add(1)
+			var candIdx [4]int
+			var candTA [4]uint64
+			candCount := 0
+			for k := uint64(0); k < 4; k++ {
+				idx := int((base + k*stride) & c.shardMask)
+				ta := c.shards[idx].tailAccess.Load()
+				if ta == 0 {
+					continue
+				}
+				pos := candCount
+				for pos > 0 && candTA[pos-1] > ta {
+					candIdx[pos] = candIdx[pos-1]
+					candTA[pos] = candTA[pos-1]
+					pos--
+				}
+				candIdx[pos] = idx
+				candTA[pos] = ta
+				candCount++
+			}
+			if candCount == 0 {
+				continue
+			}
+			lockedIdx := -1
+			for ci := 0; ci < candCount; ci++ {
+				if c.shards[candIdx[ci]].mu.TryLock() {
+					lockedIdx = candIdx[ci]
+					break
+				}
+			}
+			if lockedIdx < 0 {
+				continue
+			}
+			shard := &c.shards[lockedIdx]
+			shardFreed, shardEvicts := evictShardLocked(shard, computeShardLimit(remaining))
+			shard.mu.Unlock()
+			creditShardFreed(shardFreed, shardEvicts)
+		}
+		if remaining <= 0 || (evictedAny && skipDict == nil) {
+			if evictedAny && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||
+				c.namespaces.count.Load() > columnBlockCacheInternPruneThresh ||
+				c.cols.count.Load() > columnBlockCacheInternPruneThresh) {
+				c.pruneNeeded.Store(true)
+			}
+			return absorbed, evictedAny
+		}
+	}
+
+	// Phase 2: deterministic blocking sweep across all shards for single-shard
+	// caches, onlyColDict probes (skipping shards with dictEntries == 0 without
+	// locking), or when Phase 1 could not complete due to contention / skipDict.
+	startShard := preferredShard
+	if skipDict == nil && n > 1 {
+		startShard = int(c.evictHand.Add(1) & c.shardMask)
+	}
+	for attempt := 0; attempt < n && remaining > 0; attempt++ {
+		idx := 0
+		if n > 1 {
+			idx = (startShard + attempt) & int(c.shardMask)
+		}
+		shard := &c.shards[idx]
+		if shard.tailAccess.Load() == 0 {
+			continue
+		}
+		if onlyColDict != 0 && shard.dictEntries.Load() == 0 {
+			continue
+		}
+		shard.mu.Lock()
+		shardFreed, shardEvicts := evictShardLocked(shard, computeShardLimit(remaining))
+		shard.mu.Unlock()
+		creditShardFreed(shardFreed, shardEvicts)
+	}
+	if evictedAny && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||
 		c.namespaces.count.Load() > columnBlockCacheInternPruneThresh ||
 		c.cols.count.Load() > columnBlockCacheInternPruneThresh) {
 		c.pruneNeeded.Store(true)
 	}
-	return totalFreed
+	return absorbed, evictedAny
 }
 
 func (c *columnBlockCache) currentMemLimit() int64 {
@@ -3733,6 +3938,9 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 			shard.mu.Lock()
 			var shardFreed int64
 			var shardEvicts uint64
+			var shardDictEvicts int32
+			oversizedSkips := 0
+			const maxOversizedSkipsPerShard = 64
 			for victimIdx := shard.tail; victimIdx != columnBlockCacheNoIdx && shardFreed < remaining; {
 				va := shard.slots[victimIdx].lastAccess
 				if va > watermark {
@@ -3744,20 +3952,31 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 				victimBytes := shard.slots[victimIdx].bytes
 				prev := shard.slots[victimIdx].prev
 				if maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed {
+					oversizedSkips++
+					if oversizedSkips >= maxOversizedSkipsPerShard {
+						break
+					}
 					victimIdx = prev
 					continue
 				}
 				victimKey := shard.slots[victimIdx].key
-				shard.removeLocked(victimIdx)
+				shard.removeLockedNoTailUpdate(victimIdx)
 				delete(shard.entries, victimKey)
 				shard.freeSlotLocked(victimIdx)
 				shard.usedBytes -= victimBytes
 				shardFreed += victimBytes
 				shardEvicts++
 				if victimKey.kind == columnBlockCacheKindDict {
+					shardDictEvicts++
 					c.adjustColDictStateUsage(c.lookupColDictState(victimKey.colID), -victimBytes, -1)
 				}
 				victimIdx = prev
+			}
+			if shardEvicts > 0 {
+				shard.updateTailAccessLocked()
+				if shardDictEvicts > 0 {
+					shard.dictEntries.Add(-shardDictEvicts)
+				}
 			}
 			shard.mu.Unlock()
 			if shardFreed > 0 {
@@ -3895,18 +4114,26 @@ func (c *columnBlockCache) invalidateMatching(match func(columnBlockCompactKey) 
 		shard.mu.Lock()
 		var freed int64
 		removed := 0
+		var dictRemoved int32
 		for k, idx := range shard.entries {
 			if match(k) {
 				entryBytes := shard.slots[idx].bytes
-				shard.removeLocked(idx)
+				shard.removeLockedNoTailUpdate(idx)
 				delete(shard.entries, k)
 				shard.freeSlotLocked(idx)
 				shard.usedBytes -= entryBytes
 				freed += entryBytes
 				removed++
 				if k.kind == columnBlockCacheKindDict {
+					dictRemoved++
 					c.adjustColDictStateUsage(c.lookupColDictState(k.colID), -entryBytes, -1)
 				}
+			}
+		}
+		if removed > 0 {
+			shard.updateTailAccessLocked()
+			if dictRemoved > 0 {
+				shard.dictEntries.Add(-dictRemoved)
 			}
 		}
 		shard.mu.Unlock()
@@ -3943,6 +4170,7 @@ func (c *columnBlockCache) Clear() {
 		shard.freeHead = columnBlockCacheNoIdx
 		shard.usedBytes = 0
 		shard.tailAccess.Store(0)
+		shard.dictEntries.Store(0)
 		shard.mu.Unlock()
 		if freed > 0 {
 			c.usedBytes.Add(-freed)

@@ -1911,8 +1911,19 @@ func typedColumnAdapterDecodePartDictionariesForModes(
 	if len(dictModes) == 0 {
 		return nil, nil
 	}
+	var lowCardinality map[string]uint32
+	if part != nil && len(part.Columns) > 0 {
+		var lcErr error
+		lowCardinality, lcErr = typedcolumn.LowCardinalityColumnCardinalities(part.Columns)
+		if lcErr != nil {
+			if prepareDiagnostics != nil {
+				prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+			}
+			return nil, lcErr
+		}
+	}
 	typedColumnAdapterDictSectionDecodeCalls.Add(1)
-	decoded, err := image.DictionariesForModes(dictModes)
+	decoded, err := image.DictionariesForModesWithCardinalities(dictModes, lowCardinality)
 	if err != nil {
 		if prepareDiagnostics != nil {
 			prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
@@ -8609,6 +8620,9 @@ func validateTypedColumnAdapterStringDictionaryFlat(column typedColumnAdapterCol
 	if n <= 1 {
 		return nil
 	}
+	if flat.StrictlyAscending && len(flat.Offsets) > n && flat.Offsets[0] <= flat.Offsets[n] && uint64(flat.Offsets[n]) <= uint64(len(flat.Arena)) {
+		return nil
+	}
 	arena := flat.Arena
 	offsets := flat.Offsets[:n+1]
 	_ = offsets[n]
@@ -11142,8 +11156,16 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 		return nil
 	}
 
+	var lowCardinality map[string]uint32
+	if part != nil && len(part.Columns) > 0 {
+		var lcErr error
+		lowCardinality, lcErr = typedcolumn.LowCardinalityColumnCardinalities(part.Columns)
+		if lcErr != nil {
+			return lcErr
+		}
+	}
 	typedColumnAdapterDictSectionDecodeCalls.Add(1)
-	decoded, err := parsed.image.DictionariesForModes(missModes)
+	decoded, err := parsed.image.DictionariesForModesWithCardinalities(missModes, lowCardinality)
 	if err != nil {
 		return err
 	}
@@ -11163,6 +11185,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			valuesByCode []string
 			fwd          map[string]int64
 			rev          map[int64]string
+			knownSorted  bool
 		)
 		if mode.ValuesByCode {
 			var hasFlat bool
@@ -11174,6 +11197,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 				if err := validateTypedColumnAdapterStringDictionaryFlat(columns[i], partColumn.Definition.Cardinality, flat); err != nil {
 					return err
 				}
+				knownSorted = true
 			} else {
 				valuesByCode = decoded.ValuesByCode[name]
 				if len(valuesByCode) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
@@ -11220,7 +11244,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 				utf8State = columnBlockDictUTF8Invalid
 			}
 		}
-		cached := newColumnBlockCachedDictFromFlatWithUTF8State(flat.Arena, flat.Offsets, flat.AllASCII, utf8State, valuesByCode, fwd, rev)
+		cached := newColumnBlockCachedDictFromFlatWithState(flat.Arena, flat.Offsets, flat.AllASCII, utf8State, knownSorted, valuesByCode, fwd, rev)
 		cache.putDictCompact(compactPart, colID, mask, cached)
 		colMut := parsed.part.columnMutPtrByIndex(i)
 		colMut.Definition.Cardinality = partColumn.Definition.Cardinality
@@ -16846,9 +16870,13 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 		}
 		applyTypedColumnAdapterStoredDefinitions(columns, part)
 		if !hasKey || dictCache == nil || !dictCache.isMetadataValidated(dictKey) {
-			decodedMeta, err := image.DictionariesForModes(map[string]typedcolumn.DictionaryDecodeMode{
+			lowCard, err := typedcolumn.LowCardinalityColumnCardinalities(part.Columns)
+			if err != nil {
+				return nil, true, err
+			}
+			decodedMeta, err := image.DictionariesForModesWithCardinalities(map[string]typedcolumn.DictionaryDecodeMode{
 				typedColumnAdapterMetadataDictionary: {Forward: true},
-			})
+			}, lowCard)
 			if err != nil {
 				return nil, true, err
 			}
@@ -17100,6 +17128,12 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 			}
 			hasImage = true
 		}
+		var pointLowCard map[string]uint32
+		if layout != nil {
+			pointLowCard = layout.lowCardinality
+		} else if part != nil && len(part.Columns) > 0 {
+			pointLowCard, _ = typedcolumn.LowCardinalityColumnCardinalities(part.Columns)
+		}
 		if hasKey && dictCache != nil && dictCache.markSeenAndShouldAdmit(dictKey) {
 			modes := make(map[string]typedcolumn.DictionaryDecodeMode, len(columns))
 			for _, col := range columns {
@@ -17107,7 +17141,7 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 					modes[col.Definition.Name] = typedcolumn.DictionaryDecodeMode{ValuesByCode: true}
 				}
 			}
-			decodedDicts, err := image.DictionariesForModes(modes)
+			decodedDicts, err := image.DictionariesForModesWithCardinalities(modes, pointLowCard)
 			if err == nil && len(decodedDicts.ValuesByCode) > 0 {
 				dictCache.store(dictKey, decodedDicts.ValuesByCode)
 			}
@@ -17133,7 +17167,7 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 				}
 			}
 		}
-		resolved, err := image.DictionaryValuesAtCodes(dictCodes)
+		resolved, err := image.DictionaryValuesAtCodesWithCardinalities(dictCodes, pointLowCard)
 		if err != nil {
 			return nil, true, err
 		}

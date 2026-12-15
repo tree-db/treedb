@@ -190,10 +190,18 @@ func validateListedGCKey(key, requiredPrefix string) error {
 	return nil
 }
 
-func newGCLeaseID(now time.Time) string {
+func newLeaseID(prefix string, now time.Time) string {
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
-	return fmt.Sprintf("gc-%d-%s", now.UTC().UnixNano(), hex.EncodeToString(rnd[:]))
+	return fmt.Sprintf("%s-%d-%s", prefix, now.UTC().UnixNano(), hex.EncodeToString(rnd[:]))
+}
+
+func newGCLeaseID(now time.Time) string {
+	return newLeaseID("gc", now)
+}
+
+func newPublishLeaseID(now time.Time) string {
+	return newLeaseID("pub", now)
 }
 
 func readAuthoritativeManifestWithETag(ctx context.Context, authBackend Backend, key string, needETag bool) ([]byte, string, error) {

@@ -2323,3 +2323,370 @@ func TestGarbageCollectRemote_PreservesUnrelatedFilesAndNestedChildDB(t *testing
 		})
 	}
 }
+
+type publishFenceHookBackend struct {
+	*objstore.MemoryBackend
+	mu                 sync.Mutex
+	onGetKey           string
+	onGetHook          func()
+	onGetFired         bool
+	onPutIfAbsentKey   string
+	onPutIfAbsentHook  func() error
+	putIfAbsentCalls   int
+	onFirstPointerPut  func()
+	firstPointerPutRan bool
+}
+
+func (b *publishFenceHookBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	var fn func()
+	if b.onGetKey != "" && key == b.onGetKey && !b.onGetFired {
+		b.onGetFired = true
+		fn = b.onGetHook
+	}
+	b.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return b.MemoryBackend.Get(ctx, key)
+}
+
+func (b *publishFenceHookBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	b.mu.Lock()
+	var fn func() error
+	if b.onPutIfAbsentKey == "" || key == b.onPutIfAbsentKey {
+		b.putIfAbsentCalls++
+		fn = b.onPutIfAbsentHook
+	}
+	b.mu.Unlock()
+	if fn != nil {
+		if err := fn(); err != nil {
+			return "", err
+		}
+	}
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, ct)
+}
+
+func (b *publishFenceHookBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	etag, err := b.MemoryBackend.PutIfMatch(ctx, key, data, ct, expectedETag)
+	if err != nil {
+		return "", err
+	}
+	isPtr := strings.HasSuffix(key, "/manifest.json") && !strings.Contains(key, "/snapshots/")
+	b.mu.Lock()
+	var fn func()
+	if isPtr && !b.firstPointerPutRan && b.onFirstPointerPut != nil {
+		b.firstPointerPutRan = true
+		fn = b.onFirstPointerPut
+	}
+	b.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return etag, nil
+}
+
+func TestPublishManifestConditional_VersionedWriteFencedAgainstGC(t *testing.T) {
+	ctx := context.Background()
+	const prefix = "pubfence/db"
+
+	readPointer := func(t *testing.T, mb *objstore.MemoryBackend) objstore.SnapshotManifest {
+		t.Helper()
+		raw, err := mb.Get(ctx, prefix+"/manifest.json")
+		if err != nil {
+			t.Fatalf("Get pointer manifest: %v", err)
+		}
+		var m objstore.SnapshotManifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("Unmarshal pointer manifest: %v", err)
+		}
+		return m
+	}
+
+	// 1. Exact Codex P2 scenario: rollback publisher passes the read-only
+	//    pointer ETag/lease precheck (eA), then pauses right BEFORE checking or
+	//    writing snapshots/snap-B/manifest.json. While paused, a full GC cycle
+	//    deletes snap-B + seg-B. On resume, PublishManifestConditional MUST fail
+	//    with ErrPreconditionFailed without ever calling PutIfAbsent on snap-B
+	//    or recreating snapshots/snap-B/manifest.json!
+	t.Run("PausedBeforeVersionedCheckAndWriteVsFullGCCycle", func(t *testing.T) {
+		now := time.Now().UTC()
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+		mB := env.publishSyntheticSnapshot(t, "snap-B", now.Add(-4*time.Hour), now.Add(-4*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-B")}, nil, false)
+		mA := env.publishSyntheticSnapshot(t, "snap-A", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-A")}, nil, true)
+
+		metaA, err := mb.Stat(ctx, prefix+"/manifest.json")
+		if err != nil {
+			t.Fatalf("Stat manifest.json: %v", err)
+		}
+		eA := metaA.ETag
+
+		pausedCh := make(chan struct{})
+		resumeCh := make(chan struct{})
+		var resumeOnce sync.Once
+		release := func() { resumeOnce.Do(func() { close(resumeCh) }) }
+		defer release()
+
+		wrapped := &publishFenceHookBackend{
+			MemoryBackend:    mb,
+			onGetKey:         prefix + "/snapshots/snap-B/manifest.json",
+			onPutIfAbsentKey: prefix + "/snapshots/snap-B/manifest.json",
+			onGetHook: func() {
+				close(pausedCh)
+				<-resumeCh
+			},
+		}
+
+		pubErrCh := make(chan error, 1)
+		go func() {
+			_, pErr := objstore.PublishManifestConditional(ctx, wrapped, prefix, mB, eA)
+			pubErrCh <- pErr
+		}()
+
+		select {
+		case <-pausedCh:
+		case pErr := <-pubErrCh:
+			t.Fatalf("publisher exited before pausing prior to versioned check: %v", pErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for publisher to pause before versioned check")
+		}
+
+		// Run a full GC cycle while the rollback publisher is paused.
+		stats, gcErr := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			LeaseTTL:            2 * time.Minute,
+		})
+		if gcErr != nil {
+			t.Fatalf("GarbageCollectRemote failed: %v", gcErr)
+		}
+		if stats.ExpiredManifestsDeleted != 1 || env.exists("snapshots/snap-B/manifest.json") || env.exists(mB.RemoteSegments[0].ObjectKey) {
+			t.Fatalf("expected GC to delete snap-B and seg-B, stats=%+v", stats)
+		}
+
+		release()
+		select {
+		case pErr := <-pubErrCh:
+			if !errors.Is(pErr, objstore.ErrPreconditionFailed) {
+				t.Fatalf("resumed publisher err=%v, want ErrPreconditionFailed", pErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for resumed publisher")
+		}
+
+		wrapped.mu.Lock()
+		piaCalls := wrapped.putIfAbsentCalls
+		wrapped.mu.Unlock()
+		if piaCalls != 0 {
+			t.Fatalf("expected 0 PutIfAbsent calls on snapshots/snap-B/manifest.json, got %d", piaCalls)
+		}
+		if env.exists("snapshots/snap-B/manifest.json") {
+			t.Fatal("paused rollback recreated GC-deleted snapshots/snap-B/manifest.json!")
+		}
+		ptr := readPointer(t, mb)
+		if ptr.SnapshotID != mA.SnapshotID || ptr.GCLeaseID != "" || ptr.GCLeaseExpiresAtUTC != "" {
+			t.Fatalf("unexpected pointer manifest after failed paused rollback: %+v", ptr)
+		}
+	})
+
+	// 2. Brand-new snapshot mC paused right before PutIfAbsent(snapshots/snap-C/manifest.json)
+	//    AFTER acquiring the CAS publish fence: concurrent GC MUST fail closed with
+	//    ErrPreconditionFailed and 0 deletions; on resume, publish commits cleanly
+	//    and clears the publish lease.
+	t.Run("NewSnapshotPublishFenceBlocksConcurrentGCUntilCommit", func(t *testing.T) {
+		now := time.Now().UTC()
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+		mB := env.publishSyntheticSnapshot(t, "snap-B", now.Add(-4*time.Hour), now.Add(-4*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-B")}, nil, false)
+		env.publishSyntheticSnapshot(t, "snap-A", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-A")}, nil, true)
+
+		// Upload seg-C ahead of snapshot manifest publish (old enough that an
+		// unfenced GC would treat it as an orphan and delete it).
+		segCBytes := []byte("seg-C-brand-new")
+		segCSHA := testSHA256(segCBytes)
+		segCRelKey := fmt.Sprintf("objects/%s/%s/value-l0-000003.log", segCSHA[:2], segCSHA)
+		env.putAt(t, segCRelKey, segCBytes, now.Add(-2*time.Hour))
+		mC := makeValidTestManifest("snap-C", now, []objstore.RemoteObjectRef{
+			{
+				Path:      "value_vlog/value-l0-000003.log",
+				ObjectKey: segCRelKey,
+				Bytes:     int64(len(segCBytes)),
+				SHA256:    segCSHA,
+			},
+		}, nil)
+
+		metaA, err := mb.Stat(ctx, prefix+"/manifest.json")
+		if err != nil {
+			t.Fatalf("Stat manifest.json: %v", err)
+		}
+
+		pausedCh := make(chan struct{})
+		resumeCh := make(chan struct{})
+		var resumeOnce sync.Once
+		release := func() { resumeOnce.Do(func() { close(resumeCh) }) }
+		defer release()
+
+		wrapped := &publishFenceHookBackend{
+			MemoryBackend:    mb,
+			onPutIfAbsentKey: prefix + "/snapshots/snap-C/manifest.json",
+			onPutIfAbsentHook: func() error {
+				close(pausedCh)
+				<-resumeCh
+				return nil
+			},
+		}
+
+		pubErrCh := make(chan error, 1)
+		go func() {
+			_, pErr := objstore.PublishManifestConditional(ctx, wrapped, prefix, mC, metaA.ETag)
+			pubErrCh <- pErr
+		}()
+
+		select {
+		case <-pausedCh:
+		case pErr := <-pubErrCh:
+			t.Fatalf("publisher exited before pausing on PutIfAbsent(snap-C): %v", pErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for publisher to pause on PutIfAbsent(snap-C)")
+		}
+
+		// Verify publish lease is stamped on manifest.json and blocks concurrent GC!
+		fencedPtr := readPointer(t, mb)
+		if !strings.HasPrefix(fencedPtr.GCLeaseID, "pub-") || fencedPtr.GCLeaseExpiresAtUTC == "" {
+			t.Fatalf("expected active pub-* lease on manifest.json while creating versioned manifest, got %+v", fencedPtr)
+		}
+		if _, gcErr := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			LeaseTTL:            2 * time.Minute,
+		}); !errors.Is(gcErr, objstore.ErrPreconditionFailed) {
+			t.Fatalf("expected concurrent GC blocked with ErrPreconditionFailed by active publish fence, got %v", gcErr)
+		}
+		if !env.exists(segCRelKey) || !env.exists("snapshots/snap-B/manifest.json") || !env.exists(mB.RemoteSegments[0].ObjectKey) {
+			t.Fatal("concurrent GC deleted objects while publish fence was active!")
+		}
+
+		// Resume publisher -> commits snap-C cleanly and clears publish lease!
+		release()
+		select {
+		case pErr := <-pubErrCh:
+			if pErr != nil {
+				t.Fatalf("resumed brand-new publish failed: %v", pErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for resumed brand-new publish")
+		}
+
+		finalPtr := readPointer(t, mb)
+		if finalPtr.SnapshotID != "snap-C" || finalPtr.GCLeaseID != "" || finalPtr.GCLeaseExpiresAtUTC != "" {
+			t.Fatalf("unexpected pointer manifest after snap-C commit: %+v", finalPtr)
+		}
+		if !env.exists("snapshots/snap-C/manifest.json") || !env.exists(segCRelKey) {
+			t.Fatal("committed snap-C versioned manifest or seg-C missing")
+		}
+	})
+
+	// 3. Injected error on PutIfAbsent(versionedKey) MUST cleanly release the
+	//    publish lease so subsequent GC and publishes succeed immediately.
+	t.Run("VersionedWriteErrorReleasesPublishLease", func(t *testing.T) {
+		now := time.Now().UTC()
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+		env.publishSyntheticSnapshot(t, "snap-B", now.Add(-4*time.Hour), now.Add(-4*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-B")}, nil, false)
+		mA := env.publishSyntheticSnapshot(t, "snap-A", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-A")}, nil, true)
+
+		metaA, err := mb.Stat(ctx, prefix+"/manifest.json")
+		if err != nil {
+			t.Fatalf("Stat manifest.json: %v", err)
+		}
+
+		errInjected := errors.New("injected versioned PutIfAbsent failure")
+		wrapped := &publishFenceHookBackend{
+			MemoryBackend:    mb,
+			onPutIfAbsentKey: prefix + "/snapshots/snap-fail/manifest.json",
+			onPutIfAbsentHook: func() error {
+				return errInjected
+			},
+		}
+
+		mFail := makeValidTestManifest("snap-fail", now, nil, nil)
+		_, pubErr := objstore.PublishManifestConditional(ctx, wrapped, prefix, mFail, metaA.ETag)
+		if !errors.Is(pubErr, errInjected) {
+			t.Fatalf("expected injected error, got %v", pubErr)
+		}
+		if env.exists("snapshots/snap-fail/manifest.json") {
+			t.Fatal("failed versioned manifest unexpectedly exists")
+		}
+		ptr := readPointer(t, mb)
+		if ptr.SnapshotID != mA.SnapshotID || ptr.GCLeaseID != "" || ptr.GCLeaseExpiresAtUTC != "" {
+			t.Fatalf("expected publish lease released after error, got %+v", ptr)
+		}
+
+		// Subsequent GC and fresh publish must both succeed immediately.
+		if _, gcErr := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			LeaseTTL:            2 * time.Minute,
+		}); gcErr != nil {
+			t.Fatalf("GC after released publish lease failed: %v", gcErr)
+		}
+		metaAfterGC, err := mb.Stat(ctx, prefix+"/manifest.json")
+		if err != nil {
+			t.Fatalf("Stat after GC: %v", err)
+		}
+		mNext := makeValidTestManifest("snap-ok", now.Add(time.Minute), nil, nil)
+		if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mNext, metaAfterGC.ETag); err != nil {
+			t.Fatalf("PublishManifestConditional after released publish lease failed: %v", err)
+		}
+	})
+
+	// 4. Expired publish fence before PutIfAbsent MUST abort without creating
+	//    snapshots/<id>/manifest.json and leave no active lease on manifest.json.
+	t.Run("ExpiredPublishLeaseBeforePutIfAbsentAbortsWithoutCreatingVersionedManifest", func(t *testing.T) {
+		now := time.Now().UTC()
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+		mA := env.publishSyntheticSnapshot(t, "snap-A", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-A")}, nil, true)
+
+		metaA, err := mb.Stat(ctx, prefix+"/manifest.json")
+		if err != nil {
+			t.Fatalf("Stat manifest.json: %v", err)
+		}
+
+		shortCtx, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+		defer cancel()
+
+		wrapped := &publishFenceHookBackend{
+			MemoryBackend:    mb,
+			onPutIfAbsentKey: prefix + "/snapshots/snap-expired/manifest.json",
+			onFirstPointerPut: func() {
+				// Wait deterministically until shortCtx (and thus pubLeaseExpires) expires.
+				<-shortCtx.Done()
+			},
+		}
+
+		mExp := makeValidTestManifest("snap-expired", now, nil, nil)
+		_, pubErr := objstore.PublishManifestConditional(shortCtx, wrapped, prefix, mExp, metaA.ETag)
+		if !errors.Is(pubErr, objstore.ErrPreconditionFailed) {
+			t.Fatalf("expected ErrPreconditionFailed on expired publish lease, got %v", pubErr)
+		}
+		wrapped.mu.Lock()
+		piaCalls := wrapped.putIfAbsentCalls
+		wrapped.mu.Unlock()
+		if piaCalls != 0 {
+			t.Fatalf("expected 0 PutIfAbsent calls after publish lease expiry, got %d", piaCalls)
+		}
+		if env.exists("snapshots/snap-expired/manifest.json") {
+			t.Fatal("expired publish lease still created snapshots/snap-expired/manifest.json!")
+		}
+		ptr := readPointer(t, mb)
+		if ptr.SnapshotID != mA.SnapshotID || ptr.GCLeaseID != "" || ptr.GCLeaseExpiresAtUTC != "" {
+			t.Fatalf("expected clean pointer with no active lease after expired publish abort, got %+v", ptr)
+		}
+	})
+}

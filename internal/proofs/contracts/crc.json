@@ -1,0 +1,67 @@
+{
+  "domain": "crc",
+  "lean_module": "TreedbProofs.CRC",
+  "theorems": [
+    "TreeDBProofs.crc_append_zeros_additive",
+    "TreeDBProofs.crc_append_zeros_exact",
+    "TreeDBProofs.crc_zero_gap_split_exact",
+    "TreeDBProofs.crc_page_zero_gap_checksum_exact",
+    "TreeDBProofs.crc_combine_exact",
+    "TreeDBProofs.crc_cancel_header_field_exact",
+    "TreeDBProofs.crc_cancel_header_field_combine_exact",
+    "TreeDBProofs.crc_page_zero_gap_cancel_deferred_exact",
+    "TreeDBProofs.crc_page_zero_gap_cancel_eager_exact",
+    "TreeDBProofs.crc_shift_pow2_step",
+    "TreeDBProofs.crc_raw_shift_zeros_fast_exact",
+    "TreeDBProofs.crc_shift_basis_fast_exact"
+  ],
+  "go_symbols": [
+    {
+      "file": "internal/crc/combine.go",
+      "symbol": "Combine"
+    },
+    {
+      "file": "internal/crc/combine.go",
+      "symbol": "AppendZeros"
+    },
+    {
+      "file": "internal/crc/combine.go",
+      "symbol": "gf2ShiftZeroBytes"
+    },
+    {
+      "file": "engine/page/page.go",
+      "symbol": "CalculateChecksum"
+    },
+    {
+      "file": "engine/page/page.go",
+      "symbol": "CalculateChecksumWithZeroGap"
+    },
+    {
+      "file": "engine/page/page.go",
+      "symbol": "cancelPageChecksumField"
+    }
+  ],
+  "diff_tests": [
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestCRCLeanDifferential"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestCRCMutationKillsOmittedAppendZerosMask"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestCRCMutationKillsWrongPageCancelShift"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestCRCMutationKillsFlippedBasisBit"
+    }
+  ],
+  "mutation_tests": [
+    "TestCRCMutationKillsOmittedAppendZerosMask",
+    "TestCRCMutationKillsWrongPageCancelShift",
+    "TestCRCMutationKillsFlippedBasisBit"
+  ]
+}

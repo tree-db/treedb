@@ -2253,6 +2253,7 @@
           "cut:after-index-data-sync:index",
           "cut:before-meta-write:meta",
           "cut:after-meta-write:meta",
+          "cut:before-meta-sync:meta",
           "cut:after-meta-sync:meta"
         ],
         "expected_cut_id": "cut/neg-selected-older-slot/after-meta-sync/000",

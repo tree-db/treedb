@@ -1175,6 +1175,20 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 			assertCrashCutResult(t, "explicit_gen_zero", got, crashCutModelCases()[1])
 		})
 
+		// Omitting "slot_id" on capsules defaults to physical slot position (0 for A, 1 for B).
+		t.Run("crashcut_omitted_slot_id_defaults_to_physical_position", func(t *testing.T) {
+			rawJSON := `{"writeback_variant":"full-writeback","stable_resources":[1],"volatile_resources":[2],"stable_slot_a":{"valid":true,"commit_seq":1,"durable_seq":1,"applied_command_lsn":1},"stable_slot_b":{"valid":false},"dirty_slot_a":{"valid":true,"commit_seq":1,"durable_seq":1,"applied_command_lsn":1},"dirty_slot_b":{"valid":true,"commit_seq":2,"durable_seq":2,"applied_command_lsn":2},"durable_acks":[1]}`
+			raw, err := client.CallRaw(crashProtocolDomain, "eval_crash_cut", json.RawMessage(rawJSON))
+			if err != nil {
+				t.Fatalf("Lean eval_crash_cut with omitted slot_id failed: %v", err)
+			}
+			var got leanCrashCutResult
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("decode result: %v", err)
+			}
+			assertCrashCutResult(t, "omitted_slot_id", got, crashCutModelCases()[2])
+		})
+
 		// Randomized parity fuzzing (deterministic seed) when live Lean oracle is active.
 		rng := rand.New(rand.NewSource(2452026))
 		for i := 0; i < 80; i++ {
@@ -1815,6 +1829,7 @@ func builtInWitnessFixtures() []builtInWitnessFixture {
 					"cut:after-index-data-sync:index",
 					"cut:before-meta-write:meta",
 					"cut:after-meta-write:meta",
+					"cut:before-meta-sync:meta",
 					"cut:after-meta-sync:meta",
 				},
 				ExpectedRecovery: leanExpectedRecovery{
@@ -2169,6 +2184,40 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 		}
 	})
 
+	// Verify crash-truncated `before-index-data-sync` inside `.metaSyncing` (no `sync-file:` yet)
+	// is accepted as a legal primary-capsule crash point while closed unlabeled or DATA index syncs
+	// inside `.metaSyncing` remain rejected.
+	t.Run("crash_truncated_primary_capsule_before_index_sync_in_meta_sync_valid", func(t *testing.T) {
+		in := base
+		in.CutPoint = "before-index-data-sync"
+		in.DeclaredCutPoint = "before-index-data-sync"
+		in.ExpectedCutID = "cut/crash-at-primary-capsule-sync/before-index-data-sync/001"
+		in.ObservedCutID = in.ExpectedCutID
+		in.ObservedEventCount = 2
+		in.Events = []string{
+			"cut:before-dependency-file-sync:command-wal",
+			"cut:after-dependency-file-sync:command-wal",
+			"cut:before-index-data-sync:index",
+			"sync-file:index.db",
+			"cut:after-index-data-sync:index",
+			"cut:before-meta-write:meta",
+			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
+			"cut:before-index-data-sync:index",
+		}
+		raw, err := client.Call(crashProtocolDomain, "check_observed_evidence", in)
+		if err != nil {
+			t.Fatalf("Lean check_observed_evidence RPC error: %v", err)
+		}
+		var res leanObservedEvidenceResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode result: %v", err)
+		}
+		if !res.Valid || !res.FenceOrderOK || !res.SelectedSlotOK || res.RoundsChecked != 1 {
+			t.Fatalf("expected crash-truncated primary-capsule before-index-data-sync in .metaSyncing to validate cleanly, got %+v", res)
+		}
+	})
+
 	// Verify URL-unescaping (`%61fter-meta-sync`) and leading `+` (`+0`) in cut_id
 	// match Go's internal/powerlosscert/bundle.go:parseCutAddress.
 	t.Run("cut_id_url_escaped_and_plus_zero_occurrence", func(t *testing.T) {
@@ -2229,6 +2278,7 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			"cut:before-meta-write:meta",
 			"cut:after-index-data-sync:index",
 			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
 			"cut:after-meta-sync:meta",
 		}
 		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
@@ -2250,6 +2300,7 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			"cut:before-meta-write:meta",
 			"cut:after-dependency-file-sync:value-log",
 			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
 			"cut:after-meta-sync:meta",
 		}
 		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
@@ -2274,6 +2325,7 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			"cut:after-index-data-sync:index",
 			"cut:before-meta-write:meta",
 			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
 			"cut:after-meta-sync:meta",
 		}
 		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
@@ -2384,6 +2436,7 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			"cut:after-index-data-sync:index",
 			"cut:before-meta-write:meta",
 			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
 			"cut:after-meta-sync:meta",
 		}
 		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
@@ -2406,6 +2459,7 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			"cut:after-index-data-sync:index",
 			"cut:before-meta-write:meta",
 			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
 			"cut:after-meta-sync:meta",
 		}
 		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
@@ -2638,6 +2692,116 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			"cut:before-meta-write:meta",
 			"cut:after-meta-write:meta",
 			"cut:before-meta-sync:meta",
+			"cut:after-meta-sync:meta",
+		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
+	})
+
+	// Negative control 32: crash-truncated DATA index.db sync inside .metaSyncing still rejected
+	t.Run("negative_control_unclosed_data_index_sync_inside_meta_sync", func(t *testing.T) {
+		mut := validAccepted
+		mut.NegativeControl = false
+		mut.CutPoint = "before-index-data-sync"
+		mut.DeclaredCutPoint = "before-index-data-sync"
+		mut.ExpectedCutID = "cut/neg-unclosed-data-idx/before-index-data-sync/001"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 2
+		mut.Events = []string{
+			"cut:before-index-data-sync:index",
+			"sync-file:index.db",
+			"cut:after-index-data-sync:index",
+			"cut:before-meta-write:meta",
+			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
+			"cut:before-index-data-sync:index",
+			"sync-file:index.db",
+		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
+	})
+
+	// Negative control 33: sealed publication round omitting BOTH before-index-data-sync and after-index-data-sync
+	t.Run("negative_control_sealed_round_missing_index_sync", func(t *testing.T) {
+		mut := validAccepted
+		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-sync"
+		mut.DeclaredCutPoint = "after-meta-sync"
+		mut.ExpectedCutID = "cut/neg-seal-no-idx-sync/after-meta-sync/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
+		mut.Events = []string{
+			"cut:before-dependency-file-sync:command-wal",
+			"cut:after-dependency-file-sync:command-wal",
+			"cut:before-publication-seal-write:publication-seal",
+			"cut:after-publication-seal-write:publication-seal",
+			"cut:before-meta-write:meta",
+			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
+			"cut:after-meta-sync:meta",
+		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
+	})
+
+	// Negative control 34: V6 in-metaWriting seal write without any prior pre-meta index sync
+	t.Run("negative_control_v6_seal_in_meta_write_missing_index_sync", func(t *testing.T) {
+		mut := validAccepted
+		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-write"
+		mut.DeclaredCutPoint = "after-meta-write"
+		mut.ExpectedCutID = "cut/neg-v6-seal-no-idx-sync/after-meta-write/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
+		mut.Events = []string{
+			"cut:before-dependency-file-sync:auxiliary",
+			"cut:after-dependency-file-sync:auxiliary",
+			"cut:before-meta-write:meta",
+			"cut:before-publication-seal-write:publication-seal",
+			"cut:after-publication-seal-write:publication-seal",
+			"cut:after-meta-write:meta",
+		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
+	})
+
+	// Negative control 35: reversed after-meta-write before before-meta-write
+	t.Run("negative_control_reversed_after_meta_write_before_before_meta_write", func(t *testing.T) {
+		mut := validAccepted
+		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-sync"
+		mut.DeclaredCutPoint = "after-meta-sync"
+		mut.ExpectedCutID = "cut/neg-rev-meta-write/after-meta-sync/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
+		mut.Events = []string{
+			"cut:before-index-data-sync:index",
+			"sync-file:index.db",
+			"cut:after-index-data-sync:index",
+			"cut:after-meta-write:meta",
+			"cut:before-meta-write:meta",
+			"cut:before-meta-sync:meta",
+			"cut:after-meta-sync:meta",
+		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
+	})
+
+	// Negative control 36: isolated cut:after-meta-sync:meta with no preceding publication
+	t.Run("negative_control_isolated_after_meta_sync", func(t *testing.T) {
+		mut := validAccepted
+		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-sync"
+		mut.DeclaredCutPoint = "after-meta-sync"
+		mut.ExpectedCutID = "cut/neg-isolated-after-meta-sync/after-meta-sync/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
+		mut.Events = []string{
 			"cut:after-meta-sync:meta",
 		}
 		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
@@ -3009,6 +3173,24 @@ func TestLeanCrashOracleMutationControls(t *testing.T) {
 			op:            "eval_crash_cut",
 			rawJSON:       `{"writeback_variant":"synced-only","stable_resources":[5],"stable_slot_a":{"slot_id":0,"valid":true,"commit_seq":5,"durable_seq":6,"applied_command_lsn":3},"stable_slot_b":{"slot_id":1,"valid":false,"commit_seq":0,"durable_seq":0,"applied_command_lsn":0},"dirty_slot_a":{"slot_id":0,"valid":true,"commit_seq":5,"durable_seq":6,"applied_command_lsn":3},"dirty_slot_b":{"slot_id":1,"valid":false,"commit_seq":0,"durable_seq":0,"applied_command_lsn":0}}`,
 			wantErrSubstr: "must satisfy 1 <= durable_seq <= commit_seq",
+		},
+		{
+			name:          "crash_cut_slot_id_out_of_range",
+			op:            "eval_crash_cut",
+			rawJSON:       `{"writeback_variant":"synced-only","stable_resources":[1],"stable_slot_a":{"slot_id":99,"valid":true,"commit_seq":1,"durable_seq":1,"applied_command_lsn":1},"stable_slot_b":{"slot_id":1,"valid":false,"commit_seq":0,"durable_seq":0,"applied_command_lsn":0},"dirty_slot_a":{"slot_id":0,"valid":true,"commit_seq":1,"durable_seq":1,"applied_command_lsn":1},"dirty_slot_b":{"slot_id":1,"valid":false,"commit_seq":0,"durable_seq":0,"applied_command_lsn":0}}`,
+			wantErrSubstr: "stable_slot_a: field 'slot_id' must be 0 for physical slot position, got 99",
+		},
+		{
+			name:          "crash_cut_slot_a_mismatched_slot_id_1",
+			op:            "eval_crash_cut",
+			rawJSON:       `{"writeback_variant":"synced-only","stable_resources":[1],"stable_slot_a":{"slot_id":1,"valid":true,"commit_seq":1,"durable_seq":1,"applied_command_lsn":1},"stable_slot_b":{"slot_id":1,"valid":false,"commit_seq":0,"durable_seq":0,"applied_command_lsn":0},"dirty_slot_a":{"slot_id":0,"valid":true,"commit_seq":1,"durable_seq":1,"applied_command_lsn":1},"dirty_slot_b":{"slot_id":1,"valid":false,"commit_seq":0,"durable_seq":0,"applied_command_lsn":0}}`,
+			wantErrSubstr: "stable_slot_a: field 'slot_id' must be 0 for physical slot position, got 1",
+		},
+		{
+			name:          "crash_cut_slot_b_mismatched_slot_id_0",
+			op:            "eval_crash_cut",
+			rawJSON:       `{"writeback_variant":"synced-only","stable_resources":[1],"stable_slot_a":{"slot_id":0,"valid":true,"commit_seq":1,"durable_seq":1,"applied_command_lsn":1},"stable_slot_b":{"slot_id":0,"valid":false,"commit_seq":0,"durable_seq":0,"applied_command_lsn":0},"dirty_slot_a":{"slot_id":0,"valid":true,"commit_seq":1,"durable_seq":1,"applied_command_lsn":1},"dirty_slot_b":{"slot_id":1,"valid":false,"commit_seq":0,"durable_seq":0,"applied_command_lsn":0}}`,
+			wantErrSubstr: "stable_slot_b: field 'slot_id' must be 1 for physical slot position, got 0",
 		},
 	}
 	for _, tc := range malformedCases {

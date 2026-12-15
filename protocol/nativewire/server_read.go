@@ -497,7 +497,7 @@ func (s *Server) handleGetManyBodyContext(ctx context.Context, state *connState,
 			return nil, metadataWrap(err)
 		}
 	}
-	_, collection, err := s.openCollectionRef(state, sections)
+	collectionName, collection, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err
 	}
@@ -526,6 +526,9 @@ func (s *Server) handleGetManyBodyContext(ctx context.Context, state *connState,
 	if len(ids) == 1 {
 		doc, found, err := collection.GetInto(ids[0], payload[:0])
 		if err != nil {
+			if errors.Is(err, collections.ErrCollectionNotFound) {
+				state.evictCachedCollectionIfSame(collectionName, collection)
+			}
 			retainGetManyScratch(state, lengths, presence, payload)
 			return nil, metadataWrap(err)
 		}
@@ -559,6 +562,9 @@ func (s *Server) handleGetManyBodyContext(ctx context.Context, state *connState,
 	err = collection.GetManyView(ctx, ids, bs.visitFn)
 	payload = bs.payload
 	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			state.evictCachedCollectionIfSame(collectionName, collection)
+		}
 		retainGetManyScratch(state, lengths, presence, payload)
 		if errors.Is(err, errNativewireBatchLimit) && bs.limitErr != nil {
 			return nil, bs.limitErr

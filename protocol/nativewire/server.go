@@ -16,11 +16,11 @@ import (
 	"time"
 
 	"treedb.dev/collections"
+	public "treedb.dev/collections/vectorpartition"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
 	"treedb.dev/internal/raftcluster"
-	public "treedb.dev/collections/vectorpartition"
+	"treedb.dev/protocol/documentservice"
 )
 
 var debugLogger *log.Logger
@@ -215,6 +215,7 @@ type connState struct {
 	denseFilters      []documentservice.Filter
 	denseMeta         []byte
 	denseResults      []documentservice.RawDenseVectorResult
+	readPipeline      *readPipelineScratch
 }
 
 func (s *connState) cancelConn() {
@@ -316,6 +317,17 @@ func (s *connState) cachedCollection(name string) (*collections.Collection, bool
 	defer s.mu.Unlock()
 	collection, ok := s.collections[name]
 	return collection, ok
+}
+
+func (s *connState) evictCachedCollectionIfSame(name string, target *collections.Collection) {
+	if s == nil || name == "" || target == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.collections != nil && s.collections[name] == target {
+		delete(s.collections, name)
+	}
+	s.mu.Unlock()
 }
 
 func (s *connState) cacheCollection(name string, collection *collections.Collection, limit int) {
@@ -665,7 +677,20 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 		}
 		state.allowOwnedBody = true
 		state.bodyConsumed = false
-		err = s.handleFrame(requestCtx, conn, state, header, body)
+		if state.reader.Buffered() > 0 &&
+			s.peerTransport == nil &&
+			s.clusterSubmitter == nil &&
+			state.hello &&
+			header.Type == iwire.FrameRequest &&
+			header.Flags&iwire.FrameFlagCompressed == 0 {
+			var handled bool
+			handled, err = s.tryHandlePipelinedGetMany(requestCtx, conn, state, header, body)
+			if !handled {
+				err = s.handleFrame(requestCtx, conn, state, header, body)
+			}
+		} else {
+			err = s.handleFrame(requestCtx, conn, state, header, body)
+		}
 		state.allowOwnedBody = false
 		work.release()
 		if err != nil {

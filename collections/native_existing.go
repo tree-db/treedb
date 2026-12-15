@@ -600,6 +600,10 @@ func (c *Collection) nativeGetManyViewBorrowedCut(
 	}
 	col, ok := engine.names.Get(c.name)
 	if !ok {
+		if c.nativeIncarnation != 0 {
+			handled = true
+			return "", true, fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
+		}
 		if err := ValidateCollectionName(c.name); err != nil {
 			handled = true
 			return "", true, err
@@ -613,6 +617,10 @@ func (c *Collection) nativeGetManyViewBorrowedCut(
 			}
 		}
 		return format, true, nil
+	}
+	if c.nativeIncarnation != 0 && col.incarnation != c.nativeIncarnation {
+		handled = true
+		return "", true, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
 	}
 	meta := col.schema.meta
 	if columnStoreOmitPrimaryKeyIndex(*meta) {
@@ -839,6 +847,9 @@ func (c *Collection) nativeGetManyViewCapture(
 ) (format DocumentFormat, resultErr error) {
 	read, err := c.nativeJSON.Capture(c.name)
 	if errors.Is(err, tree.ErrKeyNotFound) {
+		if c.nativeIncarnation != 0 {
+			return "", fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
+		}
 		format = c.currentMeta().Options.DocumentFormat
 		normFmt := normalizedDocumentFormat(format)
 		for i, id := range ids {
@@ -857,6 +868,9 @@ func (c *Collection) nativeGetManyViewCapture(
 			format = ""
 		}
 	}()
+	if c.nativeIncarnation != 0 && (read.collection == nil || read.collection.incarnation != c.nativeIncarnation) {
+		return "", fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
+	}
 	if columnStoreOmitPrimaryKeyIndex(read.meta) {
 		return "", ErrPrimaryKeyIndexOmitted
 	}

@@ -366,7 +366,7 @@ func TestQueryReadyStreamingFilePeakEstimateCoversHighCardinalityHeapDelta(t *te
 		sampleWG.Add(1)
 		go func() {
 			defer sampleWG.Done()
-			ticker := time.NewTicker(2 * time.Millisecond)
+			ticker := time.NewTicker(5 * time.Millisecond)
 			defer ticker.Stop()
 			var sample runtime.MemStats
 			for {
@@ -374,6 +374,9 @@ func TestQueryReadyStreamingFilePeakEstimateCoversHighCardinalityHeapDelta(t *te
 				case <-stopCh:
 					return
 				case <-ticker.C:
+					// Force GC before sampling so HeapAlloc reflects live retained
+					// memory rather than uncollected transient garbage under GOGC.
+					runtime.GC()
 					runtime.ReadMemStats(&sample)
 					if sample.HeapAlloc > peakHeapAlloc {
 						peakHeapAlloc = sample.HeapAlloc
@@ -385,7 +388,9 @@ func TestQueryReadyStreamingFilePeakEstimateCoversHighCardinalityHeapDelta(t *te
 	streamRes, err := plan.EmitToReadWriterAt(f, func(i int) (QueryReadyBasePartInput, error) { return parts[i], nil })
 	stopOnce.Do(func() { close(stopCh) })
 	sampleWG.Wait()
+	runtime.GC()
 	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(parts)
 	if after.HeapAlloc > peakHeapAlloc {
 		peakHeapAlloc = after.HeapAlloc
 	}

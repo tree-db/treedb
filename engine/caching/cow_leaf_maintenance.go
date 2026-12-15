@@ -11,6 +11,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
+	"treedb.dev/internal/valuelog"
 )
 
 // A slice does not own cache write admission. flushMu prevents a checkpoint,
@@ -156,8 +157,33 @@ func samePrivateCOWLeafLogicalBasis(a, b backenddb.StateToken) bool {
 		a.SystemRootPageID == b.SystemRootPageID && a.AppliedCommandLSN == b.AppliedCommandLSN && a.MaxEntryRevision == b.MaxEntryRevision
 }
 
+// privateCOWLeafPackTargetCodecIsZSTD mirrors backenddb.DB.leafGenerationPackTargetCodecIsZSTD
+// so quiet codec-upgrade admission and enlarged copy budgets only activate when
+// leaf-generation packing actually repacks to ZSTD.
+func (db *DB) privateCOWLeafPackTargetCodecIsZSTD() bool {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return false
+	}
+	mode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
+	if mode == vlogCompressionOff {
+		return false
+	}
+	codec := db.valueLogBlockCodec
+	switch mode {
+	case vlogCompressionDefault, vlogCompressionAuto:
+		if codec == valuelog.BlockCodecLZ4 || codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4 || codec == valuelog.BlockCodecMinLZ {
+			return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
+		}
+		return normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoThroughput
+	case vlogCompressionBlock, vlogCompressionDict:
+		return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
+	default:
+		return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
+	}
+}
+
 func (db *DB) privateCOWLeafPackAllowCodecUpgrade(now time.Time) bool {
-	if db == nil {
+	if !db.privateCOWLeafPackTargetCodecIsZSTD() {
 		return false
 	}
 	if db.checkpointing.Load() || db.cowHasPendingFrozenCut() || db.activeForegroundIterators.Load() > 0 {

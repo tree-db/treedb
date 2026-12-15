@@ -1657,10 +1657,45 @@ func TestPrivateCOWLeafPackQuietCodecUpgradeGatesAndCheckpointExclusion(t *testi
 	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
 	backend.forceNoop = true
 
-	// 1. Quiet window admits RepackCodecUpgradeToZSTD=true.
+	// 0. Non-ZSTD stores (vlogCompressionOff, BlockCodecLZ4, BlockCodecSnappy,
+	//    auto/throughput) must NOT enable RepackCodecUpgradeToZSTD even when quiet.
 	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
 	cache.lastForegroundWriteUnixNano.Store(quietAt)
 	cache.lastForegroundReadUnixNano.Store(quietAt)
+	for _, tc := range []struct {
+		name   string
+		mode   vlogCompressionMode
+		policy vlogAutoPolicy
+		codec  valuelog.BlockCodec
+	}{
+		{name: "compression_off", mode: vlogCompressionOff, codec: valuelog.BlockCodecZSTD},
+		{name: "block_lz4", mode: vlogCompressionBlock, codec: valuelog.BlockCodecLZ4},
+		{name: "block_snappy", mode: vlogCompressionBlock, codec: valuelog.BlockCodecSnappy},
+		{name: "block_minlz", mode: vlogCompressionBlock, codec: valuelog.BlockCodecMinLZ},
+		{name: "auto_throughput_snappy", mode: vlogCompressionAuto, policy: vlogAutoThroughput, codec: valuelog.BlockCodecSnappy},
+		{name: "auto_balanced_lz4", mode: vlogCompressionAuto, policy: vlogAutoBalanced, codec: valuelog.BlockCodecLZ4},
+	} {
+		cache.valueLogCompressionMode = uint8(tc.mode)
+		cache.valueLogAutoPolicy = uint8(tc.policy)
+		cache.valueLogBlockCodec = tc.codec
+		cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+		if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+			t.Fatalf("%s quiet slice: attempted=%v err=%v", tc.name, attempted, err)
+		}
+		if backend.lastOpts.RepackCodecUpgradeToZSTD {
+			t.Fatalf("%s: expected RepackCodecUpgradeToZSTD=false on non-ZSTD target", tc.name)
+		}
+		if backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackCopyBytes {
+			t.Fatalf("%s: MaxBytesToCopy=%d want %d (must not enlarge copy cap on non-ZSTD target)", tc.name, backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCopyBytes)
+		}
+	}
+
+	// Enable ZSTD target codec for remaining quiet/burst/checkpoint gate checks.
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogAutoPolicy = uint8(vlogAutoBalanced)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+
+	// 1. Quiet window admits RepackCodecUpgradeToZSTD=true.
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
 	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
 		t.Fatalf("quiet slice: attempted=%v err=%v", attempted, err)
@@ -1711,6 +1746,8 @@ func TestPrivateCOWLeafPackQuietCodecUpgradeFitsDefaultSizedSealedMinLZGeneratio
 	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
 	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
 	backend.forceNoop = true
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
 
 	const oneFullDefaultGenBytes = (32 << 20) + (64 << 10)
 	cache.valueLogGenerationLeafTarget = 32 << 20
@@ -1736,11 +1773,27 @@ func TestPrivateCOWLeafPackQuietCodecUpgradeFitsDefaultSizedSealedMinLZGeneratio
 		t.Fatalf("write-burst MaxBytesToCopy=%d want %d", backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCopyBytes)
 	}
 
-	// Quiet window (allowCodecUpgrade=true) raises MaxBytesToCopy to at least 64 MiB
-	// so a single 100%-live default-sized sealed MinLZ generation (32 MiB + overshoot) fits.
+	// Quiet window on a non-ZSTD (BlockCodecLZ4) store keeps allowCodecUpgrade=false
+	// and retains the original 32 MiB copy cap.
 	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
 	cache.lastForegroundWriteUnixNano.Store(quietAt)
 	cache.lastForegroundReadUnixNano.Store(quietAt)
+	cache.valueLogBlockCodec = valuelog.BlockCodecLZ4
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+		t.Fatalf("quiet lz4 slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false for quiet BlockCodecLZ4 store")
+	}
+	if backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackCopyBytes {
+		t.Fatalf("quiet lz4 MaxBytesToCopy=%d want %d", backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCopyBytes)
+	}
+
+	// Quiet window on a ZSTD-target store (allowCodecUpgrade=true) raises MaxBytesToCopy
+	// to at least 64 MiB so a single 100%-live default-sized sealed MinLZ generation
+	// (32 MiB + overshoot) fits.
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
 	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
 		t.Fatalf("quiet slice: attempted=%v err=%v", attempted, err)

@@ -201,6 +201,7 @@ structure DiskState where
   livePagesByGen    : List (Nat × List Nat)
   reusedPages       : List Nat
   walFrames         : List WALFrame := []
+  targetSlot        : Option Nat := none
   deriving DecidableEq, Repr
 
 inductive CrashOutcome where
@@ -224,37 +225,66 @@ private def removeOneStr (target : String) : List String → Option (List String
       | none => none
       | some rest => some (x :: rest)
 
-/-- Per-round counting resource-scoped fence ordering predicate:
-    - Each `beforeIndexDataSync` increments `pendingIndexSyncs` and each
-      `afterIndexDataSync` decrements it (failing closed on underflow).
-    - Each `beforeDependencyFileSync:<res>` pushes `<res>` onto `pendingDeps`
-      (preserving duplicates) and each `afterDependencyFileSync:<res>` removes
-      exactly one matching `<res>` (failing closed if none is pending).
-    - `beforeMetaWrite`, `afterMetaWrite`, and round-closing `afterMetaSync`
-      all require `pendingIndexSyncs == 0 && pendingDeps.isEmpty`.
-    - Crash-truncated final rounds that end before meta write/sync remain valid. -/
-def protocolEventsWellOrderedLoop (pendingIndexSyncs : Nat) (pendingDeps : List String) :
+/-- Publication round phase for fence-ordering enforcement:
+    - `preMeta`: dependency and DATA index syncs run before metadata publication.
+    - `metaWrite`: entered on `beforeMetaWrite`/`afterMetaWrite`; neither
+      dependency syncs nor index syncs may occur until `beforeMetaSync`.
+    - `metaSync`: entered on `beforeMetaSync`; dependency syncs remain forbidden,
+      while V6 primary-capsule `index.db.primary` pager syncs (`before/after-index-data-sync`)
+      are tracked with resource-scoped multiplicity and must finish before `afterMetaSync`. -/
+inductive RoundPhase where
+  | preMeta
+  | metaWrite
+  | metaSync
+  deriving DecidableEq, Repr
+
+/-- Per-round phase-aware, resource-scoped, multiplicity-preserving fence ordering:
+    - Each `beforeIndexDataSync:<res>` / `beforeDependencyFileSync:<res>` pushes
+      `<res>` onto its pending list (preserving duplicates) and each matching
+      `after*:<res>` removes exactly one `<res>` (failing closed if none pending).
+    - Entering `beforeMetaWrite`, `afterMetaWrite`, `beforeMetaSync`, or
+      round-closing `afterMetaSync` requires `pendingIndexSyncs.isEmpty && pendingDeps.isEmpty`.
+    - Once `metaWrite` starts, neither dependency syncs nor index syncs may occur
+      before `beforeMetaSync`; once `metaSync` starts, dependency syncs remain
+      forbidden and any primary-capsule index sync must complete before `afterMetaSync`.
+    - Crash-truncated final rounds ending before `afterMetaSync` remain valid. -/
+def protocolEventsWellOrderedLoop (phase : RoundPhase)
+    (pendingIndexSyncs pendingDeps : List String) :
     List ProtocolEvent → Bool
   | [] => true
   | ev :: rest =>
     match ev.step with
-    | .beforeIndexDataSync      => protocolEventsWellOrderedLoop (pendingIndexSyncs + 1) pendingDeps rest
-    | .afterIndexDataSync       =>
-      if pendingIndexSyncs == 0 then false
-      else protocolEventsWellOrderedLoop (pendingIndexSyncs - 1) pendingDeps rest
+    | .beforeIndexDataSync =>
+      if phase == .metaWrite then false
+      else protocolEventsWellOrderedLoop phase (ev.resource :: pendingIndexSyncs) pendingDeps rest
+    | .afterIndexDataSync =>
+      if phase == .metaWrite then false
+      else
+        match removeOneStr ev.resource pendingIndexSyncs with
+        | none => false
+        | some remaining => protocolEventsWellOrderedLoop phase remaining pendingDeps rest
     | .beforeDependencyFileSync =>
-      protocolEventsWellOrderedLoop pendingIndexSyncs (ev.resource :: pendingDeps) rest
-    | .afterDependencyFileSync  =>
-      match removeOneStr ev.resource pendingDeps with
-      | none => false
-      | some remaining => protocolEventsWellOrderedLoop pendingIndexSyncs remaining rest
-    | .beforeMetaWrite | .afterMetaWrite | .afterMetaSync =>
-      if pendingIndexSyncs != 0 || !pendingDeps.isEmpty then false
-      else protocolEventsWellOrderedLoop 0 [] rest
-    | _                         => protocolEventsWellOrderedLoop pendingIndexSyncs pendingDeps rest
+      if phase != .preMeta then false
+      else protocolEventsWellOrderedLoop phase pendingIndexSyncs (ev.resource :: pendingDeps) rest
+    | .afterDependencyFileSync =>
+      if phase != .preMeta then false
+      else
+        match removeOneStr ev.resource pendingDeps with
+        | none => false
+        | some remaining => protocolEventsWellOrderedLoop phase pendingIndexSyncs remaining rest
+    | .beforeMetaWrite | .afterMetaWrite =>
+      if !pendingIndexSyncs.isEmpty || !pendingDeps.isEmpty then false
+      else protocolEventsWellOrderedLoop .metaWrite [] [] rest
+    | .beforeMetaSync =>
+      if !pendingIndexSyncs.isEmpty || !pendingDeps.isEmpty then false
+      else protocolEventsWellOrderedLoop .metaSync [] [] rest
+    | .afterMetaSync =>
+      if !pendingIndexSyncs.isEmpty || !pendingDeps.isEmpty then false
+      else protocolEventsWellOrderedLoop .preMeta [] [] rest
+    | _ => protocolEventsWellOrderedLoop phase pendingIndexSyncs pendingDeps rest
 
 def ProtocolEventsWellOrdered (events : List ProtocolEvent) : Bool :=
-  protocolEventsWellOrderedLoop 0 [] events
+  protocolEventsWellOrderedLoop .preMeta [] [] events
 
 /-- Returns `true` if `page` is live in any recoverable generation present in
     either the stable or dirty capsule slot pair. -/
@@ -289,16 +319,30 @@ def filterSlotForWriteback (st : DiskState) (wb : CrashWriteback) (c : ProtocolC
 
 /-- Select the stable vs dirty slot image exposed by `wb`, matching
     `internal/powerlossoracle/variant.go:201-258`:
-    `syncedOnly`, `dataWithoutNamespace`, `namespaceWithoutData`, and
-    `oldPageReuse` never promote `TargetMeta` and therefore expose the stable
-    slot pair, whereas `targetMetaOnly`, `oneMissingDependency`, `fullWriteback`,
-    and `tornFormat` expose the dirty slot pair (gated by `filterSlotForWriteback`). -/
+    - `syncedOnly`, `dataWithoutNamespace`, `namespaceWithoutData`, and
+      `oldPageReuse` never promote `TargetMeta` and expose `(stableSlotA, stableSlotB)`.
+    - `fullWriteback` and `tornFormat` expose `(dirtySlotA, dirtySlotB)`.
+    - `targetMetaOnly` and `oneMissingDependency` promote ONLY the targeted
+      dirty slot (`targetSlot == some 0` -> `(dirtySlotA, stableSlotB)`,
+      `targetSlot == some 1` -> `(stableSlotA, dirtySlotB)`), preserving the
+      non-target slot's stable metadata. -/
 def effectiveSlotPair (st : DiskState) (wb : CrashWriteback) : ProtocolCapsule × ProtocolCapsule :=
   match wb with
   | .syncedOnly | .dataWithoutNamespace | .namespaceWithoutData | .oldPageReuse =>
     (st.stableSlotA, st.stableSlotB)
-  | .targetMetaOnly | .oneMissingDependency | .fullWriteback | .tornFormat =>
+  | .fullWriteback | .tornFormat =>
     (st.dirtySlotA, st.dirtySlotB)
+  | .targetMetaOnly | .oneMissingDependency =>
+    match st.targetSlot with
+    | some 0 => (st.dirtySlotA, st.stableSlotB)
+    | some 1 => (st.stableSlotA, st.dirtySlotB)
+    | _ =>
+      if st.dirtySlotA != st.stableSlotA && st.dirtySlotB == st.stableSlotB then
+        (st.dirtySlotA, st.stableSlotB)
+      else if st.dirtySlotB != st.stableSlotB && st.dirtySlotA == st.stableSlotA then
+        (st.stableSlotA, st.dirtySlotB)
+      else
+        (st.stableSlotA, st.stableSlotB)
 
 /-- Compose `selectProtocolCapsule` (V6 capsule selection) and `classifyV2Frames`
     (`CommandWAL`) using `chosen.appliedCommandLSN` (NOT `chosen.slot.durableSeq`),
@@ -574,7 +618,36 @@ private theorem evalCapsuleAndWAL_accepted_spec
 private theorem effectiveSlotPair_mem (st : DiskState) (wb : CrashWriteback) :
     (effectiveSlotPair st wb).1 ∈ [st.stableSlotA, st.stableSlotB, st.dirtySlotA, st.dirtySlotB] ∧
     (effectiveSlotPair st wb).2 ∈ [st.stableSlotA, st.stableSlotB, st.dirtySlotA, st.dirtySlotB] := by
-  cases wb <;> simp [effectiveSlotPair]
+  have hFallback :
+      let p :=
+        if st.dirtySlotA != st.stableSlotA && st.dirtySlotB == st.stableSlotB then
+          (st.dirtySlotA, st.stableSlotB)
+        else if st.dirtySlotB != st.stableSlotB && st.dirtySlotA == st.stableSlotA then
+          (st.stableSlotA, st.dirtySlotB)
+        else
+          (st.stableSlotA, st.stableSlotB)
+      p.1 ∈ [st.stableSlotA, st.stableSlotB, st.dirtySlotA, st.dirtySlotB] ∧
+      p.2 ∈ [st.stableSlotA, st.stableSlotB, st.dirtySlotA, st.dirtySlotB] := by
+    dsimp only
+    by_cases h1 : (st.dirtySlotA != st.stableSlotA && st.dirtySlotB == st.stableSlotB) = true
+    · simp [h1]
+    · by_cases h2 : (st.dirtySlotB != st.stableSlotB && st.dirtySlotA == st.stableSlotA) = true
+      · simp [h1, h2]
+      · simp [h1, h2]
+  cases wb with
+  | syncedOnly | dataWithoutNamespace | namespaceWithoutData | oldPageReuse | fullWriteback | tornFormat =>
+    simp [effectiveSlotPair]
+  | targetMetaOnly | oneMissingDependency =>
+    unfold effectiveSlotPair
+    cases st.targetSlot with
+    | none => simpa using hFallback
+    | some n =>
+      cases n with
+      | zero => simp
+      | succ m =>
+        cases m with
+        | zero => simp
+        | succ _ => simpa using hFallback
 
 private theorem allowedCrashOutcomes_accepted_origin
     (st : DiskState) (wb : CrashWriteback)
@@ -1115,18 +1188,54 @@ private def partitionEventRounds (events : List String) (replayWindow : String) 
 private def checkRoundsWellOrdered (rounds : List (List ProtocolEvent)) : Bool :=
   rounds.all ProtocolEventsWellOrdered
 
+private def hexCharVal? (c : Char) : Option Nat :=
+  if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
+  else if 'a' ≤ c && c ≤ 'f' then some (10 + c.toNat - 'a'.toNat)
+  else if 'A' ≤ c && c ≤ 'F' then some (10 + c.toNat - 'A'.toNat)
+  else none
+
+private def urlPathUnescapeChars : List Char → Option (List Char)
+  | [] => some []
+  | '%' :: h1 :: h2 :: rest =>
+    match hexCharVal? h1, hexCharVal? h2, urlPathUnescapeChars rest with
+    | some v1, some v2, some tail => some (Char.ofNat (v1 * 16 + v2) :: tail)
+    | _, _, _ => none
+  | '%' :: _ => none
+  | c :: rest =>
+    match urlPathUnescapeChars rest with
+    | some tail => some (c :: tail)
+    | none => none
+
+private def urlPathUnescape (s : String) : Option String :=
+  (urlPathUnescapeChars s.data).map String.mk
+
+private def parseCutOccurrence (occStr : String) : Option Nat :=
+  let digits :=
+    if occStr.startsWith "+" then occStr.drop 1 else occStr
+  if digits.isEmpty || !digits.data.all Char.isDigit then none
+  else digits.toNat?
+
 /-- Parse exact 4-component `cut/<name>/<cut-point>/<occ>` (matching
-    `internal/powerlosscert/bundle.go:730-743`). Rejects extra `/` segments,
-    empty `<name>` or `<cut-point>`, and non-decimal `<occ>`. -/
+    `internal/powerlosscert/bundle.go:730-743`): URL-unescapes `<cut-point>`,
+    allows optional leading `+` and zero-padding on decimal `<occ>`, and
+    rejects extra `/` segments or empty `<name>` / `<cut-point>`. -/
 private def parseCutIDAddress (cutID : String) : Option (String × Nat) :=
   match cutID.splitOn "/" with
-  | ["cut", name, cutPoint, occStr] =>
-    if name.isEmpty || cutPoint.isEmpty || occStr.isEmpty then none
-    else if !occStr.data.all Char.isDigit then none
+  | ["cut", name, rawCutPoint, occStr] =>
+    if name.isEmpty then none
     else
-      match occStr.toNat? with
-      | some occ => some (cutPoint, occ)
-      | none => none
+      match urlPathUnescape rawCutPoint, parseCutOccurrence occStr with
+      | some cutPoint, some occ =>
+        if cutPoint.isEmpty then none
+        else some (cutPoint, occ)
+      | _, _ => none
+  | _ => none
+
+/-- Extract the variant family token immediately following `"/variant/"` in
+    `variant_id` (if present), matching `internal/powerlossoracle/variant.go`. -/
+private def extractVariantFamilyFromID (variantID : String) : Option String :=
+  match variantID.splitOn "/variant/" with
+  | _ :: after :: _ => some ((after.splitOn "/").headD "")
   | _ => none
 
 /-- Strict `expected_outcome` grammar matching `internal/powerlosscert/manifest.go:525-532`:
@@ -1417,7 +1526,10 @@ private def renderCrashOutcome (o : CrashOutcome) : Json :=
 
 private def parseLivePagesByGenEntry (j : Json) : Except String (Nat × List Nat) := do
   let fields ← requireObj "live_pages_by_gen entry" j
-  let gen ← parseOptUint64 fields "gen"
+  let gen ←
+    match findField fields "gen" with
+    | none => .error "missing required field 'gen' in live_pages_by_gen entry"
+    | some v => parseBoundedUint64 "gen" v
   let pages ← parseNatList fields "pages"
   return (gen, pages)
 
@@ -1428,9 +1540,17 @@ private def parseLivePagesByGen (fields : List (String × Json)) (key : String) 
   | some (.arr xs) => xs.mapM parseLivePagesByGenEntry
   | some _ => .error s!"expected array for '{key}'"
 
+private def parseOptTargetSlot (fields : List (String × Json)) : Except String (Option Nat) :=
+  match findField fields "target_slot" with
+  | none | some .null => .ok none
+  | some v => do
+    let n ← parseBoundedUint64 "target_slot" v
+    if n == 0 || n == 1 then .ok (some n)
+    else .error s!"field 'target_slot' must be 0 or 1, got {n}"
+
 /-- Evaluates the formal `allowedCrashOutcomes` state machine directly over
-    separate stable/dirty slots, `appliedCommandLSN` vs `durableSeq`, and
-    per-generation `live_pages_by_gen`. -/
+    separate stable/dirty slots, `appliedCommandLSN` vs `durableSeq`,
+    optional `target_slot`, and per-generation `live_pages_by_gen`. -/
 private def handleEvalCrashCut (payload : Json) : Except String Json := do
   let fields ← requireObj "eval_crash_cut payload" payload
   let wbRaw ← parseOptStr fields "writeback_variant"
@@ -1456,6 +1576,11 @@ private def handleEvalCrashCut (payload : Json) : Except String Json := do
     match findField fields "dirty_slot_b" with
     | some v => parseProtocolCapsule "dirty_slot_b" v
     | none => .error "missing required field 'dirty_slot_b'"
+  let targetSlot ← parseOptTargetSlot fields
+  if (wb == .targetMetaOnly || wb == .oneMissingDependency) &&
+     targetSlot.isNone &&
+     (dirtyA != stableA && dirtyB != stableB) then
+    throw "ambiguous target_slot: both dirty_slot_a and dirty_slot_b differ from stable slots; pass explicit 'target_slot' (0 or 1)"
   let durableAcks ← parseNatList fields "durable_acks"
   let relaxedAcks ← parseNatList fields "relaxed_acks"
   let livePagesByGen ← parseLivePagesByGen fields "live_pages_by_gen"
@@ -1477,6 +1602,7 @@ private def handleEvalCrashCut (payload : Json) : Except String Json := do
     livePagesByGen := livePagesByGen
     reusedPages := reusedPages
     walFrames := walFrames
+    targetSlot := targetSlot
   }
   let outcomes := allowedCrashOutcomes st wb
   .ok (.obj [
@@ -1543,6 +1669,13 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
       some ("cut-id-mismatch", s!"observed_cut_id='{observedCutID}' want='{expectedCutID}'")
     else if observedVariantID.isEmpty || observedVariantID != expectedVariantID then
       some ("variant-id-mismatch", s!"observed_variant_id='{observedVariantID}' want='{expectedVariantID}'")
+    else if (match extractVariantFamilyFromID observedVariantID with
+      | none => false
+      | some rawFam =>
+        match CrashWriteback.normalize rawFam with
+        | some idWb => idWb != wb
+        | none => true) then
+      some ("variant-id-writeback-mismatch", s!"variant_id '{observedVariantID}' disagrees with writeback_variant '{wbRaw}' ({wb.canonicalName})")
     else if declaredCutPoint != cutRaw then
       some ("declared-cut-point-mismatch", s!"declared_cut_point='{declaredCutPoint}' want='{cutRaw}'")
     else if observedReplayWindow != expectedReplayWindow then

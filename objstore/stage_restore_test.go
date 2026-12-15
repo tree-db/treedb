@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
@@ -566,5 +567,96 @@ func TestStageSnapshotImmutableMetaArchiveIdempotentRetryAndConflictRejection(t 
 	}
 	if !bytes.Equal(afterMeta, origMeta) {
 		t.Fatal("conflicting StageSnapshot overwrote existing meta.tar.zst!")
+	}
+}
+
+func TestStageSnapshotFailoverNonConditionalPrimaryAndAuthoritativeConflictCheck(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. FailoverBackend wrapping a non-conditional primary must still support
+	// PublishSnapshot and preserve existing meta.tar.zst on conflicting reuse.
+	srcDir := filepath.Join(t.TempDir(), "src-noncond")
+	srcDB := openTestStandaloneDB(t, srcDir)
+	defer func() { _ = srcDB.Close() }()
+	if err := srcDB.SetSync([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("SetSync(k1): %v", err)
+	}
+
+	primaryMem := objstore.NewMemoryBackend()
+	fallbackMem := objstore.NewMemoryBackend()
+	failoverNonCond, err := objstore.NewFailoverBackend(
+		&nonConditionalNoGetWithETagBackend{inner: primaryMem},
+		fallbackMem,
+		objstore.FailoverOptions{},
+	)
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(non-cond): %v", err)
+	}
+	const nonCondPrefix = "tenant/failover-noncond"
+	m1, err := objstore.PublishSnapshot(ctx, srcDB, srcDir, failoverNonCond, nonCondPrefix, objstore.PublishOptions{
+		SnapshotID: "snap-noncond-1",
+	})
+	if err != nil {
+		t.Fatalf("PublishSnapshot(FailoverBackend wrapping non-conditional primary): %v", err)
+	}
+	metaKey := nonCondPrefix + "/" + m1.MetaFile
+	origMeta, err := primaryMem.Get(ctx, metaKey)
+	if err != nil {
+		t.Fatalf("primaryMem.Get(origMeta): %v", err)
+	}
+
+	if err := srcDB.SetSync([]byte("k2"), []byte("v2-mutate")); err != nil {
+		t.Fatalf("SetSync(k2): %v", err)
+	}
+	if _, err := objstore.StageSnapshot(ctx, srcDB, srcDir, failoverNonCond, nonCondPrefix, objstore.PublishOptions{
+		SnapshotID: "snap-noncond-1",
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("StageSnapshot(conflicting non-cond reuse) err=%v, want ErrPreconditionFailed", err)
+	}
+	afterMeta, err := primaryMem.Get(ctx, metaKey)
+	if err != nil {
+		t.Fatalf("primaryMem.Get(afterMeta): %v", err)
+	}
+	if !bytes.Equal(afterMeta, origMeta) {
+		t.Fatal("non-conditional staging overwrote existing meta.tar.zst!")
+	}
+
+	// 2. FailoverBackend with a conditional primary must verify PutIfAbsent conflicts
+	// against the authoritative primary, never matching stale/different fallback bytes
+	// even when the failover circuit is open.
+	src2Dir := filepath.Join(t.TempDir(), "src-cond-failover")
+	src2DB := openTestStandaloneDB(t, src2Dir)
+	defer func() { _ = src2DB.Close() }()
+	if err := src2DB.SetSync([]byte("a"), []byte("1")); err != nil {
+		t.Fatalf("SetSync(a): %v", err)
+	}
+	condPrimary := objstore.NewMemoryBackend()
+	condFallback := objstore.NewMemoryBackend()
+	const condPrefix = "tenant/failover-auth-conflict"
+	// Stage directly into fallback so fallback holds the EXACT bytes for snap-auth-1.
+	mFallback, err := objstore.StageSnapshot(ctx, src2DB, src2Dir, condFallback, condPrefix, objstore.PublishOptions{
+		SnapshotID: "snap-auth-1",
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshot(fallback): %v", err)
+	}
+	authMetaKey := condPrefix + "/" + mFallback.MetaFile
+	// Seed primary with DIFFERENT bytes at the exact same meta archive key.
+	if err := condPrimary.Put(ctx, authMetaKey, []byte("corrupt-or-different-primary-archive"), "application/zstd"); err != nil {
+		t.Fatalf("condPrimary.Put(different): %v", err)
+	}
+	failoverCond, err := objstore.NewFailoverBackend(condPrimary, condFallback, objstore.FailoverOptions{
+		FailureThreshold: 1,
+		Cooldown:         time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend(cond): %v", err)
+	}
+	// StageSnapshot via failoverCond must detect conflict on primary and compare
+	// against primary (failing with ErrPreconditionFailed), never accepting fallback.
+	if _, err := objstore.StageSnapshot(ctx, src2DB, src2Dir, failoverCond, condPrefix, objstore.PublishOptions{
+		SnapshotID: "snap-auth-1",
+	}); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("StageSnapshot(failover primary mismatch) err=%v, want ErrPreconditionFailed", err)
 	}
 }

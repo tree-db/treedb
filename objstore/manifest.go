@@ -594,6 +594,11 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if backend == nil {
 		return nil, errors.New("objstore: backend is nil")
 	}
+	authBackend, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return nil, err
+	}
+	authCond, hasAuthCond := authBackend.(ConditionalBackend)
 	resolvedLocalDir, err := filepath.EvalSymlinks(filepath.Clean(localDir))
 	if err != nil {
 		return nil, fmt.Errorf("objstore: resolve localDir %q: %w", localDir, err)
@@ -621,7 +626,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		// its contents (SnapshotID, MetaSHA256, and matching RemoteObjectRefs)
 		// agree with prev. Fall back to normal hashing/uploading otherwise.
 		prevVersionedKey := joinPrefixKey(prefix, "snapshots", prev.SnapshotID, DefaultManifestFileName)
-		rawPrev, getErr := backend.Get(ctx, prevVersionedKey)
+		rawPrev, getErr := authBackend.Get(ctx, prevVersionedKey)
 		if getErr == nil {
 			var dstPrev SnapshotManifest
 			if json.Unmarshal(rawPrev, &dstPrev) == nil &&
@@ -818,7 +823,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				canReuse := true
 				if opts.VerifyPriorObjects {
 					fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
-					meta, statErr := backend.Stat(ctx, fullPrevKey)
+					meta, statErr := authBackend.Stat(ctx, fullPrevKey)
 					if statErr == nil && meta.Size == prevRef.Bytes {
 						prevRef.ETag = meta.ETag
 					} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
@@ -868,34 +873,34 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 
 			// Content-addressed + size deduplication: skip upload when already present.
 			var etag string
-			meta, statErr := backend.Stat(ctx, fullKey)
+			meta, statErr := authBackend.Stat(ctx, fullKey)
 			if statErr == nil && meta.Size == int64(len(raw)) {
 				etag = meta.ETag
 			} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 				return nil, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
-			} else if cond, ok := backend.(ConditionalBackend); ok {
-				putETag, putErr := cond.PutIfAbsent(ctx, fullKey, raw, "application/octet-stream")
+			} else if hasAuthCond {
+				putETag, putErr := authCond.PutIfAbsent(ctx, fullKey, raw, "application/octet-stream")
 				if putErr == nil {
 					etag = putETag
 				} else if errors.Is(putErr, ErrPreconditionFailed) {
-					existing, getErr := backend.Get(ctx, fullKey)
+					existing, getErr := authBackend.Get(ctx, fullKey)
 					if getErr != nil {
 						return nil, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, getErr)
 					}
 					if !bytes.Equal(existing, raw) {
 						return nil, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
 					}
-					if postMeta, err := backend.Stat(ctx, fullKey); err == nil {
+					if postMeta, err := authBackend.Stat(ctx, fullKey); err == nil {
 						etag = postMeta.ETag
 					}
 				} else {
 					return nil, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
 				}
 			} else {
-				if err := backend.Put(ctx, fullKey, raw, "application/octet-stream"); err != nil {
+				if err := authBackend.Put(ctx, fullKey, raw, "application/octet-stream"); err != nil {
 					return nil, fmt.Errorf("objstore: upload %q: %w", fullKey, err)
 				}
-				if postMeta, err := backend.Stat(ctx, fullKey); err == nil {
+				if postMeta, err := authBackend.Stat(ctx, fullKey); err == nil {
 					etag = postMeta.ETag
 				}
 			}
@@ -958,7 +963,7 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				}
 				if opts.VerifyPriorObjects {
 					fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
-					meta, statErr := backend.Stat(ctx, fullPrevKey)
+					meta, statErr := authBackend.Stat(ctx, fullPrevKey)
 					if statErr != nil {
 						return nil, fmt.Errorf("objstore: verify hybrid remote %s %q: %w", kind, fullPrevKey, statErr)
 					}
@@ -984,12 +989,12 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 
 	metaRelKey := path.Join("snapshots", snapID, "meta.tar.zst")
 	metaFullKey := joinPrefixKey(prefix, metaRelKey)
-	if cond, ok := backend.(ConditionalBackend); ok {
-		if _, putErr := cond.PutIfAbsent(ctx, metaFullKey, metaBytes, "application/zstd"); putErr != nil {
+	if hasAuthCond {
+		if _, putErr := authCond.PutIfAbsent(ctx, metaFullKey, metaBytes, "application/zstd"); putErr != nil {
 			if !errors.Is(putErr, ErrPreconditionFailed) {
 				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, putErr)
 			}
-			existing, getErr := backend.Get(ctx, metaFullKey)
+			existing, getErr := authBackend.Get(ctx, metaFullKey)
 			if getErr != nil {
 				return nil, fmt.Errorf("objstore: verify existing metadata archive %q after conflict: %w", metaFullKey, getErr)
 			}
@@ -998,8 +1003,21 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			}
 		}
 	} else {
-		if err := backend.Put(ctx, metaFullKey, metaBytes, "application/zstd"); err != nil {
-			return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, err)
+		_, statErr := authBackend.Stat(ctx, metaFullKey)
+		if statErr == nil {
+			existing, getErr := authBackend.Get(ctx, metaFullKey)
+			if getErr != nil {
+				return nil, fmt.Errorf("objstore: verify existing metadata archive %q: %w", metaFullKey, getErr)
+			}
+			if !bytes.Equal(existing, metaBytes) {
+				return nil, fmt.Errorf("objstore: metadata archive %q already exists with different content: %w", metaFullKey, ErrPreconditionFailed)
+			}
+		} else if !errors.Is(statErr, ErrNotFound) {
+			return nil, fmt.Errorf("objstore: stat metadata archive %q: %w", metaFullKey, statErr)
+		} else {
+			if err := authBackend.Put(ctx, metaFullKey, metaBytes, "application/zstd"); err != nil {
+				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, err)
+			}
 		}
 	}
 

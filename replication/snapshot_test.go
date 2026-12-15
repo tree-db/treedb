@@ -653,3 +653,86 @@ func TestInstallSnapshotCutRejectsForgedManifestWatermark(t *testing.T) {
 		t.Fatalf("InstallSnapshotCutWithPrefix: wm=%+v err=%v, want %+v", gotCustomWM, err, customWM)
 	}
 }
+
+type plainNonConditionalBackend struct {
+	inner *objstore.MemoryBackend
+}
+
+func (b *plainNonConditionalBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	return b.inner.Put(ctx, key, data, contentType)
+}
+
+func (b *plainNonConditionalBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	return b.inner.Get(ctx, key)
+}
+
+func (b *plainNonConditionalBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+
+func (b *plainNonConditionalBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	return b.inner.Stat(ctx, key)
+}
+
+func TestExportSnapshotCutNonConditionalExpectedETagFailsBeforeStagingAndPreservesArchive(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	srcDB := openTestDB(t, srcDir)
+	defer func() { _ = srcDB.Close() }()
+
+	applier, err := replication.NewStateApplier(srcDB, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+	wm1 := replication.Watermark{PartitionID: "p-noncond", Epoch: 1, Term: 1, Index: 1}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm1,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/k1"), []byte("v1"))
+	}); err != nil {
+		t.Fatalf("Apply(wm1): %v", err)
+	}
+
+	mem := objstore.NewMemoryBackend()
+	plain := &plainNonConditionalBackend{inner: mem}
+	const prefix = "cluster/noncond-etag"
+
+	if _, _, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, plain, prefix, wm1, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "cut-1"},
+		Applier:     applier,
+	}); err != nil {
+		t.Fatalf("ExportSnapshotCut(1): %v", err)
+	}
+
+	wm2 := replication.Watermark{PartitionID: "p-noncond", Epoch: 1, Term: 1, Index: 2}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm2,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/k2"), []byte("v2"))
+	}); err != nil {
+		t.Fatalf("Apply(wm2): %v", err)
+	}
+
+	// Reusing cut-1 with ExpectedETag on a non-conditional backend must fail fast
+	// with ErrUnsupported BEFORE staging and preserve the published archive.
+	_, _, err = replication.ExportSnapshotCut(ctx, srcDB, srcDir, plain, prefix, wm2, replication.SnapshotCutOptions{
+		PublishOpts:  objstore.PublishOptions{SnapshotID: "cut-1"},
+		ExpectedETag: "etag-1",
+		Applier:      applier,
+	})
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("ExportSnapshotCut(non-cond with ExpectedETag) err=%v, want ErrUnsupported", err)
+	}
+
+	// Original published cut-1 must still restore cleanly with exact wm1.
+	dstDir := filepath.Join(t.TempDir(), "dst")
+	_, gotWM, _, err := replication.InstallSnapshotCut(ctx, plain, prefix, dstDir)
+	if err != nil {
+		t.Fatalf("InstallSnapshotCut(after rejected ExpectedETag retry): %v", err)
+	}
+	if gotWM != wm1 {
+		t.Fatalf("restored watermark = %+v, want %+v", gotWM, wm1)
+	}
+}

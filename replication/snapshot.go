@@ -155,6 +155,11 @@ func ExportSnapshotCut(
 	if err := verifyPersistedWatermarkMatches(db, keyPrefix, wm); err != nil {
 		return nil, "", err
 	}
+	if strings.TrimSpace(opts.ExpectedETag) != "" {
+		if _, ok := backend.(objstore.ConditionalBackend); !ok {
+			return nil, "", fmt.Errorf("replication: ExpectedETag fencing requires objstore.ConditionalBackend: %w", errors.ErrUnsupported)
+		}
+	}
 
 	pubOpts := opts.PublishOpts
 	pubOpts.PartitionID = wm.PartitionID
@@ -187,10 +192,15 @@ func ExportSnapshotCut(
 
 	if cond, ok := backend.(objstore.ConditionalBackend); ok {
 		newETag, err = objstore.PublishManifestConditional(ctx, cond, prefix, manifest, opts.ExpectedETag)
-		if err != nil {
+		if err == nil {
+			return manifest, newETag, nil
+		}
+		// A FailoverBackend implements ConditionalBackend statically even when its
+		// authoritative primary only implements Backend; when no CAS fence was
+		// requested, fall back cleanly to unconditional PublishManifest.
+		if !(errors.Is(err, errors.ErrUnsupported) && strings.TrimSpace(opts.ExpectedETag) == "") {
 			return nil, "", err
 		}
-		return manifest, newETag, nil
 	}
 
 	if strings.TrimSpace(opts.ExpectedETag) != "" {

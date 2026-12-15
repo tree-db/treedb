@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"sync"
 	"testing"
 	"time"
@@ -355,10 +356,15 @@ func TestQueryReadyStreamingFilePeakEstimateCoversHighCardinalityHeapDelta(t *te
 	}
 	defer func() { _ = f.Close() }()
 
+	readLiveHeapBytes := func() uint64 {
+		samples := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+		metrics.Read(samples)
+		return samples[0].Value.Uint64()
+	}
+
 	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	var peakHeapAlloc uint64 = before.HeapAlloc
+	beforeLiveHeap := readLiveHeapBytes()
+	peakLiveHeap := beforeLiveHeap
 	var stopOnce sync.Once
 	stopCh := make(chan struct{})
 	var sampleWG sync.WaitGroup
@@ -368,18 +374,18 @@ func TestQueryReadyStreamingFilePeakEstimateCoversHighCardinalityHeapDelta(t *te
 			defer sampleWG.Done()
 			ticker := time.NewTicker(5 * time.Millisecond)
 			defer ticker.Stop()
-			var sample runtime.MemStats
 			for {
 				select {
 				case <-stopCh:
 					return
 				case <-ticker.C:
-					// Force GC before sampling so HeapAlloc reflects live retained
-					// memory rather than uncollected transient garbage under GOGC.
+					// Force GC and read /gc/heap/live:bytes (heap marked live by the
+					// completed GC cycle) rather than MemStats.HeapAlloc, which also
+					// includes transient allocations made by concurrent workers between
+					// mark termination and ReadMemStats STW.
 					runtime.GC()
-					runtime.ReadMemStats(&sample)
-					if sample.HeapAlloc > peakHeapAlloc {
-						peakHeapAlloc = sample.HeapAlloc
+					if live := readLiveHeapBytes(); live > peakLiveHeap {
+						peakLiveHeap = live
 					}
 				}
 			}
@@ -389,10 +395,10 @@ func TestQueryReadyStreamingFilePeakEstimateCoversHighCardinalityHeapDelta(t *te
 	stopOnce.Do(func() { close(stopCh) })
 	sampleWG.Wait()
 	runtime.GC()
-	runtime.ReadMemStats(&after)
+	afterLiveHeap := readLiveHeapBytes()
 	runtime.KeepAlive(parts)
-	if after.HeapAlloc > peakHeapAlloc {
-		peakHeapAlloc = after.HeapAlloc
+	if afterLiveHeap > peakLiveHeap {
+		peakLiveHeap = afterLiveHeap
 	}
 	if err != nil {
 		t.Fatalf("EmitToReadWriterAt: %v", err)
@@ -400,10 +406,10 @@ func TestQueryReadyStreamingFilePeakEstimateCoversHighCardinalityHeapDelta(t *te
 	if streamRes.Stats.PeakEncodedBufferBytes > filePeakEst {
 		t.Fatalf("PeakEncodedBufferBytes=%d exceeds EstimatedStreamingFilePeakBytes=%d", streamRes.Stats.PeakEncodedBufferBytes, filePeakEst)
 	}
-	if !queryReadyTestRaceEnabled && peakHeapAlloc > before.HeapAlloc {
-		delta := int64(peakHeapAlloc - before.HeapAlloc)
+	if !queryReadyTestRaceEnabled && peakLiveHeap > beforeLiveHeap {
+		delta := int64(peakLiveHeap - beforeLiveHeap)
 		if delta > filePeakEst {
-			t.Fatalf("in-flight peak heap delta=%d exceeds EstimatedStreamingFilePeakBytes=%d", delta, filePeakEst)
+			t.Fatalf("in-flight peak live heap delta=%d exceeds EstimatedStreamingFilePeakBytes=%d", delta, filePeakEst)
 		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -190,7 +191,7 @@ func evalGoClassifier(fn commandWALV2ClassifierFn, in commandWALV2OracleInput) (
 			DiscardedFrameCount: res.Diagnostic.DiscardedFrameCount,
 			MissingRIDCount:     res.Diagnostic.MissingRIDCount,
 			DiscardedBytes:      res.Diagnostic.DiscardedBytes,
-			SourceSegment:       res.Diagnostic.SourceSegment,
+			SourceSegment:       filepath.ToSlash(res.Diagnostic.SourceSegment),
 		},
 	}, mutated, nil
 }
@@ -647,34 +648,40 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 
 	t.Run("SourceSegmentBasenameNormalization", func(t *testing.T) {
 		pathCases := []struct {
-			name         string
-			sourceSeg    string
-			wantDiagBase string
+			name            string
+			sourceSeg       string
+			wantDiagBase    string
+			wantRawDiagBase string
 		}{
 			{
-				name:         "abs_path",
-				sourceSeg:    "/data/wal/commit-l0-000001.log",
-				wantDiagBase: "commit-l0-000001.log",
+				name:            "abs_path",
+				sourceSeg:       "/data/wal/commit-l0-000001.log",
+				wantDiagBase:    "commit-l0-000001.log",
+				wantRawDiagBase: "commit-l0-000001.log",
 			},
 			{
-				name:         "rel_path",
-				sourceSeg:    "wal/commit-l0-000002.log",
-				wantDiagBase: "commit-l0-000002.log",
+				name:            "rel_path",
+				sourceSeg:       "wal/commit-l0-000002.log",
+				wantDiagBase:    "commit-l0-000002.log",
+				wantRawDiagBase: "commit-l0-000002.log",
 			},
 			{
-				name:         "trailing_slash",
-				sourceSeg:    "wal/commit-l0-000003.log/",
-				wantDiagBase: "commit-l0-000003.log",
+				name:            "trailing_slash",
+				sourceSeg:       "wal/commit-l0-000003.log/",
+				wantDiagBase:    "commit-l0-000003.log",
+				wantRawDiagBase: "commit-l0-000003.log",
 			},
 			{
-				name:         "empty_path",
-				sourceSeg:    "",
-				wantDiagBase: ".",
+				name:            "empty_path",
+				sourceSeg:       "",
+				wantDiagBase:    ".",
+				wantRawDiagBase: ".",
 			},
 			{
-				name:         "all_slashes",
-				sourceSeg:    "///",
-				wantDiagBase: "/",
+				name:            "all_slashes",
+				sourceSeg:       "///",
+				wantDiagBase:    "/",
+				wantRawDiagBase: string(filepath.Separator),
 			},
 		}
 		for _, tc := range pathCases {
@@ -705,6 +712,14 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 							SourceSegment:   tc.sourceSeg,
 						},
 					},
+				}
+				frames, hasRID := buildPhysicalFramesFromOracleInput(in)
+				rawRes, err := classifyCommandWALV2Frames(frames, in.Applied, hasRID)
+				if err != nil {
+					t.Fatalf("raw go classifier error=%v", err)
+				}
+				if rawRes.Diagnostic.SourceSegment != tc.wantRawDiagBase {
+					t.Fatalf("raw diagnostic source_segment=%q, want %q", rawRes.Diagnostic.SourceSegment, tc.wantRawDiagBase)
 				}
 				goOut, mutated, err := evalGoClassifier(classifyCommandWALV2Frames, in)
 				if err != nil || mutated {

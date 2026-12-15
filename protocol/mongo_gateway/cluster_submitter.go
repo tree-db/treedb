@@ -8,13 +8,12 @@ import (
 	"strconv"
 	"strings"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftentry"
-	"treedb.dev/internal/raftplacement"
 	"treedb.dev/protocol/mongo_gateway/wire"
 	treenativewire "treedb.dev/protocol/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/replication"
 )
 
 const (
@@ -512,8 +511,8 @@ func (s *Server) clusterIdempotencyKey(commandName string, seq uint64) ([]byte, 
 	key = append(key, commandName...)
 	key = append(key, '/')
 	key = strconv.AppendUint(key, seq, 10)
-	if len(key) > raftentry.MaxIdempotencyKeyBytesV1 {
-		return nil, fmt.Errorf("Mongo gateway cluster idempotency key length %d exceeds %d", len(key), raftentry.MaxIdempotencyKeyBytesV1)
+	if len(key) > replication.MaxIdempotencyKeyBytesV1 {
+		return nil, fmt.Errorf("Mongo gateway cluster idempotency key length %d exceeds %d", len(key), replication.MaxIdempotencyKeyBytesV1)
 	}
 	return key, nil
 }
@@ -539,8 +538,8 @@ func (s *Server) submitClusterMutation(ctx context.Context, command iwire.Comman
 			}
 		}
 	}
-	if row := raftentry.ClassifyNativeWireCommandV1(command); !row.Known || row.Decision != raftentry.DecisionAccepted {
-		return nil, fmt.Errorf("cluster submitter command %d is not accepted by R3a v1", command)
+	if !treenativewire.IsClusterMutationCommandAcceptedV1(command) {
+		return nil, fmt.Errorf("cluster submitter command %d is not accepted", command)
 	}
 	cmd, err := iwire.MustV1Registry().ValidateRequestSections(sections)
 	if err != nil {
@@ -557,7 +556,7 @@ func (s *Server) submitClusterMutation(ctx context.Context, command iwire.Comman
 	if routed {
 		treenativewire.ApplyClusterRouteMetadata(&metadata, *routeReq, route)
 	}
-	if _, err := raftentry.DecodeCommandEntryV1(entry, raftentry.DecodeOptions{RequestMetadata: metadata}); err != nil {
+	if err := treenativewire.ValidateClusterCommandEntryV1(entry, iwire.Limits{}); err != nil {
 		return nil, err
 	}
 	if ctx == nil {
@@ -626,7 +625,7 @@ func mongoClusterFindRouteRequest(db, collection string, plan findPlan) (*treena
 
 func (s *Server) rejectClusterTokenRouteIndexedMutation(command iwire.CommandID, _ treenativewire.ClusterRouteRequest, target treenativewire.ClusterRouteTarget) error {
 	switch target.PlacementMode {
-	case string(raftplacement.PlacementModeTokenV1), string(raftplacement.PlacementModeRingV1):
+	case "token", "ring":
 	default:
 		return nil
 	}
@@ -663,7 +662,7 @@ func mongoClusterDocumentIDRouteRequest(db, collection string, command iwire.Com
 	req := mongoClusterRouteRequest(db, collection, command, commandName)
 	req.Shape = treenativewire.ClusterRouteShapeToken
 	req.TokenKnown = true
-	req.Token = raftplacement.DocumentIDTokenV1(id)
+	req.Token = treenativewire.DocumentIDTokenV1(id)
 	return req
 }
 
@@ -676,7 +675,7 @@ func mongoClusterDocumentIDsRouteRequest(db, collection string, command iwire.Co
 		req.Shape = treenativewire.ClusterRouteShapeTokenBatch
 		req.Tokens = make([]uint64, len(ids))
 		for i, id := range ids {
-			req.Tokens[i] = raftplacement.DocumentIDTokenV1(id)
+			req.Tokens[i] = treenativewire.DocumentIDTokenV1(id)
 		}
 	}
 	return req

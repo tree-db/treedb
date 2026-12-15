@@ -17,7 +17,6 @@ import (
 
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftcluster"
 )
 
 const (
@@ -443,7 +442,7 @@ func isMultiShardCommitAmbiguousError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, raftcluster.ErrCommitAmbiguous) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, ErrClusterCommitAmbiguous) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return true
 	}
 	if code, ok := iwire.ErrorCodeOf(err); ok && code == iwire.ErrCommitAmbiguous {
@@ -459,13 +458,13 @@ func mapMultiShardTxnError(op string, err error) error {
 	if _, ok := iwire.ErrorCodeOf(err); ok {
 		return err
 	}
-	if errors.Is(err, ErrClusterTxnSteppedDown) || errors.Is(err, raftcluster.ErrNotLeader) {
+	if errors.Is(err, ErrClusterTxnSteppedDown) || errors.Is(err, ErrClusterNotLeader) {
 		return clusterTxnNotLeaderError(op, ClusterSingleOwnerStatus{
 			LeaderHint: clusterLeaderHint(err),
 			Reason:     err.Error(),
 		})
 	}
-	if errors.Is(err, raftcluster.ErrCommitAmbiguous) {
+	if errors.Is(err, ErrClusterCommitAmbiguous) {
 		return protocolError(iwire.ErrCommitAmbiguous, "%v", err)
 	}
 	if errors.Is(err, collections.ErrDocumentExists) || errors.Is(err, collections.ErrDuplicateDocumentID) {
@@ -474,7 +473,7 @@ func mapMultiShardTxnError(op string, err error) error {
 	if mapped := mapTxnWatchError(err); mapped != err {
 		return mapped
 	}
-	return nativeErrorForRaftClusterSubmit(err)
+	return nativeErrorForClusterSubmit(err)
 }
 
 // executeMultiShard2PC executes deterministic bounded-parallel two-phase commit
@@ -1384,7 +1383,7 @@ func isMultiGroupWatchFailoverError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrClusterTxnSteppedDown) || errors.Is(err, raftcluster.ErrNotLeader) {
+	if errors.Is(err, ErrClusterTxnSteppedDown) || errors.Is(err, ErrClusterNotLeader) {
 		return true
 	}
 	if code, ok := iwire.ErrorCodeOf(err); ok && code == iwire.ErrReadOnly {

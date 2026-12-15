@@ -45,7 +45,7 @@ jobs:
           go vet -trimpath ./...
           go test -trimpath -v ./internal/repoguards
           go test -trimpath ./objstore -v -run '^TestReadonlyPackageDoesNotImportObjstore$'
-          go test -trimpath ./internal/authorityinventory ./internal/raftentry ./internal/typedcolumn ./internal/powerlosscert
+          go test -trimpath ./internal/authorityinventory ./replication ./internal/typedcolumn ./internal/powerlosscert
           go test -trimpath ./engine/db -v -run '^(TestPublicationSourceGuard|TestCollectionPublicationPathsConvergeOnCoherentSnapshotPublication$|TestDurablePagerCandidateWriteLockContract$|TestHistoricalStaleBuildV1ArchiveExactLineageAndNoCurrentCoverage$)'
           go test -trimpath ./engine/kv -v -run '^(TestDurabilityProfilePublicEntrypointInventory$|TestDurabilityProfileOrderedSubmissionEntrypointInventory$)'
           go test -trimpath ./internal/node -bench=BenchmarkLeafPageDensity -run='^$' -benchtime=1x
@@ -87,7 +87,7 @@ jobs:
       - name: Test Core, CLI, Query, SQL, Objstore & PGWire
         run: |
           umask 0022
-          go test -trimpath -short -timeout 25m ./engine/batch ./cmd/... ./examples/... ./internal/freelist ./internal/lifecycle ./internal/node ./objstore ./engine/page ./internal/pager ./protocol/pgwire ./query ./readonly ./internal/schemaadvisor ./sql ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper
+          go test -trimpath -short -timeout 25m ./engine/batch ./cmd/... ./examples/... ./internal/freelist ./internal/lifecycle ./internal/node ./objstore ./replication ./engine/page ./internal/pager ./protocol/pgwire ./query ./readonly ./internal/schemaadvisor ./sql ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
@@ -122,7 +122,7 @@ jobs:
       - name: Race Detector Smoke
         run: |
           umask 0022
-          go test -trimpath -race -short -timeout 20m ./engine/batch ./internal/freelist ./internal/node ./objstore ./engine/page ./internal/pager ./readonly ./internal/schemaadvisor ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper ./internal/authorityinventory ./internal/raftentry ./internal/typedcolumn
+          go test -trimpath -race -short -timeout 20m ./engine/batch ./internal/freelist ./internal/node ./objstore ./replication ./engine/page ./internal/pager ./readonly ./internal/schemaadvisor ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper ./internal/authorityinventory ./internal/typedcolumn
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4

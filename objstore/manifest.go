@@ -540,26 +540,24 @@ func SealedSegmentsSince(localDir string, prev *SnapshotManifest) (SealedSegment
 	return delta, nil
 }
 
-// PublishSnapshot checkpoints d (when non-nil), packages the full non-.log /
+// StageSnapshot checkpoints d (when non-nil), packages the full non-.log /
 // non-.tca metadata tree of localDir into a deterministic .tar.zst archive,
-// uploads immutable value_vlog/*.log, leaf_vlog/*.log, and column_assets/**/*.tca
-// files under content-addressed object keys with Stat+size deduplication, and
-// atomically publishes snapshots/<snapID>/manifest.json followed by manifest.json.
-func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, opts PublishOptions) (*SnapshotManifest, error) {
-	return PublishIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
+// and uploads immutable value_vlog/*.log, leaf_vlog/*.log, and
+// column_assets/**/*.tca files plus snapshots/<snapID>/meta.tar.zst WITHOUT
+// writing snapshots/<snapID>/manifest.json or <prefix>/manifest.json.
+//
+// Callers may stamp consensus watermarks or publish the returned manifest via
+// PublishManifestConditional (CAS-fenced) or PublishManifest (unconditional).
+func StageSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, opts PublishOptions) (*SnapshotManifest, error) {
+	return StageIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
 }
 
-// PublishIncrementalSnapshot runs d.Checkpoint() (when d is non-nil) and then,
-// strictly outside Checkpoint()'s critical section, diffs localDir against prev
-// so unchanged immutable .log/.tca files (matching path, byte size, mtime, and
-// in-process file identity) reuse prev's recorded SHA-256 and ObjectKey without
-// re-hashing or re-uploading. Unchecked reuse assumes the destination retains
-// all objects referenced by prev's versioned manifest; callers targeting
-// destinations that may prune referenced objects independently should pass
-// prev == nil (or PublishSnapshot) or set opts.VerifyPriorObjects = true.
-// Only newly sealed or grown segments/assets are hashed and uploaded (O(delta)),
-// followed by the new metadata archive and manifests.
-func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
+// StageIncrementalSnapshot runs d.Checkpoint() (when d is non-nil), diffs
+// localDir against prev for O(delta) immutable segment/asset reuse, uploads
+// new content-addressed segments/assets and snapshots/<snapID>/meta.tar.zst,
+// and returns the populated SnapshotManifest WITHOUT writing
+// snapshots/<snapID>/manifest.json or <prefix>/manifest.json.
+func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -956,20 +954,72 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 		ConsensusIndex:     opts.ConsensusIndex,
 	}
 
-	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("objstore: marshal manifest: %w", err)
+	return manifest, nil
+}
+
+// PublishManifest validates manifest and unconditionally publishes
+// snapshots/<snapID>/manifest.json followed by the pointer <prefix>/manifest.json.
+// For CAS-fenced publication on a ConditionalBackend, use PublishManifestConditional.
+func PublishManifest(ctx context.Context, backend Backend, prefix string, manifest *SnapshotManifest) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	manifestJSON = append(manifestJSON, '\n')
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if backend == nil {
+		return errors.New("objstore: backend is nil")
+	}
+	if err := validateManifest(manifest); err != nil {
+		return err
+	}
+	if err := validateSnapshotID(manifest.SnapshotID); err != nil {
+		return err
+	}
+
+	manifestJSON, err := marshalManifestJSON(manifest)
+	if err != nil {
+		return err
+	}
 
 	// Publish versioned snapshot manifest BEFORE updating the mutable pointer manifest.json.
-	versionedKey := joinPrefixKey(prefix, "snapshots", snapID, DefaultManifestFileName)
+	versionedKey := joinPrefixKey(prefix, "snapshots", manifest.SnapshotID, DefaultManifestFileName)
 	if err := backend.Put(ctx, versionedKey, manifestJSON, "application/json"); err != nil {
-		return nil, fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
+		return fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 	}
 	pointerKey := joinPrefixKey(prefix, DefaultManifestFileName)
 	if err := backend.Put(ctx, pointerKey, manifestJSON, "application/json"); err != nil {
-		return nil, fmt.Errorf("objstore: upload pointer manifest %q: %w", pointerKey, err)
+		return fmt.Errorf("objstore: upload pointer manifest %q: %w", pointerKey, err)
+	}
+	return nil
+}
+
+// PublishSnapshot checkpoints d (when non-nil), packages the full non-.log /
+// non-.tca metadata tree of localDir into a deterministic .tar.zst archive,
+// uploads immutable value_vlog/*.log, leaf_vlog/*.log, and column_assets/**/*.tca
+// files under content-addressed object keys with Stat+size deduplication, and
+// atomically publishes snapshots/<snapID>/manifest.json followed by manifest.json.
+func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, opts PublishOptions) (*SnapshotManifest, error) {
+	return PublishIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
+}
+
+// PublishIncrementalSnapshot runs d.Checkpoint() (when d is non-nil) and then,
+// strictly outside Checkpoint()'s critical section, diffs localDir against prev
+// so unchanged immutable .log/.tca files (matching path, byte size, mtime, and
+// in-process file identity) reuse prev's recorded SHA-256 and ObjectKey without
+// re-hashing or re-uploading. Unchecked reuse assumes the destination retains
+// all objects referenced by prev's versioned manifest; callers targeting
+// destinations that may prune referenced objects independently should pass
+// prev == nil (or PublishSnapshot) or set opts.VerifyPriorObjects = true.
+// Only newly sealed or grown segments/assets are hashed and uploaded (O(delta)),
+// followed by the new metadata archive and manifests.
+func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
+	manifest, err := StageIncrementalSnapshot(ctx, d, localDir, backend, prefix, prev, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := PublishManifest(ctx, backend, prefix, manifest); err != nil {
+		return nil, err
 	}
 	return manifest, nil
 }

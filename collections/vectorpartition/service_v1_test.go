@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"testing"
 	"time"
-
-	"treedb.dev/internal/raftentry"
 )
 
 type serviceBackendV1 struct {
@@ -208,7 +206,7 @@ func TestServiceV1InsertRequiresCompleteEvidenceAndClonesV1(t *testing.T) {
 		t.Fatal("reserved idempotency token reached backend")
 		return InsertResponseV1{}, nil
 	}
-	request.IdempotencyKey = []byte(raftentry.NoIdempotencyTokenV1)
+	request.IdempotencyKey = []byte(NoIdempotencyTokenV1)
 	if _, err := service.Insert(t.Context(), request); !hasCodeV1(err, ErrorInvalidRequestV1) {
 		t.Fatalf("reserved idempotency key error=%v", err)
 	}

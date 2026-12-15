@@ -675,6 +675,22 @@ end A
 		t.Fatalf("expected contract guard to reject duplicate JSON keys in contract file")
 	}
 
+	// 13c. Case-insensitive duplicate JSON keys ("theorems" + "THEOREMS") must fail closed.
+	caseDupContractJSON := `{
+  "domain": "sample",
+  "lean_module": "Sample",
+  "theorems": ["TreeDBProofs.sample"],
+  "THEOREMS": [],
+  "go_symbols": [{"file": "internal/sample/sample.go", "symbol": "Foo.Bar"}],
+  "diff_tests": [{"package": "internal/sample", "test_name": "TestSampleDiff"}]
+}`
+	if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), []byte(caseDupContractJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject case-insensitive duplicate keys 'theorems' and 'THEOREMS'")
+	}
+
 	// 14. Missing or empty contracts directory must fail closed.
 	if err := verifyProofContracts(root, filepath.Join(root, "does-not-exist-contracts")); err == nil {
 		t.Fatalf("expected contract guard to fail closed on missing contracts directory")
@@ -915,6 +931,26 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	}()
 	if !capDupEnv.fatalCalled {
 		t.Fatalf("expected CheckOrUpdateVectorsAt to reject duplicate top-level keys in golden vector file")
+	}
+
+	// 8. Unpaired UTF-16 surrogates in golden vector JSON must be rejected before encoding/json replaces them with U+FFFD.
+	rawLoneSurrogate := `{"domain":"ping","vectors":[{"name":"ping_basic","op":"echo","input":{"bad":"\ud83d"},"expected":{"bad":"\ud83d"}}]}`
+	if err := os.WriteFile(vecPath, []byte(rawLoneSurrogate), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	capSurr := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capSurr, client, vecPath, "ping", nil)
+	}()
+	if !capSurr.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to reject unpaired UTF-16 surrogate in golden vector file")
 	}
 }
 

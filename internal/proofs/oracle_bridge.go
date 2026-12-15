@@ -584,13 +584,24 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 }
 
 func rejectDuplicateJSONKeys(raw []byte) error {
+	return rejectDuplicateJSONKeysWithMode(raw, false)
+}
+
+func rejectDuplicateJSONKeysCaseInsensitive(raw []byte) error {
+	return rejectDuplicateJSONKeysWithMode(raw, true)
+}
+
+func rejectDuplicateJSONKeysWithMode(raw []byte, caseInsensitive bool) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return errors.New("empty JSON document")
 	}
+	if err := rejectUnpairedJSONSurrogates(trimmed); err != nil {
+		return err
+	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-	if _, err := decodeJSONValueNoDupKeys(dec); err != nil {
+	if _, err := decodeJSONValueNoDupKeys(dec, caseInsensitive); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -607,9 +618,12 @@ func canonicalJSON(raw []byte) (json.RawMessage, error) {
 	if len(trimmed) == 0 {
 		return json.RawMessage("null"), nil
 	}
+	if err := rejectUnpairedJSONSurrogates(trimmed); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-	v, err := decodeJSONValueNoDupKeys(dec)
+	v, err := decodeJSONValueNoDupKeys(dec, false)
 	if err != nil {
 		return nil, err
 	}
@@ -626,7 +640,75 @@ func canonicalJSON(raw []byte) (json.RawMessage, error) {
 	return json.RawMessage(b), nil
 }
 
-func decodeJSONValueNoDupKeys(dec *json.Decoder) (any, error) {
+func rejectUnpairedJSONSurrogates(raw []byte) error {
+	inStr := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inStr {
+			if c == '"' {
+				inStr = true
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 >= len(raw) {
+			return errors.New("unterminated escape sequence in JSON string")
+		}
+		i++
+		if raw[i] != 'u' {
+			continue
+		}
+		code, ok := parseHex4Bytes(raw, i+1)
+		if !ok {
+			return errors.New("invalid \\uXXXX escape in JSON string")
+		}
+		i += 4
+		if code >= 0xD800 && code <= 0xDBFF {
+			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return errors.New("unpaired high UTF-16 surrogate in JSON string")
+			}
+			lo, ok := parseHex4Bytes(raw, i+3)
+			if !ok || lo < 0xDC00 || lo > 0xDFFF {
+				return errors.New("invalid low UTF-16 surrogate after high surrogate in JSON string")
+			}
+			i += 6
+		} else if code >= 0xDC00 && code <= 0xDFFF {
+			return errors.New("unpaired low UTF-16 surrogate in JSON string")
+		}
+	}
+	return nil
+}
+
+func parseHex4Bytes(b []byte, start int) (uint16, bool) {
+	if start+4 > len(b) {
+		return 0, false
+	}
+	var v uint16
+	for j := 0; j < 4; j++ {
+		c := b[start+j]
+		var d uint16
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
+func decodeJSONValueNoDupKeys(dec *json.Decoder, caseInsensitive bool) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -638,6 +720,10 @@ func decodeJSONValueNoDupKeys(dec *json.Decoder) (any, error) {
 	switch delim {
 	case '{':
 		obj := make(map[string]any)
+		var seenFold map[string]struct{}
+		if caseInsensitive {
+			seenFold = make(map[string]struct{})
+		}
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -650,7 +736,14 @@ func decodeJSONValueNoDupKeys(dec *json.Decoder) (any, error) {
 			if _, exists := obj[key]; exists {
 				return nil, fmt.Errorf("duplicate JSON object key %q", key)
 			}
-			val, err := decodeJSONValueNoDupKeys(dec)
+			if caseInsensitive {
+				folded := strings.ToLower(key)
+				if _, exists := seenFold[folded]; exists {
+					return nil, fmt.Errorf("case-insensitive duplicate JSON object key %q", key)
+				}
+				seenFold[folded] = struct{}{}
+			}
+			val, err := decodeJSONValueNoDupKeys(dec, caseInsensitive)
 			if err != nil {
 				return nil, err
 			}
@@ -667,7 +760,7 @@ func decodeJSONValueNoDupKeys(dec *json.Decoder) (any, error) {
 	case '[':
 		arr := make([]any, 0)
 		for dec.More() {
-			elem, err := decodeJSONValueNoDupKeys(dec)
+			elem, err := decodeJSONValueNoDupKeys(dec, caseInsensitive)
 			if err != nil {
 				return nil, err
 			}

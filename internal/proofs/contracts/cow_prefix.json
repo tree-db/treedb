@@ -1,0 +1,70 @@
+{
+  "domain": "cow_prefix",
+  "lean_module": "TreedbProofs.COWFrontiers",
+  "theorems": [
+    "TreeDBProofs.cow_frontier_hierarchy_preserved",
+    "TreeDBProofs.cow_seal_preserves_exact_endpoint",
+    "TreeDBProofs.cow_frontier_allows_root_neutral_and_physical_seal",
+    "TreeDBProofs.cow_prefix_retire_no_data_loss",
+    "TreeDBProofs.accepted_trace_never_retires_unsealed",
+    "TreeDBProofs.accepted_trace_never_drains_during_active_cut",
+    "TreeDBProofs.accepted_trace_poison_freezes_seal_and_prevents_double_release",
+    "TreeDBProofs.accepted_trace_no_duplicate_custody_release",
+    "TreeDBProofs.accepted_trace_frontiers_well_formed"
+  ],
+  "go_symbols": [
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "Coordinator.ConfigureAcceptedPrefix"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "Coordinator.ReserveAccepted"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "AcceptedTicket.RecordAssigned"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "AcceptedTicket.InstallAccepted"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "AcceptedTicket.CancelAccepted"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "Coordinator.ObserveStableWAL"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "Coordinator.CaptureAcceptedCut"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "AcceptedCut.CompleteHandoff"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "AcceptedCut.Abandon"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "Coordinator.drainSealedAccepted"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "Coordinator.CloseAccepted"
+    }
+  ],
+  "diff_tests": [
+    {
+      "package": "treedb.dev/internal/rootpublication",
+      "test_name": "TestAcceptedPrefixLeanDifferential"
+    }
+  ],
+  "mutation_tests": [
+    "TestAcceptedPrefixLeanMutationNegativeControls"
+  ]
+}

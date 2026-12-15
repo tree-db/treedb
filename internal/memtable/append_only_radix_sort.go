@@ -62,7 +62,7 @@ func getAppendOnlySortItems64(need int) (*[]appendOnlySortItem64, []appendOnlySo
 			}
 		}
 	}
-	s := make([]appendOnlySortItem64, 0, need)
+	s := make([]appendOnlySortItem64, 0, appendOnlySortItemAllocCap(need))
 	return &s, s
 }
 

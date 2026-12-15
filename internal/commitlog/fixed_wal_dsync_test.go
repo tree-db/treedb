@@ -71,7 +71,9 @@ func TestFixedWALPwritev2DSyncAndFallback(t *testing.T) {
 		if n, err := journal.writer.f.ReadAt(beforeHdr[:], 0); err != nil || n != 1 {
 			t.Fatalf("ReadAt header byte before probe: n=%d err=%v", n, err)
 		}
-		_ = probeFixedWALPwritev2DSync(journal.writer.f)
+		if _, err := probeFixedWALPwritev2DSync(journal.writer.f); err != nil {
+			t.Fatalf("probeFixedWALPwritev2DSync: %v", err)
+		}
 		if n, err := journal.writer.f.ReadAt(afterHdr[:], 0); err != nil || n != 1 {
 			t.Fatalf("ReadAt header byte after probe: n=%d err=%v", n, err)
 		}
@@ -149,12 +151,12 @@ func TestFixedWALPwritev2DSyncAndFallback(t *testing.T) {
 		defer func() { _ = j2.Close() }()
 
 		var j1Probes, j1Writes, j2Attempts atomic.Int64
-		fixedWALProbePwritev2DSyncFn = func(file *os.File) bool {
+		fixedWALProbePwritev2DSyncFn = func(file *os.File) (bool, error) {
 			if file == j1.writer.f {
 				j1Probes.Add(1)
-				return false
+				return false, nil
 			}
-			return true
+			return true, nil
 		}
 		fixedWALPwritev2DSyncFn = func(file *os.File, offset int64, header, frame, tail []byte) (uint64, error) {
 			if file == j1.writer.f {
@@ -236,7 +238,7 @@ func TestFixedWALPwritev2DSyncAndFallback(t *testing.T) {
 			fixedWALPwritev2DSyncFn = orig
 		}()
 
-		fixedWALProbePwritev2DSyncFn = func(*os.File) bool { return true }
+		fixedWALProbePwritev2DSyncFn = func(*os.File) (bool, error) { return true, nil }
 		var dsyncCalls atomic.Int64
 		fixedWALPwritev2DSyncFn = func(file *os.File, offset int64, header, frame, tail []byte) (uint64, error) {
 			dsyncCalls.Add(1)
@@ -337,7 +339,7 @@ func TestFixedWALDSyncFailureLatchesFailStop(t *testing.T) {
 
 			// Install both probe and data hooks BEFORE the seed Sync so this
 			// fail-stop test is independent of host kernel RWF_DSYNC support.
-			fixedWALProbePwritev2DSyncFn = func(*os.File) bool { return true }
+			fixedWALProbePwritev2DSyncFn = func(*os.File) (bool, error) { return true, nil }
 			var calls atomic.Int64
 			fixedWALPwritev2DSyncFn = func(file *os.File, offset int64, header, frame, tail []byte) (uint64, error) {
 				call := calls.Add(1)
@@ -403,6 +405,32 @@ func TestFixedWALDSyncFailureLatchesFailStop(t *testing.T) {
 			}
 		})
 	}
+	t.Run("probe_eio_latches_fail_stop", func(t *testing.T) {
+		origProbe := fixedWALProbePwritev2DSyncFn
+		defer func() {
+			fixedWALProbePwritev2DSyncFn = origProbe
+		}()
+		fixedWALProbePwritev2DSyncFn = func(*os.File) (bool, error) {
+			return false, syscall.EIO
+		}
+		var poisoned atomic.Bool
+		journal := openFixedWALDSyncTestJournal(t, t.TempDir(), func() {
+			poisoned.Store(true)
+		})
+		defer func() { _ = journal.Close() }()
+		if _, err := journal.AppendCommand(fixedWALDSyncTestEnvelope(t, bytes.Repeat([]byte{'p'}, 128))); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.Sync(); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("journal.Sync() on probe EIO err=%v, want EIO", err)
+		}
+		if !poisoned.Load() {
+			t.Fatalf("expected OnFileSyncError fail-stop callback to fire on probe EIO")
+		}
+		if err := journal.Sync(); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("subsequent journal.Sync() err=%v, want latched EIO", err)
+		}
+	})
 }
 
 func BenchmarkFixedWALDirectSync(b *testing.B) {

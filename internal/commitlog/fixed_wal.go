@@ -1953,12 +1953,28 @@ func (w *Writer) tryFlushFixedDSync() (bool, error) {
 	}
 
 	// Probe kernel/filesystem RWF_DSYNC support once per writer with a
-	// zero-byte pwritev2 before issuing any data write. Unsupported kernels or
-	// filesystems fall back cleanly without poisoning fail-stop, while any
-	// error on a subsequent real data write always latches fail-stop.
+	// non-empty idempotent 1-byte header write before issuing any data write.
+	// Unsupported kernels/filesystems (EOPNOTSUPP/EINVAL/ENOSYS) fall back
+	// cleanly without poisoning fail-stop, while any hard I/O error on the
+	// probe or any subsequent real data write is serialized through
+	// journalFileSync to latch fail-stop and fire OnFileSyncError.
 	if !w.dsyncProbed {
 		w.dsyncProbed = true
-		if !fixedWALProbePwritev2DSyncFn(w.f) {
+		var supported bool
+		probeErr := w.journalFileSync.runDSyncThrough(w.segmentSeq, 0, func() error {
+			var perr error
+			supported, perr = fixedWALProbePwritev2DSyncFn(w.f)
+			return perr
+		})
+		if probeErr != nil {
+			w.fileSyncErrors.Add(1)
+			state.pendingLogical = 0
+			state.pendingPhysical = 0
+			state.pendingTrustedEnd = 0
+			state.pendingTrustedLastLSN = 0
+			return false, w.poisonCommandBuffer(probeErr)
+		}
+		if !supported {
 			w.dsyncUnsupported = true
 			return false, nil
 		}

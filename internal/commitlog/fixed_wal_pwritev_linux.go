@@ -70,34 +70,56 @@ func writeFixedAtParts(file *os.File, offset int64, header, frame, tail []byte) 
 // accept pwritev2(..., RWF_DSYNC) on file using a non-empty, idempotent 1-byte
 // write of the already-initialized header byte at offset 0. A non-empty write
 // guarantees Linux VFS and the target filesystem validate RWF_DSYNC (whereas a
-// zero-length pwritev2 can return early before checking RWF_DSYNC), while
-// running before any real extent write preserves unconditional fail-stop
-// handling on every subsequent data write error.
-func probeFixedWALPwritev2DSync(file *os.File) bool {
+// zero-length pwritev2 can return early before checking RWF_DSYNC).
+//
+// Returns (true, nil) if supported, (false, nil) if cleanly unsupported
+// (EOPNOTSUPP/EINVAL/ENOSYS), or (false, err) on any hard I/O error (e.g. EIO,
+// ENOSPC, short write) so callers serialize and latch fail-stop instead of
+// silently falling back.
+func probeFixedWALPwritev2DSync(file *os.File) (bool, error) {
 	if file == nil {
-		return false
+		return false, nil
 	}
 	var hdr [1]byte
-	if n, err := file.ReadAt(hdr[:], 0); err != nil || n != 1 {
-		return false
+	if n, err := file.ReadAt(hdr[:], 0); err != nil {
+		return false, err
+	} else if n != 1 {
+		return false, io.ErrShortWrite
 	}
 	rawConn, err := file.SyscallConn()
 	if err != nil {
-		return false
+		return false, err
 	}
 	ivs := [1][]byte{hdr[:]}
-	supported := false
+	var (
+		supported bool
+		opErr     error
+	)
 	ctrlErr := rawConn.Control(func(fd uintptr) {
 		for {
 			n, werr := unix.Pwritev2(int(fd), ivs[:], 0, unix.RWF_DSYNC)
 			if werr == unix.EINTR || werr == unix.EAGAIN {
 				continue
 			}
-			supported = (werr == nil && n == 1)
+			if werr == nil {
+				if n == 1 {
+					supported = true
+				} else {
+					opErr = io.ErrShortWrite
+				}
+				return
+			}
+			if werr == unix.EOPNOTSUPP || werr == unix.EINVAL || werr == unix.ENOSYS {
+				return
+			}
+			opErr = werr
 			return
 		}
 	})
-	return ctrlErr == nil && supported
+	if ctrlErr != nil {
+		return false, ctrlErr
+	}
+	return supported, opErr
 }
 
 // pwritev2FixedAtPartsDSync fuses writing a fixed-WAL extent and syncing its

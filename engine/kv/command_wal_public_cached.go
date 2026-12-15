@@ -215,7 +215,7 @@ func (tdb *DB) appendPublicRawKVCommandEntryScanMeasured(scanEntries func(func(b
 	return timing, err
 }
 
-func (tdb *DB) appendPublicRawKVCommandEntryScanPrepared(prepare func() error, finalize db.RawKVCommandWALFinalize, scanEntries func(func(batch.Entry) error) error, opHint int, sync bool, publicationTicket *uint64) error {
+func (tdb *DB) appendPublicRawKVCommandEntryScanPrepared(prepare func() error, finalize db.RawKVCommandWALFinalize, entriesFn func() ([]batch.Entry, bool), scanEntries func(func(batch.Entry) error) error, opHint int, sync bool, publicationTicket *uint64) error {
 	if tdb == nil || !tdb.commandWALCached || prepare == nil || scanEntries == nil {
 		return nil
 	}
@@ -223,7 +223,7 @@ func (tdb *DB) appendPublicRawKVCommandEntryScanPrepared(prepare func() error, f
 		return ErrClosed
 	}
 	result, err := tdb.appendAndRegisterPublicCommandWAL(opHint*64, nil, sync, nil, nil, nil, func(capturedDurable bool) (uint64, error) {
-		return tdb.backend.AppendRawKVCommandWALOrderedEntryScanWithHintPreparedFinalizedAndMode(prepare, finalize, scanEntries, opHint, publicRawKVCommandWALAppendMode(sync, capturedDurable))
+		return tdb.backend.AppendRawKVCommandWALOrderedEntryScanOrDirectEntriesWithHintPreparedFinalizedAndMode(prepare, finalize, entriesFn, scanEntries, opHint, publicRawKVCommandWALAppendMode(sync, capturedDurable))
 	})
 	if publicationTicket != nil {
 		*publicationTicket = result.ticket
@@ -231,7 +231,7 @@ func (tdb *DB) appendPublicRawKVCommandEntryScanPrepared(prepare func() error, f
 	return err
 }
 
-func (tdb *DB) appendPublicRawKVCommandEntryScanPreparedMeasured(prepare func() error, finalize db.RawKVCommandWALFinalize, scanEntries func(func(batch.Entry) error) error, opHint int, sync bool, publicationTicket *uint64) (db.CommandWALRequestTiming, error) {
+func (tdb *DB) appendPublicRawKVCommandEntryScanPreparedMeasured(prepare func() error, finalize db.RawKVCommandWALFinalize, entriesFn func() ([]batch.Entry, bool), scanEntries func(func(batch.Entry) error) error, opHint int, sync bool, publicationTicket *uint64) (db.CommandWALRequestTiming, error) {
 	var timing db.CommandWALRequestTiming
 	if tdb == nil || !tdb.commandWALCached || prepare == nil || scanEntries == nil {
 		return timing, nil
@@ -243,7 +243,7 @@ func (tdb *DB) appendPublicRawKVCommandEntryScanPreparedMeasured(prepare func() 
 	result, err := tdb.appendAndRegisterPublicCommandWAL(opHint*64, nil, sync, &timing.PostAppendPendingLSNBookkeeping, &timing.GroupCommitWait, &timing.GroupCommitWaitObserved, func(capturedDurable bool) (uint64, error) {
 		var appendErr error
 		var lsn uint64
-		lsn, timing, appendErr = tdb.backend.AppendRawKVCommandWALOrderedEntryScanWithHintPreparedFinalizedAndModeMeasured(prepare, finalize, scanEntries, opHint, publicRawKVCommandWALAppendMode(sync, capturedDurable))
+		lsn, timing, appendErr = tdb.backend.AppendRawKVCommandWALOrderedEntryScanOrDirectEntriesWithHintPreparedFinalizedAndModeMeasured(prepare, finalize, entriesFn, scanEntries, opHint, publicRawKVCommandWALAppendMode(sync, capturedDurable))
 		return lsn, appendErr
 	})
 	if publicationTicket != nil {
@@ -601,6 +601,10 @@ type commandWALPublicRevisionAssigner interface {
 
 type commandWALPublicEntryScanSelector interface {
 	ExternalCommandWALRequiresEntryScan() bool
+}
+
+type commandWALPublicDirectInlineEntries interface {
+	DirectInlineCommandWALEntries() ([]batch.Entry, bool)
 }
 
 type commandWALPublicInnerSetViewValidated interface {
@@ -1642,9 +1646,15 @@ func (b *commandWALPublicBatch) appendCommandWAL(sync bool) error {
 			return b.commandWALPayload()
 		}, sync, &b.knownZeroValueLen)
 	}
+	var entriesFn func() ([]batch.Entry, bool)
+	if !entryScanRequired {
+		if direct, ok := b.inner.(commandWALPublicDirectInlineEntries); ok {
+			entriesFn = direct.DirectInlineCommandWALEntries
+		}
+	}
 	return b.db.appendPublicRawKVCommandEntryScanPrepared(func() error {
 		return b.assignCommandWALPointRevisions()
-	}, b.commandWALFinalizer(), b.inner.Replay, b.opCount, sync, &b.knownZeroValueLen)
+	}, b.commandWALFinalizer(), entriesFn, b.inner.Replay, b.opCount, sync, &b.knownZeroValueLen)
 }
 
 func (b *commandWALPublicBatch) appendCommandWALMeasured(sync bool) (db.CommandWALRequestTiming, error) {
@@ -1672,13 +1682,19 @@ func (b *commandWALPublicBatch) appendCommandWALMeasured(sync bool) (db.CommandW
 		timing.PublicPreparationObserved = true
 		return timing, err
 	}
+	var entriesFn func() ([]batch.Entry, bool)
+	if !entryScanRequired {
+		if direct, ok := b.inner.(commandWALPublicDirectInlineEntries); ok {
+			entriesFn = direct.DirectInlineCommandWALEntries
+		}
+	}
 	var preparation time.Duration
 	timing, err := b.db.appendPublicRawKVCommandEntryScanPreparedMeasured(func() error {
 		preparationStart := time.Now()
 		prepareErr := b.assignCommandWALPointRevisions()
 		preparation += time.Since(preparationStart)
 		return prepareErr
-	}, b.commandWALFinalizer(), b.inner.Replay, b.opCount, sync, &b.knownZeroValueLen)
+	}, b.commandWALFinalizer(), entriesFn, b.inner.Replay, b.opCount, sync, &b.knownZeroValueLen)
 	timing.PublicPayloadEntryScanPreparation += preparation
 	timing.PublicPreparationObserved = true
 	return timing, err

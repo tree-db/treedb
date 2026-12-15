@@ -10256,58 +10256,58 @@ type DB struct {
 	valueLogAllowOuterLeafZSTD bool
 	allowZSTDLeafLogForTest    bool
 
-	inlineThreshold                int
-	valueLogThreshold              int
-	valueLogDomainThresholds       []backenddb.ValueLogDomainThreshold
-	outerLeafBlockTargetBytes      int
-	outerLeafBlockCodec            uint8
-	outerLeafBlockRestart          int
-	outerLeafBlobThresholdBytes    int
-	forceValueLogPointers          bool
-	valueLogRawWritevMinAvgBytes   int
-	valueLogRawWritevMinRecords    int
-	valueLogCompressionMode        uint8
-	valueLogBlockCodec             valuelog.BlockCodec
-	valueLogBlockTargetBytes       int
-	valueLogIncompressibleHold     uint64
-	valueLogIncompressibleProbe    uint64
-	valueLogAutoPolicy             uint8
-	valueLogGenerationPolicy       uint8
-	valueLogHotBlockCodecMinLZ     bool
-	vlogCodecUpgrade               vlogCodecUpgradeState
-	valueLogGenerationLeafTarget   int64
-	valueLogGenerationHotTarget    int64
-	valueLogGenerationWarmTarget   int64
-	valueLogGenerationColdTarget   int64
-	valueLogRewriteBudgetBytes     int64
-	valueLogRewriteBudgetRecords   int
-	valueLogRewriteTriggerRatioPPM uint32
-	valueLogRewriteTriggerBytes    int64
-	valueLogRewriteTriggerChurn    int64
+	inlineThreshold                      int
+	valueLogThreshold                    int
+	valueLogDomainThresholds             []backenddb.ValueLogDomainThreshold
+	outerLeafBlockTargetBytes            int
+	outerLeafBlockCodec                  uint8
+	outerLeafBlockRestart                int
+	outerLeafBlobThresholdBytes          int
+	forceValueLogPointers                bool
+	valueLogRawWritevMinAvgBytes         int
+	valueLogRawWritevMinRecords          int
+	valueLogCompressionMode              uint8
+	valueLogBlockCodec                   valuelog.BlockCodec
+	valueLogBlockTargetBytes             int
+	valueLogIncompressibleHold           uint64
+	valueLogIncompressibleProbe          uint64
+	valueLogAutoPolicy                   uint8
+	valueLogGenerationPolicy             uint8
+	valueLogHotBlockCodecMinLZ           bool
+	vlogCodecUpgrade                     vlogCodecUpgradeState
+	valueLogGenerationLeafTarget         int64
+	valueLogGenerationHotTarget          int64
+	valueLogGenerationWarmTarget         int64
+	valueLogGenerationColdTarget         int64
+	valueLogRewriteBudgetBytes           int64
+	valueLogRewriteBudgetRecords         int
+	valueLogRewriteTriggerRatioPPM       uint32
+	valueLogRewriteTriggerBytes          int64
+	valueLogRewriteTriggerChurn          int64
 	valueLogRewriteMinSegmentAge         time.Duration
 	valueLogRewriteMinSegmentAgeExplicit bool
-	valueLogReaderMu               sync.RWMutex
-	valueLogReader                 *valuelog.Manager
-	frameCipher                    *crypto.FrameCipher
-	retiredVlogReconcileCh         chan struct{}
-	retiredVlogReconcileRunMu      sync.Mutex
-	retiredVlogReconcileErrMu      sync.Mutex
-	retiredVlogReconcileErrs       []error
-	valueLogIdentityPins           *rootpublication.IdentityPinRegistry
-	valueLogHotLanes               []int
-	valueLogWarmLanes              []int
-	valueLogColdLanes              []int
-	valueLogMu                     sync.Mutex
-	valueLogRetain                 map[string]struct{}
-	externalVlogClosedSizes        map[string]int64
-	externalVlogClosedBytes        atomic.Int64
-	backendReadVlogDirtySeq        atomic.Uint64
-	backendReadVlogFlushedSeq      atomic.Uint64
-	valueLogWarned                 atomic.Bool
-	valueLogHardCapWarned          atomic.Bool
-	valueLogRetainedClosedBytes    atomic.Int64
-	maxValueLogRetainedBytes       int64
-	maxValueLogRetainedBytesHard   int64
+	valueLogReaderMu                     sync.RWMutex
+	valueLogReader                       *valuelog.Manager
+	frameCipher                          *crypto.FrameCipher
+	retiredVlogReconcileCh               chan struct{}
+	retiredVlogReconcileRunMu            sync.Mutex
+	retiredVlogReconcileErrMu            sync.Mutex
+	retiredVlogReconcileErrs             []error
+	valueLogIdentityPins                 *rootpublication.IdentityPinRegistry
+	valueLogHotLanes                     []int
+	valueLogWarmLanes                    []int
+	valueLogColdLanes                    []int
+	valueLogMu                           sync.Mutex
+	valueLogRetain                       map[string]struct{}
+	externalVlogClosedSizes              map[string]int64
+	externalVlogClosedBytes              atomic.Int64
+	backendReadVlogDirtySeq              atomic.Uint64
+	backendReadVlogFlushedSeq            atomic.Uint64
+	valueLogWarned                       atomic.Bool
+	valueLogHardCapWarned                atomic.Bool
+	valueLogRetainedClosedBytes          atomic.Int64
+	maxValueLogRetainedBytes             int64
+	maxValueLogRetainedBytesHard         int64
 
 	// Level 1 (Disk)
 	backend                              BackendDB
@@ -12351,6 +12351,17 @@ func (b *Batch) OrderedEntries() []batch.Entry {
 		return nil
 	}
 	return b.entries
+}
+
+// DirectInlineCommandWALEntries returns the batch's contiguous entry slice when
+// Replay would iterate b.entries directly without compaction ranges or backend
+// delegation. Callers must still verify no entry is an external RID pointer or
+// delete-range before taking an inline encoding fast path.
+func (b *Batch) DirectInlineCommandWALEntries() ([]batch.Entry, bool) {
+	if b == nil || b.closed || b.backend != nil || b.commandWALCompactReplay || len(b.entries) == 0 {
+		return nil, false
+	}
+	return b.entries, true
 }
 
 // ExternalCommandWALRequiresEntryScan reports whether cached preflight placed

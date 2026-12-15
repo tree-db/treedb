@@ -45,6 +45,13 @@ const (
 	rawKVZeroBatchHeaderSize              = 2 + 4 + 4
 	rawKVOpHeaderSize                     = 1 + 4 + 4
 	rawKVOpRevisionHeaderSize             = rawKVOpHeaderSize + 8
+
+	// Exported canonical RawKVBatch wire-format constants for direct encoders.
+	RawKVBatchPayloadVersion              = rawKVBatchPayloadVersion
+	RawKVBatchPayloadVersionWithRevisions = rawKVBatchPayloadVersionWithRevisions
+	RawKVBatchHeaderSize                  = rawKVBatchHeaderSize
+	RawKVOpHeaderSize                     = rawKVOpHeaderSize
+	RawKVOpRevisionHeaderSize             = rawKVOpRevisionHeaderSize
 	rawKVZeroOpHeaderSize                 = 4
 	rawKVZeroOpHeaderSizeV3               = 2
 	rawKVRevisionOffsetInlineCap          = 32

@@ -2073,6 +2073,8 @@ func (c *groupedFrameCache) reserveForWindowUnlocked(need int) bool {
 					if c.reserve(need) {
 						return true
 					}
+				} else {
+					mainLive = c.mainLiveCount()
 				}
 			}
 			if !progress {

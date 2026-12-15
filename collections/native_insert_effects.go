@@ -24,11 +24,15 @@ func trimCollectionDomainPrefix(root, name string) string {
 // Index eligibility remains fenced until captured probes, unique range absence
 // and singleton/composite replay consume these same complete root effects.
 func extractNativeInsertEffects(name string, incarnation uint64, plan *directBufferedInsertPlan, primary []memtable.COWMutation, admit func(uint64) error, typedMeta ...CollectionMeta) ([]nativeJSONDomainChange, []txnhistory.Effect, error) {
+	return extractNativeInsertEffectsWithScratch(name, incarnation, plan, primary, admit, nil, typedMeta...)
+}
+
+func extractNativeInsertEffectsWithScratch(name string, incarnation uint64, plan *directBufferedInsertPlan, primary []memtable.COWMutation, admit func(uint64) error, scratch *nativeBulkPreimageScratch, typedMeta ...CollectionMeta) ([]nativeJSONDomainChange, []txnhistory.Effect, error) {
 	var metaPtr *CollectionMeta
 	if len(typedMeta) != 0 {
 		metaPtr = &typedMeta[0]
 	}
-	return extractNativeInsertEffectsAndTextPtr(name, incarnation, plan, primary, admit, nil, metaPtr)
+	return extractNativeInsertEffectsAndTextPtrWithScratch(name, incarnation, plan, primary, admit, nil, metaPtr, scratch)
 }
 
 // Ordinary rows supply the already prepared text domains so the complete ordered
@@ -39,10 +43,14 @@ func extractNativeInsertEffectsAndText(name string, incarnation uint64, plan *di
 	if len(meta) != 0 {
 		metaPtr = &meta[0]
 	}
-	return extractNativeInsertEffectsAndTextPtr(name, incarnation, plan, primary, admit, text, metaPtr)
+	return extractNativeInsertEffectsAndTextPtrWithScratch(name, incarnation, plan, primary, admit, text, metaPtr, nil)
 }
 
 func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan *directBufferedInsertPlan, primary []memtable.COWMutation, admit func(uint64) error, text []nativeJSONDomainChange, meta *CollectionMeta) ([]nativeJSONDomainChange, []txnhistory.Effect, error) {
+	return extractNativeInsertEffectsAndTextPtrWithScratch(name, incarnation, plan, primary, admit, text, meta, nil)
+}
+
+func extractNativeInsertEffectsAndTextPtrWithScratch(name string, incarnation uint64, plan *directBufferedInsertPlan, primary []memtable.COWMutation, admit func(uint64) error, text []nativeJSONDomainChange, meta *CollectionMeta, scratch *nativeBulkPreimageScratch) ([]nativeJSONDomainChange, []txnhistory.Effect, error) {
 	if plan == nil || len(plan.rootNames) != len(plan.policies) || len(primary) != len(plan.primaryEntries) || admit == nil {
 		return nil, nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -119,18 +127,34 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 	}
 	var additional []nativeJSONDomainChange
 	if roots+len(text) > 0 {
-		additional = make([]nativeJSONDomainChange, 0, roots+len(text))
+		if scratch != nil {
+			additional = scratch.allocAdditional(roots + len(text))
+		} else {
+			additional = make([]nativeJSONDomainChange, 0, roots+len(text))
+		}
 	}
 	var mutationSlab []memtable.COWMutation
 	if extra > 0 {
-		mutationSlab = make([]memtable.COWMutation, extra)
+		if scratch != nil {
+			mutationSlab = scratch.allocAdditionalMuts(extra)
+		} else {
+			mutationSlab = make([]memtable.COWMutation, extra)
+		}
 	}
 	mutationOff := 0
 	var effects []txnhistory.Effect
 	if preCollapse {
-		effects = make([]txnhistory.Effect, 0, effectAllocCount)
+		if scratch != nil {
+			effects = scratch.allocEffects(effectAllocCount, true)
+		} else {
+			effects = make([]txnhistory.Effect, 0, effectAllocCount)
+		}
 	} else {
-		effects = make([]txnhistory.Effect, totalEffects)
+		if scratch != nil {
+			effects = scratch.allocEffects(totalEffects, false)
+		} else {
+			effects = make([]txnhistory.Effect, totalEffects)
+		}
 	}
 	appendCapacityBarrier := func(ns txnhistory.Namespace) {
 		for _, existing := range effects {

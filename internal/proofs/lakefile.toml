@@ -1,0 +1,8 @@
+name = "treedb_proofs"
+defaultTargets = ["TreedbProofs"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "TreedbProofs"

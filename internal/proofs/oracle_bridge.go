@@ -512,6 +512,32 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 		t.Fatalf("golden vector file %q domain mismatch: got %q, want %q", path, fileData.Domain, domain)
 	}
 
+	if len(seedVectors) > 0 {
+		if len(fileData.Vectors) != len(seedVectors) {
+			t.Fatalf("golden vector file %q vector count mismatch: got %d, want %d (regenerate with %s=1)",
+				path, len(fileData.Vectors), len(seedVectors), EnvUpdateLeanVectors)
+		}
+		for i, seed := range seedVectors {
+			got := fileData.Vectors[i]
+			if got.Name != seed.Name || got.Op != seed.Op {
+				t.Fatalf("golden vector file %q drift at index %d: got (name=%q op=%q), want (name=%q op=%q)",
+					path, i, got.Name, got.Op, seed.Name, seed.Op)
+			}
+			gotIn, err := canonicalJSON(got.Input)
+			if err != nil {
+				t.Fatalf("canonicalize golden input for vector %q: %v", got.Name, err)
+			}
+			seedIn, err := canonicalJSON(seed.Input)
+			if err != nil {
+				t.Fatalf("canonicalize seed input for vector %q: %v", seed.Name, err)
+			}
+			if !bytes.Equal(gotIn, seedIn) {
+				t.Fatalf("golden vector file %q input drift for %q:\n  file: %s\n  seed: %s",
+					path, seed.Name, string(gotIn), string(seedIn))
+			}
+		}
+	}
+
 	if client != nil {
 		for _, v := range fileData.Vectors {
 			got, err := client.CallRaw(domain, v.Op, v.Input)

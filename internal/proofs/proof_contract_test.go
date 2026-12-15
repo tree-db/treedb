@@ -292,10 +292,10 @@ func isRunnableGoTestFunc(fn *ast.FuncDecl, testingAlias string) bool {
 }
 
 var (
-	reLeanNamespace   = regexp.MustCompile(`^\s*namespace\s+((?:«[^»]+»|[^\s:(){}\[\],=])+)(?:\s|$)`)
-	reLeanEnd         = regexp.MustCompile(`^\s*end\s+((?:«[^»]+»|[^\s:(){}\[\],=])+)(?:\s|$)`)
-	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+((?:«[^»]+»|[^\s:(){}\[\],=])+)(?:[\s:({\[,=]|$)`)
-	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+((?:«[^»]+»|[^\s:(){}\[\],=])+)(?:\s|$)`)
+	reLeanNamespace   = regexp.MustCompile(`^\s*namespace\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
+	reLeanEnd         = regexp.MustCompile(`^\s*end\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
+	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:[\s:({\[⦃,=]|$)`)
+	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
 )
 
 func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
@@ -394,15 +394,17 @@ func stripLeanComments(src string) string {
 					i++
 				}
 			} else if src[i] == '\'' {
-				if n := leanCharLiteralLen(src[i:]); n > 0 {
-					for k := 0; k < n; k++ {
-						out.WriteByte(' ')
+				if !isPrecededByLeanIdentChar(src, i) {
+					if n := leanCharLiteralLen(src[i:]); n > 0 {
+						for k := 0; k < n; k++ {
+							out.WriteByte(' ')
+						}
+						i += n
+						continue
 					}
-					i += n
-				} else {
-					out.WriteByte(src[i])
-					i++
 				}
+				out.WriteByte(src[i])
+				i++
 			} else if src[i] == '"' {
 				inStr = true
 				out.WriteByte(' ')
@@ -414,6 +416,18 @@ func stripLeanComments(src string) string {
 		}
 	}
 	return out.String()
+}
+
+// isPrecededByLeanIdentChar reports whether the byte at index i is immediately
+// preceded by a Lean identifier character, in which case '\'' is part of an
+// identifier (e.g. sample_thm'a') rather than the start of a character literal.
+func isPrecededByLeanIdentChar(src string, i int) bool {
+	if i <= 0 {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(src[:i])
+	return unicode.IsLetter(r) || unicode.IsDigit(r) ||
+		r == '_' || r == '\'' || r == '!' || r == '?' || r == '»'
 }
 
 // leanCharLiteralLen returns the byte length of a Lean character literal

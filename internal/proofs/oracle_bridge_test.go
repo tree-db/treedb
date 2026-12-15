@@ -417,6 +417,34 @@ end TreeDBProofs
 	if err := verifyProofContracts(root, contractsDir); err == nil {
 		t.Fatalf("expected contract guard to reject TreeDBProofs.sample_thm when Lean only declares sample_thm₂")
 	}
+
+	// 8. Identifier containing internal primes (sample_thm'a') must not be stripped as a char literal.
+	leanInternalPrime := `namespace TreeDBProofs
+theorem sample_thm'a' : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.sample_thm'a'
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanInternalPrime), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeContract(validContract)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject TreeDBProofs.sample_thm when Lean only declares sample_thm'a'")
+	}
+
+	// 9. Strict-implicit binder ⦃...⦄ attached to theorem name must still extract sample_thm cleanly.
+	leanStrictImplicit := `namespace TreeDBProofs
+theorem sample_thm⦃x : Nat⦄ : x = x := rfl
+end TreeDBProofs
+#print axioms TreeDBProofs.sample_thm
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanStrictImplicit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeContract(validContract)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to extract sample_thm before strict-implicit binder ⦃...⦄: %v", err)
+	}
 }
 
 func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
@@ -497,6 +525,41 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	}()
 	if !capTB.fatalCalled {
 		t.Fatalf("expected CheckOrUpdateVectorsAt to fail on drifted golden vector when live Lean oracle is active")
+	}
+
+	// 4. Drift op/input on disk while keeping vector name and verify seed drift is rejected.
+	seedDrift := GoldenVectorFile{
+		Domain: "ping",
+		Vectors: []GoldenVector{
+			{
+				Name:     "ping_basic",
+				Op:       "echo",
+				Input:    json.RawMessage(`{"changed":true}`),
+				Expected: json.RawMessage(`{"changed":true}`),
+			},
+		},
+	}
+	sb, err := json.MarshalIndent(seedDrift, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(vecPath, sb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	capSeedTB := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capSeedTB, client, vecPath, "ping", seeds)
+	}()
+	if !capSeedTB.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to fail on seed op/input drift")
 	}
 }
 

@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"math/bits"
@@ -301,6 +302,7 @@ type columnBlockCachedDict struct {
 	reverse       map[int64]string
 	approxBytes   int64
 	allASCII      bool
+	sorted        bool
 	validUTF8     atomic.Int32             // 0=unknown, 1=valid, 2=invalid
 	runeLens      atomic.Pointer[[]uint32] // lazy, immutable once stored; nil unless validUTF8 && !allASCII
 	xxh3Hashes    atomic.Pointer[[]uint64] // lazy, immutable once stored; len == count(), xxh3.Hash per entry
@@ -1035,6 +1037,70 @@ func columnBlockFlatDictAllASCII(arena []byte, offsets []uint32) bool {
 	return columnBlockBytesAllASCII(arena[start0:endN])
 }
 
+// isFlatDictSorted reports whether dictionary entries [0..N-1] in a flat
+// (arena, offsets) dictionary are lexicographically non-decreasing
+// (bytes.Compare(dict[i-1], dict[i]) <= 0 for all i). Returns false on
+// malformed or out-of-bounds offsets without panicking.
+func isFlatDictSorted(arena []byte, offsets []uint32) bool {
+	n := len(offsets) - 1
+	if n <= 0 {
+		return true
+	}
+	arenaLen := uint64(len(arena))
+	offs := offsets[:n+1]
+	_ = offs[n]
+	prevStart := offs[0]
+	prevEnd := offs[1]
+	if prevStart > prevEnd || uint64(prevEnd) > arenaLen {
+		return false
+	}
+	prev := arena[prevStart:prevEnd]
+	for i := 1; i < n; i++ {
+		start := prevEnd
+		end := offs[i+1]
+		if start > end || uint64(end) > arenaLen {
+			return false
+		}
+		cur := arena[start:end]
+		if bytes.Compare(prev, cur) > 0 {
+			return false
+		}
+		prev = cur
+		prevEnd = end
+	}
+	return true
+}
+
+func isFlatDictSorted64(arena []byte, offsets []uint64) bool {
+	n := len(offsets) - 1
+	if n <= 0 {
+		return true
+	}
+	arenaLen := uint64(len(arena))
+	offs := offsets[:n+1]
+	_ = offs[n]
+	prevStart := offs[0]
+	prevEnd := offs[1]
+	if prevStart > prevEnd || prevEnd > arenaLen {
+		return false
+	}
+	prev := arena[prevStart:prevEnd]
+	for i := 1; i < n; i++ {
+		start := prevEnd
+		end := offs[i+1]
+		if start > end || end > arenaLen {
+			return false
+		}
+		cur := arena[start:end]
+		if bytes.Compare(prev, cur) > 0 {
+			return false
+		}
+		prev = cur
+		prevEnd = end
+	}
+	return true
+}
+
 // newColumnBlockCachedDictFromFlat admits an already-decoded immutable flat
 // dictionary into the block cache with zero byte copying and zero per-entry
 // GC pointers (when forward and reverse are nil). Only fast SWAR AllASCII is
@@ -1135,6 +1201,7 @@ func newColumnBlockCachedDictFromFlatWithUTF8State(
 		}
 		d.dictOffsets = offsets[:len(offsets):len(offsets)]
 		d.allASCII = allASCII
+		d.sorted = isFlatDictSorted(d.dictArena, d.dictOffsets)
 		if allASCII {
 			d.validUTF8.Store(columnBlockDictUTF8Valid)
 		} else {
@@ -1155,7 +1222,13 @@ func newColumnBlockCachedDictFromFlatWithUTF8State(
 		if totalBytes <= math.MaxUint32 {
 			flatOffsets := make([]uint32, n+1)
 			var pos uint64
+			sorted := true
+			var prev string
 			for code, s := range fallbackValuesByCode {
+				if sorted && code > 0 && prev > s {
+					sorted = false
+				}
+				prev = s
 				flatOffsets[code] = uint32(pos)
 				if len(s) > 0 {
 					copy(flatArena[pos:pos+uint64(len(s))], s)
@@ -1168,6 +1241,7 @@ func newColumnBlockCachedDictFromFlatWithUTF8State(
 			}
 			d.dictOffsets = flatOffsets[:len(flatOffsets):len(flatOffsets)]
 			d.allASCII = columnBlockFlatDictAllASCII(d.dictArena, d.dictOffsets)
+			d.sorted = sorted
 			if d.allASCII {
 				d.validUTF8.Store(columnBlockDictUTF8Valid)
 			}
@@ -1175,7 +1249,13 @@ func newColumnBlockCachedDictFromFlatWithUTF8State(
 		} else {
 			flatOffsets := make([]uint64, n+1)
 			var pos uint64
+			sorted := true
+			var prev string
 			for code, s := range fallbackValuesByCode {
+				if sorted && code > 0 && prev > s {
+					sorted = false
+				}
+				prev = s
 				flatOffsets[code] = pos
 				if len(s) > 0 {
 					copy(flatArena[pos:pos+uint64(len(s))], s)
@@ -1188,6 +1268,7 @@ func newColumnBlockCachedDictFromFlatWithUTF8State(
 			}
 			d.dictOffsets64 = flatOffsets[:len(flatOffsets):len(flatOffsets)]
 			d.allASCII = columnBlockBytesAllASCII(d.dictArena)
+			d.sorted = sorted
 			if d.allASCII {
 				d.validUTF8.Store(columnBlockDictUTF8Valid)
 			}
@@ -1228,45 +1309,50 @@ func newColumnBlockCachedDictFromExisting(
 	if base == nil {
 		return newColumnBlockCachedDictFromFlat(nil, nil, nil, forward, reverse)
 	}
-	var d *columnBlockCachedDict
 	baseUTF8State := base.validUTF8.Load()
-	if len(base.dictOffsets) > 1 {
-		d = newColumnBlockCachedDictFromFlatWithUTF8State(base.dictArena, base.dictOffsets, base.allASCII, baseUTF8State, nil, forward, reverse)
-	} else {
-		d = &columnBlockCachedDict{
-			dictArena:     base.dictArena,
-			dictOffsets64: base.dictOffsets64,
-			forward:       forward,
-			reverse:       reverse,
-			allASCII:      base.allASCII,
-		}
-		d.validUTF8.Store(baseUTF8State)
-		approx := columnBlockCacheEntryOverheadBytes
-		hasByCode := len(d.dictOffsets64) > 1
-		if hasByCode {
-			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets64))*8
-		}
-		if len(forward) > 0 {
-			approx += int64(len(forward)) * columnBlockCacheMapEntryBytes
-			if !hasByCode {
-				for k := range forward {
-					approx += int64(len(k))
-				}
-			}
-		}
-		if len(reverse) > 0 {
-			approx += int64(len(reverse)) * columnBlockCacheMapEntryBytes
-			if !hasByCode && len(forward) == 0 {
-				for _, v := range reverse {
-					approx += int64(len(v))
-				}
-			}
-		}
-		if approx < columnBlockCacheEntryOverheadBytes {
-			approx = columnBlockCacheEntryOverheadBytes
-		}
-		d.approxBytes = approx
+	d := &columnBlockCachedDict{
+		dictArena:     base.dictArena,
+		dictOffsets:   base.dictOffsets,
+		dictOffsets64: base.dictOffsets64,
+		forward:       forward,
+		reverse:       reverse,
+		allASCII:      base.allASCII,
+		sorted:        base.sorted,
 	}
+	if d.allASCII {
+		d.validUTF8.Store(columnBlockDictUTF8Valid)
+	} else {
+		d.validUTF8.Store(baseUTF8State)
+	}
+	approx := columnBlockCacheEntryOverheadBytes
+	hasByCode := false
+	if len(d.dictOffsets) > 1 {
+		hasByCode = true
+		approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
+	} else if len(d.dictOffsets64) > 1 {
+		hasByCode = true
+		approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets64))*8
+	}
+	if len(forward) > 0 {
+		approx += int64(len(forward)) * columnBlockCacheMapEntryBytes
+		if !hasByCode {
+			for k := range forward {
+				approx += int64(len(k))
+			}
+		}
+	}
+	if len(reverse) > 0 {
+		approx += int64(len(reverse)) * columnBlockCacheMapEntryBytes
+		if !hasByCode && len(forward) == 0 {
+			for _, v := range reverse {
+				approx += int64(len(v))
+			}
+		}
+	}
+	if approx < columnBlockCacheEntryOverheadBytes {
+		approx = columnBlockCacheEntryOverheadBytes
+	}
+	d.approxBytes = approx
 	if p := base.runeLens.Load(); p != nil {
 		d.runeLens.Store(p)
 		d.approxBytes += int64(len(*p)) * 4

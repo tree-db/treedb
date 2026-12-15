@@ -144,6 +144,18 @@
       }
     },
     {
+      "name": "combine_zero_len_nonzero_crc2",
+      "op": "combine",
+      "input": {
+        "crc1": 1,
+        "crc2": 2,
+        "len2": 0
+      },
+      "expected": {
+        "crc": 1
+      }
+    },
+    {
       "name": "combine_page_cancel_4088",
       "op": "combine",
       "input": {
@@ -165,6 +177,26 @@
       },
       "expected": {
         "crc": 2610928543
+      }
+    },
+    {
+      "name": "page_checksum_12b_short",
+      "op": "page_checksum",
+      "input": {
+        "data_hex": "2a00000000000000efbeadde"
+      },
+      "expected": {
+        "crc": 0
+      }
+    },
+    {
+      "name": "page_checksum_15b_short",
+      "op": "page_checksum",
+      "input": {
+        "data_hex": "2a00000000000000efbeadde010007"
+      },
+      "expected": {
+        "crc": 0
       }
     },
     {

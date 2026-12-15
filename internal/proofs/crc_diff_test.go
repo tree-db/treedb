@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"math/bits"
 	"math/rand/v2"
 	"testing"
 
@@ -139,15 +140,18 @@ func buildCRCSeedVectors(t testing.TB) []proofs.GoldenVector {
 	c56789 := crc32.ChecksumIEEE([]byte("56789"))
 	add("combine_1234_56789", "combine", crcCombineReq{CRC1: c1234, CRC2: c56789, Len2: 5})
 	add("combine_zero_len", "combine", crcCombineReq{CRC1: 0xabcdef01, CRC2: 0x0, Len2: 0})
+	add("combine_zero_len_nonzero_crc2", "combine", crcCombineReq{CRC1: 1, CRC2: 2, Len2: 0})
 	add("combine_page_cancel_4088", "combine", crcCombineReq{CRC1: 0xdeadbeef, CRC2: 0, Len2: page.PageSize - 8})
 	add("combine_maxint64", "combine", crcCombineReq{CRC1: 0x01234567, CRC2: 0x89abcdef, Len2: math.MaxInt64})
 
-	// Page checksum vectors (with non-zero bytes [8:12])
+	// Page checksum vectors (short < 16B header boundary + valid >= 16B with non-zero bytes [8:12])
 	hdr16 := make([]byte, 16)
 	binary.LittleEndian.PutUint64(hdr16[0:8], 42)
 	binary.LittleEndian.PutUint32(hdr16[8:12], 0xdeadbeef)
 	binary.LittleEndian.PutUint16(hdr16[12:14], 0x0001)
 	binary.LittleEndian.PutUint16(hdr16[14:16], 0x0007)
+	add("page_checksum_12b_short", "page_checksum", crcDataReq{DataHex: hex.EncodeToString(hdr16[:12])})
+	add("page_checksum_15b_short", "page_checksum", crcDataReq{DataHex: hex.EncodeToString(hdr16[:15])})
 	add("page_checksum_16b_nonzero_hdr", "page_checksum", crcDataReq{DataHex: hex.EncodeToString(hdr16)})
 
 	page64 := make([]byte, 64)
@@ -244,14 +248,16 @@ func verifyGoldenVectorAgainstGo(t *testing.T, v proofs.GoldenVector) {
 		if err := json.Unmarshal(v.Expected, &exp); err != nil {
 			t.Fatalf("%s: decode expected: %v", v.Name, err)
 		}
-		gotCRC := crc.AppendZeros(in.CRC, int(in.N))
-		if gotCRC != exp.CRC {
-			t.Fatalf("%s: mismatch lean=%#x treedb=%#x", v.Name, exp.CRC, gotCRC)
-		}
-		if in.N <= 1<<20 {
-			gotStd := crc32.Update(in.CRC, crc32.IEEETable, make([]byte, in.N))
-			if gotStd != exp.CRC {
-				t.Fatalf("%s: stdlib mismatch lean=%#x stdlib=%#x", v.Name, exp.CRC, gotStd)
+		if in.N <= uint64(math.MaxInt) {
+			gotCRC := crc.AppendZeros(in.CRC, int(in.N))
+			if gotCRC != exp.CRC {
+				t.Fatalf("%s: mismatch lean=%#x treedb=%#x", v.Name, exp.CRC, gotCRC)
+			}
+			if in.N <= 1<<20 {
+				gotStd := crc32.Update(in.CRC, crc32.IEEETable, make([]byte, int(in.N)))
+				if gotStd != exp.CRC {
+					t.Fatalf("%s: stdlib mismatch lean=%#x stdlib=%#x", v.Name, exp.CRC, gotStd)
+				}
 			}
 		}
 	case "combine":
@@ -263,9 +269,11 @@ func verifyGoldenVectorAgainstGo(t *testing.T, v proofs.GoldenVector) {
 		if err := json.Unmarshal(v.Expected, &exp); err != nil {
 			t.Fatalf("%s: decode expected: %v", v.Name, err)
 		}
-		gotCRC := crc.Combine(in.CRC1, in.CRC2, int(in.Len2))
-		if gotCRC != exp.CRC {
-			t.Fatalf("%s: mismatch lean=%#x treedb=%#x", v.Name, exp.CRC, gotCRC)
+		if in.Len2 <= uint64(math.MaxInt) {
+			gotCRC := crc.Combine(in.CRC1, in.CRC2, int(in.Len2))
+			if gotCRC != exp.CRC {
+				t.Fatalf("%s: mismatch lean=%#x treedb=%#x", v.Name, exp.CRC, gotCRC)
+			}
 		}
 	case "page_checksum":
 		var in crcDataReq
@@ -280,12 +288,18 @@ func verifyGoldenVectorAgainstGo(t *testing.T, v proofs.GoldenVector) {
 		if err != nil {
 			t.Fatalf("%s: decode hex: %v", v.Name, err)
 		}
-		zeroed := reconstructZeroedPage(data, 0, nil)
-		gotStd := crc32.ChecksumIEEE(zeroed)
-		gotCRC := crc.Checksum(zeroed)
 		gotPage := page.CalculateChecksum(data)
-		if gotStd != exp.CRC || gotCRC != exp.CRC || gotPage != exp.CRC {
-			t.Fatalf("%s: mismatch lean=%#x stdlib=%#x crc=%#x page=%#x", v.Name, exp.CRC, gotStd, gotCRC, gotPage)
+		if len(data) < page.PageHeaderSize {
+			if exp.CRC != 0 || gotPage != 0 {
+				t.Fatalf("%s: short page (%d bytes) mismatch lean=%#x page=%#x want=0", v.Name, len(data), exp.CRC, gotPage)
+			}
+		} else {
+			zeroed := reconstructZeroedPage(data, 0, nil)
+			gotStd := crc32.ChecksumIEEE(zeroed)
+			gotCRC := crc.Checksum(zeroed)
+			if gotStd != exp.CRC || gotCRC != exp.CRC || gotPage != exp.CRC {
+				t.Fatalf("%s: mismatch lean=%#x stdlib=%#x crc=%#x page=%#x", v.Name, exp.CRC, gotStd, gotCRC, gotPage)
+			}
 		}
 	case "page_zero_gap":
 		var in crcPageZeroGapReq
@@ -304,12 +318,14 @@ func verifyGoldenVectorAgainstGo(t *testing.T, v proofs.GoldenVector) {
 		if err != nil {
 			t.Fatalf("%s: decode suffix hex: %v", v.Name, err)
 		}
-		zeroed := reconstructZeroedPage(pfx, int(in.Gap), sfx)
-		gotStd := crc32.ChecksumIEEE(zeroed)
-		gotCRC := crc.Checksum(zeroed)
-		gotPage := page.CalculateChecksumWithZeroGap(pfx, int(in.Gap), sfx)
-		if gotStd != exp.CRC || gotCRC != exp.CRC || gotPage != exp.CRC {
-			t.Fatalf("%s: mismatch lean=%#x stdlib=%#x crc=%#x page=%#x", v.Name, exp.CRC, gotStd, gotCRC, gotPage)
+		if in.Gap <= uint64(math.MaxInt) {
+			zeroed := reconstructZeroedPage(pfx, int(in.Gap), sfx)
+			gotStd := crc32.ChecksumIEEE(zeroed)
+			gotCRC := crc.Checksum(zeroed)
+			gotPage := page.CalculateChecksumWithZeroGap(pfx, int(in.Gap), sfx)
+			if gotStd != exp.CRC || gotCRC != exp.CRC || gotPage != exp.CRC {
+				t.Fatalf("%s: mismatch lean=%#x stdlib=%#x crc=%#x page=%#x", v.Name, exp.CRC, gotStd, gotCRC, gotPage)
+			}
 		}
 	case "shift_basis":
 		var in crcShiftBasisReq
@@ -323,10 +339,12 @@ func verifyGoldenVectorAgainstGo(t *testing.T, v proofs.GoldenVector) {
 		if len(exp.Basis) != 32 {
 			t.Fatalf("%s: expected 32 basis entries, got %d", v.Name, len(exp.Basis))
 		}
-		for b := 0; b < 32; b++ {
-			got := crc.Combine(uint32(1)<<b, 0, int(in.N))
-			if got != exp.Basis[b] {
-				t.Fatalf("%s: bit %d mismatch lean=%#x treedb=%#x", v.Name, b, exp.Basis[b], got)
+		if in.N <= uint64(math.MaxInt) {
+			for b := 0; b < 32; b++ {
+				got := crc.Combine(uint32(1)<<b, 0, int(in.N))
+				if got != exp.Basis[b] {
+					t.Fatalf("%s: bit %d mismatch lean=%#x treedb=%#x", v.Name, b, exp.Basis[b], got)
+				}
 			}
 		}
 	default:
@@ -349,11 +367,12 @@ func TestCRCLeanDifferential(t *testing.T) {
 	})
 
 	t.Run("GF2Linearity", func(t *testing.T) {
+		maxPow := bits.UintSize - 2 // 62 on 64-bit, 30 on 32-bit
 		lengths := []int{0, 1, 2, 3, 4, 7, 8, 15, 16, page.PageSize - 8, page.PageSize}
-		for k := 0; k <= 62; k++ {
+		for k := 0; k <= maxPow; k++ {
 			lengths = append(lengths, 1<<k)
 		}
-		lengths = append(lengths, math.MaxInt64)
+		lengths = append(lengths, math.MaxInt)
 
 		rng := rand.New(rand.NewPCG(0x46563420, 0x43524333))
 		pairs := [][2]uint32{
@@ -389,8 +408,9 @@ func TestCRCLeanDifferential(t *testing.T) {
 	})
 
 	t.Run("ExhaustiveBasis2Pow62", func(t *testing.T) {
+		maxPow := bits.UintSize - 2 // 62 on 64-bit, 30 on 32-bit
 		var lengths []uint64
-		lengths = append(lengths, 0, 1, 2, 3, 4, 7, 8, 15, 16, page.PageSize-8, page.PageSize, 65535, (1<<32)+7, math.MaxInt64)
+		lengths = append(lengths, 0, 1, 2, 3, 4, 7, 8, 15, 16, page.PageSize-8, page.PageSize, 65535, (1<<32)+7, uint64(math.MaxInt), math.MaxInt64)
 		for k := 0; k <= 62; k++ {
 			lengths = append(lengths, uint64(1)<<k)
 		}
@@ -398,6 +418,13 @@ func TestCRCLeanDifferential(t *testing.T) {
 		if client != nil {
 			for _, n := range lengths {
 				basis := callLeanShiftBasis(t, client, n)
+				if n > uint64(math.MaxInt) {
+					// On 32-bit platforms, skip Go int-parameterized calls while retaining Lean oracle coverage.
+					for _, seedCRC := range []uint32{0, 0xffffffff, 0x12345678} {
+						_ = callLeanCRC(t, client, "append_zeros", crcAppendZerosReq{CRC: seedCRC, N: n})
+					}
+					continue
+				}
 				for b := 0; b < 32; b++ {
 					got := crc.Combine(uint32(1)<<b, 0, int(n))
 					if got != basis[b] {
@@ -415,8 +442,8 @@ func TestCRCLeanDifferential(t *testing.T) {
 			}
 		} else {
 			// Zero-Lean fallback: verify algebraic squaring consistency Z^(2^(k+1)) == Z^(2^k) ∘ Z^(2^k)
-			// across all k=0..61 and all 32 basis vectors.
-			for k := 0; k < 62; k++ {
+			// across all k=0..maxPow-1 and all 32 basis vectors.
+			for k := 0; k < maxPow; k++ {
 				n := 1 << k
 				n2 := 1 << (k + 1)
 				for b := 0; b < 32; b++ {
@@ -493,6 +520,86 @@ func TestCRCLeanDifferential(t *testing.T) {
 			}
 			if got := crc.AppendZeros(0x13579bdf, neg); got != 0x13579bdf {
 				t.Fatalf("AppendZeros(x, %d) = %#x, want %#x", neg, got, uint32(0x13579bdf))
+			}
+		}
+		// Zero-length combine with non-zero crc2 must return crc1 unchanged in both Go and Lean.
+		for _, pair := range [][2]uint32{{1, 2}, {0x13579bdf, 0x2468ace0}, {0, 0xffffffff}} {
+			gotGo := crc.Combine(pair[0], pair[1], 0)
+			if gotGo != pair[0] {
+				t.Fatalf("Combine(%#x, %#x, 0) = %#x, want %#x", pair[0], pair[1], gotGo, pair[0])
+			}
+			if client != nil {
+				gotLean := callLeanCRC(t, client, "combine", crcCombineReq{CRC1: pair[0], CRC2: pair[1], Len2: 0})
+				if gotLean != pair[0] {
+					t.Fatalf("lean combine(%#x, %#x, 0) = %#x, want %#x", pair[0], pair[1], gotLean, pair[0])
+				}
+			}
+		}
+
+		// Page-header 16-byte boundary checks (lengths 12, 15, and 16).
+		hdrBoundary := make([]byte, page.PageHeaderSize)
+		binary.LittleEndian.PutUint64(hdrBoundary[0:8], 99)
+		binary.LittleEndian.PutUint32(hdrBoundary[8:12], 0xdeadbeef)
+		binary.LittleEndian.PutUint16(hdrBoundary[12:14], 0x0002)
+		binary.LittleEndian.PutUint16(hdrBoundary[14:16], 0x0005)
+		for _, n := range []int{12, 15, 16} {
+			buf := hdrBoundary[:n]
+			gotPage := page.CalculateChecksum(buf)
+			if n < page.PageHeaderSize {
+				if gotPage != 0 {
+					t.Fatalf("CalculateChecksum(len=%d) = %#x, want 0", n, gotPage)
+				}
+				if client != nil {
+					gotLean := callLeanCRC(t, client, "page_checksum", crcDataReq{DataHex: hex.EncodeToString(buf)})
+					if gotLean != 0 {
+						t.Fatalf("lean page_checksum(len=%d) = %#x, want 0", n, gotLean)
+					}
+				}
+				// page_zero_gap must panic in Go and return an error in Lean for prefix len < 16.
+				panicked := false
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							panicked = true
+						}
+					}()
+					_ = page.CalculateChecksumWithZeroGap(buf, 0, nil)
+				}()
+				if !panicked {
+					t.Fatalf("CalculateChecksumWithZeroGap(len=%d) did not panic, want panic", n)
+				}
+				if client != nil {
+					if _, err := client.Call("crc", "page_zero_gap", crcPageZeroGapReq{
+						PrefixHex: hex.EncodeToString(buf),
+						Gap:       0,
+						SuffixHex: "",
+					}); err == nil {
+						t.Fatalf("lean page_zero_gap(len=%d) succeeded, want error for prefix length < 16", n)
+					}
+				}
+			} else {
+				want := crc32.ChecksumIEEE(reconstructZeroedPage(buf, 0, nil))
+				if gotPage != want {
+					t.Fatalf("CalculateChecksum(len=%d) = %#x, want %#x", n, gotPage, want)
+				}
+				gotGap := page.CalculateChecksumWithZeroGap(buf, 0, nil)
+				if gotGap != want {
+					t.Fatalf("CalculateChecksumWithZeroGap(len=%d) = %#x, want %#x", n, gotGap, want)
+				}
+				if client != nil {
+					gotLeanPC := callLeanCRC(t, client, "page_checksum", crcDataReq{DataHex: hex.EncodeToString(buf)})
+					if gotLeanPC != want {
+						t.Fatalf("lean page_checksum(len=%d) = %#x, want %#x", n, gotLeanPC, want)
+					}
+					gotLeanGap := callLeanCRC(t, client, "page_zero_gap", crcPageZeroGapReq{
+						PrefixHex: hex.EncodeToString(buf),
+						Gap:       0,
+						SuffixHex: "",
+					})
+					if gotLeanGap != want {
+						t.Fatalf("lean page_zero_gap(len=%d) = %#x, want %#x", n, gotLeanGap, want)
+					}
+				}
 			}
 		}
 

@@ -909,19 +909,19 @@ def CRC.handleOracle (op : String) (payload : OracleJSON.Json) : Except String O
     let crc1 ← getBitVec32Field payload "crc1"
     let crc2 ← getBitVec32Field payload "crc2"
     let len2 ← getNatField payload "len2"
-    let res := (crc32RawShiftZerosFast crc1 len2) ^^^ crc2
+    let res := if len2 == 0 then crc1 else (crc32RawShiftZerosFast crc1 len2) ^^^ crc2
     return crcJson res
   | "page_checksum" => do
     let bs ← getHexField payload "data_hex"
-    if bs.length < 12 then
-      throw s!"page_checksum requires at least 12 bytes, got {bs.length}"
+    if bs.length < 16 then
+      return crcJson 0#32
     let stored := pageStoredChecksum bs
     let res := crc32IEEE bs ^^^ crc32RawShiftZerosFast stored (bs.length - 8)
     return crcJson res
   | "page_zero_gap" => do
     let pfx ← getHexField payload "prefix_hex"
-    if pfx.length < 12 then
-      throw s!"page_zero_gap requires prefix length >= 12, got {pfx.length}"
+    if pfx.length < 16 then
+      throw s!"page_zero_gap requires prefix length >= 16, got {pfx.length}"
     let gap ← getNatField payload "gap"
     let sfx ← getHexField payload "suffix_hex"
     let stored := pageStoredChecksum pfx

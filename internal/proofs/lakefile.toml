@@ -6,3 +6,7 @@ warningAsError = true
 
 [[lean_lib]]
 name = "TreedbProofs"
+
+[[lean_exe]]
+name = "treedb-lean-oracle"
+root = "OracleMain"

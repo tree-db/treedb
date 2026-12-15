@@ -32,6 +32,9 @@ fi
 echo "==> Building Lake package (warningAsError = true)"
 (cd "$PROOFS_DIR" && lake build)
 
+echo "==> Building Lean NDJSON oracle executable (treedb-lean-oracle)"
+(cd "$PROOFS_DIR" && lake build treedb-lean-oracle)
+
 check_root_imports() {
   local target_dir="$1"
   python3 - "$target_dir" <<'PY'

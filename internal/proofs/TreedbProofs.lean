@@ -10,8 +10,10 @@
     - `TreedbProofs.CRC`            : GF(2) IEEE 802.3 CRC-32 zero-gap & combine algebra
     - `TreedbProofs.Contracts`      : Dependency fencing, snapshot retention & observed swizzle guard
     - `TreedbProofs.CrashProtocol`  : Integrated crash-recovery protocol scaffold
+    - `TreedbProofs.OracleJSON`     : Zero-dependency minimal JSON AST, parser & serializer
 -/
 
+import TreedbProofs.OracleJSON
 import TreedbProofs.CommandWAL
 import TreedbProofs.CapsuleStoreID
 import TreedbProofs.COWFrontiers

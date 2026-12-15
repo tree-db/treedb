@@ -7,6 +7,7 @@
 -/
 
 import TreedbProofs.CommandWAL
+import TreedbProofs.OracleJSON
 
 namespace TreeDBProofs
 
@@ -133,6 +134,9 @@ theorem foreign_store_id_never_replayed
     have h3 : (rootStoreID == walStoreID) = false := beq_false_of_ne hNeq
     simp [h1, h2, h3]
   simp [admitWALReplay, hCompat]
+
+def CapsuleStoreID.handleOracle (op : String) (_payload : OracleJSON.Json) : Except String OracleJSON.Json :=
+  .error s!"unsupported capsule_storeid op: {op}"
 
 end TreeDBProofs
 

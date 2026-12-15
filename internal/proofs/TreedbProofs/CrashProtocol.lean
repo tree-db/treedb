@@ -8,7 +8,11 @@
 
 import TreedbProofs.CapsuleStoreID
 import TreedbProofs.CommandWAL
+import TreedbProofs.OracleJSON
 
 namespace TreeDBProofs
+
+def CrashProtocol.handleOracle (op : String) (_payload : OracleJSON.Json) : Except String OracleJSON.Json :=
+  .error s!"unsupported crash_protocol op: {op}"
 
 end TreeDBProofs

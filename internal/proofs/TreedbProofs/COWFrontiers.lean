@@ -6,6 +6,8 @@
   `engine/caching/cow_accepted_prefix.go`, `docs/architecture.md` §2.6).
 -/
 
+import TreedbProofs.OracleJSON
+
 namespace TreeDBProofs
 
 /-! ## COW Cached Cut Frontier Partial Order & Prefix Retirement -/
@@ -168,6 +170,9 @@ theorem cow_prefix_retire_no_data_loss
   · have hF : decide (e.canonicalLSN ≤ f.sealed.canonicalLSN) = false :=
       decide_eq_false (Nat.not_le.mpr hGtLSN)
     simp [hF]
+
+def COWFrontiers.handleOracle (op : String) (_payload : OracleJSON.Json) : Except String OracleJSON.Json :=
+  .error s!"unsupported cow_prefix op: {op}"
 
 end TreeDBProofs
 

@@ -5,6 +5,8 @@
   and `internal/commitlog/` (`fixed_wal.go`, `command_frame_v2.go`, `reader.go`).
 -/
 
+import TreedbProofs.OracleJSON
+
 namespace TreeDBProofs
 
 /-! ## Command WAL V2 Recovery, Durable Horizon, Torn-Tail & Duplicate/Gap Rejection -/
@@ -619,6 +621,9 @@ theorem command_wal_lsn_gap_rejected
     · simp [h2]
   unfold classifyV2Loop
   simp [hNotApp, hComplete, hNotEq, hFrBool]
+
+def CommandWAL.handleOracle (op : String) (_payload : OracleJSON.Json) : Except String OracleJSON.Json :=
+  .error s!"unsupported command_wal op: {op}"
 
 end TreeDBProofs
 

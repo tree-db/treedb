@@ -805,3 +805,62 @@ func TestRunContinuousRejectsSkippedWitnessAndStaleTreeDBPackage(t *testing.T) {
 		t.Fatalf("RunContinuous invalid subset err=%v", err)
 	}
 }
+
+func TestRunContinuousRejectsNonEmptyAndSymlinkedOutputDir(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("non-empty-output-dir", func(t *testing.T) {
+		outDir := t.TempDir()
+		sentinel := filepath.Join(outDir, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("preserve"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := RunContinuous(ContinuousConfig{
+			RepoRoot:     repoRoot,
+			Subset:       "smoke",
+			OutputDir:    outDir,
+			KeepEvidence: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not empty") {
+			t.Fatalf("expected non-empty output root error, got %v", err)
+		}
+		got, readErr := os.ReadFile(sentinel)
+		if readErr != nil || string(got) != "preserve" {
+			t.Fatalf("sentinel file modified or deleted: got=%q err=%v", string(got), readErr)
+		}
+	})
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	t.Run("symlinked-output-dir", func(t *testing.T) {
+		targetDir := filepath.Join(t.TempDir(), "target")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := filepath.Join(targetDir, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("preserve"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(t.TempDir(), "link-out")
+		if err := os.Symlink(targetDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		_, err := RunContinuous(ContinuousConfig{
+			RepoRoot:     repoRoot,
+			Subset:       "smoke",
+			OutputDir:    linkDir,
+			KeepEvidence: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "real directory") {
+			t.Fatalf("expected symlinked output root error, got %v", err)
+		}
+		got, readErr := os.ReadFile(sentinel)
+		if readErr != nil || string(got) != "preserve" {
+			t.Fatalf("target sentinel file modified or deleted: got=%q err=%v", string(got), readErr)
+		}
+	})
+}

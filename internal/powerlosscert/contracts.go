@@ -27,6 +27,14 @@ type WitnessContracts struct {
 // provenance, risk ownership, recovery state, order, and case count stay fixed.
 // All overrides are validated even when fixed-WAL creation is supported.
 func ResolveWitnessContracts(contracts WitnessContracts, fixedWAL bool) (WitnessContracts, error) {
+	return ResolveWitnessContractsForContainers(contracts, fixedWAL, fixedWAL)
+}
+
+// ResolveWitnessContractsForContainers projects physical replay selectors when
+// durable and relaxed command-WAL profiles select different container types
+// (for example on macOS APFS, where command_wal_durable uses stream WAL while
+// command_wal_relaxed uses fixed WAL via AllowFixedOnAPFS).
+func ResolveWitnessContractsForContainers(contracts WitnessContracts, fixedDurableWAL, fixedRelaxedWAL bool) (WitnessContracts, error) {
 	resolved := contracts
 	resolved.RequiredPullRequests = slices.Clone(contracts.RequiredPullRequests)
 	resolved.Cases = cloneContractCases(contracts.Cases)
@@ -57,7 +65,11 @@ func ResolveWitnessContracts(contracts WitnessContracts, fixedWAL bool) (Witness
 		if !reflect.DeepEqual(invariant, base) {
 			return WitnessContracts{}, fmt.Errorf("powerlosscert: stream fallback %q changes coverage, provenance, or recovery authority", fallback.ID)
 		}
-		if !fixedWAL {
+		useFixed := fixedDurableWAL
+		if base.Profile == "command_wal_relaxed" {
+			useFixed = fixedRelaxedWAL
+		}
+		if !useFixed {
 			resolved.Cases[index] = cloneContractCases([]RunCase{fallback})[0]
 		}
 	}
@@ -154,8 +166,8 @@ func ValidateContinuousContracts(inventory RiskInventory, contracts WitnessContr
 	if len(contracts.Cases) == 0 {
 		return fmt.Errorf("powerlosscert: continuous witness contracts have no cases")
 	}
-	for _, fixedWAL := range []bool{true, false} {
-		resolved, err := ResolveWitnessContracts(contracts, fixedWAL)
+	for _, pair := range [][2]bool{{true, true}, {false, false}, {false, true}} {
+		resolved, err := ResolveWitnessContractsForContainers(contracts, pair[0], pair[1])
 		if err != nil {
 			return err
 		}

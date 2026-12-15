@@ -1270,6 +1270,50 @@
   ],
   "stream_fallback_cases": [
     {
+      "id": "empty-sync-rotated-wal",
+      "package": "./engine/kv",
+      "test_name": "TestPowerLossCertificationEmptyExplicitSyncPublicReopen",
+      "profile": "command_wal_relaxed",
+      "acknowledgement_shape": "empty_explicit_sync",
+      "data_resource_shapes": [
+        "command_wal_rotation"
+      ],
+      "dependency_graph": "old WAL segment sync -> new segment namespace sync -> root publication",
+      "storage_boundaries": [
+        "wal_old_segment_sync",
+        "new_segment_namespace_sync",
+        "durable_frame_barrier_append_sync"
+      ],
+      "writeback_variant": "stable_bytes_only",
+      "failure_classes": [
+        "dependency_closed_reopen"
+      ],
+      "expected_durable_horizon": "empty sync closes the rotated WAL prefix through applied LSN 2",
+      "expected_outcome": "accepted:stable-root",
+      "expected_typed_error": "none",
+      "state": {
+        "root_meta_generation": "selected_slot=0 commit_seq=3 slot0=3 slot1=2",
+        "freelist_generation": "generation=6",
+        "external_resource_ids_frontiers": "stable_image_tree_artifact=stable_image_tree.json manifest_entries=1",
+        "namespace_generations": "stable_image_tree_artifact=stable_image_tree.json",
+        "wal_lineage": "profile=command_wal_relaxed applied_lsn=2",
+        "durable_lsn": "durable_wal_lsn=2 durable_root_seq=3",
+        "cleanup_maintenance_pins": "slot0_commit_seq=3 slot1_commit_seq=2"
+      },
+      "seed": 3674,
+      "cut_id": "cut/public-ack-empty-explicit-sync-stable-image/after-dependency-file-sync/001",
+      "variant_id": "public-ack-empty-explicit-sync-stable-image",
+      "cut_point": "after-dependency-file-sync",
+      "reopen_mode": "read-write",
+      "expected_recovery": {
+        "rejected": false,
+        "error_type": "",
+        "commit_seq": 3,
+        "applied_lsn": 2
+      },
+      "claim_boundary": "normal public read-write reopen of the modeled stable image"
+    },
+    {
       "id": "grouped-rotation-external-closure",
       "package": "./engine/kv",
       "test_name": "TestPowerLossCertificationGroupedRotationExternalPublicReopen",

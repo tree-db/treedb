@@ -13,6 +13,7 @@ import (
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/powerlosscert"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/powerlossreopen"
 )
@@ -237,9 +238,13 @@ func TestPowerLossCertificationAllExplicitSyncFormsPublicReopen(t *testing.T) {
 // barrier. The retained snapshot is taken at the barrier's completed file
 // sync, after the old segment and namespace debt have been closed.
 func TestPowerLossCertificationEmptyExplicitSyncPublicReopen(t *testing.T) {
-	// The exact occurrence is asserted by the test after observing the real
-	// production sequence; it is intentionally frozen in the run plan.
-	requireCertificationReplay(t, certEmptyExplicitSyncVariant, durabilitycut.AfterDependencyFileSync, 5)
+	selector, err := powerlossoracle.ReplaySelectorFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selector == (powerlossoracle.ReplaySelector{}) {
+		t.Skip("exact certification replay selector is required")
+	}
 	profileName, opts := certificationOptions(t)
 	if profileName != "command_wal_relaxed" {
 		t.Fatalf("empty explicit-sync witness requires command_wal_relaxed, got %q", profileName)
@@ -283,8 +288,17 @@ func TestPowerLossCertificationEmptyExplicitSyncPublicReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	restore()
-	if snapshot == nil || afterSyncOccurrence != 5 {
-		t.Fatalf("empty sync final command-WAL sync occurrence=%d snapshot=%t want=5,true", afterSyncOccurrence, snapshot != nil)
+	walContainer := db.Stats()["treedb.command_wal.writer.container"]
+	if err := powerlosscert.ValidateFrozenWALContainer(os.Getenv("TREEDB_POWERLOSS_WAL_CONTAINER"), walContainer); err != nil {
+		t.Fatal(err)
+	}
+	wantOccurrence := 1
+	if walContainer == "fixed" {
+		wantOccurrence = 5
+	}
+	requireCertificationReplay(t, certEmptyExplicitSyncVariant, durabilitycut.AfterDependencyFileSync, wantOccurrence)
+	if snapshot == nil || afterSyncOccurrence != wantOccurrence {
+		t.Fatalf("empty sync final command-WAL sync occurrence=%d snapshot=%t want=%d,true (container=%q)", afterSyncOccurrence, snapshot != nil, wantOccurrence, walContainer)
 	}
 	// The barrier is intentionally newer than the selected root, so normal
 	// writable recovery must replay it; read-only open correctly asks for that

@@ -939,13 +939,23 @@ func (buffer *boundedBuffer) String() string {
 // inherited by each fresh child fixture. Selector projection is frozen before
 // execution; affected children must agree rather than rewriting that projection.
 func certificationWALContainer() (commitlog.WriterBufferStats, error) {
+	return certificationWALContainerWithOptions(commitlog.CommandJournalOptions{})
+}
+
+func certificationRelaxedWALContainer() (commitlog.WriterBufferStats, error) {
+	return certificationWALContainerWithOptions(commitlog.CommandJournalOptions{
+		AllowFixedOnAPFS: true,
+	})
+}
+
+func certificationWALContainerWithOptions(opts commitlog.CommandJournalOptions) (commitlog.WriterBufferStats, error) {
 	environment := certificationRuntimeEnvironment(nil)
 	dir, err := os.MkdirTemp(environment["TMPDIR"], "treedb-cert-wal-container-*")
 	if err != nil {
 		return commitlog.WriterBufferStats{}, err
 	}
 	defer os.RemoveAll(dir)
-	journal, err := commitlog.OpenCommandJournal(dir, commitlog.CommandJournalOptions{})
+	journal, err := commitlog.OpenCommandJournal(dir, opts)
 	if err != nil {
 		return commitlog.WriterBufferStats{}, err
 	}
@@ -1363,11 +1373,15 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 		return ContinuousResult{}, fmt.Errorf("powerlosscert: read committed counterexample ledger: %w", err)
 	}
 
-	walContainer, err := certificationWALContainer()
+	durableWAL, err := certificationWALContainer()
 	if err != nil {
-		return ContinuousResult{}, fmt.Errorf("powerlosscert: probe WAL container: %w", err)
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: probe durable WAL container: %w", err)
 	}
-	resolved, err := ResolveWitnessContracts(contracts, walContainer.Container == "fixed")
+	relaxedWAL, err := certificationRelaxedWALContainer()
+	if err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: probe relaxed WAL container: %w", err)
+	}
+	resolved, err := ResolveWitnessContractsForContainers(contracts, durableWAL.Container == "fixed", relaxedWAL.Container == "fixed")
 	if err != nil {
 		return ContinuousResult{}, err
 	}
@@ -1398,6 +1412,9 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 			return ContinuousResult{}, fmt.Errorf("powerlosscert: resolve output dir: %w", err)
 		}
 		workDir = filepath.Clean(workDir)
+		if err := requireEmptyOutputRoot(workDir); err != nil {
+			return ContinuousResult{}, err
+		}
 	}
 	keepDir := cfg.KeepEvidence
 	cleanupOnPass := createdTempDir && !keepDir
@@ -1417,8 +1434,28 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return ContinuousResult{}, fmt.Errorf("powerlosscert: create continuous workdir %q: %w", dir, err)
 		}
+		info, lstatErr := os.Lstat(dir)
+		if lstatErr != nil {
+			return ContinuousResult{}, fmt.Errorf("powerlosscert: inspect continuous workdir %q: %w", dir, lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return ContinuousResult{}, fmt.Errorf("powerlosscert: continuous workdir %q must be a real directory", dir)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(workDir, "inputs", "power_loss_counterexamples.json"), ledgerData, 0o600); err != nil {
+	realWorkDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: resolve continuous workdir: %w", err)
+	}
+	for _, sub := range []string{"binaries", "evidence", "inputs"} {
+		realSub, evalErr := filepath.EvalSymlinks(filepath.Join(workDir, sub))
+		if evalErr != nil {
+			return ContinuousResult{}, fmt.Errorf("powerlosscert: resolve continuous workdir %q: %w", sub, evalErr)
+		}
+		if !pathWithin(realWorkDir, realSub) {
+			return ContinuousResult{}, fmt.Errorf("powerlosscert: continuous workdir %q resolves outside output root", sub)
+		}
+	}
+	if err := writeExclusive(filepath.Join(workDir, "inputs", "power_loss_counterexamples.json"), ledgerData, 0o600); err != nil {
 		return ContinuousResult{}, fmt.Errorf("powerlosscert: stage counterexample ledger: %w", err)
 	}
 
@@ -1436,7 +1473,7 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 		SchemaVersion: ContinuousSummarySchemaVersion,
 		HeadSHA:       headSHA,
 		Subset:        subset,
-		WALContainer:  walContainer.Container,
+		WALContainer:  durableWAL.Container,
 		CasesTotal:    len(selectedCases),
 		Cases:         make([]ContinuousCaseResult, 0, len(selectedCases)),
 	}
@@ -1447,6 +1484,10 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 	var firstErr error
 	for _, runCase := range selectedCases {
 		caseStart := time.Now()
+		caseWALContainer := durableWAL.Container
+		if runCase.Profile == "command_wal_relaxed" {
+			caseWALContainer = relaxedWAL.Container
+		}
 		caseResult, execErr := executeContinuousRunCase(
 			workDir,
 			manifestRepoSHA,
@@ -1454,7 +1495,7 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 			runCase,
 			binaries[runCase.Package],
 			binaryPaths[runCase.Package],
-			walContainer.Container,
+			caseWALContainer,
 			keepDir,
 		)
 		caseResult.DurationMS = time.Since(caseStart).Milliseconds()
@@ -1637,8 +1678,10 @@ func executeContinuousRunCase(
 
 	evidenceRelDir := filepath.ToSlash(filepath.Join("evidence", runCase.ID))
 	evidenceAbsDir := filepath.Join(workDir, filepath.FromSlash(evidenceRelDir))
-	if err := os.RemoveAll(evidenceAbsDir); err != nil {
-		return res, fmt.Errorf("powerlosscert: reset evidence dir for %q: %w", runCase.ID, err)
+	if _, err := os.Lstat(evidenceAbsDir); err == nil {
+		return res, fmt.Errorf("powerlosscert: evidence dir %q already exists", evidenceAbsDir)
+	} else if !os.IsNotExist(err) {
+		return res, fmt.Errorf("powerlosscert: inspect evidence dir for %q: %w", runCase.ID, err)
 	}
 	if keepEvidence {
 		res.EvidenceDir = evidenceAbsDir

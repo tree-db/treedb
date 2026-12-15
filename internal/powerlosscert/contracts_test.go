@@ -21,15 +21,16 @@ func TestCommittedContractsDeclareStreamFallbackRotation(t *testing.T) {
 	if err = json.Unmarshal(data, &contracts); err != nil {
 		t.Fatal(err)
 	}
+	found := make(map[string]string)
 	for _, fallback := range contracts.StreamFallbackCases {
-		if fallback.ID == "grouped-rotation-external-closure" {
-			if fallback.CutID != "cut/public-grouped-rotation-external-stable-image/after-dependency-file-sync/002" {
-				t.Fatalf("stream rotation cut=%q", fallback.CutID)
-			}
-			return
-		}
+		found[fallback.ID] = fallback.CutID
 	}
-	t.Fatal("committed contracts omit the stream-fallback rotation selector /002")
+	if got := found["grouped-rotation-external-closure"]; got != "cut/public-grouped-rotation-external-stable-image/after-dependency-file-sync/002" {
+		t.Fatalf("stream rotation cut=%q", got)
+	}
+	if got := found["empty-sync-rotated-wal"]; got != "cut/public-ack-empty-explicit-sync-stable-image/after-dependency-file-sync/001" {
+		t.Fatalf("stream empty-sync cut=%q", got)
+	}
 }
 
 func TestValidateWitnessContractsRejectsCoverageRelabeling(t *testing.T) {
@@ -238,14 +239,40 @@ func TestResolveWitnessContractsPhysicalPlatforms(t *testing.T) {
 		}
 		if !reflect.DeepEqual(base, stream.Cases[index]) {
 			differences++
-			if base.ID != "grouped-rotation-external-closure" ||
-				!strings.HasSuffix(base.CutID, "/003") || !strings.HasSuffix(stream.Cases[index].CutID, "/002") {
-				t.Fatalf("unexpected physical projection: %s -> %s", base.CutID, stream.Cases[index].CutID)
+			switch base.ID {
+			case "grouped-rotation-external-closure":
+				if !strings.HasSuffix(base.CutID, "/003") || !strings.HasSuffix(stream.Cases[index].CutID, "/002") {
+					t.Fatalf("unexpected physical projection: %s -> %s", base.CutID, stream.Cases[index].CutID)
+				}
+			case "empty-sync-rotated-wal":
+				if !strings.HasSuffix(base.CutID, "/005") || !strings.HasSuffix(stream.Cases[index].CutID, "/001") {
+					t.Fatalf("unexpected physical projection: %s -> %s", base.CutID, stream.Cases[index].CutID)
+				}
+			default:
+				t.Fatalf("unexpected physical projection for %s: %s -> %s", base.ID, base.CutID, stream.Cases[index].CutID)
 			}
 		}
 	}
-	if differences != 1 {
-		t.Fatalf("projected cases=%d want1", differences)
+	if differences != 2 {
+		t.Fatalf("projected cases=%d want=2", differences)
+	}
+	// Verify APFS split projection (durable=stream, relaxed=fixed):
+	// grouped-rotation-external-closure projects to /002 while empty-sync-rotated-wal stays /005.
+	apfs, err := ResolveWitnessContractsForContainers(contracts, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range apfs.Cases {
+		switch c.ID {
+		case "grouped-rotation-external-closure":
+			if !strings.HasSuffix(c.CutID, "/002") {
+				t.Fatalf("APFS durable stream case cut=%q want suffix /002", c.CutID)
+			}
+		case "empty-sync-rotated-wal":
+			if !strings.HasSuffix(c.CutID, "/005") {
+				t.Fatalf("APFS relaxed fixed case cut=%q want suffix /005", c.CutID)
+			}
+		}
 	}
 	// Caller mutation of a projected plan cannot relabel the parsed contract.
 	stream.Cases[0].ResourceShapes[0] = "wrong-risk"

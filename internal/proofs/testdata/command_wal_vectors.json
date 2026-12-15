@@ -1,0 +1,721 @@
+{
+  "domain": "command_wal",
+  "vectors": [
+    {
+      "name": "empty_frames_preserves_applied_frontier",
+      "op": "classify_v2",
+      "input": {
+        "applied": 7,
+        "frames": []
+      },
+      "expected": {
+        "complete_prefix": [],
+        "diagnostic": {
+          "discarded_bytes": 0,
+          "discarded_frame_count": 0,
+          "durable_frontier": 7,
+          "first_discarded_lsn": 0,
+          "missing_rid_count": 0
+        },
+        "discard_suffix": [],
+        "durable_frontier": 7,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "preflight_bad_version_corrupt",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 1,
+            "end_offset": 64,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 1
+          }
+        ]
+      },
+      "expected": {
+        "error_class": "corrupt",
+        "status": "error"
+      }
+    },
+    {
+      "name": "preflight_bad_durability_class_corrupt",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 3,
+            "end_offset": 64,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "error_class": "corrupt",
+        "status": "error"
+      }
+    },
+    {
+      "name": "preflight_relaxed_barrier_corrupt",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 64,
+            "incomplete": false,
+            "kind": "durablePrefixBarrier",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "error_class": "corrupt",
+        "status": "error"
+      }
+    },
+    {
+      "name": "preflight_barrier_with_required_rid_corrupt",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 1,
+            "end_offset": 64,
+            "incomplete": false,
+            "kind": "durablePrefixBarrier",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [
+              42
+            ],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "error_class": "corrupt",
+        "status": "error"
+      }
+    },
+    {
+      "name": "multilane_out_of_order_durable_recovered",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 1,
+            "lsn": 2,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [
+          {
+            "end_offset": 100,
+            "lane": 0,
+            "lsn": 1,
+            "seg_seq": 1,
+            "start_offset": 0
+          },
+          {
+            "end_offset": 100,
+            "lane": 1,
+            "lsn": 2,
+            "seg_seq": 1,
+            "start_offset": 0
+          }
+        ],
+        "diagnostic": {
+          "discarded_bytes": 0,
+          "discarded_frame_count": 0,
+          "durable_frontier": 2,
+          "first_discarded_lsn": 0,
+          "missing_rid_count": 0
+        },
+        "discard_suffix": [],
+        "durable_frontier": 2,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "equal_lsn_coordinate_tiebreaker_lane",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 120,
+            "incomplete": true,
+            "kind": "normal",
+            "lane": 1,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [
+          {
+            "end_offset": 100,
+            "lane": 0,
+            "lsn": 1,
+            "seg_seq": 1,
+            "start_offset": 0
+          }
+        ],
+        "diagnostic": {
+          "discarded_bytes": 120,
+          "discarded_frame_count": 1,
+          "durable_frontier": 0,
+          "first_discarded_lsn": 1,
+          "missing_rid_count": 0
+        },
+        "discard_suffix": [
+          {
+            "end_offset": 120,
+            "lane": 1,
+            "lsn": 1,
+            "seg_seq": 1,
+            "start_offset": 0
+          }
+        ],
+        "durable_frontier": 0,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "relaxed_suffix_above_durable_frontier_unique_missing_rids",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 120,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 1,
+            "lsn": 3,
+            "missing_rids": [
+              41
+            ],
+            "required_rids": [
+              41,
+              41
+            ],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 220,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 4,
+            "missing_rids": [
+              41,
+              42
+            ],
+            "required_rids": [
+              41,
+              42
+            ],
+            "seg_seq": 1,
+            "start_offset": 100,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [
+          {
+            "end_offset": 100,
+            "lane": 0,
+            "lsn": 1,
+            "seg_seq": 1,
+            "start_offset": 0
+          }
+        ],
+        "diagnostic": {
+          "discarded_bytes": 240,
+          "discarded_frame_count": 2,
+          "durable_frontier": 1,
+          "first_discarded_lsn": 3,
+          "missing_rid_count": 2
+        },
+        "discard_suffix": [
+          {
+            "end_offset": 120,
+            "lane": 1,
+            "lsn": 3,
+            "seg_seq": 1,
+            "start_offset": 0
+          },
+          {
+            "end_offset": 220,
+            "lane": 0,
+            "lsn": 4,
+            "seg_seq": 1,
+            "start_offset": 100
+          }
+        ],
+        "durable_frontier": 1,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "incomplete_durable_frame_above_frontier_corrupt",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": true,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "error_class": "corrupt",
+        "status": "error"
+      }
+    },
+    {
+      "name": "missing_rid_at_durable_horizon_rejected",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 120,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 1,
+            "lsn": 2,
+            "missing_rids": [
+              41
+            ],
+            "required_rids": [
+              41
+            ],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 1,
+            "end_offset": 180,
+            "incomplete": false,
+            "kind": "durablePrefixBarrier",
+            "lane": 0,
+            "lsn": 3,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 100,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "error_class": "missing_rid",
+        "status": "error"
+      }
+    },
+    {
+      "name": "gap_within_durable_horizon_non_contiguous",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 1,
+            "lsn": 3,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "error_class": "non_contiguous",
+        "status": "error"
+      }
+    },
+    {
+      "name": "duplicate_within_durable_horizon_non_contiguous",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 200,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 100,
+            "version": 2
+          },
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 1,
+            "lsn": 2,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "error_class": "non_contiguous",
+        "status": "error"
+      }
+    },
+    {
+      "name": "applied_prefix_skipped_and_preserved_in_complete_prefix",
+      "op": "classify_v2",
+      "input": {
+        "applied": 5,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 80,
+            "incomplete": true,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 4,
+            "missing_rids": [
+              9
+            ],
+            "required_rids": [
+              9
+            ],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 160,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 5,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 80,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 240,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 6,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 160,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [
+          {
+            "end_offset": 80,
+            "lane": 0,
+            "lsn": 4,
+            "seg_seq": 1,
+            "start_offset": 0
+          },
+          {
+            "end_offset": 160,
+            "lane": 0,
+            "lsn": 5,
+            "seg_seq": 1,
+            "start_offset": 80
+          },
+          {
+            "end_offset": 240,
+            "lane": 0,
+            "lsn": 6,
+            "seg_seq": 1,
+            "start_offset": 160
+          }
+        ],
+        "diagnostic": {
+          "discarded_bytes": 0,
+          "discarded_frame_count": 0,
+          "durable_frontier": 5,
+          "first_discarded_lsn": 0,
+          "missing_rid_count": 0
+        },
+        "discard_suffix": [],
+        "durable_frontier": 5,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "uint64_max_applied_all_frames_already_applied",
+      "op": "classify_v2",
+      "input": {
+        "applied": 18446744073709551615,
+        "frames": [
+          {
+            "durability_class": 1,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 18446744073709551615,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [
+          {
+            "end_offset": 100,
+            "lane": 0,
+            "lsn": 18446744073709551615,
+            "seg_seq": 1,
+            "start_offset": 0
+          }
+        ],
+        "diagnostic": {
+          "discarded_bytes": 0,
+          "discarded_frame_count": 0,
+          "durable_frontier": 18446744073709551615,
+          "first_discarded_lsn": 0,
+          "missing_rid_count": 0
+        },
+        "discard_suffix": [],
+        "durable_frontier": 18446744073709551615,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "uint64_max_lsn_relaxed_duplicate_above_frontier",
+      "op": "classify_v2",
+      "input": {
+        "applied": 18446744073709551614,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 18446744073709551615,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 120,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 1,
+            "lsn": 18446744073709551615,
+            "missing_rids": [],
+            "required_rids": [],
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [
+          {
+            "end_offset": 100,
+            "lane": 0,
+            "lsn": 18446744073709551615,
+            "seg_seq": 1,
+            "start_offset": 0
+          }
+        ],
+        "diagnostic": {
+          "discarded_bytes": 120,
+          "discarded_frame_count": 1,
+          "durable_frontier": 18446744073709551614,
+          "first_discarded_lsn": 18446744073709551615,
+          "missing_rid_count": 0
+        },
+        "discard_suffix": [
+          {
+            "end_offset": 120,
+            "lane": 1,
+            "lsn": 18446744073709551615,
+            "seg_seq": 1,
+            "start_offset": 0
+          }
+        ],
+        "durable_frontier": 18446744073709551614,
+        "status": "ok"
+      }
+    }
+  ]
+}

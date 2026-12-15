@@ -1,0 +1,43 @@
+{
+  "domain": "command_wal",
+  "lean_module": "TreedbProofs.CommandWAL",
+  "theorems": [
+    "TreeDBProofs.command_wal_multilane_out_of_order_recovered",
+    "TreeDBProofs.command_wal_equal_lsn_coordinate_order",
+    "TreeDBProofs.command_wal_equal_lsn_order_preserved",
+    "TreeDBProofs.command_wal_torn_tail_invariance",
+    "TreeDBProofs.command_wal_torn_tail_prefix_preserved_witness",
+    "TreeDBProofs.command_wal_missing_deps_within_durable_horizon_rejected",
+    "TreeDBProofs.command_wal_missing_deps_above_horizon_truncates_suffix",
+    "TreeDBProofs.command_wal_torn_within_durable_horizon_rejected",
+    "TreeDBProofs.command_wal_duplicate_above_applied_rejected",
+    "TreeDBProofs.command_wal_lsn_gap_rejected",
+    "TreeDBProofs.command_wal_preflight_invalid_barrier_rejected",
+    "TreeDBProofs.command_wal_durable_frontier_ge_applied",
+    "TreeDBProofs.command_wal_prefix_suffix_partition",
+    "TreeDBProofs.command_wal_no_durable_frame_discarded"
+  ],
+  "go_symbols": [
+    {
+      "file": "engine/db/command_wal_v2_recovery.go",
+      "symbol": "classifyCommandWALV2Frames"
+    },
+    {
+      "file": "engine/db/command_wal_v2_recovery.go",
+      "symbol": "commandWALV2MissingRIDs"
+    }
+  ],
+  "diff_tests": [
+    {
+      "package": "treedb.dev/engine/db",
+      "test_name": "TestClassifyCommandWALV2LeanDifferential"
+    },
+    {
+      "package": "treedb.dev/engine/db",
+      "test_name": "TestClassifyCommandWALV2MaxUint64NoWraparound"
+    }
+  ],
+  "mutation_tests": [
+    "TestClassifyCommandWALV2LeanMutationControls"
+  ]
+}

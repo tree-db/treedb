@@ -1,7 +1,6 @@
 package typedcolumn
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -628,57 +627,6 @@ func TestW16FrontCodedDictExpansionCapFallbackAndEstimator(t *testing.T) {
 	}
 }
 
-func TestW16AutoCodecBalancedLargeBlockFastAccept(t *testing.T) {
-	// 1 MiB URL dict block compresses well under MinLZ (<= 55% of raw).
-	urlDict1M := makeW15BURLDictBlock(1 << 20)
-
-	var st autoCodecEncodeStats
-	balCodec, balOut, err := encodeAutoBlock(nil, urlDict1M, AutoCodecOptions{Profile: AutoCodecBalanced}, &st)
-	if err != nil {
-		t.Fatalf("encodeAutoBlock(balanced): %v", err)
-	}
-	if balCodec != CompressionMinLZ {
-		t.Fatalf("AutoCodecBalanced chose %s, want %s", balCodec, CompressionMinLZ)
-	}
-	if st.minlzTrials != 1 || st.zstdTrials != 0 {
-		t.Fatalf("AutoCodecBalanced large block should fast-accept MinLZ without ZSTD trial, got stats=%+v", st)
-	}
-	decoded, err := DecodeAutoBlock(nil, balCodec, len(urlDict1M), balOut, 0)
-	if err != nil || !bytes.Equal(decoded, urlDict1M) {
-		t.Fatalf("DecodeAutoBlock(balanced) mismatch: err=%v", err)
-	}
-
-	// AutoCodecDensity must remain unchanged (still runs ZSTD and chooses ZSTD).
-	var denSt autoCodecEncodeStats
-	denCodec, denOut, err := encodeAutoBlock(nil, urlDict1M, AutoCodecOptions{Profile: AutoCodecDensity}, &denSt)
-	if err != nil {
-		t.Fatalf("encodeAutoBlock(density): %v", err)
-	}
-	if denCodec != CompressionZSTD {
-		t.Fatalf("AutoCodecDensity chose %s, want %s", denCodec, CompressionZSTD)
-	}
-	if denSt.zstdTrials != 1 {
-		t.Fatalf("AutoCodecDensity should still run ZSTD trial, got stats=%+v", denSt)
-	}
-	decodedDen, err := DecodeAutoBlock(nil, denCodec, len(urlDict1M), denOut, 0)
-	if err != nil || !bytes.Equal(decodedDen, urlDict1M) {
-		t.Fatalf("DecodeAutoBlock(density) mismatch: err=%v", err)
-	}
-
-	// Explicit ZSTDExtraSavingsRatio override on AutoCodecBalanced must still trial ZSTD.
-	var expSt autoCodecEncodeStats
-	expCodec, _, err := encodeAutoBlock(nil, urlDict1M, AutoCodecOptions{
-		Profile:               AutoCodecBalanced,
-		ZSTDExtraSavingsRatio: 0.05,
-	}, &expSt)
-	if err != nil {
-		t.Fatalf("encodeAutoBlock(balanced explicit): %v", err)
-	}
-	if expCodec != CompressionZSTD || expSt.zstdTrials != 1 {
-		t.Fatalf("explicit ZSTDExtraSavingsRatio=0.05 got codec=%s stats=%+v, want zstd/1 trial", expCodec, expSt)
-	}
-}
-
 func BenchmarkW16FrontCodedDictColdDecode(b *testing.B) {
 	const numEntries = 100_000
 	vals := makeW16SortedURLDictValues(numEntries)
@@ -703,7 +651,7 @@ func BenchmarkW16FrontCodedDictColdDecode(b *testing.B) {
 	denseZSTD := zstdEnc.EncodeAll(denseRaw, nil)
 	putAutoCodecZstdEncoder(false, zstdEnc)
 
-	// Build front-coded block and compress with AutoCodecBalanced (should choose MinLZ).
+	// Build front-coded block and compress with AutoCodecBalanced.
 	frontRaw, ok := encodeFrontCodedDictionaryBlock(nil, vals, totalStrBytes, 0)
 	if !ok {
 		b.Fatalf("encodeFrontCodedDictionaryBlock failed")
@@ -711,9 +659,6 @@ func BenchmarkW16FrontCodedDictColdDecode(b *testing.B) {
 	frontCodec, frontEncoded, err := EncodeAutoBlock(nil, frontRaw, AutoCodecOptions{Profile: AutoCodecBalanced})
 	if err != nil {
 		b.Fatalf("EncodeAutoBlock(front-coded): %v", err)
-	}
-	if frontCodec != CompressionMinLZ {
-		b.Fatalf("front-coded 100k URL dict under AutoCodecBalanced chose %s, want %s", frontCodec, CompressionMinLZ)
 	}
 
 	mode := DictionaryDecodeMode{FlatValuesByCode: true, SkipUTF8Validation: true}

@@ -71,9 +71,7 @@ const (
 	// by at least 12% under AutoCodecBalanced on regular blocks.
 	DefaultAutoCodecBalancedZSTDExtraSavingsRatio = 0.12
 	// DefaultAutoCodecBalancedLargeBlockBytes is the raw payload size threshold
-	// at which AutoCodecBalanced fast-accepts MinLZ when MinLZ shrinks the
-	// block to <= 55% of raw (skipping the ZSTD trial) and otherwise raises
-	// the ZSTD upgrade bar to
+	// at which AutoCodecBalanced raises the ZSTD upgrade bar to
 	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio so large blocks
 	// (such as multi-hundred-KiB / multi-MiB string dictionaries) prefer MinLZ
 	// SIMD decode throughput over ZSTD unless ZSTD saves >= 25% more space.
@@ -92,9 +90,8 @@ const (
 	// enforced by DecodeAutoBlock (64 MiB).
 	DefaultAutoCodecMaxDecodeBytes = 64 << 20
 
-	autoCodecSpeedSkipZSTDRatio              = 0.60
-	autoCodecBalancedLargeBlockSkipZSTDRatio = 0.55
-	autoCodecDensitySampleBytes              = 4 << 10
+	autoCodecSpeedSkipZSTDRatio    = 0.60
+	autoCodecDensitySampleBytes    = 4 << 10
 	autoCodecMaxPooledScratchBytes = 4 << 20
 )
 
@@ -350,17 +347,6 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 			if cfg.profile == AutoCodecSpeed &&
 				minlzMeetsMinSavings &&
 				float64(minlzLen) <= float64(len(raw))*autoCodecSpeedSkipZSTDRatio {
-				return CompressionMinLZ, minlzOut, nil
-			}
-
-			// Balanced profile large-block fast accept: skip ZSTD trial when a
-			// large block (>= 256 KiB) already compresses to <= 55% of raw
-			// under MinLZ and ZSTDExtraSavingsRatio is not explicitly overridden.
-			if cfg.profile == AutoCodecBalanced &&
-				!cfg.zstdExtraExplicit &&
-				len(raw) >= DefaultAutoCodecBalancedLargeBlockBytes &&
-				minlzMeetsMinSavings &&
-				float64(minlzLen) <= float64(len(raw))*autoCodecBalancedLargeBlockSkipZSTDRatio {
 				return CompressionMinLZ, minlzOut, nil
 			}
 

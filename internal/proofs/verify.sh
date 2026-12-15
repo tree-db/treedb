@@ -414,11 +414,11 @@ if missing_audits:
     print(f"ERROR: exported theorem(s) missing #print axioms audit: {missing_audits}", file=sys.stderr)
     sys.exit(1)
 
-if len(audited) < min_theorems:
-    print(f"ERROR: expected at least {min_theorems} audited theorems, found {len(audited)}", file=sys.stderr)
+if len(declared) < min_theorems:
+    print(f"ERROR: expected at least {min_theorems} exported theorems, found elaborated={len(declared)} (audited={len(audited)})", file=sys.stderr)
     sys.exit(1)
 
-print(f"    Audited {len(audited)} exported theorems (elaborated={len(declared)}): only standard Lean 4 core axioms used")
+print(f"    Audited {len(declared)} exported theorems (elaborated={len(declared)}, #print axioms={len(audited)}): only standard Lean 4 core axioms used")
 PY
 }
 
@@ -634,5 +634,27 @@ if ! grep -q "TreeDBProofs.eq_replay" "$NEG6_ERR" || ! grep -q "TreeDBProofs._re
   exit 1
 fi
 echo "    Negative control 6 passed (TreeDBProofs.eq_replay and TreeDBProofs._replay caught as missing #print axioms)"
+
+echo "==> Running automated negative control 7: def with #print axioms must not satisfy min_theorems"
+NEG7_SRC="$TMP_DIR/neg7_def.lean"
+cat > "$NEG7_SRC" <<'EOF'
+def not_a_theorem : Nat := 1
+#print axioms not_a_theorem
+EOF
+NEG7_THMS="$TMP_DIR/neg7_thms.txt"
+run_elaborated_env_audit "local" "$NEG7_THMS" "$(cat "$NEG7_SRC")" >/dev/null
+NEG7_AXIOMS="$TMP_DIR/neg7_axioms.txt"
+(cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$NEG7_SRC") > "$NEG7_AXIOMS"
+NEG7_ERR="$TMP_DIR/neg7.err"
+if parse_and_check_axioms "full" "$NEG7_THMS" "$NEG7_AXIOMS" 1 >/dev/null 2>"$NEG7_ERR"; then
+  echo "ERROR: negative control 7 failed — def with #print axioms unexpectedly satisfied min_theorems=1" >&2
+  exit 1
+fi
+if ! grep -q "found elaborated=0" "$NEG7_ERR"; then
+  echo "ERROR: negative control 7 failed without expected elaborated=0 diagnostic:" >&2
+  cat "$NEG7_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 7 passed (def with #print axioms rejected when below min_theorems)"
 
 echo "==> All Lean proof verification checks passed!"

@@ -225,6 +225,15 @@ func wantPopulateDictHashes(cond bool) bool {
 	return cond && !columnarDictHashesForceDisable.Load()
 }
 
+// columnarDictCodesU32ForceDisable is a test-only toggle allowing parity tests
+// and A/B benchmarks to compare zero-copy DictCodesU32 against widened int64
+// DictCodes on identical compiled queries.
+var columnarDictCodesU32ForceDisable atomic.Bool
+
+func wantAcceptDictCodesU32() bool {
+	return !columnarDictCodesU32ForceDisable.Load()
+}
+
 // columnarPreFilterStatsHook is an optional test-only observer invoked once
 // per completed columnar scan so unit tests can assert PREWHERE part/granule
 // pruning counts directly without adding overhead to production execution.
@@ -500,11 +509,31 @@ func countColumnarDictFilterMatchesWithLUTs(
 		if isDictPredKind(p0.kind) && !fastPredAlwaysTrue(batch, p0, NullSemanticsSQL) {
 			col0 := &batch.Columns[p0.slotIdx]
 			lut := luts[pi]
-			codes := col0.DictCodes
-			uLutLen := uint64(len(lut))
 			nullable0 := col0.Valid != nil || col0.Missing != nil
 			vis := batch.Visible
 			var cnt int64
+			if codesU32 := col0.DictCodesU32; len(codesU32) == batch.Rows {
+				uLutLen32 := uint32(len(lut))
+				if !nullable0 && vis == nil {
+					for _, c := range codesU32 {
+						if c < uLutLen32 {
+							cnt += int64(lut[c])
+						}
+					}
+					return cnt
+				}
+				for r := 0; r < batch.Rows; r++ {
+					if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+						continue
+					}
+					if c := codesU32[r]; c < uLutLen32 {
+						cnt += int64(lut[c])
+					}
+				}
+				return cnt
+			}
+			codes := col0.DictCodes
+			uLutLen := uint64(len(lut))
 			if !nullable0 && vis == nil {
 				for _, c := range codes {
 					if uint64(c) < uLutLen {
@@ -1096,35 +1125,20 @@ func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSli
 			}
 		case collections.ProjectedColumnString:
 			if col.DictBytes != nil {
-				if rowIdx < len(col.DictCodes) {
-					code := col.DictCodes[rowIdx]
-					if code >= 0 && int(code) < len(col.DictBytes) {
-						dst[ci] = StringBytesValue(col.DictBytes[code])
-					} else {
-						dst[ci] = NullValue()
-					}
+				if code, ok := colDictCodeAt(col, rowIdx); ok && code >= 0 && int(code) < len(col.DictBytes) {
+					dst[ci] = StringBytesValue(col.DictBytes[code])
 				} else {
 					dst[ci] = NullValue()
 				}
 			} else if len(col.DictOffsets) > 1 {
-				if rowIdx < len(col.DictCodes) {
-					code := col.DictCodes[rowIdx]
-					if code >= 0 && int(code)+1 < len(col.DictOffsets) {
-						dst[ci] = StringBytesValue(col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]])
-					} else {
-						dst[ci] = NullValue()
-					}
+				if code, ok := colDictCodeAt(col, rowIdx); ok && code >= 0 && int(code)+1 < len(col.DictOffsets) {
+					dst[ci] = StringBytesValue(col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]])
 				} else {
 					dst[ci] = NullValue()
 				}
 			} else if col.Dict != nil {
-				if rowIdx < len(col.DictCodes) {
-					code := col.DictCodes[rowIdx]
-					if code >= 0 && int(code) < len(col.Dict) {
-						dst[ci] = StringValue(col.Dict[code])
-					} else {
-						dst[ci] = NullValue()
-					}
+				if code, ok := colDictCodeAt(col, rowIdx); ok && code >= 0 && int(code) < len(col.Dict) {
+					dst[ci] = StringValue(col.Dict[code])
 				} else {
 					dst[ci] = NullValue()
 				}
@@ -1913,17 +1927,17 @@ func (cp *CompiledPlan) execColumnarRows(
 						} else if bStr, active := topKBound.StringCutoff(); active {
 							var rejected bool
 							if boundCol.DictBytes != nil {
-								if code := boundCol.DictCodes[r]; code >= 0 && int(code) < len(boundCol.DictBytes) {
+								if code, ok := colDictCodeAt(boundCol, r); ok && code >= 0 && int(code) < len(boundCol.DictBytes) {
 									b := boundCol.DictBytes[code]
 									rejected = (topKBound.Desc && string(b) < bStr) || (!topKBound.Desc && string(b) > bStr)
 								}
 							} else if len(boundCol.DictOffsets) > 1 {
-								if code := boundCol.DictCodes[r]; code >= 0 && int(code)+1 < len(boundCol.DictOffsets) {
+								if code, ok := colDictCodeAt(boundCol, r); ok && code >= 0 && int(code)+1 < len(boundCol.DictOffsets) {
 									b := boundCol.DictArena[boundCol.DictOffsets[code]:boundCol.DictOffsets[code+1]]
 									rejected = (topKBound.Desc && string(b) < bStr) || (!topKBound.Desc && string(b) > bStr)
 								}
 							} else if boundCol.Dict != nil {
-								if code := boundCol.DictCodes[r]; code >= 0 && int(code) < len(boundCol.Dict) {
+								if code, ok := colDictCodeAt(boundCol, r); ok && code >= 0 && int(code) < len(boundCol.Dict) {
 									sv := boundCol.Dict[code]
 									rejected = (topKBound.Desc && sv < bStr) || (!topKBound.Desc && sv > bStr)
 								}

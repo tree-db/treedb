@@ -68,6 +68,7 @@ type ProjectedColumnSlice struct {
 	DictArena     []byte   // contiguous backing bytes for DictBytes when non-nil
 	DictOffsets   []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
 	DictCodes     []int64
+	DictCodesU32  []uint32 // populated instead of DictCodes when AcceptDictCodesU32 is enabled and all codes fit in uint32; callers must never mutate
 	DictAllASCII  bool     // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
 	DictValidUTF8 bool     // true when every dictionary entry is known to be valid UTF-8 (always true when DictAllASCII is true; lazily validated for non-ASCII dictionaries when PopulateDictRuneLens is true)
 	DictImmutable bool     // true ONLY when DictArena and DictOffsets point directly into an immutable columnBlockCachedDict (never worker-reused scratch buffers), guaranteeing callers may retain read-only references to (DictArena, DictOffsets) across batches for the lifetime of the scan without copying string bytes
@@ -246,6 +247,12 @@ type ColumnarBatchScanOptions struct {
 	// dictionary when cached string min/max already proved satisfaction), leaving
 	// its ProjectedColumnSlice value slices nil.
 	FilterOnlyColumns []bool
+	// AcceptDictCodesU32 opts in to receiving dictionary codes for
+	// dictionary-encoded string columns in ProjectedColumnSlice.DictCodesU32
+	// ([]uint32) instead of widening to DictCodes ([]int64) whenever all codes
+	// fit in uint32. Callbacks must treat DictCodesU32 as strictly read-only
+	// and fall back to DictCodes when DictCodesU32 is nil.
+	AcceptDictCodesU32 bool
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
@@ -642,12 +649,12 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	// Resolve filter-only columns eligible for per-part/per-granule decode skipping
 	// when all ZonePredicates referencing them are proven always-true.
 	var (
-		filterOnlyByName             map[string]bool
-		resolvedFilterOnlyZonePreds  [][]int
-		preFilterOnlyZonePreds       [][]int
-		payloadFilterOnlyZonePreds   [][]int
-		unionFilterOnlyZonePreds     [][]int
-		hasSkippableDictCol          bool
+		filterOnlyByName            map[string]bool
+		resolvedFilterOnlyZonePreds [][]int
+		preFilterOnlyZonePreds      [][]int
+		payloadFilterOnlyZonePreds  [][]int
+		unionFilterOnlyZonePreds    [][]int
+		hasSkippableDictCol         bool
 	)
 	if len(opts.FilterOnlyColumns) == len(resolvedNames) && len(opts.ZonePredicates) > 0 {
 		notFilterOnly := make(map[string]bool, len(resolvedNames))
@@ -827,6 +834,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			opts.SkipDictBytesMaterialization,
 			opts.PopulateDictRuneLens,
 			opts.PopulateDictHashes,
+			opts.AcceptDictCodesU32,
 		)
 		return ws, nil
 	}
@@ -1951,6 +1959,11 @@ func resetPooledColumnScratchSlice(cols []typedColumnProjectedColumnScratch) []t
 		} else {
 			c.int64s = c.int64s[:0]
 		}
+		if cap(c.uint32s) > maxPooledProjectedScalarElems*2 {
+			c.uint32s = nil
+		} else {
+			c.uint32s = c.uint32s[:0]
+		}
 		if cap(c.float64s) > maxPooledProjectedScalarElems {
 			c.float64s = nil
 		} else {
@@ -2029,6 +2042,7 @@ func resetPooledBatchScratch(s *typedColumnProjectedBatchScratch) {
 	s.skipDictBytes = false
 	s.populateDictRuneLens = false
 	s.populateDictHashes = false
+	s.acceptDictCodesU32 = false
 	s.batchHasBorrowedSlices = false
 }
 
@@ -2045,6 +2059,7 @@ func acquireProjectedWorkerState(
 	skipDictBytes bool,
 	populateDictRuneLens bool,
 	populateDictHashes bool,
+	acceptDictCodesU32 bool,
 ) *projectedWorkerState {
 	ws := projectedWorkerStatePool.Get().(*projectedWorkerState)
 	ws.rc = rc
@@ -2061,6 +2076,7 @@ func acquireProjectedWorkerState(
 	ws.batchScratch.skipDictBytes = skipDictBytes
 	ws.batchScratch.populateDictRuneLens = populateDictRuneLens
 	ws.batchScratch.populateDictHashes = populateDictHashes
+	ws.batchScratch.acceptDictCodesU32 = acceptDictCodesU32
 	ws.batchScratch.batchHasBorrowedSlices = false
 	if needZCBatch || hasPreFilterGranule {
 		if cap(ws.zcBatch.Columns) < resolvedLen {
@@ -2075,6 +2091,7 @@ func acquireProjectedWorkerState(
 		ws.preBatchScratch.skipDictBytes = skipDictBytes
 		ws.preBatchScratch.populateDictRuneLens = populateDictRuneLens
 		ws.preBatchScratch.populateDictHashes = populateDictHashes
+		ws.preBatchScratch.acceptDictCodesU32 = acceptDictCodesU32
 		ws.preBatchScratch.batchHasBorrowedSlices = false
 		if ws.preScanDst == nil {
 			ws.preScanDst = make(map[string][]int64, preLen)
@@ -2198,6 +2215,9 @@ func sliceProjectedColumnRange(src ProjectedColumnSlice, start, end int) Project
 	if src.DictCodes != nil {
 		dst.DictCodes = src.DictCodes[start:end]
 	}
+	if src.DictCodesU32 != nil {
+		dst.DictCodesU32 = src.DictCodesU32[start:end]
+	}
 	if src.Valid != nil {
 		dst.Valid = src.Valid[start:end]
 	}
@@ -2268,6 +2288,24 @@ func compactProjectedColumnSlice(
 		}
 		scratch.int64s = buf
 		dst.DictCodes = buf
+	}
+	if src.DictCodesU32 != nil {
+		buf := scratch.uint32s
+		if cap(buf) < totalKeptRows {
+			buf = make([]uint32, totalKeptRows)
+		} else {
+			buf = buf[:totalKeptRows]
+		}
+		off := 0
+		for g, keep := range keepGranules {
+			if !keep {
+				continue
+			}
+			start, end := granuleRowOffsets[g], granuleRowOffsets[g+1]
+			off += copy(buf[off:], src.DictCodesU32[start:end])
+		}
+		scratch.uint32s = buf
+		dst.DictCodesU32 = buf
 	}
 	if src.Float64s != nil {
 		buf := scratch.float64s

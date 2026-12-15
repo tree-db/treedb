@@ -415,8 +415,8 @@ func TestW16_CompactPartColAndGranuleScansWithNullsAndPruning(t *testing.T) {
 		"u32":       "int64",
 		"i64":       "int64",
 		"opt_i8":    "int8",
-		"str_small": "int8",
-		"str_med":   "int16",
+		"str_small": "uint32",
+		"str_med":   "uint32",
 	}
 	for _, f := range fields {
 		col := parsed.part.columnPtrByName(f.Name)
@@ -599,35 +599,58 @@ func TestW16_CompactPartColAndGranuleScansWithNullsAndPruning(t *testing.T) {
 
 	// Verify tight-cache PartCol admission: under a 1600-byte cache (maxBytes/2 = 800B),
 	// an 8B/elem estimate for 256 rows (2048B + 288B = 2336B) would be rejected,
-	// but compact string dict codes and narrow int64 columns (256 * 1B + 288B = 544B <= 800B)
-	// MUST be admitted even when cachedBaseZoneMap is nil (production full-scan path).
+	// but narrow int64 columns (256 * 1B + 288B = 544B <= 800B) MUST be admitted
+	// even when cachedBaseZoneMap is nil (production full-scan path). String dict
+	// codes always store as 4B/row uint32s (256 * 4B + 288B = 1312B) for zero-copy
+	// borrowing, so verify string PartCol admission under a 3200B cache (maxBytes/2 = 1600B).
 	parsed.part.cachedBaseZoneMap = nil
 	tightCache := newColumnBlockCache(1600)
 	defer tightCache.Close()
-	tightNames := []string{"i8", "str_small"}
-	tightFields := []TypedStorageField{fields[0], fields[6]}
+	tightNames := []string{"i8"}
+	tightFields := []TypedStorageField{fields[0]}
 	var tightScratch typedColumnProjectedBatchScratch
-	tightScratch.skipStringDict = true
-	tightScratch.skipDictBytes = true
 	tightBatch := ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount, Columns: make([]ProjectedColumnSlice, len(tightNames))}
 	if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(
 		parsed.part, tightNames, tightFields, make(map[string][]int64), new([]string), nil, &tightBatch, tightCache, pk, true, &tightScratch,
 	); err != nil {
-		t.Fatalf("tight cache decode i8+str_small: %v", err)
+		t.Fatalf("tight cache decode i8: %v", err)
 	}
 	tightPart := tightCache.internPartKey(pk)
 	tightHash := hashColumnBlockPartPrefix(tightPart)
-	for _, colName := range tightNames {
-		tightColID := tightCache.internCol(parsed.part.columnPtrByName(colName).Definition.Name)
-		if pe, ok := tightCache.peekPartColCompactWithPartHash(tightHash, columnBlockCompactKey{
-			part:  tightPart,
-			colID: tightColID,
-			kind:  columnBlockCacheKindPartCol,
-		}); !ok || pe == nil {
-			t.Fatalf("expected compact %s PartCol to be admitted under tight 1600B cache with cachedBaseZoneMap=nil", colName)
-		} else {
-			assertSingleIntSlice(t, pe, "int8")
-		}
+	tightColID := tightCache.internCol(parsed.part.columnPtrByName("i8").Definition.Name)
+	if pe, ok := tightCache.peekPartColCompactWithPartHash(tightHash, columnBlockCompactKey{
+		part:  tightPart,
+		colID: tightColID,
+		kind:  columnBlockCacheKindPartCol,
+	}); !ok || pe == nil {
+		t.Fatalf("expected compact i8 PartCol to be admitted under tight 1600B cache with cachedBaseZoneMap=nil")
+	} else {
+		assertSingleIntSlice(t, pe, "int8")
+	}
+	strTightCache := newColumnBlockCache(3200)
+	defer strTightCache.Close()
+	strNames := []string{"str_small"}
+	strFields := []TypedStorageField{fields[6]}
+	var strScratch typedColumnProjectedBatchScratch
+	strScratch.skipStringDict = true
+	strScratch.skipDictBytes = true
+	strBatch := ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount, Columns: make([]ProjectedColumnSlice, len(strNames))}
+	if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(
+		parsed.part, strNames, strFields, make(map[string][]int64), new([]string), nil, &strBatch, strTightCache, pk, true, &strScratch,
+	); err != nil {
+		t.Fatalf("tight cache decode str_small: %v", err)
+	}
+	strPart := strTightCache.internPartKey(pk)
+	strHash := hashColumnBlockPartPrefix(strPart)
+	strColID := strTightCache.internCol(parsed.part.columnPtrByName("str_small").Definition.Name)
+	if pe, ok := strTightCache.peekPartColCompactWithPartHash(strHash, columnBlockCompactKey{
+		part:  strPart,
+		colID: strColID,
+		kind:  columnBlockCacheKindPartCol,
+	}); !ok || pe == nil {
+		t.Fatalf("expected uint32 str_small PartCol to be admitted under 3200B cache")
+	} else {
+		assertSingleIntSlice(t, pe, "uint32")
 	}
 }
 

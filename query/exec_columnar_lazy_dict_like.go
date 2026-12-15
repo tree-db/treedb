@@ -419,10 +419,34 @@ func (c *columnarLazyDictLikeCache) evalFilter(
 }
 
 func filterMatchedByEagerDictLUT(col *collections.ProjectedColumnSlice, lut []uint8, matched []int) []int {
-	codes := col.DictCodes
 	uLutLen := uint64(len(lut))
 	nullable := col.Valid != nil || col.Missing != nil
 	w := 0
+	if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
+		uLutLen32 := uint32(len(lut))
+		if !nullable {
+			for _, r := range matched {
+				c := codesU32[r]
+				if c < uLutLen32 && lut[c] != 0 {
+					matched[w] = r
+					w++
+				}
+			}
+		} else {
+			for _, r := range matched {
+				if columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
+				c := codesU32[r]
+				if c < uLutLen32 && lut[c] != 0 {
+					matched[w] = r
+					w++
+				}
+			}
+		}
+		return matched[:w]
+	}
+	codes := col.DictCodes
 	if !nullable {
 		for _, r := range matched {
 			c := codes[r]
@@ -456,6 +480,9 @@ func filterMatchedByLazyDictLike(
 	lut []uint8,
 	matched []int,
 ) ([]int, int) {
+	if codesU32 := col.DictCodesU32; len(codesU32) > 0 {
+		return filterMatchedByLazyDictLikeU32(col, codesU32, p, lut, matched)
+	}
 	codes := col.DictCodes
 	dLen := len(lut)
 	uLen := uint64(dLen)
@@ -542,6 +569,151 @@ func filterMatchedByLazyDictLike(
 		}
 		c := codes[r]
 		if uint64(c) >= uLen {
+			continue
+		}
+		st := lut[c]
+		if st == lazyDictStateUntested {
+			var b []byte
+			if hasOffsets {
+				b = arena[offs[c]:offs[c+1]]
+			} else if hasDictBytes {
+				b = dictBytes[c]
+			} else {
+				s := dictStrs[c]
+				if len(s) > 0 {
+					b = unsafe.Slice(unsafe.StringData(s), len(s))
+				}
+			}
+			var m bool
+			if p.kind == colPredDictMultiLike {
+				if p.ac != nil && len(p.ac.nodes) > 0 {
+					nodes := p.ac.nodes
+					state := int32(0)
+					m = nodes[0].match
+					for i := 0; i < len(b) && !m; i++ {
+						state = nodes[state].next[b[i]]
+						if nodes[state].match {
+							m = true
+						}
+					}
+				} else {
+					for _, needle := range p.acNeedles {
+						if bytes.Contains(b, needle) {
+							m = true
+							break
+						}
+					}
+				}
+				if p.negated {
+					m = !m
+				}
+			} else {
+				m = evalDictLikeEntry(b, p)
+			}
+			tested++
+			if m {
+				lut[c] = lazyDictStateTrue
+				matched[w] = r
+				w++
+			} else {
+				lut[c] = lazyDictStateFalse
+			}
+		} else if st == lazyDictStateTrue {
+			matched[w] = r
+			w++
+		}
+	}
+	return matched[:w], tested
+}
+
+func filterMatchedByLazyDictLikeU32(
+	col *collections.ProjectedColumnSlice,
+	codes []uint32,
+	p *columnarFastPred,
+	lut []uint8,
+	matched []int,
+) ([]int, int) {
+	dLen := len(lut)
+	uLen := uint32(dLen)
+	nullable := col.Valid != nil || col.Missing != nil
+	w := 0
+	tested := 0
+
+	if p.kind == colPredDictLike && !p.caseInsensitive && p.likeFast == likeFastContains && len(col.DictOffsets) == dLen+1 {
+		arena := col.DictArena
+		offs := col.DictOffsets
+		needle := p.likeNeedle
+		neg := p.negated
+		if !nullable {
+			for _, r := range matched {
+				c := codes[r]
+				if c >= uLen {
+					continue
+				}
+				st := lut[c]
+				if st == lazyDictStateUntested {
+					m := bytes.Contains(arena[offs[c]:offs[c+1]], needle)
+					if neg {
+						m = !m
+					}
+					tested++
+					if m {
+						lut[c] = lazyDictStateTrue
+						matched[w] = r
+						w++
+					} else {
+						lut[c] = lazyDictStateFalse
+					}
+				} else if st == lazyDictStateTrue {
+					matched[w] = r
+					w++
+				}
+			}
+			return matched[:w], tested
+		}
+		for _, r := range matched {
+			if columnarRowIsNullOrMissing(col, r) {
+				continue
+			}
+			c := codes[r]
+			if c >= uLen {
+				continue
+			}
+			st := lut[c]
+			if st == lazyDictStateUntested {
+				m := bytes.Contains(arena[offs[c]:offs[c+1]], needle)
+				if neg {
+					m = !m
+				}
+				tested++
+				if m {
+					lut[c] = lazyDictStateTrue
+					matched[w] = r
+					w++
+				} else {
+					lut[c] = lazyDictStateFalse
+				}
+			} else if st == lazyDictStateTrue {
+				matched[w] = r
+				w++
+			}
+		}
+		return matched[:w], tested
+	}
+
+	hasOffsets := len(col.DictOffsets) == dLen+1
+	hasDictBytes := col.DictBytes != nil
+	arena := col.DictArena
+	offs := col.DictOffsets
+	dictBytes := col.DictBytes
+	dictStrs := col.Dict
+
+	for _, r := range matched {
+		if nullable && columnarRowIsNullOrMissing(col, r) {
+			continue
+		}
+		c := codes[r]
+		if c >= uLen {
 			continue
 		}
 		st := lut[c]

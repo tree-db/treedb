@@ -11256,7 +11256,7 @@ func stringColReady(c *collections.ProjectedColumnSlice, n int) bool {
 		return false
 	}
 	if c.DictBytes != nil || len(c.DictOffsets) > 1 || c.Dict != nil {
-		return len(c.DictCodes) == n
+		return len(c.DictCodesU32) == n || len(c.DictCodes) == n
 	}
 	return len(c.Strings) == n
 }
@@ -11266,6 +11266,7 @@ type radixHoistedIntKey struct {
 	valid          []bool
 	missing        []bool
 	dictCodes      []int64
+	dictCodesU32   []uint32
 	lutVals        []int64
 	lutNulls       []uint8
 	strings        []string
@@ -11292,6 +11293,7 @@ func hoistRadixIntKey(
 		valid:          c.Valid,
 		missing:        c.Missing,
 		dictCodes:      c.DictCodes,
+		dictCodesU32:   c.DictCodesU32,
 		lutVals:        lutVals,
 		lutNulls:       lutNulls,
 		strings:        c.Strings,
@@ -11321,7 +11323,12 @@ func (k *radixHoistedIntKey) readSlow(r int) (int64, bool) {
 		return k.int64s[r], false
 	}
 	if k.hasLUT {
-		code := k.dictCodes[r]
+		var code int64
+		if k.dictCodesU32 != nil {
+			code = int64(k.dictCodesU32[r])
+		} else {
+			code = k.dictCodes[r]
+		}
 		if uint64(code) >= uint64(len(k.lutVals)) || k.lutNulls[code] != 0 {
 			return 0, true
 		}
@@ -11350,17 +11357,18 @@ func (k *radixHoistedIntKey) readSlow(r int) (int64, bool) {
 }
 
 type radixHoistedStrKey struct {
-	dictBytes   [][]byte
-	dictArena   []byte
-	dictOffsets []uint32
-	dict        []string
-	dictCodes   []int64
-	dictHashes  []uint64
-	strings     []string
-	valid       []bool
-	missing     []bool
-	hasNull     bool
-	kind        uint8 // 0 = DictBytes, 1 = FlatDict (DictArena+DictOffsets), 2 = Dict, 3 = Strings
+	dictBytes    [][]byte
+	dictArena    []byte
+	dictOffsets  []uint32
+	dict         []string
+	dictCodes    []int64
+	dictCodesU32 []uint32
+	dictHashes   []uint64
+	strings      []string
+	valid        []bool
+	missing      []bool
+	hasNull      bool
+	kind         uint8 // 0 = DictBytes, 1 = FlatDict (DictArena+DictOffsets), 2 = Dict, 3 = Strings
 }
 
 func hoistRadixStrKey(c *collections.ProjectedColumnSlice) radixHoistedStrKey {
@@ -11375,17 +11383,18 @@ func hoistRadixStrKey(c *collections.ProjectedColumnSlice) radixHoistedStrKey {
 		kind = 3
 	}
 	return radixHoistedStrKey{
-		dictBytes:   c.DictBytes,
-		dictArena:   c.DictArena,
-		dictOffsets: c.DictOffsets,
-		dict:        c.Dict,
-		dictCodes:   c.DictCodes,
-		dictHashes:  c.DictHashes,
-		strings:     c.Strings,
-		valid:       c.Valid,
-		missing:     c.Missing,
-		hasNull:     c.Valid != nil || c.Missing != nil,
-		kind:        kind,
+		dictBytes:    c.DictBytes,
+		dictArena:    c.DictArena,
+		dictOffsets:  c.DictOffsets,
+		dict:         c.Dict,
+		dictCodes:    c.DictCodes,
+		dictCodesU32: c.DictCodesU32,
+		dictHashes:   c.DictHashes,
+		strings:      c.Strings,
+		valid:        c.Valid,
+		missing:      c.Missing,
+		hasNull:      c.Valid != nil || c.Missing != nil,
+		kind:         kind,
 	}
 }
 
@@ -11395,7 +11404,12 @@ func (s *radixHoistedStrKey) read(r int) (strBytes []byte, strVal string, useStr
 	}
 	switch s.kind {
 	case 0:
-		code := s.dictCodes[r]
+		var code int64
+		if s.dictCodesU32 != nil {
+			code = int64(s.dictCodesU32[r])
+		} else {
+			code = s.dictCodes[r]
+		}
 		if uint64(code) >= uint64(len(s.dictBytes)) {
 			return nil, "", false, 0, false, true
 		}
@@ -11404,7 +11418,12 @@ func (s *radixHoistedStrKey) read(r int) (strBytes []byte, strVal string, useStr
 		}
 		return s.dictBytes[code], "", false, 0, false, false
 	case 1:
-		code := s.dictCodes[r]
+		var code int64
+		if s.dictCodesU32 != nil {
+			code = int64(s.dictCodesU32[r])
+		} else {
+			code = s.dictCodes[r]
+		}
 		if uint64(code) >= uint64(len(s.dictOffsets)-1) {
 			return nil, "", false, 0, false, true
 		}
@@ -11413,7 +11432,12 @@ func (s *radixHoistedStrKey) read(r int) (strBytes []byte, strVal string, useStr
 		}
 		return s.dictArena[s.dictOffsets[code]:s.dictOffsets[code+1]], "", false, 0, false, false
 	case 2:
-		code := s.dictCodes[r]
+		var code int64
+		if s.dictCodesU32 != nil {
+			code = int64(s.dictCodesU32[r])
+		} else {
+			code = s.dictCodes[r]
+		}
 		if uint64(code) >= uint64(len(s.dict)) {
 			return nil, "", false, 0, false, true
 		}
@@ -11962,9 +11986,9 @@ func (cp *CompiledPlan) tryLocalPreAggDenseFlatI64(
 // tryLocalPreAggDenseLUTFlatI64 is the dictionary-LUT counterpart of
 // tryLocalPreAggDenseFlatI64 for single-key EXTRACT/DATE_TRUNC + COUNT(*)
 // queries over non-null dictionary-encoded timestamp columns (e.g. ClickBench Q42).
-func (cp *CompiledPlan) tryLocalPreAggDenseLUTFlatI64(
+func tryLocalPreAggDenseLUTFlatI64[C ~int64 | ~uint32](
 	ctx context.Context,
-	codes []int64,
+	codes []C,
 	lutVals []int64,
 	batchRows int,
 	w *radixPhase1Worker,
@@ -12214,10 +12238,10 @@ func (w *radixPhase1Worker) handleDictPreAggNewKey(
 	return false, nil
 }
 
-func (cp *CompiledPlan) tryLocalPreAggDenseI64DictCountStar(
+func tryLocalPreAggDenseI64DictCountStar[C ~int64 | ~uint32](
 	ctx context.Context,
 	k0s []int64,
-	strCodes []int64,
+	strCodes []C,
 	sc *collections.ProjectedColumnSlice,
 	uDict uint32,
 	batchRows int,
@@ -12240,7 +12264,7 @@ func (cp *CompiledPlan) tryLocalPreAggDenseI64DictCountStar(
 	}
 	lp := w.localPreAgg
 
-	flushRun := func(pk0, pCode, runCnt int64) (bool, error) {
+	flushRun := func(pk0 int64, pCode C, runCnt int64) (bool, error) {
 		var code uint32
 		var nm uint8
 		if uc := uint32(pCode); uc < uDict {
@@ -12261,7 +12285,8 @@ func (cp *CompiledPlan) tryLocalPreAggDenseI64DictCountStar(
 		return false, nil
 	}
 
-	var prevK0, prevCode int64
+	var prevK0 int64
+	var prevCode C
 	var runCount int64 = 1
 
 	if filtered {
@@ -12674,6 +12699,7 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	}
 	var sc *collections.ProjectedColumnSlice
 	var strCodes []int64
+	var strCodesU32 []uint32
 	var scValid, scMissing []bool
 	var strNullable bool
 	var uDict uint32
@@ -12685,6 +12711,7 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 			return false, 0, matched, nil
 		}
 		strCodes = sc.DictCodes
+		strCodesU32 = sc.DictCodesU32
 		scValid = sc.Valid
 		scMissing = sc.Missing
 		strNullable = scValid != nil || scMissing != nil
@@ -12727,15 +12754,21 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 	}
 	if useFlatI64 && hasExtLUT[0] && batch.Visible == nil {
 		kc := &batch.Columns[plan.intKeys[0].colSlot]
-		if kc.Valid == nil && kc.Missing == nil && (filtered || len(kc.DictCodes) >= batch.Rows) &&
+		if kc.Valid == nil && kc.Missing == nil && (filtered || len(kc.DictCodesU32) >= batch.Rows || len(kc.DictCodes) >= batch.Rows) &&
 			len(w.extractVals[0]) > 0 && bytes.IndexByte(w.extractNull[0], 1) < 0 {
-			return cp.tryLocalPreAggDenseLUTFlatI64(ctx, kc.DictCodes, w.extractVals[0], batch.Rows, w, store, shift, filtered, matched)
+			if len(kc.DictCodesU32) >= batch.Rows || (filtered && len(kc.DictCodesU32) > 0) {
+				return tryLocalPreAggDenseLUTFlatI64(ctx, kc.DictCodesU32, w.extractVals[0], batch.Rows, w, store, shift, filtered, matched)
+			}
+			return tryLocalPreAggDenseLUTFlatI64(ctx, kc.DictCodes, w.extractVals[0], batch.Rows, w, store, shift, filtered, matched)
 		}
 	}
 	if plan.shape == radixShapeInt64String && plan.countStarOnly && !plan.intKeys[0].isComputed() && batch.Visible == nil && !strNullable {
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
-		if c0.Valid == nil && c0.Missing == nil && (filtered || (len(c0.Int64s) >= batch.Rows && len(strCodes) >= batch.Rows)) {
-			return cp.tryLocalPreAggDenseI64DictCountStar(ctx, c0.Int64s, strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+		if c0.Valid == nil && c0.Missing == nil && (filtered || (len(c0.Int64s) >= batch.Rows && (len(strCodesU32) >= batch.Rows || len(strCodes) >= batch.Rows))) {
+			if len(strCodesU32) >= batch.Rows || (filtered && len(strCodesU32) > 0) {
+				return tryLocalPreAggDenseI64DictCountStar(ctx, c0.Int64s, strCodesU32, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
+			}
+			return tryLocalPreAggDenseI64DictCountStar(ctx, c0.Int64s, strCodes, sc, uDict, batch.Rows, w, store, shift, perWorkerPreAggBudget, filtered, matched)
 		}
 	}
 	if plan.shape == radixShapeInt64Pair && !plan.intKeys[0].isComputed() && !plan.intKeys[1].isComputed() && batch.Visible == nil {
@@ -12858,6 +12891,12 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 			var code uint32
 			if strNullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
 				nm |= 2
+			} else if strCodesU32 != nil {
+				if uc := strCodesU32[r]; uc < uDict {
+					code = uc
+				} else {
+					nm |= 2
+				}
 			} else if uc := uint32(strCodes[r]); uc < uDict {
 				code = uc
 			} else {
@@ -12879,6 +12918,12 @@ func (cp *CompiledPlan) tryLocalPreAggBatch(
 			var code uint32
 			if strNullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
 				nm |= 4
+			} else if strCodesU32 != nil {
+				if uc := strCodesU32[r]; uc < uDict {
+					code = uc
+				} else {
+					nm |= 4
+				}
 			} else if uc := uint32(strCodes[r]); uc < uDict {
 				code = uc
 			} else {
@@ -13067,7 +13112,6 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				maxDictBytes = perWorkerPreAggBudget
 			}
 			if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
-				codes := sc.DictCodes
 				var nullCnt int64
 				scValid := sc.Valid
 				scMissing := sc.Missing
@@ -13085,86 +13129,10 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					}
 					dc := w.dictCounts
 					active := w.dictActive[:0]
-					if !nullable {
-						if len(matched) > 0 {
-							prevCode := codes[matched[0]]
-							var run int64 = 1
-							for _, r := range matched[1:] {
-								c := codes[r]
-								if c == prevCode {
-									run++
-									continue
-								}
-								if uc := uint32(prevCode); uc < uDict {
-									if gen[uc] != curGen {
-										gen[uc] = curGen
-										dc[uc] = run
-										active = append(active, uc)
-									} else {
-										dc[uc] += run
-									}
-								} else {
-									nullCnt += run
-								}
-								prevCode = c
-								run = 1
-							}
-							if uc := uint32(prevCode); uc < uDict {
-								if gen[uc] != curGen {
-									gen[uc] = curGen
-									dc[uc] = run
-									active = append(active, uc)
-								} else {
-									dc[uc] += run
-								}
-							} else {
-								nullCnt += run
-							}
-						}
+					if codesU32 := sc.DictCodesU32; len(codesU32) == batch.Rows {
+						active, nullCnt = radixDictPreAggCountSparse(codesU32, scValid, scMissing, nullable, uDict, curGen, gen, dc, active, matched)
 					} else {
-						var prevCode int64
-						var run int64
-						hasRun := false
-						for _, r := range matched {
-							if (scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r]) {
-								nullCnt++
-								continue
-							}
-							c := codes[r]
-							if hasRun && c == prevCode {
-								run++
-								continue
-							}
-							if hasRun {
-								if uc := uint32(prevCode); uc < uDict {
-									if gen[uc] != curGen {
-										gen[uc] = curGen
-										dc[uc] = run
-										active = append(active, uc)
-									} else {
-										dc[uc] += run
-									}
-								} else {
-									nullCnt += run
-								}
-							}
-							prevCode = c
-							run = 1
-							hasRun = true
-						}
-						if hasRun {
-							if uc := uint32(prevCode); uc < uDict {
-								if gen[uc] != curGen {
-									gen[uc] = curGen
-									dc[uc] = run
-									active = append(active, uc)
-								} else {
-									dc[uc] += run
-								}
-							} else {
-								nullCnt += run
-							}
-						}
+						active, nullCnt = radixDictPreAggCountSparse(sc.DictCodes, scValid, scMissing, nullable, uDict, curGen, gen, dc, active, matched)
 					}
 					w.dictActive = active[:0]
 					dictBytes := sc.DictBytes
@@ -13308,127 +13276,10 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						clear(w.dictCounts)
 					}
 					dc := w.dictCounts
-					if filtered {
-						if !nullable {
-							if len(matched) > 0 {
-								prevCode := codes[matched[0]]
-								var run int64 = 1
-								for _, r := range matched[1:] {
-									c := codes[r]
-									if c == prevCode {
-										run++
-										continue
-									}
-									if uc := uint32(prevCode); uc < uDict {
-										dc[uc] += run
-									} else {
-										nullCnt += run
-									}
-									prevCode = c
-									run = 1
-								}
-								if uc := uint32(prevCode); uc < uDict {
-									dc[uc] += run
-								} else {
-									nullCnt += run
-								}
-							}
-						} else {
-							var prevCode int64
-							var run int64
-							hasRun := false
-							for _, r := range matched {
-								if (scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r]) {
-									nullCnt++
-									continue
-								}
-								c := codes[r]
-								if hasRun && c == prevCode {
-									run++
-									continue
-								}
-								if hasRun {
-									if uc := uint32(prevCode); uc < uDict {
-										dc[uc] += run
-									} else {
-										nullCnt += run
-									}
-								}
-								prevCode = c
-								run = 1
-								hasRun = true
-							}
-							if hasRun {
-								if uc := uint32(prevCode); uc < uDict {
-									dc[uc] += run
-								} else {
-									nullCnt += run
-								}
-							}
-						}
+					if codesU32 := sc.DictCodesU32; len(codesU32) == batch.Rows {
+						nullCnt = radixDictPreAggCountDense(codesU32, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, dc)
 					} else {
-						vis := batch.Visible
-						if !nullable && vis == nil {
-							if len(codes) > 0 {
-								prevCode := codes[0]
-								var run int64 = 1
-								for _, c := range codes[1:] {
-									if c == prevCode {
-										run++
-										continue
-									}
-									if uc := uint32(prevCode); uc < uDict {
-										dc[uc] += run
-									} else if dictFilterLUT == nil {
-										nullCnt += run
-									}
-									prevCode = c
-									run = 1
-								}
-								if uc := uint32(prevCode); uc < uDict {
-									dc[uc] += run
-								} else if dictFilterLUT == nil {
-									nullCnt += run
-								}
-							}
-						} else {
-							var prevCode int64
-							var run int64
-							hasRun := false
-							for r := 0; r < batch.Rows; r++ {
-								if vis != nil && !vis[r] {
-									continue
-								}
-								if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
-									if dictFilterLUT == nil {
-										nullCnt++
-									}
-									continue
-								}
-								c := codes[r]
-								if hasRun && c == prevCode {
-									run++
-									continue
-								}
-								if hasRun {
-									if uc := uint32(prevCode); uc < uDict {
-										dc[uc] += run
-									} else if dictFilterLUT == nil {
-										nullCnt += run
-									}
-								}
-								prevCode = c
-								run = 1
-								hasRun = true
-							}
-							if hasRun {
-								if uc := uint32(prevCode); uc < uDict {
-									dc[uc] += run
-								} else if dictFilterLUT == nil {
-									nullCnt += run
-								}
-							}
-						}
+						nullCnt = radixDictPreAggCountDense(sc.DictCodes, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, dc)
 					}
 
 					// Emit active dictionary entries into partition buffers.
@@ -13721,7 +13572,6 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				}
 				nullSeen := false
 
-				codes := sc.DictCodes
 				scValid := sc.Valid
 				scMissing := sc.Missing
 				nullable := scValid != nil || scMissing != nil
@@ -13729,115 +13579,14 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				sem := cp.opts.NullSemantics
 				aggs := plan.aggs
 
-				if filtered {
-					for i, r := range matched {
-						if i&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-						if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
-							nullSeen = true
-							accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
-							continue
-						}
-						uc := uint32(codes[r])
-						if uc >= uDict {
-							nullSeen = true
-							accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
-							continue
-						}
-						base := int(uc) * numAggs
-						dst := dictAggs[base : base+numAggs]
-						if gen[uc] != curGen {
-							gen[uc] = curGen
-							clear(dst)
-							active = append(active, uc)
-						}
-						accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
-					}
-				} else if dictFilterLUT != nil {
-					vis := batch.Visible
-					for r := 0; r < batch.Rows; r++ {
-						if r&4095 == 0 {
-							if err := ctx.Err(); err != nil {
-								return err
-							}
-						}
-						if vis != nil && !vis[r] {
-							continue
-						}
-						if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
-							continue
-						}
-						uc := uint32(codes[r])
-						if uc >= uDict || dictFilterLUT[uc] == 0 {
-							continue
-						}
-						base := int(uc) * numAggs
-						dst := dictAggs[base : base+numAggs]
-						if gen[uc] != curGen {
-							gen[uc] = curGen
-							clear(dst)
-							active = append(active, uc)
-						}
-						accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
-					}
+				var accErr error
+				if codesU32 := sc.DictCodesU32; len(codesU32) == batch.Rows {
+					active, nullSeen, accErr = radixDictPreAggAccumAggs(ctx, codesU32, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, curGen, gen, dictAggs, numAggs, aggs, hAggs, sem, active, nullAggs)
 				} else {
-					vis := batch.Visible
-					if !nullable && vis == nil {
-						for r := 0; r < batch.Rows; r++ {
-							if r&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-							uc := uint32(codes[r])
-							if uc >= uDict {
-								nullSeen = true
-								accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
-								continue
-							}
-							base := int(uc) * numAggs
-							dst := dictAggs[base : base+numAggs]
-							if gen[uc] != curGen {
-								gen[uc] = curGen
-								clear(dst)
-								active = append(active, uc)
-							}
-							accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
-						}
-					} else {
-						for r := 0; r < batch.Rows; r++ {
-							if r&4095 == 0 {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
-							}
-							if vis != nil && !vis[r] {
-								continue
-							}
-							if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
-								nullSeen = true
-								accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
-								continue
-							}
-							uc := uint32(codes[r])
-							if uc >= uDict {
-								nullSeen = true
-								accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
-								continue
-							}
-							base := int(uc) * numAggs
-							dst := dictAggs[base : base+numAggs]
-							if gen[uc] != curGen {
-								gen[uc] = curGen
-								clear(dst)
-								active = append(active, uc)
-							}
-							accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
-						}
-					}
+					active, nullSeen, accErr = radixDictPreAggAccumAggs(ctx, sc.DictCodes, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, curGen, gen, dictAggs, numAggs, aggs, hAggs, sem, active, nullAggs)
+				}
+				if accErr != nil {
+					return accErr
 				}
 				w.dictActive = active[:0]
 				bufs := w.bufs
@@ -13959,62 +13708,15 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				gen := w.dictGen
 				active := w.dictActive[:0]
 				nullSeen := false
-				codes := sc.DictCodes
 				scValid := sc.Valid
 				scMissing := sc.Missing
 				nullable := scValid != nil || scMissing != nil
 				uDict := uint32(dictLen)
 
-				if filtered {
-					for _, r := range matched {
-						if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
-							nullSeen = true
-							continue
-						}
-						if uc := uint32(codes[r]); uc < uDict {
-							if gen[uc] != curGen {
-								gen[uc] = curGen
-								active = append(active, uc)
-							}
-						} else {
-							nullSeen = true
-						}
-					}
-				} else if dictFilterLUT != nil {
-					vis := batch.Visible
-					for r := 0; r < batch.Rows; r++ {
-						if vis != nil && !vis[r] {
-							continue
-						}
-						if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
-							continue
-						}
-						if uc := uint32(codes[r]); uc < uDict && dictFilterLUT[uc] != 0 {
-							if gen[uc] != curGen {
-								gen[uc] = curGen
-								active = append(active, uc)
-							}
-						}
-					}
+				if codesU32 := sc.DictCodesU32; len(codesU32) == batch.Rows {
+					active, nullSeen = radixDictPreAggMarkDistinct(codesU32, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, curGen, gen, active)
 				} else {
-					vis := batch.Visible
-					for r := 0; r < batch.Rows; r++ {
-						if vis != nil && !vis[r] {
-							continue
-						}
-						if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
-							nullSeen = true
-							continue
-						}
-						if uc := uint32(codes[r]); uc < uDict {
-							if gen[uc] != curGen {
-								gen[uc] = curGen
-								active = append(active, uc)
-							}
-						} else {
-							nullSeen = true
-						}
-					}
+					active, nullSeen = radixDictPreAggMarkDistinct(sc.DictCodes, scValid, scMissing, nullable, uDict, batch.Rows, batch.Visible, filtered, matched, dictFilterLUT, curGen, gen, active)
 				}
 				w.dictActive = active[:0]
 				bufs := w.bufs
@@ -15111,6 +14813,28 @@ func scatterDenseI64Str(
 	filtered bool,
 	matched []int,
 ) error {
+	if codesU32 := sc.DictCodesU32; len(codesU32) >= batchRows || (filtered && len(codesU32) > 0) {
+		return scatterDenseI64StrCodes(ctx, w, store, shift, partLimit, budget, preFlag, k0s, codesU32, sc, startRow, batchRows, filtered, matched)
+	}
+	return scatterDenseI64StrCodes(ctx, w, store, shift, partLimit, budget, preFlag, k0s, sc.DictCodes, sc, startRow, batchRows, filtered, matched)
+}
+
+func scatterDenseI64StrCodes[C ~int64 | ~uint32](
+	ctx context.Context,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	partLimit int,
+	budget int64,
+	preFlag byte,
+	k0s []int64,
+	codes []C,
+	sc *collections.ProjectedColumnSlice,
+	startRow int,
+	batchRows int,
+	filtered bool,
+	matched []int,
+) error {
 	iterStart := startRow
 	iterEnd := batchRows
 	if filtered {
@@ -15120,7 +14844,6 @@ func scatterDenseI64Str(
 	if iterStart >= iterEnd {
 		return nil
 	}
-	codes := sc.DictCodes
 	dictBytes := sc.DictBytes
 	dictArena := sc.DictArena
 	dictOffsets := sc.DictOffsets
@@ -15153,7 +14876,7 @@ func scatterDenseI64Str(
 			refHashes := sc.DictHashes[:uFlat]
 			emptyCode, emptyExact := findRadixDictEmptyCode(sc)
 			refBase := uint64(refID) << 32
-			emitDictRefRun := func(k0, rawCode, runCnt int64) error {
+			emitDictRefRun := func(k0 int64, rawCode C, runCnt int64) error {
 				uc := uint32(rawCode)
 				if uc < uFlat {
 					strHash := refHashes[uc]
@@ -15339,7 +15062,7 @@ func scatterDenseI64Str(
 	}
 
 	if useFlat {
-		emitFlatRun := func(k0, rawCode, runCnt int64) error {
+		emitFlatRun := func(k0 int64, rawCode C, runCnt int64) error {
 			uc := uint32(rawCode)
 			if uc < uDict {
 				sStart := dictOffsets[uc]
@@ -15507,7 +15230,7 @@ func scatterDenseI64Str(
 		return nil
 	}
 
-	emitBytesRun := func(k0, rawCode, runCnt int64) error {
+	emitBytesRun := func(k0 int64, rawCode C, runCnt int64) error {
 		uc := uint32(rawCode)
 		if uc < uDict {
 			sb := dictBytes[uc]
@@ -15661,8 +15384,39 @@ func scatterDenseI64I64Str(
 	filtered bool,
 	matched []int,
 ) error {
+	k1U32 := k1IsLUT && (len(c1.DictCodesU32) >= batchRows || (filtered && len(c1.DictCodesU32) > 0))
+	strU32 := len(sc.DictCodesU32) >= batchRows || (filtered && len(sc.DictCodesU32) > 0)
+	switch {
+	case k1U32 && strU32:
+		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodesU32, k1IsLUT, sc, sc.DictCodesU32, startRow, batchRows, filtered, matched)
+	case strU32:
+		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodes, k1IsLUT, sc, sc.DictCodesU32, startRow, batchRows, filtered, matched)
+	case k1U32:
+		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodesU32, k1IsLUT, sc, sc.DictCodes, startRow, batchRows, filtered, matched)
+	default:
+		return scatterDenseI64I64StrCodes(ctx, w, store, shift, partLimit, budget, k0s, c1, c1.DictCodes, k1IsLUT, sc, sc.DictCodes, startRow, batchRows, filtered, matched)
+	}
+}
+
+func scatterDenseI64I64StrCodes[C1, C2 ~int64 | ~uint32](
+	ctx context.Context,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	partLimit int,
+	budget int64,
+	k0s []int64,
+	c1 *collections.ProjectedColumnSlice,
+	k1Codes []C1,
+	k1IsLUT bool,
+	sc *collections.ProjectedColumnSlice,
+	strCodes []C2,
+	startRow int,
+	batchRows int,
+	filtered bool,
+	matched []int,
+) error {
 	k1s := c1.Int64s
-	k1Codes := c1.DictCodes
 	lutVals := w.extractVals[1]
 	lutNulls := w.extractNull[1]
 	uLut := uint32(len(lutVals))
@@ -15675,7 +15429,6 @@ func scatterDenseI64I64Str(
 			}
 		}
 	}
-	strCodes := sc.DictCodes
 	dictBytes := sc.DictBytes
 	dictArena := sc.DictArena
 	dictOffsets := sc.DictOffsets
@@ -16795,6 +16548,7 @@ func (cp *CompiledPlan) execRadixGroupByPass(
 		SkipDictBytesMaterialization:  true,
 		PopulateDictHashes:            wantPopulateDictHashes(plan.hasStrKey),
 		ZeroCopyGranules:              useZeroCopyGranules,
+		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preCols,
 	}
 	if useLeadingKeySample {
@@ -17683,4 +17437,445 @@ func recordRadixTelemetry(numParts int, store *radixSpillStore, recSplits, l2Sub
 			usedRadix:       true,
 		})
 	}
+}
+
+func radixDictPreAggCountSparse[C ~int64 | ~uint32](
+	codes []C,
+	scValid []bool,
+	scMissing []bool,
+	nullable bool,
+	uDict uint32,
+	curGen uint32,
+	gen []uint32,
+	dc []int64,
+	active []uint32,
+	matched []int,
+) ([]uint32, int64) {
+	var nullCnt int64
+	if !nullable {
+		if len(matched) > 0 {
+			prevCode := codes[matched[0]]
+			var run int64 = 1
+			for _, r := range matched[1:] {
+				c := codes[r]
+				if c == prevCode {
+					run++
+					continue
+				}
+				if uc := uint32(prevCode); uc < uDict {
+					if gen[uc] != curGen {
+						gen[uc] = curGen
+						dc[uc] = run
+						active = append(active, uc)
+					} else {
+						dc[uc] += run
+					}
+				} else {
+					nullCnt += run
+				}
+				prevCode = c
+				run = 1
+			}
+			if uc := uint32(prevCode); uc < uDict {
+				if gen[uc] != curGen {
+					gen[uc] = curGen
+					dc[uc] = run
+					active = append(active, uc)
+				} else {
+					dc[uc] += run
+				}
+			} else {
+				nullCnt += run
+			}
+		}
+		return active, nullCnt
+	}
+	var prevCode C
+	var run int64
+	hasRun := false
+	for _, r := range matched {
+		if (scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r]) {
+			nullCnt++
+			continue
+		}
+		c := codes[r]
+		if hasRun && c == prevCode {
+			run++
+			continue
+		}
+		if hasRun {
+			if uc := uint32(prevCode); uc < uDict {
+				if gen[uc] != curGen {
+					gen[uc] = curGen
+					dc[uc] = run
+					active = append(active, uc)
+				} else {
+					dc[uc] += run
+				}
+			} else {
+				nullCnt += run
+			}
+		}
+		prevCode = c
+		run = 1
+		hasRun = true
+	}
+	if hasRun {
+		if uc := uint32(prevCode); uc < uDict {
+			if gen[uc] != curGen {
+				gen[uc] = curGen
+				dc[uc] = run
+				active = append(active, uc)
+			} else {
+				dc[uc] += run
+			}
+		} else {
+			nullCnt += run
+		}
+	}
+	return active, nullCnt
+}
+
+func radixDictPreAggCountDense[C ~int64 | ~uint32](
+	codes []C,
+	scValid []bool,
+	scMissing []bool,
+	nullable bool,
+	uDict uint32,
+	batchRows int,
+	vis []bool,
+	filtered bool,
+	matched []int,
+	dictFilterLUT []uint8,
+	dc []int64,
+) int64 {
+	var nullCnt int64
+	if filtered {
+		if !nullable {
+			if len(matched) > 0 {
+				prevCode := codes[matched[0]]
+				var run int64 = 1
+				for _, r := range matched[1:] {
+					c := codes[r]
+					if c == prevCode {
+						run++
+						continue
+					}
+					if uc := uint32(prevCode); uc < uDict {
+						dc[uc] += run
+					} else {
+						nullCnt += run
+					}
+					prevCode = c
+					run = 1
+				}
+				if uc := uint32(prevCode); uc < uDict {
+					dc[uc] += run
+				} else {
+					nullCnt += run
+				}
+			}
+		} else {
+			var prevCode C
+			var run int64
+			hasRun := false
+			for _, r := range matched {
+				if (scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r]) {
+					nullCnt++
+					continue
+				}
+				c := codes[r]
+				if hasRun && c == prevCode {
+					run++
+					continue
+				}
+				if hasRun {
+					if uc := uint32(prevCode); uc < uDict {
+						dc[uc] += run
+					} else {
+						nullCnt += run
+					}
+				}
+				prevCode = c
+				run = 1
+				hasRun = true
+			}
+			if hasRun {
+				if uc := uint32(prevCode); uc < uDict {
+					dc[uc] += run
+				} else {
+					nullCnt += run
+				}
+			}
+		}
+		return nullCnt
+	}
+	if !nullable && vis == nil {
+		if len(codes) > 0 {
+			prevCode := codes[0]
+			var run int64 = 1
+			for _, c := range codes[1:] {
+				if c == prevCode {
+					run++
+					continue
+				}
+				if uc := uint32(prevCode); uc < uDict {
+					dc[uc] += run
+				} else if dictFilterLUT == nil {
+					nullCnt += run
+				}
+				prevCode = c
+				run = 1
+			}
+			if uc := uint32(prevCode); uc < uDict {
+				dc[uc] += run
+			} else if dictFilterLUT == nil {
+				nullCnt += run
+			}
+		}
+		return nullCnt
+	}
+	var prevCode C
+	var run int64
+	hasRun := false
+	for r := 0; r < batchRows; r++ {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+			if dictFilterLUT == nil {
+				nullCnt++
+			}
+			continue
+		}
+		c := codes[r]
+		if hasRun && c == prevCode {
+			run++
+			continue
+		}
+		if hasRun {
+			if uc := uint32(prevCode); uc < uDict {
+				dc[uc] += run
+			} else if dictFilterLUT == nil {
+				nullCnt += run
+			}
+		}
+		prevCode = c
+		run = 1
+		hasRun = true
+	}
+	if hasRun {
+		if uc := uint32(prevCode); uc < uDict {
+			dc[uc] += run
+		} else if dictFilterLUT == nil {
+			nullCnt += run
+		}
+	}
+	return nullCnt
+}
+
+func radixDictPreAggAccumAggs[C ~int64 | ~uint32](
+	ctx context.Context,
+	codes []C,
+	scValid []bool,
+	scMissing []bool,
+	nullable bool,
+	uDict uint32,
+	batchRows int,
+	vis []bool,
+	filtered bool,
+	matched []int,
+	dictFilterLUT []uint8,
+	curGen uint32,
+	gen []uint32,
+	dictAggs []radixAggState,
+	numAggs int,
+	aggs []radixAggSpec,
+	hAggs []radixHoistedAggInput,
+	sem NullSemantics,
+	active []uint32,
+	nullAggs []radixAggState,
+) ([]uint32, bool, error) {
+	nullSeen := false
+	if filtered {
+		for i, r := range matched {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return active, nullSeen, err
+				}
+			}
+			if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+				nullSeen = true
+				accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
+				continue
+			}
+			uc := uint32(codes[r])
+			if uc >= uDict {
+				nullSeen = true
+				accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
+				continue
+			}
+			base := int(uc) * numAggs
+			dst := dictAggs[base : base+numAggs]
+			if gen[uc] != curGen {
+				gen[uc] = curGen
+				clear(dst)
+				active = append(active, uc)
+			}
+			accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
+		}
+		return active, nullSeen, nil
+	}
+	if dictFilterLUT != nil {
+		for r := 0; r < batchRows; r++ {
+			if r&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return active, nullSeen, err
+				}
+			}
+			if vis != nil && !vis[r] {
+				continue
+			}
+			if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+				continue
+			}
+			uc := uint32(codes[r])
+			if uc >= uDict || dictFilterLUT[uc] == 0 {
+				continue
+			}
+			base := int(uc) * numAggs
+			dst := dictAggs[base : base+numAggs]
+			if gen[uc] != curGen {
+				gen[uc] = curGen
+				clear(dst)
+				active = append(active, uc)
+			}
+			accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
+		}
+		return active, nullSeen, nil
+	}
+	if !nullable && vis == nil {
+		for r := 0; r < batchRows; r++ {
+			if r&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return active, nullSeen, err
+				}
+			}
+			uc := uint32(codes[r])
+			if uc >= uDict {
+				nullSeen = true
+				accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
+				continue
+			}
+			base := int(uc) * numAggs
+			dst := dictAggs[base : base+numAggs]
+			if gen[uc] != curGen {
+				gen[uc] = curGen
+				clear(dst)
+				active = append(active, uc)
+			}
+			accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
+		}
+		return active, nullSeen, nil
+	}
+	for r := 0; r < batchRows; r++ {
+		if r&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return active, nullSeen, err
+			}
+		}
+		if vis != nil && !vis[r] {
+			continue
+		}
+		if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+			nullSeen = true
+			accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
+			continue
+		}
+		uc := uint32(codes[r])
+		if uc >= uDict {
+			nullSeen = true
+			accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
+			continue
+		}
+		base := int(uc) * numAggs
+		dst := dictAggs[base : base+numAggs]
+		if gen[uc] != curGen {
+			gen[uc] = curGen
+			clear(dst)
+			active = append(active, uc)
+		}
+		accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
+	}
+	return active, nullSeen, nil
+}
+
+func radixDictPreAggMarkDistinct[C ~int64 | ~uint32](
+	codes []C,
+	scValid []bool,
+	scMissing []bool,
+	nullable bool,
+	uDict uint32,
+	batchRows int,
+	vis []bool,
+	filtered bool,
+	matched []int,
+	dictFilterLUT []uint8,
+	curGen uint32,
+	gen []uint32,
+	active []uint32,
+) ([]uint32, bool) {
+	nullSeen := false
+	if filtered {
+		for _, r := range matched {
+			if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+				nullSeen = true
+				continue
+			}
+			if uc := uint32(codes[r]); uc < uDict {
+				if gen[uc] != curGen {
+					gen[uc] = curGen
+					active = append(active, uc)
+				}
+			} else {
+				nullSeen = true
+			}
+		}
+		return active, nullSeen
+	}
+	if dictFilterLUT != nil {
+		for r := 0; r < batchRows; r++ {
+			if vis != nil && !vis[r] {
+				continue
+			}
+			if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+				continue
+			}
+			if uc := uint32(codes[r]); uc < uDict && dictFilterLUT[uc] != 0 {
+				if gen[uc] != curGen {
+					gen[uc] = curGen
+					active = append(active, uc)
+				}
+			}
+		}
+		return active, nullSeen
+	}
+	for r := 0; r < batchRows; r++ {
+		if vis != nil && !vis[r] {
+			continue
+		}
+		if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+			nullSeen = true
+			continue
+		}
+		if uc := uint32(codes[r]); uc < uDict {
+			if gen[uc] != curGen {
+				gen[uc] = curGen
+				active = append(active, uc)
+			}
+		} else {
+			nullSeen = true
+		}
+	}
+	return active, nullSeen
 }

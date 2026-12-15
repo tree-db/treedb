@@ -50,18 +50,18 @@ import (
 //          zero bytes, then hands surviving owned tuples to finalizeGroupedTuples.
 
 const (
-	dictEvalPartBits           = 6
-	dictEvalPartCount          = 1 << dictEvalPartBits // 64 L2-resident partitions (64 L1d write streams)
-	dictEvalPartShift          = 64 - dictEvalPartBits // top 6 bits: h >> 58
-	dictEvalMaxGroupsPerTbl    = 1 << 24               // 24-bit group index in 4-byte packed bucket
-	dictEvalStrUnset           = math.MaxUint32        // sentinel for NULL/unset string MIN/MAX
-	dictEvalChunkPfxValid      = uint32(1 << 31)       // high bit in Phase-2 strChunk: m.pfx has been lazily loaded
-	dictEvalLocalPfxValid      = int32(1 << 30)        // bit 30 in Phase-1 local strCodes: strPrefix has been lazily loaded
-	dictEvalLocalCodeMask      = int32((1 << 30) - 1)  // low 30 bits of Phase-1 local strCodes: dict code index
-	dictEvalPartCompactMin     = 8192
-	dictEvalPartCompactBytes   = 1 << 20
-	maxPooledDictEvalWorkerB   = 8 << 20 // max retained primary-slab bytes per pooled workerParts
-	dictEvalTopKMaxKeep        = 65536
+	dictEvalPartBits         = 6
+	dictEvalPartCount        = 1 << dictEvalPartBits // 64 L2-resident partitions (64 L1d write streams)
+	dictEvalPartShift        = 64 - dictEvalPartBits // top 6 bits: h >> 58
+	dictEvalMaxGroupsPerTbl  = 1 << 24               // 24-bit group index in 4-byte packed bucket
+	dictEvalStrUnset         = math.MaxUint32        // sentinel for NULL/unset string MIN/MAX
+	dictEvalChunkPfxValid    = uint32(1 << 31)       // high bit in Phase-2 strChunk: m.pfx has been lazily loaded
+	dictEvalLocalPfxValid    = int32(1 << 30)        // bit 30 in Phase-1 local strCodes: strPrefix has been lazily loaded
+	dictEvalLocalCodeMask    = int32((1 << 30) - 1)  // low 30 bits of Phase-1 local strCodes: dict code index
+	dictEvalPartCompactMin   = 8192
+	dictEvalPartCompactBytes = 1 << 20
+	maxPooledDictEvalWorkerB = 8 << 20 // max retained primary-slab bytes per pooled workerParts
+	dictEvalTopKMaxKeep      = 65536
 )
 
 // ============================================================================
@@ -1968,22 +1968,22 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, dictEvalPartCount, maxMem)
 
 	var (
-		scanCount        atomic.Int64
-		curMem           atomic.Int64
-		peakMem          atomic.Int64
-		totalNullRows    atomic.Int64
-		fallbackNeeded   atomic.Bool
-		workerParts      = make([]*dictEvalWorkerParts, workers)
-		workerCompTbls   = make([]*dictEvalPhase2Table, workers)
-		workerLocals     = make([]*dictEvalLocalTable, workers)
+		scanCount                 atomic.Int64
+		curMem                    atomic.Int64
+		peakMem                   atomic.Int64
+		totalNullRows             atomic.Int64
+		fallbackNeeded            atomic.Bool
+		workerParts               = make([]*dictEvalWorkerParts, workers)
+		workerCompTbls            = make([]*dictEvalPhase2Table, workers)
+		workerLocals              = make([]*dictEvalLocalTable, workers)
 		workerCodeCounts          = make([][]int64, workers)
 		workerCodeCountsDirtyLen  = make([]int, workers)
 		workerCodeCountsZeroedCap = make([]int, workers)
 		workerActiveCodes         = make([][]uint32, workers)
-		workerSelRows          = make([][]int, workers)
-		workerLutScratch = make([][]uint8, workers)
-		workerLutTmp     = make([][]uint8, workers)
-		workerRowArenas  = make([]ByteArena, workers)
+		workerSelRows             = make([][]int, workers)
+		workerLutScratch          = make([][]uint8, workers)
+		workerLutTmp              = make([][]uint8, workers)
+		workerRowArenas           = make([]ByteArena, workers)
 	)
 
 	perWorkerPoolCap := int64(0)
@@ -2277,6 +2277,7 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 		SkipDictBytesMaterialization:  true,
 		PopulateDictRuneLens:          plan.hasLenAgg,
 		PopulateDictHashes:            wantPopulateDictHashes(!isRegexp),
+		AcceptDictCodesU32:            wantAcceptDictCodesU32(),
 		PreFilterColumns:              preFilter.preFilterColumns(),
 	}
 	if preFilter != nil {
@@ -2435,11 +2436,6 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			}
 		}
 		codeCounts := workerCodeCounts[workerID]
-		codes := keyCol.DictCodes
-		uDict := uint64(dictLen)
-		keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
-		var nullRows int64
-
 		rowCount := batch.Rows
 		if filtered {
 			rowCount = len(matched)
@@ -2450,138 +2446,11 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 			activeCodes = workerActiveCodes[workerID][:0]
 		}
 
-		if filtered {
-			if useSparse {
-				if !keyNullable {
-					for _, r := range matched {
-						if c := codes[r]; uint64(c) < uDict {
-							if codeCounts[c] == 0 {
-								activeCodes = append(activeCodes, uint32(c))
-							}
-							codeCounts[c]++
-						} else {
-							nullRows++
-						}
-					}
-				} else {
-					for _, r := range matched {
-						if columnarRowIsNullOrMissing(keyCol, r) {
-							nullRows++
-							continue
-						}
-						if c := codes[r]; uint64(c) < uDict {
-							if codeCounts[c] == 0 {
-								activeCodes = append(activeCodes, uint32(c))
-							}
-							codeCounts[c]++
-						} else {
-							nullRows++
-						}
-					}
-				}
-			} else if !keyNullable {
-				for _, r := range matched {
-					if c := codes[r]; uint64(c) < uDict {
-						codeCounts[c]++
-					} else {
-						nullRows++
-					}
-				}
-			} else {
-				for _, r := range matched {
-					if columnarRowIsNullOrMissing(keyCol, r) {
-						nullRows++
-						continue
-					}
-					if c := codes[r]; uint64(c) < uDict {
-						codeCounts[c]++
-					} else {
-						nullRows++
-					}
-				}
-			}
-		} else if keyFilterLUT != nil {
-			vis := batch.Visible
-			if useSparse && !keyNullable && vis == nil {
-				for _, c := range codes {
-					if uint64(c) < uDict {
-						if codeCounts[c] == 0 {
-							activeCodes = append(activeCodes, uint32(c))
-						}
-						codeCounts[c]++
-					}
-				}
-			} else if !keyNullable && vis == nil {
-				for _, c := range codes {
-					if uint64(c) < uDict {
-						codeCounts[c]++
-					}
-				}
-			} else if !keyNullable {
-				for r := 0; r < batch.Rows; r++ {
-					if !vis[r] {
-						continue
-					}
-					if c := codes[r]; uint64(c) < uDict {
-						if useSparse && codeCounts[c] == 0 {
-							activeCodes = append(activeCodes, uint32(c))
-						}
-						codeCounts[c]++
-					}
-				}
-			} else {
-				for r := 0; r < batch.Rows; r++ {
-					if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(keyCol, r) {
-						continue
-					}
-					if c := codes[r]; uint64(c) < uDict {
-						if useSparse && codeCounts[c] == 0 {
-							activeCodes = append(activeCodes, uint32(c))
-						}
-						codeCounts[c]++
-					}
-				}
-			}
+		var nullRows int64
+		if codesU32 := keyCol.DictCodesU32; len(codesU32) == batch.Rows {
+			activeCodes, nullRows = countDictKeyPartCodes(codesU32, keyCol, batch.Rows, batch.Visible, filtered, matched, keyFilterLUT, useSparse, codeCounts, activeCodes)
 		} else {
-			vis := batch.Visible
-			if useSparse && !keyNullable && vis == nil {
-				for _, c := range codes {
-					if uint64(c) < uDict {
-						if codeCounts[c] == 0 {
-							activeCodes = append(activeCodes, uint32(c))
-						}
-						codeCounts[c]++
-					} else {
-						nullRows++
-					}
-				}
-			} else if !keyNullable && vis == nil {
-				for _, c := range codes {
-					if uint64(c) < uDict {
-						codeCounts[c]++
-					} else {
-						nullRows++
-					}
-				}
-			} else {
-				for r := 0; r < batch.Rows; r++ {
-					if vis != nil && !vis[r] {
-						continue
-					}
-					if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
-						nullRows++
-						continue
-					}
-					if c := codes[r]; uint64(c) < uDict {
-						if useSparse && codeCounts[c] == 0 {
-							activeCodes = append(activeCodes, uint32(c))
-						}
-						codeCounts[c]++
-					} else {
-						nullRows++
-					}
-				}
-			}
+			activeCodes, nullRows = countDictKeyPartCodes(keyCol.DictCodes, keyCol, batch.Rows, batch.Visible, filtered, matched, keyFilterLUT, useSparse, codeCounts, activeCodes)
 		}
 		if useSparse {
 			workerActiveCodes[workerID] = activeCodes[:0]
@@ -3580,3 +3449,152 @@ func (cp *CompiledPlan) tryExecColumnarDictEvalPartitioned(
 }
 
 var emptyNonNilBytes = []byte{}
+
+func countDictKeyPartCodes[C ~int64 | ~uint32](
+	codes []C,
+	keyCol *collections.ProjectedColumnSlice,
+	batchRows int,
+	vis []bool,
+	filtered bool,
+	matched []int,
+	keyFilterLUT []uint8,
+	useSparse bool,
+	codeCounts []int64,
+	activeCodes []uint32,
+) ([]uint32, int64) {
+	uDict := uint64(len(codeCounts))
+	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+	var nullRows int64
+	if filtered {
+		if useSparse {
+			if !keyNullable {
+				for _, r := range matched {
+					if c := codes[r]; uint64(c) < uDict {
+						if codeCounts[c] == 0 {
+							activeCodes = append(activeCodes, uint32(c))
+						}
+						codeCounts[c]++
+					} else {
+						nullRows++
+					}
+				}
+			} else {
+				for _, r := range matched {
+					if columnarRowIsNullOrMissing(keyCol, r) {
+						nullRows++
+						continue
+					}
+					if c := codes[r]; uint64(c) < uDict {
+						if codeCounts[c] == 0 {
+							activeCodes = append(activeCodes, uint32(c))
+						}
+						codeCounts[c]++
+					} else {
+						nullRows++
+					}
+				}
+			}
+		} else if !keyNullable {
+			for _, r := range matched {
+				if c := codes[r]; uint64(c) < uDict {
+					codeCounts[c]++
+				} else {
+					nullRows++
+				}
+			}
+		} else {
+			for _, r := range matched {
+				if columnarRowIsNullOrMissing(keyCol, r) {
+					nullRows++
+					continue
+				}
+				if c := codes[r]; uint64(c) < uDict {
+					codeCounts[c]++
+				} else {
+					nullRows++
+				}
+			}
+		}
+	} else if keyFilterLUT != nil {
+		if useSparse && !keyNullable && vis == nil {
+			for _, c := range codes {
+				if uint64(c) < uDict {
+					if codeCounts[c] == 0 {
+						activeCodes = append(activeCodes, uint32(c))
+					}
+					codeCounts[c]++
+				}
+			}
+		} else if !keyNullable && vis == nil {
+			for _, c := range codes {
+				if uint64(c) < uDict {
+					codeCounts[c]++
+				}
+			}
+		} else if !keyNullable {
+			for r := 0; r < batchRows; r++ {
+				if !vis[r] {
+					continue
+				}
+				if c := codes[r]; uint64(c) < uDict {
+					if useSparse && codeCounts[c] == 0 {
+						activeCodes = append(activeCodes, uint32(c))
+					}
+					codeCounts[c]++
+				}
+			}
+		} else {
+			for r := 0; r < batchRows; r++ {
+				if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(keyCol, r) {
+					continue
+				}
+				if c := codes[r]; uint64(c) < uDict {
+					if useSparse && codeCounts[c] == 0 {
+						activeCodes = append(activeCodes, uint32(c))
+					}
+					codeCounts[c]++
+				}
+			}
+		}
+	} else {
+		if useSparse && !keyNullable && vis == nil {
+			for _, c := range codes {
+				if uint64(c) < uDict {
+					if codeCounts[c] == 0 {
+						activeCodes = append(activeCodes, uint32(c))
+					}
+					codeCounts[c]++
+				} else {
+					nullRows++
+				}
+			}
+		} else if !keyNullable && vis == nil {
+			for _, c := range codes {
+				if uint64(c) < uDict {
+					codeCounts[c]++
+				} else {
+					nullRows++
+				}
+			}
+		} else {
+			for r := 0; r < batchRows; r++ {
+				if vis != nil && !vis[r] {
+					continue
+				}
+				if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+					nullRows++
+					continue
+				}
+				if c := codes[r]; uint64(c) < uDict {
+					if useSparse && codeCounts[c] == 0 {
+						activeCodes = append(activeCodes, uint32(c))
+					}
+					codeCounts[c]++
+				} else {
+					nullRows++
+				}
+			}
+		}
+	}
+	return activeCodes, nullRows
+}

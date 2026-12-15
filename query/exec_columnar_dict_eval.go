@@ -5512,7 +5512,7 @@ func stringAsReadOnlyBytes(s string) []byte {
 }
 
 // ============================================================================
-// 64-Way L2-Partitioned Chunked-Slab Global String COUNT(DISTINCT)
+// 256-Way L2-Partitioned Chunked-Slab Global String COUNT(DISTINCT)
 // ============================================================================
 //
 // Record wire format in each globalStrDistinctPartBuf slab (little-endian):
@@ -5521,9 +5521,9 @@ func stringAsReadOnlyBytes(s string) []byte {
 //   [12..12+len)      bytes []byte
 
 const (
-	globalStrDistinctPartBits     = 6
-	globalStrDistinctPartCount    = 1 << globalStrDistinctPartBits // 64 partitions (4 KiB L1d write streams/worker)
-	globalStrDistinctPartShift    = 64 - globalStrDistinctPartBits // top 6 bits: h >> 58
+	globalStrDistinctPartBits     = 8
+	globalStrDistinctPartCount    = 1 << globalStrDistinctPartBits // 256 partitions (4x smaller L2-resident Phase-2 tables)
+	globalStrDistinctPartShift    = 64 - globalStrDistinctPartBits // top 8 bits: h >> 56
 	globalStrDistinctMaxEntries   = 1 << 24                        // 24-bit entry index in 4-byte packed bucket
 	globalStrDistinctCompactMin   = 4096
 	globalStrDistinctCompactB     = 512 << 10
@@ -5799,7 +5799,7 @@ type globalStrDistinctEntry struct {
 const globalStrDistinctEntryBytes = int64(unsafe.Sizeof(globalStrDistinctEntry{}))
 
 type globalStrDistinctPhase2Set struct {
-	buckets        []uint32 // 0 = empty; (tag8<<24)|idx with tag8 = (h>>50)&0xFF (clamped 0->1)
+	buckets        []uint32 // 0 = empty; (tag8<<24)|idx with tag8 = (h>>48)&0xFF (clamped 0->1)
 	entries        []globalStrDistinctEntry
 	zeroCopyChunks [][]byte // immutable Phase-1 slabs alive for current partition
 	limit          int
@@ -5881,7 +5881,7 @@ func (s *globalStrDistinctPhase2Set) grow() {
 	mask := uint64(newCap - 1)
 	for i := range s.entries {
 		h := s.entries[i].hash
-		tagHi := uint32((h>>50)&0xFF) << 24
+		tagHi := uint32((h>>48)&0xFF) << 24
 		if tagHi == 0 {
 			tagHi = 1 << 24
 		}
@@ -5938,7 +5938,7 @@ func (s *globalStrDistinctPhase2Set) consumeChunkZeroCopy(
 		b := buf[strStart : strStart+int(blen)]
 		pos = strStart + int(blen)
 
-		tagHi := uint32((h>>50)&0xFF) << 24
+		tagHi := uint32((h>>48)&0xFF) << 24
 		if tagHi == 0 {
 			tagHi = 1 << 24
 		}
@@ -6057,7 +6057,7 @@ func (s *globalStrDistinctPhase2Set) consumeRefChunkMixed(
 		code := uint32(refCode)
 		refTag := globalStrEntryChunkDictRefBit | refID
 
-		tagHi := uint32((h>>50)&0xFF) << 24
+		tagHi := uint32((h>>48)&0xFF) << 24
 		if tagHi == 0 {
 			tagHi = 1 << 24
 		}
@@ -7020,11 +7020,11 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		workers = 1
 	}
 	if maxMem > 0 && workers > 1 {
-		// Each Phase-1 worker maintains 64 inline + 64 dict-ref partition buffers
+		// Each Phase-1 worker maintains 256 inline + 256 dict-ref partition buffers
 		// and duplicates distinct keys until Phase 2 merges them. Under tight
 		// MaxMemoryBytes budgets, cap effective worker parallelism so redundant
 		// per-worker staging buffers cannot spuriously OOM on low-cardinality inputs.
-		const minMemPerGlobalDistinctWorker = 64 << 10
+		const minMemPerGlobalDistinctWorker = 256 << 10
 		maxWorkers := int(maxMem / minMemPerGlobalDistinctWorker)
 		if maxWorkers < 1 {
 			maxWorkers = 1
@@ -7765,18 +7765,34 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				newCodes := workerNewCodes[workerID][:0]
 				if filtered {
 					if !nullable {
+						var prevCode int64
+						hasPrev := false
 						for _, r := range matched {
-							if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
+							c := codes[r]
+							if hasPrev && c == prevCode {
+								continue
+							}
+							prevCode = c
+							hasPrev = true
+							if uc := uint64(c); uc < uDict && seen[uc] == 0 {
 								seen[uc] = 1
 								newCodes = append(newCodes, uint32(uc))
 							}
 						}
 					} else {
+						var prevCode int64
+						hasPrev := false
 						for _, r := range matched {
 							if columnarRowIsNullOrMissing(col, r) {
 								continue
 							}
-							if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
+							c := codes[r]
+							if hasPrev && c == prevCode {
+								continue
+							}
+							prevCode = c
+							hasPrev = true
+							if uc := uint64(c); uc < uDict && seen[uc] == 0 {
 								seen[uc] = 1
 								newCodes = append(newCodes, uint32(uc))
 							}
@@ -7784,39 +7800,66 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					}
 				} else if !nullable && vis == nil {
 					n := len(codes)
-					i := 0
-					for ; i+3 < n; i += 4 {
-						s := codes[i : i+4 : i+4]
-						c0, c1, c2, c3 := uint64(s[0]), uint64(s[1]), uint64(s[2]), uint64(s[3])
-						if c0 < uDict && seen[c0] == 0 {
-							seen[c0] = 1
-							newCodes = append(newCodes, uint32(c0))
+					if n > 0 {
+						prev := ^codes[0]
+						i := 0
+						for ; i+3 < n; i += 4 {
+							s := codes[i : i+4 : i+4]
+							c0, c1, c2, c3 := s[0], s[1], s[2], s[3]
+							if c0 != prev {
+								prev = c0
+								if uc := uint64(c0); uc < uDict && seen[uc] == 0 {
+									seen[uc] = 1
+									newCodes = append(newCodes, uint32(uc))
+								}
+							}
+							if c1 != prev {
+								prev = c1
+								if uc := uint64(c1); uc < uDict && seen[uc] == 0 {
+									seen[uc] = 1
+									newCodes = append(newCodes, uint32(uc))
+								}
+							}
+							if c2 != prev {
+								prev = c2
+								if uc := uint64(c2); uc < uDict && seen[uc] == 0 {
+									seen[uc] = 1
+									newCodes = append(newCodes, uint32(uc))
+								}
+							}
+							if c3 != prev {
+								prev = c3
+								if uc := uint64(c3); uc < uDict && seen[uc] == 0 {
+									seen[uc] = 1
+									newCodes = append(newCodes, uint32(uc))
+								}
+							}
 						}
-						if c1 < uDict && seen[c1] == 0 {
-							seen[c1] = 1
-							newCodes = append(newCodes, uint32(c1))
-						}
-						if c2 < uDict && seen[c2] == 0 {
-							seen[c2] = 1
-							newCodes = append(newCodes, uint32(c2))
-						}
-						if c3 < uDict && seen[c3] == 0 {
-							seen[c3] = 1
-							newCodes = append(newCodes, uint32(c3))
-						}
-					}
-					for ; i < n; i++ {
-						if uc := uint64(codes[i]); uc < uDict && seen[uc] == 0 {
-							seen[uc] = 1
-							newCodes = append(newCodes, uint32(uc))
+						for ; i < n; i++ {
+							c := codes[i]
+							if c != prev {
+								prev = c
+								if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+									seen[uc] = 1
+									newCodes = append(newCodes, uint32(uc))
+								}
+							}
 						}
 					}
 				} else {
+					var prevCode int64
+					hasPrev := false
 					for r := 0; r < batch.Rows; r++ {
 						if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
 							continue
 						}
-						if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
+						c := codes[r]
+						if hasPrev && c == prevCode {
+							continue
+						}
+						prevCode = c
+						hasPrev = true
+						if uc := uint64(c); uc < uDict && seen[uc] == 0 {
 							seen[uc] = 1
 							newCodes = append(newCodes, uint32(uc))
 						}
@@ -7961,18 +8004,34 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			anyNew := false
 			if filtered {
 				if !nullable {
+					var prevCode int64
+					hasPrev := false
 					for _, r := range matched {
-						if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
+						c := codes[r]
+						if hasPrev && c == prevCode {
+							continue
+						}
+						prevCode = c
+						hasPrev = true
+						if uc := uint64(c); uc < uDict && seen[uc] == 0 {
 							seen[uc] = 1
 							anyNew = true
 						}
 					}
 				} else {
+					var prevCode int64
+					hasPrev := false
 					for _, r := range matched {
 						if columnarRowIsNullOrMissing(col, r) {
 							continue
 						}
-						if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
+						c := codes[r]
+						if hasPrev && c == prevCode {
+							continue
+						}
+						prevCode = c
+						hasPrev = true
+						if uc := uint64(c); uc < uDict && seen[uc] == 0 {
 							seen[uc] = 1
 							anyNew = true
 						}
@@ -7980,39 +8039,66 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				}
 			} else if !nullable && vis == nil {
 				n := len(codes)
-				i := 0
-				for ; i+3 < n; i += 4 {
-					s := codes[i : i+4 : i+4]
-					c0, c1, c2, c3 := uint64(s[0]), uint64(s[1]), uint64(s[2]), uint64(s[3])
-					if c0 < uDict && seen[c0] == 0 {
-						seen[c0] = 1
-						anyNew = true
+				if n > 0 {
+					prev := ^codes[0]
+					i := 0
+					for ; i+3 < n; i += 4 {
+						s := codes[i : i+4 : i+4]
+						c0, c1, c2, c3 := s[0], s[1], s[2], s[3]
+						if c0 != prev {
+							prev = c0
+							if uc := uint64(c0); uc < uDict && seen[uc] == 0 {
+								seen[uc] = 1
+								anyNew = true
+							}
+						}
+						if c1 != prev {
+							prev = c1
+							if uc := uint64(c1); uc < uDict && seen[uc] == 0 {
+								seen[uc] = 1
+								anyNew = true
+							}
+						}
+						if c2 != prev {
+							prev = c2
+							if uc := uint64(c2); uc < uDict && seen[uc] == 0 {
+								seen[uc] = 1
+								anyNew = true
+							}
+						}
+						if c3 != prev {
+							prev = c3
+							if uc := uint64(c3); uc < uDict && seen[uc] == 0 {
+								seen[uc] = 1
+								anyNew = true
+							}
+						}
 					}
-					if c1 < uDict && seen[c1] == 0 {
-						seen[c1] = 1
-						anyNew = true
-					}
-					if c2 < uDict && seen[c2] == 0 {
-						seen[c2] = 1
-						anyNew = true
-					}
-					if c3 < uDict && seen[c3] == 0 {
-						seen[c3] = 1
-						anyNew = true
-					}
-				}
-				for ; i < n; i++ {
-					if uc := uint64(codes[i]); uc < uDict && seen[uc] == 0 {
-						seen[uc] = 1
-						anyNew = true
+					for ; i < n; i++ {
+						c := codes[i]
+						if c != prev {
+							prev = c
+							if uc := uint64(c); uc < uDict && seen[uc] == 0 {
+								seen[uc] = 1
+								anyNew = true
+							}
+						}
 					}
 				}
 			} else {
+				var prevCode int64
+				hasPrev := false
 				for r := 0; r < batch.Rows; r++ {
 					if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
 						continue
 					}
-					if uc := uint64(codes[r]); uc < uDict && seen[uc] == 0 {
+					c := codes[r]
+					if hasPrev && c == prevCode {
+						continue
+					}
+					prevCode = c
+					hasPrev = true
+					if uc := uint64(c); uc < uDict && seen[uc] == 0 {
 						seen[uc] = 1
 						anyNew = true
 					}
@@ -8340,7 +8426,9 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			inCnt := partInlineCounts[p]
 			refCnt := partRefCounts[p]
 
-			if inCnt == 0 {
+			if inCnt+refCnt == 1 {
+				localTotal++
+			} else if inCnt == 0 {
 				// Pure dict-ref fast path: compact pointer-free open-addressing
 				// set storing (hash, refCode) with zero string arena allocation.
 				releaseWorkerSet()
@@ -8373,8 +8461,17 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				}
 
 				wantSlots := pairHashCapForItems(refCnt)
-				if wantSlots > 131072 {
-					wantSlots = 131072
+				if wantSlots > 524288 {
+					wantSlots = 524288
+				}
+				if maxMem > 0 && wantSlots > len(refSet.table) {
+					avail := pressureWatermark - curMem.Load()
+					if phase2Workers > 1 {
+						avail /= int64(phase2Workers)
+					}
+					for wantSlots > len(refSet.table) && int64(wantSlots)*16-refSet.accounted > avail {
+						wantSlots >>= 1
+					}
 				}
 				if wantSlots > len(refSet.table) {
 					newBytes := int64(wantSlots) * 16
@@ -8443,10 +8540,26 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 					set.reset()
 				}
 
-				// Opportunistically pre-size buckets and entry slices when budget permits.
+				// Pre-size buckets and entry slices once per partition from exact
+				// part record count, capped by available remaining memory budget.
 				wantBuckets := pairHashCapForItems(items)
-				if wantBuckets > 131072 {
-					wantBuckets = 131072
+				if wantBuckets > 524288 {
+					wantBuckets = 524288
+				}
+				if maxMem > 0 && wantBuckets > len(set.buckets) {
+					avail := pressureWatermark - curMem.Load()
+					if phase2Workers > 1 {
+						avail /= int64(phase2Workers)
+					}
+					oldB := set.approxBytes()
+					for wantBuckets > len(set.buckets) {
+						we := min(items, (wantBuckets*7)/10)
+						projB := int64(wantBuckets)*4 + int64(max(cap(set.entries), we))*globalStrDistinctEntryBytes
+						if projB-oldB <= avail {
+							break
+						}
+						wantBuckets >>= 1
+					}
 				}
 				wantEntries := min(items, (wantBuckets*7)/10)
 				if wantBuckets > len(set.buckets) || wantEntries > cap(set.entries) {

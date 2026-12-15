@@ -99,86 +99,154 @@ func recordSizeExceedsMax(valueLen uint32) bool {
 }
 
 type Writer struct {
-	metadata               *retainedalloc.Owner
-	metadataCharge         uint64
-	fileMetadataCharge     uint64
-	parentMetadataCharge   uint64
-	closeMu                sync.Mutex
-	closeAttempted         bool
-	parentCloseAttempted   bool
-	closeErr               error
-	cleanupFailure         WriterCleanupFailure
-	cleanupTokens          [2]*rootpublication.StableResourceToken
-	failedPredecessor      writerPredecessor
-	producedFrameObserver  ProducedFrameObserver
-	flushedSizeObserver    func(fileID uint32, flushedBytes int64)
-	f                      *os.File
-	stableParent           *os.File
-	stableParentErr        error
-	creationProof          *rootpublication.StableNamespaceCreationProof
-	creationProofCustody   *rootpublication.OriginalCleanupCustody
-	creationUnsupported    bool
-	creationUncertified    bool
-	pendingStableSuccessor *pendingValueLogSuccessor
-	stableResourcePins     *rootpublication.IdentityPinRegistry
-	stableResourceIdentity rootpublication.StableIdentity
-	stableResourceObserved bool
-	bw                     *bufio.Writer
-	size                   int64
-	writtenFileBytes       int64
-	writebackBytes         int64
-	fileID                 uint32
-	appendBuf              []byte
-	appendMax              int
-	rawWritevMinAvgBytes   int
-	rawWritevMinBatchRecs  int
-	scratch                []byte
-	prefixBuf              []byte
-	rawScratch             []byte
-	rawWritevIovs          [][]byte
-	rawWritevVecs          []writevIovec
-	rawWritevMeta          []byte
-	rawWritevSyscalls      atomic.Uint64
-	rawWritevBytes         atomic.Uint64
-	rawWritevIovecs        atomic.Uint64
-	rawWritevFlushes       atomic.Uint64
-	rawWriteSyscalls       atomic.Uint64
-	rawWriteBytes          atomic.Uint64
-	rawWriteCalls          atomic.Uint64
-	encScratch             []byte
-	encLimiter             limitedSliceWriter
-	blockScratch           []byte
-	blockCodecScratch      blockCodecScratch
-	skipDictID             uint64
-	codecs                 *dictCodecEntry
-	dictEncoder            *zstd.Encoder
-	dictEncoderCodecs      *dictCodecEntry
-	dictEncoderKey         dictCodecKey
-	dictFrameEncodeLevel   zstd.EncoderLevel
-	dictFrameEnableEntropy bool
-	dictCodec              BlockCodec
-	blockCodec             BlockCodec
-	blockCompression       bool
-	noBenefit              uint8
-	skipRemain             uint16
-	syncFn                 func(*os.File) error
-	dirSyncFn              func(dir string) error
-	closeRotateFn          func(*os.File) error
-	fileSyncCalls          atomic.Uint64
-	fileSyncNs             atomic.Uint64
-	fileSyncErrors         atomic.Uint64
-	directorySyncCalls     atomic.Uint64
-	directorySyncNs        atomic.Uint64
-	directorySyncErrors    atomic.Uint64
-	clock                  Clock
-	encodeCostModel        EncodeCostModel
-	encodeSampleStride     uint64
-	encodeSampleCount      uint64
-	keepIoNsPerStoredByte  float64
-	keepEncodeNsPerRawByte float64
-	keepSafetyMargin       float64
-	cipher                 *crypto.FrameCipher
-	cipherScratch          []byte
+	metadata                *retainedalloc.Owner
+	metadataCharge          uint64
+	fileMetadataCharge      uint64
+	parentMetadataCharge    uint64
+	closeMu                 sync.Mutex
+	closeAttempted          bool
+	parentCloseAttempted    bool
+	closeErr                error
+	cleanupFailure          WriterCleanupFailure
+	cleanupTokens           [2]*rootpublication.StableResourceToken
+	failedPredecessor       writerPredecessor
+	producedFrameObserver   ProducedFrameObserver
+	flushedSizeObserver     func(fileID uint32, flushedBytes int64)
+	f                       *os.File
+	stableParent            *os.File
+	stableParentErr         error
+	creationProof           *rootpublication.StableNamespaceCreationProof
+	creationProofCustody    *rootpublication.OriginalCleanupCustody
+	creationUnsupported     bool
+	creationUncertified     bool
+	pendingStableSuccessor  *pendingValueLogSuccessor
+	stableResourcePins      *rootpublication.IdentityPinRegistry
+	stableResourceIdentity  rootpublication.StableIdentity
+	stableResourceObserved  bool
+	bw                      *bufio.Writer
+	size                    int64
+	writtenFileBytes        int64
+	writebackBytes          int64
+	writebackThresholdBytes int64
+	fileID                  uint32
+	appendBuf               []byte
+	appendMax               int
+	rawWritevMinAvgBytes    int
+	rawWritevMinBatchRecs   int
+	scratch                 []byte
+	prefixBuf               []byte
+	rawScratch              []byte
+	rawWritevIovs           [][]byte
+	rawWritevVecs           []writevIovec
+	rawWritevMeta           []byte
+	rawWritevSyscalls       atomic.Uint64
+	rawWritevBytes          atomic.Uint64
+	rawWritevIovecs         atomic.Uint64
+	rawWritevFlushes        atomic.Uint64
+	rawWriteSyscalls        atomic.Uint64
+	rawWriteBytes           atomic.Uint64
+	rawWriteCalls           atomic.Uint64
+	encScratch              []byte
+	encLimiter              limitedSliceWriter
+	blockScratch            []byte
+	blockCodecScratch       blockCodecScratch
+	skipDictID              uint64
+	codecs                  *dictCodecEntry
+	dictEncoder             *zstd.Encoder
+	dictEncoderCodecs       *dictCodecEntry
+	dictEncoderKey          dictCodecKey
+	dictFrameEncodeLevel    zstd.EncoderLevel
+	dictFrameEnableEntropy  bool
+	dictCodec               BlockCodec
+	blockCodec              BlockCodec
+	blockCompression        bool
+	asyncWritebackDisabled  bool
+	noBenefit               uint8
+	skipRemain              uint16
+	syncFn                  func(*os.File) error
+	dirSyncFn               func(dir string) error
+	closeRotateFn           func(*os.File) error
+	writebackHintFn         func(*os.File, int64, int64) error
+	fileSyncCalls           atomic.Uint64
+	fileSyncNs              atomic.Uint64
+	fileSyncErrors          atomic.Uint64
+	directorySyncCalls      atomic.Uint64
+	directorySyncNs         atomic.Uint64
+	directorySyncErrors     atomic.Uint64
+	clock                   Clock
+	encodeCostModel         EncodeCostModel
+	encodeSampleStride      uint64
+	encodeSampleCount       uint64
+	keepIoNsPerStoredByte   float64
+	keepEncodeNsPerRawByte  float64
+	keepSafetyMargin        float64
+	cipher                  *crypto.FrameCipher
+	cipherScratch           []byte
+}
+
+// SetAsyncWriteback enables or disables advisory non-blocking OS writeback
+// hints (Linux sync_file_range(SYNC_FILE_RANGE_WRITE)) after flushed chunks
+// cross the writeback threshold or on unsynced segment rotation. It never
+// affects Sync() durability barriers.
+func (w *Writer) SetAsyncWriteback(enabled bool) {
+	if w == nil {
+		return
+	}
+	w.asyncWritebackDisabled = !enabled
+}
+
+// AsyncWritebackEnabled reports whether advisory non-blocking OS writeback
+// hints are enabled on this writer.
+func (w *Writer) AsyncWritebackEnabled() bool {
+	return w != nil && !w.asyncWritebackDisabled
+}
+
+// SetWritebackThresholdBytes configures the minimum newly written OS byte delta
+// before issuing an advisory non-blocking writeback hint. Non-positive values
+// restore the default threshold (2 MiB).
+func (w *Writer) SetWritebackThresholdBytes(threshold int64) {
+	if w == nil {
+		return
+	}
+	if threshold <= 0 {
+		w.writebackThresholdBytes = 0
+		return
+	}
+	w.writebackThresholdBytes = threshold
+}
+
+// HintAsyncWriteback issues an advisory non-blocking writeback hint for any
+// bytes already written to the underlying OS file descriptor since the last
+// hint or Sync. It does not flush userspace buffers or perform a Sync barrier.
+func (w *Writer) HintAsyncWriteback() {
+	w.maybeHintAsyncWriteback(true)
+}
+
+func (w *Writer) writebackThreshold() int64 {
+	if w != nil && w.writebackThresholdBytes > 0 {
+		return w.writebackThresholdBytes
+	}
+	return valuelogWritebackStrideBytes
+}
+
+func (w *Writer) maybeHintAsyncWriteback(force bool) {
+	if w == nil || w.asyncWritebackDisabled || w.f == nil || durabilitycut.Enabled() {
+		return
+	}
+	delta := w.writtenFileBytes - w.writebackBytes
+	if delta <= 0 {
+		return
+	}
+	if !force && delta < w.writebackThreshold() {
+		return
+	}
+	offset := w.writebackBytes
+	w.writebackBytes = w.writtenFileBytes
+	if w.writebackHintFn != nil {
+		_ = w.writebackHintFn(w.f, offset, delta)
+		return
+	}
+	_ = hintAsyncWritebackRange(w.f, offset, delta)
 }
 
 // SetFlushedSizeObserver installs an optional callback invoked with the
@@ -383,10 +451,7 @@ func (w *Writer) writeAllToFile(buf []byte) error {
 	}
 	w.writtenFileBytes += int64(written)
 	w.notifyFlushedFileSize(w.writtenFileBytes)
-	if !durabilitycut.Enabled() && w.syncFn == nil && w.writtenFileBytes-w.writebackBytes >= valuelogWritebackStrideBytes {
-		w.writebackBytes = w.writtenFileBytes
-		_ = stableio.BeginWriteback(w.f, uint64(w.writtenFileBytes))
-	}
+	w.maybeHintAsyncWriteback(false)
 	return nil
 }
 
@@ -424,10 +489,7 @@ func (w *Writer) flushNoTrim() error {
 			w.writtenFileBytes = w.size
 		}
 		w.notifyFlushedFileSize(w.writtenFileBytes)
-		if !durabilitycut.Enabled() && w.syncFn == nil && w.f != nil && w.writtenFileBytes-w.writebackBytes >= valuelogWritebackStrideBytes {
-			w.writebackBytes = w.writtenFileBytes
-			_ = stableio.BeginWriteback(w.f, uint64(w.writtenFileBytes))
-		}
+		w.maybeHintAsyncWriteback(false)
 	}
 	return nil
 }
@@ -1258,10 +1320,6 @@ func (w *Writer) Flush() error {
 	if err := w.flushNoTrim(); err != nil {
 		return err
 	}
-	if !durabilitycut.Enabled() && w.syncFn == nil && w.f != nil && w.writtenFileBytes > w.writebackBytes {
-		w.writebackBytes = w.writtenFileBytes
-		_ = stableio.BeginWriteback(w.f, uint64(w.writtenFileBytes))
-	}
 	w.trimTransientScratchBuffers()
 	return nil
 }
@@ -1292,6 +1350,9 @@ func (w *Writer) RotateToWithSync(path string, fileID uint32, syncCurrent bool) 
 		if err := w.syncFile(); err != nil {
 			return err
 		}
+		w.writebackBytes = w.writtenFileBytes
+	} else {
+		w.maybeHintAsyncWriteback(true)
 	}
 	// Use the original pending-successor owner for the complete private operand.
 	pending, err := newPendingStableSuccessor(nil, path, fileID, StableResourceRegistration{MetadataOwner: w.metadata, PinRegistry: w.stableResourcePins})
@@ -3317,6 +3378,7 @@ func (w *Writer) Sync() error {
 	if err := w.syncFile(); err != nil {
 		return err
 	}
+	w.writebackBytes = w.writtenFileBytes
 	w.trimTransientScratchBuffers()
 	w.releaseIdleAppendBuf()
 	return nil

@@ -17,11 +17,11 @@ import (
 	"time"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/stableio"
-	"treedb.dev/engine/page"
 )
 
 var newValueLogStableNamespaceToken = rootpublication.NewStableNamespaceToken
@@ -2412,6 +2412,9 @@ func (w *Writer) RotateToWithStableResources(path string, fileID uint32, syncCur
 		if err := w.syncFile(); err != nil {
 			return nil, err
 		}
+		w.writebackBytes = w.writtenFileBytes
+	} else {
+		w.maybeHintAsyncWriteback(true)
 	}
 	closedToken, err := w.stableResourceTokenAfterFlushWithContentState(closed, syncCurrent)
 	if err != nil {

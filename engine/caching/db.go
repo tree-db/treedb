@@ -2706,7 +2706,18 @@ func SetPointSuccessorDebug(enabled bool) {
 	pointSuccessorDebugEnabled.Store(enabled)
 }
 
-const envLeafVlogHotMinLZ = "TREEDB_LEAF_VLOG_HOT_MINLZ"
+const (
+	envLeafVlogHotMinLZ   = "TREEDB_LEAF_VLOG_HOT_MINLZ"
+	envVlogAsyncWriteback = "TREEDB_VLOG_ASYNC_WRITEBACK"
+)
+
+type valueLogAsyncWritebackSetter interface {
+	SetAsyncWriteback(enabled bool)
+}
+
+type valueLogAsyncWritebackHinter interface {
+	HintAsyncWriteback()
+}
 
 func envBoolDefaultTrue(name string) bool {
 	v, ok := os.LookupEnv(name)
@@ -3049,7 +3060,14 @@ func (db *DB) flushPendingValueLogLanes(syncLanes bool, syncPath valueLogSyncPat
 		w := l.vlog
 		syncDeferred := actualSync && (l.vlogDeferredRotationSyncPending.Load() || len(l.vlogUnsyncedRotatedPaths) > 0 || l.vlogDirSyncPending)
 		syncBoundary := actualSync && l.vlogSyncPending.Load()
-		if syncDeferred {
+		if !durabilityCut && !db.valueLogAsyncWritebackDisabled && syncBoundary && w != nil && len(l.vlogUnsyncedRotatedPaths) > 0 {
+			if hinter, ok := any(w).(valueLogAsyncWritebackHinter); ok {
+				if err = w.Flush(); err == nil {
+					hinter.HintAsyncWriteback()
+				}
+			}
+		}
+		if err == nil && syncDeferred {
 			if durabilityCut {
 				err = db.syncDeferredRotatedValueLogMuHeld(l, syncPath)
 			} else {
@@ -10275,10 +10293,12 @@ type DB struct {
 	valueLogRotatedFileSyncNs     atomic.Uint64
 	valueLogRotatedFileSyncErrors atomic.Uint64
 
-	indexOuterLeavesInValueLog   bool
-	valueLogAllowOuterLeafZSTD   bool
-	valueLogLeafHotMinLZDisabled bool
-	allowZSTDLeafLogForTest      bool
+	indexOuterLeavesInValueLog     bool
+	valueLogAllowOuterLeafZSTD     bool
+	valueLogLeafHotMinLZDisabled   bool
+	valueLogAsyncWritebackDisabled bool
+	valueLogAppendLanesOverride    int
+	allowZSTDLeafLogForTest        bool
 
 	inlineThreshold                      int
 	valueLogThreshold                    int
@@ -14857,6 +14877,8 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogBlockCodec:                         valueLogBlockCodec,
 		valueLogAllowOuterLeafZSTD:                 opts.ValueLogAllowOuterLeafZSTD,
 		valueLogLeafHotMinLZDisabled:               !envBoolDefaultTrue(envLeafVlogHotMinLZ),
+		valueLogAsyncWritebackDisabled:             !envBoolDefaultTrue(envVlogAsyncWriteback),
+		valueLogAppendLanesOverride:                envNativeRootValueLogAppendLanesOverride(),
 		valueLogBlockTargetBytes:                   valueLogBlockTargetBytes,
 		valueLogIncompressibleHold:                 uint64(valueLogIncompressibleHold),
 		valueLogIncompressibleProbe:                uint64(valueLogIncompressibleProbe),
@@ -32760,6 +32782,9 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 		}); ok {
 			setter.SetFlushedSizeObserver(db.noteValueLogFlushedFileSize)
 		}
+		if setter, ok := any(l.vlog).(valueLogAsyncWritebackSetter); ok {
+			setter.SetAsyncWriteback(!db.valueLogAsyncWritebackDisabled)
+		}
 		l.vlogLiveBytes.Store(0)
 		if oldPath != "" {
 			if l.vlogClosedSizes == nil {
@@ -32830,6 +32855,7 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 		db.setVlogWriterMode(l, w, db.defaultVlogWriteMode(), db.valueLogBlockCodec)
 		w.SetRawWritevStrategy(db.valueLogRawWritevMinAvgBytes, db.valueLogRawWritevMinRecords)
 		w.SetFlushedSizeObserver(db.noteValueLogFlushedFileSize)
+		w.SetAsyncWriteback(!db.valueLogAsyncWritebackDisabled)
 		l.vlog = w
 		l.vlogSeq = nextSeq
 		l.vlogLiveBytes.Store(0)
@@ -32929,6 +32955,7 @@ func (db *DB) restoreValueLogWriterMuHeld(l *lane, path string, seq int) error {
 	db.setVlogWriterMode(l, w, db.defaultVlogWriteMode(), db.valueLogBlockCodec)
 	w.SetRawWritevStrategy(db.valueLogRawWritevMinAvgBytes, db.valueLogRawWritevMinRecords)
 	w.SetFlushedSizeObserver(db.noteValueLogFlushedFileSize)
+	w.SetAsyncWriteback(!db.valueLogAsyncWritebackDisabled)
 	l.vlog = w
 	l.vlogCaps = computeVlogWriterCaps(w)
 	return nil

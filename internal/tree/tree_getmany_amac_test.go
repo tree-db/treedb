@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -95,6 +96,18 @@ func cbAMACBuildMultiLevelTree(
 	useLeafLog bool,
 	withMixedEntries bool,
 ) (*pager.Pager, *Tree, *cbAMACTrackingLeafLogReader, [][]byte, [][]byte, []bool) {
+	return cbAMACBuildMultiLevelTreeWithPrefix(tb, numKeys, keysPerLeaf, valSize, useLeafLog, withMixedEntries, true)
+}
+
+func cbAMACBuildMultiLevelTreeWithPrefix(
+	tb testing.TB,
+	numKeys int,
+	keysPerLeaf int,
+	valSize int,
+	useLeafLog bool,
+	withMixedEntries bool,
+	leafPrefixCompression bool,
+) (*pager.Pager, *Tree, *cbAMACTrackingLeafLogReader, [][]byte, [][]byte, []bool) {
 	tb.Helper()
 	dir := tb.TempDir()
 	chunkSize := int64(4 * 1024 * 1024)
@@ -145,7 +158,7 @@ func cbAMACBuildMultiLevelTree(
 		valBuf[i] = byte('a' + (i % 26))
 	}
 
-	leafOpts := node.BuilderOptions{LeafPrefixCompression: true}
+	leafOpts := node.BuilderOptions{LeafPrefixCompression: leafPrefixCompression}
 	for l := 0; l < numLeaves; l++ {
 		start := l * keysPerLeaf
 		end := start + keysPerLeaf
@@ -311,12 +324,14 @@ func TestTreeGetManyAMACEquivalence(t *testing.T) {
 	for _, treeKind := range []struct {
 		name       string
 		useLeafLog bool
+		leafPrefix bool
 	}{
-		{name: "PageTypeLeaf", useLeafLog: false},
-		{name: "ChildRefLeafLog", useLeafLog: true},
+		{name: "PageTypeLeaf_PrefixCompressed", useLeafLog: false, leafPrefix: true},
+		{name: "PageTypeLeaf_Plain", useLeafLog: false, leafPrefix: false},
+		{name: "ChildRefLeafLog", useLeafLog: true, leafPrefix: true},
 	} {
 		t.Run(treeKind.name, func(t *testing.T) {
-			p, tr, reader, allKeys, allVals, allFound := cbAMACBuildMultiLevelTree(t, 4096, 16, 48, treeKind.useLeafLog, true)
+			p, tr, reader, allKeys, allVals, allFound := cbAMACBuildMultiLevelTreeWithPrefix(t, 4096, 16, 48, treeKind.useLeafLog, true, treeKind.leafPrefix)
 
 			// Build probe batches covering fence-pruned missing, in-range missing,
 			// duplicates, tombstones, empty inline, inline, and vlog pointers.
@@ -545,6 +560,92 @@ func TestTreeGetManyAMACEquivalence(t *testing.T) {
 	}
 }
 
+func TestTreeGetManyAMACVerifyOnReadMidBatch(t *testing.T) {
+	for _, treeKind := range []struct {
+		name       string
+		useLeafLog bool
+		leafPrefix bool
+	}{
+		{name: "PageTypeLeaf_PrefixCompressed", useLeafLog: false, leafPrefix: true},
+		{name: "PageTypeLeaf_Plain", useLeafLog: false, leafPrefix: false},
+		{name: "ChildRefLeafLog", useLeafLog: true, leafPrefix: true},
+	} {
+		t.Run(treeKind.name, func(t *testing.T) {
+			p, tr, _, allKeys, allVals, allFound := cbAMACBuildMultiLevelTreeWithPrefix(t, 4096, 16, 48, treeKind.useLeafLog, true, treeKind.leafPrefix)
+
+			for _, batchSize := range []int{24, 96} {
+				for _, toggleAt := range []int{0, 1, 16} {
+					for _, coldRoot := range []bool{false, true} {
+						name := fmt.Sprintf("batch_%d_toggle_%d_cold_%v", batchSize, toggleAt, coldRoot)
+						t.Run(name, func(t *testing.T) {
+							p.SetVerifyOnRead(false)
+							defer p.SetVerifyOnRead(false)
+
+							keys := make([][]byte, batchSize)
+							wantVals := make([][]byte, batchSize)
+							wantFound := make([]bool, batchSize)
+							for i := 0; i < batchSize; i++ {
+								if i%9 == 0 {
+									keys[i] = []byte(fmt.Sprintf("amac/k/%010d/absent", i*13))
+									continue
+								}
+								idx := (i * 41) % len(allKeys)
+								keys[i] = allKeys[idx]
+								wantVals[i] = allVals[idx]
+								wantFound[i] = allFound[idx]
+							}
+
+							if coldRoot {
+								p.ClearInternalRouteCache()
+							} else {
+								// Warm root route first.
+								if err := tr.GetManyView(keys[:4], func(int, []byte, []byte, bool) error { return nil }); err != nil {
+									t.Fatalf("warm GetManyView: %v", err)
+								}
+							}
+
+							seen := make([]int, batchSize)
+							callbacks := 0
+							err := tr.GetManyView(keys, func(i int, key, val []byte, found bool) error {
+								if callbacks == toggleAt {
+									p.SetVerifyOnRead(true)
+								}
+								callbacks++
+								seen[i]++
+								if !bytes.Equal(key, keys[i]) {
+									return fmt.Errorf("index %d key mismatch", i)
+								}
+								if found != wantFound[i] {
+									return fmt.Errorf("index %d found=%v want %v", i, found, wantFound[i])
+								}
+								if wantFound[i] {
+									if val == nil || !bytes.Equal(val, wantVals[i]) {
+										return fmt.Errorf("index %d val=%q want %q", i, val, wantVals[i])
+									}
+								} else if val != nil {
+									return fmt.Errorf("index %d missing val=%q want nil", i, val)
+								}
+								return nil
+							})
+							if err != nil {
+								t.Fatalf("GetManyView: %v", err)
+							}
+							if callbacks != batchSize {
+								t.Fatalf("callbacks=%d want %d", callbacks, batchSize)
+							}
+							for i, count := range seen {
+								if count != 1 {
+									t.Fatalf("index %d seen %d times, want 1", i, count)
+								}
+							}
+						})
+					}
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkTreeGetManyAMAC_1M(b *testing.B) {
 	const (
 		numKeys     = 1_000_000
@@ -553,15 +654,25 @@ func BenchmarkTreeGetManyAMAC_1M(b *testing.B) {
 		poolBatches = 4096
 	)
 
+	modes := []struct {
+		name        string
+		disableAMAC bool
+	}{
+		{name: "scalar", disableAMAC: true},
+		{name: "amac", disableAMAC: false},
+	}
+
 	for _, kind := range []struct {
 		name       string
 		useLeafLog bool
+		leafPrefix bool
 	}{
-		{name: "PageTypeLeaf", useLeafLog: false},
-		{name: "ChildRefLeafLog", useLeafLog: true},
+		{name: "PageTypeLeaf", useLeafLog: false, leafPrefix: true},
+		{name: "PageTypeLeaf_Plain", useLeafLog: false, leafPrefix: false},
+		{name: "ChildRefLeafLog", useLeafLog: true, leafPrefix: true},
 	} {
 		b.Run(kind.name, func(b *testing.B) {
-			_, tr, _, _, _, _ := cbAMACBuildMultiLevelTree(b, numKeys, keysPerLeaf, valSize, kind.useLeafLog, false)
+			_, tr, _, _, _, _ := cbAMACBuildMultiLevelTreeWithPrefix(b, numKeys, keysPerLeaf, valSize, kind.useLeafLog, false, kind.leafPrefix)
 
 			// Warm internal routes across the tree (2 passes so L0->L1->L2 pointers swizzle)
 			// while keeping the 100 MiB leaf layer cold/exceeding L3 cache.
@@ -609,112 +720,129 @@ func BenchmarkTreeGetManyAMAC_1M(b *testing.B) {
 				return batches
 			}
 
-			// 1T random GetManyView across batch sizes 1, 8, 16, 32, 128, 256.
+			// 1T random GetManyView across batch sizes 1, 8, 16, 32, 128, 256 (paired scalar vs amac).
 			for _, bs := range []int{1, 8, 16, 32, 128, 256} {
 				batches := makeKeyPool(bs, false)
-				b.Run(fmt.Sprintf("View_random_1T_batch_%d", bs), func(b *testing.B) {
-					b.ReportAllocs()
-					b.ResetTimer()
-					var sink int
-					for i := 0; i < b.N; i++ {
-						keys := batches[i%len(batches)]
-						if err := tr.GetManyView(keys, func(_ int, _ []byte, val []byte, found bool) error {
-							if found && len(val) > 0 {
-								sink += int(val[0])
-							}
-							return nil
-						}); err != nil {
-							b.Fatalf("GetManyView: %v", err)
-						}
-					}
-					b.ReportMetric(float64(bs)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
-					if sink == -1 {
-						b.Fatalf("unreachable")
-					}
-				})
-			}
-
-			// 1T random GetManyAppend at batch sizes 16, 32, 128.
-			for _, bs := range []int{16, 32, 128} {
-				batches := makeKeyPool(bs, false)
-				b.Run(fmt.Sprintf("Append_random_1T_batch_%d", bs), func(b *testing.B) {
-					out := make([][]byte, bs)
-					arena := make([]byte, 0, bs*(valSize+16))
-					b.ReportAllocs()
-					b.ResetTimer()
-					var sink int
-					for i := 0; i < b.N; i++ {
-						keys := batches[i%len(batches)]
-						var err error
-						arena, err = tr.GetManyAppend(keys, out, arena[:0])
-						if err != nil {
-							b.Fatalf("GetManyAppend: %v", err)
-						}
-						if len(out[0]) > 0 {
-							sink += int(out[0][0])
-						}
-					}
-					b.ReportMetric(float64(bs)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
-					if sink == -1 {
-						b.Fatalf("unreachable")
-					}
-				})
-			}
-
-			// 1T clustered GetManyView at batch sizes 32, 128.
-			for _, bs := range []int{32, 128} {
-				batches := makeKeyPool(bs, true)
-				b.Run(fmt.Sprintf("View_clustered_1T_batch_%d", bs), func(b *testing.B) {
-					b.ReportAllocs()
-					b.ResetTimer()
-					var sink int
-					for i := 0; i < b.N; i++ {
-						keys := batches[i%len(batches)]
-						if err := tr.GetManyView(keys, func(_ int, _ []byte, val []byte, found bool) error {
-							if found && len(val) > 0 {
-								sink += int(val[0])
-							}
-							return nil
-						}); err != nil {
-							b.Fatalf("GetManyView: %v", err)
-						}
-					}
-					b.ReportMetric(float64(bs)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
-					if sink == -1 {
-						b.Fatalf("unreachable")
-					}
-				})
-			}
-
-			// 16T parallel random GetManyView at batch sizes 16, 32.
-			for _, bs := range []int{16, 32} {
-				batches := makeKeyPool(bs, false)
-				b.Run(fmt.Sprintf("View_random_16T_batch_%d", bs), func(b *testing.B) {
-					var seq atomic.Uint64
-					b.ReportAllocs()
-					b.ResetTimer()
-					b.RunParallel(func(pb *testing.PB) {
-						idx := int(seq.Add(1) * 97)
+				for _, mode := range modes {
+					b.Run(fmt.Sprintf("View_random_1T_batch_%d/%s", bs, mode.name), func(b *testing.B) {
+						amacDisabledForTest = mode.disableAMAC
+						defer func() { amacDisabledForTest = false }()
+						b.ReportAllocs()
+						b.ResetTimer()
 						var sink int
-						for pb.Next() {
-							keys := batches[idx%len(batches)]
-							idx++
+						for i := 0; i < b.N; i++ {
+							keys := batches[i%len(batches)]
 							if err := tr.GetManyView(keys, func(_ int, _ []byte, val []byte, found bool) error {
 								if found && len(val) > 0 {
 									sink += int(val[0])
 								}
 								return nil
 							}); err != nil {
-								b.Errorf("GetManyView: %v", err)
-								return
+								b.Fatalf("GetManyView: %v", err)
 							}
 						}
+						b.ReportMetric(float64(bs)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
 						if sink == -1 {
-							b.Errorf("unreachable")
+							b.Fatalf("unreachable")
 						}
 					})
-					b.ReportMetric(float64(bs)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
-				})
+				}
+			}
+
+			// 1T random GetManyAppend at batch sizes 16, 32, 128 (paired scalar vs amac).
+			for _, bs := range []int{16, 32, 128} {
+				batches := makeKeyPool(bs, false)
+				for _, mode := range modes {
+					b.Run(fmt.Sprintf("Append_random_1T_batch_%d/%s", bs, mode.name), func(b *testing.B) {
+						amacDisabledForTest = mode.disableAMAC
+						defer func() { amacDisabledForTest = false }()
+						out := make([][]byte, bs)
+						arena := make([]byte, 0, bs*(valSize+16))
+						b.ReportAllocs()
+						b.ResetTimer()
+						var sink int
+						for i := 0; i < b.N; i++ {
+							keys := batches[i%len(batches)]
+							var err error
+							arena, err = tr.GetManyAppend(keys, out, arena[:0])
+							if err != nil {
+								b.Fatalf("GetManyAppend: %v", err)
+							}
+							if len(out[0]) > 0 {
+								sink += int(out[0][0])
+							}
+						}
+						b.ReportMetric(float64(bs)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
+						if sink == -1 {
+							b.Fatalf("unreachable")
+						}
+					})
+				}
+			}
+
+			// 1T clustered GetManyView at batch sizes 32, 128 (paired scalar vs amac).
+			for _, bs := range []int{32, 128} {
+				batches := makeKeyPool(bs, true)
+				for _, mode := range modes {
+					b.Run(fmt.Sprintf("View_clustered_1T_batch_%d/%s", bs, mode.name), func(b *testing.B) {
+						amacDisabledForTest = mode.disableAMAC
+						defer func() { amacDisabledForTest = false }()
+						b.ReportAllocs()
+						b.ResetTimer()
+						var sink int
+						for i := 0; i < b.N; i++ {
+							keys := batches[i%len(batches)]
+							if err := tr.GetManyView(keys, func(_ int, _ []byte, val []byte, found bool) error {
+								if found && len(val) > 0 {
+									sink += int(val[0])
+								}
+								return nil
+							}); err != nil {
+								b.Fatalf("GetManyView: %v", err)
+							}
+						}
+						b.ReportMetric(float64(bs)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
+						if sink == -1 {
+							b.Fatalf("unreachable")
+						}
+					})
+				}
+			}
+
+			// Parallel random GetManyView at batch sizes 16, 32 (paired scalar vs amac).
+			procs := runtime.GOMAXPROCS(0)
+			for _, bs := range []int{16, 32} {
+				batches := makeKeyPool(bs, false)
+				for _, mode := range modes {
+					b.Run(fmt.Sprintf("View_random_%dT_batch_%d/%s", procs, bs, mode.name), func(b *testing.B) {
+						amacDisabledForTest = mode.disableAMAC
+						defer func() { amacDisabledForTest = false }()
+						var seq atomic.Uint64
+						b.ReportAllocs()
+						b.ResetTimer()
+						b.RunParallel(func(pb *testing.PB) {
+							idx := int(seq.Add(1) * 97)
+							var sink int
+							for pb.Next() {
+								keys := batches[idx%len(batches)]
+								idx++
+								if err := tr.GetManyView(keys, func(_ int, _ []byte, val []byte, found bool) error {
+									if found && len(val) > 0 {
+										sink += int(val[0])
+									}
+									return nil
+								}); err != nil {
+									b.Errorf("GetManyView: %v", err)
+									return
+								}
+							}
+							if sink == -1 {
+								b.Errorf("unreachable")
+							}
+						})
+						b.ReportMetric(float64(bs)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
+					})
+				}
 			}
 		})
 	}

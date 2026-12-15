@@ -16,6 +16,10 @@ const (
 	amacChunkSize = 256
 )
 
+// amacDisabledForTest disables AMAC paths in tests and paired scalar-vs-AMAC
+// benchmarks without altering pager checksum verification behavior.
+var amacDisabledForTest bool
+
 type amacState uint8
 
 const (
@@ -61,17 +65,18 @@ func amacPrefetchPageHead(data []byte) {
 		return
 	}
 	p := unsafe.Pointer(&data[0])
-	// Prefetch header + entry directory + page midpoint (4 cache lines avoids
-	// saturating L1 fill buffers across 16 concurrent AMAC cursors).
+	// Prefetch 4 bounded cache lines (header, entry directory, and upper half
+	// of builder-packed leaf payloads) to avoid saturating L1 fill buffers
+	// across 16 concurrent AMAC cursors while keeping SIMD SearchLeaf hot.
 	prefetch.T0(p)
 	if n > 64 {
 		prefetch.T0(unsafe.Add(p, 64))
 	}
-	if n > 128 {
-		prefetch.T0(unsafe.Add(p, 128))
-	}
-	if n >= 2048 {
+	if n > 2048 {
 		prefetch.T0(unsafe.Add(p, 2048))
+	}
+	if n > 3072 {
+		prefetch.T0(unsafe.Add(p, 3072))
 	}
 }
 
@@ -108,7 +113,7 @@ func (t *Tree) amacRootRoute() (*pager.InternalRouteEntry, *pager.Pager) {
 	return t.pager.GetInternalRouteWithOwner(mappingID)
 }
 
-func (t *Tree) amacInitCursor(c *amacCursor, keyIdx int, key []byte, rootRoute *pager.InternalRouteEntry, rootOwner *pager.Pager) {
+func (t *Tree) amacInitCursor(c *amacCursor, keyIdx int, key []byte, rootRoute *pager.InternalRouteEntry, rootOwner *pager.Pager, leafDepth *int) {
 	c.keyIdx = keyIdx
 	c.key = key
 	c.found = false
@@ -132,12 +137,12 @@ func (t *Tree) amacInitCursor(c *amacCursor, keyIdx int, key []byte, rootRoute *
 	c.owner = rootOwner
 	// rootRoute is shared across all 16 cursors and stays L1d-hot; advance past
 	// root immediately so the cursor launches its first memory prefetch right away.
-	t.amacStepInternal(c)
+	t.amacStepInternal(c, leafDepth)
 }
 
 // amacStepInternal advances a cursor one internal-route hop and issues a
 // hardware prefetch for the next internal route or target mmap page.
-func (t *Tree) amacStepInternal(c *amacCursor) {
+func (t *Tree) amacStepInternal(c *amacCursor, leafDepth *int) {
 	if c.depth >= maxTraversalDepth {
 		c.state = amacStateFallback
 		return
@@ -166,18 +171,22 @@ func (t *Tree) amacStepInternal(c *amacCursor) {
 		c.route.ClearSwizzledChild(idx, child)
 	}
 
-	nextRoute, nextOwner := t.pager.GetInternalRouteWithOwner(childMappingID)
-	if nextRoute != nil {
-		if nextOwner == c.owner && idx < len(c.route.ChildRoutes) {
-			expectedLocalID, sameOwner := t.pager.ResolveLocalRouteID(childMappingID, c.owner)
-			if sameOwner && nextRoute.PageID == expectedLocalID {
-				c.route.SwizzleChild(idx, nextRoute, c.owner.RouteEpoch())
+	// Skip the internal-route cache probe when we already observed PageTypeLeaf
+	// at this tree depth and no swizzled child route is present.
+	if *leafDepth <= 0 || c.depth != *leafDepth {
+		nextRoute, nextOwner := t.pager.GetInternalRouteWithOwner(childMappingID)
+		if nextRoute != nil {
+			if nextOwner == c.owner && idx < len(c.route.ChildRoutes) {
+				expectedLocalID, sameOwner := t.pager.ResolveLocalRouteID(childMappingID, c.owner)
+				if sameOwner && nextRoute.PageID == expectedLocalID {
+					c.route.SwizzleChild(idx, nextRoute, c.owner.RouteEpoch())
+				}
 			}
+			c.route = nextRoute
+			c.owner = nextOwner
+			amacPrefetchRoute(nextRoute)
+			return
 		}
-		c.route = nextRoute
-		c.owner = nextOwner
-		amacPrefetchRoute(nextRoute)
-		return
 	}
 
 	data, err := t.pager.Get(childMappingID)
@@ -193,9 +202,13 @@ func (t *Tree) amacStepInternal(c *amacCursor) {
 }
 
 // amacStepLeaf probes an mmap page (typically a PageTypeLeaf, or an uncached /
-// leaf-log-ref PageTypeInternal) whose header and directory were prefetched on
-// the previous pass.
-func (t *Tree) amacStepLeaf(c *amacCursor, leafGroupOnly bool) {
+// leaf-log-ref PageTypeInternal) whose header, directory, and upper payload
+// lines were prefetched on the previous pass.
+func (t *Tree) amacStepLeaf(c *amacCursor, leafGroupOnly bool, leafDepth *int) {
+	if len(c.leafData) < page.PageHeaderSize {
+		c.state = amacStateFallback
+		return
+	}
 	if t.pageNamespace != 0 && page.DecodeHeader(c.leafData).PageID != c.pageID {
 		c.state = amacStateFallback
 		return
@@ -212,6 +225,9 @@ func (t *Tree) amacStepLeaf(c *amacCursor, leafGroupOnly bool) {
 
 	switch n.Type() {
 	case page.PageTypeLeaf:
+		if *leafDepth < 0 {
+			*leafDepth = c.depth
+		}
 		if leafGroupOnly {
 			// Signal non-groupable leaf page for the >=64 leaf-group caller.
 			c.hasLeafRef = false
@@ -259,6 +275,9 @@ func (t *Tree) amacStepLeaf(c *amacCursor, leafGroupOnly bool) {
 		c.state = amacStateEmit
 
 	case page.PageTypeInternal:
+		if *leafDepth == c.depth {
+			*leafDepth = -1
+		}
 		if c.depth >= maxTraversalDepth {
 			c.state = amacStateFallback
 			return
@@ -305,7 +324,7 @@ func (t *Tree) amacStepLeaf(c *amacCursor, leafGroupOnly bool) {
 					c.route = cached
 					c.owner = owner
 					c.state = amacStateInternalRoute
-					t.amacStepInternal(c)
+					t.amacStepInternal(c, leafDepth)
 					return
 				}
 			}
@@ -321,12 +340,14 @@ func (t *Tree) amacStepLeaf(c *amacCursor, leafGroupOnly bool) {
 			c.state = amacStateFallback
 			return
 		}
-		if nextRoute, nextOwner := t.pager.GetInternalRouteWithOwner(childMappingID); nextRoute != nil {
-			c.route = nextRoute
-			c.owner = nextOwner
-			c.state = amacStateInternalRoute
-			amacPrefetchRoute(nextRoute)
-			return
+		if *leafDepth <= 0 || c.depth != *leafDepth {
+			if nextRoute, nextOwner := t.pager.GetInternalRouteWithOwner(childMappingID); nextRoute != nil {
+				c.route = nextRoute
+				c.owner = nextOwner
+				c.state = amacStateInternalRoute
+				amacPrefetchRoute(nextRoute)
+				return
+			}
 		}
 		data, err := t.pager.Get(childMappingID)
 		if err != nil {
@@ -410,9 +431,14 @@ func (t *Tree) appendResolvedLeafLogRef(key []byte, out [][]byte, outIndex int, 
 }
 
 // getManyViewAMAC resolves keys[start:] using a 16-cursor stack-allocated AMAC
-// rolling window in 256-key chunks. Returns usedAMAC=true if AMAC executed.
-func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, statShard *treeGetManyStatStripe) (bool, error) {
-	if t.pager == nil || t.pager.VerifyOnRead() || len(keys)-start < amacMinKeys {
+// rolling window in 256-key chunks.
+//
+// Return contract:
+//   - handled == true: ALL keys[start:] were processed (or an error occurred
+//     after starting); caller MUST return err directly without re-running fallback.
+//   - handled == false: ZERO keys were touched; caller falls through to scalar.
+func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, statShard *treeGetManyStatStripe) (handled bool, err error) {
+	if amacDisabledForTest || t.pager == nil || t.pager.VerifyOnRead() || len(keys)-start < amacMinKeys {
 		return false, nil
 	}
 	var pointerScratch *leafRefPageScratch
@@ -425,30 +451,47 @@ func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, sta
 			if pointerScratch != nil {
 				putLeafRefPageScratch(pointerScratch)
 			}
-			return false, err
+			return true, err
 		}
 		start++
+		verifyNow := t.pager.VerifyOnRead()
 		rootRoute, rootOwner = t.amacRootRoute()
-		if rootRoute == nil || len(keys)-start < amacMinKeys {
+		if verifyNow || rootRoute == nil || len(keys)-start < amacMinKeys {
 			for i := start; i < len(keys); i++ {
-				if err := t.visitPointView(keys[i], i, fn, t.pager != nil && t.pager.VerifyOnRead(), &pointerScratch, &leafValScratch); err != nil {
+				if err := t.visitPointView(keys[i], i, fn, t.pager.VerifyOnRead(), &pointerScratch, &leafValScratch); err != nil {
 					if pointerScratch != nil {
 						putLeafRefPageScratch(pointerScratch)
 					}
-					return false, err
+					return true, err
 				}
 			}
 			if pointerScratch != nil {
 				putLeafRefPageScratch(pointerScratch)
 			}
-			return false, nil
+			return true, nil
 		}
 	}
 
 	statShard.amacCallsTotal.Add(1)
 	var cursors [amacWindow]amacCursor
+	leafDepth := -1
 
 	for chunkStart := start; chunkStart < len(keys); chunkStart += amacChunkSize {
+		if t.pager.VerifyOnRead() {
+			for i := chunkStart; i < len(keys); i++ {
+				if err := t.visitPointView(keys[i], i, fn, true, &pointerScratch, &leafValScratch); err != nil {
+					if pointerScratch != nil {
+						putLeafRefPageScratch(pointerScratch)
+					}
+					return true, err
+				}
+			}
+			if pointerScratch != nil {
+				putLeafRefPageScratch(pointerScratch)
+			}
+			return true, nil
+		}
+
 		chunkEnd := chunkStart + amacChunkSize
 		if chunkEnd > len(keys) {
 			chunkEnd = len(keys)
@@ -458,7 +501,7 @@ func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, sta
 			rootRoute, rootOwner = t.amacRootRoute()
 			if rootRoute == nil {
 				for i := chunkStart; i < len(keys); i++ {
-					if err := t.visitPointView(keys[i], i, fn, t.pager != nil && t.pager.VerifyOnRead(), &pointerScratch, &leafValScratch); err != nil {
+					if err := t.visitPointView(keys[i], i, fn, t.pager.VerifyOnRead(), &pointerScratch, &leafValScratch); err != nil {
 						if pointerScratch != nil {
 							putLeafRefPageScratch(pointerScratch)
 						}
@@ -474,8 +517,13 @@ func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, sta
 
 		nextKey := chunkStart
 		active := 0
+		verifyTriggered := false
 		for w := 0; w < amacWindow && nextKey < chunkEnd; w++ {
-			t.amacInitCursor(&cursors[w], nextKey, keys[nextKey], rootRoute, rootOwner)
+			if t.pager.VerifyOnRead() {
+				verifyTriggered = true
+				break
+			}
+			t.amacInitCursor(&cursors[w], nextKey, keys[nextKey], rootRoute, rootOwner, &leafDepth)
 			nextKey++
 			active++
 		}
@@ -490,10 +538,25 @@ func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, sta
 				case amacStateEmpty:
 					continue
 				case amacStateInternalRoute:
-					t.amacStepInternal(c)
+					if verifyTriggered {
+						c.hasLeafRef = false
+						c.state = amacStateFallback
+						continue
+					}
+					t.amacStepInternal(c, &leafDepth)
 				case amacStateLeaf:
-					t.amacStepLeaf(c, false)
+					if verifyTriggered {
+						c.hasLeafRef = false
+						c.state = amacStateFallback
+						continue
+					}
+					t.amacStepLeaf(c, false, &leafDepth)
 				case amacStateEmit:
+					if verifyTriggered {
+						c.hasLeafRef = false
+						c.state = amacStateFallback
+						continue
+					}
 					err := fn(c.keyIdx, c.key, c.val, c.found)
 					if err != nil {
 						if pointerScratch != nil {
@@ -501,8 +564,11 @@ func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, sta
 						}
 						return true, err
 					}
-					if nextKey < chunkEnd {
-						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner)
+					if !verifyTriggered && t.pager.VerifyOnRead() {
+						verifyTriggered = true
+					}
+					if !verifyTriggered && nextKey < chunkEnd {
+						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner, &leafDepth)
 						nextKey++
 					} else {
 						c.state = amacStateEmpty
@@ -510,10 +576,11 @@ func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, sta
 					}
 				case amacStateFallback:
 					var err error
-					if c.hasLeafRef {
+					verifyNow := verifyTriggered || t.pager.VerifyOnRead()
+					if c.hasLeafRef && !verifyNow {
 						err = t.visitResolvedLeafLogRef(c.key, c.keyIdx, c.leafRef, fn, false, &pointerScratch, &leafValScratch)
 					} else {
-						err = t.visitPointView(c.key, c.keyIdx, fn, t.pager != nil && t.pager.VerifyOnRead(), &pointerScratch, &leafValScratch)
+						err = t.visitPointView(c.key, c.keyIdx, fn, verifyNow, &pointerScratch, &leafValScratch)
 					}
 					if err != nil {
 						if pointerScratch != nil {
@@ -521,8 +588,11 @@ func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, sta
 						}
 						return true, err
 					}
-					if nextKey < chunkEnd {
-						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner)
+					if !verifyTriggered && t.pager.VerifyOnRead() {
+						verifyTriggered = true
+					}
+					if !verifyTriggered && nextKey < chunkEnd {
+						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner, &leafDepth)
 						nextKey++
 					} else {
 						c.state = amacStateEmpty
@@ -530,6 +600,21 @@ func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, sta
 					}
 				}
 			}
+		}
+
+		if verifyTriggered {
+			for i := nextKey; i < len(keys); i++ {
+				if err := t.visitPointView(keys[i], i, fn, true, &pointerScratch, &leafValScratch); err != nil {
+					if pointerScratch != nil {
+						putLeafRefPageScratch(pointerScratch)
+					}
+					return true, err
+				}
+			}
+			if pointerScratch != nil {
+				putLeafRefPageScratch(pointerScratch)
+			}
+			return true, nil
 		}
 	}
 
@@ -541,8 +626,13 @@ func (t *Tree) getManyViewAMAC(keys [][]byte, start int, fn GetManyViewFunc, sta
 
 // getManyAppendAMAC resolves keys[start:] into out/arena using a 16-cursor
 // stack-allocated AMAC rolling window in 256-key chunks.
+//
+// Return contract:
+//   - handled == true: ALL keys[start:] were processed (or an error occurred
+//     after starting); caller MUST return (arena, err) directly.
+//   - handled == false: ZERO keys were touched; caller falls through to scalar.
 func (t *Tree) getManyAppendAMAC(keys [][]byte, out [][]byte, arena []byte, start int, statShard *treeGetManyStatStripe) ([]byte, bool, error) {
-	if t.pager == nil || t.pager.VerifyOnRead() || len(keys)-start < amacMinKeys {
+	if amacDisabledForTest || t.pager == nil || t.pager.VerifyOnRead() || len(keys)-start < amacMinKeys {
 		return arena, false, nil
 	}
 	rootRoute, rootOwner := t.amacRootRoute()
@@ -550,20 +640,28 @@ func (t *Tree) getManyAppendAMAC(keys [][]byte, out [][]byte, arena []byte, star
 		var err error
 		arena, err = t.appendPointValue(keys[start], out, start, arena, false)
 		if err != nil {
-			return arena, false, err
+			return arena, true, err
 		}
 		start++
+		verifyNow := t.pager.VerifyOnRead()
 		rootRoute, rootOwner = t.amacRootRoute()
-		if rootRoute == nil || len(keys)-start < amacMinKeys {
-			arena, err = t.getManyAppendFallbackFrom(keys, out, arena, start, t.pager != nil && t.pager.VerifyOnRead())
-			return arena, false, err
+		if verifyNow || rootRoute == nil || len(keys)-start < amacMinKeys {
+			arena, err = t.getManyAppendFallbackFrom(keys, out, arena, start, t.pager.VerifyOnRead())
+			return arena, true, err
 		}
 	}
 
 	statShard.amacCallsTotal.Add(1)
 	var cursors [amacWindow]amacCursor
+	leafDepth := -1
 
 	for chunkStart := start; chunkStart < len(keys); chunkStart += amacChunkSize {
+		if t.pager.VerifyOnRead() {
+			var err error
+			arena, err = t.getManyAppendFallbackFrom(keys, out, arena, chunkStart, true)
+			return arena, true, err
+		}
+
 		chunkEnd := chunkStart + amacChunkSize
 		if chunkEnd > len(keys) {
 			chunkEnd = len(keys)
@@ -572,15 +670,20 @@ func (t *Tree) getManyAppendAMAC(keys [][]byte, out [][]byte, arena []byte, star
 			rootRoute, rootOwner = t.amacRootRoute()
 			if rootRoute == nil {
 				var err error
-				arena, err = t.getManyAppendFallbackFrom(keys, out, arena, chunkStart, t.pager != nil && t.pager.VerifyOnRead())
+				arena, err = t.getManyAppendFallbackFrom(keys, out, arena, chunkStart, t.pager.VerifyOnRead())
 				return arena, true, err
 			}
 		}
 
 		nextKey := chunkStart
 		active := 0
+		verifyTriggered := false
 		for w := 0; w < amacWindow && nextKey < chunkEnd; w++ {
-			t.amacInitCursor(&cursors[w], nextKey, keys[nextKey], rootRoute, rootOwner)
+			if t.pager.VerifyOnRead() {
+				verifyTriggered = true
+				break
+			}
+			t.amacInitCursor(&cursors[w], nextKey, keys[nextKey], rootRoute, rootOwner, &leafDepth)
 			nextKey++
 			active++
 		}
@@ -595,10 +698,25 @@ func (t *Tree) getManyAppendAMAC(keys [][]byte, out [][]byte, arena []byte, star
 				case amacStateEmpty:
 					continue
 				case amacStateInternalRoute:
-					t.amacStepInternal(c)
+					if verifyTriggered {
+						c.hasLeafRef = false
+						c.state = amacStateFallback
+						continue
+					}
+					t.amacStepInternal(c, &leafDepth)
 				case amacStateLeaf:
-					t.amacStepLeaf(c, false)
+					if verifyTriggered {
+						c.hasLeafRef = false
+						c.state = amacStateFallback
+						continue
+					}
+					t.amacStepLeaf(c, false, &leafDepth)
 				case amacStateEmit:
+					if verifyTriggered {
+						c.hasLeafRef = false
+						c.state = amacStateFallback
+						continue
+					}
 					if !c.found {
 						out[c.keyIdx] = nil
 					} else if len(c.val) == 0 {
@@ -610,8 +728,11 @@ func (t *Tree) getManyAppendAMAC(keys [][]byte, out [][]byte, arena []byte, star
 						arena = append(arena, c.val...)
 						out[c.keyIdx] = arena[s:len(arena):len(arena)]
 					}
-					if nextKey < chunkEnd {
-						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner)
+					if !verifyTriggered && t.pager.VerifyOnRead() {
+						verifyTriggered = true
+					}
+					if !verifyTriggered && nextKey < chunkEnd {
+						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner, &leafDepth)
 						nextKey++
 					} else {
 						c.state = amacStateEmpty
@@ -619,16 +740,20 @@ func (t *Tree) getManyAppendAMAC(keys [][]byte, out [][]byte, arena []byte, star
 					}
 				case amacStateFallback:
 					var err error
-					if c.hasLeafRef {
+					verifyNow := verifyTriggered || t.pager.VerifyOnRead()
+					if c.hasLeafRef && !verifyNow {
 						arena, err = t.appendResolvedLeafLogRef(c.key, out, c.keyIdx, arena, c.leafRef, false)
 					} else {
-						arena, err = t.appendPointValue(c.key, out, c.keyIdx, arena, t.pager != nil && t.pager.VerifyOnRead())
+						arena, err = t.appendPointValue(c.key, out, c.keyIdx, arena, verifyNow)
 					}
 					if err != nil {
 						return arena, true, err
 					}
-					if nextKey < chunkEnd {
-						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner)
+					if !verifyTriggered && t.pager.VerifyOnRead() {
+						verifyTriggered = true
+					}
+					if !verifyTriggered && nextKey < chunkEnd {
+						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner, &leafDepth)
 						nextKey++
 					} else {
 						c.state = amacStateEmpty
@@ -636,6 +761,12 @@ func (t *Tree) getManyAppendAMAC(keys [][]byte, out [][]byte, arena []byte, star
 					}
 				}
 			}
+		}
+
+		if verifyTriggered {
+			var err error
+			arena, err = t.getManyAppendFallbackFrom(keys, out, arena, nextKey, true)
+			return arena, true, err
 		}
 	}
 
@@ -654,7 +785,7 @@ func (t *Tree) amacPopulateLeafGroups(
 	verifyAlways bool,
 	statShard *treeGetManyStatStripe,
 ) (nonGroupable bool, usedAMAC bool, err error) {
-	if verifyAlways || t.pager == nil || len(keys)-start < amacMinKeys {
+	if amacDisabledForTest || verifyAlways || t.pager == nil || t.pager.VerifyOnRead() || len(keys)-start < amacMinKeys {
 		return false, false, nil
 	}
 	rootRoute, rootOwner := t.amacRootRoute()
@@ -664,8 +795,44 @@ func (t *Tree) amacPopulateLeafGroups(
 
 	statShard.amacCallsTotal.Add(1)
 	var cursors [amacWindow]amacCursor
+	leafDepth := -1
+
+	populateScalarFrom := func(from int, verify bool) (bool, error) {
+		for i := from; i < len(keys); i++ {
+			ref, groupable, fErr := t.findLeafRefForGetMany(keys[i], verify || t.pager.VerifyOnRead())
+			if fErr == ErrKeyNotFound {
+				if out != nil {
+					out[i] = nil
+				}
+				continue
+			}
+			if fErr != nil {
+				return false, fErr
+			}
+			if !groupable {
+				return true, nil
+			}
+			groupIdx := scratch.getOrAddGroup(ref)
+			probeIdx := len(scratch.probes)
+			scratch.probes = append(scratch.probes, getManyLeafProbe{
+				key:      keys[i],
+				outIndex: i,
+				next:     scratch.groups[groupIdx].first,
+			})
+			scratch.groups[groupIdx].first = probeIdx
+			scratch.groups[groupIdx].count++
+			if markPresent {
+				scratch.present[i] = true
+			}
+		}
+		return false, nil
+	}
 
 	for chunkStart := start; chunkStart < len(keys); chunkStart += amacChunkSize {
+		if t.pager.VerifyOnRead() {
+			ng, fErr := populateScalarFrom(chunkStart, true)
+			return ng, true, fErr
+		}
 		chunkEnd := chunkStart + amacChunkSize
 		if chunkEnd > len(keys) {
 			chunkEnd = len(keys)
@@ -673,41 +840,20 @@ func (t *Tree) amacPopulateLeafGroups(
 		if rootRoute.IsInvalidated() || rootRoute.Epoch != rootOwner.RouteEpoch() {
 			rootRoute, rootOwner = t.amacRootRoute()
 			if rootRoute == nil {
-				for i := chunkStart; i < len(keys); i++ {
-					ref, groupable, fErr := t.findLeafRefForGetMany(keys[i], verifyAlways)
-					if fErr == ErrKeyNotFound {
-						if out != nil {
-							out[i] = nil
-						}
-						continue
-					}
-					if fErr != nil {
-						return false, true, fErr
-					}
-					if !groupable {
-						return true, true, nil
-					}
-					groupIdx := scratch.getOrAddGroup(ref)
-					probeIdx := len(scratch.probes)
-					scratch.probes = append(scratch.probes, getManyLeafProbe{
-						key:      keys[i],
-						outIndex: i,
-						next:     scratch.groups[groupIdx].first,
-					})
-					scratch.groups[groupIdx].first = probeIdx
-					scratch.groups[groupIdx].count++
-					if markPresent {
-						scratch.present[i] = true
-					}
-				}
-				return false, true, nil
+				ng, fErr := populateScalarFrom(chunkStart, false)
+				return ng, true, fErr
 			}
 		}
 
 		nextKey := chunkStart
 		active := 0
+		verifyTriggered := false
 		for w := 0; w < amacWindow && nextKey < chunkEnd; w++ {
-			t.amacInitCursor(&cursors[w], nextKey, keys[nextKey], rootRoute, rootOwner)
+			if t.pager.VerifyOnRead() {
+				verifyTriggered = true
+				break
+			}
+			t.amacInitCursor(&cursors[w], nextKey, keys[nextKey], rootRoute, rootOwner, &leafDepth)
 			nextKey++
 			active++
 		}
@@ -722,10 +868,22 @@ func (t *Tree) amacPopulateLeafGroups(
 				case amacStateEmpty:
 					continue
 				case amacStateInternalRoute:
-					t.amacStepInternal(c)
+					if verifyTriggered {
+						c.state = amacStateFallback
+						continue
+					}
+					t.amacStepInternal(c, &leafDepth)
 				case amacStateLeaf:
-					t.amacStepLeaf(c, true)
+					if verifyTriggered {
+						c.state = amacStateFallback
+						continue
+					}
+					t.amacStepLeaf(c, true, &leafDepth)
 				case amacStateEmit:
+					if verifyTriggered {
+						c.state = amacStateFallback
+						continue
+					}
 					if c.hasLeafRef {
 						groupIdx := scratch.getOrAddGroup(c.leafRef)
 						probeIdx := len(scratch.probes)
@@ -742,15 +900,18 @@ func (t *Tree) amacPopulateLeafGroups(
 					} else if out != nil {
 						out[c.keyIdx] = nil
 					}
-					if nextKey < chunkEnd {
-						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner)
+					if !verifyTriggered && t.pager.VerifyOnRead() {
+						verifyTriggered = true
+					}
+					if !verifyTriggered && nextKey < chunkEnd {
+						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner, &leafDepth)
 						nextKey++
 					} else {
 						c.state = amacStateEmpty
 						active--
 					}
 				case amacStateFallback:
-					ref, groupable, fErr := t.findLeafRefForGetMany(c.key, verifyAlways)
+					ref, groupable, fErr := t.findLeafRefForGetMany(c.key, verifyTriggered || t.pager.VerifyOnRead())
 					if fErr == ErrKeyNotFound {
 						if out != nil {
 							out[c.keyIdx] = nil
@@ -773,8 +934,11 @@ func (t *Tree) amacPopulateLeafGroups(
 							scratch.present[c.keyIdx] = true
 						}
 					}
-					if nextKey < chunkEnd {
-						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner)
+					if !verifyTriggered && t.pager.VerifyOnRead() {
+						verifyTriggered = true
+					}
+					if !verifyTriggered && nextKey < chunkEnd {
+						t.amacInitCursor(c, nextKey, keys[nextKey], rootRoute, rootOwner, &leafDepth)
 						nextKey++
 					} else {
 						c.state = amacStateEmpty
@@ -782,6 +946,11 @@ func (t *Tree) amacPopulateLeafGroups(
 					}
 				}
 			}
+		}
+
+		if verifyTriggered {
+			ng, fErr := populateScalarFrom(nextKey, true)
+			return ng, true, fErr
 		}
 	}
 	return false, true, nil

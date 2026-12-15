@@ -1708,16 +1708,13 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 	}
 	if len(keys) < getManyLeafGroupMinKeys {
 		statShard.fallbackCallsTotal.Add(1)
-		if len(keys) >= amacMinKeys && t.pager != nil && !t.pager.VerifyOnRead() {
-			var usedAMAC bool
+		if len(keys) >= amacMinKeys && !amacDisabledForTest && t.pager != nil && !t.pager.VerifyOnRead() {
+			var handled bool
 			var err error
-			arena, usedAMAC, err = t.getManyAppendAMAC(keys, out, arena, 0, statShard)
-			if usedAMAC || err != nil {
+			arena, handled, err = t.getManyAppendAMAC(keys, out, arena, 0, statShard)
+			if handled || err != nil {
 				return arena, err
 			}
-			// If AMAC warmed key 0 and ran scalar fallback for remaining keys,
-			// getManyAppendAMAC already completed all keys.
-			return arena, nil
 		}
 		return t.getManyAppendFallbackFrom(keys, out, arena, 0, t.pager != nil && t.pager.VerifyOnRead())
 	}
@@ -1746,15 +1743,14 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 			if err != nil {
 				return arena, err
 			}
-			if !verifyAlways && len(keys)-(i+1) >= amacMinKeys {
-				var usedAMAC bool
-				arena, usedAMAC, err = t.getManyAppendAMAC(keys, out, arena, i+1, statShard)
-				if usedAMAC || err != nil {
+			if !verifyAlways && !amacDisabledForTest && len(keys)-(i+1) >= amacMinKeys {
+				var handled bool
+				arena, handled, err = t.getManyAppendAMAC(keys, out, arena, i+1, statShard)
+				if handled || err != nil {
 					return arena, err
 				}
-				return arena, nil
 			}
-			return t.getManyAppendFallbackFrom(keys, out, arena, i+1, verifyAlways)
+			return t.getManyAppendFallbackFrom(keys, out, arena, i+1, t.pager != nil && t.pager.VerifyOnRead())
 		}
 		firstRef = ref
 		firstIdx = i
@@ -1866,12 +1862,11 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 	}
 	if len(keys) < getManyLeafGroupMinKeys {
 		statShard.fallbackCallsTotal.Add(1)
-		if len(keys) >= amacMinKeys && t.pager != nil && !t.pager.VerifyOnRead() {
-			usedAMAC, err := t.getManyViewAMAC(keys, 0, fn, statShard)
-			if usedAMAC || err != nil {
+		if len(keys) >= amacMinKeys && !amacDisabledForTest && t.pager != nil && !t.pager.VerifyOnRead() {
+			handled, err := t.getManyViewAMAC(keys, 0, fn, statShard)
+			if handled || err != nil {
 				return err
 			}
-			return nil
 		}
 		return t.getManyViewDirect(keys, fn)
 	}
@@ -1912,12 +1907,11 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 				putLeafRefPageScratch(pointerScratch)
 				pointerScratch = nil
 			}
-			if !verifyAlways && len(keys)-(i+1) >= amacMinKeys {
-				usedAMAC, err := t.getManyViewAMAC(keys, i+1, fn, statShard)
-				if usedAMAC || err != nil {
+			if !verifyAlways && !amacDisabledForTest && len(keys)-(i+1) >= amacMinKeys {
+				handled, err := t.getManyViewAMAC(keys, i+1, fn, statShard)
+				if handled || err != nil {
 					return err
 				}
-				return nil
 			}
 			for j := i + 1; j < len(keys); j++ {
 				keyVerifyAlways := t.pager != nil && t.pager.VerifyOnRead()

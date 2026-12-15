@@ -34,5 +34,8 @@
       "package": "treedb.dev/internal/powerlossoracle",
       "test_name": "TestPowerLossContinuousWitnessesMatchLeanCrashOracle"
     }
+  ],
+  "mutation_tests": [
+    "treedb.dev/internal/powerlossoracle:TestLeanCrashOracleMutationControls"
   ]
 }

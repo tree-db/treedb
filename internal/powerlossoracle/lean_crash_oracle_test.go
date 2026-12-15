@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -185,6 +186,63 @@ func scenarioToLeanInput(s Scenario) leanScenarioInput {
 	}
 }
 
+func fromLeanResources(rs []leanResource) []Resource {
+	out := make([]Resource, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, Resource{
+			Kind:   ResourceKind(r.Kind),
+			ID:     r.ID,
+			Stable: r.Stable,
+			Live:   r.Live,
+		})
+	}
+	return out
+}
+
+func leanInputToScenario(in leanScenarioInput) Scenario {
+	gens := make([]Generation, 0, len(in.Generations))
+	for _, g := range in.Generations {
+		gens = append(gens, Generation{
+			Sequence:    g.Sequence,
+			Recoverable: g.Recoverable,
+			Resources:   fromLeanResources(g.Resources),
+			AppliedLSN:  g.AppliedLSN,
+			LivePages:   g.LivePages,
+		})
+	}
+	acks := make([]Acknowledgement, 0, len(in.Acknowledged))
+	for _, a := range in.Acknowledged {
+		acks = append(acks, Acknowledgement{Sequence: a.Sequence, Durable: a.Durable})
+	}
+	frames := make([]CommandFrame, 0, len(in.CommandFrames))
+	for _, f := range in.CommandFrames {
+		frames = append(frames, CommandFrame{
+			LSN:           f.LSN,
+			ChecksumValid: f.ChecksumValid,
+			Dependencies:  fromLeanResources(f.Dependencies),
+			Applied:       f.Applied,
+		})
+	}
+	return Scenario{
+		Name:                      in.Name,
+		Cut:                       CutPoint(in.Cut),
+		Generations:               gens,
+		Acknowledged:              acks,
+		RecoveredAcknowledgements: in.RecoveredAcknowledgements,
+		LatestSealedSequence:      in.LatestSealedSequence,
+		SelectedSequence:          in.SelectedSequence,
+		OpenedSequence:            in.OpenedSequence,
+		OpenedAppliedLSN:          in.OpenedAppliedLSN,
+		ExpectedKeyValuesByPrefix: in.ExpectedKeyValuesByPrefix,
+		ObservedKeyValuesByPrefix: in.ObservedKeyValuesByPrefix,
+		CommandFrames:             frames,
+		ReusedPages:               in.ReusedPages,
+		RemovedResources:          fromLeanResources(in.RemovedResources),
+		ReopenAttempted:           in.ReopenAttempted,
+		ReopenRejected:            in.ReopenRejected,
+	}
+}
+
 func goScenarioInvariant(err error) string {
 	if err == nil {
 		return ""
@@ -362,10 +420,27 @@ func exhaustiveScenarioCases() []scenarioCase {
 	earlyDel.Name = "viol-early-source-deletion"
 	earlyDel.RemovedResources = []Resource{{Kind: ResourceValueLog, ID: "value-log-1"}}
 
+	// 13. Valid MaxUint64 boundary (no uint64 overflow/wraparound drift between Go and Lean)
+	validMaxUint64 := Scenario{
+		Name:                 "valid-max-uint64-boundary",
+		Cut:                  durabilitycut.AfterMetaSync,
+		Generations:          []Generation{makeCompleteGen(math.MaxUint64, math.MaxUint64, math.MaxUint64-1)},
+		Acknowledged:         []Acknowledgement{{Sequence: math.MaxUint64, Durable: true}},
+		LatestSealedSequence: math.MaxUint64,
+		SelectedSequence:     math.MaxUint64,
+		OpenedSequence:       math.MaxUint64,
+		OpenedAppliedLSN:     math.MaxUint64,
+		ReopenAttempted:      true,
+		CommandFrames: []CommandFrame{
+			{LSN: math.MaxUint64, ChecksumValid: true, Applied: true},
+		},
+	}
+
 	return []scenarioCase{
 		{name: validBase.Name, scenario: validBase, wantInvariant: ""},
 		{name: validWALReplay.Name, scenario: validWALReplay, wantInvariant: ""},
 		{name: validRejected.Name, scenario: validRejected, wantInvariant: ""},
+		{name: validMaxUint64.Name, scenario: validMaxUint64, wantInvariant: ""},
 		{name: missingReopen.Name, scenario: missingReopen, wantInvariant: InvariantPublicReopenMissing},
 		{name: incompleteRoot.Name, scenario: incompleteRoot, wantInvariant: InvariantIncompleteRecoverableRoot},
 		{name: durableAckLost.Name, scenario: durableAckLost, wantInvariant: InvariantDurableAckLost},
@@ -410,11 +485,54 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 	client := proofs.OpenOracle(t)
 
 	// Always verify golden vectors (live Lean recomputes and checks drift;
-	// zero-Lean mode checks committed golden vectors against Go).
+	// zero-Lean mode checks committed golden vectors against Go Scenario.Validate).
 	seedVecs := buildSeedVectors(t)
 	golden := proofs.CheckOrUpdateVectors(t, client, crashProtocolDomain, seedVecs)
 	if len(golden) == 0 {
 		t.Fatal("expected non-empty golden vectors for crash_protocol")
+	}
+
+	fixtureWant := make(map[string]bool)
+	for _, fix := range builtInWitnessFixtures() {
+		fixtureWant["evidence_"+fix.name] = fix.wantValid
+	}
+	checkedScenarioGolden := 0
+	checkedEvidenceGolden := 0
+	for _, v := range golden {
+		switch v.Op {
+		case "eval_scenario":
+			var in leanScenarioInput
+			if err := json.Unmarshal(v.Input, &in); err != nil {
+				t.Fatalf("golden vector %q: decode input: %v", v.Name, err)
+			}
+			var want leanScenarioResult
+			if err := json.Unmarshal(v.Expected, &want); err != nil {
+				t.Fatalf("golden vector %q: decode expected: %v", v.Name, err)
+			}
+			goErr := leanInputToScenario(in).Validate()
+			goInv := goScenarioInvariant(goErr)
+			if want.Valid != (goErr == nil) || want.Invariant != goInv {
+				t.Fatalf("golden vector %q parity mismatch: Go=(valid=%t inv=%q err=%v) Golden=(valid=%t inv=%q detail=%q)",
+					v.Name, goErr == nil, goInv, goErr, want.Valid, want.Invariant, want.Detail)
+			}
+			checkedScenarioGolden++
+		case "check_observed_evidence":
+			var want leanObservedEvidenceResult
+			if err := json.Unmarshal(v.Expected, &want); err != nil {
+				t.Fatalf("golden vector %q: decode expected: %v", v.Name, err)
+			}
+			if expValid, ok := fixtureWant[v.Name]; ok && want.Valid != expValid {
+				t.Fatalf("golden vector %q: valid=%t want=%t (violation=%q detail=%q)",
+					v.Name, want.Valid, expValid, want.Violation, want.Detail)
+			}
+			checkedEvidenceGolden++
+		default:
+			t.Fatalf("unexpected golden vector op %q in %q", v.Op, v.Name)
+		}
+	}
+	if checkedScenarioGolden == 0 || checkedEvidenceGolden == 0 {
+		t.Fatalf("expected both eval_scenario (%d) and check_observed_evidence (%d) golden vectors",
+			checkedScenarioGolden, checkedEvidenceGolden)
 	}
 
 	// Verify all 9 invariant classes + valid cases in Go and against Lean.
@@ -946,9 +1064,31 @@ func TestPowerLossContinuousWitnessesMatchLeanCrashOracle(t *testing.T) {
 	// Deterministic built-in representative trace fixtures when TREEDB_POWERLOSS_EVIDENCE_ROOT is unset
 	// (never silently skipping!).
 	if client == nil {
-		// Zero-Lean fallback: golden vectors already verified in TestLeanCrashOracleScenarioParity;
-		// still validate witness contract normalization invariants locally.
-		t.Log("Lean oracle binary absent and TREEDB_REQUIRE_LEAN_ORACLE unset; verified witness contracts and committed golden vectors")
+		// Zero-Lean fallback: validate witness contract variants/cuts locally and
+		// verify committed evidence golden vectors in read-only mode.
+		knownVariants := map[string]bool{
+			string(VariantSyncedOnly): true, "stable_bytes_only": true,
+			string(VariantTargetMetaOnly): true, "target_metadata_alone": true,
+			string(VariantOneMissingDependency): true, "all_but_one_dependency": true,
+			string(VariantDataWithoutNamespace): true, "data_without_required_name": true,
+			string(VariantNamespaceWithoutData): true, "name_without_required_data": true,
+			string(VariantFullWriteback): true, "all_dirty_bytes": true,
+			string(VariantTornFormat): true, "bounded_format_tear": true,
+			string(VariantOldPageReuse): true, "old_live_page_reuse": true,
+		}
+		for _, wc := range contracts.Cases {
+			if !knownVariants[wc.WritebackVariant] {
+				t.Fatalf("witness contract %q has unrecognized writeback_variant %q", wc.ID, wc.WritebackVariant)
+			}
+			if strings.TrimSpace(wc.CutPoint) == "" {
+				t.Fatalf("witness contract %q has empty cut_point", wc.ID)
+			}
+		}
+		vecs := proofs.LoadVectorFile(t, nil, crashProtocolDomain)
+		if len(vecs) == 0 {
+			t.Fatal("expected non-empty committed golden vectors for crash_protocol")
+		}
+		t.Log("Lean oracle binary absent and TREEDB_REQUIRE_LEAN_ORACLE unset; verified 29 witness contracts and committed golden vectors")
 		return
 	}
 
@@ -1085,4 +1225,275 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 			t.Fatalf("expected fail-closed rejection for older valid slot selection, got %+v", res)
 		}
 	})
+
+	// Negative control 4: command WAL enabled with applied_lsn < durable_wal_lsn
+	t.Run("negative_control_applied_lsn_behind_durable_wal", func(t *testing.T) {
+		mut := validSample
+		mut.Profile = "command_wal_durable"
+		mut.Recovery.AppliedLSN = 2
+		mut.Recovery.DurableWALLSN = 5
+		raw, err := client.Call(crashProtocolDomain, "check_observed_evidence", mut)
+		if err != nil {
+			t.Fatalf("RPC error: %v", err)
+		}
+		var res leanObservedEvidenceResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode result: %v", err)
+		}
+		if res.Valid || res.SelectedSlotOK || res.Violation != "applied-lsn-behind-durable-wal" {
+			t.Fatalf("expected fail-closed rejection for applied_lsn < durable_wal_lsn, got %+v", res)
+		}
+	})
+
+	// Negative control 5: unexpected rejection on a negative_control witness expecting accepted outcome
+	t.Run("negative_control_unexpected_rejection_on_accepted_expectation", func(t *testing.T) {
+		mut := validSample
+		mut.NegativeControl = true
+		mut.ExpectedOutcome = "accepted:old-root"
+		mut.Recovery = leanObservedRecovery{Rejected: true}
+		raw, err := client.Call(crashProtocolDomain, "check_observed_evidence", mut)
+		if err != nil {
+			t.Fatalf("RPC error: %v", err)
+		}
+		var res leanObservedEvidenceResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode result: %v", err)
+		}
+		if res.Valid || res.Violation != "unexpected-rejection" {
+			t.Fatalf("expected unexpected-rejection violation, got %+v", res)
+		}
+	})
+}
+
+// validateScenarioWithBug mirrors Scenario.Validate() using the package's real
+// helper methods while injecting one targeted, realistic logic defect per bug
+// mode so mutation controls exercise real validation divergence against Lean.
+func validateScenarioWithBug(s Scenario, bug string) error {
+	if !s.ReopenAttempted {
+		return Violation{Invariant: InvariantPublicReopenMissing, Detail: "reopen missing"}
+	}
+	newest := s.newestRecoverable()
+	if bug != "skip_incomplete_sealed_root" {
+		for _, generation := range s.Generations {
+			if generation.Recoverable && generation.Sequence <= s.LatestSealedSequence && !generationComplete(generation) {
+				return Violation{Invariant: InvariantIncompleteRecoverableRoot, Detail: "incomplete root"}
+			}
+		}
+	}
+	if bug != "skip_durable_ack_check" {
+		recovered := make(map[uint64]struct{}, len(s.RecoveredAcknowledgements))
+		for _, sequence := range s.RecoveredAcknowledgements {
+			recovered[sequence] = struct{}{}
+		}
+		for _, ack := range s.Acknowledged {
+			_, recoveredByWAL := recovered[ack.Sequence]
+			recoveredByRoot := newest != nil && ack.Sequence <= newest.AppliedLSN
+			if ack.Durable && !recoveredByRoot && !recoveredByWAL {
+				return Violation{Invariant: InvariantDurableAckLost, Detail: "durable ack lost"}
+			}
+		}
+	}
+	if err := s.validateSelectedState(); err != nil {
+		return err
+	}
+	protected := make(map[uint64]uint64)
+	if bug == "only_protect_selected_gen_pages" {
+		// Realistic bug: protect only the selected generation's pages instead of
+		// every recoverable generation (allowing reuse of the fallback slot's live pages).
+		if sel := s.selectedGeneration(); sel != nil && sel.Recoverable {
+			for _, page := range sel.LivePages {
+				protected[page] = sel.Sequence
+			}
+		}
+	} else {
+		for _, generation := range s.Generations {
+			if !generation.Recoverable {
+				continue
+			}
+			for _, page := range generation.LivePages {
+				protected[page] = generation.Sequence
+			}
+		}
+	}
+	for _, page := range s.ReusedPages {
+		if _, ok := protected[page]; ok {
+			return Violation{Invariant: InvariantRecoverablePageReused, Detail: "page reused"}
+		}
+	}
+	if bug != "count_only_relaxed_acks" {
+		if err := s.validateRelaxedSuffix(); err != nil {
+			return err
+		}
+	} else if len(s.RecoveredAcknowledgements) > len(s.Acknowledged) {
+		return Violation{Invariant: InvariantRelaxedNonSuffixLoss, Detail: "count exceeded"}
+	}
+	return nil
+}
+
+// TestLeanCrashOracleMutationControls proves that both the Go<->Lean Scenario.Validate
+// differential harness and the Lean CrashProtocol oracle catch real implementation
+// bugs, protocol fence/slot violations, and invalid JSON wire inputs.
+func TestLeanCrashOracleMutationControls(t *testing.T) {
+	client := proofs.OpenOracle(t)
+
+	// Load committed golden vectors read-only so zero-Lean fallback compares mutants
+	// against Lean-generated golden verdicts without rewriting vectors under
+	// TREEDB_UPDATE_LEAN_VECTORS=1.
+	goldenByName := make(map[string]leanScenarioResult)
+	for _, v := range proofs.LoadVectorFile(t, client, crashProtocolDomain) {
+		if v.Op != "eval_scenario" {
+			continue
+		}
+		var res leanScenarioResult
+		if err := json.Unmarshal(v.Expected, &res); err != nil {
+			t.Fatalf("decode golden %q: %v", v.Name, err)
+		}
+		goldenByName[v.Name] = res
+	}
+
+	evalReference := func(t *testing.T, vecName string, s Scenario) leanScenarioResult {
+		t.Helper()
+		if client != nil {
+			raw, err := client.Call(crashProtocolDomain, "eval_scenario", scenarioToLeanInput(s))
+			if err != nil {
+				t.Fatalf("Lean eval_scenario error: %v", err)
+			}
+			var res leanScenarioResult
+			if err := json.Unmarshal(raw, &res); err != nil {
+				t.Fatalf("decode Lean eval_scenario result: %v", err)
+			}
+			return res
+		}
+		res, ok := goldenByName[vecName]
+		if !ok {
+			t.Fatalf("missing committed golden vector %q for zero-Lean mutation control", vecName)
+		}
+		return res
+	}
+
+	scenarioByName := make(map[string]Scenario)
+	for _, tc := range exhaustiveScenarioCases() {
+		scenarioByName[tc.name] = tc.scenario
+	}
+
+	// Production Scenario.Validate() mutants: each mutant injects one realistic
+	// validation defect (e.g., protecting only the selected slot's pages instead
+	// of all recoverable generations) and must diverge from Lean/golden.
+	mutants := []struct {
+		name     string
+		caseName string
+		wantInv  string
+		bugMode  string
+	}{
+		{
+			name:     "skip_incomplete_sealed_root",
+			caseName: "viol-incomplete-recoverable-root",
+			wantInv:  InvariantIncompleteRecoverableRoot,
+			bugMode:  "skip_incomplete_sealed_root",
+		},
+		{
+			name:     "skip_durable_ack_check",
+			caseName: "viol-durable-ack-lost",
+			wantInv:  InvariantDurableAckLost,
+			bugMode:  "skip_durable_ack_check",
+		},
+		{
+			name:     "count_only_relaxed_acks",
+			caseName: "viol-relaxed-non-suffix-loss",
+			wantInv:  InvariantRelaxedNonSuffixLoss,
+			bugMode:  "count_only_relaxed_acks",
+		},
+		{
+			name:     "only_protect_selected_gen_pages",
+			caseName: "viol-recoverable-page-reused",
+			wantInv:  InvariantRecoverablePageReused,
+			bugMode:  "only_protect_selected_gen_pages",
+		},
+	}
+
+	for _, mc := range mutants {
+		t.Run("scenario_mutant_"+mc.name, func(t *testing.T) {
+			s, ok := scenarioByName[mc.caseName]
+			if !ok {
+				t.Fatalf("missing scenario fixture %q", mc.caseName)
+			}
+			ref := evalReference(t, "scenario_"+mc.caseName, s)
+			realErr := s.Validate()
+			realInv := goScenarioInvariant(realErr)
+			if ref.Valid || ref.Invariant != mc.wantInv {
+				t.Fatalf("reference did not reject %q with %q: got %+v", mc.caseName, mc.wantInv, ref)
+			}
+			if (realErr == nil) != ref.Valid || realInv != ref.Invariant {
+				t.Fatalf("real Scenario.Validate() disagreed with reference: Go=(valid=%t inv=%q) Ref=%+v",
+					realErr == nil, realInv, ref)
+			}
+			mutErr := validateScenarioWithBug(s, mc.bugMode)
+			mutInv := goScenarioInvariant(mutErr)
+			if (mutErr == nil) == ref.Valid && mutInv == ref.Invariant {
+				t.Fatalf("mutation control %q was NOT caught (mutant matched reference %+v)", mc.name, ref)
+			}
+		})
+	}
+
+	if client == nil {
+		return
+	}
+
+	// Observed-evidence negative controls against live Lean.
+	runObservedNegativeControls(t, client, builtInWitnessFixtures()[0].input)
+
+	// Strict JSON wire-bounds and type-validation negative controls against live Lean.
+	malformedCases := []struct {
+		name    string
+		op      string
+		rawJSON string
+	}{
+		{
+			name:    "scenario_uint64_overflow",
+			op:      "eval_scenario",
+			rawJSON: `{"reopen_attempted":true,"latest_sealed_sequence":18446744073709551616}`,
+		},
+		{
+			name:    "scenario_negative_uint64",
+			op:      "eval_scenario",
+			rawJSON: `{"reopen_attempted":true,"selected_sequence":-1}`,
+		},
+		{
+			name:    "scenario_wrong_bool_type",
+			op:      "eval_scenario",
+			rawJSON: `{"reopen_attempted":"true"}`,
+		},
+		{
+			name:    "scenario_live_pages_uint64_overflow",
+			op:      "eval_scenario",
+			rawJSON: `{"reopen_attempted":true,"generations":[{"sequence":1,"recoverable":true,"live_pages":[18446744073709551616]}]}`,
+		},
+		{
+			name:    "scenario_non_object_payload",
+			op:      "eval_scenario",
+			rawJSON: `123`,
+		},
+		{
+			name:    "evidence_recovery_uint64_overflow",
+			op:      "check_observed_evidence",
+			rawJSON: `{"profile":"no_wal_fast","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","events":[],"recovery":{"rejected":false,"commit_seq":18446744073709551616}}`,
+		},
+		{
+			name:    "evidence_wrong_bool_type",
+			op:      "check_observed_evidence",
+			rawJSON: `{"profile":"no_wal_fast","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","negative_control":"yes","events":[],"recovery":{"rejected":false}}`,
+		},
+		{
+			name:    "evidence_non_object_recovery",
+			op:      "check_observed_evidence",
+			rawJSON: `{"profile":"no_wal_fast","writeback_variant":"stable_bytes_only","cut_point":"after-meta-sync","expected_outcome":"accepted:stable-root","events":[],"recovery":123}`,
+		},
+	}
+	for _, tc := range malformedCases {
+		t.Run("wire_reject_"+tc.name, func(t *testing.T) {
+			if _, err := client.CallRaw(crashProtocolDomain, tc.op, json.RawMessage(tc.rawJSON)); err == nil {
+				t.Fatalf("expected Lean %s to reject malformed wire input %s, but call succeeded", tc.op, tc.rawJSON)
+			}
+		})
+	}
 }

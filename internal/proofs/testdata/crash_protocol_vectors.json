@@ -309,6 +309,104 @@
       }
     },
     {
+      "name": "scenario_valid-max-uint64-boundary",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [
+          {
+            "durable": true,
+            "sequence": 18446744073709551615
+          }
+        ],
+        "command_frames": [
+          {
+            "applied": true,
+            "checksum_valid": true,
+            "dependencies": [],
+            "lsn": 18446744073709551615
+          }
+        ],
+        "cut": "after-meta-sync",
+        "expected_kv_by_prefix": {},
+        "generations": [
+          {
+            "applied_lsn": 18446744073709551615,
+            "live_pages": [
+              18446744073709551614
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-18446744073709551615",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-18446744073709551615",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-18446744073709551615",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-18446744073709551615",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-18446744073709551615",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-18446744073709551615",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-18446744073709551615",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-18446744073709551615",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 18446744073709551615
+          }
+        ],
+        "latest_sealed_sequence": 18446744073709551615,
+        "name": "valid-max-uint64-boundary",
+        "observed_kv_by_prefix": {},
+        "opened_applied_lsn": 18446744073709551615,
+        "opened_sequence": 18446744073709551615,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 18446744073709551615
+      },
+      "expected": {
+        "detail": "",
+        "invariant": "",
+        "valid": true
+      }
+    },
+    {
       "name": "scenario_viol-public-reopen-missing",
       "op": "eval_scenario",
       "input": {

@@ -886,33 +886,52 @@ private def checkRoundsWellOrdered (rounds : List (List ProtocolStep)) : Bool :=
 
 open OracleJSON
 
-private def getOptNat (j : Json) (key : String) (default : Nat := 0) : Nat :=
-  match j.getObjVal? key >>= Json.getNat? with
-  | some n => n
-  | none => default
+private def maxUint64 : Nat := 18446744073709551615
 
-private def getOptBool (j : Json) (key : String) (default : Bool := false) : Bool :=
-  match j.getObjVal? key >>= Json.getBool? with
-  | some b => b
-  | none => default
+private def findField (fields : List (String × Json)) (key : String) : Option Json :=
+  (fields.find? (fun p => p.1 == key)).map Prod.snd
 
-private def getOptStr (j : Json) (key : String) (default : String := "") : String :=
-  match j.getObjVal? key >>= Json.getStr? with
-  | some s => s
-  | none => default
+private def requireObj (ctx : String) (j : Json) : Except String (List (String × Json)) :=
+  match j.getObj? with
+  | some fs => .ok fs
+  | none => .error s!"{ctx} must be a JSON object"
 
-private def parseNatList (j : Json) (key : String) : Except String (List Nat) :=
-  match j.getObjVal? key with
+private def parseBoundedUint64 (fieldName : String) (v : Json) : Except String Nat :=
+  match v.getNat? with
+  | some n =>
+    if n ≤ maxUint64 then .ok n
+    else .error s!"field '{fieldName}' out of range: {n} > {maxUint64}"
+  | none => .error s!"field '{fieldName}' must be a uint64 integer"
+
+private def parseOptUint64 (fields : List (String × Json)) (key : String) (default : Nat := 0) : Except String Nat :=
+  match findField fields key with
+  | none => .ok default
+  | some v => parseBoundedUint64 key v
+
+private def parseOptBool (fields : List (String × Json)) (key : String) (default : Bool := false) : Except String Bool :=
+  match findField fields key with
+  | none => .ok default
+  | some v =>
+    match v.getBool? with
+    | some b => .ok b
+    | none => .error s!"field '{key}' must be a boolean"
+
+private def parseOptStr (fields : List (String × Json)) (key : String) (default : String := "") : Except String String :=
+  match findField fields key with
+  | none => .ok default
+  | some v =>
+    match v.getStr? with
+    | some s => .ok s
+    | none => .error s!"field '{key}' must be a string"
+
+private def parseNatList (fields : List (String × Json)) (key : String) : Except String (List Nat) :=
+  match findField fields key with
   | none | some .null => .ok []
-  | some (.arr xs) =>
-    xs.mapM fun item =>
-      match item.getNat? with
-      | some n => .ok n
-      | none => .error s!"expected uint in '{key}'"
+  | some (.arr xs) => xs.mapM (parseBoundedUint64 key)
   | some _ => .error s!"expected array for '{key}'"
 
-private def parseStrList (j : Json) (key : String) : Except String (List String) :=
-  match j.getObjVal? key with
+private def parseStrList (fields : List (String × Json)) (key : String) : Except String (List String) :=
+  match findField fields key with
   | none | some .null => .ok []
   | some (.arr xs) =>
     xs.mapM fun item =>
@@ -921,48 +940,56 @@ private def parseStrList (j : Json) (key : String) : Except String (List String)
       | none => .error s!"expected string in '{key}'"
   | some _ => .error s!"expected array for '{key}'"
 
-private def parseResource (j : Json) : Except String ScenarioResource :=
-  .ok {
-    kind   := getOptStr j "kind"
-    id     := getOptStr j "id"
-    stable := getOptBool j "stable"
-    live   := getOptBool j "live"
-  }
+private def parseResource (j : Json) : Except String ScenarioResource := do
+  let fields ← requireObj "resource" j
+  let kind ← parseOptStr fields "kind"
+  let id ← parseOptStr fields "id"
+  let stable ← parseOptBool fields "stable"
+  let live ← parseOptBool fields "live"
+  return { kind := kind, id := id, stable := stable, live := live }
 
-private def parseResourceList (j : Json) (key : String) : Except String (List ScenarioResource) :=
-  match j.getObjVal? key with
+private def parseResourceList (fields : List (String × Json)) (key : String) : Except String (List ScenarioResource) :=
+  match findField fields key with
   | none | some .null => .ok []
   | some (.arr xs) => xs.mapM parseResource
   | some _ => .error s!"expected array for '{key}'"
 
 private def parseGeneration (j : Json) : Except String ScenarioGeneration := do
-  let rs ← parseResourceList j "resources"
-  let pages ← parseNatList j "live_pages"
+  let fields ← requireObj "generation" j
+  let seq ← parseOptUint64 fields "sequence"
+  let recov ← parseOptBool fields "recoverable"
+  let rs ← parseResourceList fields "resources"
+  let appLSN ← parseOptUint64 fields "applied_lsn"
+  let pages ← parseNatList fields "live_pages"
   return {
-    sequence    := getOptNat j "sequence"
-    recoverable := getOptBool j "recoverable"
+    sequence    := seq
+    recoverable := recov
     resources   := rs
-    appliedLSN  := getOptNat j "applied_lsn"
+    appliedLSN  := appLSN
     livePages   := pages
   }
 
-private def parseAck (j : Json) : Except String ScenarioAck :=
-  .ok {
-    sequence := getOptNat j "sequence"
-    durable  := getOptBool j "durable"
-  }
+private def parseAck (j : Json) : Except String ScenarioAck := do
+  let fields ← requireObj "acknowledgement" j
+  let seq ← parseOptUint64 fields "sequence"
+  let dur ← parseOptBool fields "durable"
+  return { sequence := seq, durable := dur }
 
 private def parseCommandFrame (j : Json) : Except String ScenarioCommandFrame := do
-  let deps ← parseResourceList j "dependencies"
+  let fields ← requireObj "command_frame" j
+  let lsn ← parseOptUint64 fields "lsn"
+  let csum ← parseOptBool fields "checksum_valid"
+  let deps ← parseResourceList fields "dependencies"
+  let app ← parseOptBool fields "applied"
   return {
-    lsn           := getOptNat j "lsn"
-    checksumValid := getOptBool j "checksum_valid"
+    lsn           := lsn
+    checksumValid := csum
     dependencies  := deps
-    applied       := getOptBool j "applied"
+    applied       := app
   }
 
-private def parseKVMap (j : Json) (key : String) : Except String (List (String × List (String × String))) :=
-  match j.getObjVal? key with
+private def parseKVMap (fields : List (String × Json)) (key : String) : Except String (List (String × List (String × String))) :=
+  match findField fields key with
   | none | some .null => .ok []
   | some (.obj prefixes) =>
     prefixes.mapM fun (pfx, val) =>
@@ -977,43 +1004,52 @@ private def parseKVMap (j : Json) (key : String) : Except String (List (String �
   | some _ => .error s!"expected object for '{key}'"
 
 private def parseScenarioModel (payload : Json) : Except String ScenarioModel := do
+  let fields ← requireObj "eval_scenario payload" payload
   let gens ←
-    match payload.getObjVal? "generations" with
+    match findField fields "generations" with
     | none | some .null => .ok []
     | some (.arr xs) => xs.mapM parseGeneration
     | some _ => .error "expected array for 'generations'"
   let acks ←
-    match payload.getObjVal? "acknowledged" with
+    match findField fields "acknowledged" with
     | none | some .null => .ok []
     | some (.arr xs) => xs.mapM parseAck
     | some _ => .error "expected array for 'acknowledged'"
-  let recAcks ← parseNatList payload "recovered_acknowledgements"
+  let recAcks ← parseNatList fields "recovered_acknowledgements"
   let frames ←
-    match payload.getObjVal? "command_frames" with
+    match findField fields "command_frames" with
     | none | some .null => .ok []
     | some (.arr xs) => xs.mapM parseCommandFrame
     | some _ => .error "expected array for 'command_frames'"
-  let reused ← parseNatList payload "reused_pages"
-  let removed ← parseResourceList payload "removed_resources"
-  let expKV ← parseKVMap payload "expected_kv_by_prefix"
-  let obsKV ← parseKVMap payload "observed_kv_by_prefix"
+  let reused ← parseNatList fields "reused_pages"
+  let removed ← parseResourceList fields "removed_resources"
+  let expKV ← parseKVMap fields "expected_kv_by_prefix"
+  let obsKV ← parseKVMap fields "observed_kv_by_prefix"
+  let name ← parseOptStr fields "name"
+  let cut ← parseOptStr fields "cut"
+  let latestSealed ← parseOptUint64 fields "latest_sealed_sequence"
+  let selectedSeq ← parseOptUint64 fields "selected_sequence"
+  let openedSeq ← parseOptUint64 fields "opened_sequence"
+  let openedApplied ← parseOptUint64 fields "opened_applied_lsn"
+  let reopenAttempted ← parseOptBool fields "reopen_attempted"
+  let reopenRejected ← parseOptBool fields "reopen_rejected"
   return {
-    name                      := getOptStr payload "name"
-    cut                       := getOptStr payload "cut"
+    name                      := name
+    cut                       := cut
     generations               := gens
     acknowledged              := acks
     recoveredAcknowledgements := recAcks
-    latestSealedSequence      := getOptNat payload "latest_sealed_sequence"
-    selectedSequence          := getOptNat payload "selected_sequence"
-    openedSequence            := getOptNat payload "opened_sequence"
-    openedAppliedLSN          := getOptNat payload "opened_applied_lsn"
+    latestSealedSequence      := latestSealed
+    selectedSequence          := selectedSeq
+    openedSequence            := openedSeq
+    openedAppliedLSN          := openedApplied
     expectedKVByPrefix        := expKV
     observedKVByPrefix        := obsKV
     commandFrames             := frames
     reusedPages               := reused
     removedResources          := removed
-    reopenAttempted           := getOptBool payload "reopen_attempted"
-    reopenRejected            := getOptBool payload "reopen_rejected"
+    reopenAttempted           := reopenAttempted
+    reopenRejected            := reopenRejected
   }
 
 private def handleEvalScenario (payload : Json) : Except String Json := do
@@ -1033,16 +1069,18 @@ private def handleEvalScenario (payload : Json) : Except String Json := do
     ])
 
 private def handleCheckObservedEvidence (payload : Json) : Except String Json := do
-  let profile := getOptStr payload "profile"
-  let wbRaw := getOptStr payload "writeback_variant"
-  let cutRaw := getOptStr payload "cut_point"
-  let expectedOutcome := getOptStr payload "expected_outcome"
-  let negativeControl := getOptBool payload "negative_control"
-  let events ← parseStrList payload "events"
-  let recObj :=
-    match payload.getObjVal? "recovery" with
-    | some r => r
-    | none => .obj []
+  let fields ← requireObj "check_observed_evidence payload" payload
+  let _caseID ← parseOptStr fields "case_id"
+  let profile ← parseOptStr fields "profile"
+  let wbRaw ← parseOptStr fields "writeback_variant"
+  let cutRaw ← parseOptStr fields "cut_point"
+  let expectedOutcome ← parseOptStr fields "expected_outcome"
+  let _negativeControl ← parseOptBool fields "negative_control"
+  let events ← parseStrList fields "events"
+  let recFields ←
+    match findField fields "recovery" with
+    | some r => requireObj "recovery" r
+    | none => .error "missing required field 'recovery'"
 
   let wb ←
     match CrashWriteback.normalize wbRaw with
@@ -1053,27 +1091,26 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
     | some c => .ok c
     | none => .error s!"unknown cut_point: {cutRaw}"
 
-  let rejected := getOptBool recObj "rejected"
-  let commitSeq := getOptNat recObj "commit_seq"
-  let appliedLSN := getOptNat recObj "applied_lsn"
-  let selectedSlot := getOptNat recObj "selected_slot"
-  let durableRootCommitSeq := getOptNat recObj "durable_root_commit_seq"
-  let slot0Seq := getOptNat recObj "slot0_commit_seq"
-  let slot1Seq := getOptNat recObj "slot1_commit_seq"
-  let durableWALLSN := getOptNat recObj "durable_wal_lsn"
+  let rejected ← parseOptBool recFields "rejected"
+  let commitSeq ← parseOptUint64 recFields "commit_seq"
+  let appliedLSN ← parseOptUint64 recFields "applied_lsn"
+  let selectedSlot ← parseOptUint64 recFields "selected_slot"
+  let durableRootCommitSeq ← parseOptUint64 recFields "durable_root_commit_seq"
+  let _durableRootDurableSeq ← parseOptUint64 recFields "durable_root_durable_seq"
+  let slot0Seq ← parseOptUint64 recFields "slot0_commit_seq"
+  let slot1Seq ← parseOptUint64 recFields "slot1_commit_seq"
+  let durableWALLSN ← parseOptUint64 recFields "durable_wal_lsn"
 
   let rounds := partitionEventRounds events
-  let fenceOK :=
-    if negativeControl then true
-    else checkRoundsWellOrdered rounds
+  let fenceOK := checkRoundsWellOrdered rounds
 
   let walEnabled := profile == "command_wal_durable" || profile == "command_wal_relaxed"
   let expectRejected := expectedOutcome.startsWith "rejected:"
 
   let (slotOK, violation, detail) : (Bool × String × String) :=
     if rejected then
-      if !expectRejected && !negativeControl then
-        (false, "unexpected-rejection", "non-negative-control accepted expectation was rejected")
+      if !expectRejected then
+        (false, "unexpected-rejection", "accepted expectation was rejected")
       else if commitSeq != 0 || appliedLSN != 0 then
         (false, "rejected-nonzero-state", "rejected recovery reported non-zero commit_seq or applied_lsn")
       else

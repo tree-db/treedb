@@ -230,6 +230,7 @@ private def removeOneStr (target : String) : List String → Option (List String
     events according to the `sync-file:` target(s) observed inside the bracket. -/
 def primaryCapsuleIndexResource : String := "index:primary"
 def dataIndexResource : String := "index:data"
+def invalidIndexResource : String := "index:invalid"
 
 /-- Publication round phase for strict metadata write/sync and fence-ordering enforcement:
     - `preMeta`: dependency, namespace directory, pre-meta publication-seal, and
@@ -427,9 +428,21 @@ def allowedCrashOutcomes (st : DiskState) (wb : CrashWriteback) : List CrashOutc
   | .syncedOnly | .fullWriteback =>
     [evalCapsuleAndWAL a b st.walFrames]
   | .tornFormat =>
-    [evalCapsuleAndWAL { a with slot := { a.slot with valid := false } } b st.walFrames,
-     evalCapsuleAndWAL a { b with slot := { b.slot with valid := false } } st.walFrames,
-     evalCapsuleAndWAL a b st.walFrames]
+    match st.tornResource with
+    | none =>
+      [evalCapsuleAndWAL { a with slot := { a.slot with valid := false } } b st.walFrames,
+       evalCapsuleAndWAL a { b with slot := { b.slot with valid := false } } st.walFrames,
+       evalCapsuleAndWAL a b st.walFrames]
+    | some tornRes =>
+      let tornA :=
+        if a.slot.valid && a.slot.commitSeq == tornRes then
+          [evalCapsuleAndWAL { a with slot := { a.slot with valid := false } } b st.walFrames]
+        else []
+      let tornB :=
+        if b.slot.valid && b.slot.commitSeq == tornRes then
+          [evalCapsuleAndWAL a { b with slot := { b.slot with valid := false } } st.walFrames]
+        else []
+      tornA ++ tornB ++ [evalCapsuleAndWAL a b st.walFrames]
   | .targetMetaOnly | .oneMissingDependency | .dataWithoutNamespace | .namespaceWithoutData =>
     [evalCapsuleAndWAL a b st.walFrames,
      .rejected "incomplete-dependency-closure"]
@@ -742,11 +755,25 @@ private theorem allowedCrashOutcomes_accepted_origin
     · cases h2
   · simp only [List.mem_singleton] at hMem
     exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, hMem.symm⟩
-  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
-    rcases hMem with h1 | h2 | h3
-    · exact ⟨_, _, _, _, rfl, Or.inr rfl, Or.inl rfl, h1.symm⟩
-    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inr rfl, h2.symm⟩
-    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, h3.symm⟩
+  · cases hTorn : st.tornResource with
+    | none =>
+      simp only [hTorn, List.mem_cons, List.not_mem_nil, or_false] at hMem
+      rcases hMem with h1 | h2 | h3
+      · exact ⟨_, _, _, _, rfl, Or.inr rfl, Or.inl rfl, h1.symm⟩
+      · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inr rfl, h2.symm⟩
+      · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, h3.symm⟩
+    | some tornRes =>
+      simp only [hTorn, List.mem_append, List.mem_singleton] at hMem
+      rcases hMem with (hA | hB) | hBoth
+      · split at hA
+        · simp only [List.mem_singleton] at hA
+          exact ⟨_, _, _, _, rfl, Or.inr rfl, Or.inl rfl, hA.symm⟩
+        · cases hA
+      · split at hB
+        · simp only [List.mem_singleton] at hB
+          exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inr rfl, hB.symm⟩
+        · cases hB
+      · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, hBoth.symm⟩
   · cases hReuse : hasPageReuseViolation st
     · simp only [hReuse, Bool.false_eq_true, ↓reduceIte, List.mem_singleton] at hMem
       exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, hMem.symm⟩
@@ -1278,52 +1305,67 @@ private def activeWindowRoundEvents (events : List String) (replayWindow : Strin
 private def isPrimaryCapsuleSyncTarget (target : String) : Bool :=
   target == "index.db.primary" || target.endsWith "/index.db.primary"
 
+private def isDataIndexSyncTarget (target : String) : Bool :=
+  !isPrimaryCapsuleSyncTarget target &&
+    (target == "index.db" || target.endsWith "/index.db" ||
+     target == "index.db.next" || target.endsWith "/index.db.next")
+
 private def extractSyncFileTarget (ev : String) : Option String :=
   if ev.startsWith "sync-file:" then some (ev.drop 10) else none
 
 /-- Linear-time classification of plain `"index"` on `before/after-index-data-sync`
     cut events using the `sync-file:` target(s) observed inside each bracket:
-    - Any CLOSED bracket (`before-index-data-sync:index .. after-index-data-sync:index`)
-      is `"index:primary"` iff at least one `sync-file:` target appears inside the
-      bracket and every target is `index.db.primary` (or ends with `/index.db.primary`);
-      otherwise `"index:data"`.
+    - Any CLOSED bracket (`before-index-data-sync:index .. after-index-data-sync:index`):
+      - `"index:primary"` iff `>=1` `sync-file:` target appears inside the bracket
+        and every target is `index.db.primary` (or ends with `/index.db.primary`);
+      - `"index:data"` iff `>=1` `sync-file:` target appears inside the bracket
+        and every target is a valid data-index file (`index.db` / `index.db.next`);
+      - `"index:invalid"` otherwise (empty bracket or non-index file such as WAL/vlog),
+        which never clears `sealNeedsIndexSync`, never sets `preMetaIndexSynced`,
+        and fails `.metaSyncing`.
     - An UNCLOSED crash-truncated bracket at EOF that opened inside `.metaSyncing`
       (after `before-meta-sync` and before `after-meta-sync`) with no trailing cut
-      events and no conflicting non-primary `sync-file:` target is classified
-      `"index:primary"` (so a legal crash at `before-index-data-sync` inside
-      `.metaSyncing` before `sync-file:index.db.primary` is accepted), whereas an
-      unclosed bracket with a non-primary `sync-file:` (e.g. `index.db`) or flushed
-      mid-stream is classified `"index:data"`.
-    - Any explicit non-`"index"` resource suffix is preserved verbatim. -/
+      events and no `sync-file:` target yet (or only `index.db.primary` targets)
+      is classified `"index:primary"`. -/
 private def classifyIndexSyncEvents (windowEvents : List String) : List ProtocolEvent :=
-  let flushMidStream (outRev : List ProtocolEvent) (bufRev : List ProtocolEvent) (sawSync allPrimary : Bool) :
-      List ProtocolEvent :=
-    let res := if sawSync && allPrimary then primaryCapsuleIndexResource else dataIndexResource
+  let classifyClosed (sawSync allPrimary allData : Bool) : String :=
+    if sawSync && allPrimary then primaryCapsuleIndexResource
+    else if sawSync && allData then dataIndexResource
+    else invalidIndexResource
+  let flushMidStream (outRev : List ProtocolEvent) (bufRev : List ProtocolEvent)
+      (sawSync allPrimary allData : Bool) : List ProtocolEvent :=
+    let res := classifyClosed sawSync allPrimary allData
     let openEv : ProtocolEvent := { step := .beforeIndexDataSync, resource := res }
     bufRev ++ (openEv :: outRev)
   let (outRev, openBracket, _) :=
     windowEvents.foldl
-      (fun (acc : List ProtocolEvent × Option (List ProtocolEvent × Bool × Bool × Bool) × Bool) ev =>
+      (fun (acc : List ProtocolEvent × Option (List ProtocolEvent × Bool × Bool × Bool × Bool) × Bool) ev =>
         let (outRev, openOpt, inMetaSync) := acc
         match extractCutEventFromTrace ev with
         | none =>
           match openOpt, extractSyncFileTarget ev with
-          | some (bufRev, _, allPrimary, openedInMetaSync), some target =>
-            (outRev, some (bufRev, true, allPrimary && isPrimaryCapsuleSyncTarget target, openedInMetaSync), inMetaSync)
+          | some (bufRev, _, allPrimary, allData, openedInMetaSync), some target =>
+            (outRev,
+             some (bufRev, true,
+                   allPrimary && isPrimaryCapsuleSyncTarget target,
+                   allData && isDataIndexSyncTarget target,
+                   openedInMetaSync),
+             inMetaSync)
           | _, _ => (outRev, openOpt, inMetaSync)
         | some pe =>
           if pe.step == .beforeIndexDataSync && pe.resource == "index" then
             let outRev' :=
               match openOpt with
               | none => outRev
-              | some (bufRev, sawSync, allPrimary, _) => flushMidStream outRev bufRev sawSync allPrimary
-            (outRev', some ([], false, true, inMetaSync), inMetaSync)
+              | some (bufRev, sawSync, allPrimary, allData, _) =>
+                flushMidStream outRev bufRev sawSync allPrimary allData
+            (outRev', some ([], false, true, true, inMetaSync), inMetaSync)
           else if pe.step == .afterIndexDataSync && pe.resource == "index" then
             match openOpt with
             | none =>
-              ({ step := .afterIndexDataSync, resource := dataIndexResource } :: outRev, none, inMetaSync)
-            | some (bufRev, sawSync, allPrimary, _) =>
-              let res := if sawSync && allPrimary then primaryCapsuleIndexResource else dataIndexResource
+              ({ step := .afterIndexDataSync, resource := invalidIndexResource } :: outRev, none, inMetaSync)
+            | some (bufRev, sawSync, allPrimary, allData, _) =>
+              let res := classifyClosed sawSync allPrimary allData
               let openEv : ProtocolEvent := { step := .beforeIndexDataSync, resource := res }
               let closeEv : ProtocolEvent := { step := .afterIndexDataSync, resource := res }
               (closeEv :: (bufRev ++ (openEv :: outRev)), none, inMetaSync)
@@ -1331,24 +1373,27 @@ private def classifyIndexSyncEvents (windowEvents : List String) : List Protocol
             let outRev' :=
               match openOpt with
               | none => outRev
-              | some (bufRev, sawSync, allPrimary, _) => flushMidStream outRev bufRev sawSync allPrimary
+              | some (bufRev, sawSync, allPrimary, allData, _) =>
+                flushMidStream outRev bufRev sawSync allPrimary allData
             (pe :: outRev', none, false)
           else
             let inMetaSync' := if pe.step == .beforeMetaSync then true else inMetaSync
             match openOpt with
             | none => (pe :: outRev, none, inMetaSync')
-            | some (bufRev, sawSync, allPrimary, openedInMetaSync) =>
-              (outRev, some (pe :: bufRev, sawSync, allPrimary, openedInMetaSync), inMetaSync'))
+            | some (bufRev, sawSync, allPrimary, allData, openedInMetaSync) =>
+              (outRev, some (pe :: bufRev, sawSync, allPrimary, allData, openedInMetaSync), inMetaSync'))
       ([], none, false)
   let finalRev :=
     match openBracket with
     | none => outRev
-    | some (bufRev, sawSync, allPrimary, openedInMetaSync) =>
+    | some (bufRev, sawSync, allPrimary, allData, openedInMetaSync) =>
       let res :=
-        if (sawSync && allPrimary) || (openedInMetaSync && allPrimary && bufRev.isEmpty) then
+        if (sawSync && allPrimary) || (openedInMetaSync && !sawSync && bufRev.isEmpty) then
           primaryCapsuleIndexResource
-        else
+        else if sawSync && allData then
           dataIndexResource
+        else
+          invalidIndexResource
       let openEv : ProtocolEvent := { step := .beforeIndexDataSync, resource := res }
       bufRev ++ (openEv :: outRev)
   finalRev.reverse

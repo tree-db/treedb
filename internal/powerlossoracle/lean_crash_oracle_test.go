@@ -1293,16 +1293,18 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 			if err := json.Unmarshal(rawUnrel, &gotUnrel); err != nil {
 				t.Fatalf("decode unrelated torn result: %v", err)
 			}
-			foundCommit2 := false
-			for _, o := range gotUnrel.Outcomes {
-				if o.Kind == "accepted" && o.SlotID != nil && *o.SlotID == 1 && o.CommitSeq == 2 {
-					foundCommit2 = true
-					break
-				}
-			}
-			if !foundCommit2 {
-				t.Fatalf("expected unrelated torn_resource=99 to allow commit 2 from slot 1, got %+v", gotUnrel.Outcomes)
-			}
+			assertCrashCutResult(t, "torn_unrelated_resource_99", gotUnrel, crashCutModelCase{
+				wantNormWB:               "torn-format",
+				wantOutcomes:             1,
+				wantFirstKind:            "accepted",
+				wantSlotID:               1,
+				wantCommitSeq:            2,
+				wantDurableSeq:           2,
+				wantAppliedLSN:           2,
+				wantReplayedLSNs:         []uint64{},
+				wantDurableAcksPreserved: true,
+				wantLostDurableAcks:      []uint64{},
+			})
 
 			inClosure := base
 			inClosure.TornResource = uint64Ptr(2)
@@ -1314,11 +1316,18 @@ func TestLeanCrashOracleScenarioParity(t *testing.T) {
 			if err := json.Unmarshal(rawIn, &gotIn); err != nil {
 				t.Fatalf("decode in-closure torn result: %v", err)
 			}
-			for _, o := range gotIn.Outcomes {
-				if o.Kind == "accepted" && o.CommitSeq == 2 {
-					t.Fatalf("expected in-closure torn_resource=2 to exclude commit 2, got %+v", gotIn.Outcomes)
-				}
-			}
+			assertCrashCutResult(t, "torn_in_closure_resource_2", gotIn, crashCutModelCase{
+				wantNormWB:               "torn-format",
+				wantOutcomes:             1,
+				wantFirstKind:            "accepted",
+				wantSlotID:               0,
+				wantCommitSeq:            1,
+				wantDurableSeq:           1,
+				wantAppliedLSN:           1,
+				wantReplayedLSNs:         []uint64{},
+				wantDurableAcksPreserved: true,
+				wantLostDurableAcks:      []uint64{},
+			})
 		})
 
 		// Randomized parity fuzzing (deterministic seed) when live Lean oracle is active.
@@ -2997,6 +3006,35 @@ func runObservedNegativeControls(t *testing.T, client *proofs.OracleClient, vali
 		mut.ObservedReplayWindow = ""
 		mut.WritebackVariant = "all_dirty_bytes"
 		checkViolation(t, mut, "variant-id-writeback-mismatch", false, false)
+	})
+
+	// Negative control 40: substituting sync-file:command.wal for sync-file:index.db
+	// inside before/after-index-data-sync after a pre-meta publication-seal write
+	// classifies as index:invalid and must NOT clear the publication-seal fence.
+	t.Run("negative_control_non_index_sync_target_does_not_clear_seal_fence", func(t *testing.T) {
+		mut := validAccepted
+		mut.NegativeControl = false
+		mut.CutPoint = "after-meta-sync"
+		mut.DeclaredCutPoint = "after-meta-sync"
+		mut.ExpectedCutID = "cut/neg-wal-target-in-idx-sync/after-meta-sync/000"
+		mut.ObservedCutID = mut.ExpectedCutID
+		mut.ExpectedReplayWindow = ""
+		mut.ObservedReplayWindow = ""
+		mut.ObservedEventCount = 1
+		mut.Events = []string{
+			"cut:before-dependency-file-sync:command-wal",
+			"cut:after-dependency-file-sync:command-wal",
+			"cut:before-publication-seal-write:publication-seal",
+			"cut:after-publication-seal-write:publication-seal",
+			"cut:before-index-data-sync:index",
+			"sync-file:command.wal",
+			"cut:after-index-data-sync:index",
+			"cut:before-meta-write:meta",
+			"cut:after-meta-write:meta",
+			"cut:before-meta-sync:meta",
+			"cut:after-meta-sync:meta",
+		}
+		checkViolation(t, mut, "protocol-fence-order-violation", true, false)
 	})
 }
 

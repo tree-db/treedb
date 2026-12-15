@@ -11,6 +11,8 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -449,6 +451,294 @@ func TestScanBorrowedDocuments_W10_CacheDisabledTightCOWBudgetAndUnmapped(t *tes
 		_ = db.Close()
 	}()
 	verifyTightScans("unmapped_tight_budget", col)
+}
+
+func TestScanBorrowedDocuments_W10_MixedGroupedUngroupedTightCOWBudget(t *testing.T) {
+	dir := t.TempDir()
+	openDB := func(tightBudget bool, disableComp bool) (*treedb.DB, *CollectionManager, *Collection) {
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		opts.ValueLog.PointerThreshold = 64
+		opts.ValueLog.GroupedFrameCacheEntries = -1
+		if disableComp {
+			opts.ValueLog.Compression = treedb.ValueLogCompressionOff
+		} else {
+			opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
+			opts.ValueLog.BlockCodec = treedb.ValueLogBlockMinLZ
+		}
+		if tightBudget {
+			limits := treedb.DefaultCOWMemtableLimits()
+			limits.MaxInFlightBytes = 8 << 20
+			limits.MaxTotalBytes = 16 << 20
+			limits.MaxRetiredBytes = 16 << 20
+			limits.MaxGenerationBytes = 4 << 20
+			opts.COWMemtableLimits = limits
+		}
+		db, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend, err := db.NativeSemanticBackend()
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		mgr := NewCollectionManager(backend)
+		col, err := mgr.OpenCollection("mixed_w10")
+		if err != nil {
+			if _, createErr := mgr.CreateCollection(&CollectionMeta{
+				Name: "mixed_w10",
+				Options: CollectionOptions{
+					DocumentFormat: DocumentFormatJSON,
+				},
+			}); createErr != nil {
+				_ = mgr.Close()
+				_ = db.Close()
+				t.Fatal(createErr)
+			}
+			col, err = mgr.OpenCollection("mixed_w10")
+			if err != nil {
+				_ = mgr.Close()
+				_ = db.Close()
+				t.Fatal(err)
+			}
+		}
+		return db, mgr, col
+	}
+
+	// Phase 1: write grouped compressed docs + small inline docs.
+	db, mgr, col := openDB(false, false)
+	want := make(map[string][]byte, 320)
+	padGrouped := string(bytes.Repeat([]byte("g"), 1024))
+	for start := 0; start < 256; start += 64 {
+		ids := make([][]byte, 0, 64)
+		docs := make([][]byte, 0, 64)
+		for i := start; i < start+64; i++ {
+			id := fmt.Sprintf("doc-%06d", i)
+			var doc []byte
+			if i%5 == 0 {
+				// Inline document (< PointerThreshold).
+				doc = []byte(fmt.Sprintf(`{"id":%d,"k":"in"}`, i))
+			} else {
+				doc = makeBorrowedScan7444Doc(i, padGrouped)
+			}
+			ids = append(ids, []byte(id))
+			docs = append(docs, doc)
+			want[id] = doc
+		}
+		if err := col.nativeJSON.InsertBatch(col.name, ids, docs); err != nil {
+			t.Fatalf("InsertBatch grouped: %v", err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint grouped: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase 2: reopen with compression off and write large ungrouped pointer docs
+	// (> 4 KiB to force valueScratch growth after grouped cursor pins!).
+	db, mgr, col = openDB(false, true)
+	padLarge := string(bytes.Repeat([]byte("u"), 8192))
+	ids := make([][]byte, 0, 64)
+	docs := make([][]byte, 0, 64)
+	for i := 256; i < 320; i++ {
+		id := fmt.Sprintf("doc-%06d", i)
+		doc := makeBorrowedScan7444Doc(i, padLarge)
+		ids = append(ids, []byte(id))
+		docs = append(docs, doc)
+		want[id] = doc
+	}
+	if err := col.nativeJSON.InsertBatch(col.name, ids, docs); err != nil {
+		t.Fatalf("InsertBatch ungrouped: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint ungrouped: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase 3: reopen under constrained COWBudget with GroupedFrameCacheEntries=-1
+	// and verify sequential, PK-range (forward & reverse), parallel ranges, and
+	// parallel partitions all succeed with exact payload parity.
+	db, mgr, col = openDB(true, false)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+
+	// 1. Sequential borrowed scan.
+	seqSeen := 0
+	if _, err := col.ScanBorrowedDocumentsFunc(len(want)+1, func(rec BorrowedDocumentRecord) (bool, error) {
+		w, ok := want[string(rec.ID)]
+		if !ok || !bytes.Equal(rec.Document, w) {
+			return false, fmt.Errorf("seq mismatch id=%q", rec.ID)
+		}
+		seqSeen++
+		return true, nil
+	}); err != nil || seqSeen != len(want) {
+		t.Fatalf("seq scan: seen=%d want=%d err=%v", seqSeen, len(want), err)
+	}
+
+	// 2. PK-range forward & reverse scans.
+	for _, rev := range []bool{false, true} {
+		rangeSeen := 0
+		if _, err := col.ScanBorrowedDocumentsRangeFunc(PrimaryKeyRangeScanOptions{
+			Start:          []byte("doc-000010"),
+			HasStart:       true,
+			StartInclusive: true,
+			End:            []byte("doc-000310"),
+			HasEnd:         true,
+			Reverse:        rev,
+		}, len(want)+1, func(rec BorrowedDocumentRecord) (bool, error) {
+			w, ok := want[string(rec.ID)]
+			if !ok || !bytes.Equal(rec.Document, w) {
+				return false, fmt.Errorf("range rev=%v mismatch id=%q", rev, rec.ID)
+			}
+			rangeSeen++
+			return true, nil
+		}); err != nil || rangeSeen != 300 {
+			t.Fatalf("range rev=%v: seen=%d want=300 err=%v", rev, rangeSeen, err)
+		}
+	}
+
+	// 3. Parallel range scan (exercises nativeParRunRanges).
+	var parRangeCount atomic.Int64
+	if err := col.ScanBorrowedDocumentsParallel(context.Background(), ParallelRowScanOptions{
+		Workers: 4,
+	}, func(_ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		for {
+			rec, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			w, exists := want[string(rec.ID)]
+			if !exists || !bytes.Equal(rec.Document, w) {
+				return fmt.Errorf("par range mismatch id=%q", rec.ID)
+			}
+			parRangeCount.Add(1)
+		}
+	}); err != nil || int(parRangeCount.Load()) != len(want) {
+		t.Fatalf("par range scan: count=%d want=%d err=%v", parRangeCount.Load(), len(want), err)
+	}
+
+	// 4. Parallel partitions scan (exercises nativeParRunPartitions).
+	var parPartCount atomic.Int64
+	if err := col.ScanBorrowedDocumentsParallelPartitions(context.Background(), ParallelRowScanOptions{
+		Workers:       4,
+		MinPartitions: 8,
+	}, func(_ int, _ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		for {
+			rec, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			w, exists := want[string(rec.ID)]
+			if !exists || !bytes.Equal(rec.Document, w) {
+				return fmt.Errorf("par part mismatch id=%q", rec.ID)
+			}
+			parPartCount.Add(1)
+		}
+	}); err != nil || int(parPartCount.Load()) != len(want) {
+		t.Fatalf("par part scan: count=%d want=%d err=%v", parPartCount.Load(), len(want), err)
+	}
+}
+
+type fakeLazyCursorOpener struct {
+	opens  int
+	closes int
+	refuse bool
+}
+
+type fakeLazyCursor struct {
+	opener *fakeLazyCursorOpener
+}
+
+func (o *fakeLazyCursorOpener) OpenNativeGroupedValueCursor() backenddb.NativeGroupedValueCursor {
+	o.opens++
+	if o.refuse {
+		return nil
+	}
+	return &fakeLazyCursor{opener: o}
+}
+
+func (c *fakeLazyCursor) BorrowGroupedValue(ptr page.ValuePtr) ([]byte, bool, error) {
+	return []byte("borrowed"), true, nil
+}
+
+func (c *fakeLazyCursor) Close() {
+	c.opener.closes++
+}
+
+func TestScanBorrowedDocuments_W10_LazyGroupedCursorLifecycle(t *testing.T) {
+	ungroupedPtr := page.ValuePtr{FileID: 1, Offset: 16}
+	groupedPtr := page.ValuePtr{FileID: 1, Offset: 16, Length: page.ValuePtrMarkGrouped(64, 0)}
+
+	// 1. Ungrouped pointers must never open a cursor.
+	opener := &fakeLazyCursorOpener{}
+	cur := lazyGroupedScanCursor{opener: opener}
+	if v, ok, err := cur.borrow(ungroupedPtr); err != nil || ok || v != nil {
+		t.Fatalf("ungrouped borrow: v=%v ok=%v err=%v", v, ok, err)
+	}
+	if opener.opens != 0 {
+		t.Fatalf("expected 0 opens on ungrouped pointer, got %d", opener.opens)
+	}
+	// First grouped pointer opens lazily once.
+	if v, ok, err := cur.borrow(groupedPtr); err != nil || !ok || string(v) != "borrowed" {
+		t.Fatalf("grouped borrow: v=%q ok=%v err=%v", v, ok, err)
+	}
+	if opener.opens != 1 || opener.closes != 0 {
+		t.Fatalf("after first grouped borrow: opens=%d closes=%d want 1,0", opener.opens, opener.closes)
+	}
+	// releaseAndDisable closes once and disables subsequent borrows.
+	if !cur.releaseAndDisable() {
+		t.Fatal("expected first releaseAndDisable to return true")
+	}
+	if cur.releaseAndDisable() {
+		t.Fatal("expected second releaseAndDisable to return false")
+	}
+	if opener.closes != 1 {
+		t.Fatalf("expected 1 close after releaseAndDisable, got %d", opener.closes)
+	}
+	if v, ok, err := cur.borrow(groupedPtr); err != nil || ok || v != nil {
+		t.Fatalf("disabled borrow: v=%v ok=%v err=%v", v, ok, err)
+	}
+	if opener.opens != 1 {
+		t.Fatalf("disabled cursor must not reopen: opens=%d", opener.opens)
+	}
+	cur.close()
+	if opener.closes != 1 {
+		t.Fatalf("close after releaseAndDisable must not double-close: closes=%d", opener.closes)
+	}
+
+	// 2. Open refusal disables cursor without retrying every record.
+	refuseOpener := &fakeLazyCursorOpener{refuse: true}
+	refused := lazyGroupedScanCursor{opener: refuseOpener}
+	for i := 0; i < 4; i++ {
+		if v, ok, err := refused.borrow(groupedPtr); err != nil || ok || v != nil {
+			t.Fatalf("refused borrow %d: v=%v ok=%v err=%v", i, v, ok, err)
+		}
+	}
+	if refuseOpener.opens != 1 {
+		t.Fatalf("expected single open attempt on refusal, got %d", refuseOpener.opens)
+	}
+	refused.close()
 }
 
 func TestNativeUpdateBatchPrefetch_W10_ConditionalTxnCursorActivation(t *testing.T) {

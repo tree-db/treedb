@@ -979,9 +979,9 @@ func nativeParRunRanges(
 			charge := initialCharge
 			valueScratchCharge := initialValueScratchCharge
 			valueScratch := make([]byte, 0, initialValueScratchCap)
-			var borrowedCursor backenddb.NativeGroupedValueCursor
+			var groupedCursor lazyGroupedScanCursor
 			if hasValCursor {
-				borrowedCursor = physicalValCursorOpener.OpenNativeGroupedValueCursor()
+				groupedCursor.opener = physicalValCursorOpener
 			}
 
 			closeCur := func() error {
@@ -995,9 +995,7 @@ func nativeParRunRanges(
 				return err
 			}
 			defer func() {
-				if borrowedCursor != nil {
-					borrowedCursor.Close()
-				}
+				groupedCursor.close()
 				if err := closeCur(); err != nil {
 					recordErr(err)
 				}
@@ -1017,7 +1015,12 @@ func nativeParRunRanges(
 					return memtable.ErrCOWCapacity
 				}
 				if err := lease.Resize(charge + delta); err != nil {
-					return err
+					if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+						err = lease.Resize(charge + delta)
+					}
+					if err != nil {
+						return err
+					}
 				}
 				charge += delta
 				return nil
@@ -1093,8 +1096,8 @@ func nativeParRunRanges(
 						var doc []byte
 						if flags&node.FlagPointer != 0 {
 							borrowedOK := false
-							if borrowedCursor != nil && page.ValuePtrIsGrouped(ptr) {
-								val, ok, err := borrowedCursor.BorrowGroupedValue(ptr)
+							if groupedCursor.opener != nil && page.ValuePtrIsGrouped(ptr) {
+								val, ok, err := groupedCursor.borrow(ptr)
 								if err != nil {
 									_ = closeCur()
 									return BorrowedDocumentRecord{}, false, err
@@ -1107,6 +1110,9 @@ func nativeParRunRanges(
 							if !borrowedOK {
 								if hasValInto {
 									val, err := physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+									if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+										val, err = physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+									}
 									if err != nil {
 										_ = closeCur()
 										return BorrowedDocumentRecord{}, false, err
@@ -1122,6 +1128,9 @@ func nativeParRunRanges(
 									doc = val
 								} else {
 									val, err := physicalVal.NativeValueAtPointer(ptr, nil)
+									if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+										val, err = physicalVal.NativeValueAtPointer(ptr, nil)
+									}
 									if err != nil {
 										_ = closeCur()
 										return BorrowedDocumentRecord{}, false, err
@@ -1420,16 +1429,14 @@ func nativeParRunPartitions(
 		charge := initialCharge
 		valueScratchCharge := initialValueScratchCharge
 		valueScratch := make([]byte, 0, initialValueScratchCap)
-		var borrowedCursor backenddb.NativeGroupedValueCursor
+		var groupedCursor lazyGroupedScanCursor
 		if hasValCursor {
-			borrowedCursor = physicalValCursorOpener.OpenNativeGroupedValueCursor()
+			groupedCursor.opener = physicalValCursorOpener
 		}
 		completedNormally := false
 
 		defer func() {
-			if borrowedCursor != nil {
-				borrowedCursor.Close()
-			}
+			groupedCursor.close()
 			projection = tree.OwnedPointerProjectionWorkspace{}
 			valueScratch = nil
 			if keepLease && completedNormally {
@@ -1453,7 +1460,12 @@ func nativeParRunPartitions(
 				return memtable.ErrCOWCapacity
 			}
 			if err := lease.Resize(charge + delta); err != nil {
-				return err
+				if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+					err = lease.Resize(charge + delta)
+				}
+				if err != nil {
+					return err
+				}
 			}
 			charge += delta
 			return nil
@@ -1563,8 +1575,8 @@ func nativeParRunPartitions(
 					var doc []byte
 					if flags&node.FlagPointer != 0 {
 						borrowedOK := false
-						if borrowedCursor != nil && page.ValuePtrIsGrouped(ptr) {
-							val, ok, err := borrowedCursor.BorrowGroupedValue(ptr)
+						if groupedCursor.opener != nil && page.ValuePtrIsGrouped(ptr) {
+							val, ok, err := groupedCursor.borrow(ptr)
 							if err != nil {
 								done = true
 								return BorrowedDocumentRecord{}, false, err
@@ -1577,6 +1589,9 @@ func nativeParRunPartitions(
 						if !borrowedOK {
 							if hasValInto {
 								val, err := physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									val, err = physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+								}
 								if err != nil {
 									done = true
 									return BorrowedDocumentRecord{}, false, err
@@ -1592,6 +1607,9 @@ func nativeParRunPartitions(
 								doc = val
 							} else {
 								val, err := physicalVal.NativeValueAtPointer(ptr, nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									val, err = physicalVal.NativeValueAtPointer(ptr, nil)
+								}
 								if err != nil {
 									done = true
 									return BorrowedDocumentRecord{}, false, err

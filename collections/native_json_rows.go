@@ -1168,26 +1168,24 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 			}
 			numFrames := len(frameStarts)
 			frameStarts = append(frameStarts, len(ptrTasks))
-			prefetchFrameRun := func(cursor *backenddb.NativeGroupedValueCursor, start, end int, admitFn func(uint64) error) {
+			prefetchFrameRun := func(groupedCursor *lazyGroupedScanCursor, start, end int, admitFn func(uint64) error) {
 				readWithCursorRelease := func(ptr page.ValuePtr) ([]byte, error) {
 					val, err := physical.NativeValueAtPointer(ptr, admitFn)
-					if errors.Is(err, memtable.ErrCOWCapacity) && *cursor != nil {
-						(*cursor).Close()
-						*cursor = nil
+					if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
 						val, err = physical.NativeValueAtPointer(ptr, admitFn)
 					}
 					return val, err
 				}
-				if *cursor != nil && page.ValuePtrIsGrouped(ptrTasks[start].ptr) {
+				if groupedCursor.opener != nil && !groupedCursor.disabled && page.ValuePtrIsGrouped(ptrTasks[start].ptr) {
 					for k := start; k < end; k++ {
-						if *cursor == nil {
+						if groupedCursor.disabled {
 							ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
 							if ptrErrs[k] != nil {
 								return
 							}
 							continue
 						}
-						val, ok, err := (*cursor).BorrowGroupedValue(ptrTasks[k].ptr)
+						val, ok, err := groupedCursor.borrow(ptrTasks[k].ptr)
 						if err != nil {
 							ptrErrs[k] = err
 							return
@@ -1198,13 +1196,10 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 								continue
 							}
 							if err := admitFn(memtable.COWAllocationCharge(uint64(len(val)))); err != nil {
-								if errors.Is(err, memtable.ErrCOWCapacity) {
-									// Release the worker cursor (including selfLease
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									// Released the worker cursor (including selfLease
 									// and any detached pins) so row-staging headroom
-									// is reclaimed, then fall back to ordinary pointer
-									// reads for k and remaining items.
-									(*cursor).Close()
-									*cursor = nil
+									// is reclaimed; fall back to ordinary pointer reads.
 									ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
 									if ptrErrs[k] != nil {
 										return
@@ -1238,19 +1233,13 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 				workers = 16
 			}
 			if workers < 2 {
-				var cursor backenddb.NativeGroupedValueCursor
-				closeCursor := func() {
-					if cursor != nil {
-						cursor.Close()
-						cursor = nil
-					}
-				}
+				var groupedCursor lazyGroupedScanCursor
 				if hasCursor {
-					cursor = cursorOpener.OpenNativeGroupedValueCursor()
-					defer closeCursor()
+					groupedCursor.opener = cursorOpener
+					defer groupedCursor.close()
 				}
 				for f := 0; f < numFrames; f++ {
-					prefetchFrameRun(&cursor, frameStarts[f], frameStarts[f+1], admitStage)
+					prefetchFrameRun(&groupedCursor, frameStarts[f], frameStarts[f+1], admitStage)
 				}
 			} else {
 				var admitMu sync.Mutex
@@ -1262,23 +1251,17 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 				}
 				var nextFrame atomic.Int64
 				runWorker := func() {
-					var cursor backenddb.NativeGroupedValueCursor
-					closeCursor := func() {
-						if cursor != nil {
-							cursor.Close()
-							cursor = nil
-						}
-					}
+					var groupedCursor lazyGroupedScanCursor
 					if hasCursor {
-						cursor = cursorOpener.OpenNativeGroupedValueCursor()
-						defer closeCursor()
+						groupedCursor.opener = cursorOpener
+						defer groupedCursor.close()
 					}
 					for {
 						f := int(nextFrame.Add(1) - 1)
 						if f >= numFrames {
 							return
 						}
-						prefetchFrameRun(&cursor, frameStarts[f], frameStarts[f+1], admitLocked)
+						prefetchFrameRun(&groupedCursor, frameStarts[f], frameStarts[f+1], admitLocked)
 					}
 				}
 				var wg sync.WaitGroup

@@ -1877,12 +1877,19 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 			operationErr = errors.Join(operationErr, physical.close())
 			cursor, start, curEnd, valueScratch, reverseScratch = nil, nil, nil, nil, nil
 		}()
+		var groupedCursor lazyGroupedScanCursor
+		defer groupedCursor.close()
 		admit := func(n uint64) error {
 			if n > ^uint64(0)-charge {
 				return memtable.ErrCOWCapacity
 			}
 			if err := lease.Resize(charge + n); err != nil {
-				return err
+				if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+					err = lease.Resize(charge + n)
+				}
+				if err != nil {
+					return err
+				}
 			}
 			charge += n
 			return nil
@@ -1892,12 +1899,8 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
 		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
 		physicalValCursorOpener, hasValCursor := r.capture.(nativePhysicalGroupedValueCursorOpener)
-		var borrowedCursor backenddb.NativeGroupedValueCursor
 		if hasValCursor && !reconstruct {
-			borrowedCursor = physicalValCursorOpener.OpenNativeGroupedValueCursor()
-			if borrowedCursor != nil {
-				defer borrowedCursor.Close()
-			}
+			groupedCursor.opener = physicalValCursorOpener
 		}
 		scanned := 0
 		forward := false
@@ -1953,9 +1956,9 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 				if !reconstruct {
 					if entry.Flags&node.FlagPointer != 0 {
 						borrowedOK := false
-						if borrowedCursor != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
+						if groupedCursor.opener != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
 							var val []byte
-							val, borrowedOK, err = borrowedCursor.BorrowGroupedValue(entry.ValuePtr)
+							val, borrowedOK, err = groupedCursor.borrow(entry.ValuePtr)
 							if err != nil {
 								return false, err
 							}
@@ -1967,6 +1970,9 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 							if hasValInto {
 								var val []byte
 								val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+								}
 								if err != nil {
 									return false, err
 								}
@@ -1980,6 +1986,9 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 								doc = val
 							} else {
 								doc, err = r.readValue(entry.ValuePtr, nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									doc, err = r.readValue(entry.ValuePtr, nil)
+								}
 								if err != nil {
 									return false, err
 								}

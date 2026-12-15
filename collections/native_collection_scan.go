@@ -189,6 +189,48 @@ func (cb *nativeBorrowedScanCallback) invoke(val []byte) error {
 	return err
 }
 
+// lazyGroupedScanCursor lazily opens a NativeGroupedValueCursor on the first
+// grouped value-log pointer so inline/ungrouped scans never reserve cursor
+// COWBudget, and releases+disables the cursor on ErrCOWCapacity so fallback
+// reads and scratch resizes reclaim the cursor's full COWBudget headroom.
+type lazyGroupedScanCursor struct {
+	opener   nativePhysicalGroupedValueCursorOpener
+	cursor   backenddb.NativeGroupedValueCursor
+	disabled bool
+}
+
+func (c *lazyGroupedScanCursor) borrow(ptr page.ValuePtr) ([]byte, bool, error) {
+	if c.disabled || c.opener == nil || !page.ValuePtrIsGrouped(ptr) {
+		return nil, false, nil
+	}
+	if c.cursor == nil {
+		c.cursor = c.opener.OpenNativeGroupedValueCursor()
+		if c.cursor == nil {
+			c.disabled = true
+			return nil, false, nil
+		}
+	}
+	return c.cursor.BorrowGroupedValue(ptr)
+}
+
+func (c *lazyGroupedScanCursor) releaseAndDisable() bool {
+	c.disabled = true
+	if c.cursor == nil {
+		return false
+	}
+	c.cursor.Close()
+	c.cursor = nil
+	return true
+}
+
+func (c *lazyGroupedScanCursor) close() {
+	if c.cursor != nil {
+		c.cursor.Close()
+		c.cursor = nil
+	}
+	c.disabled = true
+}
+
 func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -225,12 +267,19 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 			operationErr = errors.Join(operationErr, physical.close())
 			cursor, start, valueScratch = nil, nil, nil
 		}()
+		var groupedCursor lazyGroupedScanCursor
+		defer groupedCursor.close()
 		admit := func(n uint64) error {
 			if n > ^uint64(0)-charge {
 				return memtable.ErrCOWCapacity
 			}
 			if err := lease.Resize(charge + n); err != nil {
-				return err
+				if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+					err = lease.Resize(charge + n)
+				}
+				if err != nil {
+					return err
+				}
 			}
 			charge += n
 			return nil
@@ -240,16 +289,12 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
 		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
 		physicalValCursorOpener, hasValCursor := r.capture.(nativePhysicalGroupedValueCursorOpener)
-		var borrowedCursor backenddb.NativeGroupedValueCursor
 		if hasValCursor && !reconstruct {
-			borrowedCursor = physicalValCursorOpener.OpenNativeGroupedValueCursor()
-			if borrowedCursor != nil {
-				defer borrowedCursor.Close()
-			}
+			groupedCursor.opener = physicalValCursorOpener
 		}
 		physicalValBorrowed, hasValBorrowed := r.capture.(nativePhysicalValueBorrowedReader)
 		var borrowedCB *nativeBorrowedScanCallback
-		if borrowedCursor == nil && hasValBorrowed && !reconstruct {
+		if !hasValCursor && hasValBorrowed && !reconstruct {
 			borrowedCB = nativeBorrowedScanCallbackPool.Get().(*nativeBorrowedScanCallback)
 			borrowedCB.fn = fn
 			defer func() {
@@ -293,9 +338,9 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 				if !reconstruct {
 					if entry.Flags&node.FlagPointer != 0 {
 						borrowedOK := false
-						if borrowedCursor != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
+						if groupedCursor.opener != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
 							var val []byte
-							val, borrowedOK, err = borrowedCursor.BorrowGroupedValue(entry.ValuePtr)
+							val, borrowedOK, err = groupedCursor.borrow(entry.ValuePtr)
 							if err != nil {
 								return false, err
 							}
@@ -323,6 +368,9 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 							if hasValInto {
 								var val []byte
 								val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+								}
 								if err != nil {
 									return false, err
 								}
@@ -336,6 +384,9 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 								doc = val
 							} else {
 								doc, err = r.readValue(entry.ValuePtr, nil)
+								if errors.Is(err, memtable.ErrCOWCapacity) && groupedCursor.releaseAndDisable() {
+									doc, err = r.readValue(entry.ValuePtr, nil)
+								}
 								if err != nil {
 									return false, err
 								}

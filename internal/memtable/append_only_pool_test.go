@@ -10,8 +10,8 @@ import (
 	"time"
 	"unsafe"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func TestPutAppendOnlyEntriesRetainsNoPointers(t *testing.T) {
@@ -1198,6 +1198,50 @@ func TestAppendOnlyLatestIndexReserveHintBounds(t *testing.T) {
 		t.Fatalf("reserve hint above cap: got=%d want %d", got, appendOnlyLatestIndexMaxReserve)
 	}
 	large.mu.Unlock()
+}
+
+func TestAppendOnlyHashSlotsPoolReusesExactPowerOfTwoAndClears(t *testing.T) {
+	const targetCap = 1 << appendOnlyHashSlotPoolMinShift
+	orig := make([]appendOnlyHashSlot, targetCap)
+	orig[0] = appendOnlyHashSlot{hash: 0xdeadbeef, entryPlus1: 42}
+	orig[targetCap-1] = appendOnlyHashSlot{hash: 0xcafebabe, entryPlus1: 99}
+
+	putAppendOnlyHashSlots(orig)
+	got := getAppendOnlyHashSlots(targetCap)
+	if len(got) != targetCap || cap(got) != targetCap {
+		t.Fatalf("got len=%d cap=%d want %d", len(got), cap(got), targetCap)
+	}
+	if got[0].entryPlus1 != 0 || got[0].hash != 0 || got[targetCap-1].entryPlus1 != 0 || got[targetCap-1].hash != 0 {
+		t.Fatalf("reused hash slots were not cleared: first=%+v last=%+v", got[0], got[targetCap-1])
+	}
+	putAppendOnlyHashSlots(got)
+
+	// Non-power-of-2 and out-of-range capacities must not match any pool bucket.
+	for _, badCap := range []int{0, 16, 128, targetCap + 1, (1 << appendOnlyHashSlotPoolMaxShift) * 2} {
+		if _, ok := appendOnlyHashSlotPoolIndex(badCap); ok {
+			t.Fatalf("capacity %d unexpectedly accepted by hash slot pool", badCap)
+		}
+	}
+}
+
+func TestAppendOnlyLatestIndexHonorsReserveHint(t *testing.T) {
+	m := NewAppendOnlyWithEntryCapacity(16)
+	m.ReserveAdditionalEntries(4096)
+	m.mu.Lock()
+	got := m.latestIndexReserveHintLocked(1)
+	m.mu.Unlock()
+	if got != 4096 {
+		t.Fatalf("latestIndexReserveHintLocked(1) after ReserveAdditionalEntries(4096) = %d, want 4096", got)
+	}
+
+	capped := NewAppendOnlyWithEntryCapacity(16)
+	capped.ReserveAdditionalEntries(appendOnlyLatestIndexMaxReserve * 2)
+	capped.mu.Lock()
+	gotCapped := capped.latestIndexReserveHintLocked(1)
+	capped.mu.Unlock()
+	if gotCapped != appendOnlyLatestIndexMaxReserve {
+		t.Fatalf("latestIndexReserveHintLocked(1) above cap = %d, want %d", gotCapped, appendOnlyLatestIndexMaxReserve)
+	}
 }
 
 func TestAppendOnlyLateMixedKeyLatestIndexReserveStaysCapped(t *testing.T) {

@@ -2069,10 +2069,14 @@ func (db *DB) compactStorageLeafGenerationPlan(ctx context.Context, opts LeafGen
 		db.valueLogStateCaptured("compact-carry-plan", published)
 		key, ok := leafGenerationPlanStateKey(published, opts)
 		if ok && key == carry.key && published.LeafGenerations != nil && published.LeafGenerations.sourceManifest != nil {
-			plan := db.leafGenerationPlanFromLiveStats(opts, published, published.LeafGenerations.sourceManifest, carry.live)
+			plan, planErr := db.leafGenerationPlanFromLiveStats(ctx, opts, published, published.LeafGenerations.sourceManifest, carry.live)
+			closeErr := snap.Close()
+			if planErr != nil {
+				return LeafGenerationPlan{}, errors.Join(planErr, closeErr)
+			}
 			plan.stateKey = key
 			plan.liveStats = cloneLeafGenerationLiveScanStats(carry.live)
-			return plan, snap.Close()
+			return plan, closeErr
 		}
 		carry.invalidate()
 		if err := snap.Close(); err != nil {
@@ -2324,7 +2328,10 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 
 	protectedRootIDs, protectedSystemRootIDs := in.protectedRootIDs, in.protectedSystemRootIDs
 	leafPackOpts := compactStorageLeafPackFromPlanOptions(opts, protectedRootIDs, protectedSystemRootIDs)
-	leafPlan := db.compactStorageLeafGenerationPlanFromAudit(leafGenerationPackFromPlanPlanOptions(leafPackOpts), in, raw.leafGenerationLive)
+	leafPlan, err := db.compactStorageLeafGenerationPlanFromAudit(ctx, leafGenerationPackFromPlanPlanOptions(leafPackOpts), in, raw.leafGenerationLive)
+	if err != nil {
+		return debt, err
+	}
 	leafPlan = compactStorageFilterIgnoredLeafPackPlan(leafPlan, leafPackOpts, ignoredLeafPackRawFileIDs)
 	stats.LeafGenerationPlan = leafPlan
 	leafPackGenerations, leafPackBytes, err := compactStorageLeafPackDebtFromPlan(leafPlan, leafPackOpts)

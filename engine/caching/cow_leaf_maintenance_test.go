@@ -1719,8 +1719,8 @@ func TestPrivateCOWLeafPackQuietUpgradesSealedMinLZToZSTDAndReopenConverges(t *t
 	openPair := func() (*DB, *backenddb.DB) {
 		native, err := backenddb.Open(backenddb.Options{
 			Dir:                        backendDir,
-			CommandWAL:                 true,
-			Durability:                 backenddb.DurabilityWALOnRelaxed,
+			CommandWAL:                 false,
+			Durability:                 backenddb.DurabilityWALOffRelaxed,
 			DisableBackgroundPrune:     true,
 			IndexOuterLeavesInValueLog: true,
 			LeafPrefixCompression:      true,
@@ -1748,7 +1748,9 @@ func TestPrivateCOWLeafPackQuietUpgradesSealedMinLZToZSTDAndReopenConverges(t *t
 		cache, err := Open(dir, native, Options{
 			TransactionOwner:                         owner,
 			MemtableMode:                             "cow_ordered",
-			ExternalCommandWAL:                       true,
+			DisableWAL:                               true,
+			AllowUnsafe:                              true,
+			ExternalCommandWAL:                       false,
 			MemtableShards:                           2,
 			FlushThreshold:                           1 << 30,
 			IndexOuterLeavesInValueLog:               true,

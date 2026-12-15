@@ -12,10 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestCompactStorageAudit_DryRunUsesOneSharedWalkAndNoLegacyScanners(t *testing.T) {
@@ -365,7 +365,10 @@ func TestCompactStorageAudit_ProtectedRootsOnlyExtendLeafProjection(t *testing.T
 	if err != nil {
 		t.Fatalf("legacy leaf plan: %v", err)
 	}
-	gotLeaf := db.compactStorageLeafGenerationPlanFromAudit(leafOpts, input, got.leafGenerationLive)
+	gotLeaf, err := db.compactStorageLeafGenerationPlanFromAudit(context.Background(), leafOpts, input, got.leafGenerationLive)
+	if err != nil {
+		t.Fatalf("shared leaf plan: %v", err)
+	}
 	if !reflect.DeepEqual(compactStorageAuditPublicLeafPlan(gotLeaf), compactStorageAuditPublicLeafPlan(wantLeaf)) {
 		t.Fatalf("leaf plan mismatch:\nshared=%+v\nlegacy=%+v", gotLeaf, wantLeaf)
 	}
@@ -527,7 +530,10 @@ func TestCompactStorageAudit_ProtectedPagerRootsMatchStandalonePlansWithMemoReus
 	if err != nil {
 		t.Fatalf("legacy leaf plan: %v", err)
 	}
-	gotLeaf := db.compactStorageLeafGenerationPlanFromAudit(leafOpts, input, got.leafGenerationLive)
+	gotLeaf, err := db.compactStorageLeafGenerationPlanFromAudit(context.Background(), leafOpts, input, got.leafGenerationLive)
+	if err != nil {
+		t.Fatalf("shared leaf plan: %v", err)
+	}
 	if !reflect.DeepEqual(compactStorageAuditPublicLeafPlan(gotLeaf), compactStorageAuditPublicLeafPlan(wantLeaf)) {
 		t.Fatalf("leaf plan mismatch:\nshared=%+v\nlegacy=%+v", gotLeaf, wantLeaf)
 	}

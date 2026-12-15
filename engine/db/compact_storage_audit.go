@@ -10,8 +10,8 @@ import (
 	"sort"
 	"sync"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 type compactStorageAuditKey struct {
@@ -850,17 +850,17 @@ func (db *DB) compactStorageFencedUnreferencedFromAudit(opts CompactStorageOptio
 	return ids, bytes
 }
 
-func (db *DB) compactStorageLeafGenerationPlanFromAudit(opts LeafGenerationPlanOptions, in *compactStorageAuditInput, liveScan leafGenerationLiveScanStats) LeafGenerationPlan {
+func (db *DB) compactStorageLeafGenerationPlanFromAudit(ctx context.Context, opts LeafGenerationPlanOptions, in *compactStorageAuditInput, liveScan leafGenerationLiveScanStats) (LeafGenerationPlan, error) {
 	var plan LeafGenerationPlan
 	if !db.indexOuterLeavesInValueLog {
 		plan.Admission = leafGenerationPlanAdmissionDisabled
-		return plan
+		return plan, nil
 	}
 	if in == nil || in.manifest == nil || in.snap == nil || in.snap.state == nil {
 		plan.Admission = leafGenerationPlanAdmissionNoCandidates
-		return plan
+		return plan, nil
 	}
-	return db.leafGenerationPlanFromLiveStats(opts, in.snap.state, in.manifest, liveScan)
+	return db.leafGenerationPlanFromLiveStats(ctx, opts, in.snap.state, in.manifest, liveScan)
 }
 
 func (db *DB) compactStorageLeafGenerationGCFromAudit(ctx context.Context, in *compactStorageAuditInput, liveScan leafGenerationLiveScanStats) (LeafGenerationGCStats, error) {

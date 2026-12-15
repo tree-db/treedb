@@ -185,12 +185,14 @@ func TestLeafVlogZSTD_DurabilityDurable_ReopenCrashRecoveryAndIntegrity(t *testi
 
 	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
+			t.Setenv("TREEDB_LEAF_VLOG_HOT_MINLZ", "")
 			dir := t.TempDir()
 
-			// 1. Subprocess writes initial batch, checkpoints (producing ZSTD leaf_vlog
+			// 1. Subprocess writes initial batch, checkpoints (producing leaf_vlog
 			//    segments), writes a post-checkpoint durable batch, and exits abruptly.
 			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperLeafVlogZSTDCrashWriter$")
 			cmd.Env = append(os.Environ(),
+				"TREEDB_LEAF_VLOG_HOT_MINLZ=",
 				leafVlogZSTDCrashHelperEnv+"=1",
 				leafVlogZSTDCrashDirEnv+"="+dir,
 				leafVlogZSTDCrashModeEnv+"="+mode,

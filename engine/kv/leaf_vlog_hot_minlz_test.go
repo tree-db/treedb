@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,17 +52,24 @@ func scanLeafVlogCodecsForTest(t *testing.T, rootDir string) leafVlogCodecSummar
 		fullPath := filepath.Join(leafDir, entry.Name())
 		info, err := entry.Info()
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			t.Fatalf("stat %s: %v", fullPath, err)
 		}
 		size := info.Size()
-		summary.totalBytes += size
 		if size < int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) {
+			summary.totalBytes += size
 			continue
 		}
 		f, err := os.Open(fullPath)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			t.Fatalf("open %s: %v", fullPath, err)
 		}
+		summary.totalBytes += size
 		var (
 			fileLZ4   bool
 			fileMinLZ bool

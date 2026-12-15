@@ -348,7 +348,10 @@ func (db *DB) LeafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 	if err != nil {
 		return plan, err
 	}
-	plan = db.leafGenerationPlanFromLiveStats(opts, snap.state, manifest, liveScan)
+	plan, err = db.leafGenerationPlanFromLiveStats(ctx, opts, snap.state, manifest, liveScan)
+	if err != nil {
+		return LeafGenerationPlan{}, err
+	}
 	if key, ok := leafGenerationPlanStateKey(snap.state, opts); ok {
 		plan.stateKey = key
 	}
@@ -367,11 +370,11 @@ func leafGenerationPlanStateKey(state *DBState, opts LeafGenerationPlanOptions) 
 	return key, true
 }
 
-func (db *DB) leafGenerationPlanFromLiveStats(opts LeafGenerationPlanOptions, state *DBState, manifest *leafGenerationManifest, liveScan leafGenerationLiveScanStats) LeafGenerationPlan {
+func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGenerationPlanOptions, state *DBState, manifest *leafGenerationManifest, liveScan leafGenerationLiveScanStats) (LeafGenerationPlan, error) {
 	var plan LeafGenerationPlan
 	if state == nil || manifest == nil {
 		plan.Admission = leafGenerationPlanAdmissionNoCandidates
-		return plan
+		return plan, nil
 	}
 	plan.CurrentCommitSeq = state.CommitSeq
 	plan.CurrentGenerationID = manifest.CurrentGenerationID
@@ -463,6 +466,11 @@ func (db *DB) leafGenerationPlanFromLiveStats(opts LeafGenerationPlanOptions, st
 
 	if !opts.Force && opts.repackCodecUpgradeToZSTD && db.leafGenerationPackTargetCodecIsZSTD() {
 		for i := range plan.Generations {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return LeafGenerationPlan{}, err
+				}
+			}
 			g := &plan.Generations[i]
 			if g.State != leafGenerationStateSealed || g.BytesLive <= 0 || g.WholeGenerationGCEligible || g.SkipReason == leafGenerationPlanSkipRemoteImmutable {
 				continue
@@ -470,7 +478,11 @@ func (db *DB) leafGenerationPlanFromLiveStats(opts LeafGenerationPlanOptions, st
 			if opts.MinPublishedAgeCommits > 0 && g.AgeCommits < opts.MinPublishedAgeCommits {
 				continue
 			}
-			if !db.leafGenerationHasFastCodecFrames(set, g.FileIDs) {
+			hasFast, err := db.leafGenerationHasFastCodecFrames(ctx, set, g.FileIDs)
+			if err != nil {
+				return LeafGenerationPlan{}, err
+			}
+			if !hasFast {
 				continue
 			}
 			g.CodecUpgradeEligible = true
@@ -504,7 +516,7 @@ func (db *DB) leafGenerationPlanFromLiveStats(opts LeafGenerationPlanOptions, st
 	plan.ExpectedReclaimRatioPPM = ratioPPM(plan.CandidateBytesDead, plan.CandidateBytesTotal)
 	plan.ExpectedReclaimPerByteCopiedPPM = ratioPPM(plan.CandidateBytesDead, plan.CandidateBytesToCopy)
 	plan.Admission = leafGenerationPlanAdmission(opts, plan)
-	return plan
+	return plan, nil
 }
 
 func (db *DB) leafGenerationPackTargetCodecIsZSTD() bool {
@@ -521,8 +533,13 @@ func (db *DB) leafGenerationPackTargetCodecIsZSTD() bool {
 	return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
 }
 
-func (db *DB) leafGenerationHasFastCodecFrames(set *valuelog.Set, fileIDs []uint32) bool {
+func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelog.Set, fileIDs []uint32) (bool, error) {
 	for _, rawFileID := range fileIDs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
 		if rawFileID == 0 {
 			continue
 		}
@@ -530,19 +547,25 @@ func (db *DB) leafGenerationHasFastCodecFrames(set *valuelog.Set, fileIDs []uint
 			if f := set.Files[page.ValueLogFileID(rawFileID)]; f != nil && f.File != nil && !f.IsRemote() {
 				if has, known := f.CachedSealedHasFastBlockCodec(); known {
 					if has {
-						return true
+						return true, nil
 					}
 					continue
 				}
 				if info, err := f.File.Stat(); err == nil {
 					has, complete, scanErr := valuelog.ReaderAtHasAnyBlockCodecFramesContext(
-						context.Background(), f.File, info.Size(), valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ,
+						ctx, f.File, info.Size(), valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ,
 					)
-					if scanErr == nil && complete {
+					if scanErr != nil {
+						if ctx != nil && ctx.Err() != nil {
+							return false, ctx.Err()
+						}
+						continue
+					}
+					if complete {
 						f.SetCachedSealedHasFastBlockCodec(has)
 					}
 					if has {
-						return true
+						return true, nil
 					}
 				}
 				continue
@@ -557,17 +580,26 @@ func (db *DB) leafGenerationHasFastCodecFrames(set *valuelog.Set, fileIDs []uint
 			continue
 		}
 		info, statErr := f.Stat()
-		hasFast := statErr == nil && valuelogReaderAtHasFastBlockCodecFrames(f, info.Size())
+		var (
+			hasFast bool
+			scanErr error
+		)
+		if statErr == nil {
+			hasFast, _, scanErr = valuelogReaderAtHasFastBlockCodecFramesContext(ctx, f, info.Size())
+		}
 		_ = f.Close()
+		if scanErr != nil && ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		if hasFast {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-func valuelogReaderAtHasFastBlockCodecFrames(r io.ReaderAt, size int64) bool {
-	return valuelog.ReaderAtHasAnyBlockCodecFrames(r, size, valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ)
+func valuelogReaderAtHasFastBlockCodecFramesContext(ctx context.Context, r io.ReaderAt, size int64) (bool, bool, error) {
+	return valuelog.ReaderAtHasAnyBlockCodecFramesContext(ctx, r, size, valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ)
 }
 
 func leafGenerationPlanAdmission(opts LeafGenerationPlanOptions, plan LeafGenerationPlan) string {

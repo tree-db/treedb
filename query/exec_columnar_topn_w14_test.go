@@ -343,13 +343,11 @@ func TestW14DictStringTopK_ParityAndSingleNeqFastPath(t *testing.T) {
 		}, baseOpts)
 	}
 
-	// 2. Non-empty single colPredDictNeq literal that is actually present in
-	// the unfiltered top results (in buildW14TopNFixture, u=0 has lead='z' so
-	// "z_phrase_00000_p00" is present; query the actual top non-empty value first
-	// to guarantee the inline <> check actively excludes a live winning string).
+	// 2. Non-empty single colPredDictNeq literal that sits at rank #1 of the
+	// unfiltered DESC Top-K window so the inline <> check actively excludes a
+	// live winning string right inside the returned result window.
 	topProbe, err := Compile(fx.colCol, fx.mgr, QueryPlan{
-		Filter:      Neq(Field("search_phrase"), Lit(StringValue(""))),
-		OrderBy:     []OrderBySpec{{Field: "search_phrase", Desc: false}},
+		OrderBy:     []OrderBySpec{{Field: "search_phrase", Desc: true}},
 		PostProject: w14Proj("search_phrase"),
 		Limit:       1,
 	}, baseOpts)
@@ -357,18 +355,21 @@ func TestW14DictStringTopK_ParityAndSingleNeqFastPath(t *testing.T) {
 		t.Fatalf("compile probe: %v", err)
 	}
 	probeRes, err := topProbe.Execute(ctx)
-	if err != nil || len(probeRes.Rows) != 1 {
-		t.Fatalf("exec probe: err=%v rows=%d", err, len(probeRes.Rows))
+	if err != nil {
+		t.Fatalf("exec probe: %v", err)
 	}
-	presentMinPhrase := probeRes.Rows[0].Values[0].AsString()
-	if presentMinPhrase == "" {
-		t.Fatalf("expected non-empty presentMinPhrase")
+	if len(probeRes.Rows) != 1 {
+		t.Fatalf("exec probe: rows=%d want 1", len(probeRes.Rows))
 	}
-	assertParity("SingleDictNeq_NonEmpty_ASC", QueryPlan{
-		Filter:      Neq(Field("search_phrase"), Lit(StringValue(presentMinPhrase))),
-		OrderBy:     []OrderBySpec{{Field: "search_phrase", Desc: false}},
+	presentMaxPhrase := probeRes.Rows[0].Values[0].AsString()
+	if presentMaxPhrase == "" {
+		t.Fatalf("expected non-empty presentMaxPhrase")
+	}
+	assertParity("SingleDictNeq_NonEmpty_DESC", QueryPlan{
+		Filter:      Neq(Field("search_phrase"), Lit(StringValue(presentMaxPhrase))),
+		OrderBy:     []OrderBySpec{{Field: "search_phrase", Desc: true}},
 		PostProject: w14Proj("search_phrase"),
-		Offset:      2,
+		Offset:      0,
 		Limit:       12,
 	}, baseOpts)
 

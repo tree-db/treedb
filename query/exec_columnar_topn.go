@@ -1273,6 +1273,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	// LIKE column's dictionary before PreFilterGranule runs.
 	useOrderFirstPF := !columnarPreFilterForceDisable.Load() &&
 		!lateTopNOrderFirstDisable.Load() &&
+		maxScan <= 0 &&
 		topKBound != nil &&
 		!includeDocIDs &&
 		len(phase1FastFilter) > 0 &&

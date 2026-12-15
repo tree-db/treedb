@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/stableio"
@@ -1630,10 +1631,23 @@ func (p *CommandJournalPool) CaptureContiguousDurableBarrier(
 	targetLSN uint64,
 	beforeBarrier func(depTarget uint64) error,
 ) (uint64, *CapturedSync, error) {
+	barrierLSN, capSync, _, err := p.CaptureContiguousDurableBarrierMeasured(targetLSN, beforeBarrier)
+	return barrierLSN, capSync, err
+}
+
+// CaptureContiguousDurableBarrierMeasured behaves like
+// CaptureContiguousDurableBarrier and also returns the elapsed duration spent
+// strictly inside intervening physical sibling-lane/closed-segment sync calls
+// (excluding lock waits, beforeBarrier dependency drains, barrier frame
+// preparation/append, and CaptureSync).
+func (p *CommandJournalPool) CaptureContiguousDurableBarrierMeasured(
+	targetLSN uint64,
+	beforeBarrier func(depTarget uint64) error,
+) (uint64, *CapturedSync, time.Duration, error) {
 	p.frontierMu.Lock()
 	if p.sealedFrontier >= targetLSN {
 		p.frontierMu.Unlock()
-		return 0, nil, p.poisonedError()
+		return 0, nil, 0, p.poisonedError()
 	}
 	p.frontierMu.Unlock()
 
@@ -1641,12 +1655,12 @@ func (p *CommandJournalPool) CaptureContiguousDurableBarrier(
 	defer p.barrierMu.Unlock()
 
 	if err := p.poisonedError(); err != nil {
-		return 0, nil, err
+		return 0, nil, 0, err
 	}
 	p.frontierMu.Lock()
 	if p.sealedFrontier >= targetLSN {
 		p.frontierMu.Unlock()
-		return 0, nil, nil
+		return 0, nil, 0, nil
 	}
 	p.frontierMu.Unlock()
 
@@ -1661,30 +1675,33 @@ func (p *CommandJournalPool) CaptureContiguousDurableBarrier(
 	defer p.appendRW.Unlock()
 
 	if err := p.poisonedError(); err != nil {
-		return 0, nil, err
+		return 0, nil, 0, err
 	}
 	p.frontierMu.Lock()
 	if p.sealedFrontier >= targetLSN {
 		p.frontierMu.Unlock()
-		return 0, nil, nil
+		return 0, nil, 0, nil
 	}
 	preBarrierTarget := p.maxAppendedLSN
 	p.frontierMu.Unlock()
 
+	var physSyncDur time.Duration
 	if preBarrierTarget > p.DurableFrontier() || p.hasPendingRotatedPaths() {
-		if err := p.ensureContiguousDurableFrontier(preBarrierTarget); err != nil {
-			return 0, nil, err
+		syncDur, err := p.ensureContiguousDurableFrontierMeasured(preBarrierTarget)
+		physSyncDur += syncDur
+		if err != nil {
+			return 0, nil, physSyncDur, err
 		}
 		p.frontierMu.Lock()
 		if p.sealedFrontier >= targetLSN {
 			p.frontierMu.Unlock()
-			return 0, nil, nil
+			return 0, nil, physSyncDur, nil
 		}
 		p.frontierMu.Unlock()
 	}
 	if beforeBarrier != nil && preBarrierTarget > 0 {
 		if err := beforeBarrier(preBarrierTarget); err != nil {
-			return 0, nil, err
+			return 0, nil, physSyncDur, err
 		}
 	}
 
@@ -1712,9 +1729,9 @@ func (p *CommandJournalPool) CaptureContiguousDurableBarrier(
 		defaultReleaseStableRotations(0, capturedRotations)
 		if barrierLSN != 0 || errors.Is(err, ErrCommandWALNonTailRollback) {
 			p.markPoisoned(err)
-			return barrierLSN, nil, p.poisonedError()
+			return barrierLSN, nil, physSyncDur, p.poisonedError()
 		}
-		return barrierLSN, nil, err
+		return barrierLSN, nil, physSyncDur, err
 	}
 	var rotTokens []*rootpublication.StableResourceToken
 	if len(capturedRotations) > 0 {
@@ -1729,11 +1746,11 @@ func (p *CommandJournalPool) CaptureContiguousDurableBarrier(
 	defaultReleaseStableRotations(0, capturedRotations)
 	if capErr != nil {
 		p.markPoisoned(capErr)
-		return barrierLSN, nil, p.poisonedError()
+		return barrierLSN, nil, physSyncDur, p.poisonedError()
 	}
 	p.recordLaneAppendedWithClass(0, barrierLSN, true)
 	p.storeMaxEmittedDurableLSN(barrierLSN)
-	return barrierLSN, capSync, nil
+	return barrierLSN, capSync, physSyncDur, nil
 }
 
 // CompleteContiguousDurableBarrier finalizes a barrier captured by
@@ -1775,11 +1792,19 @@ func (p *CommandJournalPool) SealContiguousDurableBarrierWithHook(targetLSN uint
 // this beforehand so ensureContiguousDurableFrontier finds zero dirty lanes in
 // the common case and avoids fdatasync while holding the publication lock.
 func (p *CommandJournalPool) SyncDirtyLanesThroughCurrent() error {
+	_, err := p.SyncDirtyLanesThroughCurrentMeasured()
+	return err
+}
+
+// SyncDirtyLanesThroughCurrentMeasured behaves like SyncDirtyLanesThroughCurrent
+// and also returns the elapsed duration spent strictly inside physical
+// lane/closed-segment sync calls.
+func (p *CommandJournalPool) SyncDirtyLanesThroughCurrentMeasured() (time.Duration, error) {
 	if p == nil {
-		return errors.New("commitlog: command journal pool is closed")
+		return 0, errors.New("commitlog: command journal pool is closed")
 	}
 	if err := p.poisonedError(); err != nil {
-		return err
+		return 0, err
 	}
 	p.frontierMu.Lock()
 	target := p.maxAppendedLSN
@@ -1787,28 +1812,35 @@ func (p *CommandJournalPool) SyncDirtyLanesThroughCurrent() error {
 	hasRotated := len(p.pendingRotatedPaths) > 0
 	p.frontierMu.Unlock()
 	if (target == 0 || durable >= target) && !hasRotated {
-		return p.poisonedError()
+		return 0, p.poisonedError()
 	}
-	return p.ensureContiguousDurableFrontier(target)
+	return p.ensureContiguousDurableFrontierMeasured(target)
 }
 
-// ensureContiguousDurableFrontier advances durableFrontier to at least targetLSN
-// without ever depending on LSNs > targetLSN. Dirty lanes with relaxed LSNs <=
-// targetLSN are synced in parallel.
 func (p *CommandJournalPool) ensureContiguousDurableFrontier(targetLSN uint64) error {
+	_, err := p.ensureContiguousDurableFrontierMeasured(targetLSN)
+	return err
+}
+
+// ensureContiguousDurableFrontierMeasured advances durableFrontier to at least
+// targetLSN without ever depending on LSNs > targetLSN. Dirty lanes with
+// relaxed LSNs <= targetLSN are synced in parallel, and only the elapsed time
+// spent inside physical sync calls is accumulated into the returned duration.
+func (p *CommandJournalPool) ensureContiguousDurableFrontierMeasured(targetLSN uint64) (time.Duration, error) {
+	var physSyncDur time.Duration
 	for {
 		p.frontierMu.Lock()
 		if p.poisoned.Load() {
 			err := p.poisonErr
 			p.frontierMu.Unlock()
 			if err == nil {
-				return ErrCommandJournalPoolPoisoned
+				return physSyncDur, ErrCommandJournalPoolPoisoned
 			}
-			return err
+			return physSyncDur, err
 		}
 		if p.durableFrontier >= targetLSN && len(p.pendingRotatedPaths) == 0 {
 			p.frontierMu.Unlock()
-			return nil
+			return physSyncDur, nil
 		}
 		var closedPaths []string
 		var seenClosed map[string]struct{}
@@ -1873,23 +1905,29 @@ func (p *CommandJournalPool) ensureContiguousDurableFrontier(targetLSN uint64) e
 			if handle == nil {
 				err := fmt.Errorf("commitlog: missing retained handle for recovered segment %s", filepath.Base(cp))
 				p.markPoisoned(err)
-				return p.poisonedError()
+				return physSyncDur, p.poisonedError()
 			}
-			if err := handle.syncAndClose(); err != nil {
+			syncStart := time.Now()
+			err := handle.syncAndClose()
+			physSyncDur += time.Since(syncStart)
+			if err != nil {
 				p.markPoisoned(err)
-				return p.poisonedError()
+				return physSyncDur, p.poisonedError()
 			}
 			p.markClosedSegmentSynced(cp)
 		}
 
 		if dirtyLaneCount == 1 {
-			if err := p.lanes[onlyDirtyLane].FlushObserved(true); err != nil {
+			dur, err := p.lanes[onlyDirtyLane].FlushObservedMeasured(true)
+			physSyncDur += dur
+			if err != nil {
 				p.markPoisoned(err)
-				return p.poisonedError()
+				return physSyncDur, p.poisonedError()
 			}
 			p.markLaneActiveLSNsSynced(onlyDirtyLane, dirtyLaneMax[onlyDirtyLane])
 		} else if dirtyLaneCount > 1 {
 			errs := make([]error, len(p.lanes))
+			durs := make([]time.Duration, len(p.lanes))
 			panics := make([]any, len(p.lanes))
 			var wg sync.WaitGroup
 			for laneIdx, maxLSN := range dirtyLaneMax {
@@ -1904,12 +1942,21 @@ func (p *CommandJournalPool) ensureContiguousDurableFrontier(targetLSN uint64) e
 							panics[idx] = r
 						}
 					}()
-					if err := j.FlushObserved(true); err != nil {
+					dur, err := j.FlushObservedMeasured(true)
+					durs[idx] = dur
+					if err != nil {
 						errs[idx] = err
 					}
 				}(laneIdx, p.lanes[laneIdx])
 			}
 			wg.Wait()
+			var maxLaneDur time.Duration
+			for _, d := range durs {
+				if d > maxLaneDur {
+					maxLaneDur = d
+				}
+			}
+			physSyncDur += maxLaneDur
 			for _, r := range panics {
 				if r != nil {
 					panic(r)
@@ -1917,7 +1964,7 @@ func (p *CommandJournalPool) ensureContiguousDurableFrontier(targetLSN uint64) e
 			}
 			if joined := errors.Join(errs...); joined != nil {
 				p.markPoisoned(joined)
-				return p.poisonedError()
+				return physSyncDur, p.poisonedError()
 			}
 			p.frontierMu.Lock()
 			for lsn, entry := range p.lsnStates {

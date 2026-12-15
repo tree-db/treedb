@@ -31,6 +31,10 @@ func BenchmarkCommandWALParallelSync(b *testing.B) {
 }
 
 func benchmarkCommandWALParallelSync(b *testing.B, mode, layout string, workers int) {
+	benchmarkCommandWALParallelSyncWithStagger(b, mode, layout, workers, 0)
+}
+
+func benchmarkCommandWALParallelSyncWithStagger(b *testing.B, mode, layout string, workers int, stagger time.Duration) {
 	b.StopTimer()
 	opts := syncBoundaryIsolatedOptions(ProfileCommandWALRelaxed, b.TempDir())
 	opts.MemtableMode, opts.MemtableShards = mode, 2
@@ -77,18 +81,26 @@ func benchmarkCommandWALParallelSync(b *testing.B, mode, layout string, workers 
 	done.Add(workers)
 	start := make(chan struct{})
 	for worker := range workers {
-		go func() {
+		go func(workerID int) {
 			defer done.Done()
 			ready.Done()
 			<-start
+			if stagger > 0 && workers > 1 && workerID > 0 {
+				time.Sleep(time.Duration(workerID) * stagger)
+			}
+			firstOp := true
 			for !failed.Load() {
+				if !firstOp && stagger > 0 && workers > 1 {
+					time.Sleep(stagger)
+				}
+				firstOp = false
 				i := int(next.Add(1)) - 1
 				if i >= b.N {
 					return
 				}
-				binary.LittleEndian.PutUint64(values[worker], uint64(i+1))
+				binary.LittleEndian.PutUint64(values[workerID], uint64(i+1))
 				began := time.Now()
-				err := database.SetSync(keys[worker], values[worker])
+				err := database.SetSync(keys[workerID], values[workerID])
 				latencies[i] = time.Since(began).Nanoseconds()
 				if err != nil {
 					if failed.CompareAndSwap(false, true) {
@@ -97,7 +109,7 @@ func benchmarkCommandWALParallelSync(b *testing.B, mode, layout string, workers 
 					return
 				}
 			}
-		}()
+		}(worker)
 	}
 	ready.Wait()
 	b.ReportAllocs()
@@ -123,11 +135,42 @@ func benchmarkCommandWALParallelSync(b *testing.B, mode, layout string, workers 
 		}
 		b.ReportMetric(float64(current-prior)/float64(b.N), metric.unit)
 	}
+	commitsDelta := cowPublicCostStat(b, after, "treedb.command_wal.group_commit.commits_total") -
+		cowPublicCostStat(b, before, "treedb.command_wal.group_commit.commits_total")
+	syncsDelta := cowPublicCostStat(b, after, "treedb.command_wal.group_commit.syncs_total") -
+		cowPublicCostStat(b, before, "treedb.command_wal.group_commit.syncs_total")
+	if syncsDelta > 0 {
+		b.ReportMetric(float64(commitsDelta)/float64(syncsDelta), "commits/fence")
+	}
+	for _, optMetric := range []struct{ key, unit string }{
+		{"treedb.command_wal.group_commit.arrival_wait_ns_total", "arrival_wait_ns/op"},
+		{"treedb.command_wal.group_commit.peer_wait_ns_total", "peer_wait_ns/op"},
+		{"treedb.command_wal.group_commit.sync_ns_total", "sync_ns/op"},
+	} {
+		if _, ok := after[optMetric.key]; ok {
+			prior := cowPublicCostStat(b, before, optMetric.key)
+			current := cowPublicCostStat(b, after, optMetric.key)
+			if current >= prior {
+				b.ReportMetric(float64(current-prior)/float64(b.N), optMetric.unit)
+			}
+		}
+	}
+	if _, ok := after["treedb.command_wal.group_commit.fsync_ewma_ns"]; ok {
+		b.ReportMetric(float64(cowPublicCostStat(b, after, "treedb.command_wal.group_commit.fsync_ewma_ns")), "fsync_ewma_ns")
+	}
 	slices.Sort(latencies)
 	for _, percentile := range []int{50, 95, 99} {
 		i := (len(latencies)*percentile + 99) / 100
 		b.ReportMetric(float64(latencies[i-1]), fmt.Sprintf("p%d-ns", percentile))
 	}
+	p999Idx := (len(latencies)*999 + 999) / 1000
+	if p999Idx < 1 {
+		p999Idx = 1
+	}
+	if p999Idx > len(latencies) {
+		p999Idx = len(latencies)
+	}
+	b.ReportMetric(float64(latencies[p999Idx-1]), "p99.9-ns")
 	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "durable_writes/s")
 	if err := database.Close(); err != nil {
 		b.Fatal(err)
@@ -140,6 +183,22 @@ func benchmarkCommandWALParallelSync(b *testing.B, mode, layout string, workers 
 		got, err := database.Get(key)
 		if err != nil || !bytes.Equal(got, values[i]) {
 			b.Fatalf("reopen worker=%d value=%d bytes err=%v", i, len(got), err)
+		}
+	}
+}
+
+// BenchmarkCommandWALParallelSync_Staggered measures durable writes across
+// raw KV (btree) and COW (cow_ordered) at 1, 2, 4, 8, 16 writers with explicit
+// per-worker phase offsets and inter-write producer pacing (25us) so adaptive
+// arrival & peer-prep windows can be compared against static windows on
+// genuinely staggered arrivals.
+func BenchmarkCommandWALParallelSync_Staggered(b *testing.B) {
+	const producerStagger = 25 * time.Microsecond
+	for _, mode := range []string{"btree", "cow_ordered"} {
+		for _, workers := range []int{1, 2, 4, 8, 16} {
+			b.Run(fmt.Sprintf("%s/Inline64/G=%d", mode, workers), func(b *testing.B) {
+				benchmarkCommandWALParallelSyncWithStagger(b, mode, "Inline64", workers, producerStagger)
+			})
 		}
 	}
 }

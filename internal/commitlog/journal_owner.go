@@ -2924,18 +2924,28 @@ func (j *CommandJournal) Sync() error {
 // FlushObserved flushes or syncs the exact active segment while holding the
 // same lock used to emit its durability boundaries.
 func (j *CommandJournal) FlushObserved(sync bool) error {
+	_, err := j.FlushObservedMeasured(sync)
+	return err
+}
+
+// FlushObservedMeasured flushes or syncs the exact active segment while holding
+// j.mu and returns the physical flush/sync duration measured strictly after
+// acquiring j.mu (excluding lock wait).
+func (j *CommandJournal) FlushObservedMeasured(sync bool) (time.Duration, error) {
 	if j == nil {
-		return nil
+		return 0, nil
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.stableRotationFailStopErrorLocked(); err != nil {
-		return err
+		return 0, err
 	}
 	if j.writer == nil {
-		return nil
+		return 0, nil
 	}
-	return j.flushDirectCommandWALLocked(sync, durabilitycut.Enabled())
+	syncStart := time.Now()
+	err := j.flushDirectCommandWALLocked(sync, durabilitycut.Enabled())
+	return time.Since(syncStart), err
 }
 
 func (j *CommandJournal) Close() error {

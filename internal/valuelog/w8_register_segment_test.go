@@ -241,6 +241,7 @@ func TestW8RegisterSegmentConcurrentOffLock(t *testing.T) {
 			}
 		case <-time.After(3 * time.Second):
 			close(releaseOpen)
+			<-regErrCh
 			t.Fatalf("mgr.Close blocked while RegisterSegment was in openSegmentFile")
 		}
 
@@ -255,6 +256,79 @@ func TestW8RegisterSegmentConcurrentOffLock(t *testing.T) {
 		}
 		if !f.closed.Load() {
 			t.Fatal("opened *File was not closed when Manager closed during openSegmentFile")
+		}
+	})
+
+	t.Run("concurrent_lookup_update_during_open", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := NewManager(dir)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer func() { _ = mgr.Close() }()
+
+		payload := bytes.Repeat([]byte("w8-lookup-refresh-"), 16)
+		path, fileID, _ := writeW8TestSegment(t, dir, 2, 1, 1, payload)
+
+		inOpen := make(chan struct{})
+		releaseOpen := make(chan struct{})
+		origOpen := currentOpenSegmentFile()
+		prev := swapOpenSegmentFileForTest(func(path string, id uint32, dictLookup DictLookup, templateLookup TemplateLookup, templateOpts templ.DecodeOptions, templateCache *templateDefCache) (*File, error) {
+			close(inOpen)
+			<-releaseOpen
+			return origOpen(path, id, dictLookup, templateLookup, templateOpts, templateCache)
+		})
+		defer swapOpenSegmentFileForTest(prev)
+
+		regErrCh := make(chan error, 1)
+		go func() {
+			regErrCh <- mgr.RegisterSegment(path, fileID)
+		}()
+
+		<-inOpen
+		var dictCalled atomic.Bool
+		var templCalled atomic.Bool
+		mgr.SetDictLookup(func(uint64) ([]byte, error) {
+			dictCalled.Store(true)
+			return nil, nil
+		})
+		wantOpts := templ.DecodeOptions{MaxDecodedBytes: 1 << 20, DefCacheSize: 11}
+		mgr.SetTemplateLookup(func(uint64) ([]byte, error) {
+			templCalled.Store(true)
+			return nil, nil
+		}, wantOpts)
+
+		close(releaseOpen)
+		if err := <-regErrCh; err != nil {
+			t.Fatalf("RegisterSegment: %v", err)
+		}
+
+		mgr.mu.RLock()
+		f := mgr.files[fileID]
+		wantCache := mgr.templateDefCache
+		mgr.mu.RUnlock()
+		if f == nil {
+			t.Fatalf("registered file %d missing", fileID)
+		}
+		if f.dictLookup == nil {
+			t.Fatal("published *File missed concurrent SetDictLookup update")
+		}
+		_, _ = f.dictLookup(1)
+		if !dictCalled.Load() {
+			t.Fatal("published *File did not observe updated dictLookup")
+		}
+		if f.templateLookup == nil {
+			t.Fatal("published *File missed concurrent SetTemplateLookup update")
+		}
+		_, _ = f.templateLookup(1)
+		if !templCalled.Load() {
+			t.Fatal("published *File did not observe updated templateLookup")
+		}
+		if f.templateDecodeOpts != wantOpts {
+			t.Fatalf("published *File templateDecodeOpts=%+v, want %+v", f.templateDecodeOpts, wantOpts)
+		}
+		if f.templateDefCache != wantCache {
+			t.Fatal("published *File did not observe updated templateDefCache")
 		}
 	})
 }

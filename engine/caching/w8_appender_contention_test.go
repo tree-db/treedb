@@ -91,8 +91,12 @@ func TestW8AppendValuesSequentialDisjointLanes(t *testing.T) {
 		// we verify every lane has occupancy == 1 (zero overlap) and release.
 		type gate struct {
 			ch       chan struct{}
+			closeOne sync.Once
 			entered  atomic.Int32
 			isRound1 bool
+		}
+		closeGate := func(g *gate) {
+			g.closeOne.Do(func() { close(g.ch) })
 		}
 		var (
 			wave0Gates [callers]*gate
@@ -103,6 +107,12 @@ func TestW8AppendValuesSequentialDisjointLanes(t *testing.T) {
 		)
 		for i := range wave0Gates {
 			wave0Gates[i] = &gate{ch: make(chan struct{})}
+		}
+		unblockAllGates := func() {
+			for i := range wave0Gates {
+				closeGate(wave0Gates[i])
+			}
+			closeGate(round1Gate)
 		}
 
 		appender.testBeforeLaneAppend = func(l *lane, allowPrepWorkers bool) func() {
@@ -130,17 +140,6 @@ func TestW8AppendValuesSequentialDisjointLanes(t *testing.T) {
 		}
 		defer func() { appender.testBeforeLaneAppend = nil }()
 
-		waitCount := func(g *gate, want int32, label string) {
-			t.Helper()
-			deadline := time.Now().Add(5 * time.Second)
-			for g.entered.Load() < want {
-				if time.Now().After(deadline) {
-					t.Fatalf("timed out waiting for %s: got %d, want %d", label, g.entered.Load(), want)
-				}
-				time.Sleep(100 * time.Microsecond)
-			}
-		}
-
 		type callerOut struct {
 			round1Values [][]byte
 			round1Ptrs   []page.ValuePtr
@@ -150,6 +149,18 @@ func TestW8AppendValuesSequentialDisjointLanes(t *testing.T) {
 		outs := make([]callerOut, callers)
 
 		var wg sync.WaitGroup
+		waitCount := func(g *gate, want int32, label string) {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for g.entered.Load() < want {
+				if time.Now().After(deadline) {
+					unblockAllGates()
+					wg.Wait()
+					t.Fatalf("timed out waiting for %s: got %d, want %d", label, g.entered.Load(), want)
+				}
+				time.Sleep(100 * time.Microsecond)
+			}
+		}
 		launchCaller := func(callerID int) {
 			wg.Add(1)
 			go func() {
@@ -205,7 +216,7 @@ func TestW8AppendValuesSequentialDisjointLanes(t *testing.T) {
 		// never drops below 3 and every caller observes active == 4 in wave 1.
 		activeGate.Store(round1Gate)
 		for c := 0; c < callers; c++ {
-			close(wave0Gates[c].ch)
+			closeGate(wave0Gates[c])
 			waitCount(round1Gate, int32((c+1)*wantLanesPerCall), fmt.Sprintf("wave1 caller %d", c))
 		}
 
@@ -213,18 +224,18 @@ func TestW8AppendValuesSequentialDisjointLanes(t *testing.T) {
 		// must have occupancy == 1 (zero overlap across all 16 lanes).
 		for l := 0; l < laneCount; l++ {
 			if cur := laneInUse[l].Load(); cur != 1 {
-				close(round1Gate.ch)
+				closeGate(round1Gate)
 				wg.Wait()
 				t.Fatalf("lane %d concurrent occupancy in wave 1 = %d, want 1", l, cur)
 			}
 			if peak := maxOnLane[l].Load(); peak != 1 {
-				close(round1Gate.ch)
+				closeGate(round1Gate)
 				wg.Wait()
 				t.Fatalf("lane %d peak concurrent occupancy in wave 1 = %d, want 1", l, peak)
 			}
 		}
 
-		close(round1Gate.ch)
+		closeGate(round1Gate)
 		wg.Wait()
 
 		union := make(map[uint32]struct{}, laneCount)

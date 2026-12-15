@@ -2713,11 +2713,24 @@ func (m *Manager) RegisterSegment(path string, id uint32) error {
 	templateLookup := m.templateLookup
 	templateDecodeOpts := m.templateDecodeOpts
 	templateDefCache := m.templateDefCache
+	metadata := m.producerMetadata
 	m.mu.RUnlock()
+
+	charge := uint64(0)
+	if metadata != nil {
+		charge = retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(File{}))) +
+			retainedalloc.AllocationCharge(2*uint64(len(path))+128+3*retirementParentRetentionEnvelope)
+		if err := metadata.AddPending(charge); err != nil {
+			return err
+		}
+	}
 
 	f, err := currentOpenSegmentFile()(path, id, dictLookup, templateLookup, templateDecodeOpts, templateDefCache)
 	if err != nil {
 		if f == nil {
+			if metadata != nil {
+				metadata.RemovePending(charge)
+			}
 			return err
 		}
 		actual := f.Close()
@@ -2728,11 +2741,22 @@ func (m *Manager) RegisterSegment(path string, id uint32) error {
 			m.mu.Lock()
 			defer m.mu.Unlock()
 			m.fileAliases.Add(1)
-			f.manager, f.terminalAttempted, f.terminalErr = m, true, errors.Join(err, actual)
+			f.producerMetadata, f.producerCharge, f.manager = metadata, charge, m
+			f.terminalAttempted, f.terminalErr = true, errors.Join(err, actual)
 			m.retainOriginalFileFailureLocked(f)
 			return m.closeErr
 		}
+		if metadata != nil {
+			metadata.RemovePending(charge)
+		}
 		return err
+	}
+	// Both constructor-only parents were actually consumed and scrubbed. Their
+	// temporary overlap contribution ends here; the enlarged File header stays.
+	if metadata != nil && f.constructionParents == ([2]*os.File{}) {
+		temporary := 2 * retirementParentRetentionEnvelope
+		charge -= temporary
+		metadata.RemovePending(temporary)
 	}
 
 	m.mu.Lock()
@@ -2744,9 +2768,13 @@ func (m *Manager) RegisterSegment(path string, id uint32) error {
 		}
 		if closeErr != nil {
 			m.fileAliases.Add(1)
-			f.manager, f.terminalAttempted, f.terminalErr = m, true, errors.Join(os.ErrClosed, closeErr)
+			f.producerMetadata, f.producerCharge, f.manager = metadata, charge, m
+			f.terminalAttempted, f.terminalErr = true, errors.Join(os.ErrClosed, closeErr)
 			m.retainOriginalFileFailureLocked(f)
 			return m.closeErr
+		}
+		if metadata != nil {
+			metadata.RemovePending(charge)
 		}
 		return os.ErrClosed
 	}
@@ -2760,33 +2788,15 @@ func (m *Manager) RegisterSegment(path string, id uint32) error {
 		}
 		if closeErr != nil {
 			m.fileAliases.Add(1)
-			f.manager, f.terminalAttempted, f.terminalErr = m, true, closeErr
+			f.producerMetadata, f.producerCharge, f.manager = metadata, charge, m
+			f.terminalAttempted, f.terminalErr = true, closeErr
 			m.retainOriginalFileFailureLocked(f)
 			return m.closeErr
 		}
+		if metadata != nil {
+			metadata.RemovePending(charge)
+		}
 		return m.registerSegmentLocked(path, id, false)
-	}
-	metadata := m.producerMetadata
-	charge := uint64(0)
-	if metadata != nil {
-		charge = retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(File{}))) +
-			retainedalloc.AllocationCharge(2*uint64(len(path))+128+3*retirementParentRetentionEnvelope)
-		if f.constructionParents == ([2]*os.File{}) {
-			charge -= 2 * retirementParentRetentionEnvelope
-		}
-		if err := metadata.AddPending(charge); err != nil {
-			closeErr := f.Close()
-			for i := range f.constructionParents {
-				closeErr = errors.Join(closeErr, f.closeConstructionParent(i))
-			}
-			if closeErr != nil {
-				m.fileAliases.Add(1)
-				f.manager, f.terminalAttempted, f.terminalErr = m, true, errors.Join(err, closeErr)
-				m.retainOriginalFileFailureLocked(f)
-				return m.closeErr
-			}
-			return err
-		}
 	}
 	return m.finishRegisterSegmentLocked(id, f, metadata, charge, false)
 }
@@ -2890,6 +2900,10 @@ func (m *Manager) finishRegisterSegmentLocked(id uint32, f *File, metadata *reta
 	m.fileAliases.Add(1)
 	f.manager = m
 	f.cipher = m.cipher
+	f.dictLookup = m.dictLookup
+	f.templateLookup = m.templateLookup
+	f.templateDecodeOpts = m.templateDecodeOpts
+	f.templateDefCache = m.templateDefCache
 	f.setGroupedFrameCacheBudget(m.groupedFrameCacheBudget)
 	f.setGroupedFrameCacheMaxBytes(m.groupedFrameCacheMaxBytes)
 	f.setGroupedFrameCacheEntries(m.groupedFrameCacheEntries)

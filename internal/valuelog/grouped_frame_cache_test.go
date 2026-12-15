@@ -1628,3 +1628,439 @@ func TestGroupedFrameCacheTinyLFUCodeRabbitInvariants(t *testing.T) {
 		}
 	})
 }
+
+func groupedCacheMultiRecordFixture(k, recBytes int, tag byte) ([MaxFrameK + 1]uint32, []byte) {
+	var offsets [MaxFrameK + 1]uint32
+	raw := make([]byte, k*recBytes)
+	for i := 0; i < k; i++ {
+		offsets[i] = uint32(i * recBytes)
+		start := i * recBytes
+		for j := 0; j < recBytes; j++ {
+			raw[start+j] = byte((int(tag) + i*7 + j) & 0xff)
+		}
+	}
+	offsets[k] = uint32(k * recBytes)
+	return offsets, raw
+}
+
+func TestGroupedFrameCacheTinyLFU_MultiRecordScanWindowPreservesHotResidents(t *testing.T) {
+	const (
+		entries  = 64
+		recBytes = 64
+		hotK     = 4
+		scanK    = 8
+		hotRaw   = hotK * recBytes  // 256B
+		scanRaw  = scanK * recBytes // 512B
+	)
+	// Byte budget holds 64 * 512B so we test both capacity and byte invariants.
+	f := newTestGroupedCacheFile(entries, scanRaw*2, int64(entries*scanRaw))
+	c := f.ensureGroupedFrameCache()
+	if c.windowCap != groupedFrameScanWindowMaxSlots {
+		t.Fatalf("windowCap=%d, want %d for entries=%d", c.windowCap, groupedFrameScanWindowMaxSlots, entries)
+	}
+	sk := c.ensureTinyLFU()
+	dst := make([]byte, 0, recBytes)
+
+	// 1. Fill main cache with 64 hot multi-record frames (4 per shard across 16 shards).
+	hotOffsets, _ := groupedCacheMultiRecordFixture(hotK, recBytes, 'H')
+	hotKeys := make([]int64, 0, entries)
+	perShard := make([]int, len(c.shards))
+	for id := 1; len(hotKeys) < entries; id++ {
+		start := cb122FrameStart(id)
+		si := int(groupedFrameCacheHash(start, false) & uint64(len(c.shards)-1))
+		if perShard[si] >= c.shards[si].cap {
+			continue
+		}
+		perShard[si]++
+		hotKeys = append(hotKeys, start)
+		_, raw := groupedCacheMultiRecordFixture(hotK, recBytes, byte(id))
+		if !c.store(start, false, hotK, hotOffsets, raw, false) {
+			t.Fatalf("initial hot store %d failed", id)
+		}
+	}
+	// Warm each hot key directly in TinyLFU + main cache hits so residents have
+	// clear hot frequency before the sequential scan starts.
+	for _, k := range hotKeys {
+		h := groupedFrameCacheHash(k, false)
+		for j := 0; j < 14; j++ {
+			sk.increment(h)
+		}
+		if _, _, err, hit := f.groupedFrameCacheReadTo(k, false, hotK, &hotOffsets, hotRaw, 0, dst); err != nil || !hit {
+			t.Fatalf("hot warmup read %d failed: hit=%v err=%v", k, hit, err)
+		}
+	}
+	if c.windowHasEntries.Load() {
+		t.Fatal("scan window should be empty before any TinyLFU rejection")
+	}
+
+	// 2. Verify k == 1 cold scan stays rejected and NEVER populates the scan window.
+	k1Offsets := groupedCacheOffsets(recBytes)
+	for id := 10000; id < 10020; id++ {
+		start := cb122FrameStart(id)
+		if admitted := c.store(start, false, 1, k1Offsets, bytes.Repeat([]byte("S"), recBytes), false); admitted {
+			t.Fatalf("cold k=1 scan frame %d unexpectedly admitted", id)
+		}
+	}
+	if c.windowHasEntries.Load() {
+		t.Fatal("k=1 rejections must never populate scan window")
+	}
+
+	// 2b. Verify 1-hit random k=8 reads (distinct frames, 1 sub-record each,
+	//     like random_read / random_read_parallel) NEVER populate the scan
+	//     window or disturb hot main-cache residents!
+	scanOffsets, _ := groupedCacheMultiRecordFixture(scanK, recBytes, 'X')
+	for id := 15000; id < 15100; id++ {
+		start := cb122FrameStart(id)
+		_, raw := groupedCacheMultiRecordFixture(scanK, recBytes, byte(id))
+		if _, _, err, hit := f.groupedFrameCacheReadTo(start, false, scanK, &scanOffsets, scanRaw, 0, dst); err != nil || hit {
+			t.Fatalf("random k=8 frame %d: hit=%v err=%v, want miss", id, hit, err)
+		}
+		_ = c.store(start, false, scanK, scanOffsets, raw, false)
+	}
+	if c.windowHasEntries.Load() || c.scanModeBudget.Load() != 0 {
+		t.Fatalf("1-hit random k=8 reads must bypass scan window: windowHasEntries=%v scanModeBudget=%d",
+			c.windowHasEntries.Load(), c.scanModeBudget.Load())
+	}
+
+	// 3. Run a 200-frame sequential scan over k=8 grouped frames (reading subIndex 0..7).
+	//    Frame 0 proves intra-frame reuse on subIndex 1 (2nd touch -> scan window,
+	//    subIndex 2 hit latches scan mode); frames 1..199 admit immediately on
+	//    subIndex 0 and hit all 7 remaining sub-records without polluting TinyLFU!
+	intraHits := 0
+	windowFrames := 0
+	const scanFrames = 200
+	for i := 0; i < scanFrames; i++ {
+		start := cb122FrameStart(20000 + i)
+		_, raw := groupedCacheMultiRecordFixture(scanK, recBytes, byte(i))
+		startSub := 1
+		if _, _, err, hit := f.groupedFrameCacheReadTo(start, false, scanK, &scanOffsets, scanRaw, 0, dst); err != nil || hit {
+			t.Fatalf("scan frame %d sub 0: hit=%v err=%v, want miss", i, hit, err)
+		}
+		admitted := c.store(start, false, scanK, scanOffsets, raw, false)
+		if !admitted {
+			if i != 0 {
+				t.Fatalf("scan frame %d (k=%d) rejected by scan window while in scan mode!", i, scanK)
+			}
+			// First scan frame arms scanRecentRejected on subIndex 0 and admits
+			// on subIndex 1 (2nd touch), then subIndex 2 hit latches scan mode.
+			if _, _, err, hit := f.groupedFrameCacheReadTo(start, false, scanK, &scanOffsets, scanRaw, 1, dst); err != nil || hit {
+				t.Fatalf("scan frame 0 sub 1: hit=%v err=%v, want 2nd-touch miss", hit, err)
+			}
+			if !c.store(start, false, scanK, scanOffsets, raw, false) {
+				t.Fatal("scan frame 0 sub 1 (2nd touch) rejected by scan window!")
+			}
+			startSub = 2
+		}
+		inWindow := false
+		c.windowMu.Lock()
+		for wi := 0; wi < c.windowCap; wi++ {
+			if c.windowSlots[wi].valid && c.windowSlots[wi].start == start && !c.windowSlots[wi].verifyCRC {
+				inWindow = true
+				break
+			}
+		}
+		c.windowMu.Unlock()
+		if inWindow {
+			windowFrames++
+		}
+		estBefore := sk.estimate(groupedFrameCacheHash(start, false))
+		for sub := startSub; sub < scanK; sub++ {
+			got, _, err, hit := f.groupedFrameCacheReadTo(start, false, scanK, &scanOffsets, scanRaw, sub, dst)
+			if err != nil || !hit {
+				t.Fatalf("scan frame %d sub %d: hit=%v err=%v, want scan-window hit", i, sub, hit, err)
+			}
+			want := raw[scanOffsets[sub]:scanOffsets[sub+1]]
+			if !bytes.Equal(got, want) {
+				t.Fatalf("scan frame %d sub %d payload mismatch", i, sub)
+			}
+			intraHits++
+		}
+		// Window hits must NOT inflate TinyLFU frequency for 1-pass scan frames.
+		if inWindow {
+			if estAfter := sk.estimate(groupedFrameCacheHash(start, false)); estAfter > estBefore {
+				t.Fatalf("scan frame %d inflated TinyLFU estimate from %d to %d after window hits", i, estBefore, estAfter)
+			}
+		}
+	}
+	if windowFrames < scanFrames*9/10 {
+		t.Fatalf("windowFrames=%d/%d, want >= %d", windowFrames, scanFrames, scanFrames*9/10)
+	}
+	wantIntraHits := (scanK - 2) + (scanFrames-1)*(scanK-1)
+	if intraHits < wantIntraHits {
+		t.Fatalf("intraHits=%d, want >= %d", intraHits, wantIntraHits)
+	}
+
+	// 4. Verify strict capacity & byte budget invariants.
+	st := c.stats()
+	if st.Entries > c.capacity {
+		t.Fatalf("Entries=%d exceeded Capacity=%d", st.Entries, c.capacity)
+	}
+	if st.RetainedBytes > st.BudgetBytes {
+		t.Fatalf("RetainedBytes=%d exceeded BudgetBytes=%d", st.RetainedBytes, st.BudgetBytes)
+	}
+	if !c.windowHasEntries.Load() {
+		t.Fatal("expected scan window to have entries after k=8 scan")
+	}
+
+	// 5. Verify hot main-cache residents survived the 200-frame sequential scan:
+	//    at most windowCap=8 bootstrap slots plus any CMS-collision main admissions
+	//    (scanFrames - windowFrames) may displace hot main residents.
+	hotSurvived := 0
+	for _, k := range hotKeys {
+		if _, _, err, hit := f.groupedFrameCacheReadTo(k, false, hotK, &hotOffsets, hotRaw, 0, dst); err == nil && hit {
+			hotSurvived++
+		}
+	}
+	mainAdmitted := scanFrames - windowFrames
+	minExpected := entries - c.windowCap - mainAdmitted
+	if hotSurvived < minExpected {
+		t.Fatalf("hot residents survived=%d/%d, want >= %d (windowCap=%d, mainAdmitted=%d)", hotSurvived, entries, minExpected, c.windowCap, mainAdmitted)
+	}
+
+	// 6. clear() must drain both main shards and scan window cleanly.
+	c.clear()
+	stAfter := c.stats()
+	if stAfter.Entries != 0 || stAfter.RetainedBytes != 0 || c.windowHasEntries.Load() {
+		t.Fatalf("after clear(): entries=%d retained=%d windowHasEntries=%v, want all 0/false",
+			stAfter.Entries, stAfter.RetainedBytes, c.windowHasEntries.Load())
+	}
+}
+
+func TestGroupedFrameCacheTinyLFU_ScanWindowCOWPinAndConcurrentRace(t *testing.T) {
+	const (
+		entries  = 16 // windowCap == 4
+		recBytes = 64
+		k        = 4
+		rawBytes = k * recBytes
+	)
+	f := newTestGroupedCacheFile(entries, rawBytes*2, int64(entries*rawBytes))
+	c := f.ensureGroupedFrameCache()
+	if c.windowCap != 4 {
+		t.Fatalf("windowCap=%d, want 4 for entries=%d", c.windowCap, entries)
+	}
+	c.ensureTinyLFU()
+	offsets, _ := groupedCacheMultiRecordFixture(k, recBytes, 'C')
+	dst := make([]byte, 0, recBytes)
+
+	// Fill shard 0 with 4 hot COW-verified entries (verifyCRC=true) so cold
+	// shard-0 COW frames are rejected by main TinyLFU and routed to scan window.
+	limits := COWReadLimits{MaxRecordBytes: 4096, MaxRawBytes: 4096, MaxValueBytes: 4096}
+	makeShape := func(start int64) COWRecordShape {
+		return COWRecordShape{
+			RecordBytes: uint64(rawBytes + headerWithoutCRC + 4),
+			RawBytes:    rawBytes,
+			ValueBytes:  recBytes,
+			Compressed:  true,
+			Codec:       BlockCodecSnappy,
+			frame:       FrameHeader{K: k},
+			limits:      limits,
+			valid:       true,
+		}
+	}
+	var shard0Hot []int64
+	for id := 1; len(shard0Hot) < c.shards[0].cap; id++ {
+		start := cb122FrameStart(id)
+		if int(groupedFrameCacheHash(start, true)&uint64(len(c.shards)-1)) != 0 {
+			continue
+		}
+		shard0Hot = append(shard0Hot, start)
+		_, raw := groupedCacheMultiRecordFixture(k, recBytes, byte(id))
+		if !c.storeCOWVerified(start, makeShape(start), offsets, raw, false) {
+			t.Fatalf("storeCOWVerified hot %d failed", id)
+		}
+	}
+	for rep := 0; rep < 32; rep++ {
+		for _, start := range shard0Hot {
+			ptr := page.ValuePtr{Offset: uint64(start + 4), Length: page.ValuePtrMarkGrouped(uint32(rawBytes+headerWithoutCRC), 0)}
+			if _, hit := c.readCOWVerified(ptr, limits, nil, dst, true, false); !hit {
+				t.Fatalf("warmup readCOWVerified %d missed", start)
+			}
+		}
+	}
+
+	// Find a cold shard-0 start and store it as COW-verified (k=4 -> scan window).
+	var winStart int64
+	for id := 5000; id < 6000; id++ {
+		start := cb122FrameStart(id)
+		if int(groupedFrameCacheHash(start, true)&uint64(len(c.shards)-1)) == 0 {
+			winStart = start
+			break
+		}
+	}
+	if winStart == 0 {
+		t.Fatal("failed to find cold shard-0 key")
+	}
+	_, winRaw := groupedCacheMultiRecordFixture(k, recBytes, 'W')
+	// 1st touch records in scanRecentRejected; 2nd touch admits into scan window.
+	if c.storeCOWVerified(winStart, makeShape(winStart), offsets, winRaw, false) {
+		t.Fatal("expected 1st touch of cold k=4 COW frame to arm recent-rejected filter")
+	}
+	if !c.storeCOWVerified(winStart, makeShape(winStart), offsets, winRaw, false) {
+		t.Fatal("expected 2nd touch of cold k=4 COW frame to be stored in scan window")
+	}
+	if !c.windowHasEntries.Load() {
+		t.Fatal("expected windowHasEntries=true after scan-window COW store")
+	}
+
+	// Verify readCOWVerified, pinCOWVerified/readCOWVerifiedBorrowed, readBatchAppend,
+	// and readByOffsetTo ALL hit the scan-window entry accurately!
+	ptr1 := page.ValuePtr{Offset: uint64(winStart + 4), Length: page.ValuePtrMarkGrouped(uint32(rawBytes+headerWithoutCRC), 1)}
+	wantSub1 := winRaw[offsets[1]:offsets[2]]
+	if got, hit := c.readCOWVerified(ptr1, limits, nil, dst, true, false); !hit || !bytes.Equal(got, wantSub1) {
+		t.Fatalf("readCOWVerified scan-window hit=%v len=%d, want hit=true payload match", hit, len(got))
+	}
+	var borrowedCopy []byte
+	handled, err := c.readCOWVerifiedBorrowed(ptr1, limits, nil, func(v []byte) error {
+		borrowedCopy = append([]byte(nil), v...)
+		return nil
+	})
+	if err != nil || !handled || !bytes.Equal(borrowedCopy, wantSub1) {
+		t.Fatalf("readCOWVerifiedBorrowed scan-window handled=%v err=%v", handled, err)
+	}
+	batchDst := make([][]byte, 2)
+	ptr2 := page.ValuePtr{Offset: uint64(winStart + 4), Length: page.ValuePtrMarkGrouped(uint32(rawBytes+headerWithoutCRC), 2)}
+	if hit, err := c.readBatchAppend(winStart, true, k, &offsets, rawBytes, []page.ValuePtr{ptr1, ptr2}, batchDst, f); err != nil || !hit {
+		t.Fatalf("readBatchAppend scan-window hit=%v err=%v", hit, err)
+	}
+	if !bytes.Equal(batchDst[0], wantSub1) || !bytes.Equal(batchDst[1], winRaw[offsets[2]:offsets[3]]) {
+		t.Fatal("readBatchAppend scan-window payload mismatch")
+	}
+	if got, _, err, hit := c.readByOffsetTo(winStart, false, ptr1, 1, dst, f); err != nil || !hit || !bytes.Equal(got, wantSub1) {
+		t.Fatalf("readByOffsetTo scan-window hit=%v err=%v", hit, err)
+	}
+
+	// Verify pinning a scan-window frame keeps its raw buffer alive across eviction.
+	pinnedVal, pinnedBuf, hit := c.pinCOWVerified(ptr1, limits, nil)
+	if !hit || pinnedBuf == nil {
+		t.Fatalf("pinCOWVerified scan-window hit=%v buf=%v", hit, pinnedBuf)
+	}
+	// Evict via clear() while pinned -> pinnedVal remains valid until releaseRawBuf!
+	c.clear()
+	if !bytes.Equal(pinnedVal, wantSub1) {
+		t.Fatal("pinned scan-window slice corrupted after clear()")
+	}
+	c.releaseRawBuf(pinnedBuf, false)
+	if got := c.retained(); got != 0 {
+		t.Fatalf("retained=%d after unpin+clear, want 0", got)
+	}
+
+	// Verify tryEvictOldestFromShard(0) falls back to evicting scan-window entries
+	// when main shard 0 is empty (shared-budget peer eviction safety).
+	_ = c.storeScanWindow(winStart, true, uint32(rawBytes+headerWithoutCRC), k, offsets, append([]byte(nil), winRaw...), false, true, makeShape(winStart))
+	if !c.storeScanWindow(winStart, true, uint32(rawBytes+headerWithoutCRC), k, offsets, append([]byte(nil), winRaw...), false, true, makeShape(winStart)) {
+		t.Fatal("storeScanWindow failed on 2nd touch")
+	}
+	if freed := c.tryEvictOldestFromShard(0); freed != rawBytes {
+		t.Fatalf("tryEvictOldestFromShard(0) scan-window fallback freed=%d, want %d", freed, rawBytes)
+	}
+	if c.windowHasEntries.Load() || c.retained() != 0 {
+		t.Fatalf("after peer window eviction: windowHasEntries=%v retained=%d", c.windowHasEntries.Load(), c.retained())
+	}
+
+	// Heavy concurrent -race stress across readers, writers, COW pins, peer evicts, and clear().
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			localDst := make([]byte, 0, recBytes)
+			for i := 0; i < 400; i++ {
+				id := 1 + ((gid*37 + i) % 48)
+				start := cb122FrameStart(id)
+				ptr := page.ValuePtr{Offset: uint64(start + 4), Length: page.ValuePtrMarkGrouped(uint32(rawBytes+headerWithoutCRC), uint8(i%k))}
+				switch i % 6 {
+				case 0:
+					_, raw := groupedCacheMultiRecordFixture(k, recBytes, byte(id))
+					_ = c.storeCOWVerified(start, makeShape(start), offsets, raw, false)
+				case 1:
+					_, _, _, _ = f.groupedFrameCacheReadTo(start, true, k, &offsets, rawBytes, i%k, localDst)
+				case 2:
+					_, _ = c.readCOWVerified(ptr, limits, nil, localDst, true, false)
+				case 3:
+					_, _ = c.readCOWVerifiedBorrowed(ptr, limits, nil, func(v []byte) error {
+						if len(v) != recBytes {
+							return ErrCorrupt
+						}
+						return nil
+					})
+				case 4:
+					_ = c.tryEvictOldestFromShard(i % len(c.shards))
+				case 5:
+					if i%60 == 5 {
+						c.clear()
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	st := c.stats()
+	if st.Entries > c.capacity {
+		t.Fatalf("after concurrent stress: Entries=%d > Capacity=%d", st.Entries, c.capacity)
+	}
+	c.clear()
+	if got := c.retained(); got != 0 {
+		t.Fatalf("retained=%d after final clear(), want 0 (leaked buffer)", got)
+	}
+}
+
+func TestGroupedFrameCacheTinyLFU_PeerEvictionReclaimsScanWindowFirstAndNeverTrapsBytes(t *testing.T) {
+	const (
+		entries  = 16
+		recBytes = 64
+		k        = 4
+		rawBytes = k * recBytes
+	)
+	f := newTestGroupedCacheFile(entries, rawBytes*2, int64(entries*rawBytes))
+	c := f.ensureGroupedFrameCache()
+	offsets, mainRaw := groupedCacheMultiRecordFixture(k, recBytes, 'M')
+	_, winRaw := groupedCacheMultiRecordFixture(k, recBytes, 'W')
+
+	// Insert one hot main resident in shard 0.
+	var mainStart int64
+	for id := 1; id < 200; id++ {
+		start := cb122FrameStart(id)
+		if int(groupedFrameCacheHash(start, false)&uint64(len(c.shards)-1)) == 0 {
+			mainStart = start
+			break
+		}
+	}
+	if mainStart == 0 {
+		t.Fatal("failed to find shard-0 key")
+	}
+	if !c.store(mainStart, false, k, offsets, append([]byte(nil), mainRaw...), false) {
+		t.Fatal("main store failed")
+	}
+
+	// Populate a scan-window frame via 2-touch admission.
+	winStart := cb122FrameStart(9001)
+	_ = c.storeScanWindow(winStart, false, 0, k, offsets, append([]byte(nil), winRaw...), false, false, COWRecordShape{})
+	if !c.storeScanWindow(winStart, false, 0, k, offsets, append([]byte(nil), winRaw...), false, false, COWRecordShape{}) {
+		t.Fatal("expected 2nd-touch storeScanWindow to succeed")
+	}
+	if !c.windowHasEntries.Load() || c.mainLiveCount() != 1 {
+		t.Fatalf("unexpected pre-evict state: windowHasEntries=%v mainLive=%d", c.windowHasEntries.Load(), c.mainLiveCount())
+	}
+
+	// First peer eviction on shard 0 must reclaim the cold scan-window frame
+	// BEFORE touching the hot main resident.
+	if freed := c.tryEvictOldestFromShard(0); freed != rawBytes {
+		t.Fatalf("first peer eviction freed=%d, want %d", freed, rawBytes)
+	}
+	if c.windowHasEntries.Load() {
+		t.Fatal("expected cold scan-window entry to be reclaimed before main resident")
+	}
+	if c.mainLiveCount() != 1 {
+		t.Fatalf("mainLive=%d after reclaiming scan window, want 1", c.mainLiveCount())
+	}
+
+	// Second peer eviction reclaims the last main resident and leaves retained == 0
+	// (zero trapped bytes that could make manager.evictGroupedFrameCacheBytesLocal spin).
+	if freed := c.tryEvictOldestFromShard(0); freed != rawBytes {
+		t.Fatalf("second peer eviction freed=%d, want %d", freed, rawBytes)
+	}
+	if c.mainLiveCount() != 0 || c.windowHasEntries.Load() || c.retained() != 0 {
+		t.Fatalf("post-drain state: mainLive=%d windowHasEntries=%v retained=%d, want all 0/false",
+			c.mainLiveCount(), c.windowHasEntries.Load(), c.retained())
+	}
+}

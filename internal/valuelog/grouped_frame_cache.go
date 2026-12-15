@@ -11,8 +11,11 @@ import (
 )
 
 const (
-	groupedFrameCacheMaxShards  = 512
-	groupedFrameCacheHitStripes = 16
+	groupedFrameCacheMaxShards       = 512
+	groupedFrameCacheHitStripes      = 16
+	groupedFrameScanWindowMaxSlots   = 8
+	groupedFrameScanRecentSlots      = 64
+	groupedFrameScanModeBurstCredits = 16
 )
 
 type groupedFrameCacheHitStripe struct {
@@ -142,6 +145,24 @@ type groupedFrameCache struct {
 	skippedContention atomic.Uint64
 	skippedAdmission  atomic.Uint64
 
+	// Inline FIFO scan window for multi-record (k > 1) frames rejected by
+	// main-cache TinyLFU admission: absorbs intra-frame sequential reuse
+	// without evicting hot main-cache residents or inflating TinyLFU counters.
+	// Outside active sequential scans (scanModeBudget == 0), a rejected frame
+	// must be observed twice in scanRecentRejected before entering the window
+	// so 1-hit random reads never contend on windowMu or perturb main shards.
+	windowCap          int
+	windowHasEntries   atomic.Bool
+	windowLastIdx      atomic.Int32
+	scanModeBudget     atomic.Int32
+	windowFPs          [groupedFrameScanWindowMaxSlots]atomic.Uint64
+	scanRecentRejected [groupedFrameScanRecentSlots]atomic.Uint64
+	windowMu           sync.Mutex
+	windowHand         int
+	windowLive         atomic.Int32
+	windowEvictCursor  atomic.Uint32
+	windowSlots        [groupedFrameScanWindowMaxSlots]groupedFrameCacheSlot
+
 	sketchMu sync.Mutex
 	sketch   atomic.Pointer[groupedFrameTinyLFU]
 }
@@ -188,6 +209,83 @@ func (c *groupedFrameCache) recordHit(start int64, verifyCRC bool, wasRef bool) 
 			}
 		}
 	}
+}
+
+func (c *groupedFrameCache) recordWindowHit(start int64, verifyCRC bool) {
+	_ = verifyCRC
+	// Actual intra-frame reuse in the scan window confirms an active scan:
+	// keep scan mode latched so subsequent frames admit on subIndex 0 while
+	// avoiding atomic writes once already at full burst credit.
+	if c.scanModeBudget.Load() < groupedFrameScanModeBurstCredits {
+		c.scanModeBudget.Store(groupedFrameScanModeBurstCredits)
+	}
+	// Count intra-frame scan-window hits for cache stats without incrementing
+	// TinyLFU counters or advancing the aging window 32x per k=32 scanned frame
+	// (each scanned frame already advances the aging window once on recordMiss).
+	idx := ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
+	c.hitStripes[idx].hits.Add(1)
+}
+
+// shouldAdmitScanWindow gates k > 1 scan-window admission so 1-hit random
+// reads (random_read / random_read_parallel) never contend on windowMu or
+// displace hot main residents, while sequential scans (full_scan / prefix_scan)
+// latch scan mode on the first intra-frame window hit and admit subsequent
+// frames immediately on subIndex 0.
+func (c *groupedFrameCache) shouldAdmitScanWindow(wantFP uint64) bool {
+	if c.windowCap <= 0 {
+		return false
+	}
+	for {
+		rem := c.scanModeBudget.Load()
+		if rem <= 0 {
+			break
+		}
+		if c.scanModeBudget.CompareAndSwap(rem, rem-1) {
+			return true
+		}
+	}
+	slot := (wantFP >> 8) & (groupedFrameScanRecentSlots - 1)
+	if c.scanRecentRejected[slot].Load() == wantFP {
+		return true
+	}
+	c.scanRecentRejected[slot].Store(wantFP)
+	return false
+}
+
+// mainLiveCount returns the number of currently occupied slots across main
+// shards. It is only called on cold scan-window paths when windowHasEntries is
+// true so the hot main-cache store/evict path avoids any shared atomic counter.
+func (c *groupedFrameCache) mainLiveCount() int {
+	total := 0
+	for i := range c.shards {
+		if c.shards[i].allocated.Load() {
+			total += int(c.shards[i].liveCount.Load())
+		}
+	}
+	return total
+}
+
+// findWindowSlotByFP probes the single-cache-line windowFPs array starting
+// with the most recently published slot (windowLastIdx), returning the first
+// matching slot index or -1 on miss.
+func (c *groupedFrameCache) findWindowSlotByFP(wantFP uint64) int {
+	n := c.windowCap
+	if n <= 0 {
+		return -1
+	}
+	last := int(c.windowLastIdx.Load())
+	if last < 0 || last >= n {
+		last = 0
+	}
+	if c.windowFPs[last].Load() == wantFP {
+		return last
+	}
+	for i := 0; i < n; i++ {
+		if i != last && c.windowFPs[i].Load() == wantFP {
+			return i
+		}
+	}
+	return -1
 }
 
 func (c *groupedFrameCache) recordMiss(start int64, verifyCRC bool) {
@@ -272,6 +370,11 @@ func newGroupedFrameCache(owner *File, entries, maxRaw int, maxBytes int64, budg
 	c := &groupedFrameCache{owner: owner, maxRaw: maxRaw, maxBytes: maxBytes, budget: budget, capacity: entries}
 	if entries <= 0 {
 		return c
+	}
+	if entries >= 64 {
+		c.windowCap = groupedFrameScanWindowMaxSlots
+	} else if entries >= 16 {
+		c.windowCap = 4
 	}
 	shards := groupedFrameShardCount(entries)
 	c.shards = make([]groupedFrameCacheShard, shards)
@@ -557,6 +660,8 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 		}
 	}
 	wantFP := groupedFrameCacheHash(start, verifyCRC) | 1
+	// Keep the hot main-shard probe inline so k == 1 and hot main-cache hits
+	// incur zero extra call overhead when the scan window is empty.
 	for i := range slots {
 		slot := &slots[i]
 		if slot.fp.Load() != wantFP {
@@ -614,6 +719,13 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 		c.recordHit(start, verifyCRC, wasRef)
 		return out, false, nil, true
 	}
+	if c.windowCap > 0 && c.windowHasEntries.Load() {
+		if winIdx := c.findWindowSlotByFP(wantFP); winIdx >= 0 {
+			if out, usedDst, err, hit := c.readScanWindowAppendTo(winIdx, start, verifyCRC, wantFP, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, appendDst, f); hit {
+				return out, usedDst, err, true
+			}
+		}
+	}
 	// Stored slots are validated before publication, and hits match their full
 	// identity under RLock. Only non-hits need the full offset walk.
 	if !validateGroupedFrameCacheState(expectedK, expectedOffsets, int(expectedRawLen)) {
@@ -621,6 +733,68 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 	}
 	if countMiss {
 		c.recordMiss(start, verifyCRC)
+	}
+	return nil, false, nil, false
+}
+
+func (c *groupedFrameCache) readScanWindowAppendTo(firstIdx int, start int64, verifyCRC bool, wantFP uint64, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte, appendDst bool, f *File) (out []byte, usedDst bool, err error, hit bool) {
+	n := c.windowCap
+	for step := 0; step < n; step++ {
+		i := (firstIdx + step) % n
+		if c.windowFPs[i].Load() != wantFP {
+			continue
+		}
+		slot := &c.windowSlots[i]
+		if slot.fp.Load() != wantFP {
+			continue
+		}
+		slot.mu.RLock()
+		if slot.fp.Load() != wantFP || !slot.valid || slot.start != start || slot.verifyCRC != verifyCRC || slot.k != expectedK || slot.rawLen != expectedRawLen || !groupedFrameOffsetsEqual(&slot.offsets, expectedOffsets, expectedK) {
+			slot.mu.RUnlock()
+			continue
+		}
+		valStart := slot.offsets[subIndex]
+		valEnd := slot.offsets[subIndex+1]
+		rawLen := slot.rawLen
+		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
+			slot.mu.RUnlock()
+			c.recordWindowHit(start, verifyCRC)
+			return nil, false, ErrCorrupt, true
+		}
+		val := slot.raw[valStart:valEnd]
+		if f != nil && f.templateLookup != nil && templ.IsEncodedPayload(val) {
+			encoded := append([]byte(nil), val...)
+			slot.mu.RUnlock()
+			c.recordWindowHit(start, verifyCRC)
+			if !appendDst {
+				// ReadTo's existing template result is independently owned and
+				// reports usedDst=false; append callers may reuse their full dst.
+				dst = nil
+			}
+			decoded, decErr := templ.DecodePayloadAppend(dst, encoded, func(id uint64) (templ.TemplateDef, error) {
+				return resolveTemplateDef(id, f.templateLookup, f.templateDefCache)
+			}, f.templateDecodeOpts)
+			if decErr != nil {
+				return nil, false, decErr, true
+			}
+			return decoded, false, nil, true
+		}
+		oldLen := len(dst)
+		if dst != nil && cap(dst)-oldLen >= len(val) {
+			out := dst[:oldLen+len(val)]
+			copy(out[oldLen:], val)
+			slot.mu.RUnlock()
+			c.recordWindowHit(start, verifyCRC)
+			return out, true, nil, true
+		}
+		// Materialize directly into the final owned append result while the
+		// cache still owns raw. No borrowed bytes escape the slot lock.
+		out := make([]byte, oldLen+len(val))
+		copy(out, dst)
+		copy(out[oldLen:], val)
+		slot.mu.RUnlock()
+		c.recordWindowHit(start, verifyCRC)
+		return out, false, nil, true
 	}
 	return nil, false, nil, false
 }
@@ -648,50 +822,79 @@ func (c *groupedFrameCache) readBatchAppend(
 	if s == nil || s.cap <= 0 {
 		return false, nil
 	}
-	if !s.allocated.Load() {
+	var slots []groupedFrameCacheSlot
+	if s.allocated.Load() {
+		slots = s.slots
+	}
+	wantFP := groupedFrameCacheHash(start, verifyCRC) | 1
+	pinFrom := func(target []groupedFrameCacheSlot, isWindow bool) (raw []byte, pinned *groupedFrameRawBuf, found bool, corrupt bool, missNilBuf bool) {
+		for i := range target {
+			slot := &target[i]
+			if slot.fp.Load() != wantFP {
+				continue
+			}
+			slot.mu.RLock()
+			if slot.fp.Load() != wantFP || !slot.valid || slot.start != start || slot.verifyCRC != verifyCRC || slot.k != expectedK || slot.rawLen != expectedRawLen || !groupedFrameOffsetsEqual(&slot.offsets, expectedOffsets, expectedK) {
+				slot.mu.RUnlock()
+				continue
+			}
+			if uint32(len(slot.raw)) != expectedRawLen || slot.offsets[slot.k] != expectedRawLen {
+				slot.mu.RUnlock()
+				if isWindow {
+					c.recordWindowHit(start, verifyCRC)
+				} else {
+					c.recordHit(start, verifyCRC, true)
+				}
+				return nil, nil, false, true, false
+			}
+			wasRef := true
+			if !isWindow {
+				wasRef = slot.ref.Load()
+				if !wasRef {
+					slot.ref.Store(true)
+				}
+			}
+			raw = slot.raw
+			if len(raw) > 0 {
+				pinned = slot.buf
+				if pinned == nil {
+					slot.mu.RUnlock()
+					return nil, nil, false, false, true
+				}
+				pinned.refs.Add(1)
+			}
+			slot.mu.RUnlock()
+			if isWindow {
+				c.recordWindowHit(start, verifyCRC)
+			} else {
+				c.recordHit(start, verifyCRC, wasRef)
+			}
+			return raw, pinned, true, false, false
+		}
+		return nil, nil, false, false, false
+	}
+	raw, pinned, found, corrupt, missNilBuf := pinFrom(slots, false)
+	if corrupt {
+		return true, ErrCorrupt
+	}
+	if missNilBuf {
 		c.recordMiss(start, verifyCRC)
 		return false, nil
 	}
-	slots := s.slots
-	wantFP := groupedFrameCacheHash(start, verifyCRC) | 1
-	var (
-		raw    []byte
-		pinned *groupedFrameRawBuf
-		found  bool
-	)
-	for i := range slots {
-		slot := &slots[i]
-		if slot.fp.Load() != wantFP {
-			continue
-		}
-		slot.mu.RLock()
-		if slot.fp.Load() != wantFP || !slot.valid || slot.start != start || slot.verifyCRC != verifyCRC || slot.k != expectedK || slot.rawLen != expectedRawLen || !groupedFrameOffsetsEqual(&slot.offsets, expectedOffsets, expectedK) {
-			slot.mu.RUnlock()
-			continue
-		}
-		if uint32(len(slot.raw)) != expectedRawLen || slot.offsets[slot.k] != expectedRawLen {
-			slot.mu.RUnlock()
-			c.recordHit(start, verifyCRC, true)
-			return true, ErrCorrupt
-		}
-		wasRef := slot.ref.Load()
-		if !wasRef {
-			slot.ref.Store(true)
-		}
-		raw = slot.raw
-		if len(raw) > 0 {
-			pinned = slot.buf
-			if pinned == nil {
-				slot.mu.RUnlock()
+	if !found && c.windowCap > 0 && c.windowHasEntries.Load() {
+		if winIdx := c.findWindowSlotByFP(wantFP); winIdx >= 0 {
+			raw, pinned, found, corrupt, missNilBuf = pinFrom(c.windowSlots[winIdx:winIdx+1], true)
+			if !found && !corrupt && !missNilBuf {
+				raw, pinned, found, corrupt, missNilBuf = pinFrom(c.windowSlots[:c.windowCap], true)
+			}
+			if corrupt {
+				return true, ErrCorrupt
+			}
+			if missNilBuf {
 				c.recordMiss(start, verifyCRC)
 				return false, nil
 			}
-			pinned.refs.Add(1)
 		}
-		slot.mu.RUnlock()
-		c.recordHit(start, verifyCRC, wasRef)
-		found = true
-		break
 	}
 	if !found {
 		c.recordMiss(start, verifyCRC)
@@ -720,13 +923,14 @@ func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page
 	if verifyCRC || c == nil || c.capacity <= 0 || len(c.shards) == 0 {
 		return nil, false, nil, false
 	}
-	lookup := func(shardVerifyCRC bool) ([]byte, bool, error, bool) {
-		s := c.shardFor(start, shardVerifyCRC)
-		if s == nil || s.cap <= 0 || !s.allocated.Load() {
-			return nil, false, nil, false
+	lookupInSlots := func(slots []groupedFrameCacheSlot, shardVerifyCRC bool, wantFP uint64, isWindow bool) ([]byte, bool, error, bool) {
+		recordHitFn := func(wasRef bool) {
+			if isWindow {
+				c.recordWindowHit(start, shardVerifyCRC)
+			} else {
+				c.recordHit(start, shardVerifyCRC, wasRef)
+			}
 		}
-		slots := s.slots
-		wantFP := groupedFrameCacheHash(start, shardVerifyCRC) | 1
 		for i := range slots {
 			slot := &slots[i]
 			if slot.fp.Load() != wantFP {
@@ -739,47 +943,50 @@ func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page
 			}
 			if !page.ValuePtrRecordLengthHintMatches(ptr, slot.expectedRecordLen) {
 				slot.mu.RUnlock()
-				c.recordHit(start, shardVerifyCRC, true)
+				recordHitFn(true)
 				return nil, false, ErrCorrupt, true
 			}
 			if subIndex < 0 || subIndex >= slot.k {
 				slot.mu.RUnlock()
-				c.recordHit(start, shardVerifyCRC, true)
+				recordHitFn(true)
 				return nil, false, ErrCorrupt, true
 			}
 			if slot.expectedRecordLen < uint32(headerWithoutCRC) {
 				slot.mu.RUnlock()
-				c.recordHit(start, shardVerifyCRC, true)
+				recordHitFn(true)
 				return nil, false, ErrCorrupt, true
 			}
 			valueLen := slot.expectedRecordLen - uint32(headerWithoutCRC)
 			if recordSizeExceedsMax(valueLen) {
 				slot.mu.RUnlock()
-				c.recordHit(start, shardVerifyCRC, true)
+				recordHitFn(true)
 				return nil, false, ErrRecordTooLarge, true
 			}
 			rawLen := slot.rawLen
 			if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
 				slot.mu.RUnlock()
-				c.recordHit(start, shardVerifyCRC, true)
+				recordHitFn(true)
 				return nil, false, ErrRecordTooLarge, true
 			}
 			valStart := slot.offsets[subIndex]
 			valEnd := slot.offsets[subIndex+1]
 			if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
 				slot.mu.RUnlock()
-				c.recordHit(start, shardVerifyCRC, true)
+				recordHitFn(true)
 				return nil, false, ErrCorrupt, true
 			}
-			wasRef := slot.ref.Load()
-			if !wasRef {
-				slot.ref.Store(true)
+			wasRef := true
+			if !isWindow {
+				wasRef = slot.ref.Load()
+				if !wasRef {
+					slot.ref.Store(true)
+				}
 			}
 			val := slot.raw[valStart:valEnd]
 			if f != nil && f.templateLookup != nil && templ.IsEncodedPayload(val) {
 				encoded := append([]byte(nil), val...)
 				slot.mu.RUnlock()
-				c.recordHit(start, shardVerifyCRC, wasRef)
+				recordHitFn(wasRef)
 				decoded, decErr := templ.DecodePayloadAppend(nil, encoded, func(id uint64) (templ.TemplateDef, error) {
 					return resolveTemplateDef(id, f.templateLookup, f.templateDefCache)
 				}, f.templateDecodeOpts)
@@ -792,14 +999,32 @@ func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page
 				out := dst[:len(val)]
 				copy(out, val)
 				slot.mu.RUnlock()
-				c.recordHit(start, shardVerifyCRC, wasRef)
+				recordHitFn(wasRef)
 				return out, true, nil, true
 			}
 			out := make([]byte, len(val))
 			copy(out, val)
 			slot.mu.RUnlock()
-			c.recordHit(start, shardVerifyCRC, wasRef)
+			recordHitFn(wasRef)
 			return out, false, nil, true
+		}
+		return nil, false, nil, false
+	}
+	lookup := func(shardVerifyCRC bool) ([]byte, bool, error, bool) {
+		wantFP := groupedFrameCacheHash(start, shardVerifyCRC) | 1
+		s := c.shardFor(start, shardVerifyCRC)
+		if s != nil && s.cap > 0 && s.allocated.Load() {
+			if out, usedDst, err, hit := lookupInSlots(s.slots, shardVerifyCRC, wantFP, false); hit {
+				return out, usedDst, err, true
+			}
+		}
+		if c.windowCap > 0 && c.windowHasEntries.Load() {
+			if winIdx := c.findWindowSlotByFP(wantFP); winIdx >= 0 {
+				if out, usedDst, err, hit := lookupInSlots(c.windowSlots[winIdx:winIdx+1], shardVerifyCRC, wantFP, true); hit {
+					return out, usedDst, err, true
+				}
+				return lookupInSlots(c.windowSlots[:c.windowCap], shardVerifyCRC, wantFP, true)
+			}
 		}
 		return nil, false, nil, false
 	}
@@ -844,13 +1069,52 @@ func (c *groupedFrameCache) readCOWVerified(
 	if s == nil || s.cap <= 0 {
 		return nil, false
 	}
-	if !s.allocated.Load() {
-		c.recordMiss(start, true)
-		return nil, false
+	var slots []groupedFrameCacheSlot
+	if s.allocated.Load() {
+		slots = s.slots
 	}
-	slots := s.slots
 	wantFP := groupedFrameCacheHash(start, true) | 1
 	recordLenHint := page.ValuePtrRecordLength(ptr)
+	if out, matched, hit := c.readSlotsCOWVerified(slots, ptr, start, subIndex, wantFP, recordLenHint, limits, checkShape, dst, useDst, requireDstCap, false); matched {
+		if !hit {
+			c.recordMiss(start, true)
+		}
+		return out, hit
+	}
+	if c.windowCap > 0 && c.windowHasEntries.Load() {
+		if winIdx := c.findWindowSlotByFP(wantFP); winIdx >= 0 {
+			if out, matched, hit := c.readSlotsCOWVerified(c.windowSlots[winIdx:winIdx+1], ptr, start, subIndex, wantFP, recordLenHint, limits, checkShape, dst, useDst, requireDstCap, true); matched {
+				if !hit {
+					c.recordMiss(start, true)
+				}
+				return out, hit
+			}
+			if out, matched, hit := c.readSlotsCOWVerified(c.windowSlots[:c.windowCap], ptr, start, subIndex, wantFP, recordLenHint, limits, checkShape, dst, useDst, requireDstCap, true); matched {
+				if !hit {
+					c.recordMiss(start, true)
+				}
+				return out, hit
+			}
+		}
+	}
+	c.recordMiss(start, true)
+	return nil, false
+}
+
+func (c *groupedFrameCache) readSlotsCOWVerified(
+	slots []groupedFrameCacheSlot,
+	ptr page.ValuePtr,
+	start int64,
+	subIndex int,
+	wantFP uint64,
+	recordLenHint uint32,
+	limits COWReadLimits,
+	checkShape func(COWRecordShape) bool,
+	dst []byte,
+	useDst bool,
+	requireDstCap bool,
+	isWindow bool,
+) (out []byte, matched bool, hit bool) {
 	for i := range slots {
 		slot := &slots[i]
 		if slot.fp.Load() != wantFP {
@@ -863,32 +1127,27 @@ func (c *groupedFrameCache) readCOWVerified(
 		}
 		if recordLenHint != 0 && uint64(recordLenHint)+4 != slot.cowRecordBytes {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, false
+			return nil, true, false
 		}
 		if subIndex < 0 || subIndex >= slot.k {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, false
+			return nil, true, false
 		}
 		valStart := slot.offsets[subIndex]
 		valEnd := slot.offsets[subIndex+1]
 		rawLen := slot.rawLen
 		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, false
+			return nil, true, false
 		}
 		valLen := uint64(valEnd - valStart)
 		if slot.cowRecordBytes > limits.MaxRecordBytes || uint64(rawLen) > limits.MaxRawBytes || valLen > limits.MaxValueBytes {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, false
+			return nil, true, false
 		}
 		if slot.cowDictID != 0 && !cowReadLimitsDominate(limits, slot.cowLimits) {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, false
+			return nil, true, false
 		}
 		if checkShape != nil {
 			shape := COWRecordShape{
@@ -906,37 +1165,40 @@ func (c *groupedFrameCache) readCOWVerified(
 			}
 			if !checkShape(shape) {
 				slot.mu.RUnlock()
-				c.recordMiss(start, true)
-				return nil, false
+				return nil, true, false
 			}
 		}
 		val := slot.raw[valStart:valEnd]
 		if templ.IsEncodedPayload(val) || HasCompactLeafLogPayload(val) {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, false
+			return nil, true, false
 		}
 		if useDst {
 			if requireDstCap && cap(dst) < len(val) {
 				slot.mu.RUnlock()
-				c.recordMiss(start, true)
-				return nil, false
+				return nil, true, false
 			}
 			out = append(dst[:0], val...)
 		} else {
 			out = make([]byte, len(val))
 			copy(out, val)
 		}
-		wasRef := slot.ref.Load()
-		if !wasRef {
-			slot.ref.Store(true)
+		wasRef := true
+		if !isWindow {
+			wasRef = slot.ref.Load()
+			if !wasRef {
+				slot.ref.Store(true)
+			}
 		}
 		slot.mu.RUnlock()
-		c.recordHit(start, true, wasRef)
-		return out, true
+		if isWindow {
+			c.recordWindowHit(start, true)
+		} else {
+			c.recordHit(start, true, wasRef)
+		}
+		return out, true, true
 	}
-	c.recordMiss(start, true)
-	return nil, false
+	return nil, false, false
 }
 
 // pinCOWVerified locates a verified COW grouped frame entry matching ptr,
@@ -961,13 +1223,49 @@ func (c *groupedFrameCache) pinCOWVerified(
 	if s == nil || s.cap <= 0 {
 		return nil, nil, false
 	}
-	if !s.allocated.Load() {
-		c.recordMiss(start, true)
-		return nil, nil, false
+	var slots []groupedFrameCacheSlot
+	if s.allocated.Load() {
+		slots = s.slots
 	}
-	slots := s.slots
 	wantFP := groupedFrameCacheHash(start, true) | 1
 	recordLenHint := page.ValuePtrRecordLength(ptr)
+	if rawVal, pinned, matched, hit := c.pinSlotsCOWVerified(slots, ptr, start, subIndex, wantFP, recordLenHint, limits, checkShape, false); matched {
+		if !hit {
+			c.recordMiss(start, true)
+		}
+		return rawVal, pinned, hit
+	}
+	if c.windowCap > 0 && c.windowHasEntries.Load() {
+		if winIdx := c.findWindowSlotByFP(wantFP); winIdx >= 0 {
+			if rawVal, pinned, matched, hit := c.pinSlotsCOWVerified(c.windowSlots[winIdx:winIdx+1], ptr, start, subIndex, wantFP, recordLenHint, limits, checkShape, true); matched {
+				if !hit {
+					c.recordMiss(start, true)
+				}
+				return rawVal, pinned, hit
+			}
+			if rawVal, pinned, matched, hit := c.pinSlotsCOWVerified(c.windowSlots[:c.windowCap], ptr, start, subIndex, wantFP, recordLenHint, limits, checkShape, true); matched {
+				if !hit {
+					c.recordMiss(start, true)
+				}
+				return rawVal, pinned, hit
+			}
+		}
+	}
+	c.recordMiss(start, true)
+	return nil, nil, false
+}
+
+func (c *groupedFrameCache) pinSlotsCOWVerified(
+	slots []groupedFrameCacheSlot,
+	ptr page.ValuePtr,
+	start int64,
+	subIndex int,
+	wantFP uint64,
+	recordLenHint uint32,
+	limits COWReadLimits,
+	checkShape func(COWRecordShape) bool,
+	isWindow bool,
+) (val []byte, buf *groupedFrameRawBuf, matched bool, hit bool) {
 	for i := range slots {
 		slot := &slots[i]
 		if slot.fp.Load() != wantFP {
@@ -980,32 +1278,27 @@ func (c *groupedFrameCache) pinCOWVerified(
 		}
 		if recordLenHint != 0 && uint64(recordLenHint)+4 != slot.cowRecordBytes {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, nil, false
+			return nil, nil, true, false
 		}
 		if subIndex < 0 || subIndex >= slot.k {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, nil, false
+			return nil, nil, true, false
 		}
 		valStart := slot.offsets[subIndex]
 		valEnd := slot.offsets[subIndex+1]
 		rawLen := slot.rawLen
 		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, nil, false
+			return nil, nil, true, false
 		}
 		valLen := uint64(valEnd - valStart)
 		if slot.cowRecordBytes > limits.MaxRecordBytes || uint64(rawLen) > limits.MaxRawBytes || valLen > limits.MaxValueBytes {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, nil, false
+			return nil, nil, true, false
 		}
 		if slot.cowDictID != 0 && !cowReadLimitsDominate(limits, slot.cowLimits) {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, nil, false
+			return nil, nil, true, false
 		}
 		if checkShape != nil {
 			shape := COWRecordShape{
@@ -1023,38 +1316,41 @@ func (c *groupedFrameCache) pinCOWVerified(
 			}
 			if !checkShape(shape) {
 				slot.mu.RUnlock()
-				c.recordMiss(start, true)
-				return nil, nil, false
+				return nil, nil, true, false
 			}
 		}
 		rawVal := slot.raw[valStart:valEnd:valEnd]
 		if templ.IsEncodedPayload(rawVal) || HasCompactLeafLogPayload(rawVal) {
 			slot.mu.RUnlock()
-			c.recordMiss(start, true)
-			return nil, nil, false
+			return nil, nil, true, false
 		}
 		var pinned *groupedFrameRawBuf
 		if len(rawVal) > 0 {
 			pinned = slot.buf
 			if pinned == nil {
 				slot.mu.RUnlock()
-				c.recordMiss(start, true)
-				return nil, nil, false
+				return nil, nil, true, false
 			}
 			pinned.refs.Add(1)
 		} else {
 			rawVal = emptyBorrowedValueBytes
 		}
-		wasRef := slot.ref.Load()
-		if !wasRef {
-			slot.ref.Store(true)
+		wasRef := true
+		if !isWindow {
+			wasRef = slot.ref.Load()
+			if !wasRef {
+				slot.ref.Store(true)
+			}
 		}
 		slot.mu.RUnlock()
-		c.recordHit(start, true, wasRef)
-		return rawVal, pinned, true
+		if isWindow {
+			c.recordWindowHit(start, true)
+		} else {
+			c.recordHit(start, true, wasRef)
+		}
+		return rawVal, pinned, true, true
 	}
-	c.recordMiss(start, true)
-	return nil, nil, false
+	return nil, nil, false, false
 }
 
 // readCOWVerifiedBorrowed invokes fn with a zero-copy, pin-scoped borrowed
@@ -1152,6 +1448,9 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 				}
 				if !sameKey && uint32(sk.estimate(h)) <= floor {
 					if s.rejectStreak.Add(1)&(tinyLFUAccessBatch-1) != 0 {
+						if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+							return true
+						}
 						c.skippedAdmission.Add(1)
 						return false
 					}
@@ -1164,7 +1463,14 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 		c.skippedContention.Add(1)
 		return false
 	}
-	defer s.mu.Unlock()
+	shardLocked := true
+	unlockShard := func() {
+		if shardLocked {
+			shardLocked = false
+			s.mu.Unlock()
+		}
+	}
+	defer unlockShard()
 
 	victimIdx := -1
 	replaced := false
@@ -1205,11 +1511,45 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 			}
 			return candEst
 		}
+		if !replaced && s.emptyIndexLocked() >= 0 && c.windowCap > 0 && c.windowHasEntries.Load() && c.mainLiveCount()+int(c.windowLive.Load()) >= c.capacity {
+			// Total entry capacity is full because the scan window is borrowing
+			// slots from main shards. Only allow reclaiming this empty main slot
+			// from the scan window when the candidate matches or beats this
+			// shard's coldest resident (or has frequency >= 2 when empty); cold
+			// 1-pass scan frames stay in the scan window instead of bypassing
+			// TinyLFU through borrowed empty main slots.
+			cand := getCandEst()
+			hasResident := false
+			var minEst uint8 = 15
+			for i := range s.slots {
+				sl := &s.slots[i]
+				if !sl.valid {
+					continue
+				}
+				hasResident = true
+				if e := sk.estimate(groupedFrameCacheHash(sl.start, sl.verifyCRC)); e < minEst {
+					minEst = e
+				}
+			}
+			allowReclaim := (!hasResident && cand >= 2) || (hasResident && (minEst == 0 || (cand >= 2 && cand >= minEst)))
+			if !allowReclaim {
+				unlockShard()
+				if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+					return true
+				}
+				c.skippedAdmission.Add(1)
+				return false
+			}
+		}
 		if s.cap > 1 && !replaced && s.emptyIndexLocked() < 0 {
 			var victimRef bool
 			var victimEst uint8
 			victimIdx, victimRef, victimEst = s.clockVictimLocked(sk)
 			if victimIdx >= 0 && !tinyLFUShouldAdmit(getCandEst(), victimEst, victimRef) {
+				unlockShard()
+				if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+					return true
+				}
 				c.skippedAdmission.Add(1)
 				return false
 			}
@@ -1259,6 +1599,10 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 						effRef := ref && pass == 0
 						vEst := sk.estimate(groupedFrameCacheHash(s.slots[i].start, s.slots[i].verifyCRC))
 						if !tinyLFUShouldAdmit(cand, vEst, effRef) {
+							unlockShard()
+							if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+								return true
+							}
 							c.skippedAdmission.Add(1)
 							return false
 						}
@@ -1332,6 +1676,10 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 			if idx >= 0 {
 				if s.cap > 1 && !replaced && !tinyLFUShouldAdmit(sk.estimate(h), victimEst, victimRef) {
 					c.releaseRetained(len(raw))
+					unlockShard()
+					if k > 1 && c.windowCap > 0 && c.storeScanWindow(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, cowVerified, shape) {
+						return true
+					}
 					c.skippedAdmission.Add(1)
 					return false
 				}
@@ -1397,11 +1745,367 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	s.rejectStreak.Store(0)
 	slot.fp.Store(wantFP)
 	slot.mu.Unlock()
+	unlockShard()
+	if c.windowCap > 0 && c.windowHasEntries.Load() {
+		c.evictFromScanWindowIfPresent(start, verifyCRC, wantFP)
+		for c.windowHasEntries.Load() && c.mainLiveCount()+int(c.windowLive.Load()) > c.capacity {
+			if c.tryEvictOldestFromScanWindow() == 0 {
+				break
+			}
+		}
+	}
 	if releaseZeroPooled != nil {
 		c.releaseRaw(releaseZeroPooled, true)
 	}
 	c.stores.Add(1)
 	return true
+}
+
+// storeScanWindow admits a multi-record (k > 1) frame rejected by main-cache
+// TinyLFU into the small inline FIFO scan window so sequential intra-frame
+// reads hit without evicting hot main-cache residents or inflating sketch
+// counters. Callers MUST NOT hold any shard mutex.
+func (c *groupedFrameCache) storeScanWindow(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape) bool {
+	if c == nil || c.windowCap <= 0 || k <= 1 {
+		return false
+	}
+	wantFP := groupedFrameCacheHash(start, verifyCRC) | 1
+	if !c.shouldAdmitScanWindow(wantFP) {
+		return false
+	}
+	if c.maxBytes > 0 && int64(len(raw)) > c.maxBytes {
+		return false
+	}
+	if c.budget != nil {
+		if limit := c.budget.limit.Load(); limit > 0 && int64(len(raw)) > limit {
+			return false
+		}
+	}
+	if !c.windowMu.TryLock() {
+		return false
+	}
+	winLocked := true
+	unlockWin := func() {
+		if winLocked {
+			winLocked = false
+			c.windowMu.Unlock()
+		}
+	}
+	defer unlockWin()
+
+	idx, evictedWindow := c.prepareWindowSlotLocked(start, verifyCRC, &shape, cowVerified)
+
+	// Enforce total entry capacity (<= c.capacity) when expanding into a newly
+	// occupied window slot while the main cache is already at full entry count.
+	if !evictedWindow && c.mainLiveCount()+int(c.windowLive.Load()) >= c.capacity {
+		unlockWin()
+		c.evictOneMainSlotForWindow()
+		c.windowMu.Lock()
+		winLocked = true
+		idx, _ = c.prepareWindowSlotLocked(start, verifyCRC, &shape, cowVerified)
+		if c.mainLiveCount()+int(c.windowLive.Load()) >= c.capacity {
+			if alt := c.findOccupiedWindowSlotLocked(idx); alt >= 0 {
+				c.evictWindowSlotLocked(alt)
+				idx = alt
+			} else {
+				return false
+			}
+		}
+	}
+
+	// Reserve byte budget. Once the scan window holds frames, steady-state
+	// FIFO replacement frees the evicted frame above so c.reserve succeeds
+	// immediately. If a larger scan frame needs more than one window slot's
+	// bytes, evict additional FIFO window slots before touching main shards.
+	// On initial bootstrap (main cache holds 100% of budget), unlock windowMu
+	// and reclaim cold main/peer bytes.
+	for !c.reserve(len(raw)) {
+		if alt := c.findOccupiedWindowSlotLocked(idx); alt >= 0 {
+			c.evictWindowSlotLocked(alt)
+			continue
+		}
+		unlockWin()
+		if !c.reserveForWindowUnlocked(len(raw)) {
+			return false
+		}
+		c.windowMu.Lock()
+		winLocked = true
+		idx, _ = c.prepareWindowSlotLocked(start, verifyCRC, &shape, cowVerified)
+		if c.mainLiveCount()+int(c.windowLive.Load()) >= c.capacity {
+			if alt := c.findOccupiedWindowSlotLocked(idx); alt >= 0 {
+				c.evictWindowSlotLocked(alt)
+				idx = alt
+			} else {
+				c.releaseRetained(len(raw))
+				return false
+			}
+		}
+		break
+	}
+
+	var releaseZeroPooled []byte
+	if len(raw) == 0 {
+		if pooled && cap(raw) > 0 {
+			releaseZeroPooled = raw
+		}
+		raw = nil
+		pooled = false
+	}
+	var buf *groupedFrameRawBuf
+	if len(raw) > 0 {
+		buf = getGroupedFrameRawBuf(raw, pooled)
+	}
+
+	slot := &c.windowSlots[idx]
+	slot.mu.Lock()
+	c.windowFPs[idx].Store(0)
+	slot.fp.Store(0)
+	slot.ref.Store(false)
+	slot.start = start
+	slot.verifyCRC = verifyCRC
+	slot.expectedRecordLen = expectedRecordLen
+	slot.k = k
+	slot.rawLen = uint32(len(raw))
+	slot.offsets = offsets
+	slot.raw = raw
+	slot.rawPooled = pooled
+	slot.buf = buf
+	slot.used = 0
+	slot.cowVerified = cowVerified
+	if cowVerified {
+		slot.cowRecordBytes = shape.RecordBytes
+		slot.cowDictID = shape.DictID
+		slot.cowCodec = shape.Codec
+		slot.cowFrame = shape.frame
+		slot.cowLimits = shape.limits
+	} else {
+		slot.cowRecordBytes = 0
+		slot.cowDictID = 0
+		slot.cowCodec = 0
+		slot.cowFrame = FrameHeader{}
+		slot.cowLimits = COWReadLimits{}
+	}
+	slot.valid = true
+	c.windowLive.Add(1)
+	slot.fp.Store(wantFP)
+	c.windowFPs[idx].Store(wantFP)
+	c.windowLastIdx.Store(int32(idx))
+	c.windowHasEntries.Store(true)
+	slot.mu.Unlock()
+	unlockWin()
+	if releaseZeroPooled != nil {
+		c.releaseRaw(releaseZeroPooled, true)
+	}
+	c.stores.Add(1)
+	return true
+}
+
+// prepareWindowSlotLocked deduplicates (start, verifyCRC) inside the scan
+// window (preserving stricter COW dict limits) or selects and evicts the next
+// FIFO slot. It reports whether an occupied window slot was evicted.
+// Caller MUST hold c.windowMu.
+func (c *groupedFrameCache) prepareWindowSlotLocked(start int64, verifyCRC bool, shape *COWRecordShape, cowVerified bool) (int, bool) {
+	for i := 0; i < c.windowCap; i++ {
+		slot := &c.windowSlots[i]
+		if slot.valid && slot.start == start && slot.verifyCRC == verifyCRC {
+			if cowVerified && slot.cowVerified && shape.DictID != 0 && slot.cowDictID == shape.DictID &&
+				cowReadLimitsDominate(shape.limits, slot.cowLimits) {
+				shape.limits = slot.cowLimits
+			}
+			c.evictWindowSlotLocked(i)
+			return i, true
+		}
+	}
+	// Prefer an empty slot before evicting a live FIFO resident.
+	for i := 0; i < c.windowCap; i++ {
+		idx := (c.windowHand + i) % c.windowCap
+		if !c.windowSlots[idx].valid {
+			c.windowHand = (idx + 1) % c.windowCap
+			return idx, false
+		}
+	}
+	idx := c.windowHand
+	if idx < 0 || idx >= c.windowCap {
+		idx = 0
+	}
+	c.windowHand = (idx + 1) % c.windowCap
+	evicted := false
+	if c.windowSlots[idx].valid {
+		evicted = c.evictWindowSlotLocked(idx)
+	}
+	return idx, evicted
+}
+
+func (c *groupedFrameCache) findOccupiedWindowSlotLocked(skip int) int {
+	for step := 0; step < c.windowCap; step++ {
+		idx := (c.windowHand + step) % c.windowCap
+		if idx != skip && c.windowSlots[idx].valid {
+			return idx
+		}
+	}
+	return -1
+}
+
+func (c *groupedFrameCache) evictWindowSlotLocked(idx int) bool {
+	if idx < 0 || idx >= c.windowCap {
+		return false
+	}
+	slot := &c.windowSlots[idx]
+	if !slot.valid {
+		return false
+	}
+	c.windowFPs[idx].Store(0)
+	slot.fp.Store(0)
+	slot.ref.Store(false)
+	slot.mu.Lock()
+	buf := slot.buf
+	slot.valid = false
+	newWin := c.windowLive.Add(-1)
+	c.windowHasEntries.Store(newWin > 0)
+	slot.start = 0
+	slot.verifyCRC = false
+	slot.expectedRecordLen = 0
+	slot.k = 0
+	slot.rawLen = 0
+	slot.offsets = [MaxFrameK + 1]uint32{}
+	slot.raw = nil
+	slot.rawPooled = false
+	slot.buf = nil
+	slot.used = 0
+	slot.cowVerified = false
+	slot.cowRecordBytes = 0
+	slot.cowDictID = 0
+	slot.cowCodec = 0
+	slot.cowFrame = FrameHeader{}
+	slot.cowLimits = COWReadLimits{}
+	slot.mu.Unlock()
+	c.releaseRawBuf(buf, false)
+	c.evictions.Add(1)
+	return true
+}
+
+func (c *groupedFrameCache) evictFromScanWindowIfPresent(start int64, verifyCRC bool, wantFP uint64) {
+	if c == nil || c.windowCap <= 0 || !c.windowHasEntries.Load() {
+		return
+	}
+	if c.findWindowSlotByFP(wantFP) < 0 {
+		return
+	}
+	c.windowMu.Lock()
+	for i := 0; i < c.windowCap; i++ {
+		slot := &c.windowSlots[i]
+		if slot.valid && slot.start == start && slot.verifyCRC == verifyCRC {
+			c.evictWindowSlotLocked(i)
+		}
+	}
+	c.windowMu.Unlock()
+}
+
+func (c *groupedFrameCache) evictOneMainSlotForWindow() bool {
+	n := len(c.shards)
+	if n == 0 {
+		return false
+	}
+	startIdx := int(c.windowEvictCursor.Add(1)-1) % n
+	for step := 0; step < n; step++ {
+		idx := (startIdx + step) % n
+		if c.tryEvictOldestFromMainShard(idx) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *groupedFrameCache) reserveForWindowUnlocked(need int) bool {
+	if c.reserve(need) {
+		return true
+	}
+	n := len(c.shards)
+	if n > 0 {
+		startIdx := int(c.windowEvictCursor.Add(1)-1) % n
+		for pass := 0; pass < 2; pass++ {
+			progress := false
+			for step := 0; step < n; step++ {
+				// Keep at least one live main entry in this file so manager-level
+				// shared-budget eviction (which visits shards with liveCount > 0)
+				// can always discover and reclaim this file's scan window.
+				if c.mainLiveCount() <= 1 {
+					break
+				}
+				idx := (startIdx + step) % n
+				if c.tryEvictOldestFromMainShard(idx) > 0 {
+					progress = true
+					if c.reserve(need) {
+						return true
+					}
+				}
+			}
+			if !progress || c.mainLiveCount() <= 1 {
+				break
+			}
+		}
+	}
+	return c.reserveWithPeerEvict(need)
+}
+
+func (c *groupedFrameCache) tryEvictOldestFromScanWindow() int {
+	if c == nil || c.windowCap <= 0 || !c.windowHasEntries.Load() || !c.windowMu.TryLock() {
+		return 0
+	}
+	if c.windowHand < 0 || c.windowHand >= c.windowCap {
+		c.windowHand = 0
+	}
+	var slot *groupedFrameCacheSlot
+	slotIdx := -1
+	for step := 0; step < c.windowCap; step++ {
+		i := (c.windowHand + step) % c.windowCap
+		cand := &c.windowSlots[i]
+		if !cand.valid {
+			continue
+		}
+		if !cand.mu.TryLock() {
+			continue
+		}
+		c.windowHand = (i + 1) % c.windowCap
+		slot = cand
+		slotIdx = i
+		break
+	}
+	if slot == nil {
+		c.windowMu.Unlock()
+		return 0
+	}
+	c.windowFPs[slotIdx].Store(0)
+	slot.fp.Store(0)
+	slot.ref.Store(false)
+	buf := slot.buf
+	freed := len(slot.raw)
+	slot.valid = false
+	newWin := c.windowLive.Add(-1)
+	c.windowHasEntries.Store(newWin > 0)
+	slot.start = 0
+	slot.verifyCRC = false
+	slot.expectedRecordLen = 0
+	slot.k = 0
+	slot.rawLen = 0
+	slot.offsets = [MaxFrameK + 1]uint32{}
+	slot.raw = nil
+	slot.rawPooled = false
+	slot.buf = nil
+	slot.used = 0
+	slot.cowVerified = false
+	slot.cowRecordBytes = 0
+	slot.cowDictID = 0
+	slot.cowCodec = 0
+	slot.cowFrame = FrameHeader{}
+	slot.cowLimits = COWReadLimits{}
+	slot.mu.Unlock()
+	c.windowMu.Unlock()
+	if !c.releaseRawBuf(buf, true) {
+		freed = 0
+	}
+	c.evictions.Add(1)
+	return freed
 }
 
 func (c *groupedFrameCache) reserveWithPeerEvict(n int) bool {
@@ -1422,10 +2126,36 @@ func (c *groupedFrameCache) reserveWithPeerEvict(n int) bool {
 	return false
 }
 
-// tryEvictOldestFromShard performs strictly non-blocking eviction of a CLOCK-
-// preferred unlocked entry in one shard so peer files sharing a manager byte
-// budget can reclaim stale frames without any deadlock or blocking wait.
+// tryEvictOldestFromShard performs strictly non-blocking eviction so peer files
+// sharing a manager byte budget can reclaim stale frames without deadlock.
+// Cold scan-window entries are reclaimed BEFORE hot main-shard residents, and
+// if evicting a main-shard entry leaves mainLiveCount == 0 any remaining
+// scan-window entries are drained so manager.evictGroupedFrameCacheBytesLocal
+// (which only visits shards with liveCount > 0) never spins over empty shards
+// of a file whose retained bytes live solely in the scan window.
 func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
+	if c == nil {
+		return 0
+	}
+	if c.windowCap > 0 && c.windowHasEntries.Load() {
+		if freed := c.tryEvictOldestFromScanWindow(); freed > 0 {
+			return freed
+		}
+	}
+	freed := c.tryEvictOldestFromMainShard(shardIdx)
+	if freed > 0 && c.windowCap > 0 && c.windowHasEntries.Load() && c.mainLiveCount() == 0 {
+		for c.windowHasEntries.Load() {
+			wFreed := c.tryEvictOldestFromScanWindow()
+			if wFreed == 0 {
+				break
+			}
+			freed += wFreed
+		}
+	}
+	return freed
+}
+
+func (c *groupedFrameCache) tryEvictOldestFromMainShard(shardIdx int) int {
 	if c == nil || shardIdx < 0 || shardIdx >= len(c.shards) {
 		return 0
 	}
@@ -1625,6 +2355,21 @@ func (c *groupedFrameCache) clear() {
 		s.rejectStreak.Store(0)
 		s.mu.Unlock()
 	}
+	if c.windowCap > 0 {
+		c.windowMu.Lock()
+		for i := 0; i < c.windowCap; i++ {
+			c.evictWindowSlotLocked(i)
+			c.windowFPs[i].Store(0)
+		}
+		c.windowHand = 0
+		c.windowLastIdx.Store(0)
+		c.windowHasEntries.Store(false)
+		c.windowMu.Unlock()
+	}
+	c.scanModeBudget.Store(0)
+	for i := range c.scanRecentRejected {
+		c.scanRecentRejected[i].Store(0)
+	}
 	if sk := c.sketch.Load(); sk != nil {
 		sk.clear()
 	}
@@ -1668,6 +2413,24 @@ func (c *groupedFrameCache) stats() GroupedFrameCacheStats {
 			}
 		}
 		s.mu.Unlock()
+	}
+	if c.windowCap > 0 {
+		c.windowMu.Lock()
+		winEntries := 0
+		for i := 0; i < c.windowCap; i++ {
+			slot := &c.windowSlots[i]
+			slot.mu.RLock()
+			valid := slot.valid
+			slot.mu.RUnlock()
+			if valid {
+				winEntries++
+			}
+		}
+		c.windowMu.Unlock()
+		if winEntries > 0 {
+			st.Entries += winEntries
+			st.AllocatedSlots += c.windowCap
+		}
 	}
 	return st
 }

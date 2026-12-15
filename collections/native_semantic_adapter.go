@@ -140,3 +140,9 @@ func (e *nativeEngineVersion) HasActiveTypedColumnGraph() bool {
 }
 
 var _ backenddb.NativeSemanticTypedColumnGraphObserver = (*nativeEngineVersion)(nil)
+
+func (e *nativeEngineVersion) CollectBackgroundValueLogPreSpillTasks() []func(stop func() bool, backend backenddb.NativePreSpillBackend, maxWorkers int) {
+	return collectNativeEnginePreSpillTasks(e)
+}
+
+var _ backenddb.NativeSemanticPreSpillStarter = (*nativeEngineVersion)(nil)

@@ -11258,6 +11258,11 @@ type DB struct {
 	publishWatermarkLagMu            sync.Mutex
 	publishWatermarkLastBacklogBytes int64
 	publishWatermarkLastUnixNano     int64
+	cowPreSpillCh                    chan struct{}
+	cowPreSpillStopCh                chan struct{}
+	cowPreSpillStopOnce              sync.Once
+	cowPreSpillWG                    sync.WaitGroup
+
 	// testing hooks
 	testAfterPrivateCOWLeafPack         func(context.Context, backenddb.LeafGenerationPackRunOnceStats) error
 	testOnVlogFlush                     func(laneID int)
@@ -11268,6 +11273,7 @@ type DB struct {
 	testAfterCheckpointFrontierCapture  func()
 	testBeforeCheckpointFrontierDrain   func()
 	testOnCOWGenerationBurstDeferred    func()
+	testOnCOWPreSpillPass               func(tasks int)
 	testRetainedPruneScanHook           func(context.Context, string) error
 	testRetainedPruneQuietWaitExitHook  func(retainedPruneQuietWaitResult)
 	testSkipRetainedPrune               bool
@@ -15091,6 +15097,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	go db.retiredVlogReconcileLoop()
 	db.startVlogGenerationLoop()
 	db.startVlogShapeLoop()
+	db.startCOWPreSpillLoop()
 	registerTreeDBExpvarStatsDB(db)
 
 	indexerPendingOwnership = false
@@ -21836,6 +21843,9 @@ func (s *cowGenerationPressureLoopState) maintain(db *DB) {
 		}
 	} else if delay, deferBurst := cowGenerationDurableBurstDeferRemaining(db); deferBurst {
 		s.armTimer(delay, true)
+		if !durabilitycut.Enabled() && !db.checkpointing.Load() && !db.closing.Load() {
+			db.signalCOWPreSpill()
+		}
 		if hook := db.testOnCOWGenerationBurstDeferred; hook != nil {
 			hook()
 		}
@@ -21890,6 +21900,87 @@ func (s *cowGenerationPressureLoopState) onRetryTimer(db *DB) {
 	s.burstDeferred = false
 	s.checkpointDeferred = false
 	s.maintain(db)
+}
+
+func (db *DB) startCOWPreSpillLoop() {
+	if db == nil || db.cow == nil || !db.externalCommandWAL {
+		return
+	}
+	preSpillBackend, ok := db.backend.(backenddb.NativePreSpillBackend)
+	if !ok || preSpillBackend == nil {
+		return
+	}
+	db.cowPreSpillCh = make(chan struct{}, 1)
+	db.cowPreSpillStopCh = make(chan struct{})
+	db.cowPreSpillWG.Add(1)
+	go db.cowPreSpillLoop(preSpillBackend)
+}
+
+func (db *DB) signalCOWPreSpill() {
+	if db == nil || db.cowPreSpillCh == nil {
+		return
+	}
+	select {
+	case db.cowPreSpillCh <- struct{}{}:
+	default:
+	}
+}
+
+func (db *DB) stopCOWPreSpill() {
+	if db == nil || db.cowPreSpillStopCh == nil {
+		return
+	}
+	db.cowPreSpillStopOnce.Do(func() {
+		close(db.cowPreSpillStopCh)
+	})
+	db.cowPreSpillWG.Wait()
+}
+
+func (db *DB) cowPreSpillLoop(preSpillBackend backenddb.NativePreSpillBackend) {
+	defer db.cowPreSpillWG.Done()
+	if preSpillBackend == nil {
+		return
+	}
+	maxWorkers := max(1, min(4, runtime.GOMAXPROCS(0)/4))
+	stop := func() bool {
+		return db.closing.Load() || db.checkpointing.Load() || durabilitycut.Enabled()
+	}
+	for {
+		select {
+		case <-db.cowPreSpillStopCh:
+			return
+		case <-db.closeCh:
+			return
+		case <-db.cowPreSpillCh:
+		}
+		if stop() {
+			continue
+		}
+		cut := db.cow.retainCut()
+		if cut == nil {
+			continue
+		}
+		var tasks []func(stop func() bool, backend backenddb.NativePreSpillBackend, maxWorkers int)
+		if starter, ok := cut.semanticRootSet.(backenddb.NativeSemanticPreSpillStarter); ok && starter != nil {
+			tasks = append(tasks, starter.CollectBackgroundValueLogPreSpillTasks()...)
+		}
+		if cut.frozenSemanticRootSet != nil && cut.frozenSemanticRootSet != cut.semanticRootSet {
+			if starter, ok := cut.frozenSemanticRootSet.(backenddb.NativeSemanticPreSpillStarter); ok && starter != nil {
+				tasks = append(tasks, starter.CollectBackgroundValueLogPreSpillTasks()...)
+			}
+		}
+		if err := db.cow.releaseCut(cut); err != nil {
+			db.reportError(err)
+		}
+		for _, task := range tasks {
+			if task != nil {
+				task(stop, preSpillBackend, maxWorkers)
+			}
+		}
+		if hook := db.testOnCOWPreSpillPass; hook != nil {
+			hook(len(tasks))
+		}
+	}
 }
 
 func (db *DB) cowPressureDrainLoop() {
@@ -29457,6 +29548,7 @@ func (db *DB) Close() error {
 	}
 	unregisterTreeDBExpvarStatsDB(db)
 	db.stopDomainIngressWorkers()
+	db.stopCOWPreSpill()
 	db.waitForRetainedValueLogPrune()
 
 	// Lock order must match Checkpoint (flushMu -> writeMu) to avoid a deadlock

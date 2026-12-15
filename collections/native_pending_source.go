@@ -20,12 +20,13 @@ const (
 // positions share this exact root and source-slot receipt. New active writes
 // use another generation; they never extend a captured prefix.
 type nativePendingSource struct {
-	refs   atomic.Int64
-	root   *memtable.COWRoot
-	refund *cowbtree.OwnedMapRefund
-	minKey string
-	maxKey string
-	bounds nativePendingBounds
+	refs     atomic.Int64
+	root     *memtable.COWRoot
+	refund   *cowbtree.OwnedMapRefund
+	preSpill atomic.Pointer[nativePendingSourcePreSpill]
+	minKey   string
+	maxKey   string
+	bounds   nativePendingBounds
 }
 
 // A list position is accounting metadata, separately owned from its source.
@@ -78,6 +79,9 @@ func (s *nativePendingSource) release() (done cowbtree.OwnedMapCompletion) {
 	}
 	if refs != 0 {
 		return done
+	}
+	if ps := s.preSpill.Swap(nil); ps != nil {
+		ps.release()
 	}
 	root, refund := s.root, s.refund
 	s.root, s.refund = nil, nil

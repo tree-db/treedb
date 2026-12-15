@@ -5,10 +5,10 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 const (
@@ -43,15 +43,16 @@ var _ nativeConcurrentOrderedRootBuilder = (*backenddb.RootPublicationBuildGroup
 // fallible materialization. It owns no engine, current metadata, or group edge.
 // The first materialization failure is terminal on this exact original ledger.
 type nativeDomainBuild struct {
-	source   *nativeDomainState
-	roots    []*memtable.COWRoot
-	delta    *batch.Batch
-	root     uint64
-	failure  error
-	started  bool
-	complete bool
-	catalog  bool
-	refund   *cowbtree.OwnedMapRefund
+	source     *nativeDomainState
+	roots      []*memtable.COWRoot
+	sourceObjs []*nativePendingSource
+	delta      *batch.Batch
+	root       uint64
+	failure    error
+	started    bool
+	complete   bool
+	catalog    bool
+	refund     *cowbtree.OwnedMapRefund
 }
 
 // newNativeDomainBuild admits all temporary storage before allocating it.
@@ -73,9 +74,12 @@ func newNativeDomainBuild(source *nativeDomainState, maxSources int, admit cowbt
 	refund.Init(lease)
 	(nativeDomainLifetime{}).Retain(source)
 	return &nativeDomainBuild{
-		source: source, roots: make([]*memtable.COWRoot, 0, maxSources),
-		delta: batch.NewBoundedRetainingLargeEntries(nil, int(^uint(0)>>1), nativeBuildBatchEntries),
-		root:  source.baseRoot, refund: refund,
+		source:     source,
+		roots:      make([]*memtable.COWRoot, 0, maxSources),
+		sourceObjs: make([]*nativePendingSource, 0, maxSources),
+		delta:      batch.NewBoundedRetainingLargeEntries(nil, int(^uint(0)>>1), nativeBuildBatchEntries),
+		root:       source.baseRoot,
+		refund:     refund,
 	}, nil
 }
 
@@ -90,10 +94,10 @@ func nativeDomainBuildCharge(maxSources int) (uint64, error) {
 		memtable.COWAllocationCharge(uint64(unsafe.Sizeof(batch.Batch{}))) +
 		memtable.COWAllocationCharge(nativeBuildBatchEntries*uint64(unsafe.Sizeof(batch.Entry{})))
 	scratch := memtable.COWAllocationCharge(uint64(maxSources) * ptr)
-	if scratch > ^uint64(0)-charge {
+	if scratch > ^uint64(0)/2 || 2*scratch > ^uint64(0)-charge {
 		return 0, memtable.ErrCOWCapacity
 	}
-	return charge + scratch, nil
+	return charge + 2*scratch, nil
 }
 
 // materialize applies older captured sources before newer sources and the
@@ -138,48 +142,55 @@ func (b *nativeDomainBuild) materializeWithCatalogAndDelta(group nativeOrderedRo
 			break
 		}
 		b.roots = append(b.roots, positions.source.root)
+		b.sourceObjs = append(b.sourceObjs, positions.source)
 	}
 	coldScanner, hasColdScanner := group.(nativeOrderedRootColdScanner)
 	coldMerged := false
 	if b.failure == nil && !b.catalog && b.root == 0 && hasColdScanner {
 		var sourcesInline [8]*memtable.COWRoot
 		sources := sourcesInline[:0]
+		var sourceObjsInline [8]*nativePendingSource
+		sourceObjs := sourceObjsInline[:0]
 		for i := len(b.roots) - 1; i >= 0; i-- {
 			if b.roots[i] != nil && b.roots[i].Len() > 0 {
 				sources = append(sources, b.roots[i])
+				sourceObjs = append(sourceObjs, b.sourceObjs[i])
 			}
 		}
 		if b.source.pending != nil && b.source.pending.Len() > 0 {
 			sources = append(sources, b.source.pending)
+			sourceObjs = append(sourceObjs, nil)
 		}
 		switch len(sources) {
 		case 0:
 			coldMerged = true
 		case 1:
-			b.buildColdScan(coldScanner, sources[0])
+			b.buildColdScan(coldScanner, sources[0], sourceObjs[0])
 			coldMerged = true
 		default:
-			coldMerged = b.buildColdScanMerged(coldScanner, sources)
+			coldMerged = b.buildColdScanMerged(coldScanner, sources, sourceObjs)
 		}
 	}
 	if !coldMerged {
 		for i := len(b.roots) - 1; i >= 0 && b.failure == nil; i-- {
 			if !b.catalog && b.root == 0 && hasColdScanner {
-				b.buildColdScan(coldScanner, b.roots[i])
+				b.buildColdScan(coldScanner, b.roots[i], b.sourceObjs[i])
 			} else {
-				b.buildSource(group, b.roots[i], names, delta, batchEntries, serialApply)
+				b.buildSource(group, b.roots[i], b.sourceObjs[i], names, delta, batchEntries, serialApply)
 			}
 		}
 		if b.failure == nil && b.source.pending != nil {
 			if !b.catalog && b.root == 0 && hasColdScanner {
-				b.buildColdScan(coldScanner, b.source.pending)
+				b.buildColdScan(coldScanner, b.source.pending, nil)
 			} else {
-				b.buildSource(group, b.source.pending, names, delta, batchEntries, serialApply)
+				b.buildSource(group, b.source.pending, nil, names, delta, batchEntries, serialApply)
 			}
 		}
 	}
 	clear(b.roots)
 	b.roots = b.roots[:0]
+	clear(b.sourceObjs)
+	b.sourceObjs = b.sourceObjs[:0]
 	delta.Reset()
 	if b.failure != nil {
 		return 0, b.failure
@@ -188,26 +199,38 @@ func (b *nativeDomainBuild) materializeWithCatalogAndDelta(group nativeOrderedRo
 	return b.root, nil
 }
 
-func (b *nativeDomainBuild) buildColdScan(coldScanner nativeOrderedRootColdScanner, root *memtable.COWRoot) {
+func (b *nativeDomainBuild) buildColdScan(coldScanner nativeOrderedRootColdScanner, root *memtable.COWRoot, srcObj *nativePendingSource) {
 	entryCount := root.Len()
 	if entryCount <= 0 {
 		return
 	}
 	checkInlineThreshold := b.source.name == "primary" || b.source.name == "templates"
+	var reader nativePreSpillChunkReader
+	if srcObj != nil && checkInlineThreshold {
+		reader = newNativePreSpillChunkReader(srcObj.preSpill.Load())
+	}
 	next, err := coldScanner.BuildNativeOrderedRootColdScan(backenddb.OrderedRootColdScanPublishInput{
 		StoragePolicy:        b.source.storagePolicy,
 		EntryCount:           entryCount,
 		CheckInlineThreshold: checkInlineThreshold,
 		ImmutableSlices:      true,
+		ImmutableForBuild:    true,
 		Scan: func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error {
 			var scanErr error
+			rowIdx := 0
 			root.ScanOwned(func(row memtable.COWRecord) bool {
+				idx := rowIdx
+				rowIdx++
 				if row.Flags&node.FlagTombstone != 0 {
 					return true
 				}
 				key := nativeBorrowedStringBytes(row.Key)
 				if row.Flags&node.FlagPointer != 0 {
 					scanErr = emit(key, nil, row.Ptr, node.FlagPointer, row.Revision)
+					return scanErr == nil
+				}
+				if ptr, ok := reader.ptrForRow(idx); ok {
+					scanErr = emit(key, nil, ptr, node.FlagPointer, row.Revision)
 					return scanErr == nil
 				}
 				value := nativeBorrowedStringBytes(row.Value)
@@ -229,7 +252,7 @@ func (b *nativeDomainBuild) buildColdScan(coldScanner nativeOrderedRootColdScann
 // BuildNativeOrderedRootColdScan call. If cursor creation hits COW budget
 // limits, it closes any opened cursors and returns false so the caller falls
 // back to the single-source build loop.
-func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootColdScanner, sources []*memtable.COWRoot) bool {
+func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootColdScanner, sources []*memtable.COWRoot, sourceObjs []*nativePendingSource) bool {
 	cursors := make([]*memtable.COWCursor, 0, len(sources))
 	defer func() {
 		for _, c := range cursors {
@@ -260,6 +283,15 @@ func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootCol
 	}
 
 	checkInlineThreshold := b.source.name == "primary" || b.source.name == "templates"
+	readers := make([]nativePreSpillChunkReader, len(cursors))
+	if checkInlineThreshold {
+		for i := range cursors {
+			if i < len(sourceObjs) && sourceObjs[i] != nil {
+				readers[i] = newNativePreSpillChunkReader(sourceObjs[i].preSpill.Load())
+			}
+		}
+	}
+	rowIdxs := make([]int, len(cursors))
 	next, err := coldScanner.BuildNativeOrderedRootColdScan(backenddb.OrderedRootColdScanPublishInput{
 		StoragePolicy:        b.source.storagePolicy,
 		EntryCount:           totalEntries,
@@ -268,13 +300,19 @@ func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootCol
 		ImmutableForBuild:    true,
 		Scan: func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error {
 			if len(cursors) == 1 {
+				rowIdx := 0
 				return cursors[0].ForEach(func(row memtable.COWRecord) error {
+					idx := rowIdx
+					rowIdx++
 					if row.Flags&node.FlagTombstone != 0 {
 						return nil
 					}
 					key := nativeBorrowedStringBytes(row.Key)
 					if row.Flags&node.FlagPointer != 0 {
 						return emit(key, nil, row.Ptr, node.FlagPointer, row.Revision)
+					}
+					if ptr, ok := readers[0].ptrForRow(idx); ok {
+						return emit(key, nil, ptr, node.FlagPointer, row.Revision)
 					}
 					value := nativeBorrowedStringBytes(row.Value)
 					return emit(key, value, page.ValuePtr{}, node.FlagInline, row.Revision)
@@ -306,6 +344,10 @@ func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootCol
 						if err := emit(key, nil, row.Ptr, node.FlagPointer, row.Revision); err != nil {
 							return err
 						}
+					} else if ptr, ok := readers[bestIdx].ptrForRow(rowIdxs[bestIdx]); ok {
+						if err := emit(key, nil, ptr, node.FlagPointer, row.Revision); err != nil {
+							return err
+						}
 					} else {
 						value := nativeBorrowedStringBytes(row.Value)
 						if err := emit(key, value, page.ValuePtr{}, node.FlagInline, row.Revision); err != nil {
@@ -321,6 +363,7 @@ func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootCol
 					if err != nil {
 						return err
 					}
+					rowIdxs[i]++
 					records[i] = rec
 					valid[i] = ok
 				}
@@ -335,8 +378,15 @@ func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootCol
 	return true
 }
 
-func (b *nativeDomainBuild) buildSource(group nativeOrderedRootBuilder, root *memtable.COWRoot, names *cowbtree.OwnedMap[string, *nativeCollectionState], delta *batch.Batch, batchEntries int, serialApply bool) {
+func (b *nativeDomainBuild) buildSource(group nativeOrderedRootBuilder, root *memtable.COWRoot, srcObj *nativePendingSource, names *cowbtree.OwnedMap[string, *nativeCollectionState], delta *batch.Batch, batchEntries int, serialApply bool) {
+	var reader nativePreSpillChunkReader
+	if !b.catalog && srcObj != nil && (b.source.name == "primary" || b.source.name == "templates") {
+		reader = newNativePreSpillChunkReader(srcObj.preSpill.Load())
+	}
+	rowIdx := 0
 	root.ScanOwned(func(row memtable.COWRecord) bool {
+		idx := rowIdx
+		rowIdx++
 		key := nativeBorrowedStringBytes(row.Key)
 		switch {
 		case row.Flags&node.FlagTombstone != 0:
@@ -348,6 +398,14 @@ func (b *nativeDomainBuild) buildSource(group nativeOrderedRootBuilder, root *me
 			}
 			delta.AppendPointerViewNoTouchTrustedSortedWithRevision(key, row.Ptr, row.Revision)
 		default:
+			if ptr, ok := reader.ptrForRow(idx); ok {
+				if !page.IsValueLogFileID(ptr.FileID) {
+					b.failure = backenddb.ErrNativeSemanticUnsupported
+					break
+				}
+				delta.AppendPointerViewNoTouchTrustedSortedWithRevision(key, ptr, row.Revision)
+				break
+			}
 			value := nativeBorrowedStringBytes(row.Value)
 			if b.catalog && names != nil {
 				if meta := nativeCatalogProjectionMeta(names, row); meta != nil {
@@ -407,6 +465,8 @@ func (b *nativeDomainBuild) finish() (done cowbtree.OwnedMapCompletion, err erro
 	b.delta = nil
 	clear(b.roots)
 	b.roots = nil
+	clear(b.sourceObjs)
+	b.sourceObjs = nil
 	done, err = (nativeDomainLifetime{}).Release(b.source)
 	if err != nil {
 		b.failure = err

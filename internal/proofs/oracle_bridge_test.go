@@ -987,5 +987,47 @@ func TestOracleBridgeCallRawResultPresence(t *testing.T) {
 	}
 }
 
+func TestOracleBridgeBareRelativeEnvOverride(t *testing.T) {
+	origPath, exists := ResolveOracleBinary()
+	tmpDir := t.TempDir()
+	bareName := "oracle-local"
+	target := filepath.Join(tmpDir, bareName)
+
+	if exists {
+		if err := os.Symlink(origPath, target); err != nil {
+			t.Fatalf("symlink oracle binary: %v", err)
+		}
+	} else {
+		if err := os.WriteFile(target, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("write dummy oracle file: %v", err)
+		}
+	}
+
+	t.Chdir(tmpDir)
+	t.Setenv(EnvLeanOracle, bareName)
+
+	resolved, ok := ResolveOracleBinary()
+	if !ok {
+		t.Fatalf("expected ResolveOracleBinary to find bare relative %q in cwd", bareName)
+	}
+	if !filepath.IsAbs(resolved) {
+		t.Fatalf("expected ResolveOracleBinary to return absolute path, got %q", resolved)
+	}
+
+	if exists {
+		client := OpenOracle(t)
+		if client == nil {
+			t.Fatalf("expected OpenOracle to launch bare relative %q", bareName)
+		}
+		ping, err := client.Ping()
+		if err != nil {
+			t.Fatalf("Ping via bare relative %q failed: %v", bareName, err)
+		}
+		if ping.Protocol != OracleProtocolVersion {
+			t.Fatalf("unexpected protocol %q", ping.Protocol)
+		}
+	}
+}
+
 
 

@@ -128,6 +128,9 @@ func findRepoRoot() (string, error) {
 // treedb-lean-oracle and whether the file currently exists.
 func ResolveOracleBinary() (path string, exists bool) {
 	if explicit := strings.TrimSpace(os.Getenv(EnvLeanOracle)); explicit != "" {
+		if abs, err := filepath.Abs(explicit); err == nil {
+			explicit = abs
+		}
 		info, err := os.Stat(explicit)
 		return explicit, err == nil && !info.IsDir()
 	}

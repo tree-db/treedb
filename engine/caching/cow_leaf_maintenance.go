@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"time"
 
@@ -17,25 +18,28 @@ import (
 // Normal private COW writers continue; writers requiring a flush and explicit
 // checkpoints can wait for this cooperative timeout, including native I/O.
 const (
-	privateCOWLeafPackCopyBytes                 = 32 << 20
-	privateCOWLeafPackGenerations               = 2
-	privateCOWLeafPackInterval                  = 30 * time.Second
-	privateCOWLeafPackDebtGenerations           = 6
-	privateCOWLeafPackDebtBytes                 = 64 << 20
-	privateCOWLeafPackEmergencyDebtBytes        = 256 << 20
-	privateCOWLeafPackDebtInterval              = 3 * time.Second
-	privateCOWLeafPackDebtGenerationsBatch      = 6
-	privateCOWLeafPackDebtCopyBytes             = 64 << 20
-	privateCOWLeafPackTimeout                   = 5 * time.Second
-	privateCOWLeafPackDefaultWriteBurstGrace    = 2 * time.Second
-	privateCOWCheckpointLeafPackTimeout         = 30 * time.Second
-	privateCOWCheckpointLeafPackCopyBytes       = 256 << 20
-	privateCOWCheckpointLeafPackDebtGenerations = 2
-	privateCOWCheckpointLeafPackDebtBytes       = 32 << 20
-	privateCOWCheckpointDirtyLeafPackDebtBytes  = 96 << 20
-	privateCOWCheckpointLeafPackMaxGenerations  = 12
-	privateCOWCheckpointLeafPackMaxPasses       = 8
-	privateCOWLeafGCFallbackTimeout             = 15 * time.Second
+	privateCOWLeafPackCopyBytes                  = 32 << 20
+	privateCOWLeafPackGenerations                = 2
+	privateCOWLeafPackInterval                   = 30 * time.Second
+	privateCOWLeafPackDebtGenerations            = 6
+	privateCOWLeafPackDebtBytes                  = 64 << 20
+	privateCOWLeafPackEmergencyDebtBytes         = 256 << 20
+	privateCOWLeafPackDebtInterval               = 3 * time.Second
+	privateCOWLeafPackDebtGenerationsBatch       = 6
+	privateCOWLeafPackDebtCopyBytes              = 64 << 20
+	privateCOWLeafPackCodecUpgradeMinCopyBytes   = privateCOWLeafPackDebtCopyBytes
+	privateCOWLeafPackCodecUpgradeOvershootBytes = 4 << 20
+	privateCOWLeafPackCodecUpgradeMaxCopyBytes   = 256 << 20
+	privateCOWLeafPackTimeout                    = 5 * time.Second
+	privateCOWLeafPackDefaultWriteBurstGrace     = 2 * time.Second
+	privateCOWCheckpointLeafPackTimeout          = 30 * time.Second
+	privateCOWCheckpointLeafPackCopyBytes        = 256 << 20
+	privateCOWCheckpointLeafPackDebtGenerations  = 2
+	privateCOWCheckpointLeafPackDebtBytes        = 32 << 20
+	privateCOWCheckpointDirtyLeafPackDebtBytes   = 96 << 20
+	privateCOWCheckpointLeafPackMaxGenerations   = 12
+	privateCOWCheckpointLeafPackMaxPasses        = 8
+	privateCOWLeafGCFallbackTimeout              = 15 * time.Second
 )
 
 func privateCOWLeafPackWriteBurstGrace() time.Duration {
@@ -171,6 +175,33 @@ func (db *DB) privateCOWLeafPackAllowCodecUpgrade(now time.Time) bool {
 	return true
 }
 
+// privateCOWLeafPackCodecUpgradeCopyBytes ensures a quiet codec-upgrade slice
+// can fit at least one full 100%-live default-sized (or configured-target)
+// sealed leaf_vlog generation plus rotation overshoot. Without this headroom,
+// a single rolled 32 MiB + overshoot MinLZ generation (below the 64 MiB debt
+// watermark) exceeds the 32 MiB dead-byte copy cap and cannot upgrade.
+func (db *DB) privateCOWLeafPackCodecUpgradeCopyBytes(baseCopyBytes int64) int64 {
+	limit := baseCopyBytes
+	if limit < privateCOWLeafPackCodecUpgradeMinCopyBytes {
+		limit = privateCOWLeafPackCodecUpgradeMinCopyBytes
+	}
+	if db != nil && db.valueLogGenerationLeafTarget > 0 {
+		var targetWithOvershoot int64
+		if db.valueLogGenerationLeafTarget > math.MaxInt64-privateCOWLeafPackCodecUpgradeOvershootBytes {
+			targetWithOvershoot = privateCOWLeafPackCodecUpgradeMaxCopyBytes
+		} else {
+			targetWithOvershoot = db.valueLogGenerationLeafTarget + privateCOWLeafPackCodecUpgradeOvershootBytes
+		}
+		if targetWithOvershoot > privateCOWLeafPackCodecUpgradeMaxCopyBytes {
+			targetWithOvershoot = privateCOWLeafPackCodecUpgradeMaxCopyBytes
+		}
+		if targetWithOvershoot > limit {
+			limit = targetWithOvershoot
+		}
+	}
+	return limit
+}
+
 // runPrivateCOWLeafPackSlice performs one planner/selection/pack pass and at most
 // one ensuing GC. It never drains a plan to completion, waits for quiet traffic,
 // or retries until useful work appears. Both no-progress and failures back off.
@@ -200,6 +231,9 @@ func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 		return false, nil
 	}
 	allowCodecUpgrade := db.privateCOWLeafPackAllowCodecUpgrade(time.Now())
+	if allowCodecUpgrade {
+		maxCopyBytes = db.privateCOWLeafPackCodecUpgradeCopyBytes(maxCopyBytes)
+	}
 	return db.runPrivateCOWLeafPackLocked(context.Background(), maxGenerations, maxCopyBytes, allowCodecUpgrade)
 }
 

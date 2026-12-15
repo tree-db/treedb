@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1700,6 +1701,66 @@ func TestPrivateCOWLeafPackQuietCodecUpgradeGatesAndCheckpointExclusion(t *testi
 	}
 	if backend.lastOpts.RepackCodecUpgradeToZSTD {
 		t.Fatal("expected RepackCodecUpgradeToZSTD=false during Checkpoint()")
+	}
+}
+
+func TestPrivateCOWLeafPackQuietCodecUpgradeFitsDefaultSizedSealedMinLZGeneration(t *testing.T) {
+	cache, backend := privateCOWPackFixture(t)
+	t.Setenv(envEnableLeafGenerationPackMaintenance, "1")
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+	backend.forceNoop = true
+
+	const oneFullDefaultGenBytes = (32 << 20) + (64 << 10)
+	cache.valueLogGenerationLeafTarget = 32 << 20
+	backend.overrideDebt = true
+	backend.debtGenerations = 1
+	backend.debtBytes = oneFullDefaultGenBytes
+
+	// Base policy stays 32 MiB when sealed debt is below the 64 MiB / 6-gen watermark.
+	if _, _, baseCopy := cache.privateCOWLeafPackPolicy(); baseCopy != privateCOWLeafPackCopyBytes {
+		t.Fatalf("base policy MaxCopyBytes=%d want %d", baseCopy, privateCOWLeafPackCopyBytes)
+	}
+
+	// Active write burst (allowCodecUpgrade=false) keeps the 32 MiB copy cap unchanged.
+	cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+		t.Fatalf("write-burst slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false during active write burst")
+	}
+	if backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackCopyBytes {
+		t.Fatalf("write-burst MaxBytesToCopy=%d want %d", backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCopyBytes)
+	}
+
+	// Quiet window (allowCodecUpgrade=true) raises MaxBytesToCopy to at least 64 MiB
+	// so a single 100%-live default-sized sealed MinLZ generation (32 MiB + overshoot) fits.
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+		t.Fatalf("quiet slice: attempted=%v err=%v", attempted, err)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=true in quiet slice")
+	}
+	if backend.lastOpts.MaxBytesToCopy < oneFullDefaultGenBytes || backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackCodecUpgradeMinCopyBytes {
+		t.Fatalf("quiet MaxBytesToCopy=%d want %d (>= %d)", backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCodecUpgradeMinCopyBytes, oneFullDefaultGenBytes)
+	}
+
+	// Verify custom large target (96 MiB) gets 96 MiB + 4 MiB overshoot headroom,
+	// and huge targets (math.MaxInt64) cap cleanly at 256 MiB without int64 overflow.
+	cache.valueLogGenerationLeafTarget = 96 << 20
+	if got, want := cache.privateCOWLeafPackCodecUpgradeCopyBytes(privateCOWLeafPackCopyBytes), int64((96<<20)+(4<<20)); got != want {
+		t.Fatalf("96 MiB leaf target copy bytes=%d want %d", got, want)
+	}
+	cache.valueLogGenerationLeafTarget = math.MaxInt64
+	if got, want := cache.privateCOWLeafPackCodecUpgradeCopyBytes(privateCOWLeafPackCopyBytes), int64(privateCOWLeafPackCodecUpgradeMaxCopyBytes); got != want {
+		t.Fatalf("MaxInt64 leaf target copy bytes=%d want %d", got, want)
 	}
 }
 

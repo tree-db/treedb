@@ -871,3 +871,57 @@ func TestFixedWALAheadDurableBulk53MiBPacing(t *testing.T) {
 		t.Fatalf("ahead plannedCapacity=%d want %d", planned, fixedWALDefaultPhysicalBudget)
 	}
 }
+
+func TestRelaxedFixedWAL_PressureStepSkips8MiBTo16MiB(t *testing.T) {
+	base4 := &fixedWAL{capacity: fixedWALDefaultCapacity}
+	// Relaxed pressure rotation from the initial 4 MiB container skips 8 MiB
+	// straight to 16 MiB (4x base), while durable keeps the 2x (8 MiB) step.
+	wantRelaxedStep1, err := fixedWALCapacity(4 * fixedWALDefaultCapacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDurableStep1, err := fixedWALCapacity(2 * fixedWALDefaultCapacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaxedPlan, err := fixedSuccessorSizePlanWithMode(base4, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 256, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relaxedPlan.capacity != wantRelaxedStep1 {
+		t.Fatalf("relaxed 4 MiB pressure step=%d, want %d (16 MiB)", relaxedPlan.capacity, wantRelaxedStep1)
+	}
+	durablePlan, err := fixedSuccessorSizePlanWithMode(base4, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 256, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if durablePlan.capacity != wantDurableStep1 {
+		t.Fatalf("durable 4 MiB pressure step=%d, want %d (8 MiB)", durablePlan.capacity, wantDurableStep1)
+	}
+	// Subsequent relaxed step from 16 MiB doubles normally to 32 MiB.
+	step16 := &fixedWAL{capacity: wantRelaxedStep1}
+	wantStep32, err := fixedWALCapacity(2 * wantRelaxedStep1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaxedPlan2, err := fixedSuccessorSizePlanWithMode(step16, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 256, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relaxedPlan2.capacity != wantStep32 {
+		t.Fatalf("relaxed 16 MiB pressure step=%d, want %d (32 MiB)", relaxedPlan2.capacity, wantStep32)
+	}
+	// Forced (checkpoint) rotation still resets to base 4 MiB even when relaxed.
+	forcedPlan, err := fixedSuccessorSizePlanWithMode(step16, fixedWALDefaultPhysicalBudget, fixedWALForcedRotation, 256, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forcedPlan.capacity != fixedWALDefaultCapacity {
+		t.Fatalf("relaxed forced rotation=%d, want %d (4 MiB)", forcedPlan.capacity, fixedWALDefaultCapacity)
+	}
+	// Relaxed occupancy threshold on 4 MiB containers triggers at 6.25% (~256 KiB).
+	thresh := fixedWALAheadRelaxedOccupancyThreshold(fixedWALDefaultCapacity)
+	if thresh > (fixedWALDefaultCapacity-fixedWALHeaderSize)/16+1 {
+		t.Fatalf("4 MiB relaxed ahead threshold=%d, want <= 6.25%% of usable", thresh)
+	}
+}

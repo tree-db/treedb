@@ -668,12 +668,16 @@ func (w *Writer) fixedSuccessorSizePlan() (fixedWALSizePlan, error) {
 	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(w.fixed, w.fixedRotationReason, w.fixedIncomingBytes, w.fixedRelaxedRotation) {
 		return fixedWALSizePlan{incoming: w.fixedIncomingBytes, bulkStream: true}, nil
 	}
-	return fixedSuccessorSizePlan(w.fixed, w.fixedBudget, w.fixedRotationReason, w.fixedIncomingBytes)
+	return fixedSuccessorSizePlanWithMode(w.fixed, w.fixedBudget, w.fixedRotationReason, w.fixedIncomingBytes, w.fixedRelaxedRotation)
 }
 
 // Immutable inputs also let a journal prepare a predicted pressure reserve
 // without exposing the live Writer to its worker.
 func fixedSuccessorSizePlan(current *fixedWAL, budget int64, reason fixedWALRotationReason, incoming int64) (fixedWALSizePlan, error) {
+	return fixedSuccessorSizePlanWithMode(current, budget, reason, incoming, false)
+}
+
+func fixedSuccessorSizePlanWithMode(current *fixedWAL, budget int64, reason fixedWALRotationReason, incoming int64, relaxed bool) (fixedWALSizePlan, error) {
 	plan := fixedWALSizePlan{incoming: incoming}
 	if budget <= 0 {
 		return plan, nil
@@ -691,6 +695,16 @@ func fixedSuccessorSizePlan(current *fixedWAL, budget int64, reason fixedWALRota
 			normal = budget
 			if previous < budget-previous {
 				normal = previous + previous
+			}
+			// On relaxed point-write bursts starting from the initial 4 MiB
+			// container, skip 8 MiB straight to 16 MiB (4 -> 16 -> 32 -> 64 MiB)
+			// to eliminate an extra zero-fill + fsync + rotation barrier.
+			if relaxed && current.capacity <= base && normal < budget {
+				if normal >= budget-normal {
+					normal = budget
+				} else {
+					normal += normal
+				}
 			}
 		}
 	}
@@ -717,7 +731,7 @@ func fixedSuccessorSizePlan(current *fixedWAL, budget int64, reason fixedWALRota
 			//   holds at least 8 frames or reaches the normal budget cap.
 			if effectiveIncoming >= fixedWALBulkSteppingFastMin {
 				normal = budget
-			} else if normal < budget && current.capacity <= base {
+			} else if !relaxed && normal < budget && current.capacity <= base {
 				if normal >= budget-normal {
 					normal = budget
 				} else {

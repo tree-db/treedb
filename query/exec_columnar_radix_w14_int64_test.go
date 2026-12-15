@@ -137,6 +137,9 @@ func TestRadixW14_RawBlockAndFlatI64_UnitAndEdgeKeys(t *testing.T) {
 		for _, sampleLimit := range []int{16, 7} {
 			name := fmt.Sprintf("zc=%v_partLimit=%d", zeroCopy, sampleLimit)
 			t.Run(name, func(t *testing.T) {
+				if !radixNativeLE {
+					t.Skip("raw unsafe LE scatter path is gated on radixNativeLE")
+				}
 				const numParts = 16
 				const shift = 60
 				store := newRadixSpillStore(numParts, 0, "")
@@ -375,6 +378,159 @@ func TestRadixW14_RawBlockAndFlatI64_UnitAndEdgeKeys(t *testing.T) {
 		}
 		releaseRadixPartTable(tbl2)
 	})
+}
+
+// TestRadixW14_StdAggHeaderBit7Collision_L2AndRepartition guards against
+// mistaking a standard non-countStarOnly radixShapeInt64 record whose packed
+// header mask has bit 7 (0x80 == radixRawI64BlockFlag, e.g. the 6th COUNT(col)
+// aggregate's null bit when valInputCount == 0 and fixedBytes == 16) for a raw
+// 8-byte int64 block during L2 sub-splitting or recursive re-partitioning.
+func TestRadixW14_StdAggHeaderBit7Collision_L2AndRepartition(t *testing.T) {
+	ctx := context.Background()
+	aggs := make([]radixAggSpec, 6)
+	aggInputs := make([]radixAggInput, 6)
+	for i := 0; i < 6; i++ {
+		aggInputs[i] = radixAggInput{colSlot: i + 1, needVal: false, valPos: -1}
+		aggs[i] = radixAggSpec{
+			op:        AggCount,
+			colSlot:   i + 1,
+			inputIdx:  i,
+			valPos:    -1,
+			nullBit:   uint64(1) << uint(2+i), // i==5 -> bit 7 (0x80 == radixRawI64BlockFlag)
+			wireBytes: 8,
+		}
+	}
+	plan := &radixGroupByPlan{
+		shape:               radixShapeInt64,
+		numIntKeys:          1,
+		intKeys:             [2]radixIntKeySource{{colSlot: 0}},
+		strKeySlot:          -1,
+		origKeyRole:         []uint8{radixKeyRoleInt0},
+		aggs:                aggs,
+		aggInputs:           aggInputs,
+		countStarOnly:       false,
+		supportsLocalPreAgg: true,
+		preAggBit:           1 << 1,
+		aggNullBase:         2,
+		nullMaskBytes:       1,
+		packHashMask:        true,
+		keyOffset:           8,
+		fixedBytes:          16,
+		preAggFixedBytes:    16 + 6*8,
+		aggWireBytes:        6 * 8,
+	}
+	if plan.useFlatI64Table() {
+		t.Fatalf("multi-agg plan must not enable useFlatI64Table()")
+	}
+
+	const numRows = 64
+	chunk := make([]byte, numRows*16)
+	for i := 0; i < numRows; i++ {
+		k0 := int64(1000 + i%16)
+		h := radixHashInt64(k0, false, 0)
+		// Set bit 7 (0x80 = 6th COUNT(col) NULL) so hdr>>56 collides with radixRawI64BlockFlag!
+		binary.LittleEndian.PutUint64(chunk[i*16:], packRadixHdr(h, radixRawI64BlockFlag))
+		binary.LittleEndian.PutUint64(chunk[i*16+8:], uint64(k0))
+	}
+
+	// 1. L2 sub-splitter must scatter all 64 standard 16-byte records without panic.
+	splitter := acquireRadixL2SubSplitter()
+	defer releaseRadixL2SubSplitter(splitter)
+	splitter.prepare(4, 256)
+	if err := splitter.scatterChunk(ctx, plan, chunk, 3); err != nil {
+		t.Fatalf("L2 scatterChunk: %v", err)
+	}
+	var totalL2Rows int64
+	gotL2 := make(map[int64][2]int64) // key -> [agg0 non-null count, agg5 null-skipped count]
+	for sp := 0; sp < 4; sp++ {
+		totalL2Rows += splitter.counts[sp]
+		if splitter.counts[sp] == 0 {
+			continue
+		}
+		tbl, err := newRadixPartTable(plan, 0, splitter.counts[sp], 0, NullSemanticsSQL, false)
+		if err != nil {
+			t.Fatalf("newRadixPartTable L2 sp=%d: %v", sp, err)
+		}
+		if err := tbl.consumeChunk(ctx, splitter.bufs[sp]); err != nil {
+			t.Fatalf("consumeChunk L2 sp=%d: %v", sp, err)
+		}
+		for ei := 0; ei < tbl.count; ei++ {
+			k := tbl.entI64[ei].key
+			gotL2[k] = [2]int64{
+				tbl.finalizeAggValue(ei, 0).I64,
+				tbl.finalizeAggValue(ei, 5).I64,
+			}
+		}
+	}
+	if totalL2Rows != numRows {
+		t.Fatalf("L2 totalRows=%d want %d", totalL2Rows, numRows)
+	}
+	if len(gotL2) != 16 {
+		t.Fatalf("L2 distinct groups=%d want 16", len(gotL2))
+	}
+	for k := int64(1000); k < 1016; k++ {
+		if gotL2[k] != [2]int64{4, 0} {
+			t.Fatalf("L2 key %d: got agg0/agg5=%v want [4 0]", k, gotL2[k])
+		}
+	}
+
+	// 2. Recursive re-partitioner must re-scatter all 64 standard 16-byte records without panic.
+	subStore := newRadixSpillStore(8, 0, "")
+	defer subStore.Close()
+	subBufs := make([][]byte, 8)
+	subCounts := make([]int64, 8)
+	nextSeed := radixNextSeed(0, 0)
+	if err := repartitionRadixChunk(ctx, plan, chunk, nextSeed, 61, subBufs, subCounts, 256, subStore); err != nil {
+		t.Fatalf("repartitionRadixChunk: %v", err)
+	}
+	for sp := 0; sp < 8; sp++ {
+		if len(subBufs[sp]) > 0 {
+			if err := subStore.AppendChunk(sp, subBufs[sp], subCounts[sp]); err != nil {
+				t.Fatalf("AppendChunk sp=%d: %v", sp, err)
+			}
+		}
+	}
+	if err := subStore.SealForRead(); err != nil {
+		t.Fatalf("SealForRead: %v", err)
+	}
+	var totalRepartRows int64
+	gotRepart := make(map[int64][2]int64)
+	var scratch []byte
+	for sp := 0; sp < 8; sp++ {
+		rc := subStore.PartitionRowCount(sp)
+		totalRepartRows += rc
+		if rc == 0 {
+			continue
+		}
+		tbl, err := newRadixPartTable(plan, nextSeed, rc, 0, NullSemanticsSQL, false)
+		if err != nil {
+			t.Fatalf("newRadixPartTable repart sp=%d: %v", sp, err)
+		}
+		err = subStore.ForEachChunk(sp, &scratch, func(ch []byte) error {
+			return tbl.consumeChunk(ctx, ch)
+		})
+		if err != nil {
+			t.Fatalf("consumeChunk repart sp=%d: %v", sp, err)
+		}
+		for ei := 0; ei < tbl.count; ei++ {
+			k := tbl.entI64[ei].key
+			gotRepart[k] = [2]int64{
+				tbl.finalizeAggValue(ei, 0).I64,
+				tbl.finalizeAggValue(ei, 5).I64,
+			}
+		}
+	}
+	if totalRepartRows != numRows {
+		t.Fatalf("repartition totalRows=%d want %d", totalRepartRows, numRows)
+	}
+	if len(gotRepart) != 16 {
+		t.Fatalf("repartition distinct groups=%d want 16", len(gotRepart))
+	}
+	for k := int64(1000); k < 1016; k++ {
+		if gotRepart[k] != [2]int64{4, 0} {
+			t.Fatalf("repartition key %d: got agg0/agg5=%v want [4 0]", k, gotRepart[k])
+		}
+	}
 }
 
 func TestRadixW14_Int64CountStar_FullParityMatrix(t *testing.T) {

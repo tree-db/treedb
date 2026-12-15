@@ -8018,6 +8018,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 				}
 				return nil
 			case 2:
+				allowRawI64 := plan.useFlatI64Table()
 				const rawFlagMask uint64 = uint64(radixRawI64BlockFlag) << 56
 				for wi < wn {
 					if rowIter&4095 == 0 {
@@ -8027,7 +8028,7 @@ func (s *radixL2SubSplitter) scatterChunk(
 					}
 					rowIter++
 					hdr := words[wi]
-					if hdr&rawFlagMask != 0 {
+					if allowRawI64 && hdr&rawFlagMask != 0 {
 						nKeys := int(hdr & radixHashPayloadMask)
 						wi++
 						keys := words[wi : wi+nKeys]
@@ -8298,6 +8299,7 @@ func repartitionRadixChunk(
 		preLenOff = plan.preAggFixedBytes - 4
 	}
 	preFlag := byte(plan.preAggBit)
+	allowRawI64 := plan.useFlatI64Table()
 
 	for pos < n {
 		if rowIter&1023 == 0 {
@@ -8308,7 +8310,7 @@ func repartitionRadixChunk(
 		rowIter++
 		start := pos
 		mask, _ := readRadixRecordHeader(chunk[pos:], packHdr)
-		if packHdr && plan.shape == radixShapeInt64 && byte(mask)&radixRawI64BlockFlag != 0 {
+		if allowRawI64 && byte(mask)&radixRawI64BlockFlag != 0 {
 			nKeys := int(binary.LittleEndian.Uint64(chunk[pos:]) & radixHashPayloadMask)
 			pos += 8
 			k := len(subBufs)

@@ -782,6 +782,33 @@ end A
 		t.Fatalf("expected reLeanAxiomLine to extract TreeDBProofs.foo' (no axioms), got %v", m)
 	}
 
+	// 12m. `open TreeDBProofs hiding (sample_a)` must NOT resolve hidden sample_a,
+	// while still resolving non-hidden sample_b.
+	leanOpenHiding := `namespace TreeDBProofs
+theorem sample_a : True := trivial
+theorem sample_b : True := trivial
+end TreeDBProofs
+
+open TreeDBProofs hiding (sample_a)
+#print axioms sample_a
+#print axioms sample_b
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanOpenHiding), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hidingBad := validContract
+	hidingBad.Theorems = []string{"TreeDBProofs.sample_a"}
+	writeContract(hidingBad)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject hidden theorem sample_a under 'open TreeDBProofs hiding (sample_a)'")
+	}
+	hidingGood := validContract
+	hidingGood.Theorems = []string{"TreeDBProofs.sample_b"}
+	writeContract(hidingGood)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to accept non-hidden theorem sample_b: %v", err)
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",
@@ -1293,6 +1320,15 @@ func TestOracleJSONSurrogatePairsAndRFC8259Numbers(t *testing.T) {
 	}
 	if dupResp.OK || !strings.Contains(dupResp.Error, "duplicate") {
 		t.Fatalf("expected ok=false with duplicate key error, got %+v", dupResp)
+	}
+
+	// 7. Negative zero (-0) must round-trip faithfully without normalizing to 0.
+	negZeroRes, err := client.CallRaw("ping", "echo", json.RawMessage(`{"nz":-0}`))
+	if err != nil {
+		t.Fatalf("negative zero echo failed: %v", err)
+	}
+	if string(negZeroRes) != `{"nz":-0}` {
+		t.Fatalf("expected negative zero to round-trip as {\"nz\":-0}, got %s", string(negZeroRes))
 	}
 }
 

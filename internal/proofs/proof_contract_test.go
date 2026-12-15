@@ -468,17 +468,49 @@ open Lean
 	return declared, audited, nil
 }
 
+type leanOpenEntry struct {
+	ns     []string
+	only   map[string]bool
+	hidden map[string]bool
+}
+
 type leanScopeFrame struct {
 	isNamespace bool
 	components  []string
-	opens       [][]string
+	opens       []leanOpenEntry
 }
 
-func parseLeanOpenDirective(rest string) (namespaces [][]string, isScoped bool, remainder string) {
-	fields := strings.Fields(rest)
-	if len(fields) > 0 && fields[0] == "scoped" {
+func parseLeanOpenNameList(s string) (names []string, rest string) {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "(") {
+		if closeIdx := strings.IndexByte(s, ')'); closeIdx >= 0 {
+			inner := s[1:closeIdx]
+			for _, tok := range strings.Fields(inner) {
+				if n := normalizeLeanIdent(tok); n != "" {
+					names = append(names, n)
+				}
+			}
+			return names, strings.TrimSpace(s[closeIdx+1:])
+		}
+	}
+	fields := strings.Fields(s)
+	for i, tok := range fields {
+		if tok == "in" {
+			return names, strings.Join(fields[i:], " ")
+		}
+		if n := normalizeLeanIdent(tok); n != "" {
+			names = append(names, n)
+		}
+	}
+	return names, ""
+}
+
+func parseLeanOpenDirective(rest string) (entries []leanOpenEntry, isScoped bool, remainder string) {
+	trimmed := strings.TrimSpace(rest)
+	if strings.HasPrefix(trimmed, "scoped ") || trimmed == "scoped" {
 		// `open scoped Foo` opens scoped notations/attributes/instances only,
 		// never theorem namespaces; still preserve any trailing `in <cmd>`.
+		fields := strings.Fields(trimmed)
 		for j := 1; j < len(fields); j++ {
 			if fields[j] == "in" {
 				isScoped = true
@@ -490,18 +522,39 @@ func parseLeanOpenDirective(rest string) (namespaces [][]string, isScoped bool, 
 		}
 		return nil, isScoped, remainder
 	}
-	for i := 0; i < len(fields); i++ {
-		tok := fields[i]
-		if tok == "in" {
-			isScoped = true
-			if i+1 < len(fields) {
-				remainder = strings.Join(fields[i+1:], " ")
-			}
+
+	cur := trimmed
+	for len(cur) > 0 {
+		cur = strings.TrimSpace(cur)
+		if cur == "" {
 			break
 		}
-		if tok == "hiding" || tok == "renaming" || strings.HasPrefix(tok, "(") {
-			// Scan ahead to see if this open ends with `in ...` on the same line.
-			for j := i + 1; j < len(fields); j++ {
+		if cur == "in" || strings.HasPrefix(cur, "in ") || strings.HasPrefix(cur, "in\t") {
+			isScoped = true
+			remainder = strings.TrimSpace(cur[2:])
+			break
+		}
+		if strings.HasPrefix(cur, "hiding ") || strings.HasPrefix(cur, "hiding\t") || strings.HasPrefix(cur, "hiding(") {
+			after := strings.TrimSpace(cur[len("hiding"):])
+			names, next := parseLeanOpenNameList(after)
+			if len(entries) > 0 {
+				if entries[len(entries)-1].hidden == nil {
+					entries[len(entries)-1].hidden = make(map[string]bool)
+				}
+				for _, n := range names {
+					entries[len(entries)-1].hidden[n] = true
+				}
+			}
+			cur = next
+			continue
+		}
+		if strings.HasPrefix(cur, "renaming ") || strings.HasPrefix(cur, "renaming\t") {
+			// Drop the preceding namespace from unqualified opens since renaming aliases it.
+			if len(entries) > 0 {
+				entries = entries[:len(entries)-1]
+			}
+			fields := strings.Fields(cur)
+			for j := 1; j < len(fields); j++ {
 				if fields[j] == "in" {
 					isScoped = true
 					if j+1 < len(fields) {
@@ -512,15 +565,38 @@ func parseLeanOpenDirective(rest string) (namespaces [][]string, isScoped bool, 
 			}
 			break
 		}
+		if strings.HasPrefix(cur, "(") {
+			names, next := parseLeanOpenNameList(cur)
+			if len(entries) > 0 {
+				if entries[len(entries)-1].only == nil {
+					entries[len(entries)-1].only = make(map[string]bool)
+				}
+				for _, n := range names {
+					entries[len(entries)-1].only[n] = true
+				}
+			}
+			cur = next
+			continue
+		}
+		// Read next whitespace/paren-delimited namespace token.
+		end := strings.IndexAny(cur, " \t(")
+		var tok string
+		if end < 0 {
+			tok = cur
+			cur = ""
+		} else {
+			tok = cur[:end]
+			cur = cur[end:]
+		}
 		if comps := splitLeanIdent(tok); len(comps) > 0 {
-			namespaces = append(namespaces, comps)
+			entries = append(entries, leanOpenEntry{ns: comps})
 		}
 	}
-	return namespaces, isScoped, remainder
+	return entries, isScoped, remainder
 }
 
-func activeLeanOpens(rootOpens [][]string, stack []leanScopeFrame, scopedOpens [][]string) [][]string {
-	var out [][]string
+func activeLeanOpens(rootOpens []leanOpenEntry, stack []leanScopeFrame, scopedOpens []leanOpenEntry) []leanOpenEntry {
+	var out []leanOpenEntry
 	// Innermost first: scopedOpens, then stack top-to-bottom, then rootOpens.
 	for i := len(scopedOpens) - 1; i >= 0; i-- {
 		out = append(out, scopedOpens[i])
@@ -651,8 +727,8 @@ func collectLeanTheoremsAndAxiomsFallback(leanPath string) (declared map[string]
 	audited = make(map[string]bool)
 
 	var scopeStack []leanScopeFrame
-	var rootOpens [][]string
-	var scopedOpens [][]string
+	var rootOpens []leanOpenEntry
+	var scopedOpens []leanOpenEntry
 	pendingPrivate := false
 	lines := strings.Split(stripped, "\n")
 	for idx := 0; idx < len(lines); idx++ {
@@ -773,7 +849,13 @@ func collectLeanTheoremsAndAxiomsFallback(leanPath string) (declared map[string]
 			}
 			if !matched {
 				for _, op := range activeLeanOpens(rootOpens, scopeStack, scopedOpens) {
-					cand := strings.Join(op, ".") + "." + name
+					if op.only != nil && !op.only[name] {
+						continue
+					}
+					if op.hidden != nil && op.hidden[name] {
+						continue
+					}
+					cand := strings.Join(op.ns, ".") + "." + name
 					if declared[cand] {
 						audited[cand] = true
 						matched = true

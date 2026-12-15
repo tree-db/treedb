@@ -255,7 +255,7 @@ private def parseNumber (st : ParserState) : Except String (Json × ParserState)
       throw "expected digit in exponent"
     cur := stExp2
   | _ => pure ()
-  if isFloat then
+  if isFloat || (neg && mag == 0) then
     return (.float (st.src.extract startPos cur.pos), cur)
   else
     let val : Int := if neg then -(Int.ofNat mag) else Int.ofNat mag

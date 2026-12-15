@@ -379,10 +379,14 @@ private def markEntrySealed (sealSeq : Nat) (e : AcceptedEntry) : AcceptedEntry 
 
 /-- Single O(capacity) linear sweep marking handed-off entries with
     `e.sealSeq ≤ sealSeq` as sealed (avoiding O(capacity²) per-slot `List.getD`
-    + `List.set` walks). -/
-private def observePhysicalSealEntries (_order : List Nat) (sealSeq : Nat)
+    + `List.set` walks). Skips sweeping when `order` is empty (matching Go's
+    `for i := 0; i < p.count; i++` so post-close retained entries stay intact). -/
+private def observePhysicalSealEntries (order : List Nat) (sealSeq : Nat)
     (entries : List AcceptedEntry) : List AcceptedEntry :=
-  entries.map (markEntrySealed sealSeq)
+  if order.isEmpty then
+    entries
+  else
+    entries.map (markEntrySealed sealSeq)
 
 private def drainLoopAux : Nat → AcceptedPrefixModel → List Nat →
     (AcceptedPrefixModel × AcceptedErr × List Nat)
@@ -1292,19 +1296,21 @@ private theorem observePhysicalSealEntries_preserves_custodyInv
     (order : List Nat) (sealSeq : Nat) (s : AcceptedPrefixModel) (h : CustodyInvariant s) :
     CustodyInvariant { s with entries := observePhysicalSealEntries order sealSeq s.entries } := by
   unfold observePhysicalSealEntries
-  refine ⟨h.1, ?_, ?_, ?_⟩
-  · intro i cid hAct
-    rw [getEntry_map_markEntrySealed, activeCustody_markEntrySealed_iff] at hAct
-    exact h.2.1 i cid hAct
-  · intro i j cid hActI hActJ
-    rw [getEntry_map_markEntrySealed, activeCustody_markEntrySealed_iff] at hActI hActJ
-    exact h.2.2.1 i j cid hActI hActJ
-  · intro e hMem hUn
-    rcases List.mem_map.mp hMem with ⟨e0, hMem0, rfl⟩
-    have hf := markEntrySealed_fields sealSeq e0
-    rw [hf.2.1]
-    rw [hf.1] at hUn
-    exact h.2.2.2 e0 hMem0 hUn
+  split
+  · exact h
+  · refine ⟨h.1, ?_, ?_, ?_⟩
+    · intro i cid hAct
+      rw [getEntry_map_markEntrySealed, activeCustody_markEntrySealed_iff] at hAct
+      exact h.2.1 i cid hAct
+    · intro i j cid hActI hActJ
+      rw [getEntry_map_markEntrySealed, activeCustody_markEntrySealed_iff] at hActI hActJ
+      exact h.2.2.1 i j cid hActI hActJ
+    · intro e hMem hUn
+      rcases List.mem_map.mp hMem with ⟨e0, hMem0, rfl⟩
+      have hf := markEntrySealed_fields sealSeq e0
+      rw [hf.2.1]
+      rw [hf.1] at hUn
+      exact h.2.2.2 e0 hMem0 hUn
 
 private theorem nodup_append_singleton {l : List Nat} {x : Nat}
     (hNd : l.Nodup) (hNotMem : x ∉ l) : (l ++ [x]).Nodup := by
@@ -1967,19 +1973,21 @@ private theorem observePhysicalSealEntries_preserves_frontiersInv
     (order : List Nat) (sealSeq : Nat) (s : AcceptedPrefixModel) (h : FrontiersInv s) :
     FrontiersInv { s with entries := observePhysicalSealEntries order sealSeq s.entries } := by
   unfold observePhysicalSealEntries
-  refine ⟨h.1, ?_, ?_⟩
-  · intro e hMem hInst
-    rcases List.mem_map.mp hMem with ⟨e0, hMem0, rfl⟩
-    have hf := markEntrySealed_fields sealSeq e0
-    rw [hf.2.2.1, hf.2.2.2.1]
-    rw [hf.1] at hInst
-    exact h.2.1 e0 hMem0 hInst
-  · intro e hMem hHO
-    rcases List.mem_map.mp hMem with ⟨e0, hMem0, rfl⟩
-    have hf := markEntrySealed_fields sealSeq e0
-    rw [hf.1]
-    rw [hf.2.2.2.2] at hHO
-    exact h.2.2 e0 hMem0 hHO
+  split
+  · exact h
+  · refine ⟨h.1, ?_, ?_⟩
+    · intro e hMem hInst
+      rcases List.mem_map.mp hMem with ⟨e0, hMem0, rfl⟩
+      have hf := markEntrySealed_fields sealSeq e0
+      rw [hf.2.2.1, hf.2.2.2.1]
+      rw [hf.1] at hInst
+      exact h.2.1 e0 hMem0 hInst
+    · intro e hMem hHO
+      rcases List.mem_map.mp hMem with ⟨e0, hMem0, rfl⟩
+      have hf := markEntrySealed_fields sealSeq e0
+      rw [hf.1]
+      rw [hf.2.2.2.2] at hHO
+      exact h.2.2 e0 hMem0 hHO
 
 private theorem drainLoopAux_preserves_frontiersInv :
     ∀ (fuel : Nat) (s : AcceptedPrefixModel) (relAcc : List Nat),
@@ -2396,6 +2404,10 @@ private def maxOracleCapacity : Nat := 4096
     before allocating or stepping the state machine. -/
 private def maxOracleOps : Nat := 10000
 
+/-- Upper bound on total oracle trace work (`capacity * ops.length`) so wide
+    queues paired with long traces fail fast before risking the bridge timeout. -/
+private def maxOracleWork : Nat := 600000
+
 private def parseOptUInt64 (j : OracleJSON.Json) (k : String) : Except String (Option Nat) :=
   match j.getObjVal? k with
   | none => .ok none
@@ -2529,6 +2541,12 @@ private def validateOracleOpsLength (opsJson : List OracleJSON.Json) : Except St
   else
     .ok ()
 
+private def validateOracleWork (cap opsLen : Nat) : Except String Unit :=
+  if cap * opsLen > maxOracleWork then
+    .error s!"trace work (capacity * ops) exceeds maximum ({maxOracleWork})"
+  else
+    .ok ()
+
 private def validateOracleCapacity (payload : OracleJSON.Json) : Except String Nat :=
   match payload.getObjVal? "capacity" >>= OracleJSON.Json.getNat? with
   | none => .error "missing or invalid 'capacity'"
@@ -2580,6 +2598,7 @@ def COWFrontiers.handleOracle (op : String) (payload : OracleJSON.Json) :
       | some xs => .ok xs
       | none => .error "missing or invalid 'ops' array"
     validateOracleOpsLength opsJson
+    validateOracleWork cap opsJson.length
     let ops ← opsJson.mapM parseOp
     let s0 := initAcceptedPrefixModel cap initial
     let stepObs := runAcceptedTraceObs s0 ops

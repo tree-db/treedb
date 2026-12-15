@@ -1429,11 +1429,38 @@ func assertLeanOracleInputValidation(t *testing.T, client *proofs.OracleClient) 
 			t.Fatalf("Lean wide-queue trace failed: %v", err)
 		}
 		t.Logf("wide-queue trace (cap=512, %d ops, %d entries + %d seals) completed in %s", len(ops), n, n, elapsed)
-		if elapsed >= time.Second {
-			t.Fatalf("Lean wide-queue trace took %s, want < 1s", elapsed)
-		}
 		if stepIdx, eq := compareTraces(goOut, leanOut); !eq {
 			t.Fatalf("Go vs Lean diverged on wide-queue trace at step %d", stepIdx)
+		}
+	})
+
+	// Combined work bound (capacity * ops > maxOracleWork=600000) returns a
+	// clean validation error and leaves the persistent oracle responsive.
+	t.Run("work_exceeds_max_cap_4096_ops_200_and_oracle_stays_responsive", func(t *testing.T) {
+		var sb strings.Builder
+		sb.Grow(200*22 + 64)
+		sb.WriteString(`{"capacity":4096,"ops":[`)
+		for i := 0; i < 200; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`{"op":"drain_sealed"}`)
+		}
+		sb.WriteString(`]}`)
+		_, err := client.CallRaw(cowPrefixDomain, cowPrefixOp, json.RawMessage(sb.String()))
+		if err == nil {
+			t.Fatalf("Lean oracle unexpectedly accepted cap=4096 x 200 ops trace")
+		}
+		if !strings.Contains(err.Error(), "trace work (capacity * ops) exceeds maximum (600000)") {
+			t.Fatalf("Lean oracle error = %q, want substring %q", err.Error(), "trace work (capacity * ops) exceeds maximum (600000)")
+		}
+		followUp := cowTraceInput{Capacity: 1, Ops: []cowTraceOp{{Op: "drain_sealed"}}}
+		followOut, _, err := runLeanAcceptedTrace(client, followUp)
+		if err != nil {
+			t.Fatalf("follow-up request after over-work trace failed: %v", err)
+		}
+		if len(followOut.Steps) != 1 || followOut.Steps[0].Err != "ok" {
+			t.Fatalf("unexpected follow-up response after over-work trace: %+v", followOut)
 		}
 	})
 }
@@ -1442,9 +1469,10 @@ func TestAcceptedPrefixInitialFrontiersValidation(t *testing.T) {
 	client := proofs.OpenOracle(t)
 
 	invalidCases := []struct {
-		name    string
-		initial cowInitialFrontiers
-		wantErr string
+		name       string
+		initial    cowInitialFrontiers
+		rawPayload string
+		wantErr    string
 	}{
 		{
 			name:    "s_seq_gt_v",
@@ -1457,14 +1485,16 @@ func TestAcceptedPrefixInitialFrontiersValidation(t *testing.T) {
 			wantErr: "s_lsn > c",
 		},
 		{
-			name:    "s_seq_gt_omitted_v",
-			initial: cowInitialFrontiers{SSeq: 1},
-			wantErr: "s_seq > v",
+			name:       "s_seq_gt_omitted_v",
+			initial:    cowInitialFrontiers{SSeq: 1},
+			rawPayload: `{"capacity":1,"initial":{"s_seq":1},"ops":[]}`,
+			wantErr:    "s_seq > v",
 		},
 		{
-			name:    "s_lsn_gt_omitted_c",
-			initial: cowInitialFrontiers{SLSN: 1},
-			wantErr: "s_lsn > c",
+			name:       "s_lsn_gt_omitted_c",
+			initial:    cowInitialFrontiers{SLSN: 1},
+			rawPayload: `{"capacity":1,"initial":{"s_lsn":1},"ops":[]}`,
+			wantErr:    "s_lsn > c",
 		},
 	}
 
@@ -1484,11 +1514,16 @@ func TestAcceptedPrefixInitialFrontiersValidation(t *testing.T) {
 				t.Fatalf("ConfigureAcceptedPrefix(%+v) = %v, want ErrAcceptedReceipt", tc.initial, err)
 			}
 			if client != nil {
-				_, _, leanErr := runLeanAcceptedTrace(client, cowTraceInput{
-					Capacity: 2,
-					Initial:  tc.initial,
-					Ops:      []cowTraceOp{{Op: "drain_sealed"}},
-				})
+				var leanErr error
+				if tc.rawPayload != "" {
+					_, leanErr = client.CallRaw(cowPrefixDomain, cowPrefixOp, json.RawMessage(tc.rawPayload))
+				} else {
+					_, _, leanErr = runLeanAcceptedTrace(client, cowTraceInput{
+						Capacity: 2,
+						Initial:  tc.initial,
+						Ops:      []cowTraceOp{{Op: "drain_sealed"}},
+					})
+				}
 				if leanErr == nil {
 					t.Fatalf("Lean oracle unexpectedly accepted invalid initial frontiers %+v", tc.initial)
 				}

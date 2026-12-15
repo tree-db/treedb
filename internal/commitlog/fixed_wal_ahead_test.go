@@ -925,3 +925,29 @@ func TestRelaxedFixedWAL_PressureStepSkips8MiBTo16MiB(t *testing.T) {
 		t.Fatalf("4 MiB relaxed ahead threshold=%d, want <= 6.25%% of usable", thresh)
 	}
 }
+
+func TestFixedWALAheadFastPathSurfacesDoneError(t *testing.T) {
+	if !FixedWALCreationSupported() {
+		t.Skip("fixed creation unsupported")
+	}
+	j, err := openFixedTestCommandJournal(t.TempDir(), CommandJournalOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	// Seed a completed ahead slot with an error and verify the fixed-WAL fast
+	// path in maybeRotateForFrameLockedObservedWithNamespaceDebt still surfaces it.
+	wantErr := errors.New("injected fixed-wal ahead failure")
+	j.mu.Lock()
+	j.fixedAhead = &fixedWALAheadSlot{done: true}
+	j.fixedAheadErr = wantErr
+	j.mu.Unlock()
+
+	_, _, err = j.AppendRawKVPointCommandV2ObservedAndFlush(
+		CommandDurabilityRelaxed, 0, RawKVOpSet, []byte("k"), []byte("v"), 0, true, false, nil, nil,
+	)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected injected ahead error %v, got %v", wantErr, err)
+	}
+}

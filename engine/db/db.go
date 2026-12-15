@@ -785,13 +785,17 @@ type DB struct {
 	commandWALStatsAppliedLSN          uint64
 	commandWALStatsSummary             commandWALStatsSummary
 	commandWALStatsOK                  bool
+	_                                  cpu.CacheLinePad
 	commandWALLiveAccepted             atomic.Uint64
 	commandWALLiveAcceptedMax          atomic.Uint64
 	commandWALLiveCovered              atomic.Uint64
 	commandWALLiveCoveredMax           atomic.Uint64
 	commandWALAppendCount              atomic.Uint64
-	commandWALAppendNs                 atomic.Uint64
 	commandWALAppendPointCount         atomic.Uint64
+	commandWALFlushCount               atomic.Uint64
+	commandWALFlushPathCount           [commandWALStatsPathCount]atomic.Uint64
+	_                                  cpu.CacheLinePad
+	commandWALAppendNs                 atomic.Uint64
 	commandWALAppendPointNs            atomic.Uint64
 	commandWALAppendPayloadCount       atomic.Uint64
 	commandWALAppendPayloadNs          atomic.Uint64
@@ -799,11 +803,9 @@ type DB struct {
 	commandWALAppendEntryScanNs        atomic.Uint64
 	commandWALAppendIntentCount        atomic.Uint64
 	commandWALAppendIntentNs           atomic.Uint64
-	commandWALFlushCount               atomic.Uint64
 	commandWALFlushNs                  atomic.Uint64
 	commandWALSyncCount                atomic.Uint64
 	commandWALSyncNs                   atomic.Uint64
-	commandWALFlushPathCount           [commandWALStatsPathCount]atomic.Uint64
 	commandWALFlushPathNs              [commandWALStatsPathCount]atomic.Uint64
 	commandWALSyncPathCount            [commandWALStatsPathCount]atomic.Uint64
 	commandWALSyncPathNs               [commandWALStatsPathCount]atomic.Uint64

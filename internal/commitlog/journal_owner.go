@@ -795,10 +795,30 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 		return ErrRecordTooLarge
 	}
 	total := int64(segmentHeaderSize) + int64(frameSize)
-	activeBytes := j.writer.ActiveBytes()
 	if err := j.writer.commandBufferError(); err != nil {
 		return err
 	}
+	if state := j.writer.fixed; state != nil && !observe && len(state.pending) == 0 {
+		activeBytes := j.writer.ActiveBytes()
+		if activeBytes == state.logical {
+			logicalCrossing := j.segmentTargetBytes > 0 && activeBytes > 0 && (activeBytes >= j.segmentTargetBytes || total > j.segmentTargetBytes-activeBytes)
+			if !logicalCrossing {
+				if end, endErr := fixedWALExtentEnd(state.physical, total); endErr == nil && end <= state.capacity {
+					j.bulkStreamSmallPointStreak = 0
+					if j.fixedAhead != nil && !j.fixedAhead.done {
+						return nil
+					}
+					if j.segmentTargetBytes <= 0 || activeBytes+total < j.segmentTargetBytes {
+						if err := j.maybeStartFixedWALAheadLocked(total, relaxed); err != nil {
+							return j.writer.poisonCommandBuffer(err)
+						}
+					}
+					return nil
+				}
+			}
+		}
+	}
+	activeBytes := j.writer.ActiveBytes()
 
 	physicalFits := j.writer.fixedFitsAppend(total)
 	logicalCrossing := j.segmentTargetBytes > 0 && activeBytes > 0 && (activeBytes >= j.segmentTargetBytes || total > j.segmentTargetBytes-activeBytes)

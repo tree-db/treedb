@@ -919,6 +919,240 @@
         "durable_frontier": 0,
         "status": "ok"
       }
+    },
+    {
+      "name": "source_segment_abs_path_normalized_in_diagnostic",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 1,
+            "source_segment": "/data/wal/commit-l0-000001.log",
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [],
+        "diagnostic": {
+          "discarded_bytes": 100,
+          "discarded_frame_count": 1,
+          "durable_frontier": 0,
+          "first_discarded_lsn": 2,
+          "missing_rid_count": 0,
+          "source_segment": "commit-l0-000001.log"
+        },
+        "discard_suffix": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 1,
+            "source_segment": "/data/wal/commit-l0-000001.log",
+            "start_offset": 0
+          }
+        ],
+        "durable_frontier": 0,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "source_segment_rel_path_normalized_in_diagnostic",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 2,
+            "source_segment": "wal/commit-l0-000002.log",
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [],
+        "diagnostic": {
+          "discarded_bytes": 100,
+          "discarded_frame_count": 1,
+          "durable_frontier": 0,
+          "first_discarded_lsn": 2,
+          "missing_rid_count": 0,
+          "source_segment": "commit-l0-000002.log"
+        },
+        "discard_suffix": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 2,
+            "source_segment": "wal/commit-l0-000002.log",
+            "start_offset": 0
+          }
+        ],
+        "durable_frontier": 0,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "source_segment_trailing_slash_normalized_in_diagnostic",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 3,
+            "source_segment": "wal/commit-l0-000003.log/",
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [],
+        "diagnostic": {
+          "discarded_bytes": 100,
+          "discarded_frame_count": 1,
+          "durable_frontier": 0,
+          "first_discarded_lsn": 2,
+          "missing_rid_count": 0,
+          "source_segment": "commit-l0-000003.log"
+        },
+        "discard_suffix": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 3,
+            "source_segment": "wal/commit-l0-000003.log/",
+            "start_offset": 0
+          }
+        ],
+        "durable_frontier": 0,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "source_segment_empty_normalizes_to_dot",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 1,
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [],
+        "diagnostic": {
+          "discarded_bytes": 100,
+          "discarded_frame_count": 1,
+          "durable_frontier": 0,
+          "first_discarded_lsn": 2,
+          "missing_rid_count": 0,
+          "source_segment": "."
+        },
+        "discard_suffix": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 1,
+            "source_segment": "",
+            "start_offset": 0
+          }
+        ],
+        "durable_frontier": 0,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "source_segment_all_slashes_normalizes_to_root",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 1,
+            "source_segment": "///",
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [],
+        "diagnostic": {
+          "discarded_bytes": 100,
+          "discarded_frame_count": 1,
+          "durable_frontier": 0,
+          "first_discarded_lsn": 2,
+          "missing_rid_count": 0,
+          "source_segment": "/"
+        },
+        "discard_suffix": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 1,
+            "source_segment": "///",
+            "start_offset": 0
+          }
+        ],
+        "durable_frontier": 0,
+        "status": "ok"
+      }
     }
   ]
 }

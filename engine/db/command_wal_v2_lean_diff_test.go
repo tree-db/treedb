@@ -467,6 +467,36 @@ func commandWALSeedVectors() []proofs.GoldenVector {
 				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 4, Lane: 2, SegSeq: 1, StartOffset: 0, EndOffset: 2, SourceSegment: "commit-l2-000001.log"},
 			},
 		}),
+		makeSeedVector("source_segment_abs_path_normalized_in_diagnostic", commandWALV2OracleInput{
+			Applied: 0,
+			Frames: []commandWALV2OracleFrame{
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "/data/wal/commit-l0-000001.log"},
+			},
+		}),
+		makeSeedVector("source_segment_rel_path_normalized_in_diagnostic", commandWALV2OracleInput{
+			Applied: 0,
+			Frames: []commandWALV2OracleFrame{
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 2, StartOffset: 0, EndOffset: 100, SourceSegment: "wal/commit-l0-000002.log"},
+			},
+		}),
+		makeSeedVector("source_segment_trailing_slash_normalized_in_diagnostic", commandWALV2OracleInput{
+			Applied: 0,
+			Frames: []commandWALV2OracleFrame{
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 3, StartOffset: 0, EndOffset: 100, SourceSegment: "wal/commit-l0-000003.log/"},
+			},
+		}),
+		makeSeedVector("source_segment_empty_normalizes_to_dot", commandWALV2OracleInput{
+			Applied: 0,
+			Frames: []commandWALV2OracleFrame{
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: ""},
+			},
+		}),
+		makeSeedVector("source_segment_all_slashes_normalizes_to_root", commandWALV2OracleInput{
+			Applied: 0,
+			Frames: []commandWALV2OracleFrame{
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "///"},
+			},
+		}),
 	}
 }
 
@@ -613,6 +643,88 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 		}
 		checkCaseAgainstLean(t, client, completeFirst)
 		checkCaseAgainstLean(t, client, incompleteFirst)
+	})
+
+	t.Run("SourceSegmentBasenameNormalization", func(t *testing.T) {
+		pathCases := []struct {
+			name         string
+			sourceSeg    string
+			wantDiagBase string
+		}{
+			{
+				name:         "abs_path",
+				sourceSeg:    "/data/wal/commit-l0-000001.log",
+				wantDiagBase: "commit-l0-000001.log",
+			},
+			{
+				name:         "rel_path",
+				sourceSeg:    "wal/commit-l0-000002.log",
+				wantDiagBase: "commit-l0-000002.log",
+			},
+			{
+				name:         "trailing_slash",
+				sourceSeg:    "wal/commit-l0-000003.log/",
+				wantDiagBase: "commit-l0-000003.log",
+			},
+			{
+				name:         "empty_path",
+				sourceSeg:    "",
+				wantDiagBase: ".",
+			},
+			{
+				name:         "all_slashes",
+				sourceSeg:    "///",
+				wantDiagBase: "/",
+			},
+		}
+		for _, tc := range pathCases {
+			t.Run(tc.name, func(t *testing.T) {
+				in := commandWALV2OracleInput{
+					Applied: 0,
+					Frames: []commandWALV2OracleFrame{
+						{
+							Version:         2,
+							DurabilityClass: 2,
+							Kind:            "normal",
+							LSN:             1,
+							Lane:            0,
+							SegSeq:          1,
+							StartOffset:     0,
+							EndOffset:       80,
+							SourceSegment:   tc.sourceSeg,
+						},
+						{
+							Version:         2,
+							DurabilityClass: 2,
+							Kind:            "normal",
+							LSN:             3,
+							Lane:            0,
+							SegSeq:          1,
+							StartOffset:     80,
+							EndOffset:       180,
+							SourceSegment:   tc.sourceSeg,
+						},
+					},
+				}
+				goOut, mutated, err := evalGoClassifier(classifyCommandWALV2Frames, in)
+				if err != nil || mutated {
+					t.Fatalf("go classifier error=%v mutated=%v", err, mutated)
+				}
+				if goOut.Status != "ok" || len(goOut.CompletePrefix) != 1 || len(goOut.DiscardSuffix) != 1 {
+					t.Fatalf("unexpected partition: %+v", goOut)
+				}
+				if goOut.Diagnostic.SourceSegment != tc.wantDiagBase {
+					t.Fatalf("diagnostic source_segment=%q, want %q", goOut.Diagnostic.SourceSegment, tc.wantDiagBase)
+				}
+				if goOut.CompletePrefix[0].SourceSegment != tc.sourceSeg || goOut.DiscardSuffix[0].SourceSegment != tc.sourceSeg {
+					t.Fatalf("frame ref source_segment not preserved verbatim: prefix=%q suffix=%q want=%q",
+						goOut.CompletePrefix[0].SourceSegment, goOut.DiscardSuffix[0].SourceSegment, tc.sourceSeg)
+				}
+				if client != nil {
+					checkCaseAgainstLean(t, client, in)
+				}
+			})
+		}
 	})
 
 	if client == nil {

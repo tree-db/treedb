@@ -779,6 +779,20 @@ def suffixMissingRIDCount (suffix : List V2PhysicalFrame) : Nat :=
 def suffixDiscardedBytes (suffix : List V2PhysicalFrame) : Nat :=
   suffix.foldl (fun acc f => if f.endOffset > f.startOffset then acc + (f.endOffset - f.startOffset) else acc) 0
 
+/-- POSIX `filepath.Base` semantics matching `engine/db/command_wal_v2_recovery.go:446`:
+    - `""` -> `"."`
+    - Strip trailing `'/'`; if nothing remains -> `"/"`
+    - Otherwise return the component after the final `'/'`. -/
+def posixBaseName (s : String) : String :=
+  if s.isEmpty then
+    "."
+  else
+    let strippedRev := s.data.reverse.dropWhile (· == '/')
+    if strippedRev.isEmpty then
+      "/"
+    else
+      String.mk (strippedRev.takeWhile (· != '/')).reverse
+
 /-- Full physical V2 recovery classifier matching `classifyCommandWALV2Frames`
     (`engine/db/command_wal_v2_recovery.go:352-453`). -/
 def classifyV2PhysicalFrames (applied : Nat) (frames : List V2PhysicalFrame) :
@@ -806,7 +820,7 @@ def classifyV2PhysicalFrames (applied : Nat) (frames : List V2PhysicalFrame) :
             discardedFrameCount := sfx.length
             missingRIDCount := suffixMissingRIDCount sfx
             discardedBytes := suffixDiscardedBytes sfx
-            sourceSegment := first.sourceSegment }
+            sourceSegment := posixBaseName first.sourceSegment }
       Except.ok
         { durableFrontier := frontier
           completePrefix := pfx

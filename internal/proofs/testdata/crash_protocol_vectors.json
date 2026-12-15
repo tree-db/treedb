@@ -1,0 +1,1818 @@
+{
+  "domain": "crash_protocol",
+  "vectors": [
+    {
+      "name": "scenario_valid-base",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [
+          {
+            "durable": true,
+            "sequence": 1
+          },
+          {
+            "durable": true,
+            "sequence": 5
+          }
+        ],
+        "command_frames": [],
+        "cut": "after-meta-sync",
+        "expected_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "2"
+          }
+        },
+        "generations": [
+          {
+            "applied_lsn": 2,
+            "live_pages": [
+              10,
+              11
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          },
+          {
+            "applied_lsn": 5,
+            "live_pages": [
+              12,
+              13
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-2",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-2",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-2",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-2",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-2",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-2",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-2",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-2",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 2
+          }
+        ],
+        "latest_sealed_sequence": 2,
+        "name": "valid-base",
+        "observed_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "2"
+          }
+        },
+        "opened_applied_lsn": 5,
+        "opened_sequence": 2,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 2
+      },
+      "expected": {
+        "detail": "",
+        "invariant": "",
+        "valid": true
+      }
+    },
+    {
+      "name": "scenario_valid-wal-replay",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [
+          {
+            "durable": true,
+            "sequence": 1
+          },
+          {
+            "durable": true,
+            "sequence": 2
+          },
+          {
+            "durable": false,
+            "sequence": 3
+          }
+        ],
+        "command_frames": [
+          {
+            "applied": true,
+            "checksum_valid": true,
+            "dependencies": [],
+            "lsn": 2
+          },
+          {
+            "applied": false,
+            "checksum_valid": false,
+            "dependencies": [],
+            "lsn": 3
+          }
+        ],
+        "cut": "after-dependency-file-sync",
+        "expected_kv_by_prefix": {},
+        "generations": [
+          {
+            "applied_lsn": 1,
+            "live_pages": [
+              10
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          }
+        ],
+        "latest_sealed_sequence": 1,
+        "name": "valid-wal-replay",
+        "observed_kv_by_prefix": {},
+        "opened_applied_lsn": 2,
+        "opened_sequence": 2,
+        "recovered_acknowledgements": [
+          1,
+          2
+        ],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 1
+      },
+      "expected": {
+        "detail": "",
+        "invariant": "",
+        "valid": true
+      }
+    },
+    {
+      "name": "scenario_valid-rejected-empty",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [],
+        "command_frames": [],
+        "cut": "after-deletion-directory-sync",
+        "expected_kv_by_prefix": {},
+        "generations": [],
+        "latest_sealed_sequence": 0,
+        "name": "valid-rejected-empty",
+        "observed_kv_by_prefix": {},
+        "opened_applied_lsn": 0,
+        "opened_sequence": 0,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": true,
+        "reused_pages": [],
+        "selected_sequence": 0
+      },
+      "expected": {
+        "detail": "",
+        "invariant": "",
+        "valid": true
+      }
+    },
+    {
+      "name": "scenario_viol-public-reopen-missing",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [
+          {
+            "durable": true,
+            "sequence": 1
+          },
+          {
+            "durable": true,
+            "sequence": 5
+          }
+        ],
+        "command_frames": [],
+        "cut": "after-meta-sync",
+        "expected_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "2"
+          }
+        },
+        "generations": [
+          {
+            "applied_lsn": 2,
+            "live_pages": [
+              10,
+              11
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          },
+          {
+            "applied_lsn": 5,
+            "live_pages": [
+              12,
+              13
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-2",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-2",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-2",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-2",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-2",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-2",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-2",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-2",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 2
+          }
+        ],
+        "latest_sealed_sequence": 2,
+        "name": "viol-public-reopen-missing",
+        "observed_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "2"
+          }
+        },
+        "opened_applied_lsn": 5,
+        "opened_sequence": 2,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": false,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 2
+      },
+      "expected": {
+        "detail": "stable-only image was not passed through public Open",
+        "invariant": "public-reopen-missing",
+        "valid": false
+      }
+    },
+    {
+      "name": "scenario_viol-incomplete-recoverable-root",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [],
+        "command_frames": [],
+        "cut": "after-meta-write",
+        "expected_kv_by_prefix": {},
+        "generations": [
+          {
+            "applied_lsn": 2,
+            "live_pages": [
+              10
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          },
+          {
+            "applied_lsn": 5,
+            "live_pages": [
+              12
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-2",
+                "kind": "index",
+                "live": true,
+                "stable": false
+              },
+              {
+                "id": "freelist-2",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-2",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-2",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-2",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-2",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-2",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-2",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 2
+          }
+        ],
+        "latest_sealed_sequence": 2,
+        "name": "viol-incomplete-recoverable-root",
+        "observed_kv_by_prefix": {},
+        "opened_applied_lsn": 2,
+        "opened_sequence": 1,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 1
+      },
+      "expected": {
+        "detail": "generation=2 cut=after-meta-write",
+        "invariant": "incomplete-recoverable-root",
+        "valid": false
+      }
+    },
+    {
+      "name": "scenario_viol-durable-ack-lost",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [
+          {
+            "durable": true,
+            "sequence": 5
+          }
+        ],
+        "command_frames": [],
+        "cut": "after-meta-sync",
+        "expected_kv_by_prefix": {},
+        "generations": [
+          {
+            "applied_lsn": 2,
+            "live_pages": [],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          }
+        ],
+        "latest_sealed_sequence": 1,
+        "name": "viol-durable-ack-lost",
+        "observed_kv_by_prefix": {},
+        "opened_applied_lsn": 2,
+        "opened_sequence": 1,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 1
+      },
+      "expected": {
+        "detail": "ack=5 cut=after-meta-sync",
+        "invariant": "durable-ack-lost",
+        "valid": false
+      }
+    },
+    {
+      "name": "scenario_viol-selected-root-invalid",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [],
+        "command_frames": [],
+        "cut": "after-meta-sync",
+        "expected_kv_by_prefix": {},
+        "generations": [
+          {
+            "applied_lsn": 1,
+            "live_pages": [],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          },
+          {
+            "applied_lsn": 2,
+            "live_pages": [],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-2",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-2",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-2",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-2",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-2",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-2",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-2",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-2",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 2
+          }
+        ],
+        "latest_sealed_sequence": 2,
+        "name": "viol-selected-root-invalid",
+        "observed_kv_by_prefix": {},
+        "opened_applied_lsn": 1,
+        "opened_sequence": 1,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 1
+      },
+      "expected": {
+        "detail": "selected generation is not newest complete generation",
+        "invariant": "selected-root-invalid",
+        "valid": false
+      }
+    },
+    {
+      "name": "scenario_viol-key-state-mismatch",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [
+          {
+            "durable": true,
+            "sequence": 1
+          },
+          {
+            "durable": true,
+            "sequence": 5
+          }
+        ],
+        "command_frames": [],
+        "cut": "after-meta-sync",
+        "expected_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "2"
+          }
+        },
+        "generations": [
+          {
+            "applied_lsn": 2,
+            "live_pages": [
+              10,
+              11
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          },
+          {
+            "applied_lsn": 5,
+            "live_pages": [
+              12,
+              13
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-2",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-2",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-2",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-2",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-2",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-2",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-2",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-2",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 2
+          }
+        ],
+        "latest_sealed_sequence": 2,
+        "name": "viol-key-state-mismatch",
+        "observed_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "WRONG"
+          }
+        },
+        "opened_applied_lsn": 5,
+        "opened_sequence": 2,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 2
+      },
+      "expected": {
+        "detail": "generation=2 cut=after-meta-sync",
+        "invariant": "key-state-mismatch",
+        "valid": false
+      }
+    },
+    {
+      "name": "scenario_viol-recoverable-page-reused",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [
+          {
+            "durable": true,
+            "sequence": 1
+          },
+          {
+            "durable": true,
+            "sequence": 5
+          }
+        ],
+        "command_frames": [],
+        "cut": "after-meta-sync",
+        "expected_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "2"
+          }
+        },
+        "generations": [
+          {
+            "applied_lsn": 2,
+            "live_pages": [
+              10,
+              11
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          },
+          {
+            "applied_lsn": 5,
+            "live_pages": [
+              12,
+              13
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-2",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-2",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-2",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-2",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-2",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-2",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-2",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-2",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 2
+          }
+        ],
+        "latest_sealed_sequence": 2,
+        "name": "viol-recoverable-page-reused",
+        "observed_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "2"
+          }
+        },
+        "opened_applied_lsn": 5,
+        "opened_sequence": 2,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [
+          10
+        ],
+        "selected_sequence": 2
+      },
+      "expected": {
+        "detail": "page=10 cut=after-meta-sync",
+        "invariant": "recoverable-page-reused",
+        "valid": false
+      }
+    },
+    {
+      "name": "scenario_viol-command-replay-hole",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [],
+        "command_frames": [
+          {
+            "applied": true,
+            "checksum_valid": true,
+            "dependencies": [],
+            "lsn": 12
+          }
+        ],
+        "cut": "after-applied-lsn-advance",
+        "expected_kv_by_prefix": {},
+        "generations": [
+          {
+            "applied_lsn": 10,
+            "live_pages": [],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-2",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-2",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-2",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-2",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-2",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-2",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-2",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-2",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 2
+          }
+        ],
+        "latest_sealed_sequence": 2,
+        "name": "viol-command-replay-hole",
+        "observed_kv_by_prefix": {},
+        "opened_applied_lsn": 10,
+        "opened_sequence": 2,
+        "recovered_acknowledgements": [],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 2
+      },
+      "expected": {
+        "detail": "base=10 cut=after-applied-lsn-advance",
+        "invariant": "command-replay-hole",
+        "valid": false
+      }
+    },
+    {
+      "name": "scenario_viol-relaxed-non-suffix-loss",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [
+          {
+            "durable": false,
+            "sequence": 1
+          },
+          {
+            "durable": false,
+            "sequence": 2
+          },
+          {
+            "durable": false,
+            "sequence": 3
+          }
+        ],
+        "command_frames": [],
+        "cut": "after-userspace-flush",
+        "expected_kv_by_prefix": {},
+        "generations": [
+          {
+            "applied_lsn": 0,
+            "live_pages": [],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          }
+        ],
+        "latest_sealed_sequence": 1,
+        "name": "viol-relaxed-non-suffix-loss",
+        "observed_kv_by_prefix": {},
+        "opened_applied_lsn": 0,
+        "opened_sequence": 1,
+        "recovered_acknowledgements": [
+          1,
+          3
+        ],
+        "removed_resources": [],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 1
+      },
+      "expected": {
+        "detail": "cut=after-userspace-flush",
+        "invariant": "relaxed-non-suffix-loss",
+        "valid": false
+      }
+    },
+    {
+      "name": "scenario_viol-early-source-deletion",
+      "op": "eval_scenario",
+      "input": {
+        "acknowledged": [
+          {
+            "durable": true,
+            "sequence": 1
+          },
+          {
+            "durable": true,
+            "sequence": 5
+          }
+        ],
+        "command_frames": [],
+        "cut": "after-meta-sync",
+        "expected_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "2"
+          }
+        },
+        "generations": [
+          {
+            "applied_lsn": 2,
+            "live_pages": [
+              10,
+              11
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-1",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-1",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-1",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-1",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-1",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-1",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-1",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-1",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 1
+          },
+          {
+            "applied_lsn": 5,
+            "live_pages": [
+              12,
+              13
+            ],
+            "recoverable": true,
+            "resources": [
+              {
+                "id": "index-2",
+                "kind": "index",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "freelist-2",
+                "kind": "freelist",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "value-log-2",
+                "kind": "value-log",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "outer-leaf-2",
+                "kind": "outer-leaf",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "auxiliary-2",
+                "kind": "auxiliary",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "directory-entry-2",
+                "kind": "directory-entry",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "publication-seal-2",
+                "kind": "publication-seal",
+                "live": true,
+                "stable": true
+              },
+              {
+                "id": "command-wal-2",
+                "kind": "command-wal",
+                "live": true,
+                "stable": true
+              }
+            ],
+            "sequence": 2
+          }
+        ],
+        "latest_sealed_sequence": 2,
+        "name": "viol-early-source-deletion",
+        "observed_kv_by_prefix": {
+          "k/": {
+            "a": "1",
+            "b": "2"
+          }
+        },
+        "opened_applied_lsn": 5,
+        "opened_sequence": 2,
+        "recovered_acknowledgements": [],
+        "removed_resources": [
+          {
+            "id": "value-log-1",
+            "kind": "value-log",
+            "live": false,
+            "stable": false
+          }
+        ],
+        "reopen_attempted": true,
+        "reopen_rejected": false,
+        "reused_pages": [],
+        "selected_sequence": 2
+      },
+      "expected": {
+        "detail": "value-log/value-log-1 cut=after-meta-sync",
+        "invariant": "early-source-deletion",
+        "valid": false
+      }
+    },
+    {
+      "name": "evidence_durable_ordinary_ack",
+      "op": "check_observed_evidence",
+      "input": {
+        "case_id": "durable-ordinary-ack",
+        "cut_point": "after-meta-sync",
+        "events": [
+          "cut:before-dependency-file-sync:command-wal",
+          "cut:after-dependency-file-sync:command-wal",
+          "cut:before-index-data-sync:index",
+          "cut:after-index-data-sync:index",
+          "cut:before-meta-write:meta",
+          "cut:after-meta-write:meta",
+          "cut:before-meta-sync:meta",
+          "cut:after-meta-sync:meta"
+        ],
+        "expected_outcome": "accepted:stable-root",
+        "negative_control": false,
+        "profile": "command_wal_durable",
+        "recovery": {
+          "applied_lsn": 3,
+          "commit_seq": 5,
+          "durable_root_commit_seq": 5,
+          "durable_root_durable_seq": 5,
+          "durable_wal_lsn": 0,
+          "rejected": false,
+          "selected_slot": 0,
+          "slot0_commit_seq": 5,
+          "slot1_commit_seq": 4
+        },
+        "writeback_variant": "stable_bytes_only"
+      },
+      "expected": {
+        "detail": "",
+        "fence_order_ok": true,
+        "normalized_writeback": "synced-only",
+        "rounds_checked": 1,
+        "selected_slot_ok": true,
+        "valid": true,
+        "violation": ""
+      }
+    },
+    {
+      "name": "evidence_empty_sync_rotated_wal",
+      "op": "check_observed_evidence",
+      "input": {
+        "case_id": "empty-sync-rotated-wal",
+        "cut_point": "after-dependency-file-sync",
+        "events": [
+          "cut:before-dependency-file-sync:command-wal",
+          "cut:after-dependency-file-sync:command-wal",
+          "cut:before-new-file-directory-sync:command-wal",
+          "cut:after-new-file-directory-sync:command-wal"
+        ],
+        "expected_outcome": "accepted:stable-root",
+        "negative_control": false,
+        "profile": "command_wal_relaxed",
+        "recovery": {
+          "applied_lsn": 2,
+          "commit_seq": 3,
+          "durable_root_commit_seq": 3,
+          "durable_root_durable_seq": 3,
+          "durable_wal_lsn": 2,
+          "rejected": false,
+          "selected_slot": 0,
+          "slot0_commit_seq": 3,
+          "slot1_commit_seq": 2
+        },
+        "writeback_variant": "synced-only"
+      },
+      "expected": {
+        "detail": "",
+        "fence_order_ok": true,
+        "normalized_writeback": "synced-only",
+        "rounds_checked": 1,
+        "selected_slot_ok": true,
+        "valid": true,
+        "violation": ""
+      }
+    },
+    {
+      "name": "evidence_retained_torn_meta_fallback",
+      "op": "check_observed_evidence",
+      "input": {
+        "case_id": "retained-torn-meta",
+        "cut_point": "after-meta-write",
+        "events": [
+          "cut:before-index-data-sync:index",
+          "cut:after-index-data-sync:index",
+          "cut:before-meta-write:meta",
+          "cut:after-meta-write:meta"
+        ],
+        "expected_outcome": "accepted:old-root",
+        "negative_control": true,
+        "profile": "no_wal_fast",
+        "recovery": {
+          "applied_lsn": 0,
+          "commit_seq": 2,
+          "durable_root_commit_seq": 2,
+          "durable_root_durable_seq": 2,
+          "durable_wal_lsn": 0,
+          "rejected": false,
+          "selected_slot": 1,
+          "slot0_commit_seq": 0,
+          "slot1_commit_seq": 2
+        },
+        "writeback_variant": "bounded_format_tear"
+      },
+      "expected": {
+        "detail": "",
+        "fence_order_ok": true,
+        "normalized_writeback": "torn-format",
+        "rounds_checked": 1,
+        "selected_slot_ok": true,
+        "valid": true,
+        "violation": ""
+      }
+    },
+    {
+      "name": "evidence_durable_prefix_rid_hole_rejected",
+      "op": "check_observed_evidence",
+      "input": {
+        "case_id": "durable-prefix-rid-hole",
+        "cut_point": "after-deletion-directory-sync",
+        "events": [
+          "cut:before-wal-or-asset-unlink:value-log",
+          "cut:after-wal-or-asset-unlink:value-log",
+          "cut:before-deletion-directory-sync:value-log",
+          "cut:after-deletion-directory-sync:value-log"
+        ],
+        "expected_outcome": "rejected:missing-value-log-rid",
+        "negative_control": true,
+        "profile": "command_wal_durable",
+        "recovery": {
+          "applied_lsn": 0,
+          "commit_seq": 0,
+          "durable_root_commit_seq": 0,
+          "durable_root_durable_seq": 0,
+          "durable_wal_lsn": 0,
+          "rejected": true,
+          "selected_slot": 0,
+          "slot0_commit_seq": 0,
+          "slot1_commit_seq": 0
+        },
+        "writeback_variant": "stable_bytes_only"
+      },
+      "expected": {
+        "detail": "",
+        "fence_order_ok": true,
+        "normalized_writeback": "synced-only",
+        "rounds_checked": 1,
+        "selected_slot_ok": true,
+        "valid": true,
+        "violation": ""
+      }
+    },
+    {
+      "name": "evidence_neg_early_meta_before_index_sync",
+      "op": "check_observed_evidence",
+      "input": {
+        "case_id": "neg-early-meta-index",
+        "cut_point": "after-meta-sync",
+        "events": [
+          "cut:before-index-data-sync:index",
+          "cut:before-meta-write:meta",
+          "cut:after-index-data-sync:index",
+          "cut:after-meta-write:meta",
+          "cut:after-meta-sync:meta"
+        ],
+        "expected_outcome": "accepted:stable-root",
+        "negative_control": false,
+        "profile": "no_wal_fast",
+        "recovery": {
+          "applied_lsn": 0,
+          "commit_seq": 3,
+          "durable_root_commit_seq": 3,
+          "durable_root_durable_seq": 3,
+          "durable_wal_lsn": 0,
+          "rejected": false,
+          "selected_slot": 0,
+          "slot0_commit_seq": 3,
+          "slot1_commit_seq": 2
+        },
+        "writeback_variant": "stable_bytes_only"
+      },
+      "expected": {
+        "detail": "meta write preceded completion of index or dependency file sync",
+        "fence_order_ok": false,
+        "normalized_writeback": "synced-only",
+        "rounds_checked": 1,
+        "selected_slot_ok": true,
+        "valid": false,
+        "violation": "protocol-fence-order-violation"
+      }
+    },
+    {
+      "name": "evidence_neg_early_meta_before_dep_sync",
+      "op": "check_observed_evidence",
+      "input": {
+        "case_id": "neg-early-meta-dep",
+        "cut_point": "after-meta-sync",
+        "events": [
+          "cut:before-dependency-file-sync:value-log",
+          "cut:before-meta-write:meta",
+          "cut:after-dependency-file-sync:value-log",
+          "cut:after-meta-write:meta",
+          "cut:after-meta-sync:meta"
+        ],
+        "expected_outcome": "accepted:stable-root",
+        "negative_control": false,
+        "profile": "command_wal_durable",
+        "recovery": {
+          "applied_lsn": 2,
+          "commit_seq": 4,
+          "durable_root_commit_seq": 4,
+          "durable_root_durable_seq": 4,
+          "durable_wal_lsn": 0,
+          "rejected": false,
+          "selected_slot": 1,
+          "slot0_commit_seq": 3,
+          "slot1_commit_seq": 4
+        },
+        "writeback_variant": "stable_bytes_only"
+      },
+      "expected": {
+        "detail": "meta write preceded completion of index or dependency file sync",
+        "fence_order_ok": false,
+        "normalized_writeback": "synced-only",
+        "rounds_checked": 1,
+        "selected_slot_ok": true,
+        "valid": false,
+        "violation": "protocol-fence-order-violation"
+      }
+    },
+    {
+      "name": "evidence_neg_selected_older_valid_slot",
+      "op": "check_observed_evidence",
+      "input": {
+        "case_id": "neg-selected-older-slot",
+        "cut_point": "after-meta-sync",
+        "events": [
+          "cut:before-index-data-sync:index",
+          "cut:after-index-data-sync:index",
+          "cut:before-meta-write:meta",
+          "cut:after-meta-write:meta",
+          "cut:after-meta-sync:meta"
+        ],
+        "expected_outcome": "accepted:new-root",
+        "negative_control": false,
+        "profile": "no_wal_fast",
+        "recovery": {
+          "applied_lsn": 0,
+          "commit_seq": 4,
+          "durable_root_commit_seq": 4,
+          "durable_root_durable_seq": 4,
+          "durable_wal_lsn": 0,
+          "rejected": false,
+          "selected_slot": 1,
+          "slot0_commit_seq": 5,
+          "slot1_commit_seq": 4
+        },
+        "writeback_variant": "all_dirty_bytes"
+      },
+      "expected": {
+        "detail": "selected_slot=1 want=0 (slot0=5 slot1=4)",
+        "fence_order_ok": true,
+        "normalized_writeback": "full-writeback",
+        "rounds_checked": 1,
+        "selected_slot_ok": false,
+        "valid": false,
+        "violation": "selected-slot-mismatch"
+      }
+    }
+  ]
+}

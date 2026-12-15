@@ -54,7 +54,7 @@ jobs:
             lake-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/proofs/lean-toolchain', 'internal/proofs/lakefile.toml') }}-
 
       - name: Build & Audit Pinned Lean 4 Proofs
-        id: lean_audit
+        id: lean_verify
         run: |
           set -euo pipefail
           ./internal/proofs/verify.sh | tee /tmp/lean-verify.log
@@ -72,18 +72,25 @@ jobs:
             echo "TREEDB_LEAN_DEEP=1"
           } >> "$GITHUB_ENV"
 
-      - name: Deep Lean-vs-Go Differential Suites, Proof Contracts & 13-Mutant Gate
+      - name: Deep Lean-vs-Go Differential Suites & Proof Contracts
         id: lean_deep_diff
         run: |
           set -euo pipefail
           umask 0022
-          go test -trimpath -race -count=1 -timeout 20m -v ./internal/proofs/...
+          go test -trimpath -race -count=1 -timeout 20m -v ./internal/proofs/... -skip '^TestMutation(SuiteKillsAll13Defects|GateDetectsUncaughtMutant)$'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 20m -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 15m -v ./internal/rootpublication
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/pager -run '^TestSwizzleLean'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/tree -run '^TestSwizzleLean'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/freelist -run '^TestSnapshotRetentionLean'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestLeanCrashOracleMutationControls)$'
+
+      - name: 13-Mutant Adversarial Gate & Meta-Controls (-race)
+        id: mutation_gate
+        run: |
+          set -euo pipefail
+          umask 0022
+          go test -trimpath -race -count=1 -v ./internal/proofs -run '^TestMutation(SuiteKillsAll13Defects|GateDetectsUncaughtMutant)$'
 
       - name: 29/29 Continuous Modeled Power-Loss Witnesses & Live Lean CrashProtocol Cross-Check
         id: power_loss
@@ -114,11 +121,12 @@ jobs:
       - name: Publish Formal & Durability Verification Scorecard
         if: always()
         env:
-          LEAN_AUDIT_OUTCOME: ${{ steps.lean_audit.outcome }}
-          LEAN_TOOLCHAIN: ${{ steps.lean_audit.outputs.toolchain }}
-          LEAN_EXPORTED_THEOREMS: ${{ steps.lean_audit.outputs.exported_theorems }}
-          LEAN_TOTAL_CONSTANTS: ${{ steps.lean_audit.outputs.total_theorem_constants }}
+          LEAN_VERIFY_OUTCOME: ${{ steps.lean_verify.outcome }}
+          LEAN_TOOLCHAIN: ${{ steps.lean_verify.outputs.toolchain }}
+          LEAN_EXPORTED_THEOREMS: ${{ steps.lean_verify.outputs.exported_theorems }}
+          LEAN_TOTAL_CONSTANTS: ${{ steps.lean_verify.outputs.total_theorem_constants }}
           LEAN_DEEP_DIFF_OUTCOME: ${{ steps.lean_deep_diff.outcome }}
+          MUTATION_GATE_OUTCOME: ${{ steps.mutation_gate.outcome }}
           POWER_LOSS_OUTCOME: ${{ steps.power_loss.outcome }}
           STORAGE_FUZZ_OUTCOME: ${{ steps.storage_fuzz.outcome }}
         run: |
@@ -129,12 +137,43 @@ jobs:
               if outcome == "success":
                   return "PASS"
               if outcome == "failure":
-                  return "FAIL"
-              return outcome or "skipped"
+                  return "FAILED"
+              return "SKIPPED (unavailable)"
 
-          pl_line = badge(os.environ.get("POWER_LOSS_OUTCOME", ""))
+          lean_outcome = os.environ.get("LEAN_VERIFY_OUTCOME", "")
+          deep_outcome = os.environ.get("LEAN_DEEP_DIFF_OUTCOME", "")
+          mut_outcome = os.environ.get("MUTATION_GATE_OUTCOME", "")
+          pl_outcome = os.environ.get("POWER_LOSS_OUTCOME", "")
+          fuzz_outcome = os.environ.get("STORAGE_FUZZ_OUTCOME", "")
+
+          tc = os.environ.get("LEAN_TOOLCHAIN", "") or "unavailable"
+          exp_thms = os.environ.get("LEAN_EXPORTED_THEOREMS", "") or "unavailable"
+          tot_consts = os.environ.get("LEAN_TOTAL_CONSTANTS", "") or "unavailable"
+
+          if lean_outcome == "success":
+              lean_notes = f"{exp_thms} exported user theorems ({tot_consts} theorem constants), 0 `sorry`, 0 `admit`, 0 custom axioms"
+          elif lean_outcome == "failure":
+              lean_notes = "FAILED (audit/build did not pass; see `Build & Audit Pinned Lean 4 Proofs` logs)"
+          else:
+              lean_notes = "SKIPPED (unavailable)"
+
+          if deep_outcome == "success":
+              deep_notes = "~72k+ randomized/exhaustive inputs across all 6 domains / 7 Go packages (50k WAL v2 cases, 10k COW traces (~400k ops), 10k swizzle traces, plus CRC basis/4-way, capsule/StoreID exhaustive, and crash-protocol parity) + `TestProofContracts`"
+          elif deep_outcome == "failure":
+              deep_notes = "FAILED (see `Deep Lean-vs-Go Differential Suites & Proof Contracts` logs)"
+          else:
+              deep_notes = "SKIPPED (unavailable)"
+
+          if mut_outcome == "success":
+              mut_notes = "`TestMutationSuiteKillsAll13Defects` (13/13 killed) + `TestMutationGateDetectsUncaughtMutant` (`-race`, live Lean oracle)"
+          elif mut_outcome == "failure":
+              mut_notes = "FAILED (see `13-Mutant Adversarial Gate & Meta-Controls` logs)"
+          else:
+              mut_notes = "SKIPPED (unavailable)"
+
+          pl_line = badge(pl_outcome)
           pl_json = "/tmp/pl-summary.json"
-          if os.path.isfile(pl_json):
+          if pl_outcome in ("success", "failure") and os.path.isfile(pl_json):
               with open(pl_json, "r", encoding="utf-8") as fh:
                   pl = json.load(fh)
               pl_line = (
@@ -142,12 +181,23 @@ jobs:
                   f"{pl.get('cases_skipped', 0)} skipped, {pl.get('cases_failed', 0)} failed)"
               )
 
+          if pl_outcome == "success":
+              pl_notes = "`power_loss_certify -continuous -subset all` + `TestPowerLossContinuousWitnessesMatchLeanCrashOracle` (29 live witnesses)"
+          elif pl_outcome == "failure":
+              pl_notes = "FAILED (see `29/29 Continuous Modeled Power-Loss Witnesses` logs)"
+          else:
+              pl_notes = "SKIPPED (unavailable)"
+
+          if fuzz_outcome == "success":
+              fuzz_notes = "`go test ./internal/storagefuzz`, `FuzzStorageKV` (45s), `FuzzStorageCollections` (30s)"
+          elif fuzz_outcome == "failure":
+              fuzz_notes = "FAILED (see `StorageFuzz & Bounded Native Fuzzing` logs)"
+          else:
+              fuzz_notes = "SKIPPED (unavailable)"
+
           sha = os.environ.get("GITHUB_SHA", "unknown")
           ref = os.environ.get("GITHUB_REF", "unknown")
           event = os.environ.get("GITHUB_EVENT_NAME", "unknown")
-          tc = os.environ.get("LEAN_TOOLCHAIN", "unknown")
-          exp_thms = os.environ.get("LEAN_EXPORTED_THEOREMS", "unknown")
-          tot_consts = os.environ.get("LEAN_TOTAL_CONSTANTS", "unknown")
 
           print("# TreeDB Formal & Durability Verification Scorecard")
           print()
@@ -158,14 +208,14 @@ jobs:
           print()
           print("| Verification Gate | Status | Scope / Notes |")
           print("| --- | --- | --- |")
-          print(f"| Lean 4 Proof Build & Axiom Audit (`verify.sh`) | **{badge(os.environ.get('LEAN_AUDIT_OUTCOME', ''))}** | {exp_thms} exported user theorems ({tot_consts} theorem constants), 0 `sorry`, 0 `admit`, 0 custom axioms |")
-          print(f"| Deep Lean-vs-Go Differential Fuzzing (`TREEDB_LEAN_DEEP=1`) | **{badge(os.environ.get('LEAN_DEEP_DIFF_OUTCOME', ''))}** | All 6 formal domains across 7 Go packages (`crc`, `command_wal` 50k, `capsule_storeid`, `cow_prefix` 10k, `cache_snapshot` 10k, `crash_protocol`) + `TestProofContracts` |")
-          print(f"| 13-Mutant Adversarial Gate & Meta-Controls | **{badge(os.environ.get('LEAN_DEEP_DIFF_OUTCOME', ''))}** | `TestMutationSuiteKillsAll13Defects` (13/13 killed) + `TestMutationGateDetectsUncaughtMutant` (`-race`, live Lean oracle) |")
-          print(f"| Continuous Modeled Power-Loss & Live Lean CrashProtocol | **{pl_line}** | `power_loss_certify -continuous -subset all` + `TestPowerLossContinuousWitnessesMatchLeanCrashOracle` |")
-          print(f"| `internal/storagefuzz` + Bounded Native Fuzzing | **{badge(os.environ.get('STORAGE_FUZZ_OUTCOME', ''))}** | `go test ./internal/storagefuzz`, `FuzzStorageKV` (45s), `FuzzStorageCollections` (30s) |")
+          print(f"| Lean 4 Proof Build & Axiom Audit (`verify.sh`) | **{badge(lean_outcome)}** | {lean_notes} |")
+          print(f"| Deep Lean-vs-Go Differential Fuzzing (`TREEDB_LEAN_DEEP=1`) | **{badge(deep_outcome)}** | {deep_notes} |")
+          print(f"| 13-Mutant Adversarial Gate & Meta-Controls | **{badge(mut_outcome)}** | {mut_notes} |")
+          print(f"| Continuous Modeled Power-Loss & Live Lean CrashProtocol | **{pl_line}** | {pl_notes} |")
+          print(f"| `internal/storagefuzz` + Bounded Native Fuzzing | **{badge(fuzz_outcome)}** | {fuzz_notes} |")
 
           pl_md = "/tmp/pl-summary.md"
-          if os.path.isfile(pl_md):
+          if pl_outcome in ("success", "failure") and os.path.isfile(pl_md):
               print()
               print("<details><summary>Continuous Power-Loss Summary</summary>")
               print()

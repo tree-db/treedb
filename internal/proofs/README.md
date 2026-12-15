@@ -45,10 +45,10 @@ Every proof submodule opens `namespace TreeDBProofs` (preserving all `TreeDBProo
 
 ## Consolidated 13-Mutant Adversarial Gate (`mutation_gate_test.go`)
 
-`TestMutationSuiteKillsAll13Defects` (in external `package proofs_test`, zero import cycles, 32-bit `GOARCH=386` clean, `goleak` verified) enforces that deliberate breakage of any of TreeDB's 13 core protocol/algebraic invariants is deterministically detected against both the live Lean oracle (`TREEDB_REQUIRE_LEAN_ORACLE=1`) and committed golden vectors (zero-Lean fallback, zero skips).
+`TestMutationSuiteKillsAll13Defects` (in external `package proofs_test`, zero import cycles, 32-bit `GOARCH=386` clean, `goleak` verified) verifies that the Lean oracle and differential comparators deterministically catch all 13 injected defect classes against both the live Lean oracle (`TREEDB_REQUIRE_LEAN_ORACLE=1`) and committed golden vectors (zero-Lean fallback, zero skips). Because `mutation_gate_test.go` lives in external `package proofs_test`, it invokes exported production implementations directly where available (`internal/crc`, `engine/page`, `internal/pager`, `internal/freelist`) and uses isolated test-local clean/mutated evaluators for unexported internal classifiers (such as `engine/db`'s Command WAL V2 classifier and `internal/rootpublication`'s unexported COW drain hooks); production Go implementation regressions in those internal symbols are caught directly by the live package-level differential and white-box mutation suites running alongside this gate in PR CI and nightly.
 
 Every mutant enforces a strict **anti-tautology contract**:
-1. The **clean baseline evaluator** MUST execute cleanly and match the Lean oracle on the exact same input (`cleanMatches == true`).
+1. The **clean baseline evaluator** MUST execute cleanly and match the full Lean oracle output on the exact same input (`cleanMatches == true`).
 2. The **mutated evaluator** MUST execute without RPC/decode/setup errors and diverge semantically from the Lean oracle (`mutantMatches == false`).
 3. **`TestMutationGateDetectsUncaughtMutant`** (RED-to-GREEN meta-control) proves that passing a clean evaluator as a mutant, breaking the clean baseline, or returning an execution error all cause `runMutationGate` itself to fail loudly.
 
@@ -90,7 +90,7 @@ Run the Lean 4 proof & axiom verifier (requires `elan` / Lean 4 and `python3` on
 ./internal/proofs/verify.sh
 ```
 
-Run the live Lean differential suites, proof contracts, and 13-mutant gate locally:
+Run the live Lean differential suites, proof contracts, 13-mutant gate, and 29/29 live continuous power-loss witnesses locally:
 
 ```sh
 export TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle"
@@ -101,11 +101,16 @@ go test -trimpath -race -count=1 -v ./internal/rootpublication
 go test -trimpath -race -count=1 -v ./internal/pager -run '^TestSwizzleLean'
 go test -trimpath -race -count=1 -v ./internal/tree -run '^TestSwizzleLean'
 go test -trimpath -race -count=1 -v ./internal/freelist -run '^TestSnapshotRetentionLean'
+PL_EVIDENCE="$(mktemp -d)"
+trap 'rm -rf "$PL_EVIDENCE"' EXIT
+CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
+TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -race -count=1 -v ./internal/powerlossoracle -run '^Test(LeanCrashOracle|PowerLossContinuousWitnessesMatchLean)'
 ```
 
 Run zero-Lean golden-vector fallback verification (requires only Go, zero skips):
 
 ```sh
+unset TREEDB_REQUIRE_LEAN_ORACLE
 TREEDB_LEAN_ORACLE=/nonexistent/path CGO_ENABLED=0 go test -trimpath -short -count=1 ./internal/crc -run '^Test(Checksum|UpdateAndChecksum|CRCAppendZeros)'
 TREEDB_LEAN_ORACLE=/nonexistent/path CGO_ENABLED=0 go test -trimpath -short -count=1 ./internal/rootpublication ./internal/powerlossoracle ./internal/proofs/...
 ```
@@ -116,7 +121,7 @@ TREEDB_LEAN_ORACLE=/nonexistent/path CGO_ENABLED=0 go test -trimpath -short -cou
   - `lean-proofs` job (`ubuntu-latest`, `timeout-minutes: 20`): builds and audits all 61 Lean theorems (`./internal/proofs/verify.sh`), then runs ALL 7 Go packages with `-race` against live `treedb-lean-oracle` (`TREEDB_REQUIRE_LEAN_ORACLE=1`), including `TestProofContracts`, `TestMutationSuiteKillsAll13Defects`, `TestMutationGateDetectsUncaughtMutant`, and live 29/29 continuous modeled power-loss witnesses cross-checked against Lean `CrashProtocol`.
   - `vet-guards-and-wasm` job (`CGO_ENABLED=0`): runs fast continuous power-loss smoke (`power_loss_certify -continuous -subset smoke`, zero skips) and zero-Lean golden verification across `./internal/crc`, `./internal/rootpublication`, `./internal/powerlossoracle`, and `./internal/proofs/...`.
 - **Daily Scheduled Nightly & Manual Dispatch (`.github/workflows/formal-and-durability-nightly.yml`, `cron: "17 6 * * *"` + `workflow_dispatch`):**
-  - Runs `./internal/proofs/verify.sh`, deep `TREEDB_LEAN_DEEP=1` Lean-vs-Go differential fuzzing (100k+ cases across all 6 domains), `TestProofContracts`, 13/13 adversarial mutation gate (`-race`), 29/29 continuous modeled power-loss witnesses + live Lean `CrashProtocol` cross-check, `internal/storagefuzz` crash/truncation suite, and bounded native fuzzing (`FuzzStorageKV` 45s + `FuzzStorageCollections` 30s), publishing a Markdown **Formal & Durability Verification Scorecard** to `$GITHUB_STEP_SUMMARY` with zero GitHub Releases created.
+  - Runs `./internal/proofs/verify.sh`, deep `TREEDB_LEAN_DEEP=1` Lean-vs-Go differential fuzzing (`~72k+` randomized/exhaustive inputs across all 6 domains / 7 Go packages — 50k WAL v2 cases, 10k COW traces (~400k ops), 10k swizzle traces, plus CRC basis/4-way, capsule/StoreID exhaustive, and crash-protocol parity), `TestProofContracts`, dedicated `13/13` adversarial mutation gate (`-race`), 29/29 continuous modeled power-loss witnesses + live Lean `CrashProtocol` cross-check, `internal/storagefuzz` crash/truncation suite, and bounded native fuzzing (`FuzzStorageKV` 45s + `FuzzStorageCollections` 30s), publishing a Markdown **Formal & Durability Verification Scorecard** to `$GITHUB_STEP_SUMMARY` with zero GitHub Releases created.
 
 ---
 
@@ -130,7 +135,7 @@ Honest engineering requires stating precisely what is formally proved, what is c
 
 ### 2. Continuously Checked Against Production Go (Every PR & Nightly)
 - **Live Lean-vs-Go behavioral conformance:** Differential testing executes production Go code and live `treedb-lean-oracle` side-by-side across all 6 domains and 7 packages, with exhaustive boundary matrices, randomized multi-step trace fuzzing (`TREEDB_LEAN_DEEP=1` nightly), and committed golden vectors verified in both live-Lean and zero-Lean modes.
-- **Drift & mutation resistance:** `TestProofContracts` catches orphan Go symbols, renamed/removed Lean theorems, missing `#print axioms`, and broken test signatures; `TestMutationSuiteKillsAll13Defects` + `TestMutationGateDetectsUncaughtMutant` prove 13/13 deliberate domain regressions fail verification deterministically.
+- **Drift & mutation resistance:** `TestProofContracts` catches orphan Go symbols, renamed/removed Lean theorems, missing `#print axioms`, and broken test signatures; `TestMutationSuiteKillsAll13Defects` + `TestMutationGateDetectsUncaughtMutant` verify that the Lean oracle and differential comparators deterministically detect all 13 injected defect classes, complementing the live package-level differential and white-box mutation suites that test production Go implementations directly.
 - **Modeled crash & fault-injection durability:** 29/29 continuous modeled power-loss witnesses (stable/dirty writeback cuts, torn meta, dependency sync fences, reopen verification) cross-checked against Lean `CrashProtocol`, plus nightly `internal/storagefuzz` and bounded native Go fuzzing (`FuzzStorageKV`, `FuzzStorageCollections`).
 
 ### 3. Explicitly Outside the Formal Model (Trusted Computing Base)

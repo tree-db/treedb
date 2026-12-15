@@ -34,13 +34,14 @@ import (
 //  2. EvalMutant MUST succeed without execution/decode errors and semantically
 //     diverge from the Lean oracle on that exact input.
 type mutationGateCase struct {
-	Name       string
-	Domain     string
-	Op         string
-	VectorName string
-	EvalClean  func(t testing.TB, input json.RawMessage) (json.RawMessage, error)
-	EvalMutant func(t testing.TB, input json.RawMessage) (json.RawMessage, error)
-	Match      func(oracle, got json.RawMessage) (bool, error)
+	Name        string
+	Domain      string
+	Op          string
+	VectorName  string
+	EvalClean   func(t testing.TB, input json.RawMessage) (json.RawMessage, error)
+	EvalMutant  func(t testing.TB, input json.RawMessage) (json.RawMessage, error)
+	CleanMatch  func(oracle, got json.RawMessage) (bool, error)
+	MutantMatch func(oracle, got json.RawMessage) (bool, error)
 }
 
 func mgVerifyNoLeaks(t testing.TB) {
@@ -102,6 +103,9 @@ func runMutationGate(t testing.TB, client *proofs.OracleClient, cases []mutation
 			vecs := proofs.LoadVectorFile(t, client, domain)
 			byName = make(map[string]proofs.GoldenVector, len(vecs))
 			for _, v := range vecs {
+				if _, dup := byName[v.Name]; dup {
+					t.Fatalf("duplicate golden vector name %q in domain %q", v.Name, domain)
+				}
 				byName[v.Name] = v
 			}
 			vectorsByDomain[domain] = byName
@@ -151,9 +155,13 @@ func runMutationGate(t testing.TB, client *proofs.OracleClient, cases []mutation
 			oracleOut = liveOut
 		}
 
-		matchFn := tc.Match
-		if matchFn == nil {
-			matchFn = mgDefaultJSONMatch
+		cleanMatchFn := tc.CleanMatch
+		if cleanMatchFn == nil {
+			cleanMatchFn = mgDefaultJSONMatch
+		}
+		mutMatchFn := tc.MutantMatch
+		if mutMatchFn == nil {
+			mutMatchFn = cleanMatchFn
 		}
 
 		// 1. Anti-tautology clean baseline check: clean evaluator MUST match Lean oracle.
@@ -161,7 +169,7 @@ func runMutationGate(t testing.TB, client *proofs.OracleClient, cases []mutation
 		if err != nil {
 			return fmt.Errorf("mutation %q clean baseline failed to execute: %w", tc.Name, err)
 		}
-		cleanMatches, err := matchFn(oracleOut, cleanOut)
+		cleanMatches, err := cleanMatchFn(oracleOut, cleanOut)
 		if err != nil {
 			return fmt.Errorf("mutation %q clean baseline comparison error: %w", tc.Name, err)
 		}
@@ -175,7 +183,7 @@ func runMutationGate(t testing.TB, client *proofs.OracleClient, cases []mutation
 		if err != nil {
 			return fmt.Errorf("mutation %q mutant execution error (must diverge semantically, not fail to execute): %w", tc.Name, err)
 		}
-		mutMatches, err := matchFn(oracleOut, mutOut)
+		mutMatches, err := mutMatchFn(oracleOut, mutOut)
 		if err != nil {
 			return fmt.Errorf("mutation %q mutant comparison error (decode errors do not count as semantic kills): %w", tc.Name, err)
 		}
@@ -598,6 +606,31 @@ type mgWALPartitionMembership struct {
 	ErrorClass     string
 	CompletePrefix []mgWALPartitionFrameID
 	DiscardSuffix  []mgWALPartitionFrameID
+}
+
+// mgMatchWALFullOutput compares the complete Command WAL V2 classification
+// output (status, error_class, durable_frontier with zero/omitempty
+// normalization, full CompletePrefix and DiscardSuffix frame coordinates, and
+// Diagnostic) for the clean-baseline anti-tautology check.
+func mgMatchWALFullOutput(oracleRaw, gotRaw json.RawMessage) (bool, error) {
+	var o, g mgWALOutput
+	if err := json.Unmarshal(oracleRaw, &o); err != nil {
+		return false, fmt.Errorf("decode oracle WAL output: %w", err)
+	}
+	if err := json.Unmarshal(gotRaw, &g); err != nil {
+		return false, fmt.Errorf("decode evaluator WAL output: %w", err)
+	}
+	normalize := func(out *mgWALOutput) {
+		if out.CompletePrefix == nil {
+			out.CompletePrefix = []mgWALFrameRef{}
+		}
+		if out.DiscardSuffix == nil {
+			out.DiscardSuffix = []mgWALFrameRef{}
+		}
+	}
+	normalize(&o)
+	normalize(&g)
+	return reflect.DeepEqual(o, g), nil
 }
 
 // mgMatchWALPartitionMembership compares coordinate-free partition membership
@@ -1668,7 +1701,8 @@ func buildAll13MutationGateCases() []mutationGateCase {
 			EvalMutant: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
 				return mgEvalCommandWAL(in, mgWALMutDropTieBreakOrder)
 			},
-			Match: mgMatchWALPartitionMembership,
+			CleanMatch:  mgMatchWALFullOutput,
+			MutantMatch: mgMatchWALPartitionMembership,
 		},
 		{
 			Name:       "crc-missing-prepost-xor",

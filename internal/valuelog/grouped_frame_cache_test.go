@@ -1905,7 +1905,7 @@ func TestGroupedFrameCacheTinyLFU_ScanWindowCOWPinAndConcurrentRace(t *testing.T
 	// Verify readCOWVerified, pinCOWVerified/readCOWVerifiedBorrowed, readBatchAppend,
 	// and readByOffsetTo ALL hit the scan-window entry accurately!
 	ptr1 := page.ValuePtr{Offset: uint64(winStart + 4), Length: page.ValuePtrMarkGrouped(uint32(rawBytes+headerWithoutCRC), 1)}
-	wantSub1 := winRaw[offsets[1]:offsets[2]]
+	wantSub1 := append([]byte(nil), winRaw[offsets[1]:offsets[2]]...)
 	if got, hit := c.readCOWVerified(ptr1, limits, nil, dst, true, false); !hit || !bytes.Equal(got, wantSub1) {
 		t.Fatalf("readCOWVerified scan-window hit=%v len=%d, want hit=true payload match", hit, len(got))
 	}
@@ -1934,8 +1934,11 @@ func TestGroupedFrameCacheTinyLFU_ScanWindowCOWPinAndConcurrentRace(t *testing.T
 	if !hit || pinnedBuf == nil {
 		t.Fatalf("pinCOWVerified scan-window hit=%v buf=%v", hit, pinnedBuf)
 	}
-	// Evict via clear() while pinned -> pinnedVal remains valid until releaseRawBuf!
+	// Evict via clear() while pinned -> buffer must stay charged & valid until releaseRawBuf!
 	c.clear()
+	if got := c.retained(); got != rawBytes {
+		t.Fatalf("retained=%d immediately after clear() while pinned, want %d", got, rawBytes)
+	}
 	if !bytes.Equal(pinnedVal, wantSub1) {
 		t.Fatal("pinned scan-window slice corrupted after clear()")
 	}
@@ -2062,5 +2065,70 @@ func TestGroupedFrameCacheTinyLFU_PeerEvictionReclaimsScanWindowFirstAndNeverTra
 	if c.mainLiveCount() != 0 || c.windowHasEntries.Load() || c.retained() != 0 {
 		t.Fatalf("post-drain state: mainLive=%d windowHasEntries=%v retained=%d, want all 0/false",
 			c.mainLiveCount(), c.windowHasEntries.Load(), c.retained())
+	}
+
+	// Verify Manager.evictGroupedFrameCacheBytesLocal probes and reclaims a
+	// file whose retained bytes live SOLELY in the scan window (mainLive == 0).
+	_ = c.storeScanWindow(winStart, false, 0, k, offsets, append([]byte(nil), winRaw...), false, false, COWRecordShape{})
+	if !c.storeScanWindow(winStart, false, 0, k, offsets, append([]byte(nil), winRaw...), false, false, COWRecordShape{}) {
+		t.Fatal("expected 2nd-touch storeScanWindow on empty-main file to succeed")
+	}
+	if c.mainLiveCount() != 0 || !c.windowHasEntries.Load() || c.retained() != rawBytes {
+		t.Fatalf("pre-manager-evict state: mainLive=%d windowHasEntries=%v retained=%d",
+			c.mainLiveCount(), c.windowHasEntries.Load(), c.retained())
+	}
+	mgr := &Manager{files: map[uint32]*File{1: f}}
+	if freed := mgr.evictGroupedFrameCacheBytesLocal(rawBytes); freed != rawBytes {
+		t.Fatalf("evictGroupedFrameCacheBytesLocal on window-only file freed=%d, want %d", freed, rawBytes)
+	}
+	if c.windowHasEntries.Load() || c.retained() != 0 {
+		t.Fatalf("post-manager-evict state: windowHasEntries=%v retained=%d, want false/0",
+			c.windowHasEntries.Load(), c.retained())
+	}
+}
+
+func TestGroupedFrameCacheTinyLFU_WindowHitsUseSeparateCounter(t *testing.T) {
+	const (
+		entries  = 16
+		recBytes = 64
+		k        = 4
+		rawBytes = k * recBytes
+	)
+	f := newTestGroupedCacheFile(entries, rawBytes*2, int64(entries*rawBytes))
+	c := f.ensureGroupedFrameCache()
+	offsets, raw := groupedCacheMultiRecordFixture(k, recBytes, 'H')
+	dst := make([]byte, 0, recBytes)
+
+	winStart := cb122FrameStart(7777)
+	_ = c.storeScanWindow(winStart, false, 0, k, offsets, append([]byte(nil), raw...), false, false, COWRecordShape{})
+	if !c.storeScanWindow(winStart, false, 0, k, offsets, append([]byte(nil), raw...), false, false, COWRecordShape{}) {
+		t.Fatal("expected 2nd-touch storeScanWindow to succeed")
+	}
+
+	var mainHitsBefore uint64
+	for i := range c.hitStripes {
+		mainHitsBefore += c.hitStripes[i].hits.Load()
+	}
+	totalBefore := c.totalHits()
+
+	for sub := 0; sub < k; sub++ {
+		if _, _, err, hit := f.groupedFrameCacheReadTo(winStart, false, k, &offsets, rawBytes, sub, dst); err != nil || !hit {
+			t.Fatalf("scan-window read sub %d failed: hit=%v err=%v", sub, hit, err)
+		}
+	}
+
+	var mainHitsAfter, windowHitsAfter uint64
+	for i := range c.hitStripes {
+		mainHitsAfter += c.hitStripes[i].hits.Load()
+		windowHitsAfter += c.hitStripes[i].windowHits.Load()
+	}
+	if mainHitsAfter != mainHitsBefore {
+		t.Fatalf("window hits polluted main hit counter: before=%d after=%d", mainHitsBefore, mainHitsAfter)
+	}
+	if windowHitsAfter != k {
+		t.Fatalf("windowHits=%d, want %d", windowHitsAfter, k)
+	}
+	if got := c.totalHits() - totalBefore; got != k {
+		t.Fatalf("totalHits delta=%d, want %d", got, k)
 	}
 }

@@ -19,9 +19,10 @@ const (
 )
 
 type groupedFrameCacheHitStripe struct {
-	hits   atomic.Uint64
-	misses atomic.Uint64
-	_      [48]byte // pad to 64-byte cache line
+	hits       atomic.Uint64
+	misses     atomic.Uint64
+	windowHits atomic.Uint64
+	_          [40]byte // pad to 64-byte cache line
 }
 
 // GroupedFrameCacheStats captures decoded grouped-frame cache behavior.
@@ -219,11 +220,11 @@ func (c *groupedFrameCache) recordWindowHit(start int64, verifyCRC bool) {
 	if c.scanModeBudget.Load() < groupedFrameScanModeBurstCredits {
 		c.scanModeBudget.Store(groupedFrameScanModeBurstCredits)
 	}
-	// Count intra-frame scan-window hits for cache stats without incrementing
-	// TinyLFU counters or advancing the aging window 32x per k=32 scanned frame
-	// (each scanned frame already advances the aging window once on recordMiss).
+	// Count intra-frame scan-window hits in their own striped counter so they
+	// appear in totalHits() without altering recordHit's main-hit batch
+	// boundaries, sampling residues, or TinyLFU aging cadence.
 	idx := ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
-	c.hitStripes[idx].hits.Add(1)
+	c.hitStripes[idx].windowHits.Add(1)
 }
 
 // shouldAdmitScanWindow gates k > 1 scan-window admission so 1-hit random
@@ -302,7 +303,7 @@ func (c *groupedFrameCache) recordMiss(start int64, verifyCRC bool) {
 func (c *groupedFrameCache) totalHits() uint64 {
 	total := c.hits.Load()
 	for i := range c.hitStripes {
-		total += c.hitStripes[i].hits.Load()
+		total += c.hitStripes[i].hits.Load() + c.hitStripes[i].windowHits.Load()
 	}
 	return total
 }
@@ -1893,6 +1894,14 @@ func (c *groupedFrameCache) storeScanWindow(start int64, verifyCRC bool, expecte
 	c.windowHasEntries.Store(true)
 	slot.mu.Unlock()
 	unlockWin()
+	// Enforce entry capacity after publish (covering races where a concurrent
+	// main-shard store published while prepareWindowSlotLocked detached the
+	// sole window entry).
+	for c.windowHasEntries.Load() && c.mainLiveCount()+int(c.windowLive.Load()) > c.capacity {
+		if c.tryEvictOldestFromScanWindow() == 0 {
+			break
+		}
+	}
 	if releaseZeroPooled != nil {
 		c.releaseRaw(releaseZeroPooled, true)
 	}

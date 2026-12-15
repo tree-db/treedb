@@ -17,13 +17,13 @@ import (
 	"time"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/limits"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 	templ "treedb.dev/internal/template"
 )
 
@@ -2365,9 +2365,23 @@ func (m *Manager) evictGroupedFrameCacheBytesLocal(need int) int {
 		if cache == nil || len(cache.shards) == 0 || cache.retained() == 0 {
 			continue
 		}
+		evicted := 0
+		for cache.windowCap > 0 && cache.windowHasEntries.Load() && evicted < 8 {
+			got := cache.tryEvictOldestFromScanWindow()
+			if got <= 0 {
+				break
+			}
+			evicted++
+			freed += got
+			if freed >= need {
+				return freed
+			}
+		}
+		if cache.retained() == 0 {
+			continue
+		}
 		n := len(cache.shards)
 		start := int(cursor % uint64(n))
-		evicted := 0
 		for i := 0; i < n && evicted < 8; i++ {
 			idx := (start + i) % n
 			if !cache.shards[idx].allocated.Load() || cache.shards[idx].liveCount.Load() <= 0 {

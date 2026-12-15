@@ -145,6 +145,13 @@ type ColumnarBatchScanOptions struct {
 	OrderByZoneColumn    string
 	OrderByZoneDesc      bool
 	OrderByZoneNullsLast bool
+	// SeedTopKBound, when true alongside an active TopKBound and
+	// OrderByZoneColumn with workers > 1, runs worker 0 serially on leading
+	// OrderByZoneColumn-sorted part tasks (up to a small bounded prefix) until
+	// TopKBound becomes active, then prunes and fans out all remaining tasks in
+	// parallel across all workers. This prevents all workers from launching
+	// concurrently without a cutoff on queries with selective/expensive filters.
+	SeedTopKBound bool
 	// SkipStringDictMaterialization skips populating ProjectedColumnSlice.Dict
 	// ([]string) when a pointer-free flat dictionary (DictBytes + DictArena +
 	// DictOffsets) is available. Callers that consume DictBytes or
@@ -1768,14 +1775,38 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			tasks = surviving
 		}
 		if len(tasks) > 0 {
-			ws, err := newWorkerState()
-			if err != nil {
-				setErr(err)
-				tasks = nil
-			} else {
-				seedWS = ws
-				_ = processTask(0, seedWS, tasks[0])
-				tasks = tasks[1:]
+			seedLimit := 1
+			if opts.SeedTopKBound && workers > 1 {
+				if opts.TopKBound.hasActiveBound() {
+					seedLimit = 0
+				} else {
+					seedLimit = 4
+					if len(tasks) < seedLimit {
+						seedLimit = len(tasks)
+					}
+				}
+			}
+			if seedLimit > 0 {
+				ws, err := newWorkerState()
+				if err != nil {
+					setErr(err)
+					tasks = nil
+				} else {
+					seedWS = ws
+					for seeded := 0; seeded < seedLimit && len(tasks) > 0; seeded++ {
+						if cancelFlag.Load() || ctx.Err() != nil {
+							if ctx.Err() != nil {
+								setErr(ctx.Err())
+							}
+							break
+						}
+						ok := processTask(0, seedWS, tasks[0])
+						tasks = tasks[1:]
+						if !ok || opts.TopKBound.hasActiveBound() {
+							break
+						}
+					}
+				}
 			}
 		}
 		if !cancelFlag.Load() && ctx.Err() == nil && len(tasks) > 0 {

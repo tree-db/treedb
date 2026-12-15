@@ -6,8 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"treedb.dev/internal/typedcolumn"
 )
@@ -44,6 +48,7 @@ type ColumnarPartRowBatch struct {
 type ColumnarRowFetchOptions struct {
 	ReadIntegrity  ColumnAssetReadIntegrity
 	MaxMemoryBytes int64
+	Workers        int
 }
 
 // ColumnarRowFetchStats summarizes a completed targeted multi-column row fetch.
@@ -163,41 +168,86 @@ func (c *Collection) FetchProjectedColumnRows(
 	if readIntegrity == "" {
 		readIntegrity = ColumnAssetReadIntegrityCachedVerify
 	}
-	rc, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
-	if err != nil {
-		return nil, ColumnarRowFetchStats{}, err
-	}
-	rc.returnViews = true
-	defer func() { _ = rc.close() }()
 
 	adapterOpts := typedColumnAdapterOptions{
 		Fields:          fields,
 		SchemaVersion:   uint32(view.FullConfig.SchemaHash),
 		DictionaryModes: dictModes,
 	}
+	schemaCtx, err := newTypedColumnAdapterProjectedSchemaContext(adapterOpts)
+	if err != nil {
+		return nil, ColumnarRowFetchStats{}, err
+	}
+
+	blockCache := activeColumnBlockCache()
+	allowMetaCache := readIntegrity != ColumnAssetReadIntegrityVerify &&
+		readIntegrity != ColumnAssetReadIntegritySkipChecksums &&
+		view.ColumnAssetRootDir != ""
+	allowBlockCache := blockCache != nil && blockCache.enabled() && allowMetaCache
+	cleanRootDir := ""
+	if view.ColumnAssetRootDir != "" {
+		cleanRootDir = filepath.Clean(view.ColumnAssetRootDir)
+	}
+
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	reqWorkers := workers
+	if reqWorkers > len(requests) {
+		reqWorkers = len(requests)
+	}
+	colWorkers := 1
+	if len(resolvedNames) >= 16 && workers > 1 {
+		colWorkers = workers / reqWorkers
+		if colWorkers < 1 {
+			colWorkers = 1
+		}
+		if colWorkers > len(resolvedNames) {
+			colWorkers = len(resolvedNames)
+		}
+	}
 
 	out := make([]ColumnarPartRowBatch, len(requests))
-	var stats ColumnarRowFetchStats
-	var rawScratch []byte
-	scanDst := make(map[string][]int64, len(resolvedNames))
-	var scanColNames []string
-	var retainedBytes int64
+	var (
+		retainedBytes   atomic.Int64
+		partsFetched    atomic.Int64
+		rowsFetched     atomic.Int64
+		granulesDecoded atomic.Int64
+		firstErr        error
+		errOnce         sync.Once
+		cancelFlag      atomic.Bool
+	)
+	setErr := func(e error) {
+		if e != nil {
+			errOnce.Do(func() {
+				firstErr = e
+				cancelFlag.Store(true)
+			})
+		}
+	}
 	chargeMem := func(delta int64) error {
 		if delta <= 0 {
 			return nil
 		}
-		retainedBytes += delta
-		stats.BytesAllocated = retainedBytes
-		if opts.MaxMemoryBytes > 0 && retainedBytes > opts.MaxMemoryBytes {
+		total := retainedBytes.Add(delta)
+		if opts.MaxMemoryBytes > 0 && total > opts.MaxMemoryBytes {
 			return ErrColumnRowFetchMemoryLimitExceeded
 		}
 		return nil
 	}
 
-	for reqIdx, req := range requests {
-		if err := ctx.Err(); err != nil {
-			return nil, stats, err
+	processRequest := func(reqIdx int, rc *columnPhysicalAssetReadCache, rawScratch *[]byte, reusePart *typedColumnAdapterPart) bool {
+		if cancelFlag.Load() || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				setErr(ctx.Err())
+			}
+			return false
 		}
+		req := requests[reqIdx]
 		if len(req.Rows) == 0 {
 			out[reqIdx] = ColumnarPartRowBatch{
 				Generation: req.Generation,
@@ -205,7 +255,7 @@ func (c *Collection) FetchProjectedColumnRows(
 				Rows:       0,
 				Columns:    make([]ProjectedColumnSlice, len(resolvedNames)),
 			}
-			continue
+			return true
 		}
 
 		typedRef, ok := typedRefByKey[columnarPartKey{
@@ -213,44 +263,89 @@ func (c *Collection) FetchProjectedColumnRows(
 			partID:     req.PartID,
 		}]
 		if !ok {
-			return nil, stats, fmt.Errorf("%w: generation=%d part_id=%d", ErrColumnPartNotFound, req.Generation, req.PartID)
+			setErr(fmt.Errorf("%w: generation=%d part_id=%d", ErrColumnPartNotFound, req.Generation, req.PartID))
+			return false
 		}
 
-		raw, err := rc.read(typedRef.Ref, rawScratch)
+		raw, err := rc.read(typedRef.Ref, *rawScratch)
 		if err != nil {
-			return nil, stats, fmt.Errorf("collections: targeted row fetch read generation=%d part_id=%d: %w", req.Generation, req.PartID, err)
+			setErr(fmt.Errorf("collections: targeted row fetch read generation=%d part_id=%d: %w", req.Generation, req.PartID, err))
+			return false
 		}
-		rawScratch = raw
+		*rawScratch = raw
 
-		part, rowCount, _, err := typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, false)
+		partKey, partCacheable := columnBlockPartKeyForCleanRoot(cleanRootDir, typedRef.Ref)
+		metaCacheable := allowMetaCache && partCacheable
+		cacheable := allowBlockCache && partCacheable
+
+		parsed, err := typedColumnAdapterParseProjectedPartMetadataCachedWithSchema(
+			adapterOpts,
+			schemaCtx,
+			view.ColumnAssetRootDir,
+			typedRef.Ref,
+			raw,
+			false,
+			metaCacheable,
+			reusePart,
+		)
 		if err != nil {
-			return nil, stats, fmt.Errorf("collections: targeted row fetch parse generation=%d part_id=%d: %w", req.Generation, req.PartID, err)
+			setErr(fmt.Errorf("collections: targeted row fetch parse generation=%d part_id=%d: %w", req.Generation, req.PartID, err))
+			return false
 		}
+		if len(dictModes) > 0 {
+			if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, adapterOpts, blockCache, partKey, cacheable); err != nil {
+				setErr(fmt.Errorf("collections: targeted row fetch dictionaries generation=%d part_id=%d: %w", req.Generation, req.PartID, err))
+				return false
+			}
+		}
+		part, rowCount := parsed.part, parsed.rowCount
 
 		sortedRows, remap, err := normalizeRequestedPartRows(req.Rows, rowCount)
 		if err != nil {
-			return nil, stats, fmt.Errorf("collections: targeted row fetch generation=%d part_id=%d: %w", req.Generation, req.PartID, err)
+			setErr(fmt.Errorf("collections: targeted row fetch generation=%d part_id=%d: %w", req.Generation, req.PartID, err))
+			return false
 		}
 
-		cols, partGranules, err := decodeTypedColumnSelectedRows(part, resolvedNames, resolvedFields, sortedRows, scanDst, &scanColNames, chargeMem)
-		if err != nil {
-			if errors.Is(err, ErrColumnRowFetchMemoryLimitExceeded) {
-				return nil, stats, err
-			}
-			return nil, stats, fmt.Errorf("collections: targeted row fetch decode generation=%d part_id=%d: %w", req.Generation, req.PartID, err)
-		}
-		if remap != nil {
-			for ci := range cols {
-				before := projectedColumnSliceApproxBytes(cols[ci])
-				remapped := remapProjectedColumnSlice(cols[ci], remap)
-				after := projectedColumnSliceApproxBytes(remapped)
-				if after > before {
-					if err := chargeMem(after - before); err != nil {
-						return nil, stats, err
-					}
+		// Determine if any requested column requires attached block payloads
+		// (i.e., cannot be served by the block-cacheable granule path). If so,
+		// attach once on this goroutine before any parallel column decode.
+		needAttach := !cacheable
+		if !needAttach {
+			for i, name := range resolvedNames {
+				if !isBlockCacheableRowFetchColumn(part, name, resolvedFields[i]) {
+					needAttach = true
+					break
 				}
-				cols[ci] = remapped
 			}
+		}
+		if needAttach && part.detachedPayloads {
+			if err := part.ensureAttachedColumnPart(); err != nil {
+				setErr(fmt.Errorf("collections: targeted row fetch attach generation=%d part_id=%d: %w", req.Generation, req.PartID, err))
+				return false
+			}
+		}
+
+		cols, partGranules, err := decodeTypedColumnSelectedRowsParallel(
+			ctx,
+			part,
+			resolvedNames,
+			resolvedFields,
+			sortedRows,
+			remap,
+			blockCache,
+			partKey,
+			cacheable,
+			colWorkers,
+			&cancelFlag,
+			chargeMem,
+		)
+		if err != nil {
+			if errors.Is(err, ErrColumnRowFetchMemoryLimitExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				setErr(err)
+			} else {
+				setErr(fmt.Errorf("collections: targeted row fetch decode generation=%d part_id=%d: %w", req.Generation, req.PartID, err))
+			}
+			return false
 		}
 
 		out[reqIdx] = ColumnarPartRowBatch{
@@ -259,11 +354,71 @@ func (c *Collection) FetchProjectedColumnRows(
 			Rows:       len(req.Rows),
 			Columns:    cols,
 		}
-		stats.PartsFetched++
-		stats.RowsFetched += int64(len(req.Rows))
-		stats.GranulesDecoded += int64(partGranules)
+		partsFetched.Add(1)
+		rowsFetched.Add(int64(len(req.Rows)))
+		granulesDecoded.Add(int64(partGranules))
+		return true
 	}
 
+	if reqWorkers == 1 {
+		rc, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+		if err != nil {
+			return nil, ColumnarRowFetchStats{}, err
+		}
+		rc.returnViews = true
+		defer func() { _ = rc.close() }()
+		var rawScratch []byte
+		var reusePart typedColumnAdapterPart
+		for reqIdx := range requests {
+			if !processRequest(reqIdx, &rc, &rawScratch, &reusePart) {
+				break
+			}
+		}
+	} else {
+		var nextReq atomic.Int64
+		var wg sync.WaitGroup
+		for w := 0; w < reqWorkers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rc, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
+				if err != nil {
+					setErr(err)
+					return
+				}
+				rc.returnViews = true
+				defer func() { _ = rc.close() }()
+				var rawScratch []byte
+				var reusePart typedColumnAdapterPart
+				for {
+					if cancelFlag.Load() || ctx.Err() != nil {
+						if ctx.Err() != nil {
+							setErr(ctx.Err())
+						}
+						return
+					}
+					reqIdx := int(nextReq.Add(1) - 1)
+					if reqIdx >= len(requests) {
+						return
+					}
+					if !processRequest(reqIdx, &rc, &rawScratch, &reusePart) {
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	stats := ColumnarRowFetchStats{
+		PartsFetched:    partsFetched.Load(),
+		RowsFetched:     rowsFetched.Load(),
+		GranulesDecoded: granulesDecoded.Load(),
+		BytesAllocated:  retainedBytes.Load(),
+	}
+	if firstErr != nil {
+		return nil, stats, firstErr
+	}
 	return out, stats, nil
 }
 
@@ -310,6 +465,473 @@ func normalizeRequestedPartRows(reqRows []int, rowCount int) (sortedRows []int, 
 		remap[p.pos] = len(sortedRows) - 1
 	}
 	return sortedRows, remap, nil
+}
+
+func adapterColumnHasDictValues(col typedColumnAdapterColumn) bool {
+	return (col.cachedProjectedDict != nil && col.cachedProjectedDict.count() > 0) || len(col.DictionaryValuesByCode) > 0
+}
+
+func adapterColumnDictValueAt(col typedColumnAdapterColumn, code int64) (string, bool) {
+	if code < 0 {
+		return "", false
+	}
+	if col.cachedProjectedDict != nil {
+		return col.cachedProjectedDict.valueAt(int(code))
+	}
+	if int(code) < len(col.DictionaryValuesByCode) {
+		return col.DictionaryValuesByCode[code], true
+	}
+	return "", false
+}
+
+func isBlockCacheableRowFetchColumn(part *typedColumnAdapterPart, name string, field TypedStorageField) bool {
+	if part == nil || part.Part == nil {
+		return false
+	}
+	col, ok := part.columnByName(name)
+	if !ok {
+		return false
+	}
+	partCol, ok := part.Part.Columns[col.Definition.Name]
+	if !ok {
+		return false
+	}
+	if !field.Nullable {
+		switch field.ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueBool:
+			return true
+		case ColumnStoreValueDouble:
+			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
+				(col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64)
+		case ColumnStoreValueFloat32:
+			return col.Definition.Type == typedcolumn.ColumnTypeInt64 ||
+				(col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32)
+		case ColumnStoreValueString:
+			return field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 && adapterColumnHasDictValues(col)
+		default:
+			return false
+		}
+	}
+	if partCol.Definition.Encoding != typedcolumn.EncodingNullableInt64 {
+		return false
+	}
+	switch field.ValueType {
+	case ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32, ColumnStoreValueBool:
+		return true
+	case ColumnStoreValueString:
+		return field.Dictionary && adapterColumnHasDictValues(col)
+	default:
+		return false
+	}
+}
+
+func decodeSelectedColumnFromBlockCache(
+	part *typedColumnAdapterPart,
+	blockCache *columnBlockCache,
+	partKey columnBlockPartKey,
+	name string,
+	field TypedStorageField,
+	sortedRows []int,
+	scratch *typedColumnProjectedBatchScratch,
+	chargeMem func(int64) error,
+) (ProjectedColumnSlice, int, bool, error) {
+	if blockCache == nil || !blockCache.enabled() {
+		return ProjectedColumnSlice{}, 0, false, nil
+	}
+	col, ok := part.columnByName(name)
+	if !ok {
+		return ProjectedColumnSlice{}, 0, false, fmt.Errorf("missing column %q", name)
+	}
+	partCol, ok := part.Part.Columns[col.Definition.Name]
+	if !ok {
+		return ProjectedColumnSlice{}, 0, false, fmt.Errorf("missing column %q", name)
+	}
+
+	nRows := len(sortedRows)
+	dst := ProjectedColumnSlice{
+		Name: name,
+		Kind: projectedColumnKindForValueType(field.ValueType),
+	}
+
+	var (
+		ints     []int64
+		flts     []float64
+		bools    []bool
+		strs     []string
+		valid    []bool
+		missing  []bool
+		allValid = true
+		anyMiss  = false
+	)
+	switch field.ValueType {
+	case ColumnStoreValueInt64:
+		if err := chargeMem(int64(nRows) * 8); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
+		}
+		ints = make([]int64, nRows)
+	case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+		if err := chargeMem(int64(nRows) * 8); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
+		}
+		flts = make([]float64, nRows)
+	case ColumnStoreValueBool:
+		if err := chargeMem(int64(nRows)); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
+		}
+		bools = make([]bool, nRows)
+	case ColumnStoreValueString:
+		if !field.Dictionary || !adapterColumnHasDictValues(col) {
+			return ProjectedColumnSlice{}, 0, false, nil
+		}
+		if err := chargeMem(int64(nRows) * 16); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
+		}
+		strs = make([]string, nRows)
+	default:
+		return ProjectedColumnSlice{}, 0, false, nil
+	}
+	if field.Nullable {
+		valid = make([]bool, nRows)
+		missing = make([]bool, nRows)
+	}
+
+	blockCache.pruneMu.RLock()
+	compactPart := blockCache.internPartKey(partKey)
+	partHash := hashColumnBlockPartPrefix(compactPart)
+	colID := blockCache.internCol(col.Definition.Name)
+	defer blockCache.pruneMu.RUnlock()
+
+	rowPos := 0
+	granules := 0
+	for blockIdx := range partCol.Blocks {
+		block := &partCol.Blocks[blockIdx]
+		first := block.Descriptor.FirstRow
+		limit := first + block.Descriptor.RowCount
+		start := rowPos
+		for rowPos < nRows && sortedRows[rowPos] < limit {
+			if sortedRows[rowPos] < first {
+				return ProjectedColumnSlice{}, 0, false, fmt.Errorf("collections: row %d before column %q block %d first row %d", sortedRows[rowPos], col.Definition.Name, blockIdx, first)
+			}
+			rowPos++
+		}
+		if start == rowPos {
+			continue
+		}
+
+		gKey := columnBlockCompactKey{
+			part:       compactPart,
+			colID:      colID,
+			granuleIdx: int32(blockIdx),
+			kind:       columnBlockCacheKindGranule,
+		}
+		cg, hit := blockCache.getGranuleCompactWithPartHash(partHash, gKey)
+		if !hit {
+			var err error
+			cg, err = typedColumnAdapterDecodeGranuleMiss(part, blockCache, gKey, &col, &partCol, blockIdx, block, scratch)
+			if err != nil {
+				return ProjectedColumnSlice{}, 0, false, err
+			}
+			if cg == nil {
+				return ProjectedColumnSlice{}, 0, false, nil
+			}
+		}
+		if cg.rows != block.Descriptor.RowCount {
+			return ProjectedColumnSlice{}, 0, false, fmt.Errorf("collections: cached granule column %q block %d rows=%d want %d", col.Definition.Name, blockIdx, cg.rows, block.Descriptor.RowCount)
+		}
+
+		if !field.Nullable {
+			switch field.ValueType {
+			case ColumnStoreValueInt64:
+				for k := start; k < rowPos; k++ {
+					ints[k] = cg.int64s[sortedRows[k]-first]
+				}
+			case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+				for k := start; k < rowPos; k++ {
+					flts[k] = cg.float64s[sortedRows[k]-first]
+				}
+			case ColumnStoreValueBool:
+				for k := start; k < rowPos; k++ {
+					bools[k] = cg.bools[sortedRows[k]-first]
+				}
+			case ColumnStoreValueString:
+				for k := start; k < rowPos; k++ {
+					code := cg.int64s[sortedRows[k]-first]
+					if s, ok := adapterColumnDictValueAt(col, code); ok {
+						if err := chargeMem(int64(len(s))); err != nil {
+							return ProjectedColumnSlice{}, 0, false, err
+						}
+						strs[k] = strings.Clone(s)
+						if valid != nil {
+							valid[k] = true
+						}
+					} else if valid == nil {
+						if err := chargeMem(int64(nRows)); err != nil {
+							return ProjectedColumnSlice{}, 0, false, err
+						}
+						valid = make([]bool, nRows)
+						for prev := 0; prev < k; prev++ {
+							valid[prev] = true
+						}
+					}
+				}
+			}
+		} else {
+			for k := start; k < rowPos; k++ {
+				j := sortedRows[k] - first
+				if cg.missing != nil && cg.missing[j] {
+					allValid = false
+					anyMiss = true
+					missing[k] = true
+					continue
+				}
+				if cg.valid != nil && !cg.valid[j] {
+					allValid = false
+					continue
+				}
+				switch field.ValueType {
+				case ColumnStoreValueInt64:
+					valid[k] = true
+					ints[k] = cg.int64s[j]
+				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+					valid[k] = true
+					flts[k] = cg.float64s[j]
+				case ColumnStoreValueBool:
+					valid[k] = true
+					bools[k] = cg.bools[j]
+				case ColumnStoreValueString:
+					code := cg.int64s[j]
+					if s, ok := adapterColumnDictValueAt(col, code); ok {
+						if err := chargeMem(int64(len(s))); err != nil {
+							return ProjectedColumnSlice{}, 0, false, err
+						}
+						valid[k] = true
+						strs[k] = strings.Clone(s)
+					} else {
+						allValid = false
+					}
+				}
+			}
+		}
+		granules += block.Descriptor.LastGranule - block.Descriptor.FirstGranule + 1
+	}
+	if rowPos != nRows {
+		return ProjectedColumnSlice{}, 0, false, fmt.Errorf("collections: %d rows outside column %q blocks", nRows-rowPos, col.Definition.Name)
+	}
+
+	dst.Int64s = ints
+	dst.Float64s = flts
+	dst.Bools = bools
+	dst.Strings = strs
+	if field.Nullable {
+		if !allValid {
+			if err := chargeMem(int64(nRows)); err != nil {
+				return ProjectedColumnSlice{}, 0, false, err
+			}
+			dst.Valid = valid
+		}
+		if anyMiss {
+			if err := chargeMem(int64(nRows)); err != nil {
+				return ProjectedColumnSlice{}, 0, false, err
+			}
+			dst.Missing = missing
+		}
+	} else if valid != nil {
+		dst.Valid = valid
+	}
+	return dst, granules, true, nil
+}
+
+func applyRemapWithMem(slice ProjectedColumnSlice, remap []int, chargeMem func(int64) error) (ProjectedColumnSlice, error) {
+	if remap == nil {
+		return slice, nil
+	}
+	before := projectedColumnSliceApproxBytes(slice)
+	remapped := remapProjectedColumnSlice(slice, remap)
+	after := projectedColumnSliceApproxBytes(remapped)
+	if after > before {
+		if err := chargeMem(after - before); err != nil {
+			return ProjectedColumnSlice{}, err
+		}
+	}
+	return remapped, nil
+}
+
+func decodeTypedColumnSelectedRowsParallel(
+	ctx context.Context,
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	sortedRows []int,
+	remap []int,
+	blockCache *columnBlockCache,
+	partKey columnBlockPartKey,
+	cacheable bool,
+	colWorkers int,
+	cancelFlag *atomic.Bool,
+	chargeMem func(int64) error,
+) ([]ProjectedColumnSlice, int, error) {
+	if colWorkers <= 1 {
+		if !cacheable {
+			scanDst := make(map[string][]int64, len(names))
+			var scanColNames []string
+			cols, granules, err := decodeTypedColumnSelectedRows(part, names, fields, sortedRows, scanDst, &scanColNames, chargeMem)
+			if err != nil {
+				return nil, 0, err
+			}
+			if remap != nil {
+				for ci := range cols {
+					cols[ci], err = applyRemapWithMem(cols[ci], remap, chargeMem)
+					if err != nil {
+						return nil, 0, err
+					}
+				}
+			}
+			return cols, granules, nil
+		}
+
+		cols := make([]ProjectedColumnSlice, len(names))
+		var scratch typedColumnProjectedBatchScratch
+		var scanDst map[string][]int64
+		var scanColNames []string
+		maxGranules := 0
+		for ci, name := range names {
+			if cancelFlag.Load() || ctx.Err() != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+				return nil, 0, nil
+			}
+			if isBlockCacheableRowFetchColumn(part, name, fields[ci]) {
+				slice, g, handled, err := decodeSelectedColumnFromBlockCache(part, blockCache, partKey, name, fields[ci], sortedRows, &scratch, chargeMem)
+				if err != nil {
+					return nil, 0, err
+				}
+				if handled {
+					slice, err = applyRemapWithMem(slice, remap, chargeMem)
+					if err != nil {
+						return nil, 0, err
+					}
+					cols[ci] = slice
+					if g > maxGranules {
+						maxGranules = g
+					}
+					continue
+				}
+			}
+			if scanDst == nil {
+				scanDst = make(map[string][]int64, 4)
+			}
+			one, g, err := decodeTypedColumnSelectedRows(part, names[ci:ci+1], fields[ci:ci+1], sortedRows, scanDst, &scanColNames, chargeMem)
+			if err != nil {
+				return nil, 0, err
+			}
+			slice, err := applyRemapWithMem(one[0], remap, chargeMem)
+			if err != nil {
+				return nil, 0, err
+			}
+			cols[ci] = slice
+			if g > maxGranules {
+				maxGranules = g
+			}
+		}
+		if blockCache != nil {
+			blockCache.maybePruneUnusedInterners()
+		}
+		return cols, maxGranules, nil
+	}
+
+	cols := make([]ProjectedColumnSlice, len(names))
+	workerGranules := make([]int, colWorkers)
+	var (
+		nextCol atomic.Int64
+		colErr  error
+		errOnce sync.Once
+		wg      sync.WaitGroup
+	)
+	setColErr := func(e error) {
+		if e != nil {
+			errOnce.Do(func() {
+				colErr = e
+				cancelFlag.Store(true)
+			})
+		}
+	}
+
+	for w := 0; w < colWorkers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			var scratch typedColumnProjectedBatchScratch
+			var scanDst map[string][]int64
+			var scanColNames []string
+			localMaxG := 0
+			for {
+				if cancelFlag.Load() || ctx.Err() != nil {
+					if err := ctx.Err(); err != nil {
+						setColErr(err)
+					}
+					break
+				}
+				ci := int(nextCol.Add(1) - 1)
+				if ci >= len(names) {
+					break
+				}
+				name := names[ci]
+				field := fields[ci]
+				if cacheable && isBlockCacheableRowFetchColumn(part, name, field) {
+					slice, g, handled, err := decodeSelectedColumnFromBlockCache(part, blockCache, partKey, name, field, sortedRows, &scratch, chargeMem)
+					if err != nil {
+						setColErr(err)
+						break
+					}
+					if handled {
+						slice, err = applyRemapWithMem(slice, remap, chargeMem)
+						if err != nil {
+							setColErr(err)
+							break
+						}
+						cols[ci] = slice
+						if g > localMaxG {
+							localMaxG = g
+						}
+						continue
+					}
+				}
+				if scanDst == nil {
+					scanDst = make(map[string][]int64, 4)
+				}
+				one, g, err := decodeTypedColumnSelectedRows(part, names[ci:ci+1], fields[ci:ci+1], sortedRows, scanDst, &scanColNames, chargeMem)
+				if err != nil {
+					setColErr(err)
+					break
+				}
+				slice, err := applyRemapWithMem(one[0], remap, chargeMem)
+				if err != nil {
+					setColErr(err)
+					break
+				}
+				cols[ci] = slice
+				if g > localMaxG {
+					localMaxG = g
+				}
+			}
+			workerGranules[workerID] = localMaxG
+		}(w)
+	}
+	wg.Wait()
+	if cacheable && blockCache != nil {
+		blockCache.maybePruneUnusedInterners()
+	}
+	if colErr != nil {
+		return nil, 0, colErr
+	}
+	maxGranules := 0
+	for _, g := range workerGranules {
+		if g > maxGranules {
+			maxGranules = g
+		}
+	}
+	return cols, maxGranules, nil
 }
 
 func decodeTypedColumnSelectedRows(
@@ -473,7 +1095,7 @@ func decodeTypedColumnSelectedRows(
 
 			case ColumnStoreValueString:
 				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-					if len(col.DictionaryValuesByCode) > 0 {
+					if adapterColumnHasDictValues(col) {
 						rawCodes := scanned.Columns[col.Definition.Name]
 						if err := chargeMem(int64(len(rawCodes)) * 16); err != nil {
 							return nil, 0, err
@@ -481,25 +1103,22 @@ func decodeTypedColumnSelectedRows(
 						strs := make([]string, len(rawCodes))
 						var valid []bool
 						for r, code := range rawCodes {
-							if code >= 0 && int(code) < len(col.DictionaryValuesByCode) {
-								s := col.DictionaryValuesByCode[code]
+							if s, ok := adapterColumnDictValueAt(col, code); ok {
 								if err := chargeMem(int64(len(s))); err != nil {
 									return nil, 0, err
 								}
 								strs[r] = strings.Clone(s)
-							} else {
-								if valid == nil {
-									if err := chargeMem(int64(len(rawCodes))); err != nil {
-										return nil, 0, err
-									}
-									valid = make([]bool, len(rawCodes))
-									for k := 0; k < r; k++ {
-										valid[k] = true
-									}
+								if valid != nil {
+									valid[r] = true
 								}
-							}
-							if valid != nil && code >= 0 && int(code) < len(col.DictionaryValuesByCode) {
-								valid[r] = true
+							} else if valid == nil {
+								if err := chargeMem(int64(len(rawCodes))); err != nil {
+									return nil, 0, err
+								}
+								valid = make([]bool, len(rawCodes))
+								for k := 0; k < r; k++ {
+									valid[k] = true
+								}
 							}
 						}
 						dst.Strings = strs
@@ -743,7 +1362,7 @@ func decodeSelectedNullableInt64Column(
 		}
 		bools = make([]bool, nRows)
 	case ColumnStoreValueString:
-		if !field.Dictionary || len(col.DictionaryValuesByCode) == 0 {
+		if !field.Dictionary || !adapterColumnHasDictValues(col) {
 			return ProjectedColumnSlice{}, 0, false, nil
 		}
 		if err := chargeMem(int64(nRows) * 16); err != nil {
@@ -812,8 +1431,7 @@ func decodeSelectedNullableInt64Column(
 				valid[k] = true
 				bools[k] = raw != 0
 			case ColumnStoreValueString:
-				if raw >= 0 && int(raw) < len(col.DictionaryValuesByCode) {
-					s := col.DictionaryValuesByCode[raw]
+				if s, ok := adapterColumnDictValueAt(col, raw); ok {
 					if err := chargeMem(int64(len(s))); err != nil {
 						return ProjectedColumnSlice{}, 0, false, err
 					}

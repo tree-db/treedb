@@ -37,12 +37,30 @@ var dictStringTopKDisableSortedDict atomic.Bool
 // execColumnarLateTopN for BEFORE/AFTER A/B microbenchmarks and parity checks.
 var lateTopNOrderFirstDisable atomic.Bool
 
+// lateTopNProgressiveSeedDisable is a test/benchmark-only toggle that disables
+// W15A-2 progressive order-key-first Top-K seeding and SeedTopKBound in
+// execColumnarLateTopN for BEFORE/AFTER A/B microbenchmarks and parity checks.
+var lateTopNProgressiveSeedDisable atomic.Bool
+
 const (
-	topKLazyDictMemoSize  = 1024 // power of 2
-	topKLazyDictMemoMask  = topKLazyDictMemoSize - 1
-	topKLazyMaxSurviving  = 4096
-	topKLazyMaxPartMisses = 4096
+	topKLazyDictMemoSize       = 1024 // power of 2
+	topKLazyDictMemoMask       = topKLazyDictMemoSize - 1
+	topKLazyMaxSurviving       = 4096
+	topKLazyMaxPartMisses      = 4096
+	topKProgressiveMinDictLen  = 2048
+	topKProgressiveStage2Width = 1024
 )
+
+type topKSeedIntCand struct {
+	val int64
+	row int32
+}
+
+type topKProgressiveSeedScratch struct {
+	intHeap  []topKSeedIntCand
+	heapRows []int
+	visited  []uint64
+}
 
 type topKLazyDictMemoEntry struct {
 	stamp uint32
@@ -1239,8 +1257,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		workerKeys      = make([][]Value, workers)
 		workerMatch     = make([][]int, workers)
 		workerLUT       = make([][]uint8, workers)
-		workerPartLUTs  = make([]columnarPartLUTCache, workers)
-		workerLazyMemos [][]topKLazyDictPredMemo
+		workerPartLUTs    = make([]columnarPartLUTCache, workers)
+		workerLazyMemos   [][]topKLazyDictPredMemo
+		workerSeedScratch []topKProgressiveSeedScratch
 	)
 	defer func() {
 		for _, s := range workerScrat {
@@ -1333,6 +1352,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	}
 	if orderFirstPF != nil {
 		workerLazyMemos = make([][]topKLazyDictPredMemo, workers)
+		workerSeedScratch = make([]topKProgressiveSeedScratch, workers)
 	} else if len(phase1FastFilter) > 0 {
 		preFilter = buildColumnarPreFilterSpec(spec.phase1Cols, spec.phase1Filter, phase1FastFilter, cp.opts.NullSemantics, workers, true)
 	}
@@ -1361,6 +1381,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		OrderByZoneColumn:             orderByZoneCol,
 		OrderByZoneDesc:               orderByZoneDesc,
 		OrderByZoneNullsLast:          orderByZoneNullsLast,
+		SeedTopKBound:                 orderFirstPF != nil && topKBound != nil && orderByZoneCol != "" && !lateTopNProgressiveSeedDisable.Load(),
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 		ZeroCopyGranules:              useZeroCopyGranules,
@@ -1647,6 +1668,617 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 				}
 				if hasSurviving && len(surviving) == 0 {
 					return nil
+				}
+				// Progressive order-key-first candidate seeding when topKBound is not
+				// yet active on a batch with an expensive dictionary predicate
+				// (dictLen >= 2048): select the top W = max(64, 4*topKCap) rows by
+				// topKBoundCol, lazily evaluate dict predicates on ONLY those rows via
+				// topKLazyDictPredMemo, and publish topKBound as soon as topKCap rows
+				// match; expand W -> 1024 -> full fallback cleanly if < topKCap match
+				// or ties remain at the window boundary.
+				if !lateTopNProgressiveSeedDisable.Load() &&
+					!hasIntCutoff && !hasStrCutoff &&
+					(sortColInt64 || sortColDictStr) &&
+					validateDictFilterBatch(batch, phase1FastFilter, cp.opts.NullSemantics) {
+					pl := &workerPartLUTs[workerID]
+					samePartLUT := pl.valid && (batch.Generation != 0 || batch.PartID != 0) &&
+						pl.partIdx == batch.PartIdx && pl.gen == batch.Generation && pl.partID == batch.PartID
+					if samePartLUT && pl.impossible {
+						return nil
+					}
+					allDictLUTsCached := samePartLUT && len(pl.luts) == len(phase1FastFilter)
+					maxDictLen := 0
+					var activeIntIdxs [8]int
+					nActiveInt := 0
+					var activeDictIdxs [8]int
+					nActiveDict := 0
+					var overflowInt []int
+					var overflowDict []int
+					for pi := range phase1FastFilter {
+						p := &phase1FastFilter[pi]
+						if fastPredAlwaysTrue(batch, p, cp.opts.NullSemantics) {
+							continue
+						}
+						if isDictPredKind(p.kind) {
+							dLen := dictColumnLen(&batch.Columns[p.slotIdx])
+							if dLen > maxDictLen {
+								maxDictLen = dLen
+							}
+							if allDictLUTsCached && len(pl.luts[pi]) != dLen {
+								allDictLUTsCached = false
+							}
+							if nActiveDict < len(activeDictIdxs) {
+								activeDictIdxs[nActiveDict] = pi
+								nActiveDict++
+							} else {
+								overflowDict = append(overflowDict, pi)
+							}
+						} else if !preIntEval {
+							if nActiveInt < len(activeIntIdxs) {
+								activeIntIdxs[nActiveInt] = pi
+								nActiveInt++
+							} else {
+								overflowInt = append(overflowInt, pi)
+							}
+						}
+					}
+
+					if !allDictLUTsCached && maxDictLen >= topKProgressiveMinDictLen && (nActiveDict > 0 || len(overflowDict) > 0) {
+						memos := workerLazyMemos[workerID]
+						if len(memos) < len(phase1FastFilter) {
+							memos = make([]topKLazyDictPredMemo, len(phase1FastFilter))
+							workerLazyMemos[workerID] = memos
+						}
+						seedScratch := &workerSeedScratch[workerID]
+						vis := batch.Visible
+						hasDirectOrder := len(directOrderSlots) == len(spec.phase1OrderBy)
+
+						// rowWorse(a, b) reports whether row a is strictly worse than row b
+						// under topKBoundCol ordering (breaking ties deterministically by row index).
+						rowWorse := func(a, b int) bool {
+							if sortColInt64 {
+								if sortColNullable {
+									aNull := columnarRowIsNullOrMissing(sortCol, a)
+									bNull := columnarRowIsNullOrMissing(sortCol, b)
+									if aNull != bNull {
+										if spec.topKBoundNullsLast {
+											return aNull
+										}
+										return bNull
+									}
+									if aNull {
+										return a > b
+									}
+								}
+								av, bv := sortCol.Int64s[a], sortCol.Int64s[b]
+								if av != bv {
+									if sortColDesc {
+										return av < bv
+									}
+									return av > bv
+								}
+								return a > b
+							}
+							aCode := sortCol.DictCodes[a]
+							bCode := sortCol.DictCodes[b]
+							aNull := (sortColNullable && columnarRowIsNullOrMissing(sortCol, a)) || aCode < 0 || aCode >= sortColDictLen
+							bNull := (sortColNullable && columnarRowIsNullOrMissing(sortCol, b)) || bCode < 0 || bCode >= sortColDictLen
+							if aNull != bNull {
+								if spec.topKBoundNullsLast {
+									return aNull
+								}
+								return bNull
+							}
+							if aNull {
+								return a > b
+							}
+							if aCode != bCode {
+								if sortCol.DictSorted {
+									if sortColDesc {
+										return aCode < bCode
+									}
+									return aCode > bCode
+								}
+								cmp := bytes.Compare(dictColumnBytesAt(sortCol, int(aCode)), dictColumnBytesAt(sortCol, int(bCode)))
+								if cmp != 0 {
+									if sortColDesc {
+										return cmp < 0
+									}
+									return cmp > 0
+								}
+							}
+							return a > b
+						}
+
+						evalLazyRow := func(r int) error {
+							for j := 0; j < nActiveInt; j++ {
+								p := &phase1FastFilter[activeIntIdxs[j]]
+								col := &batch.Columns[p.slotIdx]
+								if (col.Valid != nil || col.Missing != nil) && columnarRowIsNullOrMissing(col, r) {
+									return nil
+								}
+								if !matchIntPredVal(col.Int64s[r], p) {
+									return nil
+								}
+							}
+							if len(overflowInt) > 0 {
+								for _, pi := range overflowInt {
+									p := &phase1FastFilter[pi]
+									col := &batch.Columns[p.slotIdx]
+									if (col.Valid != nil || col.Missing != nil) && columnarRowIsNullOrMissing(col, r) {
+										return nil
+									}
+									if !matchIntPredVal(col.Int64s[r], p) {
+										return nil
+									}
+								}
+							}
+							for j := 0; j < nActiveDict; j++ {
+								pi := activeDictIdxs[j]
+								p := &phase1FastFilter[pi]
+								col := &batch.Columns[p.slotIdx]
+								if (col.Valid != nil || col.Missing != nil) && columnarRowIsNullOrMissing(col, r) {
+									return nil
+								}
+								dLen := dictColumnLen(col)
+								if !memos[pi].eval(batch, col, p, col.DictCodes[r], dLen) {
+									return nil
+								}
+							}
+							if len(overflowDict) > 0 {
+								for _, pi := range overflowDict {
+									p := &phase1FastFilter[pi]
+									col := &batch.Columns[p.slotIdx]
+									if (col.Valid != nil || col.Missing != nil) && columnarRowIsNullOrMissing(col, r) {
+										return nil
+									}
+									dLen := dictColumnLen(col)
+									if !memos[pi].eval(batch, col, p, col.DictCodes[r], dLen) {
+										return nil
+									}
+								}
+							}
+							if hasDirectOrder {
+								return considerDirectRow(r, physRowFor(r))
+							}
+							fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
+							return considerRow(r, physRowFor(r))
+						}
+
+						heapPush := func(h []int, r, maxW int) []int {
+							if len(h) < maxW {
+								h = append(h, r)
+								idx := len(h) - 1
+								for idx > 0 {
+									parent := (idx - 1) >> 1
+									if !rowWorse(h[idx], h[parent]) {
+										break
+									}
+									h[parent], h[idx] = h[idx], h[parent]
+									idx = parent
+								}
+								return h
+							}
+							if !rowWorse(h[0], r) {
+								return h
+							}
+							h[0] = r
+							n := len(h)
+							idx := 0
+							for {
+								left := (idx << 1) + 1
+								if left >= n {
+									break
+								}
+								worst := left
+								right := left + 1
+								if right < n && rowWorse(h[right], h[left]) {
+									worst = right
+								}
+								if !rowWorse(h[worst], h[idx]) {
+									break
+								}
+								h[idx], h[worst] = h[worst], h[idx]
+								idx = worst
+							}
+							return h
+						}
+
+						w1 := 4 * topKCap
+						if w1 < 64 {
+							w1 = 64
+						}
+						var stages [2]int
+						nStages := 1
+						stages[0] = w1
+						if w1 < topKProgressiveStage2Width {
+							stages[1] = topKProgressiveStage2Width
+							nStages = 2
+						}
+
+						visitedReady := false
+						var visited []uint64
+						ensureVisited := func() {
+							if visitedReady {
+								return
+							}
+							words := (batch.Rows + 63) >> 6
+							if cap(seedScratch.visited) < words {
+								seedScratch.visited = make([]uint64, words)
+							} else {
+								seedScratch.visited = seedScratch.visited[:words]
+								clear(seedScratch.visited)
+							}
+							visited = seedScratch.visited
+							visitedReady = true
+						}
+
+						for st := 0; st < nStages; st++ {
+							w := stages[st]
+							var windowWorstRow int
+							var exhausted bool
+							var selectedRows []int
+
+							// Fast path for non-nullable int64 sort columns: store (val, row)
+							// inline in a flat slice with zero closure calls and L1-local sifts.
+							if sortColInt64 && !sortColNullable {
+								vals := sortCol.Int64s
+								ih := seedScratch.intHeap[:0]
+								totalUnvisited := 0
+								pushIntCand := func(r int) {
+									v := vals[r]
+									if len(ih) < w {
+										ih = append(ih, topKSeedIntCand{val: v, row: int32(r)})
+										idx := len(ih) - 1
+										if sortColDesc {
+											for idx > 0 {
+												p := (idx - 1) >> 1
+												if ih[idx].val > ih[p].val || (ih[idx].val == ih[p].val && ih[idx].row <= ih[p].row) {
+													break
+												}
+												ih[p], ih[idx] = ih[idx], ih[p]
+												idx = p
+											}
+										} else {
+											for idx > 0 {
+												p := (idx - 1) >> 1
+												if ih[idx].val < ih[p].val || (ih[idx].val == ih[p].val && ih[idx].row <= ih[p].row) {
+													break
+												}
+												ih[p], ih[idx] = ih[idx], ih[p]
+												idx = p
+											}
+										}
+										return
+									}
+									top := ih[0]
+									if sortColDesc {
+										if v < top.val || (v == top.val && int32(r) >= top.row) {
+											return
+										}
+										ih[0] = topKSeedIntCand{val: v, row: int32(r)}
+										n := len(ih)
+										idx := 0
+										for {
+											l := (idx << 1) + 1
+											if l >= n {
+												break
+											}
+											worst := l
+											if rt := l + 1; rt < n && (ih[rt].val < ih[l].val || (ih[rt].val == ih[l].val && ih[rt].row > ih[l].row)) {
+												worst = rt
+											}
+											if ih[worst].val > ih[idx].val || (ih[worst].val == ih[idx].val && ih[worst].row <= ih[idx].row) {
+												break
+											}
+											ih[idx], ih[worst] = ih[worst], ih[idx]
+											idx = worst
+										}
+									} else {
+										if v > top.val || (v == top.val && int32(r) >= top.row) {
+											return
+										}
+										ih[0] = topKSeedIntCand{val: v, row: int32(r)}
+										n := len(ih)
+										idx := 0
+										for {
+											l := (idx << 1) + 1
+											if l >= n {
+												break
+											}
+											worst := l
+											if rt := l + 1; rt < n && (ih[rt].val > ih[l].val || (ih[rt].val == ih[l].val && ih[rt].row > ih[l].row)) {
+												worst = rt
+											}
+											if ih[worst].val < ih[idx].val || (ih[worst].val == ih[idx].val && ih[worst].row <= ih[idx].row) {
+												break
+											}
+											ih[idx], ih[worst] = ih[worst], ih[idx]
+											idx = worst
+										}
+									}
+								}
+								if hasSurviving {
+									for _, r := range surviving {
+										if visitedReady && (visited[r>>6]&(uint64(1)<<uint(r&63))) != 0 {
+											continue
+										}
+										if hasIntCutoff && ((sortColDesc && vals[r] < intCutoff) || (!sortColDesc && vals[r] > intCutoff)) {
+											continue
+										}
+										totalUnvisited++
+										pushIntCand(r)
+									}
+								} else {
+									for r := 0; r < batch.Rows; r++ {
+										if vis != nil && !vis[r] {
+											continue
+										}
+										if visitedReady && (visited[r>>6]&(uint64(1)<<uint(r&63))) != 0 {
+											continue
+										}
+										if hasIntCutoff && ((sortColDesc && vals[r] < intCutoff) || (!sortColDesc && vals[r] > intCutoff)) {
+											continue
+										}
+										totalUnvisited++
+										pushIntCand(r)
+									}
+								}
+								seedScratch.intHeap = ih
+								if len(ih) == 0 {
+									return nil
+								}
+								windowWorstRow = int(ih[0].row)
+								exhausted = totalUnvisited <= w
+
+								// Sort best-first in place (heapsort extraction: pop worst to end).
+								n := len(ih)
+								for end := n - 1; end > 0; end-- {
+									ih[0], ih[end] = ih[end], ih[0]
+									idx := 0
+									if sortColDesc {
+										for {
+											l := (idx << 1) + 1
+											if l >= end {
+												break
+											}
+											worst := l
+											if rt := l + 1; rt < end && (ih[rt].val < ih[l].val || (ih[rt].val == ih[l].val && ih[rt].row > ih[l].row)) {
+												worst = rt
+											}
+											if ih[worst].val > ih[idx].val || (ih[worst].val == ih[idx].val && ih[worst].row <= ih[idx].row) {
+												break
+											}
+											ih[idx], ih[worst] = ih[worst], ih[idx]
+											idx = worst
+										}
+									} else {
+										for {
+											l := (idx << 1) + 1
+											if l >= end {
+												break
+											}
+											worst := l
+											if rt := l + 1; rt < end && (ih[rt].val > ih[l].val || (ih[rt].val == ih[l].val && ih[rt].row > ih[l].row)) {
+												worst = rt
+											}
+											if ih[worst].val < ih[idx].val || (ih[worst].val == ih[idx].val && ih[worst].row <= ih[idx].row) {
+												break
+											}
+											ih[idx], ih[worst] = ih[worst], ih[idx]
+											idx = worst
+										}
+									}
+								}
+								if !exhausted {
+									ensureVisited()
+								}
+								for i := range ih {
+									r := int(ih[i].row)
+									if i&255 == 0 {
+										if err := ctx.Err(); err != nil {
+											return recordFatal(err)
+										}
+										refreshLocalBound()
+									}
+									if !exhausted {
+										visited[r>>6] |= uint64(1) << uint(r&63)
+									}
+									if directBoundRejectsRow(r) {
+										break
+									}
+									if err := evalLazyRow(r); err != nil {
+										return err
+									}
+								}
+							} else {
+								h := seedScratch.heapRows[:0]
+								totalUnvisited := 0
+								if hasSurviving {
+									for _, r := range surviving {
+										if visitedReady && (visited[r>>6]&(uint64(1)<<uint(r&63))) != 0 {
+											continue
+										}
+										if directBoundRejectsRow(r) {
+											continue
+										}
+										totalUnvisited++
+										h = heapPush(h, r, w)
+									}
+								} else {
+									for r := 0; r < batch.Rows; r++ {
+										if vis != nil && !vis[r] {
+											continue
+										}
+										if visitedReady && (visited[r>>6]&(uint64(1)<<uint(r&63))) != 0 {
+											continue
+										}
+										if directBoundRejectsRow(r) {
+											continue
+										}
+										totalUnvisited++
+										h = heapPush(h, r, w)
+									}
+								}
+								seedScratch.heapRows = h
+								if len(h) == 0 {
+									return nil
+								}
+								windowWorstRow = h[0]
+								exhausted = totalUnvisited <= w
+								selectedRows = h
+
+								// Sort selected window best-first so localHeap fills with the
+								// tightest cutoff immediately.
+								sort.Slice(selectedRows, func(i, j int) bool {
+									return rowWorse(selectedRows[j], selectedRows[i])
+								})
+								if !exhausted {
+									ensureVisited()
+								}
+								for i, r := range selectedRows {
+									if i&255 == 0 {
+										if err := ctx.Err(); err != nil {
+											return recordFatal(err)
+										}
+										refreshLocalBound()
+									}
+									if !exhausted {
+										visited[r>>6] |= uint64(1) << uint(r&63)
+									}
+									if directBoundRejectsRow(r) {
+										break
+									}
+									if err := evalLazyRow(r); err != nil {
+										return err
+									}
+								}
+							}
+							if exhausted {
+								return nil
+							}
+							refreshLocalBound()
+							if (hasIntCutoff || hasStrCutoff) && directBoundRejectsRow(windowWorstRow) {
+								// Every unselected row in batch is >= windowWorstRow (ASC) or
+								// <= windowWorstRow (DESC), hence strictly worse than the active cutoff.
+								return nil
+							}
+						}
+
+						// Stage 3 fallback: if topKBound is now active, evaluate only the
+						// remaining unvisited rows not rejected by directBoundRejectsRow.
+						if hasIntCutoff || hasStrCutoff {
+							rem := workerMatch[workerID][:0]
+							if hasSurviving {
+								for _, r := range surviving {
+									if visitedReady && (visited[r>>6]&(uint64(1)<<uint(r&63))) != 0 {
+										continue
+									}
+									if !directBoundRejectsRow(r) {
+										rem = append(rem, r)
+									}
+								}
+							} else {
+								for r := 0; r < batch.Rows; r++ {
+									if vis != nil && !vis[r] {
+										continue
+									}
+									if visitedReady && (visited[r>>6]&(uint64(1)<<uint(r&63))) != 0 {
+										continue
+									}
+									if !directBoundRejectsRow(r) {
+										rem = append(rem, r)
+									}
+								}
+							}
+							workerMatch[workerID] = rem[:0]
+							if len(rem) == 0 {
+								return nil
+							}
+							if len(rem) < topKLazyMaxSurviving && (len(rem) < maxDictLen/16 || len(rem) <= 64) {
+								for i, r := range rem {
+									if i&255 == 0 {
+										if err := ctx.Err(); err != nil {
+											return recordFatal(err)
+										}
+										refreshLocalBound()
+									}
+									if directBoundRejectsRow(r) {
+										continue
+									}
+									if err := evalLazyRow(r); err != nil {
+										return err
+									}
+								}
+								return nil
+							}
+						}
+
+						// Full fallback: build/reuse part-cached LUT and scan unvisited rows.
+						luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, phase1FastFilter, cp.opts.NullSemantics)
+						if valid {
+							if impossible {
+								return nil
+							}
+							if allTrue {
+								for r := 0; r < batch.Rows; r++ {
+									if r&1023 == 0 {
+										if err := ctx.Err(); err != nil {
+											return recordFatal(err)
+										}
+										refreshLocalBound()
+									}
+									if vis != nil && !vis[r] {
+										continue
+									}
+									if visitedReady && (visited[r>>6]&(uint64(1)<<uint(r&63))) != 0 {
+										continue
+									}
+									if directBoundRejectsRow(r) {
+										continue
+									}
+									if hasDirectOrder {
+										if err := considerDirectRow(r, physRowFor(r)); err != nil {
+											return err
+										}
+									} else {
+										fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
+										if err := considerRow(r, physRowFor(r)); err != nil {
+											return err
+										}
+									}
+								}
+								return nil
+							}
+							matched := evalColumnarDictFilterMaskWithLUTs(batch, phase1FastFilter, luts, order, workerMatch[workerID][:0])
+							workerMatch[workerID] = matched[:0]
+							for i, r := range matched {
+								if i&1023 == 0 {
+									if err := ctx.Err(); err != nil {
+										return recordFatal(err)
+									}
+									refreshLocalBound()
+								}
+								if visitedReady && (visited[r>>6]&(uint64(1)<<uint(r&63))) != 0 {
+									continue
+								}
+								if directBoundRejectsRow(r) {
+									continue
+								}
+								if hasDirectOrder {
+									if err := considerDirectRow(r, physRowFor(r)); err != nil {
+										return err
+									}
+								} else {
+									fillTupleFromColumnBatch(scratch.Tuple[:numPhase1], batch.Columns, r)
+									if err := considerRow(r, physRowFor(r)); err != nil {
+										return err
+									}
+								}
+							}
+							return nil
+						}
+					}
 				}
 				if hasSurviving && validateDictFilterBatch(batch, phase1FastFilter, cp.opts.NullSemantics) {
 					pl := &workerPartLUTs[workerID]
@@ -2182,10 +2814,16 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		}
 		var fetchStats collections.ColumnarRowFetchStats
 		var fErr error
-		fetchedBatches, fetchStats, fErr = cp.col.FetchProjectedColumnRows(ctx, spec.phase2Cols, partReqs, collections.ColumnarRowFetchOptions{
+		fetchOpts := collections.ColumnarRowFetchOptions{
 			ReadIntegrity:  collections.ColumnAssetReadIntegrityCachedVerify,
 			MaxMemoryBytes: fetchMaxMem,
-		})
+			Workers:        workers,
+		}
+		if lateTopNProgressiveSeedDisable.Load() {
+			fetchOpts.ReadIntegrity = collections.ColumnAssetReadIntegrityVerify
+			fetchOpts.Workers = 1
+		}
+		fetchedBatches, fetchStats, fErr = cp.col.FetchProjectedColumnRows(ctx, spec.phase2Cols, partReqs, fetchOpts)
 		if fErr != nil {
 			if errors.Is(fErr, collections.ErrColumnRowFetchMemoryLimitExceeded) {
 				return nil, ErrMemoryLimitExceeded

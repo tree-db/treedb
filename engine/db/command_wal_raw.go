@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"path/filepath"
 	"sort"
@@ -2236,7 +2237,22 @@ func (db *DB) FinalizeRawKVEntryScanForCachedPublication(prepare func() error, f
 // AppendRawKVCommandWALOrderedEntryScanWithHintPreparedFinalizedAndModeMeasured
 // reports the same phases as the prepared path while preserving its finalizer.
 func (db *DB) AppendRawKVCommandWALOrderedEntryScanWithHintPreparedFinalizedAndModeMeasured(prepare func() error, finalize RawKVCommandWALFinalize, scanEntries func(func(batchpkg.Entry) error) error, opHint int, mode RawKVCommandWALAppendMode) (uint64, CommandWALRequestTiming, error) {
-	return db.appendRawKVCommandWALOrderedEntryScanWithHintPreparedFinalized(prepare, finalize, scanEntries, opHint, mode, true, nil)
+	return db.appendRawKVCommandWALOrderedEntryScanOrDirectEntries(prepare, finalize, nil, scanEntries, opHint, mode, true, nil)
+}
+
+// AppendRawKVCommandWALOrderedEntryScanOrDirectEntriesWithHintPreparedFinalizedAndMode
+// uses a flat zero-closure inline encoder when entriesFn exposes contiguous
+// non-pointer Put/Delete entries and finalize is nil, falling back to the
+// canonical entry-scan path otherwise.
+func (db *DB) AppendRawKVCommandWALOrderedEntryScanOrDirectEntriesWithHintPreparedFinalizedAndMode(prepare func() error, finalize RawKVCommandWALFinalize, entriesFn func() ([]batchpkg.Entry, bool), scanEntries func(func(batchpkg.Entry) error) error, opHint int, mode RawKVCommandWALAppendMode) (uint64, error) {
+	lsn, _, err := db.appendRawKVCommandWALOrderedEntryScanOrDirectEntries(prepare, finalize, entriesFn, scanEntries, opHint, mode, false, nil)
+	return lsn, err
+}
+
+// AppendRawKVCommandWALOrderedEntryScanOrDirectEntriesWithHintPreparedFinalizedAndModeMeasured
+// is the measured counterpart to AppendRawKVCommandWALOrderedEntryScanOrDirectEntriesWithHintPreparedFinalizedAndMode.
+func (db *DB) AppendRawKVCommandWALOrderedEntryScanOrDirectEntriesWithHintPreparedFinalizedAndModeMeasured(prepare func() error, finalize RawKVCommandWALFinalize, entriesFn func() ([]batchpkg.Entry, bool), scanEntries func(func(batchpkg.Entry) error) error, opHint int, mode RawKVCommandWALAppendMode) (uint64, CommandWALRequestTiming, error) {
+	return db.appendRawKVCommandWALOrderedEntryScanOrDirectEntries(prepare, finalize, entriesFn, scanEntries, opHint, mode, true, nil)
 }
 
 // AppendRawKVCommandWALOrderedEntryScanWithHintPreparedMeasured is the
@@ -2260,6 +2276,119 @@ func (db *DB) appendRawKVCommandWALOrderedEntryScanWithHintPrepared(prepare func
 }
 
 func (db *DB) appendRawKVCommandWALOrderedEntryScanWithHintPreparedFinalized(prepare func() error, finalize RawKVCommandWALFinalize, scanEntries func(func(batchpkg.Entry) error) error, opHint int, mode RawKVCommandWALAppendMode, measured bool, guard *CommandWALStagingGuardV1) (uint64, CommandWALRequestTiming, error) {
+	return db.appendRawKVCommandWALOrderedEntryScanOrDirectEntries(prepare, finalize, nil, scanEntries, opHint, mode, measured, guard)
+}
+
+// tryEncodeDirectInlineRawKVEntries encodes a contiguous slice of inline
+// OpPut/OpDelete batch entries directly into a canonical RawKVBatch payload
+// without Replay closure dispatch or RawKVOperation copies. Returns ok=false on
+// any external RID pointer, OpDeleteRange, nil key/value, or uint32 overflow so
+// the caller falls back to the canonical entry-scan path.
+func tryEncodeDirectInlineRawKVEntries(entries []batchpkg.Entry) (pooledBuf []byte, payload []byte, maxRev page.EntryRevision, ok bool) {
+	if len(entries) == 0 || uint64(len(entries)) > math.MaxUint32 {
+		return nil, nil, 0, false
+	}
+	var (
+		hasRev       bool
+		totalKVBytes uint64
+	)
+	for i := range entries {
+		e := &entries[i]
+		switch e.Type {
+		case batchpkg.OpPut:
+			if e.IsPtr || e.Key == nil || e.Value == nil || uint64(len(e.Key)) > math.MaxUint32 || uint64(len(e.Value)) > math.MaxUint32 {
+				return nil, nil, 0, false
+			}
+			if e.Revision != page.LegacyEntryRevision {
+				hasRev = true
+				if e.Revision > maxRev {
+					maxRev = e.Revision
+				}
+			}
+			totalKVBytes += uint64(len(e.Key)) + uint64(len(e.Value))
+		case batchpkg.OpDelete:
+			if e.Key == nil || uint64(len(e.Key)) > math.MaxUint32 {
+				return nil, nil, 0, false
+			}
+			if e.Revision != page.LegacyEntryRevision {
+				hasRev = true
+				if e.Revision > maxRev {
+					maxRev = e.Revision
+				}
+			}
+			totalKVBytes += uint64(len(e.Key))
+		default:
+			return nil, nil, 0, false
+		}
+	}
+	headerSize := uint64(commitlog.RawKVOpHeaderSize)
+	if hasRev {
+		headerSize = uint64(commitlog.RawKVOpRevisionHeaderSize)
+	}
+	payloadLen := uint64(commitlog.RawKVBatchHeaderSize) + uint64(len(entries))*headerSize + totalKVBytes
+	maxInt := uint64(int(^uint(0) >> 1))
+	if payloadLen < totalKVBytes || payloadLen > math.MaxUint32 || payloadLen > maxInt {
+		return nil, nil, 0, false
+	}
+	n := int(payloadLen)
+	pooledBuf = acquireRawKVDirectPayloadBuf(n)
+	var dst []byte
+	if cap(pooledBuf) < n {
+		pooledBuf = nil
+		dst = make([]byte, n)
+	} else {
+		dst = pooledBuf[:n]
+	}
+	if hasRev {
+		binary.LittleEndian.PutUint16(dst[0:2], commitlog.RawKVBatchPayloadVersionWithRevisions)
+	} else {
+		binary.LittleEndian.PutUint16(dst[0:2], commitlog.RawKVBatchPayloadVersion)
+	}
+	binary.LittleEndian.PutUint32(dst[2:6], uint32(len(entries)))
+	off := commitlog.RawKVBatchHeaderSize
+	if hasRev {
+		for i := range entries {
+			e := &entries[i]
+			if e.Type == batchpkg.OpPut {
+				dst[off] = byte(commitlog.RawKVOpSet)
+				binary.LittleEndian.PutUint32(dst[off+1:off+5], uint32(len(e.Key)))
+				binary.LittleEndian.PutUint32(dst[off+5:off+9], uint32(len(e.Value)))
+				binary.LittleEndian.PutUint64(dst[off+9:off+17], uint64(e.Revision))
+				off += commitlog.RawKVOpRevisionHeaderSize
+				off += copy(dst[off:], e.Key)
+				off += copy(dst[off:], e.Value)
+			} else {
+				dst[off] = byte(commitlog.RawKVOpDelete)
+				binary.LittleEndian.PutUint32(dst[off+1:off+5], uint32(len(e.Key)))
+				binary.LittleEndian.PutUint32(dst[off+5:off+9], 0)
+				binary.LittleEndian.PutUint64(dst[off+9:off+17], uint64(e.Revision))
+				off += commitlog.RawKVOpRevisionHeaderSize
+				off += copy(dst[off:], e.Key)
+			}
+		}
+	} else {
+		for i := range entries {
+			e := &entries[i]
+			if e.Type == batchpkg.OpPut {
+				dst[off] = byte(commitlog.RawKVOpSet)
+				binary.LittleEndian.PutUint32(dst[off+1:off+5], uint32(len(e.Key)))
+				binary.LittleEndian.PutUint32(dst[off+5:off+9], uint32(len(e.Value)))
+				off += commitlog.RawKVOpHeaderSize
+				off += copy(dst[off:], e.Key)
+				off += copy(dst[off:], e.Value)
+			} else {
+				dst[off] = byte(commitlog.RawKVOpDelete)
+				binary.LittleEndian.PutUint32(dst[off+1:off+5], uint32(len(e.Key)))
+				binary.LittleEndian.PutUint32(dst[off+5:off+9], 0)
+				off += commitlog.RawKVOpHeaderSize
+				off += copy(dst[off:], e.Key)
+			}
+		}
+	}
+	return pooledBuf, dst, maxRev, true
+}
+
+func (db *DB) appendRawKVCommandWALOrderedEntryScanOrDirectEntries(prepare func() error, finalize RawKVCommandWALFinalize, entriesFn func() ([]batchpkg.Entry, bool), scanEntries func(func(batchpkg.Entry) error) error, opHint int, mode RawKVCommandWALAppendMode, measured bool, guard *CommandWALStagingGuardV1) (uint64, CommandWALRequestTiming, error) {
 	var timing CommandWALRequestTiming
 	if db == nil || !db.commandWAL {
 		return 0, timing, nil
@@ -2314,6 +2443,41 @@ func (db *DB) appendRawKVCommandWALOrderedEntryScanWithHintPreparedFinalized(pre
 			timing.BackendIntentPlanningSerialization += time.Since(planningStart)
 		}
 		return 0, timing, err
+	}
+	if finalize == nil && entriesFn != nil {
+		if entries, ok := entriesFn(); ok {
+			if pooledBuf, payload, maxRev, encoded := tryEncodeDirectInlineRawKVEntries(entries); encoded {
+				if pooledBuf != nil {
+					defer releaseRawKVDirectPayloadBuf(pooledBuf)
+				}
+				if measured {
+					timing.BackendIntentPlanningSerialization += time.Since(planningStart)
+				}
+				intent := commandWALBatchIntent{
+					kind:                  commitlog.CommandKindRawKVBatch,
+					scope:                 commitlog.CommandScopeRawKV,
+					payloadFormat:         commitlog.PayloadFormatRawKVBatchV1,
+					payload:               payload,
+					trustedPayload:        true,
+					trustedNoExternalRIDs: true,
+					statsPath:             commandWALAppendStatsEntryScan,
+					statsPathSet:          true,
+					maxEntryRevision:      maxRev,
+					capturedDurable:       mode == RawKVCommandWALAppendCapturedDurable,
+					durableLaneHint:       mode.durableLaneHint(),
+				}
+				if guard != nil {
+					intent.privateCOWOwner = guard.privateCOWOwnerFor(db)
+				}
+				lsn, err := db.appendCommandWALIntentWithTiming(&intent, mode.sync(), func() *CommandWALRequestTiming {
+					if measured {
+						return &timing
+					}
+					return nil
+				}())
+				return lsn, timing, err
+			}
+		}
 	}
 	intent, err := db.newRawKVCommandWALIntentFromEntryScanWithHint(scanEntries, opHint, mode.allowsMaterializedRID())
 	if measured {

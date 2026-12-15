@@ -3,11 +3,53 @@ package caching
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
+	"strconv"
+	"strings"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/valuelog"
 )
+
+const (
+	envVlogAppendLanes               = "TREEDB_VLOG_APPEND_LANES"
+	maxNativeRootValueLogAppendLanes = 16
+)
+
+func parseNativeRootValueLogAppendLanesOverride(raw string) int {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if n > maxNativeRootValueLogAppendLanes {
+		return maxNativeRootValueLogAppendLanes
+	}
+	return n
+}
+
+func envNativeRootValueLogAppendLanesOverride() int {
+	v, ok := os.LookupEnv(envVlogAppendLanes)
+	if !ok {
+		return 0
+	}
+	return parseNativeRootValueLogAppendLanesOverride(v)
+}
+
+func (db *DB) resolveNativeRootValueLogAppendWidth() int {
+	if db != nil && db.valueLogAppendLanesOverride > 0 {
+		w := db.valueLogAppendLanesOverride
+		if w > maxNativeRootValueLogAppendLanes {
+			return maxNativeRootValueLogAppendLanes
+		}
+		return w
+	}
+	return nativeRootValueLogAppendWidth(db.journalLanesPhysicalCores, db.journalLanesGOMAXPROCS)
+}
 
 func nativeRootValueLogAppendWidth(physicalCores, gomaxprocs int) int {
 	parallelism := physicalCores
@@ -32,7 +74,7 @@ func nativeRootValueLogAppendWidth(physicalCores, gomaxprocs int) int {
 }
 
 func (db *DB) initNativeRootValueLogAppendLanes() {
-	db.initNativeRootValueLogAppendLanesWithWidth(nativeRootValueLogAppendWidth(db.journalLanesPhysicalCores, db.journalLanesGOMAXPROCS))
+	db.initNativeRootValueLogAppendLanesWithWidth(db.resolveNativeRootValueLogAppendWidth())
 }
 
 func (db *DB) initNativeRootValueLogAppendLanesWithWidth(width int) {
@@ -56,6 +98,9 @@ func (db *DB) initNativeRootValueLogAppendLanesWithWidth(width int) {
 	canonical := db.nativeRootValueLogAppendLanes[0]
 	if width < 1 {
 		width = 1
+	}
+	if width > maxNativeRootValueLogAppendLanes {
+		width = maxNativeRootValueLogAppendLanes
 	}
 	db.nativeRootValueLogAppendShared = width > 1
 	db.nativeRootValueLogAppendSeq.Store(uint32(canonical.vlogSeq))

@@ -4,9 +4,9 @@ import (
 	"encoding/binary"
 	"errors"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/limits"
-	"treedb.dev/engine/page"
 )
 
 const (
@@ -280,6 +280,7 @@ func (w *Writer) AppendRawFramesWritevInto(records []Record, k int, dst []page.V
 		w.size += int64(queuedBytes)
 		w.writtenFileBytes += int64(queuedBytes)
 		w.notifyFlushedFileSize(w.writtenFileBytes)
+		w.maybeHintAsyncWriteback(false)
 		iovs = iovs[:0]
 		meta = meta[:0]
 		queuedBytes = 0

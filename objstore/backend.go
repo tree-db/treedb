@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 var (
@@ -167,36 +167,51 @@ func (b *HTTPBackend) Delete(ctx context.Context, key string) error {
 	return fmt.Errorf("objstore: DELETE %q failed with status %d", key, resp.StatusCode)
 }
 
+// getWithETagBackend is an internal interface implemented by backends that can
+// return an object's bytes and ETag coherently from a single read operation.
+type getWithETagBackend interface {
+	getWithETag(ctx context.Context, key string) (data []byte, etag string, err error)
+}
+
 // Get downloads the full object at key.
 func (b *HTTPBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	data, _, err := b.getWithETag(ctx, key)
+	return data, err
+}
+
+func (b *HTTPBackend) getWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	u, err := b.resolveURL(key)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	b.applyHeaders(req)
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := b.httpClient().Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, key)
+		return nil, "", fmt.Errorf("%w: %s", ErrNotFound, key)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("objstore: GET %q failed with status %d", key, resp.StatusCode)
+		return nil, "", fmt.Errorf("objstore: GET %q failed with status %d", key, resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, normalizeETag(resp.Header.Get("ETag")), nil
 }
 
 // Stat queries object size and ETag via HTTP HEAD.
@@ -258,6 +273,9 @@ func (b *HTTPBackend) GetRangeVerified(ctx context.Context, key string, offset, 
 	u, err := b.resolveURL(key)
 	if err != nil {
 		return RangeResponse{}, err
+	}
+	if length-1 > math.MaxInt64-offset {
+		return RangeResponse{}, fmt.Errorf("objstore: range overflow offset=%d length=%d", offset, length)
 	}
 	end := offset + length - 1
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -371,14 +389,12 @@ type fsETagCacheEntry struct {
 	etag string
 }
 
-const (
-	maxFSETagCacheEntries = 65536
-	fsCASLockFileName     = ".objstore-cas.lock"
-	fsCASLockStaleAfter   = 60 * time.Second
-)
+const maxFSETagCacheEntries = 65536
+
+var errFSNonRegular = errors.New("objstore: non-regular file")
 
 type fsRootLockEntry struct {
-	mu   sync.Mutex
+	sem  chan struct{}
 	refs int
 }
 
@@ -388,7 +404,7 @@ var (
 )
 
 func canonicalFSRoot(root string) string {
-	cleaned := filepath.Clean(strings.TrimSpace(root))
+	cleaned := filepath.Clean(root)
 	if abs, err := filepath.Abs(cleaned); err == nil {
 		cleaned = abs
 	}
@@ -398,19 +414,27 @@ func canonicalFSRoot(root string) string {
 	return cleaned
 }
 
-func acquireFSRootMutex(canonRoot string) func() {
+func fsProcessLockPath(canonRoot string) string {
+	sum := sha256.Sum256([]byte(canonRoot))
+	return filepath.Join(os.TempDir(), "treedb-objstore-fs-"+hex.EncodeToString(sum[:16])+".lock")
+}
+
+func acquireFSRootLock(ctx context.Context, canonRoot string) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	fsRootLocksMu.Lock()
 	entry := fsRootLocks[canonRoot]
 	if entry == nil {
-		entry = &fsRootLockEntry{}
+		entry = &fsRootLockEntry{sem: make(chan struct{}, 1)}
 		fsRootLocks[canonRoot] = entry
 	}
 	entry.refs++
 	fsRootLocksMu.Unlock()
 
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
+	releaseRef := func() {
 		fsRootLocksMu.Lock()
 		entry.refs--
 		if entry.refs == 0 && fsRootLocks[canonRoot] == entry {
@@ -418,71 +442,60 @@ func acquireFSRootMutex(canonRoot string) func() {
 		}
 		fsRootLocksMu.Unlock()
 	}
+
+	if ctx == nil {
+		entry.sem <- struct{}{}
+	} else {
+		select {
+		case entry.sem <- struct{}{}:
+		case <-ctx.Done():
+			releaseRef()
+			return nil, ctx.Err()
+		}
+	}
+	return func() {
+		<-entry.sem
+		releaseRef()
+	}, nil
 }
 
 // lockRootForMutation serializes all FSBackend mutations sharing the same
-// canonical root both in-process (across independent FSBackend instances via
-// fsRootLocks) and cross-process (via an atomic exclusive lockfile in Root).
-// Callers must invoke the returned unlock function via defer.
+// canonical root both in-process (context-aware across independent FSBackend
+// instances via fsRootLocks) and cross-process (via acquireFSProcessLock, using
+// OS kernel flock(2) on an external temp-dir lockfile on Unix and an
+// ownership-verified heartbeated lockfile elsewhere). Callers must invoke the
+// returned unlock function via defer.
 func (b *FSBackend) lockRootForMutation(ctx context.Context) (func(), error) {
 	if b == nil || strings.TrimSpace(b.Root) == "" {
 		return nil, errors.New("objstore: FSBackend root is empty")
 	}
-	root := filepath.Clean(strings.TrimSpace(b.Root))
+	root := filepath.Clean(b.Root)
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, err
 	}
 	canonRoot := canonicalFSRoot(root)
-	unlockMem := acquireFSRootMutex(canonRoot)
-
-	lockPath := filepath.Join(canonRoot, fsCASLockFileName)
-	backoff := time.Millisecond
-	for {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				unlockMem()
-				return nil, err
-			}
-		}
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-			_ = f.Close()
-			return func() {
-				_ = os.Remove(lockPath)
-				unlockMem()
-			}, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			unlockMem()
-			return nil, fmt.Errorf("objstore: acquire FSBackend lock %q: %w", lockPath, err)
-		}
-		// Reclaim clearly stale lockfiles left by a crashed external process.
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > fsCASLockStaleAfter {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if ctx == nil {
-			time.Sleep(backoff)
-		} else {
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				unlockMem()
-				return nil, ctx.Err()
-			case <-timer.C:
-			}
-		}
-		if backoff < 10*time.Millisecond {
-			backoff *= 2
-		}
+	unlockMem, err := acquireFSRootLock(ctx, canonRoot)
+	if err != nil {
+		return nil, err
 	}
+
+	unlockProc, err := acquireFSProcessLock(ctx, canonRoot)
+	if err != nil {
+		unlockMem()
+		return nil, err
+	}
+	return func() {
+		unlockProc()
+		unlockMem()
+	}, nil
 }
 
 // NewFSBackend creates a filesystem-backed Backend rooted at root.
 func NewFSBackend(root string) (*FSBackend, error) {
-	cleaned := filepath.Clean(strings.TrimSpace(root))
+	if strings.TrimSpace(root) == "" {
+		return nil, errors.New("objstore: FSBackend root directory is empty")
+	}
+	cleaned := filepath.Clean(root)
 	if cleaned == "" || cleaned == "." {
 		return nil, errors.New("objstore: FSBackend root directory is empty")
 	}
@@ -661,14 +674,44 @@ func (b *FSBackend) Get(ctx context.Context, key string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(full)
+	f, _, err := openRegularNoBlock(full)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
 			return nil, fmt.Errorf("%w: %s", ErrNotFound, key)
 		}
 		return nil, err
 	}
-	return data, nil
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
+}
+
+func (b *FSBackend) getWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	cleanKey, full, err := b.resolveKeyAndPath(key)
+	if err != nil {
+		return nil, "", err
+	}
+	f, info, err := openRegularNoBlock(full)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
+			return nil, "", fmt.Errorf("%w: %s", ErrNotFound, key)
+		}
+		return nil, "", err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, "", err
+	}
+	etag := formatSHA256ETag(sha256.Sum256(data))
+	b.mu.Lock()
+	b.putCachedETagLocked(cleanKey, info, etag)
+	b.mu.Unlock()
+	return data, etag, nil
 }
 
 // Stat returns size and ETag metadata for key, mapping os.ErrNotExist to ErrNotFound.
@@ -684,22 +727,15 @@ func (b *FSBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	if err != nil {
 		return ObjectMeta{}, err
 	}
-	f, err := os.Open(full)
+	f, info, err := openRegularNoBlock(full)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
 			return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
 		}
 		return ObjectMeta{}, err
 	}
 	defer func() { _ = f.Close() }()
 
-	info, err := f.Stat()
-	if err != nil {
-		return ObjectMeta{}, err
-	}
-	if info.IsDir() || !info.Mode().IsRegular() {
-		return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
-	}
 	etag, err := b.objectETagFromFile(cleanKey, f, info)
 	if err != nil {
 		return ObjectMeta{}, err
@@ -761,9 +797,9 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	if err != nil {
 		return RangeResponse{}, err
 	}
-	f, err := os.Open(full)
+	f, info, err := openRegularNoBlock(full)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errFSNonRegular) {
 			if expectedSize >= 0 || expectedETag != "" {
 				return RangeResponse{}, fmt.Errorf("%w: %s", ErrRemoteSnapshotStale, key)
 			}
@@ -772,17 +808,6 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 		return RangeResponse{}, err
 	}
 	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return RangeResponse{}, err
-	}
-	if info.IsDir() {
-		if expectedSize >= 0 || expectedETag != "" {
-			return RangeResponse{}, fmt.Errorf("%w: %s", ErrRemoteSnapshotStale, key)
-		}
-		return RangeResponse{}, fmt.Errorf("%w: %s", ErrNotFound, key)
-	}
 	size := info.Size()
 	etag, err := b.objectETagFromFile(cleanKey, f, info)
 	if err != nil {
@@ -797,9 +822,10 @@ func (b *FSBackend) GetRangeVerified(ctx context.Context, key string, offset, le
 	if offset >= size {
 		return RangeResponse{}, fmt.Errorf("%w: offset %d >= size %d for %q", ErrRemoteSnapshotStale, offset, size, key)
 	}
+	avail := size - offset
 	want := length
-	if offset+want > size {
-		want = size - offset
+	if want > avail {
+		want = avail
 	}
 	buf := make([]byte, want)
 	n, err := f.ReadAt(buf, offset)

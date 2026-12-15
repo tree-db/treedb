@@ -232,11 +232,8 @@ func decodeListObjectsV2XML(r io.Reader) (ListPage, error) {
 						filtered = append(filtered, obj)
 					}
 					page.Objects = filtered
-					if page.NextCursor != "" {
-						if unescaped, uErr := url.QueryUnescape(page.NextCursor); uErr == nil {
-							page.NextCursor = unescaped
-						}
-					}
+					// NextContinuationToken is opaque and not URL-encoded by S3
+					// EncodingType=url; preserve page.NextCursor verbatim.
 				} else {
 					filtered := page.Objects[:0]
 					for _, obj := range page.Objects {
@@ -315,12 +312,13 @@ func decodeListObjectsV2XML(r io.Reader) (ListPage, error) {
 	}
 }
 
-func isFSInternalFileName(base string) bool {
-	return base == fsCASLockFileName || (strings.HasPrefix(base, ".objstore-") && strings.HasSuffix(base, ".tmp"))
+func isFSTempFileName(base string) bool {
+	return strings.HasPrefix(base, ".objstore-") && strings.HasSuffix(base, ".tmp")
 }
 
-// List walks <Root>/<prefix> (pruning non-matching directories), converts
-// filesystem paths to slash-delimited object keys, and returns sorted
+// List walks <Root>/<prefix> (resolving symlinked roots and pruning
+// non-matching directories), sorts matching object keys, selects the requested
+// cursor/maxKeys page BEFORE opening or hashing files, and returns sorted
 // ObjectEntry pages with cursor pagination.
 func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (ListPage, error) {
 	if ctx != nil {
@@ -340,6 +338,9 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 	}
 
 	root := filepath.Clean(b.Root)
+	if resolved, evalErr := filepath.EvalSymlinks(root); evalErr == nil {
+		root = resolved
+	}
 	walkRoot := root
 	if cleanPrefix != "" {
 		if strings.HasSuffix(cleanPrefix, "/") {
@@ -360,7 +361,11 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 		return ListPage{}, nil
 	}
 
-	var entries []ObjectEntry
+	type fsListCandidate struct {
+		key     string
+		absPath string
+	}
+	var candidates []fsListCandidate
 	walkErr := filepath.WalkDir(walkRoot, func(absPath string, d fs.DirEntry, err error) error {
 		if ctx != nil {
 			if cerr := ctx.Err(); cerr != nil {
@@ -390,7 +395,7 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 			}
 			return nil
 		}
-		if isFSInternalFileName(d.Name()) {
+		if isFSTempFileName(d.Name()) {
 			return nil
 		}
 		if !d.Type().IsRegular() {
@@ -399,35 +404,9 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 		if cleanPrefix != "" && !strings.HasPrefix(relSlash, cleanPrefix) {
 			return nil
 		}
-		f, openErr := os.Open(absPath)
-		if openErr != nil {
-			if errors.Is(openErr, os.ErrNotExist) {
-				return nil
-			}
-			return openErr
-		}
-		fi, infoErr := f.Stat()
-		if infoErr != nil {
-			_ = f.Close()
-			if errors.Is(infoErr, os.ErrNotExist) {
-				return nil
-			}
-			return infoErr
-		}
-		if !fi.Mode().IsRegular() {
-			_ = f.Close()
-			return nil
-		}
-		etag, etagErr := b.objectETagFromFile(relSlash, f, fi)
-		_ = f.Close()
-		if etagErr != nil {
-			return etagErr
-		}
-		entries = append(entries, ObjectEntry{
-			Key:          relSlash,
-			Size:         fi.Size(),
-			ETag:         etag,
-			LastModified: fi.ModTime().UTC(),
+		candidates = append(candidates, fsListCandidate{
+			key:     relSlash,
+			absPath: absPath,
 		})
 		return nil
 	})
@@ -435,8 +414,60 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 		return ListPage{}, walkErr
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Key < entries[j].Key
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].key < candidates[j].key
 	})
-	return paginateObjectEntries(entries, cursor, maxKeys), nil
+	start := 0
+	if cursor != "" {
+		start = sort.Search(len(candidates), func(i int) bool {
+			return candidates[i].key > cursor
+		})
+	}
+	if start >= len(candidates) {
+		return ListPage{}, nil
+	}
+
+	pageObjs := make([]ObjectEntry, 0, min(maxKeys, len(candidates)-start))
+	truncated := false
+	for i := start; i < len(candidates); i++ {
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return ListPage{}, cerr
+			}
+		}
+		cand := candidates[i]
+		f, fi, openErr := openRegularNoBlock(cand.absPath)
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrNotExist) || errors.Is(openErr, errFSNonRegular) {
+				continue
+			}
+			return ListPage{}, openErr
+		}
+		if len(pageObjs) == maxKeys {
+			_ = f.Close()
+			truncated = true
+			break
+		}
+		etag, etagErr := b.objectETagFromFile(cand.key, f, fi)
+		_ = f.Close()
+		if etagErr != nil {
+			return ListPage{}, etagErr
+		}
+		pageObjs = append(pageObjs, ObjectEntry{
+			Key:          cand.key,
+			Size:         fi.Size(),
+			ETag:         etag,
+			LastModified: fi.ModTime().UTC(),
+		})
+	}
+
+	var nextCursor string
+	if truncated && len(pageObjs) > 0 {
+		nextCursor = pageObjs[len(pageObjs)-1].Key
+	}
+	return ListPage{
+		Objects:    pageObjs,
+		NextCursor: nextCursor,
+		Truncated:  truncated,
+	}, nil
 }

@@ -34,7 +34,10 @@ type GCOptions struct {
 	// MinObjectAge skips deleting any candidate object whose LastModified is
 	// younger than MinObjectAge relative to Now (protecting concurrent in-flight
 	// uploads). Must be >= 0; 0 disables object-age skipping (no implicit grace
-	// window).
+	// window). Because plain S3 DELETE carries no server-side fencing token,
+	// production deployments should set MinObjectAge well above LeaseTTL and
+	// maximum collector pause duration (and serialize legacy unconditional
+	// PublishSnapshot callers externally).
 	MinObjectAge time.Duration
 	// PinnedSnapshotIDs lists snapshot IDs that must always be retained.
 	PinnedSnapshotIDs []string
@@ -192,6 +195,17 @@ func readAuthoritativeManifestWithETag(ctx context.Context, authBackend Backend,
 		raw, err := authBackend.Get(ctx, key)
 		return raw, "", err
 	}
+	if gwe, ok := authBackend.(getWithETagBackend); ok {
+		raw, etag, err := gwe.getWithETag(ctx, key)
+		if err != nil {
+			return nil, "", err
+		}
+		etag = normalizeETag(etag)
+		if etag == "" {
+			return nil, "", fmt.Errorf("objstore: gc authoritative backend returned empty ETag for %q", key)
+		}
+		return raw, etag, nil
+	}
 	preMeta, err := authBackend.Stat(ctx, key)
 	if err != nil {
 		return nil, "", err
@@ -213,6 +227,27 @@ func readAuthoritativeManifestWithETag(ctx context.Context, authBackend Backend,
 	return raw, normalizeETag(postMeta.ETag), nil
 }
 
+// isTreeDBManagedGCKey reports whether key (already validated as canonical)
+// resides strictly inside TreeDB's owned snapshot or content-addressed object
+// namespaces directly under canonicalPrefix:
+//   - <prefix>/snapshots/<snapID>/<file> (versioned manifests & meta archives)
+//   - <prefix>/objects/<...>             (content-addressed segments & assets)
+//
+// Unrelated application objects, custom pointer manifests, and nested child-DB
+// prefixes (such as <prefix>/child/manifest.json or <prefix>/child/objects/...)
+// are never managed or deleted by GarbageCollectRemote.
+func isTreeDBManagedGCKey(key, snapshotsPrefix, objectsPrefix string) bool {
+	if strings.HasPrefix(key, objectsPrefix) {
+		return len(key) > len(objectsPrefix)
+	}
+	if strings.HasPrefix(key, snapshotsPrefix) {
+		rest := strings.TrimPrefix(key, snapshotsPrefix)
+		parts := strings.Split(rest, "/")
+		return len(parts) == 2 && parts[0] != "" && parts[1] != ""
+	}
+	return false
+}
+
 func isObjectTooNew(now time.Time, lastModified time.Time, minAge time.Duration) bool {
 	if minAge <= 0 {
 		return false
@@ -225,25 +260,28 @@ func isObjectTooNew(now time.Time, lastModified time.Time, minAge time.Duration)
 }
 
 // GarbageCollectRemote performs fail-closed reachability-based garbage
-// collection under prefix.
+// collection strictly within TreeDB-owned snapshot and object namespaces under
+// prefix (<prefix>/snapshots/<snapID>/<file> and <prefix>/objects/...).
 //
 // Safety invariants:
-//  1. Fails closed with 0 deletions if backend does not support both
-//     ListBackend and DeleteBackend.
-//  2. Fetches, parses, and validates live <prefix>/manifest.json FIRST; aborts
-//     with 0 deletions on any fetch, parse, or validation error.
-//  3. Retains the live manifest's SnapshotID, all PinnedSnapshotIDs, the
-//     KeepRecentSnapshots newest valid snapshots, and any valid snapshot with
-//     CreatedAtUTC within MinRetentionAge.
-//  4. Protects every object referenced by any retained snapshot manifest
-//     (RemoteSegments, RemoteColumnAssets, MetaFile), all retained versioned
-//     manifest keys, and live <prefix>/manifest.json.
-//  5. Skips any candidate object whose LastModified is within MinObjectAge of
-//     Now (and retains references of any expired valid manifest skipped as too
-//     new so no remaining manifest can ever dangle).
-//  6. Deletes expired snapshot manifests BEFORE deleting unreferenced
-//     segment/asset/meta objects so an interrupted GC pass never leaves a
-//     dangling manifest.
+//  1. Unwraps FailoverBackend recursively to the authoritative primary and
+//     fails closed with 0 deletions if it does not support ListBackend,
+//     DeleteBackend, and (unless AllowUnfenced is set) ConditionalBackend.
+//  2. Fetches, parses, and validates the live pointer manifest FIRST (using a
+//     coherent bytes+ETag read), aborting with 0 deletions on any fetch, parse,
+//     or validation error.
+//  3. Fails closed if any listed key is noncanonical/out-of-prefix, any listed
+//     versioned manifest fails fetch/parse/validation, or any PinnedSnapshotID
+//     cannot be resolved.
+//  4. Acquires a CAS lease on the pointer manifest (bumping monotonic
+//     GCGeneration so pre-GC ETags are permanently invalidated) before deleting
+//     anything, stops immediately if the lease expires mid-sweep, and clears
+//     the lease on exit. Legacy unconditional PublishSnapshot callers must be
+//     serialized externally, and because plain S3 DELETE carries no server-side
+//     fencing token, callers should configure MinObjectAge well above LeaseTTL
+//     and maximum collector pause duration.
+//  5. Deletes expired snapshot manifests BEFORE deleting unreferenced objects
+//     so an interrupted GC pass never leaves a dangling manifest.
 func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, opts GCOptions) (stats GCStats, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -328,18 +366,18 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return GCStats{}, fmt.Errorf("objstore: gc validate live manifest %q: %w", liveManifestKey, err)
 	}
 
-	var listRootPrefix, snapshotsPrefix string
+	var snapshotsPrefix, objectsPrefix string
 	if canonicalPrefix != "" {
-		listRootPrefix = canonicalPrefix + "/"
 		snapshotsPrefix = canonicalPrefix + "/snapshots/"
+		objectsPrefix = canonicalPrefix + "/objects/"
 	} else {
-		listRootPrefix = ""
 		snapshotsPrefix = "snapshots/"
+		objectsPrefix = "objects/"
 	}
 
-	// Step 2: List <canonicalPrefix>/snapshots/ and <canonicalPrefix>/, and
-	// fail closed on any noncanonical or out-of-prefix listed key BEFORE any
-	// deletion can occur.
+	// Step 2: List ONLY TreeDB's owned snapshot and object namespaces under
+	// canonicalPrefix (<prefix>/snapshots/ and <prefix>/objects/), failing
+	// closed on any noncanonical or out-of-prefix listed key BEFORE any deletion.
 	snapEntries, err := listAllObjects(ctx, lb, snapshotsPrefix)
 	if err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc list snapshots %q: %w", snapshotsPrefix, err)
@@ -349,18 +387,18 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			return GCStats{}, err
 		}
 	}
-	allEntries, err := listAllObjects(ctx, lb, listRootPrefix)
+	objEntries, err := listAllObjects(ctx, lb, objectsPrefix)
 	if err != nil {
-		return GCStats{}, fmt.Errorf("objstore: gc list prefix %q: %w", listRootPrefix, err)
+		return GCStats{}, fmt.Errorf("objstore: gc list objects %q: %w", objectsPrefix, err)
 	}
-	for _, entry := range allEntries {
-		if err := validateListedGCKey(entry.Key, listRootPrefix); err != nil {
+	for _, entry := range objEntries {
+		if err := validateListedGCKey(entry.Key, objectsPrefix); err != nil {
 			return GCStats{}, err
 		}
 	}
 
-	objectsByKey := make(map[string]ObjectEntry, len(allEntries)+len(snapEntries))
-	for _, entry := range allEntries {
+	objectsByKey := make(map[string]ObjectEntry, len(objEntries)+len(snapEntries))
+	for _, entry := range objEntries {
 		objectsByKey[entry.Key] = entry
 	}
 	for _, entry := range snapEntries {
@@ -540,15 +578,19 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		expiredManifestCandidates = append(expiredManifestCandidates, entry)
 	}
 
-	// Collect eligible unreferenced candidates (respecting MinObjectAge) so we
-	// know before acquiring the pointer-manifest CAS fence whether any actual
-	// deletions will be executed.
+	// Collect eligible unreferenced candidates strictly within TreeDB-managed
+	// namespaces (<prefix>/snapshots/<snapID>/<file> and <prefix>/objects/...)
+	// so unrelated application files, custom manifests, and nested child DBs
+	// are never deleted.
 	unreferencedKeys := make([]string, 0)
 	for key := range objectsByKey {
 		if _, live := liveKeys[key]; live {
 			continue
 		}
 		if _, isManifest := parseSnapshotManifestKey(snapshotsPrefix, key); isManifest {
+			continue
+		}
+		if !isTreeDBManagedGCKey(key, snapshotsPrefix, objectsPrefix) {
 			continue
 		}
 		unreferencedKeys = append(unreferencedKeys, key)
@@ -565,7 +607,10 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 
 	// Step 7: Acquire CAS GC lease on the authoritative pointer manifest before
 	// deleting any expired manifest or unreferenced object, fencing concurrent
-	// publish/rollback writers (and concurrent GC runs).
+	// publish/rollback writers (and concurrent GC runs). Bumping monotonic
+	// GCGeneration guarantees the released manifest produces a strictly new
+	// ETag (eClean != eA && eClean != eFence), preventing stale pre-GC ETag
+	// ABA reuse after lease release.
 	var (
 		leaseID      string
 		leaseExpires time.Time
@@ -578,8 +623,10 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 		leaseID = newGCLeaseID(leaseNow)
 		leaseExpires = leaseNow.Add(leaseTTL)
+		nextGCGen := liveManifest.GCGeneration + 1
 
 		fencedManifest := liveManifest
+		fencedManifest.GCGeneration = nextGCGen
 		fencedManifest.GCLeaseID = leaseID
 		fencedManifest.GCLeaseExpiresAtUTC = leaseExpires.UTC().Format(time.RFC3339Nano)
 		fencedJSON, marshalErr := marshalManifestJSON(&fencedManifest)
@@ -588,6 +635,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 
 		unfencedManifest := liveManifest
+		unfencedManifest.GCGeneration = nextGCGen
 		unfencedManifest.GCLeaseID = ""
 		unfencedManifest.GCLeaseExpiresAtUTC = ""
 		unfencedJSON, marshalErr := marshalManifestJSON(&unfencedManifest)
@@ -599,14 +647,13 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		if fenceErr != nil {
 			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q: %w", liveManifestKey, fenceErr)
 		}
+		fencedETag = normalizeETag(fencedETag)
 		if fencedETag == "" {
-			if st, stErr := authBackend.Stat(ctx, liveManifestKey); stErr == nil {
-				fencedETag = normalizeETag(st.ETag)
-			}
+			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q returned empty ETag", liveManifestKey)
 		}
 		fenced = true
 		defer func() {
-			if !fenced || fencedETag == "" {
+			if !fenced {
 				return
 			}
 			releaseCtx := ctx

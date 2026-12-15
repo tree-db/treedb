@@ -422,21 +422,12 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	}
 	defer unlock()
 
-	curFile, openErr := os.Open(full)
+	curFile, curInfo, openErr := openRegularNoBlock(full)
 	if openErr != nil {
-		if errors.Is(openErr, os.ErrNotExist) {
+		if errors.Is(openErr, os.ErrNotExist) || errors.Is(openErr, errFSNonRegular) {
 			return "", fmt.Errorf("%w: key %q does not exist", ErrPreconditionFailed, key)
 		}
 		return "", openErr
-	}
-	curInfo, statErr := curFile.Stat()
-	if statErr != nil {
-		_ = curFile.Close()
-		return "", statErr
-	}
-	if curInfo.IsDir() || !curInfo.Mode().IsRegular() {
-		_ = curFile.Close()
-		return "", fmt.Errorf("%w: key %q does not exist", ErrPreconditionFailed, key)
 	}
 	curETag, etagErr := b.objectETagFromFile(cleanKey, curFile, curInfo)
 	_ = curFile.Close()

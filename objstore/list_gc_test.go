@@ -326,6 +326,22 @@ func TestListBackend_MemoryFSHTTPAndSigV4ListObjectsV2(t *testing.T) {
 		runListBackendSuite(t, "FSBackend", fb, fb)
 	})
 
+	t.Run("FSBackend_SymlinkedRoot", func(t *testing.T) {
+		realRoot := filepath.Join(t.TempDir(), "real-root")
+		if err := os.MkdirAll(realRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		linkRoot := filepath.Join(t.TempDir(), "symlink-root")
+		if err := os.Symlink(realRoot, linkRoot); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+		fb, err := objstore.NewFSBackend(linkRoot)
+		if err != nil {
+			t.Fatalf("NewFSBackend symlink: %v", err)
+		}
+		runListBackendSuite(t, "FSBackend(symlink)", fb, fb)
+	})
+
 	t.Run("HTTPBackend_S3ListObjectsV2_WithSigV4", func(t *testing.T) {
 		mock := &s3ListMockServer{
 			mb:          objstore.NewMemoryBackend(),
@@ -458,13 +474,19 @@ func TestHTTPBackend_ListObjectsV2_XMLAndLimitEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("URLEncodingTypeDecoded", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	t.Run("URLEncodingTypeDecodedAndOpaqueContinuationTokenPreserved", func(t *testing.T) {
+		const opaqueToken = "1ueGcx+PRx1Tr/XY%2BExHnhb=="
+		var gotSecondToken string
+		reqNum := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqNum++
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+			if reqNum == 1 {
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <EncodingType>url</EncodingType>
-  <IsTruncated>false</IsTruncated>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>` + opaqueToken + `</NextContinuationToken>
   <Contents>
     <Key>dir%2Ffile+name.log</Key>
     <LastModified>2026-12-15T06:30:00.123Z</LastModified>
@@ -472,15 +494,32 @@ func TestHTTPBackend_ListObjectsV2_XMLAndLimitEdgeCases(t *testing.T) {
     <Size>42</Size>
   </Contents>
 </ListBucketResult>`))
+				return
+			}
+			gotSecondToken = r.URL.Query().Get("continuation-token")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <EncodingType>url</EncodingType>
+  <IsTruncated>false</IsTruncated>
+</ListBucketResult>`))
 		}))
 		defer srv.Close()
 		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
-		page, err := hb.List(ctx, "", "", 10)
+		page1, err := hb.List(ctx, "", "", 10)
 		if err != nil {
-			t.Fatalf("List url-encoded: %v", err)
+			t.Fatalf("List page 1 url-encoded: %v", err)
 		}
-		if len(page.Objects) != 1 || page.Objects[0].Key != "dir/file name.log" || page.Objects[0].ETag != `"abc123"` || page.Objects[0].Size != 42 {
-			t.Fatalf("unexpected decoded entry: %+v", page.Objects)
+		if len(page1.Objects) != 1 || page1.Objects[0].Key != "dir/file name.log" || page1.Objects[0].ETag != `"abc123"` || page1.Objects[0].Size != 42 {
+			t.Fatalf("unexpected decoded entry: %+v", page1.Objects)
+		}
+		if !page1.Truncated || page1.NextCursor != opaqueToken {
+			t.Fatalf("opaque NextContinuationToken was mutated: got %q want %q", page1.NextCursor, opaqueToken)
+		}
+		if _, err := hb.List(ctx, "", page1.NextCursor, 10); err != nil {
+			t.Fatalf("List page 2 with opaque token: %v", err)
+		}
+		if gotSecondToken != opaqueToken {
+			t.Fatalf("server received continuation-token=%q want %q", gotSecondToken, opaqueToken)
 		}
 	})
 
@@ -1291,24 +1330,39 @@ type hookBackend struct {
 	*objstore.MemoryBackend
 	mu              sync.Mutex
 	onBeforeFence   func()
+	onAfterFence    func()
 	onFirstDelete   func()
+	emptyFenceETag  bool
 	fenceHookFired  bool
 	deleteHookFired bool
 	deleteCalls     int
 }
 
 func (b *hookBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	isPtr := strings.HasSuffix(key, "/manifest.json") && !strings.Contains(key, "/snapshots/")
 	b.mu.Lock()
-	fn := b.onBeforeFence
+	beforeFn := b.onBeforeFence
+	afterFn := b.onAfterFence
 	fired := b.fenceHookFired
-	if fn != nil && !fired && strings.HasSuffix(key, "/manifest.json") && !strings.Contains(key, "/snapshots/") {
+	emptyETag := b.emptyFenceETag
+	if isPtr && !fired {
 		b.fenceHookFired = true
-		b.mu.Unlock()
-		fn()
-		return b.MemoryBackend.PutIfMatch(ctx, key, data, ct, expectedETag)
 	}
 	b.mu.Unlock()
-	return b.MemoryBackend.PutIfMatch(ctx, key, data, ct, expectedETag)
+
+	if isPtr && !fired && beforeFn != nil {
+		beforeFn()
+	}
+	etag, err := b.MemoryBackend.PutIfMatch(ctx, key, data, ct, expectedETag)
+	if err == nil && isPtr && !fired {
+		if afterFn != nil {
+			afterFn()
+		}
+		if emptyETag {
+			return "", nil
+		}
+	}
+	return etag, err
 }
 
 func (b *hookBackend) Delete(ctx context.Context, key string) error {
@@ -1472,8 +1526,9 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 		}
 	})
 
-	// Lease-expiry mid-sweep guard: if clock advances past LeaseExpires mid-sweep,
-	// GC must immediately stop deleting and return ErrPreconditionFailed.
+	// Lease-expiry before first delete: if clock advances past LeaseExpires
+	// right after lease acquisition (before the first Delete runs), GC must
+	// execute 0 deletions and preserve BOTH snap-B's manifest and its segment!
 	t.Run("StalledGCStopsOnLeaseExpiry", func(t *testing.T) {
 		var (
 			clockMu sync.Mutex
@@ -1485,8 +1540,7 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 			return now
 		}
 		hb, env, _, mB, _ := setupPair(t)
-		hb.onFirstDelete = func() {
-			// Advance clock past the 1m lease right before the first delete executes!
+		hb.onAfterFence = func() {
 			clockMu.Lock()
 			now = now.Add(5 * time.Minute)
 			clockMu.Unlock()
@@ -1497,11 +1551,28 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 			Now:                 getNow,
 		})
 		if !errors.Is(err, objstore.ErrPreconditionFailed) {
-			t.Fatalf("expected ErrPreconditionFailed when lease expires mid-sweep, got %v", err)
+			t.Fatalf("expected ErrPreconditionFailed when lease expires before sweep, got %v", err)
 		}
-		// Snap-B's segment must NOT have been deleted after lease expiry!
-		if !env.exists(mB.RemoteSegments[0].ObjectKey) {
-			t.Fatal("GC continued deleting after lease expiry!")
+		if hb.deleteCalls != 0 {
+			t.Fatalf("expected 0 deletions after lease expiry, got %d", hb.deleteCalls)
+		}
+		if !env.exists("snapshots/snap-B/manifest.json") || !env.exists(mB.RemoteSegments[0].ObjectKey) {
+			t.Fatal("GC deleted snap-B manifest or segment after lease expiry!")
+		}
+	})
+
+	// Empty ETag returned by lease PutIfMatch must fail closed with 0 deletions.
+	t.Run("EmptyLeaseETagFailsClosed", func(t *testing.T) {
+		hb, env, _, mB, _ := setupPair(t)
+		hb.emptyFenceETag = true
+		if _, err := objstore.GarbageCollectRemote(ctx, hb, prefix, objstore.GCOptions{
+			KeepRecentSnapshots: 1,
+			LeaseTTL:            time.Minute,
+		}); err == nil {
+			t.Fatal("expected GC to fail closed when lease PutIfMatch returns empty ETag")
+		}
+		if hb.deleteCalls != 0 || !env.exists("snapshots/snap-B/manifest.json") || !env.exists(mB.RemoteSegments[0].ObjectKey) {
+			t.Fatalf("expected 0 deletions when lease PutIfMatch returned empty ETag (deleteCalls=%d)", hb.deleteCalls)
 		}
 	})
 
@@ -1584,4 +1655,201 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 			t.Fatalf("AllowUnfenced=true GC failed: stats=%+v err=%v", stats, err)
 		}
 	})
+}
+
+type pausePointerPutBackend struct {
+	*objstore.MemoryBackend
+	pointerKey string
+	pausedCh   chan struct{}
+	resumeCh   chan struct{}
+	once       sync.Once
+}
+
+func (b *pausePointerPutBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	if key == b.pointerKey {
+		b.once.Do(func() {
+			close(b.pausedCh)
+			<-b.resumeCh
+		})
+	}
+	return b.MemoryBackend.PutIfMatch(ctx, key, data, ct, expectedETag)
+}
+
+func TestGarbageCollectRemote_GCGenerationPreventsStalePreGCETagReuse(t *testing.T) {
+	ctx := context.Background()
+	const prefix = "aba/db"
+	now := time.Now().UTC()
+
+	mb := objstore.NewMemoryBackend()
+	env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+	mB := env.publishSyntheticSnapshot(t, "snap-B", now.Add(-4*time.Hour), now.Add(-4*time.Hour),
+		map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-B")}, nil, false)
+	mA := env.publishSyntheticSnapshot(t, "snap-A", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+		map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-A")}, nil, true)
+
+	metaBefore, err := mb.Stat(ctx, prefix+"/manifest.json")
+	if err != nil {
+		t.Fatalf("Stat before GC: %v", err)
+	}
+	eA := metaBefore.ETag
+
+	// Start a concurrent rollback to snap-B that passes its pre-check and
+	// snapshots/snap-B/manifest.json check, then pauses RIGHT BEFORE its pointer
+	// PutIfMatch(eA)!
+	pausing := &pausePointerPutBackend{
+		MemoryBackend: mb,
+		pointerKey:    prefix + "/manifest.json",
+		pausedCh:      make(chan struct{}),
+		resumeCh:      make(chan struct{}),
+	}
+	rollbackErrCh := make(chan error, 1)
+	go func() {
+		_, err := objstore.PublishManifestConditional(ctx, pausing, prefix, mB, eA)
+		rollbackErrCh <- err
+	}()
+	<-pausing.pausedCh
+
+	// While rollback is paused with eA, run a FULL GC cycle (acquire lease ->
+	// delete snap-B + segB -> release lease with bumped GCGeneration).
+	var observedFencedETag string
+	hb := &hookBackend{
+		MemoryBackend: mb,
+		onFirstDelete: func() {
+			if st, stErr := mb.Stat(ctx, prefix+"/manifest.json"); stErr == nil {
+				observedFencedETag = st.ETag
+			}
+		},
+	}
+	stats, err := objstore.GarbageCollectRemote(ctx, hb, prefix, objstore.GCOptions{
+		KeepRecentSnapshots: 1,
+		LeaseTTL:            2 * time.Minute,
+	})
+	if err != nil {
+		close(pausing.resumeCh)
+		t.Fatalf("GC failed: %v", err)
+	}
+	if stats.ExpiredManifestsDeleted != 1 || env.exists("snapshots/snap-B/manifest.json") || env.exists(mB.RemoteSegments[0].ObjectKey) {
+		close(pausing.resumeCh)
+		t.Fatalf("expected snap-B and segB deleted by GC: stats=%+v", stats)
+	}
+
+	metaAfter, err := mb.Stat(ctx, prefix+"/manifest.json")
+	if err != nil {
+		close(pausing.resumeCh)
+		t.Fatalf("Stat after GC: %v", err)
+	}
+	eClean := metaAfter.ETag
+	if eClean == eA || eClean == observedFencedETag || observedFencedETag == "" {
+		close(pausing.resumeCh)
+		t.Fatalf("expected strictly distinct ETags across GC cycle: eA=%q eFence=%q eClean=%q", eA, observedFencedETag, eClean)
+	}
+	rawAfter, err := mb.Get(ctx, prefix+"/manifest.json")
+	if err != nil {
+		close(pausing.resumeCh)
+		t.Fatalf("Get manifest after GC: %v", err)
+	}
+	var afterManifest objstore.SnapshotManifest
+	if err := json.Unmarshal(rawAfter, &afterManifest); err != nil {
+		close(pausing.resumeCh)
+		t.Fatalf("Unmarshal afterManifest: %v", err)
+	}
+	if afterManifest.GCGeneration != 1 || afterManifest.GCLeaseID != "" || afterManifest.GCLeaseExpiresAtUTC != "" {
+		close(pausing.resumeCh)
+		t.Fatalf("expected GCGeneration=1 and cleared lease after GC, got %+v", afterManifest)
+	}
+
+	// Resume paused rollback -> MUST fail with ErrPreconditionFailed because eClean != eA!
+	close(pausing.resumeCh)
+	if rbErr := <-rollbackErrCh; !errors.Is(rbErr, objstore.ErrPreconditionFailed) {
+		t.Fatalf("resumed stale rollback err=%v, want ErrPreconditionFailed", rbErr)
+	}
+
+	// Live pointer must still point cleanly to snap-A.
+	rawFinal, _ := mb.Get(ctx, prefix+"/manifest.json")
+	var finalManifest objstore.SnapshotManifest
+	_ = json.Unmarshal(rawFinal, &finalManifest)
+	if finalManifest.SnapshotID != mA.SnapshotID {
+		t.Fatalf("live manifest corrupted by stale rollback: got %q want %q", finalManifest.SnapshotID, mA.SnapshotID)
+	}
+}
+
+func TestGarbageCollectRemote_PreservesUnrelatedFilesAndNestedChildDB(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name   string
+		prefix string
+	}{
+		{name: "NonEmptyPrefix", prefix: "org"},
+		{name: "EmptyRootPrefix", prefix: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mb := objstore.NewMemoryBackend()
+			env := &gcTestEnv{mb: mb, prefix: tc.prefix, now: baseNow}
+
+			// Parent DB has expired snap-1 + live snap-2 + orphan in parent's objects/.
+			m1 := env.publishSyntheticSnapshot(t, "snap-1", baseNow.Add(-3*time.Hour), baseNow.Add(-3*time.Hour),
+				map[string][]byte{"value_vlog/value-l0-000001.log": []byte("parent-old-seg")}, nil, false)
+			m2 := env.publishSyntheticSnapshot(t, "snap-2", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
+				map[string][]byte{"value_vlog/value-l0-000002.log": []byte("parent-live-seg")}, nil, true)
+			env.putAt(t, "objects/ff/deadbeef/orphan.log", []byte("parent-orphan"), baseNow.Add(-4*time.Hour))
+
+			// Plant unrelated app files, custom pointer manifest, and splitset.json under prefix.
+			unrelatedRel := []string{
+				"app/readme.txt",
+				"custom-manifest.json",
+				"splitset.json",
+			}
+			for _, rel := range unrelatedRel {
+				env.putAt(t, rel, []byte("keep:"+rel), baseNow.Add(-24*time.Hour))
+			}
+
+			// Plant a complete nested child DB under <prefix>/child/...!
+			childPrefix := "child"
+			if tc.prefix != "" {
+				childPrefix = tc.prefix + "/child"
+			}
+			childEnv := &gcTestEnv{mb: mb, prefix: childPrefix, now: baseNow}
+			mChild := childEnv.publishSyntheticSnapshot(t, "child-snap-1", baseNow.Add(-24*time.Hour), baseNow.Add(-24*time.Hour),
+				map[string][]byte{"value_vlog/value-l0-000001.log": []byte("child-live-seg")}, nil, true)
+
+			stats, err := objstore.GarbageCollectRemote(ctx, mb, tc.prefix, objstore.GCOptions{
+				KeepRecentSnapshots: 1,
+				Now:                 func() time.Time { return baseNow },
+			})
+			if err != nil {
+				t.Fatalf("GC(%q): %v", tc.prefix, err)
+			}
+			// Only parent's expired snap-1 manifest (1) + snap-1 meta + snap-1 seg + parent orphan (3) deleted!
+			if stats.ExpiredManifestsDeleted != 1 || stats.UnreferencedObjectsDeleted != 3 {
+				t.Fatalf("GC(%q) unexpected stats=%+v want expired=1 unref=3", tc.prefix, stats)
+			}
+			if env.exists("snapshots/snap-1/manifest.json") || env.exists(m1.RemoteSegments[0].ObjectKey) || env.exists("objects/ff/deadbeef/orphan.log") {
+				t.Fatalf("GC(%q) failed to reclaim parent's expired/unreferenced TreeDB objects", tc.prefix)
+			}
+			if !env.exists("manifest.json") || !env.exists("snapshots/snap-2/manifest.json") || !env.exists(m2.RemoteSegments[0].ObjectKey) {
+				t.Fatalf("GC(%q) disturbed parent live snap-2", tc.prefix)
+			}
+
+			// Unrelated app files and custom manifests MUST be 100% preserved!
+			for _, rel := range unrelatedRel {
+				if !env.exists(rel) {
+					t.Fatalf("GC(%q) deleted unrelated file %q!", tc.prefix, rel)
+				}
+			}
+
+			// Nested child DB MUST be 100% preserved!
+			for _, childRel := range []string{
+				"manifest.json",
+				"snapshots/child-snap-1/manifest.json",
+				"snapshots/child-snap-1/meta.tar.zst",
+				mChild.RemoteSegments[0].ObjectKey,
+			} {
+				if !childEnv.exists(childRel) {
+					t.Fatalf("GC(%q) deleted nested child DB object %q!", tc.prefix, childRel)
+				}
+			}
+		})
+	}
 }

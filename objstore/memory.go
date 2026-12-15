@@ -206,24 +206,30 @@ func (b *MemoryBackend) PutReader(ctx context.Context, key string, r io.Reader, 
 
 // Get returns a defensive copy of the object stored at key.
 func (b *MemoryBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	data, _, err := b.getWithETag(ctx, key)
+	return data, err
+}
+
+func (b *MemoryBackend) getWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	cleanKey, err := cleanObjectKey(key)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	b.mu.RLock()
 	obj, exists := b.objects[cleanKey]
 	if !exists {
 		b.mu.RUnlock()
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, key)
+		return nil, "", fmt.Errorf("%w: %s", ErrNotFound, key)
 	}
 	cp := cloneBytes(obj.data)
+	etag := obj.etag
 	b.mu.RUnlock()
-	return cp, nil
+	return cp, etag, nil
 }
 
 // Stat returns size and ETag metadata for key.
@@ -296,9 +302,10 @@ func (b *MemoryBackend) GetRangeVerified(ctx context.Context, key string, offset
 		b.mu.RUnlock()
 		return RangeResponse{}, fmt.Errorf("%w: offset %d >= size %d for %q", ErrRemoteSnapshotStale, offset, size, key)
 	}
+	avail := size - offset
 	want := length
-	if offset+want > size {
-		want = size - offset
+	if want > avail {
+		want = avail
 	}
 	cp := cloneBytes(obj.data[offset : offset+want])
 	b.mu.RUnlock()

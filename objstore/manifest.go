@@ -83,6 +83,7 @@ type SnapshotManifest struct {
 	ConsensusEpoch      uint64            `json:"consensus_epoch,omitempty"`
 	ConsensusTerm       uint64            `json:"consensus_term,omitempty"`
 	ConsensusIndex      uint64            `json:"consensus_index,omitempty"`
+	GCGeneration        uint64            `json:"gc_generation,omitempty"`
 	GCLeaseID           string            `json:"gc_lease_id,omitempty"`
 	GCLeaseExpiresAtUTC string            `json:"gc_lease_expires_at_utc,omitempty"`
 }
@@ -757,12 +758,12 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 	metaSHA := sha256HexBytes(metaBytes)
 
 	nowUTC := time.Now().UTC()
-	snapID := strings.TrimSpace(opts.SnapshotID)
+	snapID := opts.SnapshotID
 	if snapID == "" {
 		snapID = fmt.Sprintf("%s-%s", nowUTC.Format("20060102T150405Z"), metaSHA[:12])
 	}
-	if _, err := validateSafeRelPath(snapID); err != nil || strings.Contains(snapID, "/") {
-		return nil, fmt.Errorf("objstore: invalid snapshot_id %q", snapID)
+	if err := validateSnapshotID(snapID); err != nil {
+		return nil, err
 	}
 
 	uploadImmutable := func(files []walkedFile, prevByPath map[string]RemoteObjectRef) ([]RemoteObjectRef, error) {
@@ -972,6 +973,20 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 	return manifest, nil
 }
 
+func validateSnapshotID(id string) error {
+	if id == "" || strings.TrimSpace(id) != id {
+		return fmt.Errorf("objstore: invalid snapshot_id %q", id)
+	}
+	if id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
+		return fmt.Errorf("objstore: invalid snapshot_id %q", id)
+	}
+	cleaned, err := validateSafeRelPath(id)
+	if err != nil || cleaned != id || strings.Contains(cleaned, "/") {
+		return fmt.Errorf("objstore: invalid snapshot_id %q", id)
+	}
+	return nil
+}
+
 func checkActiveGCLease(m *SnapshotManifest, now time.Time) error {
 	if m == nil {
 		return nil
@@ -1026,8 +1041,8 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	if err := validateManifest(manifest); err != nil {
 		return "", err
 	}
-	if _, err := validateSafeRelPath(manifest.SnapshotID); err != nil || strings.Contains(manifest.SnapshotID, "/") {
-		return "", fmt.Errorf("objstore: invalid snapshot_id %q", manifest.SnapshotID)
+	if err := validateSnapshotID(manifest.SnapshotID); err != nil {
+		return "", err
 	}
 	if strings.TrimSpace(manifest.GCLeaseID) != "" || strings.TrimSpace(manifest.GCLeaseExpiresAtUTC) != "" {
 		return "", errors.New("objstore: PublishManifestConditional manifest must not set gc_lease_id or gc_lease_expires_at_utc")
@@ -1049,8 +1064,19 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 
 	pointerKey := joinPrefixKey(prefix, DefaultManifestFileName)
 	expected := strings.TrimSpace(expectedETag)
-	if expected != "" && hasGetter {
-		curRaw, getErr := getter.Get(ctx, pointerKey)
+	if expected != "" {
+		if !hasGetter {
+			return "", fmt.Errorf("objstore: PublishManifestConditional with expectedETag requires Get on authoritative backend for GC lease verification: %w", errors.ErrUnsupported)
+		}
+		var (
+			curRaw []byte
+			getErr error
+		)
+		if gwe, ok := authAny.(getWithETagBackend); ok {
+			curRaw, _, getErr = gwe.getWithETag(ctx, pointerKey)
+		} else {
+			curRaw, getErr = getter.Get(ctx, pointerKey)
+		}
 		if getErr != nil {
 			if errors.Is(getErr, ErrNotFound) {
 				return "", fmt.Errorf("objstore: pointer manifest %q does not exist: %w", pointerKey, ErrPreconditionFailed)
@@ -1105,8 +1131,8 @@ func validateManifest(m *SnapshotManifest) error {
 	if m.SchemaVersion != SnapshotManifestSchemaVersion {
 		return fmt.Errorf("objstore: unsupported manifest schema_version %d (want %d)", m.SchemaVersion, SnapshotManifestSchemaVersion)
 	}
-	if strings.TrimSpace(m.SnapshotID) == "" {
-		return errors.New("objstore: manifest snapshot_id is empty")
+	if err := validateSnapshotID(m.SnapshotID); err != nil {
+		return fmt.Errorf("objstore: manifest %w", err)
 	}
 	if _, err := validateSafeRelPath(m.MetaFile); err != nil {
 		return fmt.Errorf("objstore: invalid manifest meta_file: %w", err)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -501,6 +502,28 @@ func TestMemoryBackend_DefensiveCopiesAndRangeVerification(t *testing.T) {
 	}
 	if _, err := mb.GetRangeVerified(ctx, "obj/missing.bin", 0, 4, -1, ""); !errors.Is(err, objstore.ErrNotFound) {
 		t.Fatalf("missing unverified range err=%v want ErrNotFound", err)
+	}
+
+	// Overflow-safe int64 clipping: offset > 0 with length = math.MaxInt64 must
+	// never wrap negative or panic on MemoryBackend, FSBackend, or HTTPBackend.
+	maxRR, err := mb.GetRangeVerified(ctx, "obj/a.bin", 1, math.MaxInt64, int64(len(orig)), wantETag)
+	if err != nil || !bytes.Equal(maxRR.Data, orig[1:]) {
+		t.Fatalf("MemoryBackend GetRangeVerified(1, MaxInt64): err=%v len=%d want %d", err, len(maxRR.Data), len(orig)-1)
+	}
+	fsOverflow, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend overflow: %v", err)
+	}
+	if err := fsOverflow.Put(ctx, "obj/a.bin", orig, "application/octet-stream"); err != nil {
+		t.Fatalf("FSBackend Put overflow: %v", err)
+	}
+	fsMaxRR, err := fsOverflow.GetRangeVerified(ctx, "obj/a.bin", 1, math.MaxInt64, int64(len(orig)), wantETag)
+	if err != nil || !bytes.Equal(fsMaxRR.Data, orig[1:]) {
+		t.Fatalf("FSBackend GetRangeVerified(1, MaxInt64): err=%v len=%d want %d", err, len(fsMaxRR.Data), len(orig)-1)
+	}
+	hbOverflow := objstore.NewHTTPBackend("http://127.0.0.1:1", nil, nil)
+	if _, err := hbOverflow.GetRangeVerified(ctx, "obj/a.bin", 1, math.MaxInt64, -1, ""); err == nil {
+		t.Fatal("expected HTTPBackend.GetRangeVerified to reject int64 range overflow")
 	}
 
 	// PutReader with explicit size, zero-size nil reader, negative size error, and short-read error.
@@ -1260,6 +1283,42 @@ func TestPublishManifestConditional_FencingAndConsensusWatermark(t *testing.T) {
 	if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mConflict, etag3); !errors.Is(err, objstore.ErrPreconditionFailed) {
 		t.Fatalf("conflicting versioned manifest err=%v, want ErrPreconditionFailed", err)
 	}
+
+	// 6. Strict single-component canonical SnapshotID validation rejects backslashes,
+	//    slashes, leading/trailing whitespace, ".", "..", and empty IDs.
+	for _, badID := range []string{"", " snap1 ", "snap1\t", `group\snap`, "group/snap", ".", ".."} {
+		mBad := makeValidTestManifest("valid-placeholder", t0, nil, nil)
+		mBad.SnapshotID = badID
+		if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mBad, etag3); err == nil {
+			t.Fatalf("expected PublishManifestConditional to reject invalid snapshot_id %q", badID)
+		}
+	}
+
+	// 7. ConditionalBackend-only wrapper (without Get): expectedETag=="" succeeds,
+	//    while expectedETag!="" fails closed with errors.ErrUnsupported so GC lease
+	//    verification cannot be bypassed.
+	condOnly := conditionalOnlyBackend{cb: objstore.NewMemoryBackend()}
+	mInit := makeValidTestManifest("snap-cond-only-1", t0, nil, nil)
+	initETag, err := objstore.PublishManifestConditional(ctx, condOnly, "cond-only", mInit, "")
+	if err != nil || initETag == "" {
+		t.Fatalf("PublishManifestConditional initial without Get: etag=%q err=%v", initETag, err)
+	}
+	mUpdate := makeValidTestManifest("snap-cond-only-2", t0.Add(time.Minute), nil, nil)
+	if _, err := objstore.PublishManifestConditional(ctx, condOnly, "cond-only", mUpdate, initETag); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("PublishManifestConditional update without Get err=%v, want ErrUnsupported", err)
+	}
+}
+
+type conditionalOnlyBackend struct {
+	cb objstore.ConditionalBackend
+}
+
+func (c conditionalOnlyBackend) PutIfAbsent(ctx context.Context, key string, data []byte, ct string) (string, error) {
+	return c.cb.PutIfAbsent(ctx, key, data, ct)
+}
+
+func (c conditionalOnlyBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
+	return c.cb.PutIfMatch(ctx, key, data, ct, expectedETag)
 }
 
 func TestFSBackend_CrossInstanceConcurrentCASSerialization(t *testing.T) {
@@ -1486,8 +1545,8 @@ func assertNoFSInternalFiles(t *testing.T, root string) {
 			return nil
 		}
 		base := d.Name()
-		if strings.HasPrefix(base, ".objstore-") {
-			t.Fatalf("leaked internal FSBackend file: %s", p)
+		if strings.HasPrefix(base, ".objstore-") && strings.HasSuffix(base, ".tmp") {
+			t.Fatalf("leaked temporary FSBackend file: %s", p)
 		}
 		return nil
 	})

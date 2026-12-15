@@ -1,0 +1,129 @@
+//go:build !unix
+
+package objstore
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+)
+
+const (
+	fsCASLockHeartbeatInterval = 10 * time.Second
+	fsCASLockStaleAfter        = 60 * time.Second
+)
+
+func openRegularNoBlock(full string) (*os.File, os.FileInfo, error) {
+	info, err := os.Stat(full)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, info, errFSNonRegular
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return nil, nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, finfo, errFSNonRegular
+	}
+	return f, finfo, nil
+}
+
+func newFSLockToken() []byte {
+	var rnd [16]byte
+	_, _ = rand.Read(rnd[:])
+	return []byte(fmt.Sprintf("%d:%s\n", os.Getpid(), hex.EncodeToString(rnd[:])))
+}
+
+// acquireFSProcessLock provides a pure-stdlib ownership-verified lockfile in
+// os.TempDir() with periodic heartbeat renewal for non-Unix platforms lacking
+// flock(2). Storing the lockfile outside FSBackend.Root keeps the object
+// namespace clean.
+func acquireFSProcessLock(ctx context.Context, canonRoot string) (func(), error) {
+	lockPath := fsProcessLockPath(canonRoot)
+	token := newFSLockToken()
+	backoff := time.Millisecond
+
+	for {
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+		}
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, writeErr := f.Write(token)
+			closeErr := f.Close()
+			if writeErr != nil || closeErr != nil {
+				_ = os.Remove(lockPath)
+				return nil, fmt.Errorf("objstore: write FSBackend lock %q: %w", lockPath, errors.Join(writeErr, closeErr))
+			}
+
+			stopCh := make(chan struct{})
+			doneCh := make(chan struct{})
+			go func() {
+				defer close(doneCh)
+				ticker := time.NewTicker(fsCASLockHeartbeatInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopCh:
+						return
+					case now := <-ticker.C:
+						if cur, rErr := os.ReadFile(lockPath); rErr == nil && bytes.Equal(cur, token) {
+							_ = os.Chtimes(lockPath, now, now)
+						}
+					}
+				}
+			}()
+
+			return func() {
+				close(stopCh)
+				<-doneCh
+				if cur, rErr := os.ReadFile(lockPath); rErr == nil && bytes.Equal(cur, token) {
+					_ = os.Remove(lockPath)
+				}
+			}, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("objstore: acquire FSBackend lock %q: %w", lockPath, err)
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > fsCASLockStaleAfter {
+			if staleBody, rErr := os.ReadFile(lockPath); rErr == nil {
+				if info2, s2Err := os.Stat(lockPath); s2Err == nil && info2.ModTime().Equal(info.ModTime()) {
+					if curBody, r2Err := os.ReadFile(lockPath); r2Err == nil && bytes.Equal(staleBody, curBody) {
+						_ = os.Remove(lockPath)
+						continue
+					}
+				}
+			}
+		}
+		if ctx == nil {
+			time.Sleep(backoff)
+		} else {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if backoff < 10*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}

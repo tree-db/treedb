@@ -10,7 +10,8 @@
     "TreeDBProofs.accepted_trace_never_drains_during_active_cut",
     "TreeDBProofs.accepted_trace_poison_freezes_seal_and_prevents_double_release",
     "TreeDBProofs.accepted_trace_no_duplicate_custody_release",
-    "TreeDBProofs.accepted_trace_frontiers_well_formed"
+    "TreeDBProofs.accepted_trace_frontiers_well_formed",
+    "TreeDBProofs.runAcceptedTraceObs_eq_map_encodeStepObs"
   ],
   "go_symbols": [
     {

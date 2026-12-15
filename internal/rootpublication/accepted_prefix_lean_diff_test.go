@@ -1306,6 +1306,77 @@ func assertLeanOracleInputValidation(t *testing.T, client *proofs.OracleClient) 
 			}
 		})
 	}
+
+	// Long trace (2000 ops at capacity=64) exercises tail-recursive observation
+	// encoding and verifies the persistent oracle remains responsive afterwards.
+	t.Run("long_trace_2000_ops_cap_64_and_follow_up", func(t *testing.T) {
+		ops := make([]cowTraceOp, 0, 2000)
+		// 400 cycles x 5 ops = 2000 ops (reserve, record_assigned, install, capture_cut, complete_handoff).
+		for i := uint64(1); i <= 400; i++ {
+			ops = append(ops,
+				cowTraceOp{Op: "reserve"},
+				cowTraceOp{Op: "record_assigned", TicketNonce: i, FirstLSN: i, LastLSN: i},
+				cowTraceOp{Op: "install", TicketNonce: i, Seq: i, CustodyID: i},
+				cowTraceOp{Op: "capture_cut", ThroughV: i, ThroughC: i},
+				cowTraceOp{Op: "complete_handoff", CutNonce: i, SealSeq: i, AlreadySealed: true},
+			)
+		}
+		longIn := cowTraceInput{Capacity: 64, Ops: ops}
+		goOut, err := runGoAcceptedTrace(longIn, cowMutationNone)
+		if err != nil {
+			t.Fatalf("Go long trace failed: %v", err)
+		}
+		leanOut, _, err := runLeanAcceptedTrace(client, longIn)
+		if err != nil {
+			t.Fatalf("Lean long trace (2000 ops, cap=64) failed: %v", err)
+		}
+		if len(leanOut.Steps) != 2000 {
+			t.Fatalf("Lean long trace returned %d steps, want 2000", len(leanOut.Steps))
+		}
+		if stepIdx, eq := compareTraces(goOut, leanOut); !eq {
+			t.Fatalf("Go vs Lean diverged on 2000-op trace at step %d", stepIdx)
+		}
+		// Immediately serve a subsequent request on the same persistent oracle.
+		followUp := cowTraceInput{Capacity: 1, Ops: []cowTraceOp{{Op: "drain_sealed"}}}
+		followOut, _, err := runLeanAcceptedTrace(client, followUp)
+		if err != nil {
+			t.Fatalf("follow-up request after 2000-op trace failed: %v", err)
+		}
+		if len(followOut.Steps) != 1 || followOut.Steps[0].Err != "ok" {
+			t.Fatalf("unexpected follow-up response after 2000-op trace: %+v", followOut)
+		}
+	})
+
+	// Over-limit trace (10001 ops > maxOracleOps=10000) returns a clean
+	// validation error and leaves the persistent oracle responsive.
+	t.Run("ops_exceeds_max_10001_and_oracle_stays_responsive", func(t *testing.T) {
+		var sb strings.Builder
+		sb.Grow(10001*22 + 64)
+		sb.WriteString(`{"capacity":1,"ops":[`)
+		for i := 0; i < 10001; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`{"op":"drain_sealed"}`)
+		}
+		sb.WriteString(`]}`)
+		_, err := client.CallRaw(cowPrefixDomain, cowPrefixOp, json.RawMessage(sb.String()))
+		if err == nil {
+			t.Fatalf("Lean oracle unexpectedly accepted 10001-op trace")
+		}
+		if !strings.Contains(err.Error(), "ops length exceeds maximum (10000)") {
+			t.Fatalf("Lean oracle error = %q, want substring %q", err.Error(), "ops length exceeds maximum (10000)")
+		}
+		// Persistent oracle must immediately serve a subsequent request cleanly.
+		followUp := cowTraceInput{Capacity: 1, Ops: []cowTraceOp{{Op: "drain_sealed"}}}
+		followOut, _, err := runLeanAcceptedTrace(client, followUp)
+		if err != nil {
+			t.Fatalf("follow-up request after over-limit trace failed: %v", err)
+		}
+		if len(followOut.Steps) != 1 || followOut.Steps[0].Err != "ok" {
+			t.Fatalf("unexpected follow-up response after over-limit trace: %+v", followOut)
+		}
+	})
 }
 
 func TestAcceptedPrefixInitialFrontiersValidation(t *testing.T) {

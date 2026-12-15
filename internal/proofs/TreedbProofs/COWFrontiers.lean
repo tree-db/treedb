@@ -2391,6 +2391,10 @@ private def maxUInt64Nat : Nat := (1 <<< 64) - 1
     allocation (`List.replicate (capacity + 1)`) from untrusted JSON inputs. -/
 private def maxOracleCapacity : Nat := 4096
 
+/-- Upper bound on oracle trace operation count so oversized inputs fail fast
+    before allocating or stepping the state machine. -/
+private def maxOracleOps : Nat := 10000
+
 private def parseOptUInt64 (j : OracleJSON.Json) (k : String) : Except String (Option Nat) :=
   match j.getObjVal? k with
   | none => .ok none
@@ -2468,7 +2472,7 @@ private def parseOp (j : OracleJSON.Json) : Except String AcceptedOp := do
   | "close" => .ok .close
   | other => .error s!"unknown cow_prefix trace op: {other}"
 
-private def encodeStepObs (res : AcceptedStepResult) : OracleJSON.Json :=
+def encodeStepObs (res : AcceptedStepResult) : OracleJSON.Json :=
   let f := res.state.frontiers
   .obj [
     ("err", .str res.err.toStr),
@@ -2482,6 +2486,47 @@ private def encodeStepObs (res : AcceptedStepResult) : OracleJSON.Json :=
     ("active_cut_present", .bool res.state.activeCut.isSome),
     ("released", .arr (res.released.map (fun cid => .num (Int.ofNat cid))))
   ]
+
+/-- Tail-recursive oracle runner that encodes each step's scalar JSON
+    observation immediately and drops the intermediate `AcceptedPrefixModel`
+    state before advancing, reversing the accumulator once at the end. -/
+def runAcceptedTraceObsAux (st : AcceptedPrefixModel) :
+    List AcceptedOp → List OracleJSON.Json → List OracleJSON.Json
+  | [], acc => acc.reverse
+  | op :: rest, acc =>
+    let res := stepAcceptedPrefix st op
+    let obs := encodeStepObs res
+    runAcceptedTraceObsAux res.state rest (obs :: acc)
+
+def runAcceptedTraceObs (st : AcceptedPrefixModel) (ops : List AcceptedOp) :
+    List OracleJSON.Json :=
+  runAcceptedTraceObsAux st ops []
+
+private theorem runAcceptedTraceObsAux_eq (st : AcceptedPrefixModel) :
+    ∀ (ops : List AcceptedOp) (acc : List OracleJSON.Json),
+      runAcceptedTraceObsAux st ops acc =
+        acc.reverse ++ (runAcceptedTrace st ops).2.map encodeStepObs
+  | [], acc => by
+    simp [runAcceptedTraceObsAux, runAcceptedTrace]
+  | op :: rest, acc => by
+    simp only [runAcceptedTraceObsAux, runAcceptedTrace, List.map_cons]
+    rw [runAcceptedTraceObsAux_eq (stepAcceptedPrefix st op).state rest
+      (encodeStepObs (stepAcceptedPrefix st op) :: acc)]
+    simp [List.reverse_cons, List.append_assoc]
+
+/-- The tail-recursive observation-encoding oracle runner produces the exact
+    same JSON step observations as mapping `encodeStepObs` over the
+    theorem-bearing `runAcceptedTrace` specification. -/
+theorem runAcceptedTraceObs_eq_map_encodeStepObs
+    (st : AcceptedPrefixModel) (ops : List AcceptedOp) :
+    runAcceptedTraceObs st ops = (runAcceptedTrace st ops).2.map encodeStepObs := by
+  simp [runAcceptedTraceObs, runAcceptedTraceObsAux_eq]
+
+private def validateOracleOpsLength (opsJson : List OracleJSON.Json) : Except String Unit :=
+  if opsJson.length > maxOracleOps then
+    .error s!"ops length exceeds maximum ({maxOracleOps})"
+  else
+    .ok ()
 
 private def validateOracleCapacity (payload : OracleJSON.Json) : Except String Nat :=
   match payload.getObjVal? "capacity" >>= OracleJSON.Json.getNat? with
@@ -2533,10 +2578,11 @@ def COWFrontiers.handleOracle (op : String) (payload : OracleJSON.Json) :
     let opsJson ← match payload.getObjVal? "ops" >>= OracleJSON.Json.getArr? with
       | some xs => .ok xs
       | none => .error "missing or invalid 'ops' array"
+    validateOracleOpsLength opsJson
     let ops ← opsJson.mapM parseOp
     let s0 := initAcceptedPrefixModel cap initial
-    let (_, steps) := runAcceptedTrace s0 ops
-    .ok (.obj [("steps", .arr (steps.map encodeStepObs))])
+    let stepObs := runAcceptedTraceObs s0 ops
+    .ok (.obj [("steps", .arr stepObs)])
   | _ => .error s!"unsupported cow_prefix op: {op}"
 
 end TreeDBProofs
@@ -2550,3 +2596,4 @@ end TreeDBProofs
 #print axioms TreeDBProofs.accepted_trace_poison_freezes_seal_and_prevents_double_release
 #print axioms TreeDBProofs.accepted_trace_no_duplicate_custody_release
 #print axioms TreeDBProofs.accepted_trace_frontiers_well_formed
+#print axioms TreeDBProofs.runAcceptedTraceObs_eq_map_encodeStepObs

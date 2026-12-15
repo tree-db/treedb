@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -1104,10 +1105,14 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	// content-derived ETag and never permit stale CAS ABA reuse.
 	pointerJSON := versionedJSON
 	if expected != "" {
-		nextGen := curGCGen + 1
-		if manifest.GCGeneration >= nextGen {
-			nextGen = manifest.GCGeneration + 1
+		baseGen := curGCGen
+		if manifest.GCGeneration > baseGen {
+			baseGen = manifest.GCGeneration
 		}
+		if baseGen == math.MaxUint64 {
+			return "", errors.New("objstore: manifest gc_generation overflow")
+		}
+		nextGen := baseGen + 1
 		ptrManifest := *manifest
 		ptrManifest.GCGeneration = nextGen
 		pointerJSON, err = marshalManifestJSON(&ptrManifest)

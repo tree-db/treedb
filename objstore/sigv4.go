@@ -73,16 +73,45 @@ type SigV4Transport struct {
 	Config SigV4Config
 }
 
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameOriginURLs(base, target *url.URL) bool {
+	if base == nil || target == nil || base.Scheme == "" || target.Scheme == "" || base.Hostname() == "" || target.Hostname() == "" {
+		return false
+	}
+	if !strings.EqualFold(base.Scheme, target.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(base.Hostname(), target.Hostname()) {
+		return false
+	}
+	return effectiveURLPort(base) == effectiveURLPort(target)
+}
+
 func sameOriginRedirectCheck(baseURL string, next func(*http.Request, []*http.Request) error) (func(*http.Request, []*http.Request) error, error) {
 	parsedBase, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || parsedBase.Scheme == "" || parsedBase.Host == "" {
-		return nil, fmt.Errorf("objstore: invalid S3 baseURL %q", baseURL)
+	if err != nil || parsedBase.Scheme == "" || parsedBase.Hostname() == "" {
+		return nil, fmt.Errorf("objstore: invalid baseURL %q", baseURL)
 	}
 	return func(req *http.Request, via []*http.Request) error {
-		if req == nil || req.URL == nil ||
-			!strings.EqualFold(req.URL.Scheme, parsedBase.Scheme) ||
-			!strings.EqualFold(req.URL.Host, parsedBase.Host) {
-			return fmt.Errorf("objstore: refused cross-origin redirect from %s://%s to %v", parsedBase.Scheme, parsedBase.Host, req.URL)
+		if req == nil || req.URL == nil || !sameOriginURLs(parsedBase, req.URL) {
+			target := "<nil>"
+			if req != nil && req.URL != nil {
+				target = req.URL.Scheme + "://" + req.URL.Host
+			}
+			return fmt.Errorf("objstore: refused cross-origin or scheme-changing redirect from %s://%s to %s", parsedBase.Scheme, parsedBase.Host, target)
 		}
 		if next != nil {
 			return next(req, via)

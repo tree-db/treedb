@@ -160,6 +160,11 @@ func (b *HTTPBackend) putHTTPClient() *http.Client {
 	base := b.httpClient()
 	cloned := *base
 	prev := cloned.CheckRedirect
+	var originCheck func(*http.Request, []*http.Request) error
+	var originErr error
+	if b != nil && strings.TrimSpace(b.BaseURL) != "" {
+		originCheck, originErr = sameOriginRedirectCheck(b.BaseURL, prev)
+	}
 	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req == nil || req.Method != http.MethodPut {
 			method := ""
@@ -167,6 +172,12 @@ func (b *HTTPBackend) putHTTPClient() *http.Client {
 				method = req.Method
 			}
 			return fmt.Errorf("objstore: refused method-changing redirect from PUT to %s", method)
+		}
+		if originErr != nil {
+			return originErr
+		}
+		if originCheck != nil {
+			return originCheck(req, via)
 		}
 		if prev != nil {
 			return prev(req, via)
@@ -507,14 +518,17 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	}
 	defer unlock()
 
-	curFile, curInfo, openErr := openRegularNoBlock(full)
+	curFile, _, openErr := openRegularNoBlock(full)
 	if openErr != nil {
 		if errors.Is(openErr, os.ErrNotExist) || errors.Is(openErr, errFSNonRegular) {
 			return "", fmt.Errorf("%w: key %q does not exist", ErrPreconditionFailed, key)
 		}
 		return "", openErr
 	}
-	curETag, etagErr := b.objectETagFromFile(cleanKey, curFile, curInfo)
+	// Hash the open regular file directly under the root mutation lock rather
+	// than trusting the (inode, size, mtime) ETag cache, so an external
+	// in-place overwrite with preserved/restored mtime can never pass CAS.
+	curETag, etagErr := hashOpenFileETag(curFile)
 	_ = curFile.Close()
 	if etagErr != nil {
 		return "", etagErr

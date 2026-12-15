@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -581,6 +582,16 @@ func TestHTTPBackend_ListObjectsV2_XMLAndLimitEdgeCases(t *testing.T) {
 				wantErr: true,
 			},
 			{
+				name:    "MalformedValueWithoutTokenRejected",
+				body:    `<ListBucketResult><IsTruncated>tru</IsTruncated></ListBucketResult>`,
+				wantErr: true,
+			},
+			{
+				name:    "TrailingGarbageAfterCloseTagRejected",
+				body:    `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult><Error/>`,
+				wantErr: true,
+			},
+			{
 				name:          "NumericOneAccepted",
 				body:          `<ListBucketResult><IsTruncated>1</IsTruncated><NextContinuationToken>tok-1</NextContinuationToken></ListBucketResult>`,
 				wantTruncated: true,
@@ -591,6 +602,11 @@ func TestHTTPBackend_ListObjectsV2_XMLAndLimitEdgeCases(t *testing.T) {
 				body:          `<ListBucketResult><IsTruncated>0</IsTruncated></ListBucketResult>`,
 				wantTruncated: false,
 				wantCursor:    "",
+			},
+			{
+				name:    "MissingIsTruncatedWithoutTokenRejected",
+				body:    `<ListBucketResult></ListBucketResult>`,
+				wantErr: true,
 			},
 			{
 				name:    "MissingIsTruncatedWithTokenRejected",
@@ -824,12 +840,12 @@ func TestGarbageCollectRemote_FailClosedCases(t *testing.T) {
 	}
 
 	// 6. Corrupt versioned snapshot manifest under snapshots/ fails closed with 0 deletions!
-	env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
+	env.putAt(t, "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
 	env.putAt(t, "snapshots/snap-corrupt/manifest.json", []byte("{corrupt"), env.now.Add(-2*time.Hour))
 	if _, err := objstore.GarbageCollectRemote(ctx, env.mb, "", objstore.GCOptions{KeepRecentSnapshots: 1}); err == nil {
 		t.Fatal("expected GarbageCollectRemote to fail closed on corrupt versioned snapshot manifest")
 	}
-	if !env.exists("objects/aa/deadbeef/orphan.log") {
+	if !env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 		t.Fatal("orphan object must NOT be deleted when a versioned manifest is corrupt")
 	}
 
@@ -839,7 +855,7 @@ func TestGarbageCollectRemote_FailClosedCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GC empty prefix: %v", err)
 	}
-	if statsEmptyPrefix.UnreferencedObjectsDeleted != 1 || env.exists("objects/aa/deadbeef/orphan.log") {
+	if statsEmptyPrefix.UnreferencedObjectsDeleted != 1 || env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 		t.Fatalf("GC empty prefix stats=%+v", statsEmptyPrefix)
 	}
 }
@@ -902,8 +918,8 @@ func TestGarbageCollectRemote_RetentionPinningMinAgeDryRunMaxDeletesAndPrefixIso
 		}, true)
 
 	// Orphan old object (2h old -> eligible) and orphan in-flight upload (5m old -> protected by MinObjectAge=15m).
-	env.putAt(t, "objects/ff/deadbeef/orphan-old.log", []byte("orphan-old-bytes"), baseNow.Add(-2*time.Hour))
-	env.putAt(t, "objects/ee/cafebabe/inflight-new.log", []byte("inflight-upload-bytes"), baseNow.Add(-5*time.Minute))
+	env.putAt(t, "objects/ff/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/orphan-old.log", []byte("orphan-old-bytes"), baseNow.Add(-2*time.Hour))
+	env.putAt(t, "objects/ee/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/inflight-new.log", []byte("inflight-upload-bytes"), baseNow.Add(-5*time.Minute))
 
 	// Sibling prefix object MUST NEVER be touched by GC on "prod/tenant-a".
 	env.mb.SetNow(func() time.Time { return baseNow.Add(-24 * time.Hour) })
@@ -979,7 +995,7 @@ func TestGarbageCollectRemote_RetentionPinningMinAgeDryRunMaxDeletesAndPrefixIso
 		"snapshots/snap-5/meta.tar.zst",
 		m5.RemoteSegments[0].ObjectKey,
 		m5.RemoteColumnAssets[0].ObjectKey,
-		"objects/ee/cafebabe/inflight-new.log", // protected by MinObjectAge
+		"objects/ee/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/inflight-new.log", // protected by MinObjectAge
 	}
 	for _, rel := range mustExist {
 		if !env.exists(rel) {
@@ -992,7 +1008,7 @@ func TestGarbageCollectRemote_RetentionPinningMinAgeDryRunMaxDeletesAndPrefixIso
 		"snapshots/snap-1/meta.tar.zst",
 		m1.RemoteSegments[1].ObjectKey,
 		m1.RemoteColumnAssets[0].ObjectKey,
-		"objects/ff/deadbeef/orphan-old.log",
+		"objects/ff/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/orphan-old.log",
 	}
 	for _, rel := range mustBeDeleted {
 		if env.exists(rel) {
@@ -1015,7 +1031,7 @@ func TestGarbageCollectRemote_RetentionPinningMinAgeDryRunMaxDeletesAndPrefixIso
 	if laterStats.UnreferencedObjectsDeleted != 1 || laterStats.SkippedTooNew != 0 {
 		t.Fatalf("Later GC stats=%+v want unref=1 skipped=0", laterStats)
 	}
-	if env.exists("objects/ee/cafebabe/inflight-new.log") {
+	if env.exists("objects/ee/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/inflight-new.log") {
 		t.Fatal("aged-out orphan should have been reclaimed")
 	}
 }
@@ -1112,7 +1128,7 @@ func TestGarbageCollectRemote_EndToEndFSAndHTTPWithRealTreeDB(t *testing.T) {
 		}
 
 		// Plant an unreferenced orphan object under the prefix.
-		orphanKey := prefix + "/objects/00/deadbeef/orphan.log"
+		orphanKey := prefix + "/objects/00/0000000000000000000000000000000000000000000000000000000000000000/orphan.log"
 		if err := backend.Put(ctx, orphanKey, bytes.Repeat([]byte("orphan"), 128), "application/octet-stream"); err != nil {
 			t.Fatalf("%s: Put orphan: %v", name, err)
 		}
@@ -1252,7 +1268,7 @@ func TestGarbageCollectRemote_FailoverUsesAuthoritativePrimaryOnly(t *testing.T)
 	primaryEnv := &gcTestEnv{mb: primary.mb, prefix: "cluster/db", now: baseNow}
 	mPrimary := primaryEnv.publishSyntheticSnapshot(t, "snap-primary", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
 		map[string][]byte{"value_vlog/value-l0-000001.log": []byte("primary-live-segment")}, nil, true)
-	primaryEnv.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), baseNow.Add(-2*time.Hour))
+	primaryEnv.putAt(t, "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log", []byte("orphan"), baseNow.Add(-2*time.Hour))
 
 	// Fallback has a DIVERGENT stale snapshot pointing at a completely different segment!
 	fallbackEnv := &gcTestEnv{mb: fallback, prefix: "cluster/db", now: baseNow}
@@ -1288,7 +1304,7 @@ func TestGarbageCollectRemote_FailoverUsesAuthoritativePrimaryOnly(t *testing.T)
 	if !errors.Is(gcErr, errPrimary503) || !strings.Contains(gcErr.Error(), "cluster/db/manifest.json") {
 		t.Fatalf("expected GC to fail on authoritative live manifest read with sentinel errPrimary503, got %v", gcErr)
 	}
-	if !primaryEnv.exists(mPrimary.RemoteSegments[0].ObjectKey) || !primaryEnv.exists("objects/aa/deadbeef/orphan.log") {
+	if !primaryEnv.exists(mPrimary.RemoteSegments[0].ObjectKey) || !primaryEnv.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 		t.Fatal("primary must have 0 deletions when primary Get fails")
 	}
 
@@ -1306,9 +1322,9 @@ func TestGarbageCollectRemote_FailoverUsesAuthoritativePrimaryOnly(t *testing.T)
 	if err != nil {
 		t.Fatalf("GC on FailoverBackend with healthy primary during open circuit: %v", err)
 	}
-	if stats.UnreferencedObjectsDeleted != 1 || !primaryEnv.exists(mPrimary.RemoteSegments[0].ObjectKey) || primaryEnv.exists("objects/aa/deadbeef/orphan.log") {
+	if stats.UnreferencedObjectsDeleted != 1 || !primaryEnv.exists(mPrimary.RemoteSegments[0].ObjectKey) || primaryEnv.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 		t.Fatalf("unexpected GC result on FailoverBackend: stats=%+v primaryLive=%v orphanExists=%v",
-			stats, primaryEnv.exists(mPrimary.RemoteSegments[0].ObjectKey), primaryEnv.exists("objects/aa/deadbeef/orphan.log"))
+			stats, primaryEnv.exists(mPrimary.RemoteSegments[0].ObjectKey), primaryEnv.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log"))
 	}
 }
 
@@ -1353,7 +1369,7 @@ func TestGarbageCollectRemote_FailClosedOnVanishedOrMissingPinnedManifest(t *tes
 			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("s1")}, nil, false)
 		env.publishSyntheticSnapshot(t, "snap-2", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
 			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("s2")}, nil, true)
-		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), baseNow.Add(-3*time.Hour))
+		env.putAt(t, "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log", []byte("orphan"), baseNow.Add(-3*time.Hour))
 
 		wrapped := &customListGetBackend{
 			MemoryBackend: mb,
@@ -1365,7 +1381,7 @@ func TestGarbageCollectRemote_FailClosedOnVanishedOrMissingPinnedManifest(t *tes
 		}); err == nil {
 			t.Fatal("expected GC to abort when a listed versioned manifest returns ErrNotFound")
 		}
-		if wrapped.deleteCalls != 0 || !env.exists("objects/aa/deadbeef/orphan.log") {
+		if wrapped.deleteCalls != 0 || !env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 			t.Fatalf("expected 0 deletions when listed manifest vanished, got deleteCalls=%d", wrapped.deleteCalls)
 		}
 	})
@@ -1375,7 +1391,7 @@ func TestGarbageCollectRemote_FailClosedOnVanishedOrMissingPinnedManifest(t *tes
 		env := &gcTestEnv{mb: mb, prefix: "db", now: baseNow}
 		env.publishSyntheticSnapshot(t, "snap-live", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
 			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("live")}, nil, true)
-		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), baseNow.Add(-3*time.Hour))
+		env.putAt(t, "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log", []byte("orphan"), baseNow.Add(-3*time.Hour))
 
 		wrapped := &customListGetBackend{MemoryBackend: mb}
 		if _, err := objstore.GarbageCollectRemote(ctx, wrapped, "db", objstore.GCOptions{
@@ -1385,7 +1401,7 @@ func TestGarbageCollectRemote_FailClosedOnVanishedOrMissingPinnedManifest(t *tes
 		}); err == nil {
 			t.Fatal("expected GC to fail closed when PinnedSnapshotIDs contains an unresolved snapshot ID")
 		}
-		if wrapped.deleteCalls != 0 || !env.exists("objects/aa/deadbeef/orphan.log") {
+		if wrapped.deleteCalls != 0 || !env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 			t.Fatalf("expected 0 deletions for unresolved pinned snapshot, got deleteCalls=%d", wrapped.deleteCalls)
 		}
 	})
@@ -1456,7 +1472,7 @@ func TestGarbageCollectRemote_NonCanonicalPrefixAndListedKeysFailClosed(t *testi
 			env := &gcTestEnv{mb: mb, prefix: "db", now: baseNow}
 			env.publishSyntheticSnapshot(t, "snap-live", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
 				map[string][]byte{"value_vlog/value-l0-000001.log": []byte("live")}, nil, true)
-			env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), baseNow.Add(-3*time.Hour))
+			env.putAt(t, "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log", []byte("orphan"), baseNow.Add(-3*time.Hour))
 
 			wrapped := &customListGetBackend{
 				MemoryBackend: mb,
@@ -1471,7 +1487,7 @@ func TestGarbageCollectRemote_NonCanonicalPrefixAndListedKeysFailClosed(t *testi
 			if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
 				t.Fatalf("expected GC error containing %q for bad listed key %q, got %v", tc.wantErrSubstr, tc.key, err)
 			}
-			if wrapped.deleteCalls != 0 || !env.exists("manifest.json") || !env.exists("objects/aa/deadbeef/orphan.log") {
+			if wrapped.deleteCalls != 0 || !env.exists("manifest.json") || !env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 				t.Fatalf("bad listed key %q caused deletions (deleteCalls=%d)", tc.key, wrapped.deleteCalls)
 			}
 		})
@@ -1822,13 +1838,13 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 		mb := objstore.NewMemoryBackend()
 		env := &gcTestEnv{mb: mb, prefix: "unfence", now: time.Now().UTC()}
 		env.publishSyntheticSnapshot(t, "snap-1", env.now.Add(-1*time.Hour), env.now.Add(-1*time.Hour), nil, nil, true)
-		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
+		env.putAt(t, "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
 
 		nc := &nonConditionalListDeleteBackend{mb: mb}
 		if _, err := objstore.GarbageCollectRemote(ctx, nc, "unfence", objstore.GCOptions{KeepRecentSnapshots: 1}); err == nil {
 			t.Fatal("expected non-conditional backend GC to fail closed when AllowUnfenced=false")
 		}
-		if !env.exists("objects/aa/deadbeef/orphan.log") {
+		if !env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 			t.Fatal("orphan deleted despite AllowUnfenced=false failure")
 		}
 		stats, err := objstore.GarbageCollectRemote(ctx, nc, "unfence", objstore.GCOptions{
@@ -1846,14 +1862,14 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 		mb := objstore.NewMemoryBackend()
 		env := &gcTestEnv{mb: mb, prefix: "nogwe", now: time.Now().UTC()}
 		env.publishSyntheticSnapshot(t, "snap-1", env.now.Add(-1*time.Hour), env.now.Add(-1*time.Hour), nil, nil, true)
-		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
+		env.putAt(t, "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
 
 		noGWE := &conditionalWithoutGetWithETagBackend{mb: mb}
 		_, err := objstore.GarbageCollectRemote(ctx, noGWE, "nogwe", objstore.GCOptions{KeepRecentSnapshots: 1})
 		if !errors.Is(err, errors.ErrUnsupported) {
 			t.Fatalf("expected ErrUnsupported for ConditionalBackend without GetWithETagBackend, got %v", err)
 		}
-		if !env.exists("objects/aa/deadbeef/orphan.log") {
+		if !env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 			t.Fatal("orphan deleted despite missing GetWithETagBackend")
 		}
 	})
@@ -1863,15 +1879,54 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 		mb := objstore.NewMemoryBackend()
 		env := &gcTestEnv{mb: mb, prefix: "cycle", now: time.Now().UTC()}
 		env.publishSyntheticSnapshot(t, "snap-1", env.now.Add(-1*time.Hour), env.now.Add(-1*time.Hour), nil, nil, true)
-		env.putAt(t, "objects/aa/deadbeef/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
+		env.putAt(t, "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
 
 		cb := &cursorCycleBackend{MemoryBackend: mb}
 		_, err := objstore.GarbageCollectRemote(ctx, cb, "cycle", objstore.GCOptions{KeepRecentSnapshots: 1})
 		if err == nil || !strings.Contains(err.Error(), "cursor cycle") {
 			t.Fatalf("expected cursor cycle error, got %v", err)
 		}
-		if cb.deleteCalls != 0 || !env.exists("objects/aa/deadbeef/orphan.log") {
+		if cb.deleteCalls != 0 || !env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
 			t.Fatalf("cursor cycle caused deletions (deleteCalls=%d)", cb.deleteCalls)
+		}
+	})
+
+	// ListObjectsV2 omitting <IsTruncated> MUST fail closed in GC with 0 deletions.
+	t.Run("MissingIsTruncatedAbortsGCWithZeroDeletions", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: "notrunc", now: time.Now().UTC()}
+		env.publishSyntheticSnapshot(t, "snap-1", env.now.Add(-1*time.Hour), env.now.Add(-1*time.Hour), nil, nil, true)
+		env.putAt(t, "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log", []byte("orphan"), env.now.Add(-2*time.Hour))
+
+		mock := &s3ListMockServer{mb: mb}
+		var deleteMu sync.Mutex
+		deleteCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>notrunc/objects/aa/deadbeef/orphan.log</Key><Size>6</Size><ETag>&quot;a&quot;</ETag></Contents></ListBucketResult>`))
+				return
+			}
+			if r.Method == http.MethodDelete {
+				deleteMu.Lock()
+				deleteCalls++
+				deleteMu.Unlock()
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		defer srv.Close()
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		_, err := objstore.GarbageCollectRemote(ctx, hb, "notrunc", objstore.GCOptions{KeepRecentSnapshots: 1})
+		if err == nil || !strings.Contains(err.Error(), "IsTruncated") {
+			t.Fatalf("expected GC error mentioning IsTruncated, got %v", err)
+		}
+		deleteMu.Lock()
+		gotDeletes := deleteCalls
+		deleteMu.Unlock()
+		if gotDeletes != 0 || !env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log") {
+			t.Fatalf("missing <IsTruncated> caused deletions: deleteCalls=%d orphanExists=%v", gotDeletes, env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log"))
 		}
 	})
 }
@@ -2113,6 +2168,26 @@ func TestGarbageCollectRemote_GCGenerationPreventsStalePreGCETagReuse(t *testing
 	if env.exists("snapshots/snap-B/manifest.json") {
 		t.Fatal("subsequent fenced GC did not reap orphaned snapshots/snap-B/manifest.json")
 	}
+
+	// GCGeneration == math.MaxUint64 MUST fail closed in both
+	// PublishManifestConditional and GarbageCollectRemote without wrapping to 0.
+	maxGenManifest := *mA
+	maxGenManifest.GCGeneration = math.MaxUint64
+	maxGenJSON, _ := json.MarshalIndent(&maxGenManifest, "", "  ")
+	maxGenJSON = append(maxGenJSON, '\n')
+	if err := mb.Put(ctx, prefix+"/manifest.json", maxGenJSON, "application/json"); err != nil {
+		t.Fatalf("Put maxGenManifest: %v", err)
+	}
+	maxMeta, err := mb.Stat(ctx, prefix+"/manifest.json")
+	if err != nil {
+		t.Fatalf("Stat maxGenManifest: %v", err)
+	}
+	if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mA, maxMeta.ETag); err == nil || !strings.Contains(err.Error(), "overflow") {
+		t.Fatalf("expected gc_generation overflow error on PublishManifestConditional, got %v", err)
+	}
+	if _, err := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{KeepRecentSnapshots: 1}); err == nil || !strings.Contains(err.Error(), "overflow") {
+		t.Fatalf("expected gc_generation overflow error on GarbageCollectRemote, got %v", err)
+	}
 }
 
 func TestGarbageCollectRemote_PreservesUnrelatedFilesAndNestedChildDB(t *testing.T) {
@@ -2135,13 +2210,18 @@ func TestGarbageCollectRemote_PreservesUnrelatedFilesAndNestedChildDB(t *testing
 				map[string][]byte{"value_vlog/value-l0-000001.log": []byte("parent-old-seg")}, nil, false)
 			m2 := env.publishSyntheticSnapshot(t, "snap-2", baseNow.Add(-1*time.Hour), baseNow.Add(-1*time.Hour),
 				map[string][]byte{"value_vlog/value-l0-000002.log": []byte("parent-live-seg")}, nil, true)
-			env.putAt(t, "objects/ff/deadbeef/orphan.log", []byte("parent-orphan"), baseNow.Add(-4*time.Hour))
+			env.putAt(t, "objects/ff/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/orphan.log", []byte("parent-orphan"), baseNow.Add(-4*time.Hour))
 
-			// Plant unrelated app files, custom pointer manifest, and splitset.json under prefix.
+			// Plant unrelated app files, custom pointer manifest, splitset.json,
+			// and non-content-addressed files/child DBs under objects/.
 			unrelatedRel := []string{
 				"app/readme.txt",
 				"custom-manifest.json",
 				"splitset.json",
+				"objects/notes.txt",
+				"objects/child/manifest.json",
+				"objects/child/snapshots/c1/manifest.json",
+				"objects/zz/not-a-sha256-hex/keep.log",
 			}
 			for _, rel := range unrelatedRel {
 				env.putAt(t, rel, []byte("keep:"+rel), baseNow.Add(-24*time.Hour))
@@ -2167,7 +2247,7 @@ func TestGarbageCollectRemote_PreservesUnrelatedFilesAndNestedChildDB(t *testing
 			if stats.ExpiredManifestsDeleted != 1 || stats.UnreferencedObjectsDeleted != 3 {
 				t.Fatalf("GC(%q) unexpected stats=%+v want expired=1 unref=3", tc.prefix, stats)
 			}
-			if env.exists("snapshots/snap-1/manifest.json") || env.exists(m1.RemoteSegments[0].ObjectKey) || env.exists("objects/ff/deadbeef/orphan.log") {
+			if env.exists("snapshots/snap-1/manifest.json") || env.exists(m1.RemoteSegments[0].ObjectKey) || env.exists("objects/ff/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/orphan.log") {
 				t.Fatalf("GC(%q) failed to reclaim parent's expired/unreferenced TreeDB objects", tc.prefix)
 			}
 			if !env.exists("manifest.json") || !env.exists("snapshots/snap-2/manifest.json") || !env.exists(m2.RemoteSegments[0].ObjectKey) {

@@ -1547,8 +1547,72 @@ func TestHTTPBackend_RejectsPUTRedirectToGETAndCrossOriginSigV4(t *testing.T) {
 	if _, err := expBackend.Get(ctx, "secret-obj"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
 		t.Fatalf("expected S3Express Get cross-origin redirect refusal, got %v", err)
 	}
+
+	// Plain HTTPBackend with Bearer header must ALSO refuse cross-origin
+	// redirects on Get and List (without mutating caller's http.Client), and
+	// plain PUT without headers must refuse cross-origin redirects too.
+	bearerBackend := objstore.NewHTTPBackend(originSrv.URL, originSrv.Client(), map[string]string{
+		"Authorization": "Bearer super-secret-token",
+	})
+	if _, err := bearerBackend.Get(ctx, "secret-obj"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected bearer HTTPBackend Get cross-origin redirect refusal, got %v", err)
+	}
+	if _, err := bearerBackend.List(ctx, "", "", 10); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected bearer HTTPBackend List cross-origin redirect refusal, got %v", err)
+	}
+	plainPutBackend := objstore.NewHTTPBackend(originSrv.URL, originSrv.Client(), nil)
+	if err := plainPutBackend.Put(ctx, "k", []byte("v"), "text/plain"); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected plain HTTPBackend Put cross-origin redirect refusal, got %v", err)
+	}
 	if hits := foreignHits.Load(); hits != 0 {
 		t.Fatalf("foreign origin received %d leaked requests (want 0)", hits)
+	}
+
+	// 3. Default-port normalization (https://host -> https://host:443 allowed)
+	//    and HTTPS -> HTTP scheme downgrade refusal (CWE-319).
+	var downgradeHits atomic.Int32
+	portClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Scheme == "http" {
+				downgradeHits.Add(1)
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("leaked")), Request: req}, nil
+			}
+			switch req.URL.Path {
+			case "/norm-port":
+				hdr := make(http.Header)
+				hdr.Set("Location", "https://bucket.example:443/norm-port-final")
+				return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: hdr, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+			case "/norm-port-final":
+				hdr := make(http.Header)
+				hdr.Set("ETag", `"norm-ok"`)
+				return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(strings.NewReader("port-normalized")), Request: req}, nil
+			case "/downgrade":
+				hdr := make(http.Header)
+				hdr.Set("Location", "http://bucket.example/downgraded")
+				return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: hdr, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+			}
+		}),
+	}
+	httpsSig, err := objstore.NewS3SigV4Backend("https://bucket.example", objstore.SigV4Config{
+		AccessKeyID:     "AKIA_HTTPS",
+		SecretAccessKey: "SECRET_HTTPS",
+		Region:          "us-east-1",
+		Now:             func() time.Time { return baseNow },
+	}, portClient, nil)
+	if err != nil {
+		t.Fatalf("NewS3SigV4Backend https: %v", err)
+	}
+	normGot, err := httpsSig.Get(ctx, "norm-port")
+	if err != nil || string(normGot) != "port-normalized" {
+		t.Fatalf("expected https://host -> https://host:443 redirect allowed, got=%q err=%v", normGot, err)
+	}
+	if _, err := httpsSig.Get(ctx, "downgrade"); err == nil || !strings.Contains(err.Error(), "scheme-changing") {
+		t.Fatalf("expected HTTPS->HTTP downgrade refusal, got %v", err)
+	}
+	if hits := downgradeHits.Load(); hits != 0 {
+		t.Fatalf("HTTP downgrade target received %d hits (want 0)", hits)
 	}
 }
 
@@ -2102,4 +2166,67 @@ func TestFSBackend_FailedWritesLeakNoTempOrLockFiles(t *testing.T) {
 	}
 
 	assertNoFSInternalFiles(t, root)
+}
+
+func TestFSBackend_PutIfMatchRejectsStaleCacheOnInPlaceOverwriteWithRestoredMTime(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	fb, err := objstore.NewFSBackend(root)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	origPayload := []byte("AAAA")
+	if err := fb.Put(ctx, "cas/inplace.bin", origPayload, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	meta, err := fb.Stat(ctx, "cas/inplace.bin")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	origETag := meta.ETag
+
+	fullPath := filepath.Join(root, "cas", "inplace.bin")
+	origInfo, err := os.Stat(fullPath)
+	if err != nil {
+		t.Fatalf("os.Stat: %v", err)
+	}
+	origMod := origInfo.ModTime()
+
+	// Overwrite the file in-place with same size and restore exact mtime so
+	// (inode, size, mtime) matches fb's etagCache entry!
+	inPlacePayload := []byte("BBBB")
+	f, err := os.OpenFile(fullPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("OpenFile in-place: %v", err)
+	}
+	if _, err := f.WriteAt(inPlacePayload, 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt in-place: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close in-place: %v", err)
+	}
+	if err := os.Chtimes(fullPath, origMod, origMod); err != nil {
+		t.Fatalf("Chtimes restore: %v", err)
+	}
+
+	// PutIfMatch with stale origETag MUST hash the open FD directly and reject!
+	if _, err := fb.PutIfMatch(ctx, "cas/inplace.bin", []byte("CCCC"), "application/octet-stream", origETag); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("PutIfMatch with stale cached ETag after in-place overwrite err=%v, want ErrPreconditionFailed", err)
+	}
+	got, err := fb.Get(ctx, "cas/inplace.bin")
+	if err != nil || !bytes.Equal(got, inPlacePayload) {
+		t.Fatalf("file corrupted by stale PutIfMatch: got=%q err=%v want %q", got, err, inPlacePayload)
+	}
+
+	// PutIfMatch with the actual on-disk content ETag MUST succeed.
+	etagB := `"` + testSHA256(inPlacePayload) + `"`
+	if _, err := fb.PutIfMatch(ctx, "cas/inplace.bin", []byte("CCCC"), "application/octet-stream", etagB); err != nil {
+		t.Fatalf("PutIfMatch with true on-disk ETag failed: %v", err)
+	}
+	got2, err := fb.Get(ctx, "cas/inplace.bin")
+	if err != nil || string(got2) != "CCCC" {
+		t.Fatalf("Get after valid PutIfMatch: got=%q err=%v want CCCC", got2, err)
+	}
 }

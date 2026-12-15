@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"sort"
 	"strings"
@@ -218,15 +219,17 @@ func readAuthoritativeManifestWithETag(ctx context.Context, authBackend Backend,
 // isTreeDBManagedGCKey reports whether key (already validated as canonical)
 // resides strictly inside TreeDB's owned snapshot or content-addressed object
 // namespaces directly under canonicalPrefix:
-//   - <prefix>/snapshots/<snapID>/<file> (versioned manifests & meta archives)
-//   - <prefix>/objects/<...>             (content-addressed segments & assets)
+//   - <prefix>/snapshots/<snapID>/<file>        (versioned manifests & meta archives)
+//   - <prefix>/objects/<2-hex>/<64-hex>/<file>  (content-addressed segments & assets)
 //
 // Unrelated application objects, custom pointer manifests, and nested child-DB
-// prefixes (such as <prefix>/child/manifest.json or <prefix>/child/objects/...)
-// are never managed or deleted by GarbageCollectRemote.
+// prefixes (including <prefix>/child/... or <prefix>/objects/child/...) are
+// never managed or deleted by GarbageCollectRemote.
 func isTreeDBManagedGCKey(key, snapshotsPrefix, objectsPrefix string) bool {
 	if strings.HasPrefix(key, objectsPrefix) {
-		return len(key) > len(objectsPrefix)
+		rest := strings.TrimPrefix(key, objectsPrefix)
+		parts := strings.Split(rest, "/")
+		return len(parts) == 3 && len(parts[0]) == 2 && isValidSHA256Hex(parts[1]) && parts[0] == parts[1][:2] && parts[2] != ""
 	}
 	if strings.HasPrefix(key, snapshotsPrefix) {
 		rest := strings.TrimPrefix(key, snapshotsPrefix)
@@ -380,6 +383,9 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		if leaseErr := checkActiveGCLease(&liveManifest, leaseNow); leaseErr != nil {
 			return GCStats{}, leaseErr
 		}
+		if liveManifest.GCGeneration == math.MaxUint64 {
+			return GCStats{}, errors.New("objstore: gc live manifest gc_generation overflow")
+		}
 		leaseID = newGCLeaseID(leaseNow)
 		leaseExpires = leaseNow.Add(leaseTTL)
 		nextGCGen := liveManifest.GCGeneration + 1
@@ -415,12 +421,8 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			if !fenced {
 				return
 			}
-			releaseCtx := ctx
-			if releaseCtx.Err() != nil {
-				var cancel context.CancelFunc
-				releaseCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-			}
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
 			if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && retErr == nil {
 				retErr = fmt.Errorf("objstore: gc release lease on %q: %w", liveManifestKey, relErr)
 			}

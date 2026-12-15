@@ -161,7 +161,6 @@ func (b *HTTPBackend) List(ctx context.Context, prefix, cursor string, maxKeys i
 		return ListPage{}, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.CopyN(io.Discard, resp.Body, 4<<10)
 		_ = resp.Body.Close()
 		return ListPage{}, fmt.Errorf("objstore: LIST %q failed with status %d", cleanPrefix, resp.StatusCode)
 	}
@@ -250,14 +249,32 @@ func decodeListObjectsV2XML(r io.Reader) (ListPage, error) {
 					}
 					page.Objects = filtered
 				}
+				if !sawIsTruncated {
+					return ListPage{}, errors.New("objstore: ListObjectsV2 response missing <IsTruncated>")
+				}
 				if page.Truncated && page.NextCursor == "" {
 					return ListPage{}, errors.New("objstore: ListObjectsV2 response truncated without NextContinuationToken")
 				}
 				if !page.Truncated && page.NextCursor != "" {
-					if !sawIsTruncated {
-						return ListPage{}, errors.New("objstore: ListObjectsV2 response missing <IsTruncated> with non-empty NextContinuationToken")
-					}
 					return ListPage{}, errors.New("objstore: ListObjectsV2 response has IsTruncated=false with non-empty NextContinuationToken")
+				}
+				// Verify no trailing garbage, second root element, or read/size-limit
+				// error follows </ListBucketResult>.
+				for {
+					tailTok, tailErr := dec.Token()
+					if errors.Is(tailErr, io.EOF) {
+						break
+					}
+					if tailErr != nil {
+						if lr.N == 0 {
+							return ListPage{}, fmt.Errorf("objstore: ListObjectsV2 response exceeds %d byte limit", maxListObjectsResponseBytes)
+						}
+						return ListPage{}, fmt.Errorf("objstore: parse trailing ListObjectsV2 XML: %w", tailErr)
+					}
+					if cd, ok := tailTok.(xml.CharData); ok && len(strings.TrimSpace(string(cd))) == 0 {
+						continue
+					}
+					return ListPage{}, errors.New("objstore: unexpected trailing content after </ListBucketResult>")
 				}
 				return page, nil
 			}
@@ -472,12 +489,22 @@ func (b *FSBackend) List(ctx context.Context, prefix, cursor string, maxKeys int
 		if etagErr != nil {
 			return ListPage{}, etagErr
 		}
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return ListPage{}, cerr
+			}
+		}
 		pageObjs = append(pageObjs, ObjectEntry{
 			Key:          cand.key,
 			Size:         fi.Size(),
 			ETag:         etag,
 			LastModified: fi.ModTime().UTC(),
 		})
+	}
+	if ctx != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return ListPage{}, cerr
+		}
 	}
 
 	var nextCursor string

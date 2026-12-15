@@ -105,10 +105,23 @@ func NewHTTPBackend(baseURL string, client *http.Client, headers map[string]stri
 }
 
 func (b *HTTPBackend) httpClient() *http.Client {
+	base := http.DefaultClient
 	if b != nil && b.Client != nil {
-		return b.Client
+		base = b.Client
 	}
-	return http.DefaultClient
+	if b == nil || len(b.Headers) == 0 || strings.TrimSpace(b.BaseURL) == "" {
+		return base
+	}
+	cloned := *base
+	checkRedirect, err := sameOriginRedirectCheck(b.BaseURL, cloned.CheckRedirect)
+	if err != nil {
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return err
+		}
+		return &cloned
+	}
+	cloned.CheckRedirect = checkRedirect
+	return &cloned
 }
 
 func (b *HTTPBackend) resolveURL(key string) (string, error) {
@@ -380,9 +393,11 @@ func parseContentRange(header string) (start, end, total int64, err error) {
 // FSBackend implements Backend, VerifiedRangeBackend, GetWithETagBackend,
 // ConditionalBackend, DeleteBackend, ListBackend, and StreamingPutBackend
 // backed by a local filesystem directory (useful for tests, staging, and local
-// mirrors). FSBackend targets local POSIX and Windows filesystems; it is not
-// intended for multi-client NFS or network mounts where kernel directory
-// flock(2) is local to a single host.
+// mirrors). FSBackend targets local POSIX and Windows filesystems (using OS
+// kernel locks for cross-process CAS serialization on Unix and Windows, and
+// in-process-only serialization on other targets); it is not intended for
+// multi-client NFS or network mounts where kernel locks are local to a single
+// host.
 type FSBackend struct {
 	Root string
 
@@ -462,10 +477,10 @@ func acquireFSRootLock(ctx context.Context, canonRoot string) (func(), error) {
 
 // lockRootForMutation serializes all FSBackend mutations sharing the same
 // canonical root both in-process (context-aware across independent FSBackend
-// instances via fsRootLocks) and cross-process (via acquireFSProcessLock, using
-// OS kernel flock(2) on the canonical root directory descriptor on Unix and a
-// sibling ownership-verified heartbeated lockfile elsewhere). Callers must
-// invoke the returned unlock function via defer.
+// instances via fsRootLocks) and cross-process via acquireFSProcessLock (OS
+// kernel flock(2) on the root directory descriptor on Unix, OS kernel
+// LockFileEx on a sibling lockfile on Windows, and in-process-only on other
+// targets). Callers must invoke the returned unlock function via defer.
 func (b *FSBackend) lockRootForMutation(ctx context.Context) (func(), error) {
 	if b == nil || strings.TrimSpace(b.Root) == "" {
 		return nil, errors.New("objstore: FSBackend root is empty")
@@ -568,6 +583,11 @@ func hashReaderSHA256ETag(r io.Reader) (string, int64, error) {
 		return "", n, err
 	}
 	return `"` + hex.EncodeToString(h.Sum(nil)) + `"`, n, nil
+}
+
+func hashOpenFileETag(f *os.File) (string, error) {
+	etag, _, err := hashReaderSHA256ETag(f)
+	return etag, err
 }
 
 func (b *FSBackend) objectETagFromFile(cleanKey string, f *os.File, info os.FileInfo) (string, error) {

@@ -20,19 +20,19 @@ import (
 	"time"
 	"unsafe"
 
-	"treedb.dev/internal/freelist"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 type durablePagerSinkV1 struct{ pager *pager.Pager }
@@ -2167,6 +2167,7 @@ func (db *DB) prepareDurableRootCandidateV1(idx *indexGen, next page.MetaPageBod
 		ParentRecordPageID: current.meta.RootRecordPageID, ParentCommitSeq: current.meta.CommitSeq,
 		ParentRecordDigest:   current.meta.RootRecordDigest,
 		MetaProjectionDigest: page.DurableMetaProjectionDigestV1(next.CommitSeq, durableSeq, recordPageID),
+		StoreID:              db.storeID,
 	}
 	_, recordDigest, err := record.EncodePage(recordPageID)
 	if err != nil {
@@ -2883,12 +2884,17 @@ func (db *DB) initializeDurableRootV1(idx *indexGen) error {
 			return err
 		}
 	}
+	storeID, err := db.ensureFreshStoreID()
+	if err != nil {
+		return err
+	}
 	recordPageID := auxiliary[len(auxiliary)-1]
 	record := rootpublication.DurableRootRecordV1{
 		CommitSeq: 1, DurableSeq: 1,
 		UserRootPageID: rootIDs[0], SystemRootPageID: rootIDs[1], TotalPages: generation.HighWater(),
 		Freelist: generation.GenerationRef(), FreelistFreeCount: generation.FreeCount(), FreelistRetiredCount: generation.RetiredCount(),
 		Manifest: manifestRef, Directory: directoryRef, MetaProjectionDigest: page.DurableMetaProjectionDigestV1(1, 1, recordPageID),
+		StoreID: storeID,
 	}
 	recordImage, recordDigest, err := record.EncodePage(recordPageID)
 	if err != nil {
@@ -2952,10 +2958,14 @@ func writeDurableMetaSlotV1(sink freelist.AppendPageSink, slot uint64, meta page
 // owns resources; this function only flushes/syncs their exact frontiers before
 // the replacement index and its sole valid meta slot become durable.
 func writeRebuiltDurableRootV1(dir, indexPath string, p *pager.Pager, meta page.MetaPageBody, resources *rootpublication.StableResourceSet) error {
-	return writeRebuiltDurableRootV1WithFree(dir, indexPath, p, meta, resources, nil)
+	return writeRebuiltDurableRootV1WithFreeAndStoreID(dir, indexPath, p, meta, resources, nil, 0)
 }
 
 func writeRebuiltDurableRootV1WithFree(dir, indexPath string, p *pager.Pager, meta page.MetaPageBody, resources *rootpublication.StableResourceSet, initialFree []uint64) error {
+	return writeRebuiltDurableRootV1WithFreeAndStoreID(dir, indexPath, p, meta, resources, initialFree, 0)
+}
+
+func writeRebuiltDurableRootV1WithFreeAndStoreID(dir, indexPath string, p *pager.Pager, meta page.MetaPageBody, resources *rootpublication.StableResourceSet, initialFree []uint64, storeID uint64) error {
 	if p == nil || meta.CommitSeq == 0 || meta.UserRootPageID < 2 || meta.SystemRootPageID < 2 ||
 		meta.UserRootPageID >= p.PageCount() || meta.SystemRootPageID >= p.PageCount() {
 		return errors.New("invalid rebuilt durable-root input")
@@ -3039,6 +3049,7 @@ func writeRebuiltDurableRootV1WithFree(dir, indexPath string, p *pager.Pager, me
 		AppliedCommandLSN: meta.AppliedCommandLSN, LastCommitHeight: meta.LastCommitHeight,
 		Freelist: generation.GenerationRef(), FreelistFreeCount: generation.FreeCount(), FreelistRetiredCount: generation.RetiredCount(),
 		Manifest: manifestRef, Directory: directory, MetaProjectionDigest: page.DurableMetaProjectionDigestV1(meta.CommitSeq, meta.CommitSeq, recordPageID),
+		StoreID: storeID,
 	}
 	recordImage, recordDigest, err := record.EncodePage(recordPageID)
 	if err != nil {
@@ -3070,6 +3081,7 @@ type rebuiltDurableRootV1 struct {
 	meta      page.MetaPageBody
 	resources *rootpublication.StableResourceSet
 	pages     []uint64
+	storeID   uint64
 }
 
 func writeRebuiltDurableRootsV1(dir, indexPath string, p *pager.Pager, roots []rebuiltDurableRootV1) error {
@@ -3104,7 +3116,7 @@ func writeRebuiltDurableRootsV1WithFreeAndReader(dir, indexPath string, p *pager
 			filteredFree = append(filteredFree, id)
 		}
 	}
-	if err := writeRebuiltDurableRootV1WithFree(dir, indexPath, p, roots[0].meta, roots[0].resources, filteredFree); err != nil {
+	if err := writeRebuiltDurableRootV1WithFreeAndStoreID(dir, indexPath, p, roots[0].meta, roots[0].resources, filteredFree, roots[0].storeID); err != nil {
 		return err
 	}
 	selected, err := selectDurableRootV1(p, p.PageCount(), nil, dependencyDirectoryStructureValidatorV2(p))
@@ -3304,6 +3316,10 @@ func appendRebuiltDurableRootV1(dir, indexPath string, p *pager.Pager, reader tr
 	if durableSeq > meta.CommitSeq {
 		return errors.New("rebuilt durable-root successor sequence exceeds commit frontier")
 	}
+	nextStoreID := next.storeID
+	if nextStoreID == 0 {
+		nextStoreID = current.Record.StoreID
+	}
 	record := rootpublication.DurableRootRecordV1{
 		CommitSeq: meta.CommitSeq, DurableSeq: durableSeq,
 		UserRootPageID: meta.UserRootPageID, SystemRootPageID: meta.SystemRootPageID,
@@ -3315,6 +3331,7 @@ func appendRebuiltDurableRootV1(dir, indexPath string, p *pager.Pager, reader tr
 		ParentRecordPageID: current.Meta.RootRecordPageID, ParentCommitSeq: current.Meta.CommitSeq,
 		ParentRecordDigest:   current.Meta.RootRecordDigest,
 		MetaProjectionDigest: page.DurableMetaProjectionDigestV1(meta.CommitSeq, durableSeq, recordPageID),
+		StoreID:              nextStoreID,
 	}
 	recordImage, recordDigest, err := record.EncodePage(recordPageID)
 	if err != nil {
@@ -3342,6 +3359,7 @@ func appendRebuiltDurableRootV1(dir, indexPath string, p *pager.Pager, reader tr
 
 func (db *DB) installDurableRootSelectionV1(selected durableRootSelectionV1) {
 	db.durableRoot = durableRootRuntimeFromSelectionV1(selected)
+	db.storeID = selected.Record.StoreID
 	db.meta = page.MetaPageBody{
 		CommitSeq: selected.Record.CommitSeq, UserRootPageID: selected.Record.UserRootPageID,
 		SystemRootPageID: selected.Record.SystemRootPageID, TotalPages: selected.Record.TotalPages,

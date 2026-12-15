@@ -7,16 +7,16 @@ import (
 	"path/filepath"
 	"strings"
 
-	"treedb.dev/internal/freelist"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/template"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/zipper"
 )
 
@@ -248,6 +248,14 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 		return nil, err
 	}
 	if err := db.recover(); err != nil {
+		return nil, err
+	}
+	if err := ValidateStoreIDGate(opts.Dir, db.storeID); err != nil {
+		return nil, err
+	}
+	if segments, segErr := listRecoverySegmentsWithOptions(opts.Dir, opts.CommandWAL); segErr != nil {
+		return nil, segErr
+	} else if err := validateCommandWALSegmentsStoreID(segments, db.storeID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
 		return nil, err
 	}
 	db.defaultTemplateDecodeOpts = normalizeTemplateDecodeOptions(opts.ValueLog)
@@ -605,6 +613,14 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 		return nil, err
 	}
 	if err := db.recover(); err != nil {
+		return nil, err
+	}
+	if err := ValidateStoreIDGate(opts.Dir, db.storeID); err != nil {
+		return nil, err
+	}
+	if segments, segErr := listRecoverySegmentsWithOptions(opts.Dir, opts.CommandWAL); segErr != nil {
+		return nil, segErr
+	} else if err := validateCommandWALSegmentsStoreID(segments, db.storeID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
 		return nil, err
 	}
 	db.defaultTemplateDecodeOpts = normalizeTemplateDecodeOptions(opts.ValueLog)

@@ -8,14 +8,14 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/lockfile"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
 )
 
@@ -337,7 +337,7 @@ func vacuumIndexOffline(opts Options, fail vacuumFailpoint) (retErr error) {
 		}
 	}
 
-	if err := writeRebuiltDurableRootV1(opts.Dir, newPath, newPager, meta, durableResources); err != nil {
+	if err := writeRebuiltDurableRootV1WithFreeAndStoreID(opts.Dir, newPath, newPager, meta, durableResources, nil, d.storeID); err != nil {
 		return err
 	}
 	if fail == vacuumFailAfterNewSync {

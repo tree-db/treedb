@@ -1,6 +1,7 @@
 package commitlog
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"os"
@@ -24,6 +25,7 @@ type Reader struct {
 	cipher            *crypto.FrameCipher
 	laneID            uint32
 	segmentID         uint32
+	storeID           uint64
 	cipherScratch     []byte
 }
 
@@ -45,14 +47,19 @@ func NewReaderWithOptions(path string, opts Options) (*Reader, error) {
 	if state != nil {
 		input = &fixedWALStream{file: f, state: state}
 	}
-	return &Reader{input: input, fixed: state,
+	r := &Reader{input: input, fixed: state,
 		f:              f,
 		ownsFile:       true,
 		maxSegmentSize: normalizeMaxSegmentSize(opts.MaxSegmentSize),
 		cipher:         opts.Cipher,
 		laneID:         opts.LaneID,
 		segmentID:      opts.SegmentID,
-	}, nil
+	}
+	if err := r.initStoreID(); err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	return r, nil
 }
 
 // NewReaderFromFileWithOptions streams from an already-open exact file handle.
@@ -71,13 +78,150 @@ func NewReaderFromFileWithOptions(file *os.File, opts Options) (*Reader, error) 
 	if state != nil {
 		input = &fixedWALStream{file: file, state: state}
 	}
-	return &Reader{input: input, fixed: state,
+	r := &Reader{input: input, fixed: state,
 		f:              file,
 		maxSegmentSize: normalizeMaxSegmentSize(opts.MaxSegmentSize),
 		cipher:         opts.Cipher,
 		laneID:         opts.LaneID,
 		segmentID:      opts.SegmentID,
-	}, nil
+	}
+	if err := r.initStoreID(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// StoreID returns the persistent store identity bound into this WAL segment's
+// header, or 0 for unbound legacy or raw-KV segments.
+func (r *Reader) StoreID() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.storeID
+}
+
+// ReadSegmentStoreID inspects a WAL segment's header (fixed container or
+// stream V2) in O(1) I/O and returns its authenticated StoreID (0 if unbound).
+// Corrupted StoreID headers fail deterministically with ErrCorrupt.
+func ReadSegmentStoreID(path string, opts Options) (uint64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	fixed, err := HasFixedWALMagic(f)
+	if err != nil {
+		return 0, err
+	}
+	if fixed {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return 0, statErr
+		}
+		if info.Size() < fixedWALHeaderSize {
+			return 0, ErrCorrupt
+		}
+		var header [fixedWALHeaderSize]byte
+		if _, readErr := f.ReadAt(header[:], 0); readErr != nil {
+			return 0, readErr
+		}
+		storeID, storeIDErr := decodeFixedWALStoreIDHeader(header[:])
+		if storeIDErr != nil {
+			return 0, storeIDErr
+		}
+		capacity := int64(binary.LittleEndian.Uint64(header[24:32]))
+		if capacity != info.Size() || capacity < fixedWALHeaderSize ||
+			crc.Checksum(header[:32]) != binary.LittleEndian.Uint32(header[32:36]) ||
+			!allZeroBytes(header[36:fixedWALRelaxedFrontierOffset]) ||
+			!allZeroBytes(header[fixedWALStoreIDEndOffset:]) {
+			return 0, ErrCorrupt
+		}
+		return storeID, nil
+	}
+	r := &Reader{
+		f:         f,
+		input:     f,
+		cipher:    opts.Cipher,
+		laneID:    opts.LaneID,
+		segmentID: opts.SegmentID,
+	}
+	if err := r.initStoreID(); err != nil {
+		return 0, err
+	}
+	return r.storeID, nil
+}
+
+func (r *Reader) initStoreID() error {
+	if r == nil {
+		return nil
+	}
+	if r.fixed != nil {
+		r.storeID = r.fixed.storeID
+		return nil
+	}
+	curOff, err := r.input.Seek(0, io.SeekCurrent)
+	if err != nil || curOff != 0 {
+		return nil
+	}
+	// Probe offset 0 for an optional stream Command WAL V2 StoreID identity
+	// record ([4B len][4B crc]["TDBSID1\x00" || LE u64 StoreID]). Raw-KV
+	// batches and legacy TDCM segments do not carry this record and are
+	// rewound back to offset 0 transparently.
+	var hdr [segmentHeaderSize]byte
+	if _, err := io.ReadFull(r.input, hdr[:]); err != nil {
+		_, _ = r.input.Seek(0, io.SeekStart)
+		return nil
+	}
+	lengthField := binary.LittleEndian.Uint32(hdr[0:4])
+	wantCRC := binary.LittleEndian.Uint32(hdr[4:8])
+	compressed := lengthField&segmentFlagCompressed != 0
+	encrypted := lengthField&segmentFlagEncrypted != 0
+	length := lengthField & segmentLenMask
+	const rawStoreIDPayloadLen = 16
+	if !compressed && !encrypted && length == rawStoreIDPayloadLen {
+		var payload [rawStoreIDPayloadLen]byte
+		if _, err := io.ReadFull(r.input, payload[:]); err != nil {
+			_, _ = r.input.Seek(0, io.SeekStart)
+			return nil
+		}
+		if !bytes.Equal(payload[0:8], fixedWALStoreIDMagic[:]) {
+			_, _ = r.input.Seek(0, io.SeekStart)
+			return nil
+		}
+		if crc.Checksum(payload[:]) != wantCRC {
+			return ErrCorrupt
+		}
+		sid := binary.LittleEndian.Uint64(payload[8:16])
+		if sid == 0 {
+			return ErrCorrupt
+		}
+		r.storeID = sid
+		return nil
+	}
+	if !compressed && encrypted && r.cipher != nil && length == uint32(rawStoreIDPayloadLen+crypto.FrameOverhead) {
+		sealed := make([]byte, length)
+		if _, err := io.ReadFull(r.input, sealed); err != nil {
+			_, _ = r.input.Seek(0, io.SeekStart)
+			return nil
+		}
+		if crc.Checksum(sealed) != wantCRC {
+			_, _ = r.input.Seek(0, io.SeekStart)
+			return nil
+		}
+		plain, err := openWALPayloadAt(r.cipher, r.laneID, r.segmentID, 0, nil, sealed)
+		if err != nil || len(plain) != rawStoreIDPayloadLen || !bytes.Equal(plain[0:8], fixedWALStoreIDMagic[:]) {
+			_, _ = r.input.Seek(0, io.SeekStart)
+			return nil
+		}
+		sid := binary.LittleEndian.Uint64(plain[8:16])
+		if sid == 0 {
+			return ErrCorrupt
+		}
+		r.storeID = sid
+		return nil
+	}
+	_, _ = r.input.Seek(0, io.SeekStart)
+	return nil
 }
 
 // FixedLogicalSize reports the logical length from this reader's validated

@@ -4,17 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/primaryarena"
+	"treedb.dev/internal/rootpublication"
 )
 
 // Restore owns an unpublished extracted directory. Both index files are edited
@@ -39,7 +39,8 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 		}
 		copies[i], sizes[i] = name, size
 	}
-	if err := rebindDurablePrimarySnapshotFilesV5(ctx, dir, sideRoot, copies[0], copies[1], remotePaths); err != nil {
+	newStoreID, err := rebindDurablePrimarySnapshotFilesV5(ctx, dir, sideRoot, copies[0], copies[1], remotePaths)
+	if err != nil {
 		return err
 	}
 	for i, path := range copies {
@@ -89,6 +90,11 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	copies[0] = ""
 	if err = os.Remove(backupPath); err != nil {
 		return err
+	}
+	if newStoreID != 0 {
+		if err = updateFormatConfigStoreID(dir, newStoreID); err != nil {
+			return fmt.Errorf("treedb: update rebound primary snapshot format store_id: %w", err)
+		}
 	}
 	return syncPrimarySnapshotNamespaceV5(dir)
 }
@@ -208,35 +214,35 @@ func (s *primaryRebindScratchV5) digest(id uint64) ([32]byte, bool) {
 	}
 	return [32]byte{}, false
 }
-func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dataPath, bankPath string, remotePaths map[string]struct{}) (resultErr error) {
+func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dataPath, bankPath string, remotePaths map[string]struct{}) (newStoreID uint64, resultErr error) {
 	dataFile, err := os.OpenFile(dataPath, os.O_RDWR, 0)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, dataFile.Close()) }()
 	bankFile, err := os.OpenFile(bankPath, os.O_RDWR, 0)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, bankFile.Close()) }()
 	dataStore, err := newSnapshotIndexPageStoreV1(dataFile)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	bankStore, err := newSnapshotIndexPageStoreV1(bankFile)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	dataStore.ctx, bankStore.ctx = ctx, ctx
 	dataPager, err := pager.Open(dataPath, 64<<20)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	arena, err := primaryarena.OpenExisting(bankPath, false)
 	if err != nil {
-		return errors.Join(err, dataPager.Close())
+		return 0, errors.Join(err, dataPager.Close())
 	}
-	closeWith := func(err error) error { return errors.Join(err, dataPager.Close(), arena.Close()) }
+	closeWith := func(err error) (uint64, error) { return 0, errors.Join(err, dataPager.Close(), arena.Close()) }
 	if err = arena.SetOwnedMetadataDecoder(rootpublication.PrimaryBankMetadataEdgesV5, rootpublication.PrimaryBankMetadataEdgesOwnedV5); err != nil {
 		return closeWith(err)
 	}
@@ -244,12 +250,26 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 		return closeWith(err)
 	}
 	if arena.CapsuleFormatV6() {
-		return closeWith(rebindPrimaryCapsuleSnapshotV6(ctx, dir, sideRoot, dataPager, arena, dataStore, bankStore, dataFile, bankFile, remotePaths))
+		sid, capsuleErr := rebindPrimaryCapsuleSnapshotV6(ctx, dir, sideRoot, dataPager, arena, dataStore, bankStore, dataFile, bankFile, remotePaths)
+		if closeErr := errors.Join(capsuleErr, dataPager.Close(), arena.Close()); closeErr != nil {
+			return 0, closeErr
+		}
+		return sid, nil
 	}
 	validate := primaryDependencyStructureValidatorWithMetadataV5(ctx, arena)
 	selected, err := selectDurablePrimaryRootWithMetadataV5(dataStore, bankStore, dataStore.pageCount, bankStore.pageCount, arena.UUID(), nil, validate, arena.MetadataOwner())
 	if err != nil {
 		return closeWith(fmt.Errorf("treedb: select primary snapshot for rebind: %w", err))
+	}
+	oldStoreID := selected.Record.StoreID
+	if oldStoreID == 0 {
+		if persisted, ok, err := LoadPersistedStoreID(dir); err == nil && ok {
+			oldStoreID = persisted
+		}
+	}
+	newStoreID, err = rootpublication.MintStoreID(oldStoreID)
+	if err != nil {
+		return closeWith(err)
 	}
 	charge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(primaryRebindScratchV5{}))) + 4*retainedalloc.AllocationCharge(page.PageSize)
 	if err = arena.MetadataOwner().AddPending(charge); err != nil {
@@ -288,6 +308,7 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 		if digest, ok := scratch.digest(r.ParentRecordPageID); ok {
 			r.ParentRecordDigest = digest
 		}
+		r.StoreID = newStoreID
 		image := make([]byte, page.PageSize) // within the admitted four-image backing
 		scratch.images[i] = image
 		digest, err := v.EncodePageInto(image, id)
@@ -334,5 +355,8 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 			return closeWith(errors.New("treedb: primary snapshot rebind lost independent slot"))
 		}
 	}
-	return closeWith(nil)
+	if closeErr := errors.Join(dataPager.Close(), arena.Close()); closeErr != nil {
+		return 0, closeErr
+	}
+	return newStoreID, nil
 }

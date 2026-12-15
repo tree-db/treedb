@@ -13,18 +13,18 @@ import (
 	"sync"
 	"unsafe"
 
-	"treedb.dev/internal/retainedalloc"
 	"time"
+	"treedb.dev/internal/retainedalloc"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/freelist"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/mvccadmission"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // rootPublicationRuntimeV1 is the live coordinator bridge. The coordinator
@@ -1919,6 +1919,7 @@ func (runtime *rootPublicationRuntimeV1) Prepare(ctx context.Context, candidate 
 		ParentCommitSeq:      base.meta.CommitSeq,
 		ParentRecordDigest:   base.meta.RootRecordDigest,
 		MetaProjectionDigest: page.DurableMetaProjectionDigestV1(next.CommitSeq, durableSeq, recordPageID),
+		StoreID:              runtime.db.storeID,
 	}
 	_, recordDigest, err := record.EncodePage(recordPageID)
 	if err != nil {

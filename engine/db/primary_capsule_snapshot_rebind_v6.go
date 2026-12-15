@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
-	"os"
 	"unsafe"
 )
 
@@ -62,19 +62,29 @@ func rebindPrimarySnapshotOperand(ctx context.Context, dir, sideRoot string, p *
 	return e
 }
 
-func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, dir, sideRoot string, p *pager.Pager, a *primaryarena.Arena, data, bank *snapshotIndexPageStoreV1, dataFile, bankFile *os.File, remotePaths map[string]struct{}) error {
+func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, dir, sideRoot string, p *pager.Pager, a *primaryarena.Arena, data, bank *snapshotIndexPageStoreV1, dataFile, bankFile *os.File, remotePaths map[string]struct{}) (uint64, error) {
 	// Selection, edited images, and validation copies overlap. Reserve full
 	// backing before any allocation; none escapes this unpublished-copy scope.
 	charge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(primaryRebindScratchV6{}))) + 6*retainedalloc.AllocationCharge(rootpublication.PrimaryCapsuleSizeV6)
 	if e := a.MetadataOwner().AddPending(charge); e != nil {
-		return e
+		return 0, e
 	}
 	scratch := &primaryRebindScratchV6{}
 	defer func() { *scratch = primaryRebindScratchV6{}; a.MetadataOwner().RemovePending(charge) }()
 	validate := primaryDependencyStructureValidatorWithMetadataV5(ctx, a)
 	selected, images, e := selectPrimaryCapsuleAuthorityV6(data, bank, data.pageCount, bank.pageCount, a.UUID(), nil, validate, a.MetadataOwner())
 	if e != nil {
-		return fmt.Errorf("select complete capsule snapshot: %w", e)
+		return 0, fmt.Errorf("select complete capsule snapshot: %w", e)
+	}
+	oldStoreID := selected.Record.StoreID
+	if oldStoreID == 0 {
+		if persisted, ok, err := LoadPersistedStoreID(dir); err == nil && ok {
+			oldStoreID = persisted
+		}
+	}
+	newStoreID, e := rootpublication.MintStoreID(oldStoreID)
+	if e != nil {
+		return 0, e
 	}
 	scratch.images = images
 	writer := primarySnapshotBankStoreV5{local: bank}
@@ -86,51 +96,53 @@ func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, dir, sideRoot string, p
 			continue
 		}
 		if e = ctx.Err(); e != nil {
-			return e
+			return 0, e
 		}
 		v, e := rootpublication.DecodePrimaryCapsuleV6(image, uint64(slot), a.UUID())
 		if e != nil {
-			return e
+			return 0, e
 		}
 		current, parent := v.Current(), v.Parent()
 		if e = rebindPrimaryCapsuleOperandV6(ctx, dir, sideRoot, p, writer, &current, scratch, a.MetadataOwner(), remotePaths); e != nil {
-			return e
+			return 0, e
 		}
+		current.Record.StoreID = newStoreID
 		var parentPtr *rootpublication.DurablePrimaryRootRecordV5
 		if parent.Record.CommitSeq != 0 {
 			if e = rebindPrimaryCapsuleOperandV6(ctx, dir, sideRoot, p, writer, &parent, scratch, a.MetadataOwner(), remotePaths); e != nil {
-				return e
+				return 0, e
 			}
+			parent.Record.StoreID = newStoreID
 			parentPtr = &parent
 		}
 		rebound[slot] = make([]byte, rootpublication.PrimaryCapsuleSizeV6)
 		if e = rootpublication.EncodePrimaryCapsuleV6(rebound[slot], uint64(slot), current, v.Directory(), parentPtr, v.ParentDirectory()); e != nil {
-			return e
+			return 0, e
 		}
 	}
 	if e = errors.Join(p.Sync(), a.Pager().Sync(), rootpublication.SyncStableFile(dataFile), rootpublication.SyncStableFile(bankFile)); e != nil {
-		return e
+		return 0, e
 	}
 	for slot, image := range rebound {
 		if len(image) == 0 {
 			continue
 		}
 		if e = ctx.Err(); e != nil {
-			return e
+			return 0, e
 		}
 		if _, ok, e := a.Pager().WritePrimaryCapsuleViewWithWork(uint64(2+3*slot), image, nil); !ok || e != nil {
-			return errors.Join(e, rootpublication.ErrDurableRootRecordFormat)
+			return 0, errors.Join(e, rootpublication.ErrDurableRootRecordFormat)
 		}
 	}
 	after, afterImages, e := selectPrimaryCapsuleAuthorityV6(data, bank, data.pageCount, bank.pageCount, a.UUID(), nil, validate, a.MetadataOwner())
 	scratch.after = afterImages
 	if e != nil {
-		return fmt.Errorf("validate rebound complete capsules: %w", e)
+		return 0, fmt.Errorf("validate rebound complete capsules: %w", e)
 	}
 	if after.SlotCommits != selected.SlotCommits {
-		return errors.New("capsule rebind lost an independent eligible slot")
+		return 0, errors.New("capsule rebind lost an independent eligible slot")
 	}
-	return nil
+	return newStoreID, nil
 }
 
 func rebindPrimarySnapshotManifestV1(ctx context.Context, dir, sideRoot string, writer primarySnapshotBankStoreV5, original rootpublication.DependencyManifestRefV1, metadata *retainedalloc.Owner, remotePaths map[string]struct{}) (rootpublication.DependencyManifestRefV1, error) {

@@ -8,10 +8,10 @@ import (
 	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 type rebuiltPrimaryRootV5 struct {
@@ -251,7 +251,7 @@ func (db *DB) writeRebuiltPrimaryRootsWithProducerV5(ctx context.Context, idx *i
 			}
 			defer func() { err = errors.Join(err, refs.release()) }()
 		}
-		record := rootpublication.DurableRootRecordV1{CommitSeq: seq, DurableSeq: input.source.DurableSeq, UserRootPageID: root, SystemRootPageID: meta.SystemRootPageID, TotalPages: generation.HighWater(), AppliedCommandLSN: meta.AppliedCommandLSN, LastCommitHeight: meta.LastCommitHeight, MaxEntryRevision: meta.MaxEntryRevision, Freelist: generation.GenerationRef(), FreelistFreeCount: generation.FreeCount(), FreelistRetiredCount: generation.RetiredCount(), Manifest: manifest, Directory: directory, MetaProjectionDigest: page.DurableMetaProjectionDigestV1(seq, input.source.DurableSeq, bundle.Record.PageID)}
+		record := rootpublication.DurableRootRecordV1{CommitSeq: seq, DurableSeq: input.source.DurableSeq, UserRootPageID: root, SystemRootPageID: meta.SystemRootPageID, TotalPages: generation.HighWater(), AppliedCommandLSN: meta.AppliedCommandLSN, LastCommitHeight: meta.LastCommitHeight, MaxEntryRevision: meta.MaxEntryRevision, Freelist: generation.GenerationRef(), FreelistFreeCount: generation.FreeCount(), FreelistRetiredCount: generation.RetiredCount(), Manifest: manifest, Directory: directory, MetaProjectionDigest: page.DurableMetaProjectionDigestV1(seq, input.source.DurableSeq, bundle.Record.PageID), StoreID: input.source.StoreID}
 		// A slot binds its exact freshly rebuilt retained parent. A proof record
 		// outside that slot-parent relation has no further owning/lookup ancestry.
 		isSlot := seq == older.meta.CommitSeq || seq == latest.meta.CommitSeq

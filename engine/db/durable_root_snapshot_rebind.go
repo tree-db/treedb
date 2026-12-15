@@ -11,9 +11,9 @@ import (
 	"sort"
 	"strings"
 
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 )
 
 // RebindDurableRootSnapshotV1 rewrites the two bounded durable-root manifests
@@ -123,7 +123,8 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 	if copyErr != nil {
 		return fmt.Errorf("treedb: create stable snapshot index durable-root rebind copy: %w", copyErr)
 	}
-	if err := rebindDurableRootSnapshotFileWithContextV1(ctx, dir, sideRoot, temporaryPath, remotePaths); err != nil {
+	newStoreID, err := rebindDurableRootSnapshotFileWithContextV1(ctx, dir, sideRoot, temporaryPath, remotePaths)
+	if err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -156,6 +157,11 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 		return fmt.Errorf("treedb: install rebound snapshot index: %w", err)
 	}
 	cleanupTemporary = false
+	if newStoreID != 0 {
+		if err := updateFormatConfigStoreID(dir, newStoreID); err != nil {
+			return fmt.Errorf("treedb: update rebound snapshot format store_id: %w", err)
+		}
+	}
 	parent, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("treedb: open rebound snapshot index namespace: %w", err)
@@ -168,23 +174,23 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 	return nil
 }
 
-func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRoot, indexPath string, remotePaths map[string]struct{}) error {
+func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRoot, indexPath string, remotePaths map[string]struct{}) (uint64, error) {
 	file, err := os.OpenFile(indexPath, os.O_RDWR, 0)
 	if err != nil {
-		return fmt.Errorf("treedb: open snapshot index for durable-root rebind: %w", err)
+		return 0, fmt.Errorf("treedb: open snapshot index for durable-root rebind: %w", err)
 	}
 	store, err := newSnapshotIndexPageStoreV1(file)
 	if err != nil {
 		_ = file.Close()
-		return err
+		return 0, err
 	}
 	store.ctx = ctx
 	indexPager, err := pager.Open(indexPath, 64<<20)
 	if err != nil {
-		return errors.Join(err, file.Close())
+		return 0, errors.Join(err, file.Close())
 	}
-	closeWith := func(operationErr error) error {
-		return errors.Join(operationErr, indexPager.Close(), file.Close())
+	closeWith := func(operationErr error) (uint64, error) {
+		return 0, errors.Join(operationErr, indexPager.Close(), file.Close())
 	}
 
 	selected, err := selectDurableRootV1(store, store.pageCount, nil, dependencyDirectoryStructureValidatorWithContextV2(ctx, indexPager))
@@ -193,6 +199,16 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 	}
 	if err != nil {
 		return closeWith(fmt.Errorf("treedb: select snapshot durable roots for identity rebind: %w", err))
+	}
+	oldStoreID := selected.Record.StoreID
+	if oldStoreID == 0 {
+		if persisted, ok, err := LoadPersistedStoreID(dir); err == nil && ok {
+			oldStoreID = persisted
+		}
+	}
+	newStoreID, err := rootpublication.MintStoreID(oldStoreID)
+	if err != nil {
+		return closeWith(err)
 	}
 
 	type slotRebindV1 struct {
@@ -257,6 +273,7 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 		if digest, ok := reboundRecordDigests[plan.record.ParentRecordPageID]; ok {
 			plan.record.ParentRecordDigest = digest
 		}
+		plan.record.StoreID = newStoreID
 		recordImage, recordDigest, err := plan.record.EncodePage(plan.meta.RootRecordPageID)
 		if err != nil {
 			return closeWith(fmt.Errorf("treedb: encode rebound snapshot root record for slot %d: %w", plan.slot, err))
@@ -296,7 +313,10 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 			return closeWith(fmt.Errorf("treedb: rebound snapshot slot %d commit=%d, want %d", plan.slot, rebound.SlotCommits[plan.slot], plan.meta.CommitSeq))
 		}
 	}
-	return closeWith(nil)
+	if closeErr := errors.Join(indexPager.Close(), file.Close()); closeErr != nil {
+		return 0, closeErr
+	}
+	return newStoreID, nil
 }
 
 func rebindSnapshotManifestEntryV1(dir, sideRoot string, entry *rootpublication.DependencyManifestEntryV1, remotePaths map[string]struct{}) error {

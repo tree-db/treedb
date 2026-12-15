@@ -257,6 +257,8 @@ type Writer struct {
 	cipher                 *crypto.FrameCipher
 	laneID                 uint32
 	segmentID              uint32
+	storeID                uint64
+	streamStoreIDWritten   bool
 	cipherPlainScratch     []byte
 	cipherOutScratch       []byte
 	syncFn                 func(*os.File) error
@@ -432,7 +434,7 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 		if info.Size() == 0 {
 			selection = selectWALContainer(f, opts.fixedCapacity, opts.productionMediumPolicy, opts.preferExt4Stream, opts.allowFixedOnAPFS)
 			if selection.fixed {
-				state, loadErr = initializeFixedWAL(&f, opts.fixedCapacity, nil)
+				state, loadErr = initializeFixedWALWithStoreID(&f, opts.fixedCapacity, nil, opts.StoreID)
 				if loadErr != nil {
 					_ = f.Close()
 					return nil, loadErr
@@ -492,6 +494,7 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 	w.cipher = opts.Cipher
 	w.laneID = opts.LaneID
 	w.segmentID = opts.SegmentID
+	w.storeID = opts.StoreID
 	if w.fixed != nil {
 		w.fixed.tryMapWritable(w.f)
 		if w.fixed.relaxedFrontier != 0 && w.fixed.relaxedFrontier != w.fixed.physical && len(w.fixed.mmap) >= fixedWALHeaderSize {
@@ -1149,6 +1152,7 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 	w.fileSink.file = file
 	w.resetBufioForContainer()
 	w.size = size
+	w.streamStoreIDWritten = false
 	w.cleanEmptySynced = syncCurrent && size == 0
 	w.dirSyncPending = created && !syncCurrent && (state == nil || !syncPreparedParent)
 	w.writtenFileBytes = size
@@ -1644,6 +1648,9 @@ func (w *Writer) appendCommandV2Prepared(plan commandFrameV2Encoding) error {
 		// multi-MiB payloads through w.scratch and w.bw.
 		err = w.appendStreamCommandV2Direct(plan)
 	} else {
+		if err := w.ensureStreamStoreIDHeader(); err != nil {
+			return err
+		}
 		payload := plan.encodeTo(w.scratch[:0])
 		w.scratch = payload
 		// Strict V2 readers reject compressed segment storage so recovery can
@@ -1673,6 +1680,9 @@ func (w *Writer) appendStreamCommandV2Direct(plan commandFrameV2Encoding) error 
 		}
 	}
 	if err := w.flushBufferedCommandFrames(); err != nil {
+		return err
+	}
+	if err := w.ensureStreamStoreIDHeader(); err != nil {
 		return err
 	}
 	if err := w.bw.Flush(); err != nil {
@@ -1908,6 +1918,9 @@ func (w *Writer) appendRawKVPointCommandV2Direct(class CommandDurabilityClass, l
 	if w.cipher == nil && w.fixed != nil {
 		err = w.appendFixedRawKVPointCommandV2Direct(class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
 	} else {
+		if err := w.ensureStreamStoreIDHeader(); err != nil {
+			return err
+		}
 		frame := encodeTrustedRawKVPointCommandFrameV2SizedTo(w.scratch[:0], class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
 		w.scratch = frame
 		// Strict V2 readers reject compressed segment storage so recovery can
@@ -2090,6 +2103,9 @@ func (w *Writer) AppendRawKVSingleCommandDirect(lsn, baseAppliedLSN uint64, op R
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
+	if err := w.ensureStreamStoreIDHeader(); err != nil {
+		return err
+	}
 	if w.cipher != nil {
 		if cap(w.scratch) < size {
 			w.scratch = make([]byte, size)
@@ -2156,6 +2172,9 @@ func (w *Writer) appendRawKVPointCommandDirectTrustedSizedWithRevision(lsn, base
 	}
 	total := segmentHeaderSize + size
 	if !w.canBufferCommandFrame(total) {
+		if err := w.ensureStreamStoreIDHeader(); err != nil {
+			return err
+		}
 		if w.cipher != nil {
 			if cap(w.scratch) < size {
 				w.scratch = make([]byte, size)
@@ -2370,6 +2389,9 @@ func (w *Writer) appendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
+	if err := w.ensureStreamStoreIDHeader(); err != nil {
+		return err
+	}
 	if w.cipher != nil {
 		if cap(w.scratch) < size {
 			w.scratch = make([]byte, size)
@@ -2416,6 +2438,9 @@ func (w *Writer) appendRawKVBatchPayloadScanCommandDirect(lsn, baseAppliedLSN ui
 		}
 	}
 	if err := w.flushBufferedCommandFrames(); err != nil {
+		return err
+	}
+	if err := w.ensureStreamStoreIDHeader(); err != nil {
 		return err
 	}
 	if w.cipher != nil {
@@ -2501,6 +2526,9 @@ func (w *Writer) appendCommandPayloadDirectTrusted(lsn, baseAppliedLSN uint64, k
 		}
 	}
 	if err := w.flushBufferedCommandFrames(); err != nil {
+		return err
+	}
+	if err := w.ensureStreamStoreIDHeader(); err != nil {
 		return err
 	}
 	if w.cipher != nil {
@@ -2631,6 +2659,9 @@ func (w *Writer) flushBufferedCommandFrames() error {
 	}
 	if w.f == nil {
 		return w.poisonCommandBuffer(errors.New("commitlog: nil writer"))
+	}
+	if err := w.ensureStreamStoreIDHeader(); err != nil {
+		return w.poisonCommandBuffer(err)
 	}
 	if w.cipher != nil {
 		if err := w.bw.Flush(); err != nil {
@@ -2838,6 +2869,47 @@ func (w *Writer) writeSegment(payload []byte) error {
 	}
 	w.streamWrittenBytes += int64(segmentHeaderSize) + int64(storedLen)
 	w.size += int64(segmentHeaderSize) + int64(storedLen)
+	return nil
+}
+
+func (w *Writer) ensureStreamStoreIDHeader() error {
+	if w == nil || w.fixed != nil || w.storeID == 0 || w.streamStoreIDWritten || w.size != 0 {
+		return nil
+	}
+	var payload [16]byte
+	copy(payload[0:8], fixedWALStoreIDMagic[:])
+	binary.LittleEndian.PutUint64(payload[8:16], w.storeID)
+	raw := payload[:]
+	length := uint32(len(raw))
+	wantCRC := crc.Checksum(raw)
+	if w.cipher != nil {
+		sealed, err := w.sealWALPayloadAt(raw, uint64(w.size))
+		if err != nil {
+			return err
+		}
+		if len(sealed) > int(segmentLenMask) || (w.maxSegmentSize > 0 && int64(len(sealed)) > w.maxSegmentSize) {
+			return ErrRecordTooLarge
+		}
+		raw = sealed
+		length = uint32(len(sealed)) | segmentFlagEncrypted
+		wantCRC = crc.Checksum(sealed)
+	}
+	var hdr [segmentHeaderSize]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], length)
+	binary.LittleEndian.PutUint32(hdr[4:8], wantCRC)
+	storedLen := int(length & segmentLenMask)
+	if err := w.ensureStreamBufioCapacity(segmentHeaderSize + storedLen); err != nil {
+		return err
+	}
+	if _, err := w.bw.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := w.bw.Write(raw); err != nil {
+		return err
+	}
+	w.streamWrittenBytes += int64(segmentHeaderSize) + int64(storedLen)
+	w.size += int64(segmentHeaderSize) + int64(storedLen)
+	w.streamStoreIDWritten = true
 	return nil
 }
 

@@ -37,6 +37,10 @@ var (
 	// ErrLegacyFormatRebuildRequired indicates a pre-alpha directory has no
 	// compatible persisted durability-profile contract.
 	ErrLegacyFormatRebuildRequired = db.ErrLegacyFormatRebuildRequired
+	// ErrStoreIdentityMismatch indicates a durable root, format.json, or Command
+	// WAL segment carries a non-zero StoreID that disagrees with the store's
+	// persistent identity.
+	ErrStoreIdentityMismatch = db.ErrStoreIdentityMismatch
 	// ErrConditionalTxnClosed indicates a conditional transaction was used after
 	// Commit, CommitSync, or Close.
 	ErrConditionalTxnClosed = db.ErrConditionalTxnClosed

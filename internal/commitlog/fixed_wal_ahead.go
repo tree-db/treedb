@@ -800,7 +800,7 @@ func (j *CommandJournal) startFixedWALAheadSlotLocked(reason fixedWALRotationRea
 		generation: j.fixedAheadGeneration, sequence: j.segmentSeq, namespace: j.namespaceGeneration, parentGeneration: parentGeneration,
 		reason:      reason,
 		currentInfo: info, identity: identity, capacity: capacity, plannedCapacity: plannedCapacity, budget: w.fixedBudget, target: j.segmentTargetBytes,
-		reserve: &fixedWALAheadReserve{parent: parent, state: &fixedWAL{capacity: plannedCapacity}},
+		reserve: &fixedWALAheadReserve{parent: parent, state: &fixedWAL{capacity: plannedCapacity, storeID: w.storeID}},
 		signal:  make(chan struct{}), initDone: make(chan struct{}),
 		fromBulkStream: fromBulkStream,
 	}
@@ -865,14 +865,14 @@ func (j *CommandJournal) runFixedWALAhead(slot *fixedWALAheadSlot) {
 		)
 		r.file, adoptedCap, adopted, err = adoptRecycledFixedWAL(r.parent, r.state.capacity, r.name)
 		if err == nil && adopted {
-			r.state, err = writeRecycledFixedWALCancelable(r.file, adoptedCap, slot.cancelledAtomic.Load)
+			r.state, err = writeRecycledFixedWALCancelableWithStoreID(r.file, adoptedCap, r.state.storeID, slot.cancelledAtomic.Load)
 		} else if err == nil {
 			r.file, err = rootpublication.OpenStableChildFile(r.parent, r.name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 			if err == nil {
 				err = durabilitycut.EmitStableNamespace(durabilitycut.NamespaceCreate, durabilitycut.ResourceCommandWAL, r.parent.Name(), "", r.file.Name(), r.parent, r.file, "", r.name)
 			}
 			if err == nil {
-				r.state, err = writeInitializedFixedWALCancelable(r.file, r.state.capacity, slot.cancelledAtomic.Load)
+				r.state, err = writeInitializedFixedWALCancelableWithStoreID(r.file, r.state.capacity, r.state.storeID, slot.cancelledAtomic.Load)
 			}
 		}
 	}

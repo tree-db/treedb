@@ -209,6 +209,7 @@ type DB struct {
 	ghostManager     *indexGhostManager
 
 	dir                     string
+	storeID                 uint64
 	commandWALDir           string
 	columnAssetRootDir      string
 	remoteColumnAssets      map[string]remoteColumnAssetEntry
@@ -3471,6 +3472,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if err := db.recover(); err != nil {
 		return nil, err
 	}
+	if err := ValidateStoreIDGate(opts.Dir, db.storeID); err != nil {
+		return nil, err
+	}
 	db.seedEntryRevisionFloor()
 
 	// Typed replay can build several roots in one original publication group.
@@ -3499,6 +3503,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if err != nil {
 		return nil, err
 	}
+	if err := validateCommandWALSegmentsStoreID(segments, db.storeID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
+		return nil, err
+	}
 	needsCommandWALFormat, err := commandWALFormatNeedsActivation(opts)
 	if err != nil {
 		return nil, err
@@ -3513,6 +3520,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		cfg, err := formatConfigFromOptionsPreservingRequiredFeatures(opts)
 		if err != nil {
 			return nil, err
+		}
+		if db.storeID != 0 {
+			cfg.StoreID = db.storeID
 		}
 		// Use the raw writer here because ValidateCommandWALActivationClean was
 		// already called above. Re-checking after recovery would make first
@@ -3577,6 +3587,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 			InitialLSN:                      db.meta.AppliedCommandLSN,
 			SegmentSeq:                      commandSegmentSeq,
 			CaptureStableResources:          true,
+			StoreID:                         db.storeID,
 		}
 		hasRetiredNonZeroLane := false
 		for lane := range activeSeqByLane {
@@ -3749,7 +3760,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	// Best-effort: persist the format knobs used for this DB directory so
 	// offline maintenance tooling (treemap, offline vacuum/rewrite) can preserve
 	// the intended on-disk layout without requiring callers to re-specify flags.
-	if err := saveOpenFormatConfig(opts); err != nil {
+	if err := saveOpenFormatConfigWithStoreID(opts, db.storeID); err != nil {
 		if opts.ResolvedProfile != "" {
 			return nil, fmt.Errorf("treedb: persist durability profile manifest: %w", err)
 		}
@@ -4694,6 +4705,60 @@ func snapshotAcquireShard() int {
 	var marker int
 	p := uintptr(unsafe.Pointer(&marker))
 	return int((p ^ (p >> 7) ^ (p >> 13)) & uintptr(snapshotAcquireShardMask))
+}
+
+// StoreID returns the persistent random store identity bound into this DB's
+// durable roots, format.json, and Command WAL segments (0 for unbound legacy stores).
+func (db *DB) StoreID() uint64 {
+	if db == nil {
+		return 0
+	}
+	db.mu.RLock()
+	id := db.storeID
+	db.mu.RUnlock()
+	return id
+}
+
+func (db *DB) ensureFreshStoreID() (uint64, error) {
+	if db.storeID != 0 {
+		return db.storeID, nil
+	}
+	if persisted, ok, err := LoadPersistedStoreID(db.dir); err != nil {
+		return 0, err
+	} else if ok && persisted != 0 {
+		db.storeID = persisted
+		return persisted, nil
+	}
+	sid, err := rootpublication.MintStoreID(0)
+	if err != nil {
+		return 0, err
+	}
+	db.storeID = sid
+	return sid, nil
+}
+
+func validateCommandWALSegmentsStoreID(segments []logSegment, rootStoreID uint64, maxSegmentBytes int64, fc *crypto.FrameCipher) error {
+	if rootStoreID == 0 {
+		return nil
+	}
+	for _, segment := range segments {
+		if segment.valueLog || !isCommandWALLaneSegment(segment) {
+			continue
+		}
+		walStoreID, err := commitlog.ReadSegmentStoreID(segment.path, commitlog.Options{
+			MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
+			Cipher:         fc,
+			LaneID:         uint32(segment.lane),
+			SegmentID:      uint32(segment.seq),
+		})
+		if err != nil {
+			return err
+		}
+		if walStoreID != 0 && walStoreID != rootStoreID {
+			return fmt.Errorf("%w: segment=%s wal_store_id=%d root_store_id=%d", ErrStoreIdentityMismatch, filepath.Base(segment.path), walStoreID, rootStoreID)
+		}
+	}
+	return nil
 }
 
 // recover reads meta pages and restores state.

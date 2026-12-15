@@ -208,6 +208,7 @@ var (
 	ErrMissingKeyRing                            = kv.ErrMissingKeyRing
 	ErrNamespacePersistenceUnsupported           = kv.ErrNamespacePersistenceUnsupported
 	ErrRecoveryRequired                          = kv.ErrRecoveryRequired
+	ErrStoreIdentityMismatch                     = kv.ErrStoreIdentityMismatch
 	ErrTxnIteratorOpen                           = kv.ErrTxnIteratorOpen
 	ErrTxnTooOld                                 = kv.ErrTxnTooOld
 	ErrUnsupportedRequiredFeature                = kv.ErrUnsupportedRequiredFeature

@@ -15,10 +15,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"treedb.dev/internal/lockfile"
 	"treedb.dev/engine/iterator"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 )
@@ -669,7 +669,7 @@ func loadDurableRootRecordV1(p *pager.Pager, meta page.DurableMetaV1, physicalPa
 		(version != 1 && version != 2) ||
 		binary.LittleEndian.Uint16(img[26:28]) != durableRootRecordHeaderV1 ||
 		!allZeroBytes(img[28:32]) ||
-		!allZeroBytes(img[344:durableRootRecordHeaderV1]) ||
+		!allZeroBytes(img[352:durableRootRecordHeaderV1]) ||
 		!allZeroBytes(img[durableRootRecordHeaderV1:]) {
 		return selectedRoot{}, errors.New("readonly: durable root record format invalid")
 	}

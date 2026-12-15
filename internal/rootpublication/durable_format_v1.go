@@ -2,17 +2,18 @@ package rootpublication
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"sort"
 	"sync"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
-	"treedb.dev/internal/freelist"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
 )
 
 const (
@@ -865,6 +866,21 @@ func allZeroV1(data []byte) bool {
 	return true
 }
 
+// MintStoreID generates a cryptographically random non-zero store identity
+// distinct from exclude (when exclude is non-zero).
+func MintStoreID(exclude uint64) (uint64, error) {
+	var buf [8]byte
+	for {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return 0, fmt.Errorf("rootpublication: mint store id: %w", err)
+		}
+		id := binary.LittleEndian.Uint64(buf[:])
+		if id != 0 && id != exclude {
+			return id, nil
+		}
+	}
+}
+
 type DurableRootRecordV1 struct {
 	CommitSeq         uint64
 	DurableSeq        uint64
@@ -887,6 +903,9 @@ type DurableRootRecordV1 struct {
 	ParentCommitSeq      uint64
 	ParentRecordDigest   [32]byte
 	MetaProjectionDigest [32]byte
+	// StoreID binds this store instance across durable roots, format.json, and
+	// Command WAL segments. Zero denotes an unbound legacy store.
+	StoreID uint64
 }
 
 func (record DurableRootRecordV1) validate(pageID uint64) error {
@@ -939,7 +958,7 @@ func DecodeDurableRootRecordV1(image []byte, pageID uint64, expectedDigest [32]b
 	if header.PageID != pageID || page.PageType(header.Flags) != page.PageTypeDurableRootRecord || header.Count != 0 ||
 		!bytes.Equal(image[16:24], durableRootRecordMagicV1[:]) || (version != 1 && version != 2) ||
 		binary.LittleEndian.Uint16(image[26:28]) != durableRootRecordHeaderV1 || !allZeroV1(image[28:32]) ||
-		!allZeroV1(image[344:durableRootRecordHeaderV1]) || !allZeroV1(image[durableRootRecordHeaderV1:]) {
+		!allZeroV1(image[352:durableRootRecordHeaderV1]) || !allZeroV1(image[durableRootRecordHeaderV1:]) {
 		return DurableRootRecordV1{}, ErrDurableRootRecordFormat
 	}
 	digest := durableRootRecordDigestV1(image)
@@ -961,6 +980,7 @@ func DecodeDurableRootRecordV1(image []byte, pageID uint64, expectedDigest [32]b
 			EntryCount: binary.LittleEndian.Uint32(image[192:196]), PageCount: binary.LittleEndian.Uint32(image[196:200]),
 		},
 		ParentRecordPageID: binary.LittleEndian.Uint64(image[232:240]), ParentCommitSeq: binary.LittleEndian.Uint64(image[240:248]),
+		StoreID: binary.LittleEndian.Uint64(image[344:352]),
 	}
 	copy(record.Freelist.Digest[:], image[128:160])
 	copy(record.Manifest.Digest[:], image[200:232])
@@ -1031,4 +1051,5 @@ func encodeDurableRootRecordFieldsV1(image []byte, pageID uint64, record Durable
 	binary.LittleEndian.PutUint64(image[240:248], record.ParentCommitSeq)
 	copy(image[248:280], record.ParentRecordDigest[:])
 	copy(image[280:312], record.MetaProjectionDigest[:])
+	binary.LittleEndian.PutUint64(image[344:352], record.StoreID)
 }

@@ -1787,16 +1787,18 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 				if db.valueLogManager != nil {
 					reader = db.valueLogManager
 				}
+				olderCopy := *olderReplacement
+				olderCopy.storeID = db.storeID
 				finalSyncErr = writeRebuiltDurableRootsV1WithFreeAndReader(db.dir, newPath, newPager, reader, []rebuiltDurableRootV1{
-					*olderReplacement,
-					{meta: nextMeta, resources: durableResources},
+					olderCopy,
+					{meta: nextMeta, resources: durableResources, storeID: db.storeID},
 				}, initialFree)
 			}
 		} else {
 			var initialFree []uint64
 			initialFree, finalSyncErr = drainVacuumLegacyFreelistPages(newAlloc, newPager.PageCount(), db.preferAppendAlloc)
 			if finalSyncErr == nil {
-				finalSyncErr = writeRebuiltDurableRootV1WithFree(db.dir, newPath, newPager, nextMeta, durableResources, initialFree)
+				finalSyncErr = writeRebuiltDurableRootV1WithFreeAndStoreID(db.dir, newPath, newPager, nextMeta, durableResources, initialFree, db.storeID)
 			}
 		}
 		runStats.FinalPagerSyncDuration += time.Since(finalSyncStarted)

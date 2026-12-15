@@ -64,7 +64,7 @@ func main() {
 		fmt.Printf("verified continuous power-loss suite: sha=%s subset=%s wal=%s passed=%d/%d skipped=%d failed=%d duration_ms=%d\n",
 			result.HeadSHA,
 			result.Subset,
-			result.WALContainer,
+			result.WALContainerSummary(),
 			result.CasesPassed,
 			result.CasesTotal,
 			result.CasesSkipped,

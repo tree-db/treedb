@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"treedb.dev/internal/commitlog"
 )
@@ -901,5 +902,73 @@ func TestExactCertificationWALContainerForProfileSplit(t *testing.T) {
 	}
 	if !strings.HasSuffix(cuts["empty-sync-rotated-wal"], "/005") {
 		t.Fatalf("APFS relaxed case cut=%q want /005", cuts["empty-sync-rotated-wal"])
+	}
+}
+
+func TestContinuousTimeoutArgAndWALContainerSummaryAndTempCleanupOnFailure(t *testing.T) {
+	if got := continuousTestTimeoutArg(1900 * time.Millisecond); got != "-test.timeout=1.9s" {
+		t.Fatalf("continuousTestTimeoutArg(1900ms)=%q want -test.timeout=1.9s", got)
+	}
+	if got := continuousTestTimeoutArg(500 * time.Millisecond); got != "-test.timeout=500ms" {
+		t.Fatalf("continuousTestTimeoutArg(500ms)=%q want -test.timeout=500ms", got)
+	}
+
+	mixed := ContinuousResult{WALContainer: "stream", RelaxedWALContainer: "fixed"}
+	if got := mixed.WALContainerSummary(); got != "durable=stream,relaxed=fixed" {
+		t.Fatalf("mixed WALContainerSummary=%q want durable=stream,relaxed=fixed", got)
+	}
+	uniform := ContinuousResult{WALContainer: "fixed", RelaxedWALContainer: "fixed"}
+	if got := uniform.WALContainerSummary(); got != "fixed" {
+		t.Fatalf("uniform WALContainerSummary=%q want fixed", got)
+	}
+
+	mdPath := filepath.Join(t.TempDir(), "summary.md")
+	mixed.Cases = []ContinuousCaseResult{{ID: "empty-sync-rotated-wal", Package: "./engine/kv", Profile: "command_wal_relaxed", WALContainer: "fixed", Status: "passed"}}
+	if err := writeContinuousSummaryMD(mdPath, mixed); err != nil {
+		t.Fatal(err)
+	}
+	mdBytes, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mdBytes), "durable=stream,relaxed=fixed") || !strings.Contains(string(mdBytes), "| `fixed` |") {
+		t.Fatalf("summary.md did not report mixed WAL containers:\n%s", string(mdBytes))
+	}
+
+	// Failed RunContinuous with empty OutputDir and KeepEvidence=false must clean up its temp workdir.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedTmp := t.TempDir()
+	t.Setenv("TMPDIR", isolatedTmp)
+	if runtime.GOOS == "windows" {
+		t.Setenv("TEMP", isolatedTmp)
+		t.Setenv("TMP", isolatedTmp)
+	}
+	// Use a failing fake go binary so RunContinuous creates its temp workdir and fails during build.
+	if runtime.GOOS != "windows" {
+		fakeGo := filepath.Join(t.TempDir(), "fake-go")
+		if err := os.WriteFile(fakeGo, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, runErr := RunContinuous(ContinuousConfig{
+			RepoRoot:     repoRoot,
+			Subset:       "smoke",
+			KeepEvidence: false,
+			GoBinary:     fakeGo,
+		})
+		if runErr == nil {
+			t.Fatal("expected RunContinuous to fail with fake go binary")
+		}
+		entries, readErr := os.ReadDir(isolatedTmp)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "treedb-powerloss-continuous-") {
+				t.Fatalf("failed RunContinuous leaked temp workdir %q", entry.Name())
+			}
+		}
 	}
 }

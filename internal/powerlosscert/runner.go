@@ -64,34 +64,46 @@ type ContinuousConfig struct {
 }
 
 type ContinuousCaseResult struct {
-	ID          string `json:"id"`
-	Package     string `json:"package"`
-	TestName    string `json:"test_name"`
-	Profile     string `json:"profile"`
-	CutID       string `json:"cut_id"`
-	CutPoint    string `json:"cut_point"`
-	Status      string `json:"status"`
-	DurationMS  int64  `json:"duration_ms"`
-	CommitSeq   uint64 `json:"commit_seq"`
-	AppliedLSN  uint64 `json:"applied_lsn"`
-	Rejected    bool   `json:"rejected"`
-	ErrorType   string `json:"error_type,omitempty"`
-	EvidenceDir string `json:"evidence_dir,omitempty"`
-	Error       string `json:"error,omitempty"`
+	ID           string `json:"id"`
+	Package      string `json:"package"`
+	TestName     string `json:"test_name"`
+	Profile      string `json:"profile"`
+	WALContainer string `json:"wal_container,omitempty"`
+	CutID        string `json:"cut_id"`
+	CutPoint     string `json:"cut_point"`
+	Status       string `json:"status"`
+	DurationMS   int64  `json:"duration_ms"`
+	CommitSeq    uint64 `json:"commit_seq"`
+	AppliedLSN   uint64 `json:"applied_lsn"`
+	Rejected     bool   `json:"rejected"`
+	ErrorType    string `json:"error_type,omitempty"`
+	EvidenceDir  string `json:"evidence_dir,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 type ContinuousResult struct {
-	SchemaVersion string                 `json:"schema_version"`
-	HeadSHA       string                 `json:"head_sha"`
-	Subset        string                 `json:"subset"`
-	WALContainer  string                 `json:"wal_container"`
-	CasesTotal    int                    `json:"cases_total"`
-	CasesPassed   int                    `json:"cases_passed"`
-	CasesSkipped  int                    `json:"cases_skipped"`
-	CasesFailed   int                    `json:"cases_failed"`
-	DurationMS    int64                  `json:"duration_ms"`
-	OutputDir     string                 `json:"output_dir,omitempty"`
-	Cases         []ContinuousCaseResult `json:"cases"`
+	SchemaVersion       string                 `json:"schema_version"`
+	HeadSHA             string                 `json:"head_sha"`
+	Subset              string                 `json:"subset"`
+	WALContainer        string                 `json:"wal_container"`
+	RelaxedWALContainer string                 `json:"relaxed_wal_container,omitempty"`
+	CasesTotal          int                    `json:"cases_total"`
+	CasesPassed         int                    `json:"cases_passed"`
+	CasesSkipped        int                    `json:"cases_skipped"`
+	CasesFailed         int                    `json:"cases_failed"`
+	DurationMS          int64                  `json:"duration_ms"`
+	OutputDir           string                 `json:"output_dir,omitempty"`
+	Cases               []ContinuousCaseResult `json:"cases"`
+}
+
+// WALContainerSummary formats the probed WAL container(s), explicitly
+// distinguishing split platforms (such as APFS where durable=stream and
+// relaxed=fixed).
+func (r ContinuousResult) WALContainerSummary() string {
+	if r.RelaxedWALContainer != "" && r.RelaxedWALContainer != r.WALContainer {
+		return fmt.Sprintf("durable=%s,relaxed=%s", r.WALContainer, r.RelaxedWALContainer)
+	}
+	return r.WALContainer
 }
 
 type RunnerConfig struct {
@@ -1432,13 +1444,11 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 		}
 	}
 	keepDir := cfg.KeepEvidence
-	cleanupOnPass := createdTempDir && !keepDir
-	runPassed := false
-	defer func() {
-		if cleanupOnPass && runPassed {
+	if createdTempDir && !keepDir {
+		defer func() {
 			_ = os.RemoveAll(workDir)
-		}
-	}()
+		}()
+	}
 
 	for _, dir := range []string{
 		workDir,
@@ -1485,12 +1495,13 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 	}
 
 	result := ContinuousResult{
-		SchemaVersion: ContinuousSummarySchemaVersion,
-		HeadSHA:       headSHA,
-		Subset:        subset,
-		WALContainer:  durableWAL.Container,
-		CasesTotal:    len(selectedCases),
-		Cases:         make([]ContinuousCaseResult, 0, len(selectedCases)),
+		SchemaVersion:       ContinuousSummarySchemaVersion,
+		HeadSHA:             headSHA,
+		Subset:              subset,
+		WALContainer:        durableWAL.Container,
+		RelaxedWALContainer: relaxedWAL.Container,
+		CasesTotal:          len(selectedCases),
+		Cases:               make([]ContinuousCaseResult, 0, len(selectedCases)),
 	}
 	if keepDir {
 		result.OutputDir = workDir
@@ -1549,7 +1560,6 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 	if firstErr != nil {
 		return result, firstErr
 	}
-	runPassed = true
 	return result, nil
 }
 
@@ -1669,6 +1679,13 @@ func verifyTestCaseStdout(testName, stdout string) error {
 	return fmt.Errorf("%w: %s did not emit PASS line:\n%s", ErrWitnessFailed, testName, stdout)
 }
 
+func continuousTestTimeoutArg(caseTimeout time.Duration) string {
+	if caseTimeout <= 0 {
+		caseTimeout = defaultContinuousCaseTimeout
+	}
+	return "-test.timeout=" + caseTimeout.String()
+}
+
 func executeContinuousRunCase(
 	workDir string,
 	manifestRepoSHA string,
@@ -1680,12 +1697,13 @@ func executeContinuousRunCase(
 	keepEvidence bool,
 ) (ContinuousCaseResult, error) {
 	res := ContinuousCaseResult{
-		ID:       runCase.ID,
-		Package:  runCase.Package,
-		TestName: runCase.TestName,
-		Profile:  runCase.Profile,
-		CutID:    runCase.CutID,
-		CutPoint: runCase.CutPoint,
+		ID:           runCase.ID,
+		Package:      runCase.Package,
+		TestName:     runCase.TestName,
+		Profile:      runCase.Profile,
+		WALContainer: walContainer,
+		CutID:        runCase.CutID,
+		CutPoint:     runCase.CutPoint,
 	}
 
 	evidenceRelDir := filepath.ToSlash(filepath.Join("evidence", runCase.ID))
@@ -1699,15 +1717,11 @@ func executeContinuousRunCase(
 		res.EvidenceDir = evidenceAbsDir
 	}
 
-	timeoutSeconds := int(caseTimeout.Seconds())
-	if timeoutSeconds < 1 {
-		timeoutSeconds = 1
-	}
 	args := []string{
 		"-test.run", "^" + runCase.TestName + "$",
 		"-test.v",
 		"-test.count=1",
-		"-test.timeout=" + strconv.Itoa(timeoutSeconds) + "s",
+		continuousTestTimeoutArg(caseTimeout),
 	}
 	env := map[string]string{
 		"GOWORK":                                 "off",
@@ -1899,14 +1913,14 @@ func writeContinuousSummaryMD(path string, result ContinuousResult) error {
 	fmt.Fprintf(&sb, "# TreeDB Continuous Power-Loss Verification Summary\n\n")
 	fmt.Fprintf(&sb, "- Head SHA: `%s`\n", result.HeadSHA)
 	fmt.Fprintf(&sb, "- Subset: `%s`\n", result.Subset)
-	fmt.Fprintf(&sb, "- WAL container: `%s`\n", result.WALContainer)
+	fmt.Fprintf(&sb, "- WAL container: `%s`\n", result.WALContainerSummary())
 	fmt.Fprintf(&sb, "- Results: **%d/%d passed**, %d skipped, %d failed\n", result.CasesPassed, result.CasesTotal, result.CasesSkipped, result.CasesFailed)
 	fmt.Fprintf(&sb, "- Duration: %d ms\n\n", result.DurationMS)
-	fmt.Fprintf(&sb, "| Case ID | Package | Profile | Status | CommitSeq | AppliedLSN | Duration (ms) |\n")
-	fmt.Fprintf(&sb, "| --- | --- | --- | --- | ---: | ---: | ---: |\n")
+	fmt.Fprintf(&sb, "| Case ID | Package | Profile | WAL | Status | CommitSeq | AppliedLSN | Duration (ms) |\n")
+	fmt.Fprintf(&sb, "| --- | --- | --- | --- | --- | ---: | ---: | ---: |\n")
 	for _, c := range result.Cases {
-		fmt.Fprintf(&sb, "| `%s` | `%s` | `%s` | `%s` | %d | %d | %d |\n",
-			c.ID, c.Package, c.Profile, c.Status, c.CommitSeq, c.AppliedLSN, c.DurationMS)
+		fmt.Fprintf(&sb, "| `%s` | `%s` | `%s` | `%s` | `%s` | %d | %d | %d |\n",
+			c.ID, c.Package, c.Profile, c.WALContainer, c.Status, c.CommitSeq, c.AppliedLSN, c.DurationMS)
 	}
 	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
 		return fmt.Errorf("powerlosscert: write continuous summary markdown: %w", err)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 	"time"
@@ -907,49 +908,39 @@ func unpackDeltaVarints(out []int64, raw []byte, rows int, doubleDelta bool) err
 		}
 	}
 
-	// Compact general bulk loop: keep 1-byte and 2-byte deltas on single-byte
-	// loads (minimal register pressure / zero unaligned word loads) and inline
-	// 3..5 byte deltas without calling binary.Uvarint.
-	for i < rows && pos+5 <= nraw {
-		b0 := raw[pos]
-		if b0 < 0x80 {
-			u := uint64(b0)
+	// Branchless SWAR multi-byte bulk loop: decodes any 1..4 byte zigzag varint
+	// from a single 4-byte load with zero data-dependent branches (eliminating
+	// branch mispredictions on mixed-width deltas), and decodes 5..8 byte
+	// varints inline before falling back to binary.Uvarint for 9..10 byte or
+	// malformed/overflow inputs.
+	out = out[:rows]
+	limit4 := nraw - 4
+	for ; i < rows && pos <= limit4; i++ {
+		w := binary.LittleEndian.Uint32(raw[pos : pos+4])
+		term := ^w & 0x80808080
+		if term != 0 {
+			lowBit := term & -term
+			v := w & (lowBit - 1)
+			p := (v & 0x007f007f) | ((v & 0x7f007f00) >> 1)
+			u := uint64(p&0x3fff) | uint64(p>>16)<<14
 			out[i] = int64(u>>1) ^ -int64(u&1)
-			pos++
-			i++
+			pos += (bits.TrailingZeros32(term) >> 3) + 1
 			continue
 		}
-		b1 := raw[pos+1]
-		if b1 < 0x80 {
-			u := uint64(b0&0x7f) | uint64(b1)<<7
-			out[i] = int64(u>>1) ^ -int64(u&1)
-			pos += 2
-			i++
-			continue
-		}
-		b2 := raw[pos+2]
-		if b2 < 0x80 {
-			u := uint64(b0&0x7f) | uint64(b1&0x7f)<<7 | uint64(b2)<<14
-			out[i] = int64(u>>1) ^ -int64(u&1)
-			pos += 3
-			i++
-			continue
-		}
-		b3 := raw[pos+3]
-		if b3 < 0x80 {
-			u := uint64(b0&0x7f) | uint64(b1&0x7f)<<7 | uint64(b2&0x7f)<<14 | uint64(b3)<<21
-			out[i] = int64(u>>1) ^ -int64(u&1)
-			pos += 4
-			i++
-			continue
-		}
-		b4 := raw[pos+4]
-		if b4 < 0x80 {
-			u := uint64(b0&0x7f) | uint64(b1&0x7f)<<7 | uint64(b2&0x7f)<<14 | uint64(b3&0x7f)<<21 | uint64(b4)<<28
-			out[i] = int64(u>>1) ^ -int64(u&1)
-			pos += 5
-			i++
-			continue
+		if pos+8 <= nraw {
+			wHi := binary.LittleEndian.Uint32(raw[pos+4 : pos+8])
+			termHi := ^wHi & 0x80808080
+			if termHi != 0 {
+				lo := (w & 0x007f007f) | ((w & 0x7f007f00) >> 1)
+				uLo := uint64(lo&0x3fff) | uint64(lo>>16)<<14
+				vHi := wHi & ((termHi & -termHi) - 1)
+				hi := (vHi & 0x007f007f) | ((vHi & 0x7f007f00) >> 1)
+				uHi := uint64(hi&0x3fff) | uint64(hi>>16)<<14
+				u := uLo | (uHi << 28)
+				out[i] = int64(u>>1) ^ -int64(u&1)
+				pos += 5 + (bits.TrailingZeros32(termHi) >> 3)
+				continue
+			}
 		}
 		u, n := binary.Uvarint(raw[pos:])
 		if n <= 0 {
@@ -960,7 +951,6 @@ func unpackDeltaVarints(out []int64, raw []byte, rows int, doubleDelta bool) err
 		}
 		out[i] = unzigzag(u)
 		pos += n
-		i++
 	}
 
 	// Safe tail loop for the final < 8 bytes of input.

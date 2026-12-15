@@ -9,9 +9,9 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func makeVarlenTestKey(kind int, seq int) []byte {
@@ -467,5 +467,121 @@ func BenchmarkCountAndMergeColdUnsortedAppendOnlyUnits(b *testing.B) {
 			b.Fatal(err)
 		}
 		putEntrySlice(ops)
+	}
+}
+
+func TestMergeCanonicalStableIteratorUnitsToChunksFastPaths(t *testing.T) {
+	// Verify AppendOnly iterators satisfy the unbounded step and ordered-unique
+	// fast-path contracts used by mergeCanonicalStableIteratorUnitsToChunks.
+	probe := memtable.NewAppendOnlyWithEntryCapacity(4)
+	probe.Set([]byte("alpha"), []byte("1"))
+	probe.Freeze()
+	probeIter := probe.NewIterator(nil, nil)
+	if _, ok := probeIter.(unboundedStepUnsafeIterator); !ok {
+		t.Fatalf("expected AppendOnly iterator to implement unboundedStepUnsafeIterator")
+	}
+	if ou, ok := probeIter.(orderedUniqueUnsafeIterator); !ok || !ou.OrderedUniqueUnsafeIterator() {
+		t.Fatalf("expected forward AppendOnly iterator to report OrderedUniqueUnsafeIterator() == true")
+	}
+	if err := probeIter.Close(); err != nil {
+		t.Fatalf("close probe iterator: %v", err)
+	}
+
+	// Test 1-unit, 2-unit (direct 2-way merge), and 5-unit (loser-tree + run-drain)
+	// merges with overlapping keys, tombstones, and contiguous runs.
+	for _, numUnits := range []int{1, 2, 5} {
+		t.Run(fmt.Sprintf("units_%d", numUnits), func(t *testing.T) {
+			units := make([]flushUnit, numUnits)
+			type wantEntry struct {
+				val     []byte
+				deleted bool
+			}
+			expected := make(map[string]wantEntry)
+			totalSourceOps := 0
+			for u := 0; u < numUnits; u++ {
+				m := memtable.NewAppendOnlyWithEntryCapacity(128)
+				// Add a contiguous per-unit run (exercises adaptive run-drain)
+				// plus shared overlapping keys (exercises priority & shadow skipping).
+				for i := 0; i < 40; i++ {
+					k := []byte(fmt.Sprintf("run/%02d/item/%04d", u, i))
+					v := []byte(fmt.Sprintf("v-u%d-%d", u, i))
+					m.Set(k, v)
+					expected[string(k)] = wantEntry{val: v}
+					totalSourceOps++
+				}
+				for i := 0; i < 30; i++ {
+					k := []byte(fmt.Sprintf("shared/key/%04d", i))
+					if (i+u)%4 == 0 {
+						m.Delete(k)
+						expected[string(k)] = wantEntry{deleted: true}
+					} else {
+						v := []byte(fmt.Sprintf("shared-u%d-%d", u, i))
+						m.Set(k, v)
+						expected[string(k)] = wantEntry{val: v}
+					}
+					totalSourceOps++
+				}
+				m.Freeze()
+				units[u] = flushUnit{mem: m, memBytes: m.Size(), memLen: m.Len()}
+			}
+
+			var got []batch.Entry
+			ops := getEntrySlice(16)
+			emitChunk := func(last bool) error {
+				for _, e := range ops {
+					cp := e
+					cp.Key = append([]byte(nil), e.Key...)
+					if e.Value != nil {
+						cp.Value = append([]byte(nil), e.Value...)
+					}
+					got = append(got, cp)
+				}
+				ops = ops[:0]
+				return nil
+			}
+			emitter := stableChunkEmitter{ops: &ops, chunkCap: 16, emitChunk: emitChunk}
+			run := &canonicalFlushRun{sourceMemtables: numUnits}
+			if err := mergeCanonicalStableIteratorUnitsToChunks(units, run, false, &emitter); err != nil {
+				t.Fatalf("mergeCanonicalStableIteratorUnitsToChunks: %v", err)
+			}
+			if err := emitChunk(true); err != nil {
+				t.Fatalf("final emitChunk: %v", err)
+			}
+			putEntrySlice(ops)
+
+			if len(got) != len(expected) {
+				t.Fatalf("emitted %d entries, want %d", len(got), len(expected))
+			}
+			if run.plannedPointOps != len(expected) {
+				t.Fatalf("plannedPointOps = %d, want %d", run.plannedPointOps, len(expected))
+			}
+			wantShadowed := totalSourceOps - len(expected)
+			if run.shadowedPointOps != wantShadowed {
+				t.Fatalf("shadowedPointOps = %d, want %d", run.shadowedPointOps, wantShadowed)
+			}
+			wantDeletes := 0
+			for i, e := range got {
+				if i > 0 && bytes.Compare(got[i-1].Key, e.Key) >= 0 {
+					t.Fatalf("keys not strictly increasing at %d: %q >= %q", i, got[i-1].Key, e.Key)
+				}
+				w, ok := expected[string(e.Key)]
+				if !ok {
+					t.Fatalf("unexpected key %q", e.Key)
+				}
+				if w.deleted {
+					wantDeletes++
+					if e.Type != batch.OpDelete {
+						t.Fatalf("key %q: got type %v, want OpDelete", e.Key, e.Type)
+					}
+				} else {
+					if e.Type != batch.OpPut || !bytes.Equal(e.Value, w.val) {
+						t.Fatalf("key %q: got (%v, %q), want (OpPut, %q)", e.Key, e.Type, e.Value, w.val)
+					}
+				}
+			}
+			if run.deletePointOps != wantDeletes {
+				t.Fatalf("deletePointOps = %d, want %d", run.deletePointOps, wantDeletes)
+			}
+		})
 	}
 }

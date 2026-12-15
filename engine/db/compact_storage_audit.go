@@ -652,7 +652,7 @@ func (db *DB) compactStorageRewritePlanFromAudit(opts ValueLogRewriteOnlineOptio
 		sourceIDs = selectExplicitRewriteSourceIDs(opts.SourceFileIDs, files)
 	} else if hasRewriteSourceSelection(opts) {
 		active := currentValueLogIDs(&valuelog.Set{Files: files})
-		sourceIDs, selectionStats = selectRewriteSourceSegmentsWithStats(opts, files, active, liveByID)
+		sourceIDs, selectionStats = selectRewriteSourceSegmentsWithStatsForCodec(opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTD())
 	}
 	plan.AgeBlockedSegments = selectionStats.ageBlockedSegments
 	plan.AgeBlockedBytesTotal = selectionStats.ageBlockedBytesTotal
@@ -700,6 +700,11 @@ func (db *DB) compactStorageRewritePlanFromAudit(opts ValueLogRewriteOnlineOptio
 			continue
 		}
 		plan.SelectedBytesTotal += size
+		_, codecUpgradeEligible := selectionStats.codecUpgradeIDs[id]
+		if codecUpgradeEligible {
+			plan.CodecUpgradeSegments++
+			plan.CodecUpgradeBytes += size
+		}
 		if liveByID == nil {
 			continue
 		}
@@ -718,11 +723,12 @@ func (db *DB) compactStorageRewritePlanFromAudit(opts ValueLogRewriteOnlineOptio
 			staleRatio = float64(stale) / float64(size)
 		}
 		plan.SelectedSegments = append(plan.SelectedSegments, ValueLogRewritePlanSegment{
-			FileID:     id,
-			BytesTotal: size,
-			BytesLive:  live,
-			BytesStale: stale,
-			StaleRatio: staleRatio,
+			FileID:               id,
+			BytesTotal:           size,
+			BytesLive:            live,
+			BytesStale:           stale,
+			StaleRatio:           staleRatio,
+			CodecUpgradeEligible: codecUpgradeEligible,
 		})
 	}
 	return plan

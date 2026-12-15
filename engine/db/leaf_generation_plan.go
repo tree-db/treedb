@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -553,42 +552,7 @@ func (db *DB) leafGenerationHasLZ4Frames(set *valuelog.Set, fileIDs []uint32) bo
 }
 
 func valuelogReaderAtHasLZ4Frames(r io.ReaderAt, size int64) bool {
-	if r == nil || size < int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) {
-		return false
-	}
-	const recordFlagGrouped byte = 1 << 0
-	var (
-		recordHeader [valuelog.HeaderSize]byte
-		frameHeader  [valuelog.FrameHeaderSize]byte
-		off          int64
-	)
-	for off+int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) <= size {
-		if _, err := r.ReadAt(recordHeader[:], off); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return false
-			}
-			return false
-		}
-		if recordHeader[4] != valuelog.Version {
-			return false
-		}
-		bodyLen := int64(binary.LittleEndian.Uint32(recordHeader[16:20]))
-		if bodyLen < 0 || off+int64(valuelog.HeaderSize)+bodyLen > size {
-			return false
-		}
-		if recordHeader[5]&recordFlagGrouped != 0 && bodyLen >= int64(valuelog.FrameHeaderSize) {
-			if _, err := r.ReadAt(frameHeader[:], off+int64(valuelog.HeaderSize)); err != nil {
-				return false
-			}
-			if frameHeader[0] == valuelog.FrameVersion &&
-				frameHeader[1]&valuelog.FrameFlagCompressed != 0 &&
-				valuelog.BlockCodec(frameHeader[3]) == valuelog.BlockCodecLZ4 {
-				return true
-			}
-		}
-		off += int64(valuelog.HeaderSize) + bodyLen
-	}
-	return false
+	return valuelog.ReaderAtHasBlockCodecFrames(r, size, valuelog.BlockCodecLZ4)
 }
 
 func leafGenerationPlanAdmission(opts LeafGenerationPlanOptions, plan LeafGenerationPlan) string {

@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/primaryarena"
 )
 
 const durablePrimaryRootHeaderV5 = 640
@@ -88,7 +88,7 @@ func DecodeDurablePrimaryRootRecordV5(image []byte, pageID uint64, expected [32]
 		return DurablePrimaryRootRecordV5{}, ErrDurableRootRecordChecksum
 	}
 	header := page.DecodeHeader(image)
-	if header.PageID != pageID || page.PageType(header.Flags) != page.PageTypeDurableRootRecord || header.Count != 0 || !bytes.Equal(image[16:24], durableRootRecordMagicV1[:]) || binary.LittleEndian.Uint16(image[24:26]) != 5 || binary.LittleEndian.Uint16(image[26:28]) != durablePrimaryRootHeaderV5 || (image[28] != 1 && image[28] != 2) || !allZeroV1(image[29:32]) || !allZeroV1(image[488:]) {
+	if header.PageID != pageID || page.PageType(header.Flags) != page.PageTypeDurableRootRecord || header.Count != 0 || !bytes.Equal(image[16:24], durableRootRecordMagicV1[:]) || binary.LittleEndian.Uint16(image[24:26]) != 5 || binary.LittleEndian.Uint16(image[26:28]) != durablePrimaryRootHeaderV5 || (image[28] != 1 && image[28] != 2) || !allZeroV1(image[29:32]) || !allZeroV1(image[496:]) {
 		return DurablePrimaryRootRecordV5{}, ErrDurableRootRecordFormat
 	}
 	digest := durableRootRecordDigestV1(image)
@@ -192,6 +192,7 @@ func decodePrimaryRootFieldsV5(image []byte) DurablePrimaryRootRecordV5 {
 			EntryCount: binary.LittleEndian.Uint32(image[192:196]), PageCount: binary.LittleEndian.Uint32(image[196:200]),
 		},
 		ParentRecordPageID: binary.LittleEndian.Uint64(image[232:240]), ParentCommitSeq: binary.LittleEndian.Uint64(image[240:248]),
+		StoreID: binary.LittleEndian.Uint64(image[488:496]),
 	}
 	copy(record.Freelist.Digest[:], image[128:160])
 	copy(record.Manifest.Digest[:], image[200:232])
@@ -231,4 +232,5 @@ func encodePrimaryRootFieldsV5(image []byte, pageID uint64, v DurablePrimaryRoot
 	binary.LittleEndian.PutUint64(image[416:424], p.DataCommitSeq)
 	copy(image[424:456], p.BaseDigest[:])
 	copy(image[456:488], p.SystemDigest[:])
+	binary.LittleEndian.PutUint64(image[488:496], v.Record.StoreID)
 }

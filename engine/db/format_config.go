@@ -17,6 +17,7 @@ const formatConfigFileName = "format.json"
 const formatConfigVersion = 2
 const formatConfigRequiredFeaturesVersion = 3
 const formatConfigDurabilityProfileVersion = 4
+const formatConfigStoreIDVersion = 5
 
 const (
 	RequiredFeatureCommandWALV2          = "command_wal_v2"
@@ -42,6 +43,7 @@ type FormatConfig struct {
 
 	RequiredFeatures  []string          `json:"required_features,omitempty"`
 	DurabilityProfile DurabilityProfile `json:"durability_profile,omitempty"`
+	StoreID           uint64            `json:"store_id,omitempty"`
 
 	// RelaxedStandaloneWALStream is a creation policy. Both existing WAL
 	// containers remain readable regardless of this field.
@@ -155,10 +157,15 @@ func formatConfigFromOptionsPreservingRequiredFeatures(opts Options) (FormatConf
 	}
 	if ok {
 		cfg.RelaxedStandaloneWALStream = existing.RelaxedStandaloneWALStream
+		if cfg.StoreID == 0 && existing.StoreID != 0 {
+			cfg.StoreID = existing.StoreID
+		}
 		for _, feature := range existing.RequiredFeatures {
 			cfg.RequiredFeatures = appendRequiredFormatFeature(cfg.RequiredFeatures, feature)
 		}
-		if cfg.DurabilityProfile != "" {
+		if cfg.StoreID != 0 {
+			cfg.Version = formatConfigStoreIDVersion
+		} else if cfg.DurabilityProfile != "" {
 			cfg.Version = formatConfigDurabilityProfileVersion
 		} else if len(cfg.RequiredFeatures) != 0 {
 			cfg.Version = formatConfigRequiredFeaturesVersion
@@ -254,13 +261,26 @@ func LoadFormatConfig(dir string) (FormatConfig, bool, error) {
 		if cfg.DurabilityProfile != "" {
 			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: durability_profile requires format version %d", filepath.Base(path), formatConfigDurabilityProfileVersion)
 		}
+		if cfg.StoreID != 0 {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: store_id requires format version %d", filepath.Base(path), formatConfigStoreIDVersion)
+		}
 	case formatConfigRequiredFeaturesVersion:
 		if cfg.DurabilityProfile != "" {
 			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: durability_profile requires format version %d", filepath.Base(path), formatConfigDurabilityProfileVersion)
 		}
+		if cfg.StoreID != 0 {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: store_id requires format version %d", filepath.Base(path), formatConfigStoreIDVersion)
+		}
 	case formatConfigDurabilityProfileVersion:
 		if cfg.DurabilityProfile == "" {
 			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: format version %d requires durability_profile", filepath.Base(path), formatConfigDurabilityProfileVersion)
+		}
+		if cfg.StoreID != 0 {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: store_id requires format version %d", filepath.Base(path), formatConfigStoreIDVersion)
+		}
+	case formatConfigStoreIDVersion:
+		if cfg.StoreID == 0 {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: format version %d requires store_id", filepath.Base(path), formatConfigStoreIDVersion)
 		}
 	default:
 		return FormatConfig{}, false, fmt.Errorf("treedb: unsupported %s version %d", filepath.Base(path), cfg.Version)
@@ -311,13 +331,13 @@ func loadDurabilityProfileGate(dir string) (durabilityProfileGateState, error) {
 		DurabilityProfile *DurabilityProfile `json:"durability_profile"`
 	}
 	if err := json.Unmarshal(data, &gate); err != nil {
-		if gate.Version >= formatConfigDurabilityProfileVersion || gate.DurabilityProfile != nil || bytes.Contains(data, []byte("durability_profile")) {
+		if gate.Version == formatConfigDurabilityProfileVersion || gate.DurabilityProfile != nil || bytes.Contains(data, []byte("durability_profile")) {
 			return durabilityProfileGateState{}, fmt.Errorf("treedb: decode %s durability-profile gate: %w", filepath.Base(path), err)
 		}
 		return durabilityProfileGateState{}, nil
 	}
 	if gate.DurabilityProfile == nil {
-		if gate.Version >= formatConfigDurabilityProfileVersion {
+		if gate.Version == formatConfigDurabilityProfileVersion {
 			return durabilityProfileGateState{}, fmt.Errorf("treedb: decode %s: format version %d requires durability_profile", filepath.Base(path), formatConfigDurabilityProfileVersion)
 		}
 		return durabilityProfileGateState{legacyWithoutProfile: true}, nil
@@ -368,6 +388,67 @@ func ValidateDurabilityProfileGate(dir string, selected DurabilityProfile) error
 		)
 	}
 	return nil
+}
+
+// LoadPersistedStoreID reads only the store_id gate from format.json so
+// IgnoreFormatConfig cannot bypass store identity enforcement.
+func LoadPersistedStoreID(dir string) (uint64, bool, error) {
+	path := formatConfigPath(dir)
+	if path == "" {
+		return 0, false, errors.New("missing db dir")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	if len(data) == 0 {
+		return 0, false, nil
+	}
+	var gate struct {
+		Version int     `json:"version"`
+		StoreID *uint64 `json:"store_id"`
+	}
+	if err := json.Unmarshal(data, &gate); err != nil {
+		if gate.Version >= formatConfigStoreIDVersion || gate.StoreID != nil || bytes.Contains(data, []byte("store_id")) {
+			return 0, false, fmt.Errorf("treedb: decode %s store-id gate: %w", filepath.Base(path), err)
+		}
+		return 0, false, nil
+	}
+	if gate.StoreID == nil {
+		return 0, false, nil
+	}
+	if *gate.StoreID == 0 {
+		return 0, false, nil
+	}
+	if gate.Version < formatConfigStoreIDVersion {
+		return 0, false, fmt.Errorf("treedb: decode %s: store_id requires format version %d", filepath.Base(path), formatConfigStoreIDVersion)
+	}
+	return *gate.StoreID, true, nil
+}
+
+// ValidateStoreIDGate verifies that format.json's persisted store_id agrees
+// with the durable root's StoreID whenever both are non-zero.
+func ValidateStoreIDGate(dir string, rootStoreID uint64) error {
+	persisted, ok, err := LoadPersistedStoreID(dir)
+	if err != nil {
+		return err
+	}
+	if ok && rootStoreID != 0 && persisted != rootStoreID {
+		return fmt.Errorf("%w: format.json store_id=%d conflicts with durable root store_id=%d", ErrStoreIdentityMismatch, persisted, rootStoreID)
+	}
+	return nil
+}
+
+func updateFormatConfigStoreID(dir string, newStoreID uint64) error {
+	cfg, ok, err := LoadFormatConfig(dir)
+	if err != nil || !ok {
+		return err
+	}
+	cfg.StoreID = newStoreID
+	return writeFormatConfig(dir, cfg)
 }
 
 // ValidateFormatRequiredFeatureGate checks only the required-feature gate in
@@ -459,6 +540,20 @@ func SaveFormatConfig(dir string, cfg FormatConfig) error {
 			)
 		}
 	}
+	if ok && existing.StoreID != 0 {
+		switch {
+		case cfg.StoreID == 0:
+			cfg.StoreID = existing.StoreID
+		case cfg.StoreID != existing.StoreID:
+			return fmt.Errorf(
+				"%w: %s store_id=%d cannot be replaced with %d",
+				ErrStoreIdentityMismatch,
+				formatConfigFileName,
+				existing.StoreID,
+				cfg.StoreID,
+			)
+		}
+	}
 	if cfg.RequiresCommandWALV1() {
 		if !ok || !existing.RequiresCommandWALV1() {
 			if err := ValidateCommandWALActivationClean(dir); err != nil {
@@ -526,10 +621,12 @@ func writeFormatConfig(dir string, cfg FormatConfig) error {
 	if path == "" {
 		return errors.New("missing db dir")
 	}
-	if cfg.DurabilityProfile != "" {
-		if !cfg.DurabilityProfile.Valid() {
-			return fmt.Errorf("treedb: unsupported durability_profile %q", cfg.DurabilityProfile)
-		}
+	if cfg.DurabilityProfile != "" && !cfg.DurabilityProfile.Valid() {
+		return fmt.Errorf("treedb: unsupported durability_profile %q", cfg.DurabilityProfile)
+	}
+	if cfg.StoreID != 0 {
+		cfg.Version = formatConfigStoreIDVersion
+	} else if cfg.DurabilityProfile != "" {
 		cfg.Version = formatConfigDurabilityProfileVersion
 	} else if len(cfg.RequiredFeatures) != 0 {
 		cfg.Version = formatConfigRequiredFeaturesVersion
@@ -588,6 +685,10 @@ func saveFreshFreelistFormatConfig(opts Options, nativeSemanticOwner bool) error
 	if _, gateErr := validateFreelistTopologyGateV2(opts.Dir); gateErr != nil {
 		return gateErr
 	}
+	persistedStoreID, _, storeIDErr := LoadPersistedStoreID(opts.Dir)
+	if storeIDErr != nil {
+		return storeIDErr
+	}
 	raw, readErr := os.ReadFile(formatConfigPath(opts.Dir))
 	if readErr != nil {
 		return readErr
@@ -599,6 +700,9 @@ func saveFreshFreelistFormatConfig(opts Options, nativeSemanticOwner bool) error
 		return err
 	}
 	cfg = formatConfigFromOptions(opts)
+	if persistedStoreID != 0 {
+		cfg.StoreID = persistedStoreID
+	}
 	for _, feature := range gate.RequiredFeatures {
 		cfg.RequiredFeatures = appendRequiredFormatFeature(cfg.RequiredFeatures, feature)
 	}
@@ -620,12 +724,19 @@ func (opts Options) requestsRelaxedStandaloneWALStream(nativeSemanticOwner bool)
 // via commandWALFormatNeedsActivation + ValidateCommandWALActivationClean +
 // writeFormatConfig in openWithLock before the journal opens.
 func saveOpenFormatConfig(opts Options) error {
+	return saveOpenFormatConfigWithStoreID(opts, 0)
+}
+
+func saveOpenFormatConfigWithStoreID(opts Options, storeID uint64) error {
 	if opts.ReadOnly {
 		return nil
 	}
 	cfg, err := formatConfigFromOptionsPreservingRequiredFeatures(opts)
 	if err != nil {
 		return err
+	}
+	if storeID != 0 {
+		cfg.StoreID = storeID
 	}
 	if opts.CommandWAL {
 		// By the time saveOpenFormatConfig is called at the end of openWithLock,

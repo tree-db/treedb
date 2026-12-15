@@ -113,6 +113,11 @@ type Options struct {
 	// (file_kind="wal", lane_id, segment_id, offset).
 	LaneID    uint32
 	SegmentID uint32
+
+	// StoreID binds newly created Command WAL segments (both fixed containers
+	// and stream V2 segments) to a persistent random store identity. Zero leaves
+	// segments unbound for legacy compatibility and raw-KV stream callers.
+	StoreID uint64
 }
 
 // DefaultMaxSegmentSize is the default per-frame safety cap (64 MiB).

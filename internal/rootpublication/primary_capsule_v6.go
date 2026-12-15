@@ -5,11 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
+	"treedb.dev/internal/primaryarena"
 )
 
 const (
@@ -161,7 +161,7 @@ func encodeCapsuleOperandV6(meta, dir []byte, id, dirID uint64, v DurablePrimary
 	return v
 }
 func decodeCapsuleOperandV6(meta, dir []byte, id, dirID uint64) (DurablePrimaryRootRecordV5, error) {
-	if page.DecodeHeader(meta).PageID != id || page.DecodeHeader(meta).Flags != uint16(page.PageTypeDurableRootRecord) || page.DecodeHeader(meta).Count != 0 || !allZeroV1(meta[8:12]) || !bytes.Equal(meta[16:24], durableRootRecordMagicV1[:]) || binary.LittleEndian.Uint16(meta[24:26]) != 6 || binary.LittleEndian.Uint16(meta[26:28]) != capsuleMetadataV6 || (meta[28] != 1 && meta[28] != 2) || !allZeroV1(meta[29:32]) || !allZeroV1(meta[232:280]) || !allZeroV1(meta[312:344]) || !allZeroV1(meta[488:]) {
+	if page.DecodeHeader(meta).PageID != id || page.DecodeHeader(meta).Flags != uint16(page.PageTypeDurableRootRecord) || page.DecodeHeader(meta).Count != 0 || !allZeroV1(meta[8:12]) || !bytes.Equal(meta[16:24], durableRootRecordMagicV1[:]) || binary.LittleEndian.Uint16(meta[24:26]) != 6 || binary.LittleEndian.Uint16(meta[26:28]) != capsuleMetadataV6 || (meta[28] != 1 && meta[28] != 2) || !allZeroV1(meta[29:32]) || !allZeroV1(meta[232:280]) || !allZeroV1(meta[312:344]) || !allZeroV1(meta[496:]) {
 		return DurablePrimaryRootRecordV5{}, ErrPrimaryCapsuleV6
 	}
 	if meta[28] == 2 && !allZeroV1(meta[200:232]) {

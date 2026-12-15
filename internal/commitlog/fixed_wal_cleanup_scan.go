@@ -67,7 +67,10 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 		return 0, false, false, nil
 	}
 	relaxedFrontier := int64(binary.LittleEndian.Uint64(mapped[fixedWALRelaxedFrontierOffset : fixedWALRelaxedFrontierOffset+8]))
-	if !allZeroBytes(mapped[fixedWALRelaxedFrontierOffset+8 : fixedWALHeaderSize]) {
+	if _, storeIDErr := decodeFixedWALStoreIDHeader(mapped[:fixedWALHeaderSize]); storeIDErr != nil {
+		return 0, false, false, nil
+	}
+	if !allZeroBytes(mapped[fixedWALStoreIDEndOffset:fixedWALHeaderSize]) {
 		return 0, false, false, nil
 	}
 	if relaxedFrontier != 0 && (relaxedFrontier < fixedWALHeaderSize || relaxedFrontier > capacity || relaxedFrontier%32 != 0) {

@@ -18,9 +18,10 @@ import (
 	"strings"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crypto"
-	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 const (
@@ -326,8 +327,20 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 	// Rebind copied durable root/value-log physical identities before opening
 	// the staged snapshot (matching Raft snapshot restore).
 	if _, statErr := os.Stat(filepath.Join(stageDir, "index.db")); statErr == nil {
-		if err := RebindDurableRootSnapshotLayoutWithContextV1(context.Background(), stageDir, ""); err != nil {
+		if err := RebindDurableRootSnapshotLayoutWithEncryptionV1(context.Background(), stageDir, "", nil, opts.EncryptionKeyRing); err != nil {
 			return PITRRestoreResult{}, fmt.Errorf("treedb: pitr rebind staged snapshot: %w", err)
+		}
+	} else if os.IsNotExist(statErr) {
+		// Rewind below BaseLSN rebuilds index.db from scratch; still mint a fresh
+		// StoreID into staged format.json so the restored store never reuses the
+		// source store's identity.
+		oldStoreID, _, _ := LoadPersistedStoreID(stageDir)
+		freshStoreID, mintErr := rootpublication.MintStoreID(oldStoreID)
+		if mintErr != nil {
+			return PITRRestoreResult{}, fmt.Errorf("treedb: pitr mint store_id: %w", mintErr)
+		}
+		if err := updateFormatConfigStoreID(stageDir, freshStoreID); err != nil {
+			return PITRRestoreResult{}, fmt.Errorf("treedb: pitr update staged format store_id: %w", err)
 		}
 	}
 

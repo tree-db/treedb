@@ -3,10 +3,10 @@ package db
 import (
 	"errors"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/txnhistory"
-	"treedb.dev/engine/page"
 )
 
 var (
@@ -57,4 +57,8 @@ var (
 	// from corruption. TreeDB is pre-alpha; the supported transition is to
 	// rebuild the database directory rather than run an in-place migration.
 	ErrLegacyFormatRebuildRequired = page.ErrDurableMetaLegacyFormat
+	// ErrStoreIdentityMismatch indicates a durable root, format.json, or Command
+	// WAL segment carries a non-zero StoreID that disagrees with the store's
+	// persistent identity.
+	ErrStoreIdentityMismatch = errors.New("treedb: store identity mismatch")
 )

@@ -154,7 +154,7 @@ func TestAuthorityFamilyActivationBoundaries(t *testing.T) {
 		}
 		delete(wantAdjacent, row.Field)
 	}
-	for _, field := range []string{"page.MetaPageBody.AppliedCommandLSN", "commitlog.CommandEnvelope.Version", "commitlog.CommandEnvelope.DurabilityClass", "commitlog.CommandEnvelope.LSN", "commitlog.CommandEnvelope.Kind", "commitlog.CommandEnvelope.Scope", "commitlog.CommandEnvelope.FeatureFlags", "commitlog.CommandEnvelope.CatalogEpoch", "commitlog.CommandEnvelope.SchemaEpoch", "commitlog.CommandEnvelope.BaseAppliedLSN", "commitlog.CommandEnvelope.PayloadFormat", "commitlog.CommandEnvelope.Payload", "commitlog.CommandEnvelope.Preconditions", "commitlog.CommandEnvelope.ResultAssertions"} {
+	for _, field := range []string{"page.MetaPageBody.AppliedCommandLSN", "rootpublication.DurableRootRecordV1.StoreID", "commitlog.CommandJournal.StoreID", "commitlog.CommandEnvelope.Version", "commitlog.CommandEnvelope.DurabilityClass", "commitlog.CommandEnvelope.LSN", "commitlog.CommandEnvelope.Kind", "commitlog.CommandEnvelope.Scope", "commitlog.CommandEnvelope.FeatureFlags", "commitlog.CommandEnvelope.CatalogEpoch", "commitlog.CommandEnvelope.SchemaEpoch", "commitlog.CommandEnvelope.BaseAppliedLSN", "commitlog.CommandEnvelope.PayloadFormat", "commitlog.CommandEnvelope.Payload", "commitlog.CommandEnvelope.Preconditions", "commitlog.CommandEnvelope.ResultAssertions"} {
 		found := false
 		for _, row := range Rows {
 			if row.Field == field {

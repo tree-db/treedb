@@ -15,6 +15,7 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/raftapply"
 	"treedb.dev/internal/raftcluster"
 	"treedb.dev/internal/raftentry"
@@ -234,7 +235,7 @@ func (f *FSM) installRaftSnapshotV1Locked(ctx context.Context, reader io.Reader,
 	if header.Manifest.GroupID != f.cluster.GroupID {
 		return codedError(raftentry.ErrorRejectedConflictV1, "snapshot archive group %q does not match FSM group %q", header.Manifest.GroupID, f.cluster.GroupID)
 	}
-	if err := rebindExtractedRaftSnapshotDurableRootsWithContextV1(ctx, tmpMain); err != nil {
+	if err := rebindExtractedRaftSnapshotDurableRootsWithEncryptionV1(ctx, tmpMain, f.restoreDB.EncryptionKeyRing); err != nil {
 		return codedError(raftentry.ErrorRejectedConflictV1, "rebind extracted snapshot durable roots: %v", err)
 	}
 	if err := f.verifyExtractedRaftSnapshotV1(ctx, header.Manifest, tmpMain, tmpApply); err != nil {
@@ -259,7 +260,7 @@ func (f *FSM) installRaftSnapshotV1Locked(ctx context.Context, reader io.Reader,
 	// Entry-wise installs can change parent directory identities even though
 	// the dependency files themselves retain their handles across rename. Rebind
 	// once more in the final layout before any restored meta is reopened.
-	if err := rebindExtractedRaftSnapshotDurableRootsWithContextV1(finishCtx, mainDir); err != nil {
+	if err := rebindExtractedRaftSnapshotDurableRootsWithEncryptionV1(finishCtx, mainDir, f.restoreDB.EncryptionKeyRing); err != nil {
 		return codedError(raftentry.ErrorRejectedConflictV1, "rebind installed snapshot durable roots: %v", err)
 	}
 	if err := replaceSnapshotDirV1(applyDir, tmpApply); err != nil {
@@ -275,7 +276,10 @@ func rebindExtractedRaftSnapshotDurableRootsV1(mainDir string) error {
 	return rebindExtractedRaftSnapshotDurableRootsWithContextV1(context.Background(), mainDir)
 }
 func rebindExtractedRaftSnapshotDurableRootsWithContextV1(ctx context.Context, mainDir string) error {
-	return backenddb.RebindDurableRootSnapshotLayoutWithContextV1(ctx, mainDir, "")
+	return rebindExtractedRaftSnapshotDurableRootsWithEncryptionV1(ctx, mainDir, nil)
+}
+func rebindExtractedRaftSnapshotDurableRootsWithEncryptionV1(ctx context.Context, mainDir string, ring crypto.KeyRing) error {
+	return backenddb.RebindDurableRootSnapshotLayoutWithEncryptionV1(ctx, mainDir, "", nil, ring)
 }
 
 func (f *FSM) requireRaftSnapshotOpenV1() error {

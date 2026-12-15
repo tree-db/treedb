@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -26,8 +27,8 @@ import (
 	"treedb.dev/internal/raftcluster"
 	"treedb.dev/internal/raftentry"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/templatedb"
 	"treedb.dev/internal/template"
+	"treedb.dev/internal/templatedb"
 )
 
 func TestRaftSnapshotV1ScratchDirsUseDestinationParents(t *testing.T) {
@@ -950,8 +951,28 @@ func TestRaftSnapshotV1InstallReplacesStaleFormatConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile target format config: %v", err)
 	}
-	if !bytes.Equal(targetFormat, sourceFormat) {
-		t.Fatalf("target format config=%s want source %s", targetFormat, sourceFormat)
+	var srcCfg, dstCfg backenddb.FormatConfig
+	if err := json.Unmarshal(sourceFormat, &srcCfg); err != nil {
+		t.Fatalf("Unmarshal source format config: %v", err)
+	}
+	if err := json.Unmarshal(targetFormat, &dstCfg); err != nil {
+		t.Fatalf("Unmarshal target format config: %v", err)
+	}
+	if dstCfg.StoreID == 0 || dstCfg.StoreID == srcCfg.StoreID {
+		t.Fatalf("restored target format store_id=%d, want fresh non-zero != source %d", dstCfg.StoreID, srcCfg.StoreID)
+	}
+	// Restore rebinds StoreID to a fresh identity while preserving all other format fields.
+	dstCfg.StoreID = srcCfg.StoreID
+	srcNorm, err := json.Marshal(srcCfg)
+	if err != nil {
+		t.Fatalf("Marshal normalized source format config: %v", err)
+	}
+	dstNorm, err := json.Marshal(dstCfg)
+	if err != nil {
+		t.Fatalf("Marshal normalized target format config: %v", err)
+	}
+	if !bytes.Equal(dstNorm, srcNorm) {
+		t.Fatalf("target format config=%s want source %s (modulo fresh store_id)", targetFormat, sourceFormat)
 	}
 	if _, err := os.Stat(staleTransientPath); !os.IsNotExist(err) {
 		t.Fatalf("stale transient file survived snapshot restore: err=%v", err)

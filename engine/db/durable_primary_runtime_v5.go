@@ -6,17 +6,17 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"path/filepath"
 	"sync"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 const primaryIndexFileName = "index.db.primary"
@@ -443,7 +443,11 @@ func (db *DB) initializeDurablePrimaryV5(idx *indexGen) (err error) {
 		}
 	}
 	defer func() { err = errors.Join(err, mrefs.release()) }()
-	record := rootpublication.DurableRootRecordV1{CommitSeq: 1, DurableSeq: 1, UserRootPageID: root, SystemRootPageID: roots[1], TotalPages: generation.HighWater(), Freelist: generation.GenerationRef(), FreelistFreeCount: generation.FreeCount(), FreelistRetiredCount: generation.RetiredCount(), Manifest: mr, Directory: directoryRef, MetaProjectionDigest: page.DurableMetaProjectionDigestV1(1, 1, bundle.Record.PageID)}
+	storeID, e := db.ensureFreshStoreID()
+	if e != nil {
+		return e
+	}
+	record := rootpublication.DurableRootRecordV1{CommitSeq: 1, DurableSeq: 1, UserRootPageID: root, SystemRootPageID: roots[1], TotalPages: generation.HighWater(), Freelist: generation.GenerationRef(), FreelistFreeCount: generation.FreeCount(), FreelistRetiredCount: generation.RetiredCount(), Manifest: mr, Directory: directoryRef, MetaProjectionDigest: page.DurableMetaProjectionDigestV1(1, 1, bundle.Record.PageID), StoreID: storeID}
 	projection := prepared.Projection()
 	projection.ArenaHighWater = a.Pager().PageCount()
 	if a.CapsuleFormatV6() {
@@ -596,7 +600,7 @@ func (runtime *rootPublicationRuntimeV1) preparePrimarySealV5(ctx context.Contex
 	next := member.next
 	projection := member.primary.Projection()
 	projection.ArenaHighWater = a.Pager().PageCount()
-	record := rootpublication.DurableRootRecordV1{CommitSeq: next.CommitSeq, DurableSeq: base.record.DurableSeq + 1, UserRootPageID: next.UserRootPageID, SystemRootPageID: next.SystemRootPageID, TotalPages: generation.HighWater(), AppliedCommandLSN: next.AppliedCommandLSN, LastCommitHeight: next.LastCommitHeight, MaxEntryRevision: next.MaxEntryRevision, Freelist: generation.GenerationRef(), FreelistFreeCount: generation.FreeCount(), FreelistRetiredCount: generation.RetiredCount(), Manifest: mr, Directory: directoryRef, ParentRecordPageID: base.meta.RootRecordPageID, ParentCommitSeq: base.meta.CommitSeq, ParentRecordDigest: base.meta.RootRecordDigest, MetaProjectionDigest: page.DurableMetaProjectionDigestV1(next.CommitSeq, base.record.DurableSeq+1, bundle.Record.PageID)}
+	record := rootpublication.DurableRootRecordV1{CommitSeq: next.CommitSeq, DurableSeq: base.record.DurableSeq + 1, UserRootPageID: next.UserRootPageID, SystemRootPageID: next.SystemRootPageID, TotalPages: generation.HighWater(), AppliedCommandLSN: next.AppliedCommandLSN, LastCommitHeight: next.LastCommitHeight, MaxEntryRevision: next.MaxEntryRevision, Freelist: generation.GenerationRef(), FreelistFreeCount: generation.FreeCount(), FreelistRetiredCount: generation.RetiredCount(), Manifest: mr, Directory: directoryRef, ParentRecordPageID: base.meta.RootRecordPageID, ParentCommitSeq: base.meta.CommitSeq, ParentRecordDigest: base.meta.RootRecordDigest, MetaProjectionDigest: page.DurableMetaProjectionDigestV1(next.CommitSeq, base.record.DurableSeq+1, bundle.Record.PageID), StoreID: db.storeID}
 	if a.CapsuleFormatV6() {
 		e = runtime.prepareCapsuleSealV6(member, record, projection, resources, manifest, mrefs, token, pt, target, group.Len())
 		if e == nil {

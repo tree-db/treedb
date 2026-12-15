@@ -309,6 +309,9 @@ type CommandJournalOptions struct {
 	// closed and successor segment handles for later root publication. Callers
 	// drain ownership with TakePendingStableRotations.
 	CaptureStableResources bool
+	// StoreID binds newly created Command WAL segments to the store's persistent
+	// random identity. Zero leaves segments unbound for legacy compatibility.
+	StoreID uint64
 }
 
 type CommandJournal struct {
@@ -508,6 +511,7 @@ func openCommandJournalWithOwner(
 		Cipher:                          opts.Cipher,
 		LaneID:                          uint32(opts.Lane),
 		SegmentID:                       uint32(opts.SegmentSeq),
+		StoreID:                         opts.StoreID,
 	})
 	if err != nil {
 		closeOwnerOnErr()

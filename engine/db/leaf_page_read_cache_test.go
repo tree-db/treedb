@@ -1714,6 +1714,17 @@ func TestLeafPageReadCache_RetireLeafPtrsReusesBackingWithoutAlloc(t *testing.T)
 		t.Fatalf("initial stats=%+v, want entries=16 backing=%d", before, 16*page.PageSize)
 	}
 
+	countFreePages := func() int {
+		total := 0
+		for i := range cache.slabShards {
+			shard := &cache.slabShards[i]
+			shard.mu.Lock()
+			total += len(shard.freePages)
+			shard.mu.Unlock()
+		}
+		return total
+	}
+
 	// Retire all 16 pointers: entries and active BackingBytes drop to 0 while
 	// backing buffers are recycled into their slab shard's freePages freelist.
 	evicted := cache.retireLeafPtrs(ptrs)
@@ -1723,6 +1734,9 @@ func TestLeafPageReadCache_RetireLeafPtrsReusesBackingWithoutAlloc(t *testing.T)
 	afterRetire := cache.stats()
 	if afterRetire.Entries != 0 || afterRetire.BackingBytes != 0 {
 		t.Fatalf("after retire stats=%+v, want entries=0 backing=0", afterRetire)
+	}
+	if got := countFreePages(); got != 16 {
+		t.Fatalf("after retire freePages=%d, want 16", got)
 	}
 	if got := cache.slabAllocatedBytes.Load(); got != beforeSlabAllocated {
 		t.Fatalf("slabAllocatedBytes changed on retire: got=%d want=%d", got, beforeSlabAllocated)
@@ -1756,6 +1770,9 @@ func TestLeafPageReadCache_RetireLeafPtrsReusesBackingWithoutAlloc(t *testing.T)
 	afterSlabAllocated := cache.slabAllocatedBytes.Load()
 	if afterReuse.Entries != 16 {
 		t.Fatalf("after reuse entries=%d, want 16", afterReuse.Entries)
+	}
+	if got := countFreePages(); got != 0 {
+		t.Fatalf("after cross-bucket reuse freePages=%d, want 0 (freelist bypassed)", got)
 	}
 	if afterReuse.BackingBytes != before.BackingBytes || afterSlabAllocated != beforeSlabAllocated {
 		t.Fatalf("expected cross-bucket shard freelist reuse without new allocs: before(backing=%d slab=%d) after(backing=%d slab=%d)",

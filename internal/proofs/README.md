@@ -101,10 +101,12 @@ go test -trimpath -race -count=1 -v ./internal/rootpublication
 go test -trimpath -race -count=1 -v ./internal/pager -run '^TestSwizzleLean'
 go test -trimpath -race -count=1 -v ./internal/tree -run '^TestSwizzleLean'
 go test -trimpath -race -count=1 -v ./internal/freelist -run '^TestSnapshotRetentionLean'
-PL_EVIDENCE="$(mktemp -d)"
-trap 'rm -rf "$PL_EVIDENCE"' EXIT
-CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
-TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -race -count=1 -v ./internal/powerlossoracle -run '^Test(LeanCrashOracle|PowerLossContinuousWitnessesMatchLean)'
+(
+  PL_EVIDENCE="$(mktemp -d)"
+  trap 'rm -rf "$PL_EVIDENCE"' EXIT
+  CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
+  TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -race -count=1 -v ./internal/powerlossoracle -run '^Test(LeanCrashOracle|PowerLossContinuousWitnessesMatchLean)'
+)
 ```
 
 Run zero-Lean golden-vector fallback verification (requires only Go, zero skips):
@@ -121,7 +123,7 @@ TREEDB_LEAN_ORACLE=/nonexistent/path CGO_ENABLED=0 go test -trimpath -short -cou
   - `lean-proofs` job (`ubuntu-latest`, `timeout-minutes: 20`): builds and audits all 61 Lean theorems (`./internal/proofs/verify.sh`), then runs ALL 7 Go packages with `-race` against live `treedb-lean-oracle` (`TREEDB_REQUIRE_LEAN_ORACLE=1`), including `TestProofContracts`, `TestMutationSuiteKillsAll13Defects`, `TestMutationGateDetectsUncaughtMutant`, and live 29/29 continuous modeled power-loss witnesses cross-checked against Lean `CrashProtocol`.
   - `vet-guards-and-wasm` job (`CGO_ENABLED=0`): runs fast continuous power-loss smoke (`power_loss_certify -continuous -subset smoke`, zero skips) and zero-Lean golden verification across `./internal/crc`, `./internal/rootpublication`, `./internal/powerlossoracle`, and `./internal/proofs/...`.
 - **Daily Scheduled Nightly & Manual Dispatch (`.github/workflows/formal-and-durability-nightly.yml`, `cron: "17 6 * * *"` + `workflow_dispatch`):**
-  - Runs `./internal/proofs/verify.sh`, deep `TREEDB_LEAN_DEEP=1` Lean-vs-Go differential fuzzing (`~72k+` randomized/exhaustive inputs across all 6 domains / 7 Go packages — 50k WAL v2 cases, 10k COW traces (~400k ops), 10k swizzle traces, plus CRC basis/4-way, capsule/StoreID exhaustive, and crash-protocol parity), `TestProofContracts`, dedicated `13/13` adversarial mutation gate (`-race`), 29/29 continuous modeled power-loss witnesses + live Lean `CrashProtocol` cross-check, `internal/storagefuzz` crash/truncation suite, and bounded native fuzzing (`FuzzStorageKV` 45s + `FuzzStorageCollections` 30s), publishing a Markdown **Formal & Durability Verification Scorecard** to `$GITHUB_STEP_SUMMARY` with zero GitHub Releases created.
+  - Runs `./internal/proofs/verify.sh`, deep `TREEDB_LEAN_DEEP=1` Lean-vs-Go differential fuzzing (`~72k+` randomized/exhaustive inputs across all 6 domains / 7 Go packages — 50k WAL v2 cases, 10k COW traces (up to 400k ops), 10k swizzle traces, plus CRC basis/4-way, capsule/StoreID exhaustive, and crash-protocol parity), `TestProofContracts`, dedicated `13/13` adversarial mutation gate (`-race`), 29/29 continuous modeled power-loss witnesses + live Lean `CrashProtocol` cross-check, `internal/storagefuzz` crash/truncation suite, and bounded native fuzzing (`FuzzStorageKV` 45s + `FuzzStorageCollections` 30s), publishing a Markdown **Formal & Durability Verification Scorecard** to `$GITHUB_STEP_SUMMARY` with zero GitHub Releases created.
 
 ---
 

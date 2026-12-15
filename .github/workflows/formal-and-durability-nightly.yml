@@ -158,7 +158,7 @@ jobs:
               lean_notes = "SKIPPED (unavailable)"
 
           if deep_outcome == "success":
-              deep_notes = "~72k+ randomized/exhaustive inputs across all 6 domains / 7 Go packages (50k WAL v2 cases, 10k COW traces (~400k ops), 10k swizzle traces, plus CRC basis/4-way, capsule/StoreID exhaustive, and crash-protocol parity) + `TestProofContracts`"
+              deep_notes = "~72k+ randomized/exhaustive inputs across all 6 domains / 7 Go packages (50k WAL v2 cases, 10k COW traces (up to 400k ops), 10k swizzle traces, plus CRC basis/4-way, capsule/StoreID exhaustive, and crash-protocol parity) + `TestProofContracts`"
           elif deep_outcome == "failure":
               deep_notes = "FAILED (see `Deep Lean-vs-Go Differential Suites & Proof Contracts` logs)"
           else:

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"treedb.dev/collections"
 )
@@ -55,17 +56,204 @@ const (
 	mkLocalEarlyCheck = 256             // bail early on near-unique streams
 	mkSlabSmallCap    = 4 << 10         // 4 KiB first chunk per partition
 	mkSlabLargeCap    = 64 << 10        // 64 KiB subsequent chunks per partition
-	mkTopKMaxKeep     = 65536
-	mkMaxPooledP2Mem  = 4 << 20
+	mkTopKMaxKeep        = 65536
+	mkMaxPooledP2Mem     = 4 << 20
+	mkDictRefMaxPinBytes = int64(32 << 20)
 )
 
 var (
 	errMultiKeyFallback = errors.New("multikey groupby fallback")
 
 	// Internal test/benchmark hooks (unexported).
-	multiKeyFastForceDisable atomic.Bool
-	multiKeyFastExecHits     atomic.Int64
+	multiKeyFastForceDisable     atomic.Bool
+	multiKeyFastExecHits         atomic.Int64
+	mkDictRefForceDisable        atomic.Bool
+	mkDictRefLastPassRefs        atomic.Int64
+	mkDictRefLastPassPinnedBytes atomic.Int64
 )
+
+// mkDictRef holds an immutable per-part flat string dictionary backing slice
+// pair pinned for the duration of a single multi-key GROUP BY query pass.
+type mkDictRef struct {
+	arena   []byte
+	offsets []uint32
+}
+
+type mkDictRefKey struct {
+	offPtr   unsafe.Pointer
+	offLen   int
+	arenaPtr unsafe.Pointer
+	arenaLen int
+}
+
+// mkDictRefRegistry pins immutable per-part (DictArena, DictOffsets) slices
+// during Phase 1 and exposes a lock-free immutable snapshot to Phase 1 local
+// pre-aggregation and Phase 2 partition aggregation.
+// Index 0 is reserved as an unused sentinel; valid refIDs are 1..len(refs)-1.
+// Pinned backing storage is strictly capped at maxPinBytes and accounted
+// against curMem/peakMem/maxMem via mkTryReserveMem; parts exceeding either
+// bound are declined so Phase 1 seamlessly falls back to inline string bytes.
+// Strictly query-scoped: never retained in any pool.
+type mkDictRefRegistry struct {
+	mu           sync.Mutex
+	refs         []mkDictRef
+	snap         atomic.Pointer[[]mkDictRef]
+	byKey        map[mkDictRefKey]uint32
+	pinnedData   int64
+	refsCapBytes int64
+	accounted    int64
+	maxPinBytes  int64
+	maxMem       int64
+	curMem       *atomic.Int64
+	peakMem      *atomic.Int64
+}
+
+func newMKDictRefRegistry(maxPinBytes, maxMem int64, curMem, peakMem *atomic.Int64) *mkDictRefRegistry {
+	const initCap = 16
+	r := &mkDictRefRegistry{
+		refs:        make([]mkDictRef, 1, initCap),
+		byKey:       make(map[mkDictRefKey]uint32, initCap),
+		maxPinBytes: maxPinBytes,
+		maxMem:      maxMem,
+		curMem:      curMem,
+		peakMem:     peakMem,
+	}
+	initSnap := r.refs
+	r.snap.Store(&initSnap)
+	return r
+}
+
+func (r *mkDictRefRegistry) register(arena []byte, offsets []uint32) (uint32, bool) {
+	if r == nil || len(offsets) < 2 || len(offsets)-1 > math.MaxUint32 {
+		return 0, false
+	}
+	key := mkDictRefKey{
+		offPtr:   unsafe.Pointer(unsafe.SliceData(offsets)),
+		offLen:   len(offsets),
+		arenaPtr: unsafe.Pointer(unsafe.SliceData(arena)),
+		arenaLen: len(arena),
+	}
+	entryData := int64(len(arena)) + int64(len(offsets))*4
+	const refElemBytes = int64(unsafe.Sizeof(mkDictRef{}))
+
+	r.mu.Lock()
+	if existing, ok := r.byKey[key]; ok {
+		r.mu.Unlock()
+		return existing, true
+	}
+	if len(r.refs) >= math.MaxUint32 {
+		r.mu.Unlock()
+		return 0, false
+	}
+	needGrow := len(r.refs)+1 > cap(r.refs)
+	nextCap := cap(r.refs)
+	if needGrow {
+		nextCap *= 2
+		if nextCap < 16 {
+			nextCap = 16
+		}
+	}
+	nextRefsCapBytes := int64(nextCap) * refElemBytes
+	delta := entryData + (nextRefsCapBytes - r.refsCapBytes)
+	if r.maxPinBytes > 0 && r.accounted+delta > r.maxPinBytes {
+		r.mu.Unlock()
+		return 0, false
+	}
+	if !mkTryReserveMem(r.curMem, r.peakMem, delta, r.maxMem) {
+		r.mu.Unlock()
+		return 0, false
+	}
+	if needGrow {
+		grown := make([]mkDictRef, len(r.refs), nextCap)
+		copy(grown, r.refs)
+		r.refs = grown
+	}
+	id := uint32(len(r.refs))
+	r.refs = append(r.refs, mkDictRef{
+		arena:   arena,
+		offsets: offsets,
+	})
+	snapCopy := r.refs
+	r.snap.Store(&snapCopy)
+	r.byKey[key] = id
+	r.pinnedData += entryData
+	r.refsCapBytes = nextRefsCapBytes
+	r.accounted += delta
+	r.mu.Unlock()
+	return id, true
+}
+
+func (r *mkDictRefRegistry) loadSnapshot() []mkDictRef {
+	if r == nil {
+		return nil
+	}
+	if p := r.snap.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (r *mkDictRefRegistry) snapshot() []mkDictRef {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	refs := r.refs
+	r.byKey = nil
+	r.mu.Unlock()
+	return refs
+}
+
+func (r *mkDictRefRegistry) pinnedBytes() int64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	total := r.accounted
+	r.mu.Unlock()
+	return total
+}
+
+func (r *mkDictRefRegistry) release() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.accounted > 0 && r.curMem != nil {
+		r.curMem.Add(-r.accounted)
+	}
+	r.accounted = 0
+	r.pinnedData = 0
+	r.refsCapBytes = 0
+	r.refs = nil
+	r.byKey = nil
+	r.snap.Store(nil)
+	r.mu.Unlock()
+}
+
+func resolveMKDictRef(refs []mkDictRef, refCode uint64) []byte {
+	refID := uint32(refCode >> 32)
+	if refID == 0 || int(refID) >= len(refs) {
+		return nil
+	}
+	code := uint32(refCode)
+	d := &refs[refID]
+	sStart := d.offsets[code]
+	sEnd := d.offsets[code+1]
+	if sStart == sEnd {
+		return nil
+	}
+	return d.arena[sStart:sEnd]
+}
+
+type mkWorkerDictCacheEntry struct {
+	offPtr   unsafe.Pointer
+	offLen   int
+	arenaPtr unsafe.Pointer
+	arenaLen int
+	refID    uint32
+	declined bool
+}
 
 type mkValKind uint8
 
@@ -221,7 +409,10 @@ type mkPlan struct {
 	numStrAggs       int         // len(strAggs)
 	countStarOnly    bool
 	countStarAggIdx  int
-	hasStrColKey     bool // true when any group key reads a string column (direct or CASE)
+	hasStrColKey     bool  // true when any group key reads a string column (direct or CASE)
+	numStrKeys       int   // count of keys with valKind == mkValString
+	strKeyIdx        []int // per-key dense index 0..numStrKeys-1 for string keys, else -1
+	dictRefBytes     int   // (numStrKeys + 7) / 8 when hasStrColKey && numStrKeys > 0, else 0
 	referencedSlots  []int
 	referencedSlotMk map[int]mkValKind
 }
@@ -889,7 +1080,15 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 	sort.Ints(refSlots)
 
 	hasStrColKey := false
+	numStrKeys := 0
+	strKeyIdx := make([]int, len(keys))
 	for i := range keys {
+		if keys[i].valKind == mkValString {
+			strKeyIdx[i] = numStrKeys
+			numStrKeys++
+		} else {
+			strKeyIdx[i] = -1
+		}
 		switch keys[i].kind {
 		case mkKeyDirectString:
 			hasStrColKey = true
@@ -904,6 +1103,10 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 			}
 		}
 	}
+	dictRefBytes := 0
+	if hasStrColKey && numStrKeys > 0 {
+		dictRefBytes = (numStrKeys + 7) / 8
+	}
 
 	return &mkPlan{
 		keys:             keys,
@@ -915,6 +1118,9 @@ func (cp *CompiledPlan) compileColumnarMultiKeyPlan() (*mkPlan, bool) {
 		countStarOnly:    countStarOnly,
 		countStarAggIdx:  0,
 		hasStrColKey:     hasStrColKey,
+		numStrKeys:       numStrKeys,
+		strKeyIdx:        strKeyIdx,
+		dictRefBytes:     dictRefBytes,
 		referencedSlots:  refSlots,
 		referencedSlotMk: refSlotKind,
 	}, true
@@ -979,6 +1185,8 @@ type mkBatchStrCol struct {
 	dictStrs    []string
 	dictHashes  []uint64
 	flatStrs    []string
+	dictRefID   uint32 // >0 when backed by a query-scoped pinned immutable flat dictionary
+	emptyCode   uint64 // code of "" when known (e.g. 0), else ^uint64(0)
 }
 
 func prepareMKBatchStrCol(col *collections.ProjectedColumnSlice) mkBatchStrCol {
@@ -987,6 +1195,7 @@ func prepareMKBatchStrCol(col *collections.ProjectedColumnSlice) mkBatchStrCol {
 		valid:      col.Valid,
 		missing:    col.Missing,
 		dictHashes: col.DictHashes,
+		emptyCode:  ^uint64(0),
 	}
 	switch {
 	case len(col.DictOffsets) > 1:
@@ -1487,6 +1696,8 @@ const (
 	mkBoundInt64NN
 	mkBoundFlatDictStrNNHash
 	mkBoundFlatDictStrNN
+	mkBoundFlatDictStrNNHashDictRef
+	mkBoundFlatDictStrNNDictRef
 	mkBoundCaseEqFlatDictOrConstNN
 )
 
@@ -1496,12 +1707,16 @@ type mkBoundKey struct {
 	// mkBoundInt64NN
 	ints []int64
 
-	// mkBoundFlatDictStrNN / mkBoundFlatDictStrNNHash / CASE flat-dict branch
-	codes  []int64
-	arena  []byte
-	offs   []uint32
-	hashes []uint64
-	uDict  uint64
+	// mkBoundFlatDictStrNN / mkBoundFlatDictStrNNHash / DictRef / CASE flat-dict branch
+	codes          []int64
+	arena          []byte
+	offs           []uint32
+	hashes         []uint64
+	uDict          uint64
+	refIDHi        uint64 // non-zero (uint64(refID)<<32) when zero-copy dict-ref is active
+	emptyCode      uint64 // code of "" when known (e.g. 0), else ^uint64(0)
+	refMaskByteOff int    // plan.nullBytes + (strKeyIdx >> 3)
+	refMaskBit     byte   // 1 << (strKeyIdx & 7)
 
 	// mkBoundCaseEqFlatDictOrConstNN (1-branch non-null eq1/eq2 CASE)
 	isEq2      bool
@@ -1521,6 +1736,7 @@ func bindMKBatchKeys(
 	strCols []mkBatchStrCol,
 	caseConjNN [][]bool,
 	rows int,
+	useDictRef bool,
 ) []mkBoundKey {
 	n := len(plan.keys)
 	if cap(dst) < n {
@@ -1528,6 +1744,7 @@ func bindMKBatchKeys(
 	} else {
 		dst = dst[:n]
 	}
+	nb := plan.nullBytes
 	for ki := 0; ki < n; ki++ {
 		ks := &plan.keys[ki]
 		bk := mkBoundKey{kind: mkBoundGeneral}
@@ -1544,7 +1761,33 @@ func bindMKBatchKeys(
 			sc := &strCols[ks.slot]
 			if sc.repr == mkStrReprFlatDict && !sc.nullable && len(sc.dictCodes) >= rows && len(sc.dictOffsets) > 1 {
 				dLen := len(sc.dictOffsets) - 1
-				if len(sc.dictHashes) >= dLen {
+				if useDictRef && sc.dictRefID != 0 {
+					si := plan.strKeyIdx[ki]
+					if len(sc.dictHashes) >= dLen {
+						bk = mkBoundKey{
+							kind:           mkBoundFlatDictStrNNHashDictRef,
+							codes:          sc.dictCodes[:rows],
+							hashes:         sc.dictHashes[:dLen],
+							uDict:          uint64(dLen),
+							refIDHi:        uint64(sc.dictRefID) << 32,
+							emptyCode:      sc.emptyCode,
+							refMaskByteOff: nb + (si >> 3),
+							refMaskBit:     byte(1 << uint(si&7)),
+						}
+					} else {
+						bk = mkBoundKey{
+							kind:           mkBoundFlatDictStrNNDictRef,
+							codes:          sc.dictCodes[:rows],
+							arena:          sc.dictArena,
+							offs:           sc.dictOffsets[:dLen+1],
+							uDict:          uint64(dLen),
+							refIDHi:        uint64(sc.dictRefID) << 32,
+							emptyCode:      sc.emptyCode,
+							refMaskByteOff: nb + (si >> 3),
+							refMaskBit:     byte(1 << uint(si&7)),
+						}
+					}
+				} else if len(sc.dictHashes) >= dLen {
 					bk = mkBoundKey{
 						kind:   mkBoundFlatDictStrNNHash,
 						codes:  sc.dictCodes[:rows],
@@ -1586,6 +1829,13 @@ func bindMKBatchKeys(
 								constBytes: ev.strBytes,
 								constHash:  ev.strHash,
 							}
+							if useDictRef && sc.dictRefID != 0 {
+								si := plan.strKeyIdx[ki]
+								bk.refIDHi = uint64(sc.dictRefID) << 32
+								bk.emptyCode = sc.emptyCode
+								bk.refMaskByteOff = nb + (si >> 3)
+								bk.refMaskBit = byte(1 << uint(si&7))
+							}
 							if br.isSimpleEq2 {
 								bk.eq1 = cols[br.eqSlot1].Int64s[:rows]
 								bk.v1 = br.eqVal1
@@ -1612,6 +1862,13 @@ func bindMKBatchKeys(
 								constBytes: tv.strBytes,
 								constHash:  tv.strHash,
 							}
+							if useDictRef && sc.dictRefID != 0 {
+								si := plan.strKeyIdx[ki]
+								bk.refIDHi = uint64(sc.dictRefID) << 32
+								bk.emptyCode = sc.emptyCode
+								bk.refMaskByteOff = nb + (si >> 3)
+								bk.refMaskBit = byte(1 << uint(si&7))
+							}
 							if br.isSimpleEq2 {
 								bk.eq1 = cols[br.eqSlot1].Int64s[:rows]
 								bk.v1 = br.eqVal1
@@ -1630,10 +1887,114 @@ func bindMKBatchKeys(
 	return dst
 }
 
+// encodeAndHashMKRowKeyFixed is the tight zero-append cursor fast path when
+// every bound key in the current batch has a small bounded encoded size
+// (non-null int64, dict-ref string, or 1-branch eq1/eq2 CASE dict-ref/short-const).
+func encodeAndHashMKRowKeyFixed(buf []byte, boundKeys []mkBoundKey, hdr int, r int) (int, uint64) {
+	if hdr == 1 {
+		buf[0] = 0
+	} else if hdr == 2 {
+		buf[0] = 0
+		buf[1] = 0
+	} else {
+		clear(buf[:hdr])
+	}
+	pos := hdr
+	h := mkHashInit
+	for ki := range boundKeys {
+		bk := &boundKeys[ki]
+		var eh uint64
+		switch bk.kind {
+		case mkBoundInt64NN:
+			v := bk.ints[r]
+			binary.LittleEndian.PutUint64(buf[pos:pos+8], uint64(v))
+			pos += 8
+			eh = uint64(v)
+		case mkBoundFlatDictStrNNHashDictRef:
+			code := bk.codes[r]
+			if uint64(code) < bk.uDict {
+				if uint64(code) == bk.emptyCode {
+					buf[pos] = 0
+					pos++
+					eh = radixEmptyStrHash
+				} else {
+					buf[bk.refMaskByteOff] |= bk.refMaskBit
+					binary.LittleEndian.PutUint64(buf[pos:pos+8], bk.refIDHi|uint64(uint32(code)))
+					pos += 8
+					eh = bk.hashes[code]
+				}
+			} else {
+				buf[ki>>3] |= 1 << uint(ki&7)
+				eh = mkHashNullVal
+			}
+		case mkBoundFlatDictStrNNDictRef:
+			code := bk.codes[r]
+			if uint64(code) < bk.uDict {
+				if uint64(code) == bk.emptyCode {
+					buf[pos] = 0
+					pos++
+					eh = radixEmptyStrHash
+				} else {
+					buf[bk.refMaskByteOff] |= bk.refMaskBit
+					binary.LittleEndian.PutUint64(buf[pos:pos+8], bk.refIDHi|uint64(uint32(code)))
+					pos += 8
+					eh = radixHashStrBytes(bk.arena[bk.offs[code]:bk.offs[code+1]])
+				}
+			} else {
+				buf[ki>>3] |= 1 << uint(ki&7)
+				eh = mkHashNullVal
+			}
+		case mkBoundCaseEqFlatDictOrConstNN:
+			var hit bool
+			if bk.isEq2 {
+				hit = bk.eq0[r] == bk.v0 && bk.eq1[r] == bk.v1
+			} else {
+				hit = bk.eq0[r] == bk.v0
+			}
+			if hit == bk.thenIsCol {
+				code := bk.codes[r]
+				if uint64(code) < bk.uDict {
+					if uint64(code) == bk.emptyCode {
+						buf[pos] = 0
+						pos++
+						eh = radixEmptyStrHash
+					} else {
+						buf[bk.refMaskByteOff] |= bk.refMaskBit
+						binary.LittleEndian.PutUint64(buf[pos:pos+8], bk.refIDHi|uint64(uint32(code)))
+						pos += 8
+						if bk.hasHashes {
+							eh = bk.hashes[code]
+						} else {
+							eh = radixHashStrBytes(bk.arena[bk.offs[code]:bk.offs[code+1]])
+						}
+					}
+				} else {
+					buf[ki>>3] |= 1 << uint(ki&7)
+					eh = mkHashNullVal
+				}
+			} else {
+				cl := len(bk.constBytes)
+				if cl == 0 {
+					buf[pos] = 0
+					pos++
+				} else {
+					buf[pos] = byte(cl)
+					copy(buf[pos+1:pos+1+cl], bk.constBytes)
+					pos += 1 + cl
+				}
+				eh = bk.constHash
+			}
+		}
+		h = mkMixKeyHash(h, eh)
+	}
+	return pos, fmix64(h)
+}
+
 // encodeAndHashMKRowKeyBound is the hoisted per-batch fast path for
 // encodeAndHashMKRowKey, avoiding per-row ProjectedColumnSlice indexing,
 // null-bitmap checks, and representation dispatch for non-null int64,
-// flat-dict string, and 1-branch eq1/eq2 CASE keys.
+// flat-dict string (both inline and zero-copy dict-ref), and 1-branch
+// eq1/eq2 CASE keys.
 func encodeAndHashMKRowKeyBound(
 	dst []byte,
 	boundKeys []mkBoundKey,
@@ -1642,14 +2003,27 @@ func encodeAndHashMKRowKeyBound(
 	strCols []mkBatchStrCol,
 	caseConjNonNull [][]bool,
 	r int,
+	useDictRef bool,
+	fastFixedBound int,
 ) ([]byte, uint64) {
 	nb := plan.nullBytes
-	if cap(dst) < nb {
-		dst = make([]byte, nb)
+	hdr := nb
+	if useDictRef {
+		hdr += plan.dictRefBytes
+	}
+	if fastFixedBound > 0 && cap(dst) >= fastFixedBound {
+		kl, h := encodeAndHashMKRowKeyFixed(dst[:fastFixedBound], boundKeys, hdr, r)
+		return dst[:kl], h
+	}
+	if cap(dst) < hdr {
+		dst = make([]byte, hdr)
 	} else {
-		dst = dst[:nb]
-		if nb == 1 {
+		dst = dst[:hdr]
+		if hdr == 1 {
 			dst[0] = 0
+		} else if hdr == 2 {
+			dst[0] = 0
+			dst[1] = 0
 		} else {
 			clear(dst)
 		}
@@ -1663,6 +2037,36 @@ func encodeAndHashMKRowKeyBound(
 			v := bk.ints[r]
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(v))
 			eh = uint64(v)
+		case mkBoundFlatDictStrNNHashDictRef:
+			code := bk.codes[r]
+			if uint64(code) < bk.uDict {
+				if uint64(code) == bk.emptyCode {
+					dst = append(dst, 0)
+					eh = radixEmptyStrHash
+				} else {
+					dst[bk.refMaskByteOff] |= bk.refMaskBit
+					dst = binary.LittleEndian.AppendUint64(dst, bk.refIDHi|uint64(uint32(code)))
+					eh = bk.hashes[code]
+				}
+			} else {
+				dst[ki>>3] |= 1 << uint(ki&7)
+				eh = mkHashNullVal
+			}
+		case mkBoundFlatDictStrNNDictRef:
+			code := bk.codes[r]
+			if uint64(code) < bk.uDict {
+				if uint64(code) == bk.emptyCode {
+					dst = append(dst, 0)
+					eh = radixEmptyStrHash
+				} else {
+					dst[bk.refMaskByteOff] |= bk.refMaskBit
+					dst = binary.LittleEndian.AppendUint64(dst, bk.refIDHi|uint64(uint32(code)))
+					eh = radixHashStrBytes(bk.arena[bk.offs[code]:bk.offs[code+1]])
+				}
+			} else {
+				dst[ki>>3] |= 1 << uint(ki&7)
+				eh = mkHashNullVal
+			}
 		case mkBoundFlatDictStrNNHash:
 			code := bk.codes[r]
 			if uint64(code) < bk.uDict {
@@ -1693,12 +2097,27 @@ func encodeAndHashMKRowKeyBound(
 			if hit == bk.thenIsCol {
 				code := bk.codes[r]
 				if uint64(code) < bk.uDict {
-					b := bk.arena[bk.offs[code]:bk.offs[code+1]]
-					dst = appendMKStrBytes(dst, b)
-					if bk.hasHashes {
-						eh = bk.hashes[code]
+					if bk.refIDHi != 0 {
+						if uint64(code) == bk.emptyCode {
+							dst = append(dst, 0)
+							eh = radixEmptyStrHash
+						} else {
+							dst[bk.refMaskByteOff] |= bk.refMaskBit
+							dst = binary.LittleEndian.AppendUint64(dst, bk.refIDHi|uint64(uint32(code)))
+							if bk.hasHashes {
+								eh = bk.hashes[code]
+							} else {
+								eh = radixHashStrBytes(bk.arena[bk.offs[code]:bk.offs[code+1]])
+							}
+						}
 					} else {
-						eh = radixHashStrBytes(b)
+						b := bk.arena[bk.offs[code]:bk.offs[code+1]]
+						dst = appendMKStrBytes(dst, b)
+						if bk.hasHashes {
+							eh = bk.hashes[code]
+						} else {
+							eh = radixHashStrBytes(b)
+						}
 					}
 				} else {
 					dst[ki>>3] |= 1 << uint(ki&7)
@@ -1713,22 +2132,50 @@ func encodeAndHashMKRowKeyBound(
 				eh = bk.constHash
 			}
 		default:
-			dst, eh = encodeSingleMKKeyGeneral(dst, nb, ki, &plan.keys[ki], cols, strCols, caseConjNonNull, r)
+			dst, eh = encodeSingleMKKeyGeneral(dst, nb, ki, plan, &plan.keys[ki], cols, strCols, caseConjNonNull, r, useDictRef)
 		}
 		h = mkMixKeyHash(h, eh)
 	}
 	return dst, fmix64(h)
 }
 
+func appendMKDictRefStrCol(dst []byte, nb, ki int, plan *mkPlan, sc *mkBatchStrCol, r int) ([]byte, uint64) {
+	if sc.nullable {
+		if (sc.missing != nil && sc.missing[r]) || (sc.valid != nil && !sc.valid[r]) {
+			dst[ki>>3] |= 1 << uint(ki&7)
+			return dst, mkHashNullVal
+		}
+	}
+	if r < len(sc.dictCodes) {
+		code := sc.dictCodes[r]
+		if uint64(code) < uint64(len(sc.dictOffsets)-1) {
+			if uint64(code) == sc.emptyCode {
+				return append(dst, 0), radixEmptyStrHash
+			}
+			si := plan.strKeyIdx[ki]
+			dst[nb+(si>>3)] |= byte(1 << uint(si&7))
+			dst = binary.LittleEndian.AppendUint64(dst, (uint64(sc.dictRefID)<<32)|uint64(uint32(code)))
+			if uint64(code) < uint64(len(sc.dictHashes)) {
+				return dst, sc.dictHashes[code]
+			}
+			return dst, radixHashStrBytes(sc.dictArena[sc.dictOffsets[code]:sc.dictOffsets[code+1]])
+		}
+	}
+	dst[ki>>3] |= 1 << uint(ki&7)
+	return dst, mkHashNullVal
+}
+
 func encodeSingleMKKeyGeneral(
 	dst []byte,
 	nb int,
 	ki int,
+	plan *mkPlan,
 	ks *mkKeySpec,
 	cols []collections.ProjectedColumnSlice,
 	strCols []mkBatchStrCol,
 	caseConjNonNull [][]bool,
 	r int,
+	useDictRef bool,
 ) ([]byte, uint64) {
 	switch ks.kind {
 	case mkKeyDirectInt64:
@@ -1755,6 +2202,9 @@ func encodeSingleMKKeyGeneral(
 		return append(dst, 0), mkHashBoolFalse
 	case mkKeyDirectString:
 		sc := &strCols[ks.slot]
+		if useDictRef && sc.dictRefID != 0 {
+			return appendMKDictRefStrCol(dst, nb, ki, plan, sc, r)
+		}
 		b, s, useStr, sh, ok := sc.readWithHash(r)
 		if !ok {
 			dst[ki>>3] |= 1 << uint(ki&7)
@@ -1813,6 +2263,9 @@ func encodeSingleMKKeyGeneral(
 			return appendMKStrBytes(dst, chosen.strBytes), chosen.strHash
 		case mkCaseValColString:
 			sc := &strCols[chosen.slot]
+			if useDictRef && sc.dictRefID != 0 {
+				return appendMKDictRefStrCol(dst, nb, ki, plan, sc, r)
+			}
 			if sc.repr == mkStrReprFlatDict && !sc.nullable {
 				code := sc.dictCodes[r]
 				if uint64(code) < uint64(len(sc.dictOffsets)-1) {
@@ -2007,6 +2460,140 @@ func encodeAndHashMKRowKey(
 		h = mkMixKeyHash(h, eh)
 	}
 	return dst, fmix64(h)
+}
+
+// mkEncodedKeysEqual compares two dict-ref-capable encoded composite keys
+// semantically, resolving any 8-byte (refID<<32 | code) string dict-refs via
+// dictRefs. Callers should first test byte-for-byte equality for the common
+// same-part fast path and call this only on hash matches with differing bytes.
+func mkEncodedKeysEqual(a, b []byte, plan *mkPlan, dictRefs []mkDictRef) bool {
+	nb := plan.nullBytes
+	rb := plan.dictRefBytes
+	hdr := nb + rb
+	if len(a) < hdr || len(b) < hdr {
+		return false
+	}
+	for i := 0; i < nb; i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	nullMask := a[:nb]
+	refMaskA := a[nb:hdr]
+	refMaskB := b[nb:hdr]
+	posA := hdr
+	posB := hdr
+	for ki := range plan.keys {
+		if (nullMask[ki>>3] & (1 << uint(ki&7))) != 0 {
+			continue
+		}
+		switch plan.keys[ki].valKind {
+		case mkValInt64:
+			if binary.LittleEndian.Uint64(a[posA:posA+8]) != binary.LittleEndian.Uint64(b[posB:posB+8]) {
+				return false
+			}
+			posA += 8
+			posB += 8
+		case mkValBool:
+			if a[posA] != b[posB] {
+				return false
+			}
+			posA++
+			posB++
+		case mkValString:
+			si := plan.strKeyIdx[ki]
+			bit := byte(1 << uint(si&7))
+			isRefA := (refMaskA[si>>3] & bit) != 0
+			isRefB := (refMaskB[si>>3] & bit) != 0
+			if isRefA && isRefB {
+				rcA := binary.LittleEndian.Uint64(a[posA : posA+8])
+				rcB := binary.LittleEndian.Uint64(b[posB : posB+8])
+				posA += 8
+				posB += 8
+				if rcA == rcB {
+					continue
+				}
+				if !bytes.Equal(resolveMKDictRef(dictRefs, rcA), resolveMKDictRef(dictRefs, rcB)) {
+					return false
+				}
+				continue
+			}
+			var sa, sb []byte
+			if isRefA {
+				rcA := binary.LittleEndian.Uint64(a[posA : posA+8])
+				posA += 8
+				sa = resolveMKDictRef(dictRefs, rcA)
+			} else {
+				ln, n := readUvarintFast(a[posA:])
+				posA += n
+				sa = a[posA : posA+int(ln)]
+				posA += int(ln)
+			}
+			if isRefB {
+				rcB := binary.LittleEndian.Uint64(b[posB : posB+8])
+				posB += 8
+				sb = resolveMKDictRef(dictRefs, rcB)
+			} else {
+				ln, n := readUvarintFast(b[posB:])
+				posB += n
+				sb = b[posB : posB+int(ln)]
+				posB += int(ln)
+			}
+			if !bytes.Equal(sa, sb) {
+				return false
+			}
+		}
+	}
+	return posA == len(a) && posB == len(b)
+}
+
+// decodeMKKeyBorrowedWithDictRefs decodes a dict-ref-capable composite key
+// slice into dst[0..K-1], borrowing string slices directly from keyBytes or
+// dictRefs (zero allocations).
+func decodeMKKeyBorrowedWithDictRefs(keyBytes []byte, plan *mkPlan, dictRefs []mkDictRef, dst []Value) {
+	nb := plan.nullBytes
+	rb := plan.dictRefBytes
+	nullMask := keyBytes[:nb]
+	refMask := keyBytes[nb : nb+rb]
+	pos := nb + rb
+	for ki := range plan.keys {
+		if (nullMask[ki>>3] & (1 << uint(ki&7))) != 0 {
+			dst[ki] = NullValue()
+			continue
+		}
+		switch plan.keys[ki].valKind {
+		case mkValInt64:
+			v := int64(binary.LittleEndian.Uint64(keyBytes[pos : pos+8]))
+			pos += 8
+			dst[ki] = Int64Value(v)
+		case mkValBool:
+			b := keyBytes[pos] != 0
+			pos++
+			dst[ki] = BoolValue(b)
+		case mkValString:
+			si := plan.strKeyIdx[ki]
+			if (refMask[si>>3] & (1 << uint(si&7))) != 0 {
+				rc := binary.LittleEndian.Uint64(keyBytes[pos : pos+8])
+				pos += 8
+				sb := resolveMKDictRef(dictRefs, rc)
+				if len(sb) == 0 {
+					dst[ki] = StringBytesValue(mkEmptyNonNilBytes)
+				} else {
+					dst[ki] = StringBytesValue(sb)
+				}
+				continue
+			}
+			ln, n := readUvarintFast(keyBytes[pos:])
+			pos += n
+			end := pos + int(ln)
+			if ln == 0 {
+				dst[ki] = StringBytesValue(mkEmptyNonNilBytes)
+			} else {
+				dst[ki] = StringBytesValue(keyBytes[pos:end])
+			}
+			pos = end
+		}
+	}
 }
 
 // decodeMKKeyBorrowed decodes a canonical composite key slice into dst[0..K-1].
@@ -2976,7 +3563,7 @@ func (t *mkLocalTable) syncMem(maxMem int64, curMem, peakMem *atomic.Int64) bool
 	return true
 }
 
-func (t *mkLocalTable) findOrInsert(h uint64, keyBytes []byte) (idx int, isNew bool) {
+func (t *mkLocalTable) findOrInsert(h uint64, keyBytes []byte, plan *mkPlan, dictReg *mkDictRefRegistry) (idx int, isNew bool) {
 	mask := uint32(mkLocalBuckets - 1)
 	tag := uint32((h >> 56) << 24)
 	pos := uint32(h) & mask
@@ -3013,6 +3600,12 @@ func (t *mkLocalTable) findOrInsert(h uint64, keyBytes []byte) (idx int, isNew b
 			if t.hashes[gi] == h {
 				s, e := t.keyOffs[gi], t.keyOffs[gi+1]
 				if int(e-s) == len(keyBytes) && dictEvalBytesEqualSameLen(t.keyArena[s:e], keyBytes) {
+					return gi, false
+				}
+				if dictReg != nil && mkEncodedKeysEqual(t.keyArena[s:e], keyBytes, plan, dictReg.loadSnapshot()) {
+					if int(e-s) == len(keyBytes) {
+						copy(t.keyArena[s:e], keyBytes)
+					}
 					return gi, false
 				}
 			}
@@ -3210,7 +3803,7 @@ func (t *mkPhase2Table) grow(maxMem int64, curMem, peakMem *atomic.Int64) error 
 	return nil
 }
 
-func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, maxMem int64, curMem, peakMem *atomic.Int64) error {
+func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, plan *mkPlan, useDictRef bool, dictRefs []mkDictRef, maxMem int64, curMem, peakMem *atomic.Int64) error {
 	pos := 0
 	n := len(chunk)
 	buckets := t.buckets
@@ -3224,13 +3817,27 @@ func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, maxMem int64, curMem
 	for pos < n {
 		h := binary.LittleEndian.Uint64(chunk[pos : pos+8])
 		pos += 8
-		kLen, vn := readUvarintFast(chunk[pos:])
-		pos += vn
+		var kLen uint64
+		if b0 := chunk[pos]; b0 < 0x80 {
+			kLen = uint64(b0)
+			pos++
+		} else {
+			var vn int
+			kLen, vn = readUvarintSlow(chunk[pos:])
+			pos += vn
+		}
 		kEnd := pos + int(kLen)
 		kb := chunk[pos:kEnd]
 		pos = kEnd
-		cnt, cn := readUvarintFast(chunk[pos:])
-		pos += cn
+		var cnt uint64
+		if c0 := chunk[pos]; c0 < 0x80 {
+			cnt = uint64(c0)
+			pos++
+		} else {
+			var cn int
+			cnt, cn = readUvarintSlow(chunk[pos:])
+			pos += cn
+		}
 
 		// Partition index uses top 6 bits (h >> 58), so use bits 48..55 for
 		// 8 fully independent fingerprint tag bits.
@@ -3247,6 +3854,13 @@ func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, maxMem int64, curMem
 				if hashes[gi] == h {
 					s, e := keyOffs[gi], keyOffs[gi+1]
 					if int(e-s) == len(kb) && dictEvalBytesEqualSameLen(keyArena[s:e], kb) {
+						found = gi
+						break
+					}
+					if useDictRef && mkEncodedKeysEqual(keyArena[s:e], kb, plan, dictRefs) {
+						if int(e-s) == len(kb) {
+							copy(keyArena[s:e], kb)
+						}
 						found = gi
 						break
 					}
@@ -3299,7 +3913,7 @@ func (t *mkPhase2Table) consumeChunkCountStar(chunk []byte, maxMem int64, curMem
 	return nil
 }
 
-func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, recAggs []uint64, maxMem int64, curMem, peakMem *atomic.Int64) error {
+func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, useDictRef bool, dictRefs []mkDictRef, recAggs []uint64, maxMem int64, curMem, peakMem *atomic.Int64) error {
 	pos := 0
 	n := len(chunk)
 	stride := plan.aggStride
@@ -3337,6 +3951,13 @@ func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, recAggs 
 				if hashes[gi] == h {
 					s, e := keyOffs[gi], keyOffs[gi+1]
 					if int(e-s) == len(kb) && dictEvalBytesEqualSameLen(keyArena[s:e], kb) {
+						found = gi
+						break
+					}
+					if useDictRef && mkEncodedKeysEqual(keyArena[s:e], kb, plan, dictRefs) {
+						if int(e-s) == len(kb) {
+							copy(keyArena[s:e], kb)
+						}
 						found = gi
 						break
 					}
@@ -3397,6 +4018,8 @@ func (t *mkPhase2Table) consumeChunkGeneral(chunk []byte, plan *mkPlan, recAggs 
 func (t *mkPhase2Table) consumeChunkGeneralWithStr(
 	chunk []byte,
 	plan *mkPlan,
+	useDictRef bool,
+	dictRefs []mkDictRef,
 	recAggs []uint64,
 	recStrs [][]byte,
 	recStrValid []bool,
@@ -3457,6 +4080,13 @@ func (t *mkPhase2Table) consumeChunkGeneralWithStr(
 				if hashes[gi] == h {
 					s, e := keyOffs[gi], keyOffs[gi+1]
 					if int(e-s) == len(kb) && dictEvalBytesEqualSameLen(keyArena[s:e], kb) {
+						found = gi
+						break
+					}
+					if useDictRef && mkEncodedKeysEqual(keyArena[s:e], kb, plan, dictRefs) {
+						if int(e-s) == len(kb) {
+							copy(keyArena[s:e], kb)
+						}
 						found = gi
 						break
 					}
@@ -3617,6 +4247,13 @@ func acquireMKPhase1Worker(numCols, numKeys, aggStride int) *mkPhase1Worker {
 	} else {
 		ws.strCols = ws.strCols[:numCols]
 	}
+	if cap(ws.slotDictCache) < numCols {
+		ws.slotDictCache = make([]mkWorkerDictCacheEntry, numCols)
+	} else {
+		ws.slotDictCache = ws.slotDictCache[:numCols]
+		clear(ws.slotDictCache)
+	}
+	ws.dictReg = nil
 	if cap(ws.caseConjNN) < numKeys {
 		ws.caseConjNN = make([][]bool, numKeys)
 	} else {
@@ -3644,6 +4281,8 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 		return
 	}
 	clear(ws.strCols)
+	clear(ws.slotDictCache)
+	ws.dictReg = nil
 	clear(ws.boundKeys)
 	if cap(ws.keyScratch) > 64<<10 {
 		ws.keyScratch = make([]byte, 0, 512)
@@ -3697,10 +4336,47 @@ type mkPhase1Worker struct {
 	partLUTs      columnarPartLUTCache
 	lazyLike      columnarLazyDictLikeCache
 	strCols       []mkBatchStrCol
+	slotDictCache []mkWorkerDictCacheEntry
+	dictReg       *mkDictRefRegistry
 	caseConjNN    [][]bool
 	boundKeys     []mkBoundKey
 	keyScratch    []byte
 	aggScratch    []uint64
+}
+
+func (ws *mkPhase1Worker) tryRegisterImmutableDict(slot int, col *collections.ProjectedColumnSlice) (uint32, bool) {
+	if ws == nil || ws.dictReg == nil || !col.DictImmutable {
+		return 0, false
+	}
+	dLen := len(col.DictOffsets) - 1
+	if dLen <= 0 || dLen > math.MaxUint32 || int(col.DictOffsets[dLen]) > len(col.DictArena) {
+		return 0, false
+	}
+	offPtr := unsafe.Pointer(unsafe.SliceData(col.DictOffsets))
+	arenaPtr := unsafe.Pointer(unsafe.SliceData(col.DictArena))
+	ce := &ws.slotDictCache[slot]
+	if ce.offPtr == offPtr && ce.offLen == len(col.DictOffsets) &&
+		ce.arenaPtr == arenaPtr && ce.arenaLen == len(col.DictArena) {
+		if ce.declined {
+			return 0, false
+		}
+		if ce.refID != 0 {
+			return ce.refID, true
+		}
+	}
+	id, registered := ws.dictReg.register(col.DictArena, col.DictOffsets)
+	ce.offPtr = offPtr
+	ce.offLen = len(col.DictOffsets)
+	ce.arenaPtr = arenaPtr
+	ce.arenaLen = len(col.DictArena)
+	if !registered {
+		ce.refID = 0
+		ce.declined = true
+		return 0, false
+	}
+	ce.refID = id
+	ce.declined = false
+	return id, true
 }
 
 func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
@@ -3789,6 +4465,22 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		workerState = make([]*mkPhase1Worker, workers)
 	)
 
+	var dictReg *mkDictRefRegistry
+	if plan.hasStrColKey && plan.dictRefBytes > 0 && !mkDictRefForceDisable.Load() {
+		maxPinBytes := mkDictRefMaxPinBytes
+		if maxMem > 0 {
+			maxPinBytes = maxMem / 4
+			if maxPinBytes > mkDictRefMaxPinBytes {
+				maxPinBytes = mkDictRefMaxPinBytes
+			}
+		}
+		if maxMem == 0 || maxPinBytes >= 4096 {
+			dictReg = newMKDictRefRegistry(maxPinBytes, maxMem, &curMem, &peakMem)
+			defer dictReg.release()
+		}
+	}
+	useDictRef := dictReg != nil
+
 	releaseAllPhase1 := func() {
 		for wi, ws := range workerState {
 			if ws == nil {
@@ -3819,6 +4511,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			return ws, nil
 		}
 		ws := acquireMKPhase1Worker(len(cp.columnarFields), len(plan.keys), plan.aggStride)
+		ws.dictReg = dictReg
 		for ki := range plan.keys {
 			if plan.keys[ki].kind == mkKeyCase && len(plan.keys[ki].branches) > 0 {
 				if cap(ws.caseConjNN[ki]) < len(plan.keys[ki].branches) {
@@ -3974,7 +4667,16 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		strCols := ws.strCols
 		for _, slot := range plan.referencedSlots {
 			if cols[slot].Kind == collections.ProjectedColumnString {
-				strCols[slot] = prepareMKBatchStrCol(&cols[slot])
+				sc := prepareMKBatchStrCol(&cols[slot])
+				if useDictRef && sc.repr == mkStrReprFlatDict && cols[slot].DictImmutable {
+					if refID, regOK := ws.tryRegisterImmutableDict(slot, &cols[slot]); regOK {
+						sc.dictRefID = refID
+						if len(sc.dictOffsets) >= 2 && sc.dictOffsets[0] == sc.dictOffsets[1] {
+							sc.emptyCode = 0
+						}
+					}
+				}
+				strCols[slot] = sc
 			}
 		}
 		for ki := range plan.keys {
@@ -4010,13 +4712,43 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 		}
 
-		ws.boundKeys = bindMKBatchKeys(ws.boundKeys, plan, cols, strCols, ws.caseConjNN, batch.Rows)
+		ws.boundKeys = bindMKBatchKeys(ws.boundKeys, plan, cols, strCols, ws.caseConjNN, batch.Rows, useDictRef)
 		boundKeys := ws.boundKeys
+
+		// Compute bounded encoded key size if every bound key in this batch is
+		// fixed-width int64, dict-ref string, or CASE(dict-ref / short const).
+		fastFixedBound := plan.nullBytes
+		if useDictRef {
+			fastFixedBound += plan.dictRefBytes
+		}
+		for ki := range boundKeys {
+			bk := &boundKeys[ki]
+			switch bk.kind {
+			case mkBoundInt64NN, mkBoundFlatDictStrNNHashDictRef, mkBoundFlatDictStrNNDictRef:
+				fastFixedBound += 8
+			case mkBoundCaseEqFlatDictOrConstNN:
+				if bk.refIDHi == 0 || len(bk.constBytes) >= 0x80 {
+					fastFixedBound = 0
+				} else if 1+len(bk.constBytes) > 8 {
+					fastFixedBound += 1 + len(bk.constBytes)
+				} else {
+					fastFixedBound += 8
+				}
+			default:
+				fastFixedBound = 0
+			}
+			if fastFixedBound == 0 {
+				break
+			}
+		}
 
 		var stackKey [512]byte
 		keyBuf := stackKey[:0]
 		if cap(ws.keyScratch) > len(stackKey) {
 			keyBuf = ws.keyScratch[:0]
+		}
+		if fastFixedBound > cap(keyBuf) {
+			fastFixedBound = 0
 		}
 
 		i := 0
@@ -4033,11 +4765,11 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					r = matched[i]
 				}
 				var h uint64
-				keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r)
+				keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r, useDictRef, fastFixedBound)
 
 				prevArenaCap := cap(lt.keyArena)
 				prevStrArenaCap := cap(lt.strArena)
-				gi, isNew := lt.findOrInsert(h, keyBuf)
+				gi, isNew := lt.findOrInsert(h, keyBuf, plan, dictReg)
 				lt.rowsSeen++
 				if countStarOnly {
 					if isNew {
@@ -4098,31 +4830,64 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		// Direct 64-way scatter for remaining rows when local pre-agg is disabled.
 		if i < rowCount {
 			if countStarOnly {
-				for ; i < rowCount; i++ {
-					if i&1023 == 0 {
-						if err := ctx.Err(); err != nil {
-							return err
+				if fastFixedBound > 0 && fastFixedBound < 0x80 {
+					hdr := plan.nullBytes
+					if useDictRef {
+						hdr += plan.dictRefBytes
+					}
+					fixedBuf := keyBuf[:fastFixedBound]
+					for ; i < rowCount; i++ {
+						if i&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						r := i
+						if useMatched {
+							r = matched[i]
+						}
+						kl, h := encodeAndHashMKRowKeyFixed(fixedBuf, boundKeys, hdr, r)
+						pb := &ws.parts[h>>mkPartShift]
+						if cur := pb.cur; cur != nil && len(cur.data)+10+kl <= cap(cur.data) {
+							off := len(cur.data)
+							b := cur.data[:off+10+kl]
+							binary.LittleEndian.PutUint64(b[off:off+8], h)
+							b[off+8] = byte(kl)
+							copy(b[off+9:off+9+kl], fixedBuf[:kl])
+							b[off+9+kl] = 1
+							cur.data = b
+							pb.count++
+						} else if !pb.appendCountStarRec(h, fixedBuf[:kl], 1, largeSlabOK, maxMem, &curMem, &peakMem) {
+							return errMultiKeyFallback
 						}
 					}
-					r := i
-					if useMatched {
-						r = matched[i]
-					}
-					var h uint64
-					keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r)
-					pb := &ws.parts[h>>mkPartShift]
-					kl := len(keyBuf)
-					if cur := pb.cur; cur != nil && kl < 0x80 && len(cur.data)+10+kl <= cap(cur.data) {
-						off := len(cur.data)
-						b := cur.data[:off+10+kl]
-						binary.LittleEndian.PutUint64(b[off:off+8], h)
-						b[off+8] = byte(kl)
-						copy(b[off+9:off+9+kl], keyBuf)
-						b[off+9+kl] = 1
-						cur.data = b
-						pb.count++
-					} else if !pb.appendCountStarRec(h, keyBuf, 1, largeSlabOK, maxMem, &curMem, &peakMem) {
-						return errMultiKeyFallback
+				} else {
+					for ; i < rowCount; i++ {
+						if i&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						r := i
+						if useMatched {
+							r = matched[i]
+						}
+						var h uint64
+						keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r, useDictRef, fastFixedBound)
+						pb := &ws.parts[h>>mkPartShift]
+						kl := len(keyBuf)
+						if cur := pb.cur; cur != nil && kl < 0x80 && len(cur.data)+10+kl <= cap(cur.data) {
+							off := len(cur.data)
+							b := cur.data[:off+10+kl]
+							binary.LittleEndian.PutUint64(b[off:off+8], h)
+							b[off+8] = byte(kl)
+							copy(b[off+9:off+9+kl], keyBuf)
+							b[off+9+kl] = 1
+							cur.data = b
+							pb.count++
+						} else if !pb.appendCountStarRec(h, keyBuf, 1, largeSlabOK, maxMem, &curMem, &peakMem) {
+							return errMultiKeyFallback
+						}
 					}
 				}
 			} else if numStrAggs > 0 {
@@ -4137,7 +4902,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 						r = matched[i]
 					}
 					var h uint64
-					keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r)
+					keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r, useDictRef, fastFixedBound)
 					if aggStride > 0 {
 						mkExtractRowAggWords(ws.aggScratch, plan, cols, strCols, semantics, r)
 					}
@@ -4157,7 +4922,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 						r = matched[i]
 					}
 					var h uint64
-					keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r)
+					keyBuf, h = encodeAndHashMKRowKeyBound(keyBuf, boundKeys, plan, cols, strCols, ws.caseConjNN, r, useDictRef, fastFixedBound)
 					if aggStride > 0 {
 						mkExtractRowAggWords(ws.aggScratch, plan, cols, strCols, semantics, r)
 					}
@@ -4203,6 +4968,20 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 	}
 
+	var dictRefs []mkDictRef
+	if dictReg != nil {
+		dictRefs = dictReg.snapshot()
+		if len(dictRefs) > 1 {
+			mkDictRefLastPassRefs.Store(int64(len(dictRefs) - 1))
+		} else {
+			mkDictRefLastPassRefs.Store(0)
+		}
+		mkDictRefLastPassPinnedBytes.Store(dictReg.pinnedBytes())
+	} else if plan.hasStrColKey {
+		mkDictRefLastPassRefs.Store(0)
+		mkDictRefLastPassPinnedBytes.Store(0)
+	}
+
 	// Collect non-empty partitions sorted largest-first for balanced Phase-2 work stealing.
 	var nonEmptyParts [mkPartCount]int
 	nonEmptyCount := 0
@@ -4214,7 +4993,14 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	if nonEmptyCount == 0 {
-		multiKeyFastExecHits.Add(1)
+		// Release pinned dictionary references immediately now that all surviving
+	// tuples have been cloned as owned values.
+	dictRefs = nil
+	if dictReg != nil {
+		dictReg.release()
+	}
+
+	multiKeyFastExecHits.Add(1)
 		stats.RowsExamined = scanCount.Load()
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
@@ -4429,17 +5215,17 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				pb := &ws.parts[p]
 				for ci := range pb.chunks {
 					if countStarOnly {
-						if err := tbl.consumeChunkCountStar(pb.chunks[ci].data, maxMem, &curMem, &peakMem); err != nil {
+						if err := tbl.consumeChunkCountStar(pb.chunks[ci].data, plan, useDictRef, dictRefs, maxMem, &curMem, &peakMem); err != nil {
 							setPhase2Err(err)
 							return
 						}
 					} else if numStrAggs > 0 {
-						if err := tbl.consumeChunkGeneralWithStr(pb.chunks[ci].data, plan, recAggs, recStrs, recStrValid, maxMem, &curMem, &peakMem); err != nil {
+						if err := tbl.consumeChunkGeneralWithStr(pb.chunks[ci].data, plan, useDictRef, dictRefs, recAggs, recStrs, recStrValid, maxMem, &curMem, &peakMem); err != nil {
 							setPhase2Err(err)
 							return
 						}
 					} else {
-						if err := tbl.consumeChunkGeneral(pb.chunks[ci].data, plan, recAggs, maxMem, &curMem, &peakMem); err != nil {
+						if err := tbl.consumeChunkGeneral(pb.chunks[ci].data, plan, useDictRef, dictRefs, recAggs, maxMem, &curMem, &peakMem); err != nil {
 							setPhase2Err(err)
 							return
 						}
@@ -4479,7 +5265,11 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				}
 
 				kb := tbl.keyArena[tbl.keyOffs[gi]:tbl.keyOffs[gi+1]]
-				decodeMKKeyBorrowed(kb, plan, tupScratch[:numKeys])
+				if useDictRef {
+					decodeMKKeyBorrowedWithDictRefs(kb, plan, dictRefs, tupScratch[:numKeys])
+				} else {
+					decodeMKKeyBorrowed(kb, plan, tupScratch[:numKeys])
+				}
 				if countStarOnly {
 					tupScratch[numKeys] = Int64Value(int64(tbl.aggWords[gi]))
 				} else if numAggs > 0 {
@@ -4620,6 +5410,13 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	combined := make([][]Value, 0, totalOut)
 	for pw := range workerResults {
 		combined = append(combined, workerResults[pw]...)
+	}
+
+	// Release pinned dictionary references immediately now that all surviving
+	// tuples have been cloned as owned values.
+	dictRefs = nil
+	if dictReg != nil {
+		dictReg.release()
 	}
 
 	multiKeyFastExecHits.Add(1)

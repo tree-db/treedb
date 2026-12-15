@@ -81,6 +81,10 @@ func verifyProofContracts(repoRoot, contractsDir string) error {
 			errs = append(errs, fmt.Sprintf("%s: read error: %v", path, err))
 			continue
 		}
+		if err := rejectDuplicateJSONKeys(raw); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: invalid JSON: %v", path, err))
+			continue
+		}
 		var c ProofContract
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.DisallowUnknownFields()

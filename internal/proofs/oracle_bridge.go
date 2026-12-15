@@ -510,6 +510,9 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 	if err != nil {
 		t.Fatalf("read golden vector file %q: %v", path, err)
 	}
+	if err := rejectDuplicateJSONKeys(raw); err != nil {
+		t.Fatalf("invalid golden vector file %q: %v", path, err)
+	}
 	var fileData GoldenVectorFile
 	if err := json.Unmarshal(raw, &fileData); err != nil {
 		t.Fatalf("decode golden vector file %q: %v", path, err)
@@ -578,6 +581,25 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 	}
 
 	return fileData.Vectors
+}
+
+func rejectDuplicateJSONKeys(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("empty JSON document")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if _, err := decodeJSONValueNoDupKeys(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return errors.New("trailing tokens after JSON value")
+		}
+		return err
+	}
+	return nil
 }
 
 func canonicalJSON(raw []byte) (json.RawMessage, error) {

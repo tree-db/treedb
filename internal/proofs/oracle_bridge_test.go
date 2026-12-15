@@ -659,6 +659,22 @@ end A
 		t.Fatalf("expected contract guard to reject unknown JSON key 'diff_test'")
 	}
 
+	// 13b. Duplicate JSON keys in contract files must fail closed.
+	dupKeyContractJSON := `{
+  "domain": "sample",
+  "domain": "sample",
+  "lean_module": "Sample",
+  "theorems": ["TreeDBProofs.sample"],
+  "go_symbols": [{"file": "internal/sample/sample.go", "symbol": "Foo.Bar"}],
+  "diff_tests": [{"package": "internal/sample", "test_name": "TestSampleDiff"}]
+}`
+	if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), []byte(dupKeyContractJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject duplicate JSON keys in contract file")
+	}
+
 	// 14. Missing or empty contracts directory must fail closed.
 	if err := verifyProofContracts(root, filepath.Join(root, "does-not-exist-contracts")); err == nil {
 		t.Fatalf("expected contract guard to fail closed on missing contracts directory")
@@ -879,6 +895,26 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	}()
 	if !capDupVerify.fatalCalled {
 		t.Fatalf("expected CheckOrUpdateVectorsAt to reject duplicate JSON object keys in verification mode")
+	}
+
+	// 7. Duplicate top-level/vector-entry keys in the golden vector file itself must fail closed.
+	rawDupEnvelope := `{"domain":"ping","domain":"ping","vectors":[{"name":"ping_basic","op":"","input":{},"expected":{"lean_version":"4.22.0-rc2","protocol":"treedb-lean-oracle/v1"}}]}`
+	if err := os.WriteFile(vecPath, []byte(rawDupEnvelope), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	capDupEnv := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capDupEnv, client, vecPath, "ping", nil)
+	}()
+	if !capDupEnv.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to reject duplicate top-level keys in golden vector file")
 	}
 }
 

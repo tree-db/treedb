@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/tree-db/minlz"
 	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 	"treedb.dev/internal/limits"
 )
 
@@ -132,6 +132,30 @@ func (s *blockCodecScratch) lz4() *lz4.Compressor {
 
 func encodeBlockPayload(codec BlockCodec, raw []byte, dst []byte) ([]byte, error) {
 	return encodeBlockPayloadWithScratch(codec, raw, dst, nil)
+}
+
+// ensureBlockEncodeScratch pre-sizes dst so codecs that require a worst-case
+// output buffer (Snappy, LZ4, MinLZ) keep their backing slice on the caller's
+// scratch field even when encodeBlockPayloadWithScratch returns errEncodedTooLarge.
+func ensureBlockEncodeScratch(dst []byte, codec BlockCodec, rawLen int) []byte {
+	if rawLen <= 0 {
+		return dst[:0]
+	}
+	var need int
+	switch normalizeBlockCodec(codec) {
+	case BlockCodecSnappy:
+		need = s2.MaxEncodedLen(rawLen)
+	case BlockCodecLZ4:
+		need = lz4.CompressBlockBound(rawLen)
+	case BlockCodecMinLZ:
+		need = minlz.MaxEncodedLen(rawLen)
+	default:
+		return dst[:0]
+	}
+	if need > 0 && cap(dst) < need {
+		dst = make([]byte, 0, need)
+	}
+	return dst[:0]
 }
 
 func encodeBlockPayloadWithScratch(codec BlockCodec, raw []byte, dst []byte, scratch *blockCodecScratch) ([]byte, error) {

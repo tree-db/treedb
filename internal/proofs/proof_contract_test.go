@@ -5,14 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ProofContract describes the drift-checked contract linking a Lean 4 proof
@@ -198,10 +202,18 @@ func collectPackageTestFuncs(pkgDir string) (map[string]bool, error) {
 	fset := token.NewFileSet()
 	funcs := make(map[string]bool)
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), "_test.go") {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") {
 			continue
 		}
-		file, err := parser.ParseFile(fset, filepath.Join(pkgDir, e.Name()), nil, 0)
+		matched, err := build.Default.MatchFile(pkgDir, name)
+		if err != nil {
+			return nil, err
+		}
+		if !matched {
+			continue
+		}
+		file, err := parser.ParseFile(fset, filepath.Join(pkgDir, name), nil, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -224,7 +236,8 @@ func collectPackageTestFuncs(pkgDir string) (map[string]bool, error) {
 
 func testingImportAlias(file *ast.File) string {
 	for _, imp := range file.Imports {
-		if strings.Trim(imp.Path.Value, `"`) != "testing" {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || path != "testing" {
 			continue
 		}
 		if imp.Name != nil {
@@ -239,8 +252,15 @@ func testingImportAlias(file *ast.File) string {
 }
 
 func isRunnableGoTestFunc(fn *ast.FuncDecl, testingAlias string) bool {
-	if !strings.HasPrefix(fn.Name.Name, "Test") || len(fn.Name.Name) <= len("Test") {
+	name := fn.Name.Name
+	if !strings.HasPrefix(name, "Test") {
 		return false
+	}
+	if len(name) > len("Test") {
+		r, _ := utf8.DecodeRuneInString(name[len("Test"):])
+		if unicode.IsLower(r) {
+			return false
+		}
 	}
 	if fn.Type == nil {
 		return false
@@ -373,6 +393,16 @@ func stripLeanComments(src string) string {
 					out.WriteByte(' ')
 					i++
 				}
+			} else if src[i] == '\'' {
+				if n := leanCharLiteralLen(src[i:]); n > 0 {
+					for k := 0; k < n; k++ {
+						out.WriteByte(' ')
+					}
+					i += n
+				} else {
+					out.WriteByte(src[i])
+					i++
+				}
 			} else if src[i] == '"' {
 				inStr = true
 				out.WriteByte(' ')
@@ -384,4 +414,34 @@ func stripLeanComments(src string) string {
 		}
 	}
 	return out.String()
+}
+
+// leanCharLiteralLen returns the byte length of a Lean character literal
+// starting at s[0] == '\'' (e.g. 'x', '\"', '\\', '\n', '\x41', '\u0041'),
+// or 0 if s[0] is a prime suffix on an identifier (e.g. foo').
+func leanCharLiteralLen(s string) int {
+	if len(s) < 3 || s[0] != '\'' {
+		return 0
+	}
+	if s[1] == '\\' {
+		// Escaped char literal: '\n', '\"', '\\', '\'', '\xHH', '\uHHHH'
+		if len(s) >= 4 && s[3] == '\'' {
+			return 4
+		}
+		if len(s) >= 6 && s[2] == 'x' && s[5] == '\'' {
+			return 6
+		}
+		if len(s) >= 8 && s[2] == 'u' && s[7] == '\'' {
+			return 8
+		}
+		return 0
+	}
+	if s[1] == '\'' || s[1] == '\n' {
+		return 0
+	}
+	_, size := utf8.DecodeRuneInString(s[1:])
+	if size > 0 && 1+size < len(s) && s[1+size] == '\'' {
+		return 1 + size + 1
+	}
+	return 0
 }

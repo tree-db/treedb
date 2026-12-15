@@ -246,15 +246,26 @@ func (f *Foo) Bar() {}
 	}
 	goTestSrc := `package sample
 
-import "testing"
+import ` + "`testing`" + `
 
 func TestSampleDiff(t *testing.T) {}
+
+func Testhelper(t *testing.T) {}
 
 func helperNotATest() {}
 
 func TestBadSig(x int) {}
 `
 	if err := os.WriteFile(filepath.Join(pkgDir, "sample_test.go"), []byte(goTestSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	disabledTestSrc := `package sample
+
+import "testing"
+
+func TestDisabled(t *testing.T) {}
+`
+	if err := os.WriteFile(filepath.Join(pkgDir, "_disabled_test.go"), []byte(disabledTestSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -345,13 +356,36 @@ end TreeDBProofs
 		t.Fatalf("expected contract guard to reject wrong-signature TestBadSig(x int)")
 	}
 
-	// 6. Multiline Lean string literals containing theorem / #print axioms must not spoof contracts.
+	// 5b. Lowercase-after-Test (Testhelper) and _disabled_test.go must be rejected.
+	badLower := validContract
+	badLower.DiffTests = []ContractDiffTest{
+		{Package: "internal/sample", TestName: "Testhelper"},
+	}
+	writeContract(badLower)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject Testhelper (lowercase rune after Test)")
+	}
+
+	badDisabled := validContract
+	badDisabled.DiffTests = []ContractDiffTest{
+		{Package: "internal/sample", TestName: "TestDisabled"},
+	}
+	writeContract(badDisabled)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to ignore _disabled_test.go")
+	}
+
+	// 6. Multiline Lean string literals containing theorem / #print axioms must not spoof contracts,
+	// and Lean char literals like '\"' must not desynchronize string stripping.
 	leanSpoof := `namespace TreeDBProofs
+def quoteChar : Char := '\"'
 def spoof : String := "
 theorem spoofed_thm : True := trivial
 #print axioms TreeDBProofs.spoofed_thm
 "
+theorem real_after_char : True := trivial
 end TreeDBProofs
+#print axioms TreeDBProofs.real_after_char
 `
 	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanSpoof), 0o644); err != nil {
 		t.Fatal(err)
@@ -361,6 +395,12 @@ end TreeDBProofs
 	writeContract(spoofContract)
 	if err := verifyProofContracts(root, contractsDir); err == nil {
 		t.Fatalf("expected contract guard to ignore theorem/#print axioms inside Lean string literals")
+	}
+	charContract := validContract
+	charContract.Theorems = []string{"TreeDBProofs.real_after_char"}
+	writeContract(charContract)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to recognize theorem after Lean char literal '\"': %v", err)
 	}
 }
 
@@ -542,6 +582,21 @@ func TestOracleJSONSurrogatePairsAndRFC8259Numbers(t *testing.T) {
 	}
 	if nums["x"] != 1.5 || nums["y"] != 1000 || nums["z"] != -0.025 {
 		t.Fatalf("unexpected echoed numbers: %+v", nums)
+	}
+
+	// 4. Leading zeros in JSON numbers (01, 01.5, -01) must be rejected per RFC 8259.
+	for _, bad := range []string{
+		`{"id":105,"domain":"ping","op":"echo","payload":{"n":01}}`,
+		`{"id":106,"domain":"ping","op":"echo","payload":{"n":01.5}}`,
+		`{"id":107,"domain":"ping","op":"echo","payload":{"n":-01}}`,
+	} {
+		resp, err := client.sendRawLine([]byte(bad))
+		if err != nil {
+			t.Fatalf("leading-zero transport failed for %s: %v", bad, err)
+		}
+		if resp.OK {
+			t.Fatalf("expected leading-zero number %s to be rejected, got ok=true", bad)
+		}
 	}
 }
 

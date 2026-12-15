@@ -193,6 +193,7 @@ func OpenOracle(t testing.TB) *OracleClient {
 // OpenOracleAt launches the specified treedb-lean-oracle executable directly.
 func OpenOracleAt(binPath string) (*OracleClient, error) {
 	cmd := exec.Command(binPath)
+	cmd.WaitDelay = closeGraceTimeout
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("create stdin pipe: %w", err)

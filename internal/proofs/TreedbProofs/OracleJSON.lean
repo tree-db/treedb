@@ -72,27 +72,31 @@ private def escapeChar (c : Char) : String :=
 def escapeString (s : String) : String :=
   s.foldl (fun acc c => acc ++ escapeChar c) ""
 
-mutual
-  def Json.render : Json → String
-    | .null => "null"
-    | .bool true => "true"
-    | .bool false => "false"
-    | .num n => toString n
-    | .float raw => raw
-    | .str s => "\"" ++ escapeString s ++ "\""
-    | .arr items => "[" ++ renderList items ++ "]"
-    | .obj fields => "{" ++ renderFields fields ++ "}"
-
-  private def renderList : List Json → String
-    | [] => ""
-    | [x] => x.render
-    | x :: xs => x.render ++ "," ++ renderList xs
-
-  private def renderFields : List (String × Json) → String
-    | [] => ""
-    | [(k, v)] => "\"" ++ escapeString k ++ "\":" ++ v.render
-    | (k, v) :: rest => "\"" ++ escapeString k ++ "\":" ++ v.render ++ "," ++ renderFields rest
-end
+partial def Json.render : Json → String
+  | .null => "null"
+  | .bool true => "true"
+  | .bool false => "false"
+  | .num n => toString n
+  | .float raw => raw
+  | .str s => "\"" ++ escapeString s ++ "\""
+  | .arr items => Id.run do
+      let mut out := "["
+      let mut first := true
+      for x in items do
+        if !first then
+          out := out ++ ","
+        first := false
+        out := out ++ x.render
+      return out ++ "]"
+  | .obj fields => Id.run do
+      let mut out := "{"
+      let mut first := true
+      for (k, v) in fields do
+        if !first then
+          out := out ++ ","
+        first := false
+        out := out ++ "\"" ++ escapeString k ++ "\":" ++ v.render
+      return out ++ "}"
 
 instance : ToString Json where
   toString := Json.render
@@ -212,9 +216,24 @@ private def parseNumber (st : ParserState) : Except String (Json × ParserState)
     match peek? st with
     | some '-' => (true, advance st)
     | _ => (false, st)
-  let (mag, count, st2) := parseDigits st1 0 0
-  if count == 0 then
-    throw "expected integer digit"
+  let (mag, st2) ←
+    match peek? st1 with
+    | some '0' =>
+      let afterZero := advance st1
+      match peek? afterZero with
+      | some c =>
+        if '0' ≤ c && c ≤ '9' then
+          throw "leading zero not allowed in JSON number"
+        else
+          pure (0, afterZero)
+      | none => pure (0, afterZero)
+    | some c =>
+      if '1' ≤ c && c ≤ '9' then
+        let (m, _, nextSt) := parseDigits st1 0 0
+        pure (m, nextSt)
+      else
+        throw "expected integer digit"
+    | none => throw "expected integer digit"
   let mut cur := st2
   let mut isFloat := false
   if peek? cur == some '.' then

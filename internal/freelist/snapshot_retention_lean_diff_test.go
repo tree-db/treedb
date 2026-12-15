@@ -209,8 +209,8 @@ func u64ValPtr(v uint64) *uint64 { return &v }
 func TestSnapshotRetentionLeanDiff(t *testing.T) {
 	client := proofs.OpenOracle(t)
 
-	// 1. Verify committed golden vectors (also runs in zero-Lean fallback mode).
-	vectors := proofs.CheckOrUpdateVectors(t, client, snapshotOracleDomain, nil)
+	// 1. Verify committed golden vectors (read-only; also runs in zero-Lean fallback mode).
+	vectors := proofs.LoadVectorFile(t, client, snapshotOracleDomain)
 	snapVecCount := 0
 	for _, v := range vectors {
 		if v.Op != snapshotOracleOp {
@@ -294,16 +294,40 @@ func TestSnapshotRetentionLeanDiff(t *testing.T) {
 		}
 	}
 
-	// 3. In-flight acquires forcing min_pinned = 0 and blocking all reclamation.
-	for _, live := range []bool{false, true} {
-		for _, id := range []uint64{2, 3, 4, 8, 10, 15} {
-			c := base
-			c.ActivePins = []snapshotPinJSON{{PinID: 1, CommitSeq: 10}, {PinID: 2, CommitSeq: 7}}
-			c.InFlightAcquires = 1
-			c.PageID = id
-			c.OldestCommit = nil // derived from active_pins + in_flight_acquires -> 0
-			c.Live = live
-			checkCase("inflight_acquire_blocks", c)
+	// 3. Active pins with in_flight_acquires == 0 (nonzero finite min_pinned)
+	// and empty pins (unbounded MaxUint64) as well as in-flight acquires forcing min_pinned = 0.
+	activePinSets := []struct {
+		label    string
+		pins     []snapshotPinJSON
+		inFlight uint64
+	}{
+		{
+			label:    "active_pins_nonzero_min",
+			pins:     []snapshotPinJSON{{PinID: 1, CommitSeq: 12}, {PinID: 2, CommitSeq: 7}, {PinID: 3, CommitSeq: 9}},
+			inFlight: 0,
+		},
+		{
+			label:    "active_pins_empty_unbounded",
+			pins:     nil,
+			inFlight: 0,
+		},
+		{
+			label:    "inflight_acquire_blocks",
+			pins:     []snapshotPinJSON{{PinID: 1, CommitSeq: 10}, {PinID: 2, CommitSeq: 7}},
+			inFlight: 1,
+		},
+	}
+	for _, ps := range activePinSets {
+		for _, live := range []bool{false, true} {
+			for _, id := range []uint64{2, 3, 4, 5, 8, 10, 12, 15} {
+				c := base
+				c.ActivePins = ps.pins
+				c.InFlightAcquires = ps.inFlight
+				c.PageID = id
+				c.OldestCommit = nil // derived from active_pins + in_flight_acquires
+				c.Live = live
+				checkCase(ps.label, c)
+			}
 		}
 	}
 

@@ -44,16 +44,29 @@
   ],
   "diff_tests": [
     {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestCacheSnapshotGoldenVectors"
+    },
+    {
       "package": "treedb.dev/internal/pager",
       "test_name": "TestSwizzleLeanDiff"
     },
     {
+      "package": "treedb.dev/internal/tree",
+      "test_name": "TestSwizzleLeanTreeDiff"
+    },
+    {
       "package": "treedb.dev/internal/freelist",
       "test_name": "TestSnapshotRetentionLeanDiff"
+    },
+    {
+      "package": "treedb.dev/engine/db",
+      "test_name": "TestSnapshotPinsLeanDiff"
     }
   ],
   "mutation_tests": [
     "treedb.dev/internal/pager:TestSwizzleLeanMutationNegativeControl",
+    "treedb.dev/internal/tree:TestSwizzleLeanTreeEpochMutationNegativeControl",
     "treedb.dev/internal/freelist:TestSnapshotRetentionLeanMutationNegativeControl"
   ]
 }

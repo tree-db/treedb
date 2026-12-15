@@ -151,21 +151,32 @@ func runSwizzleTraceGo(t testing.TB, primary, overlay *Pager, ops []swizzleTrace
 				}
 			}
 
+			published := owner.GetInternalRoute(op.PageID)
+			if published != entry {
+				t.Fatalf("after put(domain=%d page=%d): owner.GetInternalRoute returned %p, want newly published %p", op.Domain, op.PageID, published, entry)
+			}
+			if !omitVictimInvalidate {
+				viaOverlay, gotOwner := overlay.GetInternalRouteWithOwner(op.PageID)
+				if viaOverlay != entry || gotOwner != owner {
+					t.Fatalf("after put(domain=%d page=%d): overlay.GetInternalRouteWithOwner returned (%p, %p), want (%p, %p)", op.Domain, op.PageID, viaOverlay, gotOwner, entry, owner)
+				}
+			}
+
 			id := uint64(len(entries))
 			entries = append(entries, trackedRouteEntry{
 				id:      id,
 				domain:  op.Domain,
 				pageID:  op.PageID,
 				version: op.Version,
-				entry:   entry,
+				entry:   published,
 			})
-			ptrToTracked[entry] = &entries[len(entries)-1]
+			ptrToTracked[published] = &entries[len(entries)-1]
 
 			steps = append(steps, swizzleStepResult{
 				Op:             "put",
 				EntryID:        u64Ptr(id),
 				EvictedEntryID: evictedID,
-				Epoch:          u64Ptr(owner.RouteEpoch()),
+				Epoch:          u64Ptr(published.Epoch),
 			})
 
 		case "invalidate":
@@ -405,8 +416,8 @@ func TestSwizzleLeanDiff(t *testing.T) {
 	client := proofs.OpenOracle(t)
 	primary, overlay := openSwizzleTestPagers(t)
 
-	// 1. Verify committed golden vectors (also runs in zero-Lean fallback mode).
-	vectors := proofs.CheckOrUpdateVectors(t, client, swizzleOracleDomain, nil)
+	// 1. Verify committed golden vectors (read-only; also runs in zero-Lean fallback mode).
+	vectors := proofs.LoadVectorFile(t, client, swizzleOracleDomain)
 	swizzleVecCount := 0
 	for _, v := range vectors {
 		if v.Op != swizzleOracleOp {

@@ -244,41 +244,33 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 	stats := db.cow.budget.Stats()
 	limit := db.cow.budget.Limits().MaxInFlightBytes
 	const headroom = uint64(8 << 10)
-	var filler interface{ Close() }
+	var filler memtable.COWExternalLease
 	if limit > stats.ReservedBytes+headroom+1024 {
-		lease, err := db.cow.budget.AcquireExternal(limit - stats.ReservedBytes - headroom)
+		lease, err := db.cow.budget.AcquireExternalValue(limit - stats.ReservedBytes - headroom)
 		if err != nil {
 			cur2.Close()
-			t.Fatalf("AcquireExternal filler: %v", err)
+			t.Fatalf("AcquireExternalValue filler: %v", err)
 		}
 		filler = lease
 	}
 	val, ok, err := cur2.BorrowGroupedValue(otherSlotPtr.ptr)
 	if err != nil {
-		if filler != nil {
-			filler.Close()
-		}
+		filler.Close()
 		cur2.Close()
 		t.Fatalf("tight-budget borrow returned error: %v", err)
 	}
 	if ok && !bytes.Equal(val, want[otherSlotPtr.key]) {
-		if filler != nil {
-			filler.Close()
-		}
+		filler.Close()
 		cur2.Close()
 		t.Fatal("tight-budget borrow returned corrupt value")
 	}
 	if got := db.cow.budget.Stats().ReservedBytes; got > limit {
-		if filler != nil {
-			filler.Close()
-		}
+		filler.Close()
 		cur2.Close()
 		t.Fatalf("COWBudget exceeded MaxInFlightBytes: reserved=%d limit=%d", got, limit)
 	}
 	cur2.Close()
-	if filler != nil {
-		filler.Close()
-	}
+	filler.Close()
 	if got := db.cow.budget.Stats().ReservedBytes; got != baseReserved {
 		t.Fatalf("COWBudget leaked after tight-budget close: reserved=%d want=%d", got, baseReserved)
 	}
@@ -304,25 +296,23 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 	}
 	stats3 := db.cow.budget.Stats()
 	inspectCharge := cowReadWorkspaceInspectionCharge()
-	var tightFiller interface{ Close() }
+	var tightFiller memtable.COWExternalLease
 	if limit > stats3.ReservedBytes+inspectCharge {
 		// Leave headroom strictly smaller than inspectCharge so the first
 		// attempt hits ErrCOWCapacity while slot1 holds its large detached pin,
 		// and succeeds once cur3 evicts slot1 and retries.
 		fillerBytes := limit - stats3.ReservedBytes - (inspectCharge / 2)
-		lease, err := db.cow.budget.AcquireExternal(fillerBytes)
+		lease, err := db.cow.budget.AcquireExternalValue(fillerBytes)
 		if err != nil {
 			laneMu.Unlock()
 			cur3.Close()
-			t.Fatalf("AcquireExternal tightFiller: %v", err)
+			t.Fatalf("AcquireExternalValue tightFiller: %v", err)
 		}
 		tightFiller = lease
 	}
 	val3, ok3, err3 := cur3.BorrowGroupedValue(otherSlotPtr.ptr)
 	laneMu.Unlock()
-	if tightFiller != nil {
-		tightFiller.Close()
-	}
+	tightFiller.Close()
 	if err3 != nil {
 		cur3.Close()
 		t.Fatalf("BorrowGroupedValue should evict prior detached pin and retry on ErrCOWCapacity, got err=%v", err3)
@@ -349,9 +339,9 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 	selfCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowGroupedValueCursor{})))
 	stats4 := db.cow.budget.Stats()
 	if limit > stats4.ReservedBytes+selfCharge {
-		lease, err := db.cow.budget.AcquireExternal(limit - stats4.ReservedBytes - (selfCharge / 2))
+		lease, err := db.cow.budget.AcquireExternalValue(limit - stats4.ReservedBytes - (selfCharge / 2))
 		if err != nil {
-			t.Fatalf("AcquireExternal self-refusal filler: %v", err)
+			t.Fatalf("AcquireExternalValue self-refusal filler: %v", err)
 		}
 		if deniedCur := capObj.OpenNativeGroupedValueCursor(); deniedCur != nil {
 			deniedCur.Close()
@@ -382,13 +372,13 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 	}
 	// Saturate remaining headroom strictly below inspectCharge so
 	// readNativeGroupedValueAndPin hits ErrCOWCapacity with detachedCharge==0.
-	var disableFiller interface{ Close() }
+	var disableFiller memtable.COWExternalLease
 	if limit > reservedWithCur5+inspectCharge {
-		lease, err := db.cow.budget.AcquireExternal(limit - reservedWithCur5 - (inspectCharge / 2))
+		lease, err := db.cow.budget.AcquireExternalValue(limit - reservedWithCur5 - (inspectCharge / 2))
 		if err != nil {
 			laneMu5.Unlock()
 			cur5.Close()
-			t.Fatalf("AcquireExternal disableFiller: %v", err)
+			t.Fatalf("AcquireExternalValue disableFiller: %v", err)
 		}
 		disableFiller = lease
 	}
@@ -396,31 +386,23 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 	val5, ok5, err5 := cur5.BorrowGroupedValue(otherSlotPtr.ptr)
 	laneMu5.Unlock()
 	if err5 != nil || ok5 || val5 != nil {
-		if disableFiller != nil {
-			disableFiller.Close()
-		}
+		disableFiller.Close()
 		cur5.Close()
 		t.Fatalf("expected self-disable fallback (nil,false,nil), got val=%v ok=%v err=%v", val5 != nil, ok5, err5)
 	}
 	if !cur5.disabled {
-		if disableFiller != nil {
-			disableFiller.Close()
-		}
+		disableFiller.Close()
 		cur5.Close()
 		t.Fatal("expected cur5.disabled == true after persistent ErrCOWCapacity")
 	}
 	if got := db.cow.budget.Stats().ReservedBytes; got != reservedBeforeDisable-selfCharge {
-		if disableFiller != nil {
-			disableFiller.Close()
-		}
+		disableFiller.Close()
 		cur5.Close()
 		t.Fatalf("expected selfLease (%d) released immediately on disable: got=%d want=%d", selfCharge, got, reservedBeforeDisable-selfCharge)
 	}
 	// Subsequent calls while disabled must immediately return (nil, false, nil)
 	// even after budget headroom is restored.
-	if disableFiller != nil {
-		disableFiller.Close()
-	}
+	disableFiller.Close()
 	if v, ok, err := cur5.BorrowGroupedValue(ptrs1[0].ptr); err != nil || ok || v != nil {
 		cur5.Close()
 		t.Fatalf("disabled cursor call: got val=%v ok=%v err=%v want nil,false,nil", v != nil, ok, err)

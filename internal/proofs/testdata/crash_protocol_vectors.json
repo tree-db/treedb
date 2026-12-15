@@ -1486,8 +1486,6 @@
           3,
           4
         ],
-        "relaxed_acks": [],
-        "reused_pages": [],
         "stable_resources": [
           5
         ],
@@ -1505,7 +1503,6 @@
           "slot_id": 1,
           "valid": true
         },
-        "volatile_resources": [],
         "wal_frames": [
           {
             "durable": true,
@@ -1555,8 +1552,6 @@
         "durable_acks": [
           1
         ],
-        "relaxed_acks": [],
-        "reused_pages": [],
         "stable_resources": [
           1
         ],
@@ -1577,7 +1572,6 @@
         "volatile_resources": [
           2
         ],
-        "wal_frames": [],
         "writeback_variant": "synced-only"
       },
       "expected": {
@@ -1615,8 +1609,6 @@
         "durable_acks": [
           1
         ],
-        "relaxed_acks": [],
-        "reused_pages": [],
         "stable_resources": [
           1
         ],
@@ -1637,7 +1629,6 @@
         "volatile_resources": [
           2
         ],
-        "wal_frames": [],
         "writeback_variant": "full-writeback"
       },
       "expected": {
@@ -1650,6 +1641,258 @@
             "kind": "accepted",
             "replayed_lsns": [],
             "slot_id": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "crashcut_data_without_namespace_keeps_stable_commit1",
+      "op": "eval_crash_cut",
+      "input": {
+        "dirty_slot_a": {
+          "applied_command_lsn": 1,
+          "commit_seq": 1,
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
+        },
+        "dirty_slot_b": {
+          "applied_command_lsn": 2,
+          "commit_seq": 2,
+          "durable_seq": 2,
+          "slot_id": 1,
+          "valid": true
+        },
+        "durable_acks": [
+          1
+        ],
+        "stable_resources": [
+          1,
+          2
+        ],
+        "stable_slot_a": {
+          "applied_command_lsn": 1,
+          "commit_seq": 1,
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
+        },
+        "stable_slot_b": {
+          "applied_command_lsn": 0,
+          "commit_seq": 0,
+          "durable_seq": 0,
+          "slot_id": 1,
+          "valid": false
+        },
+        "volatile_resources": [
+          2
+        ],
+        "writeback_variant": "data-without-namespace"
+      },
+      "expected": {
+        "normalized_writeback": "data-without-namespace",
+        "outcomes": [
+          {
+            "applied_command_lsn": 1,
+            "commit_seq": 1,
+            "durable_seq": 1,
+            "kind": "accepted",
+            "replayed_lsns": [],
+            "slot_id": 0
+          },
+          {
+            "kind": "rejected",
+            "reason": "incomplete-dependency-closure"
+          }
+        ]
+      }
+    },
+    {
+      "name": "crashcut_namespace_without_data_keeps_stable_commit1",
+      "op": "eval_crash_cut",
+      "input": {
+        "dirty_slot_a": {
+          "applied_command_lsn": 1,
+          "commit_seq": 1,
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
+        },
+        "dirty_slot_b": {
+          "applied_command_lsn": 2,
+          "commit_seq": 2,
+          "durable_seq": 2,
+          "slot_id": 1,
+          "valid": true
+        },
+        "durable_acks": [
+          1
+        ],
+        "stable_resources": [
+          1,
+          2
+        ],
+        "stable_slot_a": {
+          "applied_command_lsn": 1,
+          "commit_seq": 1,
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
+        },
+        "stable_slot_b": {
+          "applied_command_lsn": 0,
+          "commit_seq": 0,
+          "durable_seq": 0,
+          "slot_id": 1,
+          "valid": false
+        },
+        "volatile_resources": [
+          2
+        ],
+        "writeback_variant": "namespace-without-data"
+      },
+      "expected": {
+        "normalized_writeback": "namespace-without-data",
+        "outcomes": [
+          {
+            "applied_command_lsn": 1,
+            "commit_seq": 1,
+            "durable_seq": 1,
+            "kind": "accepted",
+            "replayed_lsns": [],
+            "slot_id": 0
+          },
+          {
+            "kind": "rejected",
+            "reason": "incomplete-dependency-closure"
+          }
+        ]
+      }
+    },
+    {
+      "name": "crashcut_old_page_reuse_protected_gen1_page9_rejected",
+      "op": "eval_crash_cut",
+      "input": {
+        "dirty_slot_a": {
+          "applied_command_lsn": 1,
+          "commit_seq": 1,
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
+        },
+        "dirty_slot_b": {
+          "applied_command_lsn": 0,
+          "commit_seq": 0,
+          "durable_seq": 0,
+          "slot_id": 1,
+          "valid": false
+        },
+        "live_pages_by_gen": [
+          {
+            "gen": 1,
+            "pages": [
+              9
+            ]
+          }
+        ],
+        "reused_pages": [
+          9
+        ],
+        "stable_resources": [
+          1
+        ],
+        "stable_slot_a": {
+          "applied_command_lsn": 1,
+          "commit_seq": 1,
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
+        },
+        "stable_slot_b": {
+          "applied_command_lsn": 0,
+          "commit_seq": 0,
+          "durable_seq": 0,
+          "slot_id": 1,
+          "valid": false
+        },
+        "writeback_variant": "old-page-reuse"
+      },
+      "expected": {
+        "normalized_writeback": "old-page-reuse",
+        "outcomes": [
+          {
+            "kind": "rejected",
+            "reason": "recoverable-page-reused"
+          },
+          {
+            "applied_command_lsn": 1,
+            "commit_seq": 1,
+            "durable_seq": 1,
+            "kind": "accepted",
+            "replayed_lsns": [],
+            "slot_id": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "crashcut_old_page_reuse_unprotected_page9_accepted",
+      "op": "eval_crash_cut",
+      "input": {
+        "dirty_slot_a": {
+          "applied_command_lsn": 1,
+          "commit_seq": 1,
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
+        },
+        "dirty_slot_b": {
+          "applied_command_lsn": 0,
+          "commit_seq": 0,
+          "durable_seq": 0,
+          "slot_id": 1,
+          "valid": false
+        },
+        "live_pages_by_gen": [
+          {
+            "gen": 1,
+            "pages": [
+              10
+            ]
+          }
+        ],
+        "reused_pages": [
+          9
+        ],
+        "stable_resources": [
+          1
+        ],
+        "stable_slot_a": {
+          "applied_command_lsn": 1,
+          "commit_seq": 1,
+          "durable_seq": 1,
+          "slot_id": 0,
+          "valid": true
+        },
+        "stable_slot_b": {
+          "applied_command_lsn": 0,
+          "commit_seq": 0,
+          "durable_seq": 0,
+          "slot_id": 1,
+          "valid": false
+        },
+        "writeback_variant": "old-page-reuse"
+      },
+      "expected": {
+        "normalized_writeback": "old-page-reuse",
+        "outcomes": [
+          {
+            "applied_command_lsn": 1,
+            "commit_seq": 1,
+            "durable_seq": 1,
+            "kind": "accepted",
+            "replayed_lsns": [],
+            "slot_id": 0
           }
         ]
       }

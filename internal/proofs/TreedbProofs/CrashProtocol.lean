@@ -215,37 +215,46 @@ structure ProtocolEvent where
   resource : String := ""
   deriving DecidableEq, Repr
 
-private def addUniqueStr (xs : List String) (s : String) : List String :=
-  if xs.contains s then xs else s :: xs
+private def removeOneStr (target : String) : List String → Option (List String)
+  | [] => none
+  | x :: xs =>
+    if x == target then some xs
+    else
+      match removeOneStr target xs with
+      | none => none
+      | some rest => some (x :: rest)
 
-/-- Per-round resource-scoped fence ordering predicate: whenever a publication
-    round emits `beforeIndexDataSync` or `beforeDependencyFileSync:<res>`, the
-    matching `afterIndexDataSync` and `afterDependencyFileSync:<res>` for EVERY
-    pending resource `<res>` must precede `beforeMetaWrite` / `afterMetaWrite`. -/
-def protocolEventsWellOrderedLoop (indexSyncPending : Bool) (pendingDeps : List String) :
+/-- Per-round counting resource-scoped fence ordering predicate:
+    - Each `beforeIndexDataSync` increments `pendingIndexSyncs` and each
+      `afterIndexDataSync` decrements it (failing closed on underflow).
+    - Each `beforeDependencyFileSync:<res>` pushes `<res>` onto `pendingDeps`
+      (preserving duplicates) and each `afterDependencyFileSync:<res>` removes
+      exactly one matching `<res>` (failing closed if none is pending).
+    - `beforeMetaWrite`, `afterMetaWrite`, and round-closing `afterMetaSync`
+      all require `pendingIndexSyncs == 0 && pendingDeps.isEmpty`.
+    - Crash-truncated final rounds that end before meta write/sync remain valid. -/
+def protocolEventsWellOrderedLoop (pendingIndexSyncs : Nat) (pendingDeps : List String) :
     List ProtocolEvent → Bool
   | [] => true
   | ev :: rest =>
     match ev.step with
-    | .beforeIndexDataSync      => protocolEventsWellOrderedLoop true pendingDeps rest
-    | .afterIndexDataSync       => protocolEventsWellOrderedLoop false pendingDeps rest
+    | .beforeIndexDataSync      => protocolEventsWellOrderedLoop (pendingIndexSyncs + 1) pendingDeps rest
+    | .afterIndexDataSync       =>
+      if pendingIndexSyncs == 0 then false
+      else protocolEventsWellOrderedLoop (pendingIndexSyncs - 1) pendingDeps rest
     | .beforeDependencyFileSync =>
-      protocolEventsWellOrderedLoop indexSyncPending (addUniqueStr pendingDeps ev.resource) rest
+      protocolEventsWellOrderedLoop pendingIndexSyncs (ev.resource :: pendingDeps) rest
     | .afterDependencyFileSync  =>
-      protocolEventsWellOrderedLoop indexSyncPending (pendingDeps.filter (fun r => r != ev.resource)) rest
-    | .beforeMetaWrite          =>
-      if indexSyncPending || !pendingDeps.isEmpty then false
-      else protocolEventsWellOrderedLoop false [] rest
-    | .afterMetaWrite           =>
-      if indexSyncPending || !pendingDeps.isEmpty then false
-      else protocolEventsWellOrderedLoop false [] rest
-    | _                         => protocolEventsWellOrderedLoop indexSyncPending pendingDeps rest
+      match removeOneStr ev.resource pendingDeps with
+      | none => false
+      | some remaining => protocolEventsWellOrderedLoop pendingIndexSyncs remaining rest
+    | .beforeMetaWrite | .afterMetaWrite | .afterMetaSync =>
+      if pendingIndexSyncs != 0 || !pendingDeps.isEmpty then false
+      else protocolEventsWellOrderedLoop 0 [] rest
+    | _                         => protocolEventsWellOrderedLoop pendingIndexSyncs pendingDeps rest
 
 def ProtocolEventsWellOrdered (events : List ProtocolEvent) : Bool :=
-  protocolEventsWellOrderedLoop false [] events
-
-def ProtocolWellOrdered (steps : List ProtocolStep) : Bool :=
-  ProtocolEventsWellOrdered (steps.map fun s => { step := s, resource := "" })
+  protocolEventsWellOrderedLoop 0 [] events
 
 /-- Returns `true` if `page` is live in any recoverable generation present in
     either the stable or dirty capsule slot pair. -/
@@ -263,8 +272,8 @@ def isProtectedLivePage (st : DiskState) (page : Nat) : Bool :=
 def hasPageReuseViolation (st : DiskState) : Bool :=
   st.reusedPages.any (isProtectedLivePage st)
 
-def verifyProtocolSafety (steps : List ProtocolStep) (st : DiskState) : Bool :=
-  ProtocolWellOrdered steps && !hasPageReuseViolation st
+def verifyProtocolSafety (events : List ProtocolEvent) (st : DiskState) : Bool :=
+  ProtocolEventsWellOrdered events && !hasPageReuseViolation st
 
 /-- A candidate primary capsule slot is dependency-complete under `wb` iff it is
     valid and its generation's resource closure is present in `stableResources`
@@ -279,11 +288,17 @@ def filterSlotForWriteback (st : DiskState) (wb : CrashWriteback) (c : ProtocolC
   { c with slot := { c.slot with valid := slotResourcesAvailable st wb c } }
 
 /-- Select the stable vs dirty slot image exposed by `wb`, matching
-    `internal/powerlossoracle/variant.go:201-210, 251-259`. -/
+    `internal/powerlossoracle/variant.go:201-258`:
+    `syncedOnly`, `dataWithoutNamespace`, `namespaceWithoutData`, and
+    `oldPageReuse` never promote `TargetMeta` and therefore expose the stable
+    slot pair, whereas `targetMetaOnly`, `oneMissingDependency`, `fullWriteback`,
+    and `tornFormat` expose the dirty slot pair (gated by `filterSlotForWriteback`). -/
 def effectiveSlotPair (st : DiskState) (wb : CrashWriteback) : ProtocolCapsule × ProtocolCapsule :=
   match wb with
-  | .syncedOnly | .oldPageReuse => (st.stableSlotA, st.stableSlotB)
-  | _                           => (st.dirtySlotA, st.dirtySlotB)
+  | .syncedOnly | .dataWithoutNamespace | .namespaceWithoutData | .oldPageReuse =>
+    (st.stableSlotA, st.stableSlotB)
+  | .targetMetaOnly | .oneMissingDependency | .fullWriteback | .tornFormat =>
+    (st.dirtySlotA, st.dirtySlotB)
 
 /-- Compose `selectProtocolCapsule` (V6 capsule selection) and `classifyV2Frames`
     (`CommandWAL`) using `chosen.appliedCommandLSN` (NOT `chosen.slot.durableSeq`),
@@ -795,14 +810,15 @@ theorem crash_cut_relaxed_loss_is_suffix_only
   exact hCov a (by omega) (by omega)
 
 /-- Theorem 4 (Fail-Closed Rejection of Early Meta Write or Page Reuse Violation):
-    If a publication round violates `ProtocolWellOrdered` (e.g., meta write
-    before index/dependency sync completes) OR `DiskState` exhibits a
+    If a resource-labeled publication round violates `ProtocolEventsWellOrdered`
+    (e.g., meta write or meta sync before index/dependency sync completes, or
+    cross-resource/duplicate sync mismatch) OR `DiskState` exhibits a
     recoverable live-page reuse violation (`hasPageReuseViolation st = true`),
-    then `verifyProtocolSafety steps st` fails closed (`false`). -/
+    then `verifyProtocolSafety events st` fails closed (`false`). -/
 theorem crash_protocol_rejects_early_meta_or_reuse_violation
-    (steps : List ProtocolStep) (st : DiskState)
-    (hViol : ProtocolWellOrdered steps = false ∨ hasPageReuseViolation st = true) :
-    verifyProtocolSafety steps st = false := by
+    (events : List ProtocolEvent) (st : DiskState)
+    (hViol : ProtocolEventsWellOrdered events = false ∨ hasPageReuseViolation st = true) :
+    verifyProtocolSafety events st = false := by
   unfold verifyProtocolSafety
   rcases hViol with hOrder | hReuse
   · simp [hOrder]
@@ -1062,38 +1078,67 @@ private def extractCutEventFromTrace (ev : String) : Option ProtocolEvent :=
   else
     none
 
-/-- Partition `operation_trace.json` `events` into individual publication rounds
-    bounded by `replay-window:` and `cut:after-meta-sync:` markers while
-    preserving the resource suffix on every cut event. -/
-private def partitionEventRounds (events : List String) : List (List ProtocolEvent) :=
+/-- Return the events inside the active replay window: all events when
+    `replayWindow` is empty, or strictly the suffix following the unique
+    `"replay-window:" ++ replayWindow` marker (matching `replayWindowCutCount`
+    in `internal/powerlosscert/bundle.go:440-470`, so concurrent pre-window
+    multi-DB setup history does not trigger false fence-order positives). -/
+private def activeWindowEvents (events : List String) (replayWindow : String) : List String :=
+  if replayWindow.isEmpty then events
+  else
+    let marker := s!"replay-window:{replayWindow}"
+    let rec dropUntilMarker : List String → List String
+      | [] => []
+      | ev :: rest =>
+        if ev == marker then rest
+        else dropUntilMarker rest
+    dropUntilMarker events
+
+/-- Partition the active replay-window `operation_trace.json` `events` into
+    individual publication rounds bounded by `cut:after-meta-sync:` markers
+    while preserving the resource suffix on every cut event. -/
+private def partitionEventRounds (events : List String) (replayWindow : String) : List (List ProtocolEvent) :=
+  let windowEvents := activeWindowEvents events replayWindow
   let (rounds, cur) :=
-    events.foldl (fun (acc : List (List ProtocolEvent) × List ProtocolEvent) ev =>
+    windowEvents.foldl (fun (acc : List (List ProtocolEvent) × List ProtocolEvent) ev =>
       let (done, current) := acc
-      if ev.startsWith "replay-window:" then
-        if current.isEmpty then (done, [])
-        else (done ++ [current.reverse], [])
-      else
-        match extractCutEventFromTrace ev with
-        | none => (done, current)
-        | some pe =>
-          let current' := pe :: current
-          if pe.step == .afterMetaSync then
-            (done ++ [current'.reverse], [])
-          else
-            (done, current')) ([], [])
+      match extractCutEventFromTrace ev with
+      | none => (done, current)
+      | some pe =>
+        let current' := pe :: current
+        if pe.step == .afterMetaSync then
+          (done ++ [current'.reverse], [])
+        else
+          (done, current')) ([], [])
   if cur.isEmpty then rounds else rounds ++ [cur.reverse]
 
 private def checkRoundsWellOrdered (rounds : List (List ProtocolEvent)) : Bool :=
   rounds.all ProtocolEventsWellOrdered
 
-/-- Parse `cut/<name>/<cut-point>/<occ>` (matching `powerlosscert.parseCutAddress`). -/
+/-- Parse exact 4-component `cut/<name>/<cut-point>/<occ>` (matching
+    `internal/powerlosscert/bundle.go:730-743`). Rejects extra `/` segments,
+    empty `<name>` or `<cut-point>`, and non-decimal `<occ>`. -/
 private def parseCutIDAddress (cutID : String) : Option (String × Nat) :=
   match cutID.splitOn "/" with
-  | "cut" :: _ :: cutPoint :: occStr :: _ =>
-    match occStr.toNat? with
-    | some occ => some (cutPoint, occ)
-    | none => none
+  | ["cut", name, cutPoint, occStr] =>
+    if name.isEmpty || cutPoint.isEmpty || occStr.isEmpty then none
+    else if !occStr.data.all Char.isDigit then none
+    else
+      match occStr.toNat? with
+      | some occ => some (cutPoint, occ)
+      | none => none
   | _ => none
+
+/-- Strict `expected_outcome` grammar matching `internal/powerlosscert/manifest.go:525-532`:
+    returns `some false` for `"accepted:<non-empty>"`, `some true` for
+    `"rejected:<non-empty>"`, and `none` otherwise. -/
+private def parseExpectedOutcomeClass (outcome : String) : Option Bool :=
+  if outcome.startsWith "accepted:" && outcome.length > "accepted:".length then
+    some false
+  else if outcome.startsWith "rejected:" && outcome.length > "rejected:".length then
+    some true
+  else
+    none
 
 /-- Exact port of `internal/powerlosscert/bundle.go:replayWindowCutCount`.
     Returns `.ok count` or `.error (violation, detail)`. -/
@@ -1370,8 +1415,22 @@ private def renderCrashOutcome (o : CrashOutcome) : Json :=
       ("replayed_lsns", .arr (replayed.map fun p => .num (Int.ofNat p.1)))
     ]
 
+private def parseLivePagesByGenEntry (j : Json) : Except String (Nat × List Nat) := do
+  let fields ← requireObj "live_pages_by_gen entry" j
+  let gen ← parseOptUint64 fields "gen"
+  let pages ← parseNatList fields "pages"
+  return (gen, pages)
+
+private def parseLivePagesByGen (fields : List (String × Json)) (key : String) :
+    Except String (List (Nat × List Nat)) :=
+  match findField fields key with
+  | none | some .null => .ok []
+  | some (.arr xs) => xs.mapM parseLivePagesByGenEntry
+  | some _ => .error s!"expected array for '{key}'"
+
 /-- Evaluates the formal `allowedCrashOutcomes` state machine directly over
-    separate stable/dirty slots and `appliedCommandLSN` vs `durableSeq`. -/
+    separate stable/dirty slots, `appliedCommandLSN` vs `durableSeq`, and
+    per-generation `live_pages_by_gen`. -/
 private def handleEvalCrashCut (payload : Json) : Except String Json := do
   let fields ← requireObj "eval_crash_cut payload" payload
   let wbRaw ← parseOptStr fields "writeback_variant"
@@ -1399,6 +1458,7 @@ private def handleEvalCrashCut (payload : Json) : Except String Json := do
     | none => .error "missing required field 'dirty_slot_b'"
   let durableAcks ← parseNatList fields "durable_acks"
   let relaxedAcks ← parseNatList fields "relaxed_acks"
+  let livePagesByGen ← parseLivePagesByGen fields "live_pages_by_gen"
   let reusedPages ← parseNatList fields "reused_pages"
   let walFrames ←
     match findField fields "wal_frames" with
@@ -1414,7 +1474,7 @@ private def handleEvalCrashCut (payload : Json) : Except String Json := do
     dirtySlotB := dirtyB
     durableAcks := durableAcks
     relaxedAcks := relaxedAcks
-    livePagesByGen := []
+    livePagesByGen := livePagesByGen
     reusedPages := reusedPages
     walFrames := walFrames
   }
@@ -1472,7 +1532,7 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
   let appliedLSN ← parseOptUint64 recFields "applied_lsn"
   let selectedSlot ← parseOptUint64 recFields "selected_slot"
   let durableRootCommitSeq ← parseOptUint64 recFields "durable_root_commit_seq"
-  let _durableRootDurableSeq ← parseOptUint64 recFields "durable_root_durable_seq"
+  let durableRootDurableSeq ← parseOptUint64 recFields "durable_root_durable_seq"
   let slot0Seq ← parseOptUint64 recFields "slot0_commit_seq"
   let slot1Seq ← parseOptUint64 recFields "slot1_commit_seq"
   let durableWALLSN ← parseOptUint64 recFields "durable_wal_lsn"
@@ -1513,58 +1573,67 @@ private def handleCheckObservedEvidence (payload : Json) : Except String Json :=
               else
                 none
 
-  -- 2. Resource-scoped per-round fence ordering
-  let rounds := partitionEventRounds events
+  -- 2. Resource-scoped per-round fence ordering (scoped to active replay window)
+  let rounds := partitionEventRounds events observedReplayWindow
   let fenceOK := checkRoundsWellOrdered rounds
 
   -- 3. Recovery contract & independent capsule/WAL verification
-  let expectRejected := expectedOutcome.startsWith "rejected:"
   let (slotOK, slotViolation, slotDetail) : (Bool × String × String) :=
-    if expectRejected != expRejected then
-      (false, "expected-outcome-contract-mismatch", s!"expected_outcome='{expectedOutcome}' disagrees with expected_recovery.rejected={expRejected}")
-    else if rejected then
-      if !expectRejected then
-        (false, "unexpected-rejection", "accepted expectation was rejected")
-      else if commitSeq != 0 || appliedLSN != 0 then
-        (false, "rejected-nonzero-state", "rejected recovery reported non-zero commit_seq or applied_lsn")
-      else if expCommitSeq != 0 || expAppliedLSN != 0 then
-        (false, "expected-rejected-nonzero-state", "expected_recovery for rejected outcome has non-zero commit_seq or applied_lsn")
-      else if obsErrType.isEmpty then
-        (false, "rejection-error-type-missing", "rejected recovery missing observed error_type")
-      else if obsErrType != expErrType then
-        (false, "rejection-error-type-mismatch", s!"observed error_type='{obsErrType}' want='{expErrType}'")
-      else if !expectedTypedError.isEmpty && expectedTypedError != "none" && obsErrType != expectedTypedError then
-        (false, "rejection-error-type-mismatch", s!"observed error_type='{obsErrType}' want expected_typed_error='{expectedTypedError}'")
+    match parseExpectedOutcomeClass expectedOutcome with
+    | none =>
+      (false, "expected-outcome-invalid", s!"expected_outcome='{expectedOutcome}' must be 'accepted:<detail>' or 'rejected:<detail>'")
+    | some expectRejected =>
+      if expectRejected != expRejected then
+        (false, "expected-outcome-contract-mismatch", s!"expected_outcome='{expectedOutcome}' disagrees with expected_recovery.rejected={expRejected}")
+      else if expectRejected && (expectedTypedError.isEmpty || expectedTypedError == "none" || expErrType != expectedTypedError) then
+        (false, "expected-typed-error-contract-mismatch", s!"rejected contract requires non-empty non-none expected_typed_error=='{expectedTypedError}' matching expected_recovery.error_type=='{expErrType}'")
+      else if !expectRejected && (expectedTypedError != "none" || !expErrType.isEmpty) then
+        (false, "expected-typed-error-on-accepted", s!"accepted contract requires expected_typed_error='none' (got '{expectedTypedError}') and empty expected_recovery.error_type (got '{expErrType}')")
+      else if rejected then
+        if !expectRejected then
+          (false, "unexpected-rejection", "accepted expectation was rejected")
+        else if commitSeq != 0 || appliedLSN != 0 then
+          (false, "rejected-nonzero-state", "rejected recovery reported non-zero commit_seq or applied_lsn")
+        else if expCommitSeq != 0 || expAppliedLSN != 0 then
+          (false, "expected-rejected-nonzero-state", "expected_recovery for rejected outcome has non-zero commit_seq or applied_lsn")
+        else if obsErrType.isEmpty then
+          (false, "rejection-error-type-missing", "rejected recovery missing observed error_type")
+        else if obsErrType != expectedTypedError then
+          (false, "rejection-error-type-mismatch", s!"observed error_type='{obsErrType}' want='{expectedTypedError}'")
+        else
+          (true, "", "")
       else
-        (true, "", "")
-    else
-      if expectRejected then
-        (false, "expected-rejection-not-observed", "expected rejected outcome but recovery succeeded")
-      else if !obsErrType.isEmpty then
-        (false, "unexpected-error-type-on-accepted", s!"accepted recovery reported non-empty error_type='{obsErrType}'")
-      else if !expectedTypedError.isEmpty && expectedTypedError != "none" then
-        (false, "expected-typed-error-on-accepted", s!"accepted recovery expected_typed_error='{expectedTypedError}'")
-      else
-        let slot0 : CapsuleSlot := { slotId := 0, valid := slot0Seq != 0, commitSeq := slot0Seq, durableSeq := slot0Seq }
-        let slot1 : CapsuleSlot := { slotId := 1, valid := slot1Seq != 0, commitSeq := slot1Seq, durableSeq := slot1Seq }
-        match selectCapsule slot0 slot1 with
-        | none =>
-          (false, "capsule-selection-failed", s!"selectCapsule returned none for slot0={slot0Seq} slot1={slot1Seq}")
-        | some chosen =>
-          if chosen.slotId != selectedSlot then
-            (false, "selected-slot-mismatch", s!"selected_slot={selectedSlot} want={chosen.slotId} (slot0={slot0Seq} slot1={slot1Seq})")
-          else if chosen.commitSeq != durableRootCommitSeq then
-            (false, "durable-root-commit-seq-mismatch", s!"durable_root.commit_seq={durableRootCommitSeq} want={chosen.commitSeq}")
-          else if commitSeq < durableRootCommitSeq then
-            (false, "commit-seq-behind-durable-root", s!"commit_seq={commitSeq} < durable_root.commit_seq={durableRootCommitSeq}")
-          else if walEnabled && appliedLSN < durableWALLSN then
-            (false, "applied-lsn-behind-durable-wal", s!"applied_lsn={appliedLSN} < durable_wal_lsn={durableWALLSN}")
-          else if commitSeq != expCommitSeq then
-            (false, "commit-seq-contract-mismatch", s!"commit_seq={commitSeq} want expected_recovery.commit_seq={expCommitSeq}")
-          else if appliedLSN != expAppliedLSN then
-            (false, "applied-lsn-contract-mismatch", s!"applied_lsn={appliedLSN} want expected_recovery.applied_lsn={expAppliedLSN}")
-          else
-            (true, "", "")
+        if expectRejected then
+          (false, "expected-rejection-not-observed", "expected rejected outcome but recovery succeeded")
+        else if !obsErrType.isEmpty then
+          (false, "unexpected-error-type-on-accepted", s!"accepted recovery reported non-empty error_type='{obsErrType}'")
+        else if durableRootDurableSeq == 0 || durableRootDurableSeq > durableRootCommitSeq then
+          (false, "durable-root-durable-seq-invalid", s!"durable_root.durable_seq={durableRootDurableSeq} must satisfy 1 <= durable_seq <= durable_root.commit_seq ({durableRootCommitSeq})")
+        else
+          let slot0Dur := if selectedSlot == 0 then durableRootDurableSeq else slot0Seq
+          let slot1Dur := if selectedSlot == 1 then durableRootDurableSeq else slot1Seq
+          let slot0 : CapsuleSlot := { slotId := 0, valid := slot0Seq != 0, commitSeq := slot0Seq, durableSeq := slot0Dur }
+          let slot1 : CapsuleSlot := { slotId := 1, valid := slot1Seq != 0, commitSeq := slot1Seq, durableSeq := slot1Dur }
+          match selectCapsule slot0 slot1 with
+          | none =>
+            (false, "capsule-selection-failed", s!"selectCapsule returned none for slot0={slot0Seq} slot1={slot1Seq}")
+          | some chosen =>
+            if chosen.slotId != selectedSlot then
+              (false, "selected-slot-mismatch", s!"selected_slot={selectedSlot} want={chosen.slotId} (slot0={slot0Seq} slot1={slot1Seq})")
+            else if chosen.commitSeq != durableRootCommitSeq then
+              (false, "durable-root-commit-seq-mismatch", s!"durable_root.commit_seq={durableRootCommitSeq} want={chosen.commitSeq}")
+            else if chosen.durableSeq != durableRootDurableSeq then
+              (false, "durable-root-durable-seq-invalid", s!"chosen.durable_seq={chosen.durableSeq} want={durableRootDurableSeq}")
+            else if commitSeq < durableRootCommitSeq then
+              (false, "commit-seq-behind-durable-root", s!"commit_seq={commitSeq} < durable_root.commit_seq={durableRootCommitSeq}")
+            else if walEnabled && appliedLSN < durableWALLSN then
+              (false, "applied-lsn-behind-durable-wal", s!"applied_lsn={appliedLSN} < durable_wal_lsn={durableWALLSN}")
+            else if commitSeq != expCommitSeq then
+              (false, "commit-seq-contract-mismatch", s!"commit_seq={commitSeq} want expected_recovery.commit_seq={expCommitSeq}")
+            else if appliedLSN != expAppliedLSN then
+              (false, "applied-lsn-contract-mismatch", s!"applied_lsn={appliedLSN} want expected_recovery.applied_lsn={expAppliedLSN}")
+            else
+              (true, "", "")
 
   let (finalValid, finalViolation, finalDetail) :=
     match traceErr with

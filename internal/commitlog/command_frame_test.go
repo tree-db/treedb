@@ -2979,3 +2979,112 @@ func TestRawKVBatchPayloadBuilderDetachRetainedValueByteBuffersThenPrepareForReu
 		}
 	})
 }
+
+func TestRawKVBatchPayloadBuilderResetReusesPooledRevisionOffsetsWithoutOpHint(t *testing.T) {
+	var b RawKVBatchPayloadBuilder
+	if err := b.ResetWithHint(0, 0); err != nil {
+		t.Fatalf("ResetWithHint: %v", err)
+	}
+	if err := b.EnableEntryRevisions(); err != nil {
+		t.Fatalf("EnableEntryRevisions: %v", err)
+	}
+	const ops = rawKVRevisionOffsetInlineCap + 64
+	for i := 0; i < ops; i++ {
+		if _, err := b.AppendDelete([]byte("k")); err != nil {
+			t.Fatalf("AppendDelete %d: %v", i, err)
+		}
+	}
+	origCap := cap(b.revisionOffsets)
+	if origCap <= rawKVRevisionOffsetInlineCap {
+		t.Fatalf("expected heap revisionOffsets cap > %d, got %d", rawKVRevisionOffsetInlineCap, origCap)
+	}
+	origBacking := &b.revisionOffsets[:1][0]
+
+	if kept := b.PrepareForReuse(4 << 20); !kept {
+		t.Fatal("PrepareForReuse returned false")
+	}
+	if err := b.ResetWithHint(0, 0); err != nil {
+		t.Fatalf("second ResetWithHint(0, 0): %v", err)
+	}
+	if err := b.EnableEntryRevisions(); err != nil {
+		t.Fatalf("second EnableEntryRevisions: %v", err)
+	}
+	if cap(b.revisionOffsets) != origCap {
+		t.Fatalf("revisionOffsets cap=%d after ResetWithHint(0,0)+EnableEntryRevisions, want %d", cap(b.revisionOffsets), origCap)
+	}
+	if &b.revisionOffsets[:1][0] != origBacking {
+		t.Fatal("revisionOffsets did not reuse pooled heap backing array when opHint=0")
+	}
+}
+
+func TestRawKVBatchPayloadBuilderExceedsRetainedCapMatchesExact(t *testing.T) {
+	checkSet := func(t *testing.T, label string, b *RawKVBatchPayloadBuilder, key, val []byte, caps []int) {
+		t.Helper()
+		wantCap, wantErr := b.RetainedCapAfterAppendSet(key, val)
+		for _, softCap := range caps {
+			got, err := b.ExceedsRetainedCapAfterAppendSet(key, val, softCap)
+			if (err != nil) != (wantErr != nil) {
+				t.Fatalf("%s softCap=%d: err=%v wantErr=%v", label, softCap, err, wantErr)
+			}
+			if wantErr == nil && got != (wantCap > softCap) {
+				t.Fatalf("%s softCap=%d: got=%v want=%v (retainedCap=%d)", label, softCap, got, wantCap > softCap, wantCap)
+			}
+		}
+	}
+	checkDel := func(t *testing.T, label string, b *RawKVBatchPayloadBuilder, key []byte, caps []int) {
+		t.Helper()
+		wantCap, wantErr := b.RetainedCapAfterAppendDelete(key)
+		for _, softCap := range caps {
+			got, err := b.ExceedsRetainedCapAfterAppendDelete(key, softCap)
+			if (err != nil) != (wantErr != nil) {
+				t.Fatalf("%s softCap=%d: err=%v wantErr=%v", label, softCap, err, wantErr)
+			}
+			if wantErr == nil && got != (wantCap > softCap) {
+				t.Fatalf("%s softCap=%d: got=%v want=%v (retainedCap=%d)", label, softCap, got, wantCap > softCap, wantCap)
+			}
+		}
+	}
+
+	// Nil builder and nil key/value.
+	var nilBuilder *RawKVBatchPayloadBuilder
+	checkSet(t, "nil-builder", nilBuilder, []byte("k"), []byte("v"), []int{-1, 0, 1})
+	checkDel(t, "nil-builder", nilBuilder, []byte("k"), []int{-1, 0, 1})
+
+	// Revision-enabled steady-state non-growing fast path (inline and heap revisionOffsets).
+	var b RawKVBatchPayloadBuilder
+	if err := b.ResetWithHint(128, 128*64); err != nil {
+		t.Fatalf("ResetWithHint: %v", err)
+	}
+	if err := b.EnableEntryRevisions(); err != nil {
+		t.Fatalf("EnableEntryRevisions: %v", err)
+	}
+	if _, _, err := b.AppendSet([]byte("seed"), []byte("value")); err != nil {
+		t.Fatalf("AppendSet seed: %v", err)
+	}
+	baseCap, err := b.RetainedCapAfterAppendSet([]byte("k"), []byte("v"))
+	if err != nil {
+		t.Fatalf("RetainedCapAfterAppendSet: %v", err)
+	}
+	boundaryCaps := []int{0, baseCap - 1, baseCap, baseCap + 1, 1 << 20}
+	checkSet(t, "rev-fast-path", &b, []byte("k"), []byte("v"), boundaryCaps)
+	checkDel(t, "rev-fast-path-del", &b, []byte("k"), boundaryCaps)
+	checkSet(t, "rev-nil-key", &b, nil, []byte("v"), boundaryCaps)
+	checkSet(t, "rev-nil-val", &b, []byte("k"), nil, boundaryCaps)
+	checkDel(t, "rev-nil-del-key", &b, nil, boundaryCaps)
+	// Growth fallback path (payload larger than remaining capacity).
+	bigVal := make([]byte, cap(b.payload)+256)
+	checkSet(t, "rev-growth", &b, []byte("k"), bigVal, []int{baseCap, cap(b.payload) * 2, 1 << 20})
+
+	// Compact-zero mode fallback path.
+	var cz RawKVBatchPayloadBuilder
+	if err := cz.ResetWithHint(8, 8*64); err != nil {
+		t.Fatalf("cz ResetWithHint: %v", err)
+	}
+	zeroVal := make([]byte, 64)
+	if _, _, err := cz.AppendSet([]byte("z1"), zeroVal); err != nil {
+		t.Fatalf("cz AppendSet: %v", err)
+	}
+	checkSet(t, "compact-zero-stay", &cz, []byte("z2"), zeroVal, []int{0, 128, 1024, 1 << 20})
+	checkSet(t, "compact-zero-expand", &cz, []byte("z3"), []byte("non-zero"), []int{0, 128, 1024, 1 << 20})
+	checkDel(t, "compact-zero-del", &cz, []byte("z4"), []int{0, 128, 1024, 1 << 20})
+}

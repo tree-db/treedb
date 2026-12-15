@@ -368,6 +368,10 @@ func (b *RawKVBatchPayloadBuilder) resetRevisionOffsetsForHint() {
 		b.revisionOffsets = b.revisionOffsets[:0]
 		return
 	}
+	if cap(b.revisionOffsets) > rawKVRevisionOffsetInlineCap {
+		b.revisionOffsets = b.revisionOffsets[:0]
+		return
+	}
 	b.revisionOffsets = b.revisionOffsetInline[:0]
 }
 
@@ -715,6 +719,72 @@ func (b *RawKVBatchPayloadBuilder) RetainedCapAfterAppendSet(key, value []byte) 
 		return 0, err
 	}
 	return b.retainedPayloadBufferCap(payloadCap, cap(b.zeroPayload), cap(b.zeroSetValueView), revisionOffsetBytes)
+}
+
+// ExceedsRetainedCapAfterAppendSet reports whether appending a Set(key, value)
+// would cause retained builder capacity to exceed softCap, avoiding growth and
+// revision-offset sizing math on the steady-state non-growing fast path.
+func (b *RawKVBatchPayloadBuilder) ExceedsRetainedCapAfterAppendSet(key, value []byte, softCap int) (bool, error) {
+	if b == nil {
+		return 0 > softCap, nil
+	}
+	if !b.zeroSetCompactOnly && b.payload != nil && key != nil && value != nil &&
+		!commandFrameIntExceedsUint32(b.count+1) && !commandFrameIntExceedsUint32(len(key)) && !commandFrameIntExceedsUint32(len(value)) {
+		needed := rawKVOperationHeaderSize(b.entryRevisions) + len(key) + len(value)
+		if needed >= 0 && needed <= cap(b.payload)-len(b.payload) && !commandFrameIntExceedsUint32(len(b.payload)+needed) && (!b.entryRevisions || len(b.revisionOffsets) < cap(b.revisionOffsets)) {
+			revBytes := 0
+			if b.entryRevisions && cap(b.revisionOffsets) > rawKVRevisionOffsetInlineCap {
+				maxInt := int(^uint(0) >> 1)
+				if cap(b.revisionOffsets) > maxInt/4 {
+					return false, ErrRecordTooLarge
+				}
+				revBytes = cap(b.revisionOffsets) * 4
+			}
+			retainedCap, err := b.retainedPayloadBufferCap(cap(b.payload), cap(b.zeroPayload), cap(b.zeroSetValueView), revBytes)
+			if err != nil {
+				return false, err
+			}
+			return retainedCap > softCap, nil
+		}
+	}
+	retainedCap, err := b.RetainedCapAfterAppendSet(key, value)
+	if err != nil {
+		return false, err
+	}
+	return retainedCap > softCap, nil
+}
+
+// ExceedsRetainedCapAfterAppendDelete reports whether appending a Delete(key)
+// would cause retained builder capacity to exceed softCap, avoiding growth and
+// revision-offset sizing math on the steady-state non-growing fast path.
+func (b *RawKVBatchPayloadBuilder) ExceedsRetainedCapAfterAppendDelete(key []byte, softCap int) (bool, error) {
+	if b == nil {
+		return 0 > softCap, nil
+	}
+	if !b.zeroSetCompactOnly && b.payload != nil && key != nil &&
+		!commandFrameIntExceedsUint32(b.count+1) && !commandFrameIntExceedsUint32(len(key)) {
+		needed := rawKVOperationHeaderSize(b.entryRevisions) + len(key)
+		if needed >= 0 && needed <= cap(b.payload)-len(b.payload) && !commandFrameIntExceedsUint32(len(b.payload)+needed) && (!b.entryRevisions || len(b.revisionOffsets) < cap(b.revisionOffsets)) {
+			revBytes := 0
+			if b.entryRevisions && cap(b.revisionOffsets) > rawKVRevisionOffsetInlineCap {
+				maxInt := int(^uint(0) >> 1)
+				if cap(b.revisionOffsets) > maxInt/4 {
+					return false, ErrRecordTooLarge
+				}
+				revBytes = cap(b.revisionOffsets) * 4
+			}
+			retainedCap, err := b.retainedPayloadBufferCap(cap(b.payload), cap(b.zeroPayload), cap(b.zeroSetValueView), revBytes)
+			if err != nil {
+				return false, err
+			}
+			return retainedCap > softCap, nil
+		}
+	}
+	retainedCap, err := b.RetainedCapAfterAppendDelete(key)
+	if err != nil {
+		return false, err
+	}
+	return retainedCap > softCap, nil
 }
 
 // RetainedCapAfterAppendDelete returns the payload-builder backing capacity

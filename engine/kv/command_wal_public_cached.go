@@ -1149,16 +1149,31 @@ func (b *commandWALPublicBatch) innerDeleteView(key []byte) error {
 }
 
 func (b *commandWALPublicBatch) shouldBypassPayloadAppendSet(key, value []byte, retainReplayViews bool) bool {
-	if !retainReplayViews && b != nil && b.db != nil && b.db.commandWALPayloadShouldBypassForValue(key, value) {
+	if b == nil {
+		return false
+	}
+	if !retainReplayViews && b.db != nil && b.db.commandWALPayloadShouldBypassForValue(key, value) {
 		return true
 	}
-	retainedCap, err := b.payload.RetainedCapAfterAppendSet(key, value)
-	return b.shouldBypassPayloadAppendRetainedCap(retainedCap, err, retainReplayViews)
+	if retainReplayViews || b.payloadSoftCapBytes <= 0 {
+		return false
+	}
+	if b.payloadBypass {
+		return true
+	}
+	exceeds, err := b.payload.ExceedsRetainedCapAfterAppendSet(key, value, b.payloadSoftCapBytes)
+	return err != nil || exceeds
 }
 
 func (b *commandWALPublicBatch) shouldBypassPayloadAppendDelete(key []byte, retainReplayViews bool) bool {
-	retainedCap, err := b.payload.RetainedCapAfterAppendDelete(key)
-	return b.shouldBypassPayloadAppendRetainedCap(retainedCap, err, retainReplayViews)
+	if b == nil || retainReplayViews || b.payloadSoftCapBytes <= 0 {
+		return false
+	}
+	if b.payloadBypass {
+		return true
+	}
+	exceeds, err := b.payload.ExceedsRetainedCapAfterAppendDelete(key, b.payloadSoftCapBytes)
+	return err != nil || exceeds
 }
 
 func (b *commandWALPublicBatch) shouldBypassPayloadAppendDeleteRange(start, end []byte) bool {

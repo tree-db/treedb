@@ -434,7 +434,7 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 		if info.Size() == 0 {
 			selection = selectWALContainer(f, opts.fixedCapacity, opts.productionMediumPolicy, opts.preferExt4Stream, opts.allowFixedOnAPFS)
 			if selection.fixed {
-				state, loadErr = initializeFixedWALWithOptions(&f, opts.fixedCapacity, nil, true, opts.StoreID, opts.allowFixedOnAPFS)
+				state, loadErr = initializeFixedWALWithStoreID(&f, opts.fixedCapacity, nil, opts.StoreID)
 				if loadErr != nil {
 					_ = f.Close()
 					return nil, loadErr

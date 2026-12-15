@@ -415,6 +415,14 @@ func collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath string) (declared 
 func collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
 	fullMod := "TreedbProofs." + modName
 
+	// 0. Refresh compiled `.olean` for `fullMod` (incremental no-op when unchanged)
+	// so `lake env lean --stdin` importing `fullMod` never reads a stale `.olean`.
+	buildCmd := exec.Command(lakeBin, "build", fullMod)
+	buildCmd.Dir = proofsDir
+	if buildOut, err := buildCmd.CombinedOutput(); err != nil {
+		return nil, nil, fmt.Errorf("lake build %s failed: %w\n%s", fullMod, err, string(buildOut))
+	}
+
 	// 1. Run `lake env lean <leanPath>` to collect authoritative `#print axioms` output.
 	axCmd := exec.Command(lakeBin, "env", "lean", leanPath)
 	axCmd.Dir = proofsDir

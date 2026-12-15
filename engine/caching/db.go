@@ -866,6 +866,7 @@ func maybeTrimEntrySliceLeasesUnderPressure(level poolPressureLevel, sampledAt t
 	maybeDropAppendOnlyEntryPoolsUnderPressure(level)
 	maybeDropAppendOnlyValueArenaPoolsUnderPressure(level)
 	drainAppendOnlyDirectValueArenaStrongFreelist()
+	drainVlogFramePreparerStrongPool()
 	memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
 	memtable.ReleaseQuiescentAppendOnlySortItemPools(0)
 }
@@ -916,6 +917,7 @@ func publishPoolPressureSnapshot(snap poolPressureSnapshot, sampledAt time.Time)
 	}
 	if snap.level != poolPressureNormal {
 		drainAppendOnlyDirectValueArenaStrongFreelist()
+		drainVlogFramePreparerStrongPool()
 		memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
 		memtable.ReleaseQuiescentAppendOnlySortItemPools(0)
 		commitlog.TrimRawKVBatchCompressPools()
@@ -2514,7 +2516,27 @@ func putVlogPreparedFrames(frames []preparedDictFrame) {
 	_ = storeVlogPreparedFrameLease(frames)
 }
 
+const vlogFramePreparerStrongPoolMax = 16
+
+var (
+	vlogFramePreparerStrongMu    sync.Mutex
+	vlogFramePreparerStrongCount atomic.Int32
+	vlogFramePreparerStrong      []*valuelog.FramePreparer
+)
+
 func getVlogFramePreparer() *valuelog.FramePreparer {
+	if vlogFramePreparerStrongCount.Load() > 0 {
+		vlogFramePreparerStrongMu.Lock()
+		if n := len(vlogFramePreparerStrong); n > 0 {
+			preparer := vlogFramePreparerStrong[n-1]
+			vlogFramePreparerStrong[n-1] = nil
+			vlogFramePreparerStrong = vlogFramePreparerStrong[:n-1]
+			vlogFramePreparerStrongCount.Store(int32(len(vlogFramePreparerStrong)))
+			vlogFramePreparerStrongMu.Unlock()
+			return preparer
+		}
+		vlogFramePreparerStrongMu.Unlock()
+	}
 	if v := valueLogFramePreparerPool.Get(); v != nil {
 		if preparer, ok := v.(*valuelog.FramePreparer); ok && preparer != nil {
 			return preparer
@@ -2528,7 +2550,32 @@ func putVlogFramePreparer(preparer *valuelog.FramePreparer) {
 		return
 	}
 	preparer.ResetForReuse()
+	if currentPoolPressureLevel() == poolPressureNormal && vlogFramePreparerStrongCount.Load() < vlogFramePreparerStrongPoolMax {
+		vlogFramePreparerStrongMu.Lock()
+		if len(vlogFramePreparerStrong) < vlogFramePreparerStrongPoolMax {
+			vlogFramePreparerStrong = append(vlogFramePreparerStrong, preparer)
+			vlogFramePreparerStrongCount.Store(int32(len(vlogFramePreparerStrong)))
+			vlogFramePreparerStrongMu.Unlock()
+			return
+		}
+		vlogFramePreparerStrongMu.Unlock()
+	}
 	valueLogFramePreparerPool.Put(preparer)
+}
+
+func drainVlogFramePreparerStrongPool() int {
+	if vlogFramePreparerStrongCount.Load() <= 0 {
+		return 0
+	}
+	vlogFramePreparerStrongMu.Lock()
+	dropped := len(vlogFramePreparerStrong)
+	for i := range vlogFramePreparerStrong {
+		vlogFramePreparerStrong[i] = nil
+	}
+	vlogFramePreparerStrong = nil
+	vlogFramePreparerStrongCount.Store(0)
+	vlogFramePreparerStrongMu.Unlock()
+	return dropped
 }
 
 func getVlogDictPrepareResults(capacity int) chan vlogDictPrepareResult {
@@ -12996,6 +13043,12 @@ func appendOnlyEntryCapacityForBytes(capacity, estimatedBytesPerEntry int) int {
 	return entries
 }
 
+const (
+	appendOnlyEntryStructBytes            = 48
+	appendOnlyEntryPoolRetainMaxEntries   = 1 << 17
+	appendOnlySparseTrimNonCheckpointMult = 8
+)
+
 func appendOnlySparseMutableTrimTargetEntries(liveEntries, retainCapacity, estimatedBytesPerEntry int) int {
 	if liveEntries <= 0 {
 		return 0
@@ -13004,14 +13057,33 @@ func appendOnlySparseMutableTrimTargetEntries(liveEntries, retainCapacity, estim
 	if headroom < appendOnlyEntryHintMinEntries {
 		headroom = appendOnlyEntryHintMinEntries
 	}
-	target := liveEntries + headroom
-	if retainEntries := appendOnlyEntryCapacityForBytes(retainCapacity, estimatedBytesPerEntry); retainEntries > target {
+	minTarget := liveEntries + headroom
+	target := minTarget
+	retainEntries := appendOnlyEntryCapacityForBytes(retainCapacity, estimatedBytesPerEntry)
+	if retainEntries > target {
 		target = retainEntries
 	}
-	return target
+	// Align target up to a power-of-two appendOnlyEntryPoolBins class so
+	// TrimEntryCapacity hits pooled slices instead of allocating oddball
+	// exact-cap slices. When retainCapacity caps the backing bytes and
+	// minTarget fits inside retainCapacity, never exceed retainCapacity.
+	pow2 := 1 << bits.Len(uint(target-1))
+	if pow2 < appendOnlyEntryHintMinEntries {
+		pow2 = appendOnlyEntryHintMinEntries
+	}
+	if pow2 > appendOnlyEntryPoolRetainMaxEntries {
+		return target
+	}
+	if retainCapacity > 0 && minTarget*appendOnlyEntryStructBytes <= retainCapacity && pow2*appendOnlyEntryStructBytes > retainCapacity {
+		if half := pow2 >> 1; half >= minTarget && half*appendOnlyEntryStructBytes <= retainCapacity {
+			return half
+		}
+		return target
+	}
+	return pow2
 }
 
-func (db *DB) trimSparseAppendOnlyMutableShards(capacity int) int {
+func (db *DB) trimSparseAppendOnlyMutableShards(capacity int, checkpoint bool) int {
 	if db == nil || db.currentMemtableMode() != memtable.ModeAppendOnly || len(db.mutableShards) == 0 {
 		return 0
 	}
@@ -13028,6 +13100,13 @@ func (db *DB) trimSparseAppendOnlyMutableShards(capacity int) int {
 		}
 		liveEntries := mt.Len()
 		if liveEntries == 0 {
+			shard.mu.Unlock()
+			continue
+		}
+		// On non-checkpoint background flushes, skip trimming actively filling
+		// shards whose entry backing is not genuinely sparse (< 8x liveEntries)
+		// to avoid shrink/regrow allocation churn during steady writes.
+		if !checkpoint && mt.EntryBackingBytes() < int64(liveEntries)*appendOnlySparseTrimNonCheckpointMult*appendOnlyEntryStructBytes {
 			shard.mu.Unlock()
 			continue
 		}
@@ -13148,7 +13227,7 @@ func (db *DB) trimRetainedArenasAfterFlush(checkpoint bool) {
 		idleMutableRetainCapacity = 0
 	}
 	db.trimEmptyAppendOnlyMutableShards(idleMutableRetainCapacity)
-	db.trimSparseAppendOnlyMutableShards(idleMutableRetainCapacity)
+	db.trimSparseAppendOnlyMutableShards(idleMutableRetainCapacity, checkpoint)
 	db.trimAppendOnlyMemLeases(appendOnlyLeaseKeep, db.checkpointRotateCapacity())
 	db.trimHashSortedMemLeases(hashSortedLeaseKeep)
 	if checkpoint {
@@ -13228,6 +13307,7 @@ func (db *DB) ReleaseQuiescentArenas() {
 	memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
 	memtable.ReleaseQuiescentAppendOnlyValueArenaPools(0)
 	drainAppendOnlyDirectValueArenaStrongFreelist()
+	drainVlogFramePreparerStrongPool()
 	zipper.ReleaseQuiescentSpanNativeLeafLogPayloadArenas(0)
 	zipper.ReleaseQuiescentOuterLeafBuildPages()
 	commitlog.TrimRawKVBatchCompressPools()
@@ -29469,6 +29549,7 @@ func (db *DB) Close() error {
 		shard.mu.Unlock()
 	}
 	drainAppendOnlyDirectValueArenaStrongFreelist()
+	drainVlogFramePreparerStrongPool()
 	memtable.ReleaseQuiescentAppendOnlyKeyArenaPools(0)
 	memtable.ReleaseQuiescentAppendOnlyValueArenaPools(0)
 	commitlog.TrimRawKVBatchCompressPools()

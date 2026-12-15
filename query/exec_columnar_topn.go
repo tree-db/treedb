@@ -25,6 +25,13 @@ const columnarLateTopNMaxK = 4096
 // for BEFORE/AFTER A/B microbenchmarks and parity checks.
 var dictStringTopKDisableW14 atomic.Bool
 
+// dictStringTopKDisableSortedDict is a test/benchmark-only toggle that disables
+// the W14B DictSorted binary-search cutoff narrowing, sorted single-neq
+// exclusion, and extreme-window first-part bound establishment in
+// tryExecColumnarDictStringTopK for BEFORE/AFTER A/B microbenchmarks and parity
+// checks.
+var dictStringTopKDisableSortedDict atomic.Bool
+
 // lateTopNOrderFirstDisable is a test/benchmark-only toggle that disables the
 // W14 order-key-first TopKBound prefilter + lazy per-row LIKE evaluation in
 // execColumnarLateTopN for BEFORE/AFTER A/B microbenchmarks and parity checks.
@@ -2603,6 +2610,119 @@ func (b *dictStringSharedBound) rejectsBytes(cand []byte) bool {
 	return dictStringBytesRejectedByCutoff(cand, cur.s, cur.first, cur.hasFirst, b.desc)
 }
 
+// sortedDictLowerBoundString returns the smallest index i in [0, n] such that
+// dict[i] >= target (or n if all entries are < target).
+// Requires len(offsets) >= n+1 and dict entries in [0, n) sorted non-decreasing.
+func sortedDictLowerBoundString(arena []byte, offsets []uint32, n int, target string) int {
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if string(arena[offsets[mid]:offsets[mid+1]]) < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// sortedDictUpperBoundString returns the smallest index i in [0, n] such that
+// dict[i] > target (or n if all entries are <= target).
+// Requires len(offsets) >= n+1 and dict entries in [0, n) sorted non-decreasing.
+func sortedDictUpperBoundString(arena []byte, offsets []uint32, n int, target string) int {
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if string(arena[offsets[mid]:offsets[mid+1]]) <= target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// sortedDictEqualRangeBytes returns the contiguous subrange [eqLo, eqHi) inside
+// [lo, hi) of all dictionary entries equal to target. Returns (lo, lo) if
+// target does not appear in [lo, hi).
+// Requires 0 <= lo <= hi <= len(offsets)-1 and dict entries in [lo, hi) sorted non-decreasing.
+func sortedDictEqualRangeBytes(arena []byte, offsets []uint32, lo, hi int, target []byte) (int, int) {
+	if lo >= hi {
+		return lo, lo
+	}
+	if bytes.Compare(target, arena[offsets[lo]:offsets[lo+1]]) < 0 ||
+		bytes.Compare(target, arena[offsets[hi-1]:offsets[hi]]) > 0 {
+		return lo, lo
+	}
+	l, r := lo, hi
+	for l < r {
+		mid := int(uint(l+r) >> 1)
+		if bytes.Compare(arena[offsets[mid]:offsets[mid+1]], target) < 0 {
+			l = mid + 1
+		} else {
+			r = mid
+		}
+	}
+	eqLo := l
+	if eqLo >= hi || !bytes.Equal(arena[offsets[eqLo]:offsets[eqLo+1]], target) {
+		return lo, lo
+	}
+	l, r = eqLo+1, hi
+	for l < r {
+		mid := int(uint(l+r) >> 1)
+		if bytes.Compare(arena[offsets[mid]:offsets[mid+1]], target) <= 0 {
+			l = mid + 1
+		} else {
+			r = mid
+		}
+	}
+	return eqLo, l
+}
+
+// sortedDictSelectExtremeWindow selects up to window extreme matching codes
+// from the sorted code set [rangeLo, skipLo) U [skipHi, rangeHi) (smallest
+// first for ASC, largest first for DESC). Returns two disjoint ranges
+// [aStart, aEnd) <= [bStart, bEnd) and coversAll=true when every matching code
+// in [rangeLo, skipLo) U [skipHi, rangeHi) is included in the returned window.
+func sortedDictSelectExtremeWindow(
+	rangeLo, rangeHi, skipLo, skipHi, window int,
+	desc bool,
+) (aStart, aEnd, bStart, bEnd int, coversAll bool) {
+	matchCount := (skipLo - rangeLo) + (rangeHi - skipHi)
+	if matchCount <= 0 || window <= 0 {
+		return 0, 0, 0, 0, matchCount <= 0
+	}
+	if window >= matchCount {
+		return rangeLo, skipLo, skipHi, rangeHi, true
+	}
+	if desc {
+		lenB := rangeHi - skipHi
+		if lenB >= window {
+			return 0, 0, rangeHi - window, rangeHi, false
+		}
+		bStart, bEnd = skipHi, rangeHi
+		rem := window - lenB
+		aEnd = skipLo
+		aStart = skipLo - rem
+		if aStart < rangeLo {
+			aStart = rangeLo
+		}
+		return aStart, aEnd, bStart, bEnd, false
+	}
+	lenA := skipLo - rangeLo
+	if lenA >= window {
+		return rangeLo, rangeLo + window, 0, 0, false
+	}
+	aStart, aEnd = rangeLo, skipLo
+	rem := window - lenA
+	bStart = skipHi
+	bEnd = skipHi + rem
+	if bEnd > rangeHi {
+		bEnd = rangeHi
+	}
+	return aStart, aEnd, bStart, bEnd, false
+}
+
 func exprContainsVolatileFunc(e *CompiledExpr) bool {
 	if e == nil {
 		return false
@@ -2718,6 +2838,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 	}
 
 	disableW14 := dictStringTopKDisableW14.Load()
+	disableSortedDict := disableW14 || dictStringTopKDisableSortedDict.Load()
 	isSingleDictNeq := !disableW14 && hasFastFilter && len(fastFilter) == 1 && fastFilter[0].kind == colPredDictNeq
 	var singleDictNeqVal []byte
 	if isSingleDictNeq {
@@ -2735,6 +2856,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		sharedBound     = dictStringSharedBound{desc: desc}
 		workerHeaps     = make([]*dictStringTopKHeap, workers)
 		workerCounts    = make([][]uint32, workers)
+		workerWinCounts = make([][]uint32, workers)
 		workerCountMem  = make([]int64, workers)
 		workerLUT       = make([][]uint8, workers)
 		workerPartLUT   = make([]dictTopKPartLUT, workers)
@@ -2832,6 +2954,9 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		dictLen := dictColumnLen(col)
 		valid := col.Valid
 		missing := col.Missing
+		useSortedDict := !disableSortedDict && col.DictSorted &&
+			dictLen > 0 && len(col.DictOffsets) == dictLen+1 &&
+			uint64(col.DictOffsets[dictLen]) <= uint64(len(col.DictArena))
 
 		localHeap := workerHeaps[workerID]
 		if localHeap == nil {
@@ -2848,74 +2973,480 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 			return sc
 		}
 
-		// Build (or reuse per-part cached) dictionary-level LUT for fast filters
-		// (LIKE / <> / = / IN / multi-LIKE). Single `col <> lit` predicates skip
-		// allocating/filling a dictLen LUT and check bytes.Equal inline during
-		// candidate selection.
+		countNullsWhenNoCands := func() {
+			if !nullsLast && (nullPassesFilter || missingPassesFilter) && (valid != nil || missing != nil) {
+				var bNulls, bMissings int64
+				for r := 0; r < batch.Rows; r++ {
+					if vis != nil && !vis[r] {
+						continue
+					}
+					if missing != nil && missing[r] {
+						bMissings++
+					} else if valid != nil && !valid[r] {
+						bNulls++
+					}
+				}
+				if bNulls > 0 && nullPassesFilter {
+					totalNulls.Add(bNulls)
+				}
+				if bMissings > 0 && missingPassesFilter {
+					totalMissings.Add(bMissings)
+				}
+			}
+		}
+
+		// Ultra-fast counting for 1..4 candidate codes without touching a dictLen counts slice.
+		countSmallCandsAndPush := func(cands []int64) error {
+			var smallCnt [4]int64
+			var bNulls, bMissings int64
+			codes := col.DictCodes
+			if vis == nil && valid == nil && missing == nil {
+				switch len(cands) {
+				case 1:
+					c0 := cands[0]
+					var n0 int64
+					for _, c := range codes {
+						if c == c0 {
+							n0++
+						}
+					}
+					smallCnt[0] = n0
+				case 2:
+					c0, c1 := cands[0], cands[1]
+					var n0, n1 int64
+					for _, c := range codes {
+						if c == c0 {
+							n0++
+						} else if c == c1 {
+							n1++
+						}
+					}
+					smallCnt[0], smallCnt[1] = n0, n1
+				case 3:
+					c0, c1, c2 := cands[0], cands[1], cands[2]
+					var n0, n1, n2 int64
+					for _, c := range codes {
+						if c == c0 {
+							n0++
+						} else if c == c1 {
+							n1++
+						} else if c == c2 {
+							n2++
+						}
+					}
+					smallCnt[0], smallCnt[1], smallCnt[2] = n0, n1, n2
+				default:
+					c0, c1, c2, c3 := cands[0], cands[1], cands[2], cands[3]
+					var n0, n1, n2, n3 int64
+					for _, c := range codes {
+						if c == c0 {
+							n0++
+						} else if c == c1 {
+							n1++
+						} else if c == c2 {
+							n2++
+						} else if c == c3 {
+							n3++
+						}
+					}
+					smallCnt[0], smallCnt[1], smallCnt[2], smallCnt[3] = n0, n1, n2, n3
+				}
+			} else {
+				trackNulls := !nullsLast && (nullPassesFilter || missingPassesFilter)
+				for r := 0; r < batch.Rows; r++ {
+					if vis != nil && !vis[r] {
+						continue
+					}
+					if missing != nil && missing[r] {
+						if trackNulls {
+							bMissings++
+						}
+						continue
+					}
+					if valid != nil && !valid[r] {
+						if trackNulls {
+							bNulls++
+						}
+						continue
+					}
+					c := codes[r]
+					for j, target := range cands {
+						if c == target {
+							smallCnt[j]++
+							break
+						}
+					}
+				}
+				if bNulls > 0 && nullPassesFilter {
+					totalNulls.Add(bNulls)
+				}
+				if bMissings > 0 && missingPassesFilter {
+					totalMissings.Add(bMissings)
+				}
+			}
+			for j, code := range cands {
+				if smallCnt[j] <= 0 {
+					continue
+				}
+				b := dictColumnBytesAt(col, int(code))
+				if sharedBound.rejectsBytes(b) || localHeap.canRejectBytes(b) {
+					if useSortedDict {
+						break
+					}
+					continue
+				}
+				tightened, worst, pErr := localHeap.push(string(b), smallCnt[j], maxMem, &totalMem, &peakMem)
+				if pErr != nil {
+					if errors.Is(pErr, ErrMemoryLimitExceeded) && infallibleFilter && sharedBound.rejectsBytes(b) {
+						if useSortedDict {
+							break
+						}
+						continue
+					}
+					return recordFatal(pErr)
+				}
+				if tightened {
+					sharedBound.update(worst)
+					topKBound.UpdateString(worst)
+				}
+			}
+			return nil
+		}
+
+		// Validate fast dictionary filter before choosing sorted-dict / LUT paths.
+		// Single `col <> lit` predicates never allocate a dictLen LUT.
+		fastFilterValid := hasFastFilter && validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics)
 		var lut []uint8
 		usedFastLUT := false
 		skipSingleDictNeq := false
-		if hasFastFilter && validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
-			if isSingleDictNeq {
-				if dictLen == 0 {
+		inlineFastFilter := false
+		if fastFilterValid && isSingleDictNeq {
+			if dictLen == 0 {
+				return nil
+			}
+			usedFastLUT = true
+			skipSingleDictNeq = true
+		}
+
+		dictScanLo, dictScanHi := 0, dictLen
+		dictSkipLo, dictSkipHi := 0, 0
+		var boundCur *dictStringBoundVal
+		if infallibleFilter {
+			boundCur = sharedBound.cur.Load()
+		}
+
+		// Sorted-dictionary fast paths (O(log dictLen) cutoff narrowing, sorted
+		// `col <> lit` range exclusion, and extreme-window bound establishment
+		// without allocating/zeroing a dictLen counts slice).
+		if useSortedDict && infallibleFilter {
+			arena := col.DictArena
+			offs := col.DictOffsets
+
+			if boundCur != nil {
+				effCutoff := boundCur.s
+				if localHeap.totalCount >= localHeap.limit && len(localHeap.entries) > 0 {
+					lStr := localHeap.entries[0].val
+					if (desc && lStr > effCutoff) || (!desc && lStr < effCutoff) {
+						effCutoff = lStr
+					}
+				}
+				if desc {
+					dictScanLo = sortedDictUpperBoundString(arena, offs, dictLen, effCutoff)
+					dictScanHi = dictLen
+				} else {
+					dictScanLo = 0
+					dictScanHi = sortedDictLowerBoundString(arena, offs, dictLen, effCutoff)
+				}
+				if dictScanLo >= dictScanHi {
+					countNullsWhenNoCands()
 					return nil
 				}
-				usedFastLUT = true
-				skipSingleDictNeq = true
+			}
+
+			if skipSingleDictNeq {
+				dictSkipLo, dictSkipHi = sortedDictEqualRangeBytes(arena, offs, dictScanLo, dictScanHi, singleDictNeqVal)
+				if dictSkipLo == dictScanLo && dictSkipHi == dictScanHi {
+					countNullsWhenNoCands()
+					return nil
+				}
 			} else {
-				pc := &workerPartLUT[workerID]
-				if pc.valid && pc.generation == batch.Generation && pc.partID == batch.PartID && pc.dictLen == dictLen {
-					if pc.impossible {
-						return nil
+				dictSkipLo, dictSkipHi = dictScanLo, dictScanLo
+			}
+
+			if cp.filterExpr == nil || skipSingleDictNeq {
+				matchCount := (dictSkipLo - dictScanLo) + (dictScanHi - dictSkipHi)
+				if matchCount == 0 {
+					countNullsWhenNoCands()
+					return nil
+				}
+				if matchCount <= 4 {
+					var smallCands [4]int64
+					n := 0
+					if desc {
+						for c := dictScanHi - 1; c >= dictSkipHi; c-- {
+							smallCands[n] = int64(c)
+							n++
+						}
+						for c := dictSkipLo - 1; c >= dictScanLo; c-- {
+							smallCands[n] = int64(c)
+							n++
+						}
+					} else {
+						for c := dictScanLo; c < dictSkipLo; c++ {
+							smallCands[n] = int64(c)
+							n++
+						}
+						for c := dictSkipHi; c < dictScanHi; c++ {
+							smallCands[n] = int64(c)
+							n++
+						}
 					}
-					lut = pc.lut
-					usedFastLUT = pc.usedFastLUT
-				} else {
-					luts, _, impossible := buildAllDictPredLUTs(batch, fastFilter, &workerLUT[workerID])
-					if impossible {
-						// validateDictFilterBatch guarantees NullSemanticsSQL when nullable,
-						// so NULL/Missing rows cannot match fastFilter either.
-						*pc = dictTopKPartLUT{
-							valid:       true,
-							generation:  batch.Generation,
-							partID:      batch.PartID,
-							dictLen:     dictLen,
-							impossible:  true,
-							usedFastLUT: true,
+					return countSmallCandsAndPush(smallCands[:n])
+				}
+				if valid == nil && missing == nil && vis == nil && topKCap <= 1024 {
+					window := int(topKCap) + 2
+					aStart, aEnd, bStart, bEnd, coversAll := sortedDictSelectExtremeWindow(
+						dictScanLo, dictScanHi, dictSkipLo, dictSkipHi, window, desc,
+					)
+					aLen := aEnd - aStart
+					bLen := bEnd - bStart
+					winLen := aLen + bLen
+
+					var stackWin [64]uint32
+					var winCounts []uint32
+					if winLen <= len(stackWin) {
+						winCounts = stackWin[:winLen]
+					} else {
+						wc := workerWinCounts[workerID]
+						if cap(wc) < winLen {
+							wc = make([]uint32, winLen)
+							workerWinCounts[workerID] = wc
+						} else {
+							wc = wc[:winLen]
+							clear(wc)
+						}
+						winCounts = wc
+					}
+
+					var winTotal int64
+					codes := col.DictCodes
+					if aLen == 0 || bLen == 0 {
+						var base int64
+						var span uint64
+						if bLen > 0 {
+							base, span = int64(bStart), uint64(bLen)
+						} else {
+							base, span = int64(aStart), uint64(aLen)
+						}
+						n := len(codes)
+						i := 0
+						for ; i+3 < n; i += 4 {
+							if u := uint64(codes[i] - base); u < span {
+								winCounts[u]++
+								winTotal++
+							}
+							if u := uint64(codes[i+1] - base); u < span {
+								winCounts[u]++
+								winTotal++
+							}
+							if u := uint64(codes[i+2] - base); u < span {
+								winCounts[u]++
+								winTotal++
+							}
+							if u := uint64(codes[i+3] - base); u < span {
+								winCounts[u]++
+								winTotal++
+							}
+						}
+						for ; i < n; i++ {
+							if u := uint64(codes[i] - base); u < span {
+								winCounts[u]++
+								winTotal++
+							}
+						}
+					} else {
+						aBase, aSpan := int64(aStart), uint64(aLen)
+						bBase, bSpan := int64(bStart), uint64(bLen)
+						uALen := uint64(aLen)
+						for _, c := range codes {
+							if u := uint64(c - bBase); u < bSpan {
+								winCounts[uALen+u]++
+								winTotal++
+							} else if u := uint64(c - aBase); u < aSpan {
+								winCounts[u]++
+								winTotal++
+							}
+						}
+					}
+
+					if winTotal >= topKCap || coversAll {
+						bCur := sharedBound.cur.Load()
+						lFull := localHeap.totalCount >= localHeap.limit && len(localHeap.entries) > 0
+						var lStr string
+						var lFirst byte
+						var lHasFirst bool
+						refreshLocal := func() {
+							lFull = localHeap.totalCount >= localHeap.limit && len(localHeap.entries) > 0
+							if lFull {
+								lStr = localHeap.entries[0].val
+								lHasFirst = len(lStr) > 0
+								if lHasFirst {
+									lFirst = lStr[0]
+								}
+							}
+						}
+						refreshLocal()
+
+						pushWinCode := func(code int, cnt int64) (stop bool, err error) {
+							if cnt <= 0 {
+								return false, nil
+							}
+							b := arena[offs[code]:offs[code+1]]
+							if bCur != nil && dictStringBytesRejectedByCutoff(b, bCur.s, bCur.first, bCur.hasFirst, desc) {
+								return true, nil
+							}
+							if lFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
+								return true, nil
+							}
+							tightened, worst, pErr := localHeap.push(string(b), cnt, maxMem, &totalMem, &peakMem)
+							if pErr != nil {
+								if errors.Is(pErr, ErrMemoryLimitExceeded) {
+									bCur = sharedBound.cur.Load()
+									if bCur != nil && dictStringBytesRejectedByCutoff(b, bCur.s, bCur.first, bCur.hasFirst, desc) {
+										return true, nil
+									}
+								}
+								return true, recordFatal(pErr)
+							}
+							if tightened {
+								refreshLocal()
+								sharedBound.update(worst)
+								topKBound.UpdateString(worst)
+								bCur = sharedBound.cur.Load()
+							}
+							return false, nil
+						}
+
+						if desc {
+							stopped := false
+							for code := bEnd - 1; code >= bStart; code-- {
+								cnt := int64(winCounts[aLen+(code-bStart)])
+								var pErr error
+								stopped, pErr = pushWinCode(code, cnt)
+								if pErr != nil {
+									return pErr
+								}
+								if stopped {
+									break
+								}
+							}
+							if !stopped {
+								for code := aEnd - 1; code >= aStart; code-- {
+									cnt := int64(winCounts[code-aStart])
+									var pErr error
+									stopped, pErr = pushWinCode(code, cnt)
+									if pErr != nil {
+										return pErr
+									}
+									if stopped {
+										break
+									}
+								}
+							}
+						} else {
+							stopped := false
+							for code := aStart; code < aEnd; code++ {
+								cnt := int64(winCounts[code-aStart])
+								var pErr error
+								stopped, pErr = pushWinCode(code, cnt)
+								if pErr != nil {
+									return pErr
+								}
+								if stopped {
+									break
+								}
+							}
+							if !stopped {
+								for code := bStart; code < bEnd; code++ {
+									cnt := int64(winCounts[aLen+(code-bStart)])
+									var pErr error
+									stopped, pErr = pushWinCode(code, cnt)
+									if pErr != nil {
+										return pErr
+									}
+									if stopped {
+										break
+									}
+								}
+							}
 						}
 						return nil
-					}
-					lut = luts[0]
-					for i := 1; i < len(luts); i++ {
-						li := luts[i]
-						if li == nil {
-							continue
-						}
-						for c := range lut {
-							lut[c] &= li[c]
-						}
-					}
-					usedFastLUT = true
-					*pc = dictTopKPartLUT{
-						valid:       true,
-						generation:  batch.Generation,
-						partID:      batch.PartID,
-						dictLen:     dictLen,
-						impossible:  false,
-						usedFastLUT: true,
-						lut:         lut,
 					}
 				}
 			}
 		}
 
+		// Build (or reuse per-part cached) dictionary-level LUT for non-single-neq
+		// fast filters (LIKE / = / IN / multi-LIKE). When DictSorted narrowed the
+		// active cutoff range to <= 1024 entries and no part LUT is cached yet,
+		// evaluate fastFilter inline on just those entries instead of building a
+		// full dictLen LUT.
+		if fastFilterValid && !isSingleDictNeq {
+			pc := &workerPartLUT[workerID]
+			if pc.valid && pc.generation == batch.Generation && pc.partID == batch.PartID && pc.dictLen == dictLen {
+				if pc.impossible {
+					return nil
+				}
+				lut = pc.lut
+				usedFastLUT = pc.usedFastLUT
+			} else if useSortedDict && boundCur != nil && (dictScanHi-dictScanLo) <= 1024 {
+				usedFastLUT = true
+				inlineFastFilter = true
+			} else {
+				luts, _, impossible := buildAllDictPredLUTs(batch, fastFilter, &workerLUT[workerID])
+				if impossible {
+					// validateDictFilterBatch guarantees NullSemanticsSQL when nullable,
+					// so NULL/Missing rows cannot match fastFilter either.
+					*pc = dictTopKPartLUT{
+						valid:       true,
+						generation:  batch.Generation,
+						partID:      batch.PartID,
+						dictLen:     dictLen,
+						impossible:  true,
+						usedFastLUT: true,
+					}
+					return nil
+				}
+				lut = luts[0]
+				for i := 1; i < len(luts); i++ {
+					li := luts[i]
+					if li == nil {
+						continue
+					}
+					for c := range lut {
+						lut[c] &= li[c]
+					}
+				}
+				usedFastLUT = true
+				*pc = dictTopKPartLUT{
+					valid:       true,
+					generation:  batch.Generation,
+					partID:      batch.PartID,
+					dictLen:     dictLen,
+					impossible:  false,
+					usedFastLUT: true,
+					lut:         lut,
+				}
+			}
+		}
+
 		// Bound-guided fast path: once sharedBound is active and filter is
-		// infallible, scan ONLY the dictionary entries (at most once per part
-		// via workerPartCands if granules ever split) to find the tiny set of
-		// codes that can beat the shared Top-K cutoff. Parts/granules with 0
-		// candidate codes skip scanning col.DictCodes (O(rows)) completely!
+		// infallible, scan ONLY the dictionary entries in [dictScanLo, dictScanHi)
+		// (at most once per part via workerPartCands if granules ever split) to
+		// find the tiny set of codes that can beat the shared Top-K cutoff.
+		// Parts/granules with 0 candidate codes skip scanning col.DictCodes completely!
 		var precomputedCands []int64
-		if boundCur := sharedBound.cur.Load(); infallibleFilter && boundCur != nil {
+		if boundCur != nil && !(useSortedDict && (cp.filterExpr == nil || skipSingleDictNeq)) {
 			bStr, bFirst, bHasFirst := boundCur.s, boundCur.first, boundCur.hasFirst
 			localFull := localHeap.totalCount >= localHeap.limit && len(localHeap.entries) > 0
 			var lStr string
@@ -2939,9 +3470,15 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				for _, code64 := range pcCands.cands {
 					b := dictColumnBytesAt(col, int(code64))
 					if dictStringBytesRejectedByCutoff(b, bStr, bFirst, bHasFirst, desc) {
+						if useSortedDict {
+							break
+						}
 						continue
 					}
 					if localFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
+						if useSortedDict {
+							break
+						}
 						continue
 					}
 					pcCands.cands[w] = code64
@@ -2951,25 +3488,42 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				cands = pcCands.cands
 			} else {
 				cands = pcCands.cands[:0]
-				start, end, step := 0, dictLen, 1
+				start, end, step := dictScanLo, dictScanHi, 1
 				if desc {
-					start, end, step = dictLen-1, -1, -1
+					start, end, step = dictScanHi-1, dictScanLo-1, -1
 				}
 				for code := start; code != end; code += step {
 					if lut != nil && lut[code] == 0 {
 						continue
 					}
 					b := dictColumnBytesAt(col, code)
-					if skipSingleDictNeq && bytes.Equal(b, singleDictNeqVal) {
-						continue
+					if !useSortedDict {
+						if skipSingleDictNeq && bytes.Equal(b, singleDictNeqVal) {
+							continue
+						}
+						if dictStringBytesRejectedByCutoff(b, bStr, bFirst, bHasFirst, desc) {
+							continue
+						}
+						if localFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
+							continue
+						}
 					}
-					if dictStringBytesRejectedByCutoff(b, bStr, bFirst, bHasFirst, desc) {
-						continue
-					}
-					if localFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
-						continue
-					}
-					if !usedFastLUT && cp.filterExpr != nil {
+					if inlineFastFilter {
+						matched := true
+						for i := range fastFilter {
+							p := &fastFilter[i]
+							if fastPredAlwaysTrue(batch, p, cp.opts.NullSemantics) {
+								continue
+							}
+							if !matchDictPredBytes(b, p) {
+								matched = false
+								break
+							}
+						}
+						if !matched {
+							continue
+						}
+					} else if !usedFastLUT && cp.filterExpr != nil {
 						sc := getScratch()
 						sc.Tuple[0] = StringBytesValue(b)
 						ok, fErr := cp.filterExpr.EvalBool(sc.Tuple[:1], emptyMeta, &sc.RowArena, cp.opts.NullSemantics)
@@ -2990,136 +3544,13 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				pcCands.dictLen = dictLen
 			}
 			if len(cands) == 0 {
-				if !nullsLast && (nullPassesFilter || missingPassesFilter) && (valid != nil || missing != nil) {
-					var bNulls, bMissings int64
-					for r := 0; r < batch.Rows; r++ {
-						if vis != nil && !vis[r] {
-							continue
-						}
-						if missing != nil && missing[r] {
-							bMissings++
-						} else if valid != nil && !valid[r] {
-							bNulls++
-						}
-					}
-					if bNulls > 0 && nullPassesFilter {
-						totalNulls.Add(bNulls)
-					}
-					if bMissings > 0 && missingPassesFilter {
-						totalMissings.Add(bMissings)
-					}
-				}
+				countNullsWhenNoCands()
 				return nil
 			}
 			precomputedCands = cands
 
-			// Ultra-fast counting for 1..4 candidate codes without touching a dictLen counts slice.
 			if len(cands) <= 4 {
-				var smallCnt [4]int64
-				var bNulls, bMissings int64
-				codes := col.DictCodes
-				if vis == nil && valid == nil && missing == nil {
-					switch len(cands) {
-					case 1:
-						c0 := cands[0]
-						var n0 int64
-						for _, c := range codes {
-							if c == c0 {
-								n0++
-							}
-						}
-						smallCnt[0] = n0
-					case 2:
-						c0, c1 := cands[0], cands[1]
-						var n0, n1 int64
-						for _, c := range codes {
-							if c == c0 {
-								n0++
-							} else if c == c1 {
-								n1++
-							}
-						}
-						smallCnt[0], smallCnt[1] = n0, n1
-					case 3:
-						c0, c1, c2 := cands[0], cands[1], cands[2]
-						var n0, n1, n2 int64
-						for _, c := range codes {
-							if c == c0 {
-								n0++
-							} else if c == c1 {
-								n1++
-							} else if c == c2 {
-								n2++
-							}
-						}
-						smallCnt[0], smallCnt[1], smallCnt[2] = n0, n1, n2
-					default:
-						c0, c1, c2, c3 := cands[0], cands[1], cands[2], cands[3]
-						var n0, n1, n2, n3 int64
-						for _, c := range codes {
-							if c == c0 {
-								n0++
-							} else if c == c1 {
-								n1++
-							} else if c == c2 {
-								n2++
-							} else if c == c3 {
-								n3++
-							}
-						}
-						smallCnt[0], smallCnt[1], smallCnt[2], smallCnt[3] = n0, n1, n2, n3
-					}
-				} else {
-					trackNulls := !nullsLast && (nullPassesFilter || missingPassesFilter)
-					for r := 0; r < batch.Rows; r++ {
-						if vis != nil && !vis[r] {
-							continue
-						}
-						if missing != nil && missing[r] {
-							if trackNulls {
-								bMissings++
-							}
-							continue
-						}
-						if valid != nil && !valid[r] {
-							if trackNulls {
-								bNulls++
-							}
-							continue
-						}
-						c := codes[r]
-						for j, target := range cands {
-							if c == target {
-								smallCnt[j]++
-								break
-							}
-						}
-					}
-					if bNulls > 0 && nullPassesFilter {
-						totalNulls.Add(bNulls)
-					}
-					if bMissings > 0 && missingPassesFilter {
-						totalMissings.Add(bMissings)
-					}
-				}
-				for j, code := range cands {
-					if smallCnt[j] <= 0 {
-						continue
-					}
-					b := dictColumnBytesAt(col, int(code))
-					if sharedBound.rejectsBytes(b) || localHeap.canRejectBytes(b) {
-						continue
-					}
-					tightened, worst, pErr := localHeap.push(string(b), smallCnt[j], maxMem, &totalMem, &peakMem)
-					if pErr != nil {
-						return recordFatal(pErr)
-					}
-					if tightened {
-						sharedBound.update(worst)
-						topKBound.UpdateString(worst)
-					}
-				}
-				return nil
+				return countSmallCandsAndPush(cands)
 			}
 		}
 
@@ -3245,7 +3676,6 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		// Hoist sharedBound and localHeap cutoffs out of the inner loop to avoid
 		// per-entry atomic loads.
 		var (
-			boundCur  *dictStringBoundVal
 			localFull = localHeap.totalCount >= localHeap.limit && len(localHeap.entries) > 0
 			lStr      string
 			lFirst    byte
@@ -3277,9 +3707,15 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				}
 				b := dictColumnBytesAt(col, code)
 				if boundCur != nil && dictStringBytesRejectedByCutoff(b, boundCur.s, boundCur.first, boundCur.hasFirst, desc) {
+					if useSortedDict {
+						break
+					}
 					continue
 				}
 				if localFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
+					if useSortedDict {
+						break
+					}
 					continue
 				}
 				tightened, worst, pErr := localHeap.push(string(b), cnt, maxMem, &totalMem, &peakMem)
@@ -3287,6 +3723,9 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 					if errors.Is(pErr, ErrMemoryLimitExceeded) {
 						boundCur = sharedBound.cur.Load()
 						if boundCur != nil && dictStringBytesRejectedByCutoff(b, boundCur.s, boundCur.first, boundCur.hasFirst, desc) {
+							if useSortedDict {
+								break
+							}
 							continue
 						}
 					}
@@ -3304,12 +3743,23 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 
 		// Traverse dictionary in reverse for DESC so sorted dictionaries fill
 		// the Top-K heap immediately instead of churning every ascending entry.
-		start, end, step := 0, dictLen, 1
+		start, end, step := dictScanLo, dictScanHi, 1
 		if desc {
-			start, end, step = dictLen-1, -1, -1
+			start, end, step = dictScanHi-1, dictScanLo-1, -1
 		}
+		hasSkipRange := useSortedDict && dictSkipLo < dictSkipHi
 		iterCount := 0
 		for code := start; code != end; code += step {
+			if hasSkipRange {
+				if !desc && code == dictSkipLo {
+					code = dictSkipHi - 1
+					continue
+				}
+				if desc && code == dictSkipHi-1 {
+					code = dictSkipLo
+					continue
+				}
+			}
 			cnt := int64(counts[code])
 			if cnt == 0 {
 				continue
@@ -3322,14 +3772,20 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				boundCur = sharedBound.cur.Load()
 			}
 			b := dictColumnBytesAt(col, code)
-			if skipSingleDictNeq && bytes.Equal(b, singleDictNeqVal) {
+			if !hasSkipRange && skipSingleDictNeq && bytes.Equal(b, singleDictNeqVal) {
 				continue
 			}
 			if infallibleFilter {
 				if boundCur != nil && dictStringBytesRejectedByCutoff(b, boundCur.s, boundCur.first, boundCur.hasFirst, desc) {
+					if useSortedDict {
+						break
+					}
 					continue
 				}
 				if localFull && dictStringBytesRejectedByCutoff(b, lStr, lFirst, lHasFirst, desc) {
+					if useSortedDict {
+						break
+					}
 					continue
 				}
 			}
@@ -3353,6 +3809,9 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				if errors.Is(pErr, ErrMemoryLimitExceeded) && infallibleFilter {
 					boundCur = sharedBound.cur.Load()
 					if boundCur != nil && dictStringBytesRejectedByCutoff(b, boundCur.s, boundCur.first, boundCur.hasFirst, desc) {
+						if useSortedDict {
+							break
+						}
 						continue
 					}
 				}

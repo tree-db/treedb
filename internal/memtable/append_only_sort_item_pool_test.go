@@ -115,3 +115,52 @@ func TestAppendOnlySortItemPool_BoundedCapAndQuiescentDrain(t *testing.T) {
 		t.Fatalf("expected DropAppendOnlyEntryPools to drain sort-item strong pool to 0, got %d", got)
 	}
 }
+
+func TestAppendOnlySortItemPool_VaryingSizesReusePow2Class(t *testing.T) {
+	DropAppendOnlySortItemPools()
+	t.Cleanup(DropAppendOnlySortItemPools)
+
+	t.Run("varlen_sort_items", func(t *testing.T) {
+		p, items := getAppendOnlySortItems(23500)
+		if cap(items) != 32768 {
+			t.Fatalf("cap=%d, want pow2 class 32768", cap(items))
+		}
+		putAppendOnlySortItems(p, items)
+
+		runtime.GC()
+		runtime.GC()
+
+		for _, req := range []int{23750, 24000, 30000, 32768} {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			p2, items2 := getAppendOnlySortItems(req)
+			runtime.ReadMemStats(&after)
+			putAppendOnlySortItems(p2, items2)
+			if after.Mallocs-before.Mallocs != 0 {
+				t.Fatalf("getAppendOnlySortItems(%d) mallocs=%d, want 0 (pow2 reuse)", req, after.Mallocs-before.Mallocs)
+			}
+		}
+	})
+
+	t.Run("uint64_sort_items", func(t *testing.T) {
+		p, items := getAppendOnlySortItems64(23500)
+		if cap(items) != 32768 {
+			t.Fatalf("cap=%d, want pow2 class 32768", cap(items))
+		}
+		putAppendOnlySortItems64(p, items)
+
+		runtime.GC()
+		runtime.GC()
+
+		for _, req := range []int{23750, 24000, 30000, 32768} {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			p2, items2 := getAppendOnlySortItems64(req)
+			runtime.ReadMemStats(&after)
+			putAppendOnlySortItems64(p2, items2)
+			if after.Mallocs-before.Mallocs != 0 {
+				t.Fatalf("getAppendOnlySortItems64(%d) mallocs=%d, want 0 (pow2 reuse)", req, after.Mallocs-before.Mallocs)
+			}
+		}
+	})
+}

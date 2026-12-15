@@ -85,8 +85,9 @@ const (
 	appendOnlyKeyArenaStrongPoolMaxBytes   = uint64(8 << 20)
 	appendOnlyValueArenaStrongPoolMaxBytes = uint64(12 << 20)
 	// Bounded GC-surviving strong freelist fronting appendOnlySortItemPool and
-	// appendOnlySortItem64Pool. Drained to 0 on quiescent/pressure hooks.
-	appendOnlySortItemStrongPoolMaxBytes = uint64(8 << 20)
+	// appendOnlySortItem64Pool. 16 MiB covers 8 parallel flush workers holding
+	// 2 simultaneous 32768-item slices; drained to 0 on quiescent/pressure hooks.
+	appendOnlySortItemStrongPoolMaxBytes = uint64(16 << 20)
 )
 
 var appendOnlyEmptyKey = []byte{}
@@ -147,6 +148,24 @@ const (
 	appendOnlySortItem64Size = uint64(unsafe.Sizeof(appendOnlySortItem64{}))
 )
 
+// appendOnlySortItemAllocCap rounds poolable sort-item capacities up to a
+// power-of-two size class (min 256, max appendOnlyResetDropThresholdEntries)
+// so memtables with slightly varying entry counts reuse the same pooled slices
+// instead of missing the freelist on exact-capacity differences.
+func appendOnlySortItemAllocCap(capacity int) int {
+	if capacity <= 0 || capacity > appendOnlyResetDropThresholdEntries {
+		return capacity
+	}
+	if capacity < 256 {
+		return 256
+	}
+	pow2 := 1 << bits.Len(uint(capacity-1))
+	if pow2 > appendOnlyResetDropThresholdEntries {
+		return appendOnlyResetDropThresholdEntries
+	}
+	return pow2
+}
+
 func getAppendOnlySortItems(capacity int) (*[]appendOnlySortItem, []appendOnlySortItem) {
 	if capacity <= 0 {
 		return nil, nil
@@ -196,7 +215,7 @@ func getAppendOnlySortItems(capacity int) (*[]appendOnlySortItem, []appendOnlySo
 			}
 		}
 	}
-	items := make([]appendOnlySortItem, 0, capacity)
+	items := make([]appendOnlySortItem, 0, appendOnlySortItemAllocCap(capacity))
 	return &items, items
 }
 

@@ -374,7 +374,12 @@ type leanScopeFrame struct {
 
 func normalizeLeanComponent(comp string) string {
 	if strings.HasPrefix(comp, "«") && strings.HasSuffix(comp, "»") {
-		return strings.TrimSuffix(strings.TrimPrefix(comp, "«"), "»")
+		inner := strings.TrimSuffix(strings.TrimPrefix(comp, "«"), "»")
+		// Preserve guillemets when a single component itself contains '.' so
+		// `«a.b»` never collides with the two-component hierarchical name `a.b`.
+		if !strings.Contains(inner, ".") {
+			return inner
+		}
 	}
 	return comp
 }

@@ -667,6 +667,28 @@ end TreeDBProofs
 		t.Fatalf("expected contract guard to match escaped contract TreeDBProofs.«exampleName»: %v", err)
 	}
 
+	// 12i. Guillemet-escaped component containing '.' («a.b») must NOT collide with hierarchical a.b.
+	leanDotInGuillemet := `namespace TreeDBProofs
+theorem «a.b» : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.«a.b»
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanDotInGuillemet), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dotBadContract := validContract
+	dotBadContract.Theorems = []string{"TreeDBProofs.a.b"}
+	writeContract(dotBadContract)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject TreeDBProofs.a.b when Lean declares TreeDBProofs.«a.b»")
+	}
+	dotGoodContract := validContract
+	dotGoodContract.Theorems = []string{"TreeDBProofs.«a.b»"}
+	writeContract(dotGoodContract)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to accept TreeDBProofs.«a.b»: %v", err)
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",

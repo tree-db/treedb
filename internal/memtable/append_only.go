@@ -2179,6 +2179,9 @@ func (m *AppendOnly) latestIndexReserveHintLocked(need int) int {
 		need = 0
 	}
 	reserve := need
+	if m.reserveHint > reserve {
+		reserve = m.reserveHint
+	}
 	if need > appendOnlySortedRunMaxCount && m.baseEntriesLen > reserve {
 		reserve = m.baseEntriesLen
 	}

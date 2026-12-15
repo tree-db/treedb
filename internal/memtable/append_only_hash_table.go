@@ -3,6 +3,7 @@ package memtable
 import (
 	"bytes"
 	"math/bits"
+	"sync"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -13,7 +14,46 @@ const (
 	// least 30% of slots remain empty (guaranteeing termination).
 	appendOnlyHashLoadNum = 7
 	appendOnlyHashLoadDen = 10
+
+	// Pool power-of-2 pointer-free hash slot tables from 256 slots (4 KiB) up to
+	// 262,144 slots (4 MiB) via sync.Pool so growth doublings and memtable
+	// resets reuse backing memory without pinning quiescent heaps.
+	appendOnlyHashSlotPoolMinShift = 8
+	appendOnlyHashSlotPoolMaxShift = 18
+	appendOnlyHashSlotPoolCount    = appendOnlyHashSlotPoolMaxShift - appendOnlyHashSlotPoolMinShift + 1
 )
+
+var appendOnlyHashSlotPools [appendOnlyHashSlotPoolCount]sync.Pool
+
+func appendOnlyHashSlotPoolIndex(capacity int) (int, bool) {
+	if capacity < (1<<appendOnlyHashSlotPoolMinShift) || capacity > (1<<appendOnlyHashSlotPoolMaxShift) || capacity&(capacity-1) != 0 {
+		return 0, false
+	}
+	return bits.TrailingZeros(uint(capacity)) - appendOnlyHashSlotPoolMinShift, true
+}
+
+func getAppendOnlyHashSlots(capacity int) []appendOnlyHashSlot {
+	if idx, ok := appendOnlyHashSlotPoolIndex(capacity); ok {
+		if v := appendOnlyHashSlotPools[idx].Get(); v != nil {
+			if ptr, ok := v.(*[]appendOnlyHashSlot); ok && ptr != nil && cap(*ptr) == capacity {
+				slots := (*ptr)[:capacity]
+				clear(slots)
+				return slots
+			}
+		}
+	}
+	return make([]appendOnlyHashSlot, capacity)
+}
+
+func putAppendOnlyHashSlots(slots []appendOnlyHashSlot) {
+	if len(slots) == 0 && cap(slots) == 0 {
+		return
+	}
+	if idx, ok := appendOnlyHashSlotPoolIndex(cap(slots)); ok {
+		full := slots[:cap(slots)]
+		appendOnlyHashSlotPools[idx].Put(&full)
+	}
+}
 
 // appendOnlyHashSlot is a 100% pointer-free hash table slot (16 bytes on
 // 64-bit, 4 slots per 64-byte cache line) so Go's GC completely skips scanning
@@ -79,6 +119,9 @@ func (t *appendOnlyHashIndex) clear() {
 }
 
 func (t *appendOnlyHashIndex) drop() {
+	if cap(t.slots) > 0 {
+		putAppendOnlyHashSlots(t.slots)
+	}
 	t.slots = nil
 	t.count = 0
 }
@@ -89,12 +132,13 @@ func (t *appendOnlyHashIndex) reserve(hint int) {
 	}
 	needed := appendOnlyHashCapForEntries(hint)
 	if len(t.slots) == 0 {
-		t.slots = make([]appendOnlyHashSlot, needed)
+		t.slots = getAppendOnlyHashSlots(needed)
 		return
 	}
 	if len(t.slots) < needed {
 		if t.count == 0 {
-			t.slots = make([]appendOnlyHashSlot, needed)
+			putAppendOnlyHashSlots(t.slots)
+			t.slots = getAppendOnlyHashSlots(needed)
 		} else {
 			t.grow(needed)
 		}
@@ -105,7 +149,7 @@ func (t *appendOnlyHashIndex) grow(newCap int) {
 	if newCap < appendOnlyHashMinCap {
 		newCap = appendOnlyHashMinCap
 	}
-	newSlots := make([]appendOnlyHashSlot, newCap)
+	newSlots := getAppendOnlyHashSlots(newCap)
 	mask := uint64(newCap - 1)
 	for _, slot := range t.slots {
 		if slot.entryPlus1 == 0 {
@@ -117,7 +161,9 @@ func (t *appendOnlyHashIndex) grow(newCap int) {
 		}
 		newSlots[pos] = slot
 	}
+	oldSlots := t.slots
 	t.slots = newSlots
+	putAppendOnlyHashSlots(oldSlots)
 }
 
 func (t *appendOnlyHashIndex) get(entries []appendOnlyEntry, keyChunks, extKeys [][]byte, key []byte) (int, bool) {
@@ -163,7 +209,7 @@ func (t *appendOnlyHashIndex) setWithHash(entries []appendOnlyEntry, keyChunks, 
 		if hint < 1 {
 			hint = 1
 		}
-		t.slots = make([]appendOnlyHashSlot, appendOnlyHashCapForEntries(hint))
+		t.slots = getAppendOnlyHashSlots(appendOnlyHashCapForEntries(hint))
 	}
 	slots := t.slots
 	mask := uint64(len(slots) - 1)

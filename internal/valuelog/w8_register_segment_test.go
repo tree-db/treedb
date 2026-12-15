@@ -224,6 +224,15 @@ func TestW8RegisterSegmentConcurrentOffLock(t *testing.T) {
 		defer swapOpenSegmentFileForTest(prev)
 
 		regErrCh := make(chan error, 1)
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseOpen) }) }
+		regDrained := false
+		defer func() {
+			release()
+			if !regDrained {
+				<-regErrCh
+			}
+		}()
 		go func() {
 			regErrCh <- mgr.RegisterSegment(path, fileID)
 		}()
@@ -240,13 +249,12 @@ func TestW8RegisterSegmentConcurrentOffLock(t *testing.T) {
 				t.Fatalf("mgr.Close during off-lock open: %v", err)
 			}
 		case <-time.After(3 * time.Second):
-			close(releaseOpen)
-			<-regErrCh
 			t.Fatalf("mgr.Close blocked while RegisterSegment was in openSegmentFile")
 		}
 
-		close(releaseOpen)
+		release()
 		regErr := <-regErrCh
+		regDrained = true
 		if !errors.Is(regErr, os.ErrClosed) {
 			t.Fatalf("RegisterSegment error=%v, want os.ErrClosed", regErr)
 		}

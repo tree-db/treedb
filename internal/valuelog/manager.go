@@ -2698,6 +2698,11 @@ func (m *Manager) prepareScanDir(dir string) error {
 // on the hot path so CurrentSetNoRefresh remains sufficient for immediate
 // publish/read-after-write visibility.
 func (m *Manager) RegisterSegment(path string, id uint32) error {
+	if !m.RetainSnapshotWrapper() {
+		return os.ErrClosed
+	}
+	defer m.ReleaseSnapshotWrapper()
+
 	m.mu.RLock()
 	if m.closing {
 		m.mu.RUnlock()
@@ -2743,6 +2748,9 @@ func (m *Manager) RegisterSegment(path string, id uint32) error {
 			m.fileAliases.Add(1)
 			f.producerMetadata, f.producerCharge, f.manager = metadata, charge, m
 			f.terminalAttempted, f.terminalErr = true, errors.Join(err, actual)
+			if metadata != nil {
+				metadata.CleanupFailed()
+			}
 			m.retainOriginalFileFailureLocked(f)
 			return m.closeErr
 		}
@@ -2770,6 +2778,9 @@ func (m *Manager) RegisterSegment(path string, id uint32) error {
 			m.fileAliases.Add(1)
 			f.producerMetadata, f.producerCharge, f.manager = metadata, charge, m
 			f.terminalAttempted, f.terminalErr = true, errors.Join(os.ErrClosed, closeErr)
+			if metadata != nil {
+				metadata.CleanupFailed()
+			}
 			m.retainOriginalFileFailureLocked(f)
 			return m.closeErr
 		}
@@ -2790,6 +2801,9 @@ func (m *Manager) RegisterSegment(path string, id uint32) error {
 			m.fileAliases.Add(1)
 			f.producerMetadata, f.producerCharge, f.manager = metadata, charge, m
 			f.terminalAttempted, f.terminalErr = true, closeErr
+			if metadata != nil {
+				metadata.CleanupFailed()
+			}
 			m.retainOriginalFileFailureLocked(f)
 			return m.closeErr
 		}

@@ -498,6 +498,13 @@ func TestStoreIDReadSegmentAllowsTruncatedFixedWALWithMatchingIdentity(t *testin
 	if err := j.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	fi, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", segPath, err)
+	}
+	if fi.Size() < 4096 {
+		t.Skipf("command WAL selected a stream container on this filesystem (size=%d)", fi.Size())
+	}
 
 	// Simulate crash truncation of a non-active fixed WAL segment (header intact,
 	// file size smaller than header's declared capacity).
@@ -554,9 +561,13 @@ func TestStoreIDApplyRetainedWALIncludesFailingSegmentInRollback(t *testing.T) {
 		t.Fatalf("sw.Close: %v", err)
 	}
 
+	hdrOff, hdrRaw, err := commitlog.CaptureSegmentStoreIDHeader(seg1)
+	if err != nil {
+		t.Fatalf("CaptureSegmentStoreIDHeader: %v", err)
+	}
 	missingSeg2 := filepath.Join(dir, commitlog.CommandSegmentName(0, 2))
 	retained := []snapshotRetainedWAL{
-		{path: seg1, origStoreID: origID, laneID: 0, segmentID: 1},
+		{path: seg1, origStoreID: origID, laneID: 0, segmentID: 1, origHeaderOffset: hdrOff, origHeaderBytes: hdrRaw},
 		{path: missingSeg2, origStoreID: origID, laneID: 0, segmentID: 2},
 	}
 	updated, err := applySnapshotRetainedWALStoreIDs(retained, newID, nil)
@@ -566,8 +577,21 @@ func TestStoreIDApplyRetainedWALIncludesFailingSegmentInRollback(t *testing.T) {
 	if len(updated) != 2 || updated[1].path != missingSeg2 {
 		t.Fatalf("updated=%+v, want failing segment %q included for rollback custody", updated, missingSeg2)
 	}
-	if rbErr := rollbackSnapshotRetainedWALStoreIDs(updated[:1], nil); rbErr != nil {
-		t.Fatalf("rollback first segment: %v", rbErr)
+	// Simulate a torn/corrupted header write on seg1 and prove raw-byte
+	// rollback restores the exact original identity header cleanly.
+	f, err := os.OpenFile(seg1, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile seg1: %v", err)
+	}
+	if _, err := f.WriteAt([]byte{0xff, 0xff}, hdrOff); err != nil {
+		_ = f.Close()
+		t.Fatalf("corrupt seg1 header: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close seg1: %v", err)
+	}
+	if rbErr := rollbackSnapshotRetainedWALStoreIDs(updated[:1]); rbErr != nil {
+		t.Fatalf("rollback first segment after torn write: %v", rbErr)
 	}
 	gotID, err := commitlog.ReadSegmentStoreID(seg1, commitlog.Options{})
 	if err != nil || gotID != origID {

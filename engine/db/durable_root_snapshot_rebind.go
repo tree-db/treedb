@@ -207,7 +207,7 @@ func RebindDurableRootSnapshotLayoutWithEncryptionV1(ctx context.Context, dir, s
 	reboundWALs, walErr := applySnapshotRetainedWALStoreIDs(retainedWALs, newStoreID, fc)
 	if walErr != nil {
 		rbErr := errors.Join(
-			rollbackSnapshotRetainedWALStoreIDs(reboundWALs, fc),
+			rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
 			os.Rename(backupPath, indexPath),
 			syncPrimarySnapshotNamespaceV5(dir),
 		)
@@ -223,7 +223,7 @@ func RebindDurableRootSnapshotLayoutWithEncryptionV1(ctx context.Context, dir, s
 			}
 			rbErr := errors.Join(
 				formatRollbackErr,
-				rollbackSnapshotRetainedWALStoreIDs(reboundWALs, fc),
+				rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
 				os.Rename(backupPath, indexPath),
 				syncPrimarySnapshotNamespaceV5(dir),
 			)
@@ -254,10 +254,12 @@ func RebindDurableRootSnapshotLayoutWithEncryptionV1(ctx context.Context, dir, s
 }
 
 type snapshotRetainedWAL struct {
-	path        string
-	origStoreID uint64
-	laneID      uint32
-	segmentID   uint32
+	path             string
+	origStoreID      uint64
+	laneID           uint32
+	segmentID        uint32
+	origHeaderOffset int64
+	origHeaderBytes  []byte
 }
 
 func createSnapshotRollbackHardlink(dir, pattern, targetPath string) (string, error) {
@@ -310,11 +312,17 @@ func validateSnapshotRetainedWALStoreIDs(dir string, oldStoreID uint64, fc *cryp
 			if expectedWALStoreID == 0 {
 				expectedWALStoreID = walStoreID
 			}
+			hdrOff, hdrRaw, capErr := commitlog.CaptureSegmentStoreIDHeader(seg.path)
+			if capErr != nil {
+				return nil, capErr
+			}
 			retained = append(retained, snapshotRetainedWAL{
-				path:        seg.path,
-				origStoreID: walStoreID,
-				laneID:      uint32(seg.lane),
-				segmentID:   uint32(seg.seq),
+				path:             seg.path,
+				origStoreID:      walStoreID,
+				laneID:           uint32(seg.lane),
+				segmentID:        uint32(seg.seq),
+				origHeaderOffset: hdrOff,
+				origHeaderBytes:  hdrRaw,
 			})
 		}
 	}
@@ -328,8 +336,8 @@ func applySnapshotRetainedWALStoreIDs(retained []snapshotRetainedWAL, newStoreID
 	updated := make([]snapshotRetainedWAL, 0, len(retained))
 	for _, seg := range retained {
 		// Record rollback custody BEFORE attempting mutation so a failure after
-		// WriteAt (e.g. SyncStableFile or Close) still rolls back this segment
-		// to origStoreID alongside earlier segments.
+		// WriteAt (e.g. partial write, SyncStableFile, or Close) can restore
+		// the exact pre-mutation header bytes directly.
 		updated = append(updated, seg)
 		if err := commitlog.RebindSegmentStoreID(seg.path, newStoreID, commitlog.Options{
 			Cipher:    fc,
@@ -342,15 +350,11 @@ func applySnapshotRetainedWALStoreIDs(retained []snapshotRetainedWAL, newStoreID
 	return updated, nil
 }
 
-func rollbackSnapshotRetainedWALStoreIDs(updated []snapshotRetainedWAL, fc *crypto.FrameCipher) error {
+func rollbackSnapshotRetainedWALStoreIDs(updated []snapshotRetainedWAL) error {
 	var err error
 	for i := len(updated) - 1; i >= 0; i-- {
 		seg := updated[i]
-		err = errors.Join(err, commitlog.RebindSegmentStoreID(seg.path, seg.origStoreID, commitlog.Options{
-			Cipher:    fc,
-			LaneID:    seg.laneID,
-			SegmentID: seg.segmentID,
-		}))
+		err = errors.Join(err, commitlog.RestoreSegmentStoreIDHeader(seg.path, seg.origHeaderOffset, seg.origHeaderBytes))
 	}
 	return err
 }

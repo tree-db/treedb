@@ -268,10 +268,6 @@ func materializeCapturedRaftSnapshotV1(ctx context.Context, files *snapshotCaptu
 		}
 		files.bytes += delta
 		files.entries[i].size = newSize
-		overhead := int64(len(files.entries))*8192 + (1 << 20) + 8192
-		if overhead > files.limits.MaxStagingBytes || files.bytes > (files.limits.MaxStagingBytes-overhead)/2 {
-			return raftcluster.RaftSnapshotV1{}, fmt.Errorf("raftfsm: snapshot staging allowance exceeded")
-		}
 	}
 	options.Dir = mainDir
 	options.ReadOnly = true
@@ -297,6 +293,18 @@ func materializeCapturedRaftSnapshotV1(ctx context.Context, files *snapshotCaptu
 	header, err := raftcluster.EncodeRaftSnapshotArchiveHeaderV1(raftcluster.NewRaftSnapshotArchiveHeaderV1(manifest))
 	if err != nil {
 		return raftcluster.RaftSnapshotV1{}, err
+	}
+	// Match install's exact byte and staging admission accounting (including the
+	// encoded archive manifest header and MaxFiles-derived overhead) after any
+	// staged format.json length change from StoreID rebinding.
+	headerSize := int64(len(header))
+	if headerSize > files.limits.MaxBytes-files.bytes {
+		return raftcluster.RaftSnapshotV1{}, fmt.Errorf("raftfsm: snapshot file/byte admission exceeded")
+	}
+	totalArchiveBytes := files.bytes + headerSize
+	installOverhead := int64(files.limits.MaxFiles)*8192 + (1 << 20) + 8192
+	if installOverhead > files.limits.MaxStagingBytes || totalArchiveBytes > (files.limits.MaxStagingBytes-installOverhead)/2 {
+		return raftcluster.RaftSnapshotV1{}, fmt.Errorf("raftfsm: snapshot staging allowance exceeded")
 	}
 	archive, path, err := createRaftSnapshotArchiveFileV1(snapshotDir)
 	if err != nil {

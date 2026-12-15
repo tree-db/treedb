@@ -116,7 +116,7 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	reboundWALs, walErr := applySnapshotRetainedWALStoreIDs(retainedWALs, newStoreID, fc)
 	if walErr != nil {
 		rollback := errors.Join(
-			rollbackSnapshotRetainedWALStoreIDs(reboundWALs, fc),
+			rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
 			os.Rename(backup1, paths[1]),
 			os.Rename(backup0, paths[0]),
 			syncPrimarySnapshotNamespaceV5(dir),
@@ -133,7 +133,7 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 			}
 			rollback := errors.Join(
 				formatRollbackErr,
-				rollbackSnapshotRetainedWALStoreIDs(reboundWALs, fc),
+				rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
 				os.Rename(backup1, paths[1]),
 				os.Rename(backup0, paths[0]),
 				syncPrimarySnapshotNamespaceV5(dir),

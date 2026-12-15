@@ -322,6 +322,81 @@ func RebindSegmentStoreID(path string, newStoreID uint64, opts ...Options) error
 	return f.Close()
 }
 
+// CaptureSegmentStoreIDHeader reads the exact on-disk identity header/record
+// bytes (and their file offset) from a fixed-WAL or stream Command WAL V2
+// segment so snapshot-rebind rollback can restore the original bytes directly
+// even after a torn/partial write.
+func CaptureSegmentStoreIDHeader(path string) (int64, []byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer f.Close()
+	fixed, err := HasFixedWALMagic(f)
+	if err != nil {
+		return 0, nil, err
+	}
+	if fixed {
+		raw := make([]byte, fixedWALStoreIDEndOffset-fixedWALStoreIDMagicOffset)
+		if _, err := f.ReadAt(raw, fixedWALStoreIDMagicOffset); err != nil {
+			return 0, nil, err
+		}
+		return fixedWALStoreIDMagicOffset, raw, nil
+	}
+	const rawStoreIDPayloadLen = 16
+	var hdr [segmentHeaderSize]byte
+	if _, err := f.ReadAt(hdr[:], 0); err != nil {
+		return 0, nil, err
+	}
+	lengthField := binary.LittleEndian.Uint32(hdr[0:4])
+	compressed := lengthField&segmentFlagCompressed != 0
+	encrypted := lengthField&segmentFlagEncrypted != 0
+	length := lengthField & segmentLenMask
+	if compressed {
+		return 0, nil, ErrCorrupt
+	}
+	expectedLen := uint32(rawStoreIDPayloadLen)
+	if encrypted {
+		expectedLen = uint32(rawStoreIDPayloadLen + crypto.FrameOverhead)
+	}
+	if length != expectedLen {
+		return 0, nil, ErrCorrupt
+	}
+	raw := make([]byte, segmentHeaderSize+int(length))
+	if _, err := f.ReadAt(raw, 0); err != nil {
+		return 0, nil, err
+	}
+	return 0, raw, nil
+}
+
+// RestoreSegmentStoreIDHeader unconditionally writes previously captured
+// original identity header/record bytes back at offset and syncs the file.
+// Unlike RebindSegmentStoreID, it does not require the current on-disk header
+// to validate, allowing rollback to recover from a partial/torn write.
+func RestoreSegmentStoreIDHeader(path string, offset int64, raw []byte) error {
+	if offset < 0 || len(raw) == 0 {
+		return os.ErrInvalid
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	closeErr := func(opErr error) error {
+		return errors.Join(opErr, f.Close())
+	}
+	n, err := f.WriteAt(raw, offset)
+	if err != nil {
+		return closeErr(err)
+	}
+	if n != len(raw) {
+		return closeErr(io.ErrShortWrite)
+	}
+	if err := rootpublication.SyncStableFile(f); err != nil {
+		return closeErr(err)
+	}
+	return f.Close()
+}
+
 func (r *Reader) initStoreID() error {
 	if r == nil {
 		return nil

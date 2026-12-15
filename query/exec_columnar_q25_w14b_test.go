@@ -207,13 +207,15 @@ func TestW14BDictStringTopK_ParityMatrix(t *testing.T) {
 			w14AssertRowsEqualSem(t, name+"/W14B_warm_vs_row", gotWarm.Rows, wantRes.Rows, opts.NullSemantics, strictKind, checkID)
 
 			// 2. W14 (sorted dict fast path disabled — exercises unsorted-dict parity).
+			// Both W14B and W14 run through tryExecColumnarDictStringTopK, so exact
+			// Null vs Missing kind ordering must match even when SkipOrderByDocIDTieBreak=true.
 			dictStringTopKDisableSortedDict.Store(true)
 			gotW14, err := cpCol.Execute(ctx)
 			dictStringTopKDisableSortedDict.Store(false)
 			if err != nil {
 				t.Fatalf("exec col W14: %v", err)
 			}
-			w14AssertRowsEqualSem(t, name+"/W14B_vs_W14", gotCold.Rows, gotW14.Rows, opts.NullSemantics, strictKind, checkID)
+			w14AssertRowsEqualSem(t, name+"/W14B_vs_W14", gotCold.Rows, gotW14.Rows, opts.NullSemantics, true, checkID)
 
 			// 3. Pre-W14 legacy path.
 			dictStringTopKDisableW14.Store(true)
@@ -222,7 +224,7 @@ func TestW14BDictStringTopK_ParityMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("exec col legacy: %v", err)
 			}
-			w14AssertRowsEqualSem(t, name+"/W14B_vs_legacy", gotCold.Rows, gotLegacy.Rows, opts.NullSemantics, strictKind, checkID)
+			w14AssertRowsEqualSem(t, name+"/W14B_vs_legacy", gotCold.Rows, gotLegacy.Rows, opts.NullSemantics, true, checkID)
 		})
 	}
 
@@ -351,6 +353,17 @@ func TestW14BDictStringTopK_ParityMatrix(t *testing.T) {
 					Offset:      2,
 					Limit:       12,
 				}, opts)
+				// Also verify strict Null vs Missing kind parity when DocID tie-breaking is enabled.
+				if !nullsLast {
+					strictOpts := opts
+					strictOpts.SkipOrderByDocIDTieBreak = false
+					assertParityAllModes(fmt.Sprintf("NullableUnfiltered_StrictKind_sem=%d_desc=%v", sem, desc), QueryPlan{
+						OrderBy:     []OrderBySpec{{Field: "opt_phrase", Desc: desc, NullsLast: false}},
+						PostProject: w14Proj("opt_phrase"),
+						Offset:      2,
+						Limit:       12,
+					}, strictOpts)
+				}
 			}
 		}
 	}
@@ -799,6 +812,238 @@ func TestW14BDictStringTopK_SmallDictAndZeroMatchEdgeCases(t *testing.T) {
 						t.Fatalf("exec col: %v", err)
 					}
 					w14AssertRowsEqual(t, fmt.Sprintf("%s/desc=%v/filtered=%v", tc.name, desc, filtered), got.Rows, want.Rows)
+				}
+			}
+		})
+	}
+}
+
+// TestW14BDictStringTopK_SmallSortedDictNullableNullsLast regresses the
+// unbounded (boundCur == nil) small-dictionary (<= 4 entries or 0 matching
+// entries) early-return paths with NULLS LAST, ensuring trailing NULL and
+// Missing rows are preserved for OFFSET/LIMIT when non-null rows < topKCap,
+// and verifying exact NULL vs Missing kind counts independently of
+// SkipOrderByDocIDTieBreak.
+func TestW14BDictStringTopK_SmallSortedDictNullableNullsLast(t *testing.T) {
+	ctx := context.Background()
+
+	type rowSpec struct {
+		present bool
+		isNull  bool
+		val     string
+	}
+	fixtures := []struct {
+		name string
+		rows []rowSpec
+	}{
+		{
+			name: "AB_TwoNulls",
+			rows: []rowSpec{
+				{present: true, val: "a"},
+				{present: true, val: "b"},
+				{present: true, isNull: true},
+				{present: true, isNull: true},
+			},
+		},
+		{
+			name: "AB_NullAndMissing",
+			rows: []rowSpec{
+				{present: true, val: "a"},
+				{present: true, isNull: true},
+				{present: false}, // Missing
+				{present: true, val: "b"},
+				{present: true, isNull: true},
+				{present: false}, // Missing
+			},
+		},
+		{
+			name: "SingleVal_NullAndMissing_ZeroNonNullAfterNeq",
+			rows: []rowSpec{
+				{present: true, val: "a"},
+				{present: true, isNull: true},
+				{present: false}, // Missing
+				{present: true, isNull: true},
+			},
+		},
+	}
+
+	countNullMissingKinds := func(rows []Row) (nulls, missings int) {
+		for _, r := range rows {
+			if len(r.Values) == 0 {
+				continue
+			}
+			switch r.Values[0].Kind {
+			case KindNull:
+				nulls++
+			case KindMissing:
+				missings++
+			}
+		}
+		return nulls, missings
+	}
+
+	for _, fxSpec := range fixtures {
+		t.Run(fxSpec.name, func(t *testing.T) {
+			d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer func() { _ = cleanup() }()
+			mgr := collections.NewCollectionManager(d)
+
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "row"}); err != nil {
+				t.Fatalf("create row: %v", err)
+			}
+			rowCol, err := mgr.OpenCollection("row")
+			if err != nil {
+				t.Fatalf("open row: %v", err)
+			}
+			colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+				DocumentFormat: collections.DocumentFormatJSON,
+				Columns: []collections.ColumnStoreColumn{
+					{Name: "s", Path: "s", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: true, Owner: collections.TypedStorageOwnerColumnPart},
+				},
+				RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
+				ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
+				OmitPrimaryKeyIndex: true,
+			})
+			if err != nil {
+				t.Fatalf("opts: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "col", Options: colOpts}); err != nil {
+				t.Fatalf("create col: %v", err)
+			}
+			colCol, err := mgr.OpenCollection("col")
+			if err != nil {
+				t.Fatalf("open col: %v", err)
+			}
+
+			ids := make([][]byte, len(fxSpec.rows))
+			docs := make([][]byte, len(fxSpec.rows))
+			for i, rs := range fxSpec.rows {
+				ids[i] = []byte(fmt.Sprintf("doc-%02d", i))
+				doc := map[string]any{}
+				if rs.present {
+					if rs.isNull {
+						doc["s"] = nil
+					} else {
+						doc["s"] = rs.val
+					}
+				}
+				b, _ := json.Marshal(doc)
+				docs[i] = b
+			}
+			if _, err := rowCol.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("row insert: %v", err)
+			}
+			if _, err := colCol.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("col insert: %v", err)
+			}
+
+			plans := []struct {
+				name       string
+				plan       QueryPlan
+				fullWindow bool
+			}{
+				{
+					name: "ASC_NullsLast_Off2_Lim2",
+					plan: QueryPlan{
+						OrderBy:     []OrderBySpec{{Field: "s", Desc: false, NullsLast: true}},
+						PostProject: w14Proj("s"),
+						Offset:      2,
+						Limit:       2,
+					},
+				},
+				{
+					name: "DESC_NullsLast_Off2_Lim2",
+					plan: QueryPlan{
+						OrderBy:     []OrderBySpec{{Field: "s", Desc: true, NullsLast: true}},
+						PostProject: w14Proj("s"),
+						Offset:      2,
+						Limit:       2,
+					},
+				},
+				{
+					name:       "ASC_NullsLast_FullWindow",
+					fullWindow: true,
+					plan: QueryPlan{
+						OrderBy:     []OrderBySpec{{Field: "s", Desc: false, NullsLast: true}},
+						PostProject: w14Proj("s"),
+						Offset:      0,
+						Limit:       10,
+					},
+				},
+				{
+					name:       "ASC_NullsFirst_FullWindow",
+					fullWindow: true,
+					plan: QueryPlan{
+						OrderBy:     []OrderBySpec{{Field: "s", Desc: false, NullsLast: false}},
+						PostProject: w14Proj("s"),
+						Offset:      0,
+						Limit:       10,
+					},
+				},
+				{
+					name:       "NeqA_ASC_NullsLast_FullWindow",
+					fullWindow: true,
+					plan: QueryPlan{
+						Filter:      Neq(Field("s"), Lit(StringValue("a"))),
+						OrderBy:     []OrderBySpec{{Field: "s", Desc: false, NullsLast: true}},
+						PostProject: w14Proj("s"),
+						Offset:      0,
+						Limit:       10,
+					},
+				},
+				{
+					name: "NeqA_ASC_NullsLast_Off1_Lim2",
+					plan: QueryPlan{
+						Filter:      Neq(Field("s"), Lit(StringValue("a"))),
+						OrderBy:     []OrderBySpec{{Field: "s", Desc: false, NullsLast: true}},
+						PostProject: w14Proj("s"),
+						Offset:      1,
+						Limit:       2,
+					},
+				},
+			}
+
+			for _, sem := range []NullSemantics{NullSemanticsSQL, NullSemanticsMongo} {
+				for _, skipTieBreak := range []bool{true, false} {
+					opts := QueryOptions{
+						NullSemantics:            sem,
+						Workers:                  2,
+						OmitRowID:                true,
+						SkipOrderByDocIDTieBreak: skipTieBreak,
+					}
+					for _, pc := range plans {
+						label := fmt.Sprintf("%s/sem=%d/skipTie=%v", pc.name, sem, skipTieBreak)
+						cpRow, err := Compile(rowCol, mgr, pc.plan, opts)
+						if err != nil {
+							t.Fatalf("%s compile row: %v", label, err)
+						}
+						want, err := cpRow.Execute(ctx)
+						if err != nil {
+							t.Fatalf("%s exec row: %v", label, err)
+						}
+						cpCol, err := Compile(colCol, mgr, pc.plan, opts)
+						if err != nil {
+							t.Fatalf("%s compile col: %v", label, err)
+						}
+						dictStringTopKDisableW14.Store(false)
+						dictStringTopKDisableSortedDict.Store(false)
+						got, err := cpCol.Execute(ctx)
+						if err != nil {
+							t.Fatalf("%s exec col: %v", label, err)
+						}
+						w14AssertRowsEqualSem(t, label, got.Rows, want.Rows, sem, !skipTieBreak, false)
+						if pc.fullWindow {
+							gotNulls, gotMissings := countNullMissingKinds(got.Rows)
+							wantNulls, wantMissings := countNullMissingKinds(want.Rows)
+							if gotNulls != wantNulls || gotMissings != wantMissings {
+								t.Fatalf("%s kind counts mismatch: got (null=%d,missing=%d) want (null=%d,missing=%d)",
+									label, gotNulls, gotMissings, wantNulls, wantMissings)
+							}
+						}
+					}
 				}
 			}
 		})

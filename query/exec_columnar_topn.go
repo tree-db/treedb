@@ -2723,6 +2723,78 @@ func sortedDictSelectExtremeWindow(
 	return aStart, aEnd, bStart, bEnd, false
 }
 
+// countSortedDictExtremeWindow counts occurrences of codes inside the sorted
+// extreme window [aStart, aEnd) U [bStart, bEnd) into winCounts (length
+// (aEnd-aStart)+(bEnd-bStart)) and returns the total matched row count.
+func countSortedDictExtremeWindow(
+	codes []int64,
+	aStart, aEnd, bStart, bEnd int,
+	winCounts []uint32,
+) int64 {
+	aLen := aEnd - aStart
+	bLen := bEnd - bStart
+	var winTotal int64
+	if aLen == 0 || bLen == 0 {
+		var base int64
+		var span uint64
+		if bLen > 0 {
+			base, span = int64(bStart), uint64(bLen)
+		} else {
+			base, span = int64(aStart), uint64(aLen)
+		}
+		n := len(codes)
+		i := 0
+		for ; i+3 < n; i += 4 {
+			if u := uint64(codes[i] - base); u < span {
+				winCounts[u]++
+				winTotal++
+			}
+			if u := uint64(codes[i+1] - base); u < span {
+				winCounts[u]++
+				winTotal++
+			}
+			if u := uint64(codes[i+2] - base); u < span {
+				winCounts[u]++
+				winTotal++
+			}
+			if u := uint64(codes[i+3] - base); u < span {
+				winCounts[u]++
+				winTotal++
+			}
+		}
+		for ; i < n; i++ {
+			if u := uint64(codes[i] - base); u < span {
+				winCounts[u]++
+				winTotal++
+			}
+		}
+		return winTotal
+	}
+	aBase, aSpan := int64(aStart), uint64(aLen)
+	bBase, bSpan := int64(bStart), uint64(bLen)
+	uALen := uint64(aLen)
+	for _, c := range codes {
+		if u := uint64(c - bBase); u < bSpan {
+			winCounts[uALen+u]++
+			winTotal++
+		} else if u := uint64(c - aBase); u < aSpan {
+			winCounts[u]++
+			winTotal++
+		}
+	}
+	return winTotal
+}
+
+// withSortedDictExtremeWindowStack invokes fn with a stack-allocated zeroed
+// []uint32 buffer of length winLen (<= 1026), avoiding heap allocation and
+// keeping the common winLen <= 64 path on a small 256B stack frame.
+//
+//go:noinline
+func withSortedDictExtremeWindowLargeStack(winLen int, fn func(winCounts []uint32) error) error {
+	var largeWin [1026]uint32
+	return fn(largeWin[:winLen])
+}
+
 func exprContainsVolatileFunc(e *CompiledExpr) bool {
 	if e == nil {
 		return false
@@ -2856,7 +2928,6 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		sharedBound     = dictStringSharedBound{desc: desc}
 		workerHeaps     = make([]*dictStringTopKHeap, workers)
 		workerCounts    = make([][]uint32, workers)
-		workerWinCounts = make([][]uint32, workers)
 		workerCountMem  = make([]int64, workers)
 		workerLUT       = make([][]uint8, workers)
 		workerPartLUT   = make([]dictTopKPartLUT, workers)
@@ -2973,8 +3044,8 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 			return sc
 		}
 
-		countNullsWhenNoCands := func() {
-			if !nullsLast && (nullPassesFilter || missingPassesFilter) && (valid != nil || missing != nil) {
+		countNullsWhenNoCands := func(boundActive bool) {
+			if (!boundActive || !nullsLast) && (nullPassesFilter || missingPassesFilter) && (valid != nil || missing != nil) {
 				var bNulls, bMissings int64
 				for r := 0; r < batch.Rows; r++ {
 					if vis != nil && !vis[r] {
@@ -2996,7 +3067,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 		}
 
 		// Ultra-fast counting for 1..4 candidate codes without touching a dictLen counts slice.
-		countSmallCandsAndPush := func(cands []int64) error {
+		countSmallCandsAndPush := func(cands []int64, boundActive bool) error {
 			var smallCnt [4]int64
 			var bNulls, bMissings int64
 			codes := col.DictCodes
@@ -3052,7 +3123,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 					smallCnt[0], smallCnt[1], smallCnt[2], smallCnt[3] = n0, n1, n2, n3
 				}
 			} else {
-				trackNulls := !nullsLast && (nullPassesFilter || missingPassesFilter)
+				trackNulls := (!boundActive || !nullsLast) && (nullPassesFilter || missingPassesFilter)
 				for r := 0; r < batch.Rows; r++ {
 					if vis != nil && !vis[r] {
 						continue
@@ -3158,7 +3229,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 					dictScanHi = sortedDictLowerBoundString(arena, offs, dictLen, effCutoff)
 				}
 				if dictScanLo >= dictScanHi {
-					countNullsWhenNoCands()
+					countNullsWhenNoCands(true)
 					return nil
 				}
 			}
@@ -3166,7 +3237,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 			if skipSingleDictNeq {
 				dictSkipLo, dictSkipHi = sortedDictEqualRangeBytes(arena, offs, dictScanLo, dictScanHi, singleDictNeqVal)
 				if dictSkipLo == dictScanLo && dictSkipHi == dictScanHi {
-					countNullsWhenNoCands()
+					countNullsWhenNoCands(boundCur != nil)
 					return nil
 				}
 			} else {
@@ -3176,7 +3247,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 			if cp.filterExpr == nil || skipSingleDictNeq {
 				matchCount := (dictSkipLo - dictScanLo) + (dictScanHi - dictSkipHi)
 				if matchCount == 0 {
-					countNullsWhenNoCands()
+					countNullsWhenNoCands(boundCur != nil)
 					return nil
 				}
 				if matchCount <= 4 {
@@ -3201,7 +3272,7 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 							n++
 						}
 					}
-					return countSmallCandsAndPush(smallCands[:n])
+					return countSmallCandsAndPush(smallCands[:n], boundCur != nil)
 				}
 				if valid == nil && missing == nil && vis == nil && topKCap <= 1024 {
 					window := int(topKCap) + 2
@@ -3212,74 +3283,13 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 					bLen := bEnd - bStart
 					winLen := aLen + bLen
 
-					var stackWin [64]uint32
-					var winCounts []uint32
-					if winLen <= len(stackWin) {
-						winCounts = stackWin[:winLen]
-					} else {
-						wc := workerWinCounts[workerID]
-						if cap(wc) < winLen {
-							wc = make([]uint32, winLen)
-							workerWinCounts[workerID] = wc
-						} else {
-							wc = wc[:winLen]
-							clear(wc)
+					handledExtreme := false
+					runExtremeWindow := func(winCounts []uint32) error {
+						winTotal := countSortedDictExtremeWindow(col.DictCodes, aStart, aEnd, bStart, bEnd, winCounts)
+						if winTotal < topKCap && !coversAll {
+							return nil
 						}
-						winCounts = wc
-					}
-
-					var winTotal int64
-					codes := col.DictCodes
-					if aLen == 0 || bLen == 0 {
-						var base int64
-						var span uint64
-						if bLen > 0 {
-							base, span = int64(bStart), uint64(bLen)
-						} else {
-							base, span = int64(aStart), uint64(aLen)
-						}
-						n := len(codes)
-						i := 0
-						for ; i+3 < n; i += 4 {
-							if u := uint64(codes[i] - base); u < span {
-								winCounts[u]++
-								winTotal++
-							}
-							if u := uint64(codes[i+1] - base); u < span {
-								winCounts[u]++
-								winTotal++
-							}
-							if u := uint64(codes[i+2] - base); u < span {
-								winCounts[u]++
-								winTotal++
-							}
-							if u := uint64(codes[i+3] - base); u < span {
-								winCounts[u]++
-								winTotal++
-							}
-						}
-						for ; i < n; i++ {
-							if u := uint64(codes[i] - base); u < span {
-								winCounts[u]++
-								winTotal++
-							}
-						}
-					} else {
-						aBase, aSpan := int64(aStart), uint64(aLen)
-						bBase, bSpan := int64(bStart), uint64(bLen)
-						uALen := uint64(aLen)
-						for _, c := range codes {
-							if u := uint64(c - bBase); u < bSpan {
-								winCounts[uALen+u]++
-								winTotal++
-							} else if u := uint64(c - aBase); u < aSpan {
-								winCounts[u]++
-								winTotal++
-							}
-						}
-					}
-
-					if winTotal >= topKCap || coversAll {
+						handledExtreme = true
 						bCur := sharedBound.cur.Load()
 						lFull := localHeap.totalCount >= localHeap.limit && len(localHeap.entries) > 0
 						var lStr string
@@ -3380,6 +3390,20 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 								}
 							}
 						}
+						return nil
+					}
+
+					var winErr error
+					if winLen <= 64 {
+						var stackWin [64]uint32
+						winErr = runExtremeWindow(stackWin[:winLen])
+					} else {
+						winErr = withSortedDictExtremeWindowLargeStack(winLen, runExtremeWindow)
+					}
+					if winErr != nil {
+						return winErr
+					}
+					if handledExtreme {
 						return nil
 					}
 				}
@@ -3544,13 +3568,13 @@ func (cp *CompiledPlan) tryExecColumnarDictStringTopK(
 				pcCands.dictLen = dictLen
 			}
 			if len(cands) == 0 {
-				countNullsWhenNoCands()
+				countNullsWhenNoCands(true)
 				return nil
 			}
 			precomputedCands = cands
 
 			if len(cands) <= 4 {
-				return countSmallCandsAndPush(cands)
+				return countSmallCandsAndPush(cands, true)
 			}
 		}
 

@@ -25,7 +25,7 @@ const (
 	maxLeafPageReadCacheEntries        = 1 << 18
 	leafPageReadCacheWays              = 4
 	leafPageReadCacheMinShardSlabPages = 8
-	leafPageReadCacheMaxShardSlabPages = 32
+	leafPageReadCacheMaxShardSlabPages = 128
 	leafPageReadCacheSlabShards        = 16
 	// Bound miss-admission observer retries so high contention yields a skipped
 	// admission instead of unbounded reader spinning. 64 odd-epoch yields cover
@@ -2251,6 +2251,76 @@ func (c *leafPageReadCache) evictMatching(match func(fileID uint32) bool) uint64
 	return evicted
 }
 
+// retireLeafPtrs best-effort invalidates superseded COW outer-leaf entries from
+// the read cache after the new root is published, while keeping each slot's
+// 4 KiB backing buffer intact for zero-allocation reuse by subsequent flushes.
+// Uncached pointers skip immediately via a lock-free fingerprint scan, and
+// contended buckets/slots are skipped non-blockingly so concurrent readers are
+// never stalled.
+func (c *leafPageReadCache) retireLeafPtrs(ptrs []page.LeafLogPtr) uint64 {
+	if c == nil || len(ptrs) == 0 || c.capacity <= 0 || c.bucketCount <= 0 {
+		return 0
+	}
+	tbl := c.table.Load()
+	if tbl == nil {
+		return 0
+	}
+	var evicted uint64
+	for _, ptr := range ptrs {
+		key := newLeafPageReadCacheKey(ptr)
+		fp := leafPageReadCacheKeyFingerprint(key)
+		bucketIndex := c.bucketIndex(key)
+		start, end := c.bucketRange(bucketIndex)
+		matched := false
+		for i := start; i < end; i++ {
+			if tbl.slots[i].keyFP.Load() == fp {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		bucket := &tbl.buckets[bucketIndex]
+		if !bucket.mu.TryLock() {
+			continue
+		}
+		bucketEvicted := false
+		for i := start; i < end; i++ {
+			slot := &tbl.slots[i]
+			if slot.keyFP.Load() != fp {
+				continue
+			}
+			if !slot.mu.TryLock() {
+				continue
+			}
+			if slot.valid && slot.key == key {
+				slot.keyFP.Store(0)
+				slot.valid = false
+				slot.key = leafPageReadCacheKey{}
+				slot.recordChecksumVerified = false
+				slot.cowReadPolicy = valuelog.COWReadLimits{}
+				slot.clearCOWShapeCertLocked()
+				slot.pageChecksumVerified.Store(false)
+				slot.copiedPageChecksumVerified.Store(false)
+				slot.recent.Store(false)
+				c.entries.Add(^uint64(0))
+				c.evictions.Add(1)
+				evicted++
+				bucketEvicted = true
+				slot.mu.Unlock()
+				break
+			}
+			slot.mu.Unlock()
+		}
+		if bucketEvicted {
+			bucket.resetReadMissCandidateLocked()
+		}
+		bucket.mu.Unlock()
+	}
+	return evicted
+}
+
 func (c *leafPageReadCache) clearAndReleaseBacking() uint64 {
 	if c == nil || c.capacity <= 0 || c.bucketCount <= 0 {
 		return 0
@@ -2456,4 +2526,11 @@ func (db *DB) storeLeafPageReadCache(ptr page.LeafLogPtr, leafPage []byte) {
 		return
 	}
 	db.leafPageReadCache.storeWrite(ptr, leafPage)
+}
+
+func (db *DB) retireLeafPageReadCachePtrs(ptrs []page.LeafLogPtr) {
+	if db == nil || db.leafPageReadCache == nil || len(ptrs) == 0 {
+		return
+	}
+	db.leafPageReadCache.retireLeafPtrs(ptrs)
 }

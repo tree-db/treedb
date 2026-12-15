@@ -669,6 +669,7 @@ func (b *Batch) writeOptimistic(sync bool, intent *commandWALBatchIntent, maxEnt
 	if !rootLocksReleased {
 		b.db.writeMu.RUnlock()
 	}
+	b.db.retireLeafPageReadCachePtrs(applyResult.RetiredOuterLeafPtrs())
 	return true, nil
 }
 
@@ -911,6 +912,7 @@ func (b *Batch) writeSerializedAttempt(sync bool, intent *commandWALBatchIntent,
 	b.db.finalizeCommitPostWork(post)
 	b.db.releasePendingValueLogAppendFileIDsFromBatch(b.batch)
 	b.db.clearLeafGenerationReachabilityCaches()
+	b.db.retireLeafPageReadCachePtrs(applyResult.RetiredOuterLeafPtrs())
 	return nil
 }
 

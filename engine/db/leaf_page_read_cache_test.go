@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/pierrec/lz4/v4"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 type leafPageCacheTestFallback struct {
@@ -1694,5 +1694,162 @@ func TestLeafPageReadCacheVerifiedRecordUpgradeExistingOnly(t *testing.T) {
 	}
 	if stats := cache.stats(); stats.Stores != 2 || stats.Entries != 1 || stats.RecordChecksumVerifiedStores != 0 {
 		t.Fatalf("upgrade changed admission/store accounting: %+v", stats)
+	}
+}
+
+func TestLeafPageReadCache_RetireLeafPtrsReusesBackingWithoutAlloc(t *testing.T) {
+	cache := newLeafPageReadCache(64)
+	leafA := bytes.Repeat([]byte{0x11}, page.PageSize)
+	leafB := bytes.Repeat([]byte{0x22}, page.PageSize)
+
+	// Populate 16 pointers across the cache and record backing allocation.
+	ptrs := make([]page.LeafLogPtr, 16)
+	for i := range ptrs {
+		ptrs[i] = page.LeafLogPtr{FileID: 1, Offset: uint64((i + 1) * page.PageSize)}
+		cache.storeWrite(ptrs[i], leafA)
+	}
+	before := cache.stats()
+	beforeSlabAllocated := cache.slabAllocatedBytes.Load()
+	if before.Entries != 16 || before.BackingBytes != 16*page.PageSize {
+		t.Fatalf("initial stats=%+v, want entries=16 backing=%d", before, 16*page.PageSize)
+	}
+
+	// Retire all 16 pointers: entries drop to 0 while backing buffers remain warm.
+	evicted := cache.retireLeafPtrs(ptrs)
+	if evicted != 16 {
+		t.Fatalf("retireLeafPtrs evicted=%d, want 16", evicted)
+	}
+	afterRetire := cache.stats()
+	if afterRetire.Entries != 0 || afterRetire.BackingBytes != before.BackingBytes {
+		t.Fatalf("after retire stats=%+v, want entries=0 backing=%d", afterRetire, before.BackingBytes)
+	}
+	for _, ptr := range ptrs {
+		if _, ok := cache.get(ptr); ok {
+			t.Fatalf("retired ptr %+v still hit in cache", ptr)
+		}
+	}
+
+	// Re-storing into the same buckets must reuse warm backing buffers with 0
+	// new BackingBytes or slabAllocatedBytes.
+	usedOffsets := make(map[uint64]struct{}, len(ptrs))
+	for i := range ptrs {
+		nextPtr := page.LeafLogPtr{FileID: 2, Offset: uint64((i + 1) * page.PageSize)}
+		// Pick a distinct replacement pointer in the exact same bucket as ptrs[i].
+		wantBucket := cache.bucketIndex(newLeafPageReadCacheKey(ptrs[i]))
+		for {
+			_, dup := usedOffsets[nextPtr.Offset]
+			if !dup && cache.bucketIndex(newLeafPageReadCacheKey(nextPtr)) == wantBucket {
+				usedOffsets[nextPtr.Offset] = struct{}{}
+				break
+			}
+			nextPtr.Offset += page.PageSize
+		}
+		cache.storeWrite(nextPtr, leafB)
+	}
+	afterReuse := cache.stats()
+	afterSlabAllocated := cache.slabAllocatedBytes.Load()
+	if afterReuse.Entries != 16 {
+		t.Fatalf("after reuse entries=%d, want 16", afterReuse.Entries)
+	}
+	if afterReuse.BackingBytes != before.BackingBytes || afterSlabAllocated != beforeSlabAllocated {
+		t.Fatalf("expected warm backing reuse without new allocs: before(backing=%d slab=%d) after(backing=%d slab=%d)",
+			before.BackingBytes, beforeSlabAllocated, afterReuse.BackingBytes, afterSlabAllocated)
+	}
+}
+
+func TestDB_OuterLeafCOWOverwriteRetiresSupersededCacheSlots(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		IndexOuterLeavesInValueLog: true,
+		LeafPageReadCacheEntries:   4096,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	_, handoff, err := db.installCompactStorageLeafPageLog(CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
+		t.Fatalf("installCompactStorageLeafPageLog: %v", err)
+	}
+	if handoff != nil {
+		defer func() { _ = handoff.cleanup() }()
+	}
+	// Enable write-side read cache population on the installed leafPageLog to
+	// mirror production cached/kv outer-leaf write admission.
+	switch cur := db.leafPageLog.(type) {
+	case *leafPageLogWithRecordLengthHints:
+		cur.skipReadCache = false
+	case *leafPageLogLaneGroup:
+		for _, lane := range cur.lanes {
+			if wrapped, ok := lane.(*leafPageLogWithRecordLengthHints); ok {
+				wrapped.skipReadCache = false
+			}
+		}
+	}
+
+	// Write enough keys to create multiple outer leaf pages.
+	const numKeys = 300
+	writeRound := func(round byte) {
+		t.Helper()
+		b := db.NewBatch()
+		val := bytes.Repeat([]byte{round}, 128)
+		for i := 0; i < numKeys; i++ {
+			var k [16]byte
+			k[0] = 'k'
+			k[1] = byte(i >> 8)
+			k[2] = byte(i)
+			if err := b.Set(k[:], val); err != nil {
+				t.Fatalf("Set round=%d i=%d: %v", round, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write round=%d: %v", round, err)
+		}
+		_ = b.Close()
+	}
+
+	writeRound(1)
+	round1Entries := db.leafPageReadCache.stats().Entries
+	if round1Entries == 0 {
+		t.Fatal("expected non-zero leafPageReadCache entries after initial write")
+	}
+
+	// Hold an active snapshot from round 1 to verify retiring old leaf pointers
+	// from the read cache never breaks snapshot reads (which fall back to leaf_vlog).
+	snap := db.AcquireSnapshot()
+	defer func() { _ = snap.Close() }()
+
+	// Overwrite all keys for 5 additional rounds. Without retirement, entries
+	// would grow ~6x (6 * round1Entries); with retirement, superseded COW leaves
+	// are evicted so entries stay bounded near the live leaf count.
+	for r := byte(2); r <= 6; r++ {
+		writeRound(r)
+	}
+	afterStats := db.leafPageReadCache.stats()
+	if afterStats.Evictions == 0 {
+		t.Fatalf("expected superseded outer-leaf evictions > 0, got stats=%+v", afterStats)
+	}
+	if afterStats.Entries > round1Entries*2 {
+		t.Fatalf("cache entries grew linearly across COW overwrites: round1=%d after6Rounds=%d (stats=%+v)",
+			round1Entries, afterStats.Entries, afterStats)
+	}
+
+	// Verify round-1 snapshot still reads exact round-1 values via leaf_vlog fallback.
+	wantSnapVal := bytes.Repeat([]byte{1}, 128)
+	for i := 0; i < numKeys; i += 25 {
+		var k [16]byte
+		k[0] = 'k'
+		k[1] = byte(i >> 8)
+		k[2] = byte(i)
+		got, err := snap.Get(k[:])
+		if err != nil {
+			t.Fatalf("snap.Get(%d): %v", i, err)
+		}
+		if !bytes.Equal(got, wantSnapVal) {
+			t.Fatalf("snap.Get(%d) mismatch: got[0]=%d want 1", i, got[0])
+		}
 	}
 }

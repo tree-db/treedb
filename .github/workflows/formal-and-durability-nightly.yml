@@ -1,0 +1,237 @@
+name: Formal and Durability Nightly
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: formal-and-durability-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  formal-and-durability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Cache elan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan/toolchains
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/proofs/lean-toolchain') }}
+      - name: Install elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Cache Lake build artifacts
+        uses: actions/cache@v4
+        with:
+          path: internal/proofs/.lake/build
+          key: lake-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/proofs/lean-toolchain', 'internal/proofs/lakefile.toml', 'internal/proofs/**/*.lean') }}
+          restore-keys: |
+            lake-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/proofs/lean-toolchain', 'internal/proofs/lakefile.toml') }}-
+
+      - name: Build & Audit Pinned Lean 4 Proofs
+        id: lean_verify
+        run: |
+          set -euo pipefail
+          ./internal/proofs/verify.sh | tee /tmp/lean-verify.log
+          TOOLCHAIN="$(tr -d '[:space:]' < internal/proofs/lean-toolchain)"
+          EXPORTED="$(sed -nE 's/.*Audited ([0-9]+) exported theorems.*/\1/p' /tmp/lean-verify.log | tail -n 1)"
+          TOTAL_CONSTS="$(sed -nE 's/.*Elaborated-environment audit passed: ([0-9]+) theorem constants checked.*/\1/p' /tmp/lean-verify.log | tail -n 1)"
+          {
+            echo "toolchain=${TOOLCHAIN}"
+            echo "exported_theorems=${EXPORTED:-unknown}"
+            echo "total_theorem_constants=${TOTAL_CONSTS:-unknown}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "TREEDB_LEAN_ORACLE=$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle"
+            echo "TREEDB_REQUIRE_LEAN_ORACLE=1"
+            echo "TREEDB_LEAN_DEEP=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Deep Lean-vs-Go Differential Suites & Proof Contracts
+        id: lean_deep_diff
+        run: |
+          set -euo pipefail
+          umask 0022
+          go test -trimpath -race -count=1 -timeout 20m -v ./internal/proofs/... -skip '^TestMutation(SuiteKillsAll13Defects|GateDetectsUncaughtMutant)$'
+          CGO_ENABLED=0 go test -trimpath -count=1 -timeout 20m -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
+          CGO_ENABLED=0 go test -trimpath -count=1 -timeout 15m -v ./internal/rootpublication
+          CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/pager -run '^TestSwizzleLean'
+          CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/tree -run '^TestSwizzleLean'
+          CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/freelist -run '^TestSnapshotRetentionLean'
+          CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestLeanCrashOracleMutationControls)$'
+
+      - name: 13-Mutant Adversarial Gate & Meta-Controls (-race)
+        id: mutation_gate
+        run: |
+          set -euo pipefail
+          umask 0022
+          go test -trimpath -race -count=1 -v ./internal/proofs -run '^TestMutation(SuiteKillsAll13Defects|GateDetectsUncaughtMutant)$'
+
+      - name: 29/29 Continuous Modeled Power-Loss Witnesses & Live Lean CrashProtocol Cross-Check
+        id: power_loss
+        run: |
+          set -euo pipefail
+          umask 0022
+          rm -rf /tmp/pl-nightly /tmp/pl-summary.md /tmp/pl-summary.json
+          CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify \
+            -continuous \
+            -subset all \
+            -keep-evidence \
+            -out /tmp/pl-nightly \
+            -summary-json /tmp/pl-summary.json \
+            -summary-md /tmp/pl-summary.md
+          TREEDB_POWERLOSS_EVIDENCE_ROOT=/tmp/pl-nightly \
+            CGO_ENABLED=0 go test -trimpath -count=1 -timeout 15m -v ./internal/powerlossoracle \
+            -run '^TestPowerLossContinuousWitnessesMatchLeanCrashOracle$'
+
+      - name: StorageFuzz & Bounded Native Fuzzing
+        id: storage_fuzz
+        run: |
+          set -euo pipefail
+          umask 0022
+          CGO_ENABLED=0 go test -trimpath -count=1 -timeout 15m ./internal/storagefuzz
+          CGO_ENABLED=0 go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=45s -fuzzminimizetime=5s ./internal/storagefuzz
+          CGO_ENABLED=0 go test -trimpath -run '^$' -fuzz '^FuzzStorageCollections$' -parallel=1 -fuzztime=30s -fuzzminimizetime=5s ./collections
+
+      - name: Publish Formal & Durability Verification Scorecard
+        if: always()
+        env:
+          LEAN_VERIFY_OUTCOME: ${{ steps.lean_verify.outcome }}
+          LEAN_TOOLCHAIN: ${{ steps.lean_verify.outputs.toolchain }}
+          LEAN_EXPORTED_THEOREMS: ${{ steps.lean_verify.outputs.exported_theorems }}
+          LEAN_TOTAL_CONSTANTS: ${{ steps.lean_verify.outputs.total_theorem_constants }}
+          LEAN_DEEP_DIFF_OUTCOME: ${{ steps.lean_deep_diff.outcome }}
+          MUTATION_GATE_OUTCOME: ${{ steps.mutation_gate.outcome }}
+          POWER_LOSS_OUTCOME: ${{ steps.power_loss.outcome }}
+          STORAGE_FUZZ_OUTCOME: ${{ steps.storage_fuzz.outcome }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+
+          def badge(outcome: str) -> str:
+              if outcome == "success":
+                  return "PASS"
+              if outcome == "failure":
+                  return "FAILED"
+              return "SKIPPED (unavailable)"
+
+          lean_outcome = os.environ.get("LEAN_VERIFY_OUTCOME", "")
+          deep_outcome = os.environ.get("LEAN_DEEP_DIFF_OUTCOME", "")
+          mut_outcome = os.environ.get("MUTATION_GATE_OUTCOME", "")
+          pl_outcome = os.environ.get("POWER_LOSS_OUTCOME", "")
+          fuzz_outcome = os.environ.get("STORAGE_FUZZ_OUTCOME", "")
+
+          tc = os.environ.get("LEAN_TOOLCHAIN", "") or "unavailable"
+          exp_thms = os.environ.get("LEAN_EXPORTED_THEOREMS", "") or "unavailable"
+          tot_consts = os.environ.get("LEAN_TOTAL_CONSTANTS", "") or "unavailable"
+
+          if lean_outcome == "success":
+              lean_notes = f"{exp_thms} exported user theorems ({tot_consts} theorem constants), 0 `sorry`, 0 `admit`, 0 custom axioms"
+          elif lean_outcome == "failure":
+              lean_notes = "FAILED (audit/build did not pass; see `Build & Audit Pinned Lean 4 Proofs` logs)"
+          else:
+              lean_notes = "SKIPPED (unavailable)"
+
+          if deep_outcome == "success":
+              deep_notes = "~72k+ randomized/exhaustive inputs across all 6 domains / 7 Go packages (50k WAL v2 cases, 10k COW traces (up to 400k ops), 10k swizzle traces, plus CRC basis/4-way, capsule/StoreID exhaustive, and crash-protocol parity) + `TestProofContracts`"
+          elif deep_outcome == "failure":
+              deep_notes = "FAILED (see `Deep Lean-vs-Go Differential Suites & Proof Contracts` logs)"
+          else:
+              deep_notes = "SKIPPED (unavailable)"
+
+          if mut_outcome == "success":
+              mut_notes = "`TestMutationSuiteKillsAll13Defects` (13/13 killed) + `TestMutationGateDetectsUncaughtMutant` (`-race`, live Lean oracle)"
+          elif mut_outcome == "failure":
+              mut_notes = "FAILED (see `13-Mutant Adversarial Gate & Meta-Controls` logs)"
+          else:
+              mut_notes = "SKIPPED (unavailable)"
+
+          pl_line = badge(pl_outcome)
+          pl_json = "/tmp/pl-summary.json"
+          if pl_outcome in ("success", "failure") and os.path.isfile(pl_json):
+              with open(pl_json, "r", encoding="utf-8") as fh:
+                  pl = json.load(fh)
+              pl_line = (
+                  f"{pl_line} ({pl.get('cases_passed', 0)}/{pl.get('cases_total', 0)} passed, "
+                  f"{pl.get('cases_skipped', 0)} skipped, {pl.get('cases_failed', 0)} failed)"
+              )
+
+          if pl_outcome == "success":
+              pl_notes = "`power_loss_certify -continuous -subset all` + `TestPowerLossContinuousWitnessesMatchLeanCrashOracle` (29 live witnesses)"
+          elif pl_outcome == "failure":
+              pl_notes = "FAILED (see `29/29 Continuous Modeled Power-Loss Witnesses` logs)"
+          else:
+              pl_notes = "SKIPPED (unavailable)"
+
+          if fuzz_outcome == "success":
+              fuzz_notes = "`go test ./internal/storagefuzz`, `FuzzStorageKV` (45s), `FuzzStorageCollections` (30s)"
+          elif fuzz_outcome == "failure":
+              fuzz_notes = "FAILED (see `StorageFuzz & Bounded Native Fuzzing` logs)"
+          else:
+              fuzz_notes = "SKIPPED (unavailable)"
+
+          sha = os.environ.get("GITHUB_SHA", "unknown")
+          ref = os.environ.get("GITHUB_REF", "unknown")
+          event = os.environ.get("GITHUB_EVENT_NAME", "unknown")
+
+          print("# TreeDB Formal & Durability Verification Scorecard")
+          print()
+          print(f"- **Commit SHA:** `{sha}`")
+          print(f"- **Ref / Trigger:** `{ref}` (`{event}`)")
+          print(f"- **Pinned Lean 4 Toolchain:** `{tc}`")
+          print(f"- **GitHub Releases Created:** None (continuous verification only)")
+          print()
+          print("| Verification Gate | Status | Scope / Notes |")
+          print("| --- | --- | --- |")
+          print(f"| Lean 4 Proof Build & Axiom Audit (`verify.sh`) | **{badge(lean_outcome)}** | {lean_notes} |")
+          print(f"| Deep Lean-vs-Go Differential Fuzzing (`TREEDB_LEAN_DEEP=1`) | **{badge(deep_outcome)}** | {deep_notes} |")
+          print(f"| 13-Mutant Adversarial Gate & Meta-Controls | **{badge(mut_outcome)}** | {mut_notes} |")
+          print(f"| Continuous Modeled Power-Loss & Live Lean CrashProtocol | **{pl_line}** | {pl_notes} |")
+          print(f"| `internal/storagefuzz` + Bounded Native Fuzzing | **{badge(fuzz_outcome)}** | {fuzz_notes} |")
+
+          pl_md = "/tmp/pl-summary.md"
+          if pl_outcome in ("success", "failure") and os.path.isfile(pl_md):
+              print()
+              print("<details><summary>Continuous Power-Loss Summary</summary>")
+              print()
+              with open(pl_md, "r", encoding="utf-8") as fh:
+                  print(fh.read().strip())
+              print()
+              print("</details>")
+          PY
+
+      - name: Cleanup Temporary Power-Loss Evidence
+        if: always()
+        run: rm -rf /tmp/pl-nightly /tmp/pl-summary.md /tmp/pl-summary.json /tmp/lean-verify.log
+
+      - name: Save Go build cache (main only)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}

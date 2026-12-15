@@ -468,6 +468,9 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 		if client == nil {
 			t.Fatalf("%s=1 requires a live Lean oracle client", EnvUpdateLeanVectors)
 		}
+		if len(seedVectors) == 0 {
+			t.Fatalf("%s=1: cannot regenerate golden vectors for %q with empty seedVectors", EnvUpdateLeanVectors, domain)
+		}
 		updated := make([]GoldenVector, 0, len(seedVectors))
 		for _, v := range seedVectors {
 			canonIn, err := canonicalJSON(v.Input)

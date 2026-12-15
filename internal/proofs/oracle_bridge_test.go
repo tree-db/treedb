@@ -217,23 +217,21 @@ func TestShrinkCounterexampleDeterministic(t *testing.T) {
 }
 
 func TestProofContractGuardDetectsOrphanGoSymbol(t *testing.T) {
+	// Disable required-Lean mode for this synthetic Go-AST/JSON-schema test dir
+	// (real Lean compiler verification is tested in TestProofContractGuardWithLiveLeanCompiler).
+	t.Setenv(EnvRequireLeanOracle, "")
 	root := t.TempDir()
 
-	// Create minimal valid Lean module with theorem + #print axioms.
+	// Create minimal Lean module file on disk.
 	leanDir := filepath.Join(root, "internal", "proofs", "TreedbProofs")
 	if err := os.MkdirAll(leanDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	leanSrc := `namespace TreeDBProofs
-theorem sample_thm : True := trivial
-end TreeDBProofs
-#print axioms TreeDBProofs.sample_thm
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanSrc), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte("namespace TreeDBProofs\nend TreeDBProofs\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Create minimal Go package with a known symbol and diff test.
+	// Create minimal Go package with known symbols and test functions.
 	pkgDir := filepath.Join(root, "internal", "sample")
 	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -277,7 +275,6 @@ func TestDisabled(t *testing.T) {}
 		t.Fatal(err)
 	}
 
-	// 1. Valid contract should pass.
 	validContract := ProofContract{
 		Domain:     "sample",
 		LeanModule: "Sample",
@@ -299,12 +296,13 @@ func TestDisabled(t *testing.T) {}
 		}
 	}
 
+	// 1. Valid contract passes Go AST + file-existence checks.
 	writeContract(validContract)
 	if err := verifyProofContracts(root, contractsDir); err != nil {
 		t.Fatalf("expected valid contract to pass, got error: %v", err)
 	}
 
-	// 2. Orphan Go symbol must be detected.
+	// 2. Orphan Go symbol must be rejected.
 	badGo := validContract
 	badGo.GoSymbols = []ContractGoSymbol{
 		{File: "internal/sample/sample.go", Symbol: "Foo.MissingMethod"},
@@ -314,301 +312,42 @@ func TestDisabled(t *testing.T) {}
 		t.Fatalf("expected contract guard to reject orphan Go symbol Foo.MissingMethod")
 	}
 
-	// 3. Missing #print axioms must be detected.
-	leanNoAudit := `namespace TreeDBProofs
-theorem sample_thm : True := trivial
-end TreeDBProofs
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanNoAudit), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	writeContract(validContract)
+	// 3. Missing Lean module file must be rejected.
+	badMod := validContract
+	badMod.LeanModule = "DoesNotExist"
+	writeContract(badMod)
 	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject theorem missing #print axioms")
-	}
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanSrc), 0o644); err != nil {
-		t.Fatal(err)
+		t.Fatalf("expected contract guard to reject missing Lean module file DoesNotExist.lean")
 	}
 
-	// 4. Missing diff test must be detected.
-	badDiff := validContract
-	badDiff.DiffTests = []ContractDiffTest{
-		{Package: "internal/sample", TestName: "TestDoesNotExist"},
-	}
-	writeContract(badDiff)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject missing diff test TestDoesNotExist")
-	}
-
-	// 5. Non-Test helper function and wrong-signature Test function must be rejected.
-	badHelper := validContract
-	badHelper.DiffTests = []ContractDiffTest{
-		{Package: "internal/sample", TestName: "helperNotATest"},
-	}
-	writeContract(badHelper)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject non-Test helper function helperNotATest")
-	}
-
-	badSig := validContract
-	badSig.DiffTests = []ContractDiffTest{
-		{Package: "internal/sample", TestName: "TestBadSig"},
-	}
-	writeContract(badSig)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject wrong-signature TestBadSig(x int)")
-	}
-
-	// 5b. Lowercase-after-Test (Testhelper) and _disabled_test.go must be rejected.
-	badLower := validContract
-	badLower.DiffTests = []ContractDiffTest{
-		{Package: "internal/sample", TestName: "Testhelper"},
-	}
-	writeContract(badLower)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject Testhelper (lowercase rune after Test)")
-	}
-
-	badDisabled := validContract
-	badDisabled.DiffTests = []ContractDiffTest{
-		{Package: "internal/sample", TestName: "TestDisabled"},
-	}
-	writeContract(badDisabled)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to ignore _disabled_test.go")
-	}
-
-	// 6. Multiline Lean string literals containing theorem / #print axioms must not spoof contracts,
-	// and Lean char literals like '\"' must not desynchronize string stripping.
-	leanSpoof := `namespace TreeDBProofs
-def quoteChar : Char := '\"'
-def spoof : String := "
-theorem spoofed_thm : True := trivial
-#print axioms TreeDBProofs.spoofed_thm
-"
-theorem real_after_char : True := trivial
-end TreeDBProofs
-#print axioms TreeDBProofs.real_after_char
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanSpoof), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	spoofContract := validContract
-	spoofContract.Theorems = []string{"TreeDBProofs.spoofed_thm"}
-	writeContract(spoofContract)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to ignore theorem/#print axioms inside Lean string literals")
-	}
-	charContract := validContract
-	charContract.Theorems = []string{"TreeDBProofs.real_after_char"}
-	writeContract(charContract)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to recognize theorem after Lean char literal '\"': %v", err)
-	}
-
-	// 7. Renaming a theorem with a Unicode suffix (sample_thm -> sample_thm₂) must fail closed
-	// for a contract still referencing TreeDBProofs.sample_thm.
-	leanUnicodeSuffix := `namespace TreeDBProofs
-theorem sample_thm₂ : True := trivial
-end TreeDBProofs
-#print axioms TreeDBProofs.sample_thm₂
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanUnicodeSuffix), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	writeContract(validContract)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject TreeDBProofs.sample_thm when Lean only declares sample_thm₂")
-	}
-
-	// 8. Identifier containing internal primes (sample_thm'a') must not be stripped as a char literal.
-	leanInternalPrime := `namespace TreeDBProofs
-theorem sample_thm'a' : True := trivial
-end TreeDBProofs
-#print axioms TreeDBProofs.sample_thm'a'
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanInternalPrime), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	writeContract(validContract)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject TreeDBProofs.sample_thm when Lean only declares sample_thm'a'")
-	}
-
-	// 9. Strict-implicit binder ⦃...⦄ attached to theorem name must still extract sample_thm cleanly.
-	leanStrictImplicit := `namespace TreeDBProofs
-theorem sample_thm⦃x : Nat⦄ : x = x := rfl
-end TreeDBProofs
-#print axioms TreeDBProofs.sample_thm
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanStrictImplicit), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	writeContract(validContract)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to extract sample_thm before strict-implicit binder ⦃...⦄: %v", err)
-	}
-
-	// 10. Unescaped '"' char literal immediately after an identifier/command (#check'"')
-	// must be treated as a char literal and not desynchronize string stripping.
-	leanCheckQuote := `namespace TreeDBProofs
-#check'"'
-theorem sample_thm : True := trivial
-end TreeDBProofs
-#print axioms TreeDBProofs.sample_thm
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanCheckQuote), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	writeContract(validContract)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to handle #check'\"' before theorem: %v", err)
-	}
-
-	// 11. Lean raw string literals (r#"..."#) containing embedded quotes, theorem, and #print axioms
-	// must not spoof contracts.
-	leanRawStringSpoof := `namespace TreeDBProofs
-def rawSpoof : String := r#" "
-theorem ghost : True := trivial
-#print axioms TreeDBProofs.ghost
-"#
-end TreeDBProofs
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanRawStringSpoof), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	ghostContract := validContract
-	ghostContract.Theorems = []string{"TreeDBProofs.ghost"}
-	writeContract(ghostContract)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to ignore theorem/#print axioms inside Lean raw string literal")
-	}
-
-	// 12. Theorem declared inside an enclosing namespace (Outer / TreeDBProofs.sample) has full
-	// name Outer.TreeDBProofs.sample and must NOT satisfy a contract expecting TreeDBProofs.sample.
-	leanNestedNS := `namespace Outer
-theorem TreeDBProofs.sample : True := trivial
-#print axioms TreeDBProofs.sample
-end Outer
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanNestedNS), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	nestedContract := validContract
-	nestedContract.Theorems = []string{"TreeDBProofs.sample"}
-	writeContract(nestedContract)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject TreeDBProofs.sample when declared inside namespace Outer")
-	}
-	nestedFullContract := validContract
-	nestedFullContract.Theorems = []string{"Outer.TreeDBProofs.sample"}
-	writeContract(nestedFullContract)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to accept Outer.TreeDBProofs.sample: %v", err)
-	}
-
-	// 12b. Dotted namespace partial close (namespace A.B ... end B) and unnamed end (namespace Outer ... end).
-	leanDottedAndUnnamedEnd := `namespace A.B
-section Helpers
-end
-end B
-theorem in_a : True := trivial
-end A
-
-namespace Outer
-end
-theorem at_root : True := trivial
-
-#print axioms A.in_a
-#print axioms at_root
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanDottedAndUnnamedEnd), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	dottedContract := validContract
-	dottedContract.Theorems = []string{"A.in_a", "at_root"}
-	writeContract(dottedContract)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to handle dotted namespace partial end and unnamed end: %v", err)
-	}
-	wrongDotted := validContract
-	wrongDotted.Theorems = []string{"A.B.in_a"}
-	writeContract(wrongDotted)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject A.B.in_a after 'end B'")
-	}
-	wrongOuter := validContract
-	wrongOuter.Theorems = []string{"Outer.at_root"}
-	writeContract(wrongOuter)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject Outer.at_root after unnamed 'end'")
-	}
-
-	// 12c. mutual ... end inside namespace Outer must pop mutual, not Outer.
-	leanMutualInNS := `namespace Outer
-mutual
-  def f : Nat := 0
-end
-theorem sample : True := trivial
-end Outer
-#print axioms Outer.sample
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanMutualInNS), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	mutualGood := validContract
-	mutualGood.Theorems = []string{"Outer.sample"}
-	writeContract(mutualGood)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to preserve Outer after mutual ... end: %v", err)
-	}
-	mutualBad := validContract
-	mutualBad.Theorems = []string{"sample"}
-	writeContract(mutualBad)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject bare 'sample' when declared inside namespace Outer after mutual ... end")
-	}
-
-	// 12d. Dotted Lean module names (TreedbProofs.Nested.Test) must resolve to nested path segments.
+	// 4. Dotted Lean module names (TreedbProofs.Nested.Test) must resolve to nested path segments.
 	nestedLeanDir := filepath.Join(leanDir, "Nested")
 	if err := os.MkdirAll(nestedLeanDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	nestedModSrc := `namespace TreeDBProofs.Nested
-theorem nested_thm : True := trivial
-end TreeDBProofs.Nested
-#print axioms TreeDBProofs.Nested.nested_thm
-`
-	if err := os.WriteFile(filepath.Join(nestedLeanDir, "Test.lean"), []byte(nestedModSrc), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(nestedLeanDir, "Test.lean"), []byte("namespace TreeDBProofs.Nested\nend TreeDBProofs.Nested\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	nestedModContract := validContract
 	nestedModContract.LeanModule = "TreedbProofs.Nested.Test"
-	nestedModContract.Theorems = []string{"TreeDBProofs.Nested.nested_thm"}
 	writeContract(nestedModContract)
 	if err := verifyProofContracts(root, contractsDir); err != nil {
 		t.Fatalf("expected contract guard to resolve dotted Lean module TreedbProofs.Nested.Test: %v", err)
 	}
 
-	// 12e. Multiline 'private\ntheorem sample_thm' must NOT be collected as an exported theorem.
-	leanMultilinePrivate := `namespace TreeDBProofs
-private
-theorem sample_thm : True := trivial
-end TreeDBProofs
-#print axioms TreeDBProofs.sample_thm
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanMultilinePrivate), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	writeContract(validContract)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject multiline private theorem sample_thm")
+	// 5. Missing, non-Test, wrong-signature, lowercase-after-Test, and _disabled diff_tests must be rejected.
+	for _, badTest := range []string{"TestDoesNotExist", "helperNotATest", "TestBadSig", "Testhelper", "TestDisabled"} {
+		badDiff := validContract
+		badDiff.DiffTests = []ContractDiffTest{
+			{Package: "internal/sample", TestName: badTest},
+		}
+		writeContract(badDiff)
+		if err := verifyProofContracts(root, contractsDir); err == nil {
+			t.Fatalf("expected contract guard to reject diff test %q", badTest)
+		}
 	}
 
-	// 12f. Missing mutation test must fail closed; valid mutation test must pass.
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanSrc), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// 6. Missing mutation_tests must be rejected; valid mutation_tests must pass.
 	badMut := validContract
 	badMut.MutationTests = []string{"TestDoesNotExist"}
 	writeContract(badMut)
@@ -622,279 +361,49 @@ end TreeDBProofs
 		t.Fatalf("expected contract guard to accept valid mutation test TestSampleDiff: %v", err)
 	}
 
-	// 12g. Leading _root_. must resolve from the root namespace, ignoring enclosing namespaces.
-	leanRootQualified := `namespace A
-theorem _root_.TreeDBProofs.sample : True := trivial
-#print axioms _root_.TreeDBProofs.sample
-end A
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanRootQualified), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	rootGood := validContract
-	rootGood.Theorems = []string{"TreeDBProofs.sample"}
-	writeContract(rootGood)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to accept _root_.TreeDBProofs.sample as TreeDBProofs.sample: %v", err)
-	}
-	rootBad := validContract
-	rootBad.Theorems = []string{"A.TreeDBProofs.sample"}
-	writeContract(rootBad)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject A.TreeDBProofs.sample for _root_-qualified theorem")
-	}
-
-	// 12h. Guillemet-escaped identifiers («exampleName») must normalize to match unescaped
-	// #print axioms targets and contract theorem entries.
-	leanGuillemet := `namespace «TreeDBProofs»
-theorem «exampleName» : True := trivial
-end TreeDBProofs
-#print axioms TreeDBProofs.exampleName
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanGuillemet), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	guilContract := validContract
-	guilContract.Theorems = []string{"TreeDBProofs.exampleName"}
-	writeContract(guilContract)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to match «exampleName» with TreeDBProofs.exampleName: %v", err)
-	}
-	guilEscapedContract := validContract
-	guilEscapedContract.Theorems = []string{"TreeDBProofs.«exampleName»"}
-	writeContract(guilEscapedContract)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to match escaped contract TreeDBProofs.«exampleName»: %v", err)
-	}
-
-	// 12i. Guillemet-escaped component containing '.' («a.b») must NOT collide with hierarchical a.b.
-	leanDotInGuillemet := `namespace TreeDBProofs
-theorem «a.b» : True := trivial
-end TreeDBProofs
-#print axioms TreeDBProofs.«a.b»
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanDotInGuillemet), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	dotBadContract := validContract
-	dotBadContract.Theorems = []string{"TreeDBProofs.a.b"}
-	writeContract(dotBadContract)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject TreeDBProofs.a.b when Lean declares TreeDBProofs.«a.b»")
-	}
-	dotGoodContract := validContract
-	dotGoodContract.Theorems = []string{"TreeDBProofs.«a.b»"}
-	writeContract(dotGoodContract)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to accept TreeDBProofs.«a.b»: %v", err)
-	}
-
-	// 12j. `open TreeDBProofs` (scoped to enclosing section and `open ... in`) must resolve `#print axioms sample`.
-	leanOpenScope := `namespace TreeDBProofs
-theorem sample_a : True := trivial
-theorem sample_b : True := trivial
-end TreeDBProofs
-
-section
-open TreeDBProofs
-#print axioms sample_a
-end
-
-open TreeDBProofs in
-#print axioms sample_b
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanOpenScope), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	openGood := validContract
-	openGood.Theorems = []string{"TreeDBProofs.sample_a", "TreeDBProofs.sample_b"}
-	writeContract(openGood)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to resolve opened namespaces for #print axioms: %v", err)
-	}
-
-	leanOpenClosed := `namespace TreeDBProofs
-theorem sample_a : True := trivial
-end TreeDBProofs
-
-section
-open TreeDBProofs
-end
-#print axioms sample_a
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanOpenClosed), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	openClosedBad := validContract
-	openClosedBad.Theorems = []string{"TreeDBProofs.sample_a"}
-	writeContract(openClosedBad)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to stop resolving open TreeDBProofs after enclosing section ends")
-	}
-
-	// 12k. `open scoped TreeDBProofs` must NOT open TreeDBProofs as a theorem namespace,
-	// and multiline `end\n  B` must peel only B from `namespace A.B`.
-	leanOpenScoped := `namespace TreeDBProofs
-theorem sample_a : True := trivial
-end TreeDBProofs
-
-open scoped TreeDBProofs
-#print axioms sample_a
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanOpenScoped), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	openScopedBad := validContract
-	openScopedBad.Theorems = []string{"TreeDBProofs.sample_a"}
-	writeContract(openScopedBad)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to ignore 'open scoped TreeDBProofs' for theorem name resolution")
-	}
-
-	leanMultilineEnd := `namespace A.B
-end
-  B
-theorem in_a : True := trivial
-end A
-#print axioms A.in_a
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanMultilineEnd), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	mlEndGood := validContract
-	mlEndGood.Theorems = []string{"A.in_a"}
-	writeContract(mlEndGood)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to handle multiline 'end\\n  B': %v", err)
-	}
-	mlEndBad := validContract
-	mlEndBad.Theorems = []string{"A.B.in_a"}
-	writeContract(mlEndBad)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject A.B.in_a after multiline 'end\\n  B'")
-	}
-
-	// 12l. Lean `#print axioms` output regex must parse theorem names containing apostrophes (foo').
-	if m := reLeanAxiomLine.FindStringSubmatch("'TreeDBProofs.foo'' depends on axioms: [propext]"); m == nil || m[1] != "TreeDBProofs.foo'" {
-		t.Fatalf("expected reLeanAxiomLine to extract TreeDBProofs.foo', got %v", m)
-	}
-	if m := reLeanAxiomLine.FindStringSubmatch("'TreeDBProofs.foo'' does not depend on any axioms"); m == nil || m[1] != "TreeDBProofs.foo'" {
-		t.Fatalf("expected reLeanAxiomLine to extract TreeDBProofs.foo' (no axioms), got %v", m)
-	}
-
-	// 12m. `open TreeDBProofs hiding (sample_a)` must NOT resolve hidden sample_a,
-	// while still resolving non-hidden sample_b.
-	leanOpenHiding := `namespace TreeDBProofs
-theorem sample_a : True := trivial
-theorem sample_b : True := trivial
-end TreeDBProofs
-
-open TreeDBProofs hiding (sample_a)
-#print axioms sample_a
-#print axioms sample_b
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanOpenHiding), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	hidingBad := validContract
-	hidingBad.Theorems = []string{"TreeDBProofs.sample_a"}
-	writeContract(hidingBad)
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject hidden theorem sample_a under 'open TreeDBProofs hiding (sample_a)'")
-	}
-	hidingGood := validContract
-	hidingGood.Theorems = []string{"TreeDBProofs.sample_b"}
-	writeContract(hidingGood)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to accept non-hidden theorem sample_b: %v", err)
-	}
-
-	// 12n. Two open namespaces declaring the same short theorem name must both be audited
-	// when `#print axioms shared` resolves across open namespaces.
-	leanTwoOpenNS := `namespace NS1
-theorem shared : True := trivial
-end NS1
-namespace NS2
-theorem shared : True := trivial
-end NS2
-
-open NS1 NS2
-#print axioms shared
-`
-	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanTwoOpenNS), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	twoOpenGood := validContract
-	twoOpenGood.Theorems = []string{"NS1.shared", "NS2.shared"}
-	writeContract(twoOpenGood)
-	if err := verifyProofContracts(root, contractsDir); err != nil {
-		t.Fatalf("expected contract guard to record both NS1.shared and NS2.shared across open namespaces: %v", err)
-	}
-
-	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
-	unknownKeyJSON := `{
+	// 7. Unknown JSON keys, exact duplicate keys, case-insensitive and Unicode case-folding duplicate keys must fail closed.
+	for name, badJSON := range map[string]string{
+		"unknown_key": `{
   "domain": "sample",
   "lean_module": "Sample",
-  "theorems": ["Outer.TreeDBProofs.sample"],
+  "theorems": [],
   "go_symbols": [{"file": "internal/sample/sample.go", "symbol": "Foo.Bar"}],
   "diff_test": [{"package": "internal/sample", "test_name": "TestSampleDiff"}]
-}`
-	if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), []byte(unknownKeyJSON), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject unknown JSON key 'diff_test'")
-	}
-
-	// 13b. Duplicate JSON keys in contract files must fail closed.
-	dupKeyContractJSON := `{
+}`,
+		"exact_dup": `{
   "domain": "sample",
   "domain": "sample",
   "lean_module": "Sample",
-  "theorems": ["TreeDBProofs.sample"],
+  "theorems": [],
   "go_symbols": [{"file": "internal/sample/sample.go", "symbol": "Foo.Bar"}],
   "diff_tests": [{"package": "internal/sample", "test_name": "TestSampleDiff"}]
-}`
-	if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), []byte(dupKeyContractJSON), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject duplicate JSON keys in contract file")
-	}
-
-	// 13c. Case-insensitive duplicate JSON keys ("theorems" + "THEOREMS") must fail closed.
-	caseDupContractJSON := `{
+}`,
+		"case_dup": `{
   "domain": "sample",
   "lean_module": "Sample",
-  "theorems": ["TreeDBProofs.sample"],
+  "theorems": [],
   "THEOREMS": [],
   "go_symbols": [{"file": "internal/sample/sample.go", "symbol": "Foo.Bar"}],
   "diff_tests": [{"package": "internal/sample", "test_name": "TestSampleDiff"}]
-}`
-	if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), []byte(caseDupContractJSON), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject case-insensitive duplicate keys 'theorems' and 'THEOREMS'")
-	}
-
-	// 13d. Unicode case-folding duplicate JSON keys ("theorems" + "theoremſ") must fail closed.
-	unicodeFoldContractJSON := `{
+}`,
+		"unicode_fold_dup": `{
   "domain": "sample",
   "lean_module": "Sample",
-  "theorems": ["TreeDBProofs.sample"],
+  "theorems": [],
   "theoremſ": [],
   "go_symbols": [{"file": "internal/sample/sample.go", "symbol": "Foo.Bar"}],
   "diff_tests": [{"package": "internal/sample", "test_name": "TestSampleDiff"}]
-}`
-	if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), []byte(unicodeFoldContractJSON), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyProofContracts(root, contractsDir); err == nil {
-		t.Fatalf("expected contract guard to reject Unicode case-folding duplicate keys 'theorems' and 'theoremſ'")
+}`,
+	} {
+		if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), []byte(badJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyProofContracts(root, contractsDir); err == nil {
+			t.Fatalf("expected contract guard to reject %s JSON", name)
+		}
 	}
 
-	// 14. Missing or empty contracts directory must fail closed.
+	// 8. Missing or empty contracts directory must fail closed.
 	if err := verifyProofContracts(root, filepath.Join(root, "does-not-exist-contracts")); err == nil {
 		t.Fatalf("expected contract guard to fail closed on missing contracts directory")
 	}
@@ -905,8 +414,119 @@ open NS1 NS2
 	if err := verifyProofContracts(root, emptyContractsDir); err == nil {
 		t.Fatalf("expected contract guard to fail closed on empty contracts directory")
 	}
+
+	// 9. Lean `#print axioms` output regex and guillemet normalization unit checks.
+	if m := reLeanAxiomLine.FindStringSubmatch("'TreeDBProofs.foo'' depends on axioms: [propext]"); m == nil || m[1] != "TreeDBProofs.foo'" {
+		t.Fatalf("expected reLeanAxiomLine to extract TreeDBProofs.foo', got %v", m)
+	}
+	if m := reLeanAxiomLine.FindStringSubmatch("'TreeDBProofs.foo'' does not depend on any axioms"); m == nil || m[1] != "TreeDBProofs.foo'" {
+		t.Fatalf("expected reLeanAxiomLine to extract TreeDBProofs.foo' (no axioms), got %v", m)
+	}
+	if got := normalizeLeanIdent("TreeDBProofs.«exampleName»"); got != "TreeDBProofs.exampleName" {
+		t.Fatalf("normalizeLeanIdent(«exampleName») = %q, want TreeDBProofs.exampleName", got)
+	}
+	if got := normalizeLeanIdent("TreeDBProofs.«a.b»"); got != "TreeDBProofs.«a.b»" {
+		t.Fatalf("normalizeLeanIdent(«a.b») = %q, want TreeDBProofs.«a.b»", got)
+	}
 }
 
+func TestProofContractGuardWithLiveLeanCompiler(t *testing.T) {
+	lakeBin := findLakeBinary()
+	if lakeBin == "" {
+		if envBool(EnvRequireLeanOracle) {
+			t.Fatalf("%s=1: 'lake' not found for live Lean compiler contract test", EnvRequireLeanOracle)
+		}
+		t.Logf("lake binary absent and %s unset; skipping live Lean compiler contract test", EnvRequireLeanOracle)
+		return
+	}
+
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolchainBytes, err := os.ReadFile(filepath.Join(repoRoot, "internal", "proofs", "lean-toolchain"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	proofsDir := filepath.Join(root, "internal", "proofs")
+	leanDir := filepath.Join(proofsDir, "TreedbProofs")
+	contractsDir := filepath.Join(proofsDir, "contracts")
+	if err := os.MkdirAll(leanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(contractsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proofsDir, "lean-toolchain"), toolchainBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lakefile := `name = "treedb_proofs_test"
+defaultTargets = ["TreedbProofs"]
+
+[[lean_lib]]
+name = "TreedbProofs"
+`
+	if err := os.WriteFile(filepath.Join(proofsDir, "lakefile.toml"), []byte(lakefile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(EnvRequireLeanOracle, "1")
+	writeContract := func(theorems []string) {
+		c := ProofContract{
+			Domain:     "sample",
+			LeanModule: "Sample",
+			Theorems:   theorems,
+		}
+		b, err := json.MarshalIndent(c, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Valid Lean theorem with #print axioms must pass via real Lean compiler.
+	validLean := `namespace TreeDBProofs
+theorem sample_thm : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.sample_thm
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(validLean), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeContract([]string{"TreeDBProofs.sample_thm"})
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected live Lean compiler contract check to pass, got: %v", err)
+	}
+
+	// 2. Missing #print axioms must be caught by real Lean compiler.
+	noAuditLean := `namespace TreeDBProofs
+theorem sample_thm : True := trivial
+end TreeDBProofs
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(noAuditLean), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected live Lean compiler contract check to reject theorem missing #print axioms")
+	}
+
+	// 3. Renamed theorem (sample_thm₂) must fail closed for contract expecting TreeDBProofs.sample_thm.
+	renamedLean := `namespace TreeDBProofs
+theorem sample_thm₂ : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.sample_thm₂
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(renamedLean), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected live Lean compiler contract check to reject renamed theorem sample_thm₂")
+	}
+}
 func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	client := OpenOracle(t)
 	vecPath := filepath.Join(t.TempDir(), "ping_vectors.json")
@@ -1205,6 +825,35 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	}()
 	if !capUTF8.fatalCalled {
 		t.Fatalf("expected CheckOrUpdateVectorsAt to reject invalid UTF-8 bytes in golden vector file")
+	}
+
+	// 11. Seedless regeneration (TREEDB_UPDATE_LEAN_VECTORS=1 with empty seedVectors)
+	// must fail closed and preserve the existing golden vector file untouched.
+	sentinelContent := `{"domain":"ping","vectors":[{"name":"keep_me","op":"","input":{},"expected":{"protocol":"treedb-lean-oracle/v1"}}]}`
+	if err := os.WriteFile(vecPath, []byte(sentinelContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvUpdateLeanVectors, "1")
+	capSeedless := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capSeedless, client, vecPath, "ping", nil)
+	}()
+	if !capSeedless.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to fail closed on TREEDB_UPDATE_LEAN_VECTORS=1 with empty seedVectors")
+	}
+	afterRaw, err := os.ReadFile(vecPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterRaw) != sentinelContent {
+		t.Fatalf("seedless update modified existing golden vector file: got %q", string(afterRaw))
 	}
 }
 

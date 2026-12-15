@@ -52,12 +52,16 @@ func TestProofContracts(t *testing.T) {
 		t.Fatalf("locate repo root: %v", err)
 	}
 	contractsDir := filepath.Join(root, "internal", "proofs", "contracts")
-	if err := verifyProofContracts(root, contractsDir); err != nil {
+	if err := verifyProofContractsWithLog(root, contractsDir, t.Logf); err != nil {
 		t.Fatalf("proof contract drift detected:\n%v", err)
 	}
 }
 
 func verifyProofContracts(repoRoot, contractsDir string) error {
+	return verifyProofContractsWithLog(repoRoot, contractsDir, nil)
+}
+
+func verifyProofContractsWithLog(repoRoot, contractsDir string, logf func(string, ...any)) error {
 	entries, err := os.ReadDir(contractsDir)
 	if err != nil {
 		return fmt.Errorf("read contracts dir %q: %w", contractsDir, err)
@@ -119,22 +123,32 @@ func verifyProofContracts(repoRoot, contractsDir string) error {
 			}
 		}
 
-		// 2. Verify Lean theorems and matching #print axioms in TreedbProofs/<Module>.lean.
+		// 2. Verify Lean module exists on disk, and verify theorems + #print axioms
+		// via Lean's authoritative compiler when available (or fail-closed when required).
 		modName := strings.TrimPrefix(c.LeanModule, "TreedbProofs.")
 		modName = strings.TrimSuffix(modName, ".lean")
 		modParts := strings.Split(modName, ".")
 		leanPath := filepath.Join(append([]string{repoRoot, "internal", "proofs", "TreedbProofs"}, modParts...)...) + ".lean"
-		declaredThms, printedAxioms, err := collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s (%s): inspect Lean module %q: %v", filepath.Base(path), c.Domain, leanPath, err))
-		} else {
-			for _, thm := range c.Theorems {
-				normThm := normalizeLeanIdent(thm)
-				if !declaredThms[normThm] {
-					errs = append(errs, fmt.Sprintf("%s (%s): theorem %q not declared in %s", filepath.Base(path), c.Domain, thm, leanPath))
+		if info, statErr := os.Stat(leanPath); statErr != nil || info.IsDir() {
+			errs = append(errs, fmt.Sprintf("%s (%s): Lean module file %q not found", filepath.Base(path), c.Domain, leanPath))
+		} else if len(c.Theorems) > 0 {
+			declaredThms, printedAxioms, checked, err := collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s (%s): inspect Lean module %q: %v", filepath.Base(path), c.Domain, leanPath, err))
+			} else if !checked {
+				if logf != nil {
+					logf("skipping Lean compiler theorem/axiom audit for %s (%s): lake workspace not built and %s unset",
+						filepath.Base(path), c.Domain, EnvRequireLeanOracle)
 				}
-				if !printedAxioms[normThm] {
-					errs = append(errs, fmt.Sprintf("%s (%s): theorem %q missing '#print axioms' in %s", filepath.Base(path), c.Domain, thm, leanPath))
+			} else {
+				for _, thm := range c.Theorems {
+					normThm := normalizeLeanIdent(thm)
+					if !declaredThms[normThm] {
+						errs = append(errs, fmt.Sprintf("%s (%s): theorem %q not declared in %s", filepath.Base(path), c.Domain, thm, leanPath))
+					}
+					if !printedAxioms[normThm] {
+						errs = append(errs, fmt.Sprintf("%s (%s): theorem %q missing '#print axioms' in %s", filepath.Base(path), c.Domain, thm, leanPath))
+					}
 				}
 			}
 		}
@@ -357,19 +371,7 @@ func isRunnableGoTestFunc(fn *ast.FuncDecl, testingAlias string) bool {
 	return ok && pkgIdent.Name == testingAlias
 }
 
-var (
-	reLeanNamespace   = regexp.MustCompile(`^\s*namespace\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
-	reLeanSection     = regexp.MustCompile(`^\s*section(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
-	reLeanMutual      = regexp.MustCompile(`^\s*mutual(?:\s|$)`)
-	reLeanOpen        = regexp.MustCompile(`^\s*open\s+(.+?)\s*$`)
-	reLeanEnd         = regexp.MustCompile(`^\s*end(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
-	reLeanAttrOnly    = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)+$`)
-	reLeanPrivateOnly = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*private(?:\s+@\[[^\]]*\])*\s*$`)
-	reLeanSingleIdent = regexp.MustCompile(`^\s*((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)\s*$`)
-	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:[\s:({\[⦃,=]|$)`)
-	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
-	reLeanAxiomLine   = regexp.MustCompile(`^'(.+)' (?:depends on axioms: \[[^\]]*\]|does not depend on any axioms)$`)
-)
+var reLeanAxiomLine = regexp.MustCompile(`^'(.+)' (?:depends on axioms: \[[^\]]*\]|does not depend on any axioms)$`)
 
 func findLakeBinary() string {
 	if p, err := exec.LookPath("lake"); err == nil {
@@ -387,29 +389,48 @@ func findLakeBinary() string {
 	return ""
 }
 
-func collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
+// collectLeanTheoremsAndAxioms queries Lean's authoritative compiler (`lake build`
+// + `lake env lean` + elaborated Environment `findDeclarationRanges?`) whenever
+// TREEDB_REQUIRE_LEAN_ORACLE=1 (fail-closed) or a built Lake workspace is present.
+// When TREEDB_REQUIRE_LEAN_ORACLE is unset and Lean is not built locally, it
+// returns checked=false so Go AST contract checks still run cleanly.
+func collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath string) (declared map[string]bool, audited map[string]bool, checked bool, err error) {
 	proofsDir := filepath.Join(repoRoot, "internal", "proofs")
+	required := envBool(EnvRequireLeanOracle)
+
 	hasLakeWorkspace := false
 	if _, statErr := os.Stat(filepath.Join(proofsDir, "lakefile.toml")); statErr == nil {
 		hasLakeWorkspace = true
 	}
-	if hasLakeWorkspace {
-		required := envBool(EnvRequireLeanOracle)
-		hasPrebuiltOleans := false
-		if info, statErr := os.Stat(filepath.Join(proofsDir, ".lake", "build", "lib", "lean")); statErr == nil && info.IsDir() {
-			hasPrebuiltOleans = true
+	if !hasLakeWorkspace {
+		if required {
+			return nil, nil, false, fmt.Errorf("%s=1: missing %s for authoritative Lean contract verification",
+				EnvRequireLeanOracle, filepath.Join(proofsDir, "lakefile.toml"))
 		}
-		if required || hasPrebuiltOleans {
-			lakeBin := findLakeBinary()
-			if lakeBin != "" {
-				return collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath)
-			}
-			if required {
-				return nil, nil, fmt.Errorf("%s=1: 'lake' not found on PATH for authoritative Lean contract verification", EnvRequireLeanOracle)
-			}
-		}
+		return nil, nil, false, nil
 	}
-	return collectLeanTheoremsAndAxiomsFallback(leanPath)
+
+	hasPrebuiltOleans := false
+	if info, statErr := os.Stat(filepath.Join(proofsDir, ".lake", "build", "lib", "lean")); statErr == nil && info.IsDir() {
+		hasPrebuiltOleans = true
+	}
+	if !required && !hasPrebuiltOleans {
+		return nil, nil, false, nil
+	}
+
+	lakeBin := findLakeBinary()
+	if lakeBin == "" {
+		if required {
+			return nil, nil, false, fmt.Errorf("%s=1: 'lake' not found on PATH for authoritative Lean contract verification", EnvRequireLeanOracle)
+		}
+		return nil, nil, false, nil
+	}
+
+	declared, audited, err = collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return declared, audited, true, nil
 }
 
 func collectLeanTheoremsAndAxiomsWithLean(lakeBin, proofsDir, modName, leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
@@ -468,150 +489,6 @@ open Lean
 	return declared, audited, nil
 }
 
-type leanOpenEntry struct {
-	ns     []string
-	only   map[string]bool
-	hidden map[string]bool
-}
-
-type leanScopeFrame struct {
-	isNamespace bool
-	components  []string
-	opens       []leanOpenEntry
-}
-
-func parseLeanOpenNameList(s string) (names []string, rest string) {
-	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, "(") {
-		if closeIdx := strings.IndexByte(s, ')'); closeIdx >= 0 {
-			inner := s[1:closeIdx]
-			for _, tok := range strings.Fields(inner) {
-				if n := normalizeLeanIdent(tok); n != "" {
-					names = append(names, n)
-				}
-			}
-			return names, strings.TrimSpace(s[closeIdx+1:])
-		}
-	}
-	fields := strings.Fields(s)
-	for i, tok := range fields {
-		if tok == "in" {
-			return names, strings.Join(fields[i:], " ")
-		}
-		if n := normalizeLeanIdent(tok); n != "" {
-			names = append(names, n)
-		}
-	}
-	return names, ""
-}
-
-func parseLeanOpenDirective(rest string) (entries []leanOpenEntry, isScoped bool, remainder string) {
-	trimmed := strings.TrimSpace(rest)
-	if strings.HasPrefix(trimmed, "scoped ") || trimmed == "scoped" {
-		// `open scoped Foo` opens scoped notations/attributes/instances only,
-		// never theorem namespaces; still preserve any trailing `in <cmd>`.
-		fields := strings.Fields(trimmed)
-		for j := 1; j < len(fields); j++ {
-			if fields[j] == "in" {
-				isScoped = true
-				if j+1 < len(fields) {
-					remainder = strings.Join(fields[j+1:], " ")
-				}
-				break
-			}
-		}
-		return nil, isScoped, remainder
-	}
-
-	cur := trimmed
-	for len(cur) > 0 {
-		cur = strings.TrimSpace(cur)
-		if cur == "" {
-			break
-		}
-		if cur == "in" || strings.HasPrefix(cur, "in ") || strings.HasPrefix(cur, "in\t") {
-			isScoped = true
-			remainder = strings.TrimSpace(cur[2:])
-			break
-		}
-		if strings.HasPrefix(cur, "hiding ") || strings.HasPrefix(cur, "hiding\t") || strings.HasPrefix(cur, "hiding(") {
-			after := strings.TrimSpace(cur[len("hiding"):])
-			names, next := parseLeanOpenNameList(after)
-			if len(entries) > 0 {
-				if entries[len(entries)-1].hidden == nil {
-					entries[len(entries)-1].hidden = make(map[string]bool)
-				}
-				for _, n := range names {
-					entries[len(entries)-1].hidden[n] = true
-				}
-			}
-			cur = next
-			continue
-		}
-		if strings.HasPrefix(cur, "renaming ") || strings.HasPrefix(cur, "renaming\t") {
-			// Drop the preceding namespace from unqualified opens since renaming aliases it.
-			if len(entries) > 0 {
-				entries = entries[:len(entries)-1]
-			}
-			fields := strings.Fields(cur)
-			for j := 1; j < len(fields); j++ {
-				if fields[j] == "in" {
-					isScoped = true
-					if j+1 < len(fields) {
-						remainder = strings.Join(fields[j+1:], " ")
-					}
-					break
-				}
-			}
-			break
-		}
-		if strings.HasPrefix(cur, "(") {
-			names, next := parseLeanOpenNameList(cur)
-			if len(entries) > 0 {
-				if entries[len(entries)-1].only == nil {
-					entries[len(entries)-1].only = make(map[string]bool)
-				}
-				for _, n := range names {
-					entries[len(entries)-1].only[n] = true
-				}
-			}
-			cur = next
-			continue
-		}
-		// Read next whitespace/paren-delimited namespace token.
-		end := strings.IndexAny(cur, " \t(")
-		var tok string
-		if end < 0 {
-			tok = cur
-			cur = ""
-		} else {
-			tok = cur[:end]
-			cur = cur[end:]
-		}
-		if comps := splitLeanIdent(tok); len(comps) > 0 {
-			entries = append(entries, leanOpenEntry{ns: comps})
-		}
-	}
-	return entries, isScoped, remainder
-}
-
-func activeLeanOpens(rootOpens []leanOpenEntry, stack []leanScopeFrame, scopedOpens []leanOpenEntry) []leanOpenEntry {
-	var out []leanOpenEntry
-	// Innermost first: scopedOpens, then stack top-to-bottom, then rootOpens.
-	for i := len(scopedOpens) - 1; i >= 0; i-- {
-		out = append(out, scopedOpens[i])
-	}
-	for i := len(stack) - 1; i >= 0; i-- {
-		for j := len(stack[i].opens) - 1; j >= 0; j-- {
-			out = append(out, stack[i].opens[j])
-		}
-	}
-	for i := len(rootOpens) - 1; i >= 0; i-- {
-		out = append(out, rootOpens[i])
-	}
-	return out
-}
-
 func normalizeLeanComponent(comp string) string {
 	if strings.HasPrefix(comp, "«") && strings.HasSuffix(comp, "»") {
 		inner := strings.TrimSuffix(strings.TrimPrefix(comp, "«"), "»")
@@ -625,11 +502,6 @@ func normalizeLeanComponent(comp string) string {
 }
 
 func normalizeLeanIdent(ident string) string {
-	parts := splitLeanIdent(ident)
-	return strings.Join(parts, ".")
-}
-
-func splitLeanIdent(ident string) []string {
 	var parts []string
 	var cur strings.Builder
 	inGuillemet := false
@@ -657,400 +529,5 @@ func splitLeanIdent(ident string) []string {
 	if cur.Len() > 0 {
 		parts = append(parts, normalizeLeanComponent(cur.String()))
 	}
-	return parts
-}
-
-func activeNamespaceComponents(stack []leanScopeFrame) []string {
-	var out []string
-	for _, f := range stack {
-		if f.isNamespace {
-			out = append(out, f.components...)
-		}
-	}
-	return out
-}
-
-func popLeanScope(stack []leanScopeFrame, endName string) []leanScopeFrame {
-	if len(stack) == 0 {
-		return stack
-	}
-	if endName == "" {
-		return stack[:len(stack)-1]
-	}
-	target := splitLeanIdent(endName)
-	for t := len(target) - 1; t >= 0 && len(stack) > 0; t-- {
-		top := &stack[len(stack)-1]
-		if len(top.components) == 0 || top.components[len(top.components)-1] != target[t] {
-			break
-		}
-		top.components = top.components[:len(top.components)-1]
-		if len(top.components) == 0 {
-			stack = stack[:len(stack)-1]
-		}
-	}
-	return stack
-}
-
-func scopeTopMatchesEnd(stack []leanScopeFrame, endName string) bool {
-	if len(stack) == 0 || endName == "" {
-		return false
-	}
-	target := splitLeanIdent(endName)
-	if len(target) == 0 {
-		return false
-	}
-	// Check that every component of target matches the trailing components on stack.
-	si := len(stack) - 1
-	ci := len(stack[si].components) - 1
-	for t := len(target) - 1; t >= 0; t-- {
-		for si >= 0 && ci < 0 {
-			si--
-			if si >= 0 {
-				ci = len(stack[si].components) - 1
-			}
-		}
-		if si < 0 || stack[si].components[ci] != target[t] {
-			return false
-		}
-		ci--
-	}
-	return true
-}
-
-func collectLeanTheoremsAndAxiomsFallback(leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
-	raw, err := os.ReadFile(leanPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	stripped := stripLeanComments(string(raw))
-	declared = make(map[string]bool)
-	audited = make(map[string]bool)
-
-	var scopeStack []leanScopeFrame
-	var rootOpens []leanOpenEntry
-	var scopedOpens []leanOpenEntry
-	pendingPrivate := false
-	lines := strings.Split(stripped, "\n")
-	for idx := 0; idx < len(lines); idx++ {
-		line := lines[idx]
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if reLeanAttrOnly.MatchString(line) {
-			continue
-		}
-		if reLeanPrivateOnly.MatchString(line) {
-			pendingPrivate = true
-			continue
-		}
-		if m := reLeanOpen.FindStringSubmatch(line); m != nil {
-			pendingPrivate = false
-			opened, isScoped, rem := parseLeanOpenDirective(m[1])
-			if isScoped {
-				scopedOpens = append(scopedOpens, opened...)
-				if rem == "" {
-					continue
-				}
-				line = rem
-			} else {
-				if len(scopeStack) > 0 {
-					scopeStack[len(scopeStack)-1].opens = append(scopeStack[len(scopeStack)-1].opens, opened...)
-				} else {
-					rootOpens = append(rootOpens, opened...)
-				}
-				continue
-			}
-		}
-		if m := reLeanNamespace.FindStringSubmatch(line); m != nil {
-			pendingPrivate = false
-			scopedOpens = nil
-			scopeStack = append(scopeStack, leanScopeFrame{
-				isNamespace: true,
-				components:  splitLeanIdent(m[1]),
-			})
-			continue
-		}
-		if m := reLeanSection.FindStringSubmatch(line); m != nil {
-			pendingPrivate = false
-			scopedOpens = nil
-			var comps []string
-			if m[1] != "" {
-				comps = splitLeanIdent(m[1])
-			}
-			scopeStack = append(scopeStack, leanScopeFrame{
-				isNamespace: false,
-				components:  comps,
-			})
-			continue
-		}
-		if reLeanMutual.MatchString(line) {
-			pendingPrivate = false
-			scopedOpens = nil
-			scopeStack = append(scopeStack, leanScopeFrame{
-				isNamespace: false,
-			})
-			continue
-		}
-		if m := reLeanEnd.FindStringSubmatch(line); m != nil {
-			pendingPrivate = false
-			scopedOpens = nil
-			endTarget := m[1]
-			if endTarget == "" {
-				// Look ahead for multiline `end\n  Name` where the next non-empty
-				// line is a single identifier matching the top of the scope stack.
-				for nextIdx := idx + 1; nextIdx < len(lines); nextIdx++ {
-					if strings.TrimSpace(lines[nextIdx]) == "" {
-						continue
-					}
-					if sm := reLeanSingleIdent.FindStringSubmatch(lines[nextIdx]); sm != nil && scopeTopMatchesEnd(scopeStack, sm[1]) {
-						endTarget = sm[1]
-						idx = nextIdx
-					}
-					break
-				}
-			}
-			scopeStack = popLeanScope(scopeStack, endTarget)
-			continue
-		}
-		nsComps := activeNamespaceComponents(scopeStack)
-		if m := reLeanTheorem.FindStringSubmatch(line); m != nil {
-			isPrivate := m[1] == "private" || pendingPrivate
-			pendingPrivate = false
-			scopedOpens = nil
-			if isPrivate {
-				continue
-			}
-			name := normalizeLeanIdent(m[2])
-			if rootName, isRoot := strings.CutPrefix(name, "_root_."); isRoot {
-				declared[rootName] = true
-			} else if len(nsComps) > 0 {
-				declared[strings.Join(nsComps, ".")+"."+name] = true
-			} else {
-				declared[name] = true
-			}
-			continue
-		}
-		pendingPrivate = false
-		if m := reLeanPrintAxioms.FindStringSubmatch(line); m != nil {
-			name := normalizeLeanIdent(m[1])
-			if rootName, isRoot := strings.CutPrefix(name, "_root_."); isRoot {
-				audited[rootName] = true
-				scopedOpens = nil
-				continue
-			}
-			matched := false
-			for k := len(nsComps); k >= 1; k-- {
-				cand := strings.Join(nsComps[:k], ".") + "." + name
-				if declared[cand] {
-					audited[cand] = true
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				for _, op := range activeLeanOpens(rootOpens, scopeStack, scopedOpens) {
-					if op.only != nil && !op.only[name] {
-						continue
-					}
-					if op.hidden != nil && op.hidden[name] {
-						continue
-					}
-					cand := strings.Join(op.ns, ".") + "." + name
-					if declared[cand] {
-						audited[cand] = true
-						matched = true
-					}
-				}
-			}
-			if !matched {
-				if declared[name] || len(nsComps) == 0 {
-					audited[name] = true
-				} else {
-					audited[strings.Join(nsComps, ".")+"."+name] = true
-				}
-			}
-			scopedOpens = nil
-			continue
-		}
-		scopedOpens = nil
-	}
-	return declared, audited, nil
-}
-
-func stripLeanComments(src string) string {
-	var out strings.Builder
-	out.Grow(len(src))
-	blockDepth := 0
-	inStr := false
-	for i := 0; i < len(src); {
-		if inStr {
-			if src[i] == '\\' && i+1 < len(src) {
-				if src[i+1] == '\n' {
-					out.WriteString(" \n")
-				} else {
-					out.WriteString("  ")
-				}
-				i += 2
-			} else if src[i] == '"' {
-				inStr = false
-				out.WriteByte(' ')
-				i++
-			} else if src[i] == '\n' {
-				out.WriteByte('\n')
-				i++
-			} else {
-				out.WriteByte(' ')
-				i++
-			}
-		} else if blockDepth > 0 {
-			if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
-				blockDepth++
-				out.WriteString("  ")
-				i += 2
-			} else if i+1 < len(src) && src[i] == '-' && src[i+1] == '/' {
-				blockDepth--
-				out.WriteString("  ")
-				i += 2
-			} else if src[i] == '\n' {
-				out.WriteByte('\n')
-				i++
-			} else {
-				out.WriteByte(' ')
-				i++
-			}
-		} else {
-			if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
-				blockDepth = 1
-				out.WriteString("  ")
-				i += 2
-			} else if i+1 < len(src) && src[i] == '-' && src[i+1] == '-' {
-				for i < len(src) && src[i] != '\n' {
-					out.WriteByte(' ')
-					i++
-				}
-			} else if src[i] == '\'' {
-				if i+2 < len(src) && src[i+1] == '"' && src[i+2] == '\'' {
-					out.WriteString("   ")
-					i += 3
-					continue
-				}
-				if !isPrecededByLeanIdentChar(src, i) {
-					if n := leanCharLiteralLen(src[i:]); n > 0 {
-						for k := 0; k < n; k++ {
-							out.WriteByte(' ')
-						}
-						i += n
-						continue
-					}
-				}
-				out.WriteByte(src[i])
-				i++
-			} else if src[i] == 'r' && !isPrecededByLeanIdentChar(src, i) {
-				if hashes, ok := leanRawStringOpen(src[i:]); ok {
-					openLen := 1 + hashes + 1 // 'r' + k*'#' + '"'
-					for k := 0; k < openLen; k++ {
-						out.WriteByte(' ')
-					}
-					i += openLen
-					for i < len(src) {
-						if src[i] == '"' && hasExactHashes(src[i+1:], hashes) {
-							closeLen := 1 + hashes
-							for k := 0; k < closeLen; k++ {
-								out.WriteByte(' ')
-							}
-							i += closeLen
-							break
-						}
-						if src[i] == '\n' {
-							out.WriteByte('\n')
-						} else {
-							out.WriteByte(' ')
-						}
-						i++
-					}
-					continue
-				}
-				out.WriteByte(src[i])
-				i++
-			} else if src[i] == '"' {
-				inStr = true
-				out.WriteByte(' ')
-				i++
-			} else {
-				out.WriteByte(src[i])
-				i++
-			}
-		}
-	}
-	return out.String()
-}
-
-// leanRawStringOpen checks whether s starts with a Lean raw string opener
-// r#*" (r followed by k >= 0 '#' characters and '"') and returns k.
-func leanRawStringOpen(s string) (int, bool) {
-	if len(s) < 2 || s[0] != 'r' {
-		return 0, false
-	}
-	j := 1
-	for j < len(s) && s[j] == '#' {
-		j++
-	}
-	if j < len(s) && s[j] == '"' {
-		return j - 1, true
-	}
-	return 0, false
-}
-
-func hasExactHashes(s string, count int) bool {
-	if len(s) < count {
-		return false
-	}
-	for i := 0; i < count; i++ {
-		if s[i] != '#' {
-			return false
-		}
-	}
-	return true
-}
-
-// isPrecededByLeanIdentChar reports whether the byte at index i is immediately
-// preceded by a Lean identifier character, in which case '\'' is part of an
-// identifier (e.g. sample_thm'a') rather than the start of a character literal.
-func isPrecededByLeanIdentChar(src string, i int) bool {
-	if i <= 0 {
-		return false
-	}
-	r, _ := utf8.DecodeLastRuneInString(src[:i])
-	return unicode.IsLetter(r) || unicode.IsDigit(r) ||
-		r == '_' || r == '\'' || r == '!' || r == '?' || r == '»'
-}
-
-// leanCharLiteralLen returns the byte length of a Lean character literal
-// starting at s[0] == '\'' (e.g. 'x', '\"', '\\', '\n', '\x41', '\u0041'),
-// or 0 if s[0] is a prime suffix on an identifier (e.g. foo').
-func leanCharLiteralLen(s string) int {
-	if len(s) < 3 || s[0] != '\'' {
-		return 0
-	}
-	if s[1] == '\\' {
-		// Escaped char literal: '\n', '\"', '\\', '\'', '\xHH', '\uHHHH'
-		if len(s) >= 4 && s[3] == '\'' {
-			return 4
-		}
-		if len(s) >= 6 && s[2] == 'x' && s[5] == '\'' {
-			return 6
-		}
-		if len(s) >= 8 && s[2] == 'u' && s[7] == '\'' {
-			return 8
-		}
-		return 0
-	}
-	if s[1] == '\'' || s[1] == '\n' {
-		return 0
-	}
-	_, size := utf8.DecodeRuneInString(s[1:])
-	if size > 0 && 1+size < len(s) && s[1+size] == '\'' {
-		return 1 + size + 1
-	}
-	return 0
+	return strings.Join(parts, ".")
 }

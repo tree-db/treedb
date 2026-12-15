@@ -14,8 +14,8 @@ const (
 	groupedFrameCacheMaxShards       = 512
 	groupedFrameCacheHitStripes      = 16
 	groupedFrameScanWindowMaxSlots   = 8
-	groupedFrameScanRecentSlots      = 64
 	groupedFrameScanModeBurstCredits = 16
+	groupedFrameScanModeLatchHits    = 2
 )
 
 type groupedFrameCacheHitStripe struct {
@@ -23,6 +23,11 @@ type groupedFrameCacheHitStripe struct {
 	misses     atomic.Uint64
 	windowHits atomic.Uint64
 	_          [40]byte // pad to 64-byte cache line
+}
+
+type groupedFrameCacheLiveStripe struct {
+	count atomic.Int64
+	_     [56]byte // pad to 64-byte cache line
 }
 
 // GroupedFrameCacheStats captures decoded grouped-frame cache behavior.
@@ -132,7 +137,8 @@ type groupedFrameCache struct {
 	capacity int
 	shards   []groupedFrameCacheShard
 
-	hitStripes [groupedFrameCacheHitStripes]groupedFrameCacheHitStripe
+	hitStripes  [groupedFrameCacheHitStripes]groupedFrameCacheHitStripe
+	liveStripes [groupedFrameCacheHitStripes]groupedFrameCacheLiveStripe
 
 	hits              atomic.Uint64
 	misses            atomic.Uint64
@@ -150,19 +156,29 @@ type groupedFrameCache struct {
 	// main-cache TinyLFU admission: absorbs intra-frame sequential reuse
 	// without evicting hot main-cache residents or inflating TinyLFU counters.
 	// Outside active sequential scans (scanModeBudget == 0), a rejected frame
-	// must be observed twice in scanRecentRejected before entering the window
-	// so 1-hit random reads never contend on windowMu or perturb main shards.
-	windowCap          int
-	windowHasEntries   atomic.Bool
-	windowLastIdx      atomic.Int32
-	scanModeBudget     atomic.Int32
-	windowFPs          [groupedFrameScanWindowMaxSlots]atomic.Uint64
-	scanRecentRejected [groupedFrameScanRecentSlots]atomic.Uint64
-	windowMu           sync.Mutex
-	windowHand         int
-	windowLive         atomic.Int32
-	windowEvictCursor  atomic.Uint32
-	windowSlots        [groupedFrameScanWindowMaxSlots]groupedFrameCacheSlot
+	// must match the immediately preceding rejected frame (lastRejectedFP)
+	// before entering the window, and 2 consecutive window hits without an
+	// intervening miss are required to latch scanModeBudget, keeping
+	// windowHasEntries cold during concurrent random reads.
+	//
+	// Cache-line padding isolates the read-mostly window header from
+	// skippedAdmission above and from lastRejectedFP below so 16T random
+	// reads never bounce shared lines on misses or rejected stores.
+	_                 [64]byte
+	windowCap         int
+	windowHasEntries  atomic.Bool
+	windowLastIdx     atomic.Int32
+	scanModeBudget    atomic.Int32
+	windowHitStreak   atomic.Int32
+	_                 [64]byte
+	lastRejectedFP    atomic.Uint64
+	_                 [56]byte
+	windowFPs         [groupedFrameScanWindowMaxSlots]atomic.Uint64
+	windowMu          sync.Mutex
+	windowHand        int
+	windowLive        atomic.Int32
+	windowEvictCursor atomic.Uint32
+	windowSlots       [groupedFrameScanWindowMaxSlots]groupedFrameCacheSlot
 
 	sketchMu sync.Mutex
 	sketch   atomic.Pointer[groupedFrameTinyLFU]
@@ -214,11 +230,14 @@ func (c *groupedFrameCache) recordHit(start int64, verifyCRC bool, wasRef bool) 
 
 func (c *groupedFrameCache) recordWindowHit(start int64, verifyCRC bool) {
 	_ = verifyCRC
-	// Actual intra-frame reuse in the scan window confirms an active scan:
-	// keep scan mode latched so subsequent frames admit on subIndex 0 while
-	// avoiding atomic writes once already at full burst credit.
+	// Require 2 consecutive intra-frame scan-window hits (without an
+	// intervening miss) before latching scan mode so a stray random hit never
+	// triggers a 16-frame admission burst, while avoiding atomic writes once
+	// scanModeBudget is already at full burst credit.
 	if c.scanModeBudget.Load() < groupedFrameScanModeBurstCredits {
-		c.scanModeBudget.Store(groupedFrameScanModeBurstCredits)
+		if c.windowHitStreak.Add(1) >= groupedFrameScanModeLatchHits {
+			c.scanModeBudget.Store(groupedFrameScanModeBurstCredits)
+		}
 	}
 	// Count intra-frame scan-window hits in their own striped counter so they
 	// appear in totalHits() without altering recordHit's main-hit batch
@@ -230,8 +249,8 @@ func (c *groupedFrameCache) recordWindowHit(start int64, verifyCRC bool) {
 // shouldAdmitScanWindow gates k > 1 scan-window admission so 1-hit random
 // reads (random_read / random_read_parallel) never contend on windowMu or
 // displace hot main residents, while sequential scans (full_scan / prefix_scan)
-// latch scan mode on the first intra-frame window hit and admit subsequent
-// frames immediately on subIndex 0.
+// admit on consecutive subIndex 0->1 touches and latch scan mode after 2
+// consecutive intra-frame window hits so subsequent frames admit on subIndex 0.
 func (c *groupedFrameCache) shouldAdmitScanWindow(wantFP uint64) bool {
 	if c.windowCap <= 0 {
 		return false
@@ -245,25 +264,27 @@ func (c *groupedFrameCache) shouldAdmitScanWindow(wantFP uint64) bool {
 			return true
 		}
 	}
-	slot := (wantFP >> 8) & (groupedFrameScanRecentSlots - 1)
-	if c.scanRecentRejected[slot].Load() == wantFP {
+	if c.lastRejectedFP.Load() == wantFP {
+		c.lastRejectedFP.Store(0)
 		return true
 	}
-	c.scanRecentRejected[slot].Store(wantFP)
+	c.lastRejectedFP.Store(wantFP)
 	return false
 }
 
 // mainLiveCount returns the number of currently occupied slots across main
-// shards. It is only called on cold scan-window paths when windowHasEntries is
-// true so the hot main-cache store/evict path avoids any shared atomic counter.
+// shards by summing the 16 cache-line-padded liveStripes (O(16) instead of
+// scanning up to 512 shards). It is only called on cold scan-window paths when
+// windowHasEntries is true.
 func (c *groupedFrameCache) mainLiveCount() int {
-	total := 0
-	for i := range c.shards {
-		if c.shards[i].allocated.Load() {
-			total += int(c.shards[i].liveCount.Load())
-		}
+	var total int64
+	for i := range c.liveStripes {
+		total += c.liveStripes[i].count.Load()
 	}
-	return total
+	if total < 0 {
+		return 0
+	}
+	return int(total)
 }
 
 // findWindowSlotByFP probes the single-cache-line windowFPs array starting
@@ -290,6 +311,9 @@ func (c *groupedFrameCache) findWindowSlotByFP(wantFP uint64) int {
 }
 
 func (c *groupedFrameCache) recordMiss(start int64, verifyCRC bool) {
+	if c.windowHitStreak.Load() != 0 {
+		c.windowHitStreak.Store(0)
+	}
 	idx := ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
 	n := c.hitStripes[idx].misses.Add(1)
 	if sk := c.sketch.Load(); sk != nil {
@@ -319,6 +343,7 @@ func (c *groupedFrameCache) totalMisses() uint64 {
 type groupedFrameCacheShard struct {
 	mu           sync.Mutex
 	cap          int
+	stripe       uint8
 	clock        uint64
 	clockHand    int
 	allocated    atomic.Bool
@@ -387,6 +412,7 @@ func newGroupedFrameCache(owner *File, entries, maxRaw int, maxBytes int64, budg
 			capForShard++
 		}
 		c.shards[i].cap = capForShard
+		c.shards[i].stripe = uint8(i & (groupedFrameCacheHitStripes - 1))
 	}
 	return c
 }
@@ -1742,6 +1768,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	}
 	slot.valid = true
 	s.liveCount.Add(1)
+	c.liveStripes[s.stripe].count.Add(1)
 	s.admitFloor.Store(0)
 	s.rejectStreak.Store(0)
 	slot.fp.Store(wantFP)
@@ -2032,26 +2059,28 @@ func (c *groupedFrameCache) reserveForWindowUnlocked(need int) bool {
 	n := len(c.shards)
 	if n > 0 {
 		startIdx := int(c.windowEvictCursor.Add(1)-1) % n
-		for pass := 0; pass < 2; pass++ {
+		mainLive := c.mainLiveCount()
+		for pass := 0; pass < 2 && mainLive > 1; pass++ {
 			progress := false
-			for step := 0; step < n; step++ {
+			for step := 0; step < n && mainLive > 1; step++ {
 				// Keep at least one live main entry in this file so manager-level
 				// shared-budget eviction (which visits shards with liveCount > 0)
 				// can always discover and reclaim this file's scan window.
-				if c.mainLiveCount() <= 1 {
-					break
-				}
 				idx := (startIdx + step) % n
 				if c.tryEvictOldestFromMainShard(idx) > 0 {
+					mainLive--
 					progress = true
 					if c.reserve(need) {
 						return true
 					}
+				} else {
+					mainLive = c.mainLiveCount()
 				}
 			}
-			if !progress || c.mainLiveCount() <= 1 {
+			if !progress {
 				break
 			}
+			mainLive = c.mainLiveCount()
 		}
 	}
 	return c.reserveWithPeerEvict(need)
@@ -2235,6 +2264,7 @@ func (c *groupedFrameCache) tryEvictOldestFromMainShard(shardIdx int) int {
 	freed := len(slot.raw)
 	slot.valid = false
 	s.liveCount.Add(-1)
+	c.liveStripes[s.stripe].count.Add(-1)
 	s.admitFloor.Store(0)
 	s.rejectStreak.Store(0)
 	slot.start = 0
@@ -2349,6 +2379,7 @@ func (s *groupedFrameCacheShard) evictSlotLocked(c *groupedFrameCache, idx int) 
 	buf := slot.buf
 	slot.valid = false
 	s.liveCount.Add(-1)
+	c.liveStripes[s.stripe].count.Add(-1)
 	s.admitFloor.Store(0)
 	s.rejectStreak.Store(0)
 	slot.start = 0
@@ -2401,9 +2432,8 @@ func (c *groupedFrameCache) clear() {
 		c.windowMu.Unlock()
 	}
 	c.scanModeBudget.Store(0)
-	for i := range c.scanRecentRejected {
-		c.scanRecentRejected[i].Store(0)
-	}
+	c.windowHitStreak.Store(0)
+	c.lastRejectedFP.Store(0)
 	if sk := c.sketch.Load(); sk != nil {
 		sk.clear()
 	}

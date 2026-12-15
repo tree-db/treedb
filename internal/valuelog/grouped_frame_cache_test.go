@@ -2132,3 +2132,139 @@ func TestGroupedFrameCacheTinyLFU_WindowHitsUseSeparateCounter(t *testing.T) {
 		t.Fatalf("totalHits delta=%d, want %d", got, k)
 	}
 }
+
+func TestGroupedFrameCacheTinyLFU_ScanModeRequiresTwoConsecutiveWindowHits(t *testing.T) {
+	const (
+		entries  = 64
+		recBytes = 64
+		k        = 4
+		rawBytes = k * recBytes
+	)
+	f := newTestGroupedCacheFile(entries, rawBytes*2, int64(entries*rawBytes))
+	c := f.ensureGroupedFrameCache()
+	offsets, raw := groupedCacheMultiRecordFixture(k, recBytes, 'L')
+	dst := make([]byte, 0, recBytes)
+
+	f1 := cb122FrameStart(30001)
+	f2 := cb122FrameStart(30002)
+
+	// Interleaved rejections of different frames must NOT admit into the scan window
+	// because lastRejectedFP only admits consecutive same-frame rejections.
+	if c.storeScanWindow(f1, false, 0, k, offsets, append([]byte(nil), raw...), false, false, COWRecordShape{}) {
+		t.Fatal("1st rejection of f1 should not admit")
+	}
+	if c.storeScanWindow(f2, false, 0, k, offsets, append([]byte(nil), raw...), false, false, COWRecordShape{}) {
+		t.Fatal("intervening rejection of f2 should not admit")
+	}
+	if c.storeScanWindow(f1, false, 0, k, offsets, append([]byte(nil), raw...), false, false, COWRecordShape{}) {
+		t.Fatal("non-consecutive rejection of f1 after f2 should not admit")
+	}
+	if c.windowHasEntries.Load() {
+		t.Fatal("interleaved rejections unexpectedly populated scan window")
+	}
+
+	// Consecutive 2nd rejection of f1 admits it into the scan window.
+	if !c.storeScanWindow(f1, false, 0, k, offsets, append([]byte(nil), raw...), false, false, COWRecordShape{}) {
+		t.Fatal("consecutive 2nd rejection of f1 should admit into scan window")
+	}
+	if c.scanModeBudget.Load() != 0 {
+		t.Fatalf("scanModeBudget=%d immediately after admission, want 0", c.scanModeBudget.Load())
+	}
+
+	// A single stray window hit must NOT latch scanModeBudget.
+	if _, _, err, hit := f.groupedFrameCacheReadTo(f1, false, k, &offsets, rawBytes, 0, dst); err != nil || !hit {
+		t.Fatalf("1st window hit failed: hit=%v err=%v", hit, err)
+	}
+	if c.scanModeBudget.Load() != 0 {
+		t.Fatalf("single window hit latched scanModeBudget=%d, want 0", c.scanModeBudget.Load())
+	}
+	if c.windowHitStreak.Load() != 1 {
+		t.Fatalf("windowHitStreak=%d after 1st window hit, want 1", c.windowHitStreak.Load())
+	}
+
+	// An intervening cache miss must reset windowHitStreak back to 0.
+	if _, _, err, hit := f.groupedFrameCacheReadTo(f2, false, k, &offsets, rawBytes, 0, dst); err != nil || hit {
+		t.Fatalf("expected miss on f2: hit=%v err=%v", hit, err)
+	}
+	if c.windowHitStreak.Load() != 0 || c.scanModeBudget.Load() != 0 {
+		t.Fatalf("miss did not reset streak: streak=%d budget=%d", c.windowHitStreak.Load(), c.scanModeBudget.Load())
+	}
+
+	// Two consecutive window hits (without an intervening miss) latch scanModeBudget.
+	if _, _, err, hit := f.groupedFrameCacheReadTo(f1, false, k, &offsets, rawBytes, 1, dst); err != nil || !hit {
+		t.Fatalf("window hit 1/2 failed: hit=%v err=%v", hit, err)
+	}
+	if c.scanModeBudget.Load() != 0 {
+		t.Fatalf("scanModeBudget=%d after 1st post-miss window hit, want 0", c.scanModeBudget.Load())
+	}
+	if _, _, err, hit := f.groupedFrameCacheReadTo(f1, false, k, &offsets, rawBytes, 2, dst); err != nil || !hit {
+		t.Fatalf("window hit 2/2 failed: hit=%v err=%v", hit, err)
+	}
+	if got := c.scanModeBudget.Load(); got != groupedFrameScanModeBurstCredits {
+		t.Fatalf("scanModeBudget=%d after 2 consecutive window hits, want %d", got, groupedFrameScanModeBurstCredits)
+	}
+
+	// clear() resets scanModeBudget, windowHitStreak, and lastRejectedFP.
+	c.clear()
+	if c.scanModeBudget.Load() != 0 || c.windowHitStreak.Load() != 0 || c.lastRejectedFP.Load() != 0 {
+		t.Fatalf("clear() did not reset scan-window latch state: budget=%d streak=%d lastFP=%d",
+			c.scanModeBudget.Load(), c.windowHitStreak.Load(), c.lastRejectedFP.Load())
+	}
+}
+
+func TestGroupedFrameCacheTinyLFU_MainLiveStripesMatchShardsConcurrent(t *testing.T) {
+	const (
+		entries  = 128
+		recBytes = 64
+		k        = 4
+		rawBytes = k * recBytes
+	)
+	f := newTestGroupedCacheFile(entries, rawBytes*2, int64(entries*rawBytes/2))
+	c := f.ensureGroupedFrameCache()
+	offsets, _ := groupedCacheMultiRecordFixture(k, recBytes, 'S')
+
+	assertStripesMatch := func(label string) {
+		t.Helper()
+		shardSum := 0
+		for i := range c.shards {
+			shardSum += int(c.shards[i].liveCount.Load())
+		}
+		if got := c.mainLiveCount(); got != shardSum {
+			t.Fatalf("%s: mainLiveCount()=%d != sum(shard.liveCount)=%d", label, got, shardSum)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(4000 + gid)))
+			localDst := make([]byte, 0, recBytes)
+			for i := 0; i < 500; i++ {
+				id := 1 + rng.Intn(512)
+				start := cb122FrameStart(id)
+				switch i % 4 {
+				case 0, 1:
+					_, _, _, hit := f.groupedFrameCacheReadTo(start, false, k, &offsets, rawBytes, i%k, localDst)
+					if !hit {
+						_, raw := groupedCacheMultiRecordFixture(k, recBytes, byte(id))
+						_ = c.store(start, false, k, offsets, raw, false)
+					}
+				case 2:
+					_ = c.tryEvictOldestFromShard(rng.Intn(len(c.shards)))
+				case 3:
+					_ = c.mainLiveCount()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	assertStripesMatch("after 16-goroutine concurrent stress")
+
+	c.clear()
+	assertStripesMatch("after clear")
+	if got := c.mainLiveCount(); got != 0 {
+		t.Fatalf("mainLiveCount()=%d after clear, want 0", got)
+	}
+}

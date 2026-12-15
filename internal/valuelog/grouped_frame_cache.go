@@ -1750,7 +1750,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	if c.windowCap > 0 && c.windowHasEntries.Load() {
 		c.evictFromScanWindowIfPresent(start, verifyCRC, wantFP)
 		for c.windowHasEntries.Load() && c.mainLiveCount()+int(c.windowLive.Load()) > c.capacity {
-			if c.tryEvictOldestFromScanWindow() == 0 {
+			if !c.evictOldestFromScanWindow() {
 				break
 			}
 		}
@@ -1898,7 +1898,7 @@ func (c *groupedFrameCache) storeScanWindow(start int64, verifyCRC bool, expecte
 	// main-shard store published while prepareWindowSlotLocked detached the
 	// sole window entry).
 	for c.windowHasEntries.Load() && c.mainLiveCount()+int(c.windowLive.Load()) > c.capacity {
-		if c.tryEvictOldestFromScanWindow() == 0 {
+		if !c.evictOldestFromScanWindow() {
 			break
 		}
 	}
@@ -2055,6 +2055,31 @@ func (c *groupedFrameCache) reserveForWindowUnlocked(need int) bool {
 		}
 	}
 	return c.reserveWithPeerEvict(need)
+}
+
+// evictOldestFromScanWindow blocks on c.windowMu and the target slot's writer
+// lock to guarantee eviction of the oldest valid scan-window entry during
+// post-publish capacity repair. Callers MUST NOT hold any shard mutex.
+func (c *groupedFrameCache) evictOldestFromScanWindow() bool {
+	if c == nil || c.windowCap <= 0 || !c.windowHasEntries.Load() {
+		return false
+	}
+	c.windowMu.Lock()
+	if c.windowHand < 0 || c.windowHand >= c.windowCap {
+		c.windowHand = 0
+	}
+	evicted := false
+	for step := 0; step < c.windowCap; step++ {
+		i := (c.windowHand + step) % c.windowCap
+		if !c.windowSlots[i].valid {
+			continue
+		}
+		c.windowHand = (i + 1) % c.windowCap
+		evicted = c.evictWindowSlotLocked(i)
+		break
+	}
+	c.windowMu.Unlock()
+	return evicted
 }
 
 func (c *groupedFrameCache) tryEvictOldestFromScanWindow() int {

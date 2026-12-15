@@ -29,8 +29,6 @@ const (
 	privateCOWVlogCodecUpgradeDefaultReadQuiet      = 500 * time.Millisecond
 	privateCOWVlogCodecUpgradeDefaultMinActiveBytes = 1 << 20
 	privateCOWVlogCodecUpgradeSliceTimeout          = 5 * time.Second
-	privateCOWVlogCodecUpgradeGCTimeout             = 250 * time.Millisecond
-	privateCOWVlogCodecUpgradeFallbackTimeout       = 250 * time.Millisecond
 	privateCOWVlogCodecUpgradeMaxCopiedBytes        = 16 << 20
 	privateCOWVlogCodecUpgradeBatchSize             = 256
 	privateCOWVlogCodecUpgradePollInterval          = 3 * time.Millisecond
@@ -41,10 +39,11 @@ type vlogCodecUpgradeState struct {
 	lastAttemptAt          time.Time
 	backoffUntil           time.Time
 	backoffStreak          uint64
-	lastAttemptCommitSeq   uint64
-	lastConvergedCommitSeq uint64
-	hasConvergedLatch      bool
-	gcPending              bool
+	lastAttemptCommitSeq    uint64
+	lastConvergedCommitSeq  uint64
+	hasConvergedLatch       bool
+	fallbackConvergePending bool
+	gcPending               bool
 
 	attempts          atomic.Uint64
 	runs              atomic.Uint64
@@ -270,7 +269,9 @@ func (db *DB) shouldRunPeriodicPrivateCOWValueLogCodecUpgrade(now time.Time) (bo
 
 	current, live := db.backend.(backendStateTokenReader).StateToken()
 	db.vlogCodecUpgrade.mu.Lock()
-	if live && db.vlogCodecUpgrade.hasConvergedLatch && !db.vlogCodecUpgrade.gcPending {
+	if live && db.vlogCodecUpgrade.hasConvergedLatch &&
+		!db.vlogCodecUpgrade.fallbackConvergePending &&
+		!db.vlogCodecUpgrade.gcPending {
 		if current.CommitSeq == db.vlogCodecUpgrade.lastConvergedCommitSeq {
 			db.vlogCodecUpgrade.mu.Unlock()
 			return false, "converged"
@@ -474,7 +475,14 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 	if !db.vlogGenerationMaintenanceActive.CompareAndSwap(false, true) {
 		return false, nil
 	}
-	defer db.vlogGenerationMaintenanceActive.Store(false)
+	defer func() {
+		db.vlogGenerationMaintenanceActive.Store(false)
+		if db.checkpointCond != nil {
+			db.checkpointMu.Lock()
+			db.checkpointCond.Broadcast()
+			db.checkpointMu.Unlock()
+		}
+	}()
 
 	if db.closing.Load() || db.maintenanceActive.Load() || db.checkpointing.Load() ||
 		db.suppressBackgroundVlogGenerationForMaintenancePhase() || db.cowHasPendingFrozenCut() {
@@ -519,37 +527,88 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 	gcer := db.backend.(backendValueLogGCer)
 	refresher := db.backend.(valueLogSetRefresher)
 
-	// If a prior slice rewrote pointers and was preempted before Phase C GC
-	// completed, finish that pending Prune + GC first before planning new work.
+	// If a prior slice rewrote pointers and was preempted before durable
+	// fallback convergence or Phase C GC completed, finish those pending steps
+	// first before planning new work.
 	db.vlogCodecUpgrade.mu.Lock()
+	pendingFallback := db.vlogCodecUpgrade.fallbackConvergePending
 	pendingGC := db.vlogCodecUpgrade.gcPending
 	db.vlogCodecUpgrade.mu.Unlock()
-	if pendingGC && ctx.Err() == nil && !db.closing.Load() {
-		gcCtx, gcCancel := context.WithTimeout(ctx, privateCOWVlogCodecUpgradeGCTimeout)
-		_ = db.PruneRetainedValueLogsForMaintenanceContext(gcCtx)
+	if pendingFallback && ctx.Err() == nil && !db.closing.Load() {
+		if !db.flushMu.TryLock() {
+			db.observeVlogCodecUpgradeSkip("flush_mu_busy")
+			return false, nil
+		}
+		var fbErr error
+		if !db.closing.Load() && !db.maintenanceActive.Load() && !db.checkpointing.Load() && !db.cowHasPendingFrozenCut() && ctx.Err() == nil {
+			if err := db.completeCOWHandoff(); err != nil {
+				fbErr = err
+			} else if db.cow.refreshRequired.Load() {
+				fbErr = backenddb.ErrRecoveryRequired
+			} else {
+				fbErr = db.convergePrivateCOWVlogCodecFallbackLocked(ctx)
+			}
+		} else if ctx.Err() != nil {
+			fbErr = ctx.Err()
+		}
+		db.flushMu.Unlock()
+		if fbErr != nil {
+			if fgResumed.Load() {
+				db.vlogCodecUpgrade.canceledFGResume.Add(1)
+				db.observeVlogCodecUpgradeSkip("fg_resume")
+				return true, nil
+			}
+			if errors.Is(fbErr, context.Canceled) || errors.Is(fbErr, context.DeadlineExceeded) {
+				db.recordVlogCodecUpgradeBackoff(time.Now(), initialToken.CommitSeq, fbErr.Error())
+				return true, nil
+			}
+			db.recordVlogCodecUpgradeBackoff(time.Now(), initialToken.CommitSeq, fbErr.Error())
+			return true, fbErr
+		}
+		if ctx.Err() == nil && !db.closing.Load() {
+			db.vlogCodecUpgrade.mu.Lock()
+			db.vlogCodecUpgrade.fallbackConvergePending = false
+			db.vlogCodecUpgrade.mu.Unlock()
+			pendingFallback = false
+		}
+	}
+	if !pendingFallback && pendingGC && ctx.Err() == nil && !db.closing.Load() {
+		_ = db.PruneRetainedValueLogsForMaintenanceContext(ctx)
 		var gcStats backenddb.ValueLogGCStats
 		var ranGC bool
 		var gcErr error
-		if gcCtx.Err() == nil && !db.closing.Load() {
+		if ctx.Err() == nil && !db.closing.Load() {
 			ranGC, gcErr = db.RunBackendMaintenanceIfCOWIdle(func() error {
-				if ctxErr := gcCtx.Err(); ctxErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
 					return ctxErr
 				}
 				var err error
-				gcStats, err = gcer.ValueLogGC(gcCtx, backenddb.ValueLogGCOptions{
+				gcStats, err = gcer.ValueLogGC(ctx, backenddb.ValueLogGCOptions{
 					ProtectedPaths: db.valueLogProtectedPaths(),
 				})
 				return err
 			})
 		}
-		gcCancel()
 		if gcStats.SegmentsDeleted > 0 {
 			db.vlogCodecUpgrade.gcSegmentsDeleted.Add(uint64(gcStats.SegmentsDeleted))
 		}
 		if gcStats.BytesDeleted > 0 {
 			db.vlogCodecUpgrade.bytesReclaimed.Add(uint64(gcStats.BytesDeleted))
 		}
-		if ranGC && gcErr == nil && ctx.Err() == nil {
+		if gcErr != nil {
+			if fgResumed.Load() {
+				db.vlogCodecUpgrade.canceledFGResume.Add(1)
+				db.observeVlogCodecUpgradeSkip("fg_resume")
+				return true, nil
+			}
+			if errors.Is(gcErr, context.Canceled) || errors.Is(gcErr, context.DeadlineExceeded) {
+				db.recordVlogCodecUpgradeBackoff(time.Now(), initialToken.CommitSeq, gcErr.Error())
+				return true, nil
+			}
+			db.recordVlogCodecUpgradeBackoff(time.Now(), initialToken.CommitSeq, gcErr.Error())
+			return true, gcErr
+		}
+		if ranGC && ctx.Err() == nil {
 			db.vlogCodecUpgrade.mu.Lock()
 			db.vlogCodecUpgrade.gcPending = false
 			db.vlogCodecUpgrade.mu.Unlock()
@@ -655,9 +714,9 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 				return true, nil
 			}
 			db.vlogCodecUpgrade.mu.Lock()
-			stillPendingGC := db.vlogCodecUpgrade.gcPending
+			stillPending := db.vlogCodecUpgrade.fallbackConvergePending || db.vlogCodecUpgrade.gcPending
 			db.vlogCodecUpgrade.mu.Unlock()
-			if stillPendingGC {
+			if stillPending {
 				db.observeVlogCodecUpgradeSkip("gc_pending")
 				return true, nil
 			}
@@ -760,18 +819,35 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 			return true, localRWErr, nil, localAdoptErr
 		}
 
-		// Whenever rewrite adopted rewritten pointers, converge durable
-		// fallback slots promptly (even if foreground activity canceled ctx)
-		// so the alternate meta slot does not pin the old MinLZ segment.
+		// If rewrite adopted rewritten pointers, converge durable fallback
+		// slots using the foreground-preemptible ctx when still quiet; if
+		// foreground activity already canceled ctx, defer fallback convergence
+		// (and GC) to the next quiet slice rather than running an unpreemptible
+		// flush.
 		var localFBErr error
 		if (stats.SourceSegmentsUnreferenced > 0 || stats.ValueRecordsCopied > 0 || stats.RecordsCopied > 0) && !db.closing.Load() {
-			fbCtx, fbCancel := context.WithTimeout(context.Background(), privateCOWVlogCodecUpgradeFallbackTimeout)
-			if db.externalCommandWAL {
-				localFBErr = db.refreshCOWAutomaticCheckpointFallback(fbCtx, through)
+			if ctx.Err() != nil {
+				db.vlogCodecUpgrade.mu.Lock()
+				db.vlogCodecUpgrade.fallbackConvergePending = true
+				if stats.SourceSegmentsUnreferenced > 0 {
+					db.vlogCodecUpgrade.gcPending = true
+				}
+				db.vlogCodecUpgrade.mu.Unlock()
 			} else {
-				_, localFBErr = db.refreshNoWALPrivateCOWLeafPackFallback(fbCtx, through, true)
+				if db.externalCommandWAL {
+					localFBErr = db.refreshCOWAutomaticCheckpointFallback(ctx, through)
+				} else {
+					_, localFBErr = db.refreshNoWALPrivateCOWLeafPackFallback(ctx, through, true)
+				}
+				if localFBErr != nil {
+					db.vlogCodecUpgrade.mu.Lock()
+					db.vlogCodecUpgrade.fallbackConvergePending = true
+					if stats.SourceSegmentsUnreferenced > 0 {
+						db.vlogCodecUpgrade.gcPending = true
+					}
+					db.vlogCodecUpgrade.mu.Unlock()
+				}
 			}
-			fbCancel()
 		}
 		if localRWErr != nil {
 			return true, localRWErr, localFBErr, nil
@@ -853,31 +929,33 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 
 	// Phase C: outside flushMu, run retained prune + writer-fenced ValueLogGC
 	// under RunBackendMaintenanceIfCOWIdle (matching engine/kv/public.go:2938-2945)
-	// with a short bounded context so unflushed COW writes can never race with
-	// segment deletion and zombie files unlink immediately when the fence finishes.
+	// using the foreground-preemptible ctx directly so unflushed COW writes can
+	// never race with segment deletion and zombie files unlink immediately.
 	gcDeleted := 0
 	gcPinned := false
 	needPhaseC := stats.SourceSegmentsUnreferenced > 0 || stats.ValueRecordsCopied > 0 || stats.RecordsCopied > 0
 	if needPhaseC && !db.closing.Load() {
-		if ctx.Err() != nil {
+		db.vlogCodecUpgrade.mu.Lock()
+		fallbackStillPending := db.vlogCodecUpgrade.fallbackConvergePending
+		db.vlogCodecUpgrade.mu.Unlock()
+		if fallbackStillPending || ctx.Err() != nil {
 			if stats.SourceSegmentsUnreferenced > 0 {
 				db.vlogCodecUpgrade.mu.Lock()
 				db.vlogCodecUpgrade.gcPending = true
 				db.vlogCodecUpgrade.mu.Unlock()
 			}
 		} else {
-			gcCtx, gcCancel := context.WithTimeout(ctx, privateCOWVlogCodecUpgradeGCTimeout)
-			_ = db.PruneRetainedValueLogsForMaintenanceContext(gcCtx)
+			_ = db.PruneRetainedValueLogsForMaintenanceContext(ctx)
 			var gcStats backenddb.ValueLogGCStats
 			var ranGC bool
 			var gcErr error
-			if gcCtx.Err() == nil && !db.closing.Load() {
+			if ctx.Err() == nil && !db.closing.Load() {
 				ranGC, gcErr = db.RunBackendMaintenanceIfCOWIdle(func() error {
-					if ctxErr := gcCtx.Err(); ctxErr != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
 						return ctxErr
 					}
 					var err error
-					gcStats, err = gcer.ValueLogGC(gcCtx, backenddb.ValueLogGCOptions{
+					gcStats, err = gcer.ValueLogGC(ctx, backenddb.ValueLogGCOptions{
 						ProtectedPaths: db.valueLogProtectedPaths(),
 					})
 					return err
@@ -887,13 +965,9 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 				db.vlogCodecUpgrade.gcPending = true
 				db.vlogCodecUpgrade.mu.Unlock()
 			}
-			gcCancel()
 			if gcStats.SegmentsDeleted > 0 {
 				gcDeleted = gcStats.SegmentsDeleted
 				db.vlogCodecUpgrade.gcSegmentsDeleted.Add(uint64(gcStats.SegmentsDeleted))
-				if stats.SourceSegmentsUnreferenced == 0 {
-					db.vlogCodecUpgrade.segmentsUpgraded.Add(uint64(gcStats.SegmentsDeleted))
-				}
 			}
 			if gcStats.BytesDeleted > 0 {
 				db.vlogCodecUpgrade.bytesReclaimed.Add(uint64(gcStats.BytesDeleted))
@@ -907,7 +981,7 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 				}
 			}
 			if gcErr != nil {
-				if stats.SourceSegmentsUnreferenced > 0 && (errors.Is(gcErr, context.Canceled) || errors.Is(gcErr, context.DeadlineExceeded)) {
+				if stats.SourceSegmentsUnreferenced > 0 {
 					db.vlogCodecUpgrade.mu.Lock()
 					db.vlogCodecUpgrade.gcPending = true
 					db.vlogCodecUpgrade.mu.Unlock()
@@ -950,6 +1024,26 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 		db.recordVlogCodecUpgradeBackoff(time.Now(), curCommitSeq, "no_progress")
 	}
 	return true, nil
+}
+
+func (db *DB) convergePrivateCOWVlogCodecFallbackLocked(ctx context.Context) error {
+	cut := db.cow.retainCut()
+	if cut == nil {
+		return backenddb.ErrClosed
+	}
+	original, live := cut.basis.snapshot.StateToken()
+	through := rootpublication.SealedPrefix{LogicalSequence: cut.basis.logicalSeq, CanonicalLSN: original.AppliedCommandLSN}
+	if releaseErr := db.cow.releaseCut(cut); releaseErr != nil {
+		return releaseErr
+	}
+	if !live {
+		return backenddb.ErrClosed
+	}
+	if db.externalCommandWAL {
+		return db.refreshCOWAutomaticCheckpointFallback(ctx, through)
+	}
+	_, err := db.refreshNoWALPrivateCOWLeafPackFallback(ctx, through, true)
+	return err
 }
 
 func (db *DB) adoptPrivateCOWValueLogBasis(original backenddb.StateToken, forceRefresh bool) error {

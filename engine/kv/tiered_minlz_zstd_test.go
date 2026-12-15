@@ -270,6 +270,7 @@ func TestTieredHotMinLZ_QuietWindowUpgradesAndConverges(t *testing.T) {
 	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
 	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_REWRITE", "0")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "100")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "50")
@@ -368,6 +369,7 @@ func TestTieredHotMinLZ_ForegroundActivitySuppressesAndPreemptsUnderRace(t *test
 	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
 	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_REWRITE", "0")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "300")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "150")
@@ -630,6 +632,7 @@ func TestTieredHotMinLZ_MixedStaleZSTDAndLiveMinLZDoesNotPrematurelyConverge(t *
 	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
 	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_REWRITE", "0")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "100")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "50")
@@ -715,6 +718,7 @@ func TestTieredHotMinLZ_PinnedSnapshotBacksOffCleanly(t *testing.T) {
 	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
 	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_REWRITE", "0")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "50")
@@ -872,6 +876,7 @@ func TestTieredHotMinLZ_ReopenThenQuietWindowUpgradesToZSTD(t *testing.T) {
 
 	// Reopen with quiet-window maintenance enabled and zero new writes.
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_REWRITE", "0")
 	db2, err := Open(opts)
 	if err != nil {
 		t.Fatalf("Open(2): %v", err)

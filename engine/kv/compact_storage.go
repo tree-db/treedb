@@ -165,7 +165,7 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	}
 	if db.cached != nil && db.cached.COWMode() && db.cached.HotBlockCodecMinLZEnabled() &&
 		(opts.Mode == CompactStorageDefault || opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive) {
-		rotated, _, rotErr := db.cached.SealActiveMinLZValueLogLanesIfCOWIdle(1)
+		rotated, _, rotErr := db.cached.SealActiveMinLZValueLogLanesIfCOWIdleContext(ctx, 1)
 		if rotErr != nil {
 			return out, rotErr
 		}

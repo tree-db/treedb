@@ -95,5 +95,11 @@ func TestTrimSparseAppendOnlyMutableShards_SkipsActiveNonSparseShardAndAlignsPow
 		if target*appendOnlyEntryStructBytes > appendOnlyIdleMutableRetainCapacity {
 			t.Fatalf("target backing bytes=%d exceeds idle cap=%d", target*appendOnlyEntryStructBytes, appendOnlyIdleMutableRetainCapacity)
 		}
+		// When minTarget fits in retainCapacity in backing-byte units (8000+2000=10000
+		// -> 480000 B <= 512 KiB) but next pow2 (16384 -> 768 KiB) exceeds it, keep exact target.
+		exact := appendOnlySparseMutableTrimTargetEntries(8000, appendOnlyIdleMutableRetainCapacity, appendOnlyEstimatedBytesPerEntryDefault)
+		if exact != 10000 {
+			t.Fatalf("exact target=%d, want 10000 (within 512 KiB byte budget)", exact)
+		}
 	})
 }

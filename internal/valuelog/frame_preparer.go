@@ -104,6 +104,16 @@ func (p *FramePreparer) TrimScratchForReuse() {
 	} else {
 		p.blockScratch = p.blockScratch[:0]
 	}
+	if cap(p.blockCodecScratch.splitScratch) > framePreparerScratchKeepCap {
+		p.blockCodecScratch.splitScratch = nil
+	} else {
+		p.blockCodecScratch.splitScratch = p.blockCodecScratch.splitScratch[:0]
+	}
+	if cap(p.blockCodecScratch.planeScratch) > framePreparerScratchKeepCap {
+		p.blockCodecScratch.planeScratch = nil
+	} else {
+		p.blockCodecScratch.planeScratch = p.blockCodecScratch.planeScratch[:0]
+	}
 	p.encLimiter = limitedSliceWriter{}
 }
 

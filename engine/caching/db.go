@@ -13070,7 +13070,7 @@ func appendOnlySparseMutableTrimTargetEntries(liveEntries, retainCapacity, estim
 	if pow2 < appendOnlyEntryHintMinEntries {
 		pow2 = appendOnlyEntryHintMinEntries
 	}
-	if retainCapacity > 0 && minTarget <= retainEntries && pow2*appendOnlyEntryStructBytes > retainCapacity {
+	if retainCapacity > 0 && minTarget*appendOnlyEntryStructBytes <= retainCapacity && pow2*appendOnlyEntryStructBytes > retainCapacity {
 		if half := pow2 >> 1; half >= minTarget && half*appendOnlyEntryStructBytes <= retainCapacity {
 			return half
 		}

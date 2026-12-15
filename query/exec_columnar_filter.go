@@ -532,6 +532,7 @@ func evalColumnarFastFilterMask(
 	}
 	bestActivePos := 0
 	bestScore := 101
+	usedScratch := false
 	for pos, i := range active {
 		p := &preds[i]
 		score := 50
@@ -539,13 +540,14 @@ func evalColumnarFastFilterMask(
 			col := &batch.Columns[p.slotIdx]
 			dictLen := dictColumnLen(col)
 			var lut []uint8
-			if len(active) == 1 && lutScratch != nil {
+			if !usedScratch && lutScratch != nil {
 				if cap(*lutScratch) < dictLen {
 					*lutScratch = make([]uint8, dictLen)
 				} else {
 					*lutScratch = (*lutScratch)[:dictLen]
 				}
 				lut = *lutScratch
+				usedScratch = true
 			} else {
 				lut = make([]uint8, dictLen)
 			}

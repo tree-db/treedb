@@ -132,8 +132,9 @@ func dictCodeForOffset(offsets []uint32, pos uint32) int {
 
 // dictCodeForOffsetFrom returns the smallest dictionary code >= minCode whose
 // entry spans byte offset pos in DictArena (offsets[code] <= pos < offsets[code+1]).
-// Uses an O(1) adjacent-entry check followed by galloping + inline binary search
-// (no closure allocation/indirect calls) to exploit monotonically increasing pos.
+// Uses an O(1) short linear probe over the next 4 entries (same cache line as
+// offsets[minCode+1], avoiding binary search on dense match clusters) followed
+// by galloping + inline binary search to exploit monotonically increasing pos.
 func dictCodeForOffsetFrom(offsets []uint32, minCode int, pos uint32) int {
 	n := len(offsets) - 1
 	if minCode >= n {
@@ -142,9 +143,21 @@ func dictCodeForOffsetFrom(offsets []uint32, minCode int, pos uint32) int {
 	if offsets[minCode+1] > pos {
 		return minCode
 	}
-	// Galloping search forward from minCode.
-	lo := minCode + 1
-	step := 1
+	if minCode+1 < n && offsets[minCode+2] > pos {
+		return minCode + 1
+	}
+	if minCode+2 < n && offsets[minCode+3] > pos {
+		return minCode + 2
+	}
+	if minCode+3 < n && offsets[minCode+4] > pos {
+		return minCode + 3
+	}
+	// Galloping search forward from minCode+4.
+	lo := minCode + 4
+	if lo >= n {
+		return n
+	}
+	step := 4
 	hi := lo + step
 	for hi < n && offsets[hi+1] <= pos {
 		lo = hi + 1
@@ -166,10 +179,32 @@ func dictCodeForOffsetFrom(offsets []uint32, minCode int, pos uint32) int {
 	return lo
 }
 
+func fillBytesOne(dst []uint8) {
+	if len(dst) == 0 {
+		return
+	}
+	dst[0] = 1
+	for bp := 1; bp < len(dst); bp <<= 1 {
+		copy(dst[bp:], dst[:bp])
+	}
+}
+
+func firstIndexInArena(arena, needle []byte) int {
+	nLen := len(needle)
+	if nLen == 0 || nLen > len(arena) {
+		return -1
+	}
+	if nLen == 1 {
+		return bytes.IndexByte(arena, needle[0])
+	}
+	return bytes.Index(arena, needle)
+}
+
 // markDictContainsContiguous scans the contiguous DictArena in a single
-// SIMD-backed bytes.Index / bytes.IndexByte pass and writes hitVal into
+// SIMD-backed bytes.Index / bytes.IndexByte pass, writes hitVal into
 // lut[code] for every dictionary entry containing needle (and passing verifyFn
-// if non-nil).
+// if non-nil), and returns the number of entries whose lut value changed to
+// hitVal.
 func markDictContainsContiguous(
 	arena []byte,
 	offsets []uint32,
@@ -177,43 +212,70 @@ func markDictContainsContiguous(
 	hitVal uint8,
 	verifyFn func(entry []byte) bool,
 	lut []uint8,
-) {
+) int {
+	firstRel := firstIndexInArena(arena, needle)
+	if firstRel < 0 {
+		return 0
+	}
+	return markDictContainsContiguousFrom(arena, offsets, needle, hitVal, verifyFn, lut, firstRel, true, nil)
+}
+
+func markDictContainsContiguousFrom(
+	arena []byte,
+	offsets []uint32,
+	needle []byte,
+	hitVal uint8,
+	verifyFn func(entry []byte) bool,
+	lut []uint8,
+	firstRel int,
+	needCheckPrev bool,
+	lazyClear *bool,
+) int {
 	nCodes := len(offsets) - 1
 	nLen := len(needle)
-	if nCodes <= 0 || nLen == 0 {
-		return
+	if nCodes <= 0 || nLen == 0 || firstRel < 0 {
+		return 0
 	}
 	cursor := 0
 	minCode := 0
 	arenaLen := len(arena)
+	marked := 0
+	rel := firstRel
 	if nLen == 1 {
 		b0 := needle[0]
-		for cursor < arenaLen {
-			rel := bytes.IndexByte(arena[cursor:], b0)
-			if rel < 0 {
-				break
-			}
+		for {
 			pos := cursor + rel
 			code := dictCodeForOffsetFrom(offsets, minCode, uint32(pos))
 			if code >= nCodes {
 				break
 			}
 			entryEnd := int(offsets[code+1])
-			if verifyFn == nil {
-				lut[code] = hitVal
-			} else if lut[code] != hitVal && verifyFn(arena[offsets[code]:entryEnd]) {
-				lut[code] = hitVal
+			if lazyClear != nil && !*lazyClear {
+				if verifyFn == nil || verifyFn(arena[offsets[code]:entryEnd]) {
+					clear(lut[:nCodes])
+					*lazyClear = true
+					lut[code] = hitVal
+					marked++
+				}
+			} else if !needCheckPrev || lut[code] != hitVal {
+				if verifyFn == nil || verifyFn(arena[offsets[code]:entryEnd]) {
+					lut[code] = hitVal
+					marked++
+				}
 			}
 			cursor = entryEnd
 			minCode = code + 1
+			if cursor >= arenaLen {
+				break
+			}
+			rel = bytes.IndexByte(arena[cursor:], b0)
+			if rel < 0 {
+				break
+			}
 		}
-		return
+		return marked
 	}
-	for cursor+nLen <= arenaLen {
-		rel := bytes.Index(arena[cursor:], needle)
-		if rel < 0 {
-			break
-		}
+	for {
 		pos := cursor + rel
 		code := dictCodeForOffsetFrom(offsets, minCode, uint32(pos))
 		if code >= nCodes {
@@ -222,23 +284,44 @@ func markDictContainsContiguous(
 		entryEnd := int(offsets[code+1])
 		if pos+nLen <= entryEnd {
 			// Match lies completely within dictionary entry `code` (no boundary straddle).
-			if verifyFn == nil {
-				lut[code] = hitVal
-			} else if lut[code] != hitVal && verifyFn(arena[offsets[code]:entryEnd]) {
-				lut[code] = hitVal
+			if lazyClear != nil && !*lazyClear {
+				if verifyFn == nil || verifyFn(arena[offsets[code]:entryEnd]) {
+					clear(lut[:nCodes])
+					*lazyClear = true
+					lut[code] = hitVal
+					marked++
+				}
+			} else if !needCheckPrev || lut[code] != hitVal {
+				if verifyFn == nil || verifyFn(arena[offsets[code]:entryEnd]) {
+					lut[code] = hitVal
+					marked++
+				}
 			}
 		}
 		// Jump straight past this entry — either matched/verified or straddled
 		// the boundary (in which case fewer than nLen bytes remain in entry `code`).
 		cursor = entryEnd
 		minCode = code + 1
+		if cursor+nLen > arenaLen {
+			break
+		}
+		rel = bytes.Index(arena[cursor:], needle)
+		if rel < 0 {
+			break
+		}
 	}
+	return marked
 }
 
 // evalDictContainsContiguous fills lut (len == len(offsets)-1) for a single
-// case-sensitive fixed substring needle over the contiguous DictArena.
+// case-sensitive fixed substring needle over the contiguous DictArena and
+// returns the exact number of matching dictionary entries (lut[code] != 0).
 // If verifyFn != nil, it is called on each candidate entry before marking a hit
 // (used for multi-segment LIKE prefiltering).
+//
+// When !negated and 0 entries match, lut may not have been zeroed; callers
+// must inspect the returned hit count and treat 0 as an all-miss without
+// reading lut.
 func evalDictContainsContiguous(
 	arena []byte,
 	offsets []uint32,
@@ -246,29 +329,20 @@ func evalDictContainsContiguous(
 	negated bool,
 	verifyFn func(entry []byte) bool,
 	lut []uint8,
-) {
+) int {
 	nCodes := len(offsets) - 1
 	if nCodes <= 0 {
-		return
-	}
-	if negated {
-		for i := 0; i < nCodes; i++ {
-			lut[i] = 1
-		}
-	} else {
-		clear(lut[:nCodes])
+		return 0
 	}
 	if len(needle) == 0 {
 		if verifyFn == nil {
-			val := uint8(1)
 			if negated {
-				val = 0
+				return 0
 			}
-			for i := 0; i < nCodes; i++ {
-				lut[i] = val
-			}
-			return
+			fillBytesOne(lut[:nCodes])
+			return nCodes
 		}
+		hits := 0
 		for code := 0; code < nCodes; code++ {
 			entry := arena[offsets[code]:offsets[code+1]]
 			m := verifyFn(entry)
@@ -277,23 +351,38 @@ func evalDictContainsContiguous(
 			}
 			if m {
 				lut[code] = 1
+				hits++
 			} else {
 				lut[code] = 0
 			}
 		}
-		return
+		return hits
 	}
 
-	hitVal := uint8(1)
-	if negated {
-		hitVal = 0
+	firstRel := firstIndexInArena(arena, needle)
+	if !negated {
+		if firstRel < 0 {
+			return 0
+		}
+		cleared := false
+		return markDictContainsContiguousFrom(arena, offsets, needle, 1, verifyFn, lut, firstRel, false, &cleared)
 	}
-	markDictContainsContiguous(arena, offsets, needle, hitVal, verifyFn, lut)
+	fillBytesOne(lut[:nCodes])
+	if firstRel < 0 {
+		return nCodes
+	}
+	marked := markDictContainsContiguousFrom(arena, offsets, needle, 0, verifyFn, lut, firstRel, false, nil)
+	return nCodes - marked
 }
 
 // evalDictMultiLikeContiguous matches ANY of multiple case-sensitive substrings
-// (OR of LIKE '%a%' OR LIKE '%b%' ...) over the contiguous DictArena. Uses
-// vectorized bytes.Index union for <= 15 needles and Aho-Corasick for >= 16.
+// (OR of LIKE '%a%' OR LIKE '%b%' ...) over the contiguous DictArena and
+// returns the exact number of matching dictionary entries (lut[code] != 0).
+// Uses vectorized bytes.Index union for <= 15 needles and Aho-Corasick for >= 16.
+//
+// When !negated and 0 entries match, lut may not have been zeroed; callers
+// must inspect the returned hit count and treat 0 as an all-miss without
+// reading lut.
 func evalDictMultiLikeContiguous(
 	arena []byte,
 	offsets []uint32,
@@ -301,41 +390,73 @@ func evalDictMultiLikeContiguous(
 	ac *ahoCorasickMatcher,
 	negated bool,
 	lut []uint8,
-) {
+) int {
 	nCodes := len(offsets) - 1
 	if nCodes <= 0 {
-		return
+		return 0
 	}
-	if negated {
-		for i := 0; i < nCodes; i++ {
-			lut[i] = 1
+	if len(needles) == 0 {
+		if negated {
+			fillBytesOne(lut[:nCodes])
+			return nCodes
 		}
-	} else {
-		clear(lut[:nCodes])
+		return 0
 	}
-	hitVal := uint8(1)
-	if negated {
-		hitVal = 0
+	for _, needle := range needles {
+		if len(needle) == 0 {
+			if negated {
+				return 0
+			}
+			fillBytesOne(lut[:nCodes])
+			return nCodes
+		}
 	}
 	if ac != nil && len(ac.nodes) > 0 && len(needles) >= ahoCorasickNeedleThreshold {
 		nodes := ac.nodes
+		hits := 0
 		for code := 0; code < nCodes; code++ {
 			start := offsets[code]
 			end := offsets[code+1]
 			state := int32(0)
-			for pos := start; pos < end; pos++ {
+			matched := nodes[0].match
+			for pos := start; pos < end && !matched; pos++ {
 				state = nodes[state].next[arena[pos]]
 				if nodes[state].match {
-					lut[code] = hitVal
-					break
+					matched = true
 				}
 			}
+			if negated {
+				matched = !matched
+			}
+			if matched {
+				lut[code] = 1
+				hits++
+			} else {
+				lut[code] = 0
+			}
 		}
-		return
+		return hits
 	}
+	if negated {
+		fillBytesOne(lut[:nCodes])
+		marked := 0
+		for _, needle := range needles {
+			firstRel := firstIndexInArena(arena, needle)
+			if firstRel >= 0 {
+				marked += markDictContainsContiguousFrom(arena, offsets, needle, 0, nil, lut, firstRel, marked > 0, nil)
+			}
+		}
+		return nCodes - marked
+	}
+	cleared := false
+	hits := 0
 	for _, needle := range needles {
-		markDictContainsContiguous(arena, offsets, needle, hitVal, nil, lut)
+		firstRel := firstIndexInArena(arena, needle)
+		if firstRel >= 0 {
+			hits += markDictContainsContiguousFrom(arena, offsets, needle, 1, nil, lut, firstRel, cleared, &cleared)
+		}
 	}
+	return hits
 }
 
 // extractOrContainsLike recognizes an OR tree of 2+ case-sensitive positive

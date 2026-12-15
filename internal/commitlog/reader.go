@@ -14,21 +14,22 @@ import (
 )
 
 type Reader struct {
-	f                 *os.File
-	input             io.ReadSeeker
-	fixed             *fixedWAL
-	validatedFrameIdx int
-	ownsFile          bool
-	maxSegmentSize    int64
-	dec               *zstd.Decoder
-	scanHeader        [segmentHeaderSize]byte
-	scanRaw           []byte
-	scanDecoded       []byte
-	cipher            *crypto.FrameCipher
-	laneID            uint32
-	segmentID         uint32
-	storeID           uint64
-	cipherScratch     []byte
+	f                      *os.File
+	input                  io.ReadSeeker
+	fixed                  *fixedWAL
+	validatedFrameIdx      int
+	ownsFile               bool
+	maxSegmentSize         int64
+	dec                    *zstd.Decoder
+	scanHeader             [segmentHeaderSize]byte
+	scanRaw                []byte
+	scanDecoded            []byte
+	cipher                 *crypto.FrameCipher
+	laneID                 uint32
+	segmentID              uint32
+	storeID                uint64
+	strictEncryptedStoreID bool
+	cipherScratch          []byte
 }
 
 func NewReader(path string) (*Reader, error) {
@@ -132,7 +133,12 @@ func ReadSegmentStoreID(path string, opts Options) (uint64, error) {
 			return 0, storeIDErr
 		}
 		capacity := int64(binary.LittleEndian.Uint64(header[24:32]))
-		if capacity != info.Size() || capacity < fixedWALHeaderSize ||
+		// Authenticate the fixed-WAL header (magic, CRC, padding, and StoreID
+		// CRC) without rejecting capacity-vs-size truncation here so a matching
+		// StoreID on a crash-truncated non-active segment can still reach
+		// covered-tail recovery. Foreign StoreIDs and corrupted headers still
+		// fail closed immediately.
+		if capacity < fixedWALHeaderSize ||
 			crc.Checksum(header[:32]) != binary.LittleEndian.Uint32(header[32:36]) ||
 			!allZeroBytes(header[36:fixedWALRelaxedFrontierOffset]) ||
 			!allZeroBytes(header[fixedWALStoreIDEndOffset:]) {
@@ -141,11 +147,12 @@ func ReadSegmentStoreID(path string, opts Options) (uint64, error) {
 		return storeID, nil
 	}
 	r := &Reader{
-		f:         f,
-		input:     f,
-		cipher:    opts.Cipher,
-		laneID:    opts.LaneID,
-		segmentID: opts.SegmentID,
+		f:                      f,
+		input:                  f,
+		cipher:                 opts.Cipher,
+		laneID:                 opts.LaneID,
+		segmentID:              opts.SegmentID,
+		strictEncryptedStoreID: true,
 	}
 	if err := r.initStoreID(); err != nil {
 		return 0, err
@@ -154,12 +161,18 @@ func ReadSegmentStoreID(path string, opts Options) (uint64, error) {
 }
 
 // RebindSegmentStoreID updates the authenticated StoreID header in place on an
-// unpublished snapshot WAL segment (fixed container or plaintext stream V2) and
-// syncs the file. It never modifies unbound (StoreID==0) stream segments and
-// fails closed with ErrCorrupt if the existing header is invalid.
-func RebindSegmentStoreID(path string, newStoreID uint64) error {
+// unpublished snapshot WAL segment (fixed container, plaintext stream V2, or
+// encrypted stream V2 when opts includes Cipher/LaneID/SegmentID) and syncs the
+// file. It never modifies unbound (StoreID==0) stream segments and fails closed
+// with ErrCorrupt if the existing header is invalid (or crypto.ErrMissingKeyRing
+// if an encrypted stream identity candidate is encountered without a cipher).
+func RebindSegmentStoreID(path string, newStoreID uint64, opts ...Options) error {
 	if newStoreID == 0 {
 		return os.ErrInvalid
+	}
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
 	}
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -208,42 +221,103 @@ func RebindSegmentStoreID(path string, newStoreID uint64) error {
 		return f.Close()
 	}
 	const rawStoreIDPayloadLen = 16
-	var rec [segmentHeaderSize + rawStoreIDPayloadLen]byte
-	if _, readErr := f.ReadAt(rec[:], 0); readErr != nil {
+	var hdr [segmentHeaderSize]byte
+	if _, readErr := f.ReadAt(hdr[:], 0); readErr != nil {
 		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 			return f.Close()
 		}
 		return closeErr(readErr)
 	}
-	lengthField := binary.LittleEndian.Uint32(rec[0:4])
-	wantCRC := binary.LittleEndian.Uint32(rec[4:8])
+	lengthField := binary.LittleEndian.Uint32(hdr[0:4])
+	wantCRC := binary.LittleEndian.Uint32(hdr[4:8])
 	compressed := lengthField&segmentFlagCompressed != 0
 	encrypted := lengthField&segmentFlagEncrypted != 0
 	length := lengthField & segmentLenMask
-	if compressed || encrypted || length != rawStoreIDPayloadLen {
+	if compressed {
 		return f.Close()
 	}
-	payload := rec[segmentHeaderSize:]
-	if !bytes.Equal(payload[0:8], fixedWALStoreIDMagic[:]) {
+	if !encrypted && length == rawStoreIDPayloadLen {
+		var rec [segmentHeaderSize + rawStoreIDPayloadLen]byte
+		copy(rec[:segmentHeaderSize], hdr[:])
+		if _, readErr := f.ReadAt(rec[segmentHeaderSize:], segmentHeaderSize); readErr != nil {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return f.Close()
+			}
+			return closeErr(readErr)
+		}
+		payload := rec[segmentHeaderSize:]
+		if !bytes.Equal(payload[0:8], fixedWALStoreIDMagic[:]) {
+			return f.Close()
+		}
+		if crc.Checksum(payload) != wantCRC {
+			return closeErr(ErrCorrupt)
+		}
+		if binary.LittleEndian.Uint64(payload[8:16]) == 0 {
+			return closeErr(ErrCorrupt)
+		}
+		binary.LittleEndian.PutUint64(payload[8:16], newStoreID)
+		binary.LittleEndian.PutUint32(rec[4:8], crc.Checksum(payload))
+		n, writeErr := f.WriteAt(rec[:], 0)
+		if writeErr != nil {
+			return closeErr(writeErr)
+		}
+		if n != len(rec) {
+			return closeErr(io.ErrShortWrite)
+		}
+		if syncErr := rootpublication.SyncStableFile(f); syncErr != nil {
+			return closeErr(syncErr)
+		}
 		return f.Close()
 	}
-	if crc.Checksum(payload) != wantCRC {
-		return closeErr(ErrCorrupt)
-	}
-	if binary.LittleEndian.Uint64(payload[8:16]) == 0 {
-		return closeErr(ErrCorrupt)
-	}
-	binary.LittleEndian.PutUint64(payload[8:16], newStoreID)
-	binary.LittleEndian.PutUint32(rec[4:8], crc.Checksum(payload))
-	n, writeErr := f.WriteAt(rec[:], 0)
-	if writeErr != nil {
-		return closeErr(writeErr)
-	}
-	if n != len(rec) {
-		return closeErr(io.ErrShortWrite)
-	}
-	if syncErr := rootpublication.SyncStableFile(f); syncErr != nil {
-		return closeErr(syncErr)
+	if encrypted && length == uint32(rawStoreIDPayloadLen+crypto.FrameOverhead) {
+		rec := make([]byte, segmentHeaderSize+int(length))
+		copy(rec[:segmentHeaderSize], hdr[:])
+		sealed := rec[segmentHeaderSize:]
+		if _, readErr := f.ReadAt(sealed, segmentHeaderSize); readErr != nil {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return f.Close()
+			}
+			return closeErr(readErr)
+		}
+		if crc.Checksum(sealed) != wantCRC {
+			return closeErr(ErrCorrupt)
+		}
+		if opt.Cipher == nil {
+			return closeErr(crypto.ErrMissingKeyRing)
+		}
+		plain, openErr := openWALPayloadAt(opt.Cipher, opt.LaneID, opt.SegmentID, 0, nil, sealed)
+		if openErr != nil {
+			return closeErr(openErr)
+		}
+		if len(plain) != rawStoreIDPayloadLen || !bytes.Equal(plain[0:8], fixedWALStoreIDMagic[:]) {
+			return f.Close()
+		}
+		if binary.LittleEndian.Uint64(plain[8:16]) == 0 {
+			return closeErr(ErrCorrupt)
+		}
+		binary.LittleEndian.PutUint64(plain[8:16], newStoreID)
+		var aadBuf [20]byte
+		aad := crypto.AppendWALAAD(aadBuf[:0], opt.LaneID, opt.SegmentID, 0)
+		reSealed, sealErr := opt.Cipher.SealFrame(nil, plain, aad)
+		if sealErr != nil {
+			return closeErr(sealErr)
+		}
+		if len(reSealed) != len(sealed) {
+			return closeErr(ErrCorrupt)
+		}
+		copy(sealed, reSealed)
+		binary.LittleEndian.PutUint32(rec[4:8], crc.Checksum(sealed))
+		n, writeErr := f.WriteAt(rec, 0)
+		if writeErr != nil {
+			return closeErr(writeErr)
+		}
+		if n != len(rec) {
+			return closeErr(io.ErrShortWrite)
+		}
+		if syncErr := rootpublication.SyncStableFile(f); syncErr != nil {
+			return closeErr(syncErr)
+		}
+		return f.Close()
 	}
 	return f.Close()
 }
@@ -295,7 +369,11 @@ func (r *Reader) initStoreID() error {
 		r.storeID = sid
 		return nil
 	}
-	if !compressed && encrypted && r.cipher != nil && length == uint32(rawStoreIDPayloadLen+crypto.FrameOverhead) {
+	if !compressed && encrypted && length == uint32(rawStoreIDPayloadLen+crypto.FrameOverhead) {
+		if r.cipher == nil && !r.strictEncryptedStoreID {
+			_, _ = r.input.Seek(0, io.SeekStart)
+			return nil
+		}
 		sealed := make([]byte, length)
 		if _, err := io.ReadFull(r.input, sealed); err != nil {
 			_, _ = r.input.Seek(0, io.SeekStart)
@@ -304,6 +382,10 @@ func (r *Reader) initStoreID() error {
 		if crc.Checksum(sealed) != wantCRC {
 			_, _ = r.input.Seek(0, io.SeekStart)
 			return ErrCorrupt
+		}
+		if r.cipher == nil {
+			_, _ = r.input.Seek(0, io.SeekStart)
+			return crypto.ErrMissingKeyRing
 		}
 		plain, err := openWALPayloadAt(r.cipher, r.laneID, r.segmentID, 0, nil, sealed)
 		if err != nil {

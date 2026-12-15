@@ -327,7 +327,7 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 	// Rebind copied durable root/value-log physical identities before opening
 	// the staged snapshot (matching Raft snapshot restore).
 	if _, statErr := os.Stat(filepath.Join(stageDir, "index.db")); statErr == nil {
-		if err := RebindDurableRootSnapshotLayoutWithContextV1(context.Background(), stageDir, ""); err != nil {
+		if err := RebindDurableRootSnapshotLayoutWithEncryptionV1(context.Background(), stageDir, "", nil, opts.EncryptionKeyRing); err != nil {
 			return PITRRestoreResult{}, fmt.Errorf("treedb: pitr rebind staged snapshot: %w", err)
 		}
 	} else if os.IsNotExist(statErr) {

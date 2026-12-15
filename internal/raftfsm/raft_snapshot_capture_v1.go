@@ -242,12 +242,13 @@ func materializeCapturedRaftSnapshotV1(ctx context.Context, files *snapshotCaptu
 		}
 	}
 	mainDir := filepath.Join(stage, raftSnapshotDBPrefixV1)
-	if err := rebindExtractedRaftSnapshotDurableRootsWithContextV1(ctx, mainDir); err != nil {
+	if err := rebindExtractedRaftSnapshotDurableRootsWithEncryptionV1(ctx, mainDir, options.EncryptionKeyRing); err != nil {
 		return raftcluster.RaftSnapshotV1{}, err
 	}
 	// Rebinding rotates StoreID in staged format.json, which can change its JSON
 	// byte length (e.g. decimal digit width or v4->v5 upgrade). Refresh only the
-	// staged format.json entry size before read-only verification and archiving.
+	// staged format.json entry size, apply the byte delta to files.bytes, and
+	// recheck byte/staging admission before read-only verification and archiving.
 	formatEntryName := raftSnapshotDBPrefixV1 + "/" + raftSnapshotFormatConfigFileV1
 	for i := range files.entries {
 		if files.entries[i].name != formatEntryName || files.entries[i].mode.IsDir() {
@@ -257,7 +258,20 @@ func materializeCapturedRaftSnapshotV1(ctx context.Context, files *snapshotCaptu
 		if statErr != nil {
 			return raftcluster.RaftSnapshotV1{}, statErr
 		}
-		files.entries[i].size = info.Size()
+		newSize := info.Size()
+		if newSize < 0 {
+			return raftcluster.RaftSnapshotV1{}, fmt.Errorf("raftfsm: snapshot file/byte admission exceeded")
+		}
+		delta := newSize - files.entries[i].size
+		if delta > 0 && delta > files.limits.MaxBytes-files.bytes {
+			return raftcluster.RaftSnapshotV1{}, fmt.Errorf("raftfsm: snapshot file/byte admission exceeded")
+		}
+		files.bytes += delta
+		files.entries[i].size = newSize
+		overhead := int64(len(files.entries))*8192 + (1 << 20) + 8192
+		if overhead > files.limits.MaxStagingBytes || files.bytes > (files.limits.MaxStagingBytes-overhead)/2 {
+			return raftcluster.RaftSnapshotV1{}, fmt.Errorf("raftfsm: snapshot staging allowance exceeded")
+		}
 	}
 	options.Dir = mainDir
 	options.ReadOnly = true

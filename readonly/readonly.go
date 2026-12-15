@@ -758,10 +758,7 @@ func validateFormatStoreID(baseDir string, rootStoreID uint64) error {
 		StoreID *uint64 `json:"store_id"`
 	}
 	if err := json.Unmarshal(data, &gate); err != nil {
-		if gate.Version >= 5 || gate.StoreID != nil || bytes.Contains(data, []byte("store_id")) {
-			return fmt.Errorf("readonly: decode format.json store_id: %w", err)
-		}
-		return nil
+		return fmt.Errorf("readonly: decode format.json: %w", err)
 	}
 	if gate.StoreID == nil || *gate.StoreID == 0 {
 		return nil

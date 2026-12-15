@@ -12,6 +12,8 @@ import (
 	"unsafe"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/atomicfile"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
@@ -21,7 +23,7 @@ import (
 // privately, flushed and validated before installation. No live DB may use this
 // operation. A process crash between the two renames leaves a fail-closed staged
 // directory; the snapshot installer never publishes it without successful rebind.
-func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}) error {
+func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}, fc *crypto.FrameCipher) error {
 	paths := [2]string{filepath.Join(dir, indexFileName), filepath.Join(dir, primaryIndexFileName)}
 	var copies [2]string
 	var sizes [2]int64
@@ -43,7 +45,7 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	if err != nil {
 		return err
 	}
-	retainedWALs, err := validateSnapshotRetainedWALStoreIDs(dir, oldStoreID)
+	retainedWALs, err := validateSnapshotRetainedWALStoreIDs(dir, oldStoreID, fc)
 	if err != nil {
 		return err
 	}
@@ -69,9 +71,10 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Keep rollback custody of both original index files until installation,
-	// retained WAL StoreID rotation, and format.json update all succeed. This is
-	// rollback custody, not a third recovery namespace or a live publication path.
+	// Keep rollback custody of both original index files and format.json until
+	// installation, retained WAL StoreID rotation, and format.json update all
+	// succeed. This is rollback custody, not a third recovery namespace or a
+	// live publication path.
 	backup0, err := createSnapshotRollbackHardlink(dir, ".primary-rebind-index-original-*", paths[0])
 	if err != nil {
 		return err
@@ -90,6 +93,16 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 			_ = os.Remove(backup1)
 		}
 	}()
+	formatPath := formatConfigPath(dir)
+	formatBackup, err := createOptionalSnapshotRollbackHardlink(dir, ".primary-rebind-format-original-*", formatPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if formatBackup != "" {
+			_ = os.Remove(formatBackup)
+		}
+	}()
 	if err = os.Rename(copies[1], paths[1]); err != nil {
 		return err
 	}
@@ -100,10 +113,10 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 		return errors.Join(err, rollback, syncPrimarySnapshotNamespaceV5(dir))
 	}
 	copies[0] = ""
-	reboundWALs, walErr := applySnapshotRetainedWALStoreIDs(retainedWALs, newStoreID)
+	reboundWALs, walErr := applySnapshotRetainedWALStoreIDs(retainedWALs, newStoreID, fc)
 	if walErr != nil {
 		rollback := errors.Join(
-			rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
+			rollbackSnapshotRetainedWALStoreIDs(reboundWALs, fc),
 			os.Rename(backup1, paths[1]),
 			os.Rename(backup0, paths[0]),
 			syncPrimarySnapshotNamespaceV5(dir),
@@ -113,8 +126,14 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	}
 	if newStoreID != 0 {
 		if err = updateFormatConfigStoreID(dir, newStoreID); err != nil {
+			var formatRollbackErr error
+			if formatBackup != "" && atomicfile.ReplacementMayHaveCommitted(err) {
+				formatRollbackErr = os.Rename(formatBackup, formatPath)
+				formatBackup = ""
+			}
 			rollback := errors.Join(
-				rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
+				formatRollbackErr,
+				rollbackSnapshotRetainedWALStoreIDs(reboundWALs, fc),
 				os.Rename(backup1, paths[1]),
 				os.Rename(backup0, paths[0]),
 				syncPrimarySnapshotNamespaceV5(dir),
@@ -123,7 +142,12 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 			return errors.Join(fmt.Errorf("treedb: update rebound primary snapshot format store_id: %w", err), rollback)
 		}
 	}
-	if err = errors.Join(os.Remove(backup1), os.Remove(backup0)); err != nil {
+	var removeFormatBackupErr error
+	if formatBackup != "" {
+		removeFormatBackupErr = os.Remove(formatBackup)
+		formatBackup = ""
+	}
+	if err = errors.Join(os.Remove(backup1), os.Remove(backup0), removeFormatBackupErr); err != nil {
 		backup0, backup1 = "", ""
 		return err
 	}

@@ -3486,6 +3486,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if err := validateCommandWALSegmentsStoreID(segments, expectedStoreID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
 		return nil, err
 	}
+	if db.storeID == 0 && expectedStoreID != 0 {
+		db.storeID = expectedStoreID
+	}
 	db.seedEntryRevisionFloor()
 
 	// Typed replay can build several roots in one original publication group.

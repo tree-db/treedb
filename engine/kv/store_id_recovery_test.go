@@ -221,7 +221,11 @@ func TestStoreIDFormatConfigMismatchRejectedOnOpen(t *testing.T) {
 	if err != nil || !ok || origID == 0 {
 		t.Fatalf("LoadPersistedStoreID=(%d, %v, %v)", origID, ok, err)
 	}
-	doc["store_id"] = origID ^ 0x55aa
+	mutatedID := origID ^ 0x55aa
+	if mutatedID == 0 {
+		mutatedID = origID ^ 0x1
+	}
+	doc["store_id"] = mutatedID
 	mutated, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal mutated format.json: %v", err)
@@ -831,7 +835,11 @@ func TestStoreIDValueLogRewriteOfflinePreservesIdentity(t *testing.T) {
 	if err := json.Unmarshal(rawFmt, &doc); err != nil {
 		t.Fatalf("unmarshal format.json: %v", err)
 	}
-	doc["store_id"] = origID ^ 0x1
+	mutatedID := origID ^ 0x1
+	if mutatedID == 0 {
+		mutatedID = origID ^ 0x2
+	}
+	doc["store_id"] = mutatedID
 	mutated, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal mutated format.json: %v", err)

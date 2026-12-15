@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -747,15 +748,25 @@ func TestOpen_StoreIDFormatConfigMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read format.json: %v", err)
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal format.json: %v", err)
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatalf("decode format.json: %v", err)
 	}
-	origFloat, ok := doc["store_id"].(float64)
-	if !ok || origFloat == 0 {
-		t.Fatalf("expected non-zero store_id in format.json, got %#v", doc["store_id"])
+	origNum, ok := doc["store_id"].(json.Number)
+	if !ok {
+		t.Fatalf("expected json.Number store_id in format.json, got %T (%#v)", doc["store_id"], doc["store_id"])
 	}
-	doc["store_id"] = uint64(origFloat) ^ 0x1
+	origID, err := strconv.ParseUint(origNum.String(), 10, 64)
+	if err != nil || origID == 0 {
+		t.Fatalf("expected non-zero uint64 store_id in format.json, got %q (err=%v)", origNum.String(), err)
+	}
+	mutatedID := origID ^ 0x1
+	if mutatedID == 0 {
+		mutatedID = origID ^ 0x2
+	}
+	doc["store_id"] = mutatedID
 	mutated, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal mutated format.json: %v", err)
@@ -769,6 +780,15 @@ func TestOpen_StoreIDFormatConfigMismatch(t *testing.T) {
 		t.Fatalf("expected ErrStoreIdentityMismatch from readonly.Open, got nil")
 	} else if !errors.Is(err, readonly.ErrStoreIdentityMismatch) {
 		t.Fatalf("readonly.Open mismatch err=%v, want ErrStoreIdentityMismatch", err)
+	}
+
+	// Truncated/malformed v5 format.json must fail closed instead of being treated as legacy.
+	if err := os.WriteFile(formatPath, []byte(`{"version":5,`), 0o600); err != nil {
+		t.Fatalf("write truncated format.json: %v", err)
+	}
+	if bad, err := readonly.Open(readonly.Options{Dir: dir}); err == nil {
+		_ = bad.Close()
+		t.Fatalf("expected error opening truncated v5 format.json, got nil")
 	}
 
 	// Removing store_id (legacy v4 format.json) remains readable.

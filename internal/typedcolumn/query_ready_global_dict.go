@@ -216,6 +216,9 @@ func extractPartDictCursorFromDictionaryBytes(dictionaryBytes []byte, encoding E
 				if derr != nil {
 					return partDictCursor{}, false, derr
 				}
+				if col.flags == dictionaryIndexedFlagFrontCoded {
+					return buildPartDictCursorFromFrontCodedColumnBytes(blockBytes, col.entryCount, target)
+				}
 				return buildPartDictCursorFromColumnBytes(blockBytes, col.entryCount, col.flags&dictionaryIndexedFlagDense != 0, target, copyOut && col.codec == CompressionNone)
 			}
 			return partDictCursor{}, false, nil
@@ -261,6 +264,131 @@ func extractPartDictCursorFromDictionaryBytes(dictionaryBytes []byte, encoding E
 		return buildPartDictCursorFromDecoder(&dec, dictionaryBytes, entries, dense, target, copyOut, false)
 	}
 	return partDictCursor{}, false, nil
+}
+
+func buildPartDictCursorFromFrontCodedColumnBytes(blockBytes []byte, entries int, target string) (partDictCursor, bool, error) {
+	if entries < 0 {
+		return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s negative entry count=%d", target, entries)
+	}
+	nData := len(blockBytes)
+	if entries == 0 {
+		if nData == dictionaryFrontCodedHeaderBytes {
+			if total := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes]); total != 0 {
+				return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s empty entries with total_str_bytes=%d", target, total)
+			}
+		} else if nData != 0 {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s trailing bytes=%d", target, nData)
+		}
+		return partDictCursor{}, true, nil
+	}
+	if nData < dictionaryFrontCodedHeaderBytes {
+		return partDictCursor{}, false, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s header: have %d bytes", target, nData)
+	}
+	totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes])
+	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
+		return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max=%d", target, totalStrBytesU64, maxDictionaryDecodedBytes)
+	}
+	totalStrBytes := int(totalStrBytesU64)
+	totalBufBytes := uint64(totalStrBytes) + uint64(entries)*4
+	if totalBufBytes > math.MaxUint32 {
+		return partDictCursor{}, false, errors.New("typedcolumn: global dict column offset overflow")
+	}
+	buf := make([]byte, int(totalBufBytes))
+	offs := make([]uint32, entries)
+	off := dictionaryFrontCodedHeaderBytes
+	bufPos := 0
+	strPos := 0
+	prevStrStart := 0
+	prevLen := 0
+	sorted := true
+	for j := 0; j < entries; j++ {
+		if off >= nData {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", target, j)
+		}
+		var sharedU64 uint64
+		if b := blockBytes[off]; b < 0x80 {
+			sharedU64 = uint64(b)
+			off++
+		} else {
+			var n int
+			sharedU64, n = binary.Uvarint(blockBytes[off:])
+			if n <= 0 {
+				return partDictCursor{}, false, fmt.Errorf("typedcolumn: malformed front-coded dictionary %s shared varint at entry %d", target, j)
+			}
+			off += n
+		}
+		if off >= nData {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", target, j)
+		}
+		var suffixLenU64 uint64
+		if b := blockBytes[off]; b < 0x80 {
+			suffixLenU64 = uint64(b)
+			off++
+		} else {
+			var n int
+			suffixLenU64, n = binary.Uvarint(blockBytes[off:])
+			if n <= 0 {
+				return partDictCursor{}, false, fmt.Errorf("typedcolumn: malformed front-coded dictionary %s suffix varint at entry %d", target, j)
+			}
+			off += n
+		}
+		if j == 0 && sharedU64 != 0 {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s entry 0 has non-zero shared prefix=%d", target, sharedU64)
+		}
+		if sharedU64 > uint64(prevLen) {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d shared prefix=%d exceeds previous length=%d", target, j, sharedU64, prevLen)
+		}
+		if suffixLenU64 > uint64(nData-off) {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: truncated front-coded dictionary %s suffix at entry %d: need %d bytes, have %d", target, j, suffixLenU64, nData-off)
+		}
+		shared := int(sharedU64)
+		suffixLen := int(suffixLenU64)
+		entryLen := shared + suffixLen
+		if entryLen > maxColumnPartImageStringBytes {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", entryLen, maxColumnPartImageStringBytes)
+		}
+		if entryLen > totalStrBytes-strPos {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d overflows total_str_bytes=%d", target, j, totalStrBytes)
+		}
+		offs[j] = uint32(bufPos)
+		binary.LittleEndian.PutUint32(buf[bufPos:bufPos+4], uint32(entryLen))
+		bufPos += 4
+		strStart := bufPos
+		if shared > 0 {
+			copy(buf[bufPos:bufPos+shared], buf[prevStrStart:prevStrStart+shared])
+			bufPos += shared
+		}
+		if suffixLen > 0 {
+			copy(buf[bufPos:bufPos+suffixLen], blockBytes[off:off+suffixLen])
+			bufPos += suffixLen
+			off += suffixLen
+		}
+		if j > 0 && sorted && bytes.Compare(buf[prevStrStart:prevStrStart+prevLen], buf[strStart:strStart+entryLen]) >= 0 {
+			sorted = false
+		}
+		prevStrStart = strStart
+		prevLen = entryLen
+		strPos += entryLen
+	}
+	if off != nData {
+		return partDictCursor{}, false, fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+	}
+	if strPos != totalStrBytes {
+		return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s decoded bytes=%d want total_str_bytes=%d", target, strPos, totalStrBytes)
+	}
+	cursor := partDictCursor{
+		buf:      buf,
+		offs:     offs,
+		remapLen: entries,
+	}
+	if !sorted {
+		cursor.codes = make([]int32, entries)
+		for j := 0; j < entries; j++ {
+			cursor.codes[j] = int32(j)
+		}
+		sort.Sort(partDictCursorSorter{c: &cursor})
+	}
+	return cursor, true, nil
 }
 
 func buildPartDictCursorFromColumnBytes(blockBytes []byte, entries int, dense bool, target string, copyOut bool) (partDictCursor, bool, error) {

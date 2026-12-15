@@ -77,6 +77,9 @@ const (
 	dictionaryDenseVersion           uint16 = 1
 	dictionaryIndexedVersion         uint16 = 2
 	dictionaryIndexedFlagDense       uint16 = 1 << 0
+	dictionaryIndexedFlagFrontCoded  uint16 = 1 << 1
+	dictionaryFrontCodedMinEntries          = 16
+	dictionaryFrontCodedHeaderBytes         = 8
 	dictionaryIndexedHeaderBytes            = 12
 	dictionaryIndexedMinEntryBytes          = 36
 )
@@ -1630,24 +1633,75 @@ type encodedIndexedDictionaryColumn struct {
 	payload    []byte
 }
 
+func commonPrefixLen(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i+8 <= n {
+		if a[i:i+8] != b[i:i+8] {
+			break
+		}
+		i += 8
+	}
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+// encodeFrontCodedDictionaryBlock encodes denseValues using incremental front
+// coding into dst[:0]:
+//
+//	[uint64 LE totalStrBytes]
+//	repeat len(denseValues) times:
+//	  [uvarint sharedPrefixLen][uvarint suffixLen][suffix bytes]
+//
+// If maxBytes > 0 and the encoded size reaches or exceeds maxBytes, encoding
+// aborts early and returns (dst, false).
+func encodeFrontCodedDictionaryBlock(dst []byte, denseValues []string, totalStrBytes uint64, maxBytes int) ([]byte, bool) {
+	if maxBytes > 0 && dictionaryFrontCodedHeaderBytes >= maxBytes {
+		return dst[:0], false
+	}
+	out := binary.LittleEndian.AppendUint64(dst[:0], totalStrBytes)
+	for j, value := range denseValues {
+		shared := 0
+		if j > 0 {
+			shared = commonPrefixLen(denseValues[j-1], value)
+		}
+		suffix := value[shared:]
+		out = binary.AppendUvarint(out, uint64(shared))
+		out = binary.AppendUvarint(out, uint64(len(suffix)))
+		out = append(out, suffix...)
+		if maxBytes > 0 && len(out) >= maxBytes {
+			return out, false
+		}
+	}
+	return out, true
+}
+
 func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnPartImageSection, prepared preparedDictionarySection, compression Compression, useAuto bool) (columnPartImageSectionData, error) {
 	blocks := make([]encodedIndexedDictionaryColumn, len(prepared.columns))
 	indexBytes := dictionaryIndexedHeaderBytes
 	payloadBytes := 0
 	var rawScratch []byte
+	var frontScratch []byte
 	var encScratch []byte
 	for i, col := range prepared.columns {
 		indexBytes += dictionaryIndexedMinEntryBytes + len(col.name)
 		var (
-			flags      uint16
-			entryCount int
-			rawSize    int
+			flags         uint16
+			entryCount    int
+			rawSize       int
+			totalStrBytes uint64
 		)
 		if col.entries == nil {
 			flags = dictionaryIndexedFlagDense
 			entryCount = len(col.denseValues)
 			for _, value := range col.denseValues {
 				rawSize += 4 + len(value)
+				totalStrBytes += uint64(len(value))
 			}
 		} else {
 			entryCount = len(col.entries)
@@ -1661,24 +1715,44 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 		var storedPayload []byte
 		storedCodec := CompressionNone
 		if rawSize > 0 {
-			if cap(rawScratch) < rawSize {
-				rawScratch = make([]byte, 0, rawSize)
-			} else {
-				rawScratch = rawScratch[:0]
-			}
-			rawEnc := columnPartImageEncoder{buf: rawScratch}
-			if col.entries == nil {
-				for _, value := range col.denseValues {
-					rawEnc.str(value)
+			var rawBlock []byte
+			useFrontCoded := false
+			if col.entries == nil && entryCount >= dictionaryFrontCodedMinEntries {
+				maxFrontSize := rawSize * 7 / 8
+				if maxFrontSize > dictionaryFrontCodedHeaderBytes {
+					if cap(frontScratch) < maxFrontSize {
+						frontScratch = make([]byte, 0, maxFrontSize)
+					}
+					var ok bool
+					frontScratch, ok = encodeFrontCodedDictionaryBlock(frontScratch, col.denseValues, totalStrBytes, maxFrontSize)
+					if ok && len(frontScratch) < maxFrontSize {
+						flags = dictionaryIndexedFlagFrontCoded
+						rawBlock = frontScratch
+						rawSize = len(frontScratch)
+						useFrontCoded = true
+					}
 				}
-			} else {
-				for _, entry := range col.entries {
-					rawEnc.i64(entry.Code)
-					rawEnc.str(entry.Value)
-				}
 			}
-			rawBlock := rawEnc.bytes()
-			rawScratch = rawBlock
+			if !useFrontCoded {
+				if cap(rawScratch) < rawSize {
+					rawScratch = make([]byte, 0, rawSize)
+				} else {
+					rawScratch = rawScratch[:0]
+				}
+				rawEnc := columnPartImageEncoder{buf: rawScratch}
+				if col.entries == nil {
+					for _, value := range col.denseValues {
+						rawEnc.str(value)
+					}
+				} else {
+					for _, entry := range col.entries {
+						rawEnc.i64(entry.Code)
+						rawEnc.str(entry.Value)
+					}
+				}
+				rawBlock = rawEnc.bytes()
+				rawScratch = rawBlock
+			}
 			blockSection := ColumnPartImageSection{
 				Kind:     ColumnPartImageSectionDictionaries,
 				Category: ColumnPartImageCategoryDictionaries,

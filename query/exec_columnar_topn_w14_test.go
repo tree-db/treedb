@@ -1,10 +1,13 @@
 package query
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 
@@ -27,12 +30,15 @@ func w14Proj(fields ...string) []NamedExpr {
 	return out
 }
 
-func w14AssertRowsEqualSem(t *testing.T, label string, got, want []Row, sem NullSemantics, strictNullMissingKind bool) {
+func w14AssertRowsEqualSem(t *testing.T, label string, got, want []Row, sem NullSemantics, strictNullMissingKind, checkID bool) {
 	t.Helper()
 	if len(got) != len(want) {
 		t.Fatalf("%s: row count mismatch: got=%d want=%d", label, len(got), len(want))
 	}
 	for i := range want {
+		if checkID && !bytes.Equal(got[i].ID, want[i].ID) {
+			t.Fatalf("%s row[%d]: ID mismatch got=%q want=%q", label, i, got[i].ID, want[i].ID)
+		}
 		if len(got[i].Values) != len(want[i].Values) {
 			t.Fatalf("%s row[%d]: col count mismatch: got=%d want=%d", label, i, len(got[i].Values), len(want[i].Values))
 		}
@@ -51,7 +57,7 @@ func w14AssertRowsEqualSem(t *testing.T, label string, got, want []Row, sem Null
 
 func w14AssertRowsEqual(t *testing.T, label string, got, want []Row) {
 	t.Helper()
-	w14AssertRowsEqualSem(t, label, got, want, NullSemanticsSQL, true)
+	w14AssertRowsEqualSem(t, label, got, want, NullSemanticsSQL, true, false)
 }
 
 // buildW14TopNFixture constructs a multi-part, multi-granule dataset with:
@@ -305,14 +311,15 @@ func TestW14DictStringTopK_ParityAndSingleNeqFastPath(t *testing.T) {
 				t.Fatalf("exec col (W14): %v", err)
 			}
 			strictKind := !opts.SkipOrderByDocIDTieBreak || opts.NullSemantics == NullSemanticsSQL
-			w14AssertRowsEqualSem(t, name+"/W14_vs_row", gotRes.Rows, wantRes.Rows, opts.NullSemantics, strictKind)
+			checkID := !opts.OmitRowID
+			w14AssertRowsEqualSem(t, name+"/W14_vs_row", gotRes.Rows, wantRes.Rows, opts.NullSemantics, strictKind, checkID)
 
 			// Re-run warm to verify cached PartCol / dict reuse.
 			gotWarm, err := cpCol.Execute(ctx)
 			if err != nil {
 				t.Fatalf("exec col (W14 warm): %v", err)
 			}
-			w14AssertRowsEqualSem(t, name+"/W14_warm_vs_row", gotWarm.Rows, wantRes.Rows, opts.NullSemantics, strictKind)
+			w14AssertRowsEqualSem(t, name+"/W14_warm_vs_row", gotWarm.Rows, wantRes.Rows, opts.NullSemantics, strictKind, checkID)
 
 			// Also verify parity against legacy pre-W14 path.
 			dictStringTopKDisableW14.Store(true)
@@ -321,7 +328,7 @@ func TestW14DictStringTopK_ParityAndSingleNeqFastPath(t *testing.T) {
 			if err != nil {
 				t.Fatalf("exec col (legacy): %v", err)
 			}
-			w14AssertRowsEqualSem(t, name+"/W14_vs_legacy", gotRes.Rows, legacyRes.Rows, opts.NullSemantics, strictKind)
+			w14AssertRowsEqualSem(t, name+"/W14_vs_legacy", gotRes.Rows, legacyRes.Rows, opts.NullSemantics, strictKind, checkID)
 		})
 	}
 
@@ -336,9 +343,29 @@ func TestW14DictStringTopK_ParityAndSingleNeqFastPath(t *testing.T) {
 		}, baseOpts)
 	}
 
-	// 2. Non-empty single colPredDictNeq literal.
+	// 2. Non-empty single colPredDictNeq literal that is actually present in
+	// the unfiltered top results (in buildW14TopNFixture, u=0 has lead='z' so
+	// "z_phrase_00000_p00" is present; query the actual top non-empty value first
+	// to guarantee the inline <> check actively excludes a live winning string).
+	topProbe, err := Compile(fx.colCol, fx.mgr, QueryPlan{
+		Filter:      Neq(Field("search_phrase"), Lit(StringValue(""))),
+		OrderBy:     []OrderBySpec{{Field: "search_phrase", Desc: false}},
+		PostProject: w14Proj("search_phrase"),
+		Limit:       1,
+	}, baseOpts)
+	if err != nil {
+		t.Fatalf("compile probe: %v", err)
+	}
+	probeRes, err := topProbe.Execute(ctx)
+	if err != nil || len(probeRes.Rows) != 1 {
+		t.Fatalf("exec probe: err=%v rows=%d", err, len(probeRes.Rows))
+	}
+	presentMinPhrase := probeRes.Rows[0].Values[0].AsString()
+	if presentMinPhrase == "" {
+		t.Fatalf("expected non-empty presentMinPhrase")
+	}
 	assertParity("SingleDictNeq_NonEmpty_ASC", QueryPlan{
-		Filter:      Neq(Field("search_phrase"), Lit(StringValue("a_phrase_00000_p00"))),
+		Filter:      Neq(Field("search_phrase"), Lit(StringValue(presentMinPhrase))),
 		OrderBy:     []OrderBySpec{{Field: "search_phrase", Desc: false}},
 		PostProject: w14Proj("search_phrase"),
 		Offset:      2,
@@ -457,7 +484,9 @@ func TestW14LateTopN_OrderFirstPreFilterAndLazyLike_Parity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("exec col (W14): %v", err)
 			}
-			w14AssertRowsEqual(t, name+"/W14_vs_row", gotRes.Rows, wantRes.Rows)
+			checkID := !opts.OmitRowID
+			strictKind := !opts.SkipOrderByDocIDTieBreak || opts.NullSemantics == NullSemanticsSQL
+			w14AssertRowsEqualSem(t, name+"/W14_vs_row", gotRes.Rows, wantRes.Rows, opts.NullSemantics, strictKind, checkID)
 
 			if expectOrderFirstPrune && gotStats.PreFilterGranulesPruned == 0 {
 				t.Fatalf("%s: expected PreFilterGranulesPruned > 0 on order-key-first TopKBound prefilter, got stats=%+v", name, gotStats)
@@ -468,7 +497,7 @@ func TestW14LateTopN_OrderFirstPreFilterAndLazyLike_Parity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("exec col (W14 warm): %v", err)
 			}
-			w14AssertRowsEqual(t, name+"/W14_warm_vs_row", gotWarm.Rows, wantRes.Rows)
+			w14AssertRowsEqualSem(t, name+"/W14_warm_vs_row", gotWarm.Rows, wantRes.Rows, opts.NullSemantics, strictKind, checkID)
 
 			// Verify parity against pre-W14 LIKE-in-PreFilterColumns path.
 			lateTopNOrderFirstDisable.Store(true)
@@ -477,7 +506,7 @@ func TestW14LateTopN_OrderFirstPreFilterAndLazyLike_Parity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("exec col (legacy): %v", err)
 			}
-			w14AssertRowsEqual(t, name+"/W14_vs_legacy", gotRes.Rows, legacyRes.Rows)
+			w14AssertRowsEqualSem(t, name+"/W14_vs_legacy", gotRes.Rows, legacyRes.Rows, opts.NullSemantics, strictKind, checkID)
 
 			// Verify parity with PREWHERE completely disabled.
 			columnarPreFilterForceDisable.Store(true)
@@ -486,7 +515,7 @@ func TestW14LateTopN_OrderFirstPreFilterAndLazyLike_Parity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("exec col (noPre): %v", err)
 			}
-			w14AssertRowsEqual(t, name+"/W14_vs_noPre", gotRes.Rows, noPreRes.Rows)
+			w14AssertRowsEqualSem(t, name+"/W14_vs_noPre", gotRes.Rows, noPreRes.Rows, opts.NullSemantics, strictKind, checkID)
 		})
 	}
 
@@ -654,6 +683,7 @@ func TestW14LateTopN_OrderFirstPreFilterAndLazyLike_Parity(t *testing.T) {
 	}, baseOpts, false)
 
 	// 5. IncludeDocIDs = true (OmitRowID=false, SkipOrderByDocIDTieBreak=false).
+	// Also verifies exact Row.ID equality via checkID = !opts.OmitRowID.
 	docIDOpts := QueryOptions{
 		NullSemantics:            NullSemanticsSQL,
 		Workers:                  4,
@@ -667,6 +697,18 @@ func TestW14LateTopN_OrderFirstPreFilterAndLazyLike_Parity(t *testing.T) {
 		Offset:      2,
 		Limit:       12,
 	}, docIDOpts, false)
+
+	// 5b. Prefix / Exact LIKE patterns stay on filter-first path (not orderFirstPF),
+	// and preserve exact row parity.
+	assertParity("PrefixLike_FilterFirst", QueryPlan{
+		Filter: Like(Field("url"), "https://www.google.com/%"),
+		OrderBy: []OrderBySpec{
+			{Field: "event_time", Desc: false},
+			{Field: "seq", Desc: false},
+		},
+		PostProject: w14Proj("event_time", "seq", "url", "payload"),
+		Limit:       10,
+	}, baseOpts, false)
 
 	// 6. NullSemanticsMongo fail-open parity with nullable columns.
 	mongoOpts := baseOpts
@@ -811,6 +853,183 @@ func TestW14TopN_MutationsVisibleParity(t *testing.T) {
 				t.Fatalf("exec row: %v", err)
 			}
 
+			cpCol, err := Compile(fx.colCol, fx.mgr, tc.plan, opts)
+			if err != nil {
+				t.Fatalf("compile col: %v", err)
+			}
+			gotRes, err := cpCol.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec col: %v", err)
+			}
+			w14AssertRowsEqual(t, tc.name, gotRes.Rows, wantRes.Rows)
+		})
+	}
+}
+
+func TestW14OrderFirstPreFilter_FallbackRejectedGranuleAndBlockCacheDisabled(t *testing.T) {
+	// 1. Direct unit regression for CodeRabbit Major (4922363956):
+	// When block cache is disabled, ScanProjectedColumnsParallel invokes
+	// PreFilterGranule across every granule of a part BEFORE calling fn once on
+	// the surviving granule(s). If granule 0 keeps rows and granule 1 is rejected,
+	// granule 1 must invalidate saved survivor state BEFORE reusing its buffer so
+	// fn never receives a stale/cleared survivor slice for granule 0.
+	t.Run("RejectedGranuleInvalidatesSavedSurvivors", func(t *testing.T) {
+		bound := &collections.ColumnTopKBound{Column: "event_ts", Desc: false, IsString: false}
+		bound.Update(100)
+		preds := []columnarFastPred{
+			{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("google")},
+		}
+		pf := buildTopKOrderFirstPreFilter(
+			[]string{"event_ts", "url"},
+			preds,
+			bound,
+			"event_ts",
+			0,
+			false,
+			true,
+			false,
+			NullSemanticsSQL,
+			1,
+		)
+		if pf == nil {
+			t.Fatalf("expected non-nil topKOrderFirstPreFilter")
+		}
+		preFn := pf.makePreFilterGranuleFn(context.Background(), nil, 0, nil)
+
+		g0 := &collections.ProjectedColumnBatch{
+			Rows:                     3,
+			PartIdx:                  1,
+			Generation:               42,
+			PartID:                   7,
+			GranuleRowOffsets:        []int{0, 3},
+			GranulePhysicalFirstRows: []int{0},
+			Columns: []collections.ProjectedColumnSlice{
+				{Name: "event_ts", Kind: collections.ProjectedColumnInt64, Int64s: []int64{50, 200, 75}},
+			},
+		}
+		keep0, err := preFn(0, g0)
+		if err != nil || !keep0 {
+			t.Fatalf("granule 0 keep=(%v,%v), want (true,nil)", keep0, err)
+		}
+
+		// Granule 1 of the SAME part has 0 rows <= 100 and is rejected.
+		g1 := &collections.ProjectedColumnBatch{
+			Rows:                     3,
+			PartIdx:                  1,
+			Generation:               42,
+			PartID:                   7,
+			GranuleRowOffsets:        []int{0, 3},
+			GranulePhysicalFirstRows: []int{3},
+			Columns: []collections.ProjectedColumnSlice{
+				{Name: "event_ts", Kind: collections.ProjectedColumnInt64, Int64s: []int64{500, 600, 700}},
+			},
+		}
+		keep1, err := preFn(0, g1)
+		if err != nil || keep1 {
+			t.Fatalf("granule 1 keep=(%v,%v), want (false,nil)", keep1, err)
+		}
+
+		// Now fn receives the single surviving granule (g0): consumeSurvivingRows
+		// MUST return ok=false (not ok=true with an empty slice!) so fn rescans
+		// sortCol rather than silently dropping g0's surviving rows!
+		if rows, _, ok := pf.consumeSurvivingRows(0, g0); ok {
+			t.Fatalf("expected consumeSurvivingRows to return ok=false after rejected granule 1, got ok=true rows=%v", rows)
+		}
+	})
+
+	// 2. Unit check for CodeRabbit Minor (4922363948): exact and prefix LIKE
+	// patterns stay on filter-first PREWHERE rather than triggering orderFirstPF.
+	t.Run("ExactAndPrefixLikeSkipOrderFirst", func(t *testing.T) {
+		cols := []string{"event_time", "url"}
+		for _, tc := range []struct {
+			name string
+			pred columnarFastPred
+			want bool
+		}{
+			{"Exact", columnarFastPred{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastExact, likeNeedle: []byte("foo")}, false},
+			{"Prefix", columnarFastPred{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastPrefix, likeNeedle: []byte("https://")}, false},
+			{"MatchAll", columnarFastPred{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastMatchAll}, false},
+			{"CaseInsensitivePrefix", columnarFastPred{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastPrefix, caseInsensitive: true}, true},
+			{"Contains", columnarFastPred{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastContains, likeNeedle: []byte("google")}, true},
+			{"Suffix", columnarFastPred{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastSuffix, likeNeedle: []byte(".html")}, true},
+			{"General", columnarFastPred{slotIdx: 1, kind: colPredDictLike, likeFast: likeFastGeneral, likePattern: []byte("%a%b%")}, true},
+			{"MultiLike", columnarFastPred{slotIdx: 1, kind: colPredDictMultiLike}, true},
+		} {
+			got := fastFilterHasExpensiveDictLikeOnOtherCol(cols, []columnarFastPred{tc.pred}, 0, "event_time")
+			if got != tc.want {
+				t.Fatalf("%s: fastFilterHasExpensiveDictLikeOnOtherCol=%v want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	// 3. End-to-end regression with TREEDB_COLUMN_BLOCK_CACHE_MB=0 (block cache
+	// disabled in a fresh subprocess so the non-zero-copy PreFilterGranule path
+	// runs across multi-granule parts where granule 0 survives and granules 1..2
+	// are rejected!).
+	t.Run("EndToEnd_BlockCacheDisabled", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestW14LateTopN_BlockCacheDisabledSubprocess$")
+		cmd.Env = append(os.Environ(), "TREEDB_COLUMN_BLOCK_CACHE_MB=0", "TREEDB_W14_RUN_SUBPROCESS=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("block-cache-disabled subprocess failed: %v\n%s", err, string(out))
+		}
+	})
+}
+
+func TestW14LateTopN_BlockCacheDisabledSubprocess(t *testing.T) {
+	if os.Getenv("TREEDB_W14_RUN_SUBPROCESS") != "1" {
+		t.Skip("helper subprocess test invoked by TestW14OrderFirstPreFilter_FallbackRejectedGranuleAndBlockCacheDisabled")
+	}
+	ctx := context.Background()
+	fx := buildW14TopNFixture(t, 4, 18000, 2000, true, false)
+	defer fx.cleanup()
+
+	opts := QueryOptions{
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  2,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	}
+	for _, tc := range []struct {
+		name string
+		plan QueryPlan
+	}{
+		{
+			name: "StrEventTime_ASC_LikeGoogle",
+			plan: QueryPlan{
+				Filter: Like(Field("url"), "%google%"),
+				OrderBy: []OrderBySpec{
+					{Field: "event_time", Desc: false},
+					{Field: "seq", Desc: false},
+				},
+				PostProject: w14Proj("event_time", "seq", "url", "payload"),
+				Offset:      2,
+				Limit:       12,
+			},
+		},
+		{
+			name: "Int64EventTS_ASC_LikeGoogle",
+			plan: QueryPlan{
+				Filter: Like(Field("url"), "%google%"),
+				OrderBy: []OrderBySpec{
+					{Field: "event_ts", Desc: false},
+					{Field: "seq", Desc: false},
+				},
+				PostProject: w14Proj("event_ts", "seq", "url", "payload"),
+				Offset:      2,
+				Limit:       12,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cpRow, err := Compile(fx.rowCol, fx.mgr, tc.plan, opts)
+			if err != nil {
+				t.Fatalf("compile row: %v", err)
+			}
+			wantRes, err := cpRow.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec row: %v", err)
+			}
 			cpCol, err := Compile(fx.colCol, fx.mgr, tc.plan, opts)
 			if err != nil {
 				t.Fatalf("compile col: %v", err)

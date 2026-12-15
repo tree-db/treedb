@@ -182,7 +182,14 @@ func fastFilterHasExpensiveDictLikeOnOtherCol(
 		if p.kind == colPredIntEq || (p.kind == colPredIntIn && !p.negated) {
 			return false
 		}
-		if p.kind != colPredDictLike && p.kind != colPredDictMultiLike {
+		if p.kind == colPredDictLike {
+			// Exact/prefix/match-all LIKE patterns are cheap or zone-friendly;
+			// keep them on the filter-first path and trigger order-key-first
+			// prefiltering only for substring/suffix/general/case-insensitive LIKE.
+			if !p.caseInsensitive && (p.likeFast == likeFastExact || p.likeFast == likeFastPrefix || p.likeFast == likeFastMatchAll) {
+				continue
+			}
+		} else if p.kind != colPredDictMultiLike {
 			continue
 		}
 		if p.slotIdx < 0 || p.slotIdx >= len(phase1Cols) {
@@ -328,14 +335,15 @@ func (pf *topKOrderFirstPreFilter) makePreFilterGranuleFn(
 		var ws *topKOrderFirstWorkerState
 		if workerID >= 0 && workerID < len(pf.workers) {
 			ws = &pf.workers[workerID]
-		}
-		clearIfOtherPart := func() {
-			if ws != nil && ws.valid && (ws.partIdx != batch.PartIdx || ws.gen != batch.Generation || ws.partID != batch.PartID) {
-				ws.valid = false
-			}
+			// Always invalidate any previously saved survivor state BEFORE
+			// reusing ws.survivingRows so a subsequent granule (e.g., when
+			// block cache is disabled and PreFilterGranule runs across all
+			// granules of a part before fn runs once) can never leave an
+			// earlier granule's metadata pointing at an overwritten or cleared
+			// survivor buffer.
+			ws.valid = false
 		}
 		if batch.Rows == 0 || visCount == 0 {
-			clearIfOtherPart()
 			return false, nil
 		}
 
@@ -573,7 +581,6 @@ func (pf *topKOrderFirstPreFilter) makePreFilterGranuleFn(
 		if len(surviving) == 0 {
 			if ws != nil {
 				ws.survivingRows = surviving[:0]
-				clearIfOtherPart()
 			}
 			return false, nil
 		}

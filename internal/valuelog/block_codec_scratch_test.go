@@ -60,13 +60,22 @@ func TestByteSplit4DecodeScratch_ZeroAllocAcrossGCAndBoundedDrain(t *testing.T) 
 	ReleaseQuiescentByteSplit4DecodeScratch()
 	t.Cleanup(func() { ReleaseQuiescentByteSplit4DecodeScratch() })
 
+	if got := byteSplit4DecodeScratchAllocCap(40 << 10); got != 64<<10 {
+		t.Fatalf("byteSplit4DecodeScratchAllocCap(40KiB)=%d, want %d", got, 64<<10)
+	}
+
+	// Drain sync.Pool as well as the strong freelist so -count=N runs start isolated.
+	runtime.GC()
+	runtime.GC()
+
 	bp, buf := getByteSplit4DecodeScratch(40 << 10)
-	if cap(buf) != 64<<10 {
-		t.Fatalf("cap=%d, want pow2 class %d", cap(buf), 64<<10)
+	gotCap := cap(buf)
+	if gotCap < 64<<10 {
+		t.Fatalf("cap=%d, want >= %d", gotCap, 64<<10)
 	}
 	putByteSplit4DecodeScratchPtr(bp, &buf)
-	if got := ByteSplit4DecodeScratchStrongRetainedBytes(); got != 64<<10 {
-		t.Fatalf("retained=%d, want %d", got, 64<<10)
+	if got := ByteSplit4DecodeScratchStrongRetainedBytes(); got != int64(gotCap) {
+		t.Fatalf("retained=%d, want %d", got, gotCap)
 	}
 
 	runtime.GC()

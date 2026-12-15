@@ -14,8 +14,9 @@ import (
 )
 
 func TestNativeBulkPreimageScratchClearAndCapEnforcement(t *testing.T) {
-	s := getNativeBulkPreimageScratch()
-	defer s.release()
+	// Use a private scratch instance so inspecting cleared backing arrays
+	// after reset() never aliases or races with the global sync.Pool.
+	s := &nativeBulkPreimageScratch{}
 
 	idBuf := s.allocIDArena(64)
 	copy(idBuf, bytes.Repeat([]byte("k"), 64))
@@ -107,7 +108,7 @@ func TestNativeBulkPreimageScratchClearAndCapEnforcement(t *testing.T) {
 		t.Fatalf("pooled secondaryArena cap=%d exceeded max %d", cap(s.secondaryArena), nativeBulkScratchMaxSecondaryArena)
 	}
 
-	// Capture backing arrays before release and verify release() clears every
+	// Capture backing arrays before reset and verify reset() clears every
 	// pointer-bearing slot so no GC roots remain pinned in sync.Pool.
 	primBack := s.primary[:cap(s.primary)]
 	addBack := s.additional[:cap(s.additional)]
@@ -121,43 +122,47 @@ func TestNativeBulkPreimageScratchClearAndCapEnforcement(t *testing.T) {
 	secEntriesBack := s.secondaryEntries[:cap(s.secondaryEntries)]
 	rNamesBack := s.rootNames[:cap(s.rootNames)]
 
-	s.release()
-	// Prevent double-release from defer.
-	s = nil
+	s.reset()
 
 	if primBack[0].Key != nil || primBack[0].Value != nil {
-		t.Fatalf("primary[0] not cleared on release: %+v", primBack[0])
+		t.Fatalf("primary[0] not cleared on reset: %+v", primBack[0])
 	}
 	if addBack[0].name != "" || addBack[0].entries != nil {
-		t.Fatalf("additional[0] not cleared on release: %+v", addBack[0])
+		t.Fatalf("additional[0] not cleared on reset: %+v", addBack[0])
 	}
 	if addMutsBack[0].Key != nil {
-		t.Fatalf("additionalMuts[0] not cleared on release: %+v", addMutsBack[0])
+		t.Fatalf("additionalMuts[0] not cleared on reset: %+v", addMutsBack[0])
 	}
 	if effsBack[0].Key != nil || effsBack[0].End != nil {
-		t.Fatalf("effects[0] not cleared on release: %+v", effsBack[0])
+		t.Fatalf("effects[0] not cleared on reset: %+v", effsBack[0])
 	}
 	if depsBack[0].Key != nil || depsBack[0].End != nil {
-		t.Fatalf("dependencies[0] not cleared on release: %+v", depsBack[0])
+		t.Fatalf("dependencies[0] not cleared on reset: %+v", depsBack[0])
 	}
 	if uChecksBack[0].domainName != "" || uChecksBack[0].indexName != "" {
-		t.Fatalf("uniqueChecks[0] not cleared on release: %+v", uChecksBack[0])
+		t.Fatalf("uniqueChecks[0] not cleared on reset: %+v", uChecksBack[0])
 	}
 	if pEntriesBack[0].key != nil || pEntriesBack[0].value != nil {
-		t.Fatalf("primaryEntries[0] not cleared on release: %+v", pEntriesBack[0])
+		t.Fatalf("primaryEntries[0] not cleared on reset: %+v", pEntriesBack[0])
 	}
 	if isEntriesBack[0].key != nil || isEntriesBack[0].value != nil {
-		t.Fatalf("indexStateEntries[0] not cleared on release: %+v", isEntriesBack[0])
+		t.Fatalf("indexStateEntries[0] not cleared on reset: %+v", isEntriesBack[0])
 	}
 	if secPlansBack[0].rootName != "" || secPlansBack[0].indexName != "" {
-		t.Fatalf("secondaryPlans[0] not cleared on release: %+v", secPlansBack[0])
+		t.Fatalf("secondaryPlans[0] not cleared on reset: %+v", secPlansBack[0])
 	}
 	if secEntriesBack[0].key != nil {
-		t.Fatalf("secondaryEntries[0] not cleared on release: %+v", secEntriesBack[0])
+		t.Fatalf("secondaryEntries[0] not cleared on reset: %+v", secEntriesBack[0])
 	}
 	if rNamesBack[0] != "" {
-		t.Fatalf("rootNames[0] not cleared on release: %q", rNamesBack[0])
+		t.Fatalf("rootNames[0] not cleared on reset: %q", rNamesBack[0])
 	}
+
+	// Verify pool get/release round-trip without double-put.
+	pooled := getNativeBulkPreimageScratch()
+	defer func() { pooled.release() }()
+	_ = pooled.allocPrimary(4)
+	_ = pooled.allocEffects(4, false)
 }
 
 func TestNativeBulkPreimageDoubleCloseIdempotent(t *testing.T) {

@@ -633,7 +633,7 @@ func (s *nativeBulkPreimageScratch) allocPolicies(capacity int) []backenddb.Orde
 	return s.policies[:0:capacity]
 }
 
-func (s *nativeBulkPreimageScratch) release() {
+func (s *nativeBulkPreimageScratch) reset() {
 	if s == nil {
 		return
 	}
@@ -736,6 +736,13 @@ func (s *nativeBulkPreimageScratch) release() {
 	if cap(s.policies) > nativeBulkScratchMaxRoots {
 		s.policies = nil
 	}
+}
+
+func (s *nativeBulkPreimageScratch) release() {
+	if s == nil {
+		return
+	}
+	s.reset()
 	nativeBulkPreimageScratchPool.Put(s)
 }
 

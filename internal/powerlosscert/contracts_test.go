@@ -144,6 +144,9 @@ func TestCommittedWitnessContractsOwnCompleteFrozenInventory(t *testing.T) {
 	if err := ValidateContinuousContracts(inventory, contracts); err != nil {
 		t.Fatal(err)
 	}
+	if err := ValidateContinuousWitnessRoster(contracts); err != nil {
+		t.Fatal(err)
+	}
 	ledgerData, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_counterexamples.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -259,6 +262,19 @@ func TestValidateContinuousCounterexampleBindingsRejectsSubstitutedSelector(t *t
 	dupLedger.Entries = append(append([]powerlossoracle.CounterexampleLedgerEntry(nil), ledger.Entries...), ledger.Entries[0])
 	if err := ValidateContinuousCounterexampleBindings(contracts, dupLedger); err == nil || !strings.Contains(err.Error(), "duplicates entry") {
 		t.Fatalf("expected duplicate ledger entry to be rejected, got err=%v", err)
+	}
+
+	// Dropping a witness case (even when risk dimensions remain covered) must fail closed.
+	dropped := contracts
+	dropped.Cases = make([]RunCase, 0, len(contracts.Cases)-1)
+	for _, c := range contracts.Cases {
+		if c.ID == "grouped-dependency-failure-no-ack" {
+			continue
+		}
+		dropped.Cases = append(dropped.Cases, c)
+	}
+	if err := ValidateContinuousWitnessRoster(dropped); err == nil || !strings.Contains(err.Error(), "grouped-dependency-failure-no-ack") {
+		t.Fatalf("expected dropped witness case to be rejected by roster check, got err=%v", err)
 	}
 }
 

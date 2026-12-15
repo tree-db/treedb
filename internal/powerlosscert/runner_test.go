@@ -1061,4 +1061,31 @@ func TestValidateContinuousSummaryPathsRejectsOverlapsAndConflicts(t *testing.T)
 			t.Fatalf("dangling symlink summary-md to continuous_summary.json err=%v", err)
 		}
 	}
+
+	// Rejected summary path in RunContinuous must leave caller's empty OutputDir untouched.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanOut := filepath.Join(t.TempDir(), "clean-out")
+	if err := os.MkdirAll(cleanOut, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err = RunContinuous(ContinuousConfig{
+		RepoRoot:      repoRoot,
+		Subset:        "smoke",
+		OutputDir:     cleanOut,
+		KeepEvidence:  true,
+		SummaryMDPath: filepath.Join(cleanOut, "evidence", "summary.md"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+		t.Fatalf("expected overlapping summary-md rejection in RunContinuous, got err=%v", err)
+	}
+	entries, readErr := os.ReadDir(cleanOut)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("rejected summary path dirtied empty OutputDir with %d entries: %v", len(entries), entries)
+	}
 }

@@ -213,6 +213,61 @@ func ValidateContinuousContracts(inventory RiskInventory, contracts WitnessContr
 	return nil
 }
 
+// ContinuousRequiredCaseIDs is the code-owned canonical roster of all 29
+// modeled power-loss witnesses required in committed v5 continuous contracts.
+// Silently removing any witness (even one whose risk dimensions are also
+// covered by another witness) fails closed.
+var ContinuousRequiredCaseIDs = []string{
+	"durable-ordinary-ack",
+	"explicit-sync-forced-pointers",
+	"empty-sync-rotated-wal",
+	"clean-close-publication",
+	"retryable-pre-meta",
+	"poisoned-post-meta",
+	"durable-prefix-rid-hole",
+	"maintenance-unlink",
+	"wal-cleanup-unlink",
+	"older-live-page-reuse",
+	"authoritative-resource-closure",
+	"retained-new-meta-index",
+	"retained-new-meta-vlog",
+	"retained-new-meta-outer",
+	"retained-new-file-data-only",
+	"new-file-name-only-control",
+	"retained-torn-meta",
+	"retained-relaxed-rid-suffix",
+	"retained-chunked-root",
+	"full-dirty-open-recovery",
+	"grouped-multi-waiter-ack",
+	"grouped-dependency-failure-no-ack",
+	"grouped-ambiguous-failure-no-ack",
+	"grouped-dependency-failure-dirty-atomic",
+	"grouped-ambiguous-failure-dirty-atomic",
+	"grouped-rotation-external-closure",
+	"grouped-low-traffic-lifecycle",
+	"retained-stale-build-base-retry-saved-primary-v5",
+	"retained-stale-build-base-retry-primary-capsule-v6",
+}
+
+// ValidateContinuousWitnessRoster verifies that every code-owned witness in
+// ContinuousRequiredCaseIDs is present in contracts.Cases.
+func ValidateContinuousWitnessRoster(contracts WitnessContracts) error {
+	present := make(map[string]bool, len(contracts.Cases))
+	for _, c := range contracts.Cases {
+		present[c.ID] = true
+	}
+	var missing []string
+	for _, id := range ContinuousRequiredCaseIDs {
+		if !present[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("powerlosscert: continuous witness contracts omit required roster cases: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 // approvedAlternativeCounterexampleWitnesses lists retained counterexamples
 // whose continuous certification contract runs a public-reopen wrapper in
 // ./engine/kv while still executing the exact ledger CutID, VariantID, and Seed.

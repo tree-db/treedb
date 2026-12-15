@@ -1396,6 +1396,9 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 	if err := ValidateContinuousContracts(inventory, contracts); err != nil {
 		return ContinuousResult{}, err
 	}
+	if err := ValidateContinuousWitnessRoster(contracts); err != nil {
+		return ContinuousResult{}, err
+	}
 	ledgerData, err := os.ReadFile(filepath.Join(absRepoRoot, "engine", "kv", "testdata", "power_loss_counterexamples.json"))
 	if err != nil {
 		return ContinuousResult{}, fmt.Errorf("powerlosscert: read committed counterexample ledger: %w", err)
@@ -1461,6 +1464,14 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 		}()
 	}
 
+	preCreateRealWorkDir, err := resolveSummaryTargetPath(workDir)
+	if err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: resolve continuous output root: %w", err)
+	}
+	if err := validateContinuousSummaryPaths(workDir, preCreateRealWorkDir, cfg.SummaryJSONPath, cfg.SummaryMDPath, keepDir); err != nil {
+		return ContinuousResult{}, err
+	}
+
 	for _, dir := range []string{
 		workDir,
 		filepath.Join(workDir, "binaries"),
@@ -1490,9 +1501,6 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 		if !pathWithin(realWorkDir, realSub) {
 			return ContinuousResult{}, fmt.Errorf("powerlosscert: continuous workdir %q resolves outside output root", sub)
 		}
-	}
-	if err := validateContinuousSummaryPaths(workDir, realWorkDir, cfg.SummaryJSONPath, cfg.SummaryMDPath, keepDir); err != nil {
-		return ContinuousResult{}, err
 	}
 	if err := writeExclusive(filepath.Join(workDir, "inputs", "power_loss_counterexamples.json"), ledgerData, 0o600); err != nil {
 		return ContinuousResult{}, fmt.Errorf("powerlosscert: stage counterexample ledger: %w", err)

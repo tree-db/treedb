@@ -4,29 +4,30 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 )
 
-func openW16BDictCodesFixture(t testing.TB, nRows int, withMutations bool) (*collections.CollectionManager, *collections.Collection, *collections.Collection, func()) {
+func openW16BDictCodesFixture(t testing.TB, nRows int, withMutations bool) (*collections.CollectionManager, *collections.Collection, *collections.Collection) {
 	t.Helper()
 	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
 	}
+	t.Cleanup(func() {
+		_ = d.Close()
+		cleanup()
+	})
 	mgr := collections.NewCollectionManager(d)
 
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "w16b_row"}); err != nil {
-		_ = d.Close()
-		cleanup()
 		t.Fatalf("CreateCollection row: %v", err)
 	}
 	rowCol, err := mgr.OpenCollection("w16b_row")
 	if err != nil {
-		_ = d.Close()
-		cleanup()
 		t.Fatalf("OpenCollection row: %v", err)
 	}
 
@@ -49,19 +50,13 @@ func openW16BDictCodesFixture(t testing.TB, nRows int, withMutations bool) (*col
 			]
 		}
 	}`), &colOpts); err != nil {
-		_ = d.Close()
-		cleanup()
 		t.Fatalf("unmarshal colOpts: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "w16b_col", Options: colOpts}); err != nil {
-		_ = d.Close()
-		cleanup()
 		t.Fatalf("CreateCollection col: %v", err)
 	}
 	colCol, err := mgr.OpenCollection("w16b_col")
 	if err != nil {
-		_ = d.Close()
-		cleanup()
 		t.Fatalf("OpenCollection col: %v", err)
 	}
 
@@ -177,10 +172,7 @@ func openW16BDictCodesFixture(t testing.TB, nRows int, withMutations bool) (*col
 		}
 	}
 
-	return mgr, rowCol, colCol, func() {
-		_ = d.Close()
-		cleanup()
-	}
+	return mgr, rowCol, colCol
 }
 
 func runW16BQueryPlan(t testing.TB, col *collections.Collection, mgr *collections.CollectionManager, plan QueryPlan, opts QueryOptions) *QueryResult {
@@ -205,8 +197,7 @@ func TestW16B_DictCodesU32_EndToEndParity(t *testing.T) {
 			mode = "with_visible_mask"
 		}
 		t.Run(mode, func(t *testing.T) {
-			mgr, rowCol, colCol, cleanup := openW16BDictCodesFixture(t, 1200, withMutations)
-			defer cleanup()
+			mgr, rowCol, colCol := openW16BDictCodesFixture(t, 1200, withMutations)
 
 			q27KeyExpr := Call("REGEXP_REPLACE", Field("Referer"), Lit(StringValue(clickBenchURLHostPattern)), Lit(StringValue(`\1`)))
 
@@ -371,6 +362,7 @@ func TestW16B_DictCodesU32_EndToEndParity(t *testing.T) {
 						PostProject: []NamedExpr{
 							{Name: "EventTime", Expr: Field("EventTime")},
 							{Name: "URL", Expr: Field("URL")},
+							{Name: "Title", Expr: Field("Title")},
 						},
 						OrderBy: []OrderBySpec{
 							{Field: "EventTime", Desc: false},
@@ -434,7 +426,12 @@ func TestW16B_DictCodesU32_EndToEndParity(t *testing.T) {
 				},
 			}
 
-			opts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4}
+			opts := QueryOptions{
+				NullSemantics:            NullSemanticsSQL,
+				Workers:                  4,
+				OmitRowID:                true,
+				SkipOrderByDocIDTieBreak: true,
+			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					wantRow := runW16BQueryPlan(t, rowCol, mgr, tc.plan, opts)
@@ -461,12 +458,88 @@ func TestW16B_DictCodesU32_EndToEndParity(t *testing.T) {
 	}
 }
 
+func TestW16B_TopKOrderFirstDictCodesU32EarlyKeepFull(t *testing.T) {
+	const nRows = topKLazyMaxSurviving + 256
+	dictArena := []byte("alpha" + "beta")
+	dictOffsets := []uint32{0, 5, 9}
+	codesU32 := make([]uint32, nRows)
+	codesI64 := make([]int64, nRows)
+	for i := range codesU32 {
+		codesU32[i] = 0 // "alpha" <= "beta" cutoff -> every row survives
+		codesI64[i] = 0
+	}
+
+	for _, useU32 := range []bool{true, false} {
+		name := "DictCodesI64"
+		if useU32 {
+			name = "DictCodesU32"
+		}
+		t.Run(name, func(t *testing.T) {
+			bound := &collections.ColumnTopKBound{
+				Column:   "SearchPhrase",
+				IsString: true,
+				Desc:     false,
+			}
+			bound.UpdateString("beta")
+			pf := &topKOrderFirstPreFilter{
+				preCols:   []string{"SearchPhrase"},
+				topKBound: bound,
+				isString:  true,
+				desc:      false,
+				nullsLast: true,
+				semantics: NullSemanticsSQL,
+				workers:   make([]topKOrderFirstWorkerState, 1),
+			}
+			var scanCount atomic.Int64
+			fn := pf.makePreFilterGranuleFn(context.Background(), &scanCount, 0, nil)
+
+			col := collections.ProjectedColumnSlice{
+				Name:        "SearchPhrase",
+				Kind:        collections.ProjectedColumnString,
+				DictArena:   dictArena,
+				DictOffsets: dictOffsets,
+			}
+			if useU32 {
+				col.DictCodesU32 = codesU32
+			} else {
+				col.DictCodes = codesI64
+			}
+			batch := &collections.ProjectedColumnBatch{
+				Rows:    nRows,
+				Columns: []collections.ProjectedColumnSlice{col},
+			}
+
+			keep, err := fn(0, batch)
+			if err != nil {
+				t.Fatalf("preFilterGranule: %v", err)
+			}
+			if !keep {
+				t.Fatalf("expected keep=true when surviving rows exceed topKLazyMaxSurviving")
+			}
+			ws := &pf.workers[0]
+			if ws.valid {
+				t.Fatalf("expected ws.valid=false when topKLazyMaxSurviving (%d) cutoff triggers", topKLazyMaxSurviving)
+			}
+			if len(ws.survivingRows) != 0 {
+				t.Fatalf("expected ws.survivingRows reset to len 0 on earlyKeepFull, got %d", len(ws.survivingRows))
+			}
+			if cap(ws.survivingRows) > topKLazyMaxSurviving*2 {
+				t.Fatalf("expected survivingRows to stop growing near %d, got cap=%d", topKLazyMaxSurviving, cap(ws.survivingRows))
+			}
+		})
+	}
+}
+
 func BenchmarkW16B_DictCodesU32_vs_Int64(b *testing.B) {
-	mgr, _, colCol, cleanup := openW16BDictCodesFixture(b, 65536, false)
-	defer cleanup()
+	mgr, _, colCol := openW16BDictCodesFixture(b, 65536, false)
 	defer columnarDictCodesU32ForceDisable.Store(false)
 
-	opts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4}
+	opts := QueryOptions{
+		NullSemantics:            NullSemanticsSQL,
+		Workers:                  4,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	}
 	queries := []struct {
 		name string
 		plan QueryPlan

@@ -550,26 +550,26 @@ func (pf *topKOrderFirstPreFilter) makePreFilterGranuleFn(
 					return true, nil
 				}
 				dictLen := int64(dictColumnLen(sortCol))
+				var earlyFull bool
 				if codesU32 := sortCol.DictCodesU32; len(codesU32) == batch.Rows {
-					var earlyFull bool
 					surviving, earlyFull = topKOrderFirstFilterDictCodes(
 						codesU32, sortCol, vis, sortNullable, activePreInt, checkPreInt,
 						dictLen, strCutoff, strCutoffFirst, strCutoffHasFirst, pf.desc, pf.nullsLast,
-						surviving, earlyKeepFull,
+						surviving, topKLazyMaxSurviving,
 					)
-					if earlyFull {
-						return true, nil
-					}
 				} else {
-					var earlyFull bool
 					surviving, earlyFull = topKOrderFirstFilterDictCodes(
 						sortCol.DictCodes, sortCol, vis, sortNullable, activePreInt, checkPreInt,
 						dictLen, strCutoff, strCutoffFirst, strCutoffHasFirst, pf.desc, pf.nullsLast,
-						surviving, earlyKeepFull,
+						surviving, topKLazyMaxSurviving,
 					)
-					if earlyFull {
-						return true, nil
+				}
+				if earlyFull {
+					if ws != nil {
+						ws.survivingRows = surviving[:0]
+						ws.valid = false
 					}
+					return true, nil
 				}
 			}
 		}
@@ -4497,7 +4497,7 @@ func topKOrderFirstFilterDictCodes[C ~int64 | ~uint32](
 	desc bool,
 	nullsLast bool,
 	surviving []int,
-	earlyKeepFull func() bool,
+	maxSurviving int,
 ) ([]int, bool) {
 	if vis == nil && !sortNullable && len(activePreInt) == 0 && len(sortCol.DictOffsets) == int(dictLen)+1 {
 		arena := sortCol.DictArena
@@ -4507,7 +4507,7 @@ func topKOrderFirstFilterDictCodes[C ~int64 | ~uint32](
 			if c64 < 0 || c64 >= dictLen {
 				if !nullsLast {
 					surviving = append(surviving, r)
-					if earlyKeepFull() {
+					if len(surviving) >= maxSurviving {
 						return surviving, true
 					}
 				}
@@ -4516,7 +4516,7 @@ func topKOrderFirstFilterDictCodes[C ~int64 | ~uint32](
 			b := arena[offs[c64]:offs[c64+1]]
 			if !dictStringBytesStrictlyWorseThanCutoff(b, strCutoff, strCutoffFirst, strCutoffHasFirst, desc) {
 				surviving = append(surviving, r)
-				if earlyKeepFull() {
+				if len(surviving) >= maxSurviving {
 					return surviving, true
 				}
 			}
@@ -4546,7 +4546,7 @@ func topKOrderFirstFilterDictCodes[C ~int64 | ~uint32](
 			continue
 		}
 		surviving = append(surviving, r)
-		if earlyKeepFull() {
+		if len(surviving) >= maxSurviving {
 			return surviving, true
 		}
 	}

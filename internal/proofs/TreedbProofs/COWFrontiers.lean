@@ -371,14 +371,18 @@ private def handoffSlice (order : List Nat) (sealSeq : Nat) (idx : Nat) :
         let e' := { e with sealSeq := sealSeq, handedOff := true }
         handoffSlice order sealSeq (idx + 1) rem (setEntry entries slot e')
 
-private def observePhysicalSealEntries (order : List Nat) (sealSeq : Nat)
+private def markEntrySealed (sealSeq : Nat) (e : AcceptedEntry) : AcceptedEntry :=
+  if e.handedOff && e.sealSeq ≤ sealSeq then
+    { e with sealed := true }
+  else
+    e
+
+/-- Single O(capacity) linear sweep marking handed-off entries with
+    `e.sealSeq ≤ sealSeq` as sealed (avoiding O(capacity²) per-slot `List.getD`
+    + `List.set` walks). -/
+private def observePhysicalSealEntries (_order : List Nat) (sealSeq : Nat)
     (entries : List AcceptedEntry) : List AcceptedEntry :=
-  order.foldl (fun ents slot =>
-    let e := getEntry ents slot
-    if e.handedOff && e.sealSeq ≤ sealSeq then
-      setEntry ents slot { e with sealed := true }
-    else
-      ents) entries
+  entries.map (markEntrySealed sealSeq)
 
 private def drainLoopAux : Nat → AcceptedPrefixModel → List Nat →
     (AcceptedPrefixModel × AcceptedErr × List Nat)
@@ -1259,35 +1263,48 @@ private theorem handoffSlice_preserves_custodyInv :
         exact handoffSlice_preserves_custodyInv rem (idx + 1) order sealSeq
           { s with entries := setEntry s.entries slot _ } entries' hStep hEq
 
+private theorem getEntry_map_markEntrySealed (sealSeq : Nat)
+    (entries : List AcceptedEntry) (i : Nat) :
+    getEntry (entries.map (markEntrySealed sealSeq)) i =
+      markEntrySealed sealSeq (getEntry entries i) := by
+  unfold getEntry List.getD
+  simp only [List.getElem?_map]
+  cases entries[i]? with
+  | none => rfl
+  | some e => rfl
+
+private theorem activeCustody_markEntrySealed_iff (sealSeq : Nat)
+    (e : AcceptedEntry) (cid : Nat) :
+    ActiveCustody (markEntrySealed sealSeq e) cid ↔ ActiveCustody e cid := by
+  unfold markEntrySealed ActiveCustody
+  split <;> simp
+
+private theorem markEntrySealed_fields (sealSeq : Nat) (e : AcceptedEntry) :
+    (markEntrySealed sealSeq e).installed = e.installed ∧
+    (markEntrySealed sealSeq e).custodyId = e.custodyId ∧
+    (markEntrySealed sealSeq e).logicalSeq = e.logicalSeq ∧
+    (markEntrySealed sealSeq e).canonicalLSN = e.canonicalLSN ∧
+    (markEntrySealed sealSeq e).handedOff = e.handedOff := by
+  unfold markEntrySealed
+  split <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 private theorem observePhysicalSealEntries_preserves_custodyInv
     (order : List Nat) (sealSeq : Nat) (s : AcceptedPrefixModel) (h : CustodyInvariant s) :
     CustodyInvariant { s with entries := observePhysicalSealEntries order sealSeq s.entries } := by
   unfold observePhysicalSealEntries
-  let stepFn := fun (ents : List AcceptedEntry) (slot : Nat) =>
-    let e := getEntry ents slot
-    if e.handedOff && e.sealSeq ≤ sealSeq then
-      setEntry ents slot { e with sealed := true }
-    else ents
-  suffices ∀ (ord : List Nat) (s : AcceptedPrefixModel), CustodyInvariant s →
-      CustodyInvariant { s with entries := ord.foldl stepFn s.entries } by
-    exact this order s h
-  intro ord
-  induction ord with
-  | nil => intro s hs; exact hs
-  | cons slot rest ih =>
-    intro s hs
-    simp only [List.foldl_cons, stepFn]
-    split
-    · have hStep := setEntry_same_custody_preserves_custodyInv s slot
-        { getEntry s.entries slot with sealed := true } hs
-        (fun _ hAct => hAct)
-        (fun hUn => by
-          dsimp only at hUn
-          rcases getEntry_mem_or_default s.entries slot with hMem | hDef
-          · exact hs.2.2.2 (getEntry s.entries slot) hMem hUn
-          · simp [hDef])
-      exact ih { s with entries := setEntry s.entries slot _ } hStep
-    · exact ih s hs
+  refine ⟨h.1, ?_, ?_, ?_⟩
+  · intro i cid hAct
+    rw [getEntry_map_markEntrySealed, activeCustody_markEntrySealed_iff] at hAct
+    exact h.2.1 i cid hAct
+  · intro i j cid hActI hActJ
+    rw [getEntry_map_markEntrySealed, activeCustody_markEntrySealed_iff] at hActI hActJ
+    exact h.2.2.1 i j cid hActI hActJ
+  · intro e hMem hUn
+    rcases List.mem_map.mp hMem with ⟨e0, hMem0, rfl⟩
+    have hf := markEntrySealed_fields sealSeq e0
+    rw [hf.2.1]
+    rw [hf.1] at hUn
+    exact h.2.2.2 e0 hMem0 hUn
 
 private theorem nodup_append_singleton {l : List Nat} {x : Nat}
     (hNd : l.Nodup) (hNotMem : x ∉ l) : (l ++ [x]).Nodup := by
@@ -1950,35 +1967,19 @@ private theorem observePhysicalSealEntries_preserves_frontiersInv
     (order : List Nat) (sealSeq : Nat) (s : AcceptedPrefixModel) (h : FrontiersInv s) :
     FrontiersInv { s with entries := observePhysicalSealEntries order sealSeq s.entries } := by
   unfold observePhysicalSealEntries
-  let stepFn := fun (ents : List AcceptedEntry) (slot : Nat) =>
-    let e := getEntry ents slot
-    if e.handedOff && e.sealSeq ≤ sealSeq then
-      setEntry ents slot { e with sealed := true }
-    else ents
-  suffices ∀ (ord : List Nat) (s : AcceptedPrefixModel), FrontiersInv s →
-      FrontiersInv { s with entries := ord.foldl stepFn s.entries } by
-    exact this order s h
-  intro ord
-  induction ord with
-  | nil => intro s hs; exact hs
-  | cons slot rest ih =>
-    intro s hs
-    simp only [List.foldl_cons, stepFn]
-    split
-    · have hStep := setEntry_preserves_frontiersInv s slot
-        { getEntry s.entries slot with sealed := true } hs
-        (fun hInst => by
-          dsimp only at hInst
-          rcases getEntry_mem_or_default s.entries slot with hMem | hDef
-          · exact hs.2.1 (getEntry s.entries slot) hMem hInst
-          · rw [hDef] at hInst; exact absurd hInst Bool.false_ne_true)
-        (fun hHO => by
-          dsimp only at hHO
-          rcases getEntry_mem_or_default s.entries slot with hMem | hDef
-          · exact hs.2.2 (getEntry s.entries slot) hMem hHO
-          · rw [hDef] at hHO; exact absurd hHO Bool.false_ne_true)
-      exact ih { s with entries := setEntry s.entries slot _ } hStep
-    · exact ih s hs
+  refine ⟨h.1, ?_, ?_⟩
+  · intro e hMem hInst
+    rcases List.mem_map.mp hMem with ⟨e0, hMem0, rfl⟩
+    have hf := markEntrySealed_fields sealSeq e0
+    rw [hf.2.2.1, hf.2.2.2.1]
+    rw [hf.1] at hInst
+    exact h.2.1 e0 hMem0 hInst
+  · intro e hMem hHO
+    rcases List.mem_map.mp hMem with ⟨e0, hMem0, rfl⟩
+    have hf := markEntrySealed_fields sealSeq e0
+    rw [hf.1]
+    rw [hf.2.2.2.2] at hHO
+    exact h.2.2 e0 hMem0 hHO
 
 private theorem drainLoopAux_preserves_frontiersInv :
     ∀ (fuel : Nat) (s : AcceptedPrefixModel) (relAcc : List Nat),

@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"treedb.dev/internal/proofs"
 )
@@ -329,26 +330,31 @@ func runGoDrain(c *Coordinator, mutation cowMutationMode) error {
 		return err
 
 	case cowMutationRetireUnsealedHead:
-		// Mutation (c): erroneously retire an unsealed head entry.
+		// Mutation (c): keep the e.handedOff prerequisite and the normal
+		// custody-release path, bypassing ONLY the !e.receipt.Sealed check.
 		p := &c.accepted
 		p.mu.Lock()
+		var toggledSlot int
+		toggled := false
 		if p.poison == nil && !p.closed && p.count > 0 && p.activeCut == 0 {
 			slot := p.order[p.head]
 			e := &p.entries[slot]
-			if !e.receipt.Sealed {
-				p.frontiers.S.LogicalSequence = e.receipt.LogicalSequence
-				if e.receipt.CanonicalLSN != 0 {
-					p.frontiers.S.CanonicalLSN = e.receipt.CanonicalLSN
-				}
-				p.head = (p.head + 1) % len(p.order)
-				p.count--
-				p.recycleLocked(slot, e)
-				p.mu.Unlock()
-				return nil
+			if e.handedOff && !e.receipt.Sealed && !e.retiring {
+				e.receipt.Sealed = true
+				toggledSlot = slot
+				toggled = true
 			}
 		}
 		p.mu.Unlock()
-		return c.drainSealedAccepted()
+		err := c.drainSealedAccepted()
+		if toggled {
+			p.mu.Lock()
+			if p.count > 0 && p.order[p.head] == toggledSlot {
+				p.entries[toggledSlot].receipt.Sealed = false
+			}
+			p.mu.Unlock()
+		}
+		return err
 
 	default:
 		return c.drainSealedAccepted()
@@ -1036,29 +1042,34 @@ func TestAcceptedPrefixLeanMutationNegativeControls(t *testing.T) {
 	}
 
 	cases := []struct {
-		name       string
-		vectorName string
-		mutation   cowMutationMode
+		name              string
+		vectorName        string
+		mutation          cowMutationMode
+		wantFirstDiffStep int
 	}{
 		{
-			name:       "drain_during_active_cut",
-			vectorName: "active_cut_blocks_drain_and_abandon_resumes",
-			mutation:   cowMutationDrainDuringActiveCut,
+			name:              "drain_during_active_cut",
+			vectorName:        "active_cut_blocks_drain_and_abandon_resumes",
+			mutation:          cowMutationDrainDuringActiveCut,
+			wantFirstDiffStep: -1,
 		},
 		{
-			name:       "advance_S_on_release_error",
-			vectorName: "release_failure_poisons_freezes_S_and_no_double_release",
-			mutation:   cowMutationAdvanceSOnReleaseError,
+			name:              "advance_S_on_release_error",
+			vectorName:        "release_failure_poisons_freezes_S_and_no_double_release",
+			mutation:          cowMutationAdvanceSOnReleaseError,
+			wantFirstDiffStep: -1,
 		},
 		{
-			name:       "advance_S_on_second_entry_release_error",
-			vectorName: "drain_succeeds_first_then_fails_second_release",
-			mutation:   cowMutationAdvanceSOnReleaseError,
+			name:              "advance_S_on_second_entry_release_error",
+			vectorName:        "drain_succeeds_first_then_fails_second_release",
+			mutation:          cowMutationAdvanceSOnReleaseError,
+			wantFirstDiffStep: -1,
 		},
 		{
-			name:       "retire_unsealed_head",
-			vectorName: "unsealed_head_never_retires_on_drain",
-			mutation:   cowMutationRetireUnsealedHead,
+			name:              "retire_unsealed_head",
+			vectorName:        "unsealed_head_never_retires_on_drain",
+			mutation:          cowMutationRetireUnsealedHead,
+			wantFirstDiffStep: 7, // post-handoff drain after SealSeq=4 and before matching SealSeq=5
 		},
 	}
 
@@ -1104,9 +1115,14 @@ func TestAcceptedPrefixLeanMutationNegativeControls(t *testing.T) {
 			if err != nil {
 				t.Fatalf("mutated Go trace failed: %v", err)
 			}
-			if _, eq := compareTraces(mutatedGo, oracleOut); eq {
+			diffStep, eq := compareTraces(mutatedGo, oracleOut)
+			if eq {
 				b, _ := json.Marshal(mutatedGo)
 				t.Fatalf("mutation negative control %q was NOT caught by differential harness (output=%s)", tc.name, bytes.TrimSpace(b))
+			}
+			if tc.wantFirstDiffStep >= 0 && diffStep != tc.wantFirstDiffStep {
+				t.Fatalf("mutation negative control %q first diverged at step %d (%q), want step %d (%q)",
+					tc.name, diffStep, in.Ops[diffStep].Op, tc.wantFirstDiffStep, in.Ops[tc.wantFirstDiffStep].Op)
 			}
 		})
 	}
@@ -1375,6 +1391,49 @@ func assertLeanOracleInputValidation(t *testing.T, client *proofs.OracleClient) 
 		}
 		if len(followOut.Steps) != 1 || followOut.Steps[0].Err != "ok" {
 			t.Fatalf("unexpected follow-up response after over-limit trace: %+v", followOut)
+		}
+	})
+
+	// Wide queue (capacity=512, 250 installed entries + 250 seal observations)
+	// verifies O(capacity) linear observePhysicalSealEntries completes well under 1s.
+	t.Run("wide_queue_cap_512_250_entries_250_seals", func(t *testing.T) {
+		const n = 250
+		ops := make([]cowTraceOp, 0, n*4+4)
+		for i := uint64(1); i <= n; i++ {
+			ops = append(ops,
+				cowTraceOp{Op: "reserve"},
+				cowTraceOp{Op: "record_assigned", TicketNonce: i, FirstLSN: i, LastLSN: i},
+				cowTraceOp{Op: "install", TicketNonce: i, Seq: i, CustodyID: i},
+			)
+		}
+		ops = append(ops,
+			cowTraceOp{Op: "capture_cut", ThroughV: n, ThroughC: n},
+			cowTraceOp{Op: "complete_handoff", CutNonce: 1, SealSeq: n, AlreadySealed: false},
+		)
+		for i := uint64(1); i <= n; i++ {
+			ops = append(ops, cowTraceOp{Op: "observe_physical_seal", SealSeq: i})
+		}
+		ops = append(ops,
+			cowTraceOp{Op: "drain_sealed"},
+			cowTraceOp{Op: "close"},
+		)
+		wideIn := cowTraceInput{Capacity: 512, Ops: ops}
+		goOut, err := runGoAcceptedTrace(wideIn, cowMutationNone)
+		if err != nil {
+			t.Fatalf("Go wide-queue trace failed: %v", err)
+		}
+		start := time.Now()
+		leanOut, _, err := runLeanAcceptedTrace(client, wideIn)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Lean wide-queue trace failed: %v", err)
+		}
+		t.Logf("wide-queue trace (cap=512, %d ops, %d entries + %d seals) completed in %s", len(ops), n, n, elapsed)
+		if elapsed >= time.Second {
+			t.Fatalf("Lean wide-queue trace took %s, want < 1s", elapsed)
+		}
+		if stepIdx, eq := compareTraces(goOut, leanOut); !eq {
+			t.Fatalf("Go vs Lean diverged on wide-queue trace at step %d", stepIdx)
 		}
 	})
 }

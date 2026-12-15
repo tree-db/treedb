@@ -28,6 +28,10 @@
     },
     {
       "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "AcceptedTicket.RecordAssignedRange"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
       "symbol": "AcceptedTicket.InstallAccepted"
     },
     {
@@ -49,6 +53,10 @@
     {
       "file": "internal/rootpublication/accepted_prefix.go",
       "symbol": "AcceptedCut.Abandon"
+    },
+    {
+      "file": "internal/rootpublication/accepted_prefix.go",
+      "symbol": "Coordinator.observeAcceptedPhysicalSeal"
     },
     {
       "file": "internal/rootpublication/accepted_prefix.go",

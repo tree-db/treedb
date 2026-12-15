@@ -1,8 +1,77 @@
 package pgwire
 
 import (
+	"encoding/binary"
+	"slices"
 	"testing"
 )
+
+func TestPGWire_ArrayToString(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	for _, q := range []string{
+		`CREATE TABLE arr_join (id INT PRIMARY KEY, vals INT[])`,
+		`INSERT INTO arr_join VALUES (1, '{{3,NULL},{-1,2}}')`,
+	} {
+		if res := c.simpleQuery(q); res.err != nil {
+			t.Fatalf("%s: %v", q, res.err)
+		}
+	}
+	res := c.simpleQuery(`SELECT array_to_string(vals, ',', 'x') FROM arr_join WHERE id = 1`)
+	if res.err != nil || len(res.cols) != 1 || res.cols[0].OID != OIDText || len(res.rows) != 1 ||
+		len(res.rows[0]) != 1 || string(res.rows[0][0]) != "3,x,-1,2" {
+		t.Fatalf("stored array result = %+v", res)
+	}
+	res = c.simpleQuery(`SELECT array_to_string('{bad}'::int[], ',')`)
+	if res.err == nil || res.err.Code != "22P02" {
+		t.Fatalf("invalid literal SQLSTATE: %v", res.err)
+	}
+
+	c.writeParse("arr", `SELECT array_to_string($1::_int4, $2, $3)`, nil)
+	c.writeDescribe('S', "arr")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err := c.readMsg()
+	wantOIDs := []uint32{OIDInt4Array, OIDText, OIDText}
+	if err != nil || typ != respParamDescription || len(payload) != 2+4*len(wantOIDs) || int(binary.BigEndian.Uint16(payload)) != len(wantOIDs) {
+		t.Fatalf("parameter description = %q %v %v", typ, payload, err)
+	}
+	var gotOIDs []uint32
+	for i := range wantOIDs {
+		gotOIDs = append(gotOIDs, binary.BigEndian.Uint32(payload[2+4*i:]))
+	}
+	if !slices.Equal(gotOIDs, wantOIDs) {
+		t.Fatalf("parameter OIDs = %v, want %v", gotOIDs, wantOIDs)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeBind("", "arr", nil, [][]byte{[]byte("{{3,NULL},{-1,2}}"), []byte("--"), []byte("x")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("text-array bind result = %q %v %v", typ, payload, err)
+	}
+	row := parseDataRow(payload)
+	if len(row) != 1 || string(row[0]) != "3--x---1--2" {
+		t.Fatalf("text-array bind returned %q", row)
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeBind("", "arr", nil, [][]byte{[]byte("{2147483648}"), []byte(","), nil}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respError || parseErrorPayload(payload).Code != "22003" {
+		t.Fatalf("overflowing text-array bind result = %q %v %v", typ, payload, err)
+	}
+	expectMsg(t, c, respReadyForQuery)
+}
 
 func TestPGWire_ArrayColumnsOIDsAndCopyFailClosedW6(t *testing.T) {
 	env := startTestServer(t, Config{DefaultEngine: "row"})

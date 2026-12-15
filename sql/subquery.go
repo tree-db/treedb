@@ -15,9 +15,9 @@ import (
 	"time"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const defaultExtendedMaxMemoryBytes int64 = 64 << 20
@@ -5887,6 +5887,11 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		return query.Call("CASE", args...), nil
 	case *FuncExpr:
+		if n.Name == "ARRAY_TO_STRING" {
+			return lowerArrayToString(n, func(e Expr) (*query.Expr, error) {
+				return lowerExprForMem(e, tbl, params)
+			})
+		}
 		if n.Name == "VERSION" {
 			if len(n.Args) != 0 {
 				return nil, fmt.Errorf("%w: VERSION() takes no arguments", ErrSyntax)

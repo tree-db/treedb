@@ -62,6 +62,26 @@ SELECT id, bucket, payload FROM items WHERE id = 1;
 SHOW TABLES;
 ```
 
+## Joining typed arrays
+
+```sh
+psql "host=127.0.0.1 port=5432 dbname=treedb sslmode=disable" -X -Atc \
+  "SELECT array_to_string('{1,NULL,2}'::pg_catalog._int4, ',', 'x')"
+```
+
+The query returns `1,x,2`. `array_to_string` accepts text, integer, boolean,
+and bytea elements, including persisted row-table arrays and text-format
+parameters cast to an array type. Multidimensional arrays are joined in
+row-major order. An omitted or NULL third argument skips NULL elements. A NULL
+array or delimiter returns NULL, and an empty array returns an empty string.
+
+Arrays can have up to six matching dimensions. Typed array casts use a 10 MiB
+input and decoded-byte limit and a one-million-element limit. Join results are
+limited to 10 MiB. Malformed literals and invalid integer elements return
+`22P02`, out-of-range integers return `22003`, and ragged array constructors
+return `2202E`. Explicit lower-bound syntax, binary array binds, and other
+element representations such as floats are outside this support.
+
 ## Embedding `protocol/pgwire` in Go
 
 ```go

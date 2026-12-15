@@ -1449,6 +1449,11 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 	case "VECTOR_DISTANCE":
 		return c.registerVectorSearch(fn)
 
+	case "ARRAY_TO_STRING":
+		return lowerArrayToString(fn, func(e Expr) (*query.Expr, error) {
+			return c.lowerExprWithGroup(e, inPostGroup, groupKeyNames)
+		})
+
 	case "MATCH":
 		return nil, fmt.Errorf("%w: MATCH(...) must appear in WHERE", ErrUnsupportedSQL)
 
@@ -1551,6 +1556,41 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		}
 		return query.Call(fn.Name, args...), nil
 	}
+}
+
+func lowerArrayToString(fn *FuncExpr, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+	args := make([]*query.Expr, len(fn.Args))
+	start := 0
+	if len(args) != 0 {
+		if cast, ok := fn.Args[0].(*CastExpr); ok {
+			if target, err := normalizeCastTargetType(cast.TargetType); err == nil && strings.HasSuffix(target, "[]") {
+				input, err := lower(cast.Expr)
+				if err != nil {
+					return nil, err
+				}
+				if input.Kind == query.ExprLiteral {
+					v, err := query.EvalPGArrayToStringCast(input.Lit, target)
+					if err != nil {
+						return nil, err
+					}
+					args[0] = query.Lit(v)
+				} else {
+					args[0] = query.CallCustom("ARRAY_TO_STRING_CAST", func(values []query.Value) (query.Value, error) {
+						return query.EvalPGArrayToStringCast(values[0], target)
+					}, input)
+				}
+				start = 1
+			}
+		}
+	}
+	for i := start; i < len(args); i++ {
+		arg, err := lower(fn.Args[i])
+		if err != nil {
+			return nil, err
+		}
+		args[i] = arg
+	}
+	return query.Call(fn.Name, args...), nil
 }
 
 func (c *selectCompiler) registerAggregate(fn *FuncExpr) (*query.Expr, error) {
@@ -1772,6 +1812,11 @@ func normalizeCastTargetType(raw string) (string, error) {
 	}
 
 	switch base {
+	case "_INT2", "_INT4", "_INT8", "_TEXT":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return normalizeCastTargetType(base[1:] + "[]")
 	case "INT2", "SMALLINT", "SMALLSERIAL":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)

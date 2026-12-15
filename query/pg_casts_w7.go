@@ -25,6 +25,59 @@ func pgCastErr(code, format string, a ...any) error {
 	return &pgCastStateError{code: code, msg: fmt.Sprintf(format, a...)}
 }
 
+const pgMaxArrayDimensions = 6
+
+// EvalPGArrayToStringCast applies PostgreSQL dimension rules to the input
+// of array_to_string while preserving the existing general SQL array casts.
+func EvalPGArrayToStringCast(v Value, target string) (Value, error) {
+	result, err := EvalCastValue(v, target, nil)
+	if err != nil || result.Kind != KindArray {
+		return result, err
+	}
+	state := "2202E"
+	if v.Kind == KindString {
+		state = "22P02"
+	}
+	if err := validatePGArrayShape(result, state); err != nil {
+		return Value{}, err
+	}
+	return result, nil
+}
+
+type pgArrayDimension struct {
+	set    bool
+	length int
+	nested bool
+}
+
+func validatePGArrayShape(v Value, mismatchState string) error {
+	var dims [pgMaxArrayDimensions]pgArrayDimension
+	return matchPGArrayShape(v.Elems, dims[:], mismatchState)
+}
+
+func matchPGArrayShape(elems []Value, dims []pgArrayDimension, mismatchState string) error {
+	if len(dims) == 0 {
+		return pgCastErr("54000", "number of array dimensions exceeds the maximum allowed (%d)", pgMaxArrayDimensions)
+	}
+	nested := len(elems) != 0 && elems[0].Kind == KindArray
+	observed := pgArrayDimension{set: true, length: len(elems), nested: nested}
+	if dims[0].set && dims[0] != observed {
+		return pgCastErr(mismatchState, "multidimensional arrays must have matching dimensions")
+	}
+	dims[0] = observed
+	for _, elem := range elems {
+		if (elem.Kind == KindArray) != nested {
+			return pgCastErr(mismatchState, "multidimensional arrays must have matching dimensions")
+		}
+		if nested {
+			if err := matchPGArrayShape(elem.Elems, dims[1:], mismatchState); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // evalMacAddrCastValue validates and canonically formats PostgreSQL macaddr
 // (6-byte) and macaddr8 (8-byte, EUI-64) values.
 func evalMacAddrCastValue(v Value, target string, arena *ByteArena) (Value, error) {

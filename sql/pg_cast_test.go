@@ -2,6 +2,7 @@ package sql_test
 
 import (
 	stdsql "database/sql"
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -9,6 +10,97 @@ import (
 	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
+
+func TestPGArrayToString(t *testing.T) {
+	db := openPGArrayTestDB(t)
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want any
+		args []any
+	}{
+		{name: "typed marker", sql: `SELECT array_to_string('{1,NULL,2}'::int[], ',', 'x')`, want: "1,x,2"},
+		{name: "omit null", sql: `SELECT array_to_string('{1,NULL,2}'::int[], ',')`, want: "1,2"},
+		{name: "null marker", sql: `SELECT array_to_string('{1,NULL,2}'::int[], ',', NULL)`, want: "1,2"},
+		{name: "empty marker", sql: `SELECT array_to_string('{1,NULL,2}'::int[], ',', '')`, want: "1,,2"},
+		{name: "all null", sql: `SELECT array_to_string('{NULL,NULL}'::text[], ',')`, want: ""},
+		{name: "empty array", sql: `SELECT array_to_string('{}'::text[], ',')`, want: ""},
+		{name: "empty nested array", sql: `SELECT array_to_string('{{},{}}'::int[], ',')`, want: ""},
+		{name: "null array", sql: `SELECT array_to_string(NULL::int[], ',')`, want: nil},
+		{name: "null delimiter", sql: `SELECT array_to_string('{1}'::int[], NULL, 'x')`, want: nil},
+		{name: "empty delimiter", sql: `SELECT array_to_string(ARRAY[1, 2], '')`, want: "12"},
+		{name: "escaped text", sql: `SELECT array_to_string('{"a,b","q\"r","x\\y",NULL,"NULL",""}'::text[], '|', 'X')`, want: `a,b|q"r|x\y|X|NULL|`},
+		{name: "escaped delimiter", sql: `SELECT array_to_string(ARRAY['a', 'b'], '|é|')`, want: "a|é|b"},
+		{name: "nested order and alias", sql: `SELECT array_to_string('{{3,NULL},{-1,2}}'::pg_catalog._int4, ', ', 'x')`, want: "3, x, -1, 2"},
+		{name: "native array", sql: `SELECT array_to_string(ARRAY[ARRAY[4,NULL],ARRAY[-1,2]]::int[], ',', 'x')`, want: "4,x,-1,2"},
+		{name: "bool", sql: `SELECT array_to_string(ARRAY[true,false], ',')`, want: "t,f"},
+		{name: "bytea", sql: `SELECT array_to_string(ARRAY['\xdeadbeef'::bytea], ',')`, want: `\xdeadbeef`},
+		{name: "bind", sql: `SELECT array_to_string($1::_int4, $2, $3)`, want: "3--x---1--2", args: []any{"{{3,NULL},{-1,2}}", "--", "x"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got any
+			if err := db.QueryRow(tc.sql, tc.args...).Scan(&got); err != nil || got != tc.want {
+				t.Fatalf("%s = %q, %v; want %q", tc.sql, got, err, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		sql   string
+		state string
+	}{
+		{`SELECT array_to_string('{bad}'::int[], ',')`, "22P02"},
+		{`SELECT array_to_string('{2147483648}'::int[], ',')`, "22003"},
+		{`SELECT array_to_string('{1,}'::int[], ',')`, "22P02"},
+		{`SELECT array_to_string('{{1},{2,3}}'::int[], ',')`, "22P02"},
+		{`SELECT array_to_string(ARRAY[ARRAY[1],ARRAY[2,3]]::int[], ',')`, "2202E"},
+		{`SELECT array_to_string(42::int[], ',')`, "42846"},
+		{`SELECT array_to_string('{{{{{{{1}}}}}}}'::int[], ',')`, "54000"},
+		{`SELECT array_to_string('[2:3]={10,20}'::int[], ',')`, "0A000"},
+	} {
+		var got any
+		err := db.QueryRow(tc.sql).Scan(&got)
+		var state interface{ SQLState() string }
+		if !errors.As(err, &state) || state.SQLState() != tc.state {
+			t.Fatalf("%s: got %v, want SQLSTATE %s", tc.sql, err, tc.state)
+		}
+	}
+}
+
+func TestPGArrayToStringAfterReopen(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *stdsql.DB {
+		t.Helper()
+		db, err := stdsql.Open("treedb", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	for _, q := range []string{
+		`CREATE TABLE array_text (id INT PRIMARY KEY, vals INT[]) ENGINE = row`,
+		`INSERT INTO array_text VALUES (1, '{{3,NULL},{-1,2}}'), (2, '{}'), (3, NULL)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			_ = db.Close()
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db = open()
+	t.Cleanup(func() { _ = db.Close() })
+	for id, want := range []any{"3;x;-1;2", "", nil} {
+		var got any
+		err := db.QueryRow(`SELECT array_to_string(vals, $2, 'x') FROM array_text WHERE id = $1`, id+1, ";").Scan(&got)
+		if err != nil || got != want {
+			t.Fatalf("row %d = %q, %v; want %q", id+1, got, err, want)
+		}
+	}
+}
 
 func TestPGCast_LexerDoubleColon(t *testing.T) {
 	lex := tdbsql.NewLexer("'1'::int4::text")

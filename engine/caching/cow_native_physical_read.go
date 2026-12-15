@@ -742,6 +742,7 @@ type cowGroupedValueCursor struct {
 	detachedLeases     [cowGroupedValueCursorSlots]memtable.COWExternalLease
 	detachedSlotCharge [cowGroupedValueCursorSlots]uint64
 	selfLease          memtable.COWExternalLease
+	disabled           bool
 	closed             bool
 }
 
@@ -782,6 +783,7 @@ func openCOWGroupedValueCursor(basis *cowBackendBasis, cache *cowCache, provider
 	cur.maxDetachedBytes = maxDetached
 	cur.admitSlot = 0
 	cur.selfLease = selfLease
+	cur.disabled = false
 	cur.closed = false
 	return cur
 }
@@ -854,11 +856,26 @@ func cowGroupedValueCursorSlot(fileID uint32) uint32 {
 	return ((lane * 7) ^ seq) & (cowGroupedValueCursorSlots - 1)
 }
 
+func (cur *cowGroupedValueCursor) releaseAllSlots() {
+	for m := cur.activeMask; m != 0; m &= m - 1 {
+		idx := uint32(bits.TrailingZeros32(m))
+		cur.releaseSlot(idx)
+	}
+	if cur.detachedCharge != 0 {
+		for idx := uint32(0); idx < cowGroupedValueCursorSlots; idx++ {
+			if cur.detachedSlotCharge[idx] != 0 {
+				cur.releaseSlot(idx)
+			}
+		}
+	}
+	cur.activeMask = 0
+}
+
 func (cur *cowGroupedValueCursor) BorrowGroupedValue(ptr page.ValuePtr) ([]byte, bool, error) {
 	if cur == nil || cur.closed || cur.basis == nil || cur.cache == nil {
 		return nil, false, backenddb.ErrClosed
 	}
-	if !page.ValuePtrIsGrouped(ptr) {
+	if cur.disabled || !page.ValuePtrIsGrouped(ptr) {
 		return nil, false, nil
 	}
 	// Per-(lane,seq) direct-mapped slot: sequential scans over 16-lane strided
@@ -911,6 +928,18 @@ func (cur *cowGroupedValueCursor) BorrowGroupedValue(ptr page.ValuePtr) ([]byte,
 		}
 		val, ok, err = cur.basis.readNativeGroupedValueAndPin(cur.cache, cur.provider, f, ptr, cur.limits, cur.checkShape, cur.admitDetachedFn, pin)
 	}
+	if errors.Is(err, memtable.ErrCOWCapacity) {
+		// Still short of COWBudget after evicting detached slots: release all
+		// slots and this cursor's own selfLease immediately, disable the
+		// cursor, and return (nil, false, nil) so the caller's canonical
+		// fallback read gets the full cursor headroom back. The caller's
+		// defer Close() still returns cur to cowGroupedValueCursorPool cleanly.
+		cur.releaseAllSlots()
+		cur.selfLease.Close()
+		cur.selfLease = memtable.COWExternalLease{}
+		cur.disabled = true
+		return nil, false, nil
+	}
 	if pin.Match(ptr) {
 		cur.activeMask |= bit
 	} else if cur.detachedSlotCharge[slot] != 0 {
@@ -925,18 +954,7 @@ func (cur *cowGroupedValueCursor) Close() {
 	if cur == nil || cur.closed {
 		return
 	}
-	for m := cur.activeMask; m != 0; m &= m - 1 {
-		idx := uint32(bits.TrailingZeros32(m))
-		cur.releaseSlot(idx)
-	}
-	if cur.detachedCharge != 0 {
-		for idx := uint32(0); idx < cowGroupedValueCursorSlots; idx++ {
-			if cur.detachedSlotCharge[idx] != 0 {
-				cur.releaseSlot(idx)
-			}
-		}
-	}
-	cur.activeMask = 0
+	cur.releaseAllSlots()
 	for m := cur.fileMask; m != 0; m &= m - 1 {
 		idx := bits.TrailingZeros32(m)
 		cur.files[idx] = cowGroupedCursorFile{}
@@ -951,6 +969,7 @@ func (cur *cowGroupedValueCursor) Close() {
 	cur.admitSlot = 0
 	cur.selfLease.Close()
 	cur.selfLease = memtable.COWExternalLease{}
+	cur.disabled = false
 	cur.closed = true
 	cowGroupedValueCursorPool.Put(cur)
 }

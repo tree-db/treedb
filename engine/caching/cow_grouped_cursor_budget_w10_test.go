@@ -363,4 +363,71 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 			t.Fatalf("COWBudget leaked after refused cursor open: reserved=%d want=%d", got, baseReserved)
 		}
 	}
+
+	// 5. If BorrowGroupedValue still hits ErrCOWCapacity after opening (with no
+	// detached pins to evict), the cursor must release its own selfLease
+	// immediately, mark itself disabled, return (nil, false, nil) so the caller
+	// falls back cleanly, remain disabled on subsequent calls, and remain
+	// idempotently closeable with 0-byte leak.
+	cur5 := capObj.OpenNativeGroupedValueCursor().(*cowGroupedValueCursor)
+	reservedWithCur5 := db.cow.budget.Stats().ReservedBytes
+	if reservedWithCur5 != baseReserved+selfCharge {
+		cur5.Close()
+		t.Fatalf("expected cur5 selfLease charge=%d, got reserved=%d base=%d", selfCharge, reservedWithCur5, baseReserved)
+	}
+	laneMu5, _, locked5 := db.cow.tryLockPhysicalLane(cowValuePtrStripe(otherSlotPtr.ptr))
+	if !locked5 {
+		cur5.Close()
+		t.Fatal("expected uncontended physical lane lock for section 5")
+	}
+	// Saturate remaining headroom strictly below inspectCharge so
+	// readNativeGroupedValueAndPin hits ErrCOWCapacity with detachedCharge==0.
+	var disableFiller interface{ Close() }
+	if limit > reservedWithCur5+inspectCharge {
+		lease, err := db.cow.budget.AcquireExternal(limit - reservedWithCur5 - (inspectCharge / 2))
+		if err != nil {
+			laneMu5.Unlock()
+			cur5.Close()
+			t.Fatalf("AcquireExternal disableFiller: %v", err)
+		}
+		disableFiller = lease
+	}
+	reservedBeforeDisable := db.cow.budget.Stats().ReservedBytes
+	val5, ok5, err5 := cur5.BorrowGroupedValue(otherSlotPtr.ptr)
+	laneMu5.Unlock()
+	if err5 != nil || ok5 || val5 != nil {
+		if disableFiller != nil {
+			disableFiller.Close()
+		}
+		cur5.Close()
+		t.Fatalf("expected self-disable fallback (nil,false,nil), got val=%v ok=%v err=%v", val5 != nil, ok5, err5)
+	}
+	if !cur5.disabled {
+		if disableFiller != nil {
+			disableFiller.Close()
+		}
+		cur5.Close()
+		t.Fatal("expected cur5.disabled == true after persistent ErrCOWCapacity")
+	}
+	if got := db.cow.budget.Stats().ReservedBytes; got != reservedBeforeDisable-selfCharge {
+		if disableFiller != nil {
+			disableFiller.Close()
+		}
+		cur5.Close()
+		t.Fatalf("expected selfLease (%d) released immediately on disable: got=%d want=%d", selfCharge, got, reservedBeforeDisable-selfCharge)
+	}
+	// Subsequent calls while disabled must immediately return (nil, false, nil)
+	// even after budget headroom is restored.
+	if disableFiller != nil {
+		disableFiller.Close()
+	}
+	if v, ok, err := cur5.BorrowGroupedValue(ptrs1[0].ptr); err != nil || ok || v != nil {
+		cur5.Close()
+		t.Fatalf("disabled cursor call: got val=%v ok=%v err=%v want nil,false,nil", v != nil, ok, err)
+	}
+	cur5.Close()
+	cur5.Close() // idempotent
+	if got := db.cow.budget.Stats().ReservedBytes; got != baseReserved {
+		t.Fatalf("COWBudget leaked after disabled cursor Close(): reserved=%d want=%d", got, baseReserved)
+	}
 }

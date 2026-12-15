@@ -1169,8 +1169,24 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 			numFrames := len(frameStarts)
 			frameStarts = append(frameStarts, len(ptrTasks))
 			prefetchFrameRun := func(cursor *backenddb.NativeGroupedValueCursor, start, end int, admitFn func(uint64) error) {
+				readWithCursorRelease := func(ptr page.ValuePtr) ([]byte, error) {
+					val, err := physical.NativeValueAtPointer(ptr, admitFn)
+					if errors.Is(err, memtable.ErrCOWCapacity) && *cursor != nil {
+						(*cursor).Close()
+						*cursor = nil
+						val, err = physical.NativeValueAtPointer(ptr, admitFn)
+					}
+					return val, err
+				}
 				if *cursor != nil && page.ValuePtrIsGrouped(ptrTasks[start].ptr) {
 					for k := start; k < end; k++ {
+						if *cursor == nil {
+							ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
+							if ptrErrs[k] != nil {
+								return
+							}
+							continue
+						}
 						val, ok, err := (*cursor).BorrowGroupedValue(ptrTasks[k].ptr)
 						if err != nil {
 							ptrErrs[k] = err
@@ -1183,19 +1199,17 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 							}
 							if err := admitFn(memtable.COWAllocationCharge(uint64(len(val)))); err != nil {
 								if errors.Is(err, memtable.ErrCOWCapacity) {
-									// Release any detached cursor pins held by
-									// this worker so row-staging headroom is
-									// reclaimed, then fall back to ordinary
-									// pointer reads for k and remaining items.
+									// Release the worker cursor (including selfLease
+									// and any detached pins) so row-staging headroom
+									// is reclaimed, then fall back to ordinary pointer
+									// reads for k and remaining items.
 									(*cursor).Close()
 									*cursor = nil
-									for ; k < end; k++ {
-										ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
-										if ptrErrs[k] != nil {
-											return
-										}
+									ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
+									if ptrErrs[k] != nil {
+										return
 									}
-									return
+									continue
 								}
 								ptrErrs[k] = err
 								return
@@ -1205,7 +1219,7 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 							ptrVals[k] = owned
 							continue
 						}
-						ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
+						ptrVals[k], ptrErrs[k] = readWithCursorRelease(ptrTasks[k].ptr)
 						if ptrErrs[k] != nil {
 							return
 						}
@@ -1213,7 +1227,7 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 					return
 				}
 				for k := start; k < end; k++ {
-					ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitFn)
+					ptrVals[k], ptrErrs[k] = readWithCursorRelease(ptrTasks[k].ptr)
 					if ptrErrs[k] != nil {
 						return
 					}

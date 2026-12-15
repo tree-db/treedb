@@ -134,16 +134,70 @@ func verifyProofContracts(repoRoot, contractsDir string) error {
 		}
 
 		// 3. Verify declared diff_tests exist in *_test.go of each package.
-		for _, dt := range c.DiffTests {
-			relPkg := strings.TrimPrefix(dt.Package, "treedb.dev/")
+		pkgTestsCache := make(map[string]map[string]bool)
+		loadPkgTests := func(pkg string) (map[string]bool, error) {
+			relPkg := strings.TrimPrefix(pkg, "treedb.dev/")
+			if cached, ok := pkgTestsCache[relPkg]; ok {
+				return cached, nil
+			}
 			pkgDir := filepath.Join(repoRoot, filepath.FromSlash(relPkg))
 			tests, err := collectPackageTestFuncs(pkgDir)
+			if err != nil {
+				return nil, err
+			}
+			pkgTestsCache[relPkg] = tests
+			return tests, nil
+		}
+
+		var candidatePkgs []string
+		seenPkg := make(map[string]bool)
+		for _, dt := range c.DiffTests {
+			relPkg := strings.TrimPrefix(dt.Package, "treedb.dev/")
+			if !seenPkg[relPkg] {
+				seenPkg[relPkg] = true
+				candidatePkgs = append(candidatePkgs, relPkg)
+			}
+			tests, err := loadPkgTests(dt.Package)
 			if err != nil {
 				errs = append(errs, fmt.Sprintf("%s (%s): parse test files in package %q: %v", filepath.Base(path), c.Domain, dt.Package, err))
 				continue
 			}
 			if !tests[dt.TestName] {
 				errs = append(errs, fmt.Sprintf("%s (%s): diff test %q not found in package %s", filepath.Base(path), c.Domain, dt.TestName, dt.Package))
+			}
+		}
+
+		// 4. Verify declared mutation_tests exist as runnable Go Test* functions.
+		if len(c.MutationTests) > 0 {
+			if len(candidatePkgs) == 0 {
+				candidatePkgs = []string{"internal/proofs"}
+			}
+			for _, mt := range c.MutationTests {
+				if pkg, testName, hasColon := strings.Cut(mt, ":"); hasColon {
+					tests, err := loadPkgTests(pkg)
+					if err != nil {
+						errs = append(errs, fmt.Sprintf("%s (%s): parse test files for mutation test %q: %v", filepath.Base(path), c.Domain, mt, err))
+						continue
+					}
+					if !tests[testName] {
+						errs = append(errs, fmt.Sprintf("%s (%s): mutation test %q not found in package %s", filepath.Base(path), c.Domain, testName, pkg))
+					}
+					continue
+				}
+				found := false
+				for _, pkg := range candidatePkgs {
+					tests, err := loadPkgTests(pkg)
+					if err != nil {
+						continue
+					}
+					if tests[mt] {
+						found = true
+						break
+					}
+				}
+				if !found {
+					errs = append(errs, fmt.Sprintf("%s (%s): mutation test %q not found in packages %v", filepath.Base(path), c.Domain, mt, candidatePkgs))
+				}
 			}
 		}
 	}
@@ -302,6 +356,8 @@ var (
 	reLeanSection     = regexp.MustCompile(`^\s*section(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
 	reLeanMutual      = regexp.MustCompile(`^\s*mutual(?:\s|$)`)
 	reLeanEnd         = regexp.MustCompile(`^\s*end(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
+	reLeanAttrOnly    = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)+$`)
+	reLeanPrivateOnly = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*private(?:\s+@\[[^\]]*\])*\s*$`)
 	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:[\s:({\[⦃,=]|$)`)
 	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
 )
@@ -383,8 +439,20 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 	audited = make(map[string]bool)
 
 	var scopeStack []leanScopeFrame
+	pendingPrivate := false
 	for _, line := range strings.Split(stripped, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if reLeanAttrOnly.MatchString(line) {
+			continue
+		}
+		if reLeanPrivateOnly.MatchString(line) {
+			pendingPrivate = true
+			continue
+		}
 		if m := reLeanNamespace.FindStringSubmatch(line); m != nil {
+			pendingPrivate = false
 			scopeStack = append(scopeStack, leanScopeFrame{
 				isNamespace: true,
 				components:  splitLeanIdent(m[1]),
@@ -392,6 +460,7 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 			continue
 		}
 		if m := reLeanSection.FindStringSubmatch(line); m != nil {
+			pendingPrivate = false
 			var comps []string
 			if m[1] != "" {
 				comps = splitLeanIdent(m[1])
@@ -403,18 +472,22 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 			continue
 		}
 		if reLeanMutual.MatchString(line) {
+			pendingPrivate = false
 			scopeStack = append(scopeStack, leanScopeFrame{
 				isNamespace: false,
 			})
 			continue
 		}
 		if m := reLeanEnd.FindStringSubmatch(line); m != nil {
+			pendingPrivate = false
 			scopeStack = popLeanScope(scopeStack, m[1])
 			continue
 		}
 		nsComps := activeNamespaceComponents(scopeStack)
 		if m := reLeanTheorem.FindStringSubmatch(line); m != nil {
-			if m[1] == "private" {
+			isPrivate := m[1] == "private" || pendingPrivate
+			pendingPrivate = false
+			if isPrivate {
 				continue
 			}
 			name := m[2]
@@ -425,6 +498,7 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 			}
 			continue
 		}
+		pendingPrivate = false
 		if m := reLeanPrintAxioms.FindStringSubmatch(line); m != nil {
 			name := m[1]
 			matched := false

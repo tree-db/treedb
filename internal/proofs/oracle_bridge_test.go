@@ -590,6 +590,38 @@ end TreeDBProofs.Nested
 		t.Fatalf("expected contract guard to resolve dotted Lean module TreedbProofs.Nested.Test: %v", err)
 	}
 
+	// 12e. Multiline 'private\ntheorem sample_thm' must NOT be collected as an exported theorem.
+	leanMultilinePrivate := `namespace TreeDBProofs
+private
+theorem sample_thm : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.sample_thm
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanMultilinePrivate), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeContract(validContract)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject multiline private theorem sample_thm")
+	}
+
+	// 12f. Missing mutation test must fail closed; valid mutation test must pass.
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badMut := validContract
+	badMut.MutationTests = []string{"TestDoesNotExist"}
+	writeContract(badMut)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject missing mutation test TestDoesNotExist")
+	}
+	goodMut := validContract
+	goodMut.MutationTests = []string{"TestSampleDiff"}
+	writeContract(goodMut)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to accept valid mutation test TestSampleDiff: %v", err)
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",
@@ -896,6 +928,19 @@ func TestOracleJSONSurrogatePairsAndRFC8259Numbers(t *testing.T) {
 		if resp.OK {
 			t.Fatalf("expected leading-zero number %s to be rejected, got ok=true", bad)
 		}
+	}
+
+	// 5. Deeply nested JSON (200k open brackets) must return ok=false without crashing the server,
+	// and a subsequent Ping must still succeed.
+	deepResp, err := client.sendRawLine([]byte(strings.Repeat("[", 200000)))
+	if err != nil {
+		t.Fatalf("deeply nested JSON transport failed: %v", err)
+	}
+	if deepResp.OK || !strings.Contains(deepResp.Error, "nesting depth") {
+		t.Fatalf("expected ok=false with nesting depth error, got %+v", deepResp)
+	}
+	if _, err := client.Ping(); err != nil {
+		t.Fatalf("Ping failed after deeply nested JSON rejection: %v", err)
 	}
 }
 

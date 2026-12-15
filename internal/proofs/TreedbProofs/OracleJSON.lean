@@ -262,7 +262,9 @@ private def parseNumber (st : ParserState) : Except String (Json × ParserState)
     return (.num val, cur)
 
 mutual
-  private partial def parseValue (st : ParserState) : Except String (Json × ParserState) := do
+  private partial def parseValue (depth : Nat) (st : ParserState) : Except String (Json × ParserState) := do
+    if depth == 0 then
+      throw "JSON nesting depth exceeded"
     let st := skipWs st
     match peek? st with
     | none => throw "unexpected EOF while parsing JSON value"
@@ -279,54 +281,56 @@ mutual
       let (s, st1) ← parseString st
       return (.str s, st1)
     | some '[' =>
-      parseArray (advance st)
+      parseArray (depth - 1) (advance st)
     | some '{' =>
-      parseObject (advance st)
+      parseObject (depth - 1) (advance st)
     | some c =>
       if c == '-' || ('0' ≤ c && c ≤ '9') then
         parseNumber st
       else
         throw s!"unexpected character '{c}' in JSON"
 
-  private partial def parseArray (st : ParserState) : Except String (Json × ParserState) := do
+  private partial def parseArray (depth : Nat) (st : ParserState) : Except String (Json × ParserState) := do
     let st := skipWs st
     match peek? st with
     | some ']' => return (.arr [], advance st)
-    | _ => parseArrayItems st []
+    | _ => parseArrayItems depth st []
 
-  private partial def parseArrayItems (st : ParserState) (acc : List Json) :
+  private partial def parseArrayItems (depth : Nat) (st : ParserState) (acc : List Json) :
       Except String (Json × ParserState) := do
-    let (v, st1) ← parseValue st
+    let (v, st1) ← parseValue depth st
     let st2 := skipWs st1
     match peek? st2 with
-    | some ',' => parseArrayItems (advance st2) (v :: acc)
+    | some ',' => parseArrayItems depth (advance st2) (v :: acc)
     | some ']' => return (.arr (v :: acc).reverse, advance st2)
     | _ => throw "expected ',' or ']' in JSON array"
 
-  private partial def parseObject (st : ParserState) : Except String (Json × ParserState) := do
+  private partial def parseObject (depth : Nat) (st : ParserState) : Except String (Json × ParserState) := do
     let st := skipWs st
     match peek? st with
     | some '}' => return (.obj [], advance st)
-    | _ => parseObjectFields st []
+    | _ => parseObjectFields depth st []
 
-  private partial def parseObjectFields (st : ParserState) (acc : List (String × Json)) :
+  private partial def parseObjectFields (depth : Nat) (st : ParserState) (acc : List (String × Json)) :
       Except String (Json × ParserState) := do
     let st := skipWs st
     let (k, st1) ← parseString st
     let st2 := skipWs st1
     match peek? st2 with
     | some ':' =>
-      let (v, st3) ← parseValue (advance st2)
+      let (v, st3) ← parseValue depth (advance st2)
       let st4 := skipWs st3
       match peek? st4 with
-      | some ',' => parseObjectFields (advance st4) ((k, v) :: acc)
+      | some ',' => parseObjectFields depth (advance st4) ((k, v) :: acc)
       | some '}' => return (.obj ((k, v) :: acc).reverse, advance st4)
       | _ => throw "expected ',' or '}' in JSON object"
     | _ => throw "expected ':' after JSON object key"
 end
 
+def defaultMaxDepth : Nat := 128
+
 def parse (input : String) : Except String Json := do
-  let (val, st) ← parseValue { src := input, pos := ⟨0⟩ }
+  let (val, st) ← parseValue defaultMaxDepth { src := input, pos := ⟨0⟩ }
   let st := skipWs st
   if !st.src.atEnd st.pos then
     throw "trailing characters after JSON value"

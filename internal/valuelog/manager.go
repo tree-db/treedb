@@ -17,13 +17,13 @@ import (
 	"time"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/limits"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 	templ "treedb.dev/internal/template"
 )
 
@@ -2698,9 +2698,121 @@ func (m *Manager) prepareScanDir(dir string) error {
 // on the hot path so CurrentSetNoRefresh remains sufficient for immediate
 // publish/read-after-write visibility.
 func (m *Manager) RegisterSegment(path string, id uint32) error {
+	if !m.RetainSnapshotWrapper() {
+		return os.ErrClosed
+	}
+	defer m.ReleaseSnapshotWrapper()
+
+	m.mu.RLock()
+	if m.closing {
+		m.mu.RUnlock()
+		return os.ErrClosed
+	}
+	if _, ok := m.files[id]; ok {
+		m.mu.RUnlock()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.registerSegmentLocked(path, id, false)
+	}
+	dictLookup := m.dictLookup
+	templateLookup := m.templateLookup
+	templateDecodeOpts := m.templateDecodeOpts
+	templateDefCache := m.templateDefCache
+	metadata := m.producerMetadata
+	m.mu.RUnlock()
+
+	charge := uint64(0)
+	if metadata != nil {
+		charge = retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(File{}))) +
+			retainedalloc.AllocationCharge(2*uint64(len(path))+128+3*retirementParentRetentionEnvelope)
+		if err := metadata.AddPending(charge); err != nil {
+			return err
+		}
+	}
+
+	f, err := currentOpenSegmentFile()(path, id, dictLookup, templateLookup, templateDecodeOpts, templateDefCache)
+	if err != nil {
+		if f == nil {
+			if metadata != nil {
+				metadata.RemovePending(charge)
+			}
+			return err
+		}
+		actual := f.Close()
+		for i := range f.constructionParents {
+			actual = errors.Join(actual, f.closeConstructionParent(i))
+		}
+		if actual != nil {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.fileAliases.Add(1)
+			f.producerMetadata, f.producerCharge, f.manager = metadata, charge, m
+			f.terminalAttempted, f.terminalErr = true, errors.Join(err, actual)
+			if metadata != nil {
+				metadata.CleanupFailed()
+			}
+			m.retainOriginalFileFailureLocked(f)
+			return m.closeErr
+		}
+		if metadata != nil {
+			metadata.RemovePending(charge)
+		}
+		return err
+	}
+	// Both constructor-only parents were actually consumed and scrubbed. Their
+	// temporary overlap contribution ends here; the enlarged File header stays.
+	if metadata != nil && f.constructionParents == ([2]*os.File{}) {
+		temporary := 2 * retirementParentRetentionEnvelope
+		charge -= temporary
+		metadata.RemovePending(temporary)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.registerSegmentLocked(path, id, false)
+	if m.closing {
+		closeErr := f.Close()
+		for i := range f.constructionParents {
+			closeErr = errors.Join(closeErr, f.closeConstructionParent(i))
+		}
+		if closeErr != nil {
+			m.fileAliases.Add(1)
+			f.producerMetadata, f.producerCharge, f.manager = metadata, charge, m
+			f.terminalAttempted, f.terminalErr = true, errors.Join(os.ErrClosed, closeErr)
+			if metadata != nil {
+				metadata.CleanupFailed()
+			}
+			m.retainOriginalFileFailureLocked(f)
+			return m.closeErr
+		}
+		if metadata != nil {
+			metadata.RemovePending(charge)
+		}
+		return os.ErrClosed
+	}
+	if m.files == nil {
+		m.files = make(map[uint32]*File, 16)
+	}
+	if _, ok := m.files[id]; ok {
+		closeErr := f.Close()
+		for i := range f.constructionParents {
+			closeErr = errors.Join(closeErr, f.closeConstructionParent(i))
+		}
+		if closeErr != nil {
+			m.fileAliases.Add(1)
+			f.producerMetadata, f.producerCharge, f.manager = metadata, charge, m
+			f.terminalAttempted, f.terminalErr = true, closeErr
+			if metadata != nil {
+				metadata.CleanupFailed()
+			}
+			m.retainOriginalFileFailureLocked(f)
+			return m.closeErr
+		}
+		if metadata != nil {
+			metadata.RemovePending(charge)
+		}
+		return m.registerSegmentLocked(path, id, false)
+	}
+	return m.finishRegisterSegmentLocked(id, f, metadata, charge, false)
 }
 
 func (m *Manager) registerSegmentLocked(path string, id uint32, discovery bool) error {
@@ -2778,6 +2890,10 @@ func (m *Manager) registerSegmentLocked(path string, id uint32, discovery bool) 
 		charge -= temporary
 		metadata.RemovePending(temporary)
 	}
+	return m.finishRegisterSegmentLocked(id, f, metadata, charge, discovery)
+}
+
+func (m *Manager) finishRegisterSegmentLocked(id uint32, f *File, metadata *retainedalloc.Owner, charge uint64, discovery bool) error {
 	f.producerMetadata, f.producerCharge = metadata, charge
 	if err := validateRegisteredSegmentAuthority(f); err != nil {
 		if m.stableResourcePins != nil || !errors.Is(err, rootpublication.ErrStableIdentityUnsupported) {
@@ -2798,6 +2914,10 @@ func (m *Manager) registerSegmentLocked(path string, id uint32, discovery bool) 
 	m.fileAliases.Add(1)
 	f.manager = m
 	f.cipher = m.cipher
+	f.dictLookup = m.dictLookup
+	f.templateLookup = m.templateLookup
+	f.templateDecodeOpts = m.templateDecodeOpts
+	f.templateDefCache = m.templateDefCache
 	f.setGroupedFrameCacheBudget(m.groupedFrameCacheBudget)
 	f.setGroupedFrameCacheMaxBytes(m.groupedFrameCacheMaxBytes)
 	f.setGroupedFrameCacheEntries(m.groupedFrameCacheEntries)

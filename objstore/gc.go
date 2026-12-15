@@ -147,6 +147,17 @@ func unwrapAuthoritativeBackend(b Backend) (Backend, error) {
 	return cur, nil
 }
 
+// SupportsConditional reports whether backend's authoritative write target
+// implements ConditionalBackend (unwrapping FailoverBackend wrappers).
+func SupportsConditional(backend Backend) bool {
+	auth, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return false
+	}
+	_, ok := auth.(ConditionalBackend)
+	return ok
+}
+
 func canonicalizeGCPrefix(prefix string) (string, error) {
 	trimmed := strings.TrimSpace(strings.ReplaceAll(prefix, "\\", "/"))
 	trimmed = strings.TrimPrefix(trimmed, "/")

@@ -6,10 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/internal/raftplacement"
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 func TestMongoNegativeAndExistsPredicatesRespectMissingNullAndDottedValues(t *testing.T) {
@@ -553,7 +552,7 @@ func TestMongoWideNorBranchRejectsBeforeDocumentMaterializationOrMutation(t *tes
 }
 
 func TestMongoMalformedNegativeFilterRejectsBeforeRoutedObservation(t *testing.T) {
-	server, submitter := newMongoPlacementRouteTestServer(t, raftplacement.PlacementModeRingV1)
+	server, submitter := newMongoPlacementRouteTestServer(t, "ring")
 	lookups := 0
 	server.clusterCollectionLookupHook = func() { lookups++ }
 	choices := make(bson.A, mongoQueryMaxNegativeChoices+1)

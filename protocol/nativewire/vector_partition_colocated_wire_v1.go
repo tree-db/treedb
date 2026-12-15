@@ -7,18 +7,23 @@ import (
 	"math"
 	"time"
 
+	public "treedb.dev/collections/vectorpartition"
 	"treedb.dev/internal/commitlog"
 	iwire "treedb.dev/internal/nativewire"
-	public "treedb.dev/collections/vectorpartition"
 )
 
+type vectorPartitionColocatedRequestV1 struct {
+	request public.InsertRequestV1
+	delete  bool
+}
+
 func (c *Client) VectorReplaceV1(ctx context.Context, request public.ReplaceRequestV1) (public.MutationResponseV1, error) {
-	return c.vectorColocatedMutationCommandV1(ctx, VectorPartitionRoutedMutationV1{VectorPartitionRoutedInsertV1: VectorPartitionRoutedInsertV1{Request: request}})
+	return c.vectorColocatedMutationCommandV1(ctx, vectorPartitionColocatedRequestV1{request: request})
 }
 func (c *Client) VectorDeleteV1(ctx context.Context, request public.DeleteRequestV1) (public.MutationResponseV1, error) {
-	return c.vectorColocatedMutationCommandV1(ctx, VectorPartitionRoutedMutationV1{VectorPartitionRoutedInsertV1: VectorPartitionRoutedInsertV1{Request: public.InsertRequestV1{Version: request.Version, Generation: request.Generation, ID: request.ID, IdempotencyKey: request.IdempotencyKey, Deadline: request.Deadline}}, Delete: true})
+	return c.vectorColocatedMutationCommandV1(ctx, vectorPartitionColocatedRequestV1{request: public.InsertRequestV1{Version: request.Version, Generation: request.Generation, ID: request.ID, IdempotencyKey: request.IdempotencyKey, Deadline: request.Deadline}, delete: true})
 }
-func (c *Client) vectorColocatedMutationCommandV1(ctx context.Context, request VectorPartitionRoutedMutationV1) (public.MutationResponseV1, error) {
+func (c *Client) vectorColocatedMutationCommandV1(ctx context.Context, request vectorPartitionColocatedRequestV1) (public.MutationResponseV1, error) {
 	var zero public.MutationResponseV1
 	if c == nil {
 		return zero, vectorPartitionMutationClientErrorV1(&requestNotSubmittedError{io.ErrClosedPipe})
@@ -26,7 +31,7 @@ func (c *Client) vectorColocatedMutationCommandV1(ctx context.Context, request V
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	deadline := request.Request.Deadline
+	deadline := request.request.Deadline
 	if d, ok := ctx.Deadline(); ok && (deadline.IsZero() || d.Before(deadline)) {
 		deadline = d
 	}
@@ -62,14 +67,14 @@ func (c *Client) vectorColocatedMutationCommandV1(ctx context.Context, request V
 	}
 	response, err := decodeVectorPartitionColocatedResponseV1(encoded)
 	if err == nil {
-		err = public.ValidateMutationResponseV1(request.Request.Generation, request.Delete, response)
+		err = public.ValidateMutationResponseV1(request.request.Generation, request.delete, response)
 	}
 	return response, vectorPartitionMutationClientErrorV1(err)
 }
 
-func appendVectorPartitionColocatedCommandBodyV1(dst []byte, request VectorPartitionRoutedMutationV1, deadline time.Time, limits iwire.Limits) ([]byte, error) {
+func appendVectorPartitionColocatedCommandBodyV1(dst []byte, request vectorPartitionColocatedRequestV1, deadline time.Time, limits iwire.Limits) ([]byte, error) {
 	command := iwire.CommandVectorReplace
-	if request.Delete {
+	if request.delete {
 		command = iwire.CommandVectorDelete
 	}
 	body, err := appendCommandHeaderSection(dst, command)
@@ -84,13 +89,13 @@ func appendVectorPartitionColocatedCommandBodyV1(dst []byte, request VectorParti
 		return nil, err
 	}
 	body = binary.AppendUvarint(body, uint64(deadline.UnixNano()))
-	if !request.Delete {
-		if err := public.ValidateReplaceRequestV1(context.Background(), request.Request); err != nil {
+	if !request.delete {
+		if err := public.ValidateReplaceRequestV1(context.Background(), request.request); err != nil {
 			return nil, err
 		}
-		return appendVectorPartitionInsertRequestSectionIDV1(body, request.Request, limits, iwire.SectionVectorReplaceRequest)
+		return appendVectorPartitionInsertRequestSectionIDV1(body, request.request, limits, iwire.SectionVectorReplaceRequest)
 	}
-	r := request.Request
+	r := request.request
 	if r.Version != 1 || len(r.Generation.Index) == 0 || r.Generation.Generation == 0 || len(r.ID) == 0 || len(r.ID) > commitlog.ColocatedVectorMutationMaxIdentityBytesV1 || len(r.IdempotencyKey) == 0 || len(r.IdempotencyKey) > commitlog.ColocatedVectorMutationMaxIdentityBytesV1 {
 		return nil, protocolError(iwire.ErrInvalidCommand, "invalid exact-ID deletion")
 	}

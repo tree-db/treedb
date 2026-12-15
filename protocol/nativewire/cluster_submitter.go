@@ -3,6 +3,8 @@ package nativewire
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
@@ -10,13 +12,114 @@ import (
 
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftentry"
-	"treedb.dev/internal/raftplacement"
+	"treedb.dev/replication"
 )
+
+const (
+	documentIDTokenDomainV1         = "TreeDB/RaftPlacement/DocumentIDTokenV1\x00"
+	clusterPlacementModeCollection  = "collection"
+	clusterPlacementModeToken       = "token"
+	clusterPlacementModeRing        = "ring"
+	clusterRouteKeyDocumentID       = "_id"
+	clusterTokenBatchFanoutRequired = "fanout_required"
+	clusterEntryVersionV1           = uint64(1)
+)
+
+// DocumentIDTokenV1 maps a deterministic document ID byte identity to the v1
+// uint64 token space. The rule is stable across processes and platforms.
+func DocumentIDTokenV1(documentID []byte) uint64 {
+	h := sha256.New()
+	_, _ = h.Write([]byte(documentIDTokenDomainV1))
+	_, _ = h.Write(documentID)
+	sum := h.Sum(nil)
+	return binary.BigEndian.Uint64(sum[:8])
+}
+
+// IsClusterMutationCommandAcceptedV1 reports whether id is an accepted
+// deterministic cluster command entry mutation.
+func IsClusterMutationCommandAcceptedV1(id iwire.CommandID) bool {
+	switch id {
+	case iwire.CommandCreateCollection,
+		iwire.CommandInsertBatch,
+		iwire.CommandReplaceBatch,
+		iwire.CommandDeleteBatch,
+		iwire.CommandUpdateBSONSet,
+		iwire.CommandSplitVectorInsertV1,
+		iwire.CommandVectorPrepareV1:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateClusterCommandEntryV1 validates deterministic entry framing, version,
+// accepted command ID, and bounded idempotency key requirements.
+func ValidateClusterCommandEntryV1(entry []byte, limits iwire.Limits) error {
+	maxFrame := limits.MaxFrameSize
+	if maxFrame == 0 {
+		maxFrame = iwire.DefaultLimits().MaxFrameSize
+	}
+	if uint64(len(entry)) > maxFrame {
+		return protocolError(iwire.ErrResourceExhausted, "deterministic entry length %d exceeds limit %d", len(entry), maxFrame)
+	}
+	decoded, err := iwire.DecodeDeterministicEntry(entry, limits)
+	if err != nil {
+		return err
+	}
+	if decoded.Version != clusterEntryVersionV1 {
+		return protocolError(iwire.ErrUnsupportedVersion, "unsupported deterministic entry version %d", decoded.Version)
+	}
+	if !IsClusterMutationCommandAcceptedV1(decoded.CommandID) {
+		return protocolError(iwire.ErrUnsupportedFeature, "cluster submitter does not support command %d", decoded.CommandID)
+	}
+	idempotencyKey, ok, err := singletonSection(decoded.Sections, iwire.SectionIdempotencyKey)
+	if err != nil {
+		return err
+	}
+	if !ok || len(idempotencyKey) == 0 {
+		return protocolError(iwire.ErrInvalidCommand, "replicated command missing idempotency key")
+	}
+	if len(idempotencyKey) > replication.MaxIdempotencyKeyBytesV1 {
+		return protocolError(iwire.ErrResourceExhausted, "idempotency key length %d exceeds %d", len(idempotencyKey), replication.MaxIdempotencyKeyBytesV1)
+	}
+	if string(idempotencyKey) == replication.NoIdempotencyTokenV1 {
+		return protocolError(iwire.ErrInvalidCommand, "%s is not accepted for replicated commands", replication.NoIdempotencyTokenV1)
+	}
+	return nil
+}
 
 // ClusterRequestMetadata carries request-scoped fields that influence response
 // policy but are intentionally excluded from deterministic command entry bytes.
-type ClusterRequestMetadata = raftentry.RequestMetadataV1
+type ClusterRequestMetadata struct {
+	RequestID         uint64
+	AckPolicy         iwire.AckPolicy
+	DeadlineUnixNanos int64
+	TraceContext      []byte
+	Compression       string
+	OmitResultIDs     bool
+	OmitResponseMeta  bool
+
+	// ClusterRoute* fields are request-only metadata for cluster submitters.
+	// They are intentionally excluded from deterministic command entry bytes,
+	// but submit admission may still treat them as binding local-route guards.
+	ClusterRouteKnown         bool
+	ClusterRouteDatabase      string
+	ClusterRouteCatalog       string
+	ClusterRouteCollection    string
+	ClusterRouteShape         string
+	ClusterRouteGroupID       string
+	ClusterRouteMembers       []string
+	ClusterRouteLeaderHint    string
+	ClusterRoutePlacementMode string
+	ClusterRouteKey           string
+	ClusterRouteTokenKnown    bool
+	ClusterRouteToken         uint64
+	ClusterRoutePartitionID   string
+	CatalogMetaEpoch          uint64
+	CatalogMetaDigest         string
+	ExpectedCatalogVersion    uint64 `json:"ExpectedCatalogVersion,omitempty"`
+	HasExpectedCatalogVersion bool   `json:"HasExpectedCatalogVersion,omitempty"`
+}
 
 // ClusterSubmitter accepts deterministic native-wire CommandEntryV1 bytes for
 // cluster-owned mutation admission. Submitters must copy entry bytes or response
@@ -456,9 +559,8 @@ func (s *Server) handleClusterMutation(ctx context.Context, header iwire.Header,
 	if err := AdmitClusterMutation(ctx, s.clusterSubmitter); err != nil {
 		return nil, err
 	}
-	row := raftentry.ClassifyNativeWireCommandV1(cmd.Header.ID)
-	if !row.Known || row.Decision != raftentry.DecisionAccepted {
-		return nil, unsupportedClusterMutationError(cmd, row)
+	if !IsClusterMutationCommandAcceptedV1(cmd.Header.ID) {
+		return nil, unsupportedClusterMutationError(cmd)
 	}
 	metadata, err := clusterRequestMetadata(header, cmd.Header, cmd.Known, ack)
 	if err != nil {
@@ -468,11 +570,8 @@ func (s *Server) handleClusterMutation(ctx context.Context, header iwire.Header,
 	if err != nil {
 		return nil, err
 	}
-	if _, err := raftentry.DecodeCommandEntryV1(entry, raftentry.DecodeOptions{
-		Limits:          s.limits,
-		RequestMetadata: metadata,
-	}); err != nil {
-		return nil, nativeErrorForRaftEntryValidation(err)
+	if err := ValidateClusterCommandEntryV1(entry, s.limits); err != nil {
+		return nil, err
 	}
 	var routeReq ClusterRouteRequest
 	var route ClusterRouteTarget
@@ -719,7 +818,7 @@ func PreflightClusterRoute(ctx context.Context, submitter ClusterSubmitter, requ
 				"cluster token/ring route target missing route key",
 			)
 		}
-		if target.RouteKey != string(raftplacement.RouteKeyDocumentIDV1) {
+		if target.RouteKey != clusterRouteKeyDocumentID {
 			return ClusterRouteTarget{}, true, clusterRouteTargetProtocolError(
 				iwire.ErrReadOnly,
 				request,
@@ -774,7 +873,7 @@ func clusterTokenBatchRouteRejection(request ClusterRouteRequest, target Cluster
 		class = "unclassified"
 	}
 	action := "command split"
-	if class == string(raftplacement.TokenBatchRouteFanoutRequiredV1) {
+	if class == clusterTokenBatchFanoutRequired {
 		action = "fanout"
 	}
 	return "cluster token/ring multi-id write requires " + action + " before submit: route_class=" + class + " token_count=" + strconv.Itoa(len(request.Tokens))
@@ -847,16 +946,12 @@ func (s *Server) rejectClusterLocalMutation(command string) error {
 	return protocolError(iwire.ErrReadOnly, "nativewire cluster submitter mode requires %s through the cluster submitter", command)
 }
 
-func unsupportedClusterMutationError(cmd iwire.ValidatedCommand, row raftentry.CommandRowV1) error {
+func unsupportedClusterMutationError(cmd iwire.ValidatedCommand) error {
 	name := "<unknown>"
 	if cmd.Schema != nil {
 		name = cmd.Schema.Name
 	}
-	reason := "command is not accepted by R3a v1"
-	if row.Reason != "" {
-		reason = row.Reason
-	}
-	return protocolError(iwire.ErrUnsupportedFeature, "cluster submitter does not support %s: %s", name, reason)
+	return protocolError(iwire.ErrUnsupportedFeature, "cluster submitter does not support %s", name)
 }
 
 func clusterMutationRouteRequest(cmd iwire.ValidatedCommand, limits iwire.Limits) (ClusterRouteRequest, error) {
@@ -893,7 +988,7 @@ func clusterMutationRouteRequest(cmd iwire.ValidatedCommand, limits iwire.Limits
 
 func (s *Server) rejectClusterTokenRouteIndexedMutation(command iwire.CommandID, request ClusterRouteRequest, target ClusterRouteTarget) error {
 	switch target.PlacementMode {
-	case string(raftplacement.PlacementModeTokenV1), string(raftplacement.PlacementModeRingV1):
+	case clusterPlacementModeToken, clusterPlacementModeRing:
 	default:
 		return nil
 	}
@@ -964,7 +1059,7 @@ func clusterMutationDocumentTokens(cmd iwire.ValidatedCommand, limits iwire.Limi
 	}
 	tokens := make([]uint64, len(ids))
 	for i, id := range ids {
-		tokens[i] = raftplacement.DocumentIDTokenV1(id)
+		tokens[i] = DocumentIDTokenV1(id)
 	}
 	return tokens, true, nil
 }
@@ -1123,21 +1218,61 @@ func responseMetaAckPolicy(sections []iwire.Section) (AckPolicy, bool, error) {
 	return AckPolicy(value), true, nil
 }
 
-func nativeErrorForRaftEntryValidation(err error) error {
-	code, ok := raftentry.ErrorCodeOf(err)
-	if !ok {
-		return err
-	}
-	switch code {
-	case raftentry.ErrorUnsupportedCommandV1, raftentry.ErrorReadOnlyV1, raftentry.ErrorUnsupportedFeatureV1:
-		return protocolError(iwire.ErrUnsupportedFeature, "%v", err)
-	case raftentry.ErrorUnsupportedVersionV1:
-		return protocolError(iwire.ErrUnsupportedVersion, "%v", err)
-	case raftentry.ErrorResourceExhaustedV1:
-		return protocolError(iwire.ErrResourceExhausted, "%v", err)
-	case raftentry.ErrorUnsafeDurabilityModeV1:
+func nativeErrorForClusterSubmit(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrClusterNotLeader):
+		return protocolError(iwire.ErrReadOnly, "%v", err)
+	case errors.Is(err, ErrClusterCommitAmbiguous):
+		return protocolError(iwire.ErrCommitAmbiguous, "%v", err)
+	case errors.Is(err, ErrClusterAdmissionUnavailable):
 		return protocolError(iwire.ErrDurabilityUnavailable, "%v", err)
-	default:
-		return protocolError(iwire.ErrInvalidCommand, "%v", err)
 	}
+	return fmt.Errorf("cluster submitter: %w", err)
+}
+
+type clusterRouteProtocolError struct {
+	err        error
+	leaderHint string
+	route      ClusterRouteErrorMetadata
+	hasRoute   bool
+}
+
+func (e *clusterRouteProtocolError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *clusterRouteProtocolError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func (e *clusterRouteProtocolError) ClusterLeaderHint() string {
+	if e == nil {
+		return ""
+	}
+	return e.leaderHint
+}
+
+func (e *clusterRouteProtocolError) ClusterRouteErrorMetadata() ClusterRouteErrorMetadata {
+	if e == nil || !e.hasRoute {
+		return ClusterRouteErrorMetadata{}
+	}
+	return e.route.Clone()
+}
+
+func clusterLeaderHint(err error) string {
+	var hinted interface {
+		ClusterLeaderHint() string
+	}
+	if errors.As(err, &hinted) {
+		return hinted.ClusterLeaderHint()
+	}
+	return ""
 }

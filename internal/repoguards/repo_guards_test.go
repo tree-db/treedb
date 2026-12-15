@@ -152,6 +152,7 @@ func TestRootDirectoryLayout(t *testing.T) {
 		"protocol":    true,
 		"query":       true,
 		"readonly":    true,
+		"replication": true,
 		"sql":         true,
 	}
 	var rootGoFiles []string
@@ -248,4 +249,126 @@ func TestRootFacadeExportsMatchEngineKV(t *testing.T) {
 			t.Errorf("exported var %q in engine/kv is not an Err* sentinel or New* constructor; review root facade alias safety", v)
 		}
 	}
+}
+
+func TestNoLegacyConsensusOrMPLDependencies(t *testing.T) {
+	root := repoRoot(t)
+	forbidden := []string{
+		"github.com/tree-db/raft",
+		"github.com/hashicorp/raft",
+		"github.com/tree-db/raft-boltdb",
+		"github.com/hashicorp/raft-boltdb",
+		"github.com/hashicorp/go-msgpack",
+		"github.com/hashicorp/go-hclog",
+		"github.com/hashicorp/go-immutable-radix",
+		"github.com/hashicorp/go-metrics",
+		"github.com/hashicorp/golang-lru",
+		"github.com/armon/go-metrics",
+		"go.etcd.io/bbolt",
+		"github.com/boltdb/bolt",
+		"go.etcd.io/raft",
+		"github.com/lni/dragonboat",
+	}
+
+	modBytes, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	for _, line := range strings.Split(string(modBytes), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		for _, field := range fields {
+			for _, bad := range forbidden {
+				if field == bad || strings.HasPrefix(field, bad+"/") {
+					t.Errorf("go.mod must not depend on forbidden consensus/MPL/BoltDB module %q (found %q)", bad, trimmed)
+				}
+			}
+		}
+	}
+
+	cmd := exec.Command("go", "list", "-deps", "./...")
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps ./... failed: %v\n%s", err, string(out))
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		pkg := strings.TrimSpace(line)
+		if pkg == "" {
+			continue
+		}
+		for _, bad := range forbidden {
+			if pkg == bad || strings.HasPrefix(pkg, bad+"/") {
+				t.Errorf("repository packages must not import forbidden consensus/MPL/BoltDB package %q (found %q)", bad, pkg)
+			}
+		}
+	}
+}
+
+func TestReplicationImportFirewall(t *testing.T) {
+	root := repoRoot(t)
+	listImports := func(format string) []string {
+		t.Helper()
+		cmd := exec.Command("go", "list", "-f", format, "./replication")
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list ./replication failed: %v\n%s", err, string(out))
+		}
+		var imports []string
+		for _, line := range strings.Split(string(out), "\n") {
+			if p := strings.TrimSpace(line); p != "" {
+				imports = append(imports, p)
+			}
+		}
+		return imports
+	}
+
+	allowedNonStd := map[string]bool{
+		"treedb.dev":          true,
+		"treedb.dev/objstore": true,
+	}
+	checkImports := func(label string, imports []string, allowSelf bool) {
+		t.Helper()
+		var stdCandidates []string
+		for _, imp := range imports {
+			if allowedNonStd[imp] {
+				continue
+			}
+			if allowSelf && imp == "treedb.dev/replication" {
+				continue
+			}
+			if strings.HasPrefix(imp, "treedb.dev/") || strings.Contains(strings.Split(imp, "/")[0], ".") {
+				t.Errorf("treedb.dev/replication %s must only import Go stdlib, treedb.dev, and treedb.dev/objstore (forbidden import %q)", label, imp)
+				continue
+			}
+			stdCandidates = append(stdCandidates, imp)
+		}
+		if len(stdCandidates) == 0 {
+			return
+		}
+		args := append([]string{"list", "-f", "{{.ImportPath}}={{.Standard}}"}, stdCandidates...)
+		cmd := exec.Command("go", args...)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("verify stdlib imports for ./replication %s failed: %v\n%s", label, err, string(out))
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			pkg, isStd, ok := strings.Cut(line, "=")
+			if !ok || isStd != "true" {
+				t.Errorf("treedb.dev/replication %s imported non-stdlib package %q", label, pkg)
+			}
+		}
+	}
+
+	checkImports("production imports", listImports(`{{range .Imports}}{{.}}{{"\n"}}{{end}}`), false)
+	checkImports("test imports", listImports(`{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}`), true)
 }

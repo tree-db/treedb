@@ -21,7 +21,6 @@ import (
 // response buffer. They remain valid until the next round trip on the same
 // client; callers that need to keep them longer must copy them.
 type Client struct {
-	peerAdmission                 *peerNodeAdmissionV1
 	conn                          net.Conn
 	reader                        *bufio.Reader
 	headerBuf                     [iwire.FrameHeaderLenV1]byte
@@ -279,29 +278,8 @@ func (c *Client) roundTripLockedStreamVersion(ctx context.Context, streamID uint
 	if ctx != nil && ctx.Err() != nil {
 		return iwire.Header{}, nil, &requestNotSubmittedError{ctx.Err()}
 	}
-	if c.peerAdmission != nil {
-		if uint64(len(body))+uint64(iwire.FrameHeaderLenV1) > c.limits.MaxFrameSize {
-			return iwire.Header{}, nil, protocolError(iwire.ErrResourceExhausted, "authenticated native frame exceeds bound")
-		}
-		work, err := c.peerAdmission.request(ctx, "native", int64(c.limits.MaxFrameSize)*4, peerRequestDescendantV1)
-		if err != nil {
-			return iwire.Header{}, nil, &requestNotSubmittedError{err}
-		}
-		defer work.release()
-		ctx = work.ctx
-	}
 	requestID := c.nextReq.Add(1)
-	if c.peerAdmission != nil {
-		if deadline, ok := ctxDeadline(ctx); ok {
-			_ = c.conn.SetDeadline(deadline)
-		}
-		stopCancel := c.interruptDeadlineOnContextCancel(ctx)
-		defer func() {
-			stopCancel()
-			_ = c.conn.SetDeadline(noDeadline)
-			c.hasLastConnDeadline = false
-		}()
-	} else if err := c.prepareWireContextLocked(ctx); err != nil {
+	if err := c.prepareWireContextLocked(ctx); err != nil {
 		return iwire.Header{}, nil, &requestNotSubmittedError{err}
 	}
 	onWire := true
@@ -380,29 +358,8 @@ func (c *Client) roundTripLockedDiscardResponse(ctx context.Context, typ iwire.F
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if c.peerAdmission != nil {
-		if uint64(len(body))+uint64(iwire.FrameHeaderLenV1) > c.limits.MaxFrameSize {
-			return protocolError(iwire.ErrResourceExhausted, "authenticated native frame exceeds bound")
-		}
-		work, err := c.peerAdmission.request(ctx, "native", int64(c.limits.MaxFrameSize)*4, peerRequestDescendantV1)
-		if err != nil {
-			return err
-		}
-		defer work.release()
-		ctx = work.ctx
-	}
 	requestID := c.nextReq.Add(1)
-	if c.peerAdmission != nil {
-		if deadline, ok := ctxDeadline(ctx); ok {
-			_ = c.conn.SetDeadline(deadline)
-		}
-		stopCancel := c.interruptDeadlineOnContextCancel(ctx)
-		defer func() {
-			stopCancel()
-			_ = c.conn.SetDeadline(noDeadline)
-			c.hasLastConnDeadline = false
-		}()
-	} else if err := c.prepareWireContextLocked(ctx); err != nil {
+	if err := c.prepareWireContextLocked(ctx); err != nil {
 		return err
 	}
 	onWire := true

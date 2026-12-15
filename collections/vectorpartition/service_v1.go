@@ -7,8 +7,6 @@ import (
 	"slices"
 	"time"
 	"unicode/utf8"
-
-	"treedb.dev/internal/raftentry"
 )
 
 // ErrorCodeV1 is the stable error classification returned by ServiceV1.
@@ -26,7 +24,15 @@ const (
 	ErrorFailedV1             ErrorCodeV1 = "failed"
 )
 
-const MaxStableIDBytesV1 = 4096
+const (
+	MaxStableIDBytesV1 = 4096
+
+	// NoIdempotencyTokenV1 and MaxIdempotencyKeyBytesV1 are defined locally to
+	// keep collections/vectorpartition zero-engine-dep and cycle-proof while
+	// maintaining exact parity with treedb.dev/replication (verified by test).
+	NoIdempotencyTokenV1     = "NoIdempotencyV1"
+	MaxIdempotencyKeyBytesV1 = 1024
+)
 
 type ErrorV1 struct {
 	Code ErrorCodeV1
@@ -398,10 +404,10 @@ func ValidateInsertRequestV1(ctx context.Context, r InsertRequestV1) error {
 	if r.Version != 1 || len(r.IdempotencyKey) == 0 || len(r.ID) == 0 || !utf8.Valid(r.ID) || len(r.Vector) == 0 || len(r.Document) == 0 {
 		return invalidV1("version, generation, idempotency key, valid UTF-8 id, vector, and document are required")
 	}
-	if len(r.IdempotencyKey) > raftentry.MaxIdempotencyKeyBytesV1 || len(r.ID) > MaxStableIDBytesV1 {
+	if len(r.IdempotencyKey) > MaxIdempotencyKeyBytesV1 || len(r.ID) > MaxStableIDBytesV1 {
 		return invalidV1("idempotency key or stable id exceeds mutation limit")
 	}
-	if string(r.IdempotencyKey) == raftentry.NoIdempotencyTokenV1 {
+	if string(r.IdempotencyKey) == NoIdempotencyTokenV1 {
 		return invalidV1("reserved no-idempotency token is not accepted for mutations")
 	}
 	if !r.Deadline.IsZero() && !time.Now().Before(r.Deadline) {

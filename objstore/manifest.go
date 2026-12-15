@@ -540,26 +540,48 @@ func SealedSegmentsSince(localDir string, prev *SnapshotManifest) (SealedSegment
 	return delta, nil
 }
 
-// PublishSnapshot checkpoints d (when non-nil), packages the full non-.log /
+// StageSnapshot checkpoints d (when non-nil), packages the full non-.log /
 // non-.tca metadata tree of localDir into a deterministic .tar.zst archive,
-// uploads immutable value_vlog/*.log, leaf_vlog/*.log, and column_assets/**/*.tca
-// files under content-addressed object keys with Stat+size deduplication, and
-// atomically publishes snapshots/<snapID>/manifest.json followed by manifest.json.
-func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, opts PublishOptions) (*SnapshotManifest, error) {
-	return PublishIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
+// and uploads immutable value_vlog/*.log, leaf_vlog/*.log, and
+// column_assets/**/*.tca files plus snapshots/<snapID>/meta.tar.zst WITHOUT
+// writing snapshots/<snapID>/manifest.json or <prefix>/manifest.json.
+//
+// Callers may stamp consensus watermarks or publish the returned manifest via
+// PublishManifestConditional (CAS-fenced) or PublishManifest (unconditional).
+func StageSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, opts PublishOptions) (*SnapshotManifest, error) {
+	return StageIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
 }
 
-// PublishIncrementalSnapshot runs d.Checkpoint() (when d is non-nil) and then,
-// strictly outside Checkpoint()'s critical section, diffs localDir against prev
-// so unchanged immutable .log/.tca files (matching path, byte size, mtime, and
-// in-process file identity) reuse prev's recorded SHA-256 and ObjectKey without
-// re-hashing or re-uploading. Unchecked reuse assumes the destination retains
-// all objects referenced by prev's versioned manifest; callers targeting
-// destinations that may prune referenced objects independently should pass
-// prev == nil (or PublishSnapshot) or set opts.VerifyPriorObjects = true.
-// Only newly sealed or grown segments/assets are hashed and uploaded (O(delta)),
-// followed by the new metadata archive and manifests.
-func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
+func verifyDBDirMatches(d *treedb.DB, localDir string) error {
+	if d == nil {
+		return nil
+	}
+	dbDir := strings.TrimSpace(d.Dir())
+	if dbDir == "" {
+		return errors.New("objstore: open DB has empty directory")
+	}
+	cleanDBDir := filepath.Clean(dbDir)
+	cleanLocalDir := filepath.Clean(localDir)
+	dbInfo, err := os.Stat(cleanDBDir)
+	if err != nil {
+		return fmt.Errorf("objstore: stat open DB directory %q: %w", cleanDBDir, err)
+	}
+	localInfo, err := os.Stat(cleanLocalDir)
+	if err != nil {
+		return fmt.Errorf("objstore: stat localDir %q: %w", cleanLocalDir, err)
+	}
+	if !os.SameFile(dbInfo, localInfo) {
+		return fmt.Errorf("objstore: localDir %q does not match open DB directory %q", cleanLocalDir, cleanDBDir)
+	}
+	return nil
+}
+
+// StageIncrementalSnapshot runs d.Checkpoint() (when d is non-nil), diffs
+// localDir against prev for O(delta) immutable segment/asset reuse, uploads
+// new content-addressed segments/assets and snapshots/<snapID>/meta.tar.zst,
+// and returns the populated SnapshotManifest WITHOUT writing
+// snapshots/<snapID>/manifest.json or <prefix>/manifest.json.
+func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -572,7 +594,20 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 	if backend == nil {
 		return nil, errors.New("objstore: backend is nil")
 	}
+	authBackend, err := unwrapAuthoritativeBackend(backend)
+	if err != nil {
+		return nil, err
+	}
+	authCond, hasAuthCond := authBackend.(ConditionalBackend)
+	resolvedLocalDir, err := filepath.EvalSymlinks(filepath.Clean(localDir))
+	if err != nil {
+		return nil, fmt.Errorf("objstore: resolve localDir %q: %w", localDir, err)
+	}
+	localDir = resolvedLocalDir
 	if d != nil {
+		if err := verifyDBDirMatches(d, localDir); err != nil {
+			return nil, err
+		}
 		if err := d.Checkpoint(); err != nil {
 			return nil, fmt.Errorf("objstore: checkpoint before publish: %w", err)
 		}
@@ -591,7 +626,7 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 		// its contents (SnapshotID, MetaSHA256, and matching RemoteObjectRefs)
 		// agree with prev. Fall back to normal hashing/uploading otherwise.
 		prevVersionedKey := joinPrefixKey(prefix, "snapshots", prev.SnapshotID, DefaultManifestFileName)
-		rawPrev, getErr := backend.Get(ctx, prevVersionedKey)
+		rawPrev, getErr := authBackend.Get(ctx, prevVersionedKey)
 		if getErr == nil {
 			var dstPrev SnapshotManifest
 			if json.Unmarshal(rawPrev, &dstPrev) == nil &&
@@ -788,7 +823,7 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 				canReuse := true
 				if opts.VerifyPriorObjects {
 					fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
-					meta, statErr := backend.Stat(ctx, fullPrevKey)
+					meta, statErr := authBackend.Stat(ctx, fullPrevKey)
 					if statErr == nil && meta.Size == prevRef.Bytes {
 						prevRef.ETag = meta.ETag
 					} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
@@ -838,16 +873,34 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 
 			// Content-addressed + size deduplication: skip upload when already present.
 			var etag string
-			meta, statErr := backend.Stat(ctx, fullKey)
+			meta, statErr := authBackend.Stat(ctx, fullKey)
 			if statErr == nil && meta.Size == int64(len(raw)) {
 				etag = meta.ETag
 			} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 				return nil, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
+			} else if hasAuthCond {
+				putETag, putErr := authCond.PutIfAbsent(ctx, fullKey, raw, "application/octet-stream")
+				if putErr == nil {
+					etag = putETag
+				} else if errors.Is(putErr, ErrPreconditionFailed) {
+					existing, getErr := authBackend.Get(ctx, fullKey)
+					if getErr != nil {
+						return nil, fmt.Errorf("objstore: verify existing object %q after conflict: %w", fullKey, getErr)
+					}
+					if !bytes.Equal(existing, raw) {
+						return nil, fmt.Errorf("objstore: immutable object %q already exists with different content: %w", fullKey, ErrPreconditionFailed)
+					}
+					if postMeta, err := authBackend.Stat(ctx, fullKey); err == nil {
+						etag = postMeta.ETag
+					}
+				} else {
+					return nil, fmt.Errorf("objstore: upload %q: %w", fullKey, putErr)
+				}
 			} else {
-				if err := backend.Put(ctx, fullKey, raw, "application/octet-stream"); err != nil {
+				if err := authBackend.Put(ctx, fullKey, raw, "application/octet-stream"); err != nil {
 					return nil, fmt.Errorf("objstore: upload %q: %w", fullKey, err)
 				}
-				if postMeta, err := backend.Stat(ctx, fullKey); err == nil {
+				if postMeta, err := authBackend.Stat(ctx, fullKey); err == nil {
 					etag = postMeta.ETag
 				}
 			}
@@ -910,7 +963,7 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 				}
 				if opts.VerifyPriorObjects {
 					fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
-					meta, statErr := backend.Stat(ctx, fullPrevKey)
+					meta, statErr := authBackend.Stat(ctx, fullPrevKey)
 					if statErr != nil {
 						return nil, fmt.Errorf("objstore: verify hybrid remote %s %q: %w", kind, fullPrevKey, statErr)
 					}
@@ -936,8 +989,36 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 
 	metaRelKey := path.Join("snapshots", snapID, "meta.tar.zst")
 	metaFullKey := joinPrefixKey(prefix, metaRelKey)
-	if err := backend.Put(ctx, metaFullKey, metaBytes, "application/zstd"); err != nil {
-		return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, err)
+	if hasAuthCond {
+		if _, putErr := authCond.PutIfAbsent(ctx, metaFullKey, metaBytes, "application/zstd"); putErr != nil {
+			if !errors.Is(putErr, ErrPreconditionFailed) {
+				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, putErr)
+			}
+			existing, getErr := authBackend.Get(ctx, metaFullKey)
+			if getErr != nil {
+				return nil, fmt.Errorf("objstore: verify existing metadata archive %q after conflict: %w", metaFullKey, getErr)
+			}
+			if !bytes.Equal(existing, metaBytes) {
+				return nil, fmt.Errorf("objstore: metadata archive %q already exists with different content: %w", metaFullKey, ErrPreconditionFailed)
+			}
+		}
+	} else {
+		_, statErr := authBackend.Stat(ctx, metaFullKey)
+		if statErr == nil {
+			existing, getErr := authBackend.Get(ctx, metaFullKey)
+			if getErr != nil {
+				return nil, fmt.Errorf("objstore: verify existing metadata archive %q: %w", metaFullKey, getErr)
+			}
+			if !bytes.Equal(existing, metaBytes) {
+				return nil, fmt.Errorf("objstore: metadata archive %q already exists with different content: %w", metaFullKey, ErrPreconditionFailed)
+			}
+		} else if !errors.Is(statErr, ErrNotFound) {
+			return nil, fmt.Errorf("objstore: stat metadata archive %q: %w", metaFullKey, statErr)
+		} else {
+			if err := authBackend.Put(ctx, metaFullKey, metaBytes, "application/zstd"); err != nil {
+				return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, err)
+			}
+		}
 	}
 
 	manifest := &SnapshotManifest{
@@ -956,20 +1037,72 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 		ConsensusIndex:     opts.ConsensusIndex,
 	}
 
-	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("objstore: marshal manifest: %w", err)
+	return manifest, nil
+}
+
+// PublishManifest validates manifest and unconditionally publishes
+// snapshots/<snapID>/manifest.json followed by the pointer <prefix>/manifest.json.
+// For CAS-fenced publication on a ConditionalBackend, use PublishManifestConditional.
+func PublishManifest(ctx context.Context, backend Backend, prefix string, manifest *SnapshotManifest) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	manifestJSON = append(manifestJSON, '\n')
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if backend == nil {
+		return errors.New("objstore: backend is nil")
+	}
+	if err := validateManifest(manifest); err != nil {
+		return err
+	}
+	if err := validateSnapshotID(manifest.SnapshotID); err != nil {
+		return err
+	}
+
+	manifestJSON, err := marshalManifestJSON(manifest)
+	if err != nil {
+		return err
+	}
 
 	// Publish versioned snapshot manifest BEFORE updating the mutable pointer manifest.json.
-	versionedKey := joinPrefixKey(prefix, "snapshots", snapID, DefaultManifestFileName)
+	versionedKey := joinPrefixKey(prefix, "snapshots", manifest.SnapshotID, DefaultManifestFileName)
 	if err := backend.Put(ctx, versionedKey, manifestJSON, "application/json"); err != nil {
-		return nil, fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
+		return fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
 	}
 	pointerKey := joinPrefixKey(prefix, DefaultManifestFileName)
 	if err := backend.Put(ctx, pointerKey, manifestJSON, "application/json"); err != nil {
-		return nil, fmt.Errorf("objstore: upload pointer manifest %q: %w", pointerKey, err)
+		return fmt.Errorf("objstore: upload pointer manifest %q: %w", pointerKey, err)
+	}
+	return nil
+}
+
+// PublishSnapshot checkpoints d (when non-nil), packages the full non-.log /
+// non-.tca metadata tree of localDir into a deterministic .tar.zst archive,
+// uploads immutable value_vlog/*.log, leaf_vlog/*.log, and column_assets/**/*.tca
+// files under content-addressed object keys with Stat+size deduplication, and
+// atomically publishes snapshots/<snapID>/manifest.json followed by manifest.json.
+func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, opts PublishOptions) (*SnapshotManifest, error) {
+	return PublishIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
+}
+
+// PublishIncrementalSnapshot runs d.Checkpoint() (when d is non-nil) and then,
+// strictly outside Checkpoint()'s critical section, diffs localDir against prev
+// so unchanged immutable .log/.tca files (matching path, byte size, mtime, and
+// in-process file identity) reuse prev's recorded SHA-256 and ObjectKey without
+// re-hashing or re-uploading. Unchecked reuse assumes the destination retains
+// all objects referenced by prev's versioned manifest; callers targeting
+// destinations that may prune referenced objects independently should pass
+// prev == nil (or PublishSnapshot) or set opts.VerifyPriorObjects = true.
+// Only newly sealed or grown segments/assets are hashed and uploaded (O(delta)),
+// followed by the new metadata archive and manifests.
+func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
+	manifest, err := StageIncrementalSnapshot(ctx, d, localDir, backend, prefix, prev, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := PublishManifest(ctx, backend, prefix, manifest); err != nil {
+		return nil, err
 	}
 	return manifest, nil
 }
@@ -1079,6 +1212,9 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 			return "", unwrapErr
 		}
 		authAny = unwrapped
+	}
+	if _, ok := authAny.(ConditionalBackend); !ok {
+		return "", fmt.Errorf("objstore: authoritative primary backend does not support ConditionalBackend: %w", errors.ErrUnsupported)
 	}
 	getter, hasGetter := authAny.(interface {
 		Get(context.Context, string) ([]byte, error)

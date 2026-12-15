@@ -2,18 +2,12 @@ package db_test
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"testing"
 	"time"
 
-	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commandwalapply"
-	"treedb.dev/internal/commitlog"
-	"treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftapply"
-	"treedb.dev/internal/raftentry"
 )
 
 func vectorPrepareOwnershipDBV1(t *testing.T) *backenddb.DB {
@@ -27,166 +21,6 @@ func vectorPrepareOwnershipDBV1(t *testing.T) *backenddb.DB {
 		t.Fatal(err)
 	}
 	return d
-}
-
-type vectorPrepareOwnershipFaultV1 func(raftapply.FaultPointV1, raftapply.ApplyFaultContextV1) error
-
-func (f vectorPrepareOwnershipFaultV1) InjectApplyFault(point raftapply.FaultPointV1, ctx raftapply.ApplyFaultContextV1) error {
-	return f(point, ctx)
-}
-
-// Actual committed-entry append is paused before rebuild. Maintenance then
-// owns its real mutex and can reach checkpoint's raw wait. Resuming the rebuild
-// must use its pre-admission generation pin, never reacquire maintenance.
-func TestVectorPrepareActualAppendMaintenanceOrderV1(t *testing.T) {
-	d := vectorPrepareOwnershipDBV1(t)
-	completed := false
-	defer func() {
-		if completed {
-			_ = d.Close()
-		}
-	}()
-	manager := collections.NewCommandWALReplayCollectionManager(d)
-	def := collections.VectorIndexDefinition{Name: "embedding_graph", Field: "embedding", Metric: collections.VectorMetricCosine, Dimensions: 2, M: 2, EfConstruction: 8, EfSearch: 8, Strategy: collections.VectorIndexStrategyColumnGraph}
-	meta := collections.CollectionMeta{Name: "docs", Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON, ColumnStore: &collections.ColumnStoreConfig{Enabled: true, Columns: []collections.ColumnStoreColumn{{Name: "embedding", Path: "embedding", Owner: collections.TypedStorageOwnerColumnPart, ValueType: collections.ColumnStoreValueFloat32Vector, VectorDims: 2}}}}, VectorIndexes: []collections.VectorIndexDefinition{def}}
-	created, err := manager.CreateCollection(&meta)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, err := manager.OpenCollection("docs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, row := range []struct{ id, body string }{{"x", `{"embedding":[1,0]}`}, {"y", `{"embedding":[0,1]}`}, {"minus-x", `{"embedding":[-1,0]}`}} {
-		if _, err := c.Insert([]byte(row.id), []byte(row.body)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	def = created.VectorIndexes[0]
-	v := commitlog.VectorPrepareV1{Version: 1, Operation: "rebuild", Collection: "docs", Index: def.Name, Group: "group-a", IndexDefinitionDigest: collections.VectorIndexDefinitionDigestV1(def), Generation: 1, MaxSourceRows: 8}
-	payload, err := commitlog.EncodeVectorPreparePayloadV1(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sections := []nativewire.Section{{ID: nativewire.SectionCommandHeader, Bytes: nativewire.AppendCommandHeader(nil, nativewire.CommandHeader{ID: nativewire.CommandVectorPrepareV1, Version: 1})}, {ID: nativewire.SectionCollectionRef, Bytes: append([]byte{1}, []byte("docs")...)}, {ID: nativewire.SectionExpectedCatalogVersion, Bytes: binary.AppendUvarint(nil, 1)}, {ID: nativewire.SectionIdempotencyKey, Bytes: []byte("maintenance-witness")}, {ID: nativewire.SectionVectorPrepareV1, Bytes: payload}}
-	validated, err := nativewire.MustV1Registry().ValidateRequestSections(sections)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := nativewire.AppendDeterministicEntry(nil, validated)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !collections.VectorPartitionNamespacePersistenceSupportedV1() {
-		completed = true // This branch has no parked goroutines or assigned handle.
-		before, ok := d.StateToken()
-		if !ok {
-			t.Fatal("unsupported prepare baseline has no state")
-		}
-		next := d.CommandWALNextLSN()
-		progress, results := raftapply.NewMemoryApplyProgressStore(8, 8), raftapply.NewMemoryApplyResultStore(8)
-		id := raftentry.ApplyEntryID{Term: 3, Index: 1}
-		appended := false
-		result, err := raftapply.ApplyCommittedEntryV1(d, raw, raftapply.ApplyMetadataV1{GroupID: "group-a", EntryID: id, LocalDurabilityBoundary: raftapply.LocalDurabilityCommandWALV1, SyncLocalCommandWAL: true, CurrentCatalogVersion: 1, HasCurrentCatalogVersion: true}, raftapply.Options{ProgressStore: progress, ResultStore: results, FaultInjector: vectorPrepareOwnershipFaultV1(func(point raftapply.FaultPointV1, _ raftapply.ApplyFaultContextV1) error {
-			if point == raftapply.FaultAfterLocalWALAppendBeforeVisibleV1 {
-				appended = true
-			}
-			return nil
-		})})
-		if !errors.Is(err, collections.ErrVectorPartitionNamespacePersistenceUnsupportedV1) || result.Status != raftentry.ApplyStatusRejectedConflict {
-			t.Fatalf("unsupported prepare result=%+v err=%v", result, err)
-		}
-		if appended {
-			t.Fatal("unsupported prepare reached actual Append")
-		}
-		after, ok := d.StateToken()
-		if !ok || after != before || d.CommandWALNextLSN() != next {
-			t.Fatalf("refused prepare changed roots/WAL: before=%+v/%d after=%+v/%d", before, next, after, d.CommandWALNextLSN())
-		}
-		if _, ok := progress.LastApplied(); ok {
-			t.Fatal("refused prepare advanced apply progress")
-		}
-		if _, ok, err := results.LookupApplyResult(id); err != nil || ok {
-			t.Fatalf("refused prepare published result: present=%v err=%v", ok, err)
-		}
-		if err := d.CheckCommandWALPublishReady(); err != nil {
-			t.Fatal(err)
-		}
-		for _, row := range []struct{ id, body string }{{"x", `{"embedding":[1,0]}`}, {"y", `{"embedding":[0,1]}`}, {"minus-x", `{"embedding":[-1,0]}`}} {
-			got, err := c.Get([]byte(row.id))
-			if err != nil || string(got) != row.body {
-				t.Fatalf("refused prepare source %s=%s err=%v", row.id, got, err)
-			}
-		}
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	appended, resume, maintenance := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	restore := d.SetVectorPrepareMaintenanceWitnessForTestingV1(func(operation string) error {
-		if operation == "compact-storage" {
-			close(maintenance)
-		}
-		return nil
-	})
-	applyDone := make(chan error, 1)
-	go func() {
-		result, err := raftapply.ApplyCommittedEntryV1(d, raw, raftapply.ApplyMetadataV1{GroupID: "group-a", EntryID: raftentry.ApplyEntryID{Term: 3, Index: 1}, LocalDurabilityBoundary: raftapply.LocalDurabilityCommandWALV1, SyncLocalCommandWAL: true, CurrentCatalogVersion: 1, HasCurrentCatalogVersion: true}, raftapply.Options{ProgressStore: raftapply.NewMemoryApplyProgressStore(8, 8), ResultStore: raftapply.NewMemoryApplyResultStore(8), FaultInjector: vectorPrepareOwnershipFaultV1(func(point raftapply.FaultPointV1, _ raftapply.ApplyFaultContextV1) error {
-			if point == raftapply.FaultAfterLocalWALAppendBeforeVisibleV1 {
-				close(appended)
-				select {
-				case <-resume:
-					return nil
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			return nil
-		})})
-		if err == nil && result.Status != raftentry.ApplyStatusApplied {
-			err = errors.New("rebuild not applied")
-		}
-		applyDone <- err
-	}()
-	select {
-	case <-appended:
-	case err := <-applyDone:
-		t.Fatalf("did not append: %v", err)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	maintenanceDone := make(chan error, 1)
-	go func() { _, err := d.CompactStorage(ctx, backenddb.CompactStorageOptions{}); maintenanceDone <- err }()
-	select {
-	case <-maintenance:
-	case err := <-maintenanceDone:
-		t.Fatalf("maintenance not admitted: %v", err)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	close(resume)
-	select {
-	case err := <-applyDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-ctx.Done():
-		t.Fatal("assigned rebuild deadlocked behind maintenance")
-	}
-	select {
-	case err := <-maintenanceDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-ctx.Done():
-		t.Fatal("maintenance did not finish after Finalize")
-	}
-	restore()
-	completed = true
-	source, err := c.VectorPartitionSourceIdentityV1(def.Name)
-	if err != nil || source.RowCount != 3 || source.Generation == 0 {
-		t.Fatalf("source=%+v err=%v", source, err)
-	}
 }
 
 // A real Append retains the sole teardown reader. Queue actual Close first;

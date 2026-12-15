@@ -13,13 +13,13 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
 )
 
 // Existing Collection methods own one original ConditionalTxn. The callback
@@ -1087,6 +1087,80 @@ func buildNativeCRUDFinalPlanWithRootNames(name, primaryRootName, indexStateRoot
 		// The maintained builder emits deletes before sets. Overlapping old/new
 		// multikey memberships therefore have equal keys whose final set must
 		// remain last when the native writer applies the sorted mutations.
+		slices.SortStableFunc(rows, compareDirectBufferedSecondaryRootEntries)
+	}
+	return plan, nil
+}
+
+// buildNativeBulkInsertFinalPlan constructs the immutable insert plan for
+// prepareNativeBulkInsertPreimageOwned using bounded recycled slices from
+// scratch. Callers guarantee changed is strictly sorted ascending by
+// documentID, every documentID already resides in the batch's immutable
+// idArena (alive through pre.Close()), and every row is a pure insert
+// (document != nil, !hasPrimaryDocument).
+func buildNativeBulkInsertFinalPlan(name, primaryRootName, indexStateRootName string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, stateEntries, roots int, scratch *nativeBulkPreimageScratch) (*directBufferedInsertPlan, error) {
+	if scratch == nil {
+		return buildNativeCRUDFinalPlanWithRootNames(name, primaryRootName, indexStateRootName, opts, runtimes, changed, stateEntries, roots)
+	}
+	primary := scratch.allocPrimaryEntries(len(changed))
+	for i := range changed {
+		c := &changed[i]
+		primary[i] = directBufferedRootEntry{
+			key:   c.documentID,
+			value: c.document,
+			flags: node.FlagInline,
+		}
+	}
+	secondary, _, err := buildDirectBufferedSecondaryRootPlansWithScratch(name, runtimes, changed, nil, scratch)
+	if err != nil {
+		return nil, err
+	}
+	if primaryRootName == "" {
+		primaryRootName = collectionPrimaryRootName(name)
+	}
+	if indexStateRootName == "" {
+		indexStateRootName = collectionIndexStateRootName(name)
+	}
+	plan := &scratch.directPlan
+	*plan = directBufferedInsertPlan{
+		primaryRootName:    primaryRootName,
+		indexStateRootName: indexStateRootName,
+		primaryEntries:     primary,
+		secondaryRootPlans: secondary,
+		indexStateEntries:  scratch.allocIndexStateEntries(stateEntries),
+		rootNames:          scratch.allocRootNames(roots),
+		policies:           scratch.allocPolicies(roots),
+	}
+	plan.rootNames = append(plan.rootNames, plan.primaryRootName)
+	plan.policies = append(plan.policies, opts.dataStoragePolicy)
+	if len(runtimes) > 0 && persistIndexStateForOptions(opts) {
+		for _, item := range changed {
+			if !item.indexStateChanged {
+				continue
+			}
+			entry, err := batchUpdateIndexStateEntry(item, runtimes)
+			if err != nil {
+				return nil, err
+			}
+			plan.indexStateEntries = append(plan.indexStateEntries, entry)
+		}
+		if len(plan.indexStateEntries) > 0 {
+			plan.rootNames = append(plan.rootNames, plan.indexStateRootName)
+			plan.policies = append(plan.policies, opts.indexStateStoragePolicy)
+		}
+	}
+	for _, run := range secondary {
+		plan.rootNames = append(plan.rootNames, run.rootName)
+		plan.policies = append(plan.policies, runtimes[run.runtimeIdx].def.storagePolicy)
+	}
+	for i := range plan.secondaryRootPlans {
+		rows := plan.secondaryRootPlans[i].entries
+		if plan.secondaryRootPlans[i].deletes == 0 {
+			if !directBufferedSecondaryRootEntriesSorted(rows) {
+				sortDirectBufferedSecondaryRootEntriesPureInsert(rows)
+			}
+			continue
+		}
 		slices.SortStableFunc(rows, compareDirectBufferedSecondaryRootEntries)
 	}
 	return plan, nil

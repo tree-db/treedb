@@ -7,9 +7,8 @@ import (
 	"math"
 	"testing"
 
-	"treedb.dev/internal/raftplacement"
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 // Explain is a stable diagnostic envelope, not a serialization of TreeDB
@@ -526,7 +525,7 @@ func TestMongoExplainAdaptiveCompoundWinnerRefreshesSortSatisfaction(t *testing.
 }
 
 func TestMongoExplainClusterRejectsBeforeLocalCollectionObservation(t *testing.T) {
-	server, submitter := newMongoPlacementRouteTestServer(t, raftplacement.PlacementModeRingV1)
+	server, submitter := newMongoPlacementRouteTestServer(t, "ring")
 	lookups := 0
 	server.clusterCollectionLookupHook = func() { lookups++ }
 	resp := serveCommand(t, server, 102, bson.D{

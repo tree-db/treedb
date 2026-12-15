@@ -7,10 +7,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"treedb.dev/collections"
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/collections"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 // Diagnostics deliberately reports only values that this standalone gateway can
@@ -461,6 +461,59 @@ func serverStatusTreeDBMetrics(commandDoc bson.D, droppedCommands, droppedNamesp
 		treedbMetrics = append(treedbMetrics, bson.E{Key: "twoPC", Value: twoPCClusterMetricsToBSON(twoPCProvider.TwoPCMetricsSnapshot())})
 	}
 	return treedbMetrics
+}
+
+// TwoPCCoordinatorStats snapshots durable 2PC coordinator telemetry.
+type TwoPCCoordinatorStats struct {
+	DecisionsRecorded uint64 `json:"decisions_recorded"`
+	CommitDecisions   int    `json:"commit_decisions"`
+	AbortDecisions    int    `json:"abort_decisions"`
+	ResolvedDecisions int    `json:"resolved_decisions"`
+	PendingRecoveries int    `json:"pending_recoveries"`
+	PendingCommits    int    `json:"pending_commits"`
+	PendingAborts     int    `json:"pending_aborts"`
+	SyncPendingCount  int    `json:"sync_pending_count"`
+	Fenced            bool   `json:"fenced"`
+	FencedError       string `json:"fenced_error,omitempty"`
+}
+
+// Shard2PCParticipantStats snapshots per-shard 2PC participant telemetry.
+type Shard2PCParticipantStats struct {
+	GroupID           string `json:"group_id"`
+	PreparedCount     int    `json:"prepared_count"`
+	LockedKeyCount    int    `json:"locked_key_count"`
+	CommittedCount    int    `json:"committed_count"`
+	AbortedCount      int    `json:"aborted_count"`
+	StaleAbortedTotal uint64 `json:"stale_aborted_total"`
+	Fenced            bool   `json:"fenced"`
+	FencedError       string `json:"fenced_error,omitempty"`
+}
+
+// TwoPCRecoveryReaperStats snapshots background 2PC recovery reaper telemetry.
+type TwoPCRecoveryReaperStats struct {
+	Running                bool   `json:"running"`
+	SweepsTotal            uint64 `json:"sweeps_total"`
+	ResolvedTotal          uint64 `json:"resolved_total"`
+	OrphanAbortedTotal     uint64 `json:"orphan_aborted_total"`
+	ErrorsTotal            uint64 `json:"errors_total"`
+	LastSweepUnixNano      int64  `json:"last_sweep_unix_nano"`
+	LastSweepDurationNanos int64  `json:"last_sweep_duration_nanos"`
+	LastError              string `json:"last_error,omitempty"`
+}
+
+// TwoPCClusterMetrics aggregates live 2PC coordinator, per-shard participant,
+// and recovery reaper telemetry for a multi-shard cluster submitter.
+type TwoPCClusterMetrics struct {
+	Coordinator   TwoPCCoordinatorStats      `json:"coordinator"`
+	Participants  []Shard2PCParticipantStats `json:"participants"`
+	Reaper        TwoPCRecoveryReaperStats   `json:"reaper"`
+	ReaperEnabled bool                       `json:"reaper_enabled"`
+}
+
+// ClusterTwoPCMetricsProvider is implemented by multi-shard cluster submitters
+// that expose live 2PC coordinator, participant, and recovery reaper telemetry.
+type ClusterTwoPCMetricsProvider interface {
+	TwoPCMetricsSnapshot() TwoPCClusterMetrics
 }
 
 func twoPCClusterMetricsToBSON(snap TwoPCClusterMetrics) bson.D {

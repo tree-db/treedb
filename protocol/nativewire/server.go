@@ -19,7 +19,6 @@ import (
 	public "treedb.dev/collections/vectorpartition"
 	backenddb "treedb.dev/engine/db"
 	iwire "treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftcluster"
 	"treedb.dev/protocol/documentservice"
 )
 
@@ -78,7 +77,6 @@ const (
 
 // ServerOptions configures a native-wire server.
 type ServerOptions struct {
-	PeerTransport                   *PeerTransportV1
 	Limits                          iwire.Limits
 	MaxFrameSize                    uint64
 	MaxInFlight                     int
@@ -106,7 +104,6 @@ type ServerOptions struct {
 
 // Server serves native-wire control and command frames for TreeDB.
 type Server struct {
-	peerTransport                   *PeerTransportV1
 	limits                          iwire.Limits
 	maxInFlight                     int
 	maxConnections                  int
@@ -415,9 +412,6 @@ func NewServer(opts ServerOptions) *Server {
 	defaultLimits := iwire.DefaultLimits()
 	if limits.MaxFrameSize == 0 {
 		limits.MaxFrameSize = defaultLimits.MaxFrameSize
-		if opts.PeerTransport != nil {
-			limits.MaxFrameSize = peerNativeDefaultFrameV1
-		}
 	}
 	if limits.MaxHeaderLen == 0 {
 		limits.MaxHeaderLen = defaultLimits.MaxHeaderLen
@@ -433,11 +427,6 @@ func NewServer(opts ServerOptions) *Server {
 	}
 	if limits.MaxByteVectorBytes == 0 {
 		limits.MaxByteVectorBytes = defaultLimits.MaxByteVectorBytes
-	}
-	if opts.PeerTransport != nil {
-		limits.MaxByteVectorBytes = min(limits.MaxByteVectorBytes, limits.MaxFrameSize)
-		limits.MaxSectionLen = min(limits.MaxSectionLen, limits.MaxFrameSize)
-		limits.MaxByteVectorItems = min(limits.MaxByteVectorItems, int(max(1, min(uint64(defaultLimits.MaxByteVectorItems), limits.MaxFrameSize/32))))
 	}
 	maxInFlight := opts.MaxInFlight
 	if maxInFlight <= 0 {
@@ -495,7 +484,6 @@ func NewServer(opts ServerOptions) *Server {
 		insertBatchCombineDrainYields = defaultInsertBatchCombineDrainYields
 	}
 	server := &Server{
-		peerTransport:                   opts.PeerTransport,
 		limits:                          limits,
 		maxInFlight:                     maxInFlight,
 		maxConnections:                  maxConnections,
@@ -578,13 +566,6 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if s.peerTransport != nil {
-		var err error
-		conn, err = s.peerTransport.admission.accept(conn, "native")
-		if err != nil {
-			return err
-		}
-	}
 	if !s.registerConn(conn) {
 		_ = conn.Close()
 		return ErrServerClosed
@@ -600,13 +581,6 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 	defer connCancel()
 	if !s.setConnCancel(conn, connCancel) {
 		return ErrServerClosed
-	}
-	if s.peerTransport != nil {
-		var err error
-		conn, err = s.peerTransport.accept(connCtx, conn, "")
-		if err != nil {
-			return err
-		}
 	}
 
 	state := &connState{
@@ -638,22 +612,9 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 				return err
 			}
 		}
-		var work peerWorkLeaseV1
-		var admit func(uint64) error
-		if s.peerTransport != nil {
-			admit = func(uint64) error {
-				if s.limits.MaxFrameSize > 64<<20 {
-					return raftcluster.ErrAdmissionUnavailable
-				}
-				var err error
-				work, err = s.peerTransport.admission.request(connCtx, "native", int64(s.limits.MaxFrameSize)*4, peerRequestIngressV1)
-				return err
-			}
-		}
-		header, body, err := readFrameIntoAdmissionWithHeaderV1(state.reader, s.limits, state.readBody, &state.headerBuf, admit)
+		header, body, err := readFrameIntoAdmissionWithHeaderV1(state.reader, s.limits, state.readBody, &state.headerBuf, nil)
 		if err != nil {
-			work.release()
-			if errors.Is(err, raftcluster.ErrAdmissionUnavailable) {
+			if errors.Is(err, ErrClusterAdmissionUnavailable) {
 				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				_ = s.writeError(conn, header, protocolError(iwire.ErrResourceExhausted, "node request/byte admission unavailable"))
 				return err
@@ -672,13 +633,9 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 			return err
 		}
 		requestCtx := connCtx
-		if work.ctx != nil {
-			requestCtx = work.ctx
-		}
 		state.allowOwnedBody = true
 		state.bodyConsumed = false
 		if state.reader.Buffered() > 0 &&
-			s.peerTransport == nil &&
 			s.clusterSubmitter == nil &&
 			state.hello &&
 			header.Type == iwire.FrameRequest &&
@@ -692,7 +649,6 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 			err = s.handleFrame(requestCtx, conn, state, header, body)
 		}
 		state.allowOwnedBody = false
-		work.release()
 		if err != nil {
 			if state.bodyConsumed {
 				state.readBody = nil
@@ -705,11 +661,7 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 			}
 			return err
 		}
-		if s.peerTransport != nil {
-			state.readBody = nil
-			state.writeBody = retainSmallPayloadScratch(state.writeBody)
-			state.responseBody = retainSmallPayloadScratch(state.responseBody)
-		} else if state.bodyConsumed {
+		if state.bodyConsumed {
 			state.readBody = nil
 		} else if body != nil {
 			state.readBody = body[:0]
@@ -952,7 +904,7 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 				s.counters.incCommandError(iwire.CommandInsertBatch, "insert_batch")
 				return s.writeError(w, header, err)
 			}
-			allowOwned := state != nil && state.allowOwnedBody && s.peerTransport == nil && header.Flags&iwire.FrameFlagCompressed == 0
+			allowOwned := state != nil && state.allowOwnedBody && header.Flags&iwire.FrameFlagCompressed == 0
 			var ownedCap uint64
 			if allowOwned {
 				ownedCap = uint64(cap(body))

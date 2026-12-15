@@ -14,9 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 var (
@@ -1538,81 +1538,10 @@ func (s *Server) executeClusterRoutedDelete(ctx context.Context, provider Cluste
 	return marshalDeleteResponse(deleted)
 }
 
-var _ ClusterMultiShardQueryProvider = (*RaftMultiShardClusterSubmitter)(nil)
-
-// ScanShardDocuments performs a linearizable (ReadIndex-fenced) scan of
-// committed documents in collection on groupID's current leader.
-func (s *RaftMultiShardClusterSubmitter) ScanShardDocuments(ctx context.Context, groupID, collection string, maxDocs int) ([][]byte, bool, error) {
-	g, err := s.group(groupID)
-	if err != nil {
-		return nil, false, err
-	}
-	leader, _, err := g.ResolveLeader(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	if err := waitLeaderReadIndex(ctx, groupID, leader, 0); err != nil {
-		return nil, false, err
-	}
-	if leader.Manager == nil {
-		return nil, false, fmt.Errorf("mongogateway: group %q leader has nil CollectionManager", groupID)
-	}
-	col, err := leader.Manager.OpenCollection(collection)
-	if err != nil {
-		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	records, truncated, err := col.ScanDocuments(maxDocs)
-	if err != nil {
-		return nil, false, err
-	}
-	out := make([][]byte, len(records))
-	for i, rec := range records {
-		out[i] = append([]byte(nil), rec.Document...)
-	}
-	return out, truncated, nil
-}
-
 type clusterShardCollectionOpener interface {
 	openRoutedShardCollection(ctx context.Context, groupID, collection string) (*collections.Collection, error)
 }
 
-func (s *RaftMultiShardClusterSubmitter) openRoutedShardCollection(ctx context.Context, groupID, collection string) (*collections.Collection, error) {
-	g, err := s.group(groupID)
-	if err != nil {
-		return nil, err
-	}
-	leader, _, err := g.ResolveLeader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := waitLeaderReadIndex(ctx, groupID, leader, 0); err != nil {
-		return nil, err
-	}
-	if leader.Manager == nil {
-		return nil, fmt.Errorf("mongogateway: group %q leader has nil CollectionManager", groupID)
-	}
-	return leader.Manager.OpenCollection(collection)
-}
-
 type clusterShardPrepareLockChecker interface {
 	checkRoutedShardPrepareLocks(groupID, collection string, docIDs [][]byte) error
-}
-
-func (s *RaftMultiShardClusterSubmitter) checkRoutedShardPrepareLocks(groupID, collection string, docIDs [][]byte) error {
-	g, err := s.group(groupID)
-	if err != nil {
-		return err
-	}
-	if g.Participant == nil || len(docIDs) == 0 {
-		return nil
-	}
-	release, err := g.Participant.AcquireOrdinaryMutationGuard(collection, docIDs)
-	if err != nil {
-		return err
-	}
-	release()
-	return nil
 }

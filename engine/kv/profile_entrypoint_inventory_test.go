@@ -24,7 +24,7 @@ func TestDurabilityProfilePublicEntrypointInventory(t *testing.T) {
 	want := []string{
 		"AcquireMVCCReadCut", "AcquireSnapshot", "BeginLogicalMVCC", "CanShareNativeJournalCompletion", "CaptureNativeSemanticState", "Checkpoint", "Close", "CommitLogicalMVCC", "CompactIndex", "CompactStorage",
 		"CompactStorageLeafPageLogOwnerClassification", "CompactStoragePlan", "DeferredVectorBuildMaintenance", "Delete",
-		"DeleteRange", "DeleteSync", "DurabilityMode", "EndNativeJournalCompletion", "EstimateMVCCWriteWork", "FragmentationReport", "Get",
+		"DeleteRange", "DeleteSync", "Dir", "DurabilityMode", "EndNativeJournalCompletion", "EstimateMVCCWriteWork", "FragmentationReport", "Get",
 		"GetAppend", "GetMany", "GetManyParallelPlan", "GetManyView", "GetUnsafe",
 		"GetVersioned", "GetVersionedAppend", "Has", "HasMany", "HasPrefixes",
 		"InitConditionalTxn", "InitConditionalTxnWithSnapshot", "Iterator", "KickBackgroundStorageCompaction", "LeafGenerationGC",

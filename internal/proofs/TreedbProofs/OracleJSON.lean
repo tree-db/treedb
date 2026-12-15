@@ -315,6 +315,8 @@ mutual
       Except String (Json × ParserState) := do
     let st := skipWs st
     let (k, st1) ← parseString st
+    if acc.any (fun p => p.1 == k) then
+      throw s!"duplicate JSON object key '{k}'"
     let st2 := skipWs st1
     match peek? st2 with
     | some ':' =>

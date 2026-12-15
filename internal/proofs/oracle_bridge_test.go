@@ -622,6 +622,28 @@ end TreeDBProofs
 		t.Fatalf("expected contract guard to accept valid mutation test TestSampleDiff: %v", err)
 	}
 
+	// 12g. Leading _root_. must resolve from the root namespace, ignoring enclosing namespaces.
+	leanRootQualified := `namespace A
+theorem _root_.TreeDBProofs.sample : True := trivial
+#print axioms _root_.TreeDBProofs.sample
+end A
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanRootQualified), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rootGood := validContract
+	rootGood.Theorems = []string{"TreeDBProofs.sample"}
+	writeContract(rootGood)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to accept _root_.TreeDBProofs.sample as TreeDBProofs.sample: %v", err)
+	}
+	rootBad := validContract
+	rootBad.Theorems = []string{"A.TreeDBProofs.sample"}
+	writeContract(rootBad)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject A.TreeDBProofs.sample for _root_-qualified theorem")
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",
@@ -814,6 +836,50 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	if !capMissingLive.fatalCalled {
 		t.Fatalf("expected CheckOrUpdateVectorsAt to reject missing 'expected' field in live-Lean mode")
 	}
+
+	// 6. Duplicate JSON object keys must be rejected in both update and verification modes.
+	dupSeeds := []GoldenVector{
+		{
+			Name:  "dup_key_seed",
+			Op:    "echo",
+			Input: json.RawMessage(`{"n":1,"n":2}`),
+		},
+	}
+	t.Setenv(EnvUpdateLeanVectors, "1")
+	capDupUpdate := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capDupUpdate, client, vecPath, "ping", dupSeeds)
+	}()
+	if !capDupUpdate.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to reject duplicate JSON object keys in update mode")
+	}
+
+	t.Setenv(EnvUpdateLeanVectors, "")
+	rawDupVerify := `{"domain":"ping","vectors":[{"name":"ping_basic","op":"","input":{"n":1,"n":2},"expected":{"lean_version":"4.22.0-rc2","protocol":"treedb-lean-oracle/v1"}}]}`
+	if err := os.WriteFile(vecPath, []byte(rawDupVerify), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	capDupVerify := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capDupVerify, client, vecPath, "ping", nil)
+	}()
+	if !capDupVerify.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to reject duplicate JSON object keys in verification mode")
+	}
 }
 
 func TestProofsNonTestFilesStdlibOnly(t *testing.T) {
@@ -941,6 +1007,15 @@ func TestOracleJSONSurrogatePairsAndRFC8259Numbers(t *testing.T) {
 	}
 	if _, err := client.Ping(); err != nil {
 		t.Fatalf("Ping failed after deeply nested JSON rejection: %v", err)
+	}
+
+	// 6. Duplicate JSON object keys must be rejected by OracleJSON.lean as well.
+	dupResp, err := client.sendRawLine([]byte(`{"id":108,"domain":"ping","op":"echo","payload":{"n":1,"n":2}}`))
+	if err != nil {
+		t.Fatalf("duplicate key transport failed: %v", err)
+	}
+	if dupResp.OK || !strings.Contains(dupResp.Error, "duplicate") {
+		t.Fatalf("expected ok=false with duplicate key error, got %+v", dupResp)
 	}
 }
 

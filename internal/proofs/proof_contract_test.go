@@ -491,7 +491,9 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 				continue
 			}
 			name := m[2]
-			if len(nsComps) > 0 {
+			if rootName, isRoot := strings.CutPrefix(name, "_root_."); isRoot {
+				declared[rootName] = true
+			} else if len(nsComps) > 0 {
 				declared[strings.Join(nsComps, ".")+"."+name] = true
 			} else {
 				declared[name] = true
@@ -501,6 +503,10 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 		pendingPrivate = false
 		if m := reLeanPrintAxioms.FindStringSubmatch(line); m != nil {
 			name := m[1]
+			if rootName, isRoot := strings.CutPrefix(name, "_root_."); isRoot {
+				audited[rootName] = true
+				continue
+			}
 			matched := false
 			for k := len(nsComps); k >= 1; k-- {
 				cand := strings.Join(nsComps[:k], ".") + "." + name

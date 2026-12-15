@@ -469,13 +469,13 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 		}
 		updated := make([]GoldenVector, 0, len(seedVectors))
 		for _, v := range seedVectors {
-			got, err := client.CallRaw(domain, v.Op, v.Input)
-			if err != nil {
-				t.Fatalf("update vector %q (domain=%s op=%s): %v", v.Name, domain, v.Op, err)
-			}
 			canonIn, err := canonicalJSON(v.Input)
 			if err != nil {
 				t.Fatalf("canonicalize input for vector %q: %v", v.Name, err)
+			}
+			got, err := client.CallRaw(domain, v.Op, canonIn)
+			if err != nil {
+				t.Fatalf("update vector %q (domain=%s op=%s): %v", v.Name, domain, v.Op, err)
 			}
 			canonOut, err := canonicalJSON(got)
 			if err != nil {
@@ -521,6 +521,12 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 	for _, v := range fileData.Vectors {
 		if len(bytes.TrimSpace(v.Expected)) == 0 {
 			t.Fatalf("golden vector %q in %q is missing required 'expected' field", v.Name, path)
+		}
+		if _, err := canonicalJSON(v.Input); err != nil {
+			t.Fatalf("invalid golden vector input for %q in %q: %v", v.Name, path, err)
+		}
+		if _, err := canonicalJSON(v.Expected); err != nil {
+			t.Fatalf("invalid golden vector expected output for %q in %q: %v", v.Name, path, err)
 		}
 	}
 
@@ -579,10 +585,16 @@ func canonicalJSON(raw []byte) (json.RawMessage, error) {
 	if len(trimmed) == 0 {
 		return json.RawMessage("null"), nil
 	}
-	var v any
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil {
+	v, err := decodeJSONValueNoDupKeys(dec)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("trailing tokens after JSON value")
+		}
 		return nil, err
 	}
 	b, err := json.Marshal(v)
@@ -590,4 +602,64 @@ func canonicalJSON(raw []byte) (json.RawMessage, error) {
 		return nil, err
 	}
 	return json.RawMessage(b), nil
+}
+
+func decodeJSONValueNoDupKeys(dec *json.Decoder) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := make(map[string]any)
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil, fmt.Errorf("expected string object key, got %T", keyTok)
+			}
+			if _, exists := obj[key]; exists {
+				return nil, fmt.Errorf("duplicate JSON object key %q", key)
+			}
+			val, err := decodeJSONValueNoDupKeys(dec)
+			if err != nil {
+				return nil, err
+			}
+			obj[key] = val
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if endTok != json.Delim('}') {
+			return nil, fmt.Errorf("expected '}' closing object, got %v", endTok)
+		}
+		return obj, nil
+	case '[':
+		arr := make([]any, 0)
+		for dec.More() {
+			elem, err := decodeJSONValueNoDupKeys(dec)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, elem)
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if endTok != json.Delim(']') {
+			return nil, fmt.Errorf("expected ']' closing array, got %v", endTok)
+		}
+		return arr, nil
+	default:
+		return nil, fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
 }

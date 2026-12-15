@@ -2567,6 +2567,11 @@ func releaseGlobalIntDistinctChunk(c *globalIntDistinctChunk) {
 	}
 }
 
+// globalIntDistinctDisableCoalesce is an internal test/benchmark-only toggle
+// used by A/B microbenchmarks to disable 2-slot recent-value coalescing in
+// execColumnarGlobalInt64CountDistinct.
+var globalIntDistinctDisableCoalesce atomic.Bool
+
 func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinctTightMem(
 	ctx context.Context,
 	colSlot int,
@@ -2589,6 +2594,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinctTightMem(
 		shardHeld   = make([]int64, numShards)
 	)
 	shardMask := uint64(numShards - 1)
+	coalesce := !globalIntDistinctDisableCoalesce.Load()
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		SkipStringDictMaterialization: true,
@@ -2624,6 +2630,8 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinctTightMem(
 		valid := col.Valid
 		missing := col.Missing
 		var single [1]int64
+		hasPrev := false
+		var prev0, prev1 int64
 		for r := 0; r < batch.Rows; r++ {
 			if vis != nil && !vis[r] {
 				continue
@@ -2632,6 +2640,19 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinctTightMem(
 				continue
 			}
 			v := vals[r]
+			if coalesce {
+				if hasPrev {
+					if v == prev0 || v == prev1 {
+						continue
+					}
+					prev1 = prev0
+					prev0 = v
+				} else {
+					prev0 = v
+					prev1 = v
+					hasPrev = true
+				}
+			}
 			s := (fmix64(uint64(v)) >> 56) & shardMask
 			single[0] = v
 			shardMu[s].Lock()
@@ -2919,6 +2940,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 
 	// Phase 1: Parallel lock-free scan & radix scatter into 512 partitions via
 	// per-worker L1/TLB-resident staging buffers and pooled []int64 chunks.
+	coalesce := !globalIntDistinctDisableCoalesce.Load()
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:                       workers,
 		SkipStringDictMaterialization: true,
@@ -2975,41 +2997,116 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 		missing := col.Missing
 
 		if vis == nil && valid == nil && missing == nil {
-			for _, v := range vals {
-				p := fmix64(uint64(v)) >> globalIntDistinctPartShift
-				n := stageLen[p]
-				base := int(p) << stageShift
-				stage[base+int(n)] = v
-				n++
-				if int(n) == stageCap {
-					if err := flushStageToChunk(ws, p, stage[base:base+stageCap]); err != nil {
-						return err
+			if coalesce {
+				v0 := vals[0]
+				prev0, prev1 := v0, v0
+				{
+					p := fmix64(uint64(v0)) >> globalIntDistinctPartShift
+					n := stageLen[p]
+					base := int(p) << stageShift
+					stage[base+int(n)] = v0
+					n++
+					if int(n) == stageCap {
+						if err := flushStageToChunk(ws, p, stage[base:base+stageCap]); err != nil {
+							return err
+						}
+						n = 0
 					}
-					n = 0
+					stageLen[p] = n
 				}
-				stageLen[p] = n
+				for _, v := range vals[1:] {
+					if v == prev0 || v == prev1 {
+						continue
+					}
+					prev1 = prev0
+					prev0 = v
+					p := fmix64(uint64(v)) >> globalIntDistinctPartShift
+					n := stageLen[p]
+					base := int(p) << stageShift
+					stage[base+int(n)] = v
+					n++
+					if int(n) == stageCap {
+						if err := flushStageToChunk(ws, p, stage[base:base+stageCap]); err != nil {
+							return err
+						}
+						n = 0
+					}
+					stageLen[p] = n
+				}
+			} else {
+				for _, v := range vals {
+					p := fmix64(uint64(v)) >> globalIntDistinctPartShift
+					n := stageLen[p]
+					base := int(p) << stageShift
+					stage[base+int(n)] = v
+					n++
+					if int(n) == stageCap {
+						if err := flushStageToChunk(ws, p, stage[base:base+stageCap]); err != nil {
+							return err
+						}
+						n = 0
+					}
+					stageLen[p] = n
+				}
 			}
 		} else {
-			for r := 0; r < batch.Rows; r++ {
-				if vis != nil && !vis[r] {
-					continue
-				}
-				if (valid != nil && !valid[r]) || (missing != nil && missing[r]) {
-					continue
-				}
-				v := vals[r]
-				p := fmix64(uint64(v)) >> globalIntDistinctPartShift
-				n := stageLen[p]
-				base := int(p) << stageShift
-				stage[base+int(n)] = v
-				n++
-				if int(n) == stageCap {
-					if err := flushStageToChunk(ws, p, stage[base:base+stageCap]); err != nil {
-						return err
+			if coalesce {
+				hasPrev := false
+				var prev0, prev1 int64
+				for r := 0; r < batch.Rows; r++ {
+					if vis != nil && !vis[r] {
+						continue
 					}
-					n = 0
+					if (valid != nil && !valid[r]) || (missing != nil && missing[r]) {
+						continue
+					}
+					v := vals[r]
+					if hasPrev {
+						if v == prev0 || v == prev1 {
+							continue
+						}
+						prev1 = prev0
+						prev0 = v
+					} else {
+						prev0 = v
+						prev1 = v
+						hasPrev = true
+					}
+					p := fmix64(uint64(v)) >> globalIntDistinctPartShift
+					n := stageLen[p]
+					base := int(p) << stageShift
+					stage[base+int(n)] = v
+					n++
+					if int(n) == stageCap {
+						if err := flushStageToChunk(ws, p, stage[base:base+stageCap]); err != nil {
+							return err
+						}
+						n = 0
+					}
+					stageLen[p] = n
 				}
-				stageLen[p] = n
+			} else {
+				for r := 0; r < batch.Rows; r++ {
+					if vis != nil && !vis[r] {
+						continue
+					}
+					if (valid != nil && !valid[r]) || (missing != nil && missing[r]) {
+						continue
+					}
+					v := vals[r]
+					p := fmix64(uint64(v)) >> globalIntDistinctPartShift
+					n := stageLen[p]
+					base := int(p) << stageShift
+					stage[base+int(n)] = v
+					n++
+					if int(n) == stageCap {
+						if err := flushStageToChunk(ws, p, stage[base:base+stageCap]); err != nil {
+							return err
+						}
+						n = 0
+					}
+					stageLen[p] = n
+				}
 			}
 		}
 		return nil

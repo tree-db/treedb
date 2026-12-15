@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -82,14 +83,32 @@ func TestCOWPublicSemanticDestructorAndNotificationCloseGuard(t *testing.T) {
 			name = "original-unlink-failure"
 		}
 		t.Run(name, func(t *testing.T) {
-			var database *DB
+			dir := t.TempDir()
+			if runtime.GOOS != "windows" {
+				// Go's t.TempDir creates per-test subdirs under the process umask;
+				// under Linux default umask 0002 the subdir is 0775 (group-writable),
+				// causing Open's warnInsecureDir to fire NotifyError before database
+				// is assigned, filling the 1-buffered notified channel and deadlocking
+				// the subsequent cleanup-failure NotifyError callback.
+				if err := os.Chmod(dir, 0o700); err != nil {
+					t.Fatalf("chmod temp dir: %v", err)
+				}
+			}
+			var databasePtr atomic.Pointer[DB]
 			notified := make(chan error, 1)
-			database, _, blocked := cowPublicContractOpen(t, ProfileNoWALFast, func(opts *Options) {
+			database, _, blocked := cowPublicContractOpenAt(t, ProfileNoWALFast, dir, func(opts *Options) {
 				opts.BackgroundCheckpointInterval = -1
 				opts.BackgroundCheckpointIdleDuration = -1
 				opts.DisableBackgroundPrune = true
-				opts.NotifyError = func(error) { notified <- database.Close() }
+				opts.NotifyError = func(error) {
+					db := databasePtr.Load()
+					if db == nil {
+						return
+					}
+					notified <- db.Close()
+				}
 			})
+			databasePtr.Store(database)
 			cache, backend := database.cached, database.backend
 			capture, err := database.CaptureNativeSemanticState()
 			if err != nil {

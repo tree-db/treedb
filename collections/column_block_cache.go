@@ -713,6 +713,117 @@ func countValidUTF8RunesSWAR(b []byte) int {
 	return n - cont
 }
 
+// validateAndCountUTF8Runes validates that b is valid UTF-8 and returns its
+// exact rune count in a single pass. Pure-ASCII prefixes/entries (the common
+// case for URL/Referer dictionaries) are accepted via 32-byte and 8-byte SWAR
+// high-bit checks without any POPCNT or utf8.DecodeRune calls.
+func validateAndCountUTF8Runes(b []byte) (int, bool) {
+	const hiBit = uint64(0x8080808080808080)
+	n := len(b)
+	i := 0
+	for i+32 <= n {
+		w := binary.LittleEndian.Uint64(b[i:i+8]) |
+			binary.LittleEndian.Uint64(b[i+8:i+16]) |
+			binary.LittleEndian.Uint64(b[i+16:i+24]) |
+			binary.LittleEndian.Uint64(b[i+24:i+32])
+		if w&hiBit != 0 {
+			break
+		}
+		i += 32
+	}
+	for i+8 <= n {
+		if binary.LittleEndian.Uint64(b[i:i+8])&hiBit != 0 {
+			break
+		}
+		i += 8
+	}
+	for i < n && b[i] < utf8.RuneSelf {
+		i++
+	}
+	if i == n {
+		return n, true
+	}
+	return validateAndCountUTF8RunesSlow(b, i)
+}
+
+func validateAndCountUTF8RunesSlow(b []byte, i int) (int, bool) {
+	const hiBit = uint64(0x8080808080808080)
+	n := len(b)
+	runes := i
+	for i < n {
+		c := b[i]
+		if c < utf8.RuneSelf {
+			if i+8 <= n && binary.LittleEndian.Uint64(b[i:i+8])&hiBit == 0 {
+				i += 8
+				runes += 8
+				continue
+			}
+			i++
+			runes++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			return 0, false
+		}
+		i += size
+		runes++
+	}
+	return runes, true
+}
+
+// computeAndValidateDictRuneLensFlatInto validates UTF-8 and computes per-entry
+// rune lengths for a flat (arena, offsets) dictionary in a single pass.
+// Returns (nil, false) if offsets are malformed or any entry contains invalid UTF-8.
+func computeAndValidateDictRuneLensFlatInto(arena []byte, offsets []uint32, dst []uint32) ([]uint32, bool) {
+	if len(offsets) <= 1 {
+		_, valid := columnBlockBytesAllASCIIAndValidUTF8(arena)
+		return nil, valid
+	}
+	n := len(offsets) - 1
+	arenaLen := uint64(len(arena))
+	offs := offsets[:n+1]
+	_ = offs[n]
+	start := offs[0]
+	if uint64(start) > arenaLen || uint64(offs[n]) > arenaLen || start > offs[n] {
+		return nil, false
+	}
+	if cap(dst) < n {
+		dst = make([]uint32, n)
+	} else {
+		dst = dst[:n]
+	}
+	_ = dst[n-1]
+	if len(arena) == 0 {
+		for code := 0; code < n; code++ {
+			end := offs[code+1]
+			if start > end || uint64(end) > arenaLen {
+				return nil, false
+			}
+			dst[code] = 0
+			start = end
+		}
+		return dst, true
+	}
+	for code := 0; code < n; code++ {
+		end := offs[code+1]
+		if start > end || uint64(end) > arenaLen {
+			return nil, false
+		}
+		if start < end {
+			runes, ok := validateAndCountUTF8Runes(arena[start:end])
+			if !ok {
+				return nil, false
+			}
+			dst[code] = uint32(runes)
+		} else {
+			dst[code] = 0
+		}
+		start = end
+	}
+	return dst, true
+}
+
 func computeDictRuneLensFlatInto(arena []byte, offsets []uint32, dst []uint32) []uint32 {
 	if len(offsets) <= 1 {
 		return nil
@@ -744,11 +855,24 @@ func computeDictRuneLensFlatInto(arena []byte, offsets []uint32, dst []uint32) [
 }
 
 func (d *columnBlockCachedDict) computeRuneLens() []uint32 {
-	if d == nil || d.allASCII || !d.ensureValidUTF8() {
+	if d == nil || d.allASCII {
+		return nil
+	}
+	state := d.validUTF8.Load()
+	if state == columnBlockDictUTF8Invalid {
 		return nil
 	}
 	if len(d.dictOffsets) > 1 {
-		lens := computeDictRuneLensFlatInto(d.dictArena, d.dictOffsets, nil)
+		lens, valid := computeAndValidateDictRuneLensFlatInto(d.dictArena, d.dictOffsets, nil)
+		if !valid {
+			if state == columnBlockDictUTF8Unknown {
+				d.validUTF8.Store(columnBlockDictUTF8Invalid)
+			}
+			return nil
+		}
+		if state == columnBlockDictUTF8Unknown {
+			d.validUTF8.Store(columnBlockDictUTF8Valid)
+		}
 		if len(lens) == 0 {
 			return nil
 		}
@@ -756,30 +880,55 @@ func (d *columnBlockCachedDict) computeRuneLens() []uint32 {
 	}
 	if len(d.dictOffsets64) > 1 {
 		n := len(d.dictOffsets64) - 1
-		lens := make([]uint32, n)
-		if len(d.dictArena) == 0 {
-			return lens
-		}
+		arenaLen := uint64(len(d.dictArena))
 		offs := d.dictOffsets64[:n+1]
 		start := offs[0]
+		if start > arenaLen || offs[n] > arenaLen || start > offs[n] {
+			if state == columnBlockDictUTF8Unknown {
+				d.validUTF8.Store(columnBlockDictUTF8Invalid)
+			}
+			return nil
+		}
+		lens := make([]uint32, n)
 		for code := 0; code < n; code++ {
 			end := offs[code+1]
+			if start > end || end > arenaLen {
+				if state == columnBlockDictUTF8Unknown {
+					d.validUTF8.Store(columnBlockDictUTF8Invalid)
+				}
+				return nil
+			}
 			if start < end {
-				r := countValidUTF8RunesSWAR(d.dictArena[start:end])
+				r, ok := validateAndCountUTF8Runes(d.dictArena[start:end])
+				if !ok {
+					if state == columnBlockDictUTF8Unknown {
+						d.validUTF8.Store(columnBlockDictUTF8Invalid)
+					}
+					return nil
+				}
 				if uint64(r) > math.MaxUint32 {
+					if state == columnBlockDictUTF8Unknown {
+						d.validUTF8.Store(columnBlockDictUTF8Valid)
+					}
 					return nil
 				}
 				lens[code] = uint32(r)
 			}
 			start = end
 		}
+		if state == columnBlockDictUTF8Unknown {
+			d.validUTF8.Store(columnBlockDictUTF8Valid)
+		}
 		return lens
+	}
+	if state == columnBlockDictUTF8Unknown {
+		d.ensureValidUTF8()
 	}
 	return nil
 }
 
 func (d *columnBlockCachedDict) getOrBuildRuneLensUncached() []uint32 {
-	if d == nil || d.allASCII || !d.ensureValidUTF8() {
+	if d == nil || d.allASCII || d.validUTF8.Load() == columnBlockDictUTF8Invalid {
 		return nil
 	}
 	if p := d.runeLens.Load(); p != nil {
@@ -2318,7 +2467,7 @@ func (c *columnBlockCache) getOrBuildDictRuneLensCompact(
 	colID uint32,
 	d *columnBlockCachedDict,
 ) []uint32 {
-	if d == nil || d.allASCII || !d.ensureValidUTF8() {
+	if d == nil || d.allASCII || d.validUTF8.Load() == columnBlockDictUTF8Invalid {
 		return nil
 	}
 	if p := d.runeLens.Load(); p != nil {

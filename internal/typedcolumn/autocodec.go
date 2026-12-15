@@ -68,8 +68,18 @@ const (
 	// the raw block by at least 5% before replacing Raw.
 	DefaultAutoCodecMinSavingsRatio = 0.05
 	// DefaultAutoCodecBalancedZSTDExtraSavingsRatio requires ZSTD to beat MinLZ
-	// by at least 12% under AutoCodecBalanced.
+	// by at least 12% under AutoCodecBalanced on regular blocks.
 	DefaultAutoCodecBalancedZSTDExtraSavingsRatio = 0.12
+	// DefaultAutoCodecBalancedLargeBlockBytes is the raw payload size threshold
+	// at which AutoCodecBalanced raises the ZSTD upgrade bar to
+	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio so large blocks
+	// (such as multi-hundred-KiB / multi-MiB string dictionaries) prefer MinLZ
+	// SIMD decode throughput over ZSTD unless ZSTD saves >= 25% more space.
+	DefaultAutoCodecBalancedLargeBlockBytes = 256 << 10
+	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio requires ZSTD to
+	// beat MinLZ by at least 25% on large blocks (>= 256 KiB) under
+	// AutoCodecBalanced when ZSTDExtraSavingsRatio is not explicitly overridden.
+	DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio = 0.25
 	// DefaultAutoCodecSpeedZSTDExtraSavingsRatio requires ZSTD to beat MinLZ by
 	// at least 25% under AutoCodecSpeed.
 	DefaultAutoCodecSpeedZSTDExtraSavingsRatio = 0.25
@@ -100,6 +110,7 @@ type normalizedAutoCodecOptions struct {
 	minCompressBytes      int
 	minSavingsRatio       float64
 	zstdExtraSavingsRatio float64
+	zstdExtraExplicit     bool
 	maxDecodeBytes        int
 }
 
@@ -142,7 +153,8 @@ func normalizeAutoCodecOptions(opts AutoCodecOptions) (normalizedAutoCodecOption
 	if math.IsNaN(extraSavings) || math.IsInf(extraSavings, 0) || extraSavings < 0 || extraSavings >= 1 {
 		return normalizedAutoCodecOptions{}, fmt.Errorf("typedcolumn: autocodec zstd_extra_savings_ratio=%v must be in [0, 1)", extraSavings)
 	}
-	if extraSavings == 0 {
+	zstdExtraExplicit := extraSavings != 0
+	if !zstdExtraExplicit {
 		extraSavings = defaultExtra
 	}
 
@@ -159,6 +171,7 @@ func normalizeAutoCodecOptions(opts AutoCodecOptions) (normalizedAutoCodecOption
 		minCompressBytes:      minBytes,
 		minSavingsRatio:       minSavings,
 		zstdExtraSavingsRatio: extraSavings,
+		zstdExtraExplicit:     zstdExtraExplicit,
 		maxDecodeBytes:        maxDecode,
 	}, nil
 }
@@ -352,7 +365,11 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 			putAutoCodecZstdEncoder(density, zstdEnc)
 
 			zstdLen := len(zstdOut)
-			if autoCodecMeetsSavings(zstdLen, minlzLen, cfg.zstdExtraSavingsRatio) &&
+			extraSavings := cfg.zstdExtraSavingsRatio
+			if cfg.profile == AutoCodecBalanced && !cfg.zstdExtraExplicit && len(raw) >= DefaultAutoCodecBalancedLargeBlockBytes {
+				extraSavings = DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio
+			}
+			if autoCodecMeetsSavings(zstdLen, minlzLen, extraSavings) &&
 				autoCodecMeetsSavings(zstdLen, len(raw), cfg.minSavingsRatio) {
 				out := append(minlzBuf[:0], zstdOut...)
 				putAutoCodecScratch(scratch)

@@ -471,9 +471,11 @@ func (p *FramePreparer) prepareBlockFrameBody(dst []byte, records []Record, offs
 		if encodeErr == nil {
 			frameCodec = BlockCodecZSTDByteSplit4
 		} else {
+			p.blockScratch = ensureBlockEncodeScratch(p.blockScratch, p.blockCodec, len(payload))
 			encoded, encodeErr = encodeBlockPayloadWithScratch(p.blockCodec, payload, p.blockScratch[:0], &p.blockCodecScratch)
 		}
 	} else {
+		p.blockScratch = ensureBlockEncodeScratch(p.blockScratch, p.blockCodec, len(payload))
 		encoded, encodeErr = encodeBlockPayloadWithScratch(p.blockCodec, payload, p.blockScratch[:0], &p.blockCodecScratch)
 	}
 	encodeNs := p.sampleEncodeEnd(encodeStart, rawPayloadBytes, len(records))

@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/tree-db/compress/zstd"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
@@ -23,7 +24,6 @@ import (
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/stableio"
-	"treedb.dev/engine/page"
 )
 
 const valuelogWritebackStrideBytes = 2 << 20
@@ -2767,6 +2767,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 		if encodeErr == nil {
 			frameCodec = BlockCodecZSTDByteSplit4
 		} else {
+			w.blockScratch = ensureBlockEncodeScratch(w.blockScratch, w.blockCodec, len(payload))
 			encoded, encodeErr = encodeBlockPayloadWithScratch(w.blockCodec, payload, w.blockScratch[:0], &w.blockCodecScratch)
 		}
 	} else if useNoCopyParts {
@@ -2803,6 +2804,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 			}
 		}
 	} else {
+		w.blockScratch = ensureBlockEncodeScratch(w.blockScratch, w.blockCodec, len(payload))
 		encoded, encodeErr = encodeBlockPayloadWithScratch(w.blockCodec, payload, w.blockScratch[:0], &w.blockCodecScratch)
 	}
 	encodeNs := w.sampleEncodeEnd(encodeStart, rawPayloadBytes, k)

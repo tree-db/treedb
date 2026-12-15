@@ -4,29 +4,86 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tree-db/compress/zstd"
 )
 
 var (
-	byteSplit4ZstdEncoderPool   sync.Pool
-	byteSplit4DecodeScratchPool sync.Pool
+	byteSplit4ZstdEncoderPool       sync.Pool
+	byteSplit4DecodeScratchPool     sync.Pool
+	byteSplit4DecodeScratchStrongMu sync.Mutex
+	byteSplit4DecodeScratchStrong   []*[]byte
+	byteSplit4DecodeScratchStrongB  atomic.Int64
 )
 
-const byteSplit4DecodeScratchMaxCap = 256 << 10
+const (
+	byteSplit4DecodeScratchMaxCap         = 256 << 10
+	byteSplit4DecodeScratchMinClassCap    = 4 << 10
+	byteSplit4DecodeScratchStrongMaxBytes = 2 << 20
+)
+
+func byteSplit4DecodeScratchAllocCap(minCap int) int {
+	if minCap <= 0 || minCap > byteSplit4DecodeScratchMaxCap {
+		return minCap
+	}
+	if minCap < byteSplit4DecodeScratchMinClassCap {
+		return byteSplit4DecodeScratchMinClassCap
+	}
+	pow2 := 1 << bits.Len(uint(minCap-1))
+	if pow2 > byteSplit4DecodeScratchMaxCap {
+		return byteSplit4DecodeScratchMaxCap
+	}
+	return pow2
+}
 
 func getByteSplit4DecodeScratch(minCap int) (*[]byte, []byte) {
 	if minCap <= byteSplit4DecodeScratchMaxCap {
+		if byteSplit4DecodeScratchStrongB.Load() > 0 {
+			byteSplit4DecodeScratchStrongMu.Lock()
+			best := -1
+			bestCap := 0
+			for i := len(byteSplit4DecodeScratchStrong) - 1; i >= 0; i-- {
+				c := cap(*byteSplit4DecodeScratchStrong[i])
+				if c < minCap {
+					continue
+				}
+				if best < 0 || c < bestCap {
+					best = i
+					bestCap = c
+					if c == minCap {
+						break
+					}
+				}
+			}
+			if best >= 0 {
+				bp := byteSplit4DecodeScratchStrong[best]
+				last := len(byteSplit4DecodeScratchStrong) - 1
+				byteSplit4DecodeScratchStrong[best] = byteSplit4DecodeScratchStrong[last]
+				byteSplit4DecodeScratchStrong[last] = nil
+				byteSplit4DecodeScratchStrong = byteSplit4DecodeScratchStrong[:last]
+				sz := int64(cap(*bp))
+				if cur := byteSplit4DecodeScratchStrongB.Load(); cur >= sz {
+					byteSplit4DecodeScratchStrongB.Store(cur - sz)
+				} else {
+					byteSplit4DecodeScratchStrongB.Store(0)
+				}
+				byteSplit4DecodeScratchStrongMu.Unlock()
+				return bp, (*bp)[:0]
+			}
+			byteSplit4DecodeScratchStrongMu.Unlock()
+		}
+		allocCap := byteSplit4DecodeScratchAllocCap(minCap)
 		if v := byteSplit4DecodeScratchPool.Get(); v != nil {
 			if bp, ok := v.(*[]byte); ok && bp != nil {
 				buf := *bp
 				if cap(buf) < minCap {
-					buf = make([]byte, 0, minCap)
+					buf = make([]byte, 0, allocCap)
 				}
 				return bp, buf[:0]
 			}
 		}
-		buf := make([]byte, 0, minCap)
+		buf := make([]byte, 0, allocCap)
 		bp := &buf
 		return bp, buf
 	}
@@ -34,11 +91,49 @@ func getByteSplit4DecodeScratch(minCap int) (*[]byte, []byte) {
 }
 
 func putByteSplit4DecodeScratchPtr(bp *[]byte, buf *[]byte) {
-	if bp == nil || buf == nil || cap(*buf) > byteSplit4DecodeScratchMaxCap {
+	if bp == nil || buf == nil || cap(*buf) == 0 || cap(*buf) > byteSplit4DecodeScratchMaxCap {
 		return
 	}
 	*bp = (*buf)[:0]
+	sz := int64(cap(*buf))
+	if sz > 0 && sz <= byteSplit4DecodeScratchStrongMaxBytes {
+		byteSplit4DecodeScratchStrongMu.Lock()
+		cur := byteSplit4DecodeScratchStrongB.Load()
+		if cur+sz <= byteSplit4DecodeScratchStrongMaxBytes {
+			byteSplit4DecodeScratchStrong = append(byteSplit4DecodeScratchStrong, bp)
+			byteSplit4DecodeScratchStrongB.Store(cur + sz)
+			byteSplit4DecodeScratchStrongMu.Unlock()
+			return
+		}
+		byteSplit4DecodeScratchStrongMu.Unlock()
+	}
 	byteSplit4DecodeScratchPool.Put(bp)
+}
+
+// ByteSplit4DecodeScratchStrongRetainedBytes returns total bytes currently held
+// in the bounded GC-surviving byte-split4 decode scratch freelist.
+func ByteSplit4DecodeScratchStrongRetainedBytes() int64 {
+	return byteSplit4DecodeScratchStrongB.Load()
+}
+
+// ReleaseQuiescentByteSplit4DecodeScratch drains the bounded strong byte-split4
+// decode scratch freelist and returns total drained bytes.
+func ReleaseQuiescentByteSplit4DecodeScratch() int64 {
+	if byteSplit4DecodeScratchStrongB.Load() <= 0 {
+		return 0
+	}
+	byteSplit4DecodeScratchStrongMu.Lock()
+	defer byteSplit4DecodeScratchStrongMu.Unlock()
+	var dropped int64
+	for i, bp := range byteSplit4DecodeScratchStrong {
+		if bp != nil {
+			dropped += int64(cap(*bp))
+		}
+		byteSplit4DecodeScratchStrong[i] = nil
+	}
+	byteSplit4DecodeScratchStrong = nil
+	byteSplit4DecodeScratchStrongB.Store(0)
+	return dropped
 }
 
 func getByteSplit4ZstdEncoder() (*zstd.Encoder, error) {

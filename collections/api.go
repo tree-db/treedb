@@ -27229,6 +27229,9 @@ func (c *Collection) getManyViewCore(
 		bufPtr := collectionGetManyOneShotBufPool.Get().(*[]byte)
 		oneShotDst := (*bufPtr)[:0]
 		err := c.db.WithOneShotRead(func(view backenddb.OneShotReadView) error {
+			if c.writeDomain != nil && c.writeDomain.dropped.Load() {
+				return fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
+			}
 			state, ok := view.StateToken()
 			if !ok {
 				needFallback = true
@@ -27308,6 +27311,9 @@ func (c *Collection) getManyViewCore(
 		snap = c.db.AcquireSnapshotInto(&adapter.inlineSnap)
 		if snap == nil {
 			return "", backenddb.ErrClosed
+		}
+		if c.writeDomain != nil && c.writeDomain.dropped.Load() {
+			return "", fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
 		}
 	}
 
@@ -27420,6 +27426,14 @@ func (c *Collection) collectBufferedDocumentsManyAndPinSnapshot(
 				collectionGetManyViewAdapterPool.Put(adapter)
 				return false, "", nil, nil, nil, nil, backenddb.ErrClosed
 			}
+			if domain.dropped.Load() {
+				reusable, _ := snap.CloseAndResetInline()
+				adapter.reset()
+				if reusable {
+					collectionGetManyViewAdapterPool.Put(adapter)
+				}
+				return false, "", nil, nil, nil, nil, fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
+			}
 			return false, format, nil, adapter, snap, nil, nil
 		}
 		domain.mu.RUnlock()
@@ -27448,6 +27462,9 @@ func (c *Collection) collectBufferedDocumentsManyAndPinSnapshotWithPrimaryRunInd
 	domain := c.writeDomain
 	domain.mu.Lock()
 	defer domain.mu.Unlock()
+	if domain.dropped.Load() {
+		return false, "", nil, nil, nil, nil, fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
+	}
 	if domain.count == 0 {
 		format := domain.meta.Options.DocumentFormat
 		if domain.meta.Name == "" {
@@ -27460,6 +27477,14 @@ func (c *Collection) collectBufferedDocumentsManyAndPinSnapshotWithPrimaryRunInd
 				adapter.reset()
 				collectionGetManyViewAdapterPool.Put(adapter)
 				return false, "", nil, nil, nil, nil, backenddb.ErrClosed
+			}
+			if domain.dropped.Load() {
+				reusable, _ := snap.CloseAndResetInline()
+				adapter.reset()
+				if reusable {
+					collectionGetManyViewAdapterPool.Put(adapter)
+				}
+				return false, "", nil, nil, nil, nil, fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
 			}
 			return false, format, nil, adapter, snap, nil, nil
 		}
@@ -27601,6 +27626,15 @@ func (c *Collection) collectBufferedDocumentsManyAndPinSnapshotLocked(
 			adapter.reset()
 			collectionGetManyViewAdapterPool.Put(adapter)
 			return false, nil, nil, nil, backenddb.ErrClosed
+		}
+		if domain.dropped.Load() {
+			closeCollectionRunTableSnapshots(tplSnapshots)
+			reusable, _ := snap.CloseAndResetInline()
+			adapter.reset()
+			if reusable {
+				collectionGetManyViewAdapterPool.Put(adapter)
+			}
+			return false, nil, nil, nil, fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
 		}
 		return hasBuffered, adapter, snap, tplSnapshots, nil
 	}

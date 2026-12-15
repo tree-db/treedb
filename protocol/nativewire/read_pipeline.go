@@ -123,58 +123,58 @@ func (s *Server) decodeEligiblePipelinedGetMany(
 	body []byte,
 	idsBuf [][]byte,
 	maxIDs int,
-) (*collections.Collection, [][]byte, bool) {
+) (string, *collections.Collection, [][]byte, bool) {
 	if maxIDs <= 0 {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
 	sections, err := iwire.DecodeSectionsInto(state.sections, body, s.limits)
 	if err != nil {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
 	state.sections = sections
 
 	cmd, err := s.registry.ValidateRequestSectionsInto(sections, &state.commandScratch)
 	if err != nil {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
 	if cmd.Header.ID != iwire.CommandGetMany || cmd.Header.Version != 1 {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
 	if _, scoped, scopeErr := singletonSection(cmd.Known, iwire.SectionColocatedVectorMutationScopeV1); scopeErr != nil || scoped {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
 	if _, hasLimits, limErr := singletonSection(cmd.Known, iwire.SectionCursorLimits); limErr != nil || hasLimits {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
 	policy, err := consistencyPolicyFromSections(cmd.Known)
 	if err != nil || policy != iwire.ConsistencyLocalStale {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
-	_, col, err := s.openCollectionRef(state, cmd.Known)
+	colName, col, err := s.openCollectionRef(state, cmd.Known)
 	if err != nil || col == nil || col.RLSEnabled() {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
 	rawIDs, err := metadataSection(cmd.Known, iwire.SectionDocumentIDs)
 	if err != nil {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
 	// Check declared byte-vector item count against the remaining wave budget
 	// BEFORE decoding so oversized requests never allocate or retain a large
 	// peekIDs slice.
 	count64, n := binary.Uvarint(rawIDs)
 	if n <= 0 || count64 == 0 || count64 > uint64(maxIDs) {
-		return nil, idsBuf, false
+		return "", nil, idsBuf, false
 	}
 	ids, err := decodeByteVectorBorrowedInto(idsBuf, rawIDs, s.limits)
 	if err != nil || len(ids) == 0 || len(ids) > maxIDs {
-		return nil, ids, false
+		return "", nil, ids, false
 	}
 	for _, id := range ids {
 		if len(id) == 0 {
-			return nil, ids, false
+			return "", nil, ids, false
 		}
 	}
-	return col, ids, true
+	return colName, col, ids, true
 }
 
 // tryHandlePipelinedGetMany coalesces consecutive already-buffered v1
@@ -210,7 +210,7 @@ func (s *Server) tryHandlePipelinedGetMany(
 		return false, nil
 	}
 
-	col0, ids0, ok := s.decodeEligiblePipelinedGetMany(state, body, state.idsScratch, readPipelineMaxIDs)
+	colName0, col0, ids0, ok := s.decodeEligiblePipelinedGetMany(state, body, state.idsScratch, readPipelineMaxIDs)
 	state.idsScratch = ids0
 	if !ok {
 		return false, nil
@@ -287,7 +287,7 @@ func (s *Server) tryHandlePipelinedGetMany(
 			break
 		}
 		nextBody := rawFrame[hdrLen:]
-		nextCol, nextIDs, eligible := s.decodeEligiblePipelinedGetMany(state, nextBody, ps.peekIDs, readPipelineMaxIDs-totalIDs)
+		_, nextCol, nextIDs, eligible := s.decodeEligiblePipelinedGetMany(state, nextBody, ps.peekIDs, readPipelineMaxIDs-totalIDs)
 		ps.peekIDs = nextIDs
 		if !eligible || nextCol != col0 {
 			break
@@ -360,11 +360,14 @@ func (s *Server) tryHandlePipelinedGetMany(
 	if errors.Is(waveErr, errReadPipelineWaveBudget) {
 		ps.payload = ps.payload[:0]
 		readMeta := ReadMetadata{Valid: true, ActualConsistency: iwire.ConsistencyLocalStale}
-		err := s.executePipelinedWaveFallbackFIFO(ctx, w, state, col0, ps, waveLen, readMeta)
+		err := s.executePipelinedWaveFallbackFIFO(ctx, w, state, colName0, col0, ps, waveLen, readMeta, &reserved)
 		s.counters.addDispatchNanos(uint64(time.Since(start).Nanoseconds()))
 		return true, err
 	}
 	if waveErr != nil {
+		if errors.Is(waveErr, collections.ErrCollectionNotFound) {
+			state.evictCachedCollectionIfSame(colName0, col0)
+		}
 		waveErr = metadataWrap(waveErr)
 	}
 	s.counters.addDispatchNanos(uint64(time.Since(start).Nanoseconds()))
@@ -640,20 +643,26 @@ func (s *Server) executePipelinedWaveFallbackFIFO(
 	ctx context.Context,
 	w io.Writer,
 	state *connState,
+	colName string,
 	col *collections.Collection,
 	ps *readPipelineScratch,
 	waveLen int,
 	readMeta ReadMetadata,
+	reserved *int,
 ) error {
 	for f := 0; f < waveLen; f++ {
 		wf := &ps.frames[f]
 		frameIDs := ps.flatIDs[wf.idStart : wf.idStart+wf.idCount]
-		respBody, frameErr := s.executePipelinedSingleGetMany(ctx, state, col, frameIDs, readMeta)
+		respBody, frameErr := s.executePipelinedSingleGetMany(ctx, state, colName, col, frameIDs, readMeta)
 		if frameErr != nil {
 			s.counters.incRequestsFailed()
 			s.counters.incCommandError(iwire.CommandGetMany, "get_many")
 			if writeErr := s.writeError(w, wf.header, frameErr); writeErr != nil {
 				return writeErr
+			}
+			if reserved != nil && *reserved > 0 {
+				s.inFlight.Add(-1)
+				*reserved--
 			}
 			continue
 		}
@@ -665,6 +674,10 @@ func (s *Server) executePipelinedWaveFallbackFIFO(
 		}, respBody); writeErr != nil {
 			return writeErr
 		}
+		if reserved != nil && *reserved > 0 {
+			s.inFlight.Add(-1)
+			*reserved--
+		}
 	}
 	return nil
 }
@@ -672,6 +685,7 @@ func (s *Server) executePipelinedWaveFallbackFIFO(
 func (s *Server) executePipelinedSingleGetMany(
 	ctx context.Context,
 	state *connState,
+	colName string,
 	col *collections.Collection,
 	ids [][]byte,
 	readMeta ReadMetadata,
@@ -696,6 +710,9 @@ func (s *Server) executePipelinedSingleGetMany(
 	err := col.GetManyView(ctx, ids, bs.visitFn)
 	payload = bs.payload
 	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			state.evictCachedCollectionIfSame(colName, col)
+		}
 		retainGetManyScratch(state, lengths, presence, payload)
 		if errors.Is(err, errNativewireBatchLimit) && bs.limitErr != nil {
 			return nil, bs.limitErr

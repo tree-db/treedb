@@ -709,14 +709,15 @@ func BenchmarkNativewireReadPipeline(b *testing.B) {
 			limits := srv.limits
 
 			type benchPipeConn struct {
-				conn   net.Conn
-				reader *bufio.Reader
-				handle CollectionHandle
-				reqBuf []byte
-				body   []byte
-				resp   []byte
-				hdrBuf [iwire.FrameHeaderLenV1]byte
-				reqID  uint64
+				conn            net.Conn
+				reader          *bufio.Reader
+				handle          CollectionHandle
+				reqBuf          []byte
+				body            []byte
+				resp            []byte
+				hdrBuf          [iwire.FrameHeaderLenV1]byte
+				reqID           uint64
+				deadlineRefresh int
 			}
 
 			dialBenchConn := func() *benchPipeConn {
@@ -726,6 +727,10 @@ func BenchmarkNativewireReadPipeline(b *testing.B) {
 				}
 				if tc, ok := c.(*net.TCPConn); ok {
 					_ = tc.SetNoDelay(true)
+				}
+				if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+					_ = c.Close()
+					b.Fatalf("set handshake deadline: %v", err)
 				}
 				bc := &benchPipeConn{
 					conn:   c,
@@ -779,6 +784,13 @@ func BenchmarkNativewireReadPipeline(b *testing.B) {
 			}
 
 			runWave := func(bc *benchPipeConn, depth int, baseSeq uint64, reqIDs [][]byte) error {
+				if bc.deadlineRefresh == 0 {
+					if err := bc.conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+						return err
+					}
+					bc.deadlineRefresh = 256
+				}
+				bc.deadlineRefresh--
 				bc.reqBuf = bc.reqBuf[:0]
 				v1 := iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1}
 				for d := 0; d < depth; d++ {

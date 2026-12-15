@@ -319,6 +319,17 @@ func (s *connState) cachedCollection(name string) (*collections.Collection, bool
 	return collection, ok
 }
 
+func (s *connState) evictCachedCollectionIfSame(name string, target *collections.Collection) {
+	if s == nil || name == "" || target == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.collections != nil && s.collections[name] == target {
+		delete(s.collections, name)
+	}
+	s.mu.Unlock()
+}
+
 func (s *connState) cacheCollection(name string, collection *collections.Collection, limit int) {
 	if collection == nil {
 		return

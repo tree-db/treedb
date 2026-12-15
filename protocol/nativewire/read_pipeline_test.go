@@ -920,7 +920,7 @@ func TestNativewireReadPipeline(t *testing.T) {
 		}
 		st := &connState{id: 99, hello: true}
 		var peekBuf [][]byte
-		_, outBuf, ok := srv.decodeEligiblePipelinedGetMany(st, bigBody, peekBuf, readPipelineMaxIDs)
+		_, _, outBuf, ok := srv.decodeEligiblePipelinedGetMany(st, bigBody, peekBuf, readPipelineMaxIDs)
 		if ok {
 			t.Fatal("decodeEligiblePipelinedGetMany accepted 300 IDs > readPipelineMaxIDs")
 		}
@@ -1021,6 +1021,21 @@ func TestNativewireReadPipeline(t *testing.T) {
 			if _, err := mgr.DropCollection("reincarnate_native"); err != nil {
 				t.Fatalf("DropCollection: %v", err)
 			}
+
+			// First verify drop-without-recreate also fails closed with
+			// ErrCollectionNotFound instead of reporting absent rows.
+			called := false
+			err = oldCol.GetManyView(context.Background(), [][]byte{[]byte("k-0001")}, func(_ int, _, _ []byte, _ bool) error {
+				called = true
+				return nil
+			})
+			if !errors.Is(err, collections.ErrCollectionNotFound) {
+				t.Fatalf("native oldCol.GetManyView after drop (before recreate) err=%v, want ErrCollectionNotFound", err)
+			}
+			if called {
+				t.Fatal("stale native handle invoked callback after drop")
+			}
+
 			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 				Name:    "reincarnate_native",
 				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
@@ -1035,7 +1050,7 @@ func TestNativewireReadPipeline(t *testing.T) {
 				t.Fatalf("insert replacement: %v", err)
 			}
 
-			called := false
+			called = false
 			err = oldCol.GetManyView(context.Background(), [][]byte{[]byte("k-0001")}, func(_ int, _, _ []byte, _ bool) error {
 				called = true
 				return nil
@@ -1047,6 +1062,88 @@ func TestNativewireReadPipeline(t *testing.T) {
 				t.Fatal("stale native handle invoked callback with recreated collection data")
 			}
 		})
+	})
+
+	t.Run("named_read_recovers_after_manager_drop_recreate", func(t *testing.T) {
+		srv, mgr, _, addr, cleanup := cbPipeOpenTCPServer(t)
+		defer cleanup()
+
+		_ = cbPipeCreateAndSeed(t, mgr, "mgr_drop_col", 4, collections.DocumentFormatJSON)
+		rc := cbPipeDialAndHello(t, addr, srv.limits, CompressionNone)
+		defer rc.close()
+
+		// Populate connState.collections["mgr_drop_col"] via a named multi-ID GetMany.
+		ids := [][]byte{[]byte("k-0001"), []byte("k-0002")}
+		sendNamed := func() (iwire.Header, []byte) {
+			reqID := rc.nextReqID()
+			body, err := appendGetManyRequestBody(nil, "mgr_drop_col", ids)
+			if err != nil {
+				t.Fatalf("encode named get_many: %v", err)
+			}
+			if err := writeFrame(rc.conn, iwire.Header{
+				Type:      iwire.FrameRequest,
+				StreamID:  1,
+				RequestID: reqID,
+			}, body); err != nil {
+				t.Fatalf("write named get_many: %v", err)
+			}
+			hdr, respBody, err := readFrame(rc.reader, srv.limits)
+			if err != nil {
+				t.Fatalf("read named get_many: %v", err)
+			}
+			if hdr.RequestID != reqID {
+				t.Fatalf("named resp reqID=%d, want %d", hdr.RequestID, reqID)
+			}
+			return hdr, respBody
+		}
+
+		hdr0, body0 := sendNamed()
+		if hdr0.Type != iwire.FrameResponse {
+			t.Fatalf("initial named read type=%d, want FrameResponse", hdr0.Type)
+		}
+		if docs, pres, err := cbPipeDecodeGetManyResp(srv.limits, body0, ids); err != nil || !pres[0] || !bytes.Contains(docs[0], []byte(`"ver":0`)) {
+			t.Fatalf("initial named read decoded=(%q,%v,%v)", docs, pres, err)
+		}
+
+		// Drop and recreate directly through CollectionManager (bypassing server
+		// drop RPC so server dropEpoch does not change).
+		if _, err := mgr.DropCollection("mgr_drop_col"); err != nil {
+			t.Fatalf("DropCollection: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "mgr_drop_col",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("recreate collection: %v", err)
+		}
+		newCol, err := mgr.OpenCollection("mgr_drop_col")
+		if err != nil {
+			t.Fatalf("OpenCollection new: %v", err)
+		}
+		if _, err := newCol.Insert([]byte("k-0001"), []byte(`{"id":"k-0001","ver":42}`)); err != nil {
+			t.Fatalf("insert replacement: %v", err)
+		}
+
+		// First named read hits the stale cached collection, fails closed with
+		// ErrCollectionNotFound, and evicts the stale name cache entry.
+		hdr1, body1 := sendNamed()
+		if hdr1.Type != iwire.FrameError {
+			t.Fatalf("stale named read type=%d, want FrameError", hdr1.Type)
+		}
+		if code, err := cbPipeDecodeErrorCode(srv.limits, body1); err != nil || code != iwire.ErrCollectionNotFound {
+			t.Fatalf("stale named read error code=(%v,%v), want ErrCollectionNotFound", code, err)
+		}
+
+		// Next named read on the same connection re-opens the replacement collection
+		// and returns the new document.
+		hdr2, body2 := sendNamed()
+		if hdr2.Type != iwire.FrameResponse {
+			t.Fatalf("recovered named read type=%d, want FrameResponse", hdr2.Type)
+		}
+		docs2, pres2, err := cbPipeDecodeGetManyResp(srv.limits, body2, ids)
+		if err != nil || !pres2[0] || pres2[1] || !bytes.Contains(docs2[0], []byte(`"ver":42`)) {
+			t.Fatalf("recovered named read decoded=(%q,%v,%v), want k-0001 ver=42 and k-0002 missing", docs2, pres2, err)
+		}
 	})
 }
 

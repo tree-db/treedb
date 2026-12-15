@@ -404,13 +404,15 @@ func TestW16_CompactPartColAndGranuleScansWithNullsAndPruning(t *testing.T) {
 	}
 
 	// Verify exact storage representation for every PartCol entry.
+	// With a 16 MiB cache (<65% full), shouldCompact32Bit() is false so int8/int16
+	// compact while int32/uint32 stay zero-copy int64s.
 	compactPart := cache.internPartKey(pk)
 	partHash := hashColumnBlockPartPrefix(compactPart)
 	wantRepr := map[string]string{
 		"i8":        "int8",
 		"i16":       "int16",
-		"i32":       "int32",
-		"u32":       "uint32",
+		"i32":       "int64",
+		"u32":       "int64",
 		"i64":       "int64",
 		"opt_i8":    "int8",
 		"str_small": "int8",
@@ -673,6 +675,86 @@ func TestW16_GranuleOverheadCoversStructSize(t *testing.T) {
 	}
 	if maxFit := budget / (structBytes + 1); st.ActiveEntries > int(maxFit) {
 		t.Fatalf("ActiveEntries=%d exceeds budget/(struct+1)=%d", st.ActiveEntries, maxFit)
+	}
+}
+
+func TestW16_AdaptiveCompact32BitPolicy(t *testing.T) {
+	// 1. Direct constructor policy: compact32=false compacts int8/int16 and
+	// preserves zero-copy int64s for int32/uint32; compact32=true compacts all 4.
+	i8Vals := []int64{math.MinInt8, 0, math.MaxInt8}
+	i16Vals := []int64{math.MinInt16, 0, math.MaxInt16}
+	i32Vals := []int64{math.MinInt32, 0, math.MaxInt32}
+	u32Vals := []int64{0, math.MaxInt32 + 1, math.MaxUint32}
+	i64Vals := []int64{math.MinInt64, 0, math.MaxInt64}
+
+	assertSingleIntSlice(t, newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), i8Vals...), nil, nil, false), "int8")
+	assertSingleIntSlice(t, newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), i16Vals...), nil, nil, false), "int16")
+	g32Off := newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), i32Vals...), nil, nil, false)
+	assertSingleIntSlice(t, g32Off, "int64")
+	if _, _, borrowed := g32Off.sliceOrWidenInt64(nil, 0, len(i32Vals)); !borrowed {
+		t.Fatalf("expected int32 with compact32=false to stay zero-copy int64s")
+	}
+	gu32Off := newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), u32Vals...), nil, nil, false)
+	assertSingleIntSlice(t, gu32Off, "int64")
+	if _, _, borrowed := gu32Off.sliceOrWidenInt64(nil, 0, len(u32Vals)); !borrowed {
+		t.Fatalf("expected uint32 with compact32=false to stay zero-copy int64s")
+	}
+	assertSingleIntSlice(t, newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), i64Vals...), nil, nil, false), "int64")
+
+	assertSingleIntSlice(t, newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), i8Vals...), nil, nil, true), "int8")
+	assertSingleIntSlice(t, newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), i16Vals...), nil, nil, true), "int16")
+	assertSingleIntSlice(t, newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), i32Vals...), nil, nil, true), "int32")
+	assertSingleIntSlice(t, newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), u32Vals...), nil, nil, true), "uint32")
+	assertSingleIntSlice(t, newColumnBlockCachedInt64GranuleWithPolicy(append([]int64(nil), i64Vals...), nil, nil, true), "int64")
+
+	// Uint32 dict-code constructor policy.
+	u32Codes8 := []uint32{0, 1, math.MaxInt8}
+	u32Codes16 := []uint32{0, math.MaxInt8 + 1, math.MaxInt16}
+	u32Codes32 := []uint32{0, math.MaxInt16 + 1, math.MaxInt32}
+	u32CodesHi := []uint32{0, math.MaxInt32 + 1, math.MaxUint32}
+	assertSingleIntSlice(t, newColumnBlockCachedUint32GranuleWithPolicy(u32Codes8, nil, nil, false), "int8")
+	assertSingleIntSlice(t, newColumnBlockCachedUint32GranuleWithPolicy(u32Codes16, nil, nil, false), "int16")
+	assertSingleIntSlice(t, newColumnBlockCachedUint32GranuleWithPolicy(u32Codes32, nil, nil, false), "int64")
+	assertSingleIntSlice(t, newColumnBlockCachedUint32GranuleWithPolicy(u32CodesHi, nil, nil, false), "int64")
+	assertSingleIntSlice(t, newColumnBlockCachedUint32GranuleWithPolicy(u32Codes32, nil, nil, true), "int32")
+	assertSingleIntSlice(t, newColumnBlockCachedUint32GranuleWithPolicy(u32CodesHi, nil, nil, true), "uint32")
+
+	// 2. shouldCompact32Bit() threshold transition (<65% vs >=65%).
+	var nilCache *columnBlockCache
+	if nilCache.shouldCompact32Bit() {
+		t.Fatalf("nil cache should not compact 32-bit")
+	}
+	disabled := newColumnBlockCache(0)
+	if disabled.shouldCompact32Bit() {
+		t.Fatalf("disabled cache should not compact 32-bit")
+	}
+
+	const maxBytes int64 = 100 << 10 // 100 KiB; 65% threshold = 65 KiB
+	cache := newColumnBlockCache(maxBytes)
+	defer cache.Close()
+	if cache.shouldCompact32Bit() {
+		t.Fatalf("empty cache should not compact 32-bit")
+	}
+	pk := i5BlockCachePartKey("/tmp/w16_thresh", "ns", 1, 0)
+	// Insert 60 KiB (< 65 KiB): shouldCompact32Bit must remain false.
+	for gi := int32(0); gi < 6; gi++ {
+		vals := make([]int64, (10<<10)/8)
+		vals[0] = int64(1) << 40
+		if !cache.putGranule(pk, "pad", gi, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("put pad %d failed", gi)
+		}
+	}
+	if cache.shouldCompact32Bit() {
+		t.Fatalf("cache at %d/%d (<65%%) should not compact 32-bit", cache.Stats().UsedBytes, maxBytes)
+	}
+	// Push past 65 KiB (~70 KiB): shouldCompact32Bit must flip to true.
+	vals := make([]int64, (10<<10)/8)
+	vals[0] = int64(1) << 40
+	if !cache.putGranule(pk, "pad", 6, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+		t.Fatalf("put pad 6 failed")
+	}
+	if !cache.shouldCompact32Bit() {
+		t.Fatalf("cache at %d/%d (>=65%%) should compact 32-bit", cache.Stats().UsedBytes, maxBytes)
 	}
 }
 

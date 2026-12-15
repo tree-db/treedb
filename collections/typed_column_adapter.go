@@ -12900,7 +12900,7 @@ func typedColumnAdapterDecodeGranuleMiss(
 			if len(vals) != block.Descriptor.RowCount {
 				return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", block.Descriptor.RowCount, len(vals))
 			}
-			entry = newColumnBlockCachedInt64Granule(vals, nil, nil)
+			entry = newColumnBlockCachedInt64GranuleWithPolicy(vals, nil, nil, cache.shouldCompact32Bit())
 
 		case ColumnStoreValueString:
 			codes, err := scratch.reader.DecodeUint32CodesInto(scratch.u32Scratch[:0], granule)
@@ -12912,7 +12912,7 @@ func typedColumnAdapterDecodeGranuleMiss(
 			if n != block.Descriptor.RowCount {
 				return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", block.Descriptor.RowCount, n)
 			}
-			entry = newColumnBlockCachedUint32Granule(codes, nil, nil)
+			entry = newColumnBlockCachedUint32GranuleWithPolicy(codes, nil, nil, cache.shouldCompact32Bit())
 
 		case ColumnStoreValueBool:
 			owned := make([]bool, 0, block.Descriptor.RowCount)
@@ -13030,7 +13030,7 @@ func typedColumnAdapterDecodeGranuleMiss(
 					owned[j] = raw
 				}
 			}
-			entry = newColumnBlockCachedInt64Granule(owned, valid, missing)
+			entry = newColumnBlockCachedInt64GranuleWithPolicy(owned, valid, missing, cache.shouldCompact32Bit())
 		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 			owned := make([]float64, n)
 			isF32 := field.ValueType == ColumnStoreValueFloat32
@@ -13135,7 +13135,7 @@ func typedColumnAdapterDecodePartColMiss(
 					copy(owned[start:start+n], vals)
 				}
 			}
-			entry = newColumnBlockCachedInt64Granule(owned, nil, nil)
+			entry = newColumnBlockCachedInt64GranuleWithPolicy(owned, nil, nil, cache.shouldCompact32Bit())
 
 		case ColumnStoreValueString:
 			owned := make([]int64, rowCount)
@@ -13178,7 +13178,7 @@ func typedColumnAdapterDecodePartColMiss(
 					dst[j] = int64(codes[j])
 				}
 			}
-			entry = newColumnBlockCachedInt64Granule(owned, nil, nil)
+			entry = newColumnBlockCachedInt64GranuleWithPolicy(owned, nil, nil, cache.shouldCompact32Bit())
 
 		case ColumnStoreValueBool:
 			owned := make([]bool, rowCount)
@@ -13459,7 +13459,7 @@ func typedColumnAdapterDecodePartColMiss(
 		}
 		switch field.ValueType {
 		case ColumnStoreValueInt64, ColumnStoreValueString:
-			entry = newColumnBlockCachedInt64Granule(ownedI64, valid, missing)
+			entry = newColumnBlockCachedInt64GranuleWithPolicy(ownedI64, valid, missing, cache.shouldCompact32Bit())
 		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 			entry = newColumnBlockCachedFloat64Granule(ownedF64, valid, missing)
 		case ColumnStoreValueBool:
@@ -13496,6 +13496,7 @@ func estimateCompactInt64ElemBytes(
 	col *typedColumnAdapterColumn,
 	partCol *typedcolumn.ColumnPartColumn,
 	nullable bool,
+	compact32 bool,
 ) int64 {
 	var minV, maxV int64
 	haveRange := false
@@ -13551,7 +13552,7 @@ func estimateCompactInt64ElemBytes(
 			maxV = 0
 		}
 	}
-	return compactInt64ElemBytes(minV, maxV)
+	return compactInt64ElemBytes(minV, maxV, compact32)
 }
 
 func typedColumnAdapterCanCacheColumnGranules(
@@ -14932,6 +14933,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 					kind:  columnBlockCacheKindPartCol,
 				}
 				if !prunedUsed {
+					compact32 := cache.shouldCompact32Bit()
 					elemBytes := int64(8)
 					switch field.ValueType {
 					case ColumnStoreValueBool:
@@ -14948,11 +14950,13 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 							elemBytes = 1
 						} else if dictN > 0 && dictN-1 <= math.MaxInt16 {
 							elemBytes = 2
-						} else {
+						} else if compact32 {
 							elemBytes = 4
+						} else {
+							elemBytes = 8
 						}
 					case ColumnStoreValueInt64:
-						elemBytes = estimateCompactInt64ElemBytes(part, col, &partCol, field.Nullable)
+						elemBytes = estimateCompactInt64ElemBytes(part, col, &partCol, field.Nullable, compact32)
 					}
 					estBytes := columnBlockCacheGranuleOverheadBytes + int64(rowCount)*elemBytes
 					if field.Nullable {

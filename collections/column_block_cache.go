@@ -1688,15 +1688,15 @@ func (g *columnBlockCachedGranule) sliceOrWidenInt64(scratch []int64, start, end
 	return scratch, scratch, false
 }
 
-func compactInt64ElemBytes(minV, maxV int64) int64 {
+func compactInt64ElemBytes(minV, maxV int64, compact32 bool) int64 {
 	switch {
 	case minV >= math.MinInt8 && maxV <= math.MaxInt8:
 		return 1
 	case minV >= math.MinInt16 && maxV <= math.MaxInt16:
 		return 2
-	case minV >= math.MinInt32 && maxV <= math.MaxInt32:
+	case compact32 && minV >= math.MinInt32 && maxV <= math.MaxInt32:
 		return 4
-	case minV >= 0 && maxV <= math.MaxUint32:
+	case compact32 && minV >= 0 && maxV <= math.MaxUint32:
 		return 4
 	default:
 		return 8
@@ -1750,6 +1750,10 @@ func (g *columnBlockCachedGranule) keptBlocksHaveMissing(keepBlock []bool) bool 
 }
 
 func newColumnBlockCachedInt64Granule(values []int64, valid, missing []bool) *columnBlockCachedGranule {
+	return newColumnBlockCachedInt64GranuleWithPolicy(values, valid, missing, true)
+}
+
+func newColumnBlockCachedInt64GranuleWithPolicy(values []int64, valid, missing []bool, compact32 bool) *columnBlockCachedGranule {
 	g := &columnBlockCachedGranule{
 		kind: ProjectedColumnInt64,
 		rows: len(values),
@@ -1826,7 +1830,7 @@ func newColumnBlockCachedInt64Granule(values []int64, valid, missing []bool) *co
 			}
 			g.int16s = dst
 			approx += int64(cap(dst)) * 2
-		case minV >= math.MinInt32 && maxV <= math.MaxInt32:
+		case compact32 && minV >= math.MinInt32 && maxV <= math.MaxInt32:
 			dst := make([]int32, n)
 			_ = dst[n-1]
 			j := 0
@@ -1841,7 +1845,7 @@ func newColumnBlockCachedInt64Granule(values []int64, valid, missing []bool) *co
 			}
 			g.int32s = dst
 			approx += int64(cap(dst)) * 4
-		case minV >= 0 && maxV <= math.MaxUint32:
+		case compact32 && minV >= 0 && maxV <= math.MaxUint32:
 			dst := make([]uint32, n)
 			_ = dst[n-1]
 			j := 0
@@ -1877,6 +1881,10 @@ func newColumnBlockCachedInt64Granule(values []int64, valid, missing []bool) *co
 // directly from uint32 dictionary codes without allocating an intermediate
 // []int64 slice. Always copies from codes so the caller may reuse codes.
 func newColumnBlockCachedUint32Granule(codes []uint32, valid, missing []bool) *columnBlockCachedGranule {
+	return newColumnBlockCachedUint32GranuleWithPolicy(codes, valid, missing, true)
+}
+
+func newColumnBlockCachedUint32GranuleWithPolicy(codes []uint32, valid, missing []bool, compact32 bool) *columnBlockCachedGranule {
 	g := &columnBlockCachedGranule{
 		kind: ProjectedColumnInt64,
 		rows: len(codes),
@@ -1936,7 +1944,7 @@ func newColumnBlockCachedUint32Granule(codes []uint32, valid, missing []bool) *c
 			}
 			g.int16s = dst
 			approx += int64(cap(dst)) * 2
-		case maxV <= math.MaxInt32:
+		case compact32 && maxV <= math.MaxInt32:
 			dst := make([]int32, n)
 			_ = dst[n-1]
 			j := 0
@@ -1951,11 +1959,26 @@ func newColumnBlockCachedUint32Granule(codes []uint32, valid, missing []bool) *c
 			}
 			g.int32s = dst
 			approx += int64(cap(dst)) * 4
-		default:
+		case compact32:
 			dst := make([]uint32, n)
 			copy(dst, codes)
 			g.uint32s = dst
 			approx += int64(cap(dst)) * 4
+		default:
+			dst := make([]int64, n)
+			_ = dst[n-1]
+			j := 0
+			for ; j+3 < n; j += 4 {
+				dst[j] = int64(codes[j])
+				dst[j+1] = int64(codes[j+1])
+				dst[j+2] = int64(codes[j+2])
+				dst[j+3] = int64(codes[j+3])
+			}
+			for ; j < n; j++ {
+				dst[j] = int64(codes[j])
+			}
+			g.int64s = dst
+			approx += int64(cap(dst)) * 8
 		}
 	}
 	if n := len(valid); n > 0 {
@@ -2203,6 +2226,19 @@ const (
 
 func (c *columnBlockCache) dictColSoftCap() int64 {
 	return (c.maxBytes * 3) / 4
+}
+
+// shouldCompact32Bit reports whether cache occupancy is high enough (>= 65% of
+// maxBytes) to compact 32-bit int32/uint32 columns (2x savings) in exchange
+// for per-scan widening into worker scratch. Below 65%, int8 (8x) and int16
+// (4x) still compact unconditionally while int32/uint32 stay zero-copy int64s
+// to preserve L3 cache locality on hot scans.
+func (c *columnBlockCache) shouldCompact32Bit() bool {
+	if c == nil || c.maxBytes <= 0 {
+		return false
+	}
+	thresh := (c.maxBytes/100)*65 + ((c.maxBytes%100)*65)/100
+	return c.usedBytes.Load() >= thresh
 }
 
 func (c *columnBlockCache) lookupColDictState(colID uint32) *columnBlockColDictState {

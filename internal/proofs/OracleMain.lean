@@ -29,13 +29,14 @@ private def errResponse (id : Int) (msg : String) : String :=
 private def dispatchDomain (domain op : String) (payload : Json) : Except String Json :=
   match domain with
   | "ping" =>
-    if op == "echo" then
-      .ok payload
-    else
+    match op with
+    | "" =>
       .ok (.obj [
         ("protocol", .str "treedb-lean-oracle/v1"),
         ("lean_version", .str Lean.versionString)
       ])
+    | "echo" => .ok payload
+    | _ => .error s!"unsupported ping op: {op}"
   | "crc" => CRC.handleOracle op payload
   | "command_wal" => CommandWAL.handleOracle op payload
   | "capsule_storeid" => CapsuleStoreID.handleOracle op payload

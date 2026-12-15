@@ -117,7 +117,8 @@ func verifyProofContracts(repoRoot, contractsDir string) error {
 		// 2. Verify Lean theorems and matching #print axioms in TreedbProofs/<Module>.lean.
 		modName := strings.TrimPrefix(c.LeanModule, "TreedbProofs.")
 		modName = strings.TrimSuffix(modName, ".lean")
-		leanPath := filepath.Join(repoRoot, "internal", "proofs", "TreedbProofs", modName+".lean")
+		modParts := strings.Split(modName, ".")
+		leanPath := filepath.Join(append([]string{repoRoot, "internal", "proofs", "TreedbProofs"}, modParts...)...) + ".lean"
 		declaredThms, printedAxioms, err := collectLeanTheoremsAndAxioms(leanPath)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s (%s): inspect Lean module %q: %v", filepath.Base(path), c.Domain, leanPath, err))

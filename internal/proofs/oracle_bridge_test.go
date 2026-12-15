@@ -120,6 +120,9 @@ func TestOracleBridgePingAndRoundTrip(t *testing.T) {
 	}
 
 	// Unknown domain/op must return an error without crashing the persistent server loop.
+	if _, err := client.CallRaw("ping", "nope", json.RawMessage(`{}`)); err == nil {
+		t.Fatalf("expected error for unsupported ping op 'nope', got nil")
+	}
 	if _, err := client.Call("crc", "nonexistent_op", map[string]any{"x": 1}); err == nil {
 		t.Fatalf("expected error for unsupported crc op, got nil")
 	}
@@ -564,6 +567,27 @@ end Outer
 	writeContract(mutualBad)
 	if err := verifyProofContracts(root, contractsDir); err == nil {
 		t.Fatalf("expected contract guard to reject bare 'sample' when declared inside namespace Outer after mutual ... end")
+	}
+
+	// 12d. Dotted Lean module names (TreedbProofs.Nested.Test) must resolve to nested path segments.
+	nestedLeanDir := filepath.Join(leanDir, "Nested")
+	if err := os.MkdirAll(nestedLeanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedModSrc := `namespace TreeDBProofs.Nested
+theorem nested_thm : True := trivial
+end TreeDBProofs.Nested
+#print axioms TreeDBProofs.Nested.nested_thm
+`
+	if err := os.WriteFile(filepath.Join(nestedLeanDir, "Test.lean"), []byte(nestedModSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nestedModContract := validContract
+	nestedModContract.LeanModule = "TreedbProofs.Nested.Test"
+	nestedModContract.Theorems = []string{"TreeDBProofs.Nested.nested_thm"}
+	writeContract(nestedModContract)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to resolve dotted Lean module TreedbProofs.Nested.Test: %v", err)
 	}
 
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.

@@ -2436,6 +2436,14 @@ private def encodeStepObs (res : AcceptedStepResult) : OracleJSON.Json :=
     ("released", .arr (res.released.map (fun cid => .num (Int.ofNat cid))))
   ]
 
+private def validateInitialFrontiers (initial : COWFrontiers) : Except String Unit :=
+  if initial.sealed.logicalSequence > initial.visibleLogicalSeq then
+    .error "invalid initial frontiers: s_seq > v"
+  else if initial.sealed.canonicalLSN > initial.visibleCommandLSN then
+    .error "invalid initial frontiers: s_lsn > c"
+  else
+    .ok ()
+
 def COWFrontiers.handleOracle (op : String) (payload : OracleJSON.Json) :
     Except String OracleJSON.Json := do
   match op with
@@ -2459,6 +2467,7 @@ def COWFrontiers.handleOracle (op : String) (payload : OracleJSON.Json) :
         canonicalLSN := getInitNat "s_lsn"
       }
     }
+    validateInitialFrontiers initial
     let opsJson ← match payload.getObjVal? "ops" >>= OracleJSON.Json.getArr? with
       | some xs => .ok xs
       | none => .error "missing or invalid 'ops' array"

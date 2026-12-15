@@ -3,9 +3,9 @@ package rootpublication
 import (
 	"context"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"reflect"
 	"sync"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 
@@ -518,7 +518,13 @@ func (ticket AcceptedTicket) BeginInstall(descriptor AcceptedDescriptor) (Accept
 		p.mu.Unlock()
 		return AcceptedInstall{}, err
 	}
-	invalid := p.closed || e == nil || e.receipt.Installed || (descriptor.Sequence != p.frontiers.V+1 && !((descriptor.RootNeutral || e.maintenance) && descriptor.Sequence == p.frontiers.V)) || e.receipt.Uncertain || (e.receipt.CanonicalLSN != 0 && (e.firstCanonicalLSN != p.frontiers.C+1 || e.firstCanonicalLSN > e.receipt.CanonicalLSN)) || (len(descriptor.Projections) != 0 && descriptor.Custody == nil) || (e.descriptor.Custody != nil && e.descriptor.Custody != descriptor.Custody)
+	invalid := p.closed || e == nil || e.receipt.Installed ||
+		((p.frontiers.V == ^uint64(0) || descriptor.Sequence != p.frontiers.V+1) &&
+			!((descriptor.RootNeutral || e.maintenance) && descriptor.Sequence == p.frontiers.V)) ||
+		e.receipt.Uncertain ||
+		(e.receipt.CanonicalLSN != 0 && (p.frontiers.C == ^uint64(0) || e.firstCanonicalLSN != p.frontiers.C+1 || e.firstCanonicalLSN > e.receipt.CanonicalLSN)) ||
+		(len(descriptor.Projections) != 0 && descriptor.Custody == nil) ||
+		(e.descriptor.Custody != nil && e.descriptor.Custody != descriptor.Custody)
 	if invalid {
 		err := error(ErrAcceptedReceipt)
 		if p.closed {
@@ -974,7 +980,7 @@ func (cut AcceptedCut) validatePhysicalCandidate(c *Coordinator, candidate *Prep
 // ValidatePhysicalCoverage proves that this coordinator still holds the exact
 // captured, already-installed prefix that the physical publication covers.
 func (cut AcceptedCut) ValidatePhysicalCoverage(c *Coordinator, appliedLSN uint64) error {
-	if cut.owner == nil || c.AcceptedPrefixOwner() != cut.owner || appliedLSN != cut.through.CanonicalLSN {
+	if !cut.Valid() || c.AcceptedPrefixOwner() != cut.owner || appliedLSN != cut.through.CanonicalLSN {
 		return ErrAcceptedReceipt
 	}
 	p := &cut.owner.accepted
@@ -983,7 +989,7 @@ func (cut AcceptedCut) ValidatePhysicalCoverage(c *Coordinator, appliedLSN uint6
 	if p.poison != nil {
 		return p.poison
 	}
-	if p.closed || p.activeCut != cut.nonce || p.cutCount != cut.count || p.cutThrough != cut.through || !sameLogicalRootSet(p.cutRootSet, cut.rootSet) {
+	if p.closed || p.activeCut == 0 || p.activeCut != cut.nonce || p.cutCount != cut.count || p.cutThrough != cut.through || !sameLogicalRootSet(p.cutRootSet, cut.rootSet) {
 		return ErrAcceptedReceipt
 	}
 	return nil
@@ -992,13 +998,13 @@ func (cut AcceptedCut) ValidatePhysicalCoverage(c *Coordinator, appliedLSN uint6
 // Range visits the captured sparse native plans without building a second
 // projection table. Its callback runs outside kernel and engine read latches.
 func (cut AcceptedCut) Range(visit func(AcceptedDescriptor, AcceptedReceipt) error) error {
-	if cut.owner == nil || visit == nil {
+	if !cut.Valid() || visit == nil {
 		return ErrAcceptedReceipt
 	}
 	p := &cut.owner.accepted
 	for i := cut.start; i < cut.count; i++ {
 		p.mu.Lock()
-		if p.activeCut != cut.nonce || p.cutCount != cut.count || p.cutThrough != cut.through || !sameLogicalRootSet(p.cutRootSet, cut.rootSet) {
+		if p.activeCut == 0 || p.activeCut != cut.nonce || p.cutCount != cut.count || p.cutThrough != cut.through || !sameLogicalRootSet(p.cutRootSet, cut.rootSet) {
 			p.mu.Unlock()
 			return ErrAcceptedReceipt
 		}
@@ -1016,12 +1022,12 @@ func (cut AcceptedCut) Range(visit func(AcceptedDescriptor, AcceptedReceipt) err
 // disk generation. It follows the cache's matching-generation installation.
 // No later current root or sampled command maximum participates in this proof.
 func (cut AcceptedCut) CompleteHandoff(seal PhysicalSealReceipt) error {
-	if cut.owner == nil || !seal.Valid() || seal.logicalOwner != cut.owner || seal.cutNonce != cut.nonce || seal.through != cut.through {
+	if !cut.Valid() || !seal.Valid() || seal.logicalOwner != cut.owner || seal.cutNonce != cut.nonce || seal.through != cut.through {
 		return ErrAcceptedReceipt
 	}
 	p := &cut.owner.accepted
 	p.mu.Lock()
-	if p.activeCut != cut.nonce || p.cutCount != cut.count || p.cutThrough != cut.through || !sameLogicalRootSet(p.cutRootSet, cut.rootSet) {
+	if p.activeCut == 0 || p.activeCut != cut.nonce || p.cutCount != cut.count || p.cutThrough != cut.through || !sameLogicalRootSet(p.cutRootSet, cut.rootSet) {
 		p.mu.Unlock()
 		return ErrAcceptedReceipt
 	}
@@ -1053,9 +1059,12 @@ func (cut AcceptedCut) Abandon() error {
 	if cut.owner == nil {
 		return nil
 	}
+	if cut.nonce == 0 {
+		return ErrAcceptedReceipt
+	}
 	p := &cut.owner.accepted
 	p.mu.Lock()
-	if p.activeCut != cut.nonce || p.cutCount != cut.count || p.cutThrough != cut.through || !sameLogicalRootSet(p.cutRootSet, cut.rootSet) {
+	if p.activeCut == 0 || p.activeCut != cut.nonce || p.cutCount != cut.count || p.cutThrough != cut.through || !sameLogicalRootSet(p.cutRootSet, cut.rootSet) {
 		p.mu.Unlock()
 		return ErrAcceptedReceipt
 	}

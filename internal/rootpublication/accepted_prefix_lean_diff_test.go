@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"reflect"
@@ -289,27 +290,23 @@ func runGoDrain(c *Coordinator, mutation cowMutationMode) error {
 		return err
 
 	case cowMutationAdvanceSOnReleaseError:
-		// Mutation (b): erroneously advance S even when ReleaseAccepted returns an error.
+		// Mutation (b): erroneously advance S to the endpoint of the release
+		// that actually failed during this drain call.
 		p := &c.accepted
 		p.mu.Lock()
-		var headSeq, headLSN uint64
-		hasHead := p.poison == nil && !p.closed && p.count > 0 && p.activeCut == 0
-		if hasHead {
-			e := &p.entries[p.order[p.head]]
-			if e.handedOff && e.receipt.Sealed {
-				headSeq = e.receipt.LogicalSequence
-				headLSN = e.receipt.CanonicalLSN
-			} else {
-				hasHead = false
-			}
-		}
+		wasPoisoned := p.poison != nil
 		p.mu.Unlock()
 		err := c.drainSealedAccepted()
-		if err != nil && hasHead {
+		if err != nil && !wasPoisoned {
 			p.mu.Lock()
-			p.frontiers.S.LogicalSequence = headSeq
-			if headLSN != 0 {
-				p.frontiers.S.CanonicalLSN = headLSN
+			if p.count > 0 {
+				e := &p.entries[p.order[p.head]]
+				if e.released && e.releaseErr != nil && errors.Is(e.releaseErr, err) {
+					p.frontiers.S.LogicalSequence = e.receipt.LogicalSequence
+					if e.receipt.CanonicalLSN != 0 {
+						p.frontiers.S.CanonicalLSN = e.receipt.CanonicalLSN
+					}
+				}
 			}
 			p.mu.Unlock()
 		}
@@ -407,6 +404,56 @@ func shrinkTraceCandidates(in cowTraceInput) []cowTraceInput {
 	return cands
 }
 
+type cowDivergenceResult struct {
+	input       cowTraceInput
+	stepIdx     int
+	goOut       cowTraceOutput
+	leanRaw     json.RawMessage
+	shrinkSteps int
+	oracleErr   error
+}
+
+func shrinkCowDivergence(
+	input cowTraceInput,
+	initialStepIdx int,
+	initialGoOut cowTraceOutput,
+	initialLeanRaw json.RawMessage,
+	evalGo func(cowTraceInput) (cowTraceOutput, error),
+	evalLean func(cowTraceInput) (cowTraceOutput, json.RawMessage, error),
+) cowDivergenceResult {
+	res := cowDivergenceResult{
+		input:   input,
+		stepIdx: initialStepIdx,
+		goOut:   initialGoOut,
+		leanRaw: initialLeanRaw,
+	}
+	_, shrinkSteps := proofs.Shrink(input, shrinkTraceCandidates, func(cand cowTraceInput) bool {
+		if res.oracleErr != nil {
+			return false
+		}
+		g, gErr := evalGo(cand)
+		if gErr != nil {
+			return false
+		}
+		l, lRaw, lErr := evalLean(cand)
+		if lErr != nil {
+			res.oracleErr = lErr
+			return false
+		}
+		idx, eq := compareTraces(g, l)
+		if !eq {
+			res.input = cand
+			res.stepIdx = idx
+			res.goOut = g
+			res.leanRaw = lRaw
+			return true
+		}
+		return false
+	}, 128)
+	res.shrinkSteps = shrinkSteps
+	return res
+}
+
 func assertTraceMatchesLean(t *testing.T, client *proofs.OracleClient, name string, input cowTraceInput) {
 	t.Helper()
 	goOut, err := runGoAcceptedTrace(input, cowMutationNone)
@@ -418,29 +465,24 @@ func assertTraceMatchesLean(t *testing.T, client *proofs.OracleClient, name stri
 		t.Fatalf("%s: Lean oracle error: %v", name, err)
 	}
 	if stepIdx, ok := compareTraces(goOut, leanOut); !ok {
-		minimal, shrinkSteps := proofs.Shrink(input, shrinkTraceCandidates, func(cand cowTraceInput) bool {
-			g, gErr := runGoAcceptedTrace(cand, cowMutationNone)
-			if gErr != nil {
-				return false
-			}
-			l, _, lErr := runLeanAcceptedTrace(client, cand)
-			if lErr != nil {
-				return false
-			}
-			_, eq := compareTraces(g, l)
-			return !eq
-		}, 128)
-
-		minGo, _ := runGoAcceptedTrace(minimal, cowMutationNone)
-		_, minLeanRaw, _ := runLeanAcceptedTrace(client, minimal)
-		minInRaw, _ := json.Marshal(minimal)
-		minGoRaw, _ := json.Marshal(minGo)
-		if len(minLeanRaw) == 0 {
-			minLeanRaw = leanRaw
+		shrunk := shrinkCowDivergence(
+			input, stepIdx, goOut, leanRaw,
+			func(cand cowTraceInput) (cowTraceOutput, error) {
+				return runGoAcceptedTrace(cand, cowMutationNone)
+			},
+			func(cand cowTraceInput) (cowTraceOutput, json.RawMessage, error) {
+				return runLeanAcceptedTrace(client, cand)
+			},
+		)
+		minInRaw, _ := json.Marshal(shrunk.input)
+		minGoRaw, _ := json.Marshal(shrunk.goOut)
+		scaffold := proofs.FormatCounterexampleScaffold(cowPrefixDomain, cowPrefixOp, minInRaw, shrunk.leanRaw, minGoRaw)
+		if shrunk.oracleErr != nil {
+			t.Fatalf("%s: Go vs Lean divergence at step %d (shrunk in %d steps to %d ops; shrink stopped on oracle error: %v):\n%s",
+				name, shrunk.stepIdx, shrunk.shrinkSteps, len(shrunk.input.Ops), shrunk.oracleErr, scaffold)
 		}
-		scaffold := proofs.FormatCounterexampleScaffold(cowPrefixDomain, cowPrefixOp, minInRaw, minLeanRaw, minGoRaw)
 		t.Fatalf("%s: Go vs Lean divergence at step %d (shrunk in %d steps to %d ops):\n%s",
-			name, stepIdx, shrinkSteps, len(minimal.Ops), scaffold)
+			name, shrunk.stepIdx, shrunk.shrinkSteps, len(shrunk.input.Ops), scaffold)
 	}
 }
 
@@ -603,6 +645,64 @@ func cowBoundaryTraces() []struct {
 					{Op: "reserve", Maintenance: false},
 					{Op: "install", TicketNonce: 1, Seq: 1},
 					{Op: "capture_cut", ThroughV: 0, ThroughC: 0},
+				},
+			},
+		},
+		{
+			Name: "zero_nonce_cut_rejected_without_drain",
+			Input: cowTraceInput{
+				Capacity: 2,
+				Ops: []cowTraceOp{
+					{Op: "reserve", Maintenance: false},
+					{Op: "record_assigned", TicketNonce: 1, FirstLSN: 1, LastLSN: 1},
+					{Op: "install", TicketNonce: 1, Seq: 1, CustodyID: 61},
+					{Op: "capture_cut", ThroughV: 1, ThroughC: 1},
+					{Op: "complete_handoff", CutNonce: 1, SealSeq: 1, AlreadySealed: false},
+					{Op: "observe_physical_seal", SealSeq: 1},
+					{Op: "complete_handoff", CutNonce: 0, SealSeq: 1, AlreadySealed: false},
+					{Op: "abandon_cut", CutNonce: 0},
+					{Op: "drain_sealed"},
+					{Op: "close"},
+				},
+			},
+		},
+		{
+			Name: "sequence_exhaustion_at_max_uint64",
+			Input: cowTraceInput{
+				Capacity: 2,
+				Initial: cowInitialFrontiers{
+					V:    math.MaxUint64,
+					C:    10,
+					W:    10,
+					SSeq: math.MaxUint64,
+					SLSN: 10,
+				},
+				Ops: []cowTraceOp{
+					{Op: "reserve", Maintenance: false},
+					{Op: "install", TicketNonce: 1, Seq: 0, RootNeutral: false, CustodyID: 71},
+					{Op: "install", TicketNonce: 1, Seq: math.MaxUint64, RootNeutral: false, CustodyID: 71},
+					{Op: "install", TicketNonce: 1, Seq: math.MaxUint64, RootNeutral: true, CustodyID: 71},
+					{Op: "close"},
+				},
+			},
+		},
+		{
+			Name: "drain_succeeds_first_then_fails_second_release",
+			Input: cowTraceInput{
+				Capacity: 2,
+				Ops: []cowTraceOp{
+					{Op: "reserve", Maintenance: false},
+					{Op: "record_assigned", TicketNonce: 1, FirstLSN: 1, LastLSN: 1},
+					{Op: "install", TicketNonce: 1, Seq: 1, CustodyID: 81, ReleaseFail: false},
+					{Op: "reserve", Maintenance: false},
+					{Op: "record_assigned", TicketNonce: 2, FirstLSN: 2, LastLSN: 2},
+					{Op: "install", TicketNonce: 2, Seq: 2, CustodyID: 82, ReleaseFail: true},
+					{Op: "capture_cut", ThroughV: 2, ThroughC: 2},
+					{Op: "complete_handoff", CutNonce: 1, SealSeq: 1, AlreadySealed: false},
+					{Op: "observe_physical_seal", SealSeq: 1},
+					{Op: "drain_sealed"},
+					{Op: "drain_sealed"},
+					{Op: "close"},
 				},
 			},
 		},
@@ -774,7 +874,9 @@ func generateRandomCowTrace(rng *rand.Rand, maxOps int) cowTraceInput {
 
 		case pick < 82: // complete_handoff
 			cn := uint64(1)
-			if nextCut > 1 {
+			if rng.Intn(10) == 0 {
+				cn = 0 // invalid zero-nonce cut
+			} else if nextCut > 1 {
 				cn = uint64(1 + rng.Intn(int(nextCut-1)))
 			}
 			sSeq := sealSeq
@@ -792,7 +894,9 @@ func generateRandomCowTrace(rng *rand.Rand, maxOps int) cowTraceInput {
 
 		case pick < 88: // abandon_cut
 			cn := uint64(1)
-			if nextCut > 1 {
+			if rng.Intn(10) == 0 {
+				cn = 0 // invalid zero-nonce cut
+			} else if nextCut > 1 {
 				cn = uint64(1 + rng.Intn(int(nextCut-1)))
 			}
 			in.Ops = append(in.Ops, cowTraceOp{
@@ -904,6 +1008,11 @@ func TestAcceptedPrefixLeanMutationNegativeControls(t *testing.T) {
 			mutation:   cowMutationAdvanceSOnReleaseError,
 		},
 		{
+			name:       "advance_S_on_second_entry_release_error",
+			vectorName: "drain_succeeds_first_then_fails_second_release",
+			mutation:   cowMutationAdvanceSOnReleaseError,
+		},
+		{
 			name:       "retire_unsealed_head",
 			vectorName: "unsealed_head_never_retires_on_drain",
 			mutation:   cowMutationRetireUnsealedHead,
@@ -957,5 +1066,273 @@ func TestAcceptedPrefixLeanMutationNegativeControls(t *testing.T) {
 				t.Fatalf("mutation negative control %q was NOT caught by differential harness (output=%s)", tc.name, bytes.TrimSpace(b))
 			}
 		})
+	}
+}
+
+func TestAcceptedCutZeroNonceRejected(t *testing.T) {
+	c := &Coordinator{}
+	if err := c.ConfigureAcceptedPrefix(2, LogicalFrontiers{}); err != nil {
+		t.Fatalf("ConfigureAcceptedPrefix: %v", err)
+	}
+	defer func() { _ = c.CloseAccepted() }()
+
+	// Zero-value AcceptedCut{}.Abandon() remains a harmless no-op.
+	if err := (AcceptedCut{}).Abandon(); err != nil {
+		t.Fatalf("AcceptedCut{}.Abandon() = %v, want nil", err)
+	}
+
+	// Install, hand off, and seal one entry so a spurious drain would be observable.
+	released := 0
+	ticket, err := c.ReserveAccepted(false)
+	if err != nil {
+		t.Fatalf("ReserveAccepted: %v", err)
+	}
+	if err := ticket.RecordAssigned(1, nil, false); err != nil {
+		t.Fatalf("RecordAssigned: %v", err)
+	}
+	if err := ticket.InstallAccepted(AcceptedDescriptor{
+		Sequence: 1,
+		Custody: &diffMockCustody{
+			id: 1,
+			onRelease: func(uint64) {
+				released++
+			},
+		},
+	}); err != nil {
+		t.Fatalf("InstallAccepted: %v", err)
+	}
+	cut, err := c.CaptureAcceptedCut(SealedPrefix{LogicalSequence: 1, CanonicalLSN: 1}, LogicalRootSet{Raw: 1, Semantic: 1})
+	if err != nil {
+		t.Fatalf("CaptureAcceptedCut: %v", err)
+	}
+	seal := PhysicalSealReceipt{
+		coordinator:  c,
+		sequence:     1,
+		logicalOwner: c,
+		cutNonce:     cut.nonce,
+		through:      cut.through,
+	}
+	if err := cut.CompleteHandoff(seal); err != nil {
+		t.Fatalf("CompleteHandoff: %v", err)
+	}
+	c.observeAcceptedPhysicalSeal(c, 1)
+
+	// No active cut now; forged owner-bound zero-nonce cut must be rejected on every method
+	// and must not trigger drainSealedAccepted.
+	zeroCut := AcceptedCut{owner: c, nonce: 0}
+	if err := zeroCut.ValidatePhysicalCoverage(c, 0); !errors.Is(err, ErrAcceptedReceipt) {
+		t.Fatalf("zeroCut.ValidatePhysicalCoverage = %v, want ErrAcceptedReceipt", err)
+	}
+	if err := zeroCut.Range(func(AcceptedDescriptor, AcceptedReceipt) error { return nil }); !errors.Is(err, ErrAcceptedReceipt) {
+		t.Fatalf("zeroCut.Range = %v, want ErrAcceptedReceipt", err)
+	}
+	zeroSeal := PhysicalSealReceipt{
+		coordinator:  c,
+		sequence:     1,
+		logicalOwner: c,
+		cutNonce:     0,
+	}
+	if err := zeroCut.CompleteHandoff(zeroSeal); !errors.Is(err, ErrAcceptedReceipt) {
+		t.Fatalf("zeroCut.CompleteHandoff = %v, want ErrAcceptedReceipt", err)
+	}
+	if err := zeroCut.Abandon(); !errors.Is(err, ErrAcceptedReceipt) {
+		t.Fatalf("zeroCut.Abandon = %v, want ErrAcceptedReceipt", err)
+	}
+	if released != 0 || c.AcceptedPendingCount() != 1 {
+		t.Fatalf("zero-nonce cut triggered unexpected drain: released=%d pending=%d", released, c.AcceptedPendingCount())
+	}
+}
+
+func TestAcceptedPrefixInitialFrontiersValidation(t *testing.T) {
+	client := proofs.OpenOracle(t)
+
+	invalidCases := []struct {
+		name    string
+		initial cowInitialFrontiers
+	}{
+		{
+			name:    "s_seq_gt_v",
+			initial: cowInitialFrontiers{V: 2, C: 2, W: 0, SSeq: 3, SLSN: 0},
+		},
+		{
+			name:    "s_lsn_gt_c",
+			initial: cowInitialFrontiers{V: 2, C: 2, W: 0, SSeq: 0, SLSN: 3},
+		},
+		{
+			name:    "s_seq_gt_omitted_v",
+			initial: cowInitialFrontiers{SSeq: 1},
+		},
+		{
+			name:    "s_lsn_gt_omitted_c",
+			initial: cowInitialFrontiers{SLSN: 1},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			c := &Coordinator{}
+			err := c.ConfigureAcceptedPrefix(2, LogicalFrontiers{
+				V: tc.initial.V,
+				C: tc.initial.C,
+				W: tc.initial.W,
+				S: SealedPrefix{
+					LogicalSequence: tc.initial.SSeq,
+					CanonicalLSN:    tc.initial.SLSN,
+				},
+			})
+			if !errors.Is(err, ErrAcceptedReceipt) {
+				t.Fatalf("ConfigureAcceptedPrefix(%+v) = %v, want ErrAcceptedReceipt", tc.initial, err)
+			}
+			if client != nil {
+				_, _, leanErr := runLeanAcceptedTrace(client, cowTraceInput{
+					Capacity: 2,
+					Initial:  tc.initial,
+					Ops:      []cowTraceOp{{Op: "drain_sealed"}},
+				})
+				if leanErr == nil {
+					t.Fatalf("Lean oracle unexpectedly accepted invalid initial frontiers %+v", tc.initial)
+				}
+			}
+		})
+	}
+
+	// w > c is permitted at the configure boundary (Go does not reject w > c)
+	// and omitted fields default to 0.
+	t.Run("allow_w_gt_c_and_defaults", func(t *testing.T) {
+		in := cowTraceInput{
+			Capacity: 2,
+			Initial:  cowInitialFrontiers{V: 2, C: 2, W: 5, SSeq: 2, SLSN: 2},
+			Ops:      []cowTraceOp{{Op: "drain_sealed"}, {Op: "close"}},
+		}
+		goOut, err := runGoAcceptedTrace(in, cowMutationNone)
+		if err != nil {
+			t.Fatalf("Go rejected valid initial frontiers with w > c: %v", err)
+		}
+		if client != nil {
+			leanOut, _, leanErr := runLeanAcceptedTrace(client, in)
+			if leanErr != nil {
+				t.Fatalf("Lean rejected valid initial frontiers with w > c: %v", leanErr)
+			}
+			if stepIdx, eq := compareTraces(goOut, leanOut); !eq {
+				t.Fatalf("Go vs Lean diverged on w > c trace at step %d", stepIdx)
+			}
+			// Omitted `initial` object defaults all fields to 0.
+			rawPayload := json.RawMessage(`{"capacity":1,"ops":[{"op":"drain_sealed"}]}`)
+			if _, err := client.CallRaw(cowPrefixDomain, cowPrefixOp, rawPayload); err != nil {
+				t.Fatalf("Lean rejected omitted initial object: %v", err)
+			}
+		}
+	})
+}
+
+func TestAcceptedPrefixSequenceExhaustionAtMaxUint64(t *testing.T) {
+	// Verify normal 0 -> 1 progression still succeeds.
+	c0 := &Coordinator{}
+	if err := c0.ConfigureAcceptedPrefix(2, LogicalFrontiers{}); err != nil {
+		t.Fatalf("ConfigureAcceptedPrefix(0): %v", err)
+	}
+	t0, err := c0.ReserveAccepted(false)
+	if err != nil {
+		t.Fatalf("ReserveAccepted(0): %v", err)
+	}
+	if err := t0.InstallAccepted(AcceptedDescriptor{Sequence: 1}); err != nil {
+		t.Fatalf("InstallAccepted(0->1): %v", err)
+	}
+	if got := c0.LogicalFrontiers().V; got != 1 {
+		t.Fatalf("frontiers.V = %d, want 1", got)
+	}
+	_ = c0.CloseAccepted()
+
+	// Verify V = MaxUint64 rejects wraparound to 0 and rejects non-root-neutral MaxUint64,
+	// while still permitting RootNeutral at MaxUint64.
+	c := &Coordinator{}
+	if err := c.ConfigureAcceptedPrefix(2, LogicalFrontiers{
+		V: math.MaxUint64,
+		C: math.MaxUint64,
+		W: math.MaxUint64,
+		S: SealedPrefix{LogicalSequence: math.MaxUint64, CanonicalLSN: math.MaxUint64},
+	}); err != nil {
+		t.Fatalf("ConfigureAcceptedPrefix(MaxUint64): %v", err)
+	}
+	defer func() { _ = c.CloseAccepted() }()
+
+	ticket, err := c.ReserveAccepted(false)
+	if err != nil {
+		t.Fatalf("ReserveAccepted: %v", err)
+	}
+	if err := ticket.InstallAccepted(AcceptedDescriptor{Sequence: 0}); !errors.Is(err, ErrAcceptedReceipt) {
+		t.Fatalf("InstallAccepted(seq=0 at V=MaxUint64) = %v, want ErrAcceptedReceipt", err)
+	}
+	if got := c.LogicalFrontiers().V; got != math.MaxUint64 {
+		t.Fatalf("frontiers.V wrapped to %d, want MaxUint64", got)
+	}
+	if err := ticket.InstallAccepted(AcceptedDescriptor{Sequence: math.MaxUint64}); !errors.Is(err, ErrAcceptedReceipt) {
+		t.Fatalf("InstallAccepted(non-root-neutral MaxUint64) = %v, want ErrAcceptedReceipt", err)
+	}
+	if err := ticket.InstallAccepted(AcceptedDescriptor{Sequence: math.MaxUint64, RootNeutral: true}); err != nil {
+		t.Fatalf("InstallAccepted(root-neutral MaxUint64) = %v, want nil", err)
+	}
+	if got := c.LogicalFrontiers().V; got != math.MaxUint64 {
+		t.Fatalf("frontiers.V = %d, want MaxUint64", got)
+	}
+}
+
+func TestAcceptedPrefixShrinkPreservesMatchedTripleOnOracleError(t *testing.T) {
+	initial := cowTraceInput{
+		Capacity: 1,
+		Ops: []cowTraceOp{
+			{Op: "drain_sealed"},
+			{Op: "observe_stable_wal", LSN: 1},
+			{Op: "close"},
+		},
+	}
+	mkGo := func(in cowTraceInput) (cowTraceOutput, error) {
+		steps := make([]cowStepObs, len(in.Ops))
+		for i := range steps {
+			steps[i] = cowStepObs{Err: "ok", V: uint64(len(in.Ops)), Released: []uint64{}}
+		}
+		return cowTraceOutput{Steps: steps}, nil
+	}
+	errOracleTimeout := errors.New("simulated lean oracle timeout")
+	evalCalls := 0
+	mkLean := func(in cowTraceInput) (cowTraceOutput, json.RawMessage, error) {
+		evalCalls++
+		if evalCalls >= 2 {
+			// Second shrink evaluation fails with an oracle error.
+			return cowTraceOutput{}, nil, errOracleTimeout
+		}
+		steps := make([]cowStepObs, len(in.Ops))
+		for i := range steps {
+			steps[i] = cowStepObs{Err: "receipt", V: uint64(len(in.Ops) + 100), Released: []uint64{}}
+		}
+		out := cowTraceOutput{Steps: steps}
+		raw, _ := json.Marshal(out)
+		return out, raw, nil
+	}
+
+	initGo, _ := mkGo(initial)
+	initLean := cowTraceOutput{Steps: []cowStepObs{
+		{Err: "receipt", V: 999, Released: []uint64{}},
+		{Err: "receipt", V: 999, Released: []uint64{}},
+		{Err: "receipt", V: 999, Released: []uint64{}},
+	}}
+	initLeanRaw, _ := json.Marshal(initLean)
+
+	shrunk := shrinkCowDivergence(initial, 0, initGo, initLeanRaw, mkGo, mkLean)
+	if !errors.Is(shrunk.oracleErr, errOracleTimeout) {
+		t.Fatalf("oracleErr = %v, want %v", shrunk.oracleErr, errOracleTimeout)
+	}
+	if len(shrunk.input.Ops) != 2 {
+		t.Fatalf("shrunk input ops = %d, want 2 (first confirmed shrink)", len(shrunk.input.Ops))
+	}
+	if len(shrunk.goOut.Steps) != 2 {
+		t.Fatalf("shrunk goOut steps = %d, want 2", len(shrunk.goOut.Steps))
+	}
+	var decodedLean cowTraceOutput
+	if err := json.Unmarshal(shrunk.leanRaw, &decodedLean); err != nil {
+		t.Fatalf("decode shrunk leanRaw: %v", err)
+	}
+	if len(decodedLean.Steps) != 2 || decodedLean.Steps[0].V != 102 {
+		t.Fatalf("shrunk leanRaw did not match confirmed 2-op replay: %s", string(shrunk.leanRaw))
 	}
 }

@@ -1559,6 +1559,490 @@
           }
         ]
       }
+    },
+    {
+      "name": "zero_nonce_cut_rejected_without_drain",
+      "op": "run_trace",
+      "input": {
+        "capacity": 2,
+        "initial": {
+          "c": 0,
+          "s_lsn": 0,
+          "s_seq": 0,
+          "v": 0,
+          "w": 0
+        },
+        "ops": [
+          {
+            "op": "reserve"
+          },
+          {
+            "first_lsn": 1,
+            "last_lsn": 1,
+            "op": "record_assigned",
+            "ticket_nonce": 1
+          },
+          {
+            "custody_id": 61,
+            "op": "install",
+            "seq": 1,
+            "ticket_nonce": 1
+          },
+          {
+            "op": "capture_cut",
+            "through_c": 1,
+            "through_v": 1
+          },
+          {
+            "cut_nonce": 1,
+            "op": "complete_handoff",
+            "seal_seq": 1
+          },
+          {
+            "op": "observe_physical_seal",
+            "seal_seq": 1
+          },
+          {
+            "op": "complete_handoff",
+            "seal_seq": 1
+          },
+          {
+            "op": "abandon_cut"
+          },
+          {
+            "op": "drain_sealed"
+          },
+          {
+            "op": "close"
+          }
+        ]
+      },
+      "expected": {
+        "steps": [
+          {
+            "c": 0,
+            "err": "ok",
+            "pending": 0,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 0,
+            "w": 0
+          },
+          {
+            "c": 0,
+            "err": "ok",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 0,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "ok",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "ok",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "ok",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "ok",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "receipt",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "receipt",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "ok",
+            "pending": 0,
+            "poisoned": false,
+            "released": [
+              61
+            ],
+            "s_lsn": 1,
+            "s_seq": 1,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "ok",
+            "pending": 0,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 1,
+            "s_seq": 1,
+            "v": 1,
+            "w": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "sequence_exhaustion_at_max_uint64",
+      "op": "run_trace",
+      "input": {
+        "capacity": 2,
+        "initial": {
+          "c": 10,
+          "s_lsn": 10,
+          "s_seq": 18446744073709551615,
+          "v": 18446744073709551615,
+          "w": 10
+        },
+        "ops": [
+          {
+            "op": "reserve"
+          },
+          {
+            "custody_id": 71,
+            "op": "install",
+            "ticket_nonce": 1
+          },
+          {
+            "custody_id": 71,
+            "op": "install",
+            "seq": 18446744073709551615,
+            "ticket_nonce": 1
+          },
+          {
+            "custody_id": 71,
+            "op": "install",
+            "root_neutral": true,
+            "seq": 18446744073709551615,
+            "ticket_nonce": 1
+          },
+          {
+            "op": "close"
+          }
+        ]
+      },
+      "expected": {
+        "steps": [
+          {
+            "c": 10,
+            "err": "ok",
+            "pending": 0,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 10,
+            "s_seq": 18446744073709551615,
+            "v": 18446744073709551615,
+            "w": 10
+          },
+          {
+            "c": 10,
+            "err": "receipt",
+            "pending": 0,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 10,
+            "s_seq": 18446744073709551615,
+            "v": 18446744073709551615,
+            "w": 10
+          },
+          {
+            "c": 10,
+            "err": "receipt",
+            "pending": 0,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 10,
+            "s_seq": 18446744073709551615,
+            "v": 18446744073709551615,
+            "w": 10
+          },
+          {
+            "c": 10,
+            "err": "ok",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 10,
+            "s_seq": 18446744073709551615,
+            "v": 18446744073709551615,
+            "w": 10
+          },
+          {
+            "c": 10,
+            "err": "ok",
+            "pending": 0,
+            "poisoned": false,
+            "released": [
+              71
+            ],
+            "s_lsn": 10,
+            "s_seq": 18446744073709551615,
+            "v": 18446744073709551615,
+            "w": 10
+          }
+        ]
+      }
+    },
+    {
+      "name": "drain_succeeds_first_then_fails_second_release",
+      "op": "run_trace",
+      "input": {
+        "capacity": 2,
+        "initial": {
+          "c": 0,
+          "s_lsn": 0,
+          "s_seq": 0,
+          "v": 0,
+          "w": 0
+        },
+        "ops": [
+          {
+            "op": "reserve"
+          },
+          {
+            "first_lsn": 1,
+            "last_lsn": 1,
+            "op": "record_assigned",
+            "ticket_nonce": 1
+          },
+          {
+            "custody_id": 81,
+            "op": "install",
+            "seq": 1,
+            "ticket_nonce": 1
+          },
+          {
+            "op": "reserve"
+          },
+          {
+            "first_lsn": 2,
+            "last_lsn": 2,
+            "op": "record_assigned",
+            "ticket_nonce": 2
+          },
+          {
+            "custody_id": 82,
+            "op": "install",
+            "release_fail": true,
+            "seq": 2,
+            "ticket_nonce": 2
+          },
+          {
+            "op": "capture_cut",
+            "through_c": 2,
+            "through_v": 2
+          },
+          {
+            "cut_nonce": 1,
+            "op": "complete_handoff",
+            "seal_seq": 1
+          },
+          {
+            "op": "observe_physical_seal",
+            "seal_seq": 1
+          },
+          {
+            "op": "drain_sealed"
+          },
+          {
+            "op": "drain_sealed"
+          },
+          {
+            "op": "close"
+          }
+        ]
+      },
+      "expected": {
+        "steps": [
+          {
+            "c": 0,
+            "err": "ok",
+            "pending": 0,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 0,
+            "w": 0
+          },
+          {
+            "c": 0,
+            "err": "ok",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 0,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "ok",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "ok",
+            "pending": 1,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 1,
+            "err": "ok",
+            "pending": 2,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 1,
+            "w": 0
+          },
+          {
+            "c": 2,
+            "err": "ok",
+            "pending": 2,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 2,
+            "w": 0
+          },
+          {
+            "c": 2,
+            "err": "ok",
+            "pending": 2,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 2,
+            "w": 0
+          },
+          {
+            "c": 2,
+            "err": "ok",
+            "pending": 2,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 2,
+            "w": 0
+          },
+          {
+            "c": 2,
+            "err": "ok",
+            "pending": 2,
+            "poisoned": false,
+            "released": [],
+            "s_lsn": 0,
+            "s_seq": 0,
+            "v": 2,
+            "w": 0
+          },
+          {
+            "c": 2,
+            "err": "poison",
+            "pending": 1,
+            "poisoned": true,
+            "released": [
+              81,
+              82
+            ],
+            "s_lsn": 1,
+            "s_seq": 1,
+            "v": 2,
+            "w": 0
+          },
+          {
+            "c": 2,
+            "err": "poison",
+            "pending": 1,
+            "poisoned": true,
+            "released": [],
+            "s_lsn": 1,
+            "s_seq": 1,
+            "v": 2,
+            "w": 0
+          },
+          {
+            "c": 2,
+            "err": "poison",
+            "pending": 0,
+            "poisoned": true,
+            "released": [],
+            "s_lsn": 1,
+            "s_seq": 1,
+            "v": 2,
+            "w": 0
+          }
+        ]
+      }
     }
   ]
 }

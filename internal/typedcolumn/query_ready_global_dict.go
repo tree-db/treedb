@@ -288,6 +288,9 @@ func buildPartDictCursorFromFrontCodedColumnBytes(blockBytes []byte, entries int
 	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
 		return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max=%d", target, totalStrBytesU64, maxDictionaryDecodedBytes)
 	}
+	if maxExpanded := frontCodedDictExpandedBound(uint64(nData), uint64(maxDictionaryDecodedBytes)); totalStrBytesU64 > maxExpanded {
+		return partDictCursor{}, false, fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", target, totalStrBytesU64, maxExpanded, nData)
+	}
 	totalStrBytes := int(totalStrBytesU64)
 	totalBufBytes := uint64(totalStrBytes) + uint64(entries)*4
 	if totalBufBytes > math.MaxUint32 {

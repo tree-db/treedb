@@ -4160,6 +4160,9 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
 		return fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max=%d", name, totalStrBytesU64, maxDictionaryDecodedBytes)
 	}
+	if maxExpanded := frontCodedDictExpandedBound(uint64(nData), uint64(maxDictionaryDecodedBytes)); totalStrBytesU64 > maxExpanded {
+		return fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", name, totalStrBytesU64, maxExpanded, nData)
+	}
 	totalStrBytes := int(totalStrBytesU64)
 	var arena []byte
 	if totalStrBytes > 0 {
@@ -4388,6 +4391,9 @@ func lookupIndexedFrontCodedValueAtCode(name string, blockBytes []byte, entries,
 	totalStrBytesU64 := binary.LittleEndian.Uint64(blockBytes[:dictionaryFrontCodedHeaderBytes])
 	if totalStrBytesU64 > uint64(maxDictionaryDecodedBytes) {
 		return "", fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max=%d", name, totalStrBytesU64, maxDictionaryDecodedBytes)
+	}
+	if maxExpanded := frontCodedDictExpandedBound(uint64(nData), uint64(maxDictionaryDecodedBytes)); totalStrBytesU64 > maxExpanded {
+		return "", fmt.Errorf("typedcolumn: front-coded dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", name, totalStrBytesU64, maxExpanded, nData)
 	}
 	totalStrBytes := int(totalStrBytesU64)
 	off := dictionaryFrontCodedHeaderBytes

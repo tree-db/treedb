@@ -2000,6 +2000,9 @@ func decodeTypedColumnPreparedIndexedDictionariesSection(
 				if totalStrBytesU64 > maxTypedColumnPreparedCompressedDictionarySectionRawBytes {
 					return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s total_str_bytes=%d exceeds max=%d", entry.name, totalStrBytesU64, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
 				}
+				if maxExpanded := columnMetaFrontCodedExpandedBound(uint64(len(blockBytes)), maxTypedColumnPreparedCompressedDictionarySectionRawBytes); totalStrBytesU64 > maxExpanded {
+					return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed front-coded dictionary %s total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", entry.name, totalStrBytesU64, maxExpanded, len(blockBytes))
+				}
 				totalStrBytes := int(totalStrBytesU64)
 				var arena []byte
 				if totalStrBytes > 0 {

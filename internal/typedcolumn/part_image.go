@@ -80,6 +80,7 @@ const (
 	dictionaryIndexedFlagFrontCoded  uint16 = 1 << 1
 	dictionaryFrontCodedMinEntries          = 16
 	dictionaryFrontCodedHeaderBytes         = 8
+	maxFrontCodedDictExpansionRatio         = 8
 	dictionaryIndexedHeaderBytes            = 12
 	dictionaryIndexedMinEntryBytes          = 36
 )
@@ -1633,6 +1634,13 @@ type encodedIndexedDictionaryColumn struct {
 	payload    []byte
 }
 
+func frontCodedDictExpandedBound(rawLen, maxBytes uint64) uint64 {
+	if rawLen > maxBytes/maxFrontCodedDictExpansionRatio {
+		return maxBytes
+	}
+	return rawLen * maxFrontCodedDictExpansionRatio
+}
+
 func commonPrefixLen(a, b string) int {
 	n := len(a)
 	if len(b) < n {
@@ -1717,7 +1725,7 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 		if rawSize > 0 {
 			var rawBlock []byte
 			useFrontCoded := false
-			if col.entries == nil && entryCount >= dictionaryFrontCodedMinEntries {
+			if col.entries == nil && entryCount >= dictionaryFrontCodedMinEntries && totalStrBytes <= uint64(maxDictionaryDecodedBytes) {
 				maxFrontSize := rawSize * 7 / 8
 				if maxFrontSize > dictionaryFrontCodedHeaderBytes {
 					if cap(frontScratch) < maxFrontSize {
@@ -1725,7 +1733,7 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 					}
 					var ok bool
 					frontScratch, ok = encodeFrontCodedDictionaryBlock(frontScratch, col.denseValues, totalStrBytes, maxFrontSize)
-					if ok && len(frontScratch) < maxFrontSize {
+					if ok && len(frontScratch) < maxFrontSize && totalStrBytes <= frontCodedDictExpandedBound(uint64(len(frontScratch)), uint64(maxDictionaryDecodedBytes)) {
 						flags = dictionaryIndexedFlagFrontCoded
 						rawBlock = frontScratch
 						rawSize = len(frontScratch)

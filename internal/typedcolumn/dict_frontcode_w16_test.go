@@ -401,6 +401,12 @@ func TestW16FrontCodedDictFailClosedCorruption(t *testing.T) {
 			wantSub: "exceeds max",
 		},
 		{
+			name:    "tiny_payload_claims_256mib_expansion_cap",
+			block:   makeCorrupt(uint64(maxDictionaryDecodedBytes), [][2]uint64{{0, 1}}, []string{"a"}),
+			entries: 1,
+			wantSub: "exceeds max expansion",
+		},
+		{
 			name:    "entry0_shared_nonzero",
 			block:   makeCorrupt(3, [][2]uint64{{1, 2}}, []string{"ab"}),
 			entries: 1,
@@ -503,6 +509,123 @@ func TestW16FrontCodedDictFailClosedCorruption(t *testing.T) {
 			t.Fatalf("duplicate forward err=%v want duplicate dictionary value", err)
 		}
 	})
+}
+
+func TestW16FrontCodedDictExpansionCapFallbackAndEstimator(t *testing.T) {
+	// 1. >8x expansion dictionary (64 entries sharing a 4 KiB prefix + 4-byte suffix:
+	// ~262 KiB raw strings vs ~4.5 KiB front-coded, ~58x expansion) must fall back
+	// to dictionaryIndexedFlagDense so decoders never exceed maxFrontCodedDictExpansionRatio.
+	sharedPrefix := strings.Repeat("p", 4096)
+	highExpVals := make([]string, 64)
+	highExpDict := make(map[string]int64, len(highExpVals))
+	for i := range highExpVals {
+		v := fmt.Sprintf("%s%04d", sharedPrefix, i)
+		highExpVals[i] = v
+		highExpDict[v] = int64(i)
+	}
+
+	// 2. Normal sorted URL dict (~2.5x expansion <= 8x) uses dictionaryIndexedFlagFrontCoded
+	// and must have its expanded bound accounted for by EstimateQueryReadyGlobalDictUpperBound.
+	urlVals := makeW16SortedURLDictValues(64)
+	urlDict := make(map[string]int64, len(urlVals))
+	var urlTotalStrBytes int64
+	for i, v := range urlVals {
+		urlDict[v] = int64(i)
+		urlTotalStrBytes += int64(len(v))
+	}
+
+	colDefs := []ColumnDefinition{
+		{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+		{Name: "col_high_exp", Type: ColumnTypeLowCardinalityCode, Cardinality: uint32(len(highExpVals))},
+		{Name: "col_urls", Type: ColumnTypeLowCardinalityCode, Cardinality: uint32(len(urlVals))},
+	}
+	rows := 64
+	opts := Options{
+		SchemaVersion:     1,
+		SchemaMode:        ColumnSchemaFixed,
+		Columns:           colDefs,
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: rows, DefaultCodecBlockRows: rows},
+	}
+	batchCols := map[string][]int64{
+		"id":           make([]int64, rows),
+		"col_high_exp": make([]int64, rows),
+		"col_urls":     make([]int64, rows),
+	}
+	for r := 0; r < rows; r++ {
+		batchCols["id"][r] = int64(r + 1)
+		batchCols["col_high_exp"][r] = int64(r % len(highExpVals))
+		batchCols["col_urls"][r] = int64(r % len(urlVals))
+	}
+	part, err := BuildColumnPart(1602, opts, Batch{Rows: rows, Columns: batchCols})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		Dictionaries: map[string]map[string]int64{
+			"col_high_exp": highExpDict,
+			"col_urls":     urlDict,
+		},
+		SectionCompression:        CompressionMinLZ,
+		PerColumnDictionaryBlocks: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	parsed, err := ParseColumnPartImage(img.Bytes)
+	if err != nil {
+		t.Fatalf("ParseColumnPartImage: %v", err)
+	}
+
+	table := i4PerColDictParseTable(t, parsed)
+	byName := make(map[string]indexedDictionaryColumnEntry, len(table))
+	for _, e := range table {
+		byName[e.name] = e
+	}
+	if byName["col_high_exp"].flags != dictionaryIndexedFlagDense {
+		t.Fatalf("col_high_exp flags=0x%x want dense (0x%x) due to >%dx expansion cap",
+			byName["col_high_exp"].flags, dictionaryIndexedFlagDense, maxFrontCodedDictExpansionRatio)
+	}
+	if byName["col_urls"].flags != dictionaryIndexedFlagFrontCoded {
+		t.Fatalf("col_urls flags=0x%x want front-coded (0x%x)", byName["col_urls"].flags, dictionaryIndexedFlagFrontCoded)
+	}
+
+	// Verify round-trip parity for both columns.
+	decoded, err := parsed.DictionariesForModes(map[string]DictionaryDecodeMode{
+		"col_high_exp": {ValuesByCode: true, FlatValuesByCode: true},
+		"col_urls":     {ValuesByCode: true, FlatValuesByCode: true},
+	})
+	if err != nil {
+		t.Fatalf("DictionariesForModes: %v", err)
+	}
+	for i, want := range highExpVals {
+		if decoded.ValuesByCode["col_high_exp"][i] != want {
+			t.Fatalf("col_high_exp[%d] mismatch", i)
+		}
+	}
+	for i, want := range urlVals {
+		if decoded.ValuesByCode["col_urls"][i] != want {
+			t.Fatalf("col_urls[%d] mismatch", i)
+		}
+	}
+
+	// Verify indexedDictionarySectionUncompressedBytes scales front-coded rawLen by
+	// maxFrontCodedDictExpansionRatio (+ 4B/entry overhead) so EstimateQueryReadyGlobalDictUpperBound
+	// strictly covers reconstructed string bytes.
+	sec := i4PerColDictSection(t, parsed)
+	v2Raw, ok := indexedDictionarySectionUncompressedBytes(parsed, sec)
+	if !ok {
+		t.Fatalf("indexedDictionarySectionUncompressedBytes returned ok=false")
+	}
+	minExpected := int64(byName["col_high_exp"].rawLen) + urlTotalStrBytes + int64(len(urlVals))*4
+	if v2Raw < minExpected {
+		t.Fatalf("indexedDictionarySectionUncompressedBytes=%d < expanded min=%d", v2Raw, minExpected)
+	}
+	upper := EstimateQueryReadyGlobalDictUpperBound(parsed)
+	if upper < minExpected*2 {
+		t.Fatalf("EstimateQueryReadyGlobalDictUpperBound=%d < expected=%d", upper, minExpected*2)
+	}
 }
 
 func TestW16AutoCodecBalancedLargeBlockFastAccept(t *testing.T) {

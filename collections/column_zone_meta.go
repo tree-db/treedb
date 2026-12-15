@@ -1023,9 +1023,10 @@ const (
 	columnMetaDictDenseVersion            uint16 = 1
 	columnMetaDictIndexedVersion          uint16 = 2
 	columnMetaDictIndexedFlagDense        uint16 = 1 << 0
-	columnMetaDictIndexedFlagFrontCoded   uint16 = 1 << 1
-	columnMetaDictFrontCodedHeaderBytes          = 8
-	columnMetaDictIndexedMinEntryBytes           = 36
+	columnMetaDictIndexedFlagFrontCoded      uint16 = 1 << 1
+	columnMetaDictFrontCodedHeaderBytes             = 8
+	columnMetaDictMaxFrontCodedExpansion            = 8
+	columnMetaDictIndexedMinEntryBytes              = 36
 	columnMetaMaxDictSectionRawBytes          = 256 << 20
 	columnMetaMaxDictStringBytes              = 1 << 20
 	columnMetaDictStreamBufBytes              = 64 << 10
@@ -1033,6 +1034,13 @@ const (
 	columnMetaStringCacheMaxEntries           = 4096
 	columnMetaStringCacheMaxValBytes          = 4096
 )
+
+func columnMetaFrontCodedExpandedBound(rawLen, maxBytes uint64) uint64 {
+	if rawLen > maxBytes/columnMetaDictMaxFrontCodedExpansion {
+		return maxBytes
+	}
+	return rawLen * columnMetaDictMaxFrontCodedExpansion
+}
 
 type columnMetaStringMinMax struct {
 	found    bool
@@ -1660,6 +1668,10 @@ func scanColumnMetaDictIndexedV2(
 			if totalStrBytesU64 > columnMetaMaxDictSectionRawBytes {
 				ws.trimDictScratch()
 				return fmt.Errorf("indexed front-coded dictionary %q total_str_bytes=%d exceeds max=%d", entry.name, totalStrBytesU64, columnMetaMaxDictSectionRawBytes)
+			}
+			if maxExpanded := columnMetaFrontCodedExpandedBound(uint64(len(blockBytes)), columnMetaMaxDictSectionRawBytes); totalStrBytesU64 > maxExpanded {
+				ws.trimDictScratch()
+				return fmt.Errorf("indexed front-coded dictionary %q total_str_bytes=%d exceeds max expansion=%d for raw_len=%d", entry.name, totalStrBytesU64, maxExpanded, len(blockBytes))
 			}
 			totalStrBytes := int(totalStrBytesU64)
 			blockOff = columnMetaDictFrontCodedHeaderBytes

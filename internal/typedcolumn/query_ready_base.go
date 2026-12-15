@@ -315,10 +315,19 @@ func indexedDictionarySectionUncompressedBytes(image ColumnPartImage, sec Column
 	}
 	total := int64(dec.offset)
 	for _, entry := range table {
-		if int64(entry.rawLen) > math.MaxInt64-total {
+		entryBytes := uint64(entry.rawLen)
+		if entry.flags == dictionaryIndexedFlagFrontCoded {
+			expanded := frontCodedDictExpandedBound(uint64(entry.rawLen), uint64(maxDictionaryDecodedBytes))
+			overhead := uint64(entry.entryCount) * 4
+			if overhead > math.MaxUint64-expanded {
+				return math.MaxInt64, true
+			}
+			entryBytes = expanded + overhead
+		}
+		if entryBytes > uint64(math.MaxInt64-total) {
 			return math.MaxInt64, true
 		}
-		total += int64(entry.rawLen)
+		total += int64(entryBytes)
 	}
 	return total, true
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,28 @@ func buildTestDictRefPart(vals []string) globalStrDictRefPart {
 	}
 	offs[len(vals)] = uint32(len(arena))
 	return globalStrDictRefPart{arena: arena, offsets: offs}
+}
+
+func buildTestDictRefView(parts ...[]string) globalStrDictRefView {
+	var blocks globalStrDictRefView
+	for i, vals := range parts {
+		if i&globalStrDictRefBlockMask == 0 {
+			blocks = append(blocks, new(globalStrDictRefBlock))
+		}
+		blocks[i>>globalStrDictRefBlockShift][i&globalStrDictRefBlockMask] = buildTestDictRefPart(vals)
+	}
+	return blocks
+}
+
+// columnBlockCacheDisabledByEnv mirrors collections/column_block_cache.go's
+// numeric parsing semantics for TREEDB_COLUMN_BLOCK_CACHE_MB (e.g. "0" or "00").
+func columnBlockCacheDisabledByEnv() bool {
+	raw := strings.TrimSpace(os.Getenv("TREEDB_COLUMN_BLOCK_CACHE_MB"))
+	if raw == "" {
+		return false
+	}
+	mb, err := strconv.ParseInt(raw, 10, 64)
+	return err == nil && mb == 0
 }
 
 func appendTestRefRec(dst []byte, h uint64, refID, code uint32) []byte {
@@ -82,10 +105,7 @@ func TestW14B_Q05_DictRefSet_HashCollisionsAndMixedExactness(t *testing.T) {
 		"empty-hash-collider", // 6: dup of p1[5] with emptyStrXXH3Hash
 		"empty-hash-other-99", // 7: distinct with emptyStrXXH3Hash (same len)
 	}
-	reg := []globalStrDictRefPart{
-		buildTestDictRefPart(p1Vals),
-		buildTestDictRefPart(p2Vals),
-	}
+	reg := buildTestDictRefView(p1Vals, p2Vals)
 
 	const forcedHash = uint64(0xDEADBEEFCAFEBABE)
 
@@ -129,7 +149,7 @@ func TestW14B_Q05_DictRefSet_HashCollisionsAndMixedExactness(t *testing.T) {
 		for i := range extraVals {
 			extraVals[i] = fmt.Sprintf("grow-entry-%03d-пример", i)
 		}
-		regWithExtra := append(append([]globalStrDictRefPart(nil), reg...), buildTestDictRefPart(extraVals))
+		regWithExtra := buildTestDictRefView(p1Vals, p2Vals, extraVals)
 		for i, s := range extraVals {
 			h := xxh3.Hash([]byte(s))
 			add(h, 3, uint32(i))
@@ -252,7 +272,7 @@ func TestW14B_Q05_DictRefSet_HashCollisionsAndMixedExactness(t *testing.T) {
 		for i := range vals {
 			vals[i] = fmt.Sprintf("ref-compact-%04d", i)
 		}
-		bigReg := []globalStrDictRefPart{buildTestDictRefPart(vals)}
+		bigReg := buildTestDictRefView(vals)
 
 		var rb globalStrDistinctRefPartBuf
 		defer rb.releaseAll(&curMem)
@@ -380,8 +400,8 @@ func openW14BQ05TestCollection(
 			var phPtr *string
 			switch {
 			case withNulls && tag == 5:
-				// Tag == 5 rows are all NULL/Missing so we can test NULL-only filter.
-				if idx%2 == 0 {
+				// Tag == 5 rows (idx%6 == 5) alternate between explicit NULL and Missing.
+				if (idx/6)%2 == 0 {
 					rec["SearchPhrase"] = nil
 				}
 			case tag == 4:
@@ -476,7 +496,7 @@ func TestW14B_Q05_DictRef_EndToEndParityAndActivation(t *testing.T) {
 	mgr, col, cleanup, truth := openW14BQ05TestCollection(t, "w14b_q05_parity", 16, 512, true, true)
 	defer cleanup()
 
-	cacheDisabled := strings.TrimSpace(os.Getenv("TREEDB_COLUMN_BLOCK_CACHE_MB")) == "0"
+	cacheDisabled := columnBlockCacheDisabledByEnv()
 
 	cases := []struct {
 		name           string
@@ -615,7 +635,7 @@ func TestW14B_Q05_DictRef_EndToEndParityAndActivation(t *testing.T) {
 }
 
 func TestW14B_Q05_UncachedBlockCacheDisabledParity(t *testing.T) {
-	if os.Getenv("TREEDB_W14B_UNCACHED_SUBPROC") != "1" && strings.TrimSpace(os.Getenv("TREEDB_COLUMN_BLOCK_CACHE_MB")) != "0" {
+	if os.Getenv("TREEDB_W14B_UNCACHED_SUBPROC") != "1" && !columnBlockCacheDisabledByEnv() {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestW14B_Q05_UncachedBlockCacheDisabledParity$", "-test.v")
 		cmd.Env = append(os.Environ(),
 			"TREEDB_COLUMN_BLOCK_CACHE_MB=0",
@@ -822,6 +842,213 @@ func TestW14B_Q05_TightMemoryAndScanLimits(t *testing.T) {
 	}
 }
 
+func TestW14B_Q05_DictRefCumulativeBudgetAndFallback(t *testing.T) {
+	ctx := context.Background()
+	cacheDisabled := columnBlockCacheDisabledByEnv()
+
+	// 1. Ultra-tiny budget (800 bytes) with a single 1-byte string MUST succeed
+	//    by declining dict-ref registration and leaving room for Phase 2.
+	t.Run("SingleOneByteValueAt800Bytes", func(t *testing.T) {
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		var colOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{
+			"document_format": "json",
+			"primary_layout": "column_shredded",
+			"column_store": {
+				"enabled": true,
+				"retained_payload": "non-column",
+				"profile_support": "benchmark-relaxed",
+				"columns": [
+					{"name": "Phrase", "path": "Phrase", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+				]
+			}
+		}`), &colOpts); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "w14b_800b", Options: colOpts}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		col, err := mgr.OpenCollection("w14b_800b")
+		if err != nil {
+			t.Fatalf("open col: %v", err)
+		}
+		if _, err := col.InsertBatch([][]byte{[]byte("id-1")}, [][]byte{[]byte(`{"Phrase":"a"}`)}); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		plan := QueryPlan{
+			GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "cd", Op: AggCountDistinct, Expr: Field("Phrase")}}},
+		}
+		cp, err := Compile(col, mgr, plan, QueryOptions{
+			NullSemantics:  NullSemanticsSQL,
+			Workers:        1,
+			MaxMemoryBytes: 800,
+		})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec at 800 bytes failed: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("got %+v want 1", res.Rows)
+		}
+		if res.Stats.MemoryBytesUsed > 800 {
+			t.Fatalf("MemoryBytesUsed=%d exceeds 800", res.Stats.MemoryBytesUsed)
+		}
+	})
+
+	// 2. Selective filtered COUNT(DISTINCT) across 20 parts whose individual
+	//    dictionaries (~24 KiB each) each fit MaxMemoryBytes (128 KiB) but
+	//    collectively exceed it (~480 KiB). Must bound cumulative pinned dict
+	//    backing storage <= maxMem/2 and seamlessly fall back to inline records
+	//    for remaining parts without exceeding MaxMemoryBytes.
+	t.Run("CumulativeDictBackingBudgetOverflowFallback", func(t *testing.T) {
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() {
+			_ = d.Close()
+			cleanup()
+		}()
+		mgr := collections.NewCollectionManager(d)
+		var colOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{
+			"document_format": "json",
+			"primary_layout": "column_shredded",
+			"column_store": {
+				"enabled": true,
+				"retained_payload": "non-column",
+				"profile_support": "benchmark-relaxed",
+				"columns": [
+					{"name": "Keep", "path": "Keep", "value_type": "int64", "owner": "typed_column_part"},
+					{"name": "Phrase", "path": "Phrase", "value_type": "string", "dictionary": true, "owner": "typed_column_part"}
+				]
+			}
+		}`), &colOpts); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "w14b_cum_budget", Options: colOpts}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		col, err := mgr.OpenCollection("w14b_cum_budget")
+		if err != nil {
+			t.Fatalf("open col: %v", err)
+		}
+
+		const (
+			numParts    = 20
+			rowsPerPart = 256
+		)
+		pad := strings.Repeat("d", 72)
+		for p := 0; p < numParts; p++ {
+			ids := make([][]byte, rowsPerPart)
+			docs := make([][]byte, rowsPerPart)
+			for i := 0; i < rowsPerPart; i++ {
+				ids[i] = []byte(fmt.Sprintf("cb-%03d-%03d", p, i))
+				keep := 0
+				phrase := fmt.Sprintf("part-%02d-noise-%03d-%s", p, i, pad)
+				if i < 2 {
+					keep = 1
+					phrase = fmt.Sprintf("matched-shared-%d", i)
+				}
+				docs[i] = []byte(fmt.Sprintf(`{"Keep":%d,"Phrase":%q}`, keep, phrase))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch part %d: %v", p, err)
+			}
+		}
+
+		plan := QueryPlan{
+			Filter:  Eq(Field("Keep"), Lit(Int64Value(1))),
+			GroupBy: &GroupBySpec{Aggs: []AggSpec{{Name: "cd", Op: AggCountDistinct, Expr: Field("Phrase")}}},
+		}
+		const budget int64 = 128 * 1024
+
+		var lastStats globalStrDistinctExecStats
+		statsFn := func(st globalStrDistinctExecStats) { lastStats = st }
+		globalStrDistinctStatsHook.Store(&statsFn)
+		defer globalStrDistinctStatsHook.Store(nil)
+
+		for _, workers := range []int{1, 4} {
+			cp, err := Compile(col, mgr, plan, QueryOptions{
+				NullSemantics:  NullSemanticsSQL,
+				Workers:        workers,
+				MaxMemoryBytes: budget,
+			})
+			if err != nil {
+				t.Fatalf("compile w=%d: %v", workers, err)
+			}
+			lastStats = globalStrDistinctExecStats{}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec w=%d budget=%d: %v", workers, budget, err)
+			}
+			if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 2 {
+				t.Fatalf("w=%d got %+v want 2", workers, res.Rows)
+			}
+			if res.Stats.MemoryBytesUsed > budget {
+				t.Fatalf("w=%d MemoryBytesUsed=%d exceeds budget=%d", workers, res.Stats.MemoryBytesUsed, budget)
+			}
+			if !cacheDisabled {
+				if lastStats.dictRefMemBytes > budget/2 {
+					t.Fatalf("w=%d dictRefMemBytes=%d exceeds budget/2=%d", workers, lastStats.dictRefMemBytes, budget/2)
+				}
+				if lastStats.dictRefParts == 0 || lastStats.dictRefParts >= numParts {
+					t.Fatalf("w=%d expected partial dict-ref pinning (0 < parts < %d), got %+v", workers, numParts, lastStats)
+				}
+				if lastStats.dictRefRecs == 0 || lastStats.inlineRecs == 0 {
+					t.Fatalf("w=%d expected seamless dict-ref + inline overflow fallback, got %+v", workers, lastStats)
+				}
+			}
+		}
+	})
+
+	// 3. Multi-block registry lookup across >128 parts (crossing both 16-entry
+	//    block boundaries and outer slice growth at cap=8 -> 16 blocks).
+	t.Run("MultiBlockDictRefViewLookup", func(t *testing.T) {
+		const nParts = 140
+		partVals := make([][]string, nParts)
+		for p := 0; p < nParts; p++ {
+			partVals[p] = []string{
+				fmt.Sprintf("shared-%02d", p%10),
+				fmt.Sprintf("unique-part-%03d", p),
+			}
+		}
+		view := buildTestDictRefView(partVals...)
+		var curMem, peakMem atomic.Int64
+		set := newGlobalStrDictRefSet(64)
+		set.accounted = set.approxBytes()
+		curMem.Store(set.accounted)
+		peakMem.Store(set.accounted)
+
+		var buf []byte
+		recs := 0
+		for p := 0; p < nParts; p++ {
+			for code, s := range partVals[p] {
+				buf = appendTestRefRec(buf, xxh3.Hash([]byte(s)), uint32(p+1), uint32(code))
+				recs++
+			}
+		}
+		if err := set.consumeRefChunk(ctx, nil, buf, recs, view, 0, &curMem, &peakMem); err != nil {
+			t.Fatalf("consumeRefChunk: %v", err)
+		}
+		want := 10 + nParts
+		if set.count != want {
+			t.Fatalf("set.count=%d want %d", set.count, want)
+		}
+	})
+}
+
 func TestW14B_Q05_ConcurrentRace(t *testing.T) {
 	ctx := context.Background()
 	mgr, col, cleanup, truth := openW14BQ05TestCollection(t, "w14b_q05_race", 12, 384, true, true)
@@ -984,14 +1211,21 @@ func BenchmarkW14B_Q05_GlobalStringCountDistinct_AB(b *testing.B) {
 				if err != nil {
 					b.Fatalf("compile: %v", err)
 				}
-				// Warm block cache + DictHashes before timed A/B runs.
+				// Warm block cache + DictHashes and verify dict-ref availability before timed A/B runs.
+				var warmStats globalStrDistinctExecStats
+				warmHook := func(st globalStrDistinctExecStats) { warmStats = st }
+				globalStrDistinctStatsHook.Store(&warmHook)
 				globalStrDistinctDictRefForceDisable.Store(false)
 				warmRes, err := cp.Execute(ctx)
+				globalStrDistinctStatsHook.Store(nil)
 				if err != nil {
 					b.Fatalf("warm exec: %v", err)
 				}
 				if len(warmRes.Rows) != 1 || warmRes.Rows[0].Values[0].I64 != want {
 					b.Fatalf("warm got %+v want %d", warmRes.Rows, want)
+				}
+				if warmStats.dictRefParts == 0 || warmStats.dictRefRecs == 0 {
+					b.Skipf("column block cache disabled or immutable dicts unavailable (stats=%+v); skipping A/B comparison", warmStats)
 				}
 
 				for _, mode := range []struct {
@@ -1004,9 +1238,23 @@ func BenchmarkW14B_Q05_GlobalStringCountDistinct_AB(b *testing.B) {
 					b.Run(fmt.Sprintf("w%d/%s", workers, mode.label), func(b *testing.B) {
 						globalStrDistinctDictRefForceDisable.Store(mode.disable)
 						defer globalStrDistinctDictRefForceDisable.Store(false)
-						// One untimed run to warm mode-specific sync.Pool slabs.
-						if _, err := cp.Execute(ctx); err != nil {
+						// One untimed run to warm mode-specific sync.Pool slabs and verify arm activation.
+						var armStats globalStrDistinctExecStats
+						armHook := func(st globalStrDistinctExecStats) { armStats = st }
+						globalStrDistinctStatsHook.Store(&armHook)
+						_, err := cp.Execute(ctx)
+						globalStrDistinctStatsHook.Store(nil)
+						if err != nil {
 							b.Fatalf("pool warm: %v", err)
+						}
+						if mode.disable {
+							if armStats.dictRefRecs != 0 || armStats.inlineRecs == 0 {
+								b.Fatalf("BEFORE arm expected inline records only, got %+v", armStats)
+							}
+						} else {
+							if armStats.dictRefParts == 0 || armStats.dictRefRecs == 0 || armStats.inlineRecs != 0 {
+								b.Fatalf("AFTER arm expected pure dict-ref records, got %+v", armStats)
+							}
 						}
 						b.ReportAllocs()
 						b.ResetTimer()

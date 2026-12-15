@@ -4865,6 +4865,7 @@ var globalStrDistinctDictRefAllowPartHook atomic.Pointer[func(*collections.Proje
 
 type globalStrDistinctExecStats struct {
 	dictRefParts    int64
+	dictRefMemBytes int64
 	dictRefRecs     int64
 	inlineRecs      int64
 	pureDictRefPart int64
@@ -4876,6 +4877,13 @@ type globalStrDistinctExecStats struct {
 // end of tryExecColumnarGlobalStringCountDistinct with execution breakdown.
 var globalStrDistinctStatsHook atomic.Pointer[func(globalStrDistinctExecStats)]
 
+const (
+	globalStrDictRefBlockShift = 4
+	globalStrDictRefBlockSize  = 1 << globalStrDictRefBlockShift // 16 stable entries per block (768 B on 64-bit)
+	globalStrDictRefBlockMask  = globalStrDictRefBlockSize - 1
+	minDictRefMaxMemBytes      = int64(64 << 10) // skip dict-ref pinning under ultra-tiny (< 64 KiB) MaxMemoryBytes budgets
+)
+
 // globalStrDictRefPart pins an immutable cached dictionary (DictArena,
 // DictOffsets) for the duration of a single global string COUNT(DISTINCT) query
 // so Phase 1 scatters fixed 16-byte (hash, refID, code) tuples with zero string
@@ -4885,10 +4893,28 @@ type globalStrDictRefPart struct {
 	offsets []uint32
 }
 
-const dictRefPartSizeBytes = int64(unsafe.Sizeof(globalStrDictRefPart{}))
+type globalStrDictRefBlock [globalStrDictRefBlockSize]globalStrDictRefPart
 
-func (p globalStrDictRefPart) bytesAt(code uint32) []byte {
+const (
+	dictRefBlockSizeBytes = int64(unsafe.Sizeof(globalStrDictRefBlock{}))
+	dictRefPtrSizeBytes   = int64(unsafe.Sizeof((*globalStrDictRefBlock)(nil)))
+)
+
+// globalStrDictRefView provides lock-free O(1) read access to pinned immutable
+// dictionaries stored in stable fixed-size blocks so concurrent worker snapshots
+// never race and individual blocks are never reallocated on growth.
+type globalStrDictRefView []*globalStrDictRefBlock
+
+func (v globalStrDictRefView) bytesAt(refID, code uint32) []byte {
+	idx := refID - 1
+	p := &v[idx>>globalStrDictRefBlockShift][idx&globalStrDictRefBlockMask]
 	return p.arena[p.offsets[code]:p.offsets[code+1]]
+}
+
+func (v globalStrDictRefView) lenAt(refID, code uint32) uint32 {
+	idx := refID - 1
+	offs := v[idx>>globalStrDictRefBlockShift][idx&globalStrDictRefBlockMask].offsets
+	return offs[code+1] - offs[code]
 }
 
 // globalStrDictRefEntry is a 16-byte pointer-free open-addressing hash-set slot
@@ -4996,7 +5022,7 @@ func (s *globalStrDictRefSet) consumeRefChunk(
 	cancel *atomic.Bool,
 	buf []byte,
 	count int,
-	reg []globalStrDictRefPart,
+	reg globalStrDictRefView,
 	maxMem int64,
 	curMem, peakMem *atomic.Int64,
 ) error {
@@ -5035,10 +5061,10 @@ func (s *globalStrDictRefSet) consumeRefChunk(
 					break
 				}
 				if !haveCand {
-					candBytes = reg[uint32(refCode>>32)-1].bytesAt(uint32(refCode))
+					candBytes = reg.bytesAt(uint32(refCode>>32), uint32(refCode))
 					haveCand = true
 				}
-				eBytes := reg[uint32(e.refCode>>32)-1].bytesAt(uint32(e.refCode))
+				eBytes := reg.bytesAt(uint32(e.refCode>>32), uint32(e.refCode))
 				if len(eBytes) == len(candBytes) && dictEvalBytesEqualSameLen(eBytes, candBytes) {
 					dup = true
 					break
@@ -5318,7 +5344,7 @@ func (s *globalStrDistinctPhase2Set) consumeRefChunkMixed(
 	cancel *atomic.Bool,
 	buf []byte,
 	count int,
-	reg []globalStrDictRefPart,
+	reg globalStrDictRefView,
 	maxMem int64,
 	curMem, peakMem *atomic.Int64,
 ) error {
@@ -5375,14 +5401,14 @@ func (s *globalStrDistinctPhase2Set) consumeRefChunkMixed(
 						break
 					}
 					if !haveCand {
-						candBytes = reg[refID-1].bytesAt(code)
+						candBytes = reg.bytesAt(refID, code)
 						haveCand = true
 					}
 					if em.length == uint32(len(candBytes)) {
 						var eBytes []byte
 						if ec&globalStrEntryChunkDictRefBit != 0 {
-							eRef := (ec &^ globalStrEntryChunkDictRefBit) - 1
-							eBytes = reg[eRef].bytesAt(em.off)
+							eRef := ec &^ globalStrEntryChunkDictRefBit
+							eBytes = reg.bytesAt(eRef, em.off)
 						} else {
 							eBytes = chunks[ec][em.off : em.off+em.length]
 						}
@@ -5428,8 +5454,7 @@ func (s *globalStrDistinctPhase2Set) consumeRefChunkMixed(
 		if haveCand {
 			blen = uint32(len(candBytes))
 		} else {
-			offs := reg[refID-1].offsets
-			blen = offs[code+1] - offs[code]
+			blen = reg.lenAt(refID, code)
 		}
 		idx := len(entries)
 		buckets[bpos] = tagHi | uint32(idx)
@@ -5953,7 +5978,7 @@ func (rb *globalStrDistinctRefPartBuf) appendChunked(h, refCode uint64, wantCap 
 	rb.appendInline(h, refCode)
 }
 
-func globalStrRefChunkContains(buf []byte, recs int, h, refCode uint64, reg []globalStrDictRefPart) bool {
+func globalStrRefChunkContains(buf []byte, recs int, h, refCode uint64, reg globalStrDictRefView) bool {
 	if recs <= 0 {
 		return false
 	}
@@ -5970,10 +5995,10 @@ func globalStrRefChunkContains(buf []byte, recs int, h, refCode uint64, reg []gl
 				return true
 			}
 			if !haveCand {
-				candBytes = reg[uint32(refCode>>32)-1].bytesAt(uint32(refCode))
+				candBytes = reg.bytesAt(uint32(refCode>>32), uint32(refCode))
 				haveCand = true
 			}
-			eBytes := reg[uint32(eRefCode>>32)-1].bytesAt(uint32(eRefCode))
+			eBytes := reg.bytesAt(uint32(eRefCode>>32), uint32(eRefCode))
 			if len(eBytes) == len(candBytes) && dictEvalBytesEqualSameLen(eBytes, candBytes) {
 				return true
 			}
@@ -5982,7 +6007,7 @@ func globalStrRefChunkContains(buf []byte, recs int, h, refCode uint64, reg []gl
 	return false
 }
 
-func (rb *globalStrDistinctRefPartBuf) contains(h, refCode uint64, reg []globalStrDictRefPart) bool {
+func (rb *globalStrDistinctRefPartBuf) contains(h, refCode uint64, reg globalStrDictRefView) bool {
 	for i := range rb.chunks {
 		if globalStrRefChunkContains(rb.chunks[i].data, rb.chunks[i].recs, h, refCode, reg) {
 			return true
@@ -5994,7 +6019,7 @@ func (rb *globalStrDistinctRefPartBuf) contains(h, refCode uint64, reg []globalS
 	return false
 }
 
-func (rb *globalStrDistinctRefPartBuf) compactSingleBufZeroAlloc(reg []globalStrDictRefPart) {
+func (rb *globalStrDistinctRefPartBuf) compactSingleBufZeroAlloc(reg globalStrDictRefView) {
 	if len(rb.chunks) != 0 || rb.curRecs <= 1 {
 		rb.compactedCount = rb.count
 		return
@@ -6025,7 +6050,7 @@ func (rb *globalStrDistinctRefPartBuf) compactSingleBufZeroAlloc(reg []globalStr
 
 func (rb *globalStrDistinctRefPartBuf) compactInPlace(
 	compSet *globalStrDictRefSet,
-	reg []globalStrDictRefPart,
+	reg globalStrDictRefView,
 	minSlabCap, maxSlabCap int,
 	maxMem int64,
 	curMem, peakMem *atomic.Int64,
@@ -6322,7 +6347,12 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	}
 	colSlot := agg.fastSlot
 	pressureWatermark := (maxMem * 3) / 4
+	maxDictRefBudget := maxMem / 2
+	phase2Headroom := int64(workers)*256 + 256
 	tinyBudget := maxMem > 0 && maxMem < 1<<20
+	if tinyBudget {
+		maxDictRefBudget = maxMem / 3
+	}
 	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, globalStrDistinctPartCount, maxMem)
 
 	var (
@@ -6332,13 +6362,14 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		hasEmpty          atomic.Bool
 		fallbackNeeded    atomic.Bool
 		dictRefMu         sync.Mutex
-		dictRefReg        []globalStrDictRefPart
+		dictRefBlocks     globalStrDictRefView
+		dictRefCount      uint32
 		dictRefMem        int64
 		workerSeen        = make([][]uint8, workers)
 		workerNewCodes    = make([][]uint32, workers)
 		workerNewCodesMem = make([]int64, workers)
 		workerPartTrack   = make([]globalStrDistinctPartTracker, workers)
-		workerRegSnap     = make([][]globalStrDictRefPart, workers)
+		workerRegSnap     = make([]globalStrDictRefView, workers)
 		workerSelRows     = make([][]int, workers)
 		workerLutScratch  = make([][]uint8, workers)
 		workerParts       = make([]*globalStrDistinctWorkerParts, workers)
@@ -6364,39 +6395,85 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		}
 	}
 
-	registerDictRef := func(arena []byte, offsets []uint32) (uint32, []globalStrDictRefPart, bool) {
+	registerDictRef := func(arena []byte, offsets []uint32) (uint32, globalStrDictRefView, bool) {
 		dictRefMu.Lock()
-		if len(dictRefReg) >= math.MaxInt32 {
+		// Deduplicate identical cached dictionaries across workers so pinned
+		// backing storage is charged at most once per unique dictionary.
+		offPtr := &offsets[0]
+		for bi, blk := range dictRefBlocks {
+			limit := globalStrDictRefBlockSize
+			if rem := int(dictRefCount) - bi*globalStrDictRefBlockSize; rem < limit {
+				limit = rem
+			}
+			for j := 0; j < limit; j++ {
+				if &blk[j].offsets[0] == offPtr {
+					id := uint32(bi*globalStrDictRefBlockSize + j + 1)
+					snap := dictRefBlocks
+					dictRefMu.Unlock()
+					return id, snap, true
+				}
+			}
+		}
+		if dictRefCount >= math.MaxInt32 {
 			dictRefMu.Unlock()
 			return 0, nil, false
 		}
-		if len(dictRefReg) == cap(dictRefReg) {
-			newCap := cap(dictRefReg) * 2
-			if newCap < 16 {
-				newCap = 16
-			}
-			needDelta := int64(newCap-cap(dictRefReg)) * dictRefPartSizeBytes
-			if maxMem > 0 {
-				if !tryReserveAtomicMem(&curMem, &peakMem, needDelta, maxMem) {
-					newCap = len(dictRefReg) + 1
-					needDelta = int64(newCap-cap(dictRefReg)) * dictRefPartSizeBytes
-					if !tryReserveAtomicMem(&curMem, &peakMem, needDelta, maxMem) {
-						dictRefMu.Unlock()
-						return 0, nil, false
-					}
-				}
-				dictRefMem += needDelta
-			} else {
-				tryReserveAtomicMem(&curMem, &peakMem, needDelta, 0)
-				dictRefMem += needDelta
-			}
-			next := make([]globalStrDictRefPart, len(dictRefReg), newCap)
-			copy(next, dictRefReg)
-			dictRefReg = next
+
+		slotInBlock := int(dictRefCount & globalStrDictRefBlockMask)
+		needNewBlock := slotInBlock == 0
+		var blockBytes int64
+		if needNewBlock {
+			blockBytes = dictRefBlockSizeBytes
 		}
-		dictRefReg = append(dictRefReg, globalStrDictRefPart{arena: arena, offsets: offsets})
-		refID := uint32(len(dictRefReg)) // 1-based so refCode == 0 is always empty slot
-		snap := dictRefReg
+		needGrowOuter := needNewBlock && len(dictRefBlocks) == cap(dictRefBlocks)
+		var newOuterCap int
+		var outerBytes int64
+		if needGrowOuter {
+			newOuterCap = cap(dictRefBlocks) * 2
+			if newOuterCap < 8 {
+				newOuterCap = 8
+			}
+			// Charge the full new outer pointer slice (not only the delta) so
+			// any superseded outer slice retained by a concurrent worker
+			// snapshot during Phase 1 remains accounted until defer releases it.
+			outerBytes = int64(newOuterCap) * dictRefPtrSizeBytes
+		}
+		var backingBytes int64
+		if maxMem > 0 {
+			backingBytes = int64(len(arena)) + int64(len(offsets))*4
+		}
+		needTotal := backingBytes + blockBytes + outerBytes
+
+		if maxMem > 0 {
+			effectiveLimit := maxMem - phase2Headroom
+			if effectiveLimit <= 0 || dictRefMem+needTotal > maxDictRefBudget {
+				dictRefMu.Unlock()
+				return 0, nil, false
+			}
+			if !tryReserveAtomicMem(&curMem, &peakMem, needTotal, effectiveLimit) {
+				dictRefMu.Unlock()
+				return 0, nil, false
+			}
+			dictRefMem += needTotal
+		} else if needTotal > 0 {
+			tryReserveAtomicMem(&curMem, &peakMem, needTotal, 0)
+			dictRefMem += needTotal
+		}
+
+		if needNewBlock {
+			blk := new(globalStrDictRefBlock)
+			if needGrowOuter {
+				next := make(globalStrDictRefView, len(dictRefBlocks), newOuterCap)
+				copy(next, dictRefBlocks)
+				dictRefBlocks = next
+			}
+			dictRefBlocks = append(dictRefBlocks, blk)
+		}
+		blk := dictRefBlocks[dictRefCount>>globalStrDictRefBlockShift]
+		blk[slotInBlock] = globalStrDictRefPart{arena: arena, offsets: offsets}
+		dictRefCount++
+		refID := dictRefCount // 1-based so refCode == 0 is always empty slot
+		snap := dictRefBlocks
 		dictRefMu.Unlock()
 		return refID, snap, true
 	}
@@ -6911,7 +6988,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 				if !col.DictImmutable || len(col.DictOffsets) != dictLen+1 || len(col.DictHashes) < dictLen || globalStrDistinctDictRefForceDisable.Load() {
 					return 0, false
 				}
-				if maxMem > 0 && int64(len(col.DictArena)) > maxMem {
+				if maxMem > 0 && (maxMem < minDictRefMaxMemBytes || int64(len(col.DictArena))+int64(len(col.DictOffsets))*4 > maxDictRefBudget) {
 					return 0, false
 				}
 				if hook := globalStrDistinctDictRefAllowPartHook.Load(); hook != nil && !(*hook)(batch) {
@@ -7353,7 +7430,8 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	var partRefCounts [globalStrDistinctPartCount]int
 	var partByteSizes [globalStrDistinctPartCount]int
 	var execStats globalStrDistinctExecStats
-	execStats.dictRefParts = int64(len(dictRefReg))
+	execStats.dictRefParts = int64(dictRefCount)
+	execStats.dictRefMemBytes = dictRefMem
 	nonEmptyCount := 0
 	for p := 0; p < globalStrDistinctPartCount; p++ {
 		inCnt, refCnt, bs := 0, 0, 0
@@ -7532,13 +7610,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 						if ch.recs == 0 {
 							continue
 						}
-						if err := refSet.consumeRefChunk(ctx, &cancelPhase2, ch.data, ch.recs, dictRefReg, maxMem, &curMem, &peakMem); err != nil {
+						if err := refSet.consumeRefChunk(ctx, &cancelPhase2, ch.data, ch.recs, dictRefBlocks, maxMem, &curMem, &peakMem); err != nil {
 							setPhase2Err(err)
 							return
 						}
 					}
 					if rb.curRecs > 0 {
-						if err := refSet.consumeRefChunk(ctx, &cancelPhase2, rb.buf, rb.curRecs, dictRefReg, maxMem, &curMem, &peakMem); err != nil {
+						if err := refSet.consumeRefChunk(ctx, &cancelPhase2, rb.buf, rb.curRecs, dictRefBlocks, maxMem, &curMem, &peakMem); err != nil {
 							setPhase2Err(err)
 							return
 						}
@@ -7655,13 +7733,13 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 							if ch.recs == 0 {
 								continue
 							}
-							if err := set.consumeRefChunkMixed(ctx, &cancelPhase2, ch.data, ch.recs, dictRefReg, maxMem, &curMem, &peakMem); err != nil {
+							if err := set.consumeRefChunkMixed(ctx, &cancelPhase2, ch.data, ch.recs, dictRefBlocks, maxMem, &curMem, &peakMem); err != nil {
 								setPhase2Err(err)
 								return
 							}
 						}
 						if rb.curRecs > 0 {
-							if err := set.consumeRefChunkMixed(ctx, &cancelPhase2, rb.buf, rb.curRecs, dictRefReg, maxMem, &curMem, &peakMem); err != nil {
+							if err := set.consumeRefChunkMixed(ctx, &cancelPhase2, rb.buf, rb.curRecs, dictRefBlocks, maxMem, &curMem, &peakMem); err != nil {
 								setPhase2Err(err)
 								return
 							}

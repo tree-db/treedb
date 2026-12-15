@@ -156,7 +156,7 @@ func (e *exactSizeReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (b *HTTPBackend) putHTTPClient() *http.Client {
+func (b *HTTPBackend) mutationHTTPClient(expectedMethod string) *http.Client {
 	base := b.httpClient()
 	cloned := *base
 	prev := cloned.CheckRedirect
@@ -166,12 +166,12 @@ func (b *HTTPBackend) putHTTPClient() *http.Client {
 		originCheck, originErr = sameOriginRedirectCheck(b.BaseURL, prev)
 	}
 	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req == nil || req.Method != http.MethodPut {
+		if req == nil || req.Method != expectedMethod {
 			method := ""
 			if req != nil {
 				method = req.Method
 			}
-			return fmt.Errorf("objstore: refused method-changing redirect from PUT to %s", method)
+			return fmt.Errorf("objstore: refused method-changing redirect from %s to %s", expectedMethod, method)
 		}
 		if originErr != nil {
 			return originErr
@@ -213,7 +213,7 @@ func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, con
 		req.Header.Set(condHeader, condValue)
 	}
 
-	resp, err := b.putHTTPClient().Do(req)
+	resp, err := b.mutationHTTPClient(http.MethodPut).Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -394,7 +394,7 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 		}
 	}
 
-	resp, err := b.putHTTPClient().Do(req)
+	resp, err := b.mutationHTTPClient(http.MethodPut).Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -421,6 +421,9 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 // PutIfAbsent atomically creates key on the local filesystem only if it does
 // not already exist, returning its quoted SHA-256 ETag or ErrPreconditionFailed.
 func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ string) (string, error) {
+	if !fsSupportsCrossProcessCAS {
+		return "", fmt.Errorf("objstore: FSBackend conditional CAS requires OS cross-process file locking: %w", errors.ErrUnsupported)
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -488,6 +491,9 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 // PutIfMatch atomically replaces key on the local filesystem only if key exists
 // and its current ETag equals expectedETag.
 func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, expectedETag string) (string, error) {
+	if !fsSupportsCrossProcessCAS {
+		return "", fmt.Errorf("objstore: FSBackend conditional CAS requires OS cross-process file locking: %w", errors.ErrUnsupported)
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return "", err

@@ -1929,6 +1929,60 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 			t.Fatalf("missing <IsTruncated> caused deletions: deleteCalls=%d orphanExists=%v", gotDeletes, env.exists("objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/orphan.log"))
 		}
 	})
+
+	// 302 DELETE -> GET 200 redirect on an expired manifest MUST fail closed
+	// in HTTPBackend.Delete and abort GC BEFORE any referenced segments are deleted!
+	t.Run("DeleteRedirectToGETAbortsGCBeforeDeletingSegments", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		now := time.Now().UTC()
+		env := &gcTestEnv{mb: mb, prefix: "delredir", now: now}
+		mB := env.publishSyntheticSnapshot(t, "snap-B", now.Add(-4*time.Hour), now.Add(-4*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-B-protected")}, nil, false)
+		env.publishSyntheticSnapshot(t, "snap-A", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-A-live")}, nil, true)
+
+		mock := &s3ListMockServer{mb: mb}
+		var mu sync.Mutex
+		getTargetHits := 0
+		segDeleteCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/get-ok" {
+				mu.Lock()
+				getTargetHits++
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+				return
+			}
+			if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/snapshots/snap-B/manifest.json") {
+				http.Redirect(w, r, "/get-ok", http.StatusFound)
+				return
+			}
+			if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/objects/") {
+				mu.Lock()
+				segDeleteCalls++
+				mu.Unlock()
+			}
+			mock.ServeHTTP(w, r)
+		}))
+		defer srv.Close()
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		_, err := objstore.GarbageCollectRemote(ctx, hb, "delredir", objstore.GCOptions{KeepRecentSnapshots: 1})
+		if err == nil || !strings.Contains(err.Error(), "method-changing redirect") {
+			t.Fatalf("expected GC DELETE 302->GET to fail with method-changing redirect error, got %v", err)
+		}
+		mu.Lock()
+		gotGetHits := getTargetHits
+		gotSegDeletes := segDeleteCalls
+		mu.Unlock()
+		if gotGetHits != 0 || gotSegDeletes != 0 {
+			t.Fatalf("DELETE redirect leaked GET=%d or deleted segments=%d (want 0, 0)", gotGetHits, gotSegDeletes)
+		}
+		if !env.exists("snapshots/snap-B/manifest.json") || !env.exists(mB.RemoteSegments[0].ObjectKey) {
+			t.Fatal("expired manifest or its referenced segment was deleted despite failed redirected DELETE!")
+		}
+	})
 }
 
 type conditionalWithoutGetWithETagBackend struct {
@@ -2147,26 +2201,20 @@ func TestGarbageCollectRemote_GCGenerationPreventsStalePreGCETagReuse(t *testing
 	}
 
 	// A post-GC stale rollback holding pre-GC ETag eA that calls
-	// PublishManifestConditional from scratch MUST fail with
-	// ErrPreconditionFailed leaving the live pointer intact at snap-A, and a
-	// subsequent fenced GC cleanly reaps any orphaned versioned manifest!
+	// PublishManifestConditional from scratch MUST reject the stale ETag
+	// BEFORE writing snapshots/snap-B/manifest.json, leaving both the live
+	// pointer intact at snap-A and snapshots/snap-B/manifest.json absent!
 	if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mB, eA); !errors.Is(err, objstore.ErrPreconditionFailed) {
 		t.Fatalf("post-GC stale rollback err=%v, want ErrPreconditionFailed", err)
+	}
+	if env.exists("snapshots/snap-B/manifest.json") {
+		t.Fatal("post-GC stale rollback recreated deleted snapshots/snap-B/manifest.json before rejecting stale ETag!")
 	}
 	rawAfterStale, _ := mb.Get(ctx, prefix+"/manifest.json")
 	var afterStale objstore.SnapshotManifest
 	_ = json.Unmarshal(rawAfterStale, &afterStale)
 	if afterStale.SnapshotID != mA.SnapshotID {
 		t.Fatalf("live manifest corrupted by post-GC stale rollback: got %q want %q", afterStale.SnapshotID, mA.SnapshotID)
-	}
-	if _, err := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
-		KeepRecentSnapshots: 1,
-		LeaseTTL:            2 * time.Minute,
-	}); err != nil {
-		t.Fatalf("subsequent GC cleanup failed: %v", err)
-	}
-	if env.exists("snapshots/snap-B/manifest.json") {
-		t.Fatal("subsequent fenced GC did not reap orphaned snapshots/snap-B/manifest.json")
 	}
 
 	// GCGeneration == math.MaxUint64 MUST fail closed in both

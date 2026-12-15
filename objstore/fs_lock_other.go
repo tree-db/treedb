@@ -7,6 +7,8 @@ import (
 	"os"
 )
 
+const fsSupportsCrossProcessCAS = false
+
 func isNotDirError(err error) bool {
 	return false
 }

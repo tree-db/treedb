@@ -166,7 +166,7 @@ func (b *HTTPBackend) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	b.applyHeaders(req)
-	resp, err := b.httpClient().Do(req)
+	resp, err := b.mutationHTTPClient(http.MethodDelete).Do(req)
 	if err != nil {
 		return err
 	}
@@ -174,6 +174,9 @@ func (b *HTTPBackend) Delete(ctx context.Context, key string) error {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}()
+	if resp.Request != nil && resp.Request.Method != http.MethodDelete {
+		return fmt.Errorf("objstore: DELETE %q unexpectedly redirected to %s (status %d)", key, resp.Request.Method, resp.StatusCode)
+	}
 	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
 		return nil
 	}

@@ -16,6 +16,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const fsSupportsCrossProcessCAS = true
+
 func isNotDirError(err error) bool {
 	return false
 }

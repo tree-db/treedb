@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const fsSupportsCrossProcessCAS = true
+
 func isNotDirError(err error) bool {
 	return errors.Is(err, syscall.ENOTDIR)
 }

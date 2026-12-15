@@ -1071,11 +1071,12 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 			return "", fmt.Errorf("objstore: PublishManifestConditional with expectedETag requires Get on authoritative backend for GC lease verification: %w", errors.ErrUnsupported)
 		}
 		var (
-			curRaw []byte
-			getErr error
+			curRaw  []byte
+			curETag string
+			getErr  error
 		)
 		if gwe, ok := authAny.(GetWithETagBackend); ok {
-			curRaw, _, getErr = gwe.GetWithETag(ctx, pointerKey)
+			curRaw, curETag, getErr = gwe.GetWithETag(ctx, pointerKey)
 		} else {
 			curRaw, getErr = getter.Get(ctx, pointerKey)
 		}
@@ -1091,6 +1092,12 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 				return "", leaseErr
 			}
 			curGCGen = curManifest.GCGeneration
+		}
+		// Reject stale expectedETag before writing snapshots/<id>/manifest.json
+		// so a stale rollback resuming after GC cannot recreate deleted
+		// versioned manifests.
+		if curETag != "" && !etagsMatch(curETag, expected) {
+			return "", fmt.Errorf("objstore: pointer manifest %q ETag %s != expected %s: %w", pointerKey, curETag, expected, ErrPreconditionFailed)
 		}
 	}
 

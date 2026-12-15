@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 )
 
@@ -687,5 +689,102 @@ func TestCommandWALStatsDisabledDoesNotScanWAL(t *testing.T) {
 		if got := commandWALTestStatUint64(t, stats, key); got != 0 {
 			t.Fatalf("%s=%d, want 0 for disabled command WAL (stats=%#v)", key, got, stats)
 		}
+	}
+}
+
+func TestCommandWALDependencyDebt_AddEmptyLSNCoalescingAndErrors(t *testing.T) {
+	var nilDebt *CommandWALDependencyDebt
+	if err := nilDebt.addEmptyLSN(1); err == nil {
+		t.Fatal("expected nil debt addEmptyLSN to fail")
+	}
+
+	var debt CommandWALDependencyDebt
+	if err := debt.addEmptyLSN(0); err == nil {
+		t.Fatal("expected zero LSN addEmptyLSN to fail")
+	}
+	for lsn := uint64(1); lsn <= 5; lsn++ {
+		if err := debt.addEmptyLSN(lsn); err != nil {
+			t.Fatalf("addEmptyLSN(%d): %v", lsn, err)
+		}
+	}
+	if err := debt.addEmptyLSN(5); err == nil {
+		t.Fatal("expected duplicate LSN addEmptyLSN to fail")
+	}
+	if err := debt.addEmptyLSN(3); err == nil {
+		t.Fatal("expected out-of-order LSN addEmptyLSN to fail")
+	}
+	if len(debt.entries) != 1 || debt.entries[0].firstLSN != 1 || debt.entries[0].lastLSN != 5 {
+		t.Fatalf("expected coalesced [1,5], got %+v", debt.entries)
+	}
+	st := debt.stats(time.Now())
+	if st.entries != 5 {
+		t.Fatalf("stats.entries=%d, want 5", st.entries)
+	}
+	// Non-contiguous gap starts a new entry; retry split and partial release preserve exact counts.
+	if err := debt.addEmptyLSN(8); err != nil {
+		t.Fatalf("addEmptyLSN(8): %v", err)
+	}
+	if len(debt.entries) != 2 {
+		t.Fatalf("expected 2 entries across gap, got %d", len(debt.entries))
+	}
+	debt.noteRetryThrough(3)
+	if got := debt.stats(time.Now()).retries; got != 3 {
+		t.Fatalf("retries=%d, want 3", got)
+	}
+	debt.releaseThrough(4)
+	if st := debt.stats(time.Now()); st.entries != 2 || st.retries != 0 {
+		t.Fatalf("after releaseThrough(4): entries=%d retries=%d, want entries=2 retries=0", st.entries, st.retries)
+	}
+}
+
+func TestCommandWALRelaxedPointFastPathStatsParity(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		Durability:             DurabilityWALOnRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	var nextRev page.EntryRevision = 10
+	assignRev := func() page.EntryRevision {
+		nextRev++
+		return nextRev
+	}
+	var lastLSN uint64
+	for i := 0; i < 4; i++ {
+		lsn, rev, err := db.AppendRawKVPointCommandWALTrustedReturningRevision(
+			commitlog.RawKVOpSet,
+			[]byte("relaxed-key"),
+			[]byte("relaxed-val"),
+			assignRev,
+			RawKVCommandWALAppendRelaxed,
+		)
+		if err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+		if lsn == 0 || rev == page.LegacyEntryRevision {
+			t.Fatalf("append %d: invalid lsn=%d rev=%d", i, lsn, rev)
+		}
+		lastLSN = lsn
+	}
+	stats := db.Stats()
+	for key, want := range map[string]uint64{
+		"treedb.command_wal.append.count_total":       4,
+		"treedb.command_wal.append.point.count_total": 4,
+		"treedb.command_wal.flush.count_total":        4,
+		"treedb.command_wal.flush.point.count_total":  4,
+		"treedb.command_wal.sync.count_total":         0,
+	} {
+		if got := commandWALTestStatUint64(t, stats, key); got != want {
+			t.Fatalf("%s=%d, want %d", key, got, want)
+		}
+	}
+	if got := db.commandWALLiveAcceptedMax.Load(); got < lastLSN {
+		t.Fatalf("commandWALLiveAcceptedMax=%d, want >= %d", got, lastLSN)
 	}
 }

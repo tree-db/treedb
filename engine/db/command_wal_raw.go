@@ -3133,20 +3133,14 @@ func (db *DB) AppendRawKVPointCommandWALTrustedReturningRevision(op commitlog.Ra
 		return 0, page.LegacyEntryRevision, err
 	}
 	defer db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
-	if db.closing.Load() {
-		return 0, page.LegacyEntryRevision, ErrClosed
-	}
 	if db.commandJournal == nil {
 		return 0, page.LegacyEntryRevision, db.commandWALJournalUnavailableError()
-	}
-	if db.commandWALFlushPoisoned.Load() {
-		return 0, page.LegacyEntryRevision, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
 	}
 	revision := assignRevision()
 	if revision == page.LegacyEntryRevision {
 		return 0, page.LegacyEntryRevision, fmt.Errorf("%w: command wal revision allocator returned legacy revision", ErrCommandWALRejected)
 	}
-	lsn, err := db.appendRawKVPointCommandWALV2Direct(op, key, value, uint64(revision), mode)
+	lsn, err := db.appendRawKVPointCommandWALV2Direct(op, key, value, uint64(revision), mode, true)
 	return lsn, revision, err
 }
 
@@ -3164,19 +3158,13 @@ func (db *DB) appendRawKVPointCommandWALTrustedWithRevision(op commitlog.RawKVOp
 		return 0, err
 	}
 	defer db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
-	if db.closing.Load() {
-		return 0, ErrClosed
-	}
 	if db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()
 	}
-	if err := db.commandWALPoisonedError(); err != nil {
-		return 0, err
-	}
-	return db.appendRawKVPointCommandWALV2Direct(op, key, value, revision, rawKVCommandWALAppendMode(sync))
+	return db.appendRawKVPointCommandWALV2Direct(op, key, value, revision, rawKVCommandWALAppendMode(sync), true)
 }
 
-func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, value []byte, revision uint64, mode RawKVCommandWALAppendMode) (uint64, error) {
+func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, value []byte, revision uint64, mode RawKVCommandWALAppendMode, prechecked bool) (uint64, error) {
 	if op != commitlog.RawKVOpSet && op != commitlog.RawKVOpDelete {
 		payload, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{{
 			Op: op, Key: key, Value: value, Revision: revision,
@@ -3192,20 +3180,21 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 			durableLaneHint: mode.durableLaneHint(),
 		}, mode.sync())
 	}
-	// Both callers hold teardownMu.RLock() and commandWALRawPublishMu.Lock(),
-	// which strictly excludes ActivatePrivateCOWSemanticOwner (requires
-	// teardownMu.TryLock() and commandWALRawPublishMu.TryLock()), so checking
-	// nativeSemanticActive directly avoids two commandWALRawBarrierMu locks per
-	// point write.
-	if db.nativeSemanticActive.Load() {
-		return 0, ErrNativeSemanticUnsupported
-	}
-
-	if db.closing.Load() || db.commandJournal == nil {
-		return 0, db.commandWALJournalUnavailableError()
-	}
-	if err := db.commandWALPoisonedError(); err != nil {
-		return 0, err
+	if !prechecked {
+		// Both callers hold teardownMu.RLock() and commandWALRawPublishMu.Lock(),
+		// which strictly excludes ActivatePrivateCOWSemanticOwner (requires
+		// teardownMu.TryLock() and commandWALRawPublishMu.TryLock()), so checking
+		// nativeSemanticActive directly avoids two commandWALRawBarrierMu locks per
+		// point write.
+		if db.nativeSemanticActive.Load() {
+			return 0, ErrNativeSemanticUnsupported
+		}
+		if db.closing.Load() || db.commandJournal == nil {
+			return 0, db.commandWALJournalUnavailableError()
+		}
+		if err := db.commandWALPoisonedError(); err != nil {
+			return 0, err
+		}
 	}
 	sync := mode.sync()
 	capturedDurable := mode == RawKVCommandWALAppendCapturedDurable
@@ -3239,6 +3228,10 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 		lsn, flushAttempted, err = db.commandJournal.AppendRawKVPointCommandV2ObservedAndFlush(
 			class, baseAppliedLSN, op, key, value, revision, !capturedDurable, sync, beforeAppend, afterAppend,
 		)
+	}
+	if !sync && !capturedDurable && flushAttempted && err == nil && !db.testFailCommandWALFlush.Load() {
+		db.observeCommandWALRelaxedPointAccepted(lsn)
+		return lsn, nil
 	}
 	if lsn != 0 || err == nil {
 		db.observeCommandWALAppend(commandWALAppendStatsPoint, 0)
@@ -3274,6 +3267,9 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 }
 
 func (db *DB) recordCommandWALStableRotations(lsn uint64, rotations []*commitlog.CommandJournalStableRotation) error {
+	if len(rotations) == 0 {
+		return db.commandWALDebt.addEmptyLSN(lsn)
+	}
 	rotationFiles := commandWALStableRotationTokens(rotations)
 	if err := db.commandWALDebt.add(lsn, rotationFiles); err != nil {
 		for _, token := range rotationFiles {

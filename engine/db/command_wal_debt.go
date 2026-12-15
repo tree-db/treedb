@@ -96,6 +96,33 @@ func (debt *CommandWALDependencyDebt) add(lsn uint64, rotationFiles []*rootpubli
 	return nil
 }
 
+// addEmptyLSN is the zero-slice fast path for relaxed point commands that
+// carry no external resources or rotated command-WAL tokens.
+func (debt *CommandWALDependencyDebt) addEmptyLSN(lsn uint64) error {
+	if debt == nil || lsn == 0 {
+		return fmt.Errorf("treedb: command WAL dependency debt requires a non-zero LSN")
+	}
+	debt.mu.Lock()
+	if n := len(debt.entries); n != 0 {
+		previous := &debt.entries[n-1]
+		if lsn <= previous.lastLSN {
+			last := previous.lastLSN
+			debt.mu.Unlock()
+			return fmt.Errorf("treedb: command WAL dependency debt LSN %d is not after %d", lsn, last)
+		}
+		if len(previous.resources) == 0 && len(previous.rotationFiles) == 0 && previous.retriesPerLSN == 0 && previous.lastLSN+1 == lsn {
+			previous.lastLSN = lsn
+			debt.mu.Unlock()
+			return nil
+		}
+	}
+	debt.entries = append(debt.entries, commandWALDependencyDebtEntry{
+		firstLSN: lsn, lastLSN: lsn, createdAt: time.Now(),
+	})
+	debt.mu.Unlock()
+	return nil
+}
+
 func (debt *CommandWALDependencyDebt) resourceViewThrough(lsn uint64, extra ...*rootpublication.StableResourceSet) (*rootpublication.StableResourceSet, error) {
 	sets := append([]*rootpublication.StableResourceSet(nil), extra...)
 	if debt != nil {

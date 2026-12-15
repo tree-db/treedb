@@ -380,6 +380,20 @@ func (db *DB) observeCommandWALAccepted(lsn uint64) {
 	commandWALStoreMax(&db.commandWALLiveAcceptedMax, lsn)
 }
 
+func (db *DB) observeCommandWALRelaxedPointAccepted(lsn uint64) {
+	if db == nil {
+		return
+	}
+	db.commandWALAppendCount.Add(1)
+	db.commandWALAppendPointCount.Add(1)
+	db.commandWALFlushCount.Add(1)
+	db.commandWALFlushPathCount[commandWALAppendStatsPoint].Add(1)
+	if lsn != 0 {
+		db.commandWALLiveAccepted.Add(1)
+		commandWALStoreMax(&db.commandWALLiveAcceptedMax, lsn)
+	}
+}
+
 func (db *DB) observeCommandWALCovered(previous, next uint64) {
 	if db == nil || next <= previous {
 		return

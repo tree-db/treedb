@@ -3,12 +3,14 @@ package commitlog
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/rootpublication"
 )
 
 type Reader struct {
@@ -151,6 +153,101 @@ func ReadSegmentStoreID(path string, opts Options) (uint64, error) {
 	return r.storeID, nil
 }
 
+// RebindSegmentStoreID updates the authenticated StoreID header in place on an
+// unpublished snapshot WAL segment (fixed container or plaintext stream V2) and
+// syncs the file. It never modifies unbound (StoreID==0) stream segments and
+// fails closed with ErrCorrupt if the existing header is invalid.
+func RebindSegmentStoreID(path string, newStoreID uint64) error {
+	if newStoreID == 0 {
+		return os.ErrInvalid
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	closeErr := func(opErr error) error {
+		return errors.Join(opErr, f.Close())
+	}
+	fixed, err := HasFixedWALMagic(f)
+	if err != nil {
+		return closeErr(err)
+	}
+	if fixed {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return closeErr(statErr)
+		}
+		if info.Size() < fixedWALHeaderSize {
+			return closeErr(ErrCorrupt)
+		}
+		var header [fixedWALHeaderSize]byte
+		if _, readErr := f.ReadAt(header[:], 0); readErr != nil {
+			return closeErr(readErr)
+		}
+		if _, storeIDErr := decodeFixedWALStoreIDHeader(header[:]); storeIDErr != nil {
+			return closeErr(storeIDErr)
+		}
+		capacity := int64(binary.LittleEndian.Uint64(header[24:32]))
+		if capacity != info.Size() || capacity < fixedWALHeaderSize ||
+			crc.Checksum(header[:32]) != binary.LittleEndian.Uint32(header[32:36]) ||
+			!allZeroBytes(header[36:fixedWALRelaxedFrontierOffset]) ||
+			!allZeroBytes(header[fixedWALStoreIDEndOffset:]) {
+			return closeErr(ErrCorrupt)
+		}
+		encodeFixedWALStoreIDHeader(header[:], newStoreID)
+		n, writeErr := f.WriteAt(header[fixedWALStoreIDMagicOffset:fixedWALStoreIDEndOffset], fixedWALStoreIDMagicOffset)
+		if writeErr != nil {
+			return closeErr(writeErr)
+		}
+		if n != fixedWALStoreIDEndOffset-fixedWALStoreIDMagicOffset {
+			return closeErr(io.ErrShortWrite)
+		}
+		if syncErr := rootpublication.SyncStableFile(f); syncErr != nil {
+			return closeErr(syncErr)
+		}
+		return f.Close()
+	}
+	const rawStoreIDPayloadLen = 16
+	var rec [segmentHeaderSize + rawStoreIDPayloadLen]byte
+	if _, readErr := f.ReadAt(rec[:], 0); readErr != nil {
+		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return f.Close()
+		}
+		return closeErr(readErr)
+	}
+	lengthField := binary.LittleEndian.Uint32(rec[0:4])
+	wantCRC := binary.LittleEndian.Uint32(rec[4:8])
+	compressed := lengthField&segmentFlagCompressed != 0
+	encrypted := lengthField&segmentFlagEncrypted != 0
+	length := lengthField & segmentLenMask
+	if compressed || encrypted || length != rawStoreIDPayloadLen {
+		return f.Close()
+	}
+	payload := rec[segmentHeaderSize:]
+	if !bytes.Equal(payload[0:8], fixedWALStoreIDMagic[:]) {
+		return f.Close()
+	}
+	if crc.Checksum(payload) != wantCRC {
+		return closeErr(ErrCorrupt)
+	}
+	if binary.LittleEndian.Uint64(payload[8:16]) == 0 {
+		return closeErr(ErrCorrupt)
+	}
+	binary.LittleEndian.PutUint64(payload[8:16], newStoreID)
+	binary.LittleEndian.PutUint32(rec[4:8], crc.Checksum(payload))
+	n, writeErr := f.WriteAt(rec[:], 0)
+	if writeErr != nil {
+		return closeErr(writeErr)
+	}
+	if n != len(rec) {
+		return closeErr(io.ErrShortWrite)
+	}
+	if syncErr := rootpublication.SyncStableFile(f); syncErr != nil {
+		return closeErr(syncErr)
+	}
+	return f.Close()
+}
+
 func (r *Reader) initStoreID() error {
 	if r == nil {
 		return nil
@@ -206,10 +303,14 @@ func (r *Reader) initStoreID() error {
 		}
 		if crc.Checksum(sealed) != wantCRC {
 			_, _ = r.input.Seek(0, io.SeekStart)
-			return nil
+			return ErrCorrupt
 		}
 		plain, err := openWALPayloadAt(r.cipher, r.laneID, r.segmentID, 0, nil, sealed)
-		if err != nil || len(plain) != rawStoreIDPayloadLen || !bytes.Equal(plain[0:8], fixedWALStoreIDMagic[:]) {
+		if err != nil {
+			_, _ = r.input.Seek(0, io.SeekStart)
+			return err
+		}
+		if len(plain) != rawStoreIDPayloadLen || !bytes.Equal(plain[0:8], fixedWALStoreIDMagic[:]) {
 			_, _ = r.input.Seek(0, io.SeekStart)
 			return nil
 		}

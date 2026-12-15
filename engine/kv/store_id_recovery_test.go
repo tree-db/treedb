@@ -12,6 +12,7 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/readonly"
 )
 
@@ -587,4 +588,273 @@ func mustEncodeRawKVPayloadForStoreIDTest(t *testing.T, key, value []byte) []byt
 		t.Fatalf("EncodeRawKVBatchPayload: %v", err)
 	}
 	return payload
+}
+
+func copyDirIncludingWALForStoreIDTest(t *testing.T, srcDir, dstDir string) {
+	t.Helper()
+	err := filepath.WalkDir(srcDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if d.IsDir() {
+			return os.MkdirAll(filepath.Join(dstDir, rel), 0o755)
+		}
+		if filepath.Base(rel) == "LOCK" {
+			return nil
+		}
+		copyFileRawForStoreIDTest(t, path, filepath.Join(dstDir, rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("copy dir %s -> %s: %v", srcDir, dstDir, err)
+	}
+}
+
+func TestStoreIDEncryptedStreamCRCCorruptionReturnsErrCorrupt(t *testing.T) {
+	key := bytes.Repeat([]byte{0x42}, crypto.AES256KeySize)
+	ring, err := crypto.NewSingleKeyRing(1, key)
+	if err != nil {
+		t.Fatalf("NewSingleKeyRing: %v", err)
+	}
+	fc, err := crypto.NewFrameCipher(ring)
+	if err != nil {
+		t.Fatalf("NewFrameCipher: %v", err)
+	}
+
+	streamPath := filepath.Join(t.TempDir(), "commit-l0-000001.log")
+	const wantStoreID uint64 = 0xabcdef0123456789
+	sw, err := commitlog.NewWriterWithOptions(streamPath, commitlog.Options{
+		StoreID:   wantStoreID,
+		Cipher:    fc,
+		LaneID:    0,
+		SegmentID: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions encrypted stream: %v", err)
+	}
+	env := commitlog.CommandEnvelope{
+		Version:         commitlog.CommandFrameVersionV2,
+		DurabilityClass: commitlog.CommandDurabilityDurable,
+		LSN:             1,
+		Kind:            commitlog.CommandKindRawKVBatch,
+		Scope:           commitlog.CommandScopeRawKV,
+		PayloadFormat:   commitlog.PayloadFormatRawKVBatchV1,
+		Payload:         mustEncodeRawKVPayloadForStoreIDTest(t, []byte("ek"), []byte("ev")),
+	}
+	if err := sw.AppendCommandV2(env); err != nil {
+		_ = sw.Close()
+		t.Fatalf("AppendCommandV2 encrypted stream: %v", err)
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatalf("Close encrypted stream: %v", err)
+	}
+
+	readOpts := commitlog.Options{
+		Cipher:    fc,
+		LaneID:    0,
+		SegmentID: 1,
+	}
+	gotID, err := commitlog.ReadSegmentStoreID(streamPath, readOpts)
+	if err != nil || gotID != wantStoreID {
+		t.Fatalf("encrypted ReadSegmentStoreID=(%#x, %v), want (%#x, nil)", gotID, err, wantStoreID)
+	}
+
+	// Flip 1 bit in the sealed identity payload (offset 8 = immediately after segment header).
+	raw, err := os.ReadFile(streamPath)
+	if err != nil {
+		t.Fatalf("ReadFile encrypted stream: %v", err)
+	}
+	raw[8] ^= 0x01
+	if err := os.WriteFile(streamPath, raw, 0o600); err != nil {
+		t.Fatalf("WriteFile flipped encrypted stream: %v", err)
+	}
+	if sid, err := commitlog.ReadSegmentStoreID(streamPath, readOpts); !errors.Is(err, commitlog.ErrCorrupt) {
+		t.Fatalf("corrupted encrypted ReadSegmentStoreID=(%#x, %v), want ErrCorrupt", sid, err)
+	}
+}
+
+func TestStoreIDRebindRotatesRetainedWALAndRejectsForeignWAL(t *testing.T) {
+	srcDir := t.TempDir()
+	optsSrc := treedb.OptionsFor(treedb.ProfileDurable, srcDir)
+	srcDB, err := treedb.Open(optsSrc)
+	if err != nil {
+		t.Fatalf("open src: %v", err)
+	}
+	if err := srcDB.SetSync([]byte("k1"), []byte("v1")); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("SetSync k1: %v", err)
+	}
+	if err := srcDB.Checkpoint(); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := srcDB.SetSync([]byte("k2"), []byte("v2")); err != nil {
+		_ = srcDB.Close()
+		t.Fatalf("SetSync k2: %v", err)
+	}
+	if err := srcDB.Close(); err != nil {
+		t.Fatalf("close src: %v", err)
+	}
+	origID, ok, err := db.LoadPersistedStoreID(srcDir)
+	if err != nil || !ok || origID == 0 {
+		t.Fatalf("src LoadPersistedStoreID=(%d, %v, %v)", origID, ok, err)
+	}
+
+	// 1. Copy full snapshot INCLUDING wal/ (like Raft snapshot restore).
+	//    Rebind must rotate roots, format.json, AND retained WAL headers to a
+	//    fresh StoreID so Open succeeds and replays k2 cleanly.
+	snapDir := t.TempDir()
+	copyDirIncludingWALForStoreIDTest(t, srcDir, snapDir)
+	if err := db.RebindDurableRootSnapshotV1(snapDir); err != nil {
+		t.Fatalf("RebindDurableRootSnapshotV1 with retained WAL: %v", err)
+	}
+	newID, ok, err := db.LoadPersistedStoreID(snapDir)
+	if err != nil || !ok || newID == 0 || newID == origID {
+		t.Fatalf("rebound LoadPersistedStoreID=(%d, %v, %v), want non-zero != %d", newID, ok, err, origID)
+	}
+	snapWALs := listWALSegmentFilesForStoreIDTest(t, snapDir)
+	if len(snapWALs) == 0 {
+		t.Fatalf("expected retained WAL segments in snapDir")
+	}
+	for _, wp := range snapWALs {
+		gotWALID, err := commitlog.ReadSegmentStoreID(wp, commitlog.Options{})
+		if err != nil {
+			t.Fatalf("ReadSegmentStoreID(%s): %v", wp, err)
+		}
+		if gotWALID != newID {
+			t.Fatalf("retained WAL %s StoreID=%d, want rotated %d", filepath.Base(wp), gotWALID, newID)
+		}
+	}
+	reopened, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, snapDir))
+	if err != nil {
+		t.Fatalf("open rebound snapshot with retained WAL: %v", err)
+	}
+	for k, want := range map[string]string{"k1": "v1", "k2": "v2"} {
+		got, err := reopened.Get([]byte(k))
+		if err != nil || string(got) != want {
+			_ = reopened.Close()
+			t.Fatalf("reopened.Get(%q)=(%q, %v), want (%q, nil)", k, got, err, want)
+		}
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close reopened: %v", err)
+	}
+
+	// 2. If a foreign WAL segment is present in wal/ during rebind, rebind must
+	//    fail closed with ErrStoreIdentityMismatch without rotating format.json.
+	otherDir := t.TempDir()
+	otherDB, err := treedb.Open(treedb.OptionsFor(treedb.ProfileDurable, otherDir))
+	if err != nil {
+		t.Fatalf("open other: %v", err)
+	}
+	if err := otherDB.SetSync([]byte("foreign"), []byte("val")); err != nil {
+		_ = otherDB.Close()
+		t.Fatalf("other SetSync: %v", err)
+	}
+	if err := otherDB.Close(); err != nil {
+		t.Fatalf("close other: %v", err)
+	}
+	otherWALs := listWALSegmentFilesForStoreIDTest(t, otherDir)
+	if len(otherWALs) == 0 {
+		t.Fatalf("expected WAL in otherDir")
+	}
+
+	taintedDir := t.TempDir()
+	copyDirIncludingWALForStoreIDTest(t, srcDir, taintedDir)
+	copyFileRawForStoreIDTest(t, otherWALs[0], filepath.Join(taintedDir, "wal", commitlog.CommandSegmentName(0, 999)))
+	if err := db.RebindDurableRootSnapshotV1(taintedDir); !errors.Is(err, treedb.ErrStoreIdentityMismatch) {
+		t.Fatalf("rebind with foreign WAL err=%v, want ErrStoreIdentityMismatch", err)
+	}
+	afterID, ok, err := db.LoadPersistedStoreID(taintedDir)
+	if err != nil || !ok || afterID != origID {
+		t.Fatalf("taintedDir format store_id=(%d, %v, %v), want unchanged %d", afterID, ok, err, origID)
+	}
+}
+
+func TestStoreIDValueLogRewriteOfflinePreservesIdentity(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.ValueLog.PointerThreshold = 32
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for round := 0; round < 4; round++ {
+		for i := 0; i < 64; i++ {
+			k := []byte{byte('k'), byte(i / 10), byte(i % 10)}
+			v := bytes.Repeat([]byte{byte('a' + round)}, 256)
+			if err := d.Set(k, v); err != nil {
+				_ = d.Close()
+				t.Fatalf("Set: %v", err)
+			}
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	origID, ok, err := db.LoadPersistedStoreID(dir)
+	if err != nil || !ok || origID == 0 {
+		t.Fatalf("orig LoadPersistedStoreID=(%d, %v, %v)", origID, ok, err)
+	}
+
+	rewriteOpts := db.Options{
+		Dir:             dir,
+		ResolvedProfile: db.ProfileNoWALFast,
+		ValueLog: db.ValueLogOptions{
+			PointerThreshold: 32,
+		},
+	}
+	if _, err := db.ValueLogRewriteOffline(rewriteOpts); err != nil {
+		t.Fatalf("ValueLogRewriteOffline: %v", err)
+	}
+
+	// Verify reopened store retains non-zero StoreID by checking that a foreign
+	// format.json store_id still fails closed against the rewritten durable root.
+	formatPath := filepath.Join(dir, "format.json")
+	rawFmt, err := os.ReadFile(formatPath)
+	if err != nil {
+		t.Fatalf("read format.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rawFmt, &doc); err != nil {
+		t.Fatalf("unmarshal format.json: %v", err)
+	}
+	doc["store_id"] = origID ^ 0x1
+	mutated, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal mutated format.json: %v", err)
+	}
+	if err := os.WriteFile(formatPath, mutated, 0o600); err != nil {
+		t.Fatalf("write mutated format.json: %v", err)
+	}
+	if bad, err := treedb.Open(opts); err == nil {
+		_ = bad.Close()
+		t.Fatalf("expected ErrStoreIdentityMismatch after offline vlog rewrite + mutated format.json (root StoreID was wiped to 0)")
+	} else if !errors.Is(err, treedb.ErrStoreIdentityMismatch) {
+		t.Fatalf("open after offline vlog rewrite + mutated format.json err=%v, want ErrStoreIdentityMismatch", err)
+	}
+
+	// Restore original format.json and verify clean open.
+	if err := os.WriteFile(formatPath, rawFmt, 0o600); err != nil {
+		t.Fatalf("restore format.json: %v", err)
+	}
+	reopened, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("reopen after offline vlog rewrite: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close reopened: %v", err)
+	}
 }

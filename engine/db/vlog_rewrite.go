@@ -3849,7 +3849,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			}
 			sourceResources, _, _, _ := roots.resourcesForRootExact(root)
 			resources, e := d.captureRebuiltIndexDurableResourcesFromV1(newPager, meta, sourceResources)
-			return rebuiltDurableRootV1{meta: meta, resources: resources}, e
+			return rebuiltDurableRootV1{meta: meta, resources: resources, storeID: d.storeID}, e
 		}
 		offlineFinishOwnsCleanup = true
 		err = d.finishOfflinePrimaryPairV6(offlineParent, pair, roots, produce, true, func() error {
@@ -3929,7 +3929,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			retErr = errors.Join(retErr, d.releaseCapturedRootResources(original))
 		}
 	}()
-	if err := writeRebuiltDurableRootV1(opts.Dir, newPath, newPager, meta, durableResources); err != nil {
+	if err := writeRebuiltDurableRootV1WithFreeAndStoreID(opts.Dir, newPath, newPager, meta, durableResources, nil, d.storeID); err != nil {
 		_ = closeReplacement()
 		return stats, err
 	}

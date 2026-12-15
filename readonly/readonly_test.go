@@ -3,6 +3,7 @@ package readonly_test
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -709,5 +710,82 @@ func TestOpen_ZSTDByteSplit4Values(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("readonly.Get(%q) mismatch: got %d bytes, want %d bytes", k, len(got), len(want))
 		}
+	}
+}
+
+func TestOpen_StoreIDFormatConfigMismatch(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	wdb, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	if err := wdb.Set([]byte("k"), []byte("v")); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Set: %v", err)
+	}
+	if err := wdb.Checkpoint(); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := wdb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Normal readonly.Open succeeds when format.json store_id agrees with root.
+	rdb, err := readonly.Open(readonly.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("readonly.Open (matching store_id): %v", err)
+	}
+	if err := rdb.Close(); err != nil {
+		t.Fatalf("readonly.Close: %v", err)
+	}
+
+	// Mutating format.json store_id to conflict with the durable root must fail closed.
+	formatPath := filepath.Join(dir, "format.json")
+	raw, err := os.ReadFile(formatPath)
+	if err != nil {
+		t.Fatalf("read format.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal format.json: %v", err)
+	}
+	origFloat, ok := doc["store_id"].(float64)
+	if !ok || origFloat == 0 {
+		t.Fatalf("expected non-zero store_id in format.json, got %#v", doc["store_id"])
+	}
+	doc["store_id"] = uint64(origFloat) ^ 0x1
+	mutated, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal mutated format.json: %v", err)
+	}
+	if err := os.WriteFile(formatPath, mutated, 0o600); err != nil {
+		t.Fatalf("write mutated format.json: %v", err)
+	}
+
+	if bad, err := readonly.Open(readonly.Options{Dir: dir}); err == nil {
+		_ = bad.Close()
+		t.Fatalf("expected ErrStoreIdentityMismatch from readonly.Open, got nil")
+	} else if !errors.Is(err, readonly.ErrStoreIdentityMismatch) {
+		t.Fatalf("readonly.Open mismatch err=%v, want ErrStoreIdentityMismatch", err)
+	}
+
+	// Removing store_id (legacy v4 format.json) remains readable.
+	delete(doc, "store_id")
+	doc["version"] = 4
+	legacy, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal legacy format.json: %v", err)
+	}
+	if err := os.WriteFile(formatPath, legacy, 0o600); err != nil {
+		t.Fatalf("write legacy format.json: %v", err)
+	}
+	rdbLegacy, err := readonly.Open(readonly.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("readonly.Open (legacy unbound format.json): %v", err)
+	}
+	if err := rdbLegacy.Close(); err != nil {
+		t.Fatalf("readonly.Close (legacy): %v", err)
 	}
 }

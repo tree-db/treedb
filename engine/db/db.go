@@ -3475,6 +3475,17 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if err := ValidateStoreIDGate(opts.Dir, db.storeID); err != nil {
 		return nil, err
 	}
+	segments, err := listRecoverySegmentsWithOptions(opts.Dir, opts.CommandWAL)
+	if err != nil {
+		return nil, err
+	}
+	expectedStoreID, err := effectiveStoreIDForWALValidation(opts.Dir, db.storeID)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCommandWALSegmentsStoreID(segments, expectedStoreID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
+		return nil, err
+	}
 	db.seedEntryRevisionFloor()
 
 	// Typed replay can build several roots in one original publication group.
@@ -3499,13 +3510,6 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		}
 	}
 
-	segments, err := listRecoverySegmentsWithOptions(opts.Dir, opts.CommandWAL)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateCommandWALSegmentsStoreID(segments, db.storeID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
-		return nil, err
-	}
 	needsCommandWALFormat, err := commandWALFormatNeedsActivation(opts)
 	if err != nil {
 		return nil, err
@@ -4735,6 +4739,20 @@ func (db *DB) ensureFreshStoreID() (uint64, error) {
 	}
 	db.storeID = sid
 	return sid, nil
+}
+
+func effectiveStoreIDForWALValidation(dir string, rootStoreID uint64) (uint64, error) {
+	if rootStoreID != 0 {
+		return rootStoreID, nil
+	}
+	persisted, ok, err := LoadPersistedStoreID(dir)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		return persisted, nil
+	}
+	return 0, nil
 }
 
 func validateCommandWALSegmentsStoreID(segments []logSegment, rootStoreID uint64, maxSegmentBytes int64, fc *crypto.FrameCipher) error {

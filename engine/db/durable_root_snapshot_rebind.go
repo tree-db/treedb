@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/rootpublication"
 )
@@ -123,7 +124,11 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 	if copyErr != nil {
 		return fmt.Errorf("treedb: create stable snapshot index durable-root rebind copy: %w", copyErr)
 	}
-	newStoreID, err := rebindDurableRootSnapshotFileWithContextV1(ctx, dir, sideRoot, temporaryPath, remotePaths)
+	oldStoreID, newStoreID, err := rebindDurableRootSnapshotFileWithContextV1(ctx, dir, sideRoot, temporaryPath, remotePaths)
+	if err != nil {
+		return err
+	}
+	retainedWALs, err := validateSnapshotRetainedWALStoreIDs(dir, oldStoreID)
 	if err != nil {
 		return err
 	}
@@ -153,15 +158,46 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Keep rollback custody of the original index until retained WAL headers
+	// and format.json store_id have also been updated.
+	backupPath, err := createSnapshotRollbackHardlink(dir, ".durable-root-rebind-original-*", indexPath)
+	if err != nil {
+		return fmt.Errorf("treedb: create rebound snapshot index backup: %w", err)
+	}
+	defer func() {
+		if backupPath != "" {
+			_ = os.Remove(backupPath)
+		}
+	}()
 	if err := os.Rename(temporaryPath, indexPath); err != nil {
 		return fmt.Errorf("treedb: install rebound snapshot index: %w", err)
 	}
 	cleanupTemporary = false
+	reboundWALs, walErr := applySnapshotRetainedWALStoreIDs(retainedWALs, newStoreID)
+	if walErr != nil {
+		rbErr := errors.Join(
+			rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
+			os.Rename(backupPath, indexPath),
+			syncPrimarySnapshotNamespaceV5(dir),
+		)
+		backupPath = ""
+		return errors.Join(walErr, rbErr)
+	}
 	if newStoreID != 0 {
 		if err := updateFormatConfigStoreID(dir, newStoreID); err != nil {
-			return fmt.Errorf("treedb: update rebound snapshot format store_id: %w", err)
+			rbErr := errors.Join(
+				rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
+				os.Rename(backupPath, indexPath),
+				syncPrimarySnapshotNamespaceV5(dir),
+			)
+			backupPath = ""
+			return errors.Join(fmt.Errorf("treedb: update rebound snapshot format store_id: %w", err), rbErr)
 		}
 	}
+	if err := os.Remove(backupPath); err != nil {
+		return fmt.Errorf("treedb: remove rebound snapshot index backup: %w", err)
+	}
+	backupPath = ""
 	parent, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("treedb: open rebound snapshot index namespace: %w", err)
@@ -174,23 +210,99 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 	return nil
 }
 
-func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRoot, indexPath string, remotePaths map[string]struct{}) (uint64, error) {
+type snapshotRetainedWAL struct {
+	path        string
+	origStoreID uint64
+}
+
+func createSnapshotRollbackHardlink(dir, pattern, targetPath string) (string, error) {
+	backup, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	backupPath := backup.Name()
+	if err := errors.Join(backup.Close(), os.Remove(backupPath)); err != nil {
+		return "", err
+	}
+	if err := os.Link(targetPath, backupPath); err != nil {
+		return "", err
+	}
+	return backupPath, nil
+}
+
+func validateSnapshotRetainedWALStoreIDs(dir string, oldStoreID uint64) ([]snapshotRetainedWAL, error) {
+	segments, err := listRecoverySegmentsWithOptions(dir, true)
+	if err != nil {
+		return nil, err
+	}
+	expectedWALStoreID := oldStoreID
+	var retained []snapshotRetainedWAL
+	for _, seg := range segments {
+		if seg.valueLog || !isCommandWALLaneSegment(seg) {
+			continue
+		}
+		walStoreID, readErr := commitlog.ReadSegmentStoreID(seg.path, commitlog.Options{
+			LaneID:    uint32(seg.lane),
+			SegmentID: uint32(seg.seq),
+		})
+		if readErr != nil {
+			return nil, readErr
+		}
+		if walStoreID != 0 {
+			if expectedWALStoreID != 0 && walStoreID != expectedWALStoreID {
+				return nil, fmt.Errorf("%w: snapshot retained segment=%s wal_store_id=%d root_store_id=%d", ErrStoreIdentityMismatch, filepath.Base(seg.path), walStoreID, expectedWALStoreID)
+			}
+			if expectedWALStoreID == 0 {
+				expectedWALStoreID = walStoreID
+			}
+			retained = append(retained, snapshotRetainedWAL{
+				path:        seg.path,
+				origStoreID: walStoreID,
+			})
+		}
+	}
+	return retained, nil
+}
+
+func applySnapshotRetainedWALStoreIDs(retained []snapshotRetainedWAL, newStoreID uint64) ([]snapshotRetainedWAL, error) {
+	if newStoreID == 0 || len(retained) == 0 {
+		return nil, nil
+	}
+	updated := make([]snapshotRetainedWAL, 0, len(retained))
+	for _, seg := range retained {
+		if err := commitlog.RebindSegmentStoreID(seg.path, newStoreID); err != nil {
+			return updated, fmt.Errorf("treedb: rebind snapshot wal %s store_id: %w", filepath.Base(seg.path), err)
+		}
+		updated = append(updated, seg)
+	}
+	return updated, nil
+}
+
+func rollbackSnapshotRetainedWALStoreIDs(updated []snapshotRetainedWAL) error {
+	var err error
+	for i := len(updated) - 1; i >= 0; i-- {
+		err = errors.Join(err, commitlog.RebindSegmentStoreID(updated[i].path, updated[i].origStoreID))
+	}
+	return err
+}
+
+func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRoot, indexPath string, remotePaths map[string]struct{}) (uint64, uint64, error) {
 	file, err := os.OpenFile(indexPath, os.O_RDWR, 0)
 	if err != nil {
-		return 0, fmt.Errorf("treedb: open snapshot index for durable-root rebind: %w", err)
+		return 0, 0, fmt.Errorf("treedb: open snapshot index for durable-root rebind: %w", err)
 	}
 	store, err := newSnapshotIndexPageStoreV1(file)
 	if err != nil {
 		_ = file.Close()
-		return 0, err
+		return 0, 0, err
 	}
 	store.ctx = ctx
 	indexPager, err := pager.Open(indexPath, 64<<20)
 	if err != nil {
-		return 0, errors.Join(err, file.Close())
+		return 0, 0, errors.Join(err, file.Close())
 	}
-	closeWith := func(operationErr error) (uint64, error) {
-		return 0, errors.Join(operationErr, indexPager.Close(), file.Close())
+	closeWith := func(operationErr error) (uint64, uint64, error) {
+		return 0, 0, errors.Join(operationErr, indexPager.Close(), file.Close())
 	}
 
 	selected, err := selectDurableRootV1(store, store.pageCount, nil, dependencyDirectoryStructureValidatorWithContextV2(ctx, indexPager))
@@ -314,9 +426,9 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 		}
 	}
 	if closeErr := errors.Join(indexPager.Close(), file.Close()); closeErr != nil {
-		return 0, closeErr
+		return 0, 0, closeErr
 	}
-	return newStoreID, nil
+	return oldStoreID, newStoreID, nil
 }
 
 func rebindSnapshotManifestEntryV1(dir, sideRoot string, entry *rootpublication.DependencyManifestEntryV1, remotePaths map[string]struct{}) error {

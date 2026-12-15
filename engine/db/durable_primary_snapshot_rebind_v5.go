@@ -39,7 +39,11 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 		}
 		copies[i], sizes[i] = name, size
 	}
-	newStoreID, err := rebindDurablePrimarySnapshotFilesV5(ctx, dir, sideRoot, copies[0], copies[1], remotePaths)
+	oldStoreID, newStoreID, err := rebindDurablePrimarySnapshotFilesV5(ctx, dir, sideRoot, copies[0], copies[1], remotePaths)
+	if err != nil {
+		return err
+	}
+	retainedWALs, err := validateSnapshotRetainedWALStoreIDs(dir, oldStoreID)
 	if err != nil {
 		return err
 	}
@@ -65,37 +69,65 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Keep the original companion for an ordinary second-rename failure. This is
+	// Keep rollback custody of both original index files until installation,
+	// retained WAL StoreID rotation, and format.json update all succeed. This is
 	// rollback custody, not a third recovery namespace or a live publication path.
-	backup, err := os.CreateTemp(dir, ".primary-rebind-original-*")
+	backup0, err := createSnapshotRollbackHardlink(dir, ".primary-rebind-index-original-*", paths[0])
 	if err != nil {
 		return err
 	}
-	backupPath := backup.Name()
-	if err = errors.Join(backup.Close(), os.Remove(backupPath)); err != nil {
+	defer func() {
+		if backup0 != "" {
+			_ = os.Remove(backup0)
+		}
+	}()
+	backup1, err := createSnapshotRollbackHardlink(dir, ".primary-rebind-original-*", paths[1])
+	if err != nil {
 		return err
 	}
-	if err = os.Link(paths[1], backupPath); err != nil {
-		return err
-	}
-	defer os.Remove(backupPath)
+	defer func() {
+		if backup1 != "" {
+			_ = os.Remove(backup1)
+		}
+	}()
 	if err = os.Rename(copies[1], paths[1]); err != nil {
 		return err
 	}
 	copies[1] = ""
 	if err = os.Rename(copies[0], paths[0]); err != nil {
-		rollback := os.Rename(backupPath, paths[1])
+		rollback := os.Rename(backup1, paths[1])
+		backup1 = ""
 		return errors.Join(err, rollback, syncPrimarySnapshotNamespaceV5(dir))
 	}
 	copies[0] = ""
-	if err = os.Remove(backupPath); err != nil {
-		return err
+	reboundWALs, walErr := applySnapshotRetainedWALStoreIDs(retainedWALs, newStoreID)
+	if walErr != nil {
+		rollback := errors.Join(
+			rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
+			os.Rename(backup1, paths[1]),
+			os.Rename(backup0, paths[0]),
+			syncPrimarySnapshotNamespaceV5(dir),
+		)
+		backup0, backup1 = "", ""
+		return errors.Join(walErr, rollback)
 	}
 	if newStoreID != 0 {
 		if err = updateFormatConfigStoreID(dir, newStoreID); err != nil {
-			return fmt.Errorf("treedb: update rebound primary snapshot format store_id: %w", err)
+			rollback := errors.Join(
+				rollbackSnapshotRetainedWALStoreIDs(reboundWALs),
+				os.Rename(backup1, paths[1]),
+				os.Rename(backup0, paths[0]),
+				syncPrimarySnapshotNamespaceV5(dir),
+			)
+			backup0, backup1 = "", ""
+			return errors.Join(fmt.Errorf("treedb: update rebound primary snapshot format store_id: %w", err), rollback)
 		}
 	}
+	if err = errors.Join(os.Remove(backup1), os.Remove(backup0)); err != nil {
+		backup0, backup1 = "", ""
+		return err
+	}
+	backup0, backup1 = "", ""
 	return syncPrimarySnapshotNamespaceV5(dir)
 }
 
@@ -214,35 +246,37 @@ func (s *primaryRebindScratchV5) digest(id uint64) ([32]byte, bool) {
 	}
 	return [32]byte{}, false
 }
-func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dataPath, bankPath string, remotePaths map[string]struct{}) (newStoreID uint64, resultErr error) {
+func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dataPath, bankPath string, remotePaths map[string]struct{}) (oldStoreID uint64, newStoreID uint64, resultErr error) {
 	dataFile, err := os.OpenFile(dataPath, os.O_RDWR, 0)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, dataFile.Close()) }()
 	bankFile, err := os.OpenFile(bankPath, os.O_RDWR, 0)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, bankFile.Close()) }()
 	dataStore, err := newSnapshotIndexPageStoreV1(dataFile)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	bankStore, err := newSnapshotIndexPageStoreV1(bankFile)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	dataStore.ctx, bankStore.ctx = ctx, ctx
 	dataPager, err := pager.Open(dataPath, 64<<20)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	arena, err := primaryarena.OpenExisting(bankPath, false)
 	if err != nil {
-		return 0, errors.Join(err, dataPager.Close())
+		return 0, 0, errors.Join(err, dataPager.Close())
 	}
-	closeWith := func(err error) (uint64, error) { return 0, errors.Join(err, dataPager.Close(), arena.Close()) }
+	closeWith := func(err error) (uint64, uint64, error) {
+		return 0, 0, errors.Join(err, dataPager.Close(), arena.Close())
+	}
 	if err = arena.SetOwnedMetadataDecoder(rootpublication.PrimaryBankMetadataEdgesV5, rootpublication.PrimaryBankMetadataEdgesOwnedV5); err != nil {
 		return closeWith(err)
 	}
@@ -250,18 +284,18 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 		return closeWith(err)
 	}
 	if arena.CapsuleFormatV6() {
-		sid, capsuleErr := rebindPrimaryCapsuleSnapshotV6(ctx, dir, sideRoot, dataPager, arena, dataStore, bankStore, dataFile, bankFile, remotePaths)
+		oldSID, sid, capsuleErr := rebindPrimaryCapsuleSnapshotV6(ctx, dir, sideRoot, dataPager, arena, dataStore, bankStore, dataFile, bankFile, remotePaths)
 		if closeErr := errors.Join(capsuleErr, dataPager.Close(), arena.Close()); closeErr != nil {
-			return 0, closeErr
+			return 0, 0, closeErr
 		}
-		return sid, nil
+		return oldSID, sid, nil
 	}
 	validate := primaryDependencyStructureValidatorWithMetadataV5(ctx, arena)
 	selected, err := selectDurablePrimaryRootWithMetadataV5(dataStore, bankStore, dataStore.pageCount, bankStore.pageCount, arena.UUID(), nil, validate, arena.MetadataOwner())
 	if err != nil {
 		return closeWith(fmt.Errorf("treedb: select primary snapshot for rebind: %w", err))
 	}
-	oldStoreID := selected.Record.StoreID
+	oldStoreID = selected.Record.StoreID
 	if oldStoreID == 0 {
 		if persisted, ok, err := LoadPersistedStoreID(dir); err == nil && ok {
 			oldStoreID = persisted
@@ -356,7 +390,7 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 		}
 	}
 	if closeErr := errors.Join(dataPager.Close(), arena.Close()); closeErr != nil {
-		return 0, closeErr
+		return 0, 0, closeErr
 	}
-	return newStoreID, nil
+	return oldStoreID, newStoreID, nil
 }

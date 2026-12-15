@@ -253,9 +253,13 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	if err := ValidateStoreIDGate(opts.Dir, db.storeID); err != nil {
 		return nil, err
 	}
+	expectedStoreID, err := effectiveStoreIDForWALValidation(opts.Dir, db.storeID)
+	if err != nil {
+		return nil, err
+	}
 	if segments, segErr := listRecoverySegmentsWithOptions(opts.Dir, opts.CommandWAL); segErr != nil {
 		return nil, segErr
-	} else if err := validateCommandWALSegmentsStoreID(segments, db.storeID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
+	} else if err := validateCommandWALSegmentsStoreID(segments, expectedStoreID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
 		return nil, err
 	}
 	db.defaultTemplateDecodeOpts = normalizeTemplateDecodeOptions(opts.ValueLog)
@@ -618,9 +622,13 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 	if err := ValidateStoreIDGate(opts.Dir, db.storeID); err != nil {
 		return nil, err
 	}
+	expectedStoreID, err := effectiveStoreIDForWALValidation(opts.Dir, db.storeID)
+	if err != nil {
+		return nil, err
+	}
 	if segments, segErr := listRecoverySegmentsWithOptions(opts.Dir, opts.CommandWAL); segErr != nil {
 		return nil, segErr
-	} else if err := validateCommandWALSegmentsStoreID(segments, db.storeID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
+	} else if err := validateCommandWALSegmentsStoreID(segments, expectedStoreID, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
 		return nil, err
 	}
 	db.defaultTemplateDecodeOpts = normalizeTemplateDecodeOptions(opts.ValueLog)

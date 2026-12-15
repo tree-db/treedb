@@ -245,6 +245,20 @@ func materializeCapturedRaftSnapshotV1(ctx context.Context, files *snapshotCaptu
 	if err := rebindExtractedRaftSnapshotDurableRootsWithContextV1(ctx, mainDir); err != nil {
 		return raftcluster.RaftSnapshotV1{}, err
 	}
+	// Rebinding rotates StoreID in staged format.json, which can change its JSON
+	// byte length (e.g. decimal digit width or v4->v5 upgrade). Refresh only the
+	// staged format.json entry size before read-only verification and archiving.
+	formatEntryName := raftSnapshotDBPrefixV1 + "/" + raftSnapshotFormatConfigFileV1
+	for i := range files.entries {
+		if files.entries[i].name != formatEntryName || files.entries[i].mode.IsDir() {
+			continue
+		}
+		info, statErr := os.Stat(filepath.Join(stage, filepath.FromSlash(formatEntryName)))
+		if statErr != nil {
+			return raftcluster.RaftSnapshotV1{}, statErr
+		}
+		files.entries[i].size = info.Size()
+	}
 	options.Dir = mainDir
 	options.ReadOnly = true
 	database, err := backenddb.Open(options)

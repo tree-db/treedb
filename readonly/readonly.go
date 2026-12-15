@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -51,6 +52,9 @@ var (
 	// ErrUnsupportedTemplatePayload is returned when a value-log record uses
 	// template encoding, which the minimal read-only reader does not decode.
 	ErrUnsupportedTemplatePayload = errors.New("readonly: template-encoded payloads are not supported")
+	// ErrStoreIdentityMismatch is returned when format.json and the durable root
+	// record report conflicting non-zero store identities.
+	ErrStoreIdentityMismatch = errors.New("readonly: store identity mismatch")
 )
 
 // RemoteSegment describes a read-only value-log or leaf-log segment backed by
@@ -89,6 +93,7 @@ type selectedRoot struct {
 	userRootPageID   uint64
 	systemRootPageID uint64
 	totalPages       uint64
+	storeID          uint64
 
 	// Durable root dependency closure metadata (zero for legacy meta pages).
 	manifestFirstPage uint64
@@ -157,6 +162,9 @@ func Open(opts Options) (*DB, error) {
 
 	root, err := selectRoot(p, vs)
 	if err != nil {
+		return cleanup(err)
+	}
+	if err := validateFormatStoreID(baseDir, root.storeID); err != nil {
 		return cleanup(err)
 	}
 	if root.totalPages > 0 && root.totalPages <= p.PageCount() {
@@ -688,6 +696,7 @@ func loadDurableRootRecordV1(p *pager.Pager, meta page.DurableMetaV1, physicalPa
 	userRoot := binary.LittleEndian.Uint64(img[48:56])
 	sysRoot := binary.LittleEndian.Uint64(img[56:64])
 	totalPages := binary.LittleEndian.Uint64(img[64:72])
+	storeID := binary.LittleEndian.Uint64(img[344:352])
 
 	if commitSeq != meta.CommitSeq || durableSeq != meta.DurableSeq || !bytes.Equal(img[280:312], meta.MetaProjectionDigest[:]) {
 		return selectedRoot{}, errors.New("readonly: durable root record meta projection mismatch")
@@ -701,6 +710,7 @@ func loadDurableRootRecordV1(p *pager.Pager, meta page.DurableMetaV1, physicalPa
 		userRootPageID:   userRoot,
 		systemRootPageID: sysRoot,
 		totalPages:       totalPages,
+		storeID:          storeID,
 	}
 	if version == 2 {
 		if !allZeroBytes(img[200:232]) {
@@ -729,6 +739,40 @@ func allZeroBytes(b []byte) bool {
 		}
 	}
 	return true
+}
+
+func validateFormatStoreID(baseDir string, rootStoreID uint64) error {
+	path := filepath.Join(baseDir, "format.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	var gate struct {
+		Version int     `json:"version"`
+		StoreID *uint64 `json:"store_id"`
+	}
+	if err := json.Unmarshal(data, &gate); err != nil {
+		if gate.Version >= 5 || gate.StoreID != nil || bytes.Contains(data, []byte("store_id")) {
+			return fmt.Errorf("readonly: decode format.json store_id: %w", err)
+		}
+		return nil
+	}
+	if gate.StoreID == nil || *gate.StoreID == 0 {
+		return nil
+	}
+	if gate.Version < 5 {
+		return errors.New("readonly: format.json store_id requires format version 5")
+	}
+	if rootStoreID != 0 && *gate.StoreID != rootStoreID {
+		return fmt.Errorf("%w: format.json store_id=%d conflicts with durable root store_id=%d", ErrStoreIdentityMismatch, *gate.StoreID, rootStoreID)
+	}
+	return nil
 }
 
 func (db *DB) lookupSystemDictBytes(dictID uint64) ([]byte, error) {

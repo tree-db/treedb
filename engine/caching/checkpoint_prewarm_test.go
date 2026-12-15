@@ -38,7 +38,12 @@ func TestCheckpointContext_PrewarmsFixedWALCheckpointReserveBeforeFlushMu(t *tes
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer func() { _ = db.Close() }()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close()
+		}
+	}()
 
 	db.SetCommandWALCheckpointCutoverHook(func() {})
 	if err := db.Set([]byte("k1"), []byte("v1")); err != nil {
@@ -81,14 +86,35 @@ func TestCheckpointContext_PrewarmsFixedWALCheckpointReserveBeforeFlushMu(t *tes
 	}
 
 	// Verify CheckpointContext honors its deadline if prewarm blocks on a
-	// contended journal mutex.
+	// contended journal mutex, and that Close waits for the detached prewarm
+	// worker to exit before returning (preventing races with backend teardown).
 	spy.err = nil
 	unblock := make(chan struct{})
 	spy.unblock = unblock
-	defer close(unblock)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	if err := db.CheckpointContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		close(unblock)
 		t.Fatalf("CheckpointContext err=%v, want %v", err, context.DeadlineExceeded)
+	}
+	closeDone := make(chan error, 1)
+	closed = true
+	go func() {
+		closeDone <- db.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		close(unblock)
+		t.Fatalf("Close returned before detached prewarm worker finished (err=%v)", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(unblock)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close after unblocking prewarm: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not complete after unblocking detached prewarm worker")
 	}
 }

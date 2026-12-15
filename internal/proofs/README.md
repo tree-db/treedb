@@ -1,54 +1,139 @@
-# TreeDB Formal Protocol Model Proofs (`internal/proofs`)
+# TreeDB Formal Protocol Proofs & Trust-Boundary Matrix (`internal/proofs`)
 
-This directory contains a pinned, zero-dependency Lean 4 Lake package (`treedb_proofs`) verifying key safety and algebraic invariants of TreeDB's storage, recovery, checksum, and cache protocols.
+This directory contains a pinned, zero-dependency Lean 4 Lake package (`treedb_proofs`) and persistent NDJSON conformance oracle (`treedb-lean-oracle`) that formally verify key safety and algebraic invariants of TreeDB's storage, recovery, checksum, cache, and crash-recovery protocols, and continuously check TreeDB's production Go implementation against those models on every PR and nightly schedule.
 
-> **Scope note:** These theorems verify abstract protocol models written in pure Lean 4 core (pinned in `lean-toolchain`, zero `[[require]]` entries / no `Mathlib`, `0` `sorry`, `0` custom axioms). They complement—rather than replace—TreeDB's empirical Go conformance, persistence-cut, SIGKILL, and race suites (`internal/storagefuzz/`, `internal/powerlosscert/`).
+> **Scope summary:** Pure Lean 4 core (pinned in `lean-toolchain`, zero `[[require]]` entries / no `Mathlib`, **61 exported user theorems**, 1,308 elaborated theorem constants audited, `0 sorry`, `0 admit`, `0` custom axioms). Lean is **never** a Go build or runtime dependency of `treedb.dev`.
 
 ## Modular Lake Package Layout
 
-All Lake metadata lives strictly inside `internal/proofs/` (never at repo root `/`):
+All Lake metadata lives strictly inside `internal/proofs/` (never at repository root `/`):
 
 - `lean-toolchain` — pinned Lean 4 release (`leanprover/lean4:v4.22.0-rc2`)
-- `lakefile.toml` — zero-dependency Lake package (`treedb_proofs`, `warningAsError = true`)
+- `lakefile.toml` — zero-dependency Lake package (`treedb_proofs` library + `treedb-lean-oracle` executable, `warningAsError = true`)
 - `lake-manifest.json` — zero-dependency Lake manifest (`"packages": []`)
-- `TreedbProofs.lean` — root library re-export importing all 6 submodules
-- `TreedbProofs/CommandWAL.lean` — Command WAL V2 recovery, durable horizon, torn-tail, and duplicate/gap rejection
-- `TreedbProofs/CapsuleStoreID.lean` — V6 Primary Capsule A/B selection and StoreID WAL replay admission
-- `TreedbProofs/COWFrontiers.lean` — COW cached cut frontier partial order and prefix retirement
-- `TreedbProofs/CRC.lean` — GF(2) IEEE 802.3 CRC-32 zero-gap and combine algebra
-- `TreedbProofs/Contracts.lean` — dependency fencing, snapshot retention, and observed swizzle guard
-- `TreedbProofs/CrashProtocol.lean` — scaffold for integrated end-to-end crash-recovery protocol composition
-- `verify.sh` — automated toolchain, build, `sorry`/custom-axiom scan, `#print axioms` audit, and negative-control verifier
+- `TreedbProofs.lean` — root library re-export importing all 7 submodules
+- `OracleMain.lean` / `TreedbProofs/OracleJSON.lean` — persistent stdin/stdout NDJSON oracle server (`treedb-lean-oracle/v1`) and zero-dependency RFC 8259 JSON parser/serializer
+- `TreedbProofs/CapsuleStoreID.lean` — V6 Primary Capsule A/B selection, durable root candidate-set cleanup refusal, and StoreID WAL replay admission (11 theorems)
+- `TreedbProofs/CommandWAL.lean` — Command WAL V2 multi-lane recovery, durable horizon, torn-tail, missing-RID, and duplicate/gap rejection (14 theorems)
+- `TreedbProofs/COWFrontiers.lean` — COW accepted-prefix frontier hierarchy (`S <= W <= C <= V`), active-cut handoff, poisoning, and prefix retirement (10 theorems)
+- `TreedbProofs/CRC.lean` — GF(2) IEEE 802.3 CRC-32 zero-gap, header-field cancellation, basis squaring, and combine algebra (12 theorems)
+- `TreedbProofs/Contracts.lean` — dependency fencing, 2-way swizzle route-cache invalidation/epoch guard, and snapshot retention boundary protection (9 theorems)
+- `TreedbProofs/CrashProtocol.lean` — integrated crash-recovery protocol (`DiskState`, crash cuts, `Scenario.Validate` parity, and observed power-loss witness evidence checker) (5 theorems)
+- `oracle_bridge.go` / `shrink_scaffold.go` — Go stdlib-only NDJSON oracle bridge, golden-vector verifier (`CheckOrUpdateVectors`, read-only `LoadVectorFile`), and deterministic counterexample shrinker
+- `contracts/*.json` — 7 drift-checked proof contracts enforced by `TestProofContracts` (Go AST symbols + Lean elaborated theorems/`#print axioms` + runnable Go `Test*` signatures)
+- `testdata/*_vectors.json` — 7 committed Lean-generated golden vector fixtures (`<= 64 KiB` each) verified against live Lean when present and used in zero-Lean fallback mode
+- `mutation_gate_test.go` — consolidated 13-mutant adversarial gate (`TestMutationSuiteKillsAll13Defects` + meta-control `TestMutationGateDetectsUncaughtMutant`)
+- `verify.sh` — automated pinned-toolchain check, `lake build`, `sorry`/`admit`/`axiom` scanner, elaborated-environment + `#print axioms` audit, 2 positive controls, and 8 automated negative controls
 
-Every submodule opens `namespace TreeDBProofs` (preserving all `TreeDBProofs.*` theorem names) and maintains its own `#print axioms` block at the bottom of the file.
+Every proof submodule opens `namespace TreeDBProofs` (preserving all `TreeDBProofs.*` theorem names) and maintains `#print axioms` audits for every exported theorem.
 
-## Verified Theorem-to-Code Mapping
+---
 
-| Module (`internal/proofs/TreedbProofs/`) | Lean 4 Theorems (`TreeDBProofs.*`) | Corresponding TreeDB Go Symbols |
-| --- | --- | --- |
-| **`CapsuleStoreID.lean`** | `v6_capsule_equal_commit_seq_rejected`, `v6_capsule_torn_slot_invariance_right`, `v6_capsule_torn_slot_invariance_left`, `v6_capsule_torn_slot_invariance`, `v6_capsule_commit_monotonicity`, `foreign_store_id_never_replayed` | `SelectPrimaryCapsulesV6` (`internal/rootpublication/primary_capsule_v6.go`), `engine/db/durable_primary_recovery_v5.go`, `engine/page/durable_meta_v1.go`, `#130` StoreID WAL replay admission |
-| **`CommandWAL.lean`** | `command_wal_multilane_out_of_order_recovered`, `command_wal_equal_lsn_coordinate_order`, `command_wal_equal_lsn_order_preserved`, `command_wal_torn_tail_invariance`, `command_wal_torn_tail_prefix_preserved_witness`, `command_wal_torn_within_durable_horizon_rejected`, `command_wal_missing_deps_within_durable_horizon_rejected`, `command_wal_missing_deps_above_horizon_truncates_suffix`, `command_wal_duplicate_above_applied_rejected`, `command_wal_lsn_gap_rejected` | `classifyCommandWALV2Frames` (`engine/db/command_wal_v2_recovery.go`), `internal/commitlog/` (`fixed_wal.go`, `command_frame_v2.go`, `reader.go`) |
-| **`COWFrontiers.lean`** | `cow_frontier_hierarchy_preserved`, `cow_seal_preserves_exact_endpoint`, `cow_frontier_allows_root_neutral_and_physical_seal`, `cow_prefix_retire_no_data_loss` | `LogicalFrontiers`, `SealedPrefix`, `AcceptedCut.CompleteHandoff`, `retire` loop (`internal/rootpublication/accepted_prefix.go`), `engine/caching/cow_accepted_prefix.go`, `docs/architecture.md` §2.6 |
-| **`CRC.lean`** | `crc_append_zeros_additive`, `crc_append_zeros_exact`, `crc_zero_gap_split_exact`, `crc_page_zero_gap_checksum_exact`, `crc_combine_exact` | `CalculateChecksumWithZeroGap` & `updateChecksumZeroes` (`engine/page/page.go`), `crc32IEEECombine` (`internal/commitlog/fixed_wal.go`), shared GF(2) helpers in `internal/crc/` |
-| **`Contracts.lean`** | `acknowledged_durability_covers_dependencies`, `empty_required_deps_acknowledged`, `missing_required_dep_rejected`, `retained_snapshot_prevents_page_reuse`, `swizzle_invalidated_or_epoch_mismatch_never_followed` | Durable dependency fencing (`internal/rootpublication/durable_format_v1.go`, `engine/db/durable_root_recovery.go`), snapshot retention (`internal/pager/pager.go`), `#128` observed-entry swizzle guard (`internal/tree/internal_route_cache.go`) |
-| **`CrashProtocol.lean`** | *(scaffold for end-to-end crash-recovery composition)* | Imports `CapsuleStoreID` and `CommandWAL` |
+## Trust-Boundary Verification Matrix
 
-## Local Verification & CI Enforcement
+| Domain | Lean Module & Audited Theorems (`61` total) | Production Go Symbols (AST-checked by `TestProofContracts`) | Differential & Golden Tests | Mutation Controls | CI / Nightly Cadence |
+| --- | --- | --- | --- | --- | --- |
+| **`capsule_storeid`** | `TreedbProofs.CapsuleStoreID` (**11**): `v6_capsule_equal_commit_seq_rejected`, `v6_capsule_torn_slot_invariance_right`, `v6_capsule_torn_slot_invariance_left`, `v6_capsule_torn_slot_invariance`, `v6_capsule_commit_monotonicity`, `v6_cleanup_refusal_blocks_selection`, `v6_equal_commit_seq_divergent_meta_rejected`, `foreign_store_id_never_replayed`, `store_id_corrupt_header_never_misclassified_as_mismatch`, `store_id_root_zero_adopts_format_id`, `store_id_rebind_rejects_source_wal` | `SelectPrimaryCapsulesV6` (`internal/rootpublication/primary_capsule_v6.go`), `selectDurableRootCandidateSetV1`, `originalRecoveryCleanupRefused` (`engine/db/durable_root_recovery.go`), `ValidateStoreIDGate` (`engine/db/format_config.go`), `validateFormatStoreID` (`readonly/readonly.go`) | `internal/rootpublication`: `TestSelectPrimaryCapsulesV6LeanDiff`, `TestSelectPrimaryCapsulesV6LeanGoldenVectors`; `engine/db`: `TestStoreIDAndCapsuleLeanCandidateSetDiff`, `TestStoreIDAndCapsuleLeanStoreAdmissionDiff`, `TestStoreIDAndCapsuleLeanGoldenVectors`; `internal/proofs`: `TestCapsuleStoreIDGoldenVectors` | `TestSelectPrimaryCapsulesV6LeanMutationNegativeControls` + 13-mutant gate (`#1`, `#2`, `#3`, `#9`) | PR CI (`lean-proofs` live `-race` + `vet-guards-and-wasm` zero-Lean) + Daily Nightly |
+| **`command_wal`** | `TreedbProofs.CommandWAL` (**14**): `command_wal_multilane_out_of_order_recovered`, `command_wal_equal_lsn_coordinate_order`, `command_wal_equal_lsn_order_preserved`, `command_wal_torn_tail_invariance`, `command_wal_torn_tail_prefix_preserved_witness`, `command_wal_missing_deps_within_durable_horizon_rejected`, `command_wal_missing_deps_above_horizon_truncates_suffix`, `command_wal_torn_within_durable_horizon_rejected`, `command_wal_duplicate_above_applied_rejected`, `command_wal_lsn_gap_rejected`, `command_wal_preflight_invalid_barrier_rejected`, `command_wal_durable_frontier_ge_applied`, `command_wal_prefix_suffix_partition`, `command_wal_no_durable_frame_discarded` | `classifyCommandWALV2Frames`, `commandWALV2MissingRIDs` (`engine/db/command_wal_v2_recovery.go`) | `engine/db`: `TestClassifyCommandWALV2LeanDifferential` (2.5k PR / 50k nightly randomized + exhaustive), `TestClassifyCommandWALV2MaxUint64NoWraparound` | `TestClassifyCommandWALV2LeanMutationControls` + 13-mutant gate (`#4`, `#5`, `#6`) | PR CI (`lean-proofs` live `-race`) + Daily Nightly (`TREEDB_LEAN_DEEP=1`, 50k randomized) |
+| **`cow_prefix`** | `TreedbProofs.COWFrontiers` (**10**): `cow_frontier_hierarchy_preserved`, `cow_seal_preserves_exact_endpoint`, `cow_frontier_allows_root_neutral_and_physical_seal`, `cow_prefix_retire_no_data_loss`, `accepted_trace_never_retires_unsealed`, `accepted_trace_never_drains_during_active_cut`, `accepted_trace_poison_freezes_seal_and_prevents_double_release`, `accepted_trace_no_duplicate_custody_release`, `accepted_trace_frontiers_well_formed`, `runAcceptedTraceObs_eq_map_encodeStepObs` | `Coordinator.ConfigureAcceptedPrefix`, `Coordinator.ReserveAccepted`, `AcceptedTicket.RecordAssigned`, `AcceptedTicket.RecordAssignedRange`, `AcceptedTicket.InstallAccepted`, `AcceptedTicket.CancelAccepted`, `Coordinator.ObserveStableWAL`, `Coordinator.CaptureAcceptedCut`, `AcceptedCut.CompleteHandoff`, `AcceptedCut.Abandon`, `Coordinator.observeAcceptedPhysicalSeal`, `Coordinator.drainSealedAccepted`, `Coordinator.CloseAccepted` (`internal/rootpublication/accepted_prefix.go`) | `internal/rootpublication`: `TestAcceptedPrefixLeanDifferential` (1k PR / 10k nightly traces) | `TestAcceptedPrefixLeanMutationNegativeControls` + 13-mutant gate (`#10` + active-cut & custody-error sub-defects) | PR CI (`lean-proofs` live `-race` + `vet-guards-and-wasm` zero-Lean) + Daily Nightly (`TREEDB_LEAN_DEEP=1`, 10k traces) |
+| **`crc`** | `TreedbProofs.CRC` (**12**): `crc_append_zeros_additive`, `crc_append_zeros_exact`, `crc_zero_gap_split_exact`, `crc_page_zero_gap_checksum_exact`, `crc_combine_exact`, `crc_cancel_header_field_exact`, `crc_cancel_header_field_combine_exact`, `crc_page_zero_gap_cancel_deferred_exact`, `crc_page_zero_gap_cancel_eager_exact`, `crc_shift_pow2_step`, `crc_raw_shift_zeros_fast_exact`, `crc_shift_basis_fast_exact` | `Combine`, `AppendZeros`, `gf2ShiftZeroBytes` (`internal/crc/combine.go`); `CalculateChecksum`, `CalculateChecksumWithZeroGap`, `cancelPageChecksumField` (`engine/page/page.go`) | `internal/proofs`: `TestCRCLeanDifferential` (golden vectors, GF(2) linearity, exhaustive $2^{62}$ basis, 4096B page cancellation, 4-way randomized) | `TestCRCMutationKillsOmittedAppendZerosMask`, `TestCRCMutationKillsWrongPageCancelShift`, `TestCRCMutationKillsFlippedBasisBit` + 13-mutant gate (`#7`, `#8`) | PR CI (`lean-proofs` live `-race` + `vet-guards-and-wasm` zero-Lean) + Daily Nightly |
+| **`cache_snapshot`** | `TreedbProofs.Contracts` (**9**): `acknowledged_durability_covers_dependencies`, `empty_required_deps_acknowledged`, `missing_required_dep_rejected`, `retained_snapshot_prevents_page_reuse`, `swizzle_invalidated_or_epoch_mismatch_never_followed`, `swizzle_trace_never_returns_stale_version`, `swizzle_hash_eviction_invalidates_victim`, `snapshot_boundary_retired_page_remains_protected`, `inflight_acquire_blocks_all_reclamation` | `Pager.PutInternalRoute`, `Pager.InvalidateInternalRoute`, `Pager.ClearInternalRouteCache`, `InternalRouteEntry.SwizzleChild` (`internal/pager/pager.go`); `Tree.descendCachedInternalRoutes` (`internal/tree/internal_route_cache.go`); `DB.MinPinnedSnapshotCommitSeq` (`engine/db/snapshot_pins.go`); `FreelistGenerationV1.SnapshotPageUnusedV1` (`internal/freelist/generation_snapshot_v1.go`) | `internal/proofs`: `TestCacheSnapshotGoldenVectors`; `internal/pager`: `TestSwizzleLeanDiff` (1k PR / 10k nightly); `internal/tree`: `TestSwizzleLeanTreeDiff`; `internal/freelist`: `TestSnapshotRetentionLeanDiff`; `engine/db`: `TestSnapshotPinsLeanDiff` | `TestSwizzleLeanMutationNegativeControl`, `TestSwizzleLeanTreeEpochMutationNegativeControl`, `TestSnapshotRetentionLeanMutationNegativeControl` + 13-mutant gate (`#11`, `#12`) | PR CI (`lean-proofs` live `-race` + `vet-guards-and-wasm` zero-Lean) + Daily Nightly (`TREEDB_LEAN_DEEP=1`, 10k traces) |
+| **`crash_protocol`** | `TreedbProofs.CrashProtocol` (**5**): `diskState_durableAck_append_preserves_wf`, `crash_cut_preserves_durable_acks`, `crash_cut_never_selects_incomplete_generation`, `crash_cut_relaxed_loss_is_suffix_only`, `crash_protocol_rejects_early_meta_or_reuse_violation` | `Point` (`internal/durabilitycut/durabilitycut.go`), `Scenario.Validate` (`internal/powerlossoracle/scenario.go`), `Stable`, `StableChild` (`internal/powerlossreopen/reopen.go`) | `internal/powerlossoracle`: `TestLeanCrashOracleScenarioParity`, `TestPowerLossContinuousWitnessesMatchLeanCrashOracle` (29/29 continuous modeled power-loss witnesses) | `TestLeanCrashOracleMutationControls` + 13-mutant gate (`#13` + dep-sync sub-defect) | PR CI (`lean-proofs` 29/29 witnesses + live Lean `-race`; `vet-guards-and-wasm` smoke) + Daily Nightly (29/29 witnesses + live Lean) |
+| **`oracle_bridge`** | `TreedbProofs.OracleJSON` (infrastructure, 0 theorems) | `OpenOracle`, `CheckOrUpdateVectorsAt` (`internal/proofs/oracle_bridge.go`), `Shrink` (`internal/proofs/shrink_scaffold.go`) | `internal/proofs`: `TestOracleBridgePingAndRoundTrip`, `TestCommittedPingGoldenVectors`, `TestProofContracts`, `TestMutationSuiteKillsAll13Defects`, `TestMutationGateDetectsUncaughtMutant` | `TestProofContractGuardDetectsOrphanGoSymbol`, `TestProofContractGuardWithLiveLeanCompiler`, `TestMutationGateDetectsUncaughtMutant` | PR CI (`lean-proofs` live `-race` + `vet-guards-and-wasm` zero-Lean) + Daily Nightly |
 
-Run the full verification script locally (requires `elan` / Lean 4 and `python3` on `PATH`):
+---
+
+## Consolidated 13-Mutant Adversarial Gate (`mutation_gate_test.go`)
+
+`TestMutationSuiteKillsAll13Defects` (in external `package proofs_test`, zero import cycles, 32-bit `GOARCH=386` clean, `goleak` verified) enforces that deliberate breakage of any of TreeDB's 13 core protocol/algebraic invariants is deterministically detected against both the live Lean oracle (`TREEDB_REQUIRE_LEAN_ORACLE=1`) and committed golden vectors (zero-Lean fallback, zero skips).
+
+Every mutant enforces a strict **anti-tautology contract**:
+1. The **clean baseline evaluator** MUST execute cleanly and match the Lean oracle on the exact same input (`cleanMatches == true`).
+2. The **mutated evaluator** MUST execute without RPC/decode/setup errors and diverge semantically from the Lean oracle (`mutantMatches == false`).
+3. **`TestMutationGateDetectsUncaughtMutant`** (RED-to-GREEN meta-control) proves that passing a clean evaluator as a mutant, breaking the clean baseline, or returning an execution error all cause `runMutationGate` itself to fail loudly.
+
+| # | Mutant ID | Domain / Op | Injected Defect |
+| --- | --- | --- | --- |
+| 1 | `capsule-older-valid-selected` | `capsule_storeid/select_capsule` | Selects older valid V6 capsule instead of higher `CommitSeq` |
+| 2 | `capsule-equal-commitseq-accepted` | `capsule_storeid/select_capsule` | Accepts ambiguous equal `CommitSeq` across both valid slots instead of failing closed |
+| 3 | `capsule-cleanup-refusal-fallback` | `capsule_storeid/select_candidate_set` | Falls back to older valid slot after `originalRecoveryCleanupRefused` |
+| 4 | `wal-incomplete-durable-replayed` | `command_wal/classify_v2` | Replays an incomplete frame inside the durable horizon instead of failing closed |
+| 5 | `wal-missing-rid-ignored` | `command_wal/classify_v2` | Ignores a missing value-log RID inside the durable horizon |
+| 6 | `wal-tiebreak-order-dropped` | `command_wal/classify_v2` | Omits `(lane, segSeq, startOffset)` tie-breaker on equal-LSN frames (compared by coordinate-free partition membership) |
+| 7 | `crc-missing-prepost-xor` | `crc/append_zeros` | Omits `0xFFFFFFFF` pre/post XOR in `crc.AppendZeros` |
+| 8 | `crc-wrong-header-cancel-shift` | `crc/page_zero_gap` (+ `crc/page_checksum` companion) | Cancels page checksum header `[8:12]` by `PageSize-12` instead of `PageSize-8` |
+| 9 | `storeid-foreign-wal-admitted` | `capsule_storeid/admit_store_open` | Admits non-zero foreign WAL `StoreID != rootStoreID` |
+| 10 | `cow-retire-unsealed-or-active-cut` | `cow_prefix/run_trace` | Retires unsealed head entry (+ companions: drains during `activeCut != 0`, advances `S` on custody error) |
+| 11 | `swizzle-eviction-missing-invalidate` | `cache_snapshot/run_swizzle_trace` | Skips `victim.Invalidate()` on 2-way hash collision eviction |
+| 12 | `snapshot-boundary-off-by-one` | `cache_snapshot/check_snapshot_unused` | Classifies a retired page with `retiredSeq == oldestCommit` as unused/reusable (`<=` instead of `<`) |
+| 13 | `crash-protocol-early-meta-before-sync` | `crash_protocol/check_observed_evidence` | Permits target meta write before index/dependency file sync completes (+ dep-sync companion + valid-trace positive control) |
+
+---
+
+## Genuine Production Bugs Discovered & Fixed
+
+Live Lean-vs-Go differential testing caught real edge-case defects in production code during this verification campaign:
+
+1. **Command WAL V2 `MaxUint64` LSN wraparound (PR `#300`):** After accepting a relaxed frame at `LSN = math.MaxUint64`, `expected := lsn + 1` wrapped to `0` (`0 <= DurableFrontier`), causing subsequent relaxed duplicates or incomplete frames strictly above the durable frontier to be misclassified as fatal `non_contiguous` / `corrupt` errors instead of discarded. Fixed with overflow tracking (`expectedOverflow`) and locked in by `TestClassifyCommandWALV2MaxUint64NoWraparound`.
+2. **COW Accepted-Prefix zero-nonce cut, abandoned empty `Range`, and `MaxUint64` frontier exhaustion (PR `#301`):** Differential trace fuzzing against `TreedbProofs.COWFrontiers` exposed zero-nonce `AcceptedCut` acceptance, abandoned empty `Range` handling, and `MaxUint64` sequence wraparound in `internal/rootpublication/accepted_prefix.go`. Fixed and locked in by `TestAcceptedCutZeroNonceRejected`, `TestAcceptedCutEmptyRangeRejectsAbandonedCut`, and `TestAcceptedPrefixSequenceExhaustionAtMaxUint64`.
+3. **Unstable tie-break ordering in `powerlossoracle/scenario.go` (PR `#313`):** Parity checking against Lean `CrashProtocol` exposed non-deterministic `sort.Slice` tie ordering in `Scenario.Validate`; replaced with deterministic `sort.SliceStable` ordering.
+
+---
+
+## Local Verification & CI / Nightly Cadence
+
+### Local Verification
+
+Run the Lean 4 proof & axiom verifier (requires `elan` / Lean 4 and `python3` on `PATH`):
 
 ```sh
 ./internal/proofs/verify.sh
 ```
 
-`verify.sh` runs from `internal/proofs` so `elan` resolves `lean-toolchain` automatically, and enforces:
+Run the live Lean differential suites, proof contracts, and 13-mutant gate locally:
 
-1. **Pinned toolchain check:** `lean --version` matches `internal/proofs/lean-toolchain` (`v4.22.0-rc2`).
-2. **Zero-warning Lake build:** `lake build` with `warningAsError = true`.
-3. **Source scan:** zero `sorry` or custom `axiom` declarations outside comments across all `.lean` files.
-4. **Programmatic `#print axioms` audit:** every exported `theorem` declared in `TreedbProofs/*.lean` is audited (currently 30 theorems) and may depend only on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or zero axioms.
-5. **Automated negative controls:** verifies that Lean rejects an invalid proof non-zero, rejects an incomplete `sorry` proof under `-DwarningAsError=true`, and emits `sorryAx` which the programmatic axiom parser rejects non-zero.
+```sh
+export TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle"
+export TREEDB_REQUIRE_LEAN_ORACLE=1
+go test -trimpath -race -count=1 -v ./internal/proofs/...
+go test -trimpath -race -count=1 -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
+go test -trimpath -race -count=1 -v ./internal/rootpublication
+go test -trimpath -race -count=1 -v ./internal/pager -run '^TestSwizzleLean'
+go test -trimpath -race -count=1 -v ./internal/tree -run '^TestSwizzleLean'
+go test -trimpath -race -count=1 -v ./internal/freelist -run '^TestSnapshotRetentionLean'
+```
 
-### CI Enforcement
+Run zero-Lean golden-vector fallback verification (requires only Go, zero skips):
 
-The blocking `lean-proofs` job in `.github/workflows/ci.yml` installs `elan` (caching `~/.elan/toolchains` and `internal/proofs/.lake/build`) and runs `./internal/proofs/verify.sh` on every push to `main` and every non-draft pull request.
+```sh
+TREEDB_LEAN_ORACLE=/nonexistent/path CGO_ENABLED=0 go test -trimpath -short -count=1 ./internal/crc -run '^Test(Checksum|UpdateAndChecksum|CRCAppendZeros)'
+TREEDB_LEAN_ORACLE=/nonexistent/path CGO_ENABLED=0 go test -trimpath -short -count=1 ./internal/rootpublication ./internal/powerlossoracle ./internal/proofs/...
+```
+
+### Continuous Enforcement
+
+- **Blocking PR CI (`.github/workflows/ci.yml`):**
+  - `lean-proofs` job (`ubuntu-latest`, `timeout-minutes: 20`): builds and audits all 61 Lean theorems (`./internal/proofs/verify.sh`), then runs ALL 7 Go packages with `-race` against live `treedb-lean-oracle` (`TREEDB_REQUIRE_LEAN_ORACLE=1`), including `TestProofContracts`, `TestMutationSuiteKillsAll13Defects`, `TestMutationGateDetectsUncaughtMutant`, and live 29/29 continuous modeled power-loss witnesses cross-checked against Lean `CrashProtocol`.
+  - `vet-guards-and-wasm` job (`CGO_ENABLED=0`): runs fast continuous power-loss smoke (`power_loss_certify -continuous -subset smoke`, zero skips) and zero-Lean golden verification across `./internal/crc`, `./internal/rootpublication`, `./internal/powerlossoracle`, and `./internal/proofs/...`.
+- **Daily Scheduled Nightly & Manual Dispatch (`.github/workflows/formal-and-durability-nightly.yml`, `cron: "17 6 * * *"` + `workflow_dispatch`):**
+  - Runs `./internal/proofs/verify.sh`, deep `TREEDB_LEAN_DEEP=1` Lean-vs-Go differential fuzzing (100k+ cases across all 6 domains), `TestProofContracts`, 13/13 adversarial mutation gate (`-race`), 29/29 continuous modeled power-loss witnesses + live Lean `CrashProtocol` cross-check, `internal/storagefuzz` crash/truncation suite, and bounded native fuzzing (`FuzzStorageKV` 45s + `FuzzStorageCollections` 30s), publishing a Markdown **Formal & Durability Verification Scorecard** to `$GITHUB_STEP_SUMMARY` with zero GitHub Releases created.
+
+---
+
+## Assumptions & Claim Boundary
+
+Honest engineering requires stating precisely what is formally proved, what is continuously tested, and what remains outside the model:
+
+### 1. Formally Proved (Machine-Checked in Lean 4)
+- **Protocol & algebraic invariants:** Exact mathematical properties of the 6 abstract models (`CapsuleStoreID`, `CommandWAL`, `COWFrontiers`, `CRC`, `Contracts`, `CrashProtocol`) — 61 exported user theorems, 0 `sorry`, 0 `admit`, 0 custom axioms (only Lean 4 standard core axioms `propext`, `Classical.choice`, `Quot.sound`).
+- **Audit integrity:** Every submodule under `TreedbProofs/` is imported by `TreedbProofs.lean`, scanned for forbidden keywords, audited in Lean's elaborated `Environment`, and guarded by 2 positive controls + 8 automated negative controls in `verify.sh`.
+
+### 2. Continuously Checked Against Production Go (Every PR & Nightly)
+- **Live Lean-vs-Go behavioral conformance:** Differential testing executes production Go code and live `treedb-lean-oracle` side-by-side across all 6 domains and 7 packages, with exhaustive boundary matrices, randomized multi-step trace fuzzing (`TREEDB_LEAN_DEEP=1` nightly), and committed golden vectors verified in both live-Lean and zero-Lean modes.
+- **Drift & mutation resistance:** `TestProofContracts` catches orphan Go symbols, renamed/removed Lean theorems, missing `#print axioms`, and broken test signatures; `TestMutationSuiteKillsAll13Defects` + `TestMutationGateDetectsUncaughtMutant` prove 13/13 deliberate domain regressions fail verification deterministically.
+- **Modeled crash & fault-injection durability:** 29/29 continuous modeled power-loss witnesses (stable/dirty writeback cuts, torn meta, dependency sync fences, reopen verification) cross-checked against Lean `CrashProtocol`, plus nightly `internal/storagefuzz` and bounded native Go fuzzing (`FuzzStorageKV`, `FuzzStorageCollections`).
+
+### 3. Explicitly Outside the Formal Model (Trusted Computing Base)
+- **Go toolchain & runtime:** Go compiler (`gc`), standard library, runtime scheduler, memory model, garbage collector, and race detector are trusted.
+- **OS, filesystem & storage hardware:** Linux/macOS/Windows kernel syscalls, VFS/page-cache semantics, directory/file `fsync` durability guarantees, NVMe/SSD controller firmware, power-loss capacitors, and hardware RAM/CPU/ECC integrity are outside the Lean model (power-loss tests validate modeled filesystem writeback cuts, not physical AC power pulls on bare metal).
+- **No Level-5 whole-implementation refinement:** We do **not** claim a machine-checked end-to-end refinement proof from Go source/machine code to the Lean specification. Conformance between the Lean protocol models and Go implementation is established through continuous live differential testing, AST proof contracts, and the 13-mutant adversarial gate rather than a verified Go-to-Lean compiler/extractor.

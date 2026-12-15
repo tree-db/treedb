@@ -51,6 +51,12 @@ jobs:
           go test -trimpath ./internal/node -bench=BenchmarkLeafPageDensity -run='^$' -benchtime=1x
           GOOS=js GOARCH=wasm go build -trimpath ./readonly
           GOOS=wasip1 GOARCH=wasm go build -trimpath -o /dev/null ./examples/treedb_wasi
+      - name: Continuous Power-Loss Smoke & Zero-Lean Golden Verification
+        run: |
+          umask 0022
+          go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset smoke
+          go test -trimpath -short -count=1 ./internal/crc -run '^Test(Checksum|UpdateAndChecksum|CRCAppendZeros)'
+          go test -trimpath -short -count=1 ./internal/rootpublication ./internal/powerlossoracle ./internal/proofs/...
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
@@ -133,7 +139,7 @@ jobs:
   lean-proofs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -147,6 +153,13 @@ jobs:
           key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
           restore-keys: |
             gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
       - name: Cache elan toolchain
         uses: actions/cache@v4
         with:
@@ -165,16 +178,25 @@ jobs:
             lake-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/proofs/lean-toolchain', 'internal/proofs/lakefile.toml') }}-
       - name: Verify Lean 4 Proofs
         run: ./internal/proofs/verify.sh
-      - name: Verify Lean Oracle Bridge & Proof Contracts
+      - name: Verify Live Lean Differential Suites, Contracts & 13-Mutant Gate (-race)
         env:
-          CGO_ENABLED: "0"
           TREEDB_REQUIRE_LEAN_ORACLE: "1"
         run: |
+          umask 0022
           export TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle"
-          go test -trimpath -v ./internal/proofs/...
-          go test -trimpath -v ./engine/db -run '^(TestClassifyCommandWALV2LeanDifferential|TestClassifyCommandWALV2MaxUint64NoWraparound|TestClassifyCommandWALV2LeanMutationControls)$'
-          go test -trimpath -v ./internal/rootpublication
+          go test -trimpath -race -count=1 -v ./internal/proofs/...
+          go test -trimpath -race -count=1 -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
+          go test -trimpath -race -count=1 -v ./internal/rootpublication
+          go test -trimpath -race -count=1 -v ./internal/pager -run '^TestSwizzleLean'
+          go test -trimpath -race -count=1 -v ./internal/tree -run '^TestSwizzleLean'
+          go test -trimpath -race -count=1 -v ./internal/freelist -run '^TestSnapshotRetentionLean'
           PL_EVIDENCE="$(mktemp -d)"
           trap 'rm -rf "$PL_EVIDENCE"' EXIT
-          go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
-          TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestPowerLossContinuousWitnessesMatchLeanCrashOracle|TestLeanCrashOracleMutationControls)$'
+          CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
+          TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -race -count=1 -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestPowerLossContinuousWitnessesMatchLeanCrashOracle|TestLeanCrashOracleMutationControls)$'
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}

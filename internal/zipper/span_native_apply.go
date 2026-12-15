@@ -2241,8 +2241,15 @@ func (z *Zipper) stitchSpanNativeRecursive(ref page.ChildRef, low, high []byte, 
 		defer writer.abort()
 		changed := false
 		replacementIdx := 0
-		for i := uint16(0); i < count; i++ {
-			key, childRef, err := oldNode.GetInternalEntryRefView(i)
+		var (
+			key          []byte
+			childRef     page.ChildRef
+			nextKey      []byte
+			nextChildRef page.ChildRef
+		)
+		if count > 0 {
+			var err error
+			key, childRef, err = oldNode.GetInternalEntryRefView(0)
 			if err != nil {
 				return page.ChildRef{}, nil, false, err
 			}
@@ -2253,13 +2260,19 @@ func (z *Zipper) stitchSpanNativeRecursive(ref page.ChildRef, low, high []byte, 
 				// to spanNativeReplacementParentKey and would shift the fence.
 				key = scratch.cloneInternalKey(key)
 			}
+		}
+		for i := uint16(0); i < count; i++ {
+			if i > 0 {
+				key, childRef = nextKey, nextChildRef
+			}
 			childLow := low
 			if len(key) != 0 {
 				childLow = key
 			}
 			childHigh := high
 			if i+1 < count {
-				nextKey, _, err := oldNode.GetInternalEntryRefView(i + 1)
+				var err error
+				nextKey, nextChildRef, err = oldNode.GetInternalEntryRefView(i + 1)
 				if err != nil {
 					return page.ChildRef{}, nil, false, err
 				}

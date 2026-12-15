@@ -282,6 +282,8 @@ run_elaborated_env_audit() {
 $imports_block
 open Lean
 
+set_option Elab.async false
+
 $extra_code
 
 #eval show CoreM Unit from do
@@ -290,12 +292,6 @@ $extra_code
   let mut thmCount := 0
   let mut userThms : Array String := #[]
   let mut bad : List String := []
-  let isAutoGen (cname : Name) : Bool :=
-    let s := cname.toString
-    s.endsWith ".inj" || s.endsWith ".injEq" || s.endsWith ".sizeOf_spec" ||
-    s.endsWith ".eq_def" || s.endsWith ".noConfusion" || s.endsWith ".noConfusionType" ||
-    s.endsWith ".rec" || s.endsWith ".brecOn" || s.endsWith ".casesOn" || s.endsWith ".below" ||
-    ((s.splitOn ".").getLast?.map (fun last => last.startsWith "eq_" || last.startsWith "_proof_") |>.getD false)
   let checkConst (src : String) (cname : Name) (cinfo : ConstantInfo) : CoreM (Nat × Option String × List String) := do
     match cinfo with
     | .axiomInfo _ =>
@@ -306,8 +302,9 @@ $extra_code
       for ax in st.axioms do
         if !allowed.contains ax then
           errs := s!"theorem {cname} ({src}) uses disallowed axiom {ax}" :: errs
+      let hasRange := (← Lean.findDeclarationRanges? cname).isSome
       let userName :=
-        if !isPrivateName cname && !cname.isInternal && !cname.hasMacroScopes && !isAutoGen cname then
+        if !isPrivateName cname && !cname.isInternal && !cname.hasMacroScopes && hasRange then
           some cname.toString
         else
           none
@@ -619,5 +616,22 @@ if ! grep -q "TreeDBProofs.unaudited_after_end" "$NEG5_ERR"; then
   exit 1
 fi
 echo "    Negative control 5 passed (TreeDBProofs.unaudited_after_end caught as missing #print axioms)"
+
+echo "==> Running automated negative control 6: unaudited user theorem named eq_replay must fail"
+NEG6_THMS="$TMP_DIR/neg6_thms.txt"
+run_elaborated_env_audit "local" "$NEG6_THMS" "namespace TreeDBProofs
+theorem eq_replay : True := trivial
+end TreeDBProofs" >/dev/null
+NEG6_ERR="$TMP_DIR/neg6.err"
+if parse_and_check_axioms "full" "$NEG6_THMS" "$AXIOMS_OUT" 1 >/dev/null 2>"$NEG6_ERR"; then
+  echo "ERROR: negative control 6 failed — missing #print axioms for TreeDBProofs.eq_replay was not caught" >&2
+  exit 1
+fi
+if ! grep -q "TreeDBProofs.eq_replay" "$NEG6_ERR"; then
+  echo "ERROR: negative control 6 failed without naming TreeDBProofs.eq_replay:" >&2
+  cat "$NEG6_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 6 passed (TreeDBProofs.eq_replay caught as missing #print axioms)"
 
 echo "==> All Lean proof verification checks passed!"

@@ -298,10 +298,78 @@ func isRunnableGoTestFunc(fn *ast.FuncDecl, testingAlias string) bool {
 
 var (
 	reLeanNamespace   = regexp.MustCompile(`^\s*namespace\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
-	reLeanEnd         = regexp.MustCompile(`^\s*end\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
+	reLeanSection     = regexp.MustCompile(`^\s*section(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
+	reLeanEnd         = regexp.MustCompile(`^\s*end(?:\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+))?(?:\s|$)`)
 	reLeanTheorem     = regexp.MustCompile(`^\s*(?:@\[[^\]]*\]\s*)*(?:(private|protected)\s+)?theorem\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:[\s:({\[⦃,=]|$)`)
 	reLeanPrintAxioms = regexp.MustCompile(`^\s*#print\s+axioms\s+((?:«[^»]+»|[^\s:(){}\[\]⦃⦄,=])+)(?:\s|$)`)
 )
+
+type leanScopeFrame struct {
+	isNamespace bool
+	components  []string
+}
+
+func splitLeanIdent(ident string) []string {
+	var parts []string
+	var cur strings.Builder
+	inGuillemet := false
+	for _, r := range ident {
+		switch r {
+		case '«':
+			inGuillemet = true
+			cur.WriteRune(r)
+		case '»':
+			inGuillemet = false
+			cur.WriteRune(r)
+		case '.':
+			if !inGuillemet {
+				if cur.Len() > 0 {
+					parts = append(parts, cur.String())
+					cur.Reset()
+				}
+				continue
+			}
+			cur.WriteRune(r)
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if cur.Len() > 0 {
+		parts = append(parts, cur.String())
+	}
+	return parts
+}
+
+func activeNamespaceComponents(stack []leanScopeFrame) []string {
+	var out []string
+	for _, f := range stack {
+		if f.isNamespace {
+			out = append(out, f.components...)
+		}
+	}
+	return out
+}
+
+func popLeanScope(stack []leanScopeFrame, endName string) []leanScopeFrame {
+	if len(stack) == 0 {
+		return stack
+	}
+	if endName == "" {
+		return stack[:len(stack)-1]
+	}
+	target := splitLeanIdent(endName)
+	for t := len(target) - 1; t >= 0 && len(stack) > 0; t-- {
+		top := &stack[len(stack)-1]
+		if len(top.components) == 0 || top.components[len(top.components)-1] != target[t] {
+			break
+		}
+		top.components = top.components[:len(top.components)-1]
+		if len(top.components) == 0 {
+			stack = stack[:len(stack)-1]
+		}
+	}
+	return stack
+}
 
 func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, audited map[string]bool, err error) {
 	raw, err := os.ReadFile(leanPath)
@@ -312,25 +380,38 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 	declared = make(map[string]bool)
 	audited = make(map[string]bool)
 
-	var nsStack []string
+	var scopeStack []leanScopeFrame
 	for _, line := range strings.Split(stripped, "\n") {
 		if m := reLeanNamespace.FindStringSubmatch(line); m != nil {
-			nsStack = append(nsStack, m[1])
+			scopeStack = append(scopeStack, leanScopeFrame{
+				isNamespace: true,
+				components:  splitLeanIdent(m[1]),
+			})
+			continue
+		}
+		if m := reLeanSection.FindStringSubmatch(line); m != nil {
+			var comps []string
+			if m[1] != "" {
+				comps = splitLeanIdent(m[1])
+			}
+			scopeStack = append(scopeStack, leanScopeFrame{
+				isNamespace: false,
+				components:  comps,
+			})
 			continue
 		}
 		if m := reLeanEnd.FindStringSubmatch(line); m != nil {
-			if len(nsStack) > 0 && nsStack[len(nsStack)-1] == m[1] {
-				nsStack = nsStack[:len(nsStack)-1]
-			}
+			scopeStack = popLeanScope(scopeStack, m[1])
 			continue
 		}
+		nsComps := activeNamespaceComponents(scopeStack)
 		if m := reLeanTheorem.FindStringSubmatch(line); m != nil {
 			if m[1] == "private" {
 				continue
 			}
 			name := m[2]
-			if len(nsStack) > 0 {
-				declared[strings.Join(nsStack, ".")+"."+name] = true
+			if len(nsComps) > 0 {
+				declared[strings.Join(nsComps, ".")+"."+name] = true
 			} else {
 				declared[name] = true
 			}
@@ -339,8 +420,8 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 		if m := reLeanPrintAxioms.FindStringSubmatch(line); m != nil {
 			name := m[1]
 			matched := false
-			for k := len(nsStack); k >= 1; k-- {
-				cand := strings.Join(nsStack[:k], ".") + "." + name
+			for k := len(nsComps); k >= 1; k-- {
+				cand := strings.Join(nsComps[:k], ".") + "." + name
 				if declared[cand] {
 					audited[cand] = true
 					matched = true
@@ -348,10 +429,10 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 				}
 			}
 			if !matched {
-				if declared[name] || len(nsStack) == 0 {
+				if declared[name] || len(nsComps) == 0 {
 					audited[name] = true
 				} else {
-					audited[strings.Join(nsStack, ".")+"."+name] = true
+					audited[strings.Join(nsComps, ".")+"."+name] = true
 				}
 			}
 		}

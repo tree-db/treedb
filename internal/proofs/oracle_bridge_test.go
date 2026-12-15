@@ -504,6 +504,43 @@ end Outer
 		t.Fatalf("expected contract guard to accept Outer.TreeDBProofs.sample: %v", err)
 	}
 
+	// 12b. Dotted namespace partial close (namespace A.B ... end B) and unnamed end (namespace Outer ... end).
+	leanDottedAndUnnamedEnd := `namespace A.B
+section Helpers
+end
+end B
+theorem in_a : True := trivial
+end A
+
+namespace Outer
+end
+theorem at_root : True := trivial
+
+#print axioms A.in_a
+#print axioms at_root
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanDottedAndUnnamedEnd), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dottedContract := validContract
+	dottedContract.Theorems = []string{"A.in_a", "at_root"}
+	writeContract(dottedContract)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to handle dotted namespace partial end and unnamed end: %v", err)
+	}
+	wrongDotted := validContract
+	wrongDotted.Theorems = []string{"A.B.in_a"}
+	writeContract(wrongDotted)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject A.B.in_a after 'end B'")
+	}
+	wrongOuter := validContract
+	wrongOuter.Theorems = []string{"Outer.at_root"}
+	writeContract(wrongOuter)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject Outer.at_root after unnamed 'end'")
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",

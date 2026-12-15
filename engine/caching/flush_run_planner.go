@@ -11,11 +11,11 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 type backendFlushSpanRunPlanner interface {
@@ -797,11 +797,32 @@ func (e *stableChunkEmitter) emitFromIter(it iterator.UnsafeIterator, revIter it
 	return false, nil
 }
 
+type unboundedStepUnsafeIterator interface {
+	AdvanceUnbounded() ([]byte, bool)
+}
+
+type orderedUniqueUnsafeIterator interface {
+	OrderedUniqueUnsafeIterator() bool
+}
+
 type stableChunkMergeItem struct {
-	iter     iterator.UnsafeIterator
-	revIter  iterator.RevisionUnsafeIterator
-	priority int
-	key      []byte
+	iter          iterator.UnsafeIterator
+	revIter       iterator.RevisionUnsafeIterator
+	stepIter      unboundedStepUnsafeIterator
+	priority      int
+	key           []byte
+	orderedUnique bool
+}
+
+func nextStableChunkItemKey(item *stableChunkMergeItem) ([]byte, bool) {
+	if item.stepIter != nil {
+		return item.stepIter.AdvanceUnbounded()
+	}
+	item.iter.Next()
+	if !item.iter.Valid() {
+		return nil, false
+	}
+	return item.iter.UnsafeKey(), true
 }
 
 func stableChunkLoserLess(items []stableChunkMergeItem, a, b int) bool {
@@ -809,6 +830,43 @@ func stableChunkLoserLess(items []stableChunkMergeItem, a, b int) bool {
 		return cmp < 0
 	}
 	return items[a].priority < items[b].priority
+}
+
+func replayStableChunkLoserTree(items []stableChunkMergeItem, losers []int, k, leaf int, exhausted bool) int {
+	w := leaf
+	if exhausted {
+		w = -1
+	}
+	for p := (k + leaf) >> 1; p > 0; p >>= 1 {
+		opp := losers[p]
+		if opp < 0 {
+			continue
+		}
+		if w < 0 || stableChunkLoserLess(items, opp, w) {
+			losers[p] = w
+			w = opp
+		}
+	}
+	return w
+}
+
+func drainStableChunkItem(item *stableChunkMergeItem, emitter *stableChunkEmitter, plannedPointOps, plannedDeletes *int) error {
+	key := item.key
+	for {
+		isDelete, err := emitter.emitFromIter(item.iter, item.revIter, key)
+		if err != nil {
+			return err
+		}
+		*plannedPointOps++
+		if isDelete {
+			*plannedDeletes++
+		}
+		nextKey, ok := nextStableChunkItemKey(item)
+		if !ok {
+			return nil
+		}
+		key = nextKey
+	}
 }
 
 func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonicalFlushRun, parallelOpen bool, emitter *stableChunkEmitter) (err error) {
@@ -831,18 +889,22 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 		if iter == nil {
 			return errors.New("cachingdb: nil canonical stable iterator")
 		}
+		if !iter.Valid() {
+			out.plannedPointOps = 0
+			out.deletePointOps = 0
+			return nil
+		}
 		revIter, _ := iter.(iterator.RevisionUnsafeIterator)
+		stepIter, _ := iter.(unboundedStepUnsafeIterator)
+		item := stableChunkMergeItem{
+			iter:     iter,
+			revIter:  revIter,
+			stepIter: stepIter,
+			key:      iter.UnsafeKey(),
+		}
 		plannedPointOps, plannedDeletes := 0, 0
-		for iter.Valid() {
-			isDelete, emitErr := emitter.emitFromIter(iter, revIter, iter.UnsafeKey())
-			if emitErr != nil {
-				return emitErr
-			}
-			plannedPointOps++
-			if isDelete {
-				plannedDeletes++
-			}
-			iter.Next()
+		if err := drainStableChunkItem(&item, emitter, &plannedPointOps, &plannedDeletes); err != nil {
+			return err
 		}
 		out.plannedPointOps = plannedPointOps
 		out.deletePointOps = plannedDeletes
@@ -859,17 +921,30 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 		return err
 	}
 
-	items := make([]stableChunkMergeItem, 0, len(units))
+	var itemsBuf [8]stableChunkMergeItem
+	var items []stableChunkMergeItem
+	if len(units) <= len(itemsBuf) {
+		items = itemsBuf[:0]
+	} else {
+		items = make([]stableChunkMergeItem, 0, len(units))
+	}
 	for i := range units {
 		iter := iters[i]
 		if iter.Valid() {
 			revIter, _ := iter.(iterator.RevisionUnsafeIterator)
+			stepIter, _ := iter.(unboundedStepUnsafeIterator)
+			orderedUnique := false
+			if ou, ok := iter.(orderedUniqueUnsafeIterator); ok {
+				orderedUnique = ou.OrderedUniqueUnsafeIterator()
+			}
 			priority := len(units) - 1 - i
 			items = append(items, stableChunkMergeItem{
-				iter:     iter,
-				revIter:  revIter,
-				priority: priority,
-				key:      iter.UnsafeKey(),
+				iter:          iter,
+				revIter:       revIter,
+				stepIter:      stepIter,
+				priority:      priority,
+				key:           iter.UnsafeKey(),
+				orderedUnique: orderedUnique,
 			})
 		}
 	}
@@ -880,24 +955,138 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 		return nil
 	}
 	if n == 1 {
-		it := items[0].iter
-		revIter := items[0].revIter
-		curKey := items[0].key
+		plannedPointOps, plannedDeletes := 0, 0
+		if err := drainStableChunkItem(&items[0], emitter, &plannedPointOps, &plannedDeletes); err != nil {
+			return err
+		}
+		out.plannedPointOps = plannedPointOps
+		out.deletePointOps = plannedDeletes
+		return nil
+	}
+	if n == 2 {
+		// Direct 2-way merge avoids loser-tree allocations and replay overhead.
+		// hi has smaller priority (newer unit) and wins equal-key ties.
+		hi, lo := &items[0], &items[1]
+		if lo.priority < hi.priority {
+			hi, lo = lo, hi
+		}
 		plannedPointOps, plannedDeletes := 0, 0
 		for {
-			isDelete, emitErr := emitter.emitFromIter(it, revIter, curKey)
-			if emitErr != nil {
-				return emitErr
+			cmp := bytes.Compare(hi.key, lo.key)
+			if cmp < 0 {
+				currentKey := hi.key
+				isDelete, emitErr := emitter.emitFromIter(hi.iter, hi.revIter, currentKey)
+				if emitErr != nil {
+					return emitErr
+				}
+				plannedPointOps++
+				if isDelete {
+					plannedDeletes++
+				}
+				nextKey, ok := nextStableChunkItemKey(hi)
+				if !ok {
+					if err := drainStableChunkItem(lo, emitter, &plannedPointOps, &plannedDeletes); err != nil {
+						return err
+					}
+					break
+				}
+				if !hi.orderedUnique {
+					for bytes.Equal(nextKey, currentKey) {
+						out.shadowedPointOps++
+						nextKey, ok = nextStableChunkItemKey(hi)
+						if !ok {
+							if err := drainStableChunkItem(lo, emitter, &plannedPointOps, &plannedDeletes); err != nil {
+								return err
+							}
+							out.plannedPointOps = plannedPointOps
+							out.deletePointOps = plannedDeletes
+							return nil
+						}
+					}
+				}
+				hi.key = nextKey
+			} else if cmp > 0 {
+				currentKey := lo.key
+				isDelete, emitErr := emitter.emitFromIter(lo.iter, lo.revIter, currentKey)
+				if emitErr != nil {
+					return emitErr
+				}
+				plannedPointOps++
+				if isDelete {
+					plannedDeletes++
+				}
+				nextKey, ok := nextStableChunkItemKey(lo)
+				if !ok {
+					if err := drainStableChunkItem(hi, emitter, &plannedPointOps, &plannedDeletes); err != nil {
+						return err
+					}
+					break
+				}
+				if !lo.orderedUnique {
+					for bytes.Equal(nextKey, currentKey) {
+						out.shadowedPointOps++
+						nextKey, ok = nextStableChunkItemKey(lo)
+						if !ok {
+							if err := drainStableChunkItem(hi, emitter, &plannedPointOps, &plannedDeletes); err != nil {
+								return err
+							}
+							out.plannedPointOps = plannedPointOps
+							out.deletePointOps = plannedDeletes
+							return nil
+						}
+					}
+				}
+				lo.key = nextKey
+			} else {
+				currentKey := hi.key
+				isDelete, emitErr := emitter.emitFromIter(hi.iter, hi.revIter, currentKey)
+				if emitErr != nil {
+					return emitErr
+				}
+				plannedPointOps++
+				if isDelete {
+					plannedDeletes++
+				}
+				hiNext, hiOK := nextStableChunkItemKey(hi)
+				if hiOK && !hi.orderedUnique {
+					for bytes.Equal(hiNext, currentKey) {
+						out.shadowedPointOps++
+						hiNext, hiOK = nextStableChunkItemKey(hi)
+						if !hiOK {
+							break
+						}
+					}
+				}
+				out.shadowedPointOps++
+				loNext, loOK := nextStableChunkItemKey(lo)
+				if loOK && !lo.orderedUnique {
+					for bytes.Equal(loNext, currentKey) {
+						out.shadowedPointOps++
+						loNext, loOK = nextStableChunkItemKey(lo)
+						if !loOK {
+							break
+						}
+					}
+				}
+				if !hiOK {
+					if loOK {
+						lo.key = loNext
+						if err := drainStableChunkItem(lo, emitter, &plannedPointOps, &plannedDeletes); err != nil {
+							return err
+						}
+					}
+					break
+				}
+				if !loOK {
+					hi.key = hiNext
+					if err := drainStableChunkItem(hi, emitter, &plannedPointOps, &plannedDeletes); err != nil {
+						return err
+					}
+					break
+				}
+				hi.key = hiNext
+				lo.key = loNext
 			}
-			plannedPointOps++
-			if isDelete {
-				plannedDeletes++
-			}
-			it.Next()
-			if !it.Valid() {
-				break
-			}
-			curKey = it.UnsafeKey()
 		}
 		out.plannedPointOps = plannedPointOps
 		out.deletePointOps = plannedDeletes
@@ -911,8 +1100,16 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 	for k < n {
 		k <<= 1
 	}
-	losers := make([]int, k)
-	win := make([]int, 2*k)
+	var losersBuf [16]int
+	var winBuf [32]int
+	var losers, win []int
+	if k <= len(losersBuf) {
+		losers = losersBuf[:k]
+		win = winBuf[:2*k]
+	} else {
+		losers = make([]int, k)
+		win = make([]int, 2*k)
+	}
 	for i := 0; i < k; i++ {
 		if i < n {
 			win[k+i] = i
@@ -937,24 +1134,6 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 		}
 	}
 	winner := win[1]
-
-	replay := func(leaf int, exhausted bool) int {
-		w := leaf
-		if exhausted {
-			w = -1
-		}
-		for p := (k + leaf) >> 1; p > 0; p >>= 1 {
-			opp := losers[p]
-			if opp < 0 {
-				continue
-			}
-			if w < 0 || stableChunkLoserLess(items, opp, w) {
-				losers[p] = w
-				w = opp
-			}
-		}
-		return w
-	}
 
 	plannedDeletes := 0
 	plannedPointOps := 0
@@ -982,13 +1161,13 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 			streak = 1
 		}
 
-		item.iter.Next()
-		if !item.iter.Valid() {
-			winner = replay(orig, true)
+		drained := false
+		nextKey, ok := nextStableChunkItemKey(item)
+		if !ok {
+			winner = replayStableChunkLoserTree(items, losers, k, orig, true)
 			prevWinner = -1
 			streak = 0
 		} else {
-			nextKey := item.iter.UnsafeKey()
 			// Adaptive run-drain: if the same source wins 2+ times in a row,
 			// compute the tightest opposing key along its path to the root and
 			// drain its contiguous run < boundKey at 1 compare per entry.
@@ -1005,20 +1184,9 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 				}
 				if boundKey == nil {
 					// All other sources are exhausted: drain this source completely.
-					for {
-						isDel, err := emitter.emitFromIter(item.iter, item.revIter, nextKey)
-						if err != nil {
-							return err
-						}
-						plannedPointOps++
-						if isDel {
-							plannedDeletes++
-						}
-						item.iter.Next()
-						if !item.iter.Valid() {
-							break
-						}
-						nextKey = item.iter.UnsafeKey()
+					item.key = nextKey
+					if err := drainStableChunkItem(item, emitter, &plannedPointOps, &plannedDeletes); err != nil {
+						return err
 					}
 					winner = -1
 					break
@@ -1032,15 +1200,15 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 					if isDel {
 						plannedDeletes++
 					}
-					item.iter.Next()
-					if !item.iter.Valid() {
+					drained = true
+					nextKey, ok = nextStableChunkItemKey(item)
+					if !ok {
 						item = nil
 						break
 					}
-					nextKey = item.iter.UnsafeKey()
 				}
 				if item == nil {
-					winner = replay(orig, true)
+					winner = replayStableChunkLoserTree(items, losers, k, orig, true)
 					prevWinner = -1
 					streak = 0
 					// Note: any keys equal to the last drained key cannot exist in
@@ -1048,14 +1216,17 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 					continue
 				}
 				item.key = nextKey
-				winner = replay(orig, false)
-				// Skip duplicate check when nextKey > currentKey? No, if we drained
-				// at least one key, currentKey was < boundKey so no other source can
-				// have currentKey; if we drained zero keys, fall through to shadow skip.
+				winner = replayStableChunkLoserTree(items, losers, k, orig, false)
 			} else {
 				item.key = nextKey
-				winner = replay(orig, false)
+				winner = replayStableChunkLoserTree(items, losers, k, orig, false)
 			}
+		}
+
+		// When orig is ordered-unique, winning again or draining >= 1 key strictly
+		// below boundKey guarantees no active source can hold currentKey.
+		if items[orig].orderedUnique && (winner == orig || drained) {
+			continue
 		}
 
 		// Skip any shadowed duplicates of currentKey in lower-priority sources.
@@ -1063,12 +1234,12 @@ func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonical
 			out.shadowedPointOps++
 			shad := winner
 			shadItem := &items[shad]
-			shadItem.iter.Next()
-			if shadItem.iter.Valid() {
-				shadItem.key = shadItem.iter.UnsafeKey()
-				winner = replay(shad, false)
+			shadNext, shadOK := nextStableChunkItemKey(shadItem)
+			if shadOK {
+				shadItem.key = shadNext
+				winner = replayStableChunkLoserTree(items, losers, k, shad, false)
 			} else {
-				winner = replay(shad, true)
+				winner = replayStableChunkLoserTree(items, losers, k, shad, true)
 			}
 			prevWinner = -1
 			streak = 0

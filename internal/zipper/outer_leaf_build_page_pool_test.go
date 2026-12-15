@@ -229,3 +229,85 @@ func TestOuterLeafPersistChunking_MergeLeafAndBuildPureNewLeaves(t *testing.T) {
 		assertChunked(t, log, scratch, firstRef, splits)
 	})
 }
+
+func TestMergeScratch_ReleaseTransientBuildBuffersAndOverflowDrop(t *testing.T) {
+	ReleaseQuiescentOuterLeafBuildPages()
+	t.Cleanup(func() { ReleaseQuiescentOuterLeafBuildPages() })
+
+	t.Run("releaseTransientBuildBuffers_preserves_split_arenas", func(t *testing.T) {
+		ReleaseQuiescentOuterLeafBuildPages()
+		s := newMergeScratch()
+		key := s.cloneSplitKey([]byte("preserved-split-key"))
+		seg := newMergeSplitSegment(s)
+		splits := seg.append(Split{Key: key})
+
+		const count = 8
+		pages := make([]*outerLeafBuildPage, count)
+		for i := range pages {
+			pages[i] = s.acquireOuterLeafBuildPage()
+		}
+		for _, p := range pages {
+			s.releaseOuterLeafBuildPage(p)
+		}
+		if got := OuterLeafBuildPageStrongRetainedBytes(); got != 0 {
+			t.Fatalf("expected pages held in scratch before releaseTransientBuildBuffers, got strong=%d", got)
+		}
+
+		s.releaseTransientBuildBuffers()
+
+		wantBytes := int64(count) * page.PageSize
+		if got := OuterLeafBuildPageStrongRetainedBytes(); got != wantBytes {
+			t.Fatalf("strong retained bytes=%d, want %d", got, wantBytes)
+		}
+		if len(s.outerLeafBuildPages) != 0 {
+			t.Fatalf("expected scratch outerLeafBuildPages cleared, got %d", len(s.outerLeafBuildPages))
+		}
+		if string(splits[0].Key) != "preserved-split-key" {
+			t.Fatalf("split key corrupted: %q", splits[0].Key)
+		}
+	})
+
+	t.Run("releaseApplyScratch_overflow_returns_pages_to_strong_pool", func(t *testing.T) {
+		ReleaseQuiescentOuterLeafBuildPages()
+		z := &Zipper{}
+		total := applyScratchKeep + 4
+		scratches := make([]*mergeScratch, total)
+		for i := range scratches {
+			s := newMergeScratch()
+			p := s.acquireOuterLeafBuildPage()
+			s.releaseOuterLeafBuildPage(p)
+			scratches[i] = s
+		}
+		for _, s := range scratches {
+			z.releaseApplyScratch(s)
+		}
+		// applyScratchKeep go into cache.free and 1 into cache.single; the remaining
+		// 3 overflow scratches must return their build pages to the strong pool.
+		wantOverflow := int64(total-(applyScratchKeep+1)) * page.PageSize
+		if got := OuterLeafBuildPageStrongRetainedBytes(); got != wantOverflow {
+			t.Fatalf("overflow strong retained bytes=%d, want %d", got, wantOverflow)
+		}
+	})
+
+	t.Run("reset_oversized_slice_returns_excess_and_preserves_kept", func(t *testing.T) {
+		ReleaseQuiescentOuterLeafBuildPages()
+		s := newMergeScratch()
+		extraCount := 6
+		total := mergeOuterLeafPageKeepCap + extraCount
+		s.outerLeafBuildPages = make([]*outerLeafBuildPage, total, total+16)
+		for i := range s.outerLeafBuildPages {
+			s.outerLeafBuildPages[i] = &outerLeafBuildPage{}
+		}
+		s.reset()
+		if len(s.outerLeafBuildPages) != mergeOuterLeafPageKeepCap {
+			t.Fatalf("retained in scratch=%d, want %d", len(s.outerLeafBuildPages), mergeOuterLeafPageKeepCap)
+		}
+		if cap(s.outerLeafBuildPages) > mergeOuterLeafPageKeepCap {
+			t.Fatalf("scratch cap=%d, want <= %d", cap(s.outerLeafBuildPages), mergeOuterLeafPageKeepCap)
+		}
+		wantExtraBytes := int64(extraCount) * page.PageSize
+		if got := OuterLeafBuildPageStrongRetainedBytes(); got != wantExtraBytes {
+			t.Fatalf("excess strong retained bytes=%d, want %d", got, wantExtraBytes)
+		}
+	})
+}

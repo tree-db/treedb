@@ -480,7 +480,21 @@ func (s *mergeScratch) reset() {
 		s.splitArena = s.splitArena[:0]
 	}
 	if cap(s.outerLeafBuildPages) > mergeOuterLeafPageKeepCap {
-		s.outerLeafBuildPages = make([]*outerLeafBuildPage, 0, mergeOuterLeafPageInitCap)
+		if len(s.outerLeafBuildPages) > mergeOuterLeafPageKeepCap {
+			extra := s.outerLeafBuildPages[mergeOuterLeafPageKeepCap:]
+			for i := range extra {
+				putOuterLeafBuildPage(extra[i])
+				extra[i] = nil
+			}
+			s.outerLeafBuildPages = s.outerLeafBuildPages[:mergeOuterLeafPageKeepCap]
+		}
+		if len(s.outerLeafBuildPages) == 0 {
+			s.outerLeafBuildPages = make([]*outerLeafBuildPage, 0, mergeOuterLeafPageInitCap)
+		} else {
+			kept := make([]*outerLeafBuildPage, len(s.outerLeafBuildPages), mergeOuterLeafPageKeepCap)
+			copy(kept, s.outerLeafBuildPages)
+			s.outerLeafBuildPages = kept
+		}
 	}
 	if n := len(s.leafPageScratch); n > mergeLeafPageScratchKeep {
 		extra := s.leafPageScratch[mergeLeafPageScratchKeep:]
@@ -615,6 +629,28 @@ func (seg *mergeSplitSegment) append(split Split) []Split {
 	seg.scratch = nil
 	seg.data = owned
 	return seg.data
+}
+
+func (s *mergeScratch) releaseTransientBuildBuffers() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	for i, p := range s.outerLeafBuildPages {
+		if p != nil {
+			putOuterLeafBuildPage(p)
+			s.outerLeafBuildPages[i] = nil
+		}
+	}
+	s.outerLeafBuildPages = s.outerLeafBuildPages[:0]
+	for i, b := range s.leafPageScratch {
+		if b != nil {
+			putLeafPageScratch(b)
+			s.leafPageScratch[i] = nil
+		}
+	}
+	s.leafPageScratch = s.leafPageScratch[:0]
+	s.mu.Unlock()
 }
 
 func (s *mergeScratch) acquireOuterLeafBuildPage() *outerLeafBuildPage {
@@ -1473,6 +1509,7 @@ func (z *Zipper) releaseApplyScratch(s *mergeScratch) {
 		return
 	}
 	cache.mu.Unlock()
+	s.releaseTransientBuildBuffers()
 }
 
 // CloneWithAllocator returns a zipper that shares config/pager with z but uses

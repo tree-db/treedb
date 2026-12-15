@@ -840,6 +840,7 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 		}()
 		workerScratch := z.acquireApplyScratch()
 		workerScratches[job] = workerScratch
+		defer workerScratch.releaseTransientBuildBuffers()
 		workerRange := workerRanges[job]
 		end := workerRange.FirstSpan + workerRange.SpanCount
 		var localMetrics adaptive.Metrics
@@ -1244,6 +1245,7 @@ func (z *Zipper) applySpanNativeSingleSpanParallel(rootID uint64, ops []batch.En
 
 		workerScratch := z.acquireApplyScratch()
 		workerScratches[job] = workerScratch
+		defer workerScratch.releaseTransientBuildBuffers()
 		var localMetrics adaptive.Metrics
 		var localRetired []uint64
 

@@ -128,10 +128,11 @@ func verifyProofContracts(repoRoot, contractsDir string) error {
 			errs = append(errs, fmt.Sprintf("%s (%s): inspect Lean module %q: %v", filepath.Base(path), c.Domain, leanPath, err))
 		} else {
 			for _, thm := range c.Theorems {
-				if !declaredThms[thm] {
+				normThm := normalizeLeanIdent(thm)
+				if !declaredThms[normThm] {
 					errs = append(errs, fmt.Sprintf("%s (%s): theorem %q not declared in %s", filepath.Base(path), c.Domain, thm, leanPath))
 				}
-				if !printedAxioms[thm] {
+				if !printedAxioms[normThm] {
 					errs = append(errs, fmt.Sprintf("%s (%s): theorem %q missing '#print axioms' in %s", filepath.Base(path), c.Domain, thm, leanPath))
 				}
 			}
@@ -371,6 +372,18 @@ type leanScopeFrame struct {
 	components  []string
 }
 
+func normalizeLeanComponent(comp string) string {
+	if strings.HasPrefix(comp, "«") && strings.HasSuffix(comp, "»") {
+		return strings.TrimSuffix(strings.TrimPrefix(comp, "«"), "»")
+	}
+	return comp
+}
+
+func normalizeLeanIdent(ident string) string {
+	parts := splitLeanIdent(ident)
+	return strings.Join(parts, ".")
+}
+
 func splitLeanIdent(ident string) []string {
 	var parts []string
 	var cur strings.Builder
@@ -386,7 +399,7 @@ func splitLeanIdent(ident string) []string {
 		case '.':
 			if !inGuillemet {
 				if cur.Len() > 0 {
-					parts = append(parts, cur.String())
+					parts = append(parts, normalizeLeanComponent(cur.String()))
 					cur.Reset()
 				}
 				continue
@@ -397,7 +410,7 @@ func splitLeanIdent(ident string) []string {
 		}
 	}
 	if cur.Len() > 0 {
-		parts = append(parts, cur.String())
+		parts = append(parts, normalizeLeanComponent(cur.String()))
 	}
 	return parts
 }
@@ -494,7 +507,7 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 			if isPrivate {
 				continue
 			}
-			name := m[2]
+			name := normalizeLeanIdent(m[2])
 			if rootName, isRoot := strings.CutPrefix(name, "_root_."); isRoot {
 				declared[rootName] = true
 			} else if len(nsComps) > 0 {
@@ -506,7 +519,7 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 		}
 		pendingPrivate = false
 		if m := reLeanPrintAxioms.FindStringSubmatch(line); m != nil {
-			name := m[1]
+			name := normalizeLeanIdent(m[1])
 			if rootName, isRoot := strings.CutPrefix(name, "_root_."); isRoot {
 				audited[rootName] = true
 				continue

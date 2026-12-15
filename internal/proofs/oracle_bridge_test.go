@@ -644,6 +644,29 @@ end A
 		t.Fatalf("expected contract guard to reject A.TreeDBProofs.sample for _root_-qualified theorem")
 	}
 
+	// 12h. Guillemet-escaped identifiers («exampleName») must normalize to match unescaped
+	// #print axioms targets and contract theorem entries.
+	leanGuillemet := `namespace «TreeDBProofs»
+theorem «exampleName» : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.exampleName
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanGuillemet), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	guilContract := validContract
+	guilContract.Theorems = []string{"TreeDBProofs.exampleName"}
+	writeContract(guilContract)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to match «exampleName» with TreeDBProofs.exampleName: %v", err)
+	}
+	guilEscapedContract := validContract
+	guilEscapedContract.Theorems = []string{"TreeDBProofs.«exampleName»"}
+	writeContract(guilEscapedContract)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to match escaped contract TreeDBProofs.«exampleName»: %v", err)
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",

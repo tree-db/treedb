@@ -643,7 +643,7 @@ func decodeSelectedColumnFromBlockCache(
 			switch field.ValueType {
 			case ColumnStoreValueInt64:
 				for k := start; k < rowPos; k++ {
-					ints[k] = cg.int64s[sortedRows[k]-first]
+					ints[k] = cg.int64At(sortedRows[k] - first)
 				}
 			case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 				for k := start; k < rowPos; k++ {
@@ -655,7 +655,7 @@ func decodeSelectedColumnFromBlockCache(
 				}
 			case ColumnStoreValueString:
 				for k := start; k < rowPos; k++ {
-					code := cg.int64s[sortedRows[k]-first]
+					code := cg.int64At(sortedRows[k] - first)
 					if s, ok := adapterColumnDictValueAt(col, code); ok {
 						if err := chargeMem(int64(len(s))); err != nil {
 							return ProjectedColumnSlice{}, 0, false, err
@@ -691,7 +691,7 @@ func decodeSelectedColumnFromBlockCache(
 				switch field.ValueType {
 				case ColumnStoreValueInt64:
 					valid[k] = true
-					ints[k] = cg.int64s[j]
+					ints[k] = cg.int64At(j)
 				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 					valid[k] = true
 					flts[k] = cg.float64s[j]
@@ -699,7 +699,7 @@ func decodeSelectedColumnFromBlockCache(
 					valid[k] = true
 					bools[k] = cg.bools[j]
 				case ColumnStoreValueString:
-					code := cg.int64s[j]
+					code := cg.int64At(j)
 					if s, ok := adapterColumnDictValueAt(col, code); ok {
 						if err := chargeMem(int64(len(s))); err != nil {
 							return ProjectedColumnSlice{}, 0, false, err

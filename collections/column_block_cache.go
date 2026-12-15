@@ -1533,12 +1533,21 @@ func newColumnBlockCachedDict(
 }
 
 // columnBlockCachedGranule holds immutable, strictly read-only decoded values
-// for a single granule of a projected column. Callers must never mutate any
-// slice held by this struct.
+// for a single granule (or contiguous full-part column) of a projected column.
+// Callers must never mutate any slice held by this struct.
+//
+// Integer and dictionary-code columns are stored in the narrowest exact
+// pointer-free slice that represents all values bit-for-bit identically:
+// int8s (1B), int16s (2B), int32s (4B), uint32s (4B), or int64s (8B).
+// At most one integer slice is non-nil per entry.
 type columnBlockCachedGranule struct {
 	kind             ProjectedColumnKind
 	rows             int
 	int64s           []int64
+	int8s            []int8
+	int16s           []int16
+	int32s           []int32
+	uint32s          []uint32
 	float64s         []float64
 	bools            []bool
 	valid            []bool   // nil when every row in the granule is valid
@@ -1546,6 +1555,151 @@ type columnBlockCachedGranule struct {
 	invalidBlockMask []uint64 // per-block bitset for PartCol entries when valid != nil
 	missingBlockMask []uint64 // per-block bitset for PartCol entries when missing != nil
 	approxBytes      int64
+}
+
+func (g *columnBlockCachedGranule) int64Len() int {
+	if g == nil {
+		return 0
+	}
+	if g.int64s != nil {
+		return len(g.int64s)
+	}
+	if g.int8s != nil {
+		return len(g.int8s)
+	}
+	if g.int16s != nil {
+		return len(g.int16s)
+	}
+	if g.int32s != nil {
+		return len(g.int32s)
+	}
+	if g.uint32s != nil {
+		return len(g.uint32s)
+	}
+	return 0
+}
+
+func (g *columnBlockCachedGranule) int64At(idx int) int64 {
+	if g.int64s != nil {
+		return g.int64s[idx]
+	}
+	if g.int8s != nil {
+		return int64(g.int8s[idx])
+	}
+	if g.int16s != nil {
+		return int64(g.int16s[idx])
+	}
+	if g.int32s != nil {
+		return int64(g.int32s[idx])
+	}
+	if g.uint32s != nil {
+		return int64(g.uint32s[idx])
+	}
+	return 0
+}
+
+// copyInt64Range copies [start, end) integer values from g into dst[:end-start]
+// using 4x-unrolled BCE-hinted widening loops for compact representations.
+func (g *columnBlockCachedGranule) copyInt64Range(dst []int64, start, end int) {
+	n := end - start
+	if n <= 0 {
+		return
+	}
+	dst = dst[:n]
+	_ = dst[n-1]
+	switch {
+	case g.int64s != nil:
+		copy(dst, g.int64s[start:end])
+	case g.int8s != nil:
+		src := g.int8s[start:end]
+		_ = src[n-1]
+		i := 0
+		for ; i+3 < n; i += 4 {
+			dst[i] = int64(src[i])
+			dst[i+1] = int64(src[i+1])
+			dst[i+2] = int64(src[i+2])
+			dst[i+3] = int64(src[i+3])
+		}
+		for ; i < n; i++ {
+			dst[i] = int64(src[i])
+		}
+	case g.int16s != nil:
+		src := g.int16s[start:end]
+		_ = src[n-1]
+		i := 0
+		for ; i+3 < n; i += 4 {
+			dst[i] = int64(src[i])
+			dst[i+1] = int64(src[i+1])
+			dst[i+2] = int64(src[i+2])
+			dst[i+3] = int64(src[i+3])
+		}
+		for ; i < n; i++ {
+			dst[i] = int64(src[i])
+		}
+	case g.int32s != nil:
+		src := g.int32s[start:end]
+		_ = src[n-1]
+		i := 0
+		for ; i+3 < n; i += 4 {
+			dst[i] = int64(src[i])
+			dst[i+1] = int64(src[i+1])
+			dst[i+2] = int64(src[i+2])
+			dst[i+3] = int64(src[i+3])
+		}
+		for ; i < n; i++ {
+			dst[i] = int64(src[i])
+		}
+	case g.uint32s != nil:
+		src := g.uint32s[start:end]
+		_ = src[n-1]
+		i := 0
+		for ; i+3 < n; i += 4 {
+			dst[i] = int64(src[i])
+			dst[i+1] = int64(src[i+1])
+			dst[i+2] = int64(src[i+2])
+			dst[i+3] = int64(src[i+3])
+		}
+		for ; i < n; i++ {
+			dst[i] = int64(src[i])
+		}
+	}
+}
+
+// sliceOrWidenInt64 returns a read-only []int64 view over [start, end).
+// When g stores wide int64s, it returns a zero-copy subslice with borrowed=true
+// and leaves scratch untouched. When g stores a compact slice (int8/int16/
+// int32/uint32), it widens into scratch (growing if needed) and returns
+// borrowed=false so the caller can persist nextScratch for zero-alloc reuse.
+func (g *columnBlockCachedGranule) sliceOrWidenInt64(scratch []int64, start, end int) (vals []int64, nextScratch []int64, borrowed bool) {
+	n := end - start
+	if n <= 0 {
+		return nil, scratch, false
+	}
+	if g.int64s != nil {
+		return g.int64s[start:end:end], scratch, true
+	}
+	if cap(scratch) < n {
+		scratch = make([]int64, n)
+	} else {
+		scratch = scratch[:n]
+	}
+	g.copyInt64Range(scratch, start, end)
+	return scratch, scratch, false
+}
+
+func compactInt64ElemBytes(minV, maxV int64) int64 {
+	switch {
+	case minV >= math.MinInt8 && maxV <= math.MaxInt8:
+		return 1
+	case minV >= math.MinInt16 && maxV <= math.MaxInt16:
+		return 2
+	case minV >= math.MinInt32 && maxV <= math.MaxInt32:
+		return 4
+	case minV >= 0 && maxV <= math.MaxUint32:
+		return 4
+	default:
+		return 8
+	}
 }
 
 func (g *columnBlockCachedGranule) blockHasInvalid(bi int) bool {
@@ -1601,8 +1755,207 @@ func newColumnBlockCachedInt64Granule(values []int64, valid, missing []bool) *co
 	}
 	approx := columnBlockCacheEntryOverheadBytes
 	if n := len(values); n > 0 {
-		approx += int64(cap(values)) * 8
-		g.int64s = values[:n:n]
+		minV, maxV := values[0], values[0]
+		_ = values[n-1]
+		i := 1
+		for ; i+3 < n; i += 4 {
+			v0, v1, v2, v3 := values[i], values[i+1], values[i+2], values[i+3]
+			if v0 < minV {
+				minV = v0
+			}
+			if v0 > maxV {
+				maxV = v0
+			}
+			if v1 < minV {
+				minV = v1
+			}
+			if v1 > maxV {
+				maxV = v1
+			}
+			if v2 < minV {
+				minV = v2
+			}
+			if v2 > maxV {
+				maxV = v2
+			}
+			if v3 < minV {
+				minV = v3
+			}
+			if v3 > maxV {
+				maxV = v3
+			}
+		}
+		for ; i < n; i++ {
+			v := values[i]
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
+		switch {
+		case minV >= math.MinInt8 && maxV <= math.MaxInt8:
+			dst := make([]int8, n)
+			_ = dst[n-1]
+			j := 0
+			for ; j+3 < n; j += 4 {
+				dst[j] = int8(values[j])
+				dst[j+1] = int8(values[j+1])
+				dst[j+2] = int8(values[j+2])
+				dst[j+3] = int8(values[j+3])
+			}
+			for ; j < n; j++ {
+				dst[j] = int8(values[j])
+			}
+			g.int8s = dst
+			approx += int64(cap(dst))
+		case minV >= math.MinInt16 && maxV <= math.MaxInt16:
+			dst := make([]int16, n)
+			_ = dst[n-1]
+			j := 0
+			for ; j+3 < n; j += 4 {
+				dst[j] = int16(values[j])
+				dst[j+1] = int16(values[j+1])
+				dst[j+2] = int16(values[j+2])
+				dst[j+3] = int16(values[j+3])
+			}
+			for ; j < n; j++ {
+				dst[j] = int16(values[j])
+			}
+			g.int16s = dst
+			approx += int64(cap(dst)) * 2
+		case minV >= math.MinInt32 && maxV <= math.MaxInt32:
+			dst := make([]int32, n)
+			_ = dst[n-1]
+			j := 0
+			for ; j+3 < n; j += 4 {
+				dst[j] = int32(values[j])
+				dst[j+1] = int32(values[j+1])
+				dst[j+2] = int32(values[j+2])
+				dst[j+3] = int32(values[j+3])
+			}
+			for ; j < n; j++ {
+				dst[j] = int32(values[j])
+			}
+			g.int32s = dst
+			approx += int64(cap(dst)) * 4
+		case minV >= 0 && maxV <= math.MaxUint32:
+			dst := make([]uint32, n)
+			_ = dst[n-1]
+			j := 0
+			for ; j+3 < n; j += 4 {
+				dst[j] = uint32(values[j])
+				dst[j+1] = uint32(values[j+1])
+				dst[j+2] = uint32(values[j+2])
+				dst[j+3] = uint32(values[j+3])
+			}
+			for ; j < n; j++ {
+				dst[j] = uint32(values[j])
+			}
+			g.uint32s = dst
+			approx += int64(cap(dst)) * 4
+		default:
+			approx += int64(cap(values)) * 8
+			g.int64s = values[:n:n]
+		}
+	}
+	if n := len(valid); n > 0 {
+		approx += int64(cap(valid))
+		g.valid = valid[:n:n]
+	}
+	if n := len(missing); n > 0 {
+		approx += int64(cap(missing))
+		g.missing = missing[:n:n]
+	}
+	g.approxBytes = approx
+	return g
+}
+
+// newColumnBlockCachedUint32Granule constructs a compact integer granule
+// directly from uint32 dictionary codes without allocating an intermediate
+// []int64 slice. Always copies from codes so the caller may reuse codes.
+func newColumnBlockCachedUint32Granule(codes []uint32, valid, missing []bool) *columnBlockCachedGranule {
+	g := &columnBlockCachedGranule{
+		kind: ProjectedColumnInt64,
+		rows: len(codes),
+	}
+	approx := columnBlockCacheEntryOverheadBytes
+	if n := len(codes); n > 0 {
+		maxV := codes[0]
+		_ = codes[n-1]
+		i := 1
+		for ; i+3 < n; i += 4 {
+			if c := codes[i]; c > maxV {
+				maxV = c
+			}
+			if c := codes[i+1]; c > maxV {
+				maxV = c
+			}
+			if c := codes[i+2]; c > maxV {
+				maxV = c
+			}
+			if c := codes[i+3]; c > maxV {
+				maxV = c
+			}
+		}
+		for ; i < n; i++ {
+			if c := codes[i]; c > maxV {
+				maxV = c
+			}
+		}
+		switch {
+		case maxV <= math.MaxInt8:
+			dst := make([]int8, n)
+			_ = dst[n-1]
+			j := 0
+			for ; j+3 < n; j += 4 {
+				dst[j] = int8(codes[j])
+				dst[j+1] = int8(codes[j+1])
+				dst[j+2] = int8(codes[j+2])
+				dst[j+3] = int8(codes[j+3])
+			}
+			for ; j < n; j++ {
+				dst[j] = int8(codes[j])
+			}
+			g.int8s = dst
+			approx += int64(cap(dst))
+		case maxV <= math.MaxInt16:
+			dst := make([]int16, n)
+			_ = dst[n-1]
+			j := 0
+			for ; j+3 < n; j += 4 {
+				dst[j] = int16(codes[j])
+				dst[j+1] = int16(codes[j+1])
+				dst[j+2] = int16(codes[j+2])
+				dst[j+3] = int16(codes[j+3])
+			}
+			for ; j < n; j++ {
+				dst[j] = int16(codes[j])
+			}
+			g.int16s = dst
+			approx += int64(cap(dst)) * 2
+		case maxV <= math.MaxInt32:
+			dst := make([]int32, n)
+			_ = dst[n-1]
+			j := 0
+			for ; j+3 < n; j += 4 {
+				dst[j] = int32(codes[j])
+				dst[j+1] = int32(codes[j+1])
+				dst[j+2] = int32(codes[j+2])
+				dst[j+3] = int32(codes[j+3])
+			}
+			for ; j < n; j++ {
+				dst[j] = int32(codes[j])
+			}
+			g.int32s = dst
+			approx += int64(cap(dst)) * 4
+		default:
+			dst := make([]uint32, n)
+			copy(dst, codes)
+			g.uint32s = dst
+			approx += int64(cap(dst)) * 4
+		}
 	}
 	if n := len(valid); n > 0 {
 		approx += int64(cap(valid))

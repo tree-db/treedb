@@ -74,12 +74,15 @@ const (
 	// at which AutoCodecBalanced raises the ZSTD upgrade bar to
 	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio so large blocks
 	// (such as multi-hundred-KiB / multi-MiB string dictionaries) prefer MinLZ
-	// SIMD decode throughput over ZSTD unless ZSTD saves >= 25% more space.
+	// SIMD decode throughput over ZSTD unless ZSTD saves >= 15% more space.
 	DefaultAutoCodecBalancedLargeBlockBytes = 256 << 10
 	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio requires ZSTD to
-	// beat MinLZ by at least 25% on large blocks (>= 256 KiB) under
+	// beat MinLZ by at least 15% on large blocks (>= 256 KiB) under
 	// AutoCodecBalanced when ZSTDExtraSavingsRatio is not explicitly overridden.
-	DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio = 0.25
+	// With front-coded dictionaries, ZSTD's remaining entropy advantage over
+	// MinLZ on large blocks is typically ~18-24%, so a 15% threshold preserves
+	// disk density while still preferring MinLZ when ZSTD saves < 15%.
+	DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio = 0.15
 	// DefaultAutoCodecSpeedZSTDExtraSavingsRatio requires ZSTD to beat MinLZ by
 	// at least 25% under AutoCodecSpeed.
 	DefaultAutoCodecSpeedZSTDExtraSavingsRatio = 0.25

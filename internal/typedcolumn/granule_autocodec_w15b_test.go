@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/tree-db/minlz"
 )
 
 func refUnpackDeltaVarints(out []int64, raw []byte, rows int) error {
@@ -336,26 +339,34 @@ func TestW15BAutoCodecLargeDictionaryPolicy(t *testing.T) {
 		t.Fatalf("AutoCodecBalanced on 64KiB log chose %s, want %s", logCodec, CompressionZSTD)
 	}
 
-	// Verify the exact threshold boundary on a 512 KiB log/text block (>= 256 KiB):
-	// explicit 0.12 (legacy Balanced threshold) upgrades to ZSTD while default
-	// AutoCodecBalanced (0.25 large-block threshold) stays on fast-decode MinLZ.
+	// Verify the large-block threshold boundary on a 512 KiB log/text block (>= 256 KiB):
+	// ZSTD beats MinLZ by >= 15% (DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio)
+	// but < 25%, so AutoCodecBalanced upgrades to ZSTD while AutoCodecSpeed and an
+	// explicit 0.25 override stay on fast-decode MinLZ.
 	log512k := makeAutoCodecLogBodyBlock(512 << 10)
 	bal512Codec, _, err := EncodeAutoBlock(nil, log512k, AutoCodecOptions{Profile: AutoCodecBalanced})
 	if err != nil {
 		t.Fatalf("EncodeAutoBlock(balanced, 512KiB log): %v", err)
 	}
-	if bal512Codec != CompressionMinLZ {
-		t.Fatalf("AutoCodecBalanced on 512KiB log chose %s, want %s", bal512Codec, CompressionMinLZ)
+	if bal512Codec != CompressionZSTD {
+		t.Fatalf("AutoCodecBalanced on 512KiB log chose %s, want %s", bal512Codec, CompressionZSTD)
 	}
-	legacyThreshCodec, _, err := EncodeAutoBlock(nil, log512k, AutoCodecOptions{
+	speed512Codec, _, err := EncodeAutoBlock(nil, log512k, AutoCodecOptions{Profile: AutoCodecSpeed})
+	if err != nil {
+		t.Fatalf("EncodeAutoBlock(speed, 512KiB log): %v", err)
+	}
+	if speed512Codec != CompressionMinLZ {
+		t.Fatalf("AutoCodecSpeed on 512KiB log chose %s, want %s", speed512Codec, CompressionMinLZ)
+	}
+	override25Codec, _, err := EncodeAutoBlock(nil, log512k, AutoCodecOptions{
 		Profile:               AutoCodecBalanced,
-		ZSTDExtraSavingsRatio: DefaultAutoCodecBalancedZSTDExtraSavingsRatio,
+		ZSTDExtraSavingsRatio: 0.25,
 	})
 	if err != nil {
-		t.Fatalf("EncodeAutoBlock(balanced explicit 0.12, 512KiB log): %v", err)
+		t.Fatalf("EncodeAutoBlock(balanced explicit 0.25, 512KiB log): %v", err)
 	}
-	if legacyThreshCodec != CompressionZSTD {
-		t.Fatalf("explicit ZSTDExtraSavingsRatio=0.12 on 512KiB log chose %s, want %s", legacyThreshCodec, CompressionZSTD)
+	if override25Codec != CompressionMinLZ {
+		t.Fatalf("explicit ZSTDExtraSavingsRatio=0.25 on 512KiB log chose %s, want %s", override25Codec, CompressionMinLZ)
 	}
 
 	// Concurrent encode/decode under -race.
@@ -380,6 +391,147 @@ func TestW15BAutoCodecLargeDictionaryPolicy(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestW16BAutoCodecLargeFrontCodedDictPolicy(t *testing.T) {
+	// Verify profile default constants remain aligned with W16B-1 policy.
+	if DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio != 0.15 {
+		t.Fatalf("DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio=%v want 0.15", DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio)
+	}
+	if DefaultAutoCodecSpeedZSTDExtraSavingsRatio != 0.25 {
+		t.Fatalf("DefaultAutoCodecSpeedZSTDExtraSavingsRatio=%v want 0.25", DefaultAutoCodecSpeedZSTDExtraSavingsRatio)
+	}
+	if autoCodecSpeedSkipZSTDRatio != 0.60 {
+		t.Fatalf("autoCodecSpeedSkipZSTDRatio=%v want 0.60", autoCodecSpeedSkipZSTDRatio)
+	}
+	if DefaultAutoCodecDensityZSTDExtraSavingsRatio != 0.03 {
+		t.Fatalf("DefaultAutoCodecDensityZSTDExtraSavingsRatio=%v want 0.03", DefaultAutoCodecDensityZSTDExtraSavingsRatio)
+	}
+
+	// Build a large (>= 256 KiB) front-coded dictionary of sorted structured
+	// URIs/records where front coding strips the shared prefixes and ZSTD's
+	// entropy coding beats MinLZ by ~18-24% on the remaining suffix stream.
+	const numEntries = 3_000
+	prefixes := []string{
+		"https://api.service.example/v2/tenants/alpha/events/",
+		"https://api.service.example/v2/tenants/beta/events/",
+		"https://api.service.example/v2/tenants/gamma/events/",
+		"https://api.service.example/v2/tenants/delta/events/",
+	}
+	suffixTemplates := []string{
+		`checkout-api/us-east-1/order.authorized?provider=stripe&currency=USD&retry=%d&latency_ms=%d&msg=authorized_payment_intent_after_fraud_verification_and_inventory_check`,
+		`search-gateway/eu-central-1/query.slow_shard?index=catalog_products_v4&shards=16&retry=%d&latency_ms=%d&msg=shard_range_scan_exceeded_soft_deadline_merging_cold_postings`,
+		`feed-ingester/us-west-2/stream.backpressure?partition=firehose-%d&queue_depth=%d&msg=consumer_checkpoint_lag_crossed_high_watermark_pausing_partition_fetch`,
+		`profile-hydrator/ap-northeast-1/cache.refresh?namespace=actor_profiles&batch=%d&latency_ms=%d&msg=hydrated_cold_profile_batch_from_durable_columnar_projection`,
+		`billing-worker/us-east-1/invoice.retry?provider=adyen&attempt=%d&latency_ms=%d&msg=transient_gateway_timeout_capturing_recurring_subscription_invoice`,
+		`relay-dispatch/eu-west-1/webhook.delivered?subscriber=partner-sync&status=200&attempt=%d&latency_ms=%d&msg=delivered_signed_webhook_envelope_with_idempotency_verification`,
+		`catalog-indexer/us-west-2/segment.sealed?generation=%d&rows=%d&msg=sealed_immutable_columnar_part_image_with_dictionary_and_zonemaps`,
+		`session-router/sa-east-1/auth.token_expired?issuer=identity-core&skew_ms=%d&latency_ms=%d&msg=rejected_bearer_access_token_preceding_clock_skew_tolerance_window`,
+		`ledger-sync/us-east-1/checkpoint.committed?epoch=%d&bytes=%d&msg=persisted_atomic_manifest_root_pointer_and_verified_wal_checksum`,
+		`edge-proxy/eu-central-1/rate_limit.triggered?bucket=tenant-burst&remaining=%d&latency_ms=%d&msg=applied_token_bucket_throttling_and_attached_retry_after_header`,
+		`media-transcoder/us-west-2/blob.uploaded?codec=av1&frames=%d&latency_ms=%d&msg=uploaded_content_addressed_media_segments_with_sha256_manifest`,
+		`metrics-collector/ap-northeast-1/rollup.flushed?series=%d&latency_ms=%d&msg=flushed_one_minute_histogram_rollups_to_compressed_timeseries_blocks`,
+	}
+	rng := rand.New(rand.NewSource(16022026))
+	vals := make([]string, 0, numEntries)
+	for i := 0; i < numEntries; i++ {
+		pfx := prefixes[i/(numEntries/len(prefixes))]
+		tmpl := suffixTemplates[i%len(suffixTemplates)]
+		u := fmt.Sprintf("%s%06d/", pfx, i) + fmt.Sprintf(tmpl, i%17, 10+(i*13)%950) + fmt.Sprintf("&req=%012x", rng.Uint64()&0xffffffffffff)
+		vals = append(vals, u)
+	}
+	sort.Strings(vals)
+
+	var totalStrBytes uint64
+	for _, v := range vals {
+		totalStrBytes += uint64(len(v))
+	}
+	frontRaw, ok := encodeFrontCodedDictionaryBlock(nil, vals, totalStrBytes, 0)
+	if !ok {
+		t.Fatalf("encodeFrontCodedDictionaryBlock failed")
+	}
+	if len(frontRaw) < DefaultAutoCodecBalancedLargeBlockBytes {
+		t.Fatalf("frontRaw len=%d < large-block threshold %d", len(frontRaw), DefaultAutoCodecBalancedLargeBlockBytes)
+	}
+
+	minlzFront, err := minlz.Encode(nil, frontRaw, minlz.LevelFastestSIMD)
+	if err != nil {
+		t.Fatalf("minlz.Encode(frontRaw): %v", err)
+	}
+	zstdEnc, err := getAutoCodecZstdEncoder(false)
+	if err != nil {
+		t.Fatalf("getAutoCodecZstdEncoder: %v", err)
+	}
+	zstdFront := zstdEnc.EncodeAll(frontRaw, nil)
+	putAutoCodecZstdEncoder(false, zstdEnc)
+
+	frontSavings := 1.0 - float64(len(zstdFront))/float64(len(minlzFront))
+	t.Logf("front-coded dict raw=%dB minlz=%dB zstd=%dB zstd_extra_savings=%.2f%%",
+		len(frontRaw), len(minlzFront), len(zstdFront), frontSavings*100)
+	if !autoCodecMeetsSavings(len(zstdFront), len(minlzFront), DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio) {
+		t.Fatalf("front-coded dict fixture zstd=%d minlz=%d (savings=%.2f%%) did not beat minlz by >= 15%%",
+			len(zstdFront), len(minlzFront), frontSavings*100)
+	}
+	if autoCodecMeetsSavings(len(zstdFront), len(minlzFront), DefaultAutoCodecSpeedZSTDExtraSavingsRatio) {
+		t.Fatalf("front-coded dict fixture zstd=%d minlz=%d (savings=%.2f%%) unexpectedly beat minlz by >= 25%%",
+			len(zstdFront), len(minlzFront), frontSavings*100)
+	}
+
+	// AutoCodecBalanced must choose ZSTD on this large front-coded dictionary.
+	balCodec, balOut, err := EncodeAutoBlock(nil, frontRaw, AutoCodecOptions{Profile: AutoCodecBalanced})
+	if err != nil {
+		t.Fatalf("EncodeAutoBlock(balanced, frontRaw): %v", err)
+	}
+	if balCodec != CompressionZSTD {
+		t.Fatalf("AutoCodecBalanced on large front-coded dict chose %s (len=%d), want %s", balCodec, len(balOut), CompressionZSTD)
+	}
+	balDec, err := DecodeAutoBlock(nil, balCodec, len(frontRaw), balOut, 0)
+	if err != nil || !bytes.Equal(balDec, frontRaw) {
+		t.Fatalf("DecodeAutoBlock(balanced, frontRaw) failed: err=%v", err)
+	}
+
+	// AutoCodecSpeed must still prefer MinLZ on the same large front-coded dictionary.
+	speedCodec, speedOut, err := EncodeAutoBlock(nil, frontRaw, AutoCodecOptions{Profile: AutoCodecSpeed})
+	if err != nil {
+		t.Fatalf("EncodeAutoBlock(speed, frontRaw): %v", err)
+	}
+	if speedCodec != CompressionMinLZ {
+		t.Fatalf("AutoCodecSpeed on large front-coded dict chose %s (len=%d), want %s", speedCodec, len(speedOut), CompressionMinLZ)
+	}
+	speedDec, err := DecodeAutoBlock(nil, speedCodec, len(frontRaw), speedOut, 0)
+	if err != nil || !bytes.Equal(speedDec, frontRaw) {
+		t.Fatalf("DecodeAutoBlock(speed, frontRaw) failed: err=%v", err)
+	}
+
+	// Large block (>= 256 KiB) where ZSTD beats MinLZ by < 15% stays MinLZ under
+	// both AutoCodecBalanced and AutoCodecSpeed.
+	urlDict1M := makeW15BURLDictBlock(1 << 20)
+	minlzURL, err := minlz.Encode(nil, urlDict1M, minlz.LevelFastestSIMD)
+	if err != nil {
+		t.Fatalf("minlz.Encode(urlDict1M): %v", err)
+	}
+	zstdEnc2, err := getAutoCodecZstdEncoder(false)
+	if err != nil {
+		t.Fatalf("getAutoCodecZstdEncoder: %v", err)
+	}
+	zstdURL := zstdEnc2.EncodeAll(urlDict1M, nil)
+	putAutoCodecZstdEncoder(false, zstdEnc2)
+	urlSavings := 1.0 - float64(len(zstdURL))/float64(len(minlzURL))
+	t.Logf("raw URL block raw=%dB minlz=%dB zstd=%dB zstd_extra_savings=%.2f%%",
+		len(urlDict1M), len(minlzURL), len(zstdURL), urlSavings*100)
+	if autoCodecMeetsSavings(len(zstdURL), len(minlzURL), DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio) {
+		t.Fatalf("urlDict1M fixture zstd=%d minlz=%d (savings=%.2f%%) unexpectedly beat minlz by >= 15%%",
+			len(zstdURL), len(minlzURL), urlSavings*100)
+	}
+	for _, prof := range []AutoCodecProfile{AutoCodecBalanced, AutoCodecSpeed} {
+		c, out, err := EncodeAutoBlock(nil, urlDict1M, AutoCodecOptions{Profile: prof})
+		if err != nil {
+			t.Fatalf("EncodeAutoBlock(%s, urlDict1M): %v", prof, err)
+		}
+		if c != CompressionMinLZ {
+			t.Fatalf("profile=%s on large <15%% block chose %s (len=%d), want %s", prof, c, len(out), CompressionMinLZ)
+		}
+	}
 }
 
 func BenchmarkW15BUnpackDeltaVarints(b *testing.B) {

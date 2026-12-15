@@ -1363,22 +1363,34 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
 				ok = true
 			} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+				if hasDictEvalPlan {
+					if handled, err := tryAccumulateColumnarDictEvalFusedNeqPart(ctx, batch, dictEvalPlan, fastFilter, luts, order, cp.opts.NullSemantics, tbl, scratch); handled {
+						return err
+					}
+				}
 				matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
 				ok = true
-			} else if useZeroCopyGranules && fastFilterHasDictPred(fastFilter) {
-				luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
-				if valid {
-					if allTrue {
-						matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
-					} else if impossible {
-						matched = workerSelRows[workerID][:0]
-					} else {
-						matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
-					}
-					ok = true
-				}
 			} else {
-				matched, ok = evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics)
+				if hasDictEvalPlan {
+					if handled, err := tryAccumulateColumnarDictEvalFusedNeqPart(ctx, batch, dictEvalPlan, fastFilter, nil, nil, cp.opts.NullSemantics, tbl, scratch); handled {
+						return err
+					}
+				}
+				if useZeroCopyGranules && fastFilterHasDictPred(fastFilter) {
+					luts, order, allTrue, impossible, valid := workerPartLUTs[workerID].evalActiveLUTs(batch, fastFilter, cp.opts.NullSemantics)
+					if valid {
+						if allTrue {
+							matched = fillAllVisibleRowIndices(batch, workerSelRows[workerID][:0])
+						} else if impossible {
+							matched = workerSelRows[workerID][:0]
+						} else {
+							matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, workerSelRows[workerID][:0])
+						}
+						ok = true
+					}
+				} else {
+					matched, ok = evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics)
+				}
 			}
 			if ok {
 				workerSelRows[workerID] = matched[:0]

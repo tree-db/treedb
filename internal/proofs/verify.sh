@@ -206,6 +206,7 @@ if not lean_files:
 # literals like `"sorry"` do not trigger false positives.
 forbidden = [
     ("sorry", re.compile(r'\bsorry\b')),
+    ("admit", re.compile(r'\badmit\b')),
     ("axiom", re.compile(r'\baxiom(?:\s|$)')),
 ]
 
@@ -224,7 +225,7 @@ if violations:
         print(f"ERROR: {v}", file=sys.stderr)
     sys.exit(1)
 
-print(f"    Scanned {len(lean_files)} Lean files: 0 'sorry' and 0 'axiom' declarations")
+print(f"    Scanned {len(lean_files)} Lean files: 0 'sorry', 0 'admit', and 0 'axiom' declarations")
 PY
 }
 
@@ -296,20 +297,23 @@ $extra_code
     match cinfo with
     | .axiomInfo _ =>
       return (0, none, [s!"custom axiom declared in {src}: {cname}"])
-    | .thmInfo _ =>
+    | _ =>
       let (_, st) := (CollectAxioms.collect cname).run env {}
       let mut errs : List String := []
       for ax in st.axioms do
         if !allowed.contains ax then
-          errs := s!"theorem {cname} ({src}) uses disallowed axiom {ax}" :: errs
-      let hasRange := (← Lean.findDeclarationRanges? cname).isSome
-      let userName :=
-        if !isPrivateName cname && !cname.hasMacroScopes && hasRange then
-          some cname.toString
-        else
-          none
-      return (1, userName, errs)
-    | _ => return (0, none, [])
+          errs := s!"declaration {cname} ({src}) uses disallowed axiom {ax}" :: errs
+      match cinfo with
+      | .thmInfo _ =>
+        let hasRange := (← Lean.findDeclarationRanges? cname).isSome
+        let userName :=
+          if !isPrivateName cname && !cname.hasMacroScopes && hasRange then
+            some cname.toString
+          else
+            none
+        return (1, userName, errs)
+      | _ =>
+        return (0, none, errs)
   if $check_project then
     for idx in [:env.header.moduleNames.size] do
       let modName := env.header.moduleNames[idx]!
@@ -656,5 +660,36 @@ if ! grep -q "found elaborated=0" "$NEG7_ERR"; then
   exit 1
 fi
 echo "    Negative control 7 passed (def with #print axioms rejected when below min_theorems)"
+
+echo "==> Running automated negative control 8: def using admit (with warningAsError false) must fail"
+NEG8_DIR="$TMP_DIR/neg8_admit"
+mkdir -p "$NEG8_DIR"
+cat > "$NEG8_DIR/AdmitDef.lean" <<'EOF'
+set_option warningAsError false in
+def placeholder : False := by admit
+EOF
+NEG8_SCAN_ERR="$TMP_DIR/neg8_scan.err"
+if scan_lean_sources "$NEG8_DIR" >/dev/null 2>"$NEG8_SCAN_ERR"; then
+  echo "ERROR: negative control 8(i) failed — source scanner accepted admit" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'admit'" "$NEG8_SCAN_ERR"; then
+  echo "ERROR: negative control 8(i) failed without expected admit diagnostic:" >&2
+  cat "$NEG8_SCAN_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 8(i) passed (admit rejected non-zero by source scanner)"
+
+NEG8_ENV_OUT="$TMP_DIR/neg8_env.out"
+if run_elaborated_env_audit "local" "$TMP_DIR/neg8_thms.txt" "$(cat "$NEG8_DIR/AdmitDef.lean")" >"$NEG8_ENV_OUT" 2>&1; then
+  echo "ERROR: negative control 8(ii) failed — elaborated-environment audit accepted def using admit" >&2
+  exit 1
+fi
+if ! grep -q "uses disallowed axiom sorryAx" "$NEG8_ENV_OUT"; then
+  echo "ERROR: negative control 8(ii) failed without expected sorryAx diagnostic:" >&2
+  cat "$NEG8_ENV_OUT" >&2
+  exit 1
+fi
+echo "    Negative control 8(ii) passed (def using admit rejected non-zero by elaborated-environment audit)"
 
 echo "==> All Lean proof verification checks passed!"

@@ -31,21 +31,26 @@ type commandWALV2OracleFrame struct {
 	StartOffset     int64    `json:"start_offset"`
 	EndOffset       int64    `json:"end_offset"`
 	Incomplete      bool     `json:"incomplete"`
-	RequiredRIDs    []uint64 `json:"required_rids"`
-	MissingRIDs     []uint64 `json:"missing_rids"`
+	SourceSegment   string   `json:"source_segment,omitempty"`
+	RequiredRIDs    []uint64 `json:"required_rids,omitempty"`
 }
 
 type commandWALV2OracleInput struct {
-	Applied uint64                    `json:"applied"`
-	Frames  []commandWALV2OracleFrame `json:"frames"`
+	Applied     uint64                    `json:"applied"`
+	MissingRIDs []uint64                  `json:"missing_rids,omitempty"`
+	Frames      []commandWALV2OracleFrame `json:"frames"`
 }
 
 type commandWALV2OracleFrameRef struct {
-	LSN         uint64 `json:"lsn"`
-	Lane        int    `json:"lane"`
-	SegSeq      uint64 `json:"seg_seq"`
-	StartOffset int64  `json:"start_offset"`
-	EndOffset   int64  `json:"end_offset"`
+	LSN             uint64 `json:"lsn"`
+	Lane            int    `json:"lane"`
+	SegSeq          uint64 `json:"seg_seq"`
+	StartOffset     int64  `json:"start_offset"`
+	EndOffset       int64  `json:"end_offset"`
+	Incomplete      bool   `json:"incomplete"`
+	DurabilityClass uint16 `json:"durability_class"`
+	Kind            string `json:"kind"`
+	SourceSegment   string `json:"source_segment"`
 }
 
 type commandWALV2OracleDiagnostic struct {
@@ -54,6 +59,7 @@ type commandWALV2OracleDiagnostic struct {
 	DiscardedFrameCount uint64 `json:"discarded_frame_count"`
 	MissingRIDCount     uint64 `json:"missing_rid_count"`
 	DiscardedBytes      uint64 `json:"discarded_bytes"`
+	SourceSegment       string `json:"source_segment"`
 }
 
 type commandWALV2OracleOutput struct {
@@ -67,20 +73,20 @@ type commandWALV2OracleOutput struct {
 
 type commandWALV2ClassifierFn func(frames []commandWALV2PhysicalFrame, applied uint64, hasRID func(uint64) bool) (commandWALV2Classification, error)
 
+func segmentBasename(lane int, segSeq uint64) string {
+	return fmt.Sprintf("commit-l%d-%06d.log", lane, segSeq)
+}
+
 func buildPhysicalFramesFromOracleInput(in commandWALV2OracleInput) ([]commandWALV2PhysicalFrame, func(uint64) bool) {
-	missingSet := make(map[uint64]struct{})
+	missingSet := make(map[uint64]struct{}, len(in.MissingRIDs))
+	for _, rid := range in.MissingRIDs {
+		missingSet[rid] = struct{}{}
+	}
 	frames := make([]commandWALV2PhysicalFrame, len(in.Frames))
 	for i, f := range in.Frames {
 		kind := commitlog.CommandKindRawKVBatch
 		if f.Kind == "durablePrefixBarrier" {
 			kind = commitlog.CommandKindDurablePrefixBarrier
-		}
-		for _, rid := range f.MissingRIDs {
-			missingSet[rid] = struct{}{}
-		}
-		req := append([]uint64(nil), f.RequiredRIDs...)
-		if len(req) == 0 && len(f.MissingRIDs) > 0 {
-			req = append([]uint64(nil), f.MissingRIDs...)
 		}
 		frames[i] = commandWALV2PhysicalFrame{
 			Envelope: commitlog.CommandEnvelope{
@@ -96,9 +102,9 @@ func buildPhysicalFramesFromOracleInput(in commandWALV2OracleInput) ([]commandWA
 				SegmentSequence: f.SegSeq,
 				StartOffset:     f.StartOffset,
 				EndOffset:       f.EndOffset,
-				SourceSegment:   fmt.Sprintf("commit-l%d-%06d.log", f.Lane, f.SegSeq),
+				SourceSegment:   f.SourceSegment,
 			},
-			RequiredRIDs: req,
+			RequiredRIDs: append([]uint64(nil), f.RequiredRIDs...),
 			Incomplete:   f.Incomplete,
 		}
 	}
@@ -126,12 +132,20 @@ func clonePhysicalFrames(frames []commandWALV2PhysicalFrame) []commandWALV2Physi
 func frameRefsFromPhysical(frames []commandWALV2PhysicalFrame) []commandWALV2OracleFrameRef {
 	out := make([]commandWALV2OracleFrameRef, len(frames))
 	for i, f := range frames {
+		kind := "normal"
+		if f.Envelope.Kind == commitlog.CommandKindDurablePrefixBarrier {
+			kind = "durablePrefixBarrier"
+		}
 		out[i] = commandWALV2OracleFrameRef{
-			LSN:         f.Envelope.LSN,
-			Lane:        f.Coordinate.Lane,
-			SegSeq:      f.Coordinate.SegmentSequence,
-			StartOffset: f.Coordinate.StartOffset,
-			EndOffset:   f.Coordinate.EndOffset,
+			LSN:             f.Envelope.LSN,
+			Lane:            f.Coordinate.Lane,
+			SegSeq:          f.Coordinate.SegmentSequence,
+			StartOffset:     f.Coordinate.StartOffset,
+			EndOffset:       f.Coordinate.EndOffset,
+			Incomplete:      f.Incomplete,
+			DurabilityClass: uint16(f.Envelope.DurabilityClass),
+			Kind:            kind,
+			SourceSegment:   f.Coordinate.SourceSegment,
 		}
 	}
 	return out
@@ -176,6 +190,7 @@ func evalGoClassifier(fn commandWALV2ClassifierFn, in commandWALV2OracleInput) (
 			DiscardedFrameCount: res.Diagnostic.DiscardedFrameCount,
 			MissingRIDCount:     res.Diagnostic.MissingRIDCount,
 			DiscardedBytes:      res.Diagnostic.DiscardedBytes,
+			SourceSegment:       res.Diagnostic.SourceSegment,
 		},
 	}, mutated, nil
 }
@@ -211,35 +226,69 @@ func shrinkCommandWALInput(in commandWALV2OracleInput) []commandWALV2OracleInput
 		nextFrames := make([]commandWALV2OracleFrame, 0, len(in.Frames)-1)
 		nextFrames = append(nextFrames, in.Frames[:i]...)
 		nextFrames = append(nextFrames, in.Frames[i+1:]...)
-		cands = append(cands, commandWALV2OracleInput{Applied: in.Applied, Frames: nextFrames})
+		cands = append(cands, commandWALV2OracleInput{
+			Applied:     in.Applied,
+			MissingRIDs: in.MissingRIDs,
+			Frames:      nextFrames,
+		})
 	}
-	// 2. Shrink Applied towards 0 (unless already 0).
+	// 2. Drop individual request-wide missing RIDs.
+	for i := range in.MissingRIDs {
+		nextMissing := make([]uint64, 0, len(in.MissingRIDs)-1)
+		nextMissing = append(nextMissing, in.MissingRIDs[:i]...)
+		nextMissing = append(nextMissing, in.MissingRIDs[i+1:]...)
+		cands = append(cands, commandWALV2OracleInput{
+			Applied:     in.Applied,
+			MissingRIDs: nextMissing,
+			Frames:      in.Frames,
+		})
+	}
+	// 3. Shrink Applied towards 0 (unless near MaxUint64 boundary).
 	if in.Applied > 0 && in.Applied < math.MaxUint64-4 {
-		cands = append(cands, commandWALV2OracleInput{Applied: 0, Frames: in.Frames})
+		cands = append(cands, commandWALV2OracleInput{
+			Applied:     0,
+			MissingRIDs: in.MissingRIDs,
+			Frames:      in.Frames,
+		})
 	}
-	// 3. Simplify per-frame fields (RIDs, offsets, lane, seg_seq).
+	// 4. Simplify per-frame fields (RIDs, offsets, lane, seg_seq).
 	for i := range in.Frames {
 		f := in.Frames[i]
-		if len(f.MissingRIDs) > 1 {
+		if len(f.RequiredRIDs) > 1 {
 			cp := append([]commandWALV2OracleFrame(nil), in.Frames...)
-			cp[i].MissingRIDs = f.MissingRIDs[:1]
-			cp[i].RequiredRIDs = f.MissingRIDs[:1]
-			cands = append(cands, commandWALV2OracleInput{Applied: in.Applied, Frames: cp})
+			cp[i].RequiredRIDs = f.RequiredRIDs[:1]
+			cands = append(cands, commandWALV2OracleInput{
+				Applied:     in.Applied,
+				MissingRIDs: in.MissingRIDs,
+				Frames:      cp,
+			})
 		}
 		if f.Lane > 0 {
 			cp := append([]commandWALV2OracleFrame(nil), in.Frames...)
 			cp[i].Lane = 0
-			cands = append(cands, commandWALV2OracleInput{Applied: in.Applied, Frames: cp})
+			cands = append(cands, commandWALV2OracleInput{
+				Applied:     in.Applied,
+				MissingRIDs: in.MissingRIDs,
+				Frames:      cp,
+			})
 		}
 		if f.SegSeq > 1 {
 			cp := append([]commandWALV2OracleFrame(nil), in.Frames...)
 			cp[i].SegSeq = 1
-			cands = append(cands, commandWALV2OracleInput{Applied: in.Applied, Frames: cp})
+			cands = append(cands, commandWALV2OracleInput{
+				Applied:     in.Applied,
+				MissingRIDs: in.MissingRIDs,
+				Frames:      cp,
+			})
 		}
 		if f.StartOffset > 0 {
 			cp := append([]commandWALV2OracleFrame(nil), in.Frames...)
 			cp[i].StartOffset = 0
-			cands = append(cands, commandWALV2OracleInput{Applied: in.Applied, Frames: cp})
+			cands = append(cands, commandWALV2OracleInput{
+				Applied:     in.Applied,
+				MissingRIDs: in.MissingRIDs,
+				Frames:      cp,
+			})
 		}
 	}
 	return cands
@@ -307,97 +356,115 @@ func commandWALSeedVectors() []proofs.GoldenVector {
 		makeSeedVector("preflight_bad_version_corrupt", commandWALV2OracleInput{
 			Applied: 0,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 1, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 64, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 1, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 64, SourceSegment: "commit-l0-000001.log"},
 			},
 		}),
 		makeSeedVector("preflight_bad_durability_class_corrupt", commandWALV2OracleInput{
 			Applied: 0,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 3, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 64, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 3, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 64, SourceSegment: "commit-l0-000001.log"},
 			},
 		}),
 		makeSeedVector("preflight_relaxed_barrier_corrupt", commandWALV2OracleInput{
 			Applied: 0,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 2, Kind: "durablePrefixBarrier", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 64, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 2, Kind: "durablePrefixBarrier", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 64, SourceSegment: "commit-l0-000001.log"},
 			},
 		}),
 		makeSeedVector("preflight_barrier_with_required_rid_corrupt", commandWALV2OracleInput{
 			Applied: 0,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 1, Kind: "durablePrefixBarrier", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 64, RequiredRIDs: []uint64{42}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 1, Kind: "durablePrefixBarrier", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 64, SourceSegment: "commit-l0-000001.log", RequiredRIDs: []uint64{42}},
 			},
 		}),
 		makeSeedVector("multilane_out_of_order_durable_recovered", commandWALV2OracleInput{
 			Applied: 0,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 2, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 2, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l1-000001.log"},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
 			},
 		}),
 		makeSeedVector("equal_lsn_coordinate_tiebreaker_lane", commandWALV2OracleInput{
 			Applied: 0,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, Incomplete: true, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: false, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, Incomplete: true, SourceSegment: "commit-l1-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: false, SourceSegment: "commit-l0-000001.log"},
+			},
+		}),
+		makeSeedVector("same_coordinate_complete_and_incomplete_identity", commandWALV2OracleInput{
+			Applied: 0,
+			Frames: []commandWALV2OracleFrame{
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: false, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: true, SourceSegment: "commit-l0-000001.log"},
 			},
 		}),
 		makeSeedVector("relaxed_suffix_above_durable_frontier_unique_missing_rids", commandWALV2OracleInput{
-			Applied: 0,
+			Applied:     0,
+			MissingRIDs: []uint64{41, 42},
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 3, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, RequiredRIDs: []uint64{41, 41}, MissingRIDs: []uint64{41}},
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 4, Lane: 0, SegSeq: 1, StartOffset: 100, EndOffset: 220, RequiredRIDs: []uint64{41, 42}, MissingRIDs: []uint64{41, 42}},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 3, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, SourceSegment: "commit-l1-000001.log", RequiredRIDs: []uint64{41, 41}},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 4, Lane: 0, SegSeq: 1, StartOffset: 100, EndOffset: 220, SourceSegment: "commit-l0-000001.log", RequiredRIDs: []uint64{41, 42}},
 			},
 		}),
 		makeSeedVector("incomplete_durable_frame_above_frontier_corrupt", commandWALV2OracleInput{
 			Applied: 0,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: true, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: true, SourceSegment: "commit-l0-000001.log"},
 			},
 		}),
 		makeSeedVector("missing_rid_at_durable_horizon_rejected", commandWALV2OracleInput{
-			Applied: 0,
+			Applied:     0,
+			MissingRIDs: []uint64{41},
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, RequiredRIDs: []uint64{41}, MissingRIDs: []uint64{41}},
-				{Version: 2, DurabilityClass: 1, Kind: "durablePrefixBarrier", LSN: 3, Lane: 0, SegSeq: 1, StartOffset: 100, EndOffset: 180, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, SourceSegment: "commit-l1-000001.log", RequiredRIDs: []uint64{41}},
+				{Version: 2, DurabilityClass: 1, Kind: "durablePrefixBarrier", LSN: 3, Lane: 0, SegSeq: 1, StartOffset: 100, EndOffset: 180, SourceSegment: "commit-l0-000001.log"},
 			},
 		}),
 		makeSeedVector("gap_within_durable_horizon_non_contiguous", commandWALV2OracleInput{
 			Applied: 0,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 3, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 3, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l1-000001.log"},
 			},
 		}),
 		makeSeedVector("duplicate_within_durable_horizon_non_contiguous", commandWALV2OracleInput{
 			Applied: 0,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 1, StartOffset: 100, EndOffset: 200, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 2, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 1, StartOffset: 100, EndOffset: 200, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 2, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l1-000001.log"},
 			},
 		}),
 		makeSeedVector("applied_prefix_skipped_and_preserved_in_complete_prefix", commandWALV2OracleInput{
-			Applied: 5,
+			Applied:     5,
+			MissingRIDs: []uint64{9},
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 4, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 80, Incomplete: true, RequiredRIDs: []uint64{9}, MissingRIDs: []uint64{9}},
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 5, Lane: 0, SegSeq: 1, StartOffset: 80, EndOffset: 160, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 6, Lane: 0, SegSeq: 1, StartOffset: 160, EndOffset: 240, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 4, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 80, Incomplete: true, SourceSegment: "commit-l0-000001.log", RequiredRIDs: []uint64{9}},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 5, Lane: 0, SegSeq: 1, StartOffset: 80, EndOffset: 160, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 6, Lane: 0, SegSeq: 1, StartOffset: 160, EndOffset: 240, SourceSegment: "commit-l0-000001.log"},
 			},
 		}),
 		makeSeedVector("uint64_max_applied_all_frames_already_applied", commandWALV2OracleInput{
 			Applied: math.MaxUint64,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
 			},
 		}),
 		makeSeedVector("uint64_max_lsn_relaxed_duplicate_above_frontier", commandWALV2OracleInput{
 			Applied: math.MaxUint64 - 1,
 			Frames: []commandWALV2OracleFrame{
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, SourceSegment: "commit-l1-000001.log"},
+			},
+		}),
+		makeSeedVector("discarded_bytes_uint64_wrap_exact_zero", commandWALV2OracleInput{
+			Applied: 0,
+			Frames: []commandWALV2OracleFrame{
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: math.MaxInt64, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 3, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: math.MaxInt64, SourceSegment: "commit-l1-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 4, Lane: 2, SegSeq: 1, StartOffset: 0, EndOffset: 2, SourceSegment: "commit-l2-000001.log"},
 			},
 		}),
 	}
@@ -451,40 +518,65 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 			{
 				Applied: math.MaxUint64,
 				Frames: []commandWALV2OracleFrame{
-					{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, Incomplete: true, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+					{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, Incomplete: true, SourceSegment: "commit-l1-000001.log"},
 				},
 			},
 			{
 				Applied: math.MaxUint64 - 1,
 				Frames: []commandWALV2OracleFrame{
-					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, SourceSegment: "commit-l1-000001.log"},
 				},
 			},
 			{
 				Applied: math.MaxUint64 - 1,
 				Frames: []commandWALV2OracleFrame{
-					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, Incomplete: true, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, Incomplete: true, SourceSegment: "commit-l1-000001.log"},
 				},
 			},
 			{
 				Applied: math.MaxUint64 - 1,
 				Frames: []commandWALV2OracleFrame{
-					{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+					{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: math.MaxUint64, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: math.MaxUint64, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, SourceSegment: "commit-l1-000001.log"},
+				},
+			},
+			// Three discarded relaxed frames with spans MaxInt64 + MaxInt64 + 2 == 2^64 (wraps to 0 in uint64).
+			{
+				Applied: 0,
+				Frames: []commandWALV2OracleFrame{
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: math.MaxInt64, SourceSegment: "commit-l0-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 3, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: math.MaxInt64, SourceSegment: "commit-l1-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 4, Lane: 2, SegSeq: 1, StartOffset: 0, EndOffset: 2, SourceSegment: "commit-l2-000001.log"},
+				},
+			},
+			// Three discarded relaxed frames with spans MaxInt64 + MaxInt64 + 5 == 2^64 + 3 (wraps to 3 in uint64).
+			{
+				Applied: 0,
+				Frames: []commandWALV2OracleFrame{
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: math.MaxInt64, SourceSegment: "commit-l0-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 3, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: math.MaxInt64, SourceSegment: "commit-l1-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 4, Lane: 2, SegSeq: 1, StartOffset: 10, EndOffset: 15, SourceSegment: "commit-l2-000001.log"},
 				},
 			},
 		}
 		if client == nil {
-			// Zero-Lean fallback: verify the critical MaxUint64-1 relaxed duplicate case does not spuriously error.
+			// Zero-Lean fallback: verify MaxUint64-1 relaxed duplicate and uint64 DiscardedBytes wraparound.
 			out, mutated, err := evalGoClassifier(classifyCommandWALV2Frames, cases[2])
 			if err != nil || mutated {
 				t.Fatalf("uint64 boundary error=%v mutated=%v", err, mutated)
 			}
-			if out.Status != "ok" || len(out.CompletePrefix) != 1 || len(out.DiscardSuffix) != 1 || out.Diagnostic.FirstDiscardedLSN != math.MaxUint64 {
+			if out.Status != "ok" || len(out.CompletePrefix) != 1 || len(out.DiscardSuffix) != 1 || out.Diagnostic.FirstDiscardedLSN != math.MaxUint64 || out.Diagnostic.SourceSegment != "commit-l1-000001.log" {
 				t.Fatalf("uint64 boundary unexpected output: %+v", out)
+			}
+			wrapOut, mutated, err := evalGoClassifier(classifyCommandWALV2Frames, cases[5])
+			if err != nil || mutated {
+				t.Fatalf("discarded_bytes wrap error=%v mutated=%v", err, mutated)
+			}
+			if wrapOut.Status != "ok" || wrapOut.Diagnostic.DiscardedFrameCount != 3 || wrapOut.Diagnostic.DiscardedBytes != 0 || wrapOut.Diagnostic.SourceSegment != "commit-l0-000001.log" {
+				t.Fatalf("discarded_bytes wrap unexpected output: %+v", wrapOut)
 			}
 			return
 		}
@@ -493,9 +585,124 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 		}
 	})
 
+	t.Run("SameCoordinateIdentity", func(t *testing.T) {
+		completeFirst := commandWALV2OracleInput{
+			Applied: 0,
+			Frames: []commandWALV2OracleFrame{
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: false, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: true, SourceSegment: "commit-l0-000001.log"},
+			},
+		}
+		incompleteFirst := commandWALV2OracleInput{
+			Applied: 0,
+			Frames: []commandWALV2OracleFrame{
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: true, SourceSegment: "commit-l0-000001.log"},
+				{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: false, SourceSegment: "commit-l0-000001.log"},
+			},
+		}
+		if client == nil {
+			outA, _, err := evalGoClassifier(classifyCommandWALV2Frames, completeFirst)
+			if err != nil || len(outA.CompletePrefix) != 1 || outA.CompletePrefix[0].Incomplete || len(outA.DiscardSuffix) != 1 || !outA.DiscardSuffix[0].Incomplete {
+				t.Fatalf("same-coordinate complete-first unexpected: out=%+v err=%v", outA, err)
+			}
+			outB, _, err := evalGoClassifier(classifyCommandWALV2Frames, incompleteFirst)
+			if err != nil || len(outB.CompletePrefix) != 0 || len(outB.DiscardSuffix) != 2 || !outB.DiscardSuffix[0].Incomplete || outB.DiscardSuffix[1].Incomplete {
+				t.Fatalf("same-coordinate incomplete-first unexpected: out=%+v err=%v", outB, err)
+			}
+			return
+		}
+		checkCaseAgainstLean(t, client, completeFirst)
+		checkCaseAgainstLean(t, client, incompleteFirst)
+	})
+
 	if client == nil {
 		return
 	}
+
+	t.Run("OracleDecoderValidation", func(t *testing.T) {
+		invalidPayloads := []struct {
+			name        string
+			payload     string
+			wantContain string
+		}{
+			{
+				name:        "applied_overflow_uint64",
+				payload:     `{"applied":18446744073709551616,"frames":[]}`,
+				wantContain: "applied",
+			},
+			{
+				name:        "lsn_overflow_uint64",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":18446744073709551616}]}`,
+				wantContain: "lsn",
+			},
+			{
+				name:        "seg_seq_overflow_uint64",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":1,"seg_seq":18446744073709551616}]}`,
+				wantContain: "seg_seq",
+			},
+			{
+				name:        "required_rids_overflow_uint64",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":1,"required_rids":[18446744073709551616]}]}`,
+				wantContain: "required_rids",
+			},
+			{
+				name:        "missing_rids_overflow_uint64",
+				payload:     `{"applied":0,"missing_rids":[18446744073709551616],"frames":[]}`,
+				wantContain: "missing_rids",
+			},
+			{
+				name:        "start_offset_overflow_int64",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":1,"start_offset":9223372036854775808}]}`,
+				wantContain: "start_offset",
+			},
+			{
+				name:        "end_offset_overflow_int64",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":1,"end_offset":9223372036854775808}]}`,
+				wantContain: "end_offset",
+			},
+			{
+				name:        "lane_overflow_int32",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":1,"lane":2147483648}]}`,
+				wantContain: "lane",
+			},
+			{
+				name:        "lane_negative",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":1,"lane":-1}]}`,
+				wantContain: "lane",
+			},
+			{
+				name:        "incomplete_string_not_defaulted",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":1,"incomplete":"true"}]}`,
+				wantContain: "incomplete",
+			},
+			{
+				name:        "source_segment_wrong_type",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":1,"source_segment":123}]}`,
+				wantContain: "source_segment",
+			},
+			{
+				name:        "missing_rids_wrong_type",
+				payload:     `{"applied":0,"missing_rids":"not-an-array","frames":[]}`,
+				wantContain: "missing_rids",
+			},
+			{
+				name:        "per_frame_missing_rids_rejected",
+				payload:     `{"applied":0,"frames":[{"version":2,"durability_class":1,"kind":"normal","lsn":1,"missing_rids":[7]}]}`,
+				wantContain: "missing_rids",
+			},
+		}
+		for _, tc := range invalidPayloads {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, err := client.CallRaw(commandWALOracleDomain, commandWALOracleOp, json.RawMessage(tc.payload))
+				if err == nil {
+					t.Fatalf("expected parse error for %s, got ok result: %s", tc.name, string(raw))
+				}
+				if !strings.Contains(err.Error(), tc.wantContain) {
+					t.Fatalf("error %q did not mention %q", err.Error(), tc.wantContain)
+				}
+			})
+		}
+	})
 
 	t.Run("ExhaustiveSmallState", func(t *testing.T) {
 		// 0 frames
@@ -524,11 +731,9 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 			if tp.barrier {
 				kind = "durablePrefixBarrier"
 			}
-			req := []uint64{}
-			miss := []uint64{}
+			var req []uint64
 			if tp.missing {
 				req = []uint64{7}
-				miss = []uint64{7}
 			}
 			return commandWALV2OracleFrame{
 				Version:         2,
@@ -540,8 +745,8 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 				StartOffset:     int64(lane * 100),
 				EndOffset:       int64(lane*100 + 80),
 				Incomplete:      tp.incomplete,
+				SourceSegment:   segmentBasename(lane, 1),
 				RequiredRIDs:    req,
-				MissingRIDs:     miss,
 			}
 		}
 
@@ -549,8 +754,9 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 		for _, lsn := range []uint64{1, 2, 3} {
 			for _, tp := range templates {
 				checkCaseAgainstLean(t, client, commandWALV2OracleInput{
-					Applied: 1,
-					Frames:  []commandWALV2OracleFrame{makeFrame(lsn, 0, tp)},
+					Applied:     1,
+					MissingRIDs: []uint64{7},
+					Frames:      []commandWALV2OracleFrame{makeFrame(lsn, 0, tp)},
 				})
 			}
 		}
@@ -562,7 +768,8 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 			for _, t0 := range core {
 				for _, t1 := range core {
 					checkCaseAgainstLean(t, client, commandWALV2OracleInput{
-						Applied: 1,
+						Applied:     1,
+						MissingRIDs: []uint64{7},
 						Frames: []commandWALV2OracleFrame{
 							makeFrame(pair[0], 1, t0),
 							makeFrame(pair[1], 0, t1),
@@ -585,7 +792,8 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 				for _, t1 := range triCore {
 					for _, t2 := range triCore {
 						checkCaseAgainstLean(t, client, commandWALV2OracleInput{
-							Applied: 0,
+							Applied:     0,
+							MissingRIDs: []uint64{7},
 							Frames: []commandWALV2OracleFrame{
 								makeFrame(tri[0], 0, t0),
 								makeFrame(tri[1], 1, t1),
@@ -614,13 +822,13 @@ func TestClassifyCommandWALV2LeanDifferential(t *testing.T) {
 func randomCommandWALInput(rng *rand.Rand) commandWALV2OracleInput {
 	applied := uint64(rng.Intn(4))
 	n := rng.Intn(7)
-	// Choose a globally consistent missing-RID set per case (matching a single hasRID predicate).
+	// Choose a single request-wide missing-RID set matching Go's hasRID predicate.
 	missingMask := rng.Intn(16)
-	isRIDMissing := func(rid uint64) bool {
-		if rid < 10 || rid >= 14 {
-			return false
+	var missingRIDs []uint64
+	for bit := 0; bit < 4; bit++ {
+		if (missingMask & (1 << bit)) != 0 {
+			missingRIDs = append(missingRIDs, uint64(10+bit))
 		}
-		return (missingMask & (1 << (rid - 10))) != 0
 	}
 	frames := make([]commandWALV2OracleFrame, n)
 	for i := 0; i < n; i++ {
@@ -645,16 +853,11 @@ func randomCommandWALInput(rng *rand.Rand) commandWALV2OracleInput {
 		if rng.Intn(15) == 0 {
 			endOff = startOff // zero-length edge case
 		}
-		req := []uint64{}
-		miss := []uint64{}
+		var req []uint64
 		if rng.Intn(4) == 0 {
 			numRIDs := 1 + rng.Intn(3)
 			for r := 0; r < numRIDs; r++ {
-				rid := uint64(10 + rng.Intn(4))
-				req = append(req, rid)
-				if isRIDMissing(rid) {
-					miss = append(miss, rid)
-				}
+				req = append(req, uint64(10+rng.Intn(4)))
 			}
 		}
 		frames[i] = commandWALV2OracleFrame{
@@ -667,13 +870,14 @@ func randomCommandWALInput(rng *rand.Rand) commandWALV2OracleInput {
 			StartOffset:     startOff,
 			EndOffset:       endOff,
 			Incomplete:      incomplete,
+			SourceSegment:   segmentBasename(lane, segSeq),
 			RequiredRIDs:    req,
-			MissingRIDs:     miss,
 		}
 	}
 	return commandWALV2OracleInput{
-		Applied: applied,
-		Frames:  frames,
+		Applied:     applied,
+		MissingRIDs: missingRIDs,
+		Frames:      frames,
 	}
 }
 
@@ -698,7 +902,7 @@ func TestClassifyCommandWALV2MaxUint64NoWraparound(t *testing.T) {
 		if res.DurableFrontier != applied || len(res.CompletePrefix) != 1 || len(res.DiscardSuffix) != 1 {
 			t.Fatalf("unexpected classification: %+v", res)
 		}
-		if res.Diagnostic.FirstDiscardedLSN != math.MaxUint64 || res.Diagnostic.DiscardedFrameCount != 1 || res.Diagnostic.DiscardedBytes != 120 {
+		if res.Diagnostic.FirstDiscardedLSN != math.MaxUint64 || res.Diagnostic.DiscardedFrameCount != 1 || res.Diagnostic.DiscardedBytes != 120 || res.Diagnostic.SourceSegment != "commit-l1-000001.log" {
 			t.Fatalf("unexpected diagnostic: %+v", res.Diagnostic)
 		}
 	})
@@ -726,6 +930,48 @@ func TestClassifyCommandWALV2MaxUint64NoWraparound(t *testing.T) {
 	})
 }
 
+type partitionFrameIdentity struct {
+	LSN             uint64
+	Incomplete      bool
+	DurabilityClass uint16
+	Kind            string
+	EndOffset       int64
+	SourceSegment   string
+}
+
+type partitionMembership struct {
+	Status         string
+	ErrorClass     string
+	CompletePrefix []partitionFrameIdentity
+	DiscardSuffix  []partitionFrameIdentity
+}
+
+// projectPartitionMembership strips the coordinates (Lane, SegSeq, StartOffset)
+// that mutSortWithoutCoordinateTieBreaker zeroes so the sorting mutation control
+// checks true partition divergence rather than trivially comparing zeroed coordinates.
+func projectPartitionMembership(out commandWALV2OracleOutput) partitionMembership {
+	proj := func(refs []commandWALV2OracleFrameRef) []partitionFrameIdentity {
+		ids := make([]partitionFrameIdentity, len(refs))
+		for i, r := range refs {
+			ids[i] = partitionFrameIdentity{
+				LSN:             r.LSN,
+				Incomplete:      r.Incomplete,
+				DurabilityClass: r.DurabilityClass,
+				Kind:            r.Kind,
+				EndOffset:       r.EndOffset,
+				SourceSegment:   r.SourceSegment,
+			}
+		}
+		return ids
+	}
+	return partitionMembership{
+		Status:         out.Status,
+		ErrorClass:     out.ErrorClass,
+		CompletePrefix: proj(out.CompletePrefix),
+		DiscardSuffix:  proj(out.DiscardSuffix),
+	}
+}
+
 // TestClassifyCommandWALV2LeanMutationControls verifies that our differential
 // harness catches three realistic classifier regressions:
 //
@@ -735,11 +981,11 @@ func TestClassifyCommandWALV2MaxUint64NoWraparound(t *testing.T) {
 func TestClassifyCommandWALV2LeanMutationControls(t *testing.T) {
 	client := proofs.OpenOracle(t)
 
-	// Load reference expected outputs from golden vectors (or live Lean oracle).
 	type mutCase struct {
-		name  string
-		input commandWALV2OracleInput
-		mutFn commandWALV2ClassifierFn
+		name              string
+		input             commandWALV2OracleInput
+		mutFn             commandWALV2ClassifierFn
+		partitionOnlyDiff bool
 	}
 
 	// Mutation (a): drops `|| frame.Envelope.DurabilityClass == commitlog.CommandDurabilityDurable` on incomplete frame.
@@ -756,6 +1002,7 @@ func TestClassifyCommandWALV2LeanMutationControls(t *testing.T) {
 					FirstDiscardedLSN:   frames[0].Envelope.LSN,
 					DiscardedFrameCount: 1,
 					DiscardedBytes:      uint64(frames[0].Coordinate.EndOffset - frames[0].Coordinate.StartOffset),
+					SourceSegment:       frames[0].Coordinate.SourceSegment,
 				},
 			}, nil
 		}
@@ -777,6 +1024,7 @@ func TestClassifyCommandWALV2LeanMutationControls(t *testing.T) {
 					DurableFrontier:     res.DurableFrontier,
 					FirstDiscardedLSN:   ordered[1].Envelope.LSN,
 					DiscardedFrameCount: uint64(len(ordered) - 1),
+					SourceSegment:       ordered[1].Coordinate.SourceSegment,
 				},
 			}, nil
 		}
@@ -804,7 +1052,7 @@ func TestClassifyCommandWALV2LeanMutationControls(t *testing.T) {
 			input: commandWALV2OracleInput{
 				Applied: 0,
 				Frames: []commandWALV2OracleFrame{
-					{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: true, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+					{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: true, SourceSegment: "commit-l0-000001.log"},
 				},
 			},
 			mutFn: mutDropDurableOnIncomplete,
@@ -812,11 +1060,12 @@ func TestClassifyCommandWALV2LeanMutationControls(t *testing.T) {
 		{
 			name: "missing_deps_at_durable_horizon_discarded",
 			input: commandWALV2OracleInput{
-				Applied: 0,
+				Applied:     0,
+				MissingRIDs: []uint64{41},
 				Frames: []commandWALV2OracleFrame{
-					{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, RequiredRIDs: []uint64{41}, MissingRIDs: []uint64{41}},
-					{Version: 2, DurabilityClass: 1, Kind: "durablePrefixBarrier", LSN: 3, Lane: 0, SegSeq: 1, StartOffset: 100, EndOffset: 180, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+					{Version: 2, DurabilityClass: 1, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, SourceSegment: "commit-l0-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 2, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, SourceSegment: "commit-l1-000001.log", RequiredRIDs: []uint64{41}},
+					{Version: 2, DurabilityClass: 1, Kind: "durablePrefixBarrier", LSN: 3, Lane: 0, SegSeq: 1, StartOffset: 100, EndOffset: 180, SourceSegment: "commit-l0-000001.log"},
 				},
 			},
 			mutFn: mutMissingDepsAtHorizonDiscard,
@@ -826,11 +1075,12 @@ func TestClassifyCommandWALV2LeanMutationControls(t *testing.T) {
 			input: commandWALV2OracleInput{
 				Applied: 0,
 				Frames: []commandWALV2OracleFrame{
-					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, Incomplete: true, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
-					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: false, RequiredRIDs: []uint64{}, MissingRIDs: []uint64{}},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 1, SegSeq: 1, StartOffset: 0, EndOffset: 120, Incomplete: true, SourceSegment: "commit-l1-000001.log"},
+					{Version: 2, DurabilityClass: 2, Kind: "normal", LSN: 1, Lane: 0, SegSeq: 1, StartOffset: 0, EndOffset: 100, Incomplete: false, SourceSegment: "commit-l0-000001.log"},
 				},
 			},
-			mutFn: mutSortWithoutCoordinateTieBreaker,
+			mutFn:             mutSortWithoutCoordinateTieBreaker,
+			partitionOnlyDiff: true,
 		},
 	}
 
@@ -853,6 +1103,21 @@ func TestClassifyCommandWALV2LeanMutationControls(t *testing.T) {
 			gotMut, _, err := evalGoClassifier(tc.mutFn, tc.input)
 			if err != nil {
 				t.Fatalf("mutated classifier unexpected error: %v", err)
+			}
+			if tc.partitionOnlyDiff {
+				wantPart := projectPartitionMembership(want)
+				mutPart := projectPartitionMembership(gotMut)
+				if len(wantPart.CompletePrefix) != 1 || wantPart.CompletePrefix[0].SourceSegment != "commit-l0-000001.log" || wantPart.CompletePrefix[0].Incomplete ||
+					len(wantPart.DiscardSuffix) != 1 || wantPart.DiscardSuffix[0].SourceSegment != "commit-l1-000001.log" || !wantPart.DiscardSuffix[0].Incomplete {
+					t.Fatalf("reference did not keep lane-0 complete and discard lane-1 incomplete: %+v", wantPart)
+				}
+				if len(mutPart.CompletePrefix) != 0 || len(mutPart.DiscardSuffix) != 2 {
+					t.Fatalf("sorting mutant did not discard both frames: %+v", mutPart)
+				}
+				if reflect.DeepEqual(mutPart, wantPart) {
+					t.Fatalf("mutation control %q partition membership matched reference: %+v", tc.name, mutPart)
+				}
+				return
 			}
 			if oracleOutputsEqual(gotMut, want) {
 				t.Fatalf("mutation control %q was NOT caught (mutated output matched reference: %+v)", tc.name, gotMut)

@@ -659,6 +659,7 @@ structure V2PhysicalFrame where
   startOffset     : Nat := 0
   endOffset       : Nat := 0
   incomplete      : Bool := false
+  sourceSegment   : String := ""
   requiredRIDs    : List Nat := []
   missingRIDs     : List Nat := []
   deriving DecidableEq, Repr
@@ -670,6 +671,7 @@ structure V2Diagnostic where
   discardedFrameCount : Nat
   missingRIDCount     : Nat
   discardedBytes      : Nat
+  sourceSegment       : String := ""
   deriving DecidableEq, Repr
 
 /-- Full output of `classifyV2PhysicalFrames`, matching
@@ -796,13 +798,15 @@ def classifyV2PhysicalFrames (applied : Nat) (frames : List V2PhysicalFrame) :
             firstDiscardedLSN := 0
             discardedFrameCount := 0
             missingRIDCount := 0
-            discardedBytes := 0 }
+            discardedBytes := 0
+            sourceSegment := "" }
         | first :: _ =>
           { durableFrontier := frontier
             firstDiscardedLSN := first.lsn
             discardedFrameCount := sfx.length
             missingRIDCount := suffixMissingRIDCount sfx
-            discardedBytes := suffixDiscardedBytes sfx }
+            discardedBytes := suffixDiscardedBytes sfx
+            sourceSegment := first.sourceSegment }
       Except.ok
         { durableFrontier := frontier
           completePrefix := pfx
@@ -1217,14 +1221,57 @@ theorem command_wal_no_durable_frame_discarded
 
 /-! ## NDJSON Oracle Handler (`domain = "command_wal"`, `op = "classify_v2"`) -/
 
-private def parseNatList (j : OracleJSON.Json) : Except String (List Nat) := do
-  match j.getArr? with
-  | none => throw "expected JSON array of uint64"
-  | some xs =>
-    xs.mapM fun item =>
-      match item.getNat? with
-      | some n => pure n
-      | none => throw "expected non-negative integer in RID array"
+private def maxUint16 : Nat := (1 <<< 16) - 1
+private def maxInt32  : Nat := (1 <<< 31) - 1
+private def maxInt64  : Nat := (1 <<< 63) - 1
+private def maxUint64 : Nat := (1 <<< 64) - 1
+private def uint64Mod : Nat := 1 <<< 64
+
+private def findObjField (fields : List (String × OracleJSON.Json)) (key : String) : Option OracleJSON.Json :=
+  (fields.find? (fun p => p.1 == key)).map Prod.snd
+
+private def parseBoundedNat (fieldName : String) (bound : Nat) (v : OracleJSON.Json) : Except String Nat :=
+  match v.getNat? with
+  | some n =>
+    if n ≤ bound then pure n
+    else throw s!"field '{fieldName}' out of range: {n} > {bound}"
+  | none => throw s!"field '{fieldName}' must be a non-negative integer"
+
+private def parseRequiredBoundedNat (fields : List (String × OracleJSON.Json)) (fieldName : String) (bound : Nat) : Except String Nat :=
+  match findObjField fields fieldName with
+  | none => throw s!"missing required field '{fieldName}'"
+  | some v => parseBoundedNat fieldName bound v
+
+private def parseOptionalBoundedNat (fields : List (String × OracleJSON.Json)) (fieldName : String) (bound default : Nat) : Except String Nat :=
+  match findObjField fields fieldName with
+  | none => pure default
+  | some v => parseBoundedNat fieldName bound v
+
+private def parseOptionalBool (fields : List (String × OracleJSON.Json)) (fieldName : String) (default : Bool) : Except String Bool :=
+  match findObjField fields fieldName with
+  | none => pure default
+  | some v =>
+    match v.getBool? with
+    | some b => pure b
+    | none => throw s!"field '{fieldName}' must be a boolean"
+
+private def parseOptionalString (fields : List (String × OracleJSON.Json)) (fieldName : String) (default : String) : Except String String :=
+  match findObjField fields fieldName with
+  | none => pure default
+  | some v =>
+    match v.getStr? with
+    | some s => pure s
+    | none => throw s!"field '{fieldName}' must be a string"
+
+private def parseUint64List (fieldName : String) (v : OracleJSON.Json) : Except String (List Nat) :=
+  match v.getArr? with
+  | none => throw s!"field '{fieldName}' must be an array of uint64"
+  | some xs => xs.mapM (parseBoundedNat fieldName maxUint64)
+
+private def parseOptionalUint64List (fields : List (String × OracleJSON.Json)) (fieldName : String) : Except String (List Nat) :=
+  match findObjField fields fieldName with
+  | none => pure []
+  | some v => parseUint64List fieldName v
 
 private def parseV2FrameKind (s : String) : Except String V2FrameKind :=
   match s with
@@ -1232,41 +1279,34 @@ private def parseV2FrameKind (s : String) : Except String V2FrameKind :=
   | "durablePrefixBarrier" => pure .durablePrefixBarrier
   | other => throw s!"unknown command_wal frame kind: {other}"
 
-private def parseV2PhysicalFrame (j : OracleJSON.Json) : Except String V2PhysicalFrame := do
-  let version ← match j.getObjVal? "version" >>= OracleJSON.Json.getNat? with
-    | some n => pure n
-    | none => throw "frame missing uint 'version'"
-  let durabilityClass ← match j.getObjVal? "durability_class" >>= OracleJSON.Json.getNat? with
-    | some n => pure n
-    | none => throw "frame missing uint 'durability_class'"
-  let kindStr ← match j.getObjVal? "kind" >>= OracleJSON.Json.getStr? with
-    | some s => pure s
-    | none => throw "frame missing string 'kind'"
+private def renderV2FrameKind : V2FrameKind → String
+  | .normal => "normal"
+  | .durablePrefixBarrier => "durablePrefixBarrier"
+
+private def parseV2PhysicalFrame (requestMissingRIDs : List Nat) (j : OracleJSON.Json) : Except String V2PhysicalFrame := do
+  let fields ← match j.getObj? with
+    | some fs => pure fs
+    | none => throw "frame must be a JSON object"
+  if (findObjField fields "missing_rids").isSome then
+    throw "per-frame 'missing_rids' is not supported; pass request-wide 'missing_rids'"
+  let version ← parseRequiredBoundedNat fields "version" maxUint16
+  let durabilityClass ← parseRequiredBoundedNat fields "durability_class" maxUint16
+  let kindStr ← match findObjField fields "kind" with
+    | none => throw "missing required field 'kind'"
+    | some v =>
+      match v.getStr? with
+      | some s => pure s
+      | none => throw "field 'kind' must be a string"
   let kind ← parseV2FrameKind kindStr
-  let lsn ← match j.getObjVal? "lsn" >>= OracleJSON.Json.getNat? with
-    | some n => pure n
-    | none => throw "frame missing uint 'lsn'"
-  let lane ← match j.getObjVal? "lane" >>= OracleJSON.Json.getNat? with
-    | some n => pure n
-    | none => pure 0
-  let segSeq ← match j.getObjVal? "seg_seq" >>= OracleJSON.Json.getNat? with
-    | some n => pure n
-    | none => pure 0
-  let startOffset ← match j.getObjVal? "start_offset" >>= OracleJSON.Json.getNat? with
-    | some n => pure n
-    | none => pure 0
-  let endOffset ← match j.getObjVal? "end_offset" >>= OracleJSON.Json.getNat? with
-    | some n => pure n
-    | none => pure 0
-  let incomplete ← match j.getObjVal? "incomplete" >>= OracleJSON.Json.getBool? with
-    | some b => pure b
-    | none => pure false
-  let requiredRIDs ← match j.getObjVal? "required_rids" with
-    | none | some .null => pure []
-    | some arr => parseNatList arr
-  let missingRIDs ← match j.getObjVal? "missing_rids" with
-    | none | some .null => pure []
-    | some arr => parseNatList arr
+  let lsn ← parseRequiredBoundedNat fields "lsn" maxUint64
+  let lane ← parseOptionalBoundedNat fields "lane" maxInt32 0
+  let segSeq ← parseOptionalBoundedNat fields "seg_seq" maxUint64 0
+  let startOffset ← parseOptionalBoundedNat fields "start_offset" maxInt64 0
+  let endOffset ← parseOptionalBoundedNat fields "end_offset" maxInt64 0
+  let incomplete ← parseOptionalBool fields "incomplete" false
+  let sourceSegment ← parseOptionalString fields "source_segment" ""
+  let requiredRIDs ← parseOptionalUint64List fields "required_rids"
+  let missingRIDs := requiredRIDs.filter (fun rid => requestMissingRIDs.contains rid)
   pure {
     version := version
     durabilityClass := durabilityClass
@@ -1277,6 +1317,7 @@ private def parseV2PhysicalFrame (j : OracleJSON.Json) : Except String V2Physica
     startOffset := startOffset
     endOffset := endOffset
     incomplete := incomplete
+    sourceSegment := sourceSegment
     requiredRIDs := requiredRIDs
     missingRIDs := missingRIDs
   }
@@ -1287,7 +1328,11 @@ private def renderFrameRef (f : V2PhysicalFrame) : OracleJSON.Json :=
     ("lane", .num (Int.ofNat f.lane)),
     ("seg_seq", .num (Int.ofNat f.segSeq)),
     ("start_offset", .num (Int.ofNat f.startOffset)),
-    ("end_offset", .num (Int.ofNat f.endOffset))
+    ("end_offset", .num (Int.ofNat f.endOffset)),
+    ("incomplete", .bool f.incomplete),
+    ("durability_class", .num (Int.ofNat f.durabilityClass)),
+    ("kind", .str (renderV2FrameKind f.kind)),
+    ("source_segment", .str f.sourceSegment)
   ]
 
 private def renderV2Diagnostic (d : V2Diagnostic) : OracleJSON.Json :=
@@ -1296,20 +1341,25 @@ private def renderV2Diagnostic (d : V2Diagnostic) : OracleJSON.Json :=
     ("first_discarded_lsn", .num (Int.ofNat d.firstDiscardedLSN)),
     ("discarded_frame_count", .num (Int.ofNat d.discardedFrameCount)),
     ("missing_rid_count", .num (Int.ofNat d.missingRIDCount)),
-    ("discarded_bytes", .num (Int.ofNat d.discardedBytes))
+    ("discarded_bytes", .num (Int.ofNat (d.discardedBytes % uint64Mod))),
+    ("source_segment", .str d.sourceSegment)
   ]
 
 def CommandWAL.handleOracle (op : String) (payload : OracleJSON.Json) : Except String OracleJSON.Json := do
   match op with
   | "classify_v2" =>
-    let applied ← match payload.getObjVal? "applied" >>= OracleJSON.Json.getNat? with
-      | some n => pure n
-      | none => throw "classify_v2 payload missing uint 'applied'"
-    let frameItems ← match payload.getObjVal? "frames" with
-      | some (.arr xs) => pure xs
-      | some .null | none => pure []
-      | some _ => throw "classify_v2 payload 'frames' must be an array"
-    let frames ← frameItems.mapM parseV2PhysicalFrame
+    let fields ← match payload.getObj? with
+      | some fs => pure fs
+      | none => throw "classify_v2 payload must be a JSON object"
+    let applied ← parseRequiredBoundedNat fields "applied" maxUint64
+    let requestMissingRIDs ← parseOptionalUint64List fields "missing_rids"
+    let frameItems ← match findObjField fields "frames" with
+      | none => pure []
+      | some v =>
+        match v.getArr? with
+        | some xs => pure xs
+        | none => throw "field 'frames' must be an array"
+    let frames ← frameItems.mapM (parseV2PhysicalFrame requestMissingRIDs)
     match classifyV2PhysicalFrames applied frames with
     | Except.error errClass =>
       pure (.obj [

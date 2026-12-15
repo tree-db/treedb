@@ -15,7 +15,8 @@
           "discarded_frame_count": 0,
           "durable_frontier": 7,
           "first_discarded_lsn": 0,
-          "missing_rid_count": 0
+          "missing_rid_count": 0,
+          "source_segment": ""
         },
         "discard_suffix": [],
         "durable_frontier": 7,
@@ -35,9 +36,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 1
           }
@@ -61,9 +61,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -87,9 +86,8 @@
             "kind": "durablePrefixBarrier",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -113,11 +111,11 @@
             "kind": "durablePrefixBarrier",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
             "required_rids": [
               42
             ],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -141,9 +139,8 @@
             "kind": "normal",
             "lane": 1,
             "lsn": 2,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -154,9 +151,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -165,17 +161,25 @@
       "expected": {
         "complete_prefix": [
           {
+            "durability_class": 1,
             "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 0,
             "lsn": 1,
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0
           },
           {
+            "durability_class": 1,
             "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 1,
             "lsn": 2,
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0
           }
         ],
@@ -184,7 +188,8 @@
           "discarded_frame_count": 0,
           "durable_frontier": 2,
           "first_discarded_lsn": 0,
-          "missing_rid_count": 0
+          "missing_rid_count": 0,
+          "source_segment": ""
         },
         "discard_suffix": [],
         "durable_frontier": 2,
@@ -204,9 +209,8 @@
             "kind": "normal",
             "lane": 1,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -217,9 +221,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -228,10 +231,14 @@
       "expected": {
         "complete_prefix": [
           {
+            "durability_class": 2,
             "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 0,
             "lsn": 1,
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0
           }
         ],
@@ -240,14 +247,90 @@
           "discarded_frame_count": 1,
           "durable_frontier": 0,
           "first_discarded_lsn": 1,
-          "missing_rid_count": 0
+          "missing_rid_count": 0,
+          "source_segment": "commit-l1-000001.log"
         },
         "discard_suffix": [
           {
+            "durability_class": 2,
             "end_offset": 120,
+            "incomplete": true,
+            "kind": "normal",
             "lane": 1,
             "lsn": 1,
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
+            "start_offset": 0
+          }
+        ],
+        "durable_frontier": 0,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "same_coordinate_complete_and_incomplete_identity",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": true,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
+            "start_offset": 0
+          }
+        ],
+        "diagnostic": {
+          "discarded_bytes": 100,
+          "discarded_frame_count": 1,
+          "durable_frontier": 0,
+          "first_discarded_lsn": 1,
+          "missing_rid_count": 0,
+          "source_segment": "commit-l0-000001.log"
+        },
+        "discard_suffix": [
+          {
+            "durability_class": 2,
+            "end_offset": 100,
+            "incomplete": true,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 1,
+            "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0
           }
         ],
@@ -268,9 +351,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -281,14 +363,12 @@
             "kind": "normal",
             "lane": 1,
             "lsn": 3,
-            "missing_rids": [
-              41
-            ],
             "required_rids": [
               41,
               41
             ],
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -299,27 +379,32 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 4,
-            "missing_rids": [
-              41,
-              42
-            ],
             "required_rids": [
               41,
               42
             ],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 100,
             "version": 2
           }
+        ],
+        "missing_rids": [
+          41,
+          42
         ]
       },
       "expected": {
         "complete_prefix": [
           {
+            "durability_class": 1,
             "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 0,
             "lsn": 1,
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0
           }
         ],
@@ -328,21 +413,30 @@
           "discarded_frame_count": 2,
           "durable_frontier": 1,
           "first_discarded_lsn": 3,
-          "missing_rid_count": 2
+          "missing_rid_count": 2,
+          "source_segment": "commit-l1-000001.log"
         },
         "discard_suffix": [
           {
+            "durability_class": 2,
             "end_offset": 120,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 1,
             "lsn": 3,
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0
           },
           {
+            "durability_class": 2,
             "end_offset": 220,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 0,
             "lsn": 4,
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 100
           }
         ],
@@ -363,9 +457,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -389,9 +482,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -402,13 +494,11 @@
             "kind": "normal",
             "lane": 1,
             "lsn": 2,
-            "missing_rids": [
-              41
-            ],
             "required_rids": [
               41
             ],
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -419,12 +509,14 @@
             "kind": "durablePrefixBarrier",
             "lane": 0,
             "lsn": 3,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 100,
             "version": 2
           }
+        ],
+        "missing_rids": [
+          41
         ]
       },
       "expected": {
@@ -445,9 +537,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -458,9 +549,8 @@
             "kind": "normal",
             "lane": 1,
             "lsn": 3,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -484,9 +574,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 1,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -497,9 +586,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 2,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 100,
             "version": 2
           },
@@ -510,9 +598,8 @@
             "kind": "normal",
             "lane": 1,
             "lsn": 2,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -536,13 +623,11 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 4,
-            "missing_rids": [
-              9
-            ],
             "required_rids": [
               9
             ],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -553,9 +638,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 5,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 80,
             "version": 2
           },
@@ -566,35 +650,49 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 6,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 160,
             "version": 2
           }
+        ],
+        "missing_rids": [
+          9
         ]
       },
       "expected": {
         "complete_prefix": [
           {
+            "durability_class": 2,
             "end_offset": 80,
+            "incomplete": true,
+            "kind": "normal",
             "lane": 0,
             "lsn": 4,
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0
           },
           {
+            "durability_class": 2,
             "end_offset": 160,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 0,
             "lsn": 5,
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 80
           },
           {
+            "durability_class": 2,
             "end_offset": 240,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 0,
             "lsn": 6,
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 160
           }
         ],
@@ -603,7 +701,8 @@
           "discarded_frame_count": 0,
           "durable_frontier": 5,
           "first_discarded_lsn": 0,
-          "missing_rid_count": 0
+          "missing_rid_count": 0,
+          "source_segment": ""
         },
         "discard_suffix": [],
         "durable_frontier": 5,
@@ -623,9 +722,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 18446744073709551615,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -634,10 +732,14 @@
       "expected": {
         "complete_prefix": [
           {
+            "durability_class": 1,
             "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 0,
             "lsn": 18446744073709551615,
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0
           }
         ],
@@ -646,7 +748,8 @@
           "discarded_frame_count": 0,
           "durable_frontier": 18446744073709551615,
           "first_discarded_lsn": 0,
-          "missing_rid_count": 0
+          "missing_rid_count": 0,
+          "source_segment": ""
         },
         "discard_suffix": [],
         "durable_frontier": 18446744073709551615,
@@ -666,9 +769,8 @@
             "kind": "normal",
             "lane": 0,
             "lsn": 18446744073709551615,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0,
             "version": 2
           },
@@ -679,9 +781,8 @@
             "kind": "normal",
             "lane": 1,
             "lsn": 18446744073709551615,
-            "missing_rids": [],
-            "required_rids": [],
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0,
             "version": 2
           }
@@ -690,10 +791,14 @@
       "expected": {
         "complete_prefix": [
           {
+            "durability_class": 2,
             "end_offset": 100,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 0,
             "lsn": 18446744073709551615,
             "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
             "start_offset": 0
           }
         ],
@@ -702,18 +807,116 @@
           "discarded_frame_count": 1,
           "durable_frontier": 18446744073709551614,
           "first_discarded_lsn": 18446744073709551615,
-          "missing_rid_count": 0
+          "missing_rid_count": 0,
+          "source_segment": "commit-l1-000001.log"
         },
         "discard_suffix": [
           {
+            "durability_class": 2,
             "end_offset": 120,
+            "incomplete": false,
+            "kind": "normal",
             "lane": 1,
             "lsn": 18446744073709551615,
             "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
             "start_offset": 0
           }
         ],
         "durable_frontier": 18446744073709551614,
+        "status": "ok"
+      }
+    },
+    {
+      "name": "discarded_bytes_uint64_wrap_exact_zero",
+      "op": "classify_v2",
+      "input": {
+        "applied": 0,
+        "frames": [
+          {
+            "durability_class": 2,
+            "end_offset": 9223372036854775807,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 9223372036854775807,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 1,
+            "lsn": 3,
+            "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
+            "start_offset": 0,
+            "version": 2
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 2,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 2,
+            "lsn": 4,
+            "seg_seq": 1,
+            "source_segment": "commit-l2-000001.log",
+            "start_offset": 0,
+            "version": 2
+          }
+        ]
+      },
+      "expected": {
+        "complete_prefix": [],
+        "diagnostic": {
+          "discarded_bytes": 0,
+          "discarded_frame_count": 3,
+          "durable_frontier": 0,
+          "first_discarded_lsn": 2,
+          "missing_rid_count": 0,
+          "source_segment": "commit-l0-000001.log"
+        },
+        "discard_suffix": [
+          {
+            "durability_class": 2,
+            "end_offset": 9223372036854775807,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 0,
+            "lsn": 2,
+            "seg_seq": 1,
+            "source_segment": "commit-l0-000001.log",
+            "start_offset": 0
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 9223372036854775807,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 1,
+            "lsn": 3,
+            "seg_seq": 1,
+            "source_segment": "commit-l1-000001.log",
+            "start_offset": 0
+          },
+          {
+            "durability_class": 2,
+            "end_offset": 2,
+            "incomplete": false,
+            "kind": "normal",
+            "lane": 2,
+            "lsn": 4,
+            "seg_seq": 1,
+            "source_segment": "commit-l2-000001.log",
+            "start_offset": 0
+          }
+        ],
+        "durable_frontier": 0,
         "status": "ok"
       }
     }

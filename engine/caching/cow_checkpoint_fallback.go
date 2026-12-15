@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
@@ -372,73 +373,157 @@ func fileHasBlockCodecFrames(ctx context.Context, path string, codec valuelog.Bl
 	return has, scanErr
 }
 
-// SealActiveMinLZValueLogLanesIfCOWIdle seals any active ordinary value-log
-// lane whose current segment size is at least minActiveBytes and contains
-// BlockCodecMinLZ frames under the COW maintenance writer fence, and only when
-// the COW memtables are completely empty so no unflushed pointers can reference
-// any newly sealed segment.
+type minLZLaneCandidate struct {
+	l                *lane
+	expectedPath     string // l.vlogPath observed under l.vlogMu ("" for unopened reopened lane)
+	expectedSeq      int    // l.vlogSeq observed under l.vlogMu
+	inspectPath      string // on-disk file path containing MinLZ frames
+	isSharedUnopened bool
+}
+
+// inspectMinLZLaneOffLock checks one ordinary value-log lane off-lock (never
+// holding l.vlogMu across disk reads) and returns a minLZLaneCandidate if the
+// lane's current segment (or seq-1 behind an active open segment, or an
+// unopened reopened lane's persisted seq segment) contains BlockCodecMinLZ
+// frames with size >= minActiveBytes.
+func (db *DB) inspectMinLZLaneOffLock(ctx context.Context, l *lane, isAux bool, minActiveBytes int64) (cand minLZLaneCandidate, activePath string, found bool, err error) {
+	if db == nil || l == nil || db.isLeafLogAppendLane(l) {
+		return minLZLaneCandidate{}, "", false, nil
+	}
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return minLZLaneCandidate{}, "", false, ctxErr
+		}
+	}
+	l.vlogMu.Lock()
+	path := l.vlogPath
+	seq := l.vlogSeq
+	var size int64
+	if l.vlog != nil {
+		size = l.vlog.Size()
+		if size > 0 {
+			if flushErr := l.vlog.Flush(); flushErr != nil {
+				l.vlogMu.Unlock()
+				return minLZLaneCandidate{}, "", false, flushErr
+			}
+			size = l.vlog.Size()
+		}
+	}
+	l.vlogMu.Unlock()
+
+	checkFile := func(filePath string, knownSize int64) (bool, error) {
+		if filePath == "" {
+			return false, nil
+		}
+		fileSize := knownSize
+		if info, statErr := os.Stat(filePath); statErr == nil && info.Size() > fileSize {
+			fileSize = info.Size()
+		}
+		if fileSize <= 0 || (minActiveBytes > 0 && fileSize < minActiveBytes) {
+			return false, nil
+		}
+		return fileHasBlockCodecFrames(ctx, filePath, valuelog.BlockCodecMinLZ)
+	}
+
+	if path != "" {
+		hasMinLZ, scanErr := checkFile(path, size)
+		if scanErr != nil {
+			return minLZLaneCandidate{}, path, false, scanErr
+		}
+		if hasMinLZ {
+			return minLZLaneCandidate{
+				l:            l,
+				expectedPath: path,
+				expectedSeq:  seq,
+				inspectPath:  path,
+			}, path, true, nil
+		}
+		// recentValueLogIDsForProtectedPaths(..., keep=2) also protects seq-1
+		// whenever path (seq) is active, so check seq-1 off-lock as well.
+		if seq > 1 {
+			prevPath := filepath.Join(db.valueLogDirForLane(l), valueLogName(l.id, seq-1))
+			hasPrevMinLZ, prevErr := checkFile(prevPath, 0)
+			if prevErr != nil {
+				return minLZLaneCandidate{}, path, false, prevErr
+			}
+			if hasPrevMinLZ {
+				return minLZLaneCandidate{
+					l:            l,
+					expectedPath: path,
+					expectedSeq:  seq,
+					inspectPath:  prevPath,
+				}, path, true, nil
+			}
+		}
+		return minLZLaneCandidate{}, path, false, nil
+	}
+
+	// Unopened reopened lane (l.vlogPath == "" && l.vlogSeq > 0): skip aux
+	// lanes so shared lane 0 is never scanned or rotated redundantly.
+	if isAux || seq <= 0 {
+		return minLZLaneCandidate{}, "", false, nil
+	}
+	isShared := db.isSharedNativeRootValueLogAppendLane(l)
+	if isShared && uint32(seq) < db.nativeRootValueLogAppendSeq.Load() {
+		return minLZLaneCandidate{}, "", false, nil
+	}
+	inspectPath := filepath.Join(db.valueLogDirForLane(l), valueLogName(l.id, seq))
+	hasMinLZ, scanErr := checkFile(inspectPath, 0)
+	if scanErr != nil {
+		return minLZLaneCandidate{}, "", false, scanErr
+	}
+	if !hasMinLZ {
+		return minLZLaneCandidate{}, "", false, nil
+	}
+	return minLZLaneCandidate{
+		l:                l,
+		expectedPath:     "",
+		expectedSeq:      seq,
+		inspectPath:      inspectPath,
+		isSharedUnopened: isShared,
+	}, "", true, nil
+}
+
+// SealActiveMinLZValueLogLanesIfCOWIdle seals any active or unopened reopened
+// ordinary value-log lane whose current segment size is at least minActiveBytes
+// and contains BlockCodecMinLZ frames under the COW maintenance writer fence,
+// and only when the COW memtables are completely empty so no unflushed pointers
+// can reference any newly sealed segment.
 //
 // Disk scanning (fileHasBlockCodecFrames) is performed off-lock before
-// acquiring the COW maintenance writer fence, and each lane's current path is
-// re-verified under l.vlogMu before rotating.
+// acquiring the COW maintenance writer fence, and each lane's current path and
+// sequence are re-verified under l.vlogMu before rotating.
 func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdle(minActiveBytes int64) (rotated int, clean bool, err error) {
 	if db == nil || db.cow == nil {
 		return 0, false, nil
 	}
-	type laneCandidate struct {
-		l    *lane
-		path string
-	}
 	var (
-		candidates      []laneCandidate
+		candidates      []minLZLaneCandidate
 		activePathSnap  = make(map[string]struct{})
 		closedMinLZList []string
 	)
-	inspectLaneOffLock := func(l *lane) error {
-		if l == nil || db.isLeafLogAppendLane(l) {
-			return nil
-		}
-		l.vlogMu.Lock()
-		path := l.vlogPath
-		var size int64
-		if l.vlog != nil {
-			size = l.vlog.Size()
-			if size > 0 {
-				if flushErr := l.vlog.Flush(); flushErr != nil {
-					l.vlogMu.Unlock()
-					return flushErr
-				}
-				size = l.vlog.Size()
-			}
-		}
-		l.vlogMu.Unlock()
-		if path == "" {
-			return nil
-		}
-		activePathSnap[path] = struct{}{}
-		if info, statErr := os.Stat(path); statErr == nil && info.Size() > size {
-			size = info.Size()
-		}
-		if minActiveBytes > 0 && size < minActiveBytes {
-			return nil
-		}
-		hasMinLZ, scanErr := fileHasBlockCodecFrames(context.Background(), path, valuelog.BlockCodecMinLZ)
-		if scanErr != nil {
-			return scanErr
-		}
-		if hasMinLZ {
-			candidates = append(candidates, laneCandidate{l: l, path: path})
-		}
-		return nil
-	}
 	for i := range db.lanes {
-		if scanErr := inspectLaneOffLock(&db.lanes[i]); scanErr != nil {
+		cand, activePath, found, scanErr := db.inspectMinLZLaneOffLock(context.Background(), &db.lanes[i], false, minActiveBytes)
+		if scanErr != nil {
 			return 0, false, scanErr
+		}
+		if activePath != "" {
+			activePathSnap[activePath] = struct{}{}
+		}
+		if found {
+			candidates = append(candidates, cand)
 		}
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		if scanErr := inspectLaneOffLock(l); scanErr != nil {
+		cand, activePath, found, scanErr := db.inspectMinLZLaneOffLock(context.Background(), l, true, minActiveBytes)
+		if scanErr != nil {
 			return 0, false, scanErr
+		}
+		if activePath != "" {
+			activePathSnap[activePath] = struct{}{}
+		}
+		if found {
+			candidates = append(candidates, cand)
 		}
 	}
 	for _, retainedPath := range db.valueOnlyLogPaths(db.valueLogRetainedPaths()) {
@@ -465,14 +550,15 @@ func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdle(minActiveBytes int64) (rotat
 		for _, cand := range candidates {
 			l := cand.l
 			l.vlogMu.Lock()
-			if l.vlogPath != cand.path {
+			if l.vlogPath != cand.expectedPath || l.vlogSeq != cand.expectedSeq ||
+				(cand.isSharedUnopened && uint32(l.vlogSeq) < db.nativeRootValueLogAppendSeq.Load()) {
 				if l.vlogPath != "" {
 					activePaths[l.vlogPath] = struct{}{}
 				}
 				l.vlogMu.Unlock()
 				continue
 			}
-			if l.vlogRetainedPath == cand.path {
+			if cand.expectedPath != "" && l.vlogRetainedPath == cand.expectedPath {
 				l.vlogRetainedPath = ""
 			}
 			rotErr := db.rotateValueLogForCodecUpgradeMuHeld(l)
@@ -484,7 +570,9 @@ func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdle(minActiveBytes int64) (rotat
 			if rotErr != nil {
 				return rotErr
 			}
-			db.forgetValueLogRetain(cand.path)
+			if cand.inspectPath != "" {
+				db.forgetValueLogRetain(cand.inspectPath)
+			}
 			rotated++
 		}
 		// Since cowHasNoUnflushedWritesLocked() holds under the COW maintenance

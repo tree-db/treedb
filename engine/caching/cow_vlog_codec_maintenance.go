@@ -376,79 +376,45 @@ func firstCodecUpgradeSegment(plan backenddb.ValueLogRewritePlan) (uint32, bool)
 	return 0, false
 }
 
-// findOneActiveMinLZValueLogLaneOffLock scans active ordinary value-log lanes
-// off-lock (never holding l.vlogMu across disk reads) and returns at most one
-// lane whose active segment size >= minActiveBytes contains BlockCodecMinLZ
-// frames.
-func (db *DB) findOneActiveMinLZValueLogLaneOffLock(ctx context.Context, minActiveBytes int64) (*lane, string, error) {
+// findOneActiveMinLZValueLogLaneOffLock scans active and unopened reopened
+// ordinary value-log lanes off-lock (never holding l.vlogMu across disk reads)
+// and returns at most one candidate whose segment size >= minActiveBytes
+// contains BlockCodecMinLZ frames.
+func (db *DB) findOneActiveMinLZValueLogLaneOffLock(ctx context.Context, minActiveBytes int64) (minLZLaneCandidate, bool, error) {
 	if db == nil || db.cow == nil {
-		return nil, "", nil
-	}
-	inspectLane := func(l *lane) (string, bool, error) {
-		if l == nil || db.isLeafLogAppendLane(l) {
-			return "", false, nil
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", false, ctxErr
-		}
-		l.vlogMu.Lock()
-		path := l.vlogPath
-		var size int64
-		if l.vlog != nil {
-			size = l.vlog.Size()
-			if size > 0 {
-				if flushErr := l.vlog.Flush(); flushErr != nil {
-					l.vlogMu.Unlock()
-					return "", false, flushErr
-				}
-				size = l.vlog.Size()
-			}
-		}
-		l.vlogMu.Unlock()
-		if path == "" {
-			return "", false, nil
-		}
-		if info, statErr := os.Stat(path); statErr == nil && info.Size() > size {
-			size = info.Size()
-		}
-		if size <= 0 || (minActiveBytes > 0 && size < minActiveBytes) {
-			return "", false, nil
-		}
-		hasMinLZ, scanErr := fileHasBlockCodecFrames(ctx, path, valuelog.BlockCodecMinLZ)
-		if scanErr != nil {
-			return "", false, scanErr
-		}
-		return path, hasMinLZ, nil
+		return minLZLaneCandidate{}, false, nil
 	}
 	for i := range db.lanes {
-		path, ok, err := inspectLane(&db.lanes[i])
+		cand, _, found, err := db.inspectMinLZLaneOffLock(ctx, &db.lanes[i], false, minActiveBytes)
 		if err != nil {
-			return nil, "", err
+			return minLZLaneCandidate{}, false, err
 		}
-		if ok {
-			return &db.lanes[i], path, nil
+		if found {
+			return cand, true, nil
 		}
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		path, ok, err := inspectLane(l)
+		cand, _, found, err := db.inspectMinLZLaneOffLock(ctx, l, true, minActiveBytes)
 		if err != nil {
-			return nil, "", err
+			return minLZLaneCandidate{}, false, err
 		}
-		if ok {
-			return l, path, nil
+		if found {
+			return cand, true, nil
 		}
 	}
-	return nil, "", nil
+	return minLZLaneCandidate{}, false, nil
 }
 
 // sealCandidateActiveMinLZValueLogLaneFenced rotates one previously identified
-// active MinLZ lane under the COW maintenance writer fence
+// active or unopened reopened MinLZ lane under the COW maintenance writer fence
 // (RunBackendMaintenanceIfCOWIdle), verifying cowHasNoUnflushedWritesLocked()
-// and l.vlogPath == candidatePath before rotating +2 and dropping retain.
-func (db *DB) sealCandidateActiveMinLZValueLogLaneFenced(ctx context.Context, l *lane, candidatePath string) (sealed bool, clean bool, err error) {
-	if db == nil || l == nil || candidatePath == "" || ctx.Err() != nil {
+// and l.vlogPath == cand.expectedPath && l.vlogSeq == cand.expectedSeq before
+// rotating +2 and dropping retain.
+func (db *DB) sealCandidateActiveMinLZValueLogLaneFenced(ctx context.Context, cand minLZLaneCandidate) (sealed bool, clean bool, err error) {
+	if db == nil || cand.l == nil || ctx.Err() != nil {
 		return false, false, ctx.Err()
 	}
+	l := cand.l
 	clean, err = db.RunBackendMaintenanceIfCOWIdle(func() error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -457,11 +423,12 @@ func (db *DB) sealCandidateActiveMinLZValueLogLaneFenced(ctx context.Context, l 
 			return backenddb.ErrClosed
 		}
 		l.vlogMu.Lock()
-		if l.vlogPath != candidatePath {
+		if l.vlogPath != cand.expectedPath || l.vlogSeq != cand.expectedSeq ||
+			(cand.isSharedUnopened && uint32(l.vlogSeq) < db.nativeRootValueLogAppendSeq.Load()) {
 			l.vlogMu.Unlock()
 			return nil
 		}
-		if l.vlogRetainedPath == candidatePath {
+		if cand.expectedPath != "" && l.vlogRetainedPath == cand.expectedPath {
 			l.vlogRetainedPath = ""
 		}
 		rotErr := db.rotateValueLogForCodecUpgradeMuHeld(l)
@@ -469,7 +436,9 @@ func (db *DB) sealCandidateActiveMinLZValueLogLaneFenced(ctx context.Context, l 
 		if rotErr != nil {
 			return rotErr
 		}
-		db.forgetValueLogRetain(candidatePath)
+		if cand.inspectPath != "" {
+			db.forgetValueLogRetain(cand.inspectPath)
+		}
 		sealed = true
 		return nil
 	})
@@ -565,19 +534,23 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 	}
 
 	// Phase A: if no sealed MinLZ segment exists yet, scan off-lock for at most
-	// one active MinLZ lane and seal it under a brief writer-fenced COW-idle check.
+	// one active or unopened reopened MinLZ lane and seal it under a brief
+	// writer-fenced COW-idle check.
 	sealSkippedUnflushed := false
+	sealSkippedLaneChanged := false
 	if planErr == nil && !foundTarget && ctx.Err() == nil {
-		candLane, candPath, scanErr := db.findOneActiveMinLZValueLogLaneOffLock(ctx, privateCOWVlogCodecUpgradeMinActiveBytes())
+		cand, foundCand, scanErr := db.findOneActiveMinLZValueLogLaneOffLock(ctx, privateCOWVlogCodecUpgradeMinActiveBytes())
 		if scanErr != nil {
 			planErr = scanErr
-		} else if candLane != nil && ctx.Err() == nil {
-			sealed, clean, sealErr := db.sealCandidateActiveMinLZValueLogLaneFenced(ctx, candLane, candPath)
+		} else if foundCand && ctx.Err() == nil {
+			sealed, clean, sealErr := db.sealCandidateActiveMinLZValueLogLaneFenced(ctx, cand)
 			if sealErr != nil {
 				planErr = sealErr
 			} else if !clean {
 				sealSkippedUnflushed = true
-			} else if sealed {
+			} else if !sealed {
+				sealSkippedLaneChanged = true
+			} else {
 				db.vlogCodecUpgrade.segmentsSealed.Add(1)
 				if refErr := refresher.RefreshValueLogSet(); refErr != nil {
 					planErr = refErr
@@ -613,6 +586,10 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 		if ctx.Err() == nil && !db.closing.Load() {
 			if sealSkippedUnflushed {
 				db.observeVlogCodecUpgradeSkip("unflushed_writes")
+				return true, nil
+			}
+			if sealSkippedLaneChanged {
+				db.observeVlogCodecUpgradeSkip("lane_changed")
 				return true, nil
 			}
 			curToken, curOK := stateReader.StateToken()

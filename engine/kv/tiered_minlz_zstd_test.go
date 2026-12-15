@@ -777,3 +777,112 @@ func TestTieredHotMinLZ_PinnedSnapshotBacksOffCleanly(t *testing.T) {
 		t.Fatalf("expected 100%% ZSTD after snapshot release and settle, got %+v", after)
 	}
 }
+
+func TestTieredHotMinLZ_ReopenThenCompactStorageFullUpgradesToZSTD(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	t.Setenv("TREEDB_DISABLE_BACKGROUND_STORAGE_COMPACTION", "1")
+
+	dir := t.TempDir()
+	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.PointerThreshold = 64
+
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(1): %v", err)
+	}
+	writeCompressibleTieredKeys(t, db, 0, 512)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	before := scanValueVlogCodecs(t, dir)
+	if before.minlzFiles == 0 || before.zstdFiles != 0 {
+		_ = db.Close()
+		t.Fatalf("expected hot MinLZ segments before reopen, got %+v", before)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close(1): %v", err)
+	}
+
+	// Reopen with zero new writes so all cached lanes start unopened (l.vlog == nil).
+	db2, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(2): %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+
+	if _, err := db2.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("CompactStorage(Full) after reopen: %v", err)
+	}
+	after := scanValueVlogCodecs(t, dir)
+	if after.minlzFiles != 0 || after.zstdFiles == 0 {
+		t.Fatalf("expected 0 MinLZ and >0 ZSTD after reopen+CompactStorageFull, got before=%+v after=%+v", before, after)
+	}
+	verifyCompressibleTieredKeys(t, db2, 0, 512)
+}
+
+func TestTieredHotMinLZ_ReopenThenQuietWindowUpgradesToZSTD(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
+	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "50")
+	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "50")
+	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_MIN_ACTIVE_BYTES", "1")
+	t.Setenv("TREEDB_DISABLE_BACKGROUND_STORAGE_COMPACTION", "1")
+
+	dir := t.TempDir()
+	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.PointerThreshold = 64
+
+	// Write hot MinLZ data with background loop disabled, then close.
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(1): %v", err)
+	}
+	writeCompressibleTieredKeys(t, db, 0, 512)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	before := scanValueVlogCodecs(t, dir)
+	if before.minlzFiles == 0 || before.zstdFiles != 0 {
+		_ = db.Close()
+		t.Fatalf("expected hot MinLZ segments before reopen, got %+v", before)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close(1): %v", err)
+	}
+
+	// Reopen with quiet-window maintenance enabled and zero new writes.
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
+	db2, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(2): %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+
+	deadline := time.Now().Add(15 * time.Second)
+	var after valueVlogCodecSummary
+	for time.Now().Before(deadline) {
+		after = scanValueVlogCodecs(t, dir)
+		st := db2.Stats()
+		if after.minlzFiles == 0 && after.zstdFiles > 0 &&
+			statUint64(st, "treedb.cache.vlog_generation.codec_upgrade.runs") > 0 &&
+			statUint64(st, "treedb.cache.vlog_generation.codec_upgrade.segments_sealed") > 0 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	st := db2.Stats()
+	if after.minlzFiles != 0 || after.zstdFiles == 0 {
+		t.Fatalf("expected 0 MinLZ and >0 ZSTD after reopen+quiet window, got before=%+v after=%+v runs=%s sealed=%s skip=%q",
+			before, after,
+			st["treedb.cache.vlog_generation.codec_upgrade.runs"],
+			st["treedb.cache.vlog_generation.codec_upgrade.segments_sealed"],
+			st["treedb.cache.vlog_generation.codec_upgrade.last_skip_reason"])
+	}
+	if statUint64(st, "treedb.cache.vlog_generation.codec_upgrade.runs") == 0 ||
+		statUint64(st, "treedb.cache.vlog_generation.codec_upgrade.segments_sealed") == 0 {
+		t.Fatalf("expected runs>0 and segments_sealed>0 after reopen+quiet window, got runs=%s sealed=%s",
+			st["treedb.cache.vlog_generation.codec_upgrade.runs"],
+			st["treedb.cache.vlog_generation.codec_upgrade.segments_sealed"])
+	}
+	verifyCompressibleTieredKeys(t, db2, 0, 512)
+}

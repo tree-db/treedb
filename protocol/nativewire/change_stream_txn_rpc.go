@@ -11,7 +11,6 @@ import (
 
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftcluster"
 )
 
 const (
@@ -291,7 +290,7 @@ func (s *Server) verifyClusterCollectionRoute(ctx context.Context, expectedGroup
 	}
 	target, err := router.ClusterRoute(ctx, req)
 	if err != nil {
-		return nativeErrorForRaftClusterSubmit(err)
+		return nativeErrorForClusterSubmit(err)
 	}
 	if target.GroupID == "" || target.GroupID != expectedGroupID {
 		return clusterRouteTargetProtocolError(
@@ -326,7 +325,7 @@ func (s *Server) mapClusterTxnCommitError(ctx context.Context, provider ClusterT
 	if _, ok := iwire.ErrorCodeOf(err); ok {
 		return err
 	}
-	if errors.Is(err, ErrClusterTxnSteppedDown) || errors.Is(err, raftcluster.ErrNotLeader) {
+	if errors.Is(err, ErrClusterTxnSteppedDown) || errors.Is(err, ErrClusterNotLeader) {
 		hint := clusterLeaderHint(err)
 		if hint == "" && provider != nil {
 			if ctx == nil {
@@ -341,13 +340,13 @@ func (s *Server) mapClusterTxnCommitError(ctx context.Context, provider ClusterT
 			Reason:     err.Error(),
 		})
 	}
-	if errors.Is(err, raftcluster.ErrCommitAmbiguous) {
+	if errors.Is(err, ErrClusterCommitAmbiguous) {
 		return protocolError(iwire.ErrCommitAmbiguous, "%v", err)
 	}
 	if mapped := mapTxnWatchError(err); mapped != err {
 		return mapped
 	}
-	return nativeErrorForRaftClusterSubmit(err)
+	return nativeErrorForClusterSubmit(err)
 }
 
 func (s *Server) handleTxnOrWatchCommand(ctx context.Context, state *connState, id iwire.CommandID, sections []iwire.Section) ([]byte, error) {

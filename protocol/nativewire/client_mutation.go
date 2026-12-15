@@ -37,7 +37,7 @@ func (c *Client) insertBatch(ctx context.Context, collection string, handle Coll
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var response []byte
-	if c.local == nil && c.conn != nil && c.activeCompression == CompressionNone && c.peerAdmission == nil && len(docs) >= 64 {
+	if c.local == nil && c.conn != nil && c.activeCompression == CompressionNone && len(docs) >= 64 {
 		_, response, err = c.roundTripInsertBatchVectoredLocked(ctx, collection, handle, useHandle, format, ids, docs, ack, 0, guard, false)
 	} else {
 		body, encErr := appendInsertBatchRequestBodyRefFlags(c.requestBody[:0], collection, handle, useHandle, format, ids, docs, ack, 0, guard)
@@ -77,7 +77,7 @@ func (c *Client) insertBatchNoResult(ctx context.Context, collection string, han
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.local == nil && c.conn != nil && c.activeCompression == CompressionNone && c.peerAdmission == nil && len(docs) >= 64 {
+	if c.local == nil && c.conn != nil && c.activeCompression == CompressionNone && len(docs) >= 64 {
 		_, _, err = c.roundTripInsertBatchVectoredLocked(ctx, collection, handle, useHandle, format, ids, docs, ack, iwire.CommandFlagOmitResultIDs|iwire.CommandFlagOmitResponseMeta, guard, true)
 	} else {
 		body, encErr := appendInsertBatchRequestBodyRefFlags(c.requestBody[:0], collection, handle, useHandle, format, ids, docs, ack, iwire.CommandFlagOmitResultIDs|iwire.CommandFlagOmitResponseMeta, guard)

@@ -9,11 +9,10 @@ import (
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/protocol/documentservice"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/memtable"
 	iwire "treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftcluster"
+	"treedb.dev/protocol/documentservice"
 )
 
 func TestErrorCodeForNativeSemanticUnsupported(t *testing.T) {
@@ -25,7 +24,7 @@ func TestErrorCodeForNativeSemanticUnsupported(t *testing.T) {
 		{"unsupported", backenddb.ErrNativeSemanticUnsupported, iwire.ErrUnsupportedFeature},
 		{"metadata_wrapped", metadataWrap(backenddb.ErrNativeSemanticUnsupported), iwire.ErrUnsupportedFeature},
 		{"ambiguous", errors.Join(backenddb.ErrNativeSemanticUnsupported, collections.ErrCommitAmbiguous), iwire.ErrCommitAmbiguous},
-		{"raft_ambiguous", errors.Join(backenddb.ErrNativeSemanticUnsupported, raftcluster.ErrCommitAmbiguous), iwire.ErrCommitAmbiguous},
+		{"raft_ambiguous", errors.Join(backenddb.ErrNativeSemanticUnsupported, ErrClusterCommitAmbiguous), iwire.ErrCommitAmbiguous},
 		{"recovery", errors.Join(backenddb.ErrNativeSemanticUnsupported, collections.ErrRecoveryRequired), iwire.ErrDurabilityUnavailable},
 		{"backend_recovery", errors.Join(backenddb.ErrNativeSemanticUnsupported, backenddb.ErrRecoveryRequired), iwire.ErrDurabilityUnavailable},
 		{"documentservice_recovery", &documentservice.Error{Code: documentservice.CodeRecoveryRequired, Err: backenddb.ErrNativeSemanticUnsupported}, iwire.ErrDurabilityUnavailable},
@@ -176,7 +175,7 @@ func TestErrorCodeForPrePublicationCapacityErrors(t *testing.T) {
 		},
 		{
 			name:     "cow_capacity_with_raft_commit_ambiguous",
-			err:      errors.Join(notAcceptedCOW, raftcluster.ErrCommitAmbiguous),
+			err:      errors.Join(notAcceptedCOW, ErrClusterCommitAmbiguous),
 			wantCode: iwire.ErrCommitAmbiguous,
 		},
 		{

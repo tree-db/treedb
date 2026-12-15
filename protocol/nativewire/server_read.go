@@ -9,7 +9,6 @@ import (
 
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftplacement"
 )
 
 func (s *Server) handleRead(ctx context.Context, header iwire.Header, state *connState, cmd iwire.ValidatedCommand) ([]iwire.Section, []byte, bool, error) {
@@ -241,8 +240,8 @@ func (s *Server) preflightClusterReadRoute(ctx context.Context, state *connState
 	if !routed {
 		return nil
 	}
-	if target.PlacementMode != string(raftplacement.PlacementModeTokenV1) &&
-		target.PlacementMode != string(raftplacement.PlacementModeRingV1) {
+	if target.PlacementMode != clusterPlacementModeToken &&
+		target.PlacementMode != clusterPlacementModeRing {
 		s.counters.inc("cluster_read_route.errors_total")
 		s.counters.inc("cluster_read_route.unsupported_total")
 		return protocolError(iwire.ErrReadOnly, "cluster routed _id read requires token/ring placement; got %q", target.PlacementMode)
@@ -292,7 +291,7 @@ func clusterReadRouteRequest(state *connState, cmd iwire.ValidatedCommand, limit
 	}
 	request.Shape = ClusterRouteShapeToken
 	request.TokenKnown = true
-	request.Token = raftplacement.DocumentIDTokenV1(ids[0])
+	request.Token = DocumentIDTokenV1(ids[0])
 	return request, nil
 }
 

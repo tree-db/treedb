@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	"treedb.dev/internal/commitlog"
-	"treedb.dev/internal/raftentry"
 )
 
 // ReplaceRequestV1 replaces an existing exact ID; it never inserts a missing ID.
@@ -97,7 +96,7 @@ func ValidateDeleteRequestV1(ctx context.Context, r DeleteRequestV1) error {
 	if err := validateGenerationV1(ctx, r.Generation); err != nil {
 		return err
 	}
-	if r.Version != 1 || len(r.IdempotencyKey) == 0 || len(r.IdempotencyKey) > commitlog.ColocatedVectorMutationMaxIdentityBytesV1 || string(r.IdempotencyKey) == raftentry.NoIdempotencyTokenV1 || len(r.ID) == 0 || len(r.ID) > commitlog.ColocatedVectorMutationMaxIdentityBytesV1 || !utf8.Valid(r.ID) {
+	if r.Version != 1 || len(r.IdempotencyKey) == 0 || len(r.IdempotencyKey) > commitlog.ColocatedVectorMutationMaxIdentityBytesV1 || string(r.IdempotencyKey) == NoIdempotencyTokenV1 || len(r.ID) == 0 || len(r.ID) > commitlog.ColocatedVectorMutationMaxIdentityBytesV1 || !utf8.Valid(r.ID) {
 		return invalidV1("version, generation, bounded idempotency key and valid UTF-8 stable id are required")
 	}
 	if !r.Deadline.IsZero() && !time.Now().Before(r.Deadline) {

@@ -15,7 +15,6 @@ import (
 
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftcluster"
 )
 
 type simShardState struct {
@@ -630,7 +629,7 @@ func TestNativeWireMultiShard2PCAmbiguousPhase2RetryConvergence(t *testing.T) {
 	failGroupBCommit.Store(true)
 	provider.commitHook = func(_ context.Context, _, groupID string, _ uint64) error {
 		if groupID == "group-b" && failGroupBCommit.Load() {
-			return raftcluster.ErrCommitAmbiguous
+			return ErrClusterCommitAmbiguous
 		}
 		return nil
 	}
@@ -995,7 +994,7 @@ func TestNativeWireMultiShard2PCUniqueCoordinatorTxnIDAcrossServers(t *testing.T
 			commitTxnIDs = append(commitTxnIDs, txnID)
 			mu.Unlock()
 			if failFirstGroupBCommit.Swap(false) {
-				return raftcluster.ErrCommitAmbiguous
+				return ErrClusterCommitAmbiguous
 			}
 		}
 		return nil
@@ -1326,7 +1325,7 @@ func TestNativeWireMultiShard2PCServerOwnedRecoverySurvivesClientDisconnect(t *t
 		failGroupBCommit.Store(true)
 		provider.commitHook = func(_ context.Context, _, groupID string, _ uint64) error {
 			if groupID == "group-b" && failGroupBCommit.Load() {
-				return raftcluster.ErrCommitAmbiguous
+				return ErrClusterCommitAmbiguous
 			}
 			return nil
 		}
@@ -1529,7 +1528,7 @@ func TestNativeWireMultiShard2PCBackgroundRetiredCommitEnforcesAckBarrier(t *tes
 	failGroupBCommit.Store(true)
 	base.commitHook = func(_ context.Context, _, groupID string, _ uint64) error {
 		if groupID == "group-b" && failGroupBCommit.Load() {
-			return raftcluster.ErrCommitAmbiguous
+			return ErrClusterCommitAmbiguous
 		}
 		return nil
 	}
@@ -2002,7 +2001,7 @@ func TestNativeWireMultiShardRecoveryRegistryCleanedOnServerClose(t *testing.T) 
 		failGroupBCommit.Store(true)
 		provider.commitHook = func(_ context.Context, _, groupID string, _ uint64) error {
 			if groupID == "group-b" && failGroupBCommit.Load() {
-				return raftcluster.ErrCommitAmbiguous
+				return ErrClusterCommitAmbiguous
 			}
 			return nil
 		}

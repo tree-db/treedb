@@ -12,15 +12,19 @@ import (
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/protocol/documentservice"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/memtable"
 	iwire "treedb.dev/internal/nativewire"
-	"treedb.dev/internal/raftcluster"
+	"treedb.dev/protocol/documentservice"
 )
 
 // ErrServerClosed reports that the server is closed or refusing connections.
-var ErrServerClosed = errors.New("nativewire: server is closed")
+var (
+	ErrServerClosed                = errors.New("nativewire: server is closed")
+	ErrClusterNotLeader            = errors.New("nativewire: not cluster leader")
+	ErrClusterCommitAmbiguous      = errors.New("nativewire: cluster commit ambiguous")
+	ErrClusterAdmissionUnavailable = errors.New("nativewire: cluster admission unavailable")
+)
 
 // WireError is an error response decoded from a remote native-wire peer.
 type WireError struct {
@@ -86,9 +90,6 @@ func ClusterRouteErrorMetadataOf(err error) (ClusterRouteErrorMetadata, bool) {
 			return metadata.Clone(), true
 		}
 	}
-	if route, ok := raftcluster.RouteErrorMetadataOf(err); ok {
-		return clusterRouteErrorMetadataFromRaft(route), true
-	}
 	var wireErr *WireError
 	if errors.As(err, &wireErr) {
 		if wireErr.Code != iwire.ErrReadOnly {
@@ -108,25 +109,6 @@ func ClusterRouteErrorMetadataOf(err error) (ClusterRouteErrorMetadata, bool) {
 
 func clusterRouteErrorMetadataPresent(metadata ClusterRouteErrorMetadata) bool {
 	return metadata.Class != ""
-}
-
-func clusterRouteErrorMetadataFromRaft(route raftcluster.RouteErrorMetadata) ClusterRouteErrorMetadata {
-	return ClusterRouteErrorMetadata{
-		Class:         string(route.Class),
-		Database:      route.Database,
-		Catalog:       route.Catalog,
-		Collection:    route.Collection,
-		Shape:         route.Shape,
-		GroupID:       route.GroupID,
-		Members:       append([]string(nil), route.Members...),
-		LeaderHint:    route.LeaderHint,
-		PlacementMode: route.PlacementMode,
-		RouteKey:      route.RouteKey,
-		TokenKnown:    route.TokenKnown,
-		Token:         route.Token,
-		PartitionID:   route.PartitionID,
-		LocalGroupID:  route.LocalGroupID,
-	}
 }
 
 func parseClusterRouteErrorMetadata(message string) (ClusterRouteErrorMetadata, bool) {
@@ -255,7 +237,7 @@ func errorCodeFor(err error) iwire.ErrorCode {
 		return iwire.ErrDurabilityUnavailable
 	}
 	if errors.Is(err, collections.ErrCommitAmbiguous) ||
-		errors.Is(err, raftcluster.ErrCommitAmbiguous) ||
+		errors.Is(err, ErrClusterCommitAmbiguous) ||
 		backenddb.CommitPublicationAccepted(err) {
 		return iwire.ErrCommitAmbiguous
 	}
@@ -301,11 +283,11 @@ func errorCodeFor(err error) iwire.ErrorCode {
 		return iwire.ErrDurabilityUnavailable
 	case errors.Is(err, collections.ErrCommitAmbiguous):
 		return iwire.ErrCommitAmbiguous
-	case errors.Is(err, raftcluster.ErrCommitAmbiguous):
+	case errors.Is(err, ErrClusterCommitAmbiguous):
 		return iwire.ErrCommitAmbiguous
-	case errors.Is(err, raftcluster.ErrAdmissionUnavailable):
+	case errors.Is(err, ErrClusterAdmissionUnavailable):
 		return iwire.ErrDurabilityUnavailable
-	case errors.Is(err, raftcluster.ErrNotLeader):
+	case errors.Is(err, ErrClusterNotLeader):
 		return iwire.ErrReadOnly
 	case errors.Is(err, collections.ErrRecoveryRequired):
 		return iwire.ErrDurabilityUnavailable
@@ -353,7 +335,7 @@ func retryableError(err error, code iwire.ErrorCode) bool {
 	case iwire.ErrCatalogChanged:
 		if backenddb.CommitPublicationAccepted(err) ||
 			errors.Is(err, collections.ErrCommitAmbiguous) ||
-			errors.Is(err, raftcluster.ErrCommitAmbiguous) {
+			errors.Is(err, ErrClusterCommitAmbiguous) {
 			return false
 		}
 		return errors.Is(err, collections.ErrConcurrentMutation) || errors.Is(err, backenddb.ErrConcurrentModification)

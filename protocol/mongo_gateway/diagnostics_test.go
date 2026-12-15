@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/collections"
-	"treedb.dev/internal/raftcluster"
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/collections"
+	"treedb.dev/protocol/mongo_gateway/wire"
+	treenativewire "treedb.dev/protocol/nativewire"
 )
 
 func TestDiagnosticsCommandsBoundedStandaloneShape(t *testing.T) {
@@ -125,7 +125,7 @@ func TestDiagnosticsCountsTextIndexes(t *testing.T) {
 }
 
 func TestDiagnosticsRejectRoutedBeforeLocalObservation(t *testing.T) {
-	server := newMongoRaftBridgeTestServerWithRoute(t, raftcluster.LeaderAdmission(), &mongoStaticClusterRouteProvider{})
+	server := newMongoClusterRouteTestServer(t, treenativewire.ClusterLeaderAdmission(), &mongoStaticClusterRouteProvider{})
 	// A nil catalog makes any accidental metadata read fail distinctly. Each
 	// diagnostic must return the routed-cluster fence first.
 	server.Collections = nil

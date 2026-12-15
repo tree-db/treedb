@@ -51,8 +51,8 @@
   - `TestStorageSQLMVCCSmoke` / `TestStorageSQLMVCCStress` / `TestStorageSQLMVCCRaceStress`: stateful SQL transaction lifecycle (`BEGIN`/`COMMIT`/`ROLLBACK`), RYOW, duplicate-key `ErrDocumentExists` preservation, empty-table aggregate parity, fail-closed guards (`SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT`, nested `BEGIN`, DDL-in-tx), concurrent `-race` MVCC transfers with synchronized snapshot-isolation + `ErrTxnConflict` barrier, and reopen parity across `ENGINE = row` and JSON tables.
 - **W4-2 — Cluster 2PC & Change-Stream v2 Resume-Token Chaos (`protocol/mongo_gateway/storagefuzz_cluster_2pc_changestream_test.go`, `#6671`):**
   - `TestStorageCluster2PCChangeStreamSmoke` / `TestStorageCluster2PCChangeStreamStress` / `TestStorageCluster2PCChangeStreamRaceStress`: multi-shard 2PC Phase-1/Phase-2 fault chaos (including post-effect lost-ack faults), `pendingRecovery` convergence & TTL/capacity eviction, multi-group change-stream v2 composite resume-token chaos with independent canonical ordering oracle, provider-wide failover (`ErrClusterTxnSteppedDown` / `ErrChangeStreamClosed`), and concurrent `-race` atomicity & cursor cleanup verification.
-- **W4-3 — Encrypted Multi-Node Raft + PITR Fault Chaos (`protocol/nativewire/storagefuzz_raft_pitr_enc_test.go`, `#6672`):**
-  - `TestStorageRaftEncryptedPITRSmoke` / `TestStorageRaftEncryptedPITRStress` / `TestStorageRaftEncryptedPITRRaceStress`: 3-node encrypted HashiCorp Raft failover + lagging-follower snapshot replacement proof + historical/latest encrypted PITR export/restore parity, ciphertext non-plaintext scans across `wal/`, `value_vlog/`, `leaf_vlog/`, 12 fail-closed negative controls (missing/wrong keyring, tampered WAL AEAD tag with recomputed CRC32/SHA-256, truncated WAL, corrupt base), and concurrent `-race` chaos.
+- **W4-3 — Multi-Node Consensus & PITR Fault Chaos (retired legacy HashiCorp Raft test; superseded by external `treedb-cluster` + `treedb-bench` Jepsen/Porcupine suites):**
+  - Historical single-process HashiCorp Raft chaos coverage (`storagefuzz_raft_pitr_enc_test.go`) was retired alongside legacy `internal/raft*` in Phase 0 Track 0B; encrypted PITR storage coverage remains active in `internal/storagefuzz/encryption_pitr_test.go`.
 
 ## Real Production Bugs Caught
 
@@ -100,13 +100,11 @@ TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestSto
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageMVCCStress$' ./engine/mvcc
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageSQLMVCCStress$' ./sql
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageCluster2PCChangeStreamStress$' ./protocol/mongo_gateway
-TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageRaftEncryptedPITRStress$' ./protocol/nativewire
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$' ./internal/storagefuzz
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageEncryptionStress$/^concurrent_race_chaos_stress$' ./internal/storagefuzz
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageMVCCRaceStress$' ./engine/mvcc
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageSQLMVCCRaceStress$' ./sql
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageCluster2PCChangeStreamRaceStress$' ./protocol/mongo_gateway
-TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageRaftEncryptedPITRRaceStress$' ./protocol/nativewire
 ```
 
 ### Checked-In Fuzz Corpora

@@ -62,10 +62,11 @@ func main() {
 | `treedb.dev/engine/*` | Core KV engine (`engine/kv`, `engine/db`, `engine/caching`, `engine/mvcc`, `engine/batch`, `engine/iterator`, `engine/page`) |
 | `treedb.dev/collections` | Document collections (JSON/BSON), secondary indexes, BM25 full-text, HNSW/SQ4 vectors (`collections/vectorpartition`), columnar parts, Parquet ingest |
 | `treedb.dev/sql` & `treedb.dev/query` | Pure-Go SQL parser/planner and columnar query IR |
-| `treedb.dev/objstore` | S3 / S3 Express / HTTP 206 `Range` immutable snapshot publisher & reader |
+| `treedb.dev/objstore` | S3 / S3 Express / HTTP 206 `Range` immutable snapshot publisher, CAS manifest fencing, GC & restore |
+| `treedb.dev/replication` | Consensus-agnostic `Applier`, watermark/idempotency seam, and snapshot cut export/install hooks |
 | `treedb.dev/readonly` | Lightweight read-only engine for browser & WASI WebAssembly (`GOOS=js`, `GOOS=wasip1`) |
 | `treedb.dev/protocol/*` | Wire protocol servers & gateways (`protocol/pgwire`, `protocol/nativewire`, `protocol/mongo_gateway`, `protocol/documentservice`) |
-| `treedb.dev/cmd/treedb*` | CLI (`cmd/treedb`) and server binaries (`treedb-native-server`, `treedb-pgwire`, `treedb-document-service`, `treedb-cluster-server`, `treedb-schema-advisor`) |
+| `treedb.dev/cmd/treedb*` | CLI (`cmd/treedb`) and server binaries (`treedb-native-server`, `treedb-pgwire`, `treedb-document-service`, `treedb-schema-advisor`) |
 
 ## Storage Maintenance
 

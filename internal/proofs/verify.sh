@@ -394,15 +394,36 @@ print(f"    Audited {len(audited)} exported theorems (declared={len(declared)}):
 PY
 }
 
+discover_submodule_files() {
+  local base_dir="$1"
+  if [ -d "$base_dir/TreedbProofs" ]; then
+    (cd "$base_dir" && find TreedbProofs -type f -name '*.lean' | LC_ALL=C sort)
+  fi
+}
+
+collect_axioms_for_dir() {
+  local base_dir="$1"
+  local out_file="$2"
+  local include_root="${3:-1}"
+  : > "$out_file"
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    (cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$base_dir/$rel") >> "$out_file"
+  done < <(discover_submodule_files "$base_dir")
+  if [ "$include_root" = "1" ] && [ -f "$base_dir/TreedbProofs.lean" ]; then
+    (cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$base_dir/TreedbProofs.lean") >> "$out_file"
+  fi
+}
+
 run_elaborated_env_audit() {
   local extra_code="${1:-}"
   local extra_imports=""
-  for f in "$PROOFS_DIR"/TreedbProofs/*.lean; do
-    [ -e "$f" ] || continue
-    local stem
-    stem="$(basename "$f" .lean)"
-    extra_imports+="import TreedbProofs.${stem}"$'\n'
-  done
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    local mod="${rel%.lean}"
+    mod="${mod//\//.}"
+    extra_imports+="import ${mod}"$'\n'
+  done < <(discover_submodule_files "$PROOFS_DIR")
   (cd "$PROOFS_DIR" && lake env lean --stdin <<EOF
 import Lean
 import TreedbProofs
@@ -457,18 +478,15 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 AXIOMS_OUT="$TMP_DIR/axioms.txt"
 : > "$AXIOMS_OUT"
 
-echo "==> Running Lean axiom audit across all submodules and root library"
-for f in "$PROOFS_DIR"/TreedbProofs/*.lean "$PROOFS_DIR/TreedbProofs.lean"; do
-  rel="${f#"$PROOFS_DIR"/}"
-  (cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$rel") >> "$AXIOMS_OUT"
-done
+echo "==> Running Lean axiom audit across all submodules (recursive) and root library"
+collect_axioms_for_dir "$PROOFS_DIR" "$AXIOMS_OUT" 1
 
 parse_and_check_axioms "full" "$PROOFS_DIR" "$AXIOMS_OUT" 30
 
 echo "==> Running Lean elaborated-environment audit across all discovered TreedbProofs modules"
 run_elaborated_env_audit
 
-echo "==> Running positive control: apostrophe theorem name & string literal containing 'sorry'"
+echo "==> Running positive control 1: apostrophe theorem name & string literal containing 'sorry'"
 POS_DIR="$TMP_DIR/pos_ctrl"
 mkdir -p "$POS_DIR"
 cat > "$POS_DIR/PosCtrl.lean" <<'EOF'
@@ -480,7 +498,26 @@ scan_lean_sources "$POS_DIR" >/dev/null
 POS_AXIOMS="$TMP_DIR/pos_axioms.txt"
 (cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$POS_DIR/PosCtrl.lean") > "$POS_AXIOMS"
 parse_and_check_axioms "full" "$POS_DIR" "$POS_AXIOMS" 1 >/dev/null
-echo "    Positive control passed (foo' parsed cleanly; string literal \"sorry\" ignored)"
+echo "    Positive control 1 passed (foo' parsed cleanly; string literal \"sorry\" ignored)"
+
+echo "==> Running positive control 2: nested submodule discovery & axiom collection"
+POS_NESTED_DIR="$TMP_DIR/pos_nested"
+mkdir -p "$POS_NESTED_DIR/TreedbProofs/Nested"
+cat > "$POS_NESTED_DIR/TreedbProofs.lean" <<'EOF'
+import TreedbProofs.Nested.Test
+EOF
+cat > "$POS_NESTED_DIR/TreedbProofs/Nested/Test.lean" <<'EOF'
+namespace TreeDBProofs
+theorem nested_pos_ctrl : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.nested_pos_ctrl
+EOF
+check_root_imports "$POS_NESTED_DIR" >/dev/null
+scan_lean_sources "$POS_NESTED_DIR" >/dev/null
+POS_NESTED_AXIOMS="$TMP_DIR/pos_nested_axioms.txt"
+collect_axioms_for_dir "$POS_NESTED_DIR" "$POS_NESTED_AXIOMS" 0
+parse_and_check_axioms "full" "$POS_NESTED_DIR" "$POS_NESTED_AXIOMS" 1 >/dev/null
+echo "    Positive control 2 passed (nested submodule TreedbProofs/Nested/Test.lean discovered and audited)"
 
 echo "==> Running automated negative control 1: invalid proof must fail"
 cat > "$TMP_DIR/neg_invalid.lean" <<'EOF'

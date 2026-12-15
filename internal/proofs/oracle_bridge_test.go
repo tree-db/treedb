@@ -481,7 +481,45 @@ end TreeDBProofs
 		t.Fatalf("expected contract guard to ignore theorem/#print axioms inside Lean raw string literal")
 	}
 
-	// 12. Missing or empty contracts directory must fail closed.
+	// 12. Theorem declared inside an enclosing namespace (Outer / TreeDBProofs.sample) has full
+	// name Outer.TreeDBProofs.sample and must NOT satisfy a contract expecting TreeDBProofs.sample.
+	leanNestedNS := `namespace Outer
+theorem TreeDBProofs.sample : True := trivial
+#print axioms TreeDBProofs.sample
+end Outer
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanNestedNS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nestedContract := validContract
+	nestedContract.Theorems = []string{"TreeDBProofs.sample"}
+	writeContract(nestedContract)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject TreeDBProofs.sample when declared inside namespace Outer")
+	}
+	nestedFullContract := validContract
+	nestedFullContract.Theorems = []string{"Outer.TreeDBProofs.sample"}
+	writeContract(nestedFullContract)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to accept Outer.TreeDBProofs.sample: %v", err)
+	}
+
+	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
+	unknownKeyJSON := `{
+  "domain": "sample",
+  "lean_module": "Sample",
+  "theorems": ["Outer.TreeDBProofs.sample"],
+  "go_symbols": [{"file": "internal/sample/sample.go", "symbol": "Foo.Bar"}],
+  "diff_test": [{"package": "internal/sample", "test_name": "TestSampleDiff"}]
+}`
+	if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), []byte(unknownKeyJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject unknown JSON key 'diff_test'")
+	}
+
+	// 14. Missing or empty contracts directory must fail closed.
 	if err := verifyProofContracts(root, filepath.Join(root, "does-not-exist-contracts")); err == nil {
 		t.Fatalf("expected contract guard to fail closed on missing contracts directory")
 	}

@@ -1,6 +1,7 @@
 package proofs
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -80,8 +82,14 @@ func verifyProofContracts(repoRoot, contractsDir string) error {
 			continue
 		}
 		var c ProofContract
-		if err := json.Unmarshal(raw, &c); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&c); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: invalid JSON: %v", path, err))
+			continue
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			errs = append(errs, fmt.Sprintf("%s: unexpected trailing JSON content", path))
 			continue
 		}
 		if strings.TrimSpace(c.Domain) == "" {
@@ -321,18 +329,30 @@ func collectLeanTheoremsAndAxioms(leanPath string) (declared map[string]bool, au
 				continue
 			}
 			name := m[2]
-			declared[name] = true
 			if len(nsStack) > 0 {
-				full := strings.Join(nsStack, ".") + "." + name
-				declared[full] = true
+				declared[strings.Join(nsStack, ".")+"."+name] = true
+			} else {
+				declared[name] = true
 			}
 			continue
 		}
 		if m := reLeanPrintAxioms.FindStringSubmatch(line); m != nil {
 			name := m[1]
-			audited[name] = true
-			if len(nsStack) > 0 && !strings.Contains(name, ".") {
-				audited[strings.Join(nsStack, ".")+"."+name] = true
+			matched := false
+			for k := len(nsStack); k >= 1; k-- {
+				cand := strings.Join(nsStack[:k], ".") + "." + name
+				if declared[cand] {
+					audited[cand] = true
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				if declared[name] || len(nsStack) == 0 {
+					audited[name] = true
+				} else {
+					audited[strings.Join(nsStack, ".")+"."+name] = true
+				}
 			}
 		}
 	}

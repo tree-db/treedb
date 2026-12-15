@@ -22201,6 +22201,7 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 	}
 	// The bounded private-COW path owns no full cache maintenance fence. It
 	// runs on the existing non-GC tick after foreground admission gating.
+	leafPackSkipped := false
 	if !runGC && db.privateCOWLeafPackEnabled() {
 		if db.closing.Load() || db.maintenanceActive.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() ||
 			db.coalesceDeferredVectorBuildVlogMaintenance() || db.vlogGenerationMaintenanceActive.Load() {
@@ -22208,14 +22209,15 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 		}
 		if ok, reason := db.shouldRunPeriodicPrivateCOWLeafPack(time.Now()); !ok {
 			db.observeVlogGenerationLeafPackAdmissionSkip(reason)
-			return false
-		}
-		attempted, err := db.runPrivateCOWLeafPackSlice()
-		if err != nil && db.notifyError != nil {
-			db.notifyError(fmt.Errorf("cachingdb: private COW leaf maintenance: %w", err))
-		}
-		if attempted {
-			return true
+			leafPackSkipped = true
+		} else {
+			attempted, err := db.runPrivateCOWLeafPackSlice()
+			if err != nil && db.notifyError != nil {
+				db.notifyError(fmt.Errorf("cachingdb: private COW leaf maintenance: %w", err))
+			}
+			if attempted {
+				return true
+			}
 		}
 	}
 	if !runGC && db.privateCOWValueLogCodecUpgradeEnabled() {
@@ -22234,6 +22236,9 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 				return true
 			}
 		}
+	}
+	if leafPackSkipped {
+		return false
 	}
 
 	if db.coalesceDeferredVectorBuildVlogMaintenance() {

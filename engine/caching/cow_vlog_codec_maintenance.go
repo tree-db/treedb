@@ -364,84 +364,132 @@ func (db *DB) consumeVlogGenerationRewriteBudget(bytes int64) {
 	}
 }
 
-func (db *DB) sealOneActiveMinLZValueLogLaneLocked(ctx context.Context, minActiveBytes int64) (sealed int, err error) {
-	if db == nil || db.cow == nil || ctx.Err() != nil {
-		return 0, ctx.Err()
+func firstCodecUpgradeSegment(plan backenddb.ValueLogRewritePlan) (uint32, bool) {
+	for _, seg := range plan.SelectedSegments {
+		if seg.CodecUpgradeEligible && seg.FileID != 0 {
+			return seg.FileID, true
+		}
 	}
-	if !db.cowHasNoUnflushedWritesLocked() {
-		return 0, nil
+	if plan.CodecUpgradeSegments > 0 && len(plan.SourceFileIDs) > 0 {
+		return plan.SourceFileIDs[0], true
 	}
-	trySealLane := func(l *lane) (bool, error) {
+	return 0, false
+}
+
+// findOneActiveMinLZValueLogLaneOffLock scans active ordinary value-log lanes
+// off-lock (never holding l.vlogMu across disk reads) and returns at most one
+// lane whose active segment size >= minActiveBytes contains BlockCodecMinLZ
+// frames.
+func (db *DB) findOneActiveMinLZValueLogLaneOffLock(ctx context.Context, minActiveBytes int64) (*lane, string, error) {
+	if db == nil || db.cow == nil {
+		return nil, "", nil
+	}
+	inspectLane := func(l *lane) (string, bool, error) {
 		if l == nil || db.isLeafLogAppendLane(l) {
-			return false, nil
+			return "", false, nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, ctxErr
+			return "", false, ctxErr
 		}
 		l.vlogMu.Lock()
 		path := l.vlogPath
-		if path == "" {
-			l.vlogMu.Unlock()
-			return false, nil
-		}
 		var size int64
 		if l.vlog != nil {
 			size = l.vlog.Size()
+			if size > 0 {
+				if flushErr := l.vlog.Flush(); flushErr != nil {
+					l.vlogMu.Unlock()
+					return "", false, flushErr
+				}
+				size = l.vlog.Size()
+			}
+		}
+		l.vlogMu.Unlock()
+		if path == "" {
+			return "", false, nil
 		}
 		if info, statErr := os.Stat(path); statErr == nil && info.Size() > size {
 			size = info.Size()
 		}
 		if size <= 0 || (minActiveBytes > 0 && size < minActiveBytes) {
-			l.vlogMu.Unlock()
-			return false, nil
-		}
-		if l.vlog != nil {
-			if flushErr := l.vlog.Flush(); flushErr != nil {
-				l.vlogMu.Unlock()
-				return false, flushErr
-			}
+			return "", false, nil
 		}
 		hasMinLZ, scanErr := fileHasBlockCodecFrames(ctx, path, valuelog.BlockCodecMinLZ)
-		if scanErr != nil || !hasMinLZ {
-			l.vlogMu.Unlock()
-			return false, scanErr
+		if scanErr != nil {
+			return "", false, scanErr
 		}
-		if l.vlogRetainedPath == path {
+		return path, hasMinLZ, nil
+	}
+	for i := range db.lanes {
+		path, ok, err := inspectLane(&db.lanes[i])
+		if err != nil {
+			return nil, "", err
+		}
+		if ok {
+			return &db.lanes[i], path, nil
+		}
+	}
+	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+		path, ok, err := inspectLane(l)
+		if err != nil {
+			return nil, "", err
+		}
+		if ok {
+			return l, path, nil
+		}
+	}
+	return nil, "", nil
+}
+
+// sealCandidateActiveMinLZValueLogLaneFenced rotates one previously identified
+// active MinLZ lane under the COW maintenance writer fence
+// (RunBackendMaintenanceIfCOWIdle), verifying cowHasNoUnflushedWritesLocked()
+// and l.vlogPath == candidatePath before rotating +2 and dropping retain.
+func (db *DB) sealCandidateActiveMinLZValueLogLaneFenced(ctx context.Context, l *lane, candidatePath string) (sealed bool, clean bool, err error) {
+	if db == nil || l == nil || candidatePath == "" || ctx.Err() != nil {
+		return false, false, ctx.Err()
+	}
+	clean, err = db.RunBackendMaintenanceIfCOWIdle(func() error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if db.closing.Load() {
+			return backenddb.ErrClosed
+		}
+		l.vlogMu.Lock()
+		if l.vlogPath != candidatePath {
+			l.vlogMu.Unlock()
+			return nil
+		}
+		if l.vlogRetainedPath == candidatePath {
 			l.vlogRetainedPath = ""
 		}
 		rotErr := db.rotateValueLogForCodecUpgradeMuHeld(l)
 		l.vlogMu.Unlock()
 		if rotErr != nil {
-			return false, rotErr
+			return rotErr
 		}
-		db.forgetValueLogRetain(path)
-		return true, nil
-	}
-	for i := range db.lanes {
-		didSeal, sealErr := trySealLane(&db.lanes[i])
-		if sealErr != nil {
-			return sealed, sealErr
-		}
-		if didSeal {
-			return 1, nil
-		}
-	}
-	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		didSeal, sealErr := trySealLane(l)
-		if sealErr != nil {
-			return sealed, sealErr
-		}
-		if didSeal {
-			return 1, nil
-		}
-	}
-	return 0, nil
+		db.forgetValueLogRetain(candidatePath)
+		sealed = true
+		return nil
+	})
+	return sealed, clean, err
 }
 
 // runPrivateCOWValueLogCodecUpgradeSlice executes at most one bounded,
-// foreground-preemptible MinLZ -> ZSTD value-log upgrade slice under flushMu
-// without setting maintenanceActive so concurrent COW memtable writers never
-// stall.
+// foreground-preemptible MinLZ -> ZSTD value-log upgrade slice in three
+// lock-order-safe phases (checkpointMu -> flushMu -> writeMu -> vlogMu):
+//
+//   - Phase A (microsecond seal, only when no sealed MinLZ segment exists):
+//     off-lock scan for 1 active MinLZ lane + brief RunBackendMaintenanceIfCOWIdle
+//     writer-fenced +2 rotation and retain drop.
+//   - Phase B (~40-70ms bounded rewrite, NO maintenanceActive stall):
+//     flushMu.TryLock() + ValueLogRewriteOnlineForPrivateCOW (1 segment, <=16 MiB)
+//     + COW basis adoption + durable fallback slot convergence.
+//   - Phase C (microsecond GC, only when Phase B rewrote/unreferenced a source):
+//     outside flushMu, PruneRetainedValueLogsForMaintenanceContext + writer-fenced
+//     RunBackendMaintenanceIfCOWIdle(ValueLogGC) + basis refresh so zombie MinLZ
+//     files unlink immediately without TOCTOU risk against concurrent COW writers.
 func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr error) {
 	if !db.privateCOWValueLogCodecUpgradeEnabled() || db.closing.Load() || db.maintenanceActive.Load() ||
 		db.suppressBackgroundVlogGenerationForMaintenancePhase() || db.coalesceDeferredVectorBuildVlogMaintenance() {
@@ -455,12 +503,6 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 		return false, nil
 	}
 	defer db.vlogGenerationMaintenanceActive.Store(false)
-
-	if !db.flushMu.TryLock() {
-		db.observeVlogCodecUpgradeSkip("flush_mu_busy")
-		return false, nil
-	}
-	defer db.flushMu.Unlock()
 
 	if db.closing.Load() || db.maintenanceActive.Load() || db.checkpointing.Load() ||
 		db.suppressBackgroundVlogGenerationForMaintenancePhase() || db.cowHasPendingFrozenCut() {
@@ -484,67 +526,67 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 		return false, nil
 	}
 
-	if err := db.completeCOWHandoff(); err != nil {
-		return true, err
-	}
-	if db.cow.refreshRequired.Load() {
-		return false, backenddb.ErrRecoveryRequired
-	}
 	stateReader := db.backend.(backendStateTokenReader)
-	cut := db.cow.retainCut()
-	if cut == nil {
+	initialToken, initialOK := stateReader.StateToken()
+	if !initialOK {
 		return false, backenddb.ErrClosed
-	}
-	original, live := cut.basis.snapshot.StateToken()
-	through := rootpublication.SealedPrefix{LogicalSequence: cut.basis.logicalSeq, CanonicalLSN: original.AppliedCommandLSN}
-	if releaseErr := db.cow.releaseCut(cut); releaseErr != nil {
-		return false, releaseErr
-	}
-	actual, available := stateReader.StateToken()
-	if !live || !available || !samePrivateCOWLeafLogicalBasis(original, actual) {
-		err := backenddb.ErrRootPublicationBasisMismatch
-		db.cow.refreshRequired.Store(true)
-		db.poisonNativeHandoff(err)
-		return false, err
 	}
 
 	db.vlogCodecUpgrade.attempts.Add(1)
 	db.vlogCodecUpgrade.mu.Lock()
 	db.vlogCodecUpgrade.lastAttemptAt = now
-	db.vlogCodecUpgrade.lastAttemptCommitSeq = original.CommitSeq
+	db.vlogCodecUpgrade.lastAttemptCommitSeq = initialToken.CommitSeq
 	db.vlogCodecUpgrade.mu.Unlock()
 
 	lastActivity := db.lastForegroundActivityUnixNano()
 	ctx, cancel, fgResumed := db.foregroundActivityResumeContext(lastActivity, privateCOWVlogCodecUpgradeSliceTimeout)
 	defer cancel()
 
-	prevMaintOwner := db.maintenanceOwnerGID.Swap(currentMaintenanceGoroutineID())
-	defer db.maintenanceOwnerGID.Store(prevMaintOwner)
-
 	planner := db.backend.(backendValueLogRewritePlanner)
 	rewriter := db.backend.(backendPrivateCOWValueLogRewriter)
 	gcer := db.backend.(backendValueLogGCer)
 	refresher := db.backend.(valueLogSetRefresher)
 
+	// Plan with MaxSourceSegments: 0 so higher-ranked stale ZSTD segments can
+	// never hide a live MinLZ codec-upgrade candidate and cause a premature
+	// convergence latch.
 	planOpts := func() backenddb.ValueLogRewriteOnlineOptions {
 		return backenddb.ValueLogRewriteOnlineOptions{
 			CodecUpgradeToZSTD: true,
-			MaxSourceSegments:  1,
+			MaxSourceSegments:  0,
 			ProtectedPaths:     db.valueLogInUsePaths(),
 		}
 	}
 
 	plan, planErr := planner.ValueLogRewritePlan(ctx, planOpts())
-	if planErr == nil && plan.CodecUpgradeSegments == 0 && db.cowHasNoUnflushedWritesLocked() && ctx.Err() == nil {
-		sealed, sealErr := db.sealOneActiveMinLZValueLogLaneLocked(ctx, privateCOWVlogCodecUpgradeMinActiveBytes())
-		if sealErr != nil {
-			planErr = sealErr
-		} else if sealed > 0 {
-			db.vlogCodecUpgrade.segmentsSealed.Add(uint64(sealed))
-			if refErr := refresher.RefreshValueLogSet(); refErr != nil {
-				planErr = refErr
-			} else if ctx.Err() == nil {
-				plan, planErr = planner.ValueLogRewritePlan(ctx, planOpts())
+	targetFileID, foundTarget := uint32(0), false
+	if planErr == nil {
+		targetFileID, foundTarget = firstCodecUpgradeSegment(plan)
+	}
+
+	// Phase A: if no sealed MinLZ segment exists yet, scan off-lock for at most
+	// one active MinLZ lane and seal it under a brief writer-fenced COW-idle check.
+	sealSkippedUnflushed := false
+	if planErr == nil && !foundTarget && ctx.Err() == nil {
+		candLane, candPath, scanErr := db.findOneActiveMinLZValueLogLaneOffLock(ctx, privateCOWVlogCodecUpgradeMinActiveBytes())
+		if scanErr != nil {
+			planErr = scanErr
+		} else if candLane != nil && ctx.Err() == nil {
+			sealed, clean, sealErr := db.sealCandidateActiveMinLZValueLogLaneFenced(ctx, candLane, candPath)
+			if sealErr != nil {
+				planErr = sealErr
+			} else if !clean {
+				sealSkippedUnflushed = true
+			} else if sealed {
+				db.vlogCodecUpgrade.segmentsSealed.Add(1)
+				if refErr := refresher.RefreshValueLogSet(); refErr != nil {
+					planErr = refErr
+				} else if ctx.Err() == nil {
+					plan, planErr = planner.ValueLogRewritePlan(ctx, planOpts())
+					if planErr == nil {
+						targetFileID, foundTarget = firstCodecUpgradeSegment(plan)
+					}
+				}
 			}
 		}
 	}
@@ -555,25 +597,30 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 			return true, nil
 		}
 		if errors.Is(planErr, context.Canceled) || errors.Is(planErr, context.DeadlineExceeded) {
-			db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, planErr.Error())
+			db.recordVlogCodecUpgradeBackoff(time.Now(), initialToken.CommitSeq, planErr.Error())
 			return true, nil
 		}
-		db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, planErr.Error())
+		db.recordVlogCodecUpgradeBackoff(time.Now(), initialToken.CommitSeq, planErr.Error())
 		return true, planErr
 	}
 
-	if plan.CodecUpgradeSegments == 0 || len(plan.SourceFileIDs) == 0 {
+	if !foundTarget {
 		if fgResumed.Load() {
 			db.vlogCodecUpgrade.canceledFGResume.Add(1)
 			db.observeVlogCodecUpgradeSkip("fg_resume")
 			return true, nil
 		}
 		if ctx.Err() == nil && !db.closing.Load() {
-			if !db.cowHasNoUnflushedWritesLocked() {
+			if sealSkippedUnflushed {
 				db.observeVlogCodecUpgradeSkip("unflushed_writes")
 				return true, nil
 			}
-			db.latchVlogCodecUpgradeConverged(time.Now(), original.CommitSeq)
+			curToken, curOK := stateReader.StateToken()
+			commitSeq := initialToken.CommitSeq
+			if curOK {
+				commitSeq = curToken.CommitSeq
+			}
+			db.latchVlogCodecUpgradeConverged(time.Now(), commitSeq)
 		}
 		return true, nil
 	}
@@ -591,25 +638,110 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 		}
 	}
 
-	roots, systemRoots := db.publishedLeafGenerationProtectionIDs()
-	rwOpts := backenddb.ValueLogRewriteOnlineOptions{
-		SourceFileIDs:                        plan.SourceFileIDs[:1],
-		MaxCopiedBytes:                       maxCopiedBytes,
-		BatchSize:                            privateCOWVlogCodecUpgradeBatchSize,
-		LocalityPolicy:                       backenddb.ValueLogRewriteLocalityGrouped,
-		SyncEachBatch:                        false,
-		ProtectedPaths:                       db.valueLogProtectedPaths(),
-		LeafGenerationProtectedRootIDs:       roots,
-		LeafGenerationProtectedSystemRootIDs: systemRoots,
-		ReserveRIDs:                          db.ReserveValueLogRIDs,
-	}
+	// Phase B: bounded 1-segment rewrite under flushMu.TryLock() WITHOUT
+	// maintenanceActive = true so foreground COW memtable writes never stall.
+	var (
+		stats       backenddb.ValueLogRewriteStats
+		rwErr       error
+		fbErr       error
+		adoptErr    error
+		phaseBReady bool
+		original    backenddb.StateToken
+	)
+	phaseBReady, rwErr, fbErr, adoptErr = func() (bool, error, error, error) {
+		if !db.flushMu.TryLock() {
+			db.observeVlogCodecUpgradeSkip("flush_mu_busy")
+			return false, nil, nil, nil
+		}
+		defer db.flushMu.Unlock()
 
-	stats, rwErr := rewriter.ValueLogRewriteOnlineForPrivateCOW(db.cow.txnOwner, ctx, rwOpts)
-	if stats.SourceSegmentsUnreferenced > 0 {
-		_ = db.ReconcileRetiredValueLogReader()
-		_ = refresher.RefreshValueLogSet()
+		if db.closing.Load() || db.maintenanceActive.Load() || db.checkpointing.Load() ||
+			db.suppressBackgroundVlogGenerationForMaintenancePhase() || db.cowHasPendingFrozenCut() {
+			return false, nil, nil, nil
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err(), nil, nil
+		}
+		if err := db.completeCOWHandoff(); err != nil {
+			return true, err, nil, nil
+		}
+		if db.cow.refreshRequired.Load() {
+			return false, backenddb.ErrRecoveryRequired, nil, nil
+		}
+		cut := db.cow.retainCut()
+		if cut == nil {
+			return false, backenddb.ErrClosed, nil, nil
+		}
+		var live bool
+		original, live = cut.basis.snapshot.StateToken()
+		through := rootpublication.SealedPrefix{LogicalSequence: cut.basis.logicalSeq, CanonicalLSN: original.AppliedCommandLSN}
+		if releaseErr := db.cow.releaseCut(cut); releaseErr != nil {
+			return false, releaseErr, nil, nil
+		}
+		actual, available := stateReader.StateToken()
+		if !live || !available || !samePrivateCOWLeafLogicalBasis(original, actual) {
+			err := backenddb.ErrRootPublicationBasisMismatch
+			db.cow.refreshRequired.Store(true)
+			db.poisonNativeHandoff(err)
+			return false, err, nil, nil
+		}
+
+		prevMaintOwner := db.maintenanceOwnerGID.Swap(currentMaintenanceGoroutineID())
+		defer db.maintenanceOwnerGID.Store(prevMaintOwner)
+
+		roots, systemRoots := db.publishedLeafGenerationProtectionIDs()
+		rwOpts := backenddb.ValueLogRewriteOnlineOptions{
+			SourceFileIDs:                        []uint32{targetFileID},
+			MaxCopiedBytes:                       maxCopiedBytes,
+			BatchSize:                            privateCOWVlogCodecUpgradeBatchSize,
+			LocalityPolicy:                       backenddb.ValueLogRewriteLocalityGrouped,
+			SyncEachBatch:                        false,
+			ProtectedPaths:                       db.valueLogProtectedPaths(),
+			LeafGenerationProtectedRootIDs:       roots,
+			LeafGenerationProtectedSystemRootIDs: systemRoots,
+			ReserveRIDs:                          db.ReserveValueLogRIDs,
+		}
+
+		var localRWErr error
+		stats, localRWErr = rewriter.ValueLogRewriteOnlineForPrivateCOW(db.cow.txnOwner, ctx, rwOpts)
+		if stats.SourceSegmentsUnreferenced > 0 {
+			_ = db.ReconcileRetiredValueLogReader()
+			_ = refresher.RefreshValueLogSet()
+		}
+		if localAdoptErr := db.adoptPrivateCOWValueLogBasis(original, stats.SourceSegmentsUnreferenced > 0); localAdoptErr != nil {
+			return true, localRWErr, nil, localAdoptErr
+		}
+		if localRWErr != nil {
+			return true, localRWErr, nil, nil
+		}
+
+		var localFBErr error
+		if (stats.SourceSegmentsUnreferenced > 0 || stats.ValueRecordsCopied > 0 || stats.RecordsCopied > 0) && ctx.Err() == nil && !db.closing.Load() {
+			if db.externalCommandWAL {
+				localFBErr = db.refreshCOWAutomaticCheckpointFallback(ctx, through)
+			} else {
+				_, localFBErr = db.refreshNoWALPrivateCOWLeafPackFallback(ctx, through, true)
+			}
+		}
+		return true, nil, localFBErr, nil
+	}()
+
+	if !phaseBReady {
+		if fgResumed.Load() {
+			db.vlogCodecUpgrade.canceledFGResume.Add(1)
+			db.observeVlogCodecUpgradeSkip("fg_resume")
+			return true, nil
+		}
+		if rwErr != nil {
+			if errors.Is(rwErr, context.Canceled) || errors.Is(rwErr, context.DeadlineExceeded) {
+				db.recordVlogCodecUpgradeBackoff(time.Now(), initialToken.CommitSeq, rwErr.Error())
+				return true, nil
+			}
+			return false, rwErr
+		}
+		return false, nil
 	}
-	if adoptErr := db.adoptPrivateCOWValueLogBasis(original, stats.SourceSegmentsUnreferenced > 0); adoptErr != nil {
+	if adoptErr != nil {
 		db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, adoptErr.Error())
 		return true, errors.Join(rwErr, adoptErr)
 	}
@@ -642,53 +774,40 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 		db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, rwErr.Error())
 		return true, rwErr
 	}
+	if fbErr != nil {
+		if fgResumed.Load() {
+			db.vlogCodecUpgrade.canceledFGResume.Add(1)
+			db.observeVlogCodecUpgradeSkip("fg_resume")
+			return true, nil
+		}
+		if errors.Is(fbErr, context.Canceled) || errors.Is(fbErr, context.DeadlineExceeded) {
+			db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, fbErr.Error())
+			return true, nil
+		}
+		db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, fbErr.Error())
+		return true, fbErr
+	}
 
+	// Phase C: outside flushMu, run retained prune + writer-fenced ValueLogGC
+	// under RunBackendMaintenanceIfCOWIdle (matching engine/kv/public.go:2938-2945)
+	// so unflushed COW writes can never race with segment deletion and zombie
+	// files unlink immediately when the fence finishes and drains the old basis.
 	gcDeleted := 0
+	gcPinned := false
 	if (stats.SourceSegmentsUnreferenced > 0 || stats.ValueRecordsCopied > 0 || stats.RecordsCopied > 0) && ctx.Err() == nil && !db.closing.Load() {
-		if db.externalCommandWAL {
-			if fbErr := db.refreshCOWAutomaticCheckpointFallback(ctx, through); fbErr != nil {
-				if fgResumed.Load() {
-					db.vlogCodecUpgrade.canceledFGResume.Add(1)
-					db.observeVlogCodecUpgradeSkip("fg_resume")
-					return true, nil
-				}
-				if errors.Is(fbErr, context.Canceled) || errors.Is(fbErr, context.DeadlineExceeded) {
-					db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, fbErr.Error())
-					return true, nil
-				}
-				db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, fbErr.Error())
-				return true, fbErr
-			}
-		} else {
-			if _, fbErr := db.refreshNoWALPrivateCOWLeafPackFallback(ctx, through, true); fbErr != nil {
-				if fgResumed.Load() {
-					db.vlogCodecUpgrade.canceledFGResume.Add(1)
-					db.observeVlogCodecUpgradeSkip("fg_resume")
-					return true, nil
-				}
-				if errors.Is(fbErr, context.Canceled) || errors.Is(fbErr, context.DeadlineExceeded) {
-					db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, fbErr.Error())
-					return true, nil
-				}
-				db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, fbErr.Error())
-				return true, fbErr
-			}
-		}
+		_ = db.PruneRetainedValueLogsForMaintenanceContext(ctx)
 		if ctx.Err() == nil && !db.closing.Load() {
-			if db.cowHasNoUnflushedWritesLocked() {
-				_ = db.PruneRetainedValueLogsForMaintenanceContext(ctx)
-			}
-		}
-		if ctx.Err() == nil && !db.closing.Load() {
-			gcStats, gcErr := gcer.ValueLogGC(ctx, backenddb.ValueLogGCOptions{
-				ProtectedPaths: db.valueLogProtectedPaths(),
+			var gcStats backenddb.ValueLogGCStats
+			ranGC, gcErr := db.RunBackendMaintenanceIfCOWIdle(func() error {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				var err error
+				gcStats, err = gcer.ValueLogGC(ctx, backenddb.ValueLogGCOptions{
+					ProtectedPaths: db.valueLogProtectedPaths(),
+				})
+				return err
 			})
-			_ = db.ReconcileRetiredValueLogReader()
-			_ = refresher.RefreshValueLogSet()
-			if adoptErr := db.adoptPrivateCOWValueLogBasis(original, true); adoptErr != nil {
-				db.recordVlogCodecUpgradeBackoff(time.Now(), original.CommitSeq, adoptErr.Error())
-				return true, errors.Join(gcErr, adoptErr)
-			}
 			if gcStats.SegmentsDeleted > 0 {
 				gcDeleted = gcStats.SegmentsDeleted
 				db.vlogCodecUpgrade.gcSegmentsDeleted.Add(uint64(gcStats.SegmentsDeleted))
@@ -698,6 +817,14 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 			}
 			if gcStats.BytesDeleted > 0 {
 				db.vlogCodecUpgrade.bytesReclaimed.Add(uint64(gcStats.BytesDeleted))
+			}
+			if ranGC && gcErr == nil && (gcStats.SegmentsPending > 0 || gcStats.SegmentsProtectedOther > 0) {
+				gcPinned = true
+			}
+			if !gcPinned && ranGC && gcErr == nil && targetFileID != 0 {
+				if zombieChecker, ok := db.backend.(interface{ IsValueLogSegmentTrackedZombie(uint32) bool }); ok && zombieChecker.IsValueLogSegmentTrackedZombie(targetFileID) {
+					gcPinned = true
+				}
 			}
 			if gcErr != nil {
 				if fgResumed.Load() {
@@ -725,7 +852,9 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 		db.observeVlogCodecUpgradeSkip("fg_resume")
 		return true, nil
 	}
-	if stats.ValueRecordsCopied > 0 || stats.RecordsCopied > 0 || stats.SourceSegmentsUnreferenced > 0 || gcDeleted > 0 {
+	if gcPinned {
+		db.recordVlogCodecUpgradeBackoff(time.Now(), curCommitSeq, "gc_pinned")
+	} else if stats.ValueRecordsCopied > 0 || stats.RecordsCopied > 0 || stats.SourceSegmentsUnreferenced > 0 || gcDeleted > 0 {
 		db.resetVlogCodecUpgradeBackoff(time.Now(), curCommitSeq)
 	} else {
 		db.recordVlogCodecUpgradeBackoff(time.Now(), curCommitSeq, "no_progress")

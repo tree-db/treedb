@@ -939,7 +939,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			if !coreRan {
 				coreMadeProgress = false
 			} else {
-				afterCoreReclaimable := coreDebtReclaimableBytes(coreStats.RemainingDebt)
+				afterCoreReclaimable := corePlanReclaimableBytes(coreStats)
 				var reclaimedBytes int64
 				if assessment.coreReclaimableBytes > afterCoreReclaimable {
 					reclaimedBytes = assessment.coreReclaimableBytes - afterCoreReclaimable
@@ -1092,30 +1092,55 @@ func coreStorageBytes(stats CompactStorageStats) int64 {
 	return total
 }
 
-func nonCodecUpgradeValueLogRewriteDebt(d CompactStorageDebt) (segments int, bytes int64) {
-	segments = d.ValueLogRewriteSegments
-	if d.ValueLogCodecUpgradeSegments > 0 {
-		segments -= d.ValueLogCodecUpgradeSegments
-		if segments < 0 {
-			segments = 0
+// actionableCoreValueLogRewriteDebt computes the non-pure-codec-upgrade
+// value-log rewrite segment count and stale reclaimable bytes from corePlan.
+// Pure 0%-stale MinLZ codec-upgrade segments are excluded so background
+// storage compaction does not trigger coarse Band-2 stalls during active
+// workloads, while real stale bloat in stale MinLZ segments or coexisting
+// stale ZSTD segments is always preserved.
+func actionableCoreValueLogRewriteDebt(corePlan CompactStorageStats) (segments int, bytes int64) {
+	plan := corePlan.ValueLogRewritePlan
+	if plan.SegmentsSelected > 0 || len(plan.SelectedSegments) > 0 {
+		realStaleBytes := plan.SelectedBytesStale
+		if realStaleBytes < 0 {
+			realStaleBytes = 0
 		}
-	}
-	bytes = d.ValueLogRewriteBytes
-	if d.ValueLogCodecUpgradeBytes > 0 {
-		bytes -= d.ValueLogCodecUpgradeBytes
-		if bytes < 0 {
-			bytes = 0
+		if realStaleBytes == 0 && plan.CodecUpgradeSegments > 0 && plan.SegmentsSelected == plan.CodecUpgradeSegments {
+			return 0, 0
 		}
+		if len(plan.SelectedSegments) > 0 {
+			for _, seg := range plan.SelectedSegments {
+				if seg.BytesStale > 0 || !seg.CodecUpgradeEligible {
+					segments++
+				}
+			}
+		} else {
+			segments = plan.SegmentsSelected
+			if realStaleBytes == 0 && plan.CodecUpgradeSegments > 0 {
+				segments -= plan.CodecUpgradeSegments
+				if segments < 0 {
+					segments = 0
+				}
+			}
+		}
+		return segments, realStaleBytes
 	}
-	return segments, bytes
+	d := corePlan.RemainingDebt
+	if d.ValueLogCodecUpgradeSegments > 0 &&
+		d.ValueLogRewriteSegments == d.ValueLogCodecUpgradeSegments &&
+		(d.ValueLogRewriteBytes == 0 || d.ValueLogRewriteBytes == d.ValueLogCodecUpgradeBytes) {
+		return 0, 0
+	}
+	return d.ValueLogRewriteSegments, d.ValueLogRewriteBytes
 }
 
-func coreDebtReclaimableBytes(d CompactStorageDebt) int64 {
+func corePlanReclaimableBytes(corePlan CompactStorageStats) int64 {
 	var total int64
-	_, vlogRewriteBytes := nonCodecUpgradeValueLogRewriteDebt(d)
+	_, vlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
 	if vlogRewriteBytes > 0 {
 		total = saturatingAddInt64(total, vlogRewriteBytes)
 	}
+	d := corePlan.RemainingDebt
 	if d.ValueLogGCBytes > 0 {
 		total = saturatingAddInt64(total, d.ValueLogGCBytes)
 	}
@@ -1126,6 +1151,10 @@ func coreDebtReclaimableBytes(d CompactStorageDebt) int64 {
 		total = saturatingAddInt64(total, d.LeafGCBytes)
 	}
 	return total
+}
+
+func coreDebtReclaimableBytes(d CompactStorageDebt) int64 {
+	return corePlanReclaimableBytes(CompactStorageStats{RemainingDebt: d})
 }
 
 func compactStoragePhaseUnsupported(phases []treedbdb.CompactStoragePhaseStats, name string) bool {
@@ -1157,7 +1186,7 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 		runtime.GOOS != "windows" &&
 		!compactStoragePhaseUnsupported(corePlan.Phases, "index-vacuum")
 
-	coreReclaimable := coreDebtReclaimableBytes(corePlan.RemainingDebt)
+	coreReclaimable := corePlanReclaimableBytes(corePlan)
 	hookReclaimable := hookPlan.ReclaimableBytes
 	if hookReclaimable < 0 {
 		hookReclaimable = 0
@@ -1173,8 +1202,8 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 		bloatRatio = float64(totalBytes) / float64(denom)
 	}
 
-	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := nonCodecUpgradeValueLogRewriteDebt(corePlan.RemainingDebt)
-	coreActionable := hasActionableBackgroundStorageDebt(corePlan.RemainingDebt) &&
+	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
+	coreActionable := hasActionableBackgroundStorageDebtForPlan(corePlan) &&
 		(!corePlan.RemainingDebt.IndexVacuumRequired || indexVacuumActionable ||
 			nonCodecVlogRewriteSegments > 0 ||
 			nonCodecVlogRewriteBytes > 0 ||
@@ -1269,8 +1298,9 @@ func isBenignBackgroundStorageCompactionError(err error) bool {
 	return strings.Contains(err.Error(), "requires two recoverable durable slots")
 }
 
-func hasActionableBackgroundStorageDebt(d CompactStorageDebt) bool {
-	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := nonCodecUpgradeValueLogRewriteDebt(d)
+func hasActionableBackgroundStorageDebtForPlan(corePlan CompactStorageStats) bool {
+	d := corePlan.RemainingDebt
+	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
 	if nonCodecVlogRewriteSegments > 0 ||
 		nonCodecVlogRewriteBytes > 0 ||
 		d.ValueLogGCSegments > 0 ||
@@ -1284,6 +1314,10 @@ func hasActionableBackgroundStorageDebt(d CompactStorageDebt) bool {
 	// Online index vacuum is unsupported on Windows; avoid invoking
 	// CompactStorage in a no-op loop when only index vacuum debt is present.
 	return d.IndexVacuumRequired && runtime.GOOS != "windows"
+}
+
+func hasActionableBackgroundStorageDebt(d CompactStorageDebt) bool {
+	return hasActionableBackgroundStorageDebtForPlan(CompactStorageStats{RemainingDebt: d})
 }
 
 func compactStorageDidWork(stats CompactStorageStats) bool {

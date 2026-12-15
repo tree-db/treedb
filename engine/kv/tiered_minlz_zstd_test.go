@@ -503,21 +503,37 @@ func TestTieredHotMinLZ_CompactStorageFullVsQuick(t *testing.T) {
 }
 
 func TestTieredHotMinLZ_BgStorageMaintainIgnoresPureCodecUpgradeDebt(t *testing.T) {
-	// Pure MinLZ codec-upgrade debt must NOT classify as Band 1/2 or coreActionable.
-	corePlan := CompactStorageStats{
+	// 1. Pure 100%-live MinLZ codec-upgrade debt (0 stale bytes) must NOT classify
+	// as Band 1/2 or coreActionable.
+	pureMinLZPlan := CompactStorageStats{
 		Before: []CompactStorageUsage{
 			{Name: "value_vlog", Bytes: 256 << 20},
 		},
+		ValueLogRewritePlan: treedbdb.ValueLogRewritePlan{
+			SegmentsTotal:        4,
+			SegmentsSelected:     4,
+			SelectedBytesTotal:   256 << 20,
+			SelectedBytesLive:    256 << 20,
+			SelectedBytesStale:   0,
+			CodecUpgradeSegments: 4,
+			CodecUpgradeBytes:    256 << 20,
+			SelectedSegments: []treedbdb.ValueLogRewritePlanSegment{
+				{FileID: 1, BytesTotal: 64 << 20, BytesLive: 64 << 20, BytesStale: 0, CodecUpgradeEligible: true},
+				{FileID: 2, BytesTotal: 64 << 20, BytesLive: 64 << 20, BytesStale: 0, CodecUpgradeEligible: true},
+				{FileID: 3, BytesTotal: 64 << 20, BytesLive: 64 << 20, BytesStale: 0, CodecUpgradeEligible: true},
+				{FileID: 4, BytesTotal: 64 << 20, BytesLive: 64 << 20, BytesStale: 0, CodecUpgradeEligible: true},
+			},
+		},
 		RemainingDebt: CompactStorageDebt{
 			ValueLogRewriteSegments:      4,
-			ValueLogRewriteBytes:         256 << 20,
+			ValueLogRewriteBytes:         0,
 			ValueLogCodecUpgradeSegments: 4,
 			ValueLogCodecUpgradeBytes:    256 << 20,
 		},
 	}
-	assessment := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{})
+	assessment := assessBgStorageDebt(pureMinLZPlan, treedbdb.CollectionMaintenancePlan{})
 	if assessment.band != bgStorageBandConverged {
-		t.Fatalf("expected Band 0 (converged) for pure MinLZ codec-upgrade debt, got band=%d ratio=%.3f reclaimable=%d",
+		t.Fatalf("expected Band 0 (converged) for pure 100%%-live MinLZ codec-upgrade debt, got band=%d ratio=%.3f reclaimable=%d",
 			assessment.band, assessment.bloatRatio, assessment.reclaimableBytes)
 	}
 	if assessment.coreActionable {
@@ -527,25 +543,159 @@ func TestTieredHotMinLZ_BgStorageMaintainIgnoresPureCodecUpgradeDebt(t *testing.
 		t.Fatalf("expected coreReclaimableBytes == 0, got %d", assessment.coreReclaimableBytes)
 	}
 
-	// Mixed debt (stale bytes + codec-upgrade bytes) still tracks the real stale bytes.
-	mixedPlan := CompactStorageStats{
+	// 2. >50%-stale MinLZ segments MUST preserve real stale bloat (Band 2 actionable).
+	staleMinLZPlan := CompactStorageStats{
 		Before: []CompactStorageUsage{
-			{Name: "value_vlog", Bytes: 300 << 20},
+			{Name: "value_vlog", Bytes: 256 << 20},
+		},
+		ValueLogRewritePlan: treedbdb.ValueLogRewritePlan{
+			SegmentsTotal:        4,
+			SegmentsSelected:     4,
+			SelectedBytesTotal:   256 << 20,
+			SelectedBytesLive:    100 << 20,
+			SelectedBytesStale:   156 << 20,
+			CodecUpgradeSegments: 4,
+			CodecUpgradeBytes:    256 << 20,
+			SelectedSegments: []treedbdb.ValueLogRewritePlanSegment{
+				{FileID: 1, BytesTotal: 64 << 20, BytesLive: 25 << 20, BytesStale: 39 << 20, CodecUpgradeEligible: true},
+				{FileID: 2, BytesTotal: 64 << 20, BytesLive: 25 << 20, BytesStale: 39 << 20, CodecUpgradeEligible: true},
+				{FileID: 3, BytesTotal: 64 << 20, BytesLive: 25 << 20, BytesStale: 39 << 20, CodecUpgradeEligible: true},
+				{FileID: 4, BytesTotal: 64 << 20, BytesLive: 25 << 20, BytesStale: 39 << 20, CodecUpgradeEligible: true},
+			},
 		},
 		RemainingDebt: CompactStorageDebt{
-			ValueLogRewriteSegments:      5,
-			ValueLogRewriteBytes:         200 << 20,
+			ValueLogRewriteSegments:      4,
+			ValueLogRewriteBytes:         156 << 20,
+			ValueLogCodecUpgradeSegments: 4,
+			ValueLogCodecUpgradeBytes:    256 << 20,
+		},
+	}
+	staleMinLZ := assessBgStorageDebt(staleMinLZPlan, treedbdb.CollectionMaintenancePlan{})
+	if staleMinLZ.coreReclaimableBytes != 156<<20 {
+		t.Fatalf("expected stale MinLZ coreReclaimableBytes == 156 MiB, got %d", staleMinLZ.coreReclaimableBytes)
+	}
+	if !staleMinLZ.coreActionable || staleMinLZ.band != bgStorageBandBloated {
+		t.Fatalf("expected >50%%-stale MinLZ to be actionable Band 2, got actionable=%v band=%d", staleMinLZ.coreActionable, staleMinLZ.band)
+	}
+
+	// 3. Mixed stale ZSTD + 100%-live MinLZ segments MUST preserve stale ZSTD bloat!
+	// Even when ValueLogCodecUpgradeBytes (160 MiB) > SelectedBytesStale (140 MiB),
+	// subtracting full-segment codec bytes from stale bytes must never erase ZSTD bloat.
+	mixedPlan := CompactStorageStats{
+		Before: []CompactStorageUsage{
+			{Name: "value_vlog", Bytes: 360 << 20},
+		},
+		ValueLogRewritePlan: treedbdb.ValueLogRewritePlan{
+			SegmentsTotal:        5,
+			SegmentsSelected:     4,
+			SelectedBytesTotal:   360 << 20,
+			SelectedBytesLive:    220 << 20,
+			SelectedBytesStale:   140 << 20,
+			CodecUpgradeSegments: 2,
+			CodecUpgradeBytes:    160 << 20,
+			SelectedSegments: []treedbdb.ValueLogRewritePlanSegment{
+				{FileID: 1, BytesTotal: 100 << 20, BytesLive: 30 << 20, BytesStale: 70 << 20, CodecUpgradeEligible: false},
+				{FileID: 2, BytesTotal: 100 << 20, BytesLive: 30 << 20, BytesStale: 70 << 20, CodecUpgradeEligible: false},
+				{FileID: 3, BytesTotal: 80 << 20, BytesLive: 80 << 20, BytesStale: 0, CodecUpgradeEligible: true},
+				{FileID: 4, BytesTotal: 80 << 20, BytesLive: 80 << 20, BytesStale: 0, CodecUpgradeEligible: true},
+			},
+		},
+		RemainingDebt: CompactStorageDebt{
+			ValueLogRewriteSegments:      4,
+			ValueLogRewriteBytes:         140 << 20,
 			ValueLogCodecUpgradeSegments: 2,
-			ValueLogCodecUpgradeBytes:    50 << 20,
+			ValueLogCodecUpgradeBytes:    160 << 20,
 		},
 	}
 	mixed := assessBgStorageDebt(mixedPlan, treedbdb.CollectionMaintenancePlan{})
-	if mixed.coreReclaimableBytes != 150<<20 {
-		t.Fatalf("expected mixed coreReclaimableBytes == 150 MiB, got %d", mixed.coreReclaimableBytes)
+	if mixed.coreReclaimableBytes != 140<<20 {
+		t.Fatalf("expected mixed coreReclaimableBytes == 140 MiB, got %d", mixed.coreReclaimableBytes)
 	}
 	if !mixed.coreActionable || mixed.band != bgStorageBandBloated {
-		t.Fatalf("expected mixed debt to remain actionable Band 2, got actionable=%v band=%d", mixed.coreActionable, mixed.band)
+		t.Fatalf("expected mixed stale ZSTD + live MinLZ to remain actionable Band 2, got actionable=%v band=%d", mixed.coreActionable, mixed.band)
 	}
+}
+
+func TestTieredHotMinLZ_MixedStaleZSTDAndLiveMinLZDoesNotPrematurelyConverge(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
+	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "100")
+	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "50")
+	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_MIN_ACTIVE_BYTES", "1")
+	t.Setenv("TREEDB_DISABLE_BACKGROUND_STORAGE_COMPACTION", "1")
+
+	dir := t.TempDir()
+	// Phase 1: create ZSTD segments, then delete >60% of their keys so a sealed
+	// ZSTD segment has high stale ratio (ranked ahead of 0%-stale MinLZ!).
+	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.PointerThreshold = 64
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = false
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(ZSTD): %v", err)
+	}
+	writeCompressibleTieredKeys(t, db, 0, 400)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(1): %v", err)
+	}
+	// Delete 75% of the ZSTD keys so the sealed ZSTD segments are heavily stale.
+	b := db.NewBatch()
+	for i := 0; i < 300; i++ {
+		if err := b.Delete([]byte(fmt.Sprintf("k-%08d", i))); err != nil {
+			_ = b.Close()
+			t.Fatalf("Delete(%d): %v", i, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		_ = b.Close()
+		t.Fatalf("Write(deletes): %v", err)
+	}
+	_ = b.Close()
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(2): %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close(1): %v", err)
+	}
+
+	// Phase 2: reopen with HotBlockCodecMinLZ=true, write 100%-live MinLZ keys,
+	// checkpoint, and verify quiet background maintenance still discovers and
+	// upgrades the 100%-live MinLZ segments despite the higher-ranked stale ZSTD
+	// segments in the plan!
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = true
+	db2, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(MinLZ): %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+
+	writeCompressibleTieredKeys(t, db2, 1000, 256)
+	if err := db2.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(3): %v", err)
+	}
+
+	before := scanValueVlogCodecs(t, dir)
+	if before.minlzFiles == 0 || before.zstdFiles == 0 {
+		t.Fatalf("expected mixed ZSTD + MinLZ segments before quiet upgrade, got %+v", before)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	var after valueVlogCodecSummary
+	for time.Now().Before(deadline) {
+		after = scanValueVlogCodecs(t, dir)
+		if after.minlzFiles == 0 && after.zstdFiles > 0 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if after.minlzFiles != 0 || after.zstdFiles == 0 {
+		st := db2.Stats()
+		t.Fatalf("expected 100%% ZSTD even with coexisting stale ZSTD segments, got before=%+v after=%+v skip=%q runs=%s",
+			before, after,
+			st["treedb.cache.vlog_generation.codec_upgrade.last_skip_reason"],
+			st["treedb.cache.vlog_generation.codec_upgrade.runs"])
+	}
+	verifyCompressibleTieredKeys(t, db2, 300, 100)
+	verifyCompressibleTieredKeys(t, db2, 1000, 256)
 }
 
 func TestTieredHotMinLZ_PinnedSnapshotBacksOffCleanly(t *testing.T) {
@@ -575,17 +725,26 @@ func TestTieredHotMinLZ_PinnedSnapshotBacksOffCleanly(t *testing.T) {
 		t.Fatalf("AcquireSnapshot returned nil")
 	}
 
-	// Wait for upgrade rewrite to run; old MinLZ file remains pinned by snap.
+	// Wait for upgrade rewrite to run and backoff to engage because snap pins
+	// the retired MinLZ segment from unlinking.
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		if statUint64(db.Stats(), "treedb.cache.vlog_generation.codec_upgrade.runs") > 0 {
+		st := db.Stats()
+		if statUint64(st, "treedb.cache.vlog_generation.codec_upgrade.runs") > 0 &&
+			statUint64(st, "treedb.cache.vlog_generation.codec_upgrade.backoff_streak") > 0 {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if statUint64(db.Stats(), "treedb.cache.vlog_generation.codec_upgrade.runs") == 0 {
+	stPinned := db.Stats()
+	if statUint64(stPinned, "treedb.cache.vlog_generation.codec_upgrade.runs") == 0 {
 		_ = snap.Close()
 		t.Fatalf("expected codec_upgrade.runs > 0")
+	}
+	if statUint64(stPinned, "treedb.cache.vlog_generation.codec_upgrade.backoff_streak") == 0 {
+		_ = snap.Close()
+		t.Fatalf("expected codec_upgrade.backoff_streak > 0 while snapshot pins retired MinLZ segment, got skip=%q",
+			stPinned["treedb.cache.vlog_generation.codec_upgrade.last_skip_reason"])
 	}
 
 	// Snapshot must still read 100% intact data.

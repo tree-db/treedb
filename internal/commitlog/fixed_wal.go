@@ -766,10 +766,6 @@ func initializeFixedWALWithParentSync(file **os.File, capacity int64, parent *os
 }
 
 func initializeFixedWALWithParentSyncAndStoreID(file **os.File, capacity int64, parent *os.File, syncParent bool, storeID uint64) (*fixedWAL, error) {
-	return initializeFixedWALWithOptions(file, capacity, parent, syncParent, storeID, false)
-}
-
-func initializeFixedWALWithOptions(file **os.File, capacity int64, parent *os.File, syncParent bool, storeID uint64, fastPrealloc bool) (*fixedWAL, error) {
 	if !FixedWALCreationSupported() {
 		return nil, rootpublication.ErrNamespacePersistenceUnsupported
 	}
@@ -837,12 +833,7 @@ func initializeFixedWALWithOptions(file **os.File, capacity int64, parent *os.Fi
 	if err = durabilitycut.EmitStableNamespace(durabilitycut.NamespaceCreate, durabilitycut.ResourceCommandWAL, parent.Name(), "", private.Name(), parent, private, "", privateName); err != nil {
 		return nil, err
 	}
-	var state *fixedWAL
-	if fastPrealloc {
-		state, err = writePreallocatedFixedWALCancelableWithStoreID(private, capacity, storeID, nil)
-	} else {
-		state, err = writeInitializedFixedWALCancelableWithStoreID(private, capacity, storeID, nil)
-	}
+	state, err := writeInitializedFixedWALCancelableWithStoreID(private, capacity, storeID, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -964,32 +955,6 @@ func writeInitializedFixedWALCancelableWithStoreID(file *os.File, capacity int64
 	state.tailZeroed = true
 	state.syncedPhysical = fixedWALHeaderSize
 	return state, nil
-}
-
-// writePreallocatedFixedWALCancelableWithStoreID initializes a brand-new
-// relaxed fixed-WAL container using OS block preallocation (F_PREALLOCATE +
-// ftruncate on Darwin, fallocate on Linux) followed by an 8 KiB TDBWAL4 header
-// and initial stop-witness write + fsync. On filesystems that do not support
-// preallocation (or when durabilitycut observation is enabled), it falls back
-// to the full zero-fill writeInitializedFixedWALCancelableWithStoreID path.
-func writePreallocatedFixedWALCancelableWithStoreID(file *os.File, capacity int64, storeID uint64, cancelled func() bool) (*fixedWAL, error) {
-	capacity, err := fixedWALCapacity(capacity)
-	if err != nil {
-		return nil, err
-	}
-	if cancelled != nil && cancelled() {
-		return nil, errFixedWALAheadCancelled
-	}
-	if !durabilitycut.Enabled() {
-		ok, err := preallocateFixedWALFile(file, capacity)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			return writeRecycledFixedWALCancelableWithStoreID(file, capacity, storeID, cancelled)
-		}
-	}
-	return writeInitializedFixedWALCancelableWithStoreID(file, capacity, storeID, cancelled)
 }
 
 // writeRecycledFixedWAL re-initializes an already-allocated recycled fixed-WAL
@@ -2236,8 +2201,7 @@ func (w *Writer) prepareFixedSuccessorAheadWithParentSync(file **os.File, parent
 			state, err = publishFixedWALReplacementWithParentSync(file, parent, ahead.file, ahead.name, ahead.state, syncParent)
 		} else {
 			initStart := time.Now()
-			fastPrealloc := w.fixedRelaxedRotation || w.allowFixedOnAPFS
-			state, err = initializeFixedWALWithOptions(file, plan.capacity, parent, syncParent, w.storeID, fastPrealloc)
+			state, err = initializeFixedWALWithParentSyncAndStoreID(file, plan.capacity, parent, syncParent, w.storeID)
 			w.fixedRotation.observeSyncReserve(plan.capacity, time.Since(initStart))
 		}
 		if err != nil {

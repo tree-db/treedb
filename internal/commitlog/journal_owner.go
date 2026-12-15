@@ -325,8 +325,6 @@ type CommandJournal struct {
 	fixedAheadGeneration        uint64
 	fixedAheadErr               error
 	bulkStreamSmallPointStreak  int
-	sawRelaxedAppend            bool
-	sawDurableAppend            bool
 	pendingCheckpointReserveSeq uint64
 	syncPins                    int
 	syncCond                    *sync.Cond
@@ -800,14 +798,6 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 	activeBytes := j.writer.ActiveBytes()
 	if err := j.writer.commandBufferError(); err != nil {
 		return err
-	}
-	if relaxed {
-		j.sawRelaxedAppend = true
-	} else {
-		j.sawDurableAppend = true
-		if j.fixedAhead != nil && j.fixedAhead.fastPrealloc && !j.writer.allowFixedOnAPFS {
-			j.cancelFixedWALAheadLocked()
-		}
 	}
 
 	physicalFits := j.writer.fixedFitsAppend(total)

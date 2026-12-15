@@ -2253,6 +2253,10 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, err
 	}
 	stopScanning := false
+	var seenGroupedSourceFrames map[groupedRecordKey]struct{}
+	if maxCopiedBytes > 0 {
+		seenGroupedSourceFrames = make(map[groupedRecordKey]struct{})
+	}
 	scanRoot := func(root maintenanceRoot, collectionState *collectionRewriteRootState) error {
 		if root.rootID == 0 {
 			return nil
@@ -2292,14 +2296,33 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			unsafeKey := it.UnsafeKey()
 			sourceBytes := int64(0)
 			if maxCopiedBytes > 0 {
-				recordLen, err := db.valueLogRecordLengthForRewrite(oldPtr)
-				if err != nil {
-					return err
-				}
-				sourceBytes = int64(recordLen)
-				if selectedSourceBytes > 0 && selectedSourceBytes+sourceBytes > maxCopiedBytes {
-					stopScanning = true
-					break
+				if page.ValuePtrIsGrouped(oldPtr) {
+					gk, gkErr := groupedRecordKeyForPtr(oldPtr)
+					if gkErr != nil {
+						return gkErr
+					}
+					if _, seen := seenGroupedSourceFrames[gk]; !seen {
+						recordLen, err := db.valueLogRecordLengthForRewrite(oldPtr)
+						if err != nil {
+							return err
+						}
+						sourceBytes = int64(recordLen)
+						if selectedSourceBytes > 0 && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+							stopScanning = true
+							break
+						}
+						seenGroupedSourceFrames[gk] = struct{}{}
+					}
+				} else {
+					recordLen, err := db.valueLogRecordLengthForRewrite(oldPtr)
+					if err != nil {
+						return err
+					}
+					sourceBytes = int64(recordLen)
+					if selectedSourceBytes > 0 && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+						stopScanning = true
+						break
+					}
 				}
 			}
 			keyStart := len(candidateKeyArena)

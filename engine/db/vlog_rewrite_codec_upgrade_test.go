@@ -1025,3 +1025,72 @@ func TestSelectRewriteSourceSegments_ZeroStaleCodecUpgradeTotalOrder(t *testing.
 		}
 	}
 }
+
+func TestValueLogRewriteOnline_MaxCopiedBytesDeduplicatesGroupedFrames(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			Compression:      ValueLogCompressionBlock,
+			BlockCodec:       ValueLogBlockZSTD,
+			PointerThreshold: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Write 512 compressible records into grouped MinLZ frames in one segment
+	// (K=128 per frame -> ~4 frames total, ~10-20 KiB on disk). Without
+	// grouped-frame deduplication, charging full frame length per sub-record
+	// overcounts by 128x and stops far before rewriting the whole segment.
+	const n = 512
+	keys := make([][]byte, n)
+	vals := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		keys[i] = []byte(fmt.Sprintf("grp-key-%06d", i))
+		vals[i] = makeCompressibleValue(i, 1024)
+	}
+	minlzID, minlzPath, ptrs := writeCustomValueLogSegment(t, dir, 0, 1, valuelog.BlockCodecMinLZ, true, 1, vals)
+	_, _, activePtrs := writeCustomValueLogSegment(t, dir, 0, 3, valuelog.BlockCodecZSTD, true, 10000, [][]byte{makeCompressibleValue(999, 1024)})
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if err := d.publishValueLogSetNoRefresh(); err != nil {
+		t.Fatalf("publishValueLogSetNoRefresh: %v", err)
+	}
+	commitPointersToDB(t, d, keys, ptrs)
+	commitPointersToDB(t, d, [][]byte{[]byte("grp-active")}, activePtrs)
+
+	info, err := os.Stat(minlzPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", minlzPath, err)
+	}
+	// Budget comfortably larger than the on-disk segment (~2x) but far smaller
+	// than 128x the frame sizes, so deduplication must complete in 1 pass.
+	budget := info.Size() * 4
+	if budget < 64<<10 {
+		budget = 64 << 10
+	}
+	stats, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs:  []uint32{minlzID},
+		MaxCopiedBytes: budget,
+		BatchSize:      128,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied != n {
+		t.Fatalf("RecordsCopied=%d, want %d (grouped frames overcounted against MaxCopiedBytes=%d, segSize=%d)",
+			stats.RecordsCopied, n, budget, info.Size())
+	}
+	if stats.SourceSegmentsUnreferenced != 1 {
+		t.Fatalf("SourceSegmentsUnreferenced=%d, want 1", stats.SourceSegmentsUnreferenced)
+	}
+	if stats.SourceBytesProcessed > info.Size() {
+		t.Fatalf("SourceBytesProcessed=%d exceeds on-disk segment size %d (grouped frame overcount)",
+			stats.SourceBytesProcessed, info.Size())
+	}
+}

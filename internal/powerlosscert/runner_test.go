@@ -1,12 +1,16 @@
 package powerlosscert
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"treedb.dev/internal/commitlog"
 )
 
 func TestResolveRunnerPathsRequiresOutputDisjointFromRepository(t *testing.T) {
@@ -549,7 +553,7 @@ func TestReadExactCertificationInputsIgnoresMutableWorktreeAfterCheckout(t *test
 	if string(inputs.contractsData) != string(contractsData) || string(inputs.ledgerData) != string(ledgerData) {
 		t.Fatal("mutable worktree certification input entered exact-SHA inputs")
 	}
-	expected, err := ResolveWitnessContracts(committedContracts, inputs.walContainer.Container == "fixed")
+	expected, err := ResolveWitnessContractsForContainers(committedContracts, inputs.walContainer.Container == "fixed", inputs.relaxedWALContainer.Container == "fixed")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,5 +765,336 @@ func TestBuildChildManifestFreezesNormalizedRecoveryDirectory(t *testing.T) {
 				t.Fatalf("ExpectedRecoveryDir=%q want=%q", got, expected.want)
 			}
 		})
+	}
+}
+
+func TestRunContinuousRejectsSkippedWitnessAndStaleTreeDBPackage(t *testing.T) {
+	inv := testRiskInventory()
+	for _, validPkg := range []string{"./engine/kv", "./engine/db", "./internal/powerlosscert"} {
+		plan := testRunPlan()
+		plan.Cases[0].Package = validPkg
+		if err := validateRunCase(inv, plan.Cases[0]); err != nil {
+			t.Fatalf("validateRunCase rejected canonical package %q: %v", validPkg, err)
+		}
+	}
+	for _, badPkg := range []string{"./TreeDB", "./TreeDB/db", "/engine/kv", "./engine/../kv", "./engine//kv", "engine/kv", ""} {
+		plan := testRunPlan()
+		plan.Cases[0].Package = badPkg
+		if err := validateRunCase(inv, plan.Cases[0]); err == nil || !strings.Contains(err.Error(), "unsupported package") {
+			t.Fatalf("validateRunCase accepted invalid package %q: err=%v", badPkg, err)
+		}
+	}
+
+	skipErr := verifyTestCaseStdout("TestSkippedWitness", "=== RUN   TestSkippedWitness\n--- SKIP: TestSkippedWitness (0.00s)\nPASS\n")
+	if !errors.Is(skipErr, ErrWitnessSkipped) {
+		t.Fatalf("expected ErrWitnessSkipped, got %v", skipErr)
+	}
+	missingPassErr := verifyTestCaseStdout("TestMissingPass", "PASS\n")
+	if !errors.Is(missingPassErr, ErrWitnessFailed) {
+		t.Fatalf("expected ErrWitnessFailed when PASS line missing, got %v", missingPassErr)
+	}
+	if err := verifyTestCaseStdout("TestRealWitness", "=== RUN   TestRealWitness\n--- PASS: TestRealWitness (0.01s)\nPASS\n"); err != nil {
+		t.Fatalf("verifyTestCaseStdout rejected valid PASS output: %v", err)
+	}
+
+	// Continuous Go resolution preserves caller PATH/GOROOT while legacy resolveGoBinary stays strict.
+	t.Setenv("GOROOT", "/nonexistent-goroot-allowed-in-continuous-resolution")
+	if _, err := resolveContinuousGoBinary("go"); err != nil {
+		t.Fatalf("resolveContinuousGoBinary failed with inherited GOROOT: %v", err)
+	}
+
+	_, err := RunContinuous(ContinuousConfig{RepoRoot: t.TempDir(), Subset: "unknown-subset"})
+	if err == nil || !strings.Contains(err.Error(), "unsupported continuous subset") {
+		t.Fatalf("RunContinuous invalid subset err=%v", err)
+	}
+}
+
+func TestRunContinuousRejectsNonEmptyAndSymlinkedOutputDir(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("non-empty-output-dir", func(t *testing.T) {
+		outDir := t.TempDir()
+		sentinel := filepath.Join(outDir, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("preserve"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := RunContinuous(ContinuousConfig{
+			RepoRoot:     repoRoot,
+			Subset:       "smoke",
+			OutputDir:    outDir,
+			KeepEvidence: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not empty") {
+			t.Fatalf("expected non-empty output root error, got %v", err)
+		}
+		got, readErr := os.ReadFile(sentinel)
+		if readErr != nil || string(got) != "preserve" {
+			t.Fatalf("sentinel file modified or deleted: got=%q err=%v", string(got), readErr)
+		}
+	})
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	t.Run("symlinked-output-dir", func(t *testing.T) {
+		targetDir := filepath.Join(t.TempDir(), "target")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sentinel := filepath.Join(targetDir, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("preserve"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(t.TempDir(), "link-out")
+		if err := os.Symlink(targetDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		_, err := RunContinuous(ContinuousConfig{
+			RepoRoot:     repoRoot,
+			Subset:       "smoke",
+			OutputDir:    linkDir,
+			KeepEvidence: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "real directory") {
+			t.Fatalf("expected symlinked output root error, got %v", err)
+		}
+		got, readErr := os.ReadFile(sentinel)
+		if readErr != nil || string(got) != "preserve" {
+			t.Fatalf("target sentinel file modified or deleted: got=%q err=%v", string(got), readErr)
+		}
+	})
+}
+
+func TestExactCertificationWALContainerForProfileSplit(t *testing.T) {
+	durableStream := commitlog.WriterBufferStats{Container: "stream"}
+	relaxedFixed := commitlog.WriterBufferStats{Container: "fixed"}
+	if got := walContainerForProfile("command_wal_durable", durableStream, relaxedFixed); got != "stream" {
+		t.Fatalf("durable container=%q want stream", got)
+	}
+	if got := walContainerForProfile("command_wal_relaxed", durableStream, relaxedFixed); got != "fixed" {
+		t.Fatalf("relaxed container=%q want fixed", got)
+	}
+	if got := walContainerForProfile("no_wal_fast", durableStream, relaxedFixed); got != "stream" {
+		t.Fatalf("no_wal_fast container=%q want stream", got)
+	}
+
+	data, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_witness_contracts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contracts, err := ParseWitnessContracts(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := ResolveWitnessContractsForContainers(contracts, durableStream.Container == "fixed", relaxedFixed.Container == "fixed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cuts := make(map[string]string, len(resolved.Cases))
+	for _, c := range resolved.Cases {
+		cuts[c.ID] = c.CutID
+	}
+	if !strings.HasSuffix(cuts["grouped-rotation-external-closure"], "/002") {
+		t.Fatalf("APFS durable case cut=%q want /002", cuts["grouped-rotation-external-closure"])
+	}
+	if !strings.HasSuffix(cuts["empty-sync-rotated-wal"], "/005") {
+		t.Fatalf("APFS relaxed case cut=%q want /005", cuts["empty-sync-rotated-wal"])
+	}
+}
+
+func TestContinuousTimeoutArgAndWALContainerSummaryAndTempCleanupOnFailure(t *testing.T) {
+	if got := continuousTestTimeoutArg(1900 * time.Millisecond); got != "-test.timeout=1.9s" {
+		t.Fatalf("continuousTestTimeoutArg(1900ms)=%q want -test.timeout=1.9s", got)
+	}
+	if got := continuousTestTimeoutArg(500 * time.Millisecond); got != "-test.timeout=500ms" {
+		t.Fatalf("continuousTestTimeoutArg(500ms)=%q want -test.timeout=500ms", got)
+	}
+
+	mixed := ContinuousResult{WALContainer: "stream", RelaxedWALContainer: "fixed"}
+	if got := mixed.WALContainerSummary(); got != "durable=stream,relaxed=fixed" {
+		t.Fatalf("mixed WALContainerSummary=%q want durable=stream,relaxed=fixed", got)
+	}
+	uniform := ContinuousResult{WALContainer: "fixed", RelaxedWALContainer: "fixed"}
+	if got := uniform.WALContainerSummary(); got != "fixed" {
+		t.Fatalf("uniform WALContainerSummary=%q want fixed", got)
+	}
+
+	mdPath := filepath.Join(t.TempDir(), "summary.md")
+	mixed.Cases = []ContinuousCaseResult{{ID: "empty-sync-rotated-wal", Package: "./engine/kv", Profile: "command_wal_relaxed", WALContainer: "fixed", Status: "passed"}}
+	if err := writeContinuousSummaryMD(mdPath, mixed); err != nil {
+		t.Fatal(err)
+	}
+	mdBytes, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mdBytes), "durable=stream,relaxed=fixed") || !strings.Contains(string(mdBytes), "| `fixed` |") {
+		t.Fatalf("summary.md did not report mixed WAL containers:\n%s", string(mdBytes))
+	}
+
+	// Failed RunContinuous with empty OutputDir and KeepEvidence=false must clean up its temp workdir.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedTmp := t.TempDir()
+	t.Setenv("TMPDIR", isolatedTmp)
+	if runtime.GOOS == "windows" {
+		t.Setenv("TEMP", isolatedTmp)
+		t.Setenv("TMP", isolatedTmp)
+	}
+	// Use a failing fake go binary so RunContinuous creates its temp workdir and fails during build.
+	if runtime.GOOS != "windows" {
+		fakeGo := filepath.Join(t.TempDir(), "fake-go")
+		if err := os.WriteFile(fakeGo, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, runErr := RunContinuous(ContinuousConfig{
+			RepoRoot:     repoRoot,
+			Subset:       "smoke",
+			KeepEvidence: false,
+			GoBinary:     fakeGo,
+		})
+		if runErr == nil {
+			t.Fatal("expected RunContinuous to fail with fake go binary")
+		}
+		entries, readErr := os.ReadDir(isolatedTmp)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "treedb-powerloss-continuous-") {
+				t.Fatalf("failed RunContinuous leaked temp workdir %q", entry.Name())
+			}
+		}
+
+		// Explicitly supplied OutputDir with KeepEvidence=false must also clean up
+		// runner-created subdirs (binaries, evidence, inputs) on failure while
+		// preserving the caller-owned OutputDir and allowing a clean retry.
+		explicitOut := filepath.Join(t.TempDir(), "explicit-out")
+		if err := os.MkdirAll(explicitOut, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, runErr = RunContinuous(ContinuousConfig{
+			RepoRoot:     repoRoot,
+			Subset:       "smoke",
+			OutputDir:    explicitOut,
+			KeepEvidence: false,
+			GoBinary:     fakeGo,
+		})
+		if runErr == nil {
+			t.Fatal("expected RunContinuous with explicit OutputDir to fail with fake go binary")
+		}
+		if _, statErr := os.Stat(explicitOut); statErr != nil {
+			t.Fatalf("caller-owned OutputDir was removed: %v", statErr)
+		}
+		outEntries, readErr := os.ReadDir(explicitOut)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if len(outEntries) != 0 {
+			t.Fatalf("explicit OutputDir with KeepEvidence=false retained %d entries after failure: %v", len(outEntries), outEntries)
+		}
+		// Retry on the same OutputDir must not be rejected by requireEmptyOutputRoot.
+		if err := requireEmptyOutputRoot(explicitOut); err != nil {
+			t.Fatalf("explicit OutputDir not reusable after KeepEvidence=false cleanup: %v", err)
+		}
+	}
+}
+
+func TestValidateContinuousSummaryPathsRejectsOverlapsAndConflicts(t *testing.T) {
+	workDir := t.TempDir()
+	for _, sub := range []string{"binaries", "evidence", "inputs"} {
+		if err := os.MkdirAll(filepath.Join(workDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realWorkDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid distinct summary paths directly under workDir are accepted.
+	gotJSON, gotMD, err := validateContinuousSummaryPaths(workDir, realWorkDir, filepath.Join(workDir, "summary.json"), filepath.Join(workDir, "summary.md"), true)
+	if err != nil {
+		t.Fatalf("valid summary paths rejected: %v", err)
+	}
+	if gotJSON != filepath.Join(realWorkDir, "summary.json") || gotMD != filepath.Join(realWorkDir, "summary.md") {
+		t.Fatalf("resolved summary paths=(%q,%q) want under %q", gotJSON, gotMD, realWorkDir)
+	}
+
+	// Identical JSON and MD paths are rejected.
+	samePath := filepath.Join(workDir, "summary.out")
+	if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, samePath, samePath, false); err == nil || !strings.Contains(err.Error(), "same path") {
+		t.Fatalf("identical summary paths err=%v", err)
+	}
+
+	// Summary paths inside binaries/, evidence/, or inputs/ are rejected.
+	for _, sub := range []string{"binaries", "evidence", "inputs"} {
+		badJSON := filepath.Join(workDir, sub, "summary.json")
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, badJSON, "", true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+			t.Fatalf("summary-json in %s err=%v", sub, err)
+		}
+		badMD := filepath.Join(workDir, sub, "case", "operation_trace.json")
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, "", badMD, true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+			t.Fatalf("summary-md in %s err=%v", sub, err)
+		}
+	}
+
+	// SummaryMDPath conflicting with pinned continuous_summary.json when KeepEvidence=true is rejected.
+	if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, "", filepath.Join(workDir, "continuous_summary.json"), true); err == nil || !strings.Contains(err.Error(), "continuous_summary.json") {
+		t.Fatalf("summary-md colliding with continuous_summary.json err=%v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		linkToEvidence := filepath.Join(t.TempDir(), "ev-link")
+		if err := os.Symlink(filepath.Join(workDir, "evidence"), linkToEvidence); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, filepath.Join(linkToEvidence, "summary.json"), "", true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+			t.Fatalf("symlinked summary-json into evidence err=%v", err)
+		}
+		// Symlink-plus-".." path attempting to escape into continuous_summary.json or evidence/.
+		symlinkDotDot := linkToEvidence + "/../continuous_summary.json"
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, "", symlinkDotDot, true); err == nil || !strings.Contains(err.Error(), `".."`) {
+			t.Fatalf("symlink-plus-dotdot summary-md err=%v", err)
+		}
+		danglingMD := filepath.Join(t.TempDir(), "dangling-summary.md")
+		if err := os.Symlink(filepath.Join(workDir, "continuous_summary.json"), danglingMD); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, "", danglingMD, true); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("dangling symlink summary-md to continuous_summary.json err=%v", err)
+		}
+	}
+
+	// Rejected summary path in RunContinuous must leave caller's empty OutputDir untouched.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanOut := filepath.Join(t.TempDir(), "clean-out")
+	if err := os.MkdirAll(cleanOut, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err = RunContinuous(ContinuousConfig{
+		RepoRoot:      repoRoot,
+		Subset:        "smoke",
+		OutputDir:     cleanOut,
+		KeepEvidence:  true,
+		SummaryMDPath: filepath.Join(cleanOut, "evidence", "summary.md"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+		t.Fatalf("expected overlapping summary-md rejection in RunContinuous, got err=%v", err)
+	}
+	entries, readErr := os.ReadDir(cleanOut)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("rejected summary path dirtied empty OutputDir with %d entries: %v", len(entries), entries)
 	}
 }

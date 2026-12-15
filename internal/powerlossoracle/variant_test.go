@@ -159,7 +159,7 @@ func TestCounterexampleLedgerFailsClosedOnDisappearanceAndCoverageDrift(t *testi
 	variant := requireVariantFamily(t, variants, VariantTargetMetaOnly)
 	entry := CounterexampleLedgerEntry{
 		ID:                "known-meta-dependency-hole",
-		Replay:            ReplaySpec{Package: "./TreeDB", TestName: "TestWitness", CutID: variant.CutID, VariantID: variant.ID, Seed: variant.Seed},
+		Replay:            ReplaySpec{Package: "./engine/kv", TestName: "TestWitness", CutID: variant.CutID, VariantID: variant.ID, Seed: variant.Seed},
 		Invariant:         InvariantIncompleteRecoverableRoot,
 		ProducerOperation: "DB.Checkpoint",
 		CutID:             variant.CutID,

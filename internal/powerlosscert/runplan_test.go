@@ -122,7 +122,7 @@ func testRunPlan() RunPlan {
 		MaxBundleBytes:         1 << 30,
 		Cases: []RunCase{{
 			ID:                     "case-a",
-			Package:                "./TreeDB",
+			Package:                "./engine/kv",
 			TestName:               "TestPowerLossOracleCounterexampleNewMetaMissingClosure",
 			Profile:                witness.Profile,
 			Acknowledgement:        witness.Acknowledgement,

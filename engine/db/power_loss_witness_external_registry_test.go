@@ -20,8 +20,8 @@ func TestPowerLossExternalCounterexampleWitnessRegistryAnchor(t *testing.T) {
 	}
 	for _, witness := range powerlossoracle.CounterexampleWitnesses {
 		if witness.ID == id {
-			if witness.Package != "./TreeDB/db" || witness.TestName != testName {
-				t.Fatalf("stale-build registry witness=(%s,%s) want=(./TreeDB/db,%s)", witness.Package, witness.TestName, testName)
+			if witness.Package != "./engine/db" || witness.TestName != testName {
+				t.Fatalf("stale-build registry witness=(%s,%s) want=(./engine/db,%s)", witness.Package, witness.TestName, testName)
 			}
 			return
 		}
@@ -39,7 +39,7 @@ func TestPowerLossExternalCapsuleCounterexampleWitnessRegistryAnchorV6(t *testin
 	}
 	for _, witness := range powerlossoracle.CounterexampleWitnesses {
 		if witness.ID == id {
-			if witness.Package != "./TreeDB/db" || witness.TestName != testName {
+			if witness.Package != "./engine/db" || witness.TestName != testName {
 				t.Fatalf("capsule registry witness=%+v", witness)
 			}
 			return

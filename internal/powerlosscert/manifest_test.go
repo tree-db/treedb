@@ -379,7 +379,7 @@ func testChildManifest(witnessID string) ChildManifest {
 			ObservedEventCount: 2,
 			Command: TestCommand{
 				BinaryPath: "bin/TreeDB.test",
-				Package:    "./TreeDB",
+				Package:    "./engine/kv",
 				TestName:   "TestPowerLossOracleCounterexampleNewMetaMissingClosure",
 				Args:       []string{"-test.run", "^TestPowerLossOracleCounterexampleNewMetaMissingClosure$", "-test.v"},
 				Env: map[string]string{

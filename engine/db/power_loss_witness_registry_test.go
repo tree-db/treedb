@@ -22,13 +22,13 @@ type powerLossWitnessTestKey struct {
 }
 
 var powerLossCounterexampleWitnessAnchors = map[powerLossWitnessTestKey]func(*testing.T){
-	{pkg: "./TreeDB/db", testName: powerLossWitnessPageReuseTest}: TestPowerLossOracleCounterexampleRecoverablePageReuse,
+	{pkg: "./engine/db", testName: powerLossWitnessPageReuseTest}: TestPowerLossOracleCounterexampleRecoverablePageReuse,
 }
 
 func TestPowerLossCounterexampleWitnessRegistryAnchors(t *testing.T) {
 	registered := make(map[powerLossWitnessTestKey]bool)
 	for _, witness := range powerlossoracle.CounterexampleWitnesses {
-		if witness.Package == "./TreeDB/db" {
+		if witness.Package == "./engine/db" {
 			if witness.TestName == powerLossWitnessStaleBuildTest || witness.TestName == "TestPowerLossCertificationStaleBuildBasePrimaryCapsulePublicReopenV6" {
 				// Anchored by the external db_test registry, which can name the
 				// package-external certification function directly.
@@ -38,10 +38,10 @@ func TestPowerLossCounterexampleWitnessRegistryAnchors(t *testing.T) {
 		}
 	}
 	if len(registered) == 0 {
-		t.Fatal("./TreeDB/db owns no registered counterexample witnesses")
+		t.Fatal("./engine/db owns no registered counterexample witnesses")
 	}
 	if len(registered) != len(powerLossCounterexampleWitnessAnchors) {
-		t.Fatalf("./TreeDB/db registered witness set size=%d, compile-time anchor set size=%d", len(registered), len(powerLossCounterexampleWitnessAnchors))
+		t.Fatalf("./engine/db registered witness set size=%d, compile-time anchor set size=%d", len(registered), len(powerLossCounterexampleWitnessAnchors))
 	}
 	for key := range registered {
 		if powerLossCounterexampleWitnessAnchors[key] == nil {

@@ -3,7 +3,6 @@ package powerlosscert
 import (
 	"fmt"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -186,8 +185,7 @@ func validateRunCase(inventory RiskInventory, runCase RunCase) error {
 	if !caseIDPattern.MatchString(runCase.ID) {
 		return fmt.Errorf("%s has unsafe id", prefix)
 	}
-	cleanPackage := filepath.ToSlash(filepath.Clean(filepath.FromSlash(runCase.Package)))
-	if !strings.HasPrefix(runCase.Package, "./TreeDB") || cleanPackage != strings.TrimPrefix(runCase.Package, "./") || strings.Contains(cleanPackage, "..") {
+	if !isValidRunCasePackage(runCase.Package) {
 		return fmt.Errorf("%s has unsupported package %q", prefix, runCase.Package)
 	}
 	if !testNamePattern.MatchString(runCase.TestName) {
@@ -285,4 +283,18 @@ func validateRunCase(inventory RiskInventory, runCase RunCase) error {
 		return err
 	}
 	return validateWitnessInventory(inventory, "run-plan", witness)
+}
+
+func isValidRunCasePackage(pkg string) bool {
+	if pkg == "" || strings.Contains(pkg, `\`) || strings.HasPrefix(pkg, "/") || strings.Contains(pkg, "..") {
+		return false
+	}
+	if !strings.HasPrefix(pkg, "./") {
+		return false
+	}
+	trimmed := strings.TrimPrefix(pkg, "./")
+	if trimmed == "" || path.Clean(trimmed) != trimmed {
+		return false
+	}
+	return strings.HasPrefix(trimmed, "engine/") || strings.HasPrefix(trimmed, "internal/")
 }

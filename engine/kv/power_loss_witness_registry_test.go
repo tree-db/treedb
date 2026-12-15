@@ -25,10 +25,10 @@ type powerLossWitnessTestKey struct {
 }
 
 var powerLossCounterexampleWitnessAnchors = map[powerLossWitnessTestKey]func(*testing.T){
-	{pkg: "./TreeDB", testName: powerLossWitnessNewMetaTest}:    TestPowerLossOracleCounterexampleNewMetaMissingClosure,
-	{pkg: "./TreeDB", testName: powerLossWitnessNamespaceTest}:  TestPowerLossOracleAdversarialNewFileNamespaceMismatch,
-	{pkg: "./TreeDB", testName: powerLossWitnessRelaxedRIDTest}: TestPowerLossOracleCounterexampleRelaxedCommandFrameMissingRID,
-	{pkg: "./TreeDB", testName: powerLossWitnessChunkedTest}:    TestPowerLossOracleCounterexampleChunkedSyncIntermediateRoot,
+	{pkg: "./engine/kv", testName: powerLossWitnessNewMetaTest}:    TestPowerLossOracleCounterexampleNewMetaMissingClosure,
+	{pkg: "./engine/kv", testName: powerLossWitnessNamespaceTest}:  TestPowerLossOracleAdversarialNewFileNamespaceMismatch,
+	{pkg: "./engine/kv", testName: powerLossWitnessRelaxedRIDTest}: TestPowerLossOracleCounterexampleRelaxedCommandFrameMissingRID,
+	{pkg: "./engine/kv", testName: powerLossWitnessChunkedTest}:    TestPowerLossOracleCounterexampleChunkedSyncIntermediateRoot,
 }
 
 func TestPowerLossCounterexampleWitnessRegistryAnchors(t *testing.T) {
@@ -40,19 +40,19 @@ func TestPowerLossCounterexampleWitnessRegistryAnchors(t *testing.T) {
 		}
 		seenIDs[witness.ID] = true
 		switch witness.Package {
-		case "./TreeDB":
+		case "./engine/kv":
 			registered[powerLossWitnessTestKey{pkg: witness.Package, testName: witness.TestName}] = true
-		case "./TreeDB/db":
+		case "./engine/db":
 			// Anchored by the owning package's separate registry test.
 		default:
 			t.Fatalf("witness %q has unknown package owner %q", witness.ID, witness.Package)
 		}
 	}
 	if len(registered) == 0 {
-		t.Fatal("./TreeDB owns no registered counterexample witnesses")
+		t.Fatal("./engine/kv owns no registered counterexample witnesses")
 	}
 	if len(registered) != len(powerLossCounterexampleWitnessAnchors) {
-		t.Fatalf("./TreeDB registered witness set size=%d, compile-time anchor set size=%d", len(registered), len(powerLossCounterexampleWitnessAnchors))
+		t.Fatalf("./engine/kv registered witness set size=%d, compile-time anchor set size=%d", len(registered), len(powerLossCounterexampleWitnessAnchors))
 	}
 	for key := range registered {
 		if powerLossCounterexampleWitnessAnchors[key] == nil {

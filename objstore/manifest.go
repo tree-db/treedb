@@ -1099,20 +1099,23 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 	}
 
 	// Keep the immutable versioned manifest bytes unchanged for idempotency,
-	// while preserving the monotonic GCGeneration on the pointer manifest so
-	// republishing an older snapshot after GC can never reset GCGeneration back
-	// to 0 and resurrect a stale pre-GC ETag.
+	// while strictly incrementing GCGeneration on every conditional pointer
+	// update so rollbacks (e.g. A -> B -> A) never restore a previous
+	// content-derived ETag and never permit stale CAS ABA reuse.
 	pointerJSON := versionedJSON
-	if expected != "" && curGCGen > manifest.GCGeneration {
+	if expected != "" {
+		nextGen := curGCGen + 1
+		if manifest.GCGeneration >= nextGen {
+			nextGen = manifest.GCGeneration + 1
+		}
 		ptrManifest := *manifest
-		ptrManifest.GCGeneration = curGCGen
+		ptrManifest.GCGeneration = nextGen
 		pointerJSON, err = marshalManifestJSON(&ptrManifest)
 		if err != nil {
 			return "", err
 		}
 	}
 
-	createdVersioned := false
 	versionedKey := joinPrefixKey(prefix, "snapshots", manifest.SnapshotID, DefaultManifestFileName)
 	if _, err := backend.PutIfAbsent(ctx, versionedKey, versionedJSON, "application/json"); err != nil {
 		if !errors.Is(err, ErrPreconditionFailed) {
@@ -1128,8 +1131,6 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		if !bytes.Equal(existing, versionedJSON) {
 			return "", fmt.Errorf("%w: versioned manifest %q already exists with different content", ErrPreconditionFailed, versionedKey)
 		}
-	} else {
-		createdVersioned = true
 	}
 
 	if expected == "" {
@@ -1138,29 +1139,6 @@ func PublishManifestConditional(ctx context.Context, backend ConditionalBackend,
 		newETag, err = backend.PutIfMatch(ctx, pointerKey, pointerJSON, "application/json", expected)
 	}
 	if err != nil {
-		// If we newly created the versioned manifest and the atomic pointer
-		// update lost a CAS race (e.g., a stale rollback attempting to
-		// resurrect a GC-deleted snapshot), best-effort delete the newly
-		// created versioned manifest unless the live pointer now references
-		// the same SnapshotID.
-		if createdVersioned && errors.Is(err, ErrPreconditionFailed) {
-			if db, ok := authAny.(DeleteBackend); ok {
-				safeToDelete := true
-				if hasGetter {
-					if curRaw, gErr := getter.Get(ctx, pointerKey); gErr == nil {
-						var curPtr SnapshotManifest
-						if json.Unmarshal(curRaw, &curPtr) == nil && curPtr.SnapshotID == manifest.SnapshotID {
-							safeToDelete = false
-						}
-					} else if !errors.Is(gErr, ErrNotFound) {
-						safeToDelete = false
-					}
-				}
-				if safeToDelete {
-					_ = db.Delete(ctx, versionedKey)
-				}
-			}
-		}
 		return "", fmt.Errorf("objstore: publish pointer manifest %q: %w", pointerKey, err)
 	}
 	return newETag, nil

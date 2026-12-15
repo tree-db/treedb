@@ -3,9 +3,7 @@
 package objstore
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -14,11 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-)
-
-const (
-	fsCASLockHeartbeatInterval = 10 * time.Second
-	fsCASLockStaleAfter        = 60 * time.Second
 )
 
 func isNotDirError(err error) bool {
@@ -49,12 +42,6 @@ func openRegularNoBlock(full string) (*os.File, os.FileInfo, error) {
 	return f, finfo, nil
 }
 
-func newFSLockToken() []byte {
-	var rnd [16]byte
-	_, _ = rand.Read(rnd[:])
-	return []byte(fmt.Sprintf("%d:%s\n", os.Getpid(), hex.EncodeToString(rnd[:])))
-}
-
 func sanitizeLockBaseName(base string) string {
 	var b strings.Builder
 	b.Grow(len(base))
@@ -83,13 +70,13 @@ func fsSiblingLockPath(canonRoot string) string {
 	return filepath.Join(parent, "."+base+"-objstore-cas-"+hex.EncodeToString(sum[:8])+".lock")
 }
 
-// acquireFSProcessLock provides a pure-stdlib ownership-verified sibling
-// lockfile in filepath.Dir(canonRoot) with periodic heartbeat renewal for
-// platforms lacking syscall.Flock. Storing the lockfile as a sibling outside
-// FSBackend.Root keeps the object namespace clean while avoiding shared /tmp.
+// acquireFSProcessLock provides a pure-stdlib exclusive sibling lockfile in
+// filepath.Dir(canonRoot) via O_CREATE|O_EXCL for platforms lacking
+// syscall.Flock. Contenders wait with bounded backoff until the owner removes
+// the lockfile or ctx is canceled; it never unlinks another holder's lockfile
+// based on age.
 func acquireFSProcessLock(ctx context.Context, canonRoot string) (func(), error) {
 	lockPath := fsSiblingLockPath(canonRoot)
-	token := newFSLockToken()
 	backoff := time.Millisecond
 
 	for {
@@ -100,52 +87,16 @@ func acquireFSProcessLock(ctx context.Context, canonRoot string) (func(), error)
 		}
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
-			_, writeErr := f.Write(token)
-			closeErr := f.Close()
-			if writeErr != nil || closeErr != nil {
+			if closeErr := f.Close(); closeErr != nil {
 				_ = os.Remove(lockPath)
-				return nil, fmt.Errorf("objstore: write FSBackend lock %q: %w", lockPath, errors.Join(writeErr, closeErr))
+				return nil, fmt.Errorf("objstore: close FSBackend lock %q: %w", lockPath, closeErr)
 			}
-
-			stopCh := make(chan struct{})
-			doneCh := make(chan struct{})
-			go func() {
-				defer close(doneCh)
-				ticker := time.NewTicker(fsCASLockHeartbeatInterval)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-stopCh:
-						return
-					case now := <-ticker.C:
-						if cur, rErr := os.ReadFile(lockPath); rErr == nil && bytes.Equal(cur, token) {
-							_ = os.Chtimes(lockPath, now, now)
-						}
-					}
-				}
-			}()
-
 			return func() {
-				close(stopCh)
-				<-doneCh
-				if cur, rErr := os.ReadFile(lockPath); rErr == nil && bytes.Equal(cur, token) {
-					_ = os.Remove(lockPath)
-				}
+				_ = os.Remove(lockPath)
 			}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("objstore: acquire FSBackend lock %q: %w", lockPath, err)
-		}
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > fsCASLockStaleAfter {
-			if staleBody, rErr := os.ReadFile(lockPath); rErr == nil {
-				if info2, s2Err := os.Stat(lockPath); s2Err == nil && info2.ModTime().Equal(info.ModTime()) {
-					if curBody, r2Err := os.ReadFile(lockPath); r2Err == nil && bytes.Equal(staleBody, curBody) {
-						if rmErr := os.Remove(lockPath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
-							continue
-						}
-					}
-				}
-			}
 		}
 		if ctx == nil {
 			time.Sleep(backoff)

@@ -216,7 +216,11 @@ func (b *HTTPBackend) putBytes(ctx context.Context, key string, data []byte, con
 
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
-		return normalizeETag(resp.Header.Get("ETag")), nil
+		etag := normalizeETag(resp.Header.Get("ETag"))
+		if condHeader != "" && etag == "" {
+			return "", fmt.Errorf("objstore: conditional PUT %q (%s: %s) committed (status %d) without returning an ETag", key, condHeader, condValue, resp.StatusCode)
+		}
+		return etag, nil
 	case http.StatusPreconditionFailed:
 		if condHeader != "" {
 			return "", fmt.Errorf("%w: PUT %q (%s: %s) status %d", ErrPreconditionFailed, key, condHeader, condValue, resp.StatusCode)
@@ -285,6 +289,10 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 	}
 	presetHash := strings.TrimSpace(req.Header.Get("X-Amz-Content-Sha256"))
 
+	var (
+		advanceSeeker io.Seeker
+		advanceTo     int64
+	)
 	if size == 0 {
 		req.Body = http.NoBody
 		req.ContentLength = 0
@@ -293,50 +301,45 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 		}
 	} else {
 		configured := false
-		// When r supports io.ReaderAt (e.g. *os.File on a regular file,
-		// *bytes.Reader, *strings.Reader, *io.SectionReader), build independent
-		// SectionReaders per attempt so concurrent retries (such as S3 Express
-		// 403 session refresh) never rewind/race with an in-flight attempt.
-		if ra, ok := r.(io.ReaderAt); ok {
-			baseOff := int64(0)
-			usable := true
-			if s, isSeeker := r.(io.Seeker); isSeeker {
-				pos, seekErr := s.Seek(0, io.SeekCurrent)
-				if seekErr != nil {
-					// e.g. pipe/socket *os.File: fall through to streaming path.
-					usable = false
-				} else {
-					baseOff = pos
-				}
-			}
-			if usable {
-				if presetHash == "" {
-					if size <= maxStreamingSeekHashBytes {
-						h := sha256.New()
-						n, copyErr := io.Copy(h, io.NewSectionReader(ra, baseOff, size))
-						if copyErr != nil {
-							return "", copyErr
+		// When r supports BOTH io.ReaderAt and io.Seeker (e.g. *os.File on a
+		// regular file, *bytes.Reader, *strings.Reader, *io.SectionReader),
+		// build independent SectionReaders per attempt so concurrent retries
+		// (such as S3 Express 403 session refresh) never race with an in-flight
+		// transport read loop, and advance the seeker cursor to baseOff+size on
+		// success so consecutive PutReader calls match FSBackend/MemoryBackend.
+		if ra, okRA := r.(io.ReaderAt); okRA {
+			if s, okSeek := r.(io.Seeker); okSeek {
+				if baseOff, seekErr := s.Seek(0, io.SeekCurrent); seekErr == nil {
+					if presetHash == "" {
+						if size <= maxStreamingSeekHashBytes {
+							h := sha256.New()
+							n, copyErr := io.Copy(h, io.NewSectionReader(ra, baseOff, size))
+							if copyErr != nil {
+								return "", copyErr
+							}
+							if n != size {
+								return "", fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
+							}
+							req.Header.Set("X-Amz-Content-Sha256", hex.EncodeToString(h.Sum(nil)))
+						} else {
+							req.Header.Set("X-Amz-Content-Sha256", unsignedPayloadSHA256)
 						}
-						if n != size {
-							return "", fmt.Errorf("objstore: PutReader short read for %q: got %d bytes, want %d", key, n, size)
-						}
-						req.Header.Set("X-Amz-Content-Sha256", hex.EncodeToString(h.Sum(nil)))
-					} else {
-						req.Header.Set("X-Amz-Content-Sha256", unsignedPayloadSHA256)
 					}
+					newSectionBody := func() io.ReadCloser {
+						return io.NopCloser(&exactSizeReader{
+							r:         io.NewSectionReader(ra, baseOff, size),
+							remaining: size,
+						})
+					}
+					req.Body = newSectionBody()
+					req.ContentLength = size
+					req.GetBody = func() (io.ReadCloser, error) {
+						return newSectionBody(), nil
+					}
+					advanceSeeker = s
+					advanceTo = baseOff + size
+					configured = true
 				}
-				newSectionBody := func() io.ReadCloser {
-					return io.NopCloser(&exactSizeReader{
-						r:         io.NewSectionReader(ra, baseOff, size),
-						remaining: size,
-					})
-				}
-				req.Body = newSectionBody()
-				req.ContentLength = size
-				req.GetBody = func() (io.ReadCloser, error) {
-					return newSectionBody(), nil
-				}
-				configured = true
 			}
 		}
 		if !configured {
@@ -393,6 +396,11 @@ func (b *HTTPBackend) PutReader(ctx context.Context, key string, r io.Reader, si
 	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+		if advanceSeeker != nil {
+			if _, seekErr := advanceSeeker.Seek(advanceTo, io.SeekStart); seekErr != nil {
+				return "", fmt.Errorf("objstore: advance PutReader cursor for %q: %w", key, seekErr)
+			}
+		}
 		return normalizeETag(resp.Header.Get("ETag")), nil
 	default:
 		return "", fmt.Errorf("objstore: PUT %q failed with status %d", key, resp.StatusCode)

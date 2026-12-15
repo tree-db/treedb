@@ -254,20 +254,23 @@ func isObjectTooNew(now time.Time, lastModified time.Time, minAge time.Duration)
 // Safety invariants:
 //  1. Unwraps FailoverBackend recursively to the authoritative primary and
 //     fails closed with 0 deletions if it does not support ListBackend,
-//     DeleteBackend, and (unless AllowUnfenced is set) ConditionalBackend.
+//     DeleteBackend, and (unless AllowUnfenced is set) ConditionalBackend and
+//     GetWithETagBackend.
 //  2. Fetches, parses, and validates the live pointer manifest FIRST (using a
 //     coherent bytes+ETag read), aborting with 0 deletions on any fetch, parse,
 //     or validation error.
-//  3. Fails closed if any listed key is noncanonical/out-of-prefix, any listed
+//  3. When !DryRun and fenced, acquires a CAS lease on the pointer manifest
+//     (bumping monotonic GCGeneration so pre-GC ETags are permanently
+//     invalidated) BEFORE listing snapshots/objects or computing reachability,
+//     stops immediately if the lease expires mid-sweep, and clears the lease on
+//     exit preserving the bumped GCGeneration. Legacy unconditional
+//     PublishSnapshot callers must still be serialized externally, and because
+//     plain S3 DELETE carries no server-side fencing token, callers should
+//     configure MinObjectAge well above LeaseTTL and maximum collector pause
+//     duration.
+//  4. Fails closed if any listed key is noncanonical/out-of-prefix, any listed
 //     versioned manifest fails fetch/parse/validation, or any PinnedSnapshotID
 //     cannot be resolved.
-//  4. Acquires a CAS lease on the pointer manifest (bumping monotonic
-//     GCGeneration so pre-GC ETags are permanently invalidated) before deleting
-//     anything, stops immediately if the lease expires mid-sweep, and clears
-//     the lease on exit. Legacy unconditional PublishSnapshot callers must be
-//     serialized externally, and because plain S3 DELETE carries no server-side
-//     fencing token, callers should configure MinObjectAge well above LeaseTTL
-//     and maximum collector pause duration.
 //  5. Deletes expired snapshot manifests BEFORE deleting unreferenced objects
 //     so an interrupted GC pass never leaves a dangling manifest.
 func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, opts GCOptions) (stats GCStats, retErr error) {
@@ -358,6 +361,70 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	}
 	if err := validateManifest(&liveManifest); err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc validate live manifest %q: %w", liveManifestKey, err)
+	}
+
+	// Step 2: When fenced (!DryRun), acquire the CAS GC lease on the
+	// authoritative pointer manifest BEFORE listing snapshots/objects and
+	// computing reachability so no concurrent conditional publish can
+	// interleave with listing, reachability, or deletion. Bumping monotonic
+	// GCGeneration and preserving it on lease release ensures a strictly new
+	// pointer ETag (eClean != eA && eClean != eFence), permanently blocking
+	// stale pre-GC ETag ABA reuse.
+	var (
+		leaseID      string
+		leaseExpires time.Time
+		fenced       bool
+	)
+	if needFence {
+		leaseNow := nowFn()
+		if leaseErr := checkActiveGCLease(&liveManifest, leaseNow); leaseErr != nil {
+			return GCStats{}, leaseErr
+		}
+		leaseID = newGCLeaseID(leaseNow)
+		leaseExpires = leaseNow.Add(leaseTTL)
+		nextGCGen := liveManifest.GCGeneration + 1
+
+		fencedManifest := liveManifest
+		fencedManifest.GCGeneration = nextGCGen
+		fencedManifest.GCLeaseID = leaseID
+		fencedManifest.GCLeaseExpiresAtUTC = leaseExpires.UTC().Format(time.RFC3339Nano)
+		fencedJSON, marshalErr := marshalManifestJSON(&fencedManifest)
+		if marshalErr != nil {
+			return GCStats{}, marshalErr
+		}
+
+		unfencedManifest := liveManifest
+		unfencedManifest.GCGeneration = nextGCGen
+		unfencedManifest.GCLeaseID = ""
+		unfencedManifest.GCLeaseExpiresAtUTC = ""
+		unfencedJSON, marshalErr := marshalManifestJSON(&unfencedManifest)
+		if marshalErr != nil {
+			return GCStats{}, marshalErr
+		}
+
+		fencedETag, fenceErr := cb.PutIfMatch(ctx, liveManifestKey, fencedJSON, "application/json", liveETag)
+		if fenceErr != nil {
+			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q: %w", liveManifestKey, fenceErr)
+		}
+		fencedETag = normalizeETag(fencedETag)
+		if fencedETag == "" {
+			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q returned empty ETag", liveManifestKey)
+		}
+		fenced = true
+		defer func() {
+			if !fenced {
+				return
+			}
+			releaseCtx := ctx
+			if releaseCtx.Err() != nil {
+				var cancel context.CancelFunc
+				releaseCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+			}
+			if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && retErr == nil {
+				retErr = fmt.Errorf("objstore: gc release lease on %q: %w", liveManifestKey, relErr)
+			}
+		}()
 	}
 
 	var snapshotsPrefix, objectsPrefix string
@@ -590,77 +657,6 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		unreferencedKeys = append(unreferencedKeys, key)
 	}
 	sort.Strings(unreferencedKeys)
-
-	hasUnrefDeletable := false
-	for _, key := range unreferencedKeys {
-		if !isObjectTooNew(now, objectsByKey[key].LastModified, opts.MinObjectAge) {
-			hasUnrefDeletable = true
-			break
-		}
-	}
-
-	// Step 7: Acquire CAS GC lease on the authoritative pointer manifest before
-	// deleting any expired manifest or unreferenced object, fencing concurrent
-	// publish/rollback writers (and concurrent GC runs). Bumping monotonic
-	// GCGeneration guarantees the released manifest produces a strictly new
-	// ETag (eClean != eA && eClean != eFence), preventing stale pre-GC ETag
-	// ABA reuse after lease release.
-	var (
-		leaseID      string
-		leaseExpires time.Time
-		fenced       bool
-	)
-	if needFence && (len(expiredManifestCandidates) > 0 || hasUnrefDeletable) {
-		leaseNow := nowFn()
-		if leaseErr := checkActiveGCLease(&liveManifest, leaseNow); leaseErr != nil {
-			return GCStats{}, leaseErr
-		}
-		leaseID = newGCLeaseID(leaseNow)
-		leaseExpires = leaseNow.Add(leaseTTL)
-		nextGCGen := liveManifest.GCGeneration + 1
-
-		fencedManifest := liveManifest
-		fencedManifest.GCGeneration = nextGCGen
-		fencedManifest.GCLeaseID = leaseID
-		fencedManifest.GCLeaseExpiresAtUTC = leaseExpires.UTC().Format(time.RFC3339Nano)
-		fencedJSON, marshalErr := marshalManifestJSON(&fencedManifest)
-		if marshalErr != nil {
-			return GCStats{}, marshalErr
-		}
-
-		unfencedManifest := liveManifest
-		unfencedManifest.GCGeneration = nextGCGen
-		unfencedManifest.GCLeaseID = ""
-		unfencedManifest.GCLeaseExpiresAtUTC = ""
-		unfencedJSON, marshalErr := marshalManifestJSON(&unfencedManifest)
-		if marshalErr != nil {
-			return GCStats{}, marshalErr
-		}
-
-		fencedETag, fenceErr := cb.PutIfMatch(ctx, liveManifestKey, fencedJSON, "application/json", liveETag)
-		if fenceErr != nil {
-			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q: %w", liveManifestKey, fenceErr)
-		}
-		fencedETag = normalizeETag(fencedETag)
-		if fencedETag == "" {
-			return GCStats{}, fmt.Errorf("objstore: gc acquire lease on %q returned empty ETag", liveManifestKey)
-		}
-		fenced = true
-		defer func() {
-			if !fenced {
-				return
-			}
-			releaseCtx := ctx
-			if releaseCtx.Err() != nil {
-				var cancel context.CancelFunc
-				releaseCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-			}
-			if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && retErr == nil {
-				retErr = fmt.Errorf("objstore: gc release lease on %q: %w", liveManifestKey, relErr)
-			}
-		}()
-	}
 
 	// Delete expired manifests first. If MaxDeletes stops before all expired
 	// manifests are removed, we stop before unreferenced objects so no remaining

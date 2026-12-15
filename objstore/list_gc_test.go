@@ -1485,11 +1485,27 @@ type hookBackend struct {
 	mu              sync.Mutex
 	onBeforeFence   func()
 	onAfterFence    func()
+	onFirstList     func()
 	onFirstDelete   func()
 	emptyFenceETag  bool
 	fenceHookFired  bool
+	listHookFired   bool
 	deleteHookFired bool
 	deleteCalls     int
+}
+
+func (b *hookBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	b.mu.Lock()
+	fn := b.onFirstList
+	fired := b.listHookFired
+	if fn != nil && !fired {
+		b.listHookFired = true
+		b.mu.Unlock()
+		fn()
+		return b.MemoryBackend.List(ctx, prefix, cursor, maxKeys)
+	}
+	b.mu.Unlock()
+	return b.MemoryBackend.List(ctx, prefix, cursor, maxKeys)
 }
 
 func (b *hookBackend) PutIfMatch(ctx context.Context, key string, data []byte, ct, expectedETag string) (string, error) {
@@ -1618,17 +1634,28 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 	t.Run("OrderingB_GCFenceBlocksRollbackDuringSweepThenReleases", func(t *testing.T) {
 		hb, env, mA, mB, eA := setupPair(t)
 		var (
-			rollbackStaleETagErr  error
-			rollbackFencedETagErr error
-			observedLeaseActive   bool
+			rollbackStaleETagErr     error
+			rollbackFencedETagErr    error
+			observedLeaseBeforeList  bool
+			observedLeaseDuringSweep bool
 		)
+		hb.onFirstList = func() {
+			// Lease MUST already be active BEFORE listing snapshots/objects!
+			raw, err := hb.MemoryBackend.Get(ctx, prefix+"/manifest.json")
+			if err == nil {
+				var cur objstore.SnapshotManifest
+				if json.Unmarshal(raw, &cur) == nil && cur.GCLeaseID != "" && cur.GCLeaseExpiresAtUTC != "" {
+					observedLeaseBeforeList = true
+				}
+			}
+		}
 		hb.onFirstDelete = func() {
 			// Inspect live manifest.json during active sweep: lease must be stamped!
 			raw, err := hb.MemoryBackend.Get(ctx, prefix+"/manifest.json")
 			if err == nil {
 				var cur objstore.SnapshotManifest
 				if json.Unmarshal(raw, &cur) == nil && cur.GCLeaseID != "" && cur.GCLeaseExpiresAtUTC != "" {
-					observedLeaseActive = true
+					observedLeaseDuringSweep = true
 				}
 			}
 			fencedMeta, _ := hb.MemoryBackend.Stat(ctx, prefix+"/manifest.json")
@@ -1643,7 +1670,10 @@ func TestGarbageCollectRemote_CASFenceVsConcurrentRollbackAndCrashRecovery(t *te
 		if err != nil {
 			t.Fatalf("fenced GC failed: %v", err)
 		}
-		if !observedLeaseActive {
+		if !observedLeaseBeforeList {
+			t.Fatal("expected GC lease to be acquired BEFORE listing snapshots/objects")
+		}
+		if !observedLeaseDuringSweep {
 			t.Fatal("expected active GC lease on manifest.json during sweep")
 		}
 		if !errors.Is(rollbackStaleETagErr, objstore.ErrPreconditionFailed) {
@@ -2005,15 +2035,15 @@ func TestGarbageCollectRemote_GCGenerationPreventsStalePreGCETagReuse(t *testing
 	}
 
 	// Intervening fresh republish of snap-A (whose caller manifest has
-	// GCGeneration == 0) MUST preserve pointer GCGeneration == 1 while keeping
-	// immutable snapshots/snap-A/manifest.json unchanged, so pre-GC ETag eA is
-	// NEVER resurrected!
+	// GCGeneration == 0) MUST strictly increment pointer GCGeneration (1 -> 2)
+	// while keeping immutable snapshots/snap-A/manifest.json unchanged, so
+	// pre-GC ETag eA (and eClean) are NEVER resurrected!
 	eRepublish, err := objstore.PublishManifestConditional(ctx, mb, prefix, mA, eClean)
 	if err != nil {
 		t.Fatalf("intervening fresh republish of snap-A failed: %v", err)
 	}
-	if eRepublish == eA {
-		t.Fatalf("intervening republish of snap-A resurrected pre-GC ETag eA=%q!", eA)
+	if eRepublish == eA || eRepublish == eClean {
+		t.Fatalf("intervening republish of snap-A reused an old ETag: eA=%q eClean=%q eRepublish=%q", eA, eClean, eRepublish)
 	}
 	rawAfterRepublish, err := mb.Get(ctx, prefix+"/manifest.json")
 	if err != nil {
@@ -2023,8 +2053,8 @@ func TestGarbageCollectRemote_GCGenerationPreventsStalePreGCETagReuse(t *testing
 	if err := json.Unmarshal(rawAfterRepublish, &repubManifest); err != nil {
 		t.Fatalf("Unmarshal repubManifest: %v", err)
 	}
-	if repubManifest.GCGeneration != 1 {
-		t.Fatalf("expected pointer GCGeneration=1 preserved across republish, got %d", repubManifest.GCGeneration)
+	if repubManifest.GCGeneration != 2 {
+		t.Fatalf("expected pointer GCGeneration=2 after conditional republish, got %d", repubManifest.GCGeneration)
 	}
 	rawVersionedA, err := mb.Get(ctx, prefix+"/snapshots/snap-A/manifest.json")
 	if err != nil {
@@ -2063,13 +2093,25 @@ func TestGarbageCollectRemote_GCGenerationPreventsStalePreGCETagReuse(t *testing
 
 	// A post-GC stale rollback holding pre-GC ETag eA that calls
 	// PublishManifestConditional from scratch MUST fail with
-	// ErrPreconditionFailed AND clean up the newly created
-	// snapshots/snap-B/manifest.json so it is never left resurrected!
+	// ErrPreconditionFailed leaving the live pointer intact at snap-A, and a
+	// subsequent fenced GC cleanly reaps any orphaned versioned manifest!
 	if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mB, eA); !errors.Is(err, objstore.ErrPreconditionFailed) {
 		t.Fatalf("post-GC stale rollback err=%v, want ErrPreconditionFailed", err)
 	}
+	rawAfterStale, _ := mb.Get(ctx, prefix+"/manifest.json")
+	var afterStale objstore.SnapshotManifest
+	_ = json.Unmarshal(rawAfterStale, &afterStale)
+	if afterStale.SnapshotID != mA.SnapshotID {
+		t.Fatalf("live manifest corrupted by post-GC stale rollback: got %q want %q", afterStale.SnapshotID, mA.SnapshotID)
+	}
+	if _, err := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+		KeepRecentSnapshots: 1,
+		LeaseTTL:            2 * time.Minute,
+	}); err != nil {
+		t.Fatalf("subsequent GC cleanup failed: %v", err)
+	}
 	if env.exists("snapshots/snap-B/manifest.json") {
-		t.Fatal("failed stale rollback resurrected deleted snapshots/snap-B/manifest.json!")
+		t.Fatal("subsequent fenced GC did not reap orphaned snapshots/snap-B/manifest.json")
 	}
 }
 

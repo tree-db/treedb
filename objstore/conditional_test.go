@@ -1215,6 +1215,7 @@ func TestS3Express_ConditionalHeadersAndUnsignedPayloadPreservedAcross403Retry(t
 
 type slowChunkReaderAt struct {
 	data []byte
+	pos  int64
 }
 
 func (s *slowChunkReaderAt) ReadAt(p []byte, off int64) (int, error) {
@@ -1224,8 +1225,8 @@ func (s *slowChunkReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if off >= int64(len(s.data)) {
 		return 0, io.EOF
 	}
-	// Limit chunk size + brief yield so attempt 1's HTTP writer goroutine is
-	// still actively reading while the server sends an early 403 response.
+	// Limit chunk size so attempt 1's HTTP writer goroutine is still actively
+	// reading while the server sends an early 403 response.
 	if len(p) > 4096 {
 		p = p[:4096]
 	}
@@ -1237,7 +1238,26 @@ func (s *slowChunkReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (s *slowChunkReaderAt) Read([]byte) (int, error) {
-	return 0, errors.New("unexpected sequential Read on io.ReaderAt")
+	return 0, errors.New("unexpected sequential Read on io.ReaderAt+io.Seeker")
+}
+
+func (s *slowChunkReaderAt) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = s.pos + offset
+	case io.SeekEnd:
+		next = int64(len(s.data)) + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative seek position")
+	}
+	s.pos = next
+	return next, nil
 }
 
 func TestS3Express_PutReader_Early403ConcurrentReaderAtReplay(t *testing.T) {
@@ -1308,12 +1328,16 @@ func TestS3Express_PutReader_Early403ConcurrentReaderAtReplay(t *testing.T) {
 		t.Fatalf("NewS3ExpressBackend: %v", err)
 	}
 
-	etag, err := backend.PutReader(context.Background(), "early/replay.bin", &slowChunkReaderAt{data: payload}, int64(len(payload)), "application/octet-stream")
+	readerAtSeeker := &slowChunkReaderAt{data: payload}
+	etag, err := backend.PutReader(context.Background(), "early/replay.bin", readerAtSeeker, int64(len(payload)), "application/octet-stream")
 	if err != nil {
 		t.Fatalf("PutReader early 403 replay failed: %v", err)
 	}
 	if etag != wantETag {
 		t.Fatalf("PutReader etag=%q want %q", etag, wantETag)
+	}
+	if curPos, seekErr := readerAtSeeker.Seek(0, io.SeekCurrent); seekErr != nil || curPos != int64(len(payload)) {
+		t.Fatalf("expected PutReader to advance seeker cursor to %d, got pos=%d err=%v", len(payload), curPos, seekErr)
 	}
 	mu.Lock()
 	gotCalls := putCalls
@@ -1321,6 +1345,110 @@ func TestS3Express_PutReader_Early403ConcurrentReaderAtReplay(t *testing.T) {
 	mu.Unlock()
 	if gotCalls != 2 || !bytes.Equal(gotBody, payload) {
 		t.Fatalf("PutReader early 403 mismatch: calls=%d bodyMatch=%v", gotCalls, bytes.Equal(gotBody, payload))
+	}
+}
+
+type readerAtWithoutSeeker struct {
+	data []byte
+	pos  int
+}
+
+func (r *readerAtWithoutSeeker) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func (r *readerAtWithoutSeeker) ReadAt(p []byte, off int64) (int, error) {
+	return 0, errors.New("unexpected ReadAt on non-Seeker io.ReaderAt")
+}
+
+func TestPutReader_ConsecutiveSequentialConsumption(t *testing.T) {
+	ctx := context.Background()
+
+	s3Mock := newS3MockServer()
+	srv := httptest.NewServer(s3Mock)
+	defer srv.Close()
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+
+	fsb, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	mb := objstore.NewMemoryBackend()
+
+	type putReaderGetter interface {
+		objstore.Backend
+		objstore.StreamingPutBackend
+	}
+	for _, tc := range []struct {
+		name string
+		b    putReaderGetter
+	}{
+		{name: "HTTPBackend", b: hb},
+		{name: "FSBackend", b: fsb},
+		{name: "MemoryBackend", b: mb},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Consecutive PutReader calls on one *bytes.Reader MUST upload "abc" then "def".
+			br := bytes.NewReader([]byte("abcdef"))
+			if _, err := tc.b.PutReader(ctx, "seq/part1", br, 3, "text/plain"); err != nil {
+				t.Fatalf("PutReader part1: %v", err)
+			}
+			if _, err := tc.b.PutReader(ctx, "seq/part2", br, 3, "text/plain"); err != nil {
+				t.Fatalf("PutReader part2: %v", err)
+			}
+			got1, err := tc.b.Get(ctx, "seq/part1")
+			if err != nil || string(got1) != "abc" {
+				t.Fatalf("part1 got=%q err=%v want abc", got1, err)
+			}
+			got2, err := tc.b.Get(ctx, "seq/part2")
+			if err != nil || string(got2) != "def" {
+				t.Fatalf("part2 got=%q err=%v want def", got2, err)
+			}
+
+			// io.ReaderAt without io.Seeker MUST fall back to sequential Read.
+			noSeek := &readerAtWithoutSeeker{data: []byte("abcdef")}
+			if _, err := tc.b.PutReader(ctx, "seq/noseek1", noSeek, 3, "text/plain"); err != nil {
+				t.Fatalf("PutReader noseek1: %v", err)
+			}
+			if _, err := tc.b.PutReader(ctx, "seq/noseek2", noSeek, 3, "text/plain"); err != nil {
+				t.Fatalf("PutReader noseek2: %v", err)
+			}
+			gotNS1, err := tc.b.Get(ctx, "seq/noseek1")
+			if err != nil || string(gotNS1) != "abc" {
+				t.Fatalf("noseek1 got=%q err=%v want abc", gotNS1, err)
+			}
+			gotNS2, err := tc.b.Get(ctx, "seq/noseek2")
+			if err != nil || string(gotNS2) != "def" {
+				t.Fatalf("noseek2 got=%q err=%v want def", gotNS2, err)
+			}
+		})
+	}
+}
+
+func TestHTTPBackend_ConditionalPutRequiresETagHeader(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK) // intentionally omit ETag header
+	}))
+	defer srv.Close()
+
+	hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	// Unconditional Put still succeeds when server omits ETag.
+	if err := hb.Put(ctx, "uncond", []byte("ok"), "text/plain"); err != nil {
+		t.Fatalf("unconditional Put without ETag failed: %v", err)
+	}
+	// Conditional PutIfAbsent and PutIfMatch MUST fail when 2xx omits ETag.
+	if _, err := hb.PutIfAbsent(ctx, "cond-absent", []byte("ok"), "text/plain"); err == nil || !strings.Contains(err.Error(), "ETag") {
+		t.Fatalf("PutIfAbsent without ETag err=%v, want error mentioning ETag", err)
+	}
+	if _, err := hb.PutIfMatch(ctx, "cond-match", []byte("ok"), "text/plain", `"e1"`); err == nil || !strings.Contains(err.Error(), "ETag") {
+		t.Fatalf("PutIfMatch without ETag err=%v, want error mentioning ETag", err)
 	}
 }
 
@@ -1613,7 +1741,35 @@ func TestPublishManifestConditional_FencingAndConsensusWatermark(t *testing.T) {
 		t.Fatalf("unexpected live manifest after stale fencing: %+v", live)
 	}
 
-	// 4. Idempotent retry when versioned manifest already exists with IDENTICAL bytes.
+	// 4. Idempotent retry when versioned manifest already exists with IDENTICAL bytes,
+	//    plus A -> B -> A rollback MUST increment GCGeneration and never restore an old ETag.
+	mInitRollback := makeValidTestManifest(winSnapID, t0, nil, nil)
+	mInitRollback.PartitionID = "part-07"
+	mInitRollback.ConsensusEpoch = 1
+	// Read immutable versioned manifest of winSnapID so bytes match exactly for rollback.
+	rawWinVer, err := mb.Get(ctx, prefix+"/snapshots/"+winSnapID+"/manifest.json")
+	if err != nil {
+		t.Fatalf("Get versioned winSnapID: %v", err)
+	}
+	if err := json.Unmarshal(rawWinVer, mInitRollback); err != nil {
+		t.Fatalf("Unmarshal winSnapID: %v", err)
+	}
+	etagRollback, err := objstore.PublishManifestConditional(ctx, mb, prefix, mInitRollback, etag2)
+	if err != nil || etagRollback == "" || etagRollback == winETag || etagRollback == etag2 {
+		t.Fatalf("A->B->A rollback must produce strictly new ETag: win=%q etag2=%q rollback=%q err=%v", winETag, etag2, etagRollback, err)
+	}
+	rawRolled, _ := mb.Get(ctx, prefix+"/manifest.json")
+	var rolledManifest objstore.SnapshotManifest
+	_ = json.Unmarshal(rawRolled, &rolledManifest)
+	if rolledManifest.GCGeneration < 2 {
+		t.Fatalf("expected strictly incremented GCGeneration >= 2 after A->B->A rollback, got %d", rolledManifest.GCGeneration)
+	}
+	// Stale writer holding winETag MUST still fail with ErrPreconditionFailed even after rollback to winSnapID!
+	if _, err := objstore.PublishManifestConditional(ctx, mb, prefix, mStale, winETag); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("stale writer with pre-rollback winETag err=%v, want ErrPreconditionFailed", err)
+	}
+	etag2 = etagRollback
+
 	mRetry := makeValidTestManifest("snap-epoch-3", t0.Add(3*time.Minute), nil, nil)
 	mRetry.PartitionID = "part-07"
 	mRetry.ConsensusEpoch = 3

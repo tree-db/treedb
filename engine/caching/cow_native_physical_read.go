@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/bits"
 	"sync"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
@@ -740,6 +741,7 @@ type cowGroupedValueCursor struct {
 	pins               [cowGroupedValueCursorSlots]valuelog.VerifiedCOWGroupedFramePin
 	detachedLeases     [cowGroupedValueCursorSlots]memtable.COWExternalLease
 	detachedSlotCharge [cowGroupedValueCursorSlots]uint64
+	selfLease          memtable.COWExternalLease
 	closed             bool
 }
 
@@ -753,6 +755,10 @@ var cowGroupedValueCursorPool = sync.Pool{
 
 func openCOWGroupedValueCursor(basis *cowBackendBasis, cache *cowCache, provider cowDictionaryReadProvider) backenddb.NativeGroupedValueCursor {
 	if basis == nil || cache == nil {
+		return nil
+	}
+	selfLease, err := cache.budget.AcquireExternalValue(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowGroupedValueCursor{}))))
+	if err != nil {
 		return nil
 	}
 	cur := cowGroupedValueCursorPool.Get().(*cowGroupedValueCursor)
@@ -775,6 +781,7 @@ func openCOWGroupedValueCursor(basis *cowBackendBasis, cache *cowCache, provider
 	cur.detachedCharge = 0
 	cur.maxDetachedBytes = maxDetached
 	cur.admitSlot = 0
+	cur.selfLease = selfLease
 	cur.closed = false
 	return cur
 }
@@ -942,6 +949,8 @@ func (cur *cowGroupedValueCursor) Close() {
 	cur.checkShape = nil
 	cur.maxDetachedBytes = 0
 	cur.admitSlot = 0
+	cur.selfLease.Close()
+	cur.selfLease = memtable.COWExternalLease{}
 	cur.closed = true
 	cowGroupedValueCursorPool.Put(cur)
 }

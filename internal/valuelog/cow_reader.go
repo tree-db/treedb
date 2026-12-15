@@ -1043,16 +1043,17 @@ func (f *File) ReadCOWGroupedFrameFromInputAndPin(
 		offsets[i] = binary.LittleEndian.Uint32(verifiedInput[offStart+i*4:])
 	}
 	rawLen := int(shape.RawBytes)
-	var rawCopy []byte
-	if rawLen > 0 {
-		rawCopy = f.takeDecodeScratch(rawLen)
-		rawCopy = rawCopy[:rawLen]
-		copy(rawCopy, rawScratch[:rawLen])
-	}
-
 	dst.Release()
 	stored := false
+	var rawCopy []byte
+	fromScratch := false
 	if f.groupedFrameCacheAllowsRaw(rawLen) {
+		if rawLen > 0 {
+			rawCopy = f.takeDecodeScratch(rawLen)
+			rawCopy = rawCopy[:rawLen]
+			copy(rawCopy, rawScratch[:rawLen])
+			fromScratch = true
+		}
 		var (
 			cache     *groupedFrameCache
 			buf       *groupedFrameRawBuf
@@ -1083,13 +1084,30 @@ func (f *File) ReadCOWGroupedFrameFromInputAndPin(
 	}
 	if !stored {
 		admitted := rawLen <= detachedGroupedFramePinMaxRawBytes && validateGroupedFrameCacheState(k, &offsets, rawLen)
-		if admitted && rawCopy != nil && admitDetached != nil {
-			admitted = admitDetached(uint64(cap(rawCopy)))
+		if admitted && rawLen > 0 {
+			capEstimate := uint64(rawLen)
+			if rawCopy != nil {
+				capEstimate = uint64(cap(rawCopy))
+			}
+			if admitDetached != nil {
+				admitted = admitDetached(capEstimate)
+			}
 		}
 		if admitted {
-			dst.setDetached(f, rawCopy, ptr.FileID, ptr.Offset, k, &offsets, shape)
+			if rawLen > 0 && rawCopy == nil {
+				// Allocate exact-capacity backing slice after COWBudget
+				// admission succeeds so detached memory is never allocated
+				// before admission and never exceeds the admitted charge.
+				rawCopy = make([]byte, rawLen)
+				copy(rawCopy, rawScratch[:rawLen])
+			}
+			var detachedOwner *File
+			if fromScratch {
+				detachedOwner = f
+			}
+			dst.setDetached(detachedOwner, rawCopy, ptr.FileID, ptr.Offset, k, &offsets, shape)
 		} else {
-			if rawCopy != nil {
+			if fromScratch && rawCopy != nil {
 				f.releaseDecodeScratch(rawCopy)
 			}
 			return nil, false, nil

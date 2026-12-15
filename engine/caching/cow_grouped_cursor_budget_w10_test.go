@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
@@ -321,14 +323,44 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 	if tightFiller != nil {
 		tightFiller.Close()
 	}
-	cur3.Close()
 	if err3 != nil {
+		cur3.Close()
 		t.Fatalf("BorrowGroupedValue should evict prior detached pin and retry on ErrCOWCapacity, got err=%v", err3)
 	}
-	if ok3 && !bytes.Equal(val3, want[otherSlotPtr.key]) {
+	if !ok3 {
+		cur3.Close()
+		t.Fatal("expected retry BorrowGroupedValue to succeed (ok3=true) after evicting slot1")
+	}
+	if cur3.pins[slot1].Match(ptrs1[0].ptr) {
+		cur3.Close()
+		t.Fatal("expected slot1 detached pin to be evicted on ErrCOWCapacity retry")
+	}
+	if !bytes.Equal(val3, want[otherSlotPtr.key]) {
+		cur3.Close()
 		t.Fatal("retry borrow returned corrupt value")
 	}
+	cur3.Close()
 	if got := db.cow.budget.Stats().ReservedBytes; got != baseReserved {
 		t.Fatalf("COWBudget leaked after ErrCOWCapacity retry close: reserved=%d want=%d", got, baseReserved)
+	}
+
+	// 4. Opening a cursor when remaining COWBudget headroom is smaller than
+	// sizeof(cowGroupedValueCursor) must return nil cleanly with zero leak.
+	selfCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowGroupedValueCursor{})))
+	stats4 := db.cow.budget.Stats()
+	if limit > stats4.ReservedBytes+selfCharge {
+		lease, err := db.cow.budget.AcquireExternal(limit - stats4.ReservedBytes - (selfCharge / 2))
+		if err != nil {
+			t.Fatalf("AcquireExternal self-refusal filler: %v", err)
+		}
+		if deniedCur := capObj.OpenNativeGroupedValueCursor(); deniedCur != nil {
+			deniedCur.Close()
+			lease.Close()
+			t.Fatal("expected OpenNativeGroupedValueCursor to return nil when COWBudget headroom < cursor self charge")
+		}
+		lease.Close()
+		if got := db.cow.budget.Stats().ReservedBytes; got != baseReserved {
+			t.Fatalf("COWBudget leaked after refused cursor open: reserved=%d want=%d", got, baseReserved)
+		}
 	}
 }

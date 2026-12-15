@@ -11833,10 +11833,10 @@ func populateProjectedDictSlicesWithOptions(
 		dictSorted = col.cachedProjectedDict.sorted
 		dictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
 		if populateDictRuneLens {
-			validUTF8 = col.cachedProjectedDict.ensureValidUTF8()
-			if validUTF8 && !allASCII {
+			if !allASCII {
 				runeLens = col.cachedProjectedDict.getOrBuildRuneLensUncached()
 			}
+			validUTF8 = col.cachedProjectedDict.ensureValidUTF8()
 		} else {
 			validUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 		}
@@ -13696,10 +13696,10 @@ func typedColumnAdapterScanZeroCopyGranulesWithCache(
 				dst.DictSorted = col.cachedProjectedDict.sorted
 				dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
 				if scratch.populateDictRuneLens {
-					dst.DictValidUTF8 = col.cachedProjectedDict.ensureValidUTF8()
-					if dst.DictValidUTF8 && !dst.DictAllASCII {
+					if !dst.DictAllASCII {
 						dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
 					}
+					dst.DictValidUTF8 = col.cachedProjectedDict.ensureValidUTF8()
 				} else {
 					dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 				}
@@ -13963,10 +13963,10 @@ func attachProjectedColumnDictForZeroCopy(
 		dst.DictSorted = col.cachedProjectedDict.sorted
 		dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
 		if scratch.populateDictRuneLens {
-			dst.DictValidUTF8 = col.cachedProjectedDict.ensureValidUTF8()
-			if dst.DictValidUTF8 && !dst.DictAllASCII {
+			if !dst.DictAllASCII {
 				dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
 			}
+			dst.DictValidUTF8 = col.cachedProjectedDict.ensureValidUTF8()
 		} else {
 			dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 		}
@@ -14663,10 +14663,10 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 					dst.DictSorted = col.cachedProjectedDict.sorted
 					dst.DictImmutable = len(col.cachedProjectedDict.dictOffsets) > 1
 					if scratch.populateDictRuneLens {
-						dst.DictValidUTF8 = col.cachedProjectedDict.ensureValidUTF8()
-						if dst.DictValidUTF8 && !dst.DictAllASCII {
+						if !dst.DictAllASCII {
 							dst.DictRuneLens = cache.getOrBuildDictRuneLensCompact(compactPart, cachedColID, col.cachedProjectedDict)
 						}
+						dst.DictValidUTF8 = col.cachedProjectedDict.ensureValidUTF8()
 					} else {
 						dst.DictValidUTF8 = col.cachedProjectedDict.isValidUTF8Known()
 					}

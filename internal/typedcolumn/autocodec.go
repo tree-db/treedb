@@ -369,8 +369,8 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 			if cfg.profile == AutoCodecBalanced && !cfg.zstdExtraExplicit && len(raw) >= DefaultAutoCodecBalancedLargeBlockBytes {
 				extraSavings = DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio
 			}
-			if autoCodecMeetsSavings(zstdLen, minlzLen, extraSavings) &&
-				autoCodecMeetsSavings(zstdLen, len(raw), cfg.minSavingsRatio) {
+			zstdMeetsMinSavings := autoCodecMeetsSavings(zstdLen, len(raw), cfg.minSavingsRatio)
+			if zstdMeetsMinSavings && (!minlzMeetsMinSavings || autoCodecMeetsSavings(zstdLen, minlzLen, extraSavings)) {
 				out := append(minlzBuf[:0], zstdOut...)
 				putAutoCodecScratch(scratch)
 				return CompressionZSTD, out, nil

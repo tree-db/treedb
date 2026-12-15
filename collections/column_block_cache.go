@@ -863,16 +863,19 @@ func (d *columnBlockCachedDict) computeRuneLens() []uint32 {
 		return nil
 	}
 	if len(d.dictOffsets) > 1 {
+		if state == columnBlockDictUTF8Valid {
+			lens := computeDictRuneLensFlatInto(d.dictArena, d.dictOffsets, nil)
+			if len(lens) == 0 {
+				return nil
+			}
+			return lens[:len(lens):len(lens)]
+		}
 		lens, valid := computeAndValidateDictRuneLensFlatInto(d.dictArena, d.dictOffsets, nil)
 		if !valid {
-			if state == columnBlockDictUTF8Unknown {
-				d.validUTF8.Store(columnBlockDictUTF8Invalid)
-			}
+			d.validUTF8.Store(columnBlockDictUTF8Invalid)
 			return nil
 		}
-		if state == columnBlockDictUTF8Unknown {
-			d.validUTF8.Store(columnBlockDictUTF8Valid)
-		}
+		d.validUTF8.Store(columnBlockDictUTF8Valid)
 		if len(lens) == 0 {
 			return nil
 		}
@@ -883,42 +886,50 @@ func (d *columnBlockCachedDict) computeRuneLens() []uint32 {
 		arenaLen := uint64(len(d.dictArena))
 		offs := d.dictOffsets64[:n+1]
 		start := offs[0]
-		if start > arenaLen || offs[n] > arenaLen || start > offs[n] {
-			if state == columnBlockDictUTF8Unknown {
-				d.validUTF8.Store(columnBlockDictUTF8Invalid)
+		if state == columnBlockDictUTF8Valid {
+			lens := make([]uint32, n)
+			if len(d.dictArena) == 0 {
+				return lens
 			}
+			for code := 0; code < n; code++ {
+				end := offs[code+1]
+				if start < end {
+					r := countValidUTF8RunesSWAR(d.dictArena[start:end])
+					if uint64(r) > math.MaxUint32 {
+						return nil
+					}
+					lens[code] = uint32(r)
+				}
+				start = end
+			}
+			return lens
+		}
+		if start > arenaLen || offs[n] > arenaLen || start > offs[n] {
+			d.validUTF8.Store(columnBlockDictUTF8Invalid)
 			return nil
 		}
 		lens := make([]uint32, n)
 		for code := 0; code < n; code++ {
 			end := offs[code+1]
 			if start > end || end > arenaLen {
-				if state == columnBlockDictUTF8Unknown {
-					d.validUTF8.Store(columnBlockDictUTF8Invalid)
-				}
+				d.validUTF8.Store(columnBlockDictUTF8Invalid)
 				return nil
 			}
 			if start < end {
 				r, ok := validateAndCountUTF8Runes(d.dictArena[start:end])
 				if !ok {
-					if state == columnBlockDictUTF8Unknown {
-						d.validUTF8.Store(columnBlockDictUTF8Invalid)
-					}
+					d.validUTF8.Store(columnBlockDictUTF8Invalid)
 					return nil
 				}
 				if uint64(r) > math.MaxUint32 {
-					if state == columnBlockDictUTF8Unknown {
-						d.validUTF8.Store(columnBlockDictUTF8Valid)
-					}
+					d.validUTF8.Store(columnBlockDictUTF8Valid)
 					return nil
 				}
 				lens[code] = uint32(r)
 			}
 			start = end
 		}
-		if state == columnBlockDictUTF8Unknown {
-			d.validUTF8.Store(columnBlockDictUTF8Valid)
-		}
+		d.validUTF8.Store(columnBlockDictUTF8Valid)
 		return lens
 	}
 	if state == columnBlockDictUTF8Unknown {

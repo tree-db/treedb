@@ -691,6 +691,22 @@ end A
 		t.Fatalf("expected contract guard to reject case-insensitive duplicate keys 'theorems' and 'THEOREMS'")
 	}
 
+	// 13d. Unicode case-folding duplicate JSON keys ("theorems" + "theoremſ") must fail closed.
+	unicodeFoldContractJSON := `{
+  "domain": "sample",
+  "lean_module": "Sample",
+  "theorems": ["TreeDBProofs.sample"],
+  "theoremſ": [],
+  "go_symbols": [{"file": "internal/sample/sample.go", "symbol": "Foo.Bar"}],
+  "diff_tests": [{"package": "internal/sample", "test_name": "TestSampleDiff"}]
+}`
+	if err := os.WriteFile(filepath.Join(contractsDir, "sample.json"), []byte(unicodeFoldContractJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject Unicode case-folding duplicate keys 'theorems' and 'theoremſ'")
+	}
+
 	// 14. Missing or empty contracts directory must fail closed.
 	if err := verifyProofContracts(root, filepath.Join(root, "does-not-exist-contracts")); err == nil {
 		t.Fatalf("expected contract guard to fail closed on missing contracts directory")
@@ -951,6 +967,36 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	}()
 	if !capSurr.fatalCalled {
 		t.Fatalf("expected CheckOrUpdateVectorsAt to reject unpaired UTF-16 surrogate in golden vector file")
+	}
+
+	// 9. Case-insensitive duplicate schema keys ("vectors" + "VECTORS") must fail closed,
+	// while distinct-case keys inside input/expected payloads ({"k":1,"K":2}) remain valid.
+	rawCaseSchemaDup := `{"domain":"ping","vectors":[{"name":"ping_basic","op":"","input":{},"expected":{"lean_version":"4.22.0-rc2","protocol":"treedb-lean-oracle/v1"}}],"VECTORS":[]}`
+	if err := os.WriteFile(vecPath, []byte(rawCaseSchemaDup), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	capCaseSchema := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capCaseSchema, client, vecPath, "ping", nil)
+	}()
+	if !capCaseSchema.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to reject case-insensitive duplicate schema keys 'vectors' and 'VECTORS'")
+	}
+
+	rawDistinctPayloadCase := `{"domain":"ping","vectors":[{"name":"distinct_case","op":"echo","input":{"k":1,"K":2},"expected":{"k":1,"K":2}}]}`
+	if err := os.WriteFile(vecPath, []byte(rawDistinctPayloadCase), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loadedDistinct := CheckOrUpdateVectorsAt(t, client, vecPath, "ping", nil)
+	if len(loadedDistinct) != 1 || loadedDistinct[0].Name != "distinct_case" {
+		t.Fatalf("expected distinct-case payload keys to be accepted, got %+v", loadedDistinct)
 	}
 }
 

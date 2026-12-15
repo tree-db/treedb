@@ -510,7 +510,7 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 	if err != nil {
 		t.Fatalf("read golden vector file %q: %v", path, err)
 	}
-	if err := rejectDuplicateJSONKeys(raw); err != nil {
+	if err := rejectDuplicateVectorSchemaKeys(raw); err != nil {
 		t.Fatalf("invalid golden vector file %q: %v", path, err)
 	}
 	var fileData GoldenVectorFile
@@ -583,15 +583,20 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 	return fileData.Vectors
 }
 
-func rejectDuplicateJSONKeys(raw []byte) error {
-	return rejectDuplicateJSONKeysWithMode(raw, false)
+// rejectDuplicateVectorSchemaKeys checks a GoldenVectorFile JSON document,
+// using Unicode case-folding (matching encoding/json struct field matching) on
+// the outer GoldenVectorFile and GoldenVector objects (object depth 0 and 1)
+// while keeping exact case-sensitive duplicate checks inside input/expected
+// payload objects (depth >= 2).
+func rejectDuplicateVectorSchemaKeys(raw []byte) error {
+	return rejectDuplicateJSONKeysWithFoldDepth(raw, 2)
 }
 
 func rejectDuplicateJSONKeysCaseInsensitive(raw []byte) error {
-	return rejectDuplicateJSONKeysWithMode(raw, true)
+	return rejectDuplicateJSONKeysWithFoldDepth(raw, -1)
 }
 
-func rejectDuplicateJSONKeysWithMode(raw []byte, caseInsensitive bool) error {
+func rejectDuplicateJSONKeysWithFoldDepth(raw []byte, foldObjectDepth int) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return errors.New("empty JSON document")
@@ -601,7 +606,7 @@ func rejectDuplicateJSONKeysWithMode(raw []byte, caseInsensitive bool) error {
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-	if _, err := decodeJSONValueNoDupKeys(dec, caseInsensitive); err != nil {
+	if _, err := decodeJSONValueNoDupKeys(dec, foldObjectDepth); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -623,7 +628,7 @@ func canonicalJSON(raw []byte) (json.RawMessage, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-	v, err := decodeJSONValueNoDupKeys(dec, false)
+	v, err := decodeJSONValueNoDupKeys(dec, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -708,7 +713,7 @@ func parseHex4Bytes(b []byte, start int) (uint16, bool) {
 	return v, true
 }
 
-func decodeJSONValueNoDupKeys(dec *json.Decoder, caseInsensitive bool) (any, error) {
+func decodeJSONValueNoDupKeys(dec *json.Decoder, foldObjectDepth int) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -720,10 +725,12 @@ func decodeJSONValueNoDupKeys(dec *json.Decoder, caseInsensitive bool) (any, err
 	switch delim {
 	case '{':
 		obj := make(map[string]any)
-		var seenFold map[string]struct{}
-		if caseInsensitive {
-			seenFold = make(map[string]struct{})
+		foldHere := foldObjectDepth < 0 || foldObjectDepth > 0
+		nextDepth := foldObjectDepth
+		if foldObjectDepth > 0 {
+			nextDepth = foldObjectDepth - 1
 		}
+		var seenKeys []string
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -736,14 +743,15 @@ func decodeJSONValueNoDupKeys(dec *json.Decoder, caseInsensitive bool) (any, err
 			if _, exists := obj[key]; exists {
 				return nil, fmt.Errorf("duplicate JSON object key %q", key)
 			}
-			if caseInsensitive {
-				folded := strings.ToLower(key)
-				if _, exists := seenFold[folded]; exists {
-					return nil, fmt.Errorf("case-insensitive duplicate JSON object key %q", key)
+			if foldHere {
+				for _, prev := range seenKeys {
+					if strings.EqualFold(key, prev) {
+						return nil, fmt.Errorf("case-insensitive duplicate JSON object key %q (collides with %q)", key, prev)
+					}
 				}
-				seenFold[folded] = struct{}{}
+				seenKeys = append(seenKeys, key)
 			}
-			val, err := decodeJSONValueNoDupKeys(dec, caseInsensitive)
+			val, err := decodeJSONValueNoDupKeys(dec, nextDepth)
 			if err != nil {
 				return nil, err
 			}
@@ -760,7 +768,7 @@ func decodeJSONValueNoDupKeys(dec *json.Decoder, caseInsensitive bool) (any, err
 	case '[':
 		arr := make([]any, 0)
 		for dec.More() {
-			elem, err := decodeJSONValueNoDupKeys(dec, caseInsensitive)
+			elem, err := decodeJSONValueNoDupKeys(dec, foldObjectDepth)
 			if err != nil {
 				return nil, err
 			}

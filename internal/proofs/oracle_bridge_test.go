@@ -445,6 +445,34 @@ end TreeDBProofs
 	if err := verifyProofContracts(root, contractsDir); err != nil {
 		t.Fatalf("expected contract guard to extract sample_thm before strict-implicit binder ⦃...⦄: %v", err)
 	}
+
+	// 10. Unescaped '"' char literal immediately after an identifier/command (#check'"')
+	// must be treated as a char literal and not desynchronize string stripping.
+	leanCheckQuote := `namespace TreeDBProofs
+#check'"'
+theorem sample_thm : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.sample_thm
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanCheckQuote), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeContract(validContract)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to handle #check'\"' before theorem: %v", err)
+	}
+
+	// 11. Missing or empty contracts directory must fail closed.
+	if err := verifyProofContracts(root, filepath.Join(root, "does-not-exist-contracts")); err == nil {
+		t.Fatalf("expected contract guard to fail closed on missing contracts directory")
+	}
+	emptyContractsDir := filepath.Join(root, "empty-contracts")
+	if err := os.MkdirAll(emptyContractsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProofContracts(root, emptyContractsDir); err == nil {
+		t.Fatalf("expected contract guard to fail closed on empty contracts directory")
+	}
 }
 
 func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
@@ -467,6 +495,36 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 		loaded := CheckOrUpdateVectorsAt(t, nil, vecPath, "ping", seeds)
 		if len(loaded) != 1 || loaded[0].Name != "ping_basic" {
 			t.Fatalf("unexpected fallback vectors: %+v", loaded)
+		}
+
+		// Explicitly encoded JSON null expected value must still be accepted in fallback mode.
+		rawNull := `{"domain":"ping","vectors":[{"name":"ping_basic","op":"","input":{},"expected":null}]}`
+		if err := os.WriteFile(vecPath, []byte(rawNull), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		loadedNull := CheckOrUpdateVectorsAt(t, nil, vecPath, "ping", seeds)
+		if len(loadedNull) != 1 || string(loadedNull[0].Expected) != "null" {
+			t.Fatalf("expected explicit null to be accepted, got %+v", loadedNull)
+		}
+
+		// Missing/omitted expected field must fail closed in fallback mode.
+		rawMissing := `{"domain":"ping","vectors":[{"name":"ping_basic","op":"","input":{}}]}`
+		if err := os.WriteFile(vecPath, []byte(rawMissing), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		capMissing := &fatalCaptureTB{TB: t}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, ok := r.(fatalSentinel); !ok {
+						panic(r)
+					}
+				}
+			}()
+			_ = CheckOrUpdateVectorsAt(capMissing, nil, vecPath, "ping", seeds)
+		}()
+		if !capMissing.fatalCalled {
+			t.Fatalf("expected CheckOrUpdateVectorsAt to reject missing 'expected' field in fallback mode")
 		}
 		return
 	}
@@ -560,6 +618,26 @@ func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	}()
 	if !capSeedTB.fatalCalled {
 		t.Fatalf("expected CheckOrUpdateVectorsAt to fail on seed op/input drift")
+	}
+
+	// 5. Missing/omitted 'expected' field must fail closed in live-Lean mode too.
+	rawMissingLive := `{"domain":"ping","vectors":[{"name":"ping_basic","op":"","input":{}}]}`
+	if err := os.WriteFile(vecPath, []byte(rawMissingLive), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	capMissingLive := &fatalCaptureTB{TB: t}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(fatalSentinel); !ok {
+					panic(r)
+				}
+			}
+		}()
+		_ = CheckOrUpdateVectorsAt(capMissingLive, client, vecPath, "ping", seeds)
+	}()
+	if !capMissingLive.fatalCalled {
+		t.Fatalf("expected CheckOrUpdateVectorsAt to reject missing 'expected' field in live-Lean mode")
 	}
 }
 

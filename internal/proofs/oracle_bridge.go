@@ -512,6 +512,12 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 		t.Fatalf("golden vector file %q domain mismatch: got %q, want %q", path, fileData.Domain, domain)
 	}
 
+	for _, v := range fileData.Vectors {
+		if len(bytes.TrimSpace(v.Expected)) == 0 {
+			t.Fatalf("golden vector %q in %q is missing required 'expected' field", v.Name, path)
+		}
+	}
+
 	if len(seedVectors) > 0 {
 		if len(fileData.Vectors) != len(seedVectors) {
 			t.Fatalf("golden vector file %q vector count mismatch: got %d, want %d (regenerate with %s=1)",

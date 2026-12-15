@@ -1,0 +1,29 @@
+{
+  "domain": "oracle_bridge",
+  "lean_module": "OracleJSON",
+  "theorems": [],
+  "go_symbols": [
+    {
+      "file": "internal/proofs/oracle_bridge.go",
+      "symbol": "OpenOracle"
+    },
+    {
+      "file": "internal/proofs/oracle_bridge.go",
+      "symbol": "CheckOrUpdateVectorsAt"
+    },
+    {
+      "file": "internal/proofs/shrink_scaffold.go",
+      "symbol": "Shrink"
+    }
+  ],
+  "diff_tests": [
+    {
+      "package": "internal/proofs",
+      "test_name": "TestOracleBridgePingAndRoundTrip"
+    },
+    {
+      "package": "internal/proofs",
+      "test_name": "TestCommittedPingGoldenVectors"
+    }
+  ]
+}

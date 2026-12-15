@@ -57,9 +57,6 @@ func TestProofContracts(t *testing.T) {
 func verifyProofContracts(repoRoot, contractsDir string) error {
 	entries, err := os.ReadDir(contractsDir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
 		return fmt.Errorf("read contracts dir %q: %w", contractsDir, err)
 	}
 
@@ -72,7 +69,7 @@ func verifyProofContracts(repoRoot, contractsDir string) error {
 	}
 	sort.Strings(contractFiles)
 	if len(contractFiles) == 0 {
-		return nil
+		return fmt.Errorf("no proof contract files (*.json) found in %q", contractsDir)
 	}
 
 	var errs []string
@@ -394,6 +391,11 @@ func stripLeanComments(src string) string {
 					i++
 				}
 			} else if src[i] == '\'' {
+				if i+2 < len(src) && src[i+1] == '"' && src[i+2] == '\'' {
+					out.WriteString("   ")
+					i += 3
+					continue
+				}
 				if !isPrecededByLeanIdentChar(src, i) {
 					if n := leanCharLiteralLen(src[i:]); n > 0 {
 						for k := 0; k < n; k++ {

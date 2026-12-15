@@ -21135,6 +21135,10 @@ func applyDirectBufferedRootEntries(table memtable.Table, entries []directBuffer
 }
 
 func buildDirectBufferedSecondaryRootPlans(collectionName string, runtimes []indexRuntime, changed []preparedBatchUpdate, stats *CollectionUpdateStats) ([]directBufferedSecondaryRootPlan, int64, error) {
+	return buildDirectBufferedSecondaryRootPlansWithScratch(collectionName, runtimes, changed, stats, nil)
+}
+
+func buildDirectBufferedSecondaryRootPlansWithScratch(collectionName string, runtimes []indexRuntime, changed []preparedBatchUpdate, stats *CollectionUpdateStats, scratch *nativeBulkPreimageScratch) ([]directBufferedSecondaryRootPlan, int64, error) {
 	if len(runtimes) == 0 || len(changed) == 0 {
 		return nil, 0, nil
 	}
@@ -21217,9 +21221,20 @@ func buildDirectBufferedSecondaryRootPlans(collectionName string, runtimes []ind
 		return nil, 0, nil
 	}
 
-	plans := make([]directBufferedSecondaryRootPlan, 0, activeCount)
-	entrySlab := make([]directBufferedSecondaryRootEntry, 0, totalEntries)
-	arenaSlab := make([]byte, 0, totalKeyBytes)
+	var (
+		plans     []directBufferedSecondaryRootPlan
+		entrySlab []directBufferedSecondaryRootEntry
+		arenaSlab []byte
+	)
+	if scratch != nil {
+		plans = scratch.allocSecondaryPlans(activeCount)
+		entrySlab = scratch.allocSecondaryEntries(totalEntries)
+		arenaSlab = scratch.allocSecondaryArena(totalKeyBytes)
+	} else {
+		plans = make([]directBufferedSecondaryRootPlan, 0, activeCount)
+		entrySlab = make([]directBufferedSecondaryRootEntry, 0, totalEntries)
+		arenaSlab = make([]byte, 0, totalKeyBytes)
+	}
 	entryOff := 0
 	arenaOff := 0
 	for runtimeIdx := range runtimes {

@@ -49,6 +49,24 @@ const (
 	nativeBulkIndexArenaMaxScratchCap = 256 << 10
 	nativeBulkIndexArenaMaxStatesCap  = 65536
 	nativeBulkIndexArenaMaxRefsCap    = 65536
+
+	// Bounded max capacities for recycled per-batch preimage slices/arenas so
+	// huge outlier batches are never pinned indefinitely in sync.Pool.
+	nativeBulkScratchMaxIDBytes          = 1 << 20
+	nativeBulkScratchMaxNameBytes        = 4096
+	nativeBulkScratchMaxPrimary          = 16384
+	nativeBulkScratchMaxAdditional       = 64
+	nativeBulkScratchMaxAdditionalMuts   = 65536
+	nativeBulkScratchMaxEffects          = 65536
+	nativeBulkScratchMaxDependencies     = 32768
+	nativeBulkScratchMaxUniqueChecks     = 64
+	nativeBulkScratchMaxUniqueEndBytes   = 1 << 20
+	nativeBulkScratchMaxPrimaryEntries   = 16384
+	nativeBulkScratchMaxIndexState       = 16384
+	nativeBulkScratchMaxSecondaryPlans   = 64
+	nativeBulkScratchMaxSecondaryEntries = 65536
+	nativeBulkScratchMaxSecondaryArena   = 4 << 20
+	nativeBulkScratchMaxRoots            = 64
 )
 
 var nativeBulkWALPayloadPool = sync.Pool{
@@ -297,6 +315,430 @@ func putNativeBulkIndexEncodeArena(arena *indexEncodeArena, bufFull []byte) {
 	nativeBulkIndexEncodeArenaPool.Put(arena)
 }
 
+// nativeBulkPreimageScratch holds bounded, reusable non-escaping batch slices
+// and arenas whose lifetime ends strictly at (*nativeBulkInsertPreimage).Close()
+// (after synchronous CommitNative and NativeJSONTxn.releasePooled complete).
+// Every pointer-bearing slice tracks its allocated high-water length on the
+// struct so release() clears all potentially written elements before returning
+// the scratch to nativeBulkPreimageScratchPool, preventing retained GC roots.
+type nativeBulkPreimageScratch struct {
+	idArena           []byte
+	nameBuf           []byte
+	primary           []memtable.COWMutation
+	additional        []nativeJSONDomainChange
+	additionalMuts    []memtable.COWMutation
+	effects           []txnhistory.Effect
+	dependencies      []txnhistory.Dependency
+	uniqueChecks      []nativeBulkUniqueCheck
+	uniqueEndArena    []byte
+	directPlan        directBufferedInsertPlan
+	primaryEntries    []directBufferedRootEntry
+	indexStateEntries []directBufferedRootEntry
+	secondaryPlans    []directBufferedSecondaryRootPlan
+	secondaryEntries  []directBufferedSecondaryRootEntry
+	secondaryArena    []byte
+	rootNames         []string
+	policies          []backenddb.OrderedRootStoragePolicy
+}
+
+var nativeBulkPreimageScratchPool = sync.Pool{
+	New: func() any {
+		return new(nativeBulkPreimageScratch)
+	},
+}
+
+func getNativeBulkPreimageScratch() *nativeBulkPreimageScratch {
+	return nativeBulkPreimageScratchPool.Get().(*nativeBulkPreimageScratch)
+}
+
+func (s *nativeBulkPreimageScratch) allocIDArena(totalBytes uint64) []byte {
+	if totalBytes == 0 {
+		return nil
+	}
+	if s == nil || totalBytes > nativeBulkScratchMaxIDBytes {
+		return make([]byte, totalBytes)
+	}
+	n := int(totalBytes)
+	if cap(s.idArena) < n {
+		s.idArena = make([]byte, n)
+	} else {
+		s.idArena = s.idArena[:n]
+	}
+	return s.idArena[:n:n]
+}
+
+func (s *nativeBulkPreimageScratch) nameKey(name string) []byte {
+	if len(name) == 0 {
+		return nil
+	}
+	if s == nil || len(name) > nativeBulkScratchMaxNameBytes {
+		return []byte(name)
+	}
+	if cap(s.nameBuf) < len(name) {
+		s.nameBuf = make([]byte, len(name))
+	} else {
+		s.nameBuf = s.nameBuf[:len(name)]
+	}
+	copy(s.nameBuf, name)
+	return s.nameBuf[:len(name):len(name)]
+}
+
+func (s *nativeBulkPreimageScratch) allocPrimary(n int) []memtable.COWMutation {
+	if n <= 0 {
+		return nil
+	}
+	if s == nil || n > nativeBulkScratchMaxPrimary {
+		return make([]memtable.COWMutation, n)
+	}
+	if len(s.primary) > 0 {
+		clear(s.primary)
+	}
+	if cap(s.primary) < n {
+		s.primary = make([]memtable.COWMutation, n)
+	} else {
+		s.primary = s.primary[:n]
+	}
+	return s.primary[:n:n]
+}
+
+func (s *nativeBulkPreimageScratch) allocAdditional(capacity int) []nativeJSONDomainChange {
+	if capacity <= 0 {
+		return nil
+	}
+	if s == nil || capacity > nativeBulkScratchMaxAdditional {
+		return make([]nativeJSONDomainChange, 0, capacity)
+	}
+	if len(s.additional) > 0 {
+		clear(s.additional)
+	}
+	if cap(s.additional) < capacity {
+		s.additional = make([]nativeJSONDomainChange, capacity)
+	} else {
+		s.additional = s.additional[:capacity]
+	}
+	return s.additional[:0:capacity]
+}
+
+func (s *nativeBulkPreimageScratch) allocAdditionalMuts(n int) []memtable.COWMutation {
+	if n <= 0 {
+		return nil
+	}
+	if s == nil || n > nativeBulkScratchMaxAdditionalMuts {
+		return make([]memtable.COWMutation, n)
+	}
+	if len(s.additionalMuts) > 0 {
+		clear(s.additionalMuts)
+	}
+	if cap(s.additionalMuts) < n {
+		s.additionalMuts = make([]memtable.COWMutation, n)
+	} else {
+		s.additionalMuts = s.additionalMuts[:n]
+	}
+	return s.additionalMuts[:n:n]
+}
+
+func (s *nativeBulkPreimageScratch) allocEffects(n int, zeroLen bool) []txnhistory.Effect {
+	if n <= 0 {
+		return nil
+	}
+	if s == nil || n > nativeBulkScratchMaxEffects {
+		if zeroLen {
+			return make([]txnhistory.Effect, 0, n)
+		}
+		return make([]txnhistory.Effect, n)
+	}
+	if len(s.effects) > 0 {
+		clear(s.effects)
+	}
+	if cap(s.effects) < n {
+		s.effects = make([]txnhistory.Effect, n)
+	} else {
+		s.effects = s.effects[:n]
+	}
+	if zeroLen {
+		return s.effects[:0:n]
+	}
+	return s.effects[:n:n]
+}
+
+func (s *nativeBulkPreimageScratch) allocDependencies(n int) []txnhistory.Dependency {
+	if n <= 0 {
+		return nil
+	}
+	if s == nil || n > nativeBulkScratchMaxDependencies {
+		return make([]txnhistory.Dependency, n)
+	}
+	if len(s.dependencies) > 0 {
+		clear(s.dependencies)
+	}
+	if cap(s.dependencies) < n {
+		s.dependencies = make([]txnhistory.Dependency, n)
+	} else {
+		s.dependencies = s.dependencies[:n]
+	}
+	return s.dependencies[:n:n]
+}
+
+func (s *nativeBulkPreimageScratch) allocUniqueChecks(capacity int) []nativeBulkUniqueCheck {
+	if capacity <= 0 {
+		return nil
+	}
+	if s == nil || capacity > nativeBulkScratchMaxUniqueChecks {
+		return make([]nativeBulkUniqueCheck, 0, capacity)
+	}
+	if len(s.uniqueChecks) > 0 {
+		clear(s.uniqueChecks)
+	}
+	if cap(s.uniqueChecks) < capacity {
+		s.uniqueChecks = make([]nativeBulkUniqueCheck, capacity)
+	} else {
+		s.uniqueChecks = s.uniqueChecks[:capacity]
+	}
+	return s.uniqueChecks[:0:capacity]
+}
+
+func (s *nativeBulkPreimageScratch) allocUniqueEndArena(totalBytes uint64) []byte {
+	if totalBytes == 0 {
+		return nil
+	}
+	if s == nil || totalBytes > nativeBulkScratchMaxUniqueEndBytes {
+		return make([]byte, 0, totalBytes)
+	}
+	n := int(totalBytes)
+	if cap(s.uniqueEndArena) < n {
+		s.uniqueEndArena = make([]byte, 0, n)
+	} else {
+		s.uniqueEndArena = s.uniqueEndArena[:0]
+	}
+	return s.uniqueEndArena[:0:n]
+}
+
+func (s *nativeBulkPreimageScratch) allocPrimaryEntries(n int) []directBufferedRootEntry {
+	if n <= 0 {
+		return nil
+	}
+	if s == nil || n > nativeBulkScratchMaxPrimaryEntries {
+		return make([]directBufferedRootEntry, n)
+	}
+	if len(s.primaryEntries) > 0 {
+		clear(s.primaryEntries)
+	}
+	if cap(s.primaryEntries) < n {
+		s.primaryEntries = make([]directBufferedRootEntry, n)
+	} else {
+		s.primaryEntries = s.primaryEntries[:n]
+	}
+	return s.primaryEntries[:n:n]
+}
+
+func (s *nativeBulkPreimageScratch) allocIndexStateEntries(capacity int) []directBufferedRootEntry {
+	if capacity <= 0 {
+		return nil
+	}
+	if s == nil || capacity > nativeBulkScratchMaxIndexState {
+		return make([]directBufferedRootEntry, 0, capacity)
+	}
+	if len(s.indexStateEntries) > 0 {
+		clear(s.indexStateEntries)
+	}
+	if cap(s.indexStateEntries) < capacity {
+		s.indexStateEntries = make([]directBufferedRootEntry, capacity)
+	} else {
+		s.indexStateEntries = s.indexStateEntries[:capacity]
+	}
+	return s.indexStateEntries[:0:capacity]
+}
+
+func (s *nativeBulkPreimageScratch) allocSecondaryPlans(capacity int) []directBufferedSecondaryRootPlan {
+	if capacity <= 0 {
+		return nil
+	}
+	if s == nil || capacity > nativeBulkScratchMaxSecondaryPlans {
+		return make([]directBufferedSecondaryRootPlan, 0, capacity)
+	}
+	if len(s.secondaryPlans) > 0 {
+		clear(s.secondaryPlans)
+	}
+	if cap(s.secondaryPlans) < capacity {
+		s.secondaryPlans = make([]directBufferedSecondaryRootPlan, capacity)
+	} else {
+		s.secondaryPlans = s.secondaryPlans[:capacity]
+	}
+	return s.secondaryPlans[:0:capacity]
+}
+
+func (s *nativeBulkPreimageScratch) allocSecondaryEntries(capacity int) []directBufferedSecondaryRootEntry {
+	if capacity <= 0 {
+		return nil
+	}
+	if s == nil || capacity > nativeBulkScratchMaxSecondaryEntries {
+		return make([]directBufferedSecondaryRootEntry, 0, capacity)
+	}
+	if len(s.secondaryEntries) > 0 {
+		clear(s.secondaryEntries)
+	}
+	if cap(s.secondaryEntries) < capacity {
+		s.secondaryEntries = make([]directBufferedSecondaryRootEntry, capacity)
+	} else {
+		s.secondaryEntries = s.secondaryEntries[:capacity]
+	}
+	return s.secondaryEntries[:0:capacity]
+}
+
+func (s *nativeBulkPreimageScratch) allocSecondaryArena(capacity int) []byte {
+	if capacity <= 0 {
+		return nil
+	}
+	if s == nil || capacity > nativeBulkScratchMaxSecondaryArena {
+		return make([]byte, 0, capacity)
+	}
+	if cap(s.secondaryArena) < capacity {
+		s.secondaryArena = make([]byte, 0, capacity)
+	} else {
+		s.secondaryArena = s.secondaryArena[:0]
+	}
+	return s.secondaryArena[:0:capacity]
+}
+
+func (s *nativeBulkPreimageScratch) allocRootNames(capacity int) []string {
+	if capacity <= 0 {
+		return nil
+	}
+	if s == nil || capacity > nativeBulkScratchMaxRoots {
+		return make([]string, 0, capacity)
+	}
+	if len(s.rootNames) > 0 {
+		clear(s.rootNames)
+	}
+	if cap(s.rootNames) < capacity {
+		s.rootNames = make([]string, capacity)
+	} else {
+		s.rootNames = s.rootNames[:capacity]
+	}
+	return s.rootNames[:0:capacity]
+}
+
+func (s *nativeBulkPreimageScratch) allocPolicies(capacity int) []backenddb.OrderedRootStoragePolicy {
+	if capacity <= 0 {
+		return nil
+	}
+	if s == nil || capacity > nativeBulkScratchMaxRoots {
+		return make([]backenddb.OrderedRootStoragePolicy, 0, capacity)
+	}
+	if cap(s.policies) < capacity {
+		s.policies = make([]backenddb.OrderedRootStoragePolicy, 0, capacity)
+	} else {
+		s.policies = s.policies[:0]
+	}
+	return s.policies[:0:capacity]
+}
+
+func (s *nativeBulkPreimageScratch) release() {
+	if s == nil {
+		return
+	}
+	s.directPlan = directBufferedInsertPlan{}
+	if len(s.primary) > 0 {
+		clear(s.primary)
+		s.primary = s.primary[:0]
+	}
+	if len(s.additional) > 0 {
+		clear(s.additional)
+		s.additional = s.additional[:0]
+	}
+	if len(s.additionalMuts) > 0 {
+		clear(s.additionalMuts)
+		s.additionalMuts = s.additionalMuts[:0]
+	}
+	if len(s.effects) > 0 {
+		clear(s.effects)
+		s.effects = s.effects[:0]
+	}
+	if len(s.dependencies) > 0 {
+		clear(s.dependencies)
+		s.dependencies = s.dependencies[:0]
+	}
+	if len(s.uniqueChecks) > 0 {
+		clear(s.uniqueChecks)
+		s.uniqueChecks = s.uniqueChecks[:0]
+	}
+	if len(s.primaryEntries) > 0 {
+		clear(s.primaryEntries)
+		s.primaryEntries = s.primaryEntries[:0]
+	}
+	if len(s.indexStateEntries) > 0 {
+		clear(s.indexStateEntries)
+		s.indexStateEntries = s.indexStateEntries[:0]
+	}
+	if len(s.secondaryPlans) > 0 {
+		clear(s.secondaryPlans)
+		s.secondaryPlans = s.secondaryPlans[:0]
+	}
+	if len(s.secondaryEntries) > 0 {
+		clear(s.secondaryEntries)
+		s.secondaryEntries = s.secondaryEntries[:0]
+	}
+	if len(s.rootNames) > 0 {
+		clear(s.rootNames)
+		s.rootNames = s.rootNames[:0]
+	}
+	s.idArena = s.idArena[:0]
+	s.nameBuf = s.nameBuf[:0]
+	s.uniqueEndArena = s.uniqueEndArena[:0]
+	s.secondaryArena = s.secondaryArena[:0]
+	s.policies = s.policies[:0]
+
+	if cap(s.idArena) > nativeBulkScratchMaxIDBytes {
+		s.idArena = nil
+	}
+	if cap(s.nameBuf) > nativeBulkScratchMaxNameBytes {
+		s.nameBuf = nil
+	}
+	if cap(s.primary) > nativeBulkScratchMaxPrimary {
+		s.primary = nil
+	}
+	if cap(s.additional) > nativeBulkScratchMaxAdditional {
+		s.additional = nil
+	}
+	if cap(s.additionalMuts) > nativeBulkScratchMaxAdditionalMuts {
+		s.additionalMuts = nil
+	}
+	if cap(s.effects) > nativeBulkScratchMaxEffects {
+		s.effects = nil
+	}
+	if cap(s.dependencies) > nativeBulkScratchMaxDependencies {
+		s.dependencies = nil
+	}
+	if cap(s.uniqueChecks) > nativeBulkScratchMaxUniqueChecks {
+		s.uniqueChecks = nil
+	}
+	if cap(s.uniqueEndArena) > nativeBulkScratchMaxUniqueEndBytes {
+		s.uniqueEndArena = nil
+	}
+	if cap(s.primaryEntries) > nativeBulkScratchMaxPrimaryEntries {
+		s.primaryEntries = nil
+	}
+	if cap(s.indexStateEntries) > nativeBulkScratchMaxIndexState {
+		s.indexStateEntries = nil
+	}
+	if cap(s.secondaryPlans) > nativeBulkScratchMaxSecondaryPlans {
+		s.secondaryPlans = nil
+	}
+	if cap(s.secondaryEntries) > nativeBulkScratchMaxSecondaryEntries {
+		s.secondaryEntries = nil
+	}
+	if cap(s.secondaryArena) > nativeBulkScratchMaxSecondaryArena {
+		s.secondaryArena = nil
+	}
+	if cap(s.rootNames) > nativeBulkScratchMaxRoots {
+		s.rootNames = nil
+	}
+	if cap(s.policies) > nativeBulkScratchMaxRoots {
+		s.policies = nil
+	}
+	nativeBulkPreimageScratchPool.Put(s)
+}
+
 type nativeBulkInsertPreimage struct {
 	name                    string
 	incarnation             uint64
@@ -318,6 +760,7 @@ type nativeBulkInsertPreimage struct {
 	hasPayloadCRC           bool
 	direct                  *directBufferedInsertPlan
 	uniqueChecks            []nativeBulkUniqueCheck
+	scratch                 *nativeBulkPreimageScratch
 	consumedOwned           bool
 }
 
@@ -328,16 +771,20 @@ func (p *nativeBulkInsertPreimage) Close() {
 	lease := p.lease
 	pooled := p.payloadPooled
 	prebuiltEffects := p.prebuiltEffects
+	scratch := p.scratch
 	*p = nativeBulkInsertPreimage{}
 	if prebuiltEffects != nil {
 		prebuiltEffects.Release()
 	}
-	if lease != nil {
-		lease.Close()
-	}
 	if pooled != nil && cap(*pooled) <= nativeBulkWALPayloadPoolMaxCap {
 		*pooled = (*pooled)[:0]
 		nativeBulkWALPayloadPool.Put(pooled)
+	}
+	if scratch != nil {
+		scratch.release()
+	}
+	if lease != nil {
+		lease.Close()
 	}
 }
 
@@ -647,11 +1094,13 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 	if err != nil {
 		return nil, err
 	}
+	scratch := getNativeBulkPreimageScratch()
 	p := &nativeBulkInsertPreimage{
 		name:        name,
 		incarnation: incarnation,
 		schema:      schemaWeak,
 		lease:       lease,
+		scratch:     scratch,
 	}
 	defer func() {
 		if pre == nil {
@@ -816,10 +1265,11 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		}
 	}
 
-	// Copy all IDs into one contiguous batch arena (1 allocation instead of N).
-	// Documents are borrowed read-only during this synchronous one-shot insert
-	// and copied once into the WAL payload and once into COWWriter.Prepare.
-	idArena := make([]byte, totalIDBytes)
+	// Copy all IDs into one contiguous batch arena (1 allocation instead of N,
+	// recycled via p.scratch on pre.Close). Documents are borrowed read-only
+	// during this synchronous one-shot insert and copied once into the WAL
+	// payload and once into COWWriter.Prepare (or adopted zero-copy when owned).
+	idArena := scratch.allocIDArena(totalIDBytes)
 	items, itemsPooled := getNativeBulkItems(n)
 	defer func() {
 		if itemsPooled != nil {
@@ -977,13 +1427,13 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 				return nil, err
 			}
 		}
-		primary = make([]memtable.COWMutation, n)
-		effects = make([]txnhistory.Effect, n)
-		dependencies = make([]txnhistory.Dependency, 1+n+tplDepCount)
+		primary = scratch.allocPrimary(n)
+		effects = scratch.allocEffects(n, false)
+		dependencies = scratch.allocDependencies(1 + n + tplDepCount)
 		dependencies[0] = txnhistory.Dependency{
 			Namespace: txnhistory.Namespace{Kind: txnhistory.CatalogNamespace},
 			Kind:      txnhistory.PointEffect,
-			Key:       []byte(name),
+			Key:       scratch.nameKey(name),
 		}
 		for i := 0; i < n; i++ {
 			origIdx := orderedItemIndex(order, i)
@@ -1038,7 +1488,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 			}
 		}()
 		if !isTemplateV1 && n >= 256 && ((ownedValues && isBSON) || runtime.GOMAXPROCS(0) > 1) {
-			primary = make([]memtable.COWMutation, n)
+			primary = scratch.allocPrimary(n)
 			for i := 0; i < n; i++ {
 				origIdx := orderedItemIndex(order, i)
 				item := items[origIdx]
@@ -1265,7 +1715,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		if err = admitMandatory(planCharge); err != nil {
 			return nil, err
 		}
-		direct, err = buildNativeCRUDFinalPlanWithRootNames(name, planner.primaryRoot, planner.indexStateRoot, plannerOpts, runtimes, changed, stateEntries, roots)
+		direct, err = buildNativeBulkInsertFinalPlan(name, planner.primaryRoot, planner.indexStateRoot, plannerOpts, runtimes, changed, stateEntries, roots, scratch)
 		if err != nil {
 			return nil, err
 		}
@@ -1379,9 +1829,9 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		}
 		if len(primary) != len(direct.primaryEntries) {
 			releaseOptionalAsyncPrimary()
-			primary = make([]memtable.COWMutation, len(direct.primaryEntries))
+			primary = scratch.allocPrimary(len(direct.primaryEntries))
 		}
-		additional, effects, err = extractNativeInsertEffects(name, incarnation, direct, primary, admitMandatory, meta)
+		additional, effects, err = extractNativeInsertEffectsWithScratch(name, incarnation, direct, primary, admitMandatory, scratch, meta)
 		if err != nil {
 			return nil, err
 		}
@@ -1406,11 +1856,11 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 			}
 		}
 
-		dependencies = make([]txnhistory.Dependency, 1+len(primary)+uniqueDepCount+tplDepCount)
+		dependencies = scratch.allocDependencies(1 + len(primary) + uniqueDepCount + tplDepCount)
 		dependencies[0] = txnhistory.Dependency{
 			Namespace: txnhistory.Namespace{Kind: txnhistory.CatalogNamespace},
 			Kind:      txnhistory.PointEffect,
-			Key:       []byte(name),
+			Key:       scratch.nameKey(name),
 		}
 		for i := range primary {
 			dep := &dependencies[1+i]
@@ -1420,8 +1870,8 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		}
 		depOff := 1 + len(primary)
 		if uniqueDepCount > 0 {
-			uniqueChecks = make([]nativeBulkUniqueCheck, 0, uniqueRuns)
-			uniqueEndArena := make([]byte, 0, uniqueEndBytes)
+			uniqueChecks = scratch.allocUniqueChecks(uniqueRuns)
+			uniqueEndArena := scratch.allocUniqueEndArena(uniqueEndBytes)
 			uIdx := 0
 			for _, run := range direct.secondaryRootPlans {
 				rt := runtimes[run.runtimeIdx]

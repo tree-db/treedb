@@ -177,6 +177,10 @@ func cowPackChunkedKeysEmptyInline(entries []COWMutation, runEntries []cowDeltaE
 			// slab >= 32KiB (where cowAllocation(slab) == slab) automatically
 			// satisfies cowAllocation(pBytes) <= sum(cowAllocation(kl)) without
 			// recomputing per-key charges.
+			for end > 1 && pBytes > 32752 && pBytes < 32768 {
+				end--
+				pBytes -= uint64(len(entries[end].Key))
+			}
 			canPack := end > 1 && pBytes > 0
 			if canPack && pBytes < slab {
 				var pAdmitted uint64
@@ -227,6 +231,88 @@ func cowPackChunkedKeysEmptyInline(entries []COWMutation, runEntries []cowDeltaE
 		}
 		for kIdx := i; kIdx < j; kIdx++ {
 			runEntries[kIdx] = cowDeltaEntry{key: string(entries[kIdx].Key), value: cowEmptyInlineValue}
+		}
+		i = j
+	}
+}
+
+// cowPackChunkedKeyStrings packs entry keys into page-aligned (>=32KiB) and
+// zero-overhead <=512B arenas so total cowAllocation(chunk) never exceeds
+// min(perKeyAdmitted, keyBudget). Callers fill runEntries[i].value separately.
+func cowPackChunkedKeyStrings(entries []COWMutation, runEntries []cowDeltaEntry, totalKeyBytes, perKeyAdmitted, keyBudget uint64) {
+	limit := perKeyAdmitted
+	if keyBudget < limit {
+		limit = keyBudget
+	}
+	start := 0
+	if totalKeyBytes >= 32768 && limit >= 32768 {
+		slab := limit &^ 8191
+		if maxSlab := totalKeyBytes &^ 8191; maxSlab < slab {
+			slab = maxSlab
+		}
+		if slab >= 32768 {
+			var pBytes uint64
+			end := 0
+			for end < len(entries) {
+				kl := uint64(len(entries[end].Key))
+				if pBytes+kl > slab {
+					break
+				}
+				pBytes += kl
+				end++
+			}
+			for end > 1 && pBytes > 32752 && pBytes < 32768 {
+				end--
+				pBytes -= uint64(len(entries[end].Key))
+			}
+			canPack := end > 1 && pBytes > 0
+			if canPack && pBytes < slab {
+				var pAdmitted uint64
+				for i := 0; i < end; i++ {
+					pAdmitted += cowAllocation(uint64(len(entries[i].Key)))
+				}
+				canPack = cowAllocation(pBytes) <= pAdmitted
+			}
+			if canPack {
+				arena := make([]byte, pBytes)
+				off := 0
+				for i := 0; i < end; i++ {
+					k := entries[i].Key
+					runEntries[i].key = cowCopyKeyBytes(arena, off, k)
+					off += len(k)
+				}
+				start = end
+			}
+		}
+	}
+	for i := start; i < len(entries); {
+		var cBytes, cAdmitted uint64
+		j := i
+		for j < len(entries) {
+			kl := uint64(len(entries[j].Key))
+			if cBytes+kl > 512 {
+				break
+			}
+			cBytes += kl
+			cAdmitted += cowAllocation(kl)
+			j++
+		}
+		if j-i > 1 && cBytes > 0 && cowAllocation(cBytes) <= cAdmitted {
+			chunk := make([]byte, cBytes)
+			off := 0
+			for kIdx := i; kIdx < j; kIdx++ {
+				k := entries[kIdx].Key
+				runEntries[kIdx].key = cowCopyKeyBytes(chunk, off, k)
+				off += len(k)
+			}
+			i = j
+			continue
+		}
+		if j == i {
+			j = i + 1
+		}
+		for kIdx := i; kIdx < j; kIdx++ {
+			runEntries[kIdx].key = string(entries[kIdx].Key)
 		}
 		i = j
 	}
@@ -317,12 +403,19 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 			logicalDelta:  logicalDelta,
 		}
 	}
+	prepackedKeys := false
+	if keyArena == nil && bytesToStringZeroCopy && totalKeyBytes > 0 && valSide < payloadCharge {
+		cowPackChunkedKeyStrings(entries, runEntries, totalKeyBytes, perKeyAdmitted, payloadCharge-valSide)
+		prepackedKeys = true
+	}
 	encodeRange := func(lo, hi, kOff, vOff int) cowLogicalDelta {
 		var delta cowLogicalDelta
 		for i := lo; i < hi; i++ {
 			e := &entries[i]
 			var ownedKey string
-			if keyArena != nil && len(e.Key) > 0 {
+			if prepackedKeys {
+				ownedKey = runEntries[i].key
+			} else if keyArena != nil && len(e.Key) > 0 {
 				ownedKey = cowCopyKeyBytes(keyArena, kOff, e.Key)
 				kOff += len(e.Key)
 			} else {
@@ -412,27 +505,34 @@ func BuildCOWPrebuiltBulkOwnedValues(entries []COWMutation, payloadCharge, owned
 			useKeyArena = true
 		}
 	}
+	keyBudget := payloadCharge
 	if ownedBackingBytes > 0 {
 		backingCharge := cowAllocation(ownedBackingBytes)
 		if keySide > payloadCharge || backingCharge > payloadCharge-keySide {
 			return BuildCOWPrebuiltBulk(entries, payloadCharge)
 		}
+		keyBudget = payloadCharge - backingCharge
 	}
 	var keyArena []byte
 	if useKeyArena {
 		keyArena = make([]byte, totalKeyBytes)
 	}
 	runEntries := make([]cowDeltaEntry, len(entries))
+	prepackedKeys := false
+	if !useKeyArena && totalKeyBytes > 0 {
+		cowPackChunkedKeyStrings(entries, runEntries, totalKeyBytes, perKeyAdmitted, keyBudget)
+		prepackedKeys = true
+	}
 	keyOff := 0
 	var logicalDelta cowLogicalDelta
 	for i := range entries {
 		e := entries[i]
 		var ownedKey string
-		if keyArena != nil && len(e.Key) > 0 {
-			dst := keyArena[keyOff : keyOff+len(e.Key)]
-			copy(dst, e.Key)
+		if prepackedKeys {
+			ownedKey = runEntries[i].key
+		} else if keyArena != nil && len(e.Key) > 0 {
+			ownedKey = cowCopyKeyBytes(keyArena, keyOff, e.Key)
 			keyOff += len(e.Key)
-			ownedKey = bytesToStringNoCopy(dst)
 		} else {
 			ownedKey = string(e.Key)
 		}

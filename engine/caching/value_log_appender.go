@@ -2,6 +2,7 @@ package caching
 
 import (
 	"fmt"
+	"math/bits"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -288,10 +289,48 @@ func (a *cachingValueLogAppender) appendValuesSequential(startRID uint64, values
 	defer a.inflight.Add(-1)
 
 	chunks := laneCount
-	if len(values) < chunks {
-		chunks = len(values)
+	var startLane int
+	if active > 1 && laneCount >= 4 && !durabilitycut.Enabled() {
+		concurrency := int(active)
+		if concurrency > laneCount {
+			concurrency = laneCount
+		}
+		chunks = laneCount / concurrency
+		if chunks < 1 {
+			chunks = 1
+		}
+		if laneCount&(laneCount-1) == 0 && chunks > 1 {
+			chunks = 1 << (bits.Len(uint(chunks)) - 1)
+		}
+		if len(values) < chunks {
+			chunks = len(values)
+		}
+		startLane = int((a.nextLaneRR.Add(uint64(chunks)) - uint64(chunks)) % uint64(laneCount))
+	} else {
+		if len(values) < chunks {
+			chunks = len(values)
+		}
+		startLane = a.selectSequentialAppendStartLane(laneCount, int((startRID-1)%uint64(laneCount)), active)
 	}
-	startLane := a.selectSequentialAppendStartLane(laneCount, int((startRID-1)%uint64(laneCount)), active)
+
+	n := len(values)
+	if chunks == 1 {
+		records := getValueLogRecords(n)
+		defer putValueLogRecordsNoClear(records)
+		for i := range values {
+			records[i] = valuelog.Record{
+				RID:   startRID + uint64(i),
+				Value: values[i],
+			}
+		}
+		ptrs, err := a.appendRecordsToLaneWithOptions(resolveLane(startLane), records, false)
+		if err != nil {
+			return nil, err
+		}
+		out := append([]page.ValuePtr(nil), ptrs...)
+		putValueLogPtrs(ptrs)
+		return out, nil
+	}
 
 	type strideBatch struct {
 		offset  int
@@ -307,7 +346,6 @@ func (a *cachingValueLogAppender) appendValuesSequential(startRID uint64, values
 	} else {
 		batches = make([]strideBatch, chunks)
 	}
-	n := len(values)
 	for c := 0; c < chunks; c++ {
 		cnt := (n - c + chunks - 1) / chunks
 		recBuf := getValueLogRecordsCap(cnt)

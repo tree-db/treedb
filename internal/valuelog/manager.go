@@ -17,13 +17,13 @@ import (
 	"time"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/limits"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 	templ "treedb.dev/internal/template"
 )
 
@@ -2698,9 +2698,97 @@ func (m *Manager) prepareScanDir(dir string) error {
 // on the hot path so CurrentSetNoRefresh remains sufficient for immediate
 // publish/read-after-write visibility.
 func (m *Manager) RegisterSegment(path string, id uint32) error {
+	m.mu.RLock()
+	if m.closing {
+		m.mu.RUnlock()
+		return os.ErrClosed
+	}
+	if _, ok := m.files[id]; ok {
+		m.mu.RUnlock()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.registerSegmentLocked(path, id, false)
+	}
+	dictLookup := m.dictLookup
+	templateLookup := m.templateLookup
+	templateDecodeOpts := m.templateDecodeOpts
+	templateDefCache := m.templateDefCache
+	m.mu.RUnlock()
+
+	f, err := currentOpenSegmentFile()(path, id, dictLookup, templateLookup, templateDecodeOpts, templateDefCache)
+	if err != nil {
+		if f == nil {
+			return err
+		}
+		actual := f.Close()
+		for i := range f.constructionParents {
+			actual = errors.Join(actual, f.closeConstructionParent(i))
+		}
+		if actual != nil {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.fileAliases.Add(1)
+			f.manager, f.terminalAttempted, f.terminalErr = m, true, errors.Join(err, actual)
+			m.retainOriginalFileFailureLocked(f)
+			return m.closeErr
+		}
+		return err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.registerSegmentLocked(path, id, false)
+	if m.closing {
+		closeErr := f.Close()
+		for i := range f.constructionParents {
+			closeErr = errors.Join(closeErr, f.closeConstructionParent(i))
+		}
+		if closeErr != nil {
+			m.fileAliases.Add(1)
+			f.manager, f.terminalAttempted, f.terminalErr = m, true, errors.Join(os.ErrClosed, closeErr)
+			m.retainOriginalFileFailureLocked(f)
+			return m.closeErr
+		}
+		return os.ErrClosed
+	}
+	if m.files == nil {
+		m.files = make(map[uint32]*File, 16)
+	}
+	if _, ok := m.files[id]; ok {
+		closeErr := f.Close()
+		for i := range f.constructionParents {
+			closeErr = errors.Join(closeErr, f.closeConstructionParent(i))
+		}
+		if closeErr != nil {
+			m.fileAliases.Add(1)
+			f.manager, f.terminalAttempted, f.terminalErr = m, true, closeErr
+			m.retainOriginalFileFailureLocked(f)
+			return m.closeErr
+		}
+		return m.registerSegmentLocked(path, id, false)
+	}
+	metadata := m.producerMetadata
+	charge := uint64(0)
+	if metadata != nil {
+		charge = retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(File{}))) +
+			retainedalloc.AllocationCharge(2*uint64(len(path))+128+3*retirementParentRetentionEnvelope)
+		if f.constructionParents == ([2]*os.File{}) {
+			charge -= 2 * retirementParentRetentionEnvelope
+		}
+		if err := metadata.AddPending(charge); err != nil {
+			closeErr := f.Close()
+			for i := range f.constructionParents {
+				closeErr = errors.Join(closeErr, f.closeConstructionParent(i))
+			}
+			if closeErr != nil {
+				m.fileAliases.Add(1)
+				f.manager, f.terminalAttempted, f.terminalErr = m, true, errors.Join(err, closeErr)
+				m.retainOriginalFileFailureLocked(f)
+				return m.closeErr
+			}
+			return err
+		}
+	}
+	return m.finishRegisterSegmentLocked(id, f, metadata, charge, false)
 }
 
 func (m *Manager) registerSegmentLocked(path string, id uint32, discovery bool) error {
@@ -2778,6 +2866,10 @@ func (m *Manager) registerSegmentLocked(path string, id uint32, discovery bool) 
 		charge -= temporary
 		metadata.RemovePending(temporary)
 	}
+	return m.finishRegisterSegmentLocked(id, f, metadata, charge, discovery)
+}
+
+func (m *Manager) finishRegisterSegmentLocked(id uint32, f *File, metadata *retainedalloc.Owner, charge uint64, discovery bool) error {
 	f.producerMetadata, f.producerCharge = metadata, charge
 	if err := validateRegisteredSegmentAuthority(f); err != nil {
 		if m.stableResourcePins != nil || !errors.Is(err, rootpublication.ErrStableIdentityUnsupported) {

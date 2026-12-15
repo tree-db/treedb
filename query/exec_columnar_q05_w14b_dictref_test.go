@@ -771,7 +771,7 @@ func TestW14B_Q05_TightMemoryAndScanLimits(t *testing.T) {
 			fn := func(b *collections.ProjectedColumnBatch) bool { return b.PartIdx%2 == 0 }
 			globalStrDistinctDictRefAllowPartHook.Store(&fn)
 		}
-		for _, workers := range []int{1, 4} {
+		for _, workers := range []int{1, 4, 8} {
 			cp, err := Compile(col, mgr, plan, QueryOptions{
 				NullSemantics:  NullSemanticsSQL,
 				Workers:        workers,
@@ -980,7 +980,7 @@ func TestW14B_Q05_DictRefCumulativeBudgetAndFallback(t *testing.T) {
 		globalStrDistinctStatsHook.Store(&statsFn)
 		defer globalStrDistinctStatsHook.Store(nil)
 
-		for _, workers := range []int{1, 4} {
+		for _, workers := range []int{1, 4, 8} {
 			cp, err := Compile(col, mgr, plan, QueryOptions{
 				NullSemantics:  NullSemanticsSQL,
 				Workers:        workers,

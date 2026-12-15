@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	iwire "treedb.dev/internal/nativewire"
@@ -250,6 +251,21 @@ func (c *cbPipeTestCoordinator) CoordinateRead(_ context.Context, req ClusterRea
 	}, nil
 }
 
+func cbPipeWaitStat(t *testing.T, srv *Server, key string, want uint64) uint64 {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		val, _ := strconv.ParseUint(srv.Stats()[key], 10, 64)
+		if val >= want {
+			return val
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for stat %s >= %d (got %d)", key, want, val)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestNativewireReadPipeline(t *testing.T) {
 	t.Run("pipelined_1_to_64_single_and_multi_id_missing_empty_dups_buffered_zero_flush", func(t *testing.T) {
 		srv, mgr, _, addr, cleanup := cbPipeOpenTCPServer(t)
@@ -268,9 +284,11 @@ func TestNativewireReadPipeline(t *testing.T) {
 		defer rc.close()
 		handle := rc.openCollectionHandle(t, "pipe_col")
 
+		// Synchronize baseline stats after Hello + OpenCollection (2 outbound frames)
+		// so socket-write completion races cannot skew baseline counts.
 		beforeStats := mgr.StatsSnapshot()
+		beforeFramesOut := cbPipeWaitStat(t, srv, nativeStatsPrefix+"frames.out_total", 2)
 		beforeFramesIn, _ := strconv.ParseUint(srv.Stats()[nativeStatsPrefix+"frames.in_total"], 10, 64)
-		beforeFramesOut, _ := strconv.ParseUint(srv.Stats()[nativeStatsPrefix+"frames.out_total"], 10, 64)
 		beforeReqsCompleted, _ := strconv.ParseUint(srv.Stats()[nativeStatsPrefix+"requests.completed_total"], 10, 64)
 
 		const totalFrames = 64
@@ -363,8 +381,8 @@ func TestNativewireReadPipeline(t *testing.T) {
 				beforeStats.IndexedFlushForcedDrains, afterStats.IndexedFlushForcedDrains,
 				beforeStats.IndexedFlushCalls, afterStats.IndexedFlushCalls)
 		}
+		afterFramesOut := cbPipeWaitStat(t, srv, nativeStatsPrefix+"frames.out_total", beforeFramesOut+totalFrames)
 		afterFramesIn, _ := strconv.ParseUint(srv.Stats()[nativeStatsPrefix+"frames.in_total"], 10, 64)
-		afterFramesOut, _ := strconv.ParseUint(srv.Stats()[nativeStatsPrefix+"frames.out_total"], 10, 64)
 		afterReqsCompleted, _ := strconv.ParseUint(srv.Stats()[nativeStatsPrefix+"requests.completed_total"], 10, 64)
 		if afterFramesIn-beforeFramesIn != totalFrames ||
 			afterFramesOut-beforeFramesOut != totalFrames ||
@@ -509,23 +527,45 @@ func TestNativewireReadPipeline(t *testing.T) {
 		b1, _ := appendGetManyRequestBodyRef(nil, "", hA, true, [][]byte{[]byte("k-0002")})
 		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: reqIDs[1]}, b1)
 
-		// 2: col_b LocalStale (different collection -> stops wave 0..1 cleanly without Discard)
+		// 2: Compressed v1 GetMany frame immediately following compatible reads 0..1
+		// (must set FrameFlagCompressed so the drain stops cleanly without Discard).
 		reqIDs[2] = rc.nextReqID()
-		b2, _ := appendGetManyRequestBodyRef(nil, "", hB, true, [][]byte{[]byte("k-0003")})
-		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: reqIDs[2]}, b2)
+		compIDs := make([][]byte, 48)
+		for idx := range compIDs {
+			compIDs[idx] = []byte("k-0005")
+		}
+		b2Plain, _ := appendGetManyRequestBodyRef(nil, "", hA, true, compIDs)
+		b2Comp, compOK, compErr := compressFrameBody(CompressionZstd, b2Plain, nil)
+		if compErr != nil {
+			t.Fatalf("compress frame 2: %v", compErr)
+		}
+		if !compOK {
+			t.Fatalf("expected compressFrameBody to compress %d-byte fixture", len(b2Plain))
+		}
+		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{
+			Type:      iwire.FrameRequest,
+			Flags:     iwire.FrameFlagCompressed,
+			StreamID:  1,
+			RequestID: reqIDs[2],
+		}, b2Comp)
 
-		// 3: col_b LeaderRead (different consistency -> must invoke coordinator!)
+		// 3: col_b LocalStale (different collection)
 		reqIDs[3] = rc.nextReqID()
-		b3, err := appendGetManyRequestBodyRefOptions(nil, "", hB, true, [][]byte{[]byte("k-0004")}, ReadOptions{
+		b3, _ := appendGetManyRequestBodyRef(nil, "", hB, true, [][]byte{[]byte("k-0003")})
+		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: reqIDs[3]}, b3)
+
+		// 4: col_b LeaderRead (different consistency -> must invoke coordinator!)
+		reqIDs[4] = rc.nextReqID()
+		b4, err := appendGetManyRequestBodyRefOptions(nil, "", hB, true, [][]byte{[]byte("k-0004")}, ReadOptions{
 			ConsistencyPolicy: ConsistencyLeaderRead,
 		})
 		if err != nil {
 			t.Fatalf("encode leader read: %v", err)
 		}
-		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: reqIDs[3]}, b3)
+		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: reqIDs[4]}, b4)
 
-		// 4: CommandGetMany v2 (typed document service unconfigured -> must return FrameError, not coalesce)
-		reqIDs[4] = rc.nextReqID()
+		// 5: CommandGetMany v2 (typed document service unconfigured -> must return FrameError, not coalesce)
+		reqIDs[5] = rc.nextReqID()
 		var v2Body []byte
 		v2Body, err = iwire.AppendSection(v2Body, iwire.Section{
 			ID:    iwire.SectionCommandHeader,
@@ -538,22 +578,7 @@ func TestNativewireReadPipeline(t *testing.T) {
 		v2Body, _ = iwire.AppendSection(v2Body, iwire.Section{ID: iwire.SectionDocumentIDs, Bytes: mustEncodeByteVector(t, [][]byte{[]byte("k-0001")})})
 		v2Body, _ = iwire.AppendSection(v2Body, iwire.Section{ID: iwire.SectionExpectedGeneration, Bytes: binary.AppendUvarint(nil, 1)})
 		v2Body, _ = iwire.AppendSection(v2Body, iwire.Section{ID: iwire.SectionDeadline, Bytes: binary.AppendUvarint(nil, uint64(time.Now().Add(time.Minute).UnixNano()))})
-		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: reqIDs[4]}, v2Body)
-
-		// 5: Compressed v1 GetMany frame (compressed flag -> must bypass pipeline and succeed via handleFrame)
-		reqIDs[5] = rc.nextReqID()
-		b5Plain, _ := appendGetManyRequestBodyRef(nil, "", hA, true, [][]byte{[]byte("k-0005")})
-		b5Comp, compOK, compErr := compressFrameBody(CompressionZstd, b5Plain, nil)
-		if compErr != nil {
-			t.Fatalf("compress frame 5: %v", compErr)
-		}
-		f5Flags := uint32(0)
-		f5Body := b5Plain
-		if compOK {
-			f5Flags = iwire.FrameFlagCompressed
-			f5Body = b5Comp
-		}
-		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, Flags: f5Flags, StreamID: 1, RequestID: reqIDs[5]}, f5Body)
+		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: reqIDs[5]}, v2Body)
 
 		if err := writeAll(rc.conn, wireBatch); err != nil {
 			t.Fatalf("writeAll mixed batch: %v", err)
@@ -578,18 +603,32 @@ func TestNativewireReadPipeline(t *testing.T) {
 			if hdr.RequestID != reqIDs[i] {
 				t.Fatalf("resp %d reqID=%d, want %d", i, hdr.RequestID, reqIDs[i])
 			}
-			if i == 4 {
+			if i == 5 {
 				if hdr.Type != iwire.FrameError {
-					t.Fatalf("resp 4 (v2): got type=%d, want FrameError", hdr.Type)
+					t.Fatalf("resp 5 (v2): got type=%d, want FrameError", hdr.Type)
 				}
 				continue
 			}
 			if hdr.Type != iwire.FrameResponse {
 				t.Fatalf("resp %d: got type=%d, want FrameResponse", i, hdr.Type)
 			}
-			wantID := fmt.Sprintf("k-%04d", i+1)
-			if i == 5 {
-				wantID = "k-0005"
+			if i == 2 {
+				docs, pres, err := cbPipeDecodeGetManyResp(srv.limits, body, compIDs)
+				if err != nil || len(docs) != len(compIDs) || !pres[0] || !bytes.Contains(docs[0], []byte("k-0005")) {
+					t.Fatalf("resp 2 (compressed) decode: len=%d pres0=%v err=%v", len(docs), len(pres) > 0 && pres[0], err)
+				}
+				continue
+			}
+			var wantID string
+			switch i {
+			case 0:
+				wantID = "k-0001"
+			case 1:
+				wantID = "k-0002"
+			case 3:
+				wantID = "k-0003"
+			case 4:
+				wantID = "k-0004"
 			}
 			docs, pres, err := cbPipeDecodeGetManyResp(srv.limits, body, [][]byte{[]byte(wantID)})
 			if err != nil || !pres[0] {
@@ -788,6 +827,226 @@ func TestNativewireReadPipeline(t *testing.T) {
 		for err := range errCh {
 			t.Fatal(err)
 		}
+	})
+
+	t.Run("wave_byte_budget_fallback_preserves_fifo_without_rejecting", func(t *testing.T) {
+		srv, mgr, _, addr, cleanup := cbPipeOpenTCPServer(t)
+		defer cleanup()
+
+		col := cbPipeCreateAndSeed(t, mgr, "jumbo_pipe", 0, collections.DocumentFormatJSON)
+		// Insert 4 valid ~320 KiB documents so a 4-frame pipelined wave exceeds the
+		// 1 MiB readPipelineMaxWavePayloadBytes cap (~1.28 MiB) and triggers exact
+		// FIFO one-at-a-time fallback without rejecting any valid read.
+		const numDocs = 4
+		const padLen = 320 << 10
+		wantDocs := make([][]byte, numDocs)
+		for i := 0; i < numDocs; i++ {
+			ch := byte('A' + i)
+			doc := []byte(fmt.Sprintf(`{"id":"big-%d","pad":"%s"}`, i, strings.Repeat(string(ch), padLen)))
+			wantDocs[i] = doc
+			if _, err := col.Insert([]byte(fmt.Sprintf("big-%d", i)), doc); err != nil {
+				t.Fatalf("insert big-%d: %v", i, err)
+			}
+		}
+
+		rc := cbPipeDialAndHello(t, addr, srv.limits, CompressionNone)
+		defer rc.close()
+		h := rc.openCollectionHandle(t, "jumbo_pipe")
+
+		beforeFramesOut := cbPipeWaitStat(t, srv, nativeStatsPrefix+"frames.out_total", 2)
+		beforeReqsCompleted, _ := strconv.ParseUint(srv.Stats()[nativeStatsPrefix+"requests.completed_total"], 10, 64)
+
+		var wireBatch []byte
+		reqIDs := make([]uint64, numDocs)
+		for i := 0; i < numDocs; i++ {
+			reqIDs[i] = rc.nextReqID()
+			body, err := appendGetManyRequestBodyRef(nil, "", h, true, [][]byte{[]byte(fmt.Sprintf("big-%d", i))})
+			if err != nil {
+				t.Fatalf("encode big-%d: %v", i, err)
+			}
+			wireBatch, err = cbPipeAppendFrame(wireBatch, iwire.Header{
+				Type:      iwire.FrameRequest,
+				StreamID:  uint64(i + 1),
+				RequestID: reqIDs[i],
+			}, body)
+			if err != nil {
+				t.Fatalf("append big-%d: %v", i, err)
+			}
+		}
+		if err := writeAll(rc.conn, wireBatch); err != nil {
+			t.Fatalf("writeAll jumbo pipeline: %v", err)
+		}
+
+		for i := 0; i < numDocs; i++ {
+			hdr, body, err := readFrame(rc.reader, srv.limits)
+			if err != nil {
+				t.Fatalf("read jumbo resp %d: %v", i, err)
+			}
+			if hdr.Type != iwire.FrameResponse || hdr.RequestID != reqIDs[i] || hdr.StreamID != uint64(i+1) {
+				t.Fatalf("jumbo resp %d hdr=%+v, want FrameResponse stream=%d req=%d", i, hdr, i+1, reqIDs[i])
+			}
+			docs, pres, err := cbPipeDecodeGetManyResp(srv.limits, body, [][]byte{[]byte(fmt.Sprintf("big-%d", i))})
+			if err != nil || !pres[0] || !bytes.Equal(docs[0], wantDocs[i]) {
+				t.Fatalf("jumbo resp %d mismatch: pres=%v len=%d wantLen=%d err=%v", i, pres, len(docs[0]), len(wantDocs[i]), err)
+			}
+		}
+
+		afterFramesOut := cbPipeWaitStat(t, srv, nativeStatsPrefix+"frames.out_total", beforeFramesOut+numDocs)
+		afterReqsCompleted, _ := strconv.ParseUint(srv.Stats()[nativeStatsPrefix+"requests.completed_total"], 10, 64)
+		if afterFramesOut-beforeFramesOut != numDocs || afterReqsCompleted-beforeReqsCompleted != numDocs {
+			t.Fatalf("jumbo counter mismatch: out=+%d completed=+%d, want +%d",
+				afterFramesOut-beforeFramesOut, afterReqsCompleted-beforeReqsCompleted, numDocs)
+		}
+	})
+
+	t.Run("oversized_peek_id_vector_leaves_frame_unread_without_retaining", func(t *testing.T) {
+		srv, mgr, _, addr, cleanup := cbPipeOpenTCPServer(t)
+		defer cleanup()
+
+		_ = cbPipeCreateAndSeed(t, mgr, "many_ids_pipe", 16, collections.DocumentFormatJSON)
+		rc := cbPipeDialAndHello(t, addr, srv.limits, CompressionNone)
+		defer rc.close()
+		h := rc.openCollectionHandle(t, "many_ids_pipe")
+
+		// Direct unit check on decodeEligiblePipelinedGetMany: a 300-ID request
+		// must be rejected BEFORE allocating/growing peekIDs.
+		bigIDs := make([][]byte, 300)
+		for i := range bigIDs {
+			bigIDs[i] = []byte(fmt.Sprintf("k-%04d", i%16))
+		}
+		bigBody, err := appendGetManyRequestBody(nil, "many_ids_pipe", bigIDs)
+		if err != nil {
+			t.Fatalf("encode 300-id body: %v", err)
+		}
+		st := &connState{id: 99, hello: true}
+		var peekBuf [][]byte
+		_, outBuf, ok := srv.decodeEligiblePipelinedGetMany(st, bigBody, peekBuf, readPipelineMaxIDs)
+		if ok {
+			t.Fatal("decodeEligiblePipelinedGetMany accepted 300 IDs > readPipelineMaxIDs")
+		}
+		if cap(outBuf) != 0 {
+			t.Fatalf("decodeEligiblePipelinedGetMany allocated peekBuf cap=%d on rejected oversized vector, want 0", cap(outBuf))
+		}
+
+		// End-to-end TCP pipeline: 1-ID frame followed by 300-ID frame must both
+		// succeed in exact FIFO order (300-ID left unread for normal handleFrame).
+		var wireBatch []byte
+		r0 := rc.nextReqID()
+		b0, _ := appendGetManyRequestBodyRef(nil, "", h, true, [][]byte{[]byte("k-0001")})
+		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: r0}, b0)
+
+		r1 := rc.nextReqID()
+		b1, _ := appendGetManyRequestBodyRef(nil, "", h, true, bigIDs)
+		wireBatch, _ = cbPipeAppendFrame(wireBatch, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: r1}, b1)
+
+		if err := writeAll(rc.conn, wireBatch); err != nil {
+			t.Fatalf("writeAll oversized peek batch: %v", err)
+		}
+
+		h0, p0, err := readFrame(rc.reader, srv.limits)
+		if err != nil || h0.Type != iwire.FrameResponse || h0.RequestID != r0 {
+			t.Fatalf("frame 0: hdr=%+v err=%v", h0, err)
+		}
+		if docs, pres, err := cbPipeDecodeGetManyResp(srv.limits, p0, [][]byte{[]byte("k-0001")}); err != nil || !pres[0] || !bytes.Contains(docs[0], []byte("k-0001")) {
+			t.Fatalf("frame 0 decoded=(%q,%v,%v)", docs, pres, err)
+		}
+
+		h1, p1, err := readFrame(rc.reader, srv.limits)
+		if err != nil || h1.Type != iwire.FrameResponse || h1.RequestID != r1 {
+			t.Fatalf("frame 1 (300 IDs): hdr=%+v err=%v", h1, err)
+		}
+		docs1, pres1, err := cbPipeDecodeGetManyResp(srv.limits, p1, bigIDs)
+		if err != nil || len(docs1) != len(bigIDs) || !pres1[0] || !pres1[len(bigIDs)-1] {
+			t.Fatalf("frame 1 decoded len=%d err=%v", len(docs1), err)
+		}
+	})
+
+	t.Run("dropped_and_recreated_incarnation_fails_closed", func(t *testing.T) {
+		// Sub-case A: Legacy CollectionManager (writeDomain.dropped check).
+		t.Run("legacy", func(t *testing.T) {
+			_, mgr, _, _, cleanup := cbPipeOpenTCPServer(t)
+			defer cleanup()
+
+			oldCol := cbPipeCreateAndSeed(t, mgr, "reincarnate_col", 4, collections.DocumentFormatJSON)
+			if _, err := mgr.DropCollection("reincarnate_col"); err != nil {
+				t.Fatalf("DropCollection: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "reincarnate_col",
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("recreate collection: %v", err)
+			}
+			newCol, err := mgr.OpenCollection("reincarnate_col")
+			if err != nil {
+				t.Fatalf("OpenCollection new: %v", err)
+			}
+			if _, err := newCol.Insert([]byte("k-0001"), []byte(`{"id":"k-0001","secret":"replacement"}`)); err != nil {
+				t.Fatalf("insert replacement: %v", err)
+			}
+
+			called := false
+			err = oldCol.GetManyView(context.Background(), [][]byte{[]byte("k-0001")}, func(_ int, _, _ []byte, _ bool) error {
+				called = true
+				return nil
+			})
+			if !errors.Is(err, collections.ErrCollectionNotFound) {
+				t.Fatalf("legacy oldCol.GetManyView after drop+recreate err=%v, want ErrCollectionNotFound", err)
+			}
+			if called {
+				t.Fatal("stale legacy handle invoked callback with recreated collection data")
+			}
+		})
+
+		// Sub-case B: NativeJSON backend (nativeIncarnation check on both
+		// nativeGetManyViewBorrowedCut and nativeGetManyViewCapture).
+		t.Run("native_json", func(t *testing.T) {
+			opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+			opts.MemtableMode = "cow_btree"
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			defer func() { _ = owner.Close() }()
+			backend, err := owner.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			mgr := collections.NewCollectionManager(backend)
+			defer func() { _ = mgr.Close() }()
+
+			oldCol := cbPipeCreateAndSeed(t, mgr, "reincarnate_native", 4, collections.DocumentFormatJSON)
+			if _, err := mgr.DropCollection("reincarnate_native"); err != nil {
+				t.Fatalf("DropCollection: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "reincarnate_native",
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("recreate collection: %v", err)
+			}
+			newCol, err := mgr.OpenCollection("reincarnate_native")
+			if err != nil {
+				t.Fatalf("OpenCollection new: %v", err)
+			}
+			if _, err := newCol.Insert([]byte("k-0001"), []byte(`{"id":"k-0001","secret":"replacement"}`)); err != nil {
+				t.Fatalf("insert replacement: %v", err)
+			}
+
+			called := false
+			err = oldCol.GetManyView(context.Background(), [][]byte{[]byte("k-0001")}, func(_ int, _, _ []byte, _ bool) error {
+				called = true
+				return nil
+			})
+			if !errors.Is(err, collections.ErrCollectionNotFound) {
+				t.Fatalf("native oldCol.GetManyView after drop+recreate err=%v, want ErrCollectionNotFound", err)
+			}
+			if called {
+				t.Fatal("stale native handle invoked callback with recreated collection data")
+			}
+		})
 	})
 }
 

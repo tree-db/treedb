@@ -27402,6 +27402,10 @@ func (c *Collection) collectBufferedDocumentsManyAndPinSnapshot(
 		return false, c.currentMeta().Options.DocumentFormat, nil, nil, nil, nil, nil
 	}
 	domain.mu.RLock()
+	if domain.dropped.Load() {
+		domain.mu.RUnlock()
+		return false, "", nil, nil, nil, nil, fmt.Errorf("%w: collection %q was dropped", ErrCollectionNotFound, c.name)
+	}
 	if domain.count == 0 {
 		format := domain.meta.Options.DocumentFormat
 		if domain.meta.Name == "" {

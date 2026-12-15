@@ -860,7 +860,8 @@ func BenchmarkNativewireReadPipeline(b *testing.B) {
 						}
 
 						var next atomic.Int64
-						var firstErr atomic.Value
+						var firstErrOnce sync.Once
+						var firstErr error
 						var wg sync.WaitGroup
 						b.ResetTimer()
 						for w := 0; w < conns; w++ {
@@ -880,7 +881,9 @@ func BenchmarkNativewireReadPipeline(b *testing.B) {
 										d = b.N - start
 									}
 									if err := runWave(bc, d, uint64(start+1), reqIDs); err != nil {
-										firstErr.CompareAndSwap(nil, err)
+										firstErrOnce.Do(func() {
+											firstErr = err
+										})
 										return
 									}
 								}
@@ -888,8 +891,8 @@ func BenchmarkNativewireReadPipeline(b *testing.B) {
 						}
 						wg.Wait()
 						b.StopTimer()
-						if v := firstErr.Load(); v != nil {
-							b.Fatalf("concurrent pipelined wave: %v", v.(error))
+						if firstErr != nil {
+							b.Fatalf("concurrent pipelined wave: %v", firstErr)
 						}
 						b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
 					})

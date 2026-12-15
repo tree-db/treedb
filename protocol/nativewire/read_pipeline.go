@@ -2,6 +2,8 @@ package nativewire
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"time"
@@ -21,12 +23,20 @@ const (
 	// bounded.
 	readPipelineMaxIDs = 256
 
+	// readPipelineMaxWavePayloadBytes bounds total document bytes staged across
+	// one coalesced wave before falling back to one-at-a-time FIFO delivery.
+	// This prevents pipelined multi-MiB documents from multiplying per-connection
+	// peak memory by readPipelineMaxFrames while never rejecting valid reads.
+	readPipelineMaxWavePayloadBytes = 1 << 20
+
 	// maxRetainedPipelineScratchBytes caps retained per-connection pipelining
 	// buffers so a full 32-frame pipelined wave of multi-KiB documents reuses
 	// scratch with zero allocations while occasional multi-MiB jumbo docs are
 	// not pinned across idle periods.
 	maxRetainedPipelineScratchBytes = 256 << 10
 )
+
+var errReadPipelineWaveBudget = errors.New("nativewire: read pipeline wave byte budget exceeded")
 
 type readPipelineFrame struct {
 	header       iwire.Header
@@ -95,6 +105,9 @@ func (ps *readPipelineScratch) visit(flatIdx int, _, doc []byte, found bool) err
 		wf.limitErr = protocolError(iwire.ErrResourceExhausted, "documents byte-vector length %d exceeds limit %d", wf.payloadBytes+uint64(n), ps.maxVec)
 		return nil
 	}
+	if n > readPipelineMaxWavePayloadBytes || len(ps.payload) > readPipelineMaxWavePayloadBytes-n {
+		return errReadPipelineWaveBudget
+	}
 	wf.payloadBytes += uint64(n)
 	ps.flatFound[flatIdx] = true
 	ps.flatLengths[flatIdx] = n
@@ -109,7 +122,11 @@ func (s *Server) decodeEligiblePipelinedGetMany(
 	state *connState,
 	body []byte,
 	idsBuf [][]byte,
+	maxIDs int,
 ) (*collections.Collection, [][]byte, bool) {
+	if maxIDs <= 0 {
+		return nil, idsBuf, false
+	}
 	sections, err := iwire.DecodeSectionsInto(state.sections, body, s.limits)
 	if err != nil {
 		return nil, idsBuf, false
@@ -141,8 +158,15 @@ func (s *Server) decodeEligiblePipelinedGetMany(
 	if err != nil {
 		return nil, idsBuf, false
 	}
+	// Check declared byte-vector item count against the remaining wave budget
+	// BEFORE decoding so oversized requests never allocate or retain a large
+	// peekIDs slice.
+	count64, n := binary.Uvarint(rawIDs)
+	if n <= 0 || count64 == 0 || count64 > uint64(maxIDs) {
+		return nil, idsBuf, false
+	}
 	ids, err := decodeByteVectorBorrowedInto(idsBuf, rawIDs, s.limits)
-	if err != nil || len(ids) == 0 || len(ids) > readPipelineMaxIDs {
+	if err != nil || len(ids) == 0 || len(ids) > maxIDs {
 		return nil, ids, false
 	}
 	for _, id := range ids {
@@ -186,7 +210,7 @@ func (s *Server) tryHandlePipelinedGetMany(
 		return false, nil
 	}
 
-	col0, ids0, ok := s.decodeEligiblePipelinedGetMany(state, body, state.idsScratch)
+	col0, ids0, ok := s.decodeEligiblePipelinedGetMany(state, body, state.idsScratch, readPipelineMaxIDs)
 	state.idsScratch = ids0
 	if !ok {
 		return false, nil
@@ -214,6 +238,12 @@ func (s *Server) tryHandlePipelinedGetMany(
 			s.inFlight.Add(-int64(reserved))
 		}
 		clear(ps.flatIDs[:totalIDs])
+		clear(ps.peekIDs)
+		if cap(ps.peekIDs) > readPipelineMaxIDs {
+			ps.peekIDs = nil
+		} else {
+			ps.peekIDs = ps.peekIDs[:0]
+		}
 		if cap(ps.idsArena) > maxRetainedPipelineScratchBytes {
 			ps.idsArena = nil
 		} else {
@@ -257,9 +287,9 @@ func (s *Server) tryHandlePipelinedGetMany(
 			break
 		}
 		nextBody := rawFrame[hdrLen:]
-		nextCol, nextIDs, eligible := s.decodeEligiblePipelinedGetMany(state, nextBody, ps.peekIDs)
+		nextCol, nextIDs, eligible := s.decodeEligiblePipelinedGetMany(state, nextBody, ps.peekIDs, readPipelineMaxIDs-totalIDs)
 		ps.peekIDs = nextIDs
-		if !eligible || nextCol != col0 || totalIDs+len(nextIDs) > readPipelineMaxIDs {
+		if !eligible || nextCol != col0 {
 			break
 		}
 
@@ -327,6 +357,13 @@ func (s *Server) tryHandlePipelinedGetMany(
 	clear(ps.flatLengths[:totalIDs])
 
 	waveErr := col0.GetManyView(ctx, ps.flatIDs[:totalIDs], ps.visitFn)
+	if errors.Is(waveErr, errReadPipelineWaveBudget) {
+		ps.payload = ps.payload[:0]
+		readMeta := ReadMetadata{Valid: true, ActualConsistency: iwire.ConsistencyLocalStale}
+		err := s.executePipelinedWaveFallbackFIFO(ctx, w, state, col0, ps, waveLen, readMeta)
+		s.counters.addDispatchNanos(uint64(time.Since(start).Nanoseconds()))
+		return true, err
+	}
 	if waveErr != nil {
 		waveErr = metadataWrap(waveErr)
 	}
@@ -593,4 +630,77 @@ func (s *Server) appendPipelinedErrorFrame(dst []byte, v1 iwire.Version, request
 	}
 	dst = append(dst, body...)
 	return dst, len(body), nil
+}
+
+// executePipelinedWaveFallbackFIFO executes an already-drained pipelined wave
+// one frame at a time in exact FIFO order when total staged bytes would exceed
+// readPipelineMaxWavePayloadBytes. This preserves single-frame peak memory
+// bounds without rejecting valid large reads.
+func (s *Server) executePipelinedWaveFallbackFIFO(
+	ctx context.Context,
+	w io.Writer,
+	state *connState,
+	col *collections.Collection,
+	ps *readPipelineScratch,
+	waveLen int,
+	readMeta ReadMetadata,
+) error {
+	for f := 0; f < waveLen; f++ {
+		wf := &ps.frames[f]
+		frameIDs := ps.flatIDs[wf.idStart : wf.idStart+wf.idCount]
+		respBody, frameErr := s.executePipelinedSingleGetMany(ctx, state, col, frameIDs, readMeta)
+		if frameErr != nil {
+			s.counters.incRequestsFailed()
+			s.counters.incCommandError(iwire.CommandGetMany, "get_many")
+			if writeErr := s.writeError(w, wf.header, frameErr); writeErr != nil {
+				return writeErr
+			}
+			continue
+		}
+		s.counters.incRequestsCompleted()
+		if writeErr := s.writeSimpleFrameBuffered(w, state, iwire.Header{
+			Type:      iwire.FrameResponse,
+			StreamID:  wf.header.StreamID,
+			RequestID: wf.header.RequestID,
+		}, respBody); writeErr != nil {
+			return writeErr
+		}
+	}
+	return nil
+}
+
+func (s *Server) executePipelinedSingleGetMany(
+	ctx context.Context,
+	state *connState,
+	col *collections.Collection,
+	ids [][]byte,
+	readMeta ReadMetadata,
+) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, metadataWrap(err)
+		}
+	}
+	lengths := getManyLengthsScratch(state, len(ids))
+	presence := getManyPresenceScratch(state, len(ids))
+	payload := getManyPayloadScratch(state, len(ids), s.limits)
+
+	bs := getNativewireGetManyBatchScratch(len(ids), false)
+	defer putNativewireGetManyBatchScratch(bs)
+	bs.payload = payload
+	bs.lengths = lengths
+	bs.presence = presence
+	bs.maxVec = s.limits.MaxByteVectorBytes
+	bs.checkLimit = s.limits.MaxByteVectorBytes > 0
+
+	err := col.GetManyView(ctx, ids, bs.visitFn)
+	payload = bs.payload
+	if err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
+		if errors.Is(err, errNativewireBatchLimit) && bs.limitErr != nil {
+			return nil, bs.limitErr
+		}
+		return nil, metadataWrap(err)
+	}
+	return s.appendGetManyBodyOrdered(state, state.responseScratch(), lengths, presence, payload, bs.offsets, bs.inOrder, readMeta)
 }

@@ -614,6 +614,10 @@ func (c *Collection) nativeGetManyViewBorrowedCut(
 		}
 		return format, true, nil
 	}
+	if c.nativeIncarnation != 0 && col.incarnation != c.nativeIncarnation {
+		handled = true
+		return "", true, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
+	}
 	meta := col.schema.meta
 	if columnStoreOmitPrimaryKeyIndex(*meta) {
 		handled = true
@@ -857,6 +861,9 @@ func (c *Collection) nativeGetManyViewCapture(
 			format = ""
 		}
 	}()
+	if c.nativeIncarnation != 0 && (read.collection == nil || read.collection.incarnation != c.nativeIncarnation) {
+		return "", fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
+	}
 	if columnStoreOmitPrimaryKeyIndex(read.meta) {
 		return "", ErrPrimaryKeyIndexOmitted
 	}

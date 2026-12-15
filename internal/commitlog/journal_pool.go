@@ -1918,9 +1918,8 @@ func (p *CommandJournalPool) ensureContiguousDurableFrontierMeasured(targetLSN u
 		}
 
 		if dirtyLaneCount == 1 {
-			syncStart := time.Now()
-			err := p.lanes[onlyDirtyLane].FlushObserved(true)
-			physSyncDur += time.Since(syncStart)
+			dur, err := p.lanes[onlyDirtyLane].FlushObservedMeasured(true)
+			physSyncDur += dur
 			if err != nil {
 				p.markPoisoned(err)
 				return physSyncDur, p.poisonedError()
@@ -1928,9 +1927,9 @@ func (p *CommandJournalPool) ensureContiguousDurableFrontierMeasured(targetLSN u
 			p.markLaneActiveLSNsSynced(onlyDirtyLane, dirtyLaneMax[onlyDirtyLane])
 		} else if dirtyLaneCount > 1 {
 			errs := make([]error, len(p.lanes))
+			durs := make([]time.Duration, len(p.lanes))
 			panics := make([]any, len(p.lanes))
 			var wg sync.WaitGroup
-			syncStart := time.Now()
 			for laneIdx, maxLSN := range dirtyLaneMax {
 				if maxLSN == 0 {
 					continue
@@ -1943,13 +1942,21 @@ func (p *CommandJournalPool) ensureContiguousDurableFrontierMeasured(targetLSN u
 							panics[idx] = r
 						}
 					}()
-					if err := j.FlushObserved(true); err != nil {
+					dur, err := j.FlushObservedMeasured(true)
+					durs[idx] = dur
+					if err != nil {
 						errs[idx] = err
 					}
 				}(laneIdx, p.lanes[laneIdx])
 			}
 			wg.Wait()
-			physSyncDur += time.Since(syncStart)
+			var maxLaneDur time.Duration
+			for _, d := range durs {
+				if d > maxLaneDur {
+					maxLaneDur = d
+				}
+			}
+			physSyncDur += maxLaneDur
 			for _, r := range panics {
 				if r != nil {
 					panic(r)

@@ -23,6 +23,17 @@ func TestRadixW15_LocalPreAgg_FlatI64LifecycleAndMemoryAccounting(t *testing.T) 
 		t.Fatalf("localPreAggBytes(512, 256) = %d, want %d", got, want)
 	}
 
+	// Populate the legacy pool first to verify flatI64 uses an isolated pool
+	// and never retains stale legacy slotMeta/slots/entI64/counts buffers.
+	legacyPlan := makeRadixW14Int64Plan()
+	legacyPlan.countStarOnly = false
+	legacyPlan.aggs = []radixAggSpec{{op: AggSum, colSlot: 0, inputIdx: 0, valPos: 0, wireBytes: 8}}
+	lpLegacy := acquireRadixLocalPreAgg(legacyPlan, NullSemanticsSQL, -1)
+	if lpLegacy.slotMeta == nil || lpLegacy.flatI64 != nil {
+		t.Fatalf("expected legacy localPreAgg to allocate slotMeta and not flatI64")
+	}
+	releaseRadixLocalPreAgg(lpLegacy)
+
 	// Unbounded budget -> full 8192 buckets, no legacy arrays allocated.
 	lp := acquireRadixLocalPreAgg(plan, NullSemanticsSQL, -1)
 	if lp.disabled {

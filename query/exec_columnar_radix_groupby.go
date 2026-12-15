@@ -2719,6 +2719,7 @@ type radixLocalPreAgg struct {
 	// Direct-addressed 16-byte flat table for plan.useFlatI64Table()
 	// (radixShapeInt64 + countStarOnly). count == 0 marks an empty slot;
 	// NULL keys are tracked separately in flatNullCount.
+	isFlatI64        bool
 	flatI64          []radixFlatI64Slot
 	flatMask         uint64
 	flatNonNullCount int
@@ -2743,7 +2744,10 @@ type radixLocalPreAgg struct {
 	disabled          bool
 }
 
-var radixLocalPreAggPool sync.Pool
+var (
+	radixLocalPreAggPool        sync.Pool
+	radixLocalPreAggFlatI64Pool sync.Pool
+)
 
 func (p *radixGroupByPlan) localPreAggBytes(buckets, maxEntries int) int64 {
 	if p.useFlatI64Table() {
@@ -2788,14 +2792,24 @@ func acquireRadixLocalPreAgg(plan *radixGroupByPlan, sem NullSemantics, budget i
 	if !ok {
 		return &radixLocalPreAgg{plan: plan, sem: sem, disabled: true}
 	}
+	useFlat := plan.useFlatI64Table()
 	var lp *radixLocalPreAgg
-	if v := radixLocalPreAggPool.Get(); v != nil {
-		lp = v.(*radixLocalPreAgg)
+	if useFlat {
+		if v := radixLocalPreAggFlatI64Pool.Get(); v != nil {
+			lp = v.(*radixLocalPreAgg)
+		} else {
+			lp = &radixLocalPreAgg{}
+		}
 	} else {
-		lp = &radixLocalPreAgg{}
+		if v := radixLocalPreAggPool.Get(); v != nil {
+			lp = v.(*radixLocalPreAgg)
+		} else {
+			lp = &radixLocalPreAgg{}
+		}
 	}
 	lp.plan = plan
 	lp.sem = sem
+	lp.isFlatI64 = useFlat
 	lp.buckets = buckets
 	lp.maxEntries = maxEntries
 	lp.earlyCheck = min(radixLocalPreAggEarlyCheck, maxEntries/2)
@@ -2813,7 +2827,7 @@ func acquireRadixLocalPreAgg(plan *radixGroupByPlan, sem NullSemantics, budget i
 	lp.lowHitStrikes = 0
 	lp.disabled = false
 
-	if plan.useFlatI64Table() {
+	if useFlat {
 		if cap(lp.flatI64) < buckets {
 			lp.flatI64 = make([]radixFlatI64Slot, buckets)
 		} else {
@@ -2881,12 +2895,26 @@ func releaseRadixLocalPreAgg(lp *radixLocalPreAgg) {
 	if lp == nil {
 		return
 	}
-	if lp.disabled && cap(lp.slotMeta) == 0 && cap(lp.flatI64) == 0 {
+	if lp.isFlatI64 {
+		if lp.disabled && cap(lp.flatI64) == 0 {
+			return
+		}
+		if int64(cap(lp.flatI64))*radixFlatI64SlotBytes > radixMaxPooledLocalPreAgg {
+			return
+		}
+		lp.plan = nil
+		lp.count = 0
+		lp.flatNonNullCount = 0
+		lp.flatNullCount = 0
+		lp.windowRows = 0
+		radixLocalPreAggFlatI64Pool.Put(lp)
+		return
+	}
+	if lp.disabled && cap(lp.slotMeta) == 0 {
 		return
 	}
 	totalCap := int64(cap(lp.slotMeta))*2 +
 		int64(cap(lp.slots))*2 +
-		int64(cap(lp.flatI64))*radixFlatI64SlotBytes +
 		int64(cap(lp.counts))*8 +
 		int64(cap(lp.aggs))*radixAggStateBytes +
 		int64(cap(lp.entI64))*radixEntryI64Bytes +

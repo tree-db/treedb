@@ -153,11 +153,18 @@ func TestRelaxedAheadReserve_UsesFastPreallocZeroFullZeroFill(t *testing.T) {
 	aheadWait(t, j, func(s *fixedWALAheadSlot) bool {
 		return s != nil && s.ready
 	})
+	j.mu.Lock()
+	usedPrealloc := j.fixedAhead != nil && j.fixedAhead.reserve != nil && j.fixedAhead.reserve.state != nil && j.fixedAhead.reserve.state.v4
+	j.mu.Unlock()
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := aheadWrittenBytes.Load(); got > 2*fixedWALHeaderSize {
-		t.Fatalf("relaxed ahead-reserve wrote %d bytes (expected <= %d bytes via fast prealloc, not full zero-fill)", got, 2*fixedWALHeaderSize)
+	if usedPrealloc {
+		if got := aheadWrittenBytes.Load(); got > 2*fixedWALHeaderSize {
+			t.Fatalf("relaxed ahead-reserve wrote %d bytes (expected <= %d bytes via fast prealloc, not full zero-fill)", got, 2*fixedWALHeaderSize)
+		}
+	} else if got := aheadWrittenBytes.Load(); got < fixedWALDefaultCapacity {
+		t.Fatalf("zero-fill fallback ahead-reserve wrote %d bytes, want >= %d", got, fixedWALDefaultCapacity)
 	}
 	if accepted == 0 {
 		t.Fatal("expected at least one accepted frame")

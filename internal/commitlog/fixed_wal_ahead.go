@@ -701,7 +701,7 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 		if plan.capacity <= 0 || plan.capacity > fixedWALDefaultPhysicalBudget {
 			return nil
 		}
-		return j.startFixedWALAheadSlotLocked(fixedWALForcedRotation, plan.capacity, relaxed || w.allowFixedOnAPFS)
+		return j.startFixedWALAheadSlotLocked(fixedWALForcedRotation, plan.capacity, w.allowFixedOnAPFS || (relaxed && !j.sawDurableAppend))
 	}
 	current := w.fixed
 	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(current, fixedWALPressureRotation, incoming, relaxed) {
@@ -768,7 +768,7 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 	if plan.capacity <= 0 || plan.capacity > fixedWALDefaultPhysicalBudget {
 		return nil
 	}
-	return j.startFixedWALAheadSlotLocked(fixedWALPressureRotation, plan.capacity, relaxed || w.allowFixedOnAPFS)
+	return j.startFixedWALAheadSlotLocked(fixedWALPressureRotation, plan.capacity, w.allowFixedOnAPFS || (relaxed && !j.sawDurableAppend))
 }
 
 func (j *CommandJournal) startFixedWALAheadSlotLocked(reason fixedWALRotationReason, plannedCapacity int64, fastPrealloc bool) error {
@@ -953,9 +953,10 @@ func (j *CommandJournal) takeFixedWALAheadLocked(plan fixedWALSizePlan) (*fixedW
 	} else {
 		currentMismatch = j.writer.fixed == nil || slot.identity != j.writer.fixed.identity || slot.capacity != j.writer.fixed.capacity
 	}
+	fastPreallocMismatch := slot.fastPrealloc && !j.writer.fixedRelaxedRotation && !j.writer.allowFixedOnAPFS
 	if slot.cancelled || slot.claimed || slot.done || slot.reason != j.writer.fixedRotationReason ||
 		slot.generation != j.fixedAheadGeneration || slot.sequence != j.segmentSeq || slot.namespace != j.namespaceGeneration ||
-		slot.budget != j.writer.fixedBudget || slot.target != j.segmentTargetBytes || currentMismatch ||
+		slot.budget != j.writer.fixedBudget || slot.target != j.segmentTargetBytes || currentMismatch || fastPreallocMismatch ||
 		(slot.plannedCapacity != plan.capacity && !recycledReadyFits) ||
 		!fixedWALCapacityFitsEmptyFrame(effectivePlannedCap, plan.incoming) {
 		if j.writer != nil {

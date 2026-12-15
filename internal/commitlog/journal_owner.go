@@ -805,6 +805,9 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 		j.sawRelaxedAppend = true
 	} else {
 		j.sawDurableAppend = true
+		if j.fixedAhead != nil && j.fixedAhead.fastPrealloc && !j.writer.allowFixedOnAPFS {
+			j.cancelFixedWALAheadLocked()
+		}
 	}
 
 	physicalFits := j.writer.fixedFitsAppend(total)

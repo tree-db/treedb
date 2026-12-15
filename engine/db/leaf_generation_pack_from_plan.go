@@ -24,11 +24,15 @@ type LeafGenerationPackFromPlanOptions struct {
 	// private-COW callers can adopt the updated SystemRootPageID basis first.
 	OnAfterDictPrepare func() error
 
+	// RepackCodecUpgradeToZSTD allows sealed generations containing fast
+	// outer-leaf frames (LZ4 or MinLZ) to be selected for ZSTD repack when the
+	// database configures ZSTD compression.
+	RepackCodecUpgradeToZSTD bool
+
 	consolidateSmallGenerationMinBytes        int64
 	consolidateSmallGenerationMaxBytes        int64
 	consolidateSmallGenerationMinCount        int
 	consolidateSmallGenerationStandaloneCount int
-	repackCodecUpgradeToZSTD                  bool
 }
 
 func leafGenerationPackFromPlanPlanOptions(opts LeafGenerationPackFromPlanOptions) LeafGenerationPlanOptions {
@@ -44,7 +48,7 @@ func leafGenerationPackFromPlanPlanOptions(opts LeafGenerationPackFromPlanOption
 		consolidateSmallGenerationMaxBytes:        opts.consolidateSmallGenerationMaxBytes,
 		consolidateSmallGenerationMinCount:        opts.consolidateSmallGenerationMinCount,
 		consolidateSmallGenerationStandaloneCount: opts.consolidateSmallGenerationStandaloneCount,
-		repackCodecUpgradeToZSTD:                  opts.repackCodecUpgradeToZSTD,
+		repackCodecUpgradeToZSTD:                  opts.RepackCodecUpgradeToZSTD,
 	}
 }
 
@@ -57,7 +61,7 @@ func leafGenerationPackFromPlanSelectOptions(opts LeafGenerationPackFromPlanOpti
 		MaxBytesToCopy:             opts.MaxBytesToCopy,
 		MinReclaimPerByteCopiedPPM: opts.MinReclaimPerByteCopiedPPM,
 		allowZeroDeadConsolidation: opts.consolidateSmallGenerationMaxBytes > 0,
-		allowCodecUpgradeRepack:    opts.repackCodecUpgradeToZSTD,
+		allowCodecUpgradeRepack:    opts.RepackCodecUpgradeToZSTD,
 	}
 }
 

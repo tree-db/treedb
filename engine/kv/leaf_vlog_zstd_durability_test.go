@@ -39,7 +39,7 @@ func leafVlogZSTDOptions(mode, dir string) treedb.Options {
 	return opts
 }
 
-func countLeafVlogCodecs(t *testing.T, rootDir string) (zstdFrames, lz4Frames int, segPaths []string) {
+func countLeafVlogCodecs(t *testing.T, rootDir string) (zstdFrames, lz4Frames, minlzFrames int, segPaths []string) {
 	t.Helper()
 	leafDir := db.LeafLogDirPath(filepath.Join(rootDir, "maindb"))
 	entries, err := os.ReadDir(leafDir)
@@ -71,16 +71,18 @@ func countLeafVlogCodecs(t *testing.T, rootDir string) (zstdFrames, lz4Frames in
 			codec := valuelog.BlockCodec(data[off+valuelog.HeaderSize+3])
 			if flags&valuelog.FrameFlagCompressed != 0 {
 				switch codec {
-				case valuelog.BlockCodecZSTD:
+				case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
 					zstdFrames++
 				case valuelog.BlockCodecLZ4:
 					lz4Frames++
+				case valuelog.BlockCodecMinLZ:
+					minlzFrames++
 				}
 			}
 			off = recEnd
 		}
 	}
-	return zstdFrames, lz4Frames, segPaths
+	return zstdFrames, lz4Frames, minlzFrames, segPaths
 }
 
 func verifyAllKeys(t *testing.T, d *treedb.DB, expected map[string][]byte) {
@@ -183,12 +185,14 @@ func TestLeafVlogZSTD_DurabilityDurable_ReopenCrashRecoveryAndIntegrity(t *testi
 
 	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
+			t.Setenv("TREEDB_LEAF_VLOG_HOT_MINLZ", "")
 			dir := t.TempDir()
 
-			// 1. Subprocess writes initial batch, checkpoints (producing ZSTD leaf_vlog
+			// 1. Subprocess writes initial batch, checkpoints (producing leaf_vlog
 			//    segments), writes a post-checkpoint durable batch, and exits abruptly.
 			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperLeafVlogZSTDCrashWriter$")
 			cmd.Env = append(os.Environ(),
+				"TREEDB_LEAF_VLOG_HOT_MINLZ=",
 				leafVlogZSTDCrashHelperEnv+"=1",
 				leafVlogZSTDCrashDirEnv+"="+dir,
 				leafVlogZSTDCrashModeEnv+"="+mode,
@@ -198,15 +202,15 @@ func TestLeafVlogZSTD_DurabilityDurable_ReopenCrashRecoveryAndIntegrity(t *testi
 			}
 
 			// 2. Verify outer-leaf pages in leaf_vlog used the expected codec:
-			//    command_wal_durable_auto defaults to live LZ4 (AllowOuterLeafZSTD=false),
+			//    command_wal_durable_auto defaults to live MinLZ (AllowOuterLeafZSTD=false),
 			//    while explicit_block_zstd opts live outer-leaf flushes into ZSTD.
-			zstdFrames, lz4Frames, segPaths := countLeafVlogCodecs(t, dir)
+			zstdFrames, lz4Frames, minlzFrames, segPaths := countLeafVlogCodecs(t, dir)
 			if mode == "command_wal_durable_auto" {
-				if lz4Frames == 0 || zstdFrames != 0 {
-					t.Fatalf("leaf_vlog codecs after checkpoint: zstd=%d lz4=%d segs=%d, want zstd=0 and lz4>0", zstdFrames, lz4Frames, len(segPaths))
+				if minlzFrames == 0 || lz4Frames != 0 || zstdFrames != 0 {
+					t.Fatalf("leaf_vlog codecs after checkpoint: zstd=%d lz4=%d minlz=%d segs=%d, want minlz>0 and zstd=lz4=0", zstdFrames, lz4Frames, minlzFrames, len(segPaths))
 				}
-			} else if zstdFrames == 0 || lz4Frames != 0 {
-				t.Fatalf("leaf_vlog codecs after checkpoint: zstd=%d lz4=%d segs=%d, want zstd>0 and lz4=0", zstdFrames, lz4Frames, len(segPaths))
+			} else if zstdFrames == 0 || lz4Frames != 0 || minlzFrames != 0 {
+				t.Fatalf("leaf_vlog codecs after checkpoint: zstd=%d lz4=%d minlz=%d segs=%d, want zstd>0 and lz4=minlz=0", zstdFrames, lz4Frames, minlzFrames, len(segPaths))
 			}
 
 			// 3. Crash-recovery Open with IntegrityVerify must recover both
@@ -239,7 +243,7 @@ func TestLeafVlogZSTD_DurabilityDurable_ReopenCrashRecoveryAndIntegrity(t *testi
 			// 5. Read-integrity corruption test: flip a byte in-place inside a ZSTD
 			//    leaf_vlog segment payload (preserving inode identity) and verify
 			//    IntegrityVerify detects the corruption on Open or Get.
-			_, _, currentSegs := countLeafVlogCodecs(t, dir)
+			_, _, _, currentSegs := countLeafVlogCodecs(t, dir)
 			if len(currentSegs) == 0 {
 				t.Fatalf("expected non-empty leaf_vlog segments")
 			}

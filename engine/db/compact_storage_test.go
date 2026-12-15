@@ -4126,6 +4126,126 @@ func TestCompactStorageQuick_DoesNotSealOrForceLZ4ToZSTD(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online leaf-generation pack promotion unsupported on windows")
 	}
+	for _, tc := range []struct {
+		name  string
+		codec valuelog.BlockCodec
+	}{
+		{name: "minlz", codec: valuelog.BlockCodecMinLZ},
+		{name: "lz4", codec: valuelog.BlockCodecLZ4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			openOpts := Options{
+				Dir:                        dir,
+				Durability:                 DurabilityWALOffRelaxed,
+				DisableBackgroundPrune:     true,
+				IndexOuterLeavesInValueLog: true,
+				LeafPrefixCompression:      true,
+				IndexColumnarLeaves:        true,
+				IndexPackedValuePtr:        true,
+				ValueLog: ValueLogOptions{
+					Compression:        ValueLogCompressionBlock,
+					BlockCodec:         ValueLogBlockZSTD,
+					AllowOuterLeafZSTD: false,
+					PointerThreshold:   512,
+				},
+			}
+			d, err := Open(openOpts)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = d.Close() }()
+
+			leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+			defer func() { _ = leafLog.Close() }()
+			leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+			leafLog.blockCompression = true
+			leafLog.blockCodec = valuelog.BlockCodecZSTD
+			leafLog.leafBlockCodec = tc.codec
+			d.SetLeafPageLog(leafLog)
+
+			b := d.NewBatch()
+			val := bytes.Repeat([]byte("quick-fast-leaf-keep-"), 16)
+			for i := 0; i < 4000; i++ {
+				if err := b.Set([]byte(fmt.Sprintf("qk-%06d", i)), val); err != nil {
+					_ = b.Close()
+					t.Fatalf("Set: %v", err)
+				}
+			}
+			if err := b.Write(); err != nil {
+				_ = b.Close()
+				t.Fatalf("Write: %v", err)
+			}
+			_ = b.Close()
+
+			// Rotate leaf log and write one more key so the first fast-codec generation
+			// is sealed with 0 dead bytes, and verify Quick still skips it.
+			if err := leafLog.rotateLeaf(); err != nil {
+				t.Fatalf("rotateLeaf: %v", err)
+			}
+			b2 := d.NewBatch()
+			if err := b2.Set([]byte("qk-tail"), val); err != nil {
+				_ = b2.Close()
+				t.Fatalf("Set tail: %v", err)
+			}
+			if err := b2.Write(); err != nil {
+				_ = b2.Close()
+				t.Fatalf("Write tail: %v", err)
+			}
+			_ = b2.Close()
+
+			stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageQuick})
+			if err != nil {
+				t.Fatalf("CompactStorage(Quick): %v", err)
+			}
+			for _, p := range stats.Phases {
+				if p.Name == "seal-current-leaf-generation" {
+					t.Fatalf("CompactStorageQuick must not run seal-current-leaf-generation; phases=%+v", stats.Phases)
+				}
+			}
+			for _, pack := range stats.LeafGenerationPacks {
+				if pack.Ran {
+					t.Fatalf("CompactStorageQuick must not force %v->ZSTD repack on zero-dead generation; pack=%+v", tc.codec, pack)
+				}
+			}
+
+			// CompactStoragePlan(Full) must detect the sealed fast-codec generation via
+			// leafGenerationHasFastCodecFrames and latch CachedSealedHasFastBlockCodec.
+			fullPlan, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
+			if err != nil {
+				t.Fatalf("CompactStoragePlan(Full): %v", err)
+			}
+			if fullPlan.LeafGenerationPlan.CodecUpgradeCandidates == 0 {
+				t.Fatalf("expected CodecUpgradeCandidates > 0 for sealed %v leaf generation, got plan=%+v", tc.codec, fullPlan.LeafGenerationPlan)
+			}
+
+			// Verify sealed file cached the fast-codec scan result on *valuelog.File.
+			snap := d.AcquireSnapshot()
+			if snap == nil {
+				t.Fatal("AcquireSnapshot returned nil")
+			}
+			cachedHit := false
+			for _, gen := range fullPlan.LeafGenerationPlan.Generations {
+				if !gen.CodecUpgradeEligible {
+					continue
+				}
+				for _, rawID := range gen.FileIDs {
+					if f := snap.state.ValueLogSet.Files[page.ValueLogFileID(rawID)]; f != nil {
+						if has, known := f.CachedSealedHasFastBlockCodec(); known && has {
+							cachedHit = true
+						}
+					}
+				}
+			}
+			_ = snap.Close()
+			if !cachedHit {
+				t.Fatalf("expected CachedSealedHasFastBlockCodec()=(true, true) after CompactStoragePlan(Full) for %v", tc.codec)
+			}
+		})
+	}
+}
+
+func TestLeafGenerationPlan_CanceledContextInterruptsFastCodecScanWithoutCaching(t *testing.T) {
 	dir := t.TempDir()
 	openOpts := Options{
 		Dir:                        dir,
@@ -4153,13 +4273,13 @@ func TestCompactStorageQuick_DoesNotSealOrForceLZ4ToZSTD(t *testing.T) {
 	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
 	leafLog.blockCompression = true
 	leafLog.blockCodec = valuelog.BlockCodecZSTD
-	leafLog.leafBlockCodec = valuelog.BlockCodecLZ4
+	leafLog.leafBlockCodec = valuelog.BlockCodecMinLZ
 	d.SetLeafPageLog(leafLog)
 
 	b := d.NewBatch()
-	val := bytes.Repeat([]byte("quick-lz4-keep-"), 16)
-	for i := 0; i < 4000; i++ {
-		if err := b.Set([]byte(fmt.Sprintf("qk-%06d", i)), val); err != nil {
+	val := bytes.Repeat([]byte("cancel-fast-codec-scan-"), 16)
+	for i := 0; i < 2000; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("ck-%06d", i)), val); err != nil {
 			_ = b.Close()
 			t.Fatalf("Set: %v", err)
 		}
@@ -4170,18 +4290,91 @@ func TestCompactStorageQuick_DoesNotSealOrForceLZ4ToZSTD(t *testing.T) {
 	}
 	_ = b.Close()
 
-	stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageQuick})
+	// Rotate so the MinLZ generation is sealed and eligible for codec-upgrade scan.
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	b2 := d.NewBatch()
+	if err := b2.Set([]byte("ck-tail"), val); err != nil {
+		_ = b2.Close()
+		t.Fatalf("Set tail: %v", err)
+	}
+	if err := b2.Write(); err != nil {
+		_ = b2.Close()
+		t.Fatalf("Write tail: %v", err)
+	}
+	_ = b2.Close()
+
+	// Capture live stats first with a live context so we specifically exercise
+	// context cancellation inside leafGenerationPlanFromLiveStats -> leafGenerationHasFastCodecFrames.
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	manifest := snap.state.LeafGenerations.sourceManifest
+	if manifest == nil {
+		t.Fatal("expected non-nil leaf generation manifest")
+	}
+	liveScan, err := d.leafGenerationLiveStatsForSnapshotWithProtectedRoots(context.Background(), snap, nil, nil)
 	if err != nil {
-		t.Fatalf("CompactStorage(Quick): %v", err)
+		t.Fatalf("leafGenerationLiveStatsForSnapshotWithProtectedRoots: %v", err)
 	}
-	for _, p := range stats.Phases {
-		if p.Name == "seal-current-leaf-generation" {
-			t.Fatalf("CompactStorageQuick must not run seal-current-leaf-generation; phases=%+v", stats.Phases)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// 1. Direct leafGenerationPlanFromLiveStats must fail with context.Canceled.
+	if _, err := d.leafGenerationPlanFromLiveStats(canceledCtx, LeafGenerationPlanOptions{repackCodecUpgradeToZSTD: true}, snap.state, manifest, liveScan); !errors.Is(err, context.Canceled) {
+		t.Fatalf("leafGenerationPlanFromLiveStats(canceled) err=%v, want context.Canceled", err)
+	}
+	// 2. Public LeafGenerationPlan must also fail with context.Canceled.
+	if _, err := d.LeafGenerationPlan(canceledCtx, LeafGenerationPlanOptions{repackCodecUpgradeToZSTD: true}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("LeafGenerationPlan(canceled) err=%v, want context.Canceled", err)
+	}
+	// 3. Direct leafGenerationHasFastCodecFrames must fail with context.Canceled
+	//    on both set-backed files and fallback os.Open path without caching false negatives.
+	var sealedIDs []uint32
+	for _, gen := range manifest.Generations {
+		if gen.State == leafGenerationStateSealed {
+			sealedIDs = append(sealedIDs, gen.FileIDs...)
 		}
 	}
-	for _, pack := range stats.LeafGenerationPacks {
-		if pack.Ran {
-			t.Fatalf("CompactStorageQuick must not force LZ4->ZSTD repack on unsealed/zero-dead generation; pack=%+v", pack)
+	if len(sealedIDs) == 0 {
+		t.Fatal("expected at least one sealed leaf generation file")
+	}
+	if _, err := d.leafGenerationHasFastCodecFrames(canceledCtx, snap.state.ValueLogSet, sealedIDs); !errors.Is(err, context.Canceled) {
+		t.Fatalf("leafGenerationHasFastCodecFrames(set, canceled) err=%v, want context.Canceled", err)
+	}
+	if _, err := d.leafGenerationHasFastCodecFrames(canceledCtx, nil, sealedIDs); !errors.Is(err, context.Canceled) {
+		t.Fatalf("leafGenerationHasFastCodecFrames(fallback, canceled) err=%v, want context.Canceled", err)
+	}
+	for _, rawID := range sealedIDs {
+		if f := snap.state.ValueLogSet.Files[page.ValueLogFileID(rawID)]; f != nil {
+			if has, known := f.CachedSealedHasFastBlockCodec(); has || known {
+				t.Fatalf("canceled scan latched CachedSealedHasFastBlockCodec()=(%v, %v), want (false, false)", has, known)
+			}
 		}
+	}
+
+	// 4. Subsequent non-canceled plan must succeed, detect the MinLZ generation,
+	//    and latch CachedSealedHasFastBlockCodec()=(true, true).
+	plan, err := d.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{repackCodecUpgradeToZSTD: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan(ok): %v", err)
+	}
+	if plan.CodecUpgradeCandidates == 0 {
+		t.Fatalf("expected CodecUpgradeCandidates > 0 after healthy retry, got plan=%+v", plan)
+	}
+	latchedTrue := false
+	for _, rawID := range sealedIDs {
+		if f := snap.state.ValueLogSet.Files[page.ValueLogFileID(rawID)]; f != nil {
+			if has, known := f.CachedSealedHasFastBlockCodec(); known && has {
+				latchedTrue = true
+			}
+		}
+	}
+	if !latchedTrue {
+		t.Fatal("expected healthy retry to latch CachedSealedHasFastBlockCodec()=(true, true)")
 	}
 }

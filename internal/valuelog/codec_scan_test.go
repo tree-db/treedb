@@ -282,3 +282,198 @@ func TestReaderAtHasBlockCodecFramesContext_TransientIOErrorAndCancel(t *testing
 		t.Fatalf("canceled scan = (has=%v complete=%v err=%v), want (false, false, context.Canceled)", has, complete, err)
 	}
 }
+
+func TestReaderAtHasAnyBlockCodecFrames(t *testing.T) {
+	compressible := [][]byte{
+		bytes.Repeat([]byte("alpha-beta-gamma-delta-0123456789-"), 128),
+		bytes.Repeat([]byte("epsilon-zeta-eta-theta-9876543210-"), 128),
+	}
+	zstdData := writeTestBlockCodecSegmentBytes(t, BlockCodecZSTD, true, compressible)
+	lz4Data := writeTestBlockCodecSegmentBytes(t, BlockCodecLZ4, true, compressible)
+	minlzData := writeTestBlockCodecSegmentBytes(t, BlockCodecMinLZ, true, compressible)
+	snappyData := writeTestBlockCodecSegmentBytes(t, BlockCodecSnappy, true, compressible)
+
+	// Single-pass fast codec detection (LZ4 | MinLZ) matches LZ4 and MinLZ, not ZSTD or Snappy.
+	if !ReaderAtHasAnyBlockCodecFrames(bytes.NewReader(lz4Data), int64(len(lz4Data)), BlockCodecLZ4, BlockCodecMinLZ) {
+		t.Fatal("LZ4 segment not detected by LZ4|MinLZ scan")
+	}
+	if !ReaderAtHasAnyBlockCodecFrames(bytes.NewReader(minlzData), int64(len(minlzData)), BlockCodecLZ4, BlockCodecMinLZ) {
+		t.Fatal("MinLZ segment not detected by LZ4|MinLZ scan")
+	}
+	if ReaderAtHasAnyBlockCodecFrames(bytes.NewReader(zstdData), int64(len(zstdData)), BlockCodecLZ4, BlockCodecMinLZ) {
+		t.Fatal("ZSTD segment falsely detected by LZ4|MinLZ scan")
+	}
+	if ReaderAtHasAnyBlockCodecFrames(bytes.NewReader(snappyData), int64(len(snappyData)), BlockCodecLZ4, BlockCodecMinLZ) {
+		t.Fatal("Snappy segment falsely detected by LZ4|MinLZ scan")
+	}
+	// Mixed ZSTD + MinLZ and ZSTD + LZ4 segments both match.
+	mixedMinLZ := append(append([]byte(nil), zstdData...), minlzData...)
+	if !ReaderAtHasAnyBlockCodecFrames(bytes.NewReader(mixedMinLZ), int64(len(mixedMinLZ)), BlockCodecLZ4, BlockCodecMinLZ) {
+		t.Fatal("mixed ZSTD+MinLZ segment not detected by LZ4|MinLZ scan")
+	}
+	mixedLZ4 := append(append([]byte(nil), zstdData...), lz4Data...)
+	if !ReaderAtHasAnyBlockCodecFrames(bytes.NewReader(mixedLZ4), int64(len(mixedLZ4)), BlockCodecLZ4, BlockCodecMinLZ) {
+		t.Fatal("mixed ZSTD+LZ4 segment not detected by LZ4|MinLZ scan")
+	}
+	// Empty target list returns false, complete=true, err=nil.
+	if has, complete, err := ReaderAtHasAnyBlockCodecFramesContext(context.Background(), bytes.NewReader(minlzData), int64(len(minlzData))); has || !complete || err != nil {
+		t.Fatalf("empty targets = (has=%v complete=%v err=%v), want (false, true, nil)", has, complete, err)
+	}
+}
+
+func TestFileCachedSealedHasFastBlockCodec(t *testing.T) {
+	var nilFile *File
+	if has, known := nilFile.CachedSealedHasFastBlockCodec(); has || known {
+		t.Fatalf("nil File.CachedSealedHasFastBlockCodec() = (%v, %v), want (false, false)", has, known)
+	}
+	nilFile.SetCachedSealedHasFastBlockCodec(true)
+
+	f := &File{}
+	f.currentWritable.Store(true)
+	f.SetCachedSealedHasFastBlockCodec(true)
+	if has, known := f.CachedSealedHasFastBlockCodec(); has || known {
+		t.Fatalf("writable File.CachedSealedHasFastBlockCodec() = (%v, %v), want (false, false)", has, known)
+	}
+	f.currentWritable.Store(false)
+	if has, known := f.CachedSealedHasFastBlockCodec(); has || known {
+		t.Fatalf("newly sealed File.CachedSealedHasFastBlockCodec() = (%v, %v), want (false, false)", has, known)
+	}
+	f.SetCachedSealedHasFastBlockCodec(true)
+	if has, known := f.CachedSealedHasFastBlockCodec(); !has || !known {
+		t.Fatalf("latched sealed File.CachedSealedHasFastBlockCodec() = (%v, %v), want (true, true)", has, known)
+	}
+	f2 := &File{}
+	f2.SetCachedSealedHasFastBlockCodec(false)
+	if has, known := f2.CachedSealedHasFastBlockCodec(); has || !known {
+		t.Fatalf("latched false sealed File.CachedSealedHasFastBlockCodec() = (%v, %v), want (false, true)", has, known)
+	}
+
+	// PromoteCurrentWritable clears latched state; DemoteCurrentWritable allows re-latching.
+	dir := t.TempDir()
+	segPath := filepath.Join(dir, "value-l255-000001.log")
+	fileID, err := EncodeFileID(255, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := NewWriter(segPath, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("writer.Close: %v", err)
+	}
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	set := mgr.CurrentSet()
+	defer func() { _ = mgr.Release(set) }()
+	vf := set.Files[fileID]
+	if vf == nil {
+		t.Fatalf("segment %d not found in manager", fileID)
+	}
+	vf.SetCachedSealedHasFastBlockCodec(true)
+	if has, known := vf.CachedSealedHasFastBlockCodec(); !has || !known {
+		t.Fatalf("pre-promote CachedSealedHasFastBlockCodec() = (%v, %v), want (true, true)", has, known)
+	}
+	if err := mgr.PromoteCurrentWritable(fileID); err != nil {
+		t.Fatalf("PromoteCurrentWritable: %v", err)
+	}
+	if has, known := vf.CachedSealedHasFastBlockCodec(); has || known {
+		t.Fatalf("promoted CachedSealedHasFastBlockCodec() = (%v, %v), want (false, false)", has, known)
+	}
+	mgr.DemoteCurrentWritable(fileID)
+	if has, known := vf.CachedSealedHasFastBlockCodec(); has || known {
+		t.Fatalf("post-demote CachedSealedHasFastBlockCodec() = (%v, %v), want (false, false)", has, known)
+	}
+	vf.SetCachedSealedHasFastBlockCodec(false)
+	if has, known := vf.CachedSealedHasFastBlockCodec(); has || !known {
+		t.Fatalf("re-latched post-demote CachedSealedHasFastBlockCodec() = (%v, %v), want (false, true)", has, known)
+	}
+}
+
+func TestFileSealedCodecEpochRejectsStaleLatchAcrossPromoteDemote(t *testing.T) {
+	dir := t.TempDir()
+	segPath := filepath.Join(dir, "value-l255-000002.log")
+	fileID, err := EncodeFileID(255, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := NewWriter(segPath, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("writer.Close: %v", err)
+	}
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	set := mgr.CurrentSet()
+	defer func() { _ = mgr.Release(set) }()
+	vf := set.Files[fileID]
+	if vf == nil {
+		t.Fatalf("segment %d not found in manager", fileID)
+	}
+
+	// Capture initial sealed epoch before a concurrent promote->demote cycle.
+	epochBefore, sealed := vf.SealedCodecEpoch()
+	if !sealed {
+		t.Fatal("expected sealed segment to return sealed=true")
+	}
+
+	// Promote marks file writable: SealedCodecEpoch returns (_, false) and
+	// stale-epoch latch attempts are rejected.
+	if err := mgr.PromoteCurrentWritable(fileID); err != nil {
+		t.Fatalf("PromoteCurrentWritable: %v", err)
+	}
+	if _, ok := vf.SealedCodecEpoch(); ok {
+		t.Fatal("expected writable segment SealedCodecEpoch() to return sealed=false")
+	}
+	if vf.SetCachedSealedHasFastBlockCodecIfEpoch(epochBefore, false) {
+		t.Fatal("writable segment accepted fast-codec latch")
+	}
+	if vf.SetCachedSealedHasMinLZIfEpoch(epochBefore, false) {
+		t.Fatal("writable segment accepted MinLZ latch")
+	}
+
+	// Demote seals the segment at a strictly newer epoch: stale epochBefore
+	// captured before promote->demote must STILL be rejected!
+	mgr.DemoteCurrentWritable(fileID)
+	epochAfter, sealed := vf.SealedCodecEpoch()
+	if !sealed {
+		t.Fatal("expected post-demote SealedCodecEpoch() to return sealed=true")
+	}
+	if epochAfter == epochBefore {
+		t.Fatalf("expected post-demote epoch to advance past %d, got %d", epochBefore, epochAfter)
+	}
+	if vf.SetCachedSealedHasFastBlockCodecIfEpoch(epochBefore, false) {
+		t.Fatal("stale epoch latched false negative for fast-codec cache after promote/demote")
+	}
+	if vf.SetCachedSealedHasMinLZIfEpoch(epochBefore, false) {
+		t.Fatal("stale epoch latched false negative for MinLZ cache after promote/demote")
+	}
+	if has, known := vf.CachedSealedHasFastBlockCodec(); has || known {
+		t.Fatalf("stale fast-codec latch leaked: got (%v, %v), want (false, false)", has, known)
+	}
+	if has, known := vf.CachedSealedHasMinLZ(); has || known {
+		t.Fatalf("stale MinLZ latch leaked: got (%v, %v), want (false, false)", has, known)
+	}
+
+	// Matching post-demote epoch latches cleanly for both caches.
+	if !vf.SetCachedSealedHasFastBlockCodecIfEpoch(epochAfter, true) {
+		t.Fatal("matching epoch failed to latch fast-codec cache")
+	}
+	if !vf.SetCachedSealedHasMinLZIfEpoch(epochAfter, true) {
+		t.Fatal("matching epoch failed to latch MinLZ cache")
+	}
+	if has, known := vf.CachedSealedHasFastBlockCodec(); !has || !known {
+		t.Fatalf("matching fast-codec latch = (%v, %v), want (true, true)", has, known)
+	}
+	if has, known := vf.CachedSealedHasMinLZ(); !has || !known {
+		t.Fatalf("matching MinLZ latch = (%v, %v), want (true, true)", has, known)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1644,6 +1645,388 @@ func TestPrivateCOWLeafPackNoWALFastEnabledOptOutAndReclaim(t *testing.T) {
 		got, err := reopened.Get(k)
 		if err != nil || !bytes.Equal(got, wantVal) {
 			t.Fatalf("reopened Get(%q): len=%d err=%v", k, len(got), err)
+		}
+	}
+}
+
+func TestPrivateCOWLeafPackQuietCodecUpgradeGatesAndCheckpointExclusion(t *testing.T) {
+	cache, backend := privateCOWPackFixture(t)
+	t.Setenv(envEnableLeafGenerationPackMaintenance, "1")
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+	backend.forceNoop = true
+
+	// 0. Non-ZSTD stores (vlogCompressionOff, BlockCodecLZ4, BlockCodecSnappy,
+	//    auto/throughput) must NOT enable RepackCodecUpgradeToZSTD even when quiet.
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+	for _, tc := range []struct {
+		name   string
+		mode   vlogCompressionMode
+		policy vlogAutoPolicy
+		codec  valuelog.BlockCodec
+	}{
+		{name: "compression_off", mode: vlogCompressionOff, codec: valuelog.BlockCodecZSTD},
+		{name: "block_lz4", mode: vlogCompressionBlock, codec: valuelog.BlockCodecLZ4},
+		{name: "block_snappy", mode: vlogCompressionBlock, codec: valuelog.BlockCodecSnappy},
+		{name: "block_minlz", mode: vlogCompressionBlock, codec: valuelog.BlockCodecMinLZ},
+		{name: "auto_throughput_snappy", mode: vlogCompressionAuto, policy: vlogAutoThroughput, codec: valuelog.BlockCodecSnappy},
+		{name: "auto_balanced_lz4", mode: vlogCompressionAuto, policy: vlogAutoBalanced, codec: valuelog.BlockCodecLZ4},
+	} {
+		cache.valueLogCompressionMode = uint8(tc.mode)
+		cache.valueLogAutoPolicy = uint8(tc.policy)
+		cache.valueLogBlockCodec = tc.codec
+		cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+		if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+			t.Fatalf("%s quiet slice: attempted=%v err=%v", tc.name, attempted, err)
+		}
+		if backend.lastOpts.RepackCodecUpgradeToZSTD {
+			t.Fatalf("%s: expected RepackCodecUpgradeToZSTD=false on non-ZSTD target", tc.name)
+		}
+		if backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackCopyBytes {
+			t.Fatalf("%s: MaxBytesToCopy=%d want %d (must not enlarge copy cap on non-ZSTD target)", tc.name, backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCopyBytes)
+		}
+	}
+
+	// Enable ZSTD target codec for remaining quiet/burst/checkpoint gate checks.
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogAutoPolicy = uint8(vlogAutoBalanced)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+
+	// 1. Quiet window admits RepackCodecUpgradeToZSTD=true.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+		t.Fatalf("quiet slice: attempted=%v err=%v", attempted, err)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=true in quiet periodic slice")
+	}
+
+	// 2. Active write burst (emergency debt path) must NOT enable RepackCodecUpgradeToZSTD.
+	cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+		t.Fatalf("write-burst slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false during active write burst")
+	}
+
+	// 3. Active read burst must NOT enable RepackCodecUpgradeToZSTD.
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(time.Now().UnixNano())
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+		t.Fatalf("read-burst slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false during active read burst")
+	}
+
+	// 4. Clean Checkpoint() leaf-pack path must NOT enable RepackCodecUpgradeToZSTD.
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+	backend.overrideDebt = true
+	backend.debtGenerations = privateCOWCheckpointLeafPackDebtGenerations
+	backend.debtBytes = privateCOWCheckpointLeafPackDebtBytes
+	backend.lastOpts = backenddb.LeafGenerationPackFromPlanOptions{}
+	if err := cache.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false during Checkpoint()")
+	}
+}
+
+func TestPrivateCOWLeafPackQuietCodecUpgradeFitsDefaultSizedSealedMinLZGeneration(t *testing.T) {
+	cache, backend := privateCOWPackFixture(t)
+	t.Setenv(envEnableLeafGenerationPackMaintenance, "1")
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+	backend.forceNoop = true
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+
+	const oneFullDefaultGenBytes = (32 << 20) + (64 << 10)
+	cache.valueLogGenerationLeafTarget = 32 << 20
+	backend.overrideDebt = true
+	backend.debtGenerations = 1
+	backend.debtBytes = oneFullDefaultGenBytes
+
+	// Base policy stays 32 MiB when sealed debt is below the 64 MiB / 6-gen watermark.
+	if _, _, baseCopy := cache.privateCOWLeafPackPolicy(); baseCopy != privateCOWLeafPackCopyBytes {
+		t.Fatalf("base policy MaxCopyBytes=%d want %d", baseCopy, privateCOWLeafPackCopyBytes)
+	}
+
+	// Active write burst (allowCodecUpgrade=false) keeps the 32 MiB copy cap unchanged.
+	cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+		t.Fatalf("write-burst slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false during active write burst")
+	}
+	if backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackCopyBytes {
+		t.Fatalf("write-burst MaxBytesToCopy=%d want %d", backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCopyBytes)
+	}
+
+	// Quiet window on a non-ZSTD (BlockCodecLZ4) store keeps allowCodecUpgrade=false
+	// and retains the original 32 MiB copy cap.
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+	cache.valueLogBlockCodec = valuelog.BlockCodecLZ4
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+		t.Fatalf("quiet lz4 slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false for quiet BlockCodecLZ4 store")
+	}
+	if backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackCopyBytes {
+		t.Fatalf("quiet lz4 MaxBytesToCopy=%d want %d", backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCopyBytes)
+	}
+
+	// Quiet window on a ZSTD-target store (allowCodecUpgrade=true) raises MaxBytesToCopy
+	// to at least 64 MiB so a single 100%-live default-sized sealed MinLZ generation
+	// (32 MiB + overshoot) fits.
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+		t.Fatalf("quiet slice: attempted=%v err=%v", attempted, err)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=true in quiet slice")
+	}
+	if backend.lastOpts.MaxBytesToCopy < oneFullDefaultGenBytes || backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackCodecUpgradeMinCopyBytes {
+		t.Fatalf("quiet MaxBytesToCopy=%d want %d (>= %d)", backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCodecUpgradeMinCopyBytes, oneFullDefaultGenBytes)
+	}
+
+	// Verify custom large target (96 MiB) gets 96 MiB + 4 MiB overshoot headroom,
+	// and huge targets (math.MaxInt64) cap cleanly at 256 MiB without int64 overflow.
+	cache.valueLogGenerationLeafTarget = 96 << 20
+	if got, want := cache.privateCOWLeafPackCodecUpgradeCopyBytes(privateCOWLeafPackCopyBytes), int64((96<<20)+(4<<20)); got != want {
+		t.Fatalf("96 MiB leaf target copy bytes=%d want %d", got, want)
+	}
+	cache.valueLogGenerationLeafTarget = math.MaxInt64
+	if got, want := cache.privateCOWLeafPackCodecUpgradeCopyBytes(privateCOWLeafPackCopyBytes), int64(privateCOWLeafPackCodecUpgradeMaxCopyBytes); got != want {
+		t.Fatalf("MaxInt64 leaf target copy bytes=%d want %d", got, want)
+	}
+}
+
+func TestPrivateCOWLeafPackQuietUpgradesSealedMinLZToZSTDAndReopenConverges(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("online leaf-generation pack promotion requires relative namespace support")
+	}
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	t.Setenv(envDisableVlogGenerationCheckpointKick, "1")
+	t.Setenv(envEnableLeafGenerationPackMaintenance, "1")
+	t.Setenv(envLeafVlogHotMinLZ, "")
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "10")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "10")
+
+	dir := t.TempDir()
+	backendDir := filepath.Join(dir, "backend")
+	openPair := func() (*DB, *backenddb.DB) {
+		native, err := backenddb.Open(backenddb.Options{
+			Dir:                        backendDir,
+			CommandWAL:                 false,
+			Durability:                 backenddb.DurabilityWALOffRelaxed,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: true,
+			LeafPrefixCompression:      true,
+			IndexColumnarLeaves:        true,
+			IndexPackedValuePtr:        true,
+			ValueLog: backenddb.ValueLogOptions{
+				Compression:        backenddb.ValueLogCompressionBlock,
+				BlockCodec:         backenddb.ValueLogBlockZSTD,
+				AllowOuterLeafZSTD: false,
+				PointerThreshold:   512,
+				Generational: backenddb.ValueLogGenerationConfig{
+					Policy:                 backenddb.ValueLogGenerationHotWarmCold,
+					LeafSegmentTargetBytes: 64 << 10,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("backend Open: %v", err)
+		}
+		owner := transactionowner.New()
+		if err := native.BindPrivateCOWOwner(owner); err != nil {
+			_ = native.Close()
+			t.Fatalf("BindPrivateCOWOwner: %v", err)
+		}
+		cache, err := Open(dir, native, Options{
+			TransactionOwner:                         owner,
+			MemtableMode:                             "cow_ordered",
+			DisableWAL:                               true,
+			AllowUnsafe:                              true,
+			ExternalCommandWAL:                       false,
+			MemtableShards:                           2,
+			FlushThreshold:                           1 << 30,
+			IndexOuterLeavesInValueLog:               true,
+			ValueLogPointerThreshold:                 512,
+			ValueLogCompression:                      uint8(vlogCompressionBlock),
+			ValueLogBlockCodec:                       uint8(backenddb.ValueLogBlockZSTD),
+			ValueLogAllowOuterLeafZSTD:               false,
+			ValueLogGenerationPolicy:                 uint8(backenddb.ValueLogGenerationHotWarmCold),
+			ValueLogGenerationLeafSegmentTargetBytes: 64 << 10,
+		})
+		if err != nil {
+			_ = native.Close()
+			t.Fatalf("caching Open: %v", err)
+		}
+		if err := native.BindNativeSemanticBridge(owner, cache); err != nil {
+			_ = cache.Close()
+			t.Fatalf("BindNativeSemanticBridge: %v", err)
+		}
+		cache.testSkipVlogCheckpointKick = true
+		skipRetainedPrune(cache)
+		return cache, native
+	}
+
+	leafDir := backenddb.LeafLogDirPath(backendDir)
+	countFastAndZSTD := func() (minlzFiles, lz4Files, zstdFiles int) {
+		entries, err := os.ReadDir(leafDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", leafDir, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+				continue
+			}
+			f, err := os.Open(filepath.Join(leafDir, e.Name()))
+			if err != nil {
+				t.Fatalf("open %s: %v", e.Name(), err)
+			}
+			info, err := f.Stat()
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("stat %s: %v", e.Name(), err)
+			}
+			if valuelog.ReaderAtHasBlockCodecFrames(f, info.Size(), valuelog.BlockCodecMinLZ) {
+				minlzFiles++
+			}
+			if valuelog.ReaderAtHasBlockCodecFrames(f, info.Size(), valuelog.BlockCodecLZ4) {
+				lz4Files++
+			}
+			if valuelog.ReaderAtHasBlockCodecFrames(f, info.Size(), valuelog.BlockCodecZSTD) {
+				zstdFiles++
+			}
+			_ = f.Close()
+		}
+		return minlzFiles, lz4Files, zstdFiles
+	}
+
+	// Write inline-valued keys across multiple checkpoints, rotating the leaf
+	// lane between checkpoints so we deterministically create multiple 100%-live
+	// sealed MinLZ leaf_vlog generations, then close BEFORE maintenance to test
+	// reopen-before-maintenance as well.
+	cache, _ := openPair()
+	rotateAllLeafLanes := func(c *DB) {
+		t.Helper()
+		for _, l := range c.leafLogAppendLanesSnapshot() {
+			l.vlogMu.Lock()
+			rotateErr := c.rotateValueLogMuHeld(l)
+			l.vlogMu.Unlock()
+			if rotateErr != nil {
+				t.Fatalf("rotateValueLogMuHeld: %v", rotateErr)
+			}
+		}
+	}
+	const totalKeys = 3000
+	expected := make(map[string][]byte, totalKeys)
+	for batchIdx := 0; batchIdx < 6; batchIdx++ {
+		start := batchIdx * (totalKeys / 6)
+		end := start + (totalKeys / 6)
+		for i := start; i < end; i++ {
+			k := fmt.Sprintf("quiet-leaf-%06d", i)
+			v := []byte(fmt.Sprintf(`{"doc":%06d,"payload":"compressible-outer-leaf-minlz-to-zstd-payload-repeated-segment-%04d"}`, i, i%32))
+			expected[k] = v
+			if err := cache.Set([]byte(k), v); err != nil {
+				t.Fatalf("Set(%q): %v", k, err)
+			}
+		}
+		if err := cache.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint(%d): %v", batchIdx, err)
+		}
+		if batchIdx < 4 {
+			rotateAllLeafLanes(cache)
+		}
+	}
+	beforeMinLZ, beforeLZ4, beforeZSTD := countFastAndZSTD()
+	if beforeMinLZ < 2 || beforeLZ4 != 0 || beforeZSTD != 0 {
+		_ = cache.Close()
+		t.Fatalf("expected >=2 MinLZ leaf_vlog files (0 LZ4, 0 ZSTD) before quiet pack, got minlz=%d lz4=%d zstd=%d",
+			beforeMinLZ, beforeLZ4, beforeZSTD)
+	}
+	if err := cache.Close(); err != nil {
+		t.Fatalf("Close(1): %v", err)
+	}
+
+	// Reopen before maintenance, mark quiet, and run quiet privateCOWLeafPack slices
+	// until all sealed MinLZ generations are upgraded to ZSTD and converged.
+	cache2, _ := openPair()
+	defer func() {
+		if !cache2.closing.Load() {
+			_ = cache2.Close()
+		}
+	}()
+	t.Setenv(envDisableVlogGenerationLoop, "0")
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache2.lastForegroundWriteUnixNano.Store(quietAt)
+	cache2.lastForegroundReadUnixNano.Store(quietAt)
+
+	var packsRan uint64
+	for step := 0; step < 8; step++ {
+		cache2.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+		beforeRuns := cache2.vlogGenerationLeafPackRuns.Load()
+		attempted, err := cache2.runPrivateCOWLeafPackSlice()
+		if err != nil {
+			t.Fatalf("runPrivateCOWLeafPackSlice(%d): %v", step, err)
+		}
+		if !attempted {
+			t.Fatalf("runPrivateCOWLeafPackSlice(%d): attempted=false", step)
+		}
+		if cache2.vlogGenerationLeafPackRuns.Load() == beforeRuns {
+			break
+		}
+		packsRan++
+	}
+	if packsRan == 0 {
+		t.Fatalf("expected quiet privateCOWLeafPack to upgrade sealed MinLZ leaf generations, skip=%q",
+			atomicValueString(&cache2.vlogGenerationLeafPackLastSkipReason))
+	}
+	afterMinLZ, afterLZ4, afterZSTD := countFastAndZSTD()
+	if afterZSTD == 0 || afterLZ4 != 0 {
+		t.Fatalf("expected ZSTD leaf_vlog files after quiet privateCOWLeafPack, got minlz=%d lz4=%d zstd=%d",
+			afterMinLZ, afterLZ4, afterZSTD)
+	}
+	if afterMinLZ >= beforeMinLZ {
+		t.Fatalf("expected sealed MinLZ leaf_vlog files to decrease after quiet privateCOWLeafPack: before=%d after=%d zstd=%d",
+			beforeMinLZ, afterMinLZ, afterZSTD)
+	}
+
+	// Verify convergence: two consecutive extra slices do 0 additional packs (0 rewrite loops).
+	runsAtConverge := cache2.vlogGenerationLeafPackRuns.Load()
+	for i := 0; i < 2; i++ {
+		cache2.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+		if attempted, err := cache2.runPrivateCOWLeafPackSlice(); err != nil || !attempted {
+			t.Fatalf("converged slice(%d): attempted=%v err=%v", i, attempted, err)
+		}
+		if got := cache2.vlogGenerationLeafPackRuns.Load(); got != runsAtConverge {
+			t.Fatalf("rewrite loop detected on converged slice(%d): runs %d -> %d", i, runsAtConverge, got)
+		}
+	}
+
+	// Verify 100% read parity.
+	for k, want := range expected {
+		got, err := cache2.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q): err=%v len=%d want=%d", k, err, len(got), len(want))
 		}
 	}
 }

@@ -138,12 +138,10 @@ type File struct {
 	closeAttempted              bool
 	terminalWalk                atomic.Bool
 	producerDetached            atomic.Bool
-	// sealedHasMinLZ packs into the 4-byte alignment hole after producerDetached
-	// before producerDeleteGuards (8-byte aligned) so File does not grow.
-	sealedHasMinLZ       atomic.Bool
+	// 4-byte alignment hole before producerDeleteGuards (8-byte aligned).
 	producerDeleteGuards atomic.Int64
-	deleteMu                    sync.Mutex
-	deleteCompleted             bool // protected by deleteMu; never recheck a retired inode
+	deleteMu             sync.Mutex
+	deleteCompleted      bool // protected by deleteMu; never recheck a retired inode
 
 	// mmapData holds the current read-only mapping. Readers load it without locks.
 	mmapData         atomic.Value // stores []byte (may be nil slice)
@@ -165,10 +163,10 @@ type File struct {
 	sealedMapDeniedByCount atomic.Uint64
 	sealedMapDeniedByBytes atomic.Uint64
 	sealedLazyMmapDenied   atomic.Bool
-	// sealedMinLZChecked packs into the 4-byte alignment hole after
+	// sealedCodecFlags packs into the 4-byte alignment hole after
 	// sealedLazyMmapDenied before sealedLazyMmapDeniedCountCap (8-byte aligned)
 	// so File does not grow.
-	sealedMinLZChecked atomic.Bool
+	sealedCodecFlags atomic.Uint32
 	// Deny-budget snapshot used to preserve cheap deny fast-paths while still
 	// allowing recovery when global sealed mmap budgets are raised.
 	sealedLazyMmapDeniedCountCap atomic.Int64
@@ -202,24 +200,130 @@ func (f *File) IsCurrentWritable() bool {
 	return f != nil && !f.IsZombie.Load() && f.currentWritable.Load()
 }
 
+const (
+	sealedCodecFlagMinLZChecked uint32 = 1 << iota
+	sealedCodecFlagHasMinLZ
+	sealedCodecFlagFastBlockChecked
+	sealedCodecFlagHasFastBlock
+
+	sealedCodecEpochShift uint32 = 4
+)
+
+func (f *File) bumpSealedCodecEpoch() {
+	if f == nil {
+		return
+	}
+	for {
+		old := f.sealedCodecFlags.Load()
+		next := ((old >> sealedCodecEpochShift) + 1) << sealedCodecEpochShift
+		if f.sealedCodecFlags.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
+// SealedCodecEpoch returns the current sealed codec-cache epoch when the
+// segment is sealed (not currentWritable). Active writable segments return
+// (0, false) so callers must not latch scan results captured while writable.
+func (f *File) SealedCodecEpoch() (epoch uint32, sealed bool) {
+	if f == nil || f.currentWritable.Load() {
+		return 0, false
+	}
+	flags := f.sealedCodecFlags.Load()
+	if f.currentWritable.Load() {
+		return 0, false
+	}
+	return flags >> sealedCodecEpochShift, true
+}
+
 // CachedSealedHasMinLZ returns the cached MinLZ frame-presence result for a
 // sealed segment. Active writable or uncached segments return (false, false).
 func (f *File) CachedSealedHasMinLZ() (has bool, known bool) {
-	if f == nil || f.currentWritable.Load() || !f.sealedMinLZChecked.Load() {
+	if f == nil || f.currentWritable.Load() {
 		return false, false
 	}
-	return f.sealedHasMinLZ.Load(), true
+	flags := f.sealedCodecFlags.Load()
+	if f.currentWritable.Load() || flags&sealedCodecFlagMinLZChecked == 0 {
+		return false, false
+	}
+	return flags&sealedCodecFlagHasMinLZ != 0, true
 }
 
 // SetCachedSealedHasMinLZ latches the MinLZ frame-presence scan result for a
 // sealed segment. Active writable segments are never latched because new frames
 // may still be appended.
 func (f *File) SetCachedSealedHasMinLZ(has bool) {
-	if f == nil || f.currentWritable.Load() {
-		return
+	if epoch, ok := f.SealedCodecEpoch(); ok {
+		f.SetCachedSealedHasMinLZIfEpoch(epoch, has)
 	}
-	f.sealedHasMinLZ.Store(has)
-	f.sealedMinLZChecked.Store(true)
+}
+
+// SetCachedSealedHasMinLZIfEpoch latches the MinLZ frame-presence scan result
+// only if the segment is still sealed at the exact epoch captured before the
+// scan started, preventing stale negatives across promote/demote transitions.
+func (f *File) SetCachedSealedHasMinLZIfEpoch(epoch uint32, has bool) bool {
+	if f == nil || f.currentWritable.Load() {
+		return false
+	}
+	for {
+		old := f.sealedCodecFlags.Load()
+		if f.currentWritable.Load() || (old>>sealedCodecEpochShift) != epoch {
+			return false
+		}
+		next := (old &^ sealedCodecFlagHasMinLZ) | sealedCodecFlagMinLZChecked
+		if has {
+			next |= sealedCodecFlagHasMinLZ
+		}
+		if f.sealedCodecFlags.CompareAndSwap(old, next) {
+			return true
+		}
+	}
+}
+
+// CachedSealedHasFastBlockCodec returns the cached fast-block-codec (LZ4 or
+// MinLZ) frame-presence result for a sealed segment. Active writable or
+// uncached segments return (false, false).
+func (f *File) CachedSealedHasFastBlockCodec() (has bool, known bool) {
+	if f == nil || f.currentWritable.Load() {
+		return false, false
+	}
+	flags := f.sealedCodecFlags.Load()
+	if f.currentWritable.Load() || flags&sealedCodecFlagFastBlockChecked == 0 {
+		return false, false
+	}
+	return flags&sealedCodecFlagHasFastBlock != 0, true
+}
+
+// SetCachedSealedHasFastBlockCodec latches the fast-block-codec (LZ4 or MinLZ)
+// frame-presence scan result for a sealed segment. Active writable segments
+// are never latched because new frames may still be appended.
+func (f *File) SetCachedSealedHasFastBlockCodec(has bool) {
+	if epoch, ok := f.SealedCodecEpoch(); ok {
+		f.SetCachedSealedHasFastBlockCodecIfEpoch(epoch, has)
+	}
+}
+
+// SetCachedSealedHasFastBlockCodecIfEpoch latches the fast-block-codec (LZ4 or
+// MinLZ) frame-presence scan result only if the segment is still sealed at the
+// exact epoch captured before the scan started, preventing stale negatives
+// across promote/demote transitions.
+func (f *File) SetCachedSealedHasFastBlockCodecIfEpoch(epoch uint32, has bool) bool {
+	if f == nil || f.currentWritable.Load() {
+		return false
+	}
+	for {
+		old := f.sealedCodecFlags.Load()
+		if f.currentWritable.Load() || (old>>sealedCodecEpochShift) != epoch {
+			return false
+		}
+		next := (old &^ sealedCodecFlagHasFastBlock) | sealedCodecFlagFastBlockChecked
+		if has {
+			next |= sealedCodecFlagHasFastBlock
+		}
+		if f.sealedCodecFlags.CompareAndSwap(old, next) {
+			return true
+		}
+	}
 }
 
 func (f *File) allowsCompactLeafPayload() bool {
@@ -3035,7 +3139,7 @@ func (m *Manager) PromoteCurrentWritableReplacing(fileID, previousFileID uint32)
 		m.demoteCurrentWritableLocked(prevID, fileID)
 	}
 	f.currentWritable.Store(true)
-	f.sealedMinLZChecked.Store(false)
+	f.bumpSealedCodecEpoch()
 	m.currentWritableByLane[key] = fileID
 	if f.currentWritablePersistentMmapEnabled() {
 		f.reserveCurrentWritableMmapLocked()
@@ -3067,7 +3171,7 @@ func (m *Manager) demoteCurrentWritableLocked(fileID, nextCurrentID uint32) {
 		return
 	}
 	prev.remapMu.Lock()
-	prev.sealedMinLZChecked.Store(false)
+	prev.bumpSealedCodecEpoch()
 	prev.currentWritable.Store(false)
 	if data, _ := prev.mmapData.Load().([]byte); len(data) > 0 {
 		if nextCurrentID != 0 && m.allowDemotedCurrentMmapLocked(prev, nextCurrentID) {

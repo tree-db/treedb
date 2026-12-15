@@ -2,6 +2,9 @@ package nativewire
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"sync"
 	"time"
 
 	"treedb.dev/collections"
@@ -33,18 +36,18 @@ func (s *Server) handleRead(ctx context.Context, header iwire.Header, state *con
 	responseBodySet := false
 	switch cmd.Header.ID {
 	case iwire.CommandGetMany:
-		responseBody, err = s.handleGetManyBody(state, cmd.Known, state.responseScratch(), readMeta)
+		responseBody, err = s.handleGetManyBodyContext(ctx, state, cmd.Known, state.responseScratch(), readMeta)
 		responseBodySet = true
 	case iwire.CommandIndexLookup:
 		if cmd.Header.Flags&iwire.CommandFlagIncludeDocuments != 0 {
-			responseBody, err = s.handleIndexLookupDocumentsBody(state, cmd.Known, state.responseScratch(), readMeta)
+			responseBody, err = s.handleIndexLookupDocumentsBody(ctx, state, cmd.Known, state.responseScratch(), readMeta)
 			responseBodySet = true
 		} else {
 			responseSections, err = s.handleIndexLookup(state, cmd.Known)
 		}
 	case iwire.CommandIndexRange:
 		if cmd.Header.Flags&iwire.CommandFlagIncludeDocuments != 0 {
-			responseBody, err = s.handleIndexRangeDocumentsBody(state, cmd.Known, state.responseScratch(), readMeta)
+			responseBody, err = s.handleIndexRangeDocumentsBody(ctx, state, cmd.Known, state.responseScratch(), readMeta)
 			responseBodySet = true
 		} else {
 			responseSections, err = s.handleIndexRange(state, cmd.Known)
@@ -331,7 +334,169 @@ func (s *Server) handleGetMany(state *connState, sections []iwire.Section) ([]iw
 	}, nil
 }
 
+var errNativewireBatchLimit = errors.New("nativewire: batch byte limit reached")
+
+type nativewireGetManyBatchScratch struct {
+	offsets    []int
+	present    []bool
+	lens       []int
+	stage      []byte
+	payload    []byte
+	lengths    []int
+	presence   []byte
+	maxVec     uint64
+	checkLimit bool
+	inOrder    bool
+	lastIdx    int
+	limitErr   error
+	indexMode  bool
+	visitFn    func(index int, id, doc []byte, found bool) error
+}
+
+var nativewireGetManyBatchScratchPool = sync.Pool{
+	New: func() any {
+		bs := &nativewireGetManyBatchScratch{}
+		bs.visitFn = bs.visit
+		return bs
+	},
+}
+
+func getNativewireGetManyBatchScratch(n int, indexMode bool) *nativewireGetManyBatchScratch {
+	bs := nativewireGetManyBatchScratchPool.Get().(*nativewireGetManyBatchScratch)
+	if cap(bs.offsets) < n {
+		bs.offsets = make([]int, n)
+	} else {
+		bs.offsets = bs.offsets[:n]
+		clear(bs.offsets)
+	}
+	if indexMode {
+		if cap(bs.present) < n {
+			bs.present = make([]bool, n)
+		} else {
+			bs.present = bs.present[:n]
+			clear(bs.present)
+		}
+		if cap(bs.lens) < n {
+			bs.lens = make([]int, n)
+		} else {
+			bs.lens = bs.lens[:n]
+			clear(bs.lens)
+		}
+	} else {
+		bs.present = bs.present[:0]
+		bs.lens = bs.lens[:0]
+	}
+	bs.stage = bs.stage[:0]
+	bs.payload = nil
+	bs.lengths = nil
+	bs.presence = nil
+	bs.maxVec = 0
+	bs.checkLimit = false
+	bs.inOrder = true
+	bs.lastIdx = -1
+	bs.limitErr = nil
+	bs.indexMode = indexMode
+	return bs
+}
+
+func putNativewireGetManyBatchScratch(bs *nativewireGetManyBatchScratch) {
+	if bs == nil {
+		return
+	}
+	bs.payload = nil
+	bs.lengths = nil
+	bs.presence = nil
+	bs.limitErr = nil
+	if cap(bs.offsets) > maxRetainedGetManyScratchItems {
+		bs.offsets = nil
+	} else {
+		bs.offsets = bs.offsets[:0]
+	}
+	if cap(bs.present) > maxRetainedGetManyScratchItems {
+		bs.present = nil
+	} else {
+		bs.present = bs.present[:0]
+	}
+	if cap(bs.lens) > maxRetainedGetManyScratchItems {
+		bs.lens = nil
+	} else {
+		bs.lens = bs.lens[:0]
+	}
+	if cap(bs.stage) > maxRetainedGetManyPayloadBytes {
+		bs.stage = nil
+	} else {
+		bs.stage = bs.stage[:0]
+	}
+	nativewireGetManyBatchScratchPool.Put(bs)
+}
+
+func (bs *nativewireGetManyBatchScratch) visit(index int, _, doc []byte, found bool) error {
+	if !found {
+		return nil
+	}
+	n := len(doc)
+	if bs.indexMode {
+		bs.present[index] = true
+		bs.lens[index] = n
+	} else {
+		bs.presence[index/8] |= 1 << uint(index%8)
+		bs.lengths[index] = n
+	}
+	if n == 0 {
+		return nil
+	}
+	p := bs.payload
+	if n > maxInt-len(p) {
+		bs.limitErr = protocolError(iwire.ErrResourceExhausted, "documents byte-vector length exceeds int capacity")
+		return errNativewireBatchLimit
+	}
+	if bs.checkLimit && uint64(n) > bs.maxVec-uint64(len(p)) {
+		if bs.indexMode {
+			bs.limitErr = protocolError(iwire.ErrResourceExhausted, "documents byte-vector length exceeds limit %d", bs.maxVec)
+		} else {
+			bs.limitErr = protocolError(iwire.ErrResourceExhausted, "documents byte-vector length %d exceeds limit %d", uint64(len(p))+uint64(n), bs.maxVec)
+		}
+		return errNativewireBatchLimit
+	}
+	if index < bs.lastIdx {
+		bs.inOrder = false
+	} else {
+		bs.lastIdx = index
+	}
+	bs.offsets[index] = len(p)
+	bs.payload = append(p, doc...)
+	return nil
+}
+
+func appendByteVectorIndexedPayload(dst []byte, encodedLen int, lengths []int, offsets []int, payload []byte) []byte {
+	if cap(dst)-len(dst) < encodedLen {
+		grown := make([]byte, len(dst), len(dst)+encodedLen)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = binary.AppendUvarint(dst, uint64(len(lengths)))
+	for _, length := range lengths {
+		dst = binary.AppendUvarint(dst, uint64(length))
+	}
+	for i, length := range lengths {
+		if length > 0 {
+			off := offsets[i]
+			dst = append(dst, payload[off:off+length]...)
+		}
+	}
+	return dst
+}
+
 func (s *Server) handleGetManyBody(state *connState, sections []iwire.Section, dst []byte, readMeta ReadMetadata) ([]byte, error) {
+	return s.handleGetManyBodyContext(context.Background(), state, sections, dst, readMeta)
+}
+
+func (s *Server) handleGetManyBodyContext(ctx context.Context, state *connState, sections []iwire.Section, dst []byte, readMeta ReadMetadata) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, metadataWrap(err)
+		}
+	}
 	_, collection, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err
@@ -350,49 +515,80 @@ func (s *Server) handleGetManyBody(state *connState, sections []iwire.Section, d
 	if err != nil {
 		return nil, err
 	}
+	if len(ids) == 0 {
+		return s.appendGetManyBody(state, dst, nil, nil, nil, readMeta)
+	}
 
 	lengths := getManyLengthsScratch(state, len(ids))
 	presence := getManyPresenceScratch(state, len(ids))
 	payload := getManyPayloadScratch(state, len(ids), s.limits)
-	for i, id := range ids {
-		start := len(payload)
-		doc, found, err := collection.GetInto(id, payload[start:start])
+
+	if len(ids) == 1 {
+		doc, found, err := collection.GetInto(ids[0], payload[:0])
 		if err != nil {
+			retainGetManyScratch(state, lengths, presence, payload)
 			return nil, metadataWrap(err)
 		}
-		if !found {
-			continue
-		}
-		presence[i/8] |= 1 << uint(i%8)
-		lengths[i] = len(doc)
-		if len(doc) == 0 {
-			continue
-		}
-		if end, ok := addPayloadLen(start, len(doc)); ok && cap(payload) >= end {
-			next := payload[:end]
-			if &doc[0] == &next[start] {
-				payload = next
-				continue
+		if found {
+			presence[0] = 1
+			lengths[0] = len(doc)
+			if len(doc) > 0 {
+				if cap(payload) >= len(doc) && &doc[0] == &payload[:len(doc)][0] {
+					payload = payload[:len(doc)]
+				} else {
+					payload = append(payload, doc...)
+				}
 			}
 		}
-		payload = append(payload, doc...)
+		return s.appendGetManyBody(state, dst, lengths, presence, payload, readMeta)
 	}
 
-	return s.appendGetManyBody(state, dst, lengths, presence, payload, readMeta)
+	if collection.RLSEnabled() {
+		retainGetManyScratch(state, lengths, presence, payload)
+		return nil, metadataWrap(collections.ErrRLSMissingPrincipal)
+	}
+
+	bs := getNativewireGetManyBatchScratch(len(ids), false)
+	defer putNativewireGetManyBatchScratch(bs)
+	bs.payload = payload
+	bs.lengths = lengths
+	bs.presence = presence
+	bs.maxVec = s.limits.MaxByteVectorBytes
+	bs.checkLimit = s.limits.MaxByteVectorBytes > 0
+
+	err = collection.GetManyView(ctx, ids, bs.visitFn)
+	payload = bs.payload
+	if err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
+		if errors.Is(err, errNativewireBatchLimit) && bs.limitErr != nil {
+			return nil, bs.limitErr
+		}
+		return nil, metadataWrap(err)
+	}
+
+	return s.appendGetManyBodyOrdered(state, dst, lengths, presence, payload, bs.offsets, bs.inOrder, readMeta)
 }
 
 func (s *Server) appendGetManyBody(state *connState, dst []byte, lengths []int, presence, payload []byte, readMeta ReadMetadata) ([]byte, error) {
+	return s.appendGetManyBodyOrdered(state, dst, lengths, presence, payload, nil, true, readMeta)
+}
+
+func (s *Server) appendGetManyBodyOrdered(state *connState, dst []byte, lengths []int, presence, payload []byte, offsets []int, inOrder bool, readMeta ReadMetadata) ([]byte, error) {
 	docSectionLen, err := iwire.ByteVectorPayloadEncodedLen(lengths, len(payload))
 	if err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
 	if err := s.checkResponseSectionLen("presence_bitmap", len(presence)); err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
 	if err := s.checkResponseSectionLen("documents", docSectionLen); err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
 	if err := s.checkResponseByteVectorLen("documents", len(payload)); err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
 	sectionCount := 2
@@ -401,56 +597,73 @@ func (s *Server) appendGetManyBody(state *connState, dst []byte, lengths []int, 
 		sectionCount++
 		metaSection = readMetaSection(readMeta)
 		if err := s.checkResponseSectionCount(sectionCount); err != nil {
+			retainGetManyScratch(state, lengths, presence, payload)
 			return nil, err
 		}
 		if err := s.checkResponseSectionLen("response_meta", len(metaSection.Bytes)); err != nil {
+			retainGetManyScratch(state, lengths, presence, payload)
 			return nil, err
 		}
 	} else if err := s.checkResponseSectionCount(sectionCount); err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
 	presenceBodyLen, err := responseSectionBodyLen(iwire.SectionPresenceBitmap, len(presence))
 	if err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
 	docBodyLen, err := responseSectionBodyLen(iwire.SectionDocuments, docSectionLen)
 	if err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
 	bodyLen := presenceBodyLen + docBodyLen
 	if bodyLen < presenceBodyLen {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, protocolError(iwire.ErrResourceExhausted, "response body length overflow")
 	}
 	if readMeta.Valid {
 		metaBodyLen, err := responseSectionBodyLen(metaSection.ID, len(metaSection.Bytes))
 		if err != nil {
+			retainGetManyScratch(state, lengths, presence, payload)
 			return nil, err
 		}
 		nextBodyLen := bodyLen + metaBodyLen
 		if nextBodyLen < bodyLen {
+			retainGetManyScratch(state, lengths, presence, payload)
 			return nil, protocolError(iwire.ErrResourceExhausted, "response body length overflow")
 		}
 		bodyLen = nextBodyLen
 	}
 	if err := s.checkResponseBodyLen(bodyLen); err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
 	body, err := iwire.AppendSectionHeader(dst, iwire.SectionPresenceBitmap, 0, len(presence))
 	if err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
 	body = append(body, presence...)
 	body, err = iwire.AppendSectionHeader(body, iwire.SectionDocuments, 0, docSectionLen)
 	if err != nil {
+		retainGetManyScratch(state, lengths, presence, payload)
 		return nil, err
 	}
-	body, err = iwire.AppendByteVectorPayload(body, lengths, payload)
-	if err != nil {
-		return nil, err
+	if inOrder {
+		body, err = iwire.AppendByteVectorPayload(body, lengths, payload)
+		if err != nil {
+			retainGetManyScratch(state, lengths, presence, payload)
+			return nil, err
+		}
+	} else {
+		body = appendByteVectorIndexedPayload(body, docSectionLen, lengths, offsets, payload)
 	}
 	if readMeta.Valid {
 		body, err = iwire.AppendSection(body, metaSection)
 		if err != nil {
+			retainGetManyScratch(state, lengths, presence, payload)
 			return nil, err
 		}
 	}
@@ -701,7 +914,12 @@ func applyIDByteLimit(ids [][]byte, maxBytes int, truncated bool) ([][]byte, boo
 	return ids, truncated
 }
 
-func (s *Server) handleIndexLookupDocumentsBody(state *connState, sections []iwire.Section, dst []byte, readMeta ReadMetadata) ([]byte, error) {
+func (s *Server) handleIndexLookupDocumentsBody(ctx context.Context, state *connState, sections []iwire.Section, dst []byte, readMeta ReadMetadata) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, metadataWrap(err)
+		}
+	}
 	_, collection, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err
@@ -719,10 +937,15 @@ func (s *Server) handleIndexLookupDocumentsBody(state *connState, sections []iwi
 	if err != nil {
 		return nil, metadataWrap(err)
 	}
-	return s.appendIndexDocumentsBody(state, collection, dst, ids, limits.MaxBytes, truncated, readMeta)
+	return s.appendIndexDocumentsBody(ctx, state, collection, dst, ids, limits.MaxBytes, truncated, readMeta)
 }
 
-func (s *Server) handleIndexRangeDocumentsBody(state *connState, sections []iwire.Section, dst []byte, readMeta ReadMetadata) ([]byte, error) {
+func (s *Server) handleIndexRangeDocumentsBody(ctx context.Context, state *connState, sections []iwire.Section, dst []byte, readMeta ReadMetadata) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, metadataWrap(err)
+		}
+	}
 	_, collection, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err
@@ -736,51 +959,150 @@ func (s *Server) handleIndexRangeDocumentsBody(state *connState, sections []iwir
 	if err != nil {
 		return nil, metadataWrap(err)
 	}
-	return s.appendIndexDocumentsBody(state, collection, dst, ids, limits.MaxBytes, truncated, readMeta)
+	return s.appendIndexDocumentsBody(ctx, state, collection, dst, ids, limits.MaxBytes, truncated, readMeta)
 }
 
-func (s *Server) appendIndexDocumentsBody(state *connState, collection *collections.Collection, dst []byte, ids [][]byte, maxBytes int, truncated bool, readMeta ReadMetadata) ([]byte, error) {
+func (s *Server) appendIndexDocumentsBody(ctx context.Context, state *connState, collection *collections.Collection, dst []byte, ids [][]byte, maxBytes int, truncated bool, readMeta ReadMetadata) ([]byte, error) {
 	lengths := getManyLengthsScratch(state, len(ids))
 	payload := getManyPayloadScratch(state, len(ids), s.limits)
 	kept := 0
 	matchedBytes := 0
 	idsPayloadLen := 0
-	for i, id := range ids {
-		start := len(payload)
-		doc, found, err := collection.GetInto(id, payload[start:start])
+	inOrder := true
+	var keptOffsets []int
+
+	if len(ids) == 0 {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				retainIndexDocumentsScratch(state, lengths, payload)
+				return nil, metadataWrap(err)
+			}
+		}
+	} else if len(ids) == 1 {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				retainIndexDocumentsScratch(state, lengths, payload)
+				return nil, metadataWrap(err)
+			}
+		}
+		doc, found, err := collection.GetInto(ids[0], payload[:0])
 		if err != nil {
 			retainIndexDocumentsScratch(state, lengths, payload)
 			return nil, metadataWrap(err)
 		}
-		if !found {
-			continue
-		}
-		nextBytes := len(id) + len(doc)
-		if maxBytes > 0 && matchedBytes+nextBytes > maxBytes {
-			truncated = true
-			break
-		}
-		if s.limits.MaxByteVectorBytes > 0 && uint64(len(doc)) > s.limits.MaxByteVectorBytes-uint64(len(payload)) {
-			retainIndexDocumentsScratch(state, lengths, payload)
-			return nil, protocolError(iwire.ErrResourceExhausted, "documents byte-vector length exceeds limit %d", s.limits.MaxByteVectorBytes)
-		}
-		if len(doc) > 0 {
-			if end, ok := addPayloadLen(start, len(doc)); ok && cap(payload) >= end && &doc[0] == &payload[:end][start] {
-				payload = payload[:end]
-			} else {
-				payload = append(payload, doc...)
-			}
-		}
-		ids[kept] = id
-		lengths[kept] = len(doc)
-		idsPayloadLen += len(id)
-		kept++
-		matchedBytes += nextBytes
-		if maxBytes > 0 && matchedBytes >= maxBytes {
-			if i+1 < len(ids) {
+		if found {
+			nextBytes := len(ids[0]) + len(doc)
+			if maxBytes > 0 && nextBytes > maxBytes {
 				truncated = true
+			} else {
+				if s.limits.MaxByteVectorBytes > 0 && uint64(len(doc)) > s.limits.MaxByteVectorBytes {
+					retainIndexDocumentsScratch(state, lengths, payload)
+					return nil, protocolError(iwire.ErrResourceExhausted, "documents byte-vector length exceeds limit %d", s.limits.MaxByteVectorBytes)
+				}
+				if len(doc) > 0 {
+					if cap(payload) >= len(doc) && &doc[0] == &payload[:len(doc)][0] {
+						payload = payload[:len(doc)]
+					} else {
+						payload = append(payload, doc...)
+					}
+				}
+				lengths[0] = len(doc)
+				idsPayloadLen = len(ids[0])
+				kept = 1
 			}
-			break
+		}
+	} else if len(ids) > 1 && maxBytes <= 0 {
+		bs := getNativewireGetManyBatchScratch(len(ids), true)
+		defer putNativewireGetManyBatchScratch(bs)
+		bs.payload = payload
+		bs.maxVec = s.limits.MaxByteVectorBytes
+		bs.checkLimit = s.limits.MaxByteVectorBytes > 0
+
+		err := collection.GetManyView(ctx, ids, bs.visitFn)
+		payload = bs.payload
+		if err != nil {
+			retainIndexDocumentsScratch(state, lengths, payload)
+			if errors.Is(err, errNativewireBatchLimit) && bs.limitErr != nil {
+				return nil, bs.limitErr
+			}
+			return nil, metadataWrap(err)
+		}
+		inOrder = bs.inOrder
+		for i, id := range ids {
+			if !bs.present[i] {
+				continue
+			}
+			ids[kept] = id
+			lengths[kept] = bs.lens[i]
+			bs.offsets[kept] = bs.offsets[i]
+			idsPayloadLen += len(id)
+			kept++
+		}
+		keptOffsets = bs.offsets[:kept]
+	} else if len(ids) > 1 {
+		// When MaxBytes is set, read in exact input order so temporary staging
+		// never exceeds maxBytes plus the single row needed to decide truncation
+		// (including buffered writes) and unread-suffix read errors never
+		// discard a valid truncated prefix.
+		for j, id := range ids {
+			if ctx != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					retainIndexDocumentsScratch(state, lengths, payload)
+					return nil, metadataWrap(ctxErr)
+				}
+			}
+			start := len(payload)
+			var (
+				doc   []byte
+				found bool
+				err   error
+			)
+			if collection.RLSEnabled() {
+				err = collection.GetManyView(ctx, ids[j:j+1], func(_ int, _ []byte, val []byte, ok bool) error {
+					found = ok
+					if ok && len(val) > 0 {
+						doc = append(payload[start:start], val...)
+					}
+					return nil
+				})
+			} else {
+				doc, found, err = collection.GetInto(id, payload[start:start])
+			}
+			if err != nil {
+				retainIndexDocumentsScratch(state, lengths, payload)
+				return nil, metadataWrap(err)
+			}
+			if !found {
+				continue
+			}
+			nextBytes := len(id) + len(doc)
+			if matchedBytes+nextBytes > maxBytes {
+				payload = payload[:start]
+				truncated = true
+				break
+			}
+			if s.limits.MaxByteVectorBytes > 0 && uint64(len(doc)) > s.limits.MaxByteVectorBytes-uint64(start) {
+				retainIndexDocumentsScratch(state, lengths, payload[:start])
+				return nil, protocolError(iwire.ErrResourceExhausted, "documents byte-vector length exceeds limit %d", s.limits.MaxByteVectorBytes)
+			}
+			if len(doc) > 0 {
+				if cap(payload)-start >= len(doc) && &doc[0] == &payload[start : start+len(doc)][0] {
+					payload = payload[:start+len(doc)]
+				} else {
+					payload = append(payload[:start], doc...)
+				}
+			}
+			ids[kept] = id
+			lengths[kept] = len(doc)
+			idsPayloadLen += len(id)
+			kept++
+			matchedBytes += nextBytes
+			if matchedBytes >= maxBytes {
+				if j+1 < len(ids) {
+					truncated = true
+				}
+				break
+			}
 		}
 	}
 	matchedIDs := ids[:kept]
@@ -884,10 +1206,14 @@ func (s *Server) appendIndexDocumentsBody(state *connState, collection *collecti
 		retainIndexDocumentsScratch(state, lengths, payload)
 		return nil, err
 	}
-	body, err = iwire.AppendByteVectorPayload(body, matchedLengths, payload)
-	if err != nil {
-		retainIndexDocumentsScratch(state, lengths, payload)
-		return nil, err
+	if inOrder {
+		body, err = iwire.AppendByteVectorPayload(body, matchedLengths, payload)
+		if err != nil {
+			retainIndexDocumentsScratch(state, lengths, payload)
+			return nil, err
+		}
+	} else {
+		body = appendByteVectorIndexedPayload(body, docSectionLen, matchedLengths, keptOffsets, payload)
 	}
 	body, err = iwire.AppendSectionHeader(body, iwire.SectionTruncated, 0, 1)
 	if err != nil {

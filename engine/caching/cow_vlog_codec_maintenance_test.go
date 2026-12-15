@@ -2,6 +2,7 @@ package caching
 
 import (
 	"context"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ func TestPreferHotValueLogBlockCodec_PolicyMatrix(t *testing.T) {
 				db.valueLogHotBlockCodecMinLZ = true
 				db.valueLogGenerationPolicy = uint8(backenddb.ValueLogGenerationHotWarmCold)
 				db.valueLogCompressionMode = uint8(vlogCompressionBlock)
+				db.valueLogBlockCodec = valuelog.BlockCodecZSTD
 			},
 			lane:      ordinaryLane,
 			codec:     valuelog.BlockCodecZSTD,
@@ -41,6 +43,7 @@ func TestPreferHotValueLogBlockCodec_PolicyMatrix(t *testing.T) {
 				db.valueLogGenerationPolicy = uint8(backenddb.ValueLogGenerationHotWarmCold)
 				db.valueLogCompressionMode = uint8(vlogCompressionAuto)
 				db.valueLogAutoPolicy = uint8(vlogAutoBalanced)
+				db.valueLogBlockCodec = valuelog.BlockCodecZSTD
 			},
 			lane:      ordinaryLane,
 			codec:     valuelog.BlockCodecZSTD,
@@ -54,11 +57,26 @@ func TestPreferHotValueLogBlockCodec_PolicyMatrix(t *testing.T) {
 				db.valueLogGenerationPolicy = uint8(backenddb.ValueLogGenerationHotWarmCold)
 				db.valueLogCompressionMode = uint8(vlogCompressionAuto)
 				db.valueLogAutoPolicy = uint8(vlogAutoThroughput)
+				db.valueLogBlockCodec = valuelog.BlockCodecZSTD
 			},
 			lane:      ordinaryLane,
 			codec:     valuelog.BlockCodecZSTD,
 			wantCodec: valuelog.BlockCodecMinLZ,
 			wantOK:    true,
+		},
+		{
+			name: "auto_balanced_explicit_lz4_opt_out",
+			setup: func(db *DB) {
+				db.valueLogHotBlockCodecMinLZ = true
+				db.valueLogGenerationPolicy = uint8(backenddb.ValueLogGenerationHotWarmCold)
+				db.valueLogCompressionMode = uint8(vlogCompressionAuto)
+				db.valueLogAutoPolicy = uint8(vlogAutoBalanced)
+				db.valueLogBlockCodec = valuelog.BlockCodecLZ4
+			},
+			lane:      ordinaryLane,
+			codec:     valuelog.BlockCodecZSTD,
+			wantCodec: valuelog.BlockCodecZSTD,
+			wantOK:    false,
 		},
 		{
 			name: "auto_size_opt_out",
@@ -249,6 +267,10 @@ func newTestCodecUpgradeDB(t *testing.T) (*DB, *stubCodecUpgradeBackend) {
 }
 
 func TestPrivateCOWVlogCodecUpgradeAdmissionGatesAndBackoff(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_REWRITE", "0")
 	t.Setenv(envVlogCodecUpgradeIntervalMillis, "200")
 	t.Setenv(envVlogCodecUpgradeWriteQuietMillis, "500")
 	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "200")

@@ -133,6 +133,8 @@ func statUint64(stats map[string]string, key string) uint64 {
 }
 
 func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
 	// Disable background codec upgrade during this codec-selection check so
 	// we inspect the raw hot-flush codec directly.
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
@@ -265,6 +267,9 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 }
 
 func TestTieredHotMinLZ_QuietWindowUpgradesAndConverges(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "100")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "50")
@@ -360,6 +365,9 @@ func TestTieredHotMinLZ_QuietWindowUpgradesAndConverges(t *testing.T) {
 }
 
 func TestTieredHotMinLZ_ForegroundActivitySuppressesAndPreemptsUnderRace(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "300")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "150")
@@ -445,6 +453,8 @@ func TestTieredHotMinLZ_ForegroundActivitySuppressesAndPreemptsUnderRace(t *test
 }
 
 func TestTieredHotMinLZ_CompactStorageFullVsQuick(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
 	t.Setenv("TREEDB_DISABLE_BACKGROUND_STORAGE_COMPACTION", "1")
 
@@ -617,6 +627,9 @@ func TestTieredHotMinLZ_BgStorageMaintainIgnoresPureCodecUpgradeDebt(t *testing.
 }
 
 func TestTieredHotMinLZ_MixedStaleZSTDAndLiveMinLZDoesNotPrematurelyConverge(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "100")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "50")
@@ -699,6 +712,9 @@ func TestTieredHotMinLZ_MixedStaleZSTDAndLiveMinLZDoesNotPrematurelyConverge(t *
 }
 
 func TestTieredHotMinLZ_PinnedSnapshotBacksOffCleanly(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "50")
@@ -779,6 +795,8 @@ func TestTieredHotMinLZ_PinnedSnapshotBacksOffCleanly(t *testing.T) {
 }
 
 func TestTieredHotMinLZ_ReopenThenCompactStorageFullUpgradesToZSTD(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
 	t.Setenv("TREEDB_DISABLE_BACKGROUND_STORAGE_COMPACTION", "1")
 
@@ -821,6 +839,8 @@ func TestTieredHotMinLZ_ReopenThenCompactStorageFullUpgradesToZSTD(t *testing.T)
 }
 
 func TestTieredHotMinLZ_ReopenThenQuietWindowUpgradesToZSTD(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_INTERVAL_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_WRITE_QUIET_MS", "50")
 	t.Setenv("TREEDB_VLOG_CODEC_UPGRADE_READ_QUIET_MS", "50")

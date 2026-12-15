@@ -10284,7 +10284,8 @@ type DB struct {
 	valueLogRewriteTriggerRatioPPM uint32
 	valueLogRewriteTriggerBytes    int64
 	valueLogRewriteTriggerChurn    int64
-	valueLogRewriteMinSegmentAge   time.Duration
+	valueLogRewriteMinSegmentAge         time.Duration
+	valueLogRewriteMinSegmentAgeExplicit bool
 	valueLogReaderMu               sync.RWMutex
 	valueLogReader                 *valuelog.Manager
 	frameCipher                    *crypto.FrameCipher
@@ -14836,6 +14837,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogRewriteTriggerBytes:                valueLogRewriteTriggerBytes,
 		valueLogRewriteTriggerChurn:                valueLogRewriteTriggerChurn,
 		valueLogRewriteMinSegmentAge:               valueLogRewriteMinSegmentAge,
+		valueLogRewriteMinSegmentAgeExplicit:       opts.ValueLogRewriteMinSegmentAge > 0,
 		indexOuterLeavesInValueLog:                 opts.IndexOuterLeavesInValueLog,
 		valueLogReader:                             valueLogReader,
 		frameCipher:                                frameCipher,
@@ -22230,11 +22232,19 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 		} else {
 			attempted, err := db.runPrivateCOWValueLogCodecUpgradeSlice()
 			if err != nil && db.notifyError != nil {
-				db.notifyError(fmt.Errorf("cachingdb: private COW value-log codec upgrade: %w", err))
+				notify := db.notifyError
+				wrapped := fmt.Errorf("cachingdb: private COW value-log codec upgrade: %w", err)
+				go notify(wrapped)
 			}
 			if attempted {
 				return true
 			}
+		}
+		// On WAL-on stores, the vlogGenerationLoop is armed solely for
+		// private-COW maintenance unless legacy periodic maintenance was
+		// explicitly enabled; do not fall through to legacy non-COW rewrite.
+		if !db.disableJournal {
+			return false
 		}
 	}
 	if leafPackSkipped {

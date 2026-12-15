@@ -570,7 +570,7 @@ func (db *DB) SealActiveMinLZValueLogLanesIfCOWIdle(minActiveBytes int64) (rotat
 			if rotErr != nil {
 				return rotErr
 			}
-			if cand.inspectPath != "" {
+			if cand.inspectPath != "" && (cand.expectedPath == "" || cand.inspectPath == cand.expectedPath) {
 				db.forgetValueLogRetain(cand.inspectPath)
 			}
 			rotated++

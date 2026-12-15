@@ -1896,6 +1896,7 @@ func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured
 func (db *DB) preferHotValueLogBlockCodec(l *lane, codec valuelog.BlockCodec) (valuelog.BlockCodec, bool) {
 	if db == nil || l == nil || !db.valueLogHotBlockCodecMinLZ ||
 		db.valueLogGenerationPolicy != uint8(backenddb.ValueLogGenerationHotWarmCold) ||
+		db.valueLogBlockCodec != valuelog.BlockCodecZSTD ||
 		db.isLeafLogAppendLane(l) {
 		return codec, false
 	}

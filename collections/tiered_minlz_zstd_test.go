@@ -70,6 +70,8 @@ func makeCollectionTieredDoc(i int, rev int) []byte {
 }
 
 func TestCollectionsTieredHotMinLZ_RoundTripAndCompactStorageFull(t *testing.T) {
+	t.Setenv("TREEDB_VLOG_HOT_MINLZ", "")
+	_ = os.Unsetenv("TREEDB_VLOG_HOT_MINLZ")
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
 	t.Setenv("TREEDB_DISABLE_BACKGROUND_STORAGE_COMPACTION", "1")
 

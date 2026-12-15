@@ -191,9 +191,9 @@ func TestColumnBlockCache_EnvParsingAndDisabled(t *testing.T) {
 }
 
 func TestColumnBlockCache_StrictByteBudgetAndLRUEviction(t *testing.T) {
-	// Each 100-int64 granule is ~928 bytes (128 overhead + 800 payload).
-	// Budget of 2048 bytes can hold at most 2 such granules.
-	const maxBytes int64 = 2048
+	// Each 100-int64 granule is ~1088 bytes (288 struct overhead + 800 payload).
+	// Budget of 2300 bytes can hold at most 2 such granules.
+	const maxBytes int64 = 2300
 	cache := newColumnBlockCache(maxBytes)
 	pk := i5BlockCachePartKey("/tmp/budget", "ns", 1, 0)
 

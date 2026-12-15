@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/internal/typedcolumn"
 )
@@ -91,9 +92,9 @@ func TestW16_CompactInt64GranuleBoundariesAndTails(t *testing.T) {
 			if g.rows != len(tc.values) || g.int64Len() != len(tc.values) {
 				t.Fatalf("rows=%d int64Len=%d want %d", g.rows, g.int64Len(), len(tc.values))
 			}
-			wantBytes := columnBlockCacheEntryOverheadBytes + int64(len(tc.values))*tc.wantWidth
+			wantBytes := columnBlockCacheGranuleOverheadBytes + int64(len(tc.values))*tc.wantWidth
 			if tc.wantKind == "int64" && len(in) > 0 {
-				wantBytes = columnBlockCacheEntryOverheadBytes + int64(cap(in))*8
+				wantBytes = columnBlockCacheGranuleOverheadBytes + int64(cap(in))*8
 			}
 			if g.approxBytes != wantBytes {
 				t.Fatalf("approxBytes=%d want %d", g.approxBytes, wantBytes)
@@ -192,7 +193,7 @@ func TestW16_CompactUint32GranuleBoundariesAndOwnership(t *testing.T) {
 			in := append([]uint32(nil), tc.codes...)
 			g := newColumnBlockCachedUint32Granule(in, nil, nil)
 			assertSingleIntSlice(t, g, tc.wantKind)
-			wantBytes := columnBlockCacheEntryOverheadBytes + int64(len(tc.codes))*tc.wantWidth
+			wantBytes := columnBlockCacheGranuleOverheadBytes + int64(len(tc.codes))*tc.wantWidth
 			if g.approxBytes != wantBytes {
 				t.Fatalf("approxBytes=%d want %d", g.approxBytes, wantBytes)
 			}
@@ -228,19 +229,19 @@ func TestW16_CompactBlockCacheMemoryReductionAndEvictionElimination(t *testing.T
 	gu32 := newColumnBlockCachedInt64Granule(makeVals(func(i int) int64 { return int64(math.MaxInt32) + 1 + int64(i) }), nil, nil)
 	g64 := newColumnBlockCachedInt64Granule(makeVals(func(i int) int64 { return (int64(1) << 45) + int64(i) }), nil, nil)
 
-	if got, want := g8.approxBytes-columnBlockCacheEntryOverheadBytes, int64(rowsPerGran); got != want {
+	if got, want := g8.approxBytes-columnBlockCacheGranuleOverheadBytes, int64(rowsPerGran); got != want {
 		t.Fatalf("int8 payload bytes=%d want %d (8x reduction)", got, want)
 	}
-	if got, want := g16.approxBytes-columnBlockCacheEntryOverheadBytes, int64(rowsPerGran)*2; got != want {
+	if got, want := g16.approxBytes-columnBlockCacheGranuleOverheadBytes, int64(rowsPerGran)*2; got != want {
 		t.Fatalf("int16 payload bytes=%d want %d (4x reduction)", got, want)
 	}
-	if got, want := g32.approxBytes-columnBlockCacheEntryOverheadBytes, int64(rowsPerGran)*4; got != want {
+	if got, want := g32.approxBytes-columnBlockCacheGranuleOverheadBytes, int64(rowsPerGran)*4; got != want {
 		t.Fatalf("int32 payload bytes=%d want %d (2x reduction)", got, want)
 	}
-	if got, want := gu32.approxBytes-columnBlockCacheEntryOverheadBytes, int64(rowsPerGran)*4; got != want {
+	if got, want := gu32.approxBytes-columnBlockCacheGranuleOverheadBytes, int64(rowsPerGran)*4; got != want {
 		t.Fatalf("uint32 payload bytes=%d want %d (2x reduction)", got, want)
 	}
-	if got, want := g64.approxBytes-columnBlockCacheEntryOverheadBytes, int64(rowsPerGran)*8; got != want {
+	if got, want := g64.approxBytes-columnBlockCacheGranuleOverheadBytes, int64(rowsPerGran)*8; got != want {
 		t.Fatalf("int64 payload bytes=%d want %d", got, want)
 	}
 
@@ -595,32 +596,83 @@ func TestW16_CompactPartColAndGranuleScansWithNullsAndPruning(t *testing.T) {
 	}
 
 	// Verify tight-cache PartCol admission: under a 1600-byte cache (maxBytes/2 = 800B),
-	// an 8B/elem estimate for 256 rows (2048B + 128B = 2176B) would be rejected,
-	// but compact string dict codes (256 * 1B + 128B = 384B <= 800B) MUST be admitted.
+	// an 8B/elem estimate for 256 rows (2048B + 288B = 2336B) would be rejected,
+	// but compact string dict codes and narrow int64 columns (256 * 1B + 288B = 544B <= 800B)
+	// MUST be admitted even when cachedBaseZoneMap is nil (production full-scan path).
+	parsed.part.cachedBaseZoneMap = nil
 	tightCache := newColumnBlockCache(1600)
 	defer tightCache.Close()
-	strNames := []string{"str_small"}
-	strFields := []TypedStorageField{fields[6]}
+	tightNames := []string{"i8", "str_small"}
+	tightFields := []TypedStorageField{fields[0], fields[6]}
 	var tightScratch typedColumnProjectedBatchScratch
 	tightScratch.skipStringDict = true
 	tightScratch.skipDictBytes = true
-	tightBatch := ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount, Columns: make([]ProjectedColumnSlice, 1)}
+	tightBatch := ProjectedColumnBatch{Rows: parsed.rowCount, Granules: parsed.granuleCount, Columns: make([]ProjectedColumnSlice, len(tightNames))}
 	if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(
-		parsed.part, strNames, strFields, make(map[string][]int64), new([]string), nil, &tightBatch, tightCache, pk, true, &tightScratch,
+		parsed.part, tightNames, tightFields, make(map[string][]int64), new([]string), nil, &tightBatch, tightCache, pk, true, &tightScratch,
 	); err != nil {
-		t.Fatalf("tight cache decode str_small: %v", err)
+		t.Fatalf("tight cache decode i8+str_small: %v", err)
 	}
 	tightPart := tightCache.internPartKey(pk)
 	tightHash := hashColumnBlockPartPrefix(tightPart)
-	tightColID := tightCache.internCol(parsed.part.columnPtrByName("str_small").Definition.Name)
-	if pe, ok := tightCache.peekPartColCompactWithPartHash(tightHash, columnBlockCompactKey{
-		part:  tightPart,
-		colID: tightColID,
-		kind:  columnBlockCacheKindPartCol,
-	}); !ok || pe == nil {
-		t.Fatalf("expected compact str_small PartCol to be admitted under tight 1600B cache")
-	} else {
-		assertSingleIntSlice(t, pe, "int8")
+	for _, colName := range tightNames {
+		tightColID := tightCache.internCol(parsed.part.columnPtrByName(colName).Definition.Name)
+		if pe, ok := tightCache.peekPartColCompactWithPartHash(tightHash, columnBlockCompactKey{
+			part:  tightPart,
+			colID: tightColID,
+			kind:  columnBlockCacheKindPartCol,
+		}); !ok || pe == nil {
+			t.Fatalf("expected compact %s PartCol to be admitted under tight 1600B cache with cachedBaseZoneMap=nil", colName)
+		} else {
+			assertSingleIntSlice(t, pe, "int8")
+		}
+	}
+}
+
+func TestW16_GranuleOverheadCoversStructSize(t *testing.T) {
+	structBytes := int64(unsafe.Sizeof(columnBlockCachedGranule{}))
+	if columnBlockCacheGranuleOverheadBytes < structBytes {
+		t.Fatalf("columnBlockCacheGranuleOverheadBytes=%d < unsafe.Sizeof(columnBlockCachedGranule{})=%d",
+			columnBlockCacheGranuleOverheadBytes, structBytes)
+	}
+	entries := []struct {
+		name         string
+		g            *columnBlockCachedGranule
+		payloadBytes int64
+	}{
+		{"empty_int", newColumnBlockCachedInt64Granule(nil, nil, nil), 0},
+		{"small_int8", newColumnBlockCachedInt64Granule([]int64{1, 2, 3, 4}, nil, nil), 4},
+		{"small_int16", newColumnBlockCachedInt64Granule([]int64{1000, 2000, 3000, 4000}, nil, nil), 8},
+		{"small_int32", newColumnBlockCachedInt64Granule([]int64{100000, -100000}, nil, nil), 8},
+		{"small_uint32", newColumnBlockCachedInt64Granule([]int64{0, math.MaxUint32}, nil, nil), 8},
+		{"small_int64", newColumnBlockCachedInt64Granule([]int64{math.MinInt64, math.MaxInt64}, nil, nil), 16},
+		{"small_u32_codes", newColumnBlockCachedUint32Granule([]uint32{1, 2, 3, 4}, nil, nil), 4},
+		{"small_float64", newColumnBlockCachedFloat64Granule([]float64{1.5, 2.5}, nil, nil), 16},
+		{"small_bool", newColumnBlockCachedBoolGranule([]bool{true, false, true}, nil, nil), 3},
+	}
+	for _, tc := range entries {
+		wantMin := structBytes + tc.payloadBytes
+		if tc.g.approxBytes < wantMin {
+			t.Fatalf("%s: approxBytes=%d < structBytes(%d)+payload(%d)=%d",
+				tc.name, tc.g.approxBytes, structBytes, tc.payloadBytes, wantMin)
+		}
+	}
+	// Verify small-granule cache budget strictly reflects struct overhead.
+	const budget int64 = 1024
+	cache := newColumnBlockCache(budget)
+	defer cache.Close()
+	pk := i5BlockCachePartKey("/tmp/w16_small_overhead", "ns", 1, 0)
+	for i := int32(0); i < 16; i++ {
+		if !cache.putGranule(pk, "c", i, newColumnBlockCachedInt64Granule([]int64{int64(i)}, nil, nil)) {
+			t.Fatalf("putGranule(%d) failed", i)
+		}
+	}
+	st := cache.Stats()
+	if st.UsedBytes > budget {
+		t.Fatalf("UsedBytes=%d exceeded budget=%d", st.UsedBytes, budget)
+	}
+	if maxFit := budget / (structBytes + 1); st.ActiveEntries > int(maxFit) {
+		t.Fatalf("ActiveEntries=%d exceeds budget/(struct+1)=%d", st.ActiveEntries, maxFit)
 	}
 }
 

@@ -13491,6 +13491,69 @@ func typedColumnAdapterDecodePartColMiss(
 	return entry, nil
 }
 
+func estimateCompactInt64ElemBytes(
+	part *typedColumnAdapterPart,
+	col *typedColumnAdapterColumn,
+	partCol *typedcolumn.ColumnPartColumn,
+	nullable bool,
+) int64 {
+	var minV, maxV int64
+	haveRange := false
+	if part != nil && part.Part != nil {
+		if st, ok := part.Part.ColumnStats.Int64Column(col.Definition.Name); ok && st.HasMinMax {
+			minV, maxV = st.Min, st.Max
+			haveRange = true
+		}
+	}
+	if !haveRange && partCol != nil && !partCol.Definition.StatsDisabled && len(partCol.Blocks) > 0 {
+		allNonNullHave := true
+		hasAny := false
+		for bi := range partCol.Blocks {
+			g := &partCol.Blocks[bi].Granule
+			if !g.HasMinMax {
+				if g.NullCount < g.Rows {
+					allNonNullHave = false
+					break
+				}
+				continue
+			}
+			if !hasAny {
+				minV, maxV = g.Min, g.Max
+				hasAny = true
+			} else {
+				if g.Min < minV {
+					minV = g.Min
+				}
+				if g.Max > maxV {
+					maxV = g.Max
+				}
+			}
+		}
+		if allNonNullHave && hasAny {
+			haveRange = true
+		}
+	}
+	if !haveRange && part != nil && part.cachedBaseZoneMap != nil {
+		if colZM, ok := part.cachedBaseZoneMap.Columns[col.Definition.Name]; ok && colZM.HasMinMax &&
+			colZM.Min.Kind == typedcolumn.ZoneMapKindInt64 && colZM.Max.Kind == typedcolumn.ZoneMapKindInt64 {
+			minV, maxV = colZM.Min.Int64, colZM.Max.Int64
+			haveRange = true
+		}
+	}
+	if !haveRange {
+		return 8
+	}
+	if nullable {
+		if 0 < minV {
+			minV = 0
+		}
+		if 0 > maxV {
+			maxV = 0
+		}
+	}
+	return compactInt64ElemBytes(minV, maxV)
+}
+
 func typedColumnAdapterCanCacheColumnGranules(
 	field TypedStorageField,
 	col *typedColumnAdapterColumn,
@@ -14889,22 +14952,9 @@ func typedColumnAdapterDecodeProjectedBatchWithCacheAndSkip(
 							elemBytes = 4
 						}
 					case ColumnStoreValueInt64:
-						if zm := part.cachedBaseZoneMap; zm != nil {
-							if colZM, ok := zm.Columns[col.Definition.Name]; ok && colZM.HasMinMax && colZM.Min.Kind == typedcolumn.ZoneMapKindInt64 && colZM.Max.Kind == typedcolumn.ZoneMapKindInt64 {
-								minV, maxV := colZM.Min.Int64, colZM.Max.Int64
-								if field.Nullable {
-									if 0 < minV {
-										minV = 0
-									}
-									if 0 > maxV {
-										maxV = 0
-									}
-								}
-								elemBytes = compactInt64ElemBytes(minV, maxV)
-							}
-						}
+						elemBytes = estimateCompactInt64ElemBytes(part, col, &partCol, field.Nullable)
 					}
-					estBytes := columnBlockCacheEntryOverheadBytes + int64(rowCount)*elemBytes
+					estBytes := columnBlockCacheGranuleOverheadBytes + int64(rowCount)*elemBytes
 					if field.Nullable {
 						estBytes += int64(rowCount) * 2
 					}

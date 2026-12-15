@@ -26,8 +26,9 @@ const (
 	defaultColumnBlockCacheMaxBytes64 int64 = 512 << 20 // 512 MiB on 64-bit
 	defaultColumnBlockCacheMaxBytes32 int64 = 64 << 20  // 64 MiB on 32-bit
 
-	columnBlockCacheEntryOverheadBytes int64 = 128
-	columnBlockCacheMapEntryBytes      int64 = 48
+	columnBlockCacheEntryOverheadBytes   int64 = 128
+	columnBlockCacheGranuleOverheadBytes int64 = int64(unsafe.Sizeof(columnBlockCachedGranule{}))
+	columnBlockCacheMapEntryBytes        int64 = 48
 
 	columnBlockCacheNoIdx             int32 = -1
 	columnBlockCacheInternPruneThresh int32 = 4096
@@ -1753,7 +1754,7 @@ func newColumnBlockCachedInt64Granule(values []int64, valid, missing []bool) *co
 		kind: ProjectedColumnInt64,
 		rows: len(values),
 	}
-	approx := columnBlockCacheEntryOverheadBytes
+	approx := columnBlockCacheGranuleOverheadBytes
 	if n := len(values); n > 0 {
 		minV, maxV := values[0], values[0]
 		_ = values[n-1]
@@ -1880,7 +1881,7 @@ func newColumnBlockCachedUint32Granule(codes []uint32, valid, missing []bool) *c
 		kind: ProjectedColumnInt64,
 		rows: len(codes),
 	}
-	approx := columnBlockCacheEntryOverheadBytes
+	approx := columnBlockCacheGranuleOverheadBytes
 	if n := len(codes); n > 0 {
 		maxV := codes[0]
 		_ = codes[n-1]
@@ -1974,7 +1975,7 @@ func newColumnBlockCachedFloat64Granule(values []float64, valid, missing []bool)
 		kind: ProjectedColumnFloat64,
 		rows: len(values),
 	}
-	approx := columnBlockCacheEntryOverheadBytes
+	approx := columnBlockCacheGranuleOverheadBytes
 	if n := len(values); n > 0 {
 		approx += int64(cap(values)) * 8
 		g.float64s = values[:n:n]
@@ -1996,7 +1997,7 @@ func newColumnBlockCachedBoolGranule(values []bool, valid, missing []bool) *colu
 		kind: ProjectedColumnBool,
 		rows: len(values),
 	}
-	approx := columnBlockCacheEntryOverheadBytes
+	approx := columnBlockCacheGranuleOverheadBytes
 	if n := len(values); n > 0 {
 		approx += int64(cap(values))
 		g.bools = values[:n:n]

@@ -565,7 +565,7 @@ func TestColumnBlockCache_W12_EvictBytesSkipDictFallback4Shards(t *testing.T) {
 	}
 	// Top off remaining budget without triggering eviction so extraBytes (16 KiB)
 	// strictly requires eviction from non-protected shards.
-	for pad := 0; pad < 200 && cache.Stats().UsedBytes+4300 < maxBytes; pad++ {
+	for pad := 0; pad < 200 && cache.Stats().UsedBytes+4500 < maxBytes; pad++ {
 		gk := columnBlockCompactKey{
 			part:       compactTarget,
 			colID:      cache.internCol("pad"),

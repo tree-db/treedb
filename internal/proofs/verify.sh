@@ -201,9 +201,9 @@ if not lean_files:
     print(f"ERROR: no .lean files found under {target_dir}", file=sys.stderr)
     sys.exit(1)
 
-# Match across newlines (not per-line) after stripping comments and string literals
-# so multiline declarations such as `axiom\n  bogus : False` are reliably rejected
-# while string literals like `"sorry"` do not trigger false positives.
+# Match across newlines after stripping comments and string literals so multiline
+# declarations such as `axiom\n  bogus : False` are rejected while string
+# literals like `"sorry"` do not trigger false positives.
 forbidden = [
     ("sorry", re.compile(r'\bsorry\b')),
     ("axiom", re.compile(r'\baxiom(?:\s|$)')),
@@ -231,18 +231,139 @@ PY
 echo "==> Scanning Lean sources for forbidden 'sorry' or custom 'axiom' declarations"
 scan_lean_sources "$PROOFS_DIR"
 
+discover_submodule_files() {
+  local base_dir="$1"
+  if [ -d "$base_dir/TreedbProofs" ]; then
+    (cd "$base_dir" && find TreedbProofs -type f -name '*.lean' | LC_ALL=C sort)
+  fi
+}
+
+collect_axioms_for_dir() {
+  local base_dir="$1"
+  local out_file="$2"
+  local include_root="${3:-1}"
+  : > "$out_file"
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    (cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$base_dir/$rel") >> "$out_file"
+  done < <(discover_submodule_files "$base_dir")
+  if [ "$include_root" = "1" ] && [ -f "$base_dir/TreedbProofs.lean" ]; then
+    (cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$base_dir/TreedbProofs.lean") >> "$out_file"
+  fi
+}
+
+# Authoritative Lean elaborated-environment audit & user-theorem enumerator.
+# Uses Lean's own elaborated Environment (zero regex parsing of Lean syntax) to:
+#   1. Reject any custom `.axiomInfo` declaration in project/local modules.
+#   2. Reject any `.thmInfo` whose transitive axiom set includes anything outside
+#      `{propext, Classical.choice, Quot.sound}`.
+#   3. Emit canonical `USER_THM=<name>` lines for every exported user-declared
+#      theorem so `#print axioms` completeness is checked against Lean's exact
+#      elaborated names (handling guillemets, escaped keywords, Unicode,
+#      apostrophes, anonymous `end`, and multiline `end`).
+run_elaborated_env_audit() {
+  local mode="$1"        # "project" or "local"
+  local thms_out="$2"
+  local extra_code="${3:-}"
+  local imports_block="import Lean"$'\n'
+  local check_project="false"
+  if [ "$mode" = "project" ]; then
+    check_project="true"
+    imports_block+="import TreedbProofs"$'\n'
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      local mod="${rel%.lean}"
+      mod="${mod//\//.}"
+      imports_block+="import ${mod}"$'\n'
+    done < <(discover_submodule_files "$PROOFS_DIR")
+  fi
+  local raw_out rc=0
+  raw_out="$(cd "$PROOFS_DIR" && lake env lean --stdin <<EOF
+$imports_block
+open Lean
+
+$extra_code
+
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let allowed : List Name := [\`\`propext, \`\`Classical.choice, \`\`Quot.sound]
+  let mut thmCount := 0
+  let mut userThms : Array String := #[]
+  let mut bad : List String := []
+  let isAutoGen (cname : Name) : Bool :=
+    let s := cname.toString
+    s.endsWith ".inj" || s.endsWith ".injEq" || s.endsWith ".sizeOf_spec" ||
+    s.endsWith ".eq_def" || s.endsWith ".noConfusion" || s.endsWith ".noConfusionType" ||
+    s.endsWith ".rec" || s.endsWith ".brecOn" || s.endsWith ".casesOn" || s.endsWith ".below" ||
+    ((s.splitOn ".").getLast?.map (fun last => last.startsWith "eq_" || last.startsWith "_proof_") |>.getD false)
+  let checkConst (src : String) (cname : Name) (cinfo : ConstantInfo) : CoreM (Nat × Option String × List String) := do
+    match cinfo with
+    | .axiomInfo _ =>
+      return (0, none, [s!"custom axiom declared in {src}: {cname}"])
+    | .thmInfo _ =>
+      let (_, st) := (CollectAxioms.collect cname).run env {}
+      let mut errs : List String := []
+      for ax in st.axioms do
+        if !allowed.contains ax then
+          errs := s!"theorem {cname} ({src}) uses disallowed axiom {ax}" :: errs
+      let userName :=
+        if !isPrivateName cname && !cname.isInternal && !cname.hasMacroScopes && !isAutoGen cname then
+          some cname.toString
+        else
+          none
+      return (1, userName, errs)
+    | _ => return (0, none, [])
+  if $check_project then
+    for idx in [:env.header.moduleNames.size] do
+      let modName := env.header.moduleNames[idx]!
+      let modStr := modName.toString
+      if modStr == "TreedbProofs" || modStr.startsWith "TreedbProofs." then
+        let modData := env.header.moduleData[idx]!
+        for cname in modData.constNames do
+          if let some cinfo := env.find? cname then
+            let (c, u, errs) ← checkConst modStr cname cinfo
+            thmCount := thmCount + c
+            if let some name := u then userThms := userThms.push name
+            bad := errs ++ bad
+  for (cname, cinfo) in env.constants.map₂.toList do
+    let (c, u, errs) ← checkConst "<local>" cname cinfo
+    thmCount := thmCount + c
+    if let some name := u then userThms := userThms.push name
+    bad := errs ++ bad
+  if !bad.isEmpty then
+    for msg in bad.reverse do
+      IO.eprintln s!"ERROR: {msg}"
+    throwError "elaborated-environment audit failed"
+  for t in userThms.qsort (· < ·) do
+    IO.println s!"USER_THM={t}"
+  IO.println s!"ENV_SUMMARY={thmCount}:{userThms.size}"
+EOF
+  )" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$raw_out" >&2
+    return "$rc"
+  fi
+  printf '%s\n' "$raw_out" | sed -n 's/^USER_THM=//p' > "$thms_out"
+  local summary
+  summary="$(printf '%s\n' "$raw_out" | sed -n 's/^ENV_SUMMARY=//p' | tail -n 1)"
+  if [ -n "$summary" ]; then
+    local total_c="${summary%%:*}"
+    local user_c="${summary##*:}"
+    echo "    Elaborated-environment audit passed: ${total_c} theorem constants checked (${user_c} exported user theorems), 0 custom axioms, 0 disallowed axiom dependencies"
+  fi
+}
+
 parse_and_check_axioms() {
   local mode="$1"
-  local scan_dir="$2"
+  local expected_thms_file="$2"
   local axioms_file="$3"
   local min_theorems="$4"
-  python3 - "$mode" "$scan_dir" "$axioms_file" "$min_theorems" <<'PY'
-import os
+  python3 - "$mode" "$expected_thms_file" "$axioms_file" "$min_theorems" <<'PY'
 import re
 import sys
 
 mode = sys.argv[1]
-scan_dir = sys.argv[2]
+expected_thms_file = sys.argv[2]
 axioms_file = sys.argv[3]
 min_theorems = int(sys.argv[4])
 
@@ -288,98 +409,8 @@ if mode == "axioms-only":
         sys.exit(1)
     sys.exit(0)
 
-def strip_comments_and_strings(src: str) -> str:
-    out = []
-    i = 0
-    n = len(src)
-    block_depth = 0
-    in_str = False
-    while i < n:
-        if in_str:
-            if src[i] == '\\' and i + 1 < n:
-                out.append('  ' if src[i + 1] != '\n' else ' \n')
-                i += 2
-            elif src[i] == '"':
-                in_str = False
-                out.append(' ')
-                i += 1
-            elif src[i] == '\n':
-                out.append('\n')
-                i += 1
-            else:
-                out.append(' ')
-                i += 1
-        elif block_depth > 0:
-            if i + 1 < n and src[i] == '/' and src[i + 1] == '-':
-                block_depth += 1
-                out.append('  ')
-                i += 2
-            elif i + 1 < n and src[i] == '-' and src[i + 1] == '/':
-                block_depth -= 1
-                out.append('  ')
-                i += 2
-            elif src[i] == '\n':
-                out.append('\n')
-                i += 1
-            else:
-                out.append(' ')
-                i += 1
-        else:
-            if i + 1 < n and src[i] == '/' and src[i + 1] == '-':
-                block_depth = 1
-                out.append('  ')
-                i += 2
-            elif i + 1 < n and src[i] == '-' and src[i + 1] == '-':
-                while i < n and src[i] != '\n':
-                    out.append(' ')
-                    i += 1
-            elif src[i] == '"':
-                in_str = True
-                out.append(' ')
-                i += 1
-            else:
-                out.append(src[i])
-                i += 1
-    return ''.join(out)
-
-# Support multiline declarations, Unicode identifiers (e.g. `α`), apostrophes
-# (e.g. `foo'`), and guillemet-escaped Lean names (`«...»`).
-IDENT_PART = r"(?:«[^»\n]+»|[^\W\d][\w'₀-₉ₐ-ₜᵢ-ᵥ]*)"
-IDENT = rf"{IDENT_PART}(?:\.{IDENT_PART})*"
-
-re_decl = re.compile(
-    r'(?:^|\n)[ \t]*(?:'
-    rf'(?P<ns>namespace)\s+(?P<ns_name>{IDENT})'
-    rf'|(?P<end>end)[ \t]+(?P<end_name>{IDENT})'
-    rf'|(?:@\[[^\]]*\]\s*)*(?:(?P<vis>private|protected)\s+)?theorem\s+(?P<thm_name>{IDENT})'
-    r')'
-)
-
-lean_files = []
-for root, dirs, files in os.walk(scan_dir):
-    dirs[:] = [d for d in sorted(dirs) if d != '.lake']
-    for fname in sorted(files):
-        if fname.endswith('.lean'):
-            lean_files.append(os.path.join(root, fname))
-
-declared = set()
-for fpath in lean_files:
-    with open(fpath, 'r', encoding='utf-8') as fh:
-        stripped = strip_comments_and_strings(fh.read())
-    ns_stack = []
-    for m in re_decl.finditer(stripped):
-        if m.group('ns'):
-            ns_stack.append(m.group('ns_name'))
-        elif m.group('end'):
-            ename = m.group('end_name')
-            if ns_stack and ns_stack[-1] == ename:
-                ns_stack.pop()
-        elif m.group('thm_name'):
-            if m.group('vis') == 'private':
-                continue
-            tname = m.group('thm_name')
-            full_name = ".".join(ns_stack + [tname]) if ns_stack else tname
-            declared.add(full_name)
+with open(expected_thms_file, 'r', encoding='utf-8') as fh:
+    declared = {line.strip() for line in fh if line.strip()}
 
 missing_audits = sorted(declared - set(audited.keys()))
 if missing_audits:
@@ -390,115 +421,49 @@ if len(audited) < min_theorems:
     print(f"ERROR: expected at least {min_theorems} audited theorems, found {len(audited)}", file=sys.stderr)
     sys.exit(1)
 
-print(f"    Audited {len(audited)} exported theorems (declared={len(declared)}): only standard Lean 4 core axioms used")
+print(f"    Audited {len(audited)} exported theorems (elaborated={len(declared)}): only standard Lean 4 core axioms used")
 PY
-}
-
-discover_submodule_files() {
-  local base_dir="$1"
-  if [ -d "$base_dir/TreedbProofs" ]; then
-    (cd "$base_dir" && find TreedbProofs -type f -name '*.lean' | LC_ALL=C sort)
-  fi
-}
-
-collect_axioms_for_dir() {
-  local base_dir="$1"
-  local out_file="$2"
-  local include_root="${3:-1}"
-  : > "$out_file"
-  while IFS= read -r rel; do
-    [ -n "$rel" ] || continue
-    (cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$base_dir/$rel") >> "$out_file"
-  done < <(discover_submodule_files "$base_dir")
-  if [ "$include_root" = "1" ] && [ -f "$base_dir/TreedbProofs.lean" ]; then
-    (cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$base_dir/TreedbProofs.lean") >> "$out_file"
-  fi
-}
-
-run_elaborated_env_audit() {
-  local extra_code="${1:-}"
-  local extra_imports=""
-  while IFS= read -r rel; do
-    [ -n "$rel" ] || continue
-    local mod="${rel%.lean}"
-    mod="${mod//\//.}"
-    extra_imports+="import ${mod}"$'\n'
-  done < <(discover_submodule_files "$PROOFS_DIR")
-  (cd "$PROOFS_DIR" && lake env lean --stdin <<EOF
-import Lean
-import TreedbProofs
-$extra_imports
-open Lean
-
-$extra_code
-
-#eval show CoreM Unit from do
-  let env ← getEnv
-  let allowed : List Name := [\`\`propext, \`\`Classical.choice, \`\`Quot.sound]
-  let mut thmCount := 0
-  let mut bad : List String := []
-  let checkConst (src : String) (cname : Name) (cinfo : ConstantInfo) : CoreM (Nat × List String) := do
-    match cinfo with
-    | .axiomInfo _ =>
-      return (0, [s!"custom axiom declared in {src}: {cname}"])
-    | .thmInfo _ =>
-      let (_, st) := (CollectAxioms.collect cname).run env {}
-      let mut errs : List String := []
-      for ax in st.axioms do
-        if !allowed.contains ax then
-          errs := s!"theorem {cname} ({src}) uses disallowed axiom {ax}" :: errs
-      return (1, errs)
-    | _ => return (0, [])
-  for idx in [:env.header.moduleNames.size] do
-    let modName := env.header.moduleNames[idx]!
-    let modStr := modName.toString
-    if modStr == "TreedbProofs" || modStr.startsWith "TreedbProofs." then
-      let modData := env.header.moduleData[idx]!
-      for cname in modData.constNames do
-        if let some cinfo := env.find? cname then
-          let (c, errs) ← checkConst modStr cname cinfo
-          thmCount := thmCount + c
-          bad := errs ++ bad
-  for (cname, cinfo) in env.constants.map₂.toList do
-    let (c, errs) ← checkConst "<local>" cname cinfo
-    thmCount := thmCount + c
-    bad := errs ++ bad
-  if !bad.isEmpty then
-    for msg in bad.reverse do
-      IO.eprintln s!"ERROR: {msg}"
-    throwError "elaborated-environment audit failed"
-  IO.println s!"    Elaborated-environment audit passed: {thmCount} theorem constants checked, 0 custom axioms, 0 disallowed axiom dependencies"
-EOF
-  )
 }
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+ELABORATED_THMS="$TMP_DIR/elaborated_thms.txt"
 AXIOMS_OUT="$TMP_DIR/axioms.txt"
-: > "$AXIOMS_OUT"
-
-echo "==> Running Lean axiom audit across all submodules (recursive) and root library"
-collect_axioms_for_dir "$PROOFS_DIR" "$AXIOMS_OUT" 1
-
-parse_and_check_axioms "full" "$PROOFS_DIR" "$AXIOMS_OUT" 30
 
 echo "==> Running Lean elaborated-environment audit across all discovered TreedbProofs modules"
-run_elaborated_env_audit
+run_elaborated_env_audit "project" "$ELABORATED_THMS"
 
-echo "==> Running positive control 1: apostrophe theorem name & string literal containing 'sorry'"
+echo "==> Running Lean #print axioms audit across all submodules (recursive) and root library"
+collect_axioms_for_dir "$PROOFS_DIR" "$AXIOMS_OUT" 1
+parse_and_check_axioms "full" "$ELABORATED_THMS" "$AXIOMS_OUT" 30
+
+echo "==> Running positive control 1: apostrophe, guillemet, escaped keyword, anonymous/multiline end, & string literal"
 POS_DIR="$TMP_DIR/pos_ctrl"
 mkdir -p "$POS_DIR"
 cat > "$POS_DIR/PosCtrl.lean" <<'EOF'
 def diagnosticLabel : String := "sorry"
+namespace Example
+section
+end
 theorem foo' : True := trivial
-#print axioms foo'
+theorem «exampleName» : True := trivial
+theorem «match» : True := trivial
+end
+  Example
+theorem after_multiline_end : True := trivial
+#print axioms Example.foo'
+#print axioms Example.exampleName
+#print axioms Example.«match»
+#print axioms after_multiline_end
 EOF
 scan_lean_sources "$POS_DIR" >/dev/null
+POS_THMS="$TMP_DIR/pos_thms.txt"
+run_elaborated_env_audit "local" "$POS_THMS" "$(cat "$POS_DIR/PosCtrl.lean")" >/dev/null
 POS_AXIOMS="$TMP_DIR/pos_axioms.txt"
 (cd "$PROOFS_DIR" && lake env lean -DwarningAsError=true "$POS_DIR/PosCtrl.lean") > "$POS_AXIOMS"
-parse_and_check_axioms "full" "$POS_DIR" "$POS_AXIOMS" 1 >/dev/null
-echo "    Positive control 1 passed (foo' parsed cleanly; string literal \"sorry\" ignored)"
+parse_and_check_axioms "full" "$POS_THMS" "$POS_AXIOMS" 4 >/dev/null
+echo "    Positive control 1 passed (foo', «exampleName», «match», anonymous/multiline end, and \"sorry\" string handled cleanly)"
 
 echo "==> Running positive control 2: nested submodule discovery & axiom collection"
 POS_NESTED_DIR="$TMP_DIR/pos_nested"
@@ -514,9 +479,11 @@ end TreeDBProofs
 EOF
 check_root_imports "$POS_NESTED_DIR" >/dev/null
 scan_lean_sources "$POS_NESTED_DIR" >/dev/null
+POS_NESTED_THMS="$TMP_DIR/pos_nested_thms.txt"
+run_elaborated_env_audit "local" "$POS_NESTED_THMS" "$(cat "$POS_NESTED_DIR/TreedbProofs/Nested/Test.lean")" >/dev/null
 POS_NESTED_AXIOMS="$TMP_DIR/pos_nested_axioms.txt"
 collect_axioms_for_dir "$POS_NESTED_DIR" "$POS_NESTED_AXIOMS" 0
-parse_and_check_axioms "full" "$POS_NESTED_DIR" "$POS_NESTED_AXIOMS" 1 >/dev/null
+parse_and_check_axioms "full" "$POS_NESTED_THMS" "$POS_NESTED_AXIOMS" 1 >/dev/null
 echo "    Positive control 2 passed (nested submodule TreedbProofs/Nested/Test.lean discovered and audited)"
 
 echo "==> Running automated negative control 1: invalid proof must fail"
@@ -560,7 +527,7 @@ if ! grep -q "sorryAx" "$NEG_SORRY_AXIOMS"; then
   exit 1
 fi
 NEG2_PARSE_ERR="$TMP_DIR/neg2_parse.err"
-if parse_and_check_axioms "axioms-only" "$PROOFS_DIR" "$NEG_SORRY_AXIOMS" 1 >/dev/null 2>"$NEG2_PARSE_ERR"; then
+if parse_and_check_axioms "axioms-only" "$ELABORATED_THMS" "$NEG_SORRY_AXIOMS" 1 >/dev/null 2>"$NEG2_PARSE_ERR"; then
   echo "ERROR: negative control 2(ii) failed — axiom parser unexpectedly accepted sorryAx" >&2
   exit 1
 fi
@@ -588,17 +555,17 @@ if scan_lean_sources "$NEG_MULTI_DIR" >/dev/null 2>&1; then
 fi
 echo "    Negative control 3(i) passed (multiline axiom rejected non-zero by source scanner)"
 
-if parse_and_check_axioms "full" "$NEG_MULTI_DIR" "$AXIOMS_OUT" 1 >/dev/null 2>&1; then
-  echo "ERROR: negative control 3(ii) failed — theorem collector unexpectedly missed multiline theorem" >&2
+NEG3_ENV_OUT="$TMP_DIR/neg3_env.out"
+if run_elaborated_env_audit "local" "$TMP_DIR/neg3_thms.txt" "$(cat "$NEG_MULTI_DIR/Bypass.lean")" >"$NEG3_ENV_OUT" 2>&1; then
+  echo "ERROR: negative control 3(ii) failed — elaborated-environment audit unexpectedly accepted multiline axiom/theorem" >&2
   exit 1
 fi
-echo "    Negative control 3(ii) passed (multiline theorem detected as missing #print axioms)"
-
-if run_elaborated_env_audit "$(cat "$NEG_MULTI_DIR/Bypass.lean")" >/dev/null 2>&1; then
-  echo "ERROR: negative control 3(iii) failed — elaborated-environment audit unexpectedly accepted multiline axiom/theorem" >&2
+if ! grep -q "custom axiom declared" "$NEG3_ENV_OUT"; then
+  echo "ERROR: negative control 3(ii) rejected without expected custom-axiom diagnostic:" >&2
+  cat "$NEG3_ENV_OUT" >&2
   exit 1
 fi
-echo "    Negative control 3(iii) passed (multiline axiom/theorem rejected non-zero by elaborated-environment audit)"
+echo "    Negative control 3(ii) passed (multiline axiom/theorem rejected non-zero by elaborated-environment audit)"
 
 echo "==> Running automated negative control 4: unimported submodule & Unicode native_decide theorem must fail"
 NEG_UNIMP_DIR="$TMP_DIR/neg_unimported"
@@ -621,28 +588,36 @@ if ! grep -q "TreedbProofs.Extra" "$NEG4_IMP_ERR"; then
 fi
 echo "    Negative control 4(i) passed (unimported TreedbProofs/Extra.lean rejected)"
 
-NEG4_THM_ERR="$TMP_DIR/neg4_thm.err"
-if parse_and_check_axioms "full" "$NEG_UNIMP_DIR" "$AXIOMS_OUT" 1 >/dev/null 2>"$NEG4_THM_ERR"; then
-  echo "ERROR: negative control 4(ii) failed — theorem collector missed Unicode theorem TreeDBProofs.α" >&2
-  exit 1
-fi
-if ! grep -q "TreeDBProofs.α" "$NEG4_THM_ERR"; then
-  echo "ERROR: negative control 4(ii) failed without naming missing theorem TreeDBProofs.α:" >&2
-  cat "$NEG4_THM_ERR" >&2
-  exit 1
-fi
-echo "    Negative control 4(ii) passed (Unicode theorem TreeDBProofs.α detected as unaudited)"
-
 NEG4_ENV_OUT="$TMP_DIR/neg4_env.out"
-if run_elaborated_env_audit "$(cat "$NEG_UNIMP_DIR/TreedbProofs/Extra.lean")" >"$NEG4_ENV_OUT" 2>&1; then
-  echo "ERROR: negative control 4(iii) failed — elaborated-environment audit accepted native_decide" >&2
+if run_elaborated_env_audit "local" "$TMP_DIR/neg4_thms.txt" "$(cat "$NEG_UNIMP_DIR/TreedbProofs/Extra.lean")" >"$NEG4_ENV_OUT" 2>&1; then
+  echo "ERROR: negative control 4(ii) failed — elaborated-environment audit accepted native_decide" >&2
   exit 1
 fi
 if ! grep -q "uses disallowed axiom" "$NEG4_ENV_OUT"; then
-  echo "ERROR: negative control 4(iii) failed without expected disallowed-axiom diagnostic:" >&2
+  echo "ERROR: negative control 4(ii) failed without expected disallowed-axiom diagnostic:" >&2
   cat "$NEG4_ENV_OUT" >&2
   exit 1
 fi
-echo "    Negative control 4(iii) passed (native_decide disallowed axiom rejected by elaborated-environment audit)"
+echo "    Negative control 4(ii) passed (Unicode theorem TreeDBProofs.α using native_decide rejected by elaborated-environment audit)"
+
+echo "==> Running automated negative control 5: unaudited theorem after anonymous/multiline end must fail"
+NEG5_THMS="$TMP_DIR/neg5_thms.txt"
+run_elaborated_env_audit "local" "$NEG5_THMS" "namespace TreeDBProofs
+section
+end
+theorem unaudited_after_end : True := trivial
+end
+  TreeDBProofs" >/dev/null
+NEG5_ERR="$TMP_DIR/neg5.err"
+if parse_and_check_axioms "full" "$NEG5_THMS" "$AXIOMS_OUT" 1 >/dev/null 2>"$NEG5_ERR"; then
+  echo "ERROR: negative control 5 failed — missing #print axioms for TreeDBProofs.unaudited_after_end was not caught" >&2
+  exit 1
+fi
+if ! grep -q "TreeDBProofs.unaudited_after_end" "$NEG5_ERR"; then
+  echo "ERROR: negative control 5 failed without naming TreeDBProofs.unaudited_after_end:" >&2
+  cat "$NEG5_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 5 passed (TreeDBProofs.unaudited_after_end caught as missing #print axioms)"
 
 echo "==> All Lean proof verification checks passed!"

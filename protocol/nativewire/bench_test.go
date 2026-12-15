@@ -1,10 +1,16 @@
 package nativewire
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
@@ -619,4 +625,276 @@ func benchmarkStoredIDs(start, count int) [][]byte {
 
 func benchmarkStoredID(n int) string {
 	return fmt.Sprintf("doc-%08d", n)
+}
+
+func BenchmarkNativewireReadPipeline(b *testing.B) {
+	datasets := []struct {
+		name     string
+		docs     int
+		padBytes int
+	}{
+		{name: "warm_16k", docs: 16384, padBytes: 0},
+		{name: "large_64k", docs: 65536, padBytes: 960},
+	}
+	depths := []int{1, 8, 16, 32}
+	connCounts := []int{1, 16}
+
+	for _, ds := range datasets {
+		b.Run(ds.name, func(b *testing.B) {
+			db, err := backenddb.Open(backenddb.Options{Dir: b.TempDir()})
+			if err != nil {
+				b.Fatalf("open db: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := collections.NewCollectionManager(db)
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name: "pipe_bench",
+				Options: collections.CollectionOptions{
+					DocumentFormat: collections.DocumentFormatJSON,
+				},
+			}); err != nil {
+				b.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("pipe_bench")
+			if err != nil {
+				b.Fatalf("OpenCollection: %v", err)
+			}
+			pad := ""
+			if ds.padBytes > 0 {
+				pad = string(bytes.Repeat([]byte("p"), ds.padBytes))
+			}
+			const seedBatch = 1024
+			allIDs := make([][]byte, ds.docs)
+			seedIDs := make([][]byte, seedBatch)
+			seedDocs := make([][]byte, seedBatch)
+			for base := 0; base < ds.docs; base += seedBatch {
+				n := min(seedBatch, ds.docs-base)
+				for i := 0; i < n; i++ {
+					id := []byte(benchmarkStoredID(base + i))
+					allIDs[base+i] = id
+					seedIDs[i] = id
+					if pad != "" {
+						seedDocs[i] = []byte(fmt.Sprintf(`{"id":"%s","pad":"%s"}`, id, pad))
+					} else {
+						seedDocs[i] = []byte(fmt.Sprintf(`{"email":"%s@example.com","city":"hnl","age":%d}`, id, 18+((base+i)%67)))
+					}
+				}
+				if _, err := col.InsertBatch(seedIDs[:n], seedDocs[:n]); err != nil {
+					b.Fatalf("seed InsertBatch: %v", err)
+				}
+			}
+			if err := db.Checkpoint(); err != nil {
+				b.Fatalf("Checkpoint: %v", err)
+			}
+
+			srv := NewServer(ServerOptions{Collections: mgr, Backend: db})
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				_ = srv.Close()
+				b.Fatalf("listen tcp: %v", err)
+			}
+			serveCtx, serveCancel := context.WithCancel(context.Background())
+			serveDone := make(chan struct{})
+			go func() {
+				defer close(serveDone)
+				_ = srv.Serve(serveCtx, ln)
+			}()
+			defer func() {
+				serveCancel()
+				_ = ln.Close()
+				_ = srv.Close()
+				<-serveDone
+			}()
+			addr := ln.Addr().String()
+			limits := srv.limits
+
+			type benchPipeConn struct {
+				conn   net.Conn
+				reader *bufio.Reader
+				handle CollectionHandle
+				reqBuf []byte
+				body   []byte
+				resp   []byte
+				hdrBuf [iwire.FrameHeaderLenV1]byte
+				reqID  uint64
+			}
+
+			dialBenchConn := func() *benchPipeConn {
+				c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+				if err != nil {
+					b.Fatalf("dial: %v", err)
+				}
+				if tc, ok := c.(*net.TCPConn); ok {
+					_ = tc.SetNoDelay(true)
+				}
+				bc := &benchPipeConn{
+					conn:   c,
+					reader: bufio.NewReaderSize(c, 64<<10),
+					reqBuf: make([]byte, 0, 8192),
+					body:   make([]byte, 0, 128),
+					resp:   make([]byte, 0, 2048),
+					reqID:  1,
+				}
+				if err := writeFrame(c, iwire.Header{Type: iwire.FrameHello, StreamID: 1, RequestID: bc.reqID}, nil); err != nil {
+					_ = c.Close()
+					b.Fatalf("hello: %v", err)
+				}
+				if hdr, _, err := readFrame(bc.reader, limits); err != nil || hdr.Type != iwire.FrameHelloOK {
+					_ = c.Close()
+					b.Fatalf("hello_ok: hdr=%+v err=%v", hdr, err)
+				}
+				bc.reqID++
+				openBody, err := iwire.AppendSection(nil, iwire.Section{
+					ID:    iwire.SectionCommandHeader,
+					Bytes: iwire.AppendCommandHeader(nil, iwire.CommandHeader{ID: iwire.CommandOpenCollection, Version: 1}),
+				})
+				if err == nil {
+					openBody, err = iwire.AppendSection(openBody, collectionNameRef("pipe_bench"))
+				}
+				if err != nil {
+					_ = c.Close()
+					b.Fatalf("open body: %v", err)
+				}
+				if err := writeFrame(c, iwire.Header{Type: iwire.FrameRequest, StreamID: 1, RequestID: bc.reqID}, openBody); err != nil {
+					_ = c.Close()
+					b.Fatalf("open write: %v", err)
+				}
+				hdr, respBody, err := readFrame(bc.reader, limits)
+				if err != nil || hdr.Type != iwire.FrameResponse {
+					_ = c.Close()
+					b.Fatalf("open resp: hdr=%+v err=%v", hdr, err)
+				}
+				sections, err := iwire.DecodeSections(respBody, limits)
+				if err != nil {
+					_ = c.Close()
+					b.Fatalf("open sections: %v", err)
+				}
+				h, err := firstHandleFromResponse(sections)
+				if err != nil {
+					_ = c.Close()
+					b.Fatalf("open handle: %v", err)
+				}
+				bc.handle = h
+				return bc
+			}
+
+			runWave := func(bc *benchPipeConn, depth int, baseSeq uint64, reqIDs [][]byte) error {
+				bc.reqBuf = bc.reqBuf[:0]
+				v1 := iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1}
+				for d := 0; d < depth; d++ {
+					bc.reqID++
+					idx := int(((baseSeq + uint64(d)) * 2654435761) & uint64(ds.docs-1))
+					reqIDs[0] = allIDs[idx]
+					var err error
+					bc.body, err = appendGetManyRequestBodyRef(bc.body[:0], "", bc.handle, true, reqIDs)
+					if err != nil {
+						return err
+					}
+					bc.reqBuf, err = iwire.AppendHeader(bc.reqBuf, iwire.Header{
+						Version:   v1,
+						Type:      iwire.FrameRequest,
+						StreamID:  1,
+						RequestID: bc.reqID,
+						BodyLen:   uint64(len(bc.body)),
+					})
+					if err != nil {
+						return err
+					}
+					bc.reqBuf = append(bc.reqBuf, bc.body...)
+				}
+				if err := writeAll(bc.conn, bc.reqBuf); err != nil {
+					return err
+				}
+				for d := 0; d < depth; d++ {
+					hdr, respBody, err := readFrameIntoAdmissionWithHeaderV1(bc.reader, limits, bc.resp, &bc.hdrBuf, nil)
+					if err != nil {
+						return err
+					}
+					if hdr.Type != iwire.FrameResponse {
+						return fmt.Errorf("unexpected response type %d", hdr.Type)
+					}
+					bc.resp = respBody[:0]
+				}
+				return nil
+			}
+
+			for _, conns := range connCounts {
+				for _, depth := range depths {
+					b.Run(fmt.Sprintf("conns=%d/depth=%d", conns, depth), func(b *testing.B) {
+						clients := make([]*benchPipeConn, conns)
+						for i := 0; i < conns; i++ {
+							clients[i] = dialBenchConn()
+						}
+						defer func() {
+							b.StopTimer()
+							for _, c := range clients {
+								_ = c.conn.Close()
+							}
+						}()
+
+						// Warm connections before timing.
+						warmIDs := make([][]byte, 1)
+						for i := 0; i < conns; i++ {
+							if err := runWave(clients[i], depth, uint64(i+1), warmIDs); err != nil {
+								b.Fatalf("warm wave: %v", err)
+							}
+						}
+
+						b.ReportAllocs()
+						if conns == 1 {
+							reqIDs := make([][]byte, 1)
+							bc := clients[0]
+							var seq uint64
+							b.ResetTimer()
+							for done := 0; done < b.N; {
+								d := min(depth, b.N-done)
+								if err := runWave(bc, d, seq, reqIDs); err != nil {
+									b.Fatalf("runWave: %v", err)
+								}
+								seq += uint64(d)
+								done += d
+							}
+							b.StopTimer()
+							b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+							return
+						}
+
+						var next atomic.Int64
+						var firstErr atomic.Value
+						var wg sync.WaitGroup
+						b.ResetTimer()
+						for w := 0; w < conns; w++ {
+							wg.Add(1)
+							go func(workerID int) {
+								defer wg.Done()
+								bc := clients[workerID]
+								reqIDs := make([][]byte, 1)
+								for {
+									end := int(next.Add(int64(depth)))
+									start := end - depth
+									if start >= b.N {
+										return
+									}
+									d := depth
+									if end > b.N {
+										d = b.N - start
+									}
+									if err := runWave(bc, d, uint64(start+1), reqIDs); err != nil {
+										firstErr.CompareAndSwap(nil, err)
+										return
+									}
+								}
+							}(w)
+						}
+						wg.Wait()
+						b.StopTimer()
+						if v := firstErr.Load(); v != nil {
+							b.Fatalf("concurrent pipelined wave: %v", v.(error))
+						}
+						b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+					})
+				}
+			}
+		})
+	}
 }

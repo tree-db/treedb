@@ -28453,13 +28453,33 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 	// before waiting on db.flushMu so successor initialization overlaps with
 	// any in-flight background flush and snapshotCommandWALCheckpointCutover
 	// adopts a ready reserve instead of blocking synchronously in
-	// RotateActiveSegment.
-	if db.externalCommandWAL && db.loadCommandWALCheckpointCutoverHook() != nil && !durabilitycut.Enabled() {
+	// RotateActiveSegment. Skip when another checkpoint is already active and
+	// bound by ctx so a cancelled/expired CheckpointContext never stalls on
+	// the journal mutex.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !db.checkpointing.Load() && db.externalCommandWAL && db.loadCommandWALCheckpointCutoverHook() != nil && !durabilitycut.Enabled() {
 		if prewarm, ok := db.backend.(interface {
 			PrepareFixedWALCheckpointReserve() error
 		}); ok {
-			if err := prewarm.PrepareFixedWALCheckpointReserve(); err != nil {
-				return err
+			if ctx.Done() == nil {
+				if err := prewarm.PrepareFixedWALCheckpointReserve(); err != nil {
+					return err
+				}
+			} else {
+				prewarmErrCh := make(chan error, 1)
+				go func() {
+					prewarmErrCh <- prewarm.PrepareFixedWALCheckpointReserve()
+				}()
+				select {
+				case err := <-prewarmErrCh:
+					if err != nil {
+						return err
+					}
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
 	}

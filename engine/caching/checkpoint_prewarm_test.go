@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -9,14 +10,18 @@ import (
 
 type prewarmSpyBackend struct {
 	*MockBackend
-	called chan struct{}
-	calls  atomic.Int32
-	err    error
+	called  chan struct{}
+	unblock chan struct{}
+	calls   atomic.Int32
+	err     error
 }
 
 func (b *prewarmSpyBackend) PrepareFixedWALCheckpointReserve() error {
 	if b.calls.Add(1) == 1 && b.called != nil {
 		close(b.called)
+	}
+	if ch := b.unblock; ch != nil {
+		<-ch
 	}
 	return b.err
 }
@@ -73,5 +78,17 @@ func TestCheckpointContext_PrewarmsFixedWALCheckpointReserveBeforeFlushMu(t *tes
 	spy.err = wantErr
 	if err := db.Checkpoint(); !errors.Is(err, wantErr) {
 		t.Fatalf("Checkpoint err=%v, want %v", err, wantErr)
+	}
+
+	// Verify CheckpointContext honors its deadline if prewarm blocks on a
+	// contended journal mutex.
+	spy.err = nil
+	unblock := make(chan struct{})
+	spy.unblock = unblock
+	defer close(unblock)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := db.CheckpointContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CheckpointContext err=%v, want %v", err, context.DeadlineExceeded)
 	}
 }

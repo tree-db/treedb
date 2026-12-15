@@ -28468,15 +28468,16 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 					return err
 				}
 			} else {
-				db.mu.Lock()
-				if db.closing.Load() {
-					db.mu.Unlock()
-					return backenddb.ErrClosed
-				}
-				db.wg.Add(1)
-				db.mu.Unlock()
 				prewarmErrCh := make(chan error, 1)
 				go func() {
+					db.mu.Lock()
+					if db.closing.Load() {
+						db.mu.Unlock()
+						prewarmErrCh <- backenddb.ErrClosed
+						return
+					}
+					db.wg.Add(1)
+					db.mu.Unlock()
 					defer db.wg.Done()
 					prewarmErrCh <- prewarm.PrepareFixedWALCheckpointReserve()
 				}()

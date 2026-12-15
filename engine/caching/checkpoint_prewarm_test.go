@@ -11,6 +11,7 @@ import (
 type prewarmSpyBackend struct {
 	*MockBackend
 	called  chan struct{}
+	entered chan struct{}
 	unblock chan struct{}
 	calls   atomic.Int32
 	err     error
@@ -19,6 +20,12 @@ type prewarmSpyBackend struct {
 func (b *prewarmSpyBackend) PrepareFixedWALCheckpointReserve() error {
 	if b.calls.Add(1) == 1 && b.called != nil {
 		close(b.called)
+	}
+	if ch := b.entered; ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 	if ch := b.unblock; ch != nil {
 		<-ch
@@ -89,13 +96,32 @@ func TestCheckpointContext_PrewarmsFixedWALCheckpointReserveBeforeFlushMu(t *tes
 	// contended journal mutex, and that Close waits for the detached prewarm
 	// worker to exit before returning (preventing races with backend teardown).
 	spy.err = nil
+	entered := make(chan struct{}, 1)
 	unblock := make(chan struct{})
+	spy.entered = entered
 	spy.unblock = unblock
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if err := db.CheckpointContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ckptDone := make(chan error, 1)
+	go func() {
+		ckptDone <- db.CheckpointContext(ctx)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		cancel()
 		close(unblock)
-		t.Fatalf("CheckpointContext err=%v, want %v", err, context.DeadlineExceeded)
+		t.Fatal("detached prewarm worker did not enter spy")
+	}
+	cancel()
+	select {
+	case err := <-ckptDone:
+		if !errors.Is(err, context.Canceled) {
+			close(unblock)
+			t.Fatalf("CheckpointContext err=%v, want %v", err, context.Canceled)
+		}
+	case <-time.After(3 * time.Second):
+		close(unblock)
+		t.Fatal("CheckpointContext did not return promptly after cancellation")
 	}
 	closeDone := make(chan error, 1)
 	closed = true

@@ -1043,9 +1043,9 @@ func TestValueLogRewriteOnline_MaxCopiedBytesDeduplicatesGroupedFrames(t *testin
 	defer func() { _ = d.Close() }()
 
 	// Write 512 compressible records into grouped MinLZ frames in one segment
-	// (K=128 per frame -> ~4 frames total, ~10-20 KiB on disk). Without
-	// grouped-frame deduplication, charging full frame length per sub-record
-	// overcounts by 128x and stops far before rewriting the whole segment.
+	// (frameK=8 -> 64 grouped frames). Without grouped-frame deduplication,
+	// charging full frame length per sub-record overcounts by 8x (up to 128x in
+	// production K=128 frames) and stops far before rewriting the whole segment.
 	const n = 512
 	keys := make([][]byte, n)
 	vals := make([][]byte, n)

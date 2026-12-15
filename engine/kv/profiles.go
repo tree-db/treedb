@@ -623,7 +623,7 @@ func applyBenchUnsafeProfile(opts *Options) {
 	}
 	if opts.ValueLog.Generational.Policy == ValueLogGenerationDefault {
 		opts.ValueLog.Generational.Policy = ValueLogGenerationOff
-	opts.ValueLog.Generational.HotBlockCodecMinLZ = false
+		opts.ValueLog.Generational.HotBlockCodecMinLZ = false
 	}
 
 	// Background pruner: disable concurrent pruning to avoid allocator work in the

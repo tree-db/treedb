@@ -1,0 +1,42 @@
+{
+  "domain": "crash_protocol",
+  "lean_module": "TreedbProofs.CrashProtocol",
+  "theorems": [
+    "TreeDBProofs.diskState_durableAck_append_preserves_wf",
+    "TreeDBProofs.crash_cut_preserves_durable_acks",
+    "TreeDBProofs.crash_cut_never_selects_incomplete_generation",
+    "TreeDBProofs.crash_cut_relaxed_loss_is_suffix_only",
+    "TreeDBProofs.crash_protocol_rejects_early_meta_or_reuse_violation"
+  ],
+  "go_symbols": [
+    {
+      "file": "internal/durabilitycut/durabilitycut.go",
+      "symbol": "Point"
+    },
+    {
+      "file": "internal/powerlossoracle/scenario.go",
+      "symbol": "Scenario.Validate"
+    },
+    {
+      "file": "internal/powerlossreopen/reopen.go",
+      "symbol": "Stable"
+    },
+    {
+      "file": "internal/powerlossreopen/reopen.go",
+      "symbol": "StableChild"
+    }
+  ],
+  "diff_tests": [
+    {
+      "package": "treedb.dev/internal/powerlossoracle",
+      "test_name": "TestLeanCrashOracleScenarioParity"
+    },
+    {
+      "package": "treedb.dev/internal/powerlossoracle",
+      "test_name": "TestPowerLossContinuousWitnessesMatchLeanCrashOracle"
+    }
+  ],
+  "mutation_tests": [
+    "treedb.dev/internal/powerlossoracle:TestLeanCrashOracleMutationControls"
+  ]
+}

@@ -147,7 +147,7 @@ func (s Scenario) Validate() error {
 		}
 	}
 	frames := append([]CommandFrame(nil), s.CommandFrames...)
-	sort.Slice(frames, func(i, j int) bool { return frames[i].LSN < frames[j].LSN })
+	sort.SliceStable(frames, func(i, j int) bool { return frames[i].LSN < frames[j].LSN })
 	baseAppliedLSN := uint64(0)
 	if selected := s.selectedGeneration(); selected != nil {
 		baseAppliedLSN = selected.AppliedLSN

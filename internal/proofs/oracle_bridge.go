@@ -103,6 +103,12 @@ func envBool(name string) bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
+// ShouldUpdateVectors reports whether TREEDB_UPDATE_LEAN_VECTORS is enabled
+// using the same boolean parser as CheckOrUpdateVectorsAt.
+func ShouldUpdateVectors() bool {
+	return envBool(EnvUpdateLeanVectors)
+}
+
 // findRepoRoot locates the repository root containing go.mod.
 func findRepoRoot() (string, error) {
 	if _, file, _, ok := runtime.Caller(0); ok && filepath.IsAbs(file) {

@@ -731,7 +731,7 @@ func (b *RawKVBatchPayloadBuilder) ExceedsRetainedCapAfterAppendSet(key, value [
 	if !b.zeroSetCompactOnly && b.payload != nil && key != nil && value != nil &&
 		!commandFrameIntExceedsUint32(b.count+1) && !commandFrameIntExceedsUint32(len(key)) && !commandFrameIntExceedsUint32(len(value)) {
 		needed := rawKVOperationHeaderSize(b.entryRevisions) + len(key) + len(value)
-		if needed >= 0 && needed <= cap(b.payload)-len(b.payload) && (!b.entryRevisions || len(b.revisionOffsets) < cap(b.revisionOffsets)) {
+		if needed >= 0 && needed <= cap(b.payload)-len(b.payload) && !commandFrameIntExceedsUint32(len(b.payload)+needed) && (!b.entryRevisions || len(b.revisionOffsets) < cap(b.revisionOffsets)) {
 			revBytes := 0
 			if b.entryRevisions && cap(b.revisionOffsets) > rawKVRevisionOffsetInlineCap {
 				maxInt := int(^uint(0) >> 1)
@@ -764,7 +764,7 @@ func (b *RawKVBatchPayloadBuilder) ExceedsRetainedCapAfterAppendDelete(key []byt
 	if !b.zeroSetCompactOnly && b.payload != nil && key != nil &&
 		!commandFrameIntExceedsUint32(b.count+1) && !commandFrameIntExceedsUint32(len(key)) {
 		needed := rawKVOperationHeaderSize(b.entryRevisions) + len(key)
-		if needed >= 0 && needed <= cap(b.payload)-len(b.payload) && (!b.entryRevisions || len(b.revisionOffsets) < cap(b.revisionOffsets)) {
+		if needed >= 0 && needed <= cap(b.payload)-len(b.payload) && !commandFrameIntExceedsUint32(len(b.payload)+needed) && (!b.entryRevisions || len(b.revisionOffsets) < cap(b.revisionOffsets)) {
 			revBytes := 0
 			if b.entryRevisions && cap(b.revisionOffsets) > rawKVRevisionOffsetInlineCap {
 				maxInt := int(^uint(0) >> 1)

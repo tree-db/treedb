@@ -33,6 +33,19 @@ func ensureRestoreTargetEmpty(cleanDstDir string) error {
 	return nil
 }
 
+// RestoreOptions configures optional validation callbacks for
+// RestoreSnapshotWithOptions.
+type RestoreOptions struct {
+	// ValidateManifest, when non-nil, is called immediately after decoding and
+	// validating <prefix>/manifest.json and BEFORE downloading objects,
+	// creating a staging directory, or modifying dstDir.
+	ValidateManifest func(*SnapshotManifest) error
+	// ValidateStagedDir, when non-nil, is called AFTER unpacking, SHA-256
+	// verifying all objects, and rebinding durable-root layout inside the
+	// temporary staging directory, and BEFORE atomically installing dstDir.
+	ValidateStagedDir func(stagedDir string, manifest *SnapshotManifest) error
+}
+
 // RestoreSnapshot fetches <prefix>/manifest.json (atomically with its ETag
 // via GetWithETagBackend when available; failing closed if backend implements
 // ConditionalBackend without GetWithETagBackend), validates the manifest,
@@ -45,7 +58,7 @@ func ensureRestoreTargetEmpty(cleanDstDir string) error {
 // exists and is non-empty (or is not a directory), and removes the temporary
 // staging directory on any error.
 func RestoreSnapshot(ctx context.Context, backend Backend, prefix string, dstDir string) (*SnapshotManifest, string, error) {
-	return RestoreSnapshotWithValidator(ctx, backend, prefix, dstDir, nil)
+	return RestoreSnapshotWithOptions(ctx, backend, prefix, dstDir, RestoreOptions{})
 }
 
 // RestoreSnapshotWithValidator behaves like RestoreSnapshot, except that when
@@ -58,6 +71,20 @@ func RestoreSnapshotWithValidator(
 	prefix string,
 	dstDir string,
 	validate func(*SnapshotManifest) error,
+) (*SnapshotManifest, string, error) {
+	return RestoreSnapshotWithOptions(ctx, backend, prefix, dstDir, RestoreOptions{
+		ValidateManifest: validate,
+	})
+}
+
+// RestoreSnapshotWithOptions behaves like RestoreSnapshot with optional
+// pre-stage manifest validation and post-stage (pre-install) directory validation.
+func RestoreSnapshotWithOptions(
+	ctx context.Context,
+	backend Backend,
+	prefix string,
+	dstDir string,
+	opts RestoreOptions,
 ) (*SnapshotManifest, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -107,8 +134,8 @@ func RestoreSnapshotWithValidator(
 	if err := validateManifest(&manifest); err != nil {
 		return nil, "", err
 	}
-	if validate != nil {
-		if err := validate(&manifest); err != nil {
+	if opts.ValidateManifest != nil {
+		if err := opts.ValidateManifest(&manifest); err != nil {
 			return nil, "", err
 		}
 	}
@@ -195,6 +222,11 @@ func RestoreSnapshotWithValidator(
 
 	if err := db.RebindDurableRootSnapshotLayoutWithContextV1(ctx, stageDir, ""); err != nil {
 		return nil, "", fmt.Errorf("objstore: rebind durable-root snapshot layout: %w", err)
+	}
+	if opts.ValidateStagedDir != nil {
+		if err := opts.ValidateStagedDir(stageDir, &manifest); err != nil {
+			return nil, "", err
+		}
 	}
 
 	if err := ensureRestoreTargetEmpty(cleanDstDir); err != nil {

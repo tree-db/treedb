@@ -27,6 +27,13 @@ func (b *hookConditionalBackend) Put(ctx context.Context, key string, data []byt
 	return b.MemoryBackend.Put(ctx, key, data, contentType)
 }
 
+func (b *hookConditionalBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
+	if b.onPut != nil {
+		b.onPut(ctx, key)
+	}
+	return b.MemoryBackend.PutIfAbsent(ctx, key, data, contentType)
+}
+
 type plainNonConditionalBackend struct {
 	inner *objstore.MemoryBackend
 }
@@ -416,5 +423,233 @@ func TestExportSnapshotCutWithoutApplierDetectsConcurrentWatermarkAdvance(t *tes
 	}
 	if _, getErr := backend.Get(ctx, "race/p/"+objstore.DefaultManifestFileName); !errors.Is(getErr, objstore.ErrNotFound) {
 		t.Fatalf("pointer manifest published despite concurrent watermark advance: getErr=%v", getErr)
+	}
+}
+
+func TestExportSnapshotCutReusedSnapshotIDWithStaleETagPreservesOriginalArchive(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	srcDB := openTestDB(t, srcDir)
+	defer func() { _ = srcDB.Close() }()
+
+	applier, err := replication.NewStateApplier(srcDB, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+
+	wm1 := replication.Watermark{PartitionID: "p-reuse", Epoch: 1, Term: 1, Index: 1}
+	payload1 := bytes.Repeat([]byte("orig-cut-1-"), 32)
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:        replication.EnvelopeVersionV1,
+		Watermark:      wm1,
+		IdempotencyKey: "cmd-1",
+		Payload:        payload1,
+	}, func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+		return []byte("resp-1"), batch.Set([]byte("user/k1"), env.Payload)
+	}); err != nil {
+		t.Fatalf("Apply wm1: %v", err)
+	}
+
+	backend := objstore.NewMemoryBackend()
+	const prefix = "cluster/reuse"
+	_, etag1, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, backend, prefix, wm1, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "cut-1"},
+		Applier:     applier,
+	})
+	if err != nil {
+		t.Fatalf("ExportSnapshotCut(cut-1): %v", err)
+	}
+
+	// Advance DB to wm2 and attempt to export reusing SnapshotID "cut-1" with a stale ETag.
+	wm2 := replication.Watermark{PartitionID: "p-reuse", Epoch: 1, Term: 1, Index: 2}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: wm2,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/k2"), []byte("newer-must-not-corrupt-cut-1"))
+	}); err != nil {
+		t.Fatalf("Apply wm2: %v", err)
+	}
+
+	_, _, err = replication.ExportSnapshotCut(ctx, srcDB, srcDir, backend, prefix, wm2, replication.SnapshotCutOptions{
+		ExpectedETag: `"stale-etag"`,
+		PublishOpts:  objstore.PublishOptions{SnapshotID: "cut-1"},
+		Applier:      applier,
+	})
+	if !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("reused SnapshotID with different archive err=%v, want ErrPreconditionFailed", err)
+	}
+
+	// Original cut-1 archive and manifest MUST remain intact and restorable.
+	dstDir := filepath.Join(t.TempDir(), "restored-orig")
+	gotManifest, gotWM, gotETag, err := replication.InstallSnapshotCut(ctx, backend, prefix, dstDir)
+	if err != nil {
+		t.Fatalf("InstallSnapshotCut after rejected reuse: %v", err)
+	}
+	if gotManifest.SnapshotID != "cut-1" || gotWM != wm1 || gotETag != etag1 {
+		t.Fatalf("restored mismatch: snap=%q wm=%+v etag=%q (want cut-1, %+v, %q)", gotManifest.SnapshotID, gotWM, gotETag, wm1, etag1)
+	}
+	dstDB := openTestDB(t, dstDir)
+	defer func() { _ = dstDB.Close() }()
+	if got1, err := dstDB.Get([]byte("user/k1")); err != nil || !bytes.Equal(got1, payload1) {
+		t.Fatalf("user/k1 mismatch: len=%d err=%v", len(got1), err)
+	}
+	if got2, err := dstDB.Get([]byte("user/k2")); err != nil || len(got2) != 0 {
+		t.Fatalf("user/k2 unexpectedly present in original cut-1: val=%q err=%v", got2, err)
+	}
+}
+
+func TestExportAndInstallSnapshotCutViaSymlinkDBDir(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-db")
+	linkDir := filepath.Join(base, "link-db")
+
+	srcDB := openTestDB(t, realDir)
+	defer func() { _ = srcDB.Close() }()
+
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("os.Symlink(%q -> %q): %v", linkDir, realDir, err)
+	}
+
+	applier, err := replication.NewStateApplier(srcDB, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+	wm := replication.Watermark{PartitionID: "p-symlink", Epoch: 1, Term: 2, Index: 5}
+	payload := bytes.Repeat([]byte("symlink-data-"), 32)
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:        replication.EnvelopeVersionV1,
+		Watermark:      wm,
+		IdempotencyKey: "sym-5",
+		Payload:        payload,
+	}, func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+		return []byte("sym-resp"), batch.Set([]byte("user/sym"), env.Payload)
+	}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	backend := objstore.NewMemoryBackend()
+	const prefix = "cluster/symlink"
+	m, etag, err := replication.ExportSnapshotCut(ctx, srcDB, linkDir, backend, prefix, wm, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "cut-symlink-1"},
+		Applier:     applier,
+	})
+	if err != nil {
+		t.Fatalf("ExportSnapshotCut via symlink: %v", err)
+	}
+	if m.MetaBytes == 0 || etag == "" {
+		t.Fatalf("unexpected symlink export manifest=%+v etag=%q", m, etag)
+	}
+
+	dstDir := filepath.Join(t.TempDir(), "restored-symlink")
+	_, gotWM, gotETag, err := replication.InstallSnapshotCut(ctx, backend, prefix, dstDir)
+	if err != nil {
+		t.Fatalf("InstallSnapshotCut(symlink export): %v", err)
+	}
+	if gotWM != wm || gotETag != etag {
+		t.Fatalf("restored mismatch: wm=%+v etag=%q (want %+v, %q)", gotWM, gotETag, wm, etag)
+	}
+	dstDB := openTestDB(t, dstDir)
+	defer func() { _ = dstDB.Close() }()
+	if gotVal, err := dstDB.Get([]byte("user/sym")); err != nil || !bytes.Equal(gotVal, payload) {
+		t.Fatalf("restored user/sym mismatch: len=%d err=%v", len(gotVal), err)
+	}
+}
+
+func TestInstallSnapshotCutRejectsForgedManifestWatermark(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	srcDB := openTestDB(t, srcDir)
+	defer func() { _ = srcDB.Close() }()
+
+	applier, err := replication.NewStateApplier(srcDB, replication.Options{Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier: %v", err)
+	}
+
+	// Real DB state is at Index 10.
+	realWM := replication.Watermark{PartitionID: "p-forged", Epoch: 1, Term: 2, Index: 10}
+	if _, err := applier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: realWM,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/k"), []byte("v10"))
+	}); err != nil {
+		t.Fatalf("Apply(realWM): %v", err)
+	}
+
+	// Publish a forged manifest claiming ConsensusIndex = 20 for the Index 10 DB.
+	backend := objstore.NewMemoryBackend()
+	const prefix = "cluster/forged"
+	forgedManifest, err := objstore.StageSnapshot(ctx, srcDB, srcDir, backend, prefix, objstore.PublishOptions{
+		SnapshotID:     "cut-forged",
+		PartitionID:    realWM.PartitionID,
+		ConsensusEpoch: realWM.Epoch,
+		ConsensusTerm:  realWM.Term,
+		ConsensusIndex: 20, // forged!
+	})
+	if err != nil {
+		t.Fatalf("StageSnapshot(forged): %v", err)
+	}
+	if _, err := objstore.PublishManifestConditional(ctx, backend, prefix, forgedManifest, ""); err != nil {
+		t.Fatalf("PublishManifestConditional(forged): %v", err)
+	}
+
+	// 1. Missing dstDir must fail with ErrWatermarkMismatch, leave dstDir absent, and leak zero staging dirs.
+	parent := t.TempDir()
+	dstDir := filepath.Join(parent, "forged-dst")
+	if _, _, _, err := replication.InstallSnapshotCut(ctx, backend, prefix, dstDir); !errors.Is(err, replication.ErrWatermarkMismatch) {
+		t.Fatalf("InstallSnapshotCut(forged) err=%v, want ErrWatermarkMismatch", err)
+	}
+	if _, statErr := os.Stat(dstDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("dstDir should not exist after forged manifest rejection: statErr=%v", statErr)
+	}
+	if entries, err := os.ReadDir(parent); err != nil || len(entries) != 0 {
+		t.Fatalf("expected zero leaked staging entries in parent, got len=%d err=%v", len(entries), err)
+	}
+
+	// 2. Pre-existing empty dstDir must remain untouched.
+	preExisting := filepath.Join(t.TempDir(), "forged-empty")
+	if err := os.MkdirAll(preExisting, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if _, _, _, err := replication.InstallSnapshotCut(ctx, backend, prefix, preExisting); !errors.Is(err, replication.ErrWatermarkMismatch) {
+		t.Fatalf("InstallSnapshotCut(forged, preExisting) err=%v, want ErrWatermarkMismatch", err)
+	}
+	if info, statErr := os.Stat(preExisting); statErr != nil || !info.IsDir() {
+		t.Fatalf("pre-existing empty dstDir should remain untouched: info=%v err=%v", info, statErr)
+	}
+
+	// 3. Custom KeyPrefix round-trip via InstallSnapshotCutWithPrefix succeeds when prefix matches
+	// and rejects with ErrWatermarkMismatch under default InstallSnapshotCut.
+	customPrefix := "custom_repl/"
+	customApplier, err := replication.NewStateApplier(srcDB, replication.Options{KeyPrefix: customPrefix, Sync: true})
+	if err != nil {
+		t.Fatalf("NewStateApplier(custom): %v", err)
+	}
+	customWM := replication.Watermark{PartitionID: "p-custom", Epoch: 1, Term: 1, Index: 3}
+	if _, err := customApplier.Apply(ctx, replication.CommandEnvelope{
+		Version:   replication.EnvelopeVersionV1,
+		Watermark: customWM,
+	}, func(batch treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+		return nil, batch.Set([]byte("user/custom"), []byte("ok"))
+	}); err != nil {
+		t.Fatalf("Apply(custom): %v", err)
+	}
+	const customObjPrefix = "cluster/custom-prefix"
+	if _, _, err := replication.ExportSnapshotCut(ctx, srcDB, srcDir, backend, customObjPrefix, customWM, replication.SnapshotCutOptions{
+		PublishOpts: objstore.PublishOptions{SnapshotID: "cut-custom"},
+		Applier:     customApplier,
+	}); err != nil {
+		t.Fatalf("ExportSnapshotCut(custom): %v", err)
+	}
+	if _, _, _, err := replication.InstallSnapshotCut(ctx, backend, customObjPrefix, filepath.Join(t.TempDir(), "wrong-prefix")); !errors.Is(err, replication.ErrWatermarkMismatch) {
+		t.Fatalf("InstallSnapshotCut(default prefix on custom-prefix cut) err=%v, want ErrWatermarkMismatch", err)
+	}
+	customDst := filepath.Join(t.TempDir(), "custom-dst")
+	_, gotCustomWM, _, err := replication.InstallSnapshotCutWithPrefix(ctx, backend, customObjPrefix, customDst, customPrefix)
+	if err != nil || gotCustomWM != customWM {
+		t.Fatalf("InstallSnapshotCutWithPrefix: wm=%+v err=%v, want %+v", gotCustomWM, err, customWM)
 	}
 }

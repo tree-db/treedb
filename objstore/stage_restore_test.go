@@ -518,3 +518,53 @@ func TestStageIncrementalSnapshotRejectsMismatchedDBDir(t *testing.T) {
 		t.Fatalf("StageIncrementalSnapshot(db1, dir2) err=%v, want directory mismatch error", err)
 	}
 }
+
+func TestStageSnapshotImmutableMetaArchiveIdempotentRetryAndConflictRejection(t *testing.T) {
+	ctx := context.Background()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	srcDB := openTestStandaloneDB(t, srcDir)
+	defer func() { _ = srcDB.Close() }()
+
+	if err := srcDB.SetSync([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("SetSync(k1): %v", err)
+	}
+	backend := objstore.NewMemoryBackend()
+	const prefix = "tenant/immutable-meta"
+	opts := objstore.PublishOptions{SnapshotID: "snap-immut-1"}
+
+	// First stage writes snapshots/snap-immut-1/meta.tar.zst.
+	m1, err := objstore.StageSnapshot(ctx, srcDB, srcDir, backend, prefix, opts)
+	if err != nil {
+		t.Fatalf("StageSnapshot(1): %v", err)
+	}
+	metaKey := prefix + "/" + m1.MetaFile
+	origMeta, err := backend.Get(ctx, metaKey)
+	if err != nil {
+		t.Fatalf("Get(origMeta): %v", err)
+	}
+
+	// Idempotent retry on unchanged quiesced state (same meta.tar.zst bytes) succeeds.
+	mRetry, err := objstore.StageSnapshot(ctx, srcDB, srcDir, backend, prefix, opts)
+	if err != nil {
+		t.Fatalf("StageSnapshot(idempotent retry): %v", err)
+	}
+	if mRetry.MetaSHA256 != m1.MetaSHA256 {
+		t.Fatalf("retry MetaSHA256=%s != %s", mRetry.MetaSHA256, m1.MetaSHA256)
+	}
+
+	// Mutate DB so meta.tar.zst bytes differ, then reuse the same SnapshotID -> MUST fail
+	// with ErrPreconditionFailed and MUST NOT overwrite the original archive.
+	if err := srcDB.SetSync([]byte("k2"), []byte("v2-changes-index")); err != nil {
+		t.Fatalf("SetSync(k2): %v", err)
+	}
+	if _, err := objstore.StageSnapshot(ctx, srcDB, srcDir, backend, prefix, opts); !errors.Is(err, objstore.ErrPreconditionFailed) {
+		t.Fatalf("StageSnapshot(conflicting reuse) err=%v, want ErrPreconditionFailed", err)
+	}
+	afterMeta, err := backend.Get(ctx, metaKey)
+	if err != nil {
+		t.Fatalf("Get(afterMeta): %v", err)
+	}
+	if !bytes.Equal(afterMeta, origMeta) {
+		t.Fatal("conflicting StageSnapshot overwrote existing meta.tar.zst!")
+	}
+}

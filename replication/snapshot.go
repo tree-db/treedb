@@ -206,23 +206,69 @@ func ExportSnapshotCut(
 }
 
 // InstallSnapshotCut restores a verified whole-dbDir snapshot via
-// objstore.RestoreSnapshotWithValidator into dstDir and returns the restored
+// objstore.RestoreSnapshotWithOptions into dstDir and returns the restored
 // SnapshotManifest, its embedded consensus Watermark, and the manifest's
 // observed ETag (for subsequent CAS-fenced ExportSnapshotCut calls without a
-// TOCTOU re-read). Watermark validation runs before staging or modifying dstDir.
+// TOCTOU re-read). Both manifest watermark format validation and persisted
+// staged-DB watermark verification (using the default KeyPrefix) run BEFORE
+// installing into dstDir.
 func InstallSnapshotCut(
 	ctx context.Context,
 	backend objstore.Backend,
 	prefix string,
 	dstDir string,
 ) (manifest *objstore.SnapshotManifest, wm Watermark, etag string, err error) {
-	manifest, etag, err = objstore.RestoreSnapshotWithValidator(ctx, backend, prefix, dstDir, func(m *objstore.SnapshotManifest) error {
-		return validateWatermark(Watermark{
-			PartitionID: m.PartitionID,
-			Epoch:       m.ConsensusEpoch,
-			Term:        m.ConsensusTerm,
-			Index:       m.ConsensusIndex,
-		})
+	return InstallSnapshotCutWithPrefix(ctx, backend, prefix, dstDir, "")
+}
+
+// InstallSnapshotCutWithPrefix behaves like InstallSnapshotCut, verifying the
+// staged DB's persisted watermark under keyPrefix (defaulting to
+// "__treedb_repl/" when empty) before atomically installing dstDir.
+func InstallSnapshotCutWithPrefix(
+	ctx context.Context,
+	backend objstore.Backend,
+	prefix string,
+	dstDir string,
+	keyPrefix string,
+) (manifest *objstore.SnapshotManifest, wm Watermark, etag string, err error) {
+	normKeyPrefix, err := normalizeAndValidateKeyPrefix(keyPrefix)
+	if err != nil {
+		return nil, Watermark{}, "", err
+	}
+
+	manifest, etag, err = objstore.RestoreSnapshotWithOptions(ctx, backend, prefix, dstDir, objstore.RestoreOptions{
+		ValidateManifest: func(m *objstore.SnapshotManifest) error {
+			return validateWatermark(Watermark{
+				PartitionID: m.PartitionID,
+				Epoch:       m.ConsensusEpoch,
+				Term:        m.ConsensusTerm,
+				Index:       m.ConsensusIndex,
+			})
+		},
+		ValidateStagedDir: func(stagedDir string, m *objstore.SnapshotManifest) error {
+			wantWM := Watermark{
+				PartitionID: m.PartitionID,
+				Epoch:       m.ConsensusEpoch,
+				Term:        m.ConsensusTerm,
+				Index:       m.ConsensusIndex,
+			}
+			roDB, openErr := treedb.Open(treedb.Options{
+				Dir:      stagedDir,
+				ReadOnly: true,
+			})
+			if openErr != nil {
+				return fmt.Errorf("replication: open staged snapshot read-only: %w", openErr)
+			}
+			verifyErr := verifyPersistedWatermarkMatches(roDB, normKeyPrefix, wantWM)
+			closeErr := roDB.Close()
+			if verifyErr != nil {
+				return verifyErr
+			}
+			if closeErr != nil {
+				return fmt.Errorf("replication: close staged snapshot read-only: %w", closeErr)
+			}
+			return nil
+		},
 	})
 	if err != nil {
 		return nil, Watermark{}, "", err

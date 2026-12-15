@@ -331,13 +331,13 @@ func loadDurabilityProfileGate(dir string) (durabilityProfileGateState, error) {
 		DurabilityProfile *DurabilityProfile `json:"durability_profile"`
 	}
 	if err := json.Unmarshal(data, &gate); err != nil {
-		if gate.Version == formatConfigDurabilityProfileVersion || gate.DurabilityProfile != nil || bytes.Contains(data, []byte("durability_profile")) {
+		if gate.Version == formatConfigDurabilityProfileVersion || gate.Version > formatConfigStoreIDVersion || gate.DurabilityProfile != nil || bytes.Contains(data, []byte("durability_profile")) {
 			return durabilityProfileGateState{}, fmt.Errorf("treedb: decode %s durability-profile gate: %w", filepath.Base(path), err)
 		}
 		return durabilityProfileGateState{}, nil
 	}
 	if gate.DurabilityProfile == nil {
-		if gate.Version == formatConfigDurabilityProfileVersion {
+		if gate.Version == formatConfigDurabilityProfileVersion || gate.Version > formatConfigStoreIDVersion {
 			return durabilityProfileGateState{}, fmt.Errorf("treedb: decode %s: format version %d requires durability_profile", filepath.Base(path), formatConfigDurabilityProfileVersion)
 		}
 		return durabilityProfileGateState{legacyWithoutProfile: true}, nil

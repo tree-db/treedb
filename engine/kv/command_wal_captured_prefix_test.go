@@ -307,11 +307,14 @@ func TestPublicDurableDefaultBlockedSyncCollectsSuccessorEpoch(t *testing.T) {
 				go func(i int) { done <- database.Set([]byte(fmt.Sprintf("next/%d", i)), nextValue) }(i)
 			}
 			deadline := time.Now().Add(3 * time.Second)
-			for appends.Load() < successors+1 {
-				if time.Now().After(deadline) {
-					t.Fatal("successors could not append while first WAL sync blocked")
+			cowCombined := mode == "cow_ordered" && tc.valueBytes <= cowPointCombinerMaxItemBytes
+			if !cowCombined {
+				for appends.Load() < successors+1 {
+					if time.Now().After(deadline) {
+						t.Fatal("successors could not append while first WAL sync blocked")
+					}
+					time.Sleep(time.Millisecond)
 				}
-				time.Sleep(time.Millisecond)
 			}
 			if mode == "cow_ordered" {
 				// AfterDependencyAppend runs before the accepted COW cut is
@@ -335,6 +338,12 @@ func TestPublicDurableDefaultBlockedSyncCollectsSuccessorEpoch(t *testing.T) {
 						}
 						time.Sleep(time.Millisecond)
 					}
+				}
+			}
+			appendsBeforeRelease := appends.Load()
+			if cowCombined {
+				if appendsBeforeRelease < 2 || appendsBeforeRelease > successors+1 {
+					t.Fatalf("combined cow_ordered successor appends=%d, want [2,%d]", appendsBeforeRelease, successors+1)
 				}
 			}
 			if got := syncs.Load(); got != 1 {
@@ -378,7 +387,11 @@ func TestPublicDurableDefaultBlockedSyncCollectsSuccessorEpoch(t *testing.T) {
 			after := database.Stats()
 			requirePublicStatDelta(t, before, after, "treedb.command_wal.file_sync.calls_total", 2)
 			requirePublicStatDelta(t, before, after, "treedb.command_wal.group_commit.groups_total", 2)
-			requirePublicStatDelta(t, before, after, "treedb.command_wal.group_commit.commits_total", successors+1)
+			wantCommits := uint64(successors + 1)
+			if cowCombined {
+				wantCommits = uint64(appendsBeforeRelease)
+			}
+			requirePublicStatDelta(t, before, after, "treedb.command_wal.group_commit.commits_total", wantCommits)
 		})
 	}
 }

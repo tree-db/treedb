@@ -12,6 +12,7 @@ import (
 // only a successful point-put/point-delete DATA apply publishes the bound receipt.
 type rawLeafEvidence struct {
 	old, next     PointerRefCounts
+	retiredPtrs   []page.LeafLogPtr
 	pager         *pager.Pager
 	input, output uint64
 }
@@ -31,12 +32,18 @@ func (e *rawLeafEvidence) merge(src *rawLeafEvidence) error {
 			return err
 		}
 	}
+	if len(src.retiredPtrs) > 0 {
+		e.retiredPtrs = append(e.retiredPtrs, src.retiredPtrs...)
+	}
 	return nil
 }
 func (e *rawLeafEvidence) replacement(old, next page.ChildRef, splits []Split) error {
 	if old.Kind == page.ChildRefLeafLog {
 		if err := checkedRawCount(&e.old, old.Log.ValueLogFileID(), 1); err != nil {
 			return err
+		}
+		if !(len(splits) == 0 && next.Kind == page.ChildRefLeafLog && next.Log == old.Log) {
+			e.retiredPtrs = append(e.retiredPtrs, old.Log)
 		}
 	}
 	add := func(ref page.ChildRef) error {
@@ -58,7 +65,10 @@ func (e *rawLeafEvidence) replacement(old, next page.ChildRef, splits []Split) e
 
 func (e *rawLeafEvidence) remove(old page.ChildRef) error {
 	if old.Kind == page.ChildRefLeafLog {
-		return checkedRawCount(&e.old, old.Log.ValueLogFileID(), 1)
+		if err := checkedRawCount(&e.old, old.Log.ValueLogFileID(), 1); err != nil {
+			return err
+		}
+		e.retiredPtrs = append(e.retiredPtrs, old.Log)
 	}
 	return nil
 }
@@ -113,4 +123,14 @@ func (z *Zipper) RawLeafReferenceDelta(result *ApplyResult, input, output uint64
 	}
 	e.next.ForEach(func(id uint32, n uint64) bool { err = visit(id, int64(n)); return err == nil })
 	return err == nil, err
+}
+
+// RetiredOuterLeafPtrs returns the outer-leaf pointers superseded or removed
+// during this apply. Callers may invalidate these entries from read caches
+// after the new root is published so their backing slots are reused.
+func (r *ApplyResult) RetiredOuterLeafPtrs() []page.LeafLogPtr {
+	if r == nil || len(r.rawLeaves.retiredPtrs) == 0 {
+		return nil
+	}
+	return r.rawLeaves.retiredPtrs
 }

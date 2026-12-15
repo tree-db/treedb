@@ -6345,6 +6345,20 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	if workers < 1 {
 		workers = 1
 	}
+	if maxMem > 0 && workers > 1 {
+		// Each Phase-1 worker maintains 64 inline + 64 dict-ref partition buffers
+		// and duplicates distinct keys until Phase 2 merges them. Under tight
+		// MaxMemoryBytes budgets, cap effective worker parallelism so redundant
+		// per-worker staging buffers cannot spuriously OOM on low-cardinality inputs.
+		const minMemPerGlobalDistinctWorker = 64 << 10
+		maxWorkers := int(maxMem / minMemPerGlobalDistinctWorker)
+		if maxWorkers < 1 {
+			maxWorkers = 1
+		}
+		if workers > maxWorkers {
+			workers = maxWorkers
+		}
+	}
 	colSlot := agg.fastSlot
 	pressureWatermark := (maxMem * 3) / 4
 	maxDictRefBudget := maxMem / 2

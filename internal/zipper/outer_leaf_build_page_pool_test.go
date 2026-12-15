@@ -1,11 +1,15 @@
 package zipper
 
 import (
+	"fmt"
 	"runtime"
 	"sync"
 	"testing"
 
+	"treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/adaptive"
+	"treedb.dev/internal/node"
 )
 
 func TestOuterLeafBuildPagePool_ZeroAllocAcrossGC(t *testing.T) {
@@ -98,4 +102,130 @@ func TestOuterLeafBuildPagePool_ConcurrentStress(t *testing.T) {
 		}(byte(w))
 	}
 	wg.Wait()
+}
+
+type recordingChunkedLeafPageLog struct {
+	mu          sync.Mutex
+	batchSizes  []int
+	emittedRefs []page.ChildRef
+	nextOffset  uint64
+}
+
+func (l *recordingChunkedLeafPageLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.batchSizes = append(l.batchSizes, 1)
+	l.nextOffset += page.PageSize
+	ptr := page.LeafLogPtr{FileID: 7, Offset: l.nextOffset}
+	l.emittedRefs = append(l.emittedRefs, page.LeafLogChildRef(ptr))
+	return ptr, nil
+}
+
+func (l *recordingChunkedLeafPageLog) AppendLeafPages(leafPages [][]byte) ([]page.LeafLogPtr, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.batchSizes = append(l.batchSizes, len(leafPages))
+	out := make([]page.LeafLogPtr, len(leafPages))
+	for i := range leafPages {
+		l.nextOffset += page.PageSize
+		ptr := page.LeafLogPtr{FileID: 7, Offset: l.nextOffset}
+		out[i] = ptr
+		l.emittedRefs = append(l.emittedRefs, page.LeafLogChildRef(ptr))
+	}
+	return out, nil
+}
+
+func TestOuterLeafPersistChunking_MergeLeafAndBuildPureNewLeaves(t *testing.T) {
+	// Generate enough 256-byte entries to force >200 outer-leaf splits (>3 chunks of 64).
+	const numOps = 3500
+	val := make([]byte, 256)
+	for i := range val {
+		val[i] = byte(i)
+	}
+	ops := make([]batch.Entry, numOps)
+	for i := 0; i < numOps; i++ {
+		ops[i] = batch.Entry{
+			Type:  batch.OpPut,
+			Key:   []byte(fmt.Sprintf("chunk-test-key-%08d", i)),
+			Value: val,
+		}
+	}
+
+	assertChunked := func(t *testing.T, log *recordingChunkedLeafPageLog, scratch *mergeScratch, firstRef page.ChildRef, splits []Split) {
+		t.Helper()
+		totalPages := 1 + len(splits)
+		if totalPages < mergePendingLeafPersistFlushChunk*3 {
+			t.Fatalf("expected >= %d total outer-leaf pages to test multi-chunk flushing, got %d", mergePendingLeafPersistFlushChunk*3, totalPages)
+		}
+		if len(log.batchSizes) < 3 {
+			t.Fatalf("expected >= 3 chunked batch persist calls, got %d (%v)", len(log.batchSizes), log.batchSizes)
+		}
+		for i, sz := range log.batchSizes {
+			if sz > mergePendingLeafPersistFlushChunk {
+				t.Fatalf("batch[%d] persisted %d pages, exceeds chunk cap %d", i, sz, mergePendingLeafPersistFlushChunk)
+			}
+		}
+		if len(log.emittedRefs) != totalPages {
+			t.Fatalf("emitted refs=%d, want %d", len(log.emittedRefs), totalPages)
+		}
+		if firstRef != log.emittedRefs[0] {
+			t.Fatalf("firstRef=%+v, want %+v", firstRef, log.emittedRefs[0])
+		}
+		for i, sp := range splits {
+			if sp.Ref != log.emittedRefs[i+1] {
+				t.Fatalf("splits[%d].Ref=%+v, want %+v", i, sp.Ref, log.emittedRefs[i+1])
+			}
+		}
+		scratch.mu.Lock()
+		retained := len(scratch.outerLeafBuildPages)
+		scratch.mu.Unlock()
+		if retained > mergePendingLeafPersistFlushChunk+2 {
+			t.Fatalf("scratch retained %d outer-leaf build pages, want <= %d (chunked recycling failed)", retained, mergePendingLeafPersistFlushChunk+2)
+		}
+	}
+
+	t.Run("mergeLeaf", func(t *testing.T) {
+		log := &recordingChunkedLeafPageLog{}
+		z := &Zipper{
+			outerLeavesInValueLog: true,
+			leafPageLog:           log,
+			leafPrefixCompression: true,
+			indexColumnarLeaves:   true,
+		}
+		var oldBuf [page.PageSize]byte
+		oldBuilder := node.NewBuilderWithOptions(oldBuf[:], page.PageTypeLeaf, node.BuilderOptions{
+			LeafPrefixCompression: true,
+			LeafColumnar:          true,
+		})
+		oldNode := oldBuilder.Finish()
+		var newBuf [page.PageSize]byte
+		newBuilder := node.NewBuilderWithOptions(newBuf[:], page.PageTypeLeaf, node.BuilderOptions{
+			LeafPrefixCompression: true,
+			LeafColumnar:          true,
+		})
+		scratch := &mergeScratch{}
+		metrics := &adaptive.Metrics{}
+		rootRef, splits, err := z.mergeLeaf(oldNode, newBuilder, ops, nil, metrics, scratch, true, false, applyRunConfig{})
+		if err != nil {
+			t.Fatalf("mergeLeaf: %v", err)
+		}
+		assertChunked(t, log, scratch, rootRef, splits)
+	})
+
+	t.Run("buildPureNewLeaves", func(t *testing.T) {
+		log := &recordingChunkedLeafPageLog{}
+		z := &Zipper{
+			outerLeavesInValueLog: true,
+			leafPageLog:           log,
+			leafPrefixCompression: true,
+			indexColumnarLeaves:   true,
+		}
+		scratch := &mergeScratch{}
+		metrics := &adaptive.Metrics{}
+		firstRef, splits, err := z.buildPureNewLeaves(ops, false, metrics, scratch, applyRunConfig{})
+		if err != nil {
+			t.Fatalf("buildPureNewLeaves: %v", err)
+		}
+		assertChunked(t, log, scratch, firstRef, splits)
+	})
 }

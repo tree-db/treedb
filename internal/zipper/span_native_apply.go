@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/adaptive"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/adaptive"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 var (
@@ -1502,6 +1502,82 @@ func (z *Zipper) buildPureNewLeaves(ops []batch.Entry, entryRevisions bool, metr
 	defer releasePooledLeafBuilder(builder)
 	builder.SetPageID(firstPageID)
 
+	flushPendingLeafPagePersists := func() error {
+		if len(pendingLeafPagePersists) == 0 {
+			return nil
+		}
+		releaseFlushed := func() {
+			for i := range pendingLeafPagePersists {
+				if pendingLeafPagePersists[i].pooled != nil {
+					scratch.releaseOuterLeafBuildPage(pendingLeafPagePersists[i].pooled)
+				}
+				pendingLeafPagePersists[i] = pendingLeafPagePersist{}
+			}
+			pendingLeafPagePersists = pendingLeafPagePersists[:0]
+		}
+		if len(pendingLeafPagePersists) == 1 {
+			pending := pendingLeafPagePersists[0]
+			ref, persistErr := z.persistLeafPageDataWithConfig(pending.data, metrics, cfg)
+			if persistErr != nil {
+				return persistErr
+			}
+			recordZipperLeafLogPageRecordHintWrite(metrics, ref)
+			if pending.root {
+				firstRef = ref
+			} else if pending.splitIdx >= 0 && pending.splitIdx < len(splits) {
+				splits[pending.splitIdx].Ref = ref
+			}
+			releaseFlushed()
+			return nil
+		}
+		var leafPages [][]byte
+		if scratch != nil {
+			leafPages = scratch.acquireLeafPageBatch(len(pendingLeafPagePersists))
+		} else {
+			leafPages = make([][]byte, 0, len(pendingLeafPagePersists))
+		}
+		leafPages = leafPages[:len(pendingLeafPagePersists)]
+		for i := range pendingLeafPagePersists {
+			leafPages[i] = pendingLeafPagePersists[i].data
+		}
+		var refScratch []page.ChildRef
+		if scratch != nil {
+			refScratch = scratch.acquireChildRefBatch(len(pendingLeafPagePersists))
+		}
+		refs, persistErr := z.persistLeafPageBatchDataToWithConfig(leafPages, refScratch, metrics, cfg)
+		if scratch != nil {
+			scratch.releaseLeafPageBatch(leafPages)
+		}
+		if persistErr != nil {
+			if scratch != nil {
+				scratch.releaseChildRefBatch(refScratch)
+			}
+			return persistErr
+		}
+		if len(refs) != len(pendingLeafPagePersists) {
+			if scratch != nil {
+				scratch.releaseChildRefBatch(refs)
+			}
+			return fmt.Errorf("zipper: leaf page batch returned %d refs for %d pages", len(refs), len(pendingLeafPagePersists))
+		}
+		for i, pending := range pendingLeafPagePersists {
+			ref := refs[i]
+			recordZipperLeafLogPageRecordHintWrite(metrics, ref)
+			if pending.root {
+				firstRef = ref
+				continue
+			}
+			if pending.splitIdx >= 0 && pending.splitIdx < len(splits) {
+				splits[pending.splitIdx].Ref = ref
+			}
+		}
+		if scratch != nil {
+			scratch.releaseChildRefBatch(refs)
+		}
+		releaseFlushed()
+		return nil
+	}
+
 	persistCurrent := func() error {
 		builder.FinishNoNode()
 		metrics.IndexWriteBytes += page.PageSize
@@ -1524,6 +1600,9 @@ func (z *Zipper) buildPureNewLeaves(ops []batch.Entry, entryRevisions bool, metr
 				currentOuterLeafData = nil
 			}
 			pendingLeafPagePersists = append(pendingLeafPagePersists, pending)
+			if len(pendingLeafPagePersists) >= mergePendingLeafPersistFlushChunk {
+				return flushPendingLeafPagePersists()
+			}
 			return nil
 		}
 
@@ -1646,63 +1725,8 @@ func (z *Zipper) buildPureNewLeaves(ops []batch.Entry, entryRevisions bool, metr
 		return page.ChildRef{}, nil, err
 	}
 
-	if len(pendingLeafPagePersists) == 1 {
-		pending := pendingLeafPagePersists[0]
-		ref, persistErr := z.persistLeafPageDataWithConfig(pending.data, metrics, cfg)
-		if persistErr != nil {
-			return page.ChildRef{}, nil, persistErr
-		}
-		recordZipperLeafLogPageRecordHintWrite(metrics, ref)
-		if pending.root {
-			firstRef = ref
-		} else if pending.splitIdx >= 0 && pending.splitIdx < len(splits) {
-			splits[pending.splitIdx].Ref = ref
-		}
-	} else if len(pendingLeafPagePersists) > 1 {
-		var leafPages [][]byte
-		if scratch != nil {
-			leafPages = scratch.acquireLeafPageBatch(len(pendingLeafPagePersists))
-		} else {
-			leafPages = make([][]byte, 0, len(pendingLeafPagePersists))
-		}
-		leafPages = leafPages[:len(pendingLeafPagePersists)]
-		for i := range pendingLeafPagePersists {
-			leafPages[i] = pendingLeafPagePersists[i].data
-		}
-		var refScratch []page.ChildRef
-		if scratch != nil {
-			refScratch = scratch.acquireChildRefBatch(len(pendingLeafPagePersists))
-		}
-		refs, persistErr := z.persistLeafPageBatchDataToWithConfig(leafPages, refScratch, metrics, cfg)
-		if scratch != nil {
-			scratch.releaseLeafPageBatch(leafPages)
-		}
-		if persistErr != nil {
-			if scratch != nil {
-				scratch.releaseChildRefBatch(refScratch)
-			}
-			return page.ChildRef{}, nil, persistErr
-		}
-		if len(refs) != len(pendingLeafPagePersists) {
-			if scratch != nil {
-				scratch.releaseChildRefBatch(refs)
-			}
-			return page.ChildRef{}, nil, fmt.Errorf("zipper: leaf page batch returned %d refs for %d pages", len(refs), len(pendingLeafPagePersists))
-		}
-		for i, pending := range pendingLeafPagePersists {
-			ref := refs[i]
-			recordZipperLeafLogPageRecordHintWrite(metrics, ref)
-			if pending.root {
-				firstRef = ref
-				continue
-			}
-			if pending.splitIdx >= 0 && pending.splitIdx < len(splits) {
-				splits[pending.splitIdx].Ref = ref
-			}
-		}
-		if scratch != nil {
-			scratch.releaseChildRefBatch(refs)
-		}
+	if err := flushPendingLeafPagePersists(); err != nil {
+		return page.ChildRef{}, nil, err
 	}
 
 	return firstRef, splits, nil

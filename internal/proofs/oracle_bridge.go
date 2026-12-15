@@ -32,6 +32,9 @@ const (
 	// OracleProtocolVersion is the expected protocol identifier returned by ping.
 	OracleProtocolVersion = "treedb-lean-oracle/v1"
 
+	// MaxGoldenVectorFileSize caps committed golden vector fixtures at 64 KiB.
+	MaxGoldenVectorFileSize = 64 * 1024
+
 	defaultRequestTimeout = 10 * time.Second
 	closeGraceTimeout     = 2 * time.Second
 )
@@ -444,6 +447,28 @@ func DefaultVectorsPath(domain string) (string, error) {
 	return filepath.Join(root, "internal", "proofs", "testdata", domain+"_vectors.json"), nil
 }
 
+// LoadVectorFile loads and verifies golden vectors at
+// internal/proofs/testdata/<domain>_vectors.json in read-only mode.
+//
+// Unlike CheckOrUpdateVectors, LoadVectorFile never writes to disk even when
+// TREEDB_UPDATE_LEAN_VECTORS=1, allowing domain packages to consume shared
+// vector files without racing or requiring seed definitions. When client is
+// non-nil, every loaded vector is still verified against the live Lean oracle.
+func LoadVectorFile(t testing.TB, client *OracleClient, domain string) []GoldenVector {
+	t.Helper()
+	path, err := DefaultVectorsPath(domain)
+	if err != nil {
+		t.Fatalf("resolve golden vector path for domain %q: %v", domain, err)
+	}
+	return LoadVectorFileAt(t, client, path, domain)
+}
+
+// LoadVectorFileAt is the path-explicit read-only form of LoadVectorFile.
+func LoadVectorFileAt(t testing.TB, client *OracleClient, path, domain string) []GoldenVector {
+	t.Helper()
+	return loadAndVerifyVectorsAt(t, client, path, domain, nil)
+}
+
 // CheckOrUpdateVectors loads and verifies golden vectors at
 // internal/proofs/testdata/<domain>_vectors.json.
 //
@@ -501,14 +526,54 @@ func CheckOrUpdateVectorsAt(t testing.TB, client *OracleClient, path, domain str
 			t.Fatalf("marshal golden vector file %q: %v", path, err)
 		}
 		encoded = append(encoded, '\n')
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatalf("mkdir for golden vector file %q: %v", path, err)
+		if len(encoded) > MaxGoldenVectorFileSize {
+			t.Fatalf("regenerated golden vector file %q size %d exceeds %d byte cap", path, len(encoded), MaxGoldenVectorFileSize)
 		}
-		if err := os.WriteFile(path, encoded, 0o644); err != nil {
+		if err := writeFileAtomic(path, encoded, 0o644); err != nil {
 			t.Fatalf("write golden vector file %q: %v", path, err)
 		}
 		return updated
 	}
+
+	return loadAndVerifyVectorsAt(t, client, path, domain, seedVectors)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".vectors-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func loadAndVerifyVectorsAt(t testing.TB, client *OracleClient, path, domain string, seedVectors []GoldenVector) []GoldenVector {
+	t.Helper()
 
 	raw, err := os.ReadFile(path)
 	if err != nil {

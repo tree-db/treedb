@@ -28449,6 +28449,51 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 	db.checkpointFlushPreemptActive.Add(1)
 	db.checkpointFlushPreemptRequests.Add(1)
 	defer addAtomicInt64FloorZero(&db.checkpointFlushPreemptActive, -1)
+	// Pre-initialize the 4 MiB fixed-WAL checkpoint successor asynchronously
+	// before waiting on db.flushMu so successor initialization overlaps with
+	// any in-flight background flush and snapshotCommandWALCheckpointCutover
+	// adopts a ready reserve instead of blocking synchronously in
+	// RotateActiveSegment. Skip when another checkpoint is already active and
+	// bound by ctx so a cancelled/expired CheckpointContext never stalls on
+	// the journal mutex.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !db.checkpointing.Load() && db.externalCommandWAL && db.loadCommandWALCheckpointCutoverHook() != nil && !durabilitycut.Enabled() {
+		if prewarm, ok := db.backend.(interface {
+			PrepareFixedWALCheckpointReserve() error
+		}); ok {
+			runPrewarm := func() error {
+				db.mu.Lock()
+				if db.closing.Load() {
+					db.mu.Unlock()
+					return backenddb.ErrClosed
+				}
+				db.wg.Add(1)
+				db.mu.Unlock()
+				defer db.wg.Done()
+				return prewarm.PrepareFixedWALCheckpointReserve()
+			}
+			if ctx.Done() == nil {
+				if err := runPrewarm(); err != nil {
+					return err
+				}
+			} else {
+				prewarmErrCh := make(chan error, 1)
+				go func() {
+					prewarmErrCh <- runPrewarm()
+				}()
+				select {
+				case err := <-prewarmErrCh:
+					if err != nil {
+						return err
+					}
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+	}
 	barrierWaitStart := time.Now()
 	flushMuWaitStart := barrierWaitStart
 	if err := lockCheckpointMutexContext(ctx, &db.flushMu); err != nil {

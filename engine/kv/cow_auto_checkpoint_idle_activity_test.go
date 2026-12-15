@@ -2,6 +2,7 @@ package kv
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -58,9 +59,32 @@ func TestCOWAutoCheckpointIdleActualActivity(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Forced value pointers contribute little command-WAL pressure.
-				// Large keys supply >1 MiB in one actual public publication.
+				// Large incompressible keys supply [1 MiB, 2 MiB) of compressed
+				// command-WAL pressure in one actual public publication.
+				var prng uint64 = 0x9e3779b97f4a7c15
+				nextWord := func() uint64 {
+					prng += 0x9e3779b97f4a7c15
+					z := prng
+					z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+					z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+					return z ^ (z >> 31)
+				}
+				const padLen = 1700
 				for i := 0; i < 700; i++ {
-					key := []byte(fmt.Sprintf("pressure/%04d/%s", i, bytes.Repeat([]byte("k"), 1700)))
+					prefix := fmt.Sprintf("pressure/%04d/", i)
+					key := make([]byte, len(prefix)+padLen)
+					copy(key, prefix)
+					pad := key[len(prefix):]
+					for off := 0; off < len(pad); off += 8 {
+						w := nextWord()
+						if off+8 <= len(pad) {
+							binary.LittleEndian.PutUint64(pad[off:], w)
+						} else {
+							var tail [8]byte
+							binary.LittleEndian.PutUint64(tail[:], w)
+							copy(pad[off:], tail[:])
+						}
+					}
 					if err := batch.Set(key, []byte("persistent-pointer-value")); err != nil {
 						t.Fatal(err)
 					}

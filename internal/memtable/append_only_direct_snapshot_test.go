@@ -20,6 +20,11 @@ func TestBuildSortedLatestSnapshotAvoidsIndexBufAllocation(t *testing.T) {
 		m.mu.Unlock()
 		t.Fatalf("expected fresh memtable indexBuf cap=0, got %d", cap(m.indexBuf))
 	}
+	m.rebuildLatestIndexLocked()
+	if len(m.sortedRuns) != 0 {
+		m.mu.Unlock()
+		t.Fatalf("expected sortedRuns cleared before direct-sort test, got %d", len(m.sortedRuns))
+	}
 	snap := m.buildSortedLatestSnapshotLocked()
 	indexBufCap := cap(m.indexBuf)
 	view := m.dataViewLocked()

@@ -562,13 +562,41 @@ func buildColumnarPreFilterSpec(
 	if columnarPreFilterForceDisable.Load() || len(scanCols) <= 1 || len(fastFilter) == 0 || !isInfallibleTopNExpr(filterExpr) {
 		return nil
 	}
-	slots := make([]int, 0, len(fastFilter))
 	for i := range fastFilter {
-		s := fastFilter[i].slotIdx
-		if s < 0 || s >= len(scanCols) {
+		if fastFilter[i].slotIdx < 0 || fastFilter[i].slotIdx >= len(scanCols) {
 			return nil
 		}
-		slots = append(slots, s)
+	}
+
+	// When fastFilter combines cheap non-LIKE predicate(s) with expensive dict
+	// LIKE/NOT LIKE predicate(s) on *other* columns, omit those other-column
+	// LIKE predicates from PREWHERE so granules with 0 cheap matches skip
+	// decoding the LIKE columns completely, and surviving granules can evaluate
+	// dict LIKE lazily on surviving rows. Keep any LIKE predicate whose column
+	// is already decoded by a cheap predicate so PREWHERE still prunes payload
+	// columns (e.g. `SearchPhrase <> '' AND SearchPhrase LIKE '%x%'`).
+	preSource := fastFilter
+	if !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter) {
+		cheapCols := make(map[string]struct{}, len(fastFilter))
+		for i := range fastFilter {
+			if !isExpensiveDictLikePred(&fastFilter[i]) {
+				cheapCols[scanCols[fastFilter[i].slotIdx]] = struct{}{}
+			}
+		}
+		kept := make([]columnarFastPred, 0, len(fastFilter))
+		for i := range fastFilter {
+			if !isExpensiveDictLikePred(&fastFilter[i]) {
+				kept = append(kept, fastFilter[i])
+			} else if _, sameCol := cheapCols[scanCols[fastFilter[i].slotIdx]]; sameCol {
+				kept = append(kept, fastFilter[i])
+			}
+		}
+		preSource = kept
+	}
+
+	slots := make([]int, 0, len(preSource))
+	for i := range preSource {
+		slots = append(slots, preSource[i].slotIdx)
 	}
 	sort.Ints(slots)
 
@@ -595,10 +623,10 @@ func buildColumnarPreFilterSpec(
 		return nil
 	}
 
-	prePreds := make([]columnarFastPred, len(fastFilter))
-	for i := range fastFilter {
-		prePreds[i] = fastFilter[i]
-		prePreds[i].slotIdx = colToPreIdx[scanCols[fastFilter[i].slotIdx]]
+	prePreds := make([]columnarFastPred, len(preSource))
+	for i := range preSource {
+		prePreds[i] = preSource[i]
+		prePreds[i].slotIdx = colToPreIdx[scanCols[preSource[i].slotIdx]]
 	}
 	if workers < 1 {
 		workers = 1

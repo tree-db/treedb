@@ -3635,6 +3635,7 @@ func acquireMKPhase1Worker(numCols, numKeys, aggStride int) *mkPhase1Worker {
 	ws.lutScratch = ws.lutScratch[:0]
 	ws.keyScratch = ws.keyScratch[:0]
 	ws.partLUTs = columnarPartLUTCache{}
+	ws.lazyLike.reset()
 	return ws
 }
 
@@ -3648,6 +3649,7 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 		ws.keyScratch = make([]byte, 0, 512)
 	}
 	ws.partLUTs = columnarPartLUTCache{}
+	ws.lazyLike.release()
 	mkPhase1WorkerPool.Put(ws)
 }
 
@@ -3693,6 +3695,7 @@ type mkPhase1Worker struct {
 	selRows       []int
 	lutScratch    []uint8
 	partLUTs      columnarPartLUTCache
+	lazyLike      columnarLazyDictLikeCache
 	strCols       []mkBatchStrCol
 	caseConjNN    [][]bool
 	boundKeys     []mkBoundKey
@@ -3716,10 +3719,25 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	zonePreds := cp.extractColumnarZonePredicates()
 	var fastFilter []columnarFastPred
 	var hasFastFilter bool
+	var useLazyDictLike bool
 	if cp.filterExpr != nil {
 		fastFilter, hasFastFilter = compileColumnarFastFilter(cp.filterExpr)
 		if !hasFastFilter {
 			return nil, false, nil
+		}
+		useLazyDictLike = !lazyDictLikeForceDisable.Load() && fastFilterHasCheapAndExpensiveDictLike(fastFilter)
+		if useLazyDictLike && len(zonePreds) > 0 {
+			// Drop substring ColumnZoneOpLike from zonePreds when lazy 3-state
+			// dict-LIKE is active: otherwise evalStringColumnZonePredicate would
+			// eagerly scan 100% of huge URL/Title dictionaries with matchSimpleLike
+			// before cheap-predicate PREWHERE and lazy dict-LIKE even run.
+			filteredZone := make([]collections.ColumnZonePredicate, 0, len(zonePreds))
+			for _, zp := range zonePreds {
+				if zp.Op != collections.ColumnZoneOpLike {
+					filteredZone = append(filteredZone, zp)
+				}
+			}
+			zonePreds = filteredZone
 		}
 		bindColumnarFastPredsToZone(fastFilter, cp.columnarFields, zonePreds)
 	}
@@ -3825,7 +3843,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	populateHashes := plan.hasStrColKey
-	if populateHashes && preFilter != nil {
+	if populateHashes && (preFilter != nil || useLazyDictLike) {
 		// PreFilterColumns carries filter-only dict columns (e.g. URL/Title for
 		// LIKE '%needle%'). PopulateDictHashes hashes every dict column decoded
 		// during pre-filtering (even on 0-hit parts), so skip it when a dict
@@ -3896,11 +3914,16 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				}
 			} else {
 				var ok bool
-				if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
+				if useLazyDictLike {
+					matched, ok = ws.lazyLike.evalFilter(batch, fastFilter, ws.selRows[:0], semantics)
+					if ok {
+						useMatched = true
+					}
+				} else if luts, order, cached := preFilter.consumeCachedActiveLUTs(workerID, batch); cached {
 					matched = evalColumnarDictFilterMaskWithLUTs(batch, fastFilter, luts, order, ws.selRows[:0])
 					useMatched = true
 					ok = true
-				} else if useZeroCopyGranules && fastFilterHasDictPred(fastFilter) {
+				} else if (useZeroCopyGranules || usePreFilterGranule) && fastFilterHasDictPred(fastFilter) {
 					luts, order, allTrue, impossible, valid := ws.partLUTs.evalActiveLUTs(batch, fastFilter, semantics)
 					if valid {
 						if allTrue {

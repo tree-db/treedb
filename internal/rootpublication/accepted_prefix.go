@@ -1002,6 +1002,15 @@ func (cut AcceptedCut) Range(visit func(AcceptedDescriptor, AcceptedReceipt) err
 		return ErrAcceptedReceipt
 	}
 	p := &cut.owner.accepted
+	if cut.start >= cut.count {
+		p.mu.Lock()
+		valid := p.activeCut != 0 && p.activeCut == cut.nonce && p.cutCount == cut.count && p.cutThrough == cut.through && sameLogicalRootSet(p.cutRootSet, cut.rootSet)
+		p.mu.Unlock()
+		if !valid {
+			return ErrAcceptedReceipt
+		}
+		return nil
+	}
 	for i := cut.start; i < cut.count; i++ {
 		p.mu.Lock()
 		if p.activeCut == 0 || p.activeCut != cut.nonce || p.cutCount != cut.count || p.cutThrough != cut.through || !sameLogicalRootSet(p.cutRootSet, cut.rootSet) {

@@ -34,24 +34,28 @@ type cowInitialFrontiers struct {
 }
 
 type cowTraceOp struct {
-	Op            string `json:"op"`
-	Maintenance   bool   `json:"maintenance,omitempty"`
-	TicketNonce   uint64 `json:"ticket_nonce,omitempty"`
-	FirstLSN      uint64 `json:"first_lsn,omitempty"`
-	LastLSN       uint64 `json:"last_lsn,omitempty"`
-	AppendErr     bool   `json:"append_err,omitempty"`
-	Stable        bool   `json:"stable,omitempty"`
-	Seq           uint64 `json:"seq,omitempty"`
-	RootNeutral   bool   `json:"root_neutral,omitempty"`
-	CustodyID     uint64 `json:"custody_id,omitempty"`
-	ReleaseFail   bool   `json:"release_fail,omitempty"`
-	LSN           uint64 `json:"lsn,omitempty"`
-	ThroughV      uint64 `json:"through_v,omitempty"`
-	ThroughC      uint64 `json:"through_c,omitempty"`
-	CutNonce      uint64 `json:"cut_nonce,omitempty"`
-	SealSeq       uint64 `json:"seal_seq,omitempty"`
-	AlreadySealed bool   `json:"already_sealed,omitempty"`
+	Op                string  `json:"op"`
+	Maintenance       bool    `json:"maintenance,omitempty"`
+	TicketNonce       uint64  `json:"ticket_nonce,omitempty"`
+	FirstLSN          uint64  `json:"first_lsn,omitempty"`
+	LastLSN           uint64  `json:"last_lsn,omitempty"`
+	AppendErr         bool    `json:"append_err,omitempty"`
+	Stable            bool    `json:"stable,omitempty"`
+	Seq               uint64  `json:"seq,omitempty"`
+	RootNeutral       bool    `json:"root_neutral,omitempty"`
+	CustodyID         uint64  `json:"custody_id,omitempty"`
+	ReleaseFail       bool    `json:"release_fail,omitempty"`
+	LSN               uint64  `json:"lsn,omitempty"`
+	ThroughV          uint64  `json:"through_v,omitempty"`
+	ThroughC          uint64  `json:"through_c,omitempty"`
+	CutNonce          uint64  `json:"cut_nonce,omitempty"`
+	SealSeq           uint64  `json:"seal_seq,omitempty"`
+	AlreadySealed     bool    `json:"already_sealed,omitempty"`
+	ReceiptThroughSeq *uint64 `json:"receipt_through_seq,omitempty"`
+	ReceiptThroughLSN *uint64 `json:"receipt_through_lsn,omitempty"`
 }
+
+func uint64Ptr(v uint64) *uint64 { return &v }
 
 type cowTraceInput struct {
 	Capacity int                 `json:"capacity"`
@@ -60,15 +64,16 @@ type cowTraceInput struct {
 }
 
 type cowStepObs struct {
-	Err      string   `json:"err"`
-	V        uint64   `json:"v"`
-	C        uint64   `json:"c"`
-	W        uint64   `json:"w"`
-	SSeq     uint64   `json:"s_seq"`
-	SLSN     uint64   `json:"s_lsn"`
-	Pending  int      `json:"pending"`
-	Poisoned bool     `json:"poisoned"`
-	Released []uint64 `json:"released"`
+	Err              string   `json:"err"`
+	V                uint64   `json:"v"`
+	C                uint64   `json:"c"`
+	W                uint64   `json:"w"`
+	SSeq             uint64   `json:"s_seq"`
+	SLSN             uint64   `json:"s_lsn"`
+	Pending          int      `json:"pending"`
+	Poisoned         bool     `json:"poisoned"`
+	ActiveCutPresent bool     `json:"active_cut_present"`
+	Released         []uint64 `json:"released"`
 }
 
 type cowTraceOutput struct {
@@ -214,12 +219,19 @@ func runGoAcceptedTrace(input cowTraceInput, mutation cowMutationMode) (cowTrace
 			if !ok {
 				cut = AcceptedCut{owner: c, nonce: op.CutNonce}
 			}
+			receiptThrough := cut.through
+			if op.ReceiptThroughSeq != nil {
+				receiptThrough.LogicalSequence = *op.ReceiptThroughSeq
+			}
+			if op.ReceiptThroughLSN != nil {
+				receiptThrough.CanonicalLSN = *op.ReceiptThroughLSN
+			}
 			seal := PhysicalSealReceipt{
 				coordinator:  c,
 				sequence:     op.SealSeq,
 				logicalOwner: c,
 				cutNonce:     cut.nonce,
-				through:      cut.through,
+				through:      receiptThrough,
 			}
 			c.mu.Lock()
 			if op.AlreadySealed {
@@ -251,18 +263,22 @@ func runGoAcceptedTrace(input cowTraceInput, mutation cowMutationMode) (cowTrace
 		}
 
 		f := c.LogicalFrontiers()
+		c.accepted.mu.Lock()
+		activeCutPresent := c.accepted.activeCut != 0
+		c.accepted.mu.Unlock()
 		relCopy := make([]uint64, len(stepReleased))
 		copy(relCopy, stepReleased)
 		out.Steps = append(out.Steps, cowStepObs{
-			Err:      classifyAcceptedErr(stepErr),
-			V:        f.V,
-			C:        f.C,
-			W:        f.W,
-			SSeq:     f.S.LogicalSequence,
-			SLSN:     f.S.CanonicalLSN,
-			Pending:  c.AcceptedPendingCount(),
-			Poisoned: c.AcceptedError() != nil,
-			Released: relCopy,
+			Err:              classifyAcceptedErr(stepErr),
+			V:                f.V,
+			C:                f.C,
+			W:                f.W,
+			SSeq:             f.S.LogicalSequence,
+			SLSN:             f.S.CanonicalLSN,
+			Pending:          c.AcceptedPendingCount(),
+			Poisoned:         c.AcceptedError() != nil,
+			ActiveCutPresent: activeCutPresent,
+			Released:         relCopy,
 		})
 	}
 
@@ -706,6 +722,22 @@ func cowBoundaryTraces() []struct {
 				},
 			},
 		},
+		{
+			Name: "mismatched_receipt_through_rejected_then_matching_completes",
+			Input: cowTraceInput{
+				Capacity: 2,
+				Ops: []cowTraceOp{
+					{Op: "reserve", Maintenance: false},
+					{Op: "record_assigned", TicketNonce: 1, FirstLSN: 1, LastLSN: 1},
+					{Op: "install", TicketNonce: 1, Seq: 1, CustodyID: 91},
+					{Op: "capture_cut", ThroughV: 1, ThroughC: 1},
+					{Op: "complete_handoff", CutNonce: 1, SealSeq: 1, AlreadySealed: true, ReceiptThroughSeq: uint64Ptr(0), ReceiptThroughLSN: uint64Ptr(1)},
+					{Op: "complete_handoff", CutNonce: 1, SealSeq: 1, AlreadySealed: true, ReceiptThroughSeq: uint64Ptr(1), ReceiptThroughLSN: uint64Ptr(2)},
+					{Op: "complete_handoff", CutNonce: 1, SealSeq: 1, AlreadySealed: true},
+					{Op: "close"},
+				},
+			},
+		},
 	}
 }
 
@@ -885,12 +917,17 @@ func generateRandomCowTrace(rng *rand.Rand, maxOps int) cowTraceInput {
 			} else {
 				sealSeq++
 			}
-			in.Ops = append(in.Ops, cowTraceOp{
+			op := cowTraceOp{
 				Op:            "complete_handoff",
 				CutNonce:      cn,
 				SealSeq:       sSeq,
 				AlreadySealed: rng.Intn(3) == 0,
-			})
+			}
+			if rng.Intn(8) == 0 {
+				op.ReceiptThroughSeq = uint64Ptr(uint64(rng.Intn(int(curV) + 2)))
+				op.ReceiptThroughLSN = uint64Ptr(uint64(rng.Intn(int(curC) + 2)))
+			}
+			in.Ops = append(in.Ops, op)
 
 		case pick < 88: // abandon_cut
 			cn := uint64(1)
@@ -982,6 +1019,12 @@ func TestAcceptedPrefixLeanDifferential(t *testing.T) {
 		tr := generateRandomCowTrace(rng, 40)
 		assertTraceMatchesLean(t, client, fmt.Sprintf("random_%05d", i), tr)
 	}
+
+	// 4. Verify Lean oracle rejects out-of-range coordinates, invalid capacity,
+	// and invalid initial frontiers with specific error messages.
+	t.Run("oracle_validation", func(t *testing.T) {
+		assertLeanOracleInputValidation(t, client)
+	})
 }
 
 func TestAcceptedPrefixLeanMutationNegativeControls(t *testing.T) {
@@ -1143,28 +1186,155 @@ func TestAcceptedCutZeroNonceRejected(t *testing.T) {
 	}
 }
 
+func TestAcceptedCutEmptyRangeRejectsAbandonedCut(t *testing.T) {
+	c := &Coordinator{}
+	if err := c.ConfigureAcceptedPrefix(2, LogicalFrontiers{}); err != nil {
+		t.Fatalf("ConfigureAcceptedPrefix: %v", err)
+	}
+	defer func() { _ = c.CloseAccepted() }()
+
+	roots := LogicalRootSet{Raw: 1, Semantic: 1}
+	cut1, err := c.CaptureAcceptedCut(SealedPrefix{}, roots)
+	if err != nil {
+		t.Fatalf("CaptureAcceptedCut(1): %v", err)
+	}
+
+	visits := 0
+	if err := cut1.Range(func(AcceptedDescriptor, AcceptedReceipt) error {
+		visits++
+		return nil
+	}); err != nil {
+		t.Fatalf("active empty cut1.Range = %v, want nil", err)
+	}
+	if visits != 0 {
+		t.Fatalf("active empty cut1.Range invoked visitor %d times, want 0", visits)
+	}
+
+	if err := cut1.Abandon(); err != nil {
+		t.Fatalf("cut1.Abandon: %v", err)
+	}
+	if err := cut1.Range(func(AcceptedDescriptor, AcceptedReceipt) error {
+		visits++
+		return nil
+	}); !errors.Is(err, ErrAcceptedReceipt) {
+		t.Fatalf("abandoned empty cut1.Range = %v, want ErrAcceptedReceipt", err)
+	}
+	if visits != 0 {
+		t.Fatalf("abandoned empty cut1.Range invoked visitor %d times, want 0", visits)
+	}
+
+	// Capture a second empty cut; old abandoned cut1 must still be rejected while cut2 succeeds.
+	cut2, err := c.CaptureAcceptedCut(SealedPrefix{}, roots)
+	if err != nil {
+		t.Fatalf("CaptureAcceptedCut(2): %v", err)
+	}
+	if err := cut1.Range(func(AcceptedDescriptor, AcceptedReceipt) error {
+		visits++
+		return nil
+	}); !errors.Is(err, ErrAcceptedReceipt) {
+		t.Fatalf("stale empty cut1.Range while cut2 active = %v, want ErrAcceptedReceipt", err)
+	}
+	if err := cut2.Range(func(AcceptedDescriptor, AcceptedReceipt) error {
+		visits++
+		return nil
+	}); err != nil {
+		t.Fatalf("active empty cut2.Range = %v, want nil", err)
+	}
+	if visits != 0 {
+		t.Fatalf("empty cut Range invoked visitor %d times, want 0", visits)
+	}
+}
+
+func assertLeanOracleInputValidation(t *testing.T, client *proofs.OracleClient) {
+	t.Helper()
+
+	rawCases := []struct {
+		name    string
+		payload string
+		wantErr string
+	}{
+		{
+			name:    "initial_v_exceeds_uint64",
+			payload: `{"capacity":1,"initial":{"v":18446744073709551616,"c":0,"w":0,"s_seq":0,"s_lsn":0},"ops":[]}`,
+			wantErr: "exceeds uint64 max",
+		},
+		{
+			name:    "op_seq_exceeds_uint64",
+			payload: `{"capacity":1,"ops":[{"op":"install","ticket_nonce":1,"seq":18446744073709551616}]}`,
+			wantErr: "exceeds uint64 max",
+		},
+		{
+			name:    "op_receipt_through_seq_exceeds_uint64",
+			payload: `{"capacity":1,"ops":[{"op":"complete_handoff","cut_nonce":1,"seal_seq":1,"receipt_through_seq":18446744073709551616}]}`,
+			wantErr: "exceeds uint64 max",
+		},
+		{
+			name:    "initial_negative_coord",
+			payload: `{"capacity":1,"initial":{"v":-1},"ops":[]}`,
+			wantErr: "must be a non-negative integer",
+		},
+		{
+			name:    "initial_wrong_type",
+			payload: `{"capacity":1,"initial":{"v":"1"},"ops":[]}`,
+			wantErr: "must be a non-negative integer",
+		},
+		{
+			name:    "op_wrong_bool_type",
+			payload: `{"capacity":1,"ops":[{"op":"reserve","maintenance":"yes"}]}`,
+			wantErr: "must be a boolean",
+		},
+		{
+			name:    "capacity_zero",
+			payload: `{"capacity":0,"ops":[]}`,
+			wantErr: "capacity must be > 0",
+		},
+		{
+			name:    "capacity_exceeds_max",
+			payload: `{"capacity":1000000,"ops":[]}`,
+			wantErr: "capacity exceeds maximum (4096)",
+		},
+	}
+
+	for _, tc := range rawCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := client.CallRaw(cowPrefixDomain, cowPrefixOp, json.RawMessage(tc.payload))
+			if err == nil {
+				t.Fatalf("Lean oracle unexpectedly accepted %s payload: %s", tc.name, tc.payload)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Lean oracle error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestAcceptedPrefixInitialFrontiersValidation(t *testing.T) {
 	client := proofs.OpenOracle(t)
 
 	invalidCases := []struct {
 		name    string
 		initial cowInitialFrontiers
+		wantErr string
 	}{
 		{
 			name:    "s_seq_gt_v",
 			initial: cowInitialFrontiers{V: 2, C: 2, W: 0, SSeq: 3, SLSN: 0},
+			wantErr: "s_seq > v",
 		},
 		{
 			name:    "s_lsn_gt_c",
 			initial: cowInitialFrontiers{V: 2, C: 2, W: 0, SSeq: 0, SLSN: 3},
+			wantErr: "s_lsn > c",
 		},
 		{
 			name:    "s_seq_gt_omitted_v",
 			initial: cowInitialFrontiers{SSeq: 1},
+			wantErr: "s_seq > v",
 		},
 		{
 			name:    "s_lsn_gt_omitted_c",
 			initial: cowInitialFrontiers{SLSN: 1},
+			wantErr: "s_lsn > c",
 		},
 	}
 
@@ -1192,6 +1362,9 @@ func TestAcceptedPrefixInitialFrontiersValidation(t *testing.T) {
 				if leanErr == nil {
 					t.Fatalf("Lean oracle unexpectedly accepted invalid initial frontiers %+v", tc.initial)
 				}
+				if !strings.Contains(leanErr.Error(), tc.wantErr) {
+					t.Fatalf("Lean oracle error = %q, want substring %q", leanErr.Error(), tc.wantErr)
+				}
 			}
 		})
 	}
@@ -1216,13 +1389,47 @@ func TestAcceptedPrefixInitialFrontiersValidation(t *testing.T) {
 			if stepIdx, eq := compareTraces(goOut, leanOut); !eq {
 				t.Fatalf("Go vs Lean diverged on w > c trace at step %d", stepIdx)
 			}
-			// Omitted `initial` object defaults all fields to 0.
+			// Omitted `initial` object defaults all fields to 0 and matches Go step-for-step.
+			defaultIn := cowTraceInput{
+				Capacity: 1,
+				Ops:      []cowTraceOp{{Op: "drain_sealed"}},
+			}
+			goDefaultOut, err := runGoAcceptedTrace(defaultIn, cowMutationNone)
+			if err != nil {
+				t.Fatalf("Go rejected default initial frontiers: %v", err)
+			}
 			rawPayload := json.RawMessage(`{"capacity":1,"ops":[{"op":"drain_sealed"}]}`)
-			if _, err := client.CallRaw(cowPrefixDomain, cowPrefixOp, rawPayload); err != nil {
+			rawResp, err := client.CallRaw(cowPrefixDomain, cowPrefixOp, rawPayload)
+			if err != nil {
 				t.Fatalf("Lean rejected omitted initial object: %v", err)
+			}
+			var leanDefaultOut cowTraceOutput
+			if err := json.Unmarshal(rawResp, &leanDefaultOut); err != nil {
+				t.Fatalf("decode omitted-initial Lean output: %v", err)
+			}
+			for i := range leanDefaultOut.Steps {
+				if leanDefaultOut.Steps[i].Released == nil {
+					leanDefaultOut.Steps[i].Released = []uint64{}
+				}
+			}
+			if stepIdx, eq := compareTraces(goDefaultOut, leanDefaultOut); !eq {
+				t.Fatalf("omitted-initial Go vs Lean diverged at step %d (go=%+v lean=%+v)", stepIdx, goDefaultOut, leanDefaultOut)
+			}
+			if len(leanDefaultOut.Steps) != 1 {
+				t.Fatalf("omitted-initial steps = %d, want 1", len(leanDefaultOut.Steps))
+			}
+			s := leanDefaultOut.Steps[0]
+			if s.V != 0 || s.C != 0 || s.W != 0 || s.SSeq != 0 || s.SLSN != 0 || s.ActiveCutPresent {
+				t.Fatalf("omitted-initial returned non-zero frontiers/cut: %+v", s)
 			}
 		}
 	})
+
+	if client != nil {
+		t.Run("oracle_input_bounds", func(t *testing.T) {
+			assertLeanOracleInputValidation(t, client)
+		})
+	}
 }
 
 func TestAcceptedPrefixSequenceExhaustionAtMaxUint64(t *testing.T) {

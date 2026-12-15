@@ -249,6 +249,7 @@ inductive AcceptedOp where
   | observeStableWAL (lsn : Nat)
   | captureCut (throughV throughC : Nat)
   | completeHandoff (cutNonce sealSeq : Nat) (alreadySealed : Bool)
+      (receiptThroughSeq receiptThroughLSN : Option Nat := none)
   | abandonCut (cutNonce : Nat)
   | observePhysicalSeal (sealSeq : Nat)
   | drainSealed
@@ -613,14 +614,18 @@ def stepAcceptedPrefix (s : AcceptedPrefixModel) : AcceptedOp → AcceptedStepRe
               activeCut := some cutInfo }
             { state := s', err := .ok, released := [] }
 
-  | .completeHandoff cutNonce sealSeq alreadySealed =>
+  | .completeHandoff cutNonce sealSeq alreadySealed receiptThroughSeq receiptThroughLSN =>
     if sealSeq == 0 then
       { state := s, err := .receipt, released := [] }
     else
       match s.activeCut with
       | none => { state := s, err := .receipt, released := [] }
       | some cut =>
-        if cut.nonce != cutNonce then
+        let expectedThrough : SealedPrefix := {
+          logicalSequence := receiptThroughSeq.getD cut.through.logicalSequence
+          canonicalLSN := receiptThroughLSN.getD cut.through.canonicalLSN
+        }
+        if cut.nonce != cutNonce || expectedThrough != cut.through then
           { state := s, err := .receipt, released := [] }
         else
           match handoffSlice s.order sealSeq cut.start (cut.count - cut.start) s.entries with
@@ -846,7 +851,7 @@ private theorem stepAcceptedPrefix_preserves_retiredOnlySealed
       · cases scanCutPrefix s.entries _ s.order 0 0 s.frontiers.sealed with
         | none => exact h
         | some _ => dsimp only; split <;> exact h
-  | completeHandoff cn ss asld =>
+  | completeHandoff cn ss asld _ _ =>
     simp only [stepAcceptedPrefix]
     split
     · exact h
@@ -1004,7 +1009,7 @@ private theorem stepAcceptedPrefix_when_poisoned (s : AcceptedPrefixModel) (op :
   | observeStableWAL lsn =>
     simp only [stepAcceptedPrefix]; split <;> exact ⟨hP, rfl⟩
   | captureCut _ _ => simp [stepAcceptedPrefix, hPeq]
-  | completeHandoff cn ss asld =>
+  | completeHandoff cn ss asld _ _ =>
     simp only [stepAcceptedPrefix]
     split
     · exact ⟨hP, rfl⟩
@@ -1748,7 +1753,7 @@ private theorem stepAcceptedPrefix_preserves_custodyInv
                   · exact h.2.2.2 (getEntry s.entries (s.order.getD (res.1 - 1) 0)) hMem hUn
                   · rw [hDef])
             · exact h
-  | completeHandoff cn ss asld =>
+  | completeHandoff cn ss asld _ _ =>
     simp only [stepAcceptedPrefix]
     split
     · exact h
@@ -2300,7 +2305,7 @@ private theorem stepAcceptedPrefix_preserves_frontiersInv
                   · exact h.2.2 (getEntry s.entries (s.order.getD (res.1 - 1) 0)) hMem hHO
                   · rw [hDef] at hHO; exact absurd hHO Bool.false_ne_true)
             · exact h
-  | completeHandoff cn ss asld =>
+  | completeHandoff cn ss asld _ _ =>
     simp only [stepAcceptedPrefix]
     split
     · exact h
@@ -2380,44 +2385,85 @@ theorem accepted_trace_frontiers_well_formed
 
 /-! ### Oracle JSON Codec & Handler (`domain = "cow_prefix"`, `op = "run_trace"`) -/
 
+private def maxUInt64Nat : Nat := (1 <<< 64) - 1
+
+/-- Upper bound on oracle trace `capacity` to prevent unbounded slot-list
+    allocation (`List.replicate (capacity + 1)`) from untrusted JSON inputs. -/
+private def maxOracleCapacity : Nat := 4096
+
+private def parseOptUInt64 (j : OracleJSON.Json) (k : String) : Except String (Option Nat) :=
+  match j.getObjVal? k with
+  | none => .ok none
+  | some .null => .ok none
+  | some v =>
+    match v.getNat? with
+    | none => .error s!"field '{k}' must be a non-negative integer"
+    | some n =>
+      if n > maxUInt64Nat then
+        .error s!"field '{k}' exceeds uint64 max ({maxUInt64Nat})"
+      else
+        .ok (some n)
+
+private def parseUInt64Def (j : OracleJSON.Json) (k : String) (d : Nat := 0) : Except String Nat :=
+  match parseOptUInt64 j k with
+  | .error e => .error e
+  | .ok (some n) => .ok n
+  | .ok none => .ok d
+
+private def parseBoolDef (j : OracleJSON.Json) (k : String) (d : Bool := false) : Except String Bool :=
+  match j.getObjVal? k with
+  | none => .ok d
+  | some .null => .ok d
+  | some v =>
+    match v.getBool? with
+    | some b => .ok b
+    | none => .error s!"field '{k}' must be a boolean"
+
 private def parseOp (j : OracleJSON.Json) : Except String AcceptedOp := do
   let opName ← match j.getObjVal? "op" >>= OracleJSON.Json.getStr? with
     | some s => .ok s
     | none => .error "missing 'op' string"
-  let getNatDef (k : String) (d : Nat := 0) : Nat :=
-    match j.getObjVal? k >>= OracleJSON.Json.getNat? with
-    | some n => n
-    | none => d
-  let getBoolDef (k : String) (d : Bool := false) : Bool :=
-    match j.getObjVal? k >>= OracleJSON.Json.getBool? with
-    | some b => b
-    | none => d
   match opName with
-  | "reserve" => .ok (.reserve (getBoolDef "maintenance"))
-  | "cancel" => .ok (.cancel (getNatDef "ticket_nonce"))
+  | "reserve" =>
+    let maint ← parseBoolDef j "maintenance"
+    .ok (.reserve maint)
+  | "cancel" =>
+    let tn ← parseUInt64Def j "ticket_nonce"
+    .ok (.cancel tn)
   | "record_assigned" =>
-    .ok (.recordAssigned
-      (getNatDef "ticket_nonce")
-      (getNatDef "first_lsn")
-      (getNatDef "last_lsn")
-      (getBoolDef "append_err")
-      (getBoolDef "stable"))
+    let tn ← parseUInt64Def j "ticket_nonce"
+    let firstLSN ← parseUInt64Def j "first_lsn"
+    let lastLSN ← parseUInt64Def j "last_lsn"
+    let appendErr ← parseBoolDef j "append_err"
+    let stable ← parseBoolDef j "stable"
+    .ok (.recordAssigned tn firstLSN lastLSN appendErr stable)
   | "install" =>
-    .ok (.install
-      (getNatDef "ticket_nonce")
-      (getNatDef "seq")
-      (getBoolDef "root_neutral")
-      (getNatDef "custody_id")
-      (getBoolDef "release_fail"))
-  | "observe_stable_wal" => .ok (.observeStableWAL (getNatDef "lsn"))
-  | "capture_cut" => .ok (.captureCut (getNatDef "through_v") (getNatDef "through_c"))
+    let tn ← parseUInt64Def j "ticket_nonce"
+    let seq ← parseUInt64Def j "seq"
+    let rootNeutral ← parseBoolDef j "root_neutral"
+    let custodyId ← parseUInt64Def j "custody_id"
+    let releaseFail ← parseBoolDef j "release_fail"
+    .ok (.install tn seq rootNeutral custodyId releaseFail)
+  | "observe_stable_wal" =>
+    let lsn ← parseUInt64Def j "lsn"
+    .ok (.observeStableWAL lsn)
+  | "capture_cut" =>
+    let tv ← parseUInt64Def j "through_v"
+    let tc ← parseUInt64Def j "through_c"
+    .ok (.captureCut tv tc)
   | "complete_handoff" =>
-    .ok (.completeHandoff
-      (getNatDef "cut_nonce")
-      (getNatDef "seal_seq")
-      (getBoolDef "already_sealed"))
-  | "abandon_cut" => .ok (.abandonCut (getNatDef "cut_nonce"))
-  | "observe_physical_seal" => .ok (.observePhysicalSeal (getNatDef "seal_seq"))
+    let cn ← parseUInt64Def j "cut_nonce"
+    let ss ← parseUInt64Def j "seal_seq"
+    let asld ← parseBoolDef j "already_sealed"
+    let rtSeq ← parseOptUInt64 j "receipt_through_seq"
+    let rtLSN ← parseOptUInt64 j "receipt_through_lsn"
+    .ok (.completeHandoff cn ss asld rtSeq rtLSN)
+  | "abandon_cut" =>
+    let cn ← parseUInt64Def j "cut_nonce"
+    .ok (.abandonCut cn)
+  | "observe_physical_seal" =>
+    let ss ← parseUInt64Def j "seal_seq"
+    .ok (.observePhysicalSeal ss)
   | "drain_sealed" => .ok .drainSealed
   | "close" => .ok .close
   | other => .error s!"unknown cow_prefix trace op: {other}"
@@ -2433,8 +2479,27 @@ private def encodeStepObs (res : AcceptedStepResult) : OracleJSON.Json :=
     ("s_lsn", .num (Int.ofNat f.sealed.canonicalLSN)),
     ("pending", .num (Int.ofNat res.state.order.length)),
     ("poisoned", .bool res.state.poison.isSome),
+    ("active_cut_present", .bool res.state.activeCut.isSome),
     ("released", .arr (res.released.map (fun cid => .num (Int.ofNat cid))))
   ]
+
+private def validateOracleCapacity (payload : OracleJSON.Json) : Except String Nat :=
+  match payload.getObjVal? "capacity" >>= OracleJSON.Json.getNat? with
+  | none => .error "missing or invalid 'capacity'"
+  | some n =>
+    if n == 0 then
+      .error "capacity must be > 0"
+    else if n > maxOracleCapacity then
+      .error s!"capacity exceeds maximum ({maxOracleCapacity})"
+    else
+      .ok n
+
+private def parseInitialObj (payload : OracleJSON.Json) : Except String OracleJSON.Json :=
+  match payload.getObjVal? "initial" with
+  | none => .ok (.obj [])
+  | some .null => .ok (.obj [])
+  | some j@(.obj _) => .ok j
+  | some _ => .error "'initial' must be an object"
 
 private def validateInitialFrontiers (initial : COWFrontiers) : Except String Unit :=
   if initial.sealed.logicalSequence > initial.visibleLogicalSeq then
@@ -2448,23 +2513,20 @@ def COWFrontiers.handleOracle (op : String) (payload : OracleJSON.Json) :
     Except String OracleJSON.Json := do
   match op with
   | "run_trace" =>
-    let cap ← match payload.getObjVal? "capacity" >>= OracleJSON.Json.getNat? with
-      | some n => if n > 0 then .ok n else .error "capacity must be > 0"
-      | none => .error "missing or invalid 'capacity'"
-    let initObj := match payload.getObjVal? "initial" with
-      | some j => j
-      | none => .obj []
-    let getInitNat (k : String) : Nat :=
-      match initObj.getObjVal? k >>= OracleJSON.Json.getNat? with
-      | some n => n
-      | none => 0
+    let cap ← validateOracleCapacity payload
+    let initObj ← parseInitialObj payload
+    let initV ← parseUInt64Def initObj "v"
+    let initC ← parseUInt64Def initObj "c"
+    let initW ← parseUInt64Def initObj "w"
+    let initSSeq ← parseUInt64Def initObj "s_seq"
+    let initSLSN ← parseUInt64Def initObj "s_lsn"
     let initial : COWFrontiers := {
-      visibleLogicalSeq := getInitNat "v"
-      visibleCommandLSN := getInitNat "c"
-      stableWALCSN := getInitNat "w"
+      visibleLogicalSeq := initV
+      visibleCommandLSN := initC
+      stableWALCSN := initW
       sealed := {
-        logicalSequence := getInitNat "s_seq"
-        canonicalLSN := getInitNat "s_lsn"
+        logicalSequence := initSSeq
+        canonicalLSN := initSLSN
       }
     }
     validateInitialFrontiers initial

@@ -172,3 +172,4 @@ jobs:
         run: |
           export TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle"
           go test -trimpath -v ./internal/proofs/...
+          go test -trimpath -v ./internal/rootpublication -run '^(TestAcceptedPrefixLeanDifferential|TestAcceptedPrefixLeanMutationNegativeControls)$'

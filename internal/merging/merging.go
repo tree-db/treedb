@@ -6,8 +6,8 @@ import (
 	"sync"
 	"unsafe"
 
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 const (
@@ -176,10 +176,14 @@ func (h *iteratorHeap) pop() heapItem {
 	if n == 0 {
 		return heapItem{}
 	}
-	old.Swap(0, n-1)
-	h.down(0, n-1)
-	x := old[n-1]
+	x := old[0]
+	last := old[n-1]
+	old[n-1] = heapItem{}
 	*h = old[:n-1]
+	if n > 1 {
+		(*h)[0] = last
+		h.down(0, n-1)
+	}
 	return x
 }
 
@@ -191,34 +195,55 @@ func (h iteratorHeap) peek() *heapItem {
 }
 
 func (h *iteratorHeap) up(j int) {
-	for {
-		i := (j - 1) / 2 // parent
-		if i == j || !h.Less(j, i) {
+	hh := *h
+	x := hh[j]
+	xKey := x.key
+	xPri := x.priority
+	for j > 0 {
+		i := (j - 1) >> 1
+		p := &hh[i]
+		cmp := bytes.Compare(xKey, p.key)
+		if cmp > 0 || (cmp == 0 && xPri >= p.priority) {
 			break
 		}
-		h.Swap(i, j)
+		hh[j] = *p
 		j = i
 	}
+	hh[j] = x
 }
 
 func (h *iteratorHeap) down(i0, n int) bool {
+	hh := *h
+	x := hh[i0]
+	xKey := x.key
+	xPri := x.priority
 	i := i0
 	for {
 		j1 := 2*i + 1
 		if j1 >= n || j1 < 0 {
 			break
 		}
-		j := j1 // left child
-		if j2 := j1 + 1; j2 < n && h.Less(j2, j1) {
-			j = j2 // right child
+		j := j1
+		best := &hh[j1]
+		if j2 := j1 + 1; j2 < n {
+			right := &hh[j2]
+			if cmp := bytes.Compare(right.key, best.key); cmp < 0 || (cmp == 0 && right.priority < best.priority) {
+				j = j2
+				best = right
+			}
 		}
-		if !h.Less(j, i) {
+		cmp := bytes.Compare(best.key, xKey)
+		if cmp > 0 || (cmp == 0 && best.priority >= xPri) {
 			break
 		}
-		h.Swap(i, j)
+		hh[i] = *best
 		i = j
 	}
-	return i > i0
+	if i != i0 {
+		hh[i] = x
+		return true
+	}
+	return false
 }
 
 // MergingIterator merges multiple sorted iterators.

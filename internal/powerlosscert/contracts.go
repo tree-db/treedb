@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+
+	"treedb.dev/internal/powerlossoracle"
 )
 
 const WitnessContractsSchemaVersion = "treedb-power-loss-witness-contracts/v5"
@@ -62,6 +64,12 @@ func ResolveWitnessContractsForContainers(contracts WitnessContracts, fixedDurab
 		invariant.DependencyGraph = base.DependencyGraph
 		invariant.ExpectedDurableHorizon = base.ExpectedDurableHorizon
 		invariant.ClaimBoundary = base.ClaimBoundary
+		if base.StateComparison == stateComparisonLogicalHorizon && fallback.StateComparison == stateComparisonLogicalHorizon {
+			invariant.ExpectedRecovery.CommitSeq = base.ExpectedRecovery.CommitSeq
+			invariant.State.RootMetaGeneration = base.State.RootMetaGeneration
+			invariant.State.DurableLSN = base.State.DurableLSN
+			invariant.State.CleanupPins = base.State.CleanupPins
+		}
 		if !reflect.DeepEqual(invariant, base) {
 			return WitnessContracts{}, fmt.Errorf("powerlosscert: stream fallback %q changes coverage, provenance, or recovery authority", fallback.ID)
 		}
@@ -200,6 +208,65 @@ func ValidateContinuousContracts(inventory RiskInventory, contracts WitnessContr
 		}
 		if !coverage.Complete {
 			return fmt.Errorf("powerlosscert: continuous witness contracts have incomplete frozen risk coverage: %s", strings.Join(coverage.Gaps, ", "))
+		}
+	}
+	return nil
+}
+
+// approvedAlternativeCounterexampleWitnesses lists retained counterexamples
+// whose continuous certification contract runs a public-reopen wrapper in
+// ./engine/kv while still executing the exact ledger CutID, VariantID, and Seed.
+var approvedAlternativeCounterexampleWitnesses = map[string]struct {
+	Package  string
+	TestName string
+}{
+	"older-meta-live-page-reused": {
+		Package:  "./engine/kv",
+		TestName: "TestPowerLossCertificationRecoverablePageReusePublicReopen",
+	},
+}
+
+// ValidateContinuousCounterexampleBindings verifies that every retained
+// counterexample claimed by contracts executes the exact replay selector
+// (CutID, VariantID, Seed) and owning (Package, TestName) recorded in the
+// committed counterexample ledger (or an explicitly approved public-reopen
+// certification wrapper).
+func ValidateContinuousCounterexampleBindings(contracts WitnessContracts, ledger powerlossoracle.CounterexampleLedger) error {
+	if err := powerlossoracle.ValidateCounterexampleWitnessRegistry(ledger); err != nil {
+		return fmt.Errorf("powerlosscert: counterexample ledger registry: %w", err)
+	}
+	ledgerByID := make(map[string]powerlossoracle.CounterexampleLedgerEntry, len(ledger.Entries))
+	for _, entry := range ledger.Entries {
+		ledgerByID[entry.ID] = entry
+	}
+	claimed := make(map[string]string)
+	for _, runCase := range contracts.Cases {
+		if runCase.CounterexampleID == "" {
+			continue
+		}
+		if prev, dup := claimed[runCase.CounterexampleID]; dup {
+			return fmt.Errorf("powerlosscert: counterexample %q is claimed by both %q and %q", runCase.CounterexampleID, prev, runCase.ID)
+		}
+		claimed[runCase.CounterexampleID] = runCase.ID
+		entry, ok := ledgerByID[runCase.CounterexampleID]
+		if !ok {
+			return fmt.Errorf("powerlosscert: case %q claims unknown counterexample %q absent from ledger", runCase.ID, runCase.CounterexampleID)
+		}
+		if runCase.CutID != entry.Replay.CutID || runCase.VariantID != entry.Replay.VariantID || runCase.Seed != entry.Replay.Seed {
+			return fmt.Errorf("powerlosscert: case %q counterexample %q replay=(%q,%q,%d) does not match ledger=(%q,%q,%d)",
+				runCase.ID, runCase.CounterexampleID,
+				runCase.CutID, runCase.VariantID, runCase.Seed,
+				entry.Replay.CutID, entry.Replay.VariantID, entry.Replay.Seed)
+		}
+		pkgMatches := runCase.Package == entry.Replay.Package && runCase.TestName == entry.Replay.TestName
+		if !pkgMatches {
+			alt, approved := approvedAlternativeCounterexampleWitnesses[runCase.CounterexampleID]
+			if !approved || runCase.Package != alt.Package || runCase.TestName != alt.TestName {
+				return fmt.Errorf("powerlosscert: case %q counterexample %q witness=(%s,%s) does not match ledger=(%s,%s)",
+					runCase.ID, runCase.CounterexampleID,
+					runCase.Package, runCase.TestName,
+					entry.Replay.Package, entry.Replay.TestName)
+			}
 		}
 	}
 	return nil

@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"treedb.dev/internal/powerlossoracle"
 )
 
 func TestCommittedContractsDeclareStreamFallbackRotation(t *testing.T) {
@@ -142,6 +144,17 @@ func TestCommittedWitnessContractsOwnCompleteFrozenInventory(t *testing.T) {
 	if err := ValidateContinuousContracts(inventory, contracts); err != nil {
 		t.Fatal(err)
 	}
+	ledgerData, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_counterexamples.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := powerlossoracle.ParseCounterexampleLedger(ledgerData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateContinuousCounterexampleBindings(contracts, ledger); err != nil {
+		t.Fatal(err)
+	}
 	plan := testRunPlan()
 	plan.Cases = contracts.Cases
 	if err := ValidateRunPlan(inventory, plan); err != nil {
@@ -172,6 +185,51 @@ func TestValidateContinuousContractsRejectsIncompleteCoverageAndPriorSchema(t *t
 	incomplete.Cases[0].NegativeControlID = ""
 	if err := ValidateContinuousContracts(inv, incomplete); err == nil || !strings.Contains(err.Error(), "incomplete frozen risk coverage") {
 		t.Fatalf("ValidateContinuousContracts incomplete coverage err=%v", err)
+	}
+}
+
+func TestValidateContinuousCounterexampleBindingsRejectsSubstitutedSelector(t *testing.T) {
+	contractData, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_witness_contracts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contracts, err := ParseWitnessContracts(contractData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledgerData, err := os.ReadFile(filepath.Join("..", "..", "engine", "kv", "testdata", "power_loss_counterexamples.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := powerlossoracle.ParseCounterexampleLedger(ledgerData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateContinuousCounterexampleBindings(contracts, ledger); err != nil {
+		t.Fatalf("committed contracts failed counterexample binding check: %v", err)
+	}
+
+	// Copy retained-new-meta-outer's VariantID and Seed into retained-new-meta-vlog
+	// while preserving retained-new-meta-vlog's CounterexampleID and coverage labels.
+	mutated := contracts
+	mutated.Cases = cloneContractCases(contracts.Cases)
+	var outerCase *RunCase
+	var vlogIdx = -1
+	for i := range mutated.Cases {
+		if mutated.Cases[i].ID == "retained-new-meta-outer" {
+			outerCase = &mutated.Cases[i]
+		}
+		if mutated.Cases[i].ID == "retained-new-meta-vlog" {
+			vlogIdx = i
+		}
+	}
+	if outerCase == nil || vlogIdx < 0 {
+		t.Fatal("missing retained-new-meta-outer or retained-new-meta-vlog in committed contracts")
+	}
+	mutated.Cases[vlogIdx].VariantID = outerCase.VariantID
+	mutated.Cases[vlogIdx].Seed = outerCase.Seed
+	if err := ValidateContinuousCounterexampleBindings(mutated, ledger); err == nil || !strings.Contains(err.Error(), "does not match ledger") {
+		t.Fatalf("expected substituted counterexample replay selector to be rejected, got err=%v", err)
 	}
 }
 
@@ -248,16 +306,21 @@ func TestResolveWitnessContractsPhysicalPlatforms(t *testing.T) {
 				if !strings.HasSuffix(base.CutID, "/005") || !strings.HasSuffix(stream.Cases[index].CutID, "/001") {
 					t.Fatalf("unexpected physical projection: %s -> %s", base.CutID, stream.Cases[index].CutID)
 				}
+			case "authoritative-resource-closure":
+				if base.ExpectedRecovery.CommitSeq != 17 || stream.Cases[index].ExpectedRecovery.CommitSeq != 16 {
+					t.Fatalf("unexpected authoritative-resource-closure projection: commit_seq %d -> %d", base.ExpectedRecovery.CommitSeq, stream.Cases[index].ExpectedRecovery.CommitSeq)
+				}
 			default:
 				t.Fatalf("unexpected physical projection for %s: %s -> %s", base.ID, base.CutID, stream.Cases[index].CutID)
 			}
 		}
 	}
-	if differences != 2 {
-		t.Fatalf("projected cases=%d want=2", differences)
+	if differences != 3 {
+		t.Fatalf("projected cases=%d want=3", differences)
 	}
 	// Verify APFS split projection (durable=stream, relaxed=fixed):
-	// grouped-rotation-external-closure projects to /002 while empty-sync-rotated-wal stays /005.
+	// grouped-rotation-external-closure projects to /002, authoritative-resource-closure
+	// projects to commit_seq=16, while empty-sync-rotated-wal stays /005.
 	apfs, err := ResolveWitnessContractsForContainers(contracts, false, true)
 	if err != nil {
 		t.Fatal(err)
@@ -271,6 +334,10 @@ func TestResolveWitnessContractsPhysicalPlatforms(t *testing.T) {
 		case "empty-sync-rotated-wal":
 			if !strings.HasSuffix(c.CutID, "/005") {
 				t.Fatalf("APFS relaxed fixed case cut=%q want suffix /005", c.CutID)
+			}
+		case "authoritative-resource-closure":
+			if c.ExpectedRecovery.CommitSeq != 16 {
+				t.Fatalf("APFS durable stream authoritative-resource-closure commit_seq=%d want 16", c.ExpectedRecovery.CommitSeq)
 			}
 		}
 	}

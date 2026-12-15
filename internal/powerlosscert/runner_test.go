@@ -970,5 +970,37 @@ func TestContinuousTimeoutArgAndWALContainerSummaryAndTempCleanupOnFailure(t *te
 				t.Fatalf("failed RunContinuous leaked temp workdir %q", entry.Name())
 			}
 		}
+
+		// Explicitly supplied OutputDir with KeepEvidence=false must also clean up
+		// runner-created subdirs (binaries, evidence, inputs) on failure while
+		// preserving the caller-owned OutputDir and allowing a clean retry.
+		explicitOut := filepath.Join(t.TempDir(), "explicit-out")
+		if err := os.MkdirAll(explicitOut, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, runErr = RunContinuous(ContinuousConfig{
+			RepoRoot:     repoRoot,
+			Subset:       "smoke",
+			OutputDir:    explicitOut,
+			KeepEvidence: false,
+			GoBinary:     fakeGo,
+		})
+		if runErr == nil {
+			t.Fatal("expected RunContinuous with explicit OutputDir to fail with fake go binary")
+		}
+		if _, statErr := os.Stat(explicitOut); statErr != nil {
+			t.Fatalf("caller-owned OutputDir was removed: %v", statErr)
+		}
+		outEntries, readErr := os.ReadDir(explicitOut)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if len(outEntries) != 0 {
+			t.Fatalf("explicit OutputDir with KeepEvidence=false retained %d entries after failure: %v", len(outEntries), outEntries)
+		}
+		// Retry on the same OutputDir must not be rejected by requireEmptyOutputRoot.
+		if err := requireEmptyOutputRoot(explicitOut); err != nil {
+			t.Fatalf("explicit OutputDir not reusable after KeepEvidence=false cleanup: %v", err)
+		}
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/powerlossoracle"
 )
 
 const (
@@ -1399,6 +1400,13 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 	if err != nil {
 		return ContinuousResult{}, fmt.Errorf("powerlosscert: read committed counterexample ledger: %w", err)
 	}
+	ledger, err := powerlossoracle.ParseCounterexampleLedger(ledgerData)
+	if err != nil {
+		return ContinuousResult{}, fmt.Errorf("powerlosscert: parse committed counterexample ledger: %w", err)
+	}
+	if err := ValidateContinuousCounterexampleBindings(contracts, ledger); err != nil {
+		return ContinuousResult{}, err
+	}
 
 	durableWAL, err := certificationWALContainer()
 	if err != nil {
@@ -1444,10 +1452,18 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 		}
 	}
 	keepDir := cfg.KeepEvidence
-	if createdTempDir && !keepDir {
-		defer func() {
-			_ = os.RemoveAll(workDir)
-		}()
+	if !keepDir {
+		if createdTempDir {
+			defer func() {
+				_ = os.RemoveAll(workDir)
+			}()
+		} else {
+			defer func() {
+				for _, sub := range []string{"binaries", "evidence", "inputs"} {
+					_ = os.RemoveAll(filepath.Join(workDir, sub))
+				}
+			}()
+		}
 	}
 
 	for _, dir := range []string{

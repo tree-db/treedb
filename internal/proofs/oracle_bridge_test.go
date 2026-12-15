@@ -809,6 +809,28 @@ open TreeDBProofs hiding (sample_a)
 		t.Fatalf("expected contract guard to accept non-hidden theorem sample_b: %v", err)
 	}
 
+	// 12n. Two open namespaces declaring the same short theorem name must both be audited
+	// when `#print axioms shared` resolves across open namespaces.
+	leanTwoOpenNS := `namespace NS1
+theorem shared : True := trivial
+end NS1
+namespace NS2
+theorem shared : True := trivial
+end NS2
+
+open NS1 NS2
+#print axioms shared
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanTwoOpenNS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	twoOpenGood := validContract
+	twoOpenGood.Theorems = []string{"NS1.shared", "NS2.shared"}
+	writeContract(twoOpenGood)
+	if err := verifyProofContracts(root, contractsDir); err != nil {
+		t.Fatalf("expected contract guard to record both NS1.shared and NS2.shared across open namespaces: %v", err)
+	}
+
 	// 13. Misspelled/unknown JSON keys (e.g. "diff_test") must fail closed.
 	unknownKeyJSON := `{
   "domain": "sample",

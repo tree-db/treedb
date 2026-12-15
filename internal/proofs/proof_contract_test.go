@@ -859,7 +859,6 @@ func collectLeanTheoremsAndAxiomsFallback(leanPath string) (declared map[string]
 					if declared[cand] {
 						audited[cand] = true
 						matched = true
-						break
 					}
 				}
 			}

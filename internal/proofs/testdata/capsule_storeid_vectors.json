@@ -1,0 +1,692 @@
+{
+  "domain": "capsule_storeid",
+  "vectors": [
+    {
+      "name": "select_capsule_both_invalid",
+      "op": "select_capsule",
+      "input": {
+        "slot_a": {
+          "slot_id": 0,
+          "valid": false,
+          "commit_seq": 1,
+          "durable_seq": 1
+        },
+        "slot_b": {
+          "slot_id": 1,
+          "valid": false,
+          "commit_seq": 2,
+          "durable_seq": 2
+        }
+      },
+      "expected": {
+        "selected": false
+      }
+    },
+    {
+      "name": "select_capsule_torn_right",
+      "op": "select_capsule",
+      "input": {
+        "slot_a": {
+          "slot_id": 0,
+          "valid": true,
+          "commit_seq": 1,
+          "durable_seq": 1
+        },
+        "slot_b": {
+          "slot_id": 1,
+          "valid": false,
+          "commit_seq": 2,
+          "durable_seq": 2
+        }
+      },
+      "expected": {
+        "selected": true,
+        "slot_id": 0,
+        "commit_seq": 1,
+        "durable_seq": 1
+      }
+    },
+    {
+      "name": "select_capsule_torn_left",
+      "op": "select_capsule",
+      "input": {
+        "slot_a": {
+          "slot_id": 0,
+          "valid": false,
+          "commit_seq": 1,
+          "durable_seq": 1
+        },
+        "slot_b": {
+          "slot_id": 1,
+          "valid": true,
+          "commit_seq": 2,
+          "durable_seq": 2
+        }
+      },
+      "expected": {
+        "selected": true,
+        "slot_id": 1,
+        "commit_seq": 2,
+        "durable_seq": 2
+      }
+    },
+    {
+      "name": "select_capsule_equal_seq_1",
+      "op": "select_capsule",
+      "input": {
+        "slot_a": {
+          "slot_id": 0,
+          "valid": true,
+          "commit_seq": 1,
+          "durable_seq": 1
+        },
+        "slot_b": {
+          "slot_id": 1,
+          "valid": true,
+          "commit_seq": 1,
+          "durable_seq": 1
+        }
+      },
+      "expected": {
+        "selected": false
+      }
+    },
+    {
+      "name": "select_capsule_equal_seq_2",
+      "op": "select_capsule",
+      "input": {
+        "slot_a": {
+          "slot_id": 0,
+          "valid": true,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "slot_b": {
+          "slot_id": 1,
+          "valid": true,
+          "commit_seq": 2,
+          "durable_seq": 2
+        }
+      },
+      "expected": {
+        "selected": false
+      }
+    },
+    {
+      "name": "select_capsule_ascending",
+      "op": "select_capsule",
+      "input": {
+        "slot_a": {
+          "slot_id": 0,
+          "valid": true,
+          "commit_seq": 1,
+          "durable_seq": 1
+        },
+        "slot_b": {
+          "slot_id": 1,
+          "valid": true,
+          "commit_seq": 2,
+          "durable_seq": 2
+        }
+      },
+      "expected": {
+        "selected": true,
+        "slot_id": 1,
+        "commit_seq": 2,
+        "durable_seq": 2
+      }
+    },
+    {
+      "name": "select_capsule_descending",
+      "op": "select_capsule",
+      "input": {
+        "slot_a": {
+          "slot_id": 0,
+          "valid": true,
+          "commit_seq": 3,
+          "durable_seq": 2
+        },
+        "slot_b": {
+          "slot_id": 1,
+          "valid": true,
+          "commit_seq": 1,
+          "durable_seq": 1
+        }
+      },
+      "expected": {
+        "selected": true,
+        "slot_id": 0,
+        "commit_seq": 3,
+        "durable_seq": 2
+      }
+    },
+    {
+      "name": "cand_both_unreadable",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "unreadable",
+          "slot_id": 0,
+          "commit_seq": 0,
+          "durable_seq": 0
+        },
+        "slot1": {
+          "status": "unreadable",
+          "slot_id": 1,
+          "commit_seq": 0,
+          "durable_seq": 0
+        },
+        "meta_equal": false
+      },
+      "expected": {
+        "outcome": "rejected"
+      }
+    },
+    {
+      "name": "cand_unreadable_and_valid",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "unreadable",
+          "slot_id": 0,
+          "commit_seq": 0,
+          "durable_seq": 0
+        },
+        "slot1": {
+          "status": "valid",
+          "slot_id": 1,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "meta_equal": false
+      },
+      "expected": {
+        "outcome": "selected",
+        "slot_id": 1,
+        "commit_seq": 2,
+        "durable_seq": 2
+      }
+    },
+    {
+      "name": "cand_valid_ascending",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "valid",
+          "slot_id": 0,
+          "commit_seq": 1,
+          "durable_seq": 1
+        },
+        "slot1": {
+          "status": "valid",
+          "slot_id": 1,
+          "commit_seq": 3,
+          "durable_seq": 3
+        },
+        "meta_equal": false
+      },
+      "expected": {
+        "outcome": "selected",
+        "slot_id": 1,
+        "commit_seq": 3,
+        "durable_seq": 3
+      }
+    },
+    {
+      "name": "cand_valid_descending",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "valid",
+          "slot_id": 0,
+          "commit_seq": 3,
+          "durable_seq": 3
+        },
+        "slot1": {
+          "status": "valid",
+          "slot_id": 1,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "meta_equal": false
+      },
+      "expected": {
+        "outcome": "selected",
+        "slot_id": 0,
+        "commit_seq": 3,
+        "durable_seq": 3
+      }
+    },
+    {
+      "name": "cand_equal_seq_divergent_meta_both_valid",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "valid",
+          "slot_id": 0,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "slot1": {
+          "status": "valid",
+          "slot_id": 1,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "meta_equal": false
+      },
+      "expected": {
+        "outcome": "rejected"
+      }
+    },
+    {
+      "name": "cand_equal_seq_divergent_meta_valid_invalid",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "valid",
+          "slot_id": 0,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "slot1": {
+          "status": "invalid",
+          "slot_id": 1,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "meta_equal": false
+      },
+      "expected": {
+        "outcome": "rejected"
+      }
+    },
+    {
+      "name": "cand_equal_seq_identical_meta_both_valid",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "valid",
+          "slot_id": 0,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "slot1": {
+          "status": "valid",
+          "slot_id": 1,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "meta_equal": true
+      },
+      "expected": {
+        "outcome": "selected",
+        "slot_id": 0,
+        "commit_seq": 2,
+        "durable_seq": 2
+      }
+    },
+    {
+      "name": "cand_equal_seq_identical_meta_slot0_invalid",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "invalid",
+          "slot_id": 0,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "slot1": {
+          "status": "valid",
+          "slot_id": 1,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "meta_equal": true
+      },
+      "expected": {
+        "outcome": "selected",
+        "slot_id": 1,
+        "commit_seq": 2,
+        "durable_seq": 2
+      }
+    },
+    {
+      "name": "cand_cleanup_refused_higher_blocks_lower_valid",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "cleanup_refused",
+          "slot_id": 0,
+          "commit_seq": 3,
+          "durable_seq": 3
+        },
+        "slot1": {
+          "status": "valid",
+          "slot_id": 1,
+          "commit_seq": 1,
+          "durable_seq": 1
+        },
+        "meta_equal": false
+      },
+      "expected": {
+        "outcome": "cleanup_refused"
+      }
+    },
+    {
+      "name": "cand_cleanup_refused_lower_blocks_higher_valid",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "valid",
+          "slot_id": 0,
+          "commit_seq": 3,
+          "durable_seq": 3
+        },
+        "slot1": {
+          "status": "cleanup_refused",
+          "slot_id": 1,
+          "commit_seq": 1,
+          "durable_seq": 1
+        },
+        "meta_equal": false
+      },
+      "expected": {
+        "outcome": "cleanup_refused"
+      }
+    },
+    {
+      "name": "cand_unreadable_and_cleanup_refused",
+      "op": "select_candidate_set",
+      "input": {
+        "slot0": {
+          "status": "unreadable",
+          "slot_id": 0,
+          "commit_seq": 0,
+          "durable_seq": 0
+        },
+        "slot1": {
+          "status": "cleanup_refused",
+          "slot_id": 1,
+          "commit_seq": 2,
+          "durable_seq": 2
+        },
+        "meta_equal": false
+      },
+      "expected": {
+        "outcome": "cleanup_refused"
+      }
+    },
+    {
+      "name": "read_seg_unbound_valid",
+      "op": "read_segment_store_id",
+      "input": {
+        "crc_valid": true,
+        "wal_store_id": 0
+      },
+      "expected": {
+        "outcome": "ok",
+        "store_id": 0
+      }
+    },
+    {
+      "name": "read_seg_store_a_valid",
+      "op": "read_segment_store_id",
+      "input": {
+        "crc_valid": true,
+        "wal_store_id": 1001
+      },
+      "expected": {
+        "outcome": "ok",
+        "store_id": 1001
+      }
+    },
+    {
+      "name": "read_seg_store_b_valid",
+      "op": "read_segment_store_id",
+      "input": {
+        "crc_valid": true,
+        "wal_store_id": 2002
+      },
+      "expected": {
+        "outcome": "ok",
+        "store_id": 2002
+      }
+    },
+    {
+      "name": "read_seg_store_a_corrupt",
+      "op": "read_segment_store_id",
+      "input": {
+        "crc_valid": false,
+        "wal_store_id": 1001
+      },
+      "expected": {
+        "outcome": "corrupt"
+      }
+    },
+    {
+      "name": "read_seg_unbound_corrupt",
+      "op": "read_segment_store_id",
+      "input": {
+        "crc_valid": false,
+        "wal_store_id": 0
+      },
+      "expected": {
+        "outcome": "corrupt"
+      }
+    },
+    {
+      "name": "admit_legacy_skip_foreign_wal",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 0,
+        "format_store_id": 0,
+        "wal_segments": [
+          {
+            "wal_store_id": 1001,
+            "crc_valid": true
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "admitted",
+        "effective_store_id": 0
+      }
+    },
+    {
+      "name": "admit_legacy_skip_corrupt_wal",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 0,
+        "format_store_id": 0,
+        "wal_segments": [
+          {
+            "wal_store_id": 1001,
+            "crc_valid": false
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "admitted",
+        "effective_store_id": 0
+      }
+    },
+    {
+      "name": "admit_root_zero_adopts_format_matching_wal",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 0,
+        "format_store_id": 1001,
+        "wal_segments": [
+          {
+            "wal_store_id": 1001,
+            "crc_valid": true
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "admitted",
+        "effective_store_id": 1001
+      }
+    },
+    {
+      "name": "admit_root_zero_adopts_format_unbound_wal",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 0,
+        "format_store_id": 1001,
+        "wal_segments": [
+          {
+            "wal_store_id": 0,
+            "crc_valid": true
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "admitted",
+        "effective_store_id": 1001
+      }
+    },
+    {
+      "name": "admit_root_zero_adopts_format_rejects_foreign_wal",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 0,
+        "format_store_id": 1001,
+        "wal_segments": [
+          {
+            "wal_store_id": 2002,
+            "crc_valid": true
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "mismatch"
+      }
+    },
+    {
+      "name": "admit_root_zero_adopts_format_corrupt_wal",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 0,
+        "format_store_id": 1001,
+        "wal_segments": [
+          {
+            "wal_store_id": 2002,
+            "crc_valid": false
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "corrupt"
+      }
+    },
+    {
+      "name": "admit_root_nonzero_format_zero_matching",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 1001,
+        "format_store_id": 0,
+        "wal_segments": [
+          {
+            "wal_store_id": 1001,
+            "crc_valid": true
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "admitted",
+        "effective_store_id": 1001
+      }
+    },
+    {
+      "name": "admit_root_nonzero_format_zero_foreign",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 1001,
+        "format_store_id": 0,
+        "wal_segments": [
+          {
+            "wal_store_id": 2002,
+            "crc_valid": true
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "mismatch"
+      }
+    },
+    {
+      "name": "admit_root_format_mismatch_empty_wal",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 1001,
+        "format_store_id": 2002,
+        "wal_segments": []
+      },
+      "expected": {
+        "outcome": "mismatch"
+      }
+    },
+    {
+      "name": "admit_corrupt_wal_never_mismatch",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 1001,
+        "format_store_id": 1001,
+        "wal_segments": [
+          {
+            "wal_store_id": 2002,
+            "crc_valid": false
+          },
+          {
+            "wal_store_id": 2002,
+            "crc_valid": true
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "corrupt"
+      }
+    },
+    {
+      "name": "admit_rebind_rejects_source_wal",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 2002,
+        "format_store_id": 2002,
+        "wal_segments": [
+          {
+            "wal_store_id": 1001,
+            "crc_valid": true
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "mismatch"
+      }
+    },
+    {
+      "name": "admit_rebind_accepts_unbound_and_new_wal",
+      "op": "admit_store_open",
+      "input": {
+        "root_store_id": 2002,
+        "format_store_id": 2002,
+        "wal_segments": [
+          {
+            "wal_store_id": 0,
+            "crc_valid": true
+          },
+          {
+            "wal_store_id": 2002,
+            "crc_valid": true
+          }
+        ]
+      },
+      "expected": {
+        "outcome": "admitted",
+        "effective_store_id": 2002
+      }
+    }
+  ]
+}

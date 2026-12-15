@@ -1,0 +1,64 @@
+{
+  "domain": "capsule_storeid",
+  "lean_module": "TreedbProofs.CapsuleStoreID",
+  "theorems": [
+    "TreeDBProofs.v6_capsule_equal_commit_seq_rejected",
+    "TreeDBProofs.v6_capsule_torn_slot_invariance_right",
+    "TreeDBProofs.v6_capsule_torn_slot_invariance_left",
+    "TreeDBProofs.v6_capsule_torn_slot_invariance",
+    "TreeDBProofs.v6_capsule_commit_monotonicity",
+    "TreeDBProofs.v6_cleanup_refusal_blocks_selection",
+    "TreeDBProofs.v6_equal_commit_seq_divergent_meta_rejected",
+    "TreeDBProofs.foreign_store_id_never_replayed",
+    "TreeDBProofs.store_id_corrupt_header_never_misclassified_as_mismatch",
+    "TreeDBProofs.store_id_root_zero_adopts_format_id",
+    "TreeDBProofs.store_id_rebind_rejects_source_wal"
+  ],
+  "go_symbols": [
+    {
+      "file": "internal/rootpublication/primary_capsule_v6.go",
+      "symbol": "SelectPrimaryCapsulesV6"
+    },
+    {
+      "file": "engine/db/durable_root_recovery.go",
+      "symbol": "selectDurableRootCandidateSetV1"
+    },
+    {
+      "file": "engine/db/durable_root_recovery.go",
+      "symbol": "originalRecoveryCleanupRefused"
+    },
+    {
+      "file": "engine/db/format_config.go",
+      "symbol": "ValidateStoreIDGate"
+    },
+    {
+      "file": "readonly/readonly.go",
+      "symbol": "validateFormatStoreID"
+    }
+  ],
+  "diff_tests": [
+    {
+      "package": "treedb.dev/internal/rootpublication",
+      "test_name": "TestSelectPrimaryCapsulesV6LeanDiff"
+    },
+    {
+      "package": "treedb.dev/internal/rootpublication",
+      "test_name": "TestSelectPrimaryCapsulesV6LeanGoldenVectors"
+    },
+    {
+      "package": "treedb.dev/engine/db",
+      "test_name": "TestStoreIDAndCapsuleLeanCandidateSetDiff"
+    },
+    {
+      "package": "treedb.dev/engine/db",
+      "test_name": "TestStoreIDAndCapsuleLeanStoreAdmissionDiff"
+    },
+    {
+      "package": "treedb.dev/engine/db",
+      "test_name": "TestStoreIDAndCapsuleLeanGoldenVectors"
+    }
+  ],
+  "mutation_tests": [
+    "TestSelectPrimaryCapsulesV6LeanMutationNegativeControls"
+  ]
+}

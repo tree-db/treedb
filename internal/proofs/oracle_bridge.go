@@ -310,19 +310,14 @@ func (c *OracleClient) CallRaw(domain, op string, payload json.RawMessage) (json
 	return resp.Result, nil
 }
 
-// sendRawLine writes a single NDJSON line and reads the corresponding response.
+// sendRawLine writes a single NDJSON line and reads the corresponding response,
+// enforcing c.timeout across both stdin.Write and response read.
 func (c *OracleClient) sendRawLine(line []byte) (OracleResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.closed {
 		return OracleResponse{}, errors.New("lean oracle client is closed")
-	}
-
-	payload := append(bytes.Clone(line), '\n')
-	if _, err := c.stdin.Write(payload); err != nil {
-		_ = c.closeLocked()
-		return OracleResponse{}, fmt.Errorf("write oracle request: %w", err)
 	}
 
 	timeout := c.timeout
@@ -332,10 +327,29 @@ func (c *OracleClient) sendRawLine(line []byte) (OracleResponse, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
+	payload := append(bytes.Clone(line), '\n')
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c.stdin.Write(payload)
+		writeDone <- err
+	}()
+
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			_ = c.closeLocked(true)
+			return OracleResponse{}, fmt.Errorf("write oracle request: %w", err)
+		}
+	case <-timer.C:
+		_ = c.closeLocked(true)
+		<-writeDone
+		return OracleResponse{}, fmt.Errorf("lean oracle request write timed out after %v", timeout)
+	}
+
 	select {
 	case res, ok := <-c.respCh:
 		if !ok {
-			_ = c.closeLocked()
+			_ = c.closeLocked(false)
 			stderrMsg := strings.TrimSpace(c.stderr.String())
 			if stderrMsg != "" {
 				return OracleResponse{}, fmt.Errorf("lean oracle closed stdout unexpectedly (stderr: %s)", stderrMsg)
@@ -343,7 +357,7 @@ func (c *OracleClient) sendRawLine(line []byte) (OracleResponse, error) {
 			return OracleResponse{}, errors.New("lean oracle closed stdout unexpectedly")
 		}
 		if res.err != nil {
-			_ = c.closeLocked()
+			_ = c.closeLocked(true)
 			return OracleResponse{}, fmt.Errorf("read oracle response: %w", res.err)
 		}
 		var resp OracleResponse
@@ -352,7 +366,7 @@ func (c *OracleClient) sendRawLine(line []byte) (OracleResponse, error) {
 		}
 		return resp, nil
 	case <-timer.C:
-		_ = c.closeLocked()
+		_ = c.closeLocked(true)
 		return OracleResponse{}, fmt.Errorf("lean oracle request timed out after %v", timeout)
 	}
 }
@@ -362,10 +376,10 @@ func (c *OracleClient) sendRawLine(line []byte) (OracleResponse, error) {
 func (c *OracleClient) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.closeLocked()
+	return c.closeLocked(false)
 }
 
-func (c *OracleClient) closeLocked() error {
+func (c *OracleClient) closeLocked(forceKill bool) error {
 	if c.closed {
 		return nil
 	}
@@ -383,21 +397,29 @@ func (c *OracleClient) closeLocked() error {
 		}
 	}()
 
+	if forceKill && c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+
 	waitDone := make(chan error, 1)
 	go func() {
 		waitDone <- c.cmd.Wait()
 	}()
 
 	var waitErr error
-	timer := time.NewTimer(closeGraceTimeout)
-	select {
-	case waitErr = <-waitDone:
-		timer.Stop()
-	case <-timer.C:
-		if c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-		}
+	if forceKill {
 		waitErr = <-waitDone
+	} else {
+		timer := time.NewTimer(closeGraceTimeout)
+		select {
+		case waitErr = <-waitDone:
+			timer.Stop()
+		case <-timer.C:
+			if c.cmd.Process != nil {
+				_ = c.cmd.Process.Kill()
+			}
+			waitErr = <-waitDone
+		}
 	}
 
 	c.wg.Wait()

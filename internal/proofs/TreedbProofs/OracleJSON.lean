@@ -13,6 +13,7 @@ inductive Json where
   | null
   | bool (b : Bool)
   | num (n : Int)
+  | float (raw : String)
   | str (s : String)
   | arr (items : List Json)
   | obj (fields : List (String × Json))
@@ -77,6 +78,7 @@ mutual
     | .bool true => "true"
     | .bool false => "false"
     | .num n => toString n
+    | .float raw => raw
     | .str s => "\"" ++ escapeString s ++ "\""
     | .arr items => "[" ++ renderList items ++ "]"
     | .obj fields => "{" ++ renderFields fields ++ "}"
@@ -154,7 +156,24 @@ private partial def parseStringChars (st : ParserState) (acc : List Char) :
     | some 't'  => parseStringChars (advance st1) ('\t' :: acc)
     | some 'u'  =>
       let (code, st2) ← parseHex4 (advance st1)
-      parseStringChars st2 (Char.ofNat code :: acc)
+      if 0xD800 ≤ code && code ≤ 0xDBFF then
+        match peek? st2 with
+        | some '\\' =>
+          let st3 := advance st2
+          match peek? st3 with
+          | some 'u' =>
+            let (lo, st4) ← parseHex4 (advance st3)
+            if 0xDC00 ≤ lo && lo ≤ 0xDFFF then
+              let scalar := 0x10000 + ((code - 0xD800) * 0x400) + (lo - 0xDC00)
+              parseStringChars st4 (Char.ofNat scalar :: acc)
+            else
+              throw "invalid low surrogate after high surrogate in string literal"
+          | _ => throw "expected \\u low surrogate after high surrogate in string literal"
+        | _ => throw "unpaired high surrogate in string literal"
+      else if 0xDC00 ≤ code && code ≤ 0xDFFF then
+        throw "unpaired low surrogate in string literal"
+      else
+        parseStringChars st2 (Char.ofNat code :: acc)
     | some c => throw s!"invalid escape sequence '\\{c}'"
   | some c =>
     if c.toNat < 0x20 then
@@ -187,7 +206,8 @@ private partial def parseDigits (st : ParserState) (acc : Nat) (count : Nat) :
       (acc, count, st)
   | none => (acc, count, st)
 
-private def parseNumber (st : ParserState) : Except String (Int × ParserState) := do
+private def parseNumber (st : ParserState) : Except String (Json × ParserState) := do
+  let startPos := st.pos
   let (neg, st1) :=
     match peek? st with
     | some '-' => (true, advance st)
@@ -195,8 +215,32 @@ private def parseNumber (st : ParserState) : Except String (Int × ParserState) 
   let (mag, count, st2) := parseDigits st1 0 0
   if count == 0 then
     throw "expected integer digit"
-  let val : Int := if neg then -(Int.ofNat mag) else Int.ofNat mag
-  return (val, st2)
+  let mut cur := st2
+  let mut isFloat := false
+  if peek? cur == some '.' then
+    isFloat := true
+    let (_, fracCount, stFrac) := parseDigits (advance cur) 0 0
+    if fracCount == 0 then
+      throw "expected digit after decimal point"
+    cur := stFrac
+  match peek? cur with
+  | some 'e' | some 'E' =>
+    isFloat := true
+    let stExp0 := advance cur
+    let stExp1 :=
+      match peek? stExp0 with
+      | some '+' | some '-' => advance stExp0
+      | _ => stExp0
+    let (_, expCount, stExp2) := parseDigits stExp1 0 0
+    if expCount == 0 then
+      throw "expected digit in exponent"
+    cur := stExp2
+  | _ => pure ()
+  if isFloat then
+    return (.float (st.src.extract startPos cur.pos), cur)
+  else
+    let val : Int := if neg then -(Int.ofNat mag) else Int.ofNat mag
+    return (.num val, cur)
 
 mutual
   private partial def parseValue (st : ParserState) : Except String (Json × ParserState) := do
@@ -221,8 +265,7 @@ mutual
       parseObject (advance st)
     | some c =>
       if c == '-' || ('0' ≤ c && c ≤ '9') then
-        let (n, st1) ← parseNumber st
-        return (.num n, st1)
+        parseNumber st
       else
         throw s!"unexpected character '{c}' in JSON"
 

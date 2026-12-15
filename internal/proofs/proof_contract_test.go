@@ -205,13 +205,70 @@ func collectPackageTestFuncs(pkgDir string) (map[string]bool, error) {
 		if err != nil {
 			return nil, err
 		}
+		testingAlias := testingImportAlias(file)
+		if testingAlias == "" {
+			continue
+		}
 		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil {
+				continue
+			}
+			if isRunnableGoTestFunc(fn, testingAlias) {
 				funcs[fn.Name.Name] = true
 			}
 		}
 	}
 	return funcs, nil
+}
+
+func testingImportAlias(file *ast.File) string {
+	for _, imp := range file.Imports {
+		if strings.Trim(imp.Path.Value, `"`) != "testing" {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "_" {
+				continue
+			}
+			return imp.Name.Name
+		}
+		return "testing"
+	}
+	return ""
+}
+
+func isRunnableGoTestFunc(fn *ast.FuncDecl, testingAlias string) bool {
+	if !strings.HasPrefix(fn.Name.Name, "Test") || len(fn.Name.Name) <= len("Test") {
+		return false
+	}
+	if fn.Type == nil {
+		return false
+	}
+	if fn.Type.Results != nil && len(fn.Type.Results.List) != 0 {
+		return false
+	}
+	if fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
+		return false
+	}
+	param := fn.Type.Params.List[0]
+	if len(param.Names) > 1 {
+		return false
+	}
+	star, ok := param.Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	if testingAlias == "." {
+		ident, ok := star.X.(*ast.Ident)
+		return ok && ident.Name == "T"
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "T" {
+		return false
+	}
+	pkgIdent, ok := sel.X.(*ast.Ident)
+	return ok && pkgIdent.Name == testingAlias
 }
 
 var (
@@ -269,8 +326,28 @@ func stripLeanComments(src string) string {
 	var out strings.Builder
 	out.Grow(len(src))
 	blockDepth := 0
+	inStr := false
 	for i := 0; i < len(src); {
-		if blockDepth > 0 {
+		if inStr {
+			if src[i] == '\\' && i+1 < len(src) {
+				if src[i+1] == '\n' {
+					out.WriteString(" \n")
+				} else {
+					out.WriteString("  ")
+				}
+				i += 2
+			} else if src[i] == '"' {
+				inStr = false
+				out.WriteByte(' ')
+				i++
+			} else if src[i] == '\n' {
+				out.WriteByte('\n')
+				i++
+			} else {
+				out.WriteByte(' ')
+				i++
+			}
+		} else if blockDepth > 0 {
 			if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
 				blockDepth++
 				out.WriteString("  ")
@@ -296,6 +373,10 @@ func stripLeanComments(src string) string {
 					out.WriteByte(' ')
 					i++
 				}
+			} else if src[i] == '"' {
+				inStr = true
+				out.WriteByte(' ')
+				i++
 			} else {
 				out.WriteByte(src[i])
 				i++

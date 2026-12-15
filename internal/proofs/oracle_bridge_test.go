@@ -1,10 +1,12 @@
 package proofs
 
 import (
+	"bytes"
 	"encoding/json"
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -247,6 +249,10 @@ func (f *Foo) Bar() {}
 import "testing"
 
 func TestSampleDiff(t *testing.T) {}
+
+func helperNotATest() {}
+
+func TestBadSig(x int) {}
 `
 	if err := os.WriteFile(filepath.Join(pkgDir, "sample_test.go"), []byte(goTestSrc), 0o644); err != nil {
 		t.Fatal(err)
@@ -318,6 +324,43 @@ end TreeDBProofs
 	writeContract(badDiff)
 	if err := verifyProofContracts(root, contractsDir); err == nil {
 		t.Fatalf("expected contract guard to reject missing diff test TestDoesNotExist")
+	}
+
+	// 5. Non-Test helper function and wrong-signature Test function must be rejected.
+	badHelper := validContract
+	badHelper.DiffTests = []ContractDiffTest{
+		{Package: "internal/sample", TestName: "helperNotATest"},
+	}
+	writeContract(badHelper)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject non-Test helper function helperNotATest")
+	}
+
+	badSig := validContract
+	badSig.DiffTests = []ContractDiffTest{
+		{Package: "internal/sample", TestName: "TestBadSig"},
+	}
+	writeContract(badSig)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to reject wrong-signature TestBadSig(x int)")
+	}
+
+	// 6. Multiline Lean string literals containing theorem / #print axioms must not spoof contracts.
+	leanSpoof := `namespace TreeDBProofs
+def spoof : String := "
+theorem spoofed_thm : True := trivial
+#print axioms TreeDBProofs.spoofed_thm
+"
+end TreeDBProofs
+`
+	if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(leanSpoof), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spoofContract := validContract
+	spoofContract.Theorems = []string{"TreeDBProofs.spoofed_thm"}
+	writeContract(spoofContract)
+	if err := verifyProofContracts(root, contractsDir); err == nil {
+		t.Fatalf("expected contract guard to ignore theorem/#print axioms inside Lean string literals")
 	}
 }
 
@@ -429,5 +472,137 @@ func TestProofsNonTestFilesStdlibOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestCommittedPingGoldenVectors(t *testing.T) {
+	client := OpenOracle(t)
+	seeds := []GoldenVector{
+		{
+			Name:  "ping_handshake",
+			Op:    "",
+			Input: json.RawMessage(`{}`),
+		},
+	}
+	vecs := CheckOrUpdateVectors(t, client, "ping", seeds)
+	if len(vecs) != 1 || vecs[0].Name != "ping_handshake" {
+		t.Fatalf("unexpected committed ping golden vectors: %+v", vecs)
+	}
+}
+
+func TestOracleJSONSurrogatePairsAndRFC8259Numbers(t *testing.T) {
+	client := OpenOracle(t)
+	if client == nil {
+		t.Logf("live Lean oracle binary absent and TREEDB_REQUIRE_LEAN_ORACLE unset; skipping live JSON edge-case test")
+		return
+	}
+
+	// 1. UTF-16 surrogate pair "\ud83d\ude00" must decode identically to literal "😀".
+	surrogateResp, err := client.sendRawLine([]byte(`{"id":101,"domain":"ping","op":"echo","payload":{"emoji":"\ud83d\ude00"}}`))
+	if err != nil {
+		t.Fatalf("surrogate pair request failed: %v", err)
+	}
+	if !surrogateResp.OK {
+		t.Fatalf("surrogate pair request returned error: %s", surrogateResp.Error)
+	}
+	var gotSurrogate struct {
+		Emoji string `json:"emoji"`
+	}
+	if err := json.Unmarshal(surrogateResp.Result, &gotSurrogate); err != nil {
+		t.Fatalf("decode surrogate echo result: %v", err)
+	}
+	if gotSurrogate.Emoji != "😀" {
+		t.Fatalf("surrogate pair decoded to %q, want %q", gotSurrogate.Emoji, "😀")
+	}
+
+	// 2. Unpaired high/low surrogates must be rejected cleanly without crashing the server.
+	for _, bad := range []string{
+		`{"id":102,"domain":"ping","op":"echo","payload":{"bad":"\ud83d"}}`,
+		`{"id":103,"domain":"ping","op":"echo","payload":{"bad":"\ude00"}}`,
+		`{"id":104,"domain":"ping","op":"echo","payload":{"bad":"\ud83d\u0041"}}`,
+	} {
+		resp, err := client.sendRawLine([]byte(bad))
+		if err != nil {
+			t.Fatalf("unpaired surrogate transport failed for %s: %v", bad, err)
+		}
+		if resp.OK {
+			t.Fatalf("expected unpaired surrogate %s to be rejected, got ok=true", bad)
+		}
+	}
+
+	// 3. RFC 8259 decimal and exponent numbers (1.5, 1e3) must parse and round-trip cleanly.
+	if _, err := client.CallRaw("ping", "", json.RawMessage(`{"x":1.5,"y":1e3}`)); err != nil {
+		t.Fatalf("ping with RFC 8259 decimal/exponent numbers failed: %v", err)
+	}
+	echoNum, err := client.CallRaw("ping", "echo", json.RawMessage(`{"x":1.5,"y":1e3,"z":-2.5e-2}`))
+	if err != nil {
+		t.Fatalf("echo with RFC 8259 decimal/exponent numbers failed: %v", err)
+	}
+	var nums map[string]float64
+	if err := json.Unmarshal(echoNum, &nums); err != nil {
+		t.Fatalf("decode echoed RFC 8259 numbers %s: %v", string(echoNum), err)
+	}
+	if nums["x"] != 1.5 || nums["y"] != 1000 || nums["z"] != -0.025 {
+		t.Fatalf("unexpected echoed numbers: %+v", nums)
+	}
+}
+
+func TestOracleBridgeSleepHelper(t *testing.T) {
+	if os.Getenv("TREEDB_TEST_SLEEP_HELPER") != "1" {
+		return
+	}
+	// Never read stdin; sleep until killed by parent timeout teardown.
+	time.Sleep(30 * time.Second)
+}
+
+func TestOracleBridgeTimeoutDuringLargeWrite(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestOracleBridgeSleepHelper$")
+	cmd.Env = append(os.Environ(), "TREEDB_TEST_SLEEP_HELPER=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	client := &OracleClient{
+		binPath: os.Args[0],
+		cmd:     cmd,
+		stdin:   stdin,
+		stdout:  stdout,
+		respCh:  make(chan readLineResult, 1),
+		timeout: 50 * time.Millisecond,
+	}
+	cmd.Stderr = &client.stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		t.Fatalf("start sleep helper: %v", err)
+	}
+	client.wg.Add(1)
+	go client.readLoop()
+	t.Cleanup(func() {
+		_ = client.Close()
+	})
+
+	// 2 MiB payload exceeds OS pipe buffers, forcing stdin.Write to block on the non-reading child.
+	bigPayload := bytes.Repeat([]byte("a"), 2<<20)
+	rawJSON := append(append([]byte(`{"blob":"`), bigPayload...), []byte(`"}`)...)
+
+	start := time.Now()
+	_, err = client.CallRaw("ping", "", json.RawMessage(rawJSON))
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatalf("expected timeout error during large write to non-reading oracle, got nil")
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error message, got: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("write timeout took too long: %v (want < 2s)", elapsed)
+	}
+}
+
 
 

@@ -1,0 +1,14 @@
+{
+  "domain": "ping",
+  "vectors": [
+    {
+      "name": "ping_handshake",
+      "op": "",
+      "input": {},
+      "expected": {
+        "lean_version": "4.22.0-rc2",
+        "protocol": "treedb-lean-oracle/v1"
+      }
+    }
+  ]
+}

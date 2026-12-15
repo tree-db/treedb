@@ -1018,30 +1018,34 @@ func TestValidateContinuousSummaryPathsRejectsOverlapsAndConflicts(t *testing.T)
 	}
 
 	// Valid distinct summary paths directly under workDir are accepted.
-	if err := validateContinuousSummaryPaths(workDir, realWorkDir, filepath.Join(workDir, "summary.json"), filepath.Join(workDir, "summary.md"), true); err != nil {
+	gotJSON, gotMD, err := validateContinuousSummaryPaths(workDir, realWorkDir, filepath.Join(workDir, "summary.json"), filepath.Join(workDir, "summary.md"), true)
+	if err != nil {
 		t.Fatalf("valid summary paths rejected: %v", err)
+	}
+	if gotJSON != filepath.Join(realWorkDir, "summary.json") || gotMD != filepath.Join(realWorkDir, "summary.md") {
+		t.Fatalf("resolved summary paths=(%q,%q) want under %q", gotJSON, gotMD, realWorkDir)
 	}
 
 	// Identical JSON and MD paths are rejected.
 	samePath := filepath.Join(workDir, "summary.out")
-	if err := validateContinuousSummaryPaths(workDir, realWorkDir, samePath, samePath, false); err == nil || !strings.Contains(err.Error(), "same path") {
+	if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, samePath, samePath, false); err == nil || !strings.Contains(err.Error(), "same path") {
 		t.Fatalf("identical summary paths err=%v", err)
 	}
 
 	// Summary paths inside binaries/, evidence/, or inputs/ are rejected.
 	for _, sub := range []string{"binaries", "evidence", "inputs"} {
 		badJSON := filepath.Join(workDir, sub, "summary.json")
-		if err := validateContinuousSummaryPaths(workDir, realWorkDir, badJSON, "", true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, badJSON, "", true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
 			t.Fatalf("summary-json in %s err=%v", sub, err)
 		}
 		badMD := filepath.Join(workDir, sub, "case", "operation_trace.json")
-		if err := validateContinuousSummaryPaths(workDir, realWorkDir, "", badMD, true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, "", badMD, true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
 			t.Fatalf("summary-md in %s err=%v", sub, err)
 		}
 	}
 
 	// SummaryMDPath conflicting with pinned continuous_summary.json when KeepEvidence=true is rejected.
-	if err := validateContinuousSummaryPaths(workDir, realWorkDir, "", filepath.Join(workDir, "continuous_summary.json"), true); err == nil || !strings.Contains(err.Error(), "continuous_summary.json") {
+	if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, "", filepath.Join(workDir, "continuous_summary.json"), true); err == nil || !strings.Contains(err.Error(), "continuous_summary.json") {
 		t.Fatalf("summary-md colliding with continuous_summary.json err=%v", err)
 	}
 
@@ -1050,14 +1054,19 @@ func TestValidateContinuousSummaryPathsRejectsOverlapsAndConflicts(t *testing.T)
 		if err := os.Symlink(filepath.Join(workDir, "evidence"), linkToEvidence); err != nil {
 			t.Fatal(err)
 		}
-		if err := validateContinuousSummaryPaths(workDir, realWorkDir, filepath.Join(linkToEvidence, "summary.json"), "", true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, filepath.Join(linkToEvidence, "summary.json"), "", true); err == nil || !strings.Contains(err.Error(), "overlaps runner-managed") {
 			t.Fatalf("symlinked summary-json into evidence err=%v", err)
+		}
+		// Symlink-plus-".." path attempting to escape into continuous_summary.json or evidence/.
+		symlinkDotDot := linkToEvidence + "/../continuous_summary.json"
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, "", symlinkDotDot, true); err == nil || !strings.Contains(err.Error(), `".."`) {
+			t.Fatalf("symlink-plus-dotdot summary-md err=%v", err)
 		}
 		danglingMD := filepath.Join(t.TempDir(), "dangling-summary.md")
 		if err := os.Symlink(filepath.Join(workDir, "continuous_summary.json"), danglingMD); err != nil {
 			t.Fatal(err)
 		}
-		if err := validateContinuousSummaryPaths(workDir, realWorkDir, "", danglingMD, true); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, _, err := validateContinuousSummaryPaths(workDir, realWorkDir, "", danglingMD, true); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("dangling symlink summary-md to continuous_summary.json err=%v", err)
 		}
 	}

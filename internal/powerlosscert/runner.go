@@ -1468,7 +1468,8 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 	if err != nil {
 		return ContinuousResult{}, fmt.Errorf("powerlosscert: resolve continuous output root: %w", err)
 	}
-	if err := validateContinuousSummaryPaths(workDir, preCreateRealWorkDir, cfg.SummaryJSONPath, cfg.SummaryMDPath, keepDir); err != nil {
+	resolvedSummaryJSONPath, resolvedSummaryMDPath, err := validateContinuousSummaryPaths(workDir, preCreateRealWorkDir, cfg.SummaryJSONPath, cfg.SummaryMDPath, keepDir)
+	if err != nil {
 		return ContinuousResult{}, err
 	}
 
@@ -1578,13 +1579,13 @@ func RunContinuous(cfg ContinuousConfig) (ContinuousResult, error) {
 			firstErr = err
 		}
 	}
-	if cfg.SummaryJSONPath != "" {
-		if err := writeContinuousSummaryJSON(cfg.SummaryJSONPath, result); err != nil && firstErr == nil {
+	if resolvedSummaryJSONPath != "" {
+		if err := writeContinuousSummaryJSON(resolvedSummaryJSONPath, result); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	if cfg.SummaryMDPath != "" {
-		if err := writeContinuousSummaryMD(cfg.SummaryMDPath, result); err != nil && firstErr == nil {
+	if resolvedSummaryMDPath != "" {
+		if err := writeContinuousSummaryMD(resolvedSummaryMDPath, result); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1705,6 +1706,11 @@ func bestEffortHeadSHA(repoRoot string) string {
 }
 
 func resolveSummaryTargetPath(rawPath string) (string, error) {
+	for _, seg := range strings.Split(filepath.ToSlash(rawPath), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("powerlosscert: summary path %q must not contain parent traversal segment \"..\"", rawPath)
+		}
+	}
 	absPath, err := filepath.Abs(rawPath)
 	if err != nil {
 		return "", fmt.Errorf("powerlosscert: resolve summary path %q: %w", rawPath, err)
@@ -1735,7 +1741,7 @@ func resolveSummaryTargetPath(rawPath string) (string, error) {
 	}
 }
 
-func validateContinuousSummaryPaths(workDir, realWorkDir, summaryJSONPath, summaryMDPath string, keepEvidence bool) error {
+func validateContinuousSummaryPaths(workDir, realWorkDir, summaryJSONPath, summaryMDPath string, keepEvidence bool) (string, string, error) {
 	managedDirs := make([]string, 0, 3)
 	for _, sub := range []string{"binaries", "evidence", "inputs"} {
 		managedDirs = append(managedDirs, filepath.Join(realWorkDir, sub))
@@ -1744,11 +1750,11 @@ func validateContinuousSummaryPaths(workDir, realWorkDir, summaryJSONPath, summa
 	if summaryJSONPath != "" {
 		p, err := resolveSummaryTargetPath(summaryJSONPath)
 		if err != nil {
-			return err
+			return "", "", err
 		}
 		for _, managed := range managedDirs {
 			if p == managed || pathWithin(managed, p) {
-				return fmt.Errorf("powerlosscert: summary-json path %q overlaps runner-managed directory %q", summaryJSONPath, managed)
+				return "", "", fmt.Errorf("powerlosscert: summary-json path %q overlaps runner-managed directory %q", summaryJSONPath, managed)
 			}
 		}
 		resolvedJSON = p
@@ -1756,25 +1762,25 @@ func validateContinuousSummaryPaths(workDir, realWorkDir, summaryJSONPath, summa
 	if summaryMDPath != "" {
 		p, err := resolveSummaryTargetPath(summaryMDPath)
 		if err != nil {
-			return err
+			return "", "", err
 		}
 		for _, managed := range managedDirs {
 			if p == managed || pathWithin(managed, p) {
-				return fmt.Errorf("powerlosscert: summary-md path %q overlaps runner-managed directory %q", summaryMDPath, managed)
+				return "", "", fmt.Errorf("powerlosscert: summary-md path %q overlaps runner-managed directory %q", summaryMDPath, managed)
 			}
 		}
 		if keepEvidence {
 			pinnedSummary := filepath.Join(realWorkDir, "continuous_summary.json")
 			if p == pinnedSummary {
-				return fmt.Errorf("powerlosscert: summary-md path %q conflicts with pinned continuous_summary.json", summaryMDPath)
+				return "", "", fmt.Errorf("powerlosscert: summary-md path %q conflicts with pinned continuous_summary.json", summaryMDPath)
 			}
 		}
 		resolvedMD = p
 	}
 	if resolvedJSON != "" && resolvedMD != "" && resolvedJSON == resolvedMD {
-		return fmt.Errorf("powerlosscert: summary-json and summary-md resolve to the same path %q", resolvedJSON)
+		return "", "", fmt.Errorf("powerlosscert: summary-json and summary-md resolve to the same path %q", resolvedJSON)
 	}
-	return nil
+	return resolvedJSON, resolvedMD, nil
 }
 
 func verifyTestCaseStdout(testName, stdout string) error {

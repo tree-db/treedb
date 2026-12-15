@@ -276,6 +276,27 @@ func TestValidateContinuousCounterexampleBindingsRejectsSubstitutedSelector(t *t
 	if err := ValidateContinuousWitnessRoster(dropped); err == nil || !strings.Contains(err.Error(), "grouped-dependency-failure-no-ack") {
 		t.Fatalf("expected dropped witness case to be rejected by roster check, got err=%v", err)
 	}
+
+	// Swapping IDs between retained-stale-build-base-retry-primary-capsule-v6
+	// and clean-close-publication must fail closed on roster binding validation.
+	swapped := contracts
+	swapped.Cases = cloneContractCases(contracts.Cases)
+	var capIdx, cleanIdx = -1, -1
+	for i := range swapped.Cases {
+		switch swapped.Cases[i].ID {
+		case "retained-stale-build-base-retry-primary-capsule-v6":
+			capIdx = i
+		case "clean-close-publication":
+			cleanIdx = i
+		}
+	}
+	if capIdx < 0 || cleanIdx < 0 {
+		t.Fatal("missing capsule or clean-close case in committed contracts")
+	}
+	swapped.Cases[capIdx].ID, swapped.Cases[cleanIdx].ID = swapped.Cases[cleanIdx].ID, swapped.Cases[capIdx].ID
+	if err := ValidateContinuousWitnessRoster(swapped); err == nil || !strings.Contains(err.Error(), "binding=") {
+		t.Fatalf("expected swapped witness IDs to be rejected by roster binding check, got err=%v", err)
+	}
 }
 
 func testWitnessContracts(plan RunPlan) WitnessContracts {

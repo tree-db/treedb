@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
@@ -139,6 +140,10 @@ type LeafGenerationPackOptions struct {
 	// Set by CompactStorage, which manages leaf-page-log handoff and sequence
 	// advancement explicitly around the full compaction sequence.
 	skipLeafPageLogAdvance bool
+	// compressionTier selects the compresspolicy lifecycle tier for leaf
+	// packing. Zero defaults to TierGen1WarmRewrite; CompactStorage sets
+	// TierColdCompact.
+	compressionTier compresspolicy.LifecycleTier
 	// maxCopyAttempts overrides the default optimistic copy attempt budget (2)
 	// for callers such as CompactStorage operating under continuous writers.
 	maxCopyAttempts int
@@ -453,13 +458,17 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		return stats, err
 	}
 
-	blockCompression := db.valueLogCompression != ValueLogCompressionOff
-	blockCodec := valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-	leafBlockCodec := leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
+	packTier := effectiveRewriteTier(opts.compressionTier)
+	packIntent := db.compressPolicyIntent(packTier)
+	packDec := compresspolicy.Resolve(packIntent, compresspolicy.StreamObservation{})
+	blockCompression := packDec.Enabled
+	blockCodec := db.valueLogBlockCodecForTier(packTier)
+	leafBlockCodec := db.leafPageBlockCodecForTier(packTier)
+	blockZSTDLevel := zstdEncoderLevelFromPolicy(packDec.ZSTDLevel)
 	var leafDictID uint64
 	var leafDictBytes []byte
 	var leafDictUseRawPages bool
-	if blockCompression {
+	if allowRewriteDictForIntent(packIntent) {
 		var preSeq uint64
 		if st := db.State(); st != nil {
 			preSeq = st.CommitSeq
@@ -530,6 +539,12 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		writer.blockCompression = blockCompression
 		writer.blockCodec = blockCodec
 		writer.leafBlockCodec = leafBlockCodec
+		writer.blockZSTDLevel = blockZSTDLevel
+		writer.leafBlockZSTDLevel = blockZSTDLevel
+		if db.valueLogCompressionGoal == CompressionGoalReadLatency {
+			writer.blockBatchMaxKLimit = packDec.MaxFrameK
+			writer.blockBatchMaxRawCap = packDec.TargetFrameBytes
+		}
 		if leafDictID != 0 && len(leafDictBytes) > 0 {
 			writer.SetLeafDictMode(leafDictID, leafDictBytes, leafDictUseRawPages)
 		}
@@ -543,8 +558,12 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			protectedRootIDs:       opts.ProtectedRootIDs,
 			protectedSystemRootIDs: opts.ProtectedSystemRootIDs,
 		}
+		leafFrameK := normalizeLeafGenerationPackLeafFrameK(opts.LeafFrameK)
+		if db.valueLogCompressionGoal == CompressionGoalReadLatency && packDec.MaxFrameK > 0 && leafFrameK > packDec.MaxFrameK {
+			leafFrameK = packDec.MaxFrameK
+		}
 		rewriteStarted := time.Now()
-		copied, copiedBytes, rewriteErr := db.rewriteLeafRefsOnline(ctx, writer, ridAlloc, sourceValueIDs, nil, 0, 0, false, 0, opts.Sync, normalizeLeafGenerationPackLeafFrameK(opts.LeafFrameK), attempt, &rewriteStats)
+		copied, copiedBytes, rewriteErr := db.rewriteLeafRefsOnline(ctx, writer, ridAlloc, sourceValueIDs, nil, 0, 0, false, 0, opts.Sync, leafFrameK, attempt, &rewriteStats)
 		rewriteStats.ApplyStages.SetupTimeNanos += rewriteStarted.Sub(attemptStarted).Nanoseconds()
 		cleanupStarted := time.Now()
 		closeErr := writer.Close()

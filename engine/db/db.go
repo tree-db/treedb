@@ -22,6 +22,7 @@ import (
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/compression"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/freelist"
@@ -231,8 +232,10 @@ type DB struct {
 	keepRecent                     uint64
 	policy                         WritePolicy
 	valueLogCompression            ValueLogCompressionMode
+	valueLogCompressionGoal        CompressionGoal
 	valueLogAutoPolicy             ValueLogAutoPolicy
 	valueLogBlockCodec             ValueLogBlockCodec
+	valueLogGenerationPolicy       ValueLogGenerationPolicy
 	allowOuterLeafZSTD             bool
 	valueLogDictLookup             valuelog.DictLookup
 	valueLogDictCurrentForClass    func(context.Context, string) (uint64, error)
@@ -1064,6 +1067,37 @@ const (
 	ValueLogCompressionAuto
 )
 
+// CompressionGoal expresses the high-level semantic compression intent across
+// lifecycle tiers (Gen 0 hot writes vs Gen >= 1 warm rewrites/packs and cold
+// compaction).
+type CompressionGoal uint8
+
+const (
+	// CompressionGoalAuto preserves explicit low-level Compression/BlockCodec/
+	// AutoPolicy overrides when supplied, or applies TreeDB's generation-tiered
+	// Pareto default.
+	CompressionGoalAuto CompressionGoal = iota
+	// CompressionGoalBalanced balances ingest speed, read latency, and settled
+	// footprint using durability-aware Gen 0 codecs and ZSTD at Gen >= 1.
+	CompressionGoalBalanced
+	// CompressionGoalWriteSpeed minimizes Gen 0 ingest CPU with MinLZ and
+	// upgrades settled Gen >= 1 data to ZSTD when generational maintenance is enabled.
+	CompressionGoalWriteSpeed
+	// CompressionGoalReadLatency prioritizes point-read decode latency with
+	// fast-decode MinLZ frames, bounded frame grouping, and no dict overhead.
+	CompressionGoalReadLatency
+	// CompressionGoalStorageDense minimizes on-disk footprint using ZSTD across
+	// Gen 0 (fastest), Gen >= 1 (default), and cold compaction (better).
+	CompressionGoalStorageDense
+	// CompressionGoalOff disables value-log and outer-leaf compression.
+	CompressionGoalOff
+)
+
+// String returns the canonical snake_case name of g.
+func (g CompressionGoal) String() string {
+	return compresspolicy.CompressionGoal(g).String()
+}
+
 // ValueLogBlockCodec selects the block codec used for block compression modes.
 type ValueLogBlockCodec uint8
 
@@ -1275,6 +1309,12 @@ func ParseValueLogSegmentFileID(pathOrName string) (uint32, bool) {
 
 // ValueLogOptions configures value-log pointer behavior and optional compression/dict tuning.
 type ValueLogOptions struct {
+	// CompressionGoal selects a high-level semantic compression intent across
+	// Gen 0 hot writes and Gen >= 1 rewrite/compaction tiers.
+	//
+	// Zero (CompressionGoalAuto) preserves existing low-level Compression,
+	// BlockCodec, and AutoPolicy behavior.
+	CompressionGoal CompressionGoal
 	// Compression selects value-log compression behavior.
 	Compression ValueLogCompressionMode
 	// BlockCodec selects the block codec for block compression.
@@ -3097,6 +3137,9 @@ func validateOptions(opts Options) error {
 	default:
 		return fmt.Errorf("treedb: invalid value-log compression mode %d", opts.ValueLog.Compression)
 	}
+	if !compresspolicy.CompressionGoal(opts.ValueLog.CompressionGoal).Valid() {
+		return fmt.Errorf("treedb: invalid value-log compression goal %d", opts.ValueLog.CompressionGoal)
+	}
 	switch opts.ValueLog.BlockCodec {
 	case ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
 	default:
@@ -3386,8 +3429,10 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		adaptive:                       adaptiveCtrl,
 		keepRecent:                     opts.KeepRecent,
 		valueLogCompression:            opts.ValueLog.Compression,
+		valueLogCompressionGoal:        opts.ValueLog.CompressionGoal,
 		valueLogAutoPolicy:             opts.ValueLog.AutoPolicy,
 		valueLogBlockCodec:             opts.ValueLog.BlockCodec,
+		valueLogGenerationPolicy:       opts.ValueLog.Generational.Policy,
 		allowOuterLeafZSTD:             opts.ValueLog.AllowOuterLeafZSTD,
 		valueLogDictLookup:             dictLookup,
 		valueLogDictCurrentForClass:    opts.ValueLog.DictCurrentForClass,

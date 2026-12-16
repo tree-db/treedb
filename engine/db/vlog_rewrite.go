@@ -24,6 +24,7 @@ import (
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/compression"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
@@ -292,6 +293,17 @@ type ValueLogRewriteOnlineOptions struct {
 	// met. Real stale candidates always rank ahead of 0%-stale codec-upgrade
 	// candidates.
 	CodecUpgradeToZSTD bool
+	// compressionTier selects the compresspolicy lifecycle tier for online
+	// rewrite. Zero defaults to TierGen1WarmRewrite; CompactStorage sets
+	// TierColdCompact so cold compaction resolves cold ZSTD levels.
+	compressionTier compresspolicy.LifecycleTier
+}
+
+func effectiveRewriteTier(tier compresspolicy.LifecycleTier) compresspolicy.LifecycleTier {
+	if tier == 0 {
+		return compresspolicy.TierGen1WarmRewrite
+	}
+	return tier
 }
 
 type rewriteSwap struct {
@@ -473,29 +485,182 @@ func valuelogBlockCodecFromDB(codec ValueLogBlockCodec) valuelog.BlockCodec {
 	}
 }
 
-func valueLogRewriteBlockCodecFromOptions(compression ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec) valuelog.BlockCodec {
-	switch compression {
-	case ValueLogCompressionBlock, ValueLogCompressionDict:
-		return valuelogBlockCodecFromDB(configured)
-	case 0, ValueLogCompressionAuto:
-		if configured == ValueLogBlockLZ4 || configured == ValueLogBlockZSTD || configured == ValueLogBlockMinLZ {
-			return valuelogBlockCodecFromDB(configured)
-		}
-		if autoPolicy == ValueLogAutoThroughput {
-			return valuelogBlockCodecFromDB(configured)
-		}
-		return valuelog.BlockCodecZSTD
+func dbCompressionModeToPolicy(mode ValueLogCompressionMode) compresspolicy.CompressionMode {
+	switch mode {
+	case ValueLogCompressionOff:
+		return compresspolicy.ModeOff
+	case ValueLogCompressionBlock:
+		return compresspolicy.ModeBlock
+	case ValueLogCompressionDict:
+		return compresspolicy.ModeDict
+	case ValueLogCompressionAuto:
+		return compresspolicy.ModeAuto
 	default:
-		return valuelogBlockCodecFromDB(configured)
+		return compresspolicy.ModeDefault
 	}
 }
 
-func (db *DB) valueLogRewriteTargetCodecIsZSTD() bool {
-	if db == nil || db.valueLogCompression == ValueLogCompressionOff {
+func dbAutoPolicyToPolicy(policy ValueLogAutoPolicy) compresspolicy.AutoPolicy {
+	switch policy {
+	case ValueLogAutoThroughput:
+		return compresspolicy.AutoPolicyThroughput
+	case ValueLogAutoSize:
+		return compresspolicy.AutoPolicySize
+	default:
+		return compresspolicy.AutoPolicyBalanced
+	}
+}
+
+func dbDurabilityToPolicy(durability DurabilityMode) compresspolicy.DurabilitySensitivity {
+	switch durability {
+	case DurabilityDurable:
+		return compresspolicy.DurabilityStrictFsync
+	case DurabilityWALOnRelaxed:
+		return compresspolicy.DurabilityRelaxed
+	default:
+		return compresspolicy.DurabilityNoFsync
+	}
+}
+
+func compresspolicyIntentFromOptions(
+	tier compresspolicy.LifecycleTier,
+	goal CompressionGoal,
+	durability DurabilityMode,
+	compression ValueLogCompressionMode,
+	autoPolicy ValueLogAutoPolicy,
+	configured ValueLogBlockCodec,
+	allowOuterLeafZSTD bool,
+	disableGenerational bool,
+) compresspolicy.Intent {
+	return compresspolicy.Intent{
+		Goal:       compresspolicy.CompressionGoal(goal),
+		Tier:       tier,
+		Durability: dbDurabilityToPolicy(durability),
+		Override: compresspolicy.ExplicitOverride{
+			HasMode:             true,
+			Mode:                dbCompressionModeToPolicy(compression),
+			HasBlockCodec:       true,
+			BlockCodec:          valuelogBlockCodecFromDB(configured),
+			HasAutoPolicy:       true,
+			AutoPolicy:          dbAutoPolicyToPolicy(autoPolicy),
+			AllowOuterLeafZSTD:  allowOuterLeafZSTD,
+			DisableGenerational: disableGenerational,
+		},
+	}
+}
+
+func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspolicy.Intent {
+	if db == nil {
+		return compresspolicy.Intent{Tier: tier}
+	}
+	return compresspolicyIntentFromOptions(
+		tier,
+		db.valueLogCompressionGoal,
+		db.durability,
+		db.valueLogCompression,
+		db.valueLogAutoPolicy,
+		db.valueLogBlockCodec,
+		db.allowOuterLeafZSTD,
+		db.valueLogGenerationPolicy == ValueLogGenerationOff,
+	)
+}
+
+func valueLogBlockCodecForOptionsAndTier(
+	tier compresspolicy.LifecycleTier,
+	goal CompressionGoal,
+	durability DurabilityMode,
+	compression ValueLogCompressionMode,
+	autoPolicy ValueLogAutoPolicy,
+	configured ValueLogBlockCodec,
+	disableGenerational bool,
+) valuelog.BlockCodec {
+	intent := compresspolicyIntentFromOptions(
+		tier,
+		goal,
+		durability,
+		compression,
+		autoPolicy,
+		configured,
+		false,
+		disableGenerational,
+	)
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone {
+		return valuelogBlockCodecFromDB(configured)
+	}
+	return dec.Codec
+}
+
+func valueLogRewriteBlockCodecForOptions(
+	goal CompressionGoal,
+	durability DurabilityMode,
+	compression ValueLogCompressionMode,
+	autoPolicy ValueLogAutoPolicy,
+	configured ValueLogBlockCodec,
+	disableGenerational bool,
+) valuelog.BlockCodec {
+	return valueLogBlockCodecForOptionsAndTier(
+		compresspolicy.TierGen1WarmRewrite,
+		goal,
+		durability,
+		compression,
+		autoPolicy,
+		configured,
+		disableGenerational,
+	)
+}
+
+func valueLogRewriteBlockCodecFromOptions(compression ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec) valuelog.BlockCodec {
+	return valueLogRewriteBlockCodecForOptions(CompressionGoalAuto, DurabilityWALOffRelaxed, compression, autoPolicy, configured, false)
+}
+
+func (db *DB) valueLogBlockCodecForTier(tier compresspolicy.LifecycleTier) valuelog.BlockCodec {
+	if db == nil {
+		return valuelog.BlockCodecSnappy
+	}
+	dec := compresspolicy.Resolve(db.compressPolicyIntent(tier), compresspolicy.StreamObservation{})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone {
+		return valuelogBlockCodecFromDB(db.valueLogBlockCodec)
+	}
+	return dec.Codec
+}
+
+func (db *DB) valueLogRewriteBlockCodec() valuelog.BlockCodec {
+	return db.valueLogBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
+}
+
+func zstdEncoderLevelFromPolicy(level compresspolicy.ZSTDLevelHint) zstd.EncoderLevel {
+	switch level {
+	case compresspolicy.ZSTDLevelDefault:
+		return zstd.SpeedDefault
+	case compresspolicy.ZSTDLevelBetter:
+		return zstd.SpeedBetterCompression
+	default:
+		return zstd.SpeedFastest
+	}
+}
+
+func allowRewriteDictForIntent(intent compresspolicy.Intent) bool {
+	return compresspolicy.AllowsDict(intent)
+}
+
+func allowValueRewriteDictForIntent(intent compresspolicy.Intent) bool {
+	if !compresspolicy.AllowsDict(intent) {
 		return false
 	}
-	c := valueLogRewriteBlockCodecFromOptions(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec)
-	return c == valuelog.BlockCodecZSTD || c == valuelog.BlockCodecZSTDByteSplit4
+	if intent.Goal == compresspolicy.GoalAuto &&
+		intent.Override.HasMode &&
+		intent.Override.Mode == compresspolicy.ModeBlock {
+		return false
+	}
+	return true
+}
+
+func (db *DB) valueLogRewriteTargetCodecIsZSTD() bool {
+	if db == nil {
+		return false
+	}
+	return compresspolicy.TargetCodecIsZSTD(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite))
 }
 
 func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, error) {
@@ -526,32 +691,70 @@ func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, er
 	return has, nil
 }
 
+func leafPageBlockCodecForTier(
+	tier compresspolicy.LifecycleTier,
+	goal CompressionGoal,
+	durability DurabilityMode,
+	compressionMode ValueLogCompressionMode,
+	autoPolicy ValueLogAutoPolicy,
+	configured ValueLogBlockCodec,
+	splitLeafLog bool,
+	allowOuterLeafZSTD bool,
+	disableGenerational bool,
+) valuelog.BlockCodec {
+	if !splitLeafLog && goal == CompressionGoalAuto {
+		return valuelogBlockCodecFromDB(configured)
+	}
+	intent := compresspolicyIntentFromOptions(
+		tier,
+		goal,
+		durability,
+		compressionMode,
+		autoPolicy,
+		configured,
+		allowOuterLeafZSTD,
+		disableGenerational,
+	)
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone {
+		return valuelogBlockCodecFromDB(configured)
+	}
+	return dec.Codec
+}
+
+func (db *DB) leafPageBlockCodecForTier(tier compresspolicy.LifecycleTier) valuelog.BlockCodec {
+	if db == nil {
+		return valuelog.BlockCodecSnappy
+	}
+	return leafPageBlockCodecForTier(
+		tier,
+		db.valueLogCompressionGoal,
+		db.durability,
+		db.valueLogCompression,
+		db.valueLogAutoPolicy,
+		db.valueLogBlockCodec,
+		db.indexOuterLeavesInValueLog,
+		db.allowOuterLeafZSTD,
+		db.valueLogGenerationPolicy == ValueLogGenerationOff,
+	)
+}
+
 func leafPageBlockCodecFromOptions(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool) valuelog.BlockCodec {
 	return leafPageBlockCodecFromOptionsWithZSTD(compressionMode, autoPolicy, configured, splitLeafLog, true)
 }
 
 func leafPageBlockCodecFromOptionsWithZSTD(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool, allowOuterLeafZSTD bool) valuelog.BlockCodec {
-	_ = allowOuterLeafZSTD
-	codec := valuelogBlockCodecFromDB(configured)
-	if !splitLeafLog {
-		return codec
-	}
-	if compressionMode == 0 {
-		compressionMode = ValueLogCompressionAuto
-	}
-	switch compressionMode {
-	case ValueLogCompressionAuto:
-		if codec == valuelog.BlockCodecLZ4 || codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecMinLZ {
-			return codec
-		}
-		if autoPolicy == ValueLogAutoThroughput {
-			return codec
-		}
-		return valuelog.BlockCodecZSTD
-	case ValueLogCompressionBlock, ValueLogCompressionDict:
-		return codec
-	}
-	return codec
+	return leafPageBlockCodecForTier(
+		compresspolicy.TierGen1WarmRewrite,
+		CompressionGoalAuto,
+		DurabilityWALOffRelaxed,
+		compressionMode,
+		autoPolicy,
+		configured,
+		splitLeafLog,
+		allowOuterLeafZSTD,
+		false,
+	)
 }
 
 func scanValueLogSegmentPreferredDictID(seg *valuelog.File) (uint64, error) {
@@ -2162,12 +2365,19 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if db.indexOuterLeavesInValueLog {
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	}
-	writer.blockCompression = db.valueLogCompression != ValueLogCompressionOff
-	writer.blockCodec = valueLogRewriteBlockCodecFromOptions(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
-	if writer.blockCompression &&
-		db.valueLogCompression != ValueLogCompressionOff &&
-		db.valueLogCompression != ValueLogCompressionBlock &&
+	rewriteTier := effectiveRewriteTier(opts.compressionTier)
+	rewriteIntent := db.compressPolicyIntent(rewriteTier)
+	rewriteDec := compresspolicy.Resolve(rewriteIntent, compresspolicy.StreamObservation{})
+	writer.blockCompression = rewriteDec.Enabled
+	writer.blockCodec = db.valueLogBlockCodecForTier(rewriteTier)
+	writer.leafBlockCodec = db.leafPageBlockCodecForTier(rewriteTier)
+	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(rewriteDec.ZSTDLevel)
+	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(rewriteDec.ZSTDLevel)
+	if db.valueLogCompressionGoal == CompressionGoalReadLatency {
+		writer.blockBatchMaxKLimit = rewriteDec.MaxFrameK
+		writer.blockBatchMaxRawCap = rewriteDec.TargetFrameBytes
+	}
+	if allowValueRewriteDictForIntent(rewriteIntent) &&
 		db.valueLogDictCurrentForClass != nil &&
 		db.valueLogDictLookup != nil {
 		dictID, err := db.valueLogDictCurrentForClass(ctx, "single_value")
@@ -2184,7 +2394,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			}
 		}
 	}
-	if db.indexOuterLeavesInValueLog {
+	if db.indexOuterLeavesInValueLog && allowRewriteDictForIntent(rewriteIntent) {
 		leafDictID, leafDictBytes, leafDictUseRawPages, err := db.prepareCurrentRewriteLeafDict()
 		if err != nil {
 			return stats, err
@@ -3874,9 +4084,26 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 	if compressionMode == 0 {
 		compressionMode = ValueLogCompressionAuto
 	}
-	writer.blockCompression = compressionMode != ValueLogCompressionOff
-	writer.blockCodec = valueLogRewriteBlockCodecFromOptions(compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD)
+	offlineIntent := compresspolicyIntentFromOptions(
+		compresspolicy.TierColdCompact,
+		opts.ValueLog.CompressionGoal,
+		opts.Durability,
+		compressionMode,
+		opts.ValueLog.AutoPolicy,
+		opts.ValueLog.BlockCodec,
+		opts.ValueLog.AllowOuterLeafZSTD,
+		opts.ValueLog.Generational.Policy == ValueLogGenerationOff,
+	)
+	offlineDec := compresspolicy.Resolve(offlineIntent, compresspolicy.StreamObservation{})
+	writer.blockCompression = offlineDec.Enabled
+	writer.blockCodec = valueLogBlockCodecForOptionsAndTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
+	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
+	if opts.ValueLog.CompressionGoal == CompressionGoalReadLatency {
+		writer.blockBatchMaxKLimit = offlineDec.MaxFrameK
+		writer.blockBatchMaxRawCap = offlineDec.TargetFrameBytes
+	}
 	if err := writer.ensureWriter(); err != nil {
 		return stats, err
 	}
@@ -3942,12 +4169,17 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 
 	alloc := &pagerAllocator{p: newPager}
 	ptrMap := make(map[recordKey]recordLoc)
-	preferredDictGlobal, err := scanValueLogSetPreferredDictID(state.ValueLogSet)
-	if err != nil {
-		_ = closeReplacement()
-		return stats, err
+	allowOfflineValueDict := allowRewriteDictForIntent(offlineIntent)
+	preferredDictGlobal := uint64(0)
+	if allowOfflineValueDict {
+		var dictScanErr error
+		preferredDictGlobal, dictScanErr = scanValueLogSetPreferredDictID(state.ValueLogSet)
+		if dictScanErr != nil {
+			_ = closeReplacement()
+			return stats, dictScanErr
+		}
 	}
-	if writer.blockCompression && rewriteUsesLeafLog {
+	if rewriteUsesLeafLog && allowRewriteDictForIntent(offlineIntent) {
 		leafDictID, leafDictBytes, leafDictUseRawPages, err := prepareRewriteLeafDict(d.Pager(), state, opts.ValueLog.DictCurrentForClass, opts.ValueLog.DictLeafPayloadMode, opts.ValueLog.DictLookup, opts.ValueLog.DictPut, opts.ValueLog.DictSetCurrentForClass, opts.ValueLog.DictSetLeafPayloadMode, opts.ValueLog.DictTrain)
 		if err != nil {
 			_ = closeReplacement()
@@ -3975,6 +4207,8 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			dictLookup:          opts.ValueLog.DictLookup,
 			preferredDictGlobal: preferredDictGlobal,
 			rawOnly:             rawOnly,
+			disableDict:         !allowOfflineValueDict,
+			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto,
 		}
 		if !rewriter.Valid() {
 			if err := rewriter.Error(); err != nil {
@@ -4354,12 +4588,18 @@ type rewriteWriter struct {
 	leafDirectDest         bool
 	leafDirectDestCreate   func(path string, fileID uint32) (*os.File, rootpublication.StableIdentity, error)
 	lastLeafRecordLen      uint32
+	lastLeafAppendFrames   int
+	lastLeafAppendMaxK     int
 	// blockCompression enables per-frame block compression for dictID=0 append
 	// paths (used by online rewrite). Offline rewrites use AppendRawRecord and do
 	// not consult this setting.
 	blockCompression        bool
 	blockCodec              valuelog.BlockCodec
 	leafBlockCodec          valuelog.BlockCodec
+	blockZSTDLevel          zstd.EncoderLevel
+	leafBlockZSTDLevel      zstd.EncoderLevel
+	blockBatchMaxKLimit     int
+	blockBatchMaxRawCap     int
 	keepIoNsPerByte         float64
 	keepEncodeNsRaw         float64
 	keepSafetyMargin        float64
@@ -4555,6 +4795,10 @@ func (w *rewriteWriter) cloneLeafPageLogLane(seqAlloc *leafLogSeqAllocator, ridA
 	clone.blockCompression = w.blockCompression
 	clone.blockCodec = w.blockCodec
 	clone.leafBlockCodec = w.leafBlockCodec
+	clone.blockZSTDLevel = w.blockZSTDLevel
+	clone.leafBlockZSTDLevel = w.leafBlockZSTDLevel
+	clone.blockBatchMaxKLimit = w.blockBatchMaxKLimit
+	clone.blockBatchMaxRawCap = w.blockBatchMaxRawCap
 	clone.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	clone.SetTemplateCompression(w.templateMode, w.templateCfg, w.templateStore)
 	clone.SetLeafDictMode(w.leafDictID, w.leafDict, w.leafDictUseRawPages)
@@ -5011,10 +5255,23 @@ func cloneRewritePreparedLeafBatch(prepared rewritePreparedLeafBatch) rewritePre
 	return clone
 }
 
+func (w *rewriteWriter) leafBatchMaxK() int {
+	maxK := rewriteLeafLogBatchMaxK
+	if w != nil && w.blockBatchMaxKLimit > 0 && w.blockBatchMaxKLimit < maxK {
+		maxK = w.blockBatchMaxKLimit
+	}
+	if maxK < 1 {
+		maxK = 1
+	}
+	return maxK
+}
+
 func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leafPages [][]byte, capture *rewriteStableOuterLeafCapture, disableLeafDict bool) ([]page.LeafLogPtr, error) {
 	if w == nil {
 		return nil, errors.New("vlog-rewrite: nil writer")
 	}
+	w.lastLeafAppendFrames = 0
+	w.lastLeafAppendMaxK = 0
 	if len(leafPages) == 0 {
 		return nil, nil
 	}
@@ -5023,19 +5280,22 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 		if err != nil {
 			return nil, err
 		}
+		w.lastLeafAppendFrames = 1
+		w.lastLeafAppendMaxK = 1
 		return []page.LeafLogPtr{ptr}, nil
 	}
-	if len(leafPages) > rewriteLeafLogBatchMaxK {
+	leafMaxK := w.leafBatchMaxK()
+	if len(leafPages) > leafMaxK {
 		if capture != nil && w.leafDir != "" {
 			// Capture every chunk's transitive template closure before the first
 			// chunk can initialize or mutate the leaf-log namespace.
-			preparedBatches := make([]rewritePreparedLeafBatch, 0, (len(leafPages)+rewriteLeafLogBatchMaxK-1)/rewriteLeafLogBatchMaxK)
+			preparedBatches := make([]rewritePreparedLeafBatch, 0, (len(leafPages)+leafMaxK-1)/leafMaxK)
 			for start := 0; start < len(leafPages); {
-				end := start + rewriteLeafLogBatchMaxK
+				end := start + leafMaxK
 				if end > len(leafPages) {
 					end = len(leafPages)
 				}
-				if len(leafPages)-end == 1 {
+				if leafMaxK > 2 && len(leafPages)-end == 1 {
 					end--
 				}
 				prepared, err := w.prepareLeafPageBatch(startRID+uint64(start), leafPages[start:end], capture, disableLeafDict)
@@ -5056,8 +5316,10 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 			return ptrs, nil
 		}
 		ptrs := make([]page.LeafLogPtr, 0, len(leafPages))
-		for start := 0; start < len(leafPages); start += rewriteLeafLogBatchMaxK {
-			end := start + rewriteLeafLogBatchMaxK
+		totalFrames := 0
+		maxFrameK := 0
+		for start := 0; start < len(leafPages); start += leafMaxK {
+			end := start + leafMaxK
 			if end > len(leafPages) {
 				end = len(leafPages)
 			}
@@ -5065,8 +5327,14 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 			if err != nil {
 				return nil, err
 			}
+			totalFrames += w.lastLeafAppendFrames
+			if w.lastLeafAppendMaxK > maxFrameK {
+				maxFrameK = w.lastLeafAppendMaxK
+			}
 			ptrs = append(ptrs, chunkPtrs...)
 		}
+		w.lastLeafAppendFrames = totalFrames
+		w.lastLeafAppendMaxK = maxFrameK
 		return ptrs, nil
 	}
 	if w.leafDir == "" {
@@ -5081,6 +5349,8 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 			}
 			ptrs[i] = ptr
 		}
+		w.lastLeafAppendFrames = len(leafPages)
+		w.lastLeafAppendMaxK = 1
 		return ptrs, nil
 	}
 	prepared, err := w.prepareLeafPageBatch(startRID, leafPages, capture, disableLeafDict)
@@ -5172,19 +5442,63 @@ func (w *rewriteWriter) prepareLeafPageBatch(startRID uint64, leafPages [][]byte
 	return prepared, nil
 }
 
+func nextLeafSubBatchEnd(records []valuelog.Record, start, maxK, rawCap int) (end, rawBytes int) {
+	if start >= len(records) {
+		return start, 0
+	}
+	limit := len(records)
+	if maxK > 0 && start+maxK < limit {
+		limit = start + maxK
+	}
+	if rawCap <= 0 {
+		for i := start; i < limit; i++ {
+			rawBytes += len(records[i].Value)
+		}
+		return limit, rawBytes
+	}
+	end = start
+	for end < limit {
+		recBytes := len(records[end].Value)
+		if end > start && rawBytes+recBytes > rawCap {
+			break
+		}
+		rawBytes += recBytes
+		end++
+	}
+	return end, rawBytes
+}
+
 func (w *rewriteWriter) appendPreparedLeafPageBatch(prepared rewritePreparedLeafBatch, capture *rewriteStableOuterLeafCapture) ([]page.LeafLogPtr, error) {
 	records := prepared.records
+	if w.blockBatchMaxRawCap > 0 && len(records) > 1 && prepared.rawPayloadBytes > w.blockBatchMaxRawCap {
+		ptrs := make([]page.LeafLogPtr, 0, len(records))
+		leafMaxK := w.leafBatchMaxK()
+		for start := 0; start < len(records); {
+			end, subRawBytes := nextLeafSubBatchEnd(records, start, leafMaxK, w.blockBatchMaxRawCap)
+			subPtrs, err := w.appendPreparedLeafPageBatchSlice(records[start:end], subRawBytes, prepared.dictID, prepared.dict, capture)
+			if err != nil {
+				return nil, err
+			}
+			ptrs = append(ptrs, subPtrs...)
+			start = end
+		}
+		return ptrs, nil
+	}
+	return w.appendPreparedLeafPageBatchSlice(records, prepared.rawPayloadBytes, prepared.dictID, prepared.dict, capture)
+}
+
+func (w *rewriteWriter) appendPreparedLeafPageBatchSlice(records []valuelog.Record, rawPayloadBytes int, dictID uint64, dict []byte, capture *rewriteStableOuterLeafCapture) ([]page.LeafLogPtr, error) {
 	if err := w.ensureLeafWriterCapture(capture); err != nil {
 		return nil, err
 	}
-	if err := w.maybeRotateLeafForEstimateCapture(rewriteDictFrameRecordLen(prepared.rawPayloadBytes, len(records)), capture); err != nil {
+	if err := w.maybeRotateLeafForEstimateCapture(rewriteDictFrameRecordLen(rawPayloadBytes, len(records)), capture); err != nil {
 		return nil, err
 	}
 	if cap(w.leafBatchValuePtrs) < len(records) {
 		w.leafBatchValuePtrs = make([]page.ValuePtr, len(records))
 	}
 	valuePtrs := w.leafBatchValuePtrs[:len(records)]
-	valuePtrs, _, err := w.leafW.AppendFrameWithStatsInto(prepared.dictID, prepared.dict, records, valuePtrs)
+	valuePtrs, _, err := w.leafW.AppendFrameWithStatsInto(dictID, dict, records, valuePtrs)
 	if err != nil {
 		return nil, err
 	}
@@ -5201,7 +5515,24 @@ func (w *rewriteWriter) appendPreparedLeafPageBatch(prepared rewritePreparedLeaf
 		ptrs[i] = leafPtr
 	}
 	w.records += len(records)
+	w.lastLeafAppendFrames++
+	if len(records) > w.lastLeafAppendMaxK {
+		w.lastLeafAppendMaxK = len(records)
+	}
 	return ptrs, nil
+}
+
+func (w *rewriteWriter) effectiveLeafBlockZSTDLevel() zstd.EncoderLevel {
+	if w == nil {
+		return zstd.SpeedFastest
+	}
+	if w.leafBlockZSTDLevel != 0 {
+		return w.leafBlockZSTDLevel
+	}
+	if w.blockZSTDLevel != 0 {
+		return w.blockZSTDLevel
+	}
+	return zstd.SpeedFastest
 }
 
 func (w *rewriteWriter) newLeafFramePreparer() *valuelog.FramePreparer {
@@ -5211,6 +5542,7 @@ func (w *rewriteWriter) newLeafFramePreparer() *valuelog.FramePreparer {
 		leafCodec = w.blockCodec
 	}
 	fp.SetBlockCompression(leafCodec, w.blockCompression)
+	fp.SetBlockZSTDLevel(w.effectiveLeafBlockZSTDLevel())
 	fp.SetDictFrameEncoderOptions(zstd.SpeedFastest, true)
 	fp.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	return fp
@@ -5386,6 +5718,7 @@ func (w *rewriteWriter) rotate() error {
 			return err
 		}
 		writer.SetBlockCompression(w.blockCodec, w.blockCompression)
+		writer.SetBlockZSTDLevel(w.blockZSTDLevel)
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 		writer.SetCipher(w.cipher)
 		w.w = writer
@@ -5405,6 +5738,7 @@ func (w *rewriteWriter) rotate() error {
 		return err
 	}
 	w.w.SetBlockCompression(w.blockCodec, w.blockCompression)
+	w.w.SetBlockZSTDLevel(w.blockZSTDLevel)
 	w.w.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	w.seq = nextSeq
 	if err := w.noteCreatedSegment(path, fileID, w.w); err != nil {
@@ -5567,6 +5901,7 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 			leafCodec = w.blockCodec
 		}
 		writer.SetBlockCompression(leafCodec, w.blockCompression)
+		writer.SetBlockZSTDLevel(w.effectiveLeafBlockZSTDLevel())
 		writer.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 		writer.SetCipher(w.cipher)
@@ -5599,6 +5934,7 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		leafCodec = w.blockCodec
 	}
 	w.leafW.SetBlockCompression(leafCodec, w.blockCompression)
+	w.leafW.SetBlockZSTDLevel(w.effectiveLeafBlockZSTDLevel())
 	w.leafW.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
 	w.leafW.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	w.leafSeq = nextSeq
@@ -5883,10 +6219,14 @@ func (w *rewriteWriter) appendValueWithDict(dictID uint64, dict []byte, rid uint
 }
 
 func (w *rewriteWriter) blockBatchMaxRawBytes() int {
+	limit := rewriteBlockBatchMaxRawBytes
 	if w != nil && (w.blockCodec == valuelog.BlockCodecZSTD || w.blockCodec == valuelog.BlockCodecZSTDByteSplit4) {
-		return rewriteBlockBatchZSTDMaxRawBytes
+		limit = rewriteBlockBatchZSTDMaxRawBytes
 	}
-	return rewriteBlockBatchMaxRawBytes
+	if w != nil && w.blockBatchMaxRawCap > 0 && w.blockBatchMaxRawCap < limit {
+		limit = w.blockBatchMaxRawCap
+	}
+	return limit
 }
 
 func (w *rewriteWriter) appendBlockValue(rid uint64, value []byte) (page.ValuePtr, error) {
@@ -5894,6 +6234,9 @@ func (w *rewriteWriter) appendBlockValue(rid uint64, value []byte) (page.ValuePt
 		return page.ValuePtr{}, err
 	}
 	maxK := rewriteBlockBatchMaxK
+	if w != nil && w.blockBatchMaxKLimit > 0 && w.blockBatchMaxKLimit < maxK {
+		maxK = w.blockBatchMaxKLimit
+	}
 	if maxK < 1 {
 		maxK = 1
 	}
@@ -6238,6 +6581,8 @@ type rewriteIterator struct {
 	preferredDictGlobal uint64
 	dictCache           map[uint64]rewriteDictCacheEntry
 	rawOnly             bool
+	disableDict         bool
+	enforceTargetCodec  bool
 }
 
 type iteratorWithEntry interface {
@@ -6332,7 +6677,7 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 	)
 	if len(raw) >= valuelog.HeaderSize {
 		frameHeader, rids, offsets, payload, err = valuelog.DecodeFrame(raw[valuelog.HeaderSize:])
-		if err == nil {
+		if err == nil && !it.disableDict {
 			it.notePreferredDictID(ptr.FileID, frameHeader.DictID)
 			if frameHeader.DictID != 0 && it.readValue != nil {
 				// Warm decode path and dict lookup for this source segment so later
@@ -6371,7 +6716,13 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 	}
 	if !it.rawOnly {
 		var reencoded page.ValuePtr
-		reencoded, ok, err = it.reencodeGroupedDictFrame(ptr, frameHeader, rids)
+		reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, frameHeader, rids, offsets)
+		if err != nil {
+			return page.ValuePtr{}, err
+		}
+		if !ok {
+			reencoded, ok, err = it.reencodeGroupedDictFrame(ptr, frameHeader, rids)
+		}
 		if err != nil {
 			return page.ValuePtr{}, err
 		}
@@ -6437,8 +6788,102 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 	}, nil
 }
 
+func (it *rewriteIterator) frameViolatesTargetPolicy(frameHeader valuelog.FrameHeader, offsets []uint32) bool {
+	if it == nil || it.writer == nil || it.rawOnly {
+		return false
+	}
+	if !it.enforceTargetCodec {
+		return false
+	}
+	isCompressed := frameHeader.Flags&valuelog.FrameFlagCompressed != 0
+	hasDict := frameHeader.DictID != 0
+	if !it.writer.blockCompression {
+		return isCompressed || hasDict
+	}
+	if it.disableDict && hasDict {
+		return true
+	}
+	if !hasDict && (!isCompressed || valuelog.BlockCodec(frameHeader.Reserved) != it.writer.blockCodec) {
+		return true
+	}
+	if it.writer.blockBatchMaxKLimit > 0 && int(frameHeader.K) > it.writer.blockBatchMaxKLimit {
+		return true
+	}
+	if it.writer.blockBatchMaxRawCap > 0 && len(offsets) > 1 && int(offsets[len(offsets)-1]) > it.writer.blockBatchMaxRawCap {
+		return true
+	}
+	return false
+}
+
+func (it *rewriteIterator) reencodeFrameForTargetPolicy(ptr page.ValuePtr, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32) (page.ValuePtr, bool, error) {
+	if it == nil || it.writer == nil || it.readValue == nil {
+		return page.ValuePtr{}, false, nil
+	}
+	if !it.frameViolatesTargetPolicy(frameHeader, offsets) {
+		return page.ValuePtr{}, false, nil
+	}
+	k := int(frameHeader.K)
+	if k <= 0 || k > valuelog.MaxFrameK || k > len(rids) || k > 255 {
+		return page.ValuePtr{}, false, nil
+	}
+	for i := 0; i < k; i++ {
+		src := ptr
+		if k > 1 {
+			src = page.ValuePtr{
+				Offset: ptr.Offset,
+				FileID: ptr.FileID,
+				Length: page.ValuePtrMarkGrouped(0, uint8(i)),
+			}
+		}
+		value, err := it.readValue(src)
+		if err != nil {
+			return page.ValuePtr{}, false, err
+		}
+		var dst page.ValuePtr
+		if it.writer.blockCompression {
+			dst, err = it.writer.appendValue(rids[i], value)
+		} else {
+			dst, err = it.writer.appendRawUnencodedValue(rids[i], value)
+		}
+		if err != nil {
+			return page.ValuePtr{}, false, err
+		}
+		subIdx := uint8(i)
+		if k == 1 {
+			subIdx = page.ValuePtrSubIndex(ptr)
+		}
+		it.ptrMap[recordKey{
+			fileID: ptr.FileID,
+			offset: ptr.Offset,
+			subIdx: subIdx,
+		}] = recordLoc{
+			fileID: dst.FileID,
+			offset: dst.Offset,
+			length: dst.Length,
+		}
+	}
+	key := recordKey{
+		fileID: ptr.FileID,
+		offset: ptr.Offset,
+		subIdx: page.ValuePtrSubIndex(ptr),
+	}
+	if mapped, ok := it.ptrMap[key]; ok {
+		return page.ValuePtr{
+			Offset: mapped.offset,
+			FileID: mapped.fileID,
+			Length: mapped.length,
+		}, true, nil
+	}
+	return page.ValuePtr{}, false, fmt.Errorf(
+		"vlog-rewrite: missing mapped target-policy subrecord file=%d offset=%d sub=%d",
+		ptr.FileID,
+		ptr.Offset,
+		page.ValuePtrSubIndex(ptr),
+	)
+}
+
 func (it *rewriteIterator) reencodeGroupedDictFrame(ptr page.ValuePtr, frameHeader valuelog.FrameHeader, rids []uint64) (page.ValuePtr, bool, error) {
-	if it == nil || it.writer == nil || !it.writer.blockCompression || it.readValue == nil {
+	if it == nil || it.writer == nil || !it.writer.blockCompression || it.disableDict || it.readValue == nil {
 		return page.ValuePtr{}, false, nil
 	}
 	if frameHeader.DictID == 0 || frameHeader.K == 0 {
@@ -6504,7 +6949,7 @@ func (it *rewriteIterator) reencodeGroupedDictFrame(ptr page.ValuePtr, frameHead
 }
 
 func (it *rewriteIterator) reencodeGroupedBlockFrameWithDict(ptr page.ValuePtr, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32) (page.ValuePtr, bool, error) {
-	if it == nil || it.writer == nil || !it.writer.blockCompression || it.readValue == nil {
+	if it == nil || it.writer == nil || !it.writer.blockCompression || it.disableDict || it.readValue == nil {
 		return page.ValuePtr{}, false, nil
 	}
 	if frameHeader.DictID != 0 || frameHeader.K <= 1 {
@@ -6694,7 +7139,7 @@ func (it *rewriteIterator) reencodeSingleRecord(ptr page.ValuePtr, frameHeader v
 	// (when available) to increase post-rewrite dict coverage. This runs only in
 	// rewrite, not on the ingest hot path. Treat 4KiB outer-leaf payloads as
 	// eligible even though they are below the generic large-payload threshold.
-	if int(end-start) >= page.PageSize {
+	if !it.disableDict && int(end-start) >= page.PageSize {
 		dictID, err := it.preferredDictID(ptr.FileID)
 		if err != nil {
 			return page.ValuePtr{}, false, err

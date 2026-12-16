@@ -12,9 +12,9 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
-	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -35,10 +35,10 @@ const (
 )
 
 type vlogCodecUpgradeState struct {
-	mu                     sync.Mutex
-	lastAttemptAt          time.Time
-	backoffUntil           time.Time
-	backoffStreak          uint64
+	mu                      sync.Mutex
+	lastAttemptAt           time.Time
+	backoffUntil            time.Time
+	backoffStreak           uint64
 	lastAttemptCommitSeq    uint64
 	lastConvergedCommitSeq  uint64
 	hasConvergedLatch       bool
@@ -116,21 +116,11 @@ func privateCOWVlogCodecUpgradeMinActiveBytes() int64 {
 // HotBlockCodecMinLZEnabled reports whether tiered hot MinLZ -> ZSTD value-log
 // compression is active for this cached DB.
 func (db *DB) HotBlockCodecMinLZEnabled() bool {
-	if db == nil || !db.valueLogHotBlockCodecMinLZ ||
-		db.valueLogGenerationPolicy != uint8(backenddb.ValueLogGenerationHotWarmCold) {
+	if db == nil {
 		return false
 	}
-	if db.valueLogBlockCodec != valuelog.BlockCodecZSTD {
-		return false
-	}
-	switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
-	case vlogCompressionBlock:
-		return true
-	case vlogCompressionDefault, vlogCompressionAuto:
-		return normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoSize
-	default:
-		return false
-	}
+	intent := db.compressPolicyIntent(compresspolicy.TierGen0HotValue, db.valueLogBlockCodec)
+	return compresspolicy.AllowsGen1CodecUpgrade(intent)
 }
 
 func (db *DB) privateCOWValueLogCodecUpgradeEnabled() bool {
@@ -458,7 +448,7 @@ func (db *DB) sealCandidateActiveMinLZValueLogLaneFenced(ctx context.Context, ca
 //     writer-fenced +2 rotation and retain drop.
 //   - Phase B (~40-70ms bounded rewrite, NO maintenanceActive stall):
 //     flushMu.TryLock() + ValueLogRewriteOnlineForPrivateCOW (1 segment, <=16 MiB)
-//     + COW basis adoption + durable fallback slot convergence.
+//   - COW basis adoption + durable fallback slot convergence.
 //   - Phase C (microsecond GC, only when Phase B rewrote/unreferenced a source):
 //     outside flushMu, PruneRetainedValueLogsForMaintenanceContext + writer-fenced
 //     RunBackendMaintenanceIfCOWIdle(ValueLogGC) + basis refresh so zombie MinLZ

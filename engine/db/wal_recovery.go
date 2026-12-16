@@ -13,13 +13,14 @@ import (
 	"sync"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/engine/page"
 )
 
 type logSegment struct {
@@ -1165,9 +1166,20 @@ func newReplayInlineAppenderWithNextRID(db *DB, segments []logSegment, nextRID u
 	writer.cipher = db.frameCipher
 	writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocator(leafStartSeq))
-	writer.blockCompression = db.valueLogCompression != ValueLogCompressionOff
-	writer.blockCodec = valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
+	replayDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite), compresspolicy.StreamObservation{})
+	writer.blockCompression = replayDec.Enabled
+	if db.valueLogCompressionGoal == CompressionGoalAuto {
+		writer.blockCodec = valuelogBlockCodecFromDB(db.valueLogBlockCodec)
+	} else {
+		writer.blockCodec = db.valueLogRewriteBlockCodec()
+	}
+	writer.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
+	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(replayDec.ZSTDLevel)
+	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(replayDec.ZSTDLevel)
+	if db.valueLogCompressionGoal == CompressionGoalReadLatency {
+		writer.blockBatchMaxKLimit = replayDec.MaxFrameK
+		writer.blockBatchMaxRawCap = replayDec.TargetFrameBytes
+	}
 	return &replayInlineAppender{
 		db:      db,
 		writer:  writer,

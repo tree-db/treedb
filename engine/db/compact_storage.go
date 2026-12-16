@@ -15,6 +15,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/pager"
@@ -928,6 +929,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			rewriteOpts.MaxSegmentBytes = opts.ValueLogRewriteMaxSegmentBytes
 			rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
 			rewriteOpts.ReserveRIDs = opts.ReserveRIDs
+			rewriteOpts.compressionTier = compresspolicy.TierColdCompact
 			rewrite, err := db.valueLogRewriteOnlineWithOwner(ctx, rewriteOpts, !maintenanceLocked, owner)
 			stats.ValueLogRewrite = rewrite
 			return err
@@ -2230,6 +2232,7 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 	packOpts := leafGenerationPackFromPlanPackOptions(opts, selection.GenerationIDs)
 	packOpts.privateCOWOwner = owner
 	packOpts.skipLeafPageLogAdvance = true
+	packOpts.compressionTier = compresspolicy.TierColdCompact
 	packOpts.maxCopyAttempts = compactStorageLeafPackCopyAttempts
 	packOpts.shrinkBatchOnConflict = owner == nil
 	packStats, err := db.leafGenerationPackSelectedWithCarry(ctx, packOpts, selectedLeafGenerationPackPlan(selection), lockMaintenance, &carryResult)
@@ -3295,14 +3298,23 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		}
 	}
 	ridAlloc := newRewriteRIDAllocator(nextRID, opts.ReserveRIDs)
+	compactIntent := db.compressPolicyIntent(compresspolicy.TierColdCompact)
+	compactDec := compresspolicy.Resolve(compactIntent, compresspolicy.StreamObservation{})
+	compactZSTDLevel := zstdEncoderLevelFromPolicy(compactDec.ZSTDLevel)
 	newWriter := func(startSeq uint32) *rewriteWriter {
 		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, 0, db.valueLogIdentityPins)
 		w.cipher = db.frameCipher
 		w.ConfigureLeafLog(LeafLogDirPath(db.dir), rewriteLeafLogLaneID, startSeq)
 		w.ridAlloc = ridAlloc
-		w.blockCompression = db.valueLogCompression != ValueLogCompressionOff
-		w.blockCodec = valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-		w.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
+		w.blockCompression = compactDec.Enabled
+		w.blockCodec = db.valueLogBlockCodecForTier(compresspolicy.TierColdCompact)
+		w.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierColdCompact)
+		w.blockZSTDLevel = compactZSTDLevel
+		w.leafBlockZSTDLevel = compactZSTDLevel
+		if db.valueLogCompressionGoal == CompressionGoalReadLatency {
+			w.blockBatchMaxKLimit = compactDec.MaxFrameK
+			w.blockBatchMaxRawCap = compactDec.TargetFrameBytes
+		}
 		return w
 	}
 	var (
@@ -3311,7 +3323,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		leafDictBytes       []byte
 		leafDictUseRawPages bool
 	)
-	if db.valueLogCompression != ValueLogCompressionOff {
+	if allowRewriteDictForIntent(compactIntent) {
 		var (
 			bootstrapWriter *rewriteWriter
 			bootstrapLog    LeafPageLog

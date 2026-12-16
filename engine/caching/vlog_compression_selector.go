@@ -9,6 +9,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/limits"
 	"treedb.dev/internal/valuelog"
 )
@@ -104,13 +105,7 @@ func vlogAutoZSTDMinSavingsOverMinLZ(policy vlogAutoPolicy) float64 {
 // under policy given observed compressed/raw ratios. ZSTD must beat MinLZ by at
 // least the policy's extra-savings threshold to justify ZSTD's higher CPU cost.
 func shouldPreferMinLZOverZSTD(policy vlogAutoPolicy, minlzRatio, zstdRatio float64) bool {
-	minlzRatio = normalizeMetricRatio(minlzRatio)
-	zstdRatio = normalizeMetricRatio(zstdRatio)
-	if minlzRatio <= 0 {
-		return false
-	}
-	threshold := vlogAutoZSTDMinSavingsOverMinLZ(policy)
-	return zstdRatio > minlzRatio*(1.0-threshold)+1e-9
+	return compresspolicy.ShouldPreferMinLZOverZSTD(vlogAutoZSTDMinSavingsOverMinLZ(policy), minlzRatio, zstdRatio)
 }
 
 var (
@@ -1867,6 +1862,72 @@ func (db *DB) storageFirstMediumValueLogAuto(unitPayloadBytes int) bool {
 		unitPayloadBytes < largePayloadBlockTargetMinPayloadBytes
 }
 
+func vlogCompressionModeToPolicy(mode uint8) compresspolicy.CompressionMode {
+	switch normalizeVlogCompressionMode(mode) {
+	case vlogCompressionOff:
+		return compresspolicy.ModeOff
+	case vlogCompressionBlock:
+		return compresspolicy.ModeBlock
+	case vlogCompressionDict:
+		return compresspolicy.ModeDict
+	case vlogCompressionAuto:
+		return compresspolicy.ModeAuto
+	default:
+		return compresspolicy.ModeDefault
+	}
+}
+
+func vlogAutoPolicyToPolicy(policy uint8) compresspolicy.AutoPolicy {
+	switch normalizeVlogAutoPolicy(policy) {
+	case vlogAutoThroughput:
+		return compresspolicy.AutoPolicyThroughput
+	case vlogAutoSize:
+		return compresspolicy.AutoPolicySize
+	default:
+		return compresspolicy.AutoPolicyBalanced
+	}
+}
+
+func (db *DB) compressPolicyDurability() compresspolicy.DurabilitySensitivity {
+	if db == nil {
+		return compresspolicy.DurabilityNoFsync
+	}
+	if db.disableJournal && !db.externalCommandWAL {
+		return compresspolicy.DurabilityNoFsync
+	}
+	if db.relaxedSync {
+		return compresspolicy.DurabilityRelaxed
+	}
+	return compresspolicy.DurabilityStrictFsync
+}
+
+func (db *DB) valueLogGenerationDisabled() bool {
+	return db == nil || db.valueLogGenerationPolicy == uint8(backenddb.ValueLogGenerationOff)
+}
+
+func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier, blockCodec valuelog.BlockCodec) compresspolicy.Intent {
+	if db == nil {
+		return compresspolicy.Intent{Tier: tier}
+	}
+	return compresspolicy.Intent{
+		Goal:       db.valueLogCompressionGoal,
+		Tier:       tier,
+		Durability: db.compressPolicyDurability(),
+		Override: compresspolicy.ExplicitOverride{
+			HasMode:             true,
+			Mode:                vlogCompressionModeToPolicy(db.valueLogCompressionMode),
+			HasBlockCodec:       true,
+			BlockCodec:          blockCodec,
+			HasAutoPolicy:       true,
+			AutoPolicy:          vlogAutoPolicyToPolicy(db.valueLogAutoPolicy),
+			AllowOuterLeafZSTD:  db.valueLogAllowOuterLeafZSTD,
+			DisableLeafHotMinLZ: db.valueLogLeafHotMinLZDisabled,
+			HotValueLogMinLZ:    db.valueLogHotBlockCodecMinLZ,
+			DisableGenerational: db.valueLogGenerationDisabled(),
+		},
+	}
+}
+
 func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured valuelog.BlockCodec) (valuelog.BlockCodec, bool) {
 	if db == nil || l == nil || !db.indexOuterLeavesInValueLog || db.allowZSTDLeafLogForTest {
 		return configured, false
@@ -1874,49 +1935,32 @@ func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured
 	if !db.isLeafLogAppendLane(l) {
 		return configured, false
 	}
-	switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
-	case vlogCompressionDefault, vlogCompressionAuto:
-		if configured == valuelog.BlockCodecLZ4 || configured == valuelog.BlockCodecZSTD || configured == valuelog.BlockCodecMinLZ {
-			return configured, false
-		}
-		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {
-			return configured, false
-		}
-		return valuelog.BlockCodecZSTD, true
-	case vlogCompressionBlock:
-		if configured == valuelog.BlockCodecZSTD && !db.valueLogAllowOuterLeafZSTD {
-			if db.valueLogLeafHotMinLZDisabled {
-				return valuelog.BlockCodecLZ4, true
-			}
-			return valuelog.BlockCodecMinLZ, true
-		}
-		return configured, false
-	default:
+	intent := db.compressPolicyIntent(compresspolicy.TierGen0HotLeaf, configured)
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{PayloadBytes: unitPayloadBytes})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone || dec.Codec == configured {
 		return configured, false
 	}
+	return dec.Codec, true
 }
 
 func (db *DB) preferHotValueLogBlockCodec(l *lane, codec valuelog.BlockCodec) (valuelog.BlockCodec, bool) {
-	if db == nil || l == nil || !db.valueLogHotBlockCodecMinLZ ||
-		db.valueLogGenerationPolicy != uint8(backenddb.ValueLogGenerationHotWarmCold) ||
-		db.valueLogBlockCodec != valuelog.BlockCodecZSTD ||
-		db.isLeafLogAppendLane(l) {
+	if db == nil || l == nil || db.isLeafLogAppendLane(l) {
 		return codec, false
 	}
-	if codec != valuelog.BlockCodecZSTD {
+	if db.valueLogCompressionGoal == compresspolicy.GoalAuto && codec != valuelog.BlockCodecZSTD {
 		return codec, false
 	}
-	switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
-	case vlogCompressionBlock:
-		return valuelog.BlockCodecMinLZ, true
-	case vlogCompressionDefault, vlogCompressionAuto:
-		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize {
+	intent := db.compressPolicyIntent(compresspolicy.TierGen0HotValue, db.valueLogBlockCodec)
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone || dec.Codec == codec {
+		return codec, false
+	}
+	if db.valueLogCompressionGoal == compresspolicy.GoalAuto {
+		if dec.Codec != valuelog.BlockCodecMinLZ || !dec.ShouldUpgradeAtGen1 {
 			return codec, false
 		}
-		return valuelog.BlockCodecMinLZ, true
-	default:
-		return codec, false
 	}
+	return dec.Codec, true
 }
 
 func recordLaneVlogBlockK(l *lane, codec valuelog.BlockCodec, k int) {
@@ -2303,11 +2347,34 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 	return db.clampLiveLeafLogFrameK(l, k)
 }
 
+func (db *DB) compressionGoalFrameLimits(l *lane) (targetFrameBytes int, maxFrameK int) {
+	if db == nil || db.valueLogCompressionGoal != compresspolicy.GoalReadLatency {
+		return 0, 0
+	}
+	tier := compresspolicy.TierGen0HotValue
+	if db.isLeafLogAppendLane(l) {
+		tier = compresspolicy.TierGen0HotLeaf
+	}
+	dec := compresspolicy.Resolve(db.compressPolicyIntent(tier, db.valueLogBlockCodec), compresspolicy.StreamObservation{})
+	if !dec.Enabled {
+		return 0, 0
+	}
+	return dec.TargetFrameBytes, dec.MaxFrameK
+}
+
 // Ordinary balanced compressed ingestion (both block and auto modes) bounds
 // cold point-read decode work to 32 KiB raw frames. Retained/template streams,
 // leaf pages, and size/throughput policies keep their uncapped storage policies.
+// CompressionGoalReadLatency explicitly bounds raw frame size across all lanes
+// (including retained streams) to cap point-read decode latency.
 func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode, codec valuelog.BlockCodec, retained bool) int {
-	if db == nil || writeMode != vlogWriteBlock || retained || db.valueLogTemplateEnabled ||
+	if db == nil || writeMode != vlogWriteBlock {
+		return 0
+	}
+	if targetBytes, _ := db.compressionGoalFrameLimits(l); targetBytes > 0 {
+		return targetBytes
+	}
+	if retained || db.valueLogTemplateEnabled ||
 		normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoBalanced || db.isLeafLogAppendLane(l) {
 		return 0
 	}
@@ -2346,6 +2413,7 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 		}
 		return 1
 	}
+	goalTargetBytes, goalMaxK := db.compressionGoalFrameLimits(l)
 	compressionMode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
 	if compressionMode == vlogCompressionDict &&
 		db.vlogSelectorEnabled(compressionMode) &&
@@ -2356,6 +2424,9 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 		k := records
 		if k > valuelog.MaxFrameK {
 			k = valuelog.MaxFrameK
+		}
+		if goalMaxK > 0 && k > goalMaxK {
+			k = goalMaxK
 		}
 		k = db.clampLiveLeafLogFrameK(l, k)
 		recordLaneVlogBlockK(l, codec, k)
@@ -2411,12 +2482,18 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 			targetCompressedBytes = largePayloadTargetBytes
 		}
 	}
+	if goalTargetBytes > 0 && (targetCompressedBytes <= 0 || targetCompressedBytes > goalTargetBytes) {
+		targetCompressedBytes = goalTargetBytes
+	}
 	k := valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
 	if k < 1 {
 		k = 1
 	}
 	if k > valuelog.MaxFrameK {
 		k = valuelog.MaxFrameK
+	}
+	if goalMaxK > 0 && k > goalMaxK {
+		k = goalMaxK
 	}
 	k = db.clampLiveLeafLogFrameK(l, k)
 	if db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false) == 0 {
@@ -2434,9 +2511,13 @@ func (db *DB) chooseRetainedStorageFirstValueLogBlockWriteK(l *lane, records, ra
 	if ratio <= 0 || ratioSamples == 0 || ratio >= 0.98 {
 		ratio = forcePointerBlockBootstrapRatio
 	}
+	goalTargetBytes, goalMaxK := db.compressionGoalFrameLimits(l)
 	targetCompressedBytes := db.valueLogBlockTargetBytes
 	if targetCompressedBytes < storageFirstRetainedValueLogBlockTargetCompressedBytes {
 		targetCompressedBytes = storageFirstRetainedValueLogBlockTargetCompressedBytes
+	}
+	if goalTargetBytes > 0 && targetCompressedBytes > goalTargetBytes {
+		targetCompressedBytes = goalTargetBytes
 	}
 	k := valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
 	if k < 1 {
@@ -2444,6 +2525,9 @@ func (db *DB) chooseRetainedStorageFirstValueLogBlockWriteK(l *lane, records, ra
 	}
 	if k > valuelog.MaxFrameK {
 		k = valuelog.MaxFrameK
+	}
+	if goalMaxK > 0 && k > goalMaxK {
+		k = goalMaxK
 	}
 	k = db.clampLiveLeafLogFrameK(l, k)
 	recordLaneVlogBlockK(l, codec, k)

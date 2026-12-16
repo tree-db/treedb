@@ -323,7 +323,7 @@ type DB struct {
 	pendingValueLogPreSpillFileIDRefs map[uint32]int
 	pendingValueLogAppendPtrRefs      map[page.ValuePtr]int
 	updateLocks                       keyupdate.Locks
-	maintenanceMu                     sync.Mutex
+	maintenanceMu                     ctxMutex
 	stableIndexCaptures               atomic.Int64
 	durableCandidateIndexCaptures     atomic.Int64
 	combineMu                         sync.Mutex
@@ -7209,4 +7209,66 @@ func (db *DB) outerLeafReuseDependenciesActive(candidateFileIDs []uint32) bool {
 		db.leafGenerationPendingMu.Unlock()
 	}
 	return true
+}
+
+// ctxMutex is a zero-value-usable binary semaphore supporting Lock, Unlock,
+// TryLock, and event-driven context cancellation via LockContext.
+type ctxMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *ctxMutex) init() {
+	m.once.Do(func() {
+		m.ch = make(chan struct{}, 1)
+	})
+}
+
+func (m *ctxMutex) Lock() {
+	m.init()
+	m.ch <- struct{}{}
+}
+
+func (m *ctxMutex) Unlock() {
+	m.init()
+	select {
+	case <-m.ch:
+	default:
+		panic("treedb: unlock of unlocked maintenance mutex")
+	}
+}
+
+func (m *ctxMutex) TryLock() bool {
+	m.init()
+	select {
+	case m.ch <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *ctxMutex) LockContext(ctx context.Context) error {
+	if ctx == nil || ctx.Done() == nil {
+		m.Lock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.init()
+	select {
+	case m.ch <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-m.ch
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (db *DB) lockMaintenanceContext(ctx context.Context) error {
+	return db.maintenanceMu.LockContext(ctx)
 }

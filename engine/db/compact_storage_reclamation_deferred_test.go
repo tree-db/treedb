@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -21,19 +22,22 @@ func TestCompactStorageReclamationPreservesJoinedFailures(t *testing.T) {
 		{"stale", ErrRecoverableRootSetStale, true},
 		{"wrapped-stale", fmt.Errorf("capture: %w", ErrRecoverableRootSetStale), true},
 		{"joined-stale", errors.Join(ErrRecoverableRootSetStale, ErrRecoverableRootSetStale), true},
+		{"joined-coordinator-stale", errors.Join(ErrRecoverableRootSetStale, rootpublication.ErrInvalidCandidate), true},
+		{"bare-invalid-candidate", rootpublication.ErrInvalidCandidate, false},
+		{"joined-recovery-required", errors.Join(ErrRecoverableRootSetStale, rootpublication.ErrRecoveryRequired), false},
 		{"joined-cleanup", errors.Join(ErrRecoverableRootSetStale, ioFailure), false},
 		{"wrapped-joined-cleanup", fmt.Errorf("capture: %w", errors.Join(ErrRecoverableRootSetStale, ioFailure)), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var database DB
 			var stats CompactStorageStats
-			err := database.runCompactStorageReclamationPhase(&stats, "gc", func() error { return tc.err })
+			err := database.runCompactStorageReclamationPhase(context.Background(), &stats, "gc", func() error { return tc.err })
 			if tc.deferred {
 				if err != nil || len(stats.Phases) != 1 || stats.Phases[0].Status != CompactStoragePhaseStatusDeferred {
 					t.Fatalf("pure contention not deferred: err=%v phases=%+v", err, stats.Phases)
 				}
-			} else if !errors.Is(err, ioFailure) || stats.Phases[0].Status == CompactStoragePhaseStatusDeferred {
-				t.Fatalf("mixed cleanup failure hidden: err=%v phases=%+v", err, stats.Phases)
+			} else if err == nil || stats.Phases[0].Status == CompactStoragePhaseStatusDeferred {
+				t.Fatalf("non-contention failure hidden: err=%v phases=%+v", err, stats.Phases)
 			}
 		})
 	}

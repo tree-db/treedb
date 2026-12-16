@@ -13,31 +13,51 @@ import (
 	"time"
 
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 )
 
 const (
 	defaultBackgroundStorageCompactionInterval = 10 * time.Minute
 	envDisableBackgroundStorageCompaction      = "TREEDB_DISABLE_BACKGROUND_STORAGE_COMPACTION"
 
-	defaultBgCompactBand1Ratio             = 1.08
-	defaultBgCompactBand1RatioMinBytes     = 4 << 20
-	defaultBgCompactBand1MinBytes          = 16 << 20
-	defaultBgCompactBand2Ratio             = 1.25
-	defaultBgCompactBand2MinBytes          = 128 << 20
-	defaultBgCompactBand1LeafGenCount      = 12
-	defaultBgCompactBand2LeafGenCount      = 24
-	defaultBgCompactMaxBacklogDeferrals    = 3
-	defaultBgCompactMaxBacklogDeferAge     = 2 * time.Minute
-	defaultBgCompactBacklogRetryInterval   = 30 * time.Second
-	defaultBgCompactWriteKickBytes         = 32 << 20
-	defaultBgCompactWriteQuietWindow       = 5 * time.Second
-	defaultBgCompactWriteKickMaxWait       = 30 * time.Second
-	defaultBgCompactBackoffBase            = 10 * time.Minute
-	defaultBgCompactBackoffMax             = 4 * time.Hour
-	defaultBgCompactBackoffResetWriteBytes = 64 << 20
-	defaultBgCompactMinProgressFloorBytes  = 64 << 10
-	defaultBgCompactMinProgressBytes       = 2 << 20
+	defaultBgCompactBand1Ratio                              = 1.08
+	defaultBgCompactBand1RatioMinBytes                      = 4 << 20
+	defaultBgCompactBand1MinBytes                           = 16 << 20
+	defaultBgCompactBand2Ratio                              = 1.25
+	defaultBgCompactBand2MinBytes                           = 128 << 20
+	defaultBgCompactBand1LeafGenCount                       = 12
+	defaultBgCompactBand2LeafGenCount                       = 24
+	defaultBgCompactMaxBacklogDeferrals                     = 3
+	defaultBgCompactMaxBacklogDeferAge                      = 2 * time.Minute
+	defaultBgCompactBacklogRetryInterval                    = 30 * time.Second
+	defaultBgCompactWriteKickBytes                          = 32 << 20
+	defaultBgCompactWriteQuietWindow                        = 5 * time.Second
+	defaultBgCompactWriteKickMaxWait                        = 30 * time.Second
+	defaultBgCompactBackoffBase                             = 10 * time.Minute
+	defaultBgCompactBackoffMax                              = 4 * time.Hour
+	defaultBgCompactBackoffResetWriteBytes                  = 64 << 20
+	defaultBgCompactMinProgressFloorBytes                   = 64 << 10
+	defaultBgCompactMinProgressBytes                        = 2 << 20
+	defaultBgCompactAutonomousLeafPackMaxPasses             = 4
+	defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes = 256 << 20
+	defaultBgCompactAutonomousMinProgressCapBytes           = 16 << 20
 )
+
+func autonomousCompactStorageOptions(mode CompactStorageMode) CompactStorageOptions {
+	// Keep LeafPackMaxBytesToCopyPerPass at zero so Quick mode uses its 256 MiB
+	// default and Full mode preserves its 1 GiB single-generation ceiling
+	// (preventing >256 MiB sealed generations from becoming permanently
+	// ineligible), while capping multi-pass count and value-log rewrite bytes.
+	opts := CompactStorageOptions{
+		Mode:                          mode,
+		AllowStaleAuditSnapshot:       true,
+		ValueLogRewriteMaxCopiedBytes: defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes,
+	}
+	if mode != CompactStorageQuick {
+		opts.LeafPackMaxPasses = defaultBgCompactAutonomousLeafPackMaxPasses
+	}
+	return opts
+}
 
 type bgStorageBand int
 
@@ -930,6 +950,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		hookDidWork bool
 		coreDidWork bool
 		coreRan     bool
+		coreOpts    CompactStorageOptions
 		coreStats   CompactStorageStats
 	)
 
@@ -961,10 +982,14 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	}
 
 	if assessment.coreActionable || hookDidWork {
-		coreStats, err = w.compactCore(runCtx, db, CompactStorageOptions{
+		coreOpts = CompactStorageOptions{
 			Mode:                    mode,
 			AllowStaleAuditSnapshot: true,
-		})
+		}
+		if autonomous {
+			coreOpts = autonomousCompactStorageOptions(mode)
+		}
+		coreStats, err = w.compactCore(runCtx, db, coreOpts)
 		if err != nil {
 			partialCoreWork := compactStorageDidWork(coreStats)
 			anyWork := hookDidWork || partialCoreWork
@@ -1044,10 +1069,25 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			if !coreRan {
 				coreMadeProgress = false
 			} else {
+				afterIndexVacuumUnsupported := compactStoragePhaseUnsupported(coreStats.Phases, "index-vacuum")
 				afterCoreReclaimable := corePlanReclaimableBytes(coreStats)
+				beforeCoreReclaimable := assessment.coreReclaimableBytes
+				// If planning counted actionable index freelist pages but
+				// execution reported index-vacuum Unsupported, exclude the
+				// planned freelist estimate from the progress delta so an
+				// unshrunk unsupported vacuum cannot masquerade as reclaimed
+				// storage and suppress no-progress backoff.
+				if afterIndexVacuumUnsupported && assessment.indexVacuumActionable {
+					indexPlannedBytes := corePlanIndexVacuumReclaimableBytes(corePlan)
+					if beforeCoreReclaimable > indexPlannedBytes {
+						beforeCoreReclaimable -= indexPlannedBytes
+					} else {
+						beforeCoreReclaimable = 0
+					}
+				}
 				var reclaimedBytes int64
-				if assessment.coreReclaimableBytes > afterCoreReclaimable {
-					reclaimedBytes = assessment.coreReclaimableBytes - afterCoreReclaimable
+				if beforeCoreReclaimable > afterCoreReclaimable {
+					reclaimedBytes = beforeCoreReclaimable - afterCoreReclaimable
 				}
 				directReclaimed := saturatingAddInt64(
 					saturatingAddInt64(coreStats.ValueLogGC.BytesDeleted, coreStats.LeafGenerationGC.BytesDeleted),
@@ -1059,7 +1099,6 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				if directReclaimed > reclaimedBytes {
 					reclaimedBytes = directReclaimed
 				}
-				afterIndexVacuumUnsupported := compactStoragePhaseUnsupported(coreStats.Phases, "index-vacuum")
 				afterIndexVacuumActionable := coreStats.RemainingDebt.IndexVacuumRequired &&
 					runtime.GOOS != "windows" &&
 					!afterIndexVacuumUnsupported
@@ -1096,6 +1135,8 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				}
 				if mode == CompactStorageQuick && minProgress > defaultBgCompactMinProgressBytes {
 					minProgress = defaultBgCompactMinProgressBytes
+				} else if autonomous && minProgress > defaultBgCompactAutonomousMinProgressCapBytes {
+					minProgress = defaultBgCompactAutonomousMinProgressCapBytes
 				}
 				// If index-vacuum was planned as actionable but execution reported
 				// Unsupported (e.g. private-COW / nativeSemanticActive) with no other
@@ -1117,9 +1158,17 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				// so continuous writers do not stall in 10m backoff mid-convergence,
 				// while quiescent or zero-work irreducible debt still backs off.
 				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes
+				// A budget-capped value-log rewrite slice can migrate live
+				// pointers out of a large (>256 MiB) segment without
+				// unreferencing the source segment until a subsequent slice
+				// completes. Credit that bounded migration as incremental
+				// progress so multi-slice evacuation does not stall in backoff.
+				boundedRewriteSliceProgress := coreOpts.ValueLogRewriteMaxCopiedBytes > 0 &&
+					coreStats.ValueLogRewrite.RecordsCopied > 0 &&
+					coreStats.ValueLogRewrite.SourceBytesProcessed >= minProgress
 				leafGensReduced := assessment.actionableLeafGens >= defaultBgCompactBand1LeafGenCount &&
 					afterActionableLeafGens < assessment.actionableLeafGens
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || leafGensReduced || deferredOnContention || activeWriteDilution)
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || boundedRewriteSliceProgress || leafGensReduced || deferredOnContention || activeWriteDilution)
 			}
 		}
 
@@ -1142,10 +1191,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx context.Context, db *DB, now time.Time, beforeFgBytes uint64) (bool, error) {
 	w.inMaintenance.Store(true)
-	coreStats, err := w.compactCore(ctx, db, CompactStorageOptions{
-		Mode:                    CompactStorageFull,
-		AllowStaleAuditSnapshot: true,
-	})
+	coreStats, err := w.compactCore(ctx, db, autonomousCompactStorageOptions(CompactStorageFull))
 	w.inMaintenance.Store(false)
 
 	w.runs.Add(1)
@@ -1312,6 +1358,20 @@ func actionableCoreLeafPackDebt(corePlan CompactStorageStats) (generations int, 
 	return d.LeafPackGenerations, d.LeafPackBytes
 }
 
+func corePlanIndexVacuumReclaimableBytes(corePlan CompactStorageStats) int64 {
+	d := corePlan.RemainingDebt
+	if !d.IndexVacuumRequired ||
+		runtime.GOOS == "windows" ||
+		compactStoragePhaseUnsupported(corePlan.Phases, "index-vacuum") ||
+		d.IndexVacuumFreelistReclaimablePages == 0 {
+		return 0
+	}
+	if d.IndexVacuumFreelistReclaimablePages > uint64(math.MaxInt64/page.PageSize) {
+		return math.MaxInt64
+	}
+	return int64(d.IndexVacuumFreelistReclaimablePages) * page.PageSize
+}
+
 func corePlanReclaimableBytes(corePlan CompactStorageStats) int64 {
 	var total int64
 	_, vlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
@@ -1328,6 +1388,9 @@ func corePlanReclaimableBytes(corePlan CompactStorageStats) int64 {
 	}
 	if d.LeafGCBytes > 0 {
 		total = saturatingAddInt64(total, d.LeafGCBytes)
+	}
+	if indexReclaimBytes := corePlanIndexVacuumReclaimableBytes(corePlan); indexReclaimBytes > 0 {
+		total = saturatingAddInt64(total, indexReclaimBytes)
 	}
 	return total
 }

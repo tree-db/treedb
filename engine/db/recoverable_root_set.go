@@ -4,17 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"io"
 	"math"
 	"os"
 	"sync"
 	"sync/atomic"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 // ErrRecoverableRootSetStale reports that a recovery-selectable root changed
@@ -146,7 +146,9 @@ func (db *DB) CaptureRecoverableRootSet(ctx context.Context) (*RecoverableRootSe
 	if db == nil {
 		return nil, ErrClosed
 	}
-	db.maintenanceMu.Lock()
+	if err := db.lockMaintenanceContext(ctx); err != nil {
+		return nil, err
+	}
 	defer db.maintenanceMu.Unlock()
 	return db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
 }
@@ -159,7 +161,9 @@ func (db *DB) CaptureRecoverableRootSetForInspection(ctx context.Context) (*Reco
 	if db == nil {
 		return nil, ErrClosed
 	}
-	db.maintenanceMu.Lock()
+	if err := db.lockMaintenanceContext(ctx); err != nil {
+		return nil, err
+	}
 	defer db.maintenanceMu.Unlock()
 	return db.captureRecoverableRootSetForInspectionWithMaintenanceLockHeld(ctx)
 }

@@ -1,6 +1,7 @@
 package valuelog
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -296,11 +297,25 @@ func MaxRIDFromSegmentsWithCacheStats(dir string, segments []RIDWatermarkSegment
 // bounded worker pool (min(runtime.GOMAXPROCS(0), 8)) when scanning multiple
 // segments.
 func ScanSegmentsMaxRID(segments []RIDWatermarkSegment) (uint64, int, error) {
+	return ScanSegmentsMaxRIDContext(context.Background(), segments)
+}
+
+// ScanSegmentsMaxRIDContext physically scans segments for their maximum RID
+// using a bounded worker pool (min(runtime.GOMAXPROCS(0), 8)) when scanning
+// multiple segments, stopping promptly when ctx is canceled or its deadline
+// expires.
+func ScanSegmentsMaxRIDContext(ctx context.Context, segments []RIDWatermarkSegment) (uint64, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	if len(segments) == 0 {
 		return 0, 0, nil
 	}
 	if len(segments) == 1 {
-		segMax, didScan, err := scanSegmentMaxRID(segments[0].Path, segments[0].FileID)
+		segMax, didScan, err := scanSegmentMaxRIDContext(ctx, segments[0].Path, segments[0].FileID)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -342,12 +357,21 @@ func ScanSegmentsMaxRID(segments []RIDWatermarkSegment) (uint64, int, error) {
 				if stop.Load() {
 					break
 				}
+				if err := ctx.Err(); err != nil {
+					stop.Store(true)
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					break
+				}
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= len(segments) {
 					break
 				}
 				seg := segments[idx]
-				segMax, didScan, err := scanSegmentMaxRID(seg.Path, seg.FileID)
+				segMax, didScan, err := scanSegmentMaxRIDContext(ctx, seg.Path, seg.FileID)
 				if err != nil {
 					stop.Store(true)
 					mu.Lock()
@@ -376,10 +400,16 @@ func ScanSegmentsMaxRID(segments []RIDWatermarkSegment) (uint64, int, error) {
 	if firstErr != nil {
 		return 0, scannedCount, firstErr
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, scannedCount, err
+	}
 	return maxRID, scannedCount, nil
 }
 
-func scanSegmentMaxRID(path string, fileID uint32) (uint64, bool, error) {
+func scanSegmentMaxRIDContext(ctx context.Context, path string, fileID uint32) (uint64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
 	reader, err := NewReaderWithBufferSize(path, fileID, ridWatermarkScanReaderBufferSize)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -390,7 +420,15 @@ func scanSegmentMaxRID(path string, fileID uint32) (uint64, bool, error) {
 	RIDWatermarkScannedSegments.Add(1)
 	reader.DisableValueDecode()
 	var maxRID uint64
+	var records uint64
 	for {
+		if records&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				_ = reader.Close()
+				return 0, false, err
+			}
+		}
+		records++
 		rid, _, err := reader.ReadNextMeta()
 		if err == nil {
 			if rid > maxRID {

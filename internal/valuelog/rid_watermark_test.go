@@ -1,7 +1,9 @@
 package valuelog
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -367,5 +369,44 @@ func TestRIDWatermark_WriteNoSyncAndDeduplicate(t *testing.T) {
 	}
 	if got := renameEvents.Load(); got != 5 {
 		t.Fatalf("SaveRIDWatermark after prune emitted %d total renames, want 5", got)
+	}
+}
+
+func TestScanSegmentsMaxRIDContextCancelsPromptly(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	vlogDir := filepath.Join(dir, "value_vlog")
+	var segs []RIDWatermarkSegment
+	for i := uint32(1); i <= 4; i++ {
+		segs = append(segs, writeTestRIDSegment(t, vlogDir, 0, i, uint64(i*10), uint64(i*10+1)))
+	}
+
+	// Pre-canceled context returns context.Canceled immediately with 0 scans.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, scanned, err := ScanSegmentsMaxRIDContext(canceledCtx, segs)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ScanSegmentsMaxRIDContext(canceled) err=%v want context.Canceled", err)
+	}
+	if scanned != 0 {
+		t.Fatalf("ScanSegmentsMaxRIDContext(canceled) scanned=%d want 0", scanned)
+	}
+
+	// Expired deadline returns context.DeadlineExceeded immediately.
+	expiredCtx, expireCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	_, _, err = ScanSegmentsMaxRIDContext(expiredCtx, segs[:1])
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ScanSegmentsMaxRIDContext(expired single) err=%v want context.DeadlineExceeded", err)
+	}
+
+	// Live context matches ScanSegmentsMaxRID.
+	gotMax, gotScanned, err := ScanSegmentsMaxRIDContext(context.Background(), segs)
+	if err != nil {
+		t.Fatalf("ScanSegmentsMaxRIDContext(live): %v", err)
+	}
+	if gotMax != 41 || gotScanned != len(segs) {
+		t.Fatalf("ScanSegmentsMaxRIDContext(live) got (%d, %d) want (41, %d)", gotMax, gotScanned, len(segs))
 	}
 }

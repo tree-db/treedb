@@ -228,29 +228,6 @@ func (db *DB) VacuumOnlinePhase() string {
 	return phase
 }
 
-func lockVacuumMaintenanceContext(ctx context.Context, mu *sync.Mutex) error {
-	if ctx.Done() == nil {
-		mu.Lock()
-		return nil
-	}
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if mu.TryLock() {
-			if err := ctx.Err(); err != nil {
-				mu.Unlock()
-				return err
-			}
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
 type vacuumRecorder struct {
 	active atomic.Bool
 	mu     sync.Mutex
@@ -603,7 +580,7 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 			hook()
 		}
 		db.vacuumOnlinePhase.Store("maintenance-admission")
-		if err := lockVacuumMaintenanceContext(ctx, &db.maintenanceMu); err != nil {
+		if err := db.lockMaintenanceContext(ctx); err != nil {
 			return err
 		}
 		defer db.maintenanceMu.Unlock()

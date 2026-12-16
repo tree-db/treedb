@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -2843,13 +2844,18 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if err := db.commandWALPoisonedError(); err != nil {
 		return stats, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if lockMaintenance {
 		if hook := db.testStorageMaintenanceBeforeLockHook; hook != nil {
 			hook("value-log-rewrite")
 		}
 	}
 	if lockMaintenance {
-		db.maintenanceMu.Lock()
+		if err := db.lockMaintenanceContext(ctx); err != nil {
+			return stats, err
+		}
 		defer db.maintenanceMu.Unlock()
 	}
 	if owner != nil && owner != db.privateCOWOwner {
@@ -2865,9 +2871,6 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		if err := hook("value-log-rewrite"); err != nil {
 			return stats, err
 		}
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	if opts.ReserveRIDs == nil {
 		// A live appender may have advanced the RID namespace beyond what a disk
@@ -3071,7 +3074,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			releaseSet()
 			return stats, fmt.Errorf("list value-log segments for rewrite rid selection in %s: %w", db.dir, err)
 		}
-		nextRID, err = rewriteRIDStartScanner(segments)
+		nextRID, err = scanRewriteRIDStartContext(ctx, segments)
 		if err != nil {
 			releaseSet()
 			return stats, fmt.Errorf("scan rewrite rid start in %s: %w", db.dir, err)
@@ -3161,7 +3164,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 	}
 	if opts.ReserveRIDs == nil && nextRID == 0 {
-		nextRID, err = rewriteRIDStartScanner(segments)
+		nextRID, err = scanRewriteRIDStartContext(ctx, segments)
 		if err != nil {
 			return stats, fmt.Errorf("scan rewrite rid start in %s: %w", db.dir, err)
 		}
@@ -3926,7 +3929,24 @@ func (db *DB) valueLogRewriteLeafGenerationProtectedSystemRootIDs(opts ValueLogR
 	return out
 }
 
+func scanRewriteRIDStartContext(ctx context.Context, segments []logSegment) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if reflect.ValueOf(rewriteRIDStartScanner).Pointer() == reflect.ValueOf(nextRewriteRIDStart).Pointer() {
+		return nextRewriteRIDStartContext(ctx, segments)
+	}
+	return rewriteRIDStartScanner(segments)
+}
+
 func nextRewriteRIDStart(segments []logSegment) (uint64, error) {
+	return nextRewriteRIDStartContext(context.Background(), segments)
+}
+
+func nextRewriteRIDStartContext(ctx context.Context, segments []logSegment) (uint64, error) {
 	vSegs := make([]valuelog.RIDWatermarkSegment, 0, len(segments))
 	for _, segment := range segments {
 		if !segment.valueLog {
@@ -3937,7 +3957,7 @@ func nextRewriteRIDStart(segments []logSegment) (uint64, error) {
 			FileID: segment.fileID,
 		})
 	}
-	maxRID, _, err := valuelog.ScanSegmentsMaxRID(vSegs)
+	maxRID, _, err := valuelog.ScanSegmentsMaxRIDContext(ctx, vSegs)
 	if err != nil {
 		return 0, err
 	}

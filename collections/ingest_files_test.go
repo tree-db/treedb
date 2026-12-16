@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/tree-db/compress/gzip"
 	backenddb "treedb.dev/engine/db"
@@ -1262,6 +1263,9 @@ func TestIngestFiles_ParallelLineChunkedErrorsEdgeCasesAndRowSchema(t *testing.T
 	if resStop.FilesProcessed != 0 {
 		t.Fatalf("failed file should not increment FilesProcessed, got %d", resStop.FilesProcessed)
 	}
+	if resStop.BytesRead <= 0 {
+		t.Fatalf("expected BytesRead > 0 when chunked feeder stops/cancels on error, got %d", resStop.BytesRead)
+	}
 
 	colIgn := ingestFilesCreateCollection(t, mgr, "chunk_ign", CollectionOptions{DocumentFormat: DocumentFormatJSON})
 	beforeChunks := ingestLineTestChunksDispatched.Load()
@@ -1989,4 +1993,54 @@ func TestIngestFiles_OversizedRowFlushesPendingCommitNoDeadlock(t *testing.T) {
 			t.Fatalf("Get(%q): len=%d err=%v", id, len(doc), err)
 		}
 	}
+}
+
+func TestIngestFiles_DeclaredValueSlabChargedToBudget(t *testing.T) {
+	// Verify appendParquetDoc charges columnDeclaredValue slab size against both
+	// w.batchBytes and ingestByteBudget so wide schemas flush well before BatchSize.
+	const numCols = 64
+	slabRowBytes := int64(numCols) * int64(unsafe.Sizeof(columnDeclaredValue{}))
+	budget := newIngestByteBudget(slabRowBytes * 10)
+	commitCh := make(chan ingestCommitBatch, 16)
+	var ineligible atomic.Bool
+	ws := &ingestWorkerState{
+		docFormat:          DocumentFormatJSON,
+		canPrebuildColumn:  false,
+		preparedIneligible: &ineligible,
+		opts: IngestFilesOptions{
+			BatchSize:        10_000,
+			TargetBatchBytes: slabRowBytes * 3,
+		},
+		commitCh: commitCh,
+		budget:   budget,
+	}
+	defer ws.cleanup()
+
+	// Append 4 tiny-JSON declared rows (32 B each): without slab charging, 4*32 B
+	// would never hit TargetBatchBytes (= 3 * 64 * sizeof(columnDeclaredValue)).
+	// With slab charging, row 3 triggers flush immediately.
+	for i := 0; i < 4; i++ {
+		vals := make([]columnDeclaredValue, numCols)
+		if err := ws.appendParquetDoc(
+			context.Background(),
+			[]byte(fmt.Sprintf("r%d", i)),
+			[]byte(`{"a":1}`),
+			columnDeclaredRow{Values: vals},
+			true,
+			16,
+		); err != nil {
+			t.Fatalf("appendParquetDoc row %d: %v", i, err)
+		}
+	}
+	if len(commitCh) != 1 {
+		t.Fatalf("expected 1 flushed batch triggered by declared-value slab bytes, got %d (remaining rows=%d batchBytes=%d)", len(commitCh), len(ws.ids), ws.batchBytes)
+	}
+	b := <-commitCh
+	if len(b.ids) != 3 {
+		t.Fatalf("expected flush at 3 rows (3*slabRowBytes >= TargetBatchBytes), got %d rows", len(b.ids))
+	}
+	if b.budgetBytes < 3*slabRowBytes {
+		t.Fatalf("expected budgetBytes >= %d, got %d", 3*slabRowBytes, b.budgetBytes)
+	}
+	budget.release(b.budgetBytes)
 }

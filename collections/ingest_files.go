@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/buger/jsonparser"
 	"github.com/tree-db/compress/gzip"
@@ -1631,6 +1632,9 @@ func (w *ingestWorkerState) appendParquetDoc(
 	hasDeclared bool,
 	approxBytes int64,
 ) error {
+	if hasDeclared && len(declaredRow.Values) > 0 {
+		approxBytes += int64(len(declaredRow.Values)) * int64(unsafe.Sizeof(columnDeclaredValue{}))
+	}
 	needFlush := false
 	if w.budget != nil && approxBytes > 0 {
 		if len(w.ids) == 0 {
@@ -2347,12 +2351,14 @@ func feedIngestLineFileChunks(
 	defer func() { _ = f.Close() }()
 
 	cr := &ingestCountingReader{r: f}
+	defer func() {
+		bytesRead.Add(cr.n)
+	}()
 	var reader io.Reader = cr
 	format, isGzip := detectIngestFileFormat(path, opts.Format)
 	if isGzip {
 		gz, gzErr := gzip.NewReader(cr)
 		if gzErr != nil {
-			bytesRead.Add(cr.n)
 			recordErr(fmt.Errorf("collections: open gzip %q: %w", path, gzErr))
 			return
 		}
@@ -2385,14 +2391,12 @@ func feedIngestLineFileChunks(
 			}
 			rawLine, eof, readErr := readIngestLine(br, hdrBuf[:0], opts.MaxLineBytes)
 			if readErr != nil {
-				bytesRead.Add(cr.n)
 				fs.hadErr.Store(true)
 				recordErr(fmt.Errorf("collections: read %q line %d: %w", path, lineNum+1, readErr))
 				return
 			}
 			hdrBuf = rawLine
 			if len(rawLine) == 0 && eof {
-				bytesRead.Add(cr.n)
 				if fs.remaining.Add(-1) == 0 && !fs.hadErr.Load() {
 					filesProcessed.Add(1)
 				}
@@ -2402,7 +2406,6 @@ func feedIngestLineFileChunks(
 			line := trimIngestLineEnding(rawLine)
 			if len(line) == 0 {
 				if eof {
-					bytesRead.Add(cr.n)
 					if fs.remaining.Add(-1) == 0 && !fs.hadErr.Load() {
 						filesProcessed.Add(1)
 					}
@@ -2417,7 +2420,6 @@ func feedIngestLineFileChunks(
 				for i, fld := range fields {
 					name := strings.TrimSpace(string(fld.data))
 					if name == "" {
-						bytesRead.Add(cr.n)
 						fs.hadErr.Store(true)
 						recordErr(fmt.Errorf("collections: %s:%d: empty TSV header column at index %d", path, lineNum, i))
 						return
@@ -2427,7 +2429,6 @@ func feedIngestLineFileChunks(
 				fs.docCols = docCols
 			}
 			if eof {
-				bytesRead.Add(cr.n)
 				if fs.remaining.Add(-1) == 0 && !fs.hadErr.Load() {
 					filesProcessed.Add(1)
 				}
@@ -2473,7 +2474,6 @@ func feedIngestLineFileChunks(
 					break
 				}
 				releaseIngestLineChunkBuf(buf, chunkSize)
-				bytesRead.Add(cr.n)
 				fs.hadErr.Store(true)
 				recordErr(fmt.Errorf("collections: read %q line %d: %w", path, lineNum+1, rerr))
 				return
@@ -2484,7 +2484,6 @@ func feedIngestLineFileChunks(
 		for lastNL < 0 && !eof {
 			if filled > opts.MaxLineBytes {
 				releaseIngestLineChunkBuf(buf, chunkSize)
-				bytesRead.Add(cr.n)
 				fs.hadErr.Store(true)
 				recordErr(fmt.Errorf("collections: read %q line %d: line exceeds max length (%d bytes)", path, lineNum+1, opts.MaxLineBytes))
 				return
@@ -2517,7 +2516,6 @@ func feedIngestLineFileChunks(
 					break
 				}
 				releaseIngestLineChunkBuf(buf, chunkSize)
-				bytesRead.Add(cr.n)
 				fs.hadErr.Store(true)
 				recordErr(fmt.Errorf("collections: read %q line %d: %w", path, lineNum+1, rerr))
 				return
@@ -2530,7 +2528,6 @@ func feedIngestLineFileChunks(
 			nLines := int64(bytes.Count(chunkData, []byte{'\n'}))
 			if len(tail) > opts.MaxLineBytes {
 				releaseIngestLineChunkBuf(buf, chunkSize)
-				bytesRead.Add(cr.n)
 				fs.hadErr.Store(true)
 				recordErr(fmt.Errorf("collections: read %q line %d: line exceeds max length (%d bytes)", path, lineNum+nLines+1, opts.MaxLineBytes))
 				return
@@ -2574,7 +2571,6 @@ func feedIngestLineFileChunks(
 		}
 		if filled > opts.MaxLineBytes {
 			releaseIngestLineChunkBuf(buf, chunkSize)
-			bytesRead.Add(cr.n)
 			fs.hadErr.Store(true)
 			recordErr(fmt.Errorf("collections: read %q line %d: line exceeds max length (%d bytes)", path, lineNum+1, opts.MaxLineBytes))
 			return
@@ -2603,7 +2599,6 @@ func feedIngestLineFileChunks(
 		break
 	}
 
-	bytesRead.Add(cr.n)
 	if fs.remaining.Add(-1) == 0 && !fs.hadErr.Load() {
 		filesProcessed.Add(1)
 	}

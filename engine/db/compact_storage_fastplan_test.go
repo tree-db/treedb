@@ -821,6 +821,111 @@ func TestCompactStorageFastPlan_RetiredOnlyDoesNotTriggerIndexVacuum(t *testing.
 	}
 }
 
+func TestCompactStorageFastPlan_ChunkSlackRespectsSlotCopies(t *testing.T) {
+	dir := t.TempDir()
+	// Create a DB with 4 MiB index chunks (16 x 256 KiB replacement chunks),
+	// populate enough inline-leaf pages (~500 allocated pages) across two
+	// commits so durable slots diverge (slotCopies == 2) with zero freelist
+	// debt, then reopen at 256 KiB chunk size. With 2 slot copies, rebuilding
+	// requires ~2*live + overhead > 16 chunks, so full planning rejects
+	// chunk_slack; metadata-only planning must conservatively reject it too.
+	createOpts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: false,
+		ChunkSize:                  4 << 20,
+	}
+	db, err := Open(createOpts)
+	if err != nil {
+		t.Fatalf("Open create: %v", err)
+	}
+
+	b := db.NewBatch().(*Batch)
+	val := bytes.Repeat([]byte("c"), 512)
+	for i := 0; i < 3200; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("chunk-slack-key-%06d", i)), val); err != nil {
+			closeNoErr(t, b)
+			closeNoErr(t, db)
+			t.Fatalf("Set(%d): %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		closeNoErr(t, b)
+		closeNoErr(t, db)
+		t.Fatalf("WriteSync bulk: %v", err)
+	}
+	closeNoErr(t, b)
+
+	// One tiny second commit so slot0 and slot1 diverge (slotCopies == 2)
+	// while keeping freelist reclaimable pages near zero.
+	b2 := db.NewBatch().(*Batch)
+	if err := b2.Set([]byte("chunk-slack-diverge"), []byte("v2")); err != nil {
+		closeNoErr(t, b2)
+		closeNoErr(t, db)
+		t.Fatalf("Set diverge: %v", err)
+	}
+	if err := b2.WriteSync(); err != nil {
+		closeNoErr(t, b2)
+		closeNoErr(t, db)
+		t.Fatalf("WriteSync diverge: %v", err)
+	}
+	closeNoErr(t, b2)
+	closeNoErr(t, db)
+
+	reopenOpts := createOpts
+	reopenOpts.ChunkSize = 256 << 10
+	reopened, err := Open(reopenOpts)
+	if err != nil {
+		t.Fatalf("Open reopen: %v", err)
+	}
+	defer closeNoErr(t, reopened)
+
+	if got := reopened.compactStorageExpectedVacuumSlotCopies(); got != 2 {
+		t.Fatalf("expected divergent durable slots (slotCopies=2), got %d", got)
+	}
+
+	fullPlan, err := reopened.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageFull,
+	})
+	if err != nil {
+		t.Fatalf("full CompactStoragePlan: %v", err)
+	}
+	if fullPlan.RemainingDebt.IndexVacuumRequired {
+		t.Fatalf("fixture expected full plan to reject index vacuum with 2 slot copies, got debt=%+v", fullPlan.RemainingDebt)
+	}
+
+	metaPlan, err := reopened.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode:         CompactStorageFull,
+		MetadataOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("MetadataOnly CompactStoragePlan: %v", err)
+	}
+	if !metaPlan.Audit.MetadataFastPath {
+		t.Fatalf("expected MetadataFastPath=true, audit=%+v", metaPlan.Audit)
+	}
+	if metaPlan.RemainingDebt.IndexVacuumRequired {
+		t.Fatalf("MetadataOnly spuriously triggered %q with slotCopies=2 while full plan rejected it (meta=%+v full=%+v)",
+			metaPlan.RemainingDebt.IndexVacuumReason, metaPlan.RemainingDebt, fullPlan.RemainingDebt)
+	}
+
+	autoPlan, err := reopened.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode:                    CompactStorageFull,
+		AllowStaleAuditSnapshot: true,
+	})
+	if err != nil {
+		t.Fatalf("AllowStaleAuditSnapshot CompactStoragePlan: %v", err)
+	}
+	if autoPlan.Audit.MetadataFastPath {
+		t.Fatalf("AllowStaleAuditSnapshot spuriously short-circuited on chunk_slack with slotCopies=2: audit=%+v debt=%+v",
+			autoPlan.Audit, autoPlan.RemainingDebt)
+	}
+	if autoPlan.RemainingDebt.IndexVacuumRequired {
+		t.Fatalf("AllowStaleAuditSnapshot unexpectedly required index vacuum: %+v", autoPlan.RemainingDebt)
+	}
+}
+
 func TestCompactStorageFastPlan_ContinuousWriter50msNoStaleStarvation(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Open(Options{

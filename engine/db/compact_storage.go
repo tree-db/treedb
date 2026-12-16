@@ -1567,10 +1567,17 @@ func (db *DB) compactStorageIndexChunkSlackReclaimable(opts CompactStorageOption
 	if livePages := report.UserPages + report.CollectionRootPages + report.SystemPages; livePages > 0 {
 		estPages = slotCopies*livePages + compactStorageIndexChunkSlackOverheadPages
 	} else {
-		estPages = report.TotalPages
-		if report.FreelistReclaimablePages < estPages {
-			estPages -= report.FreelistReclaimablePages
+		estLiveUpper := report.TotalPages
+		if report.FreelistReclaimablePages < estLiveUpper {
+			estLiveUpper -= report.FreelistReclaimablePages
 		}
+		// Conservative upper bound matching slotCopies*livePages + overhead when
+		// live page counts were not walked (metadata-only path), so metadata-only
+		// chunk_slack never triggers when full planning rejects it.
+		if estLiveUpper > (^uint64(0)-compactStorageIndexChunkSlackOverheadPages)/slotCopies {
+			return false
+		}
+		estPages = slotCopies*estLiveUpper + compactStorageIndexChunkSlackOverheadPages
 	}
 	if estPages < 2 {
 		estPages = 2

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 )
@@ -179,5 +180,139 @@ func TestAutoCodecWireStabilityAndPublicAPI(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent public AutoCodec failed: %v", err)
 		}
+	}
+}
+
+func makeCollectionsAutoCodecSplitMix64Block(size int, seed uint64) []byte {
+	out := make([]byte, size)
+	x := seed
+	for off := 0; off < size; off += 8 {
+		x += 0x9e3779b97f4a7c15
+		z := x
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		z ^= z >> 31
+		var tmp [8]byte
+		binary.LittleEndian.PutUint64(tmp[:], z)
+		copy(out[off:], tmp[:])
+	}
+	return out
+}
+
+// makeCollectionsByteSplitFloat32Block transposes normalized float32 vectors
+// into 4 byte planes (ByteSplit4), matching typedcolumn's ByteSplitFloat32Vector.
+func makeCollectionsByteSplitFloat32Block(rows, dims int) []byte {
+	n := rows * dims
+	out := make([]byte, n*4)
+	x := uint64(0x123456789abcdef0)
+	for i := 0; i < n; i++ {
+		x += 0x9e3779b97f4a7c15
+		z := x
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		z ^= z >> 31
+		u := float64(z>>11) / float64(uint64(1)<<53)
+		bits := math.Float32bits(float32((u - 0.5) * 0.5))
+		out[i] = byte(bits)
+		out[n+i] = byte(bits >> 8)
+		out[2*n+i] = byte(bits >> 16)
+		out[3*n+i] = byte(bits >> 24)
+	}
+	return out
+}
+
+func TestAutoCodecCompressionGoalPublicAPIMonotonicity(t *testing.T) {
+	log64k := makeCollectionsAutoCodecLogBodyBlock(64 << 10)
+	byteSplit64k := makeCollectionsByteSplitFloat32Block(128, 128)
+	splitMix64k := makeCollectionsAutoCodecSplitMix64Block(64<<10, 0xfeedfacecafebeef)
+
+	goals := []CompressionGoal{
+		CompressionGoalOff,
+		CompressionGoalReadLatency,
+		CompressionGoalWriteSpeed,
+		CompressionGoalBalanced,
+		CompressionGoalStorageDense,
+	}
+
+	datasets := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "json_text_64k", raw: log64k},
+		{name: "float32_bytesplit4_64k", raw: byteSplit64k},
+		{name: "splitmix64_incompressible_64k", raw: splitMix64k},
+	}
+
+	for _, ds := range datasets {
+		t.Run(ds.name, func(t *testing.T) {
+			prevBytes := math.MaxInt
+			var prevGoal CompressionGoal
+			for _, goal := range goals {
+				codec, out, err := EncodeAutoBlock(nil, ds.raw, AutoCodecOptions{
+					CompressionGoal: goal,
+				})
+				if err != nil {
+					t.Fatalf("EncodeAutoBlock(%s/%s): %v", ds.name, goal, err)
+				}
+				if goal == CompressionGoalOff && codec != AutoBlockCodecRaw {
+					t.Fatalf("%s/off codec=%s want raw", ds.name, codec)
+				}
+				if goal == CompressionGoalReadLatency && codec == AutoBlockCodecZSTD {
+					t.Fatalf("%s/read_latency must never select ZSTD", ds.name)
+				}
+				if ds.name == "splitmix64_incompressible_64k" && codec != AutoBlockCodecRaw {
+					t.Fatalf("%s/%s codec=%s want raw", ds.name, goal, codec)
+				}
+				decoded, err := DecodeAutoBlock(nil, codec, len(ds.raw), out, 0)
+				if err != nil || !bytes.Equal(decoded, ds.raw) {
+					t.Fatalf("DecodeAutoBlock(%s/%s): err=%v", ds.name, goal, err)
+				}
+				if len(out) > prevBytes {
+					t.Fatalf("%s non-monotonic: %s (%dB) > %s (%dB)", ds.name, goal, len(out), prevGoal, prevBytes)
+				}
+				prevBytes = len(out)
+				prevGoal = goal
+			}
+		})
+	}
+
+	// Tiered L0 -> L1 -> Cold checks on JSON log block.
+	l0Codec, _, err := EncodeAutoBlock(nil, log64k, AutoCodecOptions{
+		CompressionGoal: CompressionGoalBalanced,
+		Tier:            AutoCodecTierL0,
+	})
+	if err != nil {
+		t.Fatalf("L0 balanced encode: %v", err)
+	}
+	if l0Codec != AutoBlockCodecMinLZ {
+		t.Fatalf("L0 balanced codec=%s want minlz", l0Codec)
+	}
+	l1Codec, l1Out, err := EncodeAutoBlock(nil, log64k, AutoCodecOptions{
+		CompressionGoal: CompressionGoalBalanced,
+		Tier:            AutoCodecTierL1,
+	})
+	if err != nil {
+		t.Fatalf("L1 balanced encode: %v", err)
+	}
+	if l1Codec != AutoBlockCodecZSTD {
+		t.Fatalf("L1 balanced codec=%s want zstd", l1Codec)
+	}
+	coldCodec, coldOut, err := EncodeAutoBlock(nil, log64k, AutoCodecOptions{
+		CompressionGoal: CompressionGoalBalanced,
+		Tier:            AutoCodecTierCold,
+	})
+	if err != nil {
+		t.Fatalf("Cold balanced encode: %v", err)
+	}
+	if coldCodec != AutoBlockCodecZSTD || len(coldOut) > len(l1Out) {
+		t.Fatalf("Cold balanced codec=%s len=%d want zstd <= %d", coldCodec, len(coldOut), len(l1Out))
+	}
+
+	// Fail closed on invalid goal or tier.
+	if _, _, err := EncodeAutoBlock(nil, log64k, AutoCodecOptions{CompressionGoal: CompressionGoal(99)}); err == nil {
+		t.Fatal("expected error for unsupported CompressionGoal")
+	}
+	if _, _, err := EncodeAutoBlock(nil, log64k, AutoCodecOptions{CompressionGoal: CompressionGoalBalanced, Tier: AutoCodecTier(99)}); err == nil {
+		t.Fatal("expected error for unsupported AutoCodecTier")
 	}
 }

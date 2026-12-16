@@ -11,10 +11,11 @@ import (
 	"sync"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"
-	"treedb.dev/internal/node"
 )
 
 // ColumnStoreCompactOptions controls logical column-store compaction.
@@ -51,6 +52,12 @@ type ColumnStoreCompactOptions struct {
 	// collection policy). Empty string preserves the collection's configured
 	// ColumnStoreConfig.AutoCodecProfile (which defaults to "balanced").
 	AutoCodecProfile string
+	// CompressionGoal optionally overrides the semantic compression goal used
+	// for L1 compaction parts (CompressionGoalBalanced,
+	// CompressionGoalWriteSpeed, CompressionGoalReadLatency,
+	// CompressionGoalStorageDense, CompressionGoalOff). Zero
+	// (CompressionGoalAuto) preserves the collection's configured goal/policy.
+	CompressionGoal CompressionGoal
 	// GlobalSortMerge globally re-partitions and sort-merges insert-only
 	// generations according to the collection's declared SortKey so output L1
 	// parts have tightly bounded sort-key zone maps (adjacent parts may share a
@@ -293,6 +300,9 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats.PreviousGeneration = state.manifest.Generation
 	stats.ManifestRecordsBefore = len(state.records)
 
+	if !compresspolicy.CompressionGoal(opts.CompressionGoal).Valid() {
+		return stats, fmt.Errorf("collections: invalid compression_goal %d", opts.CompressionGoal)
+	}
 	if opts.AutoCodecProfile != "" {
 		canonicalProfile, err := canonicalColumnStoreAutoCodecProfile(opts.AutoCodecProfile)
 		if err != nil {
@@ -300,15 +310,25 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		}
 		opts.AutoCodecProfile = canonicalProfile
 	}
+	effectiveGoal := state.cfg.CompressionGoal
+	if opts.CompressionGoal != CompressionGoalAuto {
+		effectiveGoal = opts.CompressionGoal
+	}
 	if opts.TypedColumnCompression == "" {
-		switch state.cfg.CompressionPolicy {
-		case TypedColumnTieredCompression:
-			opts.TypedColumnCompression = TypedColumnCompressionZSTD
-		case TypedColumnTieredAutoCodec:
+		if effectiveGoal == CompressionGoalOff {
+			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+		} else if effectiveGoal != CompressionGoalAuto {
 			opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
-		default:
-			if opts.AutoCodecProfile != "" && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto {
+		} else {
+			switch state.cfg.CompressionPolicy {
+			case TypedColumnTieredCompression:
+				opts.TypedColumnCompression = TypedColumnCompressionZSTD
+			case TypedColumnTieredAutoCodec:
 				opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+			default:
+				if opts.AutoCodecProfile != "" && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto {
+					opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+				}
 			}
 		}
 	}
@@ -353,7 +373,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 
 	prepState := state
 	prepState.cfg = state.cfg.copy()
-	allowCompactionZSTD := applyCompactionCompressionOverrides(&prepState.cfg, opts.TypedColumnCompression, opts.AutoCodecProfile)
+	allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepState.cfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
 	prepared, err := c.prepareColumnStoreCompactionAssets(prepState, allowCompactionZSTD, rows)
 	if err != nil {
 		return stats, err
@@ -698,7 +718,10 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 	return rows, visible.Diagnostics, nil
 }
 
-func applyCompactionCompressionOverrides(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression, autoCodecProfile string) bool {
+func applyCompactionCompressionOverridesWithGoal(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression, autoCodecProfile string, compressionGoal CompressionGoal) bool {
+	if prepCfg != nil && compressionGoal != CompressionGoalAuto {
+		prepCfg.CompressionGoal = compressionGoal
+	}
 	allowZSTD := applyCompactionTypedColumnCompressionOverride(prepCfg, override)
 	if prepCfg != nil && autoCodecProfile != "" {
 		prepCfg.AutoCodecProfile = autoCodecProfile
@@ -706,8 +729,34 @@ func applyCompactionCompressionOverrides(prepCfg *ColumnStoreConfig, override Co
 	return allowZSTD
 }
 
+func applyCompactionCompressionOverrides(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression, autoCodecProfile string) bool {
+	return applyCompactionCompressionOverridesWithGoal(prepCfg, override, autoCodecProfile, CompressionGoalAuto)
+}
+
 func applyCompactionTypedColumnCompressionOverride(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression) bool {
-	if prepCfg == nil || override == "" {
+	if prepCfg == nil {
+		return false
+	}
+	if prepCfg.CompressionGoal != CompressionGoalAuto {
+		// L1 compaction clears CompressionPolicy so policy resolution evaluates
+		// TierGen1ColumnL1 via compresspolicy instead of TierGen0ColumnL0.
+		prepCfg.CompressionPolicy = TypedColumnCompressionPolicyDefault
+		if prepCfg.CompressionGoal == CompressionGoalOff {
+			prepCfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+			prepCfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
+			return false
+		}
+		if override == "" || override == ColumnStoreTypedColumnCompressionAuto || override == ColumnStoreTypedColumnCompressionZSTD {
+			prepCfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+			if prepCfg.TypedColumnSectionCompression != ColumnStoreTypedColumnCompressionNone {
+				prepCfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionAuto
+			}
+			return false
+		}
+		prepCfg.TypedColumnCompression = override
+		return false
+	}
+	if override == "" {
 		return false
 	}
 	if override == ColumnStoreTypedColumnCompressionZSTD {
@@ -715,8 +764,8 @@ func applyCompactionTypedColumnCompressionOverride(prepCfg *ColumnStoreConfig, o
 	}
 	if override == ColumnStoreTypedColumnCompressionAuto {
 		// L1 compaction clears CompressionPolicy so policy resolution uses
-		// prepCfg.AutoCodecProfile (default AutoCodecBalanced) rather than
-		// the L0 ingest AutoCodecSpeed profile.
+		// TierGen1ColumnL1 (default AutoCodecBalanced) rather than the L0
+		// ingest TierGen0ColumnL0 (AutoCodecSpeed) policy.
 		prepCfg.CompressionPolicy = TypedColumnCompressionPolicyDefault
 		prepCfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
 		if prepCfg.TypedColumnSectionCompression != ColumnStoreTypedColumnCompressionNone {

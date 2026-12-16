@@ -14,6 +14,7 @@ import (
 	"github.com/tree-db/compress/zstd"
 	"github.com/tree-db/minlz"
 	"treedb.dev/internal/colsimd"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/typedcolumn/pco"
 )
 
@@ -1006,8 +1007,10 @@ func zstdRingCapacity() int {
 }
 
 var (
-	zstdEncoderRing = make(chan *zstd.Encoder, zstdRingCapacity())
-	zstdEncoderPool sync.Pool
+	zstdEncoderRing        = make(chan *zstd.Encoder, zstdRingCapacity())
+	zstdEncoderPool        sync.Pool
+	zstdFastestEncoderPool sync.Pool
+	zstdBetterEncoderPool  sync.Pool
 )
 
 func getZstdEncoder() (*zstd.Encoder, error) {
@@ -1038,6 +1041,49 @@ func putZstdEncoder(enc *zstd.Encoder) {
 	case zstdEncoderRing <- enc:
 	default:
 		zstdEncoderPool.Put(enc)
+	}
+}
+
+func getZstdEncoderForLevel(level compresspolicy.ZSTDLevelHint) (*zstd.Encoder, error) {
+	switch level {
+	case compresspolicy.ZSTDLevelFastest:
+		if v := zstdFastestEncoderPool.Get(); v != nil {
+			if enc, ok := v.(*zstd.Encoder); ok && enc != nil {
+				return enc, nil
+			}
+		}
+		return zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderCRC(false),
+		)
+	case compresspolicy.ZSTDLevelBetter:
+		if v := zstdBetterEncoderPool.Get(); v != nil {
+			if enc, ok := v.(*zstd.Encoder); ok && enc != nil {
+				return enc, nil
+			}
+		}
+		return zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderCRC(false),
+		)
+	default:
+		return getZstdEncoder()
+	}
+}
+
+func putZstdEncoderForLevel(level compresspolicy.ZSTDLevelHint, enc *zstd.Encoder) {
+	if enc == nil {
+		return
+	}
+	switch level {
+	case compresspolicy.ZSTDLevelFastest:
+		zstdFastestEncoderPool.Put(enc)
+	case compresspolicy.ZSTDLevelBetter:
+		zstdBetterEncoderPool.Put(enc)
+	default:
+		putZstdEncoder(enc)
 	}
 }
 

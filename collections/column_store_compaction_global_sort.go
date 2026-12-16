@@ -28,19 +28,19 @@ import (
 )
 
 const (
-	globalSortMaxSpillBuckets                 = 256
-	globalSortMaxSamplesTotal                 = 262144
-	globalSortSpillBufBytes                   = 128 << 10
-	globalSortSpillReadBufBytes               = 256 << 10
-	globalSortSpillChunkCompressedFlag uint32 = 1 << 31
-	globalSortMaxWorkers                      = 16
-	globalSortMergeMaxBucketWorkers           = 16
-	defaultGlobalSortMergeMemoryBudgetBytes   = 512 << 20
-	globalSortMergeAutoPerWorkerTargetBytes   = 256 << 20
-	globalSortScatterAutoPerWorkerTargetBytes = 256 << 20
-	globalSortMergeMinPerWorkerBudgetBytes    = 64 << 20
-	globalSortExternalRunChunkRows            = 2048
-	globalSortMergeMaxFanIn                   = 64
+	globalSortMaxSpillBuckets                        = 256
+	globalSortMaxSamplesTotal                        = 262144
+	globalSortSpillBufBytes                          = 128 << 10
+	globalSortSpillReadBufBytes                      = 256 << 10
+	globalSortSpillChunkCompressedFlag        uint32 = 1 << 31
+	globalSortMaxWorkers                             = 16
+	globalSortMergeMaxBucketWorkers                  = 16
+	defaultGlobalSortMergeMemoryBudgetBytes          = 512 << 20
+	globalSortMergeAutoPerWorkerTargetBytes          = 256 << 20
+	globalSortScatterAutoPerWorkerTargetBytes        = 256 << 20
+	globalSortMergeMinPerWorkerBudgetBytes           = 64 << 20
+	globalSortExternalRunChunkRows                   = 2048
+	globalSortMergeMaxFanIn                          = 64
 )
 
 // globalSortCompressSpillChunks controls whether temporary local spill chunks
@@ -6057,16 +6057,17 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		return stats, true, nil
 	}
 	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
-		(opts.TypedColumnCompression == "" && opts.AutoCodecProfile != "" && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto)
+		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto)
 	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget
 	if len(gens) == 1 && forceRecompress && isAutoTarget {
 		prepCfg := state.cfg.copy()
-		applyCompactionCompressionOverrides(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile)
+		applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
 		wantAutoProfile, err := resolveCompactionAutoCodecProfile(prepCfg)
 		if err != nil {
 			return stats, true, err
 		}
-		need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0], wantAutoProfile)
+		allowZSTD := resolveCompactionAutoCodecAllowsZSTD(prepCfg)
+		need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0], wantAutoProfile, allowZSTD)
 		if err != nil {
 			return stats, true, err
 		}
@@ -6477,7 +6478,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			prepCfg := state.cfg.copy()
 			prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 			prepCfg.ActiveManifest = &prevIdentity
-			allowCompactionZSTD := applyCompactionCompressionOverrides(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile)
+			allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
 			// Dynamically scale inner column-fill workers as sibling bucket
 			// workers finish, eliminating single-core tail stragglers.
 			colWorkers := maxProcs

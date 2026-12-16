@@ -7,6 +7,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
 )
@@ -337,6 +338,7 @@ type ColumnStoreConfig struct {
 	TypedColumnCompression                 ColumnStoreTypedColumnCompression `json:"typed_column_compression,omitempty"`
 	TypedColumnSectionCompression          ColumnStoreTypedColumnCompression `json:"typed_column_section_compression,omitempty"`
 	CompressionPolicy                      TypedColumnCompressionPolicy      `json:"compression_policy,omitempty"`
+	CompressionGoal                        CompressionGoal                   `json:"compression_goal,omitempty"`
 	AutoCodecProfile                       string                            `json:"auto_codec_profile,omitempty"`
 	L0Buffer                               *TypedColumnL0BufferConfig        `json:"l0_buffer,omitempty"`
 	AutoAggregateMetadata                  bool                              `json:"auto_aggregate_metadata,omitempty"`
@@ -633,6 +635,9 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 	if out.ProfileSupport == "" {
 		out.ProfileSupport = ColumnStoreProfileDurableOnly
 	}
+	if !compresspolicy.CompressionGoal(out.CompressionGoal).Valid() {
+		return nil, fmt.Errorf("collections: unsupported typed-column compression goal %d", out.CompressionGoal)
+	}
 	switch out.CompressionPolicy {
 	case TypedColumnCompressionPolicyDefault, TypedColumnTieredCompression, TypedColumnTieredAutoCodec:
 	default:
@@ -662,7 +667,18 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		return nil, err
 	}
 	typedColumnCompressionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnCompression)
-	if out.CompressionPolicy == TypedColumnTieredCompression && typedColumnCompressionDefault {
+	if out.CompressionGoal == CompressionGoalOff {
+		if typedColumnCompressionDefault {
+			out.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+		}
+	} else if out.CompressionGoal != CompressionGoalAuto {
+		if typedColumnCompressionDefault {
+			out.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+			if out.CompressionPolicy == TypedColumnCompressionPolicyDefault {
+				out.CompressionPolicy = TypedColumnTieredAutoCodec
+			}
+		}
+	} else if out.CompressionPolicy == TypedColumnTieredCompression && typedColumnCompressionDefault {
 		out.TypedColumnCompression = TypedColumnCompressionMinLZ
 	} else if out.CompressionPolicy == TypedColumnTieredAutoCodec && typedColumnCompressionDefault {
 		out.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
@@ -674,7 +690,9 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 	out.TypedColumnCompression = typedColumnCompression
 	if isDefaultColumnStoreTypedColumnCompression(out.TypedColumnSectionCompression) {
 		if typedColumnCompressionDefault {
-			if out.CompressionPolicy == TypedColumnTieredAutoCodec {
+			if out.CompressionGoal == CompressionGoalOff {
+				out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
+			} else if out.CompressionGoal != CompressionGoalAuto || out.CompressionPolicy == TypedColumnTieredAutoCodec {
 				out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionAuto
 			} else {
 				out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionZSTD
@@ -1110,6 +1128,9 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 	default:
 		return fmt.Errorf("collections: unsupported column profile support %q", cfg.ProfileSupport)
 	}
+	if !compresspolicy.CompressionGoal(cfg.CompressionGoal).Valid() {
+		return fmt.Errorf("collections: unsupported typed-column compression goal %d", cfg.CompressionGoal)
+	}
 	switch cfg.CompressionPolicy {
 	case TypedColumnCompressionPolicyDefault, TypedColumnTieredCompression, TypedColumnTieredAutoCodec:
 	default:
@@ -1504,6 +1525,7 @@ func columnStoreConfigEmpty(cfg ColumnStoreConfig) bool {
 		cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionDefault &&
 		cfg.TypedColumnSectionCompression == ColumnStoreTypedColumnCompressionDefault &&
 		cfg.CompressionPolicy == TypedColumnCompressionPolicyDefault &&
+		cfg.CompressionGoal == CompressionGoalAuto &&
 		cfg.AutoCodecProfile == "" &&
 		cfg.L0Buffer == nil &&
 		!cfg.AutoAggregateMetadata &&
@@ -1641,6 +1663,7 @@ func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {
 		a.TypedColumnCompression != b.TypedColumnCompression ||
 		a.TypedColumnSectionCompression != b.TypedColumnSectionCompression ||
 		a.CompressionPolicy != b.CompressionPolicy ||
+		a.CompressionGoal != b.CompressionGoal ||
 		a.AutoCodecProfile != b.AutoCodecProfile ||
 		a.AutoAggregateMetadata != b.AutoAggregateMetadata ||
 		!typedColumnL0BufferConfigEqual(a.L0Buffer, b.L0Buffer) ||
@@ -1748,6 +1771,10 @@ func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 	writeHashString(&d, string(cfg.TypedColumnSectionCompression))
 	if cfg.CompressionPolicy != TypedColumnCompressionPolicyDefault {
 		writeHashString(&d, string(cfg.CompressionPolicy))
+	}
+	if cfg.CompressionGoal != CompressionGoalAuto {
+		writeHashString(&d, "compression_goal")
+		writeHashUint64(&d, uint64(cfg.CompressionGoal))
 	}
 	if cfg.AutoCodecProfile != "" {
 		writeHashString(&d, cfg.AutoCodecProfile)

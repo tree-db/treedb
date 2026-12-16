@@ -3,8 +3,68 @@ package collections
 import (
 	"fmt"
 
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/typedcolumn"
 )
+
+// CompressionGoal expresses a high-level semantic compression intent shared
+// across value-log row storage, typed-column AutoCodec, and L0->L1 compaction.
+type CompressionGoal = backenddb.CompressionGoal
+
+const (
+	CompressionGoalAuto         = backenddb.CompressionGoalAuto
+	CompressionGoalBalanced     = backenddb.CompressionGoalBalanced
+	CompressionGoalWriteSpeed   = backenddb.CompressionGoalWriteSpeed
+	CompressionGoalReadLatency  = backenddb.CompressionGoalReadLatency
+	CompressionGoalStorageDense = backenddb.CompressionGoalStorageDense
+	CompressionGoalOff          = backenddb.CompressionGoalOff
+)
+
+// AutoCodecTier selects the columnar storage lifecycle tier used when resolving
+// CompressionGoal in EncodeAutoBlock.
+type AutoCodecTier uint8
+
+const (
+	// AutoCodecTierDefault uses single-tier defaults for CompressionGoal.
+	AutoCodecTierDefault AutoCodecTier = iota
+	// AutoCodecTierL0 targets hot L0 columnar ingest.
+	AutoCodecTierL0
+	// AutoCodecTierL1 targets warm/settled L1 columnar compaction.
+	AutoCodecTierL1
+	// AutoCodecTierCold targets cold archival columnar compaction.
+	AutoCodecTierCold
+)
+
+func (t AutoCodecTier) String() string {
+	switch t {
+	case AutoCodecTierDefault:
+		return "default"
+	case AutoCodecTierL0:
+		return "l0"
+	case AutoCodecTierL1:
+		return "l1"
+	case AutoCodecTierCold:
+		return "cold"
+	default:
+		return fmt.Sprintf("auto_codec_tier_%d", t)
+	}
+}
+
+func toInternalAutoCodecTier(tier AutoCodecTier) (compresspolicy.LifecycleTier, error) {
+	switch tier {
+	case AutoCodecTierDefault:
+		return compresspolicy.TierGen0HotValue, nil
+	case AutoCodecTierL0:
+		return compresspolicy.TierGen0ColumnL0, nil
+	case AutoCodecTierL1:
+		return compresspolicy.TierGen1ColumnL1, nil
+	case AutoCodecTierCold:
+		return compresspolicy.TierColdCompact, nil
+	default:
+		return 0, fmt.Errorf("collections: unsupported autocodec tier %d", tier)
+	}
+}
 
 // AutoBlockCodec identifies the wire-stable block compression codec chosen by
 // EncodeAutoBlock and accepted by DecodeAutoBlock.
@@ -82,9 +142,11 @@ const (
 )
 
 // AutoCodecOptions configures AutoCodec block admission thresholds. Zero-value
-// fields fall back to profile defaults.
+// fields fall back to goal/profile defaults.
 type AutoCodecOptions struct {
 	Profile               AutoCodecProfile
+	CompressionGoal       CompressionGoal
+	Tier                  AutoCodecTier
 	MinCompressBytes      int
 	MinSavingsRatio       float64
 	ZSTDExtraSavingsRatio float64
@@ -134,17 +196,32 @@ func fromInternalAutoBlockCodec(codec typedcolumn.Compression) (AutoBlockCodec, 
 // encoded payload into dst (reusing dst's backing array when sufficient and
 // non-overlapping; if dst overlaps raw, a fresh output buffer is allocated).
 func EncodeAutoBlock(dst, raw []byte, opts AutoCodecOptions) (AutoBlockCodec, []byte, error) {
-	profile, err := toInternalAutoCodecProfile(opts.Profile)
-	if err != nil {
-		return AutoBlockCodecRaw, nil, err
-	}
-	internalCodec, out, err := typedcolumn.EncodeAutoBlock(dst, raw, typedcolumn.AutoCodecOptions{
-		Profile:               profile,
+	internalOpts := typedcolumn.AutoCodecOptions{
 		MinCompressBytes:      opts.MinCompressBytes,
 		MinSavingsRatio:       opts.MinSavingsRatio,
 		ZSTDExtraSavingsRatio: opts.ZSTDExtraSavingsRatio,
 		MaxDecodeBytes:        opts.MaxDecodeBytes,
-	})
+	}
+	if opts.CompressionGoal != CompressionGoalAuto || opts.Tier != AutoCodecTierDefault {
+		goal := compresspolicy.CompressionGoal(opts.CompressionGoal)
+		if !goal.Valid() {
+			return AutoBlockCodecRaw, nil, fmt.Errorf("collections: unsupported autocodec compression goal %d", opts.CompressionGoal)
+		}
+		tier, err := toInternalAutoCodecTier(opts.Tier)
+		if err != nil {
+			return AutoBlockCodecRaw, nil, err
+		}
+		internalOpts.HasGoal = true
+		internalOpts.Goal = goal
+		internalOpts.Tier = tier
+	} else {
+		profile, err := toInternalAutoCodecProfile(opts.Profile)
+		if err != nil {
+			return AutoBlockCodecRaw, nil, err
+		}
+		internalOpts.Profile = profile
+	}
+	internalCodec, out, err := typedcolumn.EncodeAutoBlock(dst, raw, internalOpts)
 	if err != nil {
 		return AutoBlockCodecRaw, nil, err
 	}

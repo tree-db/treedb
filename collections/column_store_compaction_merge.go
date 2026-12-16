@@ -21,6 +21,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
@@ -180,20 +181,22 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 
 func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
 	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
-		(opts.TypedColumnCompression == "" && opts.AutoCodecProfile != "" && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto)
+		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto)
 	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget
 	if !forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
 		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
 	}
 	prepCfg := state.cfg.copy()
-	allowCompactionZSTD := applyCompactionCompressionOverrides(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile)
+	allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
 	var wantAutoProfile string
+	wantAutoAllowZSTD := true
 	if isAutoTarget {
 		profile, err := resolveCompactionAutoCodecProfile(prepCfg)
 		if err != nil {
 			return nil, false, err
 		}
 		wantAutoProfile = profile
+		wantAutoAllowZSTD = resolveCompactionAutoCodecAllowsZSTD(prepCfg)
 	}
 	fields := columnStoreTypedColumnPartFields(prepCfg)
 	if len(fields) == 0 {
@@ -264,10 +267,16 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 			}
 			if isAutoTarget {
 				// AutoCodec parts legitimately mix CompressionNone, CompressionMinLZ,
-				// and CompressionZSTD across columns. Only recompress legacy codecs
-				// outside that set so converged parts never re-trigger compaction.
+				// and (when policy allows ZSTD) CompressionZSTD across columns.
+				// Recompress legacy codecs outside that set, or ZSTD sections when
+				// a MinLZ-only goal (e.g. CompressionGoalReadLatency) is active.
 				switch section.Compression {
-				case typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ, typedcolumn.CompressionZSTD:
+				case typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ:
+					continue
+				case typedcolumn.CompressionZSTD:
+					if !wantAutoAllowZSTD {
+						return true, nil
+					}
 					continue
 				default:
 					return true, nil
@@ -312,14 +321,22 @@ func readTypedColumnPartImageManifestForCompaction(readCache *columnPhysicalAsse
 }
 
 func resolveCompactionAutoCodecProfile(cfg ColumnStoreConfig) (string, error) {
-	profile, err := typedcolumn.ParseAutoCodecProfile(cfg.AutoCodecProfile)
+	autoOpts, err := resolveTypedColumnAutoCodecOptions(cfg)
 	if err != nil {
-		return "", fmt.Errorf("collections: invalid auto_codec_profile %q: %w", cfg.AutoCodecProfile, err)
+		return "", err
 	}
-	return profile.String(), nil
+	return autoOpts.Profile.String(), nil
 }
 
-func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity, gen uint64, wantAutoProfile string) (bool, error) {
+func resolveCompactionAutoCodecAllowsZSTD(cfg ColumnStoreConfig) bool {
+	intent, err := resolveTypedColumnAutoCodecIntent(cfg)
+	if err != nil {
+		return true
+	}
+	return compresspolicy.ResolveColumnarSpec(intent, 0).AllowZSTD
+}
+
+func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity, gen uint64, wantAutoProfile string, allowZSTD bool) (bool, error) {
 	var ref ColumnAssetRef
 	found := false
 	for _, rec := range state.records {
@@ -359,7 +376,12 @@ func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompact
 			continue
 		}
 		switch section.Compression {
-		case typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ, typedcolumn.CompressionZSTD:
+		case typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ:
+			continue
+		case typedcolumn.CompressionZSTD:
+			if !allowZSTD {
+				return true, nil
+			}
 			continue
 		default:
 			return true, nil
@@ -3133,7 +3155,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				prepCfg := state.cfg.copy()
 				prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 				prepCfg.ActiveManifest = &prevIdentity
-				allowCompactionZSTD := applyCompactionCompressionOverrides(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile)
+				allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
 
 				var prepared ColumnPublishPreparedAssets
 				var physBytes int64

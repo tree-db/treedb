@@ -1116,11 +1116,13 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 		}
 	case *CreateViewStmt:
 		cp := *s
-		next, err := qualifyCreateName(r.ctx, r.mgr, r.searchPath, s.Name)
-		if err != nil {
-			return nil, err
+		if !s.explicitSchema {
+			next, err := qualifyCreateName(r.ctx, r.mgr, r.searchPath, s.Name)
+			if err != nil {
+				return nil, err
+			}
+			cp.Name = next
 		}
-		cp.Name = next
 		cp.SearchPath = append([]string(nil), r.searchPath...)
 		if sub, c := r.resolveSelect(s.Query, nil); c {
 			cp.Query = sub
@@ -1338,6 +1340,33 @@ func (r *searchPathResolver) resolveSelect(sel *SelectStmt, outerCTEs map[string
 			return &dup, true, nil
 		}); c {
 			cp.With, ch = outWith, true
+		}
+	}
+	// The left operand owns the plan. Saved views must bind the remaining
+	// operands to the same search path without modifying a shared parse tree.
+	if plan := sel.setOp; plan != nil {
+		if branches, changed, _ := mapSliceCOW(plan.branches, func(b valuesSetOpBranch) (valuesSetOpBranch, bool, error) {
+			rhs, changed := r.resolveSelect(b.rhs, ctes)
+			if changed {
+				b.rhs = rhs
+			}
+			return b, changed, nil
+		}); changed {
+			dup := *plan
+			dup.branches = branches
+			cp.setOp, ch = &dup, true
+		}
+	}
+	if plan := sel.recursive; plan != nil {
+		scope := make(map[string]bool, len(ctes)+1)
+		for k, v := range ctes {
+			scope[k] = v
+		}
+		scope[strings.ToLower(plan.name)] = true
+		if term, changed := r.resolveSelect(plan.term, scope); changed {
+			dup := *plan
+			dup.term = term
+			cp.recursive, ch = &dup, true
 		}
 	}
 	if ref, c := r.resolveTableRef(sel.From, ctes); c {

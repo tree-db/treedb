@@ -4376,14 +4376,16 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	grpKeys := make([]groupKey, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
 	grpSlotToName := make(map[int]string, len(groupBy))
-	normGroupIdent := func(path string) string {
-		if slot, subPath, ok := src.resolvePath(path); ok {
+	// Keep quote information until the group key has been bound. AMOUNT
+	// and "AMOUNT" can be different slots, including inside expressions.
+	normGroupIdent := func(id *IdentExpr) string {
+		if slot, subPath, ok := src.resolveIdent(id); ok {
 			if subPath == "" {
 				return fmt.Sprintf("#slot:%d", slot)
 			}
 			return fmt.Sprintf("#slot:%d.%s", slot, subPath)
 		}
-		return path
+		return id.Path()
 	}
 	for i, ge := range groupBy {
 		origExpr := ge
@@ -4399,7 +4401,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				ge = selItem.Expr
 			}
 		} else if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 {
-			if src.resolveSlot(id.Parts[0]) < 0 {
+			if _, _, found := src.resolveIdent(id); !found {
 				if aliasExpr, found := selectAliases[id.Parts[0]]; found && !ambiguousAlias[id.Parts[0]] {
 					if selectAliasAgg[id.Parts[0]] || selectAliasWin[id.Parts[0]] {
 						return nil, nil, nil, fmt.Errorf("%w: GROUP BY alias %q cannot reference an aggregate or window expression", ErrUnsupportedSQL, id.Parts[0])
@@ -4412,11 +4414,14 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		grpKeys[i] = groupKey{name: kName, expr: ge}
 		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
 		if id, ok := ge.(*IdentExpr); ok {
-			grpCanon[id.Path()] = kName
-			if len(id.Parts) > 1 {
-				grpCanon[id.Parts[len(id.Parts)-1]] = kName
+			slot, subPath, resolved := src.resolveIdent(id)
+			if !resolved || !src.isPopulateCol(slot) {
+				grpCanon[id.Path()] = kName
+				if len(id.Parts) > 1 {
+					grpCanon[id.Parts[len(id.Parts)-1]] = kName
+				}
 			}
-			if slot := src.resolveSlot(id.Path()); slot >= 0 {
+			if resolved && subPath == "" {
 				if _, exists := grpSlotToName[slot]; !exists {
 					grpSlotToName[slot] = kName
 				}
@@ -4455,7 +4460,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 			if len(id.Parts) > 1 {
 				for k := len(id.Parts) - 1; k >= 1; k-- {
-					prefix := &IdentExpr{Parts: id.Parts[:k]}
+					prefix := &IdentExpr{Parts: id.Parts[:k], quotedParts: id.quotedParts[:min(k, len(id.quotedParts))]}
 					if kName, found := grpCanon[exprCanonicalKeyWith(prefix, normGroupIdent)]; found {
 						return &IdentExpr{Parts: append([]string{kName}, id.Parts[k:]...)}, nil
 					}
@@ -5130,8 +5135,14 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	}
 	grpTbl := newMemTable(outCols)
 	for i, key := range grpKeys {
-		if key.compiled != nil && key.compiled.slotOnly && key.compiled.slotIdx < len(src.scalarTypes) {
-			setMemScalarType(&grpTbl.scalarTypes, i, src.scalarTypes[key.compiled.slotIdx])
+		if key.compiled != nil && key.compiled.slotOnly {
+			slot := key.compiled.slotIdx
+			if slot < len(src.scalarTypes) {
+				setMemScalarType(&grpTbl.scalarTypes, i, src.scalarTypes[slot])
+			}
+			if src.isPopulateCol(slot) {
+				markAsPGArrayCol(&grpTbl.populateCols, i)
+			}
 		} else {
 			setMemScalarType(&grpTbl.scalarTypes, i, arrayToStringProjectedType(key.expr))
 		}

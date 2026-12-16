@@ -44,6 +44,16 @@ func selectUsesPGPopulateRecord(sel *SelectStmt) bool {
 			return true
 		}
 	}
+	if sel.setOp != nil {
+		for _, branch := range sel.setOp.branches {
+			if selectUsesPGPopulateRecord(branch.rhs) {
+				return true
+			}
+		}
+	}
+	if sel.recursive != nil && selectUsesPGPopulateRecord(sel.recursive.term) {
+		return true
+	}
 	for _, cte := range sel.With {
 		if selectUsesPGPopulateRecord(cte.Query) {
 			return true

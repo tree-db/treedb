@@ -396,10 +396,10 @@ func arrayToStringProjectedType(expr Expr) string {
 func arrayToStringColumnScalarType(col collections.RowColumnDef) string {
 	switch col.Type {
 	case collections.RowColInt64:
-		switch col.SQLIntegerBits {
-		case 16:
+		switch rowDeclaredSQLType(col) {
+		case "SMALLINT":
 			return "INT2"
-		case 32:
+		case "INTEGER":
 			return "INT4"
 		}
 		return "INT64"

@@ -4053,7 +4053,8 @@ func (p *parser) parseCreateView(orReplace bool) (*CreateViewStmt, error) {
 	if _, err := p.expect(TokView); err != nil {
 		return nil, err
 	}
-	name, err := p.parseTableName()
+	var target TableRef
+	name, err := p.parseTableNameInto(&target)
 	if err != nil {
 		return nil, err
 	}
@@ -4077,10 +4078,11 @@ func (p *parser) parseCreateView(orReplace bool) (*CreateViewStmt, error) {
 	}
 	querySQL := strings.TrimSpace(p.lex.src[startPos:endPos])
 	return &CreateViewStmt{
-		Name:      name,
-		OrReplace: orReplace,
-		QuerySQL:  querySQL,
-		Query:     sub,
+		explicitSchema: target.quotedSchema != "",
+		Name:           name,
+		OrReplace:      orReplace,
+		QuerySQL:       querySQL,
+		Query:          sub,
 	}, nil
 }
 

@@ -627,6 +627,7 @@ type connHandler struct {
 	params              map[string]string
 	session             map[string]string
 	hasCustomSearchPath bool
+	searchPathTouched   bool
 	localSessionUndo    []localSessionUndoEntry
 	dbName              string
 	dbCtx               context.Context
@@ -1680,6 +1681,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.failExtended(err)
 		}
 		if key, val, _, ok := parseSetSessionCmd(ps.rawSQL); ok && key == "search_path" {
+			c.searchPathTouched = true
 			c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(val), "default") && !strings.EqualFold(strings.TrimSpace(val), "public")
 		}
 		p.completed = true
@@ -2637,6 +2639,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		// Record simple SET [SESSION|LOCAL] key = val / SET key TO val.
 		if key, val, isLocal, ok := parseSetSessionCmd(s); ok {
 			if key == "search_path" && c.srv.mgr != nil && c.sqlConn != nil {
+				c.searchPathTouched = true
 				c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(val), "default") && !strings.EqualFold(strings.TrimSpace(val), "public")
 				return false, nil // Forward SET search_path to TreeDB/sql.
 			}
@@ -3237,22 +3240,27 @@ func applyColumnAliases(cols []colDesc, colAliases []string) []colDesc {
 }
 
 func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaOIDMap, nil, nil, nil, nil)
+	return c.buildSelectSchemaScopeWith(s, schemaOIDMap, nil, nil, nil, nil, false)
 }
 
 func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, nil, nil, nil)
+	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, nil, nil, nil, false)
 }
 
-func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) *selectSchemaScope {
-	lookupOIDs := func(name string) (map[string]uint32, map[string]bool) {
-		if ctes != nil {
-			if cols, ok := ctes[name]; ok {
-				return colDescOIDMap(cols)
-			}
+func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription, describeViewFields bool) *selectSchemaScope {
+	lookupOIDs := func(name string, explicitSchema bool) (map[string]uint32, map[string]bool) {
+		if cols, ok := ctes[name]; ok {
+			return colDescOIDMap(cols)
 		}
+		name = c.resolveDescriptionRelation(name, explicitSchema, seenViews)
 		if m := mapSchema(c.lookupRowSchema(name)); len(m) > 0 {
 			return m, nil
+		}
+		if describeViewFields {
+			if cols, hasPopulate, ok := c.describeViewCols(name, seenViews, views); ok &&
+				(hasPopulate || (views != nil && views.recheck)) {
+				return colDescOIDMap(cols)
+			}
 		}
 		if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
 			m := make(map[string]uint32, len(vcols))
@@ -3276,7 +3284,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews, views), s.From.ColumnAliases)
 		scope.primaryOIDs, scope.primaryPopulate = colDescOIDMap(subCols)
 	} else {
-		scope.primaryOIDs, scope.primaryPopulate = lookupOIDs(s.From.Name)
+		scope.primaryOIDs, scope.primaryPopulate = lookupOIDs(s.From.Name, s.From.HasExplicitSchema())
 	}
 	if s.Unnest != nil {
 		scope.unnestAlias = s.Unnest.Alias
@@ -3293,7 +3301,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews, views), s.Join.ColumnAliases)
 			scope.joinOIDs, scope.joinPopulate = colDescOIDMap(subCols)
 		} else {
-			scope.joinOIDs, scope.joinPopulate = lookupOIDs(s.Join.Table)
+			scope.joinOIDs, scope.joinPopulate = lookupOIDs(s.Join.Table, false)
 		}
 	}
 	for _, ej := range s.ExtraJoins {
@@ -3313,7 +3321,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews, views), ej.ColumnAliases)
 			entry.oids, entry.populate = colDescOIDMap(subCols)
 		} else {
-			entry.oids, entry.populate = lookupOIDs(ej.Table)
+			entry.oids, entry.populate = lookupOIDs(ej.Table, false)
 		}
 		if len(entry.oids) > 0 {
 			scope.extraJoins = append(scope.extraJoins, entry)
@@ -3476,11 +3484,24 @@ type populateViewDescription struct {
 	recheck     bool
 }
 
-func (c *connHandler) describeViewStarCols(name string, seenViews map[string]bool, views *populateViewDescription) ([]colDesc, bool, bool) {
+func (c *connHandler) resolveDescriptionRelation(name string, explicitSchema bool, seenViews map[string]bool) string {
+	// Stored view children are already bound in the creator's search path.
+	// Consult the actual driver path after any SET, including transaction-local SET.
+	if !c.searchPathTouched || explicitSchema || len(seenViews) != 0 {
+		return name
+	}
+	resolved, found := tdbsql.ResolveSessionRelation(context.Background(), c.srv.mgr, c.sqlConn, name)
+	if !found {
+		return ""
+	}
+	return resolved
+}
+
+func (c *connHandler) describeViewCols(name string, seenViews map[string]bool, views *populateViewDescription) ([]colDesc, bool, bool) {
 	if name == "" || c.srv.mgr == nil || seenViews[name] {
 		return nil, false, false
 	}
-	viewSel, ok, err := tdbsql.LookupViewSelect(context.Background(), c.srv.mgr, name)
+	viewSel, ok, err := tdbsql.LookupSessionViewSelect(context.Background(), c.srv.mgr, c.sqlConn, name)
 	if err != nil || !ok || viewSel == nil {
 		return nil, false, false
 	}
@@ -3498,17 +3519,18 @@ func (c *connHandler) describeViewStarCols(name string, seenViews map[string]boo
 	return cols, child.hasPopulate, true
 }
 
-func (c *connHandler) describeNamedStarCols(name string, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) ([]colDesc, bool) {
+func (c *connHandler) describeNamedStarCols(name string, explicitSchema bool, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) ([]colDesc, bool) {
 	if name == "" {
 		return nil, false
 	}
 	if cteCols, ok := ctes[name]; ok {
 		return cteCols, true
 	}
+	name = c.resolveDescriptionRelation(name, explicitSchema, seenViews)
 	if starCols, ok := c.describeExtendedStarCols(name); ok {
 		return starCols, true
 	}
-	if viewCols, _, ok := c.describeViewStarCols(name, seenViews, views); ok {
+	if viewCols, _, ok := c.describeViewCols(name, seenViews, views); ok {
 		return viewCols, true
 	}
 	if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
@@ -3531,7 +3553,7 @@ func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uin
 	if j.Subquery != nil {
 		return applyColumnAliases(c.describeSelectASTWithContext(j.Subquery, paramOIDs, true, ctes, seenViews, views), j.ColumnAliases)
 	}
-	if jCols, ok := c.describeNamedStarCols(j.Table, paramOIDs, ctes, seenViews, views); ok {
+	if jCols, ok := c.describeNamedStarCols(j.Table, false, ctes, seenViews, views); ok {
 		return jCols
 	}
 	if j.Table != "" {
@@ -3611,7 +3633,14 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			}
 			ctes = nextCTEs
 		}
-		scope := c.buildSelectSchemaScopeWith(s, schemaOIDMap, paramOIDs, ctes, seenViews, views)
+		describeViewFields := false
+		for _, item := range s.Select {
+			if !item.Star {
+				describeViewFields = true
+				break
+			}
+		}
+		scope := c.buildSelectSchemaScopeWith(s, schemaOIDMap, paramOIDs, ctes, seenViews, views, describeViewFields)
 		scope.paramOIDs = paramOIDs
 		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil || (s.Join != nil && (s.Join.Subquery != nil || s.Join.TableFunc != nil))
 		if !extended {
@@ -3678,7 +3707,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 					continue
 				}
 				if extended {
-					if starCols, ok := c.describeNamedStarCols(s.From.Name, paramOIDs, ctes, seenViews, views); ok {
+					if starCols, ok := c.describeNamedStarCols(s.From.Name, s.From.HasExplicitSchema(), ctes, seenViews, views); ok {
 						if matchesQual(s.From.Alias, s.From.Name, false) {
 							cols = append(cols, starCols...)
 						}
@@ -3689,7 +3718,8 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 				// TreeDB/sql expands native SELECT * into declared RowSchema columns
 				// (or 0 columns for explicit zero-column tables), and (_id, _doc) for
 				// schemaless collections.
-				if meta, ok := c.lookupCollectionMeta(s.From.Name); ok {
+				name := c.resolveDescriptionRelation(s.From.Name, s.From.HasExplicitSchema(), seenViews)
+				if meta, ok := c.lookupCollectionMeta(name); ok {
 					if meta.Options.RowSchema == nil && meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) == 0 {
 						continue
 					}
@@ -3707,7 +3737,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 					// Most plain stars address collections. Look up views only when
 					// that metadata lookup misses, and opt in for populate results
 					// or when checking a previously prepared populate projection.
-					viewCols, hasPopulate, ok := c.describeViewStarCols(s.From.Name, seenViews, views)
+					viewCols, hasPopulate, ok := c.describeViewCols(name, seenViews, views)
 					if ok && (hasPopulate || (views != nil && views.recheck)) {
 						cols = append(cols, viewCols...)
 						appendFilteredJoins()
@@ -3723,9 +3753,13 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			name := item.Alias
 			var oid uint32
 			var populate bool
-			if id, ok := item.Expr.(*tdbsql.IdentExpr); ok && name == "" {
-				oid, name = scope.lookupIdent(id)
-				populate = name != ""
+			if id, ok := item.Expr.(*tdbsql.IdentExpr); ok {
+				var declaredName string
+				oid, declaredName = scope.lookupIdent(id)
+				populate = declaredName != ""
+				if name == "" {
+					name = declaredName
+				}
 			} else {
 				oid = inferExprOID(item.Expr, scope)
 			}

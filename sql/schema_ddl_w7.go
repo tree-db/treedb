@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	stdsql "database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
@@ -827,6 +828,28 @@ func resolveExistingRelation(ctx context.Context, mgr *collections.CollectionMan
 	return name, false
 }
 
+// HasExplicitSchema reports whether the source carries its own schema, including public.
+func (ref TableRef) HasExplicitSchema() bool {
+	return ref.quotedSchema != ""
+}
+
+// ResolveSessionRelation resolves an unqualified name the same way as execution.
+// It is used by pgwire when selecting metadata for a session's visible source.
+func ResolveSessionRelation(ctx context.Context, mgr *collections.CollectionManager, conn *stdsql.Conn, name string) (string, bool) {
+	if conn == nil || mgr == nil || name == "" || strings.Contains(name, ".") {
+		return name, true
+	}
+	resolved, found := name, true
+	err := conn.Raw(func(dc any) error {
+		if c, ok := dc.(*sqlConn); ok && c.hasCustomSearchPath() {
+			ctx := &catalogContext{Context: ctx, conn: c}
+			resolved, found = resolveExistingRelation(ctx, mgr, c.currentSearchPath(), name)
+		}
+		return nil
+	})
+	return resolved, found && err == nil
+}
+
 func resolveExistingType(mgr *collections.CollectionManager, searchPath []string, rawName string) (string, bool) {
 	if rawName == "" || strings.Contains(rawName, ".") {
 		return rawName, true
@@ -1399,12 +1422,14 @@ func (r *searchPathResolver) resolveSelect(sel *SelectStmt, outerCTEs map[string
 	if h, c := r.resolveExpr(sel.Having, ctes); c {
 		cp.Having, ch = h, true
 	}
-	if ob, c, _ := mapSliceCOW(sel.OrderBy, func(item OrderByItem) (OrderByItem, bool, error) {
-		e, ok := r.resolveExpr(item.Expr, ctes)
-		item.Expr = e
-		return item, ok, nil
-	}); c {
+	if ob, c := r.resolveOrderBy(sel.OrderBy, ctes); c {
 		cp.OrderBy, ch = ob, true
+	}
+	if limit, c := r.resolveExpr(sel.Limit, ctes); c {
+		cp.Limit, ch = limit, true
+	}
+	if offset, c := r.resolveExpr(sel.Offset, ctes); c {
+		cp.Offset, ch = offset, true
 	}
 	if !ch {
 		return sel, false
@@ -1454,7 +1479,20 @@ func (r *searchPathResolver) resolveJoin(j *JoinClause, ctes map[string]bool) (*
 }
 
 func (r *searchPathResolver) resolvePopulateRecord(tf *TableFunc, aliases []string, ctes map[string]bool) *TableFunc {
-	if tf == nil || !isPopulateRecordFunc(tf.Name) || len(tf.Args) != 2 {
+	if tf == nil {
+		return nil
+	}
+	if !isPopulateRecordFunc(tf.Name) {
+		if exprsUsePGPopulateRecord(tf.Args) {
+			if args, changed := r.resolveExprSlice(tf.Args, ctes); changed {
+				cp := *tf
+				cp.Args = args
+				return &cp
+			}
+		}
+		return tf
+	}
+	if len(tf.Args) != 2 {
 		return tf
 	}
 	resolved := tf
@@ -1512,6 +1550,15 @@ func (r *searchPathResolver) resolveExprSlice(exprs []Expr, ctes map[string]bool
 	return out, ch
 }
 
+func (r *searchPathResolver) resolveOrderBy(items []OrderByItem, ctes map[string]bool) ([]OrderByItem, bool) {
+	out, changed, _ := mapSliceCOW(items, func(item OrderByItem) (OrderByItem, bool, error) {
+		e, changed := r.resolveExpr(item.Expr, ctes)
+		item.Expr = e
+		return item, changed, nil
+	})
+	return out, changed
+}
+
 func (r *searchPathResolver) resolveExpr(expr Expr, ctes map[string]bool) (Expr, bool) {
 	if expr == nil {
 		return nil, false
@@ -1519,18 +1566,58 @@ func (r *searchPathResolver) resolveExpr(expr Expr, ctes map[string]bool) (Expr,
 	switch e := expr.(type) {
 	case *FuncExpr:
 		args, ch := r.resolveExprSlice(e.Args, ctes)
+		orderBy, oc := r.resolveOrderBy(e.OrderBy, ctes)
+		withinGroup, wc := r.resolveOrderBy(e.WithinGroup, ctes)
 		nextName, found := resolveExistingFuncName(r.funcSnap, r.searchPath, e.Name)
 		if !found && !r.publicInPath && !strings.Contains(e.Name, ".") && r.funcSnap != nil && len(r.funcSnap.byKey[funcLookupKey("", strings.ToLower(e.Name))]) > 0 {
 			if r.err == nil {
 				r.err = schemaErr(sqlStateUndefinedFunction, "function %s does not exist", e.Name)
 			}
 		}
-		if !ch && nextName == e.Name {
+		if !ch && !oc && !wc && nextName == e.Name {
 			return expr, false
 		}
 		cp := *e
 		cp.Args, cp.Name = args, nextName
+		cp.OrderBy, cp.WithinGroup = orderBy, withinGroup
 		return &cp, true
+	case *WindowExpr:
+		var fn Expr
+		var fc bool
+		if e.Func != nil {
+			fn, fc = r.resolveExpr(e.Func, ctes)
+		}
+		over := e.Over
+		if over == nil {
+			if fc {
+				cp := *e
+				cp.Func = fn.(*FuncExpr)
+				return &cp, true
+			}
+			break
+		}
+		part, pc := r.resolveExprSlice(over.PartitionBy, ctes)
+		order, oc := r.resolveOrderBy(over.OrderBy, ctes)
+		frame := over.Frame
+		var dc bool
+		if frame != nil {
+			start, sc := r.resolveExpr(frame.Start.Offset, ctes)
+			end, ec := r.resolveExpr(frame.End.Offset, ctes)
+			if sc || ec {
+				cp := *frame
+				cp.Start.Offset, cp.End.Offset = start, end
+				frame, dc = &cp, true
+			}
+		}
+		if fc || pc || oc || dc {
+			cp, spec := *e, *over
+			if fc {
+				cp.Func = fn.(*FuncExpr)
+			}
+			spec.PartitionBy, spec.OrderBy, spec.Frame = part, order, frame
+			cp.Over = &spec
+			return &cp, true
+		}
 	case *CastExpr:
 		child, ch := r.resolveExpr(e.Expr, ctes)
 		nextType := e.TargetType
@@ -1606,6 +1693,20 @@ func (r *searchPathResolver) resolveExpr(expr Expr, ctes map[string]bool) (Expr,
 		if oc || wc || ec {
 			cp := *e
 			cp.Operand, cp.Whens, cp.Else = op, whens, el
+			return &cp, true
+		}
+	case *LikeExpr:
+		child, cc := r.resolveExpr(e.Child, ctes)
+		pattern, pc := r.resolveExpr(e.Pattern, ctes)
+		if cc || pc {
+			cp := *e
+			cp.Child, cp.Pattern = child, pattern
+			return &cp, true
+		}
+	case *JSONPathExpr:
+		if target, ch := r.resolveExpr(e.Target, ctes); ch {
+			cp := *e
+			cp.Target = target
 			return &cp, true
 		}
 	case *ArrayExpr:

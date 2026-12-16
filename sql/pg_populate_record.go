@@ -33,14 +33,17 @@ func selectUsesPGPopulateRecord(sel *SelectStmt) bool {
 		return false
 	}
 	sourceUsesPopulate := func(tf *TableFunc, sub *SelectStmt) bool {
-		return (tf != nil && isPopulateRecordFunc(tf.Name)) || selectUsesPGPopulateRecord(sub)
+		return (tf != nil && (isPopulateRecordFunc(tf.Name) || exprsUsePGPopulateRecord(tf.Args))) ||
+			selectUsesPGPopulateRecord(sub)
 	}
-	if sourceUsesPopulate(sel.From.TableFunc, sel.From.Subquery) ||
-		(sel.Join != nil && sourceUsesPopulate(sel.Join.TableFunc, sel.Join.Subquery)) {
+	joinUsesPopulate := func(join *JoinClause) bool {
+		return join != nil && (sourceUsesPopulate(join.TableFunc, join.Subquery) || exprUsesPGPopulateRecord(join.OnExpr))
+	}
+	if sourceUsesPopulate(sel.From.TableFunc, sel.From.Subquery) || joinUsesPopulate(sel.Join) {
 		return true
 	}
 	for _, join := range sel.ExtraJoins {
-		if sourceUsesPopulate(join.TableFunc, join.Subquery) {
+		if joinUsesPopulate(join) {
 			return true
 		}
 	}
@@ -55,8 +58,89 @@ func selectUsesPGPopulateRecord(sel *SelectStmt) bool {
 		return true
 	}
 	for _, cte := range sel.With {
-		if selectUsesPGPopulateRecord(cte.Query) {
+		if cte != nil && selectUsesPGPopulateRecord(cte.Query) {
 			return true
+		}
+	}
+	for _, item := range sel.Select {
+		if exprUsesPGPopulateRecord(item.Expr) {
+			return true
+		}
+	}
+	for _, row := range sel.Values {
+		if exprsUsePGPopulateRecord(row) {
+			return true
+		}
+	}
+	return exprUsesPGPopulateRecord(sel.Where) || exprsUsePGPopulateRecord(sel.GroupBy) ||
+		exprUsesPGPopulateRecord(sel.Having) || orderByUsesPGPopulateRecord(sel.OrderBy) ||
+		exprUsesPGPopulateRecord(sel.Limit) || exprUsesPGPopulateRecord(sel.Offset)
+}
+
+func exprsUsePGPopulateRecord(exprs []Expr) bool {
+	for _, expr := range exprs {
+		if exprUsesPGPopulateRecord(expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func orderByUsesPGPopulateRecord(items []OrderByItem) bool {
+	for _, item := range items {
+		if exprUsesPGPopulateRecord(item.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprUsesPGPopulateRecord(expr Expr) bool {
+	switch e := expr.(type) {
+	case *SubqueryExpr:
+		return selectUsesPGPopulateRecord(e.Query)
+	case *InSubqueryExpr:
+		return exprUsesPGPopulateRecord(e.Child) || selectUsesPGPopulateRecord(e.Query)
+	case *ExistsExpr:
+		return selectUsesPGPopulateRecord(e.Query)
+	case *FuncExpr:
+		return e != nil && (exprsUsePGPopulateRecord(e.Args) || orderByUsesPGPopulateRecord(e.OrderBy) ||
+			orderByUsesPGPopulateRecord(e.WithinGroup))
+	case *CastExpr:
+		return exprUsesPGPopulateRecord(e.Expr)
+	case *BinaryExpr:
+		return exprUsesPGPopulateRecord(e.Left) || exprUsesPGPopulateRecord(e.Right)
+	case *UnaryExpr:
+		return exprUsesPGPopulateRecord(e.Child)
+	case *InExpr:
+		return exprUsesPGPopulateRecord(e.Child) || exprsUsePGPopulateRecord(e.List)
+	case *BetweenExpr:
+		return exprUsesPGPopulateRecord(e.Child) || exprUsesPGPopulateRecord(e.Low) || exprUsesPGPopulateRecord(e.High)
+	case *LikeExpr:
+		return exprUsesPGPopulateRecord(e.Child) || exprUsesPGPopulateRecord(e.Pattern)
+	case *JSONPathExpr:
+		return exprUsesPGPopulateRecord(e.Target)
+	case *ArrayExpr:
+		return exprsUsePGPopulateRecord(e.Elements)
+	case *SubscriptExpr:
+		return exprUsesPGPopulateRecord(e.Target) || exprUsesPGPopulateRecord(e.Index)
+	case *CaseExpr:
+		if exprUsesPGPopulateRecord(e.Operand) || exprUsesPGPopulateRecord(e.Else) {
+			return true
+		}
+		for _, w := range e.Whens {
+			if exprUsesPGPopulateRecord(w.Cond) || exprUsesPGPopulateRecord(w.Result) {
+				return true
+			}
+		}
+	case *WindowExpr:
+		if exprUsesPGPopulateRecord(e.Func) {
+			return true
+		}
+		if over := e.Over; over != nil {
+			return exprsUsePGPopulateRecord(over.PartitionBy) || orderByUsesPGPopulateRecord(over.OrderBy) ||
+				(over.Frame != nil && (exprUsesPGPopulateRecord(over.Frame.Start.Offset) ||
+					exprUsesPGPopulateRecord(over.Frame.End.Offset)))
 		}
 	}
 	return false
@@ -223,6 +307,9 @@ func resolvePopulateRecordSchema(ctx context.Context, mgr *collections.Collectio
 	}
 	for i, alias := range colAliases {
 		out.output[i].name = alias
+	}
+	for i := range out.output {
+		out.output[i].populate = true
 	}
 	return out, nil
 }

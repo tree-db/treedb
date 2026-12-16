@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	stdsql "database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -5388,6 +5389,25 @@ func loadViewRecord(ctx context.Context, mgr *collections.CollectionManager, nam
 // SELECT statement if present.
 func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, name string) (*SelectStmt, bool, error) {
 	return lookupBoundView(ctx, mgr, name, false)
+}
+
+// LookupSessionViewSelect describes an already resolved view name using the
+// connection's catalog visibility, including views staged by its transaction.
+func LookupSessionViewSelect(ctx context.Context, mgr *collections.CollectionManager, conn *stdsql.Conn, name string) (*SelectStmt, bool, error) {
+	if conn == nil {
+		return LookupViewSelect(ctx, mgr, name)
+	}
+	var sel *SelectStmt
+	var found bool
+	err := conn.Raw(func(dc any) error {
+		if c, ok := dc.(*sqlConn); ok {
+			ctx = &catalogContext{Context: ctx, conn: c}
+		}
+		var err error
+		sel, found, err = LookupViewSelect(ctx, mgr, name)
+		return err
+	})
+	return sel, found, err
 }
 
 // The extended executor and its catalog expose an implicit _id for a

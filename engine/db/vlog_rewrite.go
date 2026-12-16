@@ -5295,19 +5295,63 @@ func (w *rewriteWriter) prepareLeafPageBatch(startRID uint64, leafPages [][]byte
 	return prepared, nil
 }
 
+func nextLeafSubBatchEnd(records []valuelog.Record, start, maxK, rawCap int) (end, rawBytes int) {
+	if start >= len(records) {
+		return start, 0
+	}
+	limit := len(records)
+	if maxK > 0 && start+maxK < limit {
+		limit = start + maxK
+	}
+	if rawCap <= 0 {
+		for i := start; i < limit; i++ {
+			rawBytes += len(records[i].Value)
+		}
+		return limit, rawBytes
+	}
+	end = start
+	for end < limit {
+		recBytes := len(records[end].Value)
+		if end > start && rawBytes+recBytes > rawCap {
+			break
+		}
+		rawBytes += recBytes
+		end++
+	}
+	return end, rawBytes
+}
+
 func (w *rewriteWriter) appendPreparedLeafPageBatch(prepared rewritePreparedLeafBatch, capture *rewriteStableOuterLeafCapture) ([]page.LeafLogPtr, error) {
 	records := prepared.records
+	if w.blockBatchMaxRawCap > 0 && len(records) > 1 && prepared.rawPayloadBytes > w.blockBatchMaxRawCap {
+		ptrs := make([]page.LeafLogPtr, 0, len(records))
+		leafMaxK := w.leafBatchMaxK()
+		for start := 0; start < len(records); {
+			end, subRawBytes := nextLeafSubBatchEnd(records, start, leafMaxK, w.blockBatchMaxRawCap)
+			subPtrs, err := w.appendPreparedLeafPageBatchSlice(records[start:end], subRawBytes, prepared.dictID, prepared.dict, capture)
+			if err != nil {
+				return nil, err
+			}
+			ptrs = append(ptrs, subPtrs...)
+			start = end
+		}
+		return ptrs, nil
+	}
+	return w.appendPreparedLeafPageBatchSlice(records, prepared.rawPayloadBytes, prepared.dictID, prepared.dict, capture)
+}
+
+func (w *rewriteWriter) appendPreparedLeafPageBatchSlice(records []valuelog.Record, rawPayloadBytes int, dictID uint64, dict []byte, capture *rewriteStableOuterLeafCapture) ([]page.LeafLogPtr, error) {
 	if err := w.ensureLeafWriterCapture(capture); err != nil {
 		return nil, err
 	}
-	if err := w.maybeRotateLeafForEstimateCapture(rewriteDictFrameRecordLen(prepared.rawPayloadBytes, len(records)), capture); err != nil {
+	if err := w.maybeRotateLeafForEstimateCapture(rewriteDictFrameRecordLen(rawPayloadBytes, len(records)), capture); err != nil {
 		return nil, err
 	}
 	if cap(w.leafBatchValuePtrs) < len(records) {
 		w.leafBatchValuePtrs = make([]page.ValuePtr, len(records))
 	}
 	valuePtrs := w.leafBatchValuePtrs[:len(records)]
-	valuePtrs, _, err := w.leafW.AppendFrameWithStatsInto(prepared.dictID, prepared.dict, records, valuePtrs)
+	valuePtrs, _, err := w.leafW.AppendFrameWithStatsInto(dictID, dict, records, valuePtrs)
 	if err != nil {
 		return nil, err
 	}
@@ -6605,7 +6649,7 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(frameHeader valuelog.FrameH
 	if it.disableDict && hasDict {
 		return true
 	}
-	if it.enforceTargetCodec && isCompressed && !hasDict && valuelog.BlockCodec(frameHeader.Reserved) != it.writer.blockCodec {
+	if it.enforceTargetCodec && !hasDict && (!isCompressed || valuelog.BlockCodec(frameHeader.Reserved) != it.writer.blockCodec) {
 		return true
 	}
 	if it.writer.blockBatchMaxKLimit > 0 && int(frameHeader.K) > it.writer.blockBatchMaxKLimit {

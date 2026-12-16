@@ -13,18 +13,18 @@ import (
 	"time"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/freelist"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/transactionowner"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/template"
+	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/zipper"
 )
 
@@ -888,12 +888,19 @@ func (c *leafRefRewriteCtx) collectLeafRefsToRewrite(id uint64, out *[]page.Leaf
 	}
 }
 
+type prepackEncodedLeafSubFrame struct {
+	body  []byte
+	start int
+	count int
+}
+
 type prepackEncodedLeafFrame struct {
-	frameIdx int
-	body     []byte
-	start    int
-	count    int
-	err      error
+	frameIdx  int
+	body      []byte
+	start     int
+	count     int
+	subFrames []prepackEncodedLeafSubFrame
+	err       error
 }
 
 // prepackLeafRefsParallel reads, compresses, and streams ptrs into full k-page
@@ -910,6 +917,13 @@ func (c *leafRefRewriteCtx) prepackLeafRefsParallel(ptrs []page.LeafLogPtr, k in
 	}
 	if k > valuelog.MaxFrameK {
 		k = valuelog.MaxFrameK
+	}
+	if c.writer != nil && c.writer.blockBatchMaxKLimit > 0 && k > c.writer.blockBatchMaxKLimit {
+		k = c.writer.blockBatchMaxKLimit
+	}
+	rawCap := 0
+	if c.writer != nil {
+		rawCap = c.writer.blockBatchMaxRawCap
 	}
 	numFrames := (len(ptrs) + k - 1) / k
 	workers := runtime.GOMAXPROCS(0)
@@ -1016,6 +1030,43 @@ func (c *leafRefRewriteCtx) prepackLeafRefsParallel(ptrs []page.LeafLogPtr, k in
 					}
 					return
 				}
+				if rawCap > 0 && frameLen > 1 {
+					firstEnd, _ := nextLeafSubBatchEnd(records[:frameLen], 0, k, rawCap)
+					if firstEnd < frameLen {
+						var subFrames []prepackEncodedLeafSubFrame
+						var encErr error
+						for subStart := 0; subStart < frameLen; {
+							subEnd, _ := nextLeafSubBatchEnd(records[:frameLen], subStart, k, rawCap)
+							body, _, err := fp.PrepareFrameInto(nil, dictID, dict, records[subStart:subEnd])
+							if err != nil {
+								encErr = err
+								break
+							}
+							subFrames = append(subFrames, prepackEncodedLeafSubFrame{
+								body:  body,
+								start: pStart + subStart,
+								count: subEnd - subStart,
+							})
+							subStart = subEnd
+						}
+						if encErr != nil {
+							select {
+							case results <- prepackEncodedLeafFrame{frameIdx: fi, err: encErr}:
+							case <-workCtx.Done():
+							}
+							return
+						}
+						select {
+						case results <- prepackEncodedLeafFrame{
+							frameIdx:  fi,
+							subFrames: subFrames,
+						}:
+						case <-workCtx.Done():
+							return
+						}
+						continue
+					}
+				}
 				var dst []byte
 				if pooled, ok := bodyPool.Get().([]byte); ok {
 					dst = pooled[:0]
@@ -1090,32 +1141,45 @@ func (c *leafRefRewriteCtx) prepackLeafRefsParallel(ptrs []page.LeafLogPtr, k in
 			ready[wSlot] = false
 			pending[wSlot] = prepackEncodedLeafFrame{}
 
-			newPtrs, writeErr := c.writer.appendEncodedLeafFrame(fr.body, fr.count)
-			if cap(fr.body) <= maxPoolCap {
-				bodyPool.Put(fr.body[:0])
+			writeSubFrame := func(body []byte, start, count int, recycle bool) error {
+				newPtrs, writeErr := c.writer.appendEncodedLeafFrame(body, count)
+				if recycle && cap(body) <= maxPoolCap {
+					bodyPool.Put(body[:0])
+				}
+				if writeErr != nil {
+					return writeErr
+				}
+				c.copied += count
+				c.copiedBytes += int64(count * page.PageSize)
+				c.leafFrames++
+				if count > c.maxLeafFrameK {
+					c.maxLeafFrameK = count
+				}
+				for i, newPtr := range newPtrs {
+					ref := page.LeafLogChildRef(newPtr)
+					oldPtr := ptrs[start+i]
+					if err := c.noteSourceLeafMoved(oldPtr); err != nil {
+						return err
+					}
+					c.storeLeafPtrRemap(oldPtr, ref)
+				}
+				return nil
+			}
+			var writeErr error
+			if len(fr.subFrames) > 0 {
+				for _, sub := range fr.subFrames {
+					if writeErr = writeSubFrame(sub.body, sub.start, sub.count, false); writeErr != nil {
+						break
+					}
+				}
+			} else {
+				writeErr = writeSubFrame(fr.body, fr.start, fr.count, true)
 			}
 			if writeErr != nil {
 				cancel()
 				closeJobs()
 				wg.Wait()
 				return writeErr
-			}
-			c.copied += fr.count
-			c.copiedBytes += int64(fr.count * page.PageSize)
-			c.leafFrames++
-			if fr.count > c.maxLeafFrameK {
-				c.maxLeafFrameK = fr.count
-			}
-			for i, newPtr := range newPtrs {
-				ref := page.LeafLogChildRef(newPtr)
-				oldPtr := ptrs[fr.start+i]
-				if err := c.noteSourceLeafMoved(oldPtr); err != nil {
-					cancel()
-					closeJobs()
-					wg.Wait()
-					return err
-				}
-				c.storeLeafPtrRemap(oldPtr, ref)
 			}
 			nextWrite++
 			if nextSubmit < numFrames {
@@ -1142,6 +1206,13 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 	}
 	if k > valuelog.MaxFrameK {
 		k = valuelog.MaxFrameK
+	}
+	if c.writer != nil && c.writer.blockBatchMaxKLimit > 0 && k > c.writer.blockBatchMaxKLimit {
+		k = c.writer.blockBatchMaxKLimit
+	}
+	rawCap := 0
+	if c.writer != nil {
+		rawCap = c.writer.blockBatchMaxRawCap
 	}
 	numFrames := (len(ptrs) + k - 1) / k
 	workers := runtime.GOMAXPROCS(0)
@@ -1192,10 +1263,11 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 		preparers := c.ensureLeafFramePreparers(workers)
 
 		type encodedFrame struct {
-			body  []byte
-			start int
-			count int
-			err   error
+			body      []byte
+			start     int
+			count     int
+			subFrames []prepackEncodedLeafSubFrame
+			err       error
 		}
 		frames := make([]encodedFrame, numFrames)
 		var wg sync.WaitGroup
@@ -1266,6 +1338,28 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 						frames[fi].err = prepErr
 						return
 					}
+					if rawCap > 0 && frameLen > 1 {
+						firstEnd, _ := nextLeafSubBatchEnd(records[:frameLen], 0, k, rawCap)
+						if firstEnd < frameLen {
+							var subFrames []prepackEncodedLeafSubFrame
+							for subStart := 0; subStart < frameLen; {
+								subEnd, _ := nextLeafSubBatchEnd(records[:frameLen], subStart, k, rawCap)
+								body, _, encErr := fp.PrepareFrameInto(nil, dictID, dict, records[subStart:subEnd])
+								if encErr != nil {
+									frames[fi].err = encErr
+									return
+								}
+								subFrames = append(subFrames, prepackEncodedLeafSubFrame{
+									body:  body,
+									start: pStart + subStart,
+									count: subEnd - subStart,
+								})
+								subStart = subEnd
+							}
+							frames[fi] = encodedFrame{subFrames: subFrames}
+							continue
+						}
+					}
 					body, _, encErr := fp.PrepareFrameInto(nil, dictID, dict, records[:frameLen])
 					if encErr != nil {
 						frames[fi].err = encErr
@@ -1286,26 +1380,40 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 			}
 		}
 		out := make([]page.ChildRef, len(ptrs))
-		for fi := range frames {
-			fr := &frames[fi]
-			newPtrs, err := c.writer.appendEncodedLeafFrame(fr.body, fr.count)
+		writeBatchSubFrame := func(body []byte, start, count int) error {
+			newPtrs, err := c.writer.appendEncodedLeafFrame(body, count)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			c.copied += fr.count
-			c.copiedBytes += int64(fr.count * page.PageSize)
+			c.copied += count
+			c.copiedBytes += int64(count * page.PageSize)
 			c.leafFrames++
-			if fr.count > c.maxLeafFrameK {
-				c.maxLeafFrameK = fr.count
+			if count > c.maxLeafFrameK {
+				c.maxLeafFrameK = count
 			}
 			for i, newPtr := range newPtrs {
 				ref := page.LeafLogChildRef(newPtr)
-				oldPtr := ptrs[fr.start+i]
+				oldPtr := ptrs[start+i]
 				if err := c.noteSourceLeafMoved(oldPtr); err != nil {
-					return nil, err
+					return err
 				}
 				c.storeLeafPtrRemap(oldPtr, ref)
-				out[fr.start+i] = ref
+				out[start+i] = ref
+			}
+			return nil
+		}
+		for fi := range frames {
+			fr := &frames[fi]
+			if len(fr.subFrames) > 0 {
+				for _, sub := range fr.subFrames {
+					if err := writeBatchSubFrame(sub.body, sub.start, sub.count); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+			if err := writeBatchSubFrame(fr.body, fr.start, fr.count); err != nil {
+				return nil, err
 			}
 		}
 		return out, nil

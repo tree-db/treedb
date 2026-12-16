@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -539,4 +540,308 @@ func TestValueLogRewriteOffline_HonorsReadLatencyAndOff(t *testing.T) {
 			t.Fatalf("Get(%d): payload mismatch len=%d want=%d", i, len(got), len(vals[i]))
 		}
 	}
+}
+
+func scanSegmentFrameMaxRawBytes(t *testing.T, segPath string) (frames int, maxK int, maxRawBytes int, minlzFrames int, zstdFrames int, dictFrames int) {
+	t.Helper()
+	const recordFlagGrouped byte = 1 << 0
+	data, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", segPath, err)
+	}
+	off := 0
+	for off+valuelog.HeaderSize <= len(data) {
+		valLen := int(binary.LittleEndian.Uint32(data[off+16 : off+20]))
+		end := off + valuelog.HeaderSize + valLen
+		if valLen <= 0 || end > len(data) {
+			break
+		}
+		if data[off+5]&recordFlagGrouped != 0 {
+			hdr, _, offsets, _, decErr := valuelog.DecodeFrame(data[off+valuelog.HeaderSize : end])
+			if decErr != nil {
+				t.Fatalf("DecodeFrame(%s@%d): %v", segPath, off, decErr)
+			}
+			frames++
+			if int(hdr.K) > maxK {
+				maxK = int(hdr.K)
+			}
+			if len(offsets) > 0 {
+				rawBytes := int(offsets[len(offsets)-1])
+				if rawBytes > maxRawBytes {
+					maxRawBytes = rawBytes
+				}
+			}
+			if hdr.DictID != 0 {
+				dictFrames++
+			}
+			if hdr.Flags&valuelog.FrameFlagCompressed != 0 {
+				switch valuelog.BlockCodec(hdr.Reserved) {
+				case valuelog.BlockCodecMinLZ:
+					minlzFrames++
+				case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
+					zstdFrames++
+				}
+			}
+		} else {
+			frames++
+			if maxK < 1 {
+				maxK = 1
+			}
+			if valLen > maxRawBytes {
+				maxRawBytes = valLen
+			}
+		}
+		off = end
+	}
+	return frames, maxK, maxRawBytes, minlzFrames, zstdFrames, dictFrames
+}
+
+func TestValueLogRewriteOffline_RecompressesGroupedUncompressedUnderExplicitGoal(t *testing.T) {
+	dir := t.TempDir()
+	baseOpts := Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			Compression:      ValueLogCompressionOff,
+			PointerThreshold: 64,
+		},
+	}
+	d, err := Open(baseOpts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Write a grouped K=8 uncompressed compressible value-log segment directly
+	// (modeling a store written under CompressionGoalOff).
+	segPath := filepath.Join(ValueLogDirPath(dir), "value-l0-000001.log")
+	fileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := valuelog.NewWriter(segPath, fileID)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("NewWriter: %v", err)
+	}
+	w.SetBlockCompression(valuelog.BlockCodecNone, false)
+	const count = 8
+	recs := make([]valuelog.Record, count)
+	keys := make([][]byte, count)
+	vals := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		keys[i] = []byte(fmt.Sprintf("uncomp-k-%04d", i))
+		vals[i] = bytes.Repeat([]byte(fmt.Sprintf(`{"id":%d,"payload":"uncompressed_grouped_source_for_zstd_recompress_"}`, i)), 32)
+		recs[i] = valuelog.Record{RID: uint64(i + 1), Value: vals[i]}
+	}
+	ptrs, err := w.AppendFrame(0, nil, recs)
+	if err != nil {
+		_ = w.Close()
+		_ = d.Close()
+		t.Fatalf("AppendFrame: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Close writer: %v", err)
+	}
+	if _, _, _, _, _, compressedBefore := scanSegmentFrameStats(t, segPath); compressedBefore != 0 {
+		_ = d.Close()
+		t.Fatalf("source segment expected 0 compressed frames, got %d", compressedBefore)
+	}
+	if err := d.valueLogManager.Refresh(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Refresh: %v", err)
+	}
+	b := d.NewBatch()
+	pb := b.(interface {
+		SetPointer(key []byte, ptr page.ValuePtr) error
+	})
+	for i := 0; i < count; i++ {
+		if err := pb.SetPointer(keys[i], ptrs[i]); err != nil {
+			_ = b.Close()
+			_ = d.Close()
+			t.Fatalf("SetPointer(%d): %v", i, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Offline rewrite under explicit CompressionGoalStorageDense must recompress
+	// grouped uncompressed compressible frames into ZSTD.
+	denseOpts := baseOpts
+	denseOpts.ValueLog.CompressionGoal = CompressionGoalStorageDense
+	if _, err := ValueLogRewriteOffline(denseOpts); err != nil {
+		t.Fatalf("ValueLogRewriteOffline(storage_dense): %v", err)
+	}
+	entries, err := os.ReadDir(ValueLogDirPath(dir))
+	if err != nil {
+		t.Fatalf("ReadDir(storage_dense): %v", err)
+	}
+	zstdTotal := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+			continue
+		}
+		_, _, _, zstdFrames, _, _ := scanSegmentFrameStats(t, filepath.Join(ValueLogDirPath(dir), e.Name()))
+		zstdTotal += zstdFrames
+	}
+	if zstdTotal == 0 {
+		t.Fatalf("ValueLogRewriteOffline(storage_dense) produced 0 ZSTD frames from grouped uncompressed source")
+	}
+
+	verifyDB, err := Open(baseOpts)
+	if err != nil {
+		t.Fatalf("Open(verify): %v", err)
+	}
+	defer func() { _ = verifyDB.Close() }()
+	for i := 0; i < count; i++ {
+		got, err := verifyDB.Get(keys[i])
+		if err != nil {
+			t.Fatalf("Get(%d): %v", i, err)
+		}
+		if !bytes.Equal(got, vals[i]) {
+			t.Fatalf("Get(%d): payload mismatch len=%d want=%d", i, len(got), len(vals[i]))
+		}
+	}
+}
+
+func TestLeafBatchRawCap_EnforcedOnDirectAndParallelLeafPack(t *testing.T) {
+	const targetCap = 16 << 10
+
+	t.Run("direct_append_leaf_pages_16k_cap", func(t *testing.T) {
+		dir := t.TempDir()
+		leafDir := LeafLogDirPath(dir)
+		if err := os.MkdirAll(leafDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", leafDir, err)
+		}
+		w := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		w.ConfigureLeafLog(leafDir, rewriteLeafLogLaneID, 1)
+		w.blockCompression = true
+		w.blockCodec = valuelog.BlockCodecMinLZ
+		w.leafBlockCodec = valuelog.BlockCodecMinLZ
+		w.blockBatchMaxKLimit = 8
+		w.blockBatchMaxRawCap = targetCap
+
+		// Use full 4 KiB pages that stay 4 KiB (not compact-leaf-shrunk) so 8 pages
+		// = 32 KiB > 16 KiB and must partition into K=4, 16 KiB frames.
+		pages := make([][]byte, 20)
+		for i := range pages {
+			pages[i] = bytes.Repeat([]byte(fmt.Sprintf("full-leaf-page-%02d-raw-cap-check-", i)), page.PageSize/32)[:page.PageSize]
+		}
+		if _, err := w.AppendLeafPages(pages); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendLeafPages: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		entries, err := os.ReadDir(leafDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", leafDir, err)
+		}
+		totalFrames := 0
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+				continue
+			}
+			frames, maxK, maxRawBytes, minlzFrames, zstdFrames, dictFrames := scanSegmentFrameMaxRawBytes(t, filepath.Join(leafDir, e.Name()))
+			totalFrames += frames
+			if maxK > 4 {
+				t.Fatalf("segment %s maxK=%d want <=4 for 4KiB leaves under 16KiB cap", e.Name(), maxK)
+			}
+			if maxRawBytes > targetCap {
+				t.Fatalf("segment %s maxRawBytes=%d exceeded 16KiB cap %d", e.Name(), maxRawBytes, targetCap)
+			}
+			if minlzFrames == 0 || zstdFrames != 0 || dictFrames != 0 {
+				t.Fatalf("segment %s expected MinLZ-only frames, got minlz=%d zstd=%d dict=%d",
+					e.Name(), minlzFrames, zstdFrames, dictFrames)
+			}
+		}
+		if totalFrames < 5 {
+			t.Fatalf("expected 20 x 4KiB pages under 16KiB cap to emit >=5 frames, got %d", totalFrames)
+		}
+	})
+
+	t.Run("parallel_leaf_generation_pack_16k_cap", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := Options{
+			Dir:                        dir,
+			Durability:                 DurabilityWALOffRelaxed,
+			IndexOuterLeavesInValueLog: true,
+			ValueLog: ValueLogOptions{
+				CompressionGoal: CompressionGoalReadLatency,
+				Compression:     ValueLogCompressionBlock,
+				BlockCodec:      ValueLogBlockZSTD,
+			},
+		}
+		d, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+		d.SetLeafPageLog(leafLog)
+		defer func() {
+			closeNoErr(t, leafLog)
+			closeNoErr(t, d)
+		}()
+
+		// Write enough entries to produce >16 outer leaf pages so LeafGenerationPack
+		// exercises parallel leaf prepacking (prepackLeafRefsParallel).
+		writeLeafGenerationKeys(t, d, "rl-rawcap", 4096, 'a')
+		_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+		rawFileID1 := page.ValueLogSegmentID(fileID1)
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf: %v", err)
+		}
+		writeLeafGenerationKeyRange(t, d, "rl-rawcap", 0, 2048, 'b')
+		writeLeafGenerationKeys(t, d, "rl-rawcap-live", 32, 'z')
+
+		manifest := loadLeafGenerationManifestOrFatal(t, dir)
+		gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
+		stats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+			GenerationIDs: []uint64{gen1.GenerationID},
+			Force:         true,
+			Sync:          true,
+		})
+		if err != nil {
+			t.Fatalf("LeafGenerationPack: %v", err)
+		}
+		if len(stats.CreatedFileIDs) == 0 {
+			t.Fatalf("CreatedFileIDs empty, stats=%+v", stats)
+		}
+		if stats.MaxLeafFrameK > 8 {
+			t.Fatalf("MaxLeafFrameK=%d exceeded ReadLatency limit 8", stats.MaxLeafFrameK)
+		}
+		totalFrames := 0
+		for _, rawID := range stats.CreatedFileIDs {
+			segPath := leafLogSegmentPath(t, dir, rawID)
+			frames, maxK, maxRawBytes, minlzFrames, zstdFrames, dictFrames := scanSegmentFrameMaxRawBytes(t, segPath)
+			totalFrames += frames
+			if maxK > 8 {
+				t.Fatalf("packed leaf segment %s maxK=%d > 8", segPath, maxK)
+			}
+			if maxRawBytes > targetCap {
+				t.Fatalf("packed leaf segment %s maxRawBytes=%d exceeded ReadLatency 16KiB cap %d", segPath, maxRawBytes, targetCap)
+			}
+			if minlzFrames == 0 || zstdFrames != 0 || dictFrames != 0 {
+				t.Fatalf("packed leaf segment %s expected MinLZ-only frames, got minlz=%d zstd=%d dict=%d",
+					segPath, minlzFrames, zstdFrames, dictFrames)
+			}
+		}
+		if totalFrames == 0 {
+			t.Fatalf("expected packed leaf frames > 0")
+		}
+		expectLeafGenerationValue(t, d, leafGenerationKey("rl-rawcap", 0), 'b')
+		expectLeafGenerationValue(t, d, leafGenerationKey("rl-rawcap", 2048), 'a')
+		expectLeafGenerationValue(t, d, leafGenerationKey("rl-rawcap-live", 0), 'z')
+	})
 }

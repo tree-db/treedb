@@ -1609,8 +1609,8 @@ func (s *textV2ANDBlockMaxTermState) ensureDecoded(ctx *textV2SearchContext, fie
 	if stats != nil {
 		stats.TextPostingBlocksVisited++
 	}
-	if s.scanner.remaining > 0 && cap(s.entries) < s.scanner.remaining {
-		s.entries = make([]textV2ANDBlockMaxPostingEntry, 0, s.scanner.remaining)
+	if rem := int(s.scanner.remaining); rem > 0 && cap(s.entries) < rem {
+		s.entries = make([]textV2ANDBlockMaxPostingEntry, 0, rem)
 	}
 	var entry textV2PostingBlockEntry
 	for s.scanner.remaining > 0 {

@@ -90,6 +90,9 @@ func (c *Collection) canPrebuildIngestColumnBatch(meta CollectionMeta) bool {
 	if c == nil || c.nativeJSON != nil || c.RLSEnabled() {
 		return false
 	}
+	if c.manager != nil && c.manager.changeStreamEnabled() {
+		return false
+	}
 	cfg := meta.Options.ColumnStore
 	if cfg == nil || !cfg.Enabled ||
 		normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatJSON ||
@@ -184,9 +187,10 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 		if err != nil {
 			return nil, err
 		}
-		if !useBulkAtomicCommit && ((c.db != nil && c.db.CommandWALEnabled()) || (c.manager != nil && c.manager.changeStreamEnabled())) {
-			// Eligibility changed concurrently (e.g. change stream enabled): reconstruct
-			// JSON documents and fall through to the standard Command WAL path.
+		if !useBulkAtomicCommit {
+			// Eligibility changed concurrently (e.g. change stream enabled) or bulk
+			// atomic commit is inactive: reconstruct JSON documents and fall through
+			// to the standard prebuilt path without building discarded images.
 			recIDs, recDocs, recErr := reconstructIngestDocumentsFromCompactBucket(*cfg, bucket, order)
 			if recErr != nil {
 				return nil, recErr
@@ -590,7 +594,11 @@ func (c *Collection) commitIngestBulkColumnBatch(ctx context.Context, prebuilt *
 		}
 	}()
 
-	var rowSource columnDeclaredRowSource
+	var (
+		rowSource         columnDeclaredRowSource
+		declaredRows      []columnDeclaredRow
+		declaredRowsReady bool
+	)
 	if prebuilt.compactBucket != nil {
 		var rowAssetIdx []int
 		if cfg := prebuilt.meta.Options.ColumnStore; cfg != nil {
@@ -607,7 +615,8 @@ func (c *Collection) commitIngestBulkColumnBatch(ctx context.Context, prebuilt *
 			rowAssetIdx: rowAssetIdx,
 		}
 	} else if prebuilt.retained.declaredRowsReady && len(prebuilt.retained.declaredRows) == prebuilt.rowCount {
-		rowSource = columnDeclaredRowsSource(prebuilt.retained.declaredRows)
+		declaredRows = prebuilt.retained.declaredRows
+		declaredRowsReady = true
 	} else {
 		return 0, false, nil
 	}
@@ -692,6 +701,8 @@ func (c *Collection) commitIngestBulkColumnBatch(ctx context.Context, prebuilt *
 			baseRootIDs:        baseRootIDs,
 			operation:          ColumnPublishOperationInsert,
 			rows:               prebuilt.rowCount,
+			declaredRows:       declaredRows,
+			declaredRowsReady:  declaredRowsReady,
 			rowSource:          rowSource,
 			preparedTypedImage: prebuilt.preparedTypedImage,
 			preparedRowAsset:   prebuilt.preparedRowAsset,
@@ -741,16 +752,39 @@ func (c *Collection) commitIngestBulkColumnBatch(ctx context.Context, prebuilt *
 			DurableResources:            stableResources,
 			DurableResourceRequirements: durableRequirements,
 		}}
-		newSystemRoot, rootIDs, pubErr := c.db.PublishOrderedRootDeltaGroupWithPreflightMaintenanceSystemDeltaBuilder(
-			storagemaintenance.ColumnAssetRewritePlan(),
-			orderedInputs,
-			preflight,
-			func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-				return c.buildColumnAssetRewriteSystemDeltaIteratorForMeta(
-					baseMeta, updatedMeta, state.CommitSeq, state.SystemRootPageID, rootNames, baseRootIDs, rootIDs,
-				)
-			},
+		var (
+			newSystemRoot uint64
+			rootIDs       []uint64
+			pubErr        error
+			csActive      bool
 		)
+		func() {
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
+			if csCaptured {
+				csActive = true
+				return
+			}
+			newSystemRoot, rootIDs, pubErr = c.db.PublishOrderedRootDeltaGroupWithPreflightMaintenanceSystemDeltaBuilder(
+				storagemaintenance.ColumnAssetRewritePlan(),
+				orderedInputs,
+				preflight,
+				func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildColumnAssetRewriteSystemDeltaIteratorForMeta(
+						baseMeta, updatedMeta, state.CommitSeq, state.SystemRootPageID, rootNames, baseRootIDs, rootIDs,
+					)
+				},
+			)
+		}()
+		if csActive {
+			_ = columnDelta.Iter.Close()
+			stableResources.Release()
+			if finishErr := planLease.finishFailure(errors.New("collections: change stream active before bulk column publish")); finishErr != nil {
+				usedBulk = true
+				return 0, true, finishErr
+			}
+			return 0, false, nil
+		}
 		if pubErr != nil {
 			finishErr := planLease.finishFailure(pubErr)
 			if finishErr == nil && columnAssetRewritePublishFailedBeforeApply(pubErr) && isRetriableCollectionMutationError(pubErr) {
@@ -854,6 +888,24 @@ func (c *Collection) commitIngestPrebuiltColumnBatch(ctx context.Context, prebui
 			prebuilt.ids = recIDs
 			prebuilt.documents = recDocs
 			prebuilt.omittedDocuments = false
+		}
+
+		if c.manager != nil && c.manager.changeStreamEnabled() {
+			// Active change streams require live event emission; passing a nil
+			// commandWALIntent causes insertBatchWithCommandWALIntentSchemaLocked
+			// to create its own WAL intent and emit change-stream events atomically.
+			_, err := c.insertBatchWithCommandWALIntentSchemaLocked(
+				ids,
+				docs,
+				false,
+				nil,
+				nil,
+				insertBatchExecutionOptions{
+					admission:       admission,
+					returnResultIDs: false,
+				},
+			)
+			return err
 		}
 
 		var err error

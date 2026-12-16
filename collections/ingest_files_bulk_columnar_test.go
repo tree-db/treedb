@@ -9,11 +9,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
 	backenddb "treedb.dev/engine/db"
 )
 
@@ -89,6 +92,10 @@ func TestIngestFiles_BulkColumnarCrashSubprocessHelper(t *testing.T) {
 			t.Fatalf("OpenCollection: %v", err)
 		}
 		walBefore := totalWALBytesInDir(t, dir)
+		appendsBefore := commandWALAppendCount(t, d)
+		if appendsBefore < 1 {
+			t.Fatalf("expected CreateCollection to establish applied Command WAL LSN >= 1, got appendsBefore=%d", appendsBefore)
+		}
 		res, err := col.IngestFiles(context.Background(), []string{tsvPath}, IngestFilesOptions{
 			Format:       IngestFilesFormatTSV,
 			OnError:      IngestFilesOnErrorStop,
@@ -101,6 +108,10 @@ func TestIngestFiles_BulkColumnarCrashSubprocessHelper(t *testing.T) {
 		}
 		if res.RowsInserted != 4500 {
 			t.Fatalf("RowsInserted=%d want 4500", res.RowsInserted)
+		}
+		appendsAfter := commandWALAppendCount(t, d)
+		if appendsAfter != appendsBefore {
+			t.Fatalf("expected zero Command WAL appends during bulk-only ingest, got before=%d after=%d", appendsBefore, appendsAfter)
 		}
 		walAfter := totalWALBytesInDir(t, dir)
 		if walDelta := walAfter - walBefore; walDelta > 64<<10 {
@@ -204,6 +215,20 @@ func bulkTestWideEventColumns() []ColumnStoreColumn {
 	}
 }
 
+func commandWALAppendCount(t testing.TB, d *backenddb.DB) int64 {
+	t.Helper()
+	stats := d.Stats()
+	raw, ok := stats["treedb.command_wal.append.count_total"]
+	if !ok {
+		t.Fatalf("DB.Stats() missing treedb.command_wal.append.count_total")
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		t.Fatalf("parse treedb.command_wal.append.count_total=%q: %v", raw, err)
+	}
+	return v
+}
+
 func totalWALBytesInDir(t testing.TB, dbDir string) int64 {
 	t.Helper()
 	walDir := filepath.Join(dbDir, "wal")
@@ -260,13 +285,6 @@ func TestIngestFiles_BulkColumnarDurableCrashReopen(t *testing.T) {
 	sb.WriteString(strings.Join(tsvCols, "\t"))
 	sb.WriteByte('\n')
 
-	var wantI64Sum int64
-	var wantF64Sum float64
-	var wantTrueCount int64
-	var wantNullI64Count int64
-	var wantNonNullI64Sum int64
-	var wantNullStrCount int64
-	var wantStrTag0Count int64
 	for r := 0; r < numRows; r++ {
 		i8 := int8((r % 200) - 100)
 		i16 := int16((r % 20000) - 10000)
@@ -280,26 +298,13 @@ func TestIngestFiles_BulkColumnarDurableCrashReopen(t *testing.T) {
 		f64 := float64(r%1000) * 0.25
 		bVal := r%3 == 0
 		sVal := fmt.Sprintf("tag_%02d", r%17)
-		if r%17 == 0 {
-			wantStrTag0Count++
-		}
-		wantI64Sum += i64
-		wantF64Sum += f64
-		if bVal {
-			wantTrueCount++
-		}
 		ni64Str := `\N`
 		if r%5 != 0 {
 			ni64Str = fmt.Sprintf("%d", r*2)
-			wantNonNullI64Sum += int64(r * 2)
-		} else {
-			wantNullI64Count++
 		}
 		nstrStr := `\N`
 		if r%7 != 0 {
 			nstrStr = fmt.Sprintf("opt_%d", r%11)
-		} else {
-			wantNullStrCount++
 		}
 		fmt.Fprintf(&sb, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.2f\t%t\t%s\t%s\t%s\n",
 			i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, bVal, sVal, ni64Str, nstrStr)
@@ -383,41 +388,102 @@ func TestIngestFiles_BulkColumnarDurableCrashReopen(t *testing.T) {
 		}
 
 		var (
-			mu            sync.Mutex
-			gotRows       int64
-			gotI64Sum     int64
-			gotF64Sum     float64
-			gotTrueCount  int64
-			gotNullI64    int64
-			gotNonNullI64 int64
-			gotNullStr    int64
-			gotStrTag0    int64
-			gotUnboundVal int64
+			mu      sync.Mutex
+			gotRows int64
+			seen    = make([]bool, numRows)
 		)
-		projCols := []string{"c_i64", "c_f64", "c_bool", "c_str", "c_ni64", "c_nstr", "c_unbound"}
+		projCols := []string{
+			"c_i8", "c_i16", "c_i32", "c_i64",
+			"c_u8", "c_u16", "c_u32", "c_u64",
+			"c_f32", "c_f64", "c_bool", "c_str",
+			"c_ni64", "c_nstr", "c_unbound",
+		}
 		_, err = rcol.ScanProjectedColumnsParallel(context.Background(), projCols, ColumnarBatchScanOptions{Workers: 2}, func(_ int, batch *ProjectedColumnBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			gotRows += int64(batch.Rows)
 			for row := 0; row < batch.Rows; row++ {
-				gotI64Sum += batch.Columns[0].Int64s[row]
-				gotF64Sum += batch.Columns[1].Float64s[row]
-				if batch.Columns[2].Bools[row] {
-					gotTrueCount++
+				i64 := batch.Columns[3].Int64s[row]
+				if i64 < 7 || (i64-7)%1000 != 0 {
+					return fmt.Errorf("%s invalid c_i64=%d", label, i64)
 				}
-				if bulkTestProjectedStringAt(batch.Columns[3], row) == "tag_00" {
-					gotStrTag0++
+				r := int((i64 - 7) / 1000)
+				if r < 0 || r >= numRows {
+					return fmt.Errorf("%s out-of-range row index %d from c_i64=%d", label, r, i64)
 				}
-				if batch.Columns[4].Valid != nil && !batch.Columns[4].Valid[row] {
-					gotNullI64++
+				if seen[r] {
+					return fmt.Errorf("%s duplicate row index %d", label, r)
+				}
+				seen[r] = true
+
+				wantI8 := int64(int8((r % 200) - 100))
+				wantI16 := int64(int16((r % 20000) - 10000))
+				wantI32 := int64(int32(r*3 - 5000))
+				wantU8 := uint64(uint8(r % 251))
+				wantU16 := uint64(uint16(r % 60000))
+				wantU32 := uint64(uint32(r) * 11)
+				wantU64 := uint64(r)*100 + 3
+				wantF32 := float64(float32(r%100) * 0.5)
+				wantF64 := float64(r%1000) * 0.25
+				wantBool := r%3 == 0
+				wantStr := fmt.Sprintf("tag_%02d", r%17)
+
+				if got := batch.Columns[0].Int64s[row]; got != wantI8 {
+					return fmt.Errorf("%s row %d c_i8=%d want %d", label, r, got, wantI8)
+				}
+				if got := batch.Columns[1].Int64s[row]; got != wantI16 {
+					return fmt.Errorf("%s row %d c_i16=%d want %d", label, r, got, wantI16)
+				}
+				if got := batch.Columns[2].Int64s[row]; got != wantI32 {
+					return fmt.Errorf("%s row %d c_i32=%d want %d", label, r, got, wantI32)
+				}
+				if got := uint64(batch.Columns[4].Int64s[row]); got != wantU8 {
+					return fmt.Errorf("%s row %d c_u8=%d want %d", label, r, got, wantU8)
+				}
+				if got := uint64(batch.Columns[5].Int64s[row]); got != wantU16 {
+					return fmt.Errorf("%s row %d c_u16=%d want %d", label, r, got, wantU16)
+				}
+				if got := uint64(batch.Columns[6].Int64s[row]); got != wantU32 {
+					return fmt.Errorf("%s row %d c_u32=%d want %d", label, r, got, wantU32)
+				}
+				if got := uint64(batch.Columns[7].Int64s[row]); got != wantU64 {
+					return fmt.Errorf("%s row %d c_u64=%d want %d", label, r, got, wantU64)
+				}
+				if got := batch.Columns[8].Float64s[row]; math.Abs(got-wantF32) > 1e-5 {
+					return fmt.Errorf("%s row %d c_f32=%f want %f", label, r, got, wantF32)
+				}
+				if got := batch.Columns[9].Float64s[row]; math.Abs(got-wantF64) > 1e-6 {
+					return fmt.Errorf("%s row %d c_f64=%f want %f", label, r, got, wantF64)
+				}
+				if got := batch.Columns[10].Bools[row]; got != wantBool {
+					return fmt.Errorf("%s row %d c_bool=%v want %v", label, r, got, wantBool)
+				}
+				if got := bulkTestProjectedStringAt(batch.Columns[11], row); got != wantStr {
+					return fmt.Errorf("%s row %d c_str=%q want %q", label, r, got, wantStr)
+				}
+				ni64Valid := batch.Columns[12].Valid == nil || batch.Columns[12].Valid[row]
+				if r%5 == 0 {
+					if ni64Valid {
+						return fmt.Errorf("%s row %d c_ni64 expected null", label, r)
+					}
 				} else {
-					gotNonNullI64 += batch.Columns[4].Int64s[row]
+					if !ni64Valid || batch.Columns[12].Int64s[row] != int64(r*2) {
+						return fmt.Errorf("%s row %d c_ni64 valid=%v val=%d want %d", label, r, ni64Valid, batch.Columns[12].Int64s[row], int64(r*2))
+					}
 				}
-				if batch.Columns[5].Valid != nil && !batch.Columns[5].Valid[row] {
-					gotNullStr++
+				nstrValid := batch.Columns[13].Valid == nil || batch.Columns[13].Valid[row]
+				if r%7 == 0 {
+					if nstrValid {
+						return fmt.Errorf("%s row %d c_nstr expected null", label, r)
+					}
+				} else {
+					wantNStr := fmt.Sprintf("opt_%d", r%11)
+					if !nstrValid || bulkTestProjectedStringAt(batch.Columns[13], row) != wantNStr {
+						return fmt.Errorf("%s row %d c_nstr valid=%v val=%q want %q", label, r, nstrValid, bulkTestProjectedStringAt(batch.Columns[13], row), wantNStr)
+					}
 				}
-				if batch.Columns[6].Valid == nil || batch.Columns[6].Valid[row] {
-					gotUnboundVal++
+				if batch.Columns[14].Valid == nil || batch.Columns[14].Valid[row] {
+					return fmt.Errorf("%s row %d c_unbound expected null/missing", label, r)
 				}
 			}
 			return nil
@@ -428,26 +494,10 @@ func TestIngestFiles_BulkColumnarDurableCrashReopen(t *testing.T) {
 		if gotRows != numRows {
 			t.Fatalf("%s scanned rows=%d want %d", label, gotRows, numRows)
 		}
-		if gotI64Sum != wantI64Sum {
-			t.Fatalf("%s c_i64 sum=%d want %d", label, gotI64Sum, wantI64Sum)
-		}
-		if math.Abs(gotF64Sum-wantF64Sum) > 1e-6 {
-			t.Fatalf("%s c_f64 sum=%f want %f", label, gotF64Sum, wantF64Sum)
-		}
-		if gotTrueCount != wantTrueCount {
-			t.Fatalf("%s c_bool true=%d want %d", label, gotTrueCount, wantTrueCount)
-		}
-		if gotNullI64 != wantNullI64Count || gotNonNullI64 != wantNonNullI64Sum {
-			t.Fatalf("%s c_ni64 nulls=%d sum=%d want nulls=%d sum=%d", label, gotNullI64, gotNonNullI64, wantNullI64Count, wantNonNullI64Sum)
-		}
-		if gotNullStr != wantNullStrCount {
-			t.Fatalf("%s c_nstr nulls=%d want %d", label, gotNullStr, wantNullStrCount)
-		}
-		if gotStrTag0 != wantStrTag0Count {
-			t.Fatalf("%s c_str tag_00=%d want %d", label, gotStrTag0, wantStrTag0Count)
-		}
-		if gotUnboundVal != 0 {
-			t.Fatalf("%s c_unbound expected all missing/null, got %d valid", label, gotUnboundVal)
+		for r, ok := range seen {
+			if !ok {
+				t.Fatalf("%s missing row %d after reopen", label, r)
+			}
 		}
 	}
 
@@ -499,15 +549,40 @@ func TestIngestFiles_BulkColumnarMixedNormalInsertAndCrashReopen(t *testing.T) {
 		t.Fatalf("OpenCollection after crash: %v", err)
 	}
 
+	expectedGrpByVal := make(map[int64]string, preRows+bulkRows+postRows)
+	for i := 0; i < preRows; i++ {
+		expectedGrpByVal[int64(i+1)] = fmt.Sprintf("pre_%d", i%5)
+	}
+	for i := 0; i < bulkRows; i++ {
+		expectedGrpByVal[int64(1000+i)] = fmt.Sprintf("bulk_%d", i%13)
+	}
+	for i := 0; i < postRows; i++ {
+		expectedGrpByVal[int64(100000+i)] = fmt.Sprintf("post_%d", i%7)
+	}
+
 	checkSum := func(stage string, c *Collection) {
 		t.Helper()
 		var mu sync.Mutex
 		var gotRows, gotSum int64
-		_, err := c.ScanProjectedColumnsParallel(context.Background(), []string{"val"}, ColumnarBatchScanOptions{Workers: 2}, func(_ int, batch *ProjectedColumnBatch) error {
+		seen := make(map[int64]struct{}, len(expectedGrpByVal))
+		_, err := c.ScanProjectedColumnsParallel(context.Background(), []string{"grp", "val"}, ColumnarBatchScanOptions{Workers: 2}, func(_ int, batch *ProjectedColumnBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			gotRows += int64(batch.Rows)
-			for _, v := range batch.Columns[0].Int64s[:batch.Rows] {
+			for i := 0; i < batch.Rows; i++ {
+				v := batch.Columns[1].Int64s[i]
+				g := bulkTestProjectedStringAt(batch.Columns[0], i)
+				wantGrp, ok := expectedGrpByVal[v]
+				if !ok {
+					return fmt.Errorf("%s unexpected val=%d grp=%q", stage, v, g)
+				}
+				if g != wantGrp {
+					return fmt.Errorf("%s val=%d grp=%q want %q", stage, v, g, wantGrp)
+				}
+				if _, dup := seen[v]; dup {
+					return fmt.Errorf("%s duplicate val=%d", stage, v)
+				}
+				seen[v] = struct{}{}
 				gotSum += v
 			}
 			return nil
@@ -515,8 +590,8 @@ func TestIngestFiles_BulkColumnarMixedNormalInsertAndCrashReopen(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s scan: %v", stage, err)
 		}
-		if gotRows != wantRows || gotSum != wantSum {
-			t.Fatalf("%s got rows=%d sum=%d want rows=%d sum=%d", stage, gotRows, gotSum, wantRows, wantSum)
+		if gotRows != wantRows || gotSum != wantSum || len(seen) != len(expectedGrpByVal) {
+			t.Fatalf("%s got rows=%d unique=%d sum=%d want rows=%d unique=%d sum=%d", stage, gotRows, len(seen), gotSum, wantRows, len(expectedGrpByVal), wantSum)
 		}
 	}
 
@@ -730,6 +805,571 @@ func TestIngestFiles_BulkColumnarErrorHandlingAndEligibility(t *testing.T) {
 			t.Fatalf("RowsInserted=%d want 2", res.RowsInserted)
 		}
 	})
+
+	t.Run("OnErrorIgnoreEmptyCompactBucketMultiFile", func(t *testing.T) {
+		dir := t.TempDir()
+		d := openDurableCommandWALBulkTestDB(t, dir)
+		mgr := NewCollectionManager(d)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+		_, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "err_multi_file",
+			Options: CollectionOptions{
+				DocumentFormat:               DocumentFormatJSON,
+				PrimaryLayout:                PrimaryLayoutColumnShredded,
+				DisableIndexedWriteMemtables: true,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:                 true,
+					OmitPrimaryKeyIndex:     true,
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					TypedColumnCompression:  TypedColumnCompressionMinLZ,
+					ProfileSupport:          ColumnStoreProfileDurableOnly,
+					Columns: []ColumnStoreColumn{
+						{Name: "s", Path: "s", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+						{Name: "n", Path: "n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("err_multi_file")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		tmp := t.TempDir()
+		file1 := filepath.Join(tmp, "01_bad_only.tsv")
+		file2 := filepath.Join(tmp, "02_valid_extra.tsv")
+		if err := os.WriteFile(file1, []byte("s\tn\nbad_only\tnot_an_int\n"), 0o644); err != nil {
+			t.Fatalf("write file1: %v", err)
+		}
+		if err := os.WriteFile(file2, []byte("s\tn\textra\na\t10\tx\nb\t20\ty\nc\t30\tz\n"), 0o644); err != nil {
+			t.Fatalf("write file2: %v", err)
+		}
+		res, err := col.IngestFiles(context.Background(), []string{file1, file2}, IngestFilesOptions{
+			Format:       IngestFilesFormatTSV,
+			OnError:      IngestFilesOnErrorIgnore,
+			Workers:      1,
+			TSVHasHeader: true,
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles: %v", err)
+		}
+		if res.RowsInserted != 3 || res.RowsSkipped != 1 {
+			t.Fatalf("got inserted=%d skipped=%d want 3/1", res.RowsInserted, res.RowsSkipped)
+		}
+		got := make(map[string]int64, 3)
+		_, err = col.ScanProjectedColumnsParallel(context.Background(), []string{"s", "n"}, ColumnarBatchScanOptions{Workers: 1}, func(_ int, batch *ProjectedColumnBatch) error {
+			for i := 0; i < batch.Rows; i++ {
+				got[bulkTestProjectedStringAt(batch.Columns[0], i)] = batch.Columns[1].Int64s[i]
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		want := map[string]int64{"a": 10, "b": 20, "c": 30}
+		if len(got) != len(want) {
+			t.Fatalf("got=%v want=%v", got, want)
+		}
+		for k, wv := range want {
+			if got[k] != wv {
+				t.Fatalf("key %q got=%d want=%d (all=%v)", k, got[k], wv, got)
+			}
+		}
+	})
+}
+
+type bulkTestMixedOwnerParquetRow struct {
+	PartCol int64  `parquet:"part_col"`
+	RowCol  string `parquet:"row_col"`
+	PartStr string `parquet:"part_str"`
+}
+
+func TestIngestFiles_BulkColumnarParquetMixedOwners(t *testing.T) {
+	const numRows = 400
+	pqPath := filepath.Join(t.TempDir(), "mixed_owners.parquet")
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatalf("create parquet: %v", err)
+	}
+	pw := parquet.NewGenericWriter[bulkTestMixedOwnerParquetRow](f)
+	for g := 0; g < 2; g++ {
+		rows := make([]bulkTestMixedOwnerParquetRow, 0, numRows/2)
+		for i := 0; i < numRows/2; i++ {
+			r := g*(numRows/2) + i
+			rows = append(rows, bulkTestMixedOwnerParquetRow{
+				PartCol: int64(r)*10 + 1,
+				RowCol:  fmt.Sprintf("row_asset_%04d", r),
+				PartStr: fmt.Sprintf("part_tag_%02d", r%13),
+			})
+		}
+		if _, err := pw.Write(rows); err != nil {
+			_ = f.Close()
+			t.Fatalf("write parquet group %d: %v", g, err)
+		}
+		if err := pw.Flush(); err != nil {
+			_ = f.Close()
+			t.Fatalf("flush parquet group %d: %v", g, err)
+		}
+	}
+	if err := pw.Close(); err != nil {
+		_ = f.Close()
+		t.Fatalf("close parquet writer: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close parquet file: %v", err)
+	}
+
+	dir := t.TempDir()
+	d := openDurableCommandWALBulkTestDB(t, dir)
+	mgr := NewCollectionManager(d)
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name: "pq_mixed",
+		Options: CollectionOptions{
+			DocumentFormat:               DocumentFormatJSON,
+			PrimaryLayout:                PrimaryLayoutColumnShredded,
+			DisableIndexedWriteMemtables: true,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				TypedColumnCompression:  TypedColumnCompressionMinLZ,
+				ProfileSupport:          ColumnStoreProfileDurableOnly,
+				Columns: []ColumnStoreColumn{
+					{Name: "part_col", Path: "part_col", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "row_col", Path: "row_col", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerRowAsset},
+					{Name: "part_str", Path: "part_str", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("pq_mixed")
+	if err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	appendsBefore := commandWALAppendCount(t, d)
+	res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:    IngestFilesFormatParquet,
+		OnError:   IngestFilesOnErrorStop,
+		Workers:   2,
+		BatchSize: 150,
+	})
+	if err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("IngestFiles(parquet mixed owners): %v", err)
+	}
+	if res.RowsInserted != numRows {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("RowsInserted=%d want %d", res.RowsInserted, numRows)
+	}
+	appendsAfter := commandWALAppendCount(t, d)
+	if appendsAfter != appendsBefore {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("expected zero Command WAL appends on mixed-owner durable Parquet bulk ingest, got before=%d after=%d", appendsBefore, appendsAfter)
+	}
+
+	verify := func(stage string, c *Collection) {
+		t.Helper()
+		var mu sync.Mutex
+		seenPart := make([]bool, numRows)
+		var partCount int
+		_, err := c.ScanProjectedColumnsParallel(context.Background(), []string{"part_col", "part_str"}, ColumnarBatchScanOptions{Workers: 2}, func(_ int, batch *ProjectedColumnBatch) error {
+			mu.Lock()
+			defer mu.Unlock()
+			for i := 0; i < batch.Rows; i++ {
+				v := batch.Columns[0].Int64s[i]
+				if v < 1 || (v-1)%10 != 0 {
+					return fmt.Errorf("%s invalid part_col=%d", stage, v)
+				}
+				r := int((v - 1) / 10)
+				if r < 0 || r >= numRows || seenPart[r] {
+					return fmt.Errorf("%s bad/dup row %d", stage, r)
+				}
+				seenPart[r] = true
+				partCount++
+				if got := bulkTestProjectedStringAt(batch.Columns[1], i); got != fmt.Sprintf("part_tag_%02d", r%13) {
+					return fmt.Errorf("%s row %d part_str=%q want part_tag_%02d", stage, r, got, r%13)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("%s typed-column scan: %v", stage, err)
+		}
+		if partCount != numRows {
+			t.Fatalf("%s partCount=%d want %d", stage, partCount, numRows)
+		}
+
+		view, closeView, err := c.prepareColumnPhysicalScanSnapshotView()
+		if closeView != nil {
+			defer closeView()
+		}
+		if err != nil {
+			t.Fatalf("%s prepareColumnPhysicalScanSnapshotView: %v", stage, err)
+		}
+		seenRowAsset := make(map[string]struct{}, numRows)
+		_, err = c.scanColumnPhysicalRowsInSnapshotView(view, columnPhysicalScanRequest{
+			ProjectedColumns:  []string{"row_col"},
+			RequireInsertOnly: true,
+			Visitor: func(row columnPhysicalScanRowView) error {
+				if len(row.Values) != 1 || !row.Values[0].Present || row.Values[0].Null {
+					return fmt.Errorf("%s unexpected row_col value %+v", stage, row.Values)
+				}
+				s := row.Values[0].String
+				if s == "" && len(row.Values[0].StringBytes) > 0 {
+					s = string(row.Values[0].StringBytes)
+				}
+				if _, dup := seenRowAsset[s]; dup {
+					return fmt.Errorf("%s duplicate row_col=%q", stage, s)
+				}
+				seenRowAsset[s] = struct{}{}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("%s row-asset physical scan: %v", stage, err)
+		}
+		if len(seenRowAsset) != numRows {
+			t.Fatalf("%s rowAssetCount=%d want %d", stage, len(seenRowAsset), numRows)
+		}
+		for r := 0; r < numRows; r++ {
+			want := fmt.Sprintf("row_asset_%04d", r)
+			if _, ok := seenRowAsset[want]; !ok {
+				t.Fatalf("%s missing row_col=%q", stage, want)
+			}
+		}
+	}
+
+	verify("before-reopen", col)
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+
+	rd := openDurableCommandWALBulkTestDB(t, dir)
+	rmgr := NewCollectionManager(rd)
+	defer func() {
+		_ = rmgr.Close()
+		_ = rd.Close()
+	}()
+	rcol, err := rmgr.OpenCollection("pq_mixed")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	verify("after-reopen", rcol)
+}
+
+func TestIngestFiles_BulkColumnarChangeStreamFallbackAndConcurrency(t *testing.T) {
+	t.Run("ActiveWatchDeliversEvents", func(t *testing.T) {
+		dir := t.TempDir()
+		d := openDurableCommandWALBulkTestDB(t, dir)
+		mgr := NewCollectionManager(d)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+		_, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "cs_watch",
+			Options: CollectionOptions{
+				DocumentFormat:               DocumentFormatJSON,
+				PrimaryLayout:                PrimaryLayoutColumnShredded,
+				DisableIndexedWriteMemtables: true,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:                 true,
+					OmitPrimaryKeyIndex:     true,
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					TypedColumnCompression:  TypedColumnCompressionMinLZ,
+					ProfileSupport:          ColumnStoreProfileDurableOnly,
+					Columns: []ColumnStoreColumn{
+						{Name: "s", Path: "s", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+						{Name: "n", Path: "n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("cs_watch")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		cs, err := mgr.Watch(context.Background(), WatchOptions{Collection: "cs_watch"})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		defer func() { _ = cs.Close() }()
+
+		const numRows = 50
+		tsvPath := filepath.Join(t.TempDir(), "cs.tsv")
+		var sb strings.Builder
+		sb.WriteString("s\tn\n")
+		for i := 0; i < numRows; i++ {
+			fmt.Fprintf(&sb, "k_%02d\t%d\n", i, i+1)
+		}
+		if err := os.WriteFile(tsvPath, []byte(sb.String()), 0o644); err != nil {
+			t.Fatalf("write tsv: %v", err)
+		}
+
+		res, err := col.IngestFiles(context.Background(), []string{tsvPath}, IngestFilesOptions{
+			Format:       IngestFilesFormatTSV,
+			OnError:      IngestFilesOnErrorStop,
+			Workers:      2,
+			BatchSize:    20,
+			TSVHasHeader: true,
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles with active Watch: %v", err)
+		}
+		if res.RowsInserted != numRows {
+			t.Fatalf("RowsInserted=%d want %d", res.RowsInserted, numRows)
+		}
+		for i := 0; i < numRows; i++ {
+			ev := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+			if ev.OperationType != ChangeOpInsert {
+				t.Fatalf("event %d op=%v want insert", i, ev.OperationType)
+			}
+		}
+	})
+
+	t.Run("ConcurrentWatchActivationRace", func(t *testing.T) {
+		dir := t.TempDir()
+		d := openDurableCommandWALBulkTestDB(t, dir)
+		mgr := NewCollectionManager(d)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+		_, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "cs_race",
+			Options: CollectionOptions{
+				DocumentFormat:               DocumentFormatJSON,
+				PrimaryLayout:                PrimaryLayoutColumnShredded,
+				DisableIndexedWriteMemtables: true,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:                 true,
+					OmitPrimaryKeyIndex:     true,
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					TypedColumnCompression:  TypedColumnCompressionMinLZ,
+					ProfileSupport:          ColumnStoreProfileDurableOnly,
+					Columns: []ColumnStoreColumn{
+						{Name: "s", Path: "s", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+						{Name: "n", Path: "n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("cs_race")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+
+		const numRows = 1200
+		tsvPath := filepath.Join(t.TempDir(), "race.tsv")
+		var sb strings.Builder
+		sb.WriteString("s\tn\n")
+		for i := 0; i < numRows; i++ {
+			fmt.Fprintf(&sb, "tag_%02d\t%d\n", i%17, i)
+		}
+		if err := os.WriteFile(tsvPath, []byte(sb.String()), 0o644); err != nil {
+			t.Fatalf("write tsv: %v", err)
+		}
+
+		stopWatch := make(chan struct{})
+		watchErrCh := make(chan error, 1)
+		go func() {
+			for {
+				select {
+				case <-stopWatch:
+					watchErrCh <- nil
+					return
+				default:
+				}
+				cs, err := mgr.Watch(context.Background(), WatchOptions{Collection: "cs_race"})
+				if err != nil {
+					watchErrCh <- err
+					return
+				}
+				time.Sleep(2 * time.Millisecond)
+				_ = cs.Close()
+			}
+		}()
+
+		res, err := col.IngestFiles(context.Background(), []string{tsvPath}, IngestFilesOptions{
+			Format:       IngestFilesFormatTSV,
+			OnError:      IngestFilesOnErrorStop,
+			Workers:      4,
+			BatchSize:    100,
+			TSVHasHeader: true,
+		})
+		close(stopWatch)
+		if wErr := <-watchErrCh; wErr != nil {
+			t.Fatalf("concurrent Watch error: %v", wErr)
+		}
+		if err != nil {
+			t.Fatalf("IngestFiles with concurrent Watch: %v", err)
+		}
+		if res.RowsInserted != numRows {
+			t.Fatalf("RowsInserted=%d want %d", res.RowsInserted, numRows)
+		}
+		cnt, err := col.CountDocuments(context.Background(), DocumentFilter{}, CountOptions{})
+		if err != nil {
+			t.Fatalf("CountDocuments: %v", err)
+		}
+		if cnt.Count != numRows {
+			t.Fatalf("CountDocuments=%d want %d", cnt.Count, numRows)
+		}
+	})
+}
+
+func TestIngestFiles_WALDisabledTSVPreservesPrebuiltPath(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("open WAL-disabled db: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name: "wal_off_tsv",
+		Options: CollectionOptions{
+			DocumentFormat:               DocumentFormatJSON,
+			PrimaryLayout:                PrimaryLayoutColumnShredded,
+			DisableIndexedWriteMemtables: true,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				TypedColumnCompression:  TypedColumnCompressionMinLZ,
+				ProfileSupport:          ColumnStoreProfileDurableOnly,
+				Columns: []ColumnStoreColumn{
+					{Name: "s", Path: "s", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "n", Path: "n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("wal_off_tsv")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if col.canBulkAtomicCommitIngestColumnBatch(col.currentMeta()) {
+		t.Fatalf("expected canBulkAtomicCommitIngestColumnBatch=false when CommandWAL is disabled")
+	}
+
+	const numRows = 600
+	tsvPath := filepath.Join(t.TempDir(), "wal_off.tsv")
+	var sb strings.Builder
+	sb.WriteString("s\tn\n")
+	for i := 0; i < numRows; i++ {
+		fmt.Fprintf(&sb, "w_%02d\t%d\n", i%11, i*3+1)
+	}
+	if err := os.WriteFile(tsvPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write tsv: %v", err)
+	}
+
+	// Verify directly that a WAL-disabled worker selects omitJSON=true without
+	// entering compact-bucket staging, and emits a prebuilt non-compact batch
+	// with preparedTypedImage + preparedRowAsset intact (no discarded images).
+	meta := col.currentMeta()
+	commitCh := make(chan ingestCommitBatch, 8)
+	var skipped atomic.Int64
+	normOpts, err := normalizeIngestFilesOptions(IngestFilesOptions{
+		Format:       IngestFilesFormatTSV,
+		OnError:      IngestFilesOnErrorStop,
+		BatchSize:    200,
+		TSVHasHeader: true,
+	})
+	if err != nil {
+		t.Fatalf("normalizeIngestFilesOptions: %v", err)
+	}
+	w := &ingestWorkerState{
+		col:                  col,
+		rowMetaSnapshot:      meta,
+		tsvColTypes:          map[string]ColumnStoreValueType{"s": ColumnStoreValueString, "n": ColumnStoreValueInt64},
+		docFormat:            DocumentFormatJSON,
+		opts:                 normOpts,
+		canPrebuildColumn:    col.canPrebuildIngestColumnBatch(meta),
+		canBulkAtomicCommit:  col.canBulkAtomicCommitIngestColumnBatch(meta),
+		prebuildInnerWorkers: 1,
+		preparedIneligible:   new(atomic.Bool),
+		commitCh:             commitCh,
+		rowsSkipped:          &skipped,
+	}
+	defer w.cleanup()
+	plan := buildIngestTSVPlan([]string{"s", "n"}, meta)
+	_, useDirectDeclared, allDeclared, omitJSON := w.tsvColumnPrebuildFlags(plan)
+	if !useDirectDeclared || !allDeclared || !omitJSON {
+		t.Fatalf("expected WAL-disabled TSV to keep zero-JSON declared prebuild: useDirect=%v allDeclared=%v omitJSON=%v", useDirectDeclared, allDeclared, omitJSON)
+	}
+	if omitJSON && w.canBulkAtomicCommit && plan.canUseCompactBucket {
+		t.Fatalf("expected WAL-disabled TSV to avoid compact-bucket fallback path")
+	}
+	if _, err := w.processFile(context.Background(), tsvPath); err != nil {
+		t.Fatalf("worker processFile: %v", err)
+	}
+	if err := w.flush(context.Background()); err != nil {
+		t.Fatalf("worker flush: %v", err)
+	}
+	close(commitCh)
+	var prebuiltBatches int
+	var prebuiltRows int
+	for batch := range commitCh {
+		if batch.kind != ingestBatchPrebuiltColumn || batch.prebuilt == nil {
+			t.Fatalf("expected ingestBatchPrebuiltColumn, got kind=%v", batch.kind)
+		}
+		if batch.prebuilt.compactBucket != nil {
+			t.Fatalf("expected WAL-disabled prebuilt batch compactBucket=nil")
+		}
+		if batch.prebuilt.bulkAtomicCommit {
+			t.Fatalf("expected WAL-disabled prebuilt batch bulkAtomicCommit=false")
+		}
+		if !batch.prebuilt.omittedDocuments || batch.prebuilt.preparedTypedImage == nil || batch.prebuilt.preparedRowAsset == nil {
+			t.Fatalf("expected WAL-disabled prebuilt batch to preserve omittedDocuments=true and prepared images")
+		}
+		prebuiltBatches++
+		prebuiltRows += batch.prebuilt.rowCount
+		batch.prebuilt.release()
+	}
+	if prebuiltBatches == 0 || prebuiltRows != numRows {
+		t.Fatalf("got prebuiltBatches=%d prebuiltRows=%d want >=1 batches and %d rows", prebuiltBatches, prebuiltRows, numRows)
+	}
 }
 
 func TestIngestFiles_CompactBucketMemoryBudgetAndLargerL0Parts(t *testing.T) {

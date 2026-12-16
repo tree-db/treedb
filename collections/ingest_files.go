@@ -649,6 +649,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		bytesRead           atomic.Int64
 		rowsInserted        atomic.Int64
 		bulkAtomicCommitted atomic.Int64
+		bulkAtomicRows      atomic.Int64
 		preparedIneligible  atomic.Bool
 	)
 
@@ -1155,6 +1156,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 							continue
 						}
 						bulkAtomicCommitted.Add(1)
+						bulkAtomicRows.Add(nInserted)
 						rowsInserted.Add(nInserted)
 						continue
 					}
@@ -1463,24 +1465,39 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		close(releaseCh)
 		releaseWG.Wait()
 	}
+	var checkpointErr error
 	if bulkAtomicCommitted.Load() > 0 && c.db != nil {
 		if chkErr := c.db.Checkpoint(); chkErr != nil {
-			recordErr(chkErr)
+			checkpointErr = fmt.Errorf("collections: ingest bulk columnar checkpoint failed (committed bulk rows may not be durable): %w", chkErr)
 		}
 	}
 
+	reportedRowsInserted := rowsInserted.Load()
+	if checkpointErr != nil {
+		// Never over-report uncheckpointed bulk-committed rows as durably inserted.
+		reportedRowsInserted -= bulkAtomicRows.Load()
+		if reportedRowsInserted < 0 {
+			reportedRowsInserted = 0
+		}
+	}
 	res := IngestFilesResult{
 		FilesProcessed: int(filesProcessed.Load()),
-		RowsInserted:   rowsInserted.Load(),
+		RowsInserted:   reportedRowsInserted,
 		RowsSkipped:    rowsSkipped.Load(),
 		BytesRead:      bytesRead.Load(),
 		WallDuration:   time.Since(start),
 	}
+	var retErr error
 	if firstErr != nil {
-		return res, firstErr
+		retErr = firstErr
+	} else if err := ctx.Err(); err != nil {
+		retErr = err
 	}
-	if err := ctx.Err(); err != nil {
-		return res, err
+	if checkpointErr != nil {
+		retErr = errors.Join(retErr, checkpointErr)
+	}
+	if retErr != nil {
+		return res, retErr
 	}
 	return res, nil
 }
@@ -1571,7 +1588,7 @@ func (w *ingestWorkerState) cleanup() {
 }
 
 func (w *ingestWorkerState) pendingDocCount() int {
-	if w.batchCompactBucket != nil {
+	if w.batchCompactBucket != nil && w.batchCompactBucket.rows > 0 {
 		return w.batchCompactBucket.rows
 	}
 	return len(w.ids)
@@ -1707,6 +1724,8 @@ func (w *ingestWorkerState) appendCompactTSVRow(
 	delta, decErr := w.decodeTSVIntoCompactBucket(plan, fields, b)
 	if decErr != nil {
 		if b.rows == 0 {
+			w.batchCompactBucket = nil
+			w.batchCompactPresorted = false
 			w.resetDocBatchMode()
 		}
 		return decErr, nil
@@ -3090,7 +3109,7 @@ func (w *ingestWorkerState) processTSVDataLine(
 
 	trustedJSON, useDirectDeclared, allDeclared, omitJSON := w.tsvColumnPrebuildFlags(tsvPlan)
 	if useDirectDeclared {
-		if omitJSON && tsvPlan.canUseCompactBucket {
+		if omitJSON && w.canBulkAtomicCommit && tsvPlan.canUseCompactBucket {
 			if err := w.ensureDocBatchModeWithCompact(
 				ctx,
 				trustedJSON,

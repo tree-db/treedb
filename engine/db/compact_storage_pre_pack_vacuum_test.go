@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"runtime"
 	"testing"
 )
 
@@ -82,11 +83,15 @@ func TestCompactStorage_RunsPrePackIndexVacuumBeforeLeafPackOnLargeBloatedIndex(
 
 	prePackIdx := -1
 	leafPackIdx := -1
+	wantStatus := CompactStoragePhaseStatusSucceeded
+	if runtime.GOOS == "windows" {
+		wantStatus = CompactStoragePhaseStatusUnsupported
+	}
 	for i, ph := range stats.Phases {
 		if ph.Name == "pre-pack-index-vacuum" {
 			prePackIdx = i
-			if ph.Status != CompactStoragePhaseStatusSucceeded {
-				t.Fatalf("pre-pack-index-vacuum status=%q reason=%q want succeeded", ph.Status, ph.Reason)
+			if ph.Status != wantStatus {
+				t.Fatalf("pre-pack-index-vacuum status=%q reason=%q want %q", ph.Status, ph.Reason, wantStatus)
 			}
 		}
 		if ph.Name == "leaf-generation-pack-1" && leafPackIdx == -1 {

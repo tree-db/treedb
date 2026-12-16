@@ -1010,6 +1010,11 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	if opts.Mode != CompactStorageQuick &&
 		db.indexOuterLeavesInValueLog &&
 		opts.LeafPackMaxPasses > 0 &&
+		len(opts.LeafGenerationProtectedRootIDs) == 0 &&
+		len(opts.LeafGenerationProtectedSystemRootIDs) == 0 &&
+		opts.LeafGenerationProtectedRootIDsFunc == nil &&
+		opts.LeafGenerationProtectedSystemRootIDsFunc == nil &&
+		opts.LeafGenerationProtectedRootIDPairFunc == nil &&
 		compactStorageIndexBytes(before) >= compactStoragePrePackIndexVacuumMinBytes() {
 		prePackIndexDebt := initialIndexDebt
 		if !prePackIndexDebt.IndexVacuumRequired && db.compactStorageExpectedVacuumSlotCopies() == 2 {

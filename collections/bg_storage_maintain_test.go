@@ -910,4 +910,140 @@ func TestBgStorageMaintain_VectorIndexSkipsManifestRefreshWhileOnlineCompactionI
 	if err != nil || rebuiltAgain {
 		t.Fatalf("expected second compactVectorIndexIfAutoMaintainDue to skip redundant rebuild: rebuilt=%v err=%v", rebuiltAgain, err)
 	}
+
+	// Verify online auto-compaction trigger arriving while coordinator holds
+	// compaction ownership does not execute a redundant rebuild once the
+	// coordinator rebuilds and rehydrates the clean graph.
+	thirdIDs, thirdDocs := makeDocs(24, 12)
+	if _, err := col.InsertBatch(thirdIDs, thirdDocs); err != nil {
+		t.Fatalf("InsertBatch third: %v", err)
+	}
+	// Hydrate online state so st.shouldAutoCompactLocked() becomes true, then
+	// hold compactSem as the coordinator while triggering maybeTriggerAutoCompaction.
+	if _, _, err := col.onlineVectorSnapshotWithAutoCompact("embedding_graph", false); err != nil {
+		t.Fatalf("onlineVectorSnapshotWithAutoCompact hydrate: %v", err)
+	}
+	beforeGenStatus, err := col.VectorIndexStatus("embedding_graph")
+	if err != nil {
+		t.Fatalf("VectorIndexStatus before concurrent trigger: %v", err)
+	}
+	releaseSem, err := cs.acquireCompact(context.Background())
+	if err != nil {
+		t.Fatalf("acquireCompact: %v", err)
+	}
+	// Trigger online auto-compaction while compactSem is held; it queues behind
+	// compactSem while the coordinator rebuilds the graph.
+	col.maybeTriggerAutoCompaction(cs, st)
+	if _, err := col.compactVectorIndexHoldingLock(context.Background(), cs, "embedding_graph", time.Now()); err != nil {
+		releaseSem()
+		t.Fatalf("compactVectorIndexHoldingLock: %v", err)
+	}
+	afterCoordStatus, err := col.VectorIndexStatus("embedding_graph")
+	if err != nil {
+		releaseSem()
+		t.Fatalf("VectorIndexStatus after coordinator rebuild: %v", err)
+	}
+	if afterCoordStatus.BaseGraphGeneration <= beforeGenStatus.BaseGraphGeneration {
+		releaseSem()
+		t.Fatalf("expected coordinator rebuild to advance BaseGraphGeneration: before=%d after=%d", beforeGenStatus.BaseGraphGeneration, afterCoordStatus.BaseGraphGeneration)
+	}
+	// Release compactSem so the queued online auto-compaction worker runs its
+	// recheck; it must skip rebuilding because the graph is already current.
+	releaseSem()
+	deadline := time.Now().Add(5 * time.Second)
+	for st.compacting.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st.compacting.Load() {
+		t.Fatal("timed out waiting for queued online auto-compaction worker to exit")
+	}
+	finalStatus, err := col.VectorIndexStatus("embedding_graph")
+	if err != nil {
+		t.Fatalf("VectorIndexStatus final: %v", err)
+	}
+	if finalStatus.BaseGraphGeneration != afterCoordStatus.BaseGraphGeneration {
+		t.Fatalf("expected queued online auto-compaction to skip redundant rebuild: afterCoordGen=%d finalGen=%d", afterCoordStatus.BaseGraphGeneration, finalStatus.BaseGraphGeneration)
+	}
+}
+
+func TestBgStorageMaintain_TextV2PassBudgetYieldsAfterBudgetExhaustedAttempt(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "docs",
+		TextIndexes: []TextIndexDefinition{
+			{Name: "idx_a", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "a"}}},
+			{Name: "idx_b", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "b"}}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const n = 300
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("d-%03d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"a":"termA%03d common","b":"termB%03d common"}`, i, i))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.DeleteBatch(ids[:60]); err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+
+	// Use a 1ns single-index duration cap so idx_a exhausts its budget without
+	// rewriting. The pass must yield immediately after 1 attempt instead of
+	// continuing to idx_b.
+	rewritten, attempted, budgetHit, err := col.autoMaintainTextV2IndexList(
+		context.Background(),
+		[]string{"idx_a", "idx_b"},
+		DefaultTextIndexMaintenancePolicy(),
+		time.Now(),
+		0,
+		defaultAutoMaintainTextIndexPassBudget,
+		time.Nanosecond,
+	)
+	if err != nil {
+		t.Fatalf("autoMaintainTextV2IndexList: %v", err)
+	}
+	if rewritten != 0 || attempted != 1 || !budgetHit {
+		t.Fatalf("expected immediate yield after BudgetExhausted attempt: rewritten=%d attempted=%d budgetHit=%v", rewritten, attempted, budgetHit)
+	}
+
+	// Verify elapsed pass budget also yields when attemptedSoFar > 0 even if
+	// zero indexes succeeded earlier in the pass.
+	rewritten2, attempted2, budgetHit2, err := col.autoMaintainTextV2IndexList(
+		context.Background(),
+		[]string{"idx_a", "idx_b"},
+		DefaultTextIndexMaintenancePolicy(),
+		time.Now().Add(-10*time.Second),
+		1,
+		defaultAutoMaintainTextIndexPassBudget,
+		defaultAutoMaintainTextIndexMaxDuration,
+	)
+	if err != nil {
+		t.Fatalf("autoMaintainTextV2IndexList elapsed budget: %v", err)
+	}
+	if rewritten2 != 0 || attempted2 != 0 || !budgetHit2 {
+		t.Fatalf("expected immediate yield on expired pass budget with attemptedSoFar=1: rewritten=%d attempted=%d budgetHit=%v", rewritten2, attempted2, budgetHit2)
+	}
 }

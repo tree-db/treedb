@@ -561,6 +561,15 @@ func textV2StatusMeetsMaintenancePolicy(policy TextIndexMaintenancePolicy, statu
 // posting-block lower bound cannot rule out MinStalePostingRatioPPM, performs
 // an early-stopping term-stats sum using the verified text-v2 invariant
 // PostingsRead == sum(termStats.DocumentFrequency) + status.StalePostings.
+//
+// MinRewritePostingBlocks (PostingBlocksWritten + PostingBlocksDeleted) is
+// intentionally left to explicit MaintainTextIndexes rather than this
+// autonomous background gate: computing exact per-term rewrite block counts
+// requires a full posting-block scan, and any optimistic upper bound would
+// cause false-positive StructuralDebt -> MaintainTextIndex no-op ->
+// bgStorageMaintainWorker exponential backoff. (By pigeonhole, unsealed
+// micro+delta counts >= 512 already satisfy MinMicroPostingBlocks=256 or
+// MinDeltaPostingBlocks=256 in O(1).)
 func textV2StatusMeetsMaintenancePolicyAtSnapshot(
 	ctx context.Context,
 	snap *backenddb.Snapshot,

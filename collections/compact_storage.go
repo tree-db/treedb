@@ -901,7 +901,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	typedStorageMutatedWithoutCheckpoint := false
 	textPolicy := DefaultTextIndexMaintenancePolicy()
 	textMaintStart := time.Now()
-	textIndexesRewritten := 0
+	textIndexesAttempted := 0
 	textBudgetReached := false
 	for _, meta := range metas {
 		if err := ctx.Err(); err != nil {
@@ -964,11 +964,11 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			}
 		}
 		if !textBudgetReached && collectionMetaHasTextV2MaintenanceIndexes(meta) {
-			rewritten, budgetHit, textErr := collection.autoMaintainTextV2Indexes(ctx, textPolicy, textMaintStart, textIndexesRewritten)
+			rewritten, attempted, budgetHit, textErr := collection.autoMaintainTextV2Indexes(ctx, textPolicy, textMaintStart, textIndexesAttempted)
 			if rewritten > 0 {
 				didWork = true
-				textIndexesRewritten += rewritten
 			}
+			textIndexesAttempted += attempted
 			if budgetHit {
 				textBudgetReached = true
 			}
@@ -1186,21 +1186,33 @@ func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, 
 	return due, nil
 }
 
-func (c *Collection) autoMaintainTextV2Indexes(ctx context.Context, policy TextIndexMaintenancePolicy, passStart time.Time, rewrittenSoFar int) (rewritten int, budgetHit bool, err error) {
+func (c *Collection) autoMaintainTextV2Indexes(ctx context.Context, policy TextIndexMaintenancePolicy, passStart time.Time, attemptedSoFar int) (rewritten int, attempted int, budgetHit bool, err error) {
 	due, err := c.textV2IndexesMeetingMaintenancePolicy(ctx, policy)
 	if err != nil || len(due) == 0 {
-		return 0, false, err
+		return 0, 0, false, err
 	}
+	return c.autoMaintainTextV2IndexList(ctx, due, policy, passStart, attemptedSoFar, defaultAutoMaintainTextIndexPassBudget, defaultAutoMaintainTextIndexMaxDuration)
+}
+
+func (c *Collection) autoMaintainTextV2IndexList(
+	ctx context.Context,
+	due []string,
+	policy TextIndexMaintenancePolicy,
+	passStart time.Time,
+	attemptedSoFar int,
+	passBudget time.Duration,
+	singleIndexMaxDuration time.Duration,
+) (rewritten int, attempted int, budgetHit bool, err error) {
 	for _, indexName := range due {
-		if rewrittenSoFar+rewritten > 0 && time.Since(passStart) >= defaultAutoMaintainTextIndexPassBudget {
-			return rewritten, true, nil
+		if attemptedSoFar+attempted > 0 && time.Since(passStart) >= passBudget {
+			return rewritten, attempted, true, nil
 		}
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return rewritten, false, err
+				return rewritten, attempted, false, err
 			}
 		}
-		maxDur := defaultAutoMaintainTextIndexMaxDuration
+		maxDur := singleIndexMaxDuration
 		if ctx != nil {
 			if deadline, ok := ctx.Deadline(); ok {
 				if rem := time.Until(deadline); rem > 0 && rem < maxDur {
@@ -1208,6 +1220,7 @@ func (c *Collection) autoMaintainTextV2Indexes(ctx context.Context, policy TextI
 				}
 			}
 		}
+		attempted++
 		mStats, mErr := c.MaintainTextIndex(ctx, indexName, TextIndexMaintenanceOptions{
 			Policy:                            policy,
 			MaxDuration:                       maxDur,
@@ -1218,13 +1231,16 @@ func (c *Collection) autoMaintainTextV2Indexes(ctx context.Context, policy TextI
 			if isBenignCollectionAutoMaintainError(mErr) {
 				continue
 			}
-			return rewritten, false, mErr
+			return rewritten, attempted, false, mErr
 		}
 		if mStats.IndexesRewritten > 0 {
 			rewritten += int(mStats.IndexesRewritten)
 		}
+		if mStats.BudgetExhausted {
+			return rewritten, attempted, true, nil
+		}
 	}
-	return rewritten, false, nil
+	return rewritten, attempted, false, nil
 }
 
 func (c *Collection) peekOnlineVectorCollectionState() *onlineVectorCollectionState {

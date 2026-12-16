@@ -1727,10 +1727,243 @@ func mgEvalObservedEvidenceFenceOrder(raw json.RawMessage, allowEarlyMetaBeforeS
 }
 
 // ============================================================================
-// Consolidated 13-Mutant Matrix & Tests
+// Domain 9: CompactionLiveness Scheduler Anti-Starvation (Mutant 14, #318)
 // ============================================================================
 
-func buildAll13MutationGateCases() []mutationGateCase {
+type mgCompactionDecideInput struct {
+	Autonomous bool  `json:"autonomous"`
+	Backlog    int64 `json:"backlog"`
+	Streak     int64 `json:"streak"`
+}
+
+type mgCompactionDecideOutput struct {
+	Action string `json:"action"`
+}
+
+type mgCompactionState struct {
+	Streak            uint64 `json:"streak"`
+	BackoffLevel      uint64 `json:"backoff_level"`
+	BackoffArmed      bool   `json:"backoff_armed"`
+	BacklogDeferCount int    `json:"backlog_defer_count"`
+	CompactionsDone   uint64 `json:"compactions_done"`
+	LastErrSet        bool   `json:"last_err_set"`
+}
+
+type mgCompactionInput struct {
+	Autonomous           bool  `json:"autonomous"`
+	Backlog              int64 `json:"backlog"`
+	StaleAudit           bool  `json:"stale_audit"`
+	DebtExceedsThreshold bool  `json:"debt_exceeds_threshold"`
+	CompactDidWork       bool  `json:"compact_did_work"`
+	BackoffExpired       bool  `json:"backoff_expired"`
+}
+
+type mgCompactionTraceInput struct {
+	MaxBacklogDeferrals int                 `json:"max_backlog_deferrals"`
+	Initial             mgCompactionState   `json:"initial"`
+	Steps               []mgCompactionInput `json:"steps"`
+}
+
+type mgCompactionStepObs struct {
+	Action            string `json:"action"`
+	DidWork           bool   `json:"did_work"`
+	Streak            uint64 `json:"streak"`
+	BackoffLevel      uint64 `json:"backoff_level"`
+	BackoffArmed      bool   `json:"backoff_armed"`
+	BacklogDeferCount int    `json:"backlog_defer_count"`
+	CompactionsDone   uint64 `json:"compactions_done"`
+	LastErrSet        bool   `json:"last_err_set"`
+}
+
+type mgCompactionTraceOutput struct {
+	Steps      []mgCompactionStepObs `json:"steps"`
+	FinalState mgCompactionState     `json:"final_state"`
+}
+
+func mgDecideStaleAudit(autonomous bool, backlog int64, streak uint64, gateFallbackOnBacklog bool) string {
+	// MUTATION #14 (#318): erroneously gates autonomous stale-audit fallback on
+	// `backlog > 0`, causing permanent compaction starvation in backend mode
+	// (`OpenBackendWithCachedLeafLog`, where `backlog == 0`).
+	fallbackAllowed := autonomous
+	if gateFallbackOnBacklog {
+		fallbackAllowed = autonomous && backlog > 0
+	}
+	if fallbackAllowed {
+		return "fallback_full"
+	}
+	if streak >= 2 {
+		return "surface_err"
+	}
+	return "suppress_transient"
+}
+
+func mgEvalCompactionDecideStaleAudit(raw json.RawMessage, gateFallbackOnBacklog bool) (json.RawMessage, error) {
+	var in mgCompactionDecideInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, err
+	}
+	var streak uint64
+	if in.Streak > 0 {
+		streak = uint64(in.Streak)
+	}
+	return mgMarshal(mgCompactionDecideOutput{
+		Action: mgDecideStaleAudit(in.Autonomous, in.Backlog, streak, gateFallbackOnBacklog),
+	})
+}
+
+func mgEvalCompactionTrace(raw json.RawMessage, gateFallbackOnBacklog bool) (json.RawMessage, error) {
+	var in mgCompactionTraceInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, err
+	}
+	maxDefers := in.MaxBacklogDeferrals
+	if maxDefers <= 0 {
+		maxDefers = 3
+	}
+	st := in.Initial
+	steps := make([]mgCompactionStepObs, 0, len(in.Steps))
+
+	for _, inp := range in.Steps {
+		if inp.Autonomous && st.BackoffArmed && !inp.BackoffExpired {
+			steps = append(steps, mgCompactionStepObs{
+				Action:            "backoff_skip",
+				DidWork:           false,
+				Streak:            st.Streak,
+				BackoffLevel:      st.BackoffLevel,
+				BackoffArmed:      st.BackoffArmed,
+				BacklogDeferCount: st.BacklogDeferCount,
+				CompactionsDone:   st.CompactionsDone,
+				LastErrSet:        st.LastErrSet,
+			})
+			continue
+		}
+		if inp.Autonomous && st.BackoffArmed && inp.BackoffExpired {
+			st.BackoffArmed = false
+		}
+		if inp.Backlog > 0 {
+			if !inp.Autonomous {
+				steps = append(steps, mgCompactionStepObs{
+					Action:            "manual_backlog_skip",
+					DidWork:           false,
+					Streak:            st.Streak,
+					BackoffLevel:      st.BackoffLevel,
+					BackoffArmed:      st.BackoffArmed,
+					BacklogDeferCount: st.BacklogDeferCount,
+					CompactionsDone:   st.CompactionsDone,
+					LastErrSet:        st.LastErrSet,
+				})
+				continue
+			}
+			if st.BacklogDeferCount < maxDefers {
+				st.BacklogDeferCount++
+				steps = append(steps, mgCompactionStepObs{
+					Action:            "backlog_defer",
+					DidWork:           false,
+					Streak:            st.Streak,
+					BackoffLevel:      st.BackoffLevel,
+					BackoffArmed:      st.BackoffArmed,
+					BacklogDeferCount: st.BacklogDeferCount,
+					CompactionsDone:   st.CompactionsDone,
+					LastErrSet:        st.LastErrSet,
+				})
+				continue
+			}
+		} else {
+			st.BacklogDeferCount = 0
+		}
+
+		var action string
+		var didWork bool
+		switch {
+		case inp.StaleAudit:
+			streakNext := st.Streak + 1
+			switch mgDecideStaleAudit(inp.Autonomous, inp.Backlog, streakNext, gateFallbackOnBacklog) {
+			case "fallback_full":
+				if inp.CompactDidWork {
+					st = mgCompactionState{
+						Streak:            0,
+						BackoffLevel:      0,
+						BackoffArmed:      false,
+						BacklogDeferCount: 0,
+						CompactionsDone:   st.CompactionsDone + 1,
+						LastErrSet:        false,
+					}
+					action = "fallback_compacted"
+					didWork = true
+				} else {
+					st = mgCompactionState{
+						Streak:            streakNext,
+						BackoffLevel:      st.BackoffLevel + 1,
+						BackoffArmed:      true,
+						BacklogDeferCount: 0,
+						CompactionsDone:   st.CompactionsDone,
+						LastErrSet:        streakNext >= 2,
+					}
+					action = "fallback_failed"
+				}
+			case "surface_err":
+				st.Streak = streakNext
+				st.LastErrSet = true
+				action = "surface_err"
+			default:
+				st.Streak = streakNext
+				st.LastErrSet = false
+				action = "suppress_transient"
+			}
+		case !inp.DebtExceedsThreshold:
+			st.Streak = 0
+			st.LastErrSet = false
+			if inp.Autonomous {
+				st.BackoffLevel = 0
+				st.BackoffArmed = false
+				st.BacklogDeferCount = 0
+			}
+			action = "converged_noop"
+		case inp.CompactDidWork:
+			st.Streak = 0
+			st.BacklogDeferCount = 0
+			st.CompactionsDone++
+			st.LastErrSet = false
+			if inp.Autonomous {
+				st.BackoffLevel = 0
+				st.BackoffArmed = false
+			}
+			action = "compacted"
+			didWork = true
+		default:
+			st.Streak = 0
+			st.BacklogDeferCount = 0
+			st.LastErrSet = false
+			if inp.Autonomous {
+				st.BackoffLevel++
+				st.BackoffArmed = true
+			}
+			action = "no_progress"
+		}
+
+		steps = append(steps, mgCompactionStepObs{
+			Action:            action,
+			DidWork:           didWork,
+			Streak:            st.Streak,
+			BackoffLevel:      st.BackoffLevel,
+			BackoffArmed:      st.BackoffArmed,
+			BacklogDeferCount: st.BacklogDeferCount,
+			CompactionsDone:   st.CompactionsDone,
+			LastErrSet:        st.LastErrSet,
+		})
+	}
+
+	return mgMarshal(mgCompactionTraceOutput{
+		Steps:      steps,
+		FinalState: st,
+	})
+}
+
+// ============================================================================
+// Consolidated 14-Mutant Matrix & Tests
+// ============================================================================
+
+func buildAll14MutationGateCases() []mutationGateCase {
 	return []mutationGateCase{
 		{
 			Name:       "capsule-older-valid-selected",
@@ -1890,24 +2123,38 @@ func buildAll13MutationGateCases() []mutationGateCase {
 				return mgEvalObservedEvidenceFenceOrder(in, true)
 			},
 		},
+		{
+			Name:       "compaction-backend-stale-plan-starvation",
+			Domain:     "compaction_liveness",
+			Op:         "run_trace",
+			VectorName: "trace_backend_continuous_writes_no_starvation",
+			EvalClean: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return mgEvalCompactionTrace(in, false)
+			},
+			EvalMutant: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return mgEvalCompactionTrace(in, true)
+			},
+		},
 	}
 }
 
-// TestMutationSuiteKillsAll13Defects is the consolidated FV-10 (#246) adversarial
-// gate proving 13/13 deliberate domain regressions across all 6 formal proof
-// domains are deterministically detected against both the live Lean oracle
-// (TREEDB_REQUIRE_LEAN_ORACLE=1) and committed Lean golden vectors (zero-Lean).
+// TestMutationSuiteKillsAll13Defects is the consolidated FV-10 (#246) + #372
+// adversarial gate proving 14/14 deliberate domain regressions across all 7
+// formal proof domains are deterministically detected against both the live
+// Lean oracle (TREEDB_REQUIRE_LEAN_ORACLE=1) and committed Lean golden vectors
+// (zero-Lean). The exact test function name is preserved for nightly workflow
+// regex compatibility until nightly labels are updated.
 func TestMutationSuiteKillsAll13Defects(t *testing.T) {
 	t.Cleanup(func() { mgVerifyNoLeaks(t) })
 	client := proofs.OpenOracle(t)
 
-	cases := buildAll13MutationGateCases()
-	if len(cases) != 13 {
-		t.Fatalf("expected exactly 13 mandatory domain mutants, got %d", len(cases))
+	cases := buildAll14MutationGateCases()
+	if len(cases) != 14 {
+		t.Fatalf("expected exactly 14 mandatory domain mutants, got %d", len(cases))
 	}
 
 	if err := runMutationGate(t, client, cases); err != nil {
-		t.Fatalf("13-mutant adversarial gate failed: %v", err)
+		t.Fatalf("14-mutant adversarial gate failed: %v", err)
 	}
 
 	// Companion sub-defect checks:
@@ -1977,6 +2224,18 @@ func TestMutationSuiteKillsAll13Defects(t *testing.T) {
 				return mgEvalObservedEvidenceFenceOrder(in, true)
 			},
 		},
+		{
+			Name:       "compaction-backend-stale-decide-starvation",
+			Domain:     "compaction_liveness",
+			Op:         "decide_stale_audit",
+			VectorName: "decide_autonomous_backend_backlog_zero_stale_audit",
+			EvalClean: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return mgEvalCompactionDecideStaleAudit(in, false)
+			},
+			EvalMutant: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return mgEvalCompactionDecideStaleAudit(in, true)
+			},
+		},
 	}
 	if err := runMutationGate(t, client, companionCases); err != nil {
 		t.Fatalf("companion sub-defect mutation gate failed: %v", err)
@@ -2004,7 +2263,7 @@ func TestMutationSuiteKillsAll13Defects(t *testing.T) {
 		t.Fatal("missing golden vector evidence_durable_ordinary_ack for CrashProtocol positive control")
 	}
 
-	t.Logf("killed 13/13 mandatory domain mutants (+ %d companion sub-defects; live_lean=%t)", len(companionCases), client != nil)
+	t.Logf("killed 14/14 mandatory domain mutants (+ %d companion sub-defects; live_lean=%t)", len(companionCases), client != nil)
 }
 
 // TestMutationGateDetectsUncaughtMutant is the RED-to-GREEN meta-control proving
@@ -2016,7 +2275,7 @@ func TestMutationGateDetectsUncaughtMutant(t *testing.T) {
 	t.Cleanup(func() { mgVerifyNoLeaks(t) })
 	client := proofs.OpenOracle(t)
 
-	base := buildAll13MutationGateCases()[0] // capsule-older-valid-selected
+	base := buildAll14MutationGateCases()[0] // capsule-older-valid-selected
 
 	t.Run("uncaught_clean_mutant_fails_gate", func(t *testing.T) {
 		uncaught := base

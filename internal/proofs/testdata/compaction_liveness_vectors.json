@@ -1,0 +1,723 @@
+{
+  "domain": "compaction_liveness",
+  "vectors": [
+    {
+      "name": "decide_autonomous_backend_backlog_zero_stale_audit",
+      "op": "decide_stale_audit",
+      "input": {
+        "autonomous": true,
+        "backlog": 0,
+        "streak": 1
+      },
+      "expected": {
+        "action": "fallback_full"
+      }
+    },
+    {
+      "name": "decide_autonomous_backend_backlog_zero_streak_two",
+      "op": "decide_stale_audit",
+      "input": {
+        "autonomous": true,
+        "backlog": 0,
+        "streak": 2
+      },
+      "expected": {
+        "action": "fallback_full"
+      }
+    },
+    {
+      "name": "decide_autonomous_cached_backlog_nonzero",
+      "op": "decide_stale_audit",
+      "input": {
+        "autonomous": true,
+        "backlog": 4096,
+        "streak": 1
+      },
+      "expected": {
+        "action": "fallback_full"
+      }
+    },
+    {
+      "name": "decide_manual_first_stale_audit_suppressed",
+      "op": "decide_stale_audit",
+      "input": {
+        "autonomous": false,
+        "backlog": 0,
+        "streak": 1
+      },
+      "expected": {
+        "action": "suppress_transient"
+      }
+    },
+    {
+      "name": "decide_manual_repeated_stale_audit_surfaces_err",
+      "op": "decide_stale_audit",
+      "input": {
+        "autonomous": false,
+        "backlog": 0,
+        "streak": 2
+      },
+      "expected": {
+        "action": "surface_err"
+      }
+    },
+    {
+      "name": "decide_manual_streak_zero_suppressed",
+      "op": "decide_stale_audit",
+      "input": {
+        "autonomous": false,
+        "backlog": 0,
+        "streak": 0
+      },
+      "expected": {
+        "action": "suppress_transient"
+      }
+    },
+    {
+      "name": "step_autonomous_backend_stale_fallback_resets_backoff",
+      "op": "step",
+      "input": {
+        "input": {
+          "autonomous": true,
+          "backlog": 0,
+          "backoff_expired": true,
+          "compact_did_work": true,
+          "debt_exceeds_threshold": true,
+          "stale_audit": true
+        },
+        "max_backlog_deferrals": 3,
+        "state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": true,
+          "backoff_level": 3,
+          "compactions_done": 1,
+          "last_err_set": true,
+          "streak": 2
+        }
+      },
+      "expected": {
+        "action": "fallback_compacted",
+        "did_work": true,
+        "state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 2,
+          "last_err_set": false,
+          "streak": 0
+        }
+      }
+    },
+    {
+      "name": "step_autonomous_backoff_active_skips",
+      "op": "step",
+      "input": {
+        "input": {
+          "autonomous": true,
+          "backlog": 0,
+          "backoff_expired": false,
+          "compact_did_work": true,
+          "debt_exceeds_threshold": true,
+          "stale_audit": true
+        },
+        "max_backlog_deferrals": 3,
+        "state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": true,
+          "backoff_level": 2,
+          "compactions_done": 1,
+          "last_err_set": false,
+          "streak": 1
+        }
+      },
+      "expected": {
+        "action": "backoff_skip",
+        "did_work": false,
+        "state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": true,
+          "backoff_level": 2,
+          "compactions_done": 1,
+          "last_err_set": false,
+          "streak": 1
+        }
+      }
+    },
+    {
+      "name": "step_manual_repeated_stale_audit_surfaces_err",
+      "op": "step",
+      "input": {
+        "input": {
+          "autonomous": false,
+          "backlog": 0,
+          "backoff_expired": true,
+          "compact_did_work": false,
+          "debt_exceeds_threshold": false,
+          "stale_audit": true
+        },
+        "max_backlog_deferrals": 3,
+        "state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 0,
+          "last_err_set": false,
+          "streak": 1
+        }
+      },
+      "expected": {
+        "action": "surface_err",
+        "did_work": false,
+        "state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 0,
+          "last_err_set": true,
+          "streak": 2
+        }
+      }
+    },
+    {
+      "name": "trace_backend_continuous_writes_no_starvation",
+      "op": "run_trace",
+      "input": {
+        "initial": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 0,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "max_backlog_deferrals": 3,
+        "steps": [
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          }
+        ]
+      },
+      "expected": {
+        "final_state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 4,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "steps": [
+          {
+            "action": "fallback_compacted",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 1,
+            "did_work": true,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "fallback_compacted",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 2,
+            "did_work": true,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "fallback_compacted",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 3,
+            "did_work": true,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "fallback_compacted",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 4,
+            "did_work": true,
+            "last_err_set": false,
+            "streak": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "trace_cached_backlog_deferral_ceiling_bypass_and_fallback",
+      "op": "run_trace",
+      "input": {
+        "initial": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 0,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "max_backlog_deferrals": 3,
+        "steps": [
+          {
+            "autonomous": true,
+            "backlog": 65536,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 65536,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 65536,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 65536,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 65536,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          }
+        ]
+      },
+      "expected": {
+        "final_state": {
+          "backlog_defer_count": 1,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 1,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "steps": [
+          {
+            "action": "backlog_defer",
+            "backlog_defer_count": 1,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "backlog_defer",
+            "backlog_defer_count": 2,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "backlog_defer",
+            "backlog_defer_count": 3,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "fallback_compacted",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 1,
+            "did_work": true,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "backlog_defer",
+            "backlog_defer_count": 1,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 1,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "trace_fallback_failure_backoff_escalation_and_recovery",
+      "op": "run_trace",
+      "input": {
+        "initial": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 0,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "max_backlog_deferrals": 3,
+        "steps": [
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": false,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": false,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": false,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          }
+        ]
+      },
+      "expected": {
+        "final_state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 1,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "steps": [
+          {
+            "action": "fallback_failed",
+            "backlog_defer_count": 0,
+            "backoff_armed": true,
+            "backoff_level": 1,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 1
+          },
+          {
+            "action": "backoff_skip",
+            "backlog_defer_count": 0,
+            "backoff_armed": true,
+            "backoff_level": 1,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 1
+          },
+          {
+            "action": "fallback_failed",
+            "backlog_defer_count": 0,
+            "backoff_armed": true,
+            "backoff_level": 2,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": true,
+            "streak": 2
+          },
+          {
+            "action": "fallback_compacted",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 1,
+            "did_work": true,
+            "last_err_set": false,
+            "streak": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "trace_manual_transient_suppression_then_surface_then_converge",
+      "op": "run_trace",
+      "input": {
+        "initial": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 0,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "max_backlog_deferrals": 3,
+        "steps": [
+          {
+            "autonomous": false,
+            "backlog": 1024,
+            "backoff_expired": true,
+            "compact_did_work": false,
+            "debt_exceeds_threshold": false,
+            "stale_audit": true
+          },
+          {
+            "autonomous": false,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": false,
+            "debt_exceeds_threshold": false,
+            "stale_audit": true
+          },
+          {
+            "autonomous": false,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": false,
+            "debt_exceeds_threshold": false,
+            "stale_audit": true
+          },
+          {
+            "autonomous": false,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": false,
+            "debt_exceeds_threshold": false,
+            "stale_audit": false
+          }
+        ]
+      },
+      "expected": {
+        "final_state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 0,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "steps": [
+          {
+            "action": "manual_backlog_skip",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "suppress_transient",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 1
+          },
+          {
+            "action": "surface_err",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": true,
+            "streak": 2
+          },
+          {
+            "action": "converged_noop",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 0,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "trace_mixed_normal_no_progress_and_interleaved_backlog",
+      "op": "run_trace",
+      "input": {
+        "initial": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 0,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "max_backlog_deferrals": 2,
+        "steps": [
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": false
+          },
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": true,
+            "compact_did_work": false,
+            "debt_exceeds_threshold": true,
+            "stale_audit": false
+          },
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": false,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": false
+          },
+          {
+            "autonomous": true,
+            "backlog": 4096,
+            "backoff_expired": true,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          },
+          {
+            "autonomous": true,
+            "backlog": 0,
+            "backoff_expired": false,
+            "compact_did_work": true,
+            "debt_exceeds_threshold": true,
+            "stale_audit": true
+          }
+        ]
+      },
+      "expected": {
+        "final_state": {
+          "backlog_defer_count": 0,
+          "backoff_armed": false,
+          "backoff_level": 0,
+          "compactions_done": 2,
+          "last_err_set": false,
+          "streak": 0
+        },
+        "steps": [
+          {
+            "action": "compacted",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 1,
+            "did_work": true,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "no_progress",
+            "backlog_defer_count": 0,
+            "backoff_armed": true,
+            "backoff_level": 1,
+            "compactions_done": 1,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "backoff_skip",
+            "backlog_defer_count": 0,
+            "backoff_armed": true,
+            "backoff_level": 1,
+            "compactions_done": 1,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "backlog_defer",
+            "backlog_defer_count": 1,
+            "backoff_armed": false,
+            "backoff_level": 1,
+            "compactions_done": 1,
+            "did_work": false,
+            "last_err_set": false,
+            "streak": 0
+          },
+          {
+            "action": "fallback_compacted",
+            "backlog_defer_count": 0,
+            "backoff_armed": false,
+            "backoff_level": 0,
+            "compactions_done": 2,
+            "did_work": true,
+            "last_err_set": false,
+            "streak": 0
+          }
+        ]
+      }
+    }
+  ]
+}

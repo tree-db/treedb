@@ -8,9 +8,10 @@
     - `TreedbProofs.CapsuleStoreID` : V6 Primary Capsule A/B selection & StoreID replay admission
     - `TreedbProofs.COWFrontiers`   : COW cached cut frontier partial order & prefix retirement
     - `TreedbProofs.CRC`            : GF(2) IEEE 802.3 CRC-32 zero-gap & combine algebra
-    - `TreedbProofs.Contracts`      : Dependency fencing, snapshot retention & observed swizzle guard
-    - `TreedbProofs.CrashProtocol`  : Integrated crash-recovery protocol scaffold
-    - `TreedbProofs.OracleJSON`     : Zero-dependency minimal JSON AST, parser & serializer
+    - `TreedbProofs.Contracts`           : Dependency fencing, snapshot retention & observed swizzle guard
+    - `TreedbProofs.CrashProtocol`       : Integrated crash-recovery protocol scaffold
+    - `TreedbProofs.CompactionLiveness`  : Background compaction scheduler anti-starvation & bounded-progress liveness
+    - `TreedbProofs.OracleJSON`          : Zero-dependency minimal JSON AST, parser & serializer
 -/
 
 import TreedbProofs.OracleJSON
@@ -20,3 +21,4 @@ import TreedbProofs.COWFrontiers
 import TreedbProofs.CRC
 import TreedbProofs.Contracts
 import TreedbProofs.CrashProtocol
+import TreedbProofs.CompactionLiveness

@@ -247,7 +247,7 @@ func (db *DB) applyCachedCompactStorageOptions(ctx context.Context, opts *Compac
 		return nil
 	}
 	if checkpoint {
-		if err := db.checkpointContext(ctx); err != nil {
+		if err := db.checkpointContextNoAutoVacuum(ctx); err != nil {
 			return err
 		}
 	}
@@ -299,8 +299,16 @@ func (db *DB) applyCachedCompactStorageOptions(ctx context.Context, opts *Compac
 	if opts.ReserveRIDs == nil {
 		opts.ReserveRIDs = db.cached.ReserveValueLogRIDs
 	}
-	if checkpoint && !db.cached.COWMode() && len(explicitProtectedPaths) == 0 && userProtectedPathsFunc == nil {
-		opts.UnsafeValueLogReclaimFencedUnreferenced = true
+	if !db.cached.COWMode() && len(explicitProtectedPaths) == 0 && userProtectedPathsFunc == nil {
+		if checkpoint {
+			opts.UnsafeValueLogReclaimFencedUnreferenced = true
+		}
+		// Scope audit/plan protected paths to currently in-use writer/queued
+		// segments rather than historical valueLogRetain entries so
+		// CompactStoragePlan accurately reports dead rotated value_vlog debt
+		// that CompactStorage will reclaim under its maintenance fence, while
+		// leaving UnsafeValueLogReclaimFencedUnreferenced false during
+		// read-only planning.
 		if opts.ValueLogFencedProtectedPathsFunc == nil {
 			opts.ValueLogFencedProtectedPathsFunc = db.cached.ValueLogInUsePaths
 		}

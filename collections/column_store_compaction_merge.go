@@ -2237,12 +2237,23 @@ func appendPointerFreePartToCompactBucket(
 				if len(srcCol.dictByCode) > 0 {
 					dictLen := len(srcCol.dictByCode)
 					remap := remapScratch.ensureRemap(dictLen)
-					for sc, s := range srcCol.dictByCode {
-						code, _, err := dstCol.strDict.intern([]byte(s))
-						if err != nil {
-							return err
+					if dstCol.strDict.count() == 0 && dictLen > 0 {
+						dstCol.strDict.reserve(dictLen, dictLen*16)
+						for sc, s := range srcCol.dictByCode {
+							code, err := dstCol.strDict.appendUniqueString(s)
+							if err != nil {
+								return err
+							}
+							remap[sc] = code
 						}
-						remap[sc] = code
+					} else {
+						for sc, s := range srcCol.dictByCode {
+							code, _, err := dstCol.strDict.internString(s)
+							if err != nil {
+								return err
+							}
+							remap[sc] = code
+						}
 					}
 					for i := 0; i < rowCount; i++ {
 						if dstF[i] != compactFlagPresent {
@@ -2471,12 +2482,23 @@ func appendPointerFreePartToCompactBucket(
 			if len(srcCol.dictByCode) > 0 {
 				dictLen := len(srcCol.dictByCode)
 				remap := remapScratch.ensureRemap(dictLen)
-				for sc, s := range srcCol.dictByCode {
-					code, _, err := dstCol.strDict.intern([]byte(s))
-					if err != nil {
-						return err
+				if dstCol.strDict.count() == 0 && dictLen > 0 {
+					dstCol.strDict.reserve(dictLen, dictLen*16)
+					for sc, s := range srcCol.dictByCode {
+						code, err := dstCol.strDict.appendUniqueString(s)
+						if err != nil {
+							return err
+						}
+						remap[sc] = code
 					}
-					remap[sc] = code
+				} else {
+					for sc, s := range srcCol.dictByCode {
+						code, _, err := dstCol.strDict.internString(s)
+						if err != nil {
+							return err
+						}
+						remap[sc] = code
+					}
 				}
 				if identity {
 					for i := 0; i < rowCount; i++ {

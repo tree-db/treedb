@@ -1061,6 +1061,17 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 				leafPackPassesRemaining = 0
 				break
 			}
+			if opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr) {
+				if len(stats.Phases) > 0 {
+					phase := &stats.Phases[len(stats.Phases)-1]
+					phase.Status = CompactStoragePhaseStatusDeferred
+					phase.Reason = packErr.Error()
+					phase.Skipped = true
+					phase.SkipReason = packErr.Error()
+				}
+				leafPackPassesRemaining = 0
+				break
+			}
 			return stats, packErr
 		}
 		stats.LeafGenerationPacks = append(stats.LeafGenerationPacks, pack)
@@ -1806,6 +1817,15 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 						phase.SkipReason = packErr.Error()
 					}
 					*leafPackPassesRemaining = 0
+				} else if opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr) {
+					if len(stats.Phases) > 0 {
+						phase := &stats.Phases[len(stats.Phases)-1]
+						phase.Status = CompactStoragePhaseStatusDeferred
+						phase.Reason = packErr.Error()
+						phase.Skipped = true
+						phase.SkipReason = packErr.Error()
+					}
+					*leafPackPassesRemaining = 0
 				} else {
 					return packErr
 				}
@@ -2045,7 +2065,10 @@ func compactStorageLeafPackSelectionErrorMeansNoDebt(err error) bool {
 	return errors.Is(err, errLeafGenerationPackSelectionThreshold)
 }
 
-const compactStorageLeafPackSkipRunCreated = "compact_storage_run_created"
+const (
+	compactStorageLeafPackSkipRunCreated = "compact_storage_run_created"
+	compactStorageLeafPackCopyAttempts   = 4
+)
 
 type compactStorageLeafPackPlanState struct {
 	key   treeReachabilityCacheKey
@@ -2193,7 +2216,7 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 	plan = compactStorageFilterIgnoredLeafPackPlan(plan, opts, ignoredRawFileIDs)
 	stats.Plan = plan
 	if plan.Admission != leafGenerationPlanAdmissionEligible {
-		stats.SkipReason = fmt.Sprintf("plan_admission:%s", plan.Admission)
+		stats.SkipReason = "plan_admission:" + string(plan.Admission)
 		return stats, nil
 	}
 	selection, err := SelectLeafGenerationPackCandidatesWithContext(ctx, plan, leafGenerationPackFromPlanSelectOptions(opts))
@@ -2201,7 +2224,7 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return stats, err
 		}
-		stats.SkipReason = fmt.Sprintf("selection:%v", err)
+		stats.SkipReason = "selection:" + err.Error()
 		return stats, nil
 	}
 	stats.Selection = selection
@@ -2210,6 +2233,8 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 	packOpts.privateCOWOwner = owner
 	packOpts.skipLeafPageLogAdvance = true
 	packOpts.compressionTier = compresspolicy.TierColdCompact
+	packOpts.maxCopyAttempts = compactStorageLeafPackCopyAttempts
+	packOpts.shrinkBatchOnConflict = owner == nil
 	packStats, err := db.leafGenerationPackSelectedWithCarry(ctx, packOpts, selectedLeafGenerationPackPlan(selection), lockMaintenance, &carryResult)
 	if err != nil {
 		carry.invalidate()

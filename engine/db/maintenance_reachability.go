@@ -52,13 +52,14 @@ type maintenanceReachabilityScanOptions struct {
 }
 
 type maintenanceReachabilityResult struct {
-	valueLogRefCounts          map[uint32]uint64
-	countRecords               valueLogRefCounts
-	valueLogReferencedSegments map[uint32]struct{}
-	valueLogLiveBytesBySegment map[uint32]int64
-	leafGenerationLive         leafGenerationLiveScanStats
-	leafFileIDs                map[uint32]struct{}
-	counters                   CompactStorageAuditStats
+	valueLogRefCounts                map[uint32]uint64
+	countRecords                     valueLogRefCounts
+	valueLogReferencedSegments       map[uint32]struct{}
+	valueLogReferencedSegmentsByRoot map[uint64]map[uint32]struct{}
+	valueLogLiveBytesBySegment       map[uint32]int64
+	leafGenerationLive               leafGenerationLiveScanStats
+	leafFileIDs                      map[uint32]struct{}
+	counters                         CompactStorageAuditStats
 
 	// Internal evidence for collector-selection tests. These count actual
 	// expensive collector work, not merely selected collectors.
@@ -162,6 +163,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 	if collectLive {
 		result.valueLogLiveBytesBySegment = make(map[uint32]int64)
+	}
+	if collectValueLog {
+		result.valueLogReferencedSegmentsByRoot = make(map[uint64]map[uint32]struct{})
 	}
 	if collectLeafTotals {
 		result.leafGenerationLive.Generations = make(map[uint64]leafGenerationLiveTotals)
@@ -295,6 +299,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 	var pendingOuterLeaves []pendingOuterLeaf
 	var flushPendingOuterLeaves func(runValueLog bool) error
+	var activeRootSegments map[uint32]struct{}
+	recordActiveRootSegment := func(fileID uint32) {
+		if activeRootSegments == nil {
+			activeRootSegments = make(map[uint32]struct{}, 4)
+		}
+		activeRootSegments[fileID] = struct{}{}
+	}
 
 	scanLeafValues := func(n node.Node, entry *memoEntry, isOuterLeaf bool) error {
 		count := n.Count()
@@ -312,6 +323,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				result.nestedValuePointers++
 			}
 			if directValueLogProjection {
+				recordActiveRootSegment(ptr.FileID)
 				result.counters.PointerProjections++
 				tally := segmentTallies[ptr.FileID]
 				if err := addCount(ptr.FileID, 1); err != nil {
@@ -611,6 +623,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			return fmt.Errorf("maintenance reachability: missing value-log projection for page %d", pageID)
 		}
 		for fileID, local := range entry.valueLogTallies {
+			if local.pointers > 0 || local.references > 0 || local.liveBytes > 0 {
+				recordActiveRootSegment(fileID)
+			}
 			tally := segmentTallies[fileID]
 			if err := addCount(fileID, local.references); err != nil {
 				return err
@@ -954,6 +969,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					result.valuePointerRecords++
 					result.nestedValuePointers++
 					if directValueLogProjection {
+						recordActiveRootSegment(ptr.FileID)
 						result.counters.PointerProjections++
 						tally := segmentTallies[ptr.FileID]
 						if err := addCount(ptr.FileID, 1); err != nil {
@@ -1057,6 +1073,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 
 	for i, root := range roots {
 		valueLogProjection := i < valueLogRootCount
+		if valueLogProjection {
+			activeRootSegments = nil
+		}
 		recordLeafFiles := collectLeafFiles && (!opts.ExcludePrimaryLeafFileIDs || (root.rootID != snap.state.RootPageID && root.rootID != snap.state.SystemRootPageID))
 		stats, err := walk(root.rootID, 0, valueLogProjection, recordLeafFiles)
 		if err != nil {
@@ -1072,6 +1091,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			if err := projectValueLog(root.rootID); err != nil {
 				return result, err
 			}
+		}
+		if valueLogProjection {
+			result.valueLogReferencedSegmentsByRoot[root.rootID] = activeRootSegments
 		}
 	}
 	for fileID, tally := range segmentTallies {

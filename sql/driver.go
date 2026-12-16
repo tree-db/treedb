@@ -484,7 +484,7 @@ func (c *Connector) StreamSelectParams(
 	}
 	if sel.Explain || sel.HasExtended || sel.Distinct || len(sel.With) > 0 ||
 		sel.From.Name == "" || sel.From.Subquery != nil ||
-		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectCallsSeqFunc(sel) || selectUsesRegisteredFunc(c.mgr, sel) {
+		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectNeedsSession(sel) || selectUsesRegisteredFunc(c.mgr, sel) {
 		return nil, false, nil
 	}
 	if isPart, pErr := selectInvolvesPartitionedParent(c.mgr, sel); pErr != nil || isPart {
@@ -514,6 +514,16 @@ func (c *Connector) StreamSelectParams(
 	qopts.MaxMemoryBytes = effectiveMaxMemBytesFromCtx(ctx, qopts.MaxMemoryBytes)
 	if effectiveAggMetaModeFromCtx(ctx) == aggMetaOff {
 		qopts.DisableAggregateMetadata = true
+	}
+	if read, cols, err := prepareSecondaryRead(ctx, col, sel, params, qopts); err != nil {
+		return nil, true, err
+	} else if read != nil {
+		if validateCols == nil || validateCols(cols, read.Schema()) {
+			return cols, true, emitBufferedSecondaryRead(ctx, read, cols, qopts.MaxMemoryBytes, emit)
+		}
+		if err := read.Close(); err != nil {
+			return nil, true, err
+		}
 	}
 	if cols, handled, rerr := tryStreamQueryReadySQL(ctx, col, colHandle, sel, params, qopts, validateCols, emit); handled {
 		return cols, true, rerr
@@ -1396,6 +1406,17 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 				return sr, nil
 			}
 			_ = sr.Close()
+		}
+		if read, cols, err := prepareSecondaryRead(ctx, col, sel, params, qopts); err != nil {
+			return nil, err
+		} else if read != nil {
+			sr := c.acquireStreamedRows(cols, qopts.MaxMemoryBytes)
+			if err := streamSecondaryRead(ctx, read, sr.appendFn); err != nil {
+				_ = sr.Close()
+				return nil, err
+			}
+			sr.finalize()
+			return sr, nil
 		}
 		if rows, handled, rerr := tryExecQueryReadySQL(ctx, c, col, colHandle, sel, params, qopts); handled {
 			return rows, rerr

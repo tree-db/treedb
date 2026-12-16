@@ -44,6 +44,30 @@ const (
 	bgStorageBandBloated   bgStorageBand = 2
 )
 
+type bgStaleAuditAction uint8
+
+const (
+	bgStaleAuditFallbackFull bgStaleAuditAction = iota
+	bgStaleAuditSurfaceErr
+	bgStaleAuditSuppressTransient
+)
+
+// decideBgStaleAuditAction classifies the scheduler action when planning fails
+// with ErrCompactStorageAuditStale. Autonomous passes always fall back to
+// CompactStorageFull regardless of queue backlog (preventing #318 backend-mode
+// compaction starvation when backlog == 0); manual passes suppress the first
+// transient failure (streak < 2) and surface repeated failures (streak >= 2).
+func decideBgStaleAuditAction(autonomous bool, backlog int64, streak int64) bgStaleAuditAction {
+	_ = backlog
+	if autonomous {
+		return bgStaleAuditFallbackFull
+	}
+	if streak >= 2 {
+		return bgStaleAuditSurfaceErr
+	}
+	return bgStaleAuditSuppressTransient
+}
+
 type bgStorageDebtAssessment struct {
 	band                  bgStorageBand
 	totalBytes            int64
@@ -774,17 +798,26 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		// (which owns internal fencing and revalidation).
 		if errors.Is(err, ErrCompactStorageAuditStale) {
 			streak := w.staleAuditStreak.Add(1)
-			if autonomous {
-				return w.runFallbackFullCompactionOnStalePlan(runCtx, db, now, beforeFgBytes)
-			}
-			w.runs.Add(1)
-			w.lastRunUnix.Store(now.Unix())
-			if streak >= 2 {
-				w.lastErr.Store(err.Error())
+			var streakI64 int64
+			if streak > math.MaxInt64 {
+				streakI64 = math.MaxInt64
 			} else {
-				w.lastErr.Store("")
+				streakI64 = int64(streak)
 			}
-			return false, nil
+			switch decideBgStaleAuditAction(autonomous, backlog, streakI64) {
+			case bgStaleAuditFallbackFull:
+				return w.runFallbackFullCompactionOnStalePlan(runCtx, db, now, beforeFgBytes)
+			case bgStaleAuditSurfaceErr:
+				w.runs.Add(1)
+				w.lastRunUnix.Store(now.Unix())
+				w.lastErr.Store(err.Error())
+				return false, nil
+			default: // bgStaleAuditSuppressTransient
+				w.runs.Add(1)
+				w.lastRunUnix.Store(now.Unix())
+				w.lastErr.Store("")
+				return false, nil
+			}
 		}
 		w.runs.Add(1)
 		w.lastRunUnix.Store(now.Unix())
@@ -909,9 +942,11 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			AllowStaleAuditSnapshot: true,
 		})
 		if err != nil {
+			partialCoreWork := compactStorageDidWork(coreStats)
+			anyWork := hookDidWork || partialCoreWork
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
-			if hookDidWork {
+			if anyWork {
 				w.compactions.Add(1)
 				w.lastCompactUnix.Store(now.Unix())
 			}
@@ -927,15 +962,15 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			if errors.Is(err, ErrCompactStorageAuditStale) {
 				if streak := w.staleAuditStreak.Add(1); streak >= 2 {
 					w.lastErr.Store(err.Error())
-					return hookDidWork, nil
+					return anyWork, nil
 				}
 			}
 			if isBenignBackgroundStorageCompactionError(err) {
 				w.lastErr.Store("")
-				return hookDidWork, nil
+				return anyWork, nil
 			}
 			w.lastErr.Store(err.Error())
-			return hookDidWork, err
+			return anyWork, err
 		}
 		coreRan = true
 		coreDidWork = compactStorageDidWork(coreStats)
@@ -1017,7 +1052,13 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					afterIndexVacuumUnsupported &&
 					reclaimedBytes < minProgress &&
 					!coreDidWork
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress)
+				// Transient phase deferral under concurrent foreground writes (such as
+				// leaf-generation-pack publish-basis contention) is active write
+				// contention, not static irreducible debt; do not engage a 10-minute
+				// exponential backoff that would starve compaction under steady writes.
+				deferredOnContention := compactStorageHasDeferredPhase(coreStats.Phases) &&
+					(coreDidWork || reclaimedBytes > 0 || afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq)
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || deferredOnContention)
 			}
 		}
 
@@ -1246,6 +1287,15 @@ func compactStoragePhaseUnsupported(phases []treedbdb.CompactStoragePhaseStats, 
 func compactStoragePhaseSucceeded(phases []treedbdb.CompactStoragePhaseStats, name string) bool {
 	for _, p := range phases {
 		if p.Name == name && p.Status == CompactStoragePhaseStatusSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
+func compactStorageHasDeferredPhase(phases []treedbdb.CompactStoragePhaseStats) bool {
+	for _, p := range phases {
+		if p.Status == CompactStoragePhaseStatusDeferred {
 			return true
 		}
 	}

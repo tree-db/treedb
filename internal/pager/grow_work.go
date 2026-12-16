@@ -10,9 +10,9 @@ import (
 	"unsafe"
 	"weak"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/engine/page"
 )
 
 var ErrGrowthStale = errors.New("pager: growth source changed")
@@ -325,7 +325,26 @@ func (g *Growth) stepLockedAtCount(p *Pager, w *iterator.OrdinalScanWork, r, b u
 		case 7:
 			maxSpan := 1
 			if !p.memoryOnly {
-				maxSpan = maxMmapSpanChunks(p.chunkSize)
+				maxSpan = growMmapSpanChunks(p.chunkSize, g.capacityTarget)
+				if p.mmapPopulate && w != nil && w.ByteLimit > 0 {
+					// Account for both the fixed mapping reservation (2048) and
+					// stepLockedAtCount's mandatory entry reservation so a fresh
+					// quantum can always make progress on a populated span.
+					overhead := 2*uint64(unsafe.Sizeof(Growth{})) + 1024 + 2048
+					budgetSpan := 1
+					if w.ByteLimit > overhead {
+						if fit := (w.ByteLimit - overhead) / uint64(p.chunkSize); fit >= 1 {
+							if fit > uint64(maxSpan) {
+								budgetSpan = maxSpan
+							} else {
+								budgetSpan = int(fit)
+							}
+						}
+					}
+					if maxSpan > budgetSpan {
+						maxSpan = budgetSpan
+					}
+				}
 			}
 			for g.mapped < g.totalChunks {
 				span := g.totalChunks - g.mapped
@@ -440,11 +459,13 @@ func (g *Growth) capture(p *Pager) error {
 		}
 		target += p.chunkSize
 	}
-	if !p.memoryOnly && target > capacity && capacity >= adaptiveMmapSpanTargetBytes && maxMmapSpanChunks(p.chunkSize) > 1 {
-		if target > math.MaxInt64-(adaptiveMmapSpanTargetBytes-1) {
-			return fmt.Errorf("pager: growth size overflow")
+	if !p.memoryOnly && target > capacity {
+		if spanBytes := growMmapSpanTargetBytes(p.chunkSize, capacity); capacity >= spanBytes && spanBytes > p.chunkSize {
+			if target > math.MaxInt64-(spanBytes-1) {
+				return fmt.Errorf("pager: growth size overflow")
+			}
+			target = ((target + spanBytes - 1) / spanBytes) * spanBytes
 		}
-		target = ((target + adaptiveMmapSpanTargetBytes - 1) / adaptiveMmapSpanTargetBytes) * adaptiveMmapSpanTargetBytes
 	}
 	g.owner = weak.Make(p)
 	g.source = weak.Make(p.atomicChunks.Load())

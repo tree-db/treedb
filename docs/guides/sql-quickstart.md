@@ -132,6 +132,47 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
   - `DELETE FROM col WHERE ...`: fast `_id` point delete or query-resolved
     chunked `DeleteBatch`.
 
+When TreeDB projects a top-level field from a BSON document without also
+projecting a descendant of that field, it uses the first occurrence of the
+key. This matches BSON lookup and single-field index extraction. A first
+BSON null counts as a value. Malformed elements encountered during projection
+still return an error, and projection may stop once all requested slots are
+resolved.
+
+## Bounded secondary reads
+
+Prepared pgwire queries and Embedded SQL can read a bounded range from an
+ascending two-column index on a row table. The leading column is a non-null
+`BIGINT` with an equality predicate. The second column is the non-null,
+ordered `BIGINT` primary key. Supply both a lower and an upper bound on the
+primary key and order by that key ascending.
+
+```sql
+CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, bucket BIGINT NOT NULL, payload BYTEA) ENGINE=row;
+CREATE INDEX items_bucket_id ON items (bucket, id);
+SELECT id, bucket FROM items WHERE bucket = $1 AND id >= $2 AND id < $3 ORDER BY id;
+SELECT id, bucket, payload FROM items WHERE bucket = $1 AND id >= $2 AND id < $3 ORDER BY id;
+```
+
+The first query reads the two selected columns from the index. The second also
+reads the payload from each matching primary row in the same snapshot. The
+projection can contain up to 16 plain references to the indexed columns and
+`BYTEA` columns. Compatible reads return zero rows for empty bounds. Index
+removal, additional predicates or sorting, incompatible types or collations,
+row-level security, active transactions, and configured scan or result-size
+limits use the existing SQL execution route. The query memory budget limits
+buffered rows. The reader releases its snapshot before pgwire sends results to
+the client. Cancellation and storage or projection errors stop the read.
+
+From the repository root on a leased Linux host, run the prepared-read
+benchmark with the parallelism assigned by the lease. It reports throughput,
+p50/p95/p99, and allocations for covered and payload reads plus primary-key
+point and range controls, each with one and four clients.
+
+```sh
+CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkPGWire_Secondary$' -benchmem -benchtime 12000x -count=3 ./protocol/pgwire
+```
+
 ## Transactions (MVCC Snapshot Isolation)
 
 `sql` supports single-node COW MVCC transactions backed by

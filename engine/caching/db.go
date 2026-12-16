@@ -14562,7 +14562,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			return nil, fcErr
 		}
 	}
-	reader, err := valuelog.NewManagerWithStableResourcePinRegistry(valueLogDir, valueLogIdentityPins)
+	reader, err := valuelog.NewManagerForBoundedRecoveryWithStableResourcePinRegistry(valueLogDir, valueLogIdentityPins)
 	if err != nil {
 		return nil, err
 	}
@@ -14572,11 +14572,21 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			_ = reader.Close()
 		}
 	}()
+	if sharer, ok := backend.(interface {
+		ShareValueLogReadHandles(*valuelog.Manager)
+	}); ok {
+		sharer.ShareValueLogReadHandles(reader)
+	}
 	if frameCipher != nil {
 		reader.SetCipher(frameCipher)
 	}
+	if err := reader.Refresh(); err != nil {
+		readerPendingOwnership = false
+		return nil, errors.Join(err, reader.Close())
+	}
 	if err := reader.AddScanDir(leafLogDir); err != nil {
-		return nil, err
+		readerPendingOwnership = false
+		return nil, errors.Join(err, reader.Close())
 	}
 	reader.SetDisableReadChecksum(opts.DisableReadChecksum)
 	reader.SetCurrentWritableMmapEnabled(opts.ValueLogCurrentWritableMmap)
@@ -28170,6 +28180,10 @@ const (
 	checkpointSparseIndexMaxInternalFillP50PPM = 200_000
 	checkpointSparseIndexMaxInternalFillAvgPPM = 350_000
 	checkpointAutoVacuumTimeout                = 10 * time.Second
+	// Skip synchronous FragmentationReport() auto-vacuum on explicit checkpoints
+	// once index.db reaches 512 MiB so Checkpoint()/Close() stay bounded; large
+	// databases rely on explicit or background CompactStorage instead.
+	checkpointAutoVacuumMaxIndexBytes int64 = 512 << 20
 )
 
 func parseCheckpointFragUint(report map[string]string, key string) (uint64, bool) {
@@ -28205,6 +28219,21 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 	if !ok {
 		return nil
 	}
+	var (
+		indexFileSize int64
+		hasIndexFile  bool
+	)
+	if provider, ok := db.backend.(backendStorageDirProvider); ok {
+		if backendDir := provider.Dir(); backendDir != "" {
+			if info, statErr := os.Stat(filepath.Join(backendDir, "index.db")); statErr == nil {
+				indexFileSize = info.Size()
+				hasIndexFile = true
+				if indexFileSize >= checkpointAutoVacuumMaxIndexBytes {
+					return nil
+				}
+			}
+		}
+	}
 	// When outer leaves live in the value log (or command-WAL is enabled),
 	// index.db holds only internal B-tree nodes and system metadata. Skip
 	// routine sparse-fill checks so normal checkpoints stay fast, and only
@@ -28212,15 +28241,7 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 	// physical bloat (>= 64 MiB on disk with > 66% dead/freelist space, e.g.
 	// after multi-generation COW bulk loads with many secondary indexes).
 	if db.indexOuterLeavesInValueLog || !db.disableJournal {
-		backendDir := ""
-		if provider, ok := db.backend.(backendStorageDirProvider); ok {
-			backendDir = provider.Dir()
-		}
-		if backendDir == "" {
-			return nil
-		}
-		info, statErr := os.Stat(filepath.Join(backendDir, "index.db"))
-		if statErr != nil || info.Size() < 64<<20 {
+		if !hasIndexFile || indexFileSize < 64<<20 {
 			return nil
 		}
 		runs := db.checkpointRuns.Load() + 1
@@ -28243,7 +28264,7 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 			return nil
 		}
 		liveBytes := (userPages + sysPages + colPages + 2) * uint64(page.PageSize)
-		if liveBytes*3 >= uint64(info.Size()) {
+		if liveBytes*3 >= uint64(indexFileSize) {
 			return nil
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), checkpointAutoVacuumTimeout)
@@ -28397,6 +28418,18 @@ func (db *DB) clearValueLogGroupedFrameCache() {
 // when the public owner is about to run fallback convergence and authoritative
 // command-WAL cleanup immediately afterwards.
 func (db *DB) CheckpointDeferringCommandWALCleanup() error {
+	return db.checkpointDeferringCommandWALCleanupWithOptions(false)
+}
+
+// CheckpointDeferringCommandWALCleanupNoAutoVacuum runs the same durable
+// checkpoint boundary as CheckpointDeferringCommandWALCleanup, while skipping
+// the best-effort synchronous sparse-index auto-vacuum check (for example when
+// CompactStorage is about to run its own audit and vacuum phases).
+func (db *DB) CheckpointDeferringCommandWALCleanupNoAutoVacuum() error {
+	return db.checkpointDeferringCommandWALCleanupWithOptions(true)
+}
+
+func (db *DB) checkpointDeferringCommandWALCleanupWithOptions(skipAutoVacuum bool) error {
 	if db == nil {
 		return nil
 	}
@@ -28404,13 +28437,13 @@ func (db *DB) CheckpointDeferringCommandWALCleanup() error {
 		return errDBClosing
 	}
 	if db.cow != nil {
-		err := db.checkpointCOWContextDeferringCommandWALCleanup(context.Background())
+		err := db.checkpointCOWContextDeferringCommandWALCleanupWithOptions(context.Background(), skipAutoVacuum)
 		if err == nil {
 			db.clearValueLogGroupedFrameCache()
 		}
 		return err
 	}
-	return db.checkpointContext(context.Background(), false)
+	return db.checkpointContextWithOptions(context.Background(), false, skipAutoVacuum)
 }
 
 // CheckpointContext is Checkpoint with cooperative cancellation while waiting
@@ -28420,7 +28453,18 @@ func (db *DB) CheckpointContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return db.checkpointContext(ctx, false)
+	return db.checkpointContextWithOptions(ctx, false, false)
+}
+
+// CheckpointNoAutoVacuumContext is CheckpointContext without the best-effort
+// synchronous sparse-index auto-vacuum check. Callers that immediately perform
+// explicit storage compaction (e.g., CompactStorage) use this to avoid a
+// redundant uncancelable FragmentationReport() + VacuumIndexOnline() pass.
+func (db *DB) CheckpointNoAutoVacuumContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return db.checkpointContextWithOptions(ctx, false, true)
 }
 
 type checkpointTryLocker interface {
@@ -28563,6 +28607,10 @@ func (db *DB) runPendingCommandWALCleanup() {
 }
 
 func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr error) {
+	return db.checkpointContextWithOptions(ctx, automatic, false)
+}
+
+func (db *DB) checkpointContextWithOptions(ctx context.Context, automatic bool, skipAutoVacuum bool) (retErr error) {
 	if db == nil {
 		return nil
 	}
@@ -28578,7 +28626,7 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 		}
 	}()
 	if db.cow != nil {
-		err := db.checkpointCOWContext(ctx, automatic)
+		err := db.checkpointCOWContextWithOptions(ctx, automatic, skipAutoVacuum)
 		if err == nil && db.effectiveWALBytes() <= 0 {
 			db.autoCheckpointDirtySinceUnixNano.Store(0)
 		}
@@ -28799,8 +28847,10 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 			return err
 		}
 		db.checkpointNoopSkips.Add(1)
-		if err := db.maybeVacuumSparseIndexOnCheckpoint(automatic); err != nil {
-			return err
+		if !skipAutoVacuum {
+			if err := db.maybeVacuumSparseIndexOnCheckpoint(automatic); err != nil {
+				return err
+			}
 		}
 		db.checkValueLogRetention()
 		db.scheduleRetainedValueLogPrune()
@@ -28850,8 +28900,10 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 				}
 			}
 			db.checkpointNoopSkips.Add(1)
-			if err := db.maybeVacuumSparseIndexOnCheckpoint(automatic); err != nil {
-				return err
+			if !skipAutoVacuum {
+				if err := db.maybeVacuumSparseIndexOnCheckpoint(automatic); err != nil {
+					return err
+				}
 			}
 			db.checkValueLogRetention()
 			db.scheduleRetainedValueLogPrune()
@@ -29146,9 +29198,11 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 	recordCheckpointStageSince(&db.checkpointStageWALCleanup, walCleanupStart)
 
 	postMaintenanceStart := time.Now()
-	if err := db.maybeVacuumSparseIndexOnCheckpoint(automatic); err != nil {
-		recordCheckpointStageSince(&db.checkpointStagePostMaintenance, postMaintenanceStart)
-		return err
+	if !skipAutoVacuum {
+		if err := db.maybeVacuumSparseIndexOnCheckpoint(automatic); err != nil {
+			recordCheckpointStageSince(&db.checkpointStagePostMaintenance, postMaintenanceStart)
+			return err
+		}
 	}
 	db.checkValueLogRetention()
 	db.maybeKickVlogGenerationMaintenanceAfterCheckpoint(automatic)

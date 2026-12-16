@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openPersistentTestDB(t *testing.T, dir string) (*stdsql.DB, *collections.CollectionManager, func()) {
@@ -971,8 +971,8 @@ func TestSQLDialect_TxFailClosed(t *testing.T) {
 	}{
 		{"multi_stmt", `INSERT INTO items (_id, name, score) VALUES ('i2', 'b', 20); INSERT INTO items (_id, name, score) VALUES ('i3', 'c', 30)`},
 		{"truncate", `TRUNCATE TABLE items`},
-		{"create_view", `CREATE VIEW v2 AS SELECT _id FROM items`},
-		{"drop_view", `DROP VIEW v_items`},
+		{"create_materialized_view", `CREATE MATERIALIZED VIEW mv AS SELECT _id FROM items`},
+		{"drop_materialized_view", `DROP MATERIALIZED VIEW IF EXISTS mv`},
 	}
 	for _, tc := range rejectedExecs {
 		if _, err := tx.Exec(tc.sql); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
@@ -984,6 +984,15 @@ func TestSQLDialect_TxFailClosed(t *testing.T) {
 	// transactions and reverts cleanly via SAVEPOINT / ROLLBACK TO SAVEPOINT.
 	if _, err := tx.Exec(`SAVEPOINT sp_ddl_check`); err != nil {
 		t.Fatalf("savepoint: %v", err)
+	}
+	for _, q := range []string{`CREATE VIEW v2 AS SELECT _id FROM items`, `DROP VIEW v_items`} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var def string
+	if err := tx.QueryRow(`SELECT pg_get_viewdef('v2')`).Scan(&def); err != nil || def != " SELECT _id\n   FROM items;" {
+		t.Fatalf("staged view definition %q: %v", def, err)
 	}
 	if _, err := tx.Exec(`DROP INDEX idx_score ON items`); err != nil {
 		t.Fatalf("drop_index inside tx: %v", err)
@@ -998,6 +1007,13 @@ func TestSQLDialect_TxFailClosed(t *testing.T) {
 		t.Fatalf("release savepoint: %v", err)
 	}
 
+	if err := tx.QueryRow(`SELECT pg_get_viewdef('v_items')`).Scan(&def); err != nil || def != " SELECT _id,\n    name\n   FROM items;" {
+		t.Fatalf("restored view definition %q: %v", def, err)
+	}
+	var nViews int
+	if err := tx.QueryRow(`SELECT count(*) FROM pg_class WHERE relname='v2'`).Scan(&nViews); err != nil || nViews != 0 {
+		t.Fatalf("rolled-back view count %d: %v", nViews, err)
+	}
 	// Pure literal SELECT (zero table reads) is safe and supported inside a transaction.
 	var litVal int64
 	if err := tx.QueryRow(`SELECT 1 + 2`).Scan(&litVal); err != nil || litVal != 3 {

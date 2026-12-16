@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type txDDLOpKind uint8
@@ -20,6 +20,8 @@ type txDDLOpKind uint8
 const (
 	txDDLOpCreateIndex txDDLOpKind = iota + 1
 	txDDLOpDropIndex
+	txDDLOpCreateView
+	txDDLOpDropView
 )
 
 type txDDLOp struct {
@@ -641,6 +643,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
+		SQLIntegerBits:   sqlIntegerBits(colDef.TypeName),
 		GeneratedExpr:    colDef.GeneratedExpr,
 	}
 	newSchema := &collections.RowSchema{
@@ -956,6 +959,8 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if act.Using == nil && mc.rowType != colPlan.def.Type && !alterCanImplicitCast(colPlan.def.Type, mc.rowType) {
 				return nil, fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", colPlan.def.Name, act.TypeName)
 			}
+			// Width can change without changing the physical int64 encoding.
+			colPlan.def.SQLIntegerBits = sqlIntegerBits(act.TypeName)
 			if mc.rowType != colPlan.def.Type || act.Using != nil {
 				colPlan.retyped = true
 				colPlan.def.Type = mc.rowType
@@ -1309,6 +1314,13 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	defer unlockBarrier()
 
 	stagedList := tx.StagedDDLCollections()
+	releaseNames, err := lockRelationCreates(ctx, mgr, stagedList, ddlOps)
+	if err != nil {
+		cleanupRolledBackSerialSequences(mgr, tx)
+		_ = tx.Abort()
+		return err
+	}
+	defer releaseNames()
 
 	// Pre-flight validation before mutating CollectionManager:
 	// 1. Validate MVCC conflicts on non-DDL touched collections.
@@ -1326,7 +1338,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				_ = tx.Abort()
 				return eErr
 			}
-			if exists {
+			if exists && st.Name != reservedViewsCollection {
 				cleanupRolledBackSerialSequences(mgr, tx)
 				_ = tx.Abort()
 				return fmt.Errorf("treedb/sql: table %q already exists", st.Name)
@@ -1426,14 +1438,18 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			runUndo()
 			return cErr
 		}
-		if existed {
+		if existed && st.Name != reservedViewsCollection {
 			runUndo()
 			return fmt.Errorf("treedb/sql: table %q already exists", st.Name)
 		}
 		tblName := st.Name
-		undoFns = append(undoFns, func() {
-			_, _ = mgr.DropCollection(tblName)
-		})
+		// A second transaction can adopt this shared container immediately.
+		// Rollback discards only our staged view rows, never another writer's.
+		if tblName != reservedViewsCollection {
+			undoFns = append(undoFns, func() {
+				_, _ = mgr.DropCollection(tblName)
+			})
+		}
 		if tempTables[tblName] {
 			token := nextTempOwnerSeq.Add(1)
 			key := makeTableLockKey(mgr, tblName)
@@ -1500,6 +1516,9 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		runUndo()
 		return err
 	}
+
+	// Index DDL acquires its own table locks.
+	releaseNames()
 
 	// Phase 4 succeeded: always clean up backup collections and register
 	// committed temp table ownership even if Phase 5 or Phase 6 fails.
@@ -1697,4 +1716,81 @@ func stageAndSwapTxTable(
 		}
 	}
 	return backupName, nil
+}
+
+// A view is a document, a table is a collection. Their normal MVCC checks
+// cannot detect a conflict between the two. Take the same name locks used
+// by autocommit CREATE, in stable order after the DDL barrier. Check the
+// live namespace under lock and hold through publication. txDDLOps already
+// tracks savepoint rollback, including DROP followed by a new CREATE.
+func lockRelationCreates(ctx context.Context, mgr *collections.CollectionManager, staged []collections.TxnStagedDDLState, ops []txDDLOp) (func(), error) {
+	views := make(map[string]bool)
+	tables := make(map[string]bool)
+	var names []string
+	for _, op := range ops {
+		if op.kind == txDDLOpCreateView || op.kind == txDDLOpDropView {
+			views[op.table] = op.kind == txDDLOpCreateView
+		}
+	}
+	for name, create := range views {
+		if create {
+			names = append(names, name)
+		}
+	}
+	for _, st := range staged {
+		if isReservedInternalCollection(st.Name) {
+			continue
+		}
+		if st.StagedDropped {
+			tables[st.Name] = false
+		} else if st.StagedCreated {
+			tables[st.Name] = true
+			names = append(names, st.Name)
+		}
+	}
+	// Physical table DDL and view documents publish separately. Reject a
+	// relation-kind swap rather than expose both objects during commit.
+	for name, tableCreated := range tables {
+		if viewCreated, ok := views[name]; ok && tableCreated != viewCreated {
+			return nil, schemaErr("0A000", "cannot replace table and view %q in one transaction", name)
+		}
+	}
+	slices.Sort(names)
+	var locks []func()
+	release := func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i]()
+		}
+		locks = nil
+	}
+	for _, name := range slices.Compact(names) {
+		unlock, err := acquireTableWriteLock(ctx, mgr, name)
+		if err != nil {
+			release()
+			return nil, err
+		}
+		locks = append(locks, unlock)
+		var taken bool
+		if views[name] {
+			var staged bool
+			taken, staged = tables[name]
+			if !staged {
+				taken, err = tableExists(mgr, name)
+			}
+		} else if _, dropped := views[name]; !dropped {
+			var rec []byte
+			// Do not consult the transaction snapshot for the competing name.
+			rec, err = readViewRecord(nil, mgr, name)
+			taken = len(rec) > 0
+		}
+		if err != nil {
+			release()
+			return nil, err
+		}
+		if taken {
+			release()
+			return nil, schemaErr("42P07", "relation %q already exists", name)
+		}
+	}
+	return release, nil
 }

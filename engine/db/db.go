@@ -904,10 +904,11 @@ type valueLogRewriteLiveBytesKey struct {
 
 type valueLogRewriteLiveBytesCache struct {
 	key valueLogRewriteLiveBytesKey
-	// liveByID is published by clone-and-replace and treated as immutable after
-	// publication, so readers may snapshot the map header under RLock and clone
-	// after unlocking without racing a writer mutating the same map.
-	liveByID map[uint32]int64
+	// liveByID and segmentsByRoot are published by clone-and-replace and treated
+	// as immutable after publication, so readers may snapshot the map headers
+	// under RLock without racing a writer mutating the same maps.
+	liveByID       map[uint32]int64
+	segmentsByRoot map[uint64]map[uint32]struct{}
 }
 
 type treeReachabilityCacheKey struct {
@@ -3243,6 +3244,17 @@ func (db *DB) ShareValueLogGroupedFrameCacheBudget(dst *valuelog.Manager) {
 		return
 	}
 	dst.ShareGroupedFrameCacheBudget(db.valueLogManager)
+}
+
+// ShareValueLogReadHandles attaches dst to this DB's value-log manager shared
+// read-only handle pool so layered readers (such as caching.DB.valueLogReader)
+// reuse a single OS file descriptor per physical segment instead of opening
+// duplicate O_RDONLY descriptors.
+func (db *DB) ShareValueLogReadHandles(dst *valuelog.Manager) {
+	if db == nil || dst == nil || db.valueLogManager == nil {
+		return
+	}
+	dst.ShareReadHandles(db.valueLogManager)
 }
 
 func resolveInlineThresholdAndAdaptive(opts Options) (*adaptive.Controller, int) {

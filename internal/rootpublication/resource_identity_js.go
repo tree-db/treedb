@@ -15,6 +15,7 @@ import (
 
 func stableRelativeNamespaceSupported() bool            { return browserfs.Mounted() }
 func stableNamespaceCreationPersistsThroughChild() bool { return false }
+func canShareReadOnlyPinnedFile() bool                  { return false }
 
 func openStableParent(path string) (*os.File, error) { return openStableParentNamed(path, path) }
 func openStableParentNamed(path, diagnostic string) (*os.File, error) {

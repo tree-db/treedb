@@ -15,6 +15,12 @@ import (
 
 func stableRelativeNamespaceSupported() bool { return true }
 
+// canShareReadOnlyPinnedFile reports whether StableResourceToken can retain a
+// caller-supplied ref-counted read-only *os.File instead of duplicating a new
+// OS file descriptor. On Unix, duplicateStableSyncFile does not reopen for
+// write (fsync works on O_RDONLY descriptors).
+func canShareReadOnlyPinnedFile() bool { return true }
+
 // Unix persists a newly-created directory entry through the retained parent
 // directory. The child file itself is not a substitute for that namespace
 // sync.

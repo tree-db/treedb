@@ -57,6 +57,7 @@ jobs:
           go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset smoke
           go test -trimpath -short -count=1 ./internal/crc
           go test -trimpath -short -count=1 ./internal/rootpublication ./internal/powerlossoracle ./internal/proofs/...
+          go test -trimpath -short -count=1 ./engine/kv -run '^TestBgStorageMaintainLean'
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
@@ -186,6 +187,7 @@ jobs:
           export TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle"
           go test -trimpath -race -count=1 -v ./internal/proofs/...
           go test -trimpath -race -count=1 -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
+          go test -trimpath -race -count=1 -v ./engine/kv -run '^TestBgStorageMaintainLean'
           go test -trimpath -race -count=1 -v ./internal/rootpublication
           go test -trimpath -race -count=1 -v ./internal/pager -run '^TestSwizzleLean'
           go test -trimpath -race -count=1 -v ./internal/tree -run '^TestSwizzleLean'
@@ -194,6 +196,44 @@ jobs:
           trap 'rm -rf "$PL_EVIDENCE"' EXIT
           CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
           TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -race -count=1 -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestPowerLossContinuousWitnessesMatchLeanCrashOracle|TestLeanCrashOracleMutationControls)$'
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  storage-maintenance-and-budgets:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Storage Maintenance & Resource Budgets (-race)
+        run: |
+          umask 0022
+          go test -trimpath -race -count=1 ./engine/db -run '^Test(MaintenanceBudget|CompactStorage|MaintenanceReachability|LeafGenerationSubtreeStatsCacheBounded)'
+          go test -trimpath -race -count=1 ./engine/kv -run '^Test(BackgroundStorageCompaction|BgStorageMaintain|CompactStorage)'
+          go test -trimpath -race -count=1 ./internal/valuelog -run '^Test(ValuelogBudget|SealedLazyMmap|ReadUnsafeToWithWindow|ManagerReadUnsafeAppendBatch|ReadUnsafeAppendBatch)'
+          go test -trimpath -race -count=1 ./collections -run '^Test(CollectionsBudget|InspectTextV2RootContext_HonorsCancellation|CollectionManagerAutoRegistersStorageMaintenanceHook|HasActionableCollectionMaintenanceDebt|CollectionManager_E2E_OpenBackendWithCachedLeafLog)'
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4

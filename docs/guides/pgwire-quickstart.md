@@ -133,6 +133,54 @@ func main() {
   reports `(committed N rows in earlier batches)` so clients can reconcile the
   accepted prefix.
 
+## Transaction isolation
+
+pgwire defaults to `READ COMMITTED`. Each statement sees newly committed rows.
+TreeDB Embedded SQL keeps its repeatable-read default. Use
+`BEGIN ISOLATION LEVEL REPEATABLE READ` for a stable snapshot or request
+`SERIALIZABLE` explicitly. `READ UNCOMMITTED` has read-committed visibility.
+
+Use `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE`
+or `SET default_transaction_isolation = 'serializable'` to change subsequent
+transactions. `RESET default_transaction_isolation` restores the pgwire default.
+`SHOW transaction_isolation` reports the current level. Change it with
+`SET TRANSACTION` before the first query. `AND CHAIN` keeps that level.
+`SAVEPOINT`, `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` are supported.
+Rolling back to a savepoint also restores the previous isolation default.
+Session defaults remain provisional until the simple Query succeeds, the
+extended cycle reaches Sync, or the client commits. A simple Query sent
+before Sync finishes the pending cycle. An error discards pending changes,
+including a SET issued before the first write. An internal storage retry
+keeps the setting until the cycle ends. Outside a transaction, `DISCARD ALL` restores
+the read-committed default for the next borrower of the connection.
+
+## Prepared primary-key ranges
+
+An eligible prepared SELECT can stream rows directly when Execute has
+`maxRows = 0`, the connection uses the default search path and there is
+no explicit or implicit transaction. A suspended portal uses the ordinary
+cursor path. The server checks the projected columns before emitting rows.
+On an encoding, cancellation or write error it stops that stream. A client
+may have received a prefix. The server never reruns a partially emitted
+range through another plan. A transport failure ends the connection.
+
+The encoder batches complete DataRow frames and flushes at 24 KiB. A
+single row can exceed that size. After flushing, the connection discards
+scratch buffers larger than 1 MiB. The SQL reader reuses one value slice
+sized to the projected column count for the duration of the scan.
+
+Run from the repository root on the assigned benchmark host.
+
+```sh
+go test ./protocol/pgwire -run 'TestPGWire(Range|_ExtendedBinaryPointAndRange)' -count=1
+go test ./protocol/pgwire -run '^$' -bench '^BenchmarkPGWire_Secondary$/Binary/(RangeGuard|Range128|PointGuard|Covered|Payload)/Clients' -benchtime 22000x -benchmem -count=6
+```
+
+Use identical benchmark sources for both builds. The binary client reads
+frames into reusable storage. Allocations include client and server work.
+RangeGuard reads eight rows and Range128 reads 128 rows. Compare the
+one-client and four-client distributions separately.
+
 ## Fail-Closed Boundaries & Non-Goals
 
 - **No client authentication or transport encryption**: the server does not
@@ -144,6 +192,59 @@ func main() {
   behind an authenticated TLS-terminating proxy; **do not expose the listener
   directly to an untrusted network**.
 - `COPY ... TO STDOUT` and `FORMAT csv` fail closed with SQLSTATE `0A000`.
-- Savepoints (`ROLLBACK TO SAVEPOINT`) fail closed with SQLSTATE `0A000`.
+- SQL GRANT statements do not provide a client authentication boundary.
 - Full `pg_catalog` and `information_schema` emulation is out of scope.
 - Incoming frames exceeding `-max-frame-bytes` fail closed with SQLSTATE `08P01`.
+
+## Inspecting ordinary views
+
+Use the active search path or supply a schema-qualified name. The OID
+form uses this session's current catalog. Avoid saving OIDs across DDL.
+
+```sql
+CREATE VIEW example AS SELECT 1 AS n;
+SELECT pg_get_viewdef('example'::text, true);
+SELECT pg_get_viewdef(oid) FROM pg_catalog.pg_class
+ WHERE relkind = 'v' AND relname = 'example';
+```
+
+Both statements return ` SELECT 1 AS n;`. Missing names yield SQLSTATE
+`42P01`. NULL, unknown numeric OIDs and ordinary tables yield NULL.
+CREATE, CREATE OR REPLACE and DROP VIEW participate in transactions and
+savepoints. Both pg_class and pg_get_viewdef see staged tables and views.
+COMMIT rejects exchanging a table and view of the same name in one
+transaction (0A000). The two kinds use separate publication paths.
+New views store a synthetic OID. Replacement preserves it, while dropping
+and recreating a view generates a fresh identity. Old records without this
+field use the legacy name-based identifier.
+
+The initial formatter supports simple projections, constants, a stored
+table with declared columns for `*`, and simple comparison filters.
+Pretty mode omits the outer parentheses around a comparison. Formatting
+uses the saved search path and respects quoted names containing dots.
+New simple views retain the resolved source key, including explicit
+`public` references under a nondefault search path. A declared table's
+star projection is fixed at creation for reads and updatable view writes.
+An unmatched wildcard qualifier raises 42P01. New row schemas retain
+declared smallint and integer widths for catalog metadata. Older schemas
+fall back to their physical type. ALTER COLUMN TYPE refreshes the declared
+width even when the physical storage stays the same. TreeDB permits
+a type change on a column referenced by a view and reports the new
+type. PostgreSQL 17 rejects that change with 0A000 until the dependent
+view is dropped. Transactional UPDATE
+and DELETE predicates that read the catalog buffer the scan before
+evaluation. Input and output share the query memory limit.
+Transactional queries that require
+the extended executor reject row locking with 0A000. TreeDB view
+execution and catalog metadata also include the implicit `_id` column.
+The formatter lists only declared columns for a star. Comparison
+operands keep NULL and quoted constants untyped so the other operand
+determines their type. The output can differ from PostgreSQL's explicit
+casts when TreeDB has discarded the original integer width.
+It does not reconstruct a PostgreSQL parse tree or preserve the original
+whitespace. Joins, grouping, ordering, complex expressions and OID wrap
+widths are outside this subset and return `0A000`. The text plus integer
+overload does not exist and returns `42883`.
+
+Run `go test ./protocol/pgwire -run ViewDefinition -count=1` from the
+repository root to check the PostgreSQL 17 fixtures and reopen behavior.

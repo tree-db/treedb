@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/buger/jsonparser"
 	"github.com/tree-db/compress/gzip"
@@ -54,7 +55,172 @@ const (
 	defaultIngestFilesMaxLineBytes     = 16 << 20 // 16 MiB
 	defaultIngestFilesReadBufBytes     = 256 << 10
 	defaultIngestFilesPreparedMaxOwned = 512 << 20 // 512 MiB
+	defaultIngestLineChunkBytes        = 4 << 20   // 4 MiB line-aligned chunk size
+	defaultIngestLiveByteBudget        = 256 << 20 // 256 MiB ingest-wide live batch byte budget floor
+	ingestLineMaxConcurrentFeeders     = 8
+	ingestLineMaxWorkChDepth           = 32
+	ingestDocArenaSize                 = 2 << 20 // 2 MiB contiguous JSON slab per worker
+	ingestIDArenaSize                  = 64 << 10
 )
+
+// Test hooks for deterministic line-chunk splitting and ingest byte budget verification.
+var (
+	ingestLineChunkBytesOverride   atomic.Int64
+	ingestLineTestChunksDispatched atomic.Int64
+	ingestLineTestCarrySplits      atomic.Int64
+	ingestByteBudgetOverride       atomic.Int64
+	ingestByteBudgetTestPeakBytes  atomic.Int64
+)
+
+// ingestByteBudget bounds total live document/batch bytes buffered across all
+// workers, commitCh, and committer coalescing buffers, independent of Workers.
+// Workers only call blocking acquire when holding 0 unflushed bytes (flushing
+// early if tryAcquire fails on a non-empty batch), guaranteeing deadlock freedom.
+type ingestByteBudget struct {
+	mu    sync.Mutex
+	cond      *sync.Cond
+	limit     int64
+	used      int64
+	peak      int64
+	dead      bool
+	flushHint chan struct{}
+}
+
+func newIngestByteBudget(limit int64) *ingestByteBudget {
+	if limit <= 0 {
+		limit = defaultIngestLiveByteBudget
+	}
+	b := &ingestByteBudget{
+		limit:     limit,
+		flushHint: make(chan struct{}, 1),
+	}
+	b.cond = sync.NewCond(&b.mu)
+	return b
+}
+
+func (b *ingestByteBudget) tryAcquire(n int64) bool {
+	if b == nil || n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dead {
+		return false
+	}
+	if b.used+n <= b.limit || b.used == 0 {
+		b.used += n
+		if b.used > b.peak {
+			b.peak = b.used
+		}
+		return true
+	}
+	return false
+}
+
+func (b *ingestByteBudget) acquire(ctx context.Context, n int64) error {
+	if b == nil || n <= 0 {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for !b.dead && b.used > 0 && b.used+n > b.limit {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		select {
+		case b.flushHint <- struct{}{}:
+		default:
+		}
+		b.cond.Wait()
+	}
+	if b.dead || ctx.Err() != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+	b.used += n
+	if b.used > b.peak {
+		b.peak = b.used
+	}
+	return nil
+}
+
+func (b *ingestByteBudget) release(n int64) {
+	if b == nil || n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	if b.used < 0 {
+		b.used = 0
+	}
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *ingestByteBudget) close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.dead = true
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *ingestByteBudget) peakBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	p := b.peak
+	b.mu.Unlock()
+	return p
+}
+
+var ingestLineChunkPool sync.Pool
+
+func acquireIngestLineChunkBuf(minCap int) []byte {
+	if p := ingestLineChunkPool.Get(); p != nil {
+		bp := p.(*[]byte)
+		buf := *bp
+		if cap(buf) >= minCap {
+			return buf[:cap(buf)]
+		}
+	}
+	return make([]byte, minCap)
+}
+
+func releaseIngestLineChunkBuf(buf []byte, targetSize int) {
+	if cap(buf) < targetSize || cap(buf) > targetSize*2 {
+		return
+	}
+	b := buf[:cap(buf)]
+	ingestLineChunkPool.Put(&b)
+}
+
+type ingestLineFileState struct {
+	path      string
+	format    IngestFilesFormat
+	docCols   []string
+	tsvPlan   *ingestTSVPlan
+	remaining atomic.Int64
+	hadErr    atomic.Bool
+}
+
+type ingestLineChunk struct {
+	file      *ingestLineFileState
+	buf       []byte
+	data      []byte
+	startLine int64
+	targetCap int
+}
+
+type ingestWorkItem struct {
+	task      ingestTask
+	lineChunk *ingestLineChunk
+}
 
 var (
 	ingestFilesIDNeedle            = []byte(`"_id"`)
@@ -304,6 +470,7 @@ type ingestCommitBatch struct {
 	bootstrapRowTemplate bool
 	templateEnc          *TemplateV1Encoder
 	bytes                int64
+	budgetBytes          int64
 }
 
 type ingestCountingReader struct {
@@ -418,6 +585,29 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	budgetLimit := ingestByteBudgetOverride.Load()
+	if budgetLimit <= 0 {
+		budgetLimit = normOpts.TargetBatchBytes * 4
+		if budgetLimit < defaultIngestLiveByteBudget {
+			budgetLimit = defaultIngestLiveByteBudget
+		}
+	}
+	budget := newIngestByteBudget(budgetLimit)
+	stopBudgetWatch := context.AfterFunc(workerCtx, budget.close)
+	defer func() {
+		stopBudgetWatch()
+		budget.close()
+		ingestByteBudgetTestPeakBytes.Store(budget.peakBytes())
+	}()
+	// Cap committer coalescing below budgetLimit/4 so coalesced pending batches
+	// can never saturate the ingest-wide byte budget and starve workers waiting
+	// to acquire budget. In production budgetLimit >= TargetBatchBytes*4, so
+	// coalesceTargetBytes == normOpts.TargetBatchBytes.
+	coalesceTargetBytes := normOpts.TargetBatchBytes
+	if maxCoalesce := budgetLimit / 4; maxCoalesce > 0 && coalesceTargetBytes > maxCoalesce {
+		coalesceTargetBytes = maxCoalesce
+	}
+
 	var (
 		firstErrOnce sync.Once
 		firstErr     error
@@ -441,9 +631,10 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	)
 
 	var (
-		taskCh            chan ingestTask
+		workCh            chan ingestWorkItem
 		workerCount       int
 		feederWG          sync.WaitGroup
+		workChClosed      chan struct{}
 		parquetRegistry   *ingestParquetOpenRegistry
 		activeBeforeClose = -1
 	)
@@ -466,7 +657,58 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		}
 	}()
 
-	if !hasParquet {
+	if !hasParquet && normOpts.Workers > 1 && len(files) < normOpts.Workers {
+		// Within-file parallel line-chunked ingest: fan out line-aligned byte
+		// chunks across all normOpts.Workers cores so single-file or few-file
+		// bulk loads (.tsv, .tsv.gz, .jsonl, .ndjson, .ndjson.gz, .json.gz)
+		// parallelize parsing, schema validation, and columnar batch building.
+		workerCount = normOpts.Workers
+		workChCap := workerCount * 2
+		if workChCap > ingestLineMaxWorkChDepth {
+			workChCap = ingestLineMaxWorkChDepth
+		}
+		if workChCap < 4 {
+			workChCap = 4
+		}
+		workCh = make(chan ingestWorkItem, workChCap)
+		feederCount := len(files)
+		if feederCount > ingestLineMaxConcurrentFeeders {
+			feederCount = ingestLineMaxConcurrentFeeders
+		}
+		var nextFileIdx atomic.Int64
+		for fi := 0; fi < feederCount; fi++ {
+			feederWG.Add(1)
+			go func() {
+				defer feederWG.Done()
+				for {
+					if workerCtx.Err() != nil {
+						return
+					}
+					idx := int(nextFileIdx.Add(1) - 1)
+					if idx >= len(files) {
+						return
+					}
+					feedIngestLineFileChunks(
+						workerCtx,
+						files[idx],
+						meta,
+						schema,
+						normOpts,
+						workCh,
+						&bytesRead,
+						&filesProcessed,
+						recordErr,
+					)
+				}
+			}()
+		}
+		workChClosed = make(chan struct{})
+		go func() {
+			feederWG.Wait()
+			close(workCh)
+			close(workChClosed)
+		}()
+	} else if !hasParquet {
 		workerCount = normOpts.Workers
 		if workerCount > len(files) {
 			workerCount = len(files)
@@ -474,11 +716,11 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		if workerCount < 1 {
 			workerCount = 1
 		}
-		taskCh = make(chan ingestTask, len(files))
+		workCh = make(chan ingestWorkItem, len(files))
 		for _, f := range files {
-			taskCh <- ingestTask{path: f}
+			workCh <- ingestWorkItem{task: ingestTask{path: f}}
 		}
-		close(taskCh)
+		close(workCh)
 	} else if len(files) <= ingestParquetMaxOpenFiles {
 		tasks := make([]ingestTask, 0, len(files))
 		for _, f := range files {
@@ -543,29 +785,29 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		if workerCount < 1 {
 			workerCount = 1
 		}
-		taskCh = make(chan ingestTask, len(tasks))
+		workCh = make(chan ingestWorkItem, len(tasks))
 		for _, t := range tasks {
-			taskCh <- t
+			workCh <- ingestWorkItem{task: t}
 		}
-		close(taskCh)
+		close(workCh)
 	} else {
 		workerCount = normOpts.Workers
 		if workerCount < 1 {
 			workerCount = 1
 		}
-		taskCh = make(chan ingestTask, workerCount*2)
+		workCh = make(chan ingestWorkItem, workerCount*2)
 		openSem := make(chan struct{}, ingestParquetMaxOpenFiles)
 		feederWG.Add(1)
 		go func() {
 			defer feederWG.Done()
-			defer close(taskCh)
+			defer close(workCh)
 			for _, f := range files {
 				if workerCtx.Err() != nil {
 					return
 				}
 				if fmtKind, _ := detectIngestFileFormat(f, normOpts.Format); fmtKind != IngestFilesFormatParquet {
 					select {
-					case taskCh <- ingestTask{path: f}:
+					case workCh <- ingestWorkItem{task: ingestTask{path: f}}:
 					case <-workerCtx.Done():
 						return
 					}
@@ -608,7 +850,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				parquetRegistry.add(fs)
 				for rgIdx := 0; rgIdx < numRG; rgIdx++ {
 					select {
-					case taskCh <- ingestTask{parquetFile: fs, rowGroupIdx: rgIdx}:
+					case workCh <- ingestWorkItem{task: ingestTask{parquetFile: fs, rowGroupIdx: rgIdx}}:
 					case <-workerCtx.Done():
 						return
 					}
@@ -718,16 +960,33 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		defer commitWG.Done()
 		defer signalRowBootstrapDone()
 		var (
-			pendingRawIDs        [][]byte
-			pendingRawDocs       [][]byte
-			pendingRawBytes      int64
-			pendingRowIDs        [][]byte
-			pendingRows          [][]RowValue
-			pendingRowBytes      int64
-			pendingPrebuilt      []*ingestPrebuiltRowSchemaBatch
-			pendingPrebuiltRows  int
-			pendingPrebuiltBytes int64
+			pendingRawIDs         [][]byte
+			pendingRawDocs        [][]byte
+			pendingRawBytes       int64
+			pendingRawBudget      int64
+			pendingRowIDs         [][]byte
+			pendingRows           [][]RowValue
+			pendingRowBytes       int64
+			pendingRowBudget      int64
+			pendingPrebuilt       []*ingestPrebuiltRowSchemaBatch
+			pendingPrebuiltRows   int
+			pendingPrebuiltBytes  int64
+			pendingPrebuiltBudget int64
 		)
+		defer func() {
+			if pendingRawBudget > 0 {
+				budget.release(pendingRawBudget)
+				pendingRawBudget = 0
+			}
+			if pendingRowBudget > 0 {
+				budget.release(pendingRowBudget)
+				pendingRowBudget = 0
+			}
+			if pendingPrebuiltBudget > 0 {
+				budget.release(pendingPrebuiltBudget)
+				pendingPrebuiltBudget = 0
+			}
+		}()
 
 		flushPendingRaw := func() error {
 			if len(pendingRawDocs) == 0 {
@@ -743,6 +1002,10 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			pendingRawIDs = nil
 			pendingRawDocs = nil
 			pendingRawBytes = 0
+			if pendingRawBudget > 0 {
+				budget.release(pendingRawBudget)
+				pendingRawBudget = 0
+			}
 			return nil
 		}
 
@@ -760,6 +1023,10 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			pendingRowIDs = nil
 			pendingRows = nil
 			pendingRowBytes = 0
+			if pendingRowBudget > 0 {
+				budget.release(pendingRowBudget)
+				pendingRowBudget = 0
+			}
 			return nil
 		}
 
@@ -774,13 +1041,24 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			pendingPrebuilt = nil
 			pendingPrebuiltRows = 0
 			pendingPrebuiltBytes = 0
+			releasedBudget := pendingPrebuiltBudget
+			pendingPrebuiltBudget = 0
 			if err != nil {
+				if releasedBudget > 0 {
+					budget.release(releasedBudget)
+				}
 				return err
 			}
 			if merged == nil || len(merged.ids) == 0 {
+				if releasedBudget > 0 {
+					budget.release(releasedBudget)
+				}
 				return nil
 			}
 			_, fellBack, err := c.commitPrebuiltRowSchemaBatch(workerCtx, merged)
+			if releasedBudget > 0 {
+				budget.release(releasedBudget)
+			}
 			if fellBack {
 				rowPrebuildIneligible.Store(true)
 			}
@@ -791,7 +1069,48 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			return nil
 		}
 
-		for batch := range commitCh {
+		flushAllPending := func() {
+			if workerCtx.Err() != nil {
+				return
+			}
+			if err := flushPendingRaw(); err != nil {
+				recordErr(err)
+			}
+			if err := flushPendingPrebuilt(); err != nil {
+				recordErr(err)
+			}
+			if err := flushPendingRows(); err != nil {
+				recordErr(err)
+			}
+		}
+
+		for {
+			var (
+				batch ingestCommitBatch
+				ok    bool
+			)
+			if len(pendingRawDocs) > 0 || len(pendingRows) > 0 || len(pendingPrebuilt) > 0 {
+				select {
+				case batch, ok = <-commitCh:
+					if !ok {
+						goto commitLoopDone
+					}
+				case <-budget.flushHint:
+					flushAllPending()
+					continue
+				case <-workerCtx.Done():
+					// Drain remaining commitCh items below so senders unblock.
+					batch, ok = <-commitCh
+					if !ok {
+						goto commitLoopDone
+					}
+				}
+			} else {
+				batch, ok = <-commitCh
+				if !ok {
+					goto commitLoopDone
+				}
+			}
 			if workerCtx.Err() != nil {
 				if batch.prepared != nil {
 					batch.prepared.Abandon()
@@ -799,6 +1118,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				if batch.prebuilt != nil {
 					batch.prebuilt.release()
 				}
+				budget.release(batch.budgetBytes)
 				continue
 			}
 
@@ -806,10 +1126,12 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			case ingestBatchPrebuiltColumn:
 				if err := flushPendingRaw(); err != nil {
 					batch.prebuilt.release()
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
 				nInserted, receipt, err := c.commitIngestPrebuiltColumnBatch(workerCtx, batch.prebuilt, releaseFn)
+				budget.release(batch.budgetBytes)
 				if err != nil {
 					recordErr(err)
 					continue
@@ -822,10 +1144,12 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			case ingestBatchPrepared:
 				if err := flushPendingRaw(); err != nil {
 					batch.prepared.Abandon()
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
 				resIDs, receipt, err := batch.prepared.CommitWithSealReceipt()
+				budget.release(batch.budgetBytes)
 				if err != nil {
 					batch.prepared.Abandon()
 					recordErr(err)
@@ -836,34 +1160,38 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 
 			case ingestBatchTemplateV1:
 				if err := flushPendingRaw(); err != nil {
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
+				var commitErr error
 				if c.RLSEnabled() {
-					if _, err := c.InsertBatchContext(workerCtx, batch.ids, batch.docs); err != nil {
-						recordErr(err)
-						continue
-					}
+					_, commitErr = c.InsertBatchContext(workerCtx, batch.ids, batch.docs)
 				} else {
-					if _, err := c.InsertBatchWithTemplateV1Encoder(batch.ids, batch.docs, batch.templateEnc); err != nil {
-						recordErr(err)
-						continue
-					}
+					_, commitErr = c.InsertBatchWithTemplateV1Encoder(batch.ids, batch.docs, batch.templateEnc)
+				}
+				budget.release(batch.budgetBytes)
+				if commitErr != nil {
+					recordErr(commitErr)
+					continue
 				}
 				rowsInserted.Add(int64(len(batch.docs)))
 
 			case ingestBatchRawDoc:
 				// Coalesce small raw batches across workers to avoid tiny commits.
-				if len(pendingRawDocs) == 0 && (len(batch.docs) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
-					if _, err := c.InsertBatchContext(workerCtx, batch.ids, batch.docs); err != nil {
-						recordErr(err)
+				if len(pendingRawDocs) == 0 && (len(batch.docs) >= normOpts.BatchSize || batch.bytes >= coalesceTargetBytes) {
+					_, commitErr := c.InsertBatchContext(workerCtx, batch.ids, batch.docs)
+					budget.release(batch.budgetBytes)
+					if commitErr != nil {
+						recordErr(commitErr)
 						continue
 					}
 					rowsInserted.Add(int64(len(batch.docs)))
 					continue
 				}
-				if len(pendingRawDocs) > 0 && (len(pendingRawDocs)+len(batch.docs) > normOpts.BatchSize || pendingRawBytes+batch.bytes > normOpts.TargetBatchBytes) {
+				if len(pendingRawDocs) > 0 && (len(pendingRawDocs)+len(batch.docs) > normOpts.BatchSize || pendingRawBytes+batch.bytes > coalesceTargetBytes) {
 					if err := flushPendingRaw(); err != nil {
+						budget.release(batch.budgetBytes)
 						recordErr(err)
 						continue
 					}
@@ -871,7 +1199,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				pendingRawIDs = append(pendingRawIDs, batch.ids...)
 				pendingRawDocs = append(pendingRawDocs, batch.docs...)
 				pendingRawBytes += batch.bytes
-				if len(pendingRawDocs) >= normOpts.BatchSize || pendingRawBytes >= normOpts.TargetBatchBytes {
+				pendingRawBudget += batch.budgetBytes
+				if len(pendingRawDocs) >= normOpts.BatchSize || pendingRawBytes >= coalesceTargetBytes {
 					if err := flushPendingRaw(); err != nil {
 						recordErr(err)
 						continue
@@ -880,15 +1209,18 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 
 			case ingestBatchPrebuiltRowSchema:
 				if err := flushPendingRows(); err != nil {
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
 				pb := batch.prebuiltRow
 				if pb == nil || len(pb.ids) == 0 {
+					budget.release(batch.budgetBytes)
 					continue
 				}
-				if len(pendingPrebuilt) == 0 && (len(pb.ids) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
+				if len(pendingPrebuilt) == 0 && (len(pb.ids) >= normOpts.BatchSize || batch.bytes >= coalesceTargetBytes) {
 					_, fellBack, err := c.commitPrebuiltRowSchemaBatch(workerCtx, pb)
+					budget.release(batch.budgetBytes)
 					if fellBack {
 						rowPrebuildIneligible.Store(true)
 					}
@@ -903,8 +1235,9 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					(pendingPrebuilt[0].templateID != pb.templateID ||
 						!sameCollectionMeta(pendingPrebuilt[0].meta, pb.meta) ||
 						pendingPrebuiltRows+len(pb.ids) > normOpts.BatchSize ||
-						pendingPrebuiltBytes+batch.bytes > normOpts.TargetBatchBytes) {
+						pendingPrebuiltBytes+batch.bytes > coalesceTargetBytes) {
 					if err := flushPendingPrebuilt(); err != nil {
+						budget.release(batch.budgetBytes)
 						recordErr(err)
 						continue
 					}
@@ -912,7 +1245,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				pendingPrebuilt = append(pendingPrebuilt, pb)
 				pendingPrebuiltRows += len(pb.ids)
 				pendingPrebuiltBytes += batch.bytes
-				if pendingPrebuiltRows >= normOpts.BatchSize || pendingPrebuiltBytes >= normOpts.TargetBatchBytes {
+				pendingPrebuiltBudget += batch.budgetBytes
+				if pendingPrebuiltRows >= normOpts.BatchSize || pendingPrebuiltBytes >= coalesceTargetBytes {
 					if err := flushPendingPrebuilt(); err != nil {
 						recordErr(err)
 						continue
@@ -924,17 +1258,20 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					if batch.bootstrapRowTemplate {
 						signalRowBootstrapDone()
 					}
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
 				if batch.bootstrapRowTemplate {
 					if err := flushPendingRows(); err != nil {
 						signalRowBootstrapDone()
+						budget.release(batch.budgetBytes)
 						recordErr(err)
 						continue
 					}
 					_, err := c.InsertRowBatchContext(workerCtx, batch.ids, batch.rows)
 					signalRowBootstrapDone()
+					budget.release(batch.budgetBytes)
 					if err != nil {
 						recordErr(err)
 						continue
@@ -942,16 +1279,19 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					rowsInserted.Add(int64(len(batch.rows)))
 					continue
 				}
-				if len(pendingRows) == 0 && (len(batch.rows) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
-					if _, err := c.InsertRowBatchContext(workerCtx, batch.ids, batch.rows); err != nil {
+				if len(pendingRows) == 0 && (len(batch.rows) >= normOpts.BatchSize || batch.bytes >= coalesceTargetBytes) {
+					_, err := c.InsertRowBatchContext(workerCtx, batch.ids, batch.rows)
+					budget.release(batch.budgetBytes)
+					if err != nil {
 						recordErr(err)
 						continue
 					}
 					rowsInserted.Add(int64(len(batch.rows)))
 					continue
 				}
-				if len(pendingRows) > 0 && (len(pendingRows)+len(batch.rows) > normOpts.BatchSize || pendingRowBytes+batch.bytes > normOpts.TargetBatchBytes) {
+				if len(pendingRows) > 0 && (len(pendingRows)+len(batch.rows) > normOpts.BatchSize || pendingRowBytes+batch.bytes > coalesceTargetBytes) {
 					if err := flushPendingRows(); err != nil {
+						budget.release(batch.budgetBytes)
 						recordErr(err)
 						continue
 					}
@@ -959,7 +1299,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				pendingRowIDs = append(pendingRowIDs, batch.ids...)
 				pendingRows = append(pendingRows, batch.rows...)
 				pendingRowBytes += batch.bytes
-				if len(pendingRows) >= normOpts.BatchSize || pendingRowBytes >= normOpts.TargetBatchBytes {
+				pendingRowBudget += batch.budgetBytes
+				if len(pendingRows) >= normOpts.BatchSize || pendingRowBytes >= coalesceTargetBytes {
 					if err := flushPendingRows(); err != nil {
 						recordErr(err)
 						continue
@@ -967,6 +1308,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				}
 			}
 		}
+	commitLoopDone:
 
 		if workerCtx.Err() == nil {
 			if err := flushPendingRaw(); err != nil {
@@ -1008,13 +1350,35 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				runPrefix:              runPrefix,
 				workerID:               workerID,
 				commitCh:               commitCh,
+				budget:                 budget,
 				rowsSkipped:            &rowsSkipped,
 			}
 			defer st.cleanup()
-			for task := range taskCh {
+			for item := range workCh {
 				if workerCtx.Err() != nil {
+					if item.lineChunk != nil {
+						item.lineChunk.file.hadErr.Store(true)
+						item.lineChunk.file.remaining.Add(-1)
+						releaseIngestLineChunkBuf(item.lineChunk.buf, item.lineChunk.targetCap)
+					}
 					return
 				}
+				if item.lineChunk != nil {
+					chunk := item.lineChunk
+					chunkErr := st.processLineChunk(workerCtx, chunk)
+					releaseIngestLineChunkBuf(chunk.buf, chunk.targetCap)
+					if chunkErr != nil {
+						chunk.file.hadErr.Store(true)
+						chunk.file.remaining.Add(-1)
+						recordErr(chunkErr)
+						return
+					}
+					if chunk.file.remaining.Add(-1) == 0 && !chunk.file.hadErr.Load() {
+						filesProcessed.Add(1)
+					}
+					continue
+				}
+				task := item.task
 				if task.parquetFile != nil {
 					rgErr := st.processParquetRowGroup(workerCtx, task.parquetFile, task.rowGroupIdx)
 					if rgErr != nil {
@@ -1049,6 +1413,14 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 
 	workerWG.Wait()
 	feederWG.Wait()
+	if workChClosed != nil {
+		<-workChClosed
+	}
+	for item := range workCh {
+		if item.lineChunk != nil {
+			releaseIngestLineChunkBuf(item.lineChunk.buf, item.lineChunk.targetCap)
+		}
+	}
 	if parquetRegistry != nil {
 		activeBeforeClose, _ = parquetRegistry.stats()
 	}
@@ -1100,6 +1472,9 @@ type ingestWorkerState struct {
 	workerID               uint32
 	seq                    uint64
 	commitCh               chan<- ingestCommitBatch
+	budget                 *ingestByteBudget
+	heldBudgetBytes        int64
+	heldDirectBudgetBytes  int64
 	rowsSkipped            *atomic.Int64
 
 	// Accumulated batch across file boundaries.
@@ -1120,9 +1495,26 @@ type ingestWorkerState struct {
 	batchDeclaredSlabCur []columnDeclaredValue
 	batchDeclaredSlabOff int
 	declaredInterner     *columnDeclaredStringInterner
+
+	// Contiguous per-batch arenas & reusable line-parsing scratch.
+	idArena        []byte
+	docArena       []byte
+	jsonScratch    []byte
+	rowScratch     []RowValue
+	tsvFields      []ingestTSVField
+	tsvUnescapeBuf []byte
+	tsvUTF8Buf     []byte
 }
 
 func (w *ingestWorkerState) cleanup() {
+	if w.heldBudgetBytes > 0 {
+		w.budget.release(w.heldBudgetBytes)
+		w.heldBudgetBytes = 0
+	}
+	if w.heldDirectBudgetBytes > 0 {
+		w.budget.release(w.heldDirectBudgetBytes)
+		w.heldDirectBudgetBytes = 0
+	}
 	if len(w.batchDeclaredSlabs) > 0 {
 		releaseColumnDeclaredValueSlabs(w.batchDeclaredSlabs)
 		w.batchDeclaredSlabs = nil
@@ -1134,6 +1526,23 @@ func (w *ingestWorkerState) cleanup() {
 		w.declaredInterner.release()
 		w.declaredInterner = nil
 	}
+}
+
+func (w *ingestWorkerState) resetDocBatchMode() {
+	w.batchTrustedJSON = false
+	w.batchHasDeclared = false
+	w.batchAllDeclared = false
+	w.batchOmittedDocs = false
+	w.batchDeclaredSchema = 0
+	w.batchDeclaredCfg = ColumnStoreConfig{}
+}
+
+func (w *ingestWorkerState) useStandaloneOwnedBufs() bool {
+	return w.canTryPrepared &&
+		!w.canPrebuildColumn &&
+		w.docFormat != DocumentFormatTemplateV1 &&
+		w.schema == nil &&
+		(w.preparedIneligible == nil || !w.preparedIneligible.Load())
 }
 
 func (w *ingestWorkerState) getDeclaredStringInterner() *columnDeclaredStringInterner {
@@ -1223,6 +1632,22 @@ func (w *ingestWorkerState) appendParquetDoc(
 	hasDeclared bool,
 	approxBytes int64,
 ) error {
+	if hasDeclared && len(declaredRow.Values) > 0 {
+		approxBytes += int64(len(declaredRow.Values)) * int64(unsafe.Sizeof(columnDeclaredValue{}))
+	}
+	needFlush := false
+	if w.budget != nil && approxBytes > 0 {
+		if len(w.ids) == 0 {
+			if err := w.budget.acquire(ctx, approxBytes); err != nil {
+				return err
+			}
+			w.heldBudgetBytes += approxBytes
+		} else if w.budget.tryAcquire(approxBytes) {
+			w.heldBudgetBytes += approxBytes
+		} else {
+			needFlush = true
+		}
+	}
 	w.ids = append(w.ids, id)
 	if !w.batchOmittedDocs {
 		w.docs = append(w.docs, doc)
@@ -1231,10 +1656,59 @@ func (w *ingestWorkerState) appendParquetDoc(
 		w.batchDeclaredRows = append(w.batchDeclaredRows, declaredRow)
 	}
 	w.batchBytes += approxBytes
-	if len(w.ids) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+	if needFlush || len(w.ids) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
 		return w.flush(ctx)
 	}
 	return nil
+}
+
+func (w *ingestWorkerState) allocIDBytes(n int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	if w.useStandaloneOwnedBufs() {
+		return make([]byte, n)
+	}
+	if len(w.idArena)+n > cap(w.idArena) {
+		sz := ingestIDArenaSize
+		if n > sz {
+			sz = n
+		}
+		w.idArena = make([]byte, 0, sz)
+	}
+	off := len(w.idArena)
+	w.idArena = w.idArena[:off+n]
+	return w.idArena[off : off+n : off+n]
+}
+
+func (w *ingestWorkerState) cloneIDBytes(src []byte) []byte {
+	out := w.allocIDBytes(len(src))
+	copy(out, src)
+	return out
+}
+
+func (w *ingestWorkerState) cloneDocBytes(src []byte) []byte {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if w.useStandaloneOwnedBufs() {
+		out := make([]byte, n)
+		copy(out, src)
+		return out
+	}
+	if len(w.docArena)+n > cap(w.docArena) {
+		sz := ingestDocArenaSize
+		if n > sz {
+			sz = n
+		}
+		w.docArena = make([]byte, 0, sz)
+	}
+	off := len(w.docArena)
+	w.docArena = w.docArena[:off+n]
+	out := w.docArena[off : off+n : off+n]
+	copy(out, src)
+	return out
 }
 
 func (w *ingestWorkerState) nextGeneratedID() []byte {
@@ -1243,7 +1717,7 @@ func (w *ingestWorkerState) nextGeneratedID() []byte {
 	copy(raw[0:8], w.runPrefix[:])
 	binary.BigEndian.PutUint32(raw[8:12], w.workerID)
 	binary.BigEndian.PutUint64(raw[12:20], w.seq)
-	out := make([]byte, 40)
+	out := w.allocIDBytes(40)
 	hex.Encode(out, raw[:])
 	return out
 }
@@ -1254,10 +1728,27 @@ func (w *ingestWorkerState) appendDoc(ctx context.Context, id, doc []byte) error
 			return err
 		}
 	}
+	if len(w.ids) == 0 {
+		w.resetDocBatchMode()
+	}
+	delta := int64(len(id) + len(doc))
+	needFlush := false
+	if w.budget != nil && delta > 0 {
+		if len(w.ids) == 0 {
+			if err := w.budget.acquire(ctx, delta); err != nil {
+				return err
+			}
+			w.heldBudgetBytes += delta
+		} else if w.budget.tryAcquire(delta) {
+			w.heldBudgetBytes += delta
+		} else {
+			needFlush = true
+		}
+	}
 	w.ids = append(w.ids, id)
 	w.docs = append(w.docs, doc)
-	w.batchBytes += int64(len(id) + len(doc))
-	if len(w.docs) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+	w.batchBytes += delta
+	if needFlush || len(w.docs) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
 		return w.flush(ctx)
 	}
 	return nil
@@ -1290,6 +1781,8 @@ func (w *ingestWorkerState) promoteBufferedRowsToDirectTD1D() error {
 	}
 	w.rowDirectBytes += w.batchBytes
 	w.batchBytes = 0
+	w.heldDirectBudgetBytes += w.heldBudgetBytes
+	w.heldBudgetBytes = 0
 	w.ids = nil
 	w.rows = nil
 	return nil
@@ -1301,11 +1794,15 @@ func (w *ingestWorkerState) flushDirectTD1D(ctx context.Context) error {
 	}
 	directBytes := w.rowDirectBytes
 	w.rowDirectBytes = 0
+	budgetBytes := w.heldDirectBudgetBytes
+	w.heldDirectBudgetBytes = 0
 	prebuilt, err := w.rowDirectEnc.finish()
 	if err != nil {
+		w.budget.release(budgetBytes)
 		return err
 	}
 	if prebuilt == nil || len(prebuilt.ids) == 0 {
+		w.budget.release(budgetBytes)
 		return nil
 	}
 	ingestRowSchemaTestPrebuiltBatches.Add(1)
@@ -1314,6 +1811,7 @@ func (w *ingestWorkerState) flushDirectTD1D(ctx context.Context) error {
 		kind:        ingestBatchPrebuiltRowSchema,
 		prebuiltRow: prebuilt,
 		bytes:       directBytes,
+		budgetBytes: budgetBytes,
 	})
 }
 
@@ -1322,12 +1820,26 @@ func (w *ingestWorkerState) appendRowDirectTD1D(ctx context.Context, id []byte, 
 	if tid == 0 {
 		return w.appendRow(ctx, id, row, approxBytes)
 	}
+	delta := int64(len(id)) + approxBytes
+	needFlush := false
+	if w.budget != nil && delta > 0 {
+		if w.rowDirectEnc.len() == 0 {
+			if err := w.budget.acquire(ctx, delta); err != nil {
+				return err
+			}
+			w.heldDirectBudgetBytes += delta
+		} else if w.budget.tryAcquire(delta) {
+			w.heldDirectBudgetBytes += delta
+		} else {
+			needFlush = true
+		}
+	}
 	w.rowDirectEnc.init(w.rowMetaSnapshot, w.rowCompiled, tid, w.opts.BatchSize, w.opts.TargetBatchBytes)
 	if _, err := w.rowDirectEnc.appendRow(id, row); err != nil {
 		return err
 	}
-	w.rowDirectBytes += int64(len(id)) + approxBytes
-	if w.rowDirectEnc.len() >= w.opts.BatchSize || w.rowDirectBytes >= w.opts.TargetBatchBytes {
+	w.rowDirectBytes += delta
+	if needFlush || w.rowDirectEnc.len() >= w.opts.BatchSize || w.rowDirectBytes >= w.opts.TargetBatchBytes {
 		return w.flushDirectTD1D(ctx)
 	}
 	return nil
@@ -1347,10 +1859,29 @@ func (w *ingestWorkerState) appendRow(ctx context.Context, id []byte, row []RowV
 			return err
 		}
 	}
+	if len(row) > 0 && len(w.rowScratch) > 0 && &row[0] == &w.rowScratch[0] {
+		cp := make([]RowValue, len(row))
+		copy(cp, row)
+		row = cp
+	}
+	delta := int64(len(id)) + approxBytes
+	needFlush := false
+	if w.budget != nil && delta > 0 {
+		if len(w.rows) == 0 {
+			if err := w.budget.acquire(ctx, delta); err != nil {
+				return err
+			}
+			w.heldBudgetBytes += delta
+		} else if w.budget.tryAcquire(delta) {
+			w.heldBudgetBytes += delta
+		} else {
+			needFlush = true
+		}
+	}
 	w.ids = append(w.ids, id)
 	w.rows = append(w.rows, row)
-	w.batchBytes += int64(len(id)) + approxBytes
-	if len(w.rows) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+	w.batchBytes += delta
+	if needFlush || len(w.rows) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
 		return w.flush(ctx)
 	}
 	if w.canPrebuildRowSchema &&
@@ -1370,15 +1901,19 @@ func (w *ingestWorkerState) flushRowSchemaBootstrap(ctx context.Context) error {
 		}
 		return nil
 	}
+	budgetBytes := w.heldBudgetBytes
+	w.heldBudgetBytes = 0
 	b := ingestCommitBatch{
 		kind:                 ingestBatchRowSchema,
 		ids:                  w.ids,
 		rows:                 w.rows,
 		bootstrapRowTemplate: true,
 		bytes:                w.batchBytes,
+		budgetBytes:          budgetBytes,
 	}
 	w.ids = nil
 	w.rows = nil
+	w.idArena = nil
 	w.batchBytes = 0
 	if err := w.sendBatch(ctx, b); err != nil {
 		if w.signalRowBootstrapDone != nil {
@@ -1400,6 +1935,7 @@ func (w *ingestWorkerState) sendBatch(ctx context.Context, b ingestCommitBatch) 
 		if b.prebuilt != nil {
 			b.prebuilt.release()
 		}
+		w.budget.release(b.budgetBytes)
 		return ctx.Err()
 	}
 }
@@ -1417,9 +1953,17 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		ids := w.ids
 		rows := w.rows
 		batchBytes := w.batchBytes
+		budgetBytes := w.heldBudgetBytes
 		w.ids = nil
 		w.rows = nil
 		w.batchBytes = 0
+		w.heldBudgetBytes = 0
+		budgetTransferred := false
+		defer func() {
+			if !budgetTransferred && budgetBytes > 0 {
+				w.budget.release(budgetBytes)
+			}
+		}()
 
 		if w.canPrebuildRowSchema &&
 			w.rowCompiled != nil &&
@@ -1433,7 +1977,9 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 						rows:                 rows,
 						bootstrapRowTemplate: true,
 						bytes:                batchBytes,
+						budgetBytes:          budgetBytes,
 					}
+					budgetTransferred = true
 					if err := w.sendBatch(ctx, b); err != nil {
 						if w.signalRowBootstrapDone != nil {
 							w.signalRowBootstrapDone()
@@ -1462,20 +2008,24 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 				} else if prebuilt != nil {
 					ingestRowSchemaTestPrebuiltBatches.Add(1)
 					ingestRowSchemaTestPrebuiltRows.Add(int64(len(prebuilt.ids)))
+					budgetTransferred = true
 					return w.sendBatch(ctx, ingestCommitBatch{
 						kind:        ingestBatchPrebuiltRowSchema,
 						prebuiltRow: prebuilt,
 						bytes:       batchBytes,
+						budgetBytes: budgetBytes,
 					})
 				}
 			}
 		}
 
+		budgetTransferred = true
 		return w.sendBatch(ctx, ingestCommitBatch{
-			kind:  ingestBatchRowSchema,
-			ids:   ids,
-			rows:  rows,
-			bytes: batchBytes,
+			kind:        ingestBatchRowSchema,
+			ids:         ids,
+			rows:        rows,
+			bytes:       batchBytes,
+			budgetBytes: budgetBytes,
 		})
 	}
 
@@ -1485,6 +2035,7 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	ids := w.ids
 	docs := w.docs
 	batchBytes := w.batchBytes
+	budgetBytes := w.heldBudgetBytes
 	trustedJSON := w.batchTrustedJSON
 	hasDeclared := w.batchHasDeclared
 	allDeclared := w.batchAllDeclared
@@ -1495,13 +2046,11 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	declaredSlabs := w.batchDeclaredSlabs
 	w.ids = nil
 	w.docs = nil
+	w.idArena = nil
+	w.docArena = nil
 	w.batchBytes = 0
-	w.batchTrustedJSON = false
-	w.batchHasDeclared = false
-	w.batchAllDeclared = false
-	w.batchOmittedDocs = false
-	w.batchDeclaredSchema = 0
-	w.batchDeclaredCfg = ColumnStoreConfig{}
+	w.heldBudgetBytes = 0
+	w.resetDocBatchMode()
 	w.batchDeclaredRows = nil
 	w.batchDeclaredSlabs = nil
 	w.batchDeclaredSlabCur = nil
@@ -1512,9 +2061,13 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	}
 
 	slabsOwnedByPrebuilt := false
+	budgetTransferred := false
 	defer func() {
 		if !slabsOwnedByPrebuilt && len(declaredSlabs) > 0 {
 			releaseColumnDeclaredValueSlabs(declaredSlabs)
+		}
+		if !budgetTransferred && budgetBytes > 0 {
+			w.budget.release(budgetBytes)
 		}
 	}()
 
@@ -1580,12 +2133,14 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		if len(encodedDocs) == 0 {
 			return nil
 		}
+		budgetTransferred = true
 		return w.sendBatch(ctx, ingestCommitBatch{
 			kind:        ingestBatchTemplateV1,
 			ids:         validIDs,
 			docs:        encodedDocs,
 			templateEnc: enc,
 			bytes:       batchBytes,
+			budgetBytes: budgetBytes,
 		})
 	}
 
@@ -1604,10 +2159,12 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 			if hasDeclared {
 				slabsOwnedByPrebuilt = true
 			}
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:     ingestBatchPrebuiltColumn,
-				prebuilt: prebuilt,
-				bytes:    batchBytes,
+				kind:        ingestBatchPrebuiltColumn,
+				prebuilt:    prebuilt,
+				bytes:       batchBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		if !errors.Is(err, ErrPreparedInsertIneligible) && w.opts.OnError == IngestFilesOnErrorIgnore && !trustedJSON {
@@ -1633,10 +2190,12 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 				}
 				prebuilt, err = w.col.prepareIngestColumnBatch(validIDs, validDocs, w.prebuildInnerWorkers)
 				if err == nil {
+					budgetTransferred = true
 					return w.sendBatch(ctx, ingestCommitBatch{
-						kind:     ingestBatchPrebuiltColumn,
-						prebuilt: prebuilt,
-						bytes:    validBytes,
+						kind:        ingestBatchPrebuiltColumn,
+						prebuilt:    prebuilt,
+						bytes:       validBytes,
+						budgetBytes: budgetBytes,
 					})
 				}
 				ids, docs, batchBytes = validIDs, validDocs, validBytes
@@ -1648,11 +2207,13 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 				return matErr
 			}
 			if trustedJSON {
+				budgetTransferred = true
 				return w.sendBatch(ctx, ingestCommitBatch{
-					kind:  ingestBatchRawDoc,
-					ids:   ids,
-					docs:  docs,
-					bytes: batchBytes,
+					kind:        ingestBatchRawDoc,
+					ids:         ids,
+					docs:        docs,
+					bytes:       batchBytes,
+					budgetBytes: budgetBytes,
 				})
 			}
 			// Validate any rows that bypassed upfront json.Valid before falling back.
@@ -1674,11 +2235,13 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 			if len(validDocs) == 0 {
 				return nil
 			}
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:  ingestBatchRawDoc,
-				ids:   validIDs,
-				docs:  validDocs,
-				bytes: validBytes,
+				kind:        ingestBatchRawDoc,
+				ids:         validIDs,
+				docs:        validDocs,
+				bytes:       validBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		return err
@@ -1697,37 +2260,45 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 
 		prepared, err := w.col.PrepareInsertBatchOwned(exactIDs, exactDocs, w.opts.PreparedMaxOwnedBytes)
 		if err == nil {
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:     ingestBatchPrepared,
-				prepared: prepared,
-				bytes:    batchBytes,
+				kind:        ingestBatchPrepared,
+				prepared:    prepared,
+				bytes:       batchBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		if errors.Is(err, ErrPreparedInsertIneligible) {
 			w.preparedIneligible.Store(true)
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:  ingestBatchRawDoc,
-				ids:   exactIDs,
-				docs:  exactDocs,
-				bytes: batchBytes,
+				kind:        ingestBatchRawDoc,
+				ids:         exactIDs,
+				docs:        exactDocs,
+				bytes:       batchBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		if errors.Is(err, ErrPreparedInsertResourceLimit) {
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:  ingestBatchRawDoc,
-				ids:   exactIDs,
-				docs:  exactDocs,
-				bytes: batchBytes,
+				kind:        ingestBatchRawDoc,
+				ids:         exactIDs,
+				docs:        exactDocs,
+				bytes:       batchBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		return err
 	}
 
+	budgetTransferred = true
 	return w.sendBatch(ctx, ingestCommitBatch{
-		kind:  ingestBatchRawDoc,
-		ids:   ids,
-		docs:  docs,
-		bytes: batchBytes,
+		kind:        ingestBatchRawDoc,
+		ids:         ids,
+		docs:        docs,
+		bytes:       batchBytes,
+		budgetBytes: budgetBytes,
 	})
 }
 
@@ -1761,6 +2332,365 @@ func (w *ingestWorkerState) processFile(ctx context.Context, path string) (int64
 	return cr.n, err
 }
 
+func feedIngestLineFileChunks(
+	ctx context.Context,
+	path string,
+	meta CollectionMeta,
+	schema *RowSchema,
+	opts IngestFilesOptions,
+	workCh chan<- ingestWorkItem,
+	bytesRead *atomic.Int64,
+	filesProcessed *atomic.Int64,
+	recordErr func(error),
+) {
+	f, err := os.Open(path)
+	if err != nil {
+		recordErr(fmt.Errorf("collections: open %q: %w", path, err))
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	cr := &ingestCountingReader{r: f}
+	defer func() {
+		bytesRead.Add(cr.n)
+	}()
+	var reader io.Reader = cr
+	format, isGzip := detectIngestFileFormat(path, opts.Format)
+	if isGzip {
+		gz, gzErr := gzip.NewReader(cr)
+		if gzErr != nil {
+			recordErr(fmt.Errorf("collections: open gzip %q: %w", path, gzErr))
+			return
+		}
+		defer func() { _ = gz.Close() }()
+		reader = gz
+	}
+
+	br := bufio.NewReaderSize(reader, defaultIngestFilesReadBufBytes)
+	fs := &ingestLineFileState{
+		path:   path,
+		format: format,
+	}
+	fs.remaining.Store(1)
+
+	var lineNum int64
+	if format == IngestFilesFormatTSV {
+		headerDone := false
+		if schema == nil && len(opts.TSVColumns) > 0 {
+			fs.docCols = opts.TSVColumns
+			headerDone = !opts.TSVHasHeader
+		} else if schema != nil {
+			headerDone = !opts.TSVHasHeader
+		}
+		var hdrBuf []byte
+		var fields []ingestTSVField
+		for !headerDone {
+			if ctx.Err() != nil {
+				fs.hadErr.Store(true)
+				return
+			}
+			rawLine, eof, readErr := readIngestLine(br, hdrBuf[:0], opts.MaxLineBytes)
+			if readErr != nil {
+				fs.hadErr.Store(true)
+				recordErr(fmt.Errorf("collections: read %q line %d: %w", path, lineNum+1, readErr))
+				return
+			}
+			hdrBuf = rawLine
+			if len(rawLine) == 0 && eof {
+				if fs.remaining.Add(-1) == 0 && !fs.hadErr.Load() {
+					filesProcessed.Add(1)
+				}
+				return
+			}
+			lineNum++
+			line := trimIngestLineEnding(rawLine)
+			if len(line) == 0 {
+				if eof {
+					if fs.remaining.Add(-1) == 0 && !fs.hadErr.Load() {
+						filesProcessed.Add(1)
+					}
+					return
+				}
+				continue
+			}
+			fields = splitIngestTSVLineBounded(fields[:0], line, 0)
+			headerDone = true
+			if schema == nil && len(fs.docCols) == 0 {
+				docCols := make([]string, len(fields))
+				for i, fld := range fields {
+					name := strings.TrimSpace(string(fld.data))
+					if name == "" {
+						fs.hadErr.Store(true)
+						recordErr(fmt.Errorf("collections: %s:%d: empty TSV header column at index %d", path, lineNum, i))
+						return
+					}
+					docCols[i] = name
+				}
+				fs.docCols = docCols
+			}
+			if eof {
+				if fs.remaining.Add(-1) == 0 && !fs.hadErr.Load() {
+					filesProcessed.Add(1)
+				}
+				return
+			}
+		}
+		if schema == nil && len(fs.docCols) > 0 {
+			fs.tsvPlan = buildIngestTSVPlan(fs.docCols, meta)
+		}
+	}
+
+	chunkSize := int(ingestLineChunkBytesOverride.Load())
+	if chunkSize <= 0 {
+		chunkSize = defaultIngestLineChunkBytes
+	}
+
+	var carry []byte
+	eof := false
+	for {
+		if ctx.Err() != nil {
+			fs.hadErr.Store(true)
+			return
+		}
+		needCap := chunkSize
+		if len(carry)+1 > needCap {
+			needCap = len(carry) + chunkSize
+		}
+		buf := acquireIngestLineChunkBuf(needCap)
+		filled := 0
+		if len(carry) > 0 {
+			copy(buf, carry)
+			filled = len(carry)
+			carry = carry[:0]
+		}
+		for !eof && filled < chunkSize {
+			n, rerr := br.Read(buf[filled:chunkSize])
+			if n > 0 {
+				filled += n
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					eof = true
+					break
+				}
+				releaseIngestLineChunkBuf(buf, chunkSize)
+				fs.hadErr.Store(true)
+				recordErr(fmt.Errorf("collections: read %q line %d: %w", path, lineNum+1, rerr))
+				return
+			}
+		}
+
+		lastNL := bytes.LastIndexByte(buf[:filled], '\n')
+		for lastNL < 0 && !eof {
+			if filled > opts.MaxLineBytes {
+				releaseIngestLineChunkBuf(buf, chunkSize)
+				fs.hadErr.Store(true)
+				recordErr(fmt.Errorf("collections: read %q line %d: line exceeds max length (%d bytes)", path, lineNum+1, opts.MaxLineBytes))
+				return
+			}
+			if filled == len(buf) {
+				nextCap := len(buf) * 2
+				maxCap := opts.MaxLineBytes + 1
+				if nextCap > maxCap {
+					nextCap = maxCap
+				}
+				if nextCap <= len(buf) {
+					nextCap = len(buf) + 1
+				}
+				grown := make([]byte, nextCap)
+				copy(grown, buf[:filled])
+				releaseIngestLineChunkBuf(buf, chunkSize)
+				buf = grown
+			}
+			prev := filled
+			n, rerr := br.Read(buf[filled:])
+			if n > 0 {
+				filled += n
+				if rel := bytes.LastIndexByte(buf[prev:filled], '\n'); rel >= 0 {
+					lastNL = prev + rel
+				}
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					eof = true
+					break
+				}
+				releaseIngestLineChunkBuf(buf, chunkSize)
+				fs.hadErr.Store(true)
+				recordErr(fmt.Errorf("collections: read %q line %d: %w", path, lineNum+1, rerr))
+				return
+			}
+		}
+
+		if lastNL >= 0 {
+			chunkData := buf[:lastNL+1]
+			tail := buf[lastNL+1 : filled]
+			nLines := int64(bytes.Count(chunkData, []byte{'\n'}))
+			if len(tail) > opts.MaxLineBytes {
+				releaseIngestLineChunkBuf(buf, chunkSize)
+				fs.hadErr.Store(true)
+				recordErr(fmt.Errorf("collections: read %q line %d: line exceeds max length (%d bytes)", path, lineNum+nLines+1, opts.MaxLineBytes))
+				return
+			}
+			if len(tail) > 0 {
+				ingestLineTestCarrySplits.Add(1)
+			}
+			carry = append(carry[:0], tail...)
+			chunkStartLine := lineNum + 1
+			lineNum += nLines
+
+			ingestLineTestChunksDispatched.Add(1)
+			fs.remaining.Add(1)
+			item := ingestWorkItem{
+				lineChunk: &ingestLineChunk{
+					file:      fs,
+					buf:       buf,
+					data:      chunkData,
+					startLine: chunkStartLine,
+					targetCap: chunkSize,
+				},
+			}
+			select {
+			case workCh <- item:
+			case <-ctx.Done():
+				fs.hadErr.Store(true)
+				fs.remaining.Add(-1)
+				releaseIngestLineChunkBuf(buf, chunkSize)
+				return
+			}
+			if eof && len(carry) == 0 {
+				break
+			}
+			continue
+		}
+
+		// No newline found and reached EOF.
+		if filled == 0 {
+			releaseIngestLineChunkBuf(buf, chunkSize)
+			break
+		}
+		if filled > opts.MaxLineBytes {
+			releaseIngestLineChunkBuf(buf, chunkSize)
+			fs.hadErr.Store(true)
+			recordErr(fmt.Errorf("collections: read %q line %d: line exceeds max length (%d bytes)", path, lineNum+1, opts.MaxLineBytes))
+			return
+		}
+		chunkStartLine := lineNum + 1
+		lineNum++
+		ingestLineTestChunksDispatched.Add(1)
+		fs.remaining.Add(1)
+		item := ingestWorkItem{
+			lineChunk: &ingestLineChunk{
+				file:      fs,
+				buf:       buf,
+				data:      buf[:filled],
+				startLine: chunkStartLine,
+				targetCap: chunkSize,
+			},
+		}
+		select {
+		case workCh <- item:
+		case <-ctx.Done():
+			fs.hadErr.Store(true)
+			fs.remaining.Add(-1)
+			releaseIngestLineChunkBuf(buf, chunkSize)
+			return
+		}
+		break
+	}
+
+	if fs.remaining.Add(-1) == 0 && !fs.hadErr.Load() {
+		filesProcessed.Add(1)
+	}
+}
+
+func (w *ingestWorkerState) processLineChunk(ctx context.Context, chunk *ingestLineChunk) error {
+	if chunk.file.format == IngestFilesFormatTSV {
+		return w.processTSVChunk(ctx, chunk)
+	}
+	return w.processJSONChunk(ctx, chunk)
+}
+
+func (w *ingestWorkerState) processJSONChunk(ctx context.Context, chunk *ingestLineChunk) error {
+	path := chunk.file.path
+	rem := chunk.data
+	lineNum := chunk.startLine
+	for len(rem) > 0 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var rawLine []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			rawLine = rem[:nl+1]
+			rem = rem[nl+1:]
+		} else {
+			rawLine = rem
+			rem = nil
+		}
+		if len(rawLine) > w.opts.MaxLineBytes {
+			return fmt.Errorf("collections: read %q line %d: line exceeds max length (%d bytes)", path, lineNum, w.opts.MaxLineBytes)
+		}
+		if err := w.processJSONLine(ctx, path, lineNum, rawLine); err != nil {
+			return err
+		}
+		lineNum++
+	}
+	return nil
+}
+
+func (w *ingestWorkerState) processJSONLine(ctx context.Context, path string, lineNum int64, rawLine []byte) error {
+	line := bytes.TrimSpace(rawLine)
+	if len(line) == 0 {
+		return nil
+	}
+	deferJSONValid := w.schema == nil && w.canPrebuildColumn && !w.preparedIneligible.Load()
+	var invalidObj bool
+	if deferJSONValid {
+		invalidObj = line[0] != '{' || line[len(line)-1] != '}'
+	} else {
+		invalidObj = line[0] != '{' || !json.Valid(line)
+	}
+	if invalidObj {
+		if w.opts.OnError == IngestFilesOnErrorIgnore {
+			w.rowsSkipped.Add(1)
+			return nil
+		}
+		return fmt.Errorf("collections: %s:%d: invalid JSON object", path, lineNum)
+	}
+
+	if w.schema != nil {
+		id, row, parseErr := w.parseJSONRowSchema(line)
+		if parseErr != nil {
+			if w.opts.OnError == IngestFilesOnErrorIgnore {
+				w.rowsSkipped.Add(1)
+				return nil
+			}
+			return fmt.Errorf("collections: %s:%d: %w", path, lineNum, parseErr)
+		}
+		return w.appendRow(ctx, id, row, int64(len(line)))
+	}
+
+	var id []byte
+	if bytes.Contains(line, ingestFilesIDNeedle) || bytes.Contains(line, ingestFilesUnicodeEscapeNeedle) {
+		explicitID, dupID := extractIngestJSONExplicitID(line)
+		if dupID {
+			if w.opts.OnError == IngestFilesOnErrorIgnore {
+				w.rowsSkipped.Add(1)
+				return nil
+			}
+			return fmt.Errorf("collections: %s:%d: duplicate top-level _id", path, lineNum)
+		}
+		if len(explicitID) > 0 {
+			id = w.cloneIDBytes(explicitID)
+		}
+	}
+	if len(id) == 0 {
+		id = w.nextGeneratedID()
+	}
+	docCopy := w.cloneDocBytes(line)
+	return w.appendDoc(ctx, id, docCopy)
+}
+
 func (w *ingestWorkerState) processJSONStream(ctx context.Context, path string, br *bufio.Reader) error {
 	var lineNum int64
 	var lineBuf []byte
@@ -1777,73 +2707,8 @@ func (w *ingestWorkerState) processJSONStream(ctx context.Context, path string, 
 			return nil
 		}
 		lineNum++
-		line := bytes.TrimSpace(rawLine)
-		if len(line) == 0 {
-			if eof {
-				return nil
-			}
-			continue
-		}
-		deferJSONValid := w.schema == nil && w.canPrebuildColumn && !w.preparedIneligible.Load()
-		var invalidObj bool
-		if deferJSONValid {
-			invalidObj = line[0] != '{' || line[len(line)-1] != '}'
-		} else {
-			invalidObj = line[0] != '{' || !json.Valid(line)
-		}
-		if invalidObj {
-			if w.opts.OnError == IngestFilesOnErrorIgnore {
-				w.rowsSkipped.Add(1)
-				if eof {
-					return nil
-				}
-				continue
-			}
-			return fmt.Errorf("collections: %s:%d: invalid JSON object", path, lineNum)
-		}
-
-		if w.schema != nil {
-			id, row, parseErr := w.parseJSONRowSchema(line)
-			if parseErr != nil {
-				if w.opts.OnError == IngestFilesOnErrorIgnore {
-					w.rowsSkipped.Add(1)
-					if eof {
-						return nil
-					}
-					continue
-				}
-				return fmt.Errorf("collections: %s:%d: %w", path, lineNum, parseErr)
-			}
-			if err := w.appendRow(ctx, id, row, int64(len(line))); err != nil {
-				return err
-			}
-		} else {
-			var id []byte
-			if bytes.Contains(line, ingestFilesIDNeedle) || bytes.Contains(line, ingestFilesUnicodeEscapeNeedle) {
-				explicitID, dupID := extractIngestJSONExplicitID(line)
-				if dupID {
-					if w.opts.OnError == IngestFilesOnErrorIgnore {
-						w.rowsSkipped.Add(1)
-						if eof {
-							return nil
-						}
-						continue
-					}
-					return fmt.Errorf("collections: %s:%d: duplicate top-level _id", path, lineNum)
-				}
-				if len(explicitID) > 0 {
-					id = make([]byte, len(explicitID))
-					copy(id, explicitID)
-				}
-			}
-			if len(id) == 0 {
-				id = w.nextGeneratedID()
-			}
-			docCopy := make([]byte, len(line))
-			copy(docCopy, line)
-			if err := w.appendDoc(ctx, id, docCopy); err != nil {
-				return err
-			}
+		if err := w.processJSONLine(ctx, path, lineNum, rawLine); err != nil {
+			return err
 		}
 		if eof {
 			return nil
@@ -1851,17 +2716,332 @@ func (w *ingestWorkerState) processJSONStream(ctx context.Context, path string, 
 	}
 }
 
+type ingestTSVColSpec struct {
+	name           string
+	jsonKeyPrefix  []byte // `"name":` for col 0, `,"name":` for col > 0
+	valType        ColumnStoreValueType
+	declaredColIdx int
+	isID           bool
+}
+
+type ingestTSVPlan struct {
+	cols                    []ingestTSVColSpec
+	idColIdx                int
+	declaredCfg             ColumnStoreConfig
+	declaredSchemaHash      uint64
+	numDeclaredCols         int
+	canDirectDecodeDeclared bool
+	allProjectedDeclared    bool
+	unboundColIndices       []int
+	stringColIndices        []int
+}
+
+func isIngestDirectScalarColumnType(vt ColumnStoreValueType) bool {
+	switch vt {
+	case ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32, ColumnStoreValueInt64,
+		ColumnStoreValueUint8, ColumnStoreValueUint16, ColumnStoreValueUint32, ColumnStoreValueUint64,
+		ColumnStoreValueFloat32, ColumnStoreValueDouble, ColumnStoreValueBool, ColumnStoreValueString:
+		return true
+	default:
+		return false
+	}
+}
+
+func buildIngestTSVPlan(cols []string, meta CollectionMeta) *ingestTSVPlan {
+	plan := &ingestTSVPlan{
+		cols:     make([]ingestTSVColSpec, len(cols)),
+		idColIdx: -1,
+	}
+
+	var colTypes map[string]ColumnStoreValueType
+	var declaredByPath map[string]int
+	var bound []bool
+	cfg := meta.Options.ColumnStore
+	allScalarDirect := cfg != nil && cfg.Enabled && len(cfg.Columns) > 0
+	if cfg != nil && len(cfg.Columns) > 0 {
+		colTypes = make(map[string]ColumnStoreValueType, len(cfg.Columns))
+		declaredByPath = make(map[string]int, len(cfg.Columns))
+		bound = make([]bool, len(cfg.Columns))
+		for idx, col := range cfg.Columns {
+			srcPath := col.Path
+			if srcPath == "" {
+				srcPath = col.Name
+			}
+			if srcPath != "" {
+				colTypes[srcPath] = col.ValueType
+			}
+			if !allScalarDirect {
+				continue
+			}
+			if srcPath == "" || strings.Contains(srcPath, ".") || !isIngestDirectScalarColumnType(col.ValueType) {
+				allScalarDirect = false
+				continue
+			}
+			if _, dup := declaredByPath[srcPath]; dup {
+				allScalarDirect = false
+				continue
+			}
+			declaredByPath[srcPath] = idx
+		}
+	}
+
+	seenTSVCols := make(map[string]struct{}, len(cols))
+	hasDupTSV := false
+	hasInvalidUTF8Header := false
+	var stringColIndices []int
+	allDecl := allScalarDirect && len(cols) > 0
+	for i, name := range cols {
+		if !utf8.ValidString(name) {
+			hasInvalidUTF8Header = true
+		}
+		if _, dup := seenTSVCols[name]; dup {
+			hasDupTSV = true
+		}
+		seenTSVCols[name] = struct{}{}
+
+		var prefix []byte
+		if i > 0 {
+			prefix = append(prefix, ',')
+		}
+		prefix = appendIngestJSONString(prefix, name)
+		prefix = append(prefix, ':')
+
+		spec := ingestTSVColSpec{
+			name:           name,
+			jsonKeyPrefix:  prefix,
+			declaredColIdx: -1,
+			isID:           name == "_id",
+		}
+		if spec.isID {
+			plan.idColIdx = i
+		}
+		if len(colTypes) > 0 {
+			spec.valType = colTypes[name]
+		}
+		if allScalarDirect {
+			if dIdx, ok := declaredByPath[name]; ok {
+				spec.declaredColIdx = dIdx
+				bound[dIdx] = true
+				if spec.valType == ColumnStoreValueString {
+					stringColIndices = append(stringColIndices, i)
+				}
+			} else {
+				allDecl = false
+			}
+		}
+		if strings.Contains(name, ".") {
+			allDecl = false
+		}
+		plan.cols[i] = spec
+	}
+
+	if allScalarDirect && !hasDupTSV && !hasInvalidUTF8Header {
+		var unbound []int
+		hasUnboundRequired := false
+		for dIdx, col := range cfg.Columns {
+			if !bound[dIdx] {
+				unbound = append(unbound, dIdx)
+				if !col.Nullable {
+					hasUnboundRequired = true
+				}
+			}
+		}
+		if !hasUnboundRequired {
+			plan.declaredCfg = *cfg
+			plan.declaredSchemaHash = cfg.SchemaHash
+			plan.numDeclaredCols = len(cfg.Columns)
+			plan.canDirectDecodeDeclared = true
+			plan.allProjectedDeclared = allDecl
+			plan.unboundColIndices = unbound
+			plan.stringColIndices = stringColIndices
+		}
+	}
+	return plan
+}
+
+func (w *ingestWorkerState) tsvColumnPrebuildFlags(plan *ingestTSVPlan) (trustedJSON, useDirectDeclared, allDeclared, omitJSON bool) {
+	if w.schema != nil || plan == nil || !w.canPrebuildColumn || w.preparedIneligible.Load() {
+		return false, false, false, false
+	}
+	trustedJSON = true
+	if !plan.canDirectDecodeDeclared {
+		return true, false, false, false
+	}
+	useDirectDeclared = true
+	allDeclared = plan.allProjectedDeclared
+	if allDeclared &&
+		(w.col == nil || w.col.db == nil || !w.col.db.CommandWALEnabled()) &&
+		(w.col == nil || w.col.manager == nil || !w.col.manager.changeStreamEnabled()) {
+		omitJSON = true
+	}
+	return trustedJSON, useDirectDeclared, allDeclared, omitJSON
+}
+
+func (w *ingestWorkerState) processTSVChunk(ctx context.Context, chunk *ingestLineChunk) error {
+	path := chunk.file.path
+	docCols := chunk.file.docCols
+	tsvPlan := chunk.file.tsvPlan
+	rem := chunk.data
+	lineNum := chunk.startLine
+	maxFields := 0
+	if w.schema != nil {
+		maxFields = len(w.rowMapping.tsvToSchemaIdx) + 1
+	} else if len(docCols) > 0 {
+		maxFields = len(docCols) + 1
+	}
+	for len(rem) > 0 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var rawLine []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			rawLine = rem[:nl+1]
+			rem = rem[nl+1:]
+		} else {
+			rawLine = rem
+			rem = nil
+		}
+		if len(rawLine) > w.opts.MaxLineBytes {
+			return fmt.Errorf("collections: read %q line %d: line exceeds max length (%d bytes)", path, lineNum, w.opts.MaxLineBytes)
+		}
+		line := trimIngestLineEnding(rawLine)
+		if err := w.processTSVDataLine(ctx, path, lineNum, line, docCols, tsvPlan, maxFields); err != nil {
+			return err
+		}
+		lineNum++
+	}
+	return nil
+}
+
+func (w *ingestWorkerState) processTSVDataLine(
+	ctx context.Context,
+	path string,
+	lineNum int64,
+	line []byte,
+	docCols []string,
+	tsvPlan *ingestTSVPlan,
+	maxFields int,
+) error {
+	w.tsvUnescapeBuf = w.tsvUnescapeBuf[:0]
+	w.tsvFields = splitIngestTSVLineBoundedInto(w.tsvFields[:0], &w.tsvUnescapeBuf, line, maxFields)
+	fields := w.tsvFields
+
+	if w.schema != nil {
+		id, row, parseErr := w.parseTSVRowSchema(fields)
+		if parseErr != nil {
+			if w.opts.OnError == IngestFilesOnErrorIgnore {
+				w.rowsSkipped.Add(1)
+				return nil
+			}
+			return fmt.Errorf("collections: %s:%d: %w", path, lineNum, parseErr)
+		}
+		return w.appendRow(ctx, id, row, int64(len(line)))
+	}
+
+	if len(fields) != len(docCols) {
+		if w.opts.OnError == IngestFilesOnErrorIgnore {
+			w.rowsSkipped.Add(1)
+			return nil
+		}
+		return fmt.Errorf("collections: %s:%d: TSV expected %d columns, got %d", path, lineNum, len(docCols), len(fields))
+	}
+
+	trustedJSON, useDirectDeclared, allDeclared, omitJSON := w.tsvColumnPrebuildFlags(tsvPlan)
+	if useDirectDeclared {
+		if err := w.ensureDocBatchMode(
+			ctx,
+			trustedJSON,
+			true,
+			allDeclared,
+			omitJSON,
+			tsvPlan.declaredSchemaHash,
+			tsvPlan.declaredCfg,
+		); err != nil {
+			return err
+		}
+		numDecl := tsvPlan.numDeclaredCols
+		declaredVals := w.allocDeclaredValues(numDecl)
+		if omitJSON {
+			id, decErr := w.decodeTSVDeclaredOnly(tsvPlan, fields, declaredVals, w.getDeclaredStringInterner())
+			if decErr != nil {
+				w.discardLastDeclaredValues(numDecl)
+				if len(w.ids) == 0 {
+					w.resetDocBatchMode()
+				}
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					w.rowsSkipped.Add(1)
+					return nil
+				}
+				return fmt.Errorf("collections: %s:%d: %w", path, lineNum, decErr)
+			}
+			return w.appendParquetDoc(ctx, id, nil, columnDeclaredRow{ID: id, Values: declaredVals}, true, int64(len(id)+len(line)))
+		}
+		id, docBytes, encErr := w.encodeTSVDocumentAndDeclared(tsvPlan, fields, declaredVals, w.getDeclaredStringInterner())
+		if encErr != nil {
+			w.discardLastDeclaredValues(numDecl)
+			if len(w.ids) == 0 {
+				w.resetDocBatchMode()
+			}
+			if w.opts.OnError == IngestFilesOnErrorIgnore {
+				w.rowsSkipped.Add(1)
+				return nil
+			}
+			return fmt.Errorf("collections: %s:%d: %w", path, lineNum, encErr)
+		}
+		return w.appendParquetDoc(ctx, id, docBytes, columnDeclaredRow{ID: id, Values: declaredVals}, true, int64(len(id)+len(docBytes)))
+	}
+
+	if trustedJSON {
+		if err := w.ensureDocBatchMode(ctx, true, false, false, false, 0, ColumnStoreConfig{}); err != nil {
+			return err
+		}
+		id, docBytes, encErr := w.encodeTSVDocumentWithPlan(tsvPlan, fields)
+		if encErr != nil {
+			if len(w.ids) == 0 {
+				w.resetDocBatchMode()
+			}
+			if w.opts.OnError == IngestFilesOnErrorIgnore {
+				w.rowsSkipped.Add(1)
+				return nil
+			}
+			return fmt.Errorf("collections: %s:%d: %w", path, lineNum, encErr)
+		}
+		return w.appendParquetDoc(ctx, id, docBytes, columnDeclaredRow{}, false, int64(len(id)+len(docBytes)))
+	}
+
+	var (
+		id       []byte
+		docBytes []byte
+		encErr   error
+	)
+	if tsvPlan != nil {
+		id, docBytes, encErr = w.encodeTSVDocumentWithPlan(tsvPlan, fields)
+	} else {
+		id, docBytes, encErr = w.encodeTSVDocument(docCols, fields)
+	}
+	if encErr != nil {
+		if w.opts.OnError == IngestFilesOnErrorIgnore {
+			w.rowsSkipped.Add(1)
+			return nil
+		}
+		return fmt.Errorf("collections: %s:%d: %w", path, lineNum, encErr)
+	}
+	return w.appendDoc(ctx, id, docBytes)
+}
+
 func (w *ingestWorkerState) processTSVStream(ctx context.Context, path string, br *bufio.Reader) error {
 	var (
 		lineNum    int64
 		lineBuf    []byte
 		docCols    []string
+		tsvPlan    *ingestTSVPlan
 		headerDone bool
 		fields     []ingestTSVField
 	)
 	if w.schema == nil && len(w.opts.TSVColumns) > 0 {
 		docCols = w.opts.TSVColumns
 		headerDone = !w.opts.TSVHasHeader
+		tsvPlan = buildIngestTSVPlan(docCols, w.rowMetaSnapshot)
 	} else if w.schema != nil {
 		headerDone = !w.opts.TSVHasHeader
 	}
@@ -1880,23 +3060,14 @@ func (w *ingestWorkerState) processTSVStream(ctx context.Context, path string, b
 		}
 		lineNum++
 		line := trimIngestLineEnding(rawLine)
-		if len(line) == 0 && !headerDone {
-			if eof {
-				return nil
-			}
-			continue
-		}
-
-		maxFields := 0
-		if headerDone {
-			if w.schema != nil {
-				maxFields = len(w.rowMapping.tsvToSchemaIdx) + 1
-			} else if len(docCols) > 0 {
-				maxFields = len(docCols) + 1
-			}
-		}
-		fields = splitIngestTSVLineBounded(fields[:0], line, maxFields)
 		if !headerDone {
+			if len(line) == 0 {
+				if eof {
+					return nil
+				}
+				continue
+			}
+			fields = splitIngestTSVLineBounded(fields[:0], line, 0)
 			headerDone = true
 			if w.schema == nil && len(docCols) == 0 {
 				docCols = make([]string, len(fields))
@@ -1907,6 +3078,7 @@ func (w *ingestWorkerState) processTSVStream(ctx context.Context, path string, b
 					}
 					docCols[i] = name
 				}
+				tsvPlan = buildIngestTSVPlan(docCols, w.rowMetaSnapshot)
 			}
 			if eof {
 				return nil
@@ -1914,51 +3086,615 @@ func (w *ingestWorkerState) processTSVStream(ctx context.Context, path string, b
 			continue
 		}
 
+		maxFields := 0
 		if w.schema != nil {
-			id, row, parseErr := w.parseTSVRowSchema(fields)
-			if parseErr != nil {
-				if w.opts.OnError == IngestFilesOnErrorIgnore {
-					w.rowsSkipped.Add(1)
-					if eof {
-						return nil
-					}
-					continue
-				}
-				return fmt.Errorf("collections: %s:%d: %w", path, lineNum, parseErr)
-			}
-			if err := w.appendRow(ctx, id, row, int64(len(line))); err != nil {
-				return err
-			}
-		} else {
-			if len(fields) != len(docCols) {
-				if w.opts.OnError == IngestFilesOnErrorIgnore {
-					w.rowsSkipped.Add(1)
-					if eof {
-						return nil
-					}
-					continue
-				}
-				return fmt.Errorf("collections: %s:%d: TSV expected %d columns, got %d", path, lineNum, len(docCols), len(fields))
-			}
-			id, docBytes, encErr := w.encodeTSVDocument(docCols, fields)
-			if encErr != nil {
-				if w.opts.OnError == IngestFilesOnErrorIgnore {
-					w.rowsSkipped.Add(1)
-					if eof {
-						return nil
-					}
-					continue
-				}
-				return fmt.Errorf("collections: %s:%d: %w", path, lineNum, encErr)
-			}
-			if err := w.appendDoc(ctx, id, docBytes); err != nil {
-				return err
-			}
+			maxFields = len(w.rowMapping.tsvToSchemaIdx) + 1
+		} else if len(docCols) > 0 {
+			maxFields = len(docCols) + 1
+		}
+		if err := w.processTSVDataLine(ctx, path, lineNum, line, docCols, tsvPlan, maxFields); err != nil {
+			return err
 		}
 		if eof {
 			return nil
 		}
 	}
+}
+
+func trimASCIIWhitespaceBytes(b []byte) ([]byte, bool) {
+	start := 0
+	end := len(b)
+	for start < end {
+		c := b[start]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			start++
+			continue
+		}
+		if c >= utf8.RuneSelf {
+			return b[start:end], false
+		}
+		break
+	}
+	for end > start {
+		c := b[end-1]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			end--
+			continue
+		}
+		if c >= utf8.RuneSelf {
+			return b[start:end], false
+		}
+		break
+	}
+	return b[start:end], true
+}
+
+func parseIngestInt64Bytes(raw []byte, bitSize int, trimSpace bool) (int64, error) {
+	b := raw
+	if trimSpace {
+		var asciiOK bool
+		b, asciiOK = trimASCIIWhitespaceBytes(raw)
+		if !asciiOK {
+			return strconv.ParseInt(strings.TrimSpace(string(raw)), 10, bitSize)
+		}
+	}
+	if len(b) == 0 {
+		return strconv.ParseInt("", 10, bitSize)
+	}
+	neg := false
+	i := 0
+	switch b[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+	if i >= len(b) {
+		return strconv.ParseInt(string(b), 10, bitSize)
+	}
+	var maxMag uint64
+	switch bitSize {
+	case 8:
+		if neg {
+			maxMag = 128
+		} else {
+			maxMag = 127
+		}
+	case 16:
+		if neg {
+			maxMag = 32768
+		} else {
+			maxMag = 32767
+		}
+	case 32:
+		if neg {
+			maxMag = 1 << 31
+		} else {
+			maxMag = (1 << 31) - 1
+		}
+	default:
+		if neg {
+			maxMag = 1 << 63
+		} else {
+			maxMag = (1 << 63) - 1
+		}
+	}
+	cutoff := maxMag / 10
+	var acc uint64
+	for ; i < len(b); i++ {
+		d := b[i] - '0'
+		if d > 9 {
+			return strconv.ParseInt(string(b), 10, bitSize)
+		}
+		if acc > cutoff {
+			return strconv.ParseInt(string(b), 10, bitSize)
+		}
+		acc *= 10
+		du := uint64(d)
+		if acc > maxMag-du {
+			return strconv.ParseInt(string(b), 10, bitSize)
+		}
+		acc += du
+	}
+	if neg {
+		return -int64(acc), nil
+	}
+	return int64(acc), nil
+}
+
+func parseIngestUint64Bytes(raw []byte, bitSize int, trimSpace bool) (uint64, error) {
+	b := raw
+	if trimSpace {
+		var asciiOK bool
+		b, asciiOK = trimASCIIWhitespaceBytes(raw)
+		if !asciiOK {
+			return strconv.ParseUint(strings.TrimSpace(string(raw)), 10, bitSize)
+		}
+	}
+	if len(b) == 0 {
+		return strconv.ParseUint("", 10, bitSize)
+	}
+	var maxVal uint64
+	switch bitSize {
+	case 8:
+		maxVal = math.MaxUint8
+	case 16:
+		maxVal = math.MaxUint16
+	case 32:
+		maxVal = math.MaxUint32
+	default:
+		maxVal = math.MaxUint64
+	}
+	cutoff := maxVal / 10
+	var acc uint64
+	for i := 0; i < len(b); i++ {
+		d := b[i] - '0'
+		if d > 9 {
+			return strconv.ParseUint(string(b), 10, bitSize)
+		}
+		if acc > cutoff {
+			return strconv.ParseUint(string(b), 10, bitSize)
+		}
+		acc *= 10
+		du := uint64(d)
+		if acc > maxVal-du {
+			return strconv.ParseUint(string(b), 10, bitSize)
+		}
+		acc += du
+	}
+	return acc, nil
+}
+
+func parseIngestTSVDocBoolBytes(raw []byte) (bool, bool) {
+	b, asciiOK := trimASCIIWhitespaceBytes(raw)
+	if !asciiOK {
+		switch strings.ToLower(strings.TrimSpace(string(raw))) {
+		case "true", "t", "1", "yes", "y":
+			return true, true
+		case "false", "f", "0", "no", "n":
+			return false, true
+		default:
+			return false, false
+		}
+	}
+	switch len(b) {
+	case 1:
+		switch b[0] {
+		case '1', 't', 'T', 'y', 'Y':
+			return true, true
+		case '0', 'f', 'F', 'n', 'N':
+			return false, true
+		}
+	case 2:
+		if (b[0] == 'n' || b[0] == 'N') && (b[1] == 'o' || b[1] == 'O') {
+			return false, true
+		}
+	case 3:
+		if (b[0] == 'y' || b[0] == 'Y') && (b[1] == 'e' || b[1] == 'E') && (b[2] == 's' || b[2] == 'S') {
+			return true, true
+		}
+	case 4:
+		if (b[0] == 't' || b[0] == 'T') && (b[1] == 'r' || b[1] == 'R') && (b[2] == 'u' || b[2] == 'U') && (b[3] == 'e' || b[3] == 'E') {
+			return true, true
+		}
+	case 5:
+		if (b[0] == 'f' || b[0] == 'F') && (b[1] == 'a' || b[1] == 'A') && (b[2] == 'l' || b[2] == 'L') && (b[3] == 's' || b[3] == 'S') && (b[4] == 'e' || b[4] == 'E') {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func parseIngestRowBoolBytes(raw []byte) (bool, bool) {
+	b, asciiOK := trimASCIIWhitespaceBytes(raw)
+	if !asciiOK {
+		return parseIngestBool(string(raw))
+	}
+	if v, ok := parseIngestTSVDocBoolBytes(b); ok {
+		return v, true
+	}
+	if len(b) == 2 && (b[0] == 'o' || b[0] == 'O') && (b[1] == 'n' || b[1] == 'N') {
+		return true, true
+	}
+	if len(b) == 3 && (b[0] == 'o' || b[0] == 'O') && (b[1] == 'f' || b[1] == 'F') && (b[2] == 'f' || b[2] == 'F') {
+		return false, true
+	}
+	return false, false
+}
+
+func (w *ingestWorkerState) decodeTSVDeclaredOnly(
+	plan *ingestTSVPlan,
+	fields []ingestTSVField,
+	dst []columnDeclaredValue,
+	interner *columnDeclaredStringInterner,
+) ([]byte, error) {
+	for _, uIdx := range plan.unboundColIndices {
+		dst[uIdx] = columnDeclaredValue{
+			Type:    plan.declaredCfg.Columns[uIdx].ValueType,
+			Present: false,
+			Null:    true,
+		}
+	}
+	var idRaw []byte
+	for i := range plan.cols {
+		spec := &plan.cols[i]
+		f := fields[i]
+		if spec.isID {
+			if f.isNull || len(f.data) == 0 {
+				return nil, errors.New("TSV _id column cannot be NULL or empty")
+			}
+			idRaw = f.data
+		}
+		dIdx := spec.declaredColIdx
+		if dIdx < 0 {
+			continue
+		}
+		vt := spec.valType
+		if f.isNull {
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Null: true}
+			continue
+		}
+		switch vt {
+		case ColumnStoreValueInt64:
+			v, err := parseIngestInt64Bytes(f.data, 64, true)
+			if err != nil {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Int64: v}
+		case ColumnStoreValueInt32:
+			v, err := parseIngestInt64Bytes(f.data, 32, true)
+			if err != nil {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Int32: int32(v)}
+		case ColumnStoreValueInt16:
+			v, err := parseIngestInt64Bytes(f.data, 16, true)
+			if err != nil {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Int16: int16(v)}
+		case ColumnStoreValueInt8:
+			v, err := parseIngestInt64Bytes(f.data, 8, true)
+			if err != nil {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Int8: int8(v)}
+		case ColumnStoreValueUint64:
+			v, err := parseIngestUint64Bytes(f.data, 64, true)
+			if err != nil {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Uint64: v}
+		case ColumnStoreValueUint32:
+			v, err := parseIngestUint64Bytes(f.data, 32, true)
+			if err != nil {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Uint32: uint32(v)}
+		case ColumnStoreValueUint16:
+			v, err := parseIngestUint64Bytes(f.data, 16, true)
+			if err != nil {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Uint16: uint16(v)}
+		case ColumnStoreValueUint8:
+			v, err := parseIngestUint64Bytes(f.data, 8, true)
+			if err != nil {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Uint8: uint8(v)}
+		case ColumnStoreValueDouble:
+			v, err := strconv.ParseFloat(strings.TrimSpace(string(f.data)), 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q", spec.name, vt, string(f.data))
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Double: v}
+		case ColumnStoreValueFloat32:
+			v, err := strconv.ParseFloat(strings.TrimSpace(string(f.data)), 32)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("TSV column %q invalid %s %q", spec.name, vt, string(f.data))
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Float32: float32(v)}
+		case ColumnStoreValueBool:
+			b, ok := parseIngestTSVDocBoolBytes(f.data)
+			if !ok {
+				return nil, fmt.Errorf("TSV column %q invalid bool %q", spec.name, string(f.data))
+			}
+			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Bool: b}
+		default:
+			// Deferred until all fallible columns validate so rejected rows
+			// never retain entries in interner.
+		}
+	}
+	for _, i := range plan.stringColIndices {
+		f := fields[i]
+		if f.isNull {
+			continue
+		}
+		var norm []byte
+		norm, w.tsvUTF8Buf = normalizeIngestTSVUTF8Bytes(w.tsvUTF8Buf, f.data)
+		dst[plan.cols[i].declaredColIdx] = columnDeclaredValue{
+			Type:    ColumnStoreValueString,
+			Present: true,
+			String:  interner.intern(norm),
+		}
+	}
+	var id []byte
+	if len(idRaw) > 0 {
+		id = w.cloneIDBytes(idRaw)
+	} else {
+		id = w.nextGeneratedID()
+	}
+	return id, nil
+}
+
+func (w *ingestWorkerState) encodeTSVDocumentAndDeclared(
+	plan *ingestTSVPlan,
+	fields []ingestTSVField,
+	dst []columnDeclaredValue,
+	interner *columnDeclaredStringInterner,
+) ([]byte, []byte, error) {
+	for _, uIdx := range plan.unboundColIndices {
+		dst[uIdx] = columnDeclaredValue{
+			Type:    plan.declaredCfg.Columns[uIdx].ValueType,
+			Present: false,
+			Null:    true,
+		}
+	}
+	var idRaw []byte
+	buf := append(w.jsonScratch[:0], '{')
+	for i := range plan.cols {
+		spec := &plan.cols[i]
+		f := fields[i]
+		if spec.isID {
+			if f.isNull || len(f.data) == 0 {
+				w.jsonScratch = buf[:0]
+				return nil, nil, errors.New("TSV _id column cannot be NULL or empty")
+			}
+			idRaw = f.data
+		}
+		buf = append(buf, spec.jsonKeyPrefix...)
+		dIdx := spec.declaredColIdx
+		vt := spec.valType
+		if f.isNull {
+			buf = append(buf, "null"...)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Null: true}
+			}
+			continue
+		}
+		switch vt {
+		case ColumnStoreValueInt64:
+			v, err := parseIngestInt64Bytes(f.data, 64, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendInt(buf, v, 10)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Int64: v}
+			}
+		case ColumnStoreValueInt32:
+			v, err := parseIngestInt64Bytes(f.data, 32, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendInt(buf, v, 10)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Int32: int32(v)}
+			}
+		case ColumnStoreValueInt16:
+			v, err := parseIngestInt64Bytes(f.data, 16, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendInt(buf, v, 10)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Int16: int16(v)}
+			}
+		case ColumnStoreValueInt8:
+			v, err := parseIngestInt64Bytes(f.data, 8, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendInt(buf, v, 10)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Int8: int8(v)}
+			}
+		case ColumnStoreValueUint64:
+			v, err := parseIngestUint64Bytes(f.data, 64, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendUint(buf, v, 10)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Uint64: v}
+			}
+		case ColumnStoreValueUint32:
+			v, err := parseIngestUint64Bytes(f.data, 32, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendUint(buf, v, 10)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Uint32: uint32(v)}
+			}
+		case ColumnStoreValueUint16:
+			v, err := parseIngestUint64Bytes(f.data, 16, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendUint(buf, v, 10)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Uint16: uint16(v)}
+			}
+		case ColumnStoreValueUint8:
+			v, err := parseIngestUint64Bytes(f.data, 8, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendUint(buf, v, 10)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Uint8: uint8(v)}
+			}
+		case ColumnStoreValueDouble:
+			v, err := strconv.ParseFloat(strings.TrimSpace(string(f.data)), 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q", spec.name, vt, string(f.data))
+			}
+			buf = strconv.AppendFloat(buf, v, 'g', -1, 64)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Double: v}
+			}
+		case ColumnStoreValueFloat32:
+			v, err := strconv.ParseFloat(strings.TrimSpace(string(f.data)), 32)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q", spec.name, vt, string(f.data))
+			}
+			buf = strconv.AppendFloat(buf, v, 'g', -1, 32)
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Float32: float32(v)}
+			}
+		case ColumnStoreValueBool:
+			b, ok := parseIngestTSVDocBoolBytes(f.data)
+			if !ok {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid bool %q", spec.name, string(f.data))
+			}
+			if b {
+				buf = append(buf, "true"...)
+			} else {
+				buf = append(buf, "false"...)
+			}
+			if dIdx >= 0 {
+				dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Bool: b}
+			}
+		default:
+			buf = appendIngestJSONStringBytes(buf, f.data)
+			// String interning is deferred until after all fallible columns
+			// succeed so rejected rows never retain entries in interner.
+		}
+	}
+	for _, i := range plan.stringColIndices {
+		f := fields[i]
+		if f.isNull {
+			continue
+		}
+		var norm []byte
+		norm, w.tsvUTF8Buf = normalizeIngestTSVUTF8Bytes(w.tsvUTF8Buf, f.data)
+		dst[plan.cols[i].declaredColIdx] = columnDeclaredValue{
+			Type:    ColumnStoreValueString,
+			Present: true,
+			String:  interner.intern(norm),
+		}
+	}
+	buf = append(buf, '}')
+	w.jsonScratch = buf
+	var id []byte
+	if len(idRaw) > 0 {
+		id = w.cloneIDBytes(idRaw)
+	} else {
+		id = w.nextGeneratedID()
+	}
+	out := w.cloneDocBytes(buf)
+	return id, out, nil
+}
+
+func (w *ingestWorkerState) encodeTSVDocumentWithPlan(plan *ingestTSVPlan, fields []ingestTSVField) ([]byte, []byte, error) {
+	var id []byte
+	buf := append(w.jsonScratch[:0], '{')
+	for i := range plan.cols {
+		spec := &plan.cols[i]
+		f := fields[i]
+		if spec.isID {
+			if f.isNull || len(f.data) == 0 {
+				w.jsonScratch = buf[:0]
+				return nil, nil, errors.New("TSV _id column cannot be NULL or empty")
+			}
+			id = w.cloneIDBytes(f.data)
+		}
+		buf = append(buf, spec.jsonKeyPrefix...)
+		if f.isNull {
+			buf = append(buf, "null"...)
+			continue
+		}
+		vt := spec.valType
+		switch vt {
+		case ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32, ColumnStoreValueInt64:
+			bitSize := 64
+			switch vt {
+			case ColumnStoreValueInt8:
+				bitSize = 8
+			case ColumnStoreValueInt16:
+				bitSize = 16
+			case ColumnStoreValueInt32:
+				bitSize = 32
+			}
+			v, err := parseIngestInt64Bytes(f.data, bitSize, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendInt(buf, v, 10)
+		case ColumnStoreValueUint8, ColumnStoreValueUint16, ColumnStoreValueUint32, ColumnStoreValueUint64:
+			bitSize := 64
+			switch vt {
+			case ColumnStoreValueUint8:
+				bitSize = 8
+			case ColumnStoreValueUint16:
+				bitSize = 16
+			case ColumnStoreValueUint32:
+				bitSize = 32
+			}
+			v, err := parseIngestUint64Bytes(f.data, bitSize, true)
+			if err != nil {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q: %w", spec.name, vt, string(f.data), err)
+			}
+			buf = strconv.AppendUint(buf, v, 10)
+		case ColumnStoreValueFloat32, ColumnStoreValueDouble:
+			bitSize := 64
+			if vt == ColumnStoreValueFloat32 {
+				bitSize = 32
+			}
+			v, err := strconv.ParseFloat(strings.TrimSpace(string(f.data)), bitSize)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid %s %q", spec.name, vt, string(f.data))
+			}
+			buf = strconv.AppendFloat(buf, v, 'g', -1, bitSize)
+		case ColumnStoreValueBool:
+			b, ok := parseIngestTSVDocBoolBytes(f.data)
+			if !ok {
+				w.jsonScratch = buf[:0]
+				return nil, nil, fmt.Errorf("TSV column %q invalid bool %q", spec.name, string(f.data))
+			}
+			if b {
+				buf = append(buf, "true"...)
+			} else {
+				buf = append(buf, "false"...)
+			}
+		default:
+			buf = appendIngestJSONStringBytes(buf, f.data)
+		}
+	}
+	buf = append(buf, '}')
+	w.jsonScratch = buf
+	if len(id) == 0 {
+		id = w.nextGeneratedID()
+	}
+	out := w.cloneDocBytes(buf)
+	return id, out, nil
 }
 
 func (w *ingestWorkerState) encodeTSVDocument(cols []string, fields []ingestTSVField) ([]byte, []byte, error) {
@@ -2054,6 +3790,35 @@ func (w *ingestWorkerState) encodeTSVDocument(cols []string, fields []ingestTSVF
 
 func appendIngestJSONString(dst []byte, s string) []byte {
 	return appendIngestJSONStringBytes(dst, []byte(s))
+}
+
+// normalizeIngestTSVUTF8Bytes returns valid UTF-8 bytes matching the exact
+// invalid-sequence replacement behavior of appendIngestJSONStringBytes (each
+// invalid UTF-8 byte becomes U+FFFD). Valid UTF-8 (including ASCII) takes a
+// zero-allocation fast path and returns b directly.
+func normalizeIngestTSVUTF8Bytes(scratch, b []byte) (out []byte, nextScratch []byte) {
+	if utf8.Valid(b) {
+		return b, scratch
+	}
+	dst := scratch[:0]
+	start := 0
+	for i := 0; i < len(b); {
+		if b[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, b[start:i]...)
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	dst = append(dst, b[start:]...)
+	return dst, dst
 }
 
 func appendIngestJSONStringBytes(dst, b []byte) []byte {
@@ -2179,29 +3944,43 @@ type ingestTSVField struct {
 }
 
 func splitIngestTSVLineBounded(dst []ingestTSVField, line []byte, maxFields int) []ingestTSVField {
-	start := 0
-	for i := 0; i <= len(line); i++ {
-		if i == len(line) || line[i] == '\t' {
-			raw := line[start:i]
-			if len(raw) == 2 && raw[0] == '\\' && raw[1] == 'N' {
-				dst = append(dst, ingestTSVField{isNull: true})
-			} else {
-				dst = append(dst, ingestTSVField{data: unescapeIngestTSV(raw)})
-			}
-			if maxFields > 0 && len(dst) >= maxFields {
-				return dst
-			}
-			start = i + 1
-		}
-	}
-	return dst
+	return splitIngestTSVLineBoundedInto(dst, nil, line, maxFields)
 }
 
-func unescapeIngestTSV(raw []byte) []byte {
+func splitIngestTSVLineBoundedInto(dst []ingestTSVField, unescapeBuf *[]byte, line []byte, maxFields int) []ingestTSVField {
+	start := 0
+	for {
+		rel := bytes.IndexByte(line[start:], '\t')
+		var raw []byte
+		if rel < 0 {
+			raw = line[start:]
+		} else {
+			raw = line[start : start+rel]
+		}
+		if len(raw) == 2 && raw[0] == '\\' && raw[1] == 'N' {
+			dst = append(dst, ingestTSVField{isNull: true})
+		} else {
+			dst = append(dst, ingestTSVField{data: unescapeIngestTSVInto(unescapeBuf, raw)})
+		}
+		if rel < 0 || (maxFields > 0 && len(dst) >= maxFields) {
+			return dst
+		}
+		start += rel + 1
+	}
+}
+
+func unescapeIngestTSVInto(scratch *[]byte, raw []byte) []byte {
 	if bytes.IndexByte(raw, '\\') < 0 {
 		return raw
 	}
-	out := make([]byte, 0, len(raw))
+	var out []byte
+	var base int
+	if scratch != nil {
+		base = len(*scratch)
+		out = *scratch
+	} else {
+		out = make([]byte, 0, len(raw))
+	}
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != '\\' || i+1 >= len(raw) {
 			out = append(out, raw[i])
@@ -2254,7 +4033,15 @@ func unescapeIngestTSV(raw []byte) []byte {
 			out = append(out, raw[i])
 		}
 	}
+	if scratch != nil {
+		*scratch = out
+		return out[base:len(out):len(out)]
+	}
 	return out
+}
+
+func unescapeIngestTSV(raw []byte) []byte {
+	return unescapeIngestTSVInto(nil, raw)
 }
 
 func ingestHexDigitValue(b byte) (byte, bool) {
@@ -2408,7 +4195,18 @@ func (w *ingestWorkerState) parseTSVRowSchema(fields []ingestTSVField) ([]byte, 
 	if len(fields) != len(m.tsvToSchemaIdx) {
 		return nil, nil, fmt.Errorf("TSV expected %d columns, got %d", len(m.tsvToSchemaIdx), len(fields))
 	}
-	row := make([]RowValue, len(m.schema.Columns))
+	numCols := len(m.schema.Columns)
+	var row []RowValue
+	if w.canStreamPrebuiltRowSchema() {
+		if cap(w.rowScratch) < numCols {
+			w.rowScratch = make([]RowValue, numCols)
+		} else {
+			w.rowScratch = w.rowScratch[:numCols]
+		}
+		row = w.rowScratch
+	} else {
+		row = make([]RowValue, numCols)
+	}
 	for i := range row {
 		row[i] = RowNull()
 	}
@@ -2521,13 +4319,13 @@ func (w *ingestWorkerState) parseJSONRowSchema(line []byte) ([]byte, []RowValue,
 func decodeIngestTextCell(raw []byte, sc RowColumnDef) (RowValue, error) {
 	switch sc.Type {
 	case RowColInt64:
-		v, err := strconv.ParseInt(string(raw), 10, 64)
+		v, err := parseIngestInt64Bytes(raw, 64, false)
 		if err != nil {
 			return RowValue{}, fmt.Errorf("column %q invalid int64 %q", sc.Name, string(raw))
 		}
 		return RowInt64(v), nil
 	case RowColUint64:
-		v, err := strconv.ParseUint(string(raw), 10, 64)
+		v, err := parseIngestUint64Bytes(raw, 64, false)
 		if err != nil {
 			return RowValue{}, fmt.Errorf("column %q invalid uint64 %q", sc.Name, string(raw))
 		}
@@ -2539,7 +4337,7 @@ func decodeIngestTextCell(raw []byte, sc RowColumnDef) (RowValue, error) {
 		}
 		return RowFloat64(v), nil
 	case RowColBool:
-		b, ok := parseIngestBool(string(raw))
+		b, ok := parseIngestRowBoolBytes(raw)
 		if !ok {
 			return RowValue{}, fmt.Errorf("column %q invalid bool %q", sc.Name, string(raw))
 		}

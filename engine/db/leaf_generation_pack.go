@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -142,9 +143,16 @@ type LeafGenerationPackOptions struct {
 	// compressionTier selects the compresspolicy lifecycle tier for leaf
 	// packing. Zero defaults to TierGen1WarmRewrite; CompactStorage sets
 	// TierColdCompact.
-	compressionTier   compresspolicy.LifecycleTier
-	MaintenanceLimits LeafGenerationMaintenanceLimits
-	GenerationIDs     []uint64
+	compressionTier compresspolicy.LifecycleTier
+	// maxCopyAttempts overrides the default optimistic copy attempt budget (2)
+	// for callers such as CompactStorage operating under continuous writers.
+	maxCopyAttempts int
+	// shrinkBatchOnConflict allows CompactStorage to adaptively halve a
+	// multi-generation pack batch down to a single generation on pure publish
+	// conflict so smaller copy windows can land between continuous commits.
+	shrinkBatchOnConflict bool
+	MaintenanceLimits     LeafGenerationMaintenanceLimits
+	GenerationIDs         []uint64
 	// Sync is retained for API compatibility. Leaf-generation pack publication
 	// is always durable: copied records/pages, the promoted-directory entry, and
 	// the alternate meta page are synchronized before source generations can
@@ -327,15 +335,67 @@ func (db *DB) leafGenerationPackSelectedWithCarry(ctx context.Context, opts Leaf
 	if err := db.CheckStorageMaintenanceReady(); err != nil {
 		return stats, err
 	}
-	stats.SourceGenerationIDs = append(stats.SourceGenerationIDs, selectedPlan.CandidateGenerationIDs...)
-	stats.SourceBytesTotal = selectedPlan.CandidateBytesTotal
-	stats.SourceBytesLive = selectedPlan.CandidateBytesLive
-	stats.SourceBytesDead = selectedPlan.CandidateBytesDead
-	stats.SourceBytesToCopy = selectedPlan.CandidateBytesToCopy
-	stats.ExpectedReclaimBytes = selectedPlan.ExpectedReclaimBytes
-	stats.ExpectedReclaimRatioPPM = selectedPlan.ExpectedReclaimRatioPPM
-	stats.ExpectedReclaimPerByteCopiedPPM = selectedPlan.ExpectedReclaimPerByteCopiedPPM
-	return db.leafGenerationPackLocked(ctx, opts, selectedPlan, stats, carry)
+	if !opts.shrinkBatchOnConflict || opts.privateCOWOwner != nil || len(opts.GenerationIDs) <= 1 {
+		stats.SourceGenerationIDs = append(stats.SourceGenerationIDs, selectedPlan.CandidateGenerationIDs...)
+		stats.SourceBytesTotal = selectedPlan.CandidateBytesTotal
+		stats.SourceBytesLive = selectedPlan.CandidateBytesLive
+		stats.SourceBytesDead = selectedPlan.CandidateBytesDead
+		stats.SourceBytesToCopy = selectedPlan.CandidateBytesToCopy
+		stats.ExpectedReclaimBytes = selectedPlan.ExpectedReclaimBytes
+		stats.ExpectedReclaimRatioPPM = selectedPlan.ExpectedReclaimRatioPPM
+		stats.ExpectedReclaimPerByteCopiedPPM = selectedPlan.ExpectedReclaimPerByteCopiedPPM
+		return db.leafGenerationPackLocked(ctx, opts, selectedPlan, stats, carry)
+	}
+
+	curIDs := append([]uint64(nil), opts.GenerationIDs...)
+	curPlan := selectedPlan
+	var totalAttempts, totalAborts int
+	var totalRetryCopyNanos int64
+	var totalPrivatePagesDiscarded int
+	var totalRetryApplyStages LeafGenerationPackApplyStageStats
+	for {
+		attemptOpts := opts
+		attemptOpts.GenerationIDs = curIDs
+		// Fail fast on multi-generation contention so we quickly shrink to a
+		// smaller copy window; reserve the full retry budget for single-gen packs.
+		if len(curIDs) > 1 && attemptOpts.maxCopyAttempts > 2 {
+			attemptOpts.maxCopyAttempts = 2
+		}
+		attemptStats := LeafGenerationPackStats{
+			GenerationsRequested:            len(curIDs),
+			SourceGenerationIDs:             append([]uint64(nil), curPlan.CandidateGenerationIDs...),
+			SourceBytesTotal:                curPlan.CandidateBytesTotal,
+			SourceBytesLive:                 curPlan.CandidateBytesLive,
+			SourceBytesDead:                 curPlan.CandidateBytesDead,
+			SourceBytesToCopy:               curPlan.CandidateBytesToCopy,
+			ExpectedReclaimBytes:            curPlan.ExpectedReclaimBytes,
+			ExpectedReclaimRatioPPM:         curPlan.ExpectedReclaimRatioPPM,
+			ExpectedReclaimPerByteCopiedPPM: curPlan.ExpectedReclaimPerByteCopiedPPM,
+		}
+		resStats, packErr := db.leafGenerationPackLocked(ctx, attemptOpts, curPlan, attemptStats, carry)
+		totalAttempts += resStats.CopyAttempts
+		totalAborts += resStats.CopyAborts
+		totalRetryCopyNanos += resStats.RetryCopyTimeNanos
+		totalPrivatePagesDiscarded += resStats.PrivatePagesDiscarded
+		totalRetryApplyStages.add(resStats.RetryApplyStages)
+		resStats.CopyAttempts = totalAttempts
+		resStats.CopyAborts = totalAborts
+		resStats.RetryCopyTimeNanos = totalRetryCopyNanos
+		resStats.PrivatePagesDiscarded = totalPrivatePagesDiscarded
+		resStats.RetryApplyStages = totalRetryApplyStages
+		if packErr == nil || !compactStorageOnlyLeafPackPublishConflict(packErr) || len(curIDs) <= 1 {
+			return resStats, packErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return resStats, ctxErr
+		}
+		nextLen := len(curIDs) / 2
+		if nextLen < 1 {
+			nextLen = 1
+		}
+		curIDs = curIDs[:nextLen]
+		curPlan = shrinkLeafGenerationPackSelectedPlan(curPlan, curIDs)
+	}
 }
 
 func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationPackOptions, selectedPlan LeafGenerationPlan, stats LeafGenerationPackStats, carry *leafGenerationPackCarryResult) (LeafGenerationPackStats, error) {
@@ -442,7 +502,10 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			return stats, err
 		}
 	}
-	const maxCopyAttempts = 2
+	maxCopyAttempts := opts.maxCopyAttempts
+	if maxCopyAttempts <= 0 {
+		maxCopyAttempts = 2
+	}
 	directDest := leafGenerationPackUsesDirectDestination()
 	for attempt := 1; attempt <= maxCopyAttempts; attempt++ {
 		stats.CopyAttempts++
@@ -522,7 +585,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			carry.protectedRootsOverlapSourceMaintenance = rewriteStats.protectedRootsOverlapSourceMaintenance
 			carry.sourceLiveMovedByGeneration = cloneLeafGenerationLiveTotalsMap(rewriteStats.sourceLiveMovedByGeneration)
 		}
-		if errors.Is(rewriteErr, errLeafGenerationPackPublishConflict) {
+		if compactStorageOnlyLeafPackPublishConflict(rewriteErr) {
 			stats.CopyAborts++
 			stats.RetryCopyTimeNanos += rewriteStats.CopyTimeNanos
 			stats.PrivatePagesDiscarded += rewriteStats.PrivatePages
@@ -533,6 +596,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			if err := ctx.Err(); err != nil {
 				return stats, err
 			}
+			runtime.Gosched()
 			continue
 		}
 		if rewriteErr != nil {
@@ -967,5 +1031,72 @@ func filterLeafGenerationRawFileIDs(fileIDs []uint32) []uint32 {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i] < out[j]
 	})
+	return out
+}
+
+// compactStorageOnlyLeafPackPublishConflict reports whether err consists
+// strictly of transient leaf-generation-pack publish-basis conflicts. Any
+// joined cleanup, I/O, or recovery error causes this check to return false so
+// real failures are never masked as contention.
+func compactStorageOnlyLeafPackPublishConflict(err error) bool {
+	if err == errLeafGenerationPackPublishConflict {
+		return true
+	}
+	switch cause := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := cause.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, child := range causes {
+			if !compactStorageOnlyLeafPackPublishConflict(child) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return compactStorageOnlyLeafPackPublishConflict(cause.Unwrap())
+	default:
+		return false
+	}
+}
+
+func shrinkLeafGenerationPackSelectedPlan(plan LeafGenerationPlan, keepIDs []uint64) LeafGenerationPlan {
+	keep := make(map[uint64]struct{}, len(keepIDs))
+	for _, id := range keepIDs {
+		keep[id] = struct{}{}
+	}
+	out := plan
+	out.Candidates = nil
+	out.CandidateGenerationIDs = nil
+	out.CandidateBytesTotal = 0
+	out.CandidateBytesLive = 0
+	out.CandidateBytesDead = 0
+	out.CandidateBytesToCopy = 0
+	out.ExpectedReclaimBytes = 0
+	out.ExpectedReclaimRatioPPM = 0
+	out.ExpectedReclaimPerByteCopiedPPM = 0
+
+	for _, cand := range plan.Candidates {
+		if _, ok := keep[cand.GenerationID]; !ok {
+			continue
+		}
+		out.Candidates = append(out.Candidates, cand)
+		out.CandidateGenerationIDs = append(out.CandidateGenerationIDs, cand.GenerationID)
+		out.CandidateBytesTotal += cand.BytesTotal
+		out.CandidateBytesLive += cand.BytesLive
+		out.CandidateBytesDead += cand.BytesDead
+		out.CandidateBytesToCopy += cand.BytesToCopy
+	}
+	if len(out.CandidateGenerationIDs) == 0 {
+		out.CandidateGenerationIDs = append([]uint64(nil), keepIDs...)
+	}
+	out.ExpectedReclaimBytes = out.CandidateBytesDead
+	if out.CandidateBytesTotal > 0 && out.ExpectedReclaimBytes > 0 {
+		out.ExpectedReclaimRatioPPM = int((out.ExpectedReclaimBytes * 1_000_000) / out.CandidateBytesTotal)
+	}
+	if out.CandidateBytesToCopy > 0 && out.ExpectedReclaimBytes > 0 {
+		out.ExpectedReclaimPerByteCopiedPPM = int((out.ExpectedReclaimBytes * 1_000_000) / out.CandidateBytesToCopy)
+	}
 	return out
 }

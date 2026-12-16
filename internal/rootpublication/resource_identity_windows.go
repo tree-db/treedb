@@ -27,6 +27,8 @@ func linkStableChildFileNoReplace(*os.File, string, string) error {
 
 func stableRelativeNamespaceSupported() bool { return false }
 
+func canShareReadOnlyPinnedFile() bool { return false }
+
 // Windows does not provide the complete create/rename/remove plus parent-sync
 // contract advertised by StableRelativeNamespaceSupported. It does provide a
 // narrower create-only contract for append-only files: open the child relative

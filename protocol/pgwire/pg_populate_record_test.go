@@ -138,3 +138,36 @@ func TestPGWirePopulateRecordSearchPath(t *testing.T) {
 		t.Fatalf("restored search path failed: %+v", res)
 	}
 }
+
+func TestPGWirePopulateRecordPreparedNames(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	if res := client.simpleQuery(`CREATE TABLE rename_shape (old_name INTEGER)`); res.err != nil {
+		t.Fatal(res.err)
+	}
+	client.writeParse("populate", `SELECT r.* FROM jsonb_populate_record(NULL::rename_shape, '{"old_name":1,"new_name":2}') r`, nil)
+	client.writeDescribe('S', "populate")
+	client.writeSync()
+	before := client.readUntilReady(t)
+	if before.err != nil || len(before.cols) != 1 || before.cols[0].Name != "old_name" || before.cols[0].OID != OIDInt4 {
+		t.Fatalf("unexpected prepared description: %+v", before)
+	}
+
+	for _, q := range []string{
+		`DROP TABLE rename_shape`,
+		`CREATE TABLE rename_shape (new_name INTEGER)`,
+	} {
+		if res := client.simpleQuery(q); res.err != nil {
+			t.Fatalf("%s: %v", q, res.err)
+		}
+	}
+	client.writeBind("replaced", "populate", nil, nil, nil)
+	client.writeDescribe('P', "replaced")
+	client.writeExecute("replaced", 0)
+	client.writeSync()
+	after := client.readUntilReady(t)
+	if after.err == nil || after.err.Code != SQLStateFeatureNotSupported || len(after.rows) != 0 {
+		t.Fatalf("cached layout change should fail before sending rows: %+v", after)
+	}
+}

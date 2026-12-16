@@ -454,17 +454,18 @@ const (
 )
 
 type preparedStmt struct {
-	name         string
-	rawSQL       string
-	rewrittenSQL string
-	ast          tdbsql.Stmt
-	stmt         *stdsql.Stmt
-	paramOIDs    []uint32
-	cols         []colDesc
-	returnsRows  bool
-	kind         stmtKind
-	tag          string // fixed tag like "CREATE TABLE" or prefix like "SELECT "
-	tagHasCount  bool
+	name             string
+	rawSQL           string
+	rewrittenSQL     string
+	ast              tdbsql.Stmt
+	stmt             *stdsql.Stmt
+	paramOIDs        []uint32
+	cols             []colDesc
+	returnsRows      bool
+	kind             stmtKind
+	tag              string // fixed tag like "CREATE TABLE" or prefix like "SELECT "
+	tagHasCount      bool
+	checkColumnNames bool
 
 	// Precomputed StreamSelect eligibility and column projection metadata
 	// populated once at Parse time; live RowSchema OIDs are still validated on
@@ -1223,6 +1224,7 @@ func (c *connHandler) handleParse(payload []byte) error {
 
 		if ps.returnsRows {
 			ps.cols = c.describeSelectASTWithParams(classifyAST, ps.paramOIDs)
+			ps.checkColumnNames = tdbsql.UsesPGPopulateRecord(classifyAST)
 			initStreamSelectMeta(ps)
 		}
 
@@ -1595,7 +1597,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			if len(p.cols) == 0 {
 				p.cols = liveCols
-			} else if !colsMatchSignature(p.cols, liveCols) {
+			} else if !colsMatchSignature(p.cols, liveCols) || (ps.checkColumnNames && !colsMatchNames(p.cols, liveCols)) {
 				p.closeRows()
 				return c.failExtended(&PGError{
 					Code:    SQLStateFeatureNotSupported,
@@ -3756,6 +3758,16 @@ func colsMatchSignature(cached, live []colDesc) bool {
 	}
 	for i := range cached {
 		if cached[i].OID != live[i].OID {
+			return false
+		}
+	}
+	return true
+}
+
+// The caller has already checked the column count.
+func colsMatchNames(cached, live []colDesc) bool {
+	for i := range cached {
+		if cached[i].Name != live[i].Name {
 			return false
 		}
 	}

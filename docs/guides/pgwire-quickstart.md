@@ -179,6 +179,10 @@ where the row encoding alone would lose the declared type, such as
 `INTEGER`, `SMALLINT`, `REAL`, `VARCHAR` and `JSON`. Row data bytes are
 unchanged. Earlier schemas without this metadata use their canonical
 storage types, for example `BIGINT` for an integer stored as int64.
+Before downgrading to an older writer, take a backup. An older binary
+can discard these declarations when it rewrites a collection's metadata.
+Restore the backup before upgrading again if the declarations must be
+preserved.
 
 Run the Embedded SQL and pgwire regression cases from the repository
 root with the parallelism assigned to the compute lease.

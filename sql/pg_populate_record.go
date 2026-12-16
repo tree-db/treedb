@@ -2,6 +2,7 @@ package sql
 
 import (
 	stdsql "database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,6 +16,37 @@ func isPopulateRecordFunc(name string) bool {
 	case "JSON_POPULATE_RECORD", "JSONB_POPULATE_RECORD",
 		"JSON_POPULATE_RECORDSET", "JSONB_POPULATE_RECORDSET":
 		return true
+	}
+	return false
+}
+
+// UsesPGPopulateRecord reports whether the statement has a populate record
+// source. Pgwire uses this at Parse to protect the resulting field names.
+func UsesPGPopulateRecord(stmt Stmt) bool {
+	sel, ok := stmt.(*SelectStmt)
+	return ok && selectUsesPGPopulateRecord(sel)
+}
+
+func selectUsesPGPopulateRecord(sel *SelectStmt) bool {
+	if sel == nil || !sel.HasExtended {
+		return false
+	}
+	sourceUsesPopulate := func(tf *TableFunc, sub *SelectStmt) bool {
+		return (tf != nil && isPopulateRecordFunc(tf.Name)) || selectUsesPGPopulateRecord(sub)
+	}
+	if sourceUsesPopulate(sel.From.TableFunc, sel.From.Subquery) ||
+		(sel.Join != nil && sourceUsesPopulate(sel.Join.TableFunc, sel.Join.Subquery)) {
+		return true
+	}
+	for _, join := range sel.ExtraJoins {
+		if sourceUsesPopulate(join.TableFunc, join.Subquery) {
+			return true
+		}
+	}
+	for _, cte := range sel.With {
+		if selectUsesPGPopulateRecord(cte.Query) {
+			return true
+		}
 	}
 	return false
 }
@@ -178,12 +210,47 @@ func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFu
 	return out, nil
 }
 
-func (s *populateRecordSchema) table(alias string) *memTable {
+func (s *populateRecordSchema) columnNames() []string {
 	cols := make([]string, len(s.output))
 	for i, col := range s.output {
 		cols[i] = col.name
 	}
-	tbl := newMemTable(cols)
+	return cols
+}
+
+func collectTableFuncOutputNames(ref TableRef, mgr *collections.CollectionManager) ([]string, bool) {
+	if !isPopulateRecordFunc(ref.TableFunc.Name) {
+		return tableFuncColumnNames(ref.TableFunc, ref.Alias, ref.ColumnAliases), true
+	}
+	schema, err := resolvePopulateRecordSchema(mgr, ref.TableFunc, ref.ColumnAliases)
+	if err != nil {
+		return nil, false
+	}
+	return schema.columnNames(), true
+}
+
+// LATERAL rewrites copy table function nodes while retaining the parsed cast
+// target. Use that identity to reuse one layout for each expansion site for
+// the lifetime of the execution, including table functions in nested queries.
+func (ec *extendedExecCtx) populateRecordSchema(tf *TableFunc, colAliases []string) (*populateRecordSchema, error) {
+	target := tf.populateTarget
+	if target != nil {
+		if schema := ec.populateSchemas[target]; schema != nil {
+			return schema, nil
+		}
+	}
+	schema, err := resolvePopulateRecordSchema(ec.mgr, tf, colAliases)
+	if err == nil && target != nil {
+		if ec.populateSchemas == nil {
+			ec.populateSchemas = make(map[*populateCastTarget]*populateRecordSchema)
+		}
+		ec.populateSchemas[target] = schema
+	}
+	return schema, err
+}
+
+func (s *populateRecordSchema) table(alias string) *memTable {
+	tbl := newMemTable(s.columnNames())
 	for i, field := range s.fields {
 		if strings.HasSuffix(field.NormType, "[]") {
 			markAsPGArrayCol(&tbl.asPGArrayCols, i)
@@ -236,7 +303,7 @@ func validatePopulateRecordArgs(tf *TableFunc) error {
 }
 
 func (ec *extendedExecCtx) evalPopulateRecordFunc(tf *TableFunc, alias string, colAliases []string, outer *outerScope, empty *memTable) (*memTable, error) {
-	schema, err := resolvePopulateRecordSchema(ec.mgr, tf, colAliases)
+	schema, err := ec.populateRecordSchema(tf, colAliases)
 	if err != nil {
 		return nil, err
 	}
@@ -255,9 +322,16 @@ func (ec *extendedExecCtx) evalPopulateRecordFunc(tf *TableFunc, alias string, c
 			if err != nil {
 				return nil, err
 			}
-			v, err = evalSQLCastValue(v, schema.fields[i].NormType)
+			field := schema.fields[i]
+			v, err = evalSQLCastValue(v, field.NormType)
 			if err != nil {
 				return nil, wrapJSONCastError(err)
+			}
+			jsonType := strings.TrimSuffix(field.Type, "[]")
+			if jsonType == "JSON" || jsonType == "JSONB" {
+				if err := validatePopulateJSONBase(v, jsonType); err != nil {
+					return nil, err
+				}
 			}
 			base[i] = v
 		}
@@ -289,4 +363,19 @@ func (ec *extendedExecCtx) evalPopulateRecordFunc(tf *TableFunc, alias string, c
 		return nil, err
 	}
 	return tbl, nil
+}
+
+// v has the normalized cast's representation. JSON text stays in that
+// representation so absent fields in the input inherit the supplied JSON.
+func validatePopulateJSONBase(v query.Value, jsonType string) error {
+	if v.Kind == query.KindArray {
+		for _, elem := range v.Elems {
+			if err := validatePopulateJSONBase(elem, jsonType); err != nil {
+				return err
+			}
+		}
+	} else if !v.IsNullOrMissing() && !json.Valid(v.Bytes) {
+		return pgTableFuncErr(sqlStateInvalidTextRepr, "invalid input syntax for type %s", strings.ToLower(jsonType))
+	}
+	return nil
 }

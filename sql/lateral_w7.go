@@ -289,11 +289,13 @@ func (ec *extendedExecCtx) lateralJoinIsCorrelated(stmt *SelectStmt, j *JoinClau
 }
 
 type lateralOuterBinding struct {
-	ec    *extendedExecCtx
-	left  *memTable
-	row   []query.Value
-	scope *outerScope
-	err   error
+	ec               *extendedExecCtx
+	left             *memTable
+	row              []query.Value
+	scope            *outerScope
+	err              error
+	validateOnly     bool
+	knownSelectScope bool
 }
 
 func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, innerCols, localAliases map[string]bool) Expr {
@@ -332,6 +334,17 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 	return &LiteralExpr{Val: val}
 }
 
+func lateralHasInnerIdent(id *IdentExpr, aliases, columns, localAliases map[string]bool) bool {
+	if len(id.Parts) == 0 {
+		return false
+	}
+	root := id.Parts[0]
+	if len(id.Parts) >= 3 && (aliases[root+"."+id.Parts[1]] || (root == "public" && aliases[id.Parts[1]])) {
+		return true
+	}
+	return columns[root] || localAliases[root] || (len(id.Parts) > 1 && aliases[root])
+}
+
 func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ctes map[string]*memTable) Expr {
 	if e == nil || b.err != nil {
 		return e
@@ -349,7 +362,11 @@ func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ct
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		return b.substituteIdent(n, ia, ic, la)
+		resolved := b.substituteIdent(n, ia, ic, la)
+		if resolved == n && b.knownSelectScope && !lateralHasInnerIdent(n, ia, ic, la) {
+			b.err = fmt.Errorf("%w: unresolved column %q in populate record argument", ErrUnsupportedSQL, n.Path())
+		}
+		return resolved
 	case *LiteralExpr, *ParamExpr:
 		return e
 	case *BinaryExpr:
@@ -513,10 +530,21 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 	if sub == nil || b.err != nil {
 		return sub
 	}
-	ia, ic, err := b.ec.resolveInnerScope(sub, b.scope, scopeCTEs)
-	if err != nil {
-		b.err = err
-		return sub
+	var ia, ic map[string]bool
+	if b.validateOnly {
+		// Inspect known nested scopes without running a subquery just to
+		// describe an empty join. Schemaless sources still bind at execution.
+		ia, ic = collectInnerScope(sub, b.ec.mgr, scopeCTEs)
+		prev := b.knownSelectScope
+		b.knownSelectScope = ic != nil
+		defer func() { b.knownSelectScope = prev }()
+	} else {
+		var err error
+		ia, ic, err = b.ec.resolveInnerScope(sub, b.scope, scopeCTEs)
+		if err != nil {
+			b.err = err
+			return sub
+		}
 	}
 	effAliases := mergeShadowMap(shadowAliases, ia)
 	effCols := mergeShadowMap(shadowCols, ic)
@@ -675,7 +703,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 			colIdx[c] = nLeft + i
 		}
 	}
-	var outHidden, outAsPGArrayCols []bool
+	var outHidden, outAsPGArrayCols, outAsJSONBCols []bool
 	if len(left.hidden) > 0 || len(right.hidden) > 0 {
 		outHidden = make([]bool, nLeft+nRight)
 		copy(outHidden[:nLeft], left.hidden)
@@ -685,6 +713,11 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		outAsPGArrayCols = make([]bool, nLeft+nRight)
 		copy(outAsPGArrayCols[:nLeft], left.asPGArrayCols)
 		copy(outAsPGArrayCols[nLeft:], right.asPGArrayCols)
+	}
+	if len(left.asJSONBCols) > 0 || len(right.asJSONBCols) > 0 {
+		outAsJSONBCols = make([]bool, nLeft+nRight)
+		copy(outAsJSONBCols[:nLeft], left.asJSONBCols)
+		copy(outAsJSONBCols[nLeft:], right.asJSONBCols)
 	}
 	outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
 	for k, v := range left.rootAliases {
@@ -702,6 +735,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		columns:       outCols,
 		hidden:        outHidden,
 		asPGArrayCols: outAsPGArrayCols,
+		asJSONBCols:   outAsJSONBCols,
 		colIndex:      colIdx,
 		rootAliases:   outRoots,
 	}
@@ -806,7 +840,7 @@ func (ec *extendedExecCtx) execLateralJoin(
 	if len(left.rows) == 0 {
 		var rightSchema *memTable
 		if j.TableFunc != nil && isPopulateRecordFunc(j.TableFunc.Name) {
-			binding := lateralOuterBinding{ec: ec, left: left, scope: leftScope}
+			binding := lateralOuterBinding{ec: ec, left: left, scope: leftScope, validateOnly: true}
 			tf := binding.rewriteTableFunc(j.TableFunc, nil, nil, ec.ctes)
 			if binding.err != nil {
 				return nil, 0, binding.err
@@ -814,7 +848,7 @@ func (ec *extendedExecCtx) execLateralJoin(
 			if err := validatePopulateRecordArgs(tf); err != nil {
 				return nil, 0, err
 			}
-			schema, err := resolvePopulateRecordSchema(ec.mgr, tf, j.ColumnAliases)
+			schema, err := ec.populateRecordSchema(tf, j.ColumnAliases)
 			if err != nil {
 				return nil, 0, err
 			}

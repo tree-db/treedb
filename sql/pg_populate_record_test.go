@@ -21,6 +21,9 @@ func TestPGPopulateRecord(t *testing.T) {
 		`CREATE TABLE populate_shape (id BIGINT PRIMARY KEY, n INT, label TEXT)`,
 		`CREATE TABLE populate_src (id BIGINT PRIMARY KEY, doc JSONB)`,
 		`CREATE TABLE populate_empty (id BIGINT PRIMARY KEY, doc JSONB)`,
+		`CREATE TABLE populate_json (j JSON, k JSONB, jarr JSON[])`,
+		`CREATE TABLE populate_json_src (id BIGINT PRIMARY KEY, doc JSONB)`,
+		`INSERT INTO populate_json_src VALUES (1, '{"j":{"a":1},"k":{"b":2}}')`,
 		`CREATE TABLE "MixedShape" ("TextField" TEXT)`,
 		`CREATE TABLE "int" (id BIGINT PRIMARY KEY)`,
 		`INSERT INTO populate_src VALUES (1, '{"n":7}'), (2, '[{"n":8},{}]'), (3, NULL)`,
@@ -46,11 +49,30 @@ func TestPGPopulateRecord(t *testing.T) {
 		{`SELECT s.id, r.id, r.n FROM populate_src s CROSS JOIN LATERAL jsonb_populate_record(ROW(s.id, 8, NULL)::populate_shape, '{}') r ORDER BY s.id`, []string{"1", "1", "8", "2", "2", "8", "3", "3", "8"}},
 		{`SELECT s.id, r.n FROM populate_src s LEFT JOIN LATERAL jsonb_populate_recordset(NULL::populate_shape, CASE WHEN s.id = 2 THEN s.doc END) r ON true ORDER BY s.id, r.n`, []string{"1", "<NULL>", "2", "8", "2", "<NULL>", "3", "<NULL>"}},
 		{`SELECT p.* FROM populate_empty e CROSS JOIN LATERAL json_populate_record(NULL::populate_shape, e.doc) AS p`, nil},
+		{`SELECT p.* FROM populate_empty e CROSS JOIN LATERAL json_populate_record(NULL::populate_shape, (SELECT e.doc)) AS p`, nil},
+		{`SELECT j, k FROM jsonb_populate_record(ROW('{"a":1}','"scalar"',NULL)::populate_json, '{}')`, []string{`{"a":1}`, `"scalar"`}},
+		{`SELECT r.k || r.k FROM populate_json_src s CROSS JOIN LATERAL jsonb_populate_record(NULL::populate_json, s.doc) AS r`, []string{`{"b":2}`}},
 	} {
 		if got := pgTableFuncsW6Strings(t, db, tc.sql); !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("%s: got %v, want %v", tc.sql, got, tc.want)
 		}
 	}
+	nestedSQL := `SELECT p.* FROM populate_empty e CROSS JOIN LATERAL (
+		SELECT * FROM jsonb_populate_record(NULL::populate_shape, '{}') WITH ORDINALITY AS r(k)
+		WHERE e.id = 1
+	) p`
+	nested, err := db.Query(nestedSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	columns, err := nested.Columns()
+	if err != nil || !reflect.DeepEqual(columns, []string{"k", "n", "label", "ordinality"}) || nested.Next() {
+		t.Fatalf("empty LATERAL result columns %v, error %v", columns, err)
+	}
+	if err := nested.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, tc := range []struct{ sql, state string }{
 		{`SELECT * FROM jsonb_populate_record(NULL::populate_shape, 'null')`, "22023"},
 		{`SELECT * FROM json_populate_recordset(NULL::populate_shape, '{}')`, "22023"},
@@ -66,6 +88,9 @@ func TestPGPopulateRecord(t *testing.T) {
 		{`SELECT * FROM jsonb_populate_record(NULL, '{}')`, "42804"},
 		{`SELECT * FROM jsonb_populate_record(7::int, '{}')`, "42804"},
 		{`SELECT * FROM jsonb_populate_record(ROW(1,2)::populate_shape, '{}')`, "42846"},
+		{`SELECT * FROM jsonb_populate_record(ROW('bad',NULL,NULL)::populate_json, '{}')`, "22P02"},
+		{`SELECT * FROM jsonb_populate_record(ROW(NULL,'bad',NULL)::populate_json, '{}')`, "22P02"},
+		{`SELECT * FROM jsonb_populate_record(ROW(NULL,NULL,ARRAY['bad'])::populate_json, '{}')`, "22P02"},
 	} {
 		rows, err := db.Query(tc.sql)
 		if err == nil {
@@ -80,6 +105,7 @@ func TestPGPopulateRecord(t *testing.T) {
 		`SELECT * FROM populate_src s CROSS JOIN jsonb_populate_record(NULL::populate_shape, s.doc) r`,
 		`SELECT * FROM populate_src s CROSS JOIN LATERAL jsonb_populate_record(NULL::populate_shape, missing.doc) r`,
 		`SELECT * FROM populate_empty s CROSS JOIN LATERAL jsonb_populate_record(ROW(s.id,missing.n,NULL)::populate_shape, s.doc) r`,
+		`SELECT * FROM populate_empty s CROSS JOIN LATERAL jsonb_populate_record(NULL::populate_shape, CASE WHEN s.id = 1 THEN (SELECT missing_col) ELSE '{}' END) r`,
 	} {
 		pgTableFuncsW6AssertUnsupported(t, db, q)
 	}

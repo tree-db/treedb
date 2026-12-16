@@ -369,15 +369,16 @@ func (*resolvedExistsExpr) exprNode() {}
 type extendedTableLoader func(ctx context.Context, col *collections.Collection, name, alias string, budget *memBudget) (*memTable, error)
 
 type extendedExecCtx struct {
-	ctx          context.Context
-	mgr          *collections.CollectionManager
-	params       []ParamValue
-	qParams      []query.Value
-	opts         query.QueryOptions
-	budget       *memBudget
-	ctes         map[string]*memTable
-	visitedViews map[string]bool
-	loadTable    extendedTableLoader
+	ctx             context.Context
+	mgr             *collections.CollectionManager
+	params          []ParamValue
+	qParams         []query.Value
+	opts            query.QueryOptions
+	budget          *memBudget
+	ctes            map[string]*memTable
+	visitedViews    map[string]bool
+	populateSchemas map[*populateCastTarget]*populateRecordSchema
+	loadTable       extendedTableLoader
 }
 
 type outerScope struct {
@@ -2212,20 +2213,13 @@ func collectTableRefColumns(ref TableRef, mgr *collections.CollectionManager, ct
 
 func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) (map[string]bool, bool) {
 	if ref.TableFunc != nil {
-		if isPopulateRecordFunc(ref.TableFunc.Name) {
-			schema, err := resolvePopulateRecordSchema(mgr, ref.TableFunc, ref.ColumnAliases)
-			if err != nil {
-				return nil, false
-			}
-			cols := make(map[string]bool, len(schema.output))
-			for _, col := range schema.output {
-				cols[col.name] = true
-			}
-			return cols, true
+		names, ok := collectTableFuncOutputNames(ref, mgr)
+		if !ok {
+			return nil, false
 		}
-		cols := make(map[string]bool, 4)
-		for _, c := range tableFuncColumnNames(ref.TableFunc, ref.Alias, ref.ColumnAliases) {
-			cols[c] = true
+		cols := make(map[string]bool, len(names))
+		for _, name := range names {
+			cols[name] = true
 		}
 		return cols, true
 	}
@@ -2340,7 +2334,7 @@ func collectAliasedSelectOutputColumnsSeen(sel *SelectStmt, colAliases []string,
 
 func collectOrderedTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) ([]string, bool) {
 	if ref.TableFunc != nil {
-		return tableFuncColumnNames(ref.TableFunc, ref.Alias, ref.ColumnAliases), true
+		return collectTableFuncOutputNames(ref, mgr)
 	}
 	if ref.Subquery != nil {
 		ordered, ok := collectOrderedSelectOutputColumnsSeen(ref.Subquery, mgr, ctes, seenViews)

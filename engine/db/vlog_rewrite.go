@@ -4129,6 +4129,15 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 
 	systemOpts := systemRootOrderedPublishOptions(db)
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, systemOpts.outerLeavesInValueLog)
+	if trackValueLogRefDelta {
+		shared, err := rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, systemRoot, false, true, nil)
+		if err != nil {
+			return err
+		}
+		if shared {
+			trackValueLogRefDelta = false
+		}
+	}
 	tracker := newAllocTracker(idx.allocator)
 	newSystemRoot, retired, metrics, touched, vlogRefDelta, changed, err := db.applyRewriteSwapsToRootLocked(idx, state, systemRoot, systemOpts, tracker, swaps, trackValueLogRefDelta)
 	if err != nil {
@@ -4262,6 +4271,15 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 		return err
 	}
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, rootOpts.outerLeavesInValueLog)
+	if trackValueLogRefDelta {
+		shared, err := rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, collectionRoot, false, false, target.descriptorAliases)
+		if err != nil {
+			return err
+		}
+		if shared {
+			trackValueLogRefDelta = false
+		}
+	}
 	tracker := newAllocTracker(idx.allocator)
 	freeTrackedOnErr := func(err error) error {
 		if freeErr := tracker.FreeAll(); freeErr != nil {
@@ -4385,12 +4403,18 @@ func (db *DB) applyRewriteSwapsToRootLocked(idx *indexGen, state *DBState, rootI
 		releaseValueLogRefDelta(vlogRefDelta)
 		return rootID, nil, metrics, nil, nil, false, err
 	}
-	newRoot, retired, metrics, err := rootZipper.Apply(rootID, b)
+	applyRes, err := rootZipper.ApplyWithOptions(rootID, b, zipper.ApplyOptions{})
 	if err != nil {
 		releaseValueLogRefDelta(vlogRefDelta)
 		return rootID, nil, metrics, nil, nil, false, err
 	}
-	return newRoot, retired, metrics, touched, vlogRefDelta, true, nil
+	if vlogRefDelta != nil && opts.outerLeavesInValueLog {
+		if err := recordRewriteAppliedRawLeafPositives(rootZipper, &applyRes, rootID, applyRes.RootID, vlogRefDelta); err != nil {
+			releaseValueLogRefDelta(vlogRefDelta)
+			return rootID, nil, metrics, nil, nil, false, err
+		}
+	}
+	return applyRes.RootID, applyRes.PendingRetiredPages, applyRes.Metrics, touched, vlogRefDelta, true, nil
 }
 
 func (db *DB) canTrackRewriteValueLogRefDelta(baseSeq uint64, outerLeavesInValueLog bool) bool {
@@ -4403,6 +4427,65 @@ func (db *DB) prepareRewriteOuterLeafDependencyReuse(delta *valueLogRefDelta, ou
 	}
 	delta.outerLeafDependencyReuse = true
 	return addOuterLeafSegmentsToValueLogRefDelta(db.leafPageLog, delta)
+}
+
+func recordRewriteAppliedRawLeafPositives(z *zipper.Zipper, res *zipper.ApplyResult, oldRoot, newRoot uint64, delta *valueLogRefDelta) error {
+	if z == nil || res == nil || delta == nil {
+		return nil
+	}
+	_, err := z.RawLeafReferenceDelta(res, oldRoot, newRoot, func(fileID uint32, change int64) error {
+		if change > 0 && fileID != 0 {
+			delta.addPositive(fileID, change)
+		}
+		return nil
+	})
+	return err
+}
+
+// rewriteRootSharedWithOtherMaintenanceRoot reports whether targetRoot is
+// aliased by another maintenance root that will NOT move atomically with this
+// rewrite commit. maintenanceReachabilityRoots deduplicates roots by ID, so
+// splitting an aliased root leaves the original root reachable under another
+// alias and would make decrementing oldPtr in vlogRefDelta undercount.
+func rewriteRootSharedWithOtherMaintenanceRoot(idx *indexGen, state *DBState, userRoot, systemRoot, targetRoot uint64, isUserRoot, isSystemRoot bool, coveredAliases [][]byte) (bool, error) {
+	if targetRoot == 0 {
+		return false, nil
+	}
+	if !isUserRoot && targetRoot == userRoot {
+		return true, nil
+	}
+	if !isSystemRoot && targetRoot == systemRoot {
+		return true, nil
+	}
+	if isUserRoot && targetRoot == systemRoot {
+		return true, nil
+	}
+	if systemRoot == 0 || idx == nil || idx.pager == nil || state == nil {
+		return false, nil
+	}
+	descriptors, err := vacuumCollectCollectionRootDescriptors(idx.pager, newValueReader(state.ValueLogSet), systemRoot)
+	if err != nil {
+		return false, err
+	}
+	for _, descriptor := range descriptors {
+		if descriptor.rootID != targetRoot {
+			continue
+		}
+		if isUserRoot || isSystemRoot {
+			return true, nil
+		}
+		covered := false
+		for _, alias := range coveredAliases {
+			if bytes.Equal(alias, descriptor.key) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func subtractReplacedSystemDescriptorPointers(idx *indexGen, state *DBState, systemRoot uint64, aliasKeys [][]byte, delta *valueLogRefDelta) error {
@@ -4519,6 +4602,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 	db.rootReuseMu.RLock()
 	db.mu.RLock()
 	rootID := db.meta.UserRootPageID
+	baseSysRoot := db.meta.SystemRootPageID
 	baseSeq := db.meta.CommitSeq
 	baseLeafGenVersion := db.leafGenerationStateVersion
 	state := db.state.Load()
@@ -4550,6 +4634,15 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 	b.Reserve(len(swaps))
 
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, db.indexOuterLeavesInValueLog)
+	if trackValueLogRefDelta {
+		shared, err := rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, baseSysRoot, rootID, true, false, nil)
+		if err != nil {
+			return false, err
+		}
+		if shared {
+			trackValueLogRefDelta = false
+		}
+	}
 	rewriteDelta, err := collectRewriteSwapPointerMatches(tr, b, swaps, trackValueLogRefDelta)
 	if err != nil {
 		return false, err
@@ -4565,7 +4658,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 	tracker := newAllocTracker(idx.allocator)
 	z := idx.zipper.CloneWithAllocator(tracker)
 	z.SetLeafPageReader(db.rewriteLeafPageReaderForState(state))
-	newRoot, retired, metrics, err := z.Apply(rootID, b)
+	applyRes, err := z.ApplyWithOptions(rootID, b, zipper.ApplyOptions{})
 	if err != nil {
 		freeErr := tracker.FreeAll()
 		if freeErr != nil {
@@ -4573,6 +4666,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 		}
 		return false, err
 	}
+	newRoot, retired, metrics := applyRes.RootID, applyRes.PendingRetiredPages, applyRes.Metrics
 	var vlogRefDelta *valueLogRefDelta
 	if trackValueLogRefDelta {
 		vlogRefDelta = rewriteDelta
@@ -4582,6 +4676,15 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 	}()
+	if vlogRefDelta != nil && db.indexOuterLeavesInValueLog {
+		if err := recordRewriteAppliedRawLeafPositives(z, &applyRes, rootID, newRoot, vlogRefDelta); err != nil {
+			freeErr := tracker.FreeAll()
+			if freeErr != nil {
+				return false, errors.Join(err, freeErr)
+			}
+			return false, err
+		}
+	}
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, db.indexOuterLeavesInValueLog); err != nil {
 		freeErr := tracker.FreeAll()
 		if freeErr != nil {
@@ -4722,6 +4825,15 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 	b.Reserve(len(swaps))
 
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, db.indexOuterLeavesInValueLog)
+	if trackValueLogRefDelta {
+		shared, err := rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, sysRoot, rootID, true, false, nil)
+		if err != nil {
+			return err
+		}
+		if shared {
+			trackValueLogRefDelta = false
+		}
+	}
 	rewriteDelta, err := collectRewriteSwapPointerMatches(tr, b, swaps, trackValueLogRefDelta)
 	if err != nil {
 		return err
@@ -4737,13 +4849,14 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 	tracker := newAllocTracker(idx.allocator)
 	z := idx.zipper.CloneWithAllocator(tracker)
 	z.SetLeafPageReader(db.rewriteLeafPageReaderForState(state))
-	newRoot, retired, metrics, err := z.Apply(rootID, b)
+	applyRes, err := z.ApplyWithOptions(rootID, b, zipper.ApplyOptions{})
 	if err != nil {
 		if freeErr := tracker.FreeAll(); freeErr != nil {
 			return errors.Join(err, freeErr)
 		}
 		return err
 	}
+	newRoot, retired, metrics := applyRes.RootID, applyRes.PendingRetiredPages, applyRes.Metrics
 	var vlogRefDelta *valueLogRefDelta
 	if trackValueLogRefDelta {
 		vlogRefDelta = rewriteDelta
@@ -4753,6 +4866,14 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 	}()
+	if vlogRefDelta != nil && db.indexOuterLeavesInValueLog {
+		if err := recordRewriteAppliedRawLeafPositives(z, &applyRes, rootID, newRoot, vlogRefDelta); err != nil {
+			if freeErr := tracker.FreeAll(); freeErr != nil {
+				return errors.Join(err, freeErr)
+			}
+			return err
+		}
+	}
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, db.indexOuterLeavesInValueLog); err != nil {
 		if freeErr := tracker.FreeAll(); freeErr != nil {
 			return errors.Join(err, freeErr)

@@ -313,3 +313,68 @@ func TestApplyRewriteSwapBatchSerialized_ReclaimsAllocatedPagesOnLeafLogError(t 
 		t.Fatalf("leaked unpublished replacement pages on leaf-log error: allocDelta=%d freeDelta=%d", allocDelta, freeDelta)
 	}
 }
+
+func TestValueLogRewriteOnline_AliasedUserAndCollectionRootFallsBackCleanly(t *testing.T) {
+	d, _ := openLeafGenerationGCTestDB(t)
+	dir := d.Dir()
+
+	val := bytes.Repeat([]byte("aliased-user-root-val|"), 64)
+	ptr := appendPointersInNewSegment(t, dir, 0, 1, 80_000, 1, func(int) []byte {
+		return val
+	})[0]
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("k/alias"), ptr); err != nil {
+		_ = b.Close()
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close batch: %v", err)
+	}
+
+	// Alias the current UserRootPageID via a collection root descriptor.
+	d.mu.RLock()
+	userRoot := d.meta.UserRootPageID
+	d.mu.RUnlock()
+	if _, err := d.PublishSystemRootIterator(mustFrozenRawMemtable(t,
+		maintenanceTestCollectionRootKey, encodeMaintenanceRootID(userRoot),
+	).NewIterator(nil, nil)); err != nil {
+		t.Fatalf("PublishSystemRootIterator(alias): %v", err)
+	}
+
+	// Warm tracker so rewrite sees a valid tracker at baseSeq.
+	if _, err := d.referencedValueLogSegments(context.Background()); err != nil {
+		t.Fatalf("warm referencedValueLogSegments: %v", err)
+	}
+
+	// ValueLogRewriteOnline rewrites the user root first (splitting the alias)
+	// and then the collection root. It must NOT underflow valueLogRefTracker.
+	stats, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs: []uint32{ptr.FileID},
+		BatchSize:     1,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(aliased root): %v", err)
+	}
+	if stats.RecordsCopied == 0 {
+		t.Fatalf("expected rewritten records, stats=%+v", stats)
+	}
+
+	gotUser, err := d.Get([]byte("k/alias"))
+	if err != nil {
+		t.Fatalf("Get(k/alias): %v", err)
+	}
+	if !bytes.Equal(gotUser, val) {
+		t.Fatalf("user root value mismatch after aliased rewrite")
+	}
+	gotColl := readCollectionRootValue(t, d, maintenanceTestCollectionRootKey, []byte("k/alias"))
+	if !bytes.Equal(gotColl, val) {
+		t.Fatalf("collection root value mismatch after aliased rewrite")
+	}
+}

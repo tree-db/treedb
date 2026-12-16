@@ -595,6 +595,11 @@ func executeTextV2SearchWithContextAtSnapshot(
 	if maxPostingsScanned == 0 {
 		maxPostingsScanned = normalizeTextSearchFallbackMaxPostingsScanned(candidateLimit, len(terms), 0)
 	}
+	response.Stats.TextCandidatesRequested = uint64(candidateLimit)
+	if response.Explain != nil {
+		response.Explain.CandidateLimit = candidateLimit
+		response.Explain.MaxPostingsScanned = maxPostingsScanned
+	}
 	textSearchExplainSetServingPath(response.Explain, TextSearchExplainPathExactPostings, false)
 
 	candidates := make(map[uint64]*textV2SearchCandidate)

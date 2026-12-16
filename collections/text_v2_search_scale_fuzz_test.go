@@ -247,7 +247,10 @@ func TestSearchTextContext_CancellationNonRLS(t *testing.T) {
 		}
 	}
 
-	// Deterministic mid-scan cancellation across OR, AND, and phrase Block-Max paths.
+	// Deterministic mid-scan cancellation across OR, AND, phrase, and exact-fallback paths.
+	// Use a 1,000-doc corpus and cancel after 6 Err() checks so cancellation fires
+	// AFTER posting scan progress (TextPostingsScanned > 0).
+	_, _, bigCol := seedHighFreqTextV2Collection(t, 1000, true)
 	midQueries := []TextSearchOptions{
 		{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorOR, TopK: 10},
 		{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorAND, TopK: 10},
@@ -255,14 +258,33 @@ func TestSearchTextContext_CancellationNonRLS(t *testing.T) {
 		{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorOR, TopK: 10, textV2DisableBlockMax: true},
 	}
 	for i, q := range midQueries {
-		midCtx := &cancelAfterNContext{Context: context.Background(), remaining: 3}
-		resp, err := col.SearchTextContext(midCtx, q)
+		midCtx := &cancelAfterNContext{Context: context.Background(), remaining: 8}
+		resp, err := bigCol.SearchTextContext(midCtx, q)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("mid-scan[%d]: expected context.Canceled, got %v", i, err)
+		}
+		if resp.Stats.TextPostingsScanned == 0 {
+			t.Fatalf("mid-scan[%d]: canceled before scanning any postings (TextPostingsScanned=0)", i)
 		}
 		if errors.Is(err, ErrTextIndexUnavailable) || resp.Stats.FailClosedReason != "" {
 			t.Fatalf("mid-scan[%d]: cancellation wrapped as unavailable/corrupt: err=%v reason=%q", i, err, resp.Stats.FailClosedReason)
 		}
+	}
+
+	// Verify unset-limit exact fallback reports finite effective limits in Stats and Explain.
+	fbResp, err := col.SearchTextContext(context.Background(), TextSearchOptions{
+		IndexName:             "fts",
+		Query:                 "the engine",
+		Operator:              TextSearchOperatorOR,
+		TopK:                  10,
+		Explain:               true,
+		textV2DisableBlockMax: true,
+	})
+	if err != nil {
+		t.Fatalf("exact fallback explain: %v", err)
+	}
+	if fbResp.Stats.TextCandidatesRequested == 0 || fbResp.Explain == nil || fbResp.Explain.CandidateLimit == 0 || fbResp.Explain.MaxPostingsScanned == 0 {
+		t.Fatalf("exact fallback did not report finite effective limits: stats=%+v explain=%+v", fbResp.Stats, fbResp.Explain)
 	}
 }
 

@@ -620,6 +620,11 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 	if maxPostingsScanned == 0 {
 		maxPostingsScanned = normalizeTextSearchFallbackMaxPostingsScanned(candidateLimit, len(uniqueTerms), 0)
 	}
+	response.Stats.TextCandidatesRequested = uint64(candidateLimit)
+	if response.Explain != nil {
+		response.Explain.CandidateLimit = candidateLimit
+		response.Explain.MaxPostingsScanned = maxPostingsScanned
+	}
 	phraseTermIndexes := textV2PhraseTermIndexes(phrase.terms, uniqueTerms)
 
 	candidates := make(map[uint64]*textV2SearchCandidate)

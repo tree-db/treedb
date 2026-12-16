@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"treedb.dev/engine/page"
@@ -999,6 +1000,73 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			return db.checkpoint(maintenanceLocked)
 		}); err != nil {
 			return stats, err
+		}
+	}
+
+	// When index.db is already large and fragmented before a multi-pass
+	// leaf-generation-pack, vacuum index.db first so leaf-pack walks a dense,
+	// compact index instead of repeatedly traversing and inflating a massive
+	// bloated index.db (e.g. 267 GiB -> ~25 GiB) across up to 32 passes.
+	if opts.Mode != CompactStorageQuick &&
+		db.indexOuterLeavesInValueLog &&
+		opts.LeafPackMaxPasses > 0 &&
+		compactStorageIndexBytes(before) >= compactStoragePrePackIndexVacuumMinBytes() {
+		prePackIndexDebt := initialIndexDebt
+		if !prePackIndexDebt.IndexVacuumRequired && db.compactStorageExpectedVacuumSlotCopies() == 2 {
+			refreshedDebt, debtErr := db.compactStorageIndexVacuumDebtForExecution(ctx, opts, owner)
+			if debtErr != nil {
+				return stats, fmt.Errorf("pre-pack-index-vacuum-plan: %w", debtErr)
+			}
+			prePackIndexDebt = refreshedDebt
+		}
+		if prePackIndexDebt.IndexVacuumRequired {
+			preVacuumCompleted := false
+			vacuumErr := db.runCompactStoragePhase(&stats, "pre-pack-index-vacuum", func() error {
+				if db.compactStorageExpectedVacuumSlotCopies() == 2 && !db.commandWAL &&
+					owner == nil && !db.nativeSemanticActive.Load() &&
+					runtime.GOOS != "windows" && !db.readOnly {
+					if err := db.refreshDurableRootFallback(); err != nil && !compactStorageFallbackRefreshNonConvergence(err) {
+						return err
+					}
+				}
+				return db.compactStorageVacuumIndexOnlineWithOwner(ctx, !maintenanceLocked, owner)
+			})
+			phase := &stats.Phases[len(stats.Phases)-1]
+			phase.Required = true
+			phase.Reason = prePackIndexDebt.IndexVacuumReason
+			switch {
+			case vacuumErr == nil:
+				phase.Status = CompactStoragePhaseStatusSucceeded
+				stats.IndexVacuum = db.vacuumOnlineStatsSnapshot()
+				preVacuumCompleted = true
+			case errors.Is(vacuumErr, ErrVacuumUnsupported):
+				phase.Status = CompactStoragePhaseStatusUnsupported
+				phase.Reason = vacuumErr.Error()
+				phase.Skipped = true
+				phase.SkipReason = vacuumErr.Error()
+			case compactStorageIndexVacuumTransient(vacuumErr):
+				phase.Status = CompactStoragePhaseStatusDeferred
+				phase.Reason = vacuumErr.Error()
+				phase.Skipped = true
+				phase.SkipReason = vacuumErr.Error()
+			default:
+				phase.Status = CompactStoragePhaseStatusFailed
+				phase.Reason = vacuumErr.Error()
+				return stats, vacuumErr
+			}
+			if preVacuumCompleted {
+				if err := db.runCompactStoragePhase(&stats, "checkpoint-after-pre-pack-index-vacuum", func() error {
+					if err := db.checkpoint(maintenanceLocked); err != nil {
+						return err
+					}
+					if err := db.refreshDurableRootFallbackWithOwner(owner); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
+						return err
+					}
+					return nil
+				}); err != nil {
+					return stats, err
+				}
+			}
 		}
 	}
 
@@ -2717,6 +2785,28 @@ func (db *DB) runCompactStoragePhase(stats *CompactStorageStats, name string, fn
 		db.compactStorageAfterPhase(name)
 	}
 	return nil
+}
+
+const defaultCompactStoragePrePackIndexVacuumMinBytes int64 = 1 << 30
+
+// compactStoragePrePackIndexVacuumMinBytesOverride overrides the 1 GiB
+// index.db size threshold for running pre-pack-index-vacuum in tests.
+var compactStoragePrePackIndexVacuumMinBytesOverride atomic.Int64
+
+func compactStoragePrePackIndexVacuumMinBytes() int64 {
+	if v := compactStoragePrePackIndexVacuumMinBytesOverride.Load(); v > 0 {
+		return v
+	}
+	return defaultCompactStoragePrePackIndexVacuumMinBytes
+}
+
+func compactStorageIndexBytes(usage []CompactStorageUsage) int64 {
+	for _, u := range usage {
+		if u.Name == "index" {
+			return u.Bytes
+		}
+	}
+	return 0
 }
 
 func (db *DB) compactStorageUsage() ([]CompactStorageUsage, error) {

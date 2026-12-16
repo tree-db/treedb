@@ -189,7 +189,17 @@ type CompactStorageOptions struct {
 	// concurrent writes advance CommitSeq during the scan. Fenced deletion
 	// audits always require exact revalidation, and stale-accepted audits
 	// never update valueLogRefTracker or populate the audit reuse session.
+	// When DryRun is also true and O(1) index freelist/retired metadata
+	// already proves actionable index vacuum debt, CompactStoragePlan takes
+	// the O(1) metadata-first fast path without scanning outer leaf pages.
 	AllowStaleAuditSnapshot bool
+
+	// MetadataOnly restricts CompactStoragePlan (DryRun) to O(1) metadata-only
+	// debt assessment (durable/allocator freelist free+retired page counts,
+	// warm ref-tracker and leaf-generation cache lookups, and domain file sizes)
+	// without walking the B-tree index or reading/decrypting outer leaf pages in
+	// leaf_vlog. Ignored when DryRun is false.
+	MetadataOnly bool
 
 	// SyncEachPhase asks rewrite/pack phases to fsync each durable batch.
 	SyncEachPhase bool
@@ -369,6 +379,8 @@ type CompactStorageAuditStats struct {
 	PointerProjections            uint64 `json:"pointer_projections"`
 	GroupedRecordDedupeHits       uint64 `json:"grouped_record_dedupe_hits"`
 	PhysicalBytesRead             uint64 `json:"physical_bytes_read"`
+	OuterLeafReads                uint64 `json:"outer_leaf_reads,omitempty"`
+	MetadataFastPath              bool   `json:"metadata_fast_path,omitempty"`
 	LastStructuralReuseMissReason string `json:"last_structural_reuse_miss_reason,omitempty"`
 }
 
@@ -835,6 +847,14 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		return stats, err
 	}
 	stats.Before = before
+
+	if opts.DryRun {
+		if fastStats, used, err := db.tryCompactStorageMetadataFastPlan(ctx, opts, before, owner); err != nil {
+			return stats, err
+		} else if used {
+			return fastStats, nil
+		}
+	}
 
 	if !opts.DryRun && db.indexOuterLeavesInValueLog {
 		commitSeq := uint64(1)

@@ -2726,14 +2726,6 @@ func (db *DB) Checkpoint() (err error) {
 }
 
 func (db *DB) checkpointContext(ctx context.Context) (err error) {
-	return db.checkpointContextWithOptions(ctx, false)
-}
-
-func (db *DB) checkpointContextNoAutoVacuum(ctx context.Context) (err error) {
-	return db.checkpointContextWithOptions(ctx, true)
-}
-
-func (db *DB) checkpointContextWithOptions(ctx context.Context, skipAutoVacuum bool) (err error) {
 	start := time.Now()
 	defer func() {
 		db.observePublicCheckpoint(start, err)
@@ -2749,7 +2741,28 @@ func (db *DB) checkpointContextWithOptions(ctx context.Context, skipAutoVacuum b
 	}
 	defer db.lifecycleMu.RUnlock()
 	if db.cached != nil {
-		return db.checkpointCachedForPublicCommandWALContextWithOptions(ctx, skipAutoVacuum)
+		return db.checkpointCachedForPublicCommandWALContext(ctx)
+	}
+	return db.backend.CheckpointAndConvergeCommandWAL()
+}
+
+func (db *DB) checkpointContextNoAutoVacuum(ctx context.Context) (err error) {
+	start := time.Now()
+	defer func() {
+		db.observePublicCheckpoint(start, err)
+	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := db.beginPublicOperation(); err != nil {
+		return err
+	}
+	defer db.lifecycleMu.RUnlock()
+	if db.cached != nil {
+		return db.checkpointCachedForPublicCommandWALContextWithOptions(ctx, true)
 	}
 	return db.backend.CheckpointAndConvergeCommandWAL()
 }

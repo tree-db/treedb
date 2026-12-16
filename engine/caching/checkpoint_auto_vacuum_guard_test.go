@@ -43,15 +43,29 @@ func TestCheckpoint_AutoVacuumSkipsLargeIndexDB(t *testing.T) {
 		indexOuterLeavesInValueLog: true,
 	}
 	if err := db.maybeVacuumSparseIndexOnCheckpoint(false); err != nil {
-		t.Fatalf("expected >= 512 MiB index.db to skip FragmentationReport, got err=%v", err)
+		t.Fatalf("expected >= 512 MiB outer-leaf index.db to skip FragmentationReport, got err=%v", err)
 	}
 
-	// Below the 512 MiB ceiling (>= 64 MiB), the check still runs as expected.
+	// Pager-leaf databases with DisableWAL/ExternalCommandWAL (disableJournal: true)
+	// must also honor the 512 MiB ceiling after reaching the sparse-check cadence.
+	pagerDB := &DB{
+		backend:        backend,
+		disableJournal: true,
+	}
+	pagerDB.checkpointRuns.Store(checkpointSparseIndexCheckEveryNoops)
+	if err := pagerDB.maybeVacuumSparseIndexOnCheckpoint(false); err != nil {
+		t.Fatalf("expected >= 512 MiB pager-leaf index.db to skip FragmentationReport, got err=%v", err)
+	}
+
+	// Below the 512 MiB ceiling (>= 64 MiB), both branches still run as expected.
 	if err := os.Truncate(indexPath, 64<<20); err != nil {
 		t.Fatalf("truncate index.db to 64 MiB: %v", err)
 	}
 	if err := db.maybeVacuumSparseIndexOnCheckpoint(false); !errors.Is(err, fragCalledErr) {
-		t.Fatalf("expected 64 MiB index.db to invoke FragmentationReport, got err=%v", err)
+		t.Fatalf("expected 64 MiB outer-leaf index.db to invoke FragmentationReport, got err=%v", err)
+	}
+	if err := pagerDB.maybeVacuumSparseIndexOnCheckpoint(false); !errors.Is(err, fragCalledErr) {
+		t.Fatalf("expected 64 MiB pager-leaf index.db to invoke FragmentationReport, got err=%v", err)
 	}
 }
 

@@ -28142,6 +28142,21 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 	if !ok {
 		return nil
 	}
+	var (
+		indexFileSize int64
+		hasIndexFile  bool
+	)
+	if provider, ok := db.backend.(backendStorageDirProvider); ok {
+		if backendDir := provider.Dir(); backendDir != "" {
+			if info, statErr := os.Stat(filepath.Join(backendDir, "index.db")); statErr == nil {
+				indexFileSize = info.Size()
+				hasIndexFile = true
+				if indexFileSize >= checkpointAutoVacuumMaxIndexBytes {
+					return nil
+				}
+			}
+		}
+	}
 	// When outer leaves live in the value log (or command-WAL is enabled),
 	// index.db holds only internal B-tree nodes and system metadata. Skip
 	// routine sparse-fill checks so normal checkpoints stay fast, and only
@@ -28149,15 +28164,7 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 	// physical bloat (>= 64 MiB on disk with > 66% dead/freelist space, e.g.
 	// after multi-generation COW bulk loads with many secondary indexes).
 	if db.indexOuterLeavesInValueLog || !db.disableJournal {
-		backendDir := ""
-		if provider, ok := db.backend.(backendStorageDirProvider); ok {
-			backendDir = provider.Dir()
-		}
-		if backendDir == "" {
-			return nil
-		}
-		info, statErr := os.Stat(filepath.Join(backendDir, "index.db"))
-		if statErr != nil || info.Size() < 64<<20 || info.Size() >= checkpointAutoVacuumMaxIndexBytes {
+		if !hasIndexFile || indexFileSize < 64<<20 {
 			return nil
 		}
 		runs := db.checkpointRuns.Load() + 1
@@ -28180,7 +28187,7 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 			return nil
 		}
 		liveBytes := (userPages + sysPages + colPages + 2) * uint64(page.PageSize)
-		if liveBytes*3 >= uint64(info.Size()) {
+		if liveBytes*3 >= uint64(indexFileSize) {
 			return nil
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), checkpointAutoVacuumTimeout)

@@ -208,8 +208,11 @@ func TestOptionsForSemanticGroupedFrameCacheDefaults(t *testing.T) {
 func TestOptionsForSemanticValueLogCompressionDefaults(t *testing.T) {
 	for _, profile := range []Profile{ProfileCommandWALRelaxed, ProfileCommandWALDurable, ProfileNoWALFast} {
 		opts := OptionsForSemantic(profile, t.TempDir())
-		if opts.ValueLog.Compression != ValueLogCompressionBlock {
-			t.Fatalf("OptionsForSemantic(%s).ValueLog.Compression=%v want %v", profile, opts.ValueLog.Compression, ValueLogCompressionBlock)
+		if opts.ValueLog.Compression != ValueLogCompressionAuto {
+			t.Fatalf("OptionsForSemantic(%s).ValueLog.Compression=%v want %v", profile, opts.ValueLog.Compression, ValueLogCompressionAuto)
+		}
+		if opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+			t.Fatalf("OptionsForSemantic(%s).ValueLog.CompressionGoal=%v want %v", profile, opts.ValueLog.CompressionGoal, CompressionGoalAuto)
 		}
 		if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
 			t.Fatalf("OptionsForSemantic(%s).ValueLog.BlockCodec=%v want %v", profile, opts.ValueLog.BlockCodec, ValueLogBlockZSTD)

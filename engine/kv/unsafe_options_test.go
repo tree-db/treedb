@@ -107,22 +107,28 @@ func TestOptions_InvalidValueLogAutoPolicy(t *testing.T) {
 
 func TestOptions_DefaultValueLogCompressionBlockZSTDAndNoWALFastBlock(t *testing.T) {
 	// Default Open resolves to ProfileCommandWALDurable, which uses dictionary-free
-	// ValueLogCompressionBlock + ValueLogBlockZSTD (no background dict/auto selector).
+	// ValueLogCompressionAuto + ValueLogBlockZSTD (Gen 0 auto-selector active, no
+	// background dictionary trainer).
 	dir := t.TempDir()
 	db, err := treedb.Open(treedb.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 	stats := db.Stats()
-	if _, ok := stats["treedb.cache.vlog_auto.probe_attempts"]; ok {
+	if _, ok := stats["treedb.cache.vlog_auto.probe_attempts"]; !ok {
 		_ = db.Close()
-		t.Fatalf("did not expect auto compression stats key in default command_wal_durable block/zstd configuration")
+		t.Fatalf("expected auto compression stats key in default command_wal_durable auto configuration")
+	}
+	if _, ok := stats["treedb.cache.vlog_dict.trainer.profile_attempts"]; ok {
+		_ = db.Close()
+		t.Fatalf("did not expect dict trainer stats key in default command_wal_durable configuration")
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 
-	// ProfileNoWALFast keeps block/lz4 fast defaults without auto selector stats.
+	// ProfileNoWALFast uses dictionary-free ValueLogCompressionAuto + LZ4 seed
+	// without starting background dictionary training.
 	fastDir := t.TempDir()
 	fastDB, err := treedb.Open(treedb.OptionsFor(treedb.ProfileNoWALFast, fastDir))
 	if err != nil {
@@ -131,11 +137,11 @@ func TestOptions_DefaultValueLogCompressionBlockZSTDAndNoWALFastBlock(t *testing
 	defer fastDB.Close()
 
 	fastStats := fastDB.Stats()
-	if _, ok := fastStats["treedb.cache.vlog_auto.probe_attempts"]; ok {
-		t.Fatalf("did not expect auto compression stats key in no_wal_fast block/lz4 configuration")
+	if _, ok := fastStats["treedb.cache.vlog_auto.probe_attempts"]; !ok {
+		t.Fatalf("expected auto compression stats key in no_wal_fast auto configuration")
 	}
 	if _, ok := fastStats["treedb.cache.vlog_dict.trainer.profile_attempts"]; ok {
-		t.Fatalf("did not expect dict trainer stats key in no_wal_fast block/lz4 configuration")
+		t.Fatalf("did not expect dict trainer stats key in no_wal_fast configuration")
 	}
 }
 

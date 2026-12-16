@@ -3925,16 +3925,22 @@ func (db *DB) leafLogAppendCompressionSelector() *vlogCompressionSelector {
 	if db == nil || !db.indexOuterLeavesInValueLog {
 		return nil
 	}
-	return db.newValueLogCompressionSelector()
+	return db.newValueLogCompressionSelectorForTier(compresspolicy.TierGen0HotLeaf)
 }
 
 func (db *DB) newValueLogCompressionSelector() *vlogCompressionSelector {
+	return db.newValueLogCompressionSelectorForTier(compresspolicy.TierGen0HotValue)
+}
+
+func (db *DB) newValueLogCompressionSelectorForTier(tier compresspolicy.LifecycleTier) *vlogCompressionSelector {
 	if db == nil {
 		return nil
 	}
+	intent := db.compressPolicyIntent(tier, db.valueLogBlockCodec)
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
 	seedCodec := db.valueLogBlockCodec
-	if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionAuto && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoThroughput {
-		seedCodec = valuelog.BlockCodecLZ4
+	if dec.Enabled && dec.Codec != valuelog.BlockCodecNone {
+		seedCodec = dec.Codec
 	}
 	sel := newVlogCompressionSelectorWithSeed(
 		normalizeVlogAutoPolicy(db.valueLogAutoPolicy),
@@ -3943,6 +3949,7 @@ func (db *DB) newValueLogCompressionSelector() *vlogCompressionSelector {
 		seedCodec,
 	)
 	sel.disableDictLZ4 = db.cow != nil
+	sel.setIntent(intent)
 	return sel
 }
 
@@ -5357,7 +5364,11 @@ func (db *DB) dictBytesForLane(ctx context.Context, l *lane, dictID uint64) ([]b
 }
 
 func (db *DB) templateCompressionEnabled() bool {
-	return db != nil && db.valueLogTemplateEnabled && db.valueLogTemplateEngine != nil && db.templateStore != nil
+	return db != nil &&
+		db.valueLogCompressionGoal != compresspolicy.GoalOff &&
+		db.valueLogTemplateEnabled &&
+		db.valueLogTemplateEngine != nil &&
+		db.templateStore != nil
 }
 
 func (db *DB) valueLogTemplateEncodeRecords(records []valuelog.Record) ([]valuelog.Record, bool) {
@@ -14761,40 +14772,40 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	valueLogBlockCodec := normalizeVlogBlockCodec(opts.ValueLogBlockCodec)
 	valueLogAllowOuterLeafZSTD := opts.ValueLogAllowOuterLeafZSTD
 	valueLogHotBlockCodecMinLZ := opts.ValueLogGenerationHotBlockCodecMinLZ
+	policyDurability := compresspolicy.DurabilityStrictFsync
+	if disableJournal && !opts.ExternalCommandWAL {
+		policyDurability = compresspolicy.DurabilityNoFsync
+	} else if opts.RelaxedSync {
+		policyDurability = compresspolicy.DurabilityRelaxed
+	}
+	policyDisableGen := valueLogGenerationPolicy != backenddb.ValueLogGenerationHotWarmCold
 	if valueLogCompressionGoal != compresspolicy.GoalAuto {
-		durability := compresspolicy.DurabilityStrictFsync
-		if disableJournal && !opts.ExternalCommandWAL {
-			durability = compresspolicy.DurabilityNoFsync
-		} else if opts.RelaxedSync {
-			durability = compresspolicy.DurabilityRelaxed
-		}
-		disableGen := valueLogGenerationPolicy != backenddb.ValueLogGenerationHotWarmCold
 		gen0Val := compresspolicy.Resolve(compresspolicy.Intent{
 			Goal:       valueLogCompressionGoal,
 			Tier:       compresspolicy.TierGen0HotValue,
-			Durability: durability,
-			Override:   compresspolicy.ExplicitOverride{DisableGenerational: disableGen},
+			Durability: policyDurability,
+			Override:   compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
 		}, compresspolicy.StreamObservation{})
 		gen0Leaf := compresspolicy.Resolve(compresspolicy.Intent{
 			Goal:       valueLogCompressionGoal,
 			Tier:       compresspolicy.TierGen0HotLeaf,
-			Durability: durability,
+			Durability: policyDurability,
 			Override: compresspolicy.ExplicitOverride{
 				AllowOuterLeafZSTD:  valueLogAllowOuterLeafZSTD,
-				DisableGenerational: disableGen,
+				DisableGenerational: policyDisableGen,
 			},
 		}, compresspolicy.StreamObservation{})
 		gen1 := compresspolicy.Resolve(compresspolicy.Intent{
 			Goal:       valueLogCompressionGoal,
 			Tier:       compresspolicy.TierGen1WarmRewrite,
-			Durability: durability,
-			Override:   compresspolicy.ExplicitOverride{DisableGenerational: disableGen},
+			Durability: policyDurability,
+			Override:   compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
 		}, compresspolicy.StreamObservation{})
 		if !gen0Val.Enabled && !gen1.Enabled {
 			valueLogCompressionMode = vlogCompressionOff
 			valueLogHotBlockCodecMinLZ = false
 		} else {
-			valueLogCompressionMode = vlogCompressionBlock
+			valueLogCompressionMode = vlogCompressionAuto
 			if gen1.Enabled && gen1.Codec != valuelog.BlockCodecNone {
 				valueLogBlockCodec = gen1.Codec
 			} else if gen0Val.Enabled && gen0Val.Codec != valuelog.BlockCodecNone {
@@ -14807,16 +14818,35 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		}
 	}
 	valueLogBlockTargetBytes := valuelog.NormalizeBlockTargetCompressedBytes(opts.ValueLogBlockTargetCompressedBytes)
+	valueLogAutoPolicy := normalizeVlogAutoPolicy(opts.ValueLogAutoPolicy)
+	gen0ValIntent := compresspolicy.Intent{
+		Goal:       valueLogCompressionGoal,
+		Tier:       compresspolicy.TierGen0HotValue,
+		Durability: policyDurability,
+		Override: compresspolicy.ExplicitOverride{
+			HasMode:             true,
+			Mode:                vlogCompressionModeToPolicy(uint8(valueLogCompressionMode)),
+			HasBlockCodec:       true,
+			BlockCodec:          valueLogBlockCodec,
+			HasAutoPolicy:       true,
+			AutoPolicy:          vlogAutoPolicyToPolicy(uint8(valueLogAutoPolicy)),
+			AllowOuterLeafZSTD:  valueLogAllowOuterLeafZSTD,
+			DisableLeafHotMinLZ: !envBoolDefaultTrue(envLeafVlogHotMinLZ),
+			HotValueLogMinLZ:    valueLogHotBlockCodecMinLZ,
+			DisableGenerational: policyDisableGen,
+		},
+	}
+	defaultHoldBytes, defaultProbeBytes := compresspolicy.Gen0IncompressibleHoldCadence(gen0ValIntent)
 	valueLogIncompressibleHold := opts.ValueLogIncompressibleHoldBytes
 	if valueLogIncompressibleHold <= 0 {
-		valueLogIncompressibleHold = defaultVlogHoldBytes
+		valueLogIncompressibleHold = int(defaultHoldBytes)
 	}
 	if valueLogIncompressibleHold < 64<<10 {
 		valueLogIncompressibleHold = 64 << 10
 	}
 	valueLogIncompressibleProbe := opts.ValueLogIncompressibleProbeBytes
 	if valueLogIncompressibleProbe <= 0 {
-		valueLogIncompressibleProbe = defaultVlogProbeBytes
+		valueLogIncompressibleProbe = int(defaultProbeBytes)
 	}
 	if valueLogIncompressibleProbe < 64<<10 {
 		valueLogIncompressibleProbe = 64 << 10
@@ -14824,11 +14854,10 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	if valueLogIncompressibleProbe > valueLogIncompressibleHold {
 		valueLogIncompressibleProbe = valueLogIncompressibleHold
 	}
-	valueLogAutoPolicy := normalizeVlogAutoPolicy(opts.ValueLogAutoPolicy)
 
 	valueLogDictTrain := opts.ValueLogDictTrain
-	if valueLogCompressionMode == vlogCompressionOff || valueLogCompressionMode == vlogCompressionBlock {
-		// Explicit off/block mode bypasses dictionary writes and training.
+	if valueLogCompressionMode == vlogCompressionOff || valueLogCompressionMode == vlogCompressionBlock || !compresspolicy.AllowsDict(gen0ValIntent) {
+		// Explicit off/block mode or dict-disallowed goals bypass dictionary writes and training.
 		valueLogDictTrain.TrainBytes = -1
 	} else if valueLogDictTrain.TrainBytes == 0 {
 		// "auto" and explicit "dict" modes are expected to train dictionaries by
@@ -14894,7 +14923,10 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	default:
 		return nil, fmt.Errorf("cachingdb: unsupported ValueLogTemplateMode=%d", valueLogTemplateMode)
 	}
-	valueLogTemplateEnabled := valueLogTemplateMode != template.TemplateOff
+	// Suppress template encoding (TemplateOnly/TemplatePrepass) on new writes
+	// under CompressionGoalOff while keeping template lookup/decoding intact for
+	// reading existing template-encoded records.
+	valueLogTemplateEnabled := valueLogTemplateMode != template.TemplateOff && valueLogCompressionGoal != compresspolicy.GoalOff
 	valueLogTemplateCfg := template.NormalizeConfig(opts.ValueLogTemplateConfig)
 	valueLogTemplateDecodeOpts := opts.ValueLogTemplateDecodeOptions
 	if valueLogTemplateDecodeOpts == (template.DecodeOptions{}) {
@@ -14988,8 +15020,8 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	// minimize hot-path CPU overhead.
 	pausedSampleStride := uint64(256)
 	selectorSeedCodec := valueLogBlockCodec
-	if valueLogCompressionMode == vlogCompressionAuto && valueLogAutoPolicy != vlogAutoThroughput {
-		selectorSeedCodec = valuelog.BlockCodecLZ4
+	if gen0ValDec := compresspolicy.Resolve(gen0ValIntent, compresspolicy.StreamObservation{}); gen0ValDec.Enabled && gen0ValDec.Codec != valuelog.BlockCodecNone {
+		selectorSeedCodec = gen0ValDec.Codec
 	}
 
 	lanes := make([]lane, laneCount)
@@ -15006,6 +15038,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			selectorSeedCodec,
 		)
 		lanes[i].vlogCompressionSelector.disableDictLZ4 = cowMode
+		lanes[i].vlogCompressionSelector.setIntent(gen0ValIntent)
 	}
 	if valueLogGenerationPolicyUint8 == uint8(backenddb.ValueLogGenerationHotWarmCold) && len(lanes) >= 3 {
 		// Reserve one lane for warm and one for cold; remaining lanes serve hot.
@@ -20070,16 +20103,30 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 	}
 	retainedStorageFirstBatch := db.retainedStorageFirstValueLogAuto(rawPayloadBytes, selectorUnitPayloadBytes, records)
 	autoRawBypass := templateOnly || db.shouldBypassAutoRawValueCompression(dictID, records, selectorUnitPayloadBytes, payloadKindForFallback)
+	hadDictInput := dictID != 0
 	writeMode, blockCodec, selectorProbe := vlogWriteOff, db.valueLogBlockCodec, false
 	if !autoRawBypass {
 		writeMode, blockCodec, selectorProbe = db.resolveVlogWriteMode(l, dictID, selectorPayloadBytes, selectorUnitPayloadBytes, outerLeafPayloadsOnly)
 	}
-	normalizeNoDictBlockCodec := func() {
+	normalizeNoDictBlockCodec := func(dictFallback bool) {
 		if writeMode != vlogWriteBlock {
 			return
 		}
-		if codec, ok := db.preferLeafPageBlockCodec(l, selectorUnitPayloadBytes, blockCodec); ok {
-			blockCodec = codec
+		if selectorProbe {
+			if db.isLeafLogAppendLane(l) && !db.valueLogAllowOuterLeafZSTD && db.valueLogCompressionGoal != compresspolicy.GoalStorageDense {
+				if codec, ok := db.preferLeafPageBlockCodec(l, selectorUnitPayloadBytes, blockCodec); ok {
+					blockCodec = codec
+				}
+			}
+			return
+		}
+		if db.isLeafLogAppendLane(l) {
+			if codec, ok := db.preferLeafPageBlockCodec(l, selectorUnitPayloadBytes, blockCodec); ok {
+				blockCodec = codec
+			}
+			return
+		}
+		if !dictFallback && l != nil && l.vlogCompressionSelector != nil {
 			return
 		}
 		compressionMode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
@@ -20095,7 +20142,10 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 		blockCodec = chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 	}
 	forceRetainedStorageFirstBlock := func() {
-		if templateOnly || !retainedStorageFirstBatch || mode == vlogCompressionOff || dictID != 0 {
+		if templateOnly || selectorProbe || !retainedStorageFirstBatch || mode == vlogCompressionOff || dictID != 0 {
+			return
+		}
+		if l != nil && l.vlogCompressionSelector != nil && l.vlogCompressionSelector.inIncompressibleHold() {
 			return
 		}
 		writeMode = vlogWriteBlock
@@ -20106,7 +20156,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(hadDictInput)
 		forceRetainedStorageFirstBlock()
 	}
 	blockMode := writeMode == vlogWriteBlock
@@ -20119,7 +20169,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 			blockMode = writeMode == vlogWriteBlock
 		}
@@ -20128,7 +20178,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 		dictID = 0
 		dict = nil
 		writeMode = dictFallbackWriteMode(writeMode)
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(true)
 		forceRetainedStorageFirstBlock()
 		blockMode = writeMode == vlogWriteBlock
 	}
@@ -20138,7 +20188,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 			blockMode = writeMode == vlogWriteBlock
 		}
@@ -20150,7 +20200,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 			blockMode = writeMode == vlogWriteBlock
 		}
@@ -21035,16 +21085,30 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 		}
 		return next
 	}
+	hadDictInput := dictID != 0
 	writeMode, blockCodec, selectorProbe := vlogWriteOff, db.valueLogBlockCodec, false
 	if !templateOnly {
 		writeMode, blockCodec, selectorProbe = db.resolveVlogWriteMode(l, dictID, len(value), len(value), outerLeafPayload)
 	}
-	normalizeNoDictBlockCodec := func() {
+	normalizeNoDictBlockCodec := func(dictFallback bool) {
 		if writeMode != vlogWriteBlock {
 			return
 		}
-		if codec, ok := db.preferLeafPageBlockCodec(l, len(value), blockCodec); ok {
-			blockCodec = codec
+		if selectorProbe {
+			if db.isLeafLogAppendLane(l) && !db.valueLogAllowOuterLeafZSTD && db.valueLogCompressionGoal != compresspolicy.GoalStorageDense {
+				if codec, ok := db.preferLeafPageBlockCodec(l, len(value), blockCodec); ok {
+					blockCodec = codec
+				}
+			}
+			return
+		}
+		if db.isLeafLogAppendLane(l) {
+			if codec, ok := db.preferLeafPageBlockCodec(l, len(value), blockCodec); ok {
+				blockCodec = codec
+			}
+			return
+		}
+		if !dictFallback && l != nil && l.vlogCompressionSelector != nil {
 			return
 		}
 		compressionMode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
@@ -21060,7 +21124,10 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 		blockCodec = chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 	}
 	forceRetainedStorageFirstBlock := func() {
-		if templateOnly || !retainedStorageFirstValue || mode == vlogCompressionOff || dictID != 0 {
+		if templateOnly || selectorProbe || !retainedStorageFirstValue || mode == vlogCompressionOff || dictID != 0 {
+			return
+		}
+		if l != nil && l.vlogCompressionSelector != nil && l.vlogCompressionSelector.inIncompressibleHold() {
 			return
 		}
 		writeMode = vlogWriteBlock
@@ -21070,7 +21137,7 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(hadDictInput)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 {
@@ -21080,7 +21147,7 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 		}
 	}
@@ -21088,14 +21155,14 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 		dictID = 0
 		dict = nil
 		writeMode = dictFallbackWriteMode(writeMode)
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(true)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 && db.valueLogAutotuneOptions.DisableBelowValueBytes > 0 && len(value) < db.valueLogAutotuneOptions.DisableBelowValueBytes {
 		dictID = 0
 		dict = nil
 		writeMode = dictFallbackWriteMode(writeMode)
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(true)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 && len(dict) == 0 {
@@ -21105,7 +21172,7 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 		}
 	}
@@ -38555,10 +38622,9 @@ func (db *DB) Stats() map[string]string {
 	}
 	if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionAuto {
 		var autoSnap vlogCompressionSelectorStats
-		for i := range db.lanes {
-			selector := db.lanes[i].vlogCompressionSelector
+		addSelectorSnap := func(selector *vlogCompressionSelector) {
 			if selector == nil {
-				continue
+				return
 			}
 			snap := selector.snapshot()
 			for c := 0; c < vlogAutoCandidateCount; c++ {
@@ -38575,6 +38641,19 @@ func (db *DB) Stats() map[string]string {
 			autoSnap.holdEnters += snap.holdEnters
 			autoSnap.holdExits += snap.holdExits
 			autoSnap.bypassBytes += snap.bypassBytes
+		}
+		for i := range db.lanes {
+			addSelectorSnap(db.lanes[i].vlogCompressionSelector)
+		}
+		for _, auxLane := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+			if auxLane != nil {
+				addSelectorSnap(auxLane.vlogCompressionSelector)
+			}
+		}
+		for _, leafLane := range db.leafLogAppendLanesSnapshot() {
+			if leafLane != nil {
+				addSelectorSnap(leafLane.vlogCompressionSelector)
+			}
 		}
 		var totalAutoFrames uint64
 		for c := 0; c < vlogAutoCandidateCount; c++ {

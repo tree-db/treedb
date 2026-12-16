@@ -649,13 +649,13 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 	if err != nil {
 		return outcome, err
 	}
+	if err := recoverableRoots.revalidateWithDurablePublishLockHeld(); err != nil {
+		return outcome, err
+	}
 	filePaths := db.leafGenerationFilePaths(manifest)
 	decision := db.buildLeafGenerationGCDecision(manifest, filePaths, currentLeafLogRawFileIDs, liveGenerations, recoverableGenerations, basis.commitSeq, false)
 	outcome.stats = decision.stats
 	outcome.retiringRecoverableOnly = decision.retiringRecoverableOnly
-	if err := recoverableRoots.revalidateWithDurablePublishLockHeld(); err != nil {
-		return outcome, err
-	}
 	recoverableRoots.Release()
 
 	if len(decision.zombieFileIDs) > 0 {

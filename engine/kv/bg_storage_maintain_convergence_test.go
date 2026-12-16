@@ -243,6 +243,64 @@ func TestAssessBgStorageDebt_MetadataFastPlanAccountsIndexVacuumReclaimableBytes
 	}
 }
 
+func TestBgStorageMaintain_UnsupportedIndexVacuumDoesNotCountPlannedFreelistAsReclaimed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online index vacuum unsupported on windows")
+	}
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	now := time.Unix(1_700_000_000, 0)
+	const reclaimPages uint64 = 32768 // 128 MiB of 4 KiB freelist pages
+
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "index", Bytes: 256 << 20}},
+			RemainingDebt: CompactStorageDebt{
+				IndexVacuumRequired:                 true,
+				IndexVacuumReason:                   "freelist",
+				IndexVacuumFreelistReclaimablePages: reclaimPages,
+			},
+		}, nil
+	}
+	w.compactCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		// Execution reports Unsupported with zero actual index shrink.
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "index", Bytes: 256 << 20}},
+			After:  []CompactStorageUsage{{Name: "index", Bytes: 256 << 20}},
+			Phases: []treedbdb.CompactStoragePhaseStats{
+				{Name: "index-vacuum", Status: CompactStoragePhaseStatusUnsupported, Skipped: true, SkipReason: "unsupported"},
+			},
+			RemainingDebt: CompactStorageDebt{
+				IndexVacuumRequired:                 true,
+				IndexVacuumReason:                   "freelist",
+				IndexVacuumFreelistReclaimablePages: reclaimPages,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	didWork, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || didWork {
+		t.Fatalf("unsupported vacuum pass: didWork=%v err=%v want false, nil", didWork, err)
+	}
+	if w.noProgressStreakAtomic.Load() != 1 || w.backoffUntilUnix.Load() == 0 {
+		t.Fatalf("unsupported index-vacuum with zero shrink must engage backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+}
+
 func TestBgStorageMaintain_RealDBConvergesUnderSteadyForegroundWrites(t *testing.T) {
 	dir := t.TempDir()
 	opts := planDebtTestOptions(dir, time.Hour)

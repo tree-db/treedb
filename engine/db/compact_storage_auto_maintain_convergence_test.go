@@ -106,6 +106,11 @@ func TestCompactStorage_ContendedLeafGenerationGCDefersAndAllowsIndexVacuum(t *t
 	if !preservedAfterDefer.Load() {
 		t.Fatalf("deferred leaf-generation-gc must not delete candidate segment prematurely")
 	}
+	// Verify pre-publication revalidation failure never leaks predicted
+	// BytesDeleted when leaf-generation-gc defers.
+	if stats.LeafGenerationGC.BytesDeleted > 0 && stats.LeafGenerationGC.GenerationsDeleted == 0 && stats.LeafGenerationGC.FilesDeleted == 0 {
+		t.Fatalf("deferred leaf-generation-gc leaked predicted BytesDeleted: %+v", stats.LeafGenerationGC)
+	}
 	if !sawSystemMetaGC {
 		t.Fatalf("expected system-metadata-gc to execute after deferred leaf-generation-gc, phases=%+v", stats.Phases)
 	}

@@ -1069,10 +1069,25 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			if !coreRan {
 				coreMadeProgress = false
 			} else {
+				afterIndexVacuumUnsupported := compactStoragePhaseUnsupported(coreStats.Phases, "index-vacuum")
 				afterCoreReclaimable := corePlanReclaimableBytes(coreStats)
+				beforeCoreReclaimable := assessment.coreReclaimableBytes
+				// If planning counted actionable index freelist pages but
+				// execution reported index-vacuum Unsupported, exclude the
+				// planned freelist estimate from the progress delta so an
+				// unshrunk unsupported vacuum cannot masquerade as reclaimed
+				// storage and suppress no-progress backoff.
+				if afterIndexVacuumUnsupported && assessment.indexVacuumActionable {
+					indexPlannedBytes := corePlanIndexVacuumReclaimableBytes(corePlan)
+					if beforeCoreReclaimable > indexPlannedBytes {
+						beforeCoreReclaimable -= indexPlannedBytes
+					} else {
+						beforeCoreReclaimable = 0
+					}
+				}
 				var reclaimedBytes int64
-				if assessment.coreReclaimableBytes > afterCoreReclaimable {
-					reclaimedBytes = assessment.coreReclaimableBytes - afterCoreReclaimable
+				if beforeCoreReclaimable > afterCoreReclaimable {
+					reclaimedBytes = beforeCoreReclaimable - afterCoreReclaimable
 				}
 				directReclaimed := saturatingAddInt64(
 					saturatingAddInt64(coreStats.ValueLogGC.BytesDeleted, coreStats.LeafGenerationGC.BytesDeleted),
@@ -1084,7 +1099,6 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				if directReclaimed > reclaimedBytes {
 					reclaimedBytes = directReclaimed
 				}
-				afterIndexVacuumUnsupported := compactStoragePhaseUnsupported(coreStats.Phases, "index-vacuum")
 				afterIndexVacuumActionable := coreStats.RemainingDebt.IndexVacuumRequired &&
 					runtime.GOOS != "windows" &&
 					!afterIndexVacuumUnsupported
@@ -1344,6 +1358,20 @@ func actionableCoreLeafPackDebt(corePlan CompactStorageStats) (generations int, 
 	return d.LeafPackGenerations, d.LeafPackBytes
 }
 
+func corePlanIndexVacuumReclaimableBytes(corePlan CompactStorageStats) int64 {
+	d := corePlan.RemainingDebt
+	if !d.IndexVacuumRequired ||
+		runtime.GOOS == "windows" ||
+		compactStoragePhaseUnsupported(corePlan.Phases, "index-vacuum") ||
+		d.IndexVacuumFreelistReclaimablePages == 0 {
+		return 0
+	}
+	if d.IndexVacuumFreelistReclaimablePages > uint64(math.MaxInt64/page.PageSize) {
+		return math.MaxInt64
+	}
+	return int64(d.IndexVacuumFreelistReclaimablePages) * page.PageSize
+}
+
 func corePlanReclaimableBytes(corePlan CompactStorageStats) int64 {
 	var total int64
 	_, vlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
@@ -1361,16 +1389,7 @@ func corePlanReclaimableBytes(corePlan CompactStorageStats) int64 {
 	if d.LeafGCBytes > 0 {
 		total = saturatingAddInt64(total, d.LeafGCBytes)
 	}
-	if d.IndexVacuumRequired &&
-		runtime.GOOS != "windows" &&
-		!compactStoragePhaseUnsupported(corePlan.Phases, "index-vacuum") &&
-		d.IndexVacuumFreelistReclaimablePages > 0 {
-		var indexReclaimBytes int64
-		if d.IndexVacuumFreelistReclaimablePages > uint64(math.MaxInt64/page.PageSize) {
-			indexReclaimBytes = math.MaxInt64
-		} else {
-			indexReclaimBytes = int64(d.IndexVacuumFreelistReclaimablePages) * page.PageSize
-		}
+	if indexReclaimBytes := corePlanIndexVacuumReclaimableBytes(corePlan); indexReclaimBytes > 0 {
 		total = saturatingAddInt64(total, indexReclaimBytes)
 	}
 	return total

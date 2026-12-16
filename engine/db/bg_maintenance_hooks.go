@@ -77,11 +77,14 @@ func (db *DB) SetWriteVolumeObserver(fn func(deltaBytes int64)) {
 	db.writeVolumeObserver.Store(&fn)
 }
 
-func (db *DB) observePublishedWriteBytes(delta int64) {
+func (db *DB) observePublishedWriteBytes(delta int64, isMaintenance bool) {
 	if db == nil || delta <= 0 {
 		return
 	}
 	db.publishedWriteBytes.Add(uint64(delta))
+	if isMaintenance {
+		return
+	}
 	if fnPtr := db.writeVolumeObserver.Load(); fnPtr != nil && *fnPtr != nil {
 		(*fnPtr)(delta)
 	}

@@ -117,8 +117,14 @@ type finalizeCommitOptions struct {
 	skipPrePublishFlush         bool
 	syncMetaPageOnly            bool
 	skipConditionalRootConflict bool
-	maxEntryRevision            page.EntryRevision
-	durablePublishLocked        bool
+	// maintenanceCommit marks internal storage-maintenance publications (value-log
+	// rewrite swaps, leaf-generation pack rewrites, index compaction) regardless of
+	// whether a private-COW owner is present. These commits still advance
+	// PublishedWriteBytes for clean-latch invalidation, but must not notify the
+	// foreground write-volume observer.
+	maintenanceCommit    bool
+	maxEntryRevision     page.EntryRevision
+	durablePublishLocked bool
 	// durablePublishRelease transfers a caller-owned durablePublishMu lease to
 	// the finalizer and clears the caller's ownership flag exactly once. It is
 	// required whenever durablePublishLocked is true.
@@ -199,22 +205,22 @@ func (opts *finalizeCommitOptions) releaseRootConstruction() {
 }
 
 func (db *DB) publishCommandWALRoots(newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool) error {
-	return db.publishCommandWALRootsWithMode(newRootID, sysRootID, appliedLSN, covered, sync, false, false, false, nil)
+	return db.publishCommandWALRootsWithMode(newRootID, sysRootID, appliedLSN, covered, sync, false, false, false, false, nil)
 }
 
 func (db *DB) publishCurrentCommandWALRoots(appliedLSN uint64, covered []CommandWALLSNRange, sync bool) error {
-	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, false, false, nil)
+	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, false, false, false, nil)
 }
 
 func (db *DB) publishCurrentCommandWALRootsTeardownPinned(appliedLSN uint64, covered []CommandWALLSNRange, sync bool) error {
-	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, true, false, nil)
+	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, true, false, false, nil)
 }
 
 func (db *DB) publishCurrentCommandWALRootsExactTeardownPinned(appliedLSN uint64, covered []CommandWALLSNRange, sync bool, owner *transactionowner.Owner) error {
-	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, true, true, owner)
+	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, true, true, false, owner)
 }
 
-func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool, currentRoots bool, teardownPinned bool, forceExactDependencyScan bool, owner *transactionowner.Owner) error {
+func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool, currentRoots bool, teardownPinned bool, forceExactDependencyScan bool, maintenanceCommit bool, owner *transactionowner.Owner) error {
 	if db == nil {
 		return ErrClosed
 	}
@@ -295,6 +301,7 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 		appliedCommandLSN:        appliedLSN,
 		appliedRanges:            covered,
 		skipPrePublishFlush:      true,
+		maintenanceCommit:        maintenanceCommit,
 		durablePublishLocked:     true,
 		durablePublishRelease:    releaseDurablePublish,
 		rootPublicationBuilder:   builder,
@@ -478,7 +485,7 @@ func (db *DB) refreshDurableRootFallbackWithOwner(owner *transactionowner.Owner)
 	// Call the inner publisher while retaining the raw-publish guard above;
 	// PublishCommandWALAppliedLSN would otherwise reacquire it. This remains a
 	// same-root, same-LSN metadata publication and cannot append a WAL frame.
-	if err := db.publishCommandWALRootsWithMode(0, 0, state.AppliedCommandLSN, nil, true, true, true, false, owner); err != nil {
+	if err := db.publishCommandWALRootsWithMode(0, 0, state.AppliedCommandLSN, nil, true, true, true, false, true, owner); err != nil {
 		return err
 	}
 	db.writeMu.RLock()

@@ -2,11 +2,13 @@ package kv
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 )
 
 func TestBgStorageMaintain_Phase2FirstTransientStaleAuditDoesNotTriggerBackoff(t *testing.T) {
@@ -215,5 +217,186 @@ func TestBgStorageMaintain_ActiveWriteDilutionWithCoreWorkDoesNotTriggerBackoff(
 	if w.noProgressStreakAtomic.Load() != 2 || w.backoffUntilUnix.Load() == 0 {
 		t.Fatalf("pass 3: zero-work pass with active writes should keep escalating backoff: streak=%d until=%d",
 			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+}
+
+func TestBgStorageMaintain_BackendForegroundWriteDuringCoreCompactionCreditsDilution(t *testing.T) {
+	dir := t.TempDir()
+	db, err := openBackendWithCachedServices(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("openBackendWithCachedServices: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// OpenBackendWithCachedLeafLog callers write directly to db.backend, so only
+	// backendObserver (alwaysForeground=false) fires — never cachedObserver.
+	w := &db.bgStorageMaintain
+	now := time.Unix(1_700_000_000, 0)
+	payload := make([]byte, 128)
+	for i := range payload {
+		payload[i] = byte(i%251) + 1
+	}
+
+	var hookFgBefore, hookFgAfter uint64
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("test-hook", treedbdb.StorageMaintenanceCoordinatorHook{
+		HasDirtyState: func() bool { return true },
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{
+				HasPendingOverlays: true,
+				ReclaimableBytes:   128 << 10,
+			}, nil
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			hookFgBefore = w.foregroundWriteBytes.Load()
+			// Writes issued by a collection maintenance hook must NOT increment
+			// foregroundWriteBytes while inHookMaintenance is active.
+			if err := db.backend.Set([]byte("hook-key"), payload); err != nil {
+				return false, err
+			}
+			hookFgAfter = w.foregroundWriteBytes.Load()
+			return true, nil
+		},
+	})
+	defer unreg()
+
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.writeKickThresholdBytes = 1024
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 6 << 20}},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 4,
+				ValueLogRewriteBytes:    4500 << 10, // minProgress = 450 KiB
+			},
+		}, nil
+	}
+	var coreFgBefore, coreFgAfter uint64
+	w.compactCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		coreFgBefore = w.foregroundWriteBytes.Load()
+		// Real concurrent backend foreground write during Phase 2 compactCore
+		// (written directly to db.backend as OpenBackendWithCachedLeafLog callers do).
+		if err := db.backend.Set([]byte("fg-key"), payload); err != nil {
+			return CompactStorageStats{}, err
+		}
+		coreFgAfter = w.foregroundWriteBytes.Load()
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 6 << 20}},
+			After:  []CompactStorageUsage{{Name: "value_vlog", Bytes: (6 << 20) - (128 << 10)}},
+			ValueLogRewrite: treedbdb.ValueLogRewriteStats{
+				RecordsCopied: 16,
+			},
+			ValueLogGC: treedbdb.ValueLogGCStats{
+				SegmentsDeleted: 1,
+				BytesDeleted:    128 << 10,
+			},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 4,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	didWork, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !didWork {
+		t.Fatalf("runOnceMode: didWork=%v err=%v want true, nil", didWork, err)
+	}
+	if hookFgAfter != hookFgBefore {
+		t.Fatalf("collection hook write should NOT advance foregroundWriteBytes: before=%d after=%d", hookFgBefore, hookFgAfter)
+	}
+	if coreFgAfter <= coreFgBefore {
+		t.Fatalf("concurrent backend foreground write during compactCore should advance foregroundWriteBytes: before=%d after=%d", coreFgBefore, coreFgAfter)
+	}
+	if w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("backend foreground write dilution during compactCore unexpectedly armed backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+	// Ensure no duplicate kick timer was armed while inMaintenance was true.
+	w.stateMu.Lock()
+	debounceArmed := w.debounceTimer != nil
+	w.stateMu.Unlock()
+	if debounceArmed {
+		t.Fatalf("concurrent backend write during compactCore unexpectedly armed debounce kick timer")
+	}
+}
+
+func TestBgStorageMaintain_QuiescentBackendValueLogRewriteDoesNotAdvanceFgBytes(t *testing.T) {
+	dir := t.TempDir()
+	opts := planDebtTestOptions(dir, time.Hour)
+	opts.BackgroundIndexVacuumInterval = -1
+	db, err := openBackendWithCachedServices(opts)
+	if err != nil {
+		t.Fatalf("openBackendWithCachedServices: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Seed keys across multiple rotated value-log segments using direct backend
+	// pointer writes, then overwrite a majority (keeping a minority live in old
+	// segments) so unowned non-COW ValueLogRewriteOnline must copy live records
+	// and publish swap commits.
+	writeKeys := func(start, end, round int) {
+		n := end - start
+		keys := make([][]byte, n)
+		vals := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			keys[i] = []byte(fmt.Sprintf("k-%04d", start+i))
+			vals[i] = makePlanDebtPayload(start+i, round)
+		}
+		ptrs, err := db.backend.AppendValueLogValues(vals)
+		if err != nil {
+			t.Fatalf("AppendValueLogValues: %v", err)
+		}
+		b := db.backend.NewBatch()
+		pb := b.(interface {
+			SetPointer([]byte, page.ValuePtr) error
+		})
+		for i := range keys {
+			if err := pb.SetPointer(keys[i], ptrs[i]); err != nil {
+				_ = b.Close()
+				t.Fatalf("SetPointer: %v", err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			_ = b.Close()
+			t.Fatalf("batch.WriteSync: %v", err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatalf("batch.Close: %v", err)
+		}
+	}
+	writeKeys(0, 64, 0)
+	// Partially overwrite keys 16..64 across several rounds so older segments
+	// remain partially live (~75% stale) and require rewrite swap commits.
+	for round := 1; round <= 4; round++ {
+		writeKeys(16, 64, round)
+	}
+
+	w := &db.bgStorageMaintain
+	fgBefore := w.foregroundWriteBytes.Load()
+	pubBefore := db.backend.PublishedWriteBytes()
+
+	// Run a real unowned non-COW CompactStorageFull with ZERO concurrent
+	// application writes.
+	stats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageFull,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage: %v", err)
+	}
+	if stats.ValueLogRewrite.RecordsCopied == 0 {
+		t.Fatalf("expected real unowned value-log rewrite commit (records_copied=%d leaf_packs=%d)",
+			stats.ValueLogRewrite.RecordsCopied, len(stats.LeafGenerationPacks))
+	}
+	if pubAfter := db.backend.PublishedWriteBytes(); pubAfter <= pubBefore {
+		t.Fatalf("PublishedWriteBytes should still advance on maintenance rewrite: before=%d after=%d", pubBefore, pubAfter)
+	}
+	if fgAfter := w.foregroundWriteBytes.Load(); fgAfter != fgBefore {
+		t.Fatalf("quiescent unowned maintenance rewrite leaked bytes into foregroundWriteBytes: before=%d after=%d (delta=%d)",
+			fgBefore, fgAfter, fgAfter-fgBefore)
 	}
 }

@@ -347,6 +347,39 @@ func TestAvoUnpackUint32CodesAndSelectionDifferential(t *testing.T) {
 	}
 }
 
+func TestAvoBitPackedByteLen(t *testing.T) {
+	// Verify exact match against big-enough uint64 formula for small sizes and all bit widths 0..64.
+	for bw := uint8(0); bw <= 64; bw++ {
+		for _, n := range []int{-1, 0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 127, 128, 129, 8192} {
+			got := bitPackedByteLen(n, bw)
+			var want uint64
+			if n > 0 && bw > 0 {
+				want = (uint64(n)*uint64(bw) + 7) / 8
+			}
+			if got != want {
+				t.Fatalf("bitPackedByteLen(%d, %d) = %d, want %d", n, bw, got, want)
+			}
+		}
+	}
+	// Verify 32-bit int-overflowing inputs (where n*int(bitWidth) would overflow signed int32).
+	largeCases := []struct {
+		n    int
+		bw   uint8
+		want uint64
+	}{
+		{1 << 28, 32, 1 << 30},
+		{(1 << 28) + 1, 32, (1 << 30) + 4},
+		{(1 << 28) + 3, 21, (uint64((1<<28)+3)*21 + 7) / 8},
+		{1 << 29, 64, 1 << 32},
+		{(1 << 30) + 7, 13, (uint64((1<<30)+7)*13 + 7) / 8},
+	}
+	for _, tc := range largeCases {
+		if got := bitPackedByteLen(tc.n, tc.bw); got != tc.want {
+			t.Fatalf("bitPackedByteLen(%d, %d) = %d, want %d", tc.n, tc.bw, got, tc.want)
+		}
+	}
+}
+
 func TestAvoBitPackUnpackDifferential(t *testing.T) {
 	rng := rand.New(rand.NewSource(17003))
 

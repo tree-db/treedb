@@ -8,6 +8,17 @@ import (
 	"math/bits"
 )
 
+// bitPackedByteLen returns ceil(n*bitWidth/8) using overflow-safe uint64 arithmetic
+// (safe even on 32-bit targets where n*int(bitWidth) can overflow signed int).
+func bitPackedByteLen(n int, bitWidth uint8) uint64 {
+	if n <= 0 || bitWidth == 0 {
+		return 0
+	}
+	u := uint64(n)
+	w := uint64(bitWidth)
+	return (u>>3)*w + (((u&7)*w + 7) >> 3)
+}
+
 // UnpackBitPackedUint32 unpacks len(dst) LSB-first bit-packed unsigned integers
 // of width bitWidth (0..32) from src into dst, failing closed on length mismatch
 // or non-zero trailing padding bits.
@@ -29,12 +40,12 @@ func UnpackBitPackedUint32(dst []uint32, src []byte, bitWidth uint8) error {
 		clear(dst)
 		return nil
 	}
-	need := (n*int(bitWidth) + 7) / 8
-	if len(src) != need {
+	need := bitPackedByteLen(n, bitWidth)
+	if uint64(len(src)) != need {
 		return fmt.Errorf("typedcolumn: uint32 bitpack bytes=%d want=%d", len(src), need)
 	}
-	if remBits := uint((n * int(bitWidth)) & 7); remBits != 0 {
-		if src[need-1]&^byte((1<<remBits)-1) != 0 {
+	if remBits := uint(((uint64(n) & 7) * uint64(bitWidth)) & 7); remBits != 0 {
+		if src[len(src)-1]&^byte((1<<remBits)-1) != 0 {
 			return fmt.Errorf("typedcolumn: non-zero uint32 bitpack trailing padding bits")
 		}
 	}
@@ -66,8 +77,8 @@ func UnpackBitPackedInt64(dst []int64, src []byte, bitWidth uint8, base int64) e
 		}
 		return nil
 	}
-	need := (n*int(bitWidth) + 7) / 8
-	if len(src) != need {
+	need := bitPackedByteLen(n, bitWidth)
+	if uint64(len(src)) != need {
 		return errDeltaBitpackTruncatedPayload()
 	}
 	return unpackDeltaBitpackBlock(dst, src, n, bitWidth, base)

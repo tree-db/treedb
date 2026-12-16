@@ -407,7 +407,7 @@ func fillConstantDeltaBlock(dst []int64, prev, minDelta int64) {
 }
 
 func unpackDeltaBitpackBlock(dst []int64, payload []byte, n int, bitWidth uint8, minDelta int64) error {
-	if remBits := uint((n * int(bitWidth)) & 7); remBits != 0 {
+	if remBits := uint(((uint64(n) & 7) * uint64(bitWidth)) & 7); remBits != 0 {
 		if payload[len(payload)-1]&^byte((1<<remBits)-1) != 0 {
 			return errDeltaBitpackNonZeroPadding()
 		}

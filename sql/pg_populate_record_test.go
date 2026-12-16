@@ -237,7 +237,7 @@ func TestPGPopulateRecordReviewFoldedFields(t *testing.T) {
 	for _, stmt := range []string{
 		`SELECT Amount, "AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}')`,
 		`SELECT F.Amount, F."AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}') AS F`,
-		`SELECT r.Amount, r."AMOUNT" FROM before_fill s CROSS JOIN LATERAL json_populate_record(NULL::folded_fields, s.doc) AS r`,
+		`SELECT r.Amount, r."AMOUNT" FROM before_fill s CROSS JOIN LATERAL jsonb_populate_record(NULL::folded_fields, s.doc) AS r`,
 	} {
 		if got := pgTableFuncsW6Strings(t, db, stmt); !reflect.DeepEqual(got, []string{"7", "exact"}) {
 			t.Errorf("%s: got %v, want [7 exact]", stmt, got)
@@ -262,7 +262,6 @@ func TestPGPopulateRecordReviewArrayDeclarations(t *testing.T) {
 		{`SELECT d FROM json_populate_record(NULL::typed_array_fields, '{"d":"{oops}"}')`, "22007"},
 		{`SELECT d FROM json_populate_record(ROW(ARRAY['oops'], NULL)::typed_array_fields, '{}')`, "22007"},
 		{`SELECT v FROM jsonb_populate_record(NULL::typed_array_fields, '{"v":["long"]}')`, "22001"},
-		{`SELECT v FROM jsonb_populate_record(ROW(NULL, ARRAY['long'])::typed_array_fields, '{}')`, "22001"},
 	} {
 		rows, err := db.Query(tc.stmt)
 		if err == nil {
@@ -272,6 +271,10 @@ func TestPGPopulateRecordReviewArrayDeclarations(t *testing.T) {
 		if !errors.As(err, &state) || state.SQLState() != tc.state {
 			t.Errorf("%s: got %v, want SQLSTATE %s", tc.stmt, err, tc.state)
 		}
+	}
+	stmt = `SELECT v FROM jsonb_populate_record(ROW(NULL, ARRAY['long'])::typed_array_fields, '{}')`
+	if got := pgTableFuncsW6Strings(t, db, stmt); !reflect.DeepEqual(got, []string{"{lo}"}) {
+		t.Errorf("%s: got %v, want [{lo}]", stmt, got)
 	}
 }
 

@@ -873,6 +873,7 @@ type searchPathResolver struct {
 	mgr          *collections.CollectionManager
 	searchPath   []string
 	publicInPath bool
+	populateOnly bool
 	funcSnap     *funcCatalogSnapshot
 	err          error
 }
@@ -901,15 +902,23 @@ func (c *sqlConn) resolveStmtSearchPath(ctx context.Context, stmt Stmt) (Stmt, e
 }
 
 func resolveSelectWithSearchPath(ctx context.Context, mgr *collections.CollectionManager, searchPath []string, sel *SelectStmt) (*SelectStmt, error) {
-	if sel == nil || mgr == nil || len(searchPath) == 0 || (len(searchPath) == 1 && searchPath[0] == "public") {
+	if sel == nil || mgr == nil {
 		return sel, nil
 	}
-	snap, _ := loadFuncCatalog(mgr)
+	populateOnly := len(searchPath) == 0 || (len(searchPath) == 1 && searchPath[0] == "public")
+	if populateOnly && !sel.HasExtended {
+		return sel, nil
+	}
+	var snap *funcCatalogSnapshot
+	if !populateOnly {
+		snap, _ = loadFuncCatalog(mgr)
+	}
 	r := &searchPathResolver{
 		ctx:          ctx,
 		mgr:          mgr,
 		searchPath:   searchPath,
-		publicInPath: searchPathIncludesPublic(searchPath),
+		publicInPath: populateOnly || searchPathIncludesPublic(searchPath),
+		populateOnly: populateOnly,
 		funcSnap:     snap,
 	}
 	out, _ := r.resolveSelect(sel, nil)
@@ -920,6 +929,9 @@ func resolveSelectWithSearchPath(ctx context.Context, mgr *collections.Collectio
 }
 
 func (r *searchPathResolver) rel(name string) string {
+	if r.populateOnly {
+		return name
+	}
 	resolved, found := resolveExistingRelation(r.ctx, r.mgr, r.searchPath, name)
 	if !found && !r.publicInPath && name != "" && !strings.Contains(name, ".") {
 		if r.err == nil {
@@ -1378,7 +1390,7 @@ func (r *searchPathResolver) resolveTableRef(ref TableRef, ctes map[string]bool)
 	if sub, c := r.resolveSelect(ref.Subquery, ctes); c {
 		ref.Subquery, ch = sub, true
 	}
-	if tf := r.resolvePopulateRecord(ref.TableFunc, ctes); tf != ref.TableFunc {
+	if tf := r.resolvePopulateRecord(ref.TableFunc, ref.ColumnAliases, ctes); tf != ref.TableFunc {
 		ref.TableFunc, ch = tf, true
 	}
 	return ref, ch
@@ -1397,7 +1409,7 @@ func (r *searchPathResolver) resolveJoin(j *JoinClause, ctes map[string]bool) (*
 	if sub, c := r.resolveSelect(j.Subquery, ctes); c {
 		cp.Subquery, ch = sub, true
 	}
-	if tf := r.resolvePopulateRecord(j.TableFunc, ctes); tf != j.TableFunc {
+	if tf := r.resolvePopulateRecord(j.TableFunc, j.ColumnAliases, ctes); tf != j.TableFunc {
 		cp.TableFunc, ch = tf, true
 	}
 	if on, c := r.resolveExpr(j.OnExpr, ctes); c {
@@ -1409,21 +1421,24 @@ func (r *searchPathResolver) resolveJoin(j *JoinClause, ctes map[string]bool) (*
 	return &cp, true
 }
 
-func (r *searchPathResolver) resolvePopulateRecord(tf *TableFunc, ctes map[string]bool) *TableFunc {
+func (r *searchPathResolver) resolvePopulateRecord(tf *TableFunc, aliases []string, ctes map[string]bool) *TableFunc {
 	if tf == nil || !isPopulateRecordFunc(tf.Name) || len(tf.Args) != 2 {
 		return tf
 	}
-	resolved, err := qualifyPopulateRecord(r.mgr, tf, r.searchPath)
-	if err != nil {
-		if r.err == nil {
-			r.err = err
+	resolved := tf
+	if tf.populateSchema == nil {
+		schema, err := resolvePopulateRecordSchema(r.ctx, r.mgr, tf, aliases, r.searchPath)
+		if err != nil {
+			if r.err == nil {
+				r.err = err
+			}
+			return tf
 		}
-		return tf
+		copyFunc := *tf
+		copyFunc.populateSchema = schema
+		resolved = &copyFunc
 	}
-	cast, ok := resolved.Args[0].(*CastExpr)
-	if !ok {
-		return resolved
-	}
+	cast := resolved.Args[0].(*CastExpr)
 	child := cast.Expr
 	var baseChanged bool
 	if row, ok := child.(*FuncExpr); ok && strings.EqualFold(row.Name, "ROW") {
@@ -1486,7 +1501,10 @@ func (r *searchPathResolver) resolveExpr(expr Expr, ctes map[string]bool) (Expr,
 		return &cp, true
 	case *CastExpr:
 		child, ch := r.resolveExpr(e.Expr, ctes)
-		nextType := r.resolveType(e.TargetType)
+		nextType := e.TargetType
+		if !r.populateOnly {
+			nextType = r.resolveType(e.TargetType)
+		}
 		if !ch && nextType == e.TargetType {
 			return expr, false
 		}

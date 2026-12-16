@@ -310,7 +310,7 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		if localAliases[col] || (innerCols != nil && innerCols[col]) {
 			return id
 		}
-		slot, subPath, ok = b.left.resolvePath(col)
+		slot, subPath, ok = b.left.resolveIdent(id)
 	} else {
 		root := id.Parts[0]
 		if strings.EqualFold(root, "public") && len(id.Parts) >= 3 && !innerAliases["public"] && !b.left.rootAliases["public"] {
@@ -319,7 +319,7 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		if innerAliases[root] {
 			return id
 		}
-		slot, subPath, ok = b.left.resolvePath(id.Path())
+		slot, subPath, ok = b.left.resolveIdent(id)
 	}
 	if !ok {
 		return id
@@ -733,6 +733,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 	}
 	return &memTable{
 		columns:       outCols,
+		populateCols:  joinedPopulateCols(left, right),
 		hidden:        outHidden,
 		asPGArrayCols: outAsPGArrayCols,
 		asJSONBCols:   outAsJSONBCols,

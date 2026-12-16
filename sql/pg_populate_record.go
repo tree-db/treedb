@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	stdsql "database/sql"
 	"encoding/json"
 	"errors"
@@ -73,70 +74,26 @@ func (t populateCastTarget) relationIn(schema string) string {
 // The parser folds unquoted identifiers as PostgreSQL does. Existing TreeDB
 // DDL can retain the exact spelling, so try it after the folded name. Quoted
 // identifiers have only one spelling.
-func (t populateCastTarget) lookup(mgr *collections.CollectionManager, schema string) (*collections.Collection, bool, error) {
-	relation := t.relationIn(schema)
-	col, err := mgr.OpenCollection(relation)
-	if !errors.Is(err, collections.ErrCollectionNotFound) {
-		return col, false, err
+func (t populateCastTarget) lookup(ctx context.Context, mgr *collections.CollectionManager, schema string) (collections.CollectionMeta, bool, bool, error) {
+	for _, spelling := range [...]string{t.name, t.spelling} {
+		t.name = spelling
+		relation := t.relationIn(schema)
+		meta, err := viewSourceMeta(ctx, mgr, relation)
+		if !errors.Is(err, collections.ErrCollectionNotFound) {
+			return meta, err == nil, false, err
+		}
+		_, exists, err := lookupUserType(mgr, relation)
+		if exists || err != nil {
+			return collections.CollectionMeta{}, false, exists, err
+		}
+		if t.spelling == "" || t.spelling == spelling {
+			break
+		}
 	}
-	_, exists, err := lookupUserType(mgr, relation)
-	if exists || err != nil || t.spelling == "" || t.spelling == t.name {
-		return nil, exists, err
-	}
-
-	t.name = t.spelling
-	relation = t.relationIn(schema)
-	col, err = mgr.OpenCollection(relation)
-	if !errors.Is(err, collections.ErrCollectionNotFound) {
-		return col, false, err
-	}
-	_, exists, err = lookupUserType(mgr, relation)
-	return nil, exists, err
+	return collections.CollectionMeta{}, false, false, nil
 }
 
-// qualifyPopulateRecord finds the base type in search path order. A scalar
-// user type shadows a table row type in a later schema, so resolution checks
-// both catalogs before moving to the next entry.
-func qualifyPopulateRecord(mgr *collections.CollectionManager, tf *TableFunc, searchPath []string) (*TableFunc, error) {
-	if tf == nil || !isPopulateRecordFunc(tf.Name) || len(tf.Args) != 2 {
-		return tf, nil
-	}
-	cast, ok := tf.Args[0].(*CastExpr)
-	if !ok {
-		return tf, nil
-	}
-	target := populateRecordTarget(tf, cast)
-	if target.schema != "" {
-		return tf, nil
-	}
-	_, scalarErr := normalizeCastTargetType(cast.TargetType)
-	if !target.quoted && scalarErr == nil {
-		return tf, nil
-	}
-	for _, entry := range searchPath {
-		schema := expandSearchPathEntry(entry)
-		if schema == "" || schema == "pg_catalog" {
-			continue
-		}
-		col, isUserType, err := target.lookup(mgr, schema)
-		if err != nil {
-			return nil, err
-		}
-		if col == nil && !isUserType {
-			continue
-		}
-		qualified := *tf
-		target.schema = schema
-		qualified.populateTarget = &target
-		return &qualified, nil
-	}
-	if scalarErr == nil && target.name == strings.ToLower(target.name) {
-		return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", strings.ToLower(tf.Name))
-	}
-	return nil, pgTableFuncErr("42704", "type %q does not exist", target.name)
-}
-
-func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFunc, colAliases []string) (*populateRecordSchema, error) {
+func resolvePopulateRecordSchema(ctx context.Context, mgr *collections.CollectionManager, tf *TableFunc, colAliases, searchPath []string) (*populateRecordSchema, error) {
 	name := strings.ToLower(tf.Name)
 	if len(tf.Args) != 2 {
 		return nil, fmt.Errorf("%w: %s requires two arguments", ErrSyntax, name)
@@ -154,17 +111,35 @@ func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFu
 	if mgr == nil {
 		return nil, pgTableFuncErr("42704", "type %q does not exist", relation)
 	}
-	col, isUserType, err := target.lookup(mgr, target.schema)
-	if err != nil {
-		return nil, err
+	if target.schema != "" {
+		searchPath = []string{target.schema}
+	} else if len(searchPath) == 0 {
+		searchPath = []string{"public"}
 	}
-	if isUserType {
-		return nil, pgTableFuncErr("42804", "first argument of %s must be a table row type", name)
-	}
-	if col == nil {
-		if target.schema == "" && scalarErr == nil && target.name == strings.ToLower(target.name) {
-			return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", name)
+	var meta collections.CollectionMeta
+	var found bool
+	for _, entry := range searchPath {
+		schema := entry
+		if target.schema == "" {
+			schema = expandSearchPathEntry(entry)
+			if schema == "" || schema == "pg_catalog" {
+				continue
+			}
 		}
+		candidate, exists, userType, err := target.lookup(ctx, mgr, schema)
+		if err != nil {
+			return nil, err
+		}
+		if userType {
+			return nil, pgTableFuncErr("42804", "first argument of %s must be a table row type", name)
+		}
+		if exists {
+			meta, found = candidate, true
+			relation = candidate.Name
+			break
+		}
+	}
+	if !found {
 		return nil, pgTableFuncErr("42704", "type %q does not exist", relation)
 	}
 	if target.modifiers {
@@ -173,7 +148,7 @@ func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFu
 	if target.array {
 		return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", name)
 	}
-	schema := col.Meta().Options.RowSchema
+	schema := meta.Options.RowSchema
 	if schema == nil {
 		return nil, fmt.Errorf("%w: type %q has no declared row schema", ErrUnsupportedSQL, relation)
 	}
@@ -191,11 +166,12 @@ func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFu
 	}
 	fieldNames := make(map[string]struct{}, len(schema.Columns))
 	for i, field := range schema.Columns {
-		typ := field.DeclaredType
-		if field.ArrayElementType != "" {
+		typ := rowDeclaredSQLType(field)
+		if typ == "" && field.ArrayElementType != "" {
 			typ = field.ArrayElementType + "[]"
 		}
 		if typ == "" {
+			var err error
 			typ, err = rowColumnTypeToSQLType(field.Type)
 			if err != nil {
 				return nil, err
@@ -216,7 +192,7 @@ func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFu
 		out.fields[i] = TableFuncColDef{Name: fieldName, Type: typ, NormType: norm, Quoted: true}
 		meta := catalogMetaForPGTypeName(typ)
 		switch {
-		case field.ArrayElementType != "" || field.DeclaredType == "":
+		case field.ArrayElementType != "" || rowDeclaredSQLType(field) == "":
 			meta.oid, meta.typlen, meta.dataType, meta.udtName = rowColDefToCatalogMeta(field)
 		case typ == "JSON":
 			meta = catalogColumnInfo{oid: 114, typlen: -1, dataType: "json", udtName: "json"}
@@ -247,7 +223,11 @@ func collectTableFuncOutputNames(ref TableRef, mgr *collections.CollectionManage
 	if !isPopulateRecordFunc(ref.TableFunc.Name) {
 		return tableFuncColumnNames(ref.TableFunc, ref.Alias, ref.ColumnAliases), true
 	}
-	schema, err := resolvePopulateRecordSchema(mgr, ref.TableFunc, ref.ColumnAliases)
+	schema := ref.TableFunc.populateSchema
+	if schema != nil {
+		return schema.columnNames(), true
+	}
+	schema, err := resolvePopulateRecordSchema(context.Background(), mgr, ref.TableFunc, ref.ColumnAliases, nil)
 	if err != nil {
 		return nil, false
 	}
@@ -258,13 +238,16 @@ func collectTableFuncOutputNames(ref TableRef, mgr *collections.CollectionManage
 // target. Use that identity to reuse one layout for each expansion site for
 // the lifetime of the execution, including table functions in nested queries.
 func (ec *extendedExecCtx) populateRecordSchema(tf *TableFunc, colAliases []string) (*populateRecordSchema, error) {
+	if tf.populateSchema != nil {
+		return tf.populateSchema, nil
+	}
 	target := tf.populateTarget
 	if target != nil {
 		if schema := ec.populateSchemas[target]; schema != nil {
 			return schema, nil
 		}
 	}
-	schema, err := resolvePopulateRecordSchema(ec.mgr, tf, colAliases)
+	schema, err := resolvePopulateRecordSchema(ec.ctx, ec.mgr, tf, colAliases, nil)
 	if err == nil && target != nil {
 		if ec.populateSchemas == nil {
 			ec.populateSchemas = make(map[*populateCastTarget]*populateRecordSchema)
@@ -277,6 +260,7 @@ func (ec *extendedExecCtx) populateRecordSchema(tf *TableFunc, colAliases []stri
 func (s *populateRecordSchema) table(alias string) *memTable {
 	tbl := newMemTable(s.columnNames())
 	for i, field := range s.fields {
+		markAsPGArrayCol(&tbl.populateCols, i)
 		if strings.HasSuffix(field.NormType, "[]") {
 			markAsPGArrayCol(&tbl.asPGArrayCols, i)
 		}
@@ -287,27 +271,33 @@ func (s *populateRecordSchema) table(alias string) *memTable {
 	return tbl.cloneWithAlias(alias, "")
 }
 
+// IsPGPopulateRecord reports whether this function exposes a declared composite.
+func (tf *TableFunc) IsPGPopulateRecord() bool {
+	return tf != nil && isPopulateRecordFunc(tf.Name)
+}
+
 // DescribePGPopulateRecord returns the declared fields for pgwire Describe.
 // Execution reports SQL errors when the base type cannot be resolved.
 func DescribePGPopulateRecord(mgr *collections.CollectionManager, conn *stdsql.Conn, tf *TableFunc, colAliases []string) []VirtualCatalogColumn {
 	if tf == nil || !isPopulateRecordFunc(tf.Name) {
 		return nil
 	}
+	var schema *populateRecordSchema
+	var err error
 	if conn != nil && mgr != nil {
-		err := conn.Raw(func(dc any) error {
+		err = conn.Raw(func(dc any) error {
 			sc, ok := dc.(*sqlConn)
-			if !ok || !sc.hasCustomSearchPath() {
-				return nil
+			if !ok {
+				schema, err = resolvePopulateRecordSchema(context.Background(), mgr, tf, colAliases, nil)
+				return err
 			}
-			var err error
-			tf, err = qualifyPopulateRecord(mgr, tf, sc.currentSearchPath())
+			ctx := &catalogContext{Context: context.Background(), conn: sc}
+			schema, err = resolvePopulateRecordSchema(ctx, mgr, tf, colAliases, sc.currentSearchPath())
 			return err
 		})
-		if err != nil {
-			return nil
-		}
+	} else {
+		schema, err = resolvePopulateRecordSchema(context.Background(), mgr, tf, colAliases, nil)
 	}
-	schema, err := resolvePopulateRecordSchema(mgr, tf, colAliases)
 	if err != nil {
 		return nil
 	}
@@ -355,11 +345,18 @@ func (ec *extendedExecCtx) evalPopulateRecordFunc(tf *TableFunc, alias string, c
 				return nil, err
 			}
 			field := schema.fields[i]
+			if strings.HasSuffix(field.NormType, "[]") {
+				base[i], err = castJSONRecordArray(v, field, true)
+				if err != nil {
+					return nil, err
+				}
+				continue
+			}
 			v, err = evalSQLCastValue(v, field.NormType)
 			if err != nil {
 				return nil, wrapJSONCastError(err)
 			}
-			switch fieldType := strings.TrimSuffix(field.Type, "[]"); {
+			switch fieldType := field.Type; {
 			case fieldType == "JSON" || fieldType == "JSONB":
 				if err := validatePopulateJSONBase(v, fieldType); err != nil {
 					return nil, err

@@ -170,6 +170,8 @@ type TableFunc struct {
 	JSONTable *JSONTableSpec
 	// populateTarget records the declared base cast for json[b]_populate_record[set].
 	populateTarget *populateCastTarget
+	// populateSchema belongs to a resolved statement copy.
+	populateSchema *populateRecordSchema
 }
 
 // TableRef identifies a collection, CTE, view, derived subquery, or table-valued
@@ -558,7 +560,8 @@ func (*MultiStmt) stmtNode() {}
 
 // IdentExpr represents a simple or dotted identifier path (e.g. user.country or "user.country").
 type IdentExpr struct {
-	Parts []string
+	Parts       []string
+	quotedParts []bool
 }
 
 func (*IdentExpr) exprNode() {}
@@ -569,6 +572,30 @@ func (e *IdentExpr) Path() string {
 		return e.Parts[0]
 	}
 	return strings.Join(e.Parts, ".")
+}
+
+// PostgresPart folds an unquoted identifier part and preserves quoted spelling.
+func (e *IdentExpr) PostgresPart(i int) string {
+	if i < len(e.quotedParts) && e.quotedParts[i] {
+		return e.Parts[i]
+	}
+	return strings.ToLower(e.Parts[i])
+}
+
+func (e *IdentExpr) postgresPath() string {
+	if len(e.Parts) == 1 {
+		return e.PostgresPart(0)
+	}
+	for i, part := range e.Parts {
+		if e.PostgresPart(i) != part {
+			parts := append([]string(nil), e.Parts...)
+			for j := i; j < len(parts); j++ {
+				parts[j] = e.PostgresPart(j)
+			}
+			return strings.Join(parts, ".")
+		}
+	}
+	return e.Path()
 }
 
 // LiteralExpr represents a constant SQL literal value.

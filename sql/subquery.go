@@ -99,6 +99,7 @@ func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
 	columns       []string
+	populateCols  []bool          // fields with PostgreSQL identifier folding
 	hidden        []bool          // optional per-column flag; hidden columns are omitted from SELECT *
 	asPGArrayCols []bool          // optional per-column flag; columns backed by SQL array types format in PG array text
 	asJSONBCols   []bool          // optional per-column flag; columns backed by JSONB expressions/columns
@@ -122,11 +123,50 @@ func (t *memTable) isJSONB(colIdx int) bool {
 	return colIdx >= 0 && colIdx < len(t.asJSONBCols) && t.asJSONBCols[colIdx]
 }
 
+func (t *memTable) isPopulateCol(slot int) bool {
+	return slot >= 0 && slot < len(t.populateCols) && t.populateCols[slot]
+}
+
+func (t *memTable) resolveIdent(id *IdentExpr) (int, string, bool) {
+	path := id.Path()
+	slot, subPath, ok := t.resolvePath(path)
+	if len(t.populateCols) == 0 || (ok && !t.isPopulateCol(slot)) {
+		return slot, subPath, ok
+	}
+	folded := id.postgresPath()
+	if path == folded {
+		return slot, subPath, ok
+	}
+	if slot, subPath, ok := t.resolvePath(folded); ok && t.isPopulateCol(slot) {
+		return slot, subPath, true
+	}
+	return -1, "", false
+}
+
+func (t *memTable) defaultProjectionName(expr Expr, fallback string) string {
+	if id, ok := expr.(*IdentExpr); ok && len(t.populateCols) > 0 {
+		if slot, subPath, ok := t.resolveIdent(id); ok && subPath == "" && t.isPopulateCol(slot) {
+			return t.columns[slot]
+		}
+	}
+	return defaultExprName(expr, fallback)
+}
+
+func joinedPopulateCols(left, right *memTable) []bool {
+	if len(left.populateCols) == 0 && len(right.populateCols) == 0 {
+		return nil
+	}
+	cols := make([]bool, len(left.columns)+len(right.columns))
+	copy(cols, left.populateCols)
+	copy(cols[len(left.columns):], right.populateCols)
+	return cols
+}
+
 func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
 	if t == nil || id == nil {
 		return "", false, false
 	}
-	slot, subPath, ok := t.resolvePath(id.Path())
+	slot, subPath, ok := t.resolveIdent(id)
 	if !ok || subPath != "" {
 		return "", false, false
 	}
@@ -192,6 +232,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 	}
 	return &memTable{
 		columns:       t.columns,
+		populateCols:  t.populateCols,
 		hidden:        t.hidden,
 		asPGArrayCols: t.asPGArrayCols,
 		asJSONBCols:   t.asJSONBCols,
@@ -221,7 +262,7 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	}
 	var cols []string
 	normalizeItem := func(colIdx int, item SelectItem) {
-		if item.Star || item.Alias != "" || colIdx < 0 || colIdx >= len(tbl.columns) {
+		if item.Star || item.Alias != "" || colIdx < 0 || colIdx >= len(tbl.columns) || tbl.isPopulateCol(colIdx) {
 			return
 		}
 		id, ok := item.Expr.(*IdentExpr)
@@ -257,6 +298,7 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	}
 	out := newMemTable(cols)
 	out.hidden = tbl.hidden
+	out.populateCols = tbl.populateCols
 	out.asPGArrayCols = tbl.asPGArrayCols
 	out.asJSONBCols = tbl.asJSONBCols
 	out.rootAliases = tbl.rootAliases
@@ -414,6 +456,11 @@ func execExtendedSelectWithLoader(
 		}
 		return &explainRows{plan: plan}, nil
 	}
+	resolved, err := resolveSelectWithSearchPath(ctx, mgr, nil, stmt)
+	if err != nil {
+		return nil, err
+	}
+	stmt = resolved
 	start := time.Now()
 	qParams := make([]query.Value, len(params))
 	for i, p := range params {
@@ -517,6 +564,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 				}
 				renamed := newMemTable(cte.Columns)
+				renamed.populateCols = mat.populateCols
 				renamed.asPGArrayCols = mat.asPGArrayCols
 				renamed.asJSONBCols = mat.asJSONBCols
 				renamed.rows = mat.rows
@@ -878,7 +926,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					}
 					var expr Expr
 					if idx, ok := src.colIndex[colName]; ok && idx == colIdx {
-						expr = &IdentExpr{Parts: []string{colName}}
+						expr = &IdentExpr{Parts: []string{colName}, quotedParts: []bool{true}}
 					} else {
 						slotKey := fmt.Sprintf("__src_slot_%d", colIdx)
 						src.colIndex[slotKey] = colIdx
@@ -904,7 +952,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		} else if item.Alias != "" {
 			origColNames[i] = item.Alias
 		} else {
-			origColNames[i] = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
+			origColNames[i] = src.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", i))
 		}
 	}
 
@@ -962,7 +1010,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	var outCols []string
 	var projExprs []*compiledMemExpr
 	var outAsPGArrayCols []bool
-	var outAsJSONBCols []bool
+	var outAsJSONBCols, outPopulateCols []bool
 	aliasToOutIdx := make(map[string]int, len(selItems))
 
 	for i, item := range selItems {
@@ -979,6 +1027,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				if src.isPGArray(cIdx) {
 					markAsPGArrayCol(&outAsPGArrayCols, outIdx)
 				}
+				if src.isPopulateCol(cIdx) {
+					markAsPGArrayCol(&outPopulateCols, outIdx)
+				}
 				if src.isJSONB(cIdx) {
 					markAsPGArrayCol(&outAsJSONBCols, outIdx)
 				}
@@ -987,7 +1038,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 		colName := origColNames[i]
 		if colName == "" {
-			colName = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
+			colName = src.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", i))
 		}
 		ce, err := compileMemExpr(item.Expr, src, ec.params)
 		if err != nil {
@@ -996,8 +1047,11 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		outIdx := len(outCols)
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
+		if item.Alias == "" && ce.slotOnly && src.isPopulateCol(ce.slotIdx) {
+			markAsPGArrayCol(&outPopulateCols, outIdx)
+		}
 		if (ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
-			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
 				return src.isPGArray(slot)
 			}
 			return false
@@ -1170,6 +1224,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		return nil, err
 	}
 	out := newMemTable(outCols)
+	out.populateCols = outPopulateCols
 	out.asPGArrayCols = outAsPGArrayCols
 	out.asJSONBCols = outAsJSONBCols
 	out.rows = projRows
@@ -1330,6 +1385,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	}
 	out := newMemTable(newCols)
 	out.hidden = tbl.hidden
+	out.populateCols = tbl.populateCols
 	out.asPGArrayCols = tbl.asPGArrayCols
 	out.asJSONBCols = tbl.asJSONBCols
 	out.databaseName = tbl.databaseName
@@ -1494,6 +1550,7 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 	}
 	return &memTable{
 		columns:       outCols,
+		populateCols:  src.populateCols,
 		hidden:        outHidden,
 		asPGArrayCols: outAsPGArrayCols,
 		asJSONBCols:   outAsJSONBCols,
@@ -1861,6 +1918,7 @@ func (ec *extendedExecCtx) execMemJoin(
 		}
 		return &memTable{
 			columns:       outCols,
+			populateCols:  joinedPopulateCols(left, right),
 			hidden:        outHidden,
 			asPGArrayCols: outAsPGArrayCols,
 			asJSONBCols:   outAsJSONBCols,
@@ -3743,6 +3801,7 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 						return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 					}
 					renamed := newMemTable(cte.Columns)
+					renamed.populateCols = mat.populateCols
 					renamed.asPGArrayCols = mat.asPGArrayCols
 					renamed.asJSONBCols = mat.asJSONBCols
 					renamed.rows = mat.rows
@@ -4235,7 +4294,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 		grpExprs[i] = ce
 		if (ce != nil && ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(ge, func(id *IdentExpr) bool {
-			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
 				return src.isPGArray(slot)
 			}
 			return false
@@ -4279,7 +4338,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			if kName, found := grpCanon[id.Path()]; found {
 				return &IdentExpr{Parts: []string{kName}}, nil
 			}
-			if slot, subPath, ok := src.resolvePath(id.Path()); ok {
+			if slot, subPath, ok := src.resolveIdent(id); ok {
 				if kName, found := grpSlotToName[slot]; found {
 					if subPath == "" {
 						return &IdentExpr{Parts: []string{kName}}, nil
@@ -4939,7 +4998,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	}
 	for i, a := range aggs {
 		if a.fn != nil && exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
-			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
 				return src.isPGArray(slot)
 			}
 			return false
@@ -5116,7 +5175,7 @@ func exprHasCustomNode(e Expr) bool {
 
 func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExpr, error) {
 	if id, ok := e.(*IdentExpr); ok {
-		if slot, subPath, found := tbl.resolvePath(id.Path()); found {
+		if slot, subPath, found := tbl.resolveIdent(id); found {
 			if subPath == "" {
 				return &compiledMemExpr{slotOnly: true, slotIdx: slot}, nil
 			}
@@ -5657,7 +5716,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		return query.Param(n.Index), nil
 	case *IdentExpr:
 		if tbl != nil {
-			if slot, subPath, ok := tbl.resolvePath(n.Path()); ok {
+			if slot, subPath, ok := tbl.resolveIdent(n); ok {
 				if subPath != "" {
 					return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+subPath))), nil
 				}

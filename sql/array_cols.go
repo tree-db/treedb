@@ -532,6 +532,24 @@ func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
 
 func rowColDefToCatalogMeta(sc collections.RowColumnDef) (oid int64, typlen int64, dataType, udtName string) {
 	if sc.ArrayElementType != "" {
+		// The declaration carries SQL identity where array storage uses a
+		// shared element encoding, for example DATE and VARCHAR as TEXT.
+		base, _ := parseArrayColumnTypeName(sc.DeclaredType)
+		base, _, _ = strings.Cut(base, "(")
+		switch base {
+		case "CHAR":
+			return 1014, -1, "ARRAY", "_bpchar"
+		case "VARCHAR":
+			return 1015, -1, "ARRAY", "_varchar"
+		case "TIMESTAMP":
+			return 1115, -1, "ARRAY", "_timestamp"
+		case "DATE":
+			return 1182, -1, "ARRAY", "_date"
+		case "TIMESTAMPTZ":
+			return 1185, -1, "ARRAY", "_timestamptz"
+		case "JSONB":
+			return 3807, -1, "ARRAY", "_jsonb"
+		}
 		switch strings.ToUpper(sc.ArrayElementType) {
 		case "INT2":
 			return 1005, -1, "ARRAY", "_int2"

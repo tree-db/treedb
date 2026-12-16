@@ -1774,6 +1774,14 @@ func declaredRowColumnType(typeName, declaredType string) string {
 	if declaredType != "" {
 		return declaredType
 	}
+	if base, array := parseArrayColumnTypeName(typeName); array {
+		switch base {
+		case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "JSONB":
+			return typeName
+		default:
+			return ""
+		}
+	}
 	switch t := strings.ToUpper(strings.TrimSpace(typeName)); t {
 	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
 		return "SMALLINT"
@@ -5398,7 +5406,7 @@ func lookupBoundView(ctx context.Context, mgr *collections.CollectionManager, na
 	if !ok {
 		return nil, false, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
 	}
-	if len(viewSearchPath) > 0 {
+	if len(viewSearchPath) > 0 || selectUsesPGPopulateRecord(sel) {
 		resolved, rerr := resolveSelectWithSearchPath(ctx, mgr, viewSearchPath, sel)
 		if rerr != nil {
 			return nil, false, rerr

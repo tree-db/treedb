@@ -3045,25 +3045,30 @@ func (p *parser) parseBracketArrayLiteral() (*ArrayExpr, error) {
 }
 
 func (p *parser) parseIdentPath() (*IdentExpr, error) {
-	first, err := p.expectIdent()
-	if err != nil {
-		return nil, err
-	}
-	parts := []string{first}
-	for p.cur.Kind == TokDot {
-		p.advance()
-		if p.cur.Kind == TokStar && p.qualStarOK && p.qualStar == nil {
-			p.advance()
-			p.qualStar = &IdentExpr{Parts: parts}
-			return p.qualStar, nil
-		}
-		seg, err := p.expectIdent()
+	id := &IdentExpr{}
+	for {
+		quoted := p.cur.Kind == TokQuotedIdent
+		part, err := p.expectIdent()
 		if err != nil {
 			return nil, err
 		}
-		parts = append(parts, seg)
+		id.Parts = append(id.Parts, part)
+		if quoted {
+			for len(id.quotedParts) < len(id.Parts)-1 {
+				id.quotedParts = append(id.quotedParts, false)
+			}
+			id.quotedParts = append(id.quotedParts, true)
+		}
+		if p.cur.Kind != TokDot {
+			return id, nil
+		}
+		p.advance()
+		if p.cur.Kind == TokStar && p.qualStarOK && p.qualStar == nil {
+			p.advance()
+			p.qualStar = id
+			return id, nil
+		}
 	}
-	return &IdentExpr{Parts: parts}, nil
 }
 
 func (p *parser) parseFuncCall() (Expr, error) {
@@ -5229,6 +5234,7 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 	}
 
 	vecDims, charLength := 0, 0
+	var typeModifiers string
 	// Handle VECTOR(N), VARCHAR(N), CHAR(N), NUMERIC(p[,s]), DECIMAL(p[,s]), TIMESTAMP(p), TIMESTAMPTZ(p)
 	if p.cur.Kind == TokLParen {
 		p.advance()
@@ -5239,13 +5245,12 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		if err != nil {
 			return "", 0, fmt.Errorf("%w: invalid integer type parameter for %s: %q", ErrSyntax, upper, p.cur.Raw)
 		}
+		typeModifiers = "(" + strconv.Itoa(n)
 		p.advance()
-		hasSecond := false
 		if p.cur.Kind == TokComma {
 			if upper != "NUMERIC" && upper != "DECIMAL" {
 				return "", 0, fmt.Errorf("%w: type %s does not accept two type parameters", ErrSyntax, upper)
 			}
-			hasSecond = true
 			p.advance()
 			if p.cur.Kind != TokInt {
 				return "", 0, fmt.Errorf("%w: expected non-negative integer scale for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
@@ -5254,8 +5259,10 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 			if err != nil || s < 0 {
 				return "", 0, fmt.Errorf("%w: scale for %s must be a non-negative integer, got %q", ErrSyntax, upper, p.cur.Raw)
 			}
+			typeModifiers += "," + strconv.Itoa(s)
 			p.advance()
 		}
+		typeModifiers += ")"
 		if _, err := p.expect(TokRParen); err != nil {
 			return "", 0, err
 		}
@@ -5276,7 +5283,6 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 			if n <= 0 {
 				return "", 0, fmt.Errorf("%w: precision for %s must be a positive integer, got %d", ErrSyntax, upper, n)
 			}
-			_ = hasSecond
 		case "TIMESTAMP", "TIMESTAMPTZ":
 			if n < 0 {
 				return "", 0, fmt.Errorf("%w: precision for %s must be a non-negative integer, got %d", ErrSyntax, upper, n)
@@ -5304,6 +5310,14 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		}
 	}
 
+	arrayType := func(dimensions int) string {
+		suffix := strings.Repeat("[]", dimensions)
+		if declaredType != nil && typeModifiers != "" {
+			*declaredType = upper + typeModifiers + suffix
+		}
+		return upper + suffix
+	}
+
 	// Handle SQL-standard ARRAY suffix: e.g. INT ARRAY, TEXT ARRAY[4]
 	if p.isIdentWord("ARRAY") {
 		p.advance()
@@ -5327,7 +5341,7 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		if upper == "VECTOR" {
 			return "", 0, fmt.Errorf("%w: array type %s[] is not supported", ErrUnsupportedSQL, upper)
 		}
-		return upper + "[]", 0, nil
+		return arrayType(1), 0, nil
 	}
 
 	// Handle [] / [N] / [][] array suffixes (and legacy FLOAT32[N] / FLOAT32[] vector alias).
@@ -5365,7 +5379,7 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		if upper == "VECTOR" {
 			return "", 0, fmt.Errorf("%w: array type %s[] is not supported", ErrUnsupportedSQL, upper)
 		}
-		return upper + strings.Repeat("[]", dimCount), 0, nil
+		return arrayType(dimCount), 0, nil
 	}
 
 	if declaredType != nil && charLength > 0 {

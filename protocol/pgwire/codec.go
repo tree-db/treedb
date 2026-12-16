@@ -864,7 +864,7 @@ func isUnsupportedBinaryArrayOID(oid uint32) bool {
 	switch oid {
 	case OIDJSONArray, OIDBoolArray, OIDByteaArray, OIDInt2Array, OIDInt4Array,
 		OIDTextArray, OIDInt8Array, OIDFloat4Array, OIDFloat8Array, OIDArrayOID,
-		OIDNumericArray, OIDJSONBArray:
+		OIDNumericArray, OIDJSONBArray, 1014, 1015, 1115, 1182, 1185:
 		return true
 	default:
 		return false

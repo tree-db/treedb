@@ -69,11 +69,11 @@ func (p *parser) parseTableFuncAliasAndCols(tf *TableFunc) (string, []string, er
 		p.advance()
 		if p.cur.Kind == TokLParen {
 			colAliases, err = p.parseTableFuncColList(tf, true)
-		} else if alias, err = p.expectIdent(); err == nil && p.cur.Kind == TokLParen {
+		} else if alias, err = p.parseTableFuncAliasIdent(tf); err == nil && p.cur.Kind == TokLParen {
 			colAliases, err = p.parseTableFuncColList(tf, false)
 		}
 	} else if p.isBareAlias() {
-		if alias, err = p.expectIdent(); err == nil && p.cur.Kind == TokLParen {
+		if alias, err = p.parseTableFuncAliasIdent(tf); err == nil && p.cur.Kind == TokLParen {
 			colAliases, err = p.parseTableFuncColList(tf, false)
 		}
 	}
@@ -88,6 +88,15 @@ func (p *parser) parseTableFuncAliasAndCols(tf *TableFunc) (string, []string, er
 		return "", nil, pgTableFuncErr(sqlStateSyntaxError, `a column definition list is only allowed for functions returning "record"`)
 	}
 	return alias, colAliases, nil
+}
+
+func (p *parser) parseTableFuncAliasIdent(tf *TableFunc) (string, error) {
+	quoted := p.cur.Kind == TokQuotedIdent
+	name, err := p.expectIdent()
+	if tf.IsPGPopulateRecord() && !quoted {
+		name = strings.ToLower(name)
+	}
+	return name, err
 }
 
 // parseTableFuncColList parses either a plain column alias list (c1, c2) or a
@@ -108,10 +117,13 @@ func (p *parser) parseTableFuncColList(tf *TableFunc, requireColDefs bool) ([]st
 		if requireColDefs {
 			return nil, pgTableFuncErr(sqlStateSyntaxError, `a column definition list is required for functions returning "record"`)
 		}
+		if tf.IsPGPopulateRecord() && !firstQuoted {
+			firstCol = strings.ToLower(firstCol)
+		}
 		cols := []string{firstCol}
 		for p.cur.Kind == TokComma {
 			p.advance()
-			col, err := p.expectIdent()
+			col, err := p.parseTableFuncAliasIdent(tf)
 			if err != nil {
 				return nil, err
 			}
@@ -757,11 +769,7 @@ func convertJSONFieldValue(raw any, cd TableFuncColDef) (query.Value, error) {
 			return v, err
 		}
 		if s, ok := raw.(string); ok {
-			v, err := evalSQLCastValue(query.StringValue(s), cd.NormType)
-			if err != nil {
-				return query.Value{}, wrapJSONCastError(err)
-			}
-			return v, nil
+			return castJSONRecordArray(query.StringValue(s), cd, false)
 		}
 		return query.Value{}, pgTableFuncErr(sqlStateInvalidTextRepr, "invalid input syntax for type %s", strings.ToLower(cd.Type))
 	}
@@ -798,6 +806,59 @@ func convertJSONFieldValue(raw any, cd TableFuncColDef) (query.Value, error) {
 		return query.Value{}, wrapJSONCastError(err)
 	}
 	return val, nil
+}
+
+// castJSONRecordArray uses the declared element rules for PostgreSQL array
+// literals and typed ROW bases. JSON arrays validate as each leaf is decoded.
+func castJSONRecordArray(v query.Value, cd TableFuncColDef, explicit bool) (query.Value, error) {
+	elemType, _ := parseArrayColumnTypeName(cd.Type)
+	elemNorm, _ := parseArrayColumnTypeName(cd.NormType)
+	base, _, _ := strings.Cut(elemType, "(")
+	switch base {
+	case "CHAR", "VARCHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ",
+		"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE":
+		if v.Kind == query.KindString {
+			var err error
+			v, err = evalSQLCastValue(v, "TEXT[]")
+			if err != nil {
+				return query.Value{}, wrapJSONCastError(err)
+			}
+		}
+		if err := validateJSONRecordArrayLeaves(v, elemType, elemNorm, explicit); err != nil {
+			return query.Value{}, err
+		}
+	}
+	out, err := evalSQLCastValue(v, cd.NormType)
+	if err != nil {
+		return query.Value{}, wrapJSONCastError(err)
+	}
+	if base == "JSON" || base == "JSONB" {
+		if err := validatePopulateJSONBase(out, base); err != nil {
+			return query.Value{}, err
+		}
+	}
+	return out, nil
+}
+
+func validateJSONRecordArrayLeaves(v query.Value, elemType, elemNorm string, explicit bool) error {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return nil
+	case query.KindArray:
+		for _, elem := range v.Elems {
+			if err := validateJSONRecordArrayLeaves(elem, elemType, elemNorm, explicit); err != nil {
+				return err
+			}
+		}
+	default:
+		if !explicit {
+			if err := checkJSONCharLength(v.AsString(), elemNorm); err != nil {
+				return err
+			}
+		}
+		return validateDeclaredScalarType(v.AsString(), elemType)
+	}
+	return nil
 }
 
 func validateDeclaredScalarType(s, rawType string) error {

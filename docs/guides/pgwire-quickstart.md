@@ -154,6 +154,33 @@ including a SET issued before the first write. An internal storage retry
 keeps the setting until the cycle ends. Outside a transaction, `DISCARD ALL` restores
 the read-committed default for the next borrower of the connection.
 
+## Prepared primary-key ranges
+
+An eligible prepared SELECT can stream rows directly when Execute has
+`maxRows = 0`, the connection uses the default search path and there is
+no explicit or implicit transaction. A suspended portal uses the ordinary
+cursor path. The server checks the projected columns before emitting rows.
+On an encoding, cancellation or write error it stops that stream. A client
+may have received a prefix. The server never reruns a partially emitted
+range through another plan. A transport failure ends the connection.
+
+The encoder batches complete DataRow frames and flushes at 24 KiB. A
+single row can exceed that size. After flushing, the connection discards
+scratch buffers larger than 1 MiB. The SQL reader reuses one value slice
+sized to the projected column count for the duration of the scan.
+
+Run from the repository root on the assigned benchmark host.
+
+```sh
+go test ./protocol/pgwire -run 'TestPGWire(Range|_ExtendedBinaryPointAndRange)' -count=1
+go test ./protocol/pgwire -run '^$' -bench '^BenchmarkPGWire_Secondary$/Binary/(RangeGuard|Range128|PointGuard|Covered|Payload)/Clients' -benchtime 22000x -benchmem -count=6
+```
+
+Use identical benchmark sources for both builds. The binary client reads
+frames into reusable storage. Allocations include client and server work.
+RangeGuard reads eight rows and Range128 reads 128 rows. Compare the
+one-client and four-client distributions separately.
+
 ## Fail-Closed Boundaries & Non-Goals
 
 - **No client authentication or transport encryption**: the server does not

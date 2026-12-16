@@ -1,0 +1,40 @@
+{
+  "domain": "compaction_liveness",
+  "lean_module": "TreedbProofs.CompactionLiveness",
+  "theorems": [
+    "TreeDBProofs.autonomous_stale_audit_always_triggers_fallback_regardless_of_backlog",
+    "TreeDBProofs.autonomous_continuous_writes_no_permanent_starvation",
+    "TreeDBProofs.manual_repeated_stale_audit_surfaces_error",
+    "TreeDBProofs.manual_first_stale_audit_transient_suppressed",
+    "TreeDBProofs.fallback_compaction_resets_backoff_and_advances_progress",
+    "TreeDBProofs.autonomous_fallback_failure_arms_backoff"
+  ],
+  "go_symbols": [
+    {
+      "file": "engine/kv/bg_storage_maintain.go",
+      "symbol": "bgStaleAuditAction"
+    },
+    {
+      "file": "engine/kv/bg_storage_maintain.go",
+      "symbol": "decideBgStaleAuditAction"
+    },
+    {
+      "file": "engine/kv/bg_storage_maintain.go",
+      "symbol": "bgStorageMaintainWorker.runOnceMode"
+    },
+    {
+      "file": "engine/kv/bg_storage_maintain.go",
+      "symbol": "bgStorageMaintainWorker.runFallbackFullCompactionOnStalePlan"
+    }
+  ],
+  "diff_tests": [
+    {
+      "package": "treedb.dev/engine/kv",
+      "test_name": "TestBgStorageMaintainLeanDifferential"
+    }
+  ],
+  "mutation_tests": [
+    "treedb.dev/engine/kv:TestBgStorageMaintainLeanMutationControls",
+    "treedb.dev/internal/proofs:TestMutationSuiteKillsAll13Defects"
+  ]
+}

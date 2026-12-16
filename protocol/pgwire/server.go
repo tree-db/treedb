@@ -2265,7 +2265,10 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				Message: "COMMIT AND CHAIN can only be used in transaction blocks",
 			}
 		}
-		chainOpts := c.chainOptions()
+		var chainOpts *stdsql.TxOptions
+		if chain {
+			chainOpts = c.chainOptions()
+		}
 		c.closeAllPortals()
 		c.savepointNames = nil
 		c.restoreLocalSessionAll()
@@ -2370,7 +2373,10 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				Message: "ROLLBACK AND CHAIN can only be used in transaction blocks",
 			}
 		}
-		chainOpts := c.chainOptions()
+		var chainOpts *stdsql.TxOptions
+		if chain {
+			chainOpts = c.chainOptions()
+		}
 		c.closeAllPortals()
 		c.savepointNames = nil
 		c.restoreLocalSessionAll()

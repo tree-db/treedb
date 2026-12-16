@@ -68,11 +68,12 @@ func (c *connHandler) chainOptions() *stdsql.TxOptions {
 
 func (c *connHandler) beginPGTx(opts *stdsql.TxOptions) (*stdsql.Tx, error) {
 	// PostgreSQL reports READ UNCOMMITTED but provides READ COMMITTED visibility.
-	physical := *opts
-	if physical.Isolation == stdsql.LevelReadUncommitted {
+	if opts.Isolation == stdsql.LevelReadUncommitted {
+		physical := *opts
 		physical.Isolation = stdsql.LevelReadCommitted
+		return c.sqlConn.BeginTx(c.srv.baseCtx, &physical)
 	}
-	return c.sqlConn.BeginTx(c.srv.baseCtx, &physical)
+	return c.sqlConn.BeginTx(c.srv.baseCtx, opts)
 }
 
 func isolationName(level stdsql.IsolationLevel) string {

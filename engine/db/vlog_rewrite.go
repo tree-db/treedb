@@ -4137,6 +4137,9 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 	}()
+	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, systemOpts.outerLeavesInValueLog || db.indexOuterLeavesInValueLog); err != nil {
+		return err
+	}
 	post, err := db.finalizeCommitReleasingRootSerialization(
 		userRoot, newSystemRoot, retired, sync, metrics, touched,
 		systemOpts.outerLeavesInValueLog, vlogRefDelta, nil, nil, finalizeCommitOptions{
@@ -4258,6 +4261,9 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 		}
 	}()
 	if newCollectionRoot == collectionRoot {
+		if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, rootOpts.outerLeavesInValueLog || db.indexOuterLeavesInValueLog); err != nil {
+			return err
+		}
 		post, err := db.finalizeCommitReleasingRootSerialization(
 			userRoot, systemRoot, retired, sync, metrics, touched,
 			rootOpts.outerLeavesInValueLog, vlogRefDelta, nil, nil, finalizeCommitOptions{
@@ -4296,6 +4302,9 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	retired = append(retired, systemRetired...)
 	mergeOrderedRootPublishMetrics(&metrics, systemMetrics)
 	forceValueLogRefresh := rootOpts.outerLeavesInValueLog || systemOpts.outerLeavesInValueLog
+	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, forceValueLogRefresh || db.indexOuterLeavesInValueLog); err != nil {
+		return err
+	}
 	post, err := db.finalizeCommitReleasingRootSerialization(
 		userRoot, newSystemRoot, retired, sync, metrics, touched,
 		forceValueLogRefresh, vlogRefDelta, nil, nil, finalizeCommitOptions{
@@ -4355,7 +4364,15 @@ func (db *DB) applyRewriteSwapsToRootLocked(idx *indexGen, state *DBState, rootI
 }
 
 func (db *DB) canTrackRewriteValueLogRefDelta(baseSeq uint64, outerLeavesInValueLog bool) bool {
-	return db != nil && db.valueLogRefTracker != nil && db.canTrackValueLogRefs(baseSeq) && !outerLeavesInValueLog
+	return db != nil && db.valueLogRefTracker != nil && db.canTrackValueLogRefs(baseSeq)
+}
+
+func (db *DB) prepareRewriteOuterLeafDependencyReuse(delta *valueLogRefDelta, outerLeavesTouched bool) error {
+	if db == nil || delta == nil || !outerLeavesTouched {
+		return nil
+	}
+	delta.outerLeafDependencyReuse = true
+	return addOuterLeafSegmentsToValueLogRefDelta(db.leafPageLog, delta)
 }
 
 func lookupCollectionRootDescriptorAliases(p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64, key []byte, aliasKeys [][]byte, preferredRoot uint64) (uint64, [][]byte, bool, error) {
@@ -4498,6 +4515,13 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 	}()
+	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, db.indexOuterLeavesInValueLog); err != nil {
+		freeErr := tracker.FreeAll()
+		if freeErr != nil {
+			return false, errors.Join(err, freeErr)
+		}
+		return false, err
+	}
 
 	db.writeMu.RUnlock()
 	writeReadLocked = false
@@ -4658,6 +4682,9 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 			releaseValueLogRefDelta(vlogRefDelta)
 		}
 	}()
+	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, db.indexOuterLeavesInValueLog); err != nil {
+		return err
+	}
 	post, err := db.finalizeCommitReleasingRootSerialization(
 		newRoot, sysRoot, retired, sync, metrics, touchedValueLogSegments,
 		db.indexOuterLeavesInValueLog, vlogRefDelta, nil, nil, finalizeCommitOptions{

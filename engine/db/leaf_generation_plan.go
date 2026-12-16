@@ -9,8 +9,10 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
@@ -473,12 +475,8 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 	}
 
 	if !opts.Force && opts.repackCodecUpgradeToZSTD && db.leafGenerationPackTargetCodecIsZSTD() {
+		probeIdxs := make([]int, 0, len(plan.Generations))
 		for i := range plan.Generations {
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return LeafGenerationPlan{}, err
-				}
-			}
 			g := &plan.Generations[i]
 			if g.State != leafGenerationStateSealed || g.BytesLive <= 0 || g.WholeGenerationGCEligible || g.SkipReason == leafGenerationPlanSkipRemoteImmutable {
 				continue
@@ -486,24 +484,96 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 			if opts.MinPublishedAgeCommits > 0 && g.AgeCommits < opts.MinPublishedAgeCommits {
 				continue
 			}
-			hasFast, err := db.leafGenerationHasFastCodecFrames(ctx, set, g.FileIDs)
-			if err != nil {
-				return LeafGenerationPlan{}, err
+			probeIdxs = append(probeIdxs, i)
+		}
+		if len(probeIdxs) > 0 {
+			hasFastResults := make([]bool, len(probeIdxs))
+			workers := runtime.GOMAXPROCS(0)
+			if workers > 8 {
+				workers = 8
 			}
-			if !hasFast {
-				continue
+			if workers > len(probeIdxs) {
+				workers = len(probeIdxs)
 			}
-			g.CodecUpgradeEligible = true
-			plan.CodecUpgradeCandidates++
-			if !g.Eligible {
-				g.Eligible = true
-				g.SkipReason = ""
-				plan.Candidates = append(plan.Candidates, *g)
+			if workers <= 1 {
+				for k, idx := range probeIdxs {
+					if ctx != nil {
+						if err := ctx.Err(); err != nil {
+							return LeafGenerationPlan{}, err
+						}
+					}
+					hasFast, err := db.leafGenerationHasFastCodecFrames(ctx, set, plan.Generations[idx].FileIDs)
+					if err != nil {
+						return LeafGenerationPlan{}, err
+					}
+					hasFastResults[k] = hasFast
+				}
 			} else {
-				for j := range plan.Candidates {
-					if plan.Candidates[j].GenerationID == g.GenerationID {
-						plan.Candidates[j].CodecUpgradeEligible = true
-						break
+				var (
+					nextIdx  atomic.Int64
+					errMu    sync.Mutex
+					firstErr error
+					wg       sync.WaitGroup
+				)
+				probeCtx := ctx
+				if probeCtx == nil {
+					probeCtx = context.Background()
+				}
+				probeCtx, cancelProbe := context.WithCancel(probeCtx)
+				defer cancelProbe()
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for {
+							k := int(nextIdx.Add(1) - 1)
+							if k >= len(probeIdxs) {
+								return
+							}
+							if err := probeCtx.Err(); err != nil {
+								errMu.Lock()
+								if firstErr == nil {
+									firstErr = err
+								}
+								errMu.Unlock()
+								return
+							}
+							hasFast, err := db.leafGenerationHasFastCodecFrames(probeCtx, set, plan.Generations[probeIdxs[k]].FileIDs)
+							if err != nil {
+								errMu.Lock()
+								if firstErr == nil {
+									firstErr = err
+									cancelProbe()
+								}
+								errMu.Unlock()
+								return
+							}
+							hasFastResults[k] = hasFast
+						}
+					}()
+				}
+				wg.Wait()
+				if firstErr != nil {
+					return LeafGenerationPlan{}, firstErr
+				}
+			}
+			for k, idx := range probeIdxs {
+				if !hasFastResults[k] {
+					continue
+				}
+				g := &plan.Generations[idx]
+				g.CodecUpgradeEligible = true
+				plan.CodecUpgradeCandidates++
+				if !g.Eligible {
+					g.Eligible = true
+					g.SkipReason = ""
+					plan.Candidates = append(plan.Candidates, *g)
+				} else {
+					for j := range plan.Candidates {
+						if plan.Candidates[j].GenerationID == g.GenerationID {
+							plan.Candidates[j].CodecUpgradeEligible = true
+							break
+						}
 					}
 				}
 			}

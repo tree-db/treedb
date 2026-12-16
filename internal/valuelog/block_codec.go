@@ -49,7 +49,23 @@ func normalizeDictCodec(codec BlockCodec) BlockCodec {
 	return BlockCodecNone
 }
 
-const blockZstdSmallMaxBytes = 256 << 10
+const (
+	blockZstdSmallMaxBytes = 256 << 10
+	// blockMinLZSIMDMinBytes is the minimum raw frame size that uses MinLZ's
+	// SIMD-dict (pivco) stream (matching MinLZ's 64 KiB SIMD crossover).
+	// Smaller frames — including single 4 KiB pages and grouped K<=8 (~32.8 KiB)
+	// leaf_vlog frames — use scalar LevelFastest so cold leaf page reads avoid
+	// rebuilding pivco tables on decode while keeping MinLZ's compression ratio
+	// and wire-format compatibility.
+	blockMinLZSIMDMinBytes = 64 << 10
+)
+
+func blockMinLZEncodeLevel(rawLen int) int {
+	if rawLen < blockMinLZSIMDMinBytes {
+		return minlz.LevelFastest
+	}
+	return minlz.LevelFastestSIMD
+}
 
 var (
 	blockZstdEncoderPool      sync.Pool
@@ -236,7 +252,7 @@ func encodeBlockPayloadWithScratch(codec BlockCodec, raw []byte, dst []byte, scr
 		} else {
 			dst = dst[:need]
 		}
-		out, err := minlz.Encode(dst, raw, minlz.LevelFastestSIMD)
+		out, err := minlz.Encode(dst, raw, blockMinLZEncodeLevel(len(raw)))
 		if err != nil {
 			if errors.Is(err, minlz.ErrTooLarge) {
 				return nil, errEncodedTooLarge

@@ -465,15 +465,37 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	blockCodec := db.valueLogBlockCodecForTier(packTier)
 	leafBlockCodec := db.leafPageBlockCodecForTier(packTier)
 	blockZSTDLevel := zstdEncoderLevelFromPolicy(packDec.ZSTDLevel)
+	packPromo, packPromoProbed, promoErr := db.evaluateLeafGenerationPromotion(ctx, set, rawSourceIDs, packIntent)
+	if promoErr != nil {
+		return stats, promoErr
+	}
+	if packPromoProbed {
+		switch packPromo.Action {
+		case compresspolicy.PromotionUpgrade:
+			blockCompression = true
+			leafBlockCodec = packPromo.TargetCodec
+			blockZSTDLevel = zstdEncoderLevelFromPolicy(packPromo.TargetZSTDLevel)
+		case compresspolicy.PromotionKeepMinLZ:
+			blockCompression = true
+			leafBlockCodec = valuelog.BlockCodecMinLZ
+		case compresspolicy.PromotionEmitRaw:
+			blockCompression = false
+			leafBlockCodec = valuelog.BlockCodecNone
+		case compresspolicy.PromotionKeepCurrent:
+			if packPromo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal && compresspolicy.IsZSTDCodec(packPromo.TargetCodec) {
+				blockZSTDLevel = zstdEncoderLevelFromPolicy(packDec.ZSTDLevel)
+			}
+		}
+	}
 	var leafDictID uint64
 	var leafDictBytes []byte
 	var leafDictUseRawPages bool
-	if allowRewriteDictForIntent(packIntent) {
+	if allowRewriteDictForIntent(packIntent) && blockCompression && !(packPromoProbed && packPromo.Incompressible) {
 		var preSeq uint64
 		if st := db.State(); st != nil {
 			preSeq = st.CommitSeq
 		}
-		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDict()
+		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDictForIntent(packIntent)
 		if err != nil {
 			return stats, err
 		}
@@ -537,6 +559,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		writer.setLeafPageLogSeqAllocator(seqAlloc)
 		writer.setLeafPageLogRIDAllocator(ridAlloc)
 		writer.blockCompression = blockCompression
+		writer.setLeafBlockCompression(blockCompression)
 		writer.blockCodec = blockCodec
 		writer.leafBlockCodec = leafBlockCodec
 		writer.blockZSTDLevel = blockZSTDLevel

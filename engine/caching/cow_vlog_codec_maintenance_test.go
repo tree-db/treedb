@@ -209,12 +209,13 @@ func TestPreferHotValueLogBlockCodec_PolicyMatrix(t *testing.T) {
 
 type stubCodecUpgradeBackend struct {
 	BackendDB
-	token          atomic.Value // backenddb.StateToken
-	bulkActive     atomic.Bool
-	planCalls      atomic.Int64
-	rewriteCalls   atomic.Int64
-	gcCalls        atomic.Int64
-	refreshCalls   atomic.Int64
+	token        atomic.Value // backenddb.StateToken
+	planResp     atomic.Value // backenddb.ValueLogRewritePlan
+	bulkActive   atomic.Bool
+	planCalls    atomic.Int64
+	rewriteCalls atomic.Int64
+	gcCalls      atomic.Int64
+	refreshCalls atomic.Int64
 }
 
 func (b *stubCodecUpgradeBackend) StateToken() (backenddb.StateToken, bool) {
@@ -235,6 +236,9 @@ func (b *stubCodecUpgradeBackend) RefreshValueLogSet() error {
 
 func (b *stubCodecUpgradeBackend) ValueLogRewritePlan(ctx context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
 	b.planCalls.Add(1)
+	if v := b.planResp.Load(); v != nil {
+		return v.(backenddb.ValueLogRewritePlan), nil
+	}
 	return backenddb.ValueLogRewritePlan{}, nil
 }
 
@@ -378,5 +382,88 @@ func TestForegroundActivityResumeContextCancelsPromptly(t *testing.T) {
 	}
 	if elapsed > 200*time.Millisecond {
 		t.Fatalf("expected prompt cancellation (<200ms), took %v", elapsed)
+	}
+}
+
+func TestPrivateCOWVlogCodecUpgrade_ConvergesOnParetoAndIncompressibleSkips(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "0")
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_REWRITE", "0")
+	t.Setenv(envVlogCodecUpgradeIntervalMillis, "0")
+	t.Setenv(envVlogCodecUpgradeWriteQuietMillis, "0")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "0")
+
+	db, b := newTestCodecUpgradeDB(t)
+	b.planResp.Store(backenddb.ValueLogRewritePlan{
+		CodecUpgradeSkippedPareto:         2,
+		CodecUpgradeSkippedIncompressible: 1,
+	})
+
+	attempted, err := db.runPrivateCOWValueLogCodecUpgradeSlice()
+	if err != nil {
+		t.Fatalf("runPrivateCOWValueLogCodecUpgradeSlice: %v", err)
+	}
+	if !attempted {
+		t.Fatal("expected slice attempt")
+	}
+	if b.rewriteCalls.Load() != 0 {
+		t.Fatalf("expected 0 rewrite calls for probe-skipped segments, got %d", b.rewriteCalls.Load())
+	}
+	if got := db.vlogCodecUpgrade.segmentsSkippedPareto.Load(); got != 2 {
+		t.Fatalf("segmentsSkippedPareto=%d want 2", got)
+	}
+	if got := db.vlogCodecUpgrade.segmentsSkippedIncompressible.Load(); got != 1 {
+		t.Fatalf("segmentsSkippedIncompressible=%d want 1", got)
+	}
+
+	// Must immediately treat probe-skipped sealed segments as converged with
+	// zero repeated re-plan spin loops at the same CommitSeq.
+	if ok, reason := db.shouldRunPeriodicPrivateCOWValueLogCodecUpgrade(time.Now().Add(time.Minute)); ok || reason != "converged" {
+		t.Fatalf("expected converged skip after probe skips, got (%v, %q)", ok, reason)
+	}
+
+	stats := make(map[string]string)
+	db.appendVlogCodecUpgradeStats(stats)
+	if stats["treedb.cache.vlog_generation.codec_upgrade.segments_skipped_pareto"] != "2" {
+		t.Fatalf("unexpected pareto stat: %q", stats["treedb.cache.vlog_generation.codec_upgrade.segments_skipped_pareto"])
+	}
+	if stats["treedb.cache.vlog_generation.codec_upgrade.segments_skipped_incompressible"] != "1" {
+		t.Fatalf("unexpected incompressible stat: %q", stats["treedb.cache.vlog_generation.codec_upgrade.segments_skipped_incompressible"])
+	}
+}
+
+func TestPrivateCOWLeafPack_ConvergesOnCodecUpgradeParetoSkip(t *testing.T) {
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "0")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "0")
+
+	db, b := newTestCodecUpgradeDB(t)
+	db.indexOuterLeavesInValueLog = true
+	now := time.Now()
+	if !db.privateCOWLeafPackAllowCodecUpgrade(now) {
+		t.Fatal("expected privateCOWLeafPackAllowCodecUpgrade=true before convergence latch")
+	}
+
+	// Latch leaf codec-upgrade convergence at CommitSeq=1 (simulating a plan
+	// whose sealed fast-codec generations were all skipped as Pareto-optimal or
+	// incompressible).
+	db.latchLeafCodecUpgradeConverged(1)
+	if db.privateCOWLeafPackAllowCodecUpgrade(now) {
+		t.Fatal("expected privateCOWLeafPackAllowCodecUpgrade=false while converged at CommitSeq=1")
+	}
+
+	// Advancing CommitSeq must automatically clear the latch.
+	b.token.Store(backenddb.StateToken{CommitSeq: 2})
+	if !db.privateCOWLeafPackAllowCodecUpgrade(now) {
+		t.Fatal("expected CommitSeq advance to clear leaf codec-upgrade convergence latch")
+	}
+
+	db.vlogCodecUpgrade.leafSkippedPareto.Add(3)
+	db.vlogCodecUpgrade.leafSkippedIncompressible.Add(1)
+	stats := make(map[string]string)
+	db.appendVlogCodecUpgradeStats(stats)
+	if stats["treedb.cache.vlog_generation.leaf_pack.codec_upgrade_skipped_pareto"] != "3" {
+		t.Fatalf("unexpected leaf pareto stat: %q", stats["treedb.cache.vlog_generation.leaf_pack.codec_upgrade_skipped_pareto"])
+	}
+	if stats["treedb.cache.vlog_generation.leaf_pack.codec_upgrade_skipped_incompressible"] != "1" {
+		t.Fatalf("unexpected leaf incompressible stat: %q", stats["treedb.cache.vlog_generation.leaf_pack.codec_upgrade_skipped_incompressible"])
 	}
 }

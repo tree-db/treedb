@@ -140,7 +140,9 @@ type File struct {
 	closeAttempted              bool
 	terminalWalk                atomic.Bool
 	producerDetached            atomic.Bool
-	// 4-byte alignment hole before producerDeleteGuards (8-byte aligned).
+	// sealedPromotionState packs into the 4-byte alignment hole before
+	// producerDeleteGuards (8-byte aligned) so File keeps its exact 3128B size.
+	sealedPromotionState atomic.Uint32
 	producerDeleteGuards atomic.Int64
 	deleteMu             sync.Mutex
 	deleteCompleted      bool // protected by deleteMu; never recheck a retired inode
@@ -211,6 +213,26 @@ const (
 	sealedCodecEpochShift uint32 = 4
 )
 
+// SealedPromotionVerdict caches the outcome of a bounded segment promotion
+// probe for a sealed value-log segment. Zero means uncached/unknown.
+type SealedPromotionVerdict uint8
+
+const (
+	SealedPromotionUnknown SealedPromotionVerdict = iota
+	SealedPromotionUpgrade
+	SealedPromotionKeepCurrent
+	SealedPromotionKeepMinLZ
+	SealedPromotionEmitRaw
+)
+
+const (
+	sealedPromotionVerdictMask uint32 = 0x7
+	sealedPromotionKeyShift    uint32 = 3
+	sealedPromotionKeyMask     uint32 = 0x1FFF
+	sealedPromotionEpochShift  uint32 = 16
+	sealedPromotionEpochMask   uint32 = 0xFFFF
+)
+
 func (f *File) bumpSealedCodecEpoch() {
 	if f == nil {
 		return
@@ -219,6 +241,7 @@ func (f *File) bumpSealedCodecEpoch() {
 		old := f.sealedCodecFlags.Load()
 		next := ((old >> sealedCodecEpochShift) + 1) << sealedCodecEpochShift
 		if f.sealedCodecFlags.CompareAndSwap(old, next) {
+			f.sealedPromotionState.Store(0)
 			return
 		}
 	}
@@ -326,6 +349,70 @@ func (f *File) SetCachedSealedHasFastBlockCodecIfEpoch(epoch uint32, has bool) b
 			return true
 		}
 	}
+}
+
+// CachedSealedPromotion returns the cached segment promotion verdict for a
+// sealed segment matching policyKey (13-bit key). Active writable segments,
+// uncached segments, or segments cached under a different policyKey return
+// (SealedPromotionUnknown, false).
+func (f *File) CachedSealedPromotion(policyKey uint16) (verdict SealedPromotionVerdict, known bool) {
+	if f == nil || f.currentWritable.Load() {
+		return SealedPromotionUnknown, false
+	}
+	epoch1 := f.sealedCodecFlags.Load() >> sealedCodecEpochShift
+	if f.currentWritable.Load() {
+		return SealedPromotionUnknown, false
+	}
+	packed := f.sealedPromotionState.Load()
+	if packed == 0 {
+		return SealedPromotionUnknown, false
+	}
+	epoch2 := f.sealedCodecFlags.Load() >> sealedCodecEpochShift
+	if f.currentWritable.Load() || epoch1 != epoch2 {
+		return SealedPromotionUnknown, false
+	}
+	if (packed >> sealedPromotionEpochShift) != (epoch1 & sealedPromotionEpochMask) {
+		return SealedPromotionUnknown, false
+	}
+	if uint16((packed>>sealedPromotionKeyShift)&sealedPromotionKeyMask) != (policyKey & uint16(sealedPromotionKeyMask)) {
+		return SealedPromotionUnknown, false
+	}
+	v := SealedPromotionVerdict(packed & sealedPromotionVerdictMask)
+	if v == SealedPromotionUnknown || v > SealedPromotionEmitRaw {
+		return SealedPromotionUnknown, false
+	}
+	return v, true
+}
+
+// SetCachedSealedPromotion latches a promotion probe verdict for a sealed
+// segment under policyKey (13-bit key). Active writable segments are never
+// latched because new frames may still be appended.
+func (f *File) SetCachedSealedPromotion(policyKey uint16, verdict SealedPromotionVerdict) bool {
+	if epoch, ok := f.SealedCodecEpoch(); ok {
+		return f.SetCachedSealedPromotionIfEpoch(epoch, policyKey, verdict)
+	}
+	return false
+}
+
+// SetCachedSealedPromotionIfEpoch latches a promotion probe verdict only if
+// the segment is still sealed at the exact epoch captured before probing began,
+// preventing stale verdicts across promote/demote transitions.
+func (f *File) SetCachedSealedPromotionIfEpoch(epoch uint32, policyKey uint16, verdict SealedPromotionVerdict) bool {
+	if f == nil || verdict == SealedPromotionUnknown || verdict > SealedPromotionEmitRaw || f.currentWritable.Load() {
+		return false
+	}
+	if (f.sealedCodecFlags.Load() >> sealedCodecEpochShift) != epoch {
+		return false
+	}
+	packed := uint32(verdict&SealedPromotionVerdict(sealedPromotionVerdictMask)) |
+		((uint32(policyKey) & sealedPromotionKeyMask) << sealedPromotionKeyShift) |
+		((epoch & sealedPromotionEpochMask) << sealedPromotionEpochShift)
+	f.sealedPromotionState.Store(packed)
+	if f.currentWritable.Load() || (f.sealedCodecFlags.Load()>>sealedCodecEpochShift) != epoch {
+		f.sealedPromotionState.CompareAndSwap(packed, 0)
+		return false
+	}
+	return true
 }
 
 func (f *File) allowsCompactLeafPayload() bool {

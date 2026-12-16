@@ -87,7 +87,8 @@ func (db *DB) privateCOWLeafPackPolicy() (interval time.Duration, maxGenerations
 		return interval, maxGenerations, maxCopyBytes
 	}
 	sealedGenerations, sealedBytes := reader.LeafGenerationSealedDebt()
-	if sealedGenerations < privateCOWLeafPackDebtGenerations && sealedBytes < privateCOWLeafPackDebtBytes {
+	drainPending := db.vlogCodecUpgrade.leafPackDrainPending.Load()
+	if !drainPending && sealedGenerations < privateCOWLeafPackDebtGenerations && sealedBytes < privateCOWLeafPackDebtBytes {
 		return interval, maxGenerations, maxCopyBytes
 	}
 	maxGenerations = privateCOWLeafPackDebtGenerationsBatch
@@ -183,6 +184,11 @@ func (db *DB) privateCOWLeafPackAllowCodecUpgrade(now time.Time) bool {
 	}
 	if readQuiet := privateCOWVlogCodecUpgradeReadQuiet(); readQuiet > 0 && !db.foregroundReadQuietFor(now, readQuiet) {
 		return false
+	}
+	if reader, ok := db.backend.(backendStateTokenReader); ok {
+		if tok, live := reader.StateToken(); live && db.isLeafCodecUpgradeConverged(tok.CommitSeq) {
+			return false
+		}
 	}
 	return true
 }
@@ -643,13 +649,35 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			return true, stats.Ran, packErr
 		}
 	}
+	if stats.Plan.CodecUpgradeSkippedPareto > 0 {
+		db.vlogCodecUpgrade.leafSkippedPareto.Add(uint64(stats.Plan.CodecUpgradeSkippedPareto))
+	}
+	if stats.Plan.CodecUpgradeSkippedIncompressible > 0 {
+		db.vlogCodecUpgrade.leafSkippedIncompressible.Add(uint64(stats.Plan.CodecUpgradeSkippedIncompressible))
+	}
 	if !stats.Ran {
-		if atomicValueString(&db.vlogGenerationLeafPackLastSkipReason) == "" || stats.SkipReason != "" {
-			db.vlogGenerationLeafPackSkips.Add(1)
-			db.storeVlogGenerationLeafPackLastSkipReason(stats.SkipReason)
+		skipReason := stats.SkipReason
+		if allowCodecUpgrade &&
+			stats.Plan.CodecUpgradeCandidates == 0 &&
+			(stats.Plan.CodecUpgradeSkippedPareto > 0 || stats.Plan.CodecUpgradeSkippedIncompressible > 0) {
+			db.latchLeafCodecUpgradeConverged(original.CommitSeq)
+			if skipReason == "plan_admission:no_candidates" {
+				if stats.Plan.CodecUpgradeSkippedIncompressible > 0 {
+					skipReason = "plan_admission:codec_upgrade_converged_incompressible"
+				} else {
+					skipReason = "plan_admission:codec_upgrade_converged_pareto"
+				}
+			}
 		}
+		if atomicValueString(&db.vlogGenerationLeafPackLastSkipReason) == "" || skipReason != "" {
+			db.vlogGenerationLeafPackSkips.Add(1)
+			db.storeVlogGenerationLeafPackLastSkipReason(skipReason)
+		}
+		db.vlogCodecUpgrade.leafPackDrainPending.Store(false)
 	} else {
+		db.resetLeafCodecUpgradeConverged()
 		db.storeVlogGenerationLeafPackLastSkipReason("")
+		db.vlogCodecUpgrade.leafPackDrainPending.Store(len(stats.Plan.Candidates) > len(stats.Selection.GenerationIDs))
 	}
 	gcCtx := ctx
 	var gcCancel context.CancelFunc

@@ -2209,7 +2209,9 @@ func (db *DB) compactStorageLeafGenerationPackRunOnce(ctx context.Context, opts 
 
 func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Context, opts LeafGenerationPackFromPlanOptions, lockMaintenance bool, ignoredRawFileIDs map[uint32]struct{}, carry *compactStorageLeafPackPlanState, owner *transactionowner.Owner) (LeafGenerationPackRunOnceStats, error) {
 	var stats LeafGenerationPackRunOnceStats
-	plan, err := db.compactStorageLeafGenerationPlan(ctx, leafGenerationPackFromPlanPlanOptions(opts), carry)
+	leafPlanOpts := leafGenerationPackFromPlanPlanOptions(opts)
+	leafPlanOpts.compressionTier = compresspolicy.TierColdCompact
+	plan, err := db.compactStorageLeafGenerationPlan(ctx, leafPlanOpts, carry)
 	if err != nil {
 		return stats, err
 	}
@@ -2331,9 +2333,13 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	stats.Audit = auditStats
 	protectedPaths := in.protectedPaths
 	set := in.snap.state.ValueLogSet
+	coldIntent := db.compressPolicyIntent(compresspolicy.TierColdCompact)
+	rewritePlanOpts := compactStorageRewritePlanOptions(opts, protectedPaths)
+	rewritePlanOpts.compressionTier = compresspolicy.TierColdCompact
+	rewritePlanOpts.promotionIntent = &coldIntent
 	rewritePlan, err := db.compactStorageRewritePlanFromAudit(
 		ctx,
-		compactStorageRewritePlanOptions(opts, protectedPaths),
+		rewritePlanOpts,
 		set,
 		raw.valueLogLiveBytesBySegment,
 	)
@@ -2365,7 +2371,9 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 
 	protectedRootIDs, protectedSystemRootIDs := in.protectedRootIDs, in.protectedSystemRootIDs
 	leafPackOpts := compactStorageLeafPackFromPlanOptions(opts, protectedRootIDs, protectedSystemRootIDs)
-	leafPlan, err := db.compactStorageLeafGenerationPlanFromAudit(ctx, leafGenerationPackFromPlanPlanOptions(leafPackOpts), in, raw.leafGenerationLive)
+	leafPlanOpts := leafGenerationPackFromPlanPlanOptions(leafPackOpts)
+	leafPlanOpts.compressionTier = compresspolicy.TierColdCompact
+	leafPlan, err := db.compactStorageLeafGenerationPlanFromAudit(ctx, leafPlanOpts, in, raw.leafGenerationLive)
 	if err != nil {
 		return debt, err
 	}
@@ -3301,16 +3309,44 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 	compactIntent := db.compressPolicyIntent(compresspolicy.TierColdCompact)
 	compactDec := compresspolicy.Resolve(compactIntent, compresspolicy.StreamObservation{})
 	compactZSTDLevel := zstdEncoderLevelFromPolicy(compactDec.ZSTDLevel)
+	var (
+		compactLeafPromo       compresspolicy.PromotionDecision
+		compactLeafPromoProbed bool
+	)
+	if db.valueLogManager != nil {
+		if set := db.valueLogManager.CurrentSetNoRefresh(); set != nil {
+			var leafRawIDs []uint32
+			for id, f := range set.Files {
+				if f == nil || f.IsRemote() {
+					continue
+				}
+				laneID, _ := valuelog.DecodeFileID(id)
+				if laneID == rewriteLeafLogLaneID {
+					leafRawIDs = append(leafRawIDs, page.ValueLogSegmentID(id))
+				}
+			}
+			sort.Slice(leafRawIDs, func(i, j int) bool { return leafRawIDs[i] < leafRawIDs[j] })
+			if len(leafRawIDs) > 0 {
+				if promo, probed, promoErr := db.evaluateLeafGenerationPromotion(context.Background(), set, leafRawIDs, compactIntent); promoErr == nil && probed {
+					compactLeafPromo = promo
+					compactLeafPromoProbed = true
+				}
+			}
+			_ = db.valueLogManager.Release(set)
+		}
+	}
 	newWriter := func(startSeq uint32) *rewriteWriter {
 		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, 0, db.valueLogIdentityPins)
 		w.cipher = db.frameCipher
 		w.ConfigureLeafLog(LeafLogDirPath(db.dir), rewriteLeafLogLaneID, startSeq)
 		w.ridAlloc = ridAlloc
 		w.blockCompression = compactDec.Enabled
+		w.setLeafBlockCompression(compactDec.Enabled)
 		w.blockCodec = db.valueLogBlockCodecForTier(compresspolicy.TierColdCompact)
 		w.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierColdCompact)
 		w.blockZSTDLevel = compactZSTDLevel
 		w.leafBlockZSTDLevel = compactZSTDLevel
+		applyPromotionDecisionToRewriteWriter(w, compactDec, compactLeafPromo, compactLeafPromoProbed, true)
 		if db.valueLogCompressionGoal == CompressionGoalReadLatency {
 			w.blockBatchMaxKLimit = compactDec.MaxFrameK
 			w.blockBatchMaxRawCap = compactDec.TargetFrameBytes
@@ -3323,7 +3359,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		leafDictBytes       []byte
 		leafDictUseRawPages bool
 	)
-	if allowRewriteDictForIntent(compactIntent) {
+	if allowRewriteDictForIntent(compactIntent) && !(compactLeafPromoProbed && compactLeafPromo.Incompressible) {
 		var (
 			bootstrapWriter *rewriteWriter
 			bootstrapLog    LeafPageLog
@@ -3339,7 +3375,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 			db.setCompactStorageLeafPageLog(bootstrapWriter)
 			bootstrapLog = db.leafPageLog
 		}
-		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDict()
+		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDictForIntent(compactIntent)
 		if bootstrapWriter != nil {
 			closeBootstrap := func() error {
 				// Detach bootstrapLog under writeMu/durablePublishMu before

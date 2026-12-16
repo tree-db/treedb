@@ -45,16 +45,25 @@ type vlogCodecUpgradeState struct {
 	fallbackConvergePending bool
 	gcPending               bool
 
-	attempts          atomic.Uint64
-	runs              atomic.Uint64
-	canceledFGResume  atomic.Uint64
-	segmentsSealed    atomic.Uint64
-	segmentsUpgraded  atomic.Uint64
-	bytesCopied       atomic.Uint64
-	bytesReclaimed    atomic.Uint64
-	gcSegmentsDeleted atomic.Uint64
-	backoffStreakAtom atomic.Uint64
-	lastSkipReason    atomic.Value // string
+	attempts                      atomic.Uint64
+	runs                          atomic.Uint64
+	canceledFGResume              atomic.Uint64
+	segmentsSealed                atomic.Uint64
+	segmentsUpgraded              atomic.Uint64
+	segmentsSkippedPareto         atomic.Uint64
+	segmentsSkippedIncompressible atomic.Uint64
+	leafSkippedPareto             atomic.Uint64
+	leafSkippedIncompressible     atomic.Uint64
+	bytesCopied                   atomic.Uint64
+	bytesReclaimed                atomic.Uint64
+	gcSegmentsDeleted             atomic.Uint64
+	backoffStreakAtom             atomic.Uint64
+	lastSkipReason                atomic.Value // string
+
+	leafCodecConvergedMu        sync.Mutex
+	leafCodecConvergedCommitSeq uint64
+	leafCodecConvergedLatch     bool
+	leafPackDrainPending        atomic.Bool
 }
 
 type backendPrivateCOWValueLogRewriter interface {
@@ -213,6 +222,41 @@ func (db *DB) latchVlogCodecUpgradeConverged(now time.Time, commitSeq uint64) {
 	db.vlogCodecUpgrade.mu.Unlock()
 	db.vlogCodecUpgrade.backoffStreakAtom.Store(0)
 	db.observeVlogCodecUpgradeSkip("converged")
+}
+
+func (db *DB) isLeafCodecUpgradeConverged(commitSeq uint64) bool {
+	if db == nil {
+		return false
+	}
+	db.vlogCodecUpgrade.leafCodecConvergedMu.Lock()
+	defer db.vlogCodecUpgrade.leafCodecConvergedMu.Unlock()
+	if !db.vlogCodecUpgrade.leafCodecConvergedLatch {
+		return false
+	}
+	if commitSeq != db.vlogCodecUpgrade.leafCodecConvergedCommitSeq {
+		db.vlogCodecUpgrade.leafCodecConvergedLatch = false
+		return false
+	}
+	return true
+}
+
+func (db *DB) latchLeafCodecUpgradeConverged(commitSeq uint64) {
+	if db == nil {
+		return
+	}
+	db.vlogCodecUpgrade.leafCodecConvergedMu.Lock()
+	db.vlogCodecUpgrade.leafCodecConvergedCommitSeq = commitSeq
+	db.vlogCodecUpgrade.leafCodecConvergedLatch = true
+	db.vlogCodecUpgrade.leafCodecConvergedMu.Unlock()
+}
+
+func (db *DB) resetLeafCodecUpgradeConverged() {
+	if db == nil {
+		return
+	}
+	db.vlogCodecUpgrade.leafCodecConvergedMu.Lock()
+	db.vlogCodecUpgrade.leafCodecConvergedLatch = false
+	db.vlogCodecUpgrade.leafCodecConvergedMu.Unlock()
 }
 
 func (db *DB) shouldRunPeriodicPrivateCOWValueLogCodecUpgrade(now time.Time) (bool, string) {
@@ -692,16 +736,18 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 			return true, nil
 		}
 		if ctx.Err() == nil && !db.closing.Load() {
+			if plan.CodecUpgradeSkippedPareto > 0 {
+				db.vlogCodecUpgrade.segmentsSkippedPareto.Add(uint64(plan.CodecUpgradeSkippedPareto))
+			}
+			if plan.CodecUpgradeSkippedIncompressible > 0 {
+				db.vlogCodecUpgrade.segmentsSkippedIncompressible.Add(uint64(plan.CodecUpgradeSkippedIncompressible))
+			}
 			if sealSkippedUnflushed {
 				db.observeVlogCodecUpgradeSkip("unflushed_writes")
 				return true, nil
 			}
 			if sealSkippedLaneChanged {
 				db.observeVlogCodecUpgradeSkip("lane_changed")
-				return true, nil
-			}
-			if sealedLane {
-				db.observeVlogCodecUpgradeSkip("sealed_no_target")
 				return true, nil
 			}
 			if plan.AgeBlockedSegments > 0 {
@@ -713,6 +759,20 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 			db.vlogCodecUpgrade.mu.Unlock()
 			if stillPending {
 				db.observeVlogCodecUpgradeSkip("gc_pending")
+				return true, nil
+			}
+			if sealedLane {
+				// If the newly sealed segment was probe-skipped (Pareto-optimal
+				// in MinLZ or incompressible) and no other active MinLZ lane
+				// remains, converge immediately rather than spinning another slice.
+				if plan.CodecUpgradeSkippedPareto > 0 || plan.CodecUpgradeSkippedIncompressible > 0 {
+					_, hasMoreActive, scanErr := db.findOneActiveMinLZValueLogLaneOffLock(ctx, privateCOWVlogCodecUpgradeMinActiveBytes())
+					if scanErr == nil && !hasMoreActive && ctx.Err() == nil {
+						db.latchVlogCodecUpgradeConverged(time.Now(), initialToken.CommitSeq)
+						return true, nil
+					}
+				}
+				db.observeVlogCodecUpgradeSkip("sealed_no_target")
 				return true, nil
 			}
 			// Latch using the pre-scan CommitSeq so any concurrent checkpoint
@@ -1087,6 +1147,10 @@ func (db *DB) appendVlogCodecUpgradeStats(stats map[string]string) {
 	stats["treedb.cache.vlog_generation.codec_upgrade.canceled_fg_resume"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.canceledFGResume.Load())
 	stats["treedb.cache.vlog_generation.codec_upgrade.segments_sealed"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.segmentsSealed.Load())
 	stats["treedb.cache.vlog_generation.codec_upgrade.segments_upgraded"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.segmentsUpgraded.Load())
+	stats["treedb.cache.vlog_generation.codec_upgrade.segments_skipped_pareto"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.segmentsSkippedPareto.Load())
+	stats["treedb.cache.vlog_generation.codec_upgrade.segments_skipped_incompressible"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.segmentsSkippedIncompressible.Load())
+	stats["treedb.cache.vlog_generation.leaf_pack.codec_upgrade_skipped_pareto"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.leafSkippedPareto.Load())
+	stats["treedb.cache.vlog_generation.leaf_pack.codec_upgrade_skipped_incompressible"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.leafSkippedIncompressible.Load())
 	stats["treedb.cache.vlog_generation.codec_upgrade.bytes_copied"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.bytesCopied.Load())
 	stats["treedb.cache.vlog_generation.codec_upgrade.bytes_reclaimed"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.bytesReclaimed.Load())
 	stats["treedb.cache.vlog_generation.codec_upgrade.gc_segments_deleted"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.gcSegmentsDeleted.Load())

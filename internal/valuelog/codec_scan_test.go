@@ -479,13 +479,16 @@ func TestFileSealedCodecEpochRejectsStaleLatchAcrossPromoteDemote(t *testing.T) 
 }
 
 type codecScanCountingReaderAt struct {
-	inner io.ReaderAt
-	calls int
+	inner     io.ReaderAt
+	calls     int
+	bytesRead int64
 }
 
 func (c *codecScanCountingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	c.calls++
-	return c.inner.ReadAt(p, off)
+	n, err := c.inner.ReadAt(p, off)
+	c.bytesRead += int64(n)
+	return n, err
 }
 
 func TestReaderAtHasAnyBlockCodecFramesContext_BufferedReadCoalescing(t *testing.T) {
@@ -522,5 +525,27 @@ func TestReaderAtHasAnyBlockCodecFramesContext_BufferedReadCoalescing(t *testing
 	)
 	if err != nil || !complete || !has {
 		t.Fatalf("tail LZ4 scan = (has=%v complete=%v err=%v), want (true, true, nil)", has, complete, err)
+	}
+
+	// Large records (>= 256 KiB apart): after the first record reveals large
+	// spacing, subsequent header probes must read only 32 bytes instead of 256 KiB.
+	const largeBodyLen = 300 << 10
+	const largeRecords = 6
+	largeSeg := make([]byte, (HeaderSize+largeBodyLen)*largeRecords)
+	for i := 0; i < largeRecords; i++ {
+		off := i * (HeaderSize + largeBodyLen)
+		largeSeg[off+4] = Version
+		binary.LittleEndian.PutUint32(largeSeg[off+16:off+20], uint32(largeBodyLen))
+	}
+	cr3 := &codecScanCountingReaderAt{inner: bytes.NewReader(largeSeg)}
+	has, complete, err = ReaderAtHasAnyBlockCodecFramesContext(
+		context.Background(), cr3, int64(len(largeSeg)), BlockCodecLZ4, BlockCodecMinLZ,
+	)
+	if err != nil || !complete || has {
+		t.Fatalf("large-record scan = (has=%v complete=%v err=%v), want (false, true, nil)", has, complete, err)
+	}
+	// First record reads 256 KiB; remaining 5 records read 32 bytes each.
+	if maxBytes := int64((256 << 10) + (largeRecords-1)*(HeaderSize+FrameHeaderSize)); cr3.bytesRead > maxBytes {
+		t.Fatalf("large-record scan read %d bytes, want <= %d (avoid 256 KiB over-read on sparse large records)", cr3.bytesRead, maxBytes)
 	}
 }

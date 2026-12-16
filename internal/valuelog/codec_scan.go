@@ -88,6 +88,7 @@ func ReaderAtHasAnyBlockCodecFramesContext(ctx context.Context, r io.ReaderAt, s
 		bufEnd   int64
 		off      int64
 		steps    int
+		prevSpan int64
 	)
 	for size-off >= int64(headerAndFrameSize) {
 		if ctx != nil && steps&255 == 0 {
@@ -98,6 +99,12 @@ func ReaderAtHasAnyBlockCodecFramesContext(ctx context.Context, r io.ReaderAt, s
 		steps++
 		if off < bufStart || off+int64(headerAndFrameSize) > bufEnd {
 			want := int64(len(buf))
+			// When consecutive records are >= 256 KiB apart (large-value segments),
+			// avoid reading 256 KiB of payload that would immediately be skipped;
+			// read only the 32-byte header+frame prefix instead.
+			if prevSpan >= maxScanBufBytes {
+				want = headerAndFrameSize
+			}
 			if rem := size - off; rem < want {
 				want = rem
 			}
@@ -127,7 +134,8 @@ func ReaderAtHasAnyBlockCodecFramesContext(ctx context.Context, r io.ReaderAt, s
 				return true, true, nil
 			}
 		}
-		off += int64(HeaderSize) + bodyLen
+		prevSpan = int64(HeaderSize) + bodyLen
+		off += prevSpan
 	}
 	return false, true, nil
 }

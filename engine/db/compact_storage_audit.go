@@ -133,7 +133,9 @@ func (db *DB) acquireCompactStorageAuditInputAttempt(opts CompactStorageOptions,
 		db.writeMu.RUnlock()
 		return nil, errCompactStorageAuditProtectedBasisDrift
 	}
+	db.mu.RLock()
 	manifest := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
 	snap := db.AcquireSnapshot()
 	db.writeMu.RUnlock()
 	db.runCompactStorageAuditProtectedBasisHook("acquire-after-state", attempt)

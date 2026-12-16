@@ -1307,3 +1307,52 @@ func compactStorageAuditLeafLivePages(stats leafGenerationLiveScanStats) int {
 	}
 	return total
 }
+
+func TestAcquireCompactStorageAuditInput_ConcurrentDeferredLeafManifestFlushRace(t *testing.T) {
+	db := openCompactStorageRewritePolicyBenchmarkFixture(t, 64, 16, 128)
+	defer closeNoErr(t, db)
+	if !db.indexOuterLeavesInValueLog {
+		t.Fatalf("expected IndexOuterLeavesInValueLog enabled on fixture")
+	}
+
+	const iters = 40
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	start := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < iters; i++ {
+			db.leafGenerationManifestDirty.Store(true)
+			if err := db.flushDeferredLeafGenerationManifest(); err != nil {
+				errCh <- fmt.Errorf("flushDeferredLeafGenerationManifest: %w", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < iters; i++ {
+			in, err := db.acquireCompactStorageAuditInput(CompactStorageOptions{Mode: CompactStorageFull})
+			if err != nil {
+				if errors.Is(err, errCompactStorageAuditProtectedBasisDrift) {
+					continue
+				}
+				errCh <- fmt.Errorf("acquireCompactStorageAuditInput: %w", err)
+				return
+			}
+			if in != nil && in.snap != nil {
+				_ = in.snap.Close()
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}

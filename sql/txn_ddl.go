@@ -959,6 +959,8 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if act.Using == nil && mc.rowType != colPlan.def.Type && !alterCanImplicitCast(colPlan.def.Type, mc.rowType) {
 				return nil, fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", colPlan.def.Name, act.TypeName)
 			}
+			// Width can change without changing the physical int64 encoding.
+			colPlan.def.SQLIntegerBits = sqlIntegerBits(act.TypeName)
 			if mc.rowType != colPlan.def.Type || act.Using != nil {
 				colPlan.retyped = true
 				colPlan.def.Type = mc.rowType

@@ -406,3 +406,42 @@ func TestPGWireViewDefinitionConcurrentBootstrap(t *testing.T) {
 		})
 	}
 }
+
+func TestPGWireViewDefinitionAlterType(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "CREATE TABLE src(id integer PRIMARY KEY, n integer)", 'I')
+	mustExecOK(t, c, "CREATE VIEW v AS SELECT n FROM src", 'I')
+	check := func(oid, typ string) {
+		t.Helper()
+		for _, name := range []string{"src", "v"} {
+			mustScalarEq(t, c, "SELECT a.atttypid FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE c.relname='"+name+"' AND a.attname='n'", oid)
+			mustScalarEq(t, c, "SELECT data_type FROM information_schema.columns WHERE table_name='"+name+"' AND column_name='n'", typ)
+		}
+	}
+	check("23", "integer")
+	mustExecOK(t, c, "ALTER TABLE src ALTER COLUMN n TYPE bigint", 'I')
+	check("20", "bigint")
+	mustExecOK(t, c, "BEGIN", 'T')
+	mustExecOK(t, c, "ALTER TABLE src ALTER COLUMN n TYPE smallint", 'T')
+	check("21", "smallint")
+	mustExecOK(t, c, "ROLLBACK", 'I')
+	check("20", "bigint")
+}
+
+func TestPGWireViewDefinitionDMLPredicates(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "CREATE TABLE src(id integer PRIMARY KEY, label text)", 'I')
+	mustExecOK(t, c, "INSERT INTO src VALUES (1,'v'), (2,'v')", 'I')
+	mustExecOK(t, c, "BEGIN", 'T')
+	mustExecOK(t, c, "CREATE VIEW v AS SELECT 1 AS n", 'T')
+	mustExecOK(t, c, "UPDATE src SET label='x' WHERE pg_get_viewdef(label) IS NOT NULL AND id=1", 'T')
+	mustScalarEq(t, c, "SELECT label FROM src WHERE id=1", "x")
+	mustExecOK(t, c, "DELETE FROM src WHERE pg_catalog.pg_get_viewdef('v') IS NOT NULL AND id=2", 'T')
+	mustScalarEq(t, c, "SELECT count(*) FROM src", "1")
+	mustExecOK(t, c, "ROLLBACK", 'I')
+	mustScalarEq(t, c, "SELECT count(*) FROM src WHERE label='v'", "2")
+}

@@ -227,7 +227,11 @@ New simple views retain the resolved source key, including explicit
 star projection is fixed at creation for reads and updatable view writes.
 An unmatched wildcard qualifier raises 42P01. New row schemas retain
 declared smallint and integer widths for catalog metadata. Older schemas
-fall back to their physical type. Transactional queries that require
+fall back to their physical type. ALTER COLUMN TYPE refreshes the declared
+width even when the physical storage stays the same. Transactional UPDATE
+and DELETE predicates that read the catalog buffer the scan before
+evaluation. Input and output share the query memory limit.
+Transactional queries that require
 the extended executor reject row locking with 0A000. TreeDB view
 execution and catalog metadata also include the implicit `_id` column.
 The formatter lists only declared columns for a star. Comparison

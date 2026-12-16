@@ -839,8 +839,8 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 				plan.ColumnAssetsTotalBytes += tsStats.ColumnAssetsTotalBytes
 			}
 		}
-		if !plan.StructuralDebt && len(meta.VectorIndexes) > 0 {
-			dueVecs, _, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx)
+		if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
+			dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx)
 			if vecErr != nil {
 				if isBenignCollectionAutoMaintainError(vecErr) {
 					continue
@@ -849,6 +849,12 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 			}
 			if len(dueVecs) > 0 {
 				plan.StructuralDebt = true
+			}
+			if hasInFlightVec {
+				// Prevent bgStorageMaintainWorker from arming its clean latch
+				// while an async online vector compaction is still in flight
+				// so a failed rebuild is retried on the next tick.
+				plan.HasHiddenPinnedDebt = true
 			}
 		}
 	}
@@ -1092,11 +1098,23 @@ func (m *CollectionManager) hasPendingTextV2MaintenanceDebt(ctx context.Context,
 			continue
 		}
 		col, err := m.OpenCollection(meta.Name)
-		if err != nil || col == nil {
+		if err != nil {
+			if isBenignCollectionAutoMaintainError(err) {
+				continue
+			}
+			return false, err
+		}
+		if col == nil {
 			continue
 		}
 		catalog, err := col.catalogForSnapshot(snap)
-		if err != nil || catalog == nil {
+		if err != nil {
+			if isBenignCollectionAutoMaintainError(err) {
+				continue
+			}
+			return false, err
+		}
+		if catalog == nil {
 			continue
 		}
 		for _, def := range catalog.meta.TextIndexes {
@@ -1112,7 +1130,13 @@ func (m *CollectionManager) hasPendingTextV2MaintenanceDebt(ctx context.Context,
 				continue
 			}
 			v2Status, found, err := readTextV2StatusAtRoot(snap, catalog, collectionTextV2GenerationsRootName(catalog.meta.Name, def.Name))
-			if err != nil || !found {
+			if err != nil {
+				if isBenignCollectionAutoMaintainError(err) {
+					continue
+				}
+				return false, err
+			}
+			if !found {
 				continue
 			}
 			meets, err := textV2StatusMeetsMaintenancePolicyAtSnapshot(ctx, snap, catalog, def, policy, v2Status)
@@ -1166,7 +1190,13 @@ func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, 
 			continue
 		}
 		v2Status, found, err := readTextV2StatusAtRoot(snap, catalog, collectionTextV2GenerationsRootName(catalog.meta.Name, def.Name))
-		if err != nil || !found {
+		if err != nil {
+			if isBenignCollectionAutoMaintainError(err) {
+				continue
+			}
+			return nil, err
+		}
+		if !found {
 			continue
 		}
 		meets, err := textV2StatusMeetsMaintenancePolicyAtSnapshot(ctx, snap, catalog, def, policy, v2Status)
@@ -1257,13 +1287,29 @@ func (m *CollectionManager) autoMaintainTextV2Pass(
 		}
 		attempted++
 		m.autoMaintainTextCursor.Add(1)
-		mStats, mErr := target.collection.MaintainTextIndex(ctx, target.indexName, TextIndexMaintenanceOptions{
+		indexCtx := ctx
+		var indexCancel context.CancelFunc
+		if maxDur > 0 {
+			if indexCtx == nil {
+				indexCtx = context.Background()
+			}
+			indexCtx, indexCancel = context.WithTimeout(indexCtx, maxDur)
+		}
+		mStats, mErr := target.collection.MaintainTextIndex(indexCtx, target.indexName, TextIndexMaintenanceOptions{
 			Policy:                            policy,
 			MaxDuration:                       maxDur,
 			RunStorageCompaction:              false,
 			RunStorageCompactionOnStorageDebt: false,
 		})
+		if indexCancel != nil {
+			indexCancel()
+		}
 		if mErr != nil {
+			if errors.Is(mErr, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {
+				// Local per-index timeout expired across retries while parent
+				// context remains active; treat as budget exhaustion and yield.
+				return rewritten, attempted, true, nil
+			}
 			if isBenignCollectionAutoMaintainError(mErr) {
 				continue
 			}
@@ -1319,37 +1365,37 @@ func (c *Collection) inspectOnlineVectorAutoCompactState(indexName string) (need
 // delta check for previously built column_graph vector indexes whose row drift
 // or hydrated online delta crosses policy thresholds. Unbuilt vector indexes
 // and admitted typed-graph serving collections are intentionally skipped.
-func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) ([]string, bool, error) {
+func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) ([]string, bool, bool, error) {
 	if c == nil || c.db == nil || c.nativeJSON != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if c.typedGraphServingPolicy() != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 	}
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
-		return nil, false, backenddb.ErrClosed
+		return nil, false, false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
 
 	catalog, err := c.catalogForSnapshot(snap)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if catalog == nil || len(catalog.meta.VectorIndexes) == 0 {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	cfg := catalog.meta.Options.ColumnStore
 	if cfg == nil || !cfg.Enabled || cfg.AssetManager == nil || cfg.ActiveManifest == nil || cfg.RecoveryAuthoritativeManifest == nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if !columnManifestIdentityValueEqual(*cfg.ActiveManifest, *cfg.RecoveryAuthoritativeManifest) {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	rootName := collectionColumnManifestRootName(catalog.meta.Name)
 	if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
@@ -1357,15 +1403,15 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 	}
 	baseRoot := catalog.rootID(rootName)
 	if baseRoot == 0 {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	records, err := loadColumnManifestRecordsFromRoot(snap, baseRoot)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	manifest, err := decodeColumnManifestSnapshotForScan(records)
 	if err != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	type partGenRows struct {
 		addedRows   int
@@ -1400,15 +1446,16 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 		}
 	}
 	if manifest.RowCount <= 0 && totalAddedRows == 0 {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 
 	isTypedScalar := columnStoreTypedScalarIndexesSupported(catalog.meta)
 	var due []string
+	hasInFlight := false
 	for _, def := range catalog.meta.VectorIndexes {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return nil, false, err
+				return nil, false, false, err
 			}
 		}
 		if def.Strategy != VectorIndexStrategyColumnGraph {
@@ -1437,7 +1484,9 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 			if inFlight {
 				// Online auto-compaction is already actively rebuilding this index;
 				// skip both the online and manifest-delta triggers to avoid redundant
-				// serialized rebuilds.
+				// serialized rebuilds, and signal HasHiddenPinnedDebt so the outer
+				// worker does not latch clean before compaction finishes.
+				hasInFlight = true
 				continue
 			}
 			if needsCompact {
@@ -1471,11 +1520,11 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 			continue
 		}
 	}
-	return due, isTypedScalar, nil
+	return due, isTypedScalar, hasInFlight, nil
 }
 
 func (c *Collection) autoMaintainVectorIndexes(ctx context.Context) (bool, error) {
-	due, isTypedScalar, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
+	due, isTypedScalar, _, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
 	if err != nil || len(due) == 0 {
 		return false, err
 	}

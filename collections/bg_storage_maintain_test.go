@@ -653,8 +653,8 @@ func TestBgStorageMaintain_DeltaGatedVectorIndexAutoRefresh(t *testing.T) {
 	}
 	if planSmall.StructuralDebt {
 		tsDebug, tsErr := col.planTypedStorageCompaction(context.Background())
-		dueDebug, typedScalarDebug, vecErr := col.vectorIndexesMeetingMaintenancePolicy(context.Background())
-		t.Fatalf("expected below-threshold vector delta (4 < %d) to report StructuralDebt=false, got %+v (ts=%+v tsErr=%v dueVecs=%v isTypedScalar=%v vecErr=%v)", deltaThreshold, planSmall, tsDebug, tsErr, dueDebug, typedScalarDebug, vecErr)
+		dueDebug, typedScalarDebug, inFlightDebug, vecErr := col.vectorIndexesMeetingMaintenancePolicy(context.Background())
+		t.Fatalf("expected below-threshold vector delta (4 < %d) to report StructuralDebt=false, got %+v (ts=%+v tsErr=%v dueVecs=%v isTypedScalar=%v inFlight=%v vecErr=%v)", deltaThreshold, planSmall, tsDebug, tsErr, dueDebug, typedScalarDebug, inFlightDebug, vecErr)
 	}
 
 	// Phase 3: Insert 20 more rows in a single insert-only batch (total +24 >= 16,
@@ -883,6 +883,9 @@ func TestBgStorageMaintain_VectorIndexSkipsManifestRefreshWhileOnlineCompactionI
 	}
 	if planInFlight.StructuralDebt {
 		t.Fatalf("expected in-flight online vector compaction to suppress manifest-delta StructuralDebt, got %+v", planInFlight)
+	}
+	if !planInFlight.HasHiddenPinnedDebt {
+		t.Fatalf("expected in-flight online vector compaction to set HasHiddenPinnedDebt=true so clean latch stays disarmed until rebuild finishes, got %+v", planInFlight)
 	}
 	rebuilt, err := col.compactVectorIndexIfAutoMaintainDue(context.Background(), "embedding_graph")
 	if err != nil {

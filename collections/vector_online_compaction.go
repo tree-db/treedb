@@ -103,7 +103,7 @@ func (c *Collection) compactVectorIndexIfAutoMaintainDue(ctx context.Context, in
 	// Recheck eligibility after acquiring compaction ownership so a concurrent
 	// maybeTriggerAutoCompaction that just finished does not trigger a second
 	// redundant rebuild.
-	due, _, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
+	due, _, _, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
 	if err != nil {
 		return false, err
 	}

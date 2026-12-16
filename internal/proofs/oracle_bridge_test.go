@@ -328,11 +328,26 @@ func TestDisabled(t *testing.T) {}
 	if err := os.WriteFile(filepath.Join(nestedLeanDir, "Test.lean"), []byte("namespace TreeDBProofs.Nested\nend TreeDBProofs.Nested\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	writeContract(validContract)
 	nestedModContract := validContract
+	nestedModContract.Domain = "nested"
 	nestedModContract.LeanModule = "TreedbProofs.Nested.Test"
-	writeContract(nestedModContract)
+	nestedBytes, err := json.MarshalIndent(nestedModContract, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedContractPath := filepath.Join(contractsDir, "nested.json")
+	if err := os.WriteFile(nestedContractPath, nestedBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := verifyProofContracts(root, contractsDir); err != nil {
 		t.Fatalf("expected contract guard to resolve dotted Lean module TreedbProofs.Nested.Test: %v", err)
+	}
+	if err := os.Remove(nestedContractPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(nestedLeanDir); err != nil {
+		t.Fatal(err)
 	}
 
 	// 5. Missing, non-Test, wrong-signature, lowercase-after-Test, and _disabled diff_tests must be rejected.
@@ -428,6 +443,49 @@ func TestDisabled(t *testing.T) {}
 	if got := normalizeLeanIdent("TreeDBProofs.«a.b»"); got != "TreeDBProofs.«a.b»" {
 		t.Fatalf("normalizeLeanIdent(«a.b») = %q, want TreeDBProofs.«a.b»", got)
 	}
+
+	// 10. Negative controls for reverse completeness and unique domain enforcement.
+	writeContract(validContract)
+	t.Run("uncovered_lean_module", func(t *testing.T) {
+		extraLean := filepath.Join(leanDir, "Uncovered.lean")
+		if err := os.WriteFile(extraLean, []byte("namespace TreeDBProofs\nend TreeDBProofs\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(extraLean) })
+		err := verifyProofContracts(root, contractsDir)
+		if err == nil {
+			t.Fatalf("expected contract guard to reject uncovered Lean module Uncovered.lean")
+		}
+		if !strings.Contains(err.Error(), "uncovered Lean module") || !strings.Contains(err.Error(), "Uncovered.lean") {
+			t.Fatalf("expected uncovered Lean module error naming Uncovered.lean, got: %v", err)
+		}
+	})
+
+	t.Run("duplicate_domain", func(t *testing.T) {
+		extraLean := filepath.Join(leanDir, "DuplicateDomain.lean")
+		if err := os.WriteFile(extraLean, []byte("namespace TreeDBProofs\nend TreeDBProofs\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(extraLean) })
+		dupContract := validContract
+		dupContract.LeanModule = "TreedbProofs.DuplicateDomain"
+		b, err := json.MarshalIndent(dupContract, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dupPath := filepath.Join(contractsDir, "sample_dup.json")
+		if err := os.WriteFile(dupPath, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(dupPath) })
+		err = verifyProofContracts(root, contractsDir)
+		if err == nil {
+			t.Fatalf("expected contract guard to reject duplicate domain %q", dupContract.Domain)
+		}
+		if !strings.Contains(err.Error(), "duplicate domain") {
+			t.Fatalf("expected duplicate domain error, got: %v", err)
+		}
+	})
 }
 
 func TestProofContractGuardWithLiveLeanCompiler(t *testing.T) {
@@ -535,6 +593,57 @@ end TreeDBProofs
 	if err := verifyProofContracts(root, contractsDir); err == nil {
 		t.Fatalf("expected live Lean compiler contract check to reject renamed theorem sample_thm₂")
 	}
+
+	// 4. Reverse theorem completeness: unlisted exported theorem must be rejected
+	// both when contract lists other theorems AND when contract has `theorems: []`.
+	t.Run("unlisted_exported_theorem", func(t *testing.T) {
+		twoThmLean := `namespace TreeDBProofs
+theorem sample_thm : True := trivial
+theorem unlisted_thm : True := trivial
+end TreeDBProofs
+#print axioms TreeDBProofs.sample_thm
+#print axioms TreeDBProofs.unlisted_thm
+`
+		if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(twoThmLean), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeContract([]string{"TreeDBProofs.sample_thm"})
+		err := verifyProofContracts(root, contractsDir)
+		if err == nil {
+			t.Fatalf("expected live Lean compiler contract check to reject unlisted exported theorem unlisted_thm")
+		}
+		if !strings.Contains(err.Error(), "TreeDBProofs.unlisted_thm") || !strings.Contains(err.Error(), "not listed in contract") {
+			t.Fatalf("expected unlisted theorem error naming TreeDBProofs.unlisted_thm, got: %v", err)
+		}
+	})
+
+	t.Run("unlisted_exported_theorem_with_empty_contract_theorems", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(validLean), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeContract([]string{})
+		err := verifyProofContracts(root, contractsDir)
+		if err == nil {
+			t.Fatalf("expected live Lean compiler contract check to reject unlisted theorem even when contract 'theorems' is empty")
+		}
+		if !strings.Contains(err.Error(), "TreeDBProofs.sample_thm") || !strings.Contains(err.Error(), "not listed in contract") {
+			t.Fatalf("expected unlisted theorem error naming TreeDBProofs.sample_thm, got: %v", err)
+		}
+	})
+
+	t.Run("empty_contract_theorems_passes_for_helper_only_module", func(t *testing.T) {
+		helperOnlyLean := `namespace TreeDBProofs
+def helperOnly : Nat := 1
+end TreeDBProofs
+`
+		if err := os.WriteFile(filepath.Join(leanDir, "Sample.lean"), []byte(helperOnlyLean), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeContract([]string{})
+		if err := verifyProofContracts(root, contractsDir); err != nil {
+			t.Fatalf("expected helper-only Lean module with empty theorems array to pass, got: %v", err)
+		}
+	})
 }
 func TestCheckOrUpdateVectorsLifecycle(t *testing.T) {
 	client := OpenOracle(t)
@@ -1166,6 +1275,3 @@ func TestOracleBridgeBareRelativeEnvOverride(t *testing.T) {
 		}
 	}
 }
-
-
-

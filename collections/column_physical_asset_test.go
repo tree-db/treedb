@@ -1725,6 +1725,7 @@ func resetColumnAssetVerifiedChecksumCacheForTest(t *testing.T) {
 		columnAssetVerifiedChecksumCache.rowIndexEvictNext = 0
 		publishColumnAssetRowIndexResidencyLocked()
 		columnAssetVerifiedChecksumCache.Unlock()
+		resetColumnAssetVerifiedSectionCache()
 	}
 	reset()
 	t.Cleanup(reset)

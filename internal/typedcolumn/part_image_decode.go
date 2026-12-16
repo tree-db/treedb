@@ -1,6 +1,7 @@
 package typedcolumn
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -2678,13 +2679,16 @@ func FlatDictionaryClassifyUTF8(arena []byte, offsets []uint32) (allASCII, valid
 // when AllASCII is true). ValidUTF8Known reports whether ValidUTF8 has been
 // determined (always true when AllASCII is true or when decoded without
 // DictionaryDecodeMode.SkipUTF8Validation); call EnsureValidUTF8 to lazily
-// classify ValidUTF8 on demand.
+// classify ValidUTF8 on demand. StrictlyAscending is true when the decoder
+// verified during decode that entries [0..Len()-1] are in strictly ascending
+// bytewise lexicographic order (entry[j-1] < entry[j] for all j > 0).
 type FlatDictionary struct {
-	Arena          []byte
-	Offsets        []uint32
-	AllASCII       bool
-	ValidUTF8      bool
-	ValidUTF8Known bool
+	Arena             []byte
+	Offsets           []uint32
+	AllASCII          bool
+	ValidUTF8         bool
+	ValidUTF8Known    bool
+	StrictlyAscending bool
 }
 
 func newFlatDictionary(arena []byte, offsets []uint32) FlatDictionary {
@@ -2692,6 +2696,10 @@ func newFlatDictionary(arena []byte, offsets []uint32) FlatDictionary {
 }
 
 func newFlatDictionaryWithOptions(arena []byte, offsets []uint32, skipUTF8Validation bool) FlatDictionary {
+	return newFlatDictionaryWithFlags(arena, offsets, skipUTF8Validation, len(offsets) <= 2)
+}
+
+func newFlatDictionaryWithFlags(arena []byte, offsets []uint32, skipUTF8Validation, strictlyAscending bool) FlatDictionary {
 	var trimmedArena []byte
 	if len(arena) > 0 {
 		trimmedArena = arena[:len(arena):len(arena)]
@@ -2710,30 +2718,41 @@ func newFlatDictionaryWithOptions(arena []byte, offsets []uint32, skipUTF8Valida
 			endN := int(trimmedOffsets[n])
 			if start0 < 0 || endN > len(trimmedArena) || start0 > endN {
 				return FlatDictionary{
-					Arena:          trimmedArena,
-					Offsets:        trimmedOffsets,
-					AllASCII:       false,
-					ValidUTF8:      false,
-					ValidUTF8Known: true,
+					Arena:             trimmedArena,
+					Offsets:           trimmedOffsets,
+					AllASCII:          false,
+					ValidUTF8:         false,
+					ValidUTF8Known:    true,
+					StrictlyAscending: false,
 				}
 			}
 			allASCII = BytesAllASCII(trimmedArena[start0:endN])
 		}
 		return FlatDictionary{
-			Arena:          trimmedArena,
-			Offsets:        trimmedOffsets,
-			AllASCII:       allASCII,
-			ValidUTF8:      allASCII,
-			ValidUTF8Known: allASCII,
+			Arena:             trimmedArena,
+			Offsets:           trimmedOffsets,
+			AllASCII:          allASCII,
+			ValidUTF8:         allASCII,
+			ValidUTF8Known:    allASCII,
+			StrictlyAscending: strictlyAscending,
+		}
+	}
+	if len(trimmedOffsets) > 1 {
+		n := len(trimmedOffsets) - 1
+		start0 := int(trimmedOffsets[0])
+		endN := int(trimmedOffsets[n])
+		if start0 < 0 || endN > len(trimmedArena) || start0 > endN {
+			strictlyAscending = false
 		}
 	}
 	allASCII, validUTF8 := FlatDictionaryClassifyUTF8(trimmedArena, trimmedOffsets)
 	return FlatDictionary{
-		Arena:          trimmedArena,
-		Offsets:        trimmedOffsets,
-		AllASCII:       allASCII,
-		ValidUTF8:      validUTF8,
-		ValidUTF8Known: true,
+		Arena:             trimmedArena,
+		Offsets:           trimmedOffsets,
+		AllASCII:          allASCII,
+		ValidUTF8:         validUTF8,
+		ValidUTF8Known:    true,
+		StrictlyAscending: strictlyAscending,
 	}
 }
 
@@ -2772,7 +2791,7 @@ func buildFlatDictionaryFromValuesByCode(vals []string) (FlatDictionary, bool) {
 func buildFlatDictionaryFromValuesByCodeWithOptions(vals []string, skipUTF8Validation bool) (FlatDictionary, bool) {
 	n := len(vals)
 	if n == 0 {
-		return FlatDictionary{AllASCII: true, ValidUTF8: true, ValidUTF8Known: true}, true
+		return FlatDictionary{AllASCII: true, ValidUTF8: true, ValidUTF8Known: true, StrictlyAscending: true}, true
 	}
 	totalBytes := 0
 	for _, s := range vals {
@@ -2818,12 +2837,24 @@ type DecodedDictionaries struct {
 }
 
 func (i ColumnPartImage) DictionariesForModes(modes map[string]DictionaryDecodeMode) (DecodedDictionaries, error) {
+	return i.DictionariesForModesWithCardinalities(modes, nil)
+}
+
+// DictionariesForModesWithCardinalities decodes the requested dictionary modes
+// using pre-parsed low-cardinality column cardinalities (e.g. derived via
+// LowCardinalityColumnCardinalities from an already-parsed ColumnPart), avoiding
+// redundant full descriptor-section re-parsing on every cold dictionary load.
+// When lowCardinality is nil, it falls back to parsing the descriptor section.
+func (i ColumnPartImage) DictionariesForModesWithCardinalities(modes map[string]DictionaryDecodeMode, lowCardinality map[string]uint32) (DecodedDictionaries, error) {
 	if err := i.validateForRead(); err != nil {
 		return DecodedDictionaries{}, err
 	}
-	lowCardinality, err := i.lowCardinalityColumnCardinalities()
-	if err != nil {
-		return DecodedDictionaries{}, err
+	if lowCardinality == nil {
+		var err error
+		lowCardinality, err = i.lowCardinalityColumnCardinalities()
+		if err != nil {
+			return DecodedDictionaries{}, err
+		}
 	}
 	sections := i.sectionsByKind(ColumnPartImageSectionDictionaries)
 	if len(sections) == 0 {
@@ -2852,15 +2883,25 @@ func (i ColumnPartImage) DictionariesForModes(modes map[string]DictionaryDecodeM
 // DictionaryValuesAtCodes resolves one dictionary code per requested column
 // without materializing full dictionary slices or string arenas.
 func (i ColumnPartImage) DictionaryValuesAtCodes(codes map[string]int64) (map[string]string, error) {
+	return i.DictionaryValuesAtCodesWithCardinalities(codes, nil)
+}
+
+// DictionaryValuesAtCodesWithCardinalities resolves one dictionary code per
+// requested column using pre-parsed low-cardinality column cardinalities,
+// avoiding descriptor-section re-parsing when lowCardinality is non-nil.
+func (i ColumnPartImage) DictionaryValuesAtCodesWithCardinalities(codes map[string]int64, lowCardinality map[string]uint32) (map[string]string, error) {
 	if len(codes) == 0 {
 		return nil, nil
 	}
 	if err := i.validateForRead(); err != nil {
 		return nil, err
 	}
-	lowCardinality, err := i.lowCardinalityColumnCardinalities()
-	if err != nil {
-		return nil, err
+	if lowCardinality == nil {
+		var err error
+		lowCardinality, err = i.lowCardinalityColumnCardinalities()
+		if err != nil {
+			return nil, err
+		}
 	}
 	sections := i.sectionsByKind(ColumnPartImageSectionDictionaries)
 	if len(sections) == 0 {
@@ -4140,7 +4181,7 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 			return fmt.Errorf("typedcolumn: front-coded dictionary %s trailing bytes=%d", name, nData)
 		}
 		if mode.FlatValuesByCode {
-			out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(nil, []uint32{0}, mode.SkipUTF8Validation)
+			out.FlatValuesByCode[name] = newFlatDictionaryWithFlags(nil, []uint32{0}, mode.SkipUTF8Validation, true)
 		}
 		if mode.Forward {
 			out.Forward[name] = make(map[string]int64)
@@ -4182,6 +4223,7 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 		pos := 0
 		prevStart := 0
 		prevLen := 0
+		strictAsc := true
 		for j := 0; j < entries; j++ {
 			if off >= nData {
 				return fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", name, j)
@@ -4231,6 +4273,23 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 			if entryLen > totalStrBytes-pos {
 				return fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d overflows total_str_bytes=%d", name, j, totalStrBytes)
 			}
+			if strictAsc && j > 0 {
+				if shared < prevLen {
+					if suffixLen == 0 {
+						strictAsc = false
+					} else {
+						pb := arena[prevStart+shared]
+						sb := blockBytes[off]
+						if pb > sb {
+							strictAsc = false
+						} else if pb == sb && bytes.Compare(arena[prevStart+shared+1:prevStart+prevLen], blockBytes[off+1:off+suffixLen]) >= 0 {
+							strictAsc = false
+						}
+					}
+				} else if suffixLen == 0 {
+					strictAsc = false
+				}
+			}
 			entryStart := pos
 			offsets[j] = uint32(entryStart)
 			if shared > 0 {
@@ -4252,7 +4311,7 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 			return fmt.Errorf("typedcolumn: front-coded dictionary %s decoded bytes=%d want total_str_bytes=%d", name, pos, totalStrBytes)
 		}
 		offsets[entries] = uint32(pos)
-		out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation)
+		out.FlatValuesByCode[name] = newFlatDictionaryWithFlags(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation, strictAsc)
 		return nil
 	}
 
@@ -4277,6 +4336,7 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 	pos := 0
 	prevStart := 0
 	prevLen := 0
+	strictAsc := wantFlat
 	for j := 0; j < entries; j++ {
 		if off >= nData {
 			return fmt.Errorf("typedcolumn: truncated front-coded dictionary %s at entry %d", name, j)
@@ -4326,6 +4386,23 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 		if entryLen > totalStrBytes-pos {
 			return fmt.Errorf("typedcolumn: front-coded dictionary %s entry %d overflows total_str_bytes=%d", name, j, totalStrBytes)
 		}
+		if strictAsc && j > 0 {
+			if shared < prevLen {
+				if suffixLen == 0 {
+					strictAsc = false
+				} else {
+					pb := arena[prevStart+shared]
+					sb := blockBytes[off]
+					if pb > sb {
+						strictAsc = false
+					} else if pb == sb && bytes.Compare(arena[prevStart+shared+1:prevStart+prevLen], blockBytes[off+1:off+suffixLen]) >= 0 {
+						strictAsc = false
+					}
+				}
+			} else if suffixLen == 0 {
+				strictAsc = false
+			}
+		}
 		entryStart := pos
 		if wantFlat {
 			offsets[j] = uint32(entryStart)
@@ -4366,7 +4443,7 @@ func decodeIndexedFrontCodedColumnBlockForMode(name string, blockBytes []byte, e
 	}
 	if wantFlat {
 		offsets[entries] = uint32(pos)
-		out.FlatValuesByCode[name] = newFlatDictionaryWithOptions(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation)
+		out.FlatValuesByCode[name] = newFlatDictionaryWithFlags(arena[:totalStrBytes], offsets[:entries+1], mode.SkipUTF8Validation, strictAsc)
 	}
 	if mode.Forward {
 		out.Forward[name] = values
@@ -4906,7 +4983,18 @@ func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *co
 	return out, nil
 }
 
+var descriptorSectionDecodeForDictionariesCalls atomic.Int64
+
+// DescriptorSectionDecodeForDictionariesCalls returns the cumulative number of
+// times lowCardinalityColumnCardinalities re-parsed a part's descriptor section
+// during dictionary decoding (for deterministic tests verifying zero re-parses
+// when pre-parsed cardinalities are supplied).
+func DescriptorSectionDecodeForDictionariesCalls() int64 {
+	return descriptorSectionDecodeForDictionariesCalls.Load()
+}
+
 func (i ColumnPartImage) lowCardinalityColumnCardinalities() (map[string]uint32, error) {
+	descriptorSectionDecodeForDictionariesCalls.Add(1)
 	descriptorSection, err := i.singleSection(ColumnPartImageSectionDescriptor)
 	if err != nil {
 		return nil, err

@@ -447,7 +447,7 @@ func TestSwizzleLeanDiff(t *testing.T) {
 
 	// 2. Randomized multi-domain differential traces against live Lean oracle.
 	numTraces := 1000
-	if strings.TrimSpace(os.Getenv("TREEDB_LEAN_DEEP")) == "1" {
+	if v := strings.TrimSpace(os.Getenv("TREEDB_LEAN_DEEP")); v == "1" || strings.EqualFold(v, "true") {
 		numTraces = 10000
 	}
 

@@ -92,22 +92,38 @@ jobs:
           umask 0022
           go test -trimpath -race -count=1 -v ./internal/proofs -run '^TestMutation(SuiteKillsAll13Defects|GateDetectsUncaughtMutant)$'
 
-      - name: 29/29 Continuous Modeled Power-Loss Witnesses & Live Lean CrashProtocol Cross-Check
+      - name: Continuous Modeled Power-Loss Witnesses & Live Lean CrashProtocol Cross-Check
         id: power_loss
         run: |
           set -euo pipefail
           umask 0022
           rm -rf /tmp/pl-nightly /tmp/pl-summary.md /tmp/pl-summary.json
+          certify_rc=0
           CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify \
             -continuous \
             -subset all \
             -keep-evidence \
             -out /tmp/pl-nightly \
             -summary-json /tmp/pl-summary.json \
-            -summary-md /tmp/pl-summary.md
+            -summary-md /tmp/pl-summary.md || certify_rc=$?
+          if [ "$certify_rc" -ne 0 ]; then
+            {
+              echo "certify_status=failure"
+              echo "lean_crosscheck_status=skipped"
+            } >> "$GITHUB_OUTPUT"
+            exit "$certify_rc"
+          fi
+          echo "certify_status=success" >> "$GITHUB_OUTPUT"
+
+          crosscheck_rc=0
           TREEDB_POWERLOSS_EVIDENCE_ROOT=/tmp/pl-nightly \
             CGO_ENABLED=0 go test -trimpath -count=1 -timeout 15m -v ./internal/powerlossoracle \
-            -run '^TestPowerLossContinuousWitnessesMatchLeanCrashOracle$'
+            -run '^TestPowerLossContinuousWitnessesMatchLeanCrashOracle$' || crosscheck_rc=$?
+          if [ "$crosscheck_rc" -ne 0 ]; then
+            echo "lean_crosscheck_status=failure" >> "$GITHUB_OUTPUT"
+            exit "$crosscheck_rc"
+          fi
+          echo "lean_crosscheck_status=success" >> "$GITHUB_OUTPUT"
 
       - name: StorageFuzz & Bounded Native Fuzzing
         id: storage_fuzz
@@ -128,6 +144,8 @@ jobs:
           LEAN_DEEP_DIFF_OUTCOME: ${{ steps.lean_deep_diff.outcome }}
           MUTATION_GATE_OUTCOME: ${{ steps.mutation_gate.outcome }}
           POWER_LOSS_OUTCOME: ${{ steps.power_loss.outcome }}
+          POWER_LOSS_CERTIFY_STATUS: ${{ steps.power_loss.outputs.certify_status }}
+          POWER_LOSS_LEAN_CROSSCHECK_STATUS: ${{ steps.power_loss.outputs.lean_crosscheck_status }}
           STORAGE_FUZZ_OUTCOME: ${{ steps.storage_fuzz.outcome }}
         run: |
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
@@ -144,6 +162,8 @@ jobs:
           deep_outcome = os.environ.get("LEAN_DEEP_DIFF_OUTCOME", "")
           mut_outcome = os.environ.get("MUTATION_GATE_OUTCOME", "")
           pl_outcome = os.environ.get("POWER_LOSS_OUTCOME", "")
+          pl_certify = os.environ.get("POWER_LOSS_CERTIFY_STATUS", "")
+          pl_crosscheck = os.environ.get("POWER_LOSS_LEAN_CROSSCHECK_STATUS", "")
           fuzz_outcome = os.environ.get("STORAGE_FUZZ_OUTCOME", "")
 
           tc = os.environ.get("LEAN_TOOLCHAIN", "") or "unavailable"
@@ -172,19 +192,46 @@ jobs:
               mut_notes = "SKIPPED (unavailable)"
 
           pl_line = badge(pl_outcome)
+          pl_summary = None
           pl_json = "/tmp/pl-summary.json"
           if pl_outcome in ("success", "failure") and os.path.isfile(pl_json):
               with open(pl_json, "r", encoding="utf-8") as fh:
-                  pl = json.load(fh)
-              pl_line = (
-                  f"{pl_line} ({pl.get('cases_passed', 0)}/{pl.get('cases_total', 0)} passed, "
-                  f"{pl.get('cases_skipped', 0)} skipped, {pl.get('cases_failed', 0)} failed)"
+                  pl_summary = json.load(fh)
+
+          def fmt_pl_counts(summary):
+              if not summary:
+                  return ""
+              return (
+                  f"{summary.get('cases_passed', 0)}/{summary.get('cases_total', 0)} passed, "
+                  f"{summary.get('cases_skipped', 0)} skipped, {summary.get('cases_failed', 0)} failed"
               )
 
+          counts_str = fmt_pl_counts(pl_summary)
+          cases_total = pl_summary.get("cases_total") if pl_summary else None
+
           if pl_outcome == "success":
-              pl_notes = "`power_loss_certify -continuous -subset all` + `TestPowerLossContinuousWitnessesMatchLeanCrashOracle` (29 live witnesses)"
+              if counts_str:
+                  pl_line = f"PASS (certify: {counts_str}; Lean CrashProtocol cross-check: PASS)"
+              else:
+                  pl_line = "PASS (certify: PASS; Lean CrashProtocol cross-check: PASS)"
+              witness_desc = f"{cases_total} live witnesses" if cases_total is not None else "live witnesses"
+              pl_notes = f"`power_loss_certify -continuous -subset all` + `TestPowerLossContinuousWitnessesMatchLeanCrashOracle` ({witness_desc})"
           elif pl_outcome == "failure":
-              pl_notes = "FAILED (see `29/29 Continuous Modeled Power-Loss Witnesses` logs)"
+              if pl_certify == "success" and pl_crosscheck == "failure":
+                  cert_detail = f"PASS {counts_str}" if counts_str else "PASS"
+                  pl_line = f"FAILED (certify: {cert_detail}; Lean CrashProtocol cross-check: FAILED)"
+                  cert_ratio = (
+                      f"{pl_summary.get('cases_passed', 0)}/{pl_summary.get('cases_total', 0)}"
+                      if pl_summary
+                      else "all cases"
+                  )
+                  pl_notes = f"`power_loss_certify` passed ({cert_ratio}), but `TestPowerLossContinuousWitnessesMatchLeanCrashOracle` FAILED (see `Continuous Modeled Power-Loss Witnesses & Live Lean CrashProtocol Cross-Check` logs)"
+              elif pl_certify == "failure":
+                  cert_detail = f"FAILED {counts_str}" if counts_str else "FAILED"
+                  pl_line = f"FAILED (certify: {cert_detail}; Lean CrashProtocol cross-check: SKIPPED)"
+                  pl_notes = "`power_loss_certify` FAILED; `TestPowerLossContinuousWitnessesMatchLeanCrashOracle` skipped (see `Continuous Modeled Power-Loss Witnesses & Live Lean CrashProtocol Cross-Check` logs)"
+              else:
+                  pl_notes = "FAILED (see `Continuous Modeled Power-Loss Witnesses & Live Lean CrashProtocol Cross-Check` logs)"
           else:
               pl_notes = "SKIPPED (unavailable)"
 

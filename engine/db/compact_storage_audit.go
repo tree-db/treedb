@@ -547,6 +547,10 @@ func compactStorageAuditStateMatches(state *DBState, key compactStorageAuditKey)
 }
 
 func (db *DB) compactStorageSharedAudit(ctx context.Context, opts CompactStorageOptions, session *compactStorageAuditSession) (*compactStorageAuditInput, compactStorageAuditRaw, CompactStorageAuditStats, error) {
+	return db.compactStorageSharedAuditWithStalePolicy(ctx, opts, session, false)
+}
+
+func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts CompactStorageOptions, session *compactStorageAuditSession, allowStale bool) (*compactStorageAuditInput, compactStorageAuditRaw, CompactStorageAuditStats, error) {
 	var aggregate CompactStorageAuditStats
 	for attempt := 0; attempt < 2; attempt++ {
 		in, err := db.acquireCompactStorageAuditInputAttempt(opts, attempt)
@@ -595,6 +599,14 @@ func (db *DB) compactStorageSharedAudit(ctx context.Context, opts CompactStorage
 				session.key = in.key
 				session.raw = raw.compactStorageAuditCachedRaw
 			}
+			return in, raw, aggregate, nil
+		}
+		if allowStale {
+			// The scan already completed against a pinned MVCC snapshot (and did
+			// not publish to valueLogRefTracker because valid is false). For
+			// advisory debt audits under continuous writes, return this
+			// snapshot-consistent result without retrying or caching in session.
+			raw.countRecords.close()
 			return in, raw, aggregate, nil
 		}
 		raw.countRecords.close()

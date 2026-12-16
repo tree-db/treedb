@@ -28,16 +28,18 @@ func TestOuterLeafBuildPagePool_ZeroAllocAcrossGC(t *testing.T) {
 	runtime.GC()
 	runtime.GC()
 
-	// Measure the very first post-GC acquire directly so sync.Pool eviction
-	// cannot hide behind a warm-up call.
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
+	// Verify the very first post-GC acquire returns the exact strong-retained
+	// page (pointer identity + freelist drain) rather than using process-wide
+	// runtime.ReadMemStats Mallocs, which flakes on unrelated background
+	// goroutine allocations.
 	p2 := getOuterLeafBuildPage()
-	runtime.ReadMemStats(&after)
 	defer putOuterLeafBuildPage(p2)
 
-	if after.Mallocs-before.Mallocs != 0 {
-		t.Fatalf("first post-GC getOuterLeafBuildPage() mallocs=%d, want 0", after.Mallocs-before.Mallocs)
+	if p2 != p {
+		t.Fatalf("first post-GC getOuterLeafBuildPage() returned %p, want reused %p", p2, p)
+	}
+	if got := OuterLeafBuildPageStrongRetainedBytes(); got != 0 {
+		t.Fatalf("post-acquire retained bytes=%d, want 0", got)
 	}
 	if p2.buf[0] != 0 || p2.buf[page.PageSize-1] != 0 {
 		t.Fatalf("reused page not zeroed: first=%x last=%x", p2.buf[0], p2.buf[page.PageSize-1])

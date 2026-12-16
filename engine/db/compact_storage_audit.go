@@ -966,7 +966,7 @@ func (db *DB) compactStorageRewritePlanFromAudit(ctx context.Context, opts Value
 	} else if hasRewriteSourceSelection(opts) {
 		active := currentValueLogIDs(&valuelog.Set{Files: files})
 		var err error
-		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTD())
+		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
 		if err != nil {
 			return plan, err
 		}
@@ -976,6 +976,8 @@ func (db *DB) compactStorageRewritePlanFromAudit(ctx context.Context, opts Value
 	plan.AgeBlockedBytesLive = selectionStats.ageBlockedBytesLive
 	plan.AgeBlockedBytesStale = selectionStats.ageBlockedBytesStale
 	plan.AgeBlockedMinRemainingAge = selectionStats.ageBlockedMinRemainingAge
+	plan.CodecUpgradeSkippedPareto = selectionStats.codecUpgradeSkippedPareto
+	plan.CodecUpgradeSkippedIncompressible = selectionStats.codecUpgradeSkippedIncompressible
 
 	if liveByID != nil {
 		for id, f := range files {

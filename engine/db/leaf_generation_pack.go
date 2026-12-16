@@ -24,6 +24,53 @@ const leafGenerationPackDefaultMinReclaimPerByteCopiedPPM = 10000
 const leafGenerationPackDefaultLeafFrameK = 32
 const leafGenerationPackDirectIntentPrefix = ".leaf-pack-direct-"
 
+type leafPackEncodingProfile struct {
+	blockCompression bool
+	codec            valuelog.BlockCodec
+	zstdLevel        compresspolicy.ZSTDLevelHint
+	allowDict        bool
+}
+
+func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compresspolicy.PromotionDecision, probed bool) leafPackEncodingProfile {
+	if !probed {
+		return base
+	}
+	switch promo.Action {
+	case compresspolicy.PromotionUpgrade:
+		return leafPackEncodingProfile{
+			blockCompression: true,
+			codec:            promo.TargetCodec,
+			zstdLevel:        promo.TargetZSTDLevel,
+			allowDict:        base.allowDict,
+		}
+	case compresspolicy.PromotionKeepMinLZ:
+		return leafPackEncodingProfile{
+			blockCompression: true,
+			codec:            valuelog.BlockCodecMinLZ,
+			zstdLevel:        compresspolicy.ZSTDLevelFastest,
+			// Keep base.allowDict: KeepMinLZ only rejects no-dict ZSTD vs MinLZ;
+			// an admitted (or legacy pinned) outer_leaf dictionary is already
+			// holdout-checked against BestNoDictBytes = min(MinLZ, ZSTD).
+			allowDict: base.allowDict,
+		}
+	case compresspolicy.PromotionEmitRaw:
+		return leafPackEncodingProfile{
+			blockCompression: false,
+			codec:            valuelog.BlockCodecNone,
+			zstdLevel:        compresspolicy.ZSTDLevelFastest,
+			allowDict:        false,
+		}
+	case compresspolicy.PromotionKeepCurrent:
+		out := base
+		if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal && compresspolicy.IsZSTDCodec(promo.TargetCodec) {
+			out.codec = promo.TargetCodec
+		}
+		return out
+	default:
+		return base
+	}
+}
+
 func leafGenerationPackDirectIntentName(segName string) string {
 	return leafGenerationPackDirectIntentPrefix + segName
 }
@@ -461,19 +508,64 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	packTier := effectiveRewriteTier(opts.compressionTier)
 	packIntent := db.compressPolicyIntent(packTier)
 	packDec := compresspolicy.Resolve(packIntent, compresspolicy.StreamObservation{})
-	blockCompression := packDec.Enabled
 	blockCodec := db.valueLogBlockCodecForTier(packTier)
-	leafBlockCodec := db.leafPageBlockCodecForTier(packTier)
-	blockZSTDLevel := zstdEncoderLevelFromPolicy(packDec.ZSTDLevel)
+	baseLeafProfile := leafPackEncodingProfile{
+		blockCompression: packDec.Enabled,
+		codec:            db.leafPageBlockCodecForTier(packTier),
+		zstdLevel:        packDec.ZSTDLevel,
+		allowDict:        allowRewriteDictForIntent(packIntent) && packDec.Enabled,
+	}
+	perFilePromo, packPromo, packPromoProbed, promoErr := db.evaluateLeafGenerationPromotionPerFile(ctx, set, rawSourceIDs, packIntent)
+	if promoErr != nil {
+		return stats, promoErr
+	}
+	defaultLeafProfile := resolveLeafPackEncodingProfile(baseLeafProfile, packPromo, packPromoProbed)
+	var sourceLeafProfiles map[uint32]leafPackEncodingProfile
+	anyProfileAllowsDict := defaultLeafProfile.allowDict && defaultLeafProfile.blockCompression
+	if len(perFilePromo) > 0 {
+		profiles := make(map[uint32]leafPackEncodingProfile, len(rawSourceIDs))
+		var firstProfile leafPackEncodingProfile
+		firstSet := false
+		heterogeneous := false
+		anyProfileAllowsDict = false
+		for _, rawID := range rawSourceIDs {
+			vFileID := page.ValueLogFileID(rawID)
+			promo, ok := perFilePromo[vFileID]
+			prof := resolveLeafPackEncodingProfile(baseLeafProfile, promo, ok)
+			profiles[vFileID] = prof
+			if prof.allowDict && prof.blockCompression {
+				anyProfileAllowsDict = true
+			}
+			if !firstSet {
+				firstProfile = prof
+				firstSet = true
+			} else if prof != firstProfile {
+				heterogeneous = true
+			}
+		}
+		if heterogeneous {
+			sourceLeafProfiles = profiles
+			// Preserve baseLeafProfile as the fallback default for unprobed
+			// files and systemZipper updates so an EmitRaw/KeepMinLZ source
+			// never overrides unrelated fallback writes.
+			defaultLeafProfile = baseLeafProfile
+		} else if firstSet {
+			defaultLeafProfile = firstProfile
+		}
+	}
+	blockCompression := defaultLeafProfile.blockCompression
+	leafBlockCodec := defaultLeafProfile.codec
+	blockZSTDLevel := zstdEncoderLevelFromPolicy(defaultLeafProfile.zstdLevel)
+
 	var leafDictID uint64
 	var leafDictBytes []byte
 	var leafDictUseRawPages bool
-	if allowRewriteDictForIntent(packIntent) {
+	if anyProfileAllowsDict {
 		var preSeq uint64
 		if st := db.State(); st != nil {
 			preSeq = st.CommitSeq
 		}
-		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDict()
+		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDictForIntent(packIntent)
 		if err != nil {
 			return stats, err
 		}
@@ -537,6 +629,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		writer.setLeafPageLogSeqAllocator(seqAlloc)
 		writer.setLeafPageLogRIDAllocator(ridAlloc)
 		writer.blockCompression = blockCompression
+		writer.setLeafBlockCompression(blockCompression)
 		writer.blockCodec = blockCodec
 		writer.leafBlockCodec = leafBlockCodec
 		writer.blockZSTDLevel = blockZSTDLevel
@@ -550,13 +643,15 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		}
 
 		rewriteStats := leafRefRewriteRunStats{
-			maintenanceLimits:      opts.MaintenanceLimits,
-			privateCOWOwner:        opts.privateCOWOwner,
-			handoffTransition:      handoffTransition,
-			trackCarry:             carry != nil,
-			trackSourceLiveMoved:   carry != nil && (len(opts.ProtectedRootIDs) > 0 || len(opts.ProtectedSystemRootIDs) > 0),
-			protectedRootIDs:       opts.ProtectedRootIDs,
-			protectedSystemRootIDs: opts.ProtectedSystemRootIDs,
+			maintenanceLimits:       opts.MaintenanceLimits,
+			privateCOWOwner:         opts.privateCOWOwner,
+			handoffTransition:       handoffTransition,
+			trackCarry:              carry != nil,
+			trackSourceLiveMoved:    carry != nil && (len(opts.ProtectedRootIDs) > 0 || len(opts.ProtectedSystemRootIDs) > 0),
+			protectedRootIDs:        opts.ProtectedRootIDs,
+			protectedSystemRootIDs:  opts.ProtectedSystemRootIDs,
+			sourceLeafProfileByFile: sourceLeafProfiles,
+			defaultLeafProfile:      defaultLeafProfile,
 		}
 		leafFrameK := normalizeLeafGenerationPackLeafFrameK(opts.LeafFrameK)
 		if db.valueLogCompressionGoal == CompressionGoalReadLatency && packDec.MaxFrameK > 0 && leafFrameK > packDec.MaxFrameK {

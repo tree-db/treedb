@@ -69,6 +69,10 @@ type LeafGenerationPlanOptions struct {
 	// outer-leaf frames (LZ4 or MinLZ) are eligible for ZSTD repack when the
 	// database configures ZSTD compression (e.g. ProfileCommandWALDurable).
 	repackCodecUpgradeToZSTD bool
+	// compressionTier selects the compresspolicy lifecycle tier for promotion
+	// probe evaluation (defaults to TierGen1WarmRewrite; CompactStorage sets
+	// TierColdCompact).
+	compressionTier compresspolicy.LifecycleTier
 }
 
 type LeafGenerationPlanGeneration struct {
@@ -114,6 +118,8 @@ type LeafGenerationPlan struct {
 	RemoteImmutableSkippedBytes       int64
 	ConsolidationCandidates           int
 	CodecUpgradeCandidates            int
+	CodecUpgradeSkippedPareto         int
+	CodecUpgradeSkippedIncompressible int
 
 	stateKey  treeReachabilityCacheKey
 	liveStats leafGenerationLiveScanStats
@@ -474,7 +480,8 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 		}
 	}
 
-	if !opts.Force && opts.repackCodecUpgradeToZSTD && db.leafGenerationPackTargetCodecIsZSTD() {
+	if !opts.Force && opts.repackCodecUpgradeToZSTD && db.leafGenerationPackTargetCodecIsZSTDForTier(opts.compressionTier) {
+		promoIntent := db.compressPolicyIntent(effectiveRewriteTier(opts.compressionTier))
 		probeIdxs := make([]int, 0, len(plan.Generations))
 		for i := range plan.Generations {
 			g := &plan.Generations[i]
@@ -487,7 +494,27 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 			probeIdxs = append(probeIdxs, i)
 		}
 		if len(probeIdxs) > 0 {
-			hasFastResults := make([]bool, len(probeIdxs))
+			type leafCodecProbeResult struct {
+				hasFast  bool
+				probed   bool
+				decision compresspolicy.PromotionDecision
+			}
+			probeResults := make([]leafCodecProbeResult, len(probeIdxs))
+			runProbe := func(probeCtx context.Context, fileIDs []uint32) (leafCodecProbeResult, error) {
+				hasFast, err := db.leafGenerationHasFastCodecFrames(probeCtx, set, fileIDs)
+				if err != nil || !hasFast {
+					return leafCodecProbeResult{hasFast: hasFast}, err
+				}
+				decision, probed, promoErr := db.evaluateLeafGenerationPromotion(probeCtx, set, fileIDs, promoIntent)
+				if promoErr != nil {
+					return leafCodecProbeResult{}, promoErr
+				}
+				return leafCodecProbeResult{
+					hasFast:  true,
+					probed:   probed,
+					decision: decision,
+				}, nil
+			}
 			workers := runtime.GOMAXPROCS(0)
 			if workers > 8 {
 				workers = 8
@@ -502,11 +529,11 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 							return LeafGenerationPlan{}, err
 						}
 					}
-					hasFast, err := db.leafGenerationHasFastCodecFrames(ctx, set, plan.Generations[idx].FileIDs)
+					res, err := runProbe(ctx, plan.Generations[idx].FileIDs)
 					if err != nil {
 						return LeafGenerationPlan{}, err
 					}
-					hasFastResults[k] = hasFast
+					probeResults[k] = res
 				}
 			} else {
 				var (
@@ -538,7 +565,7 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 								errMu.Unlock()
 								return
 							}
-							hasFast, err := db.leafGenerationHasFastCodecFrames(probeCtx, set, plan.Generations[probeIdxs[k]].FileIDs)
+							res, err := runProbe(probeCtx, plan.Generations[probeIdxs[k]].FileIDs)
 							if err != nil {
 								errMu.Lock()
 								if firstErr == nil {
@@ -548,7 +575,7 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 								errMu.Unlock()
 								return
 							}
-							hasFastResults[k] = hasFast
+							probeResults[k] = res
 						}
 					}()
 				}
@@ -558,7 +585,18 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 				}
 			}
 			for k, idx := range probeIdxs {
-				if !hasFastResults[k] {
+				res := probeResults[k]
+				if !res.hasFast {
+					continue
+				}
+				if !res.probed || !res.decision.ShouldRewrite {
+					if res.probed {
+						if res.decision.Incompressible {
+							plan.CodecUpgradeSkippedIncompressible++
+						} else {
+							plan.CodecUpgradeSkippedPareto++
+						}
+					}
 					continue
 				}
 				g := &plan.Generations[idx]
@@ -598,10 +636,14 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 }
 
 func (db *DB) leafGenerationPackTargetCodecIsZSTD() bool {
+	return db.leafGenerationPackTargetCodecIsZSTDForTier(compresspolicy.TierGen1WarmRewrite)
+}
+
+func (db *DB) leafGenerationPackTargetCodecIsZSTDForTier(tier compresspolicy.LifecycleTier) bool {
 	if db == nil || !db.indexOuterLeavesInValueLog {
 		return false
 	}
-	return compresspolicy.TargetCodecIsZSTD(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite))
+	return compresspolicy.TargetCodecIsZSTD(db.compressPolicyIntent(effectiveRewriteTier(tier)))
 }
 
 func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelog.Set, fileIDs []uint32) (bool, error) {
@@ -672,6 +714,132 @@ func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelo
 
 func valuelogReaderAtHasFastBlockCodecFramesContext(ctx context.Context, r io.ReaderAt, size int64) (bool, bool, error) {
 	return valuelog.ReaderAtHasAnyBlockCodecFramesContext(ctx, r, size, valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ)
+}
+
+func (db *DB) evaluateLeafGenerationPromotionPerFile(ctx context.Context, set *valuelog.Set, fileIDs []uint32, intent compresspolicy.Intent) (map[uint32]compresspolicy.PromotionDecision, compresspolicy.PromotionDecision, bool, error) {
+	if len(fileIDs) == 0 {
+		return nil, compresspolicy.PromotionDecision{}, false, nil
+	}
+	perFile := make(map[uint32]compresspolicy.PromotionDecision, len(fileIDs))
+	decisions := make([]compresspolicy.PromotionDecision, 0, len(fileIDs))
+	for _, rawFileID := range fileIDs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, compresspolicy.PromotionDecision{}, false, err
+			}
+		}
+		if rawFileID == 0 {
+			continue
+		}
+		valueFileID := page.ValueLogFileID(rawFileID)
+		if set != nil {
+			if f := set.Files[valueFileID]; f != nil && f.File != nil && !f.IsRemote() {
+				dec, probed, err := evaluateValueLogFilePromotion(ctx, f, intent)
+				if err != nil {
+					if ctx != nil && ctx.Err() != nil {
+						return nil, compresspolicy.PromotionDecision{}, false, ctx.Err()
+					}
+					continue
+				}
+				if probed {
+					perFile[valueFileID] = dec
+					decisions = append(decisions, dec)
+				}
+				continue
+			}
+		}
+		path := leafGenerationFallbackPath(db.dir, rawFileID)
+		if path == "" {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		info, statErr := f.Stat()
+		var (
+			dec     compresspolicy.PromotionDecision
+			probed  bool
+			scanErr error
+		)
+		if statErr == nil {
+			dec, probed, _, scanErr = evaluateReaderAtPromotion(ctx, f, info.Size(), intent)
+		}
+		_ = f.Close()
+		if scanErr != nil && ctx != nil && ctx.Err() != nil {
+			return nil, compresspolicy.PromotionDecision{}, false, ctx.Err()
+		}
+		if probed {
+			perFile[valueFileID] = dec
+			decisions = append(decisions, dec)
+		}
+	}
+	agg, ok := aggregatePromotionDecisions(decisions, intent)
+	return perFile, agg, ok, nil
+}
+
+func (db *DB) evaluateLeafGenerationPromotion(ctx context.Context, set *valuelog.Set, fileIDs []uint32, intent compresspolicy.Intent) (compresspolicy.PromotionDecision, bool, error) {
+	if len(fileIDs) == 0 {
+		return compresspolicy.PromotionDecision{}, false, nil
+	}
+	var decisions []compresspolicy.PromotionDecision
+	for _, rawFileID := range fileIDs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return compresspolicy.PromotionDecision{}, false, err
+			}
+		}
+		if rawFileID == 0 {
+			continue
+		}
+		if set != nil {
+			if f := set.Files[page.ValueLogFileID(rawFileID)]; f != nil && f.File != nil && !f.IsRemote() {
+				dec, probed, err := evaluateValueLogFilePromotion(ctx, f, intent)
+				if err != nil {
+					if ctx != nil && ctx.Err() != nil {
+						return compresspolicy.PromotionDecision{}, false, ctx.Err()
+					}
+					continue
+				}
+				if probed {
+					decisions = append(decisions, dec)
+					if dec.Action == compresspolicy.PromotionUpgrade {
+						return dec, true, nil
+					}
+				}
+				continue
+			}
+		}
+		path := leafGenerationFallbackPath(db.dir, rawFileID)
+		if path == "" {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		info, statErr := f.Stat()
+		var (
+			dec     compresspolicy.PromotionDecision
+			probed  bool
+			scanErr error
+		)
+		if statErr == nil {
+			dec, probed, _, scanErr = evaluateReaderAtPromotion(ctx, f, info.Size(), intent)
+		}
+		_ = f.Close()
+		if scanErr != nil && ctx != nil && ctx.Err() != nil {
+			return compresspolicy.PromotionDecision{}, false, ctx.Err()
+		}
+		if probed {
+			decisions = append(decisions, dec)
+			if dec.Action == compresspolicy.PromotionUpgrade {
+				return dec, true, nil
+			}
+		}
+	}
+	dec, ok := aggregatePromotionDecisions(decisions, intent)
+	return dec, ok, nil
 }
 
 func leafGenerationPlanAdmission(opts LeafGenerationPlanOptions, plan LeafGenerationPlan) string {

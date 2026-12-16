@@ -631,7 +631,13 @@ func TestValueLogRewriteOffline_RecompressesGroupedUncompressedUnderExplicitGoal
 	vals := make([][]byte, count)
 	for i := 0; i < count; i++ {
 		keys[i] = []byte(fmt.Sprintf("uncomp-k-%04d", i))
-		vals[i] = bytes.Repeat([]byte(fmt.Sprintf(`{"id":%d,"payload":"uncompressed_grouped_source_for_zstd_recompress_"}`, i)), 32)
+		var sb strings.Builder
+		sb.Grow(2048)
+		for j := 0; j < 24; j++ {
+			fmt.Fprintf(&sb, `{"id":%d,"seq":%d,"region":"us-west-%d","status":"active","payload":"uncompressed_grouped_source_%03d_%03d","latency_ms":%d}`+"\n",
+				i, j, (i+j)%7, (i*17+j*13)%97, (i*31+j*7)%89, 100+((i*19+j*23)%400))
+		}
+		vals[i] = []byte(sb.String())
 		recs[i] = valuelog.Record{RID: uint64(i + 1), Value: vals[i]}
 	}
 	ptrs, err := w.AppendFrame(0, nil, recs)
@@ -1203,9 +1209,19 @@ func TestCompactStorageVsWarmRewrite_TierColdCompactZSTDLevel(t *testing.T) {
 		recs := make([]valuelog.Record, count)
 		keys := make([][]byte, count)
 		vals := make([][]byte, count)
+		words := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"}
 		for i := 0; i < count; i++ {
 			keys[i] = []byte(fmt.Sprintf("ws-genoff-k-%04d", i))
-			vals[i] = bytes.Repeat([]byte(fmt.Sprintf(`{"id":%d,"payload":"write_speed_genoff_offline_cold_zstd_upgrade_"}`, i)), 32)
+			var sb strings.Builder
+			sb.WriteString(fmt.Sprintf(`{"id":%d,"kind":"write_speed_genoff_cold_zstd","events":[`, i))
+			for j := 0; j < 40; j++ {
+				if j > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(fmt.Sprintf(`{"n":%d,"w":"%s-%s","v":%d}`, i*40+j, words[(i+j*3)%len(words)], words[(i*5+j)%len(words)], (i*97+j*31)%997))
+			}
+			sb.WriteString(`]}`)
+			vals[i] = []byte(sb.String())
 			recs[i] = valuelog.Record{RID: uint64(i + 1), Value: vals[i]}
 		}
 		ptrs, err := w.AppendFrame(0, nil, recs)

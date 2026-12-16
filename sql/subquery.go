@@ -15,9 +15,9 @@ import (
 	"time"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const defaultExtendedMaxMemoryBytes int64 = 64 << 20
@@ -105,6 +105,7 @@ type memTable struct {
 	colIndex      map[string]int  // maps column names and alias.col names -> slot index
 	rootAliases   map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
 	databaseName  string
+	catalogCtx    context.Context
 	sessionLookup func(string) (string, bool)
 	rows          [][]query.Value
 }
@@ -198,6 +199,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 		rootAliases:   roots,
 		databaseName:  t.databaseName,
 		sessionLookup: t.sessionLookup,
+		catalogCtx:    t.catalogCtx,
 		rows:          t.rows,
 	}
 }
@@ -750,6 +752,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 
 	src.databaseName = DatabaseNameFromContext(ec.ctx)
+	src.catalogCtx = ec.ctx
 	src.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 
 	// 4. Resolve subqueries in WHERE and filter rows.
@@ -1329,6 +1332,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	out.asPGArrayCols = tbl.asPGArrayCols
 	out.asJSONBCols = tbl.asJSONBCols
 	out.databaseName = tbl.databaseName
+	out.catalogCtx = tbl.catalogCtx
 	out.sessionLookup = tbl.sessionLookup
 	out.rows = tbl.rows
 	return out, nil
@@ -4954,6 +4958,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 	}
 	grpTbl.databaseName = src.databaseName
+	grpTbl.catalogCtx = src.catalogCtx
 	grpTbl.sessionLookup = src.sessionLookup
 	grpTbl.rows = make([][]query.Value, 0, len(groups))
 	for _, gs := range groups {
@@ -5605,6 +5610,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	extIdx := make(map[string]int, baseCols+len(liftedNames))
 	var extRoots map[string]bool
 	var extDBName string
+	var extCatalogCtx context.Context
 	var extSessionLookup func(string) (string, bool)
 	if tbl != nil {
 		copy(extCols, tbl.columns)
@@ -5613,6 +5619,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		}
 		extRoots = tbl.rootAliases
 		extDBName = tbl.databaseName
+		extCatalogCtx = tbl.catalogCtx
 		extSessionLookup = tbl.sessionLookup
 	}
 	for i, name := range liftedNames {
@@ -5626,6 +5633,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		rootAliases:   extRoots,
 		databaseName:  extDBName,
 		sessionLookup: extSessionLookup,
+		catalogCtx:    extCatalogCtx,
 	}
 	ce, err := compileMemExpr(rewritten, extTbl, params)
 	if err != nil {
@@ -5964,10 +5972,12 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			args[i] = qa
 		}
 		var sessionLookup func(string) (string, bool)
+		var catalogCtx context.Context
 		if tbl != nil {
+			catalogCtx = tbl.catalogCtx
 			sessionLookup = tbl.sessionLookup
 		}
-		if qe, ok, err := lowerPGCatalogFunc(n.Name, args, sessionLookup); ok {
+		if qe, ok, err := lowerPGCatalogFunc(n.Name, args, sessionLookup, catalogCtx); ok {
 			return qe, err
 		}
 		return query.Call(n.Name, args...), nil

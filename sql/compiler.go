@@ -127,6 +127,7 @@ func compileSelectWithContext(
 
 	c := &selectCompiler{
 		col:           col,
+		catalogCtx:    ctx,
 		databaseName:  databaseName,
 		sessionLookup: SessionParamLookupFromContext(ctx),
 		meta:          col.Meta(),
@@ -210,6 +211,7 @@ func compileSelectWithContext(
 }
 
 type selectCompiler struct {
+	catalogCtx         context.Context
 	col                *collections.Collection
 	databaseName       string
 	sessionLookup      func(string) (string, bool)
@@ -1546,7 +1548,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			}
 			args[i] = qa
 		}
-		if qe, ok, err := lowerPGCatalogFunc(fn.Name, args, c.sessionLookup); ok {
+		if qe, ok, err := lowerPGCatalogFunc(fn.Name, args, c.sessionLookup, c.catalogCtx); ok {
 			return qe, err
 		}
 		return query.Call(fn.Name, args...), nil

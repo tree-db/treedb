@@ -14,9 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (
@@ -2665,7 +2665,7 @@ func validateExprStatic(ctx context.Context, mgr *collections.CollectionManager,
 		for i := range dummyArgs {
 			dummyArgs[i] = query.Field("_dummy")
 		}
-		if _, ok, err := lowerPGCatalogFunc(n.Name, dummyArgs, nil); ok {
+		if _, ok, err := lowerPGCatalogFunc(n.Name, dummyArgs, nil, ctx); ok {
 			return err
 		}
 		_, err := query.CompileExpr(query.Call(n.Name, dummyArgs...), func(string) int { return 0 }, nil)
@@ -5306,14 +5306,7 @@ func lookupViewWithSearchPath(ctx context.Context, mgr *collections.CollectionMa
 	if mgr == nil || name == "" || name == reservedViewsCollection {
 		return "", nil, false, nil
 	}
-	col, err := mgr.OpenCollection(reservedViewsCollection)
-	if err != nil {
-		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return "", nil, false, nil
-		}
-		return "", nil, false, err
-	}
-	raw, err := col.Get([]byte(name))
+	raw, err := readViewRecord(ctx, mgr, name)
 	if err != nil {
 		return "", nil, false, err
 	}

@@ -11,7 +11,11 @@ import (
 
 func startNativeTestServer(tb testing.TB, cfg Config) *testEnv {
 	tb.Helper()
-	dir := tb.TempDir()
+	return startNativeTestServerInDir(tb, cfg, tb.TempDir())
+}
+
+func startNativeTestServerInDir(tb testing.TB, cfg Config, dir string) *testEnv {
+	tb.Helper()
 	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
 	opts.MemtableMode = "cow_btree"
 	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()

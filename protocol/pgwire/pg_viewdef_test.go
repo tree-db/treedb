@@ -1,0 +1,101 @@
+package pgwire
+
+import "testing"
+
+func TestPGWireViewDefinition(t *testing.T) {
+	cfg := Config{DefaultEngine: "row"}
+	const byOID = "SELECT pg_get_viewdef(oid) FROM pg_catalog.pg_class WHERE relname = 'v' AND relkind = 'v'"
+	env := startNativeTestServer(t, cfg)
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "CREATE VIEW v AS SELECT 1 AS n", 'I')
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('v'::text,true)", " SELECT 1 AS n;")
+	mustScalarEq(t, c, byOID, " SELECT 1 AS n;")
+	mustScalarEq(t, c, "SELECT pg_catalog.pg_get_viewdef('public.v'::text)", " SELECT 1 AS n;")
+	mustExecOK(t, c, "CREATE VIEW ordered AS SELECT 1 AS n ORDER BY n", 'I')
+	mustExecErrCode(t, c, "SELECT pg_get_viewdef('ordered')", "0A000", 'I')
+	mustScalarEq(t, c, "SELECT pg_get_viewdef(99999)", "<NULL>")
+	mustScalarEq(t, c, "SELECT pg_get_viewdef(NULL::text)", "<NULL>")
+	mustExecErrCode(t, c, "SELECT pg_get_viewdef('no_such_view'::text)", "42P01", 'I')
+
+	mustExecOK(t, c, "BEGIN", 'T')
+	mustExecOK(t, c, "CREATE OR REPLACE VIEW v AS SELECT 4 AS n", 'T')
+	mustScalarEq(t, c, byOID, " SELECT 4 AS n;")
+	mustExecOK(t, c, "ROLLBACK", 'I')
+	mustScalarEq(t, c, byOID, " SELECT 1 AS n;")
+	mustExecOK(t, c, "DROP VIEW v", 'I')
+	mustExecOK(t, c, "CREATE VIEW v AS SELECT 2 AS n", 'I')
+	mustScalarEq(t, c, byOID, " SELECT 2 AS n;")
+}
+
+func TestPGWireViewDefinitionTx(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{DefaultEngine: "row"}
+	const read = "SELECT pg_get_viewdef('v'::text)"
+	const byOID = "SELECT pg_get_viewdef(oid) FROM pg_class WHERE relname='v' AND relkind='v'"
+	const want = " SELECT 3 AS n;"
+	if !t.Run("commit", func(t *testing.T) {
+		env := startNativeTestServerInDir(t, cfg, dir)
+		c := dialPG(t, "tcp", env.addr, false)
+		other := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+		defer other.close()
+		mustExecOK(t, c, "BEGIN", 'T')
+		mustExecOK(t, c, "CREATE VIEW v AS SELECT 3 AS n", 'T')
+		mustScalarEq(t, c, read, want)
+		mustScalarEq(t, c, byOID, want)
+		mustExecErrCode(t, other, read, "42P01", 'I')
+		mustExecOK(t, c, "ROLLBACK", 'I')
+		mustExecErrCode(t, c, read, "42P01", 'I')
+		mustExecOK(t, c, "BEGIN", 'T')
+		mustExecOK(t, c, "CREATE VIEW v AS SELECT 3 AS n", 'T')
+		mustExecOK(t, c, "COMMIT", 'I')
+		mustScalarEq(t, other, read, want)
+		mustExecOK(t, c, "BEGIN", 'T')
+		mustExecOK(t, c, "SAVEPOINT s", 'T')
+		mustExecOK(t, c, "DROP VIEW v", 'T')
+		mustScalarEq(t, c, "SELECT count(*) FROM pg_class WHERE relname='v'", "0")
+		mustScalarEq(t, other, read, want)
+		mustExecOK(t, c, "ROLLBACK TO s", 'T')
+		mustScalarEq(t, c, read, want)
+		mustExecOK(t, c, "DROP VIEW v", 'T')
+		mustExecOK(t, c, "ROLLBACK", 'I')
+		mustScalarEq(t, c, byOID, want)
+	}) {
+		return
+	}
+	env := startNativeTestServerInDir(t, cfg, dir)
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustScalarEq(t, c, read, want)
+	mustScalarEq(t, c, byOID, want)
+}
+
+func TestPGWireViewDefinitionPG17(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	for _, q := range []string{
+		"CREATE SCHEMA def1",
+		"CREATE SCHEMA def2",
+		"SET search_path=def1,def2,public",
+		"CREATE TABLE src(id integer PRIMARY KEY, label text)",
+		"CREATE VIEW def1.v AS SELECT 1 AS n",
+		"CREATE VIEW def2.v AS SELECT 'test' AS label",
+		"CREATE VIEW w AS SELECT id, label AS name FROM src WHERE id > 2",
+		"CREATE VIEW vc AS SELECT 5",
+		"CREATE VIEW x AS SELECT * FROM def1.src",
+	} {
+		mustExecOK(t, c, q, 'I')
+	}
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('v')", " SELECT 1 AS n;")
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('def2.v', true)", " SELECT 'test'::text AS label;")
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('vc')", ` SELECT 5 AS "?column?";`)
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('src')", "<NULL>")
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('x')", " SELECT id,\n    label\n   FROM src;")
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('w')", " SELECT id,\n    label AS name\n   FROM src\n  WHERE (id > 2);")
+	mustExecOK(t, c, "SET search_path=def2,public", 'I')
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('def1.w', true)", " SELECT id,\n    label AS name\n   FROM def1.src\n  WHERE id > 2;")
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('v')", " SELECT 'test'::text AS label;")
+	mustExecErrCode(t, c, "SELECT pg_get_viewdef('v'::text,80)", "42883", 'I')
+}

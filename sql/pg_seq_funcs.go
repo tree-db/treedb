@@ -47,14 +47,18 @@ func newSeqSession(mgr *collections.CollectionManager) *seqSession {
 
 // withSeqSession attaches the connection's sequence-aware lookup to ctx.
 func (c *sqlConn) withSeqSession(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if c.seqSess == nil {
 		c.seqSess = newSeqSession(c.connector.mgr)
 	}
 	prev := SessionParamLookupFromContext(ctx)
-	if prev == nil {
-		return WithSessionParamLookup(ctx, c.seqSess.base)
+	lookup := c.seqSess.base
+	if prev != nil {
+		lookup = c.seqSess.wrap(prev)
 	}
-	return WithSessionParamLookup(ctx, c.seqSess.wrap(prev))
+	return &catalogContext{Context: ctx, conn: c, lookup: lookup}
 }
 
 func (s *seqSession) wrap(prev func(string) (string, bool)) func(string) (string, bool) {

@@ -147,3 +147,32 @@ func main() {
 - Savepoints (`ROLLBACK TO SAVEPOINT`) fail closed with SQLSTATE `0A000`.
 - Full `pg_catalog` and `information_schema` emulation is out of scope.
 - Incoming frames exceeding `-max-frame-bytes` fail closed with SQLSTATE `08P01`.
+
+## Inspecting ordinary views
+
+Use the active search path or supply a schema-qualified name. The OID
+form uses this session's current catalog. Avoid saving OIDs across DDL.
+
+```sql
+CREATE VIEW example AS SELECT 1 AS n;
+SELECT pg_get_viewdef('example'::text, true);
+SELECT pg_get_viewdef(oid) FROM pg_catalog.pg_class
+ WHERE relkind = 'v' AND relname = 'example';
+```
+
+Both statements return ` SELECT 1 AS n;`. Missing names yield SQLSTATE
+`42P01`. NULL, unknown numeric OIDs and ordinary tables yield NULL.
+CREATE, CREATE OR REPLACE and DROP VIEW participate in transactions and
+savepoints. Other DDL restrictions still apply.
+
+The initial formatter supports simple projections, constants, a stored
+table with declared columns for `*`, and simple comparison filters.
+Pretty mode omits the outer parentheses around a comparison. Formatting
+uses the current table metadata and the search path saved with the view.
+It does not reconstruct a PostgreSQL parse tree or preserve the original
+whitespace. Joins, grouping, ordering, complex expressions and OID wrap
+widths are outside this subset and return `0A000`. The text plus integer
+overload does not exist and returns `42883`.
+
+Run `go test ./protocol/pgwire -run ViewDefinition -count=1` from the
+repository root to check the PostgreSQL 17 fixtures and reopen behavior.

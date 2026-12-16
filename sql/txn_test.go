@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func createTestAccountsTable(t *testing.T, db *stdsql.DB) {
@@ -518,8 +518,8 @@ func TestSQLTxn_FailClosedGuardsAndNonPoisoningErrors(t *testing.T) {
 	// 2. Non-transactional DDL/utility statements fail closed with ErrTransactionsUnsupported.
 	for _, ddl := range []string{
 		`TRUNCATE TABLE accounts`,
-		`CREATE VIEW v_in_tx AS SELECT _id FROM accounts`,
-		`DROP VIEW IF EXISTS v_in_tx`,
+		`CREATE MATERIALIZED VIEW v_in_tx AS SELECT _id FROM accounts`,
+		`DROP MATERIALIZED VIEW IF EXISTS v_in_tx`,
 	} {
 		if _, err := tx.Exec(ddl); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 			t.Fatalf("DDL %q in txn: expected ErrTransactionsUnsupported, got %v", ddl, err)

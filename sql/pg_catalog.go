@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"sort"
@@ -397,7 +398,7 @@ func listCatalogUserCollections(ctx context.Context, mgr *collections.Collection
 	}
 	views, err := listCatalogViewNames(ctx, mgr)
 	if err != nil {
-		return cols, nil, nil
+		return nil, nil, err
 	}
 	return cols, views, nil
 }
@@ -406,9 +407,27 @@ func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManage
 	if mgr == nil {
 		return nil, nil
 	}
+	if tx := viewTx(ctx, mgr); tx != nil {
+		var names []string
+		_, err := tx.Scan(reservedViewsCollection, int(^uint(0)>>1), func(rec collections.DocumentRecord) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			names = append(names, string(rec.ID))
+			return true, nil
+		})
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, nil
+		}
+		sort.Strings(names)
+		return names, err
+	}
 	vcol, err := mgr.OpenCollection(reservedViewsCollection)
-	if err != nil {
+	if errors.Is(err, collections.ErrCollectionNotFound) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	var names []string
 	opts := collections.PrimaryKeyRangeScanOptions{}

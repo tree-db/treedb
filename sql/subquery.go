@@ -3460,9 +3460,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if err != nil {
 			return nil, err
 		}
-		out := *n
-		out.Expr = ch
-		return &out, nil
+		return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
 
 	case *ArrayExpr:
 		elems := make([]Expr, len(n.Elements))
@@ -4562,9 +4560,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			if err != nil {
 				return nil, err
 			}
-			out := *n
-			out.Expr = ch
-			return &out, nil
+			return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
 
 		case *ArrayExpr:
 			elems := make([]Expr, len(n.Elements))

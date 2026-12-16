@@ -168,6 +168,8 @@ type TableFunc struct {
 	ColumnDefs []TableFuncColDef
 	// JSONTable holds the parsed specification for FROM JSON_TABLE(...).
 	JSONTable *JSONTableSpec
+	// populateTarget records the declared base cast for json[b]_populate_record[set].
+	populateTarget *populateCastTarget
 }
 
 // TableRef identifies a collection, CTE, view, derived subquery, or table-valued
@@ -649,8 +651,6 @@ func (*FuncExpr) exprNode() {}
 type CastExpr struct {
 	Expr       Expr
 	TargetType string // normalized uppercase
-
-	populateTarget *populateCastTarget
 }
 
 func (*CastExpr) exprNode() {}

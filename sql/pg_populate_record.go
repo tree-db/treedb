@@ -32,7 +32,7 @@ func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFu
 	if !ok {
 		return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", name)
 	}
-	target := base.populateTarget
+	target := tf.populateTarget
 	if target == nil {
 		target = &populateCastTarget{name: strings.ToLower(base.TargetType)}
 	}

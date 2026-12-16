@@ -191,7 +191,7 @@ type parser struct {
 	maxParamIdx  int
 	usedParamQ   bool
 	usedParamN   bool
-	populateBase bool
+	populateBase *populateCastCapture
 	// qualStarOK enables `qual.*` in parseIdentPath while parsing one SELECT
 	// list item; qualStar records the qualified-star IdentExpr it produced.
 	qualStarOK bool
@@ -907,14 +907,23 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		return nil, err
 	}
 	var args []Expr
+	var populateTarget *populateCastTarget
 	if p.cur.Kind != TokRParen {
 		for {
 			oldPopulateBase := p.populateBase
-			p.populateBase = len(args) == 0 && isPopulateRecordFunc(upper)
+			p.populateBase = nil
+			var capture *populateCastCapture
+			if len(args) == 0 && isPopulateRecordFunc(upper) {
+				capture = &populateCastCapture{}
+				p.populateBase = capture
+			}
 			arg, err := p.parseExpr()
 			p.populateBase = oldPopulateBase
 			if err != nil {
 				return nil, err
+			}
+			if capture != nil && capture.expr == arg {
+				populateTarget = &capture.target
 			}
 			args = append(args, arg)
 			if p.cur.Kind != TokComma {
@@ -929,7 +938,7 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 	if len(args) < wantMin || len(args) > wantMax {
 		return nil, fmt.Errorf("%w: %s requires %d to %d arguments, got %d", ErrSyntax, strings.ToLower(upper), wantMin, wantMax, len(args))
 	}
-	tf := &TableFunc{Name: upper, Args: args}
+	tf := &TableFunc{Name: upper, Args: args, populateTarget: populateTarget}
 	if (upper == "UNNEST" || upper == "GENERATE_SERIES" || isW6OrdinalityTableFunc(upper) || isW7JSONTableFunc(upper)) && strings.EqualFold(p.cur.Raw, "WITH") && strings.EqualFold(p.peekToken().Raw, "ORDINALITY") {
 		p.advance()
 		p.advance()
@@ -3461,16 +3470,25 @@ func (p *parser) parseCast() (Expr, error) {
 	return cast, nil
 }
 
+type populateCastCapture struct {
+	expr   *CastExpr
+	target populateCastTarget
+}
+
 func (p *parser) parseCastTarget(expr Expr) (*CastExpr, error) {
-	cast := &CastExpr{Expr: expr}
-	if p.populateBase {
-		cast.populateTarget = &populateCastTarget{}
+	var target *populateCastTarget
+	if p.populateBase != nil {
+		p.populateBase.target = populateCastTarget{}
+		target = &p.populateBase.target
 	}
-	typeName, err := p.parseCastTypeNameWithRelation(cast.populateTarget)
+	typeName, err := p.parseCastTypeNameWithRelation(target)
 	if err != nil {
 		return nil, err
 	}
-	cast.TargetType = typeName
+	cast := &CastExpr{Expr: expr, TargetType: typeName}
+	if p.populateBase != nil {
+		p.populateBase.expr = cast
+	}
 	return cast, nil
 }
 

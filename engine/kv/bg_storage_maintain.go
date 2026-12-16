@@ -802,17 +802,18 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			Mode:                    CompactStorageDefault,
 			AllowStaleAuditSnapshot: true,
 		})
-		if err == nil || !errors.Is(err, ErrCompactStorageAuditStale) {
+		if err == nil || !isTransientStaleStorageCompactionError(err) {
 			break
 		}
 	}
 	if err != nil {
 		// Under continuous writes (in either cached mode with backlog > 0 or
 		// backend mode with backlog == 0), planning audits can still fail with
-		// ErrCompactStorageAuditStale (e.g. protected-basis drift). Rather than
-		// starving compaction forever, fall back directly to CompactStorageFull
-		// (which owns internal fencing and revalidation).
-		if errors.Is(err, ErrCompactStorageAuditStale) {
+		// ErrCompactStorageAuditStale or ErrRecoverableRootSetStale (e.g.
+		// protected-basis or root-set drift). Rather than starving compaction
+		// forever, fall back directly to CompactStorageFull (which owns
+		// internal fencing and revalidation).
+		if isTransientStaleStorageCompactionError(err) {
 			streak := w.staleAuditStreak.Add(1)
 			var streakI64 int64
 			if streak > math.MaxInt64 {
@@ -974,8 +975,8 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.lastCompactUnix.Store(now.Unix())
 			}
 			var staleStreak uint64
-			isStaleAudit := errors.Is(err, ErrCompactStorageAuditStale)
-			if isStaleAudit {
+			isTransientStale := isTransientStaleStorageCompactionError(err)
+			if isTransientStale {
 				staleStreak = w.staleAuditStreak.Add(1)
 			}
 			if autonomous {
@@ -984,16 +985,18 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.backlogDeferCount = 0
 				w.backlogDeferSince = time.Time{}
 				w.clearBacklogRetryLocked()
-				// A single transient ErrCompactStorageAuditStale during Phase 2
-				// execution under active writes is retryable on the next tick
-				// (not static irreducible debt); only engage exponential backoff
-				// once stale audits repeat (staleStreak >= 2) or on other errors.
-				if !isStaleAudit || staleStreak >= 2 {
+				// Transient concurrent-write stale errors (ErrCompactStorageAuditStale,
+				// ErrRecoverableRootSetStale) during Phase 2 execution are retryable on
+				// the next tick on first occurrence or while concurrent foreground writes
+				// are actively advancing; only engage exponential backoff when quiescent
+				// stale failures repeat (staleStreak >= 2 && afterFgBytes <= beforeFgBytes)
+				// or on other errors.
+				if !isTransientStale || (staleStreak >= 2 && afterFgBytes <= beforeFgBytes) {
 					w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
 				}
 				w.stateMu.Unlock()
 			}
-			if isStaleAudit && staleStreak >= 2 {
+			if isTransientStale && staleStreak >= 2 {
 				w.lastErr.Store(err.Error())
 				return anyWork, nil
 			}
@@ -1156,7 +1159,7 @@ func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx conte
 		w.clearBacklogRetryLocked()
 		w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
 		w.stateMu.Unlock()
-		if errors.Is(err, ErrCompactStorageAuditStale) && w.staleAuditStreak.Load() >= 2 {
+		if isTransientStaleStorageCompactionError(err) && w.staleAuditStreak.Load() >= 2 {
 			w.lastErr.Store(err.Error())
 			return false, nil
 		}
@@ -1478,6 +1481,14 @@ func (db *DB) RunBackgroundStorageCompactionOnce(ctx context.Context) (bool, err
 	return db.bgStorageMaintain.runOnce(ctx, db)
 }
 
+func isTransientStaleStorageCompactionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrCompactStorageAuditStale) ||
+		errors.Is(err, treedbdb.ErrRecoverableRootSetStale)
+}
+
 func isBenignBackgroundStorageCompactionError(err error) bool {
 	if err == nil {
 		return true
@@ -1485,7 +1496,7 @@ func isBenignBackgroundStorageCompactionError(err error) bool {
 	if !backgroundIndexVacuumShouldReport(err) ||
 		errors.Is(err, ErrClosed) ||
 		errors.Is(err, treedbdb.ErrNativeSemanticUnsupported) ||
-		errors.Is(err, ErrCompactStorageAuditStale) {
+		isTransientStaleStorageCompactionError(err) {
 		return true
 	}
 	return strings.Contains(err.Error(), "requires two recoverable durable slots")

@@ -400,3 +400,103 @@ func TestBgStorageMaintain_QuiescentBackendValueLogRewriteDoesNotAdvanceFgBytes(
 			fgBefore, fgAfter, fgAfter-fgBefore)
 	}
 }
+
+func TestBgStorageMaintain_Phase2RecoverableRootSetStaleUnderActiveWritesDoesNotBackoff(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	now := time.Unix(1_700_000_000, 0)
+	var step atomic.Int32
+
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 12 << 20}},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogGCSegments: 4,
+				ValueLogGCBytes:    8 << 20,
+			},
+		}, nil
+	}
+	w.compactCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		switch step.Add(1) {
+		case 1, 2:
+			// Passes 1 & 2: repeated ErrRecoverableRootSetStale while concurrent
+			// foreground writes advance must NOT arm 10-minute backoff.
+			w.foregroundWriteBytes.Add(64 << 10)
+			return CompactStorageStats{}, fmt.Errorf("settle-fenced-value-log-gc-1: %w", treedbdb.ErrRecoverableRootSetStale)
+		case 3:
+			// Pass 3: writes stop; next tick runs immediately and succeeds.
+			return CompactStorageStats{
+				Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 12 << 20}},
+				After:  []CompactStorageUsage{{Name: "value_vlog", Bytes: 4 << 20}},
+				ValueLogGC: treedbdb.ValueLogGCStats{
+					SegmentsDeleted: 4,
+					BytesDeleted:    8 << 20,
+				},
+			}, nil
+		default:
+			// Passes 4 & 5: repeated quiescent ErrRecoverableRootSetStale
+			// (no concurrent foreground writes) MUST arm backoff on streak >= 2.
+			return CompactStorageStats{}, fmt.Errorf("prune-empty-value-log-files: %w", treedbdb.ErrRecoverableRootSetStale)
+		}
+	}
+	w.stateMu.Unlock()
+
+	for pass := 1; pass <= 2; pass++ {
+		now = now.Add(time.Second)
+		if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+			t.Fatalf("pass %d: unexpected error: %v", pass, err)
+		}
+		if w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+			t.Fatalf("pass %d: ErrRecoverableRootSetStale under active writes armed backoff: streak=%d until=%d",
+				pass, w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+		}
+	}
+
+	// Pass 3: runs immediately 1 second later and reclaims debt cleanly.
+	now = now.Add(time.Second)
+	did3, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !did3 {
+		t.Fatalf("pass 3: didWork=%v err=%v want true, nil", did3, err)
+	}
+	if w.staleAuditStreak.Load() != 0 || w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("pass 3: expected clean reset, got stale=%d noProgress=%d until=%d",
+			w.staleAuditStreak.Load(), w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Pass 4 (first quiescent transient failure): retries once without backoff.
+	now = now.Add(time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 4: %v", err)
+	}
+	if w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("pass 4: first transient quiescent ErrRecoverableRootSetStale armed backoff early")
+	}
+
+	// Pass 5 (second consecutive quiescent failure): MUST arm backoff and populate lastErr.
+	now = now.Add(time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 5: %v", err)
+	}
+	if w.staleAuditStreak.Load() != 2 {
+		t.Fatalf("pass 5: staleAuditStreak=%d want 2", w.staleAuditStreak.Load())
+	}
+	if w.noProgressStreakAtomic.Load() != 1 || w.backoffUntilUnix.Load() == 0 {
+		t.Fatalf("pass 5: repeated quiescent ErrRecoverableRootSetStale should arm backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+	if gotErr, _ := w.lastErr.Load().(string); gotErr == "" {
+		t.Fatalf("pass 5: expected lastErr populated on streak=2")
+	}
+}

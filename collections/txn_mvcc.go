@@ -258,6 +258,10 @@ type txnCollectionState struct {
 	existedInSnap bool
 }
 
+func (st *txnCollectionState) hasStagedDDL() bool {
+	return st.stagedCreated || st.stagedDropped || st.schemaAltered || st.indexAltered
+}
+
 type txnSavepointCollection struct {
 	writes        map[string]txnStagedWrite
 	hasWrites     bool
@@ -485,7 +489,9 @@ func (tx *Transaction) RefreshSnapshot() error {
 			if errors.Is(err, tree.ErrKeyNotFound) {
 				view = nil
 			} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
-				if !st.hasWrites && !tx.hasRowLockOnCollectionLocked(name) {
+				// Keep staged DDL tied to its original identity. Otherwise a
+				// refresh could hide a concurrent schema change from commit.
+				if !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
 					incarnation = view.nativeRead.collection.incarnation
 					docGen = view.nativeRead.collection.documentGeneration
 				}
@@ -528,7 +534,7 @@ func (tx *Transaction) RefreshSnapshot() error {
 			closeErr = errors.Join(closeErr, st.view.Close())
 		}
 		st.view = rv.view
-		if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && !st.indexAltered {
+		if !st.hasStagedDDL() {
 			st.meta = rv.meta
 		}
 		st.nativeIncarnation = rv.incarnation
@@ -3146,7 +3152,7 @@ func (tx *Transaction) StagedDDLCollections() []TxnStagedDDLState {
 	defer tx.mu.Unlock()
 	var out []TxnStagedDDLState
 	for _, st := range tx.collections {
-		if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && !st.indexAltered {
+		if !st.hasStagedDDL() {
 			continue
 		}
 		out = append(out, TxnStagedDDLState{

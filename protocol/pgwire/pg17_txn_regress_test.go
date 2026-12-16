@@ -1009,3 +1009,20 @@ func TestPGWire_PG17_ReadCommittedDDLReopen(t *testing.T) {
 	defer c.close()
 	mustScalarEq(t, c, read, "2")
 }
+
+func TestPGWire_PG17_ConcurrentDDLRefresh(t *testing.T) {
+	env := startNativeTestServer(t, Config{})
+	a := dialPG(t, "tcp", env.addr, false)
+	defer a.close()
+	b := dialPG(t, "tcp", env.addr, false)
+	defer b.close()
+	mustExecOK(t, a, "CREATE TABLE rc_meta (id BIGINT, name TEXT) ENGINE = document WITH (document_format = 'json')", 'I')
+	mustExecOK(t, a, "BEGIN", 'T')
+	mustExecOK(t, a, "ALTER TABLE rc_meta ADD COLUMN a TEXT NULL", 'T')
+	mustExecOK(t, b, "BEGIN", 'T')
+	mustExecOK(t, b, "ALTER TABLE rc_meta ADD COLUMN b TEXT NULL", 'T')
+	mustExecOK(t, b, "COMMIT", 'I')
+	mustExecOK(t, a, "ALTER TABLE rc_meta ADD COLUMN c TEXT NULL", 'T')
+	mustExecErrCode(t, a, "COMMIT", "40001", 'I')
+	mustExecOK(t, b, "SELECT b FROM rc_meta", 'I')
+}

@@ -226,3 +226,62 @@ func TestExpectedAllocatedSize(t *testing.T) {
 		t.Fatalf("ExpectedAllocatedSize(%d, 4MiB) = %d want %d", over4MiBPages, got, 8<<20)
 	}
 }
+
+func TestOpenMmapSpanChunks_LargeFiles(t *testing.T) {
+	if !nativePartialMappingSupported() {
+		t.Skip("requires native partial mapping support")
+	}
+	const (
+		chunk256K = int64(256 << 10)
+		chunk4M   = int64(4 << 20)
+	)
+	if got := openMmapSpanChunks(chunk256K, 12<<20); got != 16 {
+		t.Fatalf("12 MiB / 256 KiB span chunks = %d want 16 (4 MiB)", got)
+	}
+	if got := openMmapSpanChunks(chunk256K, 128<<20); got != 256 {
+		t.Fatalf("128 MiB / 256 KiB span chunks = %d want 256 (64 MiB)", got)
+	}
+	if got := openMmapSpanChunks(chunk256K, 222<<30); got != 1024 {
+		t.Fatalf("222 GiB / 256 KiB span chunks = %d want 1024 (256 MiB)", got)
+	}
+	if got := openMmapSpanChunks(chunk4M, 222<<30); got != 64 {
+		t.Fatalf("222 GiB / 4 MiB span chunks = %d want 64 (256 MiB)", got)
+	}
+
+	// Verify actual Open + OpenReadOnly on a 64 MiB file uses 1 OS mmap span.
+	path := filepath.Join(t.TempDir(), "large-open.db")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	const fileSize = int64(64 << 20)
+	if err := f.Truncate(fileSize); err != nil {
+		_ = f.Close()
+		t.Fatalf("Truncate: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	rw, err := Open(path, chunk256K)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	rwMaps := countIssuedMappings(rw)
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close RW: %v", err)
+	}
+	if rwMaps != 1 {
+		t.Fatalf("64 MiB RW open mappings = %d want 1", rwMaps)
+	}
+	ro, err := OpenReadOnly(path, chunk256K)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	roMaps := countIssuedMappings(ro)
+	if err := ro.Close(); err != nil {
+		t.Fatalf("Close RO: %v", err)
+	}
+	if roMaps != 1 {
+		t.Fatalf("64 MiB RO open mappings = %d want 1", roMaps)
+	}
+}

@@ -263,6 +263,11 @@ func resolvePopulateRecordSchema(ctx context.Context, mgr *collections.Collectio
 	fieldNames := make(map[string]struct{}, len(schema.Columns))
 	for i, field := range schema.Columns {
 		typ := rowDeclaredSQLType(field)
+		if field.ArrayElementType == "" && strings.HasPrefix(typ, "TIMESTAMP(") && strings.HasSuffix(typ, ")") {
+			// The row stores the declaration for assignment checks. Composite
+			// population still validates timestamp text without rounding it.
+			typ = "TIMESTAMP"
+		}
 		if typ == "" && field.ArrayElementType != "" {
 			typ = field.ArrayElementType + "[]"
 		}

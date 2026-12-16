@@ -1587,6 +1587,16 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 		}
 		if p.rows == nil {
+			// Timestamp-producing INSERT RETURNING participates in the same
+			// implicit transaction as a prepared INSERT without RETURNING.
+			var startedImplicit bool
+			if ast := c.sqlPreparedTarget(ps.ast); tdbsql.HasInsertCurrentTimestamp(ast) {
+				var err error
+				startedImplicit, err = c.ensureImplicitDMLTx(ast)
+				if err != nil {
+					return c.failExtended(err)
+				}
+			}
 			p.materializeArgs()
 			// Use a portal-scoped context (not the per-Execute ctx) so rows remain
 			// open across PortalSuspended -> Execute resume cycles.
@@ -1595,6 +1605,10 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			c.activeCancel = rowCancel
 			c.activeMu.Unlock()
 			rows, err := c.queryPrepared(rowCtx, ps, p.args)
+			if startedImplicit && implicitStorageUnsupported(err) {
+				c.rollbackStorageAttempt()
+				rows, err = c.queryPrepared(rowCtx, ps, p.args)
+			}
 			if err != nil {
 				rowCancel()
 				return c.failExtended(err)
@@ -1659,19 +1673,12 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			return c.wc.writeCommandComplete(ps.tag)
 		}
-		startedImplicit := false
-		execAST := c.sqlPreparedTarget(ps.ast)
-		if c.tx == nil && isDMLAST(execAST) && c.implicitTx == nil && !(c.wc.nextMsgIsSync() && c.isSingleRowAtomicDML(execAST)) {
-			if err := c.ensureImplicitTx(); err != nil {
-				if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-					return c.failExtended(err)
-				}
-			} else {
-				startedImplicit = true
-			}
+		startedImplicit, err := c.ensureImplicitDMLTx(c.sqlPreparedTarget(ps.ast))
+		if err != nil {
+			return c.failExtended(err)
 		}
 		res, err := c.execPrepared(ctx, ps, p.args)
-		if err != nil && startedImplicit && (errors.Is(err, tdbsql.ErrTransactionsUnsupported) || errors.Is(err, collections.ErrTxnUnsupportedSchema)) {
+		if startedImplicit && implicitStorageUnsupported(err) {
 			// Only the storage attempt failed. The same protocol cycle
 			// continues through the fallback and retains its SET changes.
 			c.rollbackStorageAttempt()
@@ -1832,6 +1839,23 @@ func (c *connHandler) activeTx() *stdsql.Tx {
 		return c.tx
 	}
 	return c.implicitTx
+}
+
+func (c *connHandler) ensureImplicitDMLTx(ast tdbsql.Stmt) (bool, error) {
+	if c.tx != nil || c.implicitTx != nil || !isDMLAST(ast) || (c.wc.nextMsgIsSync() && c.isSingleRowAtomicDML(ast)) {
+		return false, nil
+	}
+	if err := c.ensureImplicitTx(); err != nil {
+		if errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			return false, nil
+		}
+		return false, err
+	}
+	return c.implicitTx != nil, nil
+}
+
+func implicitStorageUnsupported(err error) bool {
+	return errors.Is(err, tdbsql.ErrTransactionsUnsupported) || errors.Is(err, collections.ErrTxnUnsupportedSchema)
 }
 
 func (c *connHandler) ensureImplicitTx() error {

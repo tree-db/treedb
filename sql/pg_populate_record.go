@@ -63,8 +63,9 @@ func selectUsesPGPopulateRecord(sel *SelectStmt) bool {
 }
 
 type populateRecordSchema struct {
-	fields []TableFuncColDef
-	output []catalogColumnInfo
+	scalarTypes []string
+	fields      []TableFuncColDef
+	output      []catalogColumnInfo
 }
 
 func populateRecordTarget(tf *TableFunc, cast *CastExpr) populateCastTarget {
@@ -171,8 +172,9 @@ func resolvePopulateRecordSchema(ctx context.Context, mgr *collections.Collectio
 		return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, name, width, len(colAliases))
 	}
 	out := &populateRecordSchema{
-		fields: make([]TableFuncColDef, len(schema.Columns)),
-		output: make([]catalogColumnInfo, width),
+		scalarTypes: make([]string, width),
+		fields:      make([]TableFuncColDef, len(schema.Columns)),
+		output:      make([]catalogColumnInfo, width),
 	}
 	fieldNames := make(map[string]struct{}, len(schema.Columns))
 	for i, field := range schema.Columns {
@@ -199,6 +201,9 @@ func resolvePopulateRecordSchema(ctx context.Context, mgr *collections.Collectio
 			return nil, pgTableFuncErr("42701", "table row type %q has duplicate field %q", relation, fieldName)
 		}
 		fieldNames[fieldName] = struct{}{}
+		// Use the same declared row widths as an ordinary table source. Resolve
+		// once with the schema, including for correlated invocations.
+		out.scalarTypes[i] = arrayToStringColumnScalarType(field)
 		out.fields[i] = TableFuncColDef{Name: fieldName, Type: typ, NormType: norm, Quoted: true}
 		meta := catalogMetaForPGTypeName(typ)
 		switch {
@@ -213,6 +218,7 @@ func resolvePopulateRecordSchema(ctx context.Context, mgr *collections.Collectio
 		out.output[i] = meta
 	}
 	if tf.WithOrdinality {
+		out.scalarTypes[width-1] = "INT64"
 		out.output[width-1] = catalogColumnInfo{name: "ordinality", oid: 20, typlen: 8, dataType: "bigint", udtName: "int8"}
 	}
 	for i, alias := range colAliases {
@@ -273,6 +279,7 @@ func (ec *extendedExecCtx) populateRecordSchema(tf *TableFunc, colAliases []stri
 
 func (s *populateRecordSchema) table(alias string) *memTable {
 	tbl := newMemTable(s.columnNames())
+	tbl.scalarTypes = s.scalarTypes
 	tbl.populateCols = make([]bool, len(tbl.columns))
 	for i := range tbl.populateCols {
 		tbl.populateCols[i] = true

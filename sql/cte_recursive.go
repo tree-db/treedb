@@ -248,10 +248,7 @@ func (ec *extendedExecCtx) evalRecursiveCTE(stmt *SelectStmt, outer *outerScope)
 					return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 				}
 				renamed := newMemTable(cte.Columns)
-				renamed.populateCols = mat.populateCols
-				if len(mat.asPGArrayCols) > 0 {
-					renamed.asPGArrayCols = append([]bool(nil), mat.asPGArrayCols...)
-				}
+				renamed.inheritColumnMetadata(mat)
 				renamed.rows = mat.rows
 				mat = renamed
 			} else {
@@ -309,10 +306,7 @@ func (ec *extendedExecCtx) evalRecursiveCTE(stmt *SelectStmt, outer *outerScope)
 	}
 
 	result := newMemTable(cols)
-	result.populateCols = anchor.populateCols
-	if len(anchor.asPGArrayCols) > 0 {
-		result.asPGArrayCols = append([]bool(nil), anchor.asPGArrayCols...)
-	}
+	result.inheritColumnMetadata(anchor)
 	work, err := accept(anchor)
 	if err != nil {
 		return nil, err
@@ -353,8 +347,7 @@ func (ec *extendedExecCtx) evalRecursiveCTE(stmt *SelectStmt, outer *outerScope)
 			return nil, fmt.Errorf("%w: WITH RECURSIVE query %q exceeded %d iterations", query.ErrMemoryLimitExceeded, plan.name, maxRecursiveCTEIterations)
 		}
 		wt := newMemTable(cols)
-		wt.populateCols = anchor.populateCols
-		wt.asPGArrayCols = anchor.asPGArrayCols
+		wt.inheritColumnMetadata(anchor)
 		wt.rows = work
 		ec.ctes[plan.name] = wt
 		next, err := ec.evalSelect(plan.term, outer)

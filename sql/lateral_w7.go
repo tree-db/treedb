@@ -702,22 +702,6 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 			colIdx[c] = nLeft + i
 		}
 	}
-	var outHidden, outAsPGArrayCols, outAsJSONBCols []bool
-	if len(left.hidden) > 0 || len(right.hidden) > 0 {
-		outHidden = make([]bool, nLeft+nRight)
-		copy(outHidden[:nLeft], left.hidden)
-		copy(outHidden[nLeft:], right.hidden)
-	}
-	if len(left.asPGArrayCols) > 0 || len(right.asPGArrayCols) > 0 {
-		outAsPGArrayCols = make([]bool, nLeft+nRight)
-		copy(outAsPGArrayCols[:nLeft], left.asPGArrayCols)
-		copy(outAsPGArrayCols[nLeft:], right.asPGArrayCols)
-	}
-	if len(left.asJSONBCols) > 0 || len(right.asJSONBCols) > 0 {
-		outAsJSONBCols = make([]bool, nLeft+nRight)
-		copy(outAsJSONBCols[:nLeft], left.asJSONBCols)
-		copy(outAsJSONBCols[nLeft:], right.asJSONBCols)
-	}
 	outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
 	for k, v := range left.rootAliases {
 		outRoots[k] = v
@@ -732,10 +716,11 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 	}
 	return &memTable{
 		columns:       outCols,
-		populateCols:  joinedPopulateCols(left, right),
-		hidden:        outHidden,
-		asPGArrayCols: outAsPGArrayCols,
-		asJSONBCols:   outAsJSONBCols,
+		populateCols:  joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+		hidden:        joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+		asPGArrayCols: joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
+		asJSONBCols:   joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
+		scalarTypes:   joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
 		colIndex:      colIdx,
 		rootAliases:   outRoots,
 	}

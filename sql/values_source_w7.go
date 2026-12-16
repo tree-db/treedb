@@ -315,11 +315,7 @@ func (ec *extendedExecCtx) evalWithCTEsForValues(ctes []*CTEDef, outer *outerSco
 				return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 			}
 			renamed := newMemTable(cte.Columns)
-			renamed.populateCols = mat.populateCols
-			if len(mat.asPGArrayCols) > 0 {
-				renamed.asPGArrayCols = append([]bool(nil), mat.asPGArrayCols...)
-			}
-			renamed.scalarTypes = mat.scalarTypes
+			renamed.inheritColumnMetadata(mat)
 			renamed.rows = mat.rows
 			mat = renamed
 		} else {

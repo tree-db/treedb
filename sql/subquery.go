@@ -155,14 +155,25 @@ func (t *memTable) defaultProjectionName(expr Expr, fallback string) string {
 	return defaultExprName(expr, fallback)
 }
 
-func joinedPopulateCols(left, right *memTable) []bool {
-	if len(left.populateCols) == 0 && len(right.populateCols) == 0 {
+// inheritColumnMetadata shares immutable annotations when a CTE or derived
+// table changes column names without changing the order of its slots.
+func (t *memTable) inheritColumnMetadata(src *memTable) {
+	t.populateCols = src.populateCols
+	t.scalarTypes = src.scalarTypes
+	t.asPGArrayCols = src.asPGArrayCols
+	t.asJSONBCols = src.asJSONBCols
+}
+
+// Both ordinary and lateral joins append the right slots after all left
+// columns, even when the left metadata slice is sparse.
+func joinColumnMetadata[T any](left, right []T, nLeft, nRight int) []T {
+	if len(left) == 0 && len(right) == 0 {
 		return nil
 	}
-	cols := make([]bool, len(left.columns)+len(right.columns))
-	copy(cols, left.populateCols)
-	copy(cols[len(left.columns):], right.populateCols)
-	return cols
+	out := make([]T, nLeft+nRight)
+	copy(out[:nLeft], left)
+	copy(out[nLeft:], right)
+	return out
 }
 
 func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
@@ -333,10 +344,7 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	}
 	out := newMemTable(cols)
 	out.hidden = tbl.hidden
-	out.populateCols = tbl.populateCols
-	out.asPGArrayCols = tbl.asPGArrayCols
-	out.asJSONBCols = tbl.asJSONBCols
-	out.scalarTypes = tbl.scalarTypes
+	out.inheritColumnMetadata(tbl)
 	out.rootAliases = tbl.rootAliases
 	out.rows = tbl.rows
 	return out
@@ -609,10 +617,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 				}
 				renamed := newMemTable(cte.Columns)
-				renamed.populateCols = mat.populateCols
-				renamed.asPGArrayCols = mat.asPGArrayCols
-				renamed.asJSONBCols = mat.asJSONBCols
-				renamed.scalarTypes = mat.scalarTypes
+				renamed.inheritColumnMetadata(mat)
 				renamed.rows = mat.rows
 				mat = renamed
 			} else {
@@ -1476,10 +1481,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	}
 	out := newMemTable(newCols)
 	out.hidden = tbl.hidden
-	out.populateCols = tbl.populateCols
-	out.asPGArrayCols = tbl.asPGArrayCols
-	out.asJSONBCols = tbl.asJSONBCols
-	out.scalarTypes = tbl.scalarTypes
+	out.inheritColumnMetadata(tbl)
 	out.databaseName = tbl.databaseName
 	out.catalogCtx = tbl.catalogCtx
 	out.sessionLookup = tbl.sessionLookup
@@ -1979,30 +1981,6 @@ func (ec *extendedExecCtx) execMemJoin(
 	}
 
 	buildJoinedMemTable := func(outRows [][]query.Value) *memTable {
-		var outHidden []bool
-		if len(left.hidden) > 0 || len(right.hidden) > 0 {
-			outHidden = make([]bool, nLeft+nRight)
-			copy(outHidden[:nLeft], left.hidden)
-			copy(outHidden[nLeft:], right.hidden)
-		}
-		var outAsPGArrayCols []bool
-		if len(left.asPGArrayCols) > 0 || len(right.asPGArrayCols) > 0 {
-			outAsPGArrayCols = make([]bool, nLeft+nRight)
-			copy(outAsPGArrayCols[:nLeft], left.asPGArrayCols)
-			copy(outAsPGArrayCols[nLeft:], right.asPGArrayCols)
-		}
-		var outAsJSONBCols []bool
-		if len(left.asJSONBCols) > 0 || len(right.asJSONBCols) > 0 {
-			outAsJSONBCols = make([]bool, nLeft+nRight)
-			copy(outAsJSONBCols[:nLeft], left.asJSONBCols)
-			copy(outAsJSONBCols[nLeft:], right.asJSONBCols)
-		}
-		var outScalarTypes []string
-		if len(left.scalarTypes) > 0 || len(right.scalarTypes) > 0 {
-			outScalarTypes = make([]string, nLeft+nRight)
-			copy(outScalarTypes[:nLeft], left.scalarTypes)
-			copy(outScalarTypes[nLeft:], right.scalarTypes)
-		}
 		outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
 		for k, v := range left.rootAliases {
 			outRoots[k] = v
@@ -2024,11 +2002,11 @@ func (ec *extendedExecCtx) execMemJoin(
 		}
 		return &memTable{
 			columns:       outCols,
-			populateCols:  joinedPopulateCols(left, right),
-			hidden:        outHidden,
-			asPGArrayCols: outAsPGArrayCols,
-			asJSONBCols:   outAsJSONBCols,
-			scalarTypes:   outScalarTypes,
+			populateCols:  joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+			hidden:        joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+			asPGArrayCols: joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
+			asJSONBCols:   joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
+			scalarTypes:   joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
 			colIndex:      colIdx,
 			rootAliases:   outRoots,
 			rows:          outRows,
@@ -3916,10 +3894,7 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 						return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 					}
 					renamed := newMemTable(cte.Columns)
-					renamed.populateCols = mat.populateCols
-					renamed.asPGArrayCols = mat.asPGArrayCols
-					renamed.asJSONBCols = mat.asJSONBCols
-					renamed.scalarTypes = mat.scalarTypes
+					renamed.inheritColumnMetadata(mat)
 					renamed.rows = mat.rows
 					mat = renamed
 				} else {

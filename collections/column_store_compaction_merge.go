@@ -180,16 +180,13 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 }
 
 func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
-	effectiveGoalOff := opts.CompressionGoal == CompressionGoalOff ||
-		(opts.CompressionGoal == CompressionGoalAuto && opts.AutoCodecProfile == "" && state.cfg.CompressionGoal == CompressionGoalOff)
-	isAutoTarget := !effectiveGoalOff && (opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
-		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto))
-	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget || effectiveGoalOff
-	if !forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
+	plan := resolveCompactionCompressionPlan(state.cfg, opts)
+	if !plan.forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
 		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
 	}
-	prepCfg := state.cfg.copy()
-	allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
+	prepCfg := plan.prepCfg
+	allowCompactionZSTD := plan.allowCompactionZSTD
+	isAutoTarget := plan.isAutoTarget
 	var wantAutoProfile string
 	wantAutoAllowZSTD := true
 	if isAutoTarget {

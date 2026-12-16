@@ -725,6 +725,38 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 	return rows, visible.Diagnostics, nil
 }
 
+type resolvedCompactionCompressionPlan struct {
+	prepCfg             ColumnStoreConfig
+	allowCompactionZSTD bool
+	effectiveGoalOff    bool
+	isAutoTarget        bool
+	forceRecompress     bool
+}
+
+func resolveCompactionCompressionPlan(stateCfg ColumnStoreConfig, opts ColumnStoreCompactOptions) resolvedCompactionCompressionPlan {
+	prepCfg := stateCfg.copy()
+	allowZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
+	effectiveGoalOff := prepCfg.CompressionGoal == CompressionGoalOff
+	hasOverride := opts.TypedColumnCompression != "" ||
+		opts.AutoCodecProfile != "" ||
+		opts.CompressionGoal != CompressionGoalAuto ||
+		stateCfg.CompressionGoal != CompressionGoalAuto ||
+		stateCfg.CompressionPolicy != TypedColumnCompressionPolicyDefault
+	isAutoTarget := hasOverride && !allowZSTD && !effectiveGoalOff && prepCfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto
+	forceRecompress := isAutoTarget ||
+		effectiveGoalOff ||
+		allowZSTD ||
+		prepCfg.TypedColumnCompression != stateCfg.TypedColumnCompression ||
+		(opts.TypedColumnCompression != "" && opts.TypedColumnCompression != stateCfg.TypedColumnCompression)
+	return resolvedCompactionCompressionPlan{
+		prepCfg:             prepCfg,
+		allowCompactionZSTD: allowZSTD,
+		effectiveGoalOff:    effectiveGoalOff,
+		isAutoTarget:        isAutoTarget,
+		forceRecompress:     forceRecompress,
+	}
+}
+
 func applyCompactionCompressionOverridesWithGoal(prepCfg *ColumnStoreConfig, override ColumnStoreTypedColumnCompression, autoCodecProfile string, compressionGoal CompressionGoal) bool {
 	if prepCfg != nil {
 		if compressionGoal != CompressionGoalAuto {

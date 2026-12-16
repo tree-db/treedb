@@ -984,3 +984,62 @@ func TestColumnStoreEffectiveGoalOffReconvergesAndHandlesAutoOverride(t *testing
 		}
 	})
 }
+
+func TestColumnStoreGoalBalancedWithExplicitZSTDOverrideIdempotent(t *testing.T) {
+	ctx := context.Background()
+
+	for _, globalSort := range []bool{false, true} {
+		name := "window_merge"
+		if globalSort {
+			name = "global_sort_merge"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, mgr := ac2OpenDB(t, dir, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = d.Close()
+			}()
+
+			cfg := ac2TieredAutoCodecConfig(TypedColumnCompressionPolicyDefault, "")
+			cfg.CompressionGoal = CompressionGoalBalanced
+			col := ac2CreateCollection(t, mgr, "cg_bal_zstd_override_"+name, cfg)
+
+			for p := 0; p < 2; p++ {
+				ids, docs, _ := ac2MakeMixedDocs(p*1024, 1024, 9105+int64(p))
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("InsertBatch(%d): %v", p, err)
+				}
+			}
+
+			// Passing TypedColumnCompression="zstd" on a GoalBalanced collection
+			// routes through AutoCodec Pareto evaluation and must converge in 1 pass.
+			st1, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts:   true,
+				GlobalSortMerge:        globalSort,
+				TargetMergedPartRows:   8192,
+				TypedColumnCompression: TypedColumnCompressionZSTD,
+			})
+			if err != nil {
+				t.Fatalf("first ColumnStoreCompact(GoalBalanced+zstd): %v", err)
+			}
+			if !st1.Compacted {
+				t.Fatal("expected first compaction to compact")
+			}
+
+			// Second identical compaction must be an idempotent no-op (no infinite loop).
+			st2, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts:   true,
+				GlobalSortMerge:        globalSort,
+				TargetMergedPartRows:   8192,
+				TypedColumnCompression: TypedColumnCompressionZSTD,
+			})
+			if err != nil {
+				t.Fatalf("second ColumnStoreCompact(GoalBalanced+zstd): %v", err)
+			}
+			if st2.Compacted {
+				t.Fatal("expected second identical GoalBalanced+zstd compaction to be a no-op")
+			}
+		})
+	}
+}

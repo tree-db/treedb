@@ -6056,27 +6056,22 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if len(gens) == 0 || totalRows == 0 {
 		return stats, true, nil
 	}
-	effectiveGoalOff := opts.CompressionGoal == CompressionGoalOff ||
-		(opts.CompressionGoal == CompressionGoalAuto && opts.AutoCodecProfile == "" && state.cfg.CompressionGoal == CompressionGoalOff)
-	isAutoTarget := !effectiveGoalOff && (opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
-		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto))
-	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget || effectiveGoalOff
+	plan := resolveCompactionCompressionPlan(state.cfg, opts)
+	forceRecompress := plan.forceRecompress
 	if len(gens) == 1 && forceRecompress {
-		prepCfg := state.cfg.copy()
-		allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
-		if isAutoTarget {
-			wantAutoProfile, err := resolveCompactionAutoCodecProfile(prepCfg)
+		if plan.isAutoTarget {
+			wantAutoProfile, err := resolveCompactionAutoCodecProfile(plan.prepCfg)
 			if err != nil {
 				return stats, true, err
 			}
-			allowZSTD := resolveCompactionAutoCodecAllowsZSTD(prepCfg)
+			allowZSTD := resolveCompactionAutoCodecAllowsZSTD(plan.prepCfg)
 			need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0], wantAutoProfile, allowZSTD)
 			if err != nil {
 				return stats, true, err
 			}
 			forceRecompress = need
 		} else if columnStoreHasTypedColumnPartOwners(state.cfg) {
-			need, err := c.typedColumnPartNeedsConcreteRecompress(state, prepCfg, allowCompactionZSTD, opts.ReadIntegrity, gens[0])
+			need, err := c.typedColumnPartNeedsConcreteRecompress(state, plan.prepCfg, plan.allowCompactionZSTD, opts.ReadIntegrity, gens[0])
 			if err != nil {
 				return stats, true, err
 			}

@@ -14576,10 +14576,12 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		reader.SetCipher(frameCipher)
 	}
 	if err := reader.Refresh(); err != nil {
-		return nil, err
+		readerPendingOwnership = false
+		return nil, errors.Join(err, reader.Close())
 	}
 	if err := reader.AddScanDir(leafLogDir); err != nil {
-		return nil, err
+		readerPendingOwnership = false
+		return nil, errors.Join(err, reader.Close())
 	}
 	reader.SetDisableReadChecksum(opts.DisableReadChecksum)
 	reader.SetCurrentWritableMmapEnabled(opts.ValueLogCurrentWritableMmap)

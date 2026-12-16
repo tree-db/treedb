@@ -2538,13 +2538,14 @@ func vacuumCountPagerTreePages(p *pager.Pager, rootID uint64) (uint64, error) {
 	if rootID == 0 {
 		return 0, errors.New("vacuum: missing root id")
 	}
-	seen := make(map[uint64]struct{})
+	seen := newFragmentationPageSet(p.PageCount())
+	var count uint64
 	var walk func(uint64) error
 	walk = func(id uint64) error {
-		if _, ok := seen[id]; ok {
+		if !seen.add(id) {
 			return nil
 		}
-		seen[id] = struct{}{}
+		count++
 		data, err := p.Get(id)
 		if err != nil {
 			return err
@@ -2614,7 +2615,7 @@ func vacuumCountPagerTreePages(p *pager.Pager, rootID uint64) (uint64, error) {
 	if err := walk(rootID); err != nil {
 		return 0, err
 	}
-	return uint64(len(seen)), nil
+	return count, nil
 }
 
 type vacuumLeafChild struct {

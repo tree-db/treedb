@@ -57,6 +57,7 @@ type maintenanceReachabilityResult struct {
 	countRecords                     valueLogRefCounts
 	valueLogReferencedSegments       map[uint32]struct{}
 	valueLogReferencedSegmentsByRoot map[uint64]map[uint32]struct{}
+	rootUsesAllOuterLeafRefs         map[uint64]bool
 	valueLogLiveBytesBySegment       map[uint32]int64
 	leafGenerationLive               leafGenerationLiveScanStats
 	leafFileIDs                      map[uint32]struct{}
@@ -284,6 +285,11 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	// per-page subtree caching, stream outer leaves in bounded sorted batches
 	// without retaining O(internal_pages) memo/leafTotals maps.
 	streamDirect := !sharedSubtrees && !leafCacheOnly && !(opts.ExcludePrimaryLeafFileIDs && collectLeafFiles) && (!collectValueLog || directValueLogProjection)
+	if streamDirect {
+		result.rootUsesAllOuterLeafRefs = make(map[uint64]bool, len(roots))
+	}
+	var activeRootHasLeafRef bool
+	var activeRootHasNonLeafRef bool
 	useMemo := !streamDirect && (collectValueLog || (opts.ExcludePrimaryLeafFileIDs && collectLeafFiles))
 	var memo map[uint64]memoEntry
 	var leafMemo map[uint64]leafGenerationSubtreeStats
@@ -498,6 +504,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		entry := memoEntry{valueLogComplete: valueLogProjection, leafFilesRecorded: recordLeafFiles}
 		switch n.Type() {
 		case page.PageTypePrimaryDirectory:
+			if streamDirect {
+				activeRootHasNonLeafRef = true
+			}
 			directory, err := node.DecodePrimaryDirectory(data)
 			if err != nil {
 				return nil, err
@@ -540,6 +549,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				entry.leafTotals = mergeLeafGenerationTotals(entry.leafTotals, totals)
 			}
 		case page.PageTypeLeaf:
+			if streamDirect {
+				activeRootHasNonLeafRef = true
+			}
 			if valueLogProjection {
 				if err := scanLeafValues(n, &entry, false); err != nil {
 					return nil, err
@@ -551,6 +563,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 			children := childStacks[depth][:0]
 			err := n.WalkInternalChildren(&children, func(ptr page.LeafLogPtr) error {
+				if streamDirect {
+					activeRootHasLeafRef = true
+				}
 				if collectLeafFiles && ptr.FileID != 0 {
 					if recordLeafFiles {
 						result.leafFileIDs[ptr.FileID] = struct{}{}
@@ -1218,6 +1233,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if valueLogProjection {
 			activeRootSegments = nil
 		}
+		activeRootHasLeafRef = false
+		activeRootHasNonLeafRef = false
 		recordLeafFiles := collectLeafFiles && (!opts.ExcludePrimaryLeafFileIDs || (root.rootID != snap.state.RootPageID && root.rootID != snap.state.SystemRootPageID))
 		stats, err := walk(root.rootID, 0, valueLogProjection, recordLeafFiles)
 		if err != nil {
@@ -1236,6 +1253,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 		if valueLogProjection {
 			result.valueLogReferencedSegmentsByRoot[root.rootID] = activeRootSegments
+		}
+		if streamDirect {
+			result.rootUsesAllOuterLeafRefs[root.rootID] = activeRootHasLeafRef && !activeRootHasNonLeafRef
 		}
 	}
 	for fileID, tally := range segmentTallies {

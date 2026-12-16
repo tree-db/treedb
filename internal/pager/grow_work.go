@@ -326,6 +326,22 @@ func (g *Growth) stepLockedAtCount(p *Pager, w *iterator.OrdinalScanWork, r, b u
 			maxSpan := 1
 			if !p.memoryOnly {
 				maxSpan = growMmapSpanChunks(p.chunkSize, g.capacityTarget)
+				if p.mmapPopulate && w != nil && w.ByteLimit > 0 {
+					const fixedTraffic = uint64(2048)
+					budgetSpan := 1
+					if w.ByteLimit > fixedTraffic {
+						if fit := (w.ByteLimit - fixedTraffic) / uint64(p.chunkSize); fit >= 1 {
+							if fit > uint64(maxSpan) {
+								budgetSpan = maxSpan
+							} else {
+								budgetSpan = int(fit)
+							}
+						}
+					}
+					if maxSpan > budgetSpan {
+						maxSpan = budgetSpan
+					}
+				}
 			}
 			for g.mapped < g.totalChunks {
 				span := g.totalChunks - g.mapped

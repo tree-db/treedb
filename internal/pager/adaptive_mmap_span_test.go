@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 func countIssuedMappings(p *Pager) int {
@@ -345,4 +346,59 @@ func TestGrowMmapSpanTargetBytes_LargeFiles(t *testing.T) {
 		t.Fatalf("growing 256 MiB file by 20 MiB added %d mappings (before=%d after=%d), want <= 2 (16 MiB spans)",
 			addedMaps, beforeMaps, afterMaps)
 	}
+}
+
+func TestGrowMmapSpan_PopulatedRespectsOrdinalWorkByteLimit(t *testing.T) {
+	if !nativePartialMappingSupported() {
+		t.Skip("requires native partial mapping support")
+	}
+	const (
+		chunk4M     = int64(4 << 20)
+		initialSize = int64(256 << 20)
+	)
+	path := filepath.Join(t.TempDir(), "large-grow-populated.db")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := f.Truncate(initialSize); err != nil {
+		_ = f.Close()
+		t.Fatalf("Truncate: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	p, err := Open(path, chunk4M)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	p.SetMmapPopulate(true)
+
+	targetPages := uint64(initialSize/page.PageSize) + 1
+	var g *Growth
+	for step := 0; step < 64; step++ {
+		w := &iterator.OrdinalScanWork{
+			RecordLimit: 1000,
+			ByteLimit:   8 << 20, // 8 MiB budget < 16 MiB growth span
+		}
+		if g == nil {
+			var ready bool
+			g, ready, err = NewGrowth(targetPages, w)
+			if err != nil {
+				t.Fatalf("NewGrowth step %d: %v", step, err)
+			}
+			if !ready {
+				continue
+			}
+		}
+		done, err := g.Step(p, w)
+		if err != nil {
+			t.Fatalf("Growth.Step(%d) with 8 MiB budget and MmapPopulate failed: %v", step, err)
+		}
+		if done {
+			return
+		}
+	}
+	t.Fatalf("bounded Growth with MmapPopulate did not complete within 64 quanta")
 }

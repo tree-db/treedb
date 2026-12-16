@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	tdbsql "treedb.dev/sql"
-	"go.uber.org/goleak"
 )
 
 func TestMain(m *testing.M) {
@@ -2170,7 +2170,6 @@ func TestPGWire_BeginIsolationLevelAndReadOnlyWhitespace(t *testing.T) {
 
 	// 1) Unsupported isolation levels and modes must fail closed with 0A000 and remain idle.
 	rejected := []string{
-		"BEGIN ISOLATION LEVEL READ UNCOMMITTED",
 		"BEGIN DEFERRABLE",
 		"BEGIN NOT DEFERRABLE",
 		"BEGIN BOGUS_MODE",
@@ -2339,12 +2338,12 @@ func TestPGWire_RejectUnsupportedSetTransactionModes(t *testing.T) {
 	if res := c.simpleQuery("BEGIN"); res.err != nil || c.state != 'T' {
 		t.Fatalf("BEGIN failed: err=%v state=%q", res.err, c.state)
 	}
-	res := c.simpleQuery("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED")
+	res := c.simpleQuery("SET TRANSACTION DEFERRABLE")
 	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported {
-		t.Fatalf("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED: expected SQLSTATE %s, got %v", SQLStateFeatureNotSupported, res.err)
+		t.Fatalf("SET TRANSACTION DEFERRABLE: expected SQLSTATE %s, got %v", SQLStateFeatureNotSupported, res.err)
 	}
 	if c.state != 'E' {
-		t.Fatalf("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED: expected failed tx state 'E', got %q", c.state)
+		t.Fatalf("SET TRANSACTION DEFERRABLE: expected failed tx state 'E', got %q", c.state)
 	}
 	if ins := c.simpleQuery(`INSERT INTO set_txn_test (_id, val) VALUES ('1', 'blocked')`); ins.err == nil || ins.err.Code != SQLStateInFailedTxn {
 		t.Fatalf("INSERT after failed SET TRANSACTION: expected SQLSTATE %s, got %v", SQLStateInFailedTxn, ins.err)
@@ -2353,14 +2352,14 @@ func TestPGWire_RejectUnsupportedSetTransactionModes(t *testing.T) {
 		t.Fatalf("ROLLBACK failed: err=%v state=%q", rb.err, c.state)
 	}
 
-	// 2) SET TRANSACTION outside an active transaction returns 25P01 and remains idle.
+	// 2) SET TRANSACTION outside an active transaction has no effect and remains idle.
 	for _, stmt := range []string{
 		"SET TRANSACTION READ ONLY",
 		"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
 	} {
 		r := c.simpleQuery(stmt)
-		if r.err == nil || r.err.Code != SQLStateNoActiveSQLTransaction {
-			t.Fatalf("%q outside txn: expected SQLSTATE %s, got %v", stmt, SQLStateNoActiveSQLTransaction, r.err)
+		if r.err != nil {
+			t.Fatalf("%q outside txn: %v", stmt, r.err)
 		}
 		if c.state != 'I' {
 			t.Fatalf("%q outside txn: expected idle state 'I', got %q", stmt, c.state)
@@ -2371,15 +2370,11 @@ func TestPGWire_RejectUnsupportedSetTransactionModes(t *testing.T) {
 	rejected := []string{
 		"SET TRANSACTION DEFERRABLE",
 		"SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
-		"SET default_transaction_isolation = 'serializable'",
-		"SET default_transaction_isolation='serializable'",
 		"SET default_transaction_read_only = on",
 		"SET default_transaction_deferrable = on",
-		"SET transaction_isolation = 'serializable'",
 		"SET transaction_read_only = on",
 		"SET transaction_deferrable = on",
 		"SET LOCAL transaction_read_only = on",
-		"SET SESSION default_transaction_isolation TO 'serializable'",
 	}
 	for _, stmt := range rejected {
 		r := c.simpleQuery(stmt)
@@ -3949,9 +3944,9 @@ func TestPGWire_SetTransaction(t *testing.T) {
 		t.Fatalf("CREATE TABLE: %v", res.err)
 	}
 
-	// 1) Outside a transaction -> 25P01.
-	if res := c.simpleQuery(`SET TRANSACTION READ ONLY`); res.err == nil || res.err.Code != SQLStateNoActiveSQLTransaction || res.state != 'I' {
-		t.Fatalf("SET TRANSACTION outside tx: err=%v state=%q, want 25P01 and 'I'", res.err, res.state)
+	// 1) Outside a transaction this is a no-op.
+	if res := c.simpleQuery(`SET TRANSACTION READ ONLY`); res.err != nil || res.state != 'I' {
+		t.Fatalf("SET TRANSACTION outside tx: err=%v state=%q, want no error and 'I'", res.err, res.state)
 	}
 	// Empty SET TRANSACTION -> 42601.
 	if res := c.simpleQuery(`SET TRANSACTION`); res.err == nil || res.err.Code != SQLStateSyntaxError || res.state != 'I' {

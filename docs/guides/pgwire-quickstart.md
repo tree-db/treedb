@@ -133,6 +133,27 @@ func main() {
   reports `(committed N rows in earlier batches)` so clients can reconcile the
   accepted prefix.
 
+## Transaction isolation
+
+pgwire defaults to `READ COMMITTED`. Each statement sees newly committed rows.
+TreeDB Embedded SQL keeps its repeatable-read default. Use
+`BEGIN ISOLATION LEVEL REPEATABLE READ` for a stable snapshot or request
+`SERIALIZABLE` explicitly. `READ UNCOMMITTED` has read-committed visibility.
+
+Use `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE`
+or `SET default_transaction_isolation = 'serializable'` to change subsequent
+transactions. `RESET default_transaction_isolation` restores the pgwire default.
+`SHOW transaction_isolation` reports the current level. Change it with
+`SET TRANSACTION` before the first query. `AND CHAIN` keeps that level.
+`SAVEPOINT`, `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` are supported.
+Rolling back to a savepoint also restores the previous isolation default.
+Session defaults remain provisional until the simple Query succeeds, the
+extended cycle reaches Sync, or the client commits. A simple Query sent
+before Sync finishes the pending cycle. An error discards pending changes,
+including a SET issued before the first write. An internal storage retry
+keeps the setting until the cycle ends. Outside a transaction, `DISCARD ALL` restores
+the read-committed default for the next borrower of the connection.
+
 ## Fail-Closed Boundaries & Non-Goals
 
 - **No client authentication or transport encryption**: the server does not
@@ -144,6 +165,6 @@ func main() {
   behind an authenticated TLS-terminating proxy; **do not expose the listener
   directly to an untrusted network**.
 - `COPY ... TO STDOUT` and `FORMAT csv` fail closed with SQLSTATE `0A000`.
-- Savepoints (`ROLLBACK TO SAVEPOINT`) fail closed with SQLSTATE `0A000`.
+- SQL GRANT statements do not provide a client authentication boundary.
 - Full `pg_catalog` and `information_schema` emulation is out of scope.
 - Incoming frames exceeding `-max-frame-bytes` fail closed with SQLSTATE `08P01`.

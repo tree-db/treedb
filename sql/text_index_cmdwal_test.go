@@ -2,13 +2,56 @@ package sql_test
 
 import (
 	"database/sql"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	tdbsql "treedb.dev/sql"
 )
+
+func copyDirTreeForSQLCrashTest(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		base := d.Name()
+		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".lock") {
+			return nil
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			return err
+		}
+		return out.Close()
+	})
+	if err != nil {
+		t.Fatalf("copy SQL crash snapshot dir: %v", err)
+	}
+}
 
 func TestSQLTextIndexCommandWAL_AutocommitTxnAndCrashReplay(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed} {
@@ -75,7 +118,10 @@ func TestSQLTextIndexCommandWAL_AutocommitTxnAndCrashReplay(t *testing.T) {
 				t.Fatalf("DROP INDEX title_fts: %v", err)
 			}
 
-			// Close without Checkpoint() so reopen replays command_wal_v2.
+			// Snapshot the live uncheckpointed directory BEFORE owner.Close() (which
+			// runs a shutdown checkpoint) so reopen genuinely replays command_wal_v2.
+			crashDir := t.TempDir()
+			copyDirTreeForSQLCrashTest(t, dir, crashDir)
 			if err := db.Close(); err != nil {
 				t.Fatalf("db.Close: %v", err)
 			}
@@ -86,6 +132,7 @@ func TestSQLTextIndexCommandWAL_AutocommitTxnAndCrashReplay(t *testing.T) {
 				t.Fatalf("owner.Close: %v", err)
 			}
 
+			dir = crashDir
 			owner, mgr, db = openSQL()
 			defer func() {
 				if err := db.Close(); err != nil {

@@ -22,9 +22,9 @@ func runNativeTextCommandWALReplaySequence(t *testing.T, format DocumentFormat, 
 		return
 	}
 	dir := t.TempDir()
-	openStore := func(create bool) (*treedb.DB, *CollectionManager, *Collection) {
+	openStoreAt := func(storeDir string, create bool) (*treedb.DB, *CollectionManager, *Collection) {
 		t.Helper()
-		opts := treedb.OptionsForSemantic(profile, dir)
+		opts := treedb.OptionsForSemantic(profile, storeDir)
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
 		owner, err := treedb.Open(opts)
@@ -56,6 +56,9 @@ func runNativeTextCommandWALReplaySequence(t *testing.T, format DocumentFormat, 
 			t.Fatalf("OpenCollection: %v", err)
 		}
 		return owner, mgr, col
+	}
+	openStore := func(create bool) (*treedb.DB, *CollectionManager, *Collection) {
+		return openStoreAt(dir, create)
 	}
 
 	encodeDoc := func(doc textCmdWALModelDoc) []byte {
@@ -159,6 +162,24 @@ func runNativeTextCommandWALReplaySequence(t *testing.T, format DocumentFormat, 
 	}
 	defer closeCurrent()
 
+	verifyCrashReplayIfUncheckpointed := func(hasPhysicalCheckpoint bool, phase string) {
+		t.Helper()
+		if hasPhysicalCheckpoint {
+			return
+		}
+		crashDir := t.TempDir()
+		copyDirTreeForCrashTest(t, dir, crashDir)
+		crashOwner, crashMgr, crashCol := openStoreAt(crashDir, false)
+		verifyModel(crashCol, phase+"-crash-wal-replay")
+		if err := crashMgr.Close(); err != nil {
+			t.Fatalf("%s crashMgr.Close: %v", phase, err)
+		}
+		if err := crashOwner.Close(); err != nil {
+			t.Fatalf("%s crashOwner.Close: %v", phase, err)
+		}
+	}
+
+	hasPhysicalCheckpoint := false
 	maxSteps := len(ops)
 	if maxSteps > 28 {
 		maxSteps = 28
@@ -223,17 +244,22 @@ func runNativeTextCommandWALReplaySequence(t *testing.T, format DocumentFormat, 
 			}
 			delete(modelIndexes, name)
 		case 5: // Optional Checkpoint
+			verifyCrashReplayIfUncheckpointed(hasPhysicalCheckpoint, fmt.Sprintf("step-%d-pre-ckpt", i))
 			if err := owner.Checkpoint(); err != nil {
 				t.Fatalf("step %d Checkpoint: %v", i, err)
 			}
-		case 6: // Uncheckpointed reopen (WAL replay)
+			hasPhysicalCheckpoint = true
+		case 6: // Crash-snapshot WAL replay (before first physical checkpoint) + reopen
+			verifyCrashReplayIfUncheckpointed(hasPhysicalCheckpoint, fmt.Sprintf("step-%d", i))
 			closeCurrent()
+			hasPhysicalCheckpoint = true
 			owner, mgr, col = openStore(false)
 			verifyModel(col, fmt.Sprintf("step-%d-reopen", i))
 		}
 	}
 
-	// Final uncheckpointed reopen verification.
+	// Final crash-snapshot WAL replay (if still uncheckpointed) + reopen verification.
+	verifyCrashReplayIfUncheckpointed(hasPhysicalCheckpoint, "final")
 	closeCurrent()
 	owner, mgr, col = openStore(false)
 	verifyModel(col, "final-reopen")

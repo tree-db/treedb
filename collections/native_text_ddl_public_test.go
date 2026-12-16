@@ -389,13 +389,16 @@ func TestNativeTextPublicDDLCommandWALGuard(t *testing.T) {
 			if _, err := c.DropTextIndex("content"); err != nil {
 				t.Fatalf("native DropTextIndex under %s: %v", profile, err)
 			}
+			crashDir := t.TempDir()
+			copyDirTreeForCrashTest(t, dir, crashDir)
 			if err := mgr.Close(); err != nil {
 				t.Fatal(err)
 			}
 			if err := owner.Close(); err != nil {
 				t.Fatal(err)
 			}
-			// Reopen without checkpointing and verify command_wal_v2 replay.
+			// Reopen the pre-close crash snapshot so command_wal_v2 replay actually runs.
+			dir = crashDir
 			owner, mgr, c = openNative(false)
 			defer func() {
 				if err := mgr.Close(); err != nil {
@@ -628,7 +631,10 @@ func TestNativeTextIndexCommandWAL_AutocommitTxnAndCrashReplay(t *testing.T) {
 					t.Fatalf("DropTextIndex fts_title: %v", err)
 				}
 
-				// Close WITHOUT calling Checkpoint() so reopen must replay command_wal_v2.
+				// Snapshot the live uncheckpointed directory BEFORE owner.Close() (which
+				// runs a shutdown checkpoint) so reopen genuinely replays command_wal_v2.
+				crashDir := t.TempDir()
+				copyDirTreeForCrashTest(t, dir, crashDir)
 				if err := manager.Close(); err != nil {
 					t.Fatalf("manager.Close: %v", err)
 				}
@@ -636,7 +642,8 @@ func TestNativeTextIndexCommandWAL_AutocommitTxnAndCrashReplay(t *testing.T) {
 					t.Fatalf("owner.Close: %v", err)
 				}
 
-				// Reopen and verify WAL replay restored fts_main, dropped fts_title, and preserved scalar index "tenant".
+				// Reopen the crash snapshot and verify WAL replay restored fts_main, dropped fts_title, and preserved scalar index "tenant".
+				dir = crashDir
 				owner, manager = openStore()
 				defer func() {
 					if err := manager.Close(); err != nil {

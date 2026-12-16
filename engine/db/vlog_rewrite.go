@@ -1297,17 +1297,105 @@ func cloneValueLogLiveBytesMap(src map[uint32]int64) map[uint32]int64 {
 	return dst
 }
 
-func (db *DB) storeCachedValueLogLiveBytes(key valueLogRewriteLiveBytesKey, liveByID map[uint32]int64) {
+func cloneValueLogReferencedSegmentsByRoot(src map[uint64]map[uint32]struct{}) map[uint64]map[uint32]struct{} {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[uint64]map[uint32]struct{}, len(src))
+	for rootID, segs := range src {
+		if len(segs) == 0 {
+			dst[rootID] = nil
+			continue
+		}
+		clonedSegs := make(map[uint32]struct{}, len(segs))
+		for id := range segs {
+			clonedSegs[id] = struct{}{}
+		}
+		dst[rootID] = clonedSegs
+	}
+	return dst
+}
+
+func (db *DB) loadCachedValueLogReferencedSegmentsByRoot(key valueLogRewriteLiveBytesKey) (map[uint64]map[uint32]struct{}, bool) {
+	if db == nil {
+		return nil, false
+	}
+	db.rewritePlanLiveBytesMu.RLock()
+	if db.rewritePlanLiveBytesCache.key != key || db.rewritePlanLiveBytesCache.segmentsByRoot == nil {
+		db.rewritePlanLiveBytesMu.RUnlock()
+		return nil, false
+	}
+	segmentsByRoot := db.rewritePlanLiveBytesCache.segmentsByRoot
+	db.rewritePlanLiveBytesMu.RUnlock()
+	return segmentsByRoot, true
+}
+
+func (db *DB) storeCachedValueLogLiveBytes(key valueLogRewriteLiveBytesKey, liveByID map[uint32]int64, segmentsByRoot map[uint64]map[uint32]struct{}) {
 	if db == nil {
 		return
 	}
 	cloned := cloneValueLogLiveBytesMap(liveByID)
+	clonedRoots := cloneValueLogReferencedSegmentsByRoot(segmentsByRoot)
 	db.rewritePlanLiveBytesMu.Lock()
 	db.rewritePlanLiveBytesCache = valueLogRewriteLiveBytesCache{
-		key:      key,
-		liveByID: cloned,
+		key:            key,
+		liveByID:       cloned,
+		segmentsByRoot: clonedRoots,
 	}
 	db.rewritePlanLiveBytesMu.Unlock()
+}
+
+func rootReferencesRewriteTarget(rootSegs map[uint32]struct{}, restrictSource, restrictSingleID bool, singleSourceID uint32, sourceIDs map[uint32]struct{}) bool {
+	if len(rootSegs) == 0 {
+		return false
+	}
+	if !restrictSource {
+		return true
+	}
+	if restrictSingleID {
+		_, ok := rootSegs[singleSourceID]
+		return ok
+	}
+	if len(rootSegs) <= len(sourceIDs) {
+		for id := range rootSegs {
+			if _, ok := sourceIDs[id]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	for id := range sourceIDs {
+		if _, ok := rootSegs[id]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+var valueLogRewriteScanRootHook struct {
+	mu sync.Mutex
+	fn func(rootID uint64)
+}
+
+func registerValueLogRewriteScanRootHook(hook func(rootID uint64)) func() {
+	valueLogRewriteScanRootHook.mu.Lock()
+	prev := valueLogRewriteScanRootHook.fn
+	valueLogRewriteScanRootHook.fn = hook
+	valueLogRewriteScanRootHook.mu.Unlock()
+	return func() {
+		valueLogRewriteScanRootHook.mu.Lock()
+		valueLogRewriteScanRootHook.fn = prev
+		valueLogRewriteScanRootHook.mu.Unlock()
+	}
+}
+
+func runValueLogRewriteScanRootHook(rootID uint64) {
+	valueLogRewriteScanRootHook.mu.Lock()
+	hook := valueLogRewriteScanRootHook.fn
+	valueLogRewriteScanRootHook.mu.Unlock()
+	if hook != nil {
+		hook(rootID)
+	}
 }
 
 func closeRewriteSnapshot(errp *error, snap *Snapshot) {
@@ -1352,7 +1440,7 @@ func (db *DB) estimateValueLogLiveBytesBySegment(ctx context.Context) (_ map[uin
 		}
 		liveByID := result.valueLogLiveBytesBySegment
 		if cacheable {
-			db.storeCachedValueLogLiveBytes(cacheKey, liveByID)
+			db.storeCachedValueLogLiveBytes(cacheKey, liveByID, result.valueLogReferencedSegmentsByRoot)
 		}
 		return liveByID, nil
 	}
@@ -2262,6 +2350,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		if root.rootID == 0 {
 			return nil
 		}
+		runValueLogRewriteScanRootHook(root.rootID)
 		it := tree.New(snap.idx.pager, &snap.reader, root.rootID).
 			IteratorWithOptions(nil, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
 		defer func() { _ = it.Close() }()
@@ -2360,9 +2449,19 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		return nil
 	}
+	var cachedSegmentsByRoot map[uint64]map[uint32]struct{}
+	if cacheKey, ok := rewritePlanLiveBytesKeyForState(snap.state); ok {
+		cachedSegmentsByRoot, _ = db.loadCachedValueLogReferencedSegmentsByRoot(cacheKey)
+	}
 	for i, root := range roots {
 		if stopScanning || canceledErr != nil {
 			break
+		}
+		if cachedSegmentsByRoot != nil {
+			if rootSegs, known := cachedSegmentsByRoot[root.rootID]; known &&
+				!rootReferencesRewriteTarget(rootSegs, restrictSource, restrictSingleID, singleSourceID, sourceIDs) {
+				continue
+			}
 		}
 		if err := scanRoot(root, collectionStates[i]); err != nil {
 			closeRewriteSnapshot(&err, snap)

@@ -30,10 +30,11 @@ type compactStorageAuditCounters = CompactStorageAuditStats
 // The original session retains only non-count audit evidence. Admitted count
 // backing moves into the tracker at revalidation, never into a second cache.
 type compactStorageAuditCachedRaw struct {
-	valueLogReferencedSegments map[uint32]struct{}
-	valueLogLiveBytesBySegment map[uint32]int64
-	leafGenerationLive         leafGenerationLiveScanStats
-	counters                   compactStorageAuditCounters
+	valueLogReferencedSegments       map[uint32]struct{}
+	valueLogReferencedSegmentsByRoot map[uint64]map[uint32]struct{}
+	valueLogLiveBytesBySegment       map[uint32]int64
+	leafGenerationLive               leafGenerationLiveScanStats
+	counters                         compactStorageAuditCounters
 }
 type compactStorageAuditRaw struct {
 	countRecords valueLogRefCounts
@@ -482,10 +483,11 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 	raw := compactStorageAuditRaw{
 		countRecords: result.countRecords.take(),
 		compactStorageAuditCachedRaw: compactStorageAuditCachedRaw{
-			valueLogReferencedSegments: result.valueLogReferencedSegments,
-			valueLogLiveBytesBySegment: result.valueLogLiveBytesBySegment,
-			leafGenerationLive:         result.leafGenerationLive,
-			counters:                   result.counters,
+			valueLogReferencedSegments:       result.valueLogReferencedSegments,
+			valueLogReferencedSegmentsByRoot: result.valueLogReferencedSegmentsByRoot,
+			valueLogLiveBytesBySegment:       result.valueLogLiveBytesBySegment,
+			leafGenerationLive:               result.leafGenerationLive,
+			counters:                         result.counters,
 		},
 	}
 	if err == nil {
@@ -594,6 +596,11 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 		}
 		if valid {
 			raw.countRecords.close()
+			if raw.valueLogLiveBytesBySegment != nil && in.snap != nil && in.snap.state != nil {
+				if cacheKey, ok := rewritePlanLiveBytesKeyForState(in.snap.state); ok {
+					db.storeCachedValueLogLiveBytes(cacheKey, raw.valueLogLiveBytesBySegment, raw.valueLogReferencedSegmentsByRoot)
+				}
+			}
 			if session != nil {
 				session.valid = true
 				session.key = in.key

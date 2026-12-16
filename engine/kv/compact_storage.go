@@ -247,7 +247,7 @@ func (db *DB) applyCachedCompactStorageOptions(ctx context.Context, opts *Compac
 		return nil
 	}
 	if checkpoint {
-		if err := db.checkpointContext(ctx); err != nil {
+		if err := db.checkpointContextNoAutoVacuum(ctx); err != nil {
 			return err
 		}
 	}

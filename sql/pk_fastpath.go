@@ -603,15 +603,15 @@ func runPKFastExec(
 	}
 	nCols := len(exec.shape.colNames)
 	var projStack [16]collections.ProjectedScalar
-	var valStack [16]query.Value
+	// emit can retain its argument until it returns. The compiler moves
+	// the entire value buffer to the heap, even for a one-column SELECT.
+	// Allocate only the projected width and reuse it across the scan.
+	vals := make([]query.Value, nCols)
 	var projected []collections.ProjectedScalar
-	var vals []query.Value
 	if nCols <= len(projStack) {
 		projected = projStack[:nCols]
-		vals = valStack[:nCols]
 	} else {
 		projected = make([]collections.ProjectedScalar, nCols)
-		vals = make([]query.Value, nCols)
 	}
 
 	if exec.isPointEq {

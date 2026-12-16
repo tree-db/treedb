@@ -57,6 +57,7 @@ jobs:
           go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset smoke
           go test -trimpath -short -count=1 ./internal/crc
           go test -trimpath -short -count=1 ./internal/rootpublication ./internal/powerlossoracle ./internal/proofs/...
+          go test -trimpath -short -count=1 ./engine/kv -run '^TestBgStorageMaintainLean'
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
@@ -186,6 +187,7 @@ jobs:
           export TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle"
           go test -trimpath -race -count=1 -v ./internal/proofs/...
           go test -trimpath -race -count=1 -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
+          go test -trimpath -race -count=1 -v ./engine/kv -run '^TestBgStorageMaintainLean'
           go test -trimpath -race -count=1 -v ./internal/rootpublication
           go test -trimpath -race -count=1 -v ./internal/pager -run '^TestSwizzleLean'
           go test -trimpath -race -count=1 -v ./internal/tree -run '^TestSwizzleLean'

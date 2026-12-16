@@ -37,6 +37,7 @@ func BenchmarkPGWire_Secondary(b *testing.B) {
 			{"Payload", "SELECT id, bucket, payload FROM bench WHERE bucket = $1 AND id >= $2 AND id < $3 ORDER BY id", 3, 2, true},
 			{"PointGuard", "SELECT id, bucket, payload FROM bench WHERE id = $1", 1, 1, true},
 			{"RangeGuard", "SELECT id, bucket, payload FROM bench WHERE id >= $1 AND id < $2 ORDER BY id", 2, 8, true},
+			{"Range128", "SELECT id, bucket, payload FROM bench WHERE id >= $1 AND id < $2 ORDER BY id", 2, 128, true},
 		} {
 			for _, clients := range []int{1, 4} {
 				name := fmt.Sprintf("%s/%s/Clients%d", transport, workload.name, clients)
@@ -49,7 +50,7 @@ func BenchmarkPGWire_Secondary(b *testing.B) {
 							queries[i] = prepareEmbeddedSecondaryBench(b, db, workload.sql, workload.rows, workload.hasPayload)
 						}
 					}
-					runSecondaryBench(b, workload.arity, queries)
+					runSecondaryBench(b, workload.arity, workload.rows, queries)
 				})
 			}
 		}
@@ -103,7 +104,7 @@ type secondaryBenchRequest struct {
 	wire [][]byte
 }
 
-func runSecondaryBench(b *testing.B, arity int, queries []func(secondaryBenchRequest) error) {
+func runSecondaryBench(b *testing.B, arity, width int, queries []func(secondaryBenchRequest) error) {
 	b.Helper()
 	requests := make([][]secondaryBenchRequest, len(queries))
 	for client, query := range queries {
@@ -115,7 +116,7 @@ func runSecondaryBench(b *testing.B, arity int, queries []func(secondaryBenchReq
 			args := []int64{k}
 			switch arity {
 			case 2:
-				args = []int64{k, k + 8}
+				args = []int64{k, k + int64(width)}
 			case 3:
 				args = []int64{k % 128, k, k + 256}
 			}
@@ -181,6 +182,9 @@ func prepareSecondaryWireBench(b *testing.B, addr, sql string, arity, wantRows i
 	expectMsg(b, c, respParseComplete)
 	expectReady(b, c, 'I')
 
+	// Use the same bounded frame reader in both arms. readMsg allocates
+	// a header and a payload per row, dominating profiles for long ranges.
+	reader := wireConn{r: c.r, maxFrameBytes: DefaultMaxFrameBytes}
 	formats := []int16{FormatBinary}
 	return func(req secondaryBenchRequest) error {
 		c.writeBind("", "bench", formats, req.wire, formats)
@@ -196,7 +200,7 @@ func prepareSecondaryWireBench(b *testing.B, addr, sql string, arity, wantRows i
 			case wantRows + 1:
 				want = respReadyForQuery
 			}
-			typ, payload, err := c.readMsg()
+			typ, payload, err := reader.readMessage()
 			if err != nil {
 				return err
 			}

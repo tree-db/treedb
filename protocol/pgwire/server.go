@@ -3511,7 +3511,11 @@ func (c *connHandler) describeViewCols(name string, seenViews map[string]bool, v
 	}
 	nextSeen[name] = true
 
-	child := populateViewDescription{hasPopulate: tdbsql.UsesPGPopulateRecord(viewSel)}
+	child := populateViewDescription{
+		hasPopulate: tdbsql.UsesPGPopulateRecord(viewSel),
+		// A prepared result can outlive the populate source in an inner view.
+		recheck: views != nil && views.recheck,
+	}
 	cols := c.describeSelectASTWithContext(viewSel, nil, true, nil, nextSeen, &child)
 	if views != nil && child.hasPopulate {
 		views.hasPopulate = true
@@ -3756,7 +3760,9 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			if id, ok := item.Expr.(*tdbsql.IdentExpr); ok {
 				var declaredName string
 				oid, declaredName = scope.lookupIdent(id)
-				populate = declaredName != ""
+				// As in SQL projection, an explicit alias keeps the type
+				// but uses ordinary identifier lookup in the outer query.
+				populate = name == "" && declaredName != ""
 				if name == "" {
 					name = declaredName
 				}

@@ -1211,6 +1211,9 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 			} else {
 				name = defaultExprName(c.Expr, fmt.Sprintf("col%d", i))
 			}
+		} else {
+			// An alias is a new projection label, not a declared record field.
+			info.populate = false
 		}
 		info.name = name
 		out = append(out, info)

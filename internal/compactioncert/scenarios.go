@@ -14,6 +14,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
 )
 
@@ -86,13 +87,18 @@ func AllScenarios() []ScenarioSpec {
 	}
 }
 
-// ScenariosForSubset returns the ordered ScenarioSpecs for "smoke" or "all".
+// SelectCases returns the ordered ScenarioSpecs for "smoke", "all", or "soak".
+func SelectCases(subset string) ([]ScenarioSpec, error) {
+	return ScenariosForSubset(subset)
+}
+
+// ScenariosForSubset returns the ordered ScenarioSpecs for "smoke", "all", or "soak".
 func ScenariosForSubset(subset string) ([]ScenarioSpec, error) {
 	all := AllScenarios()
 	switch strings.TrimSpace(strings.ToLower(subset)) {
-	case "", "all":
+	case "", SubsetAll:
 		return all, nil
-	case "smoke":
+	case SubsetSmoke:
 		var out []ScenarioSpec
 		for _, spec := range all {
 			if spec.Smoke {
@@ -100,8 +106,10 @@ func ScenariosForSubset(subset string) ([]ScenarioSpec, error) {
 			}
 		}
 		return out, nil
+	case SubsetSoak:
+		return SoakScenarios(), nil
 	default:
-		return nil, fmt.Errorf("%w: %q (want \"smoke\" or \"all\")", ErrInvalidSubset, subset)
+		return nil, fmt.Errorf("%w: %q (want %q, %q, or %q)", ErrInvalidSubset, subset, SubsetSmoke, SubsetAll, SubsetSoak)
 	}
 }
 
@@ -191,6 +199,10 @@ func runScenario(ctx context.Context, spec ScenarioSpec, dir string) CaseResult 
 		runErr = runCollectionsScenario(ctx, spec, dir, false, 2, 0x53, &res)
 	case CaseCollectionsMultiRootEncryptedContinu:
 		runErr = runCollectionsScenario(ctx, spec, dir, true, 2, 0x71, &res)
+	case CaseSoakAgedPlain200Gen:
+		runErr = runSoakScenario(ctx, spec, dir, false, 3, 0x91, &res)
+	case CaseSoakAgedEncrypted200Gen:
+		runErr = runSoakScenario(ctx, spec, dir, true, 3, 0xb5, &res)
 	default:
 		runErr = fmt.Errorf("unknown scenario id %q", spec.ID)
 	}
@@ -199,6 +211,11 @@ func runScenario(ctx context.Context, spec ScenarioSpec, dir string) CaseResult 
 	}
 
 	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if int64(ms.HeapAlloc) > res.PeakHeapAllocBytes {
+		res.PeakHeapAllocBytes = int64(ms.HeapAlloc)
+	}
 	procAfter, snapErr := captureProcSnapshot()
 	if snapErr != nil {
 		if res.Error == "" {
@@ -208,6 +225,35 @@ func runScenario(ctx context.Context, spec ScenarioSpec, dir string) CaseResult 
 		res.ProcMetricsAvailable = true
 		res.VMADelta = procAfter.VMACount - procBefore.VMACount
 		res.FDDelta = procAfter.FDCount - procBefore.FDCount
+		if procBefore.VMACount > res.PeakVMACount {
+			res.PeakVMACount = procBefore.VMACount
+		}
+		if procAfter.VMACount > res.PeakVMACount {
+			res.PeakVMACount = procAfter.VMACount
+		}
+		if procBefore.FDCount > res.PeakFDCount {
+			res.PeakFDCount = procBefore.FDCount
+		}
+		if procAfter.FDCount > res.PeakFDCount {
+			res.PeakFDCount = procAfter.FDCount
+		}
+		if procBefore.RSSBytes > res.PeakRSSBytes {
+			res.PeakRSSBytes = procBefore.RSSBytes
+		}
+		if procAfter.RSSBytes > res.PeakRSSBytes {
+			res.PeakRSSBytes = procAfter.RSSBytes
+		}
+		if procBefore.IOAvailable && procAfter.IOAvailable {
+			res.IOMetricsAvailable = true
+			readDelta := procAfter.IOReadBytes - procBefore.IOReadBytes
+			if readDelta < 0 {
+				readDelta = 0
+			}
+			res.IOReadBytes = readDelta
+			if res.TotalBytesWritten > 0 {
+				res.ReadAmpRatio = roundRatio(readDelta, res.TotalBytesWritten)
+			}
+		}
 	}
 
 	res.DurationMS = time.Since(start).Milliseconds()
@@ -333,23 +379,8 @@ func runKVCachedScenario(ctx context.Context, spec ScenarioSpec, dir string, res
 	return verifyKVIteratorParity(it, expected, res)
 }
 
-func runKVBackendScenario(ctx context.Context, spec ScenarioSpec, dir string, encrypted bool, keyID uint32, keySeed byte, res *CaseResult) error {
-	opts, err := scenarioOptions(dir, encrypted, keyID, keySeed, false, false)
-	if err != nil {
-		return err
-	}
-	backend, cleanup, statsFn, err := treedb.OpenBackendWithCachedLeafLogStats(opts)
-	if err != nil {
-		return fmt.Errorf("OpenBackendWithCachedLeafLogStats: %w", err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = cleanup()
-		}
-	}()
-
-	adapter := &backendBatchAdapter{
+func newBackendBatchAdapter(backend *treedbdb.DB, cleanup func() error, statsFn func() map[string]string) *backendBatchAdapter {
+	return &backendBatchAdapter{
 		apply: func(sets map[string][]byte, deletes []string) error {
 			b := backend.NewBatch()
 			if b == nil {
@@ -399,6 +430,25 @@ func runKVBackendScenario(ctx context.Context, spec ScenarioSpec, dir string, en
 		statsFn: statsFn,
 		closeFn: cleanup,
 	}
+}
+
+func runKVBackendScenario(ctx context.Context, spec ScenarioSpec, dir string, encrypted bool, keyID uint32, keySeed byte, res *CaseResult) error {
+	opts, err := scenarioOptions(dir, encrypted, keyID, keySeed, false, false)
+	if err != nil {
+		return err
+	}
+	backend, cleanup, statsFn, err := treedb.OpenBackendWithCachedLeafLogStats(opts)
+	if err != nil {
+		return fmt.Errorf("OpenBackendWithCachedLeafLogStats: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = cleanup()
+		}
+	}()
+
+	adapter := newBackendBatchAdapter(backend, cleanup, statsFn)
 
 	// Backend mode commits faster than background scan cadence (#318 regression guard).
 	cadence := 75 * time.Millisecond

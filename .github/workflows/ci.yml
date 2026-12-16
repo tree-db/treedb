@@ -179,7 +179,7 @@ jobs:
             lake-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/proofs/lean-toolchain', 'internal/proofs/lakefile.toml') }}-
       - name: Verify Lean 4 Proofs
         run: ./internal/proofs/verify.sh
-      - name: Verify Live Lean Differential Suites, Contracts & 13-Mutant Gate (-race)
+      - name: Verify Live Lean Differential Suites, Contracts & 14-Mutant Gate (-race)
         env:
           TREEDB_REQUIRE_LEAN_ORACLE: "1"
         run: |
@@ -234,6 +234,7 @@ jobs:
           go test -trimpath -race -count=1 ./engine/kv -run '^Test(BackgroundStorageCompaction|BgStorageMaintain|CompactStorage)'
           go test -trimpath -race -count=1 ./internal/valuelog -run '^Test(ValuelogBudget|SealedLazyMmap|ReadUnsafeToWithWindow|ManagerReadUnsafeAppendBatch|ReadUnsafeAppendBatch)'
           go test -trimpath -race -count=1 ./collections -run '^Test(CollectionsBudget|InspectTextV2RootContext_HonorsCancellation|CollectionManagerAutoRegistersStorageMaintenanceHook|HasActionableCollectionMaintenanceDebt|CollectionManager_E2E_OpenBackendWithCachedLeafLog)'
+          CGO_ENABLED=0 go run -trimpath ./internal/cmd/compaction_certify -subset smoke
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4

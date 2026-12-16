@@ -283,3 +283,146 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  compaction-liveness-and-soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+
+      - name: Continuous-Writer Compaction Certification (-subset all)
+        id: compaction_all
+        run: |
+          set -euo pipefail
+          umask 0022
+          rm -f /tmp/compaction-all.json /tmp/compaction-all.md
+          CGO_ENABLED=0 go run -trimpath ./internal/cmd/compaction_certify \
+            -subset all \
+            -summary-json /tmp/compaction-all.json \
+            -summary-md /tmp/compaction-all.md
+
+      - name: Compressed Aged-DB Soak (-subset soak, >=128 sealed leaf_vlog gens)
+        id: compaction_soak
+        run: |
+          set -euo pipefail
+          umask 0022
+          rm -f /tmp/compaction-soak.json /tmp/compaction-soak.md
+          CGO_ENABLED=0 go run -trimpath ./internal/cmd/compaction_certify \
+            -subset soak \
+            -summary-json /tmp/compaction-soak.json \
+            -summary-md /tmp/compaction-soak.md
+
+      - name: Publish Compaction Liveness & Scale Scorecard
+        if: always()
+        env:
+          COMPACTION_ALL_OUTCOME: ${{ steps.compaction_all.outcome }}
+          COMPACTION_SOAK_OUTCOME: ${{ steps.compaction_soak.outcome }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+
+          def badge(outcome: str) -> str:
+              if outcome == "success":
+                  return "PASS"
+              if outcome == "failure":
+                  return "FAILED"
+              return "SKIPPED (unavailable)"
+
+          def load_summary(path: str):
+              if not os.path.isfile(path):
+                  return None
+              with open(path, "r", encoding="utf-8") as fh:
+                  return json.load(fh)
+
+          def fmt_counts(summary):
+              if not summary:
+                  return "no summary"
+              return (
+                  f"{summary.get('cases_passed', 0)}/{summary.get('cases_total', 0)} passed, "
+                  f"{summary.get('cases_skipped', 0)} skipped, {summary.get('cases_failed', 0)} failed "
+                  f"({summary.get('duration_ms', 0)} ms)"
+              )
+
+          all_outcome = os.environ.get("COMPACTION_ALL_OUTCOME", "")
+          soak_outcome = os.environ.get("COMPACTION_SOAK_OUTCOME", "")
+          all_sum = load_summary("/tmp/compaction-all.json")
+          soak_sum = load_summary("/tmp/compaction-soak.json")
+
+          sha = os.environ.get("GITHUB_SHA", "unknown")
+          ref = os.environ.get("GITHUB_REF", "unknown")
+          event = os.environ.get("GITHUB_EVENT_NAME", "unknown")
+
+          print("# TreeDB Compaction Liveness & Scale Scorecard")
+          print()
+          print(f"- **Commit SHA:** `{sha}`")
+          print(f"- **Ref / Trigger:** `{ref}` (`{event}`)")
+          print()
+          print("| Compaction Gate | Status | Summary |")
+          print("| --- | --- | --- |")
+          print(f"| Continuous-Writer Certification (`-subset all`, 5 modes) | **{badge(all_outcome)}** | {fmt_counts(all_sum)} |")
+          print(f"| Compressed Aged-DB Soak (`-subset soak`, >=128 sealed leaf gens) | **{badge(soak_outcome)}** | {fmt_counts(soak_sum)} |")
+
+          for title, summary in (("All-Mode Certification Cases", all_sum), ("Aged-DB Soak Cases", soak_sum)):
+              if not summary or not summary.get("cases"):
+                  continue
+              print()
+              print(f"## {title}")
+              print()
+              print("| Case ID | Status | BG Compactions (During Writes) | Sealed Gens | Peak->Final Ratio | Leaf Files | Close (ms) | Peak VMA / FD (Delta) | Peak RSS (MiB) | Read-Amp | Duration (ms) |")
+              print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+              for c in summary["cases"]:
+                  gens = str(c.get("sealed_leaf_generations_produced", 0)) if c.get("sealed_leaf_generations_produced", 0) > 0 else "-"
+                  if c.get("proc_metrics_available"):
+                      proc = f"{c.get('peak_vma_count', 0)}/{c.get('peak_fd_count', 0)} ({c.get('vma_delta', 0):+d}/{c.get('fd_delta', 0):+d})"
+                  else:
+                      proc = "n/a"
+                  rss_b = c.get("peak_rss_bytes", 0)
+                  rss = f"{rss_b / (1024 * 1024):.1f}" if rss_b > 0 else "n/a"
+                  ra = f"{c.get('read_amp_ratio', 0.0):.2f}x" if c.get("io_metrics_available") else "n/a"
+                  print(
+                      f"| `{c.get('id', '')}` | `{c.get('status', '')}` | "
+                      f"{c.get('bg_compactions', 0)} ({c.get('bg_compactions_during_writes', 0)}) | {gens} | "
+                      f"{c.get('peak_bloat_ratio', 0.0):.2f}x -> {c.get('final_bloat_ratio', 0.0):.2f}x | "
+                      f"{c.get('peak_leaf_vlog_files', 0)} -> {c.get('final_leaf_vlog_files', 0)} | "
+                      f"{c.get('close_duration_ms', 0)} | {proc} | {rss} | {ra} | {c.get('duration_ms', 0)} |"
+                  )
+
+          for label, md_path in (("Continuous-Writer `-subset all` Markdown Summary", "/tmp/compaction-all.md"), ("Aged-DB `-subset soak` Markdown Summary", "/tmp/compaction-soak.md")):
+              if os.path.isfile(md_path):
+                  print()
+                  print(f"<details><summary>{label}</summary>")
+                  print()
+                  with open(md_path, "r", encoding="utf-8") as fh:
+                      print(fh.read().strip())
+                  print()
+                  print("</details>")
+          PY
+
+      - name: Cleanup Temporary Compaction Evidence
+        if: always()
+        run: rm -rf /tmp/compaction-*
+
+      - name: Save Go build cache (main only)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}

@@ -79,8 +79,8 @@ func resolveArrayToStringConstructor(array *ArrayExpr, lookup sqlColTypeLookup) 
 		out := *src
 		out.Elements = make([]Expr, len(src.Elements))
 		for i, expr := range src.Elements {
-			out.Elements[i] = expr
-			typ := arrayToStringElementType(expr, lookup)
+			prepared, typ := prepareArrayToStringElement(expr, lookup)
+			out.Elements[i] = prepared
 			if nested, ok := expr.(*ArrayExpr); ok {
 				if !nested.explicit {
 					var err error
@@ -179,6 +179,51 @@ func arrayNumericRank(typ string) int {
 	}
 }
 
+func prepareArrayToStringElement(expr Expr, lookup sqlColTypeLookup) (Expr, string) {
+	switch x := expr.(type) {
+	case *BinaryExpr:
+		if isComparisonBinaryOp(x.Op) {
+			return expr, "BOOL"
+		}
+		switch x.Op {
+		case query.OpAnd, query.OpOr,
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
+			query.OpTextSearchMatch, query.OpJSONBContains, query.OpJSONBContainedBy,
+			query.OpJSONBExists, query.OpJSONBExistsAny, query.OpJSONBExistsAll:
+			return expr, "BOOL"
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
+			left, leftType := prepareArrayToStringElement(x.Left, lookup)
+			right, rightType := prepareArrayToStringElement(x.Right, lookup)
+			leftRank, rightRank := arrayNumericRank(leftType), arrayNumericRank(rightType)
+			if leftRank < 1 || leftRank > 3 || rightRank < 1 || rightRank > 3 {
+				return expr, ""
+			}
+			resultType := leftType
+			if rightRank > leftRank {
+				resultType = rightType
+			}
+			// Check the operator's width before array elements are unified.
+			// TreeDB's ordinary integer arithmetic uses 64-bit values.
+			result := *x
+			result.Left, result.Right = left, right
+			return &CastExpr{Expr: &result, TargetType: resultType}, resultType
+		}
+	case *UnaryExpr:
+		switch x.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
+			return expr, "BOOL"
+		case query.OpNeg:
+			child, typ := prepareArrayToStringElement(x.Child, lookup)
+			if rank := arrayNumericRank(typ); rank >= 1 && rank <= 3 {
+				result := *x
+				result.Child = child
+				return &CastExpr{Expr: &result, TargetType: typ}, typ
+			}
+		}
+	}
+	return expr, arrayToStringElementType(expr, lookup)
+}
+
 func arrayToStringElementType(expr Expr, lookup sqlColTypeLookup) string {
 	switch x := expr.(type) {
 	case *LiteralExpr:
@@ -219,7 +264,7 @@ func arrayToStringElementType(expr Expr, lookup sqlColTypeLookup) string {
 		}
 	case *UnaryExpr:
 		return arrayToStringElementType(x.Child, lookup)
-	case *InExpr, *resolvedInSubqueryExpr, *resolvedExistsExpr:
+	case *InExpr, *BetweenExpr, *LikeExpr, *ExistsExpr, *InSubqueryExpr, *resolvedInSubqueryExpr, *resolvedExistsExpr:
 		return "BOOL"
 	}
 	return ""

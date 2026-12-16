@@ -253,3 +253,92 @@ func TestMmapAdmission_RemovedHandleCannotPublish(t *testing.T) {
 		t.Fatal("replaced handle published or changed budget-denial state")
 	}
 }
+
+func TestSealedLazyMmapEvictReAdmitReusesMappingNoVMALeak(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported")
+	}
+	withMappedSealedBudget(t, 1)
+	withMappedSealedBytesBudget(t, 1<<30)
+
+	a, pa, wa := openMmapAdmissionFixture(t, 0, 1)
+	b, pb, wb := openMmapAdmissionFixture(t, 0, 2)
+	c, pc, wc := openMmapAdmissionFixture(t, 0, 3)
+	m, managed := manageMmapAdmissionFixtures(t, a, b, c)
+	a, b, c = managed[0], managed[1], managed[2]
+
+	rows := []struct {
+		f    *File
+		p    page.ValuePtr
+		want []byte
+	}{
+		{a, pa, wa},
+		{b, pb, wb},
+		{c, pc, wc},
+	}
+	for round := 0; round < 20; round++ {
+		for _, row := range rows {
+			got, err := row.f.ReadAppend(row.p, true, nil)
+			if err != nil || !bytes.Equal(got, row.want) {
+				t.Fatalf("round %d file %d read failed: err=%v match=%v", round, row.f.ID, err, bytes.Equal(got, row.want))
+			}
+		}
+	}
+
+	activeCount := 0
+	for _, row := range rows {
+		if got := row.f.remapCount.Load(); got != 1 {
+			t.Fatalf("file %d remapCount=%d, want 1 (re-admission must reuse retired sealed mapping without new mmap)", row.f.ID, got)
+		}
+		data, _ := row.f.mmapData.Load().([]byte)
+		dead := row.f.deadMappingsCount.Load()
+		if len(data) > 0 {
+			activeCount++
+			if dead != 0 {
+				t.Fatalf("active file %d deadMappingsCount=%d, want 0", row.f.ID, dead)
+			}
+		} else if dead != 1 {
+			t.Fatalf("evicted file %d deadMappingsCount=%d, want 1", row.f.ID, dead)
+		}
+	}
+	if activeCount != 1 {
+		t.Fatalf("active sealed mappings=%d, want 1", activeCount)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("manager close: %v", err)
+	}
+	for _, row := range rows {
+		if dead := row.f.deadMappingsCount.Load(); dead != 0 {
+			t.Fatalf("file %d deadMappingsCount after close=%d, want 0", row.f.ID, dead)
+		}
+	}
+}
+
+func TestReadUnsafeToWithWindow_DoesNotThrashSealedLazyMmap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mmap unsupported")
+	}
+	withMappedSealedBudget(t, 8)
+	withMappedSealedBytesBudget(t, 1<<30)
+
+	f, ptr, want := openMmapAdmissionFixture(t, 0, 1)
+	m, managed := manageMmapAdmissionFixtures(t, f)
+	f = managed[0]
+	defer func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("manager close: %v", err)
+		}
+	}()
+
+	win := &ReadAheadWindow{}
+	got, _, err := f.ReadUnsafeToWithWindow(ptr, true, nil, win)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("ReadUnsafeToWithWindow: err=%v match=%v", err, bytes.Equal(got, want))
+	}
+	if data, _ := f.mmapData.Load().([]byte); len(data) != 0 {
+		t.Fatalf("ReadUnsafeToWithWindow unexpectedly mapped sealed file (len=%d)", len(data))
+	}
+	if got := f.remapCount.Load(); got != 0 {
+		t.Fatalf("ReadUnsafeToWithWindow remapCount=%d, want 0", got)
+	}
+}

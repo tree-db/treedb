@@ -1750,12 +1750,17 @@ type mgCompactionState struct {
 }
 
 type mgCompactionInput struct {
-	Autonomous           bool  `json:"autonomous"`
-	Backlog              int64 `json:"backlog"`
-	StaleAudit           bool  `json:"stale_audit"`
-	DebtExceedsThreshold bool  `json:"debt_exceeds_threshold"`
-	CompactDidWork       bool  `json:"compact_did_work"`
-	BackoffExpired       bool  `json:"backoff_expired"`
+	Autonomous             bool  `json:"autonomous"`
+	Backlog                int64 `json:"backlog"`
+	StaleAudit             bool  `json:"stale_audit"`
+	DebtExceedsThreshold   bool  `json:"debt_exceeds_threshold"`
+	ModerateDebt           bool  `json:"moderate_debt,omitempty"`
+	CompactDidWork         bool  `json:"compact_did_work"`
+	FallbackStaleErr       *bool `json:"fallback_stale_err,omitempty"`
+	BackoffExpired         bool  `json:"backoff_expired"`
+	BacklogDeferAgeExpired bool  `json:"backlog_defer_age_expired,omitempty"`
+	WriteResetBefore       bool  `json:"write_reset_before,omitempty"`
+	WriteResetDuring       bool  `json:"write_reset_during,omitempty"`
 }
 
 type mgCompactionTraceInput struct {
@@ -1823,8 +1828,18 @@ func mgEvalCompactionTrace(raw json.RawMessage, gateFallbackOnBacklog bool) (jso
 	st := in.Initial
 	steps := make([]mgCompactionStepObs, 0, len(in.Steps))
 
+	applyBackoff := func(writeResetDuring bool) {
+		if writeResetDuring {
+			st.BackoffLevel = 0
+			st.BackoffArmed = false
+		} else {
+			st.BackoffLevel++
+			st.BackoffArmed = true
+		}
+	}
+
 	for _, inp := range in.Steps {
-		if inp.Autonomous && st.BackoffArmed && !inp.BackoffExpired {
+		if inp.Autonomous && st.BackoffArmed && !inp.BackoffExpired && !inp.WriteResetBefore {
 			steps = append(steps, mgCompactionStepObs{
 				Action:            "backoff_skip",
 				DidWork:           false,
@@ -1837,7 +1852,10 @@ func mgEvalCompactionTrace(raw json.RawMessage, gateFallbackOnBacklog bool) (jso
 			})
 			continue
 		}
-		if inp.Autonomous && st.BackoffArmed && inp.BackoffExpired {
+		if inp.Autonomous && st.BackoffArmed && !inp.BackoffExpired && inp.WriteResetBefore {
+			st.BackoffLevel = 0
+			st.BackoffArmed = false
+		} else if st.BackoffArmed && inp.BackoffExpired {
 			st.BackoffArmed = false
 		}
 		if inp.Backlog > 0 {
@@ -1854,7 +1872,8 @@ func mgEvalCompactionTrace(raw json.RawMessage, gateFallbackOnBacklog bool) (jso
 				})
 				continue
 			}
-			if st.BacklogDeferCount < maxDefers {
+			ageBypass := st.BacklogDeferCount > 0 && inp.BacklogDeferAgeExpired
+			if st.BacklogDeferCount < maxDefers && !ageBypass {
 				st.BacklogDeferCount++
 				steps = append(steps, mgCompactionStepObs{
 					Action:            "backlog_defer",
@@ -1890,16 +1909,18 @@ func mgEvalCompactionTrace(raw json.RawMessage, gateFallbackOnBacklog bool) (jso
 					}
 					action = "fallback_compacted"
 					didWork = true
-				} else {
-					st = mgCompactionState{
-						Streak:            streakNext,
-						BackoffLevel:      st.BackoffLevel + 1,
-						BackoffArmed:      true,
-						BacklogDeferCount: 0,
-						CompactionsDone:   st.CompactionsDone,
-						LastErrSet:        streakNext >= 2,
-					}
+				} else if inp.FallbackStaleErr == nil || *inp.FallbackStaleErr {
+					st.Streak = streakNext
+					st.BacklogDeferCount = 0
+					st.LastErrSet = streakNext >= 2
+					applyBackoff(inp.WriteResetDuring)
 					action = "fallback_failed"
+				} else {
+					st.Streak = 0
+					st.BacklogDeferCount = 0
+					st.LastErrSet = false
+					applyBackoff(inp.WriteResetDuring)
+					action = "fallback_no_work"
 				}
 			case "surface_err":
 				st.Streak = streakNext
@@ -1910,7 +1931,7 @@ func mgEvalCompactionTrace(raw json.RawMessage, gateFallbackOnBacklog bool) (jso
 				st.LastErrSet = false
 				action = "suppress_transient"
 			}
-		case !inp.DebtExceedsThreshold:
+		case !inp.DebtExceedsThreshold && !inp.ModerateDebt:
 			st.Streak = 0
 			st.LastErrSet = false
 			if inp.Autonomous {
@@ -1919,6 +1940,10 @@ func mgEvalCompactionTrace(raw json.RawMessage, gateFallbackOnBacklog bool) (jso
 				st.BacklogDeferCount = 0
 			}
 			action = "converged_noop"
+		case inp.Autonomous && inp.ModerateDebt && !inp.DebtExceedsThreshold && inp.Backlog > 0:
+			st.BacklogDeferCount++
+			st.LastErrSet = false
+			action = "backlog_defer"
 		case inp.CompactDidWork:
 			st.Streak = 0
 			st.BacklogDeferCount = 0
@@ -1935,8 +1960,7 @@ func mgEvalCompactionTrace(raw json.RawMessage, gateFallbackOnBacklog bool) (jso
 			st.BacklogDeferCount = 0
 			st.LastErrSet = false
 			if inp.Autonomous {
-				st.BackoffLevel++
-				st.BackoffArmed = true
+				applyBackoff(inp.WriteResetDuring)
 			}
 			action = "no_progress"
 		}

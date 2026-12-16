@@ -4115,6 +4115,7 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 	db.acquireStateValueLogSetLocked(state)
 	userRoot := db.meta.UserRootPageID
 	systemRoot := db.meta.SystemRootPageID
+	systemEpoch := db.systemRootPublishEpoch.Load()
 	baseSeq := db.meta.CommitSeq
 	db.mu.RUnlock()
 	db.rootReuseMu.RUnlock()
@@ -4130,7 +4131,7 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 	systemOpts := systemRootOrderedPublishOptions(db)
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, systemOpts.outerLeavesInValueLog)
 	if trackValueLogRefDelta {
-		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, systemRoot, false, true, nil)
+		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, systemEpoch, systemRoot, false, true, nil)
 		if err != nil {
 			return err
 		}
@@ -4226,6 +4227,7 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	db.acquireStateValueLogSetLocked(state)
 	userRoot := db.meta.UserRootPageID
 	systemRoot := db.meta.SystemRootPageID
+	systemEpoch := db.systemRootPublishEpoch.Load()
 	baseSeq := db.meta.CommitSeq
 	db.mu.RUnlock()
 	db.rootReuseMu.RUnlock()
@@ -4272,7 +4274,7 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, rootOpts.outerLeavesInValueLog)
 	if trackValueLogRefDelta {
-		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, collectionRoot, false, false, target.descriptorAliases)
+		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, systemEpoch, collectionRoot, false, false, target.descriptorAliases)
 		if err != nil {
 			return err
 		}
@@ -4331,10 +4333,9 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 		}
 	}
 
-	encodedRoot := encodeCollectionRootDescriptorRootID(newCollectionRoot)
-	systemDelta := memtable.NewAppendOnlyWithEntryCapacity(len(target.descriptorAliases))
-	for _, aliasKey := range target.descriptorAliases {
-		systemDelta.Set(aliasKey, encodedRoot)
+	systemDelta, err := buildCollectionRootDescriptorUpdateDelta(idx, state, systemRoot, collectionRoot, newCollectionRoot, target.descriptorAliases)
+	if err != nil {
+		return freeTrackedOnErr(err)
 	}
 	systemDelta.Freeze()
 	systemIter := systemDelta.NewIterator(nil, nil)
@@ -4369,8 +4370,15 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}
 	vlogRefDelta = nil
 	db.finalizeCommitPostWork(post)
-	if trackValueLogRefDelta {
-		db.advanceCollectionDescriptorAliasIndex(idx.id, systemRoot, newSystemRoot, collectionRoot, newCollectionRoot, target.descriptorAliases)
+	if trackValueLogRefDelta && newSystemRoot != systemRoot {
+		db.mu.RLock()
+		curIdx := db.idx.Load()
+		curSysRoot := db.meta.SystemRootPageID
+		curSysEpoch := db.systemRootPublishEpoch.Load()
+		db.mu.RUnlock()
+		if curIdx == idx && curSysRoot == newSystemRoot && curSysEpoch == systemEpoch+1 {
+			db.advanceCollectionDescriptorAliasIndex(idx.id, systemRoot, systemEpoch, newSystemRoot, curSysEpoch, collectionRoot, newCollectionRoot, target.descriptorAliases)
+		}
 	}
 	target.rootID = newCollectionRoot
 	target.inspectedRootID = newCollectionRoot
@@ -4406,15 +4414,22 @@ func (db *DB) applyRewriteSwapsToRootLocked(idx *indexGen, state *DBState, rootI
 		releaseValueLogRefDelta(vlogRefDelta)
 		return rootID, nil, metrics, nil, nil, false, err
 	}
-	applyRes, err := rootZipper.ApplyWithOptions(rootID, b, zipper.ApplyOptions{})
+	applyRes, err := rootZipper.ApplyWithOptions(rootID, b, zipper.ApplyOptions{
+		CollectOldPointerRefs: vlogRefDelta != nil && opts.outerLeavesInValueLog,
+	})
 	if err != nil {
 		releaseValueLogRefDelta(vlogRefDelta)
 		return rootID, nil, metrics, nil, nil, false, err
 	}
 	if vlogRefDelta != nil && opts.outerLeavesInValueLog {
-		if err := recordRewriteAppliedRawLeafPositives(rootZipper, &applyRes, rootID, applyRes.RootID, vlogRefDelta); err != nil {
+		ok, err := recordRewriteAppliedRawLeafPositives(rootZipper, &applyRes, rootID, applyRes.RootID, vlogRefDelta)
+		if err != nil {
 			releaseValueLogRefDelta(vlogRefDelta)
 			return rootID, nil, metrics, nil, nil, false, err
+		}
+		if !ok {
+			releaseValueLogRefDelta(vlogRefDelta)
+			vlogRefDelta = nil
 		}
 	}
 	return applyRes.RootID, applyRes.PendingRetiredPages, applyRes.Metrics, touched, vlogRefDelta, true, nil
@@ -4432,22 +4447,73 @@ func (db *DB) prepareRewriteOuterLeafDependencyReuse(delta *valueLogRefDelta, ou
 	return addOuterLeafSegmentsToValueLogRefDelta(db.leafPageLog, delta)
 }
 
-func recordRewriteAppliedRawLeafPositives(z *zipper.Zipper, res *zipper.ApplyResult, oldRoot, newRoot uint64, delta *valueLogRefDelta) error {
+func recordRewriteAppliedRawLeafPositives(z *zipper.Zipper, res *zipper.ApplyResult, oldRoot, newRoot uint64, delta *valueLogRefDelta) (bool, error) {
 	if z == nil || res == nil || delta == nil {
-		return nil
+		return false, nil
 	}
-	_, err := z.RawLeafReferenceDelta(res, oldRoot, newRoot, func(fileID uint32, change int64) error {
+	return z.RawLeafReferenceDelta(res, oldRoot, newRoot, func(fileID uint32, change int64) error {
 		if change > 0 && fileID != 0 {
 			delta.addPositive(fileID, change)
 		}
 		return nil
 	})
-	return err
+}
+
+func buildCollectionRootDescriptorUpdateDelta(idx *indexGen, state *DBState, systemRoot, oldRootID, newRootID uint64, aliasKeys [][]byte) (*memtable.AppendOnly, error) {
+	encodedRoot := encodeCollectionRootDescriptorRootID(newRootID)
+	systemDelta := memtable.NewAppendOnlyWithEntryCapacity(len(aliasKeys))
+	var sysTree *tree.Tree
+	for i, aliasKey := range aliasKeys {
+		if len(aliasKey) == 0 {
+			continue
+		}
+		dup := false
+		for j := 0; j < i; j++ {
+			if bytes.Equal(aliasKeys[j], aliasKey) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if !bytes.HasPrefix(aliasKey, vacuumCollectionRootOverlayDescriptorPrefixBytes) {
+			systemDelta.Set(aliasKey, encodedRoot)
+			continue
+		}
+		if idx == nil || idx.pager == nil || state == nil || systemRoot == 0 {
+			return nil, fmt.Errorf("vlog-rewrite: missing system tree for overlay descriptor %q", string(aliasKey))
+		}
+		if sysTree == nil {
+			sysTree = tree.New(idx.pager, newValueReader(state.ValueLogSet), systemRoot)
+		}
+		val, err := sysTree.Get(aliasKey)
+		if err != nil {
+			return nil, fmt.Errorf("vlog-rewrite: read overlay descriptor %q: %w", string(aliasKey), err)
+		}
+		rootIDs, err := decodeCollectionRootDescriptorRootIDs(aliasKey, val, true)
+		if err != nil {
+			return nil, err
+		}
+		replaced := false
+		for idxPos, id := range rootIDs {
+			if id == oldRootID {
+				rootIDs[idxPos] = newRootID
+				replaced = true
+			}
+		}
+		if !replaced {
+			return nil, fmt.Errorf("vlog-rewrite: overlay descriptor %q no longer references root %d", string(aliasKey), oldRootID)
+		}
+		systemDelta.Set(aliasKey, encodeCollectionRootDescriptorRootIDs(rootIDs))
+	}
+	return systemDelta, nil
 }
 
 type collectionDescriptorAliasIndex struct {
 	indexID       uint64
 	systemRoot    uint64
+	publishEpoch  uint64
 	keysByRoot    map[uint64][][]byte
 	multiRootKeys map[string]struct{}
 }
@@ -4478,7 +4544,7 @@ func runValueLogRewriteAliasIndexBuildHook(systemRoot uint64) {
 	}
 }
 
-func buildCollectionDescriptorAliasIndex(indexID, systemRoot uint64, descriptors []vacuumCollectionRootDescriptor) *collectionDescriptorAliasIndex {
+func buildCollectionDescriptorAliasIndex(indexID, systemRoot, publishEpoch uint64, descriptors []vacuumCollectionRootDescriptor) *collectionDescriptorAliasIndex {
 	keysByRoot := make(map[uint64][][]byte, len(descriptors))
 	keyCounts := make(map[string]int, len(descriptors))
 	for _, descriptor := range descriptors {
@@ -4501,19 +4567,20 @@ func buildCollectionDescriptorAliasIndex(indexID, systemRoot uint64, descriptors
 	return &collectionDescriptorAliasIndex{
 		indexID:       indexID,
 		systemRoot:    systemRoot,
+		publishEpoch:  publishEpoch,
 		keysByRoot:    keysByRoot,
 		multiRootKeys: multiRootKeys,
 	}
 }
 
-func (db *DB) loadOrBuildCollectionDescriptorAliasIndex(idx *indexGen, state *DBState, systemRoot uint64) (*collectionDescriptorAliasIndex, error) {
+func (db *DB) loadOrBuildCollectionDescriptorAliasIndex(idx *indexGen, state *DBState, systemRoot, publishEpoch uint64) (*collectionDescriptorAliasIndex, error) {
 	if db == nil || idx == nil || idx.pager == nil || state == nil || systemRoot == 0 {
 		return nil, nil
 	}
 	db.rewritePlanLiveBytesMu.RLock()
 	cached := db.rewriteDescriptorAliasCache
 	db.rewritePlanLiveBytesMu.RUnlock()
-	if cached != nil && cached.indexID == idx.id && cached.systemRoot == systemRoot {
+	if cached != nil && cached.indexID == idx.id && cached.systemRoot == systemRoot && cached.publishEpoch == publishEpoch {
 		return cached, nil
 	}
 	runValueLogRewriteAliasIndexBuildHook(systemRoot)
@@ -4521,21 +4588,21 @@ func (db *DB) loadOrBuildCollectionDescriptorAliasIndex(idx *indexGen, state *DB
 	if err != nil {
 		return nil, err
 	}
-	built := buildCollectionDescriptorAliasIndex(idx.id, systemRoot, descriptors)
+	built := buildCollectionDescriptorAliasIndex(idx.id, systemRoot, publishEpoch, descriptors)
 	db.rewritePlanLiveBytesMu.Lock()
 	db.rewriteDescriptorAliasCache = built
 	db.rewritePlanLiveBytesMu.Unlock()
 	return built, nil
 }
 
-func (db *DB) advanceCollectionDescriptorAliasIndex(indexID, oldSystemRoot, newSystemRoot, oldRoot, newRoot uint64, movedAliases [][]byte) {
+func (db *DB) advanceCollectionDescriptorAliasIndex(indexID, oldSystemRoot, oldPublishEpoch, newSystemRoot, newPublishEpoch, oldRoot, newRoot uint64, movedAliases [][]byte) {
 	if db == nil || oldSystemRoot == 0 || newSystemRoot == 0 || oldRoot == 0 || newRoot == 0 || oldRoot == newRoot {
 		return
 	}
 	db.rewritePlanLiveBytesMu.Lock()
 	defer db.rewritePlanLiveBytesMu.Unlock()
 	cached := db.rewriteDescriptorAliasCache
-	if cached == nil || cached.indexID != indexID || cached.systemRoot != oldSystemRoot {
+	if cached == nil || cached.indexID != indexID || cached.systemRoot != oldSystemRoot || cached.publishEpoch != oldPublishEpoch {
 		return
 	}
 	nextKeysByRoot := make(map[uint64][][]byte, len(cached.keysByRoot))
@@ -4553,6 +4620,7 @@ func (db *DB) advanceCollectionDescriptorAliasIndex(indexID, oldSystemRoot, newS
 	db.rewriteDescriptorAliasCache = &collectionDescriptorAliasIndex{
 		indexID:       indexID,
 		systemRoot:    newSystemRoot,
+		publishEpoch:  newPublishEpoch,
 		keysByRoot:    nextKeysByRoot,
 		multiRootKeys: cached.multiRootKeys,
 	}
@@ -4561,9 +4629,9 @@ func (db *DB) advanceCollectionDescriptorAliasIndex(indexID, oldSystemRoot, newS
 // rewriteRootSharedWithOtherMaintenanceRoot reports whether targetRoot is
 // aliased by another maintenance root that will NOT move atomically with this
 // rewrite commit, or whether any covered collection descriptor is a multi-root
-// overlay descriptor whose replacement with a single root ID would drop other
-// roots. In either case, incremental vlogRefDelta tracking must fail closed.
-func (db *DB) rewriteRootSharedWithOtherMaintenanceRoot(idx *indexGen, state *DBState, userRoot, systemRoot, targetRoot uint64, isUserRoot, isSystemRoot bool, coveredAliases [][]byte) (bool, error) {
+// overlay descriptor. In either case, incremental vlogRefDelta tracking must
+// fail closed.
+func (db *DB) rewriteRootSharedWithOtherMaintenanceRoot(idx *indexGen, state *DBState, userRoot, systemRoot, systemEpoch, targetRoot uint64, isUserRoot, isSystemRoot bool, coveredAliases [][]byte) (bool, error) {
 	if targetRoot == 0 {
 		return false, nil
 	}
@@ -4579,7 +4647,7 @@ func (db *DB) rewriteRootSharedWithOtherMaintenanceRoot(idx *indexGen, state *DB
 	if systemRoot == 0 || idx == nil || idx.pager == nil || state == nil {
 		return false, nil
 	}
-	aliasIdx, err := db.loadOrBuildCollectionDescriptorAliasIndex(idx, state, systemRoot)
+	aliasIdx, err := db.loadOrBuildCollectionDescriptorAliasIndex(idx, state, systemRoot, systemEpoch)
 	if err != nil {
 		return false, err
 	}
@@ -4728,6 +4796,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 	db.mu.RLock()
 	rootID := db.meta.UserRootPageID
 	baseSysRoot := db.meta.SystemRootPageID
+	baseSysEpoch := db.systemRootPublishEpoch.Load()
 	baseSeq := db.meta.CommitSeq
 	baseLeafGenVersion := db.leafGenerationStateVersion
 	state := db.state.Load()
@@ -4760,7 +4829,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, db.indexOuterLeavesInValueLog)
 	if trackValueLogRefDelta {
-		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, baseSysRoot, rootID, true, false, nil)
+		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, baseSysRoot, baseSysEpoch, rootID, true, false, nil)
 		if err != nil {
 			return false, err
 		}
@@ -4783,7 +4852,9 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 	tracker := newAllocTracker(idx.allocator)
 	z := idx.zipper.CloneWithAllocator(tracker)
 	z.SetLeafPageReader(db.rewriteLeafPageReaderForState(state))
-	applyRes, err := z.ApplyWithOptions(rootID, b, zipper.ApplyOptions{})
+	applyRes, err := z.ApplyWithOptions(rootID, b, zipper.ApplyOptions{
+		CollectOldPointerRefs: trackValueLogRefDelta && db.indexOuterLeavesInValueLog,
+	})
 	if err != nil {
 		freeErr := tracker.FreeAll()
 		if freeErr != nil {
@@ -4802,12 +4873,17 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 		}
 	}()
 	if vlogRefDelta != nil && db.indexOuterLeavesInValueLog {
-		if err := recordRewriteAppliedRawLeafPositives(z, &applyRes, rootID, newRoot, vlogRefDelta); err != nil {
+		ok, err := recordRewriteAppliedRawLeafPositives(z, &applyRes, rootID, newRoot, vlogRefDelta)
+		if err != nil {
 			freeErr := tracker.FreeAll()
 			if freeErr != nil {
 				return false, errors.Join(err, freeErr)
 			}
 			return false, err
+		}
+		if !ok {
+			releaseValueLogRefDelta(vlogRefDelta)
+			vlogRefDelta = nil
 		}
 	}
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, db.indexOuterLeavesInValueLog); err != nil {
@@ -4926,6 +5002,7 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 	db.mu.RLock()
 	rootID := db.meta.UserRootPageID
 	sysRoot := db.meta.SystemRootPageID
+	sysEpoch := db.systemRootPublishEpoch.Load()
 	baseSeq := db.meta.CommitSeq
 	state := db.state.Load()
 	if state != nil {
@@ -4951,7 +5028,7 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, db.indexOuterLeavesInValueLog)
 	if trackValueLogRefDelta {
-		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, sysRoot, rootID, true, false, nil)
+		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, sysRoot, sysEpoch, rootID, true, false, nil)
 		if err != nil {
 			return err
 		}
@@ -4974,7 +5051,9 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 	tracker := newAllocTracker(idx.allocator)
 	z := idx.zipper.CloneWithAllocator(tracker)
 	z.SetLeafPageReader(db.rewriteLeafPageReaderForState(state))
-	applyRes, err := z.ApplyWithOptions(rootID, b, zipper.ApplyOptions{})
+	applyRes, err := z.ApplyWithOptions(rootID, b, zipper.ApplyOptions{
+		CollectOldPointerRefs: trackValueLogRefDelta && db.indexOuterLeavesInValueLog,
+	})
 	if err != nil {
 		if freeErr := tracker.FreeAll(); freeErr != nil {
 			return errors.Join(err, freeErr)
@@ -4992,11 +5071,16 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 		}
 	}()
 	if vlogRefDelta != nil && db.indexOuterLeavesInValueLog {
-		if err := recordRewriteAppliedRawLeafPositives(z, &applyRes, rootID, newRoot, vlogRefDelta); err != nil {
+		ok, err := recordRewriteAppliedRawLeafPositives(z, &applyRes, rootID, newRoot, vlogRefDelta)
+		if err != nil {
 			if freeErr := tracker.FreeAll(); freeErr != nil {
 				return errors.Join(err, freeErr)
 			}
 			return err
+		}
+		if !ok {
+			releaseValueLogRefDelta(vlogRefDelta)
+			vlogRefDelta = nil
 		}
 	}
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, db.indexOuterLeavesInValueLog); err != nil {

@@ -720,6 +720,31 @@ func appendQueryValueDataRowFramed(b []byte, vals []query.Value, cols []colDesc)
 			oid = cols[i].OID
 			format = cols[i].Format
 		}
+		// The binary integer path otherwise boxes each value into any.
+		// Write the known length and network byte order directly, using
+		// the same narrowing as appendEncodedBinary. Other OIDs and kinds
+		// retain the generic conversion and error path.
+		if format == FormatBinary && v.Kind == query.KindInt64 {
+			switch oid {
+			case OIDInt8:
+				b = binary.BigEndian.AppendUint32(b, 8)
+				b = binary.BigEndian.AppendUint64(b, uint64(v.I64))
+				continue
+			case OIDInt4:
+				b = binary.BigEndian.AppendUint32(b, 4)
+				b = binary.BigEndian.AppendUint32(b, uint32(v.I64))
+				continue
+			case OIDInt2:
+				b = binary.BigEndian.AppendUint32(b, 2)
+				b = binary.BigEndian.AppendUint16(b, uint16(v.I64))
+				continue
+			}
+		}
+		if v.Kind == query.KindString && (oid == OIDText || oid == OIDVarchar) {
+			b = binary.BigEndian.AppendUint32(b, uint32(len(v.Bytes)))
+			b = append(b, v.Bytes...)
+			continue
+		}
 		lenPos := len(b)
 		b = append(b, 0, 0, 0, 0)
 		startPos := len(b)

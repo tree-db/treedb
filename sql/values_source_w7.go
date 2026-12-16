@@ -314,6 +314,7 @@ func (ec *extendedExecCtx) evalWithCTEsForValues(ctes []*CTEDef, outer *outerSco
 				return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 			}
 			renamed := newMemTable(cte.Columns)
+			renamed.populateCols = mat.populateCols
 			if len(mat.asPGArrayCols) > 0 {
 				renamed.asPGArrayCols = append([]bool(nil), mat.asPGArrayCols...)
 			}
@@ -359,6 +360,8 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 
 	res := newMemTable(lhsTbl.columns)
 	res.databaseName = lhsTbl.databaseName
+	// Set operations inherit output names and folding rules from the left side.
+	res.populateCols = lhsTbl.populateCols
 	if len(lhsTbl.asPGArrayCols) > 0 {
 		res.asPGArrayCols = append([]bool(nil), lhsTbl.asPGArrayCols...)
 	}

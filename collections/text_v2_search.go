@@ -1171,6 +1171,11 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		scratch = scanner.scratch
+		scannerStorage = textV2PostingBlockEntryScanner{}
+		block = textV2PostingBlockValue{}
+		entryCur = textCursor{}
+		valBytes = nil
+		keyBytes = nil
 		it.Next()
 	}
 	if err := it.Error(); err != nil {
@@ -1505,8 +1510,29 @@ func newTextV2ANDBlockMaxTermState(snap *backenddb.Snapshot, catalog *collection
 	return state, nil
 }
 
+func (s *textV2ANDBlockMaxTermState) clearCurrentBlock() {
+	if s == nil {
+		return
+	}
+	s.block = textV2PostingBlockValue{}
+	s.entryCur = textCursor{}
+	s.hasBlock = false
+	s.checksumVerified = false
+	s.scanner = nil
+	s.scannerStorage = textV2PostingBlockEntryScanner{}
+	s.upperBound = 0
+	s.upperBoundTight = false
+	s.entries = s.entries[:0]
+	s.entryIdx = 0
+	s.decoded = false
+}
+
 func (s *textV2ANDBlockMaxTermState) close() error {
-	if s == nil || s.it == nil {
+	if s == nil {
+		return nil
+	}
+	s.clearCurrentBlock()
+	if s.it == nil {
 		return nil
 	}
 	return s.it.Close()
@@ -1516,16 +1542,7 @@ func (s *textV2ANDBlockMaxTermState) loadNextBlock(ctx *textV2SearchContext, fie
 	if s == nil || s.it == nil {
 		return errMalformedTextStorage("text-v2 AND block-max term state is nil")
 	}
-	s.block = textV2PostingBlockValue{}
-	s.entryCur = textCursor{}
-	s.hasBlock = false
-	s.checksumVerified = false
-	s.scanner = nil
-	s.upperBound = 0
-	s.upperBoundTight = false
-	s.entries = s.entries[:0]
-	s.entryIdx = 0
-	s.decoded = false
+	s.clearCurrentBlock()
 	for s.it.Valid() {
 		keyBytes := s.it.UnsafeKey()
 		if !bytes.HasPrefix(keyBytes, s.prefix) {
@@ -1581,6 +1598,7 @@ func (s *textV2ANDBlockMaxTermState) advanceBlock(ctx *textV2SearchContext, fiel
 	if s == nil || s.it == nil || s.exhausted {
 		return nil
 	}
+	s.clearCurrentBlock()
 	s.it.Next()
 	return s.loadNextBlock(ctx, fieldCount)
 }
@@ -2774,11 +2792,17 @@ func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
 		if allowSet != nil && scanner.ChecksumVerified() && !allowSet.intersects(scanner.block.Summary.FirstOrdinal, scanner.block.Summary.LastOrdinal) {
 			stats.TextPostingBlocksSkipped++
 			stats.TextScalarPostingBlocksSkipped++
+			scannerStorage = textV2PostingBlockEntryScanner{}
+			valBytes = nil
+			keyBytes = nil
 			it.Next()
 			continue
 		}
 		if candidateFilter != nil && scanner.ChecksumVerified() && !candidateFilter.intersects(scanner.block.Summary.FirstOrdinal, scanner.block.Summary.LastOrdinal) {
 			stats.TextPostingBlocksSkipped++
+			scannerStorage = textV2PostingBlockEntryScanner{}
+			valBytes = nil
+			keyBytes = nil
 			it.Next()
 			continue
 		}
@@ -2839,6 +2863,9 @@ func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
 			return false, err
 		}
 		scratch = scanner.scratch
+		scannerStorage = textV2PostingBlockEntryScanner{}
+		valBytes = nil
+		keyBytes = nil
 		it.Next()
 	}
 	if err := it.Error(); err != nil {

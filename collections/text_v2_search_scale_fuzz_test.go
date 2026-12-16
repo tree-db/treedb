@@ -525,3 +525,184 @@ func BenchmarkTextV2Search_10kDocs_1To5Terms(b *testing.B) {
 		})
 	}
 }
+
+func TestTextV2PointerBackedPostingBlocksReleaseScannerStorage(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.ValueLog.PointerThreshold = 1
+
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = owner.Close() })
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	meta := &CollectionMeta{
+		Name: "ptr_articles",
+		TextIndexes: []TextIndexDefinition{{
+			Name:           "fts",
+			Version:        TextIndexVersionV2,
+			Fields:         []TextIndexField{{Field: "title", Weight: 2}, {Field: "body", Weight: 1}},
+			Analyzer:       TextAnalyzerSimple,
+			StorePositions: true,
+		}},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("ptr_articles")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// 600 docs -> 5 consecutive pointer-backed posting blocks (128 postings/block).
+	// High-TF short docs in block 0 and block 4; low-TF padded docs in blocks 1..3
+	// so Block-Max decodes block 0, skips intermediate blocks, and decodes block 4.
+	const docCount = 600
+	filler := strings.Repeat("filler ", 80)
+	ids := make([][]byte, 0, docCount)
+	docs := make([][]byte, 0, docCount)
+	for i := 0; i < docCount; i++ {
+		id := fmt.Sprintf("doc-%06d", i)
+		var title, body string
+		if i < 20 || i >= 560 {
+			title = "alpha beta alpha beta alpha beta"
+			body = "alpha beta alpha beta alpha beta"
+		} else {
+			title = "misc"
+			body = filler + "alpha beta " + filler
+		}
+		ids = append(ids, []byte(id))
+		docs = append(docs, []byte(fmt.Sprintf(`{"title":%q,"body":%q}`, title, body)))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Direct state-machine assertion: decoding block 0 then advancing to block 1
+	// must clear scannerStorage so the previous pointer-backed block is not retained.
+	read, err := col.nativeJSON.Capture(col.name)
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	t.Cleanup(func() { _ = read.Close() })
+	catalog, err := newNativeTextCatalog(read, func(uint64) error { return nil })
+	if err != nil {
+		t.Fatalf("newNativeTextCatalog: %v", err)
+	}
+	idx, ok := findTextIndex(catalog.meta.TextIndexes, "fts")
+	if !ok {
+		t.Fatalf("missing fts index")
+	}
+	snap := read.capture.Snapshot()
+	searchCtx, err := newTextV2SearchContext(snap, catalog, idx, []string{"alpha"})
+	if err != nil {
+		t.Fatalf("newTextV2SearchContext: %v", err)
+	}
+	state, err := newTextV2ANDBlockMaxTermState(snap, catalog, searchCtx, "alpha", 2)
+	if err != nil {
+		t.Fatalf("newTextV2ANDBlockMaxTermState: %v", err)
+	}
+	t.Cleanup(func() { _ = state.close() })
+	var decodeStats TextSearchStats
+	if _, err := state.ensureDecoded(searchCtx, 2, 0, nil, &decodeStats); err != nil {
+		t.Fatalf("ensureDecoded(block 0): %v", err)
+	}
+	if state.scanner == nil || len(state.scannerStorage.cur.buf) == 0 {
+		t.Fatalf("expected decoded block 0 to populate scannerStorage.cur.buf")
+	}
+	if err := state.advanceBlock(searchCtx, 2); err != nil {
+		t.Fatalf("advanceBlock(0 -> 1): %v", err)
+	}
+	if state.exhausted || !state.hasBlock {
+		t.Fatalf("expected block 1 to be loaded")
+	}
+	if state.scanner != nil {
+		t.Fatalf("expected scanner=nil after advanceBlock")
+	}
+	if state.scannerStorage.cur.buf != nil || state.scannerStorage.block.Summary.MinDocumentID != nil || state.scannerStorage.block.Summary.MaxFieldTermFrequencies != nil {
+		t.Fatalf("expected scannerStorage buffers cleared after advanceBlock, got cur=%d minDocID=%d maxTF=%d",
+			len(state.scannerStorage.cur.buf),
+			len(state.scannerStorage.block.Summary.MinDocumentID),
+			len(state.scannerStorage.block.Summary.MaxFieldTermFrequencies),
+		)
+	}
+
+	// End-to-end pointer-backed OR, AND, and phrase searches with skipped blocks
+	// between decoded blocks must match oracle and stay under 1.5 MiB COW admission.
+	const maxServingBytes = uint64(1536 << 10) // 1.5 MiB
+	cases := []struct {
+		name string
+		opts TextSearchOptions
+	}{
+		{
+			name: "multi_term_or",
+			opts: TextSearchOptions{IndexName: "fts", Query: "alpha beta", Operator: TextSearchOperatorOR, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+		},
+		{
+			name: "multi_term_and",
+			opts: TextSearchOptions{IndexName: "fts", Query: "alpha beta", Operator: TextSearchOperatorAND, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+		},
+		{
+			name: "multi_term_phrase",
+			opts: TextSearchOptions{IndexName: "fts", Phrase: &TextSearchPhraseQuery{Query: "alpha beta"}, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qRead, err := col.nativeJSON.Capture(col.name)
+			if err != nil {
+				t.Fatalf("Capture: %v", err)
+			}
+			var peak uint64
+			admit := func(n uint64) error {
+				peak += n
+				return nil
+			}
+			qCatalog, err := newNativeTextCatalog(qRead, admit)
+			if err != nil {
+				_ = qRead.Close()
+				t.Fatalf("newNativeTextCatalog: %v", err)
+			}
+			got, err := col.searchNativeTextAtCatalog(tc.opts, textSearchResultScoreOnly, qRead, TextSearchResponse{}, qCatalog)
+			_ = qRead.Close()
+			if err != nil {
+				t.Fatalf("searchNativeTextAtCatalog: %v", err)
+			}
+			if got.Stats.TextPostingBlocksSkipped == 0 {
+				t.Fatalf("expected skipped posting blocks between decoded blocks, got stats=%+v", got.Stats)
+			}
+			if peak > maxServingBytes {
+				t.Fatalf("peak COW admission %d > %d", peak, maxServingBytes)
+			}
+
+			oracleOpts := tc.opts
+			oracleOpts.textV2DisableBlockMax = true
+			oracleOpts.CandidateLimit = 10000
+			oracleOpts.MaxPostingsScanned = 100000
+			want, err := col.SearchTextContext(context.Background(), oracleOpts)
+			if err != nil {
+				t.Fatalf("oracle SearchTextContext: %v", err)
+			}
+			if len(got.Results) != len(want.Results) {
+				t.Fatalf("len got=%d want=%d", len(got.Results), len(want.Results))
+			}
+			for i := range got.Results {
+				if string(got.Results[i].DocumentID) != string(want.Results[i].DocumentID) {
+					t.Fatalf("rank %d docID got=%s want=%s", i, got.Results[i].DocumentID, want.Results[i].DocumentID)
+				}
+			}
+		})
+	}
+}

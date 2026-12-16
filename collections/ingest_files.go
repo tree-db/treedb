@@ -1548,8 +1548,9 @@ type ingestWorkerState struct {
 	batchDeclaredSlabs    [][]columnDeclaredValue
 	batchDeclaredSlabCur  []columnDeclaredValue
 	batchDeclaredSlabOff  int
-	batchCompactBucket    *compactSortBucket
-	batchCompactPresorted bool
+	batchCompactBucket       *compactSortBucket
+	batchCompactBucketSchema uint64
+	batchCompactPresorted    bool
 	compactBatchScratch   compactBucketBatchScratch
 	declaredInterner      *columnDeclaredStringInterner
 
@@ -1580,6 +1581,7 @@ func (w *ingestWorkerState) cleanup() {
 	}
 	w.batchDeclaredRows = nil
 	w.batchCompactBucket = nil
+	w.batchCompactBucketSchema = 0
 	w.batchCompactPresorted = false
 	if w.declaredInterner != nil {
 		w.declaredInterner.release()
@@ -1594,7 +1596,7 @@ func (w *ingestWorkerState) pendingDocCount() int {
 	return len(w.ids)
 }
 
-func (w *ingestWorkerState) resetDocBatchMode() {
+func (w *ingestWorkerState) resetDocBatchModeFlags() {
 	w.batchTrustedJSON = false
 	w.batchHasDeclared = false
 	w.batchAllDeclared = false
@@ -1602,6 +1604,13 @@ func (w *ingestWorkerState) resetDocBatchMode() {
 	w.batchUseCompactBucket = false
 	w.batchDeclaredSchema = 0
 	w.batchDeclaredCfg = ColumnStoreConfig{}
+}
+
+func (w *ingestWorkerState) resetDocBatchMode() {
+	w.resetDocBatchModeFlags()
+	w.batchCompactBucket = nil
+	w.batchCompactBucketSchema = 0
+	w.batchCompactPresorted = false
 }
 
 func (w *ingestWorkerState) useStandaloneOwnedBufs() bool {
@@ -1695,6 +1704,11 @@ func (w *ingestWorkerState) ensureDocBatchModeWithCompact(
 		}
 	}
 	if w.pendingDocCount() == 0 {
+		if !useCompactBucket || (w.batchCompactBucket != nil && w.batchCompactBucketSchema != declaredSchema) {
+			w.batchCompactBucket = nil
+			w.batchCompactBucketSchema = 0
+			w.batchCompactPresorted = false
+		}
 		w.batchTrustedJSON = trustedJSON
 		w.batchHasDeclared = hasDeclared
 		w.batchAllDeclared = allDeclared
@@ -1711,41 +1725,75 @@ func (w *ingestWorkerState) appendCompactTSVRow(
 	plan *ingestTSVPlan,
 	fields []ingestTSVField,
 ) (parseErr error, err error) {
-	if w.batchCompactBucket == nil {
-		rowHint := w.opts.BatchSize
-		if rowHint <= 0 || rowHint > 4096 {
-			rowHint = 4096
-		}
-		w.batchCompactBucket = newCompactSortBucket(plan.declaredCfg.Columns, rowHint)
-		w.batchCompactPresorted = true
-	}
-	b := w.batchCompactBucket
-	wasEmpty := b.rows == 0
-	delta, decErr := w.decodeTSVIntoCompactBucket(plan, fields, b)
-	if decErr != nil {
-		if b.rows == 0 {
-			w.batchCompactBucket = nil
-			w.batchCompactPresorted = false
-			w.resetDocBatchMode()
-		}
-		return decErr, nil
-	}
-	needFlush := false
-	if w.budget != nil && delta > 0 {
-		if wasEmpty {
-			if err := w.budget.acquire(ctx, delta); err != nil {
-				return nil, err
+	for attempt := 0; attempt < 2; attempt++ {
+		if w.batchCompactBucket == nil || w.batchCompactBucketSchema != plan.declaredSchemaHash {
+			rowHint := w.opts.BatchSize
+			if rowHint <= 0 || rowHint > 4096 {
+				rowHint = 4096
 			}
-			w.heldBudgetBytes += delta
-		} else if w.budget.tryAcquire(delta) {
-			w.heldBudgetBytes += delta
-		} else {
-			needFlush = true
+			w.batchCompactBucket = newCompactSortBucket(plan.declaredCfg.Columns, rowHint)
+			w.batchCompactBucketSchema = plan.declaredSchemaHash
+			w.batchCompactPresorted = true
 		}
-	}
-	w.batchBytes += delta
-	if needFlush || b.rows >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
-		return nil, w.flush(ctx)
+		b := w.batchCompactBucket
+		wasEmpty := b.rows == 0
+		if wasEmpty {
+			w.batchCompactPresorted = true
+		}
+		prevRows := b.rows
+		prevIDArenaLen := len(b.idArena)
+		prevApproxBytes := b.approxBytes
+		prevPresorted := w.batchCompactPresorted
+		prevSeq := w.seq
+
+		delta, decErr := w.decodeTSVIntoCompactBucket(plan, fields, b)
+		if decErr != nil {
+			if b.rows == 0 {
+				// Retain the empty bucket for reuse on consecutive malformed rows
+				// in the same schema; switching modes or schemas clears it.
+				w.resetDocBatchModeFlags()
+			}
+			return decErr, nil
+		}
+		if w.budget != nil && delta > 0 {
+			if wasEmpty {
+				if acqErr := w.budget.acquire(ctx, delta); acqErr != nil {
+					compactBucketRollbackRow(b, prevRows, prevIDArenaLen)
+					b.approxBytes = prevApproxBytes
+					w.batchCompactPresorted = prevPresorted
+					w.seq = prevSeq
+					w.resetDocBatchModeFlags()
+					return nil, acqErr
+				}
+				w.heldBudgetBytes += delta
+			} else if w.budget.tryAcquire(delta) {
+				w.heldBudgetBytes += delta
+			} else {
+				// Roll back this uncharged row, flush the already-charged batch so
+				// we never block while holding budget bytes, then re-decode and
+				// charge this row in a fresh bucket.
+				compactBucketRollbackRow(b, prevRows, prevIDArenaLen)
+				b.approxBytes = prevApproxBytes
+				w.batchCompactPresorted = prevPresorted
+				w.seq = prevSeq
+				if flushErr := w.flush(ctx); flushErr != nil {
+					return nil, flushErr
+				}
+				w.batchTrustedJSON = true
+				w.batchHasDeclared = true
+				w.batchAllDeclared = plan.allProjectedDeclared
+				w.batchOmittedDocs = true
+				w.batchUseCompactBucket = true
+				w.batchDeclaredSchema = plan.declaredSchemaHash
+				w.batchDeclaredCfg = plan.declaredCfg
+				continue
+			}
+		}
+		w.batchBytes += delta
+		if b.rows >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+			return nil, w.flush(ctx)
+		}
+		return nil, nil
 	}
 	return nil, nil
 }

@@ -882,6 +882,200 @@ func TestIngestFiles_BulkColumnarErrorHandlingAndEligibility(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("OnErrorIgnoreReusesEmptyCompactBucket", func(t *testing.T) {
+		dir := t.TempDir()
+		d := openDurableCommandWALBulkTestDB(t, dir)
+		mgr := NewCollectionManager(d)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+		_, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "reuse_bucket",
+			Options: CollectionOptions{
+				DocumentFormat:               DocumentFormatJSON,
+				PrimaryLayout:                PrimaryLayoutColumnShredded,
+				DisableIndexedWriteMemtables: true,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:                 true,
+					OmitPrimaryKeyIndex:     true,
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					TypedColumnCompression:  TypedColumnCompressionMinLZ,
+					ProfileSupport:          ColumnStoreProfileDurableOnly,
+					Columns: []ColumnStoreColumn{
+						{Name: "s", Path: "s", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+						{Name: "n", Path: "n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("reuse_bucket")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		meta := col.currentMeta()
+		plan := buildIngestTSVPlan([]string{"s", "n"}, meta)
+		w := &ingestWorkerState{
+			col:                  col,
+			rowMetaSnapshot:      meta,
+			docFormat:            DocumentFormatJSON,
+			opts:                 IngestFilesOptions{Format: IngestFilesFormatTSV, OnError: IngestFilesOnErrorIgnore, BatchSize: 64, TargetBatchBytes: defaultIngestFilesTargetBatchBytes},
+			canPrebuildColumn:    true,
+			canBulkAtomicCommit:  true,
+			prebuildInnerWorkers: 1,
+			preparedIneligible:   new(atomic.Bool),
+		}
+		defer w.cleanup()
+
+		badFields := []ingestTSVField{{data: []byte("bad")}, {data: []byte("not_an_int")}}
+		if err := w.ensureDocBatchModeWithCompact(context.Background(), true, true, true, true, true, plan.declaredSchemaHash, plan.declaredCfg); err != nil {
+			t.Fatalf("ensureDocBatchModeWithCompact #1: %v", err)
+		}
+		if parseErr, err := w.appendCompactTSVRow(context.Background(), plan, badFields); parseErr == nil || err != nil {
+			t.Fatalf("row #1 got parseErr=%v err=%v want parseErr!=nil err==nil", parseErr, err)
+		}
+		firstBucket := w.batchCompactBucket
+		if firstBucket == nil || firstBucket.rows != 0 {
+			t.Fatalf("expected empty compact bucket retained after row-0 decode failure, got %v", firstBucket)
+		}
+		for i := 0; i < 8; i++ {
+			if err := w.ensureDocBatchModeWithCompact(context.Background(), true, true, true, true, true, plan.declaredSchemaHash, plan.declaredCfg); err != nil {
+				t.Fatalf("ensureDocBatchModeWithCompact #%d: %v", i+2, err)
+			}
+			if parseErr, err := w.appendCompactTSVRow(context.Background(), plan, badFields); parseErr == nil || err != nil {
+				t.Fatalf("row #%d got parseErr=%v err=%v", i+2, parseErr, err)
+			}
+			if w.batchCompactBucket != firstBucket {
+				t.Fatalf("consecutive malformed row #%d reallocated compact bucket", i+2)
+			}
+		}
+		// Switching to non-compact mode must clear the retained empty bucket.
+		if err := w.ensureDocBatchMode(context.Background(), true, true, false, false, plan.declaredSchemaHash, plan.declaredCfg); err != nil {
+			t.Fatalf("ensureDocBatchMode(non-compact): %v", err)
+		}
+		if w.batchCompactBucket != nil {
+			t.Fatalf("expected empty compact bucket cleared when switching to non-compact mode")
+		}
+	})
+}
+
+func TestIngestFiles_CompactBucketConstrainedBudgetCharging(t *testing.T) {
+	dir := t.TempDir()
+	d := openDurableCommandWALBulkTestDB(t, dir)
+	mgr := NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	_, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "tight_budget",
+		Options: CollectionOptions{
+			DocumentFormat:               DocumentFormatJSON,
+			PrimaryLayout:                PrimaryLayoutColumnShredded,
+			DisableIndexedWriteMemtables: true,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				TypedColumnCompression:  TypedColumnCompressionMinLZ,
+				ProfileSupport:          ColumnStoreProfileDurableOnly,
+				Columns: []ColumnStoreColumn{
+					{Name: "id_num", Path: "id_num", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "payload", Path: "payload", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tight_budget")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Build a TSV with normal rows interspersed with large distinct strings
+	// (~160 KiB each) exceeding a tight 128 KiB live byte budget, exercising
+	// both rollback+flush on tryAcquire failure (b.rows > 1) and blocking
+	// acquire on single oversized rows (b.rows == 1).
+	const (
+		numRows     = 40
+		largeStrLen = 160 << 10
+		budgetLimit = 128 << 10
+	)
+	expectedPayload := make([]string, numRows)
+	tsvPath := filepath.Join(t.TempDir(), "tight_budget.tsv")
+	var sb strings.Builder
+	sb.WriteString("id_num\tpayload\n")
+	for r := 0; r < numRows; r++ {
+		var p string
+		if r%7 == 3 || r == 0 {
+			prefix := fmt.Sprintf("BIG_%03d_", r)
+			p = prefix + strings.Repeat(string(byte('a'+(r%26))), largeStrLen-len(prefix))
+		} else {
+			p = fmt.Sprintf("small_%03d_%s", r, strings.Repeat("x", 1024))
+		}
+		expectedPayload[r] = p
+		fmt.Fprintf(&sb, "%d\t%s\n", r, p)
+	}
+	if err := os.WriteFile(tsvPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write tsv: %v", err)
+	}
+
+	prevOverride := ingestByteBudgetOverride.Swap(budgetLimit)
+	defer ingestByteBudgetOverride.Store(prevOverride)
+	ingestByteBudgetTestPeakBytes.Store(0)
+
+	res, err := col.IngestFiles(context.Background(), []string{tsvPath}, IngestFilesOptions{
+		Format:           IngestFilesFormatTSV,
+		OnError:          IngestFilesOnErrorStop,
+		Workers:          2,
+		BatchSize:        100,
+		TargetBatchBytes: 64 << 20, // High target so tight budget triggers rollbacks/flushes
+		TSVHasHeader:     true,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != numRows {
+		t.Fatalf("RowsInserted=%d want %d", res.RowsInserted, numRows)
+	}
+	peak := ingestByteBudgetTestPeakBytes.Load()
+	if peak < largeStrLen {
+		t.Fatalf("expected oversized compact row to be charged to ingest budget (peak=%d < largeStrLen=%d)", peak, largeStrLen)
+	}
+
+	var mu sync.Mutex
+	seen := make([]bool, numRows)
+	_, err = col.ScanProjectedColumnsParallel(context.Background(), []string{"id_num", "payload"}, ColumnarBatchScanOptions{Workers: 2}, func(_ int, batch *ProjectedColumnBatch) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for i := 0; i < batch.Rows; i++ {
+			r := int(batch.Columns[0].Int64s[i])
+			if r < 0 || r >= numRows || seen[r] {
+				return fmt.Errorf("bad/dup row %d", r)
+			}
+			seen[r] = true
+			if got := bulkTestProjectedStringAt(batch.Columns[1], i); got != expectedPayload[r] {
+				return fmt.Errorf("row %d payload len=%d want len=%d", r, len(got), len(expectedPayload[r]))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	for r, ok := range seen {
+		if !ok {
+			t.Fatalf("missing row %d", r)
+		}
+	}
 }
 
 type bulkTestMixedOwnerParquetRow struct {

@@ -1019,10 +1019,11 @@ func (db *DB) leafGenerationLiveStatsForSnapshotUncachedWithProtectedRoots(ctx c
 }
 
 type leafGenerationGroupedFrameInfo struct {
-	recordLen uint32
-	k         int
-	rawLen    uint32
-	offsets   []uint32
+	recordLen   uint32
+	expectedLen uint32
+	k           int
+	rawLen      uint32
+	offsets     []uint32
 }
 
 type leafGenerationGroupedFrameScanCache struct {
@@ -1129,7 +1130,39 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 	if info, ok := scan.groupedFrames.get(key); ok {
 		return info, true, nil
 	}
-	f := scan.snap.state.ValueLogSet.Files[vptr.FileID]
+	info, ok, err := db.decodeLeafGenerationGroupedFrameInfo(scan.snap, scan.lastFileState, ptr, recordLen, &scan.win, scan.headerPrefixBuf[:], nil)
+	if err != nil || !ok {
+		return info, ok, err
+	}
+	if info.k > 1 {
+		scan.groupedFrames.store(key, info)
+	}
+	return info, true, nil
+}
+
+// decodeLeafGenerationGroupedFrameInfo reads and validates the grouped-frame
+// header prefix for ptr. When win is non-nil, reads route through win.Bind so
+// sequential or payload-fused scans reuse the 128 KiB read-ahead slot; when win
+// is nil, reads issue a direct prefix-sized ReadAt to avoid 128 KiB read
+// amplification on sparse header-only lookups. When offsetsBuf has len >= k+1,
+// it is populated in place to avoid per-frame slice allocations.
+func (db *DB) decodeLeafGenerationGroupedFrameInfo(
+	snap *Snapshot,
+	fileState *leafGenerationScanFileState,
+	ptr page.LeafLogPtr,
+	recordLen uint32,
+	win *valuelog.ReadAheadWindow,
+	headerPrefixBuf []byte,
+	offsetsBuf []uint32,
+) (leafGenerationGroupedFrameInfo, bool, error) {
+	if snap == nil || snap.state == nil || snap.state.ValueLogSet == nil || ptr.Offset < 4 {
+		return leafGenerationGroupedFrameInfo{}, false, nil
+	}
+	if ptr.Offset > math.MaxInt64 {
+		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
+	}
+	vptr := ptr.ValuePtr()
+	f := snap.state.ValueLogSet.Files[vptr.FileID]
 	rd := leafGenerationSourceReaderAt(f)
 	if f == nil || rd == nil {
 		return leafGenerationGroupedFrameInfo{}, false, nil
@@ -1138,15 +1171,18 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 		return leafGenerationGroupedFrameInfo{}, false, err
 	}
 	start := int64(ptr.Offset - 4)
-	ra := scan.win.Bind(vptr.FileID, rd)
-	nRead, readErr := ra.ReadAt(scan.headerPrefixBuf[:], start)
+	ra := rd
+	if win != nil {
+		ra = win.Bind(vptr.FileID, rd)
+	}
+	nRead, readErr := ra.ReadAt(headerPrefixBuf, start)
 	if nRead < valuelog.HeaderSize {
 		if readErr != nil {
 			return leafGenerationGroupedFrameInfo{}, false, readErr
 		}
 		return leafGenerationGroupedFrameInfo{}, false, io.ErrUnexpectedEOF
 	}
-	header := scan.headerPrefixBuf[:valuelog.HeaderSize]
+	header := headerPrefixBuf[:valuelog.HeaderSize]
 	if header[4] != valuelog.Version {
 		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
 	}
@@ -1156,7 +1192,7 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
 	}
 	if recordLen == 0 {
-		file := scan.lastFileState
+		file := fileState
 		if file == nil || file.source != f {
 			file = &leafGenerationScanFileState{source: f}
 		}
@@ -1169,7 +1205,7 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 		physicalLen += 4
 	}
 	if header[5]&1 == 0 {
-		return leafGenerationGroupedFrameInfo{recordLen: physicalLen, k: 1}, true, nil
+		return leafGenerationGroupedFrameInfo{recordLen: physicalLen, expectedLen: expectedLen, k: 1}, true, nil
 	}
 	if valueLen < valuelog.FrameHeaderSize {
 		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
@@ -1180,7 +1216,7 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 		}
 		return leafGenerationGroupedFrameInfo{}, false, io.ErrUnexpectedEOF
 	}
-	prefix := scan.headerPrefixBuf[valuelog.HeaderSize:]
+	prefix := headerPrefixBuf[valuelog.HeaderSize:]
 	if prefix[0] != valuelog.FrameVersion {
 		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
 	}
@@ -1199,10 +1235,17 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 		return leafGenerationGroupedFrameInfo{}, false, io.ErrUnexpectedEOF
 	}
 
+	var offsets []uint32
+	if len(offsetsBuf) >= k+1 {
+		offsets = offsetsBuf[:k+1]
+	} else {
+		offsets = make([]uint32, k+1)
+	}
 	info := leafGenerationGroupedFrameInfo{
-		recordLen: physicalLen,
-		k:         k,
-		offsets:   make([]uint32, k+1),
+		recordLen:   physicalLen,
+		expectedLen: expectedLen,
+		k:           k,
+		offsets:     offsets,
 	}
 	ridOff := valuelog.FrameHeaderSize
 	for i := 0; i < k; i++ {
@@ -1223,7 +1266,6 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 		off += 4
 	}
 	info.rawLen = info.offsets[k]
-	scan.groupedFrames.store(key, info)
 	return info, true, nil
 }
 

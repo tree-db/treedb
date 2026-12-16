@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -291,7 +292,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	} else if !streamDirect {
 		leafMemo = make(map[uint64]leafGenerationSubtreeStats, 64)
 	}
-	const maxPendingOuterLeaves = 524288
+	// Batch up to 4M outer leaves (~96 MiB, lazily grown via append so small DBs
+	// allocate only their actual leaf count) before sorting by physical
+	// (FileID, Offset, SubIndex) order. This increases intra-file density 8x on
+	// multi-hundred-GiB databases so consecutive frames land inside the 128 KiB
+	// ReadAheadWindow instead of triggering per-leaf scattered preads.
+	const maxPendingOuterLeaves = 4 << 20
 	childStacks := make([][]uint64, 0, 8)
 	type pendingOuterLeaf struct {
 		pageID uint64
@@ -580,6 +586,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				return nil, err
 			}
 			if streamDirect {
+				if len(children) > 1 {
+					slices.Sort(children)
+				}
 				childStacks[depth] = children
 				for i := 0; i < len(children); i++ {
 					if _, err := walk(children[i], depth+1, valueLogProjection, recordLeafFiles); err != nil {
@@ -687,28 +696,16 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			})
 		}
 
-		if streamDirect && leafScan != nil {
-			for i, item := range pendingOuterLeaves {
-				if i&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				result.leafFrameProjections++
-				var visitErr error
-				result.leafGenerationLive.Generations, visitErr = db.scanLeafGenerationPtrTotals(leafScan, result.leafGenerationLive.Generations, item.ptr)
-				if visitErr != nil {
-					return visitErr
-				}
-			}
-		}
-		if !runValueLog {
+		computeLeafTotals := streamDirect && leafScan != nil
+		if !computeLeafTotals && !runValueLog {
 			return nil
 		}
 
 		// Process sorted pendingOuterLeaves in bounded waves (aligned on
 		// (FileID, Offset) frame boundaries) so worker scannedPtr buffers stay
 		// strictly bounded even on roots with tens of millions of pointers.
+		// When runValueLog is false (leaf-totals-only scan), workers accumulate
+		// zero value pointers so a single parallel fan-out processes all leaves.
 		const maxWaveLeaves = 65536
 		type chunkRange struct{ start, end int }
 		type scannedPtr struct {
@@ -716,12 +713,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			ptr    page.ValuePtr
 		}
 		type workerResult struct {
-			err               error
-			outerLeafRecords  int64
-			outerLeafBytes    int64
-			recordsScanned    int64
-			physicalBytesRead uint64
-			ptrs              []scannedPtr
+			err                  error
+			outerLeafRecords     int64
+			outerLeafBytes       int64
+			recordsScanned       int64
+			physicalBytesRead    uint64
+			leafFrameProjections uint64
+			leafTotals           leafGenerationSubtreeStats
+			ptrs                 []scannedPtr
 		}
 		readChecksum := snap.reader.ReadChecksumEnabled()
 		maxWorkers := runtime.GOMAXPROCS(0)
@@ -735,13 +734,138 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		processRange := func(r chunkRange) workerResult {
 			var wr workerResult
 			var win valuelog.ReadAheadWindow
-			scratch := make([]byte, 0, page.PageSize)
+			var scratch []byte
+			if runValueLog {
+				scratch = make([]byte, 0, page.PageSize)
+			}
 			var (
-				missItems []pendingOuterLeaf
-				missVPtrs []page.ValuePtr
-				missDst   [][]byte
-				missArena []byte
+				missItems       []pendingOuterLeaf
+				missVPtrs       []page.ValuePtr
+				missDst         [][]byte
+				missArena       []byte
+				lastFileID      uint32
+				lastFileValid   bool
+				lastFileState   leafGenerationScanFileState
+				headerPrefixBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
+				offsetsBuf      [valuelog.MaxFrameK + 1]uint32
 			)
+			resolveWorkerFileState := func(fileID uint32) (*leafGenerationScanFileState, error) {
+				if lastFileValid && lastFileID == fileID {
+					return &lastFileState, nil
+				}
+				src, ok := leafScan.fileStateByID[fileID]
+				if !ok || src == nil {
+					return nil, fmt.Errorf("leaf generation plan: missing generation for leaf file %d", fileID)
+				}
+				if src.source == nil {
+					return nil, fmt.Errorf("leaf generation plan: no retained leaf file %d: %w", fileID, valuelog.ErrFileNotFound)
+				}
+				lastFileID = fileID
+				lastFileState = *src // value copy so sealedExtent cache is worker-private
+				lastFileValid = true
+				return &lastFileState, nil
+			}
+			accumulateLeafRun := func(j, runEnd int) error {
+				first := pendingOuterLeaves[j]
+				fileState, err := resolveWorkerFileState(first.ptr.FileID)
+				if err != nil {
+					return err
+				}
+				if first.ptr.Offset < 4 || first.ptr.Offset > math.MaxInt64 {
+					return valuelog.ErrCorrupt
+				}
+				if wr.leafTotals == nil {
+					wr.leafTotals = make(leafGenerationSubtreeStats, 4)
+				}
+				if first.ptr.IsGrouped() {
+					// Choose whether to route header decode through the worker's
+					// 128 KiB ReadAheadWindow: always share &win when runValueLog
+					// is about to read the same frame payload immediately below,
+					// or when the next distinct frame in this chunk falls within
+					// the same 128 KiB window. Otherwise issue a direct <=3 KiB
+					// header ReadAt to avoid 32x read amplification on sparse runs.
+					var frameWin *valuelog.ReadAheadWindow
+					if runValueLog {
+						frameWin = &win
+					} else {
+						vptr := first.ptr.ValuePtr()
+						start := int64(first.ptr.Offset - 4)
+						if win.Contains(vptr.FileID, start, len(headerPrefixBuf)) {
+							frameWin = &win
+						} else if runEnd < r.end &&
+							pendingOuterLeaves[runEnd].ptr.FileID == first.ptr.FileID &&
+							pendingOuterLeaves[runEnd].ptr.Offset >= first.ptr.Offset &&
+							pendingOuterLeaves[runEnd].ptr.Offset-first.ptr.Offset <= uint64(valuelog.ReadAheadWindowSlotBytes-len(headerPrefixBuf)) {
+							frameWin = &win
+						}
+					}
+					firstRecLen := first.ptr.RecordLength()
+					frameInfo, grouped, err := db.decodeLeafGenerationGroupedFrameInfo(
+						snap, fileState, first.ptr, firstRecLen, frameWin, headerPrefixBuf[:], offsetsBuf[:],
+					)
+					if err != nil {
+						return err
+					}
+					totals := wr.leafTotals[fileState.genID]
+					for idx := j; idx < runEnd; idx++ {
+						ptr := pendingOuterLeaves[idx].ptr
+						wr.leafFrameProjections++
+						recLen := ptr.RecordLength()
+						if grouped {
+							if idx > j {
+								if recLen != 0 && recLen != frameInfo.expectedLen {
+									return valuelog.ErrCorrupt
+								}
+								if recLen == 0 && firstRecLen != 0 {
+									if err := fileState.checkRecordExtent(ptr.Offset, frameInfo.expectedLen); err != nil {
+										return err
+									}
+								}
+							}
+							liveBytes := frameInfo.recordLen
+							if contribution, ok := frameInfo.liveByteContribution(ptr.SubIndex); ok {
+								liveBytes = contribution
+							}
+							totals.LivePages++
+							totals.LiveBytes += int64(liveBytes)
+							continue
+						}
+						if recLen == 0 {
+							var lenErr error
+							recLen, lenErr = fileState.readRecordLength(ptr)
+							if lenErr != nil {
+								return lenErr
+							}
+						}
+						liveBytes := recLen
+						if liveBytes <= ^uint32(0)-4 {
+							liveBytes += 4
+						}
+						totals.LivePages++
+						totals.LiveBytes += int64(liveBytes)
+					}
+					wr.leafTotals[fileState.genID] = totals
+					return nil
+				}
+				wr.leafFrameProjections++
+				recLen := first.ptr.RecordLength()
+				if recLen == 0 {
+					var lenErr error
+					recLen, lenErr = fileState.readRecordLength(first.ptr)
+					if lenErr != nil {
+						return lenErr
+					}
+				}
+				liveBytes := recLen
+				if liveBytes <= ^uint32(0)-4 {
+					liveBytes += 4
+				}
+				totals := wr.leafTotals[fileState.genID]
+				totals.LivePages++
+				totals.LiveBytes += int64(liveBytes)
+				wr.leafTotals[fileState.genID] = totals
+				return nil
+			}
 			scanLeafBytes := func(item pendingOuterLeaf, data []byte, state tree.LeafLogPageReadState, lease tree.LeafLogPageViewLease) error {
 				if len(data) != page.PageSize {
 					return fmt.Errorf("maintenance reachability: invalid outer leaf size %d for file=%d offset=%d", len(data), item.ptr.FileID, item.ptr.Offset)
@@ -797,6 +921,16 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						pendingOuterLeaves[runEnd].ptr.Offset == first.ptr.Offset {
 						runEnd++
 					}
+				}
+				if computeLeafTotals {
+					if err := accumulateLeafRun(j, runEnd); err != nil {
+						wr.err = err
+						return wr
+					}
+				}
+				if !runValueLog {
+					j = runEnd
+					continue
 				}
 
 				if runEnd-j == 1 {
@@ -899,9 +1033,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 
 		nTotal := len(pendingOuterLeaves)
+		waveSize := maxWaveLeaves
+		if !runValueLog {
+			waveSize = nTotal
+		}
 		chunks := make([]chunkRange, 0, maxWorkers)
 		for waveStart := 0; waveStart < nTotal; {
-			waveEnd := waveStart + maxWaveLeaves
+			waveEnd := waveStart + waveSize
 			if waveEnd >= nTotal {
 				waveEnd = nTotal
 			} else {
@@ -964,6 +1102,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				result.outerLeafBytes += wr.outerLeafBytes
 				result.recordsScanned += wr.recordsScanned
 				result.counters.PhysicalBytesRead += wr.physicalBytesRead
+				result.leafFrameProjections += wr.leafFrameProjections
+				if len(wr.leafTotals) > 0 {
+					result.leafGenerationLive.Generations = mergeLeafGenerationTotals(result.leafGenerationLive.Generations, wr.leafTotals)
+				}
 				for _, sp := range wr.ptrs {
 					ptr := sp.ptr
 					result.valuePointerRecords++

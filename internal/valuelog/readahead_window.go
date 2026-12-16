@@ -5,6 +5,7 @@ import "io"
 const (
 	readAheadWindowSlots        = 24
 	readAheadWindowSlotBytes    = 128 << 10                                       // 128 KiB per slot
+	ReadAheadWindowSlotBytes    = readAheadWindowSlotBytes                        // 128 KiB per slot (exported for scan callers)
 	defaultReadAheadWindowBytes = readAheadWindowSlots * readAheadWindowSlotBytes // 3 MiB max total (grown lazily per used slot)
 )
 
@@ -79,6 +80,22 @@ func (w *ReadAheadWindow) Hits() uint64 {
 		return 0
 	}
 	return w.hits
+}
+
+// Contains reports whether [off, off+int64(length)) for fileID is currently
+// buffered in any slot of this window without issuing underlying I/O.
+func (w *ReadAheadWindow) Contains(fileID uint32, off int64, length int) bool {
+	if w == nil || off < 0 || length <= 0 || length > readAheadWindowSlotBytes {
+		return false
+	}
+	needEnd := off + int64(length)
+	for i := range w.slots {
+		s := &w.slots[i]
+		if s.base != nil && s.fileID == fileID && off >= s.start && needEnd <= s.end {
+			return true
+		}
+	}
+	return false
 }
 
 // Name delegates to the underlying reader so leaf-log path checks preserve

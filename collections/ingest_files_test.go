@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/tree-db/compress/gzip"
 	backenddb "treedb.dev/engine/db"
@@ -1470,5 +1471,227 @@ func BenchmarkIngestFiles_SingleFileWide64Col(b *testing.B) {
 				b.ReportMetric(float64(numRows), "rows/op")
 			})
 		}
+	}
+}
+
+func TestIngestFiles_TSVInvalidUTF8Parity(t *testing.T) {
+	// Exercise invalid UTF-8 inputs (both raw invalid bytes and TSV octal escape \377)
+	// and verify direct-declared TSV decoding (decodeTSVDeclaredOnly and
+	// encodeTSVDocumentAndDeclared) matches appendIngestJSONStringBytes + JSON
+	// decoding byte-for-byte.
+	type caseSpec struct {
+		name      string
+		tsvLine   []byte
+		rawField  []byte
+		wantValid bool
+	}
+	cases := []caseSpec{
+		{
+			name:      "octal_377_escape",
+			tsvLine:   []byte("id-1\tprefix\\377suffix"),
+			rawField:  []byte("prefix\xffsuffix"),
+			wantValid: false,
+		},
+		{
+			name:      "consecutive_invalid_bytes",
+			tsvLine:   []byte("id-2\ta\xff\xfeb"),
+			rawField:  []byte("a\xff\xfeb"),
+			wantValid: false,
+		},
+		{
+			name:      "truncated_multibyte_and_valid_utf8",
+			tsvLine:   []byte("id-3\tcaf\xc3\xa9-\xc3"),
+			rawField:  []byte("caf\xc3\xa9-\xc3"),
+			wantValid: false,
+		},
+		{
+			name:      "literal_fffd_and_ascii",
+			tsvLine:   []byte("id-4\tok-\xef\xbf\xbd-end"),
+			rawField:  []byte("ok-\xef\xbf\xbd-end"),
+			wantValid: true,
+		},
+	}
+
+	// 1. Direct unit parity against appendIngestJSONStringBytes + json.Unmarshal
+	// for both normalizeIngestTSVUTF8Bytes and decodeTSVDeclaredOnly / encodeTSVDocumentAndDeclared.
+	meta := CollectionMeta{
+		Name: "tsv_utf8",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "val", Path: "val", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}
+	plan := buildIngestTSVPlan([]string{"_id", "val"}, meta)
+	if !plan.canDirectDecodeDeclared {
+		t.Fatalf("expected plan.canDirectDecodeDeclared=true")
+	}
+	ws := &ingestWorkerState{}
+	interner := ws.getDeclaredStringInterner()
+	var scratch []byte
+	wantByID := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		jsonEncoded := appendIngestJSONStringBytes(nil, tc.rawField)
+		var wantStr string
+		if err := json.Unmarshal(jsonEncoded, &wantStr); err != nil {
+			t.Fatalf("%s: json.Unmarshal(%q): %v", tc.name, string(jsonEncoded), err)
+		}
+		if !utf8.ValidString(wantStr) {
+			t.Fatalf("%s: reference decoded string is not valid UTF-8: %x", tc.name, wantStr)
+		}
+		norm, nextScratch := normalizeIngestTSVUTF8Bytes(scratch, tc.rawField)
+		scratch = nextScratch
+		if string(norm) != wantStr {
+			t.Fatalf("%s: normalizeIngestTSVUTF8Bytes=%x want %x", tc.name, norm, wantStr)
+		}
+
+		var unesc []byte
+		fields := splitIngestTSVLineBoundedInto(nil, &unesc, tc.tsvLine, 2)
+		if len(fields) != 2 {
+			t.Fatalf("%s: split len=%d want 2", tc.name, len(fields))
+		}
+		dstOnly := make([]columnDeclaredValue, 1)
+		idOnly, err := ws.decodeTSVDeclaredOnly(plan, fields, dstOnly, interner)
+		if err != nil {
+			t.Fatalf("%s: decodeTSVDeclaredOnly: %v", tc.name, err)
+		}
+		if dstOnly[0].String != wantStr {
+			t.Fatalf("%s: decodeTSVDeclaredOnly=%x want %x", tc.name, dstOnly[0].String, wantStr)
+		}
+		dstBoth := make([]columnDeclaredValue, 1)
+		idBoth, docBoth, err := ws.encodeTSVDocumentAndDeclared(plan, fields, dstBoth, interner)
+		if err != nil {
+			t.Fatalf("%s: encodeTSVDocumentAndDeclared: %v", tc.name, err)
+		}
+		if string(idOnly) != string(idBoth) {
+			t.Fatalf("%s: id mismatch %q vs %q", tc.name, idOnly, idBoth)
+		}
+		if dstBoth[0].String != wantStr {
+			t.Fatalf("%s: encodeTSVDocumentAndDeclared=%x want %x", tc.name, dstBoth[0].String, wantStr)
+		}
+		var docMap map[string]string
+		if err := json.Unmarshal(docBoth, &docMap); err != nil {
+			t.Fatalf("%s: json.Unmarshal docBoth: %v", tc.name, err)
+		}
+		if docMap["val"] != wantStr {
+			t.Fatalf("%s: JSON doc val=%x want %x", tc.name, docMap["val"], wantStr)
+		}
+		wantByID[string(idBoth)] = wantStr
+	}
+
+	// 2. End-to-end IngestFiles parity on a ColumnStore collection across 1 and 4 workers.
+	tsvPath := filepath.Join(t.TempDir(), "invalid_utf8.tsv")
+	var fileBuf bytes.Buffer
+	fileBuf.WriteString("_id\tval\n")
+	for _, tc := range cases {
+		fileBuf.Write(tc.tsvLine)
+		fileBuf.WriteByte('\n')
+	}
+	if err := os.WriteFile(tsvPath, fileBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write tsv: %v", err)
+	}
+
+	prevChunk := ingestLineChunkBytesOverride.Swap(32)
+	defer ingestLineChunkBytesOverride.Store(prevChunk)
+
+	for _, workers := range []int{1, 4} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+				RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+			}); err != nil {
+				t.Fatalf("SaveFormatConfig: %v", err)
+			}
+			db, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "tsv_utf8",
+				Options: CollectionOptions{
+					DocumentFormat: DocumentFormatJSON,
+					PrimaryLayout:  PrimaryLayoutColumnShredded,
+					ColumnStore: &ColumnStoreConfig{
+						Enabled:                 true,
+						RetainedPayload:         ColumnRetainedPayloadNonColumn,
+						RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+						AssetManager:            &ColumnAssetManagerConfig{Namespace: "tsv_utf8"},
+						Columns: []ColumnStoreColumn{
+							{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+							{Name: "val", Path: "val", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+						},
+					},
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("tsv_utf8")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			res, err := col.IngestFiles(context.Background(), []string{tsvPath}, IngestFilesOptions{
+				Format:       IngestFilesFormatTSV,
+				TSVHasHeader: true,
+				Workers:      workers,
+				BatchSize:    2,
+			})
+			if err != nil {
+				t.Fatalf("IngestFiles: %v", err)
+			}
+			if res.RowsInserted != int64(len(cases)) {
+				t.Fatalf("RowsInserted=%d want %d", res.RowsInserted, len(cases))
+			}
+
+			readProjectedString := func(col ProjectedColumnSlice, r int) string {
+				if len(col.Dict) > 0 {
+					return col.Dict[col.DictCodes[r]]
+				}
+				if len(col.DictBytes) > 0 {
+					return string(col.DictBytes[col.DictCodes[r]])
+				}
+				return col.Strings[r]
+			}
+			gotByID := make(map[string]string, len(cases))
+			_, err = col.ScanProjectedColumnsParallel(context.Background(), []string{"_id", "val"}, ColumnarBatchScanOptions{Workers: 1}, func(_ int, batch *ProjectedColumnBatch) error {
+				for r := 0; r < batch.Rows; r++ {
+					idStr := readProjectedString(batch.Columns[0], r)
+					valStr := readProjectedString(batch.Columns[1], r)
+					gotByID[idStr] = valStr
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+			}
+			if len(gotByID) != len(wantByID) {
+				t.Fatalf("scanned %d rows want %d", len(gotByID), len(wantByID))
+			}
+			for id, want := range wantByID {
+				got, ok := gotByID[id]
+				if !ok {
+					t.Fatalf("missing row %q", id)
+				}
+				if got != want {
+					t.Fatalf("row %q projected val=%x want %x", id, got, want)
+				}
+				rawDoc, err := col.Get([]byte(id))
+				if err != nil {
+					t.Fatalf("Get(%q): %v", id, err)
+				}
+				var m map[string]string
+				if err := json.Unmarshal(rawDoc, &m); err != nil {
+					t.Fatalf("Unmarshal Get(%q): %v", id, err)
+				}
+				if m["val"] != want {
+					t.Fatalf("row %q Get val=%x want %x", id, m["val"], want)
+				}
+			}
+		})
 	}
 }

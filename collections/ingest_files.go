@@ -1253,6 +1253,7 @@ type ingestWorkerState struct {
 	rowScratch     []RowValue
 	tsvFields      []ingestTSVField
 	tsvUnescapeBuf []byte
+	tsvUTF8Buf     []byte
 }
 
 func (w *ingestWorkerState) cleanup() {
@@ -2999,7 +3000,9 @@ func (w *ingestWorkerState) decodeTSVDeclaredOnly(
 			}
 			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Bool: b}
 		default:
-			dst[dIdx] = columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: interner.intern(f.data)}
+			var norm []byte
+			norm, w.tsvUTF8Buf = normalizeIngestTSVUTF8Bytes(w.tsvUTF8Buf, f.data)
+			dst[dIdx] = columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: interner.intern(norm)}
 		}
 	}
 	if len(id) == 0 {
@@ -3161,7 +3164,9 @@ func (w *ingestWorkerState) encodeTSVDocumentAndDeclared(
 		default:
 			buf = appendIngestJSONStringBytes(buf, f.data)
 			if dIdx >= 0 {
-				dst[dIdx] = columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: interner.intern(f.data)}
+				var norm []byte
+				norm, w.tsvUTF8Buf = normalizeIngestTSVUTF8Bytes(w.tsvUTF8Buf, f.data)
+				dst[dIdx] = columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: interner.intern(norm)}
 			}
 		}
 	}
@@ -3354,6 +3359,35 @@ func (w *ingestWorkerState) encodeTSVDocument(cols []string, fields []ingestTSVF
 
 func appendIngestJSONString(dst []byte, s string) []byte {
 	return appendIngestJSONStringBytes(dst, []byte(s))
+}
+
+// normalizeIngestTSVUTF8Bytes returns valid UTF-8 bytes matching the exact
+// invalid-sequence replacement behavior of appendIngestJSONStringBytes (each
+// invalid UTF-8 byte becomes U+FFFD). Valid UTF-8 (including ASCII) takes a
+// zero-allocation fast path and returns b directly.
+func normalizeIngestTSVUTF8Bytes(scratch, b []byte) (out []byte, nextScratch []byte) {
+	if utf8.Valid(b) {
+		return b, scratch
+	}
+	dst := scratch[:0]
+	start := 0
+	for i := 0; i < len(b); {
+		if b[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, b[start:i]...)
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	dst = append(dst, b[start:]...)
+	return dst, dst
 }
 
 func appendIngestJSONStringBytes(dst, b []byte) []byte {

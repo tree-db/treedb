@@ -25,7 +25,6 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"
-	"treedb.dev/internal/typedcolumn"
 )
 
 const (
@@ -7079,16 +7078,15 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	return stats, true, nil
 }
 
-func globalSortPartDescriptorMatchesSortKey(sk []typedcolumn.SortKeyColumn, sortNames []string, sortDirs []ColumnSortDirection) bool {
-	if len(sk) < len(sortNames) {
+func globalSortPartMatchesSortKey(partSortKeys []ColumnSortKey, sortNames []string, sortDirs []ColumnSortDirection) bool {
+	if len(partSortKeys) < len(sortNames) {
 		return false
 	}
 	for i, name := range sortNames {
-		if sk[i].Column != name {
+		if partSortKeys[i].Column != name {
 			return false
 		}
-		wantDesc := sortDirs[i] == ColumnSortDescending
-		if (sk[i].Direction == typedcolumn.SortKeyDesc) != wantDesc {
+		if partSortKeys[i].effectiveDirection() != sortDirs[i] {
 			return false
 		}
 	}
@@ -7236,7 +7234,9 @@ func (c *Collection) sampleGlobalSortSplitters(
 				}
 				numSortCols := len(sortNames)
 				atomSlab := make([]globalSortKeyAtom, take*numSortCols)
-				sortedOK := globalSortPartDescriptorMatchesSortKey(part.Part.Descriptor.SortKey, sortNames, sortDirs)
+				sortedOK := len(part.Part.Descriptor.SortKey) >= len(sortNames) &&
+					part.Part.Descriptor.SortKey[0].Column == sortNames[0] &&
+					globalSortPartMatchesSortKey(columnSortKeysFromTypedColumnSortKeys(part.Part.Descriptor.SortKey), sortNames, sortDirs)
 				if sortedOK {
 					for ci := range sortNames {
 						if batch.Columns[ci].Valid != nil {

@@ -228,7 +228,10 @@ star projection is fixed at creation for reads and updatable view writes.
 An unmatched wildcard qualifier raises 42P01. New row schemas retain
 declared smallint and integer widths for catalog metadata. Older schemas
 fall back to their physical type. ALTER COLUMN TYPE refreshes the declared
-width even when the physical storage stays the same. Transactional UPDATE
+width even when the physical storage stays the same. TreeDB permits
+a type change on a column referenced by a view and reports the new
+type. PostgreSQL 17 rejects that change with 0A000 until the dependent
+view is dropped. Transactional UPDATE
 and DELETE predicates that read the catalog buffer the scan before
 evaluation. Input and output share the query memory limit.
 Transactional queries that require

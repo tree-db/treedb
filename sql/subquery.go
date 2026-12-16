@@ -108,6 +108,7 @@ type memTable struct {
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
 	scalarTypes   []collections.RowColumnType
 	databaseName  string
+	catalogCtx    context.Context
 	sessionLookup func(string) (string, bool)
 	rows          [][]query.Value
 }
@@ -222,6 +223,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 		rootAliases:   roots,
 		databaseName:  t.databaseName,
 		sessionLookup: t.sessionLookup,
+		catalogCtx:    t.catalogCtx,
 		rows:          t.rows,
 	}
 }
@@ -776,6 +778,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 
 	src.databaseName = DatabaseNameFromContext(ec.ctx)
+	src.catalogCtx = ec.ctx
 	src.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 
 	// 4. Resolve subqueries in WHERE and filter rows.
@@ -1392,6 +1395,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	out.asJSONBCols = tbl.asJSONBCols
 	out.scalarTypes = tbl.scalarTypes
 	out.databaseName = tbl.databaseName
+	out.catalogCtx = tbl.catalogCtx
 	out.sessionLookup = tbl.sessionLookup
 	out.rows = tbl.rows
 	return out, nil
@@ -1450,7 +1454,7 @@ func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Ex
 	}
 
 	// 3. Check persisted SQL views in _treedb_sql_views.
-	viewSQL, viewSearchPath, found, vErr := lookupViewWithSearchPath(ec.ctx, ec.mgr, name)
+	viewSel, found, vErr := LookupViewSelect(ec.ctx, ec.mgr, name)
 	if vErr != nil {
 		return nil, vErr
 	}
@@ -1467,21 +1471,6 @@ func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Ex
 	ec.visitedViews[name] = true
 	defer delete(ec.visitedViews, name)
 
-	parsed, err := Parse(viewSQL)
-	if err != nil {
-		return nil, fmt.Errorf("treedb/sql: failed to parse view %q: %w", name, err)
-	}
-	viewSel, ok := parsed.(*SelectStmt)
-	if !ok {
-		return nil, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
-	}
-	if len(viewSearchPath) > 0 {
-		resolved, rErr := resolveSelectWithSearchPath(ec.ctx, ec.mgr, viewSearchPath, viewSel)
-		if rErr != nil {
-			return nil, rErr
-		}
-		viewSel = resolved
-	}
 	if expanded, expErr := expandUserFunctionsInStmt(ec.ctx, ec.mgr, viewSel); expErr != nil {
 		return nil, expErr
 	} else if expSel, ok := expanded.(*SelectStmt); ok {
@@ -5062,6 +5051,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 	}
 	grpTbl.databaseName = src.databaseName
+	grpTbl.catalogCtx = src.catalogCtx
 	grpTbl.sessionLookup = src.sessionLookup
 	grpTbl.rows = make([][]query.Value, 0, len(groups))
 	for _, gs := range groups {
@@ -5731,6 +5721,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	extIdx := make(map[string]int, baseCols+len(liftedNames))
 	var extRoots map[string]bool
 	var extDBName string
+	var extCatalogCtx context.Context
 	var extSessionLookup func(string) (string, bool)
 	var extScalarTypes []collections.RowColumnType
 	if tbl != nil {
@@ -5740,6 +5731,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		}
 		extRoots = tbl.rootAliases
 		extDBName = tbl.databaseName
+		extCatalogCtx = tbl.catalogCtx
 		extSessionLookup = tbl.sessionLookup
 		extScalarTypes = tbl.scalarTypes
 	}
@@ -5765,6 +5757,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		databaseName:  extDBName,
 		sessionLookup: extSessionLookup,
 		scalarTypes:   extScalarTypes,
+		catalogCtx:    extCatalogCtx,
 	}
 	ce, err := compileMemExpr(rewritten, extTbl, params)
 	if err != nil {
@@ -6114,10 +6107,12 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			args[i] = qa
 		}
 		var sessionLookup func(string) (string, bool)
+		var catalogCtx context.Context
 		if tbl != nil {
+			catalogCtx = tbl.catalogCtx
 			sessionLookup = tbl.sessionLookup
 		}
-		if qe, ok, err := lowerPGCatalogFunc(n.Name, args, sessionLookup); ok {
+		if qe, ok, err := lowerPGCatalogFunc(n, args, sessionLookup, catalogCtx); ok {
 			return qe, err
 		}
 		return query.Call(n.Name, args...), nil
@@ -6188,6 +6183,7 @@ func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (
 		return nil, fmt.Errorf("%w: VALUES requires at least one row", ErrSyntax)
 	}
 	emptyTbl := newMemTable(nil)
+	emptyTbl.catalogCtx = ec.ctx
 	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
 	cols := make([]string, len(stmt.Values[0]))
 	for i := range cols {

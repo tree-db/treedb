@@ -61,11 +61,11 @@ func resolveUpdatableView(ctx context.Context, mgr *collections.CollectionManage
 	if mgr == nil || tableName == "" || isReservedInternalCollection(tableName) {
 		return nil, false, nil
 	}
-	viewSQL, isView, err := lookupView(ctx, mgr, tableName)
+	viewSelect, isView, err := lookupBoundView(ctx, mgr, tableName, true)
 	if err != nil || !isView {
 		return nil, false, err
 	}
-	spec, err := resolveUpdatableViewSQL(ctx, mgr, tableName, viewSQL, op, map[string]bool{tableName: true}, 0)
+	spec, err := resolveUpdatableViewSQL(ctx, mgr, tableName, viewSelect, op, map[string]bool{tableName: true}, 0)
 	if err != nil {
 		return nil, true, err
 	}
@@ -75,21 +75,14 @@ func resolveUpdatableView(ctx context.Context, mgr *collections.CollectionManage
 func resolveUpdatableViewSQL(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
-	viewName, viewSQL, op string,
+	viewName string, sel *SelectStmt, op string,
 	seen map[string]bool,
 	depth int,
 ) (*updatableViewSpec, error) {
 	if depth >= maxUpdatableViewDepth {
 		return nil, viewDMLError(op, viewName, "view nesting depth limit exceeded")
 	}
-	parsed, err := Parse(viewSQL)
-	if err != nil {
-		return nil, viewDMLError(op, viewName, "view definition could not be parsed")
-	}
-	sel, ok := parsed.(*SelectStmt)
-	if !ok || sel == nil {
-		return nil, viewDMLError(op, viewName, "view query is not a simple SELECT")
-	}
+	var err error
 	if err := validateUpdatableViewSelect(sel, op, viewName); err != nil {
 		return nil, err
 	}
@@ -145,7 +138,7 @@ func resolveUpdatableViewSQL(
 	if isVirtualCatalogTable(fromName) || isReservedInternalCollection(fromName) {
 		return nil, viewDMLError(op, viewName, "view references a system or reserved relation")
 	}
-	innerSQL, innerIsView, err := lookupView(ctx, mgr, fromName)
+	innerSelect, innerIsView, err := lookupBoundView(ctx, mgr, fromName, true)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +152,7 @@ func resolveUpdatableViewSQL(
 		return nil, viewDMLError(op, viewName, "recursive view cycle")
 	}
 	seen[fromName] = true
-	innerSpec, err := resolveUpdatableViewSQL(ctx, mgr, fromName, innerSQL, op, seen, depth+1)
+	innerSpec, err := resolveUpdatableViewSQL(ctx, mgr, fromName, innerSelect, op, seen, depth+1)
 	if err != nil {
 		return nil, viewDMLError(op, viewName, err.Error())
 	}

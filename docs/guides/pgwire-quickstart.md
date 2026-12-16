@@ -229,3 +229,56 @@ one-client and four-client distributions separately.
 - SQL GRANT statements do not provide a client authentication boundary.
 - Full `pg_catalog` and `information_schema` emulation is out of scope.
 - Incoming frames exceeding `-max-frame-bytes` fail closed with SQLSTATE `08P01`.
+
+## Inspecting ordinary views
+
+Use the active search path or supply a schema-qualified name. The OID
+form uses this session's current catalog. Avoid saving OIDs across DDL.
+
+```sql
+CREATE VIEW example AS SELECT 1 AS n;
+SELECT pg_get_viewdef('example'::text, true);
+SELECT pg_get_viewdef(oid) FROM pg_catalog.pg_class
+ WHERE relkind = 'v' AND relname = 'example';
+```
+
+Both statements return ` SELECT 1 AS n;`. Missing names yield SQLSTATE
+`42P01`. NULL, unknown numeric OIDs and ordinary tables yield NULL.
+CREATE, CREATE OR REPLACE and DROP VIEW participate in transactions and
+savepoints. Both pg_class and pg_get_viewdef see staged tables and views.
+COMMIT rejects exchanging a table and view of the same name in one
+transaction (0A000). The two kinds use separate publication paths.
+New views store a synthetic OID. Replacement preserves it, while dropping
+and recreating a view generates a fresh identity. Old records without this
+field use the legacy name-based identifier.
+
+The initial formatter supports simple projections, constants, a stored
+table with declared columns for `*`, and simple comparison filters.
+Pretty mode omits the outer parentheses around a comparison. Formatting
+uses the saved search path and respects quoted names containing dots.
+New simple views retain the resolved source key, including explicit
+`public` references under a nondefault search path. A declared table's
+star projection is fixed at creation for reads and updatable view writes.
+An unmatched wildcard qualifier raises 42P01. New row schemas retain
+declared smallint and integer widths for catalog metadata. Older schemas
+fall back to their physical type. ALTER COLUMN TYPE refreshes the declared
+width even when the physical storage stays the same. TreeDB permits
+a type change on a column referenced by a view and reports the new
+type. PostgreSQL 17 rejects that change with 0A000 until the dependent
+view is dropped. Transactional UPDATE
+and DELETE predicates that read the catalog buffer the scan before
+evaluation. Input and output share the query memory limit.
+Transactional queries that require
+the extended executor reject row locking with 0A000. TreeDB view
+execution and catalog metadata also include the implicit `_id` column.
+The formatter lists only declared columns for a star. Comparison
+operands keep NULL and quoted constants untyped so the other operand
+determines their type. The output can differ from PostgreSQL's explicit
+casts when TreeDB has discarded the original integer width.
+It does not reconstruct a PostgreSQL parse tree or preserve the original
+whitespace. Joins, grouping, ordering, complex expressions and OID wrap
+widths are outside this subset and return `0A000`. The text plus integer
+overload does not exist and returns `42883`.
+
+Run `go test ./protocol/pgwire -run ViewDefinition -count=1` from the
+repository root to check the PostgreSQL 17 fixtures and reopen behavior.

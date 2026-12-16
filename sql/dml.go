@@ -18,9 +18,9 @@ import (
 	"sync"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const defaultDMLChunkSize = 512
@@ -685,7 +685,7 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 		} else if isDefaultKeywordExpr(a.Value) {
 			op.Val = query.NullValue()
 		} else {
-			v, err := evalDMLExprWithMgr(a.Value, params, mgr)
+			v, err := evalDMLExprContext(ctx, a.Value, params, mgr)
 			if err != nil {
 				return nil, err
 			}
@@ -1669,6 +1669,10 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 }
 
 func evalDMLExprWithMgr(e Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {
+	return evalDMLExprContext(context.Background(), e, params, mgr)
+}
+
+func evalDMLExprContext(ctx context.Context, e Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {
 	switch n := e.(type) {
 	case *LiteralExpr:
 		return n.Val, nil
@@ -1689,13 +1693,13 @@ func evalDMLExprWithMgr(e Expr, params []ParamValue, mgr *collections.Collection
 		}
 		return params[n.Index].Val, nil
 	case *UnaryExpr:
-		v, err := evalDMLExprWithMgr(n.Child, params, mgr)
+		v, err := evalDMLExprContext(ctx, n.Child, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
 		return evalStaticUnaryValue(n.Op, v)
 	case *CastExpr:
-		v, err := evalDMLExprWithMgr(n.Expr, params, mgr)
+		v, err := evalDMLExprContext(ctx, n.Expr, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -1703,7 +1707,7 @@ func evalDMLExprWithMgr(e Expr, params []ParamValue, mgr *collections.Collection
 	case *ArrayExpr:
 		vals := make([]query.Value, len(n.Elements))
 		for i, elem := range n.Elements {
-			v, err := evalDMLExprWithMgr(elem, params, mgr)
+			v, err := evalDMLExprContext(ctx, elem, params, mgr)
 			if err != nil {
 				return query.Value{}, err
 			}
@@ -1714,11 +1718,11 @@ func evalDMLExprWithMgr(e Expr, params []ParamValue, mgr *collections.Collection
 		}
 		return query.ArrayValue(vals), nil
 	case *SubscriptExpr:
-		arr, err := evalDMLExprWithMgr(n.Target, params, mgr)
+		arr, err := evalDMLExprContext(ctx, n.Target, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
-		idx, err := evalDMLExprWithMgr(n.Index, params, mgr)
+		idx, err := evalDMLExprContext(ctx, n.Index, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -1727,7 +1731,7 @@ func evalDMLExprWithMgr(e Expr, params []ParamValue, mgr *collections.Collection
 		if exprHasIdentOrSubquery(e) {
 			return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
 		}
-		ce, err := compileMemExpr(e, &memTable{}, params)
+		ce, err := compileMemExpr(e, &memTable{catalogCtx: ctx}, params)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -2454,7 +2458,7 @@ func prepareInsertDocsWithMgr(
 			return nil, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(stmt.Columns))
 		}
 		if idColIdx >= 0 && idColIdx < len(row) {
-			iv, err := evalDMLExprWithMgr(row[idColIdx], params, mgr)
+			iv, err := evalDMLExprContext(ctx, row[idColIdx], params, mgr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2468,7 +2472,7 @@ func prepareInsertDocsWithMgr(
 		}
 
 		if docColIdx >= 0 && docColIdx < len(row) {
-			dv, err := evalDMLExprWithMgr(row[docColIdx], params, mgr)
+			dv, err := evalDMLExprContext(ctx, row[docColIdx], params, mgr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2524,7 +2528,7 @@ func prepareInsertDocsWithMgr(
 						continue
 					}
 				}
-				v, err := evalDMLExprWithMgr(row[ci], params, mgr)
+				v, err := evalDMLExprContext(ctx, row[ci], params, mgr)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -3023,7 +3027,7 @@ func prepareInsertRowSchema(
 				}
 				continue
 			}
-			rv, err := evalExprToRowValueWithMgr(expr, params, sc, mgr)
+			rv, err := evalExprToRowValueContext(ctx, expr, params, sc, mgr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -3143,6 +3147,10 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 }
 
 func evalExprToRowValueWithMgr(expr Expr, params []ParamValue, col collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
+	return evalExprToRowValueContext(context.Background(), expr, params, col, mgr)
+}
+
+func evalExprToRowValueContext(ctx context.Context, expr Expr, params []ParamValue, col collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	if pe, ok := expr.(*ParamExpr); ok {
 		if pe.Index < 0 || pe.Index >= len(params) {
 			return collections.RowValue{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, pe.Index+1)
@@ -3160,7 +3168,7 @@ func evalExprToRowValueWithMgr(expr Expr, params []ParamValue, col collections.R
 			return collections.RowFloat32Vector(params[pe.Index].Vec), nil
 		}
 	}
-	v, err := evalDMLExprWithMgr(expr, params, mgr)
+	v, err := evalDMLExprContext(ctx, expr, params, mgr)
 	if err != nil {
 		return collections.RowValue{}, err
 	}

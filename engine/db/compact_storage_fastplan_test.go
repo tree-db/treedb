@@ -505,6 +505,151 @@ func TestCompactStorageFastPlan_MetadataOnlyCleanDBAndReadOnly(t *testing.T) {
 	if metaPlan.RemainingDebt.IndexVacuumRequired {
 		t.Fatalf("unexpected IndexVacuumRequired on clean DB: %+v", metaPlan.RemainingDebt)
 	}
+	if metaPlan.FullyCompacted || metaPlan.PolicyFullyCompacted || metaPlan.ByteMinimized {
+		t.Fatalf("MetadataOnly plan must keep completion flags conservatively false when categories are unmeasured: full=%v policy=%v byteMin=%v",
+			metaPlan.FullyCompacted, metaPlan.PolicyFullyCompacted, metaPlan.ByteMinimized)
+	}
+
+	// Verify exhaustive MetadataOnly on a partially-live value_vlog segment with
+	// cold caches also keeps FullyCompacted / PolicyFullyCompacted / ByteMinimized
+	// conservatively false, while an exhaustive full audit detects rewrite debt.
+	t.Run("partially_live_vlog_cold_cache_conservative_flags", func(t *testing.T) {
+		pdir := t.TempDir()
+		popts := opts
+		popts.Dir = pdir
+		pdb, err := Open(popts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		pvlogDir := ValueLogDirPath(pdir)
+		if err := os.MkdirAll(pvlogDir, 0o755); err != nil {
+			closeNoErr(t, pdb)
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		seg1ID, err := valuelog.EncodeFileID(0, 1)
+		if err != nil {
+			closeNoErr(t, pdb)
+			t.Fatalf("EncodeFileID seg1: %v", err)
+		}
+		seg2ID, err := valuelog.EncodeFileID(0, 2)
+		if err != nil {
+			closeNoErr(t, pdb)
+			t.Fatalf("EncodeFileID seg2: %v", err)
+		}
+		appendSeg := func(fileID uint32, ridBase uint64, count int) []page.ValuePtr {
+			w, err := valuelog.NewWriter(valuelog.SegmentPath(pvlogDir, fileID), fileID)
+			if err != nil {
+				closeNoErr(t, pdb)
+				t.Fatalf("NewWriter(%d): %v", fileID, err)
+			}
+			w.SetCipher(pdb.frameCipher)
+			out := make([]page.ValuePtr, count)
+			for i := 0; i < count; i++ {
+				p, err := w.Append(0, nil, ridBase+uint64(i), bytes.Repeat([]byte{byte('p' + i%10)}, 256))
+				if err != nil {
+					closeNoErr(t, w)
+					closeNoErr(t, pdb)
+					t.Fatalf("Append: %v", err)
+				}
+				out[i] = p
+			}
+			closeNoErr(t, w)
+			return out
+		}
+		seg1Ptrs := appendSeg(seg1ID, 1, 20)
+		seg2Ptrs := appendSeg(seg2ID, 1000, 4)
+		if err := pdb.RefreshValueLogSet(); err != nil {
+			closeNoErr(t, pdb)
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+		pleafLog := newRewriteWriter(ValueLogDirPath(pdir), 0, 0, 64<<20)
+		pleafLog.ConfigureLeafLog(LeafLogDirPath(pdir), rewriteLeafLogLaneID, 1)
+		pleafLog.cipher = pdb.frameCipher
+		pleafLog.blockCompression = true
+		pdb.SetLeafPageLog(pleafLog)
+
+		// Reference only 2 of 20 records in seg1 (90% stale, partially live) and
+		// all records in active seg2 so seg1 is eligible for rewrite while
+		// index.db has no freelist vacuum debt.
+		pb := pdb.NewBatch().(*Batch)
+		for i := 0; i < 2; i++ {
+			if err := pb.SetPointer([]byte(fmt.Sprintf("live-seg1-%02d", i)), seg1Ptrs[i]); err != nil {
+				closeNoErr(t, pb)
+				pdb.SetLeafPageLog(nil)
+				closeNoErr(t, pleafLog)
+				closeNoErr(t, pdb)
+				t.Fatalf("SetPointer seg1: %v", err)
+			}
+		}
+		for i, p := range seg2Ptrs {
+			if err := pb.SetPointer([]byte(fmt.Sprintf("live-seg2-%02d", i)), p); err != nil {
+				closeNoErr(t, pb)
+				pdb.SetLeafPageLog(nil)
+				closeNoErr(t, pleafLog)
+				closeNoErr(t, pdb)
+				t.Fatalf("SetPointer seg2: %v", err)
+			}
+		}
+		if err := pb.WriteSync(); err != nil {
+			closeNoErr(t, pb)
+			pdb.SetLeafPageLog(nil)
+			closeNoErr(t, pleafLog)
+			closeNoErr(t, pdb)
+			t.Fatalf("WriteSync: %v", err)
+		}
+		closeNoErr(t, pb)
+		pdb.SetLeafPageLog(nil)
+		closeNoErr(t, pleafLog)
+		closeNoErr(t, pdb)
+
+		cold, err := Open(popts)
+		if err != nil {
+			t.Fatalf("reopen cold: %v", err)
+		}
+		defer closeNoErr(t, cold)
+		if err := cold.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet cold: %v", err)
+		}
+		cold.valueLogRefTracker.invalidate()
+		cold.clearLeafGenerationReachabilityCaches()
+
+		for _, mode := range []CompactStorageMode{CompactStorageFull, CompactStorageExhaustive} {
+			coldHitsBefore, coldFBBefore := fastPlanMmapReadTotal(cold)
+			mplan, err := cold.CompactStoragePlan(context.Background(), CompactStorageOptions{
+				Mode:         mode,
+				MetadataOnly: true,
+			})
+			if err != nil {
+				t.Fatalf("MetadataOnly(%s): %v", mode, err)
+			}
+			coldHitsAfter, coldFBAfter := fastPlanMmapReadTotal(cold)
+			if !mplan.Audit.MetadataFastPath || mplan.Audit.OuterLeafReads != 0 || mplan.Audit.SharedScans != 0 {
+				t.Fatalf("MetadataOnly(%s) unexpected audit: %+v", mode, mplan.Audit)
+			}
+			if coldHitsAfter != coldHitsBefore || coldFBAfter != coldFBBefore {
+				t.Fatalf("MetadataOnly(%s) issued vlog reads: deltaHits=%d deltaFallbacks=%d",
+					mode, coldHitsAfter-coldHitsBefore, coldFBAfter-coldFBBefore)
+			}
+			if mplan.FullyCompacted || mplan.PolicyFullyCompacted || mplan.ByteMinimized {
+				t.Fatalf("MetadataOnly(%s) falsely reported compacted on partially-live value_vlog: full=%v policy=%v byteMin=%v debt=%+v",
+					mode, mplan.FullyCompacted, mplan.PolicyFullyCompacted, mplan.ByteMinimized, mplan.RemainingDebt)
+			}
+		}
+
+		fullExh, err := cold.CompactStoragePlan(context.Background(), CompactStorageOptions{
+			Mode: CompactStorageExhaustive,
+		})
+		if err != nil {
+			t.Fatalf("full exhaustive plan: %v", err)
+		}
+		if fullExh.ValueLogRewritePlan.SegmentsSelected == 0 {
+			t.Fatalf("expected full exhaustive plan to select partially-live seg1 for rewrite: %+v", fullExh.ValueLogRewritePlan)
+		}
+		if fullExh.FullyCompacted || fullExh.PolicyFullyCompacted || fullExh.ByteMinimized {
+			t.Fatalf("expected full exhaustive plan to report not compacted: full=%v policy=%v byteMin=%v",
+				fullExh.FullyCompacted, fullExh.PolicyFullyCompacted, fullExh.ByteMinimized)
+		}
+	})
 
 	stalePlan, err := reopened.CompactStoragePlan(context.Background(), CompactStorageOptions{
 		AllowStaleAuditSnapshot: true,

@@ -852,7 +852,14 @@ func (db *DB) tryCompactStorageMetadataFastPlan(ctx context.Context, opts Compac
 	planPhase = db.compactStorageIndexVacuumPlanPhase(debt, owner)
 	stats.RemainingDebt = debt
 	stats.Phases = append(stats.Phases, planPhase)
-	stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(opts, debt)
+	// Metadata-only planning intentionally skips full B-tree span/collection
+	// walks, value-log rewrite live-byte scans, and leaf-generation codec
+	// probes (and may observe cold value-log/leaf caches). Keep completion
+	// flags conservatively false rather than treating unmeasured categories as
+	// proof that no debt remains.
+	stats.FullyCompacted = false
+	stats.PolicyFullyCompacted = false
+	stats.ByteMinimized = false
 	return stats, true, nil
 }
 

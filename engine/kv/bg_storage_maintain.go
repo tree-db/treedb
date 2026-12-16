@@ -39,16 +39,18 @@ const (
 	defaultBgCompactMinProgressFloorBytes                   = 64 << 10
 	defaultBgCompactMinProgressBytes                        = 2 << 20
 	defaultBgCompactAutonomousLeafPackMaxPasses             = 4
-	defaultBgCompactAutonomousLeafPackMaxBytesToCopyPerPass = 256 << 20
 	defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes = 256 << 20
 	defaultBgCompactAutonomousMinProgressCapBytes           = 16 << 20
 )
 
 func autonomousCompactStorageOptions(mode CompactStorageMode) CompactStorageOptions {
+	// Keep LeafPackMaxBytesToCopyPerPass at zero so Quick mode uses its 256 MiB
+	// default and Full mode preserves its 1 GiB single-generation ceiling
+	// (preventing >256 MiB sealed generations from becoming permanently
+	// ineligible), while capping multi-pass count and value-log rewrite bytes.
 	opts := CompactStorageOptions{
 		Mode:                          mode,
 		AllowStaleAuditSnapshot:       true,
-		LeafPackMaxBytesToCopyPerPass: defaultBgCompactAutonomousLeafPackMaxBytesToCopyPerPass,
 		ValueLogRewriteMaxCopiedBytes: defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes,
 	}
 	if mode != CompactStorageQuick {

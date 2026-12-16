@@ -1101,27 +1101,31 @@ func collectLiveLeafGenerationIDsAndFiles(ctx context.Context, snap *Snapshot, p
 		return nil, nil, err
 	}
 	view := snap.state.LeafGenerations
+	unresolved := make(map[uint32]struct{}, len(scan.leafFileIDs))
 	for fileID := range scan.leafFileIDs {
-		if fileID == 0 {
-			continue
+		if fileID != 0 {
+			unresolved[fileID] = struct{}{}
 		}
-		matched := false
-		if genID, ok := view.FileToGeneration[fileID]; ok && genID != 0 {
-			live[genID] = struct{}{}
-			matched = true
-		}
-		if view.sourceManifest != nil {
-			for _, gen := range view.sourceManifest.Generations {
-				for _, fid := range gen.FileIDs {
-					if fid == fileID {
-						live[gen.GenerationID] = struct{}{}
-						matched = true
-						break
-					}
+	}
+	if view.sourceManifest != nil {
+		for _, gen := range view.sourceManifest.Generations {
+			for _, fid := range gen.FileIDs {
+				if _, ok := scan.leafFileIDs[fid]; !ok {
+					continue
 				}
+				live[gen.GenerationID] = struct{}{}
+				delete(unresolved, fid)
 			}
 		}
-		if !matched {
+	}
+	for fileID := range unresolved {
+		if genID, ok := view.FileToGeneration[fileID]; ok && genID != 0 {
+			live[genID] = struct{}{}
+			delete(unresolved, fileID)
+		}
+	}
+	if len(unresolved) > 0 {
+		for fileID := range unresolved {
 			return nil, nil, fmt.Errorf("leaf generation gc: missing generation for live leaf file %d", fileID)
 		}
 	}

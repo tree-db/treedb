@@ -103,11 +103,40 @@ func TestBgStorageMaintain_AutonomousPassesUseBoundedBudgetsAndConverge(t *testi
 	if autoOpts.LeafPackMaxPasses != defaultBgCompactAutonomousLeafPackMaxPasses {
 		t.Fatalf("autonomous LeafPackMaxPasses=%d want %d", autoOpts.LeafPackMaxPasses, defaultBgCompactAutonomousLeafPackMaxPasses)
 	}
-	if autoOpts.LeafPackMaxBytesToCopyPerPass != defaultBgCompactAutonomousLeafPackMaxBytesToCopyPerPass {
-		t.Fatalf("autonomous LeafPackMaxBytesToCopyPerPass=%d want %d", autoOpts.LeafPackMaxBytesToCopyPerPass, defaultBgCompactAutonomousLeafPackMaxBytesToCopyPerPass)
+	if autoOpts.LeafPackMaxBytesToCopyPerPass != 0 {
+		t.Fatalf("autonomous LeafPackMaxBytesToCopyPerPass=%d want 0 (preserve Full 1 GiB single-generation ceiling)", autoOpts.LeafPackMaxBytesToCopyPerPass)
 	}
 	if autoOpts.ValueLogRewriteMaxCopiedBytes != defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes {
 		t.Fatalf("autonomous ValueLogRewriteMaxCopiedBytes=%d want %d", autoOpts.ValueLogRewriteMaxCopiedBytes, defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes)
+	}
+
+	// Verify an oversized (>256 MiB live) actionable generation remains selectable
+	// under autonomous Band-2 Full-mode options (using Full's 1 GiB per-pass cap).
+	const largeGenLive = 300 << 20
+	const largeGenDead = 300 << 20
+	largePlan := treedbdb.LeafGenerationPlan{
+		Admission: "eligible",
+		Candidates: []treedbdb.LeafGenerationPlanGeneration{
+			{
+				GenerationID: 7,
+				BytesTotal:   largeGenLive + largeGenDead,
+				BytesLive:    largeGenLive,
+				BytesDead:    largeGenDead,
+				BytesToCopy:  largeGenLive,
+				DeadRatioPPM: 500_000,
+				LiveRatioPPM: 500_000,
+				Eligible:     true,
+			},
+		},
+	}
+	sel, err := treedbdb.SelectLeafGenerationPackCandidates(largePlan, treedbdb.LeafGenerationPackSelectOptions{
+		MaxBytesToCopy: 1 << 30, // Full-mode default when LeafPackMaxBytesToCopyPerPass == 0
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(300 MiB live / 300 MiB dead): %v", err)
+	}
+	if len(sel.GenerationIDs) != 1 || sel.GenerationIDs[0] != 7 {
+		t.Fatalf("selected=%v want [7]", sel.GenerationIDs)
 	}
 
 	manualOpts := seenOpts[1]

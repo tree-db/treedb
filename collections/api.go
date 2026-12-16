@@ -447,6 +447,7 @@ type CollectionManager struct {
 	db                                      *backenddb.DB
 	closeUnregister                         func()
 	storageMaintainUnregister               func()
+	autoMaintainTextCursor                  atomic.Uint64
 	closing                                 atomic.Bool
 	updateBatchDetailedStats                atomic.Bool
 	vectorIndexConstructionDecisionObserver atomic.Bool

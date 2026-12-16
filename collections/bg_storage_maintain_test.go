@@ -964,6 +964,53 @@ func TestBgStorageMaintain_VectorIndexSkipsManifestRefreshWhileOnlineCompactionI
 	if finalStatus.BaseGraphGeneration != afterCoordStatus.BaseGraphGeneration {
 		t.Fatalf("expected queued online auto-compaction to skip redundant rebuild: afterCoordGen=%d finalGen=%d", afterCoordStatus.BaseGraphGeneration, finalStatus.BaseGraphGeneration)
 	}
+
+	// Verify release-then-recheck handoff protocol: claim st.compacting before a
+	// hydrated burst insert so recordOnlineVectorUpserts -> maybeTriggerAutoCompaction
+	// observes compacting=true and sets pendingCompaction=true. Releasing
+	// compacting BEFORE Swap(false) guarantees the follow-up compaction runs.
+	beforeHandoffStatus, err := col.VectorIndexStatus("embedding_graph")
+	if err != nil {
+		t.Fatalf("VectorIndexStatus before handoff: %v", err)
+	}
+	if !st.compacting.CompareAndSwap(false, true) {
+		t.Fatal("expected st.compacting to be idle before handoff test")
+	}
+	st.pendingCompaction.Store(false)
+	fourthIDs, fourthDocs := makeDocs(36, 12)
+	if _, err := col.InsertBatch(fourthIDs, fourthDocs); err != nil {
+		st.compacting.Store(false)
+		t.Fatalf("InsertBatch fourth: %v", err)
+	}
+	if !st.pendingCompaction.Load() {
+		st.compacting.Store(false)
+		t.Fatal("expected concurrent hydrated InsertBatch to set pendingCompaction=true while compacting=true")
+	}
+	st.compacting.Store(false)
+	if st.pendingCompaction.Swap(false) {
+		st.mu.Lock()
+		stillNeeds := st.shouldAutoCompactLocked()
+		st.mu.Unlock()
+		if stillNeeds {
+			col.maybeTriggerAutoCompaction(cs, st)
+		}
+	}
+	handoffDeadline := time.Now().Add(10 * time.Second)
+	var handoffStatus VectorIndexStatus
+	for time.Now().Before(handoffDeadline) {
+		stNow, stErr := col.VectorIndexStatus("embedding_graph")
+		if stErr != nil {
+			t.Fatalf("VectorIndexStatus handoff poll: %v", stErr)
+		}
+		handoffStatus = stNow
+		if stNow.Loaded && !stNow.RebuildNeeded && stNow.BaseGraphGeneration > beforeHandoffStatus.BaseGraphGeneration {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !handoffStatus.Loaded || handoffStatus.RebuildNeeded || handoffStatus.BaseGraphGeneration <= beforeHandoffStatus.BaseGraphGeneration {
+		t.Fatalf("expected handoff-scheduled compaction to advance BaseGraphGeneration: before=%+v after=%+v", beforeHandoffStatus, handoffStatus)
+	}
 }
 
 func TestBgStorageMaintain_TextV2PassBudgetYieldsAfterBudgetExhaustedAttempt(t *testing.T) {
@@ -1010,40 +1057,58 @@ func TestBgStorageMaintain_TextV2PassBudgetYieldsAfterBudgetExhaustedAttempt(t *
 		t.Fatalf("DeleteBatch: %v", err)
 	}
 
-	// Use a 1ns single-index duration cap so idx_a exhausts its budget without
-	// rewriting. The pass must yield immediately after 1 attempt instead of
-	// continuing to idx_b.
-	rewritten, attempted, budgetHit, err := col.autoMaintainTextV2IndexList(
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	// Pass 1: Use a 1ns single-index duration cap so idx_a exhausts its budget
+	// without rewriting. The pass must yield immediately after 1 attempt and
+	// advance the rotating resume cursor so idx_b is not starved on Pass 2.
+	rewritten, attempted, budgetHit, err := mgr.autoMaintainTextV2Pass(
 		context.Background(),
-		[]string{"idx_a", "idx_b"},
+		metas,
 		DefaultTextIndexMaintenancePolicy(),
 		time.Now(),
-		0,
 		defaultAutoMaintainTextIndexPassBudget,
 		time.Nanosecond,
 	)
 	if err != nil {
-		t.Fatalf("autoMaintainTextV2IndexList: %v", err)
+		t.Fatalf("autoMaintainTextV2Pass pass 1: %v", err)
 	}
 	if rewritten != 0 || attempted != 1 || !budgetHit {
 		t.Fatalf("expected immediate yield after BudgetExhausted attempt: rewritten=%d attempted=%d budgetHit=%v", rewritten, attempted, budgetHit)
 	}
 
-	// Verify elapsed pass budget also yields when attemptedSoFar > 0 even if
-	// zero indexes succeeded earlier in the pass.
-	rewritten2, attempted2, budgetHit2, err := col.autoMaintainTextV2IndexList(
+	// Pass 2: With cursor rotated past idx_a, a tight 0s pass budget (allowing 1
+	// index per pass) must pick idx_b first and rewrite it even when idx_a is
+	// still pending, preventing starvation across consecutive passes.
+	rewritten2, attempted2, budgetHit2, err := mgr.autoMaintainTextV2Pass(
 		context.Background(),
-		[]string{"idx_a", "idx_b"},
+		metas,
 		DefaultTextIndexMaintenancePolicy(),
-		time.Now().Add(-10*time.Second),
-		1,
-		defaultAutoMaintainTextIndexPassBudget,
+		time.Now(),
+		0,
 		defaultAutoMaintainTextIndexMaxDuration,
 	)
 	if err != nil {
-		t.Fatalf("autoMaintainTextV2IndexList elapsed budget: %v", err)
+		t.Fatalf("autoMaintainTextV2Pass pass 2: %v", err)
 	}
-	if rewritten2 != 0 || attempted2 != 0 || !budgetHit2 {
-		t.Fatalf("expected immediate yield on expired pass budget with attemptedSoFar=1: rewritten=%d attempted=%d budgetHit=%v", rewritten2, attempted2, budgetHit2)
+	if rewritten2 != 1 || attempted2 != 1 || !budgetHit2 {
+		t.Fatalf("expected pass 2 to rotate to idx_b and yield after 1 attempt: rewritten=%d attempted=%d budgetHit=%v", rewritten2, attempted2, budgetHit2)
+	}
+	stA, err := col.TextIndexStatus("idx_a")
+	if err != nil {
+		t.Fatalf("TextIndexStatus(idx_a): %v", err)
+	}
+	stB, err := col.TextIndexStatus("idx_b")
+	if err != nil {
+		t.Fatalf("TextIndexStatus(idx_b): %v", err)
+	}
+	if stB.DeletedDocuments != 0 || stB.MicroPostingBlocks != 0 {
+		t.Fatalf("expected idx_b to be maintained on rotated pass 2, got %+v", stB)
+	}
+	if stA.DeletedDocuments == 0 {
+		t.Fatalf("expected idx_a to remain untouched on pass 2 (rotated past idx_a), got %+v", stA)
 	}
 }

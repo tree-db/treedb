@@ -130,14 +130,19 @@ func (c *Collection) compactVectorIndexIfAutoMaintainDue(ctx context.Context, in
 	}
 	st.pendingCompaction.Store(false)
 	defer func() {
-		pending := st.pendingCompaction.Swap(false)
-		st.mu.Lock()
-		stillNeeds := pending && st.shouldAutoCompactLocked()
-		st.mu.Unlock()
+		// Release compacting BEFORE checking pendingCompaction so any
+		// concurrent maybeTriggerAutoCompaction that observed compacting=true
+		// and stored pendingCompaction=true is guaranteed to be seen either
+		// by its own retry CAS or by our Swap(false) below (zero lost triggers).
 		st.compacting.Store(false)
-		if stillNeeds {
-			retrigger = true
-			retriggerSt = st
+		if st.pendingCompaction.Swap(false) {
+			st.mu.Lock()
+			stillNeeds := st.shouldAutoCompactLocked()
+			st.mu.Unlock()
+			if stillNeeds {
+				retrigger = true
+				retriggerSt = st
+			}
 		}
 	}()
 

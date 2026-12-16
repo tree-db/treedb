@@ -1328,6 +1328,13 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		}
 		return qe, nil
 
+	case *arrayToStringCastExpr:
+		inner, err := c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		return lowerArrayToStringCast(inner, n.TargetType)
+
 	case *CastExpr:
 		inner, err := c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
 		if err != nil {
@@ -1592,29 +1599,24 @@ func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lookup sqlColType
 		}
 		args[i] = arg
 	}
+	// PostgreSQL folds a NULL delimiter with row-dependent operands to NULL.
+	// Lower them first so invalid constant casts and type resolution still fail.
+	if (len(args) == 2 || len(args) == 3) && args[0].Kind != query.ExprLiteral &&
+		args[1].Kind == query.ExprLiteral && args[1].Lit.IsNullOrMissing() {
+		return query.Lit(query.NullValue()), nil
+	}
 	return query.Call(fn.Name, args...), nil
 }
 
 func lowerArrayToStringOperand(e Expr, lookup sqlColTypeLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
-	if array, ok := e.(*ArrayExpr); ok {
-		resolved, _, err := resolveArrayToStringConstructor(array, lookup)
-		if err != nil {
-			return nil, err
-		}
-		return lower(resolved)
-	}
-	cast, ok := e.(*CastExpr)
-	if !ok {
-		return nil, nil
-	}
-	target, err := normalizeCastTargetType(cast.TargetType)
-	if err != nil || !strings.HasSuffix(target, "[]") {
-		return nil, nil
-	}
-	input, err := lower(cast.Expr)
-	if err != nil {
+	prepared, err := prepareArrayToStringOperand(e, lookup)
+	if err != nil || prepared == e {
 		return nil, err
 	}
+	return lower(prepared)
+}
+
+func lowerArrayToStringCast(input *query.Expr, target string) (*query.Expr, error) {
 	if input.Kind == query.ExprLiteral {
 		v, err := query.EvalPGArrayToStringCast(input.Lit, target, nil)
 		if err != nil {

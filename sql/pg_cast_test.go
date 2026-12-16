@@ -64,9 +64,11 @@ func TestPGArrayToString(t *testing.T) {
 		{`SELECT array_to_string(ARRAY[1,'2'::text], ',')`, "42804"},
 		{`SELECT array_to_string(ARRAY[1,'2147483648'], ',')`, "22003"},
 		{`SELECT array_to_string(ARRAY[ARRAY[1,2],ARRAY['003','004']], ',')`, "42846"},
+		{`SELECT array_to_string(ARRAY[ARRAY[1,2],ARRAY['003','004']]::int[], ',')`, "42846"},
 		{`SELECT array_to_string(ARRAY[], ',')`, "42P18"},
 		{`SELECT array_to_string('{bad}'::bool[], ',')`, "22P02"},
 		{`SELECT array_to_string(42::int[], ',')`, "42846"},
+		{`SELECT array_to_string(ARRAY[1, 2.5], ',')`, "0A000"},
 		{`SELECT array_to_string('{{{{{{{1}}}}}}}'::int[], ',')`, "54000"},
 		{`SELECT array_to_string('[2:3]={10,20}'::int[], ',')`, "0A000"},
 	} {
@@ -83,7 +85,9 @@ func TestPGArrayToStringGroupedCast(t *testing.T) {
 	db := openPGArrayTestDB(t)
 	for _, statement := range []string{
 		`CREATE TABLE array_groups (id INT PRIMARY KEY, vals TEXT)`,
+		`CREATE TABLE array_group_filter (id INT PRIMARY KEY)`,
 		`INSERT INTO array_groups VALUES (1, '{1,2}'), (2, '{1,2}')`,
+		`INSERT INTO array_group_filter VALUES (1)`,
 	} {
 		if _, err := db.Exec(statement); err != nil {
 			t.Fatal(err)
@@ -97,6 +101,58 @@ func TestPGArrayToStringGroupedCast(t *testing.T) {
 			t.Fatalf("array_to_string over grouped cast from %s = %q, %v; want 1,2", source, got, err)
 		}
 	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{
+			name: "membership key",
+			sql: `SELECT array_to_string(ARRAY[(id IN (SELECT id FROM array_group_filter))]::int[], ',')
+				FROM array_groups GROUP BY ARRAY[(id IN (SELECT id FROM array_group_filter))]::int[] ORDER BY 1`,
+			want: "0|1",
+		},
+		{
+			name: "membership key in having",
+			sql: `SELECT COUNT(*) FROM array_groups GROUP BY ARRAY[(id IN (SELECT id FROM array_group_filter))]::int[]
+				HAVING array_to_string(ARRAY[(id IN (SELECT id FROM array_group_filter))]::int[], ',') = '1'`,
+			want: "1",
+		},
+		{
+			name: "membership key in ordering",
+			sql: `SELECT COUNT(*) FROM array_groups GROUP BY ARRAY[(id IN (SELECT id FROM array_group_filter))]::int[]
+				ORDER BY array_to_string(ARRAY[(id IN (SELECT id FROM array_group_filter))]::int[], ',')`,
+			want: "1|1",
+		},
+		{
+			name: "existence key",
+			sql: `SELECT array_to_string(ARRAY[(EXISTS (SELECT id FROM array_group_filter))]::int[], ',')
+				FROM array_groups GROUP BY ARRAY[(EXISTS (SELECT id FROM array_group_filter))]::int[] ORDER BY 1`,
+			want: "1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := db.Query(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var got []string
+			for rows.Next() {
+				var row string
+				if err := rows.Scan(&row); err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, row)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(got, "|") != tc.want {
+				t.Fatalf("%s: got %q, want %q", tc.sql, got, tc.want)
+			}
+		})
+	}
 	if _, err := db.Exec(`INSERT INTO array_groups VALUES (3, '{{1},{2,3}}')`); err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +165,44 @@ func TestPGArrayToStringGroupedCast(t *testing.T) {
 			if !errors.As(err, &state) || state.SQLState() != "22P02" {
 				t.Errorf("%s: got %v, want SQLSTATE 22P02", statement, err)
 			}
+		}
+	}
+}
+
+func TestPGArrayToStringWrappedCast(t *testing.T) {
+	db := openPGArrayTestDB(t)
+	for _, statement := range []string{
+		`CREATE TABLE array_inputs (id INT PRIMARY KEY, vals TEXT)`,
+		`INSERT INTO array_inputs VALUES (1, '{{1},{2,3}}'), (2, '{{1,2},{3,4}}')`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, source := range []string{"array_inputs", "(SELECT id, vals FROM array_inputs) AS source"} {
+		for _, arg := range []string{"vals::int[]", "COALESCE(vals::int[], NULL)"} {
+			var got any
+			statement := `SELECT array_to_string(` + arg + `, NULL) FROM ` + source + ` WHERE id = 1`
+			if err := db.QueryRow(statement).Scan(&got); err != nil || got != nil {
+				t.Errorf("%s: got %v, %v; want NULL", statement, got, err)
+			}
+			for _, delimiter := range []string{"','", "CASE WHEN id < 0 THEN ',' END"} {
+				statement = `SELECT array_to_string(` + arg + `, ` + delimiter + `) FROM ` + source + ` WHERE id = 1`
+				err := db.QueryRow(statement).Scan(&got)
+				var state interface{ SQLState() string }
+				if !errors.As(err, &state) || state.SQLState() != "22P02" {
+					t.Errorf("%s: got %v, want SQLSTATE 22P02", statement, err)
+				}
+			}
+			statement = `SELECT array_to_string(` + arg + `, ',') FROM ` + source + ` WHERE id = 2`
+			if err := db.QueryRow(statement).Scan(&got); err != nil || got != "1,2,3,4" {
+				t.Errorf("%s: got %v, %v; want 1,2,3,4", statement, got, err)
+			}
+		}
+		var got any
+		statement := `SELECT array_to_string(COALESCE(ARRAY[10], vals::int[]), ',') FROM ` + source + ` WHERE id = 1`
+		if err := db.QueryRow(statement).Scan(&got); err != nil || got != "10" {
+			t.Errorf("%s: got %v, %v; want 10", statement, got, err)
 		}
 	}
 }

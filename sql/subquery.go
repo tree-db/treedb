@@ -4198,10 +4198,14 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 	}
 
-	// Compile GROUP BY key expressions (resolving positional GROUP BY 1..N and SELECT aliases first).
-	grpExprs := make([]*compiledMemExpr, len(groupBy))
-	grpKeyIsArray := make([]bool, len(groupBy))
-	grpKeyNames := make([]string, len(groupBy))
+	// Resolve GROUP BY positional references and aliases before rewriting consumers of the keys.
+	type groupKey struct {
+		name                 string
+		expr                 Expr
+		compiled             *compiledMemExpr
+		arrayToStringOperand bool
+	}
+	grpKeys := make([]groupKey, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
 	grpSlotToName := make(map[int]string, len(groupBy))
 	normGroupIdent := func(path string) string {
@@ -4236,21 +4240,8 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				}
 			}
 		}
-		ce, err := compileMemExpr(ge, src, ec.params)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		grpExprs[i] = ce
-		if (ce != nil && ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(ge, func(id *IdentExpr) bool {
-			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
-				return src.isPGArray(slot)
-			}
-			return false
-		}) {
-			grpKeyIsArray[i] = true
-		}
 		kName := fmt.Sprintf("__grp_%d", i)
-		grpKeyNames[i] = kName
+		grpKeys[i] = groupKey{name: kName, expr: ge}
 		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
 		if id, ok := ge.(*IdentExpr); ok {
 			grpCanon[id.Path()] = kName
@@ -4468,19 +4459,8 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			default:
 				if n.Name == "ARRAY_TO_STRING" && len(n.Args) > 0 {
 					key := grpCanon[exprCanonicalKeyWith(n.Args[0], normGroupIdent)]
-					if i := slices.Index(grpKeyNames, key); i >= 0 {
-						operand, err := lowerArrayToStringOperand(n.Args[0], src.lookupColumnType, func(e Expr) (*query.Expr, error) {
-							return lowerExprForMem(e, src, ec.params)
-						})
-						if err != nil {
-							return nil, err
-						}
-						if operand != nil {
-							grpExprs[i], err = compileLoweredMemExpr(operand, src, ec.params)
-							if err != nil {
-								return nil, err
-							}
-						}
+					if i := slices.IndexFunc(grpKeys, func(k groupKey) bool { return k.name == key }); i >= 0 {
+						grpKeys[i].arrayToStringOperand = true
 					}
 				}
 				newArgs := make([]Expr, len(n.Args))
@@ -4687,6 +4667,25 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		newOrd[i].Expr = re
 	}
 
+	// Compile each key once with its consumers known, so any custom nodes are
+	// lifted normally and array casts run before hashing the group key.
+	for i := range grpKeys {
+		key := &grpKeys[i]
+		expr := key.expr
+		if key.arrayToStringOperand {
+			var err error
+			expr, err = prepareArrayToStringOperand(expr, src.lookupColumnType)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		var err error
+		key.compiled, err = compileMemExpr(expr, src, ec.params)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+
 	// Build groups.
 	type groupState struct {
 		keys         []query.Value
@@ -4739,18 +4738,18 @@ func (ec *extendedExecCtx) execMemGroupBy(
 
 	buckets := make(map[uint64][]*groupState)
 	var groups []*groupState
-	keyBuf := make([]query.Value, len(grpExprs))
+	keyBuf := make([]query.Value, len(grpKeys))
 
 	for _, row := range src.rows {
-		for i, ce := range grpExprs {
-			v, err := ce.eval(row)
+		for i, key := range grpKeys {
+			v, err := key.compiled.eval(row)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			keyBuf[i] = v
 		}
 		var gs *groupState
-		if len(grpExprs) == 0 {
+		if len(grpKeys) == 0 {
 			if len(groups) == 0 {
 				var err error
 				gs, err = newGroupState(nil)
@@ -4941,7 +4940,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	}
 
 	// Scalar aggregate without GROUP BY on empty input produces 1 row.
-	if len(groups) == 0 && len(grpExprs) == 0 {
+	if len(groups) == 0 && len(grpKeys) == 0 {
 		gs, err := newGroupState(nil)
 		if err != nil {
 			return nil, nil, nil, err
@@ -4950,14 +4949,20 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	}
 
 	// Build grouped memTable.
-	outCols := make([]string, 0, len(grpKeyNames)+len(aggs))
-	outCols = append(outCols, grpKeyNames...)
+	outCols := make([]string, 0, len(grpKeys)+len(aggs))
+	for _, key := range grpKeys {
+		outCols = append(outCols, key.name)
+	}
 	for _, a := range aggs {
 		outCols = append(outCols, a.name)
 	}
 	grpTbl := newMemTable(outCols)
-	for i, isArr := range grpKeyIsArray {
-		if isArr {
+	for i, key := range grpKeys {
+		if (key.compiled != nil && key.compiled.slotOnly && src.isPGArray(key.compiled.slotIdx)) ||
+			exprProducesPGArray(key.expr, func(id *IdentExpr) bool {
+				slot, subPath, ok := src.resolvePath(id.Path())
+				return ok && subPath == "" && src.isPGArray(slot)
+			}) {
 			markAsPGArrayCol(&grpTbl.asPGArrayCols, i)
 		}
 	}
@@ -4968,7 +4973,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 			return false
 		}) {
-			markAsPGArrayCol(&grpTbl.asPGArrayCols, len(grpKeyNames)+i)
+			markAsPGArrayCol(&grpTbl.asPGArrayCols, len(grpKeys)+i)
 		}
 	}
 	grpTbl.databaseName = src.databaseName
@@ -4983,9 +4988,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				if err != nil {
 					return nil, nil, nil, err
 				}
-				row[len(grpKeyNames)+i] = val
+				row[len(grpKeys)+i] = val
 			} else {
-				row[len(grpKeyNames)+i] = gs.accs[i].result()
+				row[len(grpKeys)+i] = gs.accs[i].result()
 			}
 		}
 		if err := ec.budget.addValues(row); err != nil {
@@ -5106,6 +5111,8 @@ func exprHasCustomNode(e Expr) bool {
 		}
 		return false
 	case *CastExpr:
+		return exprHasCustomNode(n.Expr)
+	case *arrayToStringCastExpr:
 		return exprHasCustomNode(n.Expr)
 	case *ArrayExpr:
 		for _, elem := range n.Elements {
@@ -5517,6 +5524,14 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 			cp := *x
 			cp.Expr = ch
 			return &cp, nil
+		case *arrayToStringCastExpr:
+			ch, err := walk(x.Expr)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Expr = ch
+			return &cp, nil
 		case *ArrayExpr:
 			elems := make([]Expr, len(x.Elements))
 			for i, elem := range x.Elements {
@@ -5824,6 +5839,12 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			return query.Call("JSON_TEXT", out), nil
 		}
 		return out, nil
+	case *arrayToStringCastExpr:
+		ch, err := lowerExprForMem(n.Expr, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		return lowerArrayToStringCast(ch, n.TargetType)
 	case *CastExpr:
 		ch, err := lowerExprForMem(n.Expr, tbl, params)
 		if err != nil {

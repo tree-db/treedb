@@ -79,7 +79,9 @@ Arrays can have up to six matching dimensions. Typed array casts use a 10 MiB
 input and decoded-byte limit and a one-million-element limit. Join results are
 limited to 10 MiB. Malformed literals and invalid integer elements return
 `22P02`, out-of-range integers return `22003`, and ragged array constructors
-return `2202E`. Explicit lower-bound syntax, binary array binds, and other
+return `2202E`. Untyped string elements in a bare constructor adopt the
+compatible typed elements' common type. Incompatible element types return
+`42804` or `42846`. Explicit lower-bound syntax, binary array binds, and other
 element representations such as floats are outside this support.
 
 ## Embedding `protocol/pgwire` in Go

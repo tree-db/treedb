@@ -9,6 +9,62 @@ import (
 	"treedb.dev/query"
 )
 
+// arrayToStringCastExpr preserves the scoped cast semantics through expression
+// lowering, including when a grouped key needs custom expressions lifted.
+type arrayToStringCastExpr struct{ CastExpr }
+
+func prepareArrayToStringOperand(e Expr, lookup sqlColTypeLookup) (Expr, error) {
+	switch x := e.(type) {
+	case *ArrayExpr:
+		resolved, _, err := resolveArrayToStringConstructor(x, lookup)
+		return resolved, err
+	case *CastExpr:
+		if target, err := normalizeCastTargetType(x.TargetType); err == nil && strings.HasSuffix(target, "[]") {
+			input, err := resolveNestedArrayConstructors(x.Expr, lookup)
+			if err != nil {
+				return nil, err
+			}
+			return &arrayToStringCastExpr{CastExpr{Expr: input, TargetType: target}}, nil
+		}
+	case *FuncExpr:
+		if x.Name == "COALESCE" {
+			var out *FuncExpr
+			for i, arg := range x.Args {
+				prepared, err := prepareArrayToStringOperand(arg, lookup)
+				if err != nil {
+					return nil, err
+				}
+				if prepared != arg {
+					if out == nil {
+						cp := *x
+						cp.Args = append([]Expr(nil), x.Args...)
+						out = &cp
+					}
+					out.Args[i] = prepared
+				}
+			}
+			if out != nil {
+				return out, nil
+			}
+		}
+	}
+	return e, nil
+}
+
+func resolveNestedArrayConstructors(e Expr, lookup sqlColTypeLookup) (Expr, error) {
+	array, ok := e.(*ArrayExpr)
+	if !ok {
+		return e, nil
+	}
+	for _, elem := range array.Elements {
+		if nested, ok := elem.(*ArrayExpr); ok && nested.explicit {
+			resolved, _, err := resolveArrayToStringConstructor(array, lookup)
+			return resolved, err
+		}
+	}
+	return e, nil
+}
+
 // resolveArrayToStringConstructor coerces untyped strings and parameters
 // using the typed elements of an uncast SQL array constructor.
 // Explicit casts already supply their target. A nested ARRAY starts a new
@@ -56,25 +112,30 @@ func resolveArrayToStringConstructor(array *ArrayExpr, lookup sqlColTypeLookup) 
 	if common == "" {
 		common = "TEXT"
 	}
-	coerceUntypedArrayElements(out, common)
+	coerceArrayToStringElements(out, common, lookup)
 	return out, strings.TrimSuffix(common, "[]"), nil
 }
 
-func coerceUntypedArrayElements(array *ArrayExpr, target string) {
+func coerceArrayToStringElements(array *ArrayExpr, target string, lookup sqlColTypeLookup) {
 	for i, expr := range array.Elements {
+		if nested, ok := expr.(*ArrayExpr); ok {
+			childTarget := target
+			if nested.explicit {
+				childTarget = strings.TrimSuffix(target, "[]")
+			}
+			coerceArrayToStringElements(nested, childTarget, lookup)
+			continue
+		}
+		typ := arrayToStringElementType(expr, lookup)
+		untyped := false
 		switch x := expr.(type) {
-		case *ArrayExpr:
-			if !x.explicit {
-				coerceUntypedArrayElements(x, target)
-			}
 		case *LiteralExpr:
-			if x.Val.Kind == query.KindString && target != "TEXT" {
-				array.Elements[i] = &CastExpr{Expr: x, TargetType: target}
-			}
+			untyped = x.Val.Kind == query.KindString
 		case *ParamExpr:
-			if target != "TEXT" {
-				array.Elements[i] = &CastExpr{Expr: x, TargetType: target}
-			}
+			untyped = true
+		}
+		if (untyped && target != "TEXT") || (target == "FLOAT64" && arrayNumericRank(typ) != 0 && typ != target) {
+			array.Elements[i] = &CastExpr{Expr: expr, TargetType: target}
 		}
 	}
 }
@@ -158,6 +219,8 @@ func arrayToStringElementType(expr Expr, lookup sqlColTypeLookup) string {
 		}
 	case *UnaryExpr:
 		return arrayToStringElementType(x.Child, lookup)
+	case *InExpr, *resolvedInSubqueryExpr, *resolvedExistsExpr:
+		return "BOOL"
 	}
 	return ""
 }

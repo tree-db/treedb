@@ -24,6 +24,7 @@ func TestPGPopulateViewCreatorPathAndCatalogFields(t *testing.T) {
 		`CREATE SCHEMA tenant`,
 		`CREATE TABLE shape (n INTEGER)`,
 		`CREATE TABLE tenant.shape (other TEXT)`,
+		`CREATE VIEW alias_v AS SELECT d.X FROM (SELECT n AS X FROM jsonb_populate_record(NULL::shape, '{"n":7}')) d`,
 		`CREATE VIEW scalar_pop AS SELECT (SELECT n FROM jsonb_populate_record(NULL::shape, '{"n":7}')) AS n`,
 		`CREATE VIEW wrapped_pop AS SELECT COALESCE((SELECT n FROM json_populate_record(NULL::shape, '{"n":8}')), 0) AS n`,
 		`CREATE TABLE case_shape ("A" INTEGER, "a" TEXT)`,
@@ -39,6 +40,8 @@ func TestPGPopulateViewCreatorPathAndCatalogFields(t *testing.T) {
 		sql  string
 		want []string
 	}{
+		{`SELECT data_type FROM information_schema.columns WHERE table_schema='public' AND table_name='alias_v'`, []string{"integer"}},
+		{`SELECT * FROM alias_v`, []string{"7"}},
 		{`SELECT n FROM scalar_pop`, []string{"7"}},
 		{`SELECT n FROM wrapped_pop`, []string{"8"}},
 		{`SELECT column_name,data_type FROM information_schema.columns

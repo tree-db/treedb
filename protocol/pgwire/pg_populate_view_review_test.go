@@ -54,4 +54,19 @@ func TestPGWirePopulateViewProjectionAndSearchPath(t *testing.T) {
 	describeAndExecute("visible_explicit", `SELECT amount FROM visible_pop`, "amount", 9)
 	exec(`ROLLBACK`)
 	describeAndExecute("qualified", `SELECT * FROM tenant.visible_pop`, "amount", 9)
+
+	describeAndExecute("aliased", `SELECT Total FROM (SELECT amount AS Total FROM jsonb_populate_record(NULL::shape, '{"amount":7}')) s`, "Total", 7)
+	describeAndExecute("quoted", `SELECT s."Total" FROM (SELECT amount AS "Total" FROM jsonb_populate_record(NULL::shape, '{"amount":7}')) s`, "Total", 7)
+
+	// Replace a nested source without changing the prepared result signature.
+	// The new definition no longer mentions a populate function.
+	exec(`CREATE OR REPLACE VIEW inner_pop AS SELECT 8::INT4 AS amount`)
+	client.writeBind("replaced", "nested", nil, nil, []int16{FormatBinary})
+	client.writeExecute("replaced", 0)
+	client.writeSync()
+	got := client.readUntilReady(t)
+	want := [][][]byte{{binary.BigEndian.AppendUint32(nil, 8)}}
+	if got.err != nil || !reflect.DeepEqual(got.rows, want) {
+		t.Errorf("replaced nested view: rows %v, error %v, want %v", got.rows, got.err, want)
+	}
 }

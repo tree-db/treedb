@@ -914,8 +914,11 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 	// Phase 2: Execute collection-layer maintenance (if needed) followed by
 	// outer (*treedb.DB).CompactStorage as the single core executor.
+	// When actionable sealed leaf_vlog generation count reaches the Band-1 floor,
+	// use CompactStorageFull so small-generation consolidation (Full-mode policy)
+	// can actually pack live small generations instead of no-oping in Quick mode.
 	mode := CompactStorageQuick
-	if assessment.band == bgStorageBandBloated || !autonomous {
+	if assessment.band == bgStorageBandBloated || !autonomous || assessment.actionableLeafGens >= defaultBgCompactBand1LeafGenCount {
 		mode = CompactStorageFull
 	}
 
@@ -1057,12 +1060,14 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				afterIndexVacuumActionable := coreStats.RemainingDebt.IndexVacuumRequired &&
 					runtime.GOOS != "windows" &&
 					!afterIndexVacuumUnsupported
-				afterCoreDebtRemains := afterCoreReclaimable > 0 || afterIndexVacuumActionable
 				afterCoreStats := CompactStorageStats{
 					Before:        coreStats.After,
 					Phases:        coreStats.Phases,
 					RemainingDebt: coreStats.RemainingDebt,
 				}
+				afterLeafPackGens, _ := actionableCoreLeafPackDebt(afterCoreStats)
+				afterActionableLeafGens := afterLeafPackGens + coreStats.RemainingDebt.LeafGCGenerations
+				afterCoreDebtRemains := afterCoreReclaimable > 0 || afterIndexVacuumActionable || afterActionableLeafGens >= defaultBgCompactBand1LeafGenCount
 				// If compaction reclaimed bytes and drove core storage back into Band 0
 				// (e.g., reclaiming < 2 MiB on a small DB while a few KiB of unsupported
 				// leaf-pack debt remain below Band 1), treat it as progress so the next
@@ -1109,8 +1114,6 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				// so continuous writers do not stall in 10m backoff mid-convergence,
 				// while quiescent or zero-work irreducible debt still backs off.
 				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes
-				afterLeafPackGens, _ := actionableCoreLeafPackDebt(afterCoreStats)
-				afterActionableLeafGens := afterLeafPackGens + coreStats.RemainingDebt.LeafGCGenerations
 				leafGensReduced := assessment.actionableLeafGens >= defaultBgCompactBand1LeafGenCount &&
 					afterActionableLeafGens < assessment.actionableLeafGens
 				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || leafGensReduced || deferredOnContention || activeWriteDilution)

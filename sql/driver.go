@@ -797,6 +797,7 @@ type sqlConn struct {
 	connector                 *Connector
 	closeConnectorOnConnClose bool
 	activeTx                  *collections.Transaction
+	txStartMicros             int64
 	inReadOnlyTx              bool
 	txManagedByDriver         bool
 	inAutocommitConstraintTx  bool
@@ -1210,6 +1211,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 		return &showSearchPathRows{val: c.formatSearchPath()}, nil
 	}
+	ctx = c.withInsertStatementTimestamp(ctx, stmt)
 	ctx = c.withSeqSession(ctx)
 	ctx = c.withTypeSession(ctx)
 	ctx = c.withSearchPathSession(ctx)
@@ -1499,6 +1501,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return c.execSetSearchPath(ctx, sp)
 	}
+	ctx = c.withInsertStatementTimestamp(ctx, stmt)
 	ctx = c.withSeqSession(ctx)
 	ctx = c.withTypeSession(ctx)
 	ctx = c.withSearchPathSession(ctx)

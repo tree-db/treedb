@@ -72,6 +72,9 @@ func TestPGWireCurrentTimestampPreparedBanking(t *testing.T) {
 	}
 
 	bind("implicit_first", "12")
+	if err := client.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(20 * time.Millisecond)
 	bind("implicit_second", "13")
 	client.writeSync()
@@ -86,4 +89,39 @@ func TestPGWireCurrentTimestampPreparedBanking(t *testing.T) {
 	if got := read("14"); got == implicit {
 		t.Fatalf("next Execute reused implicit timestamp %q", got)
 	}
+
+	client.writeParse("history_return", `INSERT INTO pgbench_history (tid,delta,mtime) VALUES (1,$1,CURRENT_TIMESTAMP) RETURNING mtime`, nil)
+	client.writeBind("first_return", "history_return", nil, [][]byte{[]byte("15")}, nil)
+	client.writeExecute("first_return", 0)
+	if err := client.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	bind("follow_return", "16")
+	client.writeSync()
+	res := client.readUntilReady(t)
+	if res.err != nil || len(res.rows) != 1 || len(res.rows[0]) != 1 {
+		t.Fatalf("extended RETURNING result: %+v", res)
+	}
+	if got := string(res.rows[0][0]); got != read("15") || got != read("16") {
+		t.Fatalf("RETURNING timestamp = %q, stored timestamps = %q and %q", got, read("15"), read("16"))
+	}
+
+	exec("BEGIN")
+	execute("17")
+	if rejected := client.simpleQuery(`INSERT INTO pgbench_history (delta, mtime) VALUES (18, unknown_name)`); rejected.err == nil || rejected.err.Code != "0A000" {
+		t.Fatalf("unexpected unknown name result: %+v", rejected)
+	}
+	if rejected := client.simpleQuery(`INSERT INTO pgbench_history (delta, mtime) VALUES (18, CURRENT_TIMESTAMP)`); rejected.err == nil || rejected.err.Code != "25P02" {
+		t.Fatalf("expected failed transaction state: %+v", rejected)
+	}
+	exec("ROLLBACK")
+	before = time.Now()
+	execute("18")
+	stamp = read("18")
+	got, err = time.Parse("2006-01-02 15:04:05.999999", stamp)
+	if err != nil || got.Before(before.Truncate(time.Microsecond)) || got.After(time.Now()) {
+		t.Fatalf("timestamp after rollback = %q, parsed as %v (%v), want a fresh instant", stamp, got, err)
+	}
+
 }

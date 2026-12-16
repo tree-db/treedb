@@ -245,6 +245,7 @@ func (t *sqlTx) Rollback() error {
 func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 	if c.activeTx == tx {
 		c.activeTx = nil
+		c.txStartMicros = 0
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
 		c.inAutocommitConstraintTx = false
@@ -263,38 +264,14 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 func (c *sqlConn) abortActiveTx() error {
 	unlock := c.detachTxDDLUnlock()
 	defer releaseTxDDLUnlock(unlock)
-	if c.activeTx == nil {
-		c.inReadOnlyTx = false
-		c.txManagedByDriver = false
-		c.inAutocommitConstraintTx = false
-		c.stagedTemplateJSON = nil
-		c.savepoints = nil
-		c.txDDLOps = nil
-		c.txTempTables = nil
-		c.txTypeBindings = nil
-		c.txConstraintMode = nil
-		c.txConstraintAllDeferred = nil
-		c.txDeferredFKChecks = nil
-		c.restoreLocalSearchPath()
-		return nil
-	}
 	tx := c.activeTx
-	if c.connector != nil {
+	if tx != nil && c.connector != nil {
 		cleanupRolledBackSerialSequences(c.connector.mgr, tx)
 	}
-	c.activeTx = nil
-	c.inReadOnlyTx = false
-	c.txManagedByDriver = false
-	c.inAutocommitConstraintTx = false
-	c.stagedTemplateJSON = nil
-	c.savepoints = nil
-	c.txDDLOps = nil
-	c.txTempTables = nil
-	c.txTypeBindings = nil
-	c.txConstraintMode = nil
-	c.txConstraintAllDeferred = nil
-	c.txDeferredFKChecks = nil
-	c.restoreLocalSearchPath()
+	c.clearActiveTx(tx)
+	if tx == nil {
+		return nil
+	}
 	return tx.Abort()
 }
 
@@ -961,11 +938,13 @@ func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.
 		return nil, fmt.Errorf("%w: isolation level %s is not supported", ErrTransactionsUnsupported, stdsql.IsolationLevel(opts.Isolation))
 	}
 
+	startedAt := time.Now().UnixMicro()
 	tx, err := c.connector.mgr.BeginTransaction(txOpts)
 	if err != nil {
 		return nil, err
 	}
 	c.activeTx = tx
+	c.txStartMicros = startedAt
 	c.inReadOnlyTx = opts.ReadOnly
 	c.txManagedByDriver = true
 	return &sqlTx{
@@ -991,11 +970,13 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 		if c.activeTx != nil {
 			return nil, fmt.Errorf("%w: nested transactions are not supported", ErrTransactionsUnsupported)
 		}
+		startedAt := time.Now().UnixMicro()
 		tx, err := c.connector.mgr.BeginTransaction()
 		if err != nil {
 			return nil, err
 		}
 		c.activeTx = tx
+		c.txStartMicros = startedAt
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
 		return driver.RowsAffected(0), nil

@@ -52,9 +52,9 @@ func TestCurrentTimestampPreparedBanking(t *testing.T) {
 			t.Fatalf("prepared stock history insert: %v", err)
 		}
 	}
-	before := time.Now()
+	before := time.Now().UTC()
 	exec("BEGIN")
-	afterBegin := time.Now()
+	afterBegin := time.Now().UTC()
 	time.Sleep(20 * time.Millisecond)
 	insert(ctx, 8)
 	exec("SAVEPOINT history_save")
@@ -68,13 +68,13 @@ func TestCurrentTimestampPreparedBanking(t *testing.T) {
 	}
 	verifyCurrentTimestampWindow(t, first, before, afterBegin)
 
-	txBefore := time.Now()
+	txBefore := time.Now().UTC()
 	tx, err := conn.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	txAfter := time.Now()
+	txAfter := time.Now().UTC()
 	time.Sleep(20 * time.Millisecond)
 	var stamp string
 	if err := tx.QueryRowContext(ctx, `INSERT INTO pgbench_history (tid,delta,mtime) VALUES (1,11,current_timestamp) RETURNING mtime`).Scan(&stamp); err != nil {
@@ -110,9 +110,9 @@ func TestCurrentTimestampPreparedBanking(t *testing.T) {
 		t.Fatal("unknown name accepted")
 	}
 	exec("ROLLBACK")
-	before = time.Now()
+	before = time.Now().UTC()
 	insert(ctx, 13)
-	verifyCurrentTimestampWindow(t, read(13, true), before, time.Now())
+	verifyCurrentTimestampWindow(t, read(13, true), before, time.Now().UTC())
 
 	exec(`INSERT INTO pgbench_history (tid,delta,mtime) VALUES (1,14,$1), (1,15,NULL), (1,16,'2020-01-02 03:04:05')`, "2020-01-02 03:04:05.123456")
 	if got := read(14, true); got != "2020-01-02 03:04:05.123456" {
@@ -157,7 +157,7 @@ func TestCurrentTimestampScopeAndReturning(t *testing.T) {
 		}
 	}
 
-	before := time.Now()
+	before := time.Now().UTC()
 	rows, err := db.Query(`INSERT INTO stamp_scope (id, plain, "Stamp") VALUES (1,CURRENT_TIMESTAMP,current_timestamp),(2,CurRent_TimeStamp,CURRENT_TIMESTAMP) RETURNING plain,"Stamp"`)
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestCurrentTimestampScopeAndReturning(t *testing.T) {
 	if err := rows.Err(); err != nil || count != 2 {
 		t.Fatalf("RETURNING rows = %d, err %v", count, err)
 	}
-	verifyCurrentTimestampWindow(t, first, before, time.Now())
+	verifyCurrentTimestampWindow(t, first, before, time.Now().UTC())
 }
 
 func verifyCurrentTimestampWindow(t *testing.T, stamp string, lo, hi time.Time) {

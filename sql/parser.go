@@ -1907,6 +1907,7 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			if err != nil {
 				return nil, err
 			}
+			stmt.hasCurrentTimestamp = stmt.hasCurrentTimestamp || isInsertCurrentTimestamp(e)
 			row = append(row, e)
 			if p.cur.Kind != TokComma {
 				break
@@ -1931,6 +1932,7 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			return nil, err
 		}
 		stmt.Rows = nil
+		stmt.hasCurrentTimestamp = false
 		stmt.Select = sel
 	}
 	oc, err := p.parseOnConflictClause()
@@ -5409,8 +5411,8 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		return arrayType(dimCount), 0, nil
 	}
 
-	if declaredType != nil && charLength > 0 {
-		*declaredType = upper + "(" + strconv.Itoa(charLength) + ")"
+	if declaredType != nil && (charLength > 0 || (upper == "TIMESTAMP" && typeModifiers != "")) {
+		*declaredType = upper + typeModifiers
 	}
 	return upper, vecDims, nil
 }

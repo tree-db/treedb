@@ -2976,6 +2976,7 @@ func prepareInsertRowSchema(
 	ids := make([][]byte, len(stmt.Rows))
 	rowValues := make([][]collections.RowValue, len(stmt.Rows))
 
+	var statementTimestamp string
 	for ri, row := range stmt.Rows {
 		if len(row) > len(cols) {
 			return nil, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(cols))
@@ -3027,9 +3028,20 @@ func prepareInsertRowSchema(
 				}
 				continue
 			}
-			rv, err := evalExprToRowValueContext(ctx, expr, params, sc, mgr)
-			if err != nil {
-				return nil, nil, err
+			var rv collections.RowValue
+			if sc.DeclaredType == "TIMESTAMP" && sc.Type == collections.RowColString && isInsertCurrentTimestamp(expr) {
+				if statementTimestamp == "" {
+					statementTimestamp, err = formatInsertCurrentTimestamp(ctx)
+					if err != nil {
+						return nil, nil, err
+					}
+				}
+				rv = collections.RowString(statementTimestamp)
+			} else {
+				rv, err = evalExprToRowValueContext(ctx, expr, params, sc, mgr)
+				if err != nil {
+					return nil, nil, err
+				}
 			}
 			if ut, isEnum := enumCols[sc.Name]; isEnum {
 				if ut.Kind == UserTypeDomain {

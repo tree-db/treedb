@@ -189,6 +189,27 @@ including a SET issued before the first write. An internal storage retry
 keeps the setting until the cycle ends. Outside a transaction, `DISCARD ALL` restores
 the read-committed default for the next borrower of the connection.
 
+## Timestamp values in row inserts
+
+A row table can use `CURRENT_TIMESTAMP` directly in `INSERT ... VALUES` for a
+column declared `TIMESTAMP` or `TIMESTAMP WITHOUT TIME ZONE`. This also works
+in prepared inserts and with `RETURNING`. All matching values in a statement
+use one instant. A transaction keeps its start instant across statements and
+savepoints. In autocommit, each statement uses its own start instant.
+
+TreeDB renders the instant in the execution session's time zone, UTC by
+default, at microsecond precision. For example:
+
+```sql
+CREATE TABLE history (mtime TIMESTAMP);
+INSERT INTO history VALUES (CURRENT_TIMESTAMP) RETURNING mtime;
+```
+
+Precision modifiers, `TIMESTAMPTZ` and text targets, timestamp expressions
+outside `INSERT ... VALUES`, and explicit casts of `CURRENT_TIMESTAMP` are
+unsupported. Quoted and qualified names follow identifier lookup. Use a
+bound parameter, timestamp literal, or `NULL` as appropriate for the column.
+
 ## Populating a row type from JSON
 
 Create a table with a declared row schema and use its name as the base

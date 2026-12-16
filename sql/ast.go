@@ -267,6 +267,8 @@ type InsertStmt struct {
 	OnConflict *OnConflictClause
 	Returning  []SelectItem
 	NumParam   int
+
+	hasCurrentTimestamp bool
 }
 
 func (*InsertStmt) stmtNode() {}

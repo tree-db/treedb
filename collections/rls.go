@@ -864,17 +864,17 @@ func (c *Collection) SearchVectorsExactContext(ctx context.Context, query []floa
 	return c.searchVectorsExactWithRead(query, opts, nil)
 }
 
-// SearchTextContext runs SearchText while enforcing RLS from ctx.
+// SearchTextContext runs SearchText while honoring ctx cancellation and enforcing RLS from ctx.
 func (c *Collection) SearchTextContext(ctx context.Context, opts TextSearchOptions) (TextSearchResponse, error) {
 	if !c.RLSEnabled() {
-		return c.SearchText(opts)
+		return c.searchTextUncheckedContext(ctx, opts)
 	}
 	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
 	if err != nil {
 		return TextSearchResponse{}, err
 	}
 	if bypass {
-		return c.searchTextUnchecked(opts)
+		return c.searchTextUncheckedContext(ctx, opts)
 	}
 	// Build the RLS-visible document ID set and apply it inside text search
 	// before TopK truncation so foreign documents never crowd out owned hits.
@@ -888,7 +888,7 @@ func (c *Collection) SearchTextContext(ctx context.Context, opts TextSearchOptio
 	rlsIDs := sortedScalarIDs(&allowedSet)
 	fetchOpts.textV2AllowedIDs = rlsIDs
 	fetchOpts.rlsAllowedIDs = rlsIDs
-	resp, err := c.searchTextUnchecked(fetchOpts)
+	resp, err := c.searchTextUncheckedContext(ctx, fetchOpts)
 	if err != nil {
 		return resp, err
 	}
@@ -896,6 +896,11 @@ func (c *Collection) SearchTextContext(ctx context.Context, opts TextSearchOptio
 	projected := len(opts.DocumentFetchOptions.IncludePaths) > 0 || len(opts.DocumentFetchOptions.ExcludePaths) > 0
 	var scratch []byte
 	for _, r := range resp.Results {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return TextSearchResponse{}, err
+			}
+		}
 		doc := r.Document
 		if projected || len(doc) == 0 {
 			fetched, found, getErr := c.getIntoUnchecked(r.DocumentID, scratch[:0])

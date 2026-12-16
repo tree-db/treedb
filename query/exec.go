@@ -656,18 +656,11 @@ func (cp *CompiledPlan) execTextBM25F(ctx context.Context, stats *ExecutionStats
 		Fuzzy:            spec.Fuzzy,
 		Phrase:           spec.Phrase,
 		TopK:             topK,
+		ResultMode:       collections.TextSearchResultModeScoreOnly,
 		CandidateLimit:   spec.CandidateLimit,
 		IncludeDocuments: needDocs,
 	}
-	var (
-		resp collections.TextSearchResponse
-		err  error
-	)
-	if cp.col.RLSEnabled() {
-		resp, err = cp.col.SearchTextContext(ctx, textOpts)
-	} else {
-		resp, err = cp.col.SearchText(textOpts)
-	}
+	resp, err := cp.col.SearchTextContext(ctx, textOpts)
 	if err != nil {
 		return nil, err
 	}

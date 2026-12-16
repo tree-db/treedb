@@ -174,15 +174,21 @@ charges each retained row against the query memory budget set by
 `sql.WithMaxMemoryBytes`, including when it is passed to pgwire via
 `Config.SQLOptions`. Failure returns an error without partial rows.
 
-The row schema catalog stores additional optional SQL type metadata
-where the row encoding alone would lose the declared type, such as
-`INTEGER`, `SMALLINT`, `REAL`, `VARCHAR` and `JSON`. Row data bytes are
-unchanged. Earlier schemas without this metadata use their canonical
-storage types, for example `BIGINT` for an integer stored as int64.
-Before downgrading to an older writer, take a backup. An older binary
-can discard these declarations when it rewrites a collection's metadata.
-Restore the backup before upgrading again if the declarations must be
-preserved.
+The row schema catalog can retain SQL declarations such as `INTEGER`,
+`SMALLINT`, `REAL`, `DATE`, `VARCHAR(n)`, and `JSON`. Population applies
+date input validation and character limits. The wire representation of a
+populated `DATE` field is text. The catalog also records whether a
+mixed-case field was declared unquoted so population can use its
+lowercase spelling. Quoted field names match JSON keys exactly.
+Unquoted type lookup tries the folded table name and then the spelling
+used in the query, which can reference a case-preserving TreeDB table.
+
+Earlier schemas use the canonical storage type and stored field name
+where the declaration was unavailable, for example `BIGINT` for an
+integer stored as int64. This optional metadata leaves row data bytes
+unchanged. Take a backup before downgrading. An older writer can discard
+these declarations when it rewrites a collection's metadata. Restore
+the backup before upgrading again if the declarations must be preserved.
 
 Run the Embedded SQL and pgwire regression cases from the repository
 root with the parallelism assigned to the compute lease.

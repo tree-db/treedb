@@ -35,7 +35,9 @@ type RowColumnDef struct {
 	Name string        `json:"name"`
 	Type RowColumnType `json:"type"`
 	// DeclaredType preserves SQL types that share a row storage type.
-	DeclaredType     string `json:"declared_type,omitempty"`
+	DeclaredType string `json:"declared_type,omitempty"`
+	// FoldName marks unquoted SQL names with a distinct lowercase spelling.
+	FoldName         bool   `json:"fold_name,omitempty"`
 	Nullable         bool   `json:"nullable,omitempty"`
 	PrimaryKey       bool   `json:"primary_key,omitempty"`
 	AutoIncrement    bool   `json:"auto_increment,omitempty"`

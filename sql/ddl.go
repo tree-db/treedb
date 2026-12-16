@@ -996,7 +996,8 @@ func buildCreateTableMetaWithTxAndCatalog(
 				cols[i] = collections.RowColumnDef{
 					Name:             col.Name,
 					Type:             mappedCols[i].rowType,
-					DeclaredType:     declaredRowColumnType(col.TypeName),
+					DeclaredType:     declaredRowColumnType(col.TypeName, col.declaredType),
+					FoldName:         col.foldName,
 					Nullable:         col.Nullable,
 					PrimaryKey:       col.PrimaryKey,
 					AutoIncrement:    col.AutoIncrement,
@@ -1617,7 +1618,7 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if rc.ArrayElementType != "" {
 				typeName = rc.ArrayElementType + "[]"
 			} else if rc.DeclaredType != "" {
-				typeName = rc.DeclaredType
+				typeName, _, _ = strings.Cut(rc.DeclaredType, "(")
 			}
 			var genExpr string
 			if lc.IncludeGenerated && rc.GeneratedExpr != "" {
@@ -1626,6 +1627,8 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			cols = append(cols, ColumnDef{
 				Name:          rc.Name,
 				TypeName:      typeName,
+				declaredType:  rc.DeclaredType,
+				foldName:      rc.FoldName,
 				VectorDims:    vecDims[rc.Name],
 				Nullable:      rc.Nullable,
 				PrimaryKey:    lc.IncludeIndexes && rc.PrimaryKey,
@@ -1765,7 +1768,10 @@ func rebindCheckExprSQL(exprSQL, srcTable string) string {
 
 // declaredRowColumnType stores the SQL spelling only when the physical
 // row type cannot recover the Postgres input type and output descriptor.
-func declaredRowColumnType(typeName string) string {
+func declaredRowColumnType(typeName, declaredType string) string {
+	if declaredType != "" {
+		return declaredType
+	}
 	switch t := strings.ToUpper(strings.TrimSpace(typeName)); t {
 	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
 		return "SMALLINT"
@@ -1775,8 +1781,8 @@ func declaredRowColumnType(typeName string) string {
 		return "REAL"
 	case "JSON":
 		return "JSON"
-	case "VARCHAR":
-		return "VARCHAR"
+	case "DATE", "VARCHAR":
+		return t
 	}
 	return ""
 }
@@ -4871,7 +4877,8 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	newCols[len(oldCols)] = collections.RowColumnDef{
 		Name:             colDef.Name,
 		Type:             mc.rowType,
-		DeclaredType:     declaredRowColumnType(colDef.TypeName),
+		DeclaredType:     declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+		FoldName:         colDef.foldName,
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
@@ -5852,7 +5859,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if act.Using == nil && mc.rowType != c.def.Type && !alterCanImplicitCast(c.def.Type, mc.rowType) {
 				return fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", c.def.Name, act.TypeName)
 			}
-			c.def.DeclaredType = declaredRowColumnType(act.TypeName)
+			c.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			if mc.rowType != c.def.Type || act.Using != nil {
 				c.retyped = true
 				c.def.Type = mc.rowType

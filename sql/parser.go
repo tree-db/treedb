@@ -3700,6 +3700,7 @@ func (p *parser) parseCastTypeNameWithRelation(target *populateCastTarget) (stri
 	}
 	if target != nil {
 		target.name = populateTypeIdentifier(name, quoted)
+		target.spelling = name
 		target.quoted = quoted
 	}
 	// Allow optional schema prefix such as pg_catalog.int4 or myschema.my_enum.
@@ -3713,6 +3714,7 @@ func (p *parser) parseCastTypeNameWithRelation(target *populateCastTarget) (stri
 		if target != nil {
 			target.schema = target.name
 			target.name = populateTypeIdentifier(second, secondQuoted)
+			target.spelling = second
 			target.quoted = secondQuoted
 		}
 		if strings.EqualFold(name, "pg_catalog") || strings.EqualFold(name, "public") {
@@ -4395,7 +4397,7 @@ func (p *parser) parseAlterColumn() (AlterTableAction, error) {
 // parseAlterColumnType parses "TYPE <type> [USING <expr>]" (cursor on TYPE).
 func (p *parser) parseAlterColumnType(act AlterTableAction) (AlterTableAction, error) {
 	p.advance() // TYPE
-	typeName, dims, err := p.parseSQLColumnType()
+	typeName, dims, err := p.parseSQLColumnType(&act.declaredType)
 	if err != nil {
 		return act, err
 	}
@@ -4700,11 +4702,13 @@ func isSerialSQLType(typeName string) bool {
 }
 
 func (p *parser) parseColumnDef() (ColumnDef, error) {
+	quoted := p.cur.Kind == TokQuotedIdent
 	name, err := p.expectIdent()
 	if err != nil {
 		return ColumnDef{}, err
 	}
-	typeName, vecDims, err := p.parseSQLColumnType()
+	var declaredType string
+	typeName, vecDims, err := p.parseSQLColumnType(&declaredType)
 	if err != nil {
 		return ColumnDef{}, err
 	}
@@ -4712,6 +4716,8 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 	col := ColumnDef{
 		Name:          name,
 		TypeName:      typeName,
+		declaredType:  declaredType,
+		foldName:      !quoted && name != strings.ToLower(name),
 		VectorDims:    vecDims,
 		Nullable:      !isSerial,
 		AutoIncrement: isSerial,
@@ -5174,7 +5180,7 @@ func (p *parser) parseFKReferentialAction() (string, error) {
 	return "", fmt.Errorf("%w: expected CASCADE, RESTRICT, NO ACTION, or SET NULL, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 }
 
-func (p *parser) parseSQLColumnType() (string, int, error) {
+func (p *parser) parseSQLColumnType(declaredType *string) (string, int, error) {
 	rawType, err := p.expectIdent()
 	if err != nil {
 		return "", 0, err
@@ -5203,7 +5209,7 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		upper = "VARBIT"
 	}
 
-	vecDims := 0
+	vecDims, varcharLength := 0, 0
 	// Handle VECTOR(N), VARCHAR(N), CHAR(N), NUMERIC(p[,s]), DECIMAL(p[,s]), TIMESTAMP(p), TIMESTAMPTZ(p)
 	if p.cur.Kind == TokLParen {
 		p.advance()
@@ -5243,6 +5249,9 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		case "VARCHAR", "CHAR", "BIT", "VARBIT":
 			if n <= 0 {
 				return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %d", ErrSyntax, upper, n)
+			}
+			if upper == "VARCHAR" {
+				varcharLength = n
 			}
 		case "NUMERIC", "DECIMAL":
 			if n <= 0 {
@@ -5340,6 +5349,9 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		return upper + strings.Repeat("[]", dimCount), 0, nil
 	}
 
+	if varcharLength > 0 {
+		*declaredType = "VARCHAR(" + strconv.Itoa(varcharLength) + ")"
+	}
 	return upper, vecDims, nil
 }
 

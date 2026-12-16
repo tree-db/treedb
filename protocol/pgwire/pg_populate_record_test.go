@@ -76,6 +76,42 @@ func TestPGWirePopulateRecord(t *testing.T) {
 	}
 }
 
+func TestPGWirePopulateRecordDeclaredFields(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	for _, stmt := range []string{
+		`CREATE SCHEMA row_type_test`,
+		`CREATE TABLE row_type_test.UpperShape (Amount INTEGER, "Exact" VARCHAR(2), d DATE)`,
+		`SET search_path TO row_type_test`,
+	} {
+		if res := client.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("%s: %v", stmt, res.err)
+		}
+	}
+
+	client.writeParse("fields", `SELECT * FROM jsonb_populate_record(NULL::UpperShape, $1)`, nil)
+	client.writeDescribe('S', "fields")
+	doc := `{"amount":42,"Amount":9,"Exact":"ok","exact":"x","d":"2026-12-15"}`
+	client.writeBind("result", "fields", []int16{FormatText}, [][]byte{[]byte(doc)}, []int16{FormatText})
+	client.writeExecute("result", 0)
+	client.writeSync()
+	got := client.readUntilReady(t)
+	if got.err != nil || len(got.cols) != 3 {
+		t.Fatalf("result columns %+v, error %v", got.cols, got.err)
+	}
+	names := []string{"amount", "Exact", "d"}
+	oids := []uint32{OIDInt4, OIDVarchar, OIDText}
+	for i, col := range got.cols {
+		if col.Name != names[i] || col.OID != oids[i] {
+			t.Fatalf("column %d = %+v, want %s (OID %d)", i, col, names[i], oids[i])
+		}
+	}
+	if want := [][][]byte{{[]byte("42"), []byte("ok"), []byte("2026-12-15")}}; !reflect.DeepEqual(got.rows, want) {
+		t.Fatalf("rows = %q, want %q", got.rows, want)
+	}
+}
+
 func TestPGWirePopulateRecordBudget(t *testing.T) {
 	env := startTestServer(t, Config{DefaultEngine: "row", SQLOptions: []tdbsql.Option{tdbsql.WithMaxMemoryBytes(512)}})
 	client := dialPG(t, "tcp", env.addr, false)

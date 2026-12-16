@@ -852,6 +852,9 @@ func (ec *extendedExecCtx) execLateralJoin(
 			if err != nil {
 				return nil, 0, err
 			}
+			if _, err := populateRecordRowBase(tf.Args[0].(*CastExpr), schema); err != nil {
+				return nil, 0, err
+			}
 			rightSchema = schema.table(rightAlias)
 		} else if j.TableFunc != nil {
 			cols := tableFuncColumnNames(j.TableFunc, j.Alias, j.ColumnAliases)

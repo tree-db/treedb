@@ -638,7 +638,8 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	newCols[len(oldCols)] = collections.RowColumnDef{
 		Name:             colDef.Name,
 		Type:             mc.rowType,
-		DeclaredType:     declaredRowColumnType(colDef.TypeName),
+		DeclaredType:     declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+		FoldName:         colDef.foldName,
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
@@ -957,6 +958,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if act.Using == nil && mc.rowType != colPlan.def.Type && !alterCanImplicitCast(colPlan.def.Type, mc.rowType) {
 				return nil, fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", colPlan.def.Name, act.TypeName)
 			}
+			colPlan.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			if mc.rowType != colPlan.def.Type || act.Using != nil {
 				colPlan.retyped = true
 				colPlan.def.Type = mc.rowType

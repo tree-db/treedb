@@ -309,6 +309,8 @@ type ForeignKeyConstraintDef struct {
 type ColumnDef struct {
 	Name          string
 	TypeName      string // normalized uppercase SQL type name
+	declaredType  string // SQL type spelling with a retained modifier
+	foldName      bool   // unquoted identifier with a distinct folded spelling
 	VectorDims    int    // optional positive dimension for VECTOR(N) / FLOAT32[N]
 	Nullable      bool   // true unless NOT NULL, PRIMARY KEY, or SERIAL is specified
 	PrimaryKey    bool
@@ -494,6 +496,7 @@ type AlterTableAction struct {
 	Cascade            bool   // DROP COLUMN / DROP CONSTRAINT ... CASCADE (RESTRICT is the default)
 	Default            Expr   // SET DEFAULT expression
 	TypeName           string // SET DATA TYPE target (normalized uppercase)
+	declaredType       string // SET DATA TYPE spelling with a retained modifier
 	VectorDims         int
 	Using              Expr // optional TYPE ... USING expression
 	ConstraintName     string
@@ -657,6 +660,7 @@ func (*CastExpr) exprNode() {}
 
 type populateCastTarget struct {
 	name      string
+	spelling  string // exact spelling for case-preserving TreeDB relation names
 	schema    string
 	quoted    bool
 	modifiers bool

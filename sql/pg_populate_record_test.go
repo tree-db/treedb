@@ -88,6 +88,7 @@ func TestPGPopulateRecord(t *testing.T) {
 		{`SELECT * FROM jsonb_populate_record(NULL, '{}')`, "42804"},
 		{`SELECT * FROM jsonb_populate_record(7::int, '{}')`, "42804"},
 		{`SELECT * FROM jsonb_populate_record(ROW(1,2)::populate_shape, '{}')`, "42846"},
+		{`SELECT * FROM populate_empty s CROSS JOIN LATERAL jsonb_populate_record(ROW(s.id)::populate_shape, s.doc) r`, "42846"},
 		{`SELECT * FROM jsonb_populate_record(ROW('bad',NULL,NULL)::populate_json, '{}')`, "22P02"},
 		{`SELECT * FROM jsonb_populate_record(ROW(NULL,'bad',NULL)::populate_json, '{}')`, "22P02"},
 		{`SELECT * FROM jsonb_populate_record(ROW(NULL,NULL,ARRAY['bad'])::populate_json, '{}')`, "22P02"},
@@ -135,9 +136,9 @@ func TestPGPopulateRecordDeclaredTypeAfterReopen(t *testing.T) {
 	}
 	db := open()
 	for _, statement := range []string{
-		`CREATE TABLE typed_shape (id BIGINT PRIMARY KEY, val BIGINT)`,
-		`ALTER TABLE typed_shape ALTER COLUMN val TYPE SMALLINT`,
-		`ALTER TABLE typed_shape ADD COLUMN score INTEGER`,
+		`CREATE TABLE UpperShape (id BIGINT PRIMARY KEY, val BIGINT, Amount INT, "Exact" TEXT, d DATE, v VARCHAR(2), retired VARCHAR(2))`,
+		`ALTER TABLE UpperShape ALTER COLUMN val TYPE SMALLINT, ALTER COLUMN retired TYPE TEXT`,
+		`ALTER TABLE UpperShape ADD COLUMN Score INTEGER`,
 	} {
 		if _, err := db.Exec(statement); err != nil {
 			t.Fatalf("%s: %v", statement, err)
@@ -148,28 +149,43 @@ func TestPGPopulateRecordDeclaredTypeAfterReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`ALTER TABLE typed_shape ADD COLUMN tx_score INTEGER`); err != nil {
+	if _, err := tx.Exec(`ALTER TABLE UpperShape ADD COLUMN TxScore INTEGER`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE UpperShape ALTER COLUMN v TYPE VARCHAR(3)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`CREATE TABLE typed_like (LIKE typed_shape)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE typed_like (LIKE UpperShape)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 	db = open()
-	for _, name := range []string{"typed_shape", "typed_like"} {
-		for _, doc := range []string{`{"val":32768}`, `{"score":2147483648}`, `{"tx_score":2147483648}`} {
-			rows, err := db.Query(`SELECT * FROM jsonb_populate_record(NULL::`+name+`, $1)`, doc)
+	for _, name := range []string{"UpperShape", "typed_like"} {
+		query := `SELECT amount, "Exact", d, v, retired, score, txscore FROM jsonb_populate_record(NULL::` + name + `, $1)`
+		doc := `{"amount":1,"Amount":99,"Exact":"ok","exact":"wrong","d":"2026-12-15","v":"abc","retired":"long","score":2,"txscore":3}`
+		got := pgTableFuncsW6Strings(t, db, query, doc)
+		if want := []string{"1", "ok", "2026-12-15", "abc", "long", "2", "3"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %v, want %v", name, got, want)
+		}
+		for _, tc := range []struct{ doc, state string }{
+			{`{"val":32768}`, "22003"},
+			{`{"score":2147483648}`, "22003"},
+			{`{"txscore":2147483648}`, "22003"},
+			{`{"d":"not-a-date"}`, "22007"},
+			{`{"v":"abcd"}`, "22001"},
+		} {
+			rows, err := db.Query(query, tc.doc)
 			if err == nil {
 				_ = rows.Close()
 			}
 			var state interface{ SQLState() string }
-			if !errors.As(err, &state) || state.SQLState() != "22003" {
-				t.Fatalf("for %s %s expected SQLSTATE 22003, got %v", name, doc, err)
+			if !errors.As(err, &state) || state.SQLState() != tc.state {
+				t.Fatalf("for %s %s expected SQLSTATE %s, got %v", name, tc.doc, tc.state, err)
 			}
 		}
 	}
@@ -184,6 +200,7 @@ func TestPGPopulateRecordLegacyRowSchema(t *testing.T) {
 			Engine: collections.EngineRow,
 			RowSchema: &collections.RowSchema{Columns: []collections.RowColumnDef{
 				{Name: "n", Type: collections.RowColInt64, Nullable: true},
+				{Name: "LegacyName", Type: collections.RowColString, Nullable: true},
 			}},
 		},
 	})
@@ -192,8 +209,8 @@ func TestPGPopulateRecordLegacyRowSchema(t *testing.T) {
 	}
 	db := tdbsql.OpenDB(mgr)
 	defer db.Close()
-	got := pgTableFuncsW6Strings(t, db, `SELECT n FROM jsonb_populate_record(NULL::legacy_shape, '{"n":2147483648}')`)
-	if want := []string{"2147483648"}; !reflect.DeepEqual(got, want) {
+	got := pgTableFuncsW6Strings(t, db, `SELECT n, "LegacyName" FROM jsonb_populate_record(NULL::legacy_shape, '{"n":2147483648,"LegacyName":"old","legacyname":"ignored"}')`)
+	if want := []string{"2147483648", "old"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }

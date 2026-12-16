@@ -439,3 +439,37 @@ func TestPGWirePopulateRecordReviewBinding(t *testing.T) {
 		t.Errorf("bound view Execute: got %q, %v, want 42", got.rows, got.err)
 	}
 }
+
+func TestPGWirePopulateRecordSetOperations(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	if res := client.simpleQuery(`CREATE TABLE shape (amount INTEGER)`); res.err != nil {
+		t.Fatal(res.err)
+	}
+	const first = `SELECT * FROM jsonb_populate_record(NULL::shape, '{"amount":7}')`
+	const second = `SELECT * FROM jsonb_populate_record(NULL::shape, '{"amount":8}')`
+	for i, q := range []string{
+		`SELECT Amount FROM (` + first + ` UNION ALL ` + second + `) s ORDER BY 1`,
+		`SELECT s.Amount FROM (` + first + ` UNION ` + second + ` UNION ` + second + `) s ORDER BY 1`,
+		`WITH s AS (` + first + ` UNION ALL SELECT 8 AS other) SELECT Amount FROM s ORDER BY 1`,
+		`WITH s(amount) AS (` + first + `) SELECT Amount FROM s UNION ALL SELECT 8`,
+		`WITH RECURSIVE s AS (` + first + ` UNION ALL SELECT Amount + 1 FROM s WHERE Amount < 8) SELECT Amount FROM s ORDER BY 1`,
+	} {
+		stmt := "populate_set_" + string(rune('a'+i))
+		client.writeParse(stmt, q, nil)
+		client.writeDescribe('S', stmt)
+		client.writeSync()
+		desc := client.readUntilReady(t)
+		if desc.err != nil || len(desc.cols) != 1 || desc.cols[0].Name != "amount" || desc.cols[0].OID != OIDInt4 {
+			t.Errorf("set operation Describe %s: got %+v, %v", q, desc.cols, desc.err)
+		}
+		client.writeBind(stmt, stmt, nil, nil, []int16{FormatText})
+		client.writeExecute(stmt, 0)
+		client.writeSync()
+		got := client.readUntilReady(t)
+		if got.err != nil || !reflect.DeepEqual(got.rows, [][][]byte{{[]byte("7")}, {[]byte("8")}}) {
+			t.Errorf("set operation Execute %s: got %q, %v", q, got.rows, got.err)
+		}
+	}
+}

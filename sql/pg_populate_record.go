@@ -364,9 +364,12 @@ func (ec *extendedExecCtx) evalPopulateRecordFunc(tf *TableFunc, alias string, c
 				if err := validatePopulateJSONBase(v, fieldType); err != nil {
 					return nil, err
 				}
-			case field.Type == "DATE" && !v.IsNullOrMissing():
-				if err := validateDeclaredScalarType(string(v.Bytes), field.Type); err != nil {
-					return nil, err
+			case !v.IsNullOrMissing():
+				switch field.Type {
+				case "DATE", "TIMESTAMP", "TIMESTAMPTZ":
+					if err := validateDeclaredScalarType(string(v.Bytes), field.Type); err != nil {
+						return nil, err
+					}
 				}
 			}
 			base[i] = v

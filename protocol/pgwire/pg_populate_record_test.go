@@ -175,6 +175,44 @@ func TestPGWirePopulateRecordSearchPath(t *testing.T) {
 	}
 }
 
+func TestPGWirePopulateRecordSearchPathArgumentSubqueries(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	for _, stmt := range []string{
+		`CREATE SCHEMA tenant`,
+		`CREATE SCHEMA fixtures`,
+		`CREATE TABLE tenant.shape (n INTEGER)`,
+		`CREATE TABLE fixtures.sources (id BIGINT PRIMARY KEY, doc JSONB, n INTEGER)`,
+		`CREATE TABLE tenant.sources (id BIGINT PRIMARY KEY, doc JSONB, n INTEGER)`,
+		`INSERT INTO fixtures.sources VALUES (1, '{"n":11}', 111)`,
+		`INSERT INTO tenant.sources VALUES (1, '{"n":22}', 222)`,
+		`SET search_path TO tenant`,
+	} {
+		if res := client.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("%s: %v", stmt, res.err)
+		}
+	}
+	const doc = `SELECT n FROM jsonb_populate_record(NULL::shape, (SELECT doc FROM sources WHERE id=1))`
+	const base = `SELECT n FROM jsonb_populate_record(ROW((SELECT n FROM sources WHERE id=1))::shape, '{}')`
+	for _, tc := range []struct{ sql, want string }{
+		{doc, "22"},
+		{base, "222"},
+		{`WITH populated AS (` + doc + `) SELECT n FROM populated`, "22"},
+		{`WITH populated AS (` + base + `) SELECT n FROM populated`, "222"},
+		{`WITH sources AS (SELECT * FROM tenant.sources) ` + doc, "22"},
+		{`WITH sources AS (SELECT * FROM tenant.sources) ` + base, "222"},
+		{`WITH sources AS (SELECT * FROM fixtures.sources) ` + doc, "11"},
+		{`WITH sources AS (SELECT * FROM fixtures.sources) ` + base, "111"},
+		{`SELECT n FROM jsonb_populate_record(NULL::shape, (SELECT doc FROM fixtures.sources WHERE id=1))`, "11"},
+	} {
+		res := client.simpleQuery(tc.sql)
+		if res.err != nil || !reflect.DeepEqual(res.rows, [][][]byte{{[]byte(tc.want)}}) {
+			t.Errorf("%s: got error %v, rows %q; want %s", tc.sql, res.err, res.rows, tc.want)
+		}
+	}
+}
+
 func TestPGWirePopulateRecordPreparedNames(t *testing.T) {
 	env := startTestServer(t, Config{DefaultEngine: "row"})
 	client := dialPG(t, "tcp", env.addr, false)

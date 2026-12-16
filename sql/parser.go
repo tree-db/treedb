@@ -5213,7 +5213,7 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		upper = "VARBIT"
 	}
 
-	vecDims, varcharLength := 0, 0
+	vecDims, charLength := 0, 0
 	// Handle VECTOR(N), VARCHAR(N), CHAR(N), NUMERIC(p[,s]), DECIMAL(p[,s]), TIMESTAMP(p), TIMESTAMPTZ(p)
 	if p.cur.Kind == TokLParen {
 		p.advance()
@@ -5254,8 +5254,8 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 			if n <= 0 {
 				return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %d", ErrSyntax, upper, n)
 			}
-			if upper == "VARCHAR" {
-				varcharLength = n
+			if upper == "VARCHAR" || upper == "CHAR" {
+				charLength = n
 			}
 		case "NUMERIC", "DECIMAL":
 			if n <= 0 {
@@ -5353,8 +5353,8 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		return upper + strings.Repeat("[]", dimCount), 0, nil
 	}
 
-	if declaredType != nil && varcharLength > 0 {
-		*declaredType = "VARCHAR(" + strconv.Itoa(varcharLength) + ")"
+	if declaredType != nil && charLength > 0 {
+		*declaredType = upper + "(" + strconv.Itoa(charLength) + ")"
 	}
 	return upper, vecDims, nil
 }

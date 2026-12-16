@@ -163,9 +163,11 @@ rename the result.
 Use `LATERAL` in JOINs to reference preceding relation columns in the
 JSON input or in a typed `ROW(...)` base. Residual column references
 fail before JSON expansion. The first argument requires an explicit
-table row type cast. Unqualified row types follow the session
-`search_path`. Scalar composite results and bare whole-row alias arguments
-are outside this implementation.
+table row type cast. Unqualified row types and relation references inside
+the arguments follow the session `search_path`. Relation names qualified
+with `public` still follow TreeDB’s existing lookup behavior, which drops
+that qualifier during SQL parsing. Scalar composite results and bare
+whole-row alias arguments are outside this implementation.
 
 Invalid container types return SQLSTATE `22023`. Invalid JSON and
 invalid field conversion report a PostgreSQL-style SQLSTATE such as
@@ -175,9 +177,12 @@ charges each retained row against the query memory budget set by
 `Config.SQLOptions`. Failure returns an error without partial rows.
 
 The row schema catalog can retain SQL declarations such as `INTEGER`,
-`SMALLINT`, `REAL`, `DATE`, `VARCHAR(n)`, and `JSON`. Population applies
-date input validation and character limits. The wire representation of a
-populated `DATE` field is text. The catalog also records whether a
+`SMALLINT`, `REAL`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `CHAR(n)`,
+`VARCHAR(n)`, and `JSON`. Population validates date and timestamp inputs
+and applies declared character limits. Populated date, timestamp and fixed
+character fields use the text wire type. Timestamp values keep their text
+form without applying precision rounding or session time zone conversion.
+The catalog also records whether a
 mixed-case field was declared unquoted so population can use its
 lowercase spelling. Quoted field names match JSON keys exactly.
 Unquoted type lookup tries the folded table name and then the spelling

@@ -1373,7 +1373,7 @@ func (r *searchPathResolver) resolveTableRef(ref TableRef, ctes map[string]bool)
 	if sub, c := r.resolveSelect(ref.Subquery, ctes); c {
 		ref.Subquery, ch = sub, true
 	}
-	if tf := r.resolvePopulateRecord(ref.TableFunc); tf != ref.TableFunc {
+	if tf := r.resolvePopulateRecord(ref.TableFunc, ctes); tf != ref.TableFunc {
 		ref.TableFunc, ch = tf, true
 	}
 	return ref, ch
@@ -1392,7 +1392,7 @@ func (r *searchPathResolver) resolveJoin(j *JoinClause, ctes map[string]bool) (*
 	if sub, c := r.resolveSelect(j.Subquery, ctes); c {
 		cp.Subquery, ch = sub, true
 	}
-	if tf := r.resolvePopulateRecord(j.TableFunc); tf != j.TableFunc {
+	if tf := r.resolvePopulateRecord(j.TableFunc, ctes); tf != j.TableFunc {
 		cp.TableFunc, ch = tf, true
 	}
 	if on, c := r.resolveExpr(j.OnExpr, ctes); c {
@@ -1404,7 +1404,10 @@ func (r *searchPathResolver) resolveJoin(j *JoinClause, ctes map[string]bool) (*
 	return &cp, true
 }
 
-func (r *searchPathResolver) resolvePopulateRecord(tf *TableFunc) *TableFunc {
+func (r *searchPathResolver) resolvePopulateRecord(tf *TableFunc, ctes map[string]bool) *TableFunc {
+	if tf == nil || !isPopulateRecordFunc(tf.Name) || len(tf.Args) != 2 {
+		return tf
+	}
 	resolved, err := qualifyPopulateRecord(r.mgr, tf, r.searchPath)
 	if err != nil {
 		if r.err == nil {
@@ -1412,7 +1415,29 @@ func (r *searchPathResolver) resolvePopulateRecord(tf *TableFunc) *TableFunc {
 		}
 		return tf
 	}
-	return resolved
+	cast, ok := resolved.Args[0].(*CastExpr)
+	if !ok {
+		return resolved
+	}
+	child := cast.Expr
+	var baseChanged bool
+	if row, ok := child.(*FuncExpr); ok && strings.EqualFold(row.Name, "ROW") {
+		if args, changed := r.resolveExprSlice(row.Args, ctes); changed {
+			copyRow := *row
+			copyRow.Args = args
+			child, baseChanged = &copyRow, true
+		}
+	} else {
+		child, baseChanged = r.resolveExpr(child, ctes)
+	}
+	doc, docChanged := r.resolveExpr(resolved.Args[1], ctes)
+	if !baseChanged && !docChanged {
+		return resolved
+	}
+	out, base := *resolved, *cast
+	base.Expr = child
+	out.Args = []Expr{&base, doc}
+	return &out
 }
 
 func (r *searchPathResolver) resolveSelectItems(items []SelectItem, ctes map[string]bool) ([]SelectItem, bool) {

@@ -136,9 +136,10 @@ func TestPGPopulateRecordDeclaredTypeAfterReopen(t *testing.T) {
 	}
 	db := open()
 	for _, statement := range []string{
-		`CREATE TABLE UpperShape (id BIGINT PRIMARY KEY, val BIGINT, Amount INT, "Exact" TEXT, d DATE, v VARCHAR(2), retired VARCHAR(2))`,
-		`ALTER TABLE UpperShape ALTER COLUMN val TYPE SMALLINT, ALTER COLUMN retired TYPE TEXT`,
+		`CREATE TABLE UpperShape (id BIGINT PRIMARY KEY, val BIGINT, Amount INT, "Exact" TEXT, d DATE, v VARCHAR(2), retired VARCHAR(2), c CHAR(2), ts TIMESTAMP, changing TEXT)`,
+		`ALTER TABLE UpperShape ALTER COLUMN val TYPE SMALLINT, ALTER COLUMN retired TYPE TEXT, ALTER COLUMN changing TYPE CHAR(3)`,
 		`ALTER TABLE UpperShape ADD COLUMN Score INTEGER`,
+		`ALTER TABLE UpperShape ADD COLUMN tz TIMESTAMP WITH TIME ZONE`,
 	} {
 		if _, err := db.Exec(statement); err != nil {
 			t.Fatalf("%s: %v", statement, err)
@@ -166,10 +167,10 @@ func TestPGPopulateRecordDeclaredTypeAfterReopen(t *testing.T) {
 	}
 	db = open()
 	for _, name := range []string{"UpperShape", "typed_like"} {
-		query := `SELECT amount, "Exact", d, v, retired, score, txscore FROM jsonb_populate_record(NULL::` + name + `, $1)`
-		doc := `{"amount":1,"Amount":99,"Exact":"ok","exact":"wrong","d":"2026-12-15","v":"abc","retired":"long","score":2,"txscore":3}`
+		query := `SELECT amount, "Exact", d, v, retired, score, txscore, c, ts, tz, changing FROM jsonb_populate_record(NULL::` + name + `, $1)`
+		doc := `{"amount":1,"Amount":99,"Exact":"ok","exact":"wrong","d":"2026-12-15","v":"abc","retired":"long","score":2,"txscore":3,"c":"ab","ts":"2026-12-15T01:02:03","tz":"2026-12-15T01:02:03+01:00","changing":"abc"}`
 		got := pgTableFuncsW6Strings(t, db, query, doc)
-		if want := []string{"1", "ok", "2026-12-15", "abc", "long", "2", "3"}; !reflect.DeepEqual(got, want) {
+		if want := []string{"1", "ok", "2026-12-15", "abc", "long", "2", "3", "ab", "2026-12-15T01:02:03", "2026-12-15T01:02:03+01:00", "abc"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: got %v, want %v", name, got, want)
 		}
 		for _, tc := range []struct{ doc, state string }{
@@ -178,6 +179,10 @@ func TestPGPopulateRecordDeclaredTypeAfterReopen(t *testing.T) {
 			{`{"txscore":2147483648}`, "22003"},
 			{`{"d":"not-a-date"}`, "22007"},
 			{`{"v":"abcd"}`, "22001"},
+			{`{"c":"abc"}`, "22001"},
+			{`{"changing":"abcd"}`, "22001"},
+			{`{"ts":"not-a-timestamp"}`, "22007"},
+			{`{"tz":"not-a-timestamp"}`, "22007"},
 		} {
 			rows, err := db.Query(query, tc.doc)
 			if err == nil {

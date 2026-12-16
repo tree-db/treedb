@@ -219,6 +219,16 @@ func BenchmarkPGWire_BSONInt64RowGuard(b *testing.B) {
 	}
 	for start := int64(0); start < secondaryBenchRows; start += 2000 {
 		seedCopyBinary(b, c, "bench", start, 2000, 128, 128)
+		// The native test server disables background checkpoints. Bound
+		// pending data during setup without changing timed reads.
+		if (start+2000)%8000 == 0 {
+			if err := env.mgr.FlushAll(); err != nil {
+				b.Fatal(err)
+			}
+			if err := env.mgr.CheckpointStorage(); err != nil {
+				b.Fatal(err)
+			}
+		}
 	}
 	if res := c.simpleQuery("CREATE INDEX bench_bucket_id ON bench (bucket, id)"); res.err != nil {
 		b.Fatal(res.err)

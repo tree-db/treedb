@@ -515,3 +515,48 @@ func TestPGWirePopulateRecordGroupedAndBound(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWirePopulateRecordArrayWidths(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	for _, q := range []string{
+		`CREATE TABLE widths (n INTEGER, big BIGINT, small SMALLINT, flag BOOLEAN, words TEXT, a INTEGER[])`,
+		`CREATE TABLE input_docs (id INTEGER PRIMARY KEY, doc JSONB)`,
+		`INSERT INTO input_docs VALUES (1, '[{"n":2147483647}]')`,
+	} {
+		if res := client.simpleQuery(q); res.err != nil {
+			t.Fatalf("%s: %v", q, res.err)
+		}
+	}
+	for _, tc := range []struct{ q, state, want string }{
+		{`SELECT array_to_string(ARRAY[n + 1], ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')`, "22003", ""},
+		{`SELECT array_to_string(ARRAY[N + 1], ',') FROM json_populate_recordset(NULL::widths, '[{"n":2147483647}]')`, "22003", ""},
+		{`SELECT array_to_string(ARRAY[k + 1], ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}') AS x(k)`, "22003", ""},
+		{`SELECT array_to_string(ARRAY[s.n + 1], ',') FROM (SELECT n FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')) s`, "22003", ""},
+		{`WITH s(k) AS (SELECT n FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')) SELECT array_to_string(ARRAY[k + 1], ',') FROM s`, "22003", ""},
+		{`SELECT array_to_string(ARRAY[n + 1], ',') FROM (SELECT n FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}') GROUP BY n) g`, "22003", ""},
+		{`SELECT array_to_string(ARRAY[n + 1], ',') FROM (SELECT n FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}') UNION ALL SELECT n FROM json_populate_recordset(NULL::widths, '[{"n":2147483647}]')) s`, "22003", ""},
+		{`WITH RECURSIVE s AS (SELECT n FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}') UNION ALL SELECT n FROM s WHERE n < 0) SELECT array_to_string(ARRAY[n + 1], ',') FROM s`, "22003", ""},
+		{`SELECT array_to_string(ARRAY[r.n + 1], ',') FROM input_docs i CROSS JOIN LATERAL jsonb_populate_recordset(NULL::widths, i.doc) r`, "22003", ""},
+		{`SELECT array_to_string(ARRAY[r.n + 1], ',') FROM input_docs i JOIN jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}') r ON TRUE`, "22003", ""},
+		{`SELECT array_to_string(ARRAY[big + 1], ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')`, "", "2147483648"},
+		{`SELECT array_to_string(ARRAY[n - 1], ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')`, "", "2147483646"},
+		{`SELECT array_to_string(a, ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')`, "", "1,2"},
+		{`SELECT array_to_string(ARRAY[words], ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')`, "", "ok"},
+		{`SELECT array_to_string(ARRAY[flag], ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')`, "", "t"},
+		{`SELECT array_to_string(ARRAY[small]::bool[], ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')`, "42846", ""},
+		{`SELECT array_to_string(ARRAY[big]::bool[], ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')`, "42846", ""},
+		{`SELECT array_to_string(ARRAY[n]::bool[], ',') FROM jsonb_populate_record(NULL::widths, '{"n":2147483647,"big":2147483647,"small":3,"flag":true,"words":"ok","a":[1,2]}')`, "", "t"},
+		{`SELECT array_to_string(ARRAY[ordinality]::bool[], ',') FROM json_populate_recordset(NULL::widths, '[{"n":2147483647}]') WITH ORDINALITY`, "42846", ""},
+	} {
+		got := client.simpleQuery(tc.q)
+		if tc.state != "" {
+			if got.err == nil || got.err.Code != tc.state || len(got.rows) != 0 {
+				t.Errorf("record width %s: got %q, %v, want %s", tc.q, got.rows, got.err, tc.state)
+			}
+		} else if got.err != nil || !reflect.DeepEqual(got.rows, [][][]byte{{[]byte(tc.want)}}) {
+			t.Errorf("record width %s: got %q, %v, want %q", tc.q, got.rows, got.err, tc.want)
+		}
+	}
+}

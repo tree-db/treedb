@@ -80,6 +80,8 @@ func verifyProofContractsWithLog(repoRoot, contractsDir string, logf func(string
 	}
 
 	var errs []string
+	seenDomains := make(map[string]string, len(contractFiles))
+	contractedLeanFiles := make(map[string]bool, len(contractFiles))
 	for _, path := range contractFiles {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -101,9 +103,15 @@ func verifyProofContractsWithLog(repoRoot, contractsDir string, logf func(string
 			errs = append(errs, fmt.Sprintf("%s: unexpected trailing JSON content", path))
 			continue
 		}
-		if strings.TrimSpace(c.Domain) == "" {
+		domain := strings.TrimSpace(c.Domain)
+		if domain == "" {
 			errs = append(errs, fmt.Sprintf("%s: missing 'domain'", path))
 			continue
+		}
+		if prevFile, dup := seenDomains[domain]; dup {
+			errs = append(errs, fmt.Sprintf("%s (%s): duplicate domain already declared in %s", filepath.Base(path), domain, prevFile))
+		} else {
+			seenDomains[domain] = filepath.Base(path)
 		}
 		if strings.TrimSpace(c.LeanModule) == "" {
 			errs = append(errs, fmt.Sprintf("%s: missing 'lean_module'", path))
@@ -131,7 +139,8 @@ func verifyProofContractsWithLog(repoRoot, contractsDir string, logf func(string
 		leanPath := filepath.Join(append([]string{repoRoot, "internal", "proofs", "TreedbProofs"}, modParts...)...) + ".lean"
 		if info, statErr := os.Stat(leanPath); statErr != nil || info.IsDir() {
 			errs = append(errs, fmt.Sprintf("%s (%s): Lean module file %q not found", filepath.Base(path), c.Domain, leanPath))
-		} else if len(c.Theorems) > 0 {
+		} else {
+			contractedLeanFiles[filepath.Clean(leanPath)] = true
 			declaredThms, printedAxioms, checked, err := collectLeanTheoremsAndAxioms(repoRoot, modName, leanPath)
 			if err != nil {
 				errs = append(errs, fmt.Sprintf("%s (%s): inspect Lean module %q: %v", filepath.Base(path), c.Domain, leanPath, err))
@@ -141,14 +150,26 @@ func verifyProofContractsWithLog(repoRoot, contractsDir string, logf func(string
 						filepath.Base(path), c.Domain, EnvRequireLeanOracle)
 				}
 			} else {
+				contractedThms := make(map[string]bool, len(c.Theorems))
 				for _, thm := range c.Theorems {
 					normThm := normalizeLeanIdent(thm)
+					contractedThms[normThm] = true
 					if !declaredThms[normThm] {
 						errs = append(errs, fmt.Sprintf("%s (%s): theorem %q not declared in %s", filepath.Base(path), c.Domain, thm, leanPath))
 					}
 					if !printedAxioms[normThm] {
 						errs = append(errs, fmt.Sprintf("%s (%s): theorem %q missing '#print axioms' in %s", filepath.Base(path), c.Domain, thm, leanPath))
 					}
+				}
+				var unlisted []string
+				for declThm := range declaredThms {
+					if !contractedThms[declThm] {
+						unlisted = append(unlisted, declThm)
+					}
+				}
+				sort.Strings(unlisted)
+				for _, declThm := range unlisted {
+					errs = append(errs, fmt.Sprintf("%s (%s): exported theorem %q in %s is not listed in contract 'theorems'", filepath.Base(path), c.Domain, declThm, leanPath))
 				}
 			}
 		}
@@ -218,6 +239,34 @@ func verifyProofContractsWithLog(repoRoot, contractsDir string, logf func(string
 				if !found {
 					errs = append(errs, fmt.Sprintf("%s (%s): mutation test %q not found in packages %v", filepath.Base(path), c.Domain, mt, candidatePkgs))
 				}
+			}
+		}
+	}
+
+	// 5. Reverse completeness: every Lean submodule under TreedbProofs/ must be covered by a contract.
+	leanRoot := filepath.Join(repoRoot, "internal", "proofs", "TreedbProofs")
+	var discoveredLean []string
+	walkErr := filepath.WalkDir(leanRoot, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".lean") {
+			return nil
+		}
+		discoveredLean = append(discoveredLean, filepath.Clean(p))
+		return nil
+	})
+	if walkErr != nil {
+		errs = append(errs, fmt.Sprintf("walk Lean submodules under %q: %v", leanRoot, walkErr))
+	} else {
+		sort.Strings(discoveredLean)
+		for _, p := range discoveredLean {
+			if !contractedLeanFiles[p] {
+				rel, relErr := filepath.Rel(repoRoot, p)
+				if relErr != nil {
+					rel = p
+				}
+				errs = append(errs, fmt.Sprintf("uncovered Lean module %q has no corresponding proof contract in %s", filepath.ToSlash(rel), contractsDir))
 			}
 		}
 	}

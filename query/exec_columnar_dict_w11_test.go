@@ -1018,18 +1018,19 @@ func TestW11_GlobalStringCountDistinct_OversizedPooledNewCodesRespectsBudget(t *
 	}
 
 	// Seed the pool with a 4 MiB slice (as left behind by a prior high-card query).
-	big := make([]uint32, 0, 1<<20)
-	releaseGlobalStrNewCodesSlab(big)
+	releaseGlobalStrNewCodesSlab(make([]uint32, 0, 1<<20))
 
 	// Verify acquireGlobalStrNewCodesSlab refuses the 4 MiB slice under an 8 KiB cap.
 	if got := acquireGlobalStrNewCodesSlab(1, 8<<10); got == nil || int64(cap(got))*4 > 8<<10 {
 		t.Fatalf("acquireGlobalStrNewCodesSlab returned oversized slice cap=%d under 8 KiB cap", cap(got))
 	}
 
-	// Re-seed and run end-to-end under both an 8 KiB budget (tinyBudget) and a
-	// 2 MiB budget (!tinyBudget, where per-worker scratch cap is 256 KiB < 4 MiB).
+	// Re-seed with a fresh slice per iteration (never double-putting the same
+	// backing array into sync.Pool) and run end-to-end under both an 8 KiB budget
+	// (tinyBudget) and a 2 MiB budget (!tinyBudget, where per-worker scratch cap
+	// is 256 KiB < 4 MiB).
 	for _, budget := range []int64{8 << 10, 2 << 20} {
-		releaseGlobalStrNewCodesSlab(big)
+		releaseGlobalStrNewCodesSlab(make([]uint32, 0, 1<<20))
 		cp, err := Compile(col, mgr, QueryPlan{
 			GroupBy: &GroupBySpec{
 				Aggs: []AggSpec{{Name: "cd", Op: AggCountDistinct, Expr: Field("Phrase")}},

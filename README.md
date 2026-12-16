@@ -1,5 +1,7 @@
 # TreeDB
 
+[![CI](https://github.com/tree-db/treedb/actions/workflows/ci.yml/badge.svg)](https://github.com/tree-db/treedb/actions/workflows/ci.yml)
+[![Formal and Durability Nightly](https://github.com/tree-db/treedb/actions/workflows/formal-and-durability-nightly.yml/badge.svg)](https://github.com/tree-db/treedb/actions/workflows/formal-and-durability-nightly.yml)
 [![Go Reference](https://pkg.go.dev/badge/treedb.dev.svg)](https://pkg.go.dev/treedb.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -7,7 +9,7 @@
 
 **TreeDB** (`module treedb.dev`) is a 100% pure-Go (`CGO_ENABLED=0`), MIT-licensed embedded and server database engine unifying key-value storage, document collections, SQL, BM25 full-text search, HNSW/SQ4 vector search, columnar analytics, and HTTP 206 `Range` / S3 object-storage snapshots in one binary.
 
-- **Website & Benchmarks:** [treedb.dev](https://treedb.dev) · [treedb.dev/benchmarks](https://treedb.dev/benchmarks)
+- **Website & Verification:** [treedb.dev](https://treedb.dev) · [treedb.dev/benchmarks](https://treedb.dev/benchmarks) · [treedb.dev/verification](https://treedb.dev/verification)
 - **Cross-Engine Benchmarks:** [`tree-db/treedb-bench`](https://github.com/tree-db/treedb-bench)
 - **Integrations (PG17 FDW, go-ethereum, Python):** [`tree-db/treedb-integrations`](https://github.com/tree-db/treedb-integrations)
 - **AI Agent MCP Server:** [`tree-db/treedb-repo-mcp`](https://github.com/tree-db/treedb-repo-mcp) ([treedb.ai](https://treedb.ai))
@@ -77,6 +79,16 @@ TreeDB exposes three explicit maintenance verbs with distinct responsibilities:
 | `DB.Checkpoint()` | Durability boundary | Flush buffered memtables and advance the durable root without repacking logs or defragmenting the index. |
 | `DB.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull})` | Full storage cleanup (`value_vlog` + `leaf_vlog` + `index.db`) | Canonical reclamation: rewrites/GCs `value_vlog`, seals active `leaf_vlog` lanes, upgrades LZ4 outer-leaf frames to ZSTD under ZSTD profiles, GCs dead generations, and vacuums `index.db`. Use `CompactStorageQuick` for bounded passes without sealing active lanes or codec-upgrade repack. |
 | `DB.VacuumIndexOnline(ctx)` | Low-level `index.db` B-tree only | Online B-tree defragmentation (`< 1ms` no-op when the published root has not changed since the last vacuum). |
+
+## Formal Verification & Power-Loss Durability
+
+TreeDB's storage, recovery, cache, and checksum protocols are continuously verified against a pinned, zero-dependency Lean 4 model (`leanprover/lean4:v4.22.0-rc2`, no Mathlib). Lean is strictly a verification toolchain and is **never** a Go build or runtime dependency of `treedb.dev`:
+
+- **Lean 4 Protocol Proofs (`internal/proofs/`):** **61 exported user theorems** (**1,308** elaborated theorem constants audited, `0 sorry`, `0 admit`, `0` custom axioms) across 6 domains (`CapsuleStoreID`, `CommandWAL`, `COWFrontiers`, `CRC`, `Contracts`, `CrashProtocol`).
+- **Live Differential Testing & 13-Mutant Adversarial Gate:** A persistent NDJSON oracle (`treedb-lean-oracle`) continuously checks production Go code across 7 packages, guarded by AST/Lean proof contracts (`TestProofContracts`) and a consolidated **13-mutant adversarial gate** (+ 5 companion sub-defects and 3 meta-controls) running on every non-draft PR (`-race`, with zero-Lean golden + smoke checks on all PRs including drafts) and daily nightly (`~72k+` deep inputs).
+- **Modeled Power-Loss Durability:** **29 continuous modeled power-loss crash witnesses** (`power_loss_certify`) cross-checked against the Lean `CrashProtocol` model, complemented by nightly `internal/storagefuzz` and bounded native Go fuzzing.
+
+See [`docs/verification.md`](docs/verification.md) for the architecture overview, 5 real production/oracle bugs caught, claim & trust boundary, and local reproduction commands; [`internal/proofs/README.md`](internal/proofs/README.md) for the full 61-theorem trust-boundary matrix; [`internal/powerlossoracle/README.md`](internal/powerlossoracle/README.md) for the modeled crash-consistency namespace; and [treedb.dev/verification](https://treedb.dev/verification).
 
 ## Build & Test
 

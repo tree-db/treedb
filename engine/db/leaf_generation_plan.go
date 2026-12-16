@@ -195,12 +195,19 @@ func (file *leafGenerationScanFileState) checkRecordExtent(offset uint64, length
 	return nil
 }
 
+const (
+	leafGenerationMaxFramePrefixLen      = valuelog.FrameHeaderSize + (valuelog.MaxFrameK * 8) + ((valuelog.MaxFrameK + 1) * 4)
+	maxLeafGenerationSubtreeStatsEntries = 16384
+)
+
 type leafGenerationScanContext struct {
-	snap          *Snapshot
-	fileStateByID map[uint32]*leafGenerationScanFileState
-	lastFileID    uint32
-	lastFileState *leafGenerationScanFileState
-	groupedFrames leafGenerationGroupedFrameScanCache
+	snap            *Snapshot
+	fileStateByID   map[uint32]*leafGenerationScanFileState
+	lastFileID      uint32
+	lastFileState   *leafGenerationScanFileState
+	groupedFrames   leafGenerationGroupedFrameScanCache
+	win             valuelog.ReadAheadWindow
+	headerPrefixBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
 }
 
 type leafGenerationLiveStatsScanOptions struct {
@@ -813,7 +820,9 @@ func (db *DB) storeLeafGenerationSubtreeStats(pageID uint64, stats leafGeneratio
 	if db.leafGenerationSubtreeStatsByPage == nil {
 		db.leafGenerationSubtreeStatsByPage = make(map[uint64]leafGenerationSubtreeStats)
 	}
-	db.leafGenerationSubtreeStatsByPage[pageID] = stats
+	if _, exists := db.leafGenerationSubtreeStatsByPage[pageID]; exists || len(db.leafGenerationSubtreeStatsByPage) < maxLeafGenerationSubtreeStatsEntries {
+		db.leafGenerationSubtreeStatsByPage[pageID] = stats
+	}
 	db.leafGenerationSubtreeStatsMu.Unlock()
 }
 
@@ -1135,10 +1144,15 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 		return leafGenerationGroupedFrameInfo{}, false, err
 	}
 	start := int64(ptr.Offset - 4)
-	var header [valuelog.HeaderSize]byte
-	if _, err := rd.ReadAt(header[:], start); err != nil {
-		return leafGenerationGroupedFrameInfo{}, false, err
+	ra := scan.win.Bind(vptr.FileID, rd)
+	nRead, readErr := ra.ReadAt(scan.headerPrefixBuf[:], start)
+	if nRead < valuelog.HeaderSize {
+		if readErr != nil {
+			return leafGenerationGroupedFrameInfo{}, false, readErr
+		}
+		return leafGenerationGroupedFrameInfo{}, false, io.ErrUnexpectedEOF
 	}
+	header := scan.headerPrefixBuf[:valuelog.HeaderSize]
 	if header[4] != valuelog.Version {
 		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
 	}
@@ -1166,13 +1180,13 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 	if valueLen < valuelog.FrameHeaderSize {
 		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
 	}
-
-	const maxPrefixLen = valuelog.FrameHeaderSize + (valuelog.MaxFrameK * 8) + ((valuelog.MaxFrameK + 1) * 4)
-	var prefix [maxPrefixLen]byte
-	frameOff := start + valuelog.HeaderSize
-	if _, err := rd.ReadAt(prefix[:valuelog.FrameHeaderSize], frameOff); err != nil {
-		return leafGenerationGroupedFrameInfo{}, false, err
+	if nRead < valuelog.HeaderSize+valuelog.FrameHeaderSize {
+		if readErr != nil {
+			return leafGenerationGroupedFrameInfo{}, false, readErr
+		}
+		return leafGenerationGroupedFrameInfo{}, false, io.ErrUnexpectedEOF
 	}
+	prefix := scan.headerPrefixBuf[valuelog.HeaderSize:]
 	if prefix[0] != valuelog.FrameVersion {
 		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
 	}
@@ -1184,8 +1198,11 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 	if int(valueLen) < prefixLen {
 		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
 	}
-	if _, err := rd.ReadAt(prefix[valuelog.FrameHeaderSize:prefixLen], frameOff+valuelog.FrameHeaderSize); err != nil {
-		return leafGenerationGroupedFrameInfo{}, false, err
+	if nRead < valuelog.HeaderSize+prefixLen {
+		if readErr != nil {
+			return leafGenerationGroupedFrameInfo{}, false, readErr
+		}
+		return leafGenerationGroupedFrameInfo{}, false, io.ErrUnexpectedEOF
 	}
 
 	info := leafGenerationGroupedFrameInfo{

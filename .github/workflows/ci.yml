@@ -55,7 +55,7 @@ jobs:
         run: |
           umask 0022
           go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset smoke
-          go test -trimpath -short -count=1 ./internal/crc -run '^Test(Checksum|UpdateAndChecksum|CRCAppendZeros)'
+          go test -trimpath -short -count=1 ./internal/crc
           go test -trimpath -short -count=1 ./internal/rootpublication ./internal/powerlossoracle ./internal/proofs/...
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -93,7 +93,7 @@ jobs:
       - name: Test Core, CLI, Query, SQL, Objstore & PGWire
         run: |
           umask 0022
-          go test -trimpath -short -timeout 25m ./engine/batch ./cmd/... ./examples/... ./internal/freelist ./internal/lifecycle ./internal/node ./objstore ./replication ./engine/page ./internal/pager ./protocol/pgwire ./query ./readonly ./internal/schemaadvisor ./sql ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper
+          go test -trimpath -short -timeout 25m ./engine/batch ./cmd/... ./examples/... ./internal/crc ./internal/freelist ./internal/lifecycle ./internal/node ./objstore ./replication ./engine/page ./internal/pager ./protocol/pgwire ./query ./readonly ./internal/schemaadvisor ./sql ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
@@ -128,7 +128,7 @@ jobs:
       - name: Race Detector Smoke
         run: |
           umask 0022
-          go test -trimpath -race -short -timeout 20m ./engine/batch ./internal/freelist ./internal/node ./objstore ./replication ./engine/page ./internal/pager ./readonly ./internal/schemaadvisor ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper ./internal/authorityinventory ./internal/typedcolumn
+          go test -trimpath -race -short -timeout 20m ./engine/batch ./internal/crc ./internal/freelist ./internal/node ./objstore ./replication ./engine/page ./internal/pager ./readonly ./internal/schemaadvisor ./internal/template ./internal/tree ./collections/vectorpartition ./internal/zipper ./internal/authorityinventory ./internal/typedcolumn
       - name: Save Go build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
@@ -139,7 +139,7 @@ jobs:
   lean-proofs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

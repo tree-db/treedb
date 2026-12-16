@@ -9,9 +9,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 )
 
 // makeAutoCodecNumericBlock builds a 64 KiB repetitive/RLE-like uint32 numeric
@@ -218,25 +218,34 @@ func TestAutoCodecAdmissionMatrix(t *testing.T) {
 	})
 
 	t.Run("density_upgrades_moderate_zstd_gain", func(t *testing.T) {
-		// Build a 16 KiB block with 3-byte repeated trigrams separated by
-		// high-entropy 4th bytes: MinLZ compresses it, Balanced keeps MinLZ
-		// (< 12% ZSTD advantage), while Density upgrades to ZSTD (>= 3% gain
-		// with SpeedBetterCompression).
+		// Build a 16 KiB block with 32-byte repeated motifs separated by 24
+		// high-entropy bytes: scalar MinLZ compresses it to ~50%, Balanced
+		// keeps MinLZ (< 12% ZSTD advantage), while Density upgrades to ZSTD
+		// (>= 3% gain with SpeedBetterCompression).
 		trigramBlock := make([]byte, 16<<10)
 		state := uint64(0x9e3779b97f4a7c15)
-		trigrams := [][3]byte{
-			{'A', 'B', 'C'}, {'a', 'b', 'c'}, {'0', '1', '2'}, {'x', 'y', 'z'},
-			{'M', 'N', 'O'}, {'p', 'q', 'r'}, {'S', 'T', 'U'}, {'g', 'h', 'i'},
-		}
-		for i := 0; i+4 <= len(trigramBlock); i += 4 {
+		nextState := func() uint64 {
 			state ^= state << 13
 			state ^= state >> 7
 			state ^= state << 17
-			tg := trigrams[(state>>8)&7]
-			trigramBlock[i] = tg[0]
-			trigramBlock[i+1] = tg[1]
-			trigramBlock[i+2] = tg[2]
-			trigramBlock[i+3] = byte(state)
+			return state
+		}
+		motifs := [4][32]byte{
+			*(*[32]byte)([]byte("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")),
+			*(*[32]byte)([]byte("abcdefghijklmnopqrstuvwxyz678901")),
+			*(*[32]byte)([]byte("0123456789!@#$%^&*()-_=+[]{}|;:,")),
+			*(*[32]byte)([]byte("zyxwvutsrqponmlkjihgfedcba987654")),
+		}
+		for i := 0; i+56 <= len(trigramBlock); i += 56 {
+			s0 := nextState()
+			m := motifs[(s0>>8)&3]
+			copy(trigramBlock[i:i+32], m[:])
+			for w := 0; w < 3; w++ {
+				v := nextState()
+				for j := 0; j < 8; j++ {
+					trigramBlock[i+32+w*8+j] = byte(v >> (uint(j) * 8))
+				}
+			}
 		}
 		balCodec, _, err := EncodeAutoBlock(nil, trigramBlock, AutoCodecOptions{Profile: AutoCodecBalanced})
 		if err != nil {

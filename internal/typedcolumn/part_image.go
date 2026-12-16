@@ -83,6 +83,20 @@ const (
 	maxFrontCodedDictExpansionRatio         = 8
 	dictionaryIndexedHeaderBytes            = 12
 	dictionaryIndexedMinEntryBytes          = 36
+
+	// dictionaryFrontCodedBalancedMinCompressedSavingsRatio requires front-coding
+	// to beat dense compressed size by at least 12% under AutoCodecBalanced when
+	// front-coding stays in the same decode codec tier (e.g. Front+ZSTD vs
+	// Dense+ZSTD or Front+MinLZ vs Dense+MinLZ), offsetting front-coded unpack
+	// CPU (varint decode + dual memmove) and its extra full-arena allocation.
+	dictionaryFrontCodedBalancedMinCompressedSavingsRatio = DefaultAutoCodecBalancedZSTDExtraSavingsRatio
+	// dictionaryFrontCodedDensityMinCompressedSavingsRatio requires front-coding
+	// to deliver at least 3% compressed savings under AutoCodecDensity.
+	dictionaryFrontCodedDensityMinCompressedSavingsRatio = DefaultAutoCodecDensityZSTDExtraSavingsRatio
+	// dictionaryFrontCodedExplicitMinCompressedSavingsRatio requires front-coding
+	// to deliver at least 5% compressed savings under explicit non-AutoCodec
+	// compression (e.g. CompressionMinLZ / CompressionZSTD).
+	dictionaryFrontCodedExplicitMinCompressedSavingsRatio = DefaultAutoCodecMinSavingsRatio
 )
 
 type rowLocatorRun struct {
@@ -1689,6 +1703,64 @@ func encodeFrontCodedDictionaryBlock(dst []byte, denseValues []string, totalStrB
 	return out, true
 }
 
+func shouldUseFrontCodedDictionaryBlock(
+	denseRawLen int,
+	denseStoredLen int,
+	denseCodec Compression,
+	frontStoredLen int,
+	frontCodec Compression,
+	useAuto bool,
+	autoOpts AutoCodecOptions,
+) bool {
+	if denseStoredLen <= 0 || frontStoredLen <= 0 {
+		return false
+	}
+	if !useAuto {
+		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
+	}
+
+	switch autoOpts.Profile {
+	case AutoCodecDensity:
+		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedDensityMinCompressedSavingsRatio)
+
+	case AutoCodecSpeed:
+		if denseCodec == CompressionZSTD && frontCodec != CompressionZSTD {
+			return !autoCodecMeetsSavings(denseStoredLen, frontStoredLen, DefaultAutoCodecSpeedZSTDExtraSavingsRatio)
+		}
+		if frontCodec == CompressionZSTD && denseCodec != CompressionZSTD {
+			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, DefaultAutoCodecSpeedZSTDExtraSavingsRatio)
+		}
+		if frontCodec == CompressionZSTD {
+			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedBalancedMinCompressedSavingsRatio)
+		}
+		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
+
+	default: // AutoCodecBalanced
+		// Never allow Front+MinLZ to regress compressed disk size vs Dense+ZSTD
+		// (the >8 MiB -> <=8 MiB MinLZ cliff). Accept Front+MinLZ over Dense+ZSTD
+		// whenever Front+MinLZ is strictly smaller on disk, delivering both a
+		// disk win and ~2x faster MinLZ decode.
+		if denseCodec == CompressionZSTD && frontCodec != CompressionZSTD {
+			return frontStoredLen < denseStoredLen
+		}
+		// Front+ZSTD vs Dense+MinLZ pays both ZSTD decode and front-coded
+		// unpack: require at least the balanced ZSTD-over-MinLZ savings bar.
+		if frontCodec == CompressionZSTD && denseCodec != CompressionZSTD {
+			bar := DefaultAutoCodecBalancedZSTDExtraSavingsRatio
+			if autoOpts.ZSTDExtraSavingsRatio > 0 {
+				bar = autoOpts.ZSTDExtraSavingsRatio
+			} else if denseRawLen >= DefaultAutoCodecBalancedLargeBlockBytes {
+				bar = DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio
+			}
+			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, bar)
+		}
+		// Same decode tier (Front+ZSTD vs Dense+ZSTD or Front+MinLZ vs Dense+MinLZ):
+		// require >= 12% compressed savings to offset front-coded unpack CPU
+		// and its extra full-arena decode allocation vs in-place dense decode.
+		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedBalancedMinCompressedSavingsRatio)
+	}
+}
+
 func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnPartImageSection, prepared preparedDictionarySection, compression Compression, useAuto bool) (columnPartImageSectionData, error) {
 	blocks := make([]encodedIndexedDictionaryColumn, len(prepared.columns))
 	indexBytes := dictionaryIndexedHeaderBytes
@@ -1696,25 +1768,26 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 	var rawScratch []byte
 	var frontScratch []byte
 	var encScratch []byte
+	var frontEncScratch []byte
 	for i, col := range prepared.columns {
 		indexBytes += dictionaryIndexedMinEntryBytes + len(col.name)
 		var (
 			flags         uint16
 			entryCount    int
-			rawSize       int
+			denseRawSize  int
 			totalStrBytes uint64
 		)
 		if col.entries == nil {
 			flags = dictionaryIndexedFlagDense
 			entryCount = len(col.denseValues)
 			for _, value := range col.denseValues {
-				rawSize += 4 + len(value)
+				denseRawSize += 4 + len(value)
 				totalStrBytes += uint64(len(value))
 			}
 		} else {
 			entryCount = len(col.entries)
 			for _, entry := range col.entries {
-				rawSize += 8 + 4 + len(entry.Value)
+				denseRawSize += 8 + 4 + len(entry.Value)
 			}
 		}
 		if uint64(entryCount) > uint64(^uint32(0)) {
@@ -1722,11 +1795,17 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 		}
 		var storedPayload []byte
 		storedCodec := CompressionNone
-		if rawSize > 0 {
-			var rawBlock []byte
-			useFrontCoded := false
+		storedRawLen := uint64(denseRawSize)
+		if denseRawSize > 0 {
+			blockSection := ColumnPartImageSection{
+				Kind:     ColumnPartImageSectionDictionaries,
+				Category: ColumnPartImageCategoryDictionaries,
+				Name:     section.Name,
+				Column:   col.name,
+			}
+			hasFrontCandidate := false
 			if col.entries == nil && entryCount >= dictionaryFrontCodedMinEntries && totalStrBytes <= uint64(maxDictionaryDecodedBytes) {
-				maxFrontSize := rawSize * 7 / 8
+				maxFrontSize := denseRawSize * 7 / 8
 				if maxFrontSize > dictionaryFrontCodedHeaderBytes {
 					if cap(frontScratch) < maxFrontSize {
 						frontScratch = make([]byte, 0, maxFrontSize)
@@ -1734,16 +1813,23 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 					var ok bool
 					frontScratch, ok = encodeFrontCodedDictionaryBlock(frontScratch, col.denseValues, totalStrBytes, maxFrontSize)
 					if ok && len(frontScratch) < maxFrontSize && totalStrBytes <= frontCodedDictExpandedBound(uint64(len(frontScratch)), uint64(maxDictionaryDecodedBytes)) {
-						flags = dictionaryIndexedFlagFrontCoded
-						rawBlock = frontScratch
-						rawSize = len(frontScratch)
-						useFrontCoded = true
+						hasFrontCandidate = true
 					}
 				}
 			}
-			if !useFrontCoded {
-				if cap(rawScratch) < rawSize {
-					rawScratch = make([]byte, 0, rawSize)
+
+			// Uncompressed fast path: front-coding already passed < 7/8 raw
+			// dense size, so emit it directly without building dense bytes.
+			if hasFrontCandidate &&
+				!canCompressImageSectionWithAuto(blockSection, denseRawSize, compression, useAuto) &&
+				!canCompressImageSectionWithAuto(blockSection, len(frontScratch), compression, useAuto) {
+				flags = dictionaryIndexedFlagFrontCoded
+				storedCodec = CompressionNone
+				storedRawLen = uint64(len(frontScratch))
+				storedPayload = append([]byte(nil), frontScratch...)
+			} else {
+				if cap(rawScratch) < denseRawSize {
+					rawScratch = make([]byte, 0, denseRawSize)
 				} else {
 					rawScratch = rawScratch[:0]
 				}
@@ -1758,31 +1844,50 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 						rawEnc.str(entry.Value)
 					}
 				}
-				rawBlock = rawEnc.bytes()
+				rawBlock := rawEnc.bytes()
 				rawScratch = rawBlock
+
+				denseSelected, nextEncScratch, err := b.selectSectionPayloadInto(encScratch[:0], blockSection, rawBlock, compression, useAuto)
+				if err != nil {
+					return columnPartImageSectionData{}, err
+				}
+				if cap(nextEncScratch) <= autoCodecMaxPooledScratchBytes {
+					encScratch = nextEncScratch
+				}
+
+				chosen := denseSelected
+				if hasFrontCandidate {
+					frontSelected, nextFrontEncScratch, err := b.selectSectionPayloadInto(frontEncScratch[:0], blockSection, frontScratch, compression, useAuto)
+					if err != nil {
+						return columnPartImageSectionData{}, err
+					}
+					if cap(nextFrontEncScratch) <= autoCodecMaxPooledScratchBytes {
+						frontEncScratch = nextFrontEncScratch
+					}
+					if shouldUseFrontCodedDictionaryBlock(
+						denseRawSize,
+						len(denseSelected.data),
+						denseSelected.section.Compression,
+						len(frontSelected.data),
+						frontSelected.section.Compression,
+						useAuto,
+						b.opts.SectionAutoCodecOptions,
+					) {
+						flags = dictionaryIndexedFlagFrontCoded
+						storedRawLen = uint64(len(frontScratch))
+						chosen = frontSelected
+					}
+				}
+				storedCodec = chosen.section.Compression
+				storedPayload = append([]byte(nil), chosen.data...)
 			}
-			blockSection := ColumnPartImageSection{
-				Kind:     ColumnPartImageSectionDictionaries,
-				Category: ColumnPartImageCategoryDictionaries,
-				Name:     section.Name,
-				Column:   col.name,
-			}
-			selected, nextEncScratch, err := b.selectSectionPayloadInto(encScratch[:0], blockSection, rawBlock, compression, useAuto)
-			if err != nil {
-				return columnPartImageSectionData{}, err
-			}
-			if cap(nextEncScratch) <= autoCodecMaxPooledScratchBytes {
-				encScratch = nextEncScratch
-			}
-			storedCodec = selected.section.Compression
-			storedPayload = append([]byte(nil), selected.data...)
 		}
 		blocks[i] = encodedIndexedDictionaryColumn{
 			name:       col.name,
 			entryCount: uint32(entryCount),
 			flags:      flags,
 			codec:      storedCodec,
-			rawLen:     uint64(rawSize),
+			rawLen:     storedRawLen,
 			payload:    storedPayload,
 		}
 		payloadBytes += len(storedPayload)

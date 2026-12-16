@@ -255,17 +255,17 @@ type Pager struct {
 	memoryOnly bool
 	// pageIDBase gives private overlay pagers a disjoint logical ID namespace.
 	// IDs below the base are read through fallback and are never writable here.
-	pageIDBase         uint64
-	fallback           *Pager
-	primaryBanks       atomic.Pointer[Pager]
-	metadataReadMu     sync.RWMutex
-	immutableReadRoots primaryReadRootTableV6 // Single accountable address/custody index.
-	verified           atomic.Pointer[verifiedBitset]
-	verifyOnRead       atomic.Bool
+	pageIDBase              uint64
+	fallback                *Pager
+	primaryBanks            atomic.Pointer[Pager]
+	metadataReadMu          sync.RWMutex
+	immutableReadRoots      primaryReadRootTableV6 // Single accountable address/custody index.
+	verified                atomic.Pointer[verifiedBitset]
+	verifyOnRead            atomic.Bool
 	routeTableMu            sync.Mutex // serializes lazy internalRoutes allocation and ClearInternalRouteCache
 	internalRoutes          atomic.Pointer[internalRouteCache]
 	testAfterRouteTableLoad atomic.Pointer[func()]
-	routeEpoch         atomic.Uint64
+	routeEpoch              atomic.Uint64
 
 	growMu       sync.Mutex
 	growStopOnce sync.Once
@@ -456,7 +456,7 @@ func initializeFilePager(p *Pager, opts OpenOptions) error {
 		p.ensurePrefetchCapacityLocked(int(numChunks))
 		p.dirtyChunks.grow(int(numChunks))
 
-		maxSpan := int64(maxMmapSpanChunks(chunkSize))
+		maxSpan := openMmapSpanChunks(chunkSize, size)
 		for i := int64(0); i < numChunks; {
 			span := numChunks - i
 			if span > maxSpan {
@@ -627,7 +627,7 @@ func openReadOnlyOwnedFile(f *os.File, path string, chunkSize int64, opts OpenOp
 		p.mappings = make([]mappingOwner, numChunks)
 		p.ensurePrefetchCapacityLocked(int(numChunks))
 
-		maxSpan := int64(maxMmapSpanChunks(chunkSize))
+		maxSpan := openMmapSpanChunks(chunkSize, size)
 		fullChunks := size / chunkSize
 		for i := int64(0); i < numChunks; {
 			offset := i * chunkSize

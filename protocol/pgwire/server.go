@@ -392,7 +392,6 @@ func (s *Server) serveConn(nc net.Conn) {
 			"DateStyle":                   "ISO, MDY",
 			"TimeZone":                    "UTC",
 			"bytea_output":                "hex",
-			"transaction_isolation":       "repeatable read",
 			"fsync":                       "on",
 			"synchronous_commit":          "on",
 			"full_page_writes":            "on",
@@ -607,15 +606,17 @@ func cloneTxOptions(opts *stdsql.TxOptions) *stdsql.TxOptions {
 }
 
 type connHandler struct {
-	srv        *Server
-	nc         net.Conn
-	wc         *wireConn
-	sqlConn    *stdsql.Conn
-	tx         *stdsql.Tx
-	txOpts     *stdsql.TxOptions
-	implicitTx *stdsql.Tx
-	pid        int32
-	secret     int32
+	srv               *Server
+	nc                net.Conn
+	wc                *wireConn
+	sqlConn           *stdsql.Conn
+	tx                *stdsql.Tx
+	txOpts            *stdsql.TxOptions
+	implicitTx        *stdsql.Tx
+	implicitIsolation stdsql.IsolationLevel
+	isolation         isolationSettings
+	pid               int32
+	secret            int32
 
 	txState             byte // 'I' idle, 'T' in txn, 'E' failed txn
 	txHasExecutedQuery  bool
@@ -962,6 +963,10 @@ func (c *connHandler) failExtended(err error) error {
 }
 
 func (c *connHandler) failSimple(err error) error {
+	if c.tx == nil && (c.implicitTx != nil || len(c.isolation.changes) != 0) {
+		c.closeAllPortals()
+		c.rollbackImplicitTx()
+	}
 	if c.txState == 'T' {
 		c.txState = 'E'
 	}
@@ -984,7 +989,15 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	if err != nil {
 		return c.failSimple(err)
 	}
+	// A simple Query can finish a pending extended cycle. Keep its
+	// settings and implicit writes provisional until this message succeeds.
+	if c.tx == nil && (c.implicitTx != nil || len(c.isolation.changes) != 0) {
+		c.closeAllPortals()
+	}
 	if first == "" {
+		if err := c.commitImplicitTx(); err != nil {
+			return c.failSimple(err)
+		}
 		if err := c.wc.writeEmptyQueryResponse(); err != nil {
 			return err
 		}
@@ -993,13 +1006,6 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		}
 		return c.wc.flush()
 	}
-	if c.implicitTx != nil {
-		c.closeAllPortals()
-		if err := c.commitImplicitTx(); err != nil {
-			return c.failSimple(err)
-		}
-	}
-
 	ctx, cancel := c.beginActiveCtx()
 	defer c.endActiveCtx(cancel)
 
@@ -1016,6 +1022,9 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		}
 	}
 
+	if err := c.commitImplicitTx(); err != nil {
+		return c.failSimple(err)
+	}
 	if err := c.wc.writeReadyForQuery(c.txState); err != nil {
 		return err
 	}
@@ -1659,7 +1668,9 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		}
 		res, err := c.execPrepared(ctx, ps, p.args)
 		if err != nil && startedImplicit && (errors.Is(err, tdbsql.ErrTransactionsUnsupported) || errors.Is(err, collections.ErrTxnUnsupportedSchema)) {
-			c.rollbackImplicitTx()
+			// Only the storage attempt failed. The same protocol cycle
+			// continues through the fallback and retains its SET changes.
+			c.rollbackStorageAttempt()
 			res, err = c.execPrepared(ctx, ps, p.args)
 		}
 		if err != nil {
@@ -1822,30 +1833,42 @@ func (c *connHandler) ensureImplicitTx() error {
 	if c.tx != nil || c.implicitTx != nil || c.sqlConn == nil {
 		return nil
 	}
-	tx, err := c.sqlConn.BeginTx(c.srv.baseCtx, &stdsql.TxOptions{})
+	level := c.defaultIsolation()
+	tx, err := c.beginPGTx(&stdsql.TxOptions{Isolation: level})
 	if err != nil {
 		return err
 	}
 	c.implicitTx = tx
+	c.implicitIsolation = level
 	return nil
 }
 
 func (c *connHandler) commitImplicitTx() error {
 	if c.implicitTx == nil {
+		if c.tx == nil && len(c.isolation.changes) > 0 {
+			c.finishIsolation(true)
+		}
 		return nil
 	}
 	tx := c.implicitTx
 	c.implicitTx = nil
-	return tx.Commit()
+	err := tx.Commit()
+	c.finishIsolation(err == nil)
+	return err
 }
 
 func (c *connHandler) rollbackImplicitTx() {
-	if c.implicitTx == nil {
-		return
+	if c.tx == nil {
+		c.finishIsolation(false)
 	}
-	tx := c.implicitTx
-	c.implicitTx = nil
-	_ = tx.Rollback()
+	c.rollbackStorageAttempt()
+}
+
+func (c *connHandler) rollbackStorageAttempt() {
+	if tx := c.implicitTx; tx != nil {
+		c.implicitTx = nil
+		_ = tx.Rollback()
+	}
 }
 
 func isDMLAST(ast tdbsql.Stmt) bool {
@@ -2214,12 +2237,13 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			// Per PG extended-query pipeline semantics, BEGIN after a pipelined
 			// statement before Sync promotes the existing implicit transaction into
 			// an explicit transaction rather than committing it early.
-			if txOpts != nil && (txOpts.ReadOnly || (txOpts.Isolation != stdsql.LevelDefault && txOpts.Isolation != stdsql.LevelSnapshot && txOpts.Isolation != stdsql.LevelRepeatableRead)) {
+			if txOpts.ReadOnly || (txOpts.Isolation != stdsql.LevelDefault && txOpts.Isolation != c.implicitIsolation) {
 				return true, &PGError{
 					Code:    SQLStateFeatureNotSupported,
 					Message: "cannot promote active pipelined transaction with incompatible BEGIN options",
 				}
 			}
+			txOpts.Isolation = c.implicitIsolation
 			c.tx = c.implicitTx
 			c.implicitTx = nil
 			c.txOpts = cloneTxOptions(txOpts)
@@ -2233,7 +2257,10 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		}
 		// Pass the server/connection-lifetime context to BeginTx (not the per-query ctx,
 		// because database/sql cancels the entire transaction if BeginTx's ctx is canceled).
-		tx, err := c.sqlConn.BeginTx(c.srv.baseCtx, txOpts)
+		if txOpts.Isolation == stdsql.LevelDefault {
+			txOpts.Isolation = c.defaultIsolation()
+		}
+		tx, err := c.beginPGTx(txOpts)
 		if err != nil {
 			return true, err
 		}
@@ -2255,7 +2282,10 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				Message: "COMMIT AND CHAIN can only be used in transaction blocks",
 			}
 		}
-		chainOpts := cloneTxOptions(c.txOpts)
+		var chainOpts *stdsql.TxOptions
+		if chain {
+			chainOpts = c.chainOptions()
+		}
 		c.closeAllPortals()
 		c.savepointNames = nil
 		c.restoreLocalSessionAll()
@@ -2268,12 +2298,13 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				c.tx = nil
 			}
 			c.rollbackImplicitTx()
+			c.finishIsolation(false)
 			if chain {
 				if c.sqlConn == nil {
 					c.txState = 'I'
 					return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
 				}
-				newTx, beginErr := c.sqlConn.BeginTx(c.srv.baseCtx, cloneTxOptions(chainOpts))
+				newTx, beginErr := c.beginPGTx(chainOpts)
 				if beginErr != nil {
 					c.txState = 'I'
 					return true, beginErr
@@ -2293,6 +2324,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			return true, c.wc.writeCommandComplete("COMMIT")
 		}
 		commitErr := c.tx.Commit()
+		c.finishIsolation(commitErr == nil)
 		c.tx = nil
 		if commitErr != nil {
 			c.txState = 'I'
@@ -2303,7 +2335,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				c.txState = 'I'
 				return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
 			}
-			newTx, beginErr := c.sqlConn.BeginTx(c.srv.baseCtx, cloneTxOptions(chainOpts))
+			newTx, beginErr := c.beginPGTx(chainOpts)
 			if beginErr != nil {
 				c.txState = 'I'
 				return true, beginErr
@@ -2337,6 +2369,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 					if c.savepointNames[i] == spName {
 						c.closePortalsAfterSavepoint(i)
 						c.rollbackLocalSessionAfterSavepoint(i)
+						c.isolation.rollback(i)
 						c.savepointNames = c.savepointNames[:i+1]
 						break
 					}
@@ -2357,7 +2390,10 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				Message: "ROLLBACK AND CHAIN can only be used in transaction blocks",
 			}
 		}
-		chainOpts := cloneTxOptions(c.txOpts)
+		var chainOpts *stdsql.TxOptions
+		if chain {
+			chainOpts = c.chainOptions()
+		}
 		c.closeAllPortals()
 		c.savepointNames = nil
 		c.restoreLocalSessionAll()
@@ -2368,12 +2404,13 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			c.tx = nil
 		}
 		c.rollbackImplicitTx()
+		c.finishIsolation(false)
 		if chain {
 			if c.sqlConn == nil {
 				c.txState = 'I'
 				return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
 			}
-			newTx, beginErr := c.sqlConn.BeginTx(c.srv.baseCtx, cloneTxOptions(chainOpts))
+			newTx, beginErr := c.beginPGTx(chainOpts)
 			if beginErr != nil {
 				c.txState = 'I'
 				return true, beginErr
@@ -2400,30 +2437,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err != nil {
 			return true, err
 		}
-		if c.tx == nil {
-			return true, &PGError{
-				Code:    SQLStateNoActiveSQLTransaction,
-				Message: "SET TRANSACTION can only be used in transaction blocks",
-			}
-		}
-		if c.txHasExecutedQuery {
-			return true, &PGError{
-				Code:    SQLStateActiveSQLTransaction,
-				Message: "SET TRANSACTION ISOLATION LEVEL must be called before any query",
-			}
-		}
-		if c.sqlConn == nil {
-			return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
-		}
-		_ = c.tx.Rollback()
-		c.tx = nil
-		newTx, beginErr := c.sqlConn.BeginTx(c.srv.baseCtx, cloneTxOptions(mergedOpts))
-		if beginErr != nil {
-			return true, beginErr
-		}
-		c.tx = newTx
-		c.txOpts = cloneTxOptions(mergedOpts)
-		return true, c.wc.writeCommandComplete("SET")
+		return true, c.setCurrentOptions(mergedOpts, "SET")
 
 	case "SAVEPOINT":
 		if c.txState == 'E' {
@@ -2477,6 +2491,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			if c.savepointNames[i] == spName {
 				c.promotePortalsForRelease(i)
 				c.promoteLocalSessionForRelease(i)
+				c.isolation.release(i)
 				c.savepointNames = c.savepointNames[:i]
 				break
 			}
@@ -2600,7 +2615,7 @@ func isUnsupportedSetTxnMode(s string) (string, bool) {
 	return "", false
 }
 
-func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16) (bool, error) {
+func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16) (bool, error) {
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
 		return false, nil
@@ -2609,6 +2624,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 	case "SET":
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "CONSTRAINTS") {
 			return false, nil // Forward SET CONSTRAINTS to TreeDB/sql.
+		}
+		if handled, err := c.handleIsolation(s); handled {
+			return true, err
 		}
 		if mode, unsupported := isUnsupportedSetTxnMode(s); unsupported {
 			return true, fmt.Errorf("%w: %s is not supported", tdbsql.ErrTransactionsUnsupported, mode)
@@ -2647,7 +2665,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 			return true, &PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("unrecognized configuration parameter %q", param)}
 		}
 		cols := []colDesc{{Name: param, OID: OIDText, Format: format}}
-		if sendRowDesc {
+		if simpleQuery {
 			if err := c.wc.writeRowDescription(cols); err != nil {
 				return true, err
 			}
@@ -2658,9 +2676,16 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 		return true, c.wc.writeCommandComplete("SHOW")
 
 	case "RESET":
+		if handled, err := c.handleIsolation(s); handled {
+			return true, err
+		}
 		return true, c.wc.writeCommandComplete("RESET")
 
 	case "DISCARD":
+		all := len(fields) > 1 && strings.EqualFold(fields[1], "ALL")
+		if all && (c.tx != nil || c.implicitTx != nil) {
+			return true, &PGError{Code: SQLStateActiveSQLTransaction, Message: "DISCARD ALL cannot run inside a transaction block"}
+		}
 		for name, ps := range c.stmts {
 			if ps.stmt != nil {
 				_ = ps.stmt.Close()
@@ -2677,6 +2702,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 			if err := c.execSessionSQL("DEALLOCATE ALL"); err != nil {
 				return true, err
 			}
+		}
+		if all {
+			c.stageIsolationDefault(stdsql.LevelReadCommitted, false)
 		}
 		return true, c.wc.writeCommandComplete("DISCARD ALL")
 
@@ -2718,7 +2746,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 				c.txHasExecutedQuery = true
 			}
 			cols := []colDesc{{Name: "pg_backend_pid", OID: OIDInt4, Format: format}}
-			if sendRowDesc {
+			if simpleQuery {
 				if err := c.wc.writeRowDescription(cols); err != nil {
 					return true, err
 				}
@@ -2733,7 +2761,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 				c.txHasExecutedQuery = true
 			}
 			cols := []colDesc{{Name: "version", OID: OIDText, Format: format}}
-			if sendRowDesc {
+			if simpleQuery {
 				if err := c.wc.writeRowDescription(cols); err != nil {
 					return true, err
 				}
@@ -2752,7 +2780,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 				dbName = "treedb"
 			}
 			cols := []colDesc{{Name: "current_database", OID: OIDText, Format: format}}
-			if sendRowDesc {
+			if simpleQuery {
 				if err := c.wc.writeRowDescription(cols); err != nil {
 					return true, err
 				}
@@ -2767,7 +2795,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 				c.txHasExecutedQuery = true
 			}
 			cols := []colDesc{{Name: "?column?", OID: OIDInt4, Format: format}}
-			if sendRowDesc {
+			if simpleQuery {
 				if err := c.wc.writeRowDescription(cols); err != nil {
 					return true, err
 				}
@@ -2792,23 +2820,11 @@ func (c *connHandler) queryContext(ctx context.Context) context.Context {
 }
 
 func (c *connHandler) lookupSessionParam(param string) (string, bool) {
+	if strings.EqualFold(param, "default_transaction_isolation") {
+		return isolationName(c.defaultIsolation()), true
+	}
 	if strings.EqualFold(param, "transaction_isolation") {
-		if c.tx != nil && c.txOpts != nil {
-			switch c.txOpts.Isolation {
-			case stdsql.LevelReadCommitted:
-				return "read committed", true
-			case stdsql.LevelSnapshot, stdsql.LevelRepeatableRead, stdsql.LevelDefault:
-				return "repeatable read", true
-			case stdsql.LevelSerializable:
-				return "serializable", true
-			case stdsql.LevelReadUncommitted:
-				return "read uncommitted", true
-			}
-		}
-		if v, ok := c.session["transaction_isolation"]; ok {
-			return v, true
-		}
-		return "repeatable read", true
+		return isolationName(c.chainOptions().Isolation), true
 	}
 	if strings.EqualFold(param, "transaction_read_only") {
 		if c.tx != nil && c.txOpts != nil && c.txOpts.ReadOnly {

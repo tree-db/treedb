@@ -159,6 +159,7 @@ type Writer struct {
 	dictFrameEnableEntropy  bool
 	dictCodec               BlockCodec
 	blockCodec              BlockCodec
+	blockZSTDLevel          zstd.EncoderLevel
 	blockCompression        bool
 	asyncWritebackDisabled  bool
 	noBenefit               uint8
@@ -1024,6 +1025,7 @@ func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileI
 	w.prefixBuf = make([]byte, 0, prefixCapacity)
 	w.dictFrameEncodeLevel = zstd.SpeedFastest
 	w.blockCodec = BlockCodecSnappy
+	w.blockZSTDLevel = zstd.SpeedFastest
 	w.clock = RealClock{}
 	w.keepSafetyMargin = DefaultKeepSafetyMargin
 	return w, nil
@@ -1039,6 +1041,7 @@ func newWriterWithSink(sink io.Writer, fileID uint32) *Writer {
 		prefixBuf:             make([]byte, 0, FrameHeaderSize+(MaxFrameK*8)+((MaxFrameK+1)*4)),
 		dictFrameEncodeLevel:  zstd.SpeedFastest,
 		blockCodec:            BlockCodecSnappy,
+		blockZSTDLevel:        zstd.SpeedFastest,
 		clock:                 RealClock{},
 		keepSafetyMargin:      DefaultKeepSafetyMargin,
 	}
@@ -1127,6 +1130,16 @@ func (w *Writer) SetBlockCompression(codec BlockCodec, enabled bool) {
 	}
 	w.blockCodec = normalizeBlockCodec(codec)
 	w.blockCompression = enabled
+}
+
+// SetBlockZSTDLevel configures the ZSTD encoder level used for BlockCodecZSTD
+// frames (SpeedFastest, SpeedDefault, or SpeedBetterCompression). Zero or
+// unrecognized values default to SpeedFastest.
+func (w *Writer) SetBlockZSTDLevel(level zstd.EncoderLevel) {
+	if w == nil {
+		return
+	}
+	w.blockZSTDLevel = normalizeBlockZSTDLevel(level)
 }
 
 // SetDictCodec selects the codec used when appending dictionary-compressed
@@ -2829,10 +2842,10 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 			frameCodec = BlockCodecZSTDByteSplit4
 		} else {
 			w.blockScratch = ensureBlockEncodeScratch(w.blockScratch, w.blockCodec, len(payload))
-			encoded, encodeErr = encodeBlockPayloadWithScratch(w.blockCodec, payload, w.blockScratch[:0], &w.blockCodecScratch)
+			encoded, encodeErr = encodeBlockPayloadWithLevelAndScratch(w.blockCodec, w.blockZSTDLevel, payload, w.blockScratch[:0], &w.blockCodecScratch)
 		}
 	} else if useNoCopyParts {
-		enc, err := getBlockZstdEncoder()
+		enc, err := getBlockZstdEncoderWithLevel(w.blockZSTDLevel)
 		if err != nil {
 			encodeErr = err
 		} else {
@@ -2859,14 +2872,14 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 			w.encLimiter.buf = nil
 			w.encLimiter.limit = 0
 			enc.Reset(nil)
-			putBlockZstdEncoder(enc)
+			putBlockZstdEncoderWithLevel(w.blockZSTDLevel, enc)
 			if encodeErr == nil {
 				encoded = encodedFrame[encodedStart:]
 			}
 		}
 	} else {
 		w.blockScratch = ensureBlockEncodeScratch(w.blockScratch, w.blockCodec, len(payload))
-		encoded, encodeErr = encodeBlockPayloadWithScratch(w.blockCodec, payload, w.blockScratch[:0], &w.blockCodecScratch)
+		encoded, encodeErr = encodeBlockPayloadWithLevelAndScratch(w.blockCodec, w.blockZSTDLevel, payload, w.blockScratch[:0], &w.blockCodecScratch)
 	}
 	encodeNs := w.sampleEncodeEnd(encodeStart, rawPayloadBytes, k)
 	if encoded != nil && !useNoCopyParts {

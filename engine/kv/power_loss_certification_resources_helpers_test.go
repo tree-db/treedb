@@ -17,9 +17,9 @@ import (
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/kv"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -179,11 +179,14 @@ func prepareAuthoritativeResourceWitness(t *testing.T, database *treedb.DB, dir 
 	// compression off, so this test makes no claim that it is active.
 	// Exactly one minimum training cohort keeps dictionary publication and its
 	// durability-event count deterministic while still crossing TrainBytes.
+	// Wait for the asynchronous trainer to stage and publish the dictionary via
+	// the idle flush path before calling Checkpoint() so StagePublishDict cannot
+	// race to either piggyback onto Checkpoint() or flush separately afterward.
 	writeDictionaryTrainingBatch(t, database, "certification/dict-training/a", 8)
+	waitForPublishedValueLogDictionary(t, database, backgroundErrors)
 	if err := database.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	waitForPublishedValueLogDictionary(t, database, backgroundErrors)
 	dictionaryKey, dictionaryData := writeDictionaryTrainingBatch(t, database, "certification/dict-frame/b", 1)
 	if err := database.Checkpoint(); err != nil {
 		t.Fatal(err)

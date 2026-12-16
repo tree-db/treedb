@@ -33,6 +33,7 @@ type FramePreparer struct {
 	dictFrameEnableEntropy bool
 	dictCodec              BlockCodec
 	blockCodec             BlockCodec
+	blockZSTDLevel         zstd.EncoderLevel
 	blockCompression       bool
 
 	clock              Clock
@@ -71,6 +72,7 @@ func (p *FramePreparer) ResetForReuse() {
 	p.dictFrameEnableEntropy = false
 	p.dictCodec = BlockCodecNone
 	p.blockCodec = BlockCodecSnappy
+	p.blockZSTDLevel = zstd.SpeedFastest
 	p.blockCompression = false
 	p.clock = RealClock{}
 	p.encodeCostModel = nil
@@ -169,6 +171,16 @@ func (p *FramePreparer) SetBlockCompression(codec BlockCodec, enabled bool) {
 	}
 	p.blockCodec = normalizeBlockCodec(codec)
 	p.blockCompression = enabled
+}
+
+// SetBlockZSTDLevel configures the ZSTD encoder level used for BlockCodecZSTD
+// frames (SpeedFastest, SpeedDefault, or SpeedBetterCompression). Zero or
+// unrecognized values default to SpeedFastest.
+func (p *FramePreparer) SetBlockZSTDLevel(level zstd.EncoderLevel) {
+	if p == nil {
+		return
+	}
+	p.blockZSTDLevel = normalizeBlockZSTDLevel(level)
 }
 
 // SetDictCodec selects the codec used when preparing dictionary-compressed
@@ -482,11 +494,11 @@ func (p *FramePreparer) prepareBlockFrameBody(dst []byte, records []Record, offs
 			frameCodec = BlockCodecZSTDByteSplit4
 		} else {
 			p.blockScratch = ensureBlockEncodeScratch(p.blockScratch, p.blockCodec, len(payload))
-			encoded, encodeErr = encodeBlockPayloadWithScratch(p.blockCodec, payload, p.blockScratch[:0], &p.blockCodecScratch)
+			encoded, encodeErr = encodeBlockPayloadWithLevelAndScratch(p.blockCodec, p.blockZSTDLevel, payload, p.blockScratch[:0], &p.blockCodecScratch)
 		}
 	} else {
 		p.blockScratch = ensureBlockEncodeScratch(p.blockScratch, p.blockCodec, len(payload))
-		encoded, encodeErr = encodeBlockPayloadWithScratch(p.blockCodec, payload, p.blockScratch[:0], &p.blockCodecScratch)
+		encoded, encodeErr = encodeBlockPayloadWithLevelAndScratch(p.blockCodec, p.blockZSTDLevel, payload, p.blockScratch[:0], &p.blockCodecScratch)
 	}
 	encodeNs := p.sampleEncodeEnd(encodeStart, rawPayloadBytes, len(records))
 	if encoded != nil {

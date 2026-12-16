@@ -3,9 +3,8 @@
 This directory holds lean, user-facing documentation for `tree-db/treedb` (`module treedb.dev`):
 
 - [`architecture.md`](architecture.md) — Engine architecture overview
-- [`guides/`](guides/) — Quickstarts and developer guides (collections, SQL, pgwire, hybrid search, vector search, JSONL migration, clustering)
-- [`operations/`](operations/) — Cluster deployment procedures
-- [`examples/`](examples/) — Reference configuration examples
+- [`verification.md`](verification.md) — Formal verification (Lean 4 proofs), live differential testing, and modeled power-loss durability
+- [`guides/`](guides/) — Quickstarts and developer guides (collections, SQL, pgwire, hybrid search, vector search, JSONL migration)
 
 ## Benchmarks & Performance Reports
 

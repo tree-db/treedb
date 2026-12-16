@@ -53,28 +53,9 @@ func run(args []string) error {
 		return err
 	}
 
-	var (
-		backend    *backenddb.DB
-		closeStore func() error
-	)
-	if opts.CommandWAL {
-		owner, err := treedb.Open(opts)
-		if err != nil {
-			return fmt.Errorf("open treedb native owner: %w", err)
-		}
-		backend, err = owner.NativeSemanticBackend()
-		if err != nil {
-			_ = owner.Close()
-			return fmt.Errorf("activate native semantic backend: %w", err)
-		}
-		closeStore = owner.Close
-	} else {
-		var err error
-		backend, err = backenddb.Open(opts)
-		if err != nil {
-			return fmt.Errorf("open treedb backend: %w", err)
-		}
-		closeStore = backend.Close
+	backend, closeStore, err := openStore(opts)
+	if err != nil {
+		return err
 	}
 	defer func() {
 		_ = closeStore()
@@ -116,6 +97,31 @@ func run(args []string) error {
 		_ = srv.Close()
 		return err
 	}
+}
+
+// openStore opens the backend for the configured durability profile.
+// Non-command-WAL profiles must go through OpenBackendWithCachedLeafLog:
+// the ordered root value-log leaf storage they enable requires an attached
+// leaf page log, and a bare backenddb.Open fails CREATE TABLE with
+// "requires a leaf page log" (e.g. -durability fast).
+func openStore(opts treedb.Options) (*backenddb.DB, func() error, error) {
+	if opts.CommandWAL {
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open treedb native owner: %w", err)
+		}
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			return nil, nil, fmt.Errorf("activate native semantic backend: %w", err)
+		}
+		return backend, owner.Close, nil
+	}
+	backend, closeStore, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open treedb backend: %w", err)
+	}
+	return backend, closeStore, nil
 }
 
 func durabilityOptions(mode, dir string, benchTuning bool) (treedb.Options, error) {

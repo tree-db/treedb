@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	treedb "treedb.dev"
@@ -101,5 +102,53 @@ func TestCommandWALDurableNativeOwnerCreateIndexAndReopen(t *testing.T) {
 	}
 	if string(gotPayload) != "zzz" {
 		t.Fatalf("reopen payload=%q want zzz", string(gotPayload))
+	}
+}
+
+func TestOpenStoreFastDurabilityCreateTableAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	opts, err := durabilityOptions("fast", dir, false)
+	if err != nil {
+		t.Fatalf("durabilityOptions(fast): %v", err)
+	}
+
+	backend, closeStore, err := openStore(opts)
+	if err != nil {
+		t.Fatalf("openStore(fast): %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	db := tdbsql.OpenDB(mgr)
+	if _, err := db.Exec(`CREATE TABLE d (_id text PRIMARY KEY, body text)`); err != nil {
+		t.Fatalf("CREATE TABLE in fast mode: %v", err)
+	}
+	body := strings.Repeat("x", 14*1024)
+	if _, err := db.Exec(`INSERT INTO d (_id, body) VALUES ($1, $2)`, "doc1", body); err != nil {
+		t.Fatalf("INSERT 14KB value in fast mode: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := closeStore(); err != nil {
+		t.Fatalf("closeStore: %v", err)
+	}
+
+	backend2, closeStore2, err := openStore(opts)
+	if err != nil {
+		t.Fatalf("reopen openStore(fast): %v", err)
+	}
+	defer func() { _ = closeStore2() }()
+	mgr2 := collections.NewCollectionManager(backend2)
+	defer func() { _ = mgr2.Close() }()
+	db2 := tdbsql.OpenDB(mgr2)
+	defer func() { _ = db2.Close() }()
+	var got string
+	if err := db2.QueryRow(`SELECT body FROM d WHERE _id = $1`, "doc1").Scan(&got); err != nil {
+		t.Fatalf("reopen SELECT: %v", err)
+	}
+	if got != body {
+		t.Fatalf("reopen body length=%d want %d", len(got), len(body))
 	}
 }

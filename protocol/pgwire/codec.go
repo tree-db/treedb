@@ -253,9 +253,10 @@ func MapError(err error) *PGError {
 }
 
 type colDesc struct {
-	Name   string
-	OID    uint32
-	Format int16
+	Name     string
+	OID      uint32
+	Format   int16
+	populate bool // follows SQL memTable.populateCols through derived projections
 }
 
 func oidTypeSize(oid uint32) int16 {

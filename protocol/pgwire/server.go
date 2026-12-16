@@ -3139,19 +3139,19 @@ type joinScopeEntry struct {
 	table    string
 	alias    string
 	oids     map[string]uint32
-	populate bool
+	populate map[string]bool
 }
 
 type selectSchemaScope struct {
 	primaryTable    string
 	primaryAlias    string
 	primaryOIDs     map[string]uint32
-	primaryPopulate bool
+	primaryPopulate map[string]bool
 
 	joinTable    string
 	joinAlias    string
 	joinOIDs     map[string]uint32
-	joinPopulate bool
+	joinPopulate map[string]bool
 
 	extraJoins []joinScopeEntry
 
@@ -3159,15 +3159,22 @@ type selectSchemaScope struct {
 	paramOIDs   []uint32
 }
 
-func colDescOIDMap(cols []colDesc) map[string]uint32 {
+func colDescOIDMap(cols []colDesc) (map[string]uint32, map[string]bool) {
 	if len(cols) == 0 {
-		return nil
+		return nil, nil
 	}
 	m := make(map[string]uint32, len(cols))
+	var populated map[string]bool
 	for _, col := range cols {
 		m[col.Name] = col.OID
+		if col.populate {
+			if populated == nil {
+				populated = make(map[string]bool)
+			}
+			populated[col.Name] = true
+		}
 	}
-	return m
+	return m, populated
 }
 
 func (c *connHandler) describeTableFuncCols(tf *tdbsql.TableFunc, alias string, colAliases []string) []colDesc {
@@ -3177,7 +3184,7 @@ func (c *connHandler) describeTableFuncCols(tf *tdbsql.TableFunc, alias string, 
 	if defs := tdbsql.DescribePGPopulateRecord(c.srv.mgr, c.sqlConn, tf, colAliases); defs != nil {
 		cols := make([]colDesc, len(defs))
 		for i, def := range defs {
-			cols[i] = colDesc{Name: def.Name, OID: def.OID}
+			cols[i] = colDesc{Name: def.Name, OID: def.OID, populate: true}
 		}
 		return cols
 	}
@@ -3238,38 +3245,38 @@ func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectS
 }
 
 func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) *selectSchemaScope {
-	lookupOIDs := func(name string) map[string]uint32 {
+	lookupOIDs := func(name string) (map[string]uint32, map[string]bool) {
 		if ctes != nil {
 			if cols, ok := ctes[name]; ok {
 				return colDescOIDMap(cols)
 			}
 		}
 		if m := mapSchema(c.lookupRowSchema(name)); len(m) > 0 {
-			return m
+			return m, nil
 		}
 		if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
 			m := make(map[string]uint32, len(vcols))
 			for _, vc := range vcols {
 				m[vc.Name] = vc.OID
 			}
-			return m
+			return m, nil
 		}
-		return nil
+		return nil, nil
 	}
 	scope := &selectSchemaScope{
 		primaryTable: s.From.Name,
 		primaryAlias: s.From.Alias,
-		primaryOIDs:  lookupOIDs(s.From.Name),
 	}
 	if s.From.TableFunc != nil {
-		scope.primaryPopulate = s.From.TableFunc.IsPGPopulateRecord()
 		if scope.primaryTable == "" && scope.primaryAlias == "" {
 			scope.primaryTable = strings.ToLower(s.From.TableFunc.Name)
 		}
-		scope.primaryOIDs = colDescOIDMap(c.describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases))
+		scope.primaryOIDs, scope.primaryPopulate = colDescOIDMap(c.describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases))
 	} else if s.From.Subquery != nil {
 		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews, views), s.From.ColumnAliases)
-		scope.primaryOIDs = colDescOIDMap(subCols)
+		scope.primaryOIDs, scope.primaryPopulate = colDescOIDMap(subCols)
+	} else {
+		scope.primaryOIDs, scope.primaryPopulate = lookupOIDs(s.From.Name)
 	}
 	if s.Unnest != nil {
 		scope.unnestAlias = s.Unnest.Alias
@@ -3278,16 +3285,15 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		scope.joinTable = s.Join.Table
 		scope.joinAlias = s.Join.Alias
 		if s.Join.TableFunc != nil {
-			scope.joinPopulate = s.Join.TableFunc.IsPGPopulateRecord()
 			if scope.joinTable == "" && scope.joinAlias == "" {
 				scope.joinTable = strings.ToLower(s.Join.TableFunc.Name)
 			}
-			scope.joinOIDs = colDescOIDMap(c.describeTableFuncCols(s.Join.TableFunc, s.Join.Alias, s.Join.ColumnAliases))
+			scope.joinOIDs, scope.joinPopulate = colDescOIDMap(c.describeTableFuncCols(s.Join.TableFunc, s.Join.Alias, s.Join.ColumnAliases))
 		} else if s.Join.Subquery != nil {
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews, views), s.Join.ColumnAliases)
-			scope.joinOIDs = colDescOIDMap(subCols)
+			scope.joinOIDs, scope.joinPopulate = colDescOIDMap(subCols)
 		} else {
-			scope.joinOIDs = lookupOIDs(s.Join.Table)
+			scope.joinOIDs, scope.joinPopulate = lookupOIDs(s.Join.Table)
 		}
 	}
 	for _, ej := range s.ExtraJoins {
@@ -3299,16 +3305,15 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			alias: ej.Alias,
 		}
 		if ej.TableFunc != nil {
-			entry.populate = ej.TableFunc.IsPGPopulateRecord()
 			if entry.table == "" && entry.alias == "" {
 				entry.table = strings.ToLower(ej.TableFunc.Name)
 			}
-			entry.oids = colDescOIDMap(c.describeTableFuncCols(ej.TableFunc, ej.Alias, ej.ColumnAliases))
+			entry.oids, entry.populate = colDescOIDMap(c.describeTableFuncCols(ej.TableFunc, ej.Alias, ej.ColumnAliases))
 		} else if ej.Subquery != nil {
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews, views), ej.ColumnAliases)
-			entry.oids = colDescOIDMap(subCols)
+			entry.oids, entry.populate = colDescOIDMap(subCols)
 		} else {
-			entry.oids = lookupOIDs(ej.Table)
+			entry.oids, entry.populate = lookupOIDs(ej.Table)
 		}
 		if len(entry.oids) > 0 {
 			scope.extraJoins = append(scope.extraJoins, entry)
@@ -3340,22 +3345,18 @@ func (s *selectSchemaScope) lookupIdent(id *tdbsql.IdentExpr) (uint32, string) {
 	if s == nil || id == nil || len(id.Parts) == 0 {
 		return 0, ""
 	}
-	part := func(i int, populate bool) string {
-		if populate {
-			return id.PostgresPart(i)
+	// Match memTable.resolveIdent. An ordinary field keeps its exact spelling
+	// even when another output column came from a populated record.
+	lookup := func(oids map[string]uint32, first int, populated map[string]bool) (uint32, string) {
+		raw := strings.Join(id.Parts[first:], ".")
+		if len(populated) == 0 || (oids[raw] != 0 && !populated[raw]) {
+			return oids[raw], ""
 		}
-		return id.Parts[i]
-	}
-	lookup := func(oids map[string]uint32, first int, populate bool) (uint32, string) {
-		if !populate {
-			return oids[strings.Join(id.Parts[first:], ".")], ""
-		}
-		if len(id.Parts) != first+1 {
-			return 0, ""
-		}
-		name := id.PostgresPart(first)
-		if oid, ok := oids[name]; ok {
-			return oid, name
+		if len(id.Parts) == first+1 {
+			name := id.PostgresPart(first)
+			if populated[name] {
+				return oids[name], name
+			}
 		}
 		return 0, ""
 	}
@@ -3364,7 +3365,7 @@ func (s *selectSchemaScope) lookupIdent(id *tdbsql.IdentExpr) (uint32, string) {
 		if s.unnestAlias != "" && col == s.unnestAlias {
 			return 0, ""
 		}
-		if s.joinAlias != "" && part(0, s.joinPopulate) == s.joinAlias {
+		if s.joinAlias != "" && (col == s.joinAlias || (s.joinPopulate[id.PostgresPart(0)] && id.PostgresPart(0) == s.joinAlias)) {
 			if oid, name := lookup(s.joinOIDs, 0, s.joinPopulate); oid != 0 {
 				return oid, name
 			}
@@ -3382,12 +3383,15 @@ func (s *selectSchemaScope) lookupIdent(id *tdbsql.IdentExpr) (uint32, string) {
 		}
 		return 0, ""
 	}
-	matchesPrefix := func(table, alias string, populate bool) bool {
-		prefix := part(0, populate)
+	matchesPrefix := func(table, alias string, populated map[string]bool) bool {
+		prefix := id.Parts[0]
+		if len(id.Parts) == 2 && len(populated) > 0 && populated[id.PostgresPart(1)] {
+			prefix = id.PostgresPart(0)
+		}
 		return (alias != "" && prefix == alias) || (table != "" && prefix == table)
 	}
-	if (s.joinPopulate && matchesPrefix(s.joinTable, s.joinAlias, true)) ||
-		(!s.joinPopulate && s.isForeignPrefix(id.Parts[0])) {
+	if (len(s.joinPopulate) > 0 && matchesPrefix(s.joinTable, s.joinAlias, s.joinPopulate)) ||
+		(len(s.joinPopulate) == 0 && s.isForeignPrefix(id.Parts[0])) {
 		return lookup(s.joinOIDs, 1, s.joinPopulate)
 	}
 	for _, ej := range s.extraJoins {
@@ -3401,7 +3405,7 @@ func (s *selectSchemaScope) lookupIdent(id *tdbsql.IdentExpr) (uint32, string) {
 	if matchesPrefix(s.primaryTable, s.primaryAlias, s.primaryPopulate) {
 		return lookup(s.primaryOIDs, 1, s.primaryPopulate)
 	}
-	if !s.primaryPopulate {
+	if !s.primaryPopulate[id.Path()] {
 		return s.primaryOIDs[id.Path()], ""
 	}
 	return 0, ""
@@ -3718,8 +3722,10 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			}
 			name := item.Alias
 			var oid uint32
+			var populate bool
 			if id, ok := item.Expr.(*tdbsql.IdentExpr); ok && name == "" {
 				oid, name = scope.lookupIdent(id)
+				populate = name != ""
 			} else {
 				oid = inferExprOID(item.Expr, scope)
 			}
@@ -3729,7 +3735,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			if oid == 0 {
 				oid = OIDText
 			}
-			cols = append(cols, colDesc{Name: name, OID: oid})
+			cols = append(cols, colDesc{Name: name, OID: oid, populate: populate})
 		}
 		return cols
 	case *tdbsql.InsertStmt:

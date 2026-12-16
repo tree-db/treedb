@@ -289,24 +289,27 @@ func DescribePGPopulateRecord(mgr *collections.CollectionManager, conn *stdsql.C
 	if tf == nil || !isPopulateRecordFunc(tf.Name) {
 		return nil
 	}
-	var schema *populateRecordSchema
-	var err error
-	if conn != nil && mgr != nil {
-		err = conn.Raw(func(dc any) error {
-			sc, ok := dc.(*sqlConn)
-			if !ok {
-				schema, err = resolvePopulateRecordSchema(context.Background(), mgr, tf, colAliases, nil)
+	// Bound views already resolved this type with their saved search path.
+	schema := tf.populateSchema
+	if schema == nil {
+		var err error
+		if conn != nil && mgr != nil {
+			err = conn.Raw(func(dc any) error {
+				sc, ok := dc.(*sqlConn)
+				if !ok {
+					schema, err = resolvePopulateRecordSchema(context.Background(), mgr, tf, colAliases, nil)
+					return err
+				}
+				ctx := &catalogContext{Context: context.Background(), conn: sc}
+				schema, err = resolvePopulateRecordSchema(ctx, mgr, tf, colAliases, sc.currentSearchPath())
 				return err
-			}
-			ctx := &catalogContext{Context: context.Background(), conn: sc}
-			schema, err = resolvePopulateRecordSchema(ctx, mgr, tf, colAliases, sc.currentSearchPath())
-			return err
-		})
-	} else {
-		schema, err = resolvePopulateRecordSchema(context.Background(), mgr, tf, colAliases, nil)
-	}
-	if err != nil {
-		return nil
+			})
+		} else {
+			schema, err = resolvePopulateRecordSchema(context.Background(), mgr, tf, colAliases, nil)
+		}
+		if err != nil {
+			return nil
+		}
 	}
 	cols := make([]VirtualCatalogColumn, len(schema.output))
 	for i, col := range schema.output {

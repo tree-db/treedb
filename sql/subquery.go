@@ -1997,20 +1997,19 @@ func (ec *extendedExecCtx) execMemJoin(
 		return ec.execMemJoinOnExpr(left, right, j, buildJoinedMemTable, isLeftPref, isRightPref)
 	}
 
-	leftKeyPath := j.LeftField
-	rightKeyPath := j.RightField
+	leftKey, rightKey := j.equalityKeys()
 	lIsLeft, lIsRight := isLeftPref(j.LeftField), isRightPref(j.LeftField)
 	rIsLeft, rIsRight := isLeftPref(j.RightField), isRightPref(j.RightField)
 	if (lIsLeft && rIsLeft) || (lIsRight && rIsRight) {
 		return nil, fmt.Errorf("%w: JOIN ON must reference one left and one right column", ErrUnsupportedSQL)
 	}
 	if lIsRight || rIsLeft {
-		leftKeyPath, rightKeyPath = j.RightField, j.LeftField
+		leftKey, rightKey = rightKey, leftKey
 	} else if !lIsLeft && !lIsRight && !rIsLeft && !rIsRight {
-		_, _, lInLeft := left.resolvePath(j.LeftField)
-		_, _, lInRight := right.resolvePath(j.LeftField)
-		_, _, rInLeft := left.resolvePath(j.RightField)
-		_, _, rInRight := right.resolvePath(j.RightField)
+		_, _, lInLeft := left.resolveIdent(leftKey)
+		_, _, lInRight := right.resolveIdent(leftKey)
+		_, _, rInLeft := left.resolveIdent(rightKey)
+		_, _, rInRight := right.resolveIdent(rightKey)
 		lOnlyLeft := lInLeft && !lInRight
 		lOnlyRight := lInRight && !lInLeft
 		rOnlyLeft := rInLeft && !rInRight
@@ -2019,21 +2018,21 @@ func (ec *extendedExecCtx) execMemJoin(
 			return nil, fmt.Errorf("%w: JOIN ON must reference one left and one right column", ErrUnsupportedSQL)
 		}
 		if lOnlyRight || rOnlyLeft {
-			leftKeyPath, rightKeyPath = j.RightField, j.LeftField
+			leftKey, rightKey = rightKey, leftKey
 		}
 	}
 
-	if leftKeyPath == "" {
-		return nil, fmt.Errorf("%w: unknown join column %q", ErrSyntax, leftKeyPath)
+	if leftKey.Path() == "" {
+		return nil, fmt.Errorf("%w: unknown join column %q", ErrSyntax, leftKey.Path())
 	}
-	if rightKeyPath == "" {
-		return nil, fmt.Errorf("%w: unknown join column %q", ErrSyntax, rightKeyPath)
+	if rightKey.Path() == "" {
+		return nil, fmt.Errorf("%w: unknown join column %q", ErrSyntax, rightKey.Path())
 	}
-	leftKeyCE, err := compileMemExpr(&IdentExpr{Parts: strings.Split(leftKeyPath, ".")}, left, ec.params)
+	leftKeyCE, err := compileMemExpr(leftKey, left, ec.params)
 	if err != nil {
 		return nil, err
 	}
-	rightKeyCE, err := compileMemExpr(&IdentExpr{Parts: strings.Split(rightKeyPath, ".")}, right, ec.params)
+	rightKeyCE, err := compileMemExpr(rightKey, right, ec.params)
 	if err != nil {
 		return nil, err
 	}

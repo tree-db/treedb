@@ -209,10 +209,23 @@ type JoinClause struct {
 	Lateral       bool // LATERAL keyword preceded this source
 	LeftField     string
 	RightField    string
+	// Equality joins keep the parsed identifiers for PostgreSQL folding.
+	// Flattened field paths cannot distinguish AMOUNT from "AMOUNT".
+	leftIdent, rightIdent *IdentExpr
 	// OnExpr holds a general JOIN ... ON condition (AND/OR/NOT, non-equality
 	// comparisons, literals). It is nil when the condition is a single
 	// column = column equality, which is carried in LeftField/RightField.
 	OnExpr Expr
+}
+
+func (j *JoinClause) equalityKeys() (*IdentExpr, *IdentExpr) {
+	key := func(id *IdentExpr, field string) *IdentExpr {
+		if id != nil && id.Path() == field {
+			return id
+		}
+		return &IdentExpr{Parts: strings.Split(field, ".")}
+	}
+	return key(j.leftIdent, j.LeftField), key(j.rightIdent, j.RightField)
 }
 
 // OrderByItem represents one ORDER BY expression and direction.

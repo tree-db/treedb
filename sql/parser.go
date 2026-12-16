@@ -1731,9 +1731,13 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	if _, err := p.expect(TokOn); err != nil {
 		return nil, err
 	}
-	leftField, rightField, onExpr, err := p.parseJoinOnCondition()
+	lKey, rKey, onExpr, err := p.parseJoinOnCondition()
 	if err != nil {
 		return nil, err
+	}
+	var leftField, rightField string
+	if lKey != nil && rKey != nil {
+		leftField, rightField = lKey.Path(), rKey.Path()
 	}
 	return &JoinClause{
 		Kind:          kind,
@@ -1745,38 +1749,39 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		Alias:         alias,
 		ColumnAliases: colAliases,
 		Lateral:       lateral,
-		LeftField:     leftField,
-		RightField:    rightField,
-		OnExpr:        onExpr,
+		leftIdent:     lKey, rightIdent: rKey,
+		LeftField:  leftField,
+		RightField: rightField,
+		OnExpr:     onExpr,
 	}, nil
 }
 
 // parseJoinOnCondition parses the boolean expression after JOIN ... ON. A
 // (possibly parenthesized) single column = column equality is returned as
-// left/right field paths so the native lookup and hash-join fast paths still
+// left/right identifiers so the native lookup and hash-join fast paths still
 // apply; any other condition is returned as a general ON expression.
-func (p *parser) parseJoinOnCondition() (leftField, rightField string, onExpr Expr, err error) {
+func (p *parser) parseJoinOnCondition() (left, right *IdentExpr, onExpr Expr, err error) {
 	cond, err := p.parseExpr()
 	if err != nil {
-		return "", "", nil, err
+		return nil, nil, nil, err
 	}
 	if exprContainsWindow(cond) {
-		return "", "", nil, fmt.Errorf("%w: window functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
+		return nil, nil, nil, fmt.Errorf("%w: window functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
 	}
 	if containsAggregate(cond) {
-		return "", "", nil, fmt.Errorf("%w: aggregate functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
+		return nil, nil, nil, fmt.Errorf("%w: aggregate functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
 	}
 	if exprNeedsExtended(cond) {
-		return "", "", nil, fmt.Errorf("%w: subqueries in JOIN ON are not supported", ErrUnsupportedSQL)
+		return nil, nil, nil, fmt.Errorf("%w: subqueries in JOIN ON are not supported", ErrUnsupportedSQL)
 	}
 	if be, ok := cond.(*BinaryExpr); ok && be.Op == query.OpEq {
 		l, lok := be.Left.(*IdentExpr)
 		r, rok := be.Right.(*IdentExpr)
 		if lok && rok {
-			return l.Path(), r.Path(), nil, nil
+			return l, r, nil, nil
 		}
 	}
-	return "", "", cond, nil
+	return nil, nil, cond, nil
 }
 
 func (p *parser) parseInsert() (*InsertStmt, error) {

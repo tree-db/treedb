@@ -605,8 +605,7 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 		if jc.OnExpr != nil {
 			cpJ.OnExpr = b.rewriteExpr(jc.OnExpr, effAliases, effCols, nil, effCTEs)
 		} else if !jc.IsCross && jc.LeftField != "" && jc.RightField != "" {
-			lIdent := &IdentExpr{Parts: strings.Split(jc.LeftField, ".")}
-			rIdent := &IdentExpr{Parts: strings.Split(jc.RightField, ".")}
+			lIdent, rIdent := jc.equalityKeys()
 			rwL := b.rewriteExpr(lIdent, effAliases, effCols, nil, effCTEs)
 			rwR := b.rewriteExpr(rIdent, effAliases, effCols, nil, effCTEs)
 			if rwL != lIdent || rwR != rIdent {
@@ -891,11 +890,8 @@ func (ec *extendedExecCtx) execLateralJoin(
 	if !j.IsCross {
 		onExpr := j.OnExpr
 		if onExpr == nil {
-			onExpr = &BinaryExpr{
-				Op:    query.OpEq,
-				Left:  &IdentExpr{Parts: strings.Split(j.LeftField, ".")},
-				Right: &IdentExpr{Parts: strings.Split(j.RightField, ".")},
-			}
+			l, r := j.equalityKeys()
+			onExpr = &BinaryExpr{Op: query.OpEq, Left: l, Right: r}
 		}
 		if cond, err = compileMemExpr(onExpr, joined, ec.params); err != nil {
 			return nil, 0, err

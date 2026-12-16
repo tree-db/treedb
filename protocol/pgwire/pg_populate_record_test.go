@@ -161,17 +161,17 @@ func TestPGWirePopulateRecordSearchPath(t *testing.T) {
 	}
 	simple := client.simpleQuery(`SELECT * FROM json_populate_record(NULL::public.scoped_shape, '{"public_field":"explicit"}')`)
 	if simple.err != nil || len(simple.cols) != 1 || simple.cols[0].Name != "public_field" || simple.cols[0].OID != OIDText || !reflect.DeepEqual(simple.rows, [][][]byte{{[]byte("explicit")}}) {
-		t.Fatalf("explicit public type failed: %+v", res)
+		t.Fatalf("explicit public type failed: %+v", simple)
 	}
-	if res := client.simpleQuery(`SELECT * FROM json_populate_record(NULL::public_only_shape, '{}')`); simple.err == nil || simple.err.Code != "42704" {
+	if res := client.simpleQuery(`SELECT * FROM json_populate_record(NULL::public_only_shape, '{}')`); res.err == nil || res.err.Code != "42704" {
 		t.Fatalf("excluded public type should be absent: %+v", res)
 	}
-	if res := client.simpleQuery(`ROLLBACK`); simple.err != nil {
-		t.Fatal(simple.err)
+	if res := client.simpleQuery(`ROLLBACK`); res.err != nil {
+		t.Fatal(res.err)
 	}
 	simple = client.simpleQuery(`SELECT * FROM json_populate_record(NULL::scoped_shape, '{"public_field":"restored"}')`)
 	if simple.err != nil || len(simple.cols) != 1 || simple.cols[0].Name != "public_field" || !reflect.DeepEqual(simple.rows, [][][]byte{{[]byte("restored")}}) {
-		t.Fatalf("restored search path failed: %+v", res)
+		t.Fatalf("restored search path failed: %+v", simple)
 	}
 }
 

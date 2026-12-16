@@ -324,27 +324,37 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 			_ = closeFn()
 			t.Fatalf("expected non-empty value_vlog FileIDs before OpenBackend rewrite")
 		}
-		if _, err := be.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
+		rewriteStats, err := be.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
 			SourceFileIDs:        srcIDs,
 			RotateActiveSegments: true,
 			SyncEachBatch:        true,
-		}); err != nil {
+		})
+		if err != nil {
 			_ = closeFn()
 			t.Fatalf("ValueLogRewriteOnline(read_latency): %v", err)
 		}
-		// Advance past the prior durable meta slot so the pre-rewrite root no
+		// Advance past both durable meta slots so the pre-rewrite root no
 		// longer pins the old ZSTD source segments during ValueLogGC.
+		if err := be.Checkpoint(); err != nil {
+			_ = closeFn()
+			t.Fatalf("Checkpoint(read_latency, 1): %v", err)
+		}
 		if err := be.ApplySystemOps([]treedbdb.SystemKVOp{
 			{Key: []byte("sys/test/open-backend-gc-slot-advance"), Value: []byte("1")},
 		}, true); err != nil {
 			_ = closeFn()
 			t.Fatalf("ApplySystemOps(read_latency): %v", err)
 		}
-		if _, err := be.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{
+		if err := be.Checkpoint(); err != nil {
+			_ = closeFn()
+			t.Fatalf("Checkpoint(read_latency, 2): %v", err)
+		}
+		gcStats, err := be.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{
 			ObservedSourceFileIDs:            srcIDs,
 			ObservedSourceAssumeUnreferenced: true,
 			ObservedSourceReclaimActive:      true,
-		}); err != nil {
+		})
+		if err != nil {
 			_ = closeFn()
 			t.Fatalf("ValueLogGC(read_latency): %v", err)
 		}
@@ -353,7 +363,7 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		}
 		after := scanValueVlogCodecs(t, dir)
 		if after.minlzFiles == 0 || after.zstdFiles != 0 {
-			t.Fatalf("after OpenBackend(read_latency) rewrite+gc: expected MinLZ-only value_vlog, got %+v", after)
+			t.Fatalf("after OpenBackend(read_latency) rewrite+gc: expected MinLZ-only value_vlog, got %+v (rewrite=%+v gc=%+v)", after, rewriteStats, gcStats)
 		}
 
 		// Reopen via OpenBackend with TREEDB_COMPRESSION_GOAL=storage_dense env override:
@@ -365,13 +375,18 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 			t.Fatalf("OpenBackend(env storage_dense): %v", err)
 		}
 		srcIDsAfter := listValueVlogFileIDs(t, dir)
-		if _, err := envBe.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
+		envRewriteStats, err := envBe.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
 			SourceFileIDs:        srcIDsAfter,
 			RotateActiveSegments: true,
 			SyncEachBatch:        true,
-		}); err != nil {
+		})
+		if err != nil {
 			_ = closeEnvFn()
 			t.Fatalf("ValueLogRewriteOnline(env storage_dense): %v", err)
+		}
+		if err := envBe.Checkpoint(); err != nil {
+			_ = closeEnvFn()
+			t.Fatalf("Checkpoint(env storage_dense, 1): %v", err)
 		}
 		if err := envBe.ApplySystemOps([]treedbdb.SystemKVOp{
 			{Key: []byte("sys/test/open-backend-gc-slot-advance"), Value: []byte("2")},
@@ -379,11 +394,16 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 			_ = closeEnvFn()
 			t.Fatalf("ApplySystemOps(env storage_dense): %v", err)
 		}
-		if _, err := envBe.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{
+		if err := envBe.Checkpoint(); err != nil {
+			_ = closeEnvFn()
+			t.Fatalf("Checkpoint(env storage_dense, 2): %v", err)
+		}
+		envGCStats, err := envBe.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{
 			ObservedSourceFileIDs:            srcIDsAfter,
 			ObservedSourceAssumeUnreferenced: true,
 			ObservedSourceReclaimActive:      true,
-		}); err != nil {
+		})
+		if err != nil {
 			_ = closeEnvFn()
 			t.Fatalf("ValueLogGC(env storage_dense): %v", err)
 		}
@@ -392,7 +412,7 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		}
 		afterEnv := scanValueVlogCodecs(t, dir)
 		if afterEnv.zstdFiles == 0 || afterEnv.minlzFiles != 0 {
-			t.Fatalf("after OpenBackend(env storage_dense) rewrite+gc: expected ZSTD-only value_vlog, got %+v", afterEnv)
+			t.Fatalf("after OpenBackend(env storage_dense) rewrite+gc: expected ZSTD-only value_vlog, got %+v (rewrite=%+v gc=%+v)", afterEnv, envRewriteStats, envGCStats)
 		}
 		t.Setenv("TREEDB_COMPRESSION_GOAL", "")
 		_ = os.Unsetenv("TREEDB_COMPRESSION_GOAL")

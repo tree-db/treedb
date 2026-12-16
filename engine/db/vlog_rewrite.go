@@ -4038,7 +4038,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 
 	alloc := &pagerAllocator{p: newPager}
 	ptrMap := make(map[recordKey]recordLoc)
-	allowOfflineValueDict := allowValueRewriteDictForIntent(offlineIntent)
+	allowOfflineValueDict := allowRewriteDictForIntent(offlineIntent)
 	preferredDictGlobal := uint64(0)
 	if allowOfflineValueDict {
 		var dictScanErr error

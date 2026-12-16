@@ -143,7 +143,7 @@ Durability mode controls WAL/journal behavior, not whether value log exists.
 - `DurabilityWALOnRelaxed`: WAL on; legacy sync APIs are relaxed, while command-WAL explicit sync APIs opt up to a durable V2 prefix.
 - `DurabilityWALOffRelaxed`: WAL off, value log still used for pointers.
 
-See `[write-path-and-durability.md](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/write-path-and-durability.md)`.
+See [write-path-and-durability.md](https://github.com/snissn/gomap/blob/694784b6dd66ca3a18247cdc26b68fb65dbd0aed/TreeDB/docs/spec/write-path-and-durability.md).
 
 ## 7. Architectural Constraints for Reimplementations
 
@@ -237,3 +237,11 @@ and overwrite disposal. The capsule codec copies and validates the original
 logical operand when encoding its physical slot image. Successful Finish expires
 borrowed candidate views after clearing their constructor storage; independently
 owned state, slot and reader references remain valid.
+
+## 8. Formal Verification & Crash-Consistency
+
+TreeDB's core storage, recovery, checksum, and cache-publication protocols are backed by a continuous Lean 4 formal verification and modeled power-loss testing pipeline (never a Go build or runtime dependency):
+
+- [`verification.md`](verification.md) — Overview of the 4-layer continuous verification pipeline, verified protocol domains, genuine bugs caught, claim & trust boundary, and local reproduction commands.
+- [`../internal/proofs/README.md`](../internal/proofs/README.md) — Pinned zero-dependency Lean 4 Lake package (`61` exported user theorems, `0 sorry`), reverse-complete AST proof contracts, live NDJSON differential suites, and the 13-mutant adversarial gate.
+- [`../internal/powerlossoracle/README.md`](../internal/powerlossoracle/README.md) — Stable namespace and `SyncFile`/`SyncDir` persistence-barrier model underlying the 29 continuous modeled power-loss crash witnesses.

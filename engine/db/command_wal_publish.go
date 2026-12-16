@@ -217,7 +217,7 @@ func (db *DB) publishCurrentCommandWALRootsTeardownPinned(appliedLSN uint64, cov
 }
 
 func (db *DB) publishCurrentCommandWALRootsExactTeardownPinned(appliedLSN uint64, covered []CommandWALLSNRange, sync bool, owner *transactionowner.Owner) error {
-	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, true, true, false, owner)
+	return db.publishCommandWALRootsWithMode(0, 0, appliedLSN, covered, sync, true, true, true, true, owner)
 }
 
 func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64, appliedLSN uint64, covered []CommandWALLSNRange, sync bool, currentRoots bool, teardownPinned bool, forceExactDependencyScan bool, maintenanceCommit bool, owner *transactionowner.Owner) error {

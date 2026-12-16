@@ -247,7 +247,11 @@ func (ec *extendedExecCtx) populateRecordSchema(tf *TableFunc, colAliases []stri
 			return schema, nil
 		}
 	}
-	schema, err := resolvePopulateRecordSchema(ec.ctx, ec.mgr, tf, colAliases, nil)
+	var searchPath []string
+	if conn := catalogConn(ec.ctx); conn != nil {
+		searchPath = conn.currentSearchPath()
+	}
+	schema, err := resolvePopulateRecordSchema(ec.ctx, ec.mgr, tf, colAliases, searchPath)
 	if err == nil && target != nil {
 		if ec.populateSchemas == nil {
 			ec.populateSchemas = make(map[*populateCastTarget]*populateRecordSchema)

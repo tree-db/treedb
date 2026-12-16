@@ -1010,7 +1010,12 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 		switch {
 		case tf != nil:
 			if isPopulateRecordFunc(tf.Name) {
-				schema, err := resolvePopulateRecordSchema(mgr, tf, colAliases)
+				var schema *populateRecordSchema
+				if ec != nil {
+					schema, err = ec.populateRecordSchema(tf, colAliases)
+				} else {
+					schema, err = resolvePopulateRecordSchema(context.Background(), mgr, tf, colAliases, nil)
+				}
 				if err != nil {
 					return err
 				}

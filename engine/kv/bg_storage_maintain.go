@@ -319,11 +319,12 @@ func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysFore
 	if w == nil || deltaBytes <= 0 || w.closed.Load() || !w.Enabled() {
 		return
 	}
-	// Core engine maintenance rewrites (privateCOWRewrite) are filtered out by
-	// engine/db before invoking the write-volume observer, so concurrent backend
-	// foreground writes during compactCore are counted here. Higher-layer hooks
-	// (CollectionManager overlay folds / legacy hooks) issue normal backend
-	// commits, so suppress non-cached notifications while inHookMaintenance.
+	// Core engine maintenance publications (explicit maintenanceCommit or
+	// privateCOWRewrite) are filtered out by engine/db before invoking the
+	// write-volume observer, so concurrent backend foreground writes during
+	// compactCore are counted here. Higher-layer hooks (CollectionManager
+	// overlay folds / legacy hooks) issue normal backend commits, so suppress
+	// non-cached notifications while inHookMaintenance.
 	if !alwaysForeground && w.inHookMaintenance.Load() {
 		return
 	}

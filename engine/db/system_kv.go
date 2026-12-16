@@ -13,14 +13,14 @@ import (
 	"strconv"
 	"strings"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
 	templ "treedb.dev/internal/template"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/zipper"
 )
 
@@ -1020,11 +1020,15 @@ func (db *DB) applySystemOpsDirectWithCommitSeq(ops []SystemKVOp, sync bool) (co
 // before any durability callbacks execute. Post-commit work is returned as
 // postWork so callers can run it after releasing outer maintenance fences.
 func (db *DB) applySystemOpsDirectIfCommitSeq(ops []SystemKVOp, wantSeq, wantSystemRoot uint64, sync bool, preCommitCheck func() bool, onAccepted func()) (stale bool, postWork func(), err error) {
-	_, _, _, stale, postWork, err = db.applySystemOpsDirectWithCommitSeqGuard(ops, sync, true, wantSeq, wantSystemRoot, preCommitCheck, onAccepted, true)
+	_, _, _, stale, postWork, err = db.applySystemOpsDirectWithCommitSeqGuardOptions(ops, sync, true, wantSeq, wantSystemRoot, preCommitCheck, onAccepted, true, true)
 	return stale, postWork, err
 }
 
 func (db *DB) applySystemOpsDirectWithCommitSeqGuard(ops []SystemKVOp, sync bool, checkGuard bool, wantSeq, wantSystemRoot uint64, preCommitCheck func() bool, onAccepted func(), deferPostWork bool) (commitSeq uint64, accepted bool, physicallyDurable bool, stale bool, postWork func(), retErr error) {
+	return db.applySystemOpsDirectWithCommitSeqGuardOptions(ops, sync, checkGuard, wantSeq, wantSystemRoot, preCommitCheck, onAccepted, deferPostWork, false)
+}
+
+func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sync bool, checkGuard bool, wantSeq, wantSystemRoot uint64, preCommitCheck func() bool, onAccepted func(), deferPostWork bool, maintenanceCommit bool) (commitSeq uint64, accepted bool, physicallyDurable bool, stale bool, postWork func(), retErr error) {
 	if db == nil {
 		return 0, false, false, false, nil, ErrClosed
 	}
@@ -1121,6 +1125,7 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuard(ops []SystemKVOp, sync bool
 		}
 
 		var finalizeOpts finalizeCommitOptions
+		finalizeOpts.maintenanceCommit = maintenanceCommit
 		if db.privateCOWOwner != nil {
 			finalizeOpts.privateCOWRewrite = newPrivateCOWRewriteFinalization(db.privateCOWOwner, nil)
 		}

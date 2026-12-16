@@ -5460,7 +5460,7 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	}
 	releaseDurablePublish()
 	if commitWriteBytes > 0 {
-		db.observePublishedWriteBytes(commitWriteBytes, opts.privateCOWRewrite != nil)
+		db.observePublishedWriteBytes(commitWriteBytes, opts.maintenanceCommit || opts.privateCOWRewrite != nil)
 	}
 	if opts.onAccepted != nil {
 		opts.onAccepted()
@@ -7015,7 +7015,7 @@ func (db *DB) CompactIndex() (retErr error) {
 	// Commit new root and retire the old tree pages.
 	post, err := db.finalizeCommitReleasingRootSerialization(
 		newRoot, sysRoot, retired, true, adaptive.Metrics{}, nil, true, nil, nil, nil,
-		finalizeCommitOptions{closeTeardownPinned: true},
+		finalizeCommitOptions{closeTeardownPinned: true, maintenanceCommit: true},
 		baseSeq,
 		func() {
 			db.writeMu.Unlock()

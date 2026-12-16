@@ -5040,6 +5040,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	}
 	grpTbl := newMemTable(outCols)
 	for i, key := range grpKeys {
+		if key.compiled != nil && key.compiled.slotOnly && key.compiled.slotIdx < len(src.scalarTypes) {
+			setMemScalarType(&grpTbl.scalarTypes, i, src.scalarTypes[key.compiled.slotIdx])
+		}
 		if (key.compiled != nil && key.compiled.slotOnly && src.isPGArray(key.compiled.slotIdx)) ||
 			exprProducesPGArray(key.expr, func(id *IdentExpr) bool {
 				slot, subPath, ok := src.resolvePath(id.Path())

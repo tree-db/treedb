@@ -48,6 +48,8 @@ func TestPGArrayToString(t *testing.T) {
 		{name: "explicit bracket common type", sql: `SELECT array_to_string(ARRAY[[1,2],['003','004']]::int[], ',')`, want: "1,2,3,4"},
 		{name: "explicit nested text target", sql: `SELECT array_to_string(ARRAY[ARRAY['002'],ARRAY[1]]::text[], ',')`, want: "002,1"},
 		{name: "explicit text elements", sql: `SELECT array_to_string(ARRAY[1,'002']::text[], ',')`, want: "1,002"},
+		{name: "explicit rank suffix on flat array", sql: `SELECT array_to_string(ARRAY[1,'002']::int[][], ',')`, want: "1,2"},
+		{name: "explicit rank suffix on nested array", sql: `SELECT array_to_string(ARRAY[[1,2],['003','004']]::int[][][], ',')`, want: "1,2,3,4"},
 		{name: "bytea", sql: `SELECT array_to_string(ARRAY['\xdeadbeef'::bytea], ',')`, want: `\xdeadbeef`},
 		{name: "bind", sql: `SELECT array_to_string($1::_int4, $2, $3)`, want: "3--x---1--2", args: []any{"{{3,NULL},{-1,2}}", "--", "x"}},
 	} {
@@ -68,6 +70,7 @@ func TestPGArrayToString(t *testing.T) {
 		{`SELECT array_to_string('{1,}'::int[], ',')`, "22P02"},
 		{`SELECT array_to_string('{{1},{2,3}}'::int[], ',')`, "22P02"},
 		{`SELECT array_to_string(ARRAY[ARRAY[1],ARRAY[2,3]]::int[], ',')`, "2202E"},
+		{`SELECT array_to_string(ARRAY[ARRAY[1],ARRAY[2,3]]::int[][], ',')`, "2202E"},
 		{`SELECT array_to_string(ARRAY[ARRAY[1],ARRAY[2,3]], NULL)`, "2202E"},
 		{`SELECT array_to_string(ARRAY[1,true], ',')`, "42804"},
 		{`SELECT array_to_string(ARRAY[1,'2'::text], ',')`, "42804"},
@@ -123,6 +126,9 @@ func TestPGArrayToStringDerivedColumnTypes(t *testing.T) {
 		{`SELECT array_to_string(ARRAY[s.flag,'false'], ',') FROM (SELECT flag FROM constructor_types WHERE id = 1) AS s`, "t,f"},
 		{`SELECT array_to_string(ARRAY[s.n,'003'], ',') FROM (SELECT n FROM constructor_types WHERE id = 2) AS s`, "3"},
 		{`SELECT array_to_string(ARRAY[s.label,'003'], ',') FROM (SELECT label FROM constructor_types WHERE id = 1) AS s`, "002,003"},
+		{`SELECT array_to_string(ARRAY[n,'003'], ',') FROM (SELECT n FROM constructor_types WHERE id = 1) AS s GROUP BY n`, "2,3"},
+		{`SELECT array_to_string(ARRAY[s.n,'003'], ',') FROM (SELECT n FROM constructor_types WHERE id = 2) AS s GROUP BY s.n`, "3"},
+		{`SELECT array_to_string(ARRAY[k,'003'], ',') || '|' || array_to_string(ARRAY[label,'003'], ',') FROM (SELECT label,n AS k FROM constructor_types WHERE id = 1) AS s GROUP BY k,label`, "2,3|002,003"},
 	} {
 		var got string
 		if err := db.QueryRow(tc.stmt).Scan(&got); err != nil || got != tc.want {

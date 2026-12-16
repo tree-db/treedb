@@ -23,7 +23,7 @@ func prepareArrayToStringOperand(e Expr, lookup sqlColTypeLookup) (Expr, error) 
 		if err != nil {
 			break
 		}
-		if elem, ok := strings.CutSuffix(target, "[]"); ok {
+		if elem, _, ok := strings.Cut(target, "[]"); ok {
 			input := x.Expr
 			if array, ok := input.(*ArrayExpr); ok {
 				input, _, err = resolveArrayToStringConstructor(array, elem, lookup)

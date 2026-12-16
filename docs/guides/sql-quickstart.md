@@ -132,6 +132,13 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
   - `DELETE FROM col WHERE ...`: fast `_id` point delete or query-resolved
     chunked `DeleteBatch`.
 
+When TreeDB projects a top-level field from a BSON document without also
+projecting a descendant of that field, it uses the first occurrence of the
+key. This matches BSON lookup and single-field index extraction. A first
+BSON null counts as a value. Malformed elements encountered during projection
+still return an error, and projection may stop once all requested slots are
+resolved.
+
 ## Bounded secondary reads
 
 Prepared pgwire queries and Embedded SQL can read a bounded range from an

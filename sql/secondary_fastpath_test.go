@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	stdsql "database/sql"
+	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	treedb "treedb.dev"
@@ -100,9 +102,13 @@ func TestSecondaryFastPathEligibility(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		read, _, err := prepareSecondaryRead(col, stmt.(*SelectStmt), bound, opts)
+		read, _, err := prepareSecondaryRead(ctx, col, stmt.(*SelectStmt), bound, opts)
 		if read != nil {
-			t.Cleanup(func() { _ = read.Close() })
+			defer func() {
+				if err := read.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 		}
 		if err != nil || (read != nil) != want {
 			t.Fatalf("%s: fast path=%t, want %t, err=%v", text, read != nil, want, err)
@@ -125,8 +131,108 @@ func TestSecondaryFastPathEligibility(t *testing.T) {
 	assert(base, params, query.QueryOptions{MaxScanDocs: 1}, false)
 	assert(base, params, query.QueryOptions{MaxResultBytes: 1}, false)
 	assert(base, params, query.QueryOptions{NullSemantics: query.NullSemanticsMongo}, false)
+	params[0] = ParamValue{Val: query.Int64Value(1), IsVec: true}
+	assert(base, params, query.QueryOptions{}, false)
 	params[0] = ParamValue{Val: query.NullValue()}
 	assert(base, params, query.QueryOptions{}, false)
+}
+
+func TestSecondaryFastPathBufferedEmission(t *testing.T) {
+	db, connector, cleanup := openStreamTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, bucket BIGINT NOT NULL, payload BYTEA) ENGINE=row")
+	exec("CREATE INDEX bucket_id ON items (bucket, id)")
+	exec("INSERT INTO items VALUES (1, 1, NULL)")
+	if _, err := db.ExecContext(ctx, "INSERT INTO items VALUES (2, 1, $1)", []byte{0x00, 0xff}); err != nil {
+		t.Fatal(err)
+	}
+
+	const text = "SELECT id, i.bucket, i.payload FROM items AS i WHERE i.bucket = $1 AND i.id >= $2 AND i.id <= $3 ORDER BY i.id"
+	stmt, err := Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel := stmt.(*SelectStmt)
+	params := []ParamValue{{Val: query.Int64Value(1)}, {Val: query.Int64Value(1)}, {Val: query.Int64Value(2)}}
+	wantCols := []string{"id", "i.bucket", "i.payload"}
+	col, err := connector.mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if read, _, err := prepareSecondaryRead(canceled, col, sel, params, query.QueryOptions{}); read != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled preparation: read=%v err=%v", read, err)
+	}
+
+	read, cols, err := prepareSecondaryRead(ctx, col, sel, params, query.QueryOptions{})
+	if err != nil || read == nil || !slices.Equal(cols, wantCols) {
+		t.Fatalf("prepared secondary read: read=%v columns=%v err=%v", read, cols, err)
+	}
+	timed, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var count int
+	err = emitBufferedSecondaryRead(timed, read, cols, 256, func(row []query.Value) error {
+		if _, err := read.Visit(ctx, func([]collections.ProjectedScalar) error { return nil }); err == nil {
+			t.Fatal("collection snapshot is still open during result delivery")
+		}
+		count++
+		if len(row) != 3 || row[0].I64 != int64(count) || row[1].I64 != 1 {
+			t.Fatalf("row %d: %v", count, row)
+		}
+		if count == 1 && row[2].Kind != query.KindNull {
+			t.Fatalf("expected NULL payload, got %v", row[2])
+		}
+		if count == 2 {
+			if row[2].Kind != query.KindBytes || !bytes.Equal(row[2].Bytes, []byte{0x00, 0xff}) {
+				t.Fatalf("unexpected binary payload %v", row[2])
+			}
+			cancel()
+		}
+		return nil
+	})
+	if count != 2 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("buffered emission rows=%d err=%v", count, err)
+	}
+
+	count = 0
+	cols, handled, err := connector.StreamSelectParams(nil, sel, params, nil, func(row []query.Value) error {
+		count++
+		return nil
+	})
+	if !handled || err != nil || count != 2 || !slices.Equal(cols, wantCols) {
+		t.Fatalf("direct nil-context rows=%d columns=%v handled=%t err=%v", count, cols, handled, err)
+	}
+	tight := NewConnector(connector.mgr, WithMaxMemoryBytes(80))
+	_, handled, err = tight.StreamSelectParams(ctx, sel, params, nil, func([]query.Value) error {
+		t.Fatal("emitted rows despite exceeding query memory budget")
+		return nil
+	})
+	if !handled || !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("direct memory limit handled=%t err=%v", handled, err)
+	}
+
+	for _, drop := range []bool{false, true} {
+		if drop {
+			exec("DROP INDEX bucket_id")
+		}
+		rows, err := db.QueryContext(ctx, text, int64(1), int64(1), int64(2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cols, err := rows.Columns()
+		_ = rows.Close()
+		if err != nil || !slices.Equal(cols, wantCols) {
+			t.Fatalf("dropped=%t columns=%v want=%v err=%v", drop, cols, wantCols, err)
+		}
+	}
 }
 
 func TestSecondaryFastPathEmbeddedPreparedReopen(t *testing.T) {

@@ -129,6 +129,9 @@ func (r *RowSecondaryRead) Visit(ctx context.Context, emit func([]ProjectedScala
 	if err := v.validateOpen(); err != nil {
 		return 0, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -207,5 +210,8 @@ func (r *RowSecondaryRead) Visit(ctx context.Context, emit func([]ProjectedScala
 		}
 		return true, nil
 	})
+	if err == nil {
+		err = ctx.Err()
+	}
 	return docsRead, err
 }

@@ -136,6 +136,18 @@ func TestRowSecondaryReadSnapshot(t *testing.T) {
 	}); docs != 1 || emitted != 1 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled visit read=%d emitted=%d err=%v", docs, emitted, err)
 	}
+	lastRow, cancelLast := context.WithCancel(ctx)
+	defer cancelLast()
+	emitted = 0
+	if docs, err := payload.Visit(lastRow, func([]ProjectedScalar) error {
+		emitted++
+		if emitted == 3 {
+			cancelLast()
+		}
+		return nil
+	}); docs != 3 || emitted != 3 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("final row canceled read=%d emitted=%d err=%v", docs, emitted, err)
+	}
 	stop := errors.New("stop secondary projection")
 	if _, err := covered.Visit(ctx, func([]ProjectedScalar) error { return stop }); !errors.Is(err, stop) {
 		t.Fatalf("callback error=%v", err)

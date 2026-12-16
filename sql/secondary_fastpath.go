@@ -12,7 +12,7 @@ import (
 // secondary index with no residual filtering or sorting. The collection
 // confirms index identity, schema and projection at the captured snapshot.
 func prepareSecondaryRead(
-	col *collections.Collection, sel *SelectStmt, params []ParamValue, opts query.QueryOptions,
+	ctx context.Context, col *collections.Collection, sel *SelectStmt, params []ParamValue, opts query.QueryOptions,
 ) (*collections.RowSecondaryRead, []string, error) {
 	if sel.Explain || sel.HasExtended || sel.Distinct || sel.Locking != nil || sel.Unnest != nil ||
 		sel.Join != nil || len(sel.ExtraJoins) != 0 || len(sel.GroupBy) != 0 || sel.Having != nil ||
@@ -33,18 +33,36 @@ func prepareSecondaryRead(
 	}
 	var scratch [16]string
 	fields := scratch[:len(sel.Select)]
+	var labels []string
 	for i, item := range sel.Select {
 		field, ok := extractSimpleColRef(item.Expr, sel.From.Name, sel.From.Alias)
 		if !ok || item.Star || item.Alias != "" {
 			return nil, nil, nil
 		}
 		fields[i] = field
+		if label := defaultExprName(item.Expr, ""); label != field {
+			if labels == nil {
+				labels = make([]string, len(fields))
+				copy(labels, fields[:i])
+			}
+			labels[i] = label
+		} else if labels != nil {
+			labels[i] = field
+		}
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 	}
 	read, err := col.OpenRowSecondaryRead(bounds, fields)
 	if err != nil || read == nil {
 		return nil, nil, err
 	}
-	return read, fields, nil
+	if labels == nil {
+		labels = fields
+	}
+	return read, labels, nil
 }
 
 func bindSecondaryRange(sel *SelectStmt, params []ParamValue, bounds *collections.RowSecondaryRange) bool {
@@ -76,7 +94,7 @@ func bindSecondaryRange(sel *SelectStmt, params []ParamValue, bounds *collection
 			return false
 		}
 		if isParam {
-			if param >= len(params) {
+			if param >= len(params) || params[param].IsVec {
 				return false
 			}
 			value = params[param].Val
@@ -108,4 +126,47 @@ func streamSecondaryRead(ctx context.Context, read *collections.RowSecondaryRead
 		return emit(vals)
 	})
 	return errors.Join(err, read.Close())
+}
+
+// emitBufferedSecondaryRead copies projected rows within the query memory
+// budget and closes the read before passing rows to a possibly blocking emitter.
+func emitBufferedSecondaryRead(
+	ctx context.Context, read *collections.RowSecondaryRead, cols []string, maxMemBytes int64, emit func([]query.Value) error,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxMemBytes <= 0 {
+		maxMemBytes = query.DefaultMaxMemoryBytes
+	}
+	var cells [16]streamCell
+	var payload [256]byte
+	rows := streamedRows{numCols: len(cols), maxMemBytes: maxMemBytes, cells: cells[:0], byteBuf: payload[:0]}
+	if err := streamSecondaryRead(ctx, read, rows.appendRow); err != nil {
+		return err
+	}
+	var scratch [16]query.Value
+	vals := scratch[:rows.numCols]
+	for row := range rows.numRows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		base := row * rows.numCols
+		for i, cell := range rows.cells[base : base+rows.numCols] {
+			switch cell.kind {
+			case query.KindInt64:
+				vals[i] = query.Int64Value(cell.i64)
+			case query.KindBytes:
+				off := int(cell.i64)
+				end := off + cell.size
+				vals[i] = query.BytesValue(rows.byteBuf[off:end:end])
+			default:
+				vals[i] = query.NullValue()
+			}
+		}
+		if err := emit(vals); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }

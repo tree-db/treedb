@@ -515,11 +515,11 @@ func (c *Connector) StreamSelectParams(
 	if effectiveAggMetaModeFromCtx(ctx) == aggMetaOff {
 		qopts.DisableAggregateMetadata = true
 	}
-	if read, cols, err := prepareSecondaryRead(col, sel, params, qopts); err != nil {
+	if read, cols, err := prepareSecondaryRead(ctx, col, sel, params, qopts); err != nil {
 		return nil, true, err
 	} else if read != nil {
 		if validateCols == nil || validateCols(cols, read.Schema()) {
-			return cols, true, streamSecondaryRead(ctx, read, emit)
+			return cols, true, emitBufferedSecondaryRead(ctx, read, cols, qopts.MaxMemoryBytes, emit)
 		}
 		if err := read.Close(); err != nil {
 			return nil, true, err
@@ -1407,7 +1407,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			}
 			_ = sr.Close()
 		}
-		if read, cols, err := prepareSecondaryRead(col, sel, params, qopts); err != nil {
+		if read, cols, err := prepareSecondaryRead(ctx, col, sel, params, qopts); err != nil {
 			return nil, err
 		} else if read != nil {
 			sr := c.acquireStreamedRows(cols, qopts.MaxMemoryBytes)

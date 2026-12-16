@@ -134,7 +134,7 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
 
 ## Bounded secondary reads
 
-Prepared pgwire queries and Embedded SQL can stream a bounded range from an
+Prepared pgwire queries and Embedded SQL can read a bounded range from an
 ascending two-column index on a row table. The leading column is a non-null
 `BIGINT` with an equality predicate. The second column is the non-null,
 ordered `BIGINT` primary key. Supply both a lower and an upper bound on the
@@ -153,8 +153,9 @@ projection can contain up to 16 plain references to the indexed columns and
 `BYTEA` columns. Compatible reads return zero rows for empty bounds. Index
 removal, additional predicates or sorting, incompatible types or collations,
 row-level security, active transactions, and configured scan or result-size
-limits use the existing SQL execution route. Cancellation and storage or
-projection errors stop the read.
+limits use the existing SQL execution route. The query memory budget limits
+buffered rows. The reader releases its snapshot before pgwire sends results to
+the client. Cancellation and storage or projection errors stop the read.
 
 From the repository root on a leased Linux host, run the prepared-read
 benchmark with the parallelism assigned by the lease. It reports throughput,

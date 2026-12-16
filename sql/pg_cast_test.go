@@ -156,6 +156,63 @@ func TestPGArrayToStringDeclaredArgumentTypes(t *testing.T) {
 	}
 }
 
+func TestPGArrayToStringOverloadTypesBeforeNull(t *testing.T) {
+	db := openPGArrayTestDB(t)
+	if _, err := db.Exec(`CREATE TABLE overload_args (id BIGINT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO overload_args VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		args  string
+		state string
+		want  any
+	}{
+		{name: "integer delimiter", args: `NULL::int[], 42`, state: "42883"},
+		{name: "boolean marker", args: `NULL::int[], ',', false`, state: "42883"},
+		{name: "numeric delimiter", args: `NULL::int[], 1.5`, state: "42883"},
+		{name: "scalar array argument", args: `42, NULL`, state: "42883"},
+		{name: "invalid delimiter wins over unresolved array", args: `NULL, 42`, state: "42883"},
+		{name: "unresolved array", args: `NULL, ','`, state: "42804"},
+		{name: "array delimiter", args: `NULL::int[], ARRAY[1]`, state: "42883"},
+		{name: "array marker", args: `NULL::int[], ',', ARRAY['x']`, state: "42883"},
+		{name: "array-producing function delimiter", args: `NULL::int[], array_fill(1, ARRAY[1])`, state: "42883"},
+		{name: "numeric function delimiter", args: `NULL::int[], array_length(ARRAY[]::int[], 1)`, state: "42883"},
+		{name: "nullable predicate marker", args: `NULL::int[], ',', NULL::int = 1`, state: "42883"},
+		{name: "JSON-producing extraction", args: `NULL::int[], '{}'::jsonb -> 'missing'`, state: "42883"},
+		{name: "text-producing extraction", args: `NULL::int[], '{}'::jsonb ->> 'missing'`},
+		{name: "quoted delimiter", args: `NULL::int[], '42'`},
+		{name: "untyped null marker", args: `ARRAY[1,NULL,2], ',', NULL`, want: "1,2"},
+		{name: "nullable subquery array argument", args: `(SELECT NULL::int[]), ','`},
+		{name: "nullable subquery array delimiter", args: `NULL::int[], (SELECT NULL::int[])`, state: "42883"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, source := range []string{
+				` FROM overload_args`,
+				` FROM (SELECT id FROM overload_args) AS s`,
+				` FROM (SELECT id FROM overload_args) AS s GROUP BY id`,
+			} {
+				stmt := `SELECT array_to_string(` + tc.args + `)` + source
+				var got any
+				err := db.QueryRow(stmt).Scan(&got)
+				if tc.state == "" {
+					if err != nil || got != tc.want {
+						t.Errorf("%s = %v, %v; want %v", stmt, got, err, tc.want)
+					}
+					continue
+				}
+				var state interface{ SQLState() string }
+				if !errors.As(err, &state) || state.SQLState() != tc.state {
+					t.Errorf("%s: got %v, want SQLSTATE %s", stmt, err, tc.state)
+				}
+			}
+		})
+	}
+}
+
 func TestPGArrayToStringDerivedColumnTypes(t *testing.T) {
 	db := openPGArrayTestDB(t)
 	for _, stmt := range []string{

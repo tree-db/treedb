@@ -4535,8 +4535,8 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				return &IdentExpr{Parts: []string{aName}}, nil
 			default:
 				if n.Name == "ARRAY_TO_STRING" && len(n.Args) > 0 {
-					// Validate types before group-key references replace casts.
-					if err := validateArrayToStringArgTypes(n.Args, nil); err != nil {
+					// Validate against the source before group-key references replace expressions.
+					if err := validateArrayToStringArgTypes(n.Args, src.lookupArrayToStringColumnType); err != nil {
 						return nil, err
 					}
 					key := grpCanon[exprCanonicalKeyWith(n.Args[0], normGroupIdent)]

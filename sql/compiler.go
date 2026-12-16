@@ -1617,9 +1617,6 @@ func validateArrayToStringArgTypes(args []Expr, lookup arrayToStringColumnLookup
 	if len(args) != 2 && len(args) != 3 {
 		return nil
 	}
-	if first, ok := args[0].(*LiteralExpr); ok && first.Val.IsNullOrMissing() {
-		return &SQLStateError{Code: "42804", Message: "could not determine polymorphic array type"}
-	}
 	for i, arg := range args {
 		var typ string
 		var isArray bool
@@ -1635,6 +1632,13 @@ func validateArrayToStringArgTypes(args []Expr, lookup arrayToStringColumnLookup
 			if lookup != nil {
 				typ, isArray = lookup(x)
 			}
+		case *LiteralExpr:
+			isArray = x.AsPGArray || x.Val.Kind == query.KindArray
+			typ = arrayToStringElementType(x, nil)
+		case *ArrayExpr:
+			isArray = true
+		default:
+			typ, isArray = arrayToStringIntrinsicArgType(arg)
 		}
 		if typ == "" && !isArray {
 			continue
@@ -1644,7 +1648,49 @@ func validateArrayToStringArgTypes(args []Expr, lookup arrayToStringColumnLookup
 			return &SQLStateError{Code: "42883", Message: "array_to_string requires an array and a text delimiter and null marker"}
 		}
 	}
+	if first, ok := args[0].(*LiteralExpr); ok && !first.AsPGArray && first.Val.IsNullOrMissing() {
+		return &SQLStateError{Code: "42804", Message: "could not determine polymorphic array type"}
+	}
 	return nil
+}
+
+// These operators and functions have fixed result types. Leave other
+// expression types to the ordinary lowering and evaluation paths.
+func arrayToStringIntrinsicArgType(arg Expr) (typ string, isArray bool) {
+	switch x := arg.(type) {
+	case *UnaryExpr:
+		switch x.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
+			return "BOOL", false
+		}
+	case *BinaryExpr:
+		if isComparisonBinaryOp(x.Op) || x.Op == query.OpAnd || x.Op == query.OpOr {
+			return "BOOL", false
+		}
+		switch x.Op {
+		case query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
+			query.OpTextSearchMatch, query.OpJSONBContains, query.OpJSONBContainedBy,
+			query.OpJSONBExists, query.OpJSONBExistsAny, query.OpJSONBExistsAll:
+			return "BOOL", false
+		}
+	case *JSONPathExpr:
+		if x.AsText {
+			return "TEXT", false
+		}
+		return "JSONB", false
+	case *FuncExpr:
+		switch x.Name {
+		case "ARRAY_LENGTH":
+			return "INT4", false
+		case "ARRAY_TO_STRING":
+			return "TEXT", false
+		case "ARRAY_FILL":
+			return "", true
+		}
+	case *InExpr, *BetweenExpr, *LikeExpr, *ExistsExpr, *InSubqueryExpr, *resolvedInSubqueryExpr, *resolvedExistsExpr:
+		return "BOOL", false
+	}
+	return "", false
 }
 
 func lowerArrayToStringOperand(e Expr, lookup arrayToStringColumnLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {

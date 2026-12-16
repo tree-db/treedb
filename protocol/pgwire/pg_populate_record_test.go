@@ -344,11 +344,15 @@ func TestPGWirePopulateRecordReviewDescribe(t *testing.T) {
 	}{
 		{
 			`SELECT R.Amount, R."AMOUNT", R.dates FROM jsonb_populate_record(NULL::shape, '{"amount":7,"AMOUNT":"exact","dates":["2026-12-15"]}') AS R`,
-			[]string{"amount", "AMOUNT", "dates"}, []uint32{OIDInt4, OIDText, 1182}, [][]byte{[]byte("7"), []byte("exact"), []byte("{2026-12-15}")},
+			[]string{"amount", "AMOUNT", "dates"}, []uint32{OIDInt4, OIDText, OIDDateArray}, [][]byte{[]byte("7"), []byte("exact"), []byte("{2026-12-15}")},
+		},
+		{
+			`SELECT "R".* FROM jsonb_populate_record(NULL::shape, '{"amount":7,"AMOUNT":"exact","dates":["2026-12-15"]}') AS "R"`,
+			[]string{"amount", "AMOUNT", "dates"}, []uint32{OIDInt4, OIDText, OIDDateArray}, [][]byte{[]byte("7"), []byte("exact"), []byte("{2026-12-15}")},
 		},
 		{
 			`SELECT * FROM jsonb_populate_record(NULL::public.base_shape, '{"n":3,"more":["ok"]}')`,
-			[]string{"n", "more"}, []uint32{OIDInt4, 1015}, [][]byte{[]byte("3"), []byte("{ok}")},
+			[]string{"n", "more"}, []uint32{OIDInt4, OIDVarcharArray}, [][]byte{[]byte("3"), []byte("{ok}")},
 		},
 	} {
 		stmt := "populate_review_" + string(rune('a'+i))

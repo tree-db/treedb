@@ -3622,18 +3622,23 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 		cols := make([]colDesc, 0, len(s.Select))
 		for i, item := range s.Select {
 			if item.Star {
+				id, _ := item.Expr.(*tdbsql.IdentExpr)
 				var qual string
-				if id, ok := item.Expr.(*tdbsql.IdentExpr); ok && len(id.Parts) > 0 {
+				if id != nil && len(id.Parts) > 0 {
 					qual = strings.ToLower(id.Parts[len(id.Parts)-1])
 				}
-				matchesQual := func(alias, name string) bool {
+				matchesQual := func(alias, name string, populate bool) bool {
 					if qual == "" {
 						return true
 					}
-					if alias != "" {
-						return strings.ToLower(alias) == qual
+					source := alias
+					if source == "" {
+						source = name
 					}
-					return name != "" && strings.ToLower(name) == qual
+					if populate {
+						return len(id.Parts) == 1 && id.PostgresPart(0) == source
+					}
+					return source != "" && strings.ToLower(source) == qual
 				}
 				appendFilteredJoins := func() {
 					if qual == "" {
@@ -3648,21 +3653,21 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 						if jName == "" && j.TableFunc != nil {
 							jName = strings.ToLower(j.TableFunc.Name)
 						}
-						if matchesQual(j.Alias, jName) {
+						if matchesQual(j.Alias, jName, j.TableFunc.IsPGPopulateRecord()) {
 							cols = append(cols, c.describeJoinStarCols(j, paramOIDs, ctes, seenViews, views)...)
 						}
 					}
 				}
 				if s.From.TableFunc != nil {
 					tfName := strings.ToLower(s.From.TableFunc.Name)
-					if matchesQual(s.From.Alias, tfName) {
+					if matchesQual(s.From.Alias, tfName, s.From.TableFunc.IsPGPopulateRecord()) {
 						cols = append(cols, c.describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases)...)
 					}
 					appendFilteredJoins()
 					continue
 				}
 				if s.From.Subquery != nil {
-					if matchesQual(s.From.Alias, "") {
+					if matchesQual(s.From.Alias, "", false) {
 						cols = append(cols, applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews, views), s.From.ColumnAliases)...)
 					}
 					appendFilteredJoins()
@@ -3670,7 +3675,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 				}
 				if extended {
 					if starCols, ok := c.describeNamedStarCols(s.From.Name, paramOIDs, ctes, seenViews, views); ok {
-						if matchesQual(s.From.Alias, s.From.Name) {
+						if matchesQual(s.From.Alias, s.From.Name, false) {
 							cols = append(cols, starCols...)
 						}
 						appendFilteredJoins()
@@ -3694,7 +3699,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 						}
 						continue
 					}
-				} else if !extended && matchesQual(s.From.Alias, s.From.Name) {
+				} else if !extended && matchesQual(s.From.Alias, s.From.Name, false) {
 					// Most plain stars address collections. Look up views only when
 					// that metadata lookup misses, and opt in for populate results
 					// or when checking a previously prepared populate projection.

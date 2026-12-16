@@ -236,6 +236,8 @@ func TestPGPopulateRecordReviewFoldedFields(t *testing.T) {
 	}
 	for _, stmt := range []string{
 		`SELECT Amount, "AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}')`,
+		`SELECT F.* FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}') AS F`,
+		`SELECT F.NewName, F."AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}') AS F(NewName)`,
 		`SELECT F.Amount, F."AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}') AS F`,
 		`SELECT r.Amount, r."AMOUNT" FROM before_fill s CROSS JOIN LATERAL jsonb_populate_record(NULL::folded_fields, s.doc) AS r`,
 	} {

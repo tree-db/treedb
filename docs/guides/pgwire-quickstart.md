@@ -185,10 +185,11 @@ Use `LATERAL` in JOINs to reference preceding relation columns in the
 JSON input or in a typed `ROW(...)` base. Residual column references
 fail before JSON expansion. The first argument requires an explicit
 table row type cast. Unqualified row types and relation references inside
-the arguments follow the session `search_path`. Relation names qualified
-with `public` still follow TreeDB’s existing lookup behavior, which drops
-that qualifier during SQL parsing. Scalar composite results and bare
-whole-row alias arguments are outside this implementation.
+the arguments follow the session `search_path`. A schema-qualified row
+type uses that schema directly. Describe and execution see row-table
+CREATE, ALTER, and DROP changes made in the current transaction, including
+changes restored by rolling back to a savepoint. Scalar composite results
+and bare whole-row alias arguments are outside this implementation.
 
 Invalid container types return SQLSTATE `22023`. Invalid JSON and
 invalid field conversion report a PostgreSQL-style SQLSTATE such as
@@ -203,9 +204,17 @@ The row schema catalog can retain SQL declarations such as `INTEGER`,
 and applies declared character limits. Populated date, timestamp and fixed
 character fields use the text wire type. Timestamp values keep their text
 form without applying precision rounding or session time zone conversion.
-The catalog also records whether a
-mixed-case field was declared unquoted so population can use its
-lowercase spelling. Quoted field names match JSON keys exactly.
+Declared array element types and character limits apply at each leaf of
+a nested array. For example, an invalid `DATE[]` element reports `22007`,
+and an overlength `VARCHAR(n)[]` element in JSON reports `22001`. A typed
+`ROW` base uses an explicit cast, which can truncate a character element.
+Declared arrays such as `DATE[]` and `VARCHAR(n)[]` use their PostgreSQL
+array type OIDs and support text-format results.
+
+Unquoted field references fold to lowercase. Quoted field references
+and JSON keys use the declared spelling. For example, a column declared
+as `Amount INTEGER` reads the JSON key `"amount"`, and a separate column
+declared as `"AMOUNT" TEXT` reads `"AMOUNT"`.
 Unquoted type lookup tries the folded table name and then the spelling
 used in the query, which can reference a case-preserving TreeDB table.
 

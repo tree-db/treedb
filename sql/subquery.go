@@ -672,7 +672,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	var starSpans []starSourceSpan
 	if qualStar {
 		fromAlias, fromTable := starRefNames(stmt.From)
-		starSpans = append(starSpans, starSourceSpan{alias: fromAlias, table: fromTable, start: 0, end: len(src.columns)})
+		starSpans = append(starSpans, starSourceSpan{alias: fromAlias, table: fromTable, start: 0, end: len(src.columns), populate: stmt.From.TableFunc.IsPGPopulateRecord()})
 	}
 
 	// 2b. Apply pre-JOIN UNNEST if present.
@@ -709,7 +709,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				src, nRight, jErr = ec.execLateralJoin(src, leftAlias, leftTable, j, rightAlias, outer, leftScope)
 				if qualStar && jErr == nil {
 					jAlias, jTable := starRefNames(TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias})
-					starSpans = append(starSpans, starSourceSpan{alias: jAlias, table: jTable, start: rightStart, end: rightStart + nRight})
+					starSpans = append(starSpans, starSourceSpan{alias: jAlias, table: jTable, start: rightStart, end: rightStart + nRight, populate: j.TableFunc.IsPGPopulateRecord()})
 				}
 				return jErr
 			}
@@ -742,7 +742,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		src, jErr = ec.execMemJoin(src, leftAlias, leftTable, rightTbl, rightAlias, j)
 		if qualStar && jErr == nil {
 			jAlias, jTable := starRefNames(TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias})
-			starSpans = append(starSpans, starSourceSpan{alias: jAlias, table: jTable, start: rightStart, end: rightStart + len(rightTbl.columns)})
+			starSpans = append(starSpans, starSourceSpan{alias: jAlias, table: jTable, start: rightStart, end: rightStart + len(rightTbl.columns), populate: j.TableFunc.IsPGPopulateRecord()})
 		}
 		return jErr
 	}
@@ -2482,8 +2482,8 @@ func collectOrderedSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Col
 	}
 	var out []string
 	for i, item := range sel.Select {
-		if q, isQual := starQualifier(item); isQual {
-			qCols, ok := qualifiedStarOrderedColumns(sel, q, mgr, scopeCTEs, seenViews)
+		if _, isQual := starQualifier(item); isQual {
+			qCols, ok := qualifiedStarOrderedColumns(sel, item, mgr, scopeCTEs, seenViews)
 			if !ok {
 				return nil, false
 			}
@@ -5658,6 +5658,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	extCols := make([]string, baseCols+len(liftedNames))
 	extIdx := make(map[string]int, baseCols+len(liftedNames))
 	var extRoots map[string]bool
+	var extPopulateCols []bool
 	var extDBName string
 	var extCatalogCtx context.Context
 	var extSessionLookup func(string) (string, bool)
@@ -5667,6 +5668,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 			extIdx[k] = v
 		}
 		extRoots = tbl.rootAliases
+		extPopulateCols = tbl.populateCols
 		extDBName = tbl.databaseName
 		extCatalogCtx = tbl.catalogCtx
 		extSessionLookup = tbl.sessionLookup
@@ -5678,6 +5680,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	}
 	extTbl := &memTable{
 		columns:       extCols,
+		populateCols:  extPopulateCols,
 		colIndex:      extIdx,
 		rootAliases:   extRoots,
 		databaseName:  extDBName,

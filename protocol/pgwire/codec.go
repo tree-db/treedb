@@ -34,31 +34,36 @@ const (
 
 // PostgreSQL type OID constants.
 const (
-	OIDBool         uint32 = 16
-	OIDBytea        uint32 = 17
-	OIDName         uint32 = 19
-	OIDInt8         uint32 = 20
-	OIDInt2         uint32 = 21
-	OIDInt4         uint32 = 23
-	OIDText         uint32 = 25
-	OIDJSON         uint32 = 114
-	OIDJSONArray    uint32 = 199
-	OIDFloat4       uint32 = 700
-	OIDFloat8       uint32 = 701
-	OIDBoolArray    uint32 = 1000
-	OIDByteaArray   uint32 = 1001
-	OIDNameArray    uint32 = 1003
-	OIDInt2Array    uint32 = 1005
-	OIDInt4Array    uint32 = 1007
-	OIDTextArray    uint32 = 1009
-	OIDInt8Array    uint32 = 1016
-	OIDFloat4Array  uint32 = 1021
-	OIDFloat8Array  uint32 = 1022
-	OIDArrayOID     uint32 = 1028
-	OIDVarchar      uint32 = 1043
-	OIDNumericArray uint32 = 1231
-	OIDJSONB        uint32 = 3802
-	OIDJSONBArray   uint32 = 3807
+	OIDBool             uint32 = 16
+	OIDBytea            uint32 = 17
+	OIDName             uint32 = 19
+	OIDInt8             uint32 = 20
+	OIDInt2             uint32 = 21
+	OIDInt4             uint32 = 23
+	OIDText             uint32 = 25
+	OIDJSON             uint32 = 114
+	OIDJSONArray        uint32 = 199
+	OIDFloat4           uint32 = 700
+	OIDFloat8           uint32 = 701
+	OIDBoolArray        uint32 = 1000
+	OIDByteaArray       uint32 = 1001
+	OIDNameArray        uint32 = 1003
+	OIDInt2Array        uint32 = 1005
+	OIDInt4Array        uint32 = 1007
+	OIDTextArray        uint32 = 1009
+	OIDBPCharArray      uint32 = 1014
+	OIDVarcharArray     uint32 = 1015
+	OIDInt8Array        uint32 = 1016
+	OIDFloat4Array      uint32 = 1021
+	OIDFloat8Array      uint32 = 1022
+	OIDArrayOID         uint32 = 1028
+	OIDVarchar          uint32 = 1043
+	OIDTimestampArray   uint32 = 1115
+	OIDDateArray        uint32 = 1182
+	OIDTimestamptzArray uint32 = 1185
+	OIDNumericArray     uint32 = 1231
+	OIDJSONB            uint32 = 3802
+	OIDJSONBArray       uint32 = 3807
 )
 
 // PostgreSQL wire format codes.
@@ -864,7 +869,8 @@ func isUnsupportedBinaryArrayOID(oid uint32) bool {
 	switch oid {
 	case OIDJSONArray, OIDBoolArray, OIDByteaArray, OIDInt2Array, OIDInt4Array,
 		OIDTextArray, OIDInt8Array, OIDFloat4Array, OIDFloat8Array, OIDArrayOID,
-		OIDNumericArray, OIDJSONBArray, 1014, 1015, 1115, 1182, 1185:
+		OIDNumericArray, OIDJSONBArray, OIDBPCharArray, OIDVarcharArray,
+		OIDTimestampArray, OIDDateArray, OIDTimestamptzArray:
 		return true
 	default:
 		return false

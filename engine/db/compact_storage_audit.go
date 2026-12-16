@@ -746,6 +746,12 @@ func compactStorageIndexReclaimBytes(pages uint64) uint64 {
 func compactStorageUsageTotalBytes(usage []CompactStorageUsage) uint64 {
 	var total uint64
 	for _, u := range usage {
+		if u.Name == "total" {
+			if u.Bytes > 0 {
+				return uint64(u.Bytes)
+			}
+			return 0
+		}
 		if u.Bytes > 0 {
 			total += uint64(u.Bytes)
 		}

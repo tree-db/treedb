@@ -849,6 +849,21 @@ func TestCompactStorageFastPlan_RetiredOnlyDoesNotTriggerIndexVacuum(t *testing.
 
 var zeroAutoFastPathThresholds = func() (uint64, uint64) { return 0, 0 }
 
+func TestCompactStorageFastPlan_UsageTotalBytesDoesNotDoubleCountAggregate(t *testing.T) {
+	usage := []CompactStorageUsage{
+		{Name: "index", Bytes: 20 << 20},
+		{Name: "leaf_vlog", Bytes: 15 << 20},
+		{Name: "value_vlog", Bytes: 5 << 20},
+		{Name: "total", Bytes: 40 << 20},
+	}
+	if got, want := compactStorageUsageTotalBytes(usage), uint64(40<<20); got != want {
+		t.Fatalf("compactStorageUsageTotalBytes(with total)=%d want %d", got, want)
+	}
+	if got, want := compactStorageUsageTotalBytes(usage[:3]), uint64(40<<20); got != want {
+		t.Fatalf("compactStorageUsageTotalBytes(without total)=%d want %d", got, want)
+	}
+}
+
 func TestCompactStorageFastPlan_ChunkSlackRespectsSlotCopies(t *testing.T) {
 	dir := t.TempDir()
 	// Create a DB with 4 MiB index chunks (16 x 256 KiB replacement chunks),

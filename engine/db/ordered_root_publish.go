@@ -11,15 +11,15 @@ import (
 	"unsafe"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/zipper"
 )
@@ -110,6 +110,7 @@ type orderedRootPublishStats struct {
 	warmRebuildFallbacks                  uint64
 	warmPreservedPages                    uint64
 	warmRewrittenPages                    uint64
+	collectionRootDescriptorTracked       bool
 	collectionRootDescriptorBaseEntries   []orderedRootCollectionDescriptorEntry
 	collectionRootDescriptorTargetEntries []orderedRootCollectionDescriptorEntry
 }
@@ -755,6 +756,9 @@ func orderedRootCollectionRootDescriptorEntriesEqual(a, b []orderedRootCollectio
 }
 
 func (s orderedRootPublishStats) collectionRootDescriptorReachabilityMayChange() bool {
+	if !s.collectionRootDescriptorTracked {
+		return true
+	}
 	return !orderedRootCollectionRootDescriptorEntriesEqual(s.collectionRootDescriptorBaseEntries, s.collectionRootDescriptorTargetEntries)
 }
 
@@ -2193,6 +2197,7 @@ func (db *DB) publishOrderedRootIterator(baseRoot uint64, iter iterator.UnsafeIt
 			if err != nil {
 				return
 			}
+			stats.collectionRootDescriptorTracked = true
 		}
 		if !hasExistingEntries {
 			if trackValueLogRefs {
@@ -2271,6 +2276,7 @@ func (db *DB) publishOrderedRootIterator(baseRoot uint64, iter iterator.UnsafeIt
 			if err != nil {
 				return
 			}
+			stats.collectionRootDescriptorTracked = true
 			vlogRefDelta, err = collectValueLogRefDeltaFromIterator(targetTable.NewIterator(nil, nil))
 			if err != nil {
 				return
@@ -5113,7 +5119,7 @@ func (db *DB) publishOrderedRootGroup(systemIter iterator.UnsafeIterator, ordere
 		return 0, nil, errors.New("concurrent modification detected during ordered root group publish")
 	}
 
-	forceRefTrackerRebuild := systemStats.collectionRootDescriptorReachabilityMayChange()
+	forceRefTrackerRebuild := len(ordered) > 0 || ((systemIter != nil || buildSystemIter != nil) && systemStats.collectionRootDescriptorReachabilityMayChange())
 	touchedValueLogSegments = positiveValueLogRefDeltaFileIDs(vlogRefDelta, touchedValueLogSegments)
 	if forceRefTrackerRebuild {
 		// Collection descriptors make non-system roots part of value-log

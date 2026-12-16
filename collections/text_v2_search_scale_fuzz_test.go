@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
+	"treedb.dev/internal/memtable"
 )
 
 func seedHighFreqTextV2Collection(tb testing.TB, docCount int, native bool) (*treedb.DB, *CollectionManager, *Collection) {
@@ -282,6 +283,22 @@ func TestNativeTextSearch_MultiTermCOWAdmissionBounded(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+
+	// Verify admitTopCandidateID reserves both live copies (top.candidates + response.Results).
+	var admitted uint64
+	cat := nativeTextCatalog{
+		admit:            func(n uint64) error { admitted += n; return nil },
+		servingStreaming: true,
+		servingTopK:      16,
+	}
+	const longIDLen = 4096
+	if err := cat.admitTopCandidateID(longIDLen); err != nil {
+		t.Fatalf("admitTopCandidateID: %v", err)
+	}
+	wantTwoCohorts := uint64(2) * 16 * memtable.COWAllocationCharge(longIDLen)
+	if admitted < wantTwoCohorts {
+		t.Fatalf("admitTopCandidateID admitted=%d want>=%d (2*TopK cohorts)", admitted, wantTwoCohorts)
 	}
 }
 

@@ -191,6 +191,9 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 		}
 		if textV2ANDBlockMaxAnyExhausted(states) {
 			if err := exhaustTextV2ANDBlockMaxRemainingHeaders(ctx, states, fieldCount, &response.Stats); err != nil {
+				if ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+					return response, err
+				}
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 			}
 			if textV2ANDBlockMaxNeedsFallback(states) {

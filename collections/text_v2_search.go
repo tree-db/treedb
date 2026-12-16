@@ -1280,6 +1280,9 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 		}
 		if textV2ANDBlockMaxAnyExhausted(states) {
 			if err := exhaustTextV2ANDBlockMaxRemainingHeaders(ctx, states, fieldCount, &response.Stats); err != nil {
+				if ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+					return response, err
+				}
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 			}
 			if textV2ANDBlockMaxNeedsFallback(states) {
@@ -1711,6 +1714,9 @@ func skipTextV2ANDBlockMaxOverlapThrough(ctx *textV2SearchContext, states []*tex
 func exhaustTextV2ANDBlockMaxRemainingHeaders(ctx *textV2SearchContext, states []*textV2ANDBlockMaxTermState, fieldCount int, stats *TextSearchStats) error {
 	for _, state := range states {
 		for state != nil && !state.exhausted {
+			if err := ctx.reqErr(); err != nil {
+				return err
+			}
 			if state.decoded && state.entryIdx >= len(state.entries) {
 				if err := state.advanceBlock(ctx, fieldCount); err != nil {
 					return err

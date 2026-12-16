@@ -2887,7 +2887,12 @@ func appendCompactStorageProtectedRootIDs(dst []uint64, src []uint64) []uint64 {
 }
 
 func compactStorageOnlineRewriteProtectedPaths(opts CompactStorageOptions) []string {
-	protectedPaths := compactStorageValueLogProtectedPaths(opts)
+	var protectedPaths []string
+	if opts.UnsafeValueLogReclaimFencedUnreferenced {
+		protectedPaths = compactStorageFencedValueLogProtectedPaths(opts)
+	} else {
+		protectedPaths = compactStorageValueLogProtectedPaths(opts)
+	}
 	if len(protectedPaths) == 0 {
 		// Sentinel keeps active-segment protection enabled for live online
 		// rewrite even when no concrete protected paths are currently known.

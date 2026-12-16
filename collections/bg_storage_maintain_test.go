@@ -697,3 +697,217 @@ func TestBgStorageMaintain_DeltaGatedVectorIndexAutoRefresh(t *testing.T) {
 		t.Fatalf("expected no_progress_streak=0 after vector refresh, got %d (stats=%v)", got, stAfter)
 	}
 }
+
+func TestBgStorageMaintain_AutoMaintainsTextV2OnUpdateOnlyStalePostingRatio(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: 25 * time.Millisecond,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "docs",
+		TextIndexes: []TextIndexDefinition{{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Single-document update-only workload: replacing the sole term leaves 1
+	// stale posting out of 2 total postings (50% >= DefaultTextIndexMaintenancePolicy
+	// MinStalePostingRatioPPM=10%) with zero deleted docs and only 2 micro blocks.
+	if _, err := col.Insert([]byte("doc-1"), []byte(`{"body":"alpha"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if _, _, err := col.Update([]byte("doc-1"), func([]byte) ([]byte, bool, error) {
+		return []byte(`{"body":"beta"}`), true, nil
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	var converged TextIndexStatus
+	for time.Now().Before(deadline) {
+		st, stErr := col.TextIndexStatus("lexical")
+		if stErr != nil {
+			t.Fatalf("TextIndexStatus poll: %v", stErr)
+		}
+		converged = st
+		if st.StalePostings == 0 && st.MicroPostingBlocks == 0 && st.DeltaPostingBlocks == 0 && st.SealedPostingBlocks > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if converged.StalePostings != 0 || converged.MicroPostingBlocks != 0 || converged.DeltaPostingBlocks != 0 || converged.SealedPostingBlocks == 0 {
+		t.Fatalf("expected update-only 50%% stale-posting ratio to trigger autonomous text_v2 maintenance; last status=%+v bg_stats=%v", converged, backend.Stats())
+	}
+
+	resBeta, err := col.SearchText(TextSearchOptions{IndexName: "lexical", Query: "beta", TopK: 10})
+	if err != nil || len(resBeta.Results) != 1 {
+		t.Fatalf("SearchText(beta) got %+v err=%v want 1 hit", resBeta, err)
+	}
+	resAlpha, err := col.SearchText(TextSearchOptions{IndexName: "lexical", Query: "alpha", TopK: 10})
+	if err != nil || len(resAlpha.Results) != 0 {
+		t.Fatalf("SearchText(alpha) got %+v err=%v want 0 hits", resAlpha, err)
+	}
+
+	planAfter, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks after: %v", err)
+	}
+	if planAfter.StructuralDebt {
+		t.Fatalf("expected converged update-only text_v2 index to report StructuralDebt=false, got %+v", planAfter)
+	}
+}
+
+func TestBgStorageMaintain_VectorIndexSkipsManifestRefreshWhileOnlineCompactionInFlight(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	const deltaThreshold = 8
+	meta := &CollectionMeta{
+		Name: "vec_inflight",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Columns: []ColumnStoreColumn{
+					{
+						Name:       "embedding",
+						Path:       "embedding",
+						ValueType:  ColumnStoreValueFloat32Vector,
+						VectorDims: 16,
+						Owner:      TypedStorageOwnerColumnPart,
+					},
+				},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:                  "embedding_graph",
+				Field:                 "embedding",
+				Metric:                VectorMetricCosine,
+				Dimensions:            16,
+				M:                     8,
+				EfConstruction:        32,
+				EfSearch:              32,
+				Strategy:              VectorIndexStrategyColumnGraph,
+				OnlineDeltaMaxVectors: deltaThreshold,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	makeDocs := func(start, count int) ([][]byte, [][]byte) {
+		ids := make([][]byte, count)
+		docs := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			idx := start + i
+			ids[i] = []byte(fmt.Sprintf("v-%04d", idx))
+			raw, err := json.Marshal(map[string]any{
+				"embedding": makeDeterministicUnitVec16(idx + 1),
+				"seq":       idx,
+			})
+			if err != nil {
+				t.Fatalf("marshal vec doc %d: %v", idx, err)
+			}
+			docs[i] = raw
+		}
+		return ids, docs
+	}
+
+	initIDs, initDocs := makeDocs(0, 12)
+	if _, err := col.InsertBatch(initIDs, initDocs); err != nil {
+		t.Fatalf("InsertBatch initial: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	moreIDs, moreDocs := makeDocs(12, 12)
+	if _, err := col.InsertBatch(moreIDs, moreDocs); err != nil {
+		t.Fatalf("InsertBatch more: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Simulate an in-flight online maybeTriggerAutoCompaction on this index.
+	cs := col.getOnlineVectorCollectionState()
+	def, err := col.declaredVectorIndexDefinition("embedding_graph")
+	if err != nil {
+		t.Fatalf("declaredVectorIndexDefinition: %v", err)
+	}
+	st := cs.getOrCreate(def)
+	st.compacting.Store(true)
+	defer st.compacting.Store(false)
+
+	planInFlight, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks while in-flight: %v", err)
+	}
+	if planInFlight.StructuralDebt {
+		t.Fatalf("expected in-flight online vector compaction to suppress manifest-delta StructuralDebt, got %+v", planInFlight)
+	}
+	rebuilt, err := col.compactVectorIndexIfAutoMaintainDue(context.Background(), "embedding_graph")
+	if err != nil {
+		t.Fatalf("compactVectorIndexIfAutoMaintainDue while in-flight: %v", err)
+	}
+	if rebuilt {
+		t.Fatal("expected compactVectorIndexIfAutoMaintainDue to skip while online compaction is in flight")
+	}
+
+	// Clearing in-flight flag makes the manifest delta actionable, and a second
+	// call after rebuilding must skip cleanly without a redundant rebuild.
+	st.compacting.Store(false)
+	planDue, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks when idle: %v", err)
+	}
+	if !planDue.StructuralDebt {
+		t.Fatalf("expected StructuralDebt=true after in-flight compaction cleared, got %+v", planDue)
+	}
+	rebuilt, err = col.compactVectorIndexIfAutoMaintainDue(context.Background(), "embedding_graph")
+	if err != nil || !rebuilt {
+		t.Fatalf("compactVectorIndexIfAutoMaintainDue due: rebuilt=%v err=%v", rebuilt, err)
+	}
+	rebuiltAgain, err := col.compactVectorIndexIfAutoMaintainDue(context.Background(), "embedding_graph")
+	if err != nil || rebuiltAgain {
+		t.Fatalf("expected second compactVectorIndexIfAutoMaintainDue to skip redundant rebuild: rebuilt=%v err=%v", rebuiltAgain, err)
+	}
+}

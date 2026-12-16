@@ -1118,7 +1118,14 @@ func (m *CollectionManager) hasPendingTextV2MaintenanceDebt(ctx context.Context,
 			if err != nil || !found {
 				continue
 			}
-			if textV2StatusMeetsMaintenancePolicy(policy, v2Status) {
+			meets, err := textV2StatusMeetsMaintenancePolicyAtSnapshot(ctx, snap, catalog, def, policy, v2Status)
+			if err != nil {
+				if isBenignCollectionAutoMaintainError(err) {
+					continue
+				}
+				return false, err
+			}
+			if meets {
 				return true, nil
 			}
 		}
@@ -1165,7 +1172,14 @@ func (c *Collection) textV2IndexesMeetingMaintenancePolicy(ctx context.Context, 
 		if err != nil || !found {
 			continue
 		}
-		if textV2StatusMeetsMaintenancePolicy(policy, v2Status) {
+		meets, err := textV2StatusMeetsMaintenancePolicyAtSnapshot(ctx, snap, catalog, def, policy, v2Status)
+		if err != nil {
+			if isBenignCollectionAutoMaintainError(err) {
+				continue
+			}
+			return nil, err
+		}
+		if meets {
 			due = append(due, def.Name)
 		}
 	}
@@ -1229,21 +1243,24 @@ func (c *Collection) peekOnlineVectorCollectionState() *onlineVectorCollectionSt
 	return st
 }
 
-func (c *Collection) onlineVectorIndexNeedsAutoCompact(indexName string) bool {
+func (c *Collection) inspectOnlineVectorAutoCompactState(indexName string) (needsCompact bool, inFlight bool) {
 	cs := c.peekOnlineVectorCollectionState()
 	if cs == nil || cs.closed.Load() {
-		return false
+		return false, false
 	}
 	cs.mu.RLock()
 	st := cs.indexes[indexName]
 	cs.mu.RUnlock()
-	if st == nil || st.compacting.Load() {
-		return false
+	if st == nil {
+		return false, false
+	}
+	if st.compacting.Load() {
+		return false, true
 	}
 	st.mu.Lock()
 	needed := st.shouldAutoCompactLocked()
 	st.mu.Unlock()
-	return needed
+	return needed, false
 }
 
 // vectorIndexesMeetingMaintenancePolicy performs an O(1) manifest and in-memory
@@ -1363,9 +1380,18 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 		if err != nil || !columnVectorGraphCoreParametersMatch(&graph, &def, cfg, &graphCfg) {
 			continue
 		}
-		if !isTypedScalar && c.onlineVectorIndexNeedsAutoCompact(def.Name) {
-			due = append(due, def.Name)
-			continue
+		if !isTypedScalar {
+			needsCompact, inFlight := c.inspectOnlineVectorAutoCompactState(def.Name)
+			if inFlight {
+				// Online auto-compaction is already actively rebuilding this index;
+				// skip both the online and manifest-delta triggers to avoid redundant
+				// serialized rebuilds.
+				continue
+			}
+			if needsCompact {
+				due = append(due, def.Name)
+				continue
+			}
 		}
 		var newerAddedRows, newerDeletedRows uint64
 		for gen, counts := range partsByGen {
@@ -1408,11 +1434,15 @@ func (c *Collection) autoMaintainVectorIndexes(ctx context.Context) (bool, error
 				return didWork, err
 			}
 		}
-		var rebuildErr error
+		var (
+			rebuilt    bool
+			rebuildErr error
+		)
 		if isTypedScalar {
 			_, rebuildErr = c.RebuildVectorIndex(indexName)
+			rebuilt = rebuildErr == nil
 		} else {
-			_, rebuildErr = c.CompactVectorIndex(ctx, indexName)
+			rebuilt, rebuildErr = c.compactVectorIndexIfAutoMaintainDue(ctx, indexName)
 		}
 		if rebuildErr != nil {
 			if isBenignCollectionAutoMaintainError(rebuildErr) {
@@ -1420,7 +1450,9 @@ func (c *Collection) autoMaintainVectorIndexes(ctx context.Context) (bool, error
 			}
 			return didWork, rebuildErr
 		}
-		didWork = true
+		if rebuilt {
+			didWork = true
+		}
 	}
 	if didWork && isTypedScalar {
 		c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()

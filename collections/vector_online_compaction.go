@@ -65,6 +65,57 @@ func (c *Collection) CompactVectorIndex(ctx context.Context, indexName string) (
 	}
 	defer releaseCompact()
 
+	return c.compactVectorIndexHoldingLock(ctx, cs, indexName, started)
+}
+
+func (c *Collection) compactVectorIndexIfAutoMaintainDue(ctx context.Context, indexName string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if c == nil {
+		return false, errCollectionNil
+	}
+	if c.db == nil {
+		return false, errCollectionDBNil
+	}
+	if _, inFlight := c.inspectOnlineVectorAutoCompactState(indexName); inFlight {
+		return false, nil
+	}
+	cs := c.getOnlineVectorCollectionState()
+	releaseCompact, err := cs.acquireCompact(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer releaseCompact()
+
+	// Recheck eligibility after acquiring compaction ownership so a concurrent
+	// maybeTriggerAutoCompaction that just finished does not trigger a second
+	// redundant rebuild.
+	due, _, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
+	if err != nil {
+		return false, err
+	}
+	stillDue := false
+	for _, name := range due {
+		if name == indexName {
+			stillDue = true
+			break
+		}
+	}
+	if !stillDue {
+		return false, nil
+	}
+	if _, err := c.compactVectorIndexHoldingLock(ctx, cs, indexName, time.Now()); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (c *Collection) compactVectorIndexHoldingLock(ctx context.Context, cs *onlineVectorCollectionState, indexName string, started time.Time) (VectorIndexCompactionStats, error) {
+
 	if err := c.flushBufferedWrites(); err != nil {
 		return VectorIndexCompactionStats{}, err
 	}

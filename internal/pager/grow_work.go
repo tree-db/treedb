@@ -327,10 +327,13 @@ func (g *Growth) stepLockedAtCount(p *Pager, w *iterator.OrdinalScanWork, r, b u
 			if !p.memoryOnly {
 				maxSpan = growMmapSpanChunks(p.chunkSize, g.capacityTarget)
 				if p.mmapPopulate && w != nil && w.ByteLimit > 0 {
-					const fixedTraffic = uint64(2048)
+					// Account for both the fixed mapping reservation (2048) and
+					// stepLockedAtCount's mandatory entry reservation so a fresh
+					// quantum can always make progress on a populated span.
+					overhead := 2*uint64(unsafe.Sizeof(Growth{})) + 1024 + 2048
 					budgetSpan := 1
-					if w.ByteLimit > fixedTraffic {
-						if fit := (w.ByteLimit - fixedTraffic) / uint64(p.chunkSize); fit >= 1 {
+					if w.ByteLimit > overhead {
+						if fit := (w.ByteLimit - overhead) / uint64(p.chunkSize); fit >= 1 {
 							if fit > uint64(maxSpan) {
 								budgetSpan = maxSpan
 							} else {

@@ -356,49 +356,59 @@ func TestGrowMmapSpan_PopulatedRespectsOrdinalWorkByteLimit(t *testing.T) {
 		chunk4M     = int64(4 << 20)
 		initialSize = int64(256 << 20)
 	)
-	path := filepath.Join(t.TempDir(), "large-grow-populated.db")
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if err := f.Truncate(initialSize); err != nil {
-		_ = f.Close()
-		t.Fatalf("Truncate: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	p, err := Open(path, chunk4M)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-	p.mmapPopulate = true
-
-	targetPages := uint64(initialSize/page.PageSize) + 1
-	var g *Growth
-	for step := 0; step < 64; step++ {
-		w := &iterator.OrdinalScanWork{
-			RecordLimit: 1000,
-			ByteLimit:   8 << 20, // 8 MiB budget < 16 MiB growth span
-		}
-		if g == nil {
-			var ready bool
-			g, ready, err = NewGrowth(targetPages, w)
+	for _, tc := range []struct {
+		name      string
+		byteLimit uint64
+	}{
+		{name: "8MiB", byteLimit: 8 << 20},
+		{name: "8MiB_plus_2048", byteLimit: (8 << 20) + 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "large-grow-populated.db")
+			f, err := os.Create(path)
 			if err != nil {
-				t.Fatalf("NewGrowth step %d: %v", step, err)
+				t.Fatalf("Create: %v", err)
 			}
-			if !ready {
-				continue
+			if err := f.Truncate(initialSize); err != nil {
+				_ = f.Close()
+				t.Fatalf("Truncate: %v", err)
 			}
-		}
-		done, err := g.Step(p, w)
-		if err != nil {
-			t.Fatalf("Growth.Step(%d) with 8 MiB budget and MmapPopulate failed: %v", step, err)
-		}
-		if done {
-			return
-		}
+			if err := f.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			p, err := Open(path, chunk4M)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+			p.mmapPopulate = true
+
+			targetPages := uint64(initialSize/page.PageSize) + 1
+			var g *Growth
+			for step := 0; step < 64; step++ {
+				w := &iterator.OrdinalScanWork{
+					RecordLimit: 1000,
+					ByteLimit:   tc.byteLimit,
+				}
+				if g == nil {
+					var ready bool
+					g, ready, err = NewGrowth(targetPages, w)
+					if err != nil {
+						t.Fatalf("NewGrowth step %d: %v", step, err)
+					}
+					if !ready {
+						continue
+					}
+				}
+				done, err := g.Step(p, w)
+				if err != nil {
+					t.Fatalf("Growth.Step(%d) with ByteLimit=%d and MmapPopulate failed: %v", step, tc.byteLimit, err)
+				}
+				if done {
+					return
+				}
+			}
+			t.Fatalf("bounded Growth with MmapPopulate (ByteLimit=%d) did not complete within 64 quanta", tc.byteLimit)
+		})
 	}
-	t.Fatalf("bounded Growth with MmapPopulate did not complete within 64 quanta")
 }

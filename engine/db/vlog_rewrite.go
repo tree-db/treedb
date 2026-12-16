@@ -322,6 +322,7 @@ type collectionRewriteRootState struct {
 	descriptorKey     []byte
 	descriptorAliases [][]byte
 	rootID            uint64
+	inspectedRootID   uint64
 	systemRoot        uint64
 	storagePolicy     OrderedRootStoragePolicy
 }
@@ -1519,31 +1520,50 @@ func cloneValueLogReferencedSegmentsByRoot(src map[uint64]map[uint32]struct{}) m
 	return dst
 }
 
+func cloneRootUsesAllOuterLeafRefs(src map[uint64]bool) map[uint64]bool {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[uint64]bool, len(src))
+	for rootID, uses := range src {
+		dst[rootID] = uses
+	}
+	return dst
+}
+
 func (db *DB) loadCachedValueLogReferencedSegmentsByRoot(key valueLogRewriteLiveBytesKey) (map[uint64]map[uint32]struct{}, bool) {
+	segmentsByRoot, _, ok := db.loadCachedValueLogRewriteRootHints(key)
+	return segmentsByRoot, ok
+}
+
+func (db *DB) loadCachedValueLogRewriteRootHints(key valueLogRewriteLiveBytesKey) (map[uint64]map[uint32]struct{}, map[uint64]bool, bool) {
 	if db == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	db.rewritePlanLiveBytesMu.RLock()
 	if db.rewritePlanLiveBytesCache.key != key || db.rewritePlanLiveBytesCache.segmentsByRoot == nil {
 		db.rewritePlanLiveBytesMu.RUnlock()
-		return nil, false
+		return nil, nil, false
 	}
 	segmentsByRoot := db.rewritePlanLiveBytesCache.segmentsByRoot
+	rootUsesAllOuterLeafRefs := db.rewritePlanLiveBytesCache.rootUsesAllOuterLeafRefs
 	db.rewritePlanLiveBytesMu.RUnlock()
-	return segmentsByRoot, true
+	return segmentsByRoot, rootUsesAllOuterLeafRefs, true
 }
 
-func (db *DB) storeCachedValueLogLiveBytes(key valueLogRewriteLiveBytesKey, liveByID map[uint32]int64, segmentsByRoot map[uint64]map[uint32]struct{}) {
+func (db *DB) storeCachedValueLogLiveBytes(key valueLogRewriteLiveBytesKey, liveByID map[uint32]int64, segmentsByRoot map[uint64]map[uint32]struct{}, rootUsesAllOuterLeafRefs map[uint64]bool) {
 	if db == nil {
 		return
 	}
 	cloned := cloneValueLogLiveBytesMap(liveByID)
 	clonedRoots := cloneValueLogReferencedSegmentsByRoot(segmentsByRoot)
+	clonedLeafLog := cloneRootUsesAllOuterLeafRefs(rootUsesAllOuterLeafRefs)
 	db.rewritePlanLiveBytesMu.Lock()
 	db.rewritePlanLiveBytesCache = valueLogRewriteLiveBytesCache{
-		key:            key,
-		liveByID:       cloned,
-		segmentsByRoot: clonedRoots,
+		key:                      key,
+		liveByID:                 cloned,
+		segmentsByRoot:           clonedRoots,
+		rootUsesAllOuterLeafRefs: clonedLeafLog,
 	}
 	db.rewritePlanLiveBytesMu.Unlock()
 }
@@ -1601,6 +1621,32 @@ func runValueLogRewriteScanRootHook(rootID uint64) {
 	}
 }
 
+var valueLogRewriteInspectRootStorageHook struct {
+	mu sync.Mutex
+	fn func(rootID uint64)
+}
+
+func registerValueLogRewriteInspectRootStorageHook(hook func(rootID uint64)) func() {
+	valueLogRewriteInspectRootStorageHook.mu.Lock()
+	prev := valueLogRewriteInspectRootStorageHook.fn
+	valueLogRewriteInspectRootStorageHook.fn = hook
+	valueLogRewriteInspectRootStorageHook.mu.Unlock()
+	return func() {
+		valueLogRewriteInspectRootStorageHook.mu.Lock()
+		valueLogRewriteInspectRootStorageHook.fn = prev
+		valueLogRewriteInspectRootStorageHook.mu.Unlock()
+	}
+}
+
+func runValueLogRewriteInspectRootStorageHook(rootID uint64) {
+	valueLogRewriteInspectRootStorageHook.mu.Lock()
+	hook := valueLogRewriteInspectRootStorageHook.fn
+	valueLogRewriteInspectRootStorageHook.mu.Unlock()
+	if hook != nil {
+		hook(rootID)
+	}
+}
+
 func closeRewriteSnapshot(errp *error, snap *Snapshot) {
 	if snap == nil {
 		return
@@ -1643,7 +1689,7 @@ func (db *DB) estimateValueLogLiveBytesBySegment(ctx context.Context) (_ map[uin
 		}
 		liveByID := result.valueLogLiveBytesBySegment
 		if cacheable {
-			db.storeCachedValueLogLiveBytes(cacheKey, liveByID, result.valueLogReferencedSegmentsByRoot)
+			db.storeCachedValueLogLiveBytes(cacheKey, liveByID, result.valueLogReferencedSegmentsByRoot, result.rootUsesAllOuterLeafRefs)
 		}
 		return liveByID, nil
 	}
@@ -2427,9 +2473,100 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	selectedSourceBytes := int64(0)
 
-	flushBatch := func(root maintenanceRoot, collectionState *collectionRewriteRootState) error {
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		err = fmt.Errorf("missing snapshot")
+		closeRewriteSnapshot(&err, snap)
+		return stats, err
+	}
+	if snap.state == nil {
+		err = fmt.Errorf("missing snapshot state")
+		closeRewriteSnapshot(&err, snap)
+		return stats, err
+	}
+	if snap.idx == nil {
+		err = fmt.Errorf("missing snapshot index")
+		closeRewriteSnapshot(&err, snap)
+		return stats, err
+	}
+	if snap.idx.pager == nil {
+		err = fmt.Errorf("missing snapshot pager")
+		closeRewriteSnapshot(&err, snap)
+		return stats, err
+	}
+	roots, err := maintenanceRootsForSnapshot(snap)
+	if err != nil {
+		closeRewriteSnapshot(&err, snap)
+		return stats, err
+	}
+	var (
+		cachedSegmentsByRoot  map[uint64]map[uint32]struct{}
+		cachedRootUsesLeafLog map[uint64]bool
+	)
+	if cacheKey, ok := rewritePlanLiveBytesKeyForState(snap.state); ok {
+		cachedSegmentsByRoot, cachedRootUsesLeafLog, _ = db.loadCachedValueLogRewriteRootHints(cacheKey)
+	}
+	var (
+		descriptorAliases map[uint64][][]byte
+		descriptorsLoaded bool
+	)
+	resolveCollectionState := func(root maintenanceRoot) (*collectionRewriteRootState, error) {
+		if root.kind != maintenanceRootCollection || root.rootID == 0 {
+			return nil, nil
+		}
+		if !descriptorsLoaded {
+			descriptors, err := vacuumCollectCollectionRootDescriptors(snap.idx.pager, &snap.reader, snap.state.SystemRootPageID)
+			if err != nil {
+				return nil, fmt.Errorf("vlog-rewrite: collect collection root descriptors: %w", err)
+			}
+			descriptorAliases = valueLogRewriteCollectionRootDescriptorAliasMap(descriptors)
+			descriptorsLoaded = true
+		}
+		var storagePolicy OrderedRootStoragePolicy
+		if cachedUseLeafLog, ok := cachedRootUsesLeafLog[root.rootID]; ok {
+			if cachedUseLeafLog {
+				storagePolicy = OrderedRootStorageValueLogLeaves
+			} else {
+				storagePolicy = OrderedRootStoragePagerLeaves
+			}
+		} else {
+			var err error
+			storagePolicy, err = valueLogRewriteCollectionRootStoragePolicy(snap.idx.pager, root.rootID)
+			if err != nil {
+				return nil, fmt.Errorf("vlog-rewrite: inspect collection root %q storage: %w", string(root.descriptorKey), err)
+			}
+		}
+		aliases := cloneCollectionRootDescriptorAliases(descriptorAliases[root.rootID])
+		if len(aliases) == 0 && len(root.descriptorKey) > 0 {
+			aliases = append(aliases, append([]byte(nil), root.descriptorKey...))
+		}
+		return &collectionRewriteRootState{
+			descriptorKey:     append([]byte(nil), root.descriptorKey...),
+			descriptorAliases: aliases,
+			rootID:            root.rootID,
+			inspectedRootID:   root.rootID,
+			systemRoot:        snap.state.SystemRootPageID,
+			storagePolicy:     storagePolicy,
+		}, nil
+	}
+
+	flushBatch := func(root maintenanceRoot, collectionStatePtr **collectionRewriteRootState) error {
 		if len(candidates) == 0 {
 			return nil
+		}
+		var collectionState *collectionRewriteRootState
+		if collectionStatePtr != nil {
+			collectionState = *collectionStatePtr
+		}
+		if root.kind == maintenanceRootCollection && collectionState == nil {
+			resolved, err := resolveCollectionState(root)
+			if err != nil {
+				return err
+			}
+			collectionState = resolved
+			if collectionStatePtr != nil {
+				*collectionStatePtr = resolved
+			}
 		}
 		orderRewriteCandidates(candidates, localityPolicy)
 		swaps = swaps[:0]
@@ -2520,46 +2657,16 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return nil
 	}
 
-	snap := db.AcquireSnapshot()
-	if snap == nil {
-		err = fmt.Errorf("missing snapshot")
-		closeRewriteSnapshot(&err, snap)
-		return stats, err
-	}
-	if snap.state == nil {
-		err = fmt.Errorf("missing snapshot state")
-		closeRewriteSnapshot(&err, snap)
-		return stats, err
-	}
-	if snap.idx == nil {
-		err = fmt.Errorf("missing snapshot index")
-		closeRewriteSnapshot(&err, snap)
-		return stats, err
-	}
-	if snap.idx.pager == nil {
-		err = fmt.Errorf("missing snapshot pager")
-		closeRewriteSnapshot(&err, snap)
-		return stats, err
-	}
-	roots, err := maintenanceRootsForSnapshot(snap)
-	if err != nil {
-		closeRewriteSnapshot(&err, snap)
-		return stats, err
-	}
-	collectionStates, err := valueLogRewriteCollectionRootStates(snap, roots)
-	if err != nil {
-		closeRewriteSnapshot(&err, snap)
-		return stats, err
-	}
 	stopScanning := false
 	var seenGroupedSourceFrames map[groupedRecordKey]struct{}
 	if maxCopiedBytes > 0 {
 		seenGroupedSourceFrames = make(map[groupedRecordKey]struct{})
 	}
-	scanRoot := func(root maintenanceRoot, collectionState *collectionRewriteRootState) error {
+	scanRoot := func(root maintenanceRoot) error {
 		if root.rootID == 0 {
 			return nil
 		}
+		var collectionState *collectionRewriteRootState
 		runValueLogRewriteScanRootHook(root.rootID)
 		it := tree.New(snap.idx.pager, &snap.reader, root.rootID).
 			IteratorWithOptions(nil, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
@@ -2635,7 +2742,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			})
 			selectedSourceBytes += sourceBytes
 			if len(candidates) >= batchSize {
-				if err := flushBatch(root, collectionState); err != nil {
+				if err := flushBatch(root, &collectionState); err != nil {
 					return err
 				}
 			}
@@ -2648,7 +2755,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			return err
 		}
 		if canceledErr == nil {
-			if err := flushBatch(root, collectionState); err != nil {
+			if err := flushBatch(root, &collectionState); err != nil {
 				return err
 			}
 		} else {
@@ -2659,11 +2766,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		return nil
 	}
-	var cachedSegmentsByRoot map[uint64]map[uint32]struct{}
-	if cacheKey, ok := rewritePlanLiveBytesKeyForState(snap.state); ok {
-		cachedSegmentsByRoot, _ = db.loadCachedValueLogReferencedSegmentsByRoot(cacheKey)
-	}
-	for i, root := range roots {
+	for _, root := range roots {
 		if stopScanning || canceledErr != nil {
 			break
 		}
@@ -2673,7 +2776,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				continue
 			}
 		}
-		if err := scanRoot(root, collectionStates[i]); err != nil {
+		if err := scanRoot(root); err != nil {
 			closeRewriteSnapshot(&err, snap)
 			return stats, err
 		}
@@ -3102,46 +3205,6 @@ func scanValueLogFileMaxRID(seg *valuelog.File) (uint64, error) {
 	return maxRID, nil
 }
 
-func valueLogRewriteCollectionRootStates(snap *Snapshot, roots []maintenanceRoot) ([]*collectionRewriteRootState, error) {
-	states := make([]*collectionRewriteRootState, len(roots))
-	if snap == nil || snap.state == nil || snap.idx == nil || snap.idx.pager == nil {
-		return states, nil
-	}
-	var (
-		descriptorAliases map[uint64][][]byte
-		descriptorsLoaded bool
-	)
-	for i, root := range roots {
-		if root.kind != maintenanceRootCollection || root.rootID == 0 {
-			continue
-		}
-		if !descriptorsLoaded {
-			descriptors, err := vacuumCollectCollectionRootDescriptors(snap.idx.pager, &snap.reader, snap.state.SystemRootPageID)
-			if err != nil {
-				return nil, fmt.Errorf("vlog-rewrite: collect collection root descriptors: %w", err)
-			}
-			descriptorAliases = valueLogRewriteCollectionRootDescriptorAliasMap(descriptors)
-			descriptorsLoaded = true
-		}
-		storagePolicy, err := valueLogRewriteCollectionRootStoragePolicy(snap.idx.pager, root.rootID)
-		if err != nil {
-			return nil, fmt.Errorf("vlog-rewrite: inspect collection root %q storage: %w", string(root.descriptorKey), err)
-		}
-		aliases := cloneCollectionRootDescriptorAliases(descriptorAliases[root.rootID])
-		if len(aliases) == 0 && len(root.descriptorKey) > 0 {
-			aliases = append(aliases, append([]byte(nil), root.descriptorKey...))
-		}
-		states[i] = &collectionRewriteRootState{
-			descriptorKey:     append([]byte(nil), root.descriptorKey...),
-			descriptorAliases: aliases,
-			rootID:            root.rootID,
-			systemRoot:        snap.state.SystemRootPageID,
-			storagePolicy:     storagePolicy,
-		}
-	}
-	return states, nil
-}
-
 func valueLogRewriteCollectionRootDescriptorAliasMap(descriptors []vacuumCollectionRootDescriptor) map[uint64][][]byte {
 	if len(descriptors) == 0 {
 		return nil
@@ -3364,11 +3427,14 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 		target.systemRoot = systemRoot
 	}
 	collectionRoot := target.rootID
-	currentStoragePolicy, err := valueLogRewriteCollectionRootStoragePolicy(idx.pager, collectionRoot)
-	if err != nil {
-		return fmt.Errorf("vlog-rewrite: inspect current collection root %q storage: %w", string(target.descriptorKey), err)
+	if target.storagePolicy == OrderedRootStorageDefault || target.inspectedRootID != collectionRoot {
+		currentStoragePolicy, err := valueLogRewriteCollectionRootStoragePolicy(idx.pager, collectionRoot)
+		if err != nil {
+			return fmt.Errorf("vlog-rewrite: inspect current collection root %q storage: %w", string(target.descriptorKey), err)
+		}
+		target.storagePolicy = currentStoragePolicy
+		target.inspectedRootID = collectionRoot
 	}
-	target.storagePolicy = currentStoragePolicy
 	rootOpts, err := db.orderedRootPublishOptionsForPolicy(target.storagePolicy)
 	if err != nil {
 		return err
@@ -3442,6 +3508,7 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	vlogRefDelta = nil
 	db.finalizeCommitPostWork(post)
 	target.rootID = newCollectionRoot
+	target.inspectedRootID = newCollectionRoot
 	target.systemRoot = newSystemRoot
 	db.clearLeafGenerationReachabilityCaches()
 	return nil
@@ -4566,14 +4633,11 @@ func valueLogRewriteCollectionRootUsesLeafLog(oldPager *pager.Pager, rootID uint
 	if rootID == 0 {
 		return false, nil
 	}
-	_, allLeafRefs, err := vacuumCollectLeafRefChildrenIfComplete(oldPager, rootID)
-	if err != nil {
-		return false, err
-	}
-	return allLeafRefs, nil
+	return treeUsesAllOuterLeafRefs(oldPager, rootID)
 }
 
 func valueLogRewriteCollectionRootStoragePolicy(oldPager *pager.Pager, rootID uint64) (OrderedRootStoragePolicy, error) {
+	runValueLogRewriteInspectRootStorageHook(rootID)
 	useLeafLog, err := valueLogRewriteCollectionRootUsesLeafLog(oldPager, rootID)
 	if err != nil {
 		return OrderedRootStorageDefault, err

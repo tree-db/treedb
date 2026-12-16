@@ -1059,6 +1059,17 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 				leafPackPassesRemaining = 0
 				break
 			}
+			if opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr) {
+				if len(stats.Phases) > 0 {
+					phase := &stats.Phases[len(stats.Phases)-1]
+					phase.Status = CompactStoragePhaseStatusDeferred
+					phase.Reason = packErr.Error()
+					phase.Skipped = true
+					phase.SkipReason = packErr.Error()
+				}
+				leafPackPassesRemaining = 0
+				break
+			}
 			return stats, packErr
 		}
 		stats.LeafGenerationPacks = append(stats.LeafGenerationPacks, pack)
@@ -1804,6 +1815,15 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 						phase.SkipReason = packErr.Error()
 					}
 					*leafPackPassesRemaining = 0
+				} else if opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr) {
+					if len(stats.Phases) > 0 {
+						phase := &stats.Phases[len(stats.Phases)-1]
+						phase.Status = CompactStoragePhaseStatusDeferred
+						phase.Reason = packErr.Error()
+						phase.Skipped = true
+						phase.SkipReason = packErr.Error()
+					}
+					*leafPackPassesRemaining = 0
 				} else {
 					return packErr
 				}
@@ -2043,7 +2063,10 @@ func compactStorageLeafPackSelectionErrorMeansNoDebt(err error) bool {
 	return errors.Is(err, errLeafGenerationPackSelectionThreshold)
 }
 
-const compactStorageLeafPackSkipRunCreated = "compact_storage_run_created"
+const (
+	compactStorageLeafPackSkipRunCreated = "compact_storage_run_created"
+	compactStorageLeafPackCopyAttempts   = 4
+)
 
 type compactStorageLeafPackPlanState struct {
 	key   treeReachabilityCacheKey
@@ -2207,6 +2230,8 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 	packOpts := leafGenerationPackFromPlanPackOptions(opts, selection.GenerationIDs)
 	packOpts.privateCOWOwner = owner
 	packOpts.skipLeafPageLogAdvance = true
+	packOpts.maxCopyAttempts = compactStorageLeafPackCopyAttempts
+	packOpts.shrinkBatchOnConflict = owner == nil
 	packStats, err := db.leafGenerationPackSelectedWithCarry(ctx, packOpts, selectedLeafGenerationPackPlan(selection), lockMaintenance, &carryResult)
 	if err != nil {
 		carry.invalidate()

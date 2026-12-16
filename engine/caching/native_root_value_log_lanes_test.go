@@ -26,7 +26,20 @@ func TestNativeRootValueLogAppendWidth(t *testing.T) {
 		physical int
 		logical  int
 		want     int
-	}{{1, 1, 1}, {2, 2, 2}, {2, 4, 4}, {4, 4, 4}, {6, 12, 8}, {16, 32, 16}, {64, 64, 16}} {
+	}{
+		{1, 1, 1},
+		{2, 2, 2},
+		{2, 4, 2},
+		{4, 4, 4},
+		{4, 8, 4},
+		{6, 12, 4},
+		{8, 16, 8},
+		{16, 32, 8},
+		{64, 64, 8},
+		{8, 2, 2},
+		{0, 4, 4},
+		{0, 16, 8},
+	} {
 		if got := nativeRootValueLogAppendWidth(tc.physical, tc.logical); got != tc.want {
 			t.Fatalf("nativeRootValueLogAppendWidth(%d, %d)=%d want %d", tc.physical, tc.logical, got, tc.want)
 		}

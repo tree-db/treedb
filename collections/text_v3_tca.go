@@ -17,9 +17,10 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 	"treedb.dev/internal/crc"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -170,7 +171,7 @@ func textV3MinLZCompressLevel(dst, src []byte, level int) ([]byte, error) {
 }
 
 func textV3MinLZCompress(dst, src []byte) ([]byte, error) {
-	return textV3MinLZCompressLevel(dst, src, minlz.LevelFastestSIMD)
+	return textV3MinLZCompressLevel(dst, src, valuelog.MinLZEncodeLevel(len(src)))
 }
 
 func textV3MinLZDecompress(dst, src []byte) ([]byte, error) {

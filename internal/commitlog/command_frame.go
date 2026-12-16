@@ -40,7 +40,7 @@ const (
 	rawKVBatchCompressMaxBytes            = 128 << 20
 	rawKVBatchCompressProbeMinBytes       = 256 << 10
 	rawKVBatchCompressProbeWindowBytes    = 32 << 10
-	rawKVBatchMinLZLevel                  = minlz.LevelFastestSIMD
+	commitLogMinLZSIMDMinBytes            = 64 << 10
 	rawKVBatchMinLZPoolCap                = 4
 	rawKVZeroBatchHeaderSize              = 2 + 4 + 4
 	rawKVOpHeaderSize                     = 1 + 4 + 4
@@ -2958,8 +2958,15 @@ func (p *minlzBlockEncoderPool) trim() {
 	}
 }
 
+func commitLogMinLZEncodeLevel(rawLen int) int {
+	if rawLen < commitLogMinLZSIMDMinBytes {
+		return minlz.LevelFastest
+	}
+	return minlz.LevelFastestSIMD
+}
+
 var (
-	rawKVBatchMinLZSIMDPool    = newMinLZBlockEncoderPool(rawKVBatchMinLZLevel, rawKVBatchMinLZPoolCap)
+	rawKVBatchMinLZSIMDPool    = newMinLZBlockEncoderPool(minlz.LevelFastestSIMD, rawKVBatchMinLZPoolCap)
 	rawKVBatchMinLZFastestPool = newMinLZBlockEncoderPool(minlz.LevelFastest, rawKVBatchMinLZPoolCap)
 )
 
@@ -2973,7 +2980,7 @@ func TrimRawKVBatchCompressPools() {
 
 func tryEncodeMinLZBlock(dst, src []byte, level int) []byte {
 	switch level {
-	case rawKVBatchMinLZLevel:
+	case minlz.LevelFastestSIMD:
 		enc := rawKVBatchMinLZSIMDPool.get()
 		comp := enc.TryEncode(dst, src)
 		rawKVBatchMinLZSIMDPool.put(enc)
@@ -3060,7 +3067,7 @@ func CompressRawKVBatchPayloadTo(dst, raw []byte) (out []byte, compressed bool) 
 			buf = make([]byte, needed)
 		}
 		compDst := buf[rawKVBatchCompressedHeaderSize:needed]
-		comp := tryEncodeMinLZBlock(compDst, raw, rawKVBatchMinLZLevel)
+		comp := tryEncodeMinLZBlock(compDst, raw, commitLogMinLZEncodeLevel(len(raw)))
 		if len(comp) == 0 {
 			return raw, false
 		}

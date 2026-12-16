@@ -296,6 +296,8 @@ type lateralOuterBinding struct {
 	err              error
 	validateOnly     bool
 	knownSelectScope bool
+	fields           map[string]map[string]bool
+	foldLocal        bool
 }
 
 func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, innerCols, localAliases map[string]bool) Expr {
@@ -307,7 +309,7 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 	var ok bool
 	if len(id.Parts) == 1 {
 		col := id.Parts[0]
-		if localAliases[col] || (innerCols != nil && innerCols[col]) {
+		if localAliases[col] || innerCols[col] || (b.foldLocal && (innerCols[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)])) {
 			return id
 		}
 		slot, subPath, ok = b.left.resolveIdent(id)
@@ -316,7 +318,7 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		if strings.EqualFold(root, "public") && len(id.Parts) >= 3 && !innerAliases["public"] && !b.left.rootAliases["public"] {
 			root = id.Parts[1]
 		}
-		if innerAliases[root] {
+		if innerAliases[root] || (b.foldLocal && innerAliases[id.PostgresPart(0)]) {
 			return id
 		}
 		slot, subPath, ok = b.left.resolveIdent(id)
@@ -334,15 +336,63 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 	return &LiteralExpr{Val: val}
 }
 
-func lateralHasInnerIdent(id *IdentExpr, aliases, columns, localAliases map[string]bool) bool {
+// Keep the columns for each qualifier separate. A field on another join
+// input does not make a reference through this qualifier valid.
+func (b *lateralOuterBinding) nestedFields(sub *SelectStmt, ctes map[string]*memTable) map[string]map[string]bool {
+	fields := make(map[string]map[string]bool)
+	for name, cols := range b.fields {
+		fields[name] = cols
+	}
+	add := func(ref TableRef) {
+		alias := ref.Alias
+		if alias == "" && ref.TableFunc != nil {
+			alias = strings.ToLower(ref.TableFunc.Name)
+		}
+		aliases := make(map[string]bool)
+		registerScopeSourceAlias(aliases, ref.Name, alias)
+		if len(aliases) == 0 {
+			return
+		}
+		cols, _ := collectTableRefColumns(ref, b.ec.mgr, ctes)
+		for name := range aliases {
+			fields[name] = cols
+		}
+	}
+	add(sub.From)
+	join := func(j *JoinClause) {
+		if j != nil {
+			add(TableRef{Name: j.Table, Alias: j.Alias, Subquery: j.Subquery, TableFunc: j.TableFunc, ColumnAliases: j.ColumnAliases})
+		}
+	}
+	join(sub.Join)
+	for _, j := range sub.ExtraJoins {
+		join(j)
+	}
+	return fields
+}
+
+func (b *lateralOuterBinding) hasInnerIdent(id *IdentExpr, aliases, columns, localAliases map[string]bool) bool {
 	if len(id.Parts) == 0 {
 		return false
 	}
 	root := id.Parts[0]
-	if len(id.Parts) >= 3 && (aliases[root+"."+id.Parts[1]] || (root == "public" && aliases[id.Parts[1]])) {
-		return true
+	if len(id.Parts) > 1 {
+		field := 1
+		if len(id.Parts) >= 3 && aliases[root+"."+id.Parts[1]] {
+			root += "." + id.Parts[1]
+			field = 2
+		} else if len(id.Parts) >= 3 && root == "public" && aliases[id.Parts[1]] {
+			root = id.Parts[1]
+			field = 2
+		} else if !aliases[root] && aliases[id.PostgresPart(0)] {
+			root = id.PostgresPart(0)
+		}
+		if aliases[root] {
+			cols := b.fields[root]
+			return cols == nil || cols[id.Parts[field]] || cols[id.PostgresPart(field)]
+		}
 	}
-	return columns[root] || localAliases[root] || (len(id.Parts) > 1 && aliases[root])
+	return columns[root] || localAliases[root] || columns[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)]
 }
 
 func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ctes map[string]*memTable) Expr {
@@ -363,8 +413,8 @@ func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ct
 	switch n := e.(type) {
 	case *IdentExpr:
 		resolved := b.substituteIdent(n, ia, ic, la)
-		if resolved == n && b.knownSelectScope && !lateralHasInnerIdent(n, ia, ic, la) {
-			b.err = fmt.Errorf("%w: unresolved column %q in populate record argument", ErrUnsupportedSQL, n.Path())
+		if resolved == n && b.knownSelectScope && !b.hasInnerIdent(n, ia, ic, la) {
+			b.err = pgTableFuncErr("42703", "column %q does not exist", n.Path())
 		}
 		return resolved
 	case *LiteralExpr, *ParamExpr:
@@ -531,6 +581,9 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 		return sub
 	}
 	var ia, ic map[string]bool
+	previousFold := b.foldLocal
+	b.foldLocal = previousFold || selectUsesPGPopulateRecord(sub)
+	defer func() { b.foldLocal = previousFold }()
 	if b.validateOnly {
 		// Inspect known nested scopes without running a subquery just to
 		// describe an empty join. Schemaless sources still bind at execution.
@@ -564,6 +617,11 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 			cp.With[i] = &cpCTE
 			advanceLocalCTESchema(effCTEs, cte, b.ec.mgr)
 		}
+	}
+	if b.validateOnly {
+		prev := b.fields
+		b.fields = b.nestedFields(sub, effCTEs)
+		defer func() { b.fields = prev }()
 	}
 	if sub.recursive != nil {
 		cpRec := *sub.recursive
@@ -717,6 +775,7 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 	return &memTable{
 		columns:       outCols,
 		populateCols:  joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+		recordSlots:   joinRecordIndexes(left, right),
 		hidden:        joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
 		asPGArrayCols: joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
 		asJSONBCols:   joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),

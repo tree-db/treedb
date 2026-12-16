@@ -100,12 +100,13 @@ func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
 	columns       []string
-	populateCols  []bool          // fields with PostgreSQL identifier folding
-	hidden        []bool          // optional per-column flag; hidden columns are omitted from SELECT *
-	asPGArrayCols []bool          // optional per-column flag; columns backed by SQL array types format in PG array text
-	asJSONBCols   []bool          // optional per-column flag; columns backed by JSONB expressions/columns
-	colIndex      map[string]int  // maps column names and alias.col names -> slot index
-	rootAliases   map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
+	populateCols  []bool               // fields with PostgreSQL identifier folding
+	recordSlots   map[recordColumn]int // source and field are distinct, even when either contains dots
+	hidden        []bool               // optional per-column flag; hidden columns are omitted from SELECT *
+	asPGArrayCols []bool               // optional per-column flag; columns backed by SQL array types format in PG array text
+	asJSONBCols   []bool               // optional per-column flag; columns backed by JSONB expressions/columns
+	colIndex      map[string]int       // maps column names and alias.col names -> slot index
+	rootAliases   map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
 	scalarTypes   []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
 	databaseName  string
@@ -130,11 +131,62 @@ func (t *memTable) isPopulateCol(slot int) bool {
 	return slot >= 0 && slot < len(t.populateCols) && t.populateCols[slot]
 }
 
+type recordColumn struct{ source, field string }
+
+// Only populated records need a component-aware index. Rebuild it on alias
+// changes and translate ordinals on joins, retaining prior join qualifiers.
+func (t *memTable) recordIndex(alias, table string) map[recordColumn]int {
+	if len(t.populateCols) == 0 {
+		return nil
+	}
+	idx := make(map[recordColumn]int)
+	for i, c := range t.columns {
+		if !t.isPopulateCol(i) {
+			continue
+		}
+		for _, source := range []string{"", alias, table} {
+			key := recordColumn{source, c}
+			if _, exists := idx[key]; !exists {
+				idx[key] = i
+			}
+		}
+	}
+	return idx
+}
+
+func joinRecordIndexes(left, right *memTable) map[recordColumn]int {
+	if len(left.recordSlots)+len(right.recordSlots) == 0 {
+		return nil
+	}
+	idx := make(map[recordColumn]int, len(left.recordSlots)+len(right.recordSlots))
+	for key, i := range left.recordSlots {
+		idx[key] = i
+	}
+	for key, i := range right.recordSlots {
+		if _, ok := idx[key]; !ok {
+			idx[key] = len(left.columns) + i
+		}
+	}
+	return idx
+}
+
 func (t *memTable) resolveIdent(id *IdentExpr) (int, string, bool) {
 	path := id.Path()
 	slot, subPath, ok := t.resolvePath(path)
 	if len(t.populateCols) == 0 || (ok && !t.isPopulateCol(slot)) {
 		return slot, subPath, ok
+	}
+	if len(t.recordSlots) > 0 && (len(id.Parts) == 1 || len(id.Parts) == 2) {
+		key := recordColumn{field: id.PostgresPart(len(id.Parts) - 1)}
+		if len(id.Parts) == 2 {
+			key.source = id.PostgresPart(0)
+		}
+		if i, found := t.recordSlots[key]; found {
+			return i, "", true
+		}
+		if ok && subPath == "" && t.isPopulateCol(slot) {
+			return -1, "", false
+		}
 	}
 	folded := id.postgresPath()
 	if path == folded {
@@ -278,6 +330,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 	return &memTable{
 		columns:       t.columns,
 		populateCols:  t.populateCols,
+		recordSlots:   t.recordIndex(alias, tableName),
 		hidden:        t.hidden,
 		asPGArrayCols: t.asPGArrayCols,
 		asJSONBCols:   t.asJSONBCols,
@@ -1497,6 +1550,15 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 		return ec.evalJSONTable(tf, alias, colAliases, outer)
 	}
 	if isPGTableFunc(tf.Name) {
+		if tf.IsPGPopulateRecord() {
+			// A scalar subquery can turn an unresolved name into a NULL before
+			// ordinary argument validation runs. Bind known scopes without executing.
+			binding := lateralOuterBinding{ec: ec, scope: outer, validateOnly: true}
+			binding.rewriteTableFunc(tf, nil, nil, ec.ctes)
+			if binding.err != nil {
+				return nil, binding.err
+			}
+		}
 		return ec.evalPGTableFunc(tf, alias, colAliases, outer)
 	}
 	if tf.Name != "GENERATE_SERIES" {
@@ -2003,6 +2065,7 @@ func (ec *extendedExecCtx) execMemJoin(
 		return &memTable{
 			columns:       outCols,
 			populateCols:  joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+			recordSlots:   joinRecordIndexes(left, right),
 			hidden:        joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
 			asPGArrayCols: joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
 			asJSONBCols:   joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
@@ -5117,6 +5180,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 			if src.isPopulateCol(slot) {
 				markAsPGArrayCol(&grpTbl.populateCols, i)
+			}
+			if src.isJSONB(slot) {
+				markAsPGArrayCol(&grpTbl.asJSONBCols, i)
 			}
 		} else {
 			setMemScalarType(&grpTbl.scalarTypes, i, arrayToStringProjectedType(key.expr))

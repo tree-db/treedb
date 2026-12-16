@@ -623,12 +623,14 @@ func (p *parser) parseWithSelectNoSetOp() (*SelectStmt, bool, error) {
 		}
 		seen[name] = struct{}{}
 		cte := &CTEDef{Name: name}
+		var quotedColumns []bool
 		if p.cur.Kind == TokLParen {
 			p.advance()
 			if p.cur.Kind == TokRParen {
 				return nil, false, fmt.Errorf("%w: CTE %q column list cannot be empty", ErrSyntax, name)
 			}
 			for {
+				quotedColumns = append(quotedColumns, p.cur.Kind == TokQuotedIdent)
 				colName, err := p.expectIdent()
 				if err != nil {
 					return nil, false, err
@@ -663,6 +665,13 @@ func (p *parser) parseWithSelectNoSetOp() (*SelectStmt, bool, error) {
 		}
 		if p.isIdentWord("SEARCH") || p.isIdentWord("CYCLE") {
 			return nil, false, fmt.Errorf("%w: WITH RECURSIVE SEARCH/CYCLE clauses are not supported", ErrUnsupportedSQL)
+		}
+		if len(cte.Columns) > 0 && selectUsesPGPopulateRecord(sub) {
+			for i, quoted := range quotedColumns {
+				if !quoted {
+					cte.Columns[i] = strings.ToLower(cte.Columns[i])
+				}
+			}
 		}
 		cte.Query = sub
 		ctes = append(ctes, cte)
@@ -1019,14 +1028,25 @@ func (p *parser) unnestIsTableFunc() bool {
 	return true
 }
 
-func (p *parser) parseOptionalColumnAliases() ([]string, error) {
+// Preserve quoted spelling before discarding the token. Ordinary document
+// queries retain their case-sensitive source aliases.
+func (p *parser) parseSourceAlias(sub *SelectStmt) (string, error) {
+	quoted := p.cur.Kind == TokQuotedIdent
+	name, err := p.expectIdent()
+	if !quoted && selectUsesPGPopulateRecord(sub) {
+		name = strings.ToLower(name)
+	}
+	return name, err
+}
+
+func (p *parser) parseOptionalColumnAliases(sub *SelectStmt) ([]string, error) {
 	if p.cur.Kind != TokLParen {
 		return nil, nil
 	}
 	p.advance()
 	var cols []string
 	for {
-		col, err := p.expectIdent()
+		col, err := p.parseSourceAlias(sub)
 		if err != nil {
 			return nil, err
 		}
@@ -1080,26 +1100,26 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 		j.ColumnAliases = cols
 	} else if p.cur.Kind == TokAs {
 		p.advance()
-		a, err := p.expectIdent()
+		a, err := p.parseSourceAlias(j.Subquery)
 		if err != nil {
 			return nil, err
 		}
 		j.Alias = a
 		if j.Subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(j.Subquery)
 			if err != nil {
 				return nil, err
 			}
 			j.ColumnAliases = cols
 		}
 	} else if p.isBareAlias() {
-		a, err := p.expectIdent()
+		a, err := p.parseSourceAlias(j.Subquery)
 		if err != nil {
 			return nil, err
 		}
 		j.Alias = a
 		if j.Subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(j.Subquery)
 			if err != nil {
 				return nil, err
 			}
@@ -1221,26 +1241,26 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			stmt.From.ColumnAliases = cols
 		} else if p.cur.Kind == TokAs {
 			p.advance()
-			alias, err := p.expectIdent()
+			alias, err := p.parseSourceAlias(stmt.From.Subquery)
 			if err != nil {
 				return nil, err
 			}
 			stmt.From.Alias = alias
 			if stmt.From.Subquery != nil {
-				cols, err := p.parseOptionalColumnAliases()
+				cols, err := p.parseOptionalColumnAliases(stmt.From.Subquery)
 				if err != nil {
 					return nil, err
 				}
 				stmt.From.ColumnAliases = cols
 			}
 		} else if p.isBareAlias() {
-			alias, err := p.expectIdent()
+			alias, err := p.parseSourceAlias(stmt.From.Subquery)
 			if err != nil {
 				return nil, err
 			}
 			stmt.From.Alias = alias
 			if stmt.From.Subquery != nil {
-				cols, err := p.parseOptionalColumnAliases()
+				cols, err := p.parseOptionalColumnAliases(stmt.From.Subquery)
 				if err != nil {
 					return nil, err
 				}
@@ -1698,26 +1718,26 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		colAliases = cols
 	} else if p.cur.Kind == TokAs {
 		p.advance()
-		a, err := p.expectIdent()
+		a, err := p.parseSourceAlias(subquery)
 		if err != nil {
 			return nil, err
 		}
 		alias = a
 		if subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(subquery)
 			if err != nil {
 				return nil, err
 			}
 			colAliases = cols
 		}
 	} else if p.isBareAlias() {
-		a, err := p.expectIdent()
+		a, err := p.parseSourceAlias(subquery)
 		if err != nil {
 			return nil, err
 		}
 		alias = a
 		if subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(subquery)
 			if err != nil {
 				return nil, err
 			}
@@ -2073,26 +2093,26 @@ func (p *parser) parseDMLTableSourceList() (*TableRef, []*JoinClause, error) {
 		sel.From.ColumnAliases = cols
 	} else if p.cur.Kind == TokAs {
 		p.advance()
-		alias, err := p.expectIdent()
+		alias, err := p.parseSourceAlias(sel.From.Subquery)
 		if err != nil {
 			return nil, nil, err
 		}
 		sel.From.Alias = alias
 		if sel.From.Subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(sel.From.Subquery)
 			if err != nil {
 				return nil, nil, err
 			}
 			sel.From.ColumnAliases = cols
 		}
 	} else if p.isBareAlias() {
-		alias, err := p.expectIdent()
+		alias, err := p.parseSourceAlias(sel.From.Subquery)
 		if err != nil {
 			return nil, nil, err
 		}
 		sel.From.Alias = alias
 		if sel.From.Subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(sel.From.Subquery)
 			if err != nil {
 				return nil, nil, err
 			}

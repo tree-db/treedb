@@ -80,6 +80,7 @@ func TestPGPopulateRecord(t *testing.T) {
 		{`SELECT * FROM json_populate_record(NULL::populate_shape, '{')`, "22P02"},
 		{`SELECT * FROM jsonb_populate_record(NULL::populate_shape, '{"n":"no"}')`, "22P02"},
 		{`SELECT * FROM jsonb_populate_record(NULL::populate_shape, '{"n":2147483648}')`, "22003"},
+		{`SELECT * FROM populate_empty s CROSS JOIN LATERAL jsonb_populate_record(NULL::populate_shape, CASE WHEN s.id = 1 THEN (SELECT missing_col) ELSE '{}' END) r`, "42703"},
 		{`SELECT * FROM json_populate_record(NULL::missing_type, '{}')`, "42704"},
 		{`SELECT * FROM json_populate_record(NULL::missing_type[], '{}')`, "42704"},
 		{`SELECT * FROM json_populate_record(NULL::missing_type(4), '{}')`, "42704"},
@@ -106,7 +107,6 @@ func TestPGPopulateRecord(t *testing.T) {
 		`SELECT * FROM populate_src s CROSS JOIN jsonb_populate_record(NULL::populate_shape, s.doc) r`,
 		`SELECT * FROM populate_src s CROSS JOIN LATERAL jsonb_populate_record(NULL::populate_shape, missing.doc) r`,
 		`SELECT * FROM populate_empty s CROSS JOIN LATERAL jsonb_populate_record(ROW(s.id,missing.n,NULL)::populate_shape, s.doc) r`,
-		`SELECT * FROM populate_empty s CROSS JOIN LATERAL jsonb_populate_record(NULL::populate_shape, CASE WHEN s.id = 1 THEN (SELECT missing_col) ELSE '{}' END) r`,
 	} {
 		pgTableFuncsW6AssertUnsupported(t, db, q)
 	}

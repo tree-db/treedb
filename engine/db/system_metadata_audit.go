@@ -8,9 +8,9 @@ import (
 	"os"
 	"slices"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -577,7 +577,9 @@ func (db *DB) SystemMetadataAudit(ctx context.Context, opts SystemMetadataAuditO
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
-	db.maintenanceMu.Lock()
+	if err := db.lockMaintenanceContext(ctx); err != nil {
+		return report, err
+	}
 	defer db.maintenanceMu.Unlock()
 
 	plan, err := db.buildSystemMetadataAuditPlanWithMaintenanceLockHeld(ctx, opts, false)

@@ -7,10 +7,10 @@ import (
 	"os"
 	"path/filepath"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 type LeafGenerationGCOptions struct {
@@ -41,6 +41,13 @@ type LeafGenerationGCOptions struct {
 	// CompactStorage enables it so dead sealed generations pinned only by idle
 	// worker lanes can be reclaimed without allocating empty replacement files.
 	DetachSealedCurrentWriters bool
+
+	// maxStaleRetries allows internal maintenance callers (such as
+	// CompactStorage) to retry destructive leaf-generation GC from a fresh
+	// RecoverableRootSet capture when a concurrent foreground write advances
+	// CommitSeq during the unlocked internal-page scan. Zero preserves single-
+	// attempt semantics for direct LeafGenerationGC callers.
+	maxStaleRetries int
 }
 
 type LeafGenerationGCStats struct {
@@ -157,7 +164,9 @@ func (db *DB) leafGenerationGCWithOwner(ctx context.Context, opts LeafGeneration
 		ctx = context.Background()
 	}
 
-	db.maintenanceMu.Lock()
+	if err := db.lockMaintenanceContext(ctx); err != nil {
+		return LeafGenerationGCStats{}, err
+	}
 	defer db.maintenanceMu.Unlock()
 
 	outcome, err := db.leafGenerationGCWithOutcome(ctx, opts, false)
@@ -224,7 +233,9 @@ func (db *DB) leafGenerationGCWithOutcome(ctx context.Context, opts LeafGenerati
 	}
 
 	if lockMaintenance {
-		db.maintenanceMu.Lock()
+		if err := db.lockMaintenanceContext(ctx); err != nil {
+			return outcome, err
+		}
 		defer db.maintenanceMu.Unlock()
 	}
 	if !opts.DryRun {
@@ -236,28 +247,61 @@ func (db *DB) leafGenerationGCWithOutcome(ctx context.Context, opts LeafGenerati
 	attempts := 1
 	if opts.DryRun {
 		attempts++
+	} else if opts.maxStaleRetries > 0 {
+		attempts += opts.maxStaleRetries
 	}
 	for attempt := 0; attempt < attempts; attempt++ {
 		outcome, stale, err := db.leafGenerationGCAttempt(ctx, opts)
 		if err != nil {
+			if !opts.DryRun && opts.maxStaleRetries > 0 && compactStorageOnlyStaleRootError(err) && attempt+1 < attempts {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return leafGenerationGCAttemptOutcome{}, ctxErr
+				}
+				continue
+			}
 			return outcome, err
 		}
 		if !stale {
-			if err := db.gcLeafManifestRevisions(ctx, opts, &outcome.stats); err != nil {
+			revAttempts := 1
+			if !opts.DryRun && opts.maxStaleRetries > 0 {
+				revAttempts += opts.maxStaleRetries
+			}
+			var revErr error
+			for revAttempt := 0; revAttempt < revAttempts; revAttempt++ {
+				revErr = db.gcLeafManifestRevisions(ctx, opts, &outcome.stats)
+				if revErr == nil {
+					return outcome, nil
+				}
 				// Inspection has the same bounded stale-authority retry contract
 				// in both phases. Apply failures remain errors, never deletion permission.
-				if !opts.DryRun || !errors.Is(err, ErrRecoverableRootSetStale) {
-					return outcome, err
+				if !compactStorageOnlyStaleRootError(revErr) {
+					return outcome, revErr
 				}
-			} else {
-				return outcome, nil
+				if opts.DryRun {
+					break
+				}
+				if revAttempt+1 < revAttempts {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return outcome, ctxErr
+					}
+					continue
+				}
+				return outcome, revErr
 			}
+			if !opts.DryRun {
+				return outcome, revErr
+			}
+		} else if !opts.DryRun && opts.maxStaleRetries == 0 {
+			return outcome, ErrRecoverableRootSetStale
 		}
 		if err := ctx.Err(); err != nil {
 			return leafGenerationGCAttemptOutcome{}, err
 		}
 	}
-	return leafGenerationGCAttemptOutcome{}, ErrLeafGenerationGCStaleScan
+	if opts.DryRun {
+		return leafGenerationGCAttemptOutcome{}, ErrLeafGenerationGCStaleScan
+	}
+	return leafGenerationGCAttemptOutcome{}, ErrRecoverableRootSetStale
 }
 
 func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGCOptions) (leafGenerationGCAttemptOutcome, bool, error) {
@@ -318,20 +362,28 @@ func (db *DB) leafGenerationGCAttempt(ctx context.Context, opts LeafGenerationGC
 	}
 	if !ok {
 		_ = snap.Close()
-		return outcome, opts.DryRun, nil
+		return outcome, opts.DryRun || opts.maxStaleRetries > 0, nil
+	}
+	if recoverableRoots != nil && recoverableRoots.visible.CommitSeq != basis.commitSeq {
+		_ = snap.Close()
+		return outcome, true, nil
 	}
 
-	liveGenerations, err := collectLiveLeafGenerationIDs(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs)
+	liveGenerations, liveFileIDs, err := collectLiveLeafGenerationIDsAndFiles(ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs)
 	if err != nil {
 		_ = snap.Close()
 		return outcome, false, err
 	}
 	var recoverableLive map[uint64]struct{}
 	if recoverableRoots != nil {
-		recoverableLive, err = db.collectRecoverableLeafGenerationIDs(ctx, recoverableRoots, snap.state.LeafGenerations, opts.MaintenanceLimits)
+		if len(opts.ProtectedRootIDs) == 0 && len(opts.ProtectedSystemRootIDs) == 0 && recoverableRootsMatchSnapshotVisible(recoverableRoots, snap.state) {
+			recoverableLive, err = recoverableRoots.leafGenerationIDsForFiles(liveFileIDs, snap.state.LeafGenerations)
+		} else {
+			recoverableLive, err = db.collectRecoverableLeafGenerationIDs(ctx, recoverableRoots, snap.state.LeafGenerations, opts.MaintenanceLimits)
+		}
 		if err != nil {
 			_ = snap.Close()
-			if opts.DryRun && errors.Is(err, ErrRecoverableRootSetStale) {
+			if (opts.DryRun || opts.maxStaleRetries > 0) && compactStorageOnlyStaleRootError(err) {
 				return outcome, true, nil
 			}
 			return outcome, false, err
@@ -591,7 +643,7 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 
 	manifest, ok := db.leafGenerationGCValidatedManifestClone(basis)
 	if !ok {
-		return outcome, nil
+		return outcome, ErrRecoverableRootSetStale
 	}
 	currentLeafLogRawFileIDs, err := db.currentLeafPageLogRawFileIDSet()
 	if err != nil {
@@ -1009,25 +1061,71 @@ func leafGenerationActiveFileRefCounts(manifest *leafGenerationManifest) map[uin
 	return counts
 }
 
+func recoverableRootsMatchSnapshotVisible(roots *RecoverableRootSet, state *DBState) bool {
+	if roots == nil || state == nil {
+		return false
+	}
+	captured := roots.Roots()
+	if len(captured) == 0 {
+		return false
+	}
+	for _, root := range captured {
+		if root.UserRootPageID != state.RootPageID || root.SystemRootPageID != state.SystemRootPageID {
+			return false
+		}
+	}
+	return true
+}
+
 func collectLiveLeafGenerationIDs(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64) (map[uint64]struct{}, error) {
+	live, _, err := collectLiveLeafGenerationIDsAndFiles(ctx, snap, protectedRootIDs, protectedSystemRootIDs)
+	return live, err
+}
+
+func collectLiveLeafGenerationIDsAndFiles(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64) (map[uint64]struct{}, map[uint32]struct{}, error) {
 	live := make(map[uint64]struct{})
-	if snap == nil || snap.db == nil {
-		return live, nil
+	if snap == nil || snap.db == nil || snap.state == nil || snap.state.LeafGenerations == nil || snap.idx == nil || snap.idx.pager == nil {
+		return live, nil, nil
 	}
-	// GC deletion must not trust cached subtree/live reachability. A stale cache
-	// can turn a live generation into a deletion candidate, while a fresh scan is
-	// maintenance-only work outside the write/read happy path.
-	scan, err := snap.db.leafGenerationLiveStatsForSnapshotUncachedWithProtectedRoots(ctx, snap, protectedRootIDs, protectedSystemRootIDs)
+	// GC deletion must not trust cached subtree/live reachability. Walk only
+	// internal index pages (zero leaf_vlog reads/decryptions) so the unlocked
+	// scan window stays tiny even on multi-GB encrypted databases.
+	runLeafGenerationLiveScanHook()
+	scan, err := snap.db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+		Collectors:              maintenanceReachabilityLeafFileIDs,
+		ProtectedRootIDs:        protectedRootIDs,
+		ProtectedSystemRootIDs:  protectedSystemRootIDs,
+		DisableLeafSubtreeCache: true,
+	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	for generationID, totals := range scan.Generations {
-		if generationID == 0 || (totals.LiveBytes <= 0 && totals.LivePages <= 0) {
+	view := snap.state.LeafGenerations
+	for fileID := range scan.leafFileIDs {
+		if fileID == 0 {
 			continue
 		}
-		live[generationID] = struct{}{}
+		matched := false
+		if genID, ok := view.FileToGeneration[fileID]; ok && genID != 0 {
+			live[genID] = struct{}{}
+			matched = true
+		}
+		if view.sourceManifest != nil {
+			for _, gen := range view.sourceManifest.Generations {
+				for _, fid := range gen.FileIDs {
+					if fid == fileID {
+						live[gen.GenerationID] = struct{}{}
+						matched = true
+						break
+					}
+				}
+			}
+		}
+		if !matched {
+			return nil, nil, fmt.Errorf("leaf generation gc: missing generation for live leaf file %d", fileID)
+		}
 	}
-	return live, nil
+	return live, scan.leafFileIDs, nil
 }
 
 func (db *DB) leafGenerationFilePaths(manifest *leafGenerationManifest) map[uint32]string {

@@ -353,7 +353,9 @@ func (db *DB) LeafGenerationPack(ctx context.Context, opts LeafGenerationPackOpt
 	stats.GenerationsRequested = len(opts.GenerationIDs)
 	opts = normalizeLeafGenerationPackOptions(opts)
 
-	db.maintenanceMu.Lock()
+	if err := db.lockMaintenanceContext(ctx); err != nil {
+		return stats, err
+	}
 	defer db.maintenanceMu.Unlock()
 	if err := db.CheckStorageMaintenanceReady(); err != nil {
 		return stats, err
@@ -401,7 +403,9 @@ func (db *DB) leafGenerationPackSelectedWithCarry(ctx context.Context, opts Leaf
 	opts = normalizeLeafGenerationPackOptions(opts)
 
 	if lockMaintenance {
-		db.maintenanceMu.Lock()
+		if err := db.lockMaintenanceContext(ctx); err != nil {
+			return stats, err
+		}
 		defer db.maintenanceMu.Unlock()
 	}
 	if err := db.CheckStorageMaintenanceReady(); err != nil {

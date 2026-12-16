@@ -87,7 +87,9 @@ func (db *DB) systemMetadataGC(ctx context.Context, opts SystemMetadataGCOptions
 			err  error
 		)
 		if lockMaintenance {
-			db.maintenanceMu.Lock()
+			if err := db.lockMaintenanceContext(ctx); err != nil {
+				return stats, err
+			}
 		}
 		if !opts.DryRun {
 			err = db.CheckStorageMaintenanceReady()

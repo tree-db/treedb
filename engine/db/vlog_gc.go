@@ -167,7 +167,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		if hook := db.testStorageMaintenanceBeforeLockHook; hook != nil {
 			hook("value-log-gc")
 		}
-		db.maintenanceMu.Lock()
+		if err := db.lockMaintenanceContext(ctx); err != nil {
+			return stats, err
+		}
 		defer db.maintenanceMu.Unlock()
 	}
 	if !opts.DryRun {

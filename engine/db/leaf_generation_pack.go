@@ -48,7 +48,10 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 			blockCompression: true,
 			codec:            valuelog.BlockCodecMinLZ,
 			zstdLevel:        compresspolicy.ZSTDLevelFastest,
-			allowDict:        false,
+			// Keep base.allowDict: KeepMinLZ only rejects no-dict ZSTD vs MinLZ;
+			// an admitted (or legacy pinned) outer_leaf dictionary is already
+			// holdout-checked against BestNoDictBytes = min(MinLZ, ZSTD).
+			allowDict: base.allowDict,
 		}
 	case compresspolicy.PromotionEmitRaw:
 		return leafPackEncodingProfile{
@@ -542,6 +545,10 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		}
 		if heterogeneous {
 			sourceLeafProfiles = profiles
+			// Preserve baseLeafProfile as the fallback default for unprobed
+			// files and systemZipper updates so an EmitRaw/KeepMinLZ source
+			// never overrides unrelated fallback writes.
+			defaultLeafProfile = baseLeafProfile
 		} else if firstSet {
 			defaultLeafProfile = firstProfile
 		}

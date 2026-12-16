@@ -261,6 +261,9 @@ func (c *leafRefRewriteCtx) leafProfileForFile(fileID uint32) leafPackEncodingPr
 	if c == nil {
 		return leafPackEncodingProfile{}
 	}
+	if fileID != 0 {
+		fileID = page.ValueLogFileID(fileID)
+	}
 	if prof, ok := c.sourceLeafProfileByFile[fileID]; ok {
 		return prof
 	}
@@ -292,9 +295,9 @@ func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k i
 	}
 	ranges := make([]leafPackFrameRange, 0, (len(ptrs)+k-1)/k+len(c.sourceLeafProfileByFile))
 	for start := 0; start < len(ptrs); {
-		prof := c.leafProfileForFile(ptrs[start].FileID)
+		prof := c.leafProfileForFile(ptrs[start].ValueLogFileID())
 		end := start + 1
-		for end < len(ptrs) && end-start < k && c.leafProfileForFile(ptrs[end].FileID) == prof {
+		for end < len(ptrs) && end-start < k && c.leafProfileForFile(ptrs[end].ValueLogFileID()) == prof {
 			end++
 		}
 		ranges = append(ranges, leafPackFrameRange{
@@ -811,7 +814,7 @@ func (c *leafRefRewriteCtx) rewriteLeafRef(ptr page.LeafLogPtr) (page.ChildRef, 
 	}
 	var leafLogPtr page.LeafLogPtr
 	if c.hasPerSourceLeafProfiles() {
-		prof := c.leafProfileForFile(ptr.FileID)
+		prof := c.leafProfileForFile(ptr.ValueLogFileID())
 		c.writer.setRuntimeLeafEncodingProfile(prof)
 		leafLogPtr, err = c.appendLeafPageWithDictControl(leafPage, !prof.allowDict)
 		c.writer.setRuntimeLeafEncodingProfile(c.defaultLeafProfile)

@@ -979,160 +979,400 @@ func TestSegmentProbe_ZeroSampleCachePreservesProbedFalse(t *testing.T) {
 }
 
 func TestSegmentProbe_LeafGenerationPackHeterogeneousSourcesPerFileVerdict(t *testing.T) {
-	requireLeafGenerationPackPromotionSupport(t)
-	dir := t.TempDir()
-	d, err := Open(Options{
-		Dir:                        dir,
-		Durability:                 DurabilityWALOffRelaxed,
-		DisableBackgroundPrune:     true,
-		IndexOuterLeavesInValueLog: true,
-		LeafPrefixCompression:      true,
-		IndexColumnarLeaves:        true,
-		IndexPackedValuePtr:        true,
-		ValueLog: ValueLogOptions{
-			CompressionGoal:  CompressionGoalBalanced,
-			PointerThreshold: 512,
-			Generational: ValueLogGenerationalOptions{
-				Policy: ValueLogGenerationHotWarmCold,
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
-	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
-	leafLog.setLeafBlockCompression(true)
-	leafLog.leafBlockCodec = valuelog.BlockCodecMinLZ
-	d.SetLeafPageLog(leafLog)
-	defer func() {
-		_ = leafLog.Close()
-		_ = d.Close()
-	}()
+	t.Run("buildLeafPackFrameRanges_splits_real_LeafLogPtr_profiles", func(t *testing.T) {
+		rawFile1, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 1)
+		if err != nil {
+			t.Fatalf("EncodeFileID(1): %v", err)
+		}
+		rawFile2, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 2)
+		if err != nil {
+			t.Fatalf("EncodeFileID(2): %v", err)
+		}
+		vFile1 := page.ValueLogFileID(rawFile1)
+		vFile2 := page.ValueLogFileID(rawFile2)
 
-	expected := make(map[string][]byte)
-	writeBatch := func(prefix string, count int, valFn func(int) []byte) {
-		b := d.NewBatch()
-		for i := 0; i < count; i++ {
-			k := fmt.Sprintf("%s-%05d", prefix, i)
-			v := valFn(i)
-			expected[k] = v
-			if err := b.Set([]byte(k), v); err != nil {
+		makeLeafPtr := func(vFileID uint32, off uint64) page.LeafLogPtr {
+			lp, err := page.LeafLogPtrFromValuePtr(page.ValuePtr{
+				FileID: vFileID,
+				Offset: off,
+				Length: page.ValuePtrMarkGrouped(128, 0),
+			})
+			if err != nil {
+				t.Fatalf("LeafLogPtrFromValuePtr: %v", err)
+			}
+			// Confirm LeafLogPtr.FileID stores raw ID (bit 31 cleared), while
+			// ValueLogFileID() restores bit 31.
+			if page.IsValueLogFileID(lp.FileID) {
+				t.Fatalf("expected LeafLogPtr.FileID to hold raw ID, got 0x%x", lp.FileID)
+			}
+			if lp.ValueLogFileID() != vFileID {
+				t.Fatalf("LeafLogPtr.ValueLogFileID()=0x%x, want 0x%x", lp.ValueLogFileID(), vFileID)
+			}
+			return lp
+		}
+
+		profZSTD := leafPackEncodingProfile{
+			blockCompression: true,
+			codec:            valuelog.BlockCodecZSTD,
+			zstdLevel:        compresspolicy.ZSTDLevelDefault,
+			allowDict:        true,
+		}
+		profMinLZ := leafPackEncodingProfile{
+			blockCompression: true,
+			codec:            valuelog.BlockCodecMinLZ,
+			zstdLevel:        compresspolicy.ZSTDLevelFastest,
+			allowDict:        false,
+		}
+		profDefault := leafPackEncodingProfile{
+			blockCompression: false,
+			codec:            valuelog.BlockCodecNone,
+		}
+		ctx := &leafRefRewriteCtx{
+			sourceLeafProfileByFile: map[uint32]leafPackEncodingProfile{
+				vFile1: profZSTD,
+				vFile2: profMinLZ,
+			},
+			defaultLeafProfile: profDefault,
+		}
+		ptrs := []page.LeafLogPtr{
+			makeLeafPtr(vFile1, 4),
+			makeLeafPtr(vFile1, 200),
+			makeLeafPtr(vFile2, 4),
+			makeLeafPtr(vFile2, 200),
+			makeLeafPtr(vFile1, 400),
+		}
+		ranges := ctx.buildLeafPackFrameRanges(ptrs, 8)
+		if len(ranges) != 3 {
+			t.Fatalf("expected 3 split ranges across ZSTD/MinLZ/ZSTD, got %d: %+v", len(ranges), ranges)
+		}
+		if ranges[0].start != 0 || ranges[0].end != 2 || ranges[0].profile != profZSTD {
+			t.Fatalf("range[0] = %+v, want [0:2] ZSTD", ranges[0])
+		}
+		if ranges[1].start != 2 || ranges[1].end != 4 || ranges[1].profile != profMinLZ {
+			t.Fatalf("range[1] = %+v, want [2:4] MinLZ", ranges[1])
+		}
+		if ranges[2].start != 4 || ranges[2].end != 5 || ranges[2].profile != profZSTD {
+			t.Fatalf("range[2] = %+v, want [4:5] ZSTD", ranges[2])
+		}
+		// Defense-in-depth: leafProfileForFile must resolve both raw and marked file IDs.
+		if got := ctx.leafProfileForFile(rawFile2); got != profMinLZ {
+			t.Fatalf("leafProfileForFile(rawFile2) = %+v, want %+v", got, profMinLZ)
+		}
+		if got := ctx.leafProfileForFile(vFile2); got != profMinLZ {
+			t.Fatalf("leafProfileForFile(vFile2) = %+v, want %+v", got, profMinLZ)
+		}
+	})
+
+	t.Run("upgrade_and_keep_minlz_both_preserved", func(t *testing.T) {
+		requireLeafGenerationPackPromotionSupport(t)
+		dir := t.TempDir()
+		d, err := Open(Options{
+			Dir:                        dir,
+			Durability:                 DurabilityWALOffRelaxed,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: true,
+			LeafPrefixCompression:      true,
+			IndexColumnarLeaves:        true,
+			IndexPackedValuePtr:        true,
+			ValueLog: ValueLogOptions{
+				CompressionGoal:  CompressionGoalBalanced,
+				PointerThreshold: 512,
+				Generational: ValueLogGenerationConfig{
+					Policy: ValueLogGenerationHotWarmCold,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+		leafLog.setLeafBlockCompression(true)
+		leafLog.leafBlockCodec = valuelog.BlockCodecMinLZ
+		d.SetLeafPageLog(leafLog)
+		defer func() {
+			_ = leafLog.Close()
+			_ = d.Close()
+		}()
+
+		expected := make(map[string][]byte)
+		writeBatch := func(prefix string, count int, valFn func(int) []byte) {
+			b := d.NewBatch()
+			for i := 0; i < count; i++ {
+				k := fmt.Sprintf("%s-%05d", prefix, i)
+				v := valFn(i)
+				expected[k] = v
+				if err := b.Set([]byte(k), v); err != nil {
+					_ = b.Close()
+					t.Fatalf("Set(%s): %v", k, err)
+				}
+			}
+			if err := b.WriteSync(); err != nil {
 				_ = b.Close()
-				t.Fatalf("Set(%s): %v", k, err)
+				t.Fatalf("WriteSync(%s): %v", prefix, err)
+			}
+			_ = b.Close()
+		}
+
+		// Generation 1: structured varied JSON inline in outer leaf pages
+		// -> PromotionUpgrade (ZSTD@Default beats MinLZ > 10%).
+		writeBatch("a-comp", 1000, func(i int) []byte {
+			return makeVariedJSONPayload(i, 240)
+		})
+		_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+		rawFileID1 := page.ValueLogSegmentID(fileID1)
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf(1): %v", err)
+		}
+
+		// Generation 2: repeated 120B random chunks (240B value = 2x identical
+		// random 120B block). MinLZ compresses strongly (~50% via LZ77 copy)
+		// while ZSTD@Default cannot beat MinLZ by the 10% warm balanced margin
+		// because the unique literal bytes are high-entropy -> PromotionKeepMinLZ!
+		rng := rand.New(rand.NewSource(6262))
+		writeBatch("m-pareto", 800, func(i int) []byte {
+			half := make([]byte, 120)
+			_, _ = rng.Read(half)
+			v := make([]byte, 240)
+			copy(v[:120], half)
+			copy(v[120:], half)
+			return v
+		})
+		_, fileID2 := currentLeafSegmentOrFatal(t, leafLog)
+		rawFileID2 := page.ValueLogSegmentID(fileID2)
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf(2): %v", err)
+		}
+
+		// Generation 3 (writable tail) so Generations 1 and 2 are both sealed.
+		writeBatch("z-tail", 128, func(i int) []byte {
+			return makeVariedJSONPayload(5000+i, 240)
+		})
+		if err := d.valueLogManager.Refresh(); err != nil {
+			t.Fatalf("Refresh: %v", err)
+		}
+
+		manifest := loadLeafGenerationManifestOrFatal(t, dir)
+		gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
+		gen2 := findLeafGenerationByFileID(t, manifest, rawFileID2)
+
+		set := d.valueLogManager.CurrentSetNoRefresh()
+		warmIntent := d.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite)
+		dec1, probed1, err := d.evaluateLeafGenerationPromotion(context.Background(), set, gen1.FileIDs, warmIntent)
+		if err != nil {
+			d.valueLogManager.Release(set)
+			t.Fatalf("evaluateLeafGenerationPromotion(gen1): %v", err)
+		}
+		dec2, probed2, err := d.evaluateLeafGenerationPromotion(context.Background(), set, gen2.FileIDs, warmIntent)
+		d.valueLogManager.Release(set)
+		if err != nil {
+			t.Fatalf("evaluateLeafGenerationPromotion(gen2): %v", err)
+		}
+		if !probed1 || dec1.Action != compresspolicy.PromotionUpgrade {
+			t.Fatalf("expected gen1 (compressible JSON) to warrant PromotionUpgrade, got (%+v, probed=%v)", dec1, probed1)
+		}
+		if !probed2 || dec2.Action != compresspolicy.PromotionKeepMinLZ {
+			t.Fatalf("expected gen2 (repeated high-entropy chunks) to warrant PromotionKeepMinLZ, got (%+v, probed=%v)", dec2, probed2)
+		}
+
+		// Pack BOTH heterogeneous generations together at TierGen1WarmRewrite.
+		// FramePreparer never auto-falls back from ZSTD to MinLZ, so observing
+		// BOTH zstdFrames > 0 AND minlzFrames > 0 strictly proves per-source
+		// routing fired!
+		packStats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+			GenerationIDs:   []uint64{gen1.GenerationID, gen2.GenerationID},
+			Force:           true,
+			Sync:            true,
+			LeafFrameK:      8,
+			compressionTier: compresspolicy.TierGen1WarmRewrite,
+		})
+		if err != nil {
+			t.Fatalf("LeafGenerationPack: %v", err)
+		}
+		if len(packStats.CreatedFileIDs) == 0 || packStats.LeafPagesCopied == 0 {
+			t.Fatalf("expected packed output files and copied pages, got %+v", packStats)
+		}
+
+		var minlzFramesTotal, zstdFramesTotal int
+		for _, rawID := range packStats.CreatedFileIDs {
+			path := leafGenerationFallbackPath(dir, rawID)
+			if path == "" {
+				t.Fatalf("empty fallback path for packed rawID=%d", rawID)
+			}
+			_, _, minlzFrames, zstdFrames, _, _ := scanSegmentFrameStats(t, path)
+			minlzFramesTotal += minlzFrames
+			zstdFramesTotal += zstdFrames
+		}
+		if zstdFramesTotal == 0 {
+			t.Fatalf("expected PromotionUpgrade leaf generation to emit ZSTD frames, got zstd=0 minlz=%d", minlzFramesTotal)
+		}
+		if minlzFramesTotal == 0 {
+			t.Fatalf("expected PromotionKeepMinLZ leaf generation to emit MinLZ frames, got minlz=0 zstd=%d", zstdFramesTotal)
+		}
+
+		for k, want := range expected {
+			got, err := d.Get([]byte(k))
+			if err != nil {
+				t.Fatalf("Get(%s): %v", k, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("Get(%s) mismatch after heterogeneous Upgrade+KeepMinLZ leaf pack", k)
 			}
 		}
-		if err := b.WriteSync(); err != nil {
-			_ = b.Close()
-			t.Fatalf("WriteSync(%s): %v", prefix, err)
-		}
-		_ = b.Close()
-	}
-
-	// Generation 1: structured varied JSON inline in outer leaf pages (ZSTD@Better beats MinLZ > 15%).
-	writeBatch("a-comp", 1000, func(i int) []byte {
-		return makeVariedJSONPayload(i, 240)
 	})
-	_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
-	rawFileID1 := page.ValueLogSegmentID(fileID1)
-	if err := leafLog.rotateLeaf(); err != nil {
-		t.Fatalf("rotateLeaf(1): %v", err)
-	}
 
-	// Generation 2: incompressible random values inline in outer leaf pages.
-	rng := rand.New(rand.NewSource(8181))
-	writeBatch("m-incomp", 600, func(i int) []byte {
-		v := make([]byte, 320)
-		_, _ = rng.Read(v)
-		return v
-	})
-	_, fileID2 := currentLeafSegmentOrFatal(t, leafLog)
-	rawFileID2 := page.ValueLogSegmentID(fileID2)
-	if err := leafLog.rotateLeaf(); err != nil {
-		t.Fatalf("rotateLeaf(2): %v", err)
-	}
-
-	// Generation 3 (writable tail) so Generations 1 and 2 are both sealed.
-	writeBatch("z-tail", 128, func(i int) []byte {
-		return makeVariedJSONPayload(5000+i, 240)
-	})
-	if err := d.valueLogManager.Refresh(); err != nil {
-		t.Fatalf("Refresh: %v", err)
-	}
-
-	manifest := loadLeafGenerationManifestOrFatal(t, dir)
-	gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
-	gen2 := findLeafGenerationByFileID(t, manifest, rawFileID2)
-
-	// Verify the two sealed generations have distinct promotion verdicts under TierColdCompact.
-	set := d.valueLogManager.CurrentSetNoRefresh()
-	coldIntent := d.compressPolicyIntent(compresspolicy.TierColdCompact)
-	dec1, probed1, err := d.evaluateLeafGenerationPromotion(context.Background(), set, gen1.FileIDs, coldIntent)
-	if err != nil {
-		d.valueLogManager.Release(set)
-		t.Fatalf("evaluateLeafGenerationPromotion(gen1): %v", err)
-	}
-	dec2, probed2, err := d.evaluateLeafGenerationPromotion(context.Background(), set, gen2.FileIDs, coldIntent)
-	d.valueLogManager.Release(set)
-	if err != nil {
-		t.Fatalf("evaluateLeafGenerationPromotion(gen2): %v", err)
-	}
-	if !probed1 || dec1.Action != compresspolicy.PromotionUpgrade {
-		t.Fatalf("expected gen1 (compressible JSON) to warrant PromotionUpgrade, got (%+v, probed=%v)", dec1, probed1)
-	}
-	if !probed2 || (dec2.Action != compresspolicy.PromotionEmitRaw && dec2.Action != compresspolicy.PromotionKeepMinLZ) {
-		t.Fatalf("expected gen2 (incompressible random) to resolve to EmitRaw or KeepMinLZ, got (%+v, probed=%v)", dec2, probed2)
-	}
-
-	// Pack BOTH heterogeneous generations together in a single LeafGenerationPack call.
-	packStats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
-		GenerationIDs:   []uint64{gen1.GenerationID, gen2.GenerationID},
-		Force:           true,
-		Sync:            true,
-		LeafFrameK:      8,
-		compressionTier: compresspolicy.TierColdCompact,
-	})
-	if err != nil {
-		t.Fatalf("LeafGenerationPack: %v", err)
-	}
-	if len(packStats.CreatedFileIDs) == 0 || packStats.LeafPagesCopied == 0 {
-		t.Fatalf("expected packed output files and copied pages, got %+v", packStats)
-	}
-
-	// Scan newly created leaf_vlog file(s): must contain BOTH ZSTD frames (from
-	// gen1) AND frames honoring gen2's own verdict (raw or MinLZ).
-	var minlzFramesTotal, zstdFramesTotal, rawFramesTotal int
-	for _, rawID := range packStats.CreatedFileIDs {
-		path := leafGenerationFallbackPath(dir, rawID)
-		if path == "" {
-			t.Fatalf("empty fallback path for packed rawID=%d", rawID)
-		}
-		totalFrames, _, minlzFrames, zstdFrames, _, compressedFrames := scanSegmentFrameStats(t, path)
-		minlzFramesTotal += minlzFrames
-		zstdFramesTotal += zstdFrames
-		if totalFrames > compressedFrames {
-			rawFramesTotal += totalFrames - compressedFrames
-		}
-	}
-	if zstdFramesTotal == 0 {
-		t.Fatalf("expected compressible leaf generation to upgrade to ZSTD frames during heterogeneous pack, got zstd=0")
-	}
-	if dec2.Action == compresspolicy.PromotionEmitRaw && rawFramesTotal == 0 {
-		t.Fatalf("expected incompressible leaf generation (EmitRaw) to emit uncompressed raw frames during heterogeneous pack, got raw=0 minlz=%d zstd=%d",
-			minlzFramesTotal, zstdFramesTotal)
-	}
-	if dec2.Action == compresspolicy.PromotionKeepMinLZ && minlzFramesTotal == 0 {
-		t.Fatalf("expected Pareto MinLZ leaf generation (KeepMinLZ) to stay MinLZ during heterogeneous pack, got minlz=0 raw=%d zstd=%d",
-			rawFramesTotal, zstdFramesTotal)
-	}
-
-	for k, want := range expected {
-		got, err := d.Get([]byte(k))
+	t.Run("upgrade_and_emit_raw_both_preserved", func(t *testing.T) {
+		requireLeafGenerationPackPromotionSupport(t)
+		dir := t.TempDir()
+		d, err := Open(Options{
+			Dir:                        dir,
+			Durability:                 DurabilityWALOffRelaxed,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: true,
+			LeafPrefixCompression:      true,
+			IndexColumnarLeaves:        true,
+			IndexPackedValuePtr:        true,
+			ValueLog: ValueLogOptions{
+				CompressionGoal:  CompressionGoalBalanced,
+				PointerThreshold: 512,
+				Generational: ValueLogGenerationConfig{
+					Policy: ValueLogGenerationHotWarmCold,
+				},
+			},
+		})
 		if err != nil {
-			t.Fatalf("Get(%s): %v", k, err)
+			t.Fatalf("Open: %v", err)
 		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("Get(%s) mismatch after heterogeneous leaf pack", k)
+		leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+		leafLog.setLeafBlockCompression(true)
+		leafLog.leafBlockCodec = valuelog.BlockCodecMinLZ
+		d.SetLeafPageLog(leafLog)
+		defer func() {
+			_ = leafLog.Close()
+			_ = d.Close()
+		}()
+
+		expected := make(map[string][]byte)
+		writeBatch := func(prefix string, count int, valFn func(int) []byte) {
+			b := d.NewBatch()
+			for i := 0; i < count; i++ {
+				k := fmt.Sprintf("%s-%05d", prefix, i)
+				v := valFn(i)
+				expected[k] = v
+				if err := b.Set([]byte(k), v); err != nil {
+					_ = b.Close()
+					t.Fatalf("Set(%s): %v", k, err)
+				}
+			}
+			if err := b.WriteSync(); err != nil {
+				_ = b.Close()
+				t.Fatalf("WriteSync(%s): %v", prefix, err)
+			}
+			_ = b.Close()
 		}
-	}
+
+		// Generation 1: structured varied JSON inline in outer leaf pages (ZSTD@Better beats MinLZ > 15%).
+		writeBatch("a-comp", 1000, func(i int) []byte {
+			return makeVariedJSONPayload(i, 240)
+		})
+		_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+		rawFileID1 := page.ValueLogSegmentID(fileID1)
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf(1): %v", err)
+		}
+
+		// Generation 2: incompressible random values inline in outer leaf pages.
+		rng := rand.New(rand.NewSource(8181))
+		writeBatch("m-incomp", 600, func(i int) []byte {
+			v := make([]byte, 320)
+			_, _ = rng.Read(v)
+			return v
+		})
+		_, fileID2 := currentLeafSegmentOrFatal(t, leafLog)
+		rawFileID2 := page.ValueLogSegmentID(fileID2)
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf(2): %v", err)
+		}
+
+		// Generation 3 (writable tail) so Generations 1 and 2 are both sealed.
+		writeBatch("z-tail", 128, func(i int) []byte {
+			return makeVariedJSONPayload(5000+i, 240)
+		})
+		if err := d.valueLogManager.Refresh(); err != nil {
+			t.Fatalf("Refresh: %v", err)
+		}
+
+		manifest := loadLeafGenerationManifestOrFatal(t, dir)
+		gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
+		gen2 := findLeafGenerationByFileID(t, manifest, rawFileID2)
+
+		set := d.valueLogManager.CurrentSetNoRefresh()
+		coldIntent := d.compressPolicyIntent(compresspolicy.TierColdCompact)
+		dec1, probed1, err := d.evaluateLeafGenerationPromotion(context.Background(), set, gen1.FileIDs, coldIntent)
+		if err != nil {
+			d.valueLogManager.Release(set)
+			t.Fatalf("evaluateLeafGenerationPromotion(gen1): %v", err)
+		}
+		dec2, probed2, err := d.evaluateLeafGenerationPromotion(context.Background(), set, gen2.FileIDs, coldIntent)
+		d.valueLogManager.Release(set)
+		if err != nil {
+			t.Fatalf("evaluateLeafGenerationPromotion(gen2): %v", err)
+		}
+		if !probed1 || dec1.Action != compresspolicy.PromotionUpgrade {
+			t.Fatalf("expected gen1 (compressible JSON) to warrant PromotionUpgrade, got (%+v, probed=%v)", dec1, probed1)
+		}
+		if !probed2 || (dec2.Action != compresspolicy.PromotionEmitRaw && dec2.Action != compresspolicy.PromotionKeepMinLZ) {
+			t.Fatalf("expected gen2 (incompressible random) to resolve to EmitRaw or KeepMinLZ, got (%+v, probed=%v)", dec2, probed2)
+		}
+
+		packStats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+			GenerationIDs:   []uint64{gen1.GenerationID, gen2.GenerationID},
+			Force:           true,
+			Sync:            true,
+			LeafFrameK:      8,
+			compressionTier: compresspolicy.TierColdCompact,
+		})
+		if err != nil {
+			t.Fatalf("LeafGenerationPack: %v", err)
+		}
+		if len(packStats.CreatedFileIDs) == 0 || packStats.LeafPagesCopied == 0 {
+			t.Fatalf("expected packed output files and copied pages, got %+v", packStats)
+		}
+
+		var minlzFramesTotal, zstdFramesTotal, rawFramesTotal int
+		for _, rawID := range packStats.CreatedFileIDs {
+			path := leafGenerationFallbackPath(dir, rawID)
+			if path == "" {
+				t.Fatalf("empty fallback path for packed rawID=%d", rawID)
+			}
+			totalFrames, _, minlzFrames, zstdFrames, _, compressedFrames := scanSegmentFrameStats(t, path)
+			minlzFramesTotal += minlzFrames
+			zstdFramesTotal += zstdFrames
+			if totalFrames > compressedFrames {
+				rawFramesTotal += totalFrames - compressedFrames
+			}
+		}
+		if zstdFramesTotal == 0 {
+			t.Fatalf("expected compressible leaf generation to upgrade to ZSTD frames during heterogeneous pack, got zstd=0")
+		}
+		if dec2.Action == compresspolicy.PromotionEmitRaw && rawFramesTotal == 0 {
+			t.Fatalf("expected incompressible leaf generation (EmitRaw) to emit uncompressed raw frames during heterogeneous pack, got raw=0 minlz=%d zstd=%d",
+				minlzFramesTotal, zstdFramesTotal)
+		}
+		if dec2.Action == compresspolicy.PromotionKeepMinLZ && minlzFramesTotal == 0 {
+			t.Fatalf("expected Pareto MinLZ leaf generation (KeepMinLZ) to stay MinLZ during heterogeneous pack, got minlz=0 raw=%d zstd=%d",
+				rawFramesTotal, zstdFramesTotal)
+		}
+
+		for k, want := range expected {
+			got, err := d.Get([]byte(k))
+			if err != nil {
+				t.Fatalf("Get(%s): %v", k, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("Get(%s) mismatch after heterogeneous leaf pack", k)
+			}
+		}
+	})
 }

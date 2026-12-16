@@ -333,12 +333,12 @@ func TestProbeSegmentForPromotion_HeadBudgetDoesNotStarveMidAndTail(t *testing.T
 	})
 }
 
-type countingReaderAt struct {
+type probeCountingReaderAt struct {
 	r     io.ReaderAt
 	calls atomic.Int64
 }
 
-func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+func (c *probeCountingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	c.calls.Add(1)
 	return c.r.ReadAt(p, off)
 }
@@ -357,7 +357,7 @@ func TestProbeSegmentForPromotion_BufferedCoalescedReads(t *testing.T) {
 	}
 	seg := writeMultiFrameTestSegment(t, BlockCodecMinLZ, 0, true, frames)
 
-	cr := &countingReaderAt{r: bytes.NewReader(seg)}
+	cr := &probeCountingReaderAt{r: bytes.NewReader(seg)}
 	res, err := ProbeSegmentForPromotionContext(
 		context.Background(),
 		cr,
@@ -380,7 +380,7 @@ func TestProbeSegmentForPromotion_BufferedCoalescedReads(t *testing.T) {
 			numFrames, len(seg), probeCalls)
 	}
 
-	crHoldout := &countingReaderAt{r: bytes.NewReader(seg)}
+	crHoldout := &probeCountingReaderAt{r: bytes.NewReader(seg)}
 	samples, err := SampleSegmentPayloadsContext(
 		context.Background(),
 		crHoldout,

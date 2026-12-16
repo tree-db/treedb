@@ -89,3 +89,52 @@ func TestPGWirePopulateRecordBudget(t *testing.T) {
 		t.Fatalf("recordset should fail before sending rows: %+v", res)
 	}
 }
+
+func TestPGWirePopulateRecordSearchPath(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	for _, stmt := range []string{
+		`CREATE SCHEMA tenant`,
+		`CREATE TABLE scoped_shape (public_field TEXT)`,
+		`CREATE TABLE public_only_shape (n INTEGER)`,
+		`CREATE TABLE tenant.scoped_shape (label TEXT)`,
+		`CREATE TABLE tenant.sources (id BIGINT PRIMARY KEY, doc JSONB)`,
+		`INSERT INTO tenant.sources VALUES (1, '[{"tenant_field":9}]')`,
+		`BEGIN`,
+		`ALTER TABLE tenant.scoped_shape ADD COLUMN tenant_field INTEGER`,
+		`COMMIT`,
+		`BEGIN`,
+		`SET LOCAL search_path TO tenant`,
+	} {
+		if res := client.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("%s: %v", stmt, res.err)
+		}
+	}
+	q := `SELECT r.tenant_field FROM sources s CROSS JOIN LATERAL jsonb_populate_recordset(NULL::scoped_shape, s.doc) AS r`
+	client.writeParse("scoped", q, nil)
+	client.writeDescribe('S', "scoped")
+	client.writeBind("records", "scoped", nil, nil, []int16{FormatBinary})
+	client.writeDescribe('P', "records")
+	client.writeExecute("records", 0)
+	client.writeSync()
+	res := client.readUntilReady(t)
+	want := [][][]byte{{binary.BigEndian.AppendUint32(nil, 9)}}
+	if res.err != nil || len(res.cols) != 1 || res.cols[0].Name != "tenant_field" || res.cols[0].OID != OIDInt4 || !reflect.DeepEqual(res.rows, want) {
+		t.Fatalf("scoped description and execution disagree: error %v, columns %+v, rows %v", res.err, res.cols, res.rows)
+	}
+	res = client.simpleQuery(`SELECT * FROM json_populate_record(NULL::public.scoped_shape, '{"public_field":"explicit"}')`)
+	if res.err != nil || len(res.cols) != 1 || res.cols[0].Name != "public_field" || res.cols[0].OID != OIDText || !reflect.DeepEqual(res.rows, [][][]byte{{[]byte("explicit")}}) {
+		t.Fatalf("explicit public type failed: %+v", res)
+	}
+	if res := client.simpleQuery(`SELECT * FROM json_populate_record(NULL::public_only_shape, '{}')`); res.err == nil || res.err.Code != "42704" {
+		t.Fatalf("excluded public type should be absent: %+v", res)
+	}
+	if res := client.simpleQuery(`ROLLBACK`); res.err != nil {
+		t.Fatal(res.err)
+	}
+	res = client.simpleQuery(`SELECT * FROM json_populate_record(NULL::scoped_shape, '{"public_field":"restored"}')`)
+	if res.err != nil || len(res.cols) != 1 || res.cols[0].Name != "public_field" || !reflect.DeepEqual(res.rows, [][][]byte{{[]byte("restored")}}) {
+		t.Fatalf("restored search path failed: %+v", res)
+	}
+}

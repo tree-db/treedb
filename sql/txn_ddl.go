@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type txDDLOpKind uint8
@@ -638,6 +638,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	newCols[len(oldCols)] = collections.RowColumnDef{
 		Name:             colDef.Name,
 		Type:             mc.rowType,
+		DeclaredType:     declaredRowColumnType(colDef.TypeName),
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,

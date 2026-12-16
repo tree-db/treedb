@@ -3152,7 +3152,7 @@ func (c *connHandler) describeTableFuncCols(tf *tdbsql.TableFunc, alias string, 
 	if tf == nil {
 		return nil
 	}
-	if defs := tdbsql.DescribePGPopulateRecord(c.srv.mgr, tf, colAliases); defs != nil {
+	if defs := tdbsql.DescribePGPopulateRecord(c.srv.mgr, c.sqlConn, tf, colAliases); defs != nil {
 		cols := make([]colDesc, len(defs))
 		for i, def := range defs {
 			cols[i] = colDesc{Name: def.Name, OID: def.OID}

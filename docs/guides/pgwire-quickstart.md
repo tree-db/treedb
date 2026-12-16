@@ -163,8 +163,9 @@ rename the result.
 Use `LATERAL` in JOINs to reference preceding relation columns in the
 JSON input or in a typed `ROW(...)` base. Residual column references
 fail before JSON expansion. The first argument requires an explicit
-table row type cast. Scalar composite results and bare whole-row alias
-arguments are outside this implementation.
+table row type cast. Unqualified row types follow the session
+`search_path`. Scalar composite results and bare whole-row alias arguments
+are outside this implementation.
 
 Invalid container types return SQLSTATE `22023`. Invalid JSON and
 invalid field conversion report a PostgreSQL-style SQLSTATE such as

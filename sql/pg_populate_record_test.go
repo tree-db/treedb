@@ -112,18 +112,31 @@ func TestPGPopulateRecordDeclaredTypeAfterReopen(t *testing.T) {
 		`CREATE TABLE typed_shape (id BIGINT PRIMARY KEY, val BIGINT)`,
 		`ALTER TABLE typed_shape ALTER COLUMN val TYPE SMALLINT`,
 		`ALTER TABLE typed_shape ADD COLUMN score INTEGER`,
-		`CREATE TABLE typed_like (LIKE typed_shape)`,
 	} {
 		if _, err := db.Exec(statement); err != nil {
 			t.Fatalf("%s: %v", statement, err)
 		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`ALTER TABLE typed_shape ADD COLUMN tx_score INTEGER`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE typed_like (LIKE typed_shape)`); err != nil {
+		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 	db = open()
 	for _, name := range []string{"typed_shape", "typed_like"} {
-		for _, doc := range []string{`{"val":32768}`, `{"score":2147483648}`} {
+		for _, doc := range []string{`{"val":32768}`, `{"score":2147483648}`, `{"tx_score":2147483648}`} {
 			rows, err := db.Query(`SELECT * FROM jsonb_populate_record(NULL::`+name+`, $1)`, doc)
 			if err == nil {
 				_ = rows.Close()

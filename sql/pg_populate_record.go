@@ -1,6 +1,7 @@
 package sql
 
 import (
+	stdsql "database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -23,6 +24,68 @@ type populateRecordSchema struct {
 	output []catalogColumnInfo
 }
 
+func populateRecordTarget(tf *TableFunc, cast *CastExpr) populateCastTarget {
+	if tf.populateTarget != nil {
+		return *tf.populateTarget
+	}
+	return populateCastTarget{name: strings.ToLower(cast.TargetType)}
+}
+
+func (t populateCastTarget) relationIn(schema string) string {
+	if schema == "" || schema == "public" {
+		return t.name
+	}
+	return schema + "." + t.name
+}
+
+// qualifyPopulateRecord finds the base type in search path order. A scalar
+// user type shadows a table row type in a later schema, so resolution checks
+// both catalogs before moving to the next entry.
+func qualifyPopulateRecord(mgr *collections.CollectionManager, tf *TableFunc, searchPath []string) (*TableFunc, error) {
+	if tf == nil || !isPopulateRecordFunc(tf.Name) || len(tf.Args) != 2 {
+		return tf, nil
+	}
+	cast, ok := tf.Args[0].(*CastExpr)
+	if !ok {
+		return tf, nil
+	}
+	target := populateRecordTarget(tf, cast)
+	if target.schema != "" {
+		return tf, nil
+	}
+	_, scalarErr := normalizeCastTargetType(cast.TargetType)
+	if !target.quoted && scalarErr == nil {
+		return tf, nil
+	}
+	for _, entry := range searchPath {
+		schema := expandSearchPathEntry(entry)
+		if schema == "" || schema == "pg_catalog" {
+			continue
+		}
+		relation := target.relationIn(schema)
+		_, err := mgr.OpenCollection(relation)
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			_, isUserType, lookupErr := lookupUserType(mgr, relation)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if !isUserType {
+				continue
+			}
+		} else if err != nil {
+			return nil, err
+		}
+		qualified := *tf
+		target.schema = schema
+		qualified.populateTarget = &target
+		return &qualified, nil
+	}
+	if scalarErr == nil && target.name == strings.ToLower(target.name) {
+		return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", strings.ToLower(tf.Name))
+	}
+	return nil, pgTableFuncErr("42704", "type %q does not exist", target.name)
+}
+
 func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFunc, colAliases []string) (*populateRecordSchema, error) {
 	name := strings.ToLower(tf.Name)
 	if len(tf.Args) != 2 {
@@ -32,18 +95,12 @@ func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFu
 	if !ok {
 		return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", name)
 	}
-	target := tf.populateTarget
-	if target == nil {
-		target = &populateCastTarget{name: strings.ToLower(base.TargetType)}
-	}
+	target := populateRecordTarget(tf, base)
 	_, scalarErr := normalizeCastTargetType(base.TargetType)
 	if scalarErr == nil && ((!target.quoted && target.schema == "") || target.schema == "pg_catalog") {
 		return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", name)
 	}
-	relation := target.name
-	if target.schema != "" && target.schema != "public" {
-		relation = target.schema + "." + relation
-	}
+	relation := target.relationIn(target.schema)
 	if mgr == nil {
 		return nil, pgTableFuncErr("42704", "type %q does not exist", relation)
 	}
@@ -140,9 +197,23 @@ func (s *populateRecordSchema) table(alias string) *memTable {
 
 // DescribePGPopulateRecord returns the declared fields for pgwire Describe.
 // Execution reports SQL errors when the base type cannot be resolved.
-func DescribePGPopulateRecord(mgr *collections.CollectionManager, tf *TableFunc, colAliases []string) []VirtualCatalogColumn {
+func DescribePGPopulateRecord(mgr *collections.CollectionManager, conn *stdsql.Conn, tf *TableFunc, colAliases []string) []VirtualCatalogColumn {
 	if tf == nil || !isPopulateRecordFunc(tf.Name) {
 		return nil
+	}
+	if conn != nil && mgr != nil {
+		err := conn.Raw(func(dc any) error {
+			sc, ok := dc.(*sqlConn)
+			if !ok || !sc.hasCustomSearchPath() {
+				return nil
+			}
+			var err error
+			tf, err = qualifyPopulateRecord(mgr, tf, sc.currentSearchPath())
+			return err
+		})
+		if err != nil {
+			return nil
+		}
 	}
 	schema, err := resolvePopulateRecordSchema(mgr, tf, colAliases)
 	if err != nil {

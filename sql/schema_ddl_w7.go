@@ -1373,6 +1373,9 @@ func (r *searchPathResolver) resolveTableRef(ref TableRef, ctes map[string]bool)
 	if sub, c := r.resolveSelect(ref.Subquery, ctes); c {
 		ref.Subquery, ch = sub, true
 	}
+	if tf := r.resolvePopulateRecord(ref.TableFunc); tf != ref.TableFunc {
+		ref.TableFunc, ch = tf, true
+	}
 	return ref, ch
 }
 
@@ -1389,6 +1392,9 @@ func (r *searchPathResolver) resolveJoin(j *JoinClause, ctes map[string]bool) (*
 	if sub, c := r.resolveSelect(j.Subquery, ctes); c {
 		cp.Subquery, ch = sub, true
 	}
+	if tf := r.resolvePopulateRecord(j.TableFunc); tf != j.TableFunc {
+		cp.TableFunc, ch = tf, true
+	}
 	if on, c := r.resolveExpr(j.OnExpr, ctes); c {
 		cp.OnExpr, ch = on, true
 	}
@@ -1396,6 +1402,17 @@ func (r *searchPathResolver) resolveJoin(j *JoinClause, ctes map[string]bool) (*
 		return j, false
 	}
 	return &cp, true
+}
+
+func (r *searchPathResolver) resolvePopulateRecord(tf *TableFunc) *TableFunc {
+	resolved, err := qualifyPopulateRecord(r.mgr, tf, r.searchPath)
+	if err != nil {
+		if r.err == nil {
+			r.err = err
+		}
+		return tf
+	}
+	return resolved
 }
 
 func (r *searchPathResolver) resolveSelectItems(items []SelectItem, ctes map[string]bool) ([]SelectItem, bool) {

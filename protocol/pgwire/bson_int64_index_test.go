@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -198,15 +197,11 @@ func benchBSONInt64(b *testing.B, n int) {
 				b.Run(fmt.Sprintf("Clients%d/Visit%d/%s", clients, visit+1, name), func(b *testing.B) {
 					queries := make([]func(secondaryBenchRequest) error, clients)
 					for i := range queries {
-						probe := prepareSecondaryWireBench(b, addr, bsonInt64SQL(name, n), arity, n)
-						queries[i] = func(req secondaryBenchRequest) error {
-							if n > 1 {
-								binary.BigEndian.PutUint64(req.wire[1], uint64(req.args[0].(int64)+int64(n)-1))
-							}
-							return probe(req)
-						}
+						queries[i] = prepareSecondaryWireBench(b, addr, bsonInt64SQL(name, n), arity, n)
 					}
-					runSecondaryBench(b, arity, queries)
+					// SQL uses inclusive upper bounds. The helper adds the
+					// supplied offset to the lower bound of each range.
+					runSecondaryBench(b, arity, n-1, queries)
 				})
 			}
 		}

@@ -3,10 +3,12 @@ package valuelog
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/engine/page"
@@ -245,5 +247,110 @@ func TestSharedReadHandlesConcurrentLifecycle(t *testing.T) {
 		if remaining != 0 {
 			t.Fatalf("round %d: expected empty pool after close, got %d", round, remaining)
 		}
+	}
+}
+
+func TestSharedReadHandlesDuplicateCandidateCloseFailureNoDoubleClose(t *testing.T) {
+	dir := t.TempDir()
+	id := page.ValueLogFileID(1)
+	segPath := SegmentPath(dir, id)
+	wantVal := bytes.Repeat([]byte("close-failure-payload"), 8)
+
+	w, err := NewWriter(segPath, id)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	ptr, err := w.Append(0, nil, 1, wantVal)
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("Append: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Writer.Close: %v", err)
+	}
+
+	registry := rootpublication.NewIdentityPinRegistry()
+	defer registry.Close()
+
+	m1, err := NewManagerWithStableResourcePinRegistry(dir, registry)
+	if err != nil {
+		t.Fatalf("m1 NewManager: %v", err)
+	}
+	defer func() { _ = m1.Close() }()
+
+	m2, err := NewManagerForBoundedRecoveryWithStableResourcePinRegistry(dir, registry)
+	if err != nil {
+		t.Fatalf("m2 NewManager: %v", err)
+	}
+	m2.ShareReadHandles(m1)
+
+	wantCloseErr := errors.New("injected duplicate candidate close failure")
+	var closeAttempts atomic.Int32
+	m1.readHandles.mu.Lock()
+	m1.readHandles.closeCandidate = func(f *os.File) error {
+		closeAttempts.Add(1)
+		_ = f.Close()
+		return wantCloseErr
+	}
+	m1.readHandles.mu.Unlock()
+
+	regErr := m2.RegisterSegment(segPath, id)
+	if regErr == nil {
+		t.Fatal("expected RegisterSegment to fail when duplicate candidate Close fails")
+	}
+	if !errors.Is(regErr, wantCloseErr) {
+		t.Fatalf("expected error wrapping %q, got %v", wantCloseErr, regErr)
+	}
+	if errors.Is(regErr, os.ErrClosed) {
+		t.Fatalf("unexpected spurious os.ErrClosed (double-close) in error: %v", regErr)
+	}
+	if got := closeAttempts.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 candidate close attempt, got %d", got)
+	}
+
+	// Verify m1's shared handle rolled back cleanly to refs=1 and remains readable.
+	m1.mu.RLock()
+	f1 := m1.files[id]
+	m1.mu.RUnlock()
+	if f1 == nil || f1.sharedFile == nil || f1.sharedFile.Refs() != 1 {
+		t.Fatalf("expected m1 sharedFile refs=1 after rollback, got f1=%v", f1)
+	}
+	gotVal, err := m1.Read(ptr)
+	if err != nil || !bytes.Equal(gotVal, wantVal) {
+		t.Fatalf("m1.Read after m2 rollback failed: err=%v", err)
+	}
+
+	// Verify acquireOrInsert also preserves rollback existing.Release() errors.
+	pool := newSharedReadFilePool()
+	origFile, err := os.Open(segPath)
+	if err != nil {
+		t.Fatalf("open origFile: %v", err)
+	}
+	ident, err := rootpublication.StableIdentityFromFile(origFile)
+	if err != nil {
+		_ = origFile.Close()
+		t.Fatalf("StableIdentityFromFile: %v", err)
+	}
+	sf, err := pool.acquireOrInsert(ident, origFile)
+	if err != nil || sf == nil {
+		_ = origFile.Close()
+		t.Fatalf("initial acquireOrInsert: sf=%v err=%v", sf, err)
+	}
+	dupFile, err := os.Open(segPath)
+	if err != nil {
+		_ = sf.Release()
+		t.Fatalf("open dupFile: %v", err)
+	}
+	pool.closeCandidate = func(f *os.File) error {
+		_ = f.Close()
+		// Close origFile and drop original ref so existing.Release() becomes the
+		// final release and observes os.ErrClosed.
+		_ = origFile.Close()
+		_ = sf.Release()
+		return wantCloseErr
+	}
+	_, rollbackErr := pool.acquireOrInsert(ident, dupFile)
+	if !errors.Is(rollbackErr, wantCloseErr) || !errors.Is(rollbackErr, os.ErrClosed) {
+		t.Fatalf("expected rollback error to preserve both candidate close error and existing.Release() error, got %v", rollbackErr)
 	}
 }

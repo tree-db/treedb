@@ -1,6 +1,7 @@
 package valuelog
 
 import (
+	"errors"
 	"os"
 	"sync"
 
@@ -9,8 +10,9 @@ import (
 )
 
 type sharedReadFilePool struct {
-	mu      sync.Mutex
-	entries map[rootpublication.StableIdentity]*stableio.SharedReadFile
+	mu             sync.Mutex
+	entries        map[rootpublication.StableIdentity]*stableio.SharedReadFile
+	closeCandidate func(*os.File) error // test hook; nil uses (*os.File).Close
 }
 
 func newSharedReadFilePool() *sharedReadFilePool {
@@ -32,10 +34,16 @@ func (p *sharedReadFilePool) acquireOrInsert(identity rootpublication.StableIden
 		p.entries = make(map[rootpublication.StableIdentity]*stableio.SharedReadFile)
 	}
 	if existing := p.entries[identity]; existing != nil && existing.Retain() {
+		closeFn := p.closeCandidate
 		p.mu.Unlock()
-		if err := candidate.Close(); err != nil {
-			_ = existing.Release()
-			return nil, err
+		var err error
+		if closeFn != nil {
+			err = closeFn(candidate)
+		} else {
+			err = candidate.Close()
+		}
+		if err != nil {
+			return nil, errors.Join(err, existing.Release())
 		}
 		return existing, nil
 	}
@@ -88,8 +96,13 @@ func (m *Manager) attachSharedReadFileLocked(f *File) error {
 	if m == nil || f == nil || m.readHandles == nil || f.File == nil || !f.stableObserved {
 		return nil
 	}
-	sf, err := m.readHandles.acquireOrInsert(f.stableIdentity, f.File)
+	candidate := f.File
+	sf, err := m.readHandles.acquireOrInsert(f.stableIdentity, candidate)
 	if err != nil {
+		// candidate was already consumed by its single Close attempt inside
+		// acquireOrInsert. Detach f.File so subsequent f.Close() never closes
+		// the same descriptor twice or injects a spurious os.ErrClosed.
+		f.File = nil
 		return err
 	}
 	if sf != nil {

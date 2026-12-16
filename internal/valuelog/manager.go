@@ -3184,16 +3184,12 @@ func (m *Manager) finishRegisterSegmentLocked(id uint32, f *File, metadata *reta
 	if err := m.attachSharedReadFileLocked(f); err != nil {
 		unobsErr := m.unobserveStableFileLocked(f)
 		closeErr := f.Close()
-		if closeErr == nil && unobsErr == nil {
-			f.producerDetached.Store(true)
-			f.refundProducerMetadata()
+		f.terminalAttempted, f.terminalErr = true, errors.Join(err, unobsErr, closeErr)
+		if f.producerMetadata != nil {
+			f.producerMetadata.CleanupFailed()
 		}
-		if closeErr != nil || unobsErr != nil {
-			f.terminalAttempted, f.terminalErr = true, errors.Join(err, unobsErr, closeErr)
-			m.retainOriginalFileFailureLocked(f)
-			return m.closeErr
-		}
-		return err
+		m.retainOriginalFileFailureLocked(f)
+		return m.closeErr
 	}
 	m.files[id] = f
 	return nil

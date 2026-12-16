@@ -566,7 +566,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			carry.protectedRootsOverlapSourceMaintenance = rewriteStats.protectedRootsOverlapSourceMaintenance
 			carry.sourceLiveMovedByGeneration = cloneLeafGenerationLiveTotalsMap(rewriteStats.sourceLiveMovedByGeneration)
 		}
-		if errors.Is(rewriteErr, errLeafGenerationPackPublishConflict) {
+		if compactStorageOnlyLeafPackPublishConflict(rewriteErr) {
 			stats.CopyAborts++
 			stats.RetryCopyTimeNanos += rewriteStats.CopyTimeNanos
 			stats.PrivatePagesDiscarded += rewriteStats.PrivatePages

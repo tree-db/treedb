@@ -2214,7 +2214,7 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 	plan = compactStorageFilterIgnoredLeafPackPlan(plan, opts, ignoredRawFileIDs)
 	stats.Plan = plan
 	if plan.Admission != leafGenerationPlanAdmissionEligible {
-		stats.SkipReason = fmt.Sprintf("plan_admission:%s", plan.Admission)
+		stats.SkipReason = "plan_admission:" + string(plan.Admission)
 		return stats, nil
 	}
 	selection, err := SelectLeafGenerationPackCandidatesWithContext(ctx, plan, leafGenerationPackFromPlanSelectOptions(opts))
@@ -2222,7 +2222,7 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return stats, err
 		}
-		stats.SkipReason = fmt.Sprintf("selection:%v", err)
+		stats.SkipReason = "selection:" + err.Error()
 		return stats, nil
 	}
 	stats.Selection = selection

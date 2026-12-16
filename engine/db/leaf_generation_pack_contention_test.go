@@ -8,7 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
+
+	"treedb.dev/internal/durabilitycut"
 )
 
 func leafPackContentionPayload(seed, version int) []byte {
@@ -172,60 +173,61 @@ func TestLeafGenerationPackContention_CompactStorageDefersConflictAndRunsGC(t *t
 func TestLeafGenerationPackContention_ShrinksBatchAndPublishesUnderContinuousWrites(t *testing.T) {
 	db, leafLog, dir, expected := leafPackContentionSetupMultiGenDB(t)
 
-	// Continuous foreground writer committing every 25ms while CompactStorage runs.
+	// Deterministically force publish conflicts on the initial 2 multi-generation
+	// attempts so leafGenerationPackSelectedWithCarry shrinks the batch from 2
+	// generations to 1, then allow the reduced batch to publish cleanly.
+	var copyCompletions atomic.Int32
 	var expectedMu sync.Mutex
-	stopWriter := make(chan struct{})
-	writerDone := make(chan struct{})
-	var writerOps atomic.Int64
-	var writerErr atomic.Value
-	go func() {
-		defer close(writerDone)
-		ticker := time.NewTicker(25 * time.Millisecond)
-		defer ticker.Stop()
-		seq := 0
-		for {
-			select {
-			case <-stopWriter:
-				return
-			case <-ticker.C:
-				seq++
-				k := fmt.Sprintf("cont-%04d", seq%64)
-				v := leafPackContentionPayload(seq, 100+seq)
-				if err := db.Set([]byte(k), v); err != nil {
-					writerErr.Store(err)
-					return
-				}
-				expectedMu.Lock()
-				expected[k] = v
-				expectedMu.Unlock()
-				writerOps.Add(1)
-			}
+	unregister := registerLeafGenerationPackCopyHook(func(event leafGenerationPackCopyEvent) {
+		if event.Phase != leafGenerationPackCopyComplete {
+			return
 		}
-	}()
+		n := copyCompletions.Add(1)
+		if n <= 2 {
+			k := fmt.Sprintf("shrink-conflict-%04d", n)
+			v := leafPackContentionPayload(int(n), 500+int(n))
+			if err := db.SetSync([]byte(k), v); err != nil {
+				t.Errorf("SetSync(%s): %v", k, err)
+				return
+			}
+			expectedMu.Lock()
+			expected[k] = v
+			expectedMu.Unlock()
+		}
+	})
 
 	stats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
 		Mode:                            CompactStorageFull,
 		LeafPackMinExpectedReclaimBytes: 1,
 		LeafPackMinReclaimPerCopyPPM:    1,
 		LeafPackMaxGenerationsPerPass:   4,
-		LeafPackMaxPasses:               4,
+		LeafPackMaxPasses:               1,
 	})
+	unregister()
 
-	close(stopWriter)
-	<-writerDone
-
-	if wErr := writerErr.Load(); wErr != nil {
-		closeLeafGenerationPackPublicationTestDB(t, db, leafLog)
-		t.Fatalf("continuous foreground writer failed: %v", wErr)
-	}
 	if err != nil {
 		closeLeafGenerationPackPublicationTestDB(t, db, leafLog)
-		t.Fatalf("CompactStorage failed under continuous 25ms writes (ops=%d): %v (phases=%+v)", writerOps.Load(), err, stats.Phases)
+		t.Fatalf("CompactStorage failed during shrink-and-publish contention: %v (phases=%+v)", err, stats.Phases)
 	}
-	if stats.LeafGenerationGC.GenerationsDeleted == 0 && len(stats.LeafGenerationPacks) == 0 {
+	if len(stats.LeafGenerationPacks) != 1 || !stats.LeafGenerationPacks[0].Ran {
 		closeLeafGenerationPackPublicationTestDB(t, db, leafLog)
-		t.Fatalf("expected CompactStorage to make leaf reclamation progress under continuous writes: packs=%+v gc=%+v phases=%+v",
-			stats.LeafGenerationPacks, stats.LeafGenerationGC, stats.Phases)
+		t.Fatalf("expected 1 completed LeafGenerationPack after shrinking, got packs=%+v phases=%+v",
+			stats.LeafGenerationPacks, stats.Phases)
+	}
+	pack := stats.LeafGenerationPacks[0]
+	if len(pack.Selection.GenerationIDs) < 2 {
+		closeLeafGenerationPackPublicationTestDB(t, db, leafLog)
+		t.Fatalf("expected initial multi-generation selection (>=2), got %v", pack.Selection.GenerationIDs)
+	}
+	if len(pack.Pack.SourceGenerationIDs) >= len(pack.Selection.GenerationIDs) {
+		closeLeafGenerationPackPublicationTestDB(t, db, leafLog)
+		t.Fatalf("expected published pack to use strictly fewer source generations after conflict shrink: published=%v initial=%v",
+			pack.Pack.SourceGenerationIDs, pack.Selection.GenerationIDs)
+	}
+	if pack.Pack.CopyAttempts < 3 || pack.Pack.CopyAborts < 2 {
+		closeLeafGenerationPackPublicationTestDB(t, db, leafLog)
+		t.Fatalf("expected accumulated retry telemetry CopyAttempts>=3 CopyAborts>=2, got attempts=%d aborts=%d",
+			pack.Pack.CopyAttempts, pack.Pack.CopyAborts)
 	}
 
 	closeLeafGenerationPackPublicationTestDB(t, db, leafLog)
@@ -243,6 +245,66 @@ func TestLeafGenerationPackContention_ShrinksBatchAndPublishesUnderContinuousWri
 		if !bytes.Equal(got, want) {
 			t.Fatalf("reopen Get(%q) mismatch", k)
 		}
+	}
+}
+
+func TestLeafGenerationPackContention_CompactStorageDoesNotDeferJoinedCleanupFailure(t *testing.T) {
+	db, leafLog, _, _ := leafPackContentionSetupMultiGenDB(t)
+
+	// Force a publish conflict on attempt 1 AND inject an unlink cleanup failure
+	// during cleanupCreatedSegments so rewriteLeafRefsOnline returns a mixed
+	// (errLeafGenerationPackPublishConflict + cleanupErr) error. The inner retry
+	// loop must NOT retry or strip the cleanup error, and CompactStorage must
+	// surface the failure rather than deferring it as pure contention.
+	injectedCleanupErr := errors.New("injected leaf pack cleanup failure")
+	var copyCompletions atomic.Int32
+	unregisterHook := registerLeafGenerationPackCopyHook(func(event leafGenerationPackCopyEvent) {
+		if event.Phase != leafGenerationPackCopyComplete {
+			return
+		}
+		n := copyCompletions.Add(1)
+		if err := db.SetSync([]byte(fmt.Sprintf("mixed-conflict-%04d", n)), []byte("fg")); err != nil {
+			t.Errorf("SetSync: %v", err)
+		}
+	})
+	restoreCut := durabilitycut.Install(func(event durabilitycut.Event) error {
+		if event.Namespace == durabilitycut.NamespaceUnlink && event.Resource == durabilitycut.ResourceOuterLeaf {
+			return injectedCleanupErr
+		}
+		return nil
+	})
+
+	stats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
+		Mode:                            CompactStorageFull,
+		LeafPackMinExpectedReclaimBytes: 1,
+		LeafPackMinReclaimPerCopyPPM:    1,
+		LeafPackMaxGenerationsPerPass:   4,
+		LeafPackMaxPasses:               1,
+	})
+	restoreCut()
+	unregisterHook()
+
+	if err == nil || !errors.Is(err, injectedCleanupErr) {
+		_ = db.Close()
+		_ = leafLog.Close()
+		t.Fatalf("CompactStorage err=%v want joined %v (phases=%+v)", err, injectedCleanupErr, stats.Phases)
+	}
+	if copyCompletions.Load() != 1 {
+		_ = db.Close()
+		_ = leafLog.Close()
+		t.Fatalf("expected inner retry loop to stop immediately on mixed conflict+cleanup failure (attempts=%d want 1)", copyCompletions.Load())
+	}
+	for _, p := range stats.Phases {
+		if p.Name == "leaf-generation-pack-1" && p.Status == CompactStoragePhaseStatusDeferred {
+			_ = db.Close()
+			_ = leafLog.Close()
+			t.Fatalf("mixed conflict+cleanup failure was falsely marked deferred: %+v", p)
+		}
+	}
+	if errors.Is(err, ErrRecoveryRequired) {
+		closePoisonedLeafGenerationPackPublicationTestDB(t, db, leafLog)
+	} else {
+		closeLeafGenerationPackPublicationTestDB(t, db, leafLog)
 	}
 }
 

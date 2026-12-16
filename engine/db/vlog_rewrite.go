@@ -4286,6 +4286,12 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 		return nil
 	}
 
+	if vlogRefDelta != nil && systemRoot != 0 {
+		if err := subtractReplacedSystemDescriptorPointers(idx, state, systemRoot, target.descriptorAliases, vlogRefDelta); err != nil {
+			return err
+		}
+	}
+
 	encodedRoot := encodeCollectionRootDescriptorRootID(newCollectionRoot)
 	systemDelta := memtable.NewAppendOnlyWithEntryCapacity(len(target.descriptorAliases))
 	for _, aliasKey := range target.descriptorAliases {
@@ -4373,6 +4379,43 @@ func (db *DB) prepareRewriteOuterLeafDependencyReuse(delta *valueLogRefDelta, ou
 	}
 	delta.outerLeafDependencyReuse = true
 	return addOuterLeafSegmentsToValueLogRefDelta(db.leafPageLog, delta)
+}
+
+func subtractReplacedSystemDescriptorPointers(idx *indexGen, state *DBState, systemRoot uint64, aliasKeys [][]byte, delta *valueLogRefDelta) error {
+	if idx == nil || idx.pager == nil || state == nil || systemRoot == 0 || len(aliasKeys) == 0 || delta == nil {
+		return nil
+	}
+	sysTree := tree.New(idx.pager, newValueReader(state.ValueLogSet), systemRoot)
+	for i, aliasKey := range aliasKeys {
+		if len(aliasKey) == 0 {
+			continue
+		}
+		dup := false
+		for j := 0; j < i; j++ {
+			if bytes.Equal(aliasKeys[j], aliasKey) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		it := sysTree.IteratorWithOptions(aliasKey, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
+		if it.Valid() && bytes.Equal(it.UnsafeKey(), aliasKey) {
+			_, oldPtr, flags := it.UnsafeEntry()
+			if flags&node.FlagPointer != 0 && page.IsValueLogFileID(oldPtr.FileID) {
+				delta.add(oldPtr.FileID, -1)
+			}
+		}
+		if err := it.Error(); err != nil {
+			_ = it.Close()
+			return err
+		}
+		if err := it.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func lookupCollectionRootDescriptorAliases(p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64, key []byte, aliasKeys [][]byte, preferredRoot uint64) (uint64, [][]byte, bool, error) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"reflect"
 	"sync/atomic"
 	"testing"
 
@@ -154,5 +155,97 @@ func TestValueLogRewriteOnline_OuterLeafReuseAvoidsPerBatchCandidateScans(t *tes
 				}
 			}
 		})
+	}
+}
+
+func TestValueLogRewriteOnline_MixedStoragePointerBackedDescriptorRetiresTrackerRef(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	defer func() { _ = leafLog.Close() }()
+	d.SetLeafPageLog(leafLog)
+
+	// Put collection data pointer in segment (lane 0, seq 1) and the system
+	// root descriptor pointer in a separate segment (lane 0, seq 2).
+	val := bytes.Repeat([]byte("mixed-storage-payload|"), 64)
+	dataPtr := appendPointersInNewSegment(t, dir, 0, 1, 50_000, 1, func(int) []byte {
+		return val
+	})[0]
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet(data): %v", err)
+	}
+
+	_, rootIDs, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{
+		{
+			BaseRoot:      0,
+			Iter:          mustFrozenSystemPointerMemtable(t, "doc/p", dataPtr).NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStorageValueLogLeaves,
+		},
+	}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		descPtr := appendPointersInNewSegment(t, dir, 0, 2, 60_000, 1, func(int) []byte {
+			return encodeMaintenanceRootID(rootIDs[0])
+		})[0]
+		if err := d.RefreshValueLogSet(); err != nil {
+			return nil, err
+		}
+		return mustFrozenSystemPointerMemtable(t, maintenanceTestCollectionRootKey, descPtr).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("PublishOrderedRootGroupWithSystemBuilder: %v", err)
+	}
+	if len(rootIDs) != 1 || rootIDs[0] == 0 {
+		t.Fatalf("unexpected collection root IDs: %v", rootIDs)
+	}
+
+	// Warm incremental tracker before rewriting only the data segment.
+	refsBefore, err := d.referencedValueLogSegments(context.Background())
+	if err != nil {
+		t.Fatalf("referencedValueLogSegments(before): %v", err)
+	}
+	if len(refsBefore) < 2 {
+		t.Fatalf("expected both data and descriptor segments referenced before rewrite, got %v", refsBefore)
+	}
+
+	stats, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs: []uint32{dataPtr.FileID},
+		BatchSize:     1,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied != 1 {
+		t.Fatalf("RecordsCopied=%d want 1", stats.RecordsCopied)
+	}
+
+	// Incremental tracker references must exactly match a full reachability scan:
+	// replacing the pointer-backed system descriptor with an inline root ID must
+	// retire the descriptor segment from the tracker as well.
+	trackerRefs, src, err := d.referencedValueLogSegmentsWithSource(context.Background())
+	if err != nil {
+		t.Fatalf("referencedValueLogSegmentsWithSource: %v", err)
+	}
+	if src != valueLogRefResolutionSourceTracker {
+		t.Fatalf("expected tracker resolution source, got %v", src)
+	}
+	scanCounts, _, err := d.scanValueLogRefCounts(context.Background())
+	if err != nil {
+		t.Fatalf("scanValueLogRefCounts: %v", err)
+	}
+	scanRefs := make(map[uint32]struct{}, len(scanCounts))
+	for id, c := range scanCounts {
+		if c > 0 {
+			scanRefs[id] = struct{}{}
+		}
+	}
+	if !reflect.DeepEqual(trackerRefs, scanRefs) {
+		t.Fatalf("incremental tracker refs %v != full scan refs %v (stale pointer-backed descriptor ref leaked)", trackerRefs, scanRefs)
 	}
 }

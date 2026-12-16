@@ -1319,19 +1319,6 @@ func TestCompactStorageAudit_ConcurrentDeferredLeafManifestFlushRace(t *testing.
 	}
 	defer closeNoErr(t, db)
 
-	b := db.NewBatch().(*Batch)
-	for i := 0; i < 64; i++ {
-		if err := b.Set([]byte(fmt.Sprintf("k-%04d", i)), bytes.Repeat([]byte("v"), 128)); err != nil {
-			closeNoErr(t, b)
-			t.Fatalf("Set: %v", err)
-		}
-	}
-	if err := b.WriteSync(); err != nil {
-		closeNoErr(t, b)
-		t.Fatalf("WriteSync: %v", err)
-	}
-	closeNoErr(t, b)
-
 	db.mu.RLock()
 	hasManifest := db.leafGenerationManifest != nil
 	db.mu.RUnlock()

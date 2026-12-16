@@ -24,6 +24,8 @@ const (
 	defaultBgCompactBand1MinBytes          = 16 << 20
 	defaultBgCompactBand2Ratio             = 1.25
 	defaultBgCompactBand2MinBytes          = 128 << 20
+	defaultBgCompactBand1LeafGenCount      = 12
+	defaultBgCompactBand2LeafGenCount      = 24
 	defaultBgCompactMaxBacklogDeferrals    = 3
 	defaultBgCompactMaxBacklogDeferAge     = 2 * time.Minute
 	defaultBgCompactBacklogRetryInterval   = 30 * time.Second
@@ -74,6 +76,7 @@ type bgStorageDebtAssessment struct {
 	totalBytes            int64
 	reclaimableBytes      int64
 	coreReclaimableBytes  int64
+	actionableLeafGens    int
 	bloatRatio            float64
 	indexVacuumActionable bool
 	coreActionable        bool
@@ -1022,7 +1025,14 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		// Track collection/structural progress and core progress independently:
 		// - Structural-only debt returning hookDidWork=false must NOT count as progress.
 		// - Folding one overlay must NOT mask unrelated irreducible core debt.
-		collectionMadeProgress := !assessment.collectionActionable || hookDidWork
+		// - If pending overlays were already folded by a concurrent foreground
+		//   commit between Phase 1 and Phase 2 (no remaining dirty hook state),
+		//   do not treat the benign no-op as a stall.
+		overlayClearedConcurrently := hookPlan.HasPendingOverlays &&
+			hookPlan.ReclaimableBytes <= 0 &&
+			(afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq) &&
+			!db.backend.HasDirtyStorageMaintenanceCoordinatorHooks()
+		collectionMadeProgress := !assessment.collectionActionable || hookDidWork || overlayClearedConcurrently
 		coreMadeProgress := true
 		if assessment.coreActionable {
 			if !coreRan {
@@ -1099,7 +1109,11 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				// so continuous writers do not stall in 10m backoff mid-convergence,
 				// while quiescent or zero-work irreducible debt still backs off.
 				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || deferredOnContention || activeWriteDilution)
+				afterLeafPackGens, _ := actionableCoreLeafPackDebt(afterCoreStats)
+				afterActionableLeafGens := afterLeafPackGens + coreStats.RemainingDebt.LeafGCGenerations
+				leafGensReduced := assessment.actionableLeafGens >= defaultBgCompactBand1LeafGenCount &&
+					afterActionableLeafGens < assessment.actionableLeafGens
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || leafGensReduced || deferredOnContention || activeWriteDilution)
 			}
 		}
 
@@ -1372,6 +1386,7 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 
 	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
 	nonCodecLeafPackGenerations, nonCodecLeafPackBytes := actionableCoreLeafPackDebt(corePlan)
+	actionableLeafGens := nonCodecLeafPackGenerations + corePlan.RemainingDebt.LeafGCGenerations
 	coreActionable := hasActionableBackgroundStorageDebtForPlan(corePlan) &&
 		(!corePlan.RemainingDebt.IndexVacuumRequired || indexVacuumActionable ||
 			nonCodecVlogRewriteSegments > 0 ||
@@ -1387,10 +1402,14 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 
 	band := bgStorageBandConverged
 	switch {
-	case bloatRatio >= defaultBgCompactBand2Ratio || reclaimable >= defaultBgCompactBand2MinBytes || indexVacuumActionable:
+	case bloatRatio >= defaultBgCompactBand2Ratio ||
+		reclaimable >= defaultBgCompactBand2MinBytes ||
+		actionableLeafGens >= defaultBgCompactBand2LeafGenCount ||
+		indexVacuumActionable:
 		band = bgStorageBandBloated
 	case (bloatRatio >= defaultBgCompactBand1Ratio && reclaimable >= defaultBgCompactBand1RatioMinBytes) ||
 		reclaimable >= defaultBgCompactBand1MinBytes ||
+		actionableLeafGens >= defaultBgCompactBand1LeafGenCount ||
 		hookPlan.StructuralDebt ||
 		hookPlan.HasPendingOverlays:
 		band = bgStorageBandModerate
@@ -1401,6 +1420,7 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 		totalBytes:            totalBytes,
 		reclaimableBytes:      reclaimable,
 		coreReclaimableBytes:  coreReclaimable,
+		actionableLeafGens:    actionableLeafGens,
 		bloatRatio:            bloatRatio,
 		indexVacuumActionable: indexVacuumActionable,
 		coreActionable:        coreActionable,

@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -528,6 +529,131 @@ func textIndexMaintenanceDebtFrom(storage TextIndexStorageStats, rewrite TextInd
 		RewriteMergeState:       storage.V2RewriteMergeState,
 		PhysicalReclamationPath: TextIndexPhysicalReclamationTreeDB,
 	}
+}
+
+func textV2StatusMeetsMaintenancePolicy(policy TextIndexMaintenancePolicy, status textV2IndexStatusValue) bool {
+	policy = normalizeTextIndexMaintenancePolicy(policy)
+	if status.DeletedDocuments == 0 && status.MicroPostingBlocks == 0 && status.DeltaPostingBlocks == 0 && status.StalePostings == 0 {
+		return false
+	}
+	deletedRatio := textIndexMaintenanceRatioPPM(status.DeletedDocuments, status.LiveDocuments+status.DeletedDocuments)
+	totalBlocks, ok := status.totalPostingBlocks()
+	if !ok {
+		totalBlocks = math.MaxUint64
+	}
+	debt := TextIndexMaintenanceDebt{
+		Documents:               status.LiveDocuments,
+		LiveDocuments:           status.LiveDocuments,
+		DeletedDocuments:        status.DeletedDocuments,
+		DeletedDocumentRatioPPM: deletedRatio,
+		PostingBlocks:           totalBlocks,
+		SealedPostingBlocks:     status.SealedPostingBlocks,
+		MicroPostingBlocks:      status.MicroPostingBlocks,
+		DeltaPostingBlocks:      status.DeltaPostingBlocks,
+		StalePostings:           status.StalePostings,
+	}
+	triggered, _ := textIndexMaintenanceShouldTrigger(policy, debt, false)
+	return triggered
+}
+
+// textV2StatusMeetsMaintenancePolicyAtSnapshot evaluates both O(1) persisted
+// text-v2 status counters and, only when StalePostings > 0 and an O(1)
+// posting-block lower bound cannot rule out MinStalePostingRatioPPM, performs
+// an early-stopping term-stats sum using the verified text-v2 invariant
+// PostingsRead == sum(termStats.DocumentFrequency) + status.StalePostings.
+//
+// MinRewritePostingBlocks (PostingBlocksWritten + PostingBlocksDeleted) is
+// intentionally left to explicit MaintainTextIndexes rather than this
+// autonomous background gate: computing exact per-term rewrite block counts
+// requires a full posting-block scan, and any optimistic upper bound would
+// cause false-positive StructuralDebt -> MaintainTextIndex no-op ->
+// bgStorageMaintainWorker exponential backoff. (By pigeonhole, unsealed
+// micro+delta counts >= 512 already satisfy MinMicroPostingBlocks=256 or
+// MinDeltaPostingBlocks=256 in O(1).)
+func textV2StatusMeetsMaintenancePolicyAtSnapshot(
+	ctx context.Context,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	def TextIndexDefinition,
+	policy TextIndexMaintenancePolicy,
+	status textV2IndexStatusValue,
+) (bool, error) {
+	policy = normalizeTextIndexMaintenancePolicy(policy)
+	if textV2StatusMeetsMaintenancePolicy(policy, status) {
+		return true, nil
+	}
+	if policy.MinStalePostingRatioPPM == 0 || status.StalePostings == 0 {
+		return false, nil
+	}
+	totalBlocks, ok := status.totalPostingBlocks()
+	if !ok {
+		return false, nil
+	}
+	minPostings := status.StalePostings
+	if totalBlocks > minPostings {
+		minPostings = totalBlocks
+	}
+	if textIndexMaintenanceRatioPPM(status.StalePostings, minPostings) < uint64(policy.MinStalePostingRatioPPM) {
+		return false, nil
+	}
+	termsRootName := collectionTextV2TermsRootName(catalog.meta.Name, def.Name)
+	it, err := collectionIteratorAtCatalogRoot(snap, catalog, termsRootName, nil, nil, false)
+	if err != nil || it == nil {
+		return false, err
+	}
+	defer func() { _ = it.Close() }()
+	var livePostings uint64
+	var steps uint64
+	for it.Valid() {
+		steps++
+		if steps&63 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		if it.IsDeleted() {
+			it.Next()
+			continue
+		}
+		key := it.UnsafeKey()
+		if bytes.Equal(key, encodeTextV2FormatKey()) {
+			it.Next()
+			continue
+		}
+		statsKey, err := decodeTextV2StatsKey(key)
+		if err != nil {
+			return false, err
+		}
+		if statsKey.Kind != textV2KeyKindTermStats {
+			it.Next()
+			continue
+		}
+		termStats, err := decodeTextV2TermStatsValue(it.UnsafeValue())
+		if err != nil {
+			return false, err
+		}
+		if termStats.DocumentFrequency > math.MaxUint64-livePostings {
+			return false, nil
+		}
+		livePostings += termStats.DocumentFrequency
+		totalPostings := livePostings
+		if status.StalePostings > math.MaxUint64-totalPostings {
+			return false, nil
+		}
+		totalPostings += status.StalePostings
+		if textIndexMaintenanceRatioPPM(status.StalePostings, totalPostings) < uint64(policy.MinStalePostingRatioPPM) {
+			return false, nil
+		}
+		it.Next()
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	if status.StalePostings > math.MaxUint64-livePostings {
+		return false, nil
+	}
+	totalPostings := livePostings + status.StalePostings
+	return textIndexMaintenanceRatioPPM(status.StalePostings, totalPostings) >= uint64(policy.MinStalePostingRatioPPM), nil
 }
 
 func textIndexMaintenanceShouldTrigger(policy TextIndexMaintenancePolicy, debt TextIndexMaintenanceDebt, force bool) (bool, string) {

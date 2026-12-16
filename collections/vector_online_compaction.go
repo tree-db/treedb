@@ -65,6 +65,143 @@ func (c *Collection) CompactVectorIndex(ctx context.Context, indexName string) (
 	}
 	defer releaseCompact()
 
+	return c.compactVectorIndexHoldingLock(ctx, cs, indexName, started)
+}
+
+func (c *Collection) compactVectorIndexIfAutoMaintainDue(ctx context.Context, indexName string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if c == nil {
+		return false, errCollectionNil
+	}
+	if c.db == nil {
+		return false, errCollectionDBNil
+	}
+	if _, inFlight := c.inspectOnlineVectorAutoCompactState(indexName); inFlight {
+		return false, nil
+	}
+	var (
+		retrigger   bool
+		retriggerSt *onlineVectorIndexState
+	)
+	cs := c.getOnlineVectorCollectionState()
+	defer func() {
+		if retrigger && retriggerSt != nil {
+			c.maybeTriggerAutoCompaction(cs, retriggerSt)
+		}
+	}()
+	releaseCompact, err := cs.acquireCompact(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer releaseCompact()
+
+	// Recheck eligibility after acquiring compaction ownership so a concurrent
+	// maybeTriggerAutoCompaction that just finished does not trigger a second
+	// redundant rebuild.
+	due, _, _, err := c.vectorIndexesMeetingMaintenancePolicy(ctx)
+	if err != nil {
+		return false, err
+	}
+	stillDue := false
+	for _, name := range due {
+		if name == indexName {
+			stillDue = true
+			break
+		}
+	}
+	if !stillDue {
+		return false, nil
+	}
+	// Coordinate per-index ownership with maybeTriggerAutoCompaction so online
+	// writes arriving during this rebuild coalesce instead of queuing a
+	// duplicate background CompactVectorIndex behind cs.compactSem.
+	def, defErr := c.declaredVectorIndexDefinition(indexName)
+	if defErr != nil {
+		return false, defErr
+	}
+	st := cs.getOrCreate(def)
+	if !st.compacting.CompareAndSwap(false, true) {
+		return false, nil
+	}
+	st.pendingCompaction.Store(false)
+	defer func() {
+		// Release compacting BEFORE checking pendingCompaction so any
+		// concurrent maybeTriggerAutoCompaction that observed compacting=true
+		// and stored pendingCompaction=true is guaranteed to be seen either
+		// by its own retry CAS or by our Swap(false) below (zero lost triggers).
+		st.compacting.Store(false)
+		if st.pendingCompaction.Swap(false) {
+			st.mu.Lock()
+			stillNeeds := st.shouldAutoCompactLocked()
+			st.mu.Unlock()
+			if stillNeeds {
+				retrigger = true
+				retriggerSt = st
+			}
+		}
+	}()
+
+	if _, err := c.compactVectorIndexHoldingLock(ctx, cs, indexName, time.Now()); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (c *Collection) compactOnlineVectorIndexIfNeeded(ctx context.Context, cs *onlineVectorCollectionState, st *onlineVectorIndexState) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c == nil {
+		return errCollectionNil
+	}
+	if c.db == nil {
+		return errCollectionDBNil
+	}
+	releaseCompact, err := cs.acquireCompact(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseCompact()
+
+	st.mu.Lock()
+	hydrated := st.hydrated
+	needed := st.shouldAutoCompactLocked()
+	st.mu.Unlock()
+	if !needed {
+		if hydrated {
+			return nil
+		}
+		// Another index rebuild on the same collection invalidates all sibling
+		// online states (marking hydrated=false) without rebuilding this index.
+		// Check whether this index's own persisted base graph is already current
+		// before skipping the queued compaction.
+		snap := c.db.AcquireSnapshot()
+		if snap == nil {
+			return backenddb.ErrClosed
+		}
+		status, statusErr := c.columnGraphVectorIndexStatusAtSnapshot(st.indexName, snap)
+		_ = snap.Close()
+		if statusErr != nil {
+			return statusErr
+		}
+		if status.Loaded && !status.RebuildNeeded {
+			return nil
+		}
+	}
+	_, err = c.compactVectorIndexHoldingLock(ctx, cs, st.indexName, time.Now())
+	return err
+}
+
+func (c *Collection) compactVectorIndexHoldingLock(ctx context.Context, cs *onlineVectorCollectionState, indexName string, started time.Time) (VectorIndexCompactionStats, error) {
+
 	if err := c.flushBufferedWrites(); err != nil {
 		return VectorIndexCompactionStats{}, err
 	}
@@ -166,7 +303,6 @@ func (c *Collection) maybeTriggerAutoCompaction(cs *onlineVectorCollectionState,
 	ctx := cs.bgCtx
 	cs.bgMu.Unlock()
 
-	indexName := st.indexName
 	go func() {
 		defer cs.bgWG.Done()
 		defer st.compacting.Store(false)
@@ -175,7 +311,7 @@ func (c *Collection) maybeTriggerAutoCompaction(cs *onlineVectorCollectionState,
 			if cs.closed.Load() || ctx.Err() != nil {
 				return
 			}
-			if _, err := c.CompactVectorIndex(ctx, indexName); err != nil {
+			if err := c.compactOnlineVectorIndexIfNeeded(ctx, cs, st); err != nil {
 				if cs.closed.Load() || ctx.Err() != nil {
 					return
 				}

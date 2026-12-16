@@ -15,6 +15,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/pager"
@@ -3270,14 +3271,15 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		}
 	}
 	ridAlloc := newRewriteRIDAllocator(nextRID, opts.ReserveRIDs)
+	compactDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierColdCompact), compresspolicy.StreamObservation{})
 	newWriter := func(startSeq uint32) *rewriteWriter {
 		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, 0, db.valueLogIdentityPins)
 		w.cipher = db.frameCipher
 		w.ConfigureLeafLog(LeafLogDirPath(db.dir), rewriteLeafLogLaneID, startSeq)
 		w.ridAlloc = ridAlloc
-		w.blockCompression = db.valueLogCompression != ValueLogCompressionOff
-		w.blockCodec = valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-		w.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
+		w.blockCompression = compactDec.Enabled
+		w.blockCodec = db.valueLogBlockCodecForTier(compresspolicy.TierColdCompact)
+		w.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierColdCompact)
 		return w
 	}
 	var (
@@ -3286,7 +3288,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		leafDictBytes       []byte
 		leafDictUseRawPages bool
 	)
-	if db.valueLogCompression != ValueLogCompressionOff {
+	if compactDec.Enabled {
 		var (
 			bootstrapWriter *rewriteWriter
 			bootstrapLog    LeafPageLog

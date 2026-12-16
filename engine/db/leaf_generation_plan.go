@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -527,17 +528,10 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 }
 
 func (db *DB) leafGenerationPackTargetCodecIsZSTD() bool {
-	if db == nil || !db.indexOuterLeavesInValueLog || db.valueLogCompression == ValueLogCompressionOff {
+	if db == nil || !db.indexOuterLeavesInValueLog {
 		return false
 	}
-	codec := leafPageBlockCodecFromOptionsWithZSTD(
-		db.valueLogCompression,
-		db.valueLogAutoPolicy,
-		db.valueLogBlockCodec,
-		db.indexOuterLeavesInValueLog,
-		db.allowOuterLeafZSTD,
-	)
-	return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
+	return compresspolicy.TargetCodecIsZSTD(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite))
 }
 
 func (db *DB) leafGenerationHasFastCodecFrames(ctx context.Context, set *valuelog.Set, fileIDs []uint32) (bool, error) {

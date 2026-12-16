@@ -11,11 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 const leafGenerationPackDefaultMinReclaimPerByteCopiedPPM = 10000
@@ -393,9 +394,10 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		return stats, err
 	}
 
-	blockCompression := db.valueLogCompression != ValueLogCompressionOff
-	blockCodec := valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-	leafBlockCodec := leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
+	packDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite), compresspolicy.StreamObservation{})
+	blockCompression := packDec.Enabled
+	blockCodec := db.valueLogRewriteBlockCodec()
+	leafBlockCodec := db.leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
 	var leafDictID uint64
 	var leafDictBytes []byte
 	var leafDictUseRawPages bool

@@ -24,6 +24,7 @@ import (
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/compression"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
@@ -473,29 +474,135 @@ func valuelogBlockCodecFromDB(codec ValueLogBlockCodec) valuelog.BlockCodec {
 	}
 }
 
-func valueLogRewriteBlockCodecFromOptions(compression ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec) valuelog.BlockCodec {
-	switch compression {
-	case ValueLogCompressionBlock, ValueLogCompressionDict:
-		return valuelogBlockCodecFromDB(configured)
-	case 0, ValueLogCompressionAuto:
-		if configured == ValueLogBlockLZ4 || configured == ValueLogBlockZSTD || configured == ValueLogBlockMinLZ {
-			return valuelogBlockCodecFromDB(configured)
-		}
-		if autoPolicy == ValueLogAutoThroughput {
-			return valuelogBlockCodecFromDB(configured)
-		}
-		return valuelog.BlockCodecZSTD
+func dbCompressionModeToPolicy(mode ValueLogCompressionMode) compresspolicy.CompressionMode {
+	switch mode {
+	case ValueLogCompressionOff:
+		return compresspolicy.ModeOff
+	case ValueLogCompressionBlock:
+		return compresspolicy.ModeBlock
+	case ValueLogCompressionDict:
+		return compresspolicy.ModeDict
+	case ValueLogCompressionAuto:
+		return compresspolicy.ModeAuto
 	default:
-		return valuelogBlockCodecFromDB(configured)
+		return compresspolicy.ModeDefault
 	}
 }
 
+func dbAutoPolicyToPolicy(policy ValueLogAutoPolicy) compresspolicy.AutoPolicy {
+	switch policy {
+	case ValueLogAutoThroughput:
+		return compresspolicy.AutoPolicyThroughput
+	case ValueLogAutoSize:
+		return compresspolicy.AutoPolicySize
+	default:
+		return compresspolicy.AutoPolicyBalanced
+	}
+}
+
+func dbDurabilityToPolicy(durability DurabilityMode) compresspolicy.DurabilitySensitivity {
+	switch durability {
+	case DurabilityDurable:
+		return compresspolicy.DurabilityStrictFsync
+	case DurabilityWALOnRelaxed:
+		return compresspolicy.DurabilityRelaxed
+	default:
+		return compresspolicy.DurabilityNoFsync
+	}
+}
+
+func compresspolicyIntentFromOptions(
+	tier compresspolicy.LifecycleTier,
+	goal CompressionGoal,
+	durability DurabilityMode,
+	compression ValueLogCompressionMode,
+	autoPolicy ValueLogAutoPolicy,
+	configured ValueLogBlockCodec,
+	allowOuterLeafZSTD bool,
+	disableGenerational bool,
+) compresspolicy.Intent {
+	return compresspolicy.Intent{
+		Goal:       compresspolicy.CompressionGoal(goal),
+		Tier:       tier,
+		Durability: dbDurabilityToPolicy(durability),
+		Override: compresspolicy.ExplicitOverride{
+			HasMode:             true,
+			Mode:                dbCompressionModeToPolicy(compression),
+			HasBlockCodec:       true,
+			BlockCodec:          valuelogBlockCodecFromDB(configured),
+			HasAutoPolicy:       true,
+			AutoPolicy:          dbAutoPolicyToPolicy(autoPolicy),
+			AllowOuterLeafZSTD:  allowOuterLeafZSTD,
+			DisableGenerational: disableGenerational,
+		},
+	}
+}
+
+func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspolicy.Intent {
+	if db == nil {
+		return compresspolicy.Intent{Tier: tier}
+	}
+	return compresspolicyIntentFromOptions(
+		tier,
+		db.valueLogCompressionGoal,
+		db.durability,
+		db.valueLogCompression,
+		db.valueLogAutoPolicy,
+		db.valueLogBlockCodec,
+		db.allowOuterLeafZSTD,
+		db.valueLogGenerationPolicy == ValueLogGenerationOff,
+	)
+}
+
+func valueLogRewriteBlockCodecForOptions(
+	goal CompressionGoal,
+	durability DurabilityMode,
+	compression ValueLogCompressionMode,
+	autoPolicy ValueLogAutoPolicy,
+	configured ValueLogBlockCodec,
+	disableGenerational bool,
+) valuelog.BlockCodec {
+	intent := compresspolicyIntentFromOptions(
+		compresspolicy.TierGen1WarmRewrite,
+		goal,
+		durability,
+		compression,
+		autoPolicy,
+		configured,
+		false,
+		disableGenerational,
+	)
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone {
+		return valuelogBlockCodecFromDB(configured)
+	}
+	return dec.Codec
+}
+
+func valueLogRewriteBlockCodecFromOptions(compression ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec) valuelog.BlockCodec {
+	return valueLogRewriteBlockCodecForOptions(CompressionGoalAuto, DurabilityWALOffRelaxed, compression, autoPolicy, configured, false)
+}
+
+func (db *DB) valueLogBlockCodecForTier(tier compresspolicy.LifecycleTier) valuelog.BlockCodec {
+	if db == nil {
+		return valuelog.BlockCodecSnappy
+	}
+	dec := compresspolicy.Resolve(db.compressPolicyIntent(tier), compresspolicy.StreamObservation{})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone {
+		return valuelogBlockCodecFromDB(db.valueLogBlockCodec)
+	}
+	return dec.Codec
+}
+
+func (db *DB) valueLogRewriteBlockCodec() valuelog.BlockCodec {
+	return db.valueLogBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
+}
+
 func (db *DB) valueLogRewriteTargetCodecIsZSTD() bool {
-	if db == nil || db.valueLogCompression == ValueLogCompressionOff {
+	if db == nil {
 		return false
 	}
-	c := valueLogRewriteBlockCodecFromOptions(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec)
-	return c == valuelog.BlockCodecZSTD || c == valuelog.BlockCodecZSTDByteSplit4
+	return compresspolicy.TargetCodecIsZSTD(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite))
 }
 
 func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, error) {
@@ -526,32 +633,70 @@ func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, er
 	return has, nil
 }
 
+func leafPageBlockCodecForTier(
+	tier compresspolicy.LifecycleTier,
+	goal CompressionGoal,
+	durability DurabilityMode,
+	compressionMode ValueLogCompressionMode,
+	autoPolicy ValueLogAutoPolicy,
+	configured ValueLogBlockCodec,
+	splitLeafLog bool,
+	allowOuterLeafZSTD bool,
+	disableGenerational bool,
+) valuelog.BlockCodec {
+	if !splitLeafLog && goal == CompressionGoalAuto {
+		return valuelogBlockCodecFromDB(configured)
+	}
+	intent := compresspolicyIntentFromOptions(
+		tier,
+		goal,
+		durability,
+		compressionMode,
+		autoPolicy,
+		configured,
+		allowOuterLeafZSTD,
+		disableGenerational,
+	)
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+	if !dec.Enabled || dec.Codec == valuelog.BlockCodecNone {
+		return valuelogBlockCodecFromDB(configured)
+	}
+	return dec.Codec
+}
+
+func (db *DB) leafPageBlockCodecForTier(tier compresspolicy.LifecycleTier) valuelog.BlockCodec {
+	if db == nil {
+		return valuelog.BlockCodecSnappy
+	}
+	return leafPageBlockCodecForTier(
+		tier,
+		db.valueLogCompressionGoal,
+		db.durability,
+		db.valueLogCompression,
+		db.valueLogAutoPolicy,
+		db.valueLogBlockCodec,
+		db.indexOuterLeavesInValueLog,
+		db.allowOuterLeafZSTD,
+		db.valueLogGenerationPolicy == ValueLogGenerationOff,
+	)
+}
+
 func leafPageBlockCodecFromOptions(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool) valuelog.BlockCodec {
 	return leafPageBlockCodecFromOptionsWithZSTD(compressionMode, autoPolicy, configured, splitLeafLog, true)
 }
 
 func leafPageBlockCodecFromOptionsWithZSTD(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool, allowOuterLeafZSTD bool) valuelog.BlockCodec {
-	_ = allowOuterLeafZSTD
-	codec := valuelogBlockCodecFromDB(configured)
-	if !splitLeafLog {
-		return codec
-	}
-	if compressionMode == 0 {
-		compressionMode = ValueLogCompressionAuto
-	}
-	switch compressionMode {
-	case ValueLogCompressionAuto:
-		if codec == valuelog.BlockCodecLZ4 || codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecMinLZ {
-			return codec
-		}
-		if autoPolicy == ValueLogAutoThroughput {
-			return codec
-		}
-		return valuelog.BlockCodecZSTD
-	case ValueLogCompressionBlock, ValueLogCompressionDict:
-		return codec
-	}
-	return codec
+	return leafPageBlockCodecForTier(
+		compresspolicy.TierGen1WarmRewrite,
+		CompressionGoalAuto,
+		DurabilityWALOffRelaxed,
+		compressionMode,
+		autoPolicy,
+		configured,
+		splitLeafLog,
+		allowOuterLeafZSTD,
+		false,
+	)
 }
 
 func scanValueLogSegmentPreferredDictID(seg *valuelog.File) (uint64, error) {
@@ -2074,9 +2219,10 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if db.indexOuterLeavesInValueLog {
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	}
-	writer.blockCompression = db.valueLogCompression != ValueLogCompressionOff
-	writer.blockCodec = valueLogRewriteBlockCodecFromOptions(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
+	rewriteDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite), compresspolicy.StreamObservation{})
+	writer.blockCompression = rewriteDec.Enabled
+	writer.blockCodec = db.valueLogRewriteBlockCodec()
+	writer.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
 	if writer.blockCompression &&
 		db.valueLogCompression != ValueLogCompressionOff &&
 		db.valueLogCompression != ValueLogCompressionBlock &&
@@ -3775,9 +3921,20 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 	if compressionMode == 0 {
 		compressionMode = ValueLogCompressionAuto
 	}
-	writer.blockCompression = compressionMode != ValueLogCompressionOff
-	writer.blockCodec = valueLogRewriteBlockCodecFromOptions(compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD)
+	offlineIntent := compresspolicyIntentFromOptions(
+		compresspolicy.TierGen1WarmRewrite,
+		opts.ValueLog.CompressionGoal,
+		opts.Durability,
+		compressionMode,
+		opts.ValueLog.AutoPolicy,
+		opts.ValueLog.BlockCodec,
+		opts.ValueLog.AllowOuterLeafZSTD,
+		opts.ValueLog.Generational.Policy == ValueLogGenerationOff,
+	)
+	offlineDec := compresspolicy.Resolve(offlineIntent, compresspolicy.StreamObservation{})
+	writer.blockCompression = offlineDec.Enabled
+	writer.blockCodec = valueLogRewriteBlockCodecForOptions(opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
 	if err := writer.ensureWriter(); err != nil {
 		return stats, err
 	}

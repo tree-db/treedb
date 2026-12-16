@@ -343,6 +343,22 @@ func TestPGWirePopulateRecordReviewDescribe(t *testing.T) {
 		row  [][]byte
 	}{
 		{
+			`SELECT Amount, "AMOUNT" FROM (SELECT * FROM jsonb_populate_record(NULL::shape, '{"amount":7,"AMOUNT":"exact"}')) s`,
+			[]string{"amount", "AMOUNT"}, []uint32{OIDInt4, OIDText}, [][]byte{[]byte("7"), []byte("exact")},
+		},
+		{
+			`WITH s AS (SELECT Amount, "AMOUNT" FROM jsonb_populate_record(NULL::shape, '{"amount":7,"AMOUNT":"exact"}')) SELECT s.Amount, s."AMOUNT" FROM s`,
+			[]string{"amount", "AMOUNT"}, []uint32{OIDInt4, OIDText}, [][]byte{[]byte("7"), []byte("exact")},
+		},
+		{
+			`SELECT s.Amount, s."AMOUNT" FROM (SELECT 1 AS id) t CROSS JOIN (SELECT * FROM jsonb_populate_record(NULL::shape, '{"amount":7,"AMOUNT":"exact"}')) s`,
+			[]string{"amount", "AMOUNT"}, []uint32{OIDInt4, OIDText}, [][]byte{[]byte("7"), []byte("exact")},
+		},
+		{
+			`SELECT s.Amount, s."AMOUNT" FROM (SELECT * FROM (SELECT Amount, "AMOUNT" FROM jsonb_populate_record(NULL::shape, '{"amount":7,"AMOUNT":"exact"}')) a) s`,
+			[]string{"amount", "AMOUNT"}, []uint32{OIDInt4, OIDText}, [][]byte{[]byte("7"), []byte("exact")},
+		},
+		{
 			`SELECT R.Amount, R."AMOUNT", R.dates FROM jsonb_populate_record(NULL::shape, '{"amount":7,"AMOUNT":"exact","dates":["2026-12-15"]}') AS R`,
 			[]string{"amount", "AMOUNT", "dates"}, []uint32{OIDInt4, OIDText, OIDDateArray}, [][]byte{[]byte("7"), []byte("exact"), []byte("{2026-12-15}")},
 		},

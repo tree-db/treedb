@@ -8,8 +8,8 @@ import (
 	"sort"
 	"sync"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 )
@@ -544,6 +544,53 @@ func (db *DB) FragmentationReport() (map[string]string, error) {
 	return out, nil
 }
 
+const maxFragmentationPageSetBitPages uint64 = 1 << 30 // 128 MiB bitset covers up to 4 TiB of 4 KiB pages.
+
+// fragmentationPageSet tracks visited page IDs using 1 bit per pager-backed
+// page (cutting multi-hundred-GiB index.db scans from multi-GiB Go maps to a
+// few MiB) with a lazy overflow map for out-of-range or encoded bank IDs.
+type fragmentationPageSet struct {
+	bits     []uint64
+	limit    uint64
+	overflow map[uint64]struct{}
+}
+
+func newFragmentationPageSet(totalPages uint64) fragmentationPageSet {
+	limit := totalPages
+	if limit > maxFragmentationPageSetBitPages {
+		limit = maxFragmentationPageSetBitPages
+	}
+	if limit == 0 {
+		return fragmentationPageSet{}
+	}
+	words := (limit + 63) / 64
+	return fragmentationPageSet{
+		bits:  make([]uint64, words),
+		limit: limit,
+	}
+}
+
+// add records pageID in the set and reports whether it was newly added.
+func (s *fragmentationPageSet) add(pageID uint64) bool {
+	if pageID < s.limit {
+		word := pageID >> 6
+		mask := uint64(1) << (pageID & 63)
+		if s.bits[word]&mask != 0 {
+			return false
+		}
+		s.bits[word] |= mask
+		return true
+	}
+	if s.overflow == nil {
+		s.overflow = make(map[uint64]struct{})
+	}
+	if _, seen := s.overflow[pageID]; seen {
+		return false
+	}
+	s.overflow[pageID] = struct{}{}
+	return true
+}
+
 type collectionRootFragmentation struct {
 	systemPages        uint64
 	roots              uint64
@@ -554,7 +601,7 @@ type collectionRootFragmentation struct {
 	internalPages      uint64
 	emptyLeafPages     uint64
 	underfullLeafPages uint64
-	uniquePageIDs      map[uint64]struct{}
+	uniquePageIDs      fragmentationPageSet
 	duplicatePages     uint64
 	minPageID          uint64
 	maxPageID          uint64
@@ -574,10 +621,11 @@ func collectionRootFragmentationStatsWithContext(ctx context.Context, idx *index
 	if err := ctx.Err(); err != nil {
 		return collectionRootFragmentation{}, err
 	}
-	out := collectionRootFragmentation{uniquePageIDs: make(map[uint64]struct{})}
+	var out collectionRootFragmentation
 	if idx == nil || idx.pager == nil || state == nil || state.SystemRootPageID == 0 {
 		return out, nil
 	}
+	out.uniquePageIDs = newFragmentationPageSet(idx.pager.PageCount())
 	reader := newValueReader(state.ValueLogSet)
 	sysTree := tree.New(idx.pager, reader, state.SystemRootPageID)
 	if err := sysTree.WalkPages(func(pageID uint64, _ node.Node) error {
@@ -619,11 +667,10 @@ func collectionRootFragmentationStatsWithContext(ctx context.Context, idx *index
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if _, seen := out.uniquePageIDs[pageID]; seen {
+			if !out.uniquePageIDs.add(pageID) {
 				out.duplicatePages++
 				return nil
 			}
-			out.uniquePageIDs[pageID] = struct{}{}
 			domain, local, err := fragmentationPhysicalDomain(idx.pager, pageID)
 			if err != nil {
 				return err

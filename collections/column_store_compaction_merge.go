@@ -218,9 +218,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 	for _, col := range targetCols {
 		wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
 	}
-	if isAutoTarget {
-		wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedcolumn.CompressionNone
-	}
+	wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedColumnAdapterPrimaryIDDefinition(adapterOpts).Compression
 	typedPartRefByGen := make(map[uint64]ColumnAssetRef)
 	for _, rec := range state.records {
 		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
@@ -430,10 +428,11 @@ func (c *Collection) typedColumnPartNeedsConcreteRecompress(
 	if err != nil {
 		return false, err
 	}
-	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols))
+	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols)+1)
 	for _, col := range targetCols {
 		wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
 	}
+	wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedColumnAdapterPrimaryIDDefinition(adapterOpts).Compression
 	var ref ColumnAssetRef
 	found := false
 	for _, rec := range state.records {

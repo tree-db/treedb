@@ -1967,9 +1967,8 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 					for _, col := range targetCols {
 						wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
 					}
-					if isAutoTarget {
-						wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedcolumn.CompressionNone
-					} else if adapterOpts.SectionCompressionSet && adapterOpts.SectionCompression == typedcolumn.CompressionNone {
+					wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedColumnAdapterPrimaryIDDefinition(adapterOpts).Compression
+					if !isAutoTarget && adapterOpts.SectionCompressionSet && adapterOpts.SectionCompression == typedcolumn.CompressionNone {
 						wantSectionNone = true
 					}
 					checkCodec = len(wantCompressionByCol) > 0

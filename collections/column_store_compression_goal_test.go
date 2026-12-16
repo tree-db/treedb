@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	"treedb.dev/internal/compresspolicy"
@@ -1039,6 +1040,147 @@ func TestColumnStoreGoalBalancedWithExplicitZSTDOverrideIdempotent(t *testing.T)
 			}
 			if st2.Compacted {
 				t.Fatal("expected second identical GoalBalanced+zstd compaction to be a no-op")
+			}
+		})
+	}
+}
+
+func TestColumnStoreGoalOffRewritesCompressedPrimaryIDWithIncompressibleUserCol(t *testing.T) {
+	ctx := context.Background()
+
+	inspectColumnSections := func(t *testing.T, col *Collection) map[string]typedcolumn.Compression {
+		t.Helper()
+		state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+		if err != nil {
+			t.Fatalf("loadColumnStoreCompactionState: %v", err)
+		}
+		defer closeState()
+		readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(
+			col.db.ColumnAssetRootDir(),
+			state.cfg.AssetManager.Namespace,
+			ColumnAssetReadIntegrityVerify,
+		)
+		if err != nil {
+			t.Fatalf("newColumnPhysicalAssetReadCache: %v", err)
+		}
+		defer func() { _ = readCache.close() }()
+		codecs := make(map[string]typedcolumn.Compression)
+		for _, rec := range state.records {
+			part, err := decodeColumnManifestPartRecord(rec.value)
+			if err != nil || part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart || part.AssetRef.PartID != typedColumnPartAssetPartID {
+				continue
+			}
+			img, err := readTypedColumnPartImageManifestForCompaction(&readCache, part.AssetRef)
+			if err != nil {
+				t.Fatalf("readTypedColumnPartImageManifest: %v", err)
+			}
+			for _, sec := range img.Sections {
+				if sec.Kind == typedcolumn.ColumnPartImageSectionColumnData {
+					codecs[sec.Column] = sec.Compression
+				}
+			}
+		}
+		return codecs
+	}
+
+	for _, globalSort := range []bool{false, true} {
+		name := "window_merge"
+		if globalSort {
+			name = "global_sort_merge"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, mgr := ac2OpenDB(t, dir, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = d.Close()
+			}()
+
+			// Single incompressible user column + uncompressed auxiliary sections,
+			// while sequential __treedb_primary_id is MinLZ-compressed under AutoCodec.
+			cfg := &ColumnStoreConfig{
+				Enabled:                       true,
+				RetainedPayload:               ColumnRetainedPayloadNonColumn,
+				TypedColumnCompression:        ColumnStoreTypedColumnCompressionAuto,
+				TypedColumnSectionCompression: ColumnStoreTypedColumnCompressionNone,
+				Columns: []ColumnStoreColumn{
+					{
+						Name:      "entropy",
+						Path:      "entropy",
+						ValueType: ColumnStoreValueInt64,
+						Owner:     TypedStorageOwnerColumnPart,
+					},
+				},
+				SortKey: []ColumnSortKey{
+					{Column: "entropy"},
+				},
+			}
+			col := ac2CreateCollection(t, mgr, "cg_off_primary_id_"+name, cfg)
+
+			const rows = 1024
+			vals := make([]int64, rows)
+			x := uint64(0xdeadbeefcafebabe)
+			for i := 0; i < rows; i++ {
+				x += 0x9e3779b97f4a7c15
+				z := x
+				z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+				z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+				z ^= z >> 31
+				vals[i] = int64(z)
+			}
+			// Pre-sort by the sort key so sequential primary IDs remain
+			// monotonic (1..1024 -> compressible) while adjacent 64-bit
+			// random sort-key deltas (~2^54) remain incompressible (none).
+			slices.Sort(vals)
+			ids := make([][]byte, rows)
+			docs := make([][]byte, rows)
+			for i, v := range vals {
+				ids[i] = []byte(fmt.Sprintf("pid-%06d", i))
+				docs[i] = []byte(fmt.Sprintf(`{"_id":%q,"entropy":%d}`, ids[i], v))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			before := inspectColumnSections(t, col)
+			if before["entropy"] != typedcolumn.CompressionNone {
+				t.Fatalf("before entropy codec=%s want none", before["entropy"])
+			}
+			if before[typedColumnAdapterPrimaryIDColumn] == typedcolumn.CompressionNone {
+				t.Fatalf("expected compressed __treedb_primary_id before GoalOff compaction, got %v", before)
+			}
+
+			// CompressionGoalOff must detect the compressed __treedb_primary_id
+			// even though the sole user column is already raw and aux sections are none.
+			st1, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				GlobalSortMerge:      globalSort,
+				TargetMergedPartRows: 8192,
+				CompressionGoal:      CompressionGoalOff,
+			})
+			if err != nil {
+				t.Fatalf("first ColumnStoreCompact(GoalOff): %v", err)
+			}
+			if !st1.Compacted {
+				t.Fatal("expected GoalOff compaction to rewrite compressed __treedb_primary_id")
+			}
+
+			after := inspectColumnSections(t, col)
+			if after[typedColumnAdapterPrimaryIDColumn] != typedcolumn.CompressionNone {
+				t.Fatalf("after __treedb_primary_id codec=%s want none", after[typedColumnAdapterPrimaryIDColumn])
+			}
+
+			st2, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				GlobalSortMerge:      globalSort,
+				TargetMergedPartRows: 8192,
+				CompressionGoal:      CompressionGoalOff,
+			})
+			if err != nil {
+				t.Fatalf("second ColumnStoreCompact(GoalOff): %v", err)
+			}
+			if st2.Compacted {
+				t.Fatal("expected second GoalOff compaction to be a no-op")
 			}
 		})
 	}

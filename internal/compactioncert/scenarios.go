@@ -529,6 +529,8 @@ func executeContinuousKVWorkload(
 		return writerErr
 	}
 
+	compactionsBeforeWrites := parseStatUint64(store.Stats(), "treedb.bg_storage_compact.compactions")
+
 	go func() {
 		defer close(writerDoneCh)
 		version := uint64(2)
@@ -614,7 +616,7 @@ func executeContinuousKVWorkload(
 		}
 	}()
 
-	err := observeAndConverge(ctx, dir, spec.Budgets, store.Stats, &writeOps, &liveBytes, &totalWritten, getWriterErr, writerStopCh, writerDoneCh, res)
+	err := observeAndConverge(ctx, dir, spec.Budgets, store.Stats, compactionsBeforeWrites, &writeOps, &liveBytes, &totalWritten, getWriterErr, writerStopCh, writerDoneCh, res)
 	if err != nil {
 		return nil, err
 	}
@@ -766,6 +768,8 @@ func runCollectionsScenario(ctx context.Context, spec ScenarioSpec, dir string, 
 		return writerErr
 	}
 
+	compactionsBeforeWrites := parseStatUint64(statsFn(), "treedb.bg_storage_compact.compactions")
+
 	go func() {
 		defer close(writerDoneCh)
 		version := uint64(2)
@@ -864,7 +868,7 @@ func runCollectionsScenario(ctx context.Context, spec ScenarioSpec, dir string, 
 		}
 	}()
 
-	if err := observeAndConverge(ctx, dir, spec.Budgets, statsFn, &writeOps, &liveBytes, &totalWritten, getWriterErr, writerStopCh, writerDoneCh, res); err != nil {
+	if err := observeAndConverge(ctx, dir, spec.Budgets, statsFn, compactionsBeforeWrites, &writeOps, &liveBytes, &totalWritten, getWriterErr, writerStopCh, writerDoneCh, res); err != nil {
 		return err
 	}
 
@@ -953,11 +957,26 @@ func runCollectionsScenario(ctx context.Context, spec ScenarioSpec, dir string, 
 	return nil
 }
 
+var (
+	observeMinActiveDuration = 2 * time.Second
+	observeActiveWindow      = 35 * time.Second
+	observeSettleWindow      = 15 * time.Second
+	observePollInterval      = 100 * time.Millisecond
+)
+
+func compactionsDelta(cur, baseline uint64) uint64 {
+	if cur <= baseline {
+		return 0
+	}
+	return cur - baseline
+}
+
 func observeAndConverge(
 	ctx context.Context,
 	dir string,
 	budgets CaseBudgets,
 	statsFn func() map[string]string,
+	compactionsBeforeWrites uint64,
 	writeOps *atomic.Int64,
 	liveBytes *atomic.Int64,
 	totalWritten *atomic.Int64,
@@ -971,15 +990,20 @@ func observeAndConverge(
 		peakLeafVLogFiles int
 		writerStopped     bool
 	)
-	stopWriter := func() {
+	stopWriter := func() error {
 		if writerStopped {
-			return
+			return nil
 		}
 		writerStopped = true
 		close(writerStopCh)
-		<-writerDoneCh
+		select {
+		case <-writerDoneCh:
+			return nil
+		case <-ctx.Done():
+			return fmt.Errorf("stop writer timed out waiting for active write: %w", ctx.Err())
+		}
 	}
-	defer stopWriter()
+	defer func() { _ = stopWriter() }()
 
 	sampleDisk := func() (diskMetrics, error) {
 		m, err := measureStorageDir(dir)
@@ -997,11 +1021,11 @@ func observeAndConverge(
 
 	// Phase 1: Active continuous-writer phase.
 	// Wait until minimum writes have elapsed AND autonomous bgStorageMaintainWorker
-	// has completed >= MinBGCompactionsDuringWrites while writes are still running.
+	// has completed >= MinBGCompactionsDuringWrites after seeding while writes are still running.
 	activeStart := time.Now()
-	minActiveDuration := 2 * time.Second
-	activeDeadline := time.Now().Add(35 * time.Second)
-	pollTicker := time.NewTicker(100 * time.Millisecond)
+	minActiveDuration := observeMinActiveDuration
+	activeDeadline := time.Now().Add(observeActiveWindow)
+	pollTicker := time.NewTicker(observePollInterval)
 	defer pollTicker.Stop()
 
 	for {
@@ -1014,9 +1038,10 @@ func observeAndConverge(
 		st := statsFn()
 		runs := parseStatUint64(st, "treedb.bg_storage_compact.runs")
 		compactions := parseStatUint64(st, "treedb.bg_storage_compact.compactions")
+		duringWrites := compactionsDelta(compactions, compactionsBeforeWrites)
 		res.BGCompactionRuns = runs
 		res.BGCompactions = compactions
-		res.BGCompactionsDuringWrite = compactions
+		res.BGCompactionsDuringWrite = duringWrites
 		res.LastBGBand = parseStatInt(st, "treedb.bg_storage_compact.band")
 		res.NoProgressStreak = parseStatUint64(st, "treedb.bg_storage_compact.no_progress_streak")
 		res.StaleAuditStreak = parseStatUint64(st, "treedb.bg_storage_compact.stale_audit_streak")
@@ -1025,7 +1050,7 @@ func observeAndConverge(
 
 		ops := writeOps.Load()
 		enoughWrites := ops >= budgets.MinWriteOps && totalWritten.Load() >= 4*maxInt64(liveBytes.Load(), 1)
-		enoughCompactions := compactions >= budgets.MinBGCompactionsDuringWrites
+		enoughCompactions := duringWrites >= budgets.MinBGCompactionsDuringWrites
 		if enoughWrites && enoughCompactions && time.Since(activeStart) >= minActiveDuration {
 			break
 		}
@@ -1044,20 +1069,22 @@ func observeAndConverge(
 				res.FinalLeafVLogFiles = cur.LeafVLogFiles
 				res.FinalValueVLogFiles = cur.ValueVLogFiles
 			}
-			return fmt.Errorf("case context expired during active continuous writes (ops=%d runs=%d compactions=%d): %w",
-				ops, runs, compactions, ctx.Err())
+			return fmt.Errorf("case context expired during active continuous writes (ops=%d runs=%d compactions=%d during_writes=%d): %w",
+				ops, runs, compactions, duringWrites, ctx.Err())
 		case <-pollTicker.C:
 		}
 	}
 
 	// Stop the continuous writer cleanly and check for any late write error.
-	stopWriter()
+	if err := stopWriter(); err != nil {
+		return err
+	}
 	if wErr := getWriterErr(); wErr != nil {
 		return wErr
 	}
 
 	// Phase 2: Bounded autonomous convergence settle window (no manual compaction calls).
-	settleDeadline := time.Now().Add(15 * time.Second)
+	settleDeadline := time.Now().Add(observeSettleWindow)
 	var finalDisk diskMetrics
 	for {
 		var err error

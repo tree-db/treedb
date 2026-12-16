@@ -145,6 +145,9 @@ type Result struct {
 	Cases         []CaseResult `json:"cases"`
 }
 
+// scenarioRunnerFn is an unexported seam for deterministic timeout testing.
+var scenarioRunnerFn = runScenario
+
 // Run executes the requested scenario subset, verifies all hard invariants,
 // optionally emits JSON/Markdown summaries, and returns a non-nil error if any
 // case fails or is skipped.
@@ -176,8 +179,13 @@ func Run(cfg Config) (Result, error) {
 			return Result{}, fmt.Errorf("compactioncert: create output dir %q: %w", workRoot, err)
 		}
 	}
+	anyTimedOut := false
 	if cleanupWorkRoot {
-		defer func() { _ = os.RemoveAll(workRoot) }()
+		defer func() {
+			if !anyTimedOut {
+				_ = os.RemoveAll(workRoot)
+			}
+		}()
 	}
 
 	start := time.Now()
@@ -204,31 +212,61 @@ func Run(cfg Config) (Result, error) {
 			return result, fmt.Errorf("compactioncert: create case dir %q: %w", caseDir, err)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), caseTimeout)
-		caseRes := runScenario(ctx, spec, caseDir)
+		caseCtx, cancel := context.WithTimeout(context.Background(), caseTimeout)
+		caseStart := time.Now()
+		done := make(chan CaseResult, 1)
+		runner := scenarioRunnerFn
+		go func() {
+			done <- runner(caseCtx, spec, caseDir)
+		}()
+
+		var (
+			caseRes  CaseResult
+			timedOut bool
+		)
+		select {
+		case caseRes = <-done:
+		case <-caseCtx.Done():
+			timedOut = true
+			anyTimedOut = true
+			caseRes = CaseResult{
+				ID:                      spec.ID,
+				Mode:                    spec.Mode,
+				Encrypted:               spec.Encrypted,
+				Status:                  StatusFailed,
+				DurationMS:              time.Since(caseStart).Milliseconds(),
+				MaxBloatRatioCeiling:    spec.Budgets.MaxFinalBloatRatio,
+				MaxLeafVLogFilesCeiling: spec.Budgets.MaxFinalLeafVLogFiles,
+				MaxVMADeltaCeiling:      spec.Budgets.MaxVMADelta,
+				MaxFDDeltaCeiling:       spec.Budgets.MaxFDDelta,
+				Error:                   fmt.Sprintf("case_timeout_exceeded: case %q exceeded %s (%v)", spec.ID, caseTimeout, caseCtx.Err()),
+			}
+		}
 		cancel()
 
-		effectiveBudgets := spec.Budgets
-		if raceDetectorEnabled {
-			// Under Go's -race detector, ThreadSanitizer maps shadow-memory VMAs in
-			// /proc/self/maps unrelated to TreeDB mmaps. Keep FD, bloat, leaf-file,
-			// close-latency, and parity checks strictly enforced under -race while
-			// enforcing MaxVMADelta on all non-race / CGO_ENABLED=0 runs.
-			effectiveBudgets.MaxVMADelta = 0
-			caseRes.MaxVMADeltaCeiling = 0
-		}
+		if !timedOut {
+			effectiveBudgets := spec.Budgets
+			if raceDetectorEnabled {
+				// Under Go's -race detector, ThreadSanitizer maps shadow-memory VMAs in
+				// /proc/self/maps unrelated to TreeDB mmaps. Keep FD, bloat, leaf-file,
+				// close-latency, and parity checks strictly enforced under -race while
+				// enforcing MaxVMADelta on all non-race / CGO_ENABLED=0 runs.
+				effectiveBudgets.MaxVMADelta = 0
+				caseRes.MaxVMADeltaCeiling = 0
+			}
 
-		if invErr := EvaluateCaseInvariants(caseRes, effectiveBudgets); invErr != nil {
-			if caseRes.Status != StatusSkipped {
-				caseRes.Status = StatusFailed
+			if invErr := EvaluateCaseInvariants(caseRes, effectiveBudgets); invErr != nil {
+				if caseRes.Status != StatusSkipped {
+					caseRes.Status = StatusFailed
+				}
+				if caseRes.Error == "" {
+					caseRes.Error = invErr.Error()
+				} else if !strings.Contains(caseRes.Error, invErr.Error()) {
+					caseRes.Error = caseRes.Error + "; " + invErr.Error()
+				}
+			} else {
+				caseRes.Status = StatusPassed
 			}
-			if caseRes.Error == "" {
-				caseRes.Error = invErr.Error()
-			} else if !strings.Contains(caseRes.Error, invErr.Error()) {
-				caseRes.Error = caseRes.Error + "; " + invErr.Error()
-			}
-		} else {
-			caseRes.Status = StatusPassed
 		}
 
 		switch caseRes.Status {
@@ -243,8 +281,9 @@ func Run(cfg Config) (Result, error) {
 		}
 		result.Cases = append(result.Cases, caseRes)
 
-		// Clean per-case DB directory when not retaining explicit output artifacts.
-		if cleanupWorkRoot {
+		// Clean per-case DB directory when not retaining explicit output artifacts,
+		// skipping cleanup if the timed-out goroutine may still own open handles.
+		if cleanupWorkRoot && !timedOut {
 			_ = os.RemoveAll(caseDir)
 		}
 	}

@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	envVlogAppendLanes               = "TREEDB_VLOG_APPEND_LANES"
-	maxNativeRootValueLogAppendLanes = 16
+	envVlogAppendLanes                = "TREEDB_VLOG_APPEND_LANES"
+	defaultMaxNativeRootValueLogLanes = 8
+	maxNativeRootValueLogAppendLanes  = 16
 )
 
 func parseNativeRootValueLogAppendLanesOverride(raw string) int {
@@ -53,17 +54,17 @@ func (db *DB) resolveNativeRootValueLogAppendWidth() int {
 
 func nativeRootValueLogAppendWidth(physicalCores, gomaxprocs int) int {
 	parallelism := physicalCores
-	if gomaxprocs > parallelism {
+	if parallelism <= 0 {
+		parallelism = gomaxprocs
+	} else if gomaxprocs > 0 && gomaxprocs < parallelism {
 		parallelism = gomaxprocs
 	}
 	if parallelism <= 0 {
 		parallelism = runtime.GOMAXPROCS(0)
 	}
 	switch {
-	case parallelism >= 16:
-		return 16
-	case parallelism >= 8:
-		return 8
+	case parallelism >= defaultMaxNativeRootValueLogLanes:
+		return defaultMaxNativeRootValueLogLanes
 	case parallelism >= 4:
 		return 4
 	case parallelism >= 2:

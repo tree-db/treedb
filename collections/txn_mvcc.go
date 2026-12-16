@@ -258,6 +258,10 @@ type txnCollectionState struct {
 	existedInSnap bool
 }
 
+func (st *txnCollectionState) hasStagedDDL() bool {
+	return st.stagedCreated || st.stagedDropped || st.schemaAltered || st.indexAltered
+}
+
 type txnSavepointCollection struct {
 	writes        map[string]txnStagedWrite
 	hasWrites     bool
@@ -464,6 +468,11 @@ func (tx *Transaction) RefreshSnapshot() error {
 	}
 
 	for name, st := range tx.collections {
+		// An uncommitted CREATE has no backing collection or snapshot view.
+		// Its schema and data live entirely in the transaction overlay.
+		if !st.existedInSnap && st.col == nil {
+			continue
+		}
 		var (
 			view        *CollectionReadView
 			meta        CollectionMeta
@@ -480,7 +489,9 @@ func (tx *Transaction) RefreshSnapshot() error {
 			if errors.Is(err, tree.ErrKeyNotFound) {
 				view = nil
 			} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
-				if !st.hasWrites && !tx.hasRowLockOnCollectionLocked(name) {
+				// Keep staged DDL tied to its original identity. Otherwise a
+				// refresh could hide a concurrent schema change from commit.
+				if !st.hasWrites && !st.hasStagedDDL() && !tx.hasRowLockOnCollectionLocked(name) {
 					incarnation = view.nativeRead.collection.incarnation
 					docGen = view.nativeRead.collection.documentGeneration
 				}
@@ -515,12 +526,17 @@ func (tx *Transaction) RefreshSnapshot() error {
 
 	var closeErr error
 	for name, st := range tx.collections {
+		rv, ok := rebuilt[name]
+		if !ok {
+			continue
+		}
 		if st.view != nil {
 			closeErr = errors.Join(closeErr, st.view.Close())
 		}
-		rv := rebuilt[name]
 		st.view = rv.view
-		st.meta = rv.meta
+		if !st.hasStagedDDL() {
+			st.meta = rv.meta
+		}
 		st.nativeIncarnation = rv.incarnation
 		st.nativeDocGen = rv.docGen
 
@@ -3136,7 +3152,7 @@ func (tx *Transaction) StagedDDLCollections() []TxnStagedDDLState {
 	defer tx.mu.Unlock()
 	var out []TxnStagedDDLState
 	for _, st := range tx.collections {
-		if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && !st.indexAltered {
+		if !st.hasStagedDDL() {
 			continue
 		}
 		out = append(out, TxnStagedDDLState{

@@ -459,7 +459,7 @@ func TestRawKVBatchCompressBitIdenticalAndRoundTrip(t *testing.T) {
 	}
 
 	refDst := make([]byte, minlz.MaxEncodedLen(len(raw)))
-	refComp := minlz.TryEncode(refDst, raw, rawKVBatchMinLZLevel)
+	refComp := minlz.TryEncode(refDst, raw, commitLogMinLZEncodeLevel(len(raw)))
 	if !bytes.Equal(comp[rawKVBatchCompressedHeaderSize:], refComp) {
 		t.Fatalf("pooled MinLZ output differs from minlz.TryEncode reference (got %d bytes, want %d bytes)",
 			len(comp)-rawKVBatchCompressedHeaderSize, len(refComp))
@@ -477,6 +477,102 @@ func TestRawKVBatchCompressBitIdenticalAndRoundTrip(t *testing.T) {
 			!bytes.Equal(gotOps[i].Key, wantOps[i].Key) || !bytes.Equal(gotOps[i].Value, wantOps[i].Value) {
 			t.Fatalf("op[%d] mismatch: got=%+v want=%+v", i, gotOps[i], wantOps[i])
 		}
+	}
+}
+
+func TestCommitLogMinLZSIMDCalibration(t *testing.T) {
+	isMinLZSIMD := func(t *testing.T, enc []byte) bool {
+		t.Helper()
+		if len(enc) < 2 || enc[0] != 0 {
+			t.Fatalf("unexpected MinLZ stream header: len=%d first=%#x", len(enc), enc[0])
+		}
+		v, n := binary.Uvarint(enc[1:])
+		if n <= 0 {
+			t.Fatalf("invalid MinLZ length varint")
+		}
+		return v >= 1<<24
+	}
+
+	for _, tc := range []struct {
+		rawLen int
+		want   int
+	}{
+		{0, minlz.LevelFastest},
+		{16 << 10, minlz.LevelFastest},
+		{commitLogMinLZSIMDMinBytes - 1, minlz.LevelFastest},
+		{commitLogMinLZSIMDMinBytes, minlz.LevelFastestSIMD},
+		{128 << 10, minlz.LevelFastestSIMD},
+	} {
+		if got := commitLogMinLZEncodeLevel(tc.rawLen); got != tc.want {
+			t.Fatalf("commitLogMinLZEncodeLevel(%d)=%d want %d", tc.rawLen, got, tc.want)
+		}
+	}
+
+	// RawKVBatch <64 KiB uses scalar LevelFastest; >=64 KiB uses LevelFastestSIMD.
+	for _, tc := range []struct {
+		name     string
+		ops      int
+		wantSIMD bool
+	}{
+		{name: "rawkv_small_scalar", ops: 120, wantSIMD: false},
+		{name: "rawkv_large_simd", ops: 400, wantSIMD: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantOps, raw := rawKVWALCompressTestBuildBatch(t, tc.ops, 256, true, true, "repeat_tail64")
+			if tc.wantSIMD && len(raw) < commitLogMinLZSIMDMinBytes {
+				t.Fatalf("test setup: expected >=64 KiB raw, got %d", len(raw))
+			}
+			if !tc.wantSIMD && (len(raw) < rawKVBatchCompressMinBytes || len(raw) >= commitLogMinLZSIMDMinBytes) {
+				t.Fatalf("test setup: expected raw in [16 KiB, 64 KiB), got %d", len(raw))
+			}
+			dst := make([]byte, 0, RawKVBatchCompressedScratchCap(len(raw)))
+			comp, ok := CompressRawKVBatchPayloadTo(dst, raw)
+			if !ok {
+				t.Fatalf("expected %d B batch to compress", len(raw))
+			}
+			if gotVer := binary.LittleEndian.Uint16(comp[0:2]); gotVer != rawKVBatchPayloadVersionMinLZ {
+				t.Fatalf("compressed version=%d want %d", gotVer, rawKVBatchPayloadVersionMinLZ)
+			}
+			if got := isMinLZSIMD(t, comp[rawKVBatchCompressedHeaderSize:]); got != tc.wantSIMD {
+				t.Fatalf("rawLen=%d SIMD=%v want %v", len(raw), got, tc.wantSIMD)
+			}
+			gotOps, err := DecodeRawKVBatchPayload(comp)
+			if err != nil {
+				t.Fatalf("DecodeRawKVBatchPayload: %v", err)
+			}
+			if len(gotOps) != len(wantOps) {
+				t.Fatalf("decoded len=%d want %d", len(gotOps), len(wantOps))
+			}
+		})
+	}
+
+	// BSON columnar MinLZ helper <64 KiB uses scalar LevelFastest; >=64 KiB uses LevelFastestSIMD.
+	for _, tc := range []struct {
+		name     string
+		size     int
+		wantSIMD bool
+	}{
+		{name: "bson_col_16KiB_scalar", size: 16 << 10, wantSIMD: false},
+		{name: "bson_col_64KiB_simd", size: 64 << 10, wantSIMD: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := bytes.Repeat([]byte("bson-columnar-record-field-alpha-0123456789-"), tc.size/44+1)[:tc.size]
+			dst := make([]byte, minlz.MaxEncodedLen(len(src)))
+			comp, err := encodeBSONColumnarMinLZ(dst, src)
+			if err != nil {
+				t.Fatalf("encodeBSONColumnarMinLZ(%d): %v", tc.size, err)
+			}
+			if got := isMinLZSIMD(t, comp); got != tc.wantSIMD {
+				t.Fatalf("encodeBSONColumnarMinLZ(%d) SIMD=%v want %v", tc.size, got, tc.wantSIMD)
+			}
+			dec, err := minlz.Decode(nil, comp)
+			if err != nil {
+				t.Fatalf("minlz.Decode: %v", err)
+			}
+			if !bytes.Equal(dec, src) {
+				t.Fatalf("round-trip mismatch for %d B", tc.size)
+			}
+		})
 	}
 }
 

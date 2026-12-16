@@ -90,6 +90,12 @@ func (w *ReadAheadWindow) Name() string {
 	return readerAtName(w.slots[w.active].base)
 }
 
+// Bind binds this ReadAheadWindow to the segment identified by fileID and base
+// and returns an io.ReaderAt backed by its 128 KiB sequential read-ahead buffer.
+func (w *ReadAheadWindow) Bind(fileID uint32, base io.ReaderAt) io.ReaderAt {
+	return w.bind(fileID, base)
+}
+
 func (w *ReadAheadWindow) bind(fileID uint32, base io.ReaderAt) io.ReaderAt {
 	if w == nil || base == nil {
 		return base

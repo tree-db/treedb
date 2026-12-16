@@ -221,3 +221,142 @@ func TestCompactStoragePlan_AllowStaleAuditSnapshotSucceedsUnderConcurrentCommit
 	}
 	assertCandidateTrackerMatchesFullScan(t, db)
 }
+
+func TestLeafGenerationSubtreeStatsCacheBounded(t *testing.T) {
+	db, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+
+	const total = maxLeafGenerationSubtreeStatsEntries + 512
+	for i := uint64(1); i <= total; i++ {
+		db.storeLeafGenerationSubtreeStats(i, leafGenerationSubtreeStats{
+			1: {LivePages: 1, LiveBytes: 4096},
+		})
+	}
+	db.leafGenerationSubtreeStatsMu.RLock()
+	got := len(db.leafGenerationSubtreeStatsByPage)
+	db.leafGenerationSubtreeStatsMu.RUnlock()
+	if got != maxLeafGenerationSubtreeStatsEntries {
+		t.Fatalf("leafGenerationSubtreeStatsByPage len=%d want %d", got, maxLeafGenerationSubtreeStatsEntries)
+	}
+}
+
+func TestMaintenanceReachabilityScan_DirectStreamMatchesProtectedMemo(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		EncryptionKeyRing:          newTestEncryptionKeyRing(t, 1, 0x5c),
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 1,
+			ForcePointers:    true,
+			ReadIntegrity:    IntegrityVerify,
+		},
+	}
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	vlogDir := ValueLogDirPath(dir)
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	vlogFileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	vw, err := valuelog.NewWriter(valuelog.SegmentPath(vlogDir, vlogFileID), vlogFileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	vw.SetCipher(db.frameCipher)
+	const totalKeys = 1200
+	ptrs := make([]page.ValuePtr, totalKeys)
+	for i := 0; i < totalKeys; i++ {
+		p, err := vw.Append(0, nil, uint64(i+1), bytes.Repeat([]byte{byte('a' + i%23)}, 128))
+		if err != nil {
+			t.Fatalf("vw.Append: %v", err)
+		}
+		ptrs[i] = p
+	}
+	closeNoErr(t, vw)
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 1)
+	leafLog.cipher = db.frameCipher
+	leafLog.blockCompression = true
+	db.SetLeafPageLog(leafLog)
+	b := db.NewBatch().(*Batch)
+	for i := 0; i < totalKeys; i++ {
+		if err := b.SetPointer([]byte(fmt.Sprintf("k-%06d", i)), ptrs[i]); err != nil {
+			t.Fatalf("SetPointer: %v", err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeNoErr(t, b)
+	db.SetLeafPageLog(nil)
+	closeNoErr(t, leafLog)
+	closeNoErr(t, db)
+
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer closeNoErr(t, reopened)
+	if err := reopened.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	snap := reopened.AcquireSnapshot()
+	defer closeNoErr(t, snap)
+	collectors := maintenanceReachabilityLeafGenerationTotals |
+		maintenanceReachabilityValueLogRefCounts |
+		maintenanceReachabilityValueLogLiveBytes
+
+	// Direct streaming path (no protected roots).
+	directRes, err := reopened.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
+		Collectors: collectors,
+	})
+	if err != nil {
+		t.Fatalf("direct scan: %v", err)
+	}
+	// Protected/memo path (passing current RootPageID as a protected root forces sharedSubtrees=true).
+	memoRes, err := reopened.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
+		Collectors:       collectors,
+		ProtectedRootIDs: []uint64{snap.state.RootPageID},
+	})
+	if err != nil {
+		t.Fatalf("memo scan: %v", err)
+	}
+
+	if directRes.outerLeafRecords != memoRes.outerLeafRecords || directRes.valuePointerRecords != memoRes.valuePointerRecords {
+		t.Fatalf("counts mismatch: direct=(%d,%d) memo=(%d,%d)",
+			directRes.outerLeafRecords, directRes.valuePointerRecords,
+			memoRes.outerLeafRecords, memoRes.valuePointerRecords)
+	}
+	if directRes.valueLogRefCounts[vlogFileID] != memoRes.valueLogRefCounts[vlogFileID] {
+		t.Fatalf("refcounts mismatch: direct=%d memo=%d", directRes.valueLogRefCounts[vlogFileID], memoRes.valueLogRefCounts[vlogFileID])
+	}
+	if directRes.valueLogLiveBytesBySegment[vlogFileID] != memoRes.valueLogLiveBytesBySegment[vlogFileID] {
+		t.Fatalf("live bytes mismatch: direct=%d memo=%d", directRes.valueLogLiveBytesBySegment[vlogFileID], memoRes.valueLogLiveBytesBySegment[vlogFileID])
+	}
+	if len(directRes.leafGenerationLive.Generations) != len(memoRes.leafGenerationLive.Generations) {
+		t.Fatalf("leafGenerationLive len mismatch: direct=%+v memo=%+v", directRes.leafGenerationLive.Generations, memoRes.leafGenerationLive.Generations)
+	}
+	for genID, want := range memoRes.leafGenerationLive.Generations {
+		if got := directRes.leafGenerationLive.Generations[genID]; got != want {
+			t.Fatalf("gen %d totals mismatch: direct=%+v memo=%+v", genID, got, want)
+		}
+	}
+}

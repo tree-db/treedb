@@ -109,20 +109,29 @@ func ac2MakeMixedDocs(startIdx, count int, seed int64) ([][]byte, [][]byte, []in
 	if minlzState == 0 {
 		minlzState = 0x2468ace113579bdf
 	}
-	var curMinLZ int64
+	nextMinLZ := func() int64 {
+		minlzState ^= minlzState << 13
+		minlzState ^= minlzState >> 7
+		minlzState ^= minlzState << 17
+		return int64(minlzState)
+	}
+	var minlzBlock [4]int64
 	minlzRunRem := 0
+	minlzBlockIdx := 0
 
 	for i := 0; i < count; i++ {
 		idx := startIdx + i
 		id := fmt.Sprintf("ac2-%07d", idx)
 		ts := int64(1736000000000000) + int64(idx)*1000
 		if minlzRunRem == 0 {
-			minlzState ^= minlzState << 13
-			minlzState ^= minlzState >> 7
-			minlzState ^= minlzState << 17
-			curMinLZ = int64(minlzState)
-			minlzRunRem = 5 + int(minlzState%6)
+			for k := range minlzBlock {
+				minlzBlock[k] = nextMinLZ()
+			}
+			minlzRunRem = (4 + int(minlzState%3)) * len(minlzBlock)
+			minlzBlockIdx = 0
 		}
+		curMinLZ := minlzBlock[minlzBlockIdx%len(minlzBlock)]
+		minlzBlockIdx++
 		minlzRunRem--
 		var zIdx int
 		if (i/16)%2 == 0 {

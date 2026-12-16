@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 func countIssuedMappings(p *Pager) int {
@@ -224,5 +225,190 @@ func TestExpectedAllocatedSize(t *testing.T) {
 	// 4 MiB chunks use 4 MiB granularity directly.
 	if got := ExpectedAllocatedSize(over4MiBPages, chunk4M); got != 8<<20 {
 		t.Fatalf("ExpectedAllocatedSize(%d, 4MiB) = %d want %d", over4MiBPages, got, 8<<20)
+	}
+}
+
+func TestOpenMmapSpanChunks_LargeFiles(t *testing.T) {
+	if !nativePartialMappingSupported() {
+		t.Skip("requires native partial mapping support")
+	}
+	const (
+		chunk256K = int64(256 << 10)
+		chunk4M   = int64(4 << 20)
+	)
+	if got := openMmapSpanChunks(chunk256K, 12<<20); got != 16 {
+		t.Fatalf("12 MiB / 256 KiB span chunks = %d want 16 (4 MiB)", got)
+	}
+	if got := openMmapSpanChunks(chunk256K, 128<<20); got != 256 {
+		t.Fatalf("128 MiB / 256 KiB span chunks = %d want 256 (64 MiB)", got)
+	}
+	if got := openMmapSpanChunks(chunk256K, 222<<30); got != 1024 {
+		t.Fatalf("222 GiB / 256 KiB span chunks = %d want 1024 (256 MiB)", got)
+	}
+	if got := openMmapSpanChunks(chunk4M, 222<<30); got != 64 {
+		t.Fatalf("222 GiB / 4 MiB span chunks = %d want 64 (256 MiB)", got)
+	}
+
+	// Verify actual Open + OpenReadOnly on a 64 MiB file uses 1 OS mmap span.
+	path := filepath.Join(t.TempDir(), "large-open.db")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	const fileSize = int64(64 << 20)
+	if err := f.Truncate(fileSize); err != nil {
+		_ = f.Close()
+		t.Fatalf("Truncate: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	rw, err := Open(path, chunk256K)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	rwMaps := countIssuedMappings(rw)
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close RW: %v", err)
+	}
+	if rwMaps != 1 {
+		t.Fatalf("64 MiB RW open mappings = %d want 1", rwMaps)
+	}
+	ro, err := OpenReadOnly(path, chunk256K)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	roMaps := countIssuedMappings(ro)
+	if err := ro.Close(); err != nil {
+		t.Fatalf("Close RO: %v", err)
+	}
+	if roMaps != 1 {
+		t.Fatalf("64 MiB RO open mappings = %d want 1", roMaps)
+	}
+}
+
+func TestGrowMmapSpanTargetBytes_LargeFiles(t *testing.T) {
+	if !nativePartialMappingSupported() {
+		t.Skip("requires native partial mapping support")
+	}
+	const (
+		chunk256K = int64(256 << 10)
+		chunk4M   = int64(4 << 20)
+	)
+	if got := growMmapSpanTargetBytes(chunk256K, 12<<20); got != 4<<20 {
+		t.Fatalf("12 MiB / 256 KiB grow span = %d want 4 MiB", got)
+	}
+	if got := growMmapSpanTargetBytes(chunk4M, 128<<20); got != 4<<20 {
+		t.Fatalf("128 MiB / 4 MiB grow span = %d want 4 MiB", got)
+	}
+	if got := growMmapSpanTargetBytes(chunk4M, 256<<20); got != 16<<20 {
+		t.Fatalf("256 MiB / 4 MiB grow span = %d want 16 MiB", got)
+	}
+	if got := growMmapSpanChunks(chunk4M, 256<<20); got != 4 {
+		t.Fatalf("256 MiB / 4 MiB grow chunks = %d want 4", got)
+	}
+	if got := growMmapSpanTargetBytes(chunk4M, 4<<30); got != 64<<20 {
+		t.Fatalf("4 GiB / 4 MiB grow span = %d want 64 MiB", got)
+	}
+	if got := growMmapSpanChunks(chunk4M, 222<<30); got != 16 {
+		t.Fatalf("222 GiB / 4 MiB grow chunks = %d want 16", got)
+	}
+
+	// Open a 256 MiB sparse file with 4 MiB chunks, then grow incrementally by
+	// 32 MiB and verify growth coalesces into 16 MiB spans instead of 8 x 4 MiB.
+	path := filepath.Join(t.TempDir(), "large-grow.db")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	const initialSize = int64(256 << 20)
+	if err := f.Truncate(initialSize); err != nil {
+		_ = f.Close()
+		t.Fatalf("Truncate: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	p, err := Open(path, chunk4M)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	beforeMaps := countIssuedMappings(p)
+	// Grow past 256 MiB by 20 MiB in 1-page increments past chunk boundaries.
+	targetPages := uint64((initialSize + (20 << 20)) / page.PageSize)
+	if err := p.GrowTo(targetPages); err != nil {
+		t.Fatalf("GrowTo: %v", err)
+	}
+	afterMaps := countIssuedMappings(p)
+	addedMaps := afterMaps - beforeMaps
+	if addedMaps > 2 {
+		t.Fatalf("growing 256 MiB file by 20 MiB added %d mappings (before=%d after=%d), want <= 2 (16 MiB spans)",
+			addedMaps, beforeMaps, afterMaps)
+	}
+}
+
+func TestGrowMmapSpan_PopulatedRespectsOrdinalWorkByteLimit(t *testing.T) {
+	if !nativePartialMappingSupported() {
+		t.Skip("requires native partial mapping support")
+	}
+	const (
+		chunk4M     = int64(4 << 20)
+		initialSize = int64(256 << 20)
+	)
+	for _, tc := range []struct {
+		name      string
+		byteLimit uint64
+	}{
+		{name: "8MiB", byteLimit: 8 << 20},
+		{name: "8MiB_plus_2048", byteLimit: (8 << 20) + 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "large-grow-populated.db")
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if err := f.Truncate(initialSize); err != nil {
+				_ = f.Close()
+				t.Fatalf("Truncate: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			p, err := Open(path, chunk4M)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+			p.mmapPopulate = true
+
+			targetPages := uint64(initialSize/page.PageSize) + 1
+			var g *Growth
+			for step := 0; step < 64; step++ {
+				w := &iterator.OrdinalScanWork{
+					RecordLimit: 1000,
+					ByteLimit:   tc.byteLimit,
+				}
+				if g == nil {
+					var ready bool
+					g, ready, err = NewGrowth(targetPages, w)
+					if err != nil {
+						t.Fatalf("NewGrowth step %d: %v", step, err)
+					}
+					if !ready {
+						continue
+					}
+				}
+				done, err := g.Step(p, w)
+				if err != nil {
+					t.Fatalf("Growth.Step(%d) with ByteLimit=%d and MmapPopulate failed: %v", step, tc.byteLimit, err)
+				}
+				if done {
+					return
+				}
+			}
+			t.Fatalf("bounded Growth with MmapPopulate (ByteLimit=%d) did not complete within 64 quanta", tc.byteLimit)
+		})
 	}
 }

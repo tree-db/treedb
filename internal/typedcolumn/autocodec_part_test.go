@@ -9,20 +9,29 @@ import (
 )
 
 // ac2MakeMinLZFriendlyInt64 produces raw int64 runs of repeated pseudo-random
-// 64-bit values: LZ77 (MinLZ) collapses the runs to ~20% of raw while the
-// high-entropy distinct literals keep ZSTD savings < 12% under AutoCodecBalanced.
+// 4-element (32-byte) blocks: LZ77 (MinLZ) collapses the repeats to ~30% of raw
+// while the high-entropy 32-byte literals keep ZSTD savings well under 12%
+// under AutoCodecBalanced.
 func ac2MakeMinLZFriendlyInt64(n int) []int64 {
 	vals := make([]int64, n)
 	state := uint64(0x9e3779b97f4a7c15)
-	for i := 0; i < n; {
+	nextVal := func() int64 {
 		state ^= state << 13
 		state ^= state >> 7
 		state ^= state << 17
-		val := int64(state)
-		runLen := 5 + int(state%6) // 5..10 identical values
-		for j := 0; j < runLen && i < n; j++ {
-			vals[i] = val
-			i++
+		return int64(state)
+	}
+	for i := 0; i < n; {
+		var block [4]int64
+		for k := range block {
+			block[k] = nextVal()
+		}
+		repeats := 4 + int(state%3) // 4..6 repeats of a 32-byte random literal block
+		for r := 0; r < repeats && i < n; r++ {
+			for k := 0; k < len(block) && i < n; k++ {
+				vals[i] = block[k]
+				i++
+			}
 		}
 	}
 	return vals

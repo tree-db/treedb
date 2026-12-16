@@ -1308,11 +1308,35 @@ func compactStorageAuditLeafLivePages(stats leafGenerationLiveScanStats) int {
 	return total
 }
 
-func TestAcquireCompactStorageAuditInput_ConcurrentDeferredLeafManifestFlushRace(t *testing.T) {
-	db := openCompactStorageRewritePolicyBenchmarkFixture(t, 64, 16, 128)
+func TestCompactStorageAudit_ConcurrentDeferredLeafManifestFlushRace(t *testing.T) {
+	db, err := Open(Options{
+		Dir:                        t.TempDir(),
+		IndexOuterLeavesInValueLog: true,
+		DisableBackgroundPrune:     true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
 	defer closeNoErr(t, db)
-	if !db.indexOuterLeavesInValueLog {
-		t.Fatalf("expected IndexOuterLeavesInValueLog enabled on fixture")
+
+	b := db.NewBatch().(*Batch)
+	for i := 0; i < 64; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("k-%04d", i)), bytes.Repeat([]byte("v"), 128)); err != nil {
+			closeNoErr(t, b)
+			t.Fatalf("Set: %v", err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		closeNoErr(t, b)
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeNoErr(t, b)
+
+	db.mu.RLock()
+	hasManifest := db.leafGenerationManifest != nil
+	db.mu.RUnlock()
+	if !db.indexOuterLeavesInValueLog || !hasManifest {
+		t.Fatalf("expected IndexOuterLeavesInValueLog=true and non-nil leafGenerationManifest")
 	}
 
 	const iters = 40

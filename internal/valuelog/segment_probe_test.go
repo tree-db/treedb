@@ -229,3 +229,104 @@ func TestFileCachedSealedPromotion_EpochAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestProbeSegmentForPromotion_HeadBudgetDoesNotStarveMidAndTail(t *testing.T) {
+	t.Run("four_64KiB_incompressible_head_frames_still_samples_compressible_mid_and_tail", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(4242))
+		makeRand64K := func() []byte {
+			b := make([]byte, 64<<10)
+			_, _ = rng.Read(b)
+			return b
+		}
+		makeCompressible64K := func(idx int) []byte {
+			var b bytes.Buffer
+			b.Grow(64 << 10)
+			for j := 0; b.Len() < 64<<10; j++ {
+				fmt.Fprintf(&b, `{"seg_idx":%d,"rec":%d,"region":"us-west-%d","event":"page_view","status":"ok","msg":"structured_compressible_mid_tail_payload"}`+"\n",
+					idx, j, (idx+j)%5)
+			}
+			return b.Bytes()[:64<<10]
+		}
+
+		// 4 x 64 KiB (256 KiB) incompressible head + 8 x 64 KiB compressible mid/tail.
+		var frames [][][]byte
+		for i := 0; i < 4; i++ {
+			frames = append(frames, [][]byte{makeRand64K()})
+		}
+		for i := 0; i < 8; i++ {
+			frames = append(frames, [][]byte{makeCompressible64K(i)})
+		}
+		seg := writeMultiFrameTestSegment(t, BlockCodecMinLZ, 0, true, frames)
+
+		res, err := ProbeSegmentForPromotionContext(
+			context.Background(),
+			bytes.NewReader(seg),
+			int64(len(seg)),
+			BlockCodecZSTD,
+			zstd.SpeedDefault,
+			DefaultPromotionProbeMaxFrames,
+			DefaultPromotionProbeMaxRawBytes,
+		)
+		if err != nil {
+			t.Fatalf("ProbeSegmentForPromotionContext: %v", err)
+		}
+		if !res.Complete {
+			t.Fatalf("expected Complete=true, got %+v", res)
+		}
+		if res.SampledFrames < 3 {
+			t.Fatalf("expected all 3 regions (head/mid/tail) sampled, got SampledFrames=%d res=%+v", res.SampledFrames, res)
+		}
+		// Head contributes 64 KiB incompressible (~64 KiB), while mid + tail
+		// contribute 128 KiB highly compressible (~<15 KiB), so combined
+		// candidate bytes must be far below 70% of raw bytes.
+		if float64(res.CandidateStoredBytes) >= float64(res.RawBytes)*0.70 {
+			t.Fatalf("expected mid/tail compressible frames to be sampled despite 256 KiB incompressible head: cand=%d raw=%d frames=%d",
+				res.CandidateStoredBytes, res.RawBytes, res.SampledFrames)
+		}
+	})
+
+	t.Run("single_256KiB_incompressible_head_frame_still_samples_mid_and_tail", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(9898))
+		head256K := make([]byte, 256<<10)
+		_, _ = rng.Read(head256K)
+
+		makeCompressible32K := func(idx int) []byte {
+			var b bytes.Buffer
+			b.Grow(32 << 10)
+			for j := 0; b.Len() < 32<<10; j++ {
+				fmt.Fprintf(&b, `{"idx":%d,"seq":%d,"tier":"cold","payload":"repeated_json_fields_for_mid_tail_probe"}`+"\n", idx, j)
+			}
+			return b.Bytes()[:32<<10]
+		}
+
+		frames := [][][]byte{{head256K}}
+		for i := 0; i < 14; i++ {
+			frames = append(frames, [][]byte{makeCompressible32K(i)})
+		}
+		seg := writeMultiFrameTestSegment(t, BlockCodecMinLZ, 0, true, frames)
+
+		res, err := ProbeSegmentForPromotionContext(
+			context.Background(),
+			bytes.NewReader(seg),
+			int64(len(seg)),
+			BlockCodecZSTD,
+			zstd.SpeedDefault,
+			DefaultPromotionProbeMaxFrames,
+			DefaultPromotionProbeMaxRawBytes,
+		)
+		if err != nil {
+			t.Fatalf("ProbeSegmentForPromotionContext: %v", err)
+		}
+		if res.SampledFrames < 3 {
+			t.Fatalf("expected >=3 sampled frames across head/mid/tail, got %d (%+v)", res.SampledFrames, res)
+		}
+		// 256 KiB incompressible head + >= 128 KiB compressible mid/tail => raw >= 384 KiB,
+		// candidate stored <= ~275 KiB (< 80% of raw).
+		if res.RawBytes < 320<<10 {
+			t.Fatalf("expected mid+tail bytes beyond 256 KiB head, got RawBytes=%d", res.RawBytes)
+		}
+		if float64(res.CandidateStoredBytes) >= float64(res.RawBytes)*0.85 {
+			t.Fatalf("expected compressible mid/tail to lower ratio below 0.85, got cand=%d raw=%d", res.CandidateStoredBytes, res.RawBytes)
+		}
+	})
+}

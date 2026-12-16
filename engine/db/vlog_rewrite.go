@@ -915,6 +915,33 @@ func aggregatePromotionDecisions(decisions []compresspolicy.PromotionDecision, i
 	}, true
 }
 
+func evaluateValueLogFilesPromotionPerFile(ctx context.Context, files map[uint32]*valuelog.File, ids []uint32, intent compresspolicy.Intent) (map[uint32]compresspolicy.PromotionDecision, compresspolicy.PromotionDecision, bool, error) {
+	if len(files) == 0 || len(ids) == 0 {
+		return nil, compresspolicy.PromotionDecision{}, false, nil
+	}
+	perFile := make(map[uint32]compresspolicy.PromotionDecision, len(ids))
+	decisions := make([]compresspolicy.PromotionDecision, 0, len(ids))
+	for _, id := range ids {
+		f := files[id]
+		if f == nil || f.IsRemote() {
+			continue
+		}
+		dec, probed, err := evaluateValueLogFilePromotion(ctx, f, intent)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, compresspolicy.PromotionDecision{}, false, err
+			}
+			continue
+		}
+		if probed {
+			perFile[id] = dec
+			decisions = append(decisions, dec)
+		}
+	}
+	agg, ok := aggregatePromotionDecisions(decisions, intent)
+	return perFile, agg, ok, nil
+}
+
 func evaluateValueLogFilesPromotion(ctx context.Context, files map[uint32]*valuelog.File, ids []uint32, intent compresspolicy.Intent) (compresspolicy.PromotionDecision, bool, error) {
 	if len(files) == 0 || len(ids) == 0 {
 		return compresspolicy.PromotionDecision{}, false, nil
@@ -1192,9 +1219,18 @@ func rewriteLeafDictBytes(cfg compression.TrainConfig) int {
 var errRewriteLeafDictEnoughSamples = errors.New("vlog-rewrite: enough leaf dict samples")
 
 const (
-	dictHoldoutMaxSamples  = 24
-	dictHoldoutMaxRawBytes = 192 << 10
+	dictHoldoutMaxSamples        = 24
+	dictHoldoutMaxRawBytes       = 192 << 10
+	rewriteValueDictEncoderLevel = zstd.SpeedFastest
+	rewriteLeafDictEncoderLevel  = zstd.SpeedDefault
 )
+
+func rewriteLeafDictEncoderLevelForZSTD(level zstd.EncoderLevel) zstd.EncoderLevel {
+	if level > rewriteLeafDictEncoderLevel {
+		return level
+	}
+	return rewriteLeafDictEncoderLevel
+}
 
 func verifyDictAdmissionOnSamples(
 	intent compresspolicy.Intent,
@@ -1202,8 +1238,9 @@ func verifyDictAdmissionOnSamples(
 	samples [][]byte,
 	noDictCodec valuelog.BlockCodec,
 	noDictZSTDLevel zstd.EncoderLevel,
+	dictEncLevel zstd.EncoderLevel,
 ) compresspolicy.DictAdmissionDecision {
-	return verifyDictAdmissionOnSamplesWithOptions(intent, dict, samples, noDictCodec, noDictZSTDLevel, false)
+	return verifyDictAdmissionOnSamplesWithOptions(intent, dict, samples, noDictCodec, noDictZSTDLevel, dictEncLevel, false)
 }
 
 func verifyObservedDictAdmissionOnSamples(
@@ -1212,12 +1249,13 @@ func verifyObservedDictAdmissionOnSamples(
 	samples [][]byte,
 	noDictCodec valuelog.BlockCodec,
 	noDictZSTDLevel zstd.EncoderLevel,
+	dictEncLevel zstd.EncoderLevel,
 ) compresspolicy.DictAdmissionDecision {
 	// Legacy GoalAuto callers reuse observed segment dictionaries on >= 32 KiB
 	// frames; preserve that compatibility by bypassing only the 16 KiB
 	// new-training cutoff when intent.Goal == GoalAuto while still enforcing
 	// ratio/margin verification against no-dict block codecs.
-	return verifyDictAdmissionOnSamplesWithOptions(intent, dict, samples, noDictCodec, noDictZSTDLevel, intent.Goal == compresspolicy.GoalAuto)
+	return verifyDictAdmissionOnSamplesWithOptions(intent, dict, samples, noDictCodec, noDictZSTDLevel, dictEncLevel, intent.Goal == compresspolicy.GoalAuto)
 }
 
 func verifyDictAdmissionOnSamplesWithOptions(
@@ -1226,6 +1264,7 @@ func verifyDictAdmissionOnSamplesWithOptions(
 	samples [][]byte,
 	noDictCodec valuelog.BlockCodec,
 	noDictZSTDLevel zstd.EncoderLevel,
+	dictEncLevel zstd.EncoderLevel,
 	allowLargeObserved bool,
 ) compresspolicy.DictAdmissionDecision {
 	if !compresspolicy.AllowsDict(intent) {
@@ -1270,9 +1309,9 @@ func verifyDictAdmissionOnSamplesWithOptions(
 			SampleCount:    sampleCount,
 		})
 	}
-	dictLevel := zstd.SpeedDefault
-	if compresspolicy.IsZSTDCodec(noDictCodec) && noDictZSTDLevel != 0 {
-		dictLevel = noDictZSTDLevel
+	dictLevel := dictEncLevel
+	if dictLevel == 0 {
+		dictLevel = rewriteValueDictEncoderLevel
 	}
 	dictEnc, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(dictLevel),
@@ -1553,7 +1592,8 @@ func trainRewriteLeafDictFromLiveLeafRefsForIntent(p *pager.Pager, state *DBStat
 		return nil, nil
 	}
 	_, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(intent)
-	adm := verifyDictAdmissionOnSamples(intent, dict, holdoutSamples, targetCodec, zstdEncoderLevelFromPolicy(targetLevel))
+	noDictLevel := zstdEncoderLevelFromPolicy(targetLevel)
+	adm := verifyDictAdmissionOnSamples(intent, dict, holdoutSamples, targetCodec, noDictLevel, rewriteLeafDictEncoderLevelForZSTD(noDictLevel))
 	if !adm.Admit {
 		return nil, nil
 	}
@@ -1689,7 +1729,8 @@ func prepareRewriteLeafDictWithAtomicPublishForIntent(p *pager.Pager, state *DBS
 		if sampleErr != nil || len(holdout) == 0 {
 			return true
 		}
-		adm := verifyDictAdmissionOnSamples(intent, dictBytes, holdout, targetCodec, zstdEncoderLevelFromPolicy(targetLevel))
+		noDictLevel := zstdEncoderLevelFromPolicy(targetLevel)
+		adm := verifyDictAdmissionOnSamples(intent, dictBytes, holdout, targetCodec, noDictLevel, rewriteLeafDictEncoderLevelForZSTD(noDictLevel))
 		return adm.Admit
 	}
 	if currentForClass != nil && canLookupDict {
@@ -2990,6 +3031,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	// and GoalAuto tiered ZSTD levels, and sample holdout payloads if value
 	// dictionary admission verification will run.
 	var (
+		sourcePromoByFile map[uint32]compresspolicy.PromotionDecision
 		sourcePromo       compresspolicy.PromotionDecision
 		sourcePromoProbed bool
 		valueDictHoldout  [][]byte
@@ -3012,7 +3054,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	if len(probeSourceIDs) > 0 {
 		var promoErr error
-		sourcePromo, sourcePromoProbed, promoErr = evaluateValueLogFilesPromotion(ctx, files, probeSourceIDs, rewriteIntent)
+		sourcePromoByFile, sourcePromo, sourcePromoProbed, promoErr = evaluateValueLogFilesPromotionPerFile(ctx, files, probeSourceIDs, rewriteIntent)
 		if promoErr != nil {
 			releaseSet()
 			return stats, promoErr
@@ -3021,11 +3063,20 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			!(sourcePromoProbed && sourcePromo.Incompressible) &&
 			db.valueLogDictCurrentForClass != nil &&
 			db.valueLogDictLookup != nil {
-			var sampleErr error
-			valueDictHoldout, sampleErr = sampleValueLogFilesPayloadsForDictHoldout(ctx, files, probeSourceIDs, dictHoldoutMaxSamples, dictHoldoutMaxRawBytes)
-			if sampleErr != nil {
-				releaseSet()
-				return stats, sampleErr
+			dictSampleIDs := make([]uint32, 0, len(probeSourceIDs))
+			for _, id := range probeSourceIDs {
+				if dec, ok := sourcePromoByFile[id]; ok && (dec.Incompressible || dec.Action == compresspolicy.PromotionKeepMinLZ) {
+					continue
+				}
+				dictSampleIDs = append(dictSampleIDs, id)
+			}
+			if len(dictSampleIDs) > 0 {
+				var sampleErr error
+				valueDictHoldout, sampleErr = sampleValueLogFilesPayloadsForDictHoldout(ctx, files, dictSampleIDs, dictHoldoutMaxSamples, dictHoldoutMaxRawBytes)
+				if sampleErr != nil {
+					releaseSet()
+					return stats, sampleErr
+				}
 			}
 		}
 	}
@@ -3079,12 +3130,15 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if db.indexOuterLeavesInValueLog {
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	}
-	writer.blockCompression = rewriteDec.Enabled
-	writer.setLeafBlockCompression(rewriteDec.Enabled)
-	writer.blockCodec = db.valueLogBlockCodecForTier(rewriteTier)
+	baseBlockEnabled := rewriteDec.Enabled
+	baseBlockCodec := db.valueLogBlockCodecForTier(rewriteTier)
+	baseBlockZSTDLevel := zstdEncoderLevelFromPolicy(rewriteDec.ZSTDLevel)
+	writer.blockCompression = baseBlockEnabled
+	writer.setLeafBlockCompression(baseBlockEnabled)
+	writer.blockCodec = baseBlockCodec
 	writer.leafBlockCodec = db.leafPageBlockCodecForTier(rewriteTier)
-	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(rewriteDec.ZSTDLevel)
-	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(rewriteDec.ZSTDLevel)
+	writer.blockZSTDLevel = baseBlockZSTDLevel
+	writer.leafBlockZSTDLevel = baseBlockZSTDLevel
 	applyPromotionDecisionToRewriteWriter(writer, rewriteDec, sourcePromo, sourcePromoProbed, false)
 	if db.valueLogCompressionGoal == CompressionGoalReadLatency {
 		writer.blockBatchMaxKLimit = rewriteDec.MaxFrameK
@@ -3108,7 +3162,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				admit := true
 				if len(valueDictHoldout) > 0 {
 					_, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(rewriteIntent)
-					adm := verifyDictAdmissionOnSamples(rewriteIntent, dictBytes, valueDictHoldout, targetCodec, zstdEncoderLevelFromPolicy(targetLevel))
+					adm := verifyDictAdmissionOnSamples(rewriteIntent, dictBytes, valueDictHoldout, targetCodec, zstdEncoderLevelFromPolicy(targetLevel), rewriteValueDictEncoderLevel)
 					admit = adm.Admit
 				}
 				if admit {
@@ -3182,8 +3236,31 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				// always remain unencoded (dictID=0, templateID=0) so decoding
 				// never recurses into dictionary/template lookup.
 				newPtr, err = writer.appendRawUnencodedValue(startRID, val)
+			} else if segPromo, ok := sourcePromoByFile[candidate.oldPtr.FileID]; ok {
+				switch segPromo.Action {
+				case compresspolicy.PromotionEmitRaw:
+					newPtr, err = writer.appendRawUnencodedValue(startRID, val)
+				case compresspolicy.PromotionKeepMinLZ:
+					if err = writer.setRuntimeBlockCodec(valuelog.BlockCodecMinLZ, true, zstd.SpeedFastest); err == nil {
+						newPtr, err = writer.appendValueWithDict(0, nil, startRID, val)
+					}
+				case compresspolicy.PromotionUpgrade:
+					if err = writer.setRuntimeBlockCodec(segPromo.TargetCodec, true, zstdEncoderLevelFromPolicy(segPromo.TargetZSTDLevel)); err == nil {
+						newPtr, err = writer.appendValue(startRID, val)
+					}
+				default:
+					codec := segPromo.TargetCodec
+					if codec == valuelog.BlockCodecNone {
+						codec = baseBlockCodec
+					}
+					if err = writer.setRuntimeBlockCodec(codec, baseBlockEnabled, baseBlockZSTDLevel); err == nil {
+						newPtr, err = writer.appendValue(startRID, val)
+					}
+				}
 			} else {
-				newPtr, err = writer.appendValue(startRID, val)
+				if err = writer.setRuntimeBlockCodec(baseBlockCodec, baseBlockEnabled, baseBlockZSTDLevel); err == nil {
+					newPtr, err = writer.appendValue(startRID, val)
+				}
 			}
 			if err != nil {
 				return err
@@ -4820,7 +4897,8 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 	offlineDec := compresspolicy.Resolve(offlineIntent, compresspolicy.StreamObservation{})
 	writer.blockCompression = offlineDec.Enabled
 	writer.setLeafBlockCompression(offlineDec.Enabled)
-	writer.blockCodec = valueLogBlockCodecForOptionsAndTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	offlineBaseBlockCodec := valueLogBlockCodecForOptionsAndTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	writer.blockCodec = offlineBaseBlockCodec
 	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
 	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
 	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
@@ -4955,6 +5033,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto,
 			intent:              offlineIntent,
 			baseDecision:        offlineDec,
+			baseBlockCodec:      offlineBaseBlockCodec,
 		}
 		if !rewriter.Valid() {
 			if err := rewriter.Error(); err != nil {
@@ -6310,8 +6389,9 @@ func (w *rewriteWriter) newLeafFramePreparer() *valuelog.FramePreparer {
 		leafCodec = w.blockCodec
 	}
 	fp.SetBlockCompression(leafCodec, w.effectiveLeafBlockCompression())
-	fp.SetBlockZSTDLevel(w.effectiveLeafBlockZSTDLevel())
-	fp.SetDictFrameEncoderOptions(zstd.SpeedFastest, true)
+	leafZSTDLevel := w.effectiveLeafBlockZSTDLevel()
+	fp.SetBlockZSTDLevel(leafZSTDLevel)
+	fp.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(leafZSTDLevel), true)
 	fp.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	return fp
 }
@@ -6669,8 +6749,9 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 			leafCodec = w.blockCodec
 		}
 		writer.SetBlockCompression(leafCodec, w.effectiveLeafBlockCompression())
-		writer.SetBlockZSTDLevel(w.effectiveLeafBlockZSTDLevel())
-		writer.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
+		leafZSTDLevel := w.effectiveLeafBlockZSTDLevel()
+		writer.SetBlockZSTDLevel(leafZSTDLevel)
+		writer.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(leafZSTDLevel), true)
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 		writer.SetCipher(w.cipher)
 		w.leafW = writer
@@ -6702,8 +6783,9 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		leafCodec = w.blockCodec
 	}
 	w.leafW.SetBlockCompression(leafCodec, w.effectiveLeafBlockCompression())
-	w.leafW.SetBlockZSTDLevel(w.effectiveLeafBlockZSTDLevel())
-	w.leafW.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
+	leafZSTDLevel := w.effectiveLeafBlockZSTDLevel()
+	w.leafW.SetBlockZSTDLevel(leafZSTDLevel)
+	w.leafW.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(leafZSTDLevel), true)
 	w.leafW.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	w.leafSeq = nextSeq
 	if err := w.noteCreatedSegment(path, fileID, w.leafW); err != nil {
@@ -7385,6 +7467,7 @@ type rewriteIterator struct {
 	enforceTargetCodec  bool
 	intent              compresspolicy.Intent
 	baseDecision        compresspolicy.Decision
+	baseBlockCodec      valuelog.BlockCodec
 	segmentPromotions   map[uint32]segmentPromotionCacheEntry
 	dictAdmissionCache  map[rewriteDictAdmissionKey]bool
 }
@@ -7503,7 +7586,15 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 		if ridErr != nil {
 			return page.ValuePtr{}, ridErr
 		}
-		if it.writer.blockCompression && !it.rawOnly {
+		emitRaw := it.rawOnly
+		if !it.rawOnly {
+			var cfgErr error
+			emitRaw, cfgErr = it.configureWriterForSegment(ptr.FileID)
+			if cfgErr != nil {
+				return page.ValuePtr{}, cfgErr
+			}
+		}
+		if !emitRaw && it.writer.blockCompression {
 			newPtr, err = it.writer.appendValue(rid, val)
 		} else {
 			newPtr, err = it.writer.appendRawUnencodedValue(rid, val)
@@ -7662,7 +7753,7 @@ func (it *rewriteIterator) dictAdmittedForFile(fileID uint32, dictID uint64, dic
 		return true
 	}
 	_, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(it.intent)
-	adm := verifyObservedDictAdmissionOnSamples(it.intent, dict, samples, targetCodec, zstdEncoderLevelFromPolicy(targetLevel))
+	adm := verifyObservedDictAdmissionOnSamples(it.intent, dict, samples, targetCodec, zstdEncoderLevelFromPolicy(targetLevel), rewriteValueDictEncoderLevel)
 	it.dictAdmissionCache[key] = adm.Admit
 	return adm.Admit
 }
@@ -7701,6 +7792,9 @@ func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw boo
 	segPromo, probed := it.segmentPromotion(fileID)
 	if !probed {
 		codec := it.baseDecision.Codec
+		if codec == valuelog.BlockCodecNone {
+			codec = it.baseBlockCodec
+		}
 		if codec == valuelog.BlockCodecNone {
 			codec = it.writer.blockCodec
 		}
@@ -7783,7 +7877,14 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(fileID uint32, frameHeader 
 	if !it.enforceTargetCodec {
 		return false
 	}
-	return !isCompressed || valuelog.BlockCodec(frameHeader.Reserved) != it.writer.blockCodec
+	targetCodec := it.baseDecision.Codec
+	if targetCodec == valuelog.BlockCodecNone {
+		targetCodec = it.baseBlockCodec
+	}
+	if targetCodec == valuelog.BlockCodecNone {
+		targetCodec = it.writer.blockCodec
+	}
+	return !isCompressed || valuelog.BlockCodec(frameHeader.Reserved) != targetCodec
 }
 
 func (it *rewriteIterator) reencodeFrameForTargetPolicy(ptr page.ValuePtr, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32) (page.ValuePtr, bool, error) {

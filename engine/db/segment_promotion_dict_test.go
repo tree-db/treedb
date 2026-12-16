@@ -14,6 +14,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compression"
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -78,6 +79,16 @@ func makeIncompressibleValues(seed int64, frames, perFrame, size int) [][][]byte
 		out[f] = vals
 	}
 	return out
+}
+
+func makeVariedJSONPayload(idx, size int) []byte {
+	var sb strings.Builder
+	sb.Grow(size + 128)
+	for j := 0; sb.Len() < size; j++ {
+		fmt.Fprintf(&sb, `{"id":%d,"seq":%d,"region":"us-west-%d","status":"active","payload":"structured_segment_payload_%03d_%03d","latency_ms":%d}`+"\n",
+			idx, j, (idx+j)%7, (idx*17+j*13)%97, (idx*31+j*7)%89, 100+((idx*19+j*23)%400))
+	}
+	return []byte(sb.String()[:size])
 }
 
 // makeMinLZParetoValues builds payloads where MinLZ compresses strongly
@@ -421,6 +432,7 @@ func TestDictAdmission_RejectsIncompressibleAndLargeRecords(t *testing.T) {
 			incompSamples[12:],
 			valuelog.BlockCodecZSTD,
 			zstd.SpeedBetterCompression,
+			rewriteLeafDictEncoderLevel,
 		)
 		if dec.Admit {
 			t.Fatalf("expected incompressible holdout to reject dict admission, got %+v", dec)
@@ -438,6 +450,7 @@ func TestDictAdmission_RejectsIncompressibleAndLargeRecords(t *testing.T) {
 		largeSamples,
 		valuelog.BlockCodecZSTD,
 		zstd.SpeedBetterCompression,
+		rewriteLeafDictEncoderLevel,
 	)
 	if decLarge.Admit || decLarge.Reason != "avg_record_too_large" {
 		t.Fatalf("expected avg_record_too_large rejection, got %+v", decLarge)
@@ -477,4 +490,362 @@ func TestDictAdmission_RejectsIncompressibleAndLargeRecords(t *testing.T) {
 	if putCalled || dictID != 0 {
 		t.Fatalf("expected GoalReadLatency to disallow dict publish, got putCalled=%v dictID=%d", putCalled, dictID)
 	}
+}
+
+func TestDictAdmission_RespectsActualOutputDictEncoderLevel(t *testing.T) {
+	// Verify rewrite constants stay aligned with the actual writer dict levels.
+	if rewriteValueDictEncoderLevel != zstd.SpeedFastest {
+		t.Fatalf("rewriteValueDictEncoderLevel=%v, want SpeedFastest", rewriteValueDictEncoderLevel)
+	}
+	if rewriteLeafDictEncoderLevel != zstd.SpeedDefault {
+		t.Fatalf("rewriteLeafDictEncoderLevel=%v, want SpeedDefault", rewriteLeafDictEncoderLevel)
+	}
+	if got := rewriteLeafDictEncoderLevelForZSTD(zstd.SpeedFastest); got != zstd.SpeedDefault {
+		t.Fatalf("rewriteLeafDictEncoderLevelForZSTD(SpeedFastest)=%v, want SpeedDefault", got)
+	}
+	if got := rewriteLeafDictEncoderLevelForZSTD(zstd.SpeedBetterCompression); got != zstd.SpeedBetterCompression {
+		t.Fatalf("rewriteLeafDictEncoderLevelForZSTD(SpeedBetterCompression)=%v, want SpeedBetterCompression", got)
+	}
+
+	// Build structured JSON samples with a trained dict and verify
+	// verifyDictAdmissionOnSamples reflects the supplied dictEncLevel rather
+	// than hardcoding noDictZSTDLevel.
+	samples := make([][]byte, 32)
+	for i := range samples {
+		var sb strings.Builder
+		sb.Grow(1024)
+		for j := 0; j < 8; j++ {
+			fmt.Fprintf(&sb, `{"acct":"acct-%04d","env":"prod-%d","op":"transfer","ccy":"USD","note":"ledger_entry_%03d_%03d","amt":%d}`+"\n",
+				(i*7+j)%50, (i+j)%4, (i*13+j*5)%97, (i*11+j*17)%89, 1000+((i*29+j*31)%50000))
+		}
+		samples[i] = []byte(sb.String())
+	}
+	dict, err := buildRewriteLeafDict(samples[:20], 16<<10)
+	if err != nil || len(dict) == 0 {
+		t.Fatalf("buildRewriteLeafDict failed: err=%v len=%d", err, len(dict))
+	}
+	intent := compresspolicy.Intent{Goal: compresspolicy.GoalStorageDense, Tier: compresspolicy.TierColdCompact}
+	decFast := verifyDictAdmissionOnSamples(intent, dict, samples[20:], valuelog.BlockCodecZSTD, zstd.SpeedBetterCompression, zstd.SpeedFastest)
+	decBetter := verifyDictAdmissionOnSamples(intent, dict, samples[20:], valuelog.BlockCodecZSTD, zstd.SpeedBetterCompression, zstd.SpeedBetterCompression)
+	if decFast.SavingsVsRaw == decBetter.SavingsVsRaw && decFast.SavingsVsBest == decBetter.SavingsVsBest {
+		t.Fatalf("expected dict encoder level (SpeedFastest vs SpeedBetterCompression) to affect measured holdout savings: fast=%+v better=%+v", decFast, decBetter)
+	}
+	if decBetter.SavingsVsRaw < decFast.SavingsVsRaw-1e-9 {
+		t.Fatalf("expected SpeedBetterCompression dict encoding to achieve >= SpeedFastest savings: fast=%+v better=%+v", decFast, decBetter)
+	}
+}
+
+func TestSegmentProbe_OnlineRewriteHeterogeneousSegmentsPerFileVerdict(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			CompressionGoal:  CompressionGoalBalanced,
+			PointerThreshold: 64,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Segment 1: highly compressible structured JSON in MinLZ (ZSTD@Default beats MinLZ > 15%).
+	var compFrames [][][]byte
+	compVals := make([][]byte, 0, 16)
+	for f := 0; f < 4; f++ {
+		frame := make([][]byte, 4)
+		for r := 0; r < 4; r++ {
+			v := makeVariedJSONPayload(f*4+r, 4096)
+			frame[r] = v
+			compVals = append(compVals, v)
+		}
+		compFrames = append(compFrames, frame)
+	}
+	compFileID, compPtrs := writeTestValueLogSegmentWithCodec(t, dir, 0, 1, valuelog.BlockCodecMinLZ, 0, compFrames, 1)
+
+	// Segment 2: incompressible random bytes.
+	rng := rand.New(rand.NewSource(7373))
+	var incompFrames [][][]byte
+	incompVals := make([][]byte, 0, 16)
+	for f := 0; f < 4; f++ {
+		frame := make([][]byte, 4)
+		for r := 0; r < 4; r++ {
+			v := make([]byte, 4096)
+			_, _ = rng.Read(v)
+			frame[r] = v
+			incompVals = append(incompVals, v)
+		}
+		incompFrames = append(incompFrames, frame)
+	}
+	incompFileID, incompPtrs := writeTestValueLogSegmentWithCodec(t, dir, 0, 2, valuelog.BlockCodecMinLZ, 0, incompFrames, 1000)
+
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	b := d.NewBatch()
+	pb := b.(interface {
+		SetPointer(key []byte, ptr page.ValuePtr) error
+	})
+	expected := make(map[string][]byte, len(compPtrs)+len(incompPtrs))
+	for i, ptr := range compPtrs {
+		k := fmt.Sprintf("a-comp-%04d", i)
+		if err := pb.SetPointer([]byte(k), ptr); err != nil {
+			t.Fatalf("SetPointer(comp %d): %v", i, err)
+		}
+		expected[k] = compVals[i]
+	}
+	for i, ptr := range incompPtrs {
+		k := fmt.Sprintf("z-incomp-%04d", i)
+		if err := pb.SetPointer([]byte(k), ptr); err != nil {
+			t.Fatalf("SetPointer(incomp %d): %v", i, err)
+		}
+		expected[k] = incompVals[i]
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+
+	// Rewrite BOTH heterogeneous segments in a single ValueLogRewriteOnline pass.
+	stats, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs: []uint32{compFileID, incompFileID},
+		BatchSize:     64,
+		SyncEachBatch: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied != len(expected) {
+		t.Fatalf("expected %d copied records, got %d", len(expected), stats.RecordsCopied)
+	}
+
+	// Verify output segments contain ZSTD frames (from compressible segment)
+	// AND uncompressed records (from incompressible segment — not blindly ZSTD-encoded).
+	var zstdFramesTotal, uncompressedRecordsTotal int
+	entries, err := os.ReadDir(ValueLogDirPath(dir))
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") || e.Name() == "value-l0-000001.log" || e.Name() == "value-l0-000002.log" {
+			continue
+		}
+		path := filepath.Join(ValueLogDirPath(dir), e.Name())
+		_, _, _, zstdFrames, _, _ := scanSegmentFrameStats(t, path)
+		zstdFramesTotal += zstdFrames
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", path, err)
+		}
+		info, _ := f.Stat()
+		data := make([]byte, info.Size())
+		_, _ = f.ReadAt(data, 0)
+		_ = f.Close()
+		rawRecs := 0
+		for off := 0; off+valuelog.HeaderSize <= len(data); {
+			flags := data[off+5]
+			bodyLen := int(uint32(data[off+16]) | uint32(data[off+17])<<8 | uint32(data[off+18])<<16 | uint32(data[off+19])<<24)
+			if bodyLen < 0 || off+valuelog.HeaderSize+bodyLen > len(data) {
+				break
+			}
+			if flags&0x01 == 0 {
+				rawRecs++
+			} else if bodyLen >= valuelog.FrameHeaderSize {
+				fh, _, _, _, decErr := valuelog.DecodeFrame(data[off+valuelog.HeaderSize : off+valuelog.HeaderSize+bodyLen])
+				if decErr == nil && fh.Flags&valuelog.FrameFlagCompressed == 0 {
+					rawRecs += int(fh.K)
+				}
+			}
+			off += valuelog.HeaderSize + bodyLen
+		}
+		uncompressedRecordsTotal += rawRecs
+	}
+	if zstdFramesTotal == 0 {
+		t.Fatalf("expected compressible segment records to upgrade to ZSTD frames, got zstdFrames=0")
+	}
+	if uncompressedRecordsTotal < len(incompPtrs) {
+		t.Fatalf("expected >=%d uncompressed records for incompressible segment, got %d", len(incompPtrs), uncompressedRecordsTotal)
+	}
+
+	for k, want := range expected {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) payload mismatch", k)
+		}
+	}
+}
+
+func TestSegmentProbe_OfflineRewriteMixedSegmentDoesNotLeakCodecState(t *testing.T) {
+	t.Run("frameViolatesTargetPolicy_ignores_mutated_writer_codec", func(t *testing.T) {
+		w := newRewriteWriter(t.TempDir(), 0, 1, 1<<20)
+		// Simulate an earlier KeepMinLZ/EmitRaw segment mutating writer.blockCodec.
+		w.blockCodec = valuelog.BlockCodecMinLZ
+		w.blockCompression = false
+
+		it := &rewriteIterator{
+			writer:             w,
+			enforceTargetCodec: true,
+			intent:             compresspolicy.Intent{Goal: compresspolicy.GoalStorageDense, Tier: compresspolicy.TierColdCompact},
+			baseDecision: compresspolicy.Decision{
+				Enabled:   true,
+				Codec:     valuelog.BlockCodecZSTD,
+				ZSTDLevel: compresspolicy.ZSTDLevelBetter,
+			},
+			baseBlockCodec: valuelog.BlockCodecZSTD,
+		}
+		minlzHeader := valuelog.FrameHeader{
+			Flags:    valuelog.FrameFlagCompressed,
+			K:        4,
+			Reserved: byte(valuelog.BlockCodecMinLZ),
+		}
+		if !it.frameViolatesTargetPolicy(999, minlzHeader, []uint32{0, 1024, 2048, 3072, 4096}) {
+			t.Fatalf("expected unprobed MinLZ frame under GoalStorageDense to violate target ZSTD policy even after writer.blockCodec mutated to MinLZ")
+		}
+		zstdHeader := valuelog.FrameHeader{
+			Flags:    valuelog.FrameFlagCompressed,
+			K:        4,
+			Reserved: byte(valuelog.BlockCodecZSTD),
+		}
+		if it.frameViolatesTargetPolicy(999, zstdHeader, []uint32{0, 1024, 2048, 3072, 4096}) {
+			t.Fatalf("expected unprobed ZSTD frame under GoalStorageDense not to violate target ZSTD policy even after writer.blockCodec mutated to MinLZ")
+		}
+	})
+
+	t.Run("offline_rewrite_incompressible_then_encrypted_preserves_compression", func(t *testing.T) {
+		dir := t.TempDir()
+		ring := newTestEncryptionKeyRing(t, 1, 0x42)
+		fc, err := crypto.NewFrameCipher(ring)
+		if err != nil {
+			t.Fatalf("NewFrameCipher: %v", err)
+		}
+		baseOpts := Options{
+			Dir:               dir,
+			Durability:        DurabilityWALOffRelaxed,
+			EncryptionKeyRing: ring,
+			ValueLog: ValueLogOptions{
+				CompressionGoal:  CompressionGoalStorageDense,
+				PointerThreshold: 64,
+			},
+		}
+		d, err := Open(baseOpts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		// Segment 1 (keys "a-*"): unencrypted incompressible MinLZ frames (triggers EmitRaw,
+		// mutating writer.blockCompression=false and writer.blockCodec=BlockCodecNone).
+		rng := rand.New(rand.NewSource(5151))
+		var incompFrames [][][]byte
+		incompVals := make([][]byte, 0, 8)
+		for f := 0; f < 2; f++ {
+			frame := make([][]byte, 4)
+			for r := 0; r < 4; r++ {
+				v := make([]byte, 4096)
+				_, _ = rng.Read(v)
+				frame[r] = v
+				incompVals = append(incompVals, v)
+			}
+			incompFrames = append(incompFrames, frame)
+		}
+		_, incompPtrs := writeTestValueLogSegmentWithCodec(t, dir, 0, 1, valuelog.BlockCodecMinLZ, 0, incompFrames, 1)
+
+		// Segment 2 (keys "z-*"): encrypted compressible frames (unprobed by segment probe).
+		encPath := filepath.Join(ValueLogDirPath(dir), "value-l0-000002.log")
+		encFileID, err := valuelog.EncodeFileID(0, 2)
+		if err != nil {
+			t.Fatalf("EncodeFileID: %v", err)
+		}
+		ew, err := valuelog.NewWriter(encPath, encFileID)
+		if err != nil {
+			t.Fatalf("NewWriter(enc): %v", err)
+		}
+		ew.SetCipher(fc)
+		ew.SetBlockCompression(valuelog.BlockCodecMinLZ, true)
+		ew.SetEncodeSampleStride(0)
+		encVals := make([][]byte, 8)
+		encRecs := make([]valuelog.Record, 8)
+		for i := range encVals {
+			encVals[i] = makeVariedJSONPayload(200+i, 4096)
+			encRecs[i] = valuelog.Record{RID: uint64(500 + i), Value: encVals[i]}
+		}
+		encPtrs, err := ew.AppendFrame(0, nil, encRecs)
+		if err != nil {
+			_ = ew.Close()
+			t.Fatalf("AppendFrame(enc): %v", err)
+		}
+		if err := ew.Close(); err != nil {
+			t.Fatalf("Close(enc): %v", err)
+		}
+
+		if err := d.valueLogManager.Refresh(); err != nil {
+			t.Fatalf("Refresh: %v", err)
+		}
+		b := d.NewBatch()
+		pb := b.(interface {
+			SetPointer(key []byte, ptr page.ValuePtr) error
+		})
+		expected := make(map[string][]byte, len(incompPtrs)+len(encPtrs))
+		for i, ptr := range incompPtrs {
+			k := fmt.Sprintf("a-incomp-%04d", i)
+			if err := pb.SetPointer([]byte(k), ptr); err != nil {
+				t.Fatalf("SetPointer(incomp): %v", err)
+			}
+			expected[k] = incompVals[i]
+		}
+		for i, ptr := range encPtrs {
+			k := fmt.Sprintf("z-enc-%04d", i)
+			if err := pb.SetPointer([]byte(k), ptr); err != nil {
+				t.Fatalf("SetPointer(enc): %v", err)
+			}
+			expected[k] = encVals[i]
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("WriteSync: %v", err)
+		}
+		_ = b.Close()
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		if _, err := ValueLogRewriteOffline(baseOpts); err != nil {
+			t.Fatalf("ValueLogRewriteOffline: %v", err)
+		}
+
+		// Verify the rewritten output contains encrypted compressed ZSTD frames
+		// (proving Segment 1's EmitRaw did NOT leak blockCompression=false into Segment 2).
+		entries, err := os.ReadDir(ValueLogDirPath(dir))
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		var zstdEncFrames int
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+				continue
+			}
+			_, _, _, zstdFrames, _, _ := scanSegmentFrameStats(t, filepath.Join(ValueLogDirPath(dir), e.Name()))
+			zstdEncFrames += zstdFrames
+		}
+		if zstdEncFrames == 0 {
+			t.Fatalf("expected encrypted segment after EmitRaw segment to still be ZSTD-compressed, got 0 ZSTD frames")
+		}
+
+		verifyDB, err := Open(baseOpts)
+		if err != nil {
+			t.Fatalf("Open(verify): %v", err)
+		}
+		defer func() { _ = verifyDB.Close() }()
+		for k, want := range expected {
+			got, err := verifyDB.Get([]byte(k))
+			if err != nil {
+				t.Fatalf("Get(%s): %v", k, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("Get(%s) mismatch", k)
+			}
+		}
+	})
 }

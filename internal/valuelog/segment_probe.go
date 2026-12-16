@@ -44,6 +44,7 @@ type SegmentProbeResult struct {
 type probeFrameLoc struct {
 	off     int64
 	bodyLen int64
+	region  uint8 // 0=head, 1=mid, 2=tail
 }
 
 // collectProbeFrameLocationsContext scans record headers across r[0:size) and
@@ -146,12 +147,33 @@ func collectProbeFrameLocationsContext(ctx context.Context, r io.ReaderAt, size 
 	}
 
 	if totalSeen <= maxFrames {
+		// Partition small segments into head/mid/tail regions by frame index so
+		// large head frames (>= 64 KiB) cannot starve mid/tail frames out of
+		// maxSampleRawBytes.
+		n := len(initial)
+		if n >= 3 {
+			firstCut := n / 3
+			secondCut := (2 * n) / 3
+			for i := range initial {
+				switch {
+				case i < firstCut:
+					initial[i].region = 0
+				case i < secondCut:
+					initial[i].region = 1
+				default:
+					initial[i].region = 2
+				}
+			}
+		} else if n == 2 {
+			initial[0].region = 0
+			initial[1].region = 2
+		}
 		return initial, dictSkipped, true, nil
 	}
 
 	// Merge head + mid + tail in ascending offset order without duplicates.
 	out := make([]probeFrameLoc, 0, maxFrames)
-	addUnique := func(loc probeFrameLoc) {
+	addUnique := func(loc probeFrameLoc, region uint8) {
 		if len(out) >= maxFrames {
 			return
 		}
@@ -160,22 +182,23 @@ func collectProbeFrameLocationsContext(ctx context.Context, r io.ReaderAt, size 
 				return
 			}
 		}
+		loc.region = region
 		out = append(out, loc)
 	}
 	for i := 0; i < headQuota && i < len(initial); i++ {
-		addUnique(initial[i])
+		addUnique(initial[i], 0)
 	}
 	for _, loc := range mid {
-		addUnique(loc)
+		addUnique(loc, 1)
 	}
 	if tailQuota > 0 && len(tail) > 0 {
 		if tailFilled {
 			for i := 0; i < len(tail); i++ {
-				addUnique(tail[(tailRingIdx+i)%len(tail)])
+				addUnique(tail[(tailRingIdx+i)%len(tail)], 2)
 			}
 		} else {
 			for _, loc := range tail {
-				addUnique(loc)
+				addUnique(loc, 2)
 			}
 		}
 	}
@@ -184,7 +207,7 @@ func collectProbeFrameLocationsContext(ctx context.Context, r io.ReaderAt, size 
 		if len(out) >= maxFrames {
 			break
 		}
-		addUnique(loc)
+		addUnique(loc, 0)
 	}
 	// Keep ascending offset order for sequential-friendly I/O.
 	for i := 1; i < len(out); i++ {
@@ -290,14 +313,64 @@ func ProbeSegmentForPromotionContext(
 		groupAllMinLZ = true
 	}
 
+	// Partition maxSampleRawBytes across the spatial regions (head/mid/tail)
+	// present in locs so large (>= 64 KiB) head frames cannot exhaust the byte
+	// budget before mid and tail frames are sampled.
+	var regionPresent [3]bool
+	presentRegions := 0
+	for _, loc := range locs {
+		rIdx := loc.region
+		if rIdx > 2 {
+			rIdx = 2
+		}
+		if !regionPresent[rIdx] {
+			regionPresent[rIdx] = true
+			presentRegions++
+		}
+	}
+	if presentRegions < 1 {
+		presentRegions = 1
+	}
+	baseRegionQuota := maxSampleRawBytes / int64(presentRegions)
+	if baseRegionQuota < 1 {
+		baseRegionQuota = 1
+	}
+	var (
+		regionRawBytes [3]int64
+		regionFrames   [3]int
+	)
+
 	for _, loc := range locs {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return res, err
 			}
 		}
-		if res.SampledFrames > 0 && res.RawBytes >= maxSampleRawBytes {
-			break
+		rIdx := loc.region
+		if rIdx > 2 {
+			rIdx = 2
+		}
+		// Guarantee at least one sampled frame per present region, and cap each
+		// region to its share (plus any unused budget from earlier regions).
+		if regionFrames[rIdx] > 0 {
+			remainingRegions := int64(0)
+			for rr := int(rIdx); rr < 3; rr++ {
+				if regionPresent[rr] {
+					remainingRegions++
+				}
+			}
+			if remainingRegions < 1 {
+				remainingRegions = 1
+			}
+			quota := baseRegionQuota
+			if rem := maxSampleRawBytes - res.RawBytes; rem > 0 {
+				if share := rem / remainingRegions; share > quota {
+					quota = share
+				}
+			}
+			if regionRawBytes[rIdx] >= quota {
+				continue
+			}
 		}
 		// Flush when jumping to a non-adjacent segment region (head -> mid -> tail)
 		// so trial grouping only spans genuinely contiguous records.
@@ -356,6 +429,8 @@ func ProbeSegmentForPromotionContext(
 		res.CurrentStoredBytes += frameStoredBytes
 		res.TotalRecords += int(fh.K)
 		res.SampledFrames++
+		regionRawBytes[rIdx] += rawLen64
+		regionFrames[rIdx]++
 
 		if len(groupRawBuf) > 0 && len(groupRawBuf)+len(rawPayload) > probeRegroupTargetRawBytes {
 			flushGroup()

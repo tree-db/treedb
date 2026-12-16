@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -43,6 +44,96 @@ const (
 const columnAssetSegmentWriteLockStripes = 64
 const columnPhysicalAssetReadScratchPoolMaxRetainBytes = 16 << 20
 const columnAssetVerifiedChecksumCacheSlots = 65536
+const columnAssetVerifiedSectionCacheSlots = 65536
+const columnAssetVerifiedPartMetaSentinelOffset = -1
+
+var (
+	columnAssetFullChecksumBytes    atomic.Int64
+	columnAssetSectionChecksumBytes atomic.Int64
+)
+
+type columnAssetVerifiedSectionKey struct {
+	rootDir    string
+	namespace  string
+	fileID     uint32
+	partOffset int64
+	partLength int64
+	partCRC    uint32
+	secOffset  int
+	secLength  int
+	secCRC     uint32
+	fileDev    uint64
+	fileIno    uint64
+	fileSize   int64
+	fileModNS  int64
+}
+
+var columnAssetVerifiedSectionCache = struct {
+	sync.RWMutex
+	ring    [columnAssetVerifiedSectionCacheSlots]columnAssetVerifiedSectionKey
+	entries map[columnAssetVerifiedSectionKey]struct{}
+	next    int
+}{}
+
+func columnAssetVerifiedSectionKeyForRef(rootDir string, ref ColumnAssetRef, fileIdentity columnAssetVerifiedChecksumFileIdentity, secOffset, secLength int, secCRC uint32) columnAssetVerifiedSectionKey {
+	return columnAssetVerifiedSectionKey{
+		rootDir:    rootDir,
+		namespace:  ref.Namespace,
+		fileID:     ref.FileID,
+		partOffset: ref.Offset,
+		partLength: ref.Length,
+		partCRC:    ref.Checksum,
+		secOffset:  secOffset,
+		secLength:  secLength,
+		secCRC:     secCRC,
+		fileDev:    fileIdentity.dev,
+		fileIno:    fileIdentity.ino,
+		fileSize:   fileIdentity.size,
+		fileModNS:  fileIdentity.modTimeUnixNano,
+	}
+}
+
+func columnAssetVerifiedSectionCacheContains(rootDir string, ref ColumnAssetRef, fileIdentity columnAssetVerifiedChecksumFileIdentity, secOffset, secLength int, secCRC uint32) bool {
+	if !fileIdentity.valid {
+		return false
+	}
+	key := columnAssetVerifiedSectionKeyForRef(rootDir, ref, fileIdentity, secOffset, secLength, secCRC)
+	columnAssetVerifiedSectionCache.RLock()
+	_, ok := columnAssetVerifiedSectionCache.entries[key]
+	columnAssetVerifiedSectionCache.RUnlock()
+	return ok
+}
+
+func columnAssetVerifiedSectionCacheStore(rootDir string, ref ColumnAssetRef, fileIdentity columnAssetVerifiedChecksumFileIdentity, secOffset, secLength int, secCRC uint32) {
+	if !fileIdentity.valid {
+		return
+	}
+	key := columnAssetVerifiedSectionKeyForRef(rootDir, ref, fileIdentity, secOffset, secLength, secCRC)
+	columnAssetVerifiedSectionCache.Lock()
+	if columnAssetVerifiedSectionCache.entries == nil {
+		columnAssetVerifiedSectionCache.entries = make(map[columnAssetVerifiedSectionKey]struct{}, 256)
+	}
+	if _, exists := columnAssetVerifiedSectionCache.entries[key]; exists {
+		columnAssetVerifiedSectionCache.Unlock()
+		return
+	}
+	if len(columnAssetVerifiedSectionCache.entries) >= columnAssetVerifiedSectionCacheSlots {
+		victim := columnAssetVerifiedSectionCache.ring[columnAssetVerifiedSectionCache.next]
+		delete(columnAssetVerifiedSectionCache.entries, victim)
+	}
+	columnAssetVerifiedSectionCache.ring[columnAssetVerifiedSectionCache.next] = key
+	columnAssetVerifiedSectionCache.next = (columnAssetVerifiedSectionCache.next + 1) % columnAssetVerifiedSectionCacheSlots
+	columnAssetVerifiedSectionCache.entries[key] = struct{}{}
+	columnAssetVerifiedSectionCache.Unlock()
+}
+
+func resetColumnAssetVerifiedSectionCache() {
+	columnAssetVerifiedSectionCache.Lock()
+	clear(columnAssetVerifiedSectionCache.ring[:])
+	columnAssetVerifiedSectionCache.entries = nil
+	columnAssetVerifiedSectionCache.next = 0
+	columnAssetVerifiedSectionCache.Unlock()
+}
 
 // Cache-owned metadata only, excluding slices retained by active readers after
 // eviction. This admits three 2.5M-row native-int tables on amd64.
@@ -3380,6 +3471,7 @@ func verifyColumnPhysicalAssetReadChecksumWithIntegrityForSegment(raw []byte, re
 	if integrity == ColumnAssetReadIntegrityCachedVerify && columnAssetVerifiedChecksumCacheContains(rootDir, ref, fileIdentity) {
 		return nil
 	}
+	columnAssetFullChecksumBytes.Add(int64(len(raw)))
 	if checksum := page.Checksum(raw); checksum != ref.Checksum {
 		return fmt.Errorf("collections: column physical asset checksum=%d does not match ref checksum=%d", checksum, ref.Checksum)
 	}
@@ -5109,4 +5201,151 @@ func (c *columnPhysicalAssetReadCache) isVerifiedInPersistentPool(ref ColumnAsse
 		return false, nil
 	}
 	return columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, reader.identity), nil
+}
+
+// isVerifiedOrSectionMetaVerifiedInPersistentPool checks whether ref belongs to
+// an immutable segment currently backed by the persistent mmap pool whose full
+// payload or header/metadata sections have already been verified for the
+// segment's exact file identity.
+func (c *columnPhysicalAssetReadCache) isVerifiedOrSectionMetaVerifiedInPersistentPool(ref ColumnAssetRef) (bool, error) {
+	if c == nil || !c.returnViews || c.forceReadAtFallback || c.operationLocal || c.servingSourceAccess != nil {
+		return false, nil
+	}
+	if c.readIntegrity != ColumnAssetReadIntegrityCachedVerify || !c.verifyChecksum {
+		return false, nil
+	}
+	if ref.Checksum == 0 || ref.Length <= 0 || ref.Offset < 0 {
+		return false, nil
+	}
+	if err := validateColumnAssetRefForPlan(ref); err != nil {
+		return false, err
+	}
+	if ref.Namespace != c.namespace {
+		return false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
+	}
+	if columnAssetCipherForRoot(c.rootDir) != nil {
+		return false, nil
+	}
+	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
+		return false, err
+	} else if borrow {
+		return false, nil
+	}
+	if c.isRemoteRef(ref) {
+		return false, nil
+	}
+	reader, err := c.fileForRef(ref)
+	if err != nil {
+		return false, err
+	}
+	if reader == nil || reader.poolLease == nil || len(reader.mmap) == 0 || !reader.identity.valid {
+		return false, nil
+	}
+	if !c.trustCachedVerifyFileIdentity && reader.poolLease.entry != nil {
+		currentInfo, statErr := os.Stat(reader.poolLease.entry.key)
+		if statErr != nil || !columnAssetFileInfoMatches(reader.poolLease.entry.fileInfo, currentInfo) {
+			reader.identity = columnAssetVerifiedChecksumFileIdentity{}
+			_ = reader.poolLease.pool.InvalidateSegment(reader.poolLease.entry.key)
+			return false, nil
+		}
+	}
+	end := ref.Offset + ref.Length
+	if end < ref.Offset || end > int64(len(reader.mmap)) {
+		return false, nil
+	}
+	return columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, reader.identity) ||
+		columnAssetVerifiedSectionCacheContains(c.rootDir, ref, reader.identity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0), nil
+}
+
+type columnPhysicalAssetProjectedView struct {
+	raw           []byte
+	reader        *columnPhysicalAssetSegmentReader
+	fileIdentity  columnAssetVerifiedChecksumFileIdentity
+	fullVerified  bool
+	sectionScoped bool
+}
+
+// acquireProjectedMappedView returns a demand-paged read-only mmap view of a
+// typed_column_part under ColumnAssetReadIntegrityCachedVerify without faulting
+// or CRC32-verifying the entire part file up front. Callers MUST verify the
+// sections they actually read (descriptor, column data, compact dictionaries)
+// against the part's writer-certified layout contract whenever sectionScoped is
+// true. Returns ok=false when the caller should fall back to full read().
+func (c *columnPhysicalAssetReadCache) acquireProjectedMappedView(ref ColumnAssetRef) (columnPhysicalAssetProjectedView, bool, error) {
+	if c == nil {
+		return columnPhysicalAssetProjectedView{}, false, errors.New("collections: nil column physical asset read cache")
+	}
+	if c.readIntegrity != ColumnAssetReadIntegrityCachedVerify || !c.verifyChecksum || !c.returnViews || c.forceReadAtFallback {
+		return columnPhysicalAssetProjectedView{}, false, nil
+	}
+	if ref.Kind != ColumnAssetKindTCS1TypedColumnPart {
+		return columnPhysicalAssetProjectedView{}, false, nil
+	}
+	if err := validateColumnAssetRefForPlan(ref); err != nil {
+		return columnPhysicalAssetProjectedView{}, false, err
+	}
+	if ref.Namespace != c.namespace {
+		return columnPhysicalAssetProjectedView{}, false, fmt.Errorf("collections: column physical asset ref namespace=%q want %q", ref.Namespace, c.namespace)
+	}
+	if columnAssetCipherForRoot(c.rootDir) != nil {
+		return columnPhysicalAssetProjectedView{}, false, nil
+	}
+	if borrow, err := c.shouldBorrowServingAsset(ref); err != nil {
+		return columnPhysicalAssetProjectedView{}, false, err
+	} else if borrow {
+		return columnPhysicalAssetProjectedView{}, false, nil
+	}
+	if c.isRemoteRef(ref) {
+		return columnPhysicalAssetProjectedView{}, false, nil
+	}
+	reader, err := c.fileForRef(ref)
+	if err != nil {
+		return columnPhysicalAssetProjectedView{}, false, err
+	}
+	raw, ok, err := reader.readView(ref)
+	if err != nil {
+		return columnPhysicalAssetProjectedView{}, false, err
+	}
+	if !ok || hasColumnAssetEncryptedEnvelope(raw) {
+		return columnPhysicalAssetProjectedView{}, false, nil
+	}
+	fileIdentity := reader.identity
+	if !c.trustCachedVerifyFileIdentity {
+		if reader.file != nil {
+			fileIdentity = columnAssetVerifiedChecksumFileIdentityFromFile(reader.file)
+			reader.identity = fileIdentity
+		} else if reader.poolLease != nil && reader.poolLease.entry != nil {
+			currentInfo, statErr := os.Stat(reader.poolLease.entry.key)
+			if statErr != nil || !columnAssetFileInfoMatches(reader.poolLease.entry.fileInfo, currentInfo) {
+				reader.identity = columnAssetVerifiedChecksumFileIdentity{}
+				_ = reader.poolLease.pool.InvalidateSegment(reader.poolLease.entry.key)
+				return columnPhysicalAssetProjectedView{}, false, nil
+			}
+		}
+	}
+	if !fileIdentity.valid {
+		return columnPhysicalAssetProjectedView{}, false, nil
+	}
+	if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceMapped, ""); err != nil {
+		return columnPhysicalAssetProjectedView{}, false, err
+	}
+	c.mmapHits++
+	c.lastView = true
+	if columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, fileIdentity) {
+		c.rememberVerifiedRowIndexRead(ref, reader)
+		return columnPhysicalAssetProjectedView{
+			raw:           raw,
+			reader:        reader,
+			fileIdentity:  fileIdentity,
+			fullVerified:  true,
+			sectionScoped: false,
+		}, true, nil
+	}
+	return columnPhysicalAssetProjectedView{
+		raw:           raw,
+		reader:        reader,
+		fileIdentity:  fileIdentity,
+		fullVerified:  false,
+		sectionScoped: true,
+	}, true, nil
 }

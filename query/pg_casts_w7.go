@@ -29,8 +29,8 @@ const pgMaxArrayDimensions = 6
 
 // EvalPGArrayToStringCast applies PostgreSQL dimension rules to the input
 // of array_to_string while preserving the existing general SQL array casts.
-func EvalPGArrayToStringCast(v Value, target string) (Value, error) {
-	result, err := EvalCastValue(v, target, nil)
+func EvalPGArrayToStringCast(v Value, target string, arena *ByteArena) (Value, error) {
+	result, err := EvalCastValue(v, target, arena)
 	if err != nil || result.Kind != KindArray {
 		return result, err
 	}

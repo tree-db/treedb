@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -4465,6 +4466,23 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				aggCanon[ck] = aName
 				return &IdentExpr{Parts: []string{aName}}, nil
 			default:
+				if n.Name == "ARRAY_TO_STRING" && len(n.Args) > 0 {
+					key := grpCanon[exprCanonicalKeyWith(n.Args[0], normGroupIdent)]
+					if i := slices.Index(grpKeyNames, key); i >= 0 {
+						cast, err := lowerArrayToStringCast(n.Args[0], func(e Expr) (*query.Expr, error) {
+							return lowerExprForMem(e, src, ec.params)
+						})
+						if err != nil {
+							return nil, err
+						}
+						if cast != nil {
+							grpExprs[i], err = compileLoweredMemExpr(cast, src, ec.params)
+							if err != nil {
+								return nil, err
+							}
+						}
+					}
+				}
 				newArgs := make([]Expr, len(n.Args))
 				for i, a := range n.Args {
 					ra, err := rewriteAggExpr(a, resolveAliases)
@@ -5150,6 +5168,10 @@ func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExp
 	if err != nil {
 		return nil, err
 	}
+	return compileLoweredMemExpr(qe, tbl, params)
+}
+
+func compileLoweredMemExpr(qe *query.Expr, tbl *memTable, params []ParamValue) (*compiledMemExpr, error) {
 	qParams := make([]query.Value, len(params))
 	for i, p := range params {
 		if p.IsVec {

@@ -77,10 +77,27 @@ func TestPGArrayToStringGroupedCast(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var got string
-	err := db.QueryRow(`SELECT array_to_string(vals::int[], ',') FROM array_groups GROUP BY vals::int[]`).Scan(&got)
-	if err != nil || got != "1,2" {
-		t.Fatalf("array_to_string over grouped cast = %q, %v; want 1,2", got, err)
+	sources := []string{"array_groups", "(SELECT vals FROM array_groups) AS source"}
+	for _, source := range sources {
+		var got string
+		err := db.QueryRow(`SELECT array_to_string(vals::int[], ',') FROM ` + source + ` GROUP BY vals::int[]`).Scan(&got)
+		if err != nil || got != "1,2" {
+			t.Fatalf("array_to_string over grouped cast from %s = %q, %v; want 1,2", source, got, err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO array_groups VALUES (3, '{{1},{2,3}}')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range sources {
+		for _, delimiter := range []string{"','", "NULL"} {
+			statement := `SELECT array_to_string(vals::int[], ` + delimiter + `) FROM ` + source + ` GROUP BY vals::int[]`
+			var got any
+			err := db.QueryRow(statement).Scan(&got)
+			var state interface{ SQLState() string }
+			if !errors.As(err, &state) || state.SQLState() != "22P02" {
+				t.Errorf("%s: got %v, want SQLSTATE 22P02", statement, err)
+			}
+		}
 	}
 }
 
@@ -116,6 +133,19 @@ func TestPGArrayToStringAfterReopen(t *testing.T) {
 		if err != nil || got != want {
 			t.Fatalf("row %d = %q, %v; want %q", id+1, got, err, want)
 		}
+	}
+}
+
+func TestPGArrayToStringCastUsesArena(t *testing.T) {
+	expr := query.Call("__PG_ARRAY_TO_STRING_CAST", query.Field("vals"), query.Lit(query.StringValue("TEXT[]")))
+	compiled, err := query.CompileExpr(expr, func(string) int { return 0 }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tuple := []query.Value{query.StringValue(`{"q\"r"}`)}
+	_, err = compiled.Eval(tuple, query.RowMeta{}, query.NewByteArena(1), query.NullSemanticsSQL)
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("escaped element exceeded the arena budget: got %v, want %v", err, query.ErrMemoryLimitExceeded)
 	}
 }
 

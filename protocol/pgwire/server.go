@@ -4407,19 +4407,12 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 	case *tdbsql.FuncExpr:
 		for i, arg := range x.Args {
-			if i > 0 && x.Name == "ARRAY_TO_STRING" {
-				if param, ok := arg.(*tdbsql.ParamExpr); ok && param.Index >= 0 && param.Index < len(out) {
-					out[param.Index] = OIDText
-				}
+			if x.Name == "ARRAY_TO_STRING" {
+				collectArrayToStringParamOID(i, arg, out)
 			}
 			collectExprParamOIDs(arg, scope, out)
 		}
 	case *tdbsql.CastExpr:
-		if param, ok := x.Expr.(*tdbsql.ParamExpr); ok && param.Index >= 0 && param.Index < len(out) {
-			if oid := arrayCastParamOID(x.TargetType); oid != 0 {
-				out[param.Index] = oid
-			}
-		}
 		collectExprParamOIDs(x.Expr, scope, out)
 	case *tdbsql.CaseExpr:
 		collectExprParamOIDs(x.Operand, scope, out)
@@ -4428,6 +4421,20 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			collectExprParamOIDs(w.Result, scope, out)
 		}
 		collectExprParamOIDs(x.Else, scope, out)
+	}
+}
+
+func collectArrayToStringParamOID(index int, arg tdbsql.Expr, out []uint32) {
+	oid := OIDText
+	if index == 0 {
+		cast, ok := arg.(*tdbsql.CastExpr)
+		if !ok {
+			return
+		}
+		arg, oid = cast.Expr, arrayCastParamOID(cast.TargetType)
+	}
+	if param, ok := arg.(*tdbsql.ParamExpr); ok && oid != 0 && param.Index >= 0 && param.Index < len(out) {
+		out[param.Index] = oid
 	}
 }
 

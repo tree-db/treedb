@@ -71,6 +71,19 @@ func TestPGWire_ArrayToString(t *testing.T) {
 		t.Fatalf("overflowing text-array bind result = %q %v %v", typ, payload, err)
 	}
 	expectMsg(t, c, respReadyForQuery)
+
+	// The binary encoding of an empty int4 array has no dimensions or NULLs.
+	binaryArray := make([]byte, 12)
+	binary.BigEndian.PutUint32(binaryArray[8:], OIDInt4)
+	c.writeBind("", "arr", []int16{FormatBinary, FormatText, FormatText}, [][]byte{binaryArray, []byte(","), nil}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respError || parseErrorPayload(payload).Code != "42846" {
+		t.Fatalf("unsupported binary-array cast = %q %v %v", typ, payload, err)
+	}
+	expectMsg(t, c, respReadyForQuery)
 }
 
 func TestPGWire_ArrayColumnsOIDsAndCopyFailClosedW6(t *testing.T) {

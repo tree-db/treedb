@@ -353,6 +353,7 @@ const (
 	fnPgSizeBytes
 	fnArrayFill
 	fnArrayToString
+	fnArrayToStringCast
 	fnRegexpSubstr
 	fnToTSVector
 	fnToTSQuery
@@ -448,6 +449,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnRound, true
 	case "CAST":
 		return fnCast, true
+	case "__PG_ARRAY_TO_STRING_CAST":
+		return fnArrayToStringCast, true
 	case "RTRIM_SPACES":
 		return fnRTrimSpaces, true
 	case "ARRAY_LENGTH":
@@ -2462,7 +2465,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		return Float64Value(scalarRoundOrTrunc(f, digits, math.Round)), nil
 
-	case fnCast:
+	case fnCast, fnArrayToStringCast:
 		if len(ce.args) != 2 {
 			return NullValue(), nil
 		}
@@ -2478,6 +2481,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return Value{}, err
 		}
 		target := strings.ToUpper(strings.TrimSpace(tv.AsStringUnsafe()))
+		if ce.fn == fnArrayToStringCast {
+			return EvalPGArrayToStringCast(v, target, arena)
+		}
 		return EvalCastValue(v, target, arena)
 
 	case fnRTrimSpaces:

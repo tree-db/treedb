@@ -1276,12 +1276,6 @@ func decodeParamValueBinary(data []byte, oid uint32, arena []byte) (tdbsql.Param
 		arena, cp = appendArenaCopy(arena, data)
 		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
 	default:
-		if isUnsupportedBinaryArrayOID(oid) {
-			return tdbsql.ParamValue{}, arena, &PGError{
-				Code:    SQLStateFeatureNotSupported,
-				Message: fmt.Sprintf("binary parameter format is not supported for array type OID %d", oid),
-			}
-		}
 		if len(data) == 0 {
 			return tdbsql.ParamValue{Val: query.BytesValue(emptyNonNilBytes)}, arena, nil
 		}

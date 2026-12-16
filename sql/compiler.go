@@ -349,9 +349,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	}
 
 	// Compile GROUP BY keys first so SELECT / HAVING / ORDER BY can reference them.
-	var groupKeyNames map[string]string
+	var groupKeyNames map[string]query.NamedExpr
 	if c.hasAgg {
-		groupKeyNames = make(map[string]string, len(c.stmt.GroupBy))
+		groupKeyNames = make(map[string]query.NamedExpr, len(c.stmt.GroupBy))
 		selectAliases := make(map[string]Expr, len(c.stmt.Select))
 		selectAliasAgg := make(map[string]bool)
 		ambiguousAlias := make(map[string]bool)
@@ -402,13 +402,11 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				return plan, err
 			}
 			keyName := fmt.Sprintf("__grp_%d", i)
-			gb.Keys = append(gb.Keys, query.NamedExpr{
-				Name: keyName,
-				Expr: qe,
-			})
-			groupKeyNames[c.canonicalKey(ge)] = keyName
+			key := query.NamedExpr{Name: keyName, Expr: qe}
+			gb.Keys = append(gb.Keys, key)
+			groupKeyNames[c.canonicalKey(ge)] = key
 			if _, isIdent := origExpr.(*IdentExpr); isIdent && origExpr != ge {
-				groupKeyNames[c.canonicalKey(origExpr)] = keyName
+				groupKeyNames[c.canonicalKey(origExpr)] = key
 			}
 		}
 		plan.GroupBy = gb
@@ -1136,15 +1134,15 @@ func (c *selectCompiler) lowerExpr(e Expr, inPostGroup bool) (*query.Expr, error
 	return c.lowerExprWithGroup(e, inPostGroup, nil)
 }
 
-func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNames map[string]string) (*query.Expr, error) {
+func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNames map[string]query.NamedExpr) (*query.Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
 
 	// If inPostGroup, check if the expression matches a GROUP BY key.
 	if inPostGroup && groupKeyNames != nil {
-		if keyName, ok := groupKeyNames[c.canonicalKey(e)]; ok {
-			return query.Field(keyName), nil
+		if key, ok := groupKeyNames[c.canonicalKey(e)]; ok {
+			return query.Field(key.Name), nil
 		}
 	}
 
@@ -1168,8 +1166,8 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if groupKeyNames != nil {
 				for k := len(n.Parts) - 1; k >= 1; k-- {
 					prefix := &IdentExpr{Parts: n.Parts[:k]}
-					if keyName, found := groupKeyNames[c.canonicalKey(prefix)]; found {
-						return query.Field(keyName + "." + strings.Join(n.Parts[k:], ".")), nil
+					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
+						return query.Field(key.Name + "." + strings.Join(n.Parts[k:], ".")), nil
 					}
 				}
 			}
@@ -1209,8 +1207,8 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if inPostGroup && groupKeyNames != nil {
 				for k := len(id.Parts); k >= 1; k-- {
 					prefix := &IdentExpr{Parts: id.Parts[:k]}
-					if keyName, found := groupKeyNames[c.canonicalKey(prefix)]; found {
-						base := strings.Join(append([]string{keyName}, id.Parts[k:]...), ".")
+					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
+						base := strings.Join(append([]string{key.Name}, id.Parts[k:]...), ".")
 						full := append([]string{base}, n.Path...)
 						out = query.Call("COALESCE", query.Field(strings.Join(full, ".")), query.Call("JSON_EXTRACT", query.Field(base), query.Lit(query.StringValue("$."+strings.Join(n.Path, ".")))))
 						break
@@ -1422,7 +1420,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 	}
 }
 
-func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames map[string]string) (*query.Expr, error) {
+func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames map[string]query.NamedExpr) (*query.Expr, error) {
 	switch fn.Name {
 	case "BM25_SCORE":
 		if len(fn.Args) != 0 {
@@ -1452,7 +1450,19 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 	case "ARRAY_TO_STRING":
 		var groupKey bool
 		if len(fn.Args) > 0 && inPostGroup && len(groupKeyNames) > 0 {
-			_, groupKey = groupKeyNames[c.canonicalKey(fn.Args[0])]
+			key, found := groupKeyNames[c.canonicalKey(fn.Args[0])]
+			groupKey = found
+			if found {
+				cast, err := lowerArrayToStringCast(fn.Args[0], func(e Expr) (*query.Expr, error) {
+					return c.lowerExpr(e, false)
+				})
+				if err != nil {
+					return nil, err
+				}
+				if cast != nil {
+					*key.Expr = *cast
+				}
+			}
 		}
 		return lowerArrayToString(fn, groupKey, func(e Expr) (*query.Expr, error) {
 			return c.lowerExprWithGroup(e, inPostGroup, groupKeyNames)
@@ -1472,13 +1482,13 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			if id, ok := fn.Args[0].(*IdentExpr); ok && path != "" && !strings.ContainsAny(path, "[]*") {
 				base := id.Path()
 				if inPostGroup && groupKeyNames != nil {
-					if keyName, found := groupKeyNames[c.canonicalKey(id)]; found {
-						a0 := query.Field(keyName)
+					if key, found := groupKeyNames[c.canonicalKey(id)]; found {
+						a0 := query.Field(key.Name)
 						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 						if err != nil {
 							return nil, err
 						}
-						return query.Call("COALESCE", query.Field(keyName+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
+						return query.Call("COALESCE", query.Field(key.Name+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
 					}
 				}
 				if inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
@@ -1511,8 +1521,8 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		var a0 *query.Expr
 		if id, ok := fn.Args[0].(*IdentExpr); ok {
 			if inPostGroup && groupKeyNames != nil {
-				if keyName, found := groupKeyNames[c.canonicalKey(id)]; found {
-					a0 = query.Field(keyName)
+				if key, found := groupKeyNames[c.canonicalKey(id)]; found {
+					a0 = query.Field(key.Name)
 				}
 			}
 			if a0 == nil && inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
@@ -1566,25 +1576,13 @@ func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lower func(Expr) 
 	args := make([]*query.Expr, len(fn.Args))
 	start := 0
 	if len(args) != 0 && !firstArgIsGroupKey {
-		if cast, ok := fn.Args[0].(*CastExpr); ok {
-			if target, err := normalizeCastTargetType(cast.TargetType); err == nil && strings.HasSuffix(target, "[]") {
-				input, err := lower(cast.Expr)
-				if err != nil {
-					return nil, err
-				}
-				if input.Kind == query.ExprLiteral {
-					v, err := query.EvalPGArrayToStringCast(input.Lit, target)
-					if err != nil {
-						return nil, err
-					}
-					args[0] = query.Lit(v)
-				} else {
-					args[0] = query.CallCustom("ARRAY_TO_STRING_CAST", func(values []query.Value) (query.Value, error) {
-						return query.EvalPGArrayToStringCast(values[0], target)
-					}, input)
-				}
-				start = 1
-			}
+		cast, err := lowerArrayToStringCast(fn.Args[0], lower)
+		if err != nil {
+			return nil, err
+		}
+		if cast != nil {
+			args[0] = cast
+			start = 1
 		}
 	}
 	for i := start; i < len(args); i++ {
@@ -1595,6 +1593,29 @@ func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lower func(Expr) 
 		args[i] = arg
 	}
 	return query.Call(fn.Name, args...), nil
+}
+
+func lowerArrayToStringCast(e Expr, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+	cast, ok := e.(*CastExpr)
+	if !ok {
+		return nil, nil
+	}
+	target, err := normalizeCastTargetType(cast.TargetType)
+	if err != nil || !strings.HasSuffix(target, "[]") {
+		return nil, nil
+	}
+	input, err := lower(cast.Expr)
+	if err != nil {
+		return nil, err
+	}
+	if input.Kind == query.ExprLiteral {
+		v, err := query.EvalPGArrayToStringCast(input.Lit, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		return query.Lit(v), nil
+	}
+	return query.Call("__PG_ARRAY_TO_STRING_CAST", input, query.Lit(query.StringValue(target))), nil
 }
 
 func (c *selectCompiler) registerAggregate(fn *FuncExpr) (*query.Expr, error) {

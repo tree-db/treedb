@@ -32,6 +32,18 @@
       "symbol": "ValidateStoreIDGate"
     },
     {
+      "file": "engine/db/db.go",
+      "symbol": "effectiveStoreIDForWALValidation"
+    },
+    {
+      "file": "engine/db/db.go",
+      "symbol": "validateCommandWALSegmentsStoreID"
+    },
+    {
+      "file": "internal/commitlog/reader.go",
+      "symbol": "ReadSegmentStoreID"
+    },
+    {
       "file": "readonly/readonly.go",
       "symbol": "validateFormatStoreID"
     }

@@ -184,7 +184,10 @@ func (t *memTable) resolveIdent(id *IdentExpr) (int, string, bool) {
 		if i, found := t.recordSlots[key]; found {
 			return i, "", true
 		}
-		if ok && subPath == "" && t.isPopulateCol(slot) {
+		// A dotted name cannot fall back to a different component split.
+		// Undotted internal slot identifiers created by star expansion live
+		// only in colIndex and still need the ordinary lookup below.
+		if subPath == "" && strings.Contains(path, ".") {
 			return -1, "", false
 		}
 	}

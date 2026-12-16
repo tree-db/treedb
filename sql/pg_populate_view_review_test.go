@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"context"
 	"reflect"
 	"testing"
 
@@ -12,6 +13,13 @@ func TestPGPopulateViewCreatorPathAndCatalogFields(t *testing.T) {
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer db.Close()
+	// SET and the statements observing it must share the same session.
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
 	for _, stmt := range []string{
 		`CREATE SCHEMA tenant`,
 		`CREATE TABLE shape (n INTEGER)`,
@@ -23,7 +31,7 @@ func TestPGPopulateViewCreatorPathAndCatalogFields(t *testing.T) {
 		  FROM jsonb_populate_record(NULL::case_shape, '{"A":1,"a":"x"}') p`,
 		`SET search_path TO tenant, public`,
 	} {
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
@@ -35,9 +43,9 @@ func TestPGPopulateViewCreatorPathAndCatalogFields(t *testing.T) {
 		{`SELECT n FROM wrapped_pop`, []string{"8"}},
 		{`SELECT column_name,data_type FROM information_schema.columns
 		  WHERE table_schema='public' AND table_name='quote_pop' ORDER BY ordinal_position`,
-			[]string{"lower_field", "text", "upper_field", "integer", "folded_field", "text"}},
+			[]string{"lower_field|text", "upper_field|integer", "folded_field|text"}},
 	} {
-		if got := pgTableFuncsW6Strings(t, db, tc.sql); !reflect.DeepEqual(got, tc.want) {
+		if _, got := w5PrepRows(t, conn, tc.sql); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.sql, got, tc.want)
 		}
 	}
@@ -48,6 +56,13 @@ func TestPGPopulateJSONPathArgumentSearchPath(t *testing.T) {
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer db.Close()
+	// SET and the statements observing it must share the same session.
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
 	for _, stmt := range []string{
 		`CREATE SCHEMA tenant`,
 		`CREATE SCHEMA fixtures`,
@@ -61,7 +76,7 @@ func TestPGPopulateJSONPathArgumentSearchPath(t *testing.T) {
 		`INSERT INTO fixtures.path_src VALUES (1, '{"payload":{"n":33},"base":333}')`,
 		`SET search_path TO tenant, public`,
 	} {
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
@@ -74,7 +89,7 @@ func TestPGPopulateJSONPathArgumentSearchPath(t *testing.T) {
 		{ctes + doc, "33"},
 		{ctes + base, "333"},
 	} {
-		if got := pgTableFuncsW6Strings(t, db, tc.sql); !reflect.DeepEqual(got, []string{tc.want}) {
+		if _, got := w5PrepRows(t, conn, tc.sql); !reflect.DeepEqual(got, []string{tc.want}) {
 			t.Errorf("%s: got %v, want %s", tc.sql, got, tc.want)
 		}
 	}

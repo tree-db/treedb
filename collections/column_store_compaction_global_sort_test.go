@@ -523,7 +523,7 @@ func TestResolveGlobalSortMergeBucketWorkersAndBudget(t *testing.T) {
 			maxProcs:        16,
 			autoTotalBudget: 7 * GiB,
 			wantWorkers:     globalSortMergeMaxBucketWorkers,
-			wantPerWorker:   defaultGlobalSortMergeMemoryBudgetBytes,
+			wantPerWorker:   (7 * GiB) / int64(globalSortMergeMaxBucketWorkers),
 		},
 		{
 			name:            "auto_8GiB_8c_96buckets",

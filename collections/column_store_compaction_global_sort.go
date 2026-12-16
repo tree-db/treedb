@@ -25,14 +25,17 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"
+	"treedb.dev/internal/typedcolumn"
 )
 
 const (
 	globalSortMaxSpillBuckets                 = 256
 	globalSortMaxSamplesTotal                 = 262144
-	globalSortSpillBufBytes                   = 64 << 10
-	globalSortMaxWorkers                      = 12
-	globalSortMergeMaxBucketWorkers           = 12
+	globalSortSpillBufBytes                   = 128 << 10
+	globalSortSpillReadBufBytes               = 256 << 10
+	globalSortSpillChunkCompressedFlag uint32 = 1 << 31
+	globalSortMaxWorkers                      = 16
+	globalSortMergeMaxBucketWorkers           = 16
 	defaultGlobalSortMergeMemoryBudgetBytes   = 512 << 20
 	globalSortMergeAutoPerWorkerTargetBytes   = 256 << 20
 	globalSortScatterAutoPerWorkerTargetBytes = 256 << 20
@@ -40,6 +43,15 @@ const (
 	globalSortExternalRunChunkRows            = 2048
 	globalSortMergeMaxFanIn                   = 64
 )
+
+// globalSortCompressSpillChunks controls whether temporary local spill chunks
+// use adaptive s2 compression (storing compressed bytes only when s2 achieves
+// meaningful shrinkage, otherwise storing raw bytes without decode overhead).
+var globalSortCompressSpillChunks = true
+
+// globalSortMergeDirectDisjointCompactions counts compactions that used the
+// zero-spill disjoint-range direct fast path (observed in unit tests).
+var globalSortMergeDirectDisjointCompactions atomic.Int64
 
 // globalSortMergeMaxFanInOverride allows tests to force multi-pass external
 // merge fan-in without creating >64 spill files.
@@ -495,6 +507,145 @@ func (d *compactStringDictArena) intern(b []byte) (uint32, bool, error) {
 		}
 		pos = (pos + 1) & mask
 	}
+}
+
+// appendUnique inserts a string guaranteed not to exist in d yet (e.g., from a
+// deduplicated first spill chunk's local dictionary), avoiding bytes.Equal
+// probes while populating the open-addressing hash table for subsequent chunks.
+func (d *compactStringDictArena) appendUnique(b []byte) (uint32, error) {
+	if len(d.offsets) == 0 {
+		d.offsets = append(d.offsets, 0)
+	}
+	n := len(d.offsets) - 1
+	if !d.tableLive || (n+1)*3 >= len(d.slots)*2 {
+		d.ensureTableFor(n + 1)
+	}
+	code := uint32(n)
+	if uint64(len(d.arena))+uint64(len(b)) > math.MaxUint32 {
+		return 0, fmt.Errorf("collections: global sort-merge string arena exceeds uint32 offset capacity")
+	}
+	if code >= math.MaxUint32-1 {
+		return 0, fmt.Errorf("collections: global sort-merge string dictionary exceeds uint32 code capacity")
+	}
+	h := hashCompactBytes(b)
+	d.arena = append(d.arena, b...)
+	d.offsets = append(d.offsets, uint32(len(d.arena)))
+	d.hashes = append(d.hashes, h)
+	mask := d.mask
+	slots := d.slots
+	pos := uint32(h) & mask
+	for slots[pos] != 0 {
+		pos = (pos + 1) & mask
+	}
+	slots[pos] = code + 1
+	return code, nil
+}
+
+func (d *compactStringDictArena) internString(s string) (uint32, bool, error) {
+	if len(d.offsets) == 0 {
+		d.offsets = append(d.offsets, 0)
+	}
+	n := len(d.offsets) - 1
+	if !d.tableLive || (n+1)*3 >= len(d.slots)*2 {
+		d.ensureTableFor(n + 1)
+	}
+	h := hashCompactString(s)
+	mask := d.mask
+	slots := d.slots
+	arena := d.arena
+	offsets := d.offsets
+	hashes := d.hashes
+	pos := uint32(h) & mask
+	for {
+		entry := slots[pos]
+		if entry == 0 {
+			code := uint32(n)
+			if uint64(len(arena))+uint64(len(s)) > math.MaxUint32 {
+				return 0, false, fmt.Errorf("collections: global sort-merge string arena exceeds uint32 offset capacity")
+			}
+			if code >= math.MaxUint32-1 {
+				return 0, false, fmt.Errorf("collections: global sort-merge string dictionary exceeds uint32 code capacity")
+			}
+			d.arena = append(d.arena, s...)
+			d.offsets = append(d.offsets, uint32(len(d.arena)))
+			d.hashes = append(d.hashes, h)
+			slots[pos] = code + 1
+			return code, true, nil
+		}
+		code := entry - 1
+		if hashes[code] == h {
+			start := offsets[code]
+			end := offsets[code+1]
+			if string(arena[start:end]) == s {
+				return code, false, nil
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (d *compactStringDictArena) appendUniqueString(s string) (uint32, error) {
+	if len(d.offsets) == 0 {
+		d.offsets = append(d.offsets, 0)
+	}
+	n := len(d.offsets) - 1
+	if !d.tableLive || (n+1)*3 >= len(d.slots)*2 {
+		d.ensureTableFor(n + 1)
+	}
+	code := uint32(n)
+	if uint64(len(d.arena))+uint64(len(s)) > math.MaxUint32 {
+		return 0, fmt.Errorf("collections: global sort-merge string arena exceeds uint32 offset capacity")
+	}
+	if code >= math.MaxUint32-1 {
+		return 0, fmt.Errorf("collections: global sort-merge string dictionary exceeds uint32 code capacity")
+	}
+	h := hashCompactString(s)
+	d.arena = append(d.arena, s...)
+	d.offsets = append(d.offsets, uint32(len(d.arena)))
+	d.hashes = append(d.hashes, h)
+	mask := d.mask
+	slots := d.slots
+	pos := uint32(h) & mask
+	for slots[pos] != 0 {
+		pos = (pos + 1) & mask
+	}
+	slots[pos] = code + 1
+	return code, nil
+}
+
+func hashCompactString(s string) uint64 {
+	const (
+		c1 = 0x9e3779b97f4a7c15
+		c2 = 0xbf58476d1ce4e5b9
+		c3 = 0x94d049bb133111eb
+	)
+	h := uint64(len(s)) ^ c1
+	i := 0
+	for ; i+8 <= len(s); i += 8 {
+		k := uint64(s[i]) | uint64(s[i+1])<<8 | uint64(s[i+2])<<16 | uint64(s[i+3])<<24 |
+			uint64(s[i+4])<<32 | uint64(s[i+5])<<40 | uint64(s[i+6])<<48 | uint64(s[i+7])<<56
+		k *= c2
+		k ^= k >> 30
+		k *= c3
+		h ^= k
+		h = (h<<27|h>>37)*c1 + 0x52dce729
+	}
+	if i < len(s) {
+		var tail uint64
+		for shift := uint(0); i < len(s); i, shift = i+1, shift+8 {
+			tail |= uint64(s[i]) << shift
+		}
+		tail *= c2
+		tail ^= tail >> 30
+		tail *= c3
+		h ^= tail
+	}
+	h ^= h >> 30
+	h *= c2
+	h ^= h >> 27
+	h *= c3
+	h ^= h >> 31
+	return h
 }
 
 func compactDictPrefixU64(b []byte) uint64 {
@@ -1491,9 +1642,10 @@ func (p *globalSortPartIDs) appendID(id []byte) error {
 	return nil
 }
 
-// globalSortSplitterPlan flattens the leading sort-key column of splitters into
-// a contiguous cache-friendly slice so Phase 2 bucket lookup avoids per-row
-// globalSortKeyAtom boxing and pointer chasing in the common non-tie case.
+// globalSortSplitterPlan flattens the leading sort-key columns of splitters
+// into contiguous cache-friendly slices so Phase 2 bucket lookup avoids per-row
+// globalSortKeyAtom boxing and pointer chasing, including col0 ties and
+// dictionary-coded string leading keys.
 type globalSortSplitterPlan struct {
 	splitters [][]globalSortKeyAtom
 	dirs      []ColumnSortDirection
@@ -1502,6 +1654,11 @@ type globalSortSplitterPlan struct {
 	col0I64   []int64
 	col0U64   []uint64
 	col0Str   []string
+	col1Kind  uint8 // 0=none, 1=int64, 2=uint64, 3=string
+	col1Desc  bool
+	col1I64   []int64
+	col1U64   []uint64
+	col1Str   []string
 }
 
 func newGlobalSortSplitterPlan(splitters [][]globalSortKeyAtom, dirs []ColumnSortDirection) globalSortSplitterPlan {
@@ -1532,7 +1689,144 @@ func newGlobalSortSplitterPlan(splitters [][]globalSortKeyAtom, dirs []ColumnSor
 			p.col0I64[i] = sp[0].i64
 		}
 	}
+	if len(dirs) > 1 && len(splitters[0]) > 1 {
+		p.col1Desc = dirs[1] == ColumnSortDescending
+		if splitters[0][1].isString {
+			p.col1Kind = 3
+			p.col1Str = make([]string, len(splitters))
+			for i, sp := range splitters {
+				p.col1Str[i] = sp[1].str
+			}
+		} else if splitters[0][1].isUint64 {
+			p.col1Kind = 2
+			p.col1U64 = make([]uint64, len(splitters))
+			for i, sp := range splitters {
+				p.col1U64[i] = sp[1].u64
+			}
+		} else {
+			p.col1Kind = 1
+			p.col1I64 = make([]int64, len(splitters))
+			for i, sp := range splitters {
+				p.col1I64[i] = sp[1].i64
+			}
+		}
+	}
 	return p
+}
+
+// globalSortPartCol0StringLookup caches per-dictionary-code splitter bounds
+// for a part whose leading sort key is a dictionary-encoded string column.
+type globalSortPartCol0StringLookup struct {
+	lo []int32
+	hi []int32
+}
+
+func (l *globalSortPartCol0StringLookup) build(p *globalSortSplitterPlan, dict []string) {
+	n := len(dict)
+	if cap(l.lo) < n {
+		l.lo = make([]int32, n)
+		l.hi = make([]int32, n)
+	} else {
+		l.lo = l.lo[:n]
+		l.hi = l.hi[:n]
+	}
+	col0 := p.col0Str
+	m := len(col0)
+	if !p.col0Desc {
+		for code, s := range dict {
+			// lower_bound: first splitter with col0[i] >= s
+			lo, hi := 0, m
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if col0[mid] < s {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			first := lo
+			// upper_bound: first splitter with col0[i] > s
+			hi = m
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if col0[mid] <= s {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			l.lo[code] = int32(first)
+			l.hi[code] = int32(lo)
+		}
+	} else {
+		for code, s := range dict {
+			// descending: first splitter with col0[i] <= s
+			lo, hi := 0, m
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if col0[mid] > s {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			first := lo
+			// first splitter with col0[i] < s
+			hi = m
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if col0[mid] >= s {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			l.lo[code] = int32(first)
+			l.hi[code] = int32(lo)
+		}
+	}
+}
+
+func (p *globalSortSplitterPlan) findBucketFastWithStrLookup(
+	part *globalSortTypedPartBuffer,
+	sortColIdxInTyped []int,
+	partRow int,
+	keyBuf []globalSortKeyAtom,
+	strLookup *globalSortPartCol0StringLookup,
+) (int, error) {
+	if len(p.splitters) == 0 {
+		return 0, nil
+	}
+	if p.col0Kind == 3 && strLookup != nil {
+		c0 := &part.columns[sortColIdxInTyped[0]]
+		if c0.kind == gsPartColString {
+			code := c0.i64[partRow]
+			if uint64(code) < uint64(len(strLookup.lo)) {
+				lo := int(strLookup.lo[code])
+				hi := int(strLookup.hi[code])
+				if len(sortColIdxInTyped) == 1 {
+					return hi, nil
+				}
+				if lo == hi {
+					return lo, nil
+				}
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					cmp, err := p.compareRemainingCols(part, sortColIdxInTyped, partRow, mid)
+					if err != nil {
+						return 0, err
+					}
+					if cmp < 0 {
+						hi = mid
+					} else {
+						lo = mid + 1
+					}
+				}
+				return lo, nil
+			}
+		}
+	}
+	return p.findBucketFast(part, sortColIdxInTyped, partRow, keyBuf)
 }
 
 func (p *globalSortSplitterPlan) findBucketFast(
@@ -1693,8 +1987,87 @@ func (p *globalSortSplitterPlan) compareRemainingCols(
 	partRow int,
 	splitterIdx int,
 ) (int, error) {
+	// Fast non-boxing comparison for col1 (the overwhelmingly most common
+	// tie-breaker when col0 has repeated values across buckets).
+	startIdx := 1
+	if p.col1Kind != 0 {
+		c1 := &part.columns[sortColIdxInTyped[1]]
+		var cmp int
+		handled := false
+		switch p.col1Kind {
+		case 1:
+			var v int64
+			handled = true
+			switch c1.kind {
+			case gsPartColInt64, gsPartColBool:
+				v = c1.i64[partRow]
+			case gsPartColInt32:
+				v = int64(c1.i32[partRow])
+			case gsPartColInt16:
+				v = int64(c1.i16[partRow])
+			case gsPartColInt8:
+				v = int64(c1.i8[partRow])
+			default:
+				handled = false
+			}
+			if handled {
+				sv := p.col1I64[splitterIdx]
+				if v < sv {
+					cmp = -1
+				} else if v > sv {
+					cmp = 1
+				}
+			}
+		case 2:
+			var v uint64
+			handled = true
+			switch c1.kind {
+			case gsPartColUint64:
+				v = c1.u64[partRow]
+			case gsPartColUint32:
+				v = uint64(c1.u32[partRow])
+			case gsPartColUint16:
+				v = uint64(c1.u16[partRow])
+			case gsPartColUint8:
+				v = uint64(c1.u8[partRow])
+			default:
+				handled = false
+			}
+			if handled {
+				sv := p.col1U64[splitterIdx]
+				if v < sv {
+					cmp = -1
+				} else if v > sv {
+					cmp = 1
+				}
+			}
+		case 3:
+			if c1.kind == gsPartColString && len(c1.dictByCode) > 0 {
+				code := c1.i64[partRow]
+				if uint64(code) < uint64(len(c1.dictByCode)) {
+					handled = true
+					s := c1.dictByCode[code]
+					sv := p.col1Str[splitterIdx]
+					if s < sv {
+						cmp = -1
+					} else if s > sv {
+						cmp = 1
+					}
+				}
+			}
+		}
+		if handled {
+			if cmp != 0 {
+				if p.col1Desc {
+					return -cmp, nil
+				}
+				return cmp, nil
+			}
+			startIdx = 2
+		}
+	}
 	sp := p.splitters[splitterIdx]
-	for si := 1; si < len(sortColIdxInTyped); si++ {
+	for si := startIdx; si < len(sortColIdxInTyped); si++ {
 		atom, err := part.sortAtomAt(sortColIdxInTyped[si], partRow)
 		if err != nil {
 			return 0, err
@@ -1898,13 +2271,22 @@ func encodeGlobalSortSpillChunk(
 							dst = appendUvarint(dst, uint64(len(s)))
 							dst = append(dst, s...)
 						}
-						dst = slices.Grow(dst, n*2)
-						for i := 0; i < n; i++ {
-							c := codes[i]
-							if c < 0x80 {
-								dst = append(dst, byte(c))
-							} else {
-								dst = appendUvarint(dst, uint64(c))
+						if len(localIdx) <= 0x80 {
+							base := len(dst)
+							dst = slices.Grow(dst, n)[:base+n]
+							out := dst[base:]
+							for i := 0; i < n; i++ {
+								out[i] = byte(codes[i])
+							}
+						} else {
+							dst = slices.Grow(dst, n*2)
+							for i := 0; i < n; i++ {
+								c := codes[i]
+								if c < 0x80 {
+									dst = append(dst, byte(c))
+								} else {
+									dst = appendUvarint(dst, uint64(c))
+								}
 							}
 						}
 					case gsPartColNullableScalar:
@@ -2317,23 +2699,40 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 			}
 			dictLen := int(dictLen32)
 			remap := scratch.ensureRemap(dictLen)
-			if col.strDict.count() == 0 && dictLen > 0 {
+			firstChunk := col.strDict.count() == 0 && dictLen > 0
+			if firstChunk {
 				col.strDict.reserve(dictLen, dictLen*16)
-			}
-			for j := 0; j < dictLen; j++ {
-				sLen, err := r.readUvarint()
-				if err != nil {
-					return err
+				for j := 0; j < dictLen; j++ {
+					sLen, err := r.readUvarint()
+					if err != nil {
+						return err
+					}
+					sBytes, err := r.readBytes(int(sLen))
+					if err != nil {
+						return err
+					}
+					code, err := col.strDict.appendUnique(sBytes)
+					if err != nil {
+						return err
+					}
+					remap[j] = code
 				}
-				sBytes, err := r.readBytes(int(sLen))
-				if err != nil {
-					return err
+			} else {
+				for j := 0; j < dictLen; j++ {
+					sLen, err := r.readUvarint()
+					if err != nil {
+						return err
+					}
+					sBytes, err := r.readBytes(int(sLen))
+					if err != nil {
+						return err
+					}
+					code, _, err := col.strDict.intern(sBytes)
+					if err != nil {
+						return err
+					}
+					remap[j] = code
 				}
-				code, _, err := col.strDict.intern(sBytes)
-				if err != nil {
-					return err
-				}
-				remap[j] = code
 			}
 			baseC := len(col.codes)
 			col.codes = slices.Grow(col.codes, n)[:baseC+n]
@@ -2341,7 +2740,19 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 			data := r.data
 			pos := r.pos
 			remapLen := uint64(len(remap))
-			if mode == 0 {
+			if mode == 0 && dictLen <= 0x80 {
+				if pos+n > len(data) {
+					return io.ErrUnexpectedEOF
+				}
+				src := data[pos : pos+n]
+				pos += n
+				for i, b := range src {
+					if uint64(b) >= remapLen {
+						return fmt.Errorf("collections: corrupt spill string code %d >= %d", b, remapLen)
+					}
+					dstCodes[i] = remap[b]
+				}
+			} else if mode == 0 {
 				for i := 0; i < n; i++ {
 					if pos >= len(data) {
 						return io.ErrUnexpectedEOF
@@ -2777,19 +3188,52 @@ type globalSortSpillBucketWriter struct {
 	rows int
 }
 
-func (w *globalSortSpillBucketWriter) appendCompressed(comp []byte, rowCount int) error {
+func writeGlobalSortSpillFrame(bw *bufio.Writer, raw []byte, compBuf *[]byte) error {
 	var hdr [4]byte
-	binary.LittleEndian.PutUint32(hdr[:], uint32(len(comp)))
+	if globalSortCompressSpillChunks && len(raw) >= 256 {
+		maxComp := s2.MaxEncodedLen(len(raw))
+		if cap(*compBuf) < maxComp {
+			*compBuf = make([]byte, maxComp)
+		}
+		comp := s2.Encode((*compBuf)[:maxComp], raw)
+		if len(comp) < len(raw)-(len(raw)>>4) {
+			binary.LittleEndian.PutUint32(hdr[:], uint32(len(comp))|globalSortSpillChunkCompressedFlag)
+			if _, err := bw.Write(hdr[:]); err != nil {
+				return err
+			}
+			_, err := bw.Write(comp)
+			return err
+		}
+	}
+	binary.LittleEndian.PutUint32(hdr[:], uint32(len(raw)))
+	if _, err := bw.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err := bw.Write(raw)
+	return err
+}
+
+func (w *globalSortSpillBucketWriter) appendChunk(payload []byte, compressed bool, rowCount int) error {
+	var hdr [4]byte
+	hdrVal := uint32(len(payload))
+	if compressed {
+		hdrVal |= globalSortSpillChunkCompressedFlag
+	}
+	binary.LittleEndian.PutUint32(hdr[:], hdrVal)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if _, err := w.bw.Write(hdr[:]); err != nil {
 		return err
 	}
-	if _, err := w.bw.Write(comp); err != nil {
+	if _, err := w.bw.Write(payload); err != nil {
 		return err
 	}
 	w.rows += rowCount
 	return nil
+}
+
+func (w *globalSortSpillBucketWriter) appendCompressed(comp []byte, rowCount int) error {
+	return w.appendChunk(comp, true, rowCount)
 }
 
 func (w *globalSortSpillBucketWriter) close() error {
@@ -3668,7 +4112,6 @@ func writeSortedExternalRunFile(
 	bw := bufio.NewWriterSize(fh, globalSortSpillBufBytes)
 	var rawBuf []byte
 	var compBuf []byte
-	var hdr [4]byte
 	if encodeScratch == nil {
 		encodeScratch = &globalSortSpillEncodeScratch{}
 	}
@@ -3678,17 +4121,7 @@ func writeSortedExternalRunFile(
 			end = len(order)
 		}
 		rawBuf = encodeCompactBucketSpillChunk(rawBuf, bucket, order[start:end], encodeScratch)
-		maxComp := s2.MaxEncodedLen(len(rawBuf))
-		if cap(compBuf) < maxComp {
-			compBuf = make([]byte, maxComp)
-		}
-		comp := s2.Encode(compBuf[:maxComp], rawBuf)
-		binary.LittleEndian.PutUint32(hdr[:], uint32(len(comp)))
-		if _, err := bw.Write(hdr[:]); err != nil {
-			_ = fh.Close()
-			return err
-		}
-		if _, err := bw.Write(comp); err != nil {
+		if err := writeGlobalSortSpillFrame(bw, rawBuf, &compBuf); err != nil {
 			_ = fh.Close()
 			return err
 		}
@@ -3723,7 +4156,7 @@ func (s *globalSortSpillStream) open(path string) error {
 	}
 	s.file = f
 	if s.br == nil {
-		s.br = bufio.NewReaderSize(f, globalSortSpillBufBytes)
+		s.br = bufio.NewReaderSize(f, globalSortSpillReadBufBytes)
 	} else {
 		s.br.Reset(f)
 	}
@@ -3738,20 +4171,33 @@ func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	compLen := int(binary.LittleEndian.Uint32(s.hdr[:]))
-	if cap(s.compBuf) < compLen {
-		s.compBuf = make([]byte, compLen)
+	rawHdr := binary.LittleEndian.Uint32(s.hdr[:])
+	compressed := (rawHdr & globalSortSpillChunkCompressedFlag) != 0
+	payloadLen := int(rawHdr &^ globalSortSpillChunkCompressedFlag)
+	if !compressed {
+		if cap(s.rawBuf) < payloadLen {
+			s.rawBuf = make([]byte, payloadLen)
+		} else {
+			s.rawBuf = s.rawBuf[:payloadLen]
+		}
+		if _, err := io.ReadFull(s.br, s.rawBuf); err != nil {
+			return nil, false, err
+		}
+		return s.rawBuf, true, nil
+	}
+	if cap(s.compBuf) < payloadLen {
+		s.compBuf = make([]byte, payloadLen)
 	} else {
-		s.compBuf = s.compBuf[:compLen]
+		s.compBuf = s.compBuf[:payloadLen]
 	}
 	if _, err := io.ReadFull(s.br, s.compBuf); err != nil {
 		return nil, false, err
 	}
-	decoded, err := s2.Decode(s.rawBuf, s.compBuf)
+	decoded, err := s2.Decode(s.rawBuf[:cap(s.rawBuf)], s.compBuf)
 	if err != nil {
 		return nil, false, fmt.Errorf("collections: global sort-merge decompress spill chunk: %w", err)
 	}
-	s.rawBuf = decoded[:0]
+	s.rawBuf = decoded
 	return decoded, true, nil
 }
 
@@ -3905,7 +4351,6 @@ func mergeExternalRunBatchToRunFile(
 	bw := bufio.NewWriterSize(fh, globalSortSpillBufBytes)
 	var rawBuf []byte
 	var compBuf []byte
-	var hdr [4]byte
 	var orderBuf []uint32
 	var encodeScratch globalSortSpillEncodeScratch
 
@@ -3923,16 +4368,7 @@ func mergeExternalRunBatchToRunFile(
 			orderBuf[i] = uint32(i)
 		}
 		rawBuf = encodeCompactBucketSpillChunk(rawBuf, chunkBucket, orderBuf, &encodeScratch)
-		maxComp := s2.MaxEncodedLen(len(rawBuf))
-		if cap(compBuf) < maxComp {
-			compBuf = make([]byte, maxComp)
-		}
-		comp := s2.Encode(compBuf[:maxComp], rawBuf)
-		binary.LittleEndian.PutUint32(hdr[:], uint32(len(comp)))
-		if _, err := bw.Write(hdr[:]); err != nil {
-			return err
-		}
-		if _, err := bw.Write(comp); err != nil {
+		if err := writeGlobalSortSpillFrame(bw, rawBuf, &compBuf); err != nil {
 			return err
 		}
 		chunkBucket.reset(memBudget)
@@ -4316,7 +4752,6 @@ func (s *compactBucketBatchScratch) ensureInt64Slab(n int) []int64 {
 		s.int64Slab = make([]int64, n)
 	} else {
 		s.int64Slab = s.int64Slab[:n]
-		clear(s.int64Slab)
 	}
 	return s.int64Slab
 }
@@ -4900,41 +5335,6 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 				if batchScratch != nil {
 					sc = &batchScratch.strColScratch[columnIdx]
 				}
-				var used []bool
-				if sc != nil {
-					if cap(sc.used) < dictCount {
-						sc.used = make([]bool, dictCount)
-					} else {
-						sc.used = sc.used[:dictCount]
-						clear(sc.used)
-					}
-					used = sc.used
-				} else {
-					used = make([]bool, dictCount)
-				}
-				if srcFlags == nil {
-					if order == nil {
-						for i := 0; i < rowCount; i++ {
-							used[srcCodes[i]] = true
-						}
-					} else {
-						for _, r := range order {
-							used[srcCodes[r]] = true
-						}
-					}
-				} else if order == nil {
-					for i := 0; i < rowCount; i++ {
-						if srcFlags[i] == compactFlagPresent {
-							used[srcCodes[i]] = true
-						}
-					}
-				} else {
-					for _, r := range order {
-						if srcFlags[r] == compactFlagPresent {
-							used[srcCodes[r]] = true
-						}
-					}
-				}
 				var usedCodes []uint32
 				if sc != nil {
 					usedCodes = sc.usedCodes[:0]
@@ -4944,9 +5344,53 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 				} else {
 					usedCodes = make([]uint32, 0, dictCount)
 				}
-				for code, ok := range used {
-					if ok {
-						usedCodes = append(usedCodes, uint32(code))
+				if order == nil && srcFlags == nil && rowCount > 0 {
+					// Entire bucket emitted with no nulls: every code interned
+					// in col.strDict was referenced by at least one row.
+					usedCodes = usedCodes[:dictCount]
+					for code := 0; code < dictCount; code++ {
+						usedCodes[code] = uint32(code)
+					}
+				} else {
+					var used []bool
+					if sc != nil {
+						if cap(sc.used) < dictCount {
+							sc.used = make([]bool, dictCount)
+						} else {
+							sc.used = sc.used[:dictCount]
+							clear(sc.used)
+						}
+						used = sc.used
+					} else {
+						used = make([]bool, dictCount)
+					}
+					if srcFlags == nil {
+						if order == nil {
+							for i := 0; i < rowCount; i++ {
+								used[srcCodes[i]] = true
+							}
+						} else {
+							for _, r := range order {
+								used[srcCodes[r]] = true
+							}
+						}
+					} else if order == nil {
+						for i := 0; i < rowCount; i++ {
+							if srcFlags[i] == compactFlagPresent {
+								used[srcCodes[i]] = true
+							}
+						}
+					} else {
+						for _, r := range order {
+							if srcFlags[r] == compactFlagPresent {
+								used[srcCodes[r]] = true
+							}
+						}
+					}
+					for code, ok := range used {
+						if ok {
+							usedCodes = append(usedCodes, uint32(code))
+						}
 					}
 				}
 				if sc != nil {
@@ -5041,8 +5485,10 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i := 0; i < rowCount; i++ {
 							switch srcFlags[i] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								dst[i] = bucketToFinal[srcCodes[i]]
@@ -5052,8 +5498,10 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i, r := range order {
 							switch srcFlags[r] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								dst[i] = bucketToFinal[srcCodes[r]]
@@ -5103,8 +5551,10 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i := 0; i < rowCount; i++ {
 							switch srcFlags[i] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								dst[i] = src[i]
@@ -5114,8 +5564,10 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i, r := range order {
 							switch srcFlags[r] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								dst[i] = src[r]
@@ -5146,12 +5598,16 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 							for i := 0; i < rowCount; i++ {
 								if src[i] {
 									dst[i] = 1
+								} else {
+									dst[i] = 0
 								}
 							}
 						} else {
 							for i, r := range order {
 								if src[r] {
 									dst[i] = 1
+								} else {
+									dst[i] = 0
 								}
 							}
 						}
@@ -5159,12 +5615,16 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i := 0; i < rowCount; i++ {
 							switch srcFlags[i] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								if src[i] {
 									dst[i] = 1
+								} else {
+									dst[i] = 0
 								}
 							}
 						}
@@ -5172,12 +5632,16 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i, r := range order {
 							switch srcFlags[r] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								if src[r] {
 									dst[i] = 1
+								} else {
+									dst[i] = 0
 								}
 							}
 						}
@@ -5189,12 +5653,16 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i := 0; i < rowCount; i++ {
 							if src[i] {
 								dst[i] = 1
+							} else {
+								dst[i] = 0
 							}
 						}
 					} else {
 						for i, r := range order {
 							if src[r] {
 								dst[i] = 1
+							} else {
+								dst[i] = 0
 							}
 						}
 					}
@@ -5221,8 +5689,10 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i := 0; i < rowCount; i++ {
 							switch srcFlags[i] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								dst[i] = int64(math.Float64bits(src[i]))
@@ -5232,8 +5702,10 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i, r := range order {
 							switch srcFlags[r] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								dst[i] = int64(math.Float64bits(src[r]))
@@ -5275,8 +5747,10 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i := 0; i < rowCount; i++ {
 							switch srcFlags[i] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								dst[i] = int64(math.Float32bits(src[i]))
@@ -5286,8 +5760,10 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 						for i, r := range order {
 							switch srcFlags[r] {
 							case compactFlagMissing:
+								dst[i] = 0
 								defaults[i] = true
 							case compactFlagNull:
+								dst[i] = 0
 								nulls[i] = true
 							default:
 								dst[i] = int64(math.Float32bits(src[r]))
@@ -5639,76 +6115,163 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		}
 	}
 
-	// --- Phase 1: Lightweight quantile sampling over SortKey columns only ---
+	// --- Phase 1: Lightweight quantile sampling + disjoint-range detection ---
 	var splitters [][]globalSortKeyAtom
-	if numBuckets > 1 {
-		splitters, err = c.sampleGlobalSortSplitters(
+	var disjointOrder []int
+	if numBuckets > 1 || (expectedRowCols == 0 && len(view.AssetRefs) == 1) {
+		splitters, disjointOrder, err = c.sampleGlobalSortSplitters(
 			ctx, state, view, typedRefsByGen, typedFields, sortNames, sortFields, sortDirs, numBuckets, opts.ReadIntegrity, opts.GlobalSortMergeMemoryBudgetBytes,
 		)
 		if err != nil {
 			return stats, true, err
 		}
 	}
-	bucketCount := len(splitters) + 1
 
-	// --- Phase 2: Parallel single-pass partition-and-spill ---
-	spillParent := os.TempDir()
-	if rootDir := c.db.ColumnAssetRootDir(); rootDir != "" {
-		if parent := filepath.Dir(rootDir); parent != "" {
-			if info, statErr := os.Stat(parent); statErr == nil && info.IsDir() {
-				spillParent = parent
+	// Build direct zero-spill part groups if:
+	//  (a) all input parts are strictly disjoint in SortKey order (no key spans
+	//      two parts), OR
+	//  (b) numBuckets == 1 (all rows fit into one target bucket),
+	// and expectedRowCols == 0 with estimated per-group memory within budget.
+	var directGroups [][]int
+	if expectedRowCols == 0 && len(view.AssetRefs) > 0 {
+		var candidateGroups [][]int
+		if len(disjointOrder) > 0 {
+			var cur []int
+			curRows := 0
+			for _, assetIdx := range disjointOrder {
+				pr := view.AssetRefs[assetIdx].Rows
+				if len(cur) > 0 && curRows+pr > targetRows {
+					candidateGroups = append(candidateGroups, cur)
+					cur = nil
+					curRows = 0
+				}
+				cur = append(cur, assetIdx)
+				curRows += pr
+			}
+			if len(cur) > 0 {
+				candidateGroups = append(candidateGroups, cur)
+			}
+		} else if numBuckets == 1 {
+			grp := make([]int, 0, len(view.AssetRefs))
+			for idx, ar := range view.AssetRefs {
+				if ar.Reason != ColumnPublishOperationDelete {
+					grp = append(grp, idx)
+				}
+			}
+			if len(grp) > 0 {
+				candidateGroups = [][]int{grp}
+			}
+		}
+		if len(candidateGroups) > 0 {
+			_, directPerWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudget(opts.GlobalSortMergeMemoryBudgetBytes, len(candidateGroups))
+			var fixedRowBytes int64 = 16
+			for i := range state.cfg.Columns {
+				switch state.cfg.Columns[i].ValueType {
+				case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+					fixedRowBytes += 8
+				case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32, ColumnStoreValueString:
+					fixedRowBytes += 4
+				case ColumnStoreValueInt16, ColumnStoreValueUint16:
+					fixedRowBytes += 2
+				case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+					fixedRowBytes += 1
+				default:
+					fixedRowBytes += 256
+				}
+			}
+			fitsBudget := true
+			for _, grp := range candidateGroups {
+				var grpRows int64
+				var grpTypedBytes int64
+				for _, assetIdx := range grp {
+					ar := view.AssetRefs[assetIdx]
+					grpRows += int64(ar.Rows)
+					if tref, ok := typedRefsByGen[ar.Ref.Generation]; ok && tref.Ref.Length > 0 {
+						grpTypedBytes += tref.Ref.Length
+					}
+				}
+				estBytes := grpRows*fixedRowBytes + grpTypedBytes*2
+				if estBytes <= 0 || estBytes > directPerWorkerBudget/2 {
+					fitsBudget = false
+					break
+				}
+			}
+			if fitsBudget {
+				directGroups = candidateGroups
 			}
 		}
 	}
-	spillDir, err := os.MkdirTemp(spillParent, ".treedb-compact-spill-*")
-	if err != nil {
-		return stats, true, fmt.Errorf("collections: global sort-merge create spill dir: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(spillDir) }()
 
-	writers := make([]*globalSortSpillBucketWriter, bucketCount)
-	closeAllWriters := func() {
-		for _, w := range writers {
-			if w != nil {
-				_ = w.close()
-			}
-		}
-	}
-	defer closeAllWriters()
-	for b := 0; b < bucketCount; b++ {
-		p := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d.spill", b))
-		fh, err := os.Create(p)
-		if err != nil {
-			return stats, true, fmt.Errorf("collections: global sort-merge create spill file: %w", err)
-		}
-		writers[b] = &globalSortSpillBucketWriter{
-			path: p,
-			file: fh,
-			bw:   bufio.NewWriterSize(fh, globalSortSpillBufBytes),
-		}
-	}
-
-	physBytesRead, err := c.partitionInsertOnlyPartsToSpill(
-		ctx,
-		state,
-		view,
-		typedRefsByGen,
-		colRoutes,
-		expectedRowCols,
-		typedFields,
-		sortColIdxInTyped,
-		sortDirs,
-		splitters,
-		writers,
-		opts.ReadIntegrity,
-		opts.GlobalSortMergeMemoryBudgetBytes,
+	var (
+		spillDir      string
+		writers       []*globalSortSpillBucketWriter
+		physBytesRead int64
+		bucketCount   int
 	)
-	if err != nil {
-		return stats, true, err
-	}
-	for _, w := range writers {
-		if err := w.close(); err != nil {
-			return stats, true, fmt.Errorf("collections: global sort-merge flush spill file: %w", err)
+	if len(directGroups) > 0 {
+		bucketCount = len(directGroups)
+		globalSortMergeDirectDisjointCompactions.Add(1)
+	} else {
+		bucketCount = len(splitters) + 1
+		// --- Phase 2: Parallel single-pass partition-and-spill ---
+		spillParent := os.TempDir()
+		if rootDir := c.db.ColumnAssetRootDir(); rootDir != "" {
+			if parent := filepath.Dir(rootDir); parent != "" {
+				if info, statErr := os.Stat(parent); statErr == nil && info.IsDir() {
+					spillParent = parent
+				}
+			}
+		}
+		spillDir, err = os.MkdirTemp(spillParent, ".treedb-compact-spill-*")
+		if err != nil {
+			return stats, true, fmt.Errorf("collections: global sort-merge create spill dir: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(spillDir) }()
+
+		writers = make([]*globalSortSpillBucketWriter, bucketCount)
+		closeAllWriters := func() {
+			for _, w := range writers {
+				if w != nil {
+					_ = w.close()
+				}
+			}
+		}
+		defer closeAllWriters()
+		for b := 0; b < bucketCount; b++ {
+			p := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d.spill", b))
+			fh, err := os.Create(p)
+			if err != nil {
+				return stats, true, fmt.Errorf("collections: global sort-merge create spill file: %w", err)
+			}
+			writers[b] = &globalSortSpillBucketWriter{
+				path: p,
+				file: fh,
+				bw:   bufio.NewWriterSize(fh, globalSortSpillBufBytes),
+			}
+		}
+
+		physBytesRead, err = c.partitionInsertOnlyPartsToSpill(
+			ctx,
+			state,
+			view,
+			typedRefsByGen,
+			colRoutes,
+			expectedRowCols,
+			typedFields,
+			sortColIdxInTyped,
+			sortDirs,
+			splitters,
+			writers,
+			opts.ReadIntegrity,
+			opts.GlobalSortMergeMemoryBudgetBytes,
+		)
+		if err != nil {
+			return stats, true, err
+		}
+		for _, w := range writers {
+			if err := w.close(); err != nil {
+				return stats, true, fmt.Errorf("collections: global sort-merge flush spill file: %w", err)
+			}
 		}
 	}
 
@@ -5811,30 +6374,43 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	}
 
 	nonEmptyBuckets := make([]int, 0, bucketCount)
-	for b := 0; b < bucketCount; b++ {
-		if writers[b].rows == 0 {
-			_ = os.Remove(writers[b].path)
-			continue
+	bucketRowCounts := make([]int, bucketCount)
+	if len(directGroups) > 0 {
+		for b, grp := range directGroups {
+			rows := 0
+			for _, assetIdx := range grp {
+				rows += view.AssetRefs[assetIdx].Rows
+			}
+			bucketRowCounts[b] = rows
+			nonEmptyBuckets = append(nonEmptyBuckets, b)
 		}
-		nonEmptyBuckets = append(nonEmptyBuckets, b)
+	} else {
+		for b := 0; b < bucketCount; b++ {
+			if writers[b].rows == 0 {
+				_ = os.Remove(writers[b].path)
+				continue
+			}
+			bucketRowCounts[b] = writers[b].rows
+			nonEmptyBuckets = append(nonEmptyBuckets, b)
+		}
 	}
 	if len(nonEmptyBuckets) == 0 {
 		return stats, true, nil
 	}
 
 	bucketWorkers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudget(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets))
-	aggMaxWorkers := 0
+	maxProcs := runtime.GOMAXPROCS(0)
+	if maxProcs < 1 {
+		maxProcs = 1
+	}
+	var activeBucketWorkers atomic.Int32
 	if bucketWorkers > 1 {
-		aggMaxWorkers = runtime.GOMAXPROCS(0) / bucketWorkers
-		if aggMaxWorkers < 1 {
-			aggMaxWorkers = 1
-		}
 		// Schedule largest buckets first (LPT) so skewed buckets do not create
 		// a single-core tail straggler; final assembly still flattens 0..bucketCount-1.
 		sort.Slice(nonEmptyBuckets, func(i, j int) bool {
 			bi, bj := nonEmptyBuckets[i], nonEmptyBuckets[j]
-			if writers[bi].rows != writers[bj].rows {
-				return writers[bi].rows > writers[bj].rows
+			if bucketRowCounts[bi] != bucketRowCounts[bj] {
+				return bucketRowCounts[bi] > bucketRowCounts[bj]
 			}
 			return bi < bj
 		})
@@ -5858,7 +6434,16 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 			prepCfg.ActiveManifest = &prevIdentity
 			allowCompactionZSTD := applyCompactionCompressionOverrides(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile)
-			prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucketWithScratch(state, prepCfg, allowCompactionZSTD, aggMaxWorkers, rowView, batchScratch)
+			// Dynamically scale inner column-fill workers as sibling bucket
+			// workers finish, eliminating single-core tail stragglers.
+			colWorkers := maxProcs
+			if active := int(activeBucketWorkers.Load()); active > 1 {
+				colWorkers = maxProcs / active
+				if colWorkers < 1 {
+					colWorkers = 1
+				}
+			}
+			prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucketWithScratch(state, prepCfg, allowCompactionZSTD, colWorkers, rowView, batchScratch)
 			if err != nil {
 				return err
 			}
@@ -5955,7 +6540,218 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		cancelWork()
 	}
 
-	if bucketWorkers == 1 {
+	var directPhysBytes atomic.Int64
+	typedDictModesDirect := typedColumnValuesByCodeDictionaryModes(typedFields)
+	processDirectGroup := func(
+		workCtx context.Context,
+		groupIdx int,
+		assetIndices []int,
+		workerState *globalSortBucketWorkerState,
+		readCache *columnPhysicalAssetReadCache,
+		typedCache *typedColumnPartReconstructionCache,
+		rawScratch *[]byte,
+		partBuf *globalSortTypedPartBuffer,
+		partIDs *globalSortPartIDs,
+	) error {
+		curBucket := workerState.curBucket
+		curBucket.reset(perWorkerBudget)
+		if expRows := bucketRowCounts[groupIdx]; expRows > 0 {
+			curBucket.ensureRowCapacity(expRows)
+		}
+		for _, assetIdx := range assetIndices {
+			if err := workCtx.Err(); err != nil {
+				return err
+			}
+			assetRef := view.AssetRefs[assetIdx]
+			if assetRef.Reason == ColumnPublishOperationDelete {
+				continue
+			}
+			ref := assetRef.Ref
+			partIDs.reset()
+			var physBytes int64
+			var rowCount int
+			usedFastIDs := false
+			if view.Config.Enabled && view.Config.ActiveManifest != nil {
+				raw, err := readCache.read(ref, *rawScratch)
+				if err != nil {
+					return fmt.Errorf("collections: global sort-merge read generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+				}
+				*rawScratch = raw
+				physBytes = int64(len(raw))
+				meta, ok, err := parseColumnPhysicalAssetEncodedIDMeta(raw, ref, &view, assetRef.Reason)
+				if err != nil {
+					return fmt.Errorf("collections: global sort-merge decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+				}
+				if ok {
+					if meta.RowCount > 0 && meta.Operation == ColumnPublishOperationDelete {
+						return errors.New("collections: unexpected delete row during global sort-merge")
+					}
+					rowCount = meta.RowCount
+					if rowCount > 0 {
+						if meta.IsDenseIDRange {
+							partIDs.isDenseRange = true
+							partIDs.baseID = meta.BaseID
+						} else if meta.IsFixedIDBlocksZSTD {
+							idArena, err := decodeColumnPhysicalFixedIDBlocksIntoArena(workCtx, raw, meta.FixedIDBlocks)
+							if err != nil {
+								return fmt.Errorf("collections: global sort-merge decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+							}
+							partIDs.fixedWidth = meta.IDWidth
+							partIDs.arena = idArena
+						} else {
+							partIDs.fixedWidth = meta.IDWidth
+							need := rowCount * meta.IDWidth
+							if cap(partIDs.arena) < need {
+								partIDs.arena = make([]byte, need)
+							} else {
+								partIDs.arena = partIDs.arena[:need]
+							}
+							copy(partIDs.arena, meta.FixedIDBytes)
+						}
+					}
+					usedFastIDs = true
+				}
+			}
+			if !usedFastIDs {
+				subView := view
+				subView.AssetRefs = view.AssetRefs[assetIdx : assetIdx+1]
+				if tref, ok := typedRefsByGen[ref.Generation]; ok {
+					subView.TypedColumnPartRefs = []columnManifestAssetRefForScan{tref}
+				} else {
+					subView.TypedColumnPartRefs = nil
+				}
+				diag, err := c.scanColumnPhysicalRowsInSnapshotView(subView, columnPhysicalScanRequest{
+					ReadIntegrity: opts.ReadIntegrity,
+					ReadCache:     readCache,
+					ShouldCancel:  func() bool { return workCtx.Err() != nil },
+					Visitor: func(row columnPhysicalScanRowView) error {
+						if row.Operation == ColumnPublishOperationDelete {
+							return errors.New("collections: unexpected delete row during global sort-merge")
+						}
+						if err := partIDs.appendID(row.ID); err != nil {
+							return err
+						}
+						rowCount++
+						return nil
+					},
+				})
+				if err != nil {
+					return err
+				}
+				physBytes = diag.PhysicalBytesScanned
+			}
+			directPhysBytes.Add(physBytes)
+			if rowCount == 0 {
+				continue
+			}
+			if err := c.loadInsertOnlyPointerFreePart(state, ref.Generation, typedFields, typedDictModesDirect, typedCache, partBuf); err != nil {
+				return err
+			}
+			if rowCount > partBuf.rows {
+				partBuf.resetRefs()
+				return fmt.Errorf("collections: global sort-merge row_count=%d > typed_column_part rows=%d", rowCount, partBuf.rows)
+			}
+			if err := appendPointerFreePartToCompactBucket(curBucket, partIDs, rowCount, colRoutes, partBuf, &workerState.decodeScratch); err != nil {
+				partBuf.resetRefs()
+				return err
+			}
+			partBuf.resetRefs()
+		}
+		if curBucket.rows == 0 {
+			return nil
+		}
+		curBucket.sealDictionaries()
+		emit := emitPartForBucket(workCtx, groupIdx)
+		if curBucket.rows > splitThreshold {
+			order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
+			if err != nil {
+				return err
+			}
+			for start := 0; start < len(order); start += targetRows {
+				if err := workCtx.Err(); err != nil {
+					return err
+				}
+				end := start + targetRows
+				if end > len(order) {
+					end = len(order)
+				}
+				if err := emit(&compactBucketRowView{
+					bucket:      curBucket,
+					order:       order[start:end],
+					rowAssetIdx: rowAssetIdx,
+				}, &workerState.batchScratch); err != nil {
+					return err
+				}
+			}
+			curBucket.reset(perWorkerBudget)
+			return nil
+		}
+		err := emit(&compactBucketRowView{
+			bucket:      curBucket,
+			rowAssetIdx: rowAssetIdx,
+		}, &workerState.batchScratch)
+		curBucket.reset(perWorkerBudget)
+		return err
+	}
+
+	if len(directGroups) > 0 {
+		var nextDispatch atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(bucketWorkers)
+		for w := 0; w < bucketWorkers; w++ {
+			go func() {
+				activeBucketWorkers.Add(1)
+				defer activeBucketWorkers.Add(-1)
+				defer wg.Done()
+				readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, opts.ReadIntegrity)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				readCache.operationLocal = c.nativeOperationLocalReads
+				readCache.returnViews = true
+				defer func() { _ = readCache.close() }()
+
+				typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, opts.ReadIntegrity)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				typedReadCache.operationLocal = c.nativeOperationLocalReads
+				typedReadCache.returnViews = true
+				defer func() { _ = typedReadCache.close() }()
+
+				typedCache := typedColumnPartReconstructionCache{
+					ReadCache:  &typedReadCache,
+					Refs:       typedRefsByGen,
+					RefsLoaded: true,
+				}
+				workerState := newGlobalSortBucketWorkerState(state.cfg.Columns)
+				var rawScratch []byte
+				var partBuf globalSortTypedPartBuffer
+				defer partBuf.resetRefs()
+				var partIDs globalSortPartIDs
+
+				for {
+					if workCtx.Err() != nil {
+						return
+					}
+					idx := int(nextDispatch.Add(1) - 1)
+					if idx >= len(nonEmptyBuckets) {
+						return
+					}
+					b := nonEmptyBuckets[idx]
+					if err := processDirectGroup(workCtx, b, directGroups[b], workerState, &readCache, &typedCache, &rawScratch, &partBuf, &partIDs); err != nil {
+						recordErr(err)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		physBytesRead = directPhysBytes.Load()
+	} else if bucketWorkers == 1 {
+		activeBucketWorkers.Store(1)
 		workerState := newGlobalSortBucketWorkerState(state.cfg.Columns)
 		for _, b := range nonEmptyBuckets {
 			if err := workCtx.Err(); err != nil {
@@ -5983,12 +6779,15 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				break
 			}
 		}
+		activeBucketWorkers.Store(0)
 	} else {
 		var nextDispatch atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(bucketWorkers)
 		for w := 0; w < bucketWorkers; w++ {
 			go func() {
+				activeBucketWorkers.Add(1)
+				defer activeBucketWorkers.Add(-1)
 				defer wg.Done()
 				workerState := newGlobalSortBucketWorkerState(state.cfg.Columns)
 				for {
@@ -6280,6 +7079,22 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	return stats, true, nil
 }
 
+func globalSortPartDescriptorMatchesSortKey(sk []typedcolumn.SortKeyColumn, sortNames []string, sortDirs []ColumnSortDirection) bool {
+	if len(sk) < len(sortNames) {
+		return false
+	}
+	for i, name := range sortNames {
+		if sk[i].Column != name {
+			return false
+		}
+		wantDesc := sortDirs[i] == ColumnSortDescending
+		if (sk[i].Direction == typedcolumn.SortKeyDesc) != wantDesc {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Collection) sampleGlobalSortSplitters(
 	ctx context.Context,
 	state columnStoreCompactionState,
@@ -6292,9 +7107,9 @@ func (c *Collection) sampleGlobalSortSplitters(
 	numBuckets int,
 	readIntegrity ColumnAssetReadIntegrity,
 	explicitMemBudget int64,
-) ([][]globalSortKeyAtom, error) {
-	if numBuckets <= 1 || len(view.AssetRefs) == 0 {
-		return nil, nil
+) ([][]globalSortKeyAtom, []int, error) {
+	if len(view.AssetRefs) == 0 {
+		return nil, nil, nil
 	}
 	numParts := len(view.AssetRefs)
 	samplesPerPart := (numBuckets*32 + numParts - 1) / numParts
@@ -6326,6 +7141,15 @@ func (c *Collection) sampleGlobalSortSplitters(
 
 	workers := resolveGlobalSortScatterWorkers(explicitMemBudget, numParts)
 
+	type partBoundsInfo struct {
+		assetIdx int
+		gen      uint64
+		hasRows  bool
+		okSorted bool
+		minKey   []globalSortKeyAtom
+		maxKey   []globalSortKeyAtom
+	}
+	partBounds := make([]partBoundsInfo, numParts)
 	perWorkerSamples := make([][][]globalSortKeyAtom, workers)
 	var nextIdx atomic.Int64
 	var errMu sync.Mutex
@@ -6407,8 +7231,21 @@ func (c *Collection) sampleGlobalSortSplitters(
 				if take > rowCount {
 					take = rowCount
 				}
+				if take < 2 && rowCount >= 2 {
+					take = 2
+				}
 				numSortCols := len(sortNames)
 				atomSlab := make([]globalSortKeyAtom, take*numSortCols)
+				sortedOK := globalSortPartDescriptorMatchesSortKey(part.Part.Descriptor.SortKey, sortNames, sortDirs)
+				if sortedOK {
+					for ci := range sortNames {
+						if batch.Columns[ci].Valid != nil {
+							sortedOK = false
+							break
+						}
+					}
+				}
+				var prevTup []globalSortKeyAtom
 				for s := 0; s < take; s++ {
 					var r int
 					if take == 1 {
@@ -6426,7 +7263,19 @@ func (c *Collection) sampleGlobalSortSplitters(
 						}
 						tup[ci] = atom
 					}
+					if sortedOK && prevTup != nil && compareGlobalSortKey(prevTup, tup, sortDirs) > 0 {
+						sortedOK = false
+					}
+					prevTup = tup
 					localSamples = append(localSamples, tup)
+				}
+				partBounds[idx] = partBoundsInfo{
+					assetIdx: idx,
+					gen:      physical.Ref.Generation,
+					hasRows:  true,
+					okSorted: sortedOK,
+					minKey:   atomSlab[:numSortCols:numSortCols],
+					maxKey:   atomSlab[(take-1)*numSortCols : take*numSortCols : take*numSortCols],
 				}
 			}
 			perWorkerSamples[workerID] = localSamples
@@ -6434,10 +7283,54 @@ func (c *Collection) sampleGlobalSortSplitters(
 	}
 	wg.Wait()
 	if firstErr != nil {
-		return nil, firstErr
+		return nil, nil, firstErr
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	// Check whether all non-empty parts are internally sorted by sortKey and
+	// have strictly disjoint SortKey ranges (max[i] < min[i+1]).
+	ordered := make([]partBoundsInfo, 0, numParts)
+	allSorted := true
+	for _, pb := range partBounds {
+		if !pb.hasRows {
+			continue
+		}
+		if !pb.okSorted {
+			allSorted = false
+			break
+		}
+		ordered = append(ordered, pb)
+	}
+	var disjointOrder []int
+	if allSorted && len(ordered) > 0 {
+		sort.Slice(ordered, func(i, j int) bool {
+			if cmp := compareGlobalSortKey(ordered[i].minKey, ordered[j].minKey, sortDirs); cmp != 0 {
+				return cmp < 0
+			}
+			if cmp := compareGlobalSortKey(ordered[i].maxKey, ordered[j].maxKey, sortDirs); cmp != 0 {
+				return cmp < 0
+			}
+			return ordered[i].gen < ordered[j].gen
+		})
+		disjoint := true
+		for i := 0; i < len(ordered)-1; i++ {
+			if compareGlobalSortKey(ordered[i].maxKey, ordered[i+1].minKey, sortDirs) >= 0 {
+				disjoint = false
+				break
+			}
+		}
+		if disjoint {
+			disjointOrder = make([]int, len(ordered))
+			for i, pb := range ordered {
+				disjointOrder[i] = pb.assetIdx
+			}
+		}
+	}
+
+	if numBuckets <= 1 {
+		return nil, disjointOrder, nil
 	}
 
 	totalSamples := 0
@@ -6445,7 +7338,7 @@ func (c *Collection) sampleGlobalSortSplitters(
 		totalSamples += len(ls)
 	}
 	if totalSamples < numBuckets {
-		return nil, nil
+		return nil, disjointOrder, nil
 	}
 	samples := make([][]globalSortKeyAtom, 0, totalSamples)
 	for _, ls := range perWorkerSamples {
@@ -6466,7 +7359,7 @@ func (c *Collection) sampleGlobalSortSplitters(
 			splitters = append(splitters, cand)
 		}
 	}
-	return splitters, nil
+	return splitters, disjointOrder, nil
 }
 
 func (c *Collection) partitionInsertOnlyPartsToSpill(
@@ -6520,6 +7413,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 				return
 			}
 			readCache.operationLocal = c.nativeOperationLocalReads
+			readCache.returnViews = true
 			defer func() { _ = readCache.close() }()
 
 			typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
@@ -6528,6 +7422,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 				return
 			}
 			typedReadCache.operationLocal = c.nativeOperationLocalReads
+			typedReadCache.returnViews = true
 			defer func() { _ = typedReadCache.close() }()
 
 			typedCache := typedColumnPartReconstructionCache{
@@ -6542,6 +7437,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 			var partIDs globalSortPartIDs
 			perBucketRefs := make([][]spillRowRef, bucketCount)
 			keyBuf := make([]globalSortKeyAtom, len(sortColIdxInTyped))
+			var col0StrLookup globalSortPartCol0StringLookup
 			var chunkRaw []byte
 			var chunkComp []byte
 			var encodeScratch globalSortSpillEncodeScratch
@@ -6693,6 +7589,14 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 						perBucketRefs[0] = refs0
 					}
 				} else {
+					var strLookupPtr *globalSortPartCol0StringLookup
+					if splitterPlan.col0Kind == 3 {
+						c0 := &partBuf.columns[sortColIdxInTyped[0]]
+						if c0.kind == gsPartColString && len(c0.dictByCode) > 0 {
+							col0StrLookup.build(&splitterPlan, c0.dictByCode)
+							strLookupPtr = &col0StrLookup
+						}
+					}
 					identityRows := !partBuf.hasRowByPrimaryID
 					for physRow := 0; physRow < rowCount; physRow++ {
 						partRow := physRow
@@ -6705,7 +7609,7 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 								return
 							}
 						}
-						b, bErr := splitterPlan.findBucketFast(&partBuf, sortColIdxInTyped, partRow, keyBuf)
+						b, bErr := splitterPlan.findBucketFastWithStrLookup(&partBuf, sortColIdxInTyped, partRow, keyBuf, strLookupPtr)
 						if bErr != nil {
 							partBuf.resetRefs()
 							setErr(bErr)
@@ -6725,12 +7629,20 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 						setErr(err)
 						return
 					}
-					maxComp := s2.MaxEncodedLen(len(chunkRaw))
-					if cap(chunkComp) < maxComp {
-						chunkComp = make([]byte, maxComp)
+					payload := chunkRaw
+					compressed := false
+					if globalSortCompressSpillChunks && len(chunkRaw) >= 256 {
+						maxComp := s2.MaxEncodedLen(len(chunkRaw))
+						if cap(chunkComp) < maxComp {
+							chunkComp = make([]byte, maxComp)
+						}
+						comp := s2.Encode(chunkComp[:maxComp], chunkRaw)
+						if len(comp) < len(chunkRaw)-(len(chunkRaw)>>4) {
+							payload = comp
+							compressed = true
+						}
 					}
-					comp := s2.Encode(chunkComp[:maxComp], chunkRaw)
-					if err := writers[b].appendCompressed(comp, len(refs)); err != nil {
+					if err := writers[b].appendChunk(payload, compressed, len(refs)); err != nil {
 						partBuf.resetRefs()
 						setErr(err)
 						return

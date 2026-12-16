@@ -437,3 +437,315 @@ func BenchmarkInsertOnlyMergeCompactWideMultiPart(b *testing.B) {
 	}
 	b.ReportMetric(float64(totalRows), "rows/op")
 }
+
+func wide64ColCompactSpecs() []i6FastCompactColSpec {
+	specs := make([]i6FastCompactColSpec, 0, 64)
+	specs = append(specs,
+		i6FastCompactColSpec{name: "K0", vt: "int64"},
+		i6FastCompactColSpec{name: "K1", vt: "string", dict: true},
+		i6FastCompactColSpec{name: "K2", vt: "int64"},
+	)
+	for i := 3; i < 64; i++ {
+		name := fmt.Sprintf("C%02d", i)
+		switch i % 6 {
+		case 0:
+			specs = append(specs, i6FastCompactColSpec{name: name, vt: "int64"})
+		case 1:
+			specs = append(specs, i6FastCompactColSpec{name: name, vt: "int32"})
+		case 2:
+			specs = append(specs, i6FastCompactColSpec{name: name, vt: "uint16"})
+		case 3:
+			specs = append(specs, i6FastCompactColSpec{name: name, vt: "int8"})
+		case 4:
+			specs = append(specs, i6FastCompactColSpec{name: name, vt: "string", dict: true})
+		case 5:
+			if i%12 == 5 {
+				specs = append(specs, i6FastCompactColSpec{name: name, vt: "double"})
+			} else {
+				specs = append(specs, i6FastCompactColSpec{name: name, vt: "string", dict: true})
+			}
+		}
+	}
+	return specs
+}
+
+func seedWide64ColCompactBatches(tb testing.TB, col *Collection, numBatches, rowsPerBatch int, disjoint bool) {
+	tb.Helper()
+	dates := make([]string, 31)
+	for i := range dates {
+		dates[i] = fmt.Sprintf("2024-07-%02d", i+1)
+	}
+	lowStrs := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+	specs := wide64ColCompactSpecs()
+	seq := 0
+	var docBuf []byte
+	for b := 0; b < numBatches; b++ {
+		ids := make([][]byte, rowsPerBatch)
+		docs := make([][]byte, rowsPerBatch)
+		for i := 0; i < rowsPerBatch; i++ {
+			var k0 int64
+			if disjoint {
+				k0 = int64(b*1000 + (i % 500))
+			} else {
+				k0 = int64((i*17+b*7)%400 + 1)
+			}
+			k1 := dates[(b*5+i)%len(dates)]
+			k2 := int64(seq*1013 + 7)
+			docBuf = append(docBuf[:0], '{')
+			docBuf = append(docBuf, `"K0":`...)
+			docBuf = fmt.Appendf(docBuf, "%d", k0)
+			docBuf = append(docBuf, `,"K1":"`...)
+			docBuf = append(docBuf, k1...)
+			docBuf = append(docBuf, `","K2":`...)
+			docBuf = fmt.Appendf(docBuf, "%d", k2)
+			for c := 3; c < len(specs); c++ {
+				sp := specs[c]
+				docBuf = append(docBuf, `,"`...)
+				docBuf = append(docBuf, sp.name...)
+				docBuf = append(docBuf, `":`...)
+				switch sp.vt {
+				case "int64":
+					docBuf = fmt.Appendf(docBuf, "%d", int64(seq*(c+1)-c*17))
+				case "int32":
+					docBuf = fmt.Appendf(docBuf, "%d", int32((seq*(c+3))%100000-50000))
+				case "uint16":
+					docBuf = fmt.Appendf(docBuf, "%d", uint16((seq+c*13)%60000))
+				case "int8":
+					docBuf = fmt.Appendf(docBuf, "%d", int8(((seq+c)%200)-100))
+				case "double":
+					docBuf = fmt.Appendf(docBuf, "%.3f", float64((seq+c)%10000)*0.125)
+				default:
+					docBuf = append(docBuf, '"')
+					if c%3 == 0 {
+						docBuf = fmt.Appendf(docBuf, "https://host-%03d.example.test/c%02d/path/%05d", (seq+c)%127, c, (seq*3+c)%8192)
+					} else {
+						docBuf = append(docBuf, lowStrs[(seq+c)%len(lowStrs)]...)
+					}
+					docBuf = append(docBuf, '"')
+				}
+			}
+			docBuf = append(docBuf, '}')
+			docCopy := make([]byte, len(docBuf))
+			copy(docCopy, docBuf)
+			ids[i] = []byte(fmt.Sprintf("r-%07d", seq))
+			docs[i] = docCopy
+			seq++
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			tb.Fatalf("InsertBatch %d: %v", b, err)
+		}
+	}
+}
+
+func BenchmarkGlobalSortMergeCompactWide64Col(b *testing.B) {
+	ctx := context.Background()
+	const numBatches = 32
+	const rowsPerBatch = 10_000
+	const totalRows = numBatches * rowsPerBatch
+	const targetRows = 40_000
+
+	for _, tc := range []struct {
+		name     string
+		disjoint bool
+	}{
+		{name: "overlapping", disjoint: false},
+		{name: "disjoint", disjoint: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				iterDir := b.TempDir()
+				if err := backenddb.SaveFormatConfig(iterDir, backenddb.FormatConfig{
+					RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+				}); err != nil {
+					b.Fatalf("SaveFormatConfig: %v", err)
+				}
+				d, err := backenddb.Open(backenddb.Options{
+					Dir:                    iterDir,
+					DisableBackgroundPrune: true,
+				})
+				if err != nil {
+					b.Fatalf("backenddb.Open: %v", err)
+				}
+				mgr := NewCollectionManager(d)
+				col := i6FastCompactBuildCollection(
+					b, mgr, "wide64_compact", true, wide64ColCompactSpecs(),
+					[]ColumnSortKey{{Column: "K0"}, {Column: "K1"}, {Column: "K2"}},
+				)
+				seedWide64ColCompactBatches(b, col, numBatches, rowsPerBatch, tc.disjoint)
+
+				b.StartTimer()
+				compacted, _, _, rowsCompacted, _, err := runGlobalSortMergeCompactWithAutoCodec(ctx, col, targetRows, 0, true)
+				b.StopTimer()
+
+				if err != nil {
+					b.Fatalf("GlobalSortMerge compact: %v", err)
+				}
+				if !compacted || rowsCompacted != totalRows {
+					b.Fatalf("unexpected compact stats: compacted=%v rows=%d want=%d", compacted, rowsCompacted, totalRows)
+				}
+				_ = mgr.Close()
+				_ = d.Close()
+			}
+			b.ReportMetric(float64(totalRows), "rows/op")
+		})
+	}
+}
+
+func TestGlobalSortMerge_DisjointFastPathAndStringLeadingKey(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Disjoint parts ingested out-of-order: must activate zero-spill direct
+	// fast path, produce exact global sort order, and survive DB reopen.
+	for _, omitPK := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disjoint_omitPK=%v", omitPK), func(t *testing.T) {
+			dir := t.TempDir()
+			d := openGlobalSortCompactTestDB(t, dir)
+			mgr := NewCollectionManager(d)
+			col := i6FastCompactBuildCollection(
+				t, mgr, "disjoint_col", omitPK, wideGenericCompactSpecs(),
+				[]ColumnSortKey{{Column: "K0"}, {Column: "K1"}, {Column: "K2"}},
+			)
+			// Insert 6 disjoint K0 ranges in reverse/scrambled order.
+			rangeOrder := []int{4, 1, 5, 0, 3, 2}
+			const rowsPerPart = 60
+			seq := 0
+			for _, grp := range rangeOrder {
+				ids := make([][]byte, rowsPerPart)
+				docs := make([][]byte, rowsPerPart)
+				for i := 0; i < rowsPerPart; i++ {
+					k0 := int64(grp*1000 + i*2)
+					docObj := map[string]any{
+						"K0":       k0,
+						"K1":       fmt.Sprintf("2024-07-%02d", (i%28)+1),
+						"K2":       int64(seq * 17),
+						"I64A":     int64(seq),
+						"I64B":     int64(-seq),
+						"I32A":     int32(seq),
+						"I32B":     int32(seq * 2),
+						"I16A":     int16(seq % 1000),
+						"I16B":     int16(seq % 500),
+						"I8A":      int8(seq % 100),
+						"I8B":      int8(-(seq % 100)),
+						"U64A":     uint64(seq + 1),
+						"U32A":     uint32(seq + 2),
+						"U16A":     uint16(seq + 3),
+						"U8A":      uint8(seq % 200),
+						"F64A":     float64(seq) * 0.5,
+						"F32A":     float32(seq) * 0.25,
+						"FlagA":    seq%2 == 0,
+						"LowStrA":  "alpha",
+						"HighStrA": fmt.Sprintf("url/%05d", seq),
+						"HighStrB": fmt.Sprintf("ref/%05d", seq%50),
+					}
+					raw, err := json.Marshal(docObj)
+					if err != nil {
+						t.Fatalf("marshal: %v", err)
+					}
+					ids[i] = []byte(fmt.Sprintf("drow-%06d", seq))
+					docs[i] = raw
+					seq++
+				}
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("InsertBatch: %v", err)
+				}
+			}
+			want := scanWideCompactRows(t, col)
+			beforeDirect := globalSortMergeDirectDisjointCompactions.Load()
+			stats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts:   true,
+				GlobalSortMerge:        true,
+				TargetMergedPartRows:   120,
+				TypedColumnCompression: ColumnStoreTypedColumnCompressionAuto,
+			})
+			if err != nil {
+				t.Fatalf("ColumnStoreCompact: %v", err)
+			}
+			if !stats.Compacted || stats.RowsCompacted != len(rangeOrder)*rowsPerPart {
+				t.Fatalf("unexpected stats: %+v", stats)
+			}
+			if globalSortMergeDirectDisjointCompactions.Load() <= beforeDirect {
+				t.Fatalf("expected zero-spill disjoint direct fast path to activate")
+			}
+			if err := mgr.Close(); err != nil {
+				t.Fatalf("mgr.Close: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("d.Close: %v", err)
+			}
+
+			d2, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("reopen db: %v", err)
+			}
+			defer func() { _ = d2.Close() }()
+			mgr2 := NewCollectionManager(d2)
+			defer func() { _ = mgr2.Close() }()
+			col2, err := mgr2.OpenCollection("disjoint_col")
+			if err != nil {
+				t.Fatalf("reopen col: %v", err)
+			}
+			got := scanWideCompactRows(t, col2)
+			if len(got) != len(want) {
+				t.Fatalf("row count=%d want %d", len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("row[%d] mismatch:\ngot:  %+v\nwant: %+v", i, got[i], want[i])
+				}
+			}
+		})
+	}
+
+	// 2. Overlapping string-leading sort key (ASC & DESC) + compressed/uncompressed spill parity.
+	for _, compress := range []bool{false, true} {
+		for _, desc := range []bool{false, true} {
+			name := fmt.Sprintf("str_lead_compress=%v_desc=%v", compress, desc)
+			t.Run(name, func(t *testing.T) {
+				prevComp := globalSortCompressSpillChunks
+				globalSortCompressSpillChunks = compress
+				defer func() { globalSortCompressSpillChunks = prevComp }()
+
+				dir := t.TempDir()
+				d := openGlobalSortCompactTestDB(t, dir)
+				defer func() { _ = d.Close() }()
+				mgr := NewCollectionManager(d)
+				defer func() { _ = mgr.Close() }()
+
+				sortDir := ColumnSortAscending
+				if desc {
+					sortDir = ColumnSortDescending
+				}
+				col := i6FastCompactBuildCollection(
+					t, mgr, "str_lead", true, wideGenericCompactSpecs(),
+					[]ColumnSortKey{{Column: "K1", Direction: sortDir}, {Column: "K0", Direction: sortDir}, {Column: "K2"}},
+				)
+				seedWideGenericCompactBatches(t, col, 10, 120)
+				want := scanWideCompactRows(t, col)
+
+				stats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+					MergeInsertOnlyParts:   true,
+					GlobalSortMerge:        true,
+					TargetMergedPartRows:   240,
+					TypedColumnCompression: ColumnStoreTypedColumnCompressionAuto,
+				})
+				if err != nil {
+					t.Fatalf("ColumnStoreCompact: %v", err)
+				}
+				if !stats.Compacted || stats.RowsCompacted != 1200 {
+					t.Fatalf("unexpected stats: %+v", stats)
+				}
+				got := scanWideCompactRows(t, col)
+				if len(got) != len(want) {
+					t.Fatalf("row count=%d want %d", len(got), len(want))
+				}
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("row[%d] mismatch:\ngot:  %+v\nwant: %+v", i, got[i], want[i])
+					}
+				}
+			})
+		}
+	}
+}

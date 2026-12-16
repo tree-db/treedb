@@ -286,7 +286,7 @@ jobs:
 
   compaction-liveness-and-soak:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -308,42 +308,61 @@ jobs:
           restore-keys: |
             gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
 
-      - name: Continuous-Writer Compaction Certification (-subset all)
-        id: compaction_all
+      - name: Build compaction_certify Binary
         run: |
           set -euo pipefail
           umask 0022
-          rm -f /tmp/compaction-all.json /tmp/compaction-all.md
-          CGO_ENABLED=0 go run -trimpath ./internal/cmd/compaction_certify \
+          rm -rf /tmp/compaction-*
+          CGO_ENABLED=0 go build -trimpath -o /tmp/compaction-certify ./internal/cmd/compaction_certify
+
+      - name: Run Compaction Certification & Aged-DB Soak (-subset all + -subset soak, <= 8m budget)
+        id: compaction_suite
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          umask 0022
+          all_rc=0
+          /tmp/compaction-certify \
             -subset all \
             -summary-json /tmp/compaction-all.json \
-            -summary-md /tmp/compaction-all.md
+            -summary-md /tmp/compaction-all.md || all_rc=$?
+          if [ "$all_rc" -ne 0 ]; then
+            {
+              echo "all_status=failure"
+              echo "soak_status=skipped"
+            } >> "$GITHUB_OUTPUT"
+            exit "$all_rc"
+          fi
+          echo "all_status=success" >> "$GITHUB_OUTPUT"
 
-      - name: Compressed Aged-DB Soak (-subset soak, >=128 sealed leaf_vlog gens)
-        id: compaction_soak
-        run: |
-          set -euo pipefail
-          umask 0022
-          rm -f /tmp/compaction-soak.json /tmp/compaction-soak.md
-          CGO_ENABLED=0 go run -trimpath ./internal/cmd/compaction_certify \
+          soak_rc=0
+          /tmp/compaction-certify \
             -subset soak \
             -summary-json /tmp/compaction-soak.json \
-            -summary-md /tmp/compaction-soak.md
+            -summary-md /tmp/compaction-soak.md || soak_rc=$?
+          if [ "$soak_rc" -ne 0 ]; then
+            echo "soak_status=failure" >> "$GITHUB_OUTPUT"
+            exit "$soak_rc"
+          fi
+          echo "soak_status=success" >> "$GITHUB_OUTPUT"
 
       - name: Publish Compaction Liveness & Scale Scorecard
         if: always()
         env:
-          COMPACTION_ALL_OUTCOME: ${{ steps.compaction_all.outcome }}
-          COMPACTION_SOAK_OUTCOME: ${{ steps.compaction_soak.outcome }}
+          COMPACTION_SUITE_OUTCOME: ${{ steps.compaction_suite.outcome }}
+          COMPACTION_ALL_OUTCOME: ${{ steps.compaction_suite.outputs.all_status }}
+          COMPACTION_SOAK_OUTCOME: ${{ steps.compaction_suite.outputs.soak_status }}
         run: |
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json, os
 
-          def badge(outcome: str) -> str:
+          def badge(outcome: str, suite_outcome: str) -> str:
               if outcome == "success":
                   return "PASS"
               if outcome == "failure":
                   return "FAILED"
+              if not outcome and suite_outcome == "failure":
+                  return "FAILED (timed out or aborted within 8m budget)"
               return "SKIPPED (unavailable)"
 
           def load_summary(path: str):
@@ -361,6 +380,7 @@ jobs:
                   f"({summary.get('duration_ms', 0)} ms)"
               )
 
+          suite_outcome = os.environ.get("COMPACTION_SUITE_OUTCOME", "")
           all_outcome = os.environ.get("COMPACTION_ALL_OUTCOME", "")
           soak_outcome = os.environ.get("COMPACTION_SOAK_OUTCOME", "")
           all_sum = load_summary("/tmp/compaction-all.json")
@@ -374,11 +394,12 @@ jobs:
           print()
           print(f"- **Commit SHA:** `{sha}`")
           print(f"- **Ref / Trigger:** `{ref}` (`{event}`)")
+          print("- **Combined Execution Budget:** `<= 8m` (`timeout-minutes: 8` shared across `-subset all` + `-subset soak`)")
           print()
           print("| Compaction Gate | Status | Summary |")
           print("| --- | --- | --- |")
-          print(f"| Continuous-Writer Certification (`-subset all`, 5 modes) | **{badge(all_outcome)}** | {fmt_counts(all_sum)} |")
-          print(f"| Compressed Aged-DB Soak (`-subset soak`, >=128 sealed leaf gens) | **{badge(soak_outcome)}** | {fmt_counts(soak_sum)} |")
+          print(f"| Continuous-Writer Certification (`-subset all`, 5 modes) | **{badge(all_outcome, suite_outcome)}** | {fmt_counts(all_sum)} |")
+          print(f"| Compressed Aged-DB Soak (`-subset soak`, >=128 sealed leaf gens) | **{badge(soak_outcome, suite_outcome)}** | {fmt_counts(soak_sum)} |")
 
           for title, summary in (("All-Mode Certification Cases", all_sum), ("Aged-DB Soak Cases", soak_sum)):
               if not summary or not summary.get("cases"):

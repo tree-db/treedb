@@ -23,8 +23,17 @@ const (
 	// SchemaVersion identifies the JSON summary schema emitted by compactioncert.
 	SchemaVersion = "treedb-compaction-certify/v1"
 
-	// DefaultCaseTimeout is the default per-scenario wall-clock budget.
+	// SubsetSmoke runs the fast 2-case PR CI smoke subset.
+	SubsetSmoke = "smoke"
+	// SubsetAll runs the full 5-case continuous-writer certification subset.
+	SubsetAll = "all"
+	// SubsetSoak runs the compressed 128+-generation aged-DB nightly soak subset.
+	SubsetSoak = "soak"
+
+	// DefaultCaseTimeout is the default per-scenario wall-clock budget for smoke/all.
 	DefaultCaseTimeout = 90 * time.Second
+	// DefaultSoakCaseTimeout is the default per-scenario wall-clock budget for soak.
+	DefaultSoakCaseTimeout = 210 * time.Second
 
 	StatusPassed  = "passed"
 	StatusFailed  = "failed"
@@ -41,9 +50,13 @@ var (
 )
 
 type procSnapshot struct {
-	Available bool
-	VMACount  int
-	FDCount   int
+	Available    bool
+	VMACount     int
+	FDCount      int
+	RSSBytes     int64
+	IOAvailable  bool
+	IOReadBytes  int64
+	IOWriteBytes int64
 }
 
 type diskMetrics struct {
@@ -69,12 +82,16 @@ type CaseBudgets struct {
 	MinWriteOps                  int64         `json:"min_write_ops"`
 	MinBGCompactions             uint64        `json:"min_bg_compactions"`
 	MinBGCompactionsDuringWrites uint64        `json:"min_bg_compactions_during_writes"`
+	MinSealedLeafGenerations     uint64        `json:"min_sealed_leaf_generations,omitempty"`
 	MaxFinalBloatRatio           float64       `json:"max_final_bloat_ratio"`
 	RequireMaterialDrop          bool          `json:"require_material_drop"`
 	MaxFinalLeafVLogFiles        int           `json:"max_final_leaf_vlog_files"`
 	MaxCloseDuration             time.Duration `json:"max_close_duration_ns"`
 	MaxVMADelta                  int           `json:"max_vma_delta"`
+	MaxPeakVMACount              int           `json:"max_peak_vma_count,omitempty"`
 	MaxFDDelta                   int           `json:"max_fd_delta"`
+	MaxReadAmpRatio              float64       `json:"max_read_amp_ratio,omitempty"`
+	MaxPeakMemoryBytes           int64         `json:"max_peak_memory_bytes,omitempty"`
 }
 
 // ScenarioSpec describes one deterministic certification scenario.
@@ -89,44 +106,52 @@ type ScenarioSpec struct {
 
 // CaseResult holds structured execution telemetry and pass/fail status for one scenario.
 type CaseResult struct {
-	ID                       string  `json:"id"`
-	Mode                     string  `json:"mode"`
-	Encrypted                bool    `json:"encrypted"`
-	Status                   string  `json:"status"`
-	DurationMS               int64   `json:"duration_ms"`
-	WriteOpsCompleted        int64   `json:"write_ops_completed"`
-	TotalBytesWritten        int64   `json:"total_bytes_written"`
-	BGCompactionRuns         uint64  `json:"bg_compaction_runs"`
-	BGCompactions            uint64  `json:"bg_compactions"`
-	BGCompactionsDuringWrite uint64  `json:"bg_compactions_during_writes"`
-	PeakTotalBytes           int64   `json:"peak_total_bytes"`
-	FinalTotalBytes          int64   `json:"final_total_bytes"`
-	WALBytes                 int64   `json:"wal_bytes"`
-	LiveLogicalBytes         int64   `json:"live_logical_bytes"`
-	PeakBloatRatio           float64 `json:"peak_bloat_ratio"`
-	FinalBloatRatio          float64 `json:"final_bloat_ratio"`
-	MaxBloatRatioCeiling     float64 `json:"max_bloat_ratio_ceiling"`
-	ReclaimedBytes           int64   `json:"reclaimed_bytes"`
-	PeakLeafVLogFiles        int     `json:"peak_leaf_vlog_files"`
-	FinalLeafVLogFiles       int     `json:"final_leaf_vlog_files"`
-	MaxLeafVLogFilesCeiling  int     `json:"max_leaf_vlog_files_ceiling"`
-	FinalValueVLogFiles      int     `json:"final_value_vlog_files"`
-	CloseDurationMS          int64   `json:"close_duration_ms"`
-	ExpectedLiveCount        int     `json:"expected_live_count"`
-	ReopenLiveCount          int     `json:"reopen_live_count"`
-	ExpectedChecksum         string  `json:"expected_checksum,omitempty"`
-	ReopenChecksum           string  `json:"reopen_checksum,omitempty"`
-	ProcMetricsAvailable     bool    `json:"proc_metrics_available"`
-	VMADelta                 int     `json:"vma_delta"`
-	FDDelta                  int     `json:"fd_delta"`
-	MaxVMADeltaCeiling       int     `json:"max_vma_delta_ceiling"`
-	MaxFDDeltaCeiling        int     `json:"max_fd_delta_ceiling"`
-	LastBGBand               int     `json:"last_bg_band"`
-	NoProgressStreak         uint64  `json:"no_progress_streak"`
-	StaleAuditStreak         uint64  `json:"stale_audit_streak"`
-	BackoffUntilUnix         int64   `json:"backoff_until_unix,omitempty"`
-	LastBGErr                string  `json:"last_bg_err,omitempty"`
-	Error                    string  `json:"error,omitempty"`
+	ID                            string  `json:"id"`
+	Mode                          string  `json:"mode"`
+	Encrypted                     bool    `json:"encrypted"`
+	Status                        string  `json:"status"`
+	DurationMS                    int64   `json:"duration_ms"`
+	WriteOpsCompleted             int64   `json:"write_ops_completed"`
+	TotalBytesWritten             int64   `json:"total_bytes_written"`
+	BGCompactionRuns              uint64  `json:"bg_compaction_runs"`
+	BGCompactions                 uint64  `json:"bg_compactions"`
+	BGCompactionsDuringWrite      uint64  `json:"bg_compactions_during_writes"`
+	SealedLeafGenerationsProduced uint64  `json:"sealed_leaf_generations_produced,omitempty"`
+	PeakTotalBytes                int64   `json:"peak_total_bytes"`
+	FinalTotalBytes               int64   `json:"final_total_bytes"`
+	WALBytes                      int64   `json:"wal_bytes"`
+	LiveLogicalBytes              int64   `json:"live_logical_bytes"`
+	PeakBloatRatio                float64 `json:"peak_bloat_ratio"`
+	FinalBloatRatio               float64 `json:"final_bloat_ratio"`
+	MaxBloatRatioCeiling          float64 `json:"max_bloat_ratio_ceiling"`
+	ReclaimedBytes                int64   `json:"reclaimed_bytes"`
+	PeakLeafVLogFiles             int     `json:"peak_leaf_vlog_files"`
+	FinalLeafVLogFiles            int     `json:"final_leaf_vlog_files"`
+	MaxLeafVLogFilesCeiling       int     `json:"max_leaf_vlog_files_ceiling"`
+	FinalValueVLogFiles           int     `json:"final_value_vlog_files"`
+	CloseDurationMS               int64   `json:"close_duration_ms"`
+	ExpectedLiveCount             int     `json:"expected_live_count"`
+	ReopenLiveCount               int     `json:"reopen_live_count"`
+	ExpectedChecksum              string  `json:"expected_checksum,omitempty"`
+	ReopenChecksum                string  `json:"reopen_checksum,omitempty"`
+	ProcMetricsAvailable          bool    `json:"proc_metrics_available"`
+	VMADelta                      int     `json:"vma_delta"`
+	FDDelta                       int     `json:"fd_delta"`
+	PeakVMACount                  int     `json:"peak_vma_count,omitempty"`
+	PeakFDCount                   int     `json:"peak_fd_count,omitempty"`
+	PeakRSSBytes                  int64   `json:"peak_rss_bytes,omitempty"`
+	PeakHeapAllocBytes            int64   `json:"peak_heap_alloc_bytes,omitempty"`
+	IOMetricsAvailable            bool    `json:"io_metrics_available,omitempty"`
+	IOReadBytes                   int64   `json:"io_read_bytes,omitempty"`
+	ReadAmpRatio                  float64 `json:"read_amp_ratio,omitempty"`
+	MaxVMADeltaCeiling            int     `json:"max_vma_delta_ceiling"`
+	MaxFDDeltaCeiling             int     `json:"max_fd_delta_ceiling"`
+	LastBGBand                    int     `json:"last_bg_band"`
+	NoProgressStreak              uint64  `json:"no_progress_streak"`
+	StaleAuditStreak              uint64  `json:"stale_audit_streak"`
+	BackoffUntilUnix              int64   `json:"backoff_until_unix,omitempty"`
+	LastBGErr                     string  `json:"last_bg_err,omitempty"`
+	Error                         string  `json:"error,omitempty"`
 }
 
 // Result summarizes an entire compaction certification run.
@@ -163,7 +188,11 @@ func Run(cfg Config) (Result, error) {
 
 	caseTimeout := cfg.CaseTimeout
 	if caseTimeout <= 0 {
-		caseTimeout = DefaultCaseTimeout
+		if subset == SubsetSoak {
+			caseTimeout = DefaultSoakCaseTimeout
+		} else {
+			caseTimeout = DefaultCaseTimeout
+		}
 	}
 
 	workRoot := strings.TrimSpace(cfg.OutputDir)
@@ -249,9 +278,10 @@ func Run(cfg Config) (Result, error) {
 			if raceDetectorEnabled {
 				// Under Go's -race detector, ThreadSanitizer maps shadow-memory VMAs in
 				// /proc/self/maps unrelated to TreeDB mmaps. Keep FD, bloat, leaf-file,
-				// close-latency, and parity checks strictly enforced under -race while
-				// enforcing MaxVMADelta on all non-race / CGO_ENABLED=0 runs.
+				// close-latency, read-amp, memory, and parity checks strictly enforced
+				// under -race while enforcing VMA ceilings on all non-race / CGO_ENABLED=0 runs.
 				effectiveBudgets.MaxVMADelta = 0
+				effectiveBudgets.MaxPeakVMACount = 0
 				caseRes.MaxVMADeltaCeiling = 0
 			}
 
@@ -326,6 +356,9 @@ func EvaluateCaseInvariants(res CaseResult, budgets CaseBudgets) error {
 	if budgets.MinBGCompactionsDuringWrites > 0 && res.BGCompactionsDuringWrite < budgets.MinBGCompactionsDuringWrites {
 		errs = append(errs, fmt.Errorf("bg_compactions_during_writes=%d < min=%d (compaction did not complete while continuous writes were active)", res.BGCompactionsDuringWrite, budgets.MinBGCompactionsDuringWrites))
 	}
+	if budgets.MinSealedLeafGenerations > 0 && res.SealedLeafGenerationsProduced < budgets.MinSealedLeafGenerations {
+		errs = append(errs, fmt.Errorf("sealed_leaf_generations_produced=%d < min_sealed_leaf_generations=%d", res.SealedLeafGenerationsProduced, budgets.MinSealedLeafGenerations))
+	}
 	if res.LiveLogicalBytes <= 0 {
 		errs = append(errs, fmt.Errorf("live_logical_bytes=%d must be > 0", res.LiveLogicalBytes))
 	}
@@ -333,10 +366,14 @@ func EvaluateCaseInvariants(res CaseResult, budgets CaseBudgets) error {
 		errs = append(errs, fmt.Errorf("final_total_bytes=%d must be > 0", res.FinalTotalBytes))
 	}
 	if budgets.MaxFinalBloatRatio > 0 {
-		if math.IsNaN(res.FinalBloatRatio) || math.IsInf(res.FinalBloatRatio, 0) || res.FinalBloatRatio <= 0 {
+		finalBloat := res.FinalBloatRatio
+		if exact := exactRatio(res.FinalTotalBytes, res.LiveLogicalBytes); exact > finalBloat {
+			finalBloat = exact
+		}
+		if math.IsNaN(finalBloat) || math.IsInf(finalBloat, 0) || finalBloat <= 0 {
 			errs = append(errs, fmt.Errorf("invalid final_bloat_ratio=%v", res.FinalBloatRatio))
-		} else if res.FinalBloatRatio > budgets.MaxFinalBloatRatio {
-			errs = append(errs, fmt.Errorf("final_bloat_ratio=%.2fx > max_bloat_ratio=%.2fx (final=%dB live=%dB)", res.FinalBloatRatio, budgets.MaxFinalBloatRatio, res.FinalTotalBytes, res.LiveLogicalBytes))
+		} else if finalBloat > budgets.MaxFinalBloatRatio {
+			errs = append(errs, fmt.Errorf("final_bloat_ratio=%.4fx > max_bloat_ratio=%.2fx (final=%dB live=%dB)", finalBloat, budgets.MaxFinalBloatRatio, res.FinalTotalBytes, res.LiveLogicalBytes))
 		}
 	}
 	if budgets.RequireMaterialDrop {
@@ -366,8 +403,31 @@ func EvaluateCaseInvariants(res CaseResult, budgets CaseBudgets) error {
 		if budgets.MaxVMADelta > 0 && res.VMADelta > budgets.MaxVMADelta {
 			errs = append(errs, fmt.Errorf("vma_delta=%d > max_vma_delta=%d", res.VMADelta, budgets.MaxVMADelta))
 		}
+		if budgets.MaxPeakVMACount > 0 && res.PeakVMACount >= budgets.MaxPeakVMACount {
+			errs = append(errs, fmt.Errorf("peak_vma_count=%d >= max_peak_vma_count=%d", res.PeakVMACount, budgets.MaxPeakVMACount))
+		}
 		if budgets.MaxFDDelta > 0 && res.FDDelta > budgets.MaxFDDelta {
 			errs = append(errs, fmt.Errorf("fd_delta=%d > max_fd_delta=%d", res.FDDelta, budgets.MaxFDDelta))
+		}
+	}
+	if budgets.MaxReadAmpRatio > 0 && res.IOMetricsAvailable {
+		readAmp := res.ReadAmpRatio
+		if exact := exactRatio(res.IOReadBytes, res.TotalBytesWritten); exact > readAmp {
+			readAmp = exact
+		}
+		if math.IsNaN(readAmp) || math.IsInf(readAmp, 0) || readAmp < 0 {
+			errs = append(errs, fmt.Errorf("invalid read_amp_ratio=%v", res.ReadAmpRatio))
+		} else if readAmp > budgets.MaxReadAmpRatio {
+			errs = append(errs, fmt.Errorf("read_amp_ratio=%.4fx > max_read_amp_ratio=%.2fx (io_read=%dB written=%dB)", readAmp, budgets.MaxReadAmpRatio, res.IOReadBytes, res.TotalBytesWritten))
+		}
+	}
+	if budgets.MaxPeakMemoryBytes > 0 {
+		peakMem := res.PeakRSSBytes
+		if res.PeakHeapAllocBytes > peakMem {
+			peakMem = res.PeakHeapAllocBytes
+		}
+		if peakMem >= budgets.MaxPeakMemoryBytes {
+			errs = append(errs, fmt.Errorf("peak_memory_bytes=%d >= max_peak_memory_bytes=%d (rss=%dB heap_alloc=%dB)", peakMem, budgets.MaxPeakMemoryBytes, res.PeakRSSBytes, res.PeakHeapAllocBytes))
 		}
 	}
 	return errors.Join(errs...)
@@ -418,6 +478,40 @@ func RenderSummaryMarkdown(result Result) string {
 			c.PeakBloatRatio, c.FinalBloatRatio,
 			c.PeakLeafVLogFiles, c.FinalLeafVLogFiles,
 			c.CloseDurationMS, procCol, parity, c.DurationMS)
+	}
+	hasSoakMetrics := result.Subset == SubsetSoak
+	if !hasSoakMetrics {
+		for _, c := range result.Cases {
+			if c.SealedLeafGenerationsProduced > 0 || c.PeakVMACount > 0 || c.IOMetricsAvailable {
+				hasSoakMetrics = true
+				break
+			}
+		}
+	}
+	if hasSoakMetrics && len(result.Cases) > 0 {
+		fmt.Fprintf(&sb, "\n### Aged-DB Soak & Resource Telemetry\n\n")
+		fmt.Fprintf(&sb, "| Case ID | Sealed Leaf Gens | Peak VMA / FD | Peak RSS (MiB) | Peak Heap (MiB) | Read-Amp |\n")
+		fmt.Fprintf(&sb, "| --- | ---: | ---: | ---: | ---: | ---: |\n")
+		for _, c := range result.Cases {
+			vmaFD := "n/a"
+			if c.ProcMetricsAvailable {
+				vmaFD = fmt.Sprintf("%d / %d", c.PeakVMACount, c.PeakFDCount)
+			}
+			rssCol := "n/a"
+			if c.PeakRSSBytes > 0 {
+				rssCol = fmt.Sprintf("%.1f", float64(c.PeakRSSBytes)/float64(1<<20))
+			}
+			heapCol := "n/a"
+			if c.PeakHeapAllocBytes > 0 {
+				heapCol = fmt.Sprintf("%.1f", float64(c.PeakHeapAllocBytes)/float64(1<<20))
+			}
+			readAmpCol := "n/a"
+			if c.IOMetricsAvailable {
+				readAmpCol = fmt.Sprintf("%.2fx", c.ReadAmpRatio)
+			}
+			fmt.Fprintf(&sb, "| `%s` | %d | %s | %s | %s | %s |\n",
+				c.ID, c.SealedLeafGenerationsProduced, vmaFD, rssCol, heapCol, readAmpCol)
+		}
 	}
 	var failedCases []CaseResult
 	for _, c := range result.Cases {
@@ -573,10 +667,9 @@ func parseStatInt(stats map[string]string, key string) int {
 	return v
 }
 
-func roundRatio(num, denom int64) float64 {
+func exactRatio(num, denom int64) float64 {
 	if num <= 0 || denom <= 0 {
 		return 0
 	}
-	r := float64(num) / float64(denom)
-	return math.Round(r*1000) / 1000
+	return float64(num) / float64(denom)
 }

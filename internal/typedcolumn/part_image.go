@@ -8,6 +8,8 @@ import (
 	"sort"
 	"time"
 	"unsafe"
+
+	"treedb.dev/internal/compresspolicy"
 )
 
 const columnPartImageVersion uint16 = 4
@@ -50,12 +52,31 @@ func decodeColumnPartImageAutoCodecProfileFlag(flags uint16) string {
 	}
 }
 
+func encodeColumnPartImageAutoCodecOptionsFlag(opts AutoCodecOptions) (uint16, string, error) {
+	norm, err := normalizeAutoCodecOptions(opts)
+	if err != nil {
+		return 0, "", err
+	}
+	switch compresspolicy.ColumnarSpecProfileName(norm.spec) {
+	case "":
+		return columnPartImageFlagAutoCodecProfileNone, "", nil
+	case "speed":
+		return columnPartImageFlagAutoCodecProfileSpeed, AutoCodecSpeed.String(), nil
+	case "balanced":
+		return columnPartImageFlagAutoCodecProfileBalanced, AutoCodecBalanced.String(), nil
+	case "density":
+		return columnPartImageFlagAutoCodecProfileDensity, AutoCodecDensity.String(), nil
+	default:
+		return 0, "", fmt.Errorf("typedcolumn: unsupported autocodec profile %q", compresspolicy.ColumnarSpecProfileName(norm.spec))
+	}
+}
+
 func columnPartImageAutoCodecHeaderFlags(part *ColumnPart, opts ColumnPartImageOptions) (uint16, string, error) {
 	if part != nil && part.Options.Compression.AutoCodec {
-		return encodeColumnPartImageAutoCodecProfileFlag(part.Options.Compression.AutoCodecOptions.Profile)
+		return encodeColumnPartImageAutoCodecOptionsFlag(part.Options.Compression.AutoCodecOptions)
 	}
 	if opts.SectionAutoCodec {
-		return encodeColumnPartImageAutoCodecProfileFlag(opts.SectionAutoCodecOptions.Profile)
+		return encodeColumnPartImageAutoCodecOptionsFlag(opts.SectionAutoCodecOptions)
 	}
 	return columnPartImageFlagAutoCodecProfileNone, "", nil
 }
@@ -1719,23 +1740,38 @@ func shouldUseFrontCodedDictionaryBlock(
 		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
 	}
 
-	switch autoOpts.Profile {
-	case AutoCodecDensity:
+	norm, err := normalizeAutoCodecOptionsForBlock(autoOpts, denseRawLen)
+	if err != nil {
+		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedBalancedMinCompressedSavingsRatio)
+	}
+	spec := norm.spec
+	if !spec.Enabled {
+		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
+	}
+
+	switch compresspolicy.ColumnarSpecProfileName(spec) {
+	case "density":
 		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedDensityMinCompressedSavingsRatio)
 
-	case AutoCodecSpeed:
+	case "speed":
+		if !spec.AllowZSTD {
+			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
+		}
 		if denseCodec == CompressionZSTD && frontCodec != CompressionZSTD {
-			return !autoCodecMeetsSavings(denseStoredLen, frontStoredLen, DefaultAutoCodecSpeedZSTDExtraSavingsRatio)
+			return !autoCodecMeetsSavings(denseStoredLen, frontStoredLen, spec.ZSTDMinExtraSave)
 		}
 		if frontCodec == CompressionZSTD && denseCodec != CompressionZSTD {
-			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, DefaultAutoCodecSpeedZSTDExtraSavingsRatio)
+			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, spec.ZSTDMinExtraSave)
 		}
 		if frontCodec == CompressionZSTD {
 			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedBalancedMinCompressedSavingsRatio)
 		}
 		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
 
-	default: // AutoCodecBalanced
+	default: // balanced (or GoalStorageDense at L0 with dense extra-save threshold)
+		if spec.ZSTDMinExtraSave <= compresspolicy.DefaultColumnarDensityZSTDMinExtraSave {
+			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedDensityMinCompressedSavingsRatio)
+		}
 		// Never allow Front+MinLZ to regress compressed disk size vs Dense+ZSTD
 		// (the >8 MiB -> <=8 MiB MinLZ cliff). Accept Front+MinLZ over Dense+ZSTD
 		// whenever Front+MinLZ is strictly smaller on disk, delivering both a
@@ -1746,13 +1782,7 @@ func shouldUseFrontCodedDictionaryBlock(
 		// Front+ZSTD vs Dense+MinLZ pays both ZSTD decode and front-coded
 		// unpack: require at least the balanced ZSTD-over-MinLZ savings bar.
 		if frontCodec == CompressionZSTD && denseCodec != CompressionZSTD {
-			bar := DefaultAutoCodecBalancedZSTDExtraSavingsRatio
-			if autoOpts.ZSTDExtraSavingsRatio > 0 {
-				bar = autoOpts.ZSTDExtraSavingsRatio
-			} else if denseRawLen >= DefaultAutoCodecBalancedLargeBlockBytes {
-				bar = DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio
-			}
-			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, bar)
+			return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, spec.ZSTDMinExtraSave)
 		}
 		// Same decode tier (Front+ZSTD vs Dense+ZSTD or Front+MinLZ vs Dense+MinLZ):
 		// require >= 12% compressed savings to offset front-coded unpack CPU

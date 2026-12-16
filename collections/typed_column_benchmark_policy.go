@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -45,30 +46,115 @@ func typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg Column
 	return opts, nil
 }
 
+func typedColumnAutoCodecProfileForSpec(spec compresspolicy.ColumnarCodecSpec) typedcolumn.AutoCodecProfile {
+	switch compresspolicy.ColumnarSpecProfileName(spec) {
+	case "speed":
+		return typedcolumn.AutoCodecSpeed
+	case "density":
+		return typedcolumn.AutoCodecDensity
+	default:
+		return typedcolumn.AutoCodecBalanced
+	}
+}
+
+func resolveTypedColumnAutoCodecIntent(cfg ColumnStoreConfig) (compresspolicy.Intent, error) {
+	goal := compresspolicy.CompressionGoal(cfg.CompressionGoal)
+	if !goal.Valid() {
+		return compresspolicy.Intent{}, fmt.Errorf("%w: invalid compression_goal %d", errTypedColumnProductionLayoutUnsupported, cfg.CompressionGoal)
+	}
+	if cfg.AutoCodecProfile != "" {
+		if _, err := typedcolumn.ParseAutoCodecProfile(cfg.AutoCodecProfile); err != nil {
+			return compresspolicy.Intent{}, fmt.Errorf("%w: invalid auto_codec_profile %q: %v", errTypedColumnProductionLayoutUnsupported, cfg.AutoCodecProfile, err)
+		}
+	}
+	if cfg.CompressionGoal != CompressionGoalAuto {
+		if cfg.CompressionPolicy == TypedColumnTieredAutoCodec {
+			return compresspolicy.Intent{
+				Goal: goal,
+				Tier: compresspolicy.TierGen0ColumnL0,
+			}, nil
+		}
+		return compresspolicy.Intent{
+			Goal: goal,
+			Tier: compresspolicy.TierGen1ColumnL1,
+		}, nil
+	}
+	if cfg.CompressionPolicy == TypedColumnTieredAutoCodec {
+		// L0 ingest under TypedColumnTieredAutoCodec bridges to compresspolicy
+		// TierGen0ColumnL0 (fast MinLZ-biased). L1 compaction clears
+		// CompressionPolicy on its prep config so it resolves TierGen1ColumnL1.
+		return compresspolicy.Intent{
+			Goal: compresspolicy.GoalBalanced,
+			Tier: compresspolicy.TierGen0ColumnL0,
+		}, nil
+	}
+	intent, ok := compresspolicy.ColumnarProfileIntent(cfg.AutoCodecProfile)
+	if !ok {
+		return compresspolicy.Intent{}, fmt.Errorf("%w: invalid auto_codec_profile %q", errTypedColumnProductionLayoutUnsupported, cfg.AutoCodecProfile)
+	}
+	return intent, nil
+}
+
+func resolveTypedColumnAutoCodecOptions(cfg ColumnStoreConfig) (typedcolumn.AutoCodecOptions, error) {
+	intent, err := resolveTypedColumnAutoCodecIntent(cfg)
+	if err != nil {
+		return typedcolumn.AutoCodecOptions{}, err
+	}
+	spec := compresspolicy.ResolveColumnarSpec(intent, 0)
+	return typedcolumn.AutoCodecOptions{
+		Profile: typedColumnAutoCodecProfileForSpec(spec),
+		HasGoal: true,
+		Goal:    intent.Goal,
+		Tier:    intent.Tier,
+	}, nil
+}
+
 func applyTypedColumnProductionCompressionPolicy(cfg ColumnStoreConfig, allowCompactionZSTD bool, opts *typedColumnAdapterOptions) error {
 	if opts == nil {
 		return nil
 	}
-	var autoProfile typedcolumn.AutoCodecProfile
-	autoProfileResolved := false
-	resolveAutoProfile := func() (typedcolumn.AutoCodecProfile, error) {
-		if autoProfileResolved {
-			return autoProfile, nil
+	if !compresspolicy.CompressionGoal(cfg.CompressionGoal).Valid() {
+		return fmt.Errorf("%w: invalid compression_goal %d", errTypedColumnProductionLayoutUnsupported, cfg.CompressionGoal)
+	}
+	// GoalOff disables all typed-column and section compression without ever
+	// forcing compaction ZSTD.
+	if cfg.CompressionGoal == CompressionGoalOff {
+		opts.DefaultCompression = typedcolumn.CompressionNone
+		opts.DefaultCompressionSet = true
+		opts.DefaultCompressionOnlySupported = true
+		opts.AutoCodec = false
+		opts.AutoCodecOptions = typedcolumn.AutoCodecOptions{}
+		opts.SectionCompression = typedcolumn.CompressionNone
+		opts.SectionCompressionSet = true
+		opts.SectionAutoCodec = false
+		opts.SectionAutoCodecOptions = typedcolumn.AutoCodecOptions{}
+		return nil
+	}
+	// Goal-driven compaction routes through AutoCodec Pareto evaluation rather
+	// than forcing blind ZSTD when MinLZ already satisfies the policy margin.
+	if cfg.CompressionGoal != CompressionGoalAuto && allowCompactionZSTD {
+		allowCompactionZSTD = false
+		if cfg.TypedColumnCompression == "" || cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
+			cfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
 		}
-		parsed, err := typedcolumn.ParseAutoCodecProfile(cfg.AutoCodecProfile)
+		if cfg.TypedColumnSectionCompression != ColumnStoreTypedColumnCompressionNone {
+			cfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionAuto
+		}
+	}
+
+	var resolvedAutoOpts typedcolumn.AutoCodecOptions
+	autoOptsResolved := false
+	resolveAutoOpts := func() (typedcolumn.AutoCodecOptions, error) {
+		if autoOptsResolved {
+			return resolvedAutoOpts, nil
+		}
+		ao, err := resolveTypedColumnAutoCodecOptions(cfg)
 		if err != nil {
-			return 0, fmt.Errorf("%w: invalid auto_codec_profile %q: %v", errTypedColumnProductionLayoutUnsupported, cfg.AutoCodecProfile, err)
+			return typedcolumn.AutoCodecOptions{}, err
 		}
-		if cfg.CompressionPolicy == TypedColumnTieredAutoCodec {
-			// L0 ingest under TypedColumnTieredAutoCodec uses AutoCodecSpeed
-			// (MinLZ-first). L1 compaction clears CompressionPolicy on its prep
-			// config so it resolves cfg.AutoCodecProfile (default Balanced).
-			autoProfile = typedcolumn.AutoCodecSpeed
-		} else {
-			autoProfile = parsed
-		}
-		autoProfileResolved = true
-		return autoProfile, nil
+		resolvedAutoOpts = ao
+		autoOptsResolved = true
+		return resolvedAutoOpts, nil
 	}
 
 	if allowCompactionZSTD {
@@ -83,7 +169,7 @@ func applyTypedColumnProductionCompressionPolicy(cfg ColumnStoreConfig, allowCom
 			return err
 		}
 		if canonicalComp == ColumnStoreTypedColumnCompressionAuto {
-			profile, err := resolveAutoProfile()
+			autoOpts, err := resolveAutoOpts()
 			if err != nil {
 				return err
 			}
@@ -91,7 +177,7 @@ func applyTypedColumnProductionCompressionPolicy(cfg ColumnStoreConfig, allowCom
 			opts.DefaultCompressionSet = false
 			opts.DefaultCompressionOnlySupported = true
 			opts.AutoCodec = true
-			opts.AutoCodecOptions = typedcolumn.AutoCodecOptions{Profile: profile}
+			opts.AutoCodecOptions = autoOpts
 		} else {
 			compression, err := parseColumnStoreTypedColumnCompression("typed_column_compression", canonicalComp)
 			if err != nil {
@@ -119,14 +205,14 @@ func applyTypedColumnProductionCompressionPolicy(cfg ColumnStoreConfig, allowCom
 		opts.SectionAutoCodec = false
 		opts.SectionAutoCodecOptions = typedcolumn.AutoCodecOptions{}
 	} else if canonicalSection == ColumnStoreTypedColumnCompressionAuto {
-		profile, err := resolveAutoProfile()
+		autoOpts, err := resolveAutoOpts()
 		if err != nil {
 			return err
 		}
 		opts.SectionCompression = typedcolumn.CompressionNone
 		opts.SectionCompressionSet = false
 		opts.SectionAutoCodec = true
-		opts.SectionAutoCodecOptions = typedcolumn.AutoCodecOptions{Profile: profile}
+		opts.SectionAutoCodecOptions = autoOpts
 	} else {
 		sectionCompression, err := parseColumnStoreTypedColumnCompression("typed_column_section_compression", canonicalSection)
 		if err != nil {

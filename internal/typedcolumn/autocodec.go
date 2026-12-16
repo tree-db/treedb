@@ -10,6 +10,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	"github.com/tree-db/minlz"
+	"treedb.dev/internal/compresspolicy"
 )
 
 // AutoCodecProfile selects the throughput-vs-density tradeoff used by
@@ -63,45 +64,48 @@ func ParseAutoCodecProfile(raw string) (AutoCodecProfile, error) {
 const (
 	// DefaultAutoCodecMinCompressBytes is the minimum raw payload length
 	// eligible for compression; smaller payloads stay CompressionNone.
-	DefaultAutoCodecMinCompressBytes = 256
+	DefaultAutoCodecMinCompressBytes = compresspolicy.DefaultColumnarMinCompressBytes
 	// DefaultAutoCodecMinSavingsRatio requires a compressed payload to shrink
 	// the raw block by at least 5% before replacing Raw.
-	DefaultAutoCodecMinSavingsRatio = 0.05
+	DefaultAutoCodecMinSavingsRatio = compresspolicy.DefaultColumnarMinSavingsRatio
 	// DefaultAutoCodecBalancedZSTDExtraSavingsRatio requires ZSTD to beat MinLZ
 	// by at least 12% under AutoCodecBalanced on regular blocks.
-	DefaultAutoCodecBalancedZSTDExtraSavingsRatio = 0.12
+	DefaultAutoCodecBalancedZSTDExtraSavingsRatio = compresspolicy.DefaultColumnarBalancedZSTDMinExtraSave
 	// DefaultAutoCodecBalancedLargeBlockBytes is the raw payload size threshold
 	// at which AutoCodecBalanced raises the ZSTD upgrade bar to
 	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio so large blocks
 	// (such as multi-hundred-KiB / multi-MiB string dictionaries) prefer MinLZ
 	// SIMD decode throughput over ZSTD unless ZSTD saves >= 15% more space.
-	DefaultAutoCodecBalancedLargeBlockBytes = 256 << 10
+	DefaultAutoCodecBalancedLargeBlockBytes = compresspolicy.DefaultColumnarBalancedLargeBlockBytes
 	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio requires ZSTD to
 	// beat MinLZ by at least 15% on large blocks (>= 256 KiB) under
 	// AutoCodecBalanced when ZSTDExtraSavingsRatio is not explicitly overridden.
 	// With front-coded dictionaries, ZSTD's remaining entropy advantage over
 	// MinLZ on large blocks is typically ~18-24%, so a 15% threshold preserves
 	// disk density while still preferring MinLZ when ZSTD saves < 15%.
-	DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio = 0.15
+	DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio = compresspolicy.DefaultColumnarBalancedLargeBlockZSTDMinExtraSave
 	// DefaultAutoCodecSpeedZSTDExtraSavingsRatio requires ZSTD to beat MinLZ by
 	// at least 25% under AutoCodecSpeed.
-	DefaultAutoCodecSpeedZSTDExtraSavingsRatio = 0.25
+	DefaultAutoCodecSpeedZSTDExtraSavingsRatio = compresspolicy.DefaultColumnarSpeedZSTDMinExtraSave
 	// DefaultAutoCodecDensityZSTDExtraSavingsRatio requires ZSTD to beat MinLZ
 	// by at least 3% under AutoCodecDensity.
-	DefaultAutoCodecDensityZSTDExtraSavingsRatio = 0.03
+	DefaultAutoCodecDensityZSTDExtraSavingsRatio = compresspolicy.DefaultColumnarDensityZSTDMinExtraSave
 	// DefaultAutoCodecMaxDecodeBytes is the default fail-closed raw length cap
 	// enforced by DecodeAutoBlock (64 MiB).
 	DefaultAutoCodecMaxDecodeBytes = 64 << 20
 
-	autoCodecSpeedSkipZSTDRatio    = 0.60
+	autoCodecSpeedSkipZSTDRatio    = compresspolicy.DefaultColumnarSpeedSkipZSTDRatio
 	autoCodecDensitySampleBytes    = 4 << 10
 	autoCodecMaxPooledScratchBytes = 4 << 20
 )
 
 // AutoCodecOptions configures AutoCodec block admission thresholds. Zero-value
-// fields fall back to profile defaults.
+// fields fall back to policy/profile defaults.
 type AutoCodecOptions struct {
 	Profile               AutoCodecProfile
+	Goal                  compresspolicy.CompressionGoal
+	HasGoal               bool
+	Tier                  compresspolicy.LifecycleTier
 	MinCompressBytes      int
 	MinSavingsRatio       float64
 	ZSTDExtraSavingsRatio float64
@@ -109,12 +113,8 @@ type AutoCodecOptions struct {
 }
 
 type normalizedAutoCodecOptions struct {
-	profile               AutoCodecProfile
-	minCompressBytes      int
-	minSavingsRatio       float64
-	zstdExtraSavingsRatio float64
-	zstdExtraExplicit     bool
-	maxDecodeBytes        int
+	spec           compresspolicy.ColumnarCodecSpec
+	maxDecodeBytes int
 }
 
 type autoCodecEncodeStats struct {
@@ -124,41 +124,56 @@ type autoCodecEncodeStats struct {
 }
 
 func normalizeAutoCodecOptions(opts AutoCodecOptions) (normalizedAutoCodecOptions, error) {
-	var defaultExtra float64
-	switch opts.Profile {
-	case AutoCodecBalanced:
-		defaultExtra = DefaultAutoCodecBalancedZSTDExtraSavingsRatio
-	case AutoCodecSpeed:
-		defaultExtra = DefaultAutoCodecSpeedZSTDExtraSavingsRatio
-	case AutoCodecDensity:
-		defaultExtra = DefaultAutoCodecDensityZSTDExtraSavingsRatio
-	default:
-		return normalizedAutoCodecOptions{}, fmt.Errorf("typedcolumn: unsupported autocodec profile %d", opts.Profile)
+	return normalizeAutoCodecOptionsForBlock(opts, 0)
+}
+
+func normalizeAutoCodecOptionsForBlock(opts AutoCodecOptions, blockBytes int) (normalizedAutoCodecOptions, error) {
+	var intent compresspolicy.Intent
+	if opts.HasGoal {
+		if !opts.Goal.Valid() {
+			return normalizedAutoCodecOptions{}, fmt.Errorf("typedcolumn: unsupported autocodec compression goal %d", opts.Goal)
+		}
+		intent = compresspolicy.Intent{
+			Goal: opts.Goal,
+			Tier: opts.Tier,
+		}
+	} else {
+		switch opts.Profile {
+		case AutoCodecBalanced:
+			intent, _ = compresspolicy.ColumnarProfileIntent("balanced")
+		case AutoCodecSpeed:
+			intent, _ = compresspolicy.ColumnarProfileIntent("speed")
+		case AutoCodecDensity:
+			intent, _ = compresspolicy.ColumnarProfileIntent("density")
+		default:
+			return normalizedAutoCodecOptions{}, fmt.Errorf("typedcolumn: unsupported autocodec profile %d", opts.Profile)
+		}
 	}
+
+	spec := compresspolicy.ResolveColumnarSpec(intent, blockBytes)
 
 	minBytes := opts.MinCompressBytes
 	if minBytes < 0 {
 		return normalizedAutoCodecOptions{}, fmt.Errorf("typedcolumn: autocodec min_compress_bytes=%d must be non-negative", minBytes)
 	}
-	if minBytes == 0 {
-		minBytes = DefaultAutoCodecMinCompressBytes
+	if minBytes > 0 {
+		spec.MinCompressBytes = minBytes
 	}
 
 	minSavings := opts.MinSavingsRatio
 	if math.IsNaN(minSavings) || math.IsInf(minSavings, 0) || minSavings < 0 || minSavings >= 1 {
 		return normalizedAutoCodecOptions{}, fmt.Errorf("typedcolumn: autocodec min_savings_ratio=%v must be in [0, 1)", minSavings)
 	}
-	if minSavings == 0 {
-		minSavings = DefaultAutoCodecMinSavingsRatio
+	if minSavings > 0 {
+		spec.MinSavingsRatio = minSavings
 	}
 
 	extraSavings := opts.ZSTDExtraSavingsRatio
 	if math.IsNaN(extraSavings) || math.IsInf(extraSavings, 0) || extraSavings < 0 || extraSavings >= 1 {
 		return normalizedAutoCodecOptions{}, fmt.Errorf("typedcolumn: autocodec zstd_extra_savings_ratio=%v must be in [0, 1)", extraSavings)
 	}
-	zstdExtraExplicit := extraSavings != 0
-	if !zstdExtraExplicit {
-		extraSavings = defaultExtra
+	if extraSavings > 0 {
+		spec.ZSTDMinExtraSave = extraSavings
 	}
 
 	maxDecode := opts.MaxDecodeBytes
@@ -170,50 +185,29 @@ func normalizeAutoCodecOptions(opts AutoCodecOptions) (normalizedAutoCodecOption
 	}
 
 	return normalizedAutoCodecOptions{
-		profile:               opts.Profile,
-		minCompressBytes:      minBytes,
-		minSavingsRatio:       minSavings,
-		zstdExtraSavingsRatio: extraSavings,
-		zstdExtraExplicit:     zstdExtraExplicit,
-		maxDecodeBytes:        maxDecode,
+		spec:           spec,
+		maxDecodeBytes: maxDecode,
 	}, nil
 }
 
 var (
-	autoCodecZstdDefaultEncoderPool sync.Pool
-	autoCodecZstdDensityEncoderPool sync.Pool
-	autoCodecZstdDecoderPool        sync.Pool
-	autoCodecScratchPool            sync.Pool
+	autoCodecZstdDecoderPool sync.Pool
+	autoCodecScratchPool     sync.Pool
 )
 
 func getAutoCodecZstdEncoder(density bool) (*zstd.Encoder, error) {
-	pool := &autoCodecZstdDefaultEncoderPool
-	level := zstd.SpeedDefault
 	if density {
-		pool = &autoCodecZstdDensityEncoderPool
-		level = zstd.SpeedBetterCompression
+		return getZstdEncoderForLevel(compresspolicy.ZSTDLevelBetter)
 	}
-	if v := pool.Get(); v != nil {
-		if enc, ok := v.(*zstd.Encoder); ok && enc != nil {
-			return enc, nil
-		}
-	}
-	return zstd.NewWriter(nil,
-		zstd.WithEncoderLevel(level),
-		zstd.WithEncoderConcurrency(1),
-		zstd.WithEncoderCRC(false),
-	)
+	return getZstdEncoderForLevel(compresspolicy.ZSTDLevelDefault)
 }
 
 func putAutoCodecZstdEncoder(density bool, enc *zstd.Encoder) {
-	if enc == nil {
-		return
-	}
 	if density {
-		autoCodecZstdDensityEncoderPool.Put(enc)
+		putZstdEncoderForLevel(compresspolicy.ZSTDLevelBetter, enc)
 		return
 	}
-	autoCodecZstdDefaultEncoderPool.Put(enc)
+	putZstdEncoderForLevel(compresspolicy.ZSTDLevelDefault, enc)
 }
 
 func getAutoCodecZstdDecoder(rawLen int) (*zstd.Decoder, bool, error) {
@@ -316,7 +310,7 @@ func typedColumnMinLZEncodeLevel(rawLen int) int {
 }
 
 func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEncodeStats) (Compression, []byte, error) {
-	cfg, err := normalizeAutoCodecOptions(opts)
+	cfg, err := normalizeAutoCodecOptionsForBlock(opts, len(raw))
 	if err != nil {
 		return CompressionNone, nil, err
 	}
@@ -324,12 +318,11 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 		dst = nil
 	}
 
-	// Fast path: tiny payloads remain Raw without touching any compressor.
-	if len(raw) < cfg.minCompressBytes {
+	spec := cfg.spec
+	// Fast path: GoalOff or tiny payloads remain Raw without touching any compressor.
+	if !spec.Enabled || len(raw) < spec.MinCompressBytes {
 		return CompressionNone, append(dst[:0], raw...), nil
 	}
-
-	density := cfg.profile == AutoCodecDensity
 
 	// Try MinLZ first when the block fits within minlz.MaxBlockSize.
 	minlzNeed := minlz.MaxEncodedLen(len(raw))
@@ -349,28 +342,36 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 		}
 		if err == nil {
 			minlzLen := len(minlzOut)
-			minlzMeetsMinSavings := autoCodecMeetsSavings(minlzLen, len(raw), cfg.minSavingsRatio)
+			minlzMeetsMinSavings := autoCodecMeetsSavings(minlzLen, len(raw), spec.MinSavingsRatio)
 
 			// Incompressible fast-reject: if MinLZ cannot shrink raw at all, skip
-			// full ZSTD on Balanced/Speed (probe a 4 KiB sample only on Density).
+			// full ZSTD unless policy enables a 4 KiB density ZSTD probe.
 			if minlzLen >= len(raw) {
-				if !density {
+				if !spec.AllowZSTD || !spec.ProbeZSTDOnMinLZReject {
 					return CompressionNone, append(minlzBuf[:0], raw...), nil
 				}
-				return encodeAutoBlockDensityZSTDProbe(minlzBuf, raw, cfg, stats)
+				return encodeAutoBlockZSTDProbe(minlzBuf, raw, cfg, stats)
 			}
 
-			// Speed profile fast accept: skip ZSTD trial completely when MinLZ
-			// already achieves <= 60% of raw (and satisfies MinSavingsRatio).
-			if cfg.profile == AutoCodecSpeed &&
+			// MinLZ-only goal (e.g. GoalReadLatency): skip ZSTD trial completely.
+			if !spec.AllowZSTD {
+				if minlzMeetsMinSavings {
+					return CompressionMinLZ, minlzOut, nil
+				}
+				return CompressionNone, append(minlzBuf[:0], raw...), nil
+			}
+
+			// Speed/L0 fast accept: skip ZSTD trial completely when MinLZ
+			// already achieves <= SkipZSTDWhenMinLZRatioLE of raw.
+			if spec.SkipZSTDWhenMinLZRatioLE > 0 &&
 				minlzMeetsMinSavings &&
-				float64(minlzLen) <= float64(len(raw))*autoCodecSpeedSkipZSTDRatio {
+				float64(minlzLen) <= float64(len(raw))*spec.SkipZSTDWhenMinLZRatioLE {
 				return CompressionMinLZ, minlzOut, nil
 			}
 
 			// Trial ZSTD into a pooled scratch buffer so minlzOut in dst stays
 			// intact with zero re-encoding and zero allocations if MinLZ wins.
-			zstdEnc, err := getAutoCodecZstdEncoder(density)
+			zstdEnc, err := getZstdEncoderForLevel(spec.ZSTDLevel)
 			if err != nil {
 				return CompressionNone, nil, fmt.Errorf("typedcolumn: autocodec zstd encoder: %w", err)
 			}
@@ -380,15 +381,14 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 			}
 			zstdOut := zstdEnc.EncodeAll(raw, (*scratch)[:0])
 			*scratch = zstdOut
-			putAutoCodecZstdEncoder(density, zstdEnc)
+			putZstdEncoderForLevel(spec.ZSTDLevel, zstdEnc)
 
 			zstdLen := len(zstdOut)
-			extraSavings := cfg.zstdExtraSavingsRatio
-			if cfg.profile == AutoCodecBalanced && !cfg.zstdExtraExplicit && len(raw) >= DefaultAutoCodecBalancedLargeBlockBytes {
-				extraSavings = DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio
-			}
-			zstdMeetsMinSavings := autoCodecMeetsSavings(zstdLen, len(raw), cfg.minSavingsRatio)
-			if zstdMeetsMinSavings && (!minlzMeetsMinSavings || autoCodecMeetsSavings(zstdLen, minlzLen, extraSavings)) {
+			zstdMeetsMinSavings := autoCodecMeetsSavings(zstdLen, len(raw), spec.MinSavingsRatio)
+			minlzRatio := float64(minlzLen) / float64(len(raw))
+			zstdRatio := float64(zstdLen) / float64(len(raw))
+			zstdBeatsMinLZ := zstdLen < minlzLen && !compresspolicy.ShouldPreferMinLZOverZSTD(spec.ZSTDMinExtraSave, minlzRatio, zstdRatio)
+			if zstdMeetsMinSavings && (!minlzMeetsMinSavings || zstdBeatsMinLZ) {
 				out := append(minlzBuf[:0], zstdOut...)
 				putAutoCodecScratch(scratch)
 				return CompressionZSTD, out, nil
@@ -402,9 +402,15 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 		}
 	}
 
+	// Blocks exceeding minlz.MaxBlockSize (8 MiB): honor MinLZ-only goals by
+	// staying Raw instead of introducing ZSTD decode overhead.
+	if !spec.AllowZSTD {
+		return CompressionNone, append(dst[:0], raw...), nil
+	}
+
 	// Fallback for blocks exceeding minlz.MaxBlockSize (8 MiB): probe a 4 KiB
 	// sample before running full ZSTD so huge incompressible blocks fast-reject.
-	if !density {
+	if !spec.ProbeZSTDOnMinLZReject {
 		sampleLen := len(raw)
 		if sampleLen > autoCodecDensitySampleBytes {
 			sampleLen = autoCodecDensitySampleBytes
@@ -426,7 +432,7 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 				return CompressionNone, append(dst[:0], raw...), nil
 			}
 		}
-		zstdEnc, err := getAutoCodecZstdEncoder(false)
+		zstdEnc, err := getZstdEncoderForLevel(spec.ZSTDLevel)
 		if err != nil {
 			return CompressionNone, nil, fmt.Errorf("typedcolumn: autocodec zstd encoder: %w", err)
 		}
@@ -434,21 +440,22 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 			stats.zstdTrials++
 		}
 		zstdOut := zstdEnc.EncodeAll(raw, dst[:0])
-		putAutoCodecZstdEncoder(false, zstdEnc)
-		if autoCodecMeetsSavings(len(zstdOut), len(raw), cfg.minSavingsRatio) {
+		putZstdEncoderForLevel(spec.ZSTDLevel, zstdEnc)
+		if autoCodecMeetsSavings(len(zstdOut), len(raw), spec.MinSavingsRatio) {
 			return CompressionZSTD, zstdOut, nil
 		}
 		return CompressionNone, append(zstdOut[:0], raw...), nil
 	}
-	return encodeAutoBlockDensityZSTDProbe(dst, raw, cfg, stats)
+	return encodeAutoBlockZSTDProbe(dst, raw, cfg, stats)
 }
 
-func encodeAutoBlockDensityZSTDProbe(dst, raw []byte, cfg normalizedAutoCodecOptions, stats *autoCodecEncodeStats) (Compression, []byte, error) {
-	zstdEnc, err := getAutoCodecZstdEncoder(true)
+func encodeAutoBlockZSTDProbe(dst, raw []byte, cfg normalizedAutoCodecOptions, stats *autoCodecEncodeStats) (Compression, []byte, error) {
+	spec := cfg.spec
+	zstdEnc, err := getZstdEncoderForLevel(spec.ZSTDLevel)
 	if err != nil {
 		return CompressionNone, nil, fmt.Errorf("typedcolumn: autocodec zstd encoder: %w", err)
 	}
-	defer putAutoCodecZstdEncoder(true, zstdEnc)
+	defer putZstdEncoderForLevel(spec.ZSTDLevel, zstdEnc)
 
 	if len(raw) > autoCodecDensitySampleBytes {
 		sample := raw[:autoCodecDensitySampleBytes]
@@ -458,7 +465,7 @@ func encodeAutoBlockDensityZSTDProbe(dst, raw []byte, cfg normalizedAutoCodecOpt
 		}
 		probeOut := zstdEnc.EncodeAll(sample, (*scratch)[:0])
 		*scratch = probeOut
-		probeOK := autoCodecMeetsSavings(len(probeOut), len(sample), cfg.minSavingsRatio)
+		probeOK := autoCodecMeetsSavings(len(probeOut), len(sample), spec.MinSavingsRatio)
 		putAutoCodecScratch(scratch)
 		if !probeOK {
 			return CompressionNone, append(dst[:0], raw...), nil
@@ -469,7 +476,7 @@ func encodeAutoBlockDensityZSTDProbe(dst, raw []byte, cfg normalizedAutoCodecOpt
 		stats.zstdTrials++
 	}
 	zstdOut := zstdEnc.EncodeAll(raw, dst[:0])
-	if autoCodecMeetsSavings(len(zstdOut), len(raw), cfg.minSavingsRatio) {
+	if autoCodecMeetsSavings(len(zstdOut), len(raw), spec.MinSavingsRatio) {
 		return CompressionZSTD, zstdOut, nil
 	}
 	return CompressionNone, append(zstdOut[:0], raw...), nil

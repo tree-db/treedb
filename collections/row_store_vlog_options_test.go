@@ -22,20 +22,90 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 		t.Fatal("expected error for unknown mode")
 	}
 
-	t.Run("default_and_empty", func(t *testing.T) {
-		for _, mode := range []RowStoreCompressionMode{"", RowStoreCompressionDefaultLZ4} {
-			var opts backenddb.Options
-			opts.ValueLog.ForcePointers = true
-			opts.ValueLog.AllowOuterLeafZSTD = true
-			if err := ConfigureRowStoreStorage(&opts, mode, 0); err != nil {
-				t.Fatalf("ConfigureRowStoreStorage(%q): %v", mode, err)
-			}
-			if opts.ValueLog.ForcePointers || opts.ValueLog.AllowOuterLeafZSTD {
-				t.Fatalf("expected ForcePointers=false and AllowOuterLeafZSTD=false, got %+v", opts.ValueLog)
-			}
-			if opts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || opts.ValueLog.BlockCodec != backenddb.ValueLogBlockLZ4 {
-				t.Fatalf("expected block/lz4, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
-			}
+	t.Run("explicit_legacy_default_lz4", func(t *testing.T) {
+		var opts backenddb.Options
+		opts.ValueLog.ForcePointers = true
+		opts.ValueLog.AllowOuterLeafZSTD = true
+		if err := ConfigureRowStoreStorage(&opts, RowStoreCompressionDefaultLZ4, 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(%q): %v", RowStoreCompressionDefaultLZ4, err)
+		}
+		if opts.ValueLog.ForcePointers || opts.ValueLog.AllowOuterLeafZSTD {
+			t.Fatalf("expected ForcePointers=false and AllowOuterLeafZSTD=false, got %+v", opts.ValueLog)
+		}
+		if opts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || opts.ValueLog.BlockCodec != backenddb.ValueLogBlockLZ4 {
+			t.Fatalf("expected block/lz4, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
+		}
+	})
+
+	t.Run("empty_mode_resolves_compresspolicy_semantic_intent", func(t *testing.T) {
+		// Strict durability (default DurabilityDurable) -> GoalBalanced -> Block+ZSTD.
+		var durableOpts backenddb.Options
+		durableOpts.ValueLog.ForcePointers = true
+		durableOpts.ValueLog.AllowOuterLeafZSTD = true
+		if err := ConfigureRowStoreStorage(&durableOpts, "", 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(empty, durable): %v", err)
+		}
+		if durableOpts.ValueLog.ForcePointers || durableOpts.ValueLog.AllowOuterLeafZSTD {
+			t.Fatalf("expected ForcePointers=false and AllowOuterLeafZSTD=false, got %+v", durableOpts.ValueLog)
+		}
+		if durableOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || durableOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockZSTD {
+			t.Fatalf("durable empty mode got compression=%v codec=%v, want (Block,ZSTD)", durableOpts.ValueLog.Compression, durableOpts.ValueLog.BlockCodec)
+		}
+
+		// NoFsync durability -> GoalBalanced -> Block+MinLZ.
+		noFsyncOpts := backenddb.Options{Durability: backenddb.DurabilityWALOffRelaxed}
+		if err := ConfigureRowStoreStorage(&noFsyncOpts, "", 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(empty, nofsync): %v", err)
+		}
+		if noFsyncOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || noFsyncOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockMinLZ {
+			t.Fatalf("nofsync empty mode got compression=%v codec=%v, want (Block,MinLZ)", noFsyncOpts.ValueLog.Compression, noFsyncOpts.ValueLog.BlockCodec)
+		}
+
+		// Pre-populated ValueLog.CompressionGoal honored on empty mode.
+		rlOpts := backenddb.Options{ValueLog: backenddb.ValueLogOptions{CompressionGoal: CompressionGoalReadLatency}}
+		if err := ConfigureRowStoreStorage(&rlOpts, "", 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(empty, read_latency): %v", err)
+		}
+		if rlOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || rlOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockMinLZ || rlOpts.ValueLog.BlockTargetCompressedBytes != 16<<10 {
+			t.Fatalf("read_latency empty mode got %+v", rlOpts.ValueLog)
+		}
+	})
+
+	t.Run("semantic_goal_modes_and_helper", func(t *testing.T) {
+		if err := ConfigureRowStoreStorageWithGoal(&backenddb.Options{}, CompressionGoal(99), 0); err == nil {
+			t.Fatal("expected error for invalid CompressionGoal")
+		}
+
+		var offOpts backenddb.Options
+		if err := ConfigureRowStoreStorage(&offOpts, RowStoreCompressionGoalOff, 0); err != nil {
+			t.Fatalf("goal off: %v", err)
+		}
+		if offOpts.ValueLog.Compression != backenddb.ValueLogCompressionOff || offOpts.ValueLog.CompressionGoal != CompressionGoalOff {
+			t.Fatalf("goal off got %+v", offOpts.ValueLog)
+		}
+
+		var rlOpts backenddb.Options
+		if err := ConfigureRowStoreStorage(&rlOpts, RowStoreCompressionGoalReadLatency, 0); err != nil {
+			t.Fatalf("goal read_latency: %v", err)
+		}
+		if rlOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || rlOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockMinLZ || rlOpts.ValueLog.AllowOuterLeafZSTD {
+			t.Fatalf("goal read_latency got %+v", rlOpts.ValueLog)
+		}
+
+		var wsOpts backenddb.Options
+		if err := ConfigureRowStoreStorage(&wsOpts, RowStoreCompressionGoalWriteSpeed, 0); err != nil {
+			t.Fatalf("goal write_speed: %v", err)
+		}
+		if wsOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || wsOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockMinLZ {
+			t.Fatalf("goal write_speed got %+v", wsOpts.ValueLog)
+		}
+
+		var denseOpts backenddb.Options
+		if err := ConfigureRowStoreStorageWithGoal(&denseOpts, CompressionGoalStorageDense, 64<<10); err != nil {
+			t.Fatalf("goal storage_dense: %v", err)
+		}
+		if !denseOpts.IndexOuterLeavesInValueLog || !denseOpts.ValueLog.AllowOuterLeafZSTD || denseOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || denseOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockZSTD || denseOpts.ValueLog.BlockTargetCompressedBytes != 64<<10 {
+			t.Fatalf("goal storage_dense got outer=%v vlog=%+v", denseOpts.IndexOuterLeavesInValueLog, denseOpts.ValueLog)
 		}
 	})
 

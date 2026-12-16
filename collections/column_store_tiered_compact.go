@@ -1156,11 +1156,17 @@ func normalizeBackgroundColumnCompactionConfig(
 		cfg.PollInterval = DefaultBackgroundColumnCompactionPollInterval
 	}
 	if cfg.TypedColumnCompression == "" {
-		switch meta.Options.ColumnStore.CompressionPolicy {
-		case TypedColumnTieredCompression:
-			cfg.TypedColumnCompression = TypedColumnCompressionZSTD
-		case TypedColumnTieredAutoCodec:
+		if meta.Options.ColumnStore.CompressionGoal == CompressionGoalOff {
+			cfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+		} else if meta.Options.ColumnStore.CompressionGoal != CompressionGoalAuto {
 			cfg.TypedColumnCompression = TypedColumnCompressionAuto
+		} else {
+			switch meta.Options.ColumnStore.CompressionPolicy {
+			case TypedColumnTieredCompression:
+				cfg.TypedColumnCompression = TypedColumnCompressionZSTD
+			case TypedColumnTieredAutoCodec:
+				cfg.TypedColumnCompression = TypedColumnCompressionAuto
+			}
 		}
 	}
 	return cfg, nil
@@ -1917,10 +1923,12 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 
 	var wantCompressionByCol map[string]typedcolumn.Compression
 	var wantAutoProfile string
-	isAutoTarget := targetCodec == TypedColumnCompressionAuto
+	wantAutoAllowZSTD := true
+	wantSectionNone := false
+	isAutoTarget := false
 	checkCodec := false
-	if (isAutoTarget || (targetCodec != "" && targetCodec != state.cfg.TypedColumnCompression)) && columnStoreHasTypedColumnPartOwners(state.cfg) {
-		validCodec := targetCodec == TypedColumnCompressionZSTD || isAutoTarget
+	if targetCodec != "" && columnStoreHasTypedColumnPartOwners(state.cfg) {
+		validCodec := targetCodec == TypedColumnCompressionZSTD || targetCodec == TypedColumnCompressionAuto
 		if !validCodec {
 			if _, parseErr := parseColumnStoreTypedColumnCompression("typed_column_compression", targetCodec); parseErr == nil {
 				validCodec = true
@@ -1929,36 +1937,42 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 		if validCodec {
 			prepCfg := state.cfg.copy()
 			allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, targetCodec)
-			if isAutoTarget {
-				profile, profErr := resolveCompactionAutoCodecProfile(prepCfg)
-				if profErr != nil {
-					return columnCompactionScanSummary{}, profErr
-				}
-				wantAutoProfile = profile
-			}
-			fields := columnStoreTypedColumnPartFields(prepCfg)
-			if len(fields) > 0 {
-				sortKey, sortErr := typedColumnPartPublicationSortKey(prepCfg, fields)
-				if sortErr != nil {
-					return columnCompactionScanSummary{}, sortErr
-				}
-				adapterOpts, optErr := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
-				if optErr != nil {
-					return columnCompactionScanSummary{}, optErr
-				}
-				adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
-				targetCols, colErr := typedColumnAdapterColumnsForFieldsWithOptions(fields, adapterOpts)
-				if colErr != nil {
-					return columnCompactionScanSummary{}, colErr
-				}
-				wantCompressionByCol = make(map[string]typedcolumn.Compression, len(targetCols)+1)
-				for _, col := range targetCols {
-					wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
-				}
+			effectiveGoalOff := prepCfg.CompressionGoal == CompressionGoalOff
+			isAutoTarget = !allowCompactionZSTD && !effectiveGoalOff && prepCfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto
+			if isAutoTarget || effectiveGoalOff || allowCompactionZSTD || prepCfg.TypedColumnCompression != state.cfg.TypedColumnCompression {
 				if isAutoTarget {
-					wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedcolumn.CompressionNone
+					profile, profErr := resolveCompactionAutoCodecProfile(prepCfg)
+					if profErr != nil {
+						return columnCompactionScanSummary{}, profErr
+					}
+					wantAutoProfile = profile
+					wantAutoAllowZSTD = resolveCompactionAutoCodecAllowsZSTD(prepCfg)
 				}
-				checkCodec = len(wantCompressionByCol) > 0
+				fields := columnStoreTypedColumnPartFields(prepCfg)
+				if len(fields) > 0 {
+					sortKey, sortErr := typedColumnPartPublicationSortKey(prepCfg, fields)
+					if sortErr != nil {
+						return columnCompactionScanSummary{}, sortErr
+					}
+					adapterOpts, optErr := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+					if optErr != nil {
+						return columnCompactionScanSummary{}, optErr
+					}
+					adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
+					targetCols, colErr := typedColumnAdapterColumnsForFieldsWithOptions(fields, adapterOpts)
+					if colErr != nil {
+						return columnCompactionScanSummary{}, colErr
+					}
+					wantCompressionByCol = make(map[string]typedcolumn.Compression, len(targetCols)+1)
+					for _, col := range targetCols {
+						wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
+					}
+					wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedColumnAdapterPrimaryIDDefinition(adapterOpts).Compression
+					if !isAutoTarget && adapterOpts.SectionCompressionSet && adapterOpts.SectionCompression == typedcolumn.CompressionNone {
+						wantSectionNone = true
+					}
+					checkCodec = len(wantCompressionByCol) > 0
+				}
 			}
 		}
 	}
@@ -2055,7 +2069,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 			readCache.operationLocal = c.nativeOperationLocalReads
 			readCacheOpen = true
 		}
-		return typedColumnPartNeedsCodecRecompress(&readCache, ref, wantCompressionByCol, isAutoTarget, wantAutoProfile)
+		return typedColumnPartNeedsCodecRecompress(&readCache, ref, wantCompressionByCol, isAutoTarget, wantAutoProfile, wantAutoAllowZSTD, wantSectionNone)
 	}
 
 	// Pass 2 over genRows: count sub-target parts and oversized parts needing
@@ -2160,7 +2174,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 	}, nil
 }
 
-func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef, wantByCol map[string]typedcolumn.Compression, isAutoTarget bool, wantAutoProfile string) (bool, error) {
+func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef, wantByCol map[string]typedcolumn.Compression, isAutoTarget bool, wantAutoProfile string, wantAutoAllowZSTD bool, wantSectionNone bool) (bool, error) {
 	if len(wantByCol) == 0 && !isAutoTarget {
 		return false, nil
 	}
@@ -2194,6 +2208,14 @@ func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache
 		return true, nil
 	}
 	for _, section := range image.Sections {
+		if isAutoTarget && !wantAutoAllowZSTD && section.Compression == typedcolumn.CompressionZSTD {
+			return true, nil
+		}
+		if !isAutoTarget && wantSectionNone &&
+			section.Kind != typedcolumn.ColumnPartImageSectionColumnData &&
+			section.Compression != typedcolumn.CompressionNone {
+			return true, nil
+		}
 		if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
 			continue
 		}
@@ -2203,7 +2225,12 @@ func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache
 		}
 		if isAutoTarget {
 			switch section.Compression {
-			case typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ, typedcolumn.CompressionZSTD:
+			case typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ:
+				continue
+			case typedcolumn.CompressionZSTD:
+				if !wantAutoAllowZSTD {
+					return true, nil
+				}
 				continue
 			default:
 				return true, nil

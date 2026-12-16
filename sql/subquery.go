@@ -3468,7 +3468,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if !changed {
 			return n, nil
 		}
-		return &ArrayExpr{Elements: elems}, nil
+		return &ArrayExpr{Elements: elems, explicit: n.explicit}, nil
 
 	case *SubscriptExpr:
 		t, err := ec.resolveSubqueriesInExpr(n.Target, outer, outerTbl)
@@ -4469,14 +4469,14 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				if n.Name == "ARRAY_TO_STRING" && len(n.Args) > 0 {
 					key := grpCanon[exprCanonicalKeyWith(n.Args[0], normGroupIdent)]
 					if i := slices.Index(grpKeyNames, key); i >= 0 {
-						cast, err := lowerArrayToStringCast(n.Args[0], func(e Expr) (*query.Expr, error) {
+						operand, err := lowerArrayToStringOperand(n.Args[0], src.lookupColumnType, func(e Expr) (*query.Expr, error) {
 							return lowerExprForMem(e, src, ec.params)
 						})
 						if err != nil {
 							return nil, err
 						}
-						if cast != nil {
-							grpExprs[i], err = compileLoweredMemExpr(cast, src, ec.params)
+						if operand != nil {
+							grpExprs[i], err = compileLoweredMemExpr(operand, src, ec.params)
 							if err != nil {
 								return nil, err
 							}
@@ -4578,7 +4578,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				}
 				elems[i] = re
 			}
-			return &ArrayExpr{Elements: elems}, nil
+			return &ArrayExpr{Elements: elems, explicit: n.explicit}, nil
 
 		case *SubscriptExpr:
 			t, err := rewriteAggExpr(n.Target, resolveAliases)
@@ -5526,7 +5526,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 				}
 				elems[i] = ne
 			}
-			return &ArrayExpr{Elements: elems}, nil
+			return &ArrayExpr{Elements: elems, explicit: x.explicit}, nil
 		case *SubscriptExpr:
 			t, err := walk(x.Target)
 			if err != nil {
@@ -5910,7 +5910,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		return query.Call("CASE", args...), nil
 	case *FuncExpr:
 		if n.Name == "ARRAY_TO_STRING" {
-			return lowerArrayToString(n, false, func(e Expr) (*query.Expr, error) {
+			return lowerArrayToString(n, false, tbl.lookupColumnType, func(e Expr) (*query.Expr, error) {
 				return lowerExprForMem(e, tbl, params)
 			})
 		}

@@ -2981,7 +2981,12 @@ func (p *parser) parsePrimary() (Expr, error) {
 
 func (p *parser) parseArrayLiteral() (*ArrayExpr, error) {
 	p.advance() // consume ARRAY
-	return p.parseBracketArrayLiteral()
+	array, err := p.parseBracketArrayLiteral()
+	if err != nil {
+		return nil, err
+	}
+	array.explicit = true
+	return array, nil
 }
 
 func (p *parser) parseBracketArrayLiteral() (*ArrayExpr, error) {

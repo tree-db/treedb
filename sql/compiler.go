@@ -1453,18 +1453,18 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			key, found := groupKeyNames[c.canonicalKey(fn.Args[0])]
 			groupKey = found
 			if found {
-				cast, err := lowerArrayToStringCast(fn.Args[0], func(e Expr) (*query.Expr, error) {
+				operand, err := lowerArrayToStringOperand(fn.Args[0], c.lookupColumnType, func(e Expr) (*query.Expr, error) {
 					return c.lowerExpr(e, false)
 				})
 				if err != nil {
 					return nil, err
 				}
-				if cast != nil {
-					*key.Expr = *cast
+				if operand != nil {
+					*key.Expr = *operand
 				}
 			}
 		}
-		return lowerArrayToString(fn, groupKey, func(e Expr) (*query.Expr, error) {
+		return lowerArrayToString(fn, groupKey, c.lookupColumnType, func(e Expr) (*query.Expr, error) {
 			return c.lowerExprWithGroup(e, inPostGroup, groupKeyNames)
 		})
 
@@ -1572,16 +1572,16 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 	}
 }
 
-func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lookup sqlColTypeLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
 	args := make([]*query.Expr, len(fn.Args))
 	start := 0
 	if len(args) != 0 && !firstArgIsGroupKey {
-		cast, err := lowerArrayToStringCast(fn.Args[0], lower)
+		operand, err := lowerArrayToStringOperand(fn.Args[0], lookup, lower)
 		if err != nil {
 			return nil, err
 		}
-		if cast != nil {
-			args[0] = cast
+		if operand != nil {
+			args[0] = operand
 			start = 1
 		}
 	}
@@ -1595,7 +1595,14 @@ func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lower func(Expr) 
 	return query.Call(fn.Name, args...), nil
 }
 
-func lowerArrayToStringCast(e Expr, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+func lowerArrayToStringOperand(e Expr, lookup sqlColTypeLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+	if array, ok := e.(*ArrayExpr); ok {
+		resolved, _, err := resolveArrayToStringConstructor(array, lookup)
+		if err != nil {
+			return nil, err
+		}
+		return lower(resolved)
+	}
 	cast, ok := e.(*CastExpr)
 	if !ok {
 		return nil, nil

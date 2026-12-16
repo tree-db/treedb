@@ -72,6 +72,18 @@ func TestPGWire_ArrayToString(t *testing.T) {
 	}
 	expectMsg(t, c, respReadyForQuery)
 
+	c.writeParse("arr_bool", `SELECT array_to_string($1::bool[], ',')`, nil)
+	c.writeBind("", "arr_bool", nil, [][]byte{[]byte("{bad}")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respError || parseErrorPayload(payload).Code != "22P02" {
+		t.Fatalf("invalid boolean text-array bind = %q %v %v", typ, payload, err)
+	}
+	expectMsg(t, c, respReadyForQuery)
+
 	// The binary encoding of an empty int4 array has no dimensions or NULLs.
 	binaryArray := make([]byte, 12)
 	binary.BigEndian.PutUint32(binaryArray[8:], OIDInt4)

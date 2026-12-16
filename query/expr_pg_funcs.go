@@ -103,17 +103,22 @@ func (ce *CompiledExpr) evalArrayToString(tuple []Value, meta RowMeta, arena *By
 		args[i] = v
 	}
 	array, delimiter, marker := args[0], args[1], args[2]
-	if array.IsNullOrMissing() || delimiter.IsNullOrMissing() {
+	if array.IsNullOrMissing() {
 		return NullValue(), nil
 	}
-	if array.Kind != KindArray || delimiter.Kind != KindString || (!marker.IsNullOrMissing() && marker.Kind != KindString) {
+	if array.Kind != KindArray || (!delimiter.IsNullOrMissing() && delimiter.Kind != KindString) ||
+		(!marker.IsNullOrMissing() && marker.Kind != KindString) {
 		return Value{}, pgCastErr("42883", "array_to_string requires an array and a text delimiter and null marker")
 	}
 	if err := validatePGArrayShape(array, "2202E"); err != nil {
 		return Value{}, err
 	}
+	if delimiter.IsNullOrMissing() {
+		return NullValue(), nil
+	}
 	var wrote bool
-	out, err := appendPGArrayText(nil, array.Elems, delimiter.Bytes, marker, &wrote)
+	var elementKind ValueKind
+	out, err := appendPGArrayText(nil, array.Elems, delimiter.Bytes, marker, &wrote, &elementKind)
 	if err != nil {
 		return Value{}, err
 	}
@@ -128,11 +133,11 @@ func (ce *CompiledExpr) evalArrayToString(tuple []Value, meta RowMeta, arena *By
 
 // PostgreSQL visits multidimensional arrays in row-major order, using one
 // delimiter stream across every dimension and skipping NULL by default.
-func appendPGArrayText(out []byte, elems []Value, delimiter []byte, marker Value, wrote *bool) ([]byte, error) {
+func appendPGArrayText(out []byte, elems []Value, delimiter []byte, marker Value, wrote *bool, elementKind *ValueKind) ([]byte, error) {
 	for _, elem := range elems {
 		if elem.Kind == KindArray {
 			var err error
-			out, err = appendPGArrayText(out, elem.Elems, delimiter, marker, wrote)
+			out, err = appendPGArrayText(out, elem.Elems, delimiter, marker, wrote, elementKind)
 			if err != nil {
 				return nil, err
 			}
@@ -143,6 +148,15 @@ func appendPGArrayText(out []byte, elems []Value, delimiter []byte, marker Value
 				continue
 			}
 			elem = marker
+		} else {
+			kind := elem.Kind
+			if kind == KindUint64 {
+				kind = KindInt64
+			}
+			if *elementKind != KindMissing && *elementKind != kind {
+				return nil, pgCastErr("42804", "array element types %s and %s cannot be matched", *elementKind, kind)
+			}
+			*elementKind = kind
 		}
 		sep := delimiter[:0]
 		if *wrote {

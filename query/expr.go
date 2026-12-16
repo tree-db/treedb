@@ -4444,7 +4444,7 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		case KindString:
 			b, ok := ParsePGBool(v.AsStringUnsafe())
 			if !ok {
-				return Value{}, fmt.Errorf("invalid input syntax for type boolean: %q", v.AsString())
+				return Value{}, pgBadInput("boolean", v)
 			}
 			return BoolValue(b), nil
 		default:

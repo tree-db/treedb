@@ -217,21 +217,12 @@ func BenchmarkPGWire_BSONInt64RowGuard(b *testing.B) {
 	if res := c.simpleQuery("CREATE TABLE bench (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)"); res.err != nil {
 		b.Fatal(res.err)
 	}
-	for start := int64(0); start < secondaryBenchRows; start += 2000 {
-		seedCopyBinary(b, c, "bench", start, 2000, 128, 128)
-		// The native test server disables background checkpoints. Bound
-		// pending data during setup without changing timed reads.
-		if (start+2000)%8000 == 0 {
-			if err := env.mgr.FlushAll(); err != nil {
-				b.Fatal(err)
-			}
-			if err := env.mgr.CheckpointStorage(); err != nil {
-				b.Fatal(err)
-			}
-		}
-	}
+	// Maintain the index during load, as in the document fixture.
 	if res := c.simpleQuery("CREATE INDEX bench_bucket_id ON bench (bucket, id)"); res.err != nil {
 		b.Fatal(res.err)
+	}
+	for start := int64(0); start < secondaryBenchRows; start += 2000 {
+		seedCopyBinary(b, c, "bench", start, 2000, 128, 128)
 	}
 	const sql = "SELECT id, bucket, payload FROM bench WHERE bucket = $1 AND id >= $2 AND id < $3 ORDER BY id"
 	for _, clients := range []int{1, 4} {

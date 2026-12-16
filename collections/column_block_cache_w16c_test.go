@@ -316,31 +316,54 @@ func TestColumnBlockCache_W16C_HighConcurrencyLargeDictAndGranuleEvictionAtCapac
 
 func TestColumnBlockCache_W16C_SkipDictMetadataEvictsColdestNotHotAdjacent(t *testing.T) {
 	// 16 MiB cache -> 16 shards. Fill shards with cold entries first, then admit
-	// hot dictionaries and attach runeLens (skipDict != nil). Eviction for
-	// runeLens must use global approx-LRU and evict cold entries rather than
-	// blindly draining the hot adjacent shard.
+	// hot dictionaries so remaining headroom is strictly below the next metadata
+	// charge, then attach runeLens + xxh3Hashes (skipDict != nil). Eviction for
+	// metadata must fire, attach metadata, evict cold entries, and keep all
+	// protected hot dictionaries resident rather than draining hot adjacent shards.
 	const maxBytes int64 = 16 << 20
 	cache := newColumnBlockCache(maxBytes)
 	defer cache.Close()
 
-	makeGranule64K := func() *columnBlockCachedGranule {
-		vals := make([]int64, 8192)
+	makeWideGranule := func(numInt64s int) *columnBlockCachedGranule {
+		vals := make([]int64, numInt64s)
 		vals[0] = int64(1) << 40
 		return newColumnBlockCachedInt64Granule(vals, nil, nil)
 	}
-	g64 := makeGranule64K()
+	g64 := makeWideGranule(8192) // ~64 KiB
+	g4 := makeWideGranule(512)   // ~4 KiB
 
-	// Fill ~12 MiB with cold granules across all 16 shards.
-	for i := 0; i < 192; i++ {
-		pk := i5BlockCachePartKey("/tmp/w16c_skip", "cold", uint32(1+i), 0)
-		cache.putGranule(pk, "cold_col", 0, g64)
+	const numHotDicts = 16
+	hotDictTemplate := makeW16CLargeFlatDict(2000, "東京")
+	hotTotalBytes := int64(numHotDicts) * hotDictTemplate.approxBytes
+	runeLensCharge := int64(hotDictTemplate.count()) * 4 // 8,000 B
+
+	// Pre-fill cold entries so that after inserting the 16 hot dicts, remaining
+	// headroom is strictly less than runeLensCharge (forcing real evictions on
+	// metadata attachment) while all cold entries are strictly older than all
+	// hot dicts.
+	coldTarget := maxBytes - hotTotalBytes - (runeLensCharge / 2)
+	var coldPKs []columnBlockPartKey
+	var coldID uint32 = 1
+	for cache.Stats().UsedBytes+g64.approxBytes <= coldTarget {
+		pk := i5BlockCachePartKey("/tmp/w16c_skip", "cold", coldID, 0)
+		coldID++
+		if !cache.putGranule(pk, "cold_col", 0, g64) {
+			t.Fatalf("put cold 64K granule %d failed", coldID)
+		}
+		coldPKs = append(coldPKs, pk)
+	}
+	for cache.Stats().UsedBytes+g4.approxBytes <= coldTarget {
+		pk := i5BlockCachePartKey("/tmp/w16c_skip", "cold", coldID, 0)
+		coldID++
+		if !cache.putGranule(pk, "cold_col", 0, g4) {
+			t.Fatalf("put cold 4K granule %d failed", coldID)
+		}
+		coldPKs = append(coldPKs, pk)
 	}
 
-	// Insert 16 hot non-ASCII dicts (~200 KiB each = ~3.2 MiB total) so cache is
-	// nearly full (~15.2 MiB / 16 MiB).
-	hotDictTemplate := makeW16CLargeFlatDict(2000, "東京")
-	hotPKs := make([]columnBlockPartKey, 16)
-	hotDicts := make([]*columnBlockCachedDict, 16)
+	// Insert 16 hot non-ASCII dicts with strictly newer lastAccess than cold granules.
+	hotPKs := make([]columnBlockPartKey, numHotDicts)
+	hotDicts := make([]*columnBlockCachedDict, numHotDicts)
 	for i := range hotPKs {
 		hotPKs[i] = i5BlockCachePartKey("/tmp/w16c_skip", "hot", uint32(1000+i), 0)
 		hotDicts[i] = newColumnBlockCachedDictFromFlatWithState(
@@ -352,14 +375,40 @@ func TestColumnBlockCache_W16C_SkipDictMetadataEvictsColdestNotHotAdjacent(t *te
 		}
 	}
 
-	// Attach XXH3 hashes (~16 KiB each) + runeLens (~8 KiB each) on all 16 hot
-	// dicts while cache is at capacity; all 16 hot dicts must stay resident
-	// because cold granules should be evicted first.
+	beforeStats := cache.Stats()
+	if headroom := maxBytes - beforeStats.UsedBytes; headroom >= runeLensCharge {
+		t.Fatalf("expected headroom (%d) < runeLensCharge (%d) before metadata attach", headroom, runeLensCharge)
+	}
+
+	// Attach runeLens (~8 KiB each) + XXH3 hashes (~16 KiB each) on all 16 hot
+	// dicts while headroom < single charge; evictions must fire, metadata must
+	// attach, cold entries must be evicted, and all 16 hot dicts must survive.
 	for i, pk := range hotPKs {
 		cp := cache.internPartKey(pk)
 		cid := cache.internCol("hot_str")
-		_ = cache.getOrBuildDictRuneLensCompact(cp, cid, hotDicts[i])
-		_ = cache.getOrBuildDictXXH3HashesCompact(cp, cid, hotDicts[i])
+		lens := cache.getOrBuildDictRuneLensCompact(cp, cid, hotDicts[i])
+		if len(lens) != hotDicts[i].count() || hotDicts[i].runeLens.Load() == nil {
+			t.Fatalf("hot dict %d: runeLens not attached on dict (len=%d)", i, len(lens))
+		}
+		hashes := cache.getOrBuildDictXXH3HashesCompact(cp, cid, hotDicts[i])
+		if len(hashes) != hotDicts[i].count() || hotDicts[i].xxh3Hashes.Load() == nil {
+			t.Fatalf("hot dict %d: xxh3Hashes not attached on dict (len=%d)", i, len(hashes))
+		}
+	}
+
+	afterStats := cache.Stats()
+	if afterStats.Evictions <= beforeStats.Evictions {
+		t.Fatalf("expected evictions during metadata attachment: before=%d after=%d", beforeStats.Evictions, afterStats.Evictions)
+	}
+
+	coldEvicted := 0
+	for _, pk := range coldPKs {
+		if _, ok := cache.getGranule(pk, "cold_col", 0); !ok {
+			coldEvicted++
+		}
+	}
+	if coldEvicted == 0 {
+		t.Fatalf("expected at least one cold entry to be evicted during metadata attachment")
 	}
 
 	survived := 0
@@ -372,6 +421,133 @@ func TestColumnBlockCache_W16C_SkipDictMetadataEvictsColdestNotHotAdjacent(t *te
 		t.Fatalf("expected all %d hot dicts to survive metadata attachment eviction, got %d", len(hotPKs), survived)
 	}
 	assertColumnBlockCacheInvariants(t, cache)
+}
+
+func TestColumnBlockCache_W16C_EvictColdBytesResumesPast64OversizedEntries(t *testing.T) {
+	makeWideGranule := func(numInt64s int) *columnBlockCachedGranule {
+		vals := make([]int64, numInt64s)
+		vals[0] = int64(1) << 40
+		return newColumnBlockCachedInt64Granule(vals, nil, nil)
+	}
+
+	t.Run("single_shard_over_64_oversized_then_fitting", func(t *testing.T) {
+		// 960 KiB cache -> 1 shard. Insert 80 older oversized granules (10 KiB each
+		// = ~800 KiB) followed by 1 newer fitting granule (4 KiB). Trim with a 6 KiB
+		// floor allowance must resume past the 64-entry per-pass skip cap, evict
+		// the 4 KiB granule, and leave all 80 oversized granules resident.
+		cache := newColumnBlockCache(960 << 10)
+		defer cache.Close()
+		if len(cache.shards) != 1 {
+			t.Fatalf("expected 1 shard, got %d", len(cache.shards))
+		}
+
+		gBig := makeWideGranule((10 << 10) / 8)
+		gSmall := makeWideGranule((4 << 10) / 8)
+
+		const numBig = 80
+		bigPKs := make([]columnBlockPartKey, numBig)
+		for i := 0; i < numBig; i++ {
+			bigPKs[i] = i5BlockCachePartKey("/tmp/w16c_resume1", "ns", uint32(1+i), 0)
+			if !cache.putGranule(bigPKs[i], "c", 0, gBig) {
+				t.Fatalf("put big %d failed", i)
+			}
+		}
+		smallPK := i5BlockCachePartKey("/tmp/w16c_resume1", "ns", 999, 0)
+		if !cache.putGranule(smallPK, "c", 0, gSmall) {
+			t.Fatalf("put small failed")
+		}
+
+		allowance := int64(6 << 10)
+		freed := cache.evictColdBytes(allowance, allowance)
+		if freed < gSmall.approxBytes || freed > allowance {
+			t.Fatalf("expected fitting ~4 KiB granule evicted within 6 KiB allowance, got freed=%d", freed)
+		}
+		if _, ok := cache.getGranule(smallPK, "c", 0); ok {
+			t.Fatalf("expected fitting newer granule to be evicted")
+		}
+		for i, pk := range bigPKs {
+			if _, ok := cache.getGranule(pk, "c", 0); !ok {
+				t.Fatalf("oversized granule %d was unexpectedly evicted across floor", i)
+			}
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
+
+	t.Run("multi_shard_over_64_oversized_in_same_shard_then_fitting", func(t *testing.T) {
+		// 4 MiB cache -> 4 shards. Route 80 older oversized granules (12 KiB each)
+		// and 1 newer fitting granule (4 KiB) into shard 0, plus newer oversized
+		// granules in shards 1..3. Trim with an 8 KiB allowance must carry scan
+		// progress across passes past the 64 oversized entries in shard 0 and free
+		// the 4 KiB granule without crossing the floor.
+		cache := newColumnBlockCache(4 << 20)
+		defer cache.Close()
+		if len(cache.shards) != 4 {
+			t.Fatalf("expected 4 shards, got %d", len(cache.shards))
+		}
+
+		gBig := makeWideGranule((12 << 10) / 8)
+		gSmall := makeWideGranule((4 << 10) / 8)
+		cid := cache.cols.intern("c")
+
+		findPartKeysForShard := func(targetShard, count int, startID uint32) ([]columnBlockPartKey, uint32) {
+			out := make([]columnBlockPartKey, 0, count)
+			id := startID
+			for len(out) < count {
+				pk := i5BlockCachePartKey("/tmp/w16c_resume4", "ns", id, 0)
+				id++
+				cp := cache.internPartKey(pk)
+				k := columnBlockCompactKey{part: cp, colID: cid, kind: columnBlockCacheKindGranule}
+				if cache.shardIndexCompactWithPartHash(hashColumnBlockPartPrefix(cp), k) == targetShard {
+					out = append(out, pk)
+				}
+			}
+			return out, id
+		}
+
+		const numBig = 80
+		bigPKs, nextID := findPartKeysForShard(0, numBig, 1)
+		for i, pk := range bigPKs {
+			if !cache.putGranule(pk, "c", 0, gBig) {
+				t.Fatalf("put big shard0 %d failed", i)
+			}
+		}
+		smallList, nextID := findPartKeysForShard(0, 1, nextID)
+		smallPK := smallList[0]
+		if !cache.putGranule(smallPK, "c", 0, gSmall) {
+			t.Fatalf("put small shard0 failed")
+		}
+		var otherBigPKs []columnBlockPartKey
+		for s := 1; s < 4; s++ {
+			pks, nid := findPartKeysForShard(s, 2, nextID)
+			nextID = nid
+			for _, pk := range pks {
+				if !cache.putGranule(pk, "c", 0, gBig) {
+					t.Fatalf("put big shard %d failed", s)
+				}
+				otherBigPKs = append(otherBigPKs, pk)
+			}
+		}
+
+		allowance := int64(8 << 10)
+		freed := cache.evictColdBytes(allowance, allowance)
+		if freed < gSmall.approxBytes || freed > allowance {
+			t.Fatalf("expected fitting ~4 KiB granule evicted within 8 KiB allowance, got freed=%d", freed)
+		}
+		if _, ok := cache.getGranule(smallPK, "c", 0); ok {
+			t.Fatalf("expected fitting newer granule in shard 0 to be evicted")
+		}
+		for i, pk := range bigPKs {
+			if _, ok := cache.getGranule(pk, "c", 0); !ok {
+				t.Fatalf("shard 0 oversized granule %d was unexpectedly evicted", i)
+			}
+		}
+		for i, pk := range otherBigPKs {
+			if _, ok := cache.getGranule(pk, "c", 0); !ok {
+				t.Fatalf("other-shard oversized granule %d was unexpectedly evicted", i)
+			}
+		}
+		assertColumnBlockCacheInvariants(t, cache)
+	})
 }
 
 func BenchmarkW16C_ColdDictValidationAndCacheAdmit(b *testing.B) {

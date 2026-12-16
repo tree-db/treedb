@@ -3883,9 +3883,16 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 	n := len(c.shards)
 	var totalFreed int64
 	var tails [64]uint64
+	var resumeIdx [64]int32
+	var resumeKey [64]columnBlockCompactKey
+	var resumeAccess [64]uint64
+	for i := range resumeIdx {
+		resumeIdx[i] = columnBlockCacheNoIdx
+	}
 	var minWatermark uint64
 	unbounded := false
 	const maxPasses = 64
+	const maxOversizedSkipsPerShard = 64
 	for pass := 0; pass < maxPasses && totalFreed < targetBytes; pass++ {
 		if c.closed.Load() {
 			break
@@ -3896,52 +3903,84 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 		} else {
 			nonEmpty := 0
 			for i := 0; i < n && i < len(tails); i++ {
-				if ta := c.shards[i].tailAccess.Load(); ta > 0 {
-					tails[nonEmpty] = ta
-					nonEmpty++
+				ta := c.shards[i].tailAccess.Load()
+				if ta == 0 {
+					continue
 				}
+				if resumeIdx[i] != columnBlockCacheNoIdx {
+					ta = resumeAccess[i]
+				}
+				tails[nonEmpty] = ta
+				nonEmpty++
 			}
 			if nonEmpty == 0 {
 				break
 			}
-			// Insertion sort the <=64 non-empty tail timestamps on the stack (0 allocs).
-			for i := 1; i < nonEmpty; i++ {
-				v := tails[i]
-				j := i - 1
-				for j >= 0 && tails[j] > v {
-					tails[j+1] = tails[j]
-					j--
+			if nonEmpty == 1 {
+				// Single non-empty shard is already strictly ordered coldest-to-hottest;
+				// scan directly without wasting passes advancing watermark 1 entry at a time.
+				watermark = ^uint64(0)
+			} else {
+				// Insertion sort the <=64 non-empty tail timestamps on the stack (0 allocs).
+				for i := 1; i < nonEmpty; i++ {
+					v := tails[i]
+					j := i - 1
+					for j >= 0 && tails[j] > v {
+						tails[j+1] = tails[j]
+						j--
+					}
+					tails[j+1] = v
 				}
-				tails[j+1] = v
-			}
-			// Use the median tail timestamp as the watermark so at least half of
-			// non-empty shards can shed cold entries in one lock hold without
-			// touching newer working-set entries.
-			watermark = tails[nonEmpty/2]
-			if watermark < minWatermark {
-				watermark = minWatermark
+				// Use the median tail timestamp as the watermark so at least half of
+				// non-empty shards can shed cold entries in one lock hold without
+				// touching newer working-set entries.
+				watermark = tails[nonEmpty/2]
+				if watermark < minWatermark {
+					watermark = minWatermark
+				}
 			}
 		}
 
 		var passFreed int64
 		var nextHigherAccess uint64
+		shardPaused := false
 		for i := 0; i < n && totalFreed < targetBytes; i++ {
 			ta := c.shards[i].tailAccess.Load()
-			if ta == 0 || ta > watermark {
-				if ta > watermark && (nextHigherAccess == 0 || ta < nextHigherAccess) {
-					nextHigherAccess = ta
+			if ta == 0 {
+				if i < len(resumeIdx) {
+					resumeIdx[i] = columnBlockCacheNoIdx
+				}
+				continue
+			}
+			effectiveTA := ta
+			if i < len(resumeIdx) && resumeIdx[i] != columnBlockCacheNoIdx {
+				effectiveTA = resumeAccess[i]
+			}
+			if effectiveTA > watermark {
+				if nextHigherAccess == 0 || effectiveTA < nextHigherAccess {
+					nextHigherAccess = effectiveTA
 				}
 				continue
 			}
 			remaining := targetBytes - totalFreed
 			shard := &c.shards[i]
 			shard.mu.Lock()
+			victimIdx := shard.tail
+			if i < len(resumeIdx) && resumeIdx[i] != columnBlockCacheNoIdx {
+				ri := resumeIdx[i]
+				if ri >= 0 && int(ri) < len(shard.slots) &&
+					shard.slots[ri].inUse &&
+					shard.slots[ri].key == resumeKey[i] &&
+					shard.slots[ri].lastAccess == resumeAccess[i] {
+					victimIdx = ri
+				}
+				resumeIdx[i] = columnBlockCacheNoIdx
+			}
 			var shardFreed int64
 			var shardEvicts uint64
 			var shardDictEvicts int32
 			oversizedSkips := 0
-			const maxOversizedSkipsPerShard = 64
-			for victimIdx := shard.tail; victimIdx != columnBlockCacheNoIdx && shardFreed < remaining; {
+			for victimIdx != columnBlockCacheNoIdx && shardFreed < remaining {
 				va := shard.slots[victimIdx].lastAccess
 				if va > watermark {
 					if nextHigherAccess == 0 || va < nextHigherAccess {
@@ -3954,6 +3993,12 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 				if maxFreed > 0 && totalFreed+shardFreed+victimBytes > maxFreed {
 					oversizedSkips++
 					if oversizedSkips >= maxOversizedSkipsPerShard {
+						if prev != columnBlockCacheNoIdx && i < len(resumeIdx) {
+							resumeIdx[i] = prev
+							resumeKey[i] = shard.slots[prev].key
+							resumeAccess[i] = shard.slots[prev].lastAccess
+							shardPaused = true
+						}
 						break
 					}
 					victimIdx = prev
@@ -3987,6 +4032,9 @@ func (c *columnBlockCache) evictColdBytes(targetBytes, maxFreed int64) int64 {
 			}
 		}
 		if passFreed == 0 {
+			if shardPaused {
+				continue
+			}
 			if unbounded {
 				break
 			}

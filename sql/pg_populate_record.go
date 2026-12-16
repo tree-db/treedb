@@ -32,12 +32,17 @@ func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFu
 	if !ok {
 		return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", name)
 	}
-	relation := base.relationType
-	if relation == "" {
-		relation = strings.ToLower(base.TargetType)
+	target := base.populateTarget
+	if target == nil {
+		target = &populateCastTarget{name: strings.ToLower(base.TargetType)}
 	}
-	if _, err := normalizeCastTargetType(base.TargetType); err == nil {
+	_, scalarErr := normalizeCastTargetType(base.TargetType)
+	if scalarErr == nil && ((!target.quoted && target.schema == "") || target.schema == "pg_catalog") {
 		return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", name)
+	}
+	relation := target.name
+	if target.schema != "" && target.schema != "public" {
+		relation = target.schema + "." + relation
 	}
 	if mgr == nil {
 		return nil, pgTableFuncErr("42704", "type %q does not exist", relation)
@@ -49,10 +54,19 @@ func resolvePopulateRecordSchema(mgr *collections.CollectionManager, tf *TableFu
 		} else if exists {
 			return nil, pgTableFuncErr("42804", "first argument of %s must be a table row type", name)
 		}
+		if target.schema == "" && scalarErr == nil && target.name == strings.ToLower(target.name) {
+			return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", name)
+		}
 		return nil, pgTableFuncErr("42704", "type %q does not exist", relation)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if target.modifiers {
+		return nil, pgTableFuncErr("42601", "type modifier is not allowed for type %q", relation)
+	}
+	if target.array {
+		return nil, pgTableFuncErr("42804", "first argument of %s must be a named composite type", name)
 	}
 	schema := col.Meta().Options.RowSchema
 	if schema == nil {

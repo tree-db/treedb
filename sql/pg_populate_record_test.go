@@ -22,6 +22,7 @@ func TestPGPopulateRecord(t *testing.T) {
 		`CREATE TABLE populate_src (id BIGINT PRIMARY KEY, doc JSONB)`,
 		`CREATE TABLE populate_empty (id BIGINT PRIMARY KEY, doc JSONB)`,
 		`CREATE TABLE "MixedShape" ("TextField" TEXT)`,
+		`CREATE TABLE "int" (id BIGINT PRIMARY KEY)`,
 		`INSERT INTO populate_src VALUES (1, '{"n":7}'), (2, '[{"n":8},{}]'), (3, NULL)`,
 	} {
 		if _, err := db.Exec(statement); err != nil {
@@ -40,6 +41,8 @@ func TestPGPopulateRecord(t *testing.T) {
 		{`SELECT * FROM jsonb_populate_recordset(NULL::populate_shape, '[]')`, nil},
 		{`SELECT r.label, r.i, r.j, r.ord FROM json_populate_recordset(ROW(3, 8, 'base')::populate_shape, '[{"n":4},{"n":null,"label":"new"},{}]') WITH ORDINALITY AS r(i,j,label,ord)`, []string{"base", "3", "4", "1", "new", "3", "<NULL>", "2", "base", "3", "8", "3"}},
 		{`SELECT "TextField" FROM json_populate_record(CAST(NULL AS "MixedShape"), '{"textField":"wrong","TextField":"ok"}')`, []string{"ok"}},
+		{`SELECT id FROM json_populate_record(NULL::"int", '{"id":17}')`, []string{"17"}},
+		{`SELECT id FROM json_populate_record(NULL::public.int, '{"id":19}')`, []string{"19"}},
 		{`SELECT s.id, r.id, r.n FROM populate_src s CROSS JOIN LATERAL jsonb_populate_record(ROW(s.id, 8, NULL)::populate_shape, '{}') r ORDER BY s.id`, []string{"1", "1", "8", "2", "2", "8", "3", "3", "8"}},
 		{`SELECT s.id, r.n FROM populate_src s LEFT JOIN LATERAL jsonb_populate_recordset(NULL::populate_shape, CASE WHEN s.id = 2 THEN s.doc END) r ON true ORDER BY s.id, r.n`, []string{"1", "<NULL>", "2", "8", "2", "<NULL>", "3", "<NULL>"}},
 		{`SELECT p.* FROM populate_empty e CROSS JOIN LATERAL json_populate_record(NULL::populate_shape, e.doc) AS p`, nil},
@@ -56,6 +59,10 @@ func TestPGPopulateRecord(t *testing.T) {
 		{`SELECT * FROM jsonb_populate_record(NULL::populate_shape, '{"n":"no"}')`, "22P02"},
 		{`SELECT * FROM jsonb_populate_record(NULL::populate_shape, '{"n":2147483648}')`, "22003"},
 		{`SELECT * FROM json_populate_record(NULL::missing_type, '{}')`, "42704"},
+		{`SELECT * FROM json_populate_record(NULL::missing_type[], '{}')`, "42704"},
+		{`SELECT * FROM json_populate_record(NULL::missing_type(4), '{}')`, "42704"},
+		{`SELECT * FROM json_populate_record(NULL::populate_shape[], '{}')`, "42804"},
+		{`SELECT * FROM json_populate_record(NULL::populate_shape(4), '{}')`, "42601"},
 		{`SELECT * FROM jsonb_populate_record(NULL, '{}')`, "42804"},
 		{`SELECT * FROM jsonb_populate_record(7::int, '{}')`, "42804"},
 		{`SELECT * FROM jsonb_populate_record(ROW(1,2)::populate_shape, '{}')`, "42846"},

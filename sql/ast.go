@@ -650,11 +650,18 @@ type CastExpr struct {
 	Expr       Expr
 	TargetType string // normalized uppercase
 
-	// relationType is the case-sensitive target spelling for a populate-record base.
-	relationType string
+	populateTarget *populateCastTarget
 }
 
 func (*CastExpr) exprNode() {}
+
+type populateCastTarget struct {
+	name      string
+	schema    string
+	quoted    bool
+	modifiers bool
+	array     bool
+}
 
 // ArrayExpr represents a PostgreSQL ARRAY[e1, e2, ...] constructor literal.
 type ArrayExpr struct {

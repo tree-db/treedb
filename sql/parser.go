@@ -3462,12 +3462,11 @@ func (p *parser) parseCast() (Expr, error) {
 }
 
 func (p *parser) parseCastTarget(expr Expr) (*CastExpr, error) {
-	var relationName *string
 	cast := &CastExpr{Expr: expr}
 	if p.populateBase {
-		relationName = &cast.relationType
+		cast.populateTarget = &populateCastTarget{}
 	}
-	typeName, err := p.parseCastTypeNameWithRelation(relationName)
+	typeName, err := p.parseCastTypeNameWithRelation(cast.populateTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -3675,14 +3674,15 @@ func (p *parser) parseCastTypeName() (string, error) {
 	return p.parseCastTypeNameWithRelation(nil)
 }
 
-func (p *parser) parseCastTypeNameWithRelation(relationName *string) (string, error) {
+func (p *parser) parseCastTypeNameWithRelation(target *populateCastTarget) (string, error) {
 	quoted := p.cur.Kind == TokQuotedIdent
 	name, err := p.expectIdent()
 	if err != nil {
 		return "", err
 	}
-	if relationName != nil {
-		*relationName = populateTypeIdentifier(name, quoted)
+	if target != nil {
+		target.name = populateTypeIdentifier(name, quoted)
+		target.quoted = quoted
 	}
 	// Allow optional schema prefix such as pg_catalog.int4 or myschema.my_enum.
 	if p.cur.Kind == TokDot {
@@ -3692,13 +3692,10 @@ func (p *parser) parseCastTypeNameWithRelation(relationName *string) (string, er
 		if err != nil {
 			return "", err
 		}
-		if relationName != nil {
-			part := populateTypeIdentifier(second, secondQuoted)
-			if *relationName == "public" {
-				*relationName = part
-			} else {
-				*relationName += "." + part
-			}
+		if target != nil {
+			target.schema = target.name
+			target.name = populateTypeIdentifier(second, secondQuoted)
+			target.quoted = secondQuoted
 		}
 		if strings.EqualFold(name, "pg_catalog") || strings.EqualFold(name, "public") {
 			name = second
@@ -3735,6 +3732,9 @@ func (p *parser) parseCastTypeNameWithRelation(relationName *string) (string, er
 			return "", err
 		}
 		upper += mods
+		if target != nil {
+			target.modifiers = true
+		}
 	}
 
 	// TIME / TIMESTAMP [WITH | WITHOUT] TIME ZONE
@@ -3782,6 +3782,9 @@ func (p *parser) parseCastTypeNameWithRelation(relationName *string) (string, er
 			return "", err
 		}
 		upper += "[]"
+		if target != nil {
+			target.array = true
+		}
 	}
 
 	return upper, nil

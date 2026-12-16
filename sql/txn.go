@@ -2991,6 +2991,11 @@ func (c *sqlConn) execExtendedSelectInTx(
 	sel *SelectStmt,
 	params []ParamValue,
 ) (driver.Rows, error) {
+	// The materialized executor has no row-locking path. Never silently
+	// discard locks when routing catalog expressions away from tx.Scan.
+	if sel.Locking != nil && sel.Locking.Mode != RowLockNone && (!sel.Explain || (sel.ExplainOpts != nil && sel.ExplainOpts.Analyze)) {
+		return nil, schemaErr("0A000", "row locking is unsupported for extended transactional SELECT")
+	}
 	if sel.Explain {
 		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
 			return nil, err

@@ -643,6 +643,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
+		SQLIntegerBits:   sqlIntegerBits(colDef.TypeName),
 		GeneratedExpr:    colDef.GeneratedExpr,
 	}
 	newSchema := &collections.RowSchema{
@@ -1335,7 +1336,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				_ = tx.Abort()
 				return eErr
 			}
-			if exists {
+			if exists && st.Name != reservedViewsCollection {
 				cleanupRolledBackSerialSequences(mgr, tx)
 				_ = tx.Abort()
 				return fmt.Errorf("treedb/sql: table %q already exists", st.Name)
@@ -1435,14 +1436,18 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			runUndo()
 			return cErr
 		}
-		if existed {
+		if existed && st.Name != reservedViewsCollection {
 			runUndo()
 			return fmt.Errorf("treedb/sql: table %q already exists", st.Name)
 		}
 		tblName := st.Name
-		undoFns = append(undoFns, func() {
-			_, _ = mgr.DropCollection(tblName)
-		})
+		// A second transaction can adopt this shared container immediately.
+		// Rollback discards only our staged view rows, never another writer's.
+		if tblName != reservedViewsCollection {
+			undoFns = append(undoFns, func() {
+				_, _ = mgr.DropCollection(tblName)
+			})
+		}
 		if tempTables[tblName] {
 			token := nextTempOwnerSeq.Add(1)
 			key := makeTableLockKey(mgr, tblName)

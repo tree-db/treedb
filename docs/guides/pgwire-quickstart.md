@@ -195,8 +195,13 @@ The initial formatter supports simple projections, constants, a stored
 table with declared columns for `*`, and simple comparison filters.
 Pretty mode omits the outer parentheses around a comparison. Formatting
 uses the saved search path and respects quoted names containing dots.
-New views bind a plain declared table's star projection at creation, so
-adding columns later does not expand the stored projection. TreeDB view
+New simple views retain the resolved source key, including explicit
+`public` references under a nondefault search path. A declared table's
+star projection is fixed at creation for reads and updatable view writes.
+An unmatched wildcard qualifier raises 42P01. New row schemas retain
+declared smallint and integer widths for catalog metadata. Older schemas
+fall back to their physical type. Transactional queries that require
+the extended executor reject row locking with 0A000. TreeDB view
 execution and catalog metadata also include the implicit `_id` column.
 The formatter lists only declared columns for a star. Comparison
 operands keep NULL and quoted constants untyped so the other operand

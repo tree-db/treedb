@@ -1370,7 +1370,7 @@ func (r *searchPathResolver) resolveSelect(sel *SelectStmt, outerCTEs map[string
 
 func (r *searchPathResolver) resolveTableRef(ref TableRef, ctes map[string]bool) (TableRef, bool) {
 	ch := false
-	if ref.Name != "" && !ctes[strings.ToLower(ref.Name)] {
+	if ref.Name != "" && ref.quotedSchema == "" && !ctes[strings.ToLower(ref.Name)] {
 		if n := r.rel(ref.Name); n != ref.Name {
 			ref.Name, ch = n, true
 		}

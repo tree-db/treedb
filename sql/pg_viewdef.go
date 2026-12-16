@@ -109,7 +109,11 @@ func (c *sqlConn) writeViewInTx(ctx context.Context, create *CreateViewStmt, dro
 	}
 	if !exists {
 		if err := tx.StageCreateCollection(collections.CollectionMeta{Name: reservedViewsCollection, Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON}}); err != nil {
-			return nil, err
+			// A concurrent CREATE VIEW may have initialized the shared catalog
+			// since the existence check. Only adopt a compatible container.
+			if meta, checkErr := tx.Meta(reservedViewsCollection); checkErr != nil || meta.Options.DocumentFormat != collections.DocumentFormatJSON {
+				return nil, err
+			}
 		}
 	}
 	id := []byte(name)
@@ -450,6 +454,32 @@ func viewExpr(e Expr, source string) (string, error) {
 	return "", schemaErr("0A000", "unsupported pg_get_viewdef expression %T", e)
 }
 
+func viewSourceMeta(ctx context.Context, mgr *collections.CollectionManager, name string) (collections.CollectionMeta, error) {
+	if tx := viewTx(ctx, mgr); tx != nil {
+		return tx.Meta(name)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	return col.Meta(), nil
+}
+
+func validateViewStars(sel *SelectStmt) error {
+	if sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || sel.From.Name == "" {
+		return nil
+	}
+	for _, it := range sel.Select {
+		if it.Star && it.Expr != nil {
+			q, ok := starQualifier(it)
+			if !ok || !sourceMatchesStarQualifier(q, sel.From.Alias, sel.From.Name) {
+				return schemaErr("42P01", "missing FROM-clause entry for table %q", q)
+			}
+		}
+	}
+	return nil
+}
+
 func renderView(ctx context.Context, mgr *collections.CollectionManager, path []string, s *SelectStmt, pretty bool) (string, error) {
 	schema, source := splitCatalogRelationName(s.From.Name)
 	if s.From.quotedRelation != "" {
@@ -468,17 +498,7 @@ func renderView(ctx context.Context, mgr *collections.CollectionManager, path []
 		if item.Star {
 			// Only declared columns belong in the SQL projection. pg_attribute
 			// also exposes an implicit document key on some tables.
-			var meta collections.CollectionMeta
-			var err error
-			if tx := viewTx(ctx, mgr); tx != nil {
-				meta, err = tx.Meta(s.From.Name)
-			} else {
-				var col *collections.Collection
-				col, err = mgr.OpenCollection(s.From.Name)
-				if err == nil {
-					meta = col.Meta()
-				}
-			}
+			meta, err := viewSourceMeta(ctx, mgr, s.From.Name)
 			if errors.Is(err, collections.ErrCollectionNotFound) {
 				return "", schemaErr("0A000", "view star requires a stored table")
 			}
@@ -558,35 +578,30 @@ func encodeViewRecord(ctx context.Context, mgr *collections.CollectionManager, s
 		}
 		rec.OID = 0x50000000 + int64(binary.BigEndian.Uint32(buf[:])%0x30000000)
 	}
-	// Bind a plain table star once. Other view shapes retain the existing
+	// Bind a simple source and its declared star once. Other shapes retain the
 	// unsupported or late-bound execution path.
 	parsed, err := Parse(stmt.QuerySQL)
 	if err != nil {
 		return nil, err
 	}
 	if sel, ok := parsed.(*SelectStmt); ok && sel.From.Name != "" && sel.Join == nil && len(sel.ExtraJoins) == 0 && sel.Unnest == nil && len(sel.From.ColumnAliases) == 0 && len(sel.With) == 0 && sel.setOp == nil {
+		if err := validateViewStars(sel); err != nil {
+			return nil, err
+		}
+		name := sel.From.Name
+		if sel.From.quotedSchema == "" && len(stmt.SearchPath) > 0 {
+			if resolved, ok, err := visibleViewRelation(ctx, mgr, stmt.SearchPath, name); err != nil {
+				return nil, err
+			} else if ok {
+				name = resolved
+			}
+		}
+		rec.BoundSource = name
 		for _, item := range sel.Select {
 			if !item.Star {
 				continue
 			}
-			name := sel.From.Name
-			if len(stmt.SearchPath) > 0 && !strings.Contains(name, ".") {
-				if resolved, ok, err := visibleViewRelation(ctx, mgr, stmt.SearchPath, name); err != nil {
-					return nil, err
-				} else if ok {
-					name = resolved
-				}
-			}
-			var meta collections.CollectionMeta
-			if tx := viewTx(ctx, mgr); tx != nil {
-				meta, err = tx.Meta(name)
-			} else {
-				var col *collections.Collection
-				col, err = mgr.OpenCollection(name)
-				if err == nil {
-					meta = col.Meta()
-				}
-			}
+			meta, err := viewSourceMeta(ctx, mgr, name)
 			if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
 				return nil, err
 			}

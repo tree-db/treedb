@@ -254,6 +254,16 @@ type mappedSQLColumnType struct {
 	arrayElemType string
 }
 
+func sqlIntegerBits(typeName string) uint8 {
+	switch strings.ToUpper(strings.TrimSpace(typeName)) {
+	case "INT2", "SMALLINT", "SMALLSERIAL", "SERIAL2":
+		return 16
+	case "INT", "INTEGER", "INT4", "SERIAL", "SERIAL4":
+		return 32
+	}
+	return 0
+}
+
 func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 	if base, isArray := parseArrayColumnTypeName(col.TypeName); isArray {
 		elemType, ok := normalizeArrayElementType(base)
@@ -1000,6 +1010,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 					PrimaryKey:       col.PrimaryKey,
 					AutoIncrement:    col.AutoIncrement,
 					ArrayElementType: mappedCols[i].arrayElemType,
+					SQLIntegerBits:   sqlIntegerBits(col.TypeName),
 					GeneratedExpr:    col.GeneratedExpr,
 				}
 			}
@@ -4853,6 +4864,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
+		SQLIntegerBits:   sqlIntegerBits(colDef.TypeName),
 		GeneratedExpr:    colDef.GeneratedExpr,
 	}
 	var domainBackfillRV collections.RowValue
@@ -5269,6 +5281,7 @@ func queryValueToRowValue(v query.Value, typ collections.RowColumnType) (collect
 }
 
 type persistedViewRecord struct {
+	BoundSource string   `json:"bound_source,omitempty"`
 	OID         int64    `json:"oid,omitempty"`
 	StarColumns []string `json:"star_columns,omitempty"`
 	Name        string   `json:"name"`
@@ -5355,6 +5368,14 @@ func lookupBoundView(ctx context.Context, mgr *collections.CollectionManager, na
 			return nil, false, rerr
 		}
 		sel = resolved
+	}
+	if rec.BoundSource != "" {
+		bound := *sel
+		bound.From.Name = rec.BoundSource
+		sel = &bound
+	}
+	if err := validateViewStars(sel); err != nil {
+		return nil, false, err
 	}
 	if len(rec.StarColumns) > 0 {
 		var items []SelectItem

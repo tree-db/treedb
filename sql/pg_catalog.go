@@ -540,6 +540,14 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 		out := make([]catalogColumnInfo, 0, len(meta.Options.RowSchema.Columns))
 		for _, sc := range meta.Options.RowSchema.Columns {
 			oid, typlen, dataType, udtName := rowColDefToCatalogMeta(sc)
+			if sc.Type == collections.RowColInt64 {
+				switch sc.SQLIntegerBits {
+				case 16:
+					oid, typlen, dataType, udtName = 21, 2, "smallint", "int2"
+				case 32:
+					oid, typlen, dataType, udtName = 23, 4, "integer", "int4"
+				}
+			}
 			out = append(out, catalogColumnInfo{
 				name:     sc.Name,
 				oid:      oid,
@@ -687,11 +695,14 @@ func catalogColumnsForRelation(ec *extendedExecCtx, relName string, useExtendedS
 		return nil, nil
 	}
 	if ec != nil && ec.mgr != nil {
-		if col, err := ec.mgr.OpenCollection(relName); err == nil {
-			meta := col.Meta()
+		if meta, err := viewSourceMeta(ec.ctx, ec.mgr, relName); err == nil {
 			hasExplicitSchema := (meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0) ||
 				meta.Options.DeclaredColumns != nil
 			if !hasExplicitSchema && useExtendedSchemaless {
+				col, openErr := ec.mgr.OpenCollection(relName)
+				if openErr != nil {
+					return nil, openErr
+				}
 				tbl, lErr := ec.loadCollectionToMemTable(col, col.Name(), "")
 				if lErr != nil {
 					return nil, lErr
@@ -729,6 +740,8 @@ func catalogColumnsForRelation(ec *extendedExecCtx, relName string, useExtendedS
 				return out, nil
 			}
 			return cols, nil
+		} else if !errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, err
 		}
 		cols, vErr := catalogColumnsForView(ec, relName, visitedViews)
 		if vErr != nil {

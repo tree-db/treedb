@@ -309,3 +309,100 @@ func TestPGWireViewDefinitionQuotedSource(t *testing.T) {
 	mustScalarEq(t, c, "SELECT pg_get_viewdef('w')", " SELECT id\n   FROM \"a.b\"\n  WHERE (id = NULL);")
 	mustExecErrCode(t, c, "SELECT pg_get_viewdef('v','bogus')", "22P02", 'I')
 }
+
+func TestPGWireViewDefinitionStagedTypes(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	check := func(name, field, oid, typ string) {
+		t.Helper()
+		mustScalarEq(t, c, "SELECT a.atttypid FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE c.relname='"+name+"' AND a.attname='"+field+"'", oid)
+		mustScalarEq(t, c, "SELECT data_type FROM information_schema.columns WHERE table_name='"+name+"' AND column_name='"+field+"'", typ)
+	}
+	mustExecOK(t, c, "BEGIN", 'T')
+	mustExecOK(t, c, "CREATE TABLE src(id integer PRIMARY KEY)", 'T')
+	mustExecOK(t, c, "CREATE VIEW v AS SELECT id FROM src", 'T')
+	check("v", "id", "23", "integer")
+	mustExecOK(t, c, "COMMIT", 'I')
+	check("v", "id", "23", "integer")
+	mustExecOK(t, c, "BEGIN", 'T')
+	mustExecOK(t, c, "ALTER TABLE src ADD COLUMN extra bigint", 'T')
+	mustExecOK(t, c, "CREATE VIEW altered AS SELECT extra FROM src", 'T')
+	check("altered", "extra", "20", "bigint")
+	mustExecOK(t, c, "ROLLBACK", 'I')
+	mustScalarEq(t, c, "SELECT count(*) FROM information_schema.columns WHERE table_name='altered'", "0")
+	check("v", "id", "23", "integer")
+}
+
+func TestPGWireViewDefinitionBinding(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	for _, sql := range []string{
+		"CREATE TABLE src(id integer PRIMARY KEY)",
+		"INSERT INTO src VALUES (11)",
+		"CREATE VIEW v AS SELECT * FROM src",
+		"CREATE VIEW nested AS SELECT * FROM v",
+		"ALTER TABLE src ADD COLUMN label text",
+	} {
+		mustExecOK(t, c, sql, 'I')
+	}
+	t.Run("locking", func(t *testing.T) {
+		mustExecOK(t, c, "BEGIN", 'T')
+		defer mustExecOK(t, c, "ROLLBACK", 'I')
+		mustExecErrCode(t, c, "SELECT pg_get_viewdef('v') FROM src FOR UPDATE", "0A000", 'E')
+	})
+	t.Run("wildcard", func(t *testing.T) {
+		mustExecErrCode(t, c, "CREATE VIEW bad AS SELECT typo.* FROM src", "42P01", 'I')
+		mustExecErrCode(t, c, "CREATE VIEW bad AS SELECT src.* FROM src AS s", "42P01", 'I')
+		mustExecOK(t, c, "CREATE VIEW good AS SELECT s.* FROM src AS s", 'I')
+	})
+	for _, v := range []string{"v", "nested"} {
+		t.Run(v, func(t *testing.T) {
+			mustExecErrCode(t, c, "UPDATE "+v+" SET label='changed'", "55000", 'I')
+			mustExecErrCode(t, c, "INSERT INTO "+v+"(id,label) VALUES (21,'new')", "55000", 'I')
+			mustScalarEq(t, c, "SELECT count(*) FROM src", "1")
+			mustScalarEq(t, c, "SELECT label FROM src WHERE id=11", "<NULL>")
+		})
+	}
+	t.Run("public", func(t *testing.T) {
+		mustExecOK(t, c, "CREATE SCHEMA ten", 'I')
+		mustExecOK(t, c, "SET search_path TO ten,public", 'I')
+		mustExecOK(t, c, "CREATE VIEW early AS SELECT id FROM src", 'I')
+		mustExecOK(t, c, "CREATE TABLE ten.src(other integer PRIMARY KEY)", 'I')
+		mustScalarEq(t, c, "SELECT id FROM early", "11")
+		mustExecOK(t, c, "CREATE VIEW explicit_src AS SELECT * FROM public.src", 'I')
+		mustScalarEq(t, c, "SELECT pg_get_viewdef('explicit_src')", " SELECT id,\n    label\n   FROM public.src;")
+		mustScalarEq(t, c, "SELECT id FROM explicit_src", "11")
+		mustExecOK(t, c, "INSERT INTO explicit_src(id) VALUES (12)", 'I')
+		mustExecOK(t, c, "SET search_path TO public", 'I')
+		mustScalarEq(t, c, "SELECT count(*) FROM src", "2")
+		mustExecOK(t, c, "INSERT INTO nested VALUES (13)", 'I')
+		mustScalarEq(t, c, "SELECT id FROM src WHERE id=13", "13")
+	})
+}
+
+func TestPGWireViewDefinitionConcurrentBootstrap(t *testing.T) {
+	for _, name := range []string{"x", "y"} {
+		t.Run(name, func(t *testing.T) {
+			env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+			a := dialPG(t, "tcp", env.addr, false)
+			b := dialPG(t, "tcp", env.addr, false)
+			defer a.close()
+			defer b.close()
+			mustExecOK(t, a, "BEGIN", 'T')
+			mustExecOK(t, a, "CREATE VIEW x AS SELECT 1 AS n", 'T')
+			mustScalarEq(t, b, "SELECT count(*) FROM pg_class WHERE relname='x'", "0")
+			mustExecOK(t, b, "CREATE VIEW "+name+" AS SELECT 2 AS n", 'I')
+			if name == "x" {
+				if r := a.simpleQuery("COMMIT"); r.err == nil || r.state != 'I' {
+					t.Fatalf("conflicting commit %+v", r)
+				}
+			} else {
+				mustExecOK(t, a, "COMMIT", 'I')
+				mustScalarEq(t, b, "SELECT pg_get_viewdef('x')", " SELECT 1 AS n;")
+			}
+			mustScalarEq(t, a, "SELECT pg_get_viewdef('"+name+"')", " SELECT 2 AS n;")
+		})
+	}
+}

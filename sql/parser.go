@@ -869,7 +869,8 @@ func (p *parser) parseTableNameInto(ref *TableRef) (string, error) {
 	if first == "" || second == "" {
 		return "", fmt.Errorf("%w: schema-qualified table name cannot have empty parts", ErrSyntax)
 	}
-	if ref != nil && (strings.Contains(first, ".") || strings.Contains(second, ".")) {
+	// Retain explicit qualification even when public flattens to a bare key.
+	if ref != nil {
 		ref.quotedSchema, ref.quotedRelation = first, second
 	}
 	if strings.EqualFold(first, "public") {

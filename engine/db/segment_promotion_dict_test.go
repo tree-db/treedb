@@ -1376,3 +1376,403 @@ func TestSegmentProbe_LeafGenerationPackHeterogeneousSourcesPerFileVerdict(t *te
 		}
 	})
 }
+
+func TestResolveLeafPackEncodingProfile_GoalAutoKeepCurrentMatchesUpgrade(t *testing.T) {
+	legacyZSTDOverride := compresspolicy.ExplicitOverride{
+		HasMode:       true,
+		Mode:          compresspolicy.ModeBlock,
+		HasBlockCodec: true,
+		BlockCodec:    valuelog.BlockCodecZSTD,
+		HasAutoPolicy: true,
+		AutoPolicy:    compresspolicy.AutoPolicyBalanced,
+	}
+
+	cases := []struct {
+		name      string
+		tier      compresspolicy.LifecycleTier
+		wantLevel compresspolicy.ZSTDLevelHint
+	}{
+		{
+			name:      "goal_auto_warm_rewrite",
+			tier:      compresspolicy.TierGen1WarmRewrite,
+			wantLevel: compresspolicy.ZSTDLevelDefault,
+		},
+		{
+			name:      "goal_auto_cold_compact",
+			tier:      compresspolicy.TierColdCompact,
+			wantLevel: compresspolicy.ZSTDLevelBetter,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			intent := compresspolicy.Intent{
+				Goal:     compresspolicy.GoalAuto,
+				Tier:     tc.tier,
+				Override: legacyZSTDOverride,
+			}
+			packDec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+			if !packDec.Enabled || packDec.ZSTDLevel != compresspolicy.ZSTDLevelFastest {
+				t.Fatalf("expected GoalAuto legacy Resolve() to return Enabled=true ZSTDLevelFastest, got %+v", packDec)
+			}
+
+			base := baseLeafPackEncodingProfile(intent, packDec, valuelog.BlockCodecZSTD)
+			if !base.blockCompression || base.codec != valuelog.BlockCodecZSTD || base.zstdLevel != tc.wantLevel {
+				t.Fatalf("baseLeafPackEncodingProfile() = %+v, want ZSTD level=%v", base, tc.wantLevel)
+			}
+
+			// Already-ZSTD generation where cold/warm probe keeps current ZSTD.
+			keepCurrentDec := compresspolicy.EvaluateSegmentPromotion(intent, compresspolicy.SegmentProbeObservation{
+				CurrentCodec:         valuelog.BlockCodecZSTD,
+				CurrentStoredBytes:   40000,
+				RawBytes:             100000,
+				MinLZBytes:           55000,
+				CandidateStoredBytes: 39800, // <3% extra savings over current ZSTD -> KeepCurrent/AlreadyOptimal
+				CandidateCodec:       valuelog.BlockCodecZSTD,
+				CandidateZSTDLevel:   tc.wantLevel,
+				SampledFrames:        8,
+			})
+			if keepCurrentDec.Action != compresspolicy.PromotionKeepCurrent ||
+				keepCurrentDec.SkipReason != compresspolicy.PromotionSkipAlreadyOptimal {
+				t.Fatalf("expected already-ZSTD gen to resolve to KeepCurrent/AlreadyOptimal, got %+v", keepCurrentDec)
+			}
+
+			// MinLZ generation where ZSTD beats MinLZ well beyond margin -> PromotionUpgrade.
+			upgradeDec := compresspolicy.EvaluateSegmentPromotion(intent, compresspolicy.SegmentProbeObservation{
+				CurrentCodec:         valuelog.BlockCodecMinLZ,
+				CurrentStoredBytes:   60000,
+				RawBytes:             100000,
+				MinLZBytes:           60000,
+				CandidateStoredBytes: 38000,
+				CandidateCodec:       valuelog.BlockCodecZSTD,
+				CandidateZSTDLevel:   tc.wantLevel,
+				SampledFrames:        8,
+			})
+			if upgradeDec.Action != compresspolicy.PromotionUpgrade {
+				t.Fatalf("expected MinLZ gen to resolve to PromotionUpgrade, got %+v", upgradeDec)
+			}
+
+			profKeep := resolveLeafPackEncodingProfile(base, keepCurrentDec, true)
+			profUpgrade := resolveLeafPackEncodingProfile(base, upgradeDec, true)
+			profUnprobed := resolveLeafPackEncodingProfile(base, compresspolicy.PromotionDecision{}, false)
+			if profKeep != profUpgrade {
+				t.Fatalf("spurious heterogeneity between KeepCurrent (%+v) and Upgrade (%+v)", profKeep, profUpgrade)
+			}
+			if profUnprobed != profUpgrade {
+				t.Fatalf("spurious heterogeneity between unprobed base (%+v) and Upgrade (%+v)", profUnprobed, profUpgrade)
+			}
+			if profKeep.zstdLevel != tc.wantLevel {
+				t.Fatalf("resolved zstdLevel=%v, want %v", profKeep.zstdLevel, tc.wantLevel)
+			}
+
+			// Even if a caller passes an un-upgraded base (ZSTDLevelFastest),
+			// resolveLeafPackEncodingProfile must still align AlreadyOptimal
+			// KeepCurrent with Upgrade.
+			rawBase := leafPackEncodingProfile{
+				blockCompression: true,
+				codec:            valuelog.BlockCodecZSTD,
+				zstdLevel:        compresspolicy.ZSTDLevelFastest,
+				allowDict:        base.allowDict,
+			}
+			rawKeep := resolveLeafPackEncodingProfile(rawBase, keepCurrentDec, true)
+			rawUpgrade := resolveLeafPackEncodingProfile(rawBase, upgradeDec, true)
+			if rawKeep != rawUpgrade {
+				t.Fatalf("un-upgraded base produced mismatch between KeepCurrent (%+v) and Upgrade (%+v)", rawKeep, rawUpgrade)
+			}
+		})
+	}
+}
+
+func TestBuildLeafPackFrameRanges_CoalescesInterleavedPreservesContiguous(t *testing.T) {
+	rawFile1, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(1): %v", err)
+	}
+	rawFile2, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(2): %v", err)
+	}
+	vFile1 := page.ValueLogFileID(rawFile1)
+	vFile2 := page.ValueLogFileID(rawFile2)
+
+	makeLeafPtr := func(vFileID uint32, idx int) page.LeafLogPtr {
+		lp, err := page.LeafLogPtrFromValuePtr(page.ValuePtr{
+			FileID: vFileID,
+			Offset: uint64(4 + idx*128),
+			Length: page.ValuePtrMarkGrouped(128, 0),
+		})
+		if err != nil {
+			t.Fatalf("LeafLogPtrFromValuePtr: %v", err)
+		}
+		return lp
+	}
+
+	profZSTD := leafPackEncodingProfile{
+		blockCompression: true,
+		codec:            valuelog.BlockCodecZSTD,
+		zstdLevel:        compresspolicy.ZSTDLevelBetter,
+		allowDict:        true,
+	}
+	profMinLZ := leafPackEncodingProfile{
+		blockCompression: true,
+		codec:            valuelog.BlockCodecMinLZ,
+		zstdLevel:        compresspolicy.ZSTDLevelFastest,
+		allowDict:        false,
+	}
+	profRaw := leafPackEncodingProfile{
+		blockCompression: false,
+		codec:            valuelog.BlockCodecNone,
+	}
+
+	verifyPartition := func(t *testing.T, ranges []leafPackFrameRange, total, k int) {
+		t.Helper()
+		if len(ranges) == 0 && total > 0 {
+			t.Fatalf("empty ranges for total=%d", total)
+		}
+		prev := 0
+		for i, r := range ranges {
+			if r.start != prev {
+				t.Fatalf("range[%d].start=%d want %d (ranges=%+v)", i, r.start, prev, ranges)
+			}
+			if r.end <= r.start || r.end > total {
+				t.Fatalf("range[%d] out of bounds [%d:%d) total=%d", i, r.start, r.end, total)
+			}
+			if r.end-r.start > k {
+				t.Fatalf("range[%d] len=%d exceeds k=%d", i, r.end-r.start, k)
+			}
+			prev = r.end
+		}
+		if prev != total {
+			t.Fatalf("ranges end at %d, want %d", prev, total)
+		}
+	}
+
+	newCtx := func(defaultProf leafPackEncodingProfile) *leafRefRewriteCtx {
+		return &leafRefRewriteCtx{
+			sourceLeafProfileByFile: map[uint32]leafPackEncodingProfile{
+				vFile1: profZSTD,
+				vFile2: profMinLZ,
+			},
+			defaultLeafProfile: defaultProf,
+		}
+	}
+
+	t.Run("contiguous_tables_and_window_edge_boundary", func(t *testing.T) {
+		ctx := newCtx(profZSTD)
+
+		// Homogeneous 100 pages -> exact [0:32), [32:64), [64:96), [96:100).
+		homog := make([]page.LeafLogPtr, 100)
+		for i := range homog {
+			homog[i] = makeLeafPtr(vFile1, i)
+		}
+		ranges := ctx.buildLeafPackFrameRanges(homog, 32)
+		verifyPartition(t, ranges, len(homog), 32)
+		wantHomog := []leafPackFrameRange{
+			{start: 0, end: 32, profile: profZSTD},
+			{start: 32, end: 64, profile: profZSTD},
+			{start: 64, end: 96, profile: profZSTD},
+			{start: 96, end: 100, profile: profZSTD},
+		}
+		if len(ranges) != len(wantHomog) {
+			t.Fatalf("homogeneous ranges=%+v, want %+v", ranges, wantHomog)
+		}
+		for i := range wantHomog {
+			if ranges[i] != wantHomog[i] {
+				t.Fatalf("homogeneous range[%d]=%+v, want %+v", i, ranges[i], wantHomog[i])
+			}
+		}
+
+		// Two contiguous tables [A*20, B*40] with k=32 -> 100% pure splits.
+		twoTables := make([]page.LeafLogPtr, 0, 60)
+		for i := 0; i < 20; i++ {
+			twoTables = append(twoTables, makeLeafPtr(vFile1, i))
+		}
+		for i := 0; i < 40; i++ {
+			twoTables = append(twoTables, makeLeafPtr(vFile2, i))
+		}
+		ranges = ctx.buildLeafPackFrameRanges(twoTables, 32)
+		verifyPartition(t, ranges, len(twoTables), 32)
+		wantTwo := []leafPackFrameRange{
+			{start: 0, end: 20, profile: profZSTD},
+			{start: 20, end: 52, profile: profMinLZ},
+			{start: 52, end: 60, profile: profMinLZ},
+		}
+		if len(ranges) != len(wantTwo) {
+			t.Fatalf("twoTables ranges=%+v, want %+v", ranges, wantTwo)
+		}
+		for i := range wantTwo {
+			if ranges[i] != wantTwo[i] {
+				t.Fatalf("twoTables range[%d]=%+v, want %+v", i, ranges[i], wantTwo[i])
+			}
+		}
+
+		// Contiguous boundary near window edge: [A*28, B*20] with k=32.
+		// B only has 4 pages before windowEnd=32, but continues for 20 pages
+		// across the window edge, so we must split cleanly at 28.
+		edgeSplit := make([]page.LeafLogPtr, 0, 48)
+		for i := 0; i < 28; i++ {
+			edgeSplit = append(edgeSplit, makeLeafPtr(vFile1, i))
+		}
+		for i := 0; i < 20; i++ {
+			edgeSplit = append(edgeSplit, makeLeafPtr(vFile2, i))
+		}
+		ranges = ctx.buildLeafPackFrameRanges(edgeSplit, 32)
+		verifyPartition(t, ranges, len(edgeSplit), 32)
+		wantEdge := []leafPackFrameRange{
+			{start: 0, end: 28, profile: profZSTD},
+			{start: 28, end: 48, profile: profMinLZ},
+		}
+		if len(ranges) != len(wantEdge) {
+			t.Fatalf("edgeSplit ranges=%+v, want %+v", ranges, wantEdge)
+		}
+		for i := range wantEdge {
+			if ranges[i] != wantEdge[i] {
+				t.Fatalf("edgeSplit range[%d]=%+v, want %+v", i, ranges[i], wantEdge[i])
+			}
+		}
+	})
+
+	t.Run("interleaved_alternating_preserves_full_K_and_deterministic_tie_break", func(t *testing.T) {
+		ptrs := make([]page.LeafLogPtr, 64)
+		for i := range ptrs {
+			if i%2 == 0 {
+				ptrs[i] = makeLeafPtr(vFile1, i)
+			} else {
+				ptrs[i] = makeLeafPtr(vFile2, i)
+			}
+		}
+
+		for _, tc := range []struct {
+			name        string
+			defaultProf leafPackEncodingProfile
+			wantProf    leafPackEncodingProfile
+		}{
+			{name: "tie_prefers_default_zstd", defaultProf: profZSTD, wantProf: profZSTD},
+			{name: "tie_prefers_default_minlz", defaultProf: profMinLZ, wantProf: profMinLZ},
+			{name: "tie_without_default_prefers_first_seen", defaultProf: profRaw, wantProf: profZSTD},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := newCtx(tc.defaultProf)
+				ranges := ctx.buildLeafPackFrameRanges(ptrs, 32)
+				verifyPartition(t, ranges, len(ptrs), 32)
+				if len(ranges) != 2 {
+					t.Fatalf("expected 2 full K=32 frames for 64 alternating pages, got %d: %+v", len(ranges), ranges)
+				}
+				for i, r := range ranges {
+					if r.start != i*32 || r.end != (i+1)*32 || r.profile != tc.wantProf {
+						t.Fatalf("range[%d]=%+v, want [%d:%d) %+v", i, r, i*32, (i+1)*32, tc.wantProf)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("randomly_interleaved_updates_prevent_micro_frame_fragmentation", func(t *testing.T) {
+		ctx := newCtx(profZSTD)
+		const k = 32
+		minRun := leafPackMinSplitRun(k)
+
+		for _, tc := range []struct {
+			name      string
+			seed      int64
+			probFile1 float64
+			maxFrames int
+		}{
+			{name: "balanced_50_50", seed: 111, probFile1: 0.50, maxFrames: 40},
+			{name: "skewed_85_15", seed: 222, probFile1: 0.85, maxFrames: 36},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rng := rand.New(rand.NewSource(tc.seed))
+				ptrs := make([]page.LeafLogPtr, 1024)
+				for i := range ptrs {
+					if rng.Float64() < tc.probFile1 {
+						ptrs[i] = makeLeafPtr(vFile1, i)
+					} else {
+						ptrs[i] = makeLeafPtr(vFile2, i)
+					}
+				}
+				ranges := ctx.buildLeafPackFrameRanges(ptrs, k)
+				verifyPartition(t, ranges, len(ptrs), k)
+				if len(ranges) > tc.maxFrames {
+					t.Fatalf("expected coalesced frames <= %d for 1024 interleaved pages (k=%d), got %d", tc.maxFrames, k, len(ranges))
+				}
+				for i := 0; i < len(ranges)-1; i++ {
+					if frameLen := ranges[i].end - ranges[i].start; frameLen < minRun {
+						t.Fatalf("non-final frame[%d] has micro-frame length %d < minRun=%d", i, frameLen, minRun)
+					}
+				}
+				if tc.probFile1 >= 0.80 {
+					zstdFrames := 0
+					for _, r := range ranges {
+						if r.profile == profZSTD {
+							zstdFrames++
+						}
+					}
+					if zstdFrames*10 < len(ranges)*9 {
+						t.Fatalf("expected >=90%% ZSTD frames under 85/15 skew, got %d/%d", zstdFrames, len(ranges))
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("mixed_prefix_then_contiguous_table_splits_cleanly", func(t *testing.T) {
+		ctx := newCtx(profZSTD)
+
+		// [A*10, B*1, A*5, B*40] with k=32 -> [0:16) A, [16:48) B, [48:56) B.
+		ptrs := make([]page.LeafLogPtr, 0, 56)
+		for i := 0; i < 10; i++ {
+			ptrs = append(ptrs, makeLeafPtr(vFile1, i))
+		}
+		ptrs = append(ptrs, makeLeafPtr(vFile2, 10))
+		for i := 11; i < 16; i++ {
+			ptrs = append(ptrs, makeLeafPtr(vFile1, i))
+		}
+		for i := 16; i < 56; i++ {
+			ptrs = append(ptrs, makeLeafPtr(vFile2, i))
+		}
+		ranges := ctx.buildLeafPackFrameRanges(ptrs, 32)
+		verifyPartition(t, ranges, len(ptrs), 32)
+		want := []leafPackFrameRange{
+			{start: 0, end: 16, profile: profZSTD},
+			{start: 16, end: 48, profile: profMinLZ},
+			{start: 48, end: 56, profile: profMinLZ},
+		}
+		if len(ranges) != len(want) {
+			t.Fatalf("mixedPrefix ranges=%+v, want %+v", ranges, want)
+		}
+		for i := range want {
+			if ranges[i] != want[i] {
+				t.Fatalf("mixedPrefix range[%d]=%+v, want %+v", i, ranges[i], want[i])
+			}
+		}
+
+		// [A*10, B*1, A*17, B*20] with k=32 -> contiguous B starts at 28
+		// (crossing windowEnd=32), so split cleanly at 28: [0:28) A, [28:48) B.
+		edgeMixed := make([]page.LeafLogPtr, 0, 48)
+		for i := 0; i < 10; i++ {
+			edgeMixed = append(edgeMixed, makeLeafPtr(vFile1, i))
+		}
+		edgeMixed = append(edgeMixed, makeLeafPtr(vFile2, 10))
+		for i := 11; i < 28; i++ {
+			edgeMixed = append(edgeMixed, makeLeafPtr(vFile1, i))
+		}
+		for i := 28; i < 48; i++ {
+			edgeMixed = append(edgeMixed, makeLeafPtr(vFile2, i))
+		}
+		ranges = ctx.buildLeafPackFrameRanges(edgeMixed, 32)
+		verifyPartition(t, ranges, len(edgeMixed), 32)
+		wantEdgeMixed := []leafPackFrameRange{
+			{start: 0, end: 28, profile: profZSTD},
+			{start: 28, end: 48, profile: profMinLZ},
+		}
+		if len(ranges) != len(wantEdgeMixed) {
+			t.Fatalf("edgeMixed ranges=%+v, want %+v", ranges, wantEdgeMixed)
+		}
+		for i := range wantEdgeMixed {
+			if ranges[i] != wantEdgeMixed[i] {
+				t.Fatalf("edgeMixed range[%d]=%+v, want %+v", i, ranges[i], wantEdgeMixed[i])
+			}
+		}
+	})
+}

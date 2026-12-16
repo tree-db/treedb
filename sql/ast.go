@@ -656,7 +656,6 @@ func (*CastExpr) exprNode() {}
 // ArrayExpr represents a PostgreSQL ARRAY[e1, e2, ...] constructor literal.
 type ArrayExpr struct {
 	Elements []Expr
-	explicit bool // Introduced by ARRAY rather than a nested bracket list.
 }
 
 func (*ArrayExpr) exprNode() {}

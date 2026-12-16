@@ -1604,8 +1604,8 @@ func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lookup sqlColType
 	}
 	// The two-argument overload is strict. The three-argument overload still
 	// evaluates row-dependent arguments with a constant NULL delimiter.
-	if len(args) == 2 && args[0].Kind != query.ExprLiteral &&
-		args[1].Kind == query.ExprLiteral && args[1].Lit.IsNullOrMissing() {
+	if len(args) == 2 && args[1].Kind == query.ExprLiteral && args[1].Lit.IsNullOrMissing() &&
+		exprHasIdent(fn.Args[0]) {
 		return query.Lit(query.NullValue()), nil
 	}
 	return query.Call(fn.Name, args...), nil

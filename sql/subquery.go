@@ -3545,7 +3545,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if !changed {
 			return n, nil
 		}
-		return &ArrayExpr{Elements: elems, explicit: n.explicit}, nil
+		return &ArrayExpr{Elements: elems}, nil
 
 	case *SubscriptExpr:
 		t, err := ec.resolveSubqueriesInExpr(n.Target, outer, outerTbl)
@@ -4536,6 +4536,10 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				return &IdentExpr{Parts: []string{aName}}, nil
 			default:
 				if n.Name == "ARRAY_TO_STRING" && len(n.Args) > 0 {
+					// Validate types before group-key references replace casts.
+					if err := validateArrayToStringArgTypes(n.Args); err != nil {
+						return nil, err
+					}
 					key := grpCanon[exprCanonicalKeyWith(n.Args[0], normGroupIdent)]
 					if i := slices.IndexFunc(grpKeys, func(k groupKey) bool { return k.name == key }); i >= 0 {
 						grpKeys[i].arrayToStringOperand = true
@@ -4636,7 +4640,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				}
 				elems[i] = re
 			}
-			return &ArrayExpr{Elements: elems, explicit: n.explicit}, nil
+			return &ArrayExpr{Elements: elems}, nil
 
 		case *SubscriptExpr:
 			t, err := rewriteAggExpr(n.Target, resolveAliases)
@@ -5623,7 +5627,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 				}
 				elems[i] = ne
 			}
-			return &ArrayExpr{Elements: elems, explicit: x.explicit}, nil
+			return &ArrayExpr{Elements: elems}, nil
 		case *SubscriptExpr:
 			t, err := walk(x.Target)
 			if err != nil {

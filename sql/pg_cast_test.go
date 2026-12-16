@@ -76,6 +76,7 @@ func TestPGArrayToString(t *testing.T) {
 		{`SELECT array_to_string(ARRAY[2147483647 + 1]::bigint[], ',')`, "22003"},
 		{`SELECT array_to_string(ARRAY[(2147483647 + 1)::bigint]::bigint[], ',')`, "22003"},
 		{`SELECT array_to_string(ARRAY[[2147483647 + 1]]::bigint[], NULL)`, "22003"},
+		{`SELECT array_to_string(ARRAY[COALESCE(2147483647 + 1,0)]::bigint[], NULL)`, "22003"},
 		{`SELECT array_to_string(ARRAY[COALESCE(1,'bad')]::text[], ',')`, "22P02"},
 		{`SELECT array_to_string(ARRAY[32767::smallint + 1::smallint, '2'], ',')`, "22003"},
 		{`SELECT array_to_string(ARRAY[1 + 1, true], ',')`, "42804"},

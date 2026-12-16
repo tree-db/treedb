@@ -200,3 +200,41 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  storage-maintenance-and-budgets:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
+      - name: Storage Maintenance & Resource Budgets (-race)
+        run: |
+          umask 0022
+          go test -trimpath -race -count=1 ./engine/db -run '^Test(MaintenanceBudget|CompactStorage|MaintenanceReachability|LeafGenerationSubtreeStatsCacheBounded)'
+          go test -trimpath -race -count=1 ./engine/kv -run '^Test(BackgroundStorageCompaction|BgStorageMaintain|CompactStorage)'
+          go test -trimpath -race -count=1 ./internal/valuelog -run '^Test(ValuelogBudget|SealedLazyMmap|ReadUnsafeToWithWindow|ManagerReadUnsafeAppendBatch|ReadUnsafeAppendBatch)'
+          go test -trimpath -race -count=1 ./collections -run '^Test(CollectionsBudget|InspectTextV2RootContext_HonorsCancellation|CollectionManagerAutoRegistersStorageMaintenanceHook|HasActionableCollectionMaintenanceDebt|CollectionManager_E2E_OpenBackendWithCachedLeafLog)'
+      - name: Save Go build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}

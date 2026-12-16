@@ -373,7 +373,7 @@ func TestGrowMmapSpan_PopulatedRespectsOrdinalWorkByteLimit(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = p.Close() }()
-	p.SetMmapPopulate(true)
+	p.mmapPopulate = true
 
 	targetPages := uint64(initialSize/page.PageSize) + 1
 	var g *Growth

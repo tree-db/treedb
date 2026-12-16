@@ -472,7 +472,7 @@ func textV2FailClosedOrCanceled(ctx *textV2SearchContext, response TextSearchRes
 	if ctx != nil && ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
 		return response, err
 	}
-	return textV2FailClosedOrCanceled(ctx, response, err)
+	return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 }
 
 func textV2InitialTopKCapacity(topK int) int {

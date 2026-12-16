@@ -1882,6 +1882,12 @@ func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnP
 				storedPayload = append([]byte(nil), chosen.data...)
 			}
 		}
+		if cap(rawScratch) > autoCodecMaxPooledScratchBytes {
+			rawScratch = nil
+		}
+		if cap(frontScratch) > autoCodecMaxPooledScratchBytes {
+			frontScratch = nil
+		}
 		blocks[i] = encodedIndexedDictionaryColumn{
 			name:       col.name,
 			entryCount: uint32(entryCount),

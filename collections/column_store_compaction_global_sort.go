@@ -165,17 +165,63 @@ func resolveGlobalSortScatterWorkersWithInputs(
 	return workers
 }
 
+func estimateGlobalSortBucketWorkerPeakBytes(cols []ColumnStoreColumn, targetRows int) int64 {
+	if len(cols) == 0 || targetRows <= 0 {
+		return globalSortMergeAutoPerWorkerTargetBytes
+	}
+	var fixedRowBytes int64 = 16
+	for i := range cols {
+		switch cols[i].ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueUint64, ColumnStoreValueDouble:
+			fixedRowBytes += 8
+		case ColumnStoreValueInt32, ColumnStoreValueUint32, ColumnStoreValueFloat32, ColumnStoreValueString:
+			fixedRowBytes += 4
+		case ColumnStoreValueInt16, ColumnStoreValueUint16:
+			fixedRowBytes += 2
+		case ColumnStoreValueInt8, ColumnStoreValueUint8, ColumnStoreValueBool:
+			fixedRowBytes += 1
+		default:
+			fixedRowBytes += 64
+		}
+	}
+	// Each Phase 3 bucket worker concurrently retains curBucket, batchScratch,
+	// and the in-flight ColumnPartImage builder (plus dictionary / AutoCodec
+	// scratch for wide string-heavy schemas).
+	const maxAutoPerWorkerTargetBytes int64 = 2 << 30
+	rowScale := fixedRowBytes * 2
+	var rowBytes int64
+	if int64(targetRows) > maxAutoPerWorkerTargetBytes/rowScale {
+		rowBytes = maxAutoPerWorkerTargetBytes
+	} else {
+		rowBytes = int64(targetRows) * rowScale
+	}
+	colBytes := int64(len(cols)) * (4 << 20)
+	est := rowBytes + colBytes
+	if est < rowBytes || est > maxAutoPerWorkerTargetBytes {
+		return maxAutoPerWorkerTargetBytes
+	}
+	if est < globalSortMergeAutoPerWorkerTargetBytes {
+		return globalSortMergeAutoPerWorkerTargetBytes
+	}
+	return est
+}
+
 func resolveGlobalSortMergeBucketWorkersAndBudget(explicitMemBudget int64, nonEmptyBuckets int) (int, int64) {
+	return resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(explicitMemBudget, nonEmptyBuckets, nil, 0)
+}
+
+func resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(explicitMemBudget int64, nonEmptyBuckets int, cols []ColumnStoreColumn, targetRows int) (int, int64) {
 	var autoTotalBudget int64
 	if explicitMemBudget <= 0 {
 		autoTotalBudget = resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
 	}
-	return resolveGlobalSortMergeBucketWorkersAndBudgetWithInputs(
+	return resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
 		explicitMemBudget,
 		nonEmptyBuckets,
 		runtime.GOMAXPROCS(0),
 		globalSortMergeBucketWorkersOverride,
 		autoTotalBudget,
+		estimateGlobalSortBucketWorkerPeakBytes(cols, targetRows),
 	)
 }
 
@@ -185,6 +231,24 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithInputs(
 	maxProcs int,
 	workersOverride int,
 	autoTotalBudget int64,
+) (int, int64) {
+	return resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
+		explicitMemBudget,
+		nonEmptyBuckets,
+		maxProcs,
+		workersOverride,
+		autoTotalBudget,
+		globalSortMergeAutoPerWorkerTargetBytes,
+	)
+}
+
+func resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(
+	explicitMemBudget int64,
+	nonEmptyBuckets int,
+	maxProcs int,
+	workersOverride int,
+	autoTotalBudget int64,
+	autoPerWorkerTargetBytes int64,
 ) (int, int64) {
 	if nonEmptyBuckets <= 0 {
 		return 1, defaultGlobalSortMergeMemoryBudgetBytes
@@ -227,8 +291,11 @@ func resolveGlobalSortMergeBucketWorkersAndBudgetWithInputs(
 	if totalBudget <= 0 {
 		totalBudget = defaultGlobalSortMergeMemoryBudgetBytes
 	}
+	if autoPerWorkerTargetBytes < globalSortMergeAutoPerWorkerTargetBytes {
+		autoPerWorkerTargetBytes = globalSortMergeAutoPerWorkerTargetBytes
+	}
 	if workersOverride <= 0 {
-		maxByMem := int(totalBudget / globalSortMergeAutoPerWorkerTargetBytes)
+		maxByMem := int(totalBudget / autoPerWorkerTargetBytes)
 		if maxByMem < 1 {
 			maxByMem = 1
 		}
@@ -6201,7 +6268,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			}
 		}
 		if len(candidateGroups) > 0 {
-			_, directPerWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudget(opts.GlobalSortMergeMemoryBudgetBytes, len(candidateGroups))
+			_, directPerWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(candidateGroups), state.cfg.Columns, targetRows)
 			var fixedRowBytes int64 = 16
 			for i := range state.cfg.Columns {
 				switch state.cfg.Columns[i].ValueType {
@@ -6442,7 +6509,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		return stats, true, nil
 	}
 
-	bucketWorkers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudget(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets))
+	bucketWorkers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudgetForSchema(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets), state.cfg.Columns, targetRows)
 	maxProcs := runtime.GOMAXPROCS(0)
 	if maxProcs < 1 {
 		maxProcs = 1

@@ -135,6 +135,10 @@ func validateUint32CodeSelectionRows(g EncodedGranule, selection RowSelection) e
 
 func countUint32CodeSelection(header uint32CodesHeader, selection RowSelection, code uint32) (int, error) {
 	countRange := func(start, end int) (int, error) {
+		n := end - start
+		if n <= 0 {
+			return 0, nil
+		}
 		if header.width == 1 && header.cardinality >= 256 {
 			if code > math.MaxUint8 {
 				return 0, nil
@@ -147,15 +151,10 @@ func countUint32CodeSelection(header uint32CodesHeader, selection RowSelection, 
 			}
 			return colsimd.CountEqUint16(header.data[start*2:end*2], uint16(code)), nil
 		}
-		count := 0
-		for row := start; row < end; row++ {
-			got, err := readValidUint32Code(header, row)
-			if err != nil {
-				return 0, err
-			}
-			if got == code {
-				count++
-			}
+		w := int(header.width)
+		count, maxCode := countEqUintValidated(header.data[start*w:end*w], header.width, n, code)
+		if maxCode >= header.cardinality {
+			return 0, firstInvalidUint32CodeError(header, start, end)
 		}
 		return count, nil
 	}
@@ -386,6 +385,10 @@ func selectUint32CodeSetSelection(header uint32CodesHeader, rows int, selection 
 }
 
 func applyCodeRangeRows(header uint32CodesHeader, code uint32, out []uint64, start int, end int) error {
+	n := end - start
+	if n <= 0 {
+		return nil
+	}
 	if start == 0 {
 		if header.width == 1 && header.cardinality >= 256 {
 			if code > math.MaxUint8 {
@@ -401,6 +404,12 @@ func applyCodeRangeRows(header uint32CodesHeader, code uint32, out []uint64, sta
 			colsimd.FilterEqUint16Mask(header.data[:end*2], uint16(code), out)
 			return nil
 		}
+		w := int(header.width)
+		_, maxCode := filterEqUintMaskValidated(header.data[:end*w], header.width, end, code, out)
+		if maxCode >= header.cardinality {
+			return firstInvalidUint32CodeError(header, 0, end)
+		}
+		return nil
 	}
 	for row := start; row < end; row++ {
 		got, err := readValidUint32Code(header, row)
@@ -412,6 +421,15 @@ func applyCodeRangeRows(header uint32CodesHeader, code uint32, out []uint64, sta
 		}
 	}
 	return nil
+}
+
+func firstInvalidUint32CodeError(header uint32CodesHeader, start, end int) error {
+	for row := start; row < end; row++ {
+		if _, err := readValidUint32Code(header, row); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("typedcolumn: code outside cardinality %d", header.cardinality)
 }
 
 func applyCodeBitmapRows(header uint32CodesHeader, code uint32, rows int, selectedWords []uint64, out []uint64) error {

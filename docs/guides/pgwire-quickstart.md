@@ -80,9 +80,11 @@ input and decoded-byte limit and a one-million-element limit. Join results are
 limited to 10 MiB. Malformed literals and invalid integer elements return
 `22P02`, out-of-range integers return `22003`, and ragged array constructors
 return `2202E`. Untyped string elements in a bare constructor adopt the
-compatible typed elements' common type. For integer addition, subtraction,
-multiplication and remainder with known input types, the constructor uses
-the operator's integer width. Boolean predicates contribute a boolean type.
+compatible typed elements' common type. Direct columns retain their scalar type
+when passed through ordinary derived-table and CTE projections. For integer
+addition, subtraction, multiplication and remainder with known input types, the
+constructor uses the operator's integer width. Boolean predicates contribute a
+boolean type.
 Use explicit element casts for expressions whose result type the constructor
 cannot infer. Shifts and division retain TreeDB's ordinary operator behavior.
 Incompatible element types return `42804` or `42846`. Explicit lower-bound

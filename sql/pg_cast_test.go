@@ -89,6 +89,38 @@ func TestPGArrayToString(t *testing.T) {
 	}
 }
 
+func TestPGArrayToStringDerivedColumnTypes(t *testing.T) {
+	db := openPGArrayTestDB(t)
+	for _, stmt := range []string{
+		`CREATE TABLE constructor_types (id BIGINT PRIMARY KEY, n BIGINT, flag BOOL, label TEXT)`,
+		`INSERT INTO constructor_types VALUES (1, 2, true, '002'), (2, NULL, NULL, NULL)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ stmt, want string }{
+		{`SELECT array_to_string(ARRAY[n,'003'], ',') FROM (SELECT n FROM constructor_types WHERE id = 1) AS s`, "2,3"},
+		{`SELECT array_to_string(ARRAY[s.n,'003'], ',') FROM (SELECT t.n FROM constructor_types AS t WHERE id = 1) AS s`, "2,3"},
+		{`SELECT array_to_string(ARRAY[s.n,'003'], ',') FROM (SELECT * FROM constructor_types WHERE id = 1) AS s`, "2,3"},
+		{`WITH c(value) AS (SELECT n FROM constructor_types WHERE id = 1) SELECT array_to_string(ARRAY[s.num + 1,'003'], ',') FROM (SELECT value FROM c) AS s(num)`, "3,3"},
+		{`SELECT array_to_string(ARRAY[s.flag,'false'], ',') FROM (SELECT flag FROM constructor_types WHERE id = 1) AS s`, "t,f"},
+		{`SELECT array_to_string(ARRAY[s.n,'003'], ',') FROM (SELECT n FROM constructor_types WHERE id = 2) AS s`, "3"},
+		{`SELECT array_to_string(ARRAY[s.label,'003'], ',') FROM (SELECT label FROM constructor_types WHERE id = 1) AS s`, "002,003"},
+	} {
+		var got string
+		if err := db.QueryRow(tc.stmt).Scan(&got); err != nil || got != tc.want {
+			t.Errorf("%s = %q, %v; want %q", tc.stmt, got, err, tc.want)
+		}
+	}
+	var got string
+	err := db.QueryRow(`SELECT array_to_string(ARRAY[s.n,'bad'], ',') FROM (SELECT n FROM constructor_types WHERE id = 1) AS s`).Scan(&got)
+	var state interface{ SQLState() string }
+	if !errors.As(err, &state) || state.SQLState() != "22P02" {
+		t.Fatalf("malformed derived constructor element = %q, %v; want 22P02", got, err)
+	}
+}
+
 func TestPGArrayToStringGroupedCast(t *testing.T) {
 	db := openPGArrayTestDB(t)
 	for _, statement := range []string{

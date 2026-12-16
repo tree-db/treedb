@@ -105,6 +105,8 @@ type memTable struct {
 	asJSONBCols   []bool          // optional per-column flag; columns backed by JSONB expressions/columns
 	colIndex      map[string]int  // maps column names and alias.col names -> slot index
 	rootAliases   map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
+	// Declared scalar types retained for ARRAY_TO_STRING constructors.
+	scalarTypes   []collections.RowColumnType
 	databaseName  string
 	sessionLookup func(string) (string, bool)
 	rows          [][]query.Value
@@ -137,6 +139,26 @@ func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, b
 		return collections.RowColJSON, true, true
 	}
 	return "", false, false
+}
+
+func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
+	if t != nil && id != nil && len(t.scalarTypes) != 0 {
+		slot, subPath, ok := t.resolvePath(id.Path())
+		if ok && subPath == "" && slot < len(t.scalarTypes) && t.scalarTypes[slot] != "" {
+			return t.scalarTypes[slot], false, true
+		}
+	}
+	return t.lookupColumnType(id)
+}
+
+func setMemScalarType(types *[]collections.RowColumnType, slot int, typ collections.RowColumnType) {
+	if typ == "" || typ == collections.RowColJSON {
+		return
+	}
+	if slot >= len(*types) {
+		*types = append(*types, make([]collections.RowColumnType, slot+1-len(*types))...)
+	}
+	(*types)[slot] = typ
 }
 
 func markMemTableJSONBCols(tbl *memTable, schema *collections.RowSchema) {
@@ -195,6 +217,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 		hidden:        t.hidden,
 		asPGArrayCols: t.asPGArrayCols,
 		asJSONBCols:   t.asJSONBCols,
+		scalarTypes:   t.scalarTypes,
 		colIndex:      idx,
 		rootAliases:   roots,
 		databaseName:  t.databaseName,
@@ -258,6 +281,7 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	out.hidden = tbl.hidden
 	out.asPGArrayCols = tbl.asPGArrayCols
 	out.asJSONBCols = tbl.asJSONBCols
+	out.scalarTypes = tbl.scalarTypes
 	out.rootAliases = tbl.rootAliases
 	out.rows = tbl.rows
 	return out
@@ -517,6 +541,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				renamed := newMemTable(cte.Columns)
 				renamed.asPGArrayCols = mat.asPGArrayCols
 				renamed.asJSONBCols = mat.asJSONBCols
+				renamed.scalarTypes = mat.scalarTypes
 				renamed.rows = mat.rows
 				mat = renamed
 			} else {
@@ -564,7 +589,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					meta := col.Meta()
 					fromHasRowSchema := len(collectionDeclaredColumnNames(meta)) > 0
 					if !hasStar || (!fromHasRowSchema && !joinHasRowSchema) {
-						return ec.evalNativeSelect(col, stmt)
+						return ec.evalNativeSelect(col, stmt, meta.Options.RowSchema)
 					}
 				} else if !errors.Is(err, collections.ErrCollectionNotFound) {
 					return nil, err
@@ -960,6 +985,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	var projExprs []*compiledMemExpr
 	var outAsPGArrayCols []bool
 	var outAsJSONBCols []bool
+	var outScalarTypes []collections.RowColumnType
 	aliasToOutIdx := make(map[string]int, len(selItems))
 
 	for i, item := range selItems {
@@ -979,6 +1005,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				if src.isJSONB(cIdx) {
 					markAsPGArrayCol(&outAsJSONBCols, outIdx)
 				}
+				if cIdx < len(src.scalarTypes) {
+					setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[cIdx])
+				}
 			}
 			continue
 		}
@@ -993,6 +1022,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		outIdx := len(outCols)
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
+		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) {
+			setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
+		}
 		if (ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
 				return src.isPGArray(slot)
@@ -1169,17 +1201,20 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	out := newMemTable(outCols)
 	out.asPGArrayCols = outAsPGArrayCols
 	out.asJSONBCols = outAsJSONBCols
+	out.scalarTypes = outScalarTypes
 	out.rows = projRows
 	return out, nil
 }
 
-func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *SelectStmt) (*memTable, error) {
+func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *SelectStmt, schema *collections.RowSchema) (*memTable, error) {
 	cs, err := compileSelectWithContext(ec.ctx, col, ec.mgr, stmt, ec.params, ec.opts, DatabaseNameFromContext(ec.ctx))
 	if err != nil {
 		return nil, err
 	}
 	if cs.LimitZero {
-		return newMemTable(cs.Columns), nil
+		tbl := newMemTable(cs.Columns)
+		tbl.markNativeProjectionScalarTypes(stmt, schema)
+		return tbl, nil
 	}
 	res, err := cs.Plan.Execute(ec.ctx)
 	if err != nil {
@@ -1226,7 +1261,33 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 	}
 	tbl.asPGArrayCols = cs.AsPGArrayCols
 	tbl.asJSONBCols = cs.AsJSONBCols
+	tbl.markNativeProjectionScalarTypes(stmt, schema)
 	return tbl, nil
+}
+
+func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *collections.RowSchema) {
+	// Row-schema stars are expanded on the in-memory path. Only direct
+	// single-source column projections with one slot per item are known here.
+	if schema == nil || stmt.Join != nil || len(stmt.ExtraJoins) != 0 || stmt.Unnest != nil || len(t.columns) != len(stmt.Select) {
+		return
+	}
+	for slot, item := range stmt.Select {
+		id, ok := item.Expr.(*IdentExpr)
+		if !ok {
+			continue
+		}
+		if len(id.Parts) == 0 || len(id.Parts) > 2 ||
+			(len(id.Parts) == 2 && id.Parts[0] != stmt.From.Alias && id.Parts[0] != stmt.From.Name) {
+			continue
+		}
+		name := id.Parts[len(id.Parts)-1]
+		for _, column := range schema.Columns {
+			if column.Name == name && column.ArrayElementType == "" {
+				setMemScalarType(&t.scalarTypes, slot, column.Type)
+				break
+			}
+		}
+	}
 }
 
 func exprHasIdent(e Expr) bool {
@@ -1329,6 +1390,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	out.hidden = tbl.hidden
 	out.asPGArrayCols = tbl.asPGArrayCols
 	out.asJSONBCols = tbl.asJSONBCols
+	out.scalarTypes = tbl.scalarTypes
 	out.databaseName = tbl.databaseName
 	out.sessionLookup = tbl.sessionLookup
 	out.rows = tbl.rows
@@ -1508,6 +1570,7 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		hidden:        outHidden,
 		asPGArrayCols: outAsPGArrayCols,
 		asJSONBCols:   outAsJSONBCols,
+		scalarTypes:   src.scalarTypes,
 		colIndex:      outIdx,
 		rootAliases:   outRoots,
 		rows:          outRows,
@@ -1610,6 +1673,13 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		}
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		markMemTableJSONBCols(tbl, meta.Options.RowSchema)
+		if schema := meta.Options.RowSchema; schema != nil {
+			for _, column := range schema.Columns {
+				if slot, ok := tbl.colIndex[column.Name]; ok && column.ArrayElementType == "" {
+					setMemScalarType(&tbl.scalarTypes, slot, column.Type)
+				}
+			}
+		}
 		tbl.rows = make([][]query.Value, 0, len(res.Rows))
 		for _, r := range res.Rows {
 			row := make([]query.Value, len(cols))
@@ -1851,6 +1921,12 @@ func (ec *extendedExecCtx) execMemJoin(
 			copy(outAsJSONBCols[:nLeft], left.asJSONBCols)
 			copy(outAsJSONBCols[nLeft:], right.asJSONBCols)
 		}
+		var outScalarTypes []collections.RowColumnType
+		if len(left.scalarTypes) > 0 || len(right.scalarTypes) > 0 {
+			outScalarTypes = make([]collections.RowColumnType, nLeft+nRight)
+			copy(outScalarTypes[:nLeft], left.scalarTypes)
+			copy(outScalarTypes[nLeft:], right.scalarTypes)
+		}
 		outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
 		for k, v := range left.rootAliases {
 			outRoots[k] = v
@@ -1875,6 +1951,7 @@ func (ec *extendedExecCtx) execMemJoin(
 			hidden:        outHidden,
 			asPGArrayCols: outAsPGArrayCols,
 			asJSONBCols:   outAsJSONBCols,
+			scalarTypes:   outScalarTypes,
 			colIndex:      colIdx,
 			rootAliases:   outRoots,
 			rows:          outRows,
@@ -3752,6 +3829,7 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 					renamed := newMemTable(cte.Columns)
 					renamed.asPGArrayCols = mat.asPGArrayCols
 					renamed.asJSONBCols = mat.asJSONBCols
+					renamed.scalarTypes = mat.scalarTypes
 					renamed.rows = mat.rows
 					mat = renamed
 				} else {
@@ -4674,7 +4752,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		expr := key.expr
 		if key.arrayToStringOperand {
 			var err error
-			expr, err = prepareArrayToStringOperand(expr, src.lookupColumnType)
+			expr, err = prepareArrayToStringOperand(expr, src.lookupArrayToStringColumnType)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -5643,6 +5721,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	var extRoots map[string]bool
 	var extDBName string
 	var extSessionLookup func(string) (string, bool)
+	var extScalarTypes []collections.RowColumnType
 	if tbl != nil {
 		copy(extCols, tbl.columns)
 		for k, v := range tbl.colIndex {
@@ -5651,6 +5730,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		extRoots = tbl.rootAliases
 		extDBName = tbl.databaseName
 		extSessionLookup = tbl.sessionLookup
+		extScalarTypes = tbl.scalarTypes
 	}
 	for i, name := range liftedNames {
 		slot := baseCols + i
@@ -5663,6 +5743,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		rootAliases:   extRoots,
 		databaseName:  extDBName,
 		sessionLookup: extSessionLookup,
+		scalarTypes:   extScalarTypes,
 	}
 	ce, err := compileMemExpr(rewritten, extTbl, params)
 	if err != nil {
@@ -5931,7 +6012,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		return query.Call("CASE", args...), nil
 	case *FuncExpr:
 		if n.Name == "ARRAY_TO_STRING" {
-			return lowerArrayToString(n, false, tbl.lookupColumnType, func(e Expr) (*query.Expr, error) {
+			return lowerArrayToString(n, false, tbl.lookupArrayToStringColumnType, func(e Expr) (*query.Expr, error) {
 				return lowerExprForMem(e, tbl, params)
 			})
 		}

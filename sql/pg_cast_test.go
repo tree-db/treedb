@@ -252,6 +252,51 @@ func TestPGArrayToStringDerivedColumnTypes(t *testing.T) {
 	}
 }
 
+func TestPGArrayToStringComputedProjectionTypes(t *testing.T) {
+	db := openPGArrayTestDB(t)
+	for _, stmt := range []string{
+		`CREATE TABLE projection_types (id BIGINT PRIMARY KEY, n BIGINT)`,
+		`INSERT INTO projection_types VALUES (1, 2), (2, NULL)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		stmt  string
+		want  any
+		state string
+		args  []any
+	}{
+		{stmt: `SELECT array_to_string(ARRAY[n,'003'], ',') FROM (SELECT 2::bigint AS n) AS s`, want: "2,3"},
+		{stmt: `SELECT array_to_string(ARRAY[n,'003'], ',') FROM (SELECT NULL::bigint AS n) AS s GROUP BY n`, want: "3"},
+		{stmt: `SELECT array_to_string(ARRAY[n,'003'], ',') FROM (SELECT n::bigint FROM projection_types WHERE id=1) AS s(n)`, want: "2,3"},
+		{stmt: `SELECT array_to_string(ARRAY[n,'003'], ',') FROM (SELECT n::bigint AS n FROM projection_types WHERE id=2 GROUP BY 1) AS s`, want: "3"},
+		{stmt: `WITH c(n) AS (SELECT $1::bigint) SELECT array_to_string(ARRAY[n,'003'], ',') FROM c`, want: "2,3", args: []any{"2"}},
+		{stmt: `SELECT array_to_string(ARRAY[n,'003'], ',') FROM (SELECT 2 AS n) AS s`, want: "2,3"},
+		{stmt: `SELECT array_to_string(ARRAY[n,'003'], ',') FROM (SELECT '002' AS n) AS s`, want: "002,003"},
+		{stmt: `SELECT array_to_string(ARRAY[n,'003'], ',') FROM (SELECT NULL::bigint AS n UNION ALL SELECT 2::bigint LIMIT 1) AS s`, want: "3"},
+		{stmt: `SELECT array_to_string(a, ',') FROM (SELECT NULL::int[] AS a) AS s`, want: nil},
+		{stmt: `SELECT array_to_string(NULL::int[], d) FROM (SELECT n::bigint AS d FROM projection_types WHERE false) AS s`, state: "42883"},
+		{stmt: `SELECT array_to_string(NULL::int[], ',', m) FROM (SELECT $1::bigint[] AS m) AS s`, state: "42883", args: []any{nil}},
+		{stmt: `SELECT array_to_string(NULL::int[], m) FROM (SELECT NULL::int[] AS m UNION ALL SELECT NULL::int[]) AS s`, state: "42883"},
+		{stmt: `SELECT array_to_string(ARRAY[n+1,'003'], ',') FROM (SELECT 2147483647::int AS n) AS s`, state: "22003"},
+	} {
+		var got any
+		err := db.QueryRow(tc.stmt, tc.args...).Scan(&got)
+		if tc.state == "" {
+			if err != nil || got != tc.want {
+				t.Errorf("%s = %v, %v; want %v", tc.stmt, got, err, tc.want)
+			}
+			continue
+		}
+		var state interface{ SQLState() string }
+		if !errors.As(err, &state) || state.SQLState() != tc.state {
+			t.Errorf("%s: got %v, want SQLSTATE %s", tc.stmt, err, tc.state)
+		}
+	}
+}
+
 func TestPGArrayToStringLiftedPredicateType(t *testing.T) {
 	db := openPGArrayTestDB(t)
 	for _, stmt := range []string{

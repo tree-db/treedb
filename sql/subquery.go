@@ -106,7 +106,7 @@ type memTable struct {
 	colIndex      map[string]int  // maps column names and alias.col names -> slot index
 	rootAliases   map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
-	scalarTypes   []string
+	scalarTypes   []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
 	databaseName  string
 	catalogCtx    context.Context
 	sessionLookup func(string) (string, bool)
@@ -157,7 +157,8 @@ func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
 		return "JSONB", false
 	}
 	if slot < len(t.scalarTypes) {
-		return t.scalarTypes[slot], false
+		typ := t.scalarTypes[slot]
+		return typ, strings.HasSuffix(typ, "[]")
 	}
 	return "", false
 }
@@ -1037,6 +1038,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		projExprs = append(projExprs, ce)
 		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) {
 			setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
+		} else {
+			setMemScalarType(&outScalarTypes, outIdx, arrayToStringProjectedType(item.Expr))
 		}
 		if (ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
@@ -1279,14 +1282,18 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 }
 
 func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *collections.RowSchema) {
-	// Row-schema stars are expanded on the in-memory path. Only direct
-	// single-source column projections with one slot per item are known here.
-	if schema == nil || stmt.Join != nil || len(stmt.ExtraJoins) != 0 || stmt.Unnest != nil || len(t.columns) != len(stmt.Select) {
+	// The native path can preserve types when each projected item has one
+	// output slot and identifiers resolve against a single source.
+	if stmt.Join != nil || len(stmt.ExtraJoins) != 0 || stmt.Unnest != nil || len(t.columns) != len(stmt.Select) {
 		return
 	}
 	for slot, item := range stmt.Select {
 		id, ok := item.Expr.(*IdentExpr)
 		if !ok {
+			setMemScalarType(&t.scalarTypes, slot, arrayToStringProjectedType(item.Expr))
+			continue
+		}
+		if schema == nil {
 			continue
 		}
 		if len(id.Parts) == 0 || len(id.Parts) > 2 ||
@@ -5044,6 +5051,8 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	for i, key := range grpKeys {
 		if key.compiled != nil && key.compiled.slotOnly && key.compiled.slotIdx < len(src.scalarTypes) {
 			setMemScalarType(&grpTbl.scalarTypes, i, src.scalarTypes[key.compiled.slotIdx])
+		} else {
+			setMemScalarType(&grpTbl.scalarTypes, i, arrayToStringProjectedType(key.expr))
 		}
 		if (key.compiled != nil && key.compiled.slotOnly && src.isPGArray(key.compiled.slotIdx)) ||
 			exprProducesPGArray(key.expr, func(id *IdentExpr) bool {

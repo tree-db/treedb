@@ -361,6 +361,38 @@ func arrayToStringElementType(expr Expr, lookup arrayToStringColumnLookup) strin
 	return ""
 }
 
+// Projected casts and typed literals have a known type after materialization,
+// including on empty inputs. An uncast parameter still has no type here.
+func arrayToStringProjectedType(expr Expr) string {
+	switch x := expr.(type) {
+	case *CastExpr:
+		typ, _ := normalizeCastTargetType(x.TargetType)
+		if elem, _, array := strings.Cut(typ, "[]"); array {
+			return elem + "[]"
+		}
+		if typ == "TEXT" {
+			// Cast normalization also maps types backed by strings to TEXT.
+			// Only SQL character types supply text overload information.
+			switch strings.ToUpper(strings.TrimSpace(x.TargetType)) {
+			case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "BPCHAR":
+				return "TEXT"
+			default:
+				return ""
+			}
+		}
+		if isTextOrVarcharNormTarget(typ) {
+			return "TEXT"
+		}
+		return typ
+	case *LiteralExpr:
+		if x.Val.Kind == query.KindString {
+			return "TEXT"
+		}
+		return arrayToStringElementType(x, nil)
+	}
+	return ""
+}
+
 func arrayToStringColumnScalarType(col collections.RowColumnDef) string {
 	switch col.Type {
 	case collections.RowColInt64:

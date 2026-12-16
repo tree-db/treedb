@@ -484,7 +484,7 @@ func (c *Connector) StreamSelectParams(
 	}
 	if sel.Explain || sel.HasExtended || sel.Distinct || len(sel.With) > 0 ||
 		sel.From.Name == "" || sel.From.Subquery != nil ||
-		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectCallsSeqFunc(sel) || selectUsesRegisteredFunc(c.mgr, sel) {
+		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectNeedsSession(sel) || selectUsesRegisteredFunc(c.mgr, sel) {
 		return nil, false, nil
 	}
 	if isPart, pErr := selectInvolvesPartitionedParent(c.mgr, sel); pErr != nil || isPart {

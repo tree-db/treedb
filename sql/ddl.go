@@ -5269,9 +5269,11 @@ func queryValueToRowValue(v query.Value, typ collections.RowColumnType) (collect
 }
 
 type persistedViewRecord struct {
-	Name       string   `json:"name"`
-	SQL        string   `json:"sql"`
-	SearchPath []string `json:"search_path,omitempty"`
+	OID         int64    `json:"oid,omitempty"`
+	StarColumns []string `json:"star_columns,omitempty"`
+	Name        string   `json:"name"`
+	SQL         string   `json:"sql"`
+	SearchPath  []string `json:"search_path,omitempty"`
 }
 
 func openOrCreateViewsCollection(mgr *collections.CollectionManager) (*collections.Collection, error) {
@@ -5300,30 +5302,36 @@ func lookupView(ctx context.Context, mgr *collections.CollectionManager, name st
 }
 
 func lookupViewWithSearchPath(ctx context.Context, mgr *collections.CollectionManager, name string) (string, []string, bool, error) {
+	rec, ok, err := loadViewRecord(ctx, mgr, name)
+	return rec.SQL, rec.SearchPath, ok, err
+}
+
+func loadViewRecord(ctx context.Context, mgr *collections.CollectionManager, name string) (persistedViewRecord, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return "", nil, false, err
+		return persistedViewRecord{}, false, err
 	}
 	if mgr == nil || name == "" || name == reservedViewsCollection {
-		return "", nil, false, nil
+		return persistedViewRecord{}, false, nil
 	}
 	raw, err := readViewRecord(ctx, mgr, name)
 	if err != nil {
-		return "", nil, false, err
+		return persistedViewRecord{}, false, err
 	}
 	if len(raw) == 0 {
-		return "", nil, false, nil
+		return persistedViewRecord{}, false, nil
 	}
 	var rec persistedViewRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return "", nil, false, fmt.Errorf("treedb/sql: corrupt view metadata for %q: %w", name, err)
+		return persistedViewRecord{}, false, fmt.Errorf("treedb/sql: corrupt view metadata for %q: %w", name, err)
 	}
-	return rec.SQL, rec.SearchPath, true, nil
+	return rec, true, nil
 }
 
 // LookupViewSelect looks up a persisted SQL view by name and returns its parsed
 // SELECT statement if present.
 func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, name string) (*SelectStmt, bool, error) {
-	viewSQL, viewSearchPath, ok, err := lookupViewWithSearchPath(ctx, mgr, name)
+	rec, ok, err := loadViewRecord(ctx, mgr, name)
+	viewSQL, viewSearchPath := rec.SQL, rec.SearchPath
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -5341,6 +5349,22 @@ func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, n
 			return nil, false, rerr
 		}
 		sel = resolved
+	}
+	if len(rec.StarColumns) > 0 {
+		var items []SelectItem
+		for _, it := range sel.Select {
+			if !it.Star {
+				items = append(items, it)
+				continue
+			}
+			for _, col := range rec.StarColumns {
+				items = append(items, SelectItem{Expr: &IdentExpr{Parts: []string{col}}})
+			}
+		}
+		// Parsed ASTs are shared across connections and catalogs.
+		expanded := *sel
+		expanded.Select = items
+		sel = &expanded
 	}
 	return sel, true, nil
 }
@@ -5386,11 +5410,7 @@ func ExecCreateView(ctx context.Context, mgr *collections.CollectionManager, stm
 	if len(existing) > 0 && !stmt.OrReplace {
 		return fmt.Errorf("treedb/sql: view %q already exists", stmt.Name)
 	}
-	payload, err := json.Marshal(persistedViewRecord{
-		Name:       stmt.Name,
-		SQL:        stmt.QuerySQL,
-		SearchPath: stmt.SearchPath,
-	})
+	payload, err := encodeViewRecord(ctx, mgr, stmt, existing)
 	if err != nil {
 		return err
 	}

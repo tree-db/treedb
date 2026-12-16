@@ -184,3 +184,115 @@ func TestPGWireViewDefinitionConcurrentNames(t *testing.T) {
 		})
 	}
 }
+
+func TestPGWireViewDefinitionStoredIdentity(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "CREATE TABLE src (id integer PRIMARY KEY)", 'I')
+	mustExecOK(t, c, "CREATE VIEW v AS SELECT * FROM src", 'I')
+	r := mustExecOK(t, c, "SELECT oid FROM pg_class WHERE relname='v'", 'I')
+	if len(r.rows) != 1 || len(r.rows[0]) != 1 {
+		t.Fatalf("oid lookup: %v", r.rows)
+	}
+	oid := string(r.rows[0][0])
+	const sql = " SELECT id\n   FROM src;"
+	t.Run("regclass", func(t *testing.T) {
+		mustScalarEq(t, c, "SELECT pg_get_viewdef('"+oid+"'::regclass)", sql)
+		mustScalarEq(t, c, "SELECT pg_get_viewdef("+oid+"::regclass)", sql)
+	})
+	t.Run("star", func(t *testing.T) {
+		mustExecOK(t, c, "ALTER TABLE src ADD COLUMN label text", 'I')
+		mustExecOK(t, c, "CREATE VIEW v2 AS SELECT * FROM src", 'I')
+		mustScalarEq(t, c, "SELECT pg_get_viewdef('v2')", " SELECT id,\n    label\n   FROM src;")
+		mustScalarEq(t, c, "SELECT pg_get_viewdef('v')", sql)
+	})
+	mustExecOK(t, c, "CREATE OR REPLACE VIEW v AS SELECT id FROM src", 'I')
+	mustScalarEq(t, c, "SELECT pg_get_viewdef("+oid+")", sql)
+	mustExecOK(t, c, "DROP VIEW v", 'I')
+	mustExecOK(t, c, "CREATE VIEW v AS SELECT 1 AS n", 'I')
+	mustScalarEq(t, c, "SELECT pg_get_viewdef("+oid+")", "<NULL>")
+}
+
+func TestPGWireViewDefinitionCatalogExpressions(t *testing.T) {
+	for _, stmt := range []string{
+		"VALUES (pg_get_viewdef('v'))",
+		"SELECT pg_get_viewdef('v','true')",
+		"SELECT pg_get_viewdef('v') FROM src a JOIN src b ON a.id=b.id AND pg_get_viewdef('v') IS NOT NULL",
+		"INSERT INTO dst VALUES(1,pg_get_viewdef('v'))",
+		"SELECT pg_get_viewdef('v') FROM src",
+		"INSERT INTO dst SELECT id,pg_get_viewdef('v') FROM src",
+	} {
+		t.Run(stmt, func(t *testing.T) {
+			env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+			c := dialPG(t, "tcp", env.addr, false)
+			defer c.close()
+			for _, q := range []string{"CREATE TABLE src (id integer PRIMARY KEY)", "INSERT INTO src VALUES(1)", "CREATE TABLE dst(id integer PRIMARY KEY,label text)", "CREATE VIEW v AS SELECT id FROM src"} {
+				mustExecOK(t, c, q, 'I')
+			}
+			const sql = " SELECT id\n   FROM src;"
+			for _, state := range []byte{'I', 'T'} {
+				if state == 'T' {
+					mustExecOK(t, c, "BEGIN", 'T')
+				}
+				if stmt[:6] == "INSERT" {
+					mustExecOK(t, c, stmt, state)
+					mustScalarEq(t, c, "SELECT label FROM dst", sql)
+					mustExecOK(t, c, "DELETE FROM dst WHERE id=1", state)
+				} else {
+					mustScalarEq(t, c, stmt, sql)
+				}
+				if state == 'T' {
+					mustExecOK(t, c, "ROLLBACK", 'I')
+				}
+			}
+		})
+	}
+}
+
+func TestPGWireViewDefinitionStagedSchema(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "CREATE SCHEMA ten", 'I')
+	mustExecOK(t, c, "SET search_path TO ten,public", 'I')
+	mustExecOK(t, c, "BEGIN", 'T')
+	mustExecOK(t, c, "CREATE TABLE src(id integer PRIMARY KEY)", 'T')
+	mustExecOK(t, c, "CREATE VIEW v AS SELECT * FROM src", 'T')
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('v')", " SELECT id\n   FROM src;")
+	mustScalarEq(t, c, "SELECT COUNT(*) FROM pg_class WHERE relname='src'", "1")
+	mustExecOK(t, c, "ROLLBACK", 'I')
+}
+
+func TestPGWireViewDefinitionSwap(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "CREATE TABLE src(id integer PRIMARY KEY)", 'I')
+	mustExecOK(t, c, "BEGIN", 'T')
+	mustExecOK(t, c, "SAVEPOINT s", 'T')
+	for i := 0; i < 2; i++ {
+		mustExecOK(t, c, "DROP TABLE src", 'T')
+		mustExecOK(t, c, "CREATE VIEW src AS SELECT 1 AS n", 'T')
+		mustScalarEq(t, c, "SELECT COUNT(*) FROM pg_class WHERE relname='src'", "1")
+		mustScalarEq(t, c, "SELECT relkind FROM pg_class WHERE relname='src'", "v")
+		if i == 0 {
+			mustExecOK(t, c, "ROLLBACK TO s", 'T')
+			mustScalarEq(t, c, "SELECT relkind FROM pg_class WHERE relname='src'", "r")
+		}
+	}
+	mustExecErrCode(t, c, "COMMIT", "0A000", 'I')
+	mustScalarEq(t, c, "SELECT relkind FROM pg_class WHERE relname='src'", "r")
+}
+
+func TestPGWireViewDefinitionQuotedSource(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, `CREATE TABLE "a.b"(id integer PRIMARY KEY)`, 'I')
+	mustExecOK(t, c, `CREATE VIEW v AS SELECT id FROM "a.b"`, 'I')
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('v')", " SELECT id\n   FROM \"a.b\";")
+	mustExecOK(t, c, `CREATE VIEW w AS SELECT id FROM "a.b" WHERE id=NULL`, 'I')
+	mustScalarEq(t, c, "SELECT pg_get_viewdef('w')", " SELECT id\n   FROM \"a.b\"\n  WHERE (id = NULL);")
+	mustExecErrCode(t, c, "SELECT pg_get_viewdef('v','bogus')", "22P02", 'I')
+}

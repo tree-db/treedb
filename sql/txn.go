@@ -1254,7 +1254,7 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	if pErr != nil {
 		return 0, nil, pErr
 	}
-	if sel.HasExtended || selIsPart || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
@@ -2939,7 +2939,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if selIsPart && sel.Locking != nil && sel.Locking.Mode != RowLockNone {
 		return nil, fmt.Errorf("%w: SELECT ... FOR UPDATE/SHARE on partitioned table %q is not supported", ErrUnsupportedSQL, sel.From.Name)
 	}
-	if sel.HasExtended || selIsPart || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return c.execExtendedSelectInTx(ctx, sel, params)

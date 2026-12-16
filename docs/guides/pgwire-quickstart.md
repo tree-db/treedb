@@ -163,12 +163,22 @@ SELECT pg_get_viewdef(oid) FROM pg_catalog.pg_class
 Both statements return ` SELECT 1 AS n;`. Missing names yield SQLSTATE
 `42P01`. NULL, unknown numeric OIDs and ordinary tables yield NULL.
 CREATE, CREATE OR REPLACE and DROP VIEW participate in transactions and
-savepoints. Other DDL restrictions still apply.
+savepoints. Both pg_class and pg_get_viewdef see staged tables and views.
+COMMIT rejects exchanging a table and view of the same name in one
+transaction (0A000). The two kinds use separate publication paths.
+New views store a synthetic OID. Replacement preserves it, while dropping
+and recreating a view generates a fresh identity. Old records without this
+field use the legacy name-based identifier.
 
 The initial formatter supports simple projections, constants, a stored
 table with declared columns for `*`, and simple comparison filters.
 Pretty mode omits the outer parentheses around a comparison. Formatting
-uses the current table metadata and the search path saved with the view.
+uses the saved search path and respects quoted names containing dots.
+New views bind a plain declared table's star projection at creation, so
+adding columns later does not expand the stored projection. Comparison
+operands keep NULL and quoted constants untyped so the other operand
+determines their type. The output can differ from PostgreSQL's explicit
+casts when TreeDB has discarded the original integer width.
 It does not reconstruct a PostgreSQL parse tree or preserve the original
 whitespace. Joins, grouping, ordering, complex expressions and OID wrap
 widths are outside this subset and return `0A000`. The text plus integer

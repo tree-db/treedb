@@ -6048,6 +6048,7 @@ func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (
 		return nil, fmt.Errorf("%w: VALUES requires at least one row", ErrSyntax)
 	}
 	emptyTbl := newMemTable(nil)
+	emptyTbl.catalogCtx = ec.ctx
 	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
 	cols := make([]string, len(stmt.Values[0]))
 	for i := range cols {

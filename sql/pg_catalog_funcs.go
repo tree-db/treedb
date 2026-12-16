@@ -48,7 +48,9 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		if err := checkViewSignature(fn.Args); err != nil {
 			return nil, true, err
 		}
-		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) { return pgViewDef(ctx, v) }, args...), true, nil
+		cast, ok := fn.Args[0].(*CastExpr)
+		regclass := ok && strings.EqualFold(cast.TargetType, "REGCLASS")
+		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) { return pgViewDef(ctx, v, regclass) }, args...), true, nil
 	case "PG_TABLE_IS_VISIBLE":
 		if len(args) != 1 {
 			return nil, true, fmt.Errorf("%w: PG_TABLE_IS_VISIBLE requires 1 argument", ErrSyntax)

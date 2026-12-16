@@ -276,10 +276,11 @@ func seqCall(lookup func(string) (string, bool), op, name, arg string) (query.Va
 	return query.Int64Value(n), nil
 }
 
-// exprCallsSeqFunc reports whether e calls a stateful sequence function. Such
-// queries need the connection's sequence session and must not be streamed
-// through Connector.StreamSelectParams.
-func exprCallsSeqFunc(e Expr) bool {
+// These expressions need the live connection. Catalog lookups can also
+// re-enter a transaction, so they must run outside its locked Scan callback.
+func exprCallsSeqFunc(e Expr) bool { return exprNeedsSession(false, e) }
+
+func exprNeedsSession(includeCatalog bool, e Expr) bool {
 	switch n := e.(type) {
 	case nil:
 		return false
@@ -287,47 +288,51 @@ func exprCallsSeqFunc(e Expr) bool {
 		switch strings.ToUpper(n.Name) {
 		case "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL":
 			return true
+		case "PG_GET_VIEWDEF", "PG_CATALOG.PG_GET_VIEWDEF":
+			if includeCatalog {
+				return true
+			}
 		}
 		for _, a := range n.Args {
-			if exprCallsSeqFunc(a) {
+			if exprNeedsSession(includeCatalog, a) {
 				return true
 			}
 		}
 	case *BinaryExpr:
-		return exprCallsSeqFunc(n.Left) || exprCallsSeqFunc(n.Right)
+		return exprNeedsSession(includeCatalog, n.Left) || exprNeedsSession(includeCatalog, n.Right)
 	case *UnaryExpr:
-		return exprCallsSeqFunc(n.Child)
+		return exprNeedsSession(includeCatalog, n.Child)
 	case *BetweenExpr:
-		return exprCallsSeqFunc(n.Child) || exprCallsSeqFunc(n.Low) || exprCallsSeqFunc(n.High)
+		return exprNeedsSession(includeCatalog, n.Child) || exprNeedsSession(includeCatalog, n.Low) || exprNeedsSession(includeCatalog, n.High)
 	case *InExpr:
-		if exprCallsSeqFunc(n.Child) {
+		if exprNeedsSession(includeCatalog, n.Child) {
 			return true
 		}
 		for _, a := range n.List {
-			if exprCallsSeqFunc(a) {
+			if exprNeedsSession(includeCatalog, a) {
 				return true
 			}
 		}
 	case *LikeExpr:
-		return exprCallsSeqFunc(n.Child) || exprCallsSeqFunc(n.Pattern)
+		return exprNeedsSession(includeCatalog, n.Child) || exprNeedsSession(includeCatalog, n.Pattern)
 	case *JSONPathExpr:
-		return exprCallsSeqFunc(n.Target)
+		return exprNeedsSession(includeCatalog, n.Target)
 	case *CastExpr:
-		return exprCallsSeqFunc(n.Expr)
+		return exprNeedsSession(includeCatalog, n.Expr)
 	case *ArrayExpr:
 		for _, a := range n.Elements {
-			if exprCallsSeqFunc(a) {
+			if exprNeedsSession(includeCatalog, a) {
 				return true
 			}
 		}
 	case *SubscriptExpr:
-		return exprCallsSeqFunc(n.Target) || exprCallsSeqFunc(n.Index)
+		return exprNeedsSession(includeCatalog, n.Target) || exprNeedsSession(includeCatalog, n.Index)
 	case *CaseExpr:
-		if exprCallsSeqFunc(n.Operand) || exprCallsSeqFunc(n.Else) {
+		if exprNeedsSession(includeCatalog, n.Operand) || exprNeedsSession(includeCatalog, n.Else) {
 			return true
 		}
 		for _, w := range n.Whens {
-			if exprCallsSeqFunc(w.Cond) || exprCallsSeqFunc(w.Result) {
+			if exprNeedsSession(includeCatalog, w.Cond) || exprNeedsSession(includeCatalog, w.Result) {
 				return true
 			}
 		}
@@ -335,22 +340,22 @@ func exprCallsSeqFunc(e Expr) bool {
 	return false
 }
 
-func selectCallsSeqFunc(sel *SelectStmt) bool {
+func selectNeedsSession(sel *SelectStmt) bool {
 	for _, it := range sel.Select {
-		if exprCallsSeqFunc(it.Expr) {
+		if exprNeedsSession(true, it.Expr) {
 			return true
 		}
 	}
-	if exprCallsSeqFunc(sel.Where) || exprCallsSeqFunc(sel.Having) {
+	if exprNeedsSession(true, sel.Where) || exprNeedsSession(true, sel.Having) {
 		return true
 	}
 	for _, g := range sel.GroupBy {
-		if exprCallsSeqFunc(g) {
+		if exprNeedsSession(true, g) {
 			return true
 		}
 	}
 	for _, o := range sel.OrderBy {
-		if exprCallsSeqFunc(o.Expr) {
+		if exprNeedsSession(true, o.Expr) {
 			return true
 		}
 	}

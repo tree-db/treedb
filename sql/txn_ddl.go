@@ -1741,6 +1741,13 @@ func lockRelationCreates(ctx context.Context, mgr *collections.CollectionManager
 			names = append(names, st.Name)
 		}
 	}
+	// Physical table DDL and view documents publish separately. Reject a
+	// relation-kind swap rather than expose both objects during commit.
+	for name, tableCreated := range tables {
+		if viewCreated, ok := views[name]; ok && tableCreated != viewCreated {
+			return nil, schemaErr("0A000", "cannot replace table and view %q in one transaction", name)
+		}
+	}
 	slices.Sort(names)
 	var locks []func()
 	release := func() {

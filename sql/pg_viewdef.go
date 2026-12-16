@@ -2,7 +2,9 @@ package sql
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql/driver"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -118,7 +120,7 @@ func (c *sqlConn) writeViewInTx(ctx context.Context, create *CreateViewStmt, dro
 	if len(old) > 0 && !create.OrReplace {
 		return nil, schemaErr("42P07", "relation %q already exists", name)
 	}
-	doc, err := json.Marshal(persistedViewRecord{Name: name, SQL: create.QuerySQL, SearchPath: create.SearchPath})
+	doc, err := encodeViewRecord(ctx, c.connector.mgr, create, old)
 	if err != nil {
 		return nil, err
 	}
@@ -203,10 +205,6 @@ func viewNameParts(rel string) ([]string, error) {
 // deparsed source needs a schema qualifier.
 func visibleViewRelation(ctx context.Context, mgr *collections.CollectionManager, path []string, rel string) (string, bool, error) {
 	tx := viewTx(ctx, mgr)
-	if tx == nil && !strings.Contains(rel, ".") {
-		name, found := resolveExistingRelation(ctx, mgr, path, rel)
-		return name, found, nil
-	}
 	if normalizeVirtualCatalogName(rel) != "" {
 		return rel, true, nil
 	}
@@ -236,7 +234,7 @@ func visibleViewRelation(ctx context.Context, mgr *collections.CollectionManager
 	return rel, false, nil
 }
 
-func pgViewDef(ctx context.Context, args []query.Value) (query.Value, error) {
+func pgViewDef(ctx context.Context, args []query.Value, regclass bool) (query.Value, error) {
 	for _, v := range args {
 		if v.IsNullOrMissing() {
 			return query.NullValue(), nil
@@ -250,16 +248,32 @@ func pgViewDef(ctx context.Context, args []query.Value) (query.Value, error) {
 	path := c.currentSearchPath()
 	pretty := false
 	if len(args) == 2 {
-		if args[1].Kind != query.KindBool {
+		if args[1].Kind == query.KindString {
+			switch strings.ToLower(strings.TrimSpace(args[1].AsString())) {
+			case "t", "tr", "tru", "true", "y", "ye", "yes", "on", "1":
+				pretty = true
+			case "f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0":
+				pretty = false
+			default:
+				return query.Value{}, schemaErr("22P02", "invalid input syntax for type boolean")
+			}
+		} else if args[1].Kind != query.KindBool {
 			if args[0].Kind == query.KindString {
 				return query.Value{}, schemaErr("42883", "pg_get_viewdef(text,integer) does not exist")
 			}
 			return query.Value{}, schemaErr("0A000", "pg_get_viewdef wrap width is unsupported")
+		} else {
+			pretty = args[1].Bool
 		}
-		pretty = args[1].Bool
 	}
 	var name string
-	if args[0].Kind == query.KindString {
+	arg := args[0]
+	if regclass && arg.Kind == query.KindString {
+		if oid, err := strconv.ParseUint(arg.AsString(), 10, 32); err == nil {
+			arg = query.Int64Value(int64(oid))
+		}
+	}
+	if arg.Kind == query.KindString {
 		rel := strings.TrimSpace(args[0].AsString())
 		parts, err := viewNameParts(rel)
 		if err != nil {
@@ -282,7 +296,7 @@ func pgViewDef(ctx context.Context, args []query.Value) (query.Value, error) {
 			return query.Value{}, schemaErr("42P01", "relation %q does not exist", rel)
 		}
 	} else {
-		oid, err := pgCatalogArgAsInt64(args[0], "oid")
+		oid, err := pgCatalogArgAsInt64(arg, "oid")
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -291,7 +305,8 @@ func pgViewDef(ctx context.Context, args []query.Value) (query.Value, error) {
 			return query.Value{}, err
 		}
 		alloc := buildCatalogOIDAllocator(cols, views)
-		for _, v := range views {
+		for _, view := range views {
+			v := view.name
 			if alloc.get("view", v) == oid {
 				name = v
 				break
@@ -409,11 +424,24 @@ func viewExpr(e Expr, source string) (string, error) {
 		if _, nested := x.Right.(*BinaryExpr); nested {
 			return "", schemaErr("0A000", "nested view predicate")
 		}
-		l, err := viewExpr(x.Left, source)
+		// A comparison coerces unknown constants to the other operand's
+		// type. Preserve that context instead of forcing a text comparison.
+		operand := func(e Expr) (string, error) {
+			if lit, ok := e.(*LiteralExpr); ok {
+				if lit.Val.IsNullOrMissing() {
+					return "NULL", nil
+				}
+				if lit.Val.Kind == query.KindString {
+					return "'" + strings.ReplaceAll(lit.Val.AsString(), "'", "''") + "'", nil
+				}
+			}
+			return viewExpr(e, source)
+		}
+		l, err := operand(x.Left)
 		if err != nil {
 			return "", err
 		}
-		r, err := viewExpr(x.Right, source)
+		r, err := operand(x.Right)
 		if err != nil {
 			return "", err
 		}
@@ -423,7 +451,10 @@ func viewExpr(e Expr, source string) (string, error) {
 }
 
 func renderView(ctx context.Context, mgr *collections.CollectionManager, path []string, s *SelectStmt, pretty bool) (string, error) {
-	_, source := splitCatalogRelationName(s.From.Name)
+	schema, source := splitCatalogRelationName(s.From.Name)
+	if s.From.quotedRelation != "" {
+		schema, source = s.From.quotedSchema, s.From.quotedRelation
+	}
 	if s.Join != nil || len(s.ExtraJoins) > 0 || s.Unnest != nil ||
 		s.From.Subquery != nil || s.From.TableFunc != nil ||
 		(s.From.Alias != "" && s.From.Alias != source) || len(s.From.ColumnAliases) > 0 ||
@@ -485,7 +516,7 @@ func renderView(ctx context.Context, mgr *collections.CollectionManager, path []
 	}
 	sql := " SELECT " + strings.Join(items, ",\n    ")
 	if full := s.From.Name; full != "" {
-		schema, rel := splitCatalogRelationName(full)
+		rel := source
 		visible, found, err := visibleViewRelation(ctx, mgr, path, rel)
 		if err != nil {
 			return "", err
@@ -507,4 +538,65 @@ func renderView(ctx context.Context, mgr *collections.CollectionManager, path []
 		sql += "\n  WHERE " + w
 	}
 	return sql + ";", nil
+}
+
+// New view identities occupy a range separate from name-derived catalog
+// entries. A replacement keeps its identity. Older records keep the
+// legacy allocator until they are dropped.
+func encodeViewRecord(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateViewStmt, old []byte) ([]byte, error) {
+	rec := persistedViewRecord{Name: stmt.Name, SQL: stmt.QuerySQL, SearchPath: stmt.SearchPath}
+	if len(old) > 0 {
+		var prior persistedViewRecord
+		if err := json.Unmarshal(old, &prior); err != nil {
+			return nil, err
+		}
+		rec.OID = prior.OID
+	} else {
+		var buf [4]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			return nil, err
+		}
+		rec.OID = 0x50000000 + int64(binary.BigEndian.Uint32(buf[:])%0x30000000)
+	}
+	// Bind a plain table star once. Other view shapes retain the existing
+	// unsupported or late-bound execution path.
+	parsed, err := Parse(stmt.QuerySQL)
+	if err != nil {
+		return nil, err
+	}
+	if sel, ok := parsed.(*SelectStmt); ok && sel.From.Name != "" && sel.Join == nil && len(sel.With) == 0 {
+		for _, item := range sel.Select {
+			if !item.Star {
+				continue
+			}
+			name := sel.From.Name
+			if len(stmt.SearchPath) > 0 && !strings.Contains(name, ".") {
+				if resolved, ok, err := visibleViewRelation(ctx, mgr, stmt.SearchPath, name); err != nil {
+					return nil, err
+				} else if ok {
+					name = resolved
+				}
+			}
+			var meta collections.CollectionMeta
+			if tx := viewTx(ctx, mgr); tx != nil {
+				meta, err = tx.Meta(name)
+			} else {
+				var col *collections.Collection
+				col, err = mgr.OpenCollection(name)
+				if err == nil {
+					meta = col.Meta()
+				}
+			}
+			if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
+				return nil, err
+			}
+			if err == nil && (meta.Options.RowSchema != nil || meta.Options.DeclaredColumns != nil) {
+				for _, c := range catalogColumnsForMeta(meta) {
+					rec.StarColumns = append(rec.StarColumns, c.name)
+				}
+			}
+			break
+		}
+	}
+	return json.Marshal(rec)
 }

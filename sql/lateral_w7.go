@@ -618,6 +618,16 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 			advanceLocalCTESchema(effCTEs, cte, b.ec.mgr)
 		}
 	}
+	if sub.setOp != nil {
+		// Each UNION arm introduces its own FROM bindings. Only the outer
+		// scope and WITH definitions are visible to every arm.
+		plan := *sub.setOp
+		plan.branches = append([]valuesSetOpBranch(nil), plan.branches...)
+		for i, br := range plan.branches {
+			plan.branches[i].rhs = b.rewriteSelect(br.rhs, effCTEs, shadowAliases, shadowCols)
+		}
+		cp.setOp = &plan
+	}
 	if b.validateOnly {
 		prev := b.fields
 		b.fields = b.nestedFields(sub, effCTEs)

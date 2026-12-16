@@ -41,6 +41,9 @@ func TestPGWirePopulateRecordBinding(t *testing.T) {
 		{`SELECT R.amount FROM (SELECT * FROM jsonb_populate_record(NULL::shape,'{"amount":7}') UNION ALL SELECT 8) AS R`, "", [][][]byte{{[]byte("7")}, {[]byte("8")}}},
 		{`SELECT "R".amount FROM (SELECT * FROM jsonb_populate_record(NULL::shape,'{"amount":7}') UNION ALL SELECT 8) AS "R"`, "", [][][]byte{{[]byte("7")}, {[]byte("8")}}},
 		{`SELECT r.NewCol FROM (SELECT * FROM jsonb_populate_record(NULL::shape,'{"amount":7}') UNION ALL SELECT 8) R(NewCol)`, "", [][][]byte{{[]byte("7")}, {[]byte("8")}}},
+		{`SELECT amount FROM jsonb_populate_record(NULL::shape, (SELECT '{}'::jsonb UNION ALL SELECT missing_col WHERE FALSE))`, "42703", nil},
+		{`SELECT amount FROM jsonb_populate_record(NULL::shape, (SELECT '{"amount":7}'::jsonb UNION ALL SELECT q.x FROM (SELECT '{}'::jsonb AS x) q WHERE FALSE))`, "", [][][]byte{{[]byte("7")}}},
+		{`SELECT k || k FROM (SELECT k FROM jsonb_populate_record(NULL::payload, '{"k":{"a":1}}') GROUP BY k UNION ALL SELECT k FROM jsonb_populate_record(NULL::payload, '{"k":{"b":2}}')) R`, "", [][][]byte{{[]byte("{\"a\":1}")}, {[]byte("{\"b\":2}")}}},
 	} {
 		got := client.simpleQuery(tc.q)
 		if tc.state != "" {

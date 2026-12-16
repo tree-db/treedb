@@ -10,9 +10,9 @@ import (
 	"unsafe"
 	"weak"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/engine/page"
 )
 
 var ErrGrowthStale = errors.New("pager: growth source changed")
@@ -325,7 +325,7 @@ func (g *Growth) stepLockedAtCount(p *Pager, w *iterator.OrdinalScanWork, r, b u
 		case 7:
 			maxSpan := 1
 			if !p.memoryOnly {
-				maxSpan = maxMmapSpanChunks(p.chunkSize)
+				maxSpan = growMmapSpanChunks(p.chunkSize, g.capacityTarget)
 			}
 			for g.mapped < g.totalChunks {
 				span := g.totalChunks - g.mapped
@@ -440,11 +440,13 @@ func (g *Growth) capture(p *Pager) error {
 		}
 		target += p.chunkSize
 	}
-	if !p.memoryOnly && target > capacity && capacity >= adaptiveMmapSpanTargetBytes && maxMmapSpanChunks(p.chunkSize) > 1 {
-		if target > math.MaxInt64-(adaptiveMmapSpanTargetBytes-1) {
-			return fmt.Errorf("pager: growth size overflow")
+	if !p.memoryOnly && target > capacity {
+		if spanBytes := growMmapSpanTargetBytes(p.chunkSize, capacity); capacity >= spanBytes && spanBytes > p.chunkSize {
+			if target > math.MaxInt64-(spanBytes-1) {
+				return fmt.Errorf("pager: growth size overflow")
+			}
+			target = ((target + spanBytes - 1) / spanBytes) * spanBytes
 		}
-		target = ((target + adaptiveMmapSpanTargetBytes - 1) / adaptiveMmapSpanTargetBytes) * adaptiveMmapSpanTargetBytes
 	}
 	g.owner = weak.Make(p)
 	g.source = weak.Make(p.atomicChunks.Load())

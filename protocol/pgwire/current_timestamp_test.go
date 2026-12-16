@@ -1,0 +1,89 @@
+package pgwire
+
+import (
+	"testing"
+	"time"
+)
+
+func TestPGWireCurrentTimestampPreparedBanking(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	exec := func(stmt string) {
+		t.Helper()
+		if res := client.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("%s: %s: %v", stmt, res.err.Code, res.err)
+		}
+	}
+	exec(`CREATE TABLE pgbench_history (tid int, bid int, aid int, delta int, mtime timestamp, filler char(22))`)
+	client.writeParse("history", `INSERT INTO pgbench_history (tid,bid,aid,delta,mtime) VALUES (1,1,1,$1,CURRENT_TIMESTAMP)`, nil)
+	client.writeSync()
+	if res := client.readUntilReady(t); res.err != nil {
+		t.Fatal(res.err)
+	}
+	bind := func(portal, delta string) {
+		client.writeBind(portal, "history", nil, [][]byte{[]byte(delta)}, nil)
+		client.writeExecute(portal, 0)
+	}
+	execute := func(delta string) {
+		t.Helper()
+		bind("", delta)
+		client.writeSync()
+		if res := client.readUntilReady(t); res.err != nil {
+			t.Fatalf("prepared stock history insert: %s: %v", res.err.Code, res.err)
+		}
+	}
+	read := func(delta string) string {
+		t.Helper()
+		res := client.simpleQuery(`SELECT mtime FROM pgbench_history WHERE delta = ` + delta)
+		if res.err != nil || len(res.rows) != 1 || len(res.rows[0]) != 1 || len(res.rows[0][0]) == 0 {
+			t.Fatalf("timestamp for delta %s: %+v", delta, res)
+		}
+		return string(res.rows[0][0])
+	}
+
+	before := time.Now()
+	exec("BEGIN")
+	afterBegin := time.Now()
+	time.Sleep(20 * time.Millisecond)
+	execute("8")
+	exec("SAVEPOINT keep_time")
+	execute("9")
+	exec("ROLLBACK TO SAVEPOINT keep_time")
+	exec("SET LOCAL TIME ZONE 'America/New_York'")
+	execute("10")
+	exec("SET LOCAL TIME ZONE 'UTC'")
+	execute("11")
+	exec("COMMIT")
+	stamp := read("8")
+	if got := read("11"); got != stamp {
+		t.Fatalf("timestamp changed within one transaction: %q -> %q", stamp, got)
+	}
+	got, err := time.Parse("2006-01-02 15:04:05.999999", stamp)
+	if err != nil || got.Nanosecond()%1000 != 0 || got.Before(before.Truncate(time.Microsecond)) || got.After(afterBegin) {
+		t.Fatalf("UTC timestamp %q parsed as %v (%v), want microsecond value in [%v, %v]", stamp, got, err, before, afterBegin)
+	}
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := got.In(loc).Format("2006-01-02 15:04:05.999999"); read("10") != want {
+		t.Fatalf("timestamp did not use the execution time zone, want %q", want)
+	}
+
+	bind("implicit_first", "12")
+	time.Sleep(20 * time.Millisecond)
+	bind("implicit_second", "13")
+	client.writeSync()
+	if res := client.readUntilReady(t); res.err != nil {
+		t.Fatal(res.err)
+	}
+	implicit := read("12")
+	if implicit == stamp || read("13") != implicit {
+		t.Fatalf("implicit transaction timestamp = %q and %q, prior transaction = %q", implicit, read("13"), stamp)
+	}
+	execute("14")
+	if got := read("14"); got == implicit {
+		t.Fatalf("next Execute reused implicit timestamp %q", got)
+	}
+}

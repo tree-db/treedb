@@ -6059,19 +6059,27 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
 		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto)
 	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget
-	if len(gens) == 1 && forceRecompress && isAutoTarget {
+	if len(gens) == 1 && forceRecompress {
 		prepCfg := state.cfg.copy()
-		applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
-		wantAutoProfile, err := resolveCompactionAutoCodecProfile(prepCfg)
-		if err != nil {
-			return stats, true, err
+		allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)
+		if isAutoTarget {
+			wantAutoProfile, err := resolveCompactionAutoCodecProfile(prepCfg)
+			if err != nil {
+				return stats, true, err
+			}
+			allowZSTD := resolveCompactionAutoCodecAllowsZSTD(prepCfg)
+			need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0], wantAutoProfile, allowZSTD)
+			if err != nil {
+				return stats, true, err
+			}
+			forceRecompress = need
+		} else if columnStoreHasTypedColumnPartOwners(state.cfg) {
+			need, err := c.typedColumnPartNeedsConcreteRecompress(state, prepCfg, allowCompactionZSTD, opts.ReadIntegrity, gens[0])
+			if err != nil {
+				return stats, true, err
+			}
+			forceRecompress = need
 		}
-		allowZSTD := resolveCompactionAutoCodecAllowsZSTD(prepCfg)
-		need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0], wantAutoProfile, allowZSTD)
-		if err != nil {
-			return stats, true, err
-		}
-		forceRecompress = need
 	}
 	if len(gens) == 1 && !forceRecompress {
 		return stats, true, nil

@@ -8,6 +8,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"treedb.dev/internal/compresspolicy"
 )
 
 const columnPartDescriptorVersion = 3
@@ -2081,7 +2083,7 @@ func (b *ColumnPartBuilder) applyAutoCodecToGranule(g EncodedGranule) (EncodedGr
 	return g, nil
 }
 
-func (b *ColumnPartBuilder) applyLockedDensityZSTDToGranule(g EncodedGranule) (EncodedGranule, error) {
+func (b *ColumnPartBuilder) applyLockedAutoCodecZSTDToGranule(g EncodedGranule, level compresspolicy.ZSTDLevelHint) (EncodedGranule, error) {
 	raw := g.Payload
 	report := g.CodecReport
 	report.Encoding = g.Encoding
@@ -2100,14 +2102,14 @@ func (b *ColumnPartBuilder) applyLockedDensityZSTDToGranule(g EncodedGranule) (E
 		g.Payload = raw
 		return g, nil
 	}
-	enc, err := getAutoCodecZstdEncoder(true)
+	enc, err := getZstdEncoderForLevel(level)
 	if err != nil {
-		return EncodedGranule{}, fmt.Errorf("typedcolumn: autocodec density zstd encoder: %w", err)
+		return EncodedGranule{}, fmt.Errorf("typedcolumn: autocodec %s zstd encoder: %w", level, err)
 	}
 	start := time.Now()
 	encoded := enc.EncodeAll(raw, b.autoCodecScratch[:0])
 	elapsed := time.Since(start).Nanoseconds()
-	putAutoCodecZstdEncoder(true, enc)
+	putZstdEncoderForLevel(level, enc)
 	if cap(encoded) <= autoCodecMaxPooledScratchBytes {
 		b.autoCodecScratch = encoded
 	}
@@ -2149,7 +2151,18 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 	}
 	autoCodec := b.columnUsesAutoCodec(def)
 	autoLocked := false
-	autoDensityZSTD := false
+	autoLockedZSTD := false
+	var lockedZSTDLevel compresspolicy.ZSTDLevelHint
+	if autoCodec {
+		norm, err := normalizeAutoCodecOptions(b.opts.Compression.AutoCodecOptions)
+		if err != nil {
+			return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
+		}
+		if !norm.spec.Enabled {
+			autoCodec = false
+			def.Compression = CompressionNone
+		}
+	}
 	column := ColumnPartColumn{Definition: def}
 	descriptor := ColumnPartColumnDescriptor{Name: def.Name, Type: def.Type, FixedWidthElements: def.FixedWidthElements, BitsPerElement: def.BitsPerElement}
 	totalRows := b.rowCount()
@@ -2175,17 +2188,23 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 				def.Compression = g.Compression
 				column.Definition.Compression = g.Compression
 				autoLocked = true
-				autoDensityZSTD = g.Compression == CompressionZSTD &&
-					b.opts.Compression.AutoCodecOptions.Profile == AutoCodecDensity
+				if g.Compression == CompressionZSTD {
+					norm, normErr := normalizeAutoCodecOptionsForBlock(b.opts.Compression.AutoCodecOptions, g.RawBytes)
+					if normErr != nil {
+						return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, normErr
+					}
+					lockedZSTDLevel = norm.spec.ZSTDLevel
+					autoLockedZSTD = true
+				}
 			}
-		} else if autoDensityZSTD {
+		} else if autoLockedZSTD {
 			rawDef := def
 			rawDef.Compression = CompressionNone
 			g, err = b.buildColumnBlockGranule(batch, rawDef, start, end)
 			if err != nil {
 				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 			}
-			g, err = b.applyLockedDensityZSTDToGranule(g)
+			g, err = b.applyLockedAutoCodecZSTDToGranule(g, lockedZSTDLevel)
 			if err != nil {
 				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 			}

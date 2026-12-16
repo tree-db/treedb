@@ -258,6 +258,17 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 			return true, nil
 		}
 		for _, section := range image.Sections {
+			if isAutoTarget && !wantAutoAllowZSTD && section.Compression == typedcolumn.CompressionZSTD {
+				// MinLZ-only goals (e.g. CompressionGoalReadLatency) must rewrite
+				// any ZSTD-compressed section, including auxiliary sections
+				// (dictionaries, row locators, pruning metadata).
+				return true, nil
+			}
+			if !isAutoTarget && adapterOpts.SectionCompressionSet &&
+				adapterOpts.SectionCompression == typedcolumn.CompressionNone &&
+				section.Compression != typedcolumn.CompressionNone {
+				return true, nil
+			}
 			if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
 				continue
 			}
@@ -372,6 +383,11 @@ func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompact
 		return true, nil
 	}
 	for _, section := range image.Sections {
+		if !allowZSTD && section.Compression == typedcolumn.CompressionZSTD {
+			// Enforce MinLZ-only across both column data and auxiliary sections
+			// (dictionaries, row locators, pruning metadata).
+			return true, nil
+		}
 		if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
 			continue
 		}
@@ -384,6 +400,85 @@ func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompact
 			}
 			continue
 		default:
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (c *Collection) typedColumnPartNeedsConcreteRecompress(
+	state columnStoreCompactionState,
+	prepCfg ColumnStoreConfig,
+	allowCompactionZSTD bool,
+	readIntegrity ColumnAssetReadIntegrity,
+	gen uint64,
+) (bool, error) {
+	fields := columnStoreTypedColumnPartFields(prepCfg)
+	if len(fields) == 0 {
+		return false, nil
+	}
+	sortKey, err := typedColumnPartPublicationSortKey(prepCfg, fields)
+	if err != nil {
+		return false, err
+	}
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+	if err != nil {
+		return false, err
+	}
+	adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
+	targetCols, err := typedColumnAdapterColumnsForFieldsWithOptions(fields, adapterOpts)
+	if err != nil {
+		return false, err
+	}
+	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols))
+	for _, col := range targetCols {
+		wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
+	}
+	var ref ColumnAssetRef
+	found := false
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			return false, err
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart &&
+			part.AssetRef.PartID == typedColumnPartAssetPartID &&
+			part.AssetRef.Generation == gen {
+			ref = part.AssetRef
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false, nil
+	}
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+	if err != nil {
+		return false, err
+	}
+	readCache.operationLocal = c.nativeOperationLocalReads
+	defer func() { _ = readCache.close() }()
+	image, err := readTypedColumnPartImageManifestForCompaction(&readCache, ref)
+	if err != nil {
+		return false, err
+	}
+	for _, section := range image.Sections {
+		if adapterOpts.SectionCompressionSet &&
+			adapterOpts.SectionCompression == typedcolumn.CompressionNone &&
+			section.Compression != typedcolumn.CompressionNone {
+			return true, nil
+		}
+		if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
+			continue
+		}
+		wantComp, ok := wantCompressionByCol[section.Column]
+		if !ok {
+			continue
+		}
+		if section.Compression != wantComp {
 			return true, nil
 		}
 	}

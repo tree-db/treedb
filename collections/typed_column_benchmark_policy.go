@@ -74,11 +74,6 @@ func resolveTypedColumnAutoCodecIntent(cfg ColumnStoreConfig) (compresspolicy.In
 				Tier: compresspolicy.TierGen0ColumnL0,
 			}, nil
 		}
-		if cfg.AutoCodecProfile != "" {
-			if intent, ok := compresspolicy.ColumnarProfileIntent(cfg.AutoCodecProfile); ok {
-				return intent, nil
-			}
-		}
 		return compresspolicy.Intent{
 			Goal: goal,
 			Tier: compresspolicy.TierGen1ColumnL1,

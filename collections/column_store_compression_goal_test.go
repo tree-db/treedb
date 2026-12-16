@@ -375,3 +375,279 @@ func TestColumnStoreCompressionGoalEndToEndParetoAndMonotonicity(t *testing.T) {
 		t.Fatalf("expected StorageDense (%dB) < Off (%dB)", partBytesByGoal[CompressionGoalStorageDense], partBytesByGoal[CompressionGoalOff])
 	}
 }
+
+func TestColumnStoreCompressionGoalAuthoritativeOverInheritedAutoCodecProfile(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, mgr := ac2OpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	// Collection starts with inherited AutoCodecProfile="density".
+	cfg := ac2TieredAutoCodecConfig(TypedColumnTieredAutoCodec, "density")
+	col := ac2CreateCollection(t, mgr, "cg_auth_over_profile", cfg)
+	for p := 0; p < 2; p++ {
+		ids, docs, _ := ac2MakeMixedDocs(p*1024, 1024, 2105+int64(p))
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", p, err)
+		}
+	}
+
+	// Conflicting compaction overrides (both CompressionGoal and AutoCodecProfile)
+	// must fail closed.
+	if _, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		CompressionGoal:      CompressionGoalReadLatency,
+		AutoCodecProfile:     "density",
+	}); err == nil {
+		t.Fatal("expected conflicting CompressionGoal + AutoCodecProfile compaction options to fail closed")
+	}
+
+	// Explicit CompressionGoalReadLatency must take precedence over the
+	// collection's inherited AutoCodecProfile="density" and emit zero ZSTD
+	// sections across both column data and auxiliary sections.
+	st, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		TargetMergedPartRows: 8192,
+		CompressionGoal:      CompressionGoalReadLatency,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(ReadLatency over density): %v", err)
+	}
+	if !st.Compacted {
+		t.Fatal("expected ReadLatency compaction to compact")
+	}
+
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	defer closeState()
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(
+		col.db.ColumnAssetRootDir(),
+		state.cfg.AssetManager.Namespace,
+		ColumnAssetReadIntegrityVerify,
+	)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetReadCache: %v", err)
+	}
+	defer func() { _ = readCache.close() }()
+	for _, rec := range state.records {
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil || part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart || part.AssetRef.PartID != typedColumnPartAssetPartID {
+			continue
+		}
+		img, err := readTypedColumnPartImageManifestForCompaction(&readCache, part.AssetRef)
+		if err != nil {
+			t.Fatalf("readTypedColumnPartImageManifest: %v", err)
+		}
+		if img.AutoCodecProfile != typedcolumn.AutoCodecSpeed.String() {
+			t.Fatalf("expected ReadLatency part AutoCodecProfile=%q, got %q", typedcolumn.AutoCodecSpeed.String(), img.AutoCodecProfile)
+		}
+		for _, sec := range img.Sections {
+			if sec.Compression == typedcolumn.CompressionZSTD {
+				t.Fatalf("section %s/%s unexpectedly used ZSTD under ReadLatency override", sec.Kind, sec.Column)
+			}
+		}
+	}
+}
+
+func TestColumnStoreReadLatencyRewritesSpeedTaggedZSTDAuxiliarySections(t *testing.T) {
+	ctx := context.Background()
+
+	inspectAllSections := func(t *testing.T, col *Collection) ([]string, []typedcolumn.ColumnPartImageSection) {
+		t.Helper()
+		state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+		if err != nil {
+			t.Fatalf("loadColumnStoreCompactionState: %v", err)
+		}
+		defer closeState()
+		readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(
+			col.db.ColumnAssetRootDir(),
+			state.cfg.AssetManager.Namespace,
+			ColumnAssetReadIntegrityVerify,
+		)
+		if err != nil {
+			t.Fatalf("newColumnPhysicalAssetReadCache: %v", err)
+		}
+		defer func() { _ = readCache.close() }()
+		var profiles []string
+		var sections []typedcolumn.ColumnPartImageSection
+		for _, rec := range state.records {
+			part, err := decodeColumnManifestPartRecord(rec.value)
+			if err != nil || part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart || part.AssetRef.PartID != typedColumnPartAssetPartID {
+				continue
+			}
+			img, err := readTypedColumnPartImageManifestForCompaction(&readCache, part.AssetRef)
+			if err != nil {
+				t.Fatalf("readTypedColumnPartImageManifest: %v", err)
+			}
+			profiles = append(profiles, img.AutoCodecProfile)
+			sections = append(sections, img.Sections...)
+		}
+		return profiles, sections
+	}
+
+	for _, globalSort := range []bool{false, true} {
+		name := "window_merge"
+		if globalSort {
+			name = "global_sort_merge"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, mgr := ac2OpenDB(t, dir, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = d.Close()
+			}()
+
+			// Build a single "speed"-tagged part with ZSTD auxiliary sections
+			// (e.g. Dictionaries / PruningMetadata) while column data is AutoCodecSpeed.
+			cfg := ac2TieredAutoCodecConfig(TypedColumnCompressionPolicyDefault, "speed")
+			cfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+			cfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionZSTD
+			col := ac2CreateCollection(t, mgr, "cg_aux_"+name, cfg)
+
+			ids, docs, _ := ac2MakeMixedDocs(0, 1024, 3105)
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			profilesBefore, secsBefore := inspectAllSections(t, col)
+			if len(profilesBefore) != 1 || profilesBefore[0] != typedcolumn.AutoCodecSpeed.String() {
+				t.Fatalf("before profiles=%v want [speed]", profilesBefore)
+			}
+			auxZSTDBefore := false
+			for _, sec := range secsBefore {
+				if sec.Kind != typedcolumn.ColumnPartImageSectionColumnData && sec.Compression == typedcolumn.CompressionZSTD {
+					auxZSTDBefore = true
+				}
+			}
+			if !auxZSTDBefore {
+				t.Fatalf("expected at least one ZSTD auxiliary section before ReadLatency compaction: %+v", secsBefore)
+			}
+
+			// Compacting with CompressionGoalReadLatency must detect the ZSTD
+			// auxiliary section even on a lone "speed"-tagged part and rewrite it.
+			st, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				GlobalSortMerge:      globalSort,
+				TargetMergedPartRows: 8192,
+				CompressionGoal:      CompressionGoalReadLatency,
+			})
+			if err != nil {
+				t.Fatalf("ColumnStoreCompact(ReadLatency): %v", err)
+			}
+			if !st.Compacted {
+				t.Fatal("expected ReadLatency compaction to rewrite speed-tagged part with ZSTD auxiliary sections")
+			}
+
+			_, secsAfter := inspectAllSections(t, col)
+			for _, sec := range secsAfter {
+				if sec.Compression == typedcolumn.CompressionZSTD {
+					t.Fatalf("after ReadLatency compaction section %s/%s still has ZSTD", sec.Kind, sec.Column)
+				}
+			}
+
+			// Second run must be an idempotent no-op.
+			st2, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				GlobalSortMerge:      globalSort,
+				TargetMergedPartRows: 8192,
+				CompressionGoal:      CompressionGoalReadLatency,
+			})
+			if err != nil {
+				t.Fatalf("second ColumnStoreCompact(ReadLatency): %v", err)
+			}
+			if st2.Compacted {
+				t.Fatal("expected second ReadLatency compaction to be a no-op")
+			}
+		})
+	}
+}
+
+func TestColumnStoreGlobalSortMergeCompressionGoalOffIdempotent(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, mgr := ac2OpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := ac2TieredAutoCodecConfig(TypedColumnTieredAutoCodec, "")
+	col := ac2CreateCollection(t, mgr, "cg_gs_off", cfg)
+	for p := 0; p < 2; p++ {
+		ids, docs, _ := ac2MakeMixedDocs(p*1024, 1024, 4105+int64(p))
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", p, err)
+		}
+	}
+
+	// First GlobalSortMerge + CompressionGoalOff collapses into 1 uncompressed part.
+	st1, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		GlobalSortMerge:      true,
+		TargetMergedPartRows: 8192,
+		CompressionGoal:      CompressionGoalOff,
+	})
+	if err != nil {
+		t.Fatalf("first GlobalSortMerge(GoalOff): %v", err)
+	}
+	if !st1.Compacted {
+		t.Fatal("expected first GlobalSortMerge(GoalOff) to compact")
+	}
+
+	// Verify all sections (column data + auxiliary) are uncompressed.
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(
+		col.db.ColumnAssetRootDir(),
+		state.cfg.AssetManager.Namespace,
+		ColumnAssetReadIntegrityVerify,
+	)
+	if err != nil {
+		closeState()
+		t.Fatalf("newColumnPhysicalAssetReadCache: %v", err)
+	}
+	for _, rec := range state.records {
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil || part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart || part.AssetRef.PartID != typedColumnPartAssetPartID {
+			continue
+		}
+		img, err := readTypedColumnPartImageManifestForCompaction(&readCache, part.AssetRef)
+		if err != nil {
+			_ = readCache.close()
+			closeState()
+			t.Fatalf("readTypedColumnPartImageManifest: %v", err)
+		}
+		for _, sec := range img.Sections {
+			if sec.Compression != typedcolumn.CompressionNone {
+				_ = readCache.close()
+				closeState()
+				t.Fatalf("section %s/%s compression=%s want none after GoalOff compaction", sec.Kind, sec.Column, sec.Compression)
+			}
+		}
+	}
+	_ = readCache.close()
+	closeState()
+
+	// Second GlobalSortMerge + CompressionGoalOff on the single already-raw part
+	// must be an idempotent no-op.
+	st2, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		GlobalSortMerge:      true,
+		TargetMergedPartRows: 8192,
+		CompressionGoal:      CompressionGoalOff,
+	})
+	if err != nil {
+		t.Fatalf("second GlobalSortMerge(GoalOff): %v", err)
+	}
+	if st2.Compacted {
+		t.Fatal("expected second GlobalSortMerge(GoalOff) on lone uncompressed part to be a no-op")
+	}
+}

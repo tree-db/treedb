@@ -310,3 +310,143 @@ func TestAutoCodecThreeZSTDLevelsPooledZeroAllocAndRace(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoCodecPartMultiBlockLockedZSTDLevelAndTCIMHeaderFlags(t *testing.T) {
+	const (
+		rowsPerGranule = 8192
+		numBlocks      = 4
+		totalRows      = rowsPerGranule * numBlocks
+	)
+	ids := make([]int64, totalRows)
+	for i := 0; i < totalRows; i++ {
+		ids[i] = int64(i + 1)
+	}
+	zstdCodes, card := ac2MakeSpeedVsBalancedCodes(totalRows)
+
+	dicts := map[string]map[string]int64{
+		"zstd_col": make(map[string]int64, card),
+	}
+	for c := 0; c < int(card); c++ {
+		dicts["zstd_col"][string(bytes.Repeat([]byte{'a' + byte(c%26)}, 24))+string([]byte{'0' + byte(c/100), '0' + byte((c/10)%10), '0' + byte(c%10)})] = int64(c)
+	}
+
+	buildGoalImage := func(goal compresspolicy.CompressionGoal, tier compresspolicy.LifecycleTier) (*ColumnPart, ColumnPartImage) {
+		autoOpts := AutoCodecOptions{
+			// Leave Profile zero on purpose to verify HasGoal drives both
+			// lockedZSTDLevel across blocks 1..N and TCIM v4 header flags.
+			HasGoal: true,
+			Goal:    goal,
+			Tier:    tier,
+		}
+		opts := Options{
+			SchemaVersion: 11,
+			Columns: []ColumnDefinition{
+				{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+				{Name: "zstd_col", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32, Cardinality: card},
+			},
+			LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+			SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+			PartPolicy:        ColumnPartPolicy{RowsPerGranule: rowsPerGranule},
+			Compression: ColumnCompressionPolicy{
+				AutoCodec:        true,
+				AutoCodecOptions: autoOpts,
+			},
+		}
+		part, err := BuildColumnPart(99, opts, Batch{
+			Rows: totalRows,
+			Columns: map[string][]int64{
+				"id":       ids,
+				"zstd_col": zstdCodes,
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPart(%s/%s): %v", goal, tier, err)
+		}
+		img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries:            dicts,
+			SectionAutoCodec:        true,
+			SectionAutoCodecOptions: autoOpts,
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage(%s/%s): %v", goal, tier, err)
+		}
+		return part, img
+	}
+
+	cases := []struct {
+		goal        compresspolicy.CompressionGoal
+		tier        compresspolicy.LifecycleTier
+		wantProfile string
+	}{
+		{compresspolicy.GoalOff, compresspolicy.TierGen1ColumnL1, ""},
+		{compresspolicy.GoalReadLatency, compresspolicy.TierGen1ColumnL1, AutoCodecSpeed.String()},
+		{compresspolicy.GoalWriteSpeed, compresspolicy.TierGen0ColumnL0, AutoCodecSpeed.String()},
+		{compresspolicy.GoalBalanced, compresspolicy.TierGen1ColumnL1, AutoCodecBalanced.String()},
+		{compresspolicy.GoalStorageDense, compresspolicy.TierGen1ColumnL1, AutoCodecDensity.String()},
+	}
+	partsByGoal := make(map[compresspolicy.CompressionGoal]*ColumnPart, len(cases))
+	imgsByGoal := make(map[compresspolicy.CompressionGoal]ColumnPartImage, len(cases))
+	for _, tc := range cases {
+		part, img := buildGoalImage(tc.goal, tc.tier)
+		partsByGoal[tc.goal] = part
+		imgsByGoal[tc.goal] = img
+		if img.AutoCodecProfile != tc.wantProfile {
+			t.Fatalf("%s/%s TCIM AutoCodecProfile=%q want %q", tc.goal, tc.tier, img.AutoCodecProfile, tc.wantProfile)
+		}
+		parsed, err := ParseColumnPartImage(img.Bytes)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage(%s/%s): %v", tc.goal, tc.tier, err)
+		}
+		if parsed.AutoCodecProfile != tc.wantProfile {
+			t.Fatalf("%s/%s parsed TCIM AutoCodecProfile=%q want %q", tc.goal, tc.tier, parsed.AutoCodecProfile, tc.wantProfile)
+		}
+	}
+
+	// GoalOff must store every column and section uncompressed.
+	for _, sec := range imgsByGoal[compresspolicy.GoalOff].Sections {
+		if sec.Compression != CompressionNone {
+			t.Fatalf("GoalOff section %s/%s compression=%s want none", sec.Kind, sec.Column, sec.Compression)
+		}
+	}
+	// GoalReadLatency must never emit ZSTD in any column or auxiliary section.
+	for _, sec := range imgsByGoal[compresspolicy.GoalReadLatency].Sections {
+		if sec.Compression == CompressionZSTD {
+			t.Fatalf("GoalReadLatency section %s/%s unexpectedly used ZSTD", sec.Kind, sec.Column)
+		}
+	}
+
+	// Verify multi-block GoalStorageDense preserves locked ZSTD BetterCompression
+	// across blocks 1..N (not falling back to SpeedDefault when Profile==0).
+	balCol := partsByGoal[compresspolicy.GoalBalanced].Columns["zstd_col"]
+	denCol := partsByGoal[compresspolicy.GoalStorageDense].Columns["zstd_col"]
+	if len(balCol.Blocks) != numBlocks || len(denCol.Blocks) != numBlocks {
+		t.Fatalf("unexpected block counts: bal=%d den=%d want %d", len(balCol.Blocks), len(denCol.Blocks), numBlocks)
+	}
+	if balCol.Definition.Compression != CompressionZSTD || denCol.Definition.Compression != CompressionZSTD {
+		t.Fatalf("expected ZSTD on both Balanced (%s) and StorageDense (%s)", balCol.Definition.Compression, denCol.Definition.Compression)
+	}
+	var balTailBytes, denTailBytes int
+	for bi := 1; bi < numBlocks; bi++ {
+		balTailBytes += balCol.Blocks[bi].Descriptor.StoredBytes
+		denTailBytes += denCol.Blocks[bi].Descriptor.StoredBytes
+	}
+	if denTailBytes >= balTailBytes {
+		t.Fatalf("expected multi-block GoalStorageDense blocks 1..N (%dB) < GoalBalanced (%dB) using locked BetterCompression", denTailBytes, balTailBytes)
+	}
+
+	// Verify shouldUseFrontCodedDictionaryBlock respects HasGoal directly.
+	if !shouldUseFrontCodedDictionaryBlock(64<<10, 10000, CompressionZSTD, 9400, CompressionZSTD, true, AutoCodecOptions{
+		HasGoal: true,
+		Goal:    compresspolicy.GoalStorageDense,
+		Tier:    compresspolicy.TierGen1ColumnL1,
+	}) {
+		t.Fatal("expected GoalStorageDense to accept 6% front-coded savings")
+	}
+	if shouldUseFrontCodedDictionaryBlock(64<<10, 10000, CompressionZSTD, 9400, CompressionZSTD, true, AutoCodecOptions{
+		HasGoal: true,
+		Goal:    compresspolicy.GoalBalanced,
+		Tier:    compresspolicy.TierGen1ColumnL1,
+	}) {
+		t.Fatal("expected GoalBalanced to reject 6% front-coded savings (< 12%)")
+	}
+}

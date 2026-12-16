@@ -147,6 +147,10 @@ transactions. `RESET default_transaction_isolation` restores the pgwire default.
 `SET TRANSACTION` before the first query. `AND CHAIN` keeps that level.
 `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` are supported.
 Rolling back to a savepoint also restores the previous isolation default.
+In the extended protocol, session defaults remain provisional until Sync or
+an explicit commit, including changes issued before the first write. A failed
+implicit cycle discards them. Outside a transaction, `DISCARD ALL` restores
+the read-committed default for the next borrower of the connection.
 
 ## Fail-Closed Boundaries & Non-Goals
 

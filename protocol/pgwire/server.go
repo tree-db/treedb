@@ -994,7 +994,7 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		}
 		return c.wc.flush()
 	}
-	if c.implicitTx != nil {
+	if c.implicitTx != nil || (c.tx == nil && len(c.isolation.changes) > 0) {
 		c.closeAllPortals()
 		if err := c.commitImplicitTx(); err != nil {
 			return c.failSimple(err)
@@ -1835,6 +1835,9 @@ func (c *connHandler) ensureImplicitTx() error {
 
 func (c *connHandler) commitImplicitTx() error {
 	if c.implicitTx == nil {
+		if c.tx == nil && len(c.isolation.changes) > 0 {
+			c.finishIsolation(true)
+		}
 		return nil
 	}
 	tx := c.implicitTx
@@ -1846,6 +1849,9 @@ func (c *connHandler) commitImplicitTx() error {
 
 func (c *connHandler) rollbackImplicitTx() {
 	if c.implicitTx == nil {
+		if c.tx == nil && len(c.isolation.changes) > 0 {
+			c.finishIsolation(false)
+		}
 		return
 	}
 	tx := c.implicitTx
@@ -2598,7 +2604,7 @@ func isUnsupportedSetTxnMode(s string) (string, bool) {
 	return "", false
 }
 
-func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16) (bool, error) {
+func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16) (bool, error) {
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
 		return false, nil
@@ -2608,7 +2614,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "CONSTRAINTS") {
 			return false, nil // Forward SET CONSTRAINTS to TreeDB/sql.
 		}
-		if handled, err := c.handleIsolation(s); handled {
+		if handled, err := c.handleIsolation(s, !simpleQuery); handled {
 			return true, err
 		}
 		if mode, unsupported := isUnsupportedSetTxnMode(s); unsupported {
@@ -2648,7 +2654,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 			return true, &PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("unrecognized configuration parameter %q", param)}
 		}
 		cols := []colDesc{{Name: param, OID: OIDText, Format: format}}
-		if sendRowDesc {
+		if simpleQuery {
 			if err := c.wc.writeRowDescription(cols); err != nil {
 				return true, err
 			}
@@ -2659,12 +2665,16 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 		return true, c.wc.writeCommandComplete("SHOW")
 
 	case "RESET":
-		if handled, err := c.handleIsolation(s); handled {
+		if handled, err := c.handleIsolation(s, !simpleQuery); handled {
 			return true, err
 		}
 		return true, c.wc.writeCommandComplete("RESET")
 
 	case "DISCARD":
+		all := len(fields) > 1 && strings.EqualFold(fields[1], "ALL")
+		if all && (c.tx != nil || c.implicitTx != nil) {
+			return true, &PGError{Code: SQLStateActiveSQLTransaction, Message: "DISCARD ALL cannot run inside a transaction block"}
+		}
 		for name, ps := range c.stmts {
 			if ps.stmt != nil {
 				_ = ps.stmt.Close()
@@ -2681,6 +2691,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 			if err := c.execSessionSQL("DEALLOCATE ALL"); err != nil {
 				return true, err
 			}
+		}
+		if all {
+			c.setIsolationDefault(stdsql.LevelReadCommitted, false, !simpleQuery)
 		}
 		return true, c.wc.writeCommandComplete("DISCARD ALL")
 
@@ -2722,7 +2735,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 				c.txHasExecutedQuery = true
 			}
 			cols := []colDesc{{Name: "pg_backend_pid", OID: OIDInt4, Format: format}}
-			if sendRowDesc {
+			if simpleQuery {
 				if err := c.wc.writeRowDescription(cols); err != nil {
 					return true, err
 				}
@@ -2737,7 +2750,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 				c.txHasExecutedQuery = true
 			}
 			cols := []colDesc{{Name: "version", OID: OIDText, Format: format}}
-			if sendRowDesc {
+			if simpleQuery {
 				if err := c.wc.writeRowDescription(cols); err != nil {
 					return true, err
 				}
@@ -2756,7 +2769,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 				dbName = "treedb"
 			}
 			cols := []colDesc{{Name: "current_database", OID: OIDText, Format: format}}
-			if sendRowDesc {
+			if simpleQuery {
 				if err := c.wc.writeRowDescription(cols); err != nil {
 					return true, err
 				}
@@ -2771,7 +2784,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 				c.txHasExecutedQuery = true
 			}
 			cols := []colDesc{{Name: "?column?", OID: OIDInt4, Format: format}}
-			if sendRowDesc {
+			if simpleQuery {
 				if err := c.wc.writeRowDescription(cols); err != nil {
 					return true, err
 				}

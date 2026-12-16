@@ -118,7 +118,7 @@ func (c *connHandler) setCurrentOptions(opts *stdsql.TxOptions, tag string) erro
 	return c.wc.writeCommandComplete(tag)
 }
 
-func (c *connHandler) handleIsolation(sql string) (bool, error) {
+func (c *connHandler) handleIsolation(sql string, extended bool) (bool, error) {
 	toks, err := tokenizeSQL(sql)
 	if err != nil || len(toks) < 2 {
 		return false, nil
@@ -193,10 +193,17 @@ func (c *connHandler) handleIsolation(sql string) (bool, error) {
 		opts.Isolation = level
 		return true, c.setCurrentOptions(opts, tag)
 	}
-	if c.tx != nil || c.implicitTx != nil {
+	c.setIsolationDefault(level, local, extended)
+	return true, c.wc.writeCommandComplete(tag)
+}
+
+// Extended Execute may precede the first statement that opens a database/sql
+// transaction. Keep the setting provisional until that cycle's Sync, even
+// when there is no physical transaction to commit or roll back.
+func (c *connHandler) setIsolationDefault(level stdsql.IsolationLevel, local, extended bool) {
+	if extended || c.tx != nil || c.implicitTx != nil {
 		c.isolation.changes = append(c.isolation.changes, isolationChange{len(c.savepointNames), local, level})
 	} else if !local {
 		c.isolation.session = level
 	}
-	return true, c.wc.writeCommandComplete(tag)
 }

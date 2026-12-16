@@ -1063,3 +1063,59 @@ func TestPGWire_PG17_ImplicitIsolationAfterDML(t *testing.T) {
 		})
 	}
 }
+
+func TestPGWire_PG17_IsolationSessionReset(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "SET default_transaction_isolation='repeatable read'", 'I')
+	mustExecOK(t, c, "DISCARD ALL", 'I')
+	mustExecOK(t, c, "BEGIN", 'T')
+	mustScalarEq(t, c, "SHOW transaction_isolation", "read committed")
+	mustExecErrCode(t, c, "DISCARD ALL", "25001", 'E')
+	mustExecOK(t, c, "ROLLBACK", 'I')
+}
+
+func TestPGWire_PG17_IsolationSessionPipeline(t *testing.T) {
+	for _, tc := range []struct{ stmt, tag, before, after string }{
+		{"SET default_transaction_isolation='serializable'", "SET", "repeatable read", "serializable"},
+		{"RESET default_transaction_isolation", "RESET", "repeatable read", "read committed"},
+		{"SET LOCAL default_transaction_isolation='serializable'", "SET", "repeatable read", "repeatable read"},
+	} {
+		t.Run(tc.stmt, func(t *testing.T) {
+			env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+			c := dialPG(t, "tcp", env.addr, false)
+			defer c.close()
+			mustExecOK(t, c, "SET default_transaction_isolation='repeatable read'", 'I')
+			for _, fail := range []bool{true, false} {
+				c.writeParse("", tc.stmt, nil)
+				c.writeBind("", "", nil, nil, nil)
+				c.writeExecute("", 0)
+				if fail {
+					c.writeParse("", "SET default_transaction_isolation='invalid'", nil)
+					c.writeBind("", "", nil, nil, nil)
+					c.writeExecute("", 0)
+				}
+				c.writeSync()
+				expectMsg(t, c, respParseComplete)
+				expectMsg(t, c, respBindComplete)
+				expectCommandComplete(t, c, tc.tag)
+				want := tc.after
+				if fail {
+					expectMsg(t, c, respParseComplete)
+					expectMsg(t, c, respBindComplete)
+					typ, payload, err := c.readMsg()
+					if err != nil || typ != respError || parseErrorPayload(payload).Code != "22023" {
+						t.Fatalf("wanted 22023 after Execute, got %q %s %v", typ, payload, err)
+					}
+					want = tc.before
+				}
+				expectReady(t, c, 'I')
+				mustScalarEq(t, c, "SHOW default_transaction_isolation", want)
+				mustExecOK(t, c, "BEGIN", 'T')
+				mustScalarEq(t, c, "SHOW transaction_isolation", want)
+				mustExecOK(t, c, "ROLLBACK", 'I')
+			}
+		})
+	}
+}

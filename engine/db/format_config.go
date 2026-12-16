@@ -157,6 +157,14 @@ func formatConfigFromOptionsPreservingRequiredFeatures(opts Options) (FormatConf
 	}
 	if ok {
 		cfg.RelaxedStandaloneWALStream = existing.RelaxedStandaloneWALStream
+		if opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+			// Runtime CompressionGoal overrides must not clobber persisted
+			// format.json value-log codec settings on an existing store.
+			cfg.ValueLogCompression = existing.ValueLogCompression
+			cfg.ValueLogBlockCodec = existing.ValueLogBlockCodec
+			cfg.ValueLogAutoPolicy = existing.ValueLogAutoPolicy
+			cfg.AllowOuterLeafZSTD = existing.AllowOuterLeafZSTD
+		}
 		if cfg.StoreID == 0 && existing.StoreID != 0 {
 			cfg.StoreID = existing.StoreID
 		}

@@ -38,6 +38,17 @@ const (
 	ValueLogCompressionAuto  = db.ValueLogCompressionAuto
 )
 
+type CompressionGoal = db.CompressionGoal
+
+const (
+	CompressionGoalAuto         = db.CompressionGoalAuto
+	CompressionGoalBalanced     = db.CompressionGoalBalanced
+	CompressionGoalWriteSpeed   = db.CompressionGoalWriteSpeed
+	CompressionGoalReadLatency  = db.CompressionGoalReadLatency
+	CompressionGoalStorageDense = db.CompressionGoalStorageDense
+	CompressionGoalOff          = db.CompressionGoalOff
+)
+
 type ValueLogBlockCodec = db.ValueLogBlockCodec
 
 const (

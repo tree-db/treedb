@@ -139,6 +139,64 @@ BSON null counts as a value. Malformed elements encountered during projection
 still return an error, and projection may stop once all requested slots are
 resolved.
 
+## Indexed BSON lookups through SQL
+
+A unique BSON index on an integer field does not guarantee a point
+lookup. For example, compare the following table to one loaded with
+the same documents and no index.
+
+```sql
+CREATE TABLE indexed_docs (id BIGINT, bucket BIGINT, payload BYTEA)
+  ENGINE = document WITH (document_format = 'bson');
+CREATE UNIQUE INDEX indexed_docs_id ON indexed_docs (id ASC)
+  WITH (value_type='int64');
+EXPLAIN SELECT id,bucket,payload FROM indexed_docs WHERE id=42;
+EXPLAIN SELECT id,bucket,payload FROM indexed_docs
+  WHERE id>=42 AND id<=169 ORDER BY id;
+```
+
+At [237a333](https://github.com/tree-db/treedb/commit/237a3332e18903f53c95b11533cc87edba69b399),
+both tables used `parallel_projected_scan` with no selected index.
+The same held for binary parameters with `$1::bigint` and
+`$2::bigint`. A NativeWire document key lookup exercises a different
+operation. SQL here tests a field in the document.
+
+The scan can encounter a projection error before it filters out a row.
+For example, selecting `id,bucket` for `id=1` can fail if the row with
+`id=2` contains a fractional Decimal128 bucket. The scan also enforces
+`MaxScanDocs`. Reading only matching index entries would miss both
+failures. The regression tests show this difference and check the first
+occurrence of a duplicate BSON key.
+
+An indexed implementation would need to prove that top-level types,
+ordering and casts agree, account for skipped errors and scan limits,
+and preserve row-level security, residual filters and cancellation.
+Use the scan when these conditions cannot be established. The test
+probe reads candidates and their binary payloads from one collection
+read view. The captured values survive a concurrent replacement and
+deletion. A new view observes each change. This proves snapshot
+consistency for the probe alone.
+
+Run from the repository root on Linux. The tests log the plans. The
+benchmarks use 64,000 documents per table with 128-byte payloads. Each
+client warms up with 12 reads. The timed visits alternate table order
+for three pairs at one and four clients. The row control requests two
+rows through a secondary index with command WAL durability. Documents
+use the durable profile settings of `treedb-pgwire -bench-tuning`.
+
+```sh
+export GOMAXPROCS=2 GOFLAGS=-p=2 GOWORK=off
+go test ./query ./protocol/pgwire -count=1 -v -run BSONInt64
+go test -c -o /tmp/bson-read.test ./protocol/pgwire
+/tmp/bson-read.test -test.run '^$' -test.bench '^BenchmarkPGWire_BSONInt64RowGuard' -test.benchtime 20000x -test.benchmem
+/tmp/bson-read.test -test.run '^$' -test.bench '^BenchmarkPGWire_BSONInt64(Point|Range128)$' -test.benchtime 100x -test.benchmem -test.cpuprofile /tmp/bson.cpu -test.memprofile /tmp/bson.heap -test.timeout 20m
+go tool pprof -top /tmp/bson-read.test /tmp/bson.cpu
+go tool pprof -top -sample_index=alloc_space /tmp/bson-read.test /tmp/bson.heap
+```
+
+See the [measured scan cost and profiles](https://github.com/tree-db/treedb-bench/blob/3d55739fefaf4b5ca6944d7988a0b4805a251650/docs/benchmarks/pg17-baseline/bson/README.md)
+for the per-visit results and the limits of this comparison.
+
 ## Bounded secondary reads
 
 Prepared pgwire queries and Embedded SQL can read a bounded range from an

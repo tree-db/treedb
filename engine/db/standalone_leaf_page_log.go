@@ -3,7 +3,9 @@ package db
 import (
 	"fmt"
 
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -23,6 +25,7 @@ type LeafPageLogCloser interface {
 // users that enable IndexOuterLeavesInValueLog without the cached layer.
 type StandaloneLeafPageLogOptions struct {
 	MaxSegmentBytes    int64
+	CompressionGoal    CompressionGoal
 	Compression        ValueLogCompressionMode
 	AutoPolicy         ValueLogAutoPolicy
 	BlockCodec         ValueLogBlockCodec
@@ -78,8 +81,29 @@ func NewStandaloneLeafPageLog(dir string, opts StandaloneLeafPageLogOptions) (Le
 	}
 	writer.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, leafStartSeq)
 	writer.nextRID = nextRID
-	writer.blockCompression = compression != ValueLogCompressionOff
+	leafIntent := compresspolicyIntentFromOptions(
+		compresspolicy.TierGen0HotLeaf,
+		opts.CompressionGoal,
+		DurabilityWALOffRelaxed,
+		compression,
+		opts.AutoPolicy,
+		opts.BlockCodec,
+		opts.AllowOuterLeafZSTD,
+		false,
+	)
+	leafDec := compresspolicy.Resolve(leafIntent, compresspolicy.StreamObservation{})
+	writer.blockCompression = leafDec.Enabled
 	writer.blockCodec = valuelogBlockCodecFromDB(opts.BlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(compression, opts.AutoPolicy, opts.BlockCodec, true, opts.AllowOuterLeafZSTD)
+	if leafDec.Enabled && leafDec.Codec != valuelog.BlockCodecNone {
+		writer.leafBlockCodec = leafDec.Codec
+	} else {
+		writer.leafBlockCodec = valuelogBlockCodecFromDB(opts.BlockCodec)
+	}
+	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(leafDec.ZSTDLevel)
+	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(leafDec.ZSTDLevel)
+	if opts.CompressionGoal == CompressionGoalReadLatency {
+		writer.blockBatchMaxKLimit = leafDec.MaxFrameK
+		writer.blockBatchMaxRawCap = leafDec.TargetFrameBytes
+	}
 	return writer, nil
 }

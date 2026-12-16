@@ -54,6 +54,7 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 		return nil, nil, err
 	}
 
+	callerAllowOuterLeafZSTD := opts.ValueLog.AllowOuterLeafZSTD
 	// Apply persisted storage/runtime knobs so direct maintenance opens agree
 	// with the on-disk format and compression policy used by the DB.
 	if opts.IgnoreFormatConfig {
@@ -69,6 +70,13 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
 			cfg.ApplyToOptions(&opts)
 		}
+	}
+	applyEnvCompressionGoalOverride(&opts)
+	if opts.ValueLog.CompressionGoal != CompressionGoalAuto && callerAllowOuterLeafZSTD {
+		opts.ValueLog.AllowOuterLeafZSTD = true
+	}
+	if err := applyCompressionGoalOptions(&opts); err != nil {
+		return nil, nil, err
 	}
 
 	opts.Dir = dir

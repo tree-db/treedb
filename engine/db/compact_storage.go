@@ -15,6 +15,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/pager"
@@ -189,7 +190,19 @@ type CompactStorageOptions struct {
 	// concurrent writes advance CommitSeq during the scan. Fenced deletion
 	// audits always require exact revalidation, and stale-accepted audits
 	// never update valueLogRefTracker or populate the audit reuse session.
+	// When DryRun is also true and O(1) index freelist metadata already proves
+	// actionable index vacuum debt, CompactStoragePlan takes the metadata-first
+	// fast path (O(1) in B-tree/payload size; zero index walks or outer-leaf
+	// reads/decryptions, plus O(segment_files) stat usage for Before/After).
 	AllowStaleAuditSnapshot bool
+
+	// MetadataOnly restricts CompactStoragePlan (DryRun) to metadata-only debt
+	// assessment (durable/allocator freelist page counts, warm ref-tracker and
+	// leaf-generation cache lookups, and O(segment_files) stat-based domain
+	// usage) without walking the B-tree index or reading/decrypting outer leaf
+	// pages in leaf_vlog (O(1) in database page and payload size). Ignored when
+	// DryRun is false.
+	MetadataOnly bool
 
 	// SyncEachPhase asks rewrite/pack phases to fsync each durable batch.
 	SyncEachPhase bool
@@ -369,6 +382,8 @@ type CompactStorageAuditStats struct {
 	PointerProjections            uint64 `json:"pointer_projections"`
 	GroupedRecordDedupeHits       uint64 `json:"grouped_record_dedupe_hits"`
 	PhysicalBytesRead             uint64 `json:"physical_bytes_read"`
+	OuterLeafReads                uint64 `json:"outer_leaf_reads,omitempty"`
+	MetadataFastPath              bool   `json:"metadata_fast_path,omitempty"`
 	LastStructuralReuseMissReason string `json:"last_structural_reuse_miss_reason,omitempty"`
 }
 
@@ -836,6 +851,14 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	}
 	stats.Before = before
 
+	if opts.DryRun {
+		if fastStats, used, err := db.tryCompactStorageMetadataFastPlan(ctx, opts, before, owner); err != nil {
+			return stats, err
+		} else if used {
+			return fastStats, nil
+		}
+	}
+
 	if !opts.DryRun && db.indexOuterLeavesInValueLog {
 		commitSeq := uint64(1)
 		if state, ok := db.StateToken(); ok && state.CommitSeq != 0 {
@@ -928,6 +951,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			rewriteOpts.MaxSegmentBytes = opts.ValueLogRewriteMaxSegmentBytes
 			rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
 			rewriteOpts.ReserveRIDs = opts.ReserveRIDs
+			rewriteOpts.compressionTier = compresspolicy.TierColdCompact
 			rewrite, err := db.valueLogRewriteOnlineWithOwner(ctx, rewriteOpts, !maintenanceLocked, owner)
 			stats.ValueLogRewrite = rewrite
 			return err
@@ -1052,6 +1076,17 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 				if len(stats.Phases) > 0 {
 					phase := &stats.Phases[len(stats.Phases)-1]
 					phase.Status = CompactStoragePhaseStatusUnsupported
+					phase.Reason = packErr.Error()
+					phase.Skipped = true
+					phase.SkipReason = packErr.Error()
+				}
+				leafPackPassesRemaining = 0
+				break
+			}
+			if opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr) {
+				if len(stats.Phases) > 0 {
+					phase := &stats.Phases[len(stats.Phases)-1]
+					phase.Status = CompactStoragePhaseStatusDeferred
 					phase.Reason = packErr.Error()
 					phase.Skipped = true
 					phase.SkipReason = packErr.Error()
@@ -1545,10 +1580,17 @@ func (db *DB) compactStorageIndexChunkSlackReclaimable(opts CompactStorageOption
 	if livePages := report.UserPages + report.CollectionRootPages + report.SystemPages; livePages > 0 {
 		estPages = slotCopies*livePages + compactStorageIndexChunkSlackOverheadPages
 	} else {
-		estPages = report.TotalPages
-		if report.FreelistReclaimablePages < estPages {
-			estPages -= report.FreelistReclaimablePages
+		estLiveUpper := report.TotalPages
+		if report.FreelistReclaimablePages < estLiveUpper {
+			estLiveUpper -= report.FreelistReclaimablePages
 		}
+		// Conservative upper bound matching slotCopies*livePages + overhead when
+		// live page counts were not walked (metadata-only path), so metadata-only
+		// chunk_slack never triggers when full planning rejects it.
+		if estLiveUpper > (^uint64(0)-compactStorageIndexChunkSlackOverheadPages)/slotCopies {
+			return false
+		}
+		estPages = slotCopies*estLiveUpper + compactStorageIndexChunkSlackOverheadPages
 	}
 	if estPages < 2 {
 		estPages = 2
@@ -1804,6 +1846,15 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 						phase.SkipReason = packErr.Error()
 					}
 					*leafPackPassesRemaining = 0
+				} else if opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr) {
+					if len(stats.Phases) > 0 {
+						phase := &stats.Phases[len(stats.Phases)-1]
+						phase.Status = CompactStoragePhaseStatusDeferred
+						phase.Reason = packErr.Error()
+						phase.Skipped = true
+						phase.SkipReason = packErr.Error()
+					}
+					*leafPackPassesRemaining = 0
 				} else {
 					return packErr
 				}
@@ -2043,7 +2094,10 @@ func compactStorageLeafPackSelectionErrorMeansNoDebt(err error) bool {
 	return errors.Is(err, errLeafGenerationPackSelectionThreshold)
 }
 
-const compactStorageLeafPackSkipRunCreated = "compact_storage_run_created"
+const (
+	compactStorageLeafPackSkipRunCreated = "compact_storage_run_created"
+	compactStorageLeafPackCopyAttempts   = 4
+)
 
 type compactStorageLeafPackPlanState struct {
 	key   treeReachabilityCacheKey
@@ -2191,7 +2245,7 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 	plan = compactStorageFilterIgnoredLeafPackPlan(plan, opts, ignoredRawFileIDs)
 	stats.Plan = plan
 	if plan.Admission != leafGenerationPlanAdmissionEligible {
-		stats.SkipReason = fmt.Sprintf("plan_admission:%s", plan.Admission)
+		stats.SkipReason = "plan_admission:" + string(plan.Admission)
 		return stats, nil
 	}
 	selection, err := SelectLeafGenerationPackCandidatesWithContext(ctx, plan, leafGenerationPackFromPlanSelectOptions(opts))
@@ -2199,7 +2253,7 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return stats, err
 		}
-		stats.SkipReason = fmt.Sprintf("selection:%v", err)
+		stats.SkipReason = "selection:" + err.Error()
 		return stats, nil
 	}
 	stats.Selection = selection
@@ -2207,6 +2261,9 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 	packOpts := leafGenerationPackFromPlanPackOptions(opts, selection.GenerationIDs)
 	packOpts.privateCOWOwner = owner
 	packOpts.skipLeafPageLogAdvance = true
+	packOpts.compressionTier = compresspolicy.TierColdCompact
+	packOpts.maxCopyAttempts = compactStorageLeafPackCopyAttempts
+	packOpts.shrinkBatchOnConflict = owner == nil
 	packStats, err := db.leafGenerationPackSelectedWithCarry(ctx, packOpts, selectedLeafGenerationPackPlan(selection), lockMaintenance, &carryResult)
 	if err != nil {
 		carry.invalidate()
@@ -2859,7 +2916,12 @@ func appendCompactStorageProtectedRootIDs(dst []uint64, src []uint64) []uint64 {
 }
 
 func compactStorageOnlineRewriteProtectedPaths(opts CompactStorageOptions) []string {
-	protectedPaths := compactStorageValueLogProtectedPaths(opts)
+	var protectedPaths []string
+	if opts.UnsafeValueLogReclaimFencedUnreferenced {
+		protectedPaths = compactStorageFencedValueLogProtectedPaths(opts)
+	} else {
+		protectedPaths = compactStorageValueLogProtectedPaths(opts)
+	}
 	if len(protectedPaths) == 0 {
 		// Sentinel keeps active-segment protection enabled for live online
 		// rewrite even when no concrete protected paths are currently known.
@@ -3270,14 +3332,23 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		}
 	}
 	ridAlloc := newRewriteRIDAllocator(nextRID, opts.ReserveRIDs)
+	compactIntent := db.compressPolicyIntent(compresspolicy.TierColdCompact)
+	compactDec := compresspolicy.Resolve(compactIntent, compresspolicy.StreamObservation{})
+	compactZSTDLevel := zstdEncoderLevelFromPolicy(compactDec.ZSTDLevel)
 	newWriter := func(startSeq uint32) *rewriteWriter {
 		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, 0, db.valueLogIdentityPins)
 		w.cipher = db.frameCipher
 		w.ConfigureLeafLog(LeafLogDirPath(db.dir), rewriteLeafLogLaneID, startSeq)
 		w.ridAlloc = ridAlloc
-		w.blockCompression = db.valueLogCompression != ValueLogCompressionOff
-		w.blockCodec = valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-		w.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
+		w.blockCompression = compactDec.Enabled
+		w.blockCodec = db.valueLogBlockCodecForTier(compresspolicy.TierColdCompact)
+		w.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierColdCompact)
+		w.blockZSTDLevel = compactZSTDLevel
+		w.leafBlockZSTDLevel = compactZSTDLevel
+		if db.valueLogCompressionGoal == CompressionGoalReadLatency {
+			w.blockBatchMaxKLimit = compactDec.MaxFrameK
+			w.blockBatchMaxRawCap = compactDec.TargetFrameBytes
+		}
 		return w
 	}
 	var (
@@ -3286,7 +3357,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		leafDictBytes       []byte
 		leafDictUseRawPages bool
 	)
-	if db.valueLogCompression != ValueLogCompressionOff {
+	if allowRewriteDictForIntent(compactIntent) {
 		var (
 			bootstrapWriter *rewriteWriter
 			bootstrapLog    LeafPageLog

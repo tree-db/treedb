@@ -942,9 +942,11 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			AllowStaleAuditSnapshot: true,
 		})
 		if err != nil {
+			partialCoreWork := compactStorageDidWork(coreStats)
+			anyWork := hookDidWork || partialCoreWork
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
-			if hookDidWork {
+			if anyWork {
 				w.compactions.Add(1)
 				w.lastCompactUnix.Store(now.Unix())
 			}
@@ -960,15 +962,15 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			if errors.Is(err, ErrCompactStorageAuditStale) {
 				if streak := w.staleAuditStreak.Add(1); streak >= 2 {
 					w.lastErr.Store(err.Error())
-					return hookDidWork, nil
+					return anyWork, nil
 				}
 			}
 			if isBenignBackgroundStorageCompactionError(err) {
 				w.lastErr.Store("")
-				return hookDidWork, nil
+				return anyWork, nil
 			}
 			w.lastErr.Store(err.Error())
-			return hookDidWork, err
+			return anyWork, err
 		}
 		coreRan = true
 		coreDidWork = compactStorageDidWork(coreStats)
@@ -1050,7 +1052,13 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					afterIndexVacuumUnsupported &&
 					reclaimedBytes < minProgress &&
 					!coreDidWork
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress)
+				// Transient phase deferral under concurrent foreground writes (such as
+				// leaf-generation-pack publish-basis contention) is active write
+				// contention, not static irreducible debt; do not engage a 10-minute
+				// exponential backoff that would starve compaction under steady writes.
+				deferredOnContention := compactStorageHasDeferredPhase(coreStats.Phases) &&
+					(coreDidWork || reclaimedBytes > 0 || afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq)
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || deferredOnContention)
 			}
 		}
 
@@ -1279,6 +1287,15 @@ func compactStoragePhaseUnsupported(phases []treedbdb.CompactStoragePhaseStats, 
 func compactStoragePhaseSucceeded(phases []treedbdb.CompactStoragePhaseStats, name string) bool {
 	for _, p := range phases {
 		if p.Name == name && p.Status == CompactStoragePhaseStatusSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
+func compactStorageHasDeferredPhase(phases []treedbdb.CompactStoragePhaseStats) bool {
+	for _, p := range phases {
+		if p.Status == CompactStoragePhaseStatusDeferred {
 			return true
 		}
 	}

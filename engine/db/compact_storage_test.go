@@ -1421,6 +1421,26 @@ func TestCompactStorageOnlineRewriteProtectedPaths_DefaultSentinel(t *testing.T)
 	}
 }
 
+func TestCompactStorageOnlineRewriteProtectedPaths_UsesFencedInUseWhenFenced(t *testing.T) {
+	opts := CompactStorageOptions{
+		ValueLogProtectedPathsFunc: func() []string {
+			return []string{"retained-stale-seg", "in-use-seg"}
+		},
+		ValueLogFencedProtectedPathsFunc: func() []string {
+			return []string{"in-use-seg"}
+		},
+	}
+	unfenced := compactStorageOnlineRewriteProtectedPaths(opts)
+	if !reflect.DeepEqual(unfenced, []string{"retained-stale-seg", "in-use-seg"}) {
+		t.Fatalf("unfenced online rewrite protected paths=%q want retained+in-use", unfenced)
+	}
+	opts.UnsafeValueLogReclaimFencedUnreferenced = true
+	fenced := compactStorageOnlineRewriteProtectedPaths(opts)
+	if !reflect.DeepEqual(fenced, []string{"in-use-seg"}) {
+		t.Fatalf("fenced online rewrite protected paths=%q want [in-use-seg]", fenced)
+	}
+}
+
 func TestCompactStorageFencedProtectedPathsIncludeExplicitPaths(t *testing.T) {
 	paths := compactStorageFencedValueLogProtectedPaths(CompactStorageOptions{
 		ValueLogProtectedPaths: []string{"explicit-a", "shared"},

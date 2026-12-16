@@ -30,6 +30,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/compression"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
@@ -9732,6 +9733,9 @@ type Options struct {
 	//
 	// Values <=0 use a default of 8.
 	ValueLogRawWritevMinBatchRecords int
+	// ValueLogCompressionGoal selects a high-level semantic compression intent:
+	// 0=auto, 1=balanced, 2=write_speed, 3=read_latency, 4=storage_dense, 5=off.
+	ValueLogCompressionGoal uint8
 	// ValueLogCompression selects value-log compression behavior:
 	// 0=default(unset; normalized to auto by TreeDB Open), 1=off, 2=block,
 	// 3=dict, 4=auto.
@@ -10310,6 +10314,7 @@ type DB struct {
 	forceValueLogPointers                bool
 	valueLogRawWritevMinAvgBytes         int
 	valueLogRawWritevMinRecords          int
+	valueLogCompressionGoal              compresspolicy.CompressionGoal
 	valueLogCompressionMode              uint8
 	valueLogBlockCodec                   valuelog.BlockCodec
 	valueLogBlockTargetBytes             int
@@ -14557,7 +14562,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			return nil, fcErr
 		}
 	}
-	reader, err := valuelog.NewManagerWithStableResourcePinRegistry(valueLogDir, valueLogIdentityPins)
+	reader, err := valuelog.NewManagerForBoundedRecoveryWithStableResourcePinRegistry(valueLogDir, valueLogIdentityPins)
 	if err != nil {
 		return nil, err
 	}
@@ -14567,11 +14572,21 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			_ = reader.Close()
 		}
 	}()
+	if sharer, ok := backend.(interface {
+		ShareValueLogReadHandles(*valuelog.Manager)
+	}); ok {
+		sharer.ShareValueLogReadHandles(reader)
+	}
 	if frameCipher != nil {
 		reader.SetCipher(frameCipher)
 	}
+	if err := reader.Refresh(); err != nil {
+		readerPendingOwnership = false
+		return nil, errors.Join(err, reader.Close())
+	}
 	if err := reader.AddScanDir(leafLogDir); err != nil {
-		return nil, err
+		readerPendingOwnership = false
+		return nil, errors.Join(err, reader.Close())
 	}
 	reader.SetDisableReadChecksum(opts.DisableReadChecksum)
 	reader.SetCurrentWritableMmapEnabled(opts.ValueLogCurrentWritableMmap)
@@ -14586,12 +14601,63 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		adaptiveBTreeMinItersSet = true
 	}
 
+	valueLogCompressionGoal := compresspolicy.CompressionGoal(opts.ValueLogCompressionGoal)
+	if !valueLogCompressionGoal.Valid() {
+		return nil, fmt.Errorf("cachingdb: invalid value-log compression goal %d", opts.ValueLogCompressionGoal)
+	}
 	valueLogCompressionMode := normalizeVlogCompressionMode(opts.ValueLogCompression)
 	if valueLogCompressionMode == vlogCompressionDefault {
 		// ValueLogCompression=0 is "unset/default" and resolves to auto mode.
 		valueLogCompressionMode = vlogCompressionAuto
 	}
 	valueLogBlockCodec := normalizeVlogBlockCodec(opts.ValueLogBlockCodec)
+	valueLogAllowOuterLeafZSTD := opts.ValueLogAllowOuterLeafZSTD
+	valueLogHotBlockCodecMinLZ := opts.ValueLogGenerationHotBlockCodecMinLZ
+	if valueLogCompressionGoal != compresspolicy.GoalAuto {
+		durability := compresspolicy.DurabilityStrictFsync
+		if disableJournal && !opts.ExternalCommandWAL {
+			durability = compresspolicy.DurabilityNoFsync
+		} else if opts.RelaxedSync {
+			durability = compresspolicy.DurabilityRelaxed
+		}
+		disableGen := valueLogGenerationPolicy != backenddb.ValueLogGenerationHotWarmCold
+		gen0Val := compresspolicy.Resolve(compresspolicy.Intent{
+			Goal:       valueLogCompressionGoal,
+			Tier:       compresspolicy.TierGen0HotValue,
+			Durability: durability,
+			Override:   compresspolicy.ExplicitOverride{DisableGenerational: disableGen},
+		}, compresspolicy.StreamObservation{})
+		gen0Leaf := compresspolicy.Resolve(compresspolicy.Intent{
+			Goal:       valueLogCompressionGoal,
+			Tier:       compresspolicy.TierGen0HotLeaf,
+			Durability: durability,
+			Override: compresspolicy.ExplicitOverride{
+				AllowOuterLeafZSTD:  valueLogAllowOuterLeafZSTD,
+				DisableGenerational: disableGen,
+			},
+		}, compresspolicy.StreamObservation{})
+		gen1 := compresspolicy.Resolve(compresspolicy.Intent{
+			Goal:       valueLogCompressionGoal,
+			Tier:       compresspolicy.TierGen1WarmRewrite,
+			Durability: durability,
+			Override:   compresspolicy.ExplicitOverride{DisableGenerational: disableGen},
+		}, compresspolicy.StreamObservation{})
+		if !gen0Val.Enabled && !gen1.Enabled {
+			valueLogCompressionMode = vlogCompressionOff
+			valueLogHotBlockCodecMinLZ = false
+		} else {
+			valueLogCompressionMode = vlogCompressionBlock
+			if gen1.Enabled && gen1.Codec != valuelog.BlockCodecNone {
+				valueLogBlockCodec = gen1.Codec
+			} else if gen0Val.Enabled && gen0Val.Codec != valuelog.BlockCodecNone {
+				valueLogBlockCodec = gen0Val.Codec
+			}
+			valueLogHotBlockCodecMinLZ = gen0Val.ShouldUpgradeAtGen1 &&
+				gen0Val.Codec == valuelog.BlockCodecMinLZ &&
+				compresspolicy.IsZSTDCodec(gen0Val.UpgradeCodec)
+			valueLogAllowOuterLeafZSTD = compresspolicy.IsZSTDCodec(gen0Leaf.Codec)
+		}
+	}
 	valueLogBlockTargetBytes := valuelog.NormalizeBlockTargetCompressedBytes(opts.ValueLogBlockTargetCompressedBytes)
 	valueLogIncompressibleHold := opts.ValueLogIncompressibleHoldBytes
 	if valueLogIncompressibleHold <= 0 {
@@ -14873,9 +14939,10 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		forceValueLogPointers:                      opts.ForceValueLogPointers,
 		valueLogRawWritevMinAvgBytes:               valueLogRawWritevMinAvgBytes,
 		valueLogRawWritevMinRecords:                valueLogRawWritevMinRecords,
+		valueLogCompressionGoal:                    valueLogCompressionGoal,
 		valueLogCompressionMode:                    uint8(valueLogCompressionMode),
 		valueLogBlockCodec:                         valueLogBlockCodec,
-		valueLogAllowOuterLeafZSTD:                 opts.ValueLogAllowOuterLeafZSTD,
+		valueLogAllowOuterLeafZSTD:                 valueLogAllowOuterLeafZSTD,
 		valueLogLeafHotMinLZDisabled:               !envBoolDefaultTrue(envLeafVlogHotMinLZ),
 		valueLogAsyncWritebackDisabled:             !envBoolDefaultTrue(envVlogAsyncWriteback),
 		valueLogAppendLanesOverride:                envNativeRootValueLogAppendLanesOverride(),
@@ -14884,7 +14951,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogIncompressibleProbe:                uint64(valueLogIncompressibleProbe),
 		valueLogAutoPolicy:                         uint8(valueLogAutoPolicy),
 		valueLogGenerationPolicy:                   valueLogGenerationPolicyUint8,
-		valueLogHotBlockCodecMinLZ:                 opts.ValueLogGenerationHotBlockCodecMinLZ,
+		valueLogHotBlockCodecMinLZ:                 valueLogHotBlockCodecMinLZ,
 		valueLogGenerationLeafTarget:               valueLogGenerationLeafTarget,
 		valueLogGenerationHotTarget:                valueLogGenerationHotTarget,
 		valueLogGenerationWarmTarget:               valueLogGenerationWarmTarget,
@@ -18274,6 +18341,11 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 				}
 			}
 		}
+		if writeMode == vlogWriteBlock && dictID == 0 {
+			if hotCodec, ok := db.preferHotValueLogBlockCodec(l, blockCodec); ok {
+				blockCodec = hotCodec
+			}
+		}
 		return queuedVlogRequestPlan{
 			writeMode:  writeMode,
 			blockCodec: blockCodec,
@@ -18358,6 +18430,11 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 				blockCodec = chooseRetainedStorageFirstBlockCodecForPolicy(l, db.valueLogBlockCodec, mode, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 				dictID = 0
 				dict = nil
+			}
+		}
+		if writeMode == vlogWriteBlock && dictID == 0 {
+			if hotCodec, ok := db.preferHotValueLogBlockCodec(l, blockCodec); ok {
+				blockCodec = hotCodec
 			}
 		}
 

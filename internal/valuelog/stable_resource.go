@@ -357,7 +357,7 @@ func stableResourceTokenFromOriginal(file *File, fileID uint32, registration Sta
 			token = nil
 		}
 	}()
-	return stableValueLogResourceToken(file.File, fileID, registration, namespace, false)
+	return stableValueLogResourceToken(file.File, file.sharedFile, fileID, registration, namespace, false)
 }
 
 func (m *Manager) borrowOriginalStableFile(fileID uint32) (*File, *rootpublication.IdentityPinRegistry, error) {
@@ -575,7 +575,7 @@ func (m *Manager) StableExistingPhysicalResourceToken(
 	if err != nil {
 		return nil, err
 	}
-	spec.File, spec.PinRegistry = file.File, registry
+	spec.File, spec.SharedReadFile, spec.PinRegistry = file.File, file.sharedFile, registry
 	// This runs after namespace and temporary File cleanup. Never return a
 	// private token alongside a cleanup error that would make callers lose it.
 	defer func() {
@@ -2194,10 +2194,10 @@ func (w *Writer) stableResourceTokenAfterFlushWithContentState(registration Stab
 		return nil, err
 	}
 	defer namespace.Release()
-	return stableValueLogResourceToken(w.f, w.fileID, registration, namespace, contentSynced)
+	return stableValueLogResourceToken(w.f, nil, w.fileID, registration, namespace, contentSynced)
 }
 
-func stableValueLogResourceToken(file *os.File, fileID uint32, registration StableResourceRegistration, namespace *rootpublication.StableNamespaceToken, contentSynced bool) (*rootpublication.StableResourceToken, error) {
+func stableValueLogResourceToken(file *os.File, sharedFile *stableio.SharedReadFile, fileID uint32, registration StableResourceRegistration, namespace *rootpublication.StableNamespaceToken, contentSynced bool) (*rootpublication.StableResourceToken, error) {
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
@@ -2224,7 +2224,7 @@ func stableValueLogResourceToken(file *os.File, fileID uint32, registration Stab
 	spec := rootpublication.StableResourceSpec{
 		MetadataOwner: registration.MetadataOwner, Kind: kind, LogicalLane: registration.LogicalLane,
 		ResourceID: strconv.FormatUint(uint64(fileID), 10), Generation: registration.Generation,
-		DiagnosticPath: registration.DiagnosticPath, File: file, Frontier: frontier,
+		DiagnosticPath: registration.DiagnosticPath, File: file, SharedReadFile: sharedFile, Frontier: frontier,
 		Digest: registration.Digest, Reachability: registration.Reachability, Namespace: namespace,
 		ContentSynced: contentSynced, PinRegistry: registration.PinRegistry,
 	}
@@ -2520,7 +2520,7 @@ func (w *Writer) RotateToWithStableResources(path string, fileID uint32, syncCur
 		w.releaseUnusedStableToken(closedToken)
 		return nil, pendingValueLogFailure(w.stableParent, prepared, path, err)
 	}
-	activeToken, err := stableValueLogResourceToken(prepared, fileID, normalizedActive, namespace, false)
+	activeToken, err := stableValueLogResourceToken(prepared, nil, fileID, normalizedActive, namespace, false)
 	namespace.Release()
 	if err != nil {
 		w.releaseUnusedStableToken(closedToken)

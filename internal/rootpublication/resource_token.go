@@ -429,10 +429,15 @@ type StableResourceSpec struct {
 	Generation      uint64
 	DiagnosticPath  string
 	File            *os.File
-	Frontier        DurableFrontier
-	Digest          [32]byte
-	Reachability    ReachabilityField
-	Namespace       *StableNamespaceToken
+	// SharedReadFile, when non-nil and matching File on a platform whose default
+	// sync contract works on read-only handles (or when SyncThrough /
+	// OwnedOperations owns sync), lets the token retain a reference on the
+	// caller's shared read-only FD instead of duplicating another OS FD.
+	SharedReadFile *stableio.SharedReadFile
+	Frontier       DurableFrontier
+	Digest         [32]byte
+	Reachability   ReachabilityField
+	Namespace      *StableNamespaceToken
 	// LogicalObligations retains immutable logical references that share this
 	// physical resource and must survive physical pin coalescing.
 	LogicalObligations []StableLogicalObligation
@@ -497,6 +502,7 @@ type StableResourceToken struct {
 	stability          ResourceStability
 	namespace          *StableNamespaceToken
 	pinned             *os.File
+	sharedPinnedFile   *stableio.SharedReadFile
 	pinnedRefs         *atomic.Int64
 	flush              resourceOperation
 	sync               resourceOperation
@@ -586,21 +592,34 @@ func initializeStableResourceToken(spec StableResourceSpec, normalized []StableL
 	if !ok {
 		return nil, fmt.Errorf("%w: no stability policy for reachability field %q", ErrUnresolvedResource, spec.Reachability)
 	}
-	duplicate := duplicateStableFile
-	if spec.SyncThrough == nil && spec.OwnedOperations == nil {
-		// The default Windows durability barrier needs a private write-capable
-		// reopen even when the producer retains only a read handle. A custom
-		// sync callback owns its handle contract, so preserve the source access
-		// rights (and support non-disk handles used by custom barriers).
-		duplicate = duplicateStableSyncFile
-	}
-	pinned, err := duplicate(spec.File)
-	if err != nil {
-		return nil, fmt.Errorf("duplicate stable resource handle: %w", err)
+	var pinned *os.File
+	var sharedFile *stableio.SharedReadFile
+	if spec.SharedReadFile != nil && spec.SharedReadFile.File() == spec.File &&
+		(canShareReadOnlyPinnedFile() || spec.SyncThrough != nil || spec.OwnedOperations != nil) {
+		if !spec.SharedReadFile.Retain() {
+			return nil, fmt.Errorf("retain shared stable resource handle: %w", os.ErrClosed)
+		}
+		pinned = spec.SharedReadFile.File()
+		sharedFile = spec.SharedReadFile
+	} else {
+		duplicate := duplicateStableFile
+		if spec.SyncThrough == nil && spec.OwnedOperations == nil {
+			// The default Windows durability barrier needs a private write-capable
+			// reopen even when the producer retains only a read handle. A custom
+			// sync callback owns its handle contract, so preserve the source access
+			// rights (and support non-disk handles used by custom barriers).
+			duplicate = duplicateStableSyncFile
+		}
+		var err error
+		pinned, err = duplicate(spec.File)
+		if err != nil {
+			return nil, fmt.Errorf("duplicate stable resource handle: %w", err)
+		}
 	}
 	var pinnedRefs *atomic.Int64
 	if spec.physicalBacking != nil {
 		spec.physicalBacking.file = pinned
+		spec.physicalBacking.sharedFile = sharedFile
 		pinnedRefs = &spec.physicalBacking.refs
 	} else {
 		pinnedRefs = &atomic.Int64{}
@@ -609,7 +628,11 @@ func initializeStableResourceToken(spec StableResourceSpec, normalized []StableL
 	closeOnError := true
 	defer func() {
 		if closeOnError && spec.physicalBacking == nil {
-			_ = pinned.Close()
+			if sharedFile != nil {
+				_ = sharedFile.Release()
+			} else {
+				_ = pinned.Close()
+			}
 		}
 	}()
 	stat, err := pinned.Stat()
@@ -674,7 +697,7 @@ func initializeStableResourceToken(spec StableResourceSpec, normalized []StableL
 		generation: spec.Generation, diagnosticPath: filepath.ToSlash(spec.DiagnosticPath),
 		identity: identity, frontier: cloneDurableFrontier(spec.Frontier), digest: spec.Digest,
 		reachability: spec.Reachability, logicalObligations: logicalObligations,
-		stability: stability, namespace: spec.Namespace, pinned: pinned, pinnedRefs: pinnedRefs,
+		stability: stability, namespace: spec.Namespace, pinned: pinned, sharedPinnedFile: sharedFile, pinnedRefs: pinnedRefs,
 		flush: flush, sync: syncThrough, writebackEligible: writebackEligible, onRelease: spec.OnRelease, identityPin: identityPin,
 		releaseObservation: spec.releaseObservation, physicalBacking: spec.physicalBacking, ownedOperations: spec.OwnedOperations,
 	}
@@ -767,7 +790,7 @@ func (token *StableResourceToken) cloneSharedPinnedDirectory(logicalLane, resour
 		identity: token.identity, frontier: cloneDurableFrontier(frontier), digest: token.digest,
 		reachability: reachability, logicalObligations: stableLogicalObligationList(logicalObligations),
 		directory: directory,
-		stability: token.stability, namespace: token.namespace, pinned: token.pinned, pinnedRefs: token.pinnedRefs,
+		stability: token.stability, namespace: token.namespace, pinned: token.pinned, sharedPinnedFile: token.sharedPinnedFile, pinnedRefs: token.pinnedRefs,
 		flush: token.flush, sync: token.sync,
 		syncedFrontier: cloneDurableFrontier(token.syncedFrontier), hasSyncedFrontier: token.hasSyncedFrontier, writebackEligible: token.writebackEligible,
 		onRelease: onRelease, identityPin: identityPin, physicalBacking: token.physicalBacking, observationCleanup: observation,
@@ -1013,7 +1036,7 @@ func (token *StableResourceToken) releasePinned() (err error) {
 	if err = token.releasePinnedReference(); err != nil {
 		return err
 	}
-	token.pinned, token.pinnedRefs, token.physicalBacking = nil, nil, nil
+	token.pinned, token.sharedPinnedFile, token.pinnedRefs, token.physicalBacking = nil, nil, nil, nil
 	if token.namespace != nil && token.importedSource == nil {
 		if err = token.namespace.release(); err != nil {
 			return err
@@ -1055,6 +1078,9 @@ func (token *StableResourceToken) releasePinnedReference() error {
 		return token.physicalBacking.release()
 	}
 	if token.pinnedRefs == nil || token.pinnedRefs.Add(-1) == 0 {
+		if token.sharedPinnedFile != nil {
+			return token.sharedPinnedFile.Release()
+		}
 		return token.pinned.Close()
 	}
 	return nil

@@ -584,10 +584,11 @@ func (db *DB) scanCandidateValueLogReferencesWithCountsAndLimitsV1(idx *indexGen
 		if err != nil {
 			return nil, err
 		}
+		leafGenerations, leafGenerationStateVersion := db.currentLeafGenerationState()
 		candidateState := DBState{
 			ValueLogSet:                set,
-			LeafGenerations:            db.currentLeafGenerationView(),
-			LeafGenerationStateVersion: db.leafGenerationStateVersion,
+			LeafGenerations:            leafGenerations,
+			LeafGenerationStateVersion: leafGenerationStateVersion,
 		}
 		applyDurableRootCandidateStateV1(&candidateState, next)
 		recoverySnapshot := &Snapshot{
@@ -1890,11 +1891,12 @@ func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.
 		return nil, work, fmt.Errorf("%w: rebuilt index dependency scanner unavailable", rootpublication.ErrUnresolvedResource)
 	}
 	set := db.valueLogManager.CurrentSetNoRefresh()
+	leafGenerations, leafGenerationStateVersion := db.currentLeafGenerationState()
 	state := DBState{
 		CommitSeq: meta.CommitSeq, RootPageID: meta.UserRootPageID, SystemRootPageID: meta.SystemRootPageID,
 		AppliedCommandLSN: meta.AppliedCommandLSN, MaxEntryRevision: page.EntryRevision(meta.MaxEntryRevision),
-		ValueLogSet: set, LeafGenerations: db.currentLeafGenerationView(),
-		LeafGenerationStateVersion: db.leafGenerationStateVersion,
+		ValueLogSet: set, LeafGenerations: leafGenerations,
+		LeafGenerationStateVersion: leafGenerationStateVersion,
 	}
 	snapshot := &Snapshot{
 		snapshotBody: &snapshotBody{

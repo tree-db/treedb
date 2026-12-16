@@ -73,6 +73,26 @@ func (db *DB) currentLeafGenerationView() *leafGenerationView {
 	return db.leafGenerationViewForManifest(db.leafGenerationManifest)
 }
 
+// currentLeafGenerationState returns a consistent (LeafGenerations,
+// LeafGenerationStateVersion) pair. When visible DBState has already been
+// published it reads both fields atomically from db.state.Load(); otherwise
+// (e.g. during startup/recovery before the first state store) it falls back to
+// reading db.leafGenerationManifest and db.leafGenerationStateVersion under
+// db.mu.RLock().
+func (db *DB) currentLeafGenerationState() (*leafGenerationView, uint64) {
+	if db == nil {
+		return nil, 0
+	}
+	if state := db.state.Load(); state != nil {
+		return state.LeafGenerations, state.LeafGenerationStateVersion
+	}
+	db.mu.RLock()
+	view := db.currentLeafGenerationView()
+	version := db.leafGenerationStateVersion
+	db.mu.RUnlock()
+	return view, version
+}
+
 func (db *DB) leafGenerationViewForManifest(manifest *leafGenerationManifest) *leafGenerationView {
 	if db == nil || manifest == nil {
 		return nil

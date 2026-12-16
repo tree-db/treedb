@@ -50,6 +50,11 @@ if not os.path.isfile(root_file):
     print(f"ERROR: missing root library file {root_file}", file=sys.stderr)
     sys.exit(1)
 
+CHAR_LIT_RE = re.compile(r"'(?:\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\[^\r\n]|[^'\\\r\n])'")
+
+def is_ident_prev(ch: str) -> bool:
+    return ch.isalnum() or ch in "_'»"
+
 def strip_comments_and_strings(src: str) -> str:
     out = []
     i = 0
@@ -95,6 +100,14 @@ def strip_comments_and_strings(src: str) -> str:
                 while i < n and src[i] != '\n':
                     out.append(' ')
                     i += 1
+            elif src[i] == "'" and (i == 0 or not is_ident_prev(src[i - 1])):
+                m = CHAR_LIT_RE.match(src, i)
+                if m:
+                    out.append(' ' * (m.end() - i))
+                    i = m.end()
+                else:
+                    out.append(src[i])
+                    i += 1
             elif src[i] == '"':
                 in_str = True
                 out.append(' ')
@@ -138,6 +151,11 @@ import re
 import sys
 
 target_dir = sys.argv[1]
+
+CHAR_LIT_RE = re.compile(r"'(?:\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\[^\r\n]|[^'\\\r\n])'")
+
+def is_ident_prev(ch: str) -> bool:
+    return ch.isalnum() or ch in "_'»"
 
 def strip_comments_and_strings(src: str) -> str:
     out = []
@@ -183,6 +201,14 @@ def strip_comments_and_strings(src: str) -> str:
             elif i + 1 < n and src[i] == '-' and src[i + 1] == '-':
                 while i < n and src[i] != '\n':
                     out.append(' ')
+                    i += 1
+            elif src[i] == "'" and (i == 0 or not is_ident_prev(src[i - 1])):
+                m = CHAR_LIT_RE.match(src, i)
+                if m:
+                    out.append(' ' * (m.end() - i))
+                    i = m.end()
+                else:
+                    out.append(src[i])
                     i += 1
             elif src[i] == '"':
                 in_str = True
@@ -451,6 +477,7 @@ POS_DIR="$TMP_DIR/pos_ctrl"
 mkdir -p "$POS_DIR"
 cat > "$POS_DIR/PosCtrl.lean" <<'EOF'
 def diagnosticLabel : String := "sorry implemented_by extern unsafe"
+def quoteChar : Char := '"'
 -- comment mentioning implemented_by, extern, and unsafe must be ignored
 namespace Example
 section
@@ -773,5 +800,43 @@ if ! grep -q "forbidden 'unsafe'" "$NEG9_UNSAFE_ERR"; then
   exit 1
 fi
 echo "    Negative control 9(iv) passed (unsafe declaration rejected non-zero by source scanner)"
+
+NEG9_QUOTE_UNSAFE_DIR="$TMP_DIR/neg9_quote_unsafe"
+mkdir -p "$NEG9_QUOTE_UNSAFE_DIR"
+cat > "$NEG9_QUOTE_UNSAFE_DIR/QuoteUnsafe.lean" <<'EOF'
+def auditQuote : Char := '"'
+unsafe def bogusAfterQuoteChar : Nat := 42
+EOF
+NEG9_QUOTE_UNSAFE_ERR="$TMP_DIR/neg9_quote_unsafe.err"
+if scan_lean_sources "$NEG9_QUOTE_UNSAFE_DIR" >/dev/null 2>"$NEG9_QUOTE_UNSAFE_ERR"; then
+  echo "ERROR: negative control 9(v) failed — source scanner missed unsafe after Char literal '\"'" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'unsafe'" "$NEG9_QUOTE_UNSAFE_ERR"; then
+  echo "ERROR: negative control 9(v) failed without expected unsafe diagnostic:" >&2
+  cat "$NEG9_QUOTE_UNSAFE_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(v) passed (unsafe after Char literal '\"' rejected non-zero by source scanner)"
+
+NEG9_QUOTE_IMPL_DIR="$TMP_DIR/neg9_quote_impl"
+mkdir -p "$NEG9_QUOTE_IMPL_DIR"
+cat > "$NEG9_QUOTE_IMPL_DIR/QuoteImpl.lean" <<'EOF'
+def auditQuote : Char := '"'
+def fakeImplAfterQuote : Nat := 1
+@[implemented_by fakeImplAfterQuote]
+def stubAfterQuote : Nat := 0
+EOF
+NEG9_QUOTE_IMPL_ERR="$TMP_DIR/neg9_quote_impl.err"
+if scan_lean_sources "$NEG9_QUOTE_IMPL_DIR" >/dev/null 2>"$NEG9_QUOTE_IMPL_ERR"; then
+  echo "ERROR: negative control 9(vi) failed — source scanner missed implemented_by after Char literal '\"'" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'implemented_by'" "$NEG9_QUOTE_IMPL_ERR"; then
+  echo "ERROR: negative control 9(vi) failed without expected implemented_by diagnostic:" >&2
+  cat "$NEG9_QUOTE_IMPL_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(vi) passed (implemented_by after Char literal '\"' rejected non-zero by source scanner)"
 
 echo "==> All Lean proof verification checks passed!"

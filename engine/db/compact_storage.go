@@ -190,7 +190,19 @@ type CompactStorageOptions struct {
 	// concurrent writes advance CommitSeq during the scan. Fenced deletion
 	// audits always require exact revalidation, and stale-accepted audits
 	// never update valueLogRefTracker or populate the audit reuse session.
+	// When DryRun is also true and O(1) index freelist metadata already proves
+	// actionable index vacuum debt, CompactStoragePlan takes the metadata-first
+	// fast path (O(1) in B-tree/payload size; zero index walks or outer-leaf
+	// reads/decryptions, plus O(segment_files) stat usage for Before/After).
 	AllowStaleAuditSnapshot bool
+
+	// MetadataOnly restricts CompactStoragePlan (DryRun) to metadata-only debt
+	// assessment (durable/allocator freelist page counts, warm ref-tracker and
+	// leaf-generation cache lookups, and O(segment_files) stat-based domain
+	// usage) without walking the B-tree index or reading/decrypting outer leaf
+	// pages in leaf_vlog (O(1) in database page and payload size). Ignored when
+	// DryRun is false.
+	MetadataOnly bool
 
 	// SyncEachPhase asks rewrite/pack phases to fsync each durable batch.
 	SyncEachPhase bool
@@ -370,6 +382,8 @@ type CompactStorageAuditStats struct {
 	PointerProjections            uint64 `json:"pointer_projections"`
 	GroupedRecordDedupeHits       uint64 `json:"grouped_record_dedupe_hits"`
 	PhysicalBytesRead             uint64 `json:"physical_bytes_read"`
+	OuterLeafReads                uint64 `json:"outer_leaf_reads,omitempty"`
+	MetadataFastPath              bool   `json:"metadata_fast_path,omitempty"`
 	LastStructuralReuseMissReason string `json:"last_structural_reuse_miss_reason,omitempty"`
 }
 
@@ -836,6 +850,14 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		return stats, err
 	}
 	stats.Before = before
+
+	if opts.DryRun {
+		if fastStats, used, err := db.tryCompactStorageMetadataFastPlan(ctx, opts, before, owner); err != nil {
+			return stats, err
+		} else if used {
+			return fastStats, nil
+		}
+	}
 
 	if !opts.DryRun && db.indexOuterLeavesInValueLog {
 		commitSeq := uint64(1)
@@ -1558,10 +1580,17 @@ func (db *DB) compactStorageIndexChunkSlackReclaimable(opts CompactStorageOption
 	if livePages := report.UserPages + report.CollectionRootPages + report.SystemPages; livePages > 0 {
 		estPages = slotCopies*livePages + compactStorageIndexChunkSlackOverheadPages
 	} else {
-		estPages = report.TotalPages
-		if report.FreelistReclaimablePages < estPages {
-			estPages -= report.FreelistReclaimablePages
+		estLiveUpper := report.TotalPages
+		if report.FreelistReclaimablePages < estLiveUpper {
+			estLiveUpper -= report.FreelistReclaimablePages
 		}
+		// Conservative upper bound matching slotCopies*livePages + overhead when
+		// live page counts were not walked (metadata-only path), so metadata-only
+		// chunk_slack never triggers when full planning rejects it.
+		if estLiveUpper > (^uint64(0)-compactStorageIndexChunkSlackOverheadPages)/slotCopies {
+			return false
+		}
+		estPages = slotCopies*estLiveUpper + compactStorageIndexChunkSlackOverheadPages
 	}
 	if estPages < 2 {
 		estPages = 2

@@ -446,6 +446,7 @@ func (b *Batch) applyShardEntriesLocked(
 					if op.Type == batch.OpDelete {
 						if err := memtableBatchDelete(shard.mem, true, op.Key, op.Revision); err != nil {
 							newBytes := shard.mem.Size()
+							shard.noteEntriesValueLogFileIDsLocked(entries)
 							b.db.noteMutableShardWrittenLocked(shard)
 							b.db.mutableBytes.Add(newBytes - shard.bytes)
 							shard.bytes = newBytes
@@ -529,6 +530,7 @@ func (b *Batch) applyShardEntriesLocked(
 						res.retainStableViewValueMem = shard.mem
 					}
 					newBytes := shard.mem.Size()
+					shard.noteEntriesValueLogFileIDsLocked(entries)
 					b.db.noteMutableShardWrittenLocked(shard)
 					b.db.mutableBytes.Add(newBytes - shard.bytes)
 					shard.bytes = newBytes
@@ -571,6 +573,7 @@ func (b *Batch) applyShardEntriesLocked(
 	newBytes := shard.mem.Size()
 	delta := newBytes - shard.bytes
 	shard.bytes = newBytes
+	shard.noteEntriesValueLogFileIDsLocked(entries)
 	b.db.noteMutableShardWrittenLocked(shard)
 	b.db.mutableBytes.Add(delta)
 	return res
@@ -1036,6 +1039,7 @@ func (b *Batch) tryApplySmallFlatIndexedBatch(
 							*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
 						}
 						newBytes := shard.mem.Size()
+						shard.noteBatchEntryValueLogFileIDsLocked(b.entries, idxs)
 						b.db.noteMutableShardWrittenLocked(shard)
 						b.db.mutableBytes.Add(newBytes - shard.bytes)
 						shard.bytes = newBytes
@@ -1074,6 +1078,7 @@ func (b *Batch) tryApplySmallFlatIndexedBatch(
 		newBytes := shard.mem.Size()
 		delta := newBytes - shard.bytes
 		shard.bytes = newBytes
+		shard.noteBatchEntryValueLogFileIDsLocked(b.entries, idxs)
 		b.db.noteMutableShardWrittenLocked(shard)
 		b.db.mutableBytes.Add(delta)
 	}

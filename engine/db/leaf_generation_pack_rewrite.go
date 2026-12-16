@@ -711,9 +711,17 @@ func (c *leafRefRewriteCtx) appendLeafPagesWithDictControl(leafPages [][]byte, d
 	}
 	c.copied += len(leafPages)
 	c.copiedBytes += int64(len(leafPages) * page.PageSize)
-	c.leafFrames++
-	if len(leafPages) > c.maxLeafFrameK {
-		c.maxLeafFrameK = len(leafPages)
+	framesWritten := c.writer.lastLeafAppendFrames
+	if framesWritten <= 0 {
+		framesWritten = 1
+	}
+	maxFrameK := c.writer.lastLeafAppendMaxK
+	if maxFrameK <= 0 {
+		maxFrameK = len(leafPages)
+	}
+	c.leafFrames += framesWritten
+	if maxFrameK > c.maxLeafFrameK {
+		c.maxLeafFrameK = maxFrameK
 	}
 	return ptrs, nil
 }

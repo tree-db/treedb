@@ -4457,6 +4457,8 @@ type rewriteWriter struct {
 	leafDirectDest         bool
 	leafDirectDestCreate   func(path string, fileID uint32) (*os.File, rootpublication.StableIdentity, error)
 	lastLeafRecordLen      uint32
+	lastLeafAppendFrames   int
+	lastLeafAppendMaxK     int
 	// blockCompression enables per-frame block compression for dictID=0 append
 	// paths (used by online rewrite). Offline rewrites use AppendRawRecord and do
 	// not consult this setting.
@@ -5137,6 +5139,8 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 	if w == nil {
 		return nil, errors.New("vlog-rewrite: nil writer")
 	}
+	w.lastLeafAppendFrames = 0
+	w.lastLeafAppendMaxK = 0
 	if len(leafPages) == 0 {
 		return nil, nil
 	}
@@ -5145,6 +5149,8 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 		if err != nil {
 			return nil, err
 		}
+		w.lastLeafAppendFrames = 1
+		w.lastLeafAppendMaxK = 1
 		return []page.LeafLogPtr{ptr}, nil
 	}
 	leafMaxK := w.leafBatchMaxK()
@@ -5179,6 +5185,8 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 			return ptrs, nil
 		}
 		ptrs := make([]page.LeafLogPtr, 0, len(leafPages))
+		totalFrames := 0
+		maxFrameK := 0
 		for start := 0; start < len(leafPages); start += leafMaxK {
 			end := start + leafMaxK
 			if end > len(leafPages) {
@@ -5188,8 +5196,14 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 			if err != nil {
 				return nil, err
 			}
+			totalFrames += w.lastLeafAppendFrames
+			if w.lastLeafAppendMaxK > maxFrameK {
+				maxFrameK = w.lastLeafAppendMaxK
+			}
 			ptrs = append(ptrs, chunkPtrs...)
 		}
+		w.lastLeafAppendFrames = totalFrames
+		w.lastLeafAppendMaxK = maxFrameK
 		return ptrs, nil
 	}
 	if w.leafDir == "" {
@@ -5204,6 +5218,8 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 			}
 			ptrs[i] = ptr
 		}
+		w.lastLeafAppendFrames = len(leafPages)
+		w.lastLeafAppendMaxK = 1
 		return ptrs, nil
 	}
 	prepared, err := w.prepareLeafPageBatch(startRID, leafPages, capture, disableLeafDict)
@@ -5368,6 +5384,10 @@ func (w *rewriteWriter) appendPreparedLeafPageBatchSlice(records []valuelog.Reco
 		ptrs[i] = leafPtr
 	}
 	w.records += len(records)
+	w.lastLeafAppendFrames++
+	if len(records) > w.lastLeafAppendMaxK {
+		w.lastLeafAppendMaxK = len(records)
+	}
 	return ptrs, nil
 }
 
@@ -6641,6 +6661,9 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(frameHeader valuelog.FrameH
 	if it == nil || it.writer == nil || it.rawOnly {
 		return false
 	}
+	if !it.enforceTargetCodec {
+		return false
+	}
 	isCompressed := frameHeader.Flags&valuelog.FrameFlagCompressed != 0
 	hasDict := frameHeader.DictID != 0
 	if !it.writer.blockCompression {
@@ -6649,7 +6672,7 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(frameHeader valuelog.FrameH
 	if it.disableDict && hasDict {
 		return true
 	}
-	if it.enforceTargetCodec && !hasDict && (!isCompressed || valuelog.BlockCodec(frameHeader.Reserved) != it.writer.blockCodec) {
+	if !hasDict && (!isCompressed || valuelog.BlockCodec(frameHeader.Reserved) != it.writer.blockCodec) {
 		return true
 	}
 	if it.writer.blockBatchMaxKLimit > 0 && int(frameHeader.K) > it.writer.blockBatchMaxKLimit {

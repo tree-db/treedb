@@ -315,10 +315,7 @@ func (ec *extendedExecCtx) evalWithCTEsForValues(ctes []*CTEDef, outer *outerSco
 				return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 			}
 			renamed := newMemTable(cte.Columns)
-			if len(mat.asPGArrayCols) > 0 {
-				renamed.asPGArrayCols = append([]bool(nil), mat.asPGArrayCols...)
-			}
-			renamed.scalarTypes = mat.scalarTypes
+			renamed.inheritColumnMetadata(mat)
 			renamed.rows = mat.rows
 			mat = renamed
 		} else {
@@ -361,6 +358,9 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 
 	res := newMemTable(lhsTbl.columns)
 	res.databaseName = lhsTbl.databaseName
+	// Set operations inherit output names and folding rules from the left side.
+	res.populateCols = lhsTbl.populateCols
+	res.asJSONBCols = slices.Clone(lhsTbl.asJSONBCols)
 	res.scalarTypes = slices.Clone(lhsTbl.scalarTypes)
 	if len(lhsTbl.asPGArrayCols) > 0 {
 		res.asPGArrayCols = append([]bool(nil), lhsTbl.asPGArrayCols...)
@@ -383,6 +383,11 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 			return nil, fmt.Errorf("%w: each UNION query must have the same number of columns (expected %d, got %d)", ErrSyntax, len(res.columns), len(rhsTbl.columns))
 		}
 		// Only a type shared by every branch is known without set-op coercion.
+		for i, isJSONB := range res.asJSONBCols {
+			if isJSONB && !rhsTbl.isJSONB(i) {
+				res.asJSONBCols[i] = false
+			}
+		}
 		for i, typ := range res.scalarTypes {
 			if i >= len(rhsTbl.scalarTypes) || typ != rhsTbl.scalarTypes[i] {
 				res.scalarTypes[i] = ""

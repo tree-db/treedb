@@ -2755,22 +2755,24 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 }
 
 func (c *selectCompiler) canonicalKey(e Expr) string {
-	return exprCanonicalKeyWith(e, c.stripPrimaryPrefix)
+	return exprCanonicalKeyWith(e, func(id *IdentExpr) string { return c.stripPrimaryPrefix(id.Path()) })
 }
 
 func exprCanonicalKey(e Expr) string {
 	return exprCanonicalKeyWith(e, nil)
 }
 
-func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
+func exprCanonicalKeyWith(e Expr, normIdent func(*IdentExpr) string) string {
 	if e == nil {
 		return "nil"
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		p := n.Path()
+		var p string
 		if normIdent != nil {
-			p = normIdent(p)
+			p = normIdent(n)
+		} else {
+			p = n.Path()
 		}
 		return fmt.Sprintf("id:%d:%s", len(p), p)
 	case *LiteralExpr:

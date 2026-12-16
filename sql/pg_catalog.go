@@ -503,6 +503,7 @@ func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManage
 
 type catalogColumnInfo struct {
 	name     string
+	populate bool
 	oid      int64
 	typlen   int64
 	notNull  bool
@@ -541,10 +542,10 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 		for _, sc := range meta.Options.RowSchema.Columns {
 			oid, typlen, dataType, udtName := rowColDefToCatalogMeta(sc)
 			if sc.Type == collections.RowColInt64 {
-				switch sc.SQLIntegerBits {
-				case 16:
+				switch rowDeclaredSQLType(sc) {
+				case "SMALLINT":
 					oid, typlen, dataType, udtName = 21, 2, "smallint", "int2"
-				case 32:
+				case "INTEGER":
 					oid, typlen, dataType, udtName = 23, 4, "integer", "int4"
 				}
 			}
@@ -792,7 +793,12 @@ func isCatalogFloatOID(oid int64) bool {
 	return oid == 700 || oid == 701
 }
 
-func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]catalogColumnInfo) catalogColumnInfo {
+type catalogFieldKey struct {
+	qualifier string
+	field     string
+}
+
+func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]catalogColumnInfo, populated map[catalogFieldKey]catalogColumnInfo) catalogColumnInfo {
 	textMeta := catalogColumnInfo{oid: 25, typlen: -1, dataType: "text", udtName: "text"}
 	int8Meta := catalogColumnInfo{oid: 20, typlen: 8, dataType: "bigint", udtName: "int8"}
 	float8Meta := catalogColumnInfo{oid: 701, typlen: 8, dataType: "double precision", udtName: "float8"}
@@ -803,6 +809,16 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 	case *IdentExpr:
 		if len(x.Parts) == 0 {
 			return textMeta
+		}
+		last := len(x.Parts) - 1
+		if len(populated) != 0 {
+			key := catalogFieldKey{field: x.PostgresPart(last)}
+			if last > 0 {
+				key.qualifier = x.PostgresPart(last - 1)
+			}
+			if bc, ok := populated[key]; ok {
+				return bc
+			}
 		}
 		field := strings.ToLower(x.Parts[len(x.Parts)-1])
 		if len(x.Parts) >= 2 {
@@ -832,7 +848,7 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 		return catalogMetaForPGTypeName(x.TargetType)
 	case *WindowExpr:
 		if x.Func != nil {
-			m := inferViewExprCatalogMeta(x.Func, baseByName, baseByQualified)
+			m := inferViewExprCatalogMeta(x.Func, baseByName, baseByQualified, populated)
 			m.notNull = false
 			return m
 		}
@@ -853,7 +869,7 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 				if lit, ok := arg.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
 					continue
 				}
-				m := inferViewExprCatalogMeta(arg, baseByName, baseByQualified)
+				m := inferViewExprCatalogMeta(arg, baseByName, baseByQualified, populated)
 				m.notNull = false
 				if strings.ToUpper(x.Name) == "SUM" && isCatalogIntOID(m.oid) {
 					return int8Meta
@@ -874,8 +890,8 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 		case query.OpConcat:
 			return textMeta
 		case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod:
-			lm := inferViewExprCatalogMeta(x.Left, baseByName, baseByQualified)
-			rm := inferViewExprCatalogMeta(x.Right, baseByName, baseByQualified)
+			lm := inferViewExprCatalogMeta(x.Left, baseByName, baseByQualified, populated)
+			rm := inferViewExprCatalogMeta(x.Right, baseByName, baseByQualified, populated)
 			if isCatalogFloatOID(lm.oid) || isCatalogFloatOID(rm.oid) || x.Op == query.OpDiv {
 				return float8Meta
 			}
@@ -891,7 +907,7 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
 			return boolMeta
 		case query.OpNeg:
-			m := inferViewExprCatalogMeta(x.Child, baseByName, baseByQualified)
+			m := inferViewExprCatalogMeta(x.Child, baseByName, baseByQualified, populated)
 			m.notNull = false
 			return m
 		default:
@@ -904,12 +920,12 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 			if lit, ok := w.Result.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
 				continue
 			}
-			m := inferViewExprCatalogMeta(w.Result, baseByName, baseByQualified)
+			m := inferViewExprCatalogMeta(w.Result, baseByName, baseByQualified, populated)
 			m.notNull = false
 			return m
 		}
 		if x.Else != nil {
-			m := inferViewExprCatalogMeta(x.Else, baseByName, baseByQualified)
+			m := inferViewExprCatalogMeta(x.Else, baseByName, baseByQualified, populated)
 			m.notNull = false
 			return m
 		}
@@ -1009,6 +1025,22 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 		var err error
 		switch {
 		case tf != nil:
+			if isPopulateRecordFunc(tf.Name) {
+				var schema *populateRecordSchema
+				if ec != nil {
+					schema, err = ec.populateRecordSchema(tf, colAliases)
+				} else {
+					schema, err = resolvePopulateRecordSchema(context.Background(), mgr, tf, colAliases, nil)
+				}
+				if err != nil {
+					return err
+				}
+				if alias == "" {
+					alias = strings.ToLower(tf.Name)
+				}
+				cols = schema.output
+				break
+			}
 			names := tableFuncColumnNames(tf, alias, colAliases)
 			if alias == "" {
 				alias = strings.ToLower(tf.Name)
@@ -1101,10 +1133,31 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 
 	baseByName := make(map[string]catalogColumnInfo)
 	baseByQualified := make(map[string]catalogColumnInfo)
+	var populated map[catalogFieldKey]catalogColumnInfo
 	for _, src := range sources {
 		for _, bc := range src.cols {
 			if src.nullableByJoin {
 				bc.notNull = false
+			}
+			if bc.populate {
+				if populated == nil {
+					populated = make(map[catalogFieldKey]catalogColumnInfo)
+				}
+				key := catalogFieldKey{field: bc.name}
+				if _, exists := populated[key]; !exists {
+					populated[key] = bc
+				}
+				qualifier := src.alias
+				if qualifier == "" {
+					qualifier = src.name
+					if dot := strings.LastIndexByte(qualifier, '.'); dot >= 0 {
+						qualifier = qualifier[dot+1:]
+					}
+				}
+				if qualifier != "" {
+					populated[catalogFieldKey{qualifier: qualifier, field: bc.name}] = bc
+				}
+				continue
 			}
 			lc := strings.ToLower(bc.name)
 			if _, exists := baseByName[lc]; !exists {
@@ -1147,15 +1200,21 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 			}
 			continue
 		}
+		info := inferViewExprCatalogMeta(c.Expr, baseByName, baseByQualified, populated)
 		name := c.Alias
 		if name == "" {
 			if id, ok := c.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
 				name = id.Parts[len(id.Parts)-1]
+				if info.populate {
+					name = info.name
+				}
 			} else {
 				name = defaultExprName(c.Expr, fmt.Sprintf("col%d", i))
 			}
+		} else {
+			// An alias is a new projection label, not a declared record field.
+			info.populate = false
 		}
-		info := inferViewExprCatalogMeta(c.Expr, baseByName, baseByQualified)
 		info.name = name
 		out = append(out, info)
 	}

@@ -640,11 +640,13 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	newCols[len(oldCols)] = collections.RowColumnDef{
 		Name:             colDef.Name,
 		Type:             mc.rowType,
+		DeclaredType:     declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+		FoldName:         colDef.foldName,
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
-		SQLIntegerBits:   sqlIntegerBits(colDef.TypeName),
-		GeneratedExpr:    colDef.GeneratedExpr,
+
+		GeneratedExpr: colDef.GeneratedExpr,
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -959,8 +961,8 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if act.Using == nil && mc.rowType != colPlan.def.Type && !alterCanImplicitCast(colPlan.def.Type, mc.rowType) {
 				return nil, fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", colPlan.def.Name, act.TypeName)
 			}
-			// Width can change without changing the physical int64 encoding.
-			colPlan.def.SQLIntegerBits = sqlIntegerBits(act.TypeName)
+			colPlan.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
+			colPlan.def.SQLIntegerBits = 0
 			if mc.rowType != colPlan.def.Type || act.Using != nil {
 				colPlan.retyped = true
 				colPlan.def.Type = mc.rowType

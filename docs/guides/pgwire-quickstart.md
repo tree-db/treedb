@@ -189,6 +189,84 @@ including a SET issued before the first write. An internal storage retry
 keeps the setting until the cycle ends. Outside a transaction, `DISCARD ALL` restores
 the read-committed default for the next borrower of the connection.
 
+## Populating a row type from JSON
+
+Create a table with a declared row schema and use its name as the base
+type in the FROM or JOIN form of `json_populate_record`,
+`jsonb_populate_record`, `json_populate_recordset`, or
+`jsonb_populate_recordset`. The same SQL works through Embedded SQL.
+
+```sql
+CREATE TABLE item_shape (n INTEGER, value TEXT);
+
+SELECT r.n, r.value, r.ord
+FROM jsonb_populate_recordset(
+    ROW(0, 'base')::item_shape,
+    '[{"n":7},{"n":8,"value":null}]'
+) WITH ORDINALITY AS r(n, value, ord);
+```
+
+The result is `(7, 'base', 1)` followed by `(8, NULL, 2)`. Fields
+absent from the object inherit the base value. A `NULL::item_shape`
+base supplies SQL NULL for every absent field. Explicit JSON null
+overrides the base, extra keys are ignored, and table defaults do not
+participate. The single-record forms take an object and preserve the
+base when the input is SQL NULL. The recordset forms take an array of
+objects and return zero rows for SQL NULL or an empty array. Column names
+and order come from the declared row schema, and column aliases can
+rename the result.
+
+Use `LATERAL` in JOINs to reference preceding relation columns in the
+JSON input or in a typed `ROW(...)` base. Residual column references
+fail before JSON expansion. The first argument requires an explicit
+table row type cast. Unqualified row types and relation references inside
+the arguments follow the session `search_path`. A schema-qualified row
+type uses that schema directly. Describe and execution see row-table
+CREATE, ALTER, and DROP changes made in the current transaction, including
+changes restored by rolling back to a savepoint. Scalar composite results
+and bare whole-row alias arguments are outside this implementation.
+
+Invalid container types return SQLSTATE `22023`. Invalid JSON and
+invalid field conversion report a PostgreSQL-style SQLSTATE such as
+`22P02` or `22003`. Unknown table row types return `42704`. Expansion
+charges each retained row against the query memory budget set by
+`sql.WithMaxMemoryBytes`, including when it is passed to pgwire via
+`Config.SQLOptions`. Failure returns an error without partial rows.
+
+The row schema catalog can retain SQL declarations such as `INTEGER`,
+`SMALLINT`, `REAL`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `CHAR(n)`,
+`VARCHAR(n)`, and `JSON`. Population validates date and timestamp inputs
+and applies declared character limits. Populated date, timestamp and fixed
+character fields use the text wire type. Timestamp values keep their text
+form without applying precision rounding or session time zone conversion.
+Declared array element types and character limits apply at each leaf of
+a nested array. For example, an invalid `DATE[]` element reports `22007`,
+and an overlength `VARCHAR(n)[]` element in JSON reports `22001`. A typed
+`ROW` base uses an explicit cast, which can truncate a character element.
+Declared arrays such as `DATE[]` and `VARCHAR(n)[]` use their PostgreSQL
+array type OIDs and support text-format results.
+
+Unquoted field references fold to lowercase. Quoted field references
+and JSON keys use the declared spelling. For example, a column declared
+as `Amount INTEGER` reads the JSON key `"amount"`, and a separate column
+declared as `"AMOUNT" TEXT` reads `"AMOUNT"`.
+Unquoted type lookup tries the folded table name and then the spelling
+used in the query, which can reference a case-preserving TreeDB table.
+
+Earlier schemas use the canonical storage type and stored field name
+where the declaration was unavailable, for example `BIGINT` for an
+integer stored as int64. This optional metadata leaves row data bytes
+unchanged. Take a backup before downgrading. An older writer can discard
+these declarations when it rewrites a collection's metadata. Restore
+the backup before upgrading again if the declarations must be preserved.
+
+Run the Embedded SQL and pgwire regression cases from the repository
+root with the parallelism assigned to the compute lease.
+
+```sh
+go test -p "${RECOMMENDED_GO_P}" ./sql ./protocol/pgwire -run 'TestPG(Wire)?PopulateRecord' -count=1
+```
+
 ## Prepared primary-key ranges
 
 An eligible prepared SELECT can stream rows directly when Execute has

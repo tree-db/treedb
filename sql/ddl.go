@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	stdsql "database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -252,16 +253,6 @@ type mappedSQLColumnType struct {
 	isJSON        bool
 	isVector      bool
 	arrayElemType string
-}
-
-func sqlIntegerBits(typeName string) uint8 {
-	switch strings.ToUpper(strings.TrimSpace(typeName)) {
-	case "INT2", "SMALLINT", "SMALLSERIAL", "SERIAL2":
-		return 16
-	case "INT", "INTEGER", "INT4", "SERIAL", "SERIAL4":
-		return 32
-	}
-	return 0
 }
 
 func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
@@ -1006,12 +997,14 @@ func buildCreateTableMetaWithTxAndCatalog(
 				cols[i] = collections.RowColumnDef{
 					Name:             col.Name,
 					Type:             mappedCols[i].rowType,
+					DeclaredType:     declaredRowColumnType(col.TypeName, col.declaredType),
+					FoldName:         col.foldName,
 					Nullable:         col.Nullable,
 					PrimaryKey:       col.PrimaryKey,
 					AutoIncrement:    col.AutoIncrement,
 					ArrayElementType: mappedCols[i].arrayElemType,
-					SQLIntegerBits:   sqlIntegerBits(col.TypeName),
-					GeneratedExpr:    col.GeneratedExpr,
+
+					GeneratedExpr: col.GeneratedExpr,
 				}
 			}
 			return &collections.RowSchema{
@@ -1624,8 +1617,11 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if err != nil {
 				return nil, err
 			}
+			declaredType := rowDeclaredSQLType(rc)
 			if rc.ArrayElementType != "" {
 				typeName = rc.ArrayElementType + "[]"
+			} else if declaredType != "" {
+				typeName, _, _ = strings.Cut(declaredType, "(")
 			}
 			var genExpr string
 			if lc.IncludeGenerated && rc.GeneratedExpr != "" {
@@ -1634,6 +1630,8 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			cols = append(cols, ColumnDef{
 				Name:          rc.Name,
 				TypeName:      typeName,
+				declaredType:  declaredType,
+				foldName:      rc.FoldName,
 				VectorDims:    vecDims[rc.Name],
 				Nullable:      rc.Nullable,
 				PrimaryKey:    lc.IncludeIndexes && rc.PrimaryKey,
@@ -1769,6 +1767,51 @@ func rebindCheckExprSQL(exprSQL, srcTable string) string {
 	}
 	sb.WriteString(exprSQL[last:])
 	return sb.String()
+}
+
+// declaredRowColumnType stores the SQL spelling only when the physical
+// row type cannot recover the Postgres input type and output descriptor.
+func declaredRowColumnType(typeName, declaredType string) string {
+	if declaredType != "" {
+		return declaredType
+	}
+	if base, array := parseArrayColumnTypeName(typeName); array {
+		switch base {
+		case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "JSONB":
+			return typeName
+		default:
+			return ""
+		}
+	}
+	switch t := strings.ToUpper(strings.TrimSpace(typeName)); t {
+	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
+		return "SMALLINT"
+	case "INTEGER", "INT", "INT4", "SERIAL", "SERIAL4":
+		return "INTEGER"
+	case "REAL", "FLOAT4":
+		return "REAL"
+	case "JSON":
+		return "JSON"
+	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR":
+		return t
+	}
+	return ""
+}
+
+// rowDeclaredSQLType reads the SQL declaration, including the earlier integer width metadata.
+func rowDeclaredSQLType(col collections.RowColumnDef) string {
+	if col.DeclaredType != "" {
+		return col.DeclaredType
+	}
+	if col.Type == collections.RowColInt64 {
+		switch col.SQLIntegerBits {
+		case 16:
+			return "SMALLINT"
+		case 32:
+			return "INTEGER"
+		}
+	}
+	return ""
 }
 
 func rowColumnTypeToSQLType(t collections.RowColumnType) (string, error) {
@@ -4861,11 +4904,13 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	newCols[len(oldCols)] = collections.RowColumnDef{
 		Name:             colDef.Name,
 		Type:             mc.rowType,
+		DeclaredType:     declaredRowColumnType(colDef.TypeName, colDef.declaredType),
+		FoldName:         colDef.foldName,
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
-		SQLIntegerBits:   sqlIntegerBits(colDef.TypeName),
-		GeneratedExpr:    colDef.GeneratedExpr,
+
+		GeneratedExpr: colDef.GeneratedExpr,
 	}
 	var domainBackfillRV collections.RowValue
 	hasDomainBackfill := false
@@ -5346,6 +5391,25 @@ func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, n
 	return lookupBoundView(ctx, mgr, name, false)
 }
 
+// LookupSessionViewSelect describes an already resolved view name using the
+// connection's catalog visibility, including views staged by its transaction.
+func LookupSessionViewSelect(ctx context.Context, mgr *collections.CollectionManager, conn *stdsql.Conn, name string) (*SelectStmt, bool, error) {
+	if conn == nil {
+		return LookupViewSelect(ctx, mgr, name)
+	}
+	var sel *SelectStmt
+	var found bool
+	err := conn.Raw(func(dc any) error {
+		if c, ok := dc.(*sqlConn); ok {
+			ctx = &catalogContext{Context: ctx, conn: c}
+		}
+		var err error
+		sel, found, err = LookupViewSelect(ctx, mgr, name)
+		return err
+	})
+	return sel, found, err
+}
+
 // The extended executor and its catalog expose an implicit _id for a
 // declared table star. Only declared columns belong in pg_get_viewdef.
 func lookupBoundView(ctx context.Context, mgr *collections.CollectionManager, name string, definitionOnly bool) (*SelectStmt, bool, error) {
@@ -5362,7 +5426,7 @@ func lookupBoundView(ctx context.Context, mgr *collections.CollectionManager, na
 	if !ok {
 		return nil, false, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
 	}
-	if len(viewSearchPath) > 0 {
+	if len(viewSearchPath) > 0 || selectUsesPGPopulateRecord(sel) {
 		resolved, rerr := resolveSelectWithSearchPath(ctx, mgr, viewSearchPath, sel)
 		if rerr != nil {
 			return nil, false, rerr
@@ -5873,8 +5937,8 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if act.Using == nil && mc.rowType != c.def.Type && !alterCanImplicitCast(c.def.Type, mc.rowType) {
 				return fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", c.def.Name, act.TypeName)
 			}
-			// Width can change without changing the physical int64 encoding.
-			c.def.SQLIntegerBits = sqlIntegerBits(act.TypeName)
+			c.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
+			c.def.SQLIntegerBits = 0
 			if mc.rowType != c.def.Type || act.Using != nil {
 				c.retyped = true
 				c.def.Type = mc.rowType

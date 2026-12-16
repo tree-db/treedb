@@ -14,20 +14,14 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
 	emptyTbl.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 	name := strings.ToLower(tf.Name)
+	if isPopulateRecordFunc(tf.Name) {
+		return ec.evalPopulateRecordFunc(tf, alias, colAliases, outer, emptyTbl)
+	}
 	args := make([]query.Value, len(tf.Args))
 	for i, argExpr := range tf.Args {
-		resolved, err := ec.resolveSubqueriesInExpr(argExpr, outer, emptyTbl)
+		var err error
+		args[i], err = ec.evalPGTableFuncArg(argExpr, outer, emptyTbl, name)
 		if err != nil {
-			return nil, err
-		}
-		if exprHasIdent(resolved) {
-			return nil, fmt.Errorf("%w: %s arguments cannot reference columns (correlated lateral table functions are not supported)", ErrUnsupportedSQL, name)
-		}
-		ce, err := compileMemExpr(resolved, emptyTbl, ec.params)
-		if err != nil {
-			return nil, err
-		}
-		if args[i], err = ce.eval(nil); err != nil {
 			return nil, err
 		}
 	}
@@ -116,10 +110,28 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 	return tbl.cloneWithAlias(alias, ""), nil
 }
 
+func (ec *extendedExecCtx) evalPGTableFuncArg(expr Expr, outer *outerScope, tbl *memTable, name string) (query.Value, error) {
+	resolved, err := ec.resolveSubqueriesInExpr(expr, outer, tbl)
+	if err != nil {
+		return query.Value{}, err
+	}
+	if exprHasIdent(resolved) {
+		return query.Value{}, fmt.Errorf("%w: %s arguments cannot reference unresolved columns", ErrUnsupportedSQL, name)
+	}
+	ce, err := compileMemExpr(resolved, tbl, ec.params)
+	if err != nil {
+		return query.Value{}, err
+	}
+	return ce.eval(nil)
+}
+
 // lateralLeftScope builds the outerScope visible to a LATERAL item attached
 // by join j: the enclosing outer scope plus every FROM source to its left.
-func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, outer *outerScope, leftCols []string) *outerScope {
+func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, outer *outerScope, tbl *memTable) *outerScope {
 	left := &outerScope{aliases: map[string]bool{}, columns: map[string]bool{}}
+	if len(tbl.populateCols) > 0 {
+		left.populateTable = tbl
+	}
 	if outer != nil {
 		for k := range outer.aliases {
 			left.aliases[k] = true
@@ -128,7 +140,7 @@ func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, out
 			left.columns[k] = true
 		}
 	}
-	for _, c := range leftCols {
+	for _, c := range tbl.columns {
 		left.columns[c] = true
 	}
 	refs := []TableRef{stmt.From}

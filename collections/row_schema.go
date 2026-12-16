@@ -32,14 +32,17 @@ const (
 
 // RowColumnDef defines one column in a strict RowSchema.
 type RowColumnDef struct {
-	Name          string        `json:"name"`
-	Type          RowColumnType `json:"type"`
-	Nullable      bool          `json:"nullable,omitempty"`
-	PrimaryKey    bool          `json:"primary_key,omitempty"`
-	AutoIncrement bool          `json:"auto_increment,omitempty"`
-	// SQLIntegerBits retains smallint and integer declarations for SQL
-	// catalogs. Zero uses the physical type, including for older schemas.
-	SQLIntegerBits   uint8  `json:"sql_integer_bits,omitempty"`
+	Name string        `json:"name"`
+	Type RowColumnType `json:"type"`
+	// DeclaredType preserves SQL types that share a row storage type.
+	DeclaredType string `json:"declared_type,omitempty"`
+	// SQLIntegerBits reads integer width written by earlier catalog metadata.
+	SQLIntegerBits uint8 `json:"sql_integer_bits,omitempty"`
+	// FoldName marks unquoted SQL names with a distinct lowercase spelling.
+	FoldName         bool   `json:"fold_name,omitempty"`
+	Nullable         bool   `json:"nullable,omitempty"`
+	PrimaryKey       bool   `json:"primary_key,omitempty"`
+	AutoIncrement    bool   `json:"auto_increment,omitempty"`
 	ArrayElementType string `json:"array_element_type,omitempty"`
 	GeneratedExpr    string `json:"generated_expr,omitempty"`
 }

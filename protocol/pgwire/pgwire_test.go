@@ -3748,7 +3748,7 @@ func TestPGWire_TableFuncExtendedProtocolDescribe(t *testing.T) {
 		},
 	}
 	ch := &connHandler{srv: env.srv}
-	qualCols := ch.describeSelectASTWithContext(qualStarStmt, nil, false, nil, nil)
+	qualCols := ch.describeSelectASTWithContext(qualStarStmt, nil, false, nil, nil, nil)
 	if len(qualCols) != 1 || qualCols[0].Name != "x" || qualCols[0].OID != OIDInt8 {
 		t.Fatalf("qualified star describe = %+v, want [{Name:x OID:%d}]", qualCols, OIDInt8)
 	}

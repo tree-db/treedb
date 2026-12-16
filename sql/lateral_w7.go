@@ -260,8 +260,8 @@ func lateralTableFuncRefsOuter(tf *TableFunc, left *outerScope, mgr *collections
 
 // lateralJoinIsCorrelated reports whether join j's subquery or table function
 // references any outer or preceding FROM source visible to j.
-func (ec *extendedExecCtx) lateralJoinIsCorrelated(stmt *SelectStmt, j *JoinClause, outer *outerScope, leftCols []string) (bool, *outerScope, error) {
-	left := ec.lateralLeftScope(stmt, j, outer, leftCols)
+func (ec *extendedExecCtx) lateralJoinIsCorrelated(stmt *SelectStmt, j *JoinClause, outer *outerScope, tbl *memTable) (bool, *outerScope, error) {
+	left := ec.lateralLeftScope(stmt, j, outer, tbl)
 	switch {
 	case j.Subquery != nil:
 		sub := j.Subquery
@@ -289,11 +289,15 @@ func (ec *extendedExecCtx) lateralJoinIsCorrelated(stmt *SelectStmt, j *JoinClau
 }
 
 type lateralOuterBinding struct {
-	ec    *extendedExecCtx
-	left  *memTable
-	row   []query.Value
-	scope *outerScope
-	err   error
+	ec               *extendedExecCtx
+	left             *memTable
+	row              []query.Value
+	scope            *outerScope
+	err              error
+	validateOnly     bool
+	knownSelectScope bool
+	fields           map[string]map[string]bool
+	foldLocal        bool
 }
 
 func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, innerCols, localAliases map[string]bool) Expr {
@@ -305,19 +309,19 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 	var ok bool
 	if len(id.Parts) == 1 {
 		col := id.Parts[0]
-		if localAliases[col] || (innerCols != nil && innerCols[col]) {
+		if localAliases[col] || innerCols[col] || (b.foldLocal && (innerCols[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)])) {
 			return id
 		}
-		slot, subPath, ok = b.left.resolvePath(col)
+		slot, subPath, ok = b.left.resolveIdent(id)
 	} else {
 		root := id.Parts[0]
 		if strings.EqualFold(root, "public") && len(id.Parts) >= 3 && !innerAliases["public"] && !b.left.rootAliases["public"] {
 			root = id.Parts[1]
 		}
-		if innerAliases[root] {
+		if innerAliases[root] || (b.foldLocal && innerAliases[id.PostgresPart(0)]) {
 			return id
 		}
-		slot, subPath, ok = b.left.resolvePath(id.Path())
+		slot, subPath, ok = b.left.resolveIdent(id)
 	}
 	if !ok {
 		return id
@@ -330,6 +334,65 @@ func (b *lateralOuterBinding) substituteIdent(id *IdentExpr, innerAliases, inner
 		return &JSONPathExpr{Target: &LiteralExpr{Val: val}, Path: strings.Split(subPath, ".")}
 	}
 	return &LiteralExpr{Val: val}
+}
+
+// Keep the columns for each qualifier separate. A field on another join
+// input does not make a reference through this qualifier valid.
+func (b *lateralOuterBinding) nestedFields(sub *SelectStmt, ctes map[string]*memTable) map[string]map[string]bool {
+	fields := make(map[string]map[string]bool)
+	for name, cols := range b.fields {
+		fields[name] = cols
+	}
+	add := func(ref TableRef) {
+		alias := ref.Alias
+		if alias == "" && ref.TableFunc != nil {
+			alias = strings.ToLower(ref.TableFunc.Name)
+		}
+		aliases := make(map[string]bool)
+		registerScopeSourceAlias(aliases, ref.Name, alias)
+		if len(aliases) == 0 {
+			return
+		}
+		cols, _ := collectTableRefColumns(ref, b.ec.mgr, ctes)
+		for name := range aliases {
+			fields[name] = cols
+		}
+	}
+	add(sub.From)
+	join := func(j *JoinClause) {
+		if j != nil {
+			add(TableRef{Name: j.Table, Alias: j.Alias, Subquery: j.Subquery, TableFunc: j.TableFunc, ColumnAliases: j.ColumnAliases})
+		}
+	}
+	join(sub.Join)
+	for _, j := range sub.ExtraJoins {
+		join(j)
+	}
+	return fields
+}
+
+func (b *lateralOuterBinding) hasInnerIdent(id *IdentExpr, aliases, columns, localAliases map[string]bool) bool {
+	if len(id.Parts) == 0 {
+		return false
+	}
+	root := id.Parts[0]
+	if len(id.Parts) > 1 {
+		field := 1
+		if len(id.Parts) >= 3 && aliases[root+"."+id.Parts[1]] {
+			root += "." + id.Parts[1]
+			field = 2
+		} else if len(id.Parts) >= 3 && root == "public" && aliases[id.Parts[1]] {
+			root = id.Parts[1]
+			field = 2
+		} else if !aliases[root] && aliases[id.PostgresPart(0)] {
+			root = id.PostgresPart(0)
+		}
+		if aliases[root] {
+			cols := b.fields[root]
+			return cols == nil || cols[id.Parts[field]] || cols[id.PostgresPart(field)]
+		}
+	}
+	return columns[root] || localAliases[root] || columns[id.PostgresPart(0)] || localAliases[id.PostgresPart(0)]
 }
 
 func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ctes map[string]*memTable) Expr {
@@ -349,7 +412,11 @@ func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ct
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		return b.substituteIdent(n, ia, ic, la)
+		resolved := b.substituteIdent(n, ia, ic, la)
+		if resolved == n && b.knownSelectScope && !b.hasInnerIdent(n, ia, ic, la) {
+			b.err = pgTableFuncErr("42703", "column %q does not exist", n.Path())
+		}
+		return resolved
 	case *LiteralExpr, *ParamExpr:
 		return e
 	case *BinaryExpr:
@@ -513,10 +580,24 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 	if sub == nil || b.err != nil {
 		return sub
 	}
-	ia, ic, err := b.ec.resolveInnerScope(sub, b.scope, scopeCTEs)
-	if err != nil {
-		b.err = err
-		return sub
+	var ia, ic map[string]bool
+	previousFold := b.foldLocal
+	b.foldLocal = previousFold || selectUsesPGPopulateRecord(sub)
+	defer func() { b.foldLocal = previousFold }()
+	if b.validateOnly {
+		// Inspect known nested scopes without running a subquery just to
+		// describe an empty join. Schemaless sources still bind at execution.
+		ia, ic = collectInnerScope(sub, b.ec.mgr, scopeCTEs)
+		prev := b.knownSelectScope
+		b.knownSelectScope = ic != nil
+		defer func() { b.knownSelectScope = prev }()
+	} else {
+		var err error
+		ia, ic, err = b.ec.resolveInnerScope(sub, b.scope, scopeCTEs)
+		if err != nil {
+			b.err = err
+			return sub
+		}
 	}
 	effAliases := mergeShadowMap(shadowAliases, ia)
 	effCols := mergeShadowMap(shadowCols, ic)
@@ -536,6 +617,21 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 			cp.With[i] = &cpCTE
 			advanceLocalCTESchema(effCTEs, cte, b.ec.mgr)
 		}
+	}
+	if sub.setOp != nil {
+		// Each UNION arm introduces its own FROM bindings. Only the outer
+		// scope and WITH definitions are visible to every arm.
+		plan := *sub.setOp
+		plan.branches = append([]valuesSetOpBranch(nil), plan.branches...)
+		for i, br := range plan.branches {
+			plan.branches[i].rhs = b.rewriteSelect(br.rhs, effCTEs, shadowAliases, shadowCols)
+		}
+		cp.setOp = &plan
+	}
+	if b.validateOnly {
+		prev := b.fields
+		b.fields = b.nestedFields(sub, effCTEs)
+		defer func() { b.fields = prev }()
 	}
 	if sub.recursive != nil {
 		cpRec := *sub.recursive
@@ -577,8 +673,7 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 		if jc.OnExpr != nil {
 			cpJ.OnExpr = b.rewriteExpr(jc.OnExpr, effAliases, effCols, nil, effCTEs)
 		} else if !jc.IsCross && jc.LeftField != "" && jc.RightField != "" {
-			lIdent := &IdentExpr{Parts: strings.Split(jc.LeftField, ".")}
-			rIdent := &IdentExpr{Parts: strings.Split(jc.RightField, ".")}
+			lIdent, rIdent := jc.equalityKeys()
 			rwL := b.rewriteExpr(lIdent, effAliases, effCols, nil, effCTEs)
 			rwR := b.rewriteExpr(rIdent, effAliases, effCols, nil, effCTEs)
 			if rwL != lIdent || rwR != rIdent {
@@ -675,17 +770,6 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 			colIdx[c] = nLeft + i
 		}
 	}
-	var outHidden, outAsPGArrayCols []bool
-	if len(left.hidden) > 0 || len(right.hidden) > 0 {
-		outHidden = make([]bool, nLeft+nRight)
-		copy(outHidden[:nLeft], left.hidden)
-		copy(outHidden[nLeft:], right.hidden)
-	}
-	if len(left.asPGArrayCols) > 0 || len(right.asPGArrayCols) > 0 {
-		outAsPGArrayCols = make([]bool, nLeft+nRight)
-		copy(outAsPGArrayCols[:nLeft], left.asPGArrayCols)
-		copy(outAsPGArrayCols[nLeft:], right.asPGArrayCols)
-	}
 	outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
 	for k, v := range left.rootAliases {
 		outRoots[k] = v
@@ -700,8 +784,12 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 	}
 	return &memTable{
 		columns:       outCols,
-		hidden:        outHidden,
-		asPGArrayCols: outAsPGArrayCols,
+		populateCols:  joinColumnMetadata(left.populateCols, right.populateCols, nLeft, nRight),
+		recordSlots:   joinRecordIndexes(left, right),
+		hidden:        joinColumnMetadata(left.hidden, right.hidden, nLeft, nRight),
+		asPGArrayCols: joinColumnMetadata(left.asPGArrayCols, right.asPGArrayCols, nLeft, nRight),
+		asJSONBCols:   joinColumnMetadata(left.asJSONBCols, right.asJSONBCols, nLeft, nRight),
+		scalarTypes:   joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
 		colIndex:      colIdx,
 		rootAliases:   outRoots,
 	}
@@ -805,7 +893,24 @@ func (ec *extendedExecCtx) execLateralJoin(
 
 	if len(left.rows) == 0 {
 		var rightSchema *memTable
-		if j.TableFunc != nil {
+		if j.TableFunc != nil && isPopulateRecordFunc(j.TableFunc.Name) {
+			binding := lateralOuterBinding{ec: ec, left: left, scope: leftScope, validateOnly: true}
+			tf := binding.rewriteTableFunc(j.TableFunc, nil, nil, ec.ctes)
+			if binding.err != nil {
+				return nil, 0, binding.err
+			}
+			if err := validatePopulateRecordArgs(tf); err != nil {
+				return nil, 0, err
+			}
+			schema, err := ec.populateRecordSchema(tf, j.ColumnAliases)
+			if err != nil {
+				return nil, 0, err
+			}
+			if _, err := populateRecordRowBase(tf.Args[0].(*CastExpr), schema); err != nil {
+				return nil, 0, err
+			}
+			rightSchema = schema.table(rightAlias)
+		} else if j.TableFunc != nil {
 			cols := tableFuncColumnNames(j.TableFunc, j.Alias, j.ColumnAliases)
 			if len(j.ColumnAliases) > len(cols) {
 				name := j.Alias
@@ -839,11 +944,8 @@ func (ec *extendedExecCtx) execLateralJoin(
 	if !j.IsCross {
 		onExpr := j.OnExpr
 		if onExpr == nil {
-			onExpr = &BinaryExpr{
-				Op:    query.OpEq,
-				Left:  &IdentExpr{Parts: strings.Split(j.LeftField, ".")},
-				Right: &IdentExpr{Parts: strings.Split(j.RightField, ".")},
-			}
+			l, r := j.equalityKeys()
+			onExpr = &BinaryExpr{Op: query.OpEq, Left: l, Right: r}
 		}
 		if cond, err = compileMemExpr(onExpr, joined, ec.params); err != nil {
 			return nil, 0, err

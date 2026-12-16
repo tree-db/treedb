@@ -107,12 +107,13 @@ func (p *parser) finishQualifiedStarItem(expr Expr, qs *IdentExpr) (SelectItem, 
 
 // qualifiedStarOrderedColumns statically resolves the output columns of q.*
 // within sel. It reports false when the source is unknown or ambiguous.
-func qualifiedStarOrderedColumns(sel *SelectStmt, q string, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) ([]string, bool) {
+func qualifiedStarOrderedColumns(sel *SelectStmt, item SelectItem, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) ([]string, bool) {
+	q, _ := starQualifier(item)
 	var cols []string
 	found := false
 	for _, ref := range starSourceRefs(sel) {
 		alias, table := starRefNames(ref)
-		if !sourceMatchesStarQualifier(q, alias, table) {
+		if !sourceMatchesStarQualifier(populateStarQualifier(item, q, ref.TableFunc.IsPGPopulateRecord()), alias, table) {
 			continue
 		}
 		if found {
@@ -137,6 +138,16 @@ func missingFromClauseEntryError(q string) error {
 type starSourceSpan struct {
 	alias, table string
 	start, end   int
+	populate     bool
+}
+
+func populateStarQualifier(item SelectItem, qualifier string, populate bool) string {
+	if populate {
+		if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
+			return id.PostgresPart(0)
+		}
+	}
+	return qualifier
 }
 
 // expandQualifiedStars rewrites every qualified-star item into explicit
@@ -160,7 +171,7 @@ func expandQualifiedStars(items []SelectItem, spans []starSourceSpan, src *memTa
 		}
 		found := false
 		for _, sp := range spans {
-			if !sourceMatchesStarQualifier(q, sp.alias, sp.table) {
+			if !sourceMatchesStarQualifier(populateStarQualifier(item, q, sp.populate), sp.alias, sp.table) {
 				continue
 			}
 			if found {
@@ -177,8 +188,8 @@ func expandQualifiedStars(items []SelectItem, spans []starSourceSpan, src *memTa
 				colName := src.columns[colIdx]
 				var expr Expr
 				if idx, ok := src.colIndex[colName]; ok && idx == colIdx {
-					expr = &IdentExpr{Parts: []string{colName}}
-				} else if idx, ok := src.colIndex[sp.alias+"."+colName]; ok && sp.alias != "" && idx == colIdx && !strings.Contains(colName, ".") {
+					expr = &IdentExpr{Parts: []string{colName}, quotedParts: []bool{true}}
+				} else if idx, ok := src.colIndex[sp.alias+"."+colName]; ok && sp.alias != "" && idx == colIdx && !src.isPopulateCol(colIdx) && !strings.Contains(colName, ".") {
 					expr = &IdentExpr{Parts: append(strings.Split(sp.alias, "."), colName)}
 				} else {
 					key := fmt.Sprintf("__src_slot_%d", colIdx)

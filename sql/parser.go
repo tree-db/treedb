@@ -191,6 +191,7 @@ type parser struct {
 	maxParamIdx  int
 	usedParamQ   bool
 	usedParamN   bool
+	populateBase *populateCastCapture
 	// qualStarOK enables `qual.*` in parseIdentPath while parsing one SELECT
 	// list item; qualStar records the qualified-star IdentExpr it produced.
 	qualStarOK bool
@@ -622,12 +623,14 @@ func (p *parser) parseWithSelectNoSetOp() (*SelectStmt, bool, error) {
 		}
 		seen[name] = struct{}{}
 		cte := &CTEDef{Name: name}
+		var quotedColumns []bool
 		if p.cur.Kind == TokLParen {
 			p.advance()
 			if p.cur.Kind == TokRParen {
 				return nil, false, fmt.Errorf("%w: CTE %q column list cannot be empty", ErrSyntax, name)
 			}
 			for {
+				quotedColumns = append(quotedColumns, p.cur.Kind == TokQuotedIdent)
 				colName, err := p.expectIdent()
 				if err != nil {
 					return nil, false, err
@@ -662,6 +665,13 @@ func (p *parser) parseWithSelectNoSetOp() (*SelectStmt, bool, error) {
 		}
 		if p.isIdentWord("SEARCH") || p.isIdentWord("CYCLE") {
 			return nil, false, fmt.Errorf("%w: WITH RECURSIVE SEARCH/CYCLE clauses are not supported", ErrUnsupportedSQL)
+		}
+		if len(cte.Columns) > 0 && selectUsesPGPopulateRecord(sub) {
+			for i, quoted := range quotedColumns {
+				if !quoted {
+					cte.Columns[i] = strings.ToLower(cte.Columns[i])
+				}
+			}
 		}
 		cte.Query = sub
 		ctes = append(ctes, cte)
@@ -897,7 +907,8 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 	case "GENERATE_SERIES":
 	case "UNNEST":
 		wantMin, wantMax = 1, maxUnnestArgsW7
-	case "PG_INPUT_ERROR_INFO":
+	case "PG_INPUT_ERROR_INFO", "JSON_POPULATE_RECORD", "JSONB_POPULATE_RECORD",
+		"JSON_POPULATE_RECORDSET", "JSONB_POPULATE_RECORDSET":
 		wantMin, wantMax = 2, 2
 	case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ":
 		wantMin, wantMax = 2, 4
@@ -917,11 +928,23 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		return nil, err
 	}
 	var args []Expr
+	var populateTarget *populateCastTarget
 	if p.cur.Kind != TokRParen {
 		for {
+			oldPopulateBase := p.populateBase
+			p.populateBase = nil
+			var capture *populateCastCapture
+			if len(args) == 0 && isPopulateRecordFunc(upper) {
+				capture = &populateCastCapture{}
+				p.populateBase = capture
+			}
 			arg, err := p.parseExpr()
+			p.populateBase = oldPopulateBase
 			if err != nil {
 				return nil, err
+			}
+			if capture != nil && capture.expr == arg {
+				populateTarget = &capture.target
 			}
 			args = append(args, arg)
 			if p.cur.Kind != TokComma {
@@ -936,7 +959,7 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 	if len(args) < wantMin || len(args) > wantMax {
 		return nil, fmt.Errorf("%w: %s requires %d to %d arguments, got %d", ErrSyntax, strings.ToLower(upper), wantMin, wantMax, len(args))
 	}
-	tf := &TableFunc{Name: upper, Args: args}
+	tf := &TableFunc{Name: upper, Args: args, populateTarget: populateTarget}
 	if (upper == "UNNEST" || upper == "GENERATE_SERIES" || isW6OrdinalityTableFunc(upper) || isW7JSONTableFunc(upper)) && strings.EqualFold(p.cur.Raw, "WITH") && strings.EqualFold(p.peekToken().Raw, "ORDINALITY") {
 		p.advance()
 		p.advance()
@@ -1005,14 +1028,25 @@ func (p *parser) unnestIsTableFunc() bool {
 	return true
 }
 
-func (p *parser) parseOptionalColumnAliases() ([]string, error) {
+// Preserve quoted spelling before discarding the token. Ordinary document
+// queries retain their case-sensitive source aliases.
+func (p *parser) parseSourceAlias(sub *SelectStmt) (string, error) {
+	quoted := p.cur.Kind == TokQuotedIdent
+	name, err := p.expectIdent()
+	if !quoted && selectUsesPGPopulateRecord(sub) {
+		name = strings.ToLower(name)
+	}
+	return name, err
+}
+
+func (p *parser) parseOptionalColumnAliases(sub *SelectStmt) ([]string, error) {
 	if p.cur.Kind != TokLParen {
 		return nil, nil
 	}
 	p.advance()
 	var cols []string
 	for {
-		col, err := p.expectIdent()
+		col, err := p.parseSourceAlias(sub)
 		if err != nil {
 			return nil, err
 		}
@@ -1066,26 +1100,26 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 		j.ColumnAliases = cols
 	} else if p.cur.Kind == TokAs {
 		p.advance()
-		a, err := p.expectIdent()
+		a, err := p.parseSourceAlias(j.Subquery)
 		if err != nil {
 			return nil, err
 		}
 		j.Alias = a
 		if j.Subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(j.Subquery)
 			if err != nil {
 				return nil, err
 			}
 			j.ColumnAliases = cols
 		}
 	} else if p.isBareAlias() {
-		a, err := p.expectIdent()
+		a, err := p.parseSourceAlias(j.Subquery)
 		if err != nil {
 			return nil, err
 		}
 		j.Alias = a
 		if j.Subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(j.Subquery)
 			if err != nil {
 				return nil, err
 			}
@@ -1207,26 +1241,26 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			stmt.From.ColumnAliases = cols
 		} else if p.cur.Kind == TokAs {
 			p.advance()
-			alias, err := p.expectIdent()
+			alias, err := p.parseSourceAlias(stmt.From.Subquery)
 			if err != nil {
 				return nil, err
 			}
 			stmt.From.Alias = alias
 			if stmt.From.Subquery != nil {
-				cols, err := p.parseOptionalColumnAliases()
+				cols, err := p.parseOptionalColumnAliases(stmt.From.Subquery)
 				if err != nil {
 					return nil, err
 				}
 				stmt.From.ColumnAliases = cols
 			}
 		} else if p.isBareAlias() {
-			alias, err := p.expectIdent()
+			alias, err := p.parseSourceAlias(stmt.From.Subquery)
 			if err != nil {
 				return nil, err
 			}
 			stmt.From.Alias = alias
 			if stmt.From.Subquery != nil {
-				cols, err := p.parseOptionalColumnAliases()
+				cols, err := p.parseOptionalColumnAliases(stmt.From.Subquery)
 				if err != nil {
 					return nil, err
 				}
@@ -1684,26 +1718,26 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		colAliases = cols
 	} else if p.cur.Kind == TokAs {
 		p.advance()
-		a, err := p.expectIdent()
+		a, err := p.parseSourceAlias(subquery)
 		if err != nil {
 			return nil, err
 		}
 		alias = a
 		if subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(subquery)
 			if err != nil {
 				return nil, err
 			}
 			colAliases = cols
 		}
 	} else if p.isBareAlias() {
-		a, err := p.expectIdent()
+		a, err := p.parseSourceAlias(subquery)
 		if err != nil {
 			return nil, err
 		}
 		alias = a
 		if subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(subquery)
 			if err != nil {
 				return nil, err
 			}
@@ -1717,9 +1751,13 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	if _, err := p.expect(TokOn); err != nil {
 		return nil, err
 	}
-	leftField, rightField, onExpr, err := p.parseJoinOnCondition()
+	lKey, rKey, onExpr, err := p.parseJoinOnCondition()
 	if err != nil {
 		return nil, err
+	}
+	var leftField, rightField string
+	if lKey != nil && rKey != nil {
+		leftField, rightField = lKey.Path(), rKey.Path()
 	}
 	return &JoinClause{
 		Kind:          kind,
@@ -1731,38 +1769,39 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		Alias:         alias,
 		ColumnAliases: colAliases,
 		Lateral:       lateral,
-		LeftField:     leftField,
-		RightField:    rightField,
-		OnExpr:        onExpr,
+		leftIdent:     lKey, rightIdent: rKey,
+		LeftField:  leftField,
+		RightField: rightField,
+		OnExpr:     onExpr,
 	}, nil
 }
 
 // parseJoinOnCondition parses the boolean expression after JOIN ... ON. A
 // (possibly parenthesized) single column = column equality is returned as
-// left/right field paths so the native lookup and hash-join fast paths still
+// left/right identifiers so the native lookup and hash-join fast paths still
 // apply; any other condition is returned as a general ON expression.
-func (p *parser) parseJoinOnCondition() (leftField, rightField string, onExpr Expr, err error) {
+func (p *parser) parseJoinOnCondition() (left, right *IdentExpr, onExpr Expr, err error) {
 	cond, err := p.parseExpr()
 	if err != nil {
-		return "", "", nil, err
+		return nil, nil, nil, err
 	}
 	if exprContainsWindow(cond) {
-		return "", "", nil, fmt.Errorf("%w: window functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
+		return nil, nil, nil, fmt.Errorf("%w: window functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
 	}
 	if containsAggregate(cond) {
-		return "", "", nil, fmt.Errorf("%w: aggregate functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
+		return nil, nil, nil, fmt.Errorf("%w: aggregate functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
 	}
 	if exprNeedsExtended(cond) {
-		return "", "", nil, fmt.Errorf("%w: subqueries in JOIN ON are not supported", ErrUnsupportedSQL)
+		return nil, nil, nil, fmt.Errorf("%w: subqueries in JOIN ON are not supported", ErrUnsupportedSQL)
 	}
 	if be, ok := cond.(*BinaryExpr); ok && be.Op == query.OpEq {
 		l, lok := be.Left.(*IdentExpr)
 		r, rok := be.Right.(*IdentExpr)
 		if lok && rok {
-			return l.Path(), r.Path(), nil, nil
+			return l, r, nil, nil
 		}
 	}
-	return "", "", cond, nil
+	return nil, nil, cond, nil
 }
 
 func (p *parser) parseInsert() (*InsertStmt, error) {
@@ -2054,26 +2093,26 @@ func (p *parser) parseDMLTableSourceList() (*TableRef, []*JoinClause, error) {
 		sel.From.ColumnAliases = cols
 	} else if p.cur.Kind == TokAs {
 		p.advance()
-		alias, err := p.expectIdent()
+		alias, err := p.parseSourceAlias(sel.From.Subquery)
 		if err != nil {
 			return nil, nil, err
 		}
 		sel.From.Alias = alias
 		if sel.From.Subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(sel.From.Subquery)
 			if err != nil {
 				return nil, nil, err
 			}
 			sel.From.ColumnAliases = cols
 		}
 	} else if p.isBareAlias() {
-		alias, err := p.expectIdent()
+		alias, err := p.parseSourceAlias(sel.From.Subquery)
 		if err != nil {
 			return nil, nil, err
 		}
 		sel.From.Alias = alias
 		if sel.From.Subquery != nil {
-			cols, err := p.parseOptionalColumnAliases()
+			cols, err := p.parseOptionalColumnAliases(sel.From.Subquery)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2757,11 +2796,11 @@ func (p *parser) parsePostfixCastTail(expr Expr) (Expr, error) {
 		switch {
 		case p.cur.Kind == TokDoubleColon:
 			p.advance()
-			typeName, err := p.parseCastTypeName()
+			cast, err := p.parseCastTarget(expr)
 			if err != nil {
 				return nil, err
 			}
-			expr = &CastExpr{Expr: expr, TargetType: typeName}
+			expr = cast
 		case p.cur.Kind == TokLBracket:
 			p.advance()
 			idxExpr, err := p.parseExpr()
@@ -3031,25 +3070,30 @@ func (p *parser) parseBracketArrayLiteral() (*ArrayExpr, error) {
 }
 
 func (p *parser) parseIdentPath() (*IdentExpr, error) {
-	first, err := p.expectIdent()
-	if err != nil {
-		return nil, err
-	}
-	parts := []string{first}
-	for p.cur.Kind == TokDot {
-		p.advance()
-		if p.cur.Kind == TokStar && p.qualStarOK && p.qualStar == nil {
-			p.advance()
-			p.qualStar = &IdentExpr{Parts: parts}
-			return p.qualStar, nil
-		}
-		seg, err := p.expectIdent()
+	id := &IdentExpr{}
+	for {
+		quoted := p.cur.Kind == TokQuotedIdent
+		part, err := p.expectIdent()
 		if err != nil {
 			return nil, err
 		}
-		parts = append(parts, seg)
+		id.Parts = append(id.Parts, part)
+		if quoted {
+			for len(id.quotedParts) < len(id.Parts)-1 {
+				id.quotedParts = append(id.quotedParts, false)
+			}
+			id.quotedParts = append(id.quotedParts, true)
+		}
+		if p.cur.Kind != TokDot {
+			return id, nil
+		}
+		p.advance()
+		if p.cur.Kind == TokStar && p.qualStarOK && p.qualStar == nil {
+			p.advance()
+			p.qualStar = id
+			return id, nil
+		}
 	}
-	return &IdentExpr{Parts: parts}, nil
 }
 
 func (p *parser) parseFuncCall() (Expr, error) {
@@ -3461,17 +3505,36 @@ func (p *parser) parseCast() (Expr, error) {
 	if _, err := p.expect(TokAs); err != nil {
 		return nil, err
 	}
-	typeName, err := p.parseCastTypeName()
+	cast, err := p.parseCastTarget(expr)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := p.expect(TokRParen); err != nil {
 		return nil, err
 	}
-	return &CastExpr{
-		Expr:       expr,
-		TargetType: typeName,
-	}, nil
+	return cast, nil
+}
+
+type populateCastCapture struct {
+	expr   *CastExpr
+	target populateCastTarget
+}
+
+func (p *parser) parseCastTarget(expr Expr) (*CastExpr, error) {
+	var target *populateCastTarget
+	if p.populateBase != nil {
+		p.populateBase.target = populateCastTarget{}
+		target = &p.populateBase.target
+	}
+	typeName, err := p.parseCastTypeNameWithRelation(target)
+	if err != nil {
+		return nil, err
+	}
+	cast := &CastExpr{Expr: expr, TargetType: typeName}
+	if p.populateBase != nil {
+		p.populateBase.expr = cast
+	}
+	return cast, nil
 }
 
 // isTypedLiteralTypeStart reports whether upper is a PostgreSQL SQL type
@@ -3671,16 +3734,33 @@ func decodeSQLStringToken(tok Token) (string, error) {
 // parenthesized modifiers (varchar(10), numeric(10, 2)), and optional array
 // suffixes ([]). It returns the normalized uppercase type name.
 func (p *parser) parseCastTypeName() (string, error) {
+	return p.parseCastTypeNameWithRelation(nil)
+}
+
+func (p *parser) parseCastTypeNameWithRelation(target *populateCastTarget) (string, error) {
+	quoted := p.cur.Kind == TokQuotedIdent
 	name, err := p.expectIdent()
 	if err != nil {
 		return "", err
 	}
+	if target != nil {
+		target.name = populateTypeIdentifier(name, quoted)
+		target.spelling = name
+		target.quoted = quoted
+	}
 	// Allow optional schema prefix such as pg_catalog.int4 or myschema.my_enum.
 	if p.cur.Kind == TokDot {
 		p.advance()
+		secondQuoted := p.cur.Kind == TokQuotedIdent
 		second, err := p.expectIdent()
 		if err != nil {
 			return "", err
+		}
+		if target != nil {
+			target.schema = target.name
+			target.name = populateTypeIdentifier(second, secondQuoted)
+			target.spelling = second
+			target.quoted = secondQuoted
 		}
 		if strings.EqualFold(name, "pg_catalog") || strings.EqualFold(name, "public") {
 			name = second
@@ -3717,6 +3797,9 @@ func (p *parser) parseCastTypeName() (string, error) {
 			return "", err
 		}
 		upper += mods
+		if target != nil {
+			target.modifiers = true
+		}
 	}
 
 	// TIME / TIMESTAMP [WITH | WITHOUT] TIME ZONE
@@ -3764,9 +3847,19 @@ func (p *parser) parseCastTypeName() (string, error) {
 			return "", err
 		}
 		upper += "[]"
+		if target != nil {
+			target.array = true
+		}
 	}
 
 	return upper, nil
+}
+
+func populateTypeIdentifier(name string, quoted bool) string {
+	if quoted {
+		return name
+	}
+	return strings.ToLower(name)
 }
 
 func (p *parser) parseCastTypeModifiers() (string, error) {
@@ -3980,7 +4073,8 @@ func (p *parser) parseCreateView(orReplace bool) (*CreateViewStmt, error) {
 	if _, err := p.expect(TokView); err != nil {
 		return nil, err
 	}
-	name, err := p.parseTableName()
+	var target TableRef
+	name, err := p.parseTableNameInto(&target)
 	if err != nil {
 		return nil, err
 	}
@@ -4004,10 +4098,11 @@ func (p *parser) parseCreateView(orReplace bool) (*CreateViewStmt, error) {
 	}
 	querySQL := strings.TrimSpace(p.lex.src[startPos:endPos])
 	return &CreateViewStmt{
-		Name:      name,
-		OrReplace: orReplace,
-		QuerySQL:  querySQL,
-		Query:     sub,
+		explicitSchema: target.quotedSchema != "",
+		Name:           name,
+		OrReplace:      orReplace,
+		QuerySQL:       querySQL,
+		Query:          sub,
 	}, nil
 }
 
@@ -4349,7 +4444,7 @@ func (p *parser) parseAlterColumn() (AlterTableAction, error) {
 // parseAlterColumnType parses "TYPE <type> [USING <expr>]" (cursor on TYPE).
 func (p *parser) parseAlterColumnType(act AlterTableAction) (AlterTableAction, error) {
 	p.advance() // TYPE
-	typeName, dims, err := p.parseSQLColumnType()
+	typeName, dims, err := p.parseSQLColumnTypeWithDeclaration(&act.declaredType)
 	if err != nil {
 		return act, err
 	}
@@ -4654,11 +4749,13 @@ func isSerialSQLType(typeName string) bool {
 }
 
 func (p *parser) parseColumnDef() (ColumnDef, error) {
+	quoted := p.cur.Kind == TokQuotedIdent
 	name, err := p.expectIdent()
 	if err != nil {
 		return ColumnDef{}, err
 	}
-	typeName, vecDims, err := p.parseSQLColumnType()
+	var declaredType string
+	typeName, vecDims, err := p.parseSQLColumnTypeWithDeclaration(&declaredType)
 	if err != nil {
 		return ColumnDef{}, err
 	}
@@ -4666,6 +4763,8 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 	col := ColumnDef{
 		Name:          name,
 		TypeName:      typeName,
+		declaredType:  declaredType,
+		foldName:      !quoted && name != strings.ToLower(name),
 		VectorDims:    vecDims,
 		Nullable:      !isSerial,
 		AutoIncrement: isSerial,
@@ -5129,6 +5228,10 @@ func (p *parser) parseFKReferentialAction() (string, error) {
 }
 
 func (p *parser) parseSQLColumnType() (string, int, error) {
+	return p.parseSQLColumnTypeWithDeclaration(nil)
+}
+
+func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string, int, error) {
 	rawType, err := p.expectIdent()
 	if err != nil {
 		return "", 0, err
@@ -5157,7 +5260,8 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		upper = "VARBIT"
 	}
 
-	vecDims := 0
+	vecDims, charLength := 0, 0
+	var typeModifiers string
 	// Handle VECTOR(N), VARCHAR(N), CHAR(N), NUMERIC(p[,s]), DECIMAL(p[,s]), TIMESTAMP(p), TIMESTAMPTZ(p)
 	if p.cur.Kind == TokLParen {
 		p.advance()
@@ -5168,13 +5272,12 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		if err != nil {
 			return "", 0, fmt.Errorf("%w: invalid integer type parameter for %s: %q", ErrSyntax, upper, p.cur.Raw)
 		}
+		typeModifiers = "(" + strconv.Itoa(n)
 		p.advance()
-		hasSecond := false
 		if p.cur.Kind == TokComma {
 			if upper != "NUMERIC" && upper != "DECIMAL" {
 				return "", 0, fmt.Errorf("%w: type %s does not accept two type parameters", ErrSyntax, upper)
 			}
-			hasSecond = true
 			p.advance()
 			if p.cur.Kind != TokInt {
 				return "", 0, fmt.Errorf("%w: expected non-negative integer scale for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
@@ -5183,8 +5286,10 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 			if err != nil || s < 0 {
 				return "", 0, fmt.Errorf("%w: scale for %s must be a non-negative integer, got %q", ErrSyntax, upper, p.cur.Raw)
 			}
+			typeModifiers += "," + strconv.Itoa(s)
 			p.advance()
 		}
+		typeModifiers += ")"
 		if _, err := p.expect(TokRParen); err != nil {
 			return "", 0, err
 		}
@@ -5198,11 +5303,13 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 			if n <= 0 {
 				return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %d", ErrSyntax, upper, n)
 			}
+			if upper == "VARCHAR" || upper == "CHAR" {
+				charLength = n
+			}
 		case "NUMERIC", "DECIMAL":
 			if n <= 0 {
 				return "", 0, fmt.Errorf("%w: precision for %s must be a positive integer, got %d", ErrSyntax, upper, n)
 			}
-			_ = hasSecond
 		case "TIMESTAMP", "TIMESTAMPTZ":
 			if n < 0 {
 				return "", 0, fmt.Errorf("%w: precision for %s must be a non-negative integer, got %d", ErrSyntax, upper, n)
@@ -5230,6 +5337,14 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		}
 	}
 
+	arrayType := func(dimensions int) string {
+		suffix := strings.Repeat("[]", dimensions)
+		if declaredType != nil && typeModifiers != "" {
+			*declaredType = upper + typeModifiers + suffix
+		}
+		return upper + suffix
+	}
+
 	// Handle SQL-standard ARRAY suffix: e.g. INT ARRAY, TEXT ARRAY[4]
 	if p.isIdentWord("ARRAY") {
 		p.advance()
@@ -5253,7 +5368,7 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		if upper == "VECTOR" {
 			return "", 0, fmt.Errorf("%w: array type %s[] is not supported", ErrUnsupportedSQL, upper)
 		}
-		return upper + "[]", 0, nil
+		return arrayType(1), 0, nil
 	}
 
 	// Handle [] / [N] / [][] array suffixes (and legacy FLOAT32[N] / FLOAT32[] vector alias).
@@ -5291,9 +5406,12 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		if upper == "VECTOR" {
 			return "", 0, fmt.Errorf("%w: array type %s[] is not supported", ErrUnsupportedSQL, upper)
 		}
-		return upper + strings.Repeat("[]", dimCount), 0, nil
+		return arrayType(dimCount), 0, nil
 	}
 
+	if declaredType != nil && charLength > 0 {
+		*declaredType = upper + "(" + strconv.Itoa(charLength) + ")"
+	}
 	return upper, vecDims, nil
 }
 

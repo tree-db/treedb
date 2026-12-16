@@ -168,6 +168,10 @@ type TableFunc struct {
 	ColumnDefs []TableFuncColDef
 	// JSONTable holds the parsed specification for FROM JSON_TABLE(...).
 	JSONTable *JSONTableSpec
+	// populateTarget records the declared base cast for json[b]_populate_record[set].
+	populateTarget *populateCastTarget
+	// populateSchema belongs to a resolved statement copy.
+	populateSchema *populateRecordSchema
 }
 
 // TableRef identifies a collection, CTE, view, derived subquery, or table-valued
@@ -205,10 +209,23 @@ type JoinClause struct {
 	Lateral       bool // LATERAL keyword preceded this source
 	LeftField     string
 	RightField    string
+	// Equality joins keep the parsed identifiers for PostgreSQL folding.
+	// Flattened field paths cannot distinguish AMOUNT from "AMOUNT".
+	leftIdent, rightIdent *IdentExpr
 	// OnExpr holds a general JOIN ... ON condition (AND/OR/NOT, non-equality
 	// comparisons, literals). It is nil when the condition is a single
 	// column = column equality, which is carried in LeftField/RightField.
 	OnExpr Expr
+}
+
+func (j *JoinClause) equalityKeys() (*IdentExpr, *IdentExpr) {
+	key := func(id *IdentExpr, field string) *IdentExpr {
+		if id != nil && id.Path() == field {
+			return id
+		}
+		return &IdentExpr{Parts: strings.Split(field, ".")}
+	}
+	return key(j.leftIdent, j.LeftField), key(j.rightIdent, j.RightField)
 }
 
 // OrderByItem represents one ORDER BY expression and direction.
@@ -310,6 +327,8 @@ type ForeignKeyConstraintDef struct {
 type ColumnDef struct {
 	Name          string
 	TypeName      string // normalized uppercase SQL type name
+	declaredType  string // SQL type spelling with a retained modifier
+	foldName      bool   // unquoted identifier with a distinct folded spelling
 	VectorDims    int    // optional positive dimension for VECTOR(N) / FLOAT32[N]
 	Nullable      bool   // true unless NOT NULL, PRIMARY KEY, or SERIAL is specified
 	PrimaryKey    bool
@@ -495,6 +514,7 @@ type AlterTableAction struct {
 	Cascade            bool   // DROP COLUMN / DROP CONSTRAINT ... CASCADE (RESTRICT is the default)
 	Default            Expr   // SET DEFAULT expression
 	TypeName           string // SET DATA TYPE target (normalized uppercase)
+	declaredType       string // SET DATA TYPE spelling with a retained modifier
 	VectorDims         int
 	Using              Expr // optional TYPE ... USING expression
 	ConstraintName     string
@@ -527,11 +547,12 @@ func (*AlterTableStmt) stmtNode() {}
 
 // CreateViewStmt represents CREATE [OR REPLACE] VIEW name AS SELECT ...
 type CreateViewStmt struct {
-	Name       string
-	OrReplace  bool
-	QuerySQL   string
-	Query      *SelectStmt
-	SearchPath []string
+	explicitSchema bool // public.x is stored as x but must not be redirected by search_path
+	Name           string
+	OrReplace      bool
+	QuerySQL       string
+	Query          *SelectStmt
+	SearchPath     []string
 }
 
 func (*CreateViewStmt) stmtNode() {}
@@ -553,7 +574,8 @@ func (*MultiStmt) stmtNode() {}
 
 // IdentExpr represents a simple or dotted identifier path (e.g. user.country or "user.country").
 type IdentExpr struct {
-	Parts []string
+	Parts       []string
+	quotedParts []bool
 }
 
 func (*IdentExpr) exprNode() {}
@@ -564,6 +586,30 @@ func (e *IdentExpr) Path() string {
 		return e.Parts[0]
 	}
 	return strings.Join(e.Parts, ".")
+}
+
+// PostgresPart folds an unquoted identifier part and preserves quoted spelling.
+func (e *IdentExpr) PostgresPart(i int) string {
+	if i < len(e.quotedParts) && e.quotedParts[i] {
+		return e.Parts[i]
+	}
+	return strings.ToLower(e.Parts[i])
+}
+
+func (e *IdentExpr) postgresPath() string {
+	if len(e.Parts) == 1 {
+		return e.PostgresPart(0)
+	}
+	for i, part := range e.Parts {
+		if e.PostgresPart(i) != part {
+			parts := append([]string(nil), e.Parts...)
+			for j := i; j < len(parts); j++ {
+				parts[j] = e.PostgresPart(j)
+			}
+			return strings.Join(parts, ".")
+		}
+	}
+	return e.Path()
 }
 
 // LiteralExpr represents a constant SQL literal value.
@@ -655,6 +701,15 @@ type CastExpr struct {
 }
 
 func (*CastExpr) exprNode() {}
+
+type populateCastTarget struct {
+	name      string
+	spelling  string // exact spelling for case-preserving TreeDB relation names
+	schema    string
+	quoted    bool
+	modifiers bool
+	array     bool
+}
 
 // ArrayExpr represents a PostgreSQL ARRAY[e1, e2, ...] constructor literal.
 type ArrayExpr struct {

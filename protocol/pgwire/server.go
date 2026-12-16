@@ -1081,7 +1081,7 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 		}
 		defer rows.Close()
 
-		cols, err := c.resolveRowsCols(rows, classifyAST, nil, nil)
+		cols, err := c.resolveRowsCols(rows, classifyAST, nil, nil, false)
 		if err != nil {
 			return err, nil
 		}
@@ -1590,7 +1590,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			p.rows = rows
 			p.rowCancel = rowCancel
-			liveCols, err := c.resolveRowsCols(rows, c.sqlPreparedTarget(ps.ast), nil, ps.paramOIDs)
+			liveCols, err := c.resolveRowsCols(rows, c.sqlPreparedTarget(ps.ast), nil, ps.paramOIDs, ps.checkColumnNames)
 			if err != nil {
 				p.closeRows()
 				return c.failExtended(err)
@@ -3774,7 +3774,7 @@ func colsMatchNames(cached, live []colDesc) bool {
 	return true
 }
 
-func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, formats []int16, paramOIDs []uint32) ([]colDesc, error) {
+func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, formats []int16, paramOIDs []uint32, useDescribedNames bool) ([]colDesc, error) {
 	names, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -3788,6 +3788,11 @@ func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, format
 		var oid uint32
 		if i < len(astCols) {
 			oid = astCols[i].OID
+			// Prepared populate queries use the same projection labels as
+			// Describe. The row adapter can retain an identifier qualifier.
+			if useDescribedNames {
+				name = astCols[i].Name
+			}
 		}
 		var fmtCode int16 = FormatText
 		if len(formats) == 1 {

@@ -473,3 +473,45 @@ func TestPGWirePopulateRecordSetOperations(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWirePopulateRecordGroupedAndBound(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	for _, stmt := range []string{
+		`CREATE TABLE shape (amount INTEGER, "AMOUNT" INTEGER)`,
+		`CREATE SCHEMA tenant`,
+		`CREATE TABLE tenant.bound (amount INTEGER)`,
+		`SET search_path TO tenant, public`,
+		`CREATE VIEW public.bound_union AS SELECT * FROM jsonb_populate_record(NULL::bound, '{"amount":7}') UNION ALL SELECT * FROM json_populate_record(NULL::bound, '{"amount":8}') UNION ALL SELECT * FROM jsonb_populate_record(NULL::bound, '{"amount":9}')`,
+		`CREATE VIEW tenant.bound_rhs AS SELECT 5 AS amount UNION ALL SELECT * FROM json_populate_record(NULL::bound, '{"amount":6}')`,
+		`CREATE VIEW tenant.bound_rec AS WITH RECURSIVE vals AS (SELECT 3 AS amount UNION ALL SELECT * FROM jsonb_populate_record(NULL::bound, '{"amount":4}')) SELECT * FROM vals`,
+		`SET search_path TO public`,
+	} {
+		if res := client.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("%s: %v", stmt, res.err)
+		}
+	}
+	const source = `jsonb_populate_record(NULL::shape, '{"amount":7,"AMOUNT":9}')`
+	for _, tc := range []struct {
+		q    string
+		want [][][]byte
+	}{
+		{`SELECT amount FROM ` + source + ` GROUP BY Amount`, [][][]byte{{[]byte("7")}}},
+		{`SELECT Amount FROM (SELECT amount FROM ` + source + ` GROUP BY amount) s`, [][][]byte{{[]byte("7")}}},
+		{`SELECT s.Amount FROM (SELECT Amount FROM ` + source + ` r GROUP BY r.amount) s`, [][][]byte{{[]byte("7")}}},
+		{`WITH s AS (SELECT Amount FROM ` + source + ` GROUP BY 1) SELECT Amount FROM s`, [][][]byte{{[]byte("7")}}},
+		{`SELECT AMOUNT, "AMOUNT" FROM ` + source + ` GROUP BY AMOUNT, "AMOUNT"`, [][][]byte{{[]byte("7"), []byte("9")}}},
+		{`SELECT "AMOUNT", AMOUNT FROM ` + source + ` GROUP BY "AMOUNT", AMOUNT`, [][][]byte{{[]byte("9"), []byte("7")}}},
+		{`SELECT Amount + 1 FROM ` + source + ` GROUP BY amount + 1`, [][][]byte{{[]byte("8")}}},
+		{`SELECT amount FROM ` + source + ` GROUP BY Amount HAVING aMount=7`, [][][]byte{{[]byte("7")}}},
+		{`SELECT * FROM tenant.bound_rhs ORDER BY 1`, [][][]byte{{[]byte("5")}, {[]byte("6")}}},
+		{`SELECT * FROM tenant.bound_rec ORDER BY 1`, [][][]byte{{[]byte("3")}, {[]byte("4")}}},
+		{`SELECT * FROM public.bound_union ORDER BY 1`, [][][]byte{{[]byte("7")}, {[]byte("8")}, {[]byte("9")}}},
+	} {
+		got := client.simpleQuery(tc.q)
+		if got.err != nil || !reflect.DeepEqual(got.rows, tc.want) {
+			t.Errorf("grouping or binding %s: got %q, %v; want %q", tc.q, got.rows, got.err, tc.want)
+		}
+	}
+}

@@ -394,3 +394,48 @@ func TestPGWirePopulateRecordReviewDescribe(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWirePopulateRecordReviewBinding(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	for _, ddl := range []string{
+		`CREATE TABLE orders (id INTEGER)`,
+		`INSERT INTO orders VALUES (1),(2)`,
+		`CREATE TABLE pair (Amount INTEGER, "AMOUNT" INTEGER)`,
+		`CREATE TABLE shape (n INTEGER)`,
+		`CREATE VIEW bound_shape AS SELECT * FROM jsonb_populate_record(NULL::shape, '{"n":42}')`,
+		`CREATE SCHEMA tenant`,
+		`CREATE TABLE tenant.shape (bad TEXT)`,
+		`SET search_path TO tenant, public`,
+	} {
+		if res := client.simpleQuery(ddl); res.err != nil {
+			t.Fatalf("%s: %v", ddl, res.err)
+		}
+	}
+	for _, tc := range []struct{ on, want string }{
+		{`o.id=r."AMOUNT"`, "2"},
+		{`r."AMOUNT"=o.id`, "2"},
+		{`o.id=r.AMOUNT`, "1"},
+		{`o.id=r."AMOUNT" AND o.id>0`, "2"},
+	} {
+		res := client.simpleQuery(`SELECT o.id FROM orders o JOIN json_populate_record(NULL::pair, '{"amount":1,"AMOUNT":2}') r ON ` + tc.on)
+		if res.err != nil || !reflect.DeepEqual(res.rows, [][][]byte{{[]byte(tc.want)}}) {
+			t.Errorf("join key %s: got %q, %v, want %s", tc.on, res.rows, res.err, tc.want)
+		}
+	}
+	client.writeParse("bound", "SELECT * FROM bound_shape", nil)
+	client.writeDescribe('S', "bound")
+	client.writeSync()
+	got := client.readUntilReady(t)
+	if got.err != nil || len(got.cols) != 1 || got.cols[0].Name != "n" || got.cols[0].OID != OIDInt4 {
+		t.Errorf("bound view Describe: got %+v, %v, want n INTEGER", got.cols, got.err)
+	}
+	client.writeBind("bound", "bound", nil, nil, []int16{FormatText})
+	client.writeExecute("bound", 0)
+	client.writeSync()
+	got = client.readUntilReady(t)
+	if got.err != nil || !reflect.DeepEqual(got.rows, [][][]byte{{[]byte("42")}}) {
+		t.Errorf("bound view Execute: got %q, %v, want 42", got.rows, got.err)
+	}
+}

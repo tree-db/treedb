@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 
 	treedb "treedb.dev"
@@ -336,35 +337,346 @@ func TestNativeTextPublicDDLAdmissionCleanup(t *testing.T) {
 }
 
 func TestNativeTextPublicDDLCommandWALGuard(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
-		for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed} {
-			t.Run(string(version)+"/"+string(profile), func(t *testing.T) {
-				owner, _, c := openNativeTextPublic(t, t.TempDir(), profile, true, version)
+	// Native semantic backend now supports CREATE/DROP TEXT INDEX under command_wal_v2
+	// with durable uncheckpointed replay across durable and relaxed profiles.
+	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed} {
+		t.Run("native/"+string(profile), func(t *testing.T) {
+			dir := t.TempDir()
+			openNative := func(create bool) (*treedb.DB, *CollectionManager, *Collection) {
+				t.Helper()
+				opts := treedb.OptionsForSemantic(profile, dir)
+				opts.BackgroundCheckpointInterval = -1
+				opts.BackgroundCheckpointIdleDuration = -1
+				owner, err := treedb.Open(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
 				backend, err := owner.NativeSemanticBackend()
 				if err != nil {
+					_ = owner.Close()
 					t.Fatal(err)
 				}
-				read, err := c.nativeJSON.Capture(c.name)
+				mgr := NewCollectionManager(backend)
+				if create {
+					if _, err := mgr.CreateCollection(nativeTextPublicMeta(TextIndexVersionV2)); err != nil {
+						_ = mgr.Close()
+						_ = owner.Close()
+						t.Fatal(err)
+					}
+				}
+				c, err := mgr.OpenCollection("docs")
 				if err != nil {
+					_ = mgr.Close()
+					_ = owner.Close()
 					t.Fatal(err)
 				}
-				defer read.Close()
-				beforeLSN := backend.CommandWALNextLSN()
-				def := read.meta.TextIndexes[0]
-				def.Name = "other"
-				if _, _, err = c.CreateTextIndex(def); !errors.Is(err, backenddb.ErrCommandWALRejected) {
-					t.Fatalf("create guard: %v", err)
+				return owner, mgr, c
+			}
+			owner, mgr, c := openNative(true)
+			if _, err := c.Insert([]byte("a"), []byte(`{"content":"alpha beta","tenant":"one"}`)); err != nil {
+				t.Fatal(err)
+			}
+			other := TextIndexDefinition{
+				Name:           "other",
+				Version:        TextIndexVersionV2,
+				Fields:         []TextIndexField{{Field: "content"}},
+				Analyzer:       TextAnalyzerSimple,
+				StorePositions: true,
+			}
+			if _, _, err := c.CreateTextIndex(other); err != nil {
+				t.Fatalf("native CreateTextIndex under %s: %v", profile, err)
+			}
+			if _, err := c.DropTextIndex("content"); err != nil {
+				t.Fatalf("native DropTextIndex under %s: %v", profile, err)
+			}
+			if err := mgr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// Reopen without checkpointing and verify command_wal_v2 replay.
+			owner, mgr, c = openNative(false)
+			defer func() {
+				if err := mgr.Close(); err != nil {
+					t.Error(err)
 				}
-				if _, err = c.DropTextIndex("content"); !errors.Is(err, backenddb.ErrCommandWALRejected) {
-					t.Fatalf("drop guard: %v", err)
+				if err := owner.Close(); err != nil {
+					t.Error(err)
 				}
-				current, err := c.nativeJSON.Capture(c.name)
+			}()
+			resp, err := c.SearchText(TextSearchOptions{IndexName: "other", Query: "alpha", TopK: 8})
+			if err != nil || len(resp.Results) != 1 || string(resp.Results[0].DocumentID) != "a" {
+				t.Fatalf("reopen SearchText(other) got=%+v err=%v", resp.Results, err)
+			}
+			if _, err := c.SearchText(TextSearchOptions{IndexName: "content", Query: "alpha", TopK: 8}); err == nil {
+				t.Fatalf("expected dropped index 'content' to fail after reopen")
+			}
+		})
+	}
+
+	// Legacy non-native OpenBackend with CommandWAL enabled must continue failing closed.
+	t.Run("legacy_command_wal_rejected", func(t *testing.T) {
+		opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, t.TempDir())
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := closeBackend(); err != nil {
+				t.Error(err)
+			}
+		}()
+		mgr := NewCollectionManager(backend)
+		defer func() {
+			if err := mgr.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "legacy_docs"}); err != nil {
+			t.Fatal(err)
+		}
+		c, err := mgr.OpenCollection("legacy_docs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		def := TextIndexDefinition{
+			Name:     "body_idx",
+			Version:  TextIndexVersionV2,
+			Fields:   []TextIndexField{{Field: "body"}},
+			Analyzer: TextAnalyzerSimple,
+		}
+		if _, _, err := c.CreateTextIndex(def); !errors.Is(err, backenddb.ErrCommandWALRejected) {
+			t.Fatalf("expected ErrCommandWALRejected on legacy command-wal backend, got %v", err)
+		}
+	})
+}
+
+func TestNativeTextIndexCommandWAL_DecodeRejectsInvalidPayload(t *testing.T) {
+	baseJSON := CollectionMeta{
+		Name: "docs",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+	}
+	validTextDef := TextIndexDefinition{
+		Name:     "fts",
+		Version:  TextIndexVersionV2,
+		Fields:   []TextIndexField{{Field: "body"}},
+		Analyzer: TextAnalyzerSimple,
+	}
+
+	encodeCase := func(t *testing.T, before, after CollectionMeta) []byte {
+		t.Helper()
+		bBytes, err := encodeNormalizedCollectionMeta(before)
+		if err != nil {
+			t.Fatalf("encode before: %v", err)
+		}
+		aBytes, err := encodeNormalizedCollectionMeta(after)
+		if err != nil {
+			t.Fatalf("encode after: %v", err)
+		}
+		payload, err := commitlog.EncodeCatalogIndexMutationPayload(commitlog.CatalogIndexMutationPayload{
+			Collection:     before.Name,
+			Incarnation:    1,
+			BeforeMetadata: bBytes,
+			Metadata:       aBytes,
+		})
+		if err != nil {
+			t.Fatalf("encode payload: %v", err)
+		}
+		return payload
+	}
+
+	t.Run("column_store_rejected", func(t *testing.T) {
+		before := baseJSON
+		before.Options.ColumnStore = &ColumnStoreConfig{
+			Enabled: true,
+			Columns: []ColumnStoreColumn{{Name: "body", Path: "body", ValueType: ColumnStoreValueString}},
+		}
+		after := before
+		after.TextIndexes = []TextIndexDefinition{validTextDef}
+		payload := encodeCase(t, before, after)
+		if _, _, _, err := decodeNativeIndexMutation(payload); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+			t.Fatalf("expected ErrNativeSemanticUnsupported for column store text index, got %v", err)
+		}
+	})
+
+	t.Run("unrelated_option_change_rejected", func(t *testing.T) {
+		before := baseJSON
+		after := baseJSON
+		after.Options.DocumentFormat = DocumentFormatTemplateV1
+		after.TextIndexes = []TextIndexDefinition{validTextDef}
+		payload := encodeCase(t, before, after)
+		if _, _, _, err := decodeNativeIndexMutation(payload); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+			t.Fatalf("expected ErrNativeSemanticUnsupported for mutated document format, got %v", err)
+		}
+	})
+
+	t.Run("v1_text_version_rejected", func(t *testing.T) {
+		before := baseJSON
+		bBytes, err := encodeNormalizedCollectionMeta(before)
+		if err != nil {
+			t.Fatalf("encode before: %v", err)
+		}
+		// Craft a raw tampered after-metadata JSON containing retired text index version "v1".
+		tamperedAfter := []byte(`{"name":"docs","options":{},"text_indexes":[{"name":"fts","version":"v1","fields":[{"field":"body"}],"analyzer":"simple"}]}`)
+		payload, err := commitlog.EncodeCatalogIndexMutationPayload(commitlog.CatalogIndexMutationPayload{
+			Collection:     before.Name,
+			Incarnation:    1,
+			BeforeMetadata: bBytes,
+			Metadata:       tamperedAfter,
+		})
+		if err != nil {
+			t.Fatalf("encode payload: %v", err)
+		}
+		if _, _, _, err := decodeNativeIndexMutation(payload); err == nil {
+			t.Fatalf("expected error for retired v1 text index version in WAL payload, got nil")
+		}
+	})
+}
+
+func TestNativeTextIndexCommandWAL_AutocommitTxnAndCrashReplay(t *testing.T) {
+	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed} {
+		for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1} {
+			t.Run(string(profile)+"/"+string(format), func(t *testing.T) {
+				dir := t.TempDir()
+				openStore := func() (*treedb.DB, *CollectionManager) {
+					t.Helper()
+					opts := treedb.OptionsForSemantic(profile, dir)
+					opts.BackgroundCheckpointInterval = -1
+					opts.BackgroundCheckpointIdleDuration = -1
+					owner, err := treedb.Open(opts)
+					if err != nil {
+						t.Fatalf("open %s: %v", profile, err)
+					}
+					backend, err := owner.NativeSemanticBackend()
+					if err != nil {
+						_ = owner.Close()
+						t.Fatalf("native backend: %v", err)
+					}
+					return owner, NewCollectionManager(backend)
+				}
+
+				owner, manager := openStore()
+				meta := &CollectionMeta{
+					Name: "articles",
+					Options: CollectionOptions{
+						DocumentFormat: format,
+					},
+					Indexes: []IndexDefinition{{Name: "tenant", Field: "tenant", ValueType: IndexValueString}},
+				}
+				if _, err := manager.CreateCollection(meta); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				c, err := manager.OpenCollection("articles")
 				if err != nil {
-					t.Fatal(err)
+					t.Fatalf("OpenCollection: %v", err)
 				}
-				defer current.Close()
-				if backend.CommandWALNextLSN() != beforeLSN || current.capture.LogicalSequence() != read.capture.LogicalSequence() || !sameCollectionMeta(current.meta, read.meta) {
-					t.Fatal("profile refusal changed logical/schema/command identity")
+				encodeDoc := func(raw string) []byte {
+					t.Helper()
+					data := []byte(raw)
+					if format == DocumentFormatTemplateV1 {
+						encoded, err := EncodeTemplateV1DocumentJSON(data)
+						if err != nil {
+							t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+						}
+						return encoded
+					}
+					return data
+				}
+				if _, err := c.Insert([]byte("d1"), encodeDoc(`{"title":"alpha guide","body":"treedb storage engine","tenant":"t1"}`)); err != nil {
+					t.Fatalf("Insert d1: %v", err)
+				}
+				if _, err := c.Insert([]byte("d2"), encodeDoc(`{"title":"beta notes","body":"alpha search ranking","tenant":"t2"}`)); err != nil {
+					t.Fatalf("Insert d2: %v", err)
+				}
+
+				def1 := TextIndexDefinition{
+					Name:           "fts_main",
+					Version:        TextIndexVersionV2,
+					Fields:         []TextIndexField{{Field: "title"}, {Field: "body"}},
+					Analyzer:       TextAnalyzerSimple,
+					StorePositions: true,
+				}
+				createdMeta, stats, err := c.CreateTextIndex(def1)
+				if err != nil {
+					t.Fatalf("CreateTextIndex fts_main: %v", err)
+				}
+				if len(createdMeta.TextIndexes) != 1 || stats.DocumentsScanned != 2 {
+					t.Fatalf("unexpected create result: meta=%+v stats=%+v", createdMeta.TextIndexes, stats)
+				}
+				// Insert another document after creating the text index (without checkpointing).
+				if _, err := c.Insert([]byte("d3"), encodeDoc(`{"title":"gamma","body":"alpha treedb","tenant":"t1"}`)); err != nil {
+					t.Fatalf("Insert d3: %v", err)
+				}
+				// Create a second coexisting text index.
+				def2 := TextIndexDefinition{
+					Name:           "fts_title",
+					Version:        TextIndexVersionV2,
+					Fields:         []TextIndexField{{Field: "title"}},
+					Analyzer:       TextAnalyzerSimple,
+					StorePositions: false,
+				}
+				if _, _, err := c.CreateTextIndex(def2); err != nil {
+					t.Fatalf("CreateTextIndex fts_title: %v", err)
+				}
+				// Drop the second index, keeping fts_main.
+				if _, err := c.DropTextIndex("fts_title"); err != nil {
+					t.Fatalf("DropTextIndex fts_title: %v", err)
+				}
+
+				// Close WITHOUT calling Checkpoint() so reopen must replay command_wal_v2.
+				if err := manager.Close(); err != nil {
+					t.Fatalf("manager.Close: %v", err)
+				}
+				if err := owner.Close(); err != nil {
+					t.Fatalf("owner.Close: %v", err)
+				}
+
+				// Reopen and verify WAL replay restored fts_main, dropped fts_title, and preserved scalar index "tenant".
+				owner, manager = openStore()
+				defer func() {
+					if err := manager.Close(); err != nil {
+						t.Errorf("reopen manager.Close: %v", err)
+					}
+					if err := owner.Close(); err != nil {
+						t.Errorf("reopen owner.Close: %v", err)
+					}
+				}()
+				c, err = manager.OpenCollection("articles")
+				if err != nil {
+					t.Fatalf("reopen OpenCollection: %v", err)
+				}
+				reopenedMeta := c.Meta()
+				if len(reopenedMeta.TextIndexes) != 1 || reopenedMeta.TextIndexes[0].Name != "fts_main" {
+					t.Fatalf("reopen TextIndexes mismatch: %+v", reopenedMeta.TextIndexes)
+				}
+				resp, err := c.SearchText(TextSearchOptions{IndexName: "fts_main", Query: "alpha", TopK: 10})
+				if err != nil {
+					t.Fatalf("reopen SearchText(alpha): %v", err)
+				}
+				gotIDs := make([]string, len(resp.Results))
+				for i, r := range resp.Results {
+					gotIDs[i] = string(r.DocumentID)
+				}
+				sort.Strings(gotIDs)
+				if !reflect.DeepEqual(gotIDs, []string{"d1", "d2", "d3"}) {
+					t.Fatalf("reopen SearchText(alpha) got=%v want=[d1 d2 d3]", gotIDs)
+				}
+				// Verify dropped index is rejected.
+				if _, err := c.SearchText(TextSearchOptions{IndexName: "fts_title", Query: "alpha", TopK: 10}); err == nil {
+					t.Fatalf("expected SearchText on dropped fts_title to fail")
+				}
+				// Verify scalar index "tenant" survived text index WAL replay intact.
+				docs, err := c.FindByIndex("tenant", "t1")
+				if err != nil {
+					t.Fatalf("reopen FindByIndex(tenant=t1): %v", err)
+				}
+				if len(docs) != 2 {
+					t.Fatalf("reopen FindByIndex(tenant=t1) got %d docs, want 2", len(docs))
 				}
 			})
 		}

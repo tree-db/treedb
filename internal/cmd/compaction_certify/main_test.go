@@ -91,3 +91,29 @@ func TestRunCLI_FailsNonZeroOnErrorOrInvalidSubset(t *testing.T) {
 		t.Fatalf("expected non-zero exit on runner error")
 	}
 }
+
+func TestIsSoakSubsetArgs(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "default_empty", args: nil, want: false},
+		{name: "short_space_soak", args: []string{"-subset", "soak"}, want: true},
+		{name: "short_eq_soak", args: []string{"-subset=soak"}, want: true},
+		{name: "long_space_soak", args: []string{"--subset", "soak"}, want: true},
+		{name: "long_eq_soak", args: []string{"--subset=SOAK"}, want: true},
+		{name: "smoke", args: []string{"-subset", "smoke"}, want: false},
+		{name: "all", args: []string{"-subset=all"}, want: false},
+		{name: "last_flag_wins_smoke", args: []string{"-subset", "soak", "-subset", "smoke"}, want: false},
+		{name: "last_flag_wins_soak", args: []string{"-subset=smoke", "--subset=soak"}, want: true},
+		{name: "after_double_dash_ignored", args: []string{"--", "-subset", "soak"}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSoakSubsetArgs(tc.args); got != tc.want {
+				t.Fatalf("isSoakSubsetArgs(%v) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
+	}
+}

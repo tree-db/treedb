@@ -17,16 +17,30 @@ import (
 const (
 	CaseSoakAgedPlain200Gen     = "soak_aged_plain_200gen"
 	CaseSoakAgedEncrypted200Gen = "soak_aged_encrypted_200gen"
+
+	// SoakMaxMappedLeafSealedBytes and SoakMaxMappedLeafSealedSegments define
+	// the tight sealed-leaf mmap eviction caps applied at standalone soak
+	// process startup via ApplySoakProcessMmapBudgets.
+	SoakMaxMappedLeafSealedBytes    int64 = 512 << 10
+	SoakMaxMappedLeafSealedSegments       = 8
 )
 
 var (
-	soakLeafMmapMu           sync.Mutex
 	soakMinActiveDuration    = 5 * time.Second
 	soakActiveWindow         = 140 * time.Second
 	soakSettleWindow         = 35 * time.Second
 	soakPollInterval         = 100 * time.Millisecond
 	soakTargetSealedLeafGens = uint64(144)
 )
+
+// ApplySoakProcessMmapBudgets configures process-wide valuelog sealed-leaf mmap
+// eviction caps for standalone soak binaries. Callers MUST invoke this only
+// once during single-threaded process startup before opening any TreeDB
+// instance or launching concurrent readers/writers.
+func ApplySoakProcessMmapBudgets() {
+	valuelog.MaxMappedLeafSealedBytes = SoakMaxMappedLeafSealedBytes
+	valuelog.MaxMappedLeafSealedSegments = SoakMaxMappedLeafSealedSegments
+}
 
 func defaultSoakBudgets() CaseBudgets {
 	return CaseBudgets{
@@ -85,20 +99,6 @@ func soakOptions(dir string, encrypted bool, keyID uint32, keySeed byte, forReop
 }
 
 func runSoakScenario(ctx context.Context, spec ScenarioSpec, dir string, encrypted bool, keyID uint32, keySeed byte, res *CaseResult) error {
-	// Enforce tight sealed-leaf mmap eviction pressure (512 KiB / 8 segments)
-	// while exercising >=128 rotating leaf_vlog generations. Serialize mutation
-	// of the package-level budget caps and restore them only after DB close.
-	soakLeafMmapMu.Lock()
-	prevLeafBytes := valuelog.MaxMappedLeafSealedBytes
-	prevLeafSegs := valuelog.MaxMappedLeafSealedSegments
-	valuelog.MaxMappedLeafSealedBytes = 512 << 10
-	valuelog.MaxMappedLeafSealedSegments = 8
-	defer func() {
-		valuelog.MaxMappedLeafSealedBytes = prevLeafBytes
-		valuelog.MaxMappedLeafSealedSegments = prevLeafSegs
-		soakLeafMmapMu.Unlock()
-	}()
-
 	opts, err := soakOptions(dir, encrypted, keyID, keySeed, false)
 	if err != nil {
 		return err

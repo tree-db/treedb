@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"treedb.dev/internal/compactioncert"
@@ -99,6 +100,33 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// isSoakSubsetArgs inspects CLI args before flag parsing to determine whether
+// the isolated standalone binary is running the "soak" subset.
+func isSoakSubsetArgs(args []string) bool {
+	subset := compactioncert.SubsetAll
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "-subset" || arg == "--subset":
+			if i+1 < len(args) {
+				i++
+				subset = args[i]
+			}
+		case strings.HasPrefix(arg, "-subset="):
+			subset = strings.TrimPrefix(arg, "-subset=")
+		case strings.HasPrefix(arg, "--subset="):
+			subset = strings.TrimPrefix(arg, "--subset=")
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(subset), compactioncert.SubsetSoak)
+}
+
 func main() {
+	if isSoakSubsetArgs(os.Args[1:]) {
+		compactioncert.ApplySoakProcessMmapBudgets()
+	}
 	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
 }

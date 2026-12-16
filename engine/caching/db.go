@@ -32164,6 +32164,27 @@ func (db *DB) rotateMemtableLockedForIterator(newCapacity int) error {
 	return db.rotateMutableShardsLocked(newCapacity, triggerFlush)
 }
 
+func (db *DB) rotateMemtableLockedForRangeIterator(newCapacity int) error {
+	// Range iterators must binary-search and merge every overlapping immutable
+	// shard in db.queue. When rotating multiple non-empty hash-sharded mutable
+	// tables into an empty queue, trigger a background flush so subsequent
+	// range scans do not keep merging N overlapping shard memtables.
+	triggerFlush := len(db.queue) > 0
+	if !triggerFlush {
+		nonEmptyShards := 0
+		for i := range db.mutableShards {
+			if mt := db.mutableShards[i].mem; mt != nil && mt.Len() > 0 {
+				nonEmptyShards++
+				if nonEmptyShards > 1 {
+					triggerFlush = true
+					break
+				}
+			}
+		}
+	}
+	return db.rotateMutableShardsLocked(newCapacity, triggerFlush)
+}
+
 func (db *DB) rotateMemtableLocked(triggerFlush bool) error {
 	return db.rotateMemtableLockedWithCapacity(triggerFlush, -1)
 }
@@ -38489,7 +38510,7 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 		// for the *new* mutable memtable is often wasted (iterator-heavy paths may
 		// not write concurrently). Use a small initial capacity and allow it to grow
 		// if/when writes resume.
-		if err := db.rotateMemtableLockedForIterator(minMemtablePrealloc); err != nil {
+		if err := db.rotateMemtableLockedForRangeIterator(minMemtablePrealloc); err != nil {
 			db.mu.Unlock()
 			return db.foregroundIteratorError(err)
 		}
@@ -38514,6 +38535,13 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 	}
 	if queueLenLocked > 0 {
 		view = db.retainMemtableView()
+		if queueLenLocked > 1 && !db.flushRequested.Load() {
+			db.flushRequested.Store(true)
+			select {
+			case db.flushCh <- struct{}{}:
+			default:
+			}
+		}
 	}
 
 	db.mu.Unlock()
@@ -39112,7 +39140,7 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 		}
 	}
 	if rotate {
-		if err := db.rotateMemtableLockedForIterator(minMemtablePrealloc); err != nil {
+		if err := db.rotateMemtableLockedForRangeIterator(minMemtablePrealloc); err != nil {
 			db.mu.Unlock()
 			return db.foregroundIteratorError(err)
 		}
@@ -39132,6 +39160,13 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 	}
 	if queueLenLocked > 0 {
 		view = db.retainMemtableView()
+		if queueLenLocked > 1 && !db.flushRequested.Load() {
+			db.flushRequested.Store(true)
+			select {
+			case db.flushCh <- struct{}{}:
+			default:
+			}
+		}
 	}
 
 	db.mu.Unlock()

@@ -228,6 +228,7 @@ func TestPGPopulateRecordReviewFoldedFields(t *testing.T) {
 	for _, ddl := range []string{
 		`CREATE TABLE folded_fields (Amount INTEGER, "AMOUNT" TEXT)`,
 		`CREATE TABLE before_fill (id BIGINT PRIMARY KEY, doc JSONB)`,
+		`CREATE TABLE payload_shape (Payload JSONB)`,
 		`INSERT INTO before_fill VALUES (1, '{"amount":7,"AMOUNT":"exact"}')`,
 	} {
 		if _, err := db.Exec(ddl); err != nil {
@@ -237,6 +238,7 @@ func TestPGPopulateRecordReviewFoldedFields(t *testing.T) {
 	for _, stmt := range []string{
 		`SELECT Amount, "AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}')`,
 		`SELECT F.* FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}') AS F`,
+		`SELECT r.Amount, r."AMOUNT" FROM jsonb_populate_record(NULL::payload_shape, '{"payload":{"amount":7,"AMOUNT":"exact"}}') AS F CROSS JOIN LATERAL jsonb_populate_record(NULL::folded_fields, F.Payload) AS r`,
 		`SELECT F.NewName, F."AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}') AS F(NewName)`,
 		`SELECT F.Amount, F."AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}') AS F`,
 		`SELECT r.Amount, r."AMOUNT" FROM before_fill s CROSS JOIN LATERAL jsonb_populate_record(NULL::folded_fields, s.doc) AS r`,
@@ -349,4 +351,15 @@ func TestPGPopulateRecordReviewStagedSchema(t *testing.T) {
 	}
 	exec(`ROLLBACK TO SAVEPOINT before_drop`)
 	assertRow(`SELECT r.x AS x FROM public.lateral_src s CROSS JOIN LATERAL jsonb_populate_record(NULL::public.existing, s.doc) AS r`, []string{"x"}, 12)
+	exec(`SAVEPOINT before_empty_path`)
+	exec(`SET LOCAL search_path TO ''`)
+	assertRow(`SELECT * FROM json_populate_record(NULL::public.staged, '{"n":9}')`, []string{"n"}, 9)
+	rows, err = tx.Query(`SELECT * FROM json_populate_record(NULL::staged, '{}')`)
+	if err == nil {
+		_ = rows.Close()
+	}
+	if !errors.As(err, &state) || state.SQLState() != "42704" {
+		t.Errorf("unqualified row type resolved on empty search_path with %v, want 42704", err)
+	}
+	exec(`ROLLBACK TO SAVEPOINT before_empty_path`)
 }

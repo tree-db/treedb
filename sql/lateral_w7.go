@@ -260,8 +260,8 @@ func lateralTableFuncRefsOuter(tf *TableFunc, left *outerScope, mgr *collections
 
 // lateralJoinIsCorrelated reports whether join j's subquery or table function
 // references any outer or preceding FROM source visible to j.
-func (ec *extendedExecCtx) lateralJoinIsCorrelated(stmt *SelectStmt, j *JoinClause, outer *outerScope, leftCols []string) (bool, *outerScope, error) {
-	left := ec.lateralLeftScope(stmt, j, outer, leftCols)
+func (ec *extendedExecCtx) lateralJoinIsCorrelated(stmt *SelectStmt, j *JoinClause, outer *outerScope, tbl *memTable) (bool, *outerScope, error) {
+	left := ec.lateralLeftScope(stmt, j, outer, tbl)
 	switch {
 	case j.Subquery != nil:
 		sub := j.Subquery

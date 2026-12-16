@@ -127,8 +127,11 @@ func (ec *extendedExecCtx) evalPGTableFuncArg(expr Expr, outer *outerScope, tbl 
 
 // lateralLeftScope builds the outerScope visible to a LATERAL item attached
 // by join j: the enclosing outer scope plus every FROM source to its left.
-func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, outer *outerScope, leftCols []string) *outerScope {
+func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, outer *outerScope, tbl *memTable) *outerScope {
 	left := &outerScope{aliases: map[string]bool{}, columns: map[string]bool{}}
+	if len(tbl.populateCols) > 0 {
+		left.populateTable = tbl
+	}
 	if outer != nil {
 		for k := range outer.aliases {
 			left.aliases[k] = true
@@ -137,7 +140,7 @@ func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, out
 			left.columns[k] = true
 		}
 	}
-	for _, c := range leftCols {
+	for _, c := range tbl.columns {
 		left.columns[c] = true
 	}
 	refs := []TableRef{stmt.From}

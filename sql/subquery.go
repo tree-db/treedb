@@ -426,8 +426,17 @@ type extendedExecCtx struct {
 }
 
 type outerScope struct {
-	aliases map[string]bool
-	columns map[string]bool
+	aliases       map[string]bool
+	columns       map[string]bool
+	populateTable *memTable
+}
+
+func (s *outerScope) resolvesPopulateIdent(id *IdentExpr) bool {
+	if s.populateTable != nil {
+		slot, _, ok := s.populateTable.resolveIdent(id)
+		return ok && s.populateTable.isPopulateCol(slot)
+	}
+	return false
 }
 
 func execExtendedSelect(
@@ -696,7 +705,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		var rightTbl *memTable
 		var jErr error
 		if j.Lateral || j.TableFunc != nil {
-			corr, leftScope, cErr := ec.lateralJoinIsCorrelated(stmt, j, outer, src.columns)
+			corr, leftScope, cErr := ec.lateralJoinIsCorrelated(stmt, j, outer, src)
 			if cErr != nil {
 				return cErr
 			}
@@ -769,6 +778,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	curScope := &outerScope{
 		aliases: make(map[string]bool),
 		columns: make(map[string]bool),
+	}
+	if len(src.populateCols) > 0 {
+		curScope.populateTable = src
 	}
 	if outer != nil {
 		for k, v := range outer.aliases {
@@ -2656,7 +2668,7 @@ func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols
 			if innerAliases[root] || localAliases[root] {
 				return false
 			}
-			if outer.aliases[root] {
+			if outer.aliases[root] || (outer.populateTable != nil && !innerAliases[n.PostgresPart(0)] && !localAliases[n.PostgresPart(0)] && outer.resolvesPopulateIdent(n)) {
 				return true
 			}
 			if innerCols != nil {
@@ -2673,6 +2685,12 @@ func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols
 			name := n.Parts[0]
 			if localAliases[name] {
 				return false
+			}
+			if outer.populateTable != nil {
+				folded := n.PostgresPart(0)
+				if !localAliases[folded] && !innerCols[folded] && !innerCols[name] && outer.resolvesPopulateIdent(n) {
+					return true
+				}
 			}
 			if innerCols != nil {
 				return !innerCols[name] && outer.columns[name]

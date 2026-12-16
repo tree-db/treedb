@@ -113,7 +113,7 @@ func resolvePopulateRecordSchema(ctx context.Context, mgr *collections.Collectio
 	}
 	if target.schema != "" {
 		searchPath = []string{target.schema}
-	} else if len(searchPath) == 0 {
+	} else if searchPath == nil {
 		searchPath = []string{"public"}
 	}
 	var meta collections.CollectionMeta
@@ -263,8 +263,11 @@ func (ec *extendedExecCtx) populateRecordSchema(tf *TableFunc, colAliases []stri
 
 func (s *populateRecordSchema) table(alias string) *memTable {
 	tbl := newMemTable(s.columnNames())
+	tbl.populateCols = make([]bool, len(tbl.columns))
+	for i := range tbl.populateCols {
+		tbl.populateCols[i] = true
+	}
 	for i, field := range s.fields {
-		markAsPGArrayCol(&tbl.populateCols, i)
 		if strings.HasSuffix(field.NormType, "[]") {
 			markAsPGArrayCol(&tbl.asPGArrayCols, i)
 		}

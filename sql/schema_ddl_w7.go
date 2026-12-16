@@ -569,6 +569,9 @@ func (c *sqlConn) currentSearchPath() []string {
 	if !c.searchPathSet {
 		return []string{"public"}
 	}
+	if c.searchPath == nil {
+		return []string{}
+	}
 	return c.searchPath
 }
 

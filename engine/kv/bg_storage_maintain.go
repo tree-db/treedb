@@ -950,6 +950,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		hookDidWork bool
 		coreDidWork bool
 		coreRan     bool
+		coreOpts    CompactStorageOptions
 		coreStats   CompactStorageStats
 	)
 
@@ -981,7 +982,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	}
 
 	if assessment.coreActionable || hookDidWork {
-		coreOpts := CompactStorageOptions{
+		coreOpts = CompactStorageOptions{
 			Mode:                    mode,
 			AllowStaleAuditSnapshot: true,
 		}
@@ -1143,9 +1144,17 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				// so continuous writers do not stall in 10m backoff mid-convergence,
 				// while quiescent or zero-work irreducible debt still backs off.
 				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes
+				// A budget-capped value-log rewrite slice can migrate live
+				// pointers out of a large (>256 MiB) segment without
+				// unreferencing the source segment until a subsequent slice
+				// completes. Credit that bounded migration as incremental
+				// progress so multi-slice evacuation does not stall in backoff.
+				boundedRewriteSliceProgress := coreOpts.ValueLogRewriteMaxCopiedBytes > 0 &&
+					coreStats.ValueLogRewrite.RecordsCopied > 0 &&
+					coreStats.ValueLogRewrite.SourceBytesProcessed >= minProgress
 				leafGensReduced := assessment.actionableLeafGens >= defaultBgCompactBand1LeafGenCount &&
 					afterActionableLeafGens < assessment.actionableLeafGens
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || leafGensReduced || deferredOnContention || activeWriteDilution)
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || boundedRewriteSliceProgress || leafGensReduced || deferredOnContention || activeWriteDilution)
 			}
 		}
 

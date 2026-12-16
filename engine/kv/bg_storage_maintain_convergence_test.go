@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -146,6 +144,69 @@ func TestBgStorageMaintain_AutonomousPassesUseBoundedBudgetsAndConverge(t *testi
 	}
 }
 
+func TestBgStorageMaintain_BoundedPartialRewriteSliceProgressAvoidsBackoff(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	now := time.Unix(1_700_000_000, 0)
+
+	// Simulate a 512 MiB segment with 320 MiB live / 192 MiB stale. Pass 1
+	// hits the 256 MiB ValueLogRewriteMaxCopiedBytes cap while leaving the
+	// source segment still referenced (0 reclaimed bytes yet, 256 MiB copied).
+	// It must count as progress so Pass 2 can finish evacuating the segment
+	// without entering a 10-minute backoff.
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 512 << 20}},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    192 << 20,
+			},
+		}, nil
+	}
+	w.compactCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		if opts.ValueLogRewriteMaxCopiedBytes != defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes {
+			t.Errorf("ValueLogRewriteMaxCopiedBytes=%d want %d", opts.ValueLogRewriteMaxCopiedBytes, defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes)
+		}
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 512 << 20}},
+			After:  []CompactStorageUsage{{Name: "value_vlog", Bytes: 768 << 20}},
+			ValueLogRewrite: treedbdb.ValueLogRewriteStats{
+				RecordsCopied:                4096,
+				SourceBytesProcessed:         defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes,
+				SourceSegmentsUnreferenced:   0,
+				SourceBytesUnreferenced:      0,
+				SourceFileIDsStillReferenced: []uint32{1},
+			},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 1,
+				ValueLogRewriteBytes:    448 << 20,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	didWork, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !didWork {
+		t.Fatalf("partial slice pass: didWork=%v err=%v want true, nil", didWork, err)
+	}
+	if w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("bounded partial rewrite slice falsely engaged backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+}
+
 func TestAssessBgStorageDebt_MetadataFastPlanAccountsIndexVacuumReclaimableBytes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online index vacuum unsupported on windows")
@@ -184,27 +245,24 @@ func TestAssessBgStorageDebt_MetadataFastPlanAccountsIndexVacuumReclaimableBytes
 
 func TestBgStorageMaintain_RealDBConvergesUnderSteadyForegroundWrites(t *testing.T) {
 	dir := t.TempDir()
-	db, err := Open(Options{
-		Dir:                                 dir,
-		Durability:                          DurabilityWALOffRelaxed,
-		BackgroundIndexVacuumInterval:       -1,
-		BackgroundStorageCompactionInterval: time.Hour,
-		IndexOuterLeavesInValueLog:          true,
-		LeafPrefixCompression:               true,
-		IndexColumnarLeaves:                 true,
-		IndexPackedValuePtr:                 true,
-	})
+	opts := planDebtTestOptions(dir, time.Hour)
+	opts.ValueLog.Generational.LeafSegmentTargetBytes = 64 << 10
+	db, err := Open(opts)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = db.Close() }()
 
-	// Seed and overwrite keys across checkpoints to accumulate sealed dead
-	// leaf_vlog generations.
-	for round := 0; round < 6; round++ {
+	// Seed and overwrite 64 x 4 KiB keys across 10 rounds so multiple dead
+	// rotated value_vlog / leaf_vlog segments accumulate into actionable debt.
+	const (
+		numKeys = 64
+		rounds  = 10
+	)
+	for round := 0; round < rounds; round++ {
 		b := db.NewBatch()
-		val := bytes.Repeat([]byte{byte('a' + round)}, 256)
-		for i := 0; i < 600; i++ {
+		val := bytes.Repeat([]byte{byte('a' + round)}, 4096)
+		for i := 0; i < numKeys; i++ {
 			key := []byte(fmt.Sprintf("conv-%05d", i))
 			if err := b.Set(key, val); err != nil {
 				_ = b.Close()
@@ -223,23 +281,14 @@ func TestBgStorageMaintain_RealDBConvergesUnderSteadyForegroundWrites(t *testing
 		}
 	}
 
-	leafDir := treedbdb.LeafLogDirPath(dir)
-	countLeafFiles := func() int {
-		entries, err := os.ReadDir(leafDir)
-		if err != nil {
-			return 0
-		}
-		n := 0
-		for _, e := range entries {
-			if !e.IsDir() && filepath.Ext(e.Name()) == ".log" {
-				n++
-			}
-		}
-		return n
+	planBefore, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{AllowStaleAuditSnapshot: true})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan before: %v", err)
 	}
-	filesBefore := countLeafFiles()
-	if filesBefore == 0 {
-		t.Fatalf("expected leaf_vlog files in %s", leafDir)
+	assessBefore := assessBgStorageDebt(planBefore, treedbdb.CollectionMaintenancePlan{})
+	if assessBefore.band == bgStorageBandConverged || assessBefore.reclaimableBytes <= 0 {
+		t.Fatalf("expected actionable initial debt before maintenance, got band=%d reclaimable=%d debt=%+v",
+			assessBefore.band, assessBefore.reclaimableBytes, planBefore.RemainingDebt)
 	}
 
 	// Steady background foreground writes while autonomous maintenance runs.
@@ -249,15 +298,18 @@ func TestBgStorageMaintain_RealDBConvergesUnderSteadyForegroundWrites(t *testing
 	writerWG.Add(1)
 	go func() {
 		defer writerWG.Done()
-		ticker := time.NewTicker(5 * time.Millisecond)
+		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
+		var seq int64
 		for {
 			select {
 			case <-stopWriter:
 				return
 			case <-ticker.C:
-				n := fgWrites.Add(1)
-				_ = db.Set([]byte(fmt.Sprintf("steady-fg-%06d", n)), []byte("active"))
+				seq++
+				if err := db.Set([]byte(fmt.Sprintf("steady-fg-%06d", seq)), []byte("active")); err == nil {
+					fgWrites.Add(1)
+				}
 			}
 		}
 	}()
@@ -269,7 +321,7 @@ func TestBgStorageMaintain_RealDBConvergesUnderSteadyForegroundWrites(t *testing
 
 	w := &db.bgStorageMaintain
 	var didAnyWork bool
-	for tick := 0; tick < 5; tick++ {
+	for tick := 0; tick < 6; tick++ {
 		worked, err := w.runOnceMode(context.Background(), db, true)
 		if err != nil {
 			close(stopWriter)
@@ -290,11 +342,25 @@ func TestBgStorageMaintain_RealDBConvergesUnderSteadyForegroundWrites(t *testing
 	writerWG.Wait()
 
 	if fgWrites.Load() == 0 {
-		t.Fatalf("expected foreground writes to run during autonomous maintenance")
+		t.Fatalf("expected successful foreground writes during autonomous maintenance")
 	}
+	if !didAnyWork {
+		t.Fatalf("expected autonomous maintenance to perform real compaction work under steady writes (initial debt=%+v)", planBefore.RemainingDebt)
+	}
+
+	planAfter, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{AllowStaleAuditSnapshot: true})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan after: %v", err)
+	}
+	assessAfter := assessBgStorageDebt(planAfter, treedbdb.CollectionMaintenancePlan{})
+	if assessAfter.band != bgStorageBandConverged && assessAfter.reclaimableBytes >= assessBefore.reclaimableBytes {
+		t.Fatalf("expected measurable reclamation or Band-0 convergence: before(band=%d reclaimable=%d) after(band=%d reclaimable=%d)",
+			assessBefore.band, assessBefore.reclaimableBytes, assessAfter.band, assessAfter.reclaimableBytes)
+	}
+
 	// Verify all seeded keys remain intact and readable.
-	wantVal := bytes.Repeat([]byte{byte('a' + 5)}, 256)
-	for _, idx := range []int{0, 299, 599} {
+	wantVal := bytes.Repeat([]byte{byte('a' + rounds - 1)}, 4096)
+	for _, idx := range []int{0, numKeys / 2, numKeys - 1} {
 		got, err := db.Get([]byte(fmt.Sprintf("conv-%05d", idx)))
 		if err != nil {
 			t.Fatalf("Get conv-%05d: %v", idx, err)
@@ -303,5 +369,4 @@ func TestBgStorageMaintain_RealDBConvergesUnderSteadyForegroundWrites(t *testing
 			t.Fatalf("conv-%05d mismatch", idx)
 		}
 	}
-	_ = didAnyWork
 }

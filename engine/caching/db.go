@@ -3502,31 +3502,43 @@ func (db *DB) valueLogDictClassRangesForRecords(records []valuelog.Record) []val
 }
 
 func (db *DB) appendValueLogForRecords(l *lane, records []valuelog.Record, durability journalDurability) ([]page.ValuePtr, error) {
-	return db.appendValueLogForRecordsWithOptions(l, records, durability, nil, true, false)
+	return db.appendValueLogForRecordsWithWorkerOptionsPinned(l, records, durability, nil, true, false, true, nil)
+}
+
+func (db *DB) appendValueLogForRecordsPinned(l *lane, records []valuelog.Record, durability journalDurability, inFlight *inFlightValueLogPin) ([]page.ValuePtr, error) {
+	return db.appendValueLogForRecordsWithWorkerOptionsPinned(l, records, durability, nil, true, false, true, inFlight)
 }
 
 func (db *DB) appendValueLogForRecordsObserved(l *lane, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver) ([]page.ValuePtr, error) {
-	return db.appendValueLogForRecordsWithOptions(l, records, durability, observer, true, false)
+	return db.appendValueLogForRecordsWithWorkerOptionsPinned(l, records, durability, observer, true, false, true, nil)
+}
+
+func (db *DB) appendValueLogForRecordsObservedPinned(l *lane, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, inFlight *inFlightValueLogPin) ([]page.ValuePtr, error) {
+	return db.appendValueLogForRecordsWithWorkerOptionsPinned(l, records, durability, observer, true, false, true, inFlight)
 }
 
 func (db *DB) appendValueLogForRecordsBuffered(l *lane, records []valuelog.Record, durability journalDurability, autoFlushDeferred bool, offLockBlockPrep bool) ([]page.ValuePtr, error) {
-	return db.appendValueLogForRecordsWithWorkerOptions(l, records, durability, nil, autoFlushDeferred, offLockBlockPrep, true)
+	return db.appendValueLogForRecordsWithWorkerOptionsPinned(l, records, durability, nil, autoFlushDeferred, offLockBlockPrep, true, nil)
 }
 
 func (db *DB) appendValueLogForRecordsBufferedWithWorkers(l *lane, records []valuelog.Record, durability journalDurability, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool) ([]page.ValuePtr, error) {
-	return db.appendValueLogForRecordsWithWorkerOptions(l, records, durability, nil, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
+	return db.appendValueLogForRecordsWithWorkerOptionsPinned(l, records, durability, nil, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, nil)
 }
 
 func (db *DB) appendValueLogForRecordsWithOptions(l *lane, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool) ([]page.ValuePtr, error) {
-	return db.appendValueLogForRecordsWithWorkerOptions(l, records, durability, observer, autoFlushDeferred, offLockBlockPrep, true)
+	return db.appendValueLogForRecordsWithWorkerOptionsPinned(l, records, durability, observer, autoFlushDeferred, offLockBlockPrep, true, nil)
 }
 
 func (db *DB) appendValueLogForRecordsWithWorkerOptions(l *lane, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool) ([]page.ValuePtr, error) {
+	return db.appendValueLogForRecordsWithWorkerOptionsPinned(l, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, nil)
+}
+
+func (db *DB) appendValueLogForRecordsWithWorkerOptionsPinned(l *lane, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool, inFlight *inFlightValueLogPin) ([]page.ValuePtr, error) {
 	if len(records) == 0 {
 		return nil, nil
 	}
 	if db != nil && db.dictStore == nil {
-		return db.appendValueLogObservedWithWorkerOptions(l, 0, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
+		return db.appendValueLogObservedWithWorkerOptionsPinned(l, 0, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, inFlight)
 	}
 	if observer != nil {
 		if _, ok := db.dictStore.(cowDictionaryReadProvider); !ok {
@@ -3536,7 +3548,7 @@ func (db *DB) appendValueLogForRecordsWithWorkerOptions(l *lane, records []value
 		if err != nil {
 			return nil, err
 		}
-		return db.appendValueLogObservedWithWorkerOptions(l, id, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
+		return db.appendValueLogObservedWithWorkerOptionsPinned(l, id, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, inFlight)
 	}
 	ranges := db.valueLogDictClassRangesForRecords(records)
 	if len(ranges) == 0 {
@@ -3577,7 +3589,7 @@ func (db *DB) appendValueLogForRecordsWithWorkerOptions(l *lane, records []value
 		if err != nil {
 			return nil, err
 		}
-		return db.appendValueLogObservedWithWorkerOptions(l, dictID, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
+		return db.appendValueLogObservedWithWorkerOptionsPinned(l, dictID, nil, records, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, inFlight)
 	}
 	// Highly alternating class layouts can explode contiguous ranges and
 	// degrade batching. Re-pack by class to bound append calls.
@@ -3611,7 +3623,7 @@ func (db *DB) appendValueLogForRecordsWithWorkerOptions(l *lane, records []value
 				putValueLogPtrs(ptrs)
 				return nil, err
 			}
-			segPtrs, err := db.appendValueLogObservedWithWorkerOptions(l, dictID, nil, recs, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
+			segPtrs, err := db.appendValueLogObservedWithWorkerOptionsPinned(l, dictID, nil, recs, durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, inFlight)
 			if err != nil {
 				putValueLogPtrs(ptrs)
 				return nil, err
@@ -3639,7 +3651,7 @@ func (db *DB) appendValueLogForRecordsWithWorkerOptions(l *lane, records []value
 			putValueLogPtrs(ptrs)
 			return nil, err
 		}
-		segPtrs, err := db.appendValueLogObservedWithWorkerOptions(l, dictID, nil, records[r.start:r.end], durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
+		segPtrs, err := db.appendValueLogObservedWithWorkerOptionsPinned(l, dictID, nil, records[r.start:r.end], durability, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, inFlight)
 		if err != nil {
 			putValueLogPtrs(ptrs)
 			return nil, err
@@ -3913,16 +3925,22 @@ func (db *DB) leafLogAppendCompressionSelector() *vlogCompressionSelector {
 	if db == nil || !db.indexOuterLeavesInValueLog {
 		return nil
 	}
-	return db.newValueLogCompressionSelector()
+	return db.newValueLogCompressionSelectorForTier(compresspolicy.TierGen0HotLeaf)
 }
 
 func (db *DB) newValueLogCompressionSelector() *vlogCompressionSelector {
+	return db.newValueLogCompressionSelectorForTier(compresspolicy.TierGen0HotValue)
+}
+
+func (db *DB) newValueLogCompressionSelectorForTier(tier compresspolicy.LifecycleTier) *vlogCompressionSelector {
 	if db == nil {
 		return nil
 	}
+	intent := db.compressPolicyIntent(tier, db.valueLogBlockCodec)
+	dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
 	seedCodec := db.valueLogBlockCodec
-	if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionAuto && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoThroughput {
-		seedCodec = valuelog.BlockCodecLZ4
+	if dec.Enabled && dec.Codec != valuelog.BlockCodecNone {
+		seedCodec = dec.Codec
 	}
 	sel := newVlogCompressionSelectorWithSeed(
 		normalizeVlogAutoPolicy(db.valueLogAutoPolicy),
@@ -3931,6 +3949,7 @@ func (db *DB) newValueLogCompressionSelector() *vlogCompressionSelector {
 		seedCodec,
 	)
 	sel.disableDictLZ4 = db.cow != nil
+	sel.setIntent(intent)
 	return sel
 }
 
@@ -5345,7 +5364,11 @@ func (db *DB) dictBytesForLane(ctx context.Context, l *lane, dictID uint64) ([]b
 }
 
 func (db *DB) templateCompressionEnabled() bool {
-	return db != nil && db.valueLogTemplateEnabled && db.valueLogTemplateEngine != nil && db.templateStore != nil
+	return db != nil &&
+		db.valueLogCompressionGoal != compresspolicy.GoalOff &&
+		db.valueLogTemplateEnabled &&
+		db.valueLogTemplateEngine != nil &&
+		db.templateStore != nil
 }
 
 func (db *DB) valueLogTemplateEncodeRecords(records []valuelog.Record) ([]valuelog.Record, bool) {
@@ -6597,7 +6620,6 @@ func (db *DB) valueLogGCOptionsForObservedSources(dryRun bool, observed map[uint
 	retained, inUse, _ := db.valueLogGCProtectedPathSets()
 	if len(observed) > 0 {
 		retained = filterObservedValueLogPaths(retained, observed)
-		inUse = filterObservedValueLogPaths(inUse, observed)
 	}
 	merged := mergeUniqueNonEmptyStrings(retained, inUse)
 	return backenddb.ValueLogGCOptions{
@@ -6708,25 +6730,112 @@ func publishedRootSetSystemRootIDs(set *publishedRootSet) []uint64 {
 	return []uint64{set.system.rootID}
 }
 
-// valueLogInUsePaths returns a best-effort snapshot of value-log segment paths
-// that may be referenced by in-memory state (mutable + queued memtables).
+func (db *DB) valueLogPathForFileID(fileID uint32) string {
+	if db == nil || fileID == 0 || !page.IsValueLogFileID(fileID) {
+		return ""
+	}
+	laneID, seq := valuelog.DecodeFileID(fileID)
+	if seq == 0 {
+		return ""
+	}
+	dir := db.valueLogDir
+	if int(laneID) == leafLogLaneID && db.indexOuterLeavesInValueLog && db.leafLogDir != "" {
+		dir = db.leafLogDir
+	}
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, valueLogName(int(laneID), int(seq)))
+}
+
+func (db *DB) mergeShardValueLogPathsLocked(base []string, shard *memShard) []string {
+	if db == nil || shard == nil || len(shard.valueLogFileIDs) == 0 {
+		return base
+	}
+	var out []string
+	for _, fileID := range shard.valueLogFileIDs {
+		path := db.valueLogPathForFileID(fileID)
+		if path == "" {
+			continue
+		}
+		found := false
+		search := base
+		if out != nil {
+			search = out
+		}
+		for _, existing := range search {
+			if existing == path {
+				found = true
+				break
+			}
+		}
+		if found {
+			continue
+		}
+		if out == nil {
+			out = make([]string, 0, len(base)+len(shard.valueLogFileIDs))
+			out = append(out, base...)
+		}
+		out = append(out, path)
+	}
+	if out == nil {
+		return base
+	}
+	return out
+}
+
+// valueLogInUsePaths returns a snapshot of value-log segment paths that may be
+// referenced by active writers, in-flight pointer writes, mutable memtables, or
+// queued unflushed memtables.
+//
+// Reads follow the producer handoff chain (current -> in-flight ->
+// mutable+queued) so a segment transitioning across stages cannot escape
+// protection before its pointers are durably committed to the backend.
 //
 // This is intentionally narrower than valueLogRetainedPaths: retained paths can
 // include segments that are still referenced in the backend index (and thus
 // candidates for rewrite), while in-use paths are only about protecting against
-// concurrent writers while online maintenance is running.
+// concurrent writers and unflushed memtable pointers while online maintenance
+// is running.
 func (db *DB) valueLogInUsePaths() []string {
 	if db == nil || !db.valueLogEnabled() {
 		return nil
 	}
 	inUse := make(map[string]struct{})
+	// 1. Current active writer segments.
 	for _, path := range db.currentValueLogPaths() {
 		if path == "" {
 			continue
 		}
 		inUse[path] = struct{}{}
 	}
+	// 2. In-flight writers that appended value-log pointers and have not yet
+	// recorded them into a mutable shard.
+	var inFlightIDs map[uint32]struct{}
+	for i := range db.lanes {
+		db.lanes[i].collectInFlightValueLogFileIDs(&inFlightIDs)
+	}
+	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+		l.collectInFlightValueLogFileIDs(&inFlightIDs)
+	}
+	for fileID := range inFlightIDs {
+		if path := db.valueLogPathForFileID(fileID); path != "" {
+			inUse[path] = struct{}{}
+		}
+	}
+	// 3. Mutable shards + queued memtables sampled atomically under db.mu.RLock
+	// so concurrent shard rotation cannot hide a segment during handoff.
 	db.mu.RLock()
+	for i := range db.mutableShards {
+		shard := &db.mutableShards[i]
+		shard.mu.Lock()
+		for _, fileID := range shard.valueLogFileIDs {
+			if path := db.valueLogPathForFileID(fileID); path != "" {
+				inUse[path] = struct{}{}
+			}
+		}
+		shard.mu.Unlock()
+	}
 	for _, paths := range db.queueValueLogPaths {
 		for _, path := range paths {
 			if path == "" {
@@ -11554,10 +11663,59 @@ type memShard struct {
 	rng                              keyRange
 	bytes                            int64
 	hasEntries                       bool
+	lastValueLogFileID               uint32
+	valueLogFileIDs                  []uint32
 	stats                            memtableStats
 	appendOnlyDirectValueArena       appendOnlyDirectValueArena
 	appendOnlyDirectValueCopier      func([]byte) []byte
 	appendOnlyDirectValueChunkCopier func([]byte) ([]byte, uint32, uint32)
+}
+
+func (s *memShard) noteValueLogFileIDLocked(fileID uint32) {
+	if s == nil || fileID == 0 || !page.IsValueLogFileID(fileID) {
+		return
+	}
+	if s.lastValueLogFileID == fileID {
+		return
+	}
+	for _, existing := range s.valueLogFileIDs {
+		if existing == fileID {
+			s.lastValueLogFileID = fileID
+			return
+		}
+	}
+	s.valueLogFileIDs = append(s.valueLogFileIDs, fileID)
+	s.lastValueLogFileID = fileID
+}
+
+func (s *memShard) noteEntriesValueLogFileIDsLocked(entries []batch.Entry) {
+	if s == nil || len(entries) == 0 {
+		return
+	}
+	for i := range entries {
+		if entries[i].IsPtr {
+			s.noteValueLogFileIDLocked(entries[i].ValuePtr.FileID)
+		}
+	}
+}
+
+func (s *memShard) noteBatchEntryValueLogFileIDsLocked(entries []batch.Entry, idxs []int) {
+	if s == nil || len(idxs) == 0 {
+		return
+	}
+	for _, idx := range idxs {
+		if entries[idx].IsPtr {
+			s.noteValueLogFileIDLocked(entries[idx].ValuePtr.FileID)
+		}
+	}
+}
+
+func (s *memShard) resetValueLogFileIDsLocked() {
+	if s == nil {
+		return
+	}
+	s.lastValueLogFileID = 0
+	s.valueLogFileIDs = s.valueLogFileIDs[:0]
 }
 
 func (db *DB) noteMutableShardWrittenLocked(shard *memShard) {
@@ -13784,6 +13942,7 @@ func (db *DB) resetMutableShardsLocked(nextMode memtable.Mode, reuse bool) error
 		shard.rng = keyRange{}
 		shard.bytes = 0
 		shard.hasEntries = false
+		shard.resetValueLogFileIDsLocked()
 		shard.mu.Unlock()
 	}
 	db.resetRootDomainStatesLocked()
@@ -14613,40 +14772,40 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	valueLogBlockCodec := normalizeVlogBlockCodec(opts.ValueLogBlockCodec)
 	valueLogAllowOuterLeafZSTD := opts.ValueLogAllowOuterLeafZSTD
 	valueLogHotBlockCodecMinLZ := opts.ValueLogGenerationHotBlockCodecMinLZ
+	policyDurability := compresspolicy.DurabilityStrictFsync
+	if disableJournal && !opts.ExternalCommandWAL {
+		policyDurability = compresspolicy.DurabilityNoFsync
+	} else if opts.RelaxedSync {
+		policyDurability = compresspolicy.DurabilityRelaxed
+	}
+	policyDisableGen := valueLogGenerationPolicy != backenddb.ValueLogGenerationHotWarmCold
 	if valueLogCompressionGoal != compresspolicy.GoalAuto {
-		durability := compresspolicy.DurabilityStrictFsync
-		if disableJournal && !opts.ExternalCommandWAL {
-			durability = compresspolicy.DurabilityNoFsync
-		} else if opts.RelaxedSync {
-			durability = compresspolicy.DurabilityRelaxed
-		}
-		disableGen := valueLogGenerationPolicy != backenddb.ValueLogGenerationHotWarmCold
 		gen0Val := compresspolicy.Resolve(compresspolicy.Intent{
 			Goal:       valueLogCompressionGoal,
 			Tier:       compresspolicy.TierGen0HotValue,
-			Durability: durability,
-			Override:   compresspolicy.ExplicitOverride{DisableGenerational: disableGen},
+			Durability: policyDurability,
+			Override:   compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
 		}, compresspolicy.StreamObservation{})
 		gen0Leaf := compresspolicy.Resolve(compresspolicy.Intent{
 			Goal:       valueLogCompressionGoal,
 			Tier:       compresspolicy.TierGen0HotLeaf,
-			Durability: durability,
+			Durability: policyDurability,
 			Override: compresspolicy.ExplicitOverride{
 				AllowOuterLeafZSTD:  valueLogAllowOuterLeafZSTD,
-				DisableGenerational: disableGen,
+				DisableGenerational: policyDisableGen,
 			},
 		}, compresspolicy.StreamObservation{})
 		gen1 := compresspolicy.Resolve(compresspolicy.Intent{
 			Goal:       valueLogCompressionGoal,
 			Tier:       compresspolicy.TierGen1WarmRewrite,
-			Durability: durability,
-			Override:   compresspolicy.ExplicitOverride{DisableGenerational: disableGen},
+			Durability: policyDurability,
+			Override:   compresspolicy.ExplicitOverride{DisableGenerational: policyDisableGen},
 		}, compresspolicy.StreamObservation{})
 		if !gen0Val.Enabled && !gen1.Enabled {
 			valueLogCompressionMode = vlogCompressionOff
 			valueLogHotBlockCodecMinLZ = false
 		} else {
-			valueLogCompressionMode = vlogCompressionBlock
+			valueLogCompressionMode = vlogCompressionAuto
 			if gen1.Enabled && gen1.Codec != valuelog.BlockCodecNone {
 				valueLogBlockCodec = gen1.Codec
 			} else if gen0Val.Enabled && gen0Val.Codec != valuelog.BlockCodecNone {
@@ -14659,16 +14818,35 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		}
 	}
 	valueLogBlockTargetBytes := valuelog.NormalizeBlockTargetCompressedBytes(opts.ValueLogBlockTargetCompressedBytes)
+	valueLogAutoPolicy := normalizeVlogAutoPolicy(opts.ValueLogAutoPolicy)
+	gen0ValIntent := compresspolicy.Intent{
+		Goal:       valueLogCompressionGoal,
+		Tier:       compresspolicy.TierGen0HotValue,
+		Durability: policyDurability,
+		Override: compresspolicy.ExplicitOverride{
+			HasMode:             true,
+			Mode:                vlogCompressionModeToPolicy(uint8(valueLogCompressionMode)),
+			HasBlockCodec:       true,
+			BlockCodec:          valueLogBlockCodec,
+			HasAutoPolicy:       true,
+			AutoPolicy:          vlogAutoPolicyToPolicy(uint8(valueLogAutoPolicy)),
+			AllowOuterLeafZSTD:  valueLogAllowOuterLeafZSTD,
+			DisableLeafHotMinLZ: !envBoolDefaultTrue(envLeafVlogHotMinLZ),
+			HotValueLogMinLZ:    valueLogHotBlockCodecMinLZ,
+			DisableGenerational: policyDisableGen,
+		},
+	}
+	defaultHoldBytes, defaultProbeBytes := compresspolicy.Gen0IncompressibleHoldCadence(gen0ValIntent)
 	valueLogIncompressibleHold := opts.ValueLogIncompressibleHoldBytes
 	if valueLogIncompressibleHold <= 0 {
-		valueLogIncompressibleHold = defaultVlogHoldBytes
+		valueLogIncompressibleHold = int(defaultHoldBytes)
 	}
 	if valueLogIncompressibleHold < 64<<10 {
 		valueLogIncompressibleHold = 64 << 10
 	}
 	valueLogIncompressibleProbe := opts.ValueLogIncompressibleProbeBytes
 	if valueLogIncompressibleProbe <= 0 {
-		valueLogIncompressibleProbe = defaultVlogProbeBytes
+		valueLogIncompressibleProbe = int(defaultProbeBytes)
 	}
 	if valueLogIncompressibleProbe < 64<<10 {
 		valueLogIncompressibleProbe = 64 << 10
@@ -14676,11 +14854,10 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	if valueLogIncompressibleProbe > valueLogIncompressibleHold {
 		valueLogIncompressibleProbe = valueLogIncompressibleHold
 	}
-	valueLogAutoPolicy := normalizeVlogAutoPolicy(opts.ValueLogAutoPolicy)
 
 	valueLogDictTrain := opts.ValueLogDictTrain
-	if valueLogCompressionMode == vlogCompressionOff || valueLogCompressionMode == vlogCompressionBlock {
-		// Explicit off/block mode bypasses dictionary writes and training.
+	if valueLogCompressionMode == vlogCompressionOff || valueLogCompressionMode == vlogCompressionBlock || !compresspolicy.AllowsDict(gen0ValIntent) {
+		// Explicit off/block mode or dict-disallowed goals bypass dictionary writes and training.
 		valueLogDictTrain.TrainBytes = -1
 	} else if valueLogDictTrain.TrainBytes == 0 {
 		// "auto" and explicit "dict" modes are expected to train dictionaries by
@@ -14746,7 +14923,10 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	default:
 		return nil, fmt.Errorf("cachingdb: unsupported ValueLogTemplateMode=%d", valueLogTemplateMode)
 	}
-	valueLogTemplateEnabled := valueLogTemplateMode != template.TemplateOff
+	// Suppress template encoding (TemplateOnly/TemplatePrepass) on new writes
+	// under CompressionGoalOff while keeping template lookup/decoding intact for
+	// reading existing template-encoded records.
+	valueLogTemplateEnabled := valueLogTemplateMode != template.TemplateOff && valueLogCompressionGoal != compresspolicy.GoalOff
 	valueLogTemplateCfg := template.NormalizeConfig(opts.ValueLogTemplateConfig)
 	valueLogTemplateDecodeOpts := opts.ValueLogTemplateDecodeOptions
 	if valueLogTemplateDecodeOpts == (template.DecodeOptions{}) {
@@ -14840,8 +15020,8 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	// minimize hot-path CPU overhead.
 	pausedSampleStride := uint64(256)
 	selectorSeedCodec := valueLogBlockCodec
-	if valueLogCompressionMode == vlogCompressionAuto && valueLogAutoPolicy != vlogAutoThroughput {
-		selectorSeedCodec = valuelog.BlockCodecLZ4
+	if gen0ValDec := compresspolicy.Resolve(gen0ValIntent, compresspolicy.StreamObservation{}); gen0ValDec.Enabled && gen0ValDec.Codec != valuelog.BlockCodecNone {
+		selectorSeedCodec = gen0ValDec.Codec
 	}
 
 	lanes := make([]lane, laneCount)
@@ -14858,6 +15038,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			selectorSeedCodec,
 		)
 		lanes[i].vlogCompressionSelector.disableDictLZ4 = cowMode
+		lanes[i].vlogCompressionSelector.setIntent(gen0ValIntent)
 	}
 	if valueLogGenerationPolicyUint8 == uint8(backenddb.ValueLogGenerationHotWarmCold) && len(lanes) >= 3 {
 		// Reserve one lane for warm and one for cold; remaining lanes serve hot.
@@ -16654,6 +16835,7 @@ type vlogWriteRequest struct {
 	writeMode        vlogCompressionWriteMode
 	blockCodec       valuelog.BlockCodec
 	probeCompression bool
+	pinInFlight      bool
 	durability       journalDurability
 	enqueuedAt       time.Time
 	ack              *vlogAck
@@ -18995,6 +19177,13 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 		l.vlogRetainedPath = l.vlogPath
 		retainPath = l.vlogPath
 	}
+	if err == nil {
+		for i := range requests {
+			if requests[i].pinInFlight && requests[i].ack != nil && i < len(ptrs) {
+				l.pinInFlightValueLogFileID(ptrs[i].FileID)
+			}
+		}
+	}
 	l.vlogMu.Unlock()
 	if len(retainPaths) > 0 {
 		for _, path := range retainPaths {
@@ -19794,7 +19983,12 @@ func (db *DB) appendValueLogObservedWithOptions(l *lane, dictID uint64, dict []b
 }
 
 func (db *DB) appendValueLogObservedWithWorkerOptions(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool) ([]page.ValuePtr, error) {
-	ptrs, _, err := db.appendValueLogInternalObservedWithWorkerOptions(l, dictID, dict, records, durability, nil, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers)
+	ptrs, _, err := db.appendValueLogInternalObservedWithWorkerOptionsPinned(l, dictID, dict, records, durability, nil, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, nil)
+	return ptrs, err
+}
+
+func (db *DB) appendValueLogObservedWithWorkerOptionsPinned(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool, inFlight *inFlightValueLogPin) ([]page.ValuePtr, error) {
+	ptrs, _, err := db.appendValueLogInternalObservedWithWorkerOptionsPinned(l, dictID, dict, records, durability, nil, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, inFlight)
 	return ptrs, err
 }
 
@@ -19811,6 +20005,10 @@ func (db *DB) appendValueLogInternalObservedWithOptions(l *lane, dictID uint64, 
 }
 
 func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, capture *stableOuterLeafCapture, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool) ([]page.ValuePtr, *rootpublication.StableResourceSet, error) {
+	return db.appendValueLogInternalObservedWithWorkerOptionsPinned(l, dictID, dict, records, durability, capture, observer, autoFlushDeferred, offLockBlockPrep, allowPrepWorkers, nil)
+}
+
+func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, capture *stableOuterLeafCapture, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool, offLockBlockPrep bool, allowPrepWorkers bool, inFlight *inFlightValueLogPin) ([]page.ValuePtr, *rootpublication.StableResourceSet, error) {
 	if len(records) == 0 {
 		if capture == nil {
 			return nil, nil, nil
@@ -19905,16 +20103,30 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 	}
 	retainedStorageFirstBatch := db.retainedStorageFirstValueLogAuto(rawPayloadBytes, selectorUnitPayloadBytes, records)
 	autoRawBypass := templateOnly || db.shouldBypassAutoRawValueCompression(dictID, records, selectorUnitPayloadBytes, payloadKindForFallback)
+	hadDictInput := dictID != 0
 	writeMode, blockCodec, selectorProbe := vlogWriteOff, db.valueLogBlockCodec, false
 	if !autoRawBypass {
 		writeMode, blockCodec, selectorProbe = db.resolveVlogWriteMode(l, dictID, selectorPayloadBytes, selectorUnitPayloadBytes, outerLeafPayloadsOnly)
 	}
-	normalizeNoDictBlockCodec := func() {
+	normalizeNoDictBlockCodec := func(dictFallback bool) {
 		if writeMode != vlogWriteBlock {
 			return
 		}
-		if codec, ok := db.preferLeafPageBlockCodec(l, selectorUnitPayloadBytes, blockCodec); ok {
-			blockCodec = codec
+		if selectorProbe {
+			if db.isLeafLogAppendLane(l) && !db.valueLogAllowOuterLeafZSTD && db.valueLogCompressionGoal != compresspolicy.GoalStorageDense {
+				if codec, ok := db.preferLeafPageBlockCodec(l, selectorUnitPayloadBytes, blockCodec); ok {
+					blockCodec = codec
+				}
+			}
+			return
+		}
+		if db.isLeafLogAppendLane(l) {
+			if codec, ok := db.preferLeafPageBlockCodec(l, selectorUnitPayloadBytes, blockCodec); ok {
+				blockCodec = codec
+			}
+			return
+		}
+		if !dictFallback && l != nil && l.vlogCompressionSelector != nil {
 			return
 		}
 		compressionMode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
@@ -19930,7 +20142,10 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 		blockCodec = chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 	}
 	forceRetainedStorageFirstBlock := func() {
-		if templateOnly || !retainedStorageFirstBatch || mode == vlogCompressionOff || dictID != 0 {
+		if templateOnly || selectorProbe || !retainedStorageFirstBatch || mode == vlogCompressionOff || dictID != 0 {
+			return
+		}
+		if l != nil && l.vlogCompressionSelector != nil && l.vlogCompressionSelector.inIncompressibleHold() {
 			return
 		}
 		writeMode = vlogWriteBlock
@@ -19941,7 +20156,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(hadDictInput)
 		forceRetainedStorageFirstBlock()
 	}
 	blockMode := writeMode == vlogWriteBlock
@@ -19954,7 +20169,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 			blockMode = writeMode == vlogWriteBlock
 		}
@@ -19963,7 +20178,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 		dictID = 0
 		dict = nil
 		writeMode = dictFallbackWriteMode(writeMode)
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(true)
 		forceRetainedStorageFirstBlock()
 		blockMode = writeMode == vlogWriteBlock
 	}
@@ -19973,7 +20188,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 			blockMode = writeMode == vlogWriteBlock
 		}
@@ -19985,7 +20200,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 			blockMode = writeMode == vlogWriteBlock
 		}
@@ -20640,6 +20855,9 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 			err = capture.captureCurrent(w, l.vlogPath, fileID)
 		}
 	}
+	if err == nil && inFlight != nil {
+		inFlight.pinPtrs(l, ptrs)
+	}
 	if db.testBeforeVlogUnlock != nil {
 		db.testBeforeVlogUnlock(int(l.id))
 	}
@@ -20796,10 +21014,18 @@ func (db *DB) appendValueLogOne(l *lane, dictID uint64, dict []byte, rid uint64,
 }
 
 func (db *DB) appendValueLogOneRaw(l *lane, dictID uint64, dict []byte, rid uint64, value []byte, durability journalDurability) (page.ValuePtr, string, error) {
-	return db.appendValueLogOneInternal(l, dictID, dict, rid, value, durability, true)
+	return db.appendValueLogOneInternalPinned(l, dictID, dict, rid, value, durability, true, nil)
+}
+
+func (db *DB) appendValueLogOneRawPinned(l *lane, dictID uint64, dict []byte, rid uint64, value []byte, durability journalDurability, inFlight *inFlightValueLogPin) (page.ValuePtr, string, error) {
+	return db.appendValueLogOneInternalPinned(l, dictID, dict, rid, value, durability, true, inFlight)
 }
 
 func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid uint64, value []byte, durability journalDurability, allowQueue bool) (page.ValuePtr, string, error) {
+	return db.appendValueLogOneInternalPinned(l, dictID, dict, rid, value, durability, allowQueue, nil)
+}
+
+func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byte, rid uint64, value []byte, durability journalDurability, allowQueue bool, inFlight *inFlightValueLogPin) (page.ValuePtr, string, error) {
 	if l == nil {
 		return page.ValuePtr{}, "", errWALUnavailable
 	}
@@ -20859,16 +21085,30 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 		}
 		return next
 	}
+	hadDictInput := dictID != 0
 	writeMode, blockCodec, selectorProbe := vlogWriteOff, db.valueLogBlockCodec, false
 	if !templateOnly {
 		writeMode, blockCodec, selectorProbe = db.resolveVlogWriteMode(l, dictID, len(value), len(value), outerLeafPayload)
 	}
-	normalizeNoDictBlockCodec := func() {
+	normalizeNoDictBlockCodec := func(dictFallback bool) {
 		if writeMode != vlogWriteBlock {
 			return
 		}
-		if codec, ok := db.preferLeafPageBlockCodec(l, len(value), blockCodec); ok {
-			blockCodec = codec
+		if selectorProbe {
+			if db.isLeafLogAppendLane(l) && !db.valueLogAllowOuterLeafZSTD && db.valueLogCompressionGoal != compresspolicy.GoalStorageDense {
+				if codec, ok := db.preferLeafPageBlockCodec(l, len(value), blockCodec); ok {
+					blockCodec = codec
+				}
+			}
+			return
+		}
+		if db.isLeafLogAppendLane(l) {
+			if codec, ok := db.preferLeafPageBlockCodec(l, len(value), blockCodec); ok {
+				blockCodec = codec
+			}
+			return
+		}
+		if !dictFallback && l != nil && l.vlogCompressionSelector != nil {
 			return
 		}
 		compressionMode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
@@ -20884,7 +21124,10 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 		blockCodec = chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 	}
 	forceRetainedStorageFirstBlock := func() {
-		if templateOnly || !retainedStorageFirstValue || mode == vlogCompressionOff || dictID != 0 {
+		if templateOnly || selectorProbe || !retainedStorageFirstValue || mode == vlogCompressionOff || dictID != 0 {
+			return
+		}
+		if l != nil && l.vlogCompressionSelector != nil && l.vlogCompressionSelector.inIncompressibleHold() {
 			return
 		}
 		writeMode = vlogWriteBlock
@@ -20894,7 +21137,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(hadDictInput)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 {
@@ -20904,7 +21147,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 		}
 	}
@@ -20912,14 +21155,14 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 		dictID = 0
 		dict = nil
 		writeMode = dictFallbackWriteMode(writeMode)
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(true)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 && db.valueLogAutotuneOptions.DisableBelowValueBytes > 0 && len(value) < db.valueLogAutotuneOptions.DisableBelowValueBytes {
 		dictID = 0
 		dict = nil
 		writeMode = dictFallbackWriteMode(writeMode)
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(true)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 && len(dict) == 0 {
@@ -20929,7 +21172,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 		}
 	}
@@ -21109,6 +21352,9 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 					l.backendReadDirtySeq.Add(1)
 				}
 			}
+			if err == nil && inFlight != nil {
+				inFlight.pin(l, ptr.FileID)
+			}
 			if db.testBeforeVlogUnlock != nil {
 				db.testBeforeVlogUnlock(int(l.id))
 			}
@@ -21167,6 +21413,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 			writeMode:        finalWriteMode,
 			blockCodec:       finalBlockCodec,
 			probeCompression: probeCompression,
+			pinInFlight:      inFlight != nil,
 			durability:       durability,
 			enqueuedAt:       time.Now(),
 			ack:              ack,
@@ -21190,6 +21437,9 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 		retainPath := ack.retainPath
 		err := ack.err
 		vlogAckPool.Put(ack)
+		if err == nil && inFlight != nil {
+			inFlight.adopt(l, ptr.FileID)
+		}
 		return ptr, retainPath, err
 	}
 
@@ -21392,6 +21642,9 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 		if durability == journalDurabilityNone && !flushedBoundary && !syncedBoundary && totalBytes > 0 {
 			l.backendReadDirtySeq.Add(1)
 		}
+	}
+	if err == nil && inFlight != nil {
+		inFlight.pin(l, ptr.FileID)
 	}
 	if db.testBeforeVlogUnlock != nil {
 		db.testBeforeVlogUnlock(int(l.id))
@@ -30459,6 +30712,8 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 	needSyncBarrier := false
 	var ptr page.ValuePtr
 	var retainPath string
+	var inFlight inFlightValueLogPin
+	defer inFlight.Release()
 	usePointer := false
 	debugPtr := db.debugFlushPointers
 
@@ -30586,7 +30841,7 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 		}
 
 		rid := db.nextRID.Add(1)
-		appendPtr, retain, appendErr := db.appendValueLogOneRaw(lane, dictID, nil, rid, value, durability)
+		appendPtr, retain, appendErr := db.appendValueLogOneRawPinned(lane, dictID, nil, rid, value, durability, &inFlight)
 		if appendErr != nil {
 			db.writeMu.RUnlock()
 			return appendErr
@@ -30638,6 +30893,7 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 	shard.mu.Lock()
 	if usePointer {
 		memtableSetDirectWithHash(shard.mem, key, nil, ptr, node.FlagPointer, revision, keyHash, hasKeyHash)
+		shard.noteValueLogFileIDLocked(ptr.FileID)
 	} else {
 		memtableSetInlineDirectFast(shard, key, value, revision, keyHash, hasKeyHash)
 	}
@@ -30649,6 +30905,7 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 	db.mutableBytes.Add(delta)
 	admission.Commit()
 	shard.mu.Unlock()
+	inFlight.Release()
 	db.noteWriteKey(key)
 
 	// 3. Check Threshold
@@ -30746,6 +31003,8 @@ func (db *DB) setDirectAfterCommandWALAppendCore(key, value []byte, input mvccad
 	needRotate := false
 	var ptr page.ValuePtr
 	var retainPath string
+	var inFlight inFlightValueLogPin
+	defer inFlight.Release()
 	usePointer := false
 	debugPtr := db.debugFlushPointers
 
@@ -30799,7 +31058,7 @@ func (db *DB) setDirectAfterCommandWALAppendCore(key, value []byte, input mvccad
 		}
 
 		rid := db.nextRID.Add(1)
-		appendPtr, retain, appendErr := db.appendValueLogOneRaw(lane, dictID, nil, rid, value, journalDurabilityNone)
+		appendPtr, retain, appendErr := db.appendValueLogOneRawPinned(lane, dictID, nil, rid, value, journalDurabilityNone, &inFlight)
 		if appendErr != nil {
 			db.writeMu.RUnlock()
 			return 0, appendErr
@@ -30855,6 +31114,7 @@ func (db *DB) setDirectAfterCommandWALAppendCore(key, value []byte, input mvccad
 	shard.mu.Lock()
 	if usePointer {
 		memtableSetDirectWithHash(shard.mem, key, nil, ptr, node.FlagPointer, revision, keyHash, hasKeyHash)
+		shard.noteValueLogFileIDLocked(ptr.FileID)
 	} else {
 		memtableSetInlineDirectFast(shard, key, value, revision, keyHash, hasKeyHash)
 	}
@@ -30866,6 +31126,7 @@ func (db *DB) setDirectAfterCommandWALAppendCore(key, value []byte, input mvccad
 	db.mutableBytes.Add(delta)
 	admission.Commit()
 	shard.mu.Unlock()
+	inFlight.Release()
 	db.noteWriteKey(key)
 
 	if db.mutableBytes.Load() > db.mutableFlushThreshold() {
@@ -32185,7 +32446,7 @@ func (db *DB) rotateMemtableLockedWithCapacity(triggerFlush bool, newCapacity in
 			db.queueRanges = append(db.queueRanges, shard.rng)
 			db.queueRangeSpans = append(db.queueRangeSpans, nil)
 			db.queueWALPaths = append(db.queueWALPaths, walPaths)
-			db.queueValueLogPaths = append(db.queueValueLogPaths, valueLogPaths)
+			db.queueValueLogPaths = append(db.queueValueLogPaths, db.mergeShardValueLogPathsLocked(valueLogPaths, shard))
 		} else {
 			retiredMems = append(retiredMems, oldMem)
 		}
@@ -32204,6 +32465,7 @@ func (db *DB) rotateMemtableLockedWithCapacity(triggerFlush bool, newCapacity in
 		shard.rng = keyRange{}
 		shard.bytes = 0
 		shard.hasEntries = false
+		shard.resetValueLogFileIDsLocked()
 		if debugRotate {
 			db.debugMemtableRotatef(
 				"event=shard path=with_capacity shard=%d lane=%d old_mode=%s old_len=%d old_size=%d old_bytes=%d new_mode=%s new_capacity=%d queue_len=%d queue_backlog_bytes=%d",
@@ -32408,6 +32670,7 @@ func (db *DB) rotateMutableShardsWithEmptyReuseLocked(newCapacity int, triggerFl
 			capacity := db.appendOnlyMemtableCapacityHint(newCapacity, appendOnlyEstimatedBytesPerEntryDefault)
 			mt.ResetWithCapacityLimit(capacity, appendOnlyEstimatedBytesPerEntryDefault)
 			db.releaseBatchArenaLeasesForMemtable(mt)
+			shard.resetValueLogFileIDsLocked()
 			db.promoteRootDomainMutableLocked(i, nil, mt)
 			if debugRotate {
 				db.debugMemtableRotatef(
@@ -32446,7 +32709,7 @@ func (db *DB) rotateMutableShardsWithEmptyReuseLocked(newCapacity int, triggerFl
 			db.queueRanges = append(db.queueRanges, shard.rng)
 			db.queueRangeSpans = append(db.queueRangeSpans, nil)
 			db.queueWALPaths = append(db.queueWALPaths, walPaths)
-			db.queueValueLogPaths = append(db.queueValueLogPaths, valueLogPaths)
+			db.queueValueLogPaths = append(db.queueValueLogPaths, db.mergeShardValueLogPathsLocked(valueLogPaths, shard))
 		} else {
 			retiredMems = append(retiredMems, oldMem)
 		}
@@ -32464,6 +32727,7 @@ func (db *DB) rotateMutableShardsWithEmptyReuseLocked(newCapacity int, triggerFl
 		shard.rng = keyRange{}
 		shard.bytes = 0
 		shard.hasEntries = false
+		shard.resetValueLogFileIDsLocked()
 		if debugRotate {
 			db.debugMemtableRotatef(
 				"event=shard path=mutable_shards shard=%d lane=%d old_mode=%s old_len=%d old_size=%d old_bytes=%d new_mode=%s new_capacity=%d queue_len=%d queue_backlog_bytes=%d",
@@ -38358,10 +38622,9 @@ func (db *DB) Stats() map[string]string {
 	}
 	if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionAuto {
 		var autoSnap vlogCompressionSelectorStats
-		for i := range db.lanes {
-			selector := db.lanes[i].vlogCompressionSelector
+		addSelectorSnap := func(selector *vlogCompressionSelector) {
 			if selector == nil {
-				continue
+				return
 			}
 			snap := selector.snapshot()
 			for c := 0; c < vlogAutoCandidateCount; c++ {
@@ -38378,6 +38641,19 @@ func (db *DB) Stats() map[string]string {
 			autoSnap.holdEnters += snap.holdEnters
 			autoSnap.holdExits += snap.holdExits
 			autoSnap.bypassBytes += snap.bypassBytes
+		}
+		for i := range db.lanes {
+			addSelectorSnap(db.lanes[i].vlogCompressionSelector)
+		}
+		for _, auxLane := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+			if auxLane != nil {
+				addSelectorSnap(auxLane.vlogCompressionSelector)
+			}
+		}
+		for _, leafLane := range db.leafLogAppendLanesSnapshot() {
+			if leafLane != nil {
+				addSelectorSnap(leafLane.vlogCompressionSelector)
+			}
 		}
 		var totalAutoFrames uint64
 		for c := 0; c < vlogAutoCandidateCount; c++ {
@@ -42989,9 +43265,12 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 	}
 	b.commandWALMaterializedRID = materializeCommandWALPointers
 
+	var inFlightValueLog inFlightValueLogPin
+	defer inFlightValueLog.Release()
+
 	if !allDeletes && allowPointers && eligibleCount > 0 {
 		if multiLanePointers {
-			if err := b.writeMultiLaneValueLogPointers(eligibleIdxs, shardIdxs, rids, durability, debugPtr, materializeCommandWALPointers); err != nil {
+			if err := b.writeMultiLaneValueLogPointers(eligibleIdxs, shardIdxs, rids, durability, debugPtr, materializeCommandWALPointers, &inFlightValueLog); err != nil {
 				unlockWriteMu()
 				return err
 			}
@@ -43058,7 +43337,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 					}
 				}
 			}
-			ptrs, buildErr = b.db.appendValueLogForRecordsObserved(lane, valueRecords, durability, b.cowProducedFrameObserver())
+			ptrs, buildErr = b.db.appendValueLogForRecordsObservedPinned(lane, valueRecords, durability, b.cowProducedFrameObserver(), &inFlightValueLog)
 			if buildErr != nil {
 				unlockWriteMu()
 				return buildErr
@@ -43347,6 +43626,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 
 	admission.Commit()
 	unlockBatchApply()
+	inFlightValueLog.Release()
 	// 3. Threshold Check
 	if b.db.mutableBytes.Load() > b.db.mutableFlushThreshold() {
 		needRotate = true

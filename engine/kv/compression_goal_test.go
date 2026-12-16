@@ -1,14 +1,19 @@
 package kv
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/dictdb"
+	"treedb.dev/internal/template"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -533,8 +538,8 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("LoadFormatConfig(before): ok=%t err=%v", ok, err)
 		}
-		if beforeCfg.ValueLogCompression != "block" || beforeCfg.ValueLogBlockCodec != "zstd" {
-			t.Fatalf("before format.json=(%q,%q), want (block,zstd)", beforeCfg.ValueLogCompression, beforeCfg.ValueLogBlockCodec)
+		if beforeCfg.ValueLogCompression != "auto" || beforeCfg.ValueLogBlockCodec != "zstd" {
+			t.Fatalf("before format.json=(%q,%q), want (auto,zstd)", beforeCfg.ValueLogCompression, beforeCfg.ValueLogBlockCodec)
 		}
 
 		// Reopen with runtime CompressionGoalOff: must NOT overwrite persisted
@@ -556,8 +561,8 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("LoadFormatConfig(after): ok=%t err=%v", ok, err)
 		}
-		if afterCfg.ValueLogCompression != "block" || afterCfg.ValueLogBlockCodec != "zstd" {
-			t.Fatalf("after runtime CompressionGoalOff format.json=(%q,%q), want preserved (block,zstd)",
+		if afterCfg.ValueLogCompression != "auto" || afterCfg.ValueLogBlockCodec != "zstd" {
+			t.Fatalf("after runtime CompressionGoalOff format.json=(%q,%q), want preserved (auto,zstd)",
 				afterCfg.ValueLogCompression, afterCfg.ValueLogBlockCodec)
 		}
 
@@ -569,6 +574,136 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		_ = be
 		if err := closeFn(); err != nil {
 			t.Fatalf("closeFn(auto): %v", err)
+		}
+	})
+
+	t.Run("goal_off_suppresses_template_encoding_while_preserving_decode", func(t *testing.T) {
+		dir := t.TempDir()
+		tmplCfg := template.Config{
+			MinSavingsBytes: 8,
+		}
+		writeOpts := OptionsFor(ProfileNoWALFast, dir)
+		writeOpts.ValueLog.PointerThreshold = 1
+		writeOpts.ValueLog.TemplateMode = template.TemplateOnly
+		writeOpts.ValueLog.TemplateConfig = tmplCfg
+		writeOpts.BackgroundCheckpointInterval = -1
+		writeOpts.BackgroundCheckpointIdleDuration = -1
+		writeOpts.BackgroundStorageCompactionInterval = -1
+		wdb, err := Open(writeOpts)
+		if err != nil {
+			t.Fatalf("Open(template writer): %v", err)
+		}
+		initial := make(map[string][]byte, 64)
+		for i := 0; i < 64; i++ {
+			k := fmt.Sprintf("tmpl/init/%04d", i)
+			v := []byte(fmt.Sprintf(`{"kind":"template-test","tenant":"acme-corp","region":"us-east-1","seq":"%04d","note":"repeated-template-prefix-and-suffix"}`, i))
+			initial[k] = v
+			if err := wdb.Set([]byte(k), v); err != nil {
+				_ = wdb.Close()
+				t.Fatalf("Set(%s): %v", k, err)
+			}
+		}
+		if err := wdb.Checkpoint(); err != nil {
+			_ = wdb.Close()
+			t.Fatalf("Checkpoint(template writer): %v", err)
+		}
+		if err := wdb.Close(); err != nil {
+			t.Fatalf("Close(template writer): %v", err)
+		}
+
+		// Reopen with CompressionGoalOff + TemplateOnly: existing template-encoded
+		// records MUST decode cleanly, while new writes MUST NOT template-encode.
+		offOpts := OptionsFor(ProfileNoWALFast, dir)
+		offOpts.ValueLog.CompressionGoal = CompressionGoalOff
+		offOpts.ValueLog.PointerThreshold = 1
+		offOpts.ValueLog.TemplateMode = template.TemplateOnly
+		offOpts.ValueLog.TemplateConfig = tmplCfg
+		offOpts.BackgroundCheckpointInterval = -1
+		offOpts.BackgroundCheckpointIdleDuration = -1
+		offOpts.BackgroundStorageCompactionInterval = -1
+		offDB, err := Open(offOpts)
+		if err != nil {
+			t.Fatalf("Open(goal_off + template): %v", err)
+		}
+		defer func() { _ = offDB.Close() }()
+
+		for k, want := range initial {
+			got, err := offDB.Get([]byte(k))
+			if err != nil {
+				t.Fatalf("Get(%s) under GoalOff: %v", k, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("Get(%s) mismatch under GoalOff: got %q want %q", k, got, want)
+			}
+		}
+
+		newVal := []byte(`{"kind":"template-test","tenant":"acme-corp","region":"us-east-1","seq":"9999","note":"repeated-template-prefix-and-suffix"}`)
+		if err := offDB.Set([]byte("tmpl/new/9999"), newVal); err != nil {
+			t.Fatalf("Set(new) under GoalOff: %v", err)
+		}
+		if err := offDB.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint(goal_off): %v", err)
+		}
+		gotNew, err := offDB.Get([]byte("tmpl/new/9999"))
+		if err != nil || !bytes.Equal(gotNew, newVal) {
+			t.Fatalf("Get(new) under GoalOff: err=%v mismatch=%t", err, !bytes.Equal(gotNew, newVal))
+		}
+		if stats := offDB.Stats(); stats["treedb.cache.vlog_template.encoded_records"] != "" && stats["treedb.cache.vlog_template.encoded_records"] != "0" {
+			t.Fatalf("CompressionGoalOff expected 0 newly template-encoded records, got %q", stats["treedb.cache.vlog_template.encoded_records"])
+		}
+	})
+
+	t.Run("default_profile_auto_bypasses_incompressible_splitmix64", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := OptionsFor(ProfileNoWALFast, dir)
+		opts.JournalLanes = 1
+		opts.ValueLog.PointerThreshold = 512
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		opts.BackgroundStorageCompactionInterval = -1
+		db, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		x := uint64(0xdeadbeefcafebabe)
+		nextVal := func(n int) []byte {
+			out := make([]byte, n)
+			for i := 0; i < n; i += 8 {
+				x += 0x9e3779b97f4a7c15
+				z := x
+				z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+				z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+				z = z ^ (z >> 31)
+				binary.LittleEndian.PutUint64(out[i:i+8], z)
+			}
+			return out
+		}
+		// Write multiple checkpointed batches so the single lane deterministically
+		// observes >=2 consecutive incompressible frames, enters holdoff, and
+		// bypasses subsequent batches cleanly.
+		for batchIdx := 0; batchIdx < 6; batchIdx++ {
+			b := db.NewBatch()
+			for i := 0; i < 32; i++ {
+				if err := b.Set([]byte(fmt.Sprintf("incomp/%02d/%06d", batchIdx, i)), nextVal(4096)); err != nil {
+					t.Fatalf("Set: %v", err)
+				}
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			_ = b.Close()
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint(%d): %v", batchIdx, err)
+			}
+		}
+
+		stats := db.Stats()
+		holdEnters, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.hold_enters"], 10, 64)
+		bypassBytes, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.bypass_bytes"], 10, 64)
+		if holdEnters == 0 || bypassBytes == 0 {
+			t.Fatalf("expected default auto profile to enter incompressible bypass on 4KiB SplitMix64, got hold_enters=%d bypass_bytes=%d", holdEnters, bypassBytes)
 		}
 	})
 }

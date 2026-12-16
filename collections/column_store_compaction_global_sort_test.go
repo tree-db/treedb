@@ -1495,3 +1495,52 @@ func BenchmarkI6FastCompactGlobalSortMergeMultiColumn(b *testing.B) {
 		})
 	}
 }
+
+func TestResolveGlobalSortMergeBucketWorkersForWideSchema(t *testing.T) {
+	// Narrow 8-column table on a 29 GiB host (7.25 GiB auto budget, 16 cores)
+	// keeps full 16-worker concurrency.
+	narrowCols := make([]ColumnStoreColumn, 8)
+	for i := range narrowCols {
+		narrowCols[i] = ColumnStoreColumn{Name: fmt.Sprintf("c%d", i), ValueType: ColumnStoreValueInt64}
+	}
+	narrowTarget := estimateGlobalSortBucketWorkerPeakBytes(narrowCols, 1_000_000)
+	if narrowTarget != globalSortMergeAutoPerWorkerTargetBytes {
+		t.Fatalf("narrowTarget=%d want %d", narrowTarget, globalSortMergeAutoPerWorkerTargetBytes)
+	}
+	narrowWorkers, _ := resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(0, 96, 16, 0, 7<<30, narrowTarget)
+	if narrowWorkers != globalSortMergeMaxBucketWorkers {
+		t.Fatalf("narrowWorkers=%d want %d", narrowWorkers, globalSortMergeMaxBucketWorkers)
+	}
+
+	// Wide 105-column table (~1M rows/part) on a 29-32 GiB host (7.25-8 GiB
+	// auto budget, 16 cores) caps concurrent bucket workers so peak RSS stays
+	// well within host memory while inner column-fill workers absorb spare cores.
+	wideCols := make([]ColumnStoreColumn, 105)
+	for i := range wideCols {
+		vt := ColumnStoreValueInt64
+		if i%3 == 0 {
+			vt = ColumnStoreValueString
+		} else if i%5 == 0 {
+			vt = ColumnStoreValueInt16
+		}
+		wideCols[i] = ColumnStoreColumn{Name: fmt.Sprintf("w%d", i), ValueType: vt}
+	}
+	wideTarget := estimateGlobalSortBucketWorkerPeakBytes(wideCols, 1_041_641)
+	if wideTarget < 1<<30 || wideTarget > 2<<30 {
+		t.Fatalf("wideTarget=%d want in [1GiB, 2GiB]", wideTarget)
+	}
+	wideWorkers29G, _ := resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(0, 96, 16, 0, (29<<30)/4, wideTarget)
+	if wideWorkers29G < 3 || wideWorkers29G > 6 {
+		t.Fatalf("wideWorkers29G=%d want in [3, 6]", wideWorkers29G)
+	}
+	wideWorkers32G, _ := resolveGlobalSortMergeBucketWorkersAndBudgetWithTargetInputs(0, 96, 16, 0, 8<<30, wideTarget)
+	if wideWorkers32G < 4 || wideWorkers32G > 7 {
+		t.Fatalf("wideWorkers32G=%d want in [4, 7]", wideWorkers32G)
+	}
+	// Overflow safety for huge targetRows.
+	hugeTarget := estimateGlobalSortBucketWorkerPeakBytes(wideCols, math.MaxInt)
+	if hugeTarget != 2<<30 {
+		t.Fatalf("hugeTarget=%d want 2GiB cap", hugeTarget)
+	}
+}
+

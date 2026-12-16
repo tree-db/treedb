@@ -15,6 +15,7 @@ import (
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
 	"github.com/tree-db/minlz"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 )
@@ -2995,14 +2996,14 @@ func tryEncodeMinLZBlock(dst, src []byte, level int) []byte {
 	}
 }
 
-func rawKVBatchPayloadProbeCompressible(scratch, raw []byte) bool {
+func rawKVBatchPayloadProbeRatio(scratch, raw []byte) float64 {
 	const win = rawKVBatchCompressProbeWindowBytes
 	if len(raw) < rawKVBatchCompressProbeMinBytes {
-		return true
+		return 0
 	}
 	maxComp := minlz.MaxEncodedLen(win)
 	if maxComp <= 0 {
-		return true
+		return 0
 	}
 	probeDst := scratch
 	if len(probeDst) < maxComp {
@@ -3011,17 +3012,31 @@ func rawKVBatchPayloadProbeCompressible(scratch, raw []byte) bool {
 		probeDst = probeDst[:maxComp]
 	}
 	offsets := [3]int{0, (len(raw) - win) / 2, len(raw) - win}
-	threshold := win - win/16
+	bestRatio := 1.0
 	enc := rawKVBatchMinLZFastestPool.get()
 	for _, off := range offsets {
 		comp := enc.TryEncode(probeDst, raw[off:off+win])
-		if len(comp) > 0 && len(comp) <= threshold {
-			rawKVBatchMinLZFastestPool.put(enc)
-			return true
+		if len(comp) > 0 {
+			r := float64(len(comp)) / float64(win)
+			if r < bestRatio {
+				bestRatio = r
+			}
+			if r < compresspolicy.Gen0IncompressibleRatioThreshold {
+				rawKVBatchMinLZFastestPool.put(enc)
+				return bestRatio
+			}
 		}
 	}
 	rawKVBatchMinLZFastestPool.put(enc)
-	return false
+	return bestRatio
+}
+
+func rawKVBatchPayloadProbeCompressible(scratch, raw []byte) bool {
+	probeRatio := rawKVBatchPayloadProbeRatio(scratch, raw)
+	if probeRatio <= 0 {
+		return true
+	}
+	return probeRatio < compresspolicy.Gen0IncompressibleRatioThreshold
 }
 
 // CompressRawKVBatchPayloadTo optionally wraps an uncompressed RawKVBatch
@@ -3031,7 +3046,19 @@ func rawKVBatchPayloadProbeCompressible(scratch, raw []byte) bool {
 // dst must not alias raw; when cap(dst) >= RawKVBatchCompressedScratchCap(len(raw))
 // compression writes directly into dst without allocating.
 func CompressRawKVBatchPayloadTo(dst, raw []byte) (out []byte, compressed bool) {
+	return CompressRawKVBatchPayloadWithPolicyTo(dst, raw, compresspolicy.GoalAuto, compresspolicy.DurabilityRelaxed)
+}
+
+// CompressRawKVBatchPayloadWithPolicyTo optionally compresses an uncompressed
+// RawKVBatch payload (v1..v4) according to compresspolicy.ResolveCommandWALCompression.
+// Under GoalOff or incompressible probes it returns (raw, false) without running
+// full-payload compression.
+func CompressRawKVBatchPayloadWithPolicyTo(dst, raw []byte, goal compresspolicy.CompressionGoal, durability compresspolicy.DurabilitySensitivity) (out []byte, compressed bool) {
 	if len(raw) < rawKVBatchCompressMinBytes || len(raw) > rawKVBatchCompressMaxBytes {
+		return raw, false
+	}
+	dec := compresspolicy.ResolveCommandWALCompression(goal, durability, len(raw), 0)
+	if dec.Mode == compresspolicy.CommandWALModeRaw {
 		return raw, false
 	}
 	version := binary.LittleEndian.Uint16(raw[0:2])
@@ -3051,8 +3078,10 @@ func CompressRawKVBatchPayloadTo(dst, raw []byte) (out []byte, compressed bool) 
 	if cap(dst) > rawKVBatchCompressedHeaderSize {
 		scratch = dst[rawKVBatchCompressedHeaderSize:cap(dst)]
 	}
-	if !rawKVBatchPayloadProbeCompressible(scratch, raw) {
-		return raw, false
+	if probeRatio := rawKVBatchPayloadProbeRatio(scratch, raw); probeRatio > 0 {
+		if compresspolicy.ResolveCommandWALCompression(goal, durability, len(raw), probeRatio).Mode == compresspolicy.CommandWALModeRaw {
+			return raw, false
+		}
 	}
 	if len(raw) <= minlz.MaxBlockSize {
 		maxComp := minlz.MaxEncodedLen(len(raw))
@@ -3665,13 +3694,25 @@ func EncodeCollectionInsertBatchByIDPayloadCompressed(collection string, docs []
 }
 
 // EncodeCollectionInsertBatchByIDPayloadCompressedTo encodes a canonical
-// CollectionInsertBatchByIDV1 payload into dst, using Zstd payload version 4
-// (pooled zstd.SpeedFastest) for large compressible multi-document batches
-// (>=16 KiB, <=128 MiB, >=12.5% reduction). Zstd v4 is preferred over MinLZ v5
-// as the default encoder on command_wal_durable workloads to minimize
-// fdatasynced NVMe WAL volume while encoding in parallel across producers;
-// MinLZ v5 decode remains supported for replay compatibility.
+// CollectionInsertBatchByIDV1 payload into dst using strict-fsync default
+// policy (BSON-columnar MinLZ/ZSTD or ZSTD v4 for large compressible batches).
 func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection string, docs []CollectionDocument) ([]byte, error) {
+	return EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(dst, collection, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync)
+}
+
+// EncodeCollectionInsertBatchByIDPayloadWithPolicyTo encodes a canonical
+// CollectionInsertBatchByIDV1 payload into dst using compresspolicy's
+// ResolveCommandWALCompression decision:
+//   - GoalOff / small / incompressible -> raw v1.
+//   - DurabilityNoFsync / DurabilityRelaxed / GoalWriteSpeed / GoalReadLatency -> MinLZ (v7/v5), never ZSTD.
+//   - DurabilityStrictFsync / GoalStorageDense -> BSON-columnar MinLZ/ZSTD or ZSTD v4.
+func EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(
+	dst []byte,
+	collection string,
+	docs []CollectionDocument,
+	goal compresspolicy.CompressionGoal,
+	durability compresspolicy.DurabilitySensitivity,
+) ([]byte, error) {
 	if len(docs) < 2 {
 		return EncodeCollectionInsertBatchByIDPayloadTo(dst, collection, docs)
 	}
@@ -3689,11 +3730,12 @@ func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection s
 	if total < collectionBatchS2MinBytes || uint64(total) > collectionBatchS2MaxDecodedBytes {
 		return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), nil
 	}
-
-	if out, ok := tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst, collection, ordered, total); ok {
-		return out, nil
+	dec := compresspolicy.ResolveCommandWALCompression(goal, durability, total, 0)
+	if dec.Mode == compresspolicy.CommandWALModeRaw {
+		return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), nil
 	}
-	if out, ok := tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst, collection, ordered, total); ok {
+
+	if out, ok := tryEncodeCollectionInsertBatchBSONColumnarWithPolicyTo(dst, collection, ordered, total, dec); ok {
 		return out, nil
 	}
 
@@ -3702,6 +3744,33 @@ func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection s
 	raw := encodeCollectionInsertBatchRawTo((*rawBuf)[:0], collection, ordered, total)
 	*rawBuf = raw
 
+	if len(raw) >= rawKVBatchCompressProbeMinBytes {
+		var (
+			probeBuf     *[]byte
+			probeScratch []byte
+		)
+		if probeCap := minlz.MaxEncodedLen(rawKVBatchCompressProbeWindowBytes); probeCap > 0 {
+			probeBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, probeCap)
+			probeScratch = (*probeBuf)[:probeCap]
+		}
+		probeRatio := rawKVBatchPayloadProbeRatio(probeScratch, raw)
+		if probeBuf != nil {
+			releaseCollectionBatchScratch(&collectionBatchCompScratchPool, probeBuf)
+		}
+		if probeRatio > 0 {
+			dec = compresspolicy.ResolveCommandWALCompression(goal, durability, total, probeRatio)
+			if dec.Mode == compresspolicy.CommandWALModeRaw {
+				return copyCollectionInsertBatchRawTo(dst, raw, total), nil
+			}
+		}
+	}
+
+	if dec.Mode == compresspolicy.CommandWALModeMinLZ {
+		if total <= minlz.MaxBlockSize {
+			return encodeCollectionInsertBatchMinLZTo(dst, raw, total, commitLogMinLZEncodeLevel(total)), nil
+		}
+		return copyCollectionInsertBatchRawTo(dst, raw, total), nil
+	}
 	return encodeCollectionInsertBatchZstdTo(dst, raw, total), nil
 }
 

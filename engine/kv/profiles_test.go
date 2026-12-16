@@ -240,8 +240,8 @@ func TestApplyProfile_FastSetsPolicyBools(t *testing.T) {
 	if opts.PreferAppendAlloc {
 		t.Fatalf("expected PreferAppendAlloc=false for fast profile")
 	}
-	if opts.ValueLog.Compression != ValueLogCompressionBlock {
-		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionBlock for fast profile, got %v", opts.ValueLog.Compression)
+	if opts.ValueLog.Compression != ValueLogCompressionAuto {
+		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for fast profile, got %v", opts.ValueLog.Compression)
 	}
 	if opts.ValueLog.BlockCodec != ValueLogBlockLZ4 {
 		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockLZ4 for fast profile, got %v", opts.ValueLog.BlockCodec)
@@ -303,8 +303,8 @@ func TestApplyProfile_WALOnFastKeepsWALOn(t *testing.T) {
 	if opts.PreferAppendAlloc {
 		t.Fatalf("expected PreferAppendAlloc=false for wal_on_fast profile")
 	}
-	if opts.ValueLog.Compression != ValueLogCompressionBlock {
-		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionBlock for wal_on_fast profile, got %v", opts.ValueLog.Compression)
+	if opts.ValueLog.Compression != ValueLogCompressionAuto {
+		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for wal_on_fast profile, got %v", opts.ValueLog.Compression)
 	}
 	if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
 		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockZSTD for wal_on_fast profile, got %v", opts.ValueLog.BlockCodec)
@@ -476,8 +476,8 @@ func TestApplyProfile_CommandWALDurableSetsCommandWALAndFastDurablePolicy(t *tes
 	if opts.IndexInternalBaseDelta {
 		t.Fatalf("expected IndexInternalBaseDelta=false for command_wal_durable profile")
 	}
-	if opts.ValueLog.Compression != ValueLogCompressionBlock {
-		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionBlock for command_wal_durable profile, got %v", opts.ValueLog.Compression)
+	if opts.ValueLog.Compression != ValueLogCompressionAuto {
+		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for command_wal_durable profile, got %v", opts.ValueLog.Compression)
 	}
 	if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
 		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockZSTD for command_wal_durable profile, got %v", opts.ValueLog.BlockCodec)
@@ -525,8 +525,8 @@ func TestApplyProfile_CommandWALRelaxedSetsCommandWALAndRelaxedPolicy(t *testing
 	if opts.IndexInternalBaseDelta {
 		t.Fatalf("expected IndexInternalBaseDelta=false for command_wal_relaxed profile")
 	}
-	if opts.ValueLog.Compression != ValueLogCompressionBlock {
-		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionBlock for command_wal_relaxed profile, got %v", opts.ValueLog.Compression)
+	if opts.ValueLog.Compression != ValueLogCompressionAuto {
+		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for command_wal_relaxed profile, got %v", opts.ValueLog.Compression)
 	}
 	if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
 		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockZSTD for command_wal_relaxed profile, got %v", opts.ValueLog.BlockCodec)

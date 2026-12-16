@@ -4023,7 +4023,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			"JSONB_PATH_EXISTS", "JSONB_PATH_EXISTS_TZ", "JSONB_PATH_MATCH", "JSONB_PATH_MATCH_TZ",
 			"BOOLEQ", "BOOLNE", "BOOLLT", "BOOLGT", "BOOLLE", "BOOLGE":
 			return OIDBool
-		case "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT",
+		case "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT", "ARRAY_TO_STRING",
 			"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
 			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
 			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ":
@@ -4422,7 +4422,10 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			collectExprParamOIDs(item, scope, out)
 		}
 	case *tdbsql.FuncExpr:
-		for _, arg := range x.Args {
+		for i, arg := range x.Args {
+			if x.Name == "ARRAY_TO_STRING" {
+				collectArrayToStringParamOID(i, arg, out)
+			}
 			collectExprParamOIDs(arg, scope, out)
 		}
 	case *tdbsql.CastExpr:
@@ -4434,6 +4437,46 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			collectExprParamOIDs(w.Result, scope, out)
 		}
 		collectExprParamOIDs(x.Else, scope, out)
+	}
+}
+
+func collectArrayToStringParamOID(index int, arg tdbsql.Expr, out []uint32) {
+	oid := OIDText
+	if index == 0 {
+		cast, ok := arg.(*tdbsql.CastExpr)
+		if !ok {
+			return
+		}
+		arg, oid = cast.Expr, arrayCastParamOID(cast.TargetType)
+	}
+	if param, ok := arg.(*tdbsql.ParamExpr); ok && oid != 0 && param.Index >= 0 && param.Index < len(out) {
+		out[param.Index] = oid
+	}
+}
+
+func arrayCastParamOID(target string) uint32 {
+	base := target
+	for strings.HasSuffix(base, "[]") {
+		base = strings.TrimSuffix(base, "[]")
+	}
+	if len(base) == len(target) && !strings.HasPrefix(base, "_") {
+		return 0
+	}
+	switch base {
+	case "_INT2", "INT2", "SMALLINT":
+		return OIDInt2Array
+	case "_INT4", "INT4", "INT", "INTEGER":
+		return OIDInt4Array
+	case "_INT8", "INT8", "BIGINT":
+		return OIDInt8Array
+	case "_TEXT", "TEXT":
+		return OIDTextArray
+	case "BOOL", "BOOLEAN":
+		return OIDBoolArray
+	case "BYTEA":
+		return OIDByteaArray
+	default:
+		return 0
 	}
 }
 

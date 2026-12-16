@@ -10,6 +10,7 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	"github.com/tree-db/minlz"
+	"treedb.dev/internal/compresspolicy"
 )
 
 const (
@@ -1889,17 +1890,45 @@ func encodeBSONColumnarMinLZ(dst, src []byte) ([]byte, error) {
 	return out, err
 }
 
-// tryEncodeCollectionInsertBatchBSONColumnarMinLZTo attempts to encode a
-// uniform-schema BSON insert batch using payload version 7 (lossless
-// BSON-columnar layout + calibrated MinLZ).
-func tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
+// tryEncodeCollectionInsertBatchBSONColumnarWithPolicyTo builds the lossless
+// BSON-columnar body at most once and compresses it according to dec:
+//   - CommandWALModeRaw -> returns (nil, false) immediately.
+//   - CommandWALModeMinLZ -> MinLZ (v7) only, never ZSTD.
+//   - CommandWALModeZSTD with CompeteMinLZFirst -> tries MinLZ (v7) first and
+//     falls back to ZSTD (v6) if MinLZ exceeds block limit or fails savings gate.
+//   - CommandWALModeZSTD without CompeteMinLZFirst (GoalStorageDense) -> ZSTD (v6).
+func tryEncodeCollectionInsertBatchBSONColumnarWithPolicyTo(
+	dst []byte,
+	collection string,
+	ordered []CollectionDocument,
+	rawTotal int,
+	dec compresspolicy.CommandWALDecision,
+) ([]byte, bool) {
+	if dec.Mode == compresspolicy.CommandWALModeRaw {
+		return nil, false
+	}
 	active := bsonColumnarActiveEncoders.Add(1)
 	defer bsonColumnarActiveEncoders.Add(-1)
 
 	s := acquireBSONColumnarScratch()
 	defer releaseBSONColumnarScratch(s)
 	body, ok := buildBSONColumnarBodyWithActive(s, collection, ordered, rawTotal, active)
-	if !ok || len(body) > minlz.MaxBlockSize {
+	if !ok {
+		return nil, false
+	}
+	if dec.Mode == compresspolicy.CommandWALModeMinLZ || dec.CompeteMinLZFirst {
+		if out, ok := encodeBSONColumnarBodyMinLZTo(dst, s, body, rawTotal); ok {
+			return out, true
+		}
+		if dec.Mode == compresspolicy.CommandWALModeMinLZ {
+			return nil, false
+		}
+	}
+	return encodeBSONColumnarBodyZstdTo(dst, s, body, rawTotal)
+}
+
+func encodeBSONColumnarBodyMinLZTo(dst []byte, s *bsonColumnarEncodeScratch, body []byte, rawTotal int) ([]byte, bool) {
+	if len(body) > minlz.MaxBlockSize {
 		return nil, false
 	}
 	bodyLen := len(body)
@@ -1948,19 +1977,7 @@ func tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst []byte, collection st
 	return nil, false
 }
 
-// tryEncodeCollectionInsertBatchBSONColumnarZstdTo attempts to encode a
-// uniform-schema BSON insert batch using payload version 6 (lossless
-// BSON-columnar layout + pooled 32 KiB Zstd SpeedFastest).
-func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
-	active := bsonColumnarActiveEncoders.Add(1)
-	defer bsonColumnarActiveEncoders.Add(-1)
-
-	s := acquireBSONColumnarScratch()
-	defer releaseBSONColumnarScratch(s)
-	body, ok := buildBSONColumnarBodyWithActive(s, collection, ordered, rawTotal, active)
-	if !ok {
-		return nil, false
-	}
+func encodeBSONColumnarBodyZstdTo(dst []byte, s *bsonColumnarEncodeScratch, body []byte, rawTotal int) ([]byte, bool) {
 	bodyLen := len(body)
 
 	enc, _ := collectionBatchColumnarZstdEncPool.Get().(*zstd.Encoder)
@@ -2000,6 +2017,38 @@ func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection str
 		return out, true
 	}
 	return nil, false
+}
+
+// tryEncodeCollectionInsertBatchBSONColumnarMinLZTo attempts to encode a
+// uniform-schema BSON insert batch using payload version 7 (lossless
+// BSON-columnar layout + calibrated MinLZ).
+func tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
+	active := bsonColumnarActiveEncoders.Add(1)
+	defer bsonColumnarActiveEncoders.Add(-1)
+
+	s := acquireBSONColumnarScratch()
+	defer releaseBSONColumnarScratch(s)
+	body, ok := buildBSONColumnarBodyWithActive(s, collection, ordered, rawTotal, active)
+	if !ok {
+		return nil, false
+	}
+	return encodeBSONColumnarBodyMinLZTo(dst, s, body, rawTotal)
+}
+
+// tryEncodeCollectionInsertBatchBSONColumnarZstdTo attempts to encode a
+// uniform-schema BSON insert batch using payload version 6 (lossless
+// BSON-columnar layout + pooled 32 KiB Zstd SpeedFastest).
+func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
+	active := bsonColumnarActiveEncoders.Add(1)
+	defer bsonColumnarActiveEncoders.Add(-1)
+
+	s := acquireBSONColumnarScratch()
+	defer releaseBSONColumnarScratch(s)
+	body, ok := buildBSONColumnarBodyWithActive(s, collection, ordered, rawTotal, active)
+	if !ok {
+		return nil, false
+	}
+	return encodeBSONColumnarBodyZstdTo(dst, s, body, rawTotal)
 }
 
 // decodeCollectionInsertBatchBSONColumnarToRaw decodes a decompressed version-6

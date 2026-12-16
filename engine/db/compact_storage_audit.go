@@ -6,11 +6,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -480,6 +483,10 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 			maintenanceReachabilityValueLogLiveBytes
 	}
 	result, err := db.maintenanceReachabilityScan(ctx, in.snap, scanOpts)
+	counters := result.counters
+	if result.outerLeafRecords > 0 {
+		counters.OuterLeafReads = uint64(result.outerLeafRecords)
+	}
 	raw := compactStorageAuditRaw{
 		countRecords: result.countRecords.take(),
 		compactStorageAuditCachedRaw: compactStorageAuditCachedRaw{
@@ -487,7 +494,7 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 			valueLogReferencedSegmentsByRoot: result.valueLogReferencedSegmentsByRoot,
 			valueLogLiveBytesBySegment:       result.valueLogLiveBytesBySegment,
 			leafGenerationLive:               result.leafGenerationLive,
-			counters:                         result.counters,
+			counters:                         counters,
 		},
 	}
 	if err == nil {
@@ -554,11 +561,15 @@ func (db *DB) compactStorageSharedAudit(ctx context.Context, opts CompactStorage
 
 func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts CompactStorageOptions, session *compactStorageAuditSession, allowStale bool) (*compactStorageAuditInput, compactStorageAuditRaw, CompactStorageAuditStats, error) {
 	var aggregate CompactStorageAuditStats
-	for attempt := 0; attempt < 2; attempt++ {
+	maxAttempts := 2
+	if allowStale {
+		maxAttempts = 4
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		in, err := db.acquireCompactStorageAuditInputAttempt(opts, attempt)
 		if err != nil {
 			if errors.Is(err, errCompactStorageAuditProtectedBasisDrift) {
-				if attempt == 0 {
+				if attempt+1 < maxAttempts {
 					aggregate.RevalidationRetries++
 					continue
 				}
@@ -606,6 +617,14 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 				session.key = in.key
 				session.raw = raw.compactStorageAuditCachedRaw
 			}
+			if db.indexOuterLeavesInValueLog && in.snap != nil && in.snap.state != nil && raw.leafGenerationLive.Generations != nil {
+				if cacheKey, cacheable := leafGenerationLiveStatsKeyForState(in.snap.state); cacheable {
+					if len(in.protectedRootIDs) > 0 || len(in.protectedSystemRootIDs) > 0 {
+						cacheKey.protectedRoots = leafGenerationProtectedRootsHash(in.protectedRootIDs, in.protectedSystemRootIDs)
+					}
+					db.storeCachedLeafGenerationLiveStats(cacheKey, raw.leafGenerationLive)
+				}
+			}
 			return in, raw, aggregate, nil
 		}
 		if allowStale {
@@ -618,11 +637,280 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 		}
 		raw.countRecords.close()
 		in.close()
-		if attempt == 0 {
+		if attempt+1 < maxAttempts {
 			aggregate.RevalidationRetries++
 		}
 	}
 	return nil, compactStorageAuditRaw{}, aggregate, ErrCompactStorageAuditStale
+}
+
+func compactStorageRatioPPMUint64(num, denom uint64) uint64 {
+	if denom == 0 || num == 0 {
+		return 0
+	}
+	if num >= denom {
+		return 1_000_000
+	}
+	hi, lo := bits.Mul64(num, 1_000_000)
+	q, _ := bits.Div64(hi, lo, denom)
+	return q
+}
+
+// compactStorageIndexVacuumMetadataReport computes an O(1) index-vacuum
+// trigger report from in-memory durable-root / allocator freelist metadata
+// without walking the B-tree index or touching leaf_vlog. Reclaimable page
+// accounting matches IndexVacuumTriggerReportContext / allocator.Counters()
+// (strictly FreeCount for COW freelists, excluding still-pinned RetiredCount)
+// so planning never triggers an index vacuum that execution would skip.
+func (db *DB) compactStorageIndexVacuumMetadataReport(snap *Snapshot) (IndexVacuumTriggerReport, bool) {
+	if db == nil || snap == nil || snap.idx == nil || snap.state == nil {
+		return IndexVacuumTriggerReport{}, false
+	}
+	db.durablePublishMu.Lock()
+	record := db.durableRoot.record
+	db.durablePublishMu.Unlock()
+
+	report := IndexVacuumTriggerReport{
+		CommitSeq: snap.state.CommitSeq,
+	}
+	if snap.idx.pager != nil {
+		report.TotalPages = snap.idx.pager.PageCount()
+	}
+	if record.TotalPages > report.TotalPages {
+		report.TotalPages = record.TotalPages
+	}
+	if replacementChunk := vacuumReplacementChunkSize(db.chunkSize, snap.idx); replacementChunk > 0 {
+		report.ReplacementChunkPages = uint64(replacementChunk / page.PageSize)
+	}
+
+	var freelistReclaimable uint64
+	if snap.idx.allocator != nil {
+		fs := snap.idx.allocator.Counters()
+		report.FreelistHead = fs.Head
+		report.FreelistPages = fs.Pages
+		report.FreelistFreeIDs = fs.FreeIDs
+		freelistReclaimable = fs.ReclaimablePages()
+		if gen := snap.idx.allocator.COWGenerationV1(); gen != nil {
+			if hw := gen.HighWater(); hw > report.TotalPages {
+				report.TotalPages = hw
+			}
+		}
+	}
+	if report.FreelistHead == 0 && record.Freelist.HeaderPageID != 0 {
+		report.FreelistHead = record.Freelist.HeaderPageID
+		report.FreelistFreeIDs = record.FreelistFreeCount
+		freelistReclaimable = record.FreelistFreeCount
+	} else if record.CommitSeq >= snap.state.CommitSeq && record.Freelist.HeaderPageID != 0 {
+		if record.FreelistFreeCount > freelistReclaimable {
+			freelistReclaimable = record.FreelistFreeCount
+			report.FreelistFreeIDs = record.FreelistFreeCount
+		}
+	}
+	report.FreelistReclaimablePages = freelistReclaimable
+	if (report.FreelistHead != 0 || freelistReclaimable > 0) && report.TotalPages > 0 {
+		report.FreelistReclaimableRatioPPM = compactStorageRatioPPMUint64(freelistReclaimable, report.TotalPages)
+		report.FreelistReclaimableValid = true
+	}
+	return report, true
+}
+
+const (
+	// compactStorageAutoMetadataFastPathMinTotalBytes and
+	// compactStorageAutoMetadataFastPathMinIndexReclaimBytes gate automatic
+	// AllowStaleAuditSnapshot O(1) short-circuiting so small databases still run
+	// the fast (<2ms) full reachability audit and report exact leaf_vlog /
+	// value_vlog debt to byte-threshold callers (e.g. treedb-repo-mcp
+	// CompactIfNeeded), while large bloated databases skip multi-GiB scans.
+	// Explicit opts.MetadataOnly plans remain unconditional at any DB size.
+	compactStorageAutoMetadataFastPathMinTotalBytes        uint64 = 64 << 20
+	compactStorageAutoMetadataFastPathMinIndexReclaimBytes uint64 = 32 << 20
+)
+
+var compactStorageAutoMetadataFastPathThresholdFn atomic.Pointer[func() (minTotalBytes, minIndexReclaimBytes uint64)]
+
+func compactStorageAutoMetadataFastPathThresholds() (uint64, uint64) {
+	if fn := compactStorageAutoMetadataFastPathThresholdFn.Load(); fn != nil && *fn != nil {
+		return (*fn)()
+	}
+	return compactStorageAutoMetadataFastPathMinTotalBytes, compactStorageAutoMetadataFastPathMinIndexReclaimBytes
+}
+
+func compactStorageIndexReclaimBytes(pages uint64) uint64 {
+	const pageBytes = uint64(page.PageSize)
+	if pages > ^uint64(0)/pageBytes {
+		return ^uint64(0)
+	}
+	return pages * pageBytes
+}
+
+func compactStorageUsageTotalBytes(usage []CompactStorageUsage) uint64 {
+	var total uint64
+	for _, u := range usage {
+		if u.Name == "total" {
+			if u.Bytes > 0 {
+				return uint64(u.Bytes)
+			}
+			return 0
+		}
+		if u.Bytes > 0 {
+			total += uint64(u.Bytes)
+		}
+	}
+	return total
+}
+
+// tryCompactStorageMetadataFastPlan evaluates metadata-first compaction debt
+// for DryRun plans without walking index.db or reading/decrypting outer leaf
+// pages in leaf_vlog (O(1) in database page and payload size; caller supplies
+// O(segment_files) stat-based Before usage). It executes when opts.MetadataOnly
+// is requested, or automatically when opts.AllowStaleAuditSnapshot is enabled
+// and O(1) index metadata already proves actionable index vacuum debt on a
+// large database (>= 64 MiB total or >= 32 MiB index reclaimable).
+func (db *DB) tryCompactStorageMetadataFastPlan(ctx context.Context, opts CompactStorageOptions, before []CompactStorageUsage, owner *transactionowner.Owner) (CompactStorageStats, bool, error) {
+	var stats CompactStorageStats
+	if db == nil || !opts.DryRun || (!opts.MetadataOnly && !opts.AllowStaleAuditSnapshot) {
+		return stats, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, false, err
+	}
+
+	snap := db.AcquireSnapshot()
+	if snap == nil || snap.state == nil || snap.idx == nil {
+		if snap != nil {
+			_ = snap.Close()
+		}
+		return stats, false, ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+
+	report, reportOK := db.compactStorageIndexVacuumMetadataReport(snap)
+	var indexDebt CompactStorageDebt
+	if reportOK {
+		indexDebt = db.compactStorageIndexVacuumDebtFromReport(opts, report, db.compactStorageExpectedVacuumSlotCopies())
+	}
+	planPhase := db.compactStorageIndexVacuumPlanPhase(indexDebt, owner)
+	indexActionable := reportOK && indexDebt.IndexVacuumRequired && planPhase.Status == CompactStoragePhaseStatusPlanned
+	if !opts.MetadataOnly {
+		if !indexActionable {
+			return stats, false, nil
+		}
+		minTotal, minReclaim := compactStorageAutoMetadataFastPathThresholds()
+		if compactStorageUsageTotalBytes(before) < minTotal && compactStorageIndexReclaimBytes(indexDebt.IndexVacuumFreelistReclaimablePages) < minReclaim {
+			return stats, false, nil
+		}
+	}
+
+	stats.Mode = opts.Mode
+	stats.DryRun = true
+	stats.Before = before
+	stats.After = before
+	stats.Audit.MetadataFastPath = true
+
+	debt := indexDebt
+
+	// When AllowStaleAuditSnapshot auto-short-circuits because O(1) index
+	// metadata already proved actionable index-vacuum debt, skip per-segment
+	// warm-cache enrichment and zero-byte directory re-scans so the short-circuit
+	// stays strictly O(1) in both pages and segments. Explicit MetadataOnly
+	// plans still enrich from warm in-memory caches without reading disk pages.
+	if opts.MetadataOnly {
+		// Release snapshot leaf-generation pins before evaluating cached leaf GC
+		// so this read-only metadata plan does not self-classify eligible
+		// generations as retiring. No outer leaf pages are read on this path.
+		if len(snap.leafGenerationIDs) > 0 {
+			snap.releaseLeafGenerationPins()
+		}
+
+		basis := db.captureCompactStorageProtectedBasis(opts)
+		set := snap.state.ValueLogSet
+
+		if set != nil && db.valueLogRefTracker != nil {
+			if refs, ok := db.valueLogRefTracker.referencedSetGeneration(snap.state.CommitSeq, snap.idx.id); ok {
+				valueGC, err := db.compactStorageValueLogGCFromAudit(ctx, set, refs, basis.paths)
+				if err != nil {
+					return stats, false, err
+				}
+				stats.ValueLogGC = valueGC
+				debt.ValueLogGCSegments = valueGC.SegmentsEligible
+				debt.ValueLogGCBytes = valueGC.BytesEligible
+				debt.RemoteImmutableSkippedSegments += valueGC.RemoteImmutableSkippedSegments
+				debt.RemoteImmutableSkippedBytes += valueGC.RemoteImmutableSkippedBytes
+			}
+		}
+
+		if db.indexOuterLeavesInValueLog && snap.state.LeafGenerations != nil && snap.state.LeafGenerations.sourceManifest != nil {
+			if cacheKey, cacheable := leafGenerationLiveStatsKeyForState(snap.state); cacheable {
+				if len(basis.rootIDs) > 0 || len(basis.systemRootIDs) > 0 {
+					cacheKey.protectedRoots = leafGenerationProtectedRootsHash(basis.rootIDs, basis.systemRootIDs)
+				}
+				if liveScan, ok := db.loadCachedLeafGenerationLiveStats(cacheKey); ok {
+					metaInput := &compactStorageAuditInput{
+						db:                     db,
+						snap:                   snap,
+						manifest:               snap.state.LeafGenerations.sourceManifest,
+						protectedPaths:         basis.paths,
+						protectedRootIDs:       basis.rootIDs,
+						protectedSystemRootIDs: basis.systemRootIDs,
+						protectedBasis:         basis,
+					}
+					leafPackOpts := compactStorageLeafPackFromPlanOptions(opts, basis.rootIDs, basis.systemRootIDs)
+					leafPlanOpts := leafGenerationPackFromPlanPlanOptions(leafPackOpts)
+					// Never probe leaf_vlog frames for codec upgrades on the
+					// metadata-only path.
+					leafPlanOpts.repackCodecUpgradeToZSTD = false
+					leafPlan, err := db.compactStorageLeafGenerationPlanFromAudit(ctx, leafPlanOpts, metaInput, liveScan)
+					if err != nil {
+						return stats, false, err
+					}
+					stats.LeafGenerationPlan = leafPlan
+					leafPackGenerations, leafPackBytes, err := compactStorageLeafPackDebtFromPlan(leafPlan, leafPackOpts)
+					if err != nil {
+						return stats, false, err
+					}
+					debt.LeafPackGenerations = leafPackGenerations
+					debt.LeafPackBytes = leafPackBytes
+
+					leafGC, err := db.compactStorageLeafGenerationGCFromAudit(ctx, metaInput, liveScan)
+					if err != nil {
+						return stats, false, err
+					}
+					stats.LeafGenerationGC = leafGC
+					debt.LeafGCGenerations = leafGC.GenerationsEligible
+					debt.LeafGCBytes = leafGC.BytesEligible
+					debt.RemoteImmutableSkippedSegments += leafGC.RemoteImmutableSkippedGenerations
+					debt.RemoteImmutableSkippedBytes += leafGC.RemoteImmutableSkippedBytes
+					compactStorageApplyLeafGenerationIndexDebt(&debt, leafGC)
+				}
+			}
+		}
+
+		if !opts.DisableZeroByteValueLogCleanup {
+			currentPaths, currentIDs, err := db.currentValueLogProtectedRefs()
+			if err != nil {
+				return stats, false, err
+			}
+			allProtectedPaths := mergeUniqueNonEmptyPaths(basis.paths, currentPaths)
+			zeroBytes, err := zeroByteValueLogFilesFromUsage(before, allProtectedPaths, currentIDs)
+			if err != nil {
+				return stats, false, err
+			}
+			debt.ZeroByteValueLogFiles = zeroBytes
+		}
+	}
+
+	planPhase = db.compactStorageIndexVacuumPlanPhase(debt, owner)
+	stats.RemainingDebt = debt
+	stats.Phases = append(stats.Phases, planPhase)
+	// Metadata-only planning intentionally skips full B-tree span/collection
+	// walks, value-log rewrite live-byte scans, and leaf-generation codec
+	// probes (and may observe cold value-log/leaf caches). Keep completion
+	// flags conservatively false rather than treating unmeasured categories as
+	// proof that no debt remains.
+	stats.FullyCompacted = false
+	stats.PolicyFullyCompacted = false
+	stats.ByteMinimized = false
+	return stats, true, nil
 }
 
 func addCompactStorageAuditStats(dst *CompactStorageAuditStats, src CompactStorageAuditStats) {
@@ -639,6 +927,10 @@ func addCompactStorageAuditStats(dst *CompactStorageAuditStats, src CompactStora
 	dst.PointerProjections += src.PointerProjections
 	dst.GroupedRecordDedupeHits += src.GroupedRecordDedupeHits
 	dst.PhysicalBytesRead += src.PhysicalBytesRead
+	dst.OuterLeafReads += src.OuterLeafReads
+	if src.MetadataFastPath {
+		dst.MetadataFastPath = true
+	}
 	if src.LastStructuralReuseMissReason != "" {
 		dst.LastStructuralReuseMissReason = src.LastStructuralReuseMissReason
 	}

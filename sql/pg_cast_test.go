@@ -187,7 +187,11 @@ func TestPGArrayToStringOverloadTypesBeforeNull(t *testing.T) {
 		{name: "quoted delimiter", args: `NULL::int[], '42'`},
 		{name: "untyped null marker", args: `ARRAY[1,NULL,2], ',', NULL`, want: "1,2"},
 		{name: "nullable subquery array argument", args: `(SELECT NULL::int[]), ','`},
+		{name: "empty subquery array argument", args: `(SELECT NULL::int[] WHERE false), ','`},
 		{name: "nullable subquery array delimiter", args: `NULL::int[], (SELECT NULL::int[])`, state: "42883"},
+		{name: "nullable subquery scalar argument", args: `(SELECT NULL::int), ','`, state: "42883"},
+		{name: "empty subquery scalar marker", args: `NULL::int[], ',', (SELECT NULL::int WHERE false)`, state: "42883"},
+		{name: "nullable subquery text delimiter", args: `NULL::int[], (SELECT NULL::text)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, source := range []string{

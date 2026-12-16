@@ -3509,6 +3509,9 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 			if err != nil {
 				return nil, err
 			}
+			if n.Name == "ARRAY_TO_STRING" {
+				ra = retainArrayToStringSubqueryType(a, ra)
+			}
 			args[i] = ra
 			if ra != a {
 				changed = true

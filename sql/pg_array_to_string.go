@@ -15,6 +15,24 @@ type arrayToStringCastExpr struct{ CastExpr }
 
 type arrayToStringColumnLookup func(*IdentExpr) (typ string, isArray bool)
 
+// A scalar subquery materializes an empty result or NULL as a NULL literal.
+// Preserve a directly declared type for overload resolution, without
+// evaluating the projection again or changing general result metadata.
+func retainArrayToStringSubqueryType(original, materialized Expr) Expr {
+	sub, ok := original.(*SubqueryExpr)
+	if !ok || sub.Query.setOp != nil || sub.Query.recursive != nil || len(sub.Query.Select) != 1 {
+		return materialized
+	}
+	null, ok := materialized.(*LiteralExpr)
+	if !ok || null.AsPGArray || !null.Val.IsNullOrMissing() {
+		return materialized
+	}
+	if cast, ok := sub.Query.Select[0].Expr.(*CastExpr); ok {
+		return &CastExpr{Expr: null, TargetType: cast.TargetType}
+	}
+	return materialized
+}
+
 func prepareArrayToStringOperand(e Expr, lookup arrayToStringColumnLookup) (Expr, error) {
 	switch x := e.(type) {
 	case *ArrayExpr:

@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"golang.org/x/sys/cpu"
+
 	batchpkg "treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
@@ -592,9 +594,12 @@ type AppendOnly struct {
 	lastIdx     int
 	lastKey     []byte
 
-	iteratorLeaseMu   sync.Mutex
-	iteratorLeaseCond *sync.Cond
-	iteratorLeases    int
+	_                    cpu.CacheLinePad
+	iteratorLeases       atomic.Int64
+	iteratorLeaseWaiters atomic.Int32
+	_                    cpu.CacheLinePad
+	iteratorLeaseMu      sync.Mutex
+	iteratorLeaseCond    *sync.Cond
 }
 
 type AppendOnlyEntryPoolStats struct {
@@ -3900,33 +3905,32 @@ func (m *AppendOnly) buildOrderedKey64Locked() {
 }
 
 func (m *AppendOnly) acquireIteratorLeaseLocked() {
+	m.iteratorLeases.Add(1)
+}
+
+func (m *AppendOnly) releaseIteratorLease() {
+	if m.iteratorLeases.Add(-1) == 0 && m.iteratorLeaseWaiters.Load() > 0 {
+		m.iteratorLeaseMu.Lock()
+		if m.iteratorLeases.Load() == 0 && m.iteratorLeaseCond != nil {
+			m.iteratorLeaseCond.Broadcast()
+		}
+		m.iteratorLeaseMu.Unlock()
+	}
+}
+
+func (m *AppendOnly) waitIteratorLeasesLocked() {
+	if m.iteratorLeases.Load() == 0 {
+		return
+	}
 	m.iteratorLeaseMu.Lock()
 	if m.iteratorLeaseCond == nil {
 		m.iteratorLeaseCond = sync.NewCond(&m.iteratorLeaseMu)
 	}
-	m.iteratorLeases++
-	m.iteratorLeaseMu.Unlock()
-}
-
-func (m *AppendOnly) releaseIteratorLease() {
-	m.iteratorLeaseMu.Lock()
-	if m.iteratorLeases > 0 {
-		m.iteratorLeases--
-		if m.iteratorLeases == 0 && m.iteratorLeaseCond != nil {
-			m.iteratorLeaseCond.Broadcast()
-		}
-	}
-	m.iteratorLeaseMu.Unlock()
-}
-
-func (m *AppendOnly) waitIteratorLeasesLocked() {
-	m.iteratorLeaseMu.Lock()
-	for m.iteratorLeases > 0 {
-		if m.iteratorLeaseCond == nil {
-			m.iteratorLeaseCond = sync.NewCond(&m.iteratorLeaseMu)
-		}
+	m.iteratorLeaseWaiters.Add(1)
+	for m.iteratorLeases.Load() > 0 {
 		m.iteratorLeaseCond.Wait()
 	}
+	m.iteratorLeaseWaiters.Add(-1)
 	m.iteratorLeaseMu.Unlock()
 }
 

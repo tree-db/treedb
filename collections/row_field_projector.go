@@ -14,10 +14,10 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/jsonsimd"
 	"treedb.dev/internal/memtable"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // ProjectedScalarKind classifies a scalar value extracted by RowFieldProjector.
@@ -1797,57 +1797,21 @@ func (p *RowFieldProjector) scanBSONObject(doc []byte, node *projectorPathNode, 
 		if child == nil {
 			continue
 		}
+		var sc ProjectedScalar
 		switch bson.Type(elemType) {
-		case bson.TypeEmbeddedDocument:
-			for _, slot := range child.slotIndices {
-				if out[slot].Kind == ProjectedScalarMissing {
-					remaining--
-				}
-				out[slot] = ProjectedScalar{Kind: ProjectedScalarOther}
-			}
-			if len(child.children) > 0 {
-				if err := p.scanBSONObject(val, child, out); err != nil {
-					return err
-				}
-				remaining -= child.totalSlots - len(child.slotIndices)
-			}
 		case bson.TypeString:
 			if len(val) < 5 || val[len(val)-1] != 0 {
 				return errors.New("collections: malformed BSON string")
 			}
-			sc := ProjectedScalar{Kind: ProjectedScalarString, Bytes: val[4 : len(val)-1]}
-			for _, slot := range child.slotIndices {
-				if out[slot].Kind == ProjectedScalarMissing {
-					remaining--
-				}
-				out[slot] = sc
-			}
+			sc = ProjectedScalar{Kind: ProjectedScalarString, Bytes: val[4 : len(val)-1]}
 		case bson.TypeInt32:
-			sc := ProjectedScalar{Kind: ProjectedScalarInt64, Int64: int64(int32(binary.LittleEndian.Uint32(val)))}
-			for _, slot := range child.slotIndices {
-				if out[slot].Kind == ProjectedScalarMissing {
-					remaining--
-				}
-				out[slot] = sc
-			}
+			sc = ProjectedScalar{Kind: ProjectedScalarInt64, Int64: int64(int32(binary.LittleEndian.Uint32(val)))}
 		case bson.TypeInt64:
-			sc := ProjectedScalar{Kind: ProjectedScalarInt64, Int64: int64(binary.LittleEndian.Uint64(val))}
-			for _, slot := range child.slotIndices {
-				if out[slot].Kind == ProjectedScalarMissing {
-					remaining--
-				}
-				out[slot] = sc
-			}
+			sc = ProjectedScalar{Kind: ProjectedScalarInt64, Int64: int64(binary.LittleEndian.Uint64(val))}
 		case bson.TypeDouble:
-			sc := ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: math.Float64frombits(binary.LittleEndian.Uint64(val))}
-			for _, slot := range child.slotIndices {
-				if out[slot].Kind == ProjectedScalarMissing {
-					remaining--
-				}
-				out[slot] = sc
-			}
+			sc = ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: math.Float64frombits(binary.LittleEndian.Uint64(val))}
 		case bson.TypeDecimal128:
-			sc := ProjectedScalar{Kind: ProjectedScalarOther}
+			sc = ProjectedScalar{Kind: ProjectedScalarOther}
 			if len(val) == 16 {
 				l := binary.LittleEndian.Uint64(val[:8])
 				h := binary.LittleEndian.Uint64(val[8:16])
@@ -1856,36 +1820,29 @@ func (p *RowFieldProjector) scanBSONObject(doc []byte, node *projectorPathNode, 
 					sc = ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: u}
 				}
 			}
-			for _, slot := range child.slotIndices {
-				if out[slot].Kind == ProjectedScalarMissing {
-					remaining--
-				}
-				out[slot] = sc
-			}
 		case bson.TypeBoolean:
-			sc := ProjectedScalar{Kind: ProjectedScalarBool, Bool: val[0] != 0}
-			for _, slot := range child.slotIndices {
-				if out[slot].Kind == ProjectedScalarMissing {
-					remaining--
-				}
-				out[slot] = sc
-			}
+			sc = ProjectedScalar{Kind: ProjectedScalarBool, Bool: val[0] != 0}
 		case bson.TypeNull:
-			sc := ProjectedScalar{Kind: ProjectedScalarNull}
-			for _, slot := range child.slotIndices {
-				if out[slot].Kind == ProjectedScalarMissing {
-					remaining--
-				}
-				out[slot] = sc
-			}
+			sc = ProjectedScalar{Kind: ProjectedScalarNull}
 		default:
-			sc := ProjectedScalar{Kind: ProjectedScalarOther}
-			for _, slot := range child.slotIndices {
-				if out[slot].Kind == ProjectedScalarMissing {
-					remaining--
-				}
-				out[slot] = sc
+			sc = ProjectedScalar{Kind: ProjectedScalarOther}
+		}
+
+		// Top-level leaves agree with BSON lookup and secondary index extraction.
+		// Keep the existing overwrite behavior for nested paths and mixed parents.
+		for _, slot := range child.slotIndices {
+			if out[slot].Kind == ProjectedScalarMissing {
+				remaining--
+			} else if node == p.root && len(child.children) == 0 {
+				continue
 			}
+			out[slot] = sc
+		}
+		if bson.Type(elemType) == bson.TypeEmbeddedDocument && len(child.children) > 0 {
+			if err := p.scanBSONObject(val, child, out); err != nil {
+				return err
+			}
+			remaining -= child.totalSlots - len(child.slotIndices)
 		}
 	}
 	return nil

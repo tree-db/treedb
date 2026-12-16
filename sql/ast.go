@@ -175,12 +175,15 @@ type TableFunc struct {
 // TableRef identifies a collection, CTE, view, derived subquery, or table-valued
 // function in a FROM clause.
 type TableRef struct {
-	Name          string
-	Subquery      *SelectStmt
-	TableFunc     *TableFunc
-	Alias         string
-	ColumnAliases []string
-	Lateral       bool // LATERAL keyword preceded this source
+	// A quoted dot belongs to an identifier, even when the collection key is flattened.
+	quotedRelation string
+	quotedSchema   string
+	Name           string
+	Subquery       *SelectStmt
+	TableFunc      *TableFunc
+	Alias          string
+	ColumnAliases  []string
+	Lateral        bool // LATERAL keyword preceded this source
 }
 
 // UnnestClause represents [CROSS JOIN | ,] UNNEST(path) [AS alias].

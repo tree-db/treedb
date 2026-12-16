@@ -2,6 +2,8 @@ package sql
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"sort"
@@ -138,7 +140,7 @@ func catalogNamespaceOID(schema string) int64 {
 	}
 }
 
-func collectCatalogUserSchemas(cols []*collections.Collection, views []string) []string {
+func collectCatalogUserSchemas(cols []collections.CollectionMeta, views []catalogView) []string {
 	seen := map[string]struct{}{
 		"pg_catalog":         {},
 		"public":             {},
@@ -157,9 +159,10 @@ func collectCatalogUserSchemas(cols []*collections.Collection, views []string) [
 		extra = append(extra, schema)
 	}
 	for _, col := range cols {
-		add(col.Name())
+		add(col.Name)
 	}
-	for _, vn := range views {
+	for _, v := range views {
+		vn := v.name
 		add(vn)
 	}
 	sort.Strings(extra)
@@ -176,7 +179,7 @@ type catalogOIDAllocator struct {
 	used map[int64]struct{}
 }
 
-func buildCatalogOIDAllocator(cols []*collections.Collection, views []string) *catalogOIDAllocator {
+func buildCatalogOIDAllocator(cols []collections.CollectionMeta, views []catalogView) *catalogOIDAllocator {
 	a := &catalogOIDAllocator{
 		oids: make(map[catalogOIDKey]int64),
 		used: map[int64]struct{}{
@@ -184,6 +187,23 @@ func buildCatalogOIDAllocator(cols []*collections.Collection, views []string) *c
 			pgNamespacePublicOID:  {},
 			pgNamespaceInfoOID:    {},
 		},
+	}
+	// Reserve stored identities before assigning any name-derived OIDs.
+	for _, v := range views {
+		if v.oid != 0 {
+			oid := v.oid
+			for {
+				if _, taken := a.used[oid]; !taken {
+					break
+				}
+				oid++
+				if oid > 0x7fffffff {
+					oid = 0x50000000
+				}
+			}
+			a.oids[catalogOIDKey{kind: "view", name: v.name}] = oid
+			a.used[oid] = struct{}{}
+		}
 	}
 	assign := func(kind, name string) {
 		k := catalogOIDKey{kind: kind, name: name}
@@ -206,8 +226,7 @@ func buildCatalogOIDAllocator(cols []*collections.Collection, views []string) *c
 	for _, schema := range collectCatalogUserSchemas(cols, views) {
 		assign("namespace", schema)
 	}
-	for _, col := range cols {
-		meta := col.Meta()
+	for _, meta := range cols {
 		assign("table", meta.Name)
 		if meta.Options.RowSchema != nil {
 			for _, sc := range meta.Options.RowSchema.Columns {
@@ -232,8 +251,11 @@ func buildCatalogOIDAllocator(cols []*collections.Collection, views []string) *c
 			assign("index", meta.Name+"."+iname)
 		}
 	}
-	for _, vn := range views {
-		assign("view", vn)
+	for _, v := range views {
+		vn := v.name
+		if v.oid == 0 {
+			assign("view", vn)
+		}
 	}
 	return a
 }
@@ -371,7 +393,15 @@ func buildPGTypeTable() *memTable {
 	return tbl
 }
 
-func listCatalogUserCollections(ctx context.Context, mgr *collections.CollectionManager) ([]*collections.Collection, []string, error) {
+type catalogView struct {
+	name string
+	oid  int64
+}
+
+// Build pg_class, pg_attribute, information_schema and the OID mapping
+// from the same staged schema. Opening a handle here would lose tables
+// which exist only in the current transaction.
+func listCatalogUserCollections(ctx context.Context, mgr *collections.CollectionManager) ([]collections.CollectionMeta, []catalogView, error) {
 	if mgr == nil {
 		return nil, nil, nil
 	}
@@ -379,44 +409,80 @@ func listCatalogUserCollections(ctx context.Context, mgr *collections.Collection
 	if err != nil {
 		return nil, nil, err
 	}
-	names := make([]string, 0, len(metas))
+	var staged map[string]collections.TxnStagedDDLState
+	if tx := viewTx(ctx, mgr); tx != nil {
+		for _, st := range tx.StagedDDLCollections() {
+			if staged == nil {
+				staged = make(map[string]collections.TxnStagedDDLState)
+			}
+			staged[st.Name] = st
+		}
+	}
+	cols := make([]collections.CollectionMeta, 0, len(metas)+len(staged))
 	for _, m := range metas {
-		if isReservedInternalCollection(m.Name) || strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
+		if _, changed := staged[m.Name]; changed || isReservedInternalCollection(m.Name) || strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
 			continue
 		}
-		names = append(names, m.Name)
+		cols = append(cols, m)
 	}
-	sort.Strings(names)
-	cols := make([]*collections.Collection, 0, len(names))
-	for _, n := range names {
-		col, err := mgr.OpenCollection(n)
-		if err != nil {
-			continue
+	for _, st := range staged {
+		if !st.StagedDropped && !isReservedInternalCollection(st.Name) && !strings.HasPrefix(st.Name, "__treedb_sql_alter_") {
+			cols = append(cols, st.Meta)
 		}
-		cols = append(cols, col)
 	}
+	sort.Slice(cols, func(i, j int) bool { return cols[i].Name < cols[j].Name })
 	views, err := listCatalogViewNames(ctx, mgr)
 	if err != nil {
-		return cols, nil, nil
+		return nil, nil, err
 	}
 	return cols, views, nil
 }
 
-func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManager) ([]string, error) {
+func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManager) ([]catalogView, error) {
 	if mgr == nil {
 		return nil, nil
 	}
+	if tx := viewTx(ctx, mgr); tx != nil {
+		var names []catalogView
+		_, err := tx.Scan(reservedViewsCollection, int(^uint(0)>>1), func(rec collections.DocumentRecord) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			var v struct {
+				OID int64 `json:"oid"`
+			}
+			if err := json.Unmarshal(rec.Document, &v); err != nil {
+				return false, err
+			}
+			names = append(names, catalogView{name: string(rec.ID), oid: v.OID})
+			return true, nil
+		})
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, nil
+		}
+		sort.Slice(names, func(i, j int) bool { return names[i].name < names[j].name })
+		return names, err
+	}
 	vcol, err := mgr.OpenCollection(reservedViewsCollection)
-	if err != nil {
+	if errors.Is(err, collections.ErrCollectionNotFound) {
 		return nil, nil
 	}
-	var names []string
+	if err != nil {
+		return nil, err
+	}
+	var names []catalogView
 	opts := collections.PrimaryKeyRangeScanOptions{}
 	for {
 		var lastID []byte
 		truncated, err := vcol.ScanBorrowedDocumentsRangeFuncContext(ctx, opts, 10000, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 			if len(rec.ID) > 0 {
-				names = append(names, string(rec.ID))
+				var v struct {
+					OID int64 `json:"oid"`
+				}
+				if err := json.Unmarshal(rec.Document, &v); err != nil {
+					return false, err
+				}
+				names = append(names, catalogView{name: string(rec.ID), oid: v.OID})
 				lastID = append(lastID[:0], rec.ID...)
 			}
 			return true, nil
@@ -431,7 +497,7 @@ func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManage
 		opts.StartInclusive = false
 		opts.HasStart = true
 	}
-	sort.Strings(names)
+	sort.Slice(names, func(i, j int) bool { return names[i].name < names[j].name })
 	return names, nil
 }
 
@@ -474,6 +540,14 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 		out := make([]catalogColumnInfo, 0, len(meta.Options.RowSchema.Columns))
 		for _, sc := range meta.Options.RowSchema.Columns {
 			oid, typlen, dataType, udtName := rowColDefToCatalogMeta(sc)
+			if sc.Type == collections.RowColInt64 {
+				switch rowDeclaredSQLType(sc) {
+				case "SMALLINT":
+					oid, typlen, dataType, udtName = 21, 2, "smallint", "int2"
+				case "INTEGER":
+					oid, typlen, dataType, udtName = 23, 4, "integer", "int4"
+				}
+			}
 			out = append(out, catalogColumnInfo{
 				name:     sc.Name,
 				oid:      oid,
@@ -621,11 +695,14 @@ func catalogColumnsForRelation(ec *extendedExecCtx, relName string, useExtendedS
 		return nil, nil
 	}
 	if ec != nil && ec.mgr != nil {
-		if col, err := ec.mgr.OpenCollection(relName); err == nil {
-			meta := col.Meta()
+		if meta, err := viewSourceMeta(ec.ctx, ec.mgr, relName); err == nil {
 			hasExplicitSchema := (meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0) ||
 				meta.Options.DeclaredColumns != nil
 			if !hasExplicitSchema && useExtendedSchemaless {
+				col, openErr := ec.mgr.OpenCollection(relName)
+				if openErr != nil {
+					return nil, openErr
+				}
 				tbl, lErr := ec.loadCollectionToMemTable(col, col.Name(), "")
 				if lErr != nil {
 					return nil, lErr
@@ -663,6 +740,8 @@ func catalogColumnsForRelation(ec *extendedExecCtx, relName string, useExtendedS
 				return out, nil
 			}
 			return cols, nil
+		} else if !errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, err
 		}
 		cols, vErr := catalogColumnsForView(ec, relName, visitedViews)
 		if vErr != nil {
@@ -1104,8 +1183,7 @@ func buildPGClassTable(ec *extendedExecCtx) (*memTable, error) {
 		return nil, err
 	}
 	oids := buildCatalogOIDAllocator(cols, views)
-	for _, col := range cols {
-		meta := col.Meta()
+	for _, meta := range cols {
 		schema, relName := splitCatalogRelationName(meta.Name)
 		nsOID := oids.get("namespace", schema)
 		catCols := catalogColumnsForMeta(meta)
@@ -1183,7 +1261,8 @@ func buildPGClassTable(ec *extendedExecCtx) (*memTable, error) {
 			})
 		}
 	}
-	for _, vn := range views {
+	for _, v := range views {
+		vn := v.name
 		schema, relName := splitCatalogRelationName(vn)
 		vCols, err := catalogColumnsForView(ec, vn, nil)
 		if err != nil {
@@ -1214,8 +1293,7 @@ func buildPGAttributeTable(ec *extendedExecCtx) (*memTable, error) {
 		return nil, err
 	}
 	oids := buildCatalogOIDAllocator(cols, views)
-	for _, col := range cols {
-		meta := col.Meta()
+	for _, meta := range cols {
 		relOID := oids.get("table", meta.Name)
 		for i, cc := range catalogColumnsForMeta(meta) {
 			tbl.rows = append(tbl.rows, []query.Value{
@@ -1230,7 +1308,8 @@ func buildPGAttributeTable(ec *extendedExecCtx) (*memTable, error) {
 			})
 		}
 	}
-	for _, vn := range views {
+	for _, v := range views {
+		vn := v.name
 		relOID := oids.get("view", vn)
 		vCols, err := catalogColumnsForView(ec, vn, nil)
 		if err != nil {
@@ -1261,8 +1340,7 @@ func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) 
 		return nil, err
 	}
 	oids := buildCatalogOIDAllocator(cols, views)
-	for _, col := range cols {
-		meta := col.Meta()
+	for _, meta := range cols {
 		relOID := oids.get("table", meta.Name)
 		if meta.Options.RowSchema != nil {
 			for _, sc := range meta.Options.RowSchema.Columns {
@@ -1320,7 +1398,7 @@ func buildInfoSchemaTables(ctx context.Context, mgr *collections.CollectionManag
 		return nil, err
 	}
 	for _, col := range cols {
-		schema, relName := splitCatalogRelationName(col.Name())
+		schema, relName := splitCatalogRelationName(col.Name)
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.StringValue(dbName),
 			query.StringValue(schema),
@@ -1328,7 +1406,8 @@ func buildInfoSchemaTables(ctx context.Context, mgr *collections.CollectionManag
 			query.StringValue("BASE TABLE"),
 		})
 	}
-	for _, vn := range views {
+	for _, v := range views {
+		vn := v.name
 		schema, relName := splitCatalogRelationName(vn)
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.StringValue(dbName),
@@ -1349,8 +1428,7 @@ func buildInfoSchemaColumns(ec *extendedExecCtx, dbName string) (*memTable, erro
 	if err != nil {
 		return nil, err
 	}
-	for _, col := range cols {
-		meta := col.Meta()
+	for _, meta := range cols {
 		schema, relName := splitCatalogRelationName(meta.Name)
 		for i, cc := range catalogColumnsForMeta(meta) {
 			nullable := "YES"
@@ -1370,7 +1448,8 @@ func buildInfoSchemaColumns(ec *extendedExecCtx, dbName string) (*memTable, erro
 			})
 		}
 	}
-	for _, vn := range views {
+	for _, v := range views {
+		vn := v.name
 		schema, relName := splitCatalogRelationName(vn)
 		vCols, err := catalogColumnsForView(ec, vn, nil)
 		if err != nil {

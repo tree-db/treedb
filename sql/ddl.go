@@ -1002,7 +1002,8 @@ func buildCreateTableMetaWithTxAndCatalog(
 					PrimaryKey:       col.PrimaryKey,
 					AutoIncrement:    col.AutoIncrement,
 					ArrayElementType: mappedCols[i].arrayElemType,
-					GeneratedExpr:    col.GeneratedExpr,
+
+					GeneratedExpr: col.GeneratedExpr,
 				}
 			}
 			return &collections.RowSchema{
@@ -1615,10 +1616,11 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if err != nil {
 				return nil, err
 			}
+			declaredType := rowDeclaredSQLType(rc)
 			if rc.ArrayElementType != "" {
 				typeName = rc.ArrayElementType + "[]"
-			} else if rc.DeclaredType != "" {
-				typeName, _, _ = strings.Cut(rc.DeclaredType, "(")
+			} else if declaredType != "" {
+				typeName, _, _ = strings.Cut(declaredType, "(")
 			}
 			var genExpr string
 			if lc.IncludeGenerated && rc.GeneratedExpr != "" {
@@ -1627,7 +1629,7 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			cols = append(cols, ColumnDef{
 				Name:          rc.Name,
 				TypeName:      typeName,
-				declaredType:  rc.DeclaredType,
+				declaredType:  declaredType,
 				foldName:      rc.FoldName,
 				VectorDims:    vecDims[rc.Name],
 				Nullable:      rc.Nullable,
@@ -1783,6 +1785,22 @@ func declaredRowColumnType(typeName, declaredType string) string {
 		return "JSON"
 	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR":
 		return t
+	}
+	return ""
+}
+
+// rowDeclaredSQLType reads the SQL declaration, including the earlier integer width metadata.
+func rowDeclaredSQLType(col collections.RowColumnDef) string {
+	if col.DeclaredType != "" {
+		return col.DeclaredType
+	}
+	if col.Type == collections.RowColInt64 {
+		switch col.SQLIntegerBits {
+		case 16:
+			return "SMALLINT"
+		case 32:
+			return "INTEGER"
+		}
 	}
 	return ""
 }
@@ -2692,7 +2710,7 @@ func validateExprStatic(ctx context.Context, mgr *collections.CollectionManager,
 		for i := range dummyArgs {
 			dummyArgs[i] = query.Field("_dummy")
 		}
-		if _, ok, err := lowerPGCatalogFunc(n.Name, dummyArgs, nil); ok {
+		if _, ok, err := lowerPGCatalogFunc(n, dummyArgs, nil, ctx); ok {
 			return err
 		}
 		_, err := query.CompileExpr(query.Call(n.Name, dummyArgs...), func(string) int { return 0 }, nil)
@@ -4882,7 +4900,8 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
-		GeneratedExpr:    colDef.GeneratedExpr,
+
+		GeneratedExpr: colDef.GeneratedExpr,
 	}
 	var domainBackfillRV collections.RowValue
 	hasDomainBackfill := false
@@ -5298,9 +5317,12 @@ func queryValueToRowValue(v query.Value, typ collections.RowColumnType) (collect
 }
 
 type persistedViewRecord struct {
-	Name       string   `json:"name"`
-	SQL        string   `json:"sql"`
-	SearchPath []string `json:"search_path,omitempty"`
+	BoundSource string   `json:"bound_source,omitempty"`
+	OID         int64    `json:"oid,omitempty"`
+	StarColumns []string `json:"star_columns,omitempty"`
+	Name        string   `json:"name"`
+	SQL         string   `json:"sql"`
+	SearchPath  []string `json:"search_path,omitempty"`
 }
 
 func openOrCreateViewsCollection(mgr *collections.CollectionManager) (*collections.Collection, error) {
@@ -5329,37 +5351,42 @@ func lookupView(ctx context.Context, mgr *collections.CollectionManager, name st
 }
 
 func lookupViewWithSearchPath(ctx context.Context, mgr *collections.CollectionManager, name string) (string, []string, bool, error) {
+	rec, ok, err := loadViewRecord(ctx, mgr, name)
+	return rec.SQL, rec.SearchPath, ok, err
+}
+
+func loadViewRecord(ctx context.Context, mgr *collections.CollectionManager, name string) (persistedViewRecord, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return "", nil, false, err
+		return persistedViewRecord{}, false, err
 	}
 	if mgr == nil || name == "" || name == reservedViewsCollection {
-		return "", nil, false, nil
+		return persistedViewRecord{}, false, nil
 	}
-	col, err := mgr.OpenCollection(reservedViewsCollection)
+	raw, err := readViewRecord(ctx, mgr, name)
 	if err != nil {
-		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return "", nil, false, nil
-		}
-		return "", nil, false, err
-	}
-	raw, err := col.Get([]byte(name))
-	if err != nil {
-		return "", nil, false, err
+		return persistedViewRecord{}, false, err
 	}
 	if len(raw) == 0 {
-		return "", nil, false, nil
+		return persistedViewRecord{}, false, nil
 	}
 	var rec persistedViewRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return "", nil, false, fmt.Errorf("treedb/sql: corrupt view metadata for %q: %w", name, err)
+		return persistedViewRecord{}, false, fmt.Errorf("treedb/sql: corrupt view metadata for %q: %w", name, err)
 	}
-	return rec.SQL, rec.SearchPath, true, nil
+	return rec, true, nil
 }
 
 // LookupViewSelect looks up a persisted SQL view by name and returns its parsed
 // SELECT statement if present.
 func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, name string) (*SelectStmt, bool, error) {
-	viewSQL, viewSearchPath, ok, err := lookupViewWithSearchPath(ctx, mgr, name)
+	return lookupBoundView(ctx, mgr, name, false)
+}
+
+// The extended executor and its catalog expose an implicit _id for a
+// declared table star. Only declared columns belong in pg_get_viewdef.
+func lookupBoundView(ctx context.Context, mgr *collections.CollectionManager, name string, definitionOnly bool) (*SelectStmt, bool, error) {
+	rec, ok, err := loadViewRecord(ctx, mgr, name)
+	viewSQL, viewSearchPath := rec.SQL, rec.SearchPath
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -5369,7 +5396,7 @@ func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, n
 	}
 	sel, ok := parsed.(*SelectStmt)
 	if !ok {
-		return nil, false, nil
+		return nil, false, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
 	}
 	if len(viewSearchPath) > 0 {
 		resolved, rerr := resolveSelectWithSearchPath(ctx, mgr, viewSearchPath, sel)
@@ -5377,6 +5404,33 @@ func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, n
 			return nil, false, rerr
 		}
 		sel = resolved
+	}
+	if rec.BoundSource != "" {
+		bound := *sel
+		bound.From.Name = rec.BoundSource
+		sel = &bound
+	}
+	if err := validateViewStars(sel); err != nil {
+		return nil, false, err
+	}
+	if len(rec.StarColumns) > 0 {
+		var items []SelectItem
+		for _, it := range sel.Select {
+			if !it.Star {
+				items = append(items, it)
+				continue
+			}
+			if !definitionOnly && !slices.Contains(rec.StarColumns, "_id") {
+				items = append(items, SelectItem{Expr: &IdentExpr{Parts: []string{"_id"}}})
+			}
+			for _, col := range rec.StarColumns {
+				items = append(items, SelectItem{Expr: &IdentExpr{Parts: []string{col}}})
+			}
+		}
+		// Parsed ASTs are shared across connections and catalogs.
+		expanded := *sel
+		expanded.Select = items
+		sel = &expanded
 	}
 	return sel, true, nil
 }
@@ -5422,11 +5476,7 @@ func ExecCreateView(ctx context.Context, mgr *collections.CollectionManager, stm
 	if len(existing) > 0 && !stmt.OrReplace {
 		return fmt.Errorf("treedb/sql: view %q already exists", stmt.Name)
 	}
-	payload, err := json.Marshal(persistedViewRecord{
-		Name:       stmt.Name,
-		SQL:        stmt.QuerySQL,
-		SearchPath: stmt.SearchPath,
-	})
+	payload, err := encodeViewRecord(ctx, mgr, stmt, existing)
 	if err != nil {
 		return err
 	}
@@ -5860,6 +5910,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 				return fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", c.def.Name, act.TypeName)
 			}
 			c.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
+			c.def.SQLIntegerBits = 0
 			if mc.rowType != c.def.Type || act.Using != nil {
 				c.retyped = true
 				c.def.Type = mc.rowType

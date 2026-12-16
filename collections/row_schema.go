@@ -36,6 +36,8 @@ type RowColumnDef struct {
 	Type RowColumnType `json:"type"`
 	// DeclaredType preserves SQL types that share a row storage type.
 	DeclaredType string `json:"declared_type,omitempty"`
+	// SQLIntegerBits reads integer width written by earlier catalog metadata.
+	SQLIntegerBits uint8 `json:"sql_integer_bits,omitempty"`
 	// FoldName marks unquoted SQL names with a distinct lowercase spelling.
 	FoldName         bool   `json:"fold_name,omitempty"`
 	Nullable         bool   `json:"nullable,omitempty"`

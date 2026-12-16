@@ -296,7 +296,7 @@ func listRegisteredSchemas(mgr *collections.CollectionManager) ([]persistedSchem
 	return out, nil
 }
 
-func mergeCatalogUserSchemas(mgr *collections.CollectionManager, cols []*collections.Collection, views []string) ([]string, map[string]string, error) {
+func mergeCatalogUserSchemas(mgr *collections.CollectionManager, cols []collections.CollectionMeta, views []catalogView) ([]string, map[string]string, error) {
 	regSchemas, err := listRegisteredSchemas(mgr)
 	if err != nil {
 		return nil, nil, err
@@ -382,8 +382,8 @@ func collectSchemaObjects(ctx context.Context, mgr *collections.CollectionManage
 		return objs, err
 	}
 	for _, v := range views {
-		if strings.HasPrefix(v, prefix) {
-			objs.views = append(objs.views, v)
+		if strings.HasPrefix(v.name, prefix) {
+			objs.views = append(objs.views, v.name)
 		}
 	}
 	if tcol, err := mgr.OpenCollection(reservedTypesCollection); err == nil {
@@ -800,6 +800,7 @@ func resolveExistingRelation(ctx context.Context, mgr *collections.CollectionMan
 	if name == "" || strings.Contains(name, ".") || normalizeVirtualCatalogName(name) != "" || isReservedInternalCollection(name) {
 		return name, true
 	}
+	tx := viewTx(ctx, mgr)
 	for _, raw := range searchPath {
 		s := expandSearchPathEntry(raw)
 		if s == "" || s == "pg_catalog" {
@@ -809,7 +810,11 @@ func resolveExistingRelation(ctx context.Context, mgr *collections.CollectionMan
 		if s != "public" {
 			cand = s + "." + name
 		}
-		if _, err := mgr.OpenCollection(cand); err == nil {
+		if tx != nil {
+			if ok, err := tx.CollectionExistsInTx(cand); err == nil && ok {
+				return cand, true
+			}
+		} else if _, err := mgr.OpenCollection(cand); err == nil {
 			return cand, true
 		}
 		if _, isView, err := lookupView(ctx, mgr, cand); err == nil && isView {
@@ -1365,7 +1370,7 @@ func (r *searchPathResolver) resolveSelect(sel *SelectStmt, outerCTEs map[string
 
 func (r *searchPathResolver) resolveTableRef(ref TableRef, ctes map[string]bool) (TableRef, bool) {
 	ch := false
-	if ref.Name != "" && !ctes[strings.ToLower(ref.Name)] {
+	if ref.Name != "" && ref.quotedSchema == "" && !ctes[strings.ToLower(ref.Name)] {
 		if n := r.rel(ref.Name); n != ref.Name {
 			ref.Name, ch = n, true
 		}

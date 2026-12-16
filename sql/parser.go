@@ -847,11 +847,19 @@ func (p *parser) parseTableShorthand() (*SelectStmt, error) {
 // name to match PostgreSQL default search_path = public; other schemas are
 // preserved as "schema.name".
 func (p *parser) parseTableName() (string, error) {
+	return p.parseTableNameInto(nil)
+}
+
+func (p *parser) parseTableNameInto(ref *TableRef) (string, error) {
 	first, err := p.expectIdent()
 	if err != nil {
 		return "", err
 	}
 	if p.cur.Kind != TokDot {
+		if ref != nil && strings.Contains(first, ".") {
+			ref.quotedRelation = first
+			ref.quotedSchema = "public"
+		}
 		return first, nil
 	}
 	p.advance() // consume "."
@@ -861,6 +869,10 @@ func (p *parser) parseTableName() (string, error) {
 	}
 	if first == "" || second == "" {
 		return "", fmt.Errorf("%w: schema-qualified table name cannot have empty parts", ErrSyntax)
+	}
+	// Retain explicit qualification even when public flattens to a bare key.
+	if ref != nil {
+		ref.quotedSchema, ref.quotedRelation = first, second
 	}
 	if strings.EqualFold(first, "public") {
 		return second, nil
@@ -1183,7 +1195,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			stmt.From.Subquery = sub
 			stmt.HasExtended = true
 		} else {
-			tableName, err := p.parseTableName()
+			tableName, err := p.parseTableNameInto(&stmt.From)
 			if err != nil {
 				return nil, err
 			}
@@ -1237,6 +1249,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		}
 		if stmt.From.Alias == "" && strings.Contains(stmt.From.Name, ".") {
 			stmt.From.Alias = bareTableQualifier(stmt.From.Name)
+			if stmt.From.quotedRelation != "" {
+				stmt.From.Alias = stmt.From.quotedRelation
+			}
 		}
 
 		// Optional UNNEST and/or JOIN clauses.

@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -21,8 +22,10 @@ const (
 )
 
 const (
-	textSearchDefaultMinCandidateLimit = 1024
-	textSearchDefaultMaxPostingsScan   = 1 << 20
+	textSearchDefaultMinCandidateLimit  = 1024
+	textSearchDefaultMaxPostingsScan    = 1 << 20
+	textSearchFallbackMinCandidateLimit = 65536
+	textSearchFallbackMinPostingsScan   = 4 << 20
 
 	textSearchFailClosedCandidateLimit = "candidate_limit_exceeded"
 	textSearchFailClosedPostingsLimit  = "postings_scan_limit_exceeded"
@@ -210,27 +213,41 @@ func normalizeTextSearchResultMode(mode TextSearchResultMode) (textSearchResultM
 	}
 }
 
-// SearchText executes a bounded postings-backed lexical search for a declared
+// SearchText executes a postings-backed lexical search for a declared
 // collection text index. It never scans/ranks all collection documents.
 func (c *Collection) SearchText(opts TextSearchOptions) (TextSearchResponse, error) {
 	if c.RLSEnabled() {
 		return TextSearchResponse{}, ErrRLSMissingPrincipal
 	}
-	return c.searchTextUnchecked(opts)
+	return c.searchTextUncheckedContext(context.Background(), opts)
 }
 
 func (c *Collection) searchTextUnchecked(opts TextSearchOptions) (TextSearchResponse, error) {
+	return c.searchTextUncheckedContext(context.Background(), opts)
+}
+
+func (c *Collection) searchTextUncheckedContext(ctx context.Context, opts TextSearchOptions) (TextSearchResponse, error) {
 	resultMode, err := normalizeTextSearchResultMode(opts.ResultMode)
 	if err != nil {
 		return TextSearchResponse{}, err
 	}
-	return c.searchText(opts, resultMode)
+	return c.searchTextContext(ctx, opts, resultMode)
 }
 
 func (c *Collection) searchText(opts TextSearchOptions, resultMode textSearchResultMode) (TextSearchResponse, error) {
+	return c.searchTextContext(context.Background(), opts, resultMode)
+}
+
+func (c *Collection) searchTextContext(ctx context.Context, opts TextSearchOptions, resultMode textSearchResultMode) (TextSearchResponse, error) {
 	var response TextSearchResponse
 	if opts.Explain {
 		response.Explain = newTextSearchExplain(opts, resultMode)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return response, err
 	}
 	if c == nil {
 		return response, errCollectionNil
@@ -263,7 +280,7 @@ func (c *Collection) searchText(opts TextSearchOptions, resultMode textSearchRes
 		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, opts.Fuzzy))
 	}
 	if c.nativeJSON != nil {
-		return c.searchNativeText(opts, resultMode, nil, response)
+		return c.searchNativeTextContext(ctx, opts, resultMode, nil, response)
 	}
 	if err := c.flushBufferedWrites(); err != nil {
 		return response, err
@@ -281,7 +298,7 @@ func (c *Collection) searchText(opts TextSearchOptions, resultMode textSearchRes
 	if catalog == nil {
 		return response, errCollectionNotFound
 	}
-	return c.searchTextAtSnapshot(opts, resultMode, snap, catalog, response)
+	return c.searchTextAtSnapshotContext(ctx, opts, resultMode, snap, catalog, response)
 }
 
 func (c *Collection) searchTextAtReadView(opts TextSearchOptions, resultMode textSearchResultMode, view *CollectionReadView) (TextSearchResponse, error) {
@@ -343,6 +360,16 @@ func (c *Collection) searchTextAtReadView(opts TextSearchOptions, resultMode tex
 }
 
 func (c *Collection) searchTextAtSnapshot(opts TextSearchOptions, resultMode textSearchResultMode, snap *backenddb.Snapshot, catalog *collectionCatalog, response TextSearchResponse) (TextSearchResponse, error) {
+	return c.searchTextAtSnapshotContext(context.Background(), opts, resultMode, snap, catalog, response)
+}
+
+func (c *Collection) searchTextAtSnapshotContext(reqCtx context.Context, opts TextSearchOptions, resultMode textSearchResultMode, snap *backenddb.Snapshot, catalog *collectionCatalog, response TextSearchResponse) (TextSearchResponse, error) {
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	if err := reqCtx.Err(); err != nil {
+		return response, err
+	}
 	idx, ok := findTextIndex(catalog.meta.TextIndexes, opts.IndexName)
 	if !ok {
 		return response, ErrIndexNotFound
@@ -363,8 +390,9 @@ func (c *Collection) searchTextAtSnapshot(opts TextSearchOptions, resultMode tex
 			response.Results = []TextSearchResult{}
 			return response, nil
 		}
-		candidateLimit := normalizeTextSearchCandidateLimit(opts.TopK, opts.CandidateLimit)
-		maxPostingsScanned := normalizeTextSearchMaxPostingsScanned(candidateLimit, len(uniqueTextSearchTerms(phrase.terms)), opts.MaxPostingsScanned)
+		uniquePhraseTerms := uniqueTextSearchTerms(phrase.terms)
+		candidateLimit := opts.CandidateLimit
+		maxPostingsScanned := opts.MaxPostingsScanned
 		response.Stats.TextCandidatesRequested = uint64(candidateLimit)
 		textSearchExplainBindPhrase(response.Explain, phrase, opts.Phrase.Slop, candidateLimit, maxPostingsScanned)
 		if idx.Version != TextIndexVersionV2 {
@@ -373,7 +401,12 @@ func (c *Collection) searchTextAtSnapshot(opts TextSearchOptions, resultMode tex
 		if !idx.StorePositions {
 			return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: phrase/proximity search requires store_positions", ErrTextIndexUnavailable))
 		}
-		return executeTextV2PhraseSearchAtSnapshot(c, snap, catalog, idx, opts, phrase, opts.Phrase.Slop, candidateLimit, maxPostingsScanned, resultMode, response)
+		if catalog.nativeText != nil && !opts.Explain {
+			if err := catalog.nativeText.admitV2Serving(idx, opts, len(uniquePhraseTerms)); err != nil {
+				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			}
+		}
+		return executeTextV2PhraseSearchAtSnapshotContext(reqCtx, c, snap, catalog, idx, opts, phrase, opts.Phrase.Slop, candidateLimit, maxPostingsScanned, resultMode, response)
 	}
 
 	terms, operator, err := parseTextSearchQueryWithModeAndOptions(idx.Analyzer, idx.AnalyzerOptions, opts.Query, opts.Operator, opts.QueryMode)
@@ -390,20 +423,20 @@ func (c *Collection) searchTextAtSnapshot(opts TextSearchOptions, resultMode tex
 		response.Results = []TextSearchResult{}
 		return response, nil
 	}
-	candidateLimit := normalizeTextSearchCandidateLimit(opts.TopK, opts.CandidateLimit)
-	maxPostingsScanned := normalizeTextSearchMaxPostingsScanned(candidateLimit, len(terms), opts.MaxPostingsScanned)
+	candidateLimit := opts.CandidateLimit
+	maxPostingsScanned := opts.MaxPostingsScanned
 	response.Stats.TextCandidatesRequested = uint64(candidateLimit)
 	textSearchExplainBindParsed(response.Explain, terms, operator, candidateLimit, maxPostingsScanned)
 	fuzzyMode, fuzzyErr := normalizeTextSearchFuzzyMode(opts.Fuzzy)
 	if fuzzyErr != nil {
 		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, opts.Fuzzy))
 	}
-	if catalog.nativeText != nil && len(terms) == 1 && !opts.Explain && fuzzyMode == TextSearchFuzzyOff {
-		if err := catalog.nativeText.admitSingleTermServing(idx, opts); err != nil {
+	if catalog.nativeText != nil && !opts.Explain && fuzzyMode == TextSearchFuzzyOff && idx.Version == TextIndexVersionV2 {
+		if err := catalog.nativeText.admitV2Serving(idx, opts, len(terms)); err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
 	}
-	return executeTextV2SearchAtSnapshot(c, snap, catalog, idx, opts, terms, operator, candidateLimit, maxPostingsScanned, resultMode, response)
+	return executeTextV2SearchAtSnapshotContext(reqCtx, c, snap, catalog, idx, opts, terms, operator, candidateLimit, maxPostingsScanned, resultMode, response)
 }
 
 func fetchTextSearchResultDocuments(c *Collection, snap *backenddb.Snapshot, catalog *collectionCatalog, opts TextSearchOptions, response *TextSearchResponse) error {
@@ -556,6 +589,28 @@ func textSearchFailClosed(response TextSearchResponse, reason string, err error)
 		return response, err
 	}
 	return response, fmt.Errorf("%w: %w", ErrTextIndexUnavailable, err)
+}
+
+func normalizeTextSearchFallbackCandidateLimit(topK, requested int) int {
+	if requested > 0 {
+		return requested
+	}
+	limit := topK * 64
+	if limit < textSearchFallbackMinCandidateLimit {
+		limit = textSearchFallbackMinCandidateLimit
+	}
+	return limit
+}
+
+func normalizeTextSearchFallbackMaxPostingsScanned(candidateLimit, termCount, requested int) int {
+	if requested > 0 {
+		return requested
+	}
+	limit := candidateLimit * maxIntForTextSearch(termCount, 1) * 4
+	if limit < textSearchFallbackMinPostingsScan {
+		limit = textSearchFallbackMinPostingsScan
+	}
+	return limit
 }
 
 func normalizeTextSearchCandidateLimit(topK, requested int) int {

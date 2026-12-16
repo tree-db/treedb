@@ -1,0 +1,391 @@
+package collections
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	treedb "treedb.dev"
+)
+
+func seedHighFreqTextV2Collection(tb testing.TB, docCount int, native bool) (*treedb.DB, *CollectionManager, *Collection) {
+	tb.Helper()
+	dir := tb.TempDir()
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	var (
+		owner *treedb.DB
+		mgr   *CollectionManager
+	)
+	if native {
+		var err error
+		owner, err = treedb.Open(opts)
+		if err != nil {
+			tb.Fatalf("treedb.Open: %v", err)
+		}
+		tb.Cleanup(func() { _ = owner.Close() })
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			tb.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr = NewCollectionManager(backend)
+	} else {
+		backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			tb.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		tb.Cleanup(func() { _ = closeBackend() })
+		mgr = NewCollectionManager(backend)
+	}
+	tb.Cleanup(func() { _ = mgr.Close() })
+
+	meta := &CollectionMeta{
+		Name: "articles",
+		TextIndexes: []TextIndexDefinition{{
+			Name:           "fts",
+			Version:        TextIndexVersionV2,
+			Fields:         []TextIndexField{{Field: "title", Weight: 2}, {Field: "body", Weight: 1}},
+			Analyzer:       TextAnalyzerSimple,
+			StorePositions: true,
+		}},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		tb.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("articles")
+	if err != nil {
+		tb.Fatalf("OpenCollection: %v", err)
+	}
+
+	const batchSize = 250
+	for start := 0; start < docCount; start += batchSize {
+		end := start + batchSize
+		if end > docCount {
+			end = docCount
+		}
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			id := fmt.Sprintf("doc-%06d", i)
+			extra := ""
+			if i%5 == 0 {
+				extra = " quantum computing"
+			}
+			if i%50 == 0 {
+				extra += " rarebeacon"
+			}
+			// Vary TF and length across ordinals so Block-Max visits many blocks.
+			repeats := 1 + (i % 4)
+			body := strings.Repeat("the ", repeats) + "fast engine for modern data"
+			if i%2 == 0 {
+				body = strings.Repeat("the ", repeats) + "storage engine for modern data"
+			}
+			doc := fmt.Sprintf(`{"title":"article %d the%s","body":"%s"}`, i, extra, body)
+			ids = append(ids, []byte(id))
+			docs = append(docs, []byte(doc))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			tb.Fatalf("InsertBatch[%d:%d]: %v", start, end, err)
+		}
+	}
+	if owner != nil {
+		if err := owner.Checkpoint(); err != nil {
+			tb.Fatalf("Checkpoint: %v", err)
+		}
+	}
+	return owner, mgr, col
+}
+
+func TestSearchTextV2_HighFrequencyTermsExceed1024Docs(t *testing.T) {
+	_, _, col := seedHighFreqTextV2Collection(t, 2500, true)
+
+	cases := []struct {
+		name string
+		opts TextSearchOptions
+	}{
+		{
+			name: "1_term_or",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the", Operator: TextSearchOperatorOR, TopK: 10},
+		},
+		{
+			name: "1_term_and",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the", Operator: TextSearchOperatorAND, TopK: 10},
+		},
+		{
+			name: "2_term_or",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorOR, TopK: 10},
+		},
+		{
+			name: "2_term_and",
+			opts: TextSearchOptions{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorAND, TopK: 10},
+		},
+		{
+			name: "2_term_phrase",
+			opts: TextSearchOptions{IndexName: "fts", Phrase: &TextSearchPhraseQuery{Query: "storage engine"}, TopK: 10},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := col.SearchTextContext(context.Background(), tc.opts)
+			if err != nil {
+				t.Fatalf("SearchTextContext(%s): %v", tc.name, err)
+			}
+			if len(resp.Results) != 10 {
+				t.Fatalf("SearchTextContext(%s): got %d results, want 10", tc.name, len(resp.Results))
+			}
+			// Verify parity with exact brute-force oracle (with explicit high limits).
+			oracleOpts := tc.opts
+			oracleOpts.textV2DisableBlockMax = true
+			oracleOpts.CandidateLimit = 10000
+			oracleOpts.MaxPostingsScanned = 100000
+			oracle, err := col.SearchTextContext(context.Background(), oracleOpts)
+			if err != nil {
+				t.Fatalf("oracle(%s): %v", tc.name, err)
+			}
+			if len(oracle.Results) != len(resp.Results) {
+				t.Fatalf("oracle len=%d got=%d", len(oracle.Results), len(resp.Results))
+			}
+			for i := range resp.Results {
+				if string(resp.Results[i].DocumentID) != string(oracle.Results[i].DocumentID) {
+					t.Fatalf("rank %d docID got=%s want=%s", i, resp.Results[i].DocumentID, oracle.Results[i].DocumentID)
+				}
+				if math.Abs(resp.Results[i].Score-oracle.Results[i].Score) > 1e-12 {
+					t.Fatalf("rank %d score got=%.15f want=%.15f", i, resp.Results[i].Score, oracle.Results[i].Score)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchTextContext_CancellationNonRLS(t *testing.T) {
+	_, _, col := seedHighFreqTextV2Collection(t, 200, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := col.SearchTextContext(ctx, TextSearchOptions{IndexName: "fts", Query: "the engine", TopK: 10})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if errors.Is(err, ErrTextIndexUnavailable) {
+		t.Fatalf("canceled context must not be wrapped as ErrTextIndexUnavailable: %v", err)
+	}
+}
+
+func TestNativeTextSearch_MultiTermCOWAdmissionBounded(t *testing.T) {
+	const maxAllowedPeakBytes = uint64(1536 << 10) // 1.5 MiB
+	_, _, col := seedHighFreqTextV2Collection(t, 3000, true)
+
+	queries := []TextSearchOptions{
+		{IndexName: "fts", Query: "the", Operator: TextSearchOperatorOR, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+		{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorOR, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+		{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorAND, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+		{IndexName: "fts", Phrase: &TextSearchPhraseQuery{Query: "storage engine"}, TopK: 10, ResultMode: TextSearchResultModeScoreOnly},
+	}
+
+	for _, q := range queries {
+		read, err := col.nativeJSON.Capture(col.name)
+		if err != nil {
+			t.Fatalf("Capture: %v", err)
+		}
+		var peak uint64
+		admit := func(n uint64) error {
+			peak += n
+			return nil
+		}
+		catalog, err := newNativeTextCatalog(read, admit)
+		if err != nil {
+			_ = read.Close()
+			t.Fatalf("newNativeTextCatalog: %v", err)
+		}
+		resp, err := col.searchNativeTextAtCatalog(q, textSearchResultScoreOnly, read, TextSearchResponse{}, catalog)
+		_ = read.Close()
+		if err != nil {
+			t.Fatalf("searchNativeTextAtCatalog(%+v): %v", q, err)
+		}
+		if len(resp.Results) != 10 {
+			t.Fatalf("query %+v got %d results want 10", q, len(resp.Results))
+		}
+		if peak > maxAllowedPeakBytes {
+			t.Fatalf("query %q (phrase=%v op=%s) peak COW admission=%d bytes (> %d bytes / 1.5 MiB)", q.Query, q.Phrase != nil, q.Operator, peak, maxAllowedPeakBytes)
+		}
+	}
+
+	// Verify 8 concurrent workers execute cleanly without COW capacity errors.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			q := queries[id%len(queries)]
+			for iter := 0; iter < 4; iter++ {
+				resp, err := col.SearchTextContext(context.Background(), q)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d: %w", id, iter, err)
+					return
+				}
+				if len(resp.Results) != 10 {
+					errCh <- fmt.Errorf("worker %d iter %d got %d results", id, iter, len(resp.Results))
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func FuzzTextV2BlockMaxMatchesExactOracle(f *testing.F) {
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8}, uint8(0))
+	f.Add([]byte{9, 10, 11, 12, 13, 14, 15, 16}, uint8(1))
+	f.Add([]byte{0, 1, 0, 2, 0, 3, 4, 5}, uint8(2))
+
+	f.Fuzz(func(t *testing.T, seed []byte, mode uint8) {
+		if len(seed) < 4 {
+			return
+		}
+		dir := t.TempDir()
+		opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = owner.Close() }()
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewCollectionManager(backend)
+		defer func() { _ = mgr.Close() }()
+
+		meta := &CollectionMeta{
+			Name: "fuzz_wand",
+			TextIndexes: []TextIndexDefinition{{
+				Name:           "fts",
+				Version:        TextIndexVersionV2,
+				Fields:         []TextIndexField{{Field: "title", Weight: 2.5}, {Field: "body", Weight: 1.0}},
+				Analyzer:       TextAnalyzerSimple,
+				StorePositions: true,
+			}},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatal(err)
+		}
+		col, err := mgr.OpenCollection("fuzz_wand")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		vocab := []string{"alpha", "beta", "gamma", "delta", "epsilon"}
+		docCount := 40 + int(seed[0]%60)
+		ids := make([][]byte, 0, docCount)
+		docs := make([][]byte, 0, docCount)
+		for i := 0; i < docCount; i++ {
+			b := seed[i%len(seed)]
+			w1 := vocab[int(b+byte(i))%len(vocab)]
+			w2 := vocab[int(b>>1+byte(i*3))%len(vocab)]
+			w3 := vocab[int(b>>2+byte(i*5))%len(vocab)]
+			ids = append(ids, []byte(fmt.Sprintf("d%04d", i)))
+			docs = append(docs, []byte(fmt.Sprintf(`{"title":"%s %s","body":"%s %s %s"}`, w1, w2, w1, w2, w3)))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatal(err)
+		}
+		// Apply a couple of updates/deletes to exercise generations & tombstones.
+		if docCount > 5 {
+			_ = col.Delete(ids[2])
+			_, _, _ = col.Update(ids[3], func([]byte) ([]byte, bool, error) {
+				return []byte(`{"title":"alpha beta","body":"gamma delta alpha"}`), true, nil
+			})
+		}
+
+		topK := 1 + int(seed[1]%15)
+		resultModes := []TextSearchResultMode{TextSearchResultModeScoreOnly, TextSearchResultModeCompact, TextSearchResultModeDetailed}
+		rm := resultModes[int(mode)%len(resultModes)]
+
+		t1 := vocab[int(seed[2])%len(vocab)]
+		t2 := vocab[int(seed[3])%len(vocab)]
+		var searchOpts TextSearchOptions
+		switch (mode >> 2) % 5 {
+		case 0:
+			searchOpts = TextSearchOptions{IndexName: "fts", Query: t1, Operator: TextSearchOperatorOR, TopK: topK, ResultMode: rm}
+		case 1:
+			searchOpts = TextSearchOptions{IndexName: "fts", Query: t1, Operator: TextSearchOperatorAND, TopK: topK, ResultMode: rm}
+		case 2:
+			searchOpts = TextSearchOptions{IndexName: "fts", Query: t1 + " " + t2, Operator: TextSearchOperatorOR, TopK: topK, ResultMode: rm}
+		case 3:
+			searchOpts = TextSearchOptions{IndexName: "fts", Query: t1 + " " + t2, Operator: TextSearchOperatorAND, TopK: topK, ResultMode: rm}
+		case 4:
+			searchOpts = TextSearchOptions{IndexName: "fts", Phrase: &TextSearchPhraseQuery{Query: t1 + " " + t2, Slop: int(mode & 1)}, TopK: topK, ResultMode: rm}
+		}
+
+		got, err := col.SearchTextContext(context.Background(), searchOpts)
+		if err != nil {
+			t.Fatalf("BlockMax search(%+v): %v", searchOpts, err)
+		}
+		oracleOpts := searchOpts
+		oracleOpts.textV2DisableBlockMax = true
+		oracleOpts.CandidateLimit = 10000
+		oracleOpts.MaxPostingsScanned = 100000
+		want, err := col.SearchTextContext(context.Background(), oracleOpts)
+		if err != nil {
+			t.Fatalf("Oracle search(%+v): %v", oracleOpts, err)
+		}
+		if len(got.Results) != len(want.Results) {
+			t.Fatalf("len got=%d want=%d (opts=%+v)", len(got.Results), len(want.Results), searchOpts)
+		}
+		for i := range got.Results {
+			if string(got.Results[i].DocumentID) != string(want.Results[i].DocumentID) {
+				t.Fatalf("rank %d docID got=%s want=%s (scores %.12f vs %.12f)", i, got.Results[i].DocumentID, want.Results[i].DocumentID, got.Results[i].Score, want.Results[i].Score)
+			}
+			if math.Abs(got.Results[i].Score-want.Results[i].Score) > 1e-12 {
+				t.Fatalf("rank %d score got=%.15f want=%.15f", i, got.Results[i].Score, want.Results[i].Score)
+			}
+			if !reflect.DeepEqual(got.Results[i].TextMatches, want.Results[i].TextMatches) {
+				t.Fatalf("rank %d TextMatches got=%+v want=%+v", i, got.Results[i].TextMatches, want.Results[i].TextMatches)
+			}
+		}
+	})
+}
+
+func BenchmarkTextV2Search_10kDocs_1To5Terms(b *testing.B) {
+	_, _, col := seedHighFreqTextV2Collection(b, 10000, true)
+	queries := []struct {
+		name string
+		opts TextSearchOptions
+	}{
+		{"1term_common_OR", TextSearchOptions{IndexName: "fts", Query: "the", Operator: TextSearchOperatorOR, TopK: 10, ResultMode: TextSearchResultModeScoreOnly}},
+		{"1term_common_AND", TextSearchOptions{IndexName: "fts", Query: "the", Operator: TextSearchOperatorAND, TopK: 10, ResultMode: TextSearchResultModeScoreOnly}},
+		{"2term_OR", TextSearchOptions{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorOR, TopK: 10, ResultMode: TextSearchResultModeScoreOnly}},
+		{"2term_AND", TextSearchOptions{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorAND, TopK: 10, ResultMode: TextSearchResultModeScoreOnly}},
+		{"3term_OR", TextSearchOptions{IndexName: "fts", Query: "the engine quantum", Operator: TextSearchOperatorOR, TopK: 10, ResultMode: TextSearchResultModeScoreOnly}},
+		{"2term_phrase", TextSearchOptions{IndexName: "fts", Phrase: &TextSearchPhraseQuery{Query: "storage engine"}, TopK: 10, ResultMode: TextSearchResultModeScoreOnly}},
+		{"1term_rare", TextSearchOptions{IndexName: "fts", Query: "rarebeacon", Operator: TextSearchOperatorOR, TopK: 10, ResultMode: TextSearchResultModeScoreOnly}},
+	}
+	for _, tc := range queries {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				resp, err := col.SearchTextContext(context.Background(), tc.opts)
+				if err != nil {
+					b.Fatalf("%s: %v", tc.name, err)
+				}
+				if len(resp.Results) == 0 && !strings.Contains(tc.name, "empty") {
+					b.Fatalf("%s: expected results", tc.name)
+				}
+			}
+		})
+	}
+}

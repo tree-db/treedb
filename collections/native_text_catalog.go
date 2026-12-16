@@ -7,10 +7,10 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
 )
 
@@ -27,10 +27,17 @@ type nativeTextCatalog struct {
 	projectionAdmit func(uint64) error
 	// Optional rewrite-only key-derived map/string/slice cohorts.
 	admitKey func(uint64) error
-	// Set only after the maintained query analyzer selects one V2 term.
+	// Set when the maintained query analyzer selects a V2 serving path.
 	// Other serving shapes, inspection and rewrite keep admitRecord; only the
 	// exact mutation codecs selected below replace their own record envelope.
 	singleTermFields uint64
+	// Streaming Block-Max V2 queries bound live decoded records to O(terms)
+	// posting/position iterators + maxBlocks(4) norm/docmap cache slots via
+	// per-family high-water-mark delta admission. Cleared on exact fallback.
+	servingStreaming       bool
+	servingTerms           uint64
+	servingSourceHighWater [8]uint64
+	servingRecordHighWater [8]uint64
 	// Only buildNativeTextPhase uses per-codec mutation allocation admission.
 	mutationCodecs bool
 }
@@ -194,10 +201,7 @@ func (n *nativeTextCatalog) iteratorValue(entry node.LeafEntry, root string, key
 		}
 		return entry.Value, nil
 	}
-	if err := n.admit(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
-		return nil, err
-	}
-	if err := n.admitServingRecord(root, key, uint64(len(entry.Value))); err != nil {
+	if err := n.admitServingSourceAndRecord(root, key, uint64(len(entry.Value))); err != nil {
 		return nil, err
 	}
 	return entry.Value, nil

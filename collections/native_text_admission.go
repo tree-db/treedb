@@ -8,11 +8,16 @@ import (
 	"treedb.dev/internal/node"
 )
 
-// The specialized envelope belongs only to the maintained, already-analyzed
-// one-term V2 serving path, including its exact-postings fallback. Other query
-// shapes, V1, inspection and reducers retain the general record allowance.
-// No record/candidate/cache credit is refunded during the operation.
+// The specialized envelope belongs to the maintained, already-analyzed V2
+// serving paths (1-term, multi-term OR/AND, and phrase), including their
+// exact-postings fallback. Other query shapes, inspection and reducers retain
+// the general record allowance. No record/candidate/cache credit is refunded
+// during the operation; streaming Block-Max reuses per-family high-water slots.
 func (n *nativeTextCatalog) admitSingleTermServing(def TextIndexDefinition, opts TextSearchOptions) error {
+	return n.admitV2Serving(def, opts, 1)
+}
+
+func (n *nativeTextCatalog) admitV2Serving(def TextIndexDefinition, opts TextSearchOptions, termCount int) error {
 	if n.singleTermFields != 0 {
 		return nil
 	}
@@ -20,10 +25,16 @@ func (n *nativeTextCatalog) admitSingleTermServing(def TextIndexDefinition, opts
 	if f == 0 || f > uint64(textV2PostingBlockMaxFieldCount) || opts.TopK < 0 {
 		return memtable.ErrCOWCapacity
 	}
+	terms := uint64(termCount)
+	if terms == 0 {
+		terms = 1
+	}
 	var charge nativeTextAdmissionSum
 	// Top-K and exact-fallback results coexist with their candidate headers.
 	charge.array(k, uint64(unsafe.Sizeof(textV2SearchTopCandidate{})))
 	charge.array(k, uint64(unsafe.Sizeof(TextSearchResult{})))
+	// Per-term streaming state and scanner headers.
+	charge.array(terms, uint64(unsafe.Sizeof(textV2ANDBlockMaxTermState{})))
 	// Detailed/compact result construction: the maintained pair buffer doubles
 	// (all growth cohorts <=4*final pairs), followed by matches, terms and both
 	// legacy string lists. Small per-field term arrays are rounded separately.
@@ -31,6 +42,12 @@ func (n *nativeTextCatalog) admitSingleTermServing(def TextIndexDefinition, opts
 		return memtable.ErrCOWCapacity
 	}
 	pairs := f * k
+	if opts.ResultMode != TextSearchResultModeScoreOnly {
+		if terms > ^uint64(0)/max(pairs, 1) {
+			return memtable.ErrCOWCapacity
+		}
+		pairs *= terms
+	}
 	charge.array(pairs, 8*uint64(unsafe.Sizeof(textSearchMatchPair{})))
 	charge.array(pairs, uint64(unsafe.Sizeof(TextSearchMatch{})))
 	charge.array(pairs, 3*uint64(unsafe.Sizeof(string(""))))
@@ -50,7 +67,18 @@ func (n *nativeTextCatalog) admitSingleTermServing(def TextIndexDefinition, opts
 		return err
 	}
 	n.singleTermFields = f
+	n.servingTerms = terms
+	n.servingStreaming = !opts.textV2DisableBlockMax
+	n.servingSourceHighWater = [8]uint64{}
+	n.servingRecordHighWater = [8]uint64{}
 	return nil
+}
+
+func (n *nativeTextCatalog) enterExactFallback() {
+	if n == nil {
+		return
+	}
+	n.servingStreaming = false
 }
 
 // The specialized serving preflight reserves two constructions up front. Other
@@ -119,21 +147,26 @@ func (n *nativeTextCatalog) value(entry node.LeafEntry, root string, key []byte)
 		}
 		return n.read.namedDomainValueAdmitted(entry, n.recordAdmit)
 	}
+	family, isFormat := n.classifyServingRecord(root, key)
 	// namedDomainValueAdmitted spends the ALREADY rounded source promise
 	// before making the independent copy. Decoded storage follows in order.
-	value, err := n.read.namedDomainValueAdmitted(entry, n.admit)
+	srcAdmit := n.admit
+	if n.servingStreaming && !isFormat {
+		srcAdmit = func(srcCharge uint64) error {
+			return n.admitServingSourceHighWater(family, srcCharge)
+		}
+	}
+	value, err := n.read.namedDomainValueAdmitted(entry, srcAdmit)
 	if err != nil {
 		return nil, err
 	}
-	if err := n.admitServingRecord(root, key, uint64(len(value))); err != nil {
+	if err := n.admitServingRecordClassified(family, isFormat, uint64(len(value))); err != nil {
 		return nil, err
 	}
 	return value, nil
 }
 
-// Owned and private borrowed records share exactly the same second-stage
-// classifier/charge. The original source promise always precedes this call.
-func (n *nativeTextCatalog) admitServingRecord(root string, key []byte, size uint64) error {
+func (n *nativeTextCatalog) classifyServingRecord(root string, key []byte) (textV2RootFamily, bool) {
 	family := textV2RootFamily(0)
 	for _, def := range n.read.meta.TextIndexes {
 		if f, ok := textV2RootFamilyForName(n.read.meta.Name, def.Name, root); ok {
@@ -141,11 +174,93 @@ func (n *nativeTextCatalog) admitServingRecord(root string, key []byte, size uin
 			break
 		}
 	}
-	charge, err := nativeTextServingRecordCharge(family, bytes.Equal(key, encodeTextV2FormatKey()), size, n.singleTermFields)
+	return family, bytes.Equal(key, encodeTextV2FormatKey())
+}
+
+func (n *nativeTextCatalog) servingHighWaterSlots(family textV2RootFamily) uint64 {
+	switch family {
+	case textV2RootFamilyPostingBlocks, textV2RootFamilyPositions:
+		if n.servingTerms > 1 {
+			return n.servingTerms
+		}
+		return 1
+	case textV2RootFamilyNormBlocks, textV2RootFamilyDocMap:
+		return 4 // bounded by textV2SearchBlockCache.maxBlocks = 4
+	default:
+		return 1
+	}
+}
+
+func (n *nativeTextCatalog) admitServingSourceHighWater(family textV2RootFamily, srcCharge uint64) error {
+	if int(family) >= len(n.servingSourceHighWater) {
+		return n.admit(srcCharge)
+	}
+	slots := n.servingHighWaterSlots(family)
+	if srcCharge > ^uint64(0)/slots {
+		return memtable.ErrCOWCapacity
+	}
+	want := slots * srcCharge
+	if want <= n.servingSourceHighWater[family] {
+		return nil
+	}
+	if err := n.admit(want - n.servingSourceHighWater[family]); err != nil {
+		return err
+	}
+	n.servingSourceHighWater[family] = want
+	return nil
+}
+
+func (n *nativeTextCatalog) admitServingRecordClassified(family textV2RootFamily, isFormat bool, size uint64) error {
+	var (
+		charge uint64
+		err    error
+	)
+	if n.servingStreaming && !isFormat && family == textV2RootFamilyPostingBlocks {
+		charge, err = nativeTextStreamingPostingRecordCharge(size, n.singleTermFields)
+	} else {
+		charge, err = nativeTextServingRecordCharge(family, isFormat, size, n.singleTermFields)
+	}
 	if err != nil {
 		return err
 	}
+	if n.servingStreaming && !isFormat && int(family) < len(n.servingRecordHighWater) {
+		slots := n.servingHighWaterSlots(family)
+		if charge > ^uint64(0)/slots {
+			return memtable.ErrCOWCapacity
+		}
+		want := slots * charge
+		if want <= n.servingRecordHighWater[family] {
+			return nil
+		}
+		if err := n.admit(want - n.servingRecordHighWater[family]); err != nil {
+			return err
+		}
+		n.servingRecordHighWater[family] = want
+		return nil
+	}
 	return n.admit(charge)
+}
+
+func (n *nativeTextCatalog) admitServingSourceAndRecord(root string, key []byte, size uint64) error {
+	family, isFormat := n.classifyServingRecord(root, key)
+	srcCharge := memtable.COWAllocationCharge(size)
+	if n.servingStreaming && !isFormat {
+		if err := n.admitServingSourceHighWater(family, srcCharge); err != nil {
+			return err
+		}
+	} else {
+		if err := n.admit(srcCharge); err != nil {
+			return err
+		}
+	}
+	return n.admitServingRecordClassified(family, isFormat, size)
+}
+
+// Owned and private borrowed records share exactly the same second-stage
+// classifier/charge. The original source promise always precedes this call.
+func (n *nativeTextCatalog) admitServingRecord(root string, key []byte, size uint64) error {
+	family, isFormat := n.classifyServingRecord(root, key)
+	return n.admitServingRecordClassified(family, isFormat, size)
 }
 
 // AllocationCharge(n)<=2*n+16 for each nonzero nonsaturating allocation.
@@ -179,6 +294,28 @@ func (s *nativeTextAdmissionSum) mapEntries(n, entry uint64) {
 	}
 	s.add(1, 256)
 	s.add(n, 8*(entry+2))
+}
+
+// nativeTextStreamingPostingRecordCharge bounds one active posting block on
+// streaming Block-Max V2 paths (1-term, OR, AND, phrase), which never allocate
+// a per-posting textV2SearchCandidate map.
+func nativeTextStreamingPostingRecordCharge(b, fields uint64) (uint64, error) {
+	if b == ^uint64(0) || fields == 0 || fields > uint64(textV2PostingBlockMaxFieldCount) {
+		return 0, memtable.ErrCOWCapacity
+	}
+	var s nativeTextAdmissionSum
+	s.array(3*uint64(textV2PostingBlockMaxFieldCount), uint64(unsafe.Sizeof(uint32(0))))
+	s.array(1, uint64(unsafe.Sizeof(textV2PostingBlockEntryScanner{})))
+	// Multi-term block-max decodes at most one block's entries into state.entries.
+	p := b / (fields + 4)
+	s.array(p, uint64(unsafe.Sizeof(textV2ANDBlockMaxPostingEntry{})))
+	if fields > 4 {
+		s.add(p, memtable.COWAllocationCharge(4*fields))
+	}
+	if s.bad {
+		return 0, memtable.ErrCOWCapacity
+	}
+	return s.total, nil
 }
 
 func nativeTextServingRecordCharge(family textV2RootFamily, format bool, b, fields uint64) (uint64, error) {

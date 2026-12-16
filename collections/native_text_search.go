@@ -11,12 +11,26 @@ import (
 )
 
 func (c *Collection) searchNativeText(opts TextSearchOptions, mode textSearchResultMode, read *NativeJSONRead, response TextSearchResponse) (result TextSearchResponse, resultErr error) {
-	return c.searchNativeTextAtCatalog(opts, mode, read, response, nil)
+	return c.searchNativeTextAtCatalogContext(context.Background(), opts, mode, read, response, nil)
+}
+
+func (c *Collection) searchNativeTextContext(ctx context.Context, opts TextSearchOptions, mode textSearchResultMode, read *NativeJSONRead, response TextSearchResponse) (result TextSearchResponse, resultErr error) {
+	return c.searchNativeTextAtCatalogContext(ctx, opts, mode, read, response, nil)
 }
 
 // A supplied catalog belongs to the same complete operation and capture, so
 // scalar/ordinal/posting phases can reuse its exclusively lent projection.
 func (c *Collection) searchNativeTextAtCatalog(opts TextSearchOptions, mode textSearchResultMode, read *NativeJSONRead, response TextSearchResponse, catalog *collectionCatalog) (result TextSearchResponse, resultErr error) {
+	return c.searchNativeTextAtCatalogContext(context.Background(), opts, mode, read, response, catalog)
+}
+
+func (c *Collection) searchNativeTextAtCatalogContext(ctx context.Context, opts TextSearchOptions, mode textSearchResultMode, read *NativeJSONRead, response TextSearchResponse, catalog *collectionCatalog) (result TextSearchResponse, resultErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return response, err
+	}
 	var admit func(uint64) error
 	if catalog != nil {
 		if catalog.nativeText == nil || catalog.nativeText.read != read || read == nil || catalog.nativeText.admit == nil {
@@ -25,9 +39,23 @@ func (c *Collection) searchNativeTextAtCatalog(opts TextSearchOptions, mode text
 		admit = catalog.nativeText.admit
 		// Serving specialization is query-local, while projection backing is
 		// operation-local. A reused view must re-admit each query's envelope.
-		previous := catalog.nativeText.singleTermFields
+		prevFields := catalog.nativeText.singleTermFields
+		prevStreaming := catalog.nativeText.servingStreaming
+		prevTerms := catalog.nativeText.servingTerms
+		prevSrcHW := catalog.nativeText.servingSourceHighWater
+		prevRecHW := catalog.nativeText.servingRecordHighWater
 		catalog.nativeText.singleTermFields = 0
-		defer func() { catalog.nativeText.singleTermFields = previous }()
+		catalog.nativeText.servingStreaming = false
+		catalog.nativeText.servingTerms = 0
+		catalog.nativeText.servingSourceHighWater = [8]uint64{}
+		catalog.nativeText.servingRecordHighWater = [8]uint64{}
+		defer func() {
+			catalog.nativeText.singleTermFields = prevFields
+			catalog.nativeText.servingStreaming = prevStreaming
+			catalog.nativeText.servingTerms = prevTerms
+			catalog.nativeText.servingSourceHighWater = prevSrcHW
+			catalog.nativeText.servingRecordHighWater = prevRecHW
+		}()
 	}
 	if read == nil {
 		var err error
@@ -87,7 +115,7 @@ func (c *Collection) searchNativeTextAtCatalog(opts TextSearchOptions, mode text
 			return response, err
 		}
 	}
-	return c.searchTextAtSnapshot(opts, mode, read.capture.Snapshot(), catalog, response)
+	return c.searchTextAtSnapshotContext(ctx, opts, mode, read.capture.Snapshot(), catalog, response)
 }
 
 func nativeTextViewRead(view *CollectionReadView) (*NativeJSONRead, error) {

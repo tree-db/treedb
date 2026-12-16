@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -29,6 +30,27 @@ func executeTextV2PhraseSearchAtSnapshot(
 	resultMode textSearchResultMode,
 	response TextSearchResponse,
 ) (ret TextSearchResponse, err error) {
+	return executeTextV2PhraseSearchAtSnapshotContext(context.Background(), c, snap, catalog, idx, opts, phrase, slop, candidateLimit, maxPostingsScanned, resultMode, response)
+}
+
+func executeTextV2PhraseSearchAtSnapshotContext(
+	reqCtx context.Context,
+	c *Collection,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	idx TextIndexDefinition,
+	opts TextSearchOptions,
+	phrase textSearchParsedPhrase,
+	slop int,
+	candidateLimit, maxPostingsScanned int,
+	resultMode textSearchResultMode,
+	response TextSearchResponse,
+) (ret TextSearchResponse, err error) {
+	if reqCtx != nil {
+		if err := reqCtx.Err(); err != nil {
+			return response, err
+		}
+	}
 	if response.Explain != nil {
 		defer func() { textSearchExplainFinish(ret.Explain, ret.Stats) }()
 	}
@@ -37,6 +59,7 @@ func executeTextV2PhraseSearchAtSnapshot(
 	if err != nil {
 		return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 	}
+	ctx.reqCtx = reqCtx
 	textSearchExplainBindV2Context(response.Explain, ctx, uniqueTerms, nil)
 	textSearchExplainSetServingPath(response.Explain, TextSearchExplainPathPhrase, false)
 	if ctx.corpus.DocumentCount == 0 {
@@ -60,7 +83,7 @@ func executeTextV2PhraseSearchAtSnapshot(
 		return response, nil
 	}
 	if len(uniqueTerms) == 1 && len(phrase.terms) == 1 {
-		return executeTextV2SearchAtSnapshot(c, snap, catalog, idx, opts, uniqueTerms, TextSearchOperatorOR, candidateLimit, maxPostingsScanned, resultMode, response)
+		return executeTextV2SearchAtSnapshotContext(reqCtx, c, snap, catalog, idx, opts, uniqueTerms, TextSearchOperatorOR, candidateLimit, maxPostingsScanned, resultMode, response)
 	}
 	if !opts.textV2DisableBlockMax {
 		return executeTextV2PhraseBlockMaxSearchAtSnapshot(c, snap, catalog, ctx, idx, opts, phrase, uniqueTerms, allowSet, slop, candidateLimit, maxPostingsScanned, resultMode, response)
@@ -139,7 +162,7 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 		}
 	}
 
-	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 2}
+	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 4}
 	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
 	positionScratch := make([]textV2PositionValue, len(scanTerms))
 	posBufs := make([][]uint32, len(scanTerms))
@@ -159,6 +182,9 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 
 	scanStart := time.Now()
 	for {
+		if err := ctx.reqErr(); err != nil {
+			return response, err
+		}
 		if err := normalizeTextV2ANDBlockMaxStates(ctx, states, fieldCount); err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
@@ -231,6 +257,9 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 			&hasLastOrdinal, &lastOrdinal, &response.Stats,
 		)
 		if err != nil {
+			if ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+				return response, err
+			}
 			response.Stats.PostingsScanNanos += uint64(time.Since(scanStart).Nanoseconds())
 			response.Stats.PostingsScanned = response.Stats.TextPostingsScanned
 			response.Stats.CandidatesScored = response.Stats.TextCandidatesScored
@@ -370,7 +399,14 @@ func visitTextV2PhraseBlockMaxOverlapWithBuffers(
 		}
 	}()
 	var nextEvictOrdinal uint64
+	var phraseIter uint32
 	for {
+		if phraseIter&0xff == 0 {
+			if err := ctx.reqErr(); err != nil {
+				return false, false, err
+			}
+		}
+		phraseIter++
 		var target uint64
 		for _, state := range states {
 			if state.entryIdx >= len(state.entries) || state.entries[state.entryIdx].ordinal > last {
@@ -558,6 +594,15 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 	response TextSearchResponse,
 ) (TextSearchResponse, error) {
 	textSearchExplainSetServingPath(response.Explain, TextSearchExplainPathPhrase, false)
+	if catalog != nil && catalog.nativeText != nil {
+		catalog.nativeText.enterExactFallback()
+	}
+	if candidateLimit == 0 {
+		candidateLimit = normalizeTextSearchFallbackCandidateLimit(opts.TopK, 0)
+	}
+	if maxPostingsScanned == 0 {
+		maxPostingsScanned = normalizeTextSearchFallbackMaxPostingsScanned(candidateLimit, len(uniqueTerms), 0)
+	}
 	phraseTermIndexes := textV2PhraseTermIndexes(phrase.terms, uniqueTerms)
 
 	candidates := make(map[uint64]*textV2SearchCandidate)
@@ -565,6 +610,9 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 	scanTerms := orderTextV2SearchScanTerms(uniqueTerms, TextSearchOperatorAND, ctx.termStats)
 	scanStart := time.Now()
 	for i, term := range scanTerms {
+		if err := ctx.reqErr(); err != nil {
+			return response, err
+		}
 		allowNewCandidates := i == 0
 		truncated, err := scanTextV2SearchPostingBlocksTerm(snap, catalog, ctx, &cache, term, candidates, allowNewCandidates, candidateLimit, maxPostingsScanned, allowSet, &response.Stats)
 		if err != nil {

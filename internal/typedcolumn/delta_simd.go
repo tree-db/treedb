@@ -412,63 +412,7 @@ func unpackDeltaBitpackBlock(dst []int64, payload []byte, n int, bitWidth uint8,
 			return errDeltaBitpackNonZeroPadding()
 		}
 	}
-	_ = dst[n-1]
-	switch bitWidth {
-	case 8:
-		_ = payload[n-1]
-		for i := 0; i < n; i++ {
-			dst[i] = minDelta + int64(payload[i])
-		}
-	case 16:
-		_ = payload[n*2-1]
-		for i := 0; i < n; i++ {
-			dst[i] = minDelta + int64(binary.LittleEndian.Uint16(payload[i*2:]))
-		}
-	case 32:
-		_ = payload[n*4-1]
-		for i := 0; i < n; i++ {
-			dst[i] = minDelta + int64(binary.LittleEndian.Uint32(payload[i*4:]))
-		}
-	case 64:
-		_ = payload[n*8-1]
-		for i := 0; i < n; i++ {
-			dst[i] = minDelta + int64(binary.LittleEndian.Uint64(payload[i*8:]))
-		}
-	default:
-		w := uint(bitWidth)
-		mask := (uint64(1) << w) - 1
-		var buf uint64
-		var avail uint
-		bytePos := 0
-		plen := len(payload)
-		for i := 0; i < n; i++ {
-			var u uint64
-			if avail >= w {
-				u = buf & mask
-				buf >>= w
-				avail -= w
-			} else if bytePos+8 <= plen {
-				next := binary.LittleEndian.Uint64(payload[bytePos:])
-				bytePos += 8
-				need := w - avail
-				u = (buf | (next << avail)) & mask
-				buf = next >> need
-				avail = 64 - need
-			} else {
-				var next uint64
-				rem := plen - bytePos
-				for b := 0; b < rem; b++ {
-					next |= uint64(payload[bytePos+b]) << uint(b*8)
-				}
-				bytePos = plen
-				need := w - avail
-				u = (buf | (next << avail)) & mask
-				buf = next >> need
-				avail = uint(rem*8) - need
-			}
-			dst[i] = minDelta + int64(u)
-		}
-	}
+	unpackDeltaBitpackValues(dst, payload, n, bitWidth, minDelta)
 	return nil
 }
 

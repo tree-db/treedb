@@ -49,7 +49,7 @@ Live Lean-to-Go verification caught 5 real defects:
 CGO_ENABLED=0 go test -trimpath -short -count=1 ./internal/crc ./internal/rootpublication ./internal/powerlossoracle ./internal/proofs/...
 TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle" TREEDB_REQUIRE_LEAN_ORACLE=1 go test -trimpath -race -count=1 ./internal/proofs/...
 CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset smoke
-CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence /tmp/pl-verify
+CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out /tmp/pl-verify
 TREEDB_POWERLOSS_EVIDENCE_ROOT=/tmp/pl-verify TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle" TREEDB_REQUIRE_LEAN_ORACLE=1 go test -trimpath -race -count=1 ./internal/powerlossoracle -run '^TestPowerLossContinuousWitnessesMatchLeanCrashOracle$'
 ```
 

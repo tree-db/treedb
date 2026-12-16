@@ -15,7 +15,11 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/tree-db/compress/gzip"
 	backenddb "treedb.dev/engine/db"
@@ -1030,4 +1034,1013 @@ func TestIngestFiles_TSVTypedColumnStore(t *testing.T) {
 	if res.RowsInserted != 2 || res.RowsSkipped != 2 {
 		t.Fatalf("got %+v, want rows=2 skipped=2", res)
 	}
+}
+
+func TestIngestFiles_SingleFileParallelLineChunkedParity(t *testing.T) {
+	prevChunk := ingestLineChunkBytesOverride.Swap(512)
+	defer ingestLineChunkBytesOverride.Store(prevChunk)
+
+	dataDir := t.TempDir()
+
+	// 1. Single multi-chunk .tsv.gz with header, nulls, escapes, CRLF, and no trailing newline.
+	var tsvBuf strings.Builder
+	tsvBuf.WriteString("_id\tkind\tseq\tsmall\tu32\tscore\tactive\tnote\r\n")
+	const nRows = 300
+	for i := 0; i < nRows; i++ {
+		note := fmt.Sprintf("hello\\trow_%d\\nline", i)
+		if i%5 == 0 {
+			note = `\N`
+		}
+		sep := "\n"
+		if i%3 == 0 {
+			sep = "\r\n"
+		}
+		if i == nRows-1 {
+			sep = "" // exercise EOF without trailing newline
+		}
+		fmt.Fprintf(&tsvBuf, "id_%04d\tk%d\t%d\t%d\t%d\t%.2f\t%v\t%s%s",
+			i, i%7, int64(i*13-500), int8((i%200)-100), uint32(i*17+1), float64(i)*0.25, i%2 == 0, note, sep)
+	}
+	tsvPlainPath := filepath.Join(dataDir, "wide.tsv")
+	tsvGzPath := filepath.Join(dataDir, "wide.tsv.gz")
+	ingestFilesWritePlain(t, tsvPlainPath, tsvBuf.String())
+	ingestFilesWriteGzip(t, tsvGzPath, tsvBuf.String())
+
+	// 2. Single multi-chunk .ndjson.gz with blank lines & explicit IDs.
+	var jsonBuf strings.Builder
+	for i := 0; i < nRows; i++ {
+		if i%17 == 0 {
+			jsonBuf.WriteString("   \n")
+		}
+		fmt.Fprintf(&jsonBuf, "{\"_id\":\"j_%04d\",\"kind\":\"k%d\",\"seq\":%d,\"small\":%d,\"u32\":%d,\"score\":%.2f,\"active\":%v}\n",
+			i, i%7, int64(i*13-500), int8((i%200)-100), uint32(i*17+1), float64(i)*0.25, i%2 == 0)
+	}
+	jsonGzPath := filepath.Join(dataDir, "wide.ndjson.gz")
+	ingestFilesWriteGzip(t, jsonGzPath, jsonBuf.String())
+
+	makeColMeta := func(name string, omitPK bool) *CollectionMeta {
+		return &CollectionMeta{
+			Name: name,
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				PrimaryLayout:  PrimaryLayoutColumnShredded,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:                 true,
+					OmitPrimaryKeyIndex:     omitPK,
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					AssetManager:            &ColumnAssetManagerConfig{Namespace: name},
+					Columns: []ColumnStoreColumn{
+						{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+						{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+						{Name: "seq", Path: "seq", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+						{Name: "small", Path: "small", ValueType: ColumnStoreValueInt8, Owner: TypedStorageOwnerColumnPart},
+						{Name: "u32", Path: "u32", ValueType: ColumnStoreValueUint32, Owner: TypedStorageOwnerColumnPart},
+						{Name: "score", Path: "score", ValueType: ColumnStoreValueDouble, Owner: TypedStorageOwnerColumnPart},
+						{Name: "active", Path: "active", ValueType: ColumnStoreValueBool, Owner: TypedStorageOwnerColumnPart},
+						{Name: "note", Path: "note", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			},
+		}
+	}
+
+	type testCase struct {
+		name      string
+		path      string
+		cmdWAL    bool
+		omitPK    bool
+		opts      IngestFilesOptions
+		scanCols  []string
+	}
+	cases := []testCase{
+		{
+			name:   "tsv_plain_omit_pk",
+			path:   tsvPlainPath,
+			cmdWAL: true,
+			omitPK: true,
+			opts:   IngestFilesOptions{Format: IngestFilesFormatTSV, TSVHasHeader: true, BatchSize: 64},
+		},
+		{
+			name:   "tsv_gz_with_pk",
+			path:   tsvGzPath,
+			cmdWAL: true,
+			omitPK: false,
+			opts:   IngestFilesOptions{Format: IngestFilesFormatTSV, TSVHasHeader: true, BatchSize: 64},
+		},
+		{
+			name:   "ndjson_gz_with_pk",
+			path:   jsonGzPath,
+			cmdWAL: true,
+			omitPK: false,
+			opts:   IngestFilesOptions{Format: IngestFilesFormatNDJSON, BatchSize: 64},
+		},
+	}
+
+	scanAll := func(t *testing.T, col *Collection) []string {
+		t.Helper()
+		var lines []string
+		colNames := []string{"_id", "kind", "seq", "small", "u32", "score", "active", "note"}
+		_, err := col.ScanProjectedColumnsParallel(context.Background(), colNames, ColumnarBatchScanOptions{Workers: 1}, func(_ int, batch *ProjectedColumnBatch) error {
+			for r := 0; r < batch.Rows; r++ {
+				idStr := batch.Columns[0].Strings[r]
+				if len(batch.Columns[0].Dict) > 0 {
+					idStr = batch.Columns[0].Dict[batch.Columns[0].DictCodes[r]]
+				}
+				kindStr := batch.Columns[1].Dict[batch.Columns[1].DictCodes[r]]
+				noteStr := "<NULL>"
+				if batch.Columns[7].Valid == nil || batch.Columns[7].Valid[r] {
+					noteStr = batch.Columns[7].Dict[batch.Columns[7].DictCodes[r]]
+				}
+				lines = append(lines, fmt.Sprintf("%s|%s|%d|%d|%d|%.2f|%v|%s",
+					idStr, kindStr, batch.Columns[2].Int64s[r], batch.Columns[3].Int64s[r],
+					batch.Columns[4].Int64s[r], batch.Columns[5].Float64s[r], batch.Columns[6].Bools[r], noteStr))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+		}
+		sort.Strings(lines)
+		return lines
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runOne := func(workers int) (IngestFilesResult, []string) {
+				dbDir := t.TempDir()
+				if tc.cmdWAL {
+					enableColumnRetainedPlacementCommandWAL(t, dbDir)
+				}
+				d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+				if err != nil {
+					t.Fatalf("open db: %v", err)
+				}
+				defer func() { _ = d.Close() }()
+				mgr := NewCollectionManager(d)
+				defer func() { _ = mgr.Close() }()
+				meta := makeColMeta("col_"+tc.name, tc.omitPK)
+				if _, err := mgr.CreateCollection(meta); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				col, err := mgr.OpenCollection(meta.Name)
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				opts := tc.opts
+				opts.Workers = workers
+				res, err := col.IngestFiles(context.Background(), []string{tc.path}, opts)
+				if err != nil {
+					t.Fatalf("IngestFiles(workers=%d): %v", workers, err)
+				}
+				return res, scanAll(t, col)
+			}
+
+			res1, rows1 := runOne(1)
+			res4, rows4 := runOne(4)
+			if res1.FilesProcessed != 1 || res4.FilesProcessed != 1 {
+				t.Fatalf("FilesProcessed w1=%d w4=%d want 1", res1.FilesProcessed, res4.FilesProcessed)
+			}
+			if res1.RowsInserted != nRows || res4.RowsInserted != nRows {
+				t.Fatalf("RowsInserted w1=%d w4=%d want %d", res1.RowsInserted, res4.RowsInserted, nRows)
+			}
+			if res1.BytesRead <= 0 || res1.BytesRead != res4.BytesRead {
+				t.Fatalf("BytesRead mismatch w1=%d w4=%d", res1.BytesRead, res4.BytesRead)
+			}
+			if !reflect.DeepEqual(rows1, rows4) {
+				t.Fatalf("Workers=1 vs Workers=4 row parity mismatch (len w1=%d w4=%d)", len(rows1), len(rows4))
+			}
+		})
+	}
+}
+
+func TestIngestFiles_ParallelLineChunkedErrorsEdgeCasesAndRowSchema(t *testing.T) {
+	prevChunk := ingestLineChunkBytesOverride.Swap(256)
+	defer ingestLineChunkBytesOverride.Store(prevChunk)
+
+	dataDir := t.TempDir()
+
+	// 1. Empty file and header-only TSV file.
+	emptyPath := filepath.Join(dataDir, "empty.ndjson")
+	headerOnlyPath := filepath.Join(dataDir, "hdr_only.tsv")
+	ingestFilesWritePlain(t, emptyPath, "")
+	ingestFilesWritePlain(t, headerOnlyPath, "a\tb\tc\n")
+
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "edge_docs", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	resEmpty, err := col.IngestFiles(context.Background(), []string{emptyPath}, IngestFilesOptions{Workers: 4})
+	if err != nil || resEmpty.FilesProcessed != 1 || resEmpty.RowsInserted != 0 {
+		t.Fatalf("empty file: res=%+v err=%v", resEmpty, err)
+	}
+	resHdr, err := col.IngestFiles(context.Background(), []string{headerOnlyPath}, IngestFilesOptions{Workers: 4, TSVHasHeader: true})
+	if err != nil || resHdr.FilesProcessed != 1 || resHdr.RowsInserted != 0 {
+		t.Fatalf("header-only file: res=%+v err=%v", resHdr, err)
+	}
+
+	// 2. Malformed line in later chunk under ON_ERROR=stop vs ON_ERROR=ignore.
+	var badBuf strings.Builder
+	for i := 0; i < 40; i++ {
+		if i == 25 {
+			badBuf.WriteString("{malformed json line\n")
+			continue
+		}
+		fmt.Fprintf(&badBuf, "{\"_id\":\"r_%03d\",\"v\":%d}\n", i, i)
+	}
+	badPath := filepath.Join(dataDir, "bad_chunk.ndjson")
+	ingestFilesWritePlain(t, badPath, badBuf.String())
+
+	colStop := ingestFilesCreateCollection(t, mgr, "chunk_stop", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	resStop, err := colStop.IngestFiles(context.Background(), []string{badPath}, IngestFilesOptions{
+		Workers: 4,
+		OnError: IngestFilesOnErrorStop,
+	})
+	if err == nil {
+		t.Fatal("expected error under ON_ERROR=stop in chunked mode, got nil")
+	}
+	if !strings.Contains(err.Error(), ":26:") {
+		t.Fatalf("expected accurate line number :26: in error, got: %v", err)
+	}
+	if resStop.FilesProcessed != 0 {
+		t.Fatalf("failed file should not increment FilesProcessed, got %d", resStop.FilesProcessed)
+	}
+	if resStop.BytesRead <= 0 {
+		t.Fatalf("expected BytesRead > 0 when chunked feeder stops/cancels on error, got %d", resStop.BytesRead)
+	}
+
+	colIgn := ingestFilesCreateCollection(t, mgr, "chunk_ign", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	beforeChunks := ingestLineTestChunksDispatched.Load()
+	beforeCarries := ingestLineTestCarrySplits.Load()
+	resIgn, err := colIgn.IngestFiles(context.Background(), []string{badPath}, IngestFilesOptions{
+		Workers: 4,
+		OnError: IngestFilesOnErrorIgnore,
+	})
+	if err != nil {
+		t.Fatalf("ON_ERROR=ignore failed: %v", err)
+	}
+	if chunks := ingestLineTestChunksDispatched.Load() - beforeChunks; chunks < 3 {
+		t.Fatalf("expected multi-chunk splitting with 256B override, got %d chunks", chunks)
+	}
+	if carries := ingestLineTestCarrySplits.Load() - beforeCarries; carries < 1 {
+		t.Fatalf("expected cross-chunk line carry splits with 256B override, got %d carries", carries)
+	}
+	if resIgn.FilesProcessed != 1 || resIgn.RowsInserted != 39 || resIgn.RowsSkipped != 1 {
+		t.Fatalf("got %+v, want files=1 inserted=39 skipped=1", resIgn)
+	}
+
+	// 3. MaxLineBytes enforcement across chunk carry boundary.
+	longPath := filepath.Join(dataDir, "long.ndjson")
+	ingestFilesWritePlain(t, longPath, "{\"_id\":\"ok\",\"v\":1}\n{\"_id\":\"too_long\",\"pad\":\""+strings.Repeat("x", 600)+"\"}\n")
+	colLong := ingestFilesCreateCollection(t, mgr, "chunk_long", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	if _, err := colLong.IngestFiles(context.Background(), []string{longPath}, IngestFilesOptions{
+		Workers:      4,
+		MaxLineBytes: 200,
+	}); err == nil || !strings.Contains(err.Error(), "line exceeds max length") {
+		t.Fatalf("expected line exceeds max length error, got: %v", err)
+	}
+
+	// 4. Single-file RowSchema TSV with Workers=4 and direct TD1D bootstrap + streaming.
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "name", Type: RowColString},
+			{Name: "score", Type: RowColFloat64, Nullable: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	rowOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine: %v", err)
+	}
+	colRow := ingestFilesCreateCollection(t, mgr, "chunk_row_schema", rowOpts)
+	var rowTSV strings.Builder
+	rowTSV.WriteString("id\tname\tscore\n")
+	for i := 0; i < 250; i++ {
+		if i%10 == 0 {
+			fmt.Fprintf(&rowTSV, "%d\tuser_%d\t\\N\n", i, i)
+		} else {
+			fmt.Fprintf(&rowTSV, "%d\tuser_%d\t%.1f\n", i, i, float64(i)*0.5)
+		}
+	}
+	rowTSVPath := filepath.Join(dataDir, "row_schema.tsv")
+	ingestFilesWritePlain(t, rowTSVPath, rowTSV.String())
+	resRow, err := colRow.IngestFiles(context.Background(), []string{rowTSVPath}, IngestFilesOptions{
+		Format:       IngestFilesFormatTSV,
+		TSVHasHeader: true,
+		Workers:      4,
+		BatchSize:    40,
+	})
+	if err != nil {
+		t.Fatalf("RowSchema chunked TSV: %v", err)
+	}
+	if resRow.FilesProcessed != 1 || resRow.RowsInserted != 250 {
+		t.Fatalf("RowSchema chunked TSV got %+v, want files=1 rows=250", resRow)
+	}
+}
+
+func BenchmarkIngestFiles_SingleFileWide64Col(b *testing.B) {
+	const (
+		numCols = 64
+		numRows = 50_000
+	)
+	colDefs := make([]ColumnStoreColumn, numCols)
+	colNames := make([]string, numCols)
+	for c := 0; c < numCols; c++ {
+		name := fmt.Sprintf("c%02d", c)
+		colNames[c] = name
+		switch c % 4 {
+		case 0:
+			colDefs[c] = ColumnStoreColumn{Name: name, Path: name, ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart}
+		case 1:
+			colDefs[c] = ColumnStoreColumn{Name: name, Path: name, ValueType: ColumnStoreValueInt32, Owner: TypedStorageOwnerColumnPart}
+		case 2:
+			colDefs[c] = ColumnStoreColumn{Name: name, Path: name, ValueType: ColumnStoreValueUint16, Owner: TypedStorageOwnerColumnPart}
+		default:
+			colDefs[c] = ColumnStoreColumn{Name: name, Path: name, ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart}
+		}
+	}
+
+	dataDir := b.TempDir()
+	var tsvBuf strings.Builder
+	tsvBuf.WriteString(strings.Join(colNames, "\t"))
+	tsvBuf.WriteByte('\n')
+	var jsonBuf strings.Builder
+	for r := 0; r < numRows; r++ {
+		jsonBuf.WriteByte('{')
+		for c := 0; c < numCols; c++ {
+			if c > 0 {
+				tsvBuf.WriteByte('\t')
+				jsonBuf.WriteByte(',')
+			}
+			switch c % 4 {
+			case 0:
+				v := int64(r*31 + c*7)
+				fmt.Fprintf(&tsvBuf, "%d", v)
+				fmt.Fprintf(&jsonBuf, "\"%s\":%d", colNames[c], v)
+			case 1:
+				v := int32((r*17 + c) % 100000)
+				fmt.Fprintf(&tsvBuf, "%d", v)
+				fmt.Fprintf(&jsonBuf, "\"%s\":%d", colNames[c], v)
+			case 2:
+				v := uint16((r + c*13) % 60000)
+				fmt.Fprintf(&tsvBuf, "%d", v)
+				fmt.Fprintf(&jsonBuf, "\"%s\":%d", colNames[c], v)
+			default:
+				s := fmt.Sprintf("val_%02d_%04d", c, r%2048)
+				tsvBuf.WriteString(s)
+				fmt.Fprintf(&jsonBuf, "\"%s\":\"%s\"", colNames[c], s)
+			}
+		}
+		tsvBuf.WriteByte('\n')
+		jsonBuf.WriteString("}\n")
+	}
+	tsvPath := filepath.Join(dataDir, "wide64.tsv")
+	tsvGzPath := filepath.Join(dataDir, "wide64.tsv.gz")
+	jsonPath := filepath.Join(dataDir, "wide64.jsonl")
+	if err := os.WriteFile(tsvPath, []byte(tsvBuf.String()), 0o644); err != nil {
+		b.Fatalf("write tsv: %v", err)
+	}
+	if err := os.WriteFile(jsonPath, []byte(jsonBuf.String()), 0o644); err != nil {
+		b.Fatalf("write jsonl: %v", err)
+	}
+	{
+		var gzBytes bytes.Buffer
+		gz := gzip.NewWriter(&gzBytes)
+		if _, err := gz.Write([]byte(tsvBuf.String())); err != nil {
+			b.Fatalf("gzip write: %v", err)
+		}
+		if err := gz.Close(); err != nil {
+			b.Fatalf("gzip close: %v", err)
+		}
+		if err := os.WriteFile(tsvGzPath, gzBytes.Bytes(), 0o644); err != nil {
+			b.Fatalf("write tsv.gz: %v", err)
+		}
+	}
+
+	workerCounts := []int{1}
+	if maxP := runtime.GOMAXPROCS(0); maxP > 1 {
+		workerCounts = append(workerCounts, maxP)
+	}
+	formats := []struct {
+		name string
+		path string
+		opts IngestFilesOptions
+	}{
+		{name: "tsv", path: tsvPath, opts: IngestFilesOptions{Format: IngestFilesFormatTSV, TSVHasHeader: true, BatchSize: 16_384}},
+		{name: "tsv_gz", path: tsvGzPath, opts: IngestFilesOptions{Format: IngestFilesFormatTSV, TSVHasHeader: true, BatchSize: 16_384}},
+		{name: "jsonl", path: jsonPath, opts: IngestFilesOptions{Format: IngestFilesFormatJSONL, BatchSize: 16_384}},
+	}
+
+	for _, fm := range formats {
+		for _, w := range workerCounts {
+			b.Run(fmt.Sprintf("%s/workers=%d", fm.name, w), func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					b.StopTimer()
+					dbDir := b.TempDir()
+					if err := backenddb.SaveFormatConfig(dbDir, backenddb.FormatConfig{
+						RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+					}); err != nil {
+						b.Fatalf("SaveFormatConfig: %v", err)
+					}
+					d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable, DisableBackgroundPrune: true})
+					if err != nil {
+						b.Fatalf("open db: %v", err)
+					}
+					mgr := NewCollectionManager(d)
+					if _, err := mgr.CreateCollection(&CollectionMeta{
+						Name: "wide64",
+						Options: CollectionOptions{
+							DocumentFormat: DocumentFormatJSON,
+							PrimaryLayout:  PrimaryLayoutColumnShredded,
+							ColumnStore: &ColumnStoreConfig{
+								Enabled:                 true,
+								OmitPrimaryKeyIndex:     true,
+								RetainedPayload:         ColumnRetainedPayloadNonColumn,
+								RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+								AssetManager:            &ColumnAssetManagerConfig{Namespace: "wide64"},
+								Columns:                 colDefs,
+							},
+						},
+					}); err != nil {
+						b.Fatalf("CreateCollection: %v", err)
+					}
+					col, err := mgr.OpenCollection("wide64")
+					if err != nil {
+						b.Fatalf("OpenCollection: %v", err)
+					}
+					opts := fm.opts
+					opts.Workers = w
+					b.StartTimer()
+					res, err := col.IngestFiles(context.Background(), []string{fm.path}, opts)
+					b.StopTimer()
+					if err != nil {
+						b.Fatalf("IngestFiles: %v", err)
+					}
+					if res.RowsInserted != numRows {
+						b.Fatalf("RowsInserted=%d want %d", res.RowsInserted, numRows)
+					}
+					_ = mgr.Close()
+					_ = d.Close()
+				}
+				b.ReportMetric(float64(numRows), "rows/op")
+			})
+		}
+	}
+}
+
+func TestIngestFiles_TSVInvalidUTF8Parity(t *testing.T) {
+	// Exercise invalid UTF-8 inputs (both raw invalid bytes and TSV octal escape \377)
+	// and verify direct-declared TSV decoding (decodeTSVDeclaredOnly and
+	// encodeTSVDocumentAndDeclared) matches appendIngestJSONStringBytes + JSON
+	// decoding byte-for-byte.
+	type caseSpec struct {
+		name      string
+		tsvLine   []byte
+		rawField  []byte
+		wantValid bool
+	}
+	cases := []caseSpec{
+		{
+			name:      "octal_377_escape",
+			tsvLine:   []byte("id-1\tprefix\\377suffix"),
+			rawField:  []byte("prefix\xffsuffix"),
+			wantValid: false,
+		},
+		{
+			name:      "consecutive_invalid_bytes",
+			tsvLine:   []byte("id-2\ta\xff\xfeb"),
+			rawField:  []byte("a\xff\xfeb"),
+			wantValid: false,
+		},
+		{
+			name:      "truncated_multibyte_and_valid_utf8",
+			tsvLine:   []byte("id-3\tcaf\xc3\xa9-\xc3"),
+			rawField:  []byte("caf\xc3\xa9-\xc3"),
+			wantValid: false,
+		},
+		{
+			name:      "literal_fffd_and_ascii",
+			tsvLine:   []byte("id-4\tok-\xef\xbf\xbd-end"),
+			rawField:  []byte("ok-\xef\xbf\xbd-end"),
+			wantValid: true,
+		},
+	}
+
+	// 0. Invalid UTF-8 TSV header disables direct declared decoding; valid UTF-8
+	// (including valid U+FFFD) keeps direct declared decoding enabled.
+	hdrMeta := CollectionMeta{
+		Name: "tsv_utf8_hdr",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "val", Path: "val", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}
+	if badHdrPlan := buildIngestTSVPlan([]string{"_id", "val", "bad\xffhdr"}, hdrMeta); badHdrPlan.canDirectDecodeDeclared {
+		t.Fatalf("expected invalid UTF-8 TSV header to disable canDirectDecodeDeclared")
+	}
+	if validFFFDPlan := buildIngestTSVPlan([]string{"_id", "val", "ok\uFFFDhdr"}, hdrMeta); !validFFFDPlan.canDirectDecodeDeclared {
+		t.Fatalf("expected valid UTF-8 U+FFFD TSV header to keep canDirectDecodeDeclared=true")
+	}
+
+	// 1. Direct unit parity against appendIngestJSONStringBytes + json.Unmarshal
+	// for both normalizeIngestTSVUTF8Bytes and decodeTSVDeclaredOnly / encodeTSVDocumentAndDeclared.
+	meta := CollectionMeta{
+		Name: "tsv_utf8",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "val", Path: "val", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}
+	plan := buildIngestTSVPlan([]string{"_id", "val"}, meta)
+	if !plan.canDirectDecodeDeclared {
+		t.Fatalf("expected plan.canDirectDecodeDeclared=true")
+	}
+	ws := &ingestWorkerState{}
+	interner := ws.getDeclaredStringInterner()
+	var scratch []byte
+	wantByID := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		jsonEncoded := appendIngestJSONStringBytes(nil, tc.rawField)
+		var wantStr string
+		if err := json.Unmarshal(jsonEncoded, &wantStr); err != nil {
+			t.Fatalf("%s: json.Unmarshal(%q): %v", tc.name, string(jsonEncoded), err)
+		}
+		if !utf8.ValidString(wantStr) {
+			t.Fatalf("%s: reference decoded string is not valid UTF-8: %x", tc.name, wantStr)
+		}
+		norm, nextScratch := normalizeIngestTSVUTF8Bytes(scratch, tc.rawField)
+		scratch = nextScratch
+		if string(norm) != wantStr {
+			t.Fatalf("%s: normalizeIngestTSVUTF8Bytes=%x want %x", tc.name, norm, wantStr)
+		}
+
+		var unesc []byte
+		fields := splitIngestTSVLineBoundedInto(nil, &unesc, tc.tsvLine, 2)
+		if len(fields) != 2 {
+			t.Fatalf("%s: split len=%d want 2", tc.name, len(fields))
+		}
+		dstOnly := make([]columnDeclaredValue, 1)
+		idOnly, err := ws.decodeTSVDeclaredOnly(plan, fields, dstOnly, interner)
+		if err != nil {
+			t.Fatalf("%s: decodeTSVDeclaredOnly: %v", tc.name, err)
+		}
+		if dstOnly[0].String != wantStr {
+			t.Fatalf("%s: decodeTSVDeclaredOnly=%x want %x", tc.name, dstOnly[0].String, wantStr)
+		}
+		dstBoth := make([]columnDeclaredValue, 1)
+		idBoth, docBoth, err := ws.encodeTSVDocumentAndDeclared(plan, fields, dstBoth, interner)
+		if err != nil {
+			t.Fatalf("%s: encodeTSVDocumentAndDeclared: %v", tc.name, err)
+		}
+		if string(idOnly) != string(idBoth) {
+			t.Fatalf("%s: id mismatch %q vs %q", tc.name, idOnly, idBoth)
+		}
+		if dstBoth[0].String != wantStr {
+			t.Fatalf("%s: encodeTSVDocumentAndDeclared=%x want %x", tc.name, dstBoth[0].String, wantStr)
+		}
+		var docMap map[string]string
+		if err := json.Unmarshal(docBoth, &docMap); err != nil {
+			t.Fatalf("%s: json.Unmarshal docBoth: %v", tc.name, err)
+		}
+		if docMap["val"] != wantStr {
+			t.Fatalf("%s: JSON doc val=%x want %x", tc.name, docMap["val"], wantStr)
+		}
+		wantByID[string(idBoth)] = wantStr
+	}
+
+	// 2. End-to-end IngestFiles parity on a ColumnStore collection across 1 and 4 workers.
+	tsvPath := filepath.Join(t.TempDir(), "invalid_utf8.tsv")
+	var fileBuf bytes.Buffer
+	fileBuf.WriteString("_id\tval\n")
+	for _, tc := range cases {
+		fileBuf.Write(tc.tsvLine)
+		fileBuf.WriteByte('\n')
+	}
+	if err := os.WriteFile(tsvPath, fileBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write tsv: %v", err)
+	}
+
+	prevChunk := ingestLineChunkBytesOverride.Swap(32)
+	defer ingestLineChunkBytesOverride.Store(prevChunk)
+
+	for _, workers := range []int{1, 4} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+				RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+			}); err != nil {
+				t.Fatalf("SaveFormatConfig: %v", err)
+			}
+			db, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "tsv_utf8",
+				Options: CollectionOptions{
+					DocumentFormat: DocumentFormatJSON,
+					PrimaryLayout:  PrimaryLayoutColumnShredded,
+					ColumnStore: &ColumnStoreConfig{
+						Enabled:                 true,
+						RetainedPayload:         ColumnRetainedPayloadNonColumn,
+						RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+						AssetManager:            &ColumnAssetManagerConfig{Namespace: "tsv_utf8"},
+						Columns: []ColumnStoreColumn{
+							{Name: "_id", Path: "_id", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+							{Name: "val", Path: "val", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+						},
+					},
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("tsv_utf8")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			res, err := col.IngestFiles(context.Background(), []string{tsvPath}, IngestFilesOptions{
+				Format:       IngestFilesFormatTSV,
+				TSVHasHeader: true,
+				Workers:      workers,
+				BatchSize:    2,
+			})
+			if err != nil {
+				t.Fatalf("IngestFiles: %v", err)
+			}
+			if res.RowsInserted != int64(len(cases)) {
+				t.Fatalf("RowsInserted=%d want %d", res.RowsInserted, len(cases))
+			}
+
+			readProjectedString := func(col ProjectedColumnSlice, r int) string {
+				if len(col.Dict) > 0 {
+					return col.Dict[col.DictCodes[r]]
+				}
+				if len(col.DictBytes) > 0 {
+					return string(col.DictBytes[col.DictCodes[r]])
+				}
+				return col.Strings[r]
+			}
+			gotByID := make(map[string]string, len(cases))
+			_, err = col.ScanProjectedColumnsParallel(context.Background(), []string{"_id", "val"}, ColumnarBatchScanOptions{Workers: 1}, func(_ int, batch *ProjectedColumnBatch) error {
+				for r := 0; r < batch.Rows; r++ {
+					idStr := readProjectedString(batch.Columns[0], r)
+					valStr := readProjectedString(batch.Columns[1], r)
+					gotByID[idStr] = valStr
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+			}
+			if len(gotByID) != len(wantByID) {
+				t.Fatalf("scanned %d rows want %d", len(gotByID), len(wantByID))
+			}
+			for id, want := range wantByID {
+				got, ok := gotByID[id]
+				if !ok {
+					t.Fatalf("missing row %q", id)
+				}
+				if got != want {
+					t.Fatalf("row %q projected val=%x want %x", id, got, want)
+				}
+				rawDoc, err := col.Get([]byte(id))
+				if err != nil {
+					t.Fatalf("Get(%q): %v", id, err)
+				}
+				var m map[string]string
+				if err := json.Unmarshal(rawDoc, &m); err != nil {
+					t.Fatalf("Unmarshal Get(%q): %v", id, err)
+				}
+				if m["val"] != want {
+					t.Fatalf("row %q Get val=%x want %x", id, m["val"], want)
+				}
+			}
+		})
+	}
+}
+
+func TestIngestFiles_MalformedFirstTSVThenJSONLBatchMode(t *testing.T) {
+	// 1. Direct omitJSON=true worker-state check: when WAL/change-stream are disabled
+	// and the first TSV record fails under OnError=ignore, tentative batchOmittedDocs /
+	// batchHasDeclared flags must be cleared so a subsequent JSONL appendDoc succeeds.
+	{
+		meta := CollectionMeta{
+			Name: "tsv_omit_reset",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				PrimaryLayout:  PrimaryLayoutColumnShredded,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled: true,
+					Columns: []ColumnStoreColumn{
+						{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+						{Name: "v", Path: "v", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			},
+		}
+		plan := buildIngestTSVPlan([]string{"k", "v"}, meta)
+		if !plan.canDirectDecodeDeclared || !plan.allProjectedDeclared {
+			t.Fatalf("expected all-declared direct TSV plan")
+		}
+		var skipped atomic.Int64
+		var ineligible atomic.Bool
+		ws := &ingestWorkerState{
+			docFormat:          DocumentFormatJSON,
+			canPrebuildColumn:  true,
+			preparedIneligible: &ineligible,
+			opts: IngestFilesOptions{
+				BatchSize:        100,
+				TargetBatchBytes: 1 << 20,
+				OnError:          IngestFilesOnErrorIgnore,
+			},
+			rowsSkipped: &skipped,
+		}
+		defer ws.cleanup()
+		_, useDirect, allDecl, omitJSON := ws.tsvColumnPrebuildFlags(plan)
+		if !useDirect || !allDecl || !omitJSON {
+			t.Fatalf("expected omitJSON=true when col/WAL is nil, got useDirect=%v allDecl=%v omitJSON=%v", useDirect, allDecl, omitJSON)
+		}
+		if err := ws.processTSVDataLine(context.Background(), "bad.tsv", 2, []byte("not_an_int\tbad_row"), []string{"k", "v"}, plan, 3); err != nil {
+			t.Fatalf("processTSVDataLine malformed row: %v", err)
+		}
+		if skipped.Load() != 1 {
+			t.Fatalf("expected 1 skipped row, got %d", skipped.Load())
+		}
+		if ws.batchOmittedDocs || ws.batchHasDeclared || ws.batchTrustedJSON || ws.batchAllDeclared {
+			t.Fatalf("stale TSV batch mode flags after failed first row: omitted=%v hasDecl=%v trusted=%v allDecl=%v",
+				ws.batchOmittedDocs, ws.batchHasDeclared, ws.batchTrustedJSON, ws.batchAllDeclared)
+		}
+		// Even if stale flags were somehow left on an empty batch, appendDoc must reset them.
+		ws.batchOmittedDocs = true
+		ws.batchHasDeclared = true
+		if err := ws.appendDoc(context.Background(), []byte("j1"), []byte(`{"_id":"j1","k":42,"v":"ok1"}`)); err != nil {
+			t.Fatalf("appendDoc after failed TSV row: %v", err)
+		}
+		if ws.batchOmittedDocs || ws.batchHasDeclared {
+			t.Fatalf("appendDoc did not clear stale mode flags on empty batch")
+		}
+	}
+
+	// 2. End-to-end IngestFiles with Workers=1, OnError=ignore: malformed first
+	// all-declared TSV file followed by a valid JSONL file on a ColumnStore collection.
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	db, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "tsv_then_jsonl",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				AssetManager:            &ColumnAssetManagerConfig{Namespace: "tsv_then_jsonl"},
+				Columns: []ColumnStoreColumn{
+					{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "v", Path: "v", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tsv_then_jsonl")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	dataDir := t.TempDir()
+	badTSV := filepath.Join(dataDir, "01_bad.tsv")
+	goodJSONL := filepath.Join(dataDir, "02_good.jsonl")
+	ingestFilesWritePlain(t, badTSV, "k\tv\nnot_an_int\tbad_row\n")
+	ingestFilesWritePlain(t, goodJSONL, "{\"_id\":\"j1\",\"k\":42,\"v\":\"ok1\"}\n{\"_id\":\"j2\",\"k\":99,\"v\":\"ok2\"}\n")
+
+	res, err := col.IngestFiles(context.Background(), []string{badTSV, goodJSONL}, IngestFilesOptions{
+		Workers:      1,
+		TSVHasHeader: true,
+		OnError:      IngestFilesOnErrorIgnore,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(badTSV, goodJSONL): %v", err)
+	}
+	if res.RowsSkipped != 1 || res.RowsInserted != 2 || res.FilesProcessed != 2 {
+		t.Fatalf("unexpected result: %+v (want skipped=1 inserted=2 files=2)", res)
+	}
+	doc1, err := col.Get([]byte("j1"))
+	if err != nil || !strings.Contains(string(doc1), `"ok1"`) {
+		t.Fatalf("Get(j1)=%q err=%v", string(doc1), err)
+	}
+}
+
+func TestIngestFiles_RejectedTSVRowRetainsNoDictStrings(t *testing.T) {
+	// Under OnError=ignore, a TSV row that has valid string columns before a
+	// failing numeric column must not leak those strings into the worker interner.
+	meta := CollectionMeta{
+		Name: "tsv_reject_dict",
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "s1", Path: "s1", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+					{Name: "s2", Path: "s2", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+					{Name: "n", Path: "n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}
+	plan := buildIngestTSVPlan([]string{"s1", "s2", "n"}, meta)
+	if !plan.canDirectDecodeDeclared {
+		t.Fatalf("expected canDirectDecodeDeclared=true")
+	}
+
+	ws := &ingestWorkerState{}
+	defer ws.cleanup()
+	interner := ws.getDeclaredStringInterner()
+	var unesc []byte
+	for i := 0; i < 100; i++ {
+		line := []byte(fmt.Sprintf("unique_str_a_%04d\tunique_str_b_%04d\tnot_a_number", i, i))
+		fields := splitIngestTSVLineBoundedInto(nil, &unesc, line, 3)
+		dst := make([]columnDeclaredValue, 3)
+		if _, err := ws.decodeTSVDeclaredOnly(plan, fields, dst, interner); err == nil {
+			t.Fatalf("row %d: expected decodeTSVDeclaredOnly error", i)
+		}
+		if _, _, err := ws.encodeTSVDocumentAndDeclared(plan, fields, dst, interner); err == nil {
+			t.Fatalf("row %d: expected encodeTSVDocumentAndDeclared error", i)
+		}
+	}
+	if len(interner.lookup) != 0 {
+		t.Fatalf("expected 0 interned strings after rejected rows, got %d", len(interner.lookup))
+	}
+}
+
+func TestIngestFiles_GlobalByteBudgetAndStandalonePreparedBufs(t *testing.T) {
+	// 1. Verify PrepareInsertBatchOwned path allocates standalone non-aliased buffers.
+	wsOwned := &ingestWorkerState{
+		canTryPrepared:     true,
+		docFormat:          DocumentFormatJSON,
+		preparedIneligible: &atomic.Bool{},
+	}
+	if !wsOwned.useStandaloneOwnedBufs() {
+		t.Fatalf("expected useStandaloneOwnedBufs=true for JSON prepared-insert worker")
+	}
+	id1 := wsOwned.cloneIDBytes([]byte("id-alpha"))
+	id2 := wsOwned.cloneIDBytes([]byte("id-beta"))
+	if cap(id1) != len(id1) || cap(id2) != len(id2) {
+		t.Fatalf("expected standalone exact-cap ID buffers, got cap(id1)=%d len=%d cap(id2)=%d len=%d", cap(id1), len(id1), cap(id2), len(id2))
+	}
+	doc1 := wsOwned.cloneDocBytes([]byte(`{"a":1}`))
+	doc2 := wsOwned.cloneDocBytes([]byte(`{"a":2}`))
+	if cap(doc1) != len(doc1) || cap(doc2) != len(doc2) {
+		t.Fatalf("expected standalone exact-cap doc buffers, got cap(doc1)=%d len=%d cap(doc2)=%d len=%d", cap(doc1), len(doc1), cap(doc2), len(doc2))
+	}
+	if len(wsOwned.idArena) != 0 || len(wsOwned.docArena) != 0 {
+		t.Fatalf("expected arenas unused when useStandaloneOwnedBufs=true")
+	}
+
+	// 2. Verify high Workers (16) with a tight ingest-wide byte budget completes
+	// without deadlock and keeps accounted peak bytes bounded.
+	prevChunk := ingestLineChunkBytesOverride.Swap(512)
+	defer ingestLineChunkBytesOverride.Store(prevChunk)
+	prevBudget := ingestByteBudgetOverride.Swap(4096)
+	defer ingestByteBudgetOverride.Store(prevBudget)
+
+	const nRows = 400
+	var sb strings.Builder
+	for i := 0; i < nRows; i++ {
+		fmt.Fprintf(&sb, "{\"_id\":\"b_%04d\",\"payload\":\"%s\"}\n", i, strings.Repeat("x", 96))
+	}
+	path := filepath.Join(t.TempDir(), "budget.ndjson")
+	ingestFilesWritePlain(t, path, sb.String())
+
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "budget_docs", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	res, err := col.IngestFiles(context.Background(), []string{path}, IngestFilesOptions{
+		Workers:          16,
+		BatchSize:        200,
+		TargetBatchBytes: 64 << 10,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles with tight global byte budget failed: %v", err)
+	}
+	if res.RowsInserted != nRows || res.FilesProcessed != 1 {
+		t.Fatalf("unexpected result: %+v want rows=%d files=1", res, nRows)
+	}
+	if peak := ingestByteBudgetTestPeakBytes.Load(); peak <= 0 || peak > 4096 {
+		t.Fatalf("expected peak accounted budget bytes in (0, 4096], got %d", peak)
+	}
+}
+
+func TestIngestFiles_OversizedRowFlushesPendingCommitNoDeadlock(t *testing.T) {
+	// Regression test (Codex P2): with Workers=2, DisablePreparedInsert=true, and
+	// a small ingest byte budget, worker 1 can leave a small batch in committer's
+	// pendingRawDocs while worker 2 waits in ingestByteBudget.acquire for an
+	// oversized row (> budget). The flushHint signal must wake the committer to
+	// flush pendingRawDocs so worker 2 never deadlocks.
+	prevBudget := ingestByteBudgetOverride.Swap(512)
+	defer ingestByteBudgetOverride.Store(prevBudget)
+
+	dataDir := t.TempDir()
+	smallPath := filepath.Join(dataDir, "01_small.ndjson")
+	bigPath := filepath.Join(dataDir, "02_big.ndjson")
+
+	ingestFilesWritePlain(t, smallPath, "{\"_id\":\"s1\",\"v\":\"tiny\"}\n{\"_id\":\"s2\",\"v\":\"tiny2\"}\n")
+	bigPayload := strings.Repeat("Z", 1536)
+	ingestFilesWritePlain(t, bigPath, fmt.Sprintf("{\"_id\":\"big1\",\"payload\":\"%s\"}\n{\"_id\":\"big2\",\"payload\":\"%s\"}\n", bigPayload, bigPayload))
+
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "oversized_budget_docs", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := col.IngestFiles(ctx, []string{smallPath, bigPath}, IngestFilesOptions{
+		Workers:               2,
+		DisablePreparedInsert: true,
+		BatchSize:             100,
+		TargetBatchBytes:      64 << 10,
+		MaxLineBytes:          1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles oversized row with tight budget failed: %v", err)
+	}
+	if res.FilesProcessed != 2 || res.RowsInserted != 4 {
+		t.Fatalf("unexpected result: %+v want files=2 rows=4", res)
+	}
+	for _, id := range []string{"s1", "s2", "big1", "big2"} {
+		doc, err := col.Get([]byte(id))
+		if err != nil || len(doc) == 0 {
+			t.Fatalf("Get(%q): len=%d err=%v", id, len(doc), err)
+		}
+	}
+}
+
+func TestIngestFiles_DeclaredValueSlabChargedToBudget(t *testing.T) {
+	// Verify appendParquetDoc charges columnDeclaredValue slab size against both
+	// w.batchBytes and ingestByteBudget so wide schemas flush well before BatchSize.
+	const numCols = 64
+	slabRowBytes := int64(numCols) * int64(unsafe.Sizeof(columnDeclaredValue{}))
+	budget := newIngestByteBudget(slabRowBytes * 10)
+	commitCh := make(chan ingestCommitBatch, 16)
+	var ineligible atomic.Bool
+	ws := &ingestWorkerState{
+		docFormat:          DocumentFormatJSON,
+		canPrebuildColumn:  false,
+		preparedIneligible: &ineligible,
+		opts: IngestFilesOptions{
+			BatchSize:        10_000,
+			TargetBatchBytes: slabRowBytes * 3,
+		},
+		commitCh: commitCh,
+		budget:   budget,
+	}
+	defer ws.cleanup()
+
+	// Append 4 tiny-JSON declared rows (32 B each): without slab charging, 4*32 B
+	// would never hit TargetBatchBytes (= 3 * 64 * sizeof(columnDeclaredValue)).
+	// With slab charging, row 3 triggers flush immediately.
+	for i := 0; i < 4; i++ {
+		vals := make([]columnDeclaredValue, numCols)
+		if err := ws.appendParquetDoc(
+			context.Background(),
+			[]byte(fmt.Sprintf("r%d", i)),
+			[]byte(`{"a":1}`),
+			columnDeclaredRow{Values: vals},
+			true,
+			16,
+		); err != nil {
+			t.Fatalf("appendParquetDoc row %d: %v", i, err)
+		}
+	}
+	if len(commitCh) != 1 {
+		t.Fatalf("expected 1 flushed batch triggered by declared-value slab bytes, got %d (remaining rows=%d batchBytes=%d)", len(commitCh), len(ws.ids), ws.batchBytes)
+	}
+	b := <-commitCh
+	if len(b.ids) != 3 {
+		t.Fatalf("expected flush at 3 rows (3*slabRowBytes >= TargetBatchBytes), got %d rows", len(b.ids))
+	}
+	if b.budgetBytes < 3*slabRowBytes {
+		t.Fatalf("expected budgetBytes >= %d, got %d", 3*slabRowBytes, b.budgetBytes)
+	}
+	budget.release(b.budgetBytes)
 }

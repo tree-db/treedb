@@ -901,10 +901,11 @@ type valueLogRewriteLiveBytesKey struct {
 
 type valueLogRewriteLiveBytesCache struct {
 	key valueLogRewriteLiveBytesKey
-	// liveByID is published by clone-and-replace and treated as immutable after
-	// publication, so readers may snapshot the map header under RLock and clone
-	// after unlocking without racing a writer mutating the same map.
-	liveByID map[uint32]int64
+	// liveByID and segmentsByRoot are published by clone-and-replace and treated
+	// as immutable after publication, so readers may snapshot the map headers
+	// under RLock without racing a writer mutating the same maps.
+	liveByID       map[uint32]int64
+	segmentsByRoot map[uint64]map[uint32]struct{}
 }
 
 type treeReachabilityCacheKey struct {

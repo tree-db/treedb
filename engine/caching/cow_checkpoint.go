@@ -15,12 +15,24 @@ import (
 // flags, command cutover hook, physical publication authority and durability
 // hooks keep their ordering; legacy mutable rotation/queue copies are absent.
 func (db *DB) checkpointCOWContext(ctx context.Context, automatic bool) error {
-	return db.checkpointCOWColumnCompaction(ctx, automatic, nil)
+	return db.checkpointCOWContextWithOptions(ctx, automatic, false)
+}
+
+func (db *DB) checkpointCOWContextWithOptions(ctx context.Context, automatic bool, skipAutoVacuum bool) error {
+	if !skipAutoVacuum {
+		return db.checkpointCOWColumnCompaction(ctx, automatic, nil)
+	}
+	defer db.observeCOWCheckpointRun(time.Now())
+	return db.materializeCOWPrefixProjectedWithOptions(ctx, automatic, nil, cowCheckpointMaterialization, nil, false, true)
 }
 
 func (db *DB) checkpointCOWContextDeferringCommandWALCleanup(ctx context.Context) error {
+	return db.checkpointCOWContextDeferringCommandWALCleanupWithOptions(ctx, false)
+}
+
+func (db *DB) checkpointCOWContextDeferringCommandWALCleanupWithOptions(ctx context.Context, skipAutoVacuum bool) error {
 	defer db.observeCOWCheckpointRun(time.Now())
-	return db.materializeCOWPrefixProjected(ctx, false, nil, cowCheckpointDeferCommandWALCleanup, nil, true)
+	return db.materializeCOWPrefixProjectedWithOptions(ctx, false, nil, cowCheckpointDeferCommandWALCleanup, nil, !skipAutoVacuum, skipAutoVacuum)
 }
 
 func (db *DB) CompactNativeColumnStore(ctx context.Context, operation backenddb.NativeColumnStoreCompaction) error {
@@ -317,6 +329,10 @@ func (db *DB) materializeCOWPrefix(ctx context.Context, automatic bool, operatio
 }
 
 func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool, operation backenddb.NativeColumnStoreCompaction, mode cowPrefixMaterialization, projected *backenddb.NativeProjectedGenerationPressure, reclaimLeafDebt bool) error {
+	return db.materializeCOWPrefixProjectedWithOptions(ctx, automatic, operation, mode, projected, reclaimLeafDebt, false)
+}
+
+func (db *DB) materializeCOWPrefixProjectedWithOptions(ctx context.Context, automatic bool, operation backenddb.NativeColumnStoreCompaction, mode cowPrefixMaterialization, projected *backenddb.NativeProjectedGenerationPressure, reclaimLeafDebt bool, skipAutoVacuum bool) error {
 	if db.closing.Load() {
 		return errDBClosing
 	}
@@ -417,12 +433,16 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 			}
 		}
 	}
-	return db.materializeCOWPrefixProjectedLocked(ctx, automatic, operation, mode, projected, reclaimLeafDebt)
+	return db.materializeCOWPrefixProjectedLockedWithOptions(ctx, automatic, operation, mode, projected, reclaimLeafDebt, skipAutoVacuum)
 }
 
 // materializeCOWPrefixProjectedLocked is the original durable materialization;
 // its caller owns flushMu through the final unwind and cleanup.
 func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic bool, operation backenddb.NativeColumnStoreCompaction, mode cowPrefixMaterialization, projected *backenddb.NativeProjectedGenerationPressure, reclaimLeafDebt bool) (retErr error) {
+	return db.materializeCOWPrefixProjectedLockedWithOptions(ctx, automatic, operation, mode, projected, reclaimLeafDebt, false)
+}
+
+func (db *DB) materializeCOWPrefixProjectedLockedWithOptions(ctx context.Context, automatic bool, operation backenddb.NativeColumnStoreCompaction, mode cowPrefixMaterialization, projected *backenddb.NativeProjectedGenerationPressure, reclaimLeafDebt bool, skipAutoVacuum bool) (retErr error) {
 	if db.closing.Load() {
 		return errDBClosing
 	}
@@ -687,8 +707,10 @@ func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic
 			return err
 		}
 	}
-	if err := db.vacuumCOWCheckpointBasis(automatic); err != nil {
-		return err
+	if !skipAutoVacuum {
+		if err := db.vacuumCOWCheckpointBasis(automatic); err != nil {
+			return err
+		}
 	}
 	db.persistValueLogRIDWatermark()
 	if !automatic && !pressureOnly {

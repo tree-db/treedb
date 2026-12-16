@@ -468,6 +468,23 @@ func (ctx *textV2SearchContext) reqErr() error {
 	return ctx.reqCtx.Err()
 }
 
+func textV2FailClosedOrCanceled(ctx *textV2SearchContext, response TextSearchResponse, err error) (TextSearchResponse, error) {
+	if ctx != nil && ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+		return response, err
+	}
+	return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+}
+
+func textV2InitialTopKCapacity(topK int) int {
+	if topK <= 0 {
+		return 0
+	}
+	if topK > 256 {
+		return 256
+	}
+	return topK
+}
+
 func executeTextV2SearchAtSnapshot(
 	c *Collection,
 	snap *backenddb.Snapshot,
@@ -945,7 +962,7 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 		return executeTextV2SearchWithContextAtSnapshot(c, snap, catalog, ctx, idx, fallbackOpts, []string{term}, TextSearchOperatorOR, allowSet, candidateLimit, maxPostingsScanned, resultMode, fallback)
 	}
 	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 4}
-	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
+	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
 	fieldCount := len(ctx.fieldNames)
 	termIDF, err := textV2SearchTermIDF(term, ctx)
 	if err != nil {
@@ -1278,7 +1295,7 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 	}
 
 	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 4}
-	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
+	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
 	var hasLastSeen bool
 	var lastSeenOrdinal uint64
 	scanStart := time.Now()
@@ -1287,14 +1304,11 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 			return response, err
 		}
 		if err := normalizeTextV2ANDBlockMaxStates(ctx, states, fieldCount); err != nil {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if textV2ANDBlockMaxAnyExhausted(states) {
 			if err := exhaustTextV2ANDBlockMaxRemainingHeaders(ctx, states, fieldCount, &response.Stats); err != nil {
-				if ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
-					return response, err
-				}
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 			if textV2ANDBlockMaxNeedsFallback(states) {
 				return fallback()
@@ -1534,6 +1548,9 @@ func (s *textV2ANDBlockMaxTermState) loadNextBlock(ctx *textV2SearchContext, fie
 }
 
 func (s *textV2ANDBlockMaxTermState) advanceBlock(ctx *textV2SearchContext, fieldCount int) error {
+	if err := ctx.reqErr(); err != nil {
+		return err
+	}
 	if s == nil || s.it == nil || s.exhausted {
 		return nil
 	}
@@ -1947,7 +1964,7 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 	}
 
 	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 4}
-	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
+	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
 	activeScratch := make([]*textV2ANDBlockMaxTermState, 0, len(states))
 	var consecutiveFailedTightens int
 	var tightenSkipRemaining int
@@ -1961,13 +1978,13 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 		}
 		orIter++
 		if err := normalizeTextV2ANDBlockMaxStates(ctx, states, fieldCount); err != nil {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if textV2ANDBlockMaxNeedsFallback(states) {
 			return fallback()
 		}
 		if err := skipTextV2ORBlockMaxDisallowedBlocks(ctx, states, fieldCount, allowSet, &response.Stats); err != nil {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if textV2ANDBlockMaxNeedsFallback(states) {
 			return fallback()
@@ -1981,7 +1998,7 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 		if threshold, ok := top.threshold(); ok {
 			truncated, progressed, err := skipTextV2ORBlockMaxLowUpperWindow(snap, catalog, ctx, &cache, allowSet, active, fieldCount, maxPostingsScanned, threshold, &top, &consecutiveFailedTightens, &tightenSkipRemaining, &response.Stats)
 			if err != nil {
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 			if truncated {
 				response.Stats.PostingsScanNanos += uint64(time.Since(scanStart).Nanoseconds())

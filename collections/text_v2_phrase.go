@@ -163,7 +163,7 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 	}
 
 	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 4}
-	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
+	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, textV2InitialTopKCapacity(opts.TopK))}
 	positionScratch := make([]textV2PositionValue, len(scanTerms))
 	posBufs := make([][]uint32, len(scanTerms))
 	var posReader *backenddb.SnapshotRootReader
@@ -187,14 +187,11 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 			return response, err
 		}
 		if err := normalizeTextV2ANDBlockMaxStates(ctx, states, fieldCount); err != nil {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if textV2ANDBlockMaxAnyExhausted(states) {
 			if err := exhaustTextV2ANDBlockMaxRemainingHeaders(ctx, states, fieldCount, &response.Stats); err != nil {
-				if ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
-					return response, err
-				}
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 			if textV2ANDBlockMaxNeedsFallback(states) {
 				return fallback()

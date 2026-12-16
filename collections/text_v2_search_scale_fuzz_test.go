@@ -199,6 +199,22 @@ func TestSearchTextV2_PhraseExplicitCandidateLimitFailsClosed(t *testing.T) {
 	}
 }
 
+func TestSearchTextV2_OversizedTopKSingleTermANDNonNative(t *testing.T) {
+	_, _, col := seedHighFreqTextV2Collection(t, 10, false)
+	resp, err := col.SearchTextContext(context.Background(), TextSearchOptions{
+		IndexName: "fts",
+		Query:     "the",
+		Operator:  TextSearchOperatorAND,
+		TopK:      math.MaxInt,
+	})
+	if err != nil {
+		t.Fatalf("oversized TopK single-term AND failed: %v", err)
+	}
+	if len(resp.Results) != 10 {
+		t.Fatalf("got %d results, want 10", len(resp.Results))
+	}
+}
+
 func TestSearchTextContext_CancellationNonRLS(t *testing.T) {
 	_, _, col := seedHighFreqTextV2Collection(t, 200, true)
 	ctx, cancel := context.WithCancel(context.Background())

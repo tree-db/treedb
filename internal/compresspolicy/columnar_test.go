@@ -105,6 +105,82 @@ func TestResolveColumnarSpec_GoalAndTierMatrix(t *testing.T) {
 		}
 	})
 
+	t.Run("columnar_block_class_large_dictionary_threshold", func(t *testing.T) {
+		if DefaultColumnarBalancedLargeDictZSTDMinExtraSave <= DefaultColumnarBalancedLargeBlockZSTDMinExtraSave ||
+			DefaultColumnarBalancedLargeDictZSTDMinExtraSave >= 1.0 {
+			t.Fatalf("DefaultColumnarBalancedLargeDictZSTDMinExtraSave=%v out of expected range", DefaultColumnarBalancedLargeDictZSTDMinExtraSave)
+		}
+
+		// Balanced / Auto at non-L0 tiers raise ZSTDMinExtraSave to 0.30 ONLY for
+		// large (>= 256 KiB) dictionary blocks; small dicts stay 0.12 and regular
+		// large blocks stay 0.15.
+		for _, goal := range []CompressionGoal{GoalAuto, GoalBalanced} {
+			for _, tier := range []LifecycleTier{TierGen0HotValue, TierGen1ColumnL1, TierGen1WarmRewrite, TierColdCompact} {
+				smallReg := ResolveColumnarSpecForClass(Intent{Goal: goal, Tier: tier}, DefaultColumnarBalancedLargeBlockBytes-1, ColumnarBlockRegular)
+				smallDict := ResolveColumnarSpecForClass(Intent{Goal: goal, Tier: tier}, DefaultColumnarBalancedLargeBlockBytes-1, ColumnarBlockDictionary)
+				largeReg := ResolveColumnarSpecForClass(Intent{Goal: goal, Tier: tier}, DefaultColumnarBalancedLargeBlockBytes, ColumnarBlockRegular)
+				largeDict := ResolveColumnarSpecForClass(Intent{Goal: goal, Tier: tier}, DefaultColumnarBalancedLargeBlockBytes, ColumnarBlockDictionary)
+
+				if smallReg.ZSTDMinExtraSave != DefaultColumnarBalancedZSTDMinExtraSave || smallDict.ZSTDMinExtraSave != DefaultColumnarBalancedZSTDMinExtraSave {
+					t.Fatalf("%s/%s small block extra-save reg=%v dict=%v want %v",
+						goal, tier, smallReg.ZSTDMinExtraSave, smallDict.ZSTDMinExtraSave, DefaultColumnarBalancedZSTDMinExtraSave)
+				}
+				if largeReg.ZSTDMinExtraSave != DefaultColumnarBalancedLargeBlockZSTDMinExtraSave {
+					t.Fatalf("%s/%s large regular extra-save=%v want %v",
+						goal, tier, largeReg.ZSTDMinExtraSave, DefaultColumnarBalancedLargeBlockZSTDMinExtraSave)
+				}
+				if largeDict.ZSTDMinExtraSave != DefaultColumnarBalancedLargeDictZSTDMinExtraSave {
+					t.Fatalf("%s/%s large dict extra-save=%v want %v",
+						goal, tier, largeDict.ZSTDMinExtraSave, DefaultColumnarBalancedLargeDictZSTDMinExtraSave)
+				}
+			}
+
+			// L0 remains on columnarSpeedSpec regardless of block class.
+			l0Dict := ResolveColumnarSpecForClass(Intent{Goal: goal, Tier: TierGen0ColumnL0}, DefaultColumnarBalancedLargeBlockBytes, ColumnarBlockDictionary)
+			if l0Dict != columnarSpeedSpec() {
+				t.Fatalf("%s/L0 large dict = %+v want speed spec %+v", goal, l0Dict, columnarSpeedSpec())
+			}
+		}
+
+		// GoalStorageDense, GoalReadLatency, GoalOff, and GoalWriteSpeed L0/no-gen
+		// are unaffected by ColumnarBlockDictionary.
+		for _, tier := range []LifecycleTier{TierGen0HotValue, TierGen0ColumnL0, TierGen1ColumnL1, TierColdCompact} {
+			denseReg := ResolveColumnarSpecForClass(Intent{Goal: GoalStorageDense, Tier: tier}, 1<<20, ColumnarBlockRegular)
+			denseDict := ResolveColumnarSpecForClass(Intent{Goal: GoalStorageDense, Tier: tier}, 1<<20, ColumnarBlockDictionary)
+			if denseReg != denseDict || denseDict.ZSTDMinExtraSave != DefaultColumnarDensityZSTDMinExtraSave {
+				t.Fatalf("GoalStorageDense/%s dict=%+v reg=%+v", tier, denseDict, denseReg)
+			}
+
+			rlReg := ResolveColumnarSpecForClass(Intent{Goal: GoalReadLatency, Tier: tier}, 1<<20, ColumnarBlockRegular)
+			rlDict := ResolveColumnarSpecForClass(Intent{Goal: GoalReadLatency, Tier: tier}, 1<<20, ColumnarBlockDictionary)
+			if rlReg != rlDict || rlDict.AllowZSTD {
+				t.Fatalf("GoalReadLatency/%s dict=%+v reg=%+v", tier, rlDict, rlReg)
+			}
+
+			offDict := ResolveColumnarSpecForClass(Intent{Goal: GoalOff, Tier: tier}, 1<<20, ColumnarBlockDictionary)
+			if offDict.Enabled {
+				t.Fatalf("GoalOff/%s large dict unexpectedly enabled: %+v", tier, offDict)
+			}
+		}
+
+		wsL0Dict := ResolveColumnarSpecForClass(Intent{Goal: GoalWriteSpeed, Tier: TierGen0ColumnL0}, 1<<20, ColumnarBlockDictionary)
+		if wsL0Dict != columnarSpeedSpec() {
+			t.Fatalf("GoalWriteSpeed/L0 large dict = %+v want speed spec", wsL0Dict)
+		}
+		wsL1Dict := ResolveColumnarSpecForClass(Intent{Goal: GoalWriteSpeed, Tier: TierGen1ColumnL1}, 1<<20, ColumnarBlockDictionary)
+		if wsL1Dict.ZSTDMinExtraSave != DefaultColumnarBalancedLargeDictZSTDMinExtraSave {
+			t.Fatalf("GoalWriteSpeed/L1 large dict ZSTDMinExtraSave=%v want %v", wsL1Dict.ZSTDMinExtraSave, DefaultColumnarBalancedLargeDictZSTDMinExtraSave)
+		}
+		wsL1NoGenDict := ResolveColumnarSpecForClass(Intent{
+			Goal:     GoalWriteSpeed,
+			Tier:     TierGen1ColumnL1,
+			Override: ExplicitOverride{DisableGenerational: true},
+		}, 1<<20, ColumnarBlockDictionary)
+		if wsL1NoGenDict != columnarSpeedSpec() {
+			t.Fatalf("GoalWriteSpeed/L1 DisableGenerational large dict = %+v want speed spec", wsL1NoGenDict)
+		}
+	})
+
 	t.Run("goal_storage_dense_tiers", func(t *testing.T) {
 		l0 := ResolveColumnarSpec(Intent{Goal: GoalStorageDense, Tier: TierGen0ColumnL0}, 64<<10)
 		if !l0.Enabled || !l0.AllowZSTD || l0.ZSTDLevel != ZSTDLevelDefault ||
@@ -225,6 +301,12 @@ func TestColumnarPolicyZeroAlloc(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("ResolveColumnarSpec allocs=%.1f want 0 (spec=%+v)", allocs, spec)
+	}
+	dictAllocs := testing.AllocsPerRun(100, func() {
+		spec = ResolveColumnarSpecForClass(Intent{Goal: GoalBalanced, Tier: TierGen1ColumnL1}, 512<<10, ColumnarBlockDictionary)
+	})
+	if dictAllocs != 0 {
+		t.Fatalf("ResolveColumnarSpecForClass(dict) allocs=%.1f want 0 (spec=%+v)", dictAllocs, spec)
 	}
 
 	var preset RowStoreStoragePreset

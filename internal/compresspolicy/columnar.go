@@ -18,13 +18,22 @@ const (
 	DefaultColumnarBalancedZSTDMinExtraSave = 0.12
 	// DefaultColumnarBalancedLargeBlockBytes is the raw payload size threshold
 	// at which balanced columnar blocks raise the ZSTD upgrade bar to
-	// DefaultColumnarBalancedLargeBlockZSTDMinExtraSave so large blocks (such
-	// as multi-hundred-KiB / multi-MiB string dictionaries) prefer MinLZ SIMD
-	// decode throughput unless ZSTD saves >= 15% more space.
+	// DefaultColumnarBalancedLargeBlockZSTDMinExtraSave (regular large blocks)
+	// or DefaultColumnarBalancedLargeDictZSTDMinExtraSave (large dictionary
+	// blocks).
 	DefaultColumnarBalancedLargeBlockBytes = 256 << 10
 	// DefaultColumnarBalancedLargeBlockZSTDMinExtraSave requires ZSTD to beat
-	// MinLZ by at least 15% on large balanced columnar blocks (>= 256 KiB).
+	// MinLZ by at least 15% on large balanced non-dictionary columnar blocks
+	// (>= 256 KiB).
 	DefaultColumnarBalancedLargeBlockZSTDMinExtraSave = 0.15
+	// DefaultColumnarBalancedLargeDictZSTDMinExtraSave requires ZSTD to beat
+	// MinLZ by at least 30% on large balanced part-level dictionary blocks
+	// (>= 256 KiB). Unlike per-granule data blocks (small and lazily decoded
+	// per surviving granule), a part's string dictionary must be decoded in
+	// full when opened, making ZSTD's ~3-5x slower decode vs SIMD MinLZ
+	// disproportionately costly when ZSTD only saves ~16-24% more space on
+	// large string dictionaries.
+	DefaultColumnarBalancedLargeDictZSTDMinExtraSave = 0.30
 	// DefaultColumnarSpeedZSTDMinExtraSave requires ZSTD to beat MinLZ by at
 	// least 25% on speed-biased columnar blocks.
 	DefaultColumnarSpeedZSTDMinExtraSave = 0.25
@@ -34,6 +43,21 @@ const (
 	// DefaultColumnarSpeedSkipZSTDRatio skips ZSTD completely on speed-biased
 	// columnar blocks when MinLZ already compresses to <= 60% of raw.
 	DefaultColumnarSpeedSkipZSTDRatio = 0.60
+)
+
+// ColumnarBlockClass distinguishes regular columnar blocks (per-granule data
+// and general metadata sections) from part-level string dictionary blocks when
+// resolving balanced AutoCodec Pareto thresholds.
+type ColumnarBlockClass uint8
+
+const (
+	// ColumnarBlockRegular represents per-granule data blocks and general
+	// non-dictionary sections.
+	ColumnarBlockRegular ColumnarBlockClass = iota
+	// ColumnarBlockDictionary represents part-level string dictionary blocks,
+	// which must be decoded in full on dictionary open rather than lazily per
+	// pruned granule.
+	ColumnarBlockDictionary
 )
 
 // ColumnarCodecSpec is the compiled AutoCodec admission, level, and Pareto
@@ -49,8 +73,11 @@ type ColumnarCodecSpec struct {
 	ProbeZSTDOnMinLZReject   bool
 }
 
-func balancedColumnarZSTDMinExtraSave(blockBytes int) float64 {
+func balancedColumnarZSTDMinExtraSave(blockBytes int, class ColumnarBlockClass) float64 {
 	if blockBytes >= DefaultColumnarBalancedLargeBlockBytes {
+		if class == ColumnarBlockDictionary {
+			return DefaultColumnarBalancedLargeDictZSTDMinExtraSave
+		}
 		return DefaultColumnarBalancedLargeBlockZSTDMinExtraSave
 	}
 	return DefaultColumnarBalancedZSTDMinExtraSave
@@ -69,14 +96,14 @@ func columnarSpeedSpec() ColumnarCodecSpec {
 	}
 }
 
-func columnarBalancedSpec(blockBytes int, level ZSTDLevelHint) ColumnarCodecSpec {
+func columnarBalancedSpec(blockBytes int, level ZSTDLevelHint, class ColumnarBlockClass) ColumnarCodecSpec {
 	return ColumnarCodecSpec{
 		Enabled:                  true,
 		AllowZSTD:                true,
 		ZSTDLevel:                level,
 		MinCompressBytes:         DefaultColumnarMinCompressBytes,
 		MinSavingsRatio:          DefaultColumnarMinSavingsRatio,
-		ZSTDMinExtraSave:         balancedColumnarZSTDMinExtraSave(blockBytes),
+		ZSTDMinExtraSave:         balancedColumnarZSTDMinExtraSave(blockBytes, class),
 		SkipZSTDWhenMinLZRatioLE: 0,
 		ProbeZSTDOnMinLZReject:   false,
 	}
@@ -96,13 +123,25 @@ func columnarDenseSpec(level ZSTDLevelHint) ColumnarCodecSpec {
 }
 
 // ResolveColumnarSpec compiles a semantic (CompressionGoal, LifecycleTier)
-// intent and raw block length into concrete columnar AutoCodec parameters.
+// intent and raw block length into concrete columnar AutoCodec parameters for a
+// regular columnar block (granule or non-dictionary section).
 //
 // Specialized columnar pre-transforms (ByteSplit4, delta/varint, front-coded
 // string dictionaries) remain orthogonal; ResolveColumnarSpec governs outer
 // block codec selection (Raw vs MinLZ vs ZSTD), ZSTD encoder level, Pareto
 // MinLZ-vs-ZSTD extra-savings gates, and incompressible fast-reject behavior.
 func ResolveColumnarSpec(intent Intent, blockBytes int) ColumnarCodecSpec {
+	return ResolveColumnarSpecForClass(intent, blockBytes, ColumnarBlockRegular)
+}
+
+// ResolveColumnarSpecForClass compiles a semantic (CompressionGoal,
+// LifecycleTier) intent, raw block length, and ColumnarBlockClass into concrete
+// columnar AutoCodec parameters. Large part-level dictionary blocks
+// (ColumnarBlockDictionary with blockBytes >= DefaultColumnarBalancedLargeBlockBytes)
+// raise the balanced ZSTD upgrade bar to
+// DefaultColumnarBalancedLargeDictZSTDMinExtraSave while leaving granules,
+// small dictionaries, speed, and density policies unchanged.
+func ResolveColumnarSpecForClass(intent Intent, blockBytes int, class ColumnarBlockClass) ColumnarCodecSpec {
 	goal := intent.Goal
 	if !goal.Valid() {
 		goal = GoalAuto
@@ -128,9 +167,9 @@ func ResolveColumnarSpec(intent Intent, blockBytes int) ColumnarCodecSpec {
 			if intent.Override.DisableGenerational {
 				return columnarSpeedSpec()
 			}
-			return columnarBalancedSpec(blockBytes, ZSTDLevelDefault)
+			return columnarBalancedSpec(blockBytes, ZSTDLevelDefault, class)
 		case TierColdCompact:
-			return columnarBalancedSpec(blockBytes, ZSTDLevelDefault)
+			return columnarBalancedSpec(blockBytes, ZSTDLevelDefault, class)
 		default: // TierGen0ColumnL0 or single-tier default
 			return columnarSpeedSpec()
 		}
@@ -148,9 +187,9 @@ func ResolveColumnarSpec(intent Intent, blockBytes int) ColumnarCodecSpec {
 		case TierGen0ColumnL0:
 			return columnarSpeedSpec()
 		case TierColdCompact:
-			return columnarBalancedSpec(blockBytes, ZSTDLevelBetter)
+			return columnarBalancedSpec(blockBytes, ZSTDLevelBetter, class)
 		default: // TierGen1ColumnL1, TierGen1WarmRewrite, or single-tier default
-			return columnarBalancedSpec(blockBytes, ZSTDLevelDefault)
+			return columnarBalancedSpec(blockBytes, ZSTDLevelDefault, class)
 		}
 	}
 }

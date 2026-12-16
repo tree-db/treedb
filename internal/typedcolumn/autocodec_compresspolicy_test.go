@@ -3,7 +3,10 @@ package typedcolumn
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
+	"math/rand"
+	"sort"
 	"sync"
 	"testing"
 
@@ -449,4 +452,299 @@ func TestAutoCodecPartMultiBlockLockedZSTDLevelAndTCIMHeaderFlags(t *testing.T) 
 	}) {
 		t.Fatal("expected GoalBalanced to reject 6% front-coded savings (< 12%)")
 	}
+}
+
+// makeW18BHighLeverageDictBlock generates a realistic large (>= 256 KiB) sorted
+// structured URL/event dictionary with dense short-field variation (numeric IDs,
+// section codes, query params) where MinLZ's byte-aligned LZ77 token framing
+// leaves > 30% entropy headroom for ZSTD's FSE/Huffman coding, verifying that
+// high-leverage large dictionaries still upgrade to ZSTD under AutoCodecBalanced.
+func makeW18BHighLeverageDictBlock(numEntries int) []byte {
+	vals := make([]string, numEntries)
+	for i := 0; i < numEntries; i++ {
+		vals[i] = fmt.Sprintf(
+			"https://www.example-news.com/articles/2026/section-%02d/item-%06d?utm_source=feed&page=%02d&cat=%02d&ref=home",
+			i%16, i, i%32, (i*7)%24,
+		)
+	}
+	sort.Strings(vals)
+	var totalStr uint64
+	for _, v := range vals {
+		totalStr += uint64(len(v))
+	}
+	frontRaw, _ := encodeFrontCodedDictionaryBlock(nil, vals, totalStr, 0)
+	return frontRaw
+}
+
+func makeW18BStructuredURIDictEntries(numEntries int) []string {
+	prefixes := []string{
+		"https://api.service.example/v2/tenants/alpha/events/",
+		"https://api.service.example/v2/tenants/beta/events/",
+		"https://api.service.example/v2/tenants/gamma/events/",
+		"https://api.service.example/v2/tenants/delta/events/",
+	}
+	suffixTemplates := []string{
+		`checkout-api/us-east-1/order.authorized?provider=stripe&currency=USD&retry=%d&latency_ms=%d&msg=authorized_payment_intent_after_fraud_verification_and_inventory_check`,
+		`search-gateway/eu-central-1/query.slow_shard?index=catalog_products_v4&shards=16&retry=%d&latency_ms=%d&msg=shard_range_scan_exceeded_soft_deadline_merging_cold_postings`,
+		`feed-ingester/us-west-2/stream.backpressure?partition=firehose-%d&queue_depth=%d&msg=consumer_checkpoint_lag_crossed_high_watermark_pausing_partition_fetch`,
+		`profile-hydrator/ap-northeast-1/cache.refresh?namespace=actor_profiles&batch=%d&latency_ms=%d&msg=hydrated_cold_profile_batch_from_durable_columnar_projection`,
+		`billing-worker/us-east-1/invoice.retry?provider=adyen&attempt=%d&latency_ms=%d&msg=transient_gateway_timeout_capturing_recurring_subscription_invoice`,
+		`relay-dispatch/eu-west-1/webhook.delivered?subscriber=partner-sync&status=200&attempt=%d&latency_ms=%d&msg=delivered_signed_webhook_envelope_with_idempotency_verification`,
+		`catalog-indexer/us-west-2/segment.sealed?generation=%d&rows=%d&msg=sealed_immutable_columnar_part_image_with_dictionary_and_zonemaps`,
+		`session-router/sa-east-1/auth.token_expired?issuer=identity-core&skew_ms=%d&latency_ms=%d&msg=rejected_bearer_access_token_preceding_clock_skew_tolerance_window`,
+		`ledger-sync/us-east-1/checkpoint.committed?epoch=%d&bytes=%d&msg=persisted_atomic_manifest_root_pointer_and_verified_wal_checksum`,
+		`edge-proxy/eu-central-1/rate_limit.triggered?bucket=tenant-burst&remaining=%d&latency_ms=%d&msg=applied_token_bucket_throttling_and_attached_retry_after_header`,
+		`media-transcoder/us-west-2/blob.uploaded?codec=av1&frames=%d&latency_ms=%d&msg=uploaded_content_addressed_media_segments_with_sha256_manifest`,
+		`metrics-collector/ap-northeast-1/rollup.flushed?series=%d&latency_ms=%d&msg=flushed_one_minute_histogram_rollups_to_compressed_timeseries_blocks`,
+	}
+	rng := rand.New(rand.NewSource(16022026))
+	vals := make([]string, 0, numEntries)
+	for i := 0; i < numEntries; i++ {
+		pfx := prefixes[i/(max(1, numEntries/len(prefixes)))%len(prefixes)]
+		tmpl := suffixTemplates[i%len(suffixTemplates)]
+		u := fmt.Sprintf("%s%06d/", pfx, i) + fmt.Sprintf(tmpl, i%17, 10+(i*13)%950) + fmt.Sprintf("&req=%012x", rng.Uint64()&0xffffffffffff)
+		vals = append(vals, u)
+	}
+	sort.Strings(vals)
+	return vals
+}
+
+func TestAutoCodecBalancedLargeDictPolicyAndInvariants(t *testing.T) {
+	if DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio != compresspolicy.DefaultColumnarBalancedLargeDictZSTDMinExtraSave {
+		t.Fatalf("DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio=%v want %v",
+			DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio, compresspolicy.DefaultColumnarBalancedLargeDictZSTDMinExtraSave)
+	}
+	if DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio != compresspolicy.DefaultColumnarBalancedLargeBlockZSTDMinExtraSave {
+		t.Fatalf("DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio=%v want %v",
+			DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio, compresspolicy.DefaultColumnarBalancedLargeBlockZSTDMinExtraSave)
+	}
+
+	measureZSTDExtraSave := func(t *testing.T, label string, raw []byte) float64 {
+		t.Helper()
+		minlzOut, err := minlz.Encode(nil, raw, typedColumnMinLZEncodeLevel(len(raw)))
+		if err != nil {
+			t.Fatalf("%s minlz.Encode: %v", label, err)
+		}
+		enc, err := getZstdEncoderForLevel(compresspolicy.ZSTDLevelDefault)
+		if err != nil {
+			t.Fatalf("%s getZstdEncoderForLevel: %v", label, err)
+		}
+		zstdOut := enc.EncodeAll(raw, nil)
+		putZstdEncoderForLevel(compresspolicy.ZSTDLevelDefault, enc)
+		ratio := 1.0 - float64(len(zstdOut))/float64(len(minlzOut))
+		t.Logf("%s: raw=%dB minlz=%dB zstd=%dB extra_save=%.2f%%", label, len(raw), len(minlzOut), len(zstdOut), ratio*100)
+		return ratio
+	}
+
+	// 1. Large (>= 256 KiB) front-coded dictionary with ~20.9% ZSTD-over-MinLZ savings.
+	largeVals := makeW18BStructuredURIDictEntries(3_000)
+	var largeTotalStr uint64
+	for _, v := range largeVals {
+		largeTotalStr += uint64(len(v))
+	}
+	largeFrontRaw, ok := encodeFrontCodedDictionaryBlock(nil, largeVals, largeTotalStr, 0)
+	if !ok || len(largeFrontRaw) < DefaultAutoCodecBalancedLargeBlockBytes {
+		t.Fatalf("largeFrontRaw ok=%v len=%d want >= %d", ok, len(largeFrontRaw), DefaultAutoCodecBalancedLargeBlockBytes)
+	}
+	largeExtra := measureZSTDExtraSave(t, "large_front_dict_512k", largeFrontRaw)
+	if largeExtra <= DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio || largeExtra >= DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio {
+		t.Fatalf("large_front_dict extra_save=%.2f%% must lie in (%.0f%%, %.0f%%)",
+			largeExtra*100, DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio*100, DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio*100)
+	}
+
+	// 2. High-leverage large (>= 256 KiB) dictionary block with >= 30% ZSTD-over-MinLZ savings.
+	highLevLarge := makeW18BHighLeverageDictBlock(8_000)
+	if len(highLevLarge) < DefaultAutoCodecBalancedLargeBlockBytes {
+		t.Fatalf("highLevLarge len=%d want >= %d", len(highLevLarge), DefaultAutoCodecBalancedLargeBlockBytes)
+	}
+	highLevExtra := measureZSTDExtraSave(t, "high_leverage_dict_512k", highLevLarge)
+	if highLevExtra < DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio {
+		t.Fatalf("high_leverage_dict extra_save=%.2f%% want >= %.0f%%",
+			highLevExtra*100, DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio*100)
+	}
+
+	// 3. Small (< 256 KiB) front-coded dictionary with ~18-24% ZSTD-over-MinLZ savings.
+	smallVals := makeW18BStructuredURIDictEntries(1_000)
+	var smallTotalStr uint64
+	for _, v := range smallVals {
+		smallTotalStr += uint64(len(v))
+	}
+	smallFrontRaw, ok := encodeFrontCodedDictionaryBlock(nil, smallVals, smallTotalStr, 0)
+	if !ok || len(smallFrontRaw) >= DefaultAutoCodecBalancedLargeBlockBytes {
+		t.Fatalf("smallFrontRaw ok=%v len=%d want < %d", ok, len(smallFrontRaw), DefaultAutoCodecBalancedLargeBlockBytes)
+	}
+	smallExtra := measureZSTDExtraSave(t, "small_front_dict_175k", smallFrontRaw)
+	if smallExtra < DefaultAutoCodecBalancedZSTDExtraSavingsRatio || smallExtra >= DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio {
+		t.Fatalf("small_front_dict extra_save=%.2f%% must lie in [%.0f%%, %.0f%%)",
+			smallExtra*100, DefaultAutoCodecBalancedZSTDExtraSavingsRatio*100, DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio*100)
+	}
+
+	dictSec := ColumnPartImageSection{Kind: ColumnPartImageSectionDictionaries, Category: ColumnPartImageCategoryDictionaries, Name: "part_dictionaries"}
+	metaSec := ColumnPartImageSection{Kind: ColumnPartImageSectionPruningMetadata, Category: ColumnPartImageCategoryPruningMetadata, Name: "pruning_metadata"}
+
+	t.Run("large_dict_20pct_minlz_under_balanced_and_goal_balanced", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts AutoCodecOptions
+		}{
+			{"profile_balanced", AutoCodecOptions{Profile: AutoCodecBalanced}},
+			{"goal_balanced_l1", AutoCodecOptions{HasGoal: true, Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1}},
+			{"goal_auto_l1", AutoCodecOptions{HasGoal: true, Goal: compresspolicy.GoalAuto, Tier: compresspolicy.TierGen1ColumnL1}},
+		} {
+			sel, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, dictSec, largeFrontRaw, CompressionNone, nil, true, tc.opts)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if sel.section.Compression != CompressionMinLZ {
+				t.Fatalf("%s large dict (~21%% ZSTD delta) got %s, want minlz", tc.name, sel.section.Compression)
+			}
+			dec, err := DecodeAutoBlock(nil, sel.section.Compression, len(largeFrontRaw), sel.data, 0)
+			if err != nil || !bytes.Equal(dec, largeFrontRaw) {
+				t.Fatalf("%s round-trip failed: err=%v", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("large_dict_20pct_zstd_under_density_and_explicit_override", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts AutoCodecOptions
+		}{
+			{"profile_density", AutoCodecOptions{Profile: AutoCodecDensity}},
+			{"goal_storage_dense_l1", AutoCodecOptions{HasGoal: true, Goal: compresspolicy.GoalStorageDense, Tier: compresspolicy.TierGen1ColumnL1}},
+			{"explicit_override_015", AutoCodecOptions{Profile: AutoCodecBalanced, ZSTDExtraSavingsRatio: 0.15}},
+			{"goal_balanced_explicit_override_015", AutoCodecOptions{HasGoal: true, Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1, ZSTDExtraSavingsRatio: 0.15}},
+		} {
+			sel, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, dictSec, largeFrontRaw, CompressionNone, nil, true, tc.opts)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if sel.section.Compression != CompressionZSTD {
+				t.Fatalf("%s large dict (~21%% ZSTD delta) got %s, want zstd", tc.name, sel.section.Compression)
+			}
+			dec, err := DecodeAutoBlock(nil, sel.section.Compression, len(largeFrontRaw), sel.data, 0)
+			if err != nil || !bytes.Equal(dec, largeFrontRaw) {
+				t.Fatalf("%s round-trip failed: err=%v", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("large_dict_high_leverage_ge_30pct_still_picks_zstd", func(t *testing.T) {
+		sel, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, dictSec, highLevLarge, CompressionNone, nil, true, AutoCodecOptions{Profile: AutoCodecBalanced})
+		if err != nil {
+			t.Fatalf("balanced high-leverage dict: %v", err)
+		}
+		if sel.section.Compression != CompressionZSTD {
+			t.Fatalf("balanced high-leverage large dict (%.2f%% ZSTD delta) got %s, want zstd", highLevExtra*100, sel.section.Compression)
+		}
+		// Explicit override above actual savings forces MinLZ.
+		overrideSel, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, dictSec, highLevLarge, CompressionNone, nil, true, AutoCodecOptions{
+			Profile:               AutoCodecBalanced,
+			ZSTDExtraSavingsRatio: 0.90,
+		})
+		if err != nil {
+			t.Fatalf("override high-leverage dict: %v", err)
+		}
+		if overrideSel.section.Compression != CompressionMinLZ {
+			t.Fatalf("explicit 0.90 override got %s, want minlz", overrideSel.section.Compression)
+		}
+	})
+
+	t.Run("small_dict_and_non_dict_blocks_unchanged", func(t *testing.T) {
+		// Small dictionary (< 256 KiB) with ~21% ZSTD delta stays ZSTD under Balanced (0.12).
+		smallDictSel, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, dictSec, smallFrontRaw, CompressionNone, nil, true, AutoCodecOptions{Profile: AutoCodecBalanced})
+		if err != nil {
+			t.Fatalf("small dict: %v", err)
+		}
+		if smallDictSel.section.Compression != CompressionZSTD {
+			t.Fatalf("small dict (< 256 KiB) got %s, want zstd", smallDictSel.section.Compression)
+		}
+
+		// Large non-dictionary section (>= 256 KiB) with ~21% ZSTD delta stays ZSTD under Balanced (0.15).
+		largeMetaSel, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, metaSec, largeFrontRaw, CompressionNone, nil, true, AutoCodecOptions{Profile: AutoCodecBalanced})
+		if err != nil {
+			t.Fatalf("large non-dict section: %v", err)
+		}
+		if largeMetaSel.section.Compression != CompressionZSTD {
+			t.Fatalf("large non-dict section got %s, want zstd (0.15 bar unchanged)", largeMetaSel.section.Compression)
+		}
+
+		// Regular data granule (< 256 KiB) via EncodeAutoBlock stays ZSTD under Balanced (0.12).
+		granuleCodec, _, err := EncodeAutoBlock(nil, smallFrontRaw, AutoCodecOptions{Profile: AutoCodecBalanced})
+		if err != nil {
+			t.Fatalf("EncodeAutoBlock(granule): %v", err)
+		}
+		if granuleCodec != CompressionZSTD {
+			t.Fatalf("regular granule got %s, want zstd", granuleCodec)
+		}
+	})
+
+	t.Run("end_to_end_part_image_large_vs_small_dict_codecs", func(t *testing.T) {
+		part, dicts := buildW16CDictTestPart(t, map[string][]string{
+			"large_uri": largeVals,
+			"small_uri": smallVals,
+		})
+		balImg, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries:              dicts,
+			SectionAutoCodec:          true,
+			SectionAutoCodecOptions:   AutoCodecOptions{Profile: AutoCodecBalanced},
+			PerColumnDictionaryBlocks: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage(balanced): %v", err)
+		}
+		parsedBal, err := ParseColumnPartImage(balImg.Bytes)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage(balanced): %v", err)
+		}
+		balEntries := make(map[string]indexedDictionaryColumnEntry)
+		for _, e := range i4PerColDictParseTable(t, parsedBal) {
+			balEntries[e.name] = e
+		}
+		if balEntries["large_uri"].codec != CompressionMinLZ {
+			t.Fatalf("part image large_uri balanced codec=%s want minlz", balEntries["large_uri"].codec)
+		}
+		if balEntries["small_uri"].codec != CompressionZSTD {
+			t.Fatalf("part image small_uri balanced codec=%s want zstd", balEntries["small_uri"].codec)
+		}
+
+		denImg, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries:              dicts,
+			SectionAutoCodec:          true,
+			SectionAutoCodecOptions:   AutoCodecOptions{Profile: AutoCodecDensity},
+			PerColumnDictionaryBlocks: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage(density): %v", err)
+		}
+		parsedDen, err := ParseColumnPartImage(denImg.Bytes)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage(density): %v", err)
+		}
+		for _, e := range i4PerColDictParseTable(t, parsedDen) {
+			if e.codec != CompressionZSTD {
+				t.Fatalf("part image %s density codec=%s want zstd", e.name, e.codec)
+			}
+		}
+
+		// Verify decoded string parity on balanced image.
+		decoded, err := parsedBal.DictionariesForModes(map[string]DictionaryDecodeMode{
+			"large_uri": {FlatValuesByCode: true, SkipUTF8Validation: true},
+			"small_uri": {FlatValuesByCode: true, SkipUTF8Validation: true},
+		})
+		if err != nil {
+			t.Fatalf("DictionariesForModes: %v", err)
+		}
+		for name, want := range map[string][]string{"large_uri": largeVals, "small_uri": smallVals} {
+			fd := decoded.FlatValuesByCode[name]
+			if fd.Len() != len(want) {
+				t.Fatalf("decoded %s len=%d want %d", name, fd.Len(), len(want))
+			}
+			for _, idx := range []int{0, len(want) / 2, len(want) - 1} {
+				if got := string(fd.Arena[fd.Offsets[idx]:fd.Offsets[idx+1]]); got != want[idx] {
+					t.Fatalf("decoded %s[%d]=%q want %q", name, idx, got, want[idx])
+				}
+			}
+		}
+	})
 }

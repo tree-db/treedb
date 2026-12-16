@@ -251,7 +251,7 @@ func runScenario(ctx context.Context, spec ScenarioSpec, dir string) CaseResult 
 			}
 			res.IOReadBytes = readDelta
 			if res.TotalBytesWritten > 0 {
-				res.ReadAmpRatio = roundRatio(readDelta, res.TotalBytesWritten)
+				res.ReadAmpRatio = exactRatio(readDelta, res.TotalBytesWritten)
 			}
 		}
 	}
@@ -675,8 +675,8 @@ func executeContinuousKVWorkload(
 	res.ExpectedLiveCount = len(expected)
 	res.ExpectedChecksum = checksum
 	res.LiveLogicalBytes = exactLive
-	res.PeakBloatRatio = roundRatio(res.PeakTotalBytes, exactLive)
-	res.FinalBloatRatio = roundRatio(res.FinalTotalBytes, exactLive)
+	res.PeakBloatRatio = exactRatio(res.PeakTotalBytes, exactLive)
+	res.FinalBloatRatio = exactRatio(res.FinalTotalBytes, exactLive)
 	if res.PeakTotalBytes > res.FinalTotalBytes {
 		res.ReclaimedBytes = res.PeakTotalBytes - res.FinalTotalBytes
 	}
@@ -926,8 +926,8 @@ func runCollectionsScenario(ctx context.Context, spec ScenarioSpec, dir string, 
 	res.ExpectedLiveCount = len(expected)
 	res.ExpectedChecksum = checksum
 	res.LiveLogicalBytes = exactLive
-	res.PeakBloatRatio = roundRatio(res.PeakTotalBytes, exactLive)
-	res.FinalBloatRatio = roundRatio(res.FinalTotalBytes, exactLive)
+	res.PeakBloatRatio = exactRatio(res.PeakTotalBytes, exactLive)
+	res.FinalBloatRatio = exactRatio(res.FinalTotalBytes, exactLive)
 	if res.PeakTotalBytes > res.FinalTotalBytes {
 		res.ReclaimedBytes = res.PeakTotalBytes - res.FinalTotalBytes
 	}

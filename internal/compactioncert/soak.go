@@ -283,8 +283,8 @@ func runSoakScenario(ctx context.Context, spec ScenarioSpec, dir string, encrypt
 	res.ExpectedLiveCount = len(expected)
 	res.ExpectedChecksum = checksum
 	res.LiveLogicalBytes = exactLive
-	res.PeakBloatRatio = roundRatio(res.PeakTotalBytes, exactLive)
-	res.FinalBloatRatio = roundRatio(res.FinalTotalBytes, exactLive)
+	res.PeakBloatRatio = exactRatio(res.PeakTotalBytes, exactLive)
+	res.FinalBloatRatio = exactRatio(res.FinalTotalBytes, exactLive)
 	if res.PeakTotalBytes > res.FinalTotalBytes {
 		res.ReclaimedBytes = res.PeakTotalBytes - res.FinalTotalBytes
 	}
@@ -460,22 +460,17 @@ func observeAndConvergeSoak(
 		}
 	}
 
+	// Freeze SealedLeafGenerationsProduced from the last sample taken while the
+	// continuous writer was active (before stopWriter) so compaction seals
+	// occurring after writer shutdown cannot lift 127 -> 128 past the active floor.
+	res.SealedLeafGenerationsProduced = maxSealedGens
+
 	if err := stopWriter(); err != nil {
 		return err
 	}
 	if wErr := getWriterErr(); wErr != nil {
 		return wErr
 	}
-	// Freeze SealedLeafGenerationsProduced right when the continuous writer
-	// finishes so post-writer compaction seals during settlement cannot lift
-	// an under-target active run (e.g. 127 -> 128) past MinSealedLeafGenerations.
-	if st := statsFn(); st != nil {
-		curGenID := parseStatUint64(st, "treedb.leaf_generation.current_generation_id")
-		if sealed := sealedLeafGenerationsSpan(curGenID, initialLeafGenID); sealed > maxSealedGens {
-			maxSealedGens = sealed
-		}
-	}
-	res.SealedLeafGenerationsProduced = maxSealedGens
 
 	settleDeadline := time.Now().Add(soakSettleWindow)
 	var finalDisk diskMetrics

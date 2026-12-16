@@ -137,7 +137,7 @@ func TestEvaluateCaseInvariants_SoakNegativeControlsFailClosed(t *testing.T) {
 			mutate: func(r *CaseResult) {
 				r.FinalBloatRatio = 2.21
 			},
-			wantSubstr: "final_bloat_ratio=2.21x > max_bloat_ratio=2.20x",
+			wantSubstr: "final_bloat_ratio=2.2100x > max_bloat_ratio=2.20x",
 		},
 		{
 			name: "leaf_vlog_files_above_24",
@@ -172,7 +172,26 @@ func TestEvaluateCaseInvariants_SoakNegativeControlsFailClosed(t *testing.T) {
 			mutate: func(r *CaseResult) {
 				r.ReadAmpRatio = 16.5
 			},
-			wantSubstr: "read_amp_ratio=16.50x > max_read_amp_ratio=16.00x",
+			wantSubstr: "read_amp_ratio=16.5000x > max_read_amp_ratio=16.00x",
+		},
+		{
+			name: "bloat_just_above_2_20x_unrounded",
+			mutate: func(r *CaseResult) {
+				r.LiveLogicalBytes = 1_000_000
+				r.PeakTotalBytes = 4_000_000
+				r.FinalTotalBytes = 2_200_400
+				r.FinalBloatRatio = exactRatio(r.FinalTotalBytes, r.LiveLogicalBytes)
+			},
+			wantSubstr: "final_bloat_ratio=2.2004x > max_bloat_ratio=2.20x",
+		},
+		{
+			name: "read_amp_just_above_16x_unrounded",
+			mutate: func(r *CaseResult) {
+				r.TotalBytesWritten = 1_000_000
+				r.IOReadBytes = 16_000_400
+				r.ReadAmpRatio = exactRatio(r.IOReadBytes, r.TotalBytesWritten)
+			},
+			wantSubstr: "read_amp_ratio=16.0004x > max_read_amp_ratio=16.00x",
 		},
 		{
 			name: "rss_overflow",
@@ -299,11 +318,11 @@ func TestObserveAndConvergeSoak_ExcludesPostWriterSettleGenerationsFromActiveFlo
 	liveBytes.Store(1 << 20)
 	totalWritten.Store(8 << 20)
 
-	var settleCalls atomic.Int32
 	statsFn := func() map[string]string {
 		genID := uint64(128) // initialLeafGenID=1 -> 127 sealed generations during active writes
-		if writerStopped.Load() && settleCalls.Add(1) >= 2 {
-			// Simulate compaction sealing one extra generation during settlement (127 -> 128).
+		if writerStopped.Load() {
+			// Advance generation on the very first post-stop sample to prove
+			// post-writer compaction seals cannot lift 127 -> 128.
 			genID = 129
 		}
 		return map[string]string{

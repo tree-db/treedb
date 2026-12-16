@@ -366,10 +366,14 @@ func EvaluateCaseInvariants(res CaseResult, budgets CaseBudgets) error {
 		errs = append(errs, fmt.Errorf("final_total_bytes=%d must be > 0", res.FinalTotalBytes))
 	}
 	if budgets.MaxFinalBloatRatio > 0 {
-		if math.IsNaN(res.FinalBloatRatio) || math.IsInf(res.FinalBloatRatio, 0) || res.FinalBloatRatio <= 0 {
+		finalBloat := res.FinalBloatRatio
+		if exact := exactRatio(res.FinalTotalBytes, res.LiveLogicalBytes); exact > finalBloat {
+			finalBloat = exact
+		}
+		if math.IsNaN(finalBloat) || math.IsInf(finalBloat, 0) || finalBloat <= 0 {
 			errs = append(errs, fmt.Errorf("invalid final_bloat_ratio=%v", res.FinalBloatRatio))
-		} else if res.FinalBloatRatio > budgets.MaxFinalBloatRatio {
-			errs = append(errs, fmt.Errorf("final_bloat_ratio=%.2fx > max_bloat_ratio=%.2fx (final=%dB live=%dB)", res.FinalBloatRatio, budgets.MaxFinalBloatRatio, res.FinalTotalBytes, res.LiveLogicalBytes))
+		} else if finalBloat > budgets.MaxFinalBloatRatio {
+			errs = append(errs, fmt.Errorf("final_bloat_ratio=%.4fx > max_bloat_ratio=%.2fx (final=%dB live=%dB)", finalBloat, budgets.MaxFinalBloatRatio, res.FinalTotalBytes, res.LiveLogicalBytes))
 		}
 	}
 	if budgets.RequireMaterialDrop {
@@ -407,10 +411,14 @@ func EvaluateCaseInvariants(res CaseResult, budgets CaseBudgets) error {
 		}
 	}
 	if budgets.MaxReadAmpRatio > 0 && res.IOMetricsAvailable {
-		if math.IsNaN(res.ReadAmpRatio) || math.IsInf(res.ReadAmpRatio, 0) || res.ReadAmpRatio < 0 {
+		readAmp := res.ReadAmpRatio
+		if exact := exactRatio(res.IOReadBytes, res.TotalBytesWritten); exact > readAmp {
+			readAmp = exact
+		}
+		if math.IsNaN(readAmp) || math.IsInf(readAmp, 0) || readAmp < 0 {
 			errs = append(errs, fmt.Errorf("invalid read_amp_ratio=%v", res.ReadAmpRatio))
-		} else if res.ReadAmpRatio > budgets.MaxReadAmpRatio {
-			errs = append(errs, fmt.Errorf("read_amp_ratio=%.2fx > max_read_amp_ratio=%.2fx (io_read=%dB written=%dB)", res.ReadAmpRatio, budgets.MaxReadAmpRatio, res.IOReadBytes, res.TotalBytesWritten))
+		} else if readAmp > budgets.MaxReadAmpRatio {
+			errs = append(errs, fmt.Errorf("read_amp_ratio=%.4fx > max_read_amp_ratio=%.2fx (io_read=%dB written=%dB)", readAmp, budgets.MaxReadAmpRatio, res.IOReadBytes, res.TotalBytesWritten))
 		}
 	}
 	if budgets.MaxPeakMemoryBytes > 0 {
@@ -659,10 +667,9 @@ func parseStatInt(stats map[string]string, key string) int {
 	return v
 }
 
-func roundRatio(num, denom int64) float64 {
+func exactRatio(num, denom int64) float64 {
 	if num <= 0 || denom <= 0 {
 		return 0
 	}
-	r := float64(num) / float64(denom)
-	return math.Round(r*1000) / 1000
+	return float64(num) / float64(denom)
 }

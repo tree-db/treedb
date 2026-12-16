@@ -73,17 +73,24 @@ const (
 	DefaultAutoCodecBalancedZSTDExtraSavingsRatio = compresspolicy.DefaultColumnarBalancedZSTDMinExtraSave
 	// DefaultAutoCodecBalancedLargeBlockBytes is the raw payload size threshold
 	// at which AutoCodecBalanced raises the ZSTD upgrade bar to
-	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio so large blocks
-	// (such as multi-hundred-KiB / multi-MiB string dictionaries) prefer MinLZ
-	// SIMD decode throughput over ZSTD unless ZSTD saves >= 15% more space.
+	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio (regular large
+	// blocks) or DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio (large
+	// part-level dictionary blocks).
 	DefaultAutoCodecBalancedLargeBlockBytes = compresspolicy.DefaultColumnarBalancedLargeBlockBytes
 	// DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio requires ZSTD to
-	// beat MinLZ by at least 15% on large blocks (>= 256 KiB) under
-	// AutoCodecBalanced when ZSTDExtraSavingsRatio is not explicitly overridden.
-	// With front-coded dictionaries, ZSTD's remaining entropy advantage over
-	// MinLZ on large blocks is typically ~18-24%, so a 15% threshold preserves
-	// disk density while still preferring MinLZ when ZSTD saves < 15%.
+	// beat MinLZ by at least 15% on large non-dictionary blocks (>= 256 KiB)
+	// under AutoCodecBalanced when ZSTDExtraSavingsRatio is not explicitly
+	// overridden.
 	DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio = compresspolicy.DefaultColumnarBalancedLargeBlockZSTDMinExtraSave
+	// DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio requires ZSTD to
+	// beat MinLZ by at least 30% on large (>= 256 KiB) part-level dictionary
+	// blocks under AutoCodecBalanced when ZSTDExtraSavingsRatio is not
+	// explicitly overridden. Unlike per-granule data blocks (decoded lazily
+	// per surviving granule), a part's string dictionary is decoded in full
+	// when opened, so large string dictionaries where ZSTD only beats MinLZ by
+	// ~16-24% stay on SIMD MinLZ for ~3-5x faster decode while genuinely
+	// high-leverage (>= 30%) blocks still upgrade to ZSTD.
+	DefaultAutoCodecBalancedLargeDictZSTDExtraSavingsRatio = compresspolicy.DefaultColumnarBalancedLargeDictZSTDMinExtraSave
 	// DefaultAutoCodecSpeedZSTDExtraSavingsRatio requires ZSTD to beat MinLZ by
 	// at least 25% under AutoCodecSpeed.
 	DefaultAutoCodecSpeedZSTDExtraSavingsRatio = compresspolicy.DefaultColumnarSpeedZSTDMinExtraSave
@@ -128,6 +135,10 @@ func normalizeAutoCodecOptions(opts AutoCodecOptions) (normalizedAutoCodecOption
 }
 
 func normalizeAutoCodecOptionsForBlock(opts AutoCodecOptions, blockBytes int) (normalizedAutoCodecOptions, error) {
+	return normalizeAutoCodecOptionsForBlockClass(opts, blockBytes, compresspolicy.ColumnarBlockRegular)
+}
+
+func normalizeAutoCodecOptionsForBlockClass(opts AutoCodecOptions, blockBytes int, class compresspolicy.ColumnarBlockClass) (normalizedAutoCodecOptions, error) {
 	var intent compresspolicy.Intent
 	if opts.HasGoal {
 		if !opts.Goal.Valid() {
@@ -150,7 +161,7 @@ func normalizeAutoCodecOptionsForBlock(opts AutoCodecOptions, blockBytes int) (n
 		}
 	}
 
-	spec := compresspolicy.ResolveColumnarSpec(intent, blockBytes)
+	spec := compresspolicy.ResolveColumnarSpecForClass(intent, blockBytes, class)
 
 	minBytes := opts.MinCompressBytes
 	if minBytes < 0 {
@@ -310,7 +321,11 @@ func typedColumnMinLZEncodeLevel(rawLen int) int {
 }
 
 func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEncodeStats) (Compression, []byte, error) {
-	cfg, err := normalizeAutoCodecOptionsForBlock(opts, len(raw))
+	return encodeAutoBlockWithClass(dst, raw, opts, compresspolicy.ColumnarBlockRegular, stats)
+}
+
+func encodeAutoBlockWithClass(dst, raw []byte, opts AutoCodecOptions, class compresspolicy.ColumnarBlockClass, stats *autoCodecEncodeStats) (Compression, []byte, error) {
+	cfg, err := normalizeAutoCodecOptionsForBlockClass(opts, len(raw), class)
 	if err != nil {
 		return CompressionNone, nil, err
 	}

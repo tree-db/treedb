@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/tree-db/minlz"
+	"treedb.dev/internal/compresspolicy"
 )
 
 func makeW16CRealisticURLDict(targetRawBytes int) []string {
@@ -776,14 +777,31 @@ func TestW16CFrontCodedCompressedGatingUnit(t *testing.T) {
 			name: "balanced_zstd_strong_18pct_uses_front", denseRawLen: 10 << 20, denseStoredLen: 2240040, denseCodec: CompressionZSTD,
 			frontStoredLen: 1828586, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
 		},
-		// AutoCodecBalanced: Front+ZSTD vs Dense+MinLZ requires large-block ZSTD bar (>= 15%).
+		// AutoCodecBalanced: Front+ZSTD vs Dense+MinLZ on large dicts (>= 256 KiB)
+		// requires the balanced large-dictionary ZSTD bar (>= 30%).
 		{
 			name: "balanced_front_zstd_vs_dense_minlz_13pct_rejected", denseRawLen: 4 << 20, denseStoredLen: 1000000, denseCodec: CompressionMinLZ,
 			frontStoredLen: 870000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: false,
 		},
 		{
-			name: "balanced_front_zstd_vs_dense_minlz_15pct_accepted", denseRawLen: 4 << 20, denseStoredLen: 1000000, denseCodec: CompressionMinLZ,
-			frontStoredLen: 849000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
+			name: "balanced_front_zstd_vs_dense_minlz_15pct_rejected", denseRawLen: 4 << 20, denseStoredLen: 1000000, denseCodec: CompressionMinLZ,
+			frontStoredLen: 849000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: false,
+		},
+		{
+			name: "balanced_front_zstd_vs_dense_minlz_24pct_rejected", denseRawLen: 4 << 20, denseStoredLen: 1000000, denseCodec: CompressionMinLZ,
+			frontStoredLen: 760000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: false,
+		},
+		{
+			name: "balanced_front_zstd_vs_dense_minlz_30pct_accepted", denseRawLen: 4 << 20, denseStoredLen: 1000000, denseCodec: CompressionMinLZ,
+			frontStoredLen: 699000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
+		},
+		{
+			name: "balanced_small_dict_front_zstd_vs_dense_minlz_15pct_accepted", denseRawLen: 64 << 10, denseStoredLen: 100000, denseCodec: CompressionMinLZ,
+			frontStoredLen: 85000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced}, want: true,
+		},
+		{
+			name: "balanced_large_dict_explicit_override_15pct_accepted", denseRawLen: 4 << 20, denseStoredLen: 1000000, denseCodec: CompressionMinLZ,
+			frontStoredLen: 849000, frontCodec: CompressionZSTD, useAuto: true, autoOpts: AutoCodecOptions{Profile: AutoCodecBalanced, ZSTDExtraSavingsRatio: 0.15}, want: true,
 		},
 		// AutoCodecDensity: >= 3% savings wins.
 		{
@@ -878,6 +896,7 @@ func TestW16CEndToEndBalancedDictGatingAndParity(t *testing.T) {
 		"url_10m":        makeW16CRealisticURLDict(10 << 20),
 		"weburl_10m":     makeW16CHighEntropyWebURLDict(10 << 20),
 		"nattitle_4m":    makeW16CNaturalTitleDict(4 << 20),
+		"cyrtitle_4m":    makeW16CCyrillicTitleDict(4 << 20),
 		"nattitle_10m":   makeW16CNaturalTitleDict(10 << 20),
 		"cliff_10m":      makeW16CMinLZCliffDict(10 << 20),
 		"cyrtitle_10m":   makeW16CCyrillicTitleDict(10 << 20),
@@ -891,7 +910,7 @@ func TestW16CEndToEndBalancedDictGatingAndParity(t *testing.T) {
 	frontBalCodec := make(map[string]Compression, len(colVals))
 	for name, vals := range colVals {
 		denseRaw, totalStr := encodeDenseDictBlockForTest(vals)
-		_, out, err := EncodeAutoBlock(nil, denseRaw, AutoCodecOptions{Profile: AutoCodecBalanced})
+		_, out, err := encodeAutoBlockWithClass(nil, denseRaw, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary, nil)
 		if err != nil {
 			t.Fatalf("dense balanced %s: %v", name, err)
 		}
@@ -900,7 +919,7 @@ func TestW16CEndToEndBalancedDictGatingAndParity(t *testing.T) {
 		if !ok {
 			t.Fatalf("front-code %s failed", name)
 		}
-		fc, fout, err := EncodeAutoBlock(nil, frontRaw, AutoCodecOptions{Profile: AutoCodecBalanced})
+		fc, fout, err := encodeAutoBlockWithClass(nil, frontRaw, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary, nil)
 		if err != nil {
 			t.Fatalf("front balanced %s: %v", name, err)
 		}
@@ -959,6 +978,12 @@ func TestW16CEndToEndBalancedDictGatingAndParity(t *testing.T) {
 	if byNameBal["weburl_10m"].flags != dictionaryIndexedFlagFrontCoded || byNameBal["weburl_10m"].codec != CompressionMinLZ {
 		t.Fatalf("weburl_10m got flags=0x%x codec=%s want front-coded+minlz (strictly smaller and 1.9x faster decode)", byNameBal["weburl_10m"].flags, byNameBal["weburl_10m"].codec)
 	}
+	for _, wantMinLZ4M := range []string{"nattitle_4m", "cyrtitle_4m"} {
+		if byNameBal[wantMinLZ4M].codec != CompressionMinLZ {
+			t.Fatalf("balanced %s got flags=0x%x codec=%s want minlz (large dict ~16-22%% ZSTD delta < 30%% bar)",
+				wantMinLZ4M, byNameBal[wantMinLZ4M].flags, byNameBal[wantMinLZ4M].codec)
+		}
+	}
 	for _, wantDense := range []string{"cliff_10m", "nattitle_10m", "cyrtitle_10m", "jsonparams_10m"} {
 		if byNameBal[wantDense].flags != dictionaryIndexedFlagDense || byNameBal[wantDense].codec != CompressionZSTD {
 			t.Fatalf("balanced %s got flags=0x%x codec=%s want dense+zstd (avoid MinLZ cliff / marginal unpack CPU)",
@@ -1010,7 +1035,7 @@ func TestW16CEndToEndBalancedDictGatingAndParity(t *testing.T) {
 			t.Fatalf("density %s got codec=%s want zstd", e.name, e.codec)
 		}
 	}
-	for _, wantFrontDen := range []string{"url_10m", "weburl_10m", "nattitle_4m", "nattitle_10m", "cyrtitle_10m", "jsonparams_10m"} {
+	for _, wantFrontDen := range []string{"url_10m", "weburl_10m", "nattitle_4m", "cyrtitle_4m", "nattitle_10m", "cyrtitle_10m", "jsonparams_10m"} {
 		if byNameDen[wantFrontDen].flags != dictionaryIndexedFlagFrontCoded {
 			t.Fatalf("density %s got flags=0x%x want front-coded", wantFrontDen, byNameDen[wantFrontDen].flags)
 		}
@@ -1140,4 +1165,191 @@ func BenchmarkW16CBalancedDictSelectionAB(b *testing.B) {
 	b.Run("StageP2_DenseOnly", func(b *testing.B) { runDecode(b, "stage_p2_dense", stageP2Stored) })
 	b.Run("StageR_BlindFront", func(b *testing.B) { runDecode(b, "stage_r_blind_front", stageRStored) })
 	b.Run("W16C3_Gated", func(b *testing.B) { runDecode(b, "w16c3_gated", w16c3Stored) })
+}
+
+// BenchmarkW18BBalancedLargeDictPolicyAB measures paired before (0.15 large-block
+// bar) vs after (0.30 large-dictionary bar) decode latency and total stored
+// bytes on realistic front-coded large string dictionaries (512 KiB - 4 MiB),
+// small dictionaries (< 256 KiB), and regular integer/text granules under
+// AutoCodecBalanced.
+func BenchmarkW18BBalancedLargeDictPolicyAB(b *testing.B) {
+	largeDictCols := map[string][]string{
+		"referer_512k": makeW18BStructuredURIDictEntries(3_000),
+		"nattitle_4m":  makeW16CNaturalTitleDict(4 << 20),
+		"cyrtitle_4m":  makeW16CCyrillicTitleDict(4 << 20),
+		"url_2m":       makeW16CRealisticURLDict(2 << 20),
+	}
+	smallDictVals := makeW18BStructuredURIDictEntries(360)
+
+	allDicts := make(map[string][]string, len(largeDictCols)+1)
+	for k, v := range largeDictCols {
+		allDicts[k] = v
+	}
+	allDicts["small_uri_64k"] = smallDictVals
+
+	part, dicts := buildW16CDictTestPart(b, allDicts)
+
+	var logicalLargeStrBytes, logicalAllStrBytes int64
+	for name, vals := range allDicts {
+		var colBytes int64
+		for _, v := range vals {
+			colBytes += int64(len(v))
+		}
+		logicalAllStrBytes += colBytes
+		if _, isLarge := largeDictCols[name]; isLarge {
+			logicalLargeStrBytes += colBytes
+		}
+	}
+
+	// Also include representative 64 KiB text/log and integer granules to verify
+	// regular granules stay completely unchanged while large dicts accelerate.
+	logGranuleRaw := makeAutoCodecLogBodyBlock(64 << 10)
+	int64Vals := make([]int64, 8192)
+	for i := range int64Vals {
+		int64Vals[i] = int64(1_700_000_000 + i*13 + (i%17)*7)
+	}
+	intGranuleRaw, err := encodeInt64Payload(nil, int64Vals, EncodingDeltaVarint)
+	if err != nil {
+		b.Fatalf("encodeInt64Payload: %v", err)
+	}
+
+	buildVariant := func(name string, dictAutoOpts AutoCodecOptions) (parsed ColumnPartImage, largeDictStoredBytes int, allDictStoredBytes int, byCol map[string]indexedDictionaryColumnEntry, logCodec Compression, logEnc []byte, intCodec Compression, intEnc []byte) {
+		img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries:              dicts,
+			SectionAutoCodec:          true,
+			SectionAutoCodecOptions:   dictAutoOpts,
+			PerColumnDictionaryBlocks: true,
+		})
+		if err != nil {
+			b.Fatalf("BuildColumnPartImage(%s): %v", name, err)
+		}
+		parsed, err = ParseColumnPartImage(img.Bytes)
+		if err != nil {
+			b.Fatalf("ParseColumnPartImage(%s): %v", name, err)
+		}
+		table := i4PerColDictParseTable(b, parsed)
+		byCol = make(map[string]indexedDictionaryColumnEntry, len(table))
+		for _, e := range table {
+			byCol[e.name] = e
+			allDictStoredBytes += e.compressedLen
+			if _, isLarge := largeDictCols[e.name]; isLarge {
+				largeDictStoredBytes += e.compressedLen
+			}
+		}
+		// Granules always use regular AutoCodecBalanced (0.12).
+		logCodec, logEnc, err = EncodeAutoBlock(nil, logGranuleRaw, AutoCodecOptions{Profile: AutoCodecBalanced})
+		if err != nil {
+			b.Fatalf("EncodeAutoBlock(log): %v", err)
+		}
+		intCodec, intEnc, err = EncodeAutoBlock(nil, intGranuleRaw, AutoCodecOptions{Profile: AutoCodecBalanced})
+		if err != nil {
+			b.Fatalf("EncodeAutoBlock(int): %v", err)
+		}
+		return
+	}
+
+	beforeOpts := AutoCodecOptions{
+		Profile:               AutoCodecBalanced,
+		ZSTDExtraSavingsRatio: DefaultAutoCodecBalancedLargeBlockZSTDExtraSavingsRatio, // legacy 0.15
+	}
+	afterOpts := AutoCodecOptions{
+		Profile: AutoCodecBalanced, // W18-B 0.30 for large dicts, 0.12 for small dicts
+	}
+
+	beforeImg, beforeLargeStored, beforeAllDictStored, beforeByCol, beforeLogC, beforeLogEnc, beforeIntC, beforeIntEnc := buildVariant("before_015", beforeOpts)
+	afterImg, afterLargeStored, afterAllDictStored, afterByCol, afterLogC, afterLogEnc, afterIntC, afterIntEnc := buildVariant("after_030", afterOpts)
+
+	if beforeByCol["small_uri_64k"].codec != CompressionZSTD || afterByCol["small_uri_64k"].codec != CompressionZSTD {
+		b.Fatalf("small_uri_64k must stay ZSTD in both variants: before=%s after=%s",
+			beforeByCol["small_uri_64k"].codec, afterByCol["small_uri_64k"].codec)
+	}
+
+	largeModes := make(map[string]DictionaryDecodeMode, len(largeDictCols))
+	for name := range largeDictCols {
+		largeModes[name] = DictionaryDecodeMode{FlatValuesByCode: true, SkipUTF8Validation: true}
+	}
+	allModes := make(map[string]DictionaryDecodeMode, len(allDicts))
+	for name := range allDicts {
+		allModes[name] = DictionaryDecodeMode{FlatValuesByCode: true, SkipUTF8Validation: true}
+	}
+
+	runLargeDicts := func(b *testing.B, parsed ColumnPartImage, storedBytes int) {
+		b.SetBytes(logicalLargeStrBytes)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := parsed.DictionariesForModes(largeModes); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(storedBytes), "stored_B")
+		b.ReportMetric(float64(storedBytes)*100.0/float64(logicalLargeStrBytes), "ratio_%")
+	}
+
+	runSingleDict := func(b *testing.B, parsed ColumnPartImage, col string, colMeta indexedDictionaryColumnEntry) {
+		var colLogical int64
+		for _, v := range allDicts[col] {
+			colLogical += int64(len(v))
+		}
+		modes := map[string]DictionaryDecodeMode{
+			col: {FlatValuesByCode: true, SkipUTF8Validation: true},
+		}
+		b.SetBytes(colLogical)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := parsed.DictionariesForModes(modes); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(colMeta.compressedLen), "stored_B")
+		b.ReportMetric(float64(colMeta.compressedLen)*100.0/float64(colLogical), "ratio_%")
+	}
+
+	runMixed := func(b *testing.B, parsed ColumnPartImage, dictStored int, logC Compression, logEnc []byte, intC Compression, intEnc []byte) {
+		totalRaw := logicalAllStrBytes + int64(len(logGranuleRaw)+len(intGranuleRaw))
+		totalStored := dictStored + len(logEnc) + len(intEnc)
+		logDst := make([]byte, 0, len(logGranuleRaw)+zstdDecodeFastSlack)
+		intDst := make([]byte, 0, len(intGranuleRaw)+zstdDecodeFastSlack)
+		b.SetBytes(totalRaw)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := parsed.DictionariesForModes(allModes); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := DecodeAutoBlock(logDst[:0], logC, len(logGranuleRaw), logEnc, 0); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := DecodeAutoBlock(intDst[:0], intC, len(intGranuleRaw), intEnc, 0); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(totalStored), "stored_B")
+		b.ReportMetric(float64(totalStored)*100.0/float64(totalRaw), "ratio_%")
+	}
+
+	b.Run("Before_015_LargeDictsOnly", func(b *testing.B) {
+		runLargeDicts(b, beforeImg, beforeLargeStored)
+	})
+	b.Run("After_030_LargeDictsOnly", func(b *testing.B) {
+		runLargeDicts(b, afterImg, afterLargeStored)
+	})
+	for _, col := range []string{"referer_512k", "nattitle_4m", "cyrtitle_4m", "url_2m", "small_uri_64k"} {
+		b.Run("Before_015_"+col+"_"+beforeByCol[col].codec.String(), func(b *testing.B) {
+			runSingleDict(b, beforeImg, col, beforeByCol[col])
+		})
+		b.Run("After_030_"+col+"_"+afterByCol[col].codec.String(), func(b *testing.B) {
+			runSingleDict(b, afterImg, col, afterByCol[col])
+		})
+	}
+	b.Run("Before_015_MixedPartWithGranules", func(b *testing.B) {
+		runMixed(b, beforeImg, beforeAllDictStored, beforeLogC, beforeLogEnc, beforeIntC, beforeIntEnc)
+	})
+	b.Run("After_030_MixedPartWithGranules", func(b *testing.B) {
+		runMixed(b, afterImg, afterAllDictStored, afterLogC, afterLogEnc, afterIntC, afterIntEnc)
+	})
 }

@@ -1740,7 +1740,7 @@ func shouldUseFrontCodedDictionaryBlock(
 		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedExplicitMinCompressedSavingsRatio)
 	}
 
-	norm, err := normalizeAutoCodecOptionsForBlock(autoOpts, denseRawLen)
+	norm, err := normalizeAutoCodecOptionsForBlockClass(autoOpts, denseRawLen, compresspolicy.ColumnarBlockDictionary)
 	if err != nil {
 		return autoCodecMeetsSavings(frontStoredLen, denseStoredLen, dictionaryFrontCodedBalancedMinCompressedSavingsRatio)
 	}
@@ -2279,6 +2279,13 @@ func selectImageSectionPayloadWithAutoCodec(section ColumnPartImageSection, data
 	return selected, err
 }
 
+func columnarBlockClassForSection(section ColumnPartImageSection) compresspolicy.ColumnarBlockClass {
+	if section.Kind == ColumnPartImageSectionDictionaries {
+		return compresspolicy.ColumnarBlockDictionary
+	}
+	return compresspolicy.ColumnarBlockRegular
+}
+
 func selectImageSectionPayloadWithAutoCodecInto(dst []byte, section ColumnPartImageSection, data []byte, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions) (columnPartImageSectionData, []byte, error) {
 	if autoCodec {
 		if !canCompressImageSectionWithAuto(section, len(data), compression, true) {
@@ -2289,7 +2296,7 @@ func selectImageSectionPayloadWithAutoCodecInto(dst []byte, section ColumnPartIm
 			}
 			return columnPartImageSectionData{section: section, data: data}, dst, nil
 		}
-		chosen, encoded, err := EncodeAutoBlock(dst[:0], data, autoOpts)
+		chosen, encoded, err := encodeAutoBlockWithClass(dst[:0], data, autoOpts, columnarBlockClassForSection(section), nil)
 		if err != nil {
 			return columnPartImageSectionData{}, dst, fmt.Errorf("typedcolumn: autocodec section %s/%s: %w", section.Kind, section.Name, err)
 		}

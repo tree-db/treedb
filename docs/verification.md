@@ -9,7 +9,7 @@ TreeDB pairs a pinned, zero-dependency Lean 4 model ([`internal/proofs/`](../int
 ## 4-Layer Continuous Verification Pipeline
 
 1. **Lean 4 Protocol Proofs:** Pinned Lake package (`leanprover/lean4:v4.22.0-rc2`, no Mathlib) across **9** Lean files with **61 exported user theorems** (**1,308** elaborated constants, `0 sorry`, `0 admit`, `0` custom axioms, `0 unsafe/implemented_by/extern`). [`verify.sh`](../internal/proofs/verify.sh) rejects `sorry`, `admit`, `axiom`, `implemented_by`, `extern`, and `unsafe` in both source (stripping comments, strings, `Char` literals `'"'`, and raw strings `r#"..."#`) and Lean's elaborated `Environment` (`cinfo.isUnsafe`, `Compiler.getImplementedBy?`, `getExternAttrData?` across `TreedbProofs.*` + `OracleMain`, `min_theorems=61`), running **2 positive controls + 9 automated negative controls (22 negative sub-checks; 24 checks total)**.
-2. **Live NDJSON Differential Testing & Proof Contracts:** Persistent oracle `treedb-lean-oracle` checks production Go across 6 domains / 7 packages on every non-draft PR (`-race`) and nightly (`TREEDB_LEAN_DEEP=1`, `~72k+` inputs). `TestProofContracts` enforces Go AST symbol, test-signature, domain uniqueness, and submodule-coverage contracts in all modes, plus live Lean theorem completeness and `#print axioms` checks whenever Lean artifacts are built, with golden vectors for zero-Lean fallback.
+2. **Live NDJSON Differential Testing & Proof Contracts:** Persistent oracle `treedb-lean-oracle` checks production Go across 6 domains / 7 packages on every non-draft PR (`-race`) and nightly (`TREEDB_LEAN_DEEP=1`, `~72k+` inputs). `TestProofContracts` enforces Go AST symbol, test-signature, domain uniqueness, and submodule-coverage contracts in all modes, plus live Lean theorem completeness and `#print axioms` checks whenever a discoverable `lake` toolchain and built Lean artifacts are present (set `TREEDB_REQUIRE_LEAN_ORACLE=1` to fail closed), with golden vectors for zero-Lean fallback.
 3. **13-Mutant Adversarial Gate:** `TestMutationSuiteKillsAll13Defects` injects **13** mandatory defects (+ **5** companion sub-defects) against live Lean and golden vectors, paired with **3** meta-controls (`TestMutationGateDetectsUncaughtMutant` and contract-guard controls).
 4. **29 Modeled Power-Loss Witnesses & Fuzzing:** `power_loss_certify` runs **29** continuous modeled power-loss witnesses cross-checked against Lean `CrashProtocol`, plus nightly `internal/storagefuzz` and bounded native fuzzing (`FuzzStorageKV`, `FuzzStorageCollections`).
 
@@ -49,8 +49,12 @@ Live Lean-to-Go verification caught 5 real defects:
 CGO_ENABLED=0 go test -trimpath -short -count=1 ./internal/crc ./internal/rootpublication ./internal/powerlossoracle ./internal/proofs/...
 TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle" TREEDB_REQUIRE_LEAN_ORACLE=1 go test -trimpath -race -count=1 ./internal/proofs/...
 CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset smoke
-CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out /tmp/pl-verify
-TREEDB_POWERLOSS_EVIDENCE_ROOT=/tmp/pl-verify TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle" TREEDB_REQUIRE_LEAN_ORACLE=1 go test -trimpath -race -count=1 ./internal/powerlossoracle -run '^TestPowerLossContinuousWitnessesMatchLeanCrashOracle$'
+(
+  PL_EVIDENCE="$(mktemp -d)"
+  trap 'rm -rf "$PL_EVIDENCE"' EXIT
+  CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE" &&
+    TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" TREEDB_LEAN_ORACLE="$PWD/internal/proofs/.lake/build/bin/treedb-lean-oracle" TREEDB_REQUIRE_LEAN_ORACLE=1 go test -trimpath -race -count=1 ./internal/powerlossoracle -run '^TestPowerLossContinuousWitnessesMatchLeanCrashOracle$'
+)
 ```
 
 See [`internal/proofs/README.md`](../internal/proofs/README.md) for the complete local reproduction commands across all 7 packages.

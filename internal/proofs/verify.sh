@@ -50,14 +50,32 @@ if not os.path.isfile(root_file):
     print(f"ERROR: missing root library file {root_file}", file=sys.stderr)
     sys.exit(1)
 
+CHAR_LIT_RE = re.compile(r"'(?:\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\[^\r\n]|[^'\\\r\n])'")
+
+def is_ident_prev(ch: str) -> bool:
+    return ch.isalnum() or ch in "_'»"
+
 def strip_comments_and_strings(src: str) -> str:
     out = []
     i = 0
     n = len(src)
     block_depth = 0
     in_str = False
+    in_raw_str = False
+    raw_hashes = 0
     while i < n:
-        if in_str:
+        if in_raw_str:
+            if src[i] == '"' and (raw_hashes == 0 or src[i + 1 : i + 1 + raw_hashes] == '#' * raw_hashes):
+                in_raw_str = False
+                out.append(' ' * (1 + raw_hashes))
+                i += 1 + raw_hashes
+            elif src[i] == '\n':
+                out.append('\n')
+                i += 1
+            else:
+                out.append(' ')
+                i += 1
+        elif in_str:
             if src[i] == '\\' and i + 1 < n:
                 out.append('  ' if src[i + 1] != '\n' else ' \n')
                 i += 2
@@ -94,6 +112,26 @@ def strip_comments_and_strings(src: str) -> str:
             elif i + 1 < n and src[i] == '-' and src[i + 1] == '-':
                 while i < n and src[i] != '\n':
                     out.append(' ')
+                    i += 1
+            elif src[i] == 'r' and (i == 0 or not is_ident_prev(src[i - 1])):
+                j = i + 1
+                while j < n and src[j] == '#':
+                    j += 1
+                if j < n and src[j] == '"':
+                    raw_hashes = j - (i + 1)
+                    out.append(' ' * (j - i + 1))
+                    i = j + 1
+                    in_raw_str = True
+                else:
+                    out.append(src[i])
+                    i += 1
+            elif src[i] == "'" and (i == 0 or not is_ident_prev(src[i - 1])):
+                m = CHAR_LIT_RE.match(src, i)
+                if m:
+                    out.append(' ' * (m.end() - i))
+                    i = m.end()
+                else:
+                    out.append(src[i])
                     i += 1
             elif src[i] == '"':
                 in_str = True
@@ -139,14 +177,32 @@ import sys
 
 target_dir = sys.argv[1]
 
+CHAR_LIT_RE = re.compile(r"'(?:\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\[^\r\n]|[^'\\\r\n])'")
+
+def is_ident_prev(ch: str) -> bool:
+    return ch.isalnum() or ch in "_'»"
+
 def strip_comments_and_strings(src: str) -> str:
     out = []
     i = 0
     n = len(src)
     block_depth = 0
     in_str = False
+    in_raw_str = False
+    raw_hashes = 0
     while i < n:
-        if in_str:
+        if in_raw_str:
+            if src[i] == '"' and (raw_hashes == 0 or src[i + 1 : i + 1 + raw_hashes] == '#' * raw_hashes):
+                in_raw_str = False
+                out.append(' ' * (1 + raw_hashes))
+                i += 1 + raw_hashes
+            elif src[i] == '\n':
+                out.append('\n')
+                i += 1
+            else:
+                out.append(' ')
+                i += 1
+        elif in_str:
             if src[i] == '\\' and i + 1 < n:
                 out.append('  ' if src[i + 1] != '\n' else ' \n')
                 i += 2
@@ -184,6 +240,26 @@ def strip_comments_and_strings(src: str) -> str:
                 while i < n and src[i] != '\n':
                     out.append(' ')
                     i += 1
+            elif src[i] == 'r' and (i == 0 or not is_ident_prev(src[i - 1])):
+                j = i + 1
+                while j < n and src[j] == '#':
+                    j += 1
+                if j < n and src[j] == '"':
+                    raw_hashes = j - (i + 1)
+                    out.append(' ' * (j - i + 1))
+                    i = j + 1
+                    in_raw_str = True
+                else:
+                    out.append(src[i])
+                    i += 1
+            elif src[i] == "'" and (i == 0 or not is_ident_prev(src[i - 1])):
+                m = CHAR_LIT_RE.match(src, i)
+                if m:
+                    out.append(' ' * (m.end() - i))
+                    i = m.end()
+                else:
+                    out.append(src[i])
+                    i += 1
             elif src[i] == '"':
                 in_str = True
                 out.append(' ')
@@ -211,6 +287,9 @@ forbidden = [
     ("sorry", re.compile(r'\bsorry\b')),
     ("admit", re.compile(r'\badmit\b')),
     ("axiom", re.compile(r'\baxiom(?:\s|$)')),
+    ("implemented_by", re.compile(r'\bimplemented_by\b')),
+    ("extern", re.compile(r'\bextern\b')),
+    ("unsafe", re.compile(r'\bunsafe\b')),
 ]
 
 violations = []
@@ -228,11 +307,11 @@ if violations:
         print(f"ERROR: {v}", file=sys.stderr)
     sys.exit(1)
 
-print(f"    Scanned {len(lean_files)} Lean files: 0 'sorry', 0 'admit', and 0 'axiom' declarations")
+print(f"    Scanned {len(lean_files)} Lean files: 0 'sorry', 0 'admit', 0 'axiom', 0 'implemented_by', 0 'extern', and 0 'unsafe' declarations")
 PY
 }
 
-echo "==> Scanning Lean sources for forbidden 'sorry' or custom 'axiom' declarations"
+echo "==> Scanning Lean sources for forbidden 'sorry', 'admit', 'axiom', 'implemented_by', 'extern', or 'unsafe' declarations"
 scan_lean_sources "$PROOFS_DIR"
 
 discover_submodule_files() {
@@ -259,9 +338,11 @@ collect_axioms_for_dir() {
 # Authoritative Lean elaborated-environment audit & user-theorem enumerator.
 # Uses Lean's own elaborated Environment (zero regex parsing of Lean syntax) to:
 #   1. Reject any custom `.axiomInfo` declaration in project/local modules.
-#   2. Reject any `.thmInfo` whose transitive axiom set includes anything outside
+#   2. Reject any `unsafe`, `@[implemented_by ...]`, or `@[extern ...]` declaration
+#      in project/local modules (immune to lexer/macro bypass).
+#   3. Reject any declaration whose transitive axiom set includes anything outside
 #      `{propext, Classical.choice, Quot.sound}`.
-#   3. Emit canonical `USER_THM=<name>` lines for every exported user-declared
+#   4. Emit canonical `USER_THM=<name>` lines for every exported user-declared
 #      theorem so `#print axioms` completeness is checked against Lean's exact
 #      elaborated names (handling guillemets, escaped keywords, Unicode,
 #      apostrophes, anonymous `end`, and multiline `end`).
@@ -280,6 +361,7 @@ run_elaborated_env_audit() {
       mod="${mod//\//.}"
       imports_block+="import ${mod}"$'\n'
     done < <(discover_submodule_files "$PROOFS_DIR")
+    imports_block+="import OracleMain"$'\n'
   fi
   local raw_out rc=0
   raw_out="$(cd "$PROOFS_DIR" && lake env lean --stdin <<EOF
@@ -297,12 +379,18 @@ $extra_code
   let mut userThms : Array String := #[]
   let mut bad : List String := []
   let checkConst (src : String) (cname : Name) (cinfo : ConstantInfo) : CoreM (Nat × Option String × List String) := do
+    let mut errs : List String := []
+    if cinfo.isUnsafe then
+      errs := s!"unsafe declaration in {src}: {cname}" :: errs
+    if let some impl := Compiler.getImplementedBy? env cname then
+      errs := s!"declaration {cname} ({src}) uses forbidden @[implemented_by {impl}]" :: errs
+    if (getExternAttrData? env cname).isSome then
+      errs := s!"declaration {cname} ({src}) uses forbidden @[extern]" :: errs
     match cinfo with
     | .axiomInfo _ =>
-      return (0, none, [s!"custom axiom declared in {src}: {cname}"])
+      return (0, none, s!"custom axiom declared in {src}: {cname}" :: errs)
     | _ =>
       let (_, st) := (CollectAxioms.collect cname).run env {}
-      let mut errs : List String := []
       for ax in st.axioms do
         if !allowed.contains ax then
           errs := s!"declaration {cname} ({src}) uses disallowed axiom {ax}" :: errs
@@ -321,7 +409,7 @@ $extra_code
     for idx in [:env.header.moduleNames.size] do
       let modName := env.header.moduleNames[idx]!
       let modStr := modName.toString
-      if modStr == "TreedbProofs" || modStr.startsWith "TreedbProofs." then
+      if modStr == "TreedbProofs" || modStr.startsWith "TreedbProofs." || modStr == "OracleMain" then
         let modData := env.header.moduleData[idx]!
         for cname in modData.constNames do
           if let some cinfo := env.find? cname then
@@ -353,7 +441,7 @@ EOF
   if [ -n "$summary" ]; then
     local total_c="${summary%%:*}"
     local user_c="${summary##*:}"
-    echo "    Elaborated-environment audit passed: ${total_c} theorem constants checked (${user_c} exported user theorems), 0 custom axioms, 0 disallowed axiom dependencies"
+    echo "    Elaborated-environment audit passed: ${total_c} theorem constants checked (${user_c} exported user theorems), 0 custom axioms, 0 disallowed axiom dependencies, 0 unsafe/implemented_by/extern declarations"
   fi
 }
 
@@ -435,18 +523,21 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 ELABORATED_THMS="$TMP_DIR/elaborated_thms.txt"
 AXIOMS_OUT="$TMP_DIR/axioms.txt"
 
-echo "==> Running Lean elaborated-environment audit across all discovered TreedbProofs modules"
+echo "==> Running Lean elaborated-environment audit across all discovered TreedbProofs modules and OracleMain"
 run_elaborated_env_audit "project" "$ELABORATED_THMS"
 
 echo "==> Running Lean #print axioms audit across all submodules (recursive) and root library"
 collect_axioms_for_dir "$PROOFS_DIR" "$AXIOMS_OUT" 1
-parse_and_check_axioms "full" "$ELABORATED_THMS" "$AXIOMS_OUT" 30
+parse_and_check_axioms "full" "$ELABORATED_THMS" "$AXIOMS_OUT" 61
 
 echo "==> Running positive control 1: apostrophe, guillemet, escaped keyword, anonymous/multiline end, & string literal"
 POS_DIR="$TMP_DIR/pos_ctrl"
 mkdir -p "$POS_DIR"
 cat > "$POS_DIR/PosCtrl.lean" <<'EOF'
-def diagnosticLabel : String := "sorry"
+def diagnosticLabel : String := "sorry implemented_by extern unsafe"
+def quoteChar : Char := '"'
+def rawQuote : String := r#"a"b unsafe implemented_by extern"#
+-- comment mentioning implemented_by, extern, and unsafe must be ignored
 namespace Example
 section
 end
@@ -694,5 +785,173 @@ if ! grep -q "uses disallowed axiom sorryAx" "$NEG8_ENV_OUT"; then
   exit 1
 fi
 echo "    Negative control 8(ii) passed (def using admit rejected non-zero by elaborated-environment audit)"
+
+echo "==> Running automated negative control 9: implemented_by, extern, and unsafe stubs must fail"
+NEG9_IMPL_DIR="$TMP_DIR/neg9_implemented_by"
+mkdir -p "$NEG9_IMPL_DIR"
+cat > "$NEG9_IMPL_DIR/ImplBy.lean" <<'EOF'
+def fakeImpl : Nat := 1
+@[inline, implemented_by fakeImpl]
+def stubbed : Nat := 0
+EOF
+NEG9_IMPL_ERR="$TMP_DIR/neg9_impl.err"
+if scan_lean_sources "$NEG9_IMPL_DIR" >/dev/null 2>"$NEG9_IMPL_ERR"; then
+  echo "ERROR: negative control 9(i) failed — source scanner accepted @[inline, implemented_by ...]" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'implemented_by'" "$NEG9_IMPL_ERR"; then
+  echo "ERROR: negative control 9(i) failed without expected implemented_by diagnostic:" >&2
+  cat "$NEG9_IMPL_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(i) passed (@[inline, implemented_by ...] rejected non-zero by source scanner)"
+
+NEG9_ATTR_DIR="$TMP_DIR/neg9_attr_impl"
+mkdir -p "$NEG9_ATTR_DIR"
+cat > "$NEG9_ATTR_DIR/AttrImpl.lean" <<'EOF'
+def fakeImpl : Nat := 1
+def stubbed : Nat := 0
+attribute [implemented_by fakeImpl] stubbed
+EOF
+NEG9_ATTR_ERR="$TMP_DIR/neg9_attr.err"
+if scan_lean_sources "$NEG9_ATTR_DIR" >/dev/null 2>"$NEG9_ATTR_ERR"; then
+  echo "ERROR: negative control 9(ii) failed — source scanner accepted attribute [implemented_by ...]" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'implemented_by'" "$NEG9_ATTR_ERR"; then
+  echo "ERROR: negative control 9(ii) failed without expected implemented_by diagnostic:" >&2
+  cat "$NEG9_ATTR_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(ii) passed (attribute [implemented_by ...] rejected non-zero by source scanner)"
+
+NEG9_EXT_DIR="$TMP_DIR/neg9_extern"
+mkdir -p "$NEG9_EXT_DIR"
+cat > "$NEG9_EXT_DIR/ExternStub.lean" <<'EOF'
+@[extern "treedb_fake_c_stub"]
+opaque fakeExtern : Nat → Nat
+EOF
+NEG9_EXT_ERR="$TMP_DIR/neg9_ext.err"
+if scan_lean_sources "$NEG9_EXT_DIR" >/dev/null 2>"$NEG9_EXT_ERR"; then
+  echo "ERROR: negative control 9(iii) failed — source scanner accepted @[extern ...]" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'extern'" "$NEG9_EXT_ERR"; then
+  echo "ERROR: negative control 9(iii) failed without expected extern diagnostic:" >&2
+  cat "$NEG9_EXT_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(iii) passed (@[extern ...] rejected non-zero by source scanner)"
+
+NEG9_EXT_ENV_OUT="$TMP_DIR/neg9_ext_env.out"
+if run_elaborated_env_audit "local" "$TMP_DIR/neg9_ext_thms.txt" "$(cat "$NEG9_EXT_DIR/ExternStub.lean")" >"$NEG9_EXT_ENV_OUT" 2>&1; then
+  echo "ERROR: negative control 9(iii-env) failed — elaborated-environment audit accepted @[extern ...]" >&2
+  exit 1
+fi
+if ! grep -q "uses forbidden @\[extern\]" "$NEG9_EXT_ENV_OUT"; then
+  echo "ERROR: negative control 9(iii-env) failed without expected extern diagnostic:" >&2
+  cat "$NEG9_EXT_ENV_OUT" >&2
+  exit 1
+fi
+echo "    Negative control 9(iii-env) passed (@[extern ...] rejected non-zero by elaborated-environment audit)"
+
+NEG9_UNSAFE_DIR="$TMP_DIR/neg9_unsafe"
+mkdir -p "$NEG9_UNSAFE_DIR"
+cat > "$NEG9_UNSAFE_DIR/UnsafeStub.lean" <<'EOF'
+unsafe def bogusUnsafe : Nat := 42
+EOF
+NEG9_UNSAFE_ERR="$TMP_DIR/neg9_unsafe.err"
+if scan_lean_sources "$NEG9_UNSAFE_DIR" >/dev/null 2>"$NEG9_UNSAFE_ERR"; then
+  echo "ERROR: negative control 9(iv) failed — source scanner accepted unsafe declaration" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'unsafe'" "$NEG9_UNSAFE_ERR"; then
+  echo "ERROR: negative control 9(iv) failed without expected unsafe diagnostic:" >&2
+  cat "$NEG9_UNSAFE_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(iv) passed (unsafe declaration rejected non-zero by source scanner)"
+
+NEG9_UNSAFE_ENV_OUT="$TMP_DIR/neg9_unsafe_env.out"
+if run_elaborated_env_audit "local" "$TMP_DIR/neg9_unsafe_thms.txt" "$(cat "$NEG9_UNSAFE_DIR/UnsafeStub.lean")" >"$NEG9_UNSAFE_ENV_OUT" 2>&1; then
+  echo "ERROR: negative control 9(iv-env) failed — elaborated-environment audit accepted unsafe declaration" >&2
+  exit 1
+fi
+if ! grep -q "unsafe declaration" "$NEG9_UNSAFE_ENV_OUT"; then
+  echo "ERROR: negative control 9(iv-env) failed without expected unsafe diagnostic:" >&2
+  cat "$NEG9_UNSAFE_ENV_OUT" >&2
+  exit 1
+fi
+echo "    Negative control 9(iv-env) passed (unsafe declaration rejected non-zero by elaborated-environment audit)"
+
+NEG9_QUOTE_UNSAFE_DIR="$TMP_DIR/neg9_quote_unsafe"
+mkdir -p "$NEG9_QUOTE_UNSAFE_DIR"
+cat > "$NEG9_QUOTE_UNSAFE_DIR/QuoteUnsafe.lean" <<'EOF'
+def auditQuote : Char := '"'
+unsafe def bogusAfterQuoteChar : Nat := 42
+EOF
+NEG9_QUOTE_UNSAFE_ERR="$TMP_DIR/neg9_quote_unsafe.err"
+if scan_lean_sources "$NEG9_QUOTE_UNSAFE_DIR" >/dev/null 2>"$NEG9_QUOTE_UNSAFE_ERR"; then
+  echo "ERROR: negative control 9(v) failed — source scanner missed unsafe after Char literal '\"'" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'unsafe'" "$NEG9_QUOTE_UNSAFE_ERR"; then
+  echo "ERROR: negative control 9(v) failed without expected unsafe diagnostic:" >&2
+  cat "$NEG9_QUOTE_UNSAFE_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(v) passed (unsafe after Char literal '\"' rejected non-zero by source scanner)"
+
+NEG9_QUOTE_IMPL_DIR="$TMP_DIR/neg9_quote_impl"
+mkdir -p "$NEG9_QUOTE_IMPL_DIR"
+cat > "$NEG9_QUOTE_IMPL_DIR/QuoteImpl.lean" <<'EOF'
+def auditQuote : Char := '"'
+def fakeImplAfterQuote : Nat := 1
+@[implemented_by fakeImplAfterQuote]
+def stubAfterQuote : Nat := 0
+EOF
+NEG9_QUOTE_IMPL_ERR="$TMP_DIR/neg9_quote_impl.err"
+if scan_lean_sources "$NEG9_QUOTE_IMPL_DIR" >/dev/null 2>"$NEG9_QUOTE_IMPL_ERR"; then
+  echo "ERROR: negative control 9(vi) failed — source scanner missed implemented_by after Char literal '\"'" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'implemented_by'" "$NEG9_QUOTE_IMPL_ERR"; then
+  echo "ERROR: negative control 9(vi) failed without expected implemented_by diagnostic:" >&2
+  cat "$NEG9_QUOTE_IMPL_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(vi) passed (implemented_by after Char literal '\"' rejected non-zero by source scanner)"
+
+NEG9_RAW_DIR="$TMP_DIR/neg9_raw_str_impl"
+mkdir -p "$NEG9_RAW_DIR"
+cat > "$NEG9_RAW_DIR/RawImpl.lean" <<'EOF'
+def rawQuote : String := r#"a"b"#
+def fakeImplAfterRaw : Nat := 1
+@[implemented_by fakeImplAfterRaw]
+def auditedValue : Nat := 0
+EOF
+NEG9_RAW_ERR="$TMP_DIR/neg9_raw.err"
+if scan_lean_sources "$NEG9_RAW_DIR" >/dev/null 2>"$NEG9_RAW_ERR"; then
+  echo "ERROR: negative control 9(vii) failed — source scanner missed implemented_by after raw string r#\"a\"b\"#" >&2
+  exit 1
+fi
+if ! grep -q "forbidden 'implemented_by'" "$NEG9_RAW_ERR"; then
+  echo "ERROR: negative control 9(vii) failed without expected implemented_by diagnostic:" >&2
+  cat "$NEG9_RAW_ERR" >&2
+  exit 1
+fi
+echo "    Negative control 9(vii-scan) passed (implemented_by after raw string r#\"a\"b\"# rejected non-zero by source scanner)"
+
+NEG9_RAW_ENV_OUT="$TMP_DIR/neg9_raw_env.out"
+if run_elaborated_env_audit "local" "$TMP_DIR/neg9_raw_thms.txt" "$(cat "$NEG9_RAW_DIR/RawImpl.lean")" >"$NEG9_RAW_ENV_OUT" 2>&1; then
+  echo "ERROR: negative control 9(vii-env) failed — elaborated-environment audit accepted @[implemented_by ...] after raw string" >&2
+  exit 1
+fi
+if ! grep -q "uses forbidden @\[implemented_by" "$NEG9_RAW_ENV_OUT"; then
+  echo "ERROR: negative control 9(vii-env) failed without expected implemented_by diagnostic:" >&2
+  cat "$NEG9_RAW_ENV_OUT" >&2
+  exit 1
+fi
+echo "    Negative control 9(vii-env) passed (implemented_by after raw string r#\"a\"b\"# rejected non-zero by elaborated-environment audit)"
 
 echo "==> All Lean proof verification checks passed!"

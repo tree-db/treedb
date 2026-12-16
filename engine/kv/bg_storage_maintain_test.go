@@ -1261,3 +1261,119 @@ func TestBackgroundStorageCompaction_SmallReclaimToBand0WithResidualDebtDoesNotB
 		t.Fatalf("expected clean latch armed after converging to Band 0")
 	}
 }
+
+func TestBgStorageMaintain_BackendModeStalePlanFallbackAndStreakVisibility(t *testing.T) {
+	db, err := Open(Options{
+		Dir:                                 t.TempDir(),
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
+	var (
+		sawAllowStale bool
+		fallbackCalls int
+		fallbackErr   error
+	)
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 } // backend mode: backlog == 0
+	w.planCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		if opts.AllowStaleAuditSnapshot {
+			sawAllowStale = true
+		}
+		return CompactStorageStats{}, ErrCompactStorageAuditStale
+	}
+	w.compactCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		fallbackCalls++
+		if opts.Mode != CompactStorageFull {
+			t.Errorf("fallback mode=%q want %q", opts.Mode, CompactStorageFull)
+		}
+		if fallbackErr != nil {
+			return CompactStorageStats{}, fallbackErr
+		}
+		return CompactStorageStats{
+			Phases: []treedbdb.CompactStoragePhaseStats{
+				{Name: "index-vacuum", Status: CompactStoragePhaseStatusSucceeded},
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Even with backlog == 0 (backend mode), autonomous mode must fall back to
+	// CompactStorageFull when planning fails with ErrCompactStorageAuditStale.
+	didWork, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !didWork {
+		t.Fatalf("backend-mode stale fallback: didWork=%v err=%v want true, nil", didWork, err)
+	}
+	if !sawAllowStale {
+		t.Fatalf("expected bgStorageMaintainWorker.planCore to set AllowStaleAuditSnapshot=true")
+	}
+	if fallbackCalls != 1 {
+		t.Fatalf("fallbackCalls=%d want 1", fallbackCalls)
+	}
+	if got := w.staleAuditStreak.Load(); got != 0 {
+		t.Fatalf("expected staleAuditStreak reset after successful fallback, got %d", got)
+	}
+
+	// Repeated stale failures (streak >= 2) must keep last_err visible and
+	// increment stale_audit_streak instead of silently clearing last_err.
+	fallbackErr = ErrCompactStorageAuditStale
+	now = now.Add(time.Hour)
+	_, _ = w.runOnceMode(context.Background(), db, true)
+	now = now.Add(2 * time.Hour)
+	_, _ = w.runOnceMode(context.Background(), db, true)
+
+	stats := make(map[string]string)
+	bgStorageMaintainStatsInto(stats, w)
+	if stats["treedb.bg_storage_compact.stale_audit_streak"] != "2" {
+		t.Fatalf("stale_audit_streak=%q want 2", stats["treedb.bg_storage_compact.stale_audit_streak"])
+	}
+	if stats["treedb.bg_storage_compact.last_err"] == "" {
+		t.Fatalf("expected persistent stale-audit starvation to populate last_err, got empty")
+	}
+
+	// Even when planning succeeds (with AllowStaleAuditSnapshot=true), repeated
+	// ErrCompactStorageAuditStale failures during compactCore must accumulate
+	// stale_audit_streak and keep last_err visible instead of resetting on plan.
+	w.staleAuditStreak.Store(0)
+	w.lastErr.Store("")
+	var sawCompactAllowStale bool
+	w.stateMu.Lock()
+	w.planCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "index", Bytes: 256 << 20}},
+			RemainingDebt: CompactStorageDebt{
+				IndexVacuumRequired: true,
+			},
+		}, nil
+	}
+	w.compactCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		if opts.AllowStaleAuditSnapshot {
+			sawCompactAllowStale = true
+		}
+		return CompactStorageStats{}, ErrCompactStorageAuditStale
+	}
+	w.stateMu.Unlock()
+
+	now = now.Add(4 * time.Hour)
+	_, _ = w.runOnceMode(context.Background(), db, true)
+	now = now.Add(4 * time.Hour)
+	_, _ = w.runOnceMode(context.Background(), db, true)
+
+	if !sawCompactAllowStale {
+		t.Fatalf("expected compactCore to receive AllowStaleAuditSnapshot=true")
+	}
+	stats = make(map[string]string)
+	bgStorageMaintainStatsInto(stats, w)
+	if stats["treedb.bg_storage_compact.stale_audit_streak"] != "2" {
+		t.Fatalf("execution stale_audit_streak=%q want 2", stats["treedb.bg_storage_compact.stale_audit_streak"])
+	}
+	if stats["treedb.bg_storage_compact.last_err"] == "" {
+		t.Fatalf("expected repeated execution stale audits to preserve last_err, got empty")
+	}
+}

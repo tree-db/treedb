@@ -4,9 +4,9 @@ import (
 	"errors"
 	"sync"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 type unsafeAppendReader interface {
@@ -15,6 +15,10 @@ type unsafeAppendReader interface {
 
 type unsafeAppendBatchReader interface {
 	ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error)
+}
+
+type unsafeAppendBatchWindowReader interface {
+	ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *valuelog.ReadAheadWindow) ([][]byte, error)
 }
 
 type unsafeToReader interface {
@@ -279,8 +283,17 @@ func (r valueReader) ReadUnsafeAppend(ptr page.ValuePtr, dst []byte) ([]byte, er
 }
 
 func (r valueReader) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error) {
+	return r.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
+}
+
+func (r valueReader) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *valuelog.ReadAheadWindow) ([][]byte, error) {
 	if r.vlogs == nil {
 		return nil, errors.New("treedb: missing value-log reader")
+	}
+	if win != nil {
+		if appender, ok := r.vlogs.(unsafeAppendBatchWindowReader); ok {
+			return appender.ReadUnsafeAppendBatchWithWindow(ptrs, dst, win)
+		}
 	}
 	if appender, ok := r.vlogs.(unsafeAppendBatchReader); ok {
 		return appender.ReadUnsafeAppendBatch(ptrs, dst)

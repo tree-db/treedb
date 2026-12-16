@@ -2,6 +2,7 @@ package proofs_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -21,8 +22,11 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/proofs"
+	"treedb.dev/internal/rootpublication"
 )
 
 // mutationGateCase defines one adversarial defect control in the consolidated
@@ -219,15 +223,113 @@ type mgSelectCapsuleResp struct {
 	DurableSeq uint64 `json:"durable_seq,omitempty"`
 }
 
-type mgCapsuleSelectMode int
+type mgCapsuleSelectMutantMode int
 
 const (
-	mgCapsuleSelectClean mgCapsuleSelectMode = iota
-	mgCapsuleSelectOlderValid
+	mgCapsuleSelectOlderValid mgCapsuleSelectMutantMode = iota
 	mgCapsuleSelectAcceptEqualSeq
 )
 
-func mgEvalSelectCapsule(raw json.RawMessage, mode mgCapsuleSelectMode) (json.RawMessage, error) {
+func mgBuildPrimaryCapsuleFixtureV6(commitSeq, durableSeq uint64, arenaUUID [16]byte) (rootpublication.DurablePrimaryRootRecordV5, []byte, error) {
+	baseDigest := [32]byte{2}
+	systemDigest := [32]byte{3}
+	dir := make([]byte, page.PageSize)
+	if err := node.EncodePrimaryDirectory(dir, primaryarena.Namespace+20, 1, node.PrimaryOperand{
+		Ref:    page.PageChildRef(2),
+		Digest: baseDigest,
+	}, nil); err != nil {
+		return rootpublication.DurablePrimaryRootRecordV5{}, nil, err
+	}
+	rec := rootpublication.DurablePrimaryRootRecordV5{
+		Record: rootpublication.DurableRootRecordV1{
+			CommitSeq:            commitSeq,
+			DurableSeq:           durableSeq,
+			UserRootPageID:       primaryarena.Namespace + 20,
+			SystemRootPageID:     3,
+			TotalPages:           64,
+			Freelist:             freelist.GenerationRefV1{HeaderPageID: 4, GenerationID: 1, CommitSeq: 1, HighWater: 64, Digest: [32]byte{1}},
+			Directory:            rootpublication.DependencyDirectoryRefV2{RootPageID: primaryarena.Namespace + 8},
+			MetaProjectionDigest: [32]byte{1},
+		},
+		Primary: rootpublication.PrimaryProjectionV5{
+			ArenaUUID:       arenaUUID,
+			ArenaHighWater:  21,
+			DirectoryDigest: sha256.Sum256(dir),
+			BaseRootPageID:  2,
+			BaseSequence:    1,
+			DataCommitSeq:   1,
+			BaseDigest:      baseDigest,
+			SystemDigest:    systemDigest,
+		},
+	}
+	return rec, dir, nil
+}
+
+func mgEncodePrimaryCapsuleV6(slot mgCapsuleSlot, arenaUUID [16]byte) ([]byte, error) {
+	if !slot.Valid {
+		return nil, nil
+	}
+	rec, dir, err := mgBuildPrimaryCapsuleFixtureV6(slot.CommitSeq, slot.DurableSeq, arenaUUID)
+	if err != nil {
+		return nil, err
+	}
+	var parent *rootpublication.DurablePrimaryRootRecordV5
+	var parentDir []byte
+	if slot.DurableSeq > 1 {
+		if slot.CommitSeq <= 1 {
+			return nil, fmt.Errorf("invalid capsule slot commit_seq=%d durable_seq=%d", slot.CommitSeq, slot.DurableSeq)
+		}
+		pRec, pDir, err := mgBuildPrimaryCapsuleFixtureV6(slot.CommitSeq-1, slot.DurableSeq-1, arenaUUID)
+		if err != nil {
+			return nil, err
+		}
+		parent = &pRec
+		parentDir = pDir
+	}
+	buf := make([]byte, rootpublication.PrimaryCapsuleSizeV6)
+	if err := rootpublication.EncodePrimaryCapsuleV6(buf, slot.SlotID, rec, dir, parent, parentDir); err != nil {
+		return nil, fmt.Errorf("EncodePrimaryCapsuleV6(slot=%d, commit=%d, durable=%d): %w", slot.SlotID, slot.CommitSeq, slot.DurableSeq, err)
+	}
+	return buf, nil
+}
+
+// mgEvalSelectCapsuleClean drives the real production EncodePrimaryCapsuleV6 +
+// SelectPrimaryCapsulesV6 pipeline.
+func mgEvalSelectCapsuleClean(raw json.RawMessage) (json.RawMessage, error) {
+	var req mgSelectCapsuleReq
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
+	}
+	arenaUUID := [16]byte{9}
+	var images [2][]byte
+	for _, s := range []mgCapsuleSlot{req.SlotA, req.SlotB} {
+		if s.SlotID > 1 {
+			return nil, fmt.Errorf("capsule slot_id %d out of range [0,1]", s.SlotID)
+		}
+		img, err := mgEncodePrimaryCapsuleV6(s, arenaUUID)
+		if err != nil {
+			return nil, err
+		}
+		images[s.SlotID] = img
+	}
+	view, err := rootpublication.SelectPrimaryCapsulesV6(images, arenaUUID, func(rootpublication.PrimaryCapsuleViewV6) error {
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, rootpublication.ErrPrimaryCapsuleV6) {
+			return nil, err
+		}
+		return mgMarshal(mgSelectCapsuleResp{Selected: false})
+	}
+	return mgMarshal(mgSelectCapsuleResp{
+		Selected:   true,
+		SlotID:     view.Slot(),
+		CommitSeq:  view.Current().Record.CommitSeq,
+		DurableSeq: view.Current().Record.DurableSeq,
+	})
+}
+
+func mgEvalSelectCapsuleMutant(raw json.RawMessage, mode mgCapsuleSelectMutantMode) (json.RawMessage, error) {
 	var req mgSelectCapsuleReq
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
@@ -243,16 +345,6 @@ func mgEvalSelectCapsule(raw json.RawMessage, mode mgCapsuleSelectMode) (json.Ra
 			continue
 		}
 		switch mode {
-		case mgCapsuleSelectClean:
-			if have && selected.CommitSeq == s.CommitSeq {
-				rejected = true
-				have = false
-				break
-			}
-			if !have || selected.CommitSeq < s.CommitSeq {
-				selected = s
-				have = true
-			}
 		case mgCapsuleSelectOlderValid:
 			if have && selected.CommitSeq == s.CommitSeq {
 				rejected = true
@@ -329,25 +421,35 @@ func mgEvalSelectCandidateSet(raw json.RawMessage, allowFallbackOnCleanupRefusal
 	if len(cands) == 2 && cands[0].CommitSeq == cands[1].CommitSeq && !req.MetaEqual {
 		return mgMarshal(mgSelectCandidateSetResp{Outcome: "rejected"})
 	}
+	var chosen *mgSlotEvalInput
 	for _, c := range cands {
 		switch c.Status {
 		case "valid":
-			return mgMarshal(mgSelectCandidateSetResp{
-				Outcome:    "selected",
-				SlotID:     c.SlotID,
-				CommitSeq:  c.CommitSeq,
-				DurableSeq: c.DurableSeq,
-			})
+			// Do NOT return early: keep scanning remaining slots so any sibling
+			// cleanup_refused still fails closed (matching CapsuleStoreID.lean:138-141
+			// and engine/db/durable_root_recovery.go:136-185).
+			if chosen == nil {
+				selected := c
+				chosen = &selected
+			}
 		case "cleanup_refused":
 			if !allowFallbackOnCleanupRefusal {
 				return mgMarshal(mgSelectCandidateSetResp{Outcome: "cleanup_refused"})
 			}
-			// MUTATION #3: erroneously ignores cleanup refusal and falls back to older slot!
+			// MUTATION #3: erroneously ignores cleanup refusal and falls back to or accepts the other valid slot!
 		case "invalid":
 			continue
 		default:
 			return nil, fmt.Errorf("unknown candidate status %q", c.Status)
 		}
+	}
+	if chosen != nil {
+		return mgMarshal(mgSelectCandidateSetResp{
+			Outcome:    "selected",
+			SlotID:     chosen.SlotID,
+			CommitSeq:  chosen.CommitSeq,
+			DurableSeq: chosen.DurableSeq,
+		})
 	}
 	return mgMarshal(mgSelectCandidateSetResp{Outcome: "rejected"})
 }
@@ -1636,10 +1738,10 @@ func buildAll13MutationGateCases() []mutationGateCase {
 			Op:         "select_capsule",
 			VectorName: "select_capsule_ascending",
 			EvalClean: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
-				return mgEvalSelectCapsule(in, mgCapsuleSelectClean)
+				return mgEvalSelectCapsuleClean(in)
 			},
 			EvalMutant: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
-				return mgEvalSelectCapsule(in, mgCapsuleSelectOlderValid)
+				return mgEvalSelectCapsuleMutant(in, mgCapsuleSelectOlderValid)
 			},
 		},
 		{
@@ -1648,10 +1750,10 @@ func buildAll13MutationGateCases() []mutationGateCase {
 			Op:         "select_capsule",
 			VectorName: "select_capsule_equal_seq_1",
 			EvalClean: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
-				return mgEvalSelectCapsule(in, mgCapsuleSelectClean)
+				return mgEvalSelectCapsuleClean(in)
 			},
 			EvalMutant: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
-				return mgEvalSelectCapsule(in, mgCapsuleSelectAcceptEqualSeq)
+				return mgEvalSelectCapsuleMutant(in, mgCapsuleSelectAcceptEqualSeq)
 			},
 		},
 		{
@@ -1816,6 +1918,18 @@ func TestMutationSuiteKillsAll13Defects(t *testing.T) {
 	//     (proving it is not a trivially always-rejecting stub).
 	companionCases := []mutationGateCase{
 		{
+			Name:       "capsule-cleanup-refusal-lower-blocks-higher-valid",
+			Domain:     "capsule_storeid",
+			Op:         "select_candidate_set",
+			VectorName: "cand_cleanup_refused_lower_blocks_higher_valid",
+			EvalClean: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return mgEvalSelectCandidateSet(in, false)
+			},
+			EvalMutant: func(_ testing.TB, in json.RawMessage) (json.RawMessage, error) {
+				return mgEvalSelectCandidateSet(in, true)
+			},
+		},
+		{
 			Name:       "cow-drain-during-active-cut",
 			Domain:     "cow_prefix",
 			Op:         "run_trace",
@@ -1890,7 +2004,7 @@ func TestMutationSuiteKillsAll13Defects(t *testing.T) {
 		t.Fatal("missing golden vector evidence_durable_ordinary_ack for CrashProtocol positive control")
 	}
 
-	t.Logf("killed 13/13 mandatory domain mutants (+ 4 companion sub-defects; live_lean=%t)", client != nil)
+	t.Logf("killed 13/13 mandatory domain mutants (+ %d companion sub-defects; live_lean=%t)", len(companionCases), client != nil)
 }
 
 // TestMutationGateDetectsUncaughtMutant is the RED-to-GREEN meta-control proving

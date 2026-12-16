@@ -372,21 +372,18 @@ func TestResolveWitnessContractsPhysicalPlatforms(t *testing.T) {
 				if !strings.HasSuffix(base.CutID, "/005") || !strings.HasSuffix(stream.Cases[index].CutID, "/001") {
 					t.Fatalf("unexpected physical projection: %s -> %s", base.CutID, stream.Cases[index].CutID)
 				}
-			case "authoritative-resource-closure":
-				if base.ExpectedRecovery.CommitSeq != 17 || stream.Cases[index].ExpectedRecovery.CommitSeq != 16 {
-					t.Fatalf("unexpected authoritative-resource-closure projection: commit_seq %d -> %d", base.ExpectedRecovery.CommitSeq, stream.Cases[index].ExpectedRecovery.CommitSeq)
-				}
 			default:
 				t.Fatalf("unexpected physical projection for %s: %s -> %s", base.ID, base.CutID, stream.Cases[index].CutID)
 			}
 		}
 	}
-	if differences != 3 {
-		t.Fatalf("projected cases=%d want=3", differences)
+	if differences != 2 {
+		t.Fatalf("projected cases=%d want=2", differences)
 	}
 	// Verify APFS split projection (durable=stream, relaxed=fixed):
-	// grouped-rotation-external-closure projects to /002, authoritative-resource-closure
-	// projects to commit_seq=16, while empty-sync-rotated-wal stays /005.
+	// grouped-rotation-external-closure projects to /002, empty-sync-rotated-wal
+	// stays /005, and authoritative-resource-closure has no stream-WAL override
+	// (deterministic commit_seq=17 on both fixed and stream WAL platforms).
 	apfs, err := ResolveWitnessContractsForContainers(contracts, false, true)
 	if err != nil {
 		t.Fatal(err)
@@ -402,8 +399,8 @@ func TestResolveWitnessContractsPhysicalPlatforms(t *testing.T) {
 				t.Fatalf("APFS relaxed fixed case cut=%q want suffix /005", c.CutID)
 			}
 		case "authoritative-resource-closure":
-			if c.ExpectedRecovery.CommitSeq != 16 {
-				t.Fatalf("APFS durable stream authoritative-resource-closure commit_seq=%d want 16", c.ExpectedRecovery.CommitSeq)
+			if c.ExpectedRecovery.CommitSeq != 17 {
+				t.Fatalf("APFS authoritative-resource-closure commit_seq=%d want 17", c.ExpectedRecovery.CommitSeq)
 			}
 		}
 	}

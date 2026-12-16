@@ -227,6 +227,35 @@ func (l *columnPublishPlanLease) installDurability(ctx backenddb.CommandWALPubli
 	return nil
 }
 
+// takeDurableClosureForMaintenance resolves and transfers the lease's exact
+// stable resource handles and durable requirements to a maintenance-style
+// ordered-root publisher while preserving the lease's installing/transferred
+// lifecycle invariants.
+func (l *columnPublishPlanLease) takeDurableClosureForMaintenance() (*rootpublication.StableResourceSet, rootpublication.StableLogicalObligationRequirements, error) {
+	if l == nil {
+		return nil, rootpublication.StableLogicalObligationRequirements{}, errors.New("collections: nil column publish plan lease")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.state != columnPublishPlanLeaseInstalling {
+		return nil, rootpublication.StableLogicalObligationRequirements{}, errColumnPublishPlanLeaseNotInstalling
+	}
+	if l.transferred {
+		return nil, rootpublication.StableLogicalObligationRequirements{}, errColumnPublishPlanLeaseConsumed
+	}
+	requirements := l.plan.durableResourceRequirements
+	if l.plan.durableResourceRequirementsFallback != nil {
+		resolved, _, err := l.plan.durableResourceRequirementsFallback()
+		if err != nil {
+			return nil, rootpublication.StableLogicalObligationRequirements{}, fmt.Errorf("collections: resolve column publish durable requirements: %w", err)
+		}
+		requirements = resolved
+	}
+	resources := l.plan.takeStableResources()
+	l.transferred = true
+	return resources, requirements, nil
+}
+
 func (l *columnPublishPlanLease) finishCommit() error {
 	if l == nil {
 		return errors.New("collections: nil column publish plan lease")

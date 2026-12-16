@@ -10,6 +10,8 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/storagemaintenance"
 )
 
 var errIngestPrebuiltSchemaChanged = errors.New("collections: ingest prebuilt schema changed")
@@ -18,9 +20,13 @@ type ingestColumnPrebuildOptions struct {
 	trustedValidJSON     bool
 	allProjectedDeclared bool
 	omittedDocuments     bool
+	bulkAtomicCommit     bool
 	declaredSchemaHash   uint64
 	declaredRows         []columnDeclaredRow
 	declaredValueSlabs   [][]columnDeclaredValue
+	compactBucket        *compactSortBucket
+	compactPresorted     bool
+	compactScratch       *compactBucketBatchScratch
 }
 
 // ingestPrebuiltColumnBatch holds CPU-heavy columnar preparation work computed
@@ -30,9 +36,13 @@ type ingestColumnPrebuildOptions struct {
 // scales across arbitrarily large databases without 16K-row publication caps.
 type ingestPrebuiltColumnBatch struct {
 	meta               CollectionMeta
+	rowCount           int
 	ids                [][]byte
 	documents          [][]byte
 	omittedDocuments   bool
+	bulkAtomicCommit   bool
+	compactBucket      *compactSortBucket
+	compactOrder       []uint32
 	entries            []noIndexBatchEntry
 	retained           columnRetainedPayloadStorageDocuments
 	typedBatch         *typedColumnAdapterPreparedBatch
@@ -60,9 +70,13 @@ func (p *ingestPrebuiltColumnBatch) release() {
 		releaseCommandWALPayloadBuf(p.walPayloadLease)
 		p.walPayloadLease = nil
 	}
+	p.rowCount = 0
 	p.ids = nil
 	p.documents = nil
 	p.omittedDocuments = false
+	p.bulkAtomicCommit = false
+	p.compactBucket = nil
+	p.compactOrder = nil
 	p.entries = nil
 	p.retained = columnRetainedPayloadStorageDocuments{}
 	p.typedBatch = nil
@@ -76,6 +90,9 @@ func (c *Collection) canPrebuildIngestColumnBatch(meta CollectionMeta) bool {
 	if c == nil || c.nativeJSON != nil || c.RLSEnabled() {
 		return false
 	}
+	if c.manager != nil && c.manager.changeStreamEnabled() {
+		return false
+	}
 	cfg := meta.Options.ColumnStore
 	if cfg == nil || !cfg.Enabled ||
 		normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatJSON ||
@@ -85,6 +102,39 @@ func (c *Collection) canPrebuildIngestColumnBatch(meta CollectionMeta) bool {
 		return false
 	}
 	if _, normalized := cosineNormalizedF32V1Definition(meta); normalized {
+		return false
+	}
+	return true
+}
+
+// canBulkAtomicCommitIngestColumnBatch reports whether an append-only column
+// collection is eligible for crash-safe direct columnar bulk commit under
+// durable command-WAL mode: immutable checksummed column assets are fsynced and
+// published directly to the column manifest root (omitting JSON document
+// construction and per-batch JSON command-WAL payloads), and IngestFiles seals
+// the resulting durable root via DB.Checkpoint() before returning.
+func (c *Collection) canBulkAtomicCommitIngestColumnBatch(meta CollectionMeta) bool {
+	if c == nil || c.db == nil || !c.canPrebuildIngestColumnBatch(meta) {
+		return false
+	}
+	if c.manager != nil && c.manager.changeStreamEnabled() {
+		return false
+	}
+	if !c.db.CommandWALEnabled() || c.db.DurabilityMode() != backenddb.DurabilityDurable {
+		return false
+	}
+	cfg := meta.Options.ColumnStore
+	if cfg == nil || !cfg.OmitPrimaryKeyIndex || len(cfg.AggregateMetadata) != 0 {
+		return false
+	}
+	if cfg.ActiveManifest != nil && cfg.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
+		return false
+	}
+	if !columnStoreHasTypedColumnPartOwners(*cfg) {
+		return false
+	}
+	layout, err := ResolveTypedStorageLayout(meta)
+	if err != nil || layout.EnsurePublicationSupported() != nil {
 		return false
 	}
 	return true
@@ -121,6 +171,82 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 		return nil, ErrPreparedInsertIneligible
 	}
 	cfg := meta.Options.ColumnStore
+	useBulkAtomicCommit := opts.bulkAtomicCommit && opts.omittedDocuments && opts.allProjectedDeclared && c.canBulkAtomicCommitIngestColumnBatch(meta)
+
+	if opts.compactBucket != nil {
+		bucket := opts.compactBucket
+		rowCount := bucket.rows
+		if !opts.omittedDocuments || !opts.allProjectedDeclared ||
+			cfg.SchemaHash != opts.declaredSchemaHash || len(cfg.Columns) == 0 || len(bucket.cols) != len(cfg.Columns) {
+			return nil, ErrPreparedInsertIneligible
+		}
+		if rowCount == 0 {
+			return nil, nil
+		}
+		order, err := compactBucketDuplicateCheckAndOrder(bucket, opts.compactPresorted)
+		if err != nil {
+			return nil, err
+		}
+		if !useBulkAtomicCommit {
+			// Eligibility changed concurrently (e.g. change stream enabled) or bulk
+			// atomic commit is inactive: reconstruct JSON documents and fall through
+			// to the standard prebuilt path without building discarded images.
+			recIDs, recDocs, recErr := reconstructIngestDocumentsFromCompactBucket(*cfg, bucket, order)
+			if recErr != nil {
+				return nil, recErr
+			}
+			return c.prepareIngestColumnBatchWithOptions(recIDs, recDocs, maxWorkers, ingestColumnPrebuildOptions{
+				trustedValidJSON: true,
+			})
+		}
+		rowAssetConfig := columnStoreRowAssetConfig(*cfg)
+		rowAssetIdx, err := compactBucketRowAssetIndices(cfg.Columns, rowAssetConfig.Columns)
+		if err != nil {
+			return nil, err
+		}
+		view := &compactBucketRowView{
+			bucket:      bucket,
+			order:       order,
+			rowAssetIdx: rowAssetIdx,
+		}
+		var preparedTypedImage *preparedTypedColumnPartImage
+		if columnStoreHasTypedColumnPartOwners(*cfg) {
+			typedBatch, prepErr := prepareTypedColumnPartBatchFromCompactBucketViewForConfig(*cfg, 0, view, maxWorkers, opts.compactScratch)
+			if prepErr != nil {
+				return nil, prepErr
+			}
+			preparedTypedImage, prepErr = prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+			typedBatch.release()
+			if prepErr != nil {
+				return nil, prepErr
+			}
+		}
+		var preparedRowAsset *preparedColumnRowAssetImage
+		if cfg.AssetManager != nil && cfg.AssetManager.Namespace != "" {
+			preparedRowAsset, err = encodePreparedColumnRowAssetImageFromSource(columnPhysicalAssetEncodeInput{
+				Collection: meta.Name,
+				Namespace:  cfg.AssetManager.Namespace,
+				Operation:  ColumnPublishOperationInsert,
+				SchemaHash: cfg.SchemaHash,
+				Columns:    rowAssetConfig.Columns,
+			}, view)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return &ingestPrebuiltColumnBatch{
+			meta:               preparedInsertSchemaMeta(meta),
+			rowCount:           rowCount,
+			omittedDocuments:   true,
+			bulkAtomicCommit:   useBulkAtomicCommit,
+			compactBucket:      bucket,
+			compactOrder:       order,
+			preparedTypedImage: preparedTypedImage,
+			preparedRowAsset:   preparedRowAsset,
+			prepareElapsed:     time.Since(start),
+		}, nil
+	}
+
 	rowCount := len(ids)
 	omittedDocuments := opts.omittedDocuments
 	if omittedDocuments {
@@ -182,7 +308,7 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 		}
 	}
 
-	if omittedDocuments && ((c.db != nil && c.db.CommandWALEnabled()) || (c.manager != nil && c.manager.changeStreamEnabled())) {
+	if omittedDocuments && !useBulkAtomicCommit && ((c.db != nil && c.db.CommandWALEnabled()) || (c.manager != nil && c.manager.changeStreamEnabled())) {
 		recIDs, recDocs, recErr := reconstructIngestPrebuiltDocuments(*cfg, entries, orderedDeclaredRows)
 		if recErr != nil {
 			return nil, recErr
@@ -193,6 +319,61 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 		ids = recIDs
 		documents = recDocs
 		omittedDocuments = false
+	}
+
+	if useBulkAtomicCommit && hasPreDecoded && omittedDocuments {
+		var preparedTypedImage *preparedTypedColumnPartImage
+		if columnStoreHasTypedColumnPartOwners(*cfg) {
+			typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, orderedDeclaredRows))
+			if prepErr != nil {
+				return nil, prepErr
+			}
+			preparedTypedImage, prepErr = prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+			typedBatch.release()
+			if prepErr != nil {
+				return nil, prepErr
+			}
+		}
+		var preparedRowAsset *preparedColumnRowAssetImage
+		if cfg.AssetManager != nil && cfg.AssetManager.Namespace != "" {
+			rowAssetConfig := columnStoreRowAssetConfig(*cfg)
+			rowAssetRows, releaseRows, projErr := projectColumnDeclaredRowsForColumnsPooled(cfg.Columns, rowAssetConfig.Columns, orderedDeclaredRows)
+			if projErr != nil {
+				return nil, projErr
+			}
+			var rowErr error
+			preparedRowAsset, rowErr = encodePreparedColumnRowAssetImage(columnPhysicalAssetEncodeInput{
+				Collection: meta.Name,
+				Namespace:  cfg.AssetManager.Namespace,
+				Operation:  ColumnPublishOperationInsert,
+				SchemaHash: cfg.SchemaHash,
+				Columns:    rowAssetConfig.Columns,
+				Rows:       rowAssetRows,
+			})
+			if releaseRows != nil {
+				releaseRows()
+			}
+			if rowErr != nil {
+				return nil, rowErr
+			}
+		}
+		return &ingestPrebuiltColumnBatch{
+			meta:             preparedInsertSchemaMeta(meta),
+			rowCount:         rowCount,
+			ids:              ids,
+			documents:        documents,
+			omittedDocuments: true,
+			bulkAtomicCommit: true,
+			entries:          entries,
+			retained: columnRetainedPayloadStorageDocuments{
+				declaredRows:       orderedDeclaredRows,
+				declaredValueSlabs: opts.declaredValueSlabs,
+				declaredRowsReady:  true,
+			},
+			preparedTypedImage: preparedTypedImage,
+			preparedRowAsset:   preparedRowAsset,
+			prepareElapsed:     time.Since(start),
+		}, nil
 	}
 
 	orderedIDs := make([][]byte, len(entries))
@@ -324,6 +505,7 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 	retainedOwned = true
 	return &ingestPrebuiltColumnBatch{
 		meta:               preparedInsertSchemaMeta(meta),
+		rowCount:           rowCount,
 		ids:                ids,
 		documents:          documents,
 		omittedDocuments:   omittedDocuments,
@@ -339,9 +521,326 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 	}, nil
 }
 
+// commitIngestBulkColumnBatch publishes an eligible prebuilt append-only column
+// batch directly to the collection's column manifest root without writing a
+// JSON command-WAL payload. Immutable checksummed column assets are fsynced and
+// attached as stable durable resources on the published root; callers MUST call
+// DB.Checkpoint() before acknowledging durable ingest completion.
+//
+// When usedBulk is false and err is nil, prebuilt was NOT released and the
+// caller should fall back to commitIngestPrebuiltColumnBatch.
+func (c *Collection) commitIngestBulkColumnBatch(ctx context.Context, prebuilt *ingestPrebuiltColumnBatch, releaseFn func(*ingestPrebuiltColumnBatch)) (inserted int64, usedBulk bool, retErr error) {
+	if prebuilt == nil || prebuilt.rowCount == 0 {
+		if prebuilt != nil && !prebuilt.released.Load() {
+			if releaseFn != nil {
+				releaseFn(prebuilt)
+			} else {
+				prebuilt.release()
+			}
+		}
+		return 0, true, nil
+	}
+	if !prebuilt.bulkAtomicCommit || !prebuilt.omittedDocuments || prebuilt.preparedTypedImage == nil || prebuilt.preparedRowAsset == nil {
+		return 0, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		if !prebuilt.released.Load() {
+			if releaseFn != nil {
+				releaseFn(prebuilt)
+			} else {
+				prebuilt.release()
+			}
+		}
+		return 0, true, err
+	}
+
+	releasePrebuilt := func() {
+		if !prebuilt.released.Load() {
+			if releaseFn != nil {
+				releaseFn(prebuilt)
+			} else {
+				prebuilt.release()
+			}
+		}
+	}
+	defer func() {
+		if usedBulk {
+			releasePrebuilt()
+		}
+	}()
+
+	unlockSchema := c.lockCollectionSchemaRead()
+	defer unlockSchema()
+	if c == nil {
+		usedBulk = true
+		return 0, true, errCollectionNil
+	}
+	if c.db == nil {
+		usedBulk = true
+		return 0, true, errCollectionDBNil
+	}
+	if err := c.ensureWriteDomainOpen(); err != nil {
+		usedBulk = true
+		return 0, true, err
+	}
+	admissionState := c.lockCollectionCommandWALAdmission()
+	defer admissionState.unlock()
+
+	c.ensureAutoCompactionStartedSchemaLocked()
+	c.notifyBackgroundColumnCompactionWrite()
+	defer func() {
+		if usedBulk && retErr == nil {
+			c.notifyBackgroundColumnCompactionWrite()
+		}
+	}()
+
+	var (
+		rowSource         columnDeclaredRowSource
+		declaredRows      []columnDeclaredRow
+		declaredRowsReady bool
+	)
+	if prebuilt.compactBucket != nil {
+		var rowAssetIdx []int
+		if cfg := prebuilt.meta.Options.ColumnStore; cfg != nil {
+			rowAssetCfg := columnStoreRowAssetConfig(*cfg)
+			var idxErr error
+			rowAssetIdx, idxErr = compactBucketRowAssetIndices(cfg.Columns, rowAssetCfg.Columns)
+			if idxErr != nil {
+				return 0, false, nil
+			}
+		}
+		rowSource = &compactBucketRowView{
+			bucket:      prebuilt.compactBucket,
+			order:       prebuilt.compactOrder,
+			rowAssetIdx: rowAssetIdx,
+		}
+	} else if prebuilt.retained.declaredRowsReady && len(prebuilt.retained.declaredRows) == prebuilt.rowCount {
+		declaredRows = prebuilt.retained.declaredRows
+		declaredRowsReady = true
+	} else {
+		return 0, false, nil
+	}
+
+	if coord := c.collectionSchemaCoordinator(); coord != nil {
+		coord.liveDocCount.beginMutation()
+		defer func() {
+			if !usedBulk {
+				coord.liveDocCount.endMutationNoop()
+				return
+			}
+			if retErr == nil {
+				coord.liveDocCount.endMutation(int64(prebuilt.rowCount))
+			} else if backenddb.CommitPublicationAccepted(retErr) || errors.Is(retErr, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}()
+	}
+
+	unlockMutation := c.lockMutation()
+	defer unlockMutation.Unlock()
+
+	var lastErr error
+	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			usedBulk = true
+			return 0, true, err
+		}
+		snap := c.db.AcquireSnapshot()
+		if snap == nil {
+			usedBulk = true
+			return 0, true, backenddb.ErrClosed
+		}
+		state, stateOK := snap.StateToken()
+		catalog, catErr := c.catalogForSnapshot(snap)
+		_ = snap.Close()
+		if !stateOK {
+			usedBulk = true
+			return 0, true, backenddb.ErrClosed
+		}
+		if catErr != nil {
+			if isRetriableCollectionMutationError(catErr) {
+				lastErr = catErr
+				waitBeforeCollectionMutationRetry(attempt)
+				continue
+			}
+			usedBulk = true
+			return 0, true, catErr
+		}
+		if catalog == nil {
+			usedBulk = true
+			return 0, true, errCollectionNotFound
+		}
+		baseMeta := catalog.meta
+		if !sameCollectionMetaIgnoringColumnManifestProgress(baseMeta, prebuilt.meta) {
+			return 0, false, nil
+		}
+		if !c.canBulkAtomicCommitIngestColumnBatch(baseMeta) {
+			return 0, false, nil
+		}
+		appliedLSN := state.AppliedCommandLSN
+		if appliedLSN == 0 || (baseMeta.Options.ColumnStore != nil && baseMeta.Options.ColumnStore.RecoveryAuthoritativeAppliedCommandLSN > appliedLSN) {
+			// No durable command-WAL baseline LSN yet (e.g. collection created
+			// before command WAL was enabled). Fall back once to the standard
+			// command-WAL path to establish LSN >= 1.
+			return 0, false, nil
+		}
+
+		columnRootName := collectionColumnManifestRootName(baseMeta.Name)
+		columnBaseRoot := catalog.rootID(columnRootName)
+		rootNames := []string{columnRootName}
+		baseRootIDs := map[string]uint64{columnRootName: columnBaseRoot}
+
+		pubInput := columnWritePublishInput{
+			meta:               baseMeta,
+			catalog:            catalog,
+			baseCommitSeq:      state.CommitSeq,
+			baseSystemRoot:     state.SystemRootPageID,
+			rootNames:          rootNames,
+			baseRootIDs:        baseRootIDs,
+			operation:          ColumnPublishOperationInsert,
+			rows:               prebuilt.rowCount,
+			declaredRows:       declaredRows,
+			declaredRowsReady:  declaredRowsReady,
+			rowSource:          rowSource,
+			preparedTypedImage: prebuilt.preparedTypedImage,
+			preparedRowAsset:   prebuilt.preparedRowAsset,
+		}
+		planLease, err := c.prepareColumnPublishPlanLease(pubInput, columnBaseRoot, appliedLSN)
+		if err != nil {
+			if isRetriableCollectionMutationError(err) {
+				lastErr = err
+				waitBeforeCollectionMutationRetry(attempt)
+				continue
+			}
+			usedBulk = true
+			return 0, true, err
+		}
+		plan, err := planLease.beginInstall(baseMeta.Name, appliedLSN, columnBaseRoot)
+		if err != nil {
+			err = errors.Join(err, planLease.finishFailure(err))
+			usedBulk = true
+			return 0, true, err
+		}
+		columnDelta, err := plan.RootDelta.OrderedRootDeltaPublishInput()
+		if err != nil {
+			err = errors.Join(err, planLease.finishFailure(err))
+			usedBulk = true
+			return 0, true, err
+		}
+		stableResources, durableRequirements, err := planLease.takeDurableClosureForMaintenance()
+		if err != nil {
+			_ = columnDelta.Iter.Close()
+			err = errors.Join(err, planLease.finishFailure(err))
+			usedBulk = true
+			return 0, true, err
+		}
+		updatedMeta, err := columnPublishUpdatedMeta(baseMeta, plan)
+		if err != nil {
+			_ = columnDelta.Iter.Close()
+			stableResources.Release()
+			err = errors.Join(err, planLease.finishFailure(err))
+			usedBulk = true
+			return 0, true, err
+		}
+		preflight := c.columnPublishRootDescriptorPreflight(pubInput, rootNames, baseRootIDs)
+		orderedInputs := []backenddb.StorageMaintenanceRootDeltaPublishInput{{
+			BaseRoot:                    columnBaseRoot,
+			Iter:                        columnDelta.Iter,
+			StoragePolicy:               columnDelta.StoragePolicy,
+			DurableResources:            stableResources,
+			DurableResourceRequirements: durableRequirements,
+		}}
+		var (
+			newSystemRoot uint64
+			rootIDs       []uint64
+			pubErr        error
+			csActive      bool
+		)
+		func() {
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
+			if csCaptured {
+				csActive = true
+				return
+			}
+			newSystemRoot, rootIDs, pubErr = c.db.PublishOrderedRootDeltaGroupWithPreflightMaintenanceSystemDeltaBuilder(
+				storagemaintenance.ColumnAssetRewritePlan(),
+				orderedInputs,
+				preflight,
+				func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildColumnAssetRewriteSystemDeltaIteratorForMeta(
+						baseMeta, updatedMeta, state.CommitSeq, state.SystemRootPageID, rootNames, baseRootIDs, rootIDs,
+					)
+				},
+			)
+		}()
+		if csActive {
+			_ = columnDelta.Iter.Close()
+			stableResources.Release()
+			if finishErr := planLease.finishFailure(errors.New("collections: change stream active before bulk column publish")); finishErr != nil {
+				usedBulk = true
+				return 0, true, finishErr
+			}
+			return 0, false, nil
+		}
+		if pubErr != nil {
+			finishErr := planLease.finishFailure(pubErr)
+			if finishErr == nil && columnAssetRewritePublishFailedBeforeApply(pubErr) && isRetriableCollectionMutationError(pubErr) {
+				lastErr = pubErr
+				waitBeforeCollectionMutationRetry(attempt)
+				continue
+			}
+			usedBulk = true
+			return 0, true, errors.Join(pubErr, finishErr)
+		}
+		if err := planLease.finishCommit(); err != nil {
+			usedBulk = true
+			return 0, true, err
+		}
+		if len(rootIDs) != len(rootNames) || rootIDs[0] == 0 {
+			usedBulk = true
+			return 0, true, unexpectedOrderedRootCountError(baseMeta.Name, len(rootNames), len(rootIDs))
+		}
+		nextCatalog := cloneCatalogWithRootUpdates(catalog, updatedMeta, rootNames, rootIDs)
+		c.setMeta(updatedMeta)
+		c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+		c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+		c.invalidateTypedGraphPublication()
+		usedBulk = true
+		return int64(prebuilt.rowCount), true, nil
+	}
+	usedBulk = true
+	return 0, true, collectionMutationRetryExhausted(lastErr)
+}
+
 func (c *Collection) commitIngestPrebuiltColumnBatch(ctx context.Context, prebuilt *ingestPrebuiltColumnBatch, releaseFn func(*ingestPrebuiltColumnBatch)) (int64, PreparedInsertSealReceipt, error) {
 	if prebuilt == nil {
 		return 0, PreparedInsertSealReceipt{sealed: true}, nil
+	}
+	if prebuilt.compactBucket != nil {
+		if prebuilt.meta.Options.ColumnStore == nil {
+			if releaseFn != nil {
+				releaseFn(prebuilt)
+			} else {
+				prebuilt.release()
+			}
+			return 0, PreparedInsertSealReceipt{}, errors.New("collections: ingest prebuilt missing schema for compact bucket fallback reconstruction")
+		}
+		recIDs, recDocs, recErr := reconstructIngestDocumentsFromCompactBucket(*prebuilt.meta.Options.ColumnStore, prebuilt.compactBucket, prebuilt.compactOrder)
+		if releaseFn != nil {
+			releaseFn(prebuilt)
+		} else {
+			prebuilt.release()
+		}
+		if recErr != nil {
+			return 0, PreparedInsertSealReceipt{}, recErr
+		}
+		if _, fallbackErr := c.InsertBatchContext(ctx, recIDs, recDocs); fallbackErr != nil {
+			return 0, PreparedInsertSealReceipt{}, fallbackErr
+		}
+		return int64(len(recIDs)), PreparedInsertSealReceipt{sealed: true}, nil
 	}
 	ids := prebuilt.ids
 	docs := prebuilt.documents
@@ -389,6 +888,24 @@ func (c *Collection) commitIngestPrebuiltColumnBatch(ctx context.Context, prebui
 			prebuilt.ids = recIDs
 			prebuilt.documents = recDocs
 			prebuilt.omittedDocuments = false
+		}
+
+		if c.manager != nil && c.manager.changeStreamEnabled() {
+			// Active change streams require live event emission; passing a nil
+			// commandWALIntent causes insertBatchWithCommandWALIntentSchemaLocked
+			// to create its own WAL intent and emit change-stream events atomically.
+			_, err := c.insertBatchWithCommandWALIntentSchemaLocked(
+				ids,
+				docs,
+				false,
+				nil,
+				nil,
+				insertBatchExecutionOptions{
+					admission:       admission,
+					returnResultIDs: false,
+				},
+			)
+			return err
 		}
 
 		var err error

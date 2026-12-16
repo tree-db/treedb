@@ -1431,8 +1431,8 @@ func (w *ingestWorkerState) parquetColumnPrebuildFlags(plan *ingestParquetPlan) 
 	useDirectDeclared = true
 	allDeclared = plan.allProjectedDeclared
 	if allDeclared &&
-		(w.col == nil || w.col.db == nil || !w.col.db.CommandWALEnabled()) &&
-		(w.col == nil || w.col.manager == nil || !w.col.manager.changeStreamEnabled()) {
+		(w.col == nil || w.col.manager == nil || !w.col.manager.changeStreamEnabled()) &&
+		(w.col == nil || w.col.db == nil || !w.col.db.CommandWALEnabled() || w.canBulkAtomicCommit) {
 		omitJSON = true
 	}
 	return trustedJSON, useDirectDeclared, allDeclared, omitJSON
@@ -2461,7 +2461,7 @@ func (w *ingestWorkerState) processParquetRowGroupFlatColumnar(ctx context.Conte
 				}
 			}
 		} else if useDirectDeclared && omitJSON {
-			if len(w.ids) == 0 {
+			if w.pendingDocCount() == 0 {
 				if err := w.ensureParquetDocBatchMode(ctx, plan, true, true, true, true); err != nil {
 					return err
 				}
@@ -2486,7 +2486,7 @@ func (w *ingestWorkerState) processParquetRowGroupFlatColumnar(ctx context.Conte
 				return err
 			}
 		} else if useDirectDeclared {
-			if len(w.ids) == 0 {
+			if w.pendingDocCount() == 0 {
 				if err := w.ensureParquetDocBatchMode(ctx, plan, true, true, allDeclared, false); err != nil {
 					return err
 				}
@@ -2511,7 +2511,7 @@ func (w *ingestWorkerState) processParquetRowGroupFlatColumnar(ctx context.Conte
 				return err
 			}
 		} else if trustedJSON {
-			if len(w.ids) == 0 {
+			if w.pendingDocCount() == 0 {
 				if err := w.ensureParquetDocBatchMode(ctx, plan, true, false, false, false); err != nil {
 					return err
 				}

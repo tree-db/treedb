@@ -846,8 +846,9 @@ type compactBucketColumn struct {
 	f64      []float64
 	f32      []float32
 	bools    []bool
-	strDict  compactStringDictArena
-	codes    []uint32
+	strDict   compactStringDictArena
+	dictDirty bool // true if a rolled-back row may have left unreferenced codes in strDict
+	codes     []uint32
 	fallback []columnDeclaredValue
 }
 
@@ -940,6 +941,7 @@ func (col *compactBucketColumn) reset(dropLarge bool) {
 		col.bools = nil
 		col.codes = nil
 		col.strDict.reset(true)
+		col.dictDirty = false
 		col.fallback = nil
 		return
 	}
@@ -957,6 +959,7 @@ func (col *compactBucketColumn) reset(dropLarge bool) {
 	col.bools = col.bools[:0]
 	col.codes = col.codes[:0]
 	col.strDict.reset(false)
+	col.dictDirty = false
 	if len(col.fallback) > 0 {
 		clear(col.fallback)
 		col.fallback = col.fallback[:0]
@@ -5449,7 +5452,7 @@ func prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(
 				} else {
 					usedCodes = make([]uint32, 0, dictCount)
 				}
-				if order == nil && srcFlags == nil && rowCount > 0 {
+				if order == nil && srcFlags == nil && !col.dictDirty && rowCount > 0 {
 					// Entire bucket emitted with no nulls: every code interned
 					// in col.strDict was referenced by at least one row.
 					usedCodes = usedCodes[:dictCount]

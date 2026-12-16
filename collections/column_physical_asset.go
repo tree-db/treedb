@@ -1940,10 +1940,17 @@ func encodePreparedColumnRowAssetImage(input columnPhysicalAssetEncodeInput) (*p
 			return nil, errors.New("collections: prepared column row asset does not support metadata-only rows")
 		}
 	}
+	return encodePreparedColumnRowAssetImageFromSource(input, columnDeclaredRowsSource(input.Rows))
+}
+
+func encodePreparedColumnRowAssetImageFromSource(input columnPhysicalAssetEncodeInput, rows columnDeclaredRowSource) (*preparedColumnRowAssetImage, error) {
+	if rows == nil {
+		return nil, errors.New("collections: prepared column row asset missing row source")
+	}
 	input.Generation = 1
 	input.PartID = 1
 	input.AppliedCommandLSN = 0
-	payload, identityOffset, summary, err := encodeColumnPhysicalAssetFromSourceWithIdentityOffset(input, columnDeclaredRowsSource(input.Rows))
+	payload, identityOffset, summary, err := encodeColumnPhysicalAssetFromSourceWithIdentityOffset(input, rows)
 	if err != nil {
 		return nil, err
 	}

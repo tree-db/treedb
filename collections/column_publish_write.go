@@ -72,6 +72,8 @@ type columnWritePublishInput struct {
 	rows                  int
 	declaredRows          []columnDeclaredRow
 	declaredRowsReady     bool
+	rowSource             columnDeclaredRowSource
+	typedSource           typedColumnAdapterRowSource
 	templateResolver      templateV1Resolver
 	partIDOffset          uint64
 	typedReceipts         []*typedGraphPublicationReceipt
@@ -1479,6 +1481,16 @@ func (context columnPhysicalAssetBuildContext) prepareAssets(input columnWritePu
 		if input.rows == 0 {
 			return prepared, nil
 		}
+		if input.rowSource != nil {
+			if input.rowSource.Len() != input.rows {
+				return ColumnPublishPreparedAssets{}, fmt.Errorf("collections: column physical asset %s row source rows=%d rows=%d", input.operation, input.rowSource.Len(), input.rows)
+			}
+			generation := uint64(1)
+			if hookInput.CurrentManifest != nil {
+				generation = hookInput.CurrentManifest.Generation + 1
+			}
+			return context.prepareRows(prepared, input, hookInput, nil, input.rowSource, input.typedSource, generation, columnPhysicalRowAssetPartID+input.partIDOffset, typedColumnPartAssetPartID)
+		}
 		rows := input.declaredRows
 		if !input.declaredRowsReady {
 			var err error
@@ -1958,13 +1970,14 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 		projectRows := func() ([]columnDeclaredRow, func(), error) {
 			return projectColumnDeclaredRowsForColumnsPooled(hookInput.ColumnStore.Columns, rowAssetConfig.Columns, rows)
 		}
-		if rowSource == nil && !input.metadataOnly && input.preparedRowAsset != nil &&
+		if !input.metadataOnly && input.preparedRowAsset != nil &&
+			(rowSource == nil || (len(rowAssetConfig.Columns) == 0 && len(rowAssetConfig.AggregateMetadata) == 0)) &&
 			input.preparedRowAsset.matches(
 				hookInput.Collection,
 				rowAssetConfig.AssetManager.Namespace,
 				hookInput.Operation,
 				rowAssetConfig.SchemaHash,
-				len(rows),
+				rowCount,
 				len(rowAssetConfig.Columns),
 			) {
 			encoded, summary, err := input.preparedRowAsset.finalize(generation, rowPartID, hookInput.AppliedCommandLSN)
@@ -2209,7 +2222,9 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 		rowSidecarStart := time.Now()
 		var rowSidecarAssets columnRowSidecarAssets
 		var fusedRowSidecars bool
-		if rowSource == nil {
+		if len(rowAsset.config.Columns) == 0 && len(rowAsset.config.AggregateMetadata) == 0 {
+			fusedRowSidecars = true
+		} else if rowSource == nil {
 			rowSidecarAssets, fusedRowSidecars, err = buildColumnRowSidecarAssets(rowAsset.config, rowAsset.rows, rowAsset.config.AggregateMetadata, hookInput.Collection, hookInput.ColumnStore.AssetManager.Namespace, generation, rowPartID, hookInput.AppliedCommandLSN)
 		} else {
 			rowSidecarAssets, fusedRowSidecars, err = buildColumnRowSidecarAssetsFromSource(rowAsset.config, rowSource, rowAsset.config.AggregateMetadata, hookInput.Collection, hookInput.ColumnStore.AssetManager.Namespace, generation, rowPartID, hookInput.AppliedCommandLSN)

@@ -83,10 +83,11 @@ limited to 10 MiB. Malformed literals and invalid integer elements return
 `22P02`, out-of-range integers return `22003`, and ragged array constructors
 return `2202E`. Untyped string elements in a bare constructor adopt the
 compatible typed elements' common type. Direct columns retain their scalar type
-when passed through ordinary derived-table and CTE projections. For integer
+through derived-table and CTE projections and grouping. For integer
 addition, subtraction, multiplication and remainder with known input types, the
-constructor uses the operator's integer width. Boolean predicates contribute a
-boolean type. A scalar `COALESCE` with resolvable arguments contributes their
+constructor uses the operator's integer width, including inside comparisons.
+Known non-text delimiters or markers return `42883` even when the row value is
+NULL. A scalar `COALESCE` with resolvable arguments contributes their
 common type. Each nested constructor resolves its own type. An explicit
 array cast supplies the scalar target for all nested elements while still
 checking the original integer width of each operator.

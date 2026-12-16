@@ -1462,7 +1462,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			key, found := groupKeyNames[c.canonicalKey(fn.Args[0])]
 			groupKey = found
 			if found {
-				operand, err := lowerArrayToStringOperand(fn.Args[0], c.lookupColumnType, func(e Expr) (*query.Expr, error) {
+				operand, err := lowerArrayToStringOperand(fn.Args[0], c.lookupArrayToStringColumnType, func(e Expr) (*query.Expr, error) {
 					return c.lowerExpr(e, false)
 				})
 				if err != nil {
@@ -1473,7 +1473,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				}
 			}
 		}
-		return lowerArrayToString(fn, groupKey, c.lookupColumnType, func(e Expr) (*query.Expr, error) {
+		return lowerArrayToString(fn, groupKey, c.lookupArrayToStringColumnType, func(e Expr) (*query.Expr, error) {
 			return c.lowerExprWithGroup(e, inPostGroup, groupKeyNames)
 		})
 
@@ -1581,7 +1581,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 	}
 }
 
-func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lookup sqlColTypeLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lookup arrayToStringColumnLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
 	args := make([]*query.Expr, len(fn.Args))
 	start := 0
 	if len(args) != 0 && !firstArgIsGroupKey {
@@ -1601,7 +1601,7 @@ func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lookup sqlColType
 		}
 		args[i] = arg
 	}
-	if err := validateArrayToStringArgTypes(fn.Args); err != nil {
+	if err := validateArrayToStringArgTypes(fn.Args, lookup); err != nil {
 		return nil, err
 	}
 	// The two-argument overload is strict. The three-argument overload still
@@ -1613,7 +1613,7 @@ func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lookup sqlColType
 	return query.Call(fn.Name, args...), nil
 }
 
-func validateArrayToStringArgTypes(args []Expr) error {
+func validateArrayToStringArgTypes(args []Expr, lookup arrayToStringColumnLookup) error {
 	if len(args) != 2 && len(args) != 3 {
 		return nil
 	}
@@ -1621,23 +1621,33 @@ func validateArrayToStringArgTypes(args []Expr) error {
 		return &SQLStateError{Code: "42804", Message: "could not determine polymorphic array type"}
 	}
 	for i, arg := range args {
-		cast, ok := arg.(*CastExpr)
-		if !ok {
+		var typ string
+		var isArray bool
+		switch x := arg.(type) {
+		case *CastExpr:
+			var err error
+			typ, err = normalizeCastTargetType(x.TargetType)
+			if err != nil {
+				return err
+			}
+			isArray = strings.HasSuffix(typ, "[]")
+		case *IdentExpr:
+			if lookup != nil {
+				typ, isArray = lookup(x)
+			}
+		}
+		if typ == "" && !isArray {
 			continue
 		}
-		typ, err := normalizeCastTargetType(cast.TargetType)
-		if err != nil {
-			return err
-		}
-		if i == 0 && !strings.HasSuffix(typ, "[]") ||
-			i != 0 && !isTextOrVarcharNormTarget(typ) && !isFixedCharNormTarget(typ) && typ != "NAME" {
+		if i == 0 && !isArray || i != 0 && (isArray ||
+			!isTextOrVarcharNormTarget(typ) && !isFixedCharNormTarget(typ) && typ != "NAME") {
 			return &SQLStateError{Code: "42883", Message: "array_to_string requires an array and a text delimiter and null marker"}
 		}
 	}
 	return nil
 }
 
-func lowerArrayToStringOperand(e Expr, lookup sqlColTypeLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+func lowerArrayToStringOperand(e Expr, lookup arrayToStringColumnLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
 	prepared, err := prepareArrayToStringOperand(e, lookup)
 	if err != nil || prepared == e {
 		return nil, err
@@ -2114,8 +2124,29 @@ func (c *selectCompiler) hasRowSchemaColumn(colName string) bool {
 }
 
 func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
+	if col := c.lookupRowColumn(id); col != nil {
+		return col.Type, col.ArrayElementType != "", true
+	}
+	return "", false, false
+}
+
+func (c *selectCompiler) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
+	col := c.lookupRowColumn(id)
+	if col == nil {
+		return "", false
+	}
+	if col.ArrayElementType != "" {
+		return "", true
+	}
+	if col.Type == collections.RowColJSON {
+		return "JSONB", false
+	}
+	return arrayToStringColumnScalarType(*col), false
+}
+
+func (c *selectCompiler) lookupRowColumn(id *IdentExpr) *collections.RowColumnDef {
 	if c == nil || id == nil {
-		return "", false, false
+		return nil
 	}
 	var schema *collections.RowSchema
 	var colName string
@@ -2127,14 +2158,15 @@ func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnT
 		colName = c.stripPrimaryPrefix(id.Path())
 	}
 	if schema == nil || colName == "" {
-		return "", false, false
+		return nil
 	}
-	for _, col := range schema.Columns {
+	for i := range schema.Columns {
+		col := &schema.Columns[i]
 		if col.Name == colName {
-			return col.Type, col.ArrayElementType != "", true
+			return col
 		}
 	}
-	return "", false, false
+	return nil
 }
 
 func classifySQLJSONBExpr(e Expr, lookupCol sqlColTypeLookup) sqlJSONBClass {

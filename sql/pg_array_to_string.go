@@ -13,7 +13,9 @@ import (
 // lowering, including when a grouped key needs custom expressions lifted.
 type arrayToStringCastExpr struct{ CastExpr }
 
-func prepareArrayToStringOperand(e Expr, lookup sqlColTypeLookup) (Expr, error) {
+type arrayToStringColumnLookup func(*IdentExpr) (typ string, isArray bool)
+
+func prepareArrayToStringOperand(e Expr, lookup arrayToStringColumnLookup) (Expr, error) {
 	switch x := e.(type) {
 	case *ArrayExpr:
 		resolved, _, err := resolveArrayToStringConstructor(x, "", lookup)
@@ -62,7 +64,7 @@ func prepareArrayToStringOperand(e Expr, lookup sqlColTypeLookup) (Expr, error) 
 // before the enclosing constructor compares its elements. An explicit array
 // cast supplies the scalar target at every depth, after each leaf expression
 // has resolved with its own operand types.
-func resolveArrayToStringConstructor(array *ArrayExpr, target string, lookup sqlColTypeLookup) (*ArrayExpr, string, error) {
+func resolveArrayToStringConstructor(array *ArrayExpr, target string, lookup arrayToStringColumnLookup) (*ArrayExpr, string, error) {
 	if len(array.Elements) == 0 && target == "" {
 		return nil, "", &SQLStateError{Code: "42P18", Message: "cannot determine type of empty array"}
 	}
@@ -78,7 +80,10 @@ func resolveArrayToStringConstructor(array *ArrayExpr, target string, lookup sql
 			typ += "[]"
 		} else {
 			prepared, typ, err = prepareArrayToStringElement(expr, lookup)
-			if target != "" {
+			if err == nil && target != "" {
+				if unsupportedArrayBooleanCast(typ, target) {
+					return nil, "", &SQLStateError{Code: "42846", Message: fmt.Sprintf("cannot cast array element type %s to %s", typ, target)}
+				}
 				prepared = coerceArrayToStringElement(prepared, typ, target)
 			}
 		}
@@ -104,7 +109,7 @@ func resolveArrayToStringConstructor(array *ArrayExpr, target string, lookup sql
 	return &out, scalar, nil
 }
 
-func coerceArrayToStringElements(array *ArrayExpr, target string, lookup sqlColTypeLookup) {
+func coerceArrayToStringElements(array *ArrayExpr, target string, lookup arrayToStringColumnLookup) {
 	for i, expr := range array.Elements {
 		if nested, ok := expr.(*ArrayExpr); ok {
 			coerceArrayToStringElements(nested, target, lookup)
@@ -167,15 +172,37 @@ func arrayNumericRank(typ string) int {
 	}
 }
 
-func prepareArrayToStringElement(expr Expr, lookup sqlColTypeLookup) (Expr, string, error) {
+// PostgreSQL has an explicit cast between boolean and integer, but no
+// corresponding cast between boolean and the other numeric widths.
+func unsupportedArrayBooleanCast(source, target string) bool {
+	if source == "BOOL" {
+		source, target = target, source
+	}
+	return target == "BOOL" && (source == "INT2" || source == "INT64" ||
+		source == "FLOAT4" || source == "FLOAT64" || source == "NUMERIC" || strings.HasPrefix(source, "NUMERIC("))
+}
+
+func prepareArrayToStringElement(expr Expr, lookup arrayToStringColumnLookup) (Expr, string, error) {
 	switch x := expr.(type) {
 	case *BinaryExpr:
-		if isComparisonBinaryOp(x.Op) {
-			return expr, "BOOL", nil
+		if isComparisonBinaryOp(x.Op) || x.Op == query.OpAnd || x.Op == query.OpOr {
+			left, _, err := prepareArrayToStringElement(x.Left, lookup)
+			if err != nil {
+				return nil, "", err
+			}
+			right, _, err := prepareArrayToStringElement(x.Right, lookup)
+			if err != nil {
+				return nil, "", err
+			}
+			if left == x.Left && right == x.Right {
+				return expr, "BOOL", nil
+			}
+			result := *x
+			result.Left, result.Right = left, right
+			return &result, "BOOL", nil
 		}
 		switch x.Op {
-		case query.OpAnd, query.OpOr,
-			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
+		case query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
 			query.OpTextSearchMatch, query.OpJSONBContains, query.OpJSONBContainedBy,
 			query.OpJSONBExists, query.OpJSONBExistsAny, query.OpJSONBExistsAll:
 			return expr, "BOOL", nil
@@ -204,7 +231,15 @@ func prepareArrayToStringElement(expr Expr, lookup sqlColTypeLookup) (Expr, stri
 		}
 	case *UnaryExpr:
 		switch x.Op {
-		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			child, _, err := prepareArrayToStringElement(x.Child, lookup)
+			if err != nil || child == x.Child {
+				return expr, "BOOL", err
+			}
+			result := *x
+			result.Child = child
+			return &result, "BOOL", nil
+		case query.OpExists:
 			return expr, "BOOL", nil
 		case query.OpNeg:
 			child, typ, err := prepareArrayToStringElement(x.Child, lookup)
@@ -237,7 +272,7 @@ func prepareArrayToStringElement(expr Expr, lookup sqlColTypeLookup) (Expr, stri
 	return expr, arrayToStringElementType(expr, lookup), nil
 }
 
-func prepareArrayToStringCoalesce(fn *FuncExpr, lookup sqlColTypeLookup) (Expr, string, error) {
+func prepareArrayToStringCoalesce(fn *FuncExpr, lookup arrayToStringColumnLookup) (Expr, string, error) {
 	result := *fn
 	result.Args = make([]Expr, len(fn.Args))
 	var common string
@@ -274,7 +309,7 @@ func prepareArrayToStringCoalesce(fn *FuncExpr, lookup sqlColTypeLookup) (Expr, 
 	return &CastExpr{Expr: &result, TargetType: common}, common, nil
 }
 
-func arrayToStringElementType(expr Expr, lookup sqlColTypeLookup) string {
+func arrayToStringElementType(expr Expr, lookup arrayToStringColumnLookup) string {
 	switch x := expr.(type) {
 	case *LiteralExpr:
 		switch x.Val.Kind {
@@ -297,25 +332,37 @@ func arrayToStringElementType(expr Expr, lookup sqlColTypeLookup) string {
 		}
 		return typ
 	case *IdentExpr:
-		typ, isArray, ok := lookup(x)
-		if ok && !isArray {
-			switch typ {
-			case collections.RowColInt64, collections.RowColUint64:
-				return "INT64"
-			case collections.RowColFloat64:
-				return "FLOAT64"
-			case collections.RowColBool:
-				return "BOOL"
-			case collections.RowColString:
-				return "TEXT"
-			case collections.RowColBytes:
-				return "BYTEA"
-			}
+		if typ, isArray := lookup(x); !isArray {
+			return typ
 		}
 	case *UnaryExpr:
 		return arrayToStringElementType(x.Child, lookup)
 	case *InExpr, *BetweenExpr, *LikeExpr, *ExistsExpr, *InSubqueryExpr, *resolvedInSubqueryExpr, *resolvedExistsExpr:
 		return "BOOL"
+	}
+	return ""
+}
+
+func arrayToStringColumnScalarType(col collections.RowColumnDef) string {
+	switch col.Type {
+	case collections.RowColInt64:
+		switch col.SQLIntegerBits {
+		case 16:
+			return "INT2"
+		case 32:
+			return "INT4"
+		}
+		return "INT64"
+	case collections.RowColUint64:
+		return "INT64"
+	case collections.RowColFloat64:
+		return "FLOAT64"
+	case collections.RowColBool:
+		return "BOOL"
+	case collections.RowColString:
+		return "TEXT"
+	case collections.RowColBytes:
+		return "BYTEA"
 	}
 	return ""
 }

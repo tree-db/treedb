@@ -106,7 +106,7 @@ type memTable struct {
 	colIndex      map[string]int  // maps column names and alias.col names -> slot index
 	rootAliases   map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
-	scalarTypes   []collections.RowColumnType
+	scalarTypes   []string
 	databaseName  string
 	catalogCtx    context.Context
 	sessionLookup func(string) (string, bool)
@@ -142,22 +142,32 @@ func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, b
 	return "", false, false
 }
 
-func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
-	if t != nil && id != nil && len(t.scalarTypes) != 0 {
-		slot, subPath, ok := t.resolvePath(id.Path())
-		if ok && subPath == "" && slot < len(t.scalarTypes) && t.scalarTypes[slot] != "" {
-			return t.scalarTypes[slot], false, true
-		}
+func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
+	if t == nil || id == nil {
+		return "", false
 	}
-	return t.lookupColumnType(id)
+	slot, subPath, ok := t.resolvePath(id.Path())
+	if !ok || subPath != "" {
+		return "", false
+	}
+	if t.isPGArray(slot) {
+		return "", true
+	}
+	if t.isJSONB(slot) {
+		return "JSONB", false
+	}
+	if slot < len(t.scalarTypes) {
+		return t.scalarTypes[slot], false
+	}
+	return "", false
 }
 
-func setMemScalarType(types *[]collections.RowColumnType, slot int, typ collections.RowColumnType) {
-	if typ == "" || typ == collections.RowColJSON {
+func setMemScalarType(types *[]string, slot int, typ string) {
+	if typ == "" {
 		return
 	}
 	if slot >= len(*types) {
-		*types = append(*types, make([]collections.RowColumnType, slot+1-len(*types))...)
+		*types = append(*types, make([]string, slot+1-len(*types))...)
 	}
 	(*types)[slot] = typ
 }
@@ -988,7 +998,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	var projExprs []*compiledMemExpr
 	var outAsPGArrayCols []bool
 	var outAsJSONBCols []bool
-	var outScalarTypes []collections.RowColumnType
+	var outScalarTypes []string
 	aliasToOutIdx := make(map[string]int, len(selItems))
 
 	for i, item := range selItems {
@@ -1286,7 +1296,7 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 		name := id.Parts[len(id.Parts)-1]
 		for _, column := range schema.Columns {
 			if column.Name == name && column.ArrayElementType == "" {
-				setMemScalarType(&t.scalarTypes, slot, column.Type)
+				setMemScalarType(&t.scalarTypes, slot, arrayToStringColumnScalarType(column))
 				break
 			}
 		}
@@ -1665,7 +1675,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		if schema := meta.Options.RowSchema; schema != nil {
 			for _, column := range schema.Columns {
 				if slot, ok := tbl.colIndex[column.Name]; ok && column.ArrayElementType == "" {
-					setMemScalarType(&tbl.scalarTypes, slot, column.Type)
+					setMemScalarType(&tbl.scalarTypes, slot, arrayToStringColumnScalarType(column))
 				}
 			}
 		}
@@ -1910,9 +1920,9 @@ func (ec *extendedExecCtx) execMemJoin(
 			copy(outAsJSONBCols[:nLeft], left.asJSONBCols)
 			copy(outAsJSONBCols[nLeft:], right.asJSONBCols)
 		}
-		var outScalarTypes []collections.RowColumnType
+		var outScalarTypes []string
 		if len(left.scalarTypes) > 0 || len(right.scalarTypes) > 0 {
-			outScalarTypes = make([]collections.RowColumnType, nLeft+nRight)
+			outScalarTypes = make([]string, nLeft+nRight)
 			copy(outScalarTypes[:nLeft], left.scalarTypes)
 			copy(outScalarTypes[nLeft:], right.scalarTypes)
 		}
@@ -4526,7 +4536,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			default:
 				if n.Name == "ARRAY_TO_STRING" && len(n.Args) > 0 {
 					// Validate types before group-key references replace casts.
-					if err := validateArrayToStringArgTypes(n.Args); err != nil {
+					if err := validateArrayToStringArgTypes(n.Args, nil); err != nil {
 						return nil, err
 					}
 					key := grpCanon[exprCanonicalKeyWith(n.Args[0], normGroupIdent)]
@@ -5723,7 +5733,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	var extDBName string
 	var extCatalogCtx context.Context
 	var extSessionLookup func(string) (string, bool)
-	var extScalarTypes []collections.RowColumnType
+	var extScalarTypes []string
 	if tbl != nil {
 		copy(extCols, tbl.columns)
 		for k, v := range tbl.colIndex {
@@ -5738,7 +5748,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	if needsScalarTypes {
 		// Subquery predicates become identifiers after lifting. Keep their
 		// boolean type for array constructor inference.
-		types := make([]collections.RowColumnType, len(extCols))
+		types := make([]string, len(extCols))
 		copy(types, extScalarTypes)
 		extScalarTypes = types
 	}
@@ -5747,7 +5757,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		extCols[slot] = name
 		extIdx[name] = slot
 		if needsScalarTypes {
-			extScalarTypes[slot] = collections.RowColBool
+			extScalarTypes[slot] = "BOOL"
 		}
 	}
 	extTbl := &memTable{

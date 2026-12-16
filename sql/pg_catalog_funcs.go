@@ -38,9 +38,19 @@ func SessionParamLookupFromContext(ctx context.Context) func(string) (string, bo
 // lowerPGCatalogFunc lowers PostgreSQL catalog and introspection scalar
 // functions to query.CallCustom expressions. It returns (nil, false, nil) if
 // name is not handled here.
-func lowerPGCatalogFunc(name string, args []*query.Expr, sessionLookup func(string) (string, bool)) (*query.Expr, bool, error) {
-	upper := strings.ToUpper(strings.TrimSpace(name))
+func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(string) (string, bool), ctx context.Context) (*query.Expr, bool, error) {
+	upper := strings.ToUpper(strings.TrimSpace(fn.Name))
 	switch upper {
+	case "PG_GET_VIEWDEF":
+		if len(args) < 1 || len(args) > 2 {
+			return nil, true, schemaErr("42883", "pg_get_viewdef expects one or two arguments")
+		}
+		if err := checkViewSignature(fn.Args); err != nil {
+			return nil, true, err
+		}
+		cast, ok := fn.Args[0].(*CastExpr)
+		regclass := ok && strings.EqualFold(cast.TargetType, "REGCLASS")
+		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) { return pgViewDef(ctx, v, regclass) }, args...), true, nil
 	case "PG_TABLE_IS_VISIBLE":
 		if len(args) != 1 {
 			return nil, true, fmt.Errorf("%w: PG_TABLE_IS_VISIBLE requires 1 argument", ErrSyntax)

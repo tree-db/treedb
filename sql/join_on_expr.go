@@ -29,6 +29,7 @@ func (ec *extendedExecCtx) execMemJoinOnExpr(
 ) (*memTable, error) {
 	nLeft, nRight := len(left.columns), len(right.columns)
 	schema := build(nil)
+	schema.catalogCtx = ec.ctx
 	schema.databaseName = DatabaseNameFromContext(ec.ctx)
 	schema.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 	cond, err := compileMemExpr(j.OnExpr, schema, ec.params)

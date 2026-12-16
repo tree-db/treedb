@@ -16,9 +16,9 @@ import (
 	"time"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 var (
@@ -1050,7 +1050,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return nil, ErrReadOnlyTransaction
 	}
 	switch stmt.(type) {
-	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt, *CreateMaterializedViewStmt, *RefreshMaterializedViewStmt, *DropMaterializedViewStmt, *CommentStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTriggerStmt, *DropTriggerStmt, *CreateTypeStmt, *DropTypeStmt, *CreateDomainStmt, *DropDomainStmt, *AlterTypeAddValueStmt, *CreateSchemaStmt, *DropSchemaStmt:
+	case *TruncateTableStmt, *CreateMaterializedViewStmt, *RefreshMaterializedViewStmt, *DropMaterializedViewStmt, *CommentStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTriggerStmt, *DropTriggerStmt, *CreateTypeStmt, *DropTypeStmt, *CreateDomainStmt, *DropDomainStmt, *AlterTypeAddValueStmt, *CreateSchemaStmt, *DropSchemaStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
@@ -1065,6 +1065,10 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	}
 
 	switch s := stmt.(type) {
+	case *CreateViewStmt:
+		return c.writeViewInTx(ctx, s, nil)
+	case *DropViewStmt:
+		return c.writeViewInTx(ctx, nil, s)
 	case *SetConstraintsStmt:
 		return c.execSetConstraints(ctx, s)
 
@@ -1250,7 +1254,7 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	if pErr != nil {
 		return 0, nil, pErr
 	}
-	if sel.HasExtended || selIsPart || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
@@ -2935,7 +2939,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if selIsPart && sel.Locking != nil && sel.Locking.Mode != RowLockNone {
 		return nil, fmt.Errorf("%w: SELECT ... FOR UPDATE/SHARE on partitioned table %q is not supported", ErrUnsupportedSQL, sel.From.Name)
 	}
-	if sel.HasExtended || selIsPart || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return c.execExtendedSelectInTx(ctx, sel, params)
@@ -2987,6 +2991,11 @@ func (c *sqlConn) execExtendedSelectInTx(
 	sel *SelectStmt,
 	params []ParamValue,
 ) (driver.Rows, error) {
+	// The materialized executor has no row-locking path. Never silently
+	// discard locks when routing catalog expressions away from tx.Scan.
+	if sel.Locking != nil && sel.Locking.Mode != RowLockNone && (!sel.Explain || (sel.ExplainOpts != nil && sel.ExplainOpts.Analyze)) {
+		return nil, schemaErr("0A000", "row locking is unsupported for extended transactional SELECT")
+	}
 	if sel.Explain {
 		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
 			return nil, err
@@ -3365,6 +3374,12 @@ func executeSelectInTx(
 		aggIndex:      make(map[string]string),
 		docColIdx:     -1,
 	}
+	// DML predicates use this executor directly. Only provide catalog
+	// access when evaluation can occur outside the transaction scan lock.
+	sessionEval := selectNeedsSession(sel)
+	if sessionEval {
+		sc.catalogCtx = ctx
+	}
 	if sel.Unnest != nil {
 		sc.unnestAlias = sel.Unnest.Alias
 	}
@@ -3456,6 +3471,9 @@ func executeSelectInTx(
 
 	// Grouped / Aggregate query path.
 	if plan.GroupBy != nil {
+		if sessionEval {
+			return nil, nil, schemaErr("0A000", "session functions in a grouped transaction scan require extended evaluation")
+		}
 		if lockMode != collections.RowLockModeNone {
 			return nil, nil, fmt.Errorf("%w: FOR UPDATE/SHARE is not allowed with GROUP BY or aggregate functions", ErrUnsupportedSQL)
 		}
@@ -3663,7 +3681,7 @@ func executeSelectInTx(
 		stopAfter = off + plan.Limit
 	}
 	stoppedEarly := false
-	truncated, err := tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
+	visit := func(rec collections.DocumentRecord) (bool, error) {
 		scanned++
 		if scanned&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -3695,7 +3713,36 @@ func executeSelectInTx(
 			return false, nil
 		}
 		return true, nil
-	})
+	}
+	var truncated bool
+	if !sessionEval {
+		truncated, err = tx.Scan(sel.From.Name, maxScan, visit)
+	} else {
+		// Catalog reads may reenter tx. Copy borrowed records under Scan,
+		// then evaluate predicates with the mutex released. Charge the
+		// buffered input and the matched output to the same memory limit.
+		var records []collections.DocumentRecord
+		truncated, err = tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
+			if maxMem > 0 && memUsed > maxMem {
+				return false, query.ErrMemoryLimitExceeded
+			}
+			records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
+			return true, nil
+		})
+		if err == nil {
+			for _, rec := range records {
+				var more bool
+				more, err = visit(rec)
+				if err != nil || !more {
+					break
+				}
+			}
+		}
+	}
 	if err != nil {
 		return nil, nil, err
 	}

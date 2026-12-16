@@ -19991,7 +19991,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
-		normalizeNoDictBlockCodec(hadDictInput && outerLeafPayloadsOnly)
+		normalizeNoDictBlockCodec(hadDictInput)
 		forceRetainedStorageFirstBlock()
 	}
 	blockMode := writeMode == vlogWriteBlock
@@ -20961,7 +20961,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
-		normalizeNoDictBlockCodec(hadDictInput && outerLeafPayload)
+		normalizeNoDictBlockCodec(hadDictInput)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 {

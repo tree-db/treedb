@@ -194,7 +194,7 @@ func (f *File) detachProducerMetadata() (*retainedalloc.Owner, uint64) {
 	owner, charge := f.producerMetadata, f.producerCharge
 	f.producerMetadata, f.producerCharge = nil, 0
 	manager := f.manager
-	f.File, f.manager = nil, nil
+	f.File, f.sharedFile, f.manager = nil, nil, nil
 	if manager != nil && manager.fileAliases.Add(-1) < 0 {
 		panic("value-log Manager file alias underflow")
 	}

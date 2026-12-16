@@ -3,8 +3,8 @@ package caching
 import (
 	"sync"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 type laneValueLogBatch struct {
@@ -13,6 +13,7 @@ type laneValueLogBatch struct {
 	records     []valuelog.Record
 	safeNoClear bool
 	ptrs        []page.ValuePtr
+	inFlight    inFlightValueLogPin
 	err         error
 }
 
@@ -73,6 +74,7 @@ func putMultiLanePointerScratch(s *multiLanePointerScratch) {
 			putValueLogPtrs(lb.ptrs)
 			lb.ptrs = nil
 		}
+		lb.inFlight.Release()
 		lb.idxs = nil
 		lb.err = nil
 		lb.safeNoClear = false
@@ -94,6 +96,7 @@ func (b *Batch) writeMultiLaneValueLogPointers(
 	durability journalDurability,
 	debugPtr bool,
 	materializeCommandWALPointers bool,
+	inFlight *inFlightValueLogPin,
 ) error {
 	numLanes := len(b.db.lanes)
 	scratch := getMultiLanePointerScratch(numLanes, len(eligibleIdxs))
@@ -148,7 +151,7 @@ func (b *Batch) writeMultiLaneValueLogPointers(
 
 	if len(activeLaneIDs) == 1 {
 		lb := &laneBatches[activeLaneIDs[0]]
-		lb.ptrs, lb.err = b.db.appendValueLogForRecords(&b.db.lanes[lb.laneID], lb.records, durability)
+		lb.ptrs, lb.err = b.db.appendValueLogForRecordsPinned(&b.db.lanes[lb.laneID], lb.records, durability, &lb.inFlight)
 	} else if len(activeLaneIDs) > 1 {
 		var wg sync.WaitGroup
 		wg.Add(len(activeLaneIDs) - 1)
@@ -156,12 +159,17 @@ func (b *Batch) writeMultiLaneValueLogPointers(
 			lb := &laneBatches[laneID]
 			go func(batch *laneValueLogBatch) {
 				defer wg.Done()
-				batch.ptrs, batch.err = b.db.appendValueLogForRecords(&b.db.lanes[batch.laneID], batch.records, durability)
+				batch.ptrs, batch.err = b.db.appendValueLogForRecordsPinned(&b.db.lanes[batch.laneID], batch.records, durability, &batch.inFlight)
 			}(lb)
 		}
 		first := &laneBatches[activeLaneIDs[0]]
-		first.ptrs, first.err = b.db.appendValueLogForRecords(&b.db.lanes[first.laneID], first.records, durability)
+		first.ptrs, first.err = b.db.appendValueLogForRecordsPinned(&b.db.lanes[first.laneID], first.records, durability, &first.inFlight)
 		wg.Wait()
+	}
+
+	for _, laneID := range activeLaneIDs {
+		lb := &laneBatches[laneID]
+		inFlight.mergeFrom(&lb.inFlight)
 	}
 
 	for _, laneID := range activeLaneIDs {

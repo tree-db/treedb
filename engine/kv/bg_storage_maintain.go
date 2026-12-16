@@ -33,6 +33,7 @@ const (
 	defaultBgCompactBackoffBase            = 10 * time.Minute
 	defaultBgCompactBackoffMax             = 4 * time.Hour
 	defaultBgCompactBackoffResetWriteBytes = 64 << 20
+	defaultBgCompactMinProgressFloorBytes  = 64 << 10
 	defaultBgCompactMinProgressBytes       = 2 << 20
 )
 
@@ -942,11 +943,18 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			AllowStaleAuditSnapshot: true,
 		})
 		if err != nil {
+			partialCoreWork := compactStorageDidWork(coreStats)
+			anyWork := hookDidWork || partialCoreWork
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
-			if hookDidWork {
+			if anyWork {
 				w.compactions.Add(1)
 				w.lastCompactUnix.Store(now.Unix())
+			}
+			var staleStreak uint64
+			isStaleAudit := errors.Is(err, ErrCompactStorageAuditStale)
+			if isStaleAudit {
+				staleStreak = w.staleAuditStreak.Add(1)
 			}
 			if autonomous {
 				afterFgBytes := w.foregroundWriteBytes.Load()
@@ -954,21 +962,25 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.backlogDeferCount = 0
 				w.backlogDeferSince = time.Time{}
 				w.clearBacklogRetryLocked()
-				w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
+				// A single transient ErrCompactStorageAuditStale during Phase 2
+				// execution under active writes is retryable on the next tick
+				// (not static irreducible debt); only engage exponential backoff
+				// once stale audits repeat (staleStreak >= 2) or on other errors.
+				if !isStaleAudit || staleStreak >= 2 {
+					w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
+				}
 				w.stateMu.Unlock()
 			}
-			if errors.Is(err, ErrCompactStorageAuditStale) {
-				if streak := w.staleAuditStreak.Add(1); streak >= 2 {
-					w.lastErr.Store(err.Error())
-					return hookDidWork, nil
-				}
+			if isStaleAudit && staleStreak >= 2 {
+				w.lastErr.Store(err.Error())
+				return anyWork, nil
 			}
 			if isBenignBackgroundStorageCompactionError(err) {
 				w.lastErr.Store("")
-				return hookDidWork, nil
+				return anyWork, nil
 			}
 			w.lastErr.Store(err.Error())
-			return hookDidWork, err
+			return anyWork, err
 		}
 		coreRan = true
 		coreDidWork = compactStorageDidWork(coreStats)
@@ -1037,11 +1049,19 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					!afterIndexVacuumActionable &&
 					compactStoragePhaseSucceeded(coreStats.Phases, "index-vacuum")
 
-				minProgress := int64(defaultBgCompactMinProgressBytes)
-				if mode != CompactStorageQuick {
-					if tenth := assessment.coreReclaimableBytes / 10; tenth > minProgress {
-						minProgress = tenth
-					}
+				// Scale minimum progress proportionally to planned reclaimable debt
+				// (10% of coreReclaimableBytes, floored at 64 KiB) so small/medium DBs
+				// making meaningful multi-pass progress (e.g., 20-35% of 4-10 MiB debt)
+				// are not frozen in exponential backoff mid-convergence, while 0-byte
+				// or tiny irreducible debt still engages backoff cleanly. Quick mode
+				// caps the bar at defaultBgCompactMinProgressBytes (2 MiB); Full mode
+				// scales up with 10% of large debt.
+				minProgress := assessment.coreReclaimableBytes / 10
+				if minProgress < defaultBgCompactMinProgressFloorBytes {
+					minProgress = defaultBgCompactMinProgressFloorBytes
+				}
+				if mode == CompactStorageQuick && minProgress > defaultBgCompactMinProgressBytes {
+					minProgress = defaultBgCompactMinProgressBytes
 				}
 				// If index-vacuum was planned as actionable but execution reported
 				// Unsupported (e.g. private-COW / nativeSemanticActive) with no other
@@ -1050,7 +1070,20 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					afterIndexVacuumUnsupported &&
 					reclaimedBytes < minProgress &&
 					!coreDidWork
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress)
+				// Transient phase deferral under concurrent foreground writes (such as
+				// leaf-generation-pack publish-basis contention) is active write
+				// contention, not static irreducible debt; do not engage a 10-minute
+				// exponential backoff that would starve compaction under steady writes.
+				deferredOnContention := compactStorageHasDeferredPhase(coreStats.Phases) &&
+					(coreDidWork || reclaimedBytes > 0 || afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq)
+				// Active-write dilution: when core compaction did real work
+				// (rewrote/packed/GC'd segments) while concurrent foreground writes
+				// arrived during the pass, newly appended write debt can mask the
+				// pass's net debt reduction below minProgress. Credit it as progress
+				// so continuous writers do not stall in 10m backoff mid-convergence,
+				// while quiescent or zero-work irreducible debt still backs off.
+				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || deferredOnContention || activeWriteDilution)
 			}
 		}
 
@@ -1279,6 +1312,15 @@ func compactStoragePhaseUnsupported(phases []treedbdb.CompactStoragePhaseStats, 
 func compactStoragePhaseSucceeded(phases []treedbdb.CompactStoragePhaseStats, name string) bool {
 	for _, p := range phases {
 		if p.Name == name && p.Status == CompactStoragePhaseStatusSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
+func compactStorageHasDeferredPhase(phases []treedbdb.CompactStoragePhaseStats) bool {
+	for _, p := range phases {
+		if p.Status == CompactStoragePhaseStatusDeferred {
 			return true
 		}
 	}

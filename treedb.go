@@ -27,6 +27,7 @@ type (
 	CompactStoragePhaseStatus                    = kv.CompactStoragePhaseStatus
 	CompactStorageStats                          = kv.CompactStorageStats
 	CompactStorageUsage                          = kv.CompactStorageUsage
+	CompressionGoal                              = kv.CompressionGoal
 	ConditionalTxn                               = kv.ConditionalTxn
 	DB                                           = kv.DB
 	DeferredVectorBuildMaintenance               = kv.DeferredVectorBuildMaintenance
@@ -124,6 +125,12 @@ const (
 	CompactStoragePhaseStatusSucceeded                     = kv.CompactStoragePhaseStatusSucceeded
 	CompactStoragePhaseStatusUnsupported                   = kv.CompactStoragePhaseStatusUnsupported
 	CompactStorageQuick                                    = kv.CompactStorageQuick
+	CompressionGoalAuto                                    = kv.CompressionGoalAuto
+	CompressionGoalBalanced                                = kv.CompressionGoalBalanced
+	CompressionGoalOff                                     = kv.CompressionGoalOff
+	CompressionGoalReadLatency                             = kv.CompressionGoalReadLatency
+	CompressionGoalStorageDense                            = kv.CompressionGoalStorageDense
+	CompressionGoalWriteSpeed                              = kv.CompressionGoalWriteSpeed
 	DurabilityDurable                                      = kv.DurabilityDurable
 	DurabilityWALOffRelaxed                                = kv.DurabilityWALOffRelaxed
 	DurabilityWALOnRelaxed                                 = kv.DurabilityWALOnRelaxed

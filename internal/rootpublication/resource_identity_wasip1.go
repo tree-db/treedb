@@ -13,6 +13,7 @@ import (
 
 func stableRelativeNamespaceSupported() bool            { return wasiport.Held() }
 func stableNamespaceCreationPersistsThroughChild() bool { return false }
+func canShareReadOnlyPinnedFile() bool                  { return false }
 
 func openStableParent(path string) (*os.File, error) { return openStableParentNamed(path, path) }
 func openStableParentNamed(path, _ string) (*os.File, error) {

@@ -81,11 +81,122 @@ func (ce *CompiledExpr) evalPGWave3Func(tuple []Value, meta RowMeta, arena *Byte
 		return ce.evalPgSizeBytes(tuple, meta, arena, semantics)
 	case fnArrayFill:
 		return ce.evalArrayFill(tuple, meta, arena, semantics)
+	case fnArrayToString:
+		return ce.evalArrayToString(tuple, meta, arena, semantics)
 	case fnRegexpSubstr:
 		return ce.evalRegexpSubstr(tuple, meta, arena, semantics)
 	default:
 		return NullValue(), nil
 	}
+}
+
+func (ce *CompiledExpr) evalArrayToString(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 && len(ce.args) != 3 {
+		return Value{}, pgCastErr("42883", "array_to_string requires two or three arguments")
+	}
+	var args [3]Value
+	for i, expr := range ce.args {
+		v, err := expr.Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		args[i] = v
+	}
+	array, delimiter, marker := args[0], args[1], args[2]
+	if array.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	if array.Kind != KindArray || (!delimiter.IsNullOrMissing() && delimiter.Kind != KindString) ||
+		(!marker.IsNullOrMissing() && marker.Kind != KindString) {
+		return Value{}, pgCastErr("42883", "array_to_string requires an array and a text delimiter and null marker")
+	}
+	if err := validatePGArrayShape(array, "2202E"); err != nil {
+		return Value{}, err
+	}
+	if delimiter.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	var wrote bool
+	var elementKind ValueKind
+	out, err := appendPGArrayText(nil, array.Elems, delimiter.Bytes, marker, &wrote, &elementKind)
+	if err != nil {
+		return Value{}, err
+	}
+	if arena != nil {
+		out, err = arena.CopyBytes(out)
+		if err != nil {
+			return Value{}, err
+		}
+	}
+	return StringBytesValue(out), nil
+}
+
+// PostgreSQL visits multidimensional arrays in row-major order, using one
+// delimiter stream across every dimension and skipping NULL by default.
+func appendPGArrayText(out []byte, elems []Value, delimiter []byte, marker Value, wrote *bool, elementKind *ValueKind) ([]byte, error) {
+	for _, elem := range elems {
+		if elem.Kind == KindArray {
+			var err error
+			out, err = appendPGArrayText(out, elem.Elems, delimiter, marker, wrote, elementKind)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if elem.IsNullOrMissing() {
+			if marker.IsNullOrMissing() {
+				continue
+			}
+			elem = marker
+		} else {
+			kind := elem.Kind
+			if kind == KindUint64 {
+				kind = KindInt64
+			}
+			if *elementKind != KindMissing && *elementKind != kind {
+				return nil, pgCastErr("42804", "array element types %s and %s cannot be matched", *elementKind, kind)
+			}
+			*elementKind = kind
+		}
+		sep := delimiter[:0]
+		if *wrote {
+			sep = delimiter
+		}
+		*wrote = true
+		remaining := maxScalarStringBytes - len(out) - len(sep)
+		var scratch [64]byte
+		var raw []byte
+		switch elem.Kind {
+		case KindString:
+			raw = elem.Bytes
+		case KindInt64:
+			raw = strconv.AppendInt(scratch[:0], elem.I64, 10)
+		case KindUint64:
+			raw = strconv.AppendUint(scratch[:0], elem.U64, 10)
+		case KindBool:
+			raw = scratch[:1]
+			raw[0] = 'f'
+			if elem.Bool {
+				raw[0] = 't'
+			}
+		case KindBytes:
+			if remaining < 2 || len(elem.Bytes) > (remaining-2)/2 {
+				return nil, pgCastErr("54000", "array_to_string result exceeds %d bytes", maxScalarStringBytes)
+			}
+			out = append(out, sep...)
+			out = append(out, '\\', 'x')
+			out = hex.AppendEncode(out, elem.Bytes)
+			continue
+		default:
+			return nil, pgCastErr("0A000", "array_to_string element type %s is unsupported", elem.Kind)
+		}
+		if len(raw) > remaining {
+			return nil, pgCastErr("54000", "array_to_string result exceeds %d bytes", maxScalarStringBytes)
+		}
+		out = append(out, sep...)
+		out = append(out, raw...)
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------

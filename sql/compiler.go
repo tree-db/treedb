@@ -351,9 +351,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	}
 
 	// Compile GROUP BY keys first so SELECT / HAVING / ORDER BY can reference them.
-	var groupKeyNames map[string]string
+	var groupKeyNames map[string]query.NamedExpr
 	if c.hasAgg {
-		groupKeyNames = make(map[string]string, len(c.stmt.GroupBy))
+		groupKeyNames = make(map[string]query.NamedExpr, len(c.stmt.GroupBy))
 		selectAliases := make(map[string]Expr, len(c.stmt.Select))
 		selectAliasAgg := make(map[string]bool)
 		ambiguousAlias := make(map[string]bool)
@@ -404,13 +404,11 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				return plan, err
 			}
 			keyName := fmt.Sprintf("__grp_%d", i)
-			gb.Keys = append(gb.Keys, query.NamedExpr{
-				Name: keyName,
-				Expr: qe,
-			})
-			groupKeyNames[c.canonicalKey(ge)] = keyName
+			key := query.NamedExpr{Name: keyName, Expr: qe}
+			gb.Keys = append(gb.Keys, key)
+			groupKeyNames[c.canonicalKey(ge)] = key
 			if _, isIdent := origExpr.(*IdentExpr); isIdent && origExpr != ge {
-				groupKeyNames[c.canonicalKey(origExpr)] = keyName
+				groupKeyNames[c.canonicalKey(origExpr)] = key
 			}
 		}
 		plan.GroupBy = gb
@@ -1138,15 +1136,15 @@ func (c *selectCompiler) lowerExpr(e Expr, inPostGroup bool) (*query.Expr, error
 	return c.lowerExprWithGroup(e, inPostGroup, nil)
 }
 
-func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNames map[string]string) (*query.Expr, error) {
+func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNames map[string]query.NamedExpr) (*query.Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
 
 	// If inPostGroup, check if the expression matches a GROUP BY key.
 	if inPostGroup && groupKeyNames != nil {
-		if keyName, ok := groupKeyNames[c.canonicalKey(e)]; ok {
-			return query.Field(keyName), nil
+		if key, ok := groupKeyNames[c.canonicalKey(e)]; ok {
+			return query.Field(key.Name), nil
 		}
 	}
 
@@ -1170,8 +1168,8 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if groupKeyNames != nil {
 				for k := len(n.Parts) - 1; k >= 1; k-- {
 					prefix := &IdentExpr{Parts: n.Parts[:k]}
-					if keyName, found := groupKeyNames[c.canonicalKey(prefix)]; found {
-						return query.Field(keyName + "." + strings.Join(n.Parts[k:], ".")), nil
+					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
+						return query.Field(key.Name + "." + strings.Join(n.Parts[k:], ".")), nil
 					}
 				}
 			}
@@ -1211,8 +1209,8 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if inPostGroup && groupKeyNames != nil {
 				for k := len(id.Parts); k >= 1; k-- {
 					prefix := &IdentExpr{Parts: id.Parts[:k]}
-					if keyName, found := groupKeyNames[c.canonicalKey(prefix)]; found {
-						base := strings.Join(append([]string{keyName}, id.Parts[k:]...), ".")
+					if key, found := groupKeyNames[c.canonicalKey(prefix)]; found {
+						base := strings.Join(append([]string{key.Name}, id.Parts[k:]...), ".")
 						full := append([]string{base}, n.Path...)
 						out = query.Call("COALESCE", query.Field(strings.Join(full, ".")), query.Call("JSON_EXTRACT", query.Field(base), query.Lit(query.StringValue("$."+strings.Join(n.Path, ".")))))
 						break
@@ -1332,6 +1330,13 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		}
 		return qe, nil
 
+	case *arrayToStringCastExpr:
+		inner, err := c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		return lowerArrayToStringCast(inner, n.TargetType)
+
 	case *CastExpr:
 		inner, err := c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
 		if err != nil {
@@ -1424,7 +1429,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 	}
 }
 
-func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames map[string]string) (*query.Expr, error) {
+func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames map[string]query.NamedExpr) (*query.Expr, error) {
 	switch fn.Name {
 	case "BM25_SCORE":
 		if len(fn.Args) != 0 {
@@ -1451,6 +1456,27 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 	case "VECTOR_DISTANCE":
 		return c.registerVectorSearch(fn)
 
+	case "ARRAY_TO_STRING":
+		var groupKey bool
+		if len(fn.Args) > 0 && inPostGroup && len(groupKeyNames) > 0 {
+			key, found := groupKeyNames[c.canonicalKey(fn.Args[0])]
+			groupKey = found
+			if found {
+				operand, err := lowerArrayToStringOperand(fn.Args[0], c.lookupArrayToStringColumnType, func(e Expr) (*query.Expr, error) {
+					return c.lowerExpr(e, false)
+				})
+				if err != nil {
+					return nil, err
+				}
+				if operand != nil {
+					*key.Expr = *operand
+				}
+			}
+		}
+		return lowerArrayToString(fn, groupKey, c.lookupArrayToStringColumnType, func(e Expr) (*query.Expr, error) {
+			return c.lowerExprWithGroup(e, inPostGroup, groupKeyNames)
+		})
+
 	case "MATCH":
 		return nil, fmt.Errorf("%w: MATCH(...) must appear in WHERE", ErrUnsupportedSQL)
 
@@ -1465,13 +1491,13 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			if id, ok := fn.Args[0].(*IdentExpr); ok && path != "" && !strings.ContainsAny(path, "[]*") {
 				base := id.Path()
 				if inPostGroup && groupKeyNames != nil {
-					if keyName, found := groupKeyNames[c.canonicalKey(id)]; found {
-						a0 := query.Field(keyName)
+					if key, found := groupKeyNames[c.canonicalKey(id)]; found {
+						a0 := query.Field(key.Name)
 						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 						if err != nil {
 							return nil, err
 						}
-						return query.Call("COALESCE", query.Field(keyName+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
+						return query.Call("COALESCE", query.Field(key.Name+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
 					}
 				}
 				if inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
@@ -1504,8 +1530,8 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		var a0 *query.Expr
 		if id, ok := fn.Args[0].(*IdentExpr); ok {
 			if inPostGroup && groupKeyNames != nil {
-				if keyName, found := groupKeyNames[c.canonicalKey(id)]; found {
-					a0 = query.Field(keyName)
+				if key, found := groupKeyNames[c.canonicalKey(id)]; found {
+					a0 = query.Field(key.Name)
 				}
 			}
 			if a0 == nil && inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
@@ -1553,6 +1579,137 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		}
 		return query.Call(fn.Name, args...), nil
 	}
+}
+
+func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lookup arrayToStringColumnLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+	args := make([]*query.Expr, len(fn.Args))
+	start := 0
+	if len(args) != 0 && !firstArgIsGroupKey {
+		operand, err := lowerArrayToStringOperand(fn.Args[0], lookup, lower)
+		if err != nil {
+			return nil, err
+		}
+		if operand != nil {
+			args[0] = operand
+			start = 1
+		}
+	}
+	for i := start; i < len(args); i++ {
+		arg, err := lower(fn.Args[i])
+		if err != nil {
+			return nil, err
+		}
+		args[i] = arg
+	}
+	if err := validateArrayToStringArgTypes(fn.Args, lookup); err != nil {
+		return nil, err
+	}
+	// The two-argument overload is strict. The three-argument overload still
+	// evaluates row-dependent arguments with a constant NULL delimiter.
+	if len(args) == 2 && args[1].Kind == query.ExprLiteral && args[1].Lit.IsNullOrMissing() &&
+		exprHasIdent(fn.Args[0]) {
+		return query.Lit(query.NullValue()), nil
+	}
+	return query.Call(fn.Name, args...), nil
+}
+
+func validateArrayToStringArgTypes(args []Expr, lookup arrayToStringColumnLookup) error {
+	if len(args) != 2 && len(args) != 3 {
+		return nil
+	}
+	for i, arg := range args {
+		var typ string
+		var isArray bool
+		switch x := arg.(type) {
+		case *CastExpr:
+			var err error
+			typ, err = normalizeCastTargetType(x.TargetType)
+			if err != nil {
+				return err
+			}
+			isArray = strings.HasSuffix(typ, "[]")
+		case *IdentExpr:
+			if lookup != nil {
+				typ, isArray = lookup(x)
+			}
+		case *LiteralExpr:
+			isArray = x.AsPGArray || x.Val.Kind == query.KindArray
+			typ = arrayToStringElementType(x, nil)
+		case *ArrayExpr:
+			isArray = true
+		default:
+			typ, isArray = arrayToStringIntrinsicArgType(arg)
+		}
+		if typ == "" && !isArray {
+			continue
+		}
+		if i == 0 && !isArray || i != 0 && (isArray ||
+			!isTextOrVarcharNormTarget(typ) && !isFixedCharNormTarget(typ) && typ != "NAME") {
+			return &SQLStateError{Code: "42883", Message: "array_to_string requires an array and a text delimiter and null marker"}
+		}
+	}
+	if first, ok := args[0].(*LiteralExpr); ok && !first.AsPGArray && first.Val.IsNullOrMissing() {
+		return &SQLStateError{Code: "42804", Message: "could not determine polymorphic array type"}
+	}
+	return nil
+}
+
+// These operators and functions have fixed result types. Leave other
+// expression types to the ordinary lowering and evaluation paths.
+func arrayToStringIntrinsicArgType(arg Expr) (typ string, isArray bool) {
+	switch x := arg.(type) {
+	case *UnaryExpr:
+		switch x.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
+			return "BOOL", false
+		}
+	case *BinaryExpr:
+		if isComparisonBinaryOp(x.Op) || x.Op == query.OpAnd || x.Op == query.OpOr {
+			return "BOOL", false
+		}
+		switch x.Op {
+		case query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
+			query.OpTextSearchMatch, query.OpJSONBContains, query.OpJSONBContainedBy,
+			query.OpJSONBExists, query.OpJSONBExistsAny, query.OpJSONBExistsAll:
+			return "BOOL", false
+		}
+	case *JSONPathExpr:
+		if x.AsText {
+			return "TEXT", false
+		}
+		return "JSONB", false
+	case *FuncExpr:
+		switch x.Name {
+		case "ARRAY_LENGTH":
+			return "INT4", false
+		case "ARRAY_TO_STRING":
+			return "TEXT", false
+		case "ARRAY_FILL":
+			return "", true
+		}
+	case *InExpr, *BetweenExpr, *LikeExpr, *ExistsExpr, *InSubqueryExpr, *resolvedInSubqueryExpr, *resolvedExistsExpr:
+		return "BOOL", false
+	}
+	return "", false
+}
+
+func lowerArrayToStringOperand(e Expr, lookup arrayToStringColumnLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+	prepared, err := prepareArrayToStringOperand(e, lookup)
+	if err != nil || prepared == e {
+		return nil, err
+	}
+	return lower(prepared)
+}
+
+func lowerArrayToStringCast(input *query.Expr, target string) (*query.Expr, error) {
+	if input.Kind == query.ExprLiteral {
+		v, err := query.EvalPGArrayToStringCast(input.Lit, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		return query.Lit(v), nil
+	}
+	return query.Call("__PG_ARRAY_TO_STRING_CAST", input, query.Lit(query.StringValue(target))), nil
 }
 
 func (c *selectCompiler) registerAggregate(fn *FuncExpr) (*query.Expr, error) {
@@ -1774,6 +1931,11 @@ func normalizeCastTargetType(raw string) (string, error) {
 	}
 
 	switch base {
+	case "_INT2", "_INT4", "_INT8", "_TEXT":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return normalizeCastTargetType(base[1:] + "[]")
 	case "INT2", "SMALLINT", "SMALLSERIAL":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
@@ -2008,8 +2170,29 @@ func (c *selectCompiler) hasRowSchemaColumn(colName string) bool {
 }
 
 func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
+	if col := c.lookupRowColumn(id); col != nil {
+		return col.Type, col.ArrayElementType != "", true
+	}
+	return "", false, false
+}
+
+func (c *selectCompiler) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
+	col := c.lookupRowColumn(id)
+	if col == nil {
+		return "", false
+	}
+	if col.ArrayElementType != "" {
+		return "", true
+	}
+	if col.Type == collections.RowColJSON {
+		return "JSONB", false
+	}
+	return arrayToStringColumnScalarType(*col), false
+}
+
+func (c *selectCompiler) lookupRowColumn(id *IdentExpr) *collections.RowColumnDef {
 	if c == nil || id == nil {
-		return "", false, false
+		return nil
 	}
 	var schema *collections.RowSchema
 	var colName string
@@ -2021,14 +2204,15 @@ func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnT
 		colName = c.stripPrimaryPrefix(id.Path())
 	}
 	if schema == nil || colName == "" {
-		return "", false, false
+		return nil
 	}
-	for _, col := range schema.Columns {
+	for i := range schema.Columns {
+		col := &schema.Columns[i]
 		if col.Name == colName {
-			return col.Type, col.ArrayElementType != "", true
+			return col
 		}
 	}
-	return "", false, false
+	return nil
 }
 
 func classifySQLJSONBExpr(e Expr, lookupCol sqlColTypeLookup) sqlJSONBClass {

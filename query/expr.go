@@ -22,9 +22,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/collections"
 )
 
 // ExprKind discriminates AST expression node kinds.
@@ -352,6 +352,8 @@ const (
 	fnDateBin
 	fnPgSizeBytes
 	fnArrayFill
+	fnArrayToString
+	fnArrayToStringCast
 	fnRegexpSubstr
 	fnToTSVector
 	fnToTSQuery
@@ -447,6 +449,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnRound, true
 	case "CAST":
 		return fnCast, true
+	case "__PG_ARRAY_TO_STRING_CAST":
+		return fnArrayToStringCast, true
 	case "RTRIM_SPACES":
 		return fnRTrimSpaces, true
 	case "ARRAY_LENGTH":
@@ -647,6 +651,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnPgSizeBytes, true
 	case "ARRAY_FILL":
 		return fnArrayFill, true
+	case "ARRAY_TO_STRING":
+		return fnArrayToString, true
 	case "REGEXP_SUBSTR":
 		return fnRegexpSubstr, true
 	case "TO_TSVECTOR":
@@ -2459,7 +2465,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		return Float64Value(scalarRoundOrTrunc(f, digits, math.Round)), nil
 
-	case fnCast:
+	case fnCast, fnArrayToStringCast:
 		if len(ce.args) != 2 {
 			return NullValue(), nil
 		}
@@ -2475,6 +2481,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return Value{}, err
 		}
 		target := strings.ToUpper(strings.TrimSpace(tv.AsStringUnsafe()))
+		if ce.fn == fnArrayToStringCast {
+			return EvalPGArrayToStringCast(v, target, arena)
+		}
 		return EvalCastValue(v, target, arena)
 
 	case fnRTrimSpaces:
@@ -2814,7 +2823,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		fnJsonbPathExists, fnJsonbPathMatch, fnJsonbPathQuery, fnJsonbPathQueryFirst, fnJsonbPathQueryArray,
 		fnBoolEq, fnBoolNe, fnBoolLt, fnBoolGt, fnBoolLe, fnBoolGe, fnBoolContext,
 		fnGCD, fnLCM, fnQuoteLiteral, fnQuoteNullable, fnQuoteIdent,
-		fnDateBin, fnPgSizeBytes, fnArrayFill, fnRegexpSubstr:
+		fnDateBin, fnPgSizeBytes, fnArrayFill, fnArrayToString, fnRegexpSubstr:
 		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
 
 	case fnSQLJSONExists, fnSQLJSONValue, fnSQLJSONQuery:
@@ -4230,16 +4239,16 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			n = v.I64
 		case KindUint64:
 			if v.U64 > math.MaxInt64 {
-				return Value{}, fmt.Errorf("%s out of range", typeName)
+				return Value{}, pgCastErr("22003", "%s out of range", typeName)
 			}
 			n = int64(v.U64)
 		case KindFloat64:
 			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
-				return Value{}, fmt.Errorf("%s out of range", typeName)
+				return Value{}, pgCastErr("22003", "%s out of range", typeName)
 			}
 			r := math.RoundToEven(v.F64)
 			if r < float64(math.MinInt64) || r >= 9223372036854775808.0 {
-				return Value{}, fmt.Errorf("%s out of range", typeName)
+				return Value{}, pgCastErr("22003", "%s out of range", typeName)
 			}
 			n = int64(r)
 		case KindBool:
@@ -4253,9 +4262,9 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			parsed, rangeErr, ok := pgParsePGInt(s, bitSize)
 			if !ok {
 				if rangeErr {
-					return Value{}, fmt.Errorf("value %q is out of range for type %s", v.AsString(), typeName)
+					return Value{}, pgCastErr("22003", "value %q is out of range for type %s", v.AsString(), typeName)
 				}
-				return Value{}, fmt.Errorf("invalid input syntax for type %s: %q", typeName, v.AsString())
+				return Value{}, pgBadInput(typeName, v)
 			}
 			n = parsed
 		default:
@@ -4264,11 +4273,11 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		switch base {
 		case "INT2", "SMALLINT":
 			if n < math.MinInt16 || n > math.MaxInt16 {
-				return Value{}, fmt.Errorf("smallint out of range")
+				return Value{}, pgCastErr("22003", "smallint out of range")
 			}
 		case "INT", "INT4", "INTEGER":
 			if n < math.MinInt32 || n > math.MaxInt32 {
-				return Value{}, fmt.Errorf("integer out of range")
+				return Value{}, pgCastErr("22003", "integer out of range")
 			}
 		}
 		return Int64Value(n), nil
@@ -4435,7 +4444,7 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		case KindString:
 			b, ok := ParsePGBool(v.AsStringUnsafe())
 			if !ok {
-				return Value{}, fmt.Errorf("invalid input syntax for type boolean: %q", v.AsString())
+				return Value{}, pgBadInput("boolean", v)
 			}
 			return BoolValue(b), nil
 		default:
@@ -4641,7 +4650,7 @@ func evalArrayCastValue(v Value, target string, arena *ByteArena) (Value, error)
 	case KindString:
 		return parsePGArrayLiteral(v.Bytes, scalarTarget, minElemBytes, arena)
 	default:
-		return Value{}, fmt.Errorf("cannot cast type %s to %s", v.Kind, target)
+		return Value{}, pgCastErr("42846", "cannot cast type %s to %s", v.Kind, target)
 	}
 }
 
@@ -4751,11 +4760,11 @@ func (p *pgArrayParser) allocBytes(n int) ([]byte, error) {
 
 func (p *pgArrayParser) parseArray(depth int) (Value, error) {
 	if depth > maxArrayLiteralDepth {
-		return Value{}, fmt.Errorf("malformed array literal: nesting depth exceeds maximum (%d)", maxArrayLiteralDepth)
+		return Value{}, pgCastErr("54000", "malformed array literal: nesting depth exceeds maximum (%d)", maxArrayLiteralDepth)
 	}
 	p.skipWS()
 	if p.pos >= len(p.s) || p.s[p.pos] != '{' {
-		return Value{}, fmt.Errorf("malformed array literal: expected '{'")
+		return Value{}, pgCastErr("22P02", "malformed array literal: expected '{'")
 	}
 	p.pos++
 	p.skipWS()
@@ -4767,7 +4776,7 @@ func (p *pgArrayParser) parseArray(depth int) (Value, error) {
 	for {
 		p.skipWS()
 		if p.pos >= len(p.s) {
-			return Value{}, fmt.Errorf("malformed array literal: unexpected end of input")
+			return Value{}, pgCastErr("22P02", "malformed array literal: unexpected end of input")
 		}
 		p.elemCount++
 		if p.elemCount > maxArrayLiteralElems {
@@ -4781,7 +4790,7 @@ func (p *pgArrayParser) parseArray(depth int) (Value, error) {
 		case '"':
 			elem, err = p.parseQuotedElem()
 		case ',', '}':
-			return Value{}, fmt.Errorf("malformed array literal: empty element")
+			return Value{}, pgCastErr("22P02", "malformed array literal: empty element")
 		default:
 			elem, err = p.parseUnquotedElem()
 		}
@@ -4791,13 +4800,13 @@ func (p *pgArrayParser) parseArray(depth int) (Value, error) {
 		elems = append(elems, elem)
 		p.skipWS()
 		if p.pos >= len(p.s) {
-			return Value{}, fmt.Errorf("malformed array literal: unexpected end of input")
+			return Value{}, pgCastErr("22P02", "malformed array literal: unexpected end of input")
 		}
 		if p.s[p.pos] == ',' {
 			p.pos++
 			p.skipWS()
 			if p.pos >= len(p.s) || p.s[p.pos] == '}' {
-				return Value{}, fmt.Errorf("malformed array literal: trailing comma")
+				return Value{}, pgCastErr("22P02", "malformed array literal: trailing comma")
 			}
 			continue
 		}
@@ -4805,7 +4814,7 @@ func (p *pgArrayParser) parseArray(depth int) (Value, error) {
 			p.pos++
 			return ArrayValue(elems), nil
 		}
-		return Value{}, fmt.Errorf("malformed array literal: expected ',' or '}'")
+		return Value{}, pgCastErr("22P02", "malformed array literal: expected ',' or '}'")
 	}
 }
 
@@ -4820,7 +4829,7 @@ func (p *pgArrayParser) parseQuotedElem() (Value, error) {
 		if c == '\\' {
 			hasEscape = true
 			if i+1 >= len(p.s) {
-				return Value{}, fmt.Errorf("malformed array literal: unterminated escape in quoted element")
+				return Value{}, pgCastErr("22P02", "malformed array literal: unterminated escape in quoted element")
 			}
 			decodedLen++
 			i += 2
@@ -4835,7 +4844,7 @@ func (p *pgArrayParser) parseQuotedElem() (Value, error) {
 		i++
 	}
 	if end < 0 {
-		return Value{}, fmt.Errorf("malformed array literal: unterminated quoted element")
+		return Value{}, pgCastErr("22P02", "malformed array literal: unterminated quoted element")
 	}
 	var rawBytes []byte
 	if !hasEscape {
@@ -4887,12 +4896,12 @@ func (p *pgArrayParser) parseUnquotedElem() (Value, error) {
 			break
 		}
 		if c == '{' || c == '"' {
-			return Value{}, fmt.Errorf("malformed array literal: unexpected %q in unquoted element", c)
+			return Value{}, pgCastErr("22P02", "malformed array literal: unexpected %q in unquoted element", c)
 		}
 		if c == '\\' {
 			hasEscape = true
 			if i+1 >= len(p.s) {
-				return Value{}, fmt.Errorf("malformed array literal: trailing backslash")
+				return Value{}, pgCastErr("22P02", "malformed array literal: trailing backslash")
 			}
 			decodedLen++
 			lastNonWSDecoded = decodedLen
@@ -4909,7 +4918,7 @@ func (p *pgArrayParser) parseUnquotedElem() (Value, error) {
 	}
 	p.pos = i
 	if lastNonWSDecoded == 0 {
-		return Value{}, fmt.Errorf("malformed array literal: empty element")
+		return Value{}, pgCastErr("22P02", "malformed array literal: empty element")
 	}
 	if !hasEscape {
 		tok := p.s[start:lastNonWSRawEnd]
@@ -4962,13 +4971,17 @@ func parsePGArrayLiteral(raw []byte, scalarTarget string, minElemBytes int, aren
 		minElemBytes: minElemBytes,
 		arena:        arena,
 	}
+	p.skipWS()
+	if p.pos < len(p.s) && p.s[p.pos] == '[' {
+		return Value{}, pgCastErr("0A000", "explicit array bounds are unsupported")
+	}
 	val, err := p.parseArray(1)
 	if err != nil {
 		return Value{}, err
 	}
 	p.skipWS()
 	if p.pos != len(p.s) {
-		return Value{}, fmt.Errorf("malformed array literal: trailing characters after '}'")
+		return Value{}, pgCastErr("22P02", "malformed array literal: trailing characters after '}'")
 	}
 	return val, nil
 }

@@ -48,6 +48,7 @@ func (m *Manager) clearTerminalAliasesLocked() {
 	m.dictLookup, m.templateLookup, m.templateDefCache = nil, nil, nil
 	m.deferredDeletionSync = nil
 	m.groupedFrameCacheBudget = nil
+	m.readHandles = nil
 	m.stableResourcePins = nil
 	m.dir, m.extraScanDirs = "", nil
 }

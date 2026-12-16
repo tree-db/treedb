@@ -21,6 +21,7 @@ import (
 	publiciterator "treedb.dev/engine/iterator"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/limits"
@@ -28,6 +29,7 @@ import (
 	"treedb.dev/internal/template"
 	"treedb.dev/internal/templatedb"
 	"treedb.dev/internal/transactionowner"
+	"treedb.dev/internal/valuelog"
 )
 
 // Options configures TreeDB. It is re-exported from TreeDB/db for convenience.
@@ -926,6 +928,9 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	}
 
 	applyEnvMaintenanceOverrides(&opts)
+	if err := applyCompressionGoalOptions(&opts); err != nil {
+		return nil, err
+	}
 
 	dir, err := resolveOpenDir(opts.Dir)
 	if err != nil {
@@ -1129,6 +1134,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		ValueLogRawWritevMinAvgBytes:               opts.ValueLog.RawWritevMinAvgBytes,
 		ValueLogRawWritevMinBatchRecords:           opts.ValueLog.RawWritevMinBatchRecords,
 		ValueLogMaxSegmentBytes:                    valueLogMaxSegmentBytes,
+		ValueLogCompressionGoal:                    uint8(opts.ValueLog.CompressionGoal),
 		ValueLogCompression:                        uint8(opts.ValueLog.Compression),
 		ValueLogBlockCodec:                         uint8(opts.ValueLog.BlockCodec),
 		ValueLogAllowOuterLeafZSTD:                 opts.ValueLog.AllowOuterLeafZSTD,
@@ -1331,6 +1337,7 @@ const (
 	//
 	// These are env-driven so downstream apps can toggle behavior without
 	// plumbing new CLI flags through multiple repos.
+	envCompressionGoal      = "TREEDB_COMPRESSION_GOAL"        // auto|balanced|write_speed|read_latency|storage_dense|off
 	envVlogCompression      = "TREEDB_VLOG_COMPRESSION"        // auto|dict|block|off
 	envVlogAutoPolicy       = "TREEDB_VLOG_AUTO_POLICY"        // balanced|throughput|size
 	envVlogBlockCodec       = "TREEDB_VLOG_BLOCK_CODEC"        // snappy|lz4|zstd|minlz
@@ -1400,6 +1407,7 @@ func applyEnvMaintenanceOverrides(opts *Options) {
 		opts.PublicBatchWriteSyncPhaseStats = enabled
 	}
 
+	applyEnvCompressionGoalOverride(opts)
 	if val, ok := envString(envVlogCompression); ok {
 		switch strings.ToLower(val) {
 		case "auto":
@@ -1537,6 +1545,102 @@ func applyEnvMaintenanceOverrides(opts *Options) {
 	if v, ok := envInt64(envVlogRewriteTriggerChurnPerSec); ok {
 		opts.ValueLog.Generational.RewriteTriggerChurnPerSec = v
 	}
+}
+
+func valueLogBlockCodecFromPolicy(codec valuelog.BlockCodec) ValueLogBlockCodec {
+	switch codec {
+	case valuelog.BlockCodecLZ4:
+		return ValueLogBlockLZ4
+	case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
+		return ValueLogBlockZSTD
+	case valuelog.BlockCodecMinLZ:
+		return ValueLogBlockMinLZ
+	default:
+		return ValueLogBlockSnappy
+	}
+}
+
+func compressPolicyDurabilityFromOptions(durability DurabilityMode) compresspolicy.DurabilitySensitivity {
+	switch durability {
+	case DurabilityDurable:
+		return compresspolicy.DurabilityStrictFsync
+	case DurabilityWALOnRelaxed:
+		return compresspolicy.DurabilityRelaxed
+	default:
+		return compresspolicy.DurabilityNoFsync
+	}
+}
+
+// applyCompressionGoalOptions compiles an explicit semantic CompressionGoal
+// into concrete ValueLog options so backend and cached layers agree on both
+// Gen 0 hot writes and Gen >= 1 rewrite/pack targets. CompressionGoalAuto (0)
+// is a no-op to preserve full backward compatibility with explicit low-level
+// options and profile presets.
+func applyEnvCompressionGoalOverride(opts *Options) {
+	if opts == nil {
+		return
+	}
+	if val, ok := envString(envCompressionGoal); ok {
+		if goal, parsed := compresspolicy.ParseGoal(val); parsed {
+			opts.ValueLog.CompressionGoal = CompressionGoal(goal)
+		} else {
+			log.Printf("treedb: unsupported %s=%q; keeping existing ValueLog.CompressionGoal", envCompressionGoal, val)
+		}
+	}
+}
+
+func applyCompressionGoalOptions(opts *Options) error {
+	if opts == nil {
+		return nil
+	}
+	goal := compresspolicy.CompressionGoal(opts.ValueLog.CompressionGoal)
+	if !goal.Valid() {
+		return fmt.Errorf("treedb: invalid value-log compression goal %d", opts.ValueLog.CompressionGoal)
+	}
+	if goal == compresspolicy.GoalAuto {
+		return nil
+	}
+	durability := compressPolicyDurabilityFromOptions(opts.Durability)
+	disableGen := opts.ValueLog.Generational.Policy == ValueLogGenerationOff
+	gen0Val := compresspolicy.Resolve(compresspolicy.Intent{
+		Goal:       goal,
+		Tier:       compresspolicy.TierGen0HotValue,
+		Durability: durability,
+		Override:   compresspolicy.ExplicitOverride{DisableGenerational: disableGen},
+	}, compresspolicy.StreamObservation{})
+	gen0Leaf := compresspolicy.Resolve(compresspolicy.Intent{
+		Goal:       goal,
+		Tier:       compresspolicy.TierGen0HotLeaf,
+		Durability: durability,
+		Override: compresspolicy.ExplicitOverride{
+			AllowOuterLeafZSTD:  opts.ValueLog.AllowOuterLeafZSTD,
+			DisableGenerational: disableGen,
+		},
+	}, compresspolicy.StreamObservation{})
+	gen1 := compresspolicy.Resolve(compresspolicy.Intent{
+		Goal:       goal,
+		Tier:       compresspolicy.TierGen1WarmRewrite,
+		Durability: durability,
+		Override:   compresspolicy.ExplicitOverride{DisableGenerational: disableGen},
+	}, compresspolicy.StreamObservation{})
+
+	if !gen0Val.Enabled && !gen1.Enabled {
+		opts.ValueLog.Compression = ValueLogCompressionOff
+		opts.ValueLog.Generational.HotBlockCodecMinLZ = false
+		return nil
+	}
+
+	opts.ValueLog.Compression = ValueLogCompressionBlock
+	if gen1.Enabled && gen1.Codec != valuelog.BlockCodecNone {
+		opts.ValueLog.BlockCodec = valueLogBlockCodecFromPolicy(gen1.Codec)
+	} else if gen0Val.Enabled && gen0Val.Codec != valuelog.BlockCodecNone {
+		opts.ValueLog.BlockCodec = valueLogBlockCodecFromPolicy(gen0Val.Codec)
+	}
+	opts.ValueLog.Generational.HotBlockCodecMinLZ = gen0Val.ShouldUpgradeAtGen1 &&
+		gen0Val.Codec == valuelog.BlockCodecMinLZ &&
+		compresspolicy.IsZSTDCodec(gen0Val.UpgradeCodec)
+	opts.ValueLog.AllowOuterLeafZSTD = compresspolicy.IsZSTDCodec(gen0Leaf.Codec)
+	return nil
 }
 
 func applyEnvIndexRuntimeOverrides(opts *Options) {

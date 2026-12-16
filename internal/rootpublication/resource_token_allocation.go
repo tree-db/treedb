@@ -1,12 +1,14 @@
 package rootpublication
 
 import (
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"unsafe"
+
+	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/stableio"
 )
 
 // This is the existing shared handle counter's constructor-owned backing.
@@ -16,6 +18,7 @@ type resourcePinnedBacking struct {
 	sourceRoot       *stableResourceEntryNode
 	refs             atomic.Int64
 	file             *os.File
+	sharedFile       *stableio.SharedReadFile
 	owner            *retainedalloc.Owner
 	charge           uint64
 	registry         *IdentityPinRegistry

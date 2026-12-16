@@ -172,10 +172,29 @@ func (c *Collection) compactOnlineVectorIndexIfNeeded(ctx context.Context, cs *o
 	defer releaseCompact()
 
 	st.mu.Lock()
+	hydrated := st.hydrated
 	needed := st.shouldAutoCompactLocked()
 	st.mu.Unlock()
 	if !needed {
-		return nil
+		if hydrated {
+			return nil
+		}
+		// Another index rebuild on the same collection invalidates all sibling
+		// online states (marking hydrated=false) without rebuilding this index.
+		// Check whether this index's own persisted base graph is already current
+		// before skipping the queued compaction.
+		snap := c.db.AcquireSnapshot()
+		if snap == nil {
+			return backenddb.ErrClosed
+		}
+		status, statusErr := c.columnGraphVectorIndexStatusAtSnapshot(st.indexName, snap)
+		_ = snap.Close()
+		if statusErr != nil {
+			return statusErr
+		}
+		if status.Loaded && !status.RebuildNeeded {
+			return nil
+		}
 	}
 	_, err = c.compactVectorIndexHoldingLock(ctx, cs, st.indexName, time.Now())
 	return err

@@ -1115,3 +1115,181 @@ func TestBgStorageMaintain_TextV2PassBudgetYieldsAfterBudgetExhaustedAttempt(t *
 		t.Fatalf("expected idx_a to remain untouched on pass 2 (rotated past idx_a), got %+v", stA)
 	}
 }
+
+func TestBgStorageMaintain_MultiVectorOnlineAutoCompactPreservesSiblingRefresh(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	const deltaThreshold = 8
+	meta := &CollectionMeta{
+		Name: "vec_multi",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Columns: []ColumnStoreColumn{
+					{
+						Name:       "emb_a",
+						Path:       "emb_a",
+						ValueType:  ColumnStoreValueFloat32Vector,
+						VectorDims: 16,
+						Owner:      TypedStorageOwnerColumnPart,
+					},
+					{
+						Name:       "emb_b",
+						Path:       "emb_b",
+						ValueType:  ColumnStoreValueFloat32Vector,
+						VectorDims: 16,
+						Owner:      TypedStorageOwnerColumnPart,
+					},
+				},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:                  "graph_a",
+				Field:                 "emb_a",
+				Metric:                VectorMetricCosine,
+				Dimensions:            16,
+				M:                     8,
+				EfConstruction:        32,
+				EfSearch:              32,
+				Strategy:              VectorIndexStrategyColumnGraph,
+				OnlineDeltaMaxVectors: deltaThreshold,
+			},
+			{
+				Name:                  "graph_b",
+				Field:                 "emb_b",
+				Metric:                VectorMetricCosine,
+				Dimensions:            16,
+				M:                     8,
+				EfConstruction:        32,
+				EfSearch:              32,
+				Strategy:              VectorIndexStrategyColumnGraph,
+				OnlineDeltaMaxVectors: deltaThreshold,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	makeDocs := func(start, count int) ([][]byte, [][]byte) {
+		ids := make([][]byte, count)
+		docs := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			idx := start + i
+			ids[i] = []byte(fmt.Sprintf("m-%04d", idx))
+			raw, err := json.Marshal(map[string]any{
+				"emb_a": makeDeterministicUnitVec16(idx + 1),
+				"emb_b": makeDeterministicUnitVec16(idx + 101),
+			})
+			if err != nil {
+				t.Fatalf("marshal multi vec doc %d: %v", idx, err)
+			}
+			docs[i] = raw
+		}
+		return ids, docs
+	}
+
+	initIDs, initDocs := makeDocs(0, 12)
+	if _, err := col.InsertBatch(initIDs, initDocs); err != nil {
+		t.Fatalf("InsertBatch initial: %v", err)
+	}
+	beforeA, err := col.RebuildVectorIndex("graph_a")
+	if err != nil {
+		t.Fatalf("RebuildVectorIndex(graph_a): %v", err)
+	}
+	beforeB, err := col.RebuildVectorIndex("graph_b")
+	if err != nil {
+		t.Fatalf("RebuildVectorIndex(graph_b): %v", err)
+	}
+	// Seed a tiny delta and hydrate BOTH online vector states so the next batch
+	// pushes both graph_a and graph_b over OnlineDeltaMaxVectors concurrently.
+	seedIDs, seedDocs := makeDocs(12, 2)
+	if _, err := col.InsertBatch(seedIDs, seedDocs); err != nil {
+		t.Fatalf("InsertBatch seed: %v", err)
+	}
+	if _, _, err := col.onlineVectorSnapshotWithAutoCompact("graph_a", false); err != nil {
+		t.Fatalf("hydrate graph_a: %v", err)
+	}
+	if _, _, err := col.onlineVectorSnapshotWithAutoCompact("graph_b", false); err != nil {
+		t.Fatalf("hydrate graph_b: %v", err)
+	}
+
+	// Single batch crosses deltaThreshold for BOTH hydrated indexes while
+	// background storage maintenance is disabled (-1). Both indexes must
+	// complete their queued online auto-compactions despite sibling invalidation.
+	burstIDs, burstDocs := makeDocs(14, 10)
+	if _, err := col.InsertBatch(burstIDs, burstDocs); err != nil {
+		t.Fatalf("InsertBatch burst: %v", err)
+	}
+
+	readGraphRecord := func(indexName string) (columnVectorGraphManifestSnapshot, bool) {
+		snap := backend.AcquireSnapshot()
+		if snap == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+		defer func() { _ = snap.Close() }()
+		catalog, err := col.catalogForSnapshot(snap)
+		if err != nil || catalog == nil {
+			t.Fatalf("catalogForSnapshot: %v", err)
+		}
+		cfg := catalog.meta.Options.ColumnStore
+		rootName := collectionColumnManifestRootName(catalog.meta.Name)
+		if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
+			rootName = cfg.ManifestRoot.Name
+		}
+		records, err := loadColumnManifestRecordsFromRoot(snap, catalog.rootID(rootName))
+		if err != nil {
+			t.Fatalf("loadColumnManifestRecordsFromRoot: %v", err)
+		}
+		rec, ok := findColumnVectorGraphManifestRecord(records, indexName)
+		if !ok {
+			return columnVectorGraphManifestSnapshot{}, false
+		}
+		graph, err := decodeColumnVectorGraphManifestRecord(rec.value)
+		if err != nil {
+			t.Fatalf("decodeColumnVectorGraphManifestRecord(%s): %v", indexName, err)
+		}
+		return graph, true
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	var afterA, afterB columnVectorGraphManifestSnapshot
+	var okA, okB bool
+	for time.Now().Before(deadline) {
+		afterA, okA = readGraphRecord("graph_a")
+		afterB, okB = readGraphRecord("graph_b")
+		if okA && okB &&
+			afterA.BaseManifestGeneration > beforeA.BaseGraphGeneration && afterA.RowCount == 24 &&
+			afterB.BaseManifestGeneration > beforeB.BaseGraphGeneration && afterB.RowCount == 24 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !okA || afterA.BaseManifestGeneration <= beforeA.BaseGraphGeneration || afterA.RowCount != 24 {
+		t.Fatalf("expected graph_a online auto-compaction to complete: beforeGen=%d after=%+v", beforeA.BaseGraphGeneration, afterA)
+	}
+	if !okB || afterB.BaseManifestGeneration <= beforeB.BaseGraphGeneration || afterB.RowCount != 24 {
+		t.Fatalf("expected graph_b online auto-compaction to complete despite graph_a sibling invalidation: beforeGen=%d after=%+v", beforeB.BaseGraphGeneration, afterB)
+	}
+}

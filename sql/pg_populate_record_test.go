@@ -219,3 +219,129 @@ func TestPGPopulateRecordLegacyRowSchema(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+func TestPGPopulateRecordReviewFoldedFields(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+	for _, ddl := range []string{
+		`CREATE TABLE folded_fields (Amount INTEGER, "AMOUNT" TEXT)`,
+		`CREATE TABLE before_fill (id BIGINT PRIMARY KEY, doc JSONB)`,
+		`INSERT INTO before_fill VALUES (1, '{"amount":7,"AMOUNT":"exact"}')`,
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("%s: %v", ddl, err)
+		}
+	}
+	for _, stmt := range []string{
+		`SELECT Amount, "AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}')`,
+		`SELECT F.Amount, F."AMOUNT" FROM json_populate_record(NULL::folded_fields, '{"amount":7,"AMOUNT":"exact"}') AS F`,
+		`SELECT r.Amount, r."AMOUNT" FROM before_fill s CROSS JOIN LATERAL json_populate_record(NULL::folded_fields, s.doc) AS r`,
+	} {
+		if got := pgTableFuncsW6Strings(t, db, stmt); !reflect.DeepEqual(got, []string{"7", "exact"}) {
+			t.Errorf("%s: got %v, want [7 exact]", stmt, got)
+		}
+	}
+}
+
+func TestPGPopulateRecordReviewArrayDeclarations(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE typed_array_fields (d DATE[], v VARCHAR(2) ARRAY)`); err != nil {
+		t.Fatal(err)
+	}
+	stmt := `SELECT d, v FROM jsonb_populate_record(NULL::typed_array_fields, '{"d":[["2026-12-15",null]],"v":["ok"]}')`
+	if got := pgTableFuncsW6Strings(t, db, stmt); !reflect.DeepEqual(got, []string{"{{2026-12-15,NULL}}", "{ok}"}) {
+		t.Errorf("%s: got %v", stmt, got)
+	}
+	for _, tc := range []struct{ stmt, state string }{
+		{`SELECT d FROM json_populate_record(NULL::typed_array_fields, '{"d":[["oops"]]}')`, "22007"},
+		{`SELECT d FROM json_populate_record(NULL::typed_array_fields, '{"d":"{oops}"}')`, "22007"},
+		{`SELECT d FROM json_populate_record(ROW(ARRAY['oops'], NULL)::typed_array_fields, '{}')`, "22007"},
+		{`SELECT v FROM jsonb_populate_record(NULL::typed_array_fields, '{"v":["long"]}')`, "22001"},
+		{`SELECT v FROM jsonb_populate_record(ROW(NULL, ARRAY['long'])::typed_array_fields, '{}')`, "22001"},
+	} {
+		rows, err := db.Query(tc.stmt)
+		if err == nil {
+			_ = rows.Close()
+		}
+		var state interface{ SQLState() string }
+		if !errors.As(err, &state) || state.SQLState() != tc.state {
+			t.Errorf("%s: got %v, want SQLSTATE %s", tc.stmt, err, tc.state)
+		}
+	}
+}
+
+func TestPGPopulateRecordReviewStagedSchema(t *testing.T) {
+	db, err := stdsql.Open("treedb", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, ddl := range []string{
+		`CREATE SCHEMA tenant`,
+		`CREATE TABLE shadow (fallback TEXT)`,
+		`CREATE TABLE existing (id INTEGER)`,
+		`CREATE TABLE lateral_src (id BIGINT PRIMARY KEY, doc JSONB)`,
+		`INSERT INTO lateral_src VALUES (1, '{"x":12}')`,
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("%s: %v", ddl, err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	exec := func(stmt string) {
+		t.Helper()
+		if _, err := tx.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	assertRow := func(stmt string, columns []string, want int) {
+		t.Helper()
+		rows, err := tx.Query(stmt)
+		if err != nil {
+			t.Errorf("%s: %v", stmt, err)
+			return
+		}
+		defer rows.Close()
+		gotCols, err := rows.Columns()
+		if err != nil || !reflect.DeepEqual(gotCols, columns) {
+			t.Errorf("%s: got columns %v and error %v, want %v", stmt, gotCols, err, columns)
+			return
+		}
+		if !rows.Next() {
+			t.Errorf("%s: missing row: %v", stmt, rows.Err())
+			return
+		}
+		var got int
+		if err := rows.Scan(&got); err != nil || got != want {
+			t.Errorf("%s: got %d and error %v, want %d", stmt, got, err, want)
+		}
+	}
+	exec(`CREATE TABLE staged (n INTEGER)`)
+	assertRow(`SELECT * FROM json_populate_record(NULL::staged, '{"n":9}')`, []string{"n"}, 9)
+	exec(`ALTER TABLE existing ADD COLUMN x INTEGER`)
+	assertRow(`SELECT r.x AS x FROM lateral_src s CROSS JOIN LATERAL jsonb_populate_record(NULL::public.existing, s.doc) AS r`, []string{"x"}, 12)
+	exec(`CREATE TABLE tenant.shadow (y INTEGER)`)
+	exec(`SET LOCAL search_path TO tenant, public`)
+	assertRow(`SELECT * FROM json_populate_record(NULL::shadow, '{"y":13}')`, []string{"y"}, 13)
+	exec(`SAVEPOINT before_drop`)
+	exec(`DROP TABLE public.existing`)
+	rows, err := tx.Query(`SELECT * FROM json_populate_record(NULL::public.existing, '{}')`)
+	if err == nil {
+		_ = rows.Close()
+	}
+	var state interface{ SQLState() string }
+	if !errors.As(err, &state) || state.SQLState() != "42704" {
+		t.Errorf("dropped row type resolved with %v, want 42704", err)
+	}
+	exec(`ROLLBACK TO SAVEPOINT before_drop`)
+	assertRow(`SELECT r.x AS x FROM public.lateral_src s CROSS JOIN LATERAL jsonb_populate_record(NULL::public.existing, s.doc) AS r`, []string{"x"}, 12)
+}

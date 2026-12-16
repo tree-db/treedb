@@ -318,3 +318,59 @@ func TestPGWirePopulateRecordPreparedViewNames(t *testing.T) {
 		t.Fatalf("fresh statement did not see the replacement: %+v", fresh)
 	}
 }
+
+func TestPGWirePopulateRecordReviewDescribe(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	for _, ddl := range []string{
+		`CREATE SCHEMA tenant`,
+		`CREATE TABLE shape (fallback TEXT)`,
+		`CREATE TABLE base_shape (n INTEGER)`,
+		`BEGIN`,
+		`SET LOCAL search_path TO tenant, public`,
+		`CREATE TABLE tenant.shape (Amount INTEGER, "AMOUNT" TEXT, dates DATE[])`,
+		`ALTER TABLE public.base_shape ADD COLUMN more VARCHAR(2) ARRAY`,
+	} {
+		if res := client.simpleQuery(ddl); res.err != nil {
+			t.Fatalf("%s: %v", ddl, res.err)
+		}
+	}
+	for i, tc := range []struct {
+		sql  string
+		cols []string
+		oids []uint32
+		row  [][]byte
+	}{
+		{
+			`SELECT R.Amount, R."AMOUNT", R.dates FROM jsonb_populate_record(NULL::shape, '{"amount":7,"AMOUNT":"exact","dates":["2026-12-15"]}') AS R`,
+			[]string{"amount", "AMOUNT", "dates"}, []uint32{OIDInt4, OIDText, 1182}, [][]byte{[]byte("7"), []byte("exact"), []byte("{2026-12-15}")},
+		},
+		{
+			`SELECT * FROM jsonb_populate_record(NULL::public.base_shape, '{"n":3,"more":["ok"]}')`,
+			[]string{"n", "more"}, []uint32{OIDInt4, 1015}, [][]byte{[]byte("3"), []byte("{ok}")},
+		},
+	} {
+		stmt := "populate_review_" + string(rune('a'+i))
+		client.writeParse(stmt, tc.sql, nil)
+		client.writeDescribe('S', stmt)
+		client.writeSync()
+		got := client.readUntilReady(t)
+		if got.err != nil || len(got.cols) != len(tc.cols) {
+			t.Errorf("Describe %s: got columns %+v, error %v", tc.sql, got.cols, got.err)
+			continue
+		}
+		for j, col := range got.cols {
+			if col.Name != tc.cols[j] || col.OID != tc.oids[j] {
+				t.Errorf("Describe column %d: got %+v, want %s (%d)", j, col, tc.cols[j], tc.oids[j])
+			}
+		}
+		client.writeBind(stmt, stmt, nil, nil, []int16{FormatText})
+		client.writeExecute(stmt, 0)
+		client.writeSync()
+		got = client.readUntilReady(t)
+		if got.err != nil || !reflect.DeepEqual(got.rows, [][][]byte{tc.row}) {
+			t.Errorf("Execute %s: got rows %q, error %v, want %q", tc.sql, got.rows, got.err, tc.row)
+		}
+	}
+}

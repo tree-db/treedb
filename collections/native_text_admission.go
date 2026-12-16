@@ -14,10 +14,14 @@ import (
 // the general record allowance. No record/candidate/cache credit is refunded
 // during the operation; streaming Block-Max reuses per-family high-water slots.
 func (n *nativeTextCatalog) admitSingleTermServing(def TextIndexDefinition, opts TextSearchOptions) error {
-	return n.admitV2Serving(def, opts, 1)
+	mode, err := normalizeTextSearchResultMode(opts.ResultMode)
+	if err != nil {
+		mode = textSearchResultFull
+	}
+	return n.admitV2Serving(def, opts, 1, mode)
 }
 
-func (n *nativeTextCatalog) admitV2Serving(def TextIndexDefinition, opts TextSearchOptions, termCount int) error {
+func (n *nativeTextCatalog) admitV2Serving(def TextIndexDefinition, opts TextSearchOptions, termCount int, resultMode textSearchResultMode) error {
 	if n.singleTermFields != 0 {
 		return nil
 	}
@@ -41,17 +45,17 @@ func (n *nativeTextCatalog) admitV2Serving(def TextIndexDefinition, opts TextSea
 	if f > ^uint64(0)/max(k, 1) {
 		return memtable.ErrCOWCapacity
 	}
-	pairs := f * k
-	if opts.ResultMode != TextSearchResultModeScoreOnly {
+	if resultMode != textSearchResultScoreOnly {
+		pairs := f * k
 		if terms > ^uint64(0)/max(pairs, 1) {
 			return memtable.ErrCOWCapacity
 		}
 		pairs *= terms
+		charge.array(pairs, 8*uint64(unsafe.Sizeof(textSearchMatchPair{})))
+		charge.array(pairs, uint64(unsafe.Sizeof(TextSearchMatch{})))
+		charge.array(pairs, 3*uint64(unsafe.Sizeof(string(""))))
+		charge.add(pairs, memtable.COWAllocationCharge(uint64(unsafe.Sizeof(string("")))))
 	}
-	charge.array(pairs, 8*uint64(unsafe.Sizeof(textSearchMatchPair{})))
-	charge.array(pairs, uint64(unsafe.Sizeof(TextSearchMatch{})))
-	charge.array(pairs, 3*uint64(unsafe.Sizeof(string(""))))
-	charge.add(pairs, memtable.COWAllocationCharge(uint64(unsafe.Sizeof(string("")))))
 	// Block-max can restart once through exact fallback. Both allow-set maps,
 	// lookup keys and independently owned candidate/detail/output IDs coexist.
 	forward, err := nativeTextForwardIdentityCharge(opts.scalarAllowedIDs(), 2)

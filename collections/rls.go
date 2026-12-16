@@ -896,6 +896,11 @@ func (c *Collection) SearchTextContext(ctx context.Context, opts TextSearchOptio
 	projected := len(opts.DocumentFetchOptions.IncludePaths) > 0 || len(opts.DocumentFetchOptions.ExcludePaths) > 0
 	var scratch []byte
 	for _, r := range resp.Results {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return TextSearchResponse{}, err
+			}
+		}
 		doc := r.Document
 		if projected || len(doc) == 0 {
 			fetched, found, getErr := c.getIntoUnchecked(r.DocumentID, scratch[:0])

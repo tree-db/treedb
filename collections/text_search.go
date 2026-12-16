@@ -402,7 +402,7 @@ func (c *Collection) searchTextAtSnapshotContext(reqCtx context.Context, opts Te
 			return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: phrase/proximity search requires store_positions", ErrTextIndexUnavailable))
 		}
 		if catalog.nativeText != nil && !opts.Explain {
-			if err := catalog.nativeText.admitV2Serving(idx, opts, len(uniquePhraseTerms)); err != nil {
+			if err := catalog.nativeText.admitV2Serving(idx, opts, len(uniquePhraseTerms), resultMode); err != nil {
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 			}
 		}
@@ -432,7 +432,7 @@ func (c *Collection) searchTextAtSnapshotContext(reqCtx context.Context, opts Te
 		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, opts.Fuzzy))
 	}
 	if catalog.nativeText != nil && !opts.Explain && fuzzyMode == TextSearchFuzzyOff && idx.Version == TextIndexVersionV2 {
-		if err := catalog.nativeText.admitV2Serving(idx, opts, len(terms)); err != nil {
+		if err := catalog.nativeText.admitV2Serving(idx, opts, len(terms), resultMode); err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
 	}
@@ -440,6 +440,15 @@ func (c *Collection) searchTextAtSnapshotContext(reqCtx context.Context, opts Te
 }
 
 func fetchTextSearchResultDocuments(c *Collection, snap *backenddb.Snapshot, catalog *collectionCatalog, opts TextSearchOptions, response *TextSearchResponse) error {
+	return fetchTextSearchResultDocumentsContext(context.Background(), c, snap, catalog, opts, response)
+}
+
+func fetchTextSearchResultDocumentsContext(ctx context.Context, c *Collection, snap *backenddb.Snapshot, catalog *collectionCatalog, opts TextSearchOptions, response *TextSearchResponse) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	ids := make([][]byte, len(response.Results))
 	for i := range response.Results {
 		ids[i] = response.Results[i].DocumentID
@@ -462,6 +471,11 @@ func fetchTextSearchResultDocuments(c *Collection, snap *backenddb.Snapshot, cat
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	for i := range fetch.Results {
 		if i >= len(response.Results) {

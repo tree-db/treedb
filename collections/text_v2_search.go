@@ -729,8 +729,12 @@ func executeTextV2SearchWithContextAtSnapshot(
 		response.Results[i] = result
 	}
 	if opts.IncludeDocuments && len(response.Results) > 0 {
-		if err := fetchTextSearchResultDocuments(c, snap, catalog, opts, &response); err != nil {
+		if err := fetchTextSearchResultDocumentsContext(ctx.reqCtx, c, snap, catalog, opts, &response); err != nil {
+			if ctx != nil && ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+				return response, err
+			}
 			return textSearchFailClosed(response, textSearchFailClosedDocumentFetch, err)
+
 		}
 	}
 	return response, nil
@@ -1185,6 +1189,11 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 	response.Stats.TextCandidatesReturned = uint64(len(top.candidates))
 	response.Results = make([]TextSearchResult, len(top.candidates))
 	for i, candidate := range top.candidates {
+		if i&0xff == 0 {
+			if err := ctx.reqErr(); err != nil {
+				return response, err
+			}
+		}
 		result := TextSearchResult{
 			DocumentID: append([]byte(nil), candidate.documentID...),
 			IndexName:  idx.Name,
@@ -1207,8 +1216,12 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 		response.Results[i] = result
 	}
 	if opts.IncludeDocuments && len(response.Results) > 0 {
-		if err := fetchTextSearchResultDocuments(c, snap, catalog, opts, &response); err != nil {
+		if err := fetchTextSearchResultDocumentsContext(ctx.reqCtx, c, snap, catalog, opts, &response); err != nil {
+			if ctx != nil && ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+				return response, err
+			}
 			return textSearchFailClosed(response, textSearchFailClosedDocumentFetch, err)
+
 		}
 	}
 	return response, nil
@@ -1412,6 +1425,11 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 	response.Stats.TextCandidatesReturned = uint64(len(top.candidates))
 	response.Results = make([]TextSearchResult, len(top.candidates))
 	for i, candidate := range top.candidates {
+		if i&0xff == 0 {
+			if err := ctx.reqErr(); err != nil {
+				return response, err
+			}
+		}
 		result := TextSearchResult{
 			DocumentID: append([]byte(nil), candidate.documentID...),
 			IndexName:  idx.Name,
@@ -1454,8 +1472,12 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 		response.Results[i] = result
 	}
 	if opts.IncludeDocuments && len(response.Results) > 0 {
-		if err := fetchTextSearchResultDocuments(c, snap, catalog, opts, &response); err != nil {
+		if err := fetchTextSearchResultDocumentsContext(ctx.reqCtx, c, snap, catalog, opts, &response); err != nil {
+			if ctx != nil && ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+				return response, err
+			}
 			return textSearchFailClosed(response, textSearchFailClosedDocumentFetch, err)
+
 		}
 	}
 	return response, nil
@@ -2086,6 +2108,11 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 	response.Stats.TextCandidatesReturned = uint64(len(top.candidates))
 	response.Results = make([]TextSearchResult, len(top.candidates))
 	for i, candidate := range top.candidates {
+		if i&0xff == 0 {
+			if err := ctx.reqErr(); err != nil {
+				return response, err
+			}
+		}
 		result := TextSearchResult{
 			DocumentID: append([]byte(nil), candidate.documentID...),
 			IndexName:  idx.Name,
@@ -2131,8 +2158,12 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 		response.Results[i] = result
 	}
 	if opts.IncludeDocuments && len(response.Results) > 0 {
-		if err := fetchTextSearchResultDocuments(c, snap, catalog, opts, &response); err != nil {
+		if err := fetchTextSearchResultDocumentsContext(ctx.reqCtx, c, snap, catalog, opts, &response); err != nil {
+			if ctx != nil && ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+				return response, err
+			}
 			return textSearchFailClosed(response, textSearchFailClosedDocumentFetch, err)
+
 		}
 	}
 	return response, nil

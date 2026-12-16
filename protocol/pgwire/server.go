@@ -1232,8 +1232,9 @@ func (c *connHandler) handleParse(payload []byte) error {
 		}
 
 		if ps.returnsRows {
-			ps.cols = c.describeSelectASTWithParams(classifyAST, ps.paramOIDs)
-			ps.checkColumnNames = tdbsql.UsesPGPopulateRecord(classifyAST)
+			var views populateViewDescription
+			ps.cols = c.describeSelectASTWithContext(classifyAST, ps.paramOIDs, false, nil, nil, &views)
+			ps.checkColumnNames = views.hasPopulate || tdbsql.UsesPGPopulateRecord(classifyAST)
 			initStreamSelectMeta(ps)
 		}
 
@@ -3226,14 +3227,14 @@ func applyColumnAliases(cols []colDesc, colAliases []string) []colDesc {
 }
 
 func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaOIDMap, nil, nil, nil)
+	return c.buildSelectSchemaScopeWith(s, schemaOIDMap, nil, nil, nil, nil)
 }
 
 func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, nil, nil)
+	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, nil, nil, nil)
 }
 
-func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool) *selectSchemaScope {
+func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) *selectSchemaScope {
 	lookupOIDs := func(name string) map[string]uint32 {
 		if ctes != nil {
 			if cols, ok := ctes[name]; ok {
@@ -3263,7 +3264,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		}
 		scope.primaryOIDs = colDescOIDMap(c.describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases))
 	} else if s.From.Subquery != nil {
-		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews), s.From.ColumnAliases)
+		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews, views), s.From.ColumnAliases)
 		scope.primaryOIDs = colDescOIDMap(subCols)
 	}
 	if s.Unnest != nil {
@@ -3278,7 +3279,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			}
 			scope.joinOIDs = colDescOIDMap(c.describeTableFuncCols(s.Join.TableFunc, s.Join.Alias, s.Join.ColumnAliases))
 		} else if s.Join.Subquery != nil {
-			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews), s.Join.ColumnAliases)
+			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews, views), s.Join.ColumnAliases)
 			scope.joinOIDs = colDescOIDMap(subCols)
 		} else {
 			scope.joinOIDs = lookupOIDs(s.Join.Table)
@@ -3298,7 +3299,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			}
 			entry.oids = colDescOIDMap(c.describeTableFuncCols(ej.TableFunc, ej.Alias, ej.ColumnAliases))
 		} else if ej.Subquery != nil {
-			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews), ej.ColumnAliases)
+			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews, views), ej.ColumnAliases)
 			entry.oids = colDescOIDMap(subCols)
 		} else {
 			entry.oids = lookupOIDs(ej.Table)
@@ -3386,7 +3387,7 @@ func (c *connHandler) describeSelectAST(ast tdbsql.Stmt) []colDesc {
 }
 
 func (c *connHandler) describeSelectASTWithParams(ast tdbsql.Stmt, paramOIDs []uint32) []colDesc {
-	return c.describeSelectASTWithContext(ast, paramOIDs, false, nil, nil)
+	return c.describeSelectASTWithContext(ast, paramOIDs, false, nil, nil, nil)
 }
 
 func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
@@ -3439,7 +3440,36 @@ func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 	return nil, false
 }
 
-func (c *connHandler) describeNamedStarCols(name string, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool) ([]colDesc, bool) {
+// populateViewDescription tracks dependencies for one description, without
+// modifying cached statements or their column descriptors.
+type populateViewDescription struct {
+	hasPopulate bool
+	recheck     bool
+}
+
+func (c *connHandler) describeViewStarCols(name string, seenViews map[string]bool, views *populateViewDescription) ([]colDesc, bool, bool) {
+	if name == "" || c.srv.mgr == nil || seenViews[name] {
+		return nil, false, false
+	}
+	viewSel, ok, err := tdbsql.LookupViewSelect(context.Background(), c.srv.mgr, name)
+	if err != nil || !ok || viewSel == nil {
+		return nil, false, false
+	}
+	nextSeen := make(map[string]bool, len(seenViews)+1)
+	for k, v := range seenViews {
+		nextSeen[k] = v
+	}
+	nextSeen[name] = true
+
+	child := populateViewDescription{hasPopulate: tdbsql.UsesPGPopulateRecord(viewSel)}
+	cols := c.describeSelectASTWithContext(viewSel, nil, true, nil, nextSeen, &child)
+	if views != nil && child.hasPopulate {
+		views.hasPopulate = true
+	}
+	return cols, child.hasPopulate, true
+}
+
+func (c *connHandler) describeNamedStarCols(name string, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) ([]colDesc, bool) {
 	if name == "" {
 		return nil, false
 	}
@@ -3449,15 +3479,8 @@ func (c *connHandler) describeNamedStarCols(name string, paramOIDs []uint32, cte
 	if starCols, ok := c.describeExtendedStarCols(name); ok {
 		return starCols, true
 	}
-	if c.srv.mgr != nil && !seenViews[name] {
-		if viewSel, ok, err := tdbsql.LookupViewSelect(context.Background(), c.srv.mgr, name); err == nil && ok && viewSel != nil {
-			nextSeen := make(map[string]bool, len(seenViews)+1)
-			for k, v := range seenViews {
-				nextSeen[k] = v
-			}
-			nextSeen[name] = true
-			return c.describeSelectASTWithContext(viewSel, nil, true, nil, nextSeen), true
-		}
+	if viewCols, _, ok := c.describeViewStarCols(name, seenViews, views); ok {
+		return viewCols, true
 	}
 	if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
 		out := make([]colDesc, len(vcols))
@@ -3469,7 +3492,7 @@ func (c *connHandler) describeNamedStarCols(name string, paramOIDs []uint32, cte
 	return nil, false
 }
 
-func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool) []colDesc {
+func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) []colDesc {
 	if j == nil {
 		return nil
 	}
@@ -3477,9 +3500,9 @@ func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uin
 		return c.describeTableFuncCols(j.TableFunc, j.Alias, j.ColumnAliases)
 	}
 	if j.Subquery != nil {
-		return applyColumnAliases(c.describeSelectASTWithContext(j.Subquery, paramOIDs, true, ctes, seenViews), j.ColumnAliases)
+		return applyColumnAliases(c.describeSelectASTWithContext(j.Subquery, paramOIDs, true, ctes, seenViews, views), j.ColumnAliases)
 	}
-	if jCols, ok := c.describeNamedStarCols(j.Table, paramOIDs, ctes, seenViews); ok {
+	if jCols, ok := c.describeNamedStarCols(j.Table, paramOIDs, ctes, seenViews, views); ok {
 		return jCols
 	}
 	if j.Table != "" {
@@ -3500,13 +3523,13 @@ func describeUnnestStarCol(u *tdbsql.UnnestClause) colDesc {
 	return colDesc{Name: name, OID: OIDText}
 }
 
-func (c *connHandler) appendExtendedJoinAndUnnestStarCols(cols []colDesc, s *tdbsql.SelectStmt, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool) []colDesc {
+func (c *connHandler) appendExtendedJoinAndUnnestStarCols(cols []colDesc, s *tdbsql.SelectStmt, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) []colDesc {
 	if s.Unnest != nil && !s.Unnest.AfterJoin {
 		cols = append(cols, describeUnnestStarCol(s.Unnest))
 	}
-	cols = append(cols, c.describeJoinStarCols(s.Join, paramOIDs, ctes, seenViews)...)
+	cols = append(cols, c.describeJoinStarCols(s.Join, paramOIDs, ctes, seenViews, views)...)
 	for _, ej := range s.ExtraJoins {
-		cols = append(cols, c.describeJoinStarCols(ej, paramOIDs, ctes, seenViews)...)
+		cols = append(cols, c.describeJoinStarCols(ej, paramOIDs, ctes, seenViews, views)...)
 	}
 	if s.Unnest != nil && s.Unnest.AfterJoin {
 		cols = append(cols, describeUnnestStarCol(s.Unnest))
@@ -3514,7 +3537,7 @@ func (c *connHandler) appendExtendedJoinAndUnnestStarCols(cols []colDesc, s *tdb
 	return cols
 }
 
-func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool, ctes map[string][]colDesc, seenViews map[string]bool) []colDesc {
+func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription) []colDesc {
 	switch s := ast.(type) {
 	case *tdbsql.ExplainDMLStmt:
 		return []colDesc{{Name: "QUERY PLAN", OID: OIDText}}
@@ -3546,7 +3569,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 				if cte == nil || cte.Query == nil {
 					continue
 				}
-				cteCols := c.describeSelectASTWithContext(cte.Query, paramOIDs, true, nextCTEs, seenViews)
+				cteCols := c.describeSelectASTWithContext(cte.Query, paramOIDs, true, nextCTEs, seenViews, views)
 				if len(cte.Columns) > 0 {
 					renamed := make([]colDesc, len(cteCols))
 					copy(renamed, cteCols)
@@ -3559,7 +3582,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			}
 			ctes = nextCTEs
 		}
-		scope := c.buildSelectSchemaScopeWith(s, schemaOIDMap, paramOIDs, ctes, seenViews)
+		scope := c.buildSelectSchemaScopeWith(s, schemaOIDMap, paramOIDs, ctes, seenViews, views)
 		scope.paramOIDs = paramOIDs
 		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil || (s.Join != nil && (s.Join.Subquery != nil || s.Join.TableFunc != nil))
 		if !extended {
@@ -3589,7 +3612,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 				}
 				appendFilteredJoins := func() {
 					if qual == "" {
-						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews)
+						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews, views)
 						return
 					}
 					for _, j := range append([]*tdbsql.JoinClause{s.Join}, s.ExtraJoins...) {
@@ -3601,7 +3624,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 							jName = strings.ToLower(j.TableFunc.Name)
 						}
 						if matchesQual(j.Alias, jName) {
-							cols = append(cols, c.describeJoinStarCols(j, paramOIDs, ctes, seenViews)...)
+							cols = append(cols, c.describeJoinStarCols(j, paramOIDs, ctes, seenViews, views)...)
 						}
 					}
 				}
@@ -3615,13 +3638,13 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 				}
 				if s.From.Subquery != nil {
 					if matchesQual(s.From.Alias, "") {
-						cols = append(cols, applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews), s.From.ColumnAliases)...)
+						cols = append(cols, applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews, views), s.From.ColumnAliases)...)
 					}
 					appendFilteredJoins()
 					continue
 				}
 				if extended {
-					if starCols, ok := c.describeNamedStarCols(s.From.Name, paramOIDs, ctes, seenViews); ok {
+					if starCols, ok := c.describeNamedStarCols(s.From.Name, paramOIDs, ctes, seenViews, views); ok {
 						if matchesQual(s.From.Alias, s.From.Name) {
 							cols = append(cols, starCols...)
 						}
@@ -3644,6 +3667,16 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 							}
 							cols = append(cols, colDesc{Name: sc.Name, OID: oid})
 						}
+						continue
+					}
+				} else if !extended && matchesQual(s.From.Alias, s.From.Name) {
+					// Most plain stars address collections. Look up views only when
+					// that metadata lookup misses, and opt in for populate results
+					// or when checking a previously prepared populate projection.
+					viewCols, hasPopulate, ok := c.describeViewStarCols(s.From.Name, seenViews, views)
+					if ok && (hasPopulate || (views != nil && views.recheck)) {
+						cols = append(cols, viewCols...)
+						appendFilteredJoins()
 						continue
 					}
 				}
@@ -3797,7 +3830,12 @@ func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, format
 	}
 	var astCols []colDesc
 	if ast != nil {
-		astCols = c.describeSelectASTWithParams(ast, paramOIDs)
+		if useDescribedNames {
+			views := populateViewDescription{recheck: true}
+			astCols = c.describeSelectASTWithContext(ast, paramOIDs, false, nil, nil, &views)
+		} else {
+			astCols = c.describeSelectASTWithParams(ast, paramOIDs)
+		}
 	}
 	cols := make([]colDesc, len(names))
 	for i, name := range names {

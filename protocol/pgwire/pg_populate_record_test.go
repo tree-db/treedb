@@ -245,3 +245,76 @@ func TestPGWirePopulateRecordPreparedNames(t *testing.T) {
 		t.Fatalf("cached layout change should fail before sending rows: %+v", after)
 	}
 }
+
+func TestPGWirePopulateRecordPreparedViewNames(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	client := dialPG(t, "tcp", env.addr, false)
+	defer client.close()
+	for _, q := range []string{
+		`CREATE TABLE view_shape (old_name INTEGER)`,
+		`CREATE VIEW populate_view AS SELECT r.* FROM jsonb_populate_record(NULL::view_shape, '{"old_name":1,"new_name":2}') r`,
+		`CREATE VIEW nested_populate_view AS SELECT v.* FROM populate_view v`,
+	} {
+		if res := client.simpleQuery(q); res.err != nil {
+			t.Fatalf("%s: %v", q, res.err)
+		}
+	}
+
+	for _, tc := range []struct{ name, query, column string }{
+		{"direct", `SELECT * FROM populate_view`, "old_name"},
+		{"nested", `SELECT * FROM nested_populate_view`, "old_name"},
+		{"cte", `WITH r AS (SELECT * FROM populate_view) SELECT * FROM r`, "old_name"},
+		{"alias", `WITH r(stable) AS (SELECT * FROM populate_view) SELECT * FROM r`, "stable"},
+	} {
+		client.writeParse(tc.name, tc.query, nil)
+		client.writeDescribe('S', tc.name)
+		client.writeSync()
+		desc := client.readUntilReady(t)
+		if desc.err != nil || len(desc.cols) != 1 || desc.cols[0].Name != tc.column || desc.cols[0].OID != OIDInt4 {
+			t.Errorf("%s description: %+v", tc.name, desc)
+		}
+		client.writeBind(tc.name+"_initial", tc.name, nil, nil, nil)
+		client.writeExecute(tc.name+"_initial", 1)
+		client.writeSync()
+		before := client.readUntilReady(t)
+		if before.err != nil || !reflect.DeepEqual(before.rows, [][][]byte{{[]byte("1")}}) {
+			t.Errorf("%s before replacement: %+v", tc.name, before)
+		}
+	}
+
+	for _, q := range []string{
+		`DROP TABLE view_shape`,
+		`CREATE TABLE view_shape (new_name INTEGER)`,
+	} {
+		if res := client.simpleQuery(q); res.err != nil {
+			t.Fatalf("%s: %v", q, res.err)
+		}
+	}
+	for _, name := range []string{"direct", "nested", "cte"} {
+		client.writeBind(name+"_replaced", name, nil, nil, nil)
+		client.writeExecute(name+"_replaced", 1)
+		client.writeSync()
+		after := client.readUntilReady(t)
+		if after.err == nil || after.err.Code != SQLStateFeatureNotSupported || len(after.rows) != 0 {
+			t.Errorf("%s cached name change should fail before sending rows: %+v", name, after)
+		}
+	}
+	client.writeBind("stable_replaced", "alias", nil, nil, nil)
+	client.writeExecute("stable_replaced", 1)
+	client.writeSync()
+	stable := client.readUntilReady(t)
+	if stable.err != nil || !reflect.DeepEqual(stable.rows, [][][]byte{{[]byte("2")}}) {
+		t.Errorf("renamed source with stable output alias: %+v", stable)
+	}
+
+	client.writeParse("fresh", `SELECT * FROM nested_populate_view`, nil)
+	client.writeDescribe('S', "fresh")
+	client.writeBind("fresh", "fresh", nil, nil, nil)
+	client.writeExecute("fresh", 1)
+	client.writeSync()
+	fresh := client.readUntilReady(t)
+	if fresh.err != nil || len(fresh.cols) != 1 || fresh.cols[0].Name != "new_name" || fresh.cols[0].OID != OIDInt4 ||
+		!reflect.DeepEqual(fresh.rows, [][][]byte{{[]byte("2")}}) {
+		t.Fatalf("fresh statement did not see the replacement: %+v", fresh)
+	}
+}

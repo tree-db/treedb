@@ -2,7 +2,10 @@ package collections
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -196,5 +199,501 @@ func TestCollectionManager_E2E_OpenBackendWithCachedLeafLog_HeldSnapshotAndReope
 		if err != nil || len(got) == 0 {
 			t.Fatalf("reopen Get doc-%03d: len=%d err=%v", i, len(got), err)
 		}
+	}
+}
+
+func TestBgStorageMaintain_AutoMaintainsTextV2AndLatchesClean(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: 25 * time.Millisecond,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "docs",
+		TextIndexes: []TextIndexDefinition{{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Phase 1: Insert 20 documents and delete 1 (5% deleted, well below
+	// DefaultTextIndexMaintenancePolicy thresholds). Background maintenance must
+	// see StructuralDebt=false, leave RootGeneration unchanged, and avoid backoff.
+	belowIDs := make([][]byte, 20)
+	belowDocs := make([][]byte, 20)
+	for i := range belowIDs {
+		belowIDs[i] = []byte(fmt.Sprintf("below-%03d", i))
+		belowDocs[i] = []byte(fmt.Sprintf(`{"body":"steady shared term%d"}`, i%4))
+	}
+	if _, err := col.InsertBatch(belowIDs, belowDocs); err != nil {
+		t.Fatalf("InsertBatch below threshold: %v", err)
+	}
+	if deleted, err := col.DeleteBatch([][]byte{belowIDs[0]}); err != nil || deleted != 1 {
+		t.Fatalf("DeleteBatch below threshold: deleted=%d err=%v", deleted, err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint below threshold: %v", err)
+	}
+
+	belowStatus, err := col.TextIndexStatus("lexical")
+	if err != nil {
+		t.Fatalf("TextIndexStatus below threshold: %v", err)
+	}
+	if belowStatus.DeletedDocuments != 1 {
+		t.Fatalf("expected DeletedDocuments=1 below threshold, got %+v", belowStatus)
+	}
+
+	plan, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks below threshold: %v", err)
+	}
+	if plan.StructuralDebt {
+		t.Fatalf("expected below-threshold text_v2 debt to report StructuralDebt=false, got %+v", plan)
+	}
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks below threshold: %v", err)
+	}
+	if acted {
+		t.Fatal("expected below-threshold text_v2 coordinator hook to report acted=false")
+	}
+
+	// Let several autonomous ticks execute and verify clean latch / zero backoff /
+	// zero spurious text_v2 rewrites.
+	waitForBGStorageStat(t, 5*time.Second, backend.Stats, "at least 2 bg runs while below threshold", func(st map[string]string) bool {
+		return bgStorageStatUint64(t, st, "treedb.bg_storage_compact.runs") >= 2
+	})
+	stBelow := backend.Stats()
+	if got := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.no_progress_streak"); got != 0 {
+		t.Fatalf("expected no_progress_streak=0 while below threshold, got %d (stats=%v)", got, stBelow)
+	}
+	if got := bgStorageStatUint64(t, stBelow, "treedb.bg_storage_compact.backoff_until_unix"); got != 0 {
+		t.Fatalf("expected backoff_until_unix=0 while below threshold, got %d (stats=%v)", got, stBelow)
+	}
+	afterBelowStatus, err := col.TextIndexStatus("lexical")
+	if err != nil {
+		t.Fatalf("TextIndexStatus after below ticks: %v", err)
+	}
+	if afterBelowStatus.RootGeneration != belowStatus.RootGeneration {
+		t.Fatalf("expected no spurious rewrite below threshold: beforeGen=%d afterGen=%d", belowStatus.RootGeneration, afterBelowStatus.RootGeneration)
+	}
+
+	// Phase 2: Push text_v2 debt across DefaultTextIndexMaintenancePolicy
+	// thresholds (both >=256 micro posting blocks and >=10% deleted documents)
+	// WITHOUT ever calling MaintainTextIndexes directly.
+	const aboveN = 320
+	aboveIDs := make([][]byte, aboveN)
+	aboveDocs := make([][]byte, aboveN)
+	for i := range aboveIDs {
+		aboveIDs[i] = []byte(fmt.Sprintf("above-%03d", i))
+		aboveDocs[i] = []byte(fmt.Sprintf(`{"body":"refund common policy uniqterm%03d"}`, i))
+	}
+	if _, err := col.InsertBatch(aboveIDs, aboveDocs); err != nil {
+		t.Fatalf("InsertBatch above threshold: %v", err)
+	}
+	const deleteCount = 64
+	if deleted, err := col.DeleteBatch(aboveIDs[:deleteCount]); err != nil || deleted != deleteCount {
+		t.Fatalf("DeleteBatch above threshold: deleted=%d err=%v", deleted, err)
+	}
+
+	// Wait for autonomous bgStorageMaintainWorker to seal posting blocks and
+	// purge tombstones with zero caller-side MaintainTextIndexes calls.
+	deadline := time.Now().Add(10 * time.Second)
+	var converged TextIndexStatus
+	for time.Now().Before(deadline) {
+		st, stErr := col.TextIndexStatus("lexical")
+		if stErr != nil {
+			t.Fatalf("TextIndexStatus poll: %v", stErr)
+		}
+		converged = st
+		if st.RootGeneration > belowStatus.RootGeneration &&
+			st.DeletedDocuments == 0 &&
+			st.MicroPostingBlocks == 0 &&
+			st.DeltaPostingBlocks == 0 &&
+			st.StalePostings == 0 &&
+			st.SealedPostingBlocks > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if converged.RootGeneration <= belowStatus.RootGeneration ||
+		converged.DeletedDocuments != 0 ||
+		converged.MicroPostingBlocks != 0 ||
+		converged.DeltaPostingBlocks != 0 ||
+		converged.StalePostings != 0 ||
+		converged.SealedPostingBlocks == 0 {
+		t.Fatalf("expected autonomous bgStorageMaintainWorker to maintain text_v2 index; last status=%+v bg_stats=%v", converged, backend.Stats())
+	}
+
+	// Verify lexical search returns exact live document count after auto-maintenance.
+	wantLiveRefund := aboveN - deleteCount
+	res, err := col.SearchText(TextSearchOptions{
+		IndexName:          "lexical",
+		Query:              "refund",
+		TopK:               aboveN,
+		ResultMode:         TextSearchResultModeScoreOnly,
+		CandidateLimit:     aboveN,
+		MaxPostingsScanned: aboveN * 4,
+	})
+	if err != nil {
+		t.Fatalf("SearchText post-maintenance: %v", err)
+	}
+	if len(res.Results) != wantLiveRefund {
+		t.Fatalf("SearchText post-maintenance got %d results, want %d", len(res.Results), wantLiveRefund)
+	}
+
+	// Phase 3: Post-convergence quiescence and clean latch.
+	planAfter, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks after maintenance: %v", err)
+	}
+	if planAfter.StructuralDebt {
+		t.Fatalf("expected converged text_v2 index to report StructuralDebt=false, got %+v", planAfter)
+	}
+	actedAfter, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks after maintenance: %v", err)
+	}
+	if actedAfter {
+		t.Fatal("expected converged coordinator hook to report acted=false")
+	}
+
+	// Wait for clean latch to settle and confirm zero backoff and zero extra rewrites.
+	time.Sleep(120 * time.Millisecond)
+	settledStats := backend.Stats()
+	if got := bgStorageStatUint64(t, settledStats, "treedb.bg_storage_compact.no_progress_streak"); got != 0 {
+		t.Fatalf("expected no_progress_streak=0 after convergence, got %d (stats=%v)", got, settledStats)
+	}
+	if got := bgStorageStatUint64(t, settledStats, "treedb.bg_storage_compact.backoff_until_unix"); got != 0 {
+		t.Fatalf("expected backoff_until_unix=0 after convergence, got %d (stats=%v)", got, settledStats)
+	}
+	settledStatus, err := col.TextIndexStatus("lexical")
+	if err != nil {
+		t.Fatalf("TextIndexStatus settled: %v", err)
+	}
+	if settledStatus.RootGeneration != converged.RootGeneration {
+		t.Fatalf("expected zero spurious rewrites after convergence: convergedGen=%d settledGen=%d", converged.RootGeneration, settledStatus.RootGeneration)
+	}
+}
+
+func TestBgStorageMaintain_TextV2RespectsBulkIngestAndConcurrentWritesRace(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: 15 * time.Millisecond,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+
+	mgr := NewCollectionManager(backend)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "docs",
+		TextIndexes: []TextIndexDefinition{{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Hold BulkIngest active while accumulating text_v2 debt above policy thresholds.
+	endBulk := backend.BeginBulkIngest()
+	const bulkN = 300
+	ids := make([][]byte, bulkN)
+	docs := make([][]byte, bulkN)
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("bulk-%03d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"body":"alpha token%03d common"}`, i))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		endBulk()
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("InsertBatch bulk: %v", err)
+	}
+	if _, err := col.DeleteBatch(ids[:50]); err != nil {
+		endBulk()
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("DeleteBatch bulk: %v", err)
+	}
+
+	waitForBGStorageStat(t, 5*time.Second, backend.Stats, "bulk ingest skip while active", func(st map[string]string) bool {
+		return bgStorageStatUint64(t, st, "treedb.bg_storage_compact.bulk_ingest_skips_total") >= 1
+	})
+	duringBulk, err := col.TextIndexStatus("lexical")
+	if err != nil {
+		endBulk()
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("TextIndexStatus during bulk: %v", err)
+	}
+	if duringBulk.DeletedDocuments == 0 {
+		endBulk()
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("expected text_v2 maintenance to defer during BulkIngest, got %+v", duringBulk)
+	}
+
+	// Release BulkIngest and verify autonomous maintenance converges automatically.
+	endBulk()
+	deadline := time.Now().Add(10 * time.Second)
+	var afterBulk TextIndexStatus
+	for time.Now().Before(deadline) {
+		st, stErr := col.TextIndexStatus("lexical")
+		if stErr != nil {
+			_ = mgr.Close()
+			_ = cleanup()
+			t.Fatalf("TextIndexStatus after bulk: %v", stErr)
+		}
+		afterBulk = st
+		if st.DeletedDocuments == 0 && st.MicroPostingBlocks == 0 && st.DeltaPostingBlocks == 0 && st.StalePostings == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if afterBulk.DeletedDocuments != 0 || afterBulk.MicroPostingBlocks != 0 || afterBulk.DeltaPostingBlocks != 0 || afterBulk.StalePostings != 0 {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("expected auto text_v2 maintenance after EndBulkIngest, got %+v", afterBulk)
+	}
+
+	// Concurrent writes, reads, and Close() while bgStorageMaintainWorker ticks
+	// aggressively under -race.
+	var stopWorkers atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stopWorkers.Load() && i < 80; i++ {
+			id := []byte(fmt.Sprintf("race-%03d", i))
+			doc := []byte(fmt.Sprintf(`{"body":"concurrent alpha race%03d"}`, i))
+			_, _ = col.Insert(id, doc)
+			if i%3 == 0 {
+				_ = col.Delete(id)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for !stopWorkers.Load() {
+			_, _ = col.SearchText(TextSearchOptions{
+				IndexName:          "lexical",
+				Query:              "alpha",
+				TopK:               32,
+				ResultMode:         TextSearchResultModeScoreOnly,
+				CandidateLimit:     64,
+				MaxPostingsScanned: 512,
+			})
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+	stopWorkers.Store(true)
+	wg.Wait()
+
+	if err := mgr.Close(); err != nil {
+		_ = cleanup()
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+}
+
+func TestBgStorageMaintain_DeltaGatedVectorIndexAutoRefresh(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: 25 * time.Millisecond,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	const deltaThreshold = 16
+	meta := &CollectionMeta{
+		Name: "vec_auto",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Columns: []ColumnStoreColumn{
+					{
+						Name:       "embedding",
+						Path:       "embedding",
+						ValueType:  ColumnStoreValueFloat32Vector,
+						VectorDims: 16,
+						Owner:      TypedStorageOwnerColumnPart,
+					},
+				},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:                  "embedding_graph",
+				Field:                 "embedding",
+				Metric:                VectorMetricCosine,
+				Dimensions:            16,
+				M:                     8,
+				EfConstruction:        32,
+				EfSearch:              32,
+				Strategy:              VectorIndexStrategyColumnGraph,
+				OnlineDeltaMaxVectors: deltaThreshold,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	makeDocs := func(start, count int) ([][]byte, [][]byte) {
+		ids := make([][]byte, count)
+		docs := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			idx := start + i
+			ids[i] = []byte(fmt.Sprintf("v-%04d", idx))
+			raw, err := json.Marshal(map[string]any{
+				"embedding": makeDeterministicUnitVec16(idx + 1),
+				"seq":       idx,
+			})
+			if err != nil {
+				t.Fatalf("marshal vec doc %d: %v", idx, err)
+			}
+			docs[i] = raw
+		}
+		return ids, docs
+	}
+
+	// Phase 1: Unbuilt vector index must NEVER be cold-built by background
+	// maintenance even when document count exceeds OnlineDeltaMaxVectors.
+	initIDs, initDocs := makeDocs(0, 24)
+	if _, err := col.InsertBatch(initIDs, initDocs); err != nil {
+		t.Fatalf("InsertBatch initial: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint initial: %v", err)
+	}
+	planUnbuilt, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks unbuilt: %v", err)
+	}
+	if planUnbuilt.StructuralDebt {
+		t.Fatalf("expected unbuilt vector index not to trigger StructuralDebt, got %+v", planUnbuilt)
+	}
+	unbuiltStatus, err := col.VectorIndexStatus("embedding_graph")
+	if err != nil {
+		t.Fatalf("VectorIndexStatus unbuilt: %v", err)
+	}
+	if unbuiltStatus.Loaded || unbuiltStatus.BaseGraphGeneration != 0 {
+		t.Fatalf("expected unbuilt vector index to remain unbuilt, got %+v", unbuiltStatus)
+	}
+
+	// Phase 2: Build vector index once, then insert below-threshold rows (4 < 16).
+	// Verify StructuralDebt remains false and no spurious rebuild occurs.
+	builtStatus, err := col.RebuildVectorIndex("embedding_graph")
+	if err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	if !builtStatus.Loaded || builtStatus.BaseGraphGeneration == 0 {
+		t.Fatalf("expected loaded built vector index, got %+v", builtStatus)
+	}
+	smallIDs, smallDocs := makeDocs(24, 4)
+	if _, err := col.InsertBatch(smallIDs, smallDocs); err != nil {
+		t.Fatalf("InsertBatch small delta: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint small delta: %v", err)
+	}
+	planSmall, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks small delta: %v", err)
+	}
+	if planSmall.StructuralDebt {
+		tsDebug, tsErr := col.planTypedStorageCompaction(context.Background())
+		dueDebug, typedScalarDebug, vecErr := col.vectorIndexesMeetingMaintenancePolicy(context.Background())
+		t.Fatalf("expected below-threshold vector delta (4 < %d) to report StructuralDebt=false, got %+v (ts=%+v tsErr=%v dueVecs=%v isTypedScalar=%v vecErr=%v)", deltaThreshold, planSmall, tsDebug, tsErr, dueDebug, typedScalarDebug, vecErr)
+	}
+
+	// Phase 3: Insert 20 more rows in a single insert-only batch (total +24 >= 16,
+	// liveParts=3 <= DefaultTypedStorageCompactPartThreshold=16, mutationParts=0).
+	// Autonomous bgStorageMaintainWorker must detect the delta debt and refresh
+	// the column_graph vector index automatically.
+	bigIDs, bigDocs := makeDocs(28, 20)
+	if _, err := col.InsertBatch(bigIDs, bigDocs); err != nil {
+		t.Fatalf("InsertBatch big delta: %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	var refreshed VectorIndexStatus
+	for time.Now().Before(deadline) {
+		st, stErr := col.VectorIndexStatus("embedding_graph")
+		if stErr != nil {
+			t.Fatalf("VectorIndexStatus poll: %v", stErr)
+		}
+		refreshed = st
+		if st.Loaded && !st.RebuildNeeded && st.BaseGraphGeneration > builtStatus.BaseGraphGeneration && st.Stats.Nodes == 48 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !refreshed.Loaded || refreshed.RebuildNeeded || refreshed.BaseGraphGeneration <= builtStatus.BaseGraphGeneration || refreshed.Stats.Nodes != 48 {
+		t.Fatalf("expected autonomous bgStorageMaintainWorker to refresh stale vector index; before=%+v after=%+v bg_stats=%v", builtStatus, refreshed, backend.Stats())
+	}
+
+	// Verify settled clean state and zero backoff after vector refresh.
+	planAfter, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks after vector refresh: %v", err)
+	}
+	if planAfter.StructuralDebt {
+		t.Fatalf("expected refreshed vector index to report StructuralDebt=false, got %+v", planAfter)
+	}
+	time.Sleep(100 * time.Millisecond)
+	stAfter := backend.Stats()
+	if got := bgStorageStatUint64(t, stAfter, "treedb.bg_storage_compact.no_progress_streak"); got != 0 {
+		t.Fatalf("expected no_progress_streak=0 after vector refresh, got %d (stats=%v)", got, stAfter)
 	}
 }

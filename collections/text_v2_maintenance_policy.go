@@ -530,6 +530,31 @@ func textIndexMaintenanceDebtFrom(storage TextIndexStorageStats, rewrite TextInd
 	}
 }
 
+func textV2StatusMeetsMaintenancePolicy(policy TextIndexMaintenancePolicy, status textV2IndexStatusValue) bool {
+	policy = normalizeTextIndexMaintenancePolicy(policy)
+	if status.DeletedDocuments == 0 && status.MicroPostingBlocks == 0 && status.DeltaPostingBlocks == 0 && status.StalePostings == 0 {
+		return false
+	}
+	deletedRatio := textIndexMaintenanceRatioPPM(status.DeletedDocuments, status.LiveDocuments+status.DeletedDocuments)
+	totalBlocks, ok := status.totalPostingBlocks()
+	if !ok {
+		totalBlocks = math.MaxUint64
+	}
+	debt := TextIndexMaintenanceDebt{
+		Documents:               status.LiveDocuments,
+		LiveDocuments:           status.LiveDocuments,
+		DeletedDocuments:        status.DeletedDocuments,
+		DeletedDocumentRatioPPM: deletedRatio,
+		PostingBlocks:           totalBlocks,
+		SealedPostingBlocks:     status.SealedPostingBlocks,
+		MicroPostingBlocks:      status.MicroPostingBlocks,
+		DeltaPostingBlocks:      status.DeltaPostingBlocks,
+		StalePostings:           status.StalePostings,
+	}
+	triggered, _ := textIndexMaintenanceShouldTrigger(policy, debt, false)
+	return triggered
+}
+
 func textIndexMaintenanceShouldTrigger(policy TextIndexMaintenancePolicy, debt TextIndexMaintenanceDebt, force bool) (bool, string) {
 	if force {
 		return true, TextIndexMaintenanceTriggerReasonForce

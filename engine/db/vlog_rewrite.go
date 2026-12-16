@@ -4130,7 +4130,7 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 	systemOpts := systemRootOrderedPublishOptions(db)
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, systemOpts.outerLeavesInValueLog)
 	if trackValueLogRefDelta {
-		shared, err := rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, systemRoot, false, true, nil)
+		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, systemRoot, false, true, nil)
 		if err != nil {
 			return err
 		}
@@ -4272,7 +4272,7 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, rootOpts.outerLeavesInValueLog)
 	if trackValueLogRefDelta {
-		shared, err := rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, collectionRoot, false, false, target.descriptorAliases)
+		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, userRoot, systemRoot, collectionRoot, false, false, target.descriptorAliases)
 		if err != nil {
 			return err
 		}
@@ -4369,6 +4369,9 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}
 	vlogRefDelta = nil
 	db.finalizeCommitPostWork(post)
+	if trackValueLogRefDelta {
+		db.advanceCollectionDescriptorAliasIndex(idx.id, systemRoot, newSystemRoot, collectionRoot, newCollectionRoot, target.descriptorAliases)
+	}
 	target.rootID = newCollectionRoot
 	target.inspectedRootID = newCollectionRoot
 	target.systemRoot = newSystemRoot
@@ -4442,12 +4445,125 @@ func recordRewriteAppliedRawLeafPositives(z *zipper.Zipper, res *zipper.ApplyRes
 	return err
 }
 
+type collectionDescriptorAliasIndex struct {
+	indexID       uint64
+	systemRoot    uint64
+	keysByRoot    map[uint64][][]byte
+	multiRootKeys map[string]struct{}
+}
+
+var valueLogRewriteAliasIndexBuildHook struct {
+	mu sync.Mutex
+	fn func(systemRoot uint64)
+}
+
+func registerValueLogRewriteAliasIndexBuildHook(hook func(systemRoot uint64)) func() {
+	valueLogRewriteAliasIndexBuildHook.mu.Lock()
+	prev := valueLogRewriteAliasIndexBuildHook.fn
+	valueLogRewriteAliasIndexBuildHook.fn = hook
+	valueLogRewriteAliasIndexBuildHook.mu.Unlock()
+	return func() {
+		valueLogRewriteAliasIndexBuildHook.mu.Lock()
+		valueLogRewriteAliasIndexBuildHook.fn = prev
+		valueLogRewriteAliasIndexBuildHook.mu.Unlock()
+	}
+}
+
+func runValueLogRewriteAliasIndexBuildHook(systemRoot uint64) {
+	valueLogRewriteAliasIndexBuildHook.mu.Lock()
+	hook := valueLogRewriteAliasIndexBuildHook.fn
+	valueLogRewriteAliasIndexBuildHook.mu.Unlock()
+	if hook != nil {
+		hook(systemRoot)
+	}
+}
+
+func buildCollectionDescriptorAliasIndex(indexID, systemRoot uint64, descriptors []vacuumCollectionRootDescriptor) *collectionDescriptorAliasIndex {
+	keysByRoot := make(map[uint64][][]byte, len(descriptors))
+	keyCounts := make(map[string]int, len(descriptors))
+	for _, descriptor := range descriptors {
+		if descriptor.rootID == 0 {
+			continue
+		}
+		keyCopy := append([]byte(nil), descriptor.key...)
+		keysByRoot[descriptor.rootID] = append(keysByRoot[descriptor.rootID], keyCopy)
+		keyCounts[string(keyCopy)]++
+	}
+	var multiRootKeys map[string]struct{}
+	for k, n := range keyCounts {
+		if n > 1 {
+			if multiRootKeys == nil {
+				multiRootKeys = make(map[string]struct{})
+			}
+			multiRootKeys[k] = struct{}{}
+		}
+	}
+	return &collectionDescriptorAliasIndex{
+		indexID:       indexID,
+		systemRoot:    systemRoot,
+		keysByRoot:    keysByRoot,
+		multiRootKeys: multiRootKeys,
+	}
+}
+
+func (db *DB) loadOrBuildCollectionDescriptorAliasIndex(idx *indexGen, state *DBState, systemRoot uint64) (*collectionDescriptorAliasIndex, error) {
+	if db == nil || idx == nil || idx.pager == nil || state == nil || systemRoot == 0 {
+		return nil, nil
+	}
+	db.rewritePlanLiveBytesMu.RLock()
+	cached := db.rewriteDescriptorAliasCache
+	db.rewritePlanLiveBytesMu.RUnlock()
+	if cached != nil && cached.indexID == idx.id && cached.systemRoot == systemRoot {
+		return cached, nil
+	}
+	runValueLogRewriteAliasIndexBuildHook(systemRoot)
+	descriptors, err := vacuumCollectCollectionRootDescriptors(idx.pager, newValueReader(state.ValueLogSet), systemRoot)
+	if err != nil {
+		return nil, err
+	}
+	built := buildCollectionDescriptorAliasIndex(idx.id, systemRoot, descriptors)
+	db.rewritePlanLiveBytesMu.Lock()
+	db.rewriteDescriptorAliasCache = built
+	db.rewritePlanLiveBytesMu.Unlock()
+	return built, nil
+}
+
+func (db *DB) advanceCollectionDescriptorAliasIndex(indexID, oldSystemRoot, newSystemRoot, oldRoot, newRoot uint64, movedAliases [][]byte) {
+	if db == nil || oldSystemRoot == 0 || newSystemRoot == 0 || oldRoot == 0 || newRoot == 0 || oldRoot == newRoot {
+		return
+	}
+	db.rewritePlanLiveBytesMu.Lock()
+	defer db.rewritePlanLiveBytesMu.Unlock()
+	cached := db.rewriteDescriptorAliasCache
+	if cached == nil || cached.indexID != indexID || cached.systemRoot != oldSystemRoot {
+		return
+	}
+	nextKeysByRoot := make(map[uint64][][]byte, len(cached.keysByRoot))
+	for rootID, keys := range cached.keysByRoot {
+		if rootID == oldRoot {
+			continue
+		}
+		nextKeysByRoot[rootID] = keys
+	}
+	moved := make([][]byte, 0, len(movedAliases))
+	for _, alias := range movedAliases {
+		moved = append(moved, append([]byte(nil), alias...))
+	}
+	nextKeysByRoot[newRoot] = append(nextKeysByRoot[newRoot], moved...)
+	db.rewriteDescriptorAliasCache = &collectionDescriptorAliasIndex{
+		indexID:       indexID,
+		systemRoot:    newSystemRoot,
+		keysByRoot:    nextKeysByRoot,
+		multiRootKeys: cached.multiRootKeys,
+	}
+}
+
 // rewriteRootSharedWithOtherMaintenanceRoot reports whether targetRoot is
 // aliased by another maintenance root that will NOT move atomically with this
-// rewrite commit. maintenanceReachabilityRoots deduplicates roots by ID, so
-// splitting an aliased root leaves the original root reachable under another
-// alias and would make decrementing oldPtr in vlogRefDelta undercount.
-func rewriteRootSharedWithOtherMaintenanceRoot(idx *indexGen, state *DBState, userRoot, systemRoot, targetRoot uint64, isUserRoot, isSystemRoot bool, coveredAliases [][]byte) (bool, error) {
+// rewrite commit, or whether any covered collection descriptor is a multi-root
+// overlay descriptor whose replacement with a single root ID would drop other
+// roots. In either case, incremental vlogRefDelta tracking must fail closed.
+func (db *DB) rewriteRootSharedWithOtherMaintenanceRoot(idx *indexGen, state *DBState, userRoot, systemRoot, targetRoot uint64, isUserRoot, isSystemRoot bool, coveredAliases [][]byte) (bool, error) {
 	if targetRoot == 0 {
 		return false, nil
 	}
@@ -4463,20 +4579,29 @@ func rewriteRootSharedWithOtherMaintenanceRoot(idx *indexGen, state *DBState, us
 	if systemRoot == 0 || idx == nil || idx.pager == nil || state == nil {
 		return false, nil
 	}
-	descriptors, err := vacuumCollectCollectionRootDescriptors(idx.pager, newValueReader(state.ValueLogSet), systemRoot)
+	aliasIdx, err := db.loadOrBuildCollectionDescriptorAliasIndex(idx, state, systemRoot)
 	if err != nil {
 		return false, err
 	}
-	for _, descriptor := range descriptors {
-		if descriptor.rootID != targetRoot {
-			continue
+	if aliasIdx == nil {
+		return false, nil
+	}
+	rootKeys := aliasIdx.keysByRoot[targetRoot]
+	if isUserRoot || isSystemRoot {
+		return len(rootKeys) > 0, nil
+	}
+	for _, alias := range coveredAliases {
+		if _, multi := aliasIdx.multiRootKeys[string(alias)]; multi {
+			return true, nil
 		}
-		if isUserRoot || isSystemRoot {
+	}
+	for _, key := range rootKeys {
+		if _, multi := aliasIdx.multiRootKeys[string(key)]; multi {
 			return true, nil
 		}
 		covered := false
 		for _, alias := range coveredAliases {
-			if bytes.Equal(alias, descriptor.key) {
+			if bytes.Equal(alias, key) {
 				covered = true
 				break
 			}
@@ -4635,7 +4760,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, db.indexOuterLeavesInValueLog)
 	if trackValueLogRefDelta {
-		shared, err := rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, baseSysRoot, rootID, true, false, nil)
+		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, baseSysRoot, rootID, true, false, nil)
 		if err != nil {
 			return false, err
 		}
@@ -4826,7 +4951,7 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, db.indexOuterLeavesInValueLog)
 	if trackValueLogRefDelta {
-		shared, err := rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, sysRoot, rootID, true, false, nil)
+		shared, err := db.rewriteRootSharedWithOtherMaintenanceRoot(idx, state, rootID, sysRoot, rootID, true, false, nil)
 		if err != nil {
 			return err
 		}

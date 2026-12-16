@@ -460,8 +460,9 @@ type DB struct {
 	leafGenerationDeferredRecordLengthFileIDs map[uint32]struct{}
 	leafGenerationStateVersion                uint64
 
-	rewritePlanLiveBytesMu    sync.RWMutex
-	rewritePlanLiveBytesCache valueLogRewriteLiveBytesCache
+	rewritePlanLiveBytesMu      sync.RWMutex
+	rewritePlanLiveBytesCache   valueLogRewriteLiveBytesCache
+	rewriteDescriptorAliasCache *collectionDescriptorAliasIndex
 
 	// Stage-5 publish watermark metrics (backend commit publish path).
 	publishWatermarkWaitTotalNs    atomic.Uint64

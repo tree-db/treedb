@@ -378,3 +378,151 @@ func TestValueLogRewriteOnline_AliasedUserAndCollectionRootFallsBackCleanly(t *t
 		t.Fatalf("collection root value mismatch after aliased rewrite")
 	}
 }
+
+func TestValueLogRewriteOnline_MultiRootOverlayDescriptorFailsClosedAndMatchesFullScan(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	defer func() { _ = leafLog.Close() }()
+	d.SetLeafPageLog(leafLog)
+
+	valA := bytes.Repeat([]byte("overlay-root-a|"), 64)
+	valB := bytes.Repeat([]byte("overlay-root-b|"), 64)
+	ptrA := appendPointersInNewSegment(t, dir, 0, 1, 90_000, 1, func(int) []byte { return valA })[0]
+	ptrB := appendPointersInNewSegment(t, dir, 0, 2, 91_000, 1, func(int) []byte { return valB })[0]
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	// Publish a single multi-root overlay descriptor referencing both rootA and rootB.
+	_, rootIDs, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{
+		{
+			BaseRoot:      0,
+			Iter:          mustFrozenSystemPointerMemtable(t, "doc/a", ptrA).NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStorageValueLogLeaves,
+		},
+		{
+			BaseRoot:      0,
+			Iter:          mustFrozenSystemPointerMemtable(t, "doc/b", ptrB).NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStorageValueLogLeaves,
+		},
+	}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		overlayVal := encodeCollectionRootDescriptorRootIDs(rootIDs)
+		return mustFrozenRawMemtable(t, vacuumCollectionRootOverlayDescriptorPrefix+"users/primary", string(overlayVal)).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("publish overlay roots: %v", err)
+	}
+	if len(rootIDs) != 2 {
+		t.Fatalf("expected 2 overlay roots, got %v", rootIDs)
+	}
+
+	if _, err := d.referencedValueLogSegments(context.Background()); err != nil {
+		t.Fatalf("warm referencedValueLogSegments: %v", err)
+	}
+
+	if _, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs: []uint32{ptrA.FileID},
+		BatchSize:     1,
+	}); err != nil {
+		t.Fatalf("ValueLogRewriteOnline(overlay): %v", err)
+	}
+
+	trackerRefs, err := d.referencedValueLogSegments(context.Background())
+	if err != nil {
+		t.Fatalf("referencedValueLogSegments(after): %v", err)
+	}
+	scanCounts, _, err := d.scanValueLogRefCounts(context.Background())
+	if err != nil {
+		t.Fatalf("scanValueLogRefCounts: %v", err)
+	}
+	scanRefs := make(map[uint32]struct{}, len(scanCounts))
+	for id, c := range scanCounts {
+		if c > 0 {
+			scanRefs[id] = struct{}{}
+		}
+	}
+	if !reflect.DeepEqual(trackerRefs, scanRefs) {
+		t.Fatalf("overlay rewrite tracker refs %v != full scan refs %v", trackerRefs, scanRefs)
+	}
+}
+
+func TestValueLogRewriteOnline_CachesDescriptorAliasIndexAcrossBatches(t *testing.T) {
+	d, _ := openLeafGenerationGCTestDB(t)
+	dir := d.Dir()
+
+	const liveKeys = 12
+	ptrs := appendPointersInNewSegment(t, dir, 0, 1, 95_000, 36, func(i int) []byte {
+		return bytes.Repeat([]byte(fmt.Sprintf("alias-cache-val-%02d|", i)), 64)
+	})
+	_ = appendPointersInNewSegment(t, dir, 0, 2, 96_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("active-alias-seg|"), 64)
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	ptrMT := memtable.NewAppendOnlyWithEntryCapacity(liveKeys)
+	for i := 0; i < liveKeys; i++ {
+		ptrMT.SetEntry([]byte(fmt.Sprintf("doc/%02d", i)), nil, ptrs[i], node.FlagPointer)
+	}
+	ptrMT.Freeze()
+
+	inputs := make([]OrderedRootPublishInput, 0, 12)
+	inputs = append(inputs, OrderedRootPublishInput{
+		BaseRoot:      0,
+		Iter:          ptrMT.NewIterator(nil, nil),
+		StoragePolicy: OrderedRootStorageValueLogLeaves,
+	})
+	for i := 1; i < 12; i++ {
+		inputs = append(inputs, OrderedRootPublishInput{
+			BaseRoot:      0,
+			Iter:          mustFrozenRawMemtable(t, fmt.Sprintf("k/%d", i), "inline").NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStorageValueLogLeaves,
+		})
+	}
+	_, _, err := d.PublishOrderedRootGroupWithSystemBuilder(inputs, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		kv := make([]any, 0, len(rootIDs)*2)
+		for i, id := range rootIDs {
+			kv = append(kv, fmt.Sprintf("collections/root/c%02d/primary", i), encodeMaintenanceRootID(id))
+		}
+		return mustFrozenRawMemtable(t, kv...).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("publish 12 collection roots: %v", err)
+	}
+
+	if _, err := d.referencedValueLogSegments(context.Background()); err != nil {
+		t.Fatalf("warm referencedValueLogSegments: %v", err)
+	}
+
+	var aliasBuilds atomic.Uint64
+	unreg := registerValueLogRewriteAliasIndexBuildHook(func(uint64) {
+		aliasBuilds.Add(1)
+	})
+	defer unreg()
+
+	// Rewrite 12 keys in 6 separate batches (BatchSize=2). The alias index must
+	// be built once on batch 1 and advanced in-memory across batches 2..6.
+	stats, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs: []uint32{ptrs[0].FileID},
+		BatchSize:     2,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied != liveKeys {
+		t.Fatalf("RecordsCopied=%d want %d", stats.RecordsCopied, liveKeys)
+	}
+	if got := aliasBuilds.Load(); got != 1 {
+		t.Fatalf("collection descriptor alias index rebuilt %d times across 6 batches, want 1", got)
+	}
+}

@@ -40,6 +40,7 @@ import (
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
+	"treedb.dev/internal/zipper"
 )
 
 const defaultValueLogRewriteSegmentBytes = 128 << 20
@@ -4128,9 +4129,16 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 
 	systemOpts := systemRootOrderedPublishOptions(db)
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, systemOpts.outerLeavesInValueLog)
-	newSystemRoot, retired, metrics, touched, vlogRefDelta, changed, err := db.applyRewriteSwapsToRootLocked(idx, state, systemRoot, systemOpts, swaps, trackValueLogRefDelta)
-	if err != nil || !changed {
+	tracker := newAllocTracker(idx.allocator)
+	newSystemRoot, retired, metrics, touched, vlogRefDelta, changed, err := db.applyRewriteSwapsToRootLocked(idx, state, systemRoot, systemOpts, tracker, swaps, trackValueLogRefDelta)
+	if err != nil {
+		if freeErr := tracker.FreeAll(); freeErr != nil {
+			return errors.Join(err, freeErr)
+		}
 		return err
+	}
+	if !changed {
+		return nil
 	}
 	defer func() {
 		if vlogRefDelta != nil {
@@ -4138,6 +4146,9 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 		}
 	}()
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, systemOpts.outerLeavesInValueLog || db.indexOuterLeavesInValueLog); err != nil {
+		if freeErr := tracker.FreeAll(); freeErr != nil {
+			return errors.Join(err, freeErr)
+		}
 		return err
 	}
 	post, err := db.finalizeCommitReleasingRootSerialization(
@@ -4251,9 +4262,19 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 		return err
 	}
 	trackValueLogRefDelta := db.canTrackRewriteValueLogRefDelta(baseSeq, rootOpts.outerLeavesInValueLog)
-	newCollectionRoot, retired, metrics, touched, vlogRefDelta, changed, err := db.applyRewriteSwapsToRootLocked(idx, state, collectionRoot, rootOpts, swaps, trackValueLogRefDelta)
-	if err != nil || !changed {
+	tracker := newAllocTracker(idx.allocator)
+	freeTrackedOnErr := func(err error) error {
+		if freeErr := tracker.FreeAll(); freeErr != nil {
+			return errors.Join(err, freeErr)
+		}
 		return err
+	}
+	newCollectionRoot, retired, metrics, touched, vlogRefDelta, changed, err := db.applyRewriteSwapsToRootLocked(idx, state, collectionRoot, rootOpts, tracker, swaps, trackValueLogRefDelta)
+	if err != nil {
+		return freeTrackedOnErr(err)
+	}
+	if !changed {
+		return nil
 	}
 	defer func() {
 		if vlogRefDelta != nil {
@@ -4262,7 +4283,7 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}()
 	if newCollectionRoot == collectionRoot {
 		if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, rootOpts.outerLeavesInValueLog || db.indexOuterLeavesInValueLog); err != nil {
-			return err
+			return freeTrackedOnErr(err)
 		}
 		post, err := db.finalizeCommitReleasingRootSerialization(
 			userRoot, systemRoot, retired, sync, metrics, touched,
@@ -4288,7 +4309,7 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 
 	if vlogRefDelta != nil && systemRoot != 0 {
 		if err := subtractReplacedSystemDescriptorPointers(idx, state, systemRoot, target.descriptorAliases, vlogRefDelta); err != nil {
-			return err
+			return freeTrackedOnErr(err)
 		}
 	}
 
@@ -4300,16 +4321,16 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	systemDelta.Freeze()
 	systemIter := systemDelta.NewIterator(nil, nil)
 	systemOpts := systemRootOrderedPublishOptions(db)
-	newSystemRoot, systemRetired, systemMetrics, systemTouched, err := db.publishOrderedRootDeltaIterator(systemRoot, systemIter, systemOpts)
+	newSystemRoot, systemRetired, systemMetrics, systemTouched, _, err := db.publishOrderedRootDeltaIteratorWithValueLogRefsAndAllocator(systemRoot, systemIter, systemOpts, 0, false, false, tracker)
 	if err != nil {
-		return err
+		return freeTrackedOnErr(err)
 	}
 	touched = append(touched, systemTouched...)
 	retired = append(retired, systemRetired...)
 	mergeOrderedRootPublishMetrics(&metrics, systemMetrics)
 	forceValueLogRefresh := rootOpts.outerLeavesInValueLog || systemOpts.outerLeavesInValueLog
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, forceValueLogRefresh || db.indexOuterLeavesInValueLog); err != nil {
-		return err
+		return freeTrackedOnErr(err)
 	}
 	post, err := db.finalizeCommitReleasingRootSerialization(
 		userRoot, newSystemRoot, retired, sync, metrics, touched,
@@ -4337,10 +4358,13 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	return nil
 }
 
-func (db *DB) applyRewriteSwapsToRootLocked(idx *indexGen, state *DBState, rootID uint64, opts orderedRootPublishOptions, swaps []rewriteSwap, trackValueLogRefDelta bool) (uint64, []uint64, adaptive.Metrics, []uint32, *valueLogRefDelta, bool, error) {
+func (db *DB) applyRewriteSwapsToRootLocked(idx *indexGen, state *DBState, rootID uint64, opts orderedRootPublishOptions, alloc zipper.PageAllocator, swaps []rewriteSwap, trackValueLogRefDelta bool) (uint64, []uint64, adaptive.Metrics, []uint32, *valueLogRefDelta, bool, error) {
 	var metrics adaptive.Metrics
 	if len(swaps) == 0 || rootID == 0 {
 		return rootID, nil, metrics, nil, nil, false, nil
+	}
+	if alloc == nil {
+		alloc = idx.allocator
 	}
 	tr := tree.New(idx.pager, newValueReader(state.ValueLogSet), rootID)
 	b := batch.Acquire(db.valueLogManager, db.InlineThreshold())
@@ -4356,7 +4380,7 @@ func (db *DB) applyRewriteSwapsToRootLocked(idx *indexGen, state *DBState, rootI
 	}
 	noteRewriteSwapTouchedSegments(b, swaps)
 	touched := append([]uint32(nil), b.TouchedValueLogSegments()...)
-	rootZipper, err := db.orderedRootRewriteZipperForOptionsWithAllocator(idx, opts, idx.allocator, state)
+	rootZipper, err := db.orderedRootRewriteZipperForOptionsWithAllocator(idx, opts, alloc, state)
 	if err != nil {
 		releaseValueLogRefDelta(vlogRefDelta)
 		return rootID, nil, metrics, nil, nil, false, err
@@ -4710,10 +4734,14 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 	noteRewriteSwapTouchedSegments(b, swaps)
 	touchedValueLogSegments := b.TouchedValueLogSegments()
 
-	z := idx.zipper.CloneWithAllocator(idx.allocator)
+	tracker := newAllocTracker(idx.allocator)
+	z := idx.zipper.CloneWithAllocator(tracker)
 	z.SetLeafPageReader(db.rewriteLeafPageReaderForState(state))
 	newRoot, retired, metrics, err := z.Apply(rootID, b)
 	if err != nil {
+		if freeErr := tracker.FreeAll(); freeErr != nil {
+			return errors.Join(err, freeErr)
+		}
 		return err
 	}
 	var vlogRefDelta *valueLogRefDelta
@@ -4726,6 +4754,9 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 		}
 	}()
 	if err := db.prepareRewriteOuterLeafDependencyReuse(vlogRefDelta, db.indexOuterLeavesInValueLog); err != nil {
+		if freeErr := tracker.FreeAll(); freeErr != nil {
+			return errors.Join(err, freeErr)
+		}
 		return err
 	}
 	post, err := db.finalizeCommitReleasingRootSerialization(

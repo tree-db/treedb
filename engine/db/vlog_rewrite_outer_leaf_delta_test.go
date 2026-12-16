@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync/atomic"
@@ -247,5 +248,68 @@ func TestValueLogRewriteOnline_MixedStoragePointerBackedDescriptorRetiresTracker
 	}
 	if !reflect.DeepEqual(trackerRefs, scanRefs) {
 		t.Fatalf("incremental tracker refs %v != full scan refs %v (stale pointer-backed descriptor ref leaked)", trackerRefs, scanRefs)
+	}
+}
+
+type failingCurrentSegmentsLeafPageLog struct {
+	LeafPageLog
+	err error
+}
+
+func (f *failingCurrentSegmentsLeafPageLog) CurrentLeafPageLogSegmentsSnapshot() ([]LeafPageLogSegment, error) {
+	return nil, f.err
+}
+
+func TestApplyRewriteSwapBatchSerialized_ReclaimsAllocatedPagesOnLeafLogError(t *testing.T) {
+	d, _ := openLeafGenerationGCTestDB(t)
+	dir := d.Dir()
+
+	ptrs := appendPointersInNewSegment(t, dir, 0, 1, 70_000, 2, func(i int) []byte {
+		return bytes.Repeat([]byte(fmt.Sprintf("reclaim-val-%d|", i)), 64)
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("k/0"), ptrs[0]); err != nil {
+		_ = b.Close()
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close batch: %v", err)
+	}
+	if _, err := d.referencedValueLogSegments(context.Background()); err != nil {
+		t.Fatalf("warm tracker: %v", err)
+	}
+
+	idx := d.idx.Load()
+	before := idx.allocator.Counters()
+
+	wantErr := errors.New("injected leaf-log current segments error")
+	origLeafLog := d.leafPageLog
+	d.leafPageLog = &failingCurrentSegmentsLeafPageLog{LeafPageLog: origLeafLog, err: wantErr}
+	defer func() { d.leafPageLog = origLeafLog }()
+
+	err := d.applyRewriteSwapBatchSerialized([]rewriteSwap{{
+		key:    []byte("k/0"),
+		oldPtr: ptrs[0],
+		newPtr: ptrs[1],
+	}}, false)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("applyRewriteSwapBatchSerialized err=%v want %v", err, wantErr)
+	}
+
+	after := idx.allocator.Counters()
+	allocDelta := after.AllocPages - before.AllocPages
+	freeDelta := after.FreePages - before.FreePages
+	if allocDelta == 0 {
+		t.Fatalf("expected serialized rewrite apply to allocate at least 1 replacement page before failing")
+	}
+	if freeDelta < allocDelta {
+		t.Fatalf("leaked unpublished replacement pages on leaf-log error: allocDelta=%d freeDelta=%d", allocDelta, freeDelta)
 	}
 }

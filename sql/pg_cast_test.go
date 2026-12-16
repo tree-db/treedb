@@ -67,6 +67,23 @@ func TestPGArrayToString(t *testing.T) {
 	}
 }
 
+func TestPGArrayToStringGroupedCast(t *testing.T) {
+	db := openPGArrayTestDB(t)
+	for _, statement := range []string{
+		`CREATE TABLE array_groups (id INT PRIMARY KEY, vals TEXT)`,
+		`INSERT INTO array_groups VALUES (1, '{1,2}'), (2, '{1,2}')`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got string
+	err := db.QueryRow(`SELECT array_to_string(vals::int[], ',') FROM array_groups GROUP BY vals::int[]`).Scan(&got)
+	if err != nil || got != "1,2" {
+		t.Fatalf("array_to_string over grouped cast = %q, %v; want 1,2", got, err)
+	}
+}
+
 func TestPGArrayToStringAfterReopen(t *testing.T) {
 	dir := t.TempDir()
 	open := func() *stdsql.DB {

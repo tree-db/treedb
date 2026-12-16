@@ -5888,7 +5888,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		return query.Call("CASE", args...), nil
 	case *FuncExpr:
 		if n.Name == "ARRAY_TO_STRING" {
-			return lowerArrayToString(n, func(e Expr) (*query.Expr, error) {
+			return lowerArrayToString(n, false, func(e Expr) (*query.Expr, error) {
 				return lowerExprForMem(e, tbl, params)
 			})
 		}

@@ -1450,7 +1450,11 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		return c.registerVectorSearch(fn)
 
 	case "ARRAY_TO_STRING":
-		return lowerArrayToString(fn, func(e Expr) (*query.Expr, error) {
+		var groupKey bool
+		if len(fn.Args) > 0 && inPostGroup && len(groupKeyNames) > 0 {
+			_, groupKey = groupKeyNames[c.canonicalKey(fn.Args[0])]
+		}
+		return lowerArrayToString(fn, groupKey, func(e Expr) (*query.Expr, error) {
 			return c.lowerExprWithGroup(e, inPostGroup, groupKeyNames)
 		})
 
@@ -1558,10 +1562,10 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 	}
 }
 
-func lowerArrayToString(fn *FuncExpr, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
 	args := make([]*query.Expr, len(fn.Args))
 	start := 0
-	if len(args) != 0 {
+	if len(args) != 0 && !firstArgIsGroupKey {
 		if cast, ok := fn.Args[0].(*CastExpr); ok {
 			if target, err := normalizeCastTargetType(cast.TargetType); err == nil && strings.HasSuffix(target, "[]") {
 				input, err := lower(cast.Expr)

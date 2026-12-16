@@ -14,9 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (
@@ -996,6 +996,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 				cols[i] = collections.RowColumnDef{
 					Name:             col.Name,
 					Type:             mappedCols[i].rowType,
+					DeclaredType:     declaredRowColumnType(col.TypeName),
 					Nullable:         col.Nullable,
 					PrimaryKey:       col.PrimaryKey,
 					AutoIncrement:    col.AutoIncrement,
@@ -1615,6 +1616,8 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			}
 			if rc.ArrayElementType != "" {
 				typeName = rc.ArrayElementType + "[]"
+			} else if rc.DeclaredType != "" {
+				typeName = rc.DeclaredType
 			}
 			var genExpr string
 			if lc.IncludeGenerated && rc.GeneratedExpr != "" {
@@ -1758,6 +1761,24 @@ func rebindCheckExprSQL(exprSQL, srcTable string) string {
 	}
 	sb.WriteString(exprSQL[last:])
 	return sb.String()
+}
+
+// declaredRowColumnType stores the SQL spelling only when the physical
+// row type cannot recover the Postgres input type and output descriptor.
+func declaredRowColumnType(typeName string) string {
+	switch t := strings.ToUpper(strings.TrimSpace(typeName)); t {
+	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
+		return "SMALLINT"
+	case "INTEGER", "INT", "INT4", "SERIAL", "SERIAL4":
+		return "INTEGER"
+	case "REAL", "FLOAT4":
+		return "REAL"
+	case "JSON":
+		return "JSON"
+	case "VARCHAR":
+		return "VARCHAR"
+	}
+	return ""
 }
 
 func rowColumnTypeToSQLType(t collections.RowColumnType) (string, error) {
@@ -4850,6 +4871,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	newCols[len(oldCols)] = collections.RowColumnDef{
 		Name:             colDef.Name,
 		Type:             mc.rowType,
+		DeclaredType:     declaredRowColumnType(colDef.TypeName),
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
@@ -5830,6 +5852,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if act.Using == nil && mc.rowType != c.def.Type && !alterCanImplicitCast(c.def.Type, mc.rowType) {
 				return fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", c.def.Name, act.TypeName)
 			}
+			c.def.DeclaredType = declaredRowColumnType(act.TypeName)
 			if mc.rowType != c.def.Type || act.Using != nil {
 				c.retyped = true
 				c.def.Type = mc.rowType

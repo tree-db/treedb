@@ -191,6 +191,7 @@ type parser struct {
 	maxParamIdx  int
 	usedParamQ   bool
 	usedParamN   bool
+	populateBase bool
 	// qualStarOK enables `qual.*` in parseIdentPath while parsing one SELECT
 	// list item; qualStar records the qualified-star IdentExpr it produced.
 	qualStarOK bool
@@ -885,7 +886,8 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 	case "GENERATE_SERIES":
 	case "UNNEST":
 		wantMin, wantMax = 1, maxUnnestArgsW7
-	case "PG_INPUT_ERROR_INFO":
+	case "PG_INPUT_ERROR_INFO", "JSON_POPULATE_RECORD", "JSONB_POPULATE_RECORD",
+		"JSON_POPULATE_RECORDSET", "JSONB_POPULATE_RECORDSET":
 		wantMin, wantMax = 2, 2
 	case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ":
 		wantMin, wantMax = 2, 4
@@ -907,7 +909,10 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 	var args []Expr
 	if p.cur.Kind != TokRParen {
 		for {
+			oldPopulateBase := p.populateBase
+			p.populateBase = len(args) == 0 && isPopulateRecordFunc(upper)
 			arg, err := p.parseExpr()
+			p.populateBase = oldPopulateBase
 			if err != nil {
 				return nil, err
 			}
@@ -2742,11 +2747,11 @@ func (p *parser) parsePostfixCastTail(expr Expr) (Expr, error) {
 		switch {
 		case p.cur.Kind == TokDoubleColon:
 			p.advance()
-			typeName, err := p.parseCastTypeName()
+			cast, err := p.parseCastTarget(expr)
 			if err != nil {
 				return nil, err
 			}
-			expr = &CastExpr{Expr: expr, TargetType: typeName}
+			expr = cast
 		case p.cur.Kind == TokLBracket:
 			p.advance()
 			idxExpr, err := p.parseExpr()
@@ -3446,17 +3451,28 @@ func (p *parser) parseCast() (Expr, error) {
 	if _, err := p.expect(TokAs); err != nil {
 		return nil, err
 	}
-	typeName, err := p.parseCastTypeName()
+	cast, err := p.parseCastTarget(expr)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := p.expect(TokRParen); err != nil {
 		return nil, err
 	}
-	return &CastExpr{
-		Expr:       expr,
-		TargetType: typeName,
-	}, nil
+	return cast, nil
+}
+
+func (p *parser) parseCastTarget(expr Expr) (*CastExpr, error) {
+	var relationName *string
+	cast := &CastExpr{Expr: expr}
+	if p.populateBase {
+		relationName = &cast.relationType
+	}
+	typeName, err := p.parseCastTypeNameWithRelation(relationName)
+	if err != nil {
+		return nil, err
+	}
+	cast.TargetType = typeName
+	return cast, nil
 }
 
 // isTypedLiteralTypeStart reports whether upper is a PostgreSQL SQL type
@@ -3656,16 +3672,33 @@ func decodeSQLStringToken(tok Token) (string, error) {
 // parenthesized modifiers (varchar(10), numeric(10, 2)), and optional array
 // suffixes ([]). It returns the normalized uppercase type name.
 func (p *parser) parseCastTypeName() (string, error) {
+	return p.parseCastTypeNameWithRelation(nil)
+}
+
+func (p *parser) parseCastTypeNameWithRelation(relationName *string) (string, error) {
+	quoted := p.cur.Kind == TokQuotedIdent
 	name, err := p.expectIdent()
 	if err != nil {
 		return "", err
 	}
+	if relationName != nil {
+		*relationName = populateTypeIdentifier(name, quoted)
+	}
 	// Allow optional schema prefix such as pg_catalog.int4 or myschema.my_enum.
 	if p.cur.Kind == TokDot {
 		p.advance()
+		secondQuoted := p.cur.Kind == TokQuotedIdent
 		second, err := p.expectIdent()
 		if err != nil {
 			return "", err
+		}
+		if relationName != nil {
+			part := populateTypeIdentifier(second, secondQuoted)
+			if *relationName == "public" {
+				*relationName = part
+			} else {
+				*relationName += "." + part
+			}
 		}
 		if strings.EqualFold(name, "pg_catalog") || strings.EqualFold(name, "public") {
 			name = second
@@ -3752,6 +3785,13 @@ func (p *parser) parseCastTypeName() (string, error) {
 	}
 
 	return upper, nil
+}
+
+func populateTypeIdentifier(name string, quoted bool) string {
+	if quoted {
+		return name
+	}
+	return strings.ToLower(name)
 }
 
 func (p *parser) parseCastTypeModifiers() (string, error) {

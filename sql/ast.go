@@ -649,6 +649,9 @@ func (*FuncExpr) exprNode() {}
 type CastExpr struct {
 	Expr       Expr
 	TargetType string // normalized uppercase
+
+	// relationType is the case-sensitive target spelling for a populate-record base.
+	relationType string
 }
 
 func (*CastExpr) exprNode() {}

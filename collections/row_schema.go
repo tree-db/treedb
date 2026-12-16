@@ -32,13 +32,15 @@ const (
 
 // RowColumnDef defines one column in a strict RowSchema.
 type RowColumnDef struct {
-	Name             string        `json:"name"`
-	Type             RowColumnType `json:"type"`
-	Nullable         bool          `json:"nullable,omitempty"`
-	PrimaryKey       bool          `json:"primary_key,omitempty"`
-	AutoIncrement    bool          `json:"auto_increment,omitempty"`
-	ArrayElementType string        `json:"array_element_type,omitempty"`
-	GeneratedExpr    string        `json:"generated_expr,omitempty"`
+	Name string        `json:"name"`
+	Type RowColumnType `json:"type"`
+	// DeclaredType preserves SQL types that share a row storage type.
+	DeclaredType     string `json:"declared_type,omitempty"`
+	Nullable         bool   `json:"nullable,omitempty"`
+	PrimaryKey       bool   `json:"primary_key,omitempty"`
+	AutoIncrement    bool   `json:"auto_increment,omitempty"`
+	ArrayElementType string `json:"array_element_type,omitempty"`
+	GeneratedExpr    string `json:"generated_expr,omitempty"`
 }
 
 // RowCheckConstraint declares a durable SQL CHECK (<expr>) constraint on a RowSchema.

@@ -133,6 +133,59 @@ func main() {
   reports `(committed N rows in earlier batches)` so clients can reconcile the
   accepted prefix.
 
+## Populating a row type from JSON
+
+Create a table with a declared row schema and use its name as the base
+type in the FROM or JOIN form of `json_populate_record`,
+`jsonb_populate_record`, `json_populate_recordset`, or
+`jsonb_populate_recordset`. The same SQL works through Embedded SQL.
+
+```sql
+CREATE TABLE item_shape (n INTEGER, value TEXT);
+
+SELECT r.n, r.value, r.ord
+FROM jsonb_populate_recordset(
+    ROW(0, 'base')::item_shape,
+    '[{"n":7},{"n":8,"value":null}]'
+) WITH ORDINALITY AS r(n, value, ord);
+```
+
+The result is `(7, 'base', 1)` followed by `(8, NULL, 2)`. Fields
+absent from the object inherit the base value. A `NULL::item_shape`
+base supplies SQL NULL for every absent field. Explicit JSON null
+overrides the base, extra keys are ignored, and table defaults do not
+participate. The single-record forms take an object and preserve the
+base when the input is SQL NULL. The recordset forms take an array of
+objects and return zero rows for SQL NULL or an empty array. Column names
+and order come from the declared row schema, and column aliases can
+rename the result.
+
+Use `LATERAL` in JOINs to reference preceding relation columns in the
+JSON input or in a typed `ROW(...)` base. Residual column references
+fail before JSON expansion. The first argument requires an explicit
+table row type cast. Scalar composite results and bare whole-row alias
+arguments are outside this implementation.
+
+Invalid container types return SQLSTATE `22023`. Invalid JSON and
+invalid field conversion report a PostgreSQL-style SQLSTATE such as
+`22P02` or `22003`. Unknown table row types return `42704`. Expansion
+charges each retained row against the query memory budget set by
+`sql.WithMaxMemoryBytes`, including when it is passed to pgwire via
+`Config.SQLOptions`. Failure returns an error without partial rows.
+
+The row schema catalog stores additional optional SQL type metadata
+where the row encoding alone would lose the declared type, such as
+`INTEGER`, `SMALLINT`, `REAL`, `VARCHAR` and `JSON`. Row data bytes are
+unchanged. Earlier schemas without this metadata use their canonical
+storage types, for example `BIGINT` for an integer stored as int64.
+
+Run the Embedded SQL and pgwire regression cases from the repository
+root with the parallelism assigned to the compute lease.
+
+```sh
+go test -p "${RECOMMENDED_GO_P}" ./sql ./protocol/pgwire -run 'TestPG(Wire)?PopulateRecord' -count=1
+```
+
 ## Fail-Closed Boundaries & Non-Goals
 
 - **No client authentication or transport encryption**: the server does not

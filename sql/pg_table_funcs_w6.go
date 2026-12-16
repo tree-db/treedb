@@ -37,7 +37,7 @@ func isPGTableFunc(name string) bool {
 		"JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
 		return true
 	}
-	return isW7JSONTableFunc(name)
+	return isW7JSONTableFunc(name) || isPopulateRecordFunc(name)
 }
 
 func isRecordTableFunc(name string) bool {
@@ -55,7 +55,7 @@ func isW6OrdinalityTableFunc(name string) bool {
 		"JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
 		return true
 	}
-	return isW7JSONTableFunc(name)
+	return isW7JSONTableFunc(name) || isPopulateRecordFunc(name)
 }
 
 // parseTableFuncAliasAndCols parses the optional [AS] alias [(col [type], ...)]
@@ -204,10 +204,10 @@ func (ec *extendedExecCtx) evalPGTableFuncW6(tf *TableFunc, alias string, colAli
 		rows, err := evalRegexpSplitToTable(args, tf.WithOrdinality, ec.budget)
 		return cols, rows, err
 	case "JSON_TO_RECORD", "JSONB_TO_RECORD":
-		rows, err := evalJSONToRecord(name, args[0], tf.ColumnDefs, tf.WithOrdinality, ec.budget)
+		rows, err := evalJSONToRecord(name, args[0], tf.ColumnDefs, nil, tf.WithOrdinality, ec.budget)
 		return cols, rows, err
 	case "JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
-		rows, err := evalJSONToRecordSet(name, args[0], tf.ColumnDefs, tf.WithOrdinality, ec.budget)
+		rows, err := evalJSONToRecordSet(name, args[0], tf.ColumnDefs, nil, tf.WithOrdinality, ec.budget)
 		return cols, rows, err
 	default:
 		return nil, nil, fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tf.Name)
@@ -616,9 +616,10 @@ func newJSONTableFuncDecoder(fn string, arg query.Value) (*json.Decoder, error) 
 	return dec, nil
 }
 
-func evalJSONToRecord(fn string, arg query.Value, colDefs []TableFuncColDef, withOrd bool, budget *memBudget) ([][]query.Value, error) {
+func evalJSONToRecord(fn string, arg query.Value, colDefs []TableFuncColDef, base []query.Value, withOrd bool, budget *memBudget) ([][]query.Value, error) {
 	if arg.IsNullOrMissing() {
 		row := makeNullRecordRow(len(colDefs), withOrd, 1)
+		copy(row, base)
 		if budget != nil {
 			if err := budget.addValues(row); err != nil {
 				return nil, err
@@ -638,7 +639,7 @@ func evalJSONToRecord(fn string, arg query.Value, colDefs []TableFuncColDef, wit
 	if !ok {
 		return nil, pgTableFuncErr(sqlStateInvalidParameter, "cannot call %s on a non-object", fn)
 	}
-	row, err := buildJSONRecordRow(obj, colDefs, withOrd, 1)
+	row, err := buildJSONRecordRow(obj, colDefs, base, withOrd, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -650,7 +651,7 @@ func evalJSONToRecord(fn string, arg query.Value, colDefs []TableFuncColDef, wit
 	return [][]query.Value{row}, nil
 }
 
-func evalJSONToRecordSet(fn string, arg query.Value, colDefs []TableFuncColDef, withOrd bool, budget *memBudget) ([][]query.Value, error) {
+func evalJSONToRecordSet(fn string, arg query.Value, colDefs []TableFuncColDef, base []query.Value, withOrd bool, budget *memBudget) ([][]query.Value, error) {
 	if arg.IsNullOrMissing() {
 		return nil, nil
 	}
@@ -677,7 +678,7 @@ func evalJSONToRecordSet(fn string, arg query.Value, colDefs []TableFuncColDef, 
 		if !ok {
 			return nil, pgTableFuncErr(sqlStateInvalidParameter, "cannot call %s on a non-object", fn)
 		}
-		row, err := buildJSONRecordRow(obj, colDefs, withOrd, int64(len(rows)+1))
+		row, err := buildJSONRecordRow(obj, colDefs, base, withOrd, int64(len(rows)+1))
 		if err != nil {
 			return nil, err
 		}
@@ -697,7 +698,7 @@ func evalJSONToRecordSet(fn string, arg query.Value, colDefs []TableFuncColDef, 
 	return rows, nil
 }
 
-func buildJSONRecordRow(obj map[string]any, colDefs []TableFuncColDef, withOrd bool, ord int64) ([]query.Value, error) {
+func buildJSONRecordRow(obj map[string]any, colDefs []TableFuncColDef, base []query.Value, withOrd bool, ord int64) ([]query.Value, error) {
 	n := len(colDefs)
 	if withOrd {
 		n++
@@ -709,7 +710,11 @@ func buildJSONRecordRow(obj map[string]any, colDefs []TableFuncColDef, withOrd b
 			key = strings.ToLower(cd.Name)
 		}
 		raw, ok := obj[key]
-		if !ok || raw == nil {
+		if !ok && base != nil {
+			row[i] = base[i]
+			continue
+		}
+		if raw == nil {
 			row[i] = query.NullValue()
 			continue
 		}

@@ -1,0 +1,153 @@
+package sql_test
+
+import (
+	stdsql "database/sql"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	"treedb.dev/collections"
+	"treedb.dev/query"
+	tdbsql "treedb.dev/sql"
+)
+
+func TestPGPopulateRecord(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+	for _, statement := range []string{
+		`CREATE TABLE populate_shape (id BIGINT PRIMARY KEY, n INT, label TEXT)`,
+		`CREATE TABLE populate_src (id BIGINT PRIMARY KEY, doc JSONB)`,
+		`CREATE TABLE populate_empty (id BIGINT PRIMARY KEY, doc JSONB)`,
+		`CREATE TABLE "MixedShape" ("TextField" TEXT)`,
+		`INSERT INTO populate_src VALUES (1, '{"n":7}'), (2, '[{"n":8},{}]'), (3, NULL)`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	for _, tc := range []struct {
+		sql  string
+		want []string
+	}{
+		{`SELECT n, label FROM jsonb_populate_record(NULL::populate_shape, '{"n":7}')`, []string{"7", "<NULL>"}},
+		{`SELECT * FROM json_populate_record(ROW(3, 8, 'base')::public.populate_shape, '{"n":null,"unknown":12}')`, []string{"3", "<NULL>", "base"}},
+		{`SELECT * FROM json_populate_record(ROW(3, 8, 'base')::populate_shape, NULL)`, []string{"3", "8", "base"}},
+		{`SELECT * FROM jsonb_populate_record(NULL::populate_shape, NULL)`, []string{"<NULL>", "<NULL>", "<NULL>"}},
+		{`SELECT * FROM json_populate_recordset(NULL::populate_shape, NULL)`, nil},
+		{`SELECT * FROM jsonb_populate_recordset(NULL::populate_shape, '[]')`, nil},
+		{`SELECT r.label, r.i, r.j, r.ord FROM json_populate_recordset(ROW(3, 8, 'base')::populate_shape, '[{"n":4},{"n":null,"label":"new"},{}]') WITH ORDINALITY AS r(i,j,label,ord)`, []string{"base", "3", "4", "1", "new", "3", "<NULL>", "2", "base", "3", "8", "3"}},
+		{`SELECT "TextField" FROM json_populate_record(CAST(NULL AS "MixedShape"), '{"textField":"wrong","TextField":"ok"}')`, []string{"ok"}},
+		{`SELECT s.id, r.id, r.n FROM populate_src s CROSS JOIN LATERAL jsonb_populate_record(ROW(s.id, 8, NULL)::populate_shape, '{}') r ORDER BY s.id`, []string{"1", "1", "8", "2", "2", "8", "3", "3", "8"}},
+		{`SELECT s.id, r.n FROM populate_src s LEFT JOIN LATERAL jsonb_populate_recordset(NULL::populate_shape, CASE WHEN s.id = 2 THEN s.doc END) r ON true ORDER BY s.id, r.n`, []string{"1", "<NULL>", "2", "8", "2", "<NULL>", "3", "<NULL>"}},
+		{`SELECT p.* FROM populate_empty e CROSS JOIN LATERAL json_populate_record(NULL::populate_shape, e.doc) AS p`, nil},
+	} {
+		if got := pgTableFuncsW6Strings(t, db, tc.sql); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.sql, got, tc.want)
+		}
+	}
+	for _, tc := range []struct{ sql, state string }{
+		{`SELECT * FROM jsonb_populate_record(NULL::populate_shape, 'null')`, "22023"},
+		{`SELECT * FROM json_populate_recordset(NULL::populate_shape, '{}')`, "22023"},
+		{`SELECT * FROM jsonb_populate_recordset(NULL::populate_shape, '[{},7]')`, "22023"},
+		{`SELECT * FROM json_populate_record(NULL::populate_shape, '{')`, "22P02"},
+		{`SELECT * FROM jsonb_populate_record(NULL::populate_shape, '{"n":"no"}')`, "22P02"},
+		{`SELECT * FROM jsonb_populate_record(NULL::populate_shape, '{"n":2147483648}')`, "22003"},
+		{`SELECT * FROM json_populate_record(NULL::missing_type, '{}')`, "42704"},
+		{`SELECT * FROM jsonb_populate_record(NULL, '{}')`, "42804"},
+		{`SELECT * FROM jsonb_populate_record(7::int, '{}')`, "42804"},
+		{`SELECT * FROM jsonb_populate_record(ROW(1,2)::populate_shape, '{}')`, "42846"},
+	} {
+		rows, err := db.Query(tc.sql)
+		if err == nil {
+			_ = rows.Close()
+		}
+		var state interface{ SQLState() string }
+		if !errors.As(err, &state) || state.SQLState() != tc.state {
+			t.Fatalf("%s: got %v, want SQLSTATE %s", tc.sql, err, tc.state)
+		}
+	}
+	for _, q := range []string{
+		`SELECT * FROM populate_src s CROSS JOIN jsonb_populate_record(NULL::populate_shape, s.doc) r`,
+		`SELECT * FROM populate_src s CROSS JOIN LATERAL jsonb_populate_record(NULL::populate_shape, missing.doc) r`,
+		`SELECT * FROM populate_empty s CROSS JOIN LATERAL jsonb_populate_record(ROW(s.id,missing.n,NULL)::populate_shape, s.doc) r`,
+	} {
+		pgTableFuncsW6AssertUnsupported(t, db, q)
+	}
+
+	tightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(512))
+	defer tightDB.Close()
+	body := "[" + strings.Repeat(`{"n":7},`, 100) + "{}]"
+	rows, err := tightDB.Query(`SELECT * FROM jsonb_populate_recordset(ROW(3, 8, 'base')::populate_shape, $1)`, body)
+	if err == nil {
+		_ = rows.Close()
+	}
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected bounded recordset expansion, got %v", err)
+	}
+}
+
+func TestPGPopulateRecordDeclaredTypeAfterReopen(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *stdsql.DB {
+		t.Helper()
+		db, err := stdsql.Open("treedb", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	db := open()
+	for _, statement := range []string{
+		`CREATE TABLE typed_shape (id BIGINT PRIMARY KEY, val BIGINT)`,
+		`ALTER TABLE typed_shape ALTER COLUMN val TYPE SMALLINT`,
+		`ALTER TABLE typed_shape ADD COLUMN score INTEGER`,
+		`CREATE TABLE typed_like (LIKE typed_shape)`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	for _, name := range []string{"typed_shape", "typed_like"} {
+		for _, doc := range []string{`{"val":32768}`, `{"score":2147483648}`} {
+			rows, err := db.Query(`SELECT * FROM jsonb_populate_record(NULL::`+name+`, $1)`, doc)
+			if err == nil {
+				_ = rows.Close()
+			}
+			var state interface{ SQLState() string }
+			if !errors.As(err, &state) || state.SQLState() != "22003" {
+				t.Fatalf("for %s %s expected SQLSTATE 22003, got %v", name, doc, err)
+			}
+		}
+	}
+}
+
+func TestPGPopulateRecordLegacyRowSchema(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	_, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "legacy_shape",
+		Options: collections.CollectionOptions{
+			Engine: collections.EngineRow,
+			RowSchema: &collections.RowSchema{Columns: []collections.RowColumnDef{
+				{Name: "n", Type: collections.RowColInt64, Nullable: true},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+	got := pgTableFuncsW6Strings(t, db, `SELECT n FROM jsonb_populate_record(NULL::legacy_shape, '{"n":2147483648}')`)
+	if want := []string{"2147483648"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}

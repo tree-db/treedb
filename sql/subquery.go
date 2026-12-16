@@ -15,9 +15,9 @@ import (
 	"time"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const defaultExtendedMaxMemoryBytes int64 = 64 << 20
@@ -2212,6 +2212,17 @@ func collectTableRefColumns(ref TableRef, mgr *collections.CollectionManager, ct
 
 func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) (map[string]bool, bool) {
 	if ref.TableFunc != nil {
+		if isPopulateRecordFunc(ref.TableFunc.Name) {
+			schema, err := resolvePopulateRecordSchema(mgr, ref.TableFunc, ref.ColumnAliases)
+			if err != nil {
+				return nil, false
+			}
+			cols := make(map[string]bool, len(schema.output))
+			for _, col := range schema.output {
+				cols[col.name] = true
+			}
+			return cols, true
+		}
 		cols := make(map[string]bool, 4)
 		for _, c := range tableFuncColumnNames(ref.TableFunc, ref.Alias, ref.ColumnAliases) {
 			cols[c] = true
@@ -3449,7 +3460,9 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if err != nil {
 			return nil, err
 		}
-		return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
+		out := *n
+		out.Expr = ch
+		return &out, nil
 
 	case *ArrayExpr:
 		elems := make([]Expr, len(n.Elements))
@@ -4549,7 +4562,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			if err != nil {
 				return nil, err
 			}
-			return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
+			out := *n
+			out.Expr = ch
+			return &out, nil
 
 		case *ArrayExpr:
 			elems := make([]Expr, len(n.Elements))

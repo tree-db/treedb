@@ -3148,9 +3148,16 @@ func colDescOIDMap(cols []colDesc) map[string]uint32 {
 	return m
 }
 
-func describeTableFuncCols(tf *tdbsql.TableFunc, alias string, colAliases []string) []colDesc {
+func (c *connHandler) describeTableFuncCols(tf *tdbsql.TableFunc, alias string, colAliases []string) []colDesc {
 	if tf == nil {
 		return nil
+	}
+	if defs := tdbsql.DescribePGPopulateRecord(c.srv.mgr, tf, colAliases); defs != nil {
+		cols := make([]colDesc, len(defs))
+		for i, def := range defs {
+			cols[i] = colDesc{Name: def.Name, OID: def.OID}
+		}
+		return cols
 	}
 	if strings.EqualFold(tf.Name, "PG_INPUT_ERROR_INFO") {
 		names := []string{"message", "detail", "hint", "sql_error_code"}
@@ -3236,7 +3243,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		if scope.primaryTable == "" && scope.primaryAlias == "" {
 			scope.primaryTable = strings.ToLower(s.From.TableFunc.Name)
 		}
-		scope.primaryOIDs = colDescOIDMap(describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases))
+		scope.primaryOIDs = colDescOIDMap(c.describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases))
 	} else if s.From.Subquery != nil {
 		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews), s.From.ColumnAliases)
 		scope.primaryOIDs = colDescOIDMap(subCols)
@@ -3251,7 +3258,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			if scope.joinTable == "" && scope.joinAlias == "" {
 				scope.joinTable = strings.ToLower(s.Join.TableFunc.Name)
 			}
-			scope.joinOIDs = colDescOIDMap(describeTableFuncCols(s.Join.TableFunc, s.Join.Alias, s.Join.ColumnAliases))
+			scope.joinOIDs = colDescOIDMap(c.describeTableFuncCols(s.Join.TableFunc, s.Join.Alias, s.Join.ColumnAliases))
 		} else if s.Join.Subquery != nil {
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews), s.Join.ColumnAliases)
 			scope.joinOIDs = colDescOIDMap(subCols)
@@ -3271,7 +3278,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			if entry.table == "" && entry.alias == "" {
 				entry.table = strings.ToLower(ej.TableFunc.Name)
 			}
-			entry.oids = colDescOIDMap(describeTableFuncCols(ej.TableFunc, ej.Alias, ej.ColumnAliases))
+			entry.oids = colDescOIDMap(c.describeTableFuncCols(ej.TableFunc, ej.Alias, ej.ColumnAliases))
 		} else if ej.Subquery != nil {
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews), ej.ColumnAliases)
 			entry.oids = colDescOIDMap(subCols)
@@ -3449,7 +3456,7 @@ func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uin
 		return nil
 	}
 	if j.TableFunc != nil {
-		return describeTableFuncCols(j.TableFunc, j.Alias, j.ColumnAliases)
+		return c.describeTableFuncCols(j.TableFunc, j.Alias, j.ColumnAliases)
 	}
 	if j.Subquery != nil {
 		return applyColumnAliases(c.describeSelectASTWithContext(j.Subquery, paramOIDs, true, ctes, seenViews), j.ColumnAliases)
@@ -3583,7 +3590,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 				if s.From.TableFunc != nil {
 					tfName := strings.ToLower(s.From.TableFunc.Name)
 					if matchesQual(s.From.Alias, tfName) {
-						cols = append(cols, describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases)...)
+						cols = append(cols, c.describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases)...)
 					}
 					appendFilteredJoins()
 					continue
@@ -4208,6 +4215,32 @@ func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32
 	collectTableFuncParamOIDs := func(tf *tdbsql.TableFunc) {
 		if tf == nil {
 			return
+		}
+		if len(tf.Args) == 2 {
+			var oid uint32
+			switch tf.Name {
+			case "JSON_POPULATE_RECORD", "JSON_POPULATE_RECORDSET":
+				oid = OIDJSON
+			case "JSONB_POPULATE_RECORD", "JSONB_POPULATE_RECORDSET":
+				oid = OIDJSONB
+			}
+			if oid != 0 {
+				doc := tf.Args[1]
+				if cast, ok := doc.(*tdbsql.CastExpr); ok {
+					switch cast.TargetType {
+					case "JSON":
+						oid = OIDJSON
+					case "JSONB":
+						oid = OIDJSONB
+					default:
+						oid = 0
+					}
+					doc = cast.Expr
+				}
+				if p, ok := doc.(*tdbsql.ParamExpr); ok && oid != 0 && p.Index >= 0 && p.Index < len(oids) {
+					oids[p.Index] = oid
+				}
+			}
 		}
 		for _, arg := range tf.Args {
 			if strings.EqualFold(tf.Name, "GENERATE_SERIES") {

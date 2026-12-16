@@ -930,6 +930,17 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 		var err error
 		switch {
 		case tf != nil:
+			if isPopulateRecordFunc(tf.Name) {
+				schema, err := resolvePopulateRecordSchema(mgr, tf, colAliases)
+				if err != nil {
+					return err
+				}
+				if alias == "" {
+					alias = strings.ToLower(tf.Name)
+				}
+				cols = schema.output
+				break
+			}
 			names := tableFuncColumnNames(tf, alias, colAliases)
 			if alias == "" {
 				alias = strings.ToLower(tf.Name)

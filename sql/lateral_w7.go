@@ -805,7 +805,21 @@ func (ec *extendedExecCtx) execLateralJoin(
 
 	if len(left.rows) == 0 {
 		var rightSchema *memTable
-		if j.TableFunc != nil {
+		if j.TableFunc != nil && isPopulateRecordFunc(j.TableFunc.Name) {
+			binding := lateralOuterBinding{ec: ec, left: left, scope: leftScope}
+			tf := binding.rewriteTableFunc(j.TableFunc, nil, nil, ec.ctes)
+			if binding.err != nil {
+				return nil, 0, binding.err
+			}
+			if err := validatePopulateRecordArgs(tf); err != nil {
+				return nil, 0, err
+			}
+			schema, err := resolvePopulateRecordSchema(ec.mgr, tf, j.ColumnAliases)
+			if err != nil {
+				return nil, 0, err
+			}
+			rightSchema = schema.table(rightAlias)
+		} else if j.TableFunc != nil {
 			cols := tableFuncColumnNames(j.TableFunc, j.Alias, j.ColumnAliases)
 			if len(j.ColumnAliases) > len(cols) {
 				name := j.Alias

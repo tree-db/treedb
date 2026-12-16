@@ -327,6 +327,7 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		if _, err := be.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
 			SourceFileIDs:        srcIDs,
 			RotateActiveSegments: true,
+			SyncEachBatch:        true,
 		}); err != nil {
 			_ = closeFn()
 			t.Fatalf("ValueLogRewriteOnline(read_latency): %v", err)
@@ -367,6 +368,7 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		if _, err := envBe.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
 			SourceFileIDs:        srcIDsAfter,
 			RotateActiveSegments: true,
+			SyncEachBatch:        true,
 		}); err != nil {
 			_ = closeEnvFn()
 			t.Fatalf("ValueLogRewriteOnline(env storage_dense): %v", err)
@@ -484,6 +486,69 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		}
 		if err := offDB.Close(); err != nil {
 			t.Fatalf("Close(off): %v", err)
+		}
+	})
+
+	t.Run("runtime_compression_goal_preserves_persisted_format_json", func(t *testing.T) {
+		t.Setenv("TREEDB_COMPRESSION_GOAL", "")
+		_ = os.Unsetenv("TREEDB_COMPRESSION_GOAL")
+
+		dir := t.TempDir()
+		initOpts := OptionsFor(ProfileCommandWALDurable, dir)
+		initOpts.BackgroundCheckpointInterval = -1
+		initOpts.BackgroundCheckpointIdleDuration = -1
+		initOpts.BackgroundStorageCompactionInterval = -1
+		initDB, err := Open(initOpts)
+		if err != nil {
+			t.Fatalf("Open(init): %v", err)
+		}
+		if err := initDB.Checkpoint(); err != nil {
+			_ = initDB.Close()
+			t.Fatalf("Checkpoint(init): %v", err)
+		}
+		if err := initDB.Close(); err != nil {
+			t.Fatalf("Close(init): %v", err)
+		}
+		beforeCfg, ok, err := treedbdb.LoadFormatConfig(dir)
+		if err != nil || !ok {
+			t.Fatalf("LoadFormatConfig(before): ok=%t err=%v", ok, err)
+		}
+		if beforeCfg.ValueLogCompression != "block" || beforeCfg.ValueLogBlockCodec != "zstd" {
+			t.Fatalf("before format.json=(%q,%q), want (block,zstd)", beforeCfg.ValueLogCompression, beforeCfg.ValueLogBlockCodec)
+		}
+
+		// Reopen with runtime CompressionGoalOff: must NOT overwrite persisted
+		// format.json codec settings.
+		offOpts := OptionsFor(ProfileCommandWALDurable, dir)
+		offOpts.ValueLog.CompressionGoal = CompressionGoalOff
+		offOpts.BackgroundCheckpointInterval = -1
+		offOpts.BackgroundCheckpointIdleDuration = -1
+		offOpts.BackgroundStorageCompactionInterval = -1
+		offDB, err := Open(offOpts)
+		if err != nil {
+			t.Fatalf("Open(off): %v", err)
+		}
+		if err := offDB.Close(); err != nil {
+			t.Fatalf("Close(off): %v", err)
+		}
+
+		afterCfg, ok, err := treedbdb.LoadFormatConfig(dir)
+		if err != nil || !ok {
+			t.Fatalf("LoadFormatConfig(after): ok=%t err=%v", ok, err)
+		}
+		if afterCfg.ValueLogCompression != "block" || afterCfg.ValueLogBlockCodec != "zstd" {
+			t.Fatalf("after runtime CompressionGoalOff format.json=(%q,%q), want preserved (block,zstd)",
+				afterCfg.ValueLogCompression, afterCfg.ValueLogBlockCodec)
+		}
+
+		// Subsequent OpenBackend with CompressionGoalAuto must still see ZSTD.
+		be, closeFn, err := OpenBackend(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("OpenBackend(auto): %v", err)
+		}
+		_ = be
+		if err := closeFn(); err != nil {
+			t.Fatalf("closeFn(auto): %v", err)
 		}
 	})
 }

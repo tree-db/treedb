@@ -394,7 +394,8 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		return stats, err
 	}
 
-	packDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite), compresspolicy.StreamObservation{})
+	packIntent := db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite)
+	packDec := compresspolicy.Resolve(packIntent, compresspolicy.StreamObservation{})
 	blockCompression := packDec.Enabled
 	blockCodec := db.valueLogRewriteBlockCodec()
 	leafBlockCodec := db.leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
@@ -402,7 +403,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	var leafDictID uint64
 	var leafDictBytes []byte
 	var leafDictUseRawPages bool
-	if allowRewriteDictForGoal(db.valueLogCompressionGoal, db.valueLogCompression, packDec) {
+	if allowRewriteDictForIntent(packIntent) {
 		var preSeq uint64
 		if st := db.State(); st != nil {
 			preSeq = st.CommitSeq

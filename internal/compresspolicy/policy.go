@@ -474,7 +474,16 @@ func resolveLegacyOverride(intent Intent, obs StreamObservation) Decision {
 		switch mode {
 		case ModeDefault, ModeAuto:
 			if isExplicitAutoBlockCodec(configured) {
-				dec.Codec = configured
+				if IsZSTDCodec(configured) && !ov.AllowOuterLeafZSTD {
+					dec.Codec = hotLeafFastCodec(ov)
+					if !ov.DisableGenerational {
+						dec.ShouldUpgradeAtGen1 = true
+						dec.UpgradeCodec = valuelog.BlockCodecZSTD
+						dec.UpgradeZSTDLevel = ZSTDLevelDefault
+					}
+				} else {
+					dec.Codec = configured
+				}
 			} else if autoPolicy == AutoPolicyThroughput {
 				dec.Codec = fallbackLegacyBlockCodec(configured)
 			} else {
@@ -492,7 +501,16 @@ func resolveLegacyOverride(intent Intent, obs StreamObservation) Decision {
 				dec.Codec = fallbackLegacyBlockCodec(configured)
 			}
 		case ModeDict:
-			dec.Codec = fallbackLegacyBlockCodec(configured)
+			if IsZSTDCodec(configured) && !ov.AllowOuterLeafZSTD {
+				dec.Codec = hotLeafFastCodec(ov)
+				if !ov.DisableGenerational {
+					dec.ShouldUpgradeAtGen1 = true
+					dec.UpgradeCodec = valuelog.BlockCodecZSTD
+					dec.UpgradeZSTDLevel = ZSTDLevelDefault
+				}
+			} else {
+				dec.Codec = fallbackLegacyBlockCodec(configured)
+			}
 			dec.UseDict = obs.DictAvailable && ov.AllowOuterLeafZSTD
 		default:
 			dec.Codec = fallbackLegacyBlockCodec(configured)
@@ -777,4 +795,32 @@ func AllowsGen1CodecUpgrade(intent Intent) bool {
 		dec.ShouldUpgradeAtGen1 &&
 		dec.UpgradeCodec != valuelog.BlockCodecNone &&
 		dec.UpgradeCodec != dec.Codec
+}
+
+// AllowsDict reports whether dictionary compression is permitted for intent.
+// Goals that forbid dictionary overhead (GoalOff, GoalReadLatency,
+// GoalWriteSpeed) and tiers that never use dictionaries (TierGen0CommandWAL,
+// TierGen0ColumnL0) return false, while GoalBalanced, GoalStorageDense, and
+// compatible GoalAuto intents return true.
+func AllowsDict(intent Intent) bool {
+	dec := Resolve(intent, StreamObservation{})
+	if !dec.Enabled {
+		return false
+	}
+	if intent.Goal == GoalOff || intent.Goal == GoalReadLatency || intent.Goal == GoalWriteSpeed {
+		return false
+	}
+	if intent.Tier == TierGen0CommandWAL || intent.Tier == TierGen0ColumnL0 {
+		return false
+	}
+	if intent.Goal == GoalAuto && hasLegacyOverride(intent.Override) {
+		ov := intent.Override
+		if ov.HasMode && ov.Mode == ModeOff {
+			return false
+		}
+		if intent.Tier == TierGen0HotLeaf && ov.HasMode && ov.Mode == ModeDict {
+			return ov.AllowOuterLeafZSTD
+		}
+	}
+	return true
 }

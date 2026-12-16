@@ -609,22 +609,18 @@ func zstdEncoderLevelFromPolicy(level compresspolicy.ZSTDLevelHint) zstd.Encoder
 	}
 }
 
-func allowRewriteDictForGoal(goal CompressionGoal, compression ValueLogCompressionMode, dec compresspolicy.Decision) bool {
-	if !dec.Enabled {
-		return false
-	}
-	if goal != CompressionGoalAuto {
-		return dec.UseDict
-	}
-	return compression != ValueLogCompressionOff
+func allowRewriteDictForIntent(intent compresspolicy.Intent) bool {
+	return compresspolicy.AllowsDict(intent)
 }
 
-func allowValueRewriteDictForGoal(goal CompressionGoal, compression ValueLogCompressionMode, dec compresspolicy.Decision) bool {
-	if !allowRewriteDictForGoal(goal, compression, dec) {
+func allowValueRewriteDictForIntent(intent compresspolicy.Intent) bool {
+	if !compresspolicy.AllowsDict(intent) {
 		return false
 	}
-	if goal == CompressionGoalAuto {
-		return compression != ValueLogCompressionBlock
+	if intent.Goal == compresspolicy.GoalAuto &&
+		intent.Override.HasMode &&
+		intent.Override.Mode == compresspolicy.ModeBlock {
+		return false
 	}
 	return true
 }
@@ -2250,7 +2246,8 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if db.indexOuterLeavesInValueLog {
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	}
-	rewriteDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite), compresspolicy.StreamObservation{})
+	rewriteIntent := db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite)
+	rewriteDec := compresspolicy.Resolve(rewriteIntent, compresspolicy.StreamObservation{})
 	writer.blockCompression = rewriteDec.Enabled
 	writer.blockCodec = db.valueLogRewriteBlockCodec()
 	writer.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
@@ -2260,7 +2257,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		writer.blockBatchMaxKLimit = rewriteDec.MaxFrameK
 		writer.blockBatchMaxRawCap = rewriteDec.TargetFrameBytes
 	}
-	if allowValueRewriteDictForGoal(db.valueLogCompressionGoal, db.valueLogCompression, rewriteDec) &&
+	if allowValueRewriteDictForIntent(rewriteIntent) &&
 		db.valueLogDictCurrentForClass != nil &&
 		db.valueLogDictLookup != nil {
 		dictID, err := db.valueLogDictCurrentForClass(ctx, "single_value")
@@ -2277,7 +2274,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			}
 		}
 	}
-	if db.indexOuterLeavesInValueLog && allowRewriteDictForGoal(db.valueLogCompressionGoal, db.valueLogCompression, rewriteDec) {
+	if db.indexOuterLeavesInValueLog && allowRewriteDictForIntent(rewriteIntent) {
 		leafDictID, leafDictBytes, leafDictUseRawPages, err := db.prepareCurrentRewriteLeafDict()
 		if err != nil {
 			return stats, err
@@ -4041,8 +4038,9 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 
 	alloc := &pagerAllocator{p: newPager}
 	ptrMap := make(map[recordKey]recordLoc)
+	allowOfflineValueDict := allowValueRewriteDictForIntent(offlineIntent)
 	preferredDictGlobal := uint64(0)
-	if allowValueRewriteDictForGoal(opts.ValueLog.CompressionGoal, compressionMode, offlineDec) {
+	if allowOfflineValueDict {
 		var dictScanErr error
 		preferredDictGlobal, dictScanErr = scanValueLogSetPreferredDictID(state.ValueLogSet)
 		if dictScanErr != nil {
@@ -4050,7 +4048,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			return stats, dictScanErr
 		}
 	}
-	if rewriteUsesLeafLog && allowRewriteDictForGoal(opts.ValueLog.CompressionGoal, compressionMode, offlineDec) {
+	if rewriteUsesLeafLog && allowRewriteDictForIntent(offlineIntent) {
 		leafDictID, leafDictBytes, leafDictUseRawPages, err := prepareRewriteLeafDict(d.Pager(), state, opts.ValueLog.DictCurrentForClass, opts.ValueLog.DictLeafPayloadMode, opts.ValueLog.DictLookup, opts.ValueLog.DictPut, opts.ValueLog.DictSetCurrentForClass, opts.ValueLog.DictSetLeafPayloadMode, opts.ValueLog.DictTrain)
 		if err != nil {
 			_ = closeReplacement()
@@ -4078,6 +4076,8 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			dictLookup:          opts.ValueLog.DictLookup,
 			preferredDictGlobal: preferredDictGlobal,
 			rawOnly:             rawOnly,
+			disableDict:         !allowOfflineValueDict,
+			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto,
 		}
 		if !rewriter.Valid() {
 			if err := rewriter.Error(); err != nil {
@@ -5122,6 +5122,17 @@ func cloneRewritePreparedLeafBatch(prepared rewritePreparedLeafBatch) rewritePre
 	return clone
 }
 
+func (w *rewriteWriter) leafBatchMaxK() int {
+	maxK := rewriteLeafLogBatchMaxK
+	if w != nil && w.blockBatchMaxKLimit > 0 && w.blockBatchMaxKLimit < maxK {
+		maxK = w.blockBatchMaxKLimit
+	}
+	if maxK < 1 {
+		maxK = 1
+	}
+	return maxK
+}
+
 func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leafPages [][]byte, capture *rewriteStableOuterLeafCapture, disableLeafDict bool) ([]page.LeafLogPtr, error) {
 	if w == nil {
 		return nil, errors.New("vlog-rewrite: nil writer")
@@ -5136,17 +5147,18 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 		}
 		return []page.LeafLogPtr{ptr}, nil
 	}
-	if len(leafPages) > rewriteLeafLogBatchMaxK {
+	leafMaxK := w.leafBatchMaxK()
+	if len(leafPages) > leafMaxK {
 		if capture != nil && w.leafDir != "" {
 			// Capture every chunk's transitive template closure before the first
 			// chunk can initialize or mutate the leaf-log namespace.
-			preparedBatches := make([]rewritePreparedLeafBatch, 0, (len(leafPages)+rewriteLeafLogBatchMaxK-1)/rewriteLeafLogBatchMaxK)
+			preparedBatches := make([]rewritePreparedLeafBatch, 0, (len(leafPages)+leafMaxK-1)/leafMaxK)
 			for start := 0; start < len(leafPages); {
-				end := start + rewriteLeafLogBatchMaxK
+				end := start + leafMaxK
 				if end > len(leafPages) {
 					end = len(leafPages)
 				}
-				if len(leafPages)-end == 1 {
+				if leafMaxK > 2 && len(leafPages)-end == 1 {
 					end--
 				}
 				prepared, err := w.prepareLeafPageBatch(startRID+uint64(start), leafPages[start:end], capture, disableLeafDict)
@@ -5167,8 +5179,8 @@ func (w *rewriteWriter) appendLeafPagesWithRIDStartCapture(startRID uint64, leaf
 			return ptrs, nil
 		}
 		ptrs := make([]page.LeafLogPtr, 0, len(leafPages))
-		for start := 0; start < len(leafPages); start += rewriteLeafLogBatchMaxK {
-			end := start + rewriteLeafLogBatchMaxK
+		for start := 0; start < len(leafPages); start += leafMaxK {
+			end := start + leafMaxK
 			if end > len(leafPages) {
 				end = len(leafPages)
 			}
@@ -6374,6 +6386,8 @@ type rewriteIterator struct {
 	preferredDictGlobal uint64
 	dictCache           map[uint64]rewriteDictCacheEntry
 	rawOnly             bool
+	disableDict         bool
+	enforceTargetCodec  bool
 }
 
 type iteratorWithEntry interface {
@@ -6468,7 +6482,7 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 	)
 	if len(raw) >= valuelog.HeaderSize {
 		frameHeader, rids, offsets, payload, err = valuelog.DecodeFrame(raw[valuelog.HeaderSize:])
-		if err == nil {
+		if err == nil && !it.disableDict {
 			it.notePreferredDictID(ptr.FileID, frameHeader.DictID)
 			if frameHeader.DictID != 0 && it.readValue != nil {
 				// Warm decode path and dict lookup for this source segment so later
@@ -6507,7 +6521,13 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 	}
 	if !it.rawOnly {
 		var reencoded page.ValuePtr
-		reencoded, ok, err = it.reencodeGroupedDictFrame(ptr, frameHeader, rids)
+		reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, frameHeader, rids, offsets)
+		if err != nil {
+			return page.ValuePtr{}, err
+		}
+		if !ok {
+			reencoded, ok, err = it.reencodeGroupedDictFrame(ptr, frameHeader, rids)
+		}
 		if err != nil {
 			return page.ValuePtr{}, err
 		}
@@ -6573,8 +6593,99 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 	}, nil
 }
 
+func (it *rewriteIterator) frameViolatesTargetPolicy(frameHeader valuelog.FrameHeader, offsets []uint32) bool {
+	if it == nil || it.writer == nil || it.rawOnly {
+		return false
+	}
+	isCompressed := frameHeader.Flags&valuelog.FrameFlagCompressed != 0
+	hasDict := frameHeader.DictID != 0
+	if !it.writer.blockCompression {
+		return isCompressed || hasDict
+	}
+	if it.disableDict && hasDict {
+		return true
+	}
+	if it.enforceTargetCodec && isCompressed && !hasDict && valuelog.BlockCodec(frameHeader.Reserved) != it.writer.blockCodec {
+		return true
+	}
+	if it.writer.blockBatchMaxKLimit > 0 && int(frameHeader.K) > it.writer.blockBatchMaxKLimit {
+		return true
+	}
+	if it.writer.blockBatchMaxRawCap > 0 && len(offsets) > 1 && int(offsets[len(offsets)-1]) > it.writer.blockBatchMaxRawCap {
+		return true
+	}
+	return false
+}
+
+func (it *rewriteIterator) reencodeFrameForTargetPolicy(ptr page.ValuePtr, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32) (page.ValuePtr, bool, error) {
+	if it == nil || it.writer == nil || it.readValue == nil {
+		return page.ValuePtr{}, false, nil
+	}
+	if !it.frameViolatesTargetPolicy(frameHeader, offsets) {
+		return page.ValuePtr{}, false, nil
+	}
+	k := int(frameHeader.K)
+	if k <= 0 || k > valuelog.MaxFrameK || k > len(rids) || k > 255 {
+		return page.ValuePtr{}, false, nil
+	}
+	for i := 0; i < k; i++ {
+		src := ptr
+		if k > 1 {
+			src = page.ValuePtr{
+				Offset: ptr.Offset,
+				FileID: ptr.FileID,
+				Length: page.ValuePtrMarkGrouped(0, uint8(i)),
+			}
+		}
+		value, err := it.readValue(src)
+		if err != nil {
+			return page.ValuePtr{}, false, err
+		}
+		var dst page.ValuePtr
+		if it.writer.blockCompression {
+			dst, err = it.writer.appendValue(rids[i], value)
+		} else {
+			dst, err = it.writer.appendRawUnencodedValue(rids[i], value)
+		}
+		if err != nil {
+			return page.ValuePtr{}, false, err
+		}
+		subIdx := uint8(i)
+		if k == 1 {
+			subIdx = page.ValuePtrSubIndex(ptr)
+		}
+		it.ptrMap[recordKey{
+			fileID: ptr.FileID,
+			offset: ptr.Offset,
+			subIdx: subIdx,
+		}] = recordLoc{
+			fileID: dst.FileID,
+			offset: dst.Offset,
+			length: dst.Length,
+		}
+	}
+	key := recordKey{
+		fileID: ptr.FileID,
+		offset: ptr.Offset,
+		subIdx: page.ValuePtrSubIndex(ptr),
+	}
+	if mapped, ok := it.ptrMap[key]; ok {
+		return page.ValuePtr{
+			Offset: mapped.offset,
+			FileID: mapped.fileID,
+			Length: mapped.length,
+		}, true, nil
+	}
+	return page.ValuePtr{}, false, fmt.Errorf(
+		"vlog-rewrite: missing mapped target-policy subrecord file=%d offset=%d sub=%d",
+		ptr.FileID,
+		ptr.Offset,
+		page.ValuePtrSubIndex(ptr),
+	)
+}
+
 func (it *rewriteIterator) reencodeGroupedDictFrame(ptr page.ValuePtr, frameHeader valuelog.FrameHeader, rids []uint64) (page.ValuePtr, bool, error) {
-	if it == nil || it.writer == nil || !it.writer.blockCompression || it.readValue == nil {
+	if it == nil || it.writer == nil || !it.writer.blockCompression || it.disableDict || it.readValue == nil {
 		return page.ValuePtr{}, false, nil
 	}
 	if frameHeader.DictID == 0 || frameHeader.K == 0 {
@@ -6640,7 +6751,7 @@ func (it *rewriteIterator) reencodeGroupedDictFrame(ptr page.ValuePtr, frameHead
 }
 
 func (it *rewriteIterator) reencodeGroupedBlockFrameWithDict(ptr page.ValuePtr, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32) (page.ValuePtr, bool, error) {
-	if it == nil || it.writer == nil || !it.writer.blockCompression || it.readValue == nil {
+	if it == nil || it.writer == nil || !it.writer.blockCompression || it.disableDict || it.readValue == nil {
 		return page.ValuePtr{}, false, nil
 	}
 	if frameHeader.DictID != 0 || frameHeader.K <= 1 {
@@ -6830,7 +6941,7 @@ func (it *rewriteIterator) reencodeSingleRecord(ptr page.ValuePtr, frameHeader v
 	// (when available) to increase post-rewrite dict coverage. This runs only in
 	// rewrite, not on the ingest hot path. Treat 4KiB outer-leaf payloads as
 	// eligible even though they are below the generic large-payload threshold.
-	if int(end-start) >= page.PageSize {
+	if !it.disableDict && int(end-start) >= page.PageSize {
 		dictID, err := it.preferredDictID(ptr.FileID)
 		if err != nil {
 			return page.ValuePtr{}, false, err

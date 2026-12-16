@@ -1168,10 +1168,18 @@ func newReplayInlineAppenderWithNextRID(db *DB, segments []logSegment, nextRID u
 	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocator(leafStartSeq))
 	replayDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite), compresspolicy.StreamObservation{})
 	writer.blockCompression = replayDec.Enabled
-	writer.blockCodec = db.valueLogRewriteBlockCodec()
+	if db.valueLogCompressionGoal == CompressionGoalAuto {
+		writer.blockCodec = valuelogBlockCodecFromDB(db.valueLogBlockCodec)
+	} else {
+		writer.blockCodec = db.valueLogRewriteBlockCodec()
+	}
 	writer.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
 	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(replayDec.ZSTDLevel)
 	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(replayDec.ZSTDLevel)
+	if db.valueLogCompressionGoal == CompressionGoalReadLatency {
+		writer.blockBatchMaxKLimit = replayDec.MaxFrameK
+		writer.blockBatchMaxRawCap = replayDec.TargetFrameBytes
+	}
 	return &replayInlineAppender{
 		db:      db,
 		writer:  writer,

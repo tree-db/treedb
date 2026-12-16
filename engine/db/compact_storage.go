@@ -3271,7 +3271,8 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		}
 	}
 	ridAlloc := newRewriteRIDAllocator(nextRID, opts.ReserveRIDs)
-	compactDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierColdCompact), compresspolicy.StreamObservation{})
+	compactIntent := db.compressPolicyIntent(compresspolicy.TierColdCompact)
+	compactDec := compresspolicy.Resolve(compactIntent, compresspolicy.StreamObservation{})
 	compactZSTDLevel := zstdEncoderLevelFromPolicy(compactDec.ZSTDLevel)
 	newWriter := func(startSeq uint32) *rewriteWriter {
 		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, 0, db.valueLogIdentityPins)
@@ -3295,7 +3296,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		leafDictBytes       []byte
 		leafDictUseRawPages bool
 	)
-	if allowRewriteDictForGoal(db.valueLogCompressionGoal, db.valueLogCompression, compactDec) {
+	if allowRewriteDictForIntent(compactIntent) {
 		var (
 			bootstrapWriter *rewriteWriter
 			bootstrapLog    LeafPageLog

@@ -554,6 +554,44 @@ func TestResolve_LegacyOverrideParity(t *testing.T) {
 			wantTargetIsZSTD: true,
 		},
 		{
+			name: "gen0_leaf_auto_explicit_zstd_without_opt_in_uses_minlz",
+			intent: Intent{
+				Goal: GoalAuto,
+				Tier: TierGen0HotLeaf,
+				Override: ExplicitOverride{
+					HasMode:            true,
+					Mode:               ModeAuto,
+					HasAutoPolicy:      true,
+					AutoPolicy:         AutoPolicyBalanced,
+					HasBlockCodec:      true,
+					BlockCodec:         valuelog.BlockCodecZSTD,
+					AllowOuterLeafZSTD: false,
+				},
+			},
+			wantEnabled:      true,
+			wantCodec:        valuelog.BlockCodecMinLZ,
+			wantUpgrade:      true,
+			wantTargetIsZSTD: true,
+		},
+		{
+			name: "gen0_leaf_dict_explicit_zstd_without_opt_in_uses_minlz",
+			intent: Intent{
+				Goal: GoalAuto,
+				Tier: TierGen0HotLeaf,
+				Override: ExplicitOverride{
+					HasMode:            true,
+					Mode:               ModeDict,
+					HasBlockCodec:      true,
+					BlockCodec:         valuelog.BlockCodecZSTD,
+					AllowOuterLeafZSTD: false,
+				},
+			},
+			wantEnabled:      true,
+			wantCodec:        valuelog.BlockCodecMinLZ,
+			wantUpgrade:      true,
+			wantTargetIsZSTD: true,
+		},
+		{
 			name: "goal_auto_no_fsync_disable_generational_writes_zstd_directly",
 			intent: Intent{
 				Goal:       GoalAuto,
@@ -635,6 +673,18 @@ func TestResolve_StreamObservationRefinements(t *testing.T) {
 			t.Fatalf("expected TierGen0HotLeaf Pareto fallback to LZ4 when DisableLeafHotMinLZ=true, got %+v", decLeafFallback)
 		}
 
+		// Identical borderline ratios under GoalStorageDense: Gen 0 hot value
+		// falls back to MinLZ, while TierColdCompact retains ZSTD.
+		obsBorderline := StreamObservation{ObservedMinLZRatio: 0.50, ObservedZSTDRatio: 0.495}
+		decHotDense := Resolve(Intent{Goal: GoalStorageDense, Tier: TierGen0HotValue}, obsBorderline)
+		decColdDense := Resolve(Intent{Goal: GoalStorageDense, Tier: TierColdCompact}, obsBorderline)
+		if decHotDense.Codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("GoalStorageDense Gen 0 hot with borderline ratios=%v, want MinLZ", decHotDense.Codec)
+		}
+		if decColdDense.Codec != valuelog.BlockCodecZSTD || decColdDense.ZSTDLevel != ZSTDLevelBetter {
+			t.Fatalf("GoalStorageDense Cold with borderline ratios=(%v,%v), want (ZSTD,better)", decColdDense.Codec, decColdDense.ZSTDLevel)
+		}
+
 		// Under strict fsync, Gen 0 ZSTD falls back to MinLZ when extra savings are too small.
 		decStrict := Resolve(Intent{
 			Goal:       GoalBalanced,
@@ -678,4 +728,32 @@ func TestResolve_StreamObservationRefinements(t *testing.T) {
 			t.Fatalf("expected UseDict=false above adaptive record size cutoff, got %+v", dec)
 		}
 	})
+}
+
+func TestAllowsDict_Matrix(t *testing.T) {
+	cases := []struct {
+		name   string
+		intent Intent
+		want   bool
+	}{
+		{"balanced_warm", Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite}, true},
+		{"storage_dense_warm", Intent{Goal: GoalStorageDense, Tier: TierGen1WarmRewrite}, true},
+		{"storage_dense_cold", Intent{Goal: GoalStorageDense, Tier: TierColdCompact}, true},
+		{"off_warm", Intent{Goal: GoalOff, Tier: TierGen1WarmRewrite}, false},
+		{"read_latency_warm", Intent{Goal: GoalReadLatency, Tier: TierGen1WarmRewrite}, false},
+		{"write_speed_warm", Intent{Goal: GoalWriteSpeed, Tier: TierGen1WarmRewrite}, false},
+		{"balanced_command_wal", Intent{Goal: GoalBalanced, Tier: TierGen0CommandWAL}, false},
+		{"balanced_column_l0", Intent{Goal: GoalBalanced, Tier: TierGen0ColumnL0}, false},
+		{"legacy_auto_off", Intent{Goal: GoalAuto, Tier: TierGen1WarmRewrite, Override: ExplicitOverride{HasMode: true, Mode: ModeOff}}, false},
+		{"legacy_auto_block_warm", Intent{Goal: GoalAuto, Tier: TierGen1WarmRewrite, Override: ExplicitOverride{HasMode: true, Mode: ModeBlock, HasBlockCodec: true, BlockCodec: valuelog.BlockCodecZSTD}}, true},
+		{"legacy_auto_dict_leaf_no_opt_in", Intent{Goal: GoalAuto, Tier: TierGen0HotLeaf, Override: ExplicitOverride{HasMode: true, Mode: ModeDict, AllowOuterLeafZSTD: false}}, false},
+		{"legacy_auto_dict_leaf_opt_in", Intent{Goal: GoalAuto, Tier: TierGen0HotLeaf, Override: ExplicitOverride{HasMode: true, Mode: ModeDict, AllowOuterLeafZSTD: true}}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AllowsDict(tc.intent); got != tc.want {
+				t.Fatalf("AllowsDict(%s)=%t want %t", tc.name, got, tc.want)
+			}
+		})
+	}
 }

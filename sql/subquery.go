@@ -1710,7 +1710,6 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 	return &memTable{
 		columns:       outCols,
 		populateCols:  src.populateCols,
-		recordSlots:   src.recordSlots,
 		hidden:        outHidden,
 		asPGArrayCols: outAsPGArrayCols,
 		asJSONBCols:   outAsJSONBCols,
@@ -5878,34 +5877,48 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	}
 	extCols := make([]string, baseCols+len(liftedNames))
 	extIdx := make(map[string]int, baseCols+len(liftedNames))
-	// Predicate slots are appended. The original ordinals, qualifier
-	// index and type annotations remain valid. Share immutable metadata
-	// and copy only the indexes or slices extended below.
-	extTbl := &memTable{}
+	var extRoots map[string]bool
+	var extPopulateCols []bool
+	var extDBName string
+	var extCatalogCtx context.Context
+	var extSessionLookup func(string) (string, bool)
+	var extScalarTypes []string
 	if tbl != nil {
-		*extTbl = *tbl
-		extTbl.rows = nil
 		copy(extCols, tbl.columns)
 		for k, v := range tbl.colIndex {
 			extIdx[k] = v
 		}
+		extRoots = tbl.rootAliases
+		extPopulateCols = tbl.populateCols
+		extDBName = tbl.databaseName
+		extCatalogCtx = tbl.catalogCtx
+		extSessionLookup = tbl.sessionLookup
+		extScalarTypes = tbl.scalarTypes
 	}
-	extTbl.columns = extCols
-	extTbl.colIndex = extIdx
 	if needsScalarTypes {
 		// Subquery predicates become identifiers after lifting. Keep their
 		// boolean type for array constructor inference.
 		types := make([]string, len(extCols))
-		copy(types, extTbl.scalarTypes)
-		extTbl.scalarTypes = types
+		copy(types, extScalarTypes)
+		extScalarTypes = types
 	}
 	for i, name := range liftedNames {
 		slot := baseCols + i
 		extCols[slot] = name
 		extIdx[name] = slot
 		if needsScalarTypes {
-			extTbl.scalarTypes[slot] = "BOOL"
+			extScalarTypes[slot] = "BOOL"
 		}
+	}
+	extTbl := &memTable{
+		columns:       extCols,
+		populateCols:  extPopulateCols,
+		colIndex:      extIdx,
+		rootAliases:   extRoots,
+		databaseName:  extDBName,
+		sessionLookup: extSessionLookup,
+		scalarTypes:   extScalarTypes,
+		catalogCtx:    extCatalogCtx,
 	}
 	ce, err := compileMemExpr(rewritten, extTbl, params)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,37 +187,40 @@ func fastPlanOpenBloatedOuterLeafFixture(t *testing.T, encrypted bool) fastPlanF
 		closeNoErr(t, b)
 	}
 
-	// Write one more commit so the previous slot's retired pages advance into
-	// freelist and durable root metadata reflects the accumulated dead pages.
-	b := db.NewBatch().(*Batch)
-	if err := b.SetPointer(fastPlanKey(0), livePtrs[0]); err != nil {
+	// Write two small settle commits so the 2-slot ring advances past the delete
+	// commit and promotes its retired internal pages into allocatable FreeCount,
+	// matching IndexVacuumTriggerReportContext / allocator.Counters().
+	for settle := 0; settle < 2; settle++ {
+		b := db.NewBatch().(*Batch)
+		if err := b.SetPointer(fastPlanKey(settle), livePtrs[settle]); err != nil {
+			closeNoErr(t, b)
+			db.SetLeafPageLog(nil)
+			closeNoErr(t, leafLog)
+			closeNoErr(t, db)
+			t.Fatalf("SetPointer settle %d: %v", settle, err)
+		}
+		if err := b.WriteSync(); err != nil {
+			closeNoErr(t, b)
+			db.SetLeafPageLog(nil)
+			closeNoErr(t, leafLog)
+			closeNoErr(t, db)
+			t.Fatalf("WriteSync settle %d: %v", settle, err)
+		}
 		closeNoErr(t, b)
-		db.SetLeafPageLog(nil)
-		closeNoErr(t, leafLog)
-		closeNoErr(t, db)
-		t.Fatalf("SetPointer settle: %v", err)
 	}
-	if err := b.WriteSync(); err != nil {
-		closeNoErr(t, b)
-		db.SetLeafPageLog(nil)
-		closeNoErr(t, leafLog)
-		closeNoErr(t, db)
-		t.Fatalf("WriteSync settle: %v", err)
-	}
-	closeNoErr(t, b)
 
 	db.SetLeafPageLog(nil)
 	closeNoErr(t, leafLog)
 
-	// Confirm the fixture actually produced index.db freelist+retired bloat.
+	// Confirm the fixture actually produced allocatable index.db freelist bloat
+	// (strictly FreelistFreeCount, matching execution's ReclaimablePages()).
 	db.durablePublishMu.Lock()
 	rec := db.durableRoot.record
 	db.durablePublishMu.Unlock()
-	deadPages := rec.FreelistFreeCount + rec.FreelistRetiredCount
-	if deadPages < compactStorageIndexFreelistReclaimablePages ||
-		compactStorageRatioPPMUint64(deadPages, rec.TotalPages) < compactStorageIndexFreelistReclaimablePPM {
+	if rec.FreelistFreeCount < compactStorageIndexFreelistReclaimablePages ||
+		compactStorageRatioPPMUint64(rec.FreelistFreeCount, rec.TotalPages) < compactStorageIndexFreelistReclaimablePPM {
 		closeNoErr(t, db)
-		t.Fatalf("fixture did not create sufficient index freelist bloat: total=%d free=%d retired=%d",
+		t.Fatalf("fixture did not create sufficient allocatable index freelist bloat: total=%d free=%d retired=%d",
 			rec.TotalPages, rec.FreelistFreeCount, rec.FreelistRetiredCount)
 	}
 
@@ -339,11 +343,35 @@ func TestCompactStorageFastPlan_IndexBloatZeroOuterLeafReads(t *testing.T) {
 			})
 
 			// 2. Automatic O(1) short-circuit via AllowStaleAuditSnapshot (as
-			// used by bgStorageMaintainWorker): zero outer-leaf reads.
-			assertZeroReadMetadataPlan("allow_stale_auto_short_circuit", CompactStorageOptions{
-				Mode:                    CompactStorageDefault,
-				AllowStaleAuditSnapshot: true,
-			})
+			// used by bgStorageMaintainWorker): zero outer-leaf reads on
+			// platforms where online index vacuum is supported. On Windows,
+			// index-vacuum is Unsupported so AllowStaleAuditSnapshot falls back
+			// to the full reachability audit rather than hiding other debt.
+			if runtime.GOOS != "windows" {
+				autoPlan := assertZeroReadMetadataPlan("allow_stale_auto_short_circuit", CompactStorageOptions{
+					Mode:                    CompactStorageDefault,
+					AllowStaleAuditSnapshot: true,
+				})
+				// Verify automatic short-circuit skips per-segment ValueLogGC
+				// iteration (strictly O(1) in both pages and segments).
+				if autoPlan.ValueLogGC.SegmentsTotal != 0 {
+					t.Fatalf("allow_stale_auto_short_circuit should skip per-segment ValueLogGC enrichment, got %+v", autoPlan.ValueLogGC)
+				}
+			} else {
+				winPlan, err := reopened.CompactStoragePlan(context.Background(), CompactStorageOptions{
+					Mode:                    CompactStorageDefault,
+					AllowStaleAuditSnapshot: true,
+				})
+				if err != nil {
+					t.Fatalf("windows AllowStaleAuditSnapshot plan: %v", err)
+				}
+				if winPlan.Audit.MetadataFastPath {
+					t.Fatalf("windows AllowStaleAuditSnapshot should not short-circuit when index-vacuum is unsupported: %+v", winPlan.Audit)
+				}
+				if winPlan.Audit.SharedScans != 1 {
+					t.Fatalf("windows AllowStaleAuditSnapshot SharedScans=%d want 1", winPlan.Audit.SharedScans)
+				}
+			}
 
 			// 3. Exact-parity full audit mode (default options) still performs
 			// the full shared reachability walk and computes ValueLogGC &
@@ -695,7 +723,7 @@ func TestCompactStorageFastPlan_MetadataOnlyCleanDBAndReadOnly(t *testing.T) {
 	}
 }
 
-func TestCompactStorageFastPlan_RetiredCountContributesToMetadataIndexBloat(t *testing.T) {
+func TestCompactStorageFastPlan_RetiredOnlyDoesNotTriggerIndexVacuum(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Open(Options{Dir: dir, DisableBackgroundPrune: true})
 	if err != nil {
@@ -703,9 +731,10 @@ func TestCompactStorageFastPlan_RetiredCountContributesToMetadataIndexBloat(t *t
 	}
 	defer closeNoErr(t, db)
 
-	// Simulate durable root metadata where FreelistFreeCount is 0 but
-	// FreelistRetiredCount alone represents 80% dead pages (as observed on
-	// continuously written DBs before retired pages recycle to free).
+	// Durable root metadata with FreelistFreeCount == 0 and high
+	// FreelistRetiredCount must NOT trigger index-vacuum debt, matching
+	// execution's IndexVacuumTriggerReportContext / allocator.Counters()
+	// (which only counts allocatable FreeCount, not still-pinned RetiredCount).
 	db.durablePublishMu.Lock()
 	orig := db.durableRoot.record
 	db.durableRoot.record.TotalPages = 1000
@@ -719,24 +748,76 @@ func TestCompactStorageFastPlan_RetiredCountContributesToMetadataIndexBloat(t *t
 		db.durablePublishMu.Unlock()
 	})
 
-	plan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+	metaRetiredOnly, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode:         CompactStorageFull,
+		MetadataOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("MetadataOnly retired-only plan: %v", err)
+	}
+	if !metaRetiredOnly.Audit.MetadataFastPath || metaRetiredOnly.Audit.SharedScans != 0 || metaRetiredOnly.Audit.OuterLeafReads != 0 {
+		t.Fatalf("expected O(1) metadata fast path, audit=%+v", metaRetiredOnly.Audit)
+	}
+	if metaRetiredOnly.RemainingDebt.IndexVacuumRequired {
+		t.Fatalf("retired-only pages must not trigger IndexVacuumRequired (planner/executor parity), debt=%+v", metaRetiredOnly.RemainingDebt)
+	}
+	if metaRetiredOnly.RemainingDebt.IndexVacuumFreelistReclaimablePages != 0 {
+		t.Fatalf("FreelistReclaimablePages=%d want 0 for retired-only pages", metaRetiredOnly.RemainingDebt.IndexVacuumFreelistReclaimablePages)
+	}
+
+	autoRetiredOnly, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
 		Mode:                    CompactStorageFull,
 		AllowStaleAuditSnapshot: true,
 	})
 	if err != nil {
-		t.Fatalf("CompactStoragePlan: %v", err)
+		t.Fatalf("AllowStaleAuditSnapshot retired-only plan: %v", err)
 	}
-	if !plan.Audit.MetadataFastPath || plan.Audit.SharedScans != 0 || plan.Audit.OuterLeafReads != 0 {
-		t.Fatalf("expected O(1) metadata fast path for retired-page bloat, audit=%+v", plan.Audit)
+	if autoRetiredOnly.Audit.MetadataFastPath {
+		t.Fatalf("retired-only pages must not auto-short-circuit AllowStaleAuditSnapshot, audit=%+v", autoRetiredOnly.Audit)
 	}
-	if !plan.RemainingDebt.IndexVacuumRequired || plan.RemainingDebt.IndexVacuumReason != "freelist" {
-		t.Fatalf("expected freelist index vacuum debt from FreelistRetiredCount, debt=%+v", plan.RemainingDebt)
+
+	// Once those pages are allocatable in FreelistFreeCount, MetadataOnly
+	// detects freelist debt on every platform, and AllowStaleAuditSnapshot
+	// auto-short-circuits on non-Windows (falling back cleanly on Windows).
+	db.durablePublishMu.Lock()
+	db.durableRoot.record.FreelistFreeCount = 800
+	db.durableRoot.record.FreelistRetiredCount = 0
+	db.durablePublishMu.Unlock()
+
+	metaFree, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode:         CompactStorageFull,
+		MetadataOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("MetadataOnly free-count plan: %v", err)
 	}
-	if plan.RemainingDebt.IndexVacuumFreelistReclaimablePages != 800 {
-		t.Fatalf("FreelistReclaimablePages=%d want 800", plan.RemainingDebt.IndexVacuumFreelistReclaimablePages)
+	if !metaFree.Audit.MetadataFastPath || metaFree.Audit.SharedScans != 0 || metaFree.Audit.OuterLeafReads != 0 {
+		t.Fatalf("expected O(1) metadata fast path for FreeCount bloat, audit=%+v", metaFree.Audit)
 	}
-	if plan.RemainingDebt.IndexVacuumFreelistReclaimableRatioPPM != 800_000 {
-		t.Fatalf("FreelistReclaimableRatioPPM=%d want 800000", plan.RemainingDebt.IndexVacuumFreelistReclaimableRatioPPM)
+	if !metaFree.RemainingDebt.IndexVacuumRequired || metaFree.RemainingDebt.IndexVacuumReason != "freelist" {
+		t.Fatalf("expected freelist index vacuum debt from FreelistFreeCount, debt=%+v", metaFree.RemainingDebt)
+	}
+	if metaFree.RemainingDebt.IndexVacuumFreelistReclaimablePages != 800 || metaFree.RemainingDebt.IndexVacuumFreelistReclaimableRatioPPM != 800_000 {
+		t.Fatalf("unexpected freelist reclaimable metrics: pages=%d ppm=%d",
+			metaFree.RemainingDebt.IndexVacuumFreelistReclaimablePages, metaFree.RemainingDebt.IndexVacuumFreelistReclaimableRatioPPM)
+	}
+
+	autoFree, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode:                    CompactStorageFull,
+		AllowStaleAuditSnapshot: true,
+	})
+	if err != nil {
+		t.Fatalf("AllowStaleAuditSnapshot free-count plan: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if !autoFree.Audit.MetadataFastPath || autoFree.Audit.SharedScans != 0 || autoFree.Audit.OuterLeafReads != 0 {
+			t.Fatalf("expected O(1) metadata fast path for FreeCount bloat, audit=%+v", autoFree.Audit)
+		}
+		if !autoFree.RemainingDebt.IndexVacuumRequired || autoFree.RemainingDebt.IndexVacuumReason != "freelist" {
+			t.Fatalf("expected freelist index vacuum debt, debt=%+v", autoFree.RemainingDebt)
+		}
+	} else if autoFree.Audit.MetadataFastPath {
+		t.Fatalf("windows AllowStaleAuditSnapshot should not short-circuit when index-vacuum is unsupported, audit=%+v", autoFree.Audit)
 	}
 }
 

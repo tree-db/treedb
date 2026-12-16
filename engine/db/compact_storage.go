@@ -189,16 +189,18 @@ type CompactStorageOptions struct {
 	// concurrent writes advance CommitSeq during the scan. Fenced deletion
 	// audits always require exact revalidation, and stale-accepted audits
 	// never update valueLogRefTracker or populate the audit reuse session.
-	// When DryRun is also true and O(1) index freelist/retired metadata
-	// already proves actionable index vacuum debt, CompactStoragePlan takes
-	// the O(1) metadata-first fast path without scanning outer leaf pages.
+	// When DryRun is also true and O(1) index freelist metadata already proves
+	// actionable index vacuum debt, CompactStoragePlan takes the metadata-first
+	// fast path (O(1) in B-tree/payload size; zero index walks or outer-leaf
+	// reads/decryptions, plus O(segment_files) stat usage for Before/After).
 	AllowStaleAuditSnapshot bool
 
-	// MetadataOnly restricts CompactStoragePlan (DryRun) to O(1) metadata-only
-	// debt assessment (durable/allocator freelist free+retired page counts,
-	// warm ref-tracker and leaf-generation cache lookups, and domain file sizes)
-	// without walking the B-tree index or reading/decrypting outer leaf pages in
-	// leaf_vlog. Ignored when DryRun is false.
+	// MetadataOnly restricts CompactStoragePlan (DryRun) to metadata-only debt
+	// assessment (durable/allocator freelist page counts, warm ref-tracker and
+	// leaf-generation cache lookups, and O(segment_files) stat-based domain
+	// usage) without walking the B-tree index or reading/decrypting outer leaf
+	// pages in leaf_vlog (O(1) in database page and payload size). Ignored when
+	// DryRun is false.
 	MetadataOnly bool
 
 	// SyncEachPhase asks rewrite/pack phases to fsync each durable batch.

@@ -77,18 +77,22 @@ var (
 // early if tryAcquire fails on a non-empty batch), guaranteeing deadlock freedom.
 type ingestByteBudget struct {
 	mu    sync.Mutex
-	cond  *sync.Cond
-	limit int64
-	used  int64
-	peak  int64
-	dead  bool
+	cond      *sync.Cond
+	limit     int64
+	used      int64
+	peak      int64
+	dead      bool
+	flushHint chan struct{}
 }
 
 func newIngestByteBudget(limit int64) *ingestByteBudget {
 	if limit <= 0 {
 		limit = defaultIngestLiveByteBudget
 	}
-	b := &ingestByteBudget{limit: limit}
+	b := &ingestByteBudget{
+		limit:     limit,
+		flushHint: make(chan struct{}, 1),
+	}
 	b.cond = sync.NewCond(&b.mu)
 	return b
 }
@@ -121,6 +125,10 @@ func (b *ingestByteBudget) acquire(ctx context.Context, n int64) error {
 	for !b.dead && b.used > 0 && b.used+n > b.limit {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		select {
+		case b.flushHint <- struct{}{}:
+		default:
 		}
 		b.cond.Wait()
 	}
@@ -1060,7 +1068,48 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			return nil
 		}
 
-		for batch := range commitCh {
+		flushAllPending := func() {
+			if workerCtx.Err() != nil {
+				return
+			}
+			if err := flushPendingRaw(); err != nil {
+				recordErr(err)
+			}
+			if err := flushPendingPrebuilt(); err != nil {
+				recordErr(err)
+			}
+			if err := flushPendingRows(); err != nil {
+				recordErr(err)
+			}
+		}
+
+		for {
+			var (
+				batch ingestCommitBatch
+				ok    bool
+			)
+			if len(pendingRawDocs) > 0 || len(pendingRows) > 0 || len(pendingPrebuilt) > 0 {
+				select {
+				case batch, ok = <-commitCh:
+					if !ok {
+						goto commitLoopDone
+					}
+				case <-budget.flushHint:
+					flushAllPending()
+					continue
+				case <-workerCtx.Done():
+					// Drain remaining commitCh items below so senders unblock.
+					batch, ok = <-commitCh
+					if !ok {
+						goto commitLoopDone
+					}
+				}
+			} else {
+				batch, ok = <-commitCh
+				if !ok {
+					goto commitLoopDone
+				}
+			}
 			if workerCtx.Err() != nil {
 				if batch.prepared != nil {
 					batch.prepared.Abandon()
@@ -1258,6 +1307,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				}
 			}
 		}
+	commitLoopDone:
 
 		if workerCtx.Err() == nil {
 			if err := flushPendingRaw(); err != nil {

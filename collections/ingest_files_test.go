@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/tree-db/compress/gzip"
@@ -1944,5 +1945,48 @@ func TestIngestFiles_GlobalByteBudgetAndStandalonePreparedBufs(t *testing.T) {
 	}
 	if peak := ingestByteBudgetTestPeakBytes.Load(); peak <= 0 || peak > 4096 {
 		t.Fatalf("expected peak accounted budget bytes in (0, 4096], got %d", peak)
+	}
+}
+
+func TestIngestFiles_OversizedRowFlushesPendingCommitNoDeadlock(t *testing.T) {
+	// Regression test (Codex P2): with Workers=2, DisablePreparedInsert=true, and
+	// a small ingest byte budget, worker 1 can leave a small batch in committer's
+	// pendingRawDocs while worker 2 waits in ingestByteBudget.acquire for an
+	// oversized row (> budget). The flushHint signal must wake the committer to
+	// flush pendingRawDocs so worker 2 never deadlocks.
+	prevBudget := ingestByteBudgetOverride.Swap(512)
+	defer ingestByteBudgetOverride.Store(prevBudget)
+
+	dataDir := t.TempDir()
+	smallPath := filepath.Join(dataDir, "01_small.ndjson")
+	bigPath := filepath.Join(dataDir, "02_big.ndjson")
+
+	ingestFilesWritePlain(t, smallPath, "{\"_id\":\"s1\",\"v\":\"tiny\"}\n{\"_id\":\"s2\",\"v\":\"tiny2\"}\n")
+	bigPayload := strings.Repeat("Z", 1536)
+	ingestFilesWritePlain(t, bigPath, fmt.Sprintf("{\"_id\":\"big1\",\"payload\":\"%s\"}\n{\"_id\":\"big2\",\"payload\":\"%s\"}\n", bigPayload, bigPayload))
+
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "oversized_budget_docs", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := col.IngestFiles(ctx, []string{smallPath, bigPath}, IngestFilesOptions{
+		Workers:               2,
+		DisablePreparedInsert: true,
+		BatchSize:             100,
+		TargetBatchBytes:      64 << 10,
+		MaxLineBytes:          1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles oversized row with tight budget failed: %v", err)
+	}
+	if res.FilesProcessed != 2 || res.RowsInserted != 4 {
+		t.Fatalf("unexpected result: %+v want files=2 rows=4", res)
+	}
+	for _, id := range []string{"s1", "s2", "big1", "big2"} {
+		doc, err := col.Get([]byte(id))
+		if err != nil || len(doc) == 0 {
+			t.Fatalf("Get(%q): len=%d err=%v", id, len(doc), err)
+		}
 	}
 }

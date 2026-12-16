@@ -198,17 +198,20 @@ use one instant. A transaction keeps its start instant across statements and
 savepoints. In autocommit, each statement uses its own start instant.
 
 TreeDB renders the instant in the execution session's time zone, UTC by
-default, at microsecond precision. For example:
+default, at microsecond precision. Use `SET timezone TO 'America/New_York'`
+to set the time zone for the connection.
 
 ```sql
 CREATE TABLE history (mtime TIMESTAMP);
 INSERT INTO history VALUES (CURRENT_TIMESTAMP) RETURNING mtime;
 ```
 
-Precision modifiers, `TIMESTAMPTZ` and text targets, timestamp expressions
-outside `INSERT ... VALUES`, and explicit casts of `CURRENT_TIMESTAMP` are
-unsupported. Quoted and qualified names follow identifier lookup. Use a
-bound parameter, timestamp literal, or `NULL` as appropriate for the column.
+This support is limited to the bare `CURRENT_TIMESTAMP` expression in
+`VALUES` for a plain `TIMESTAMP` target. It excludes precision arguments,
+precision-qualified target columns, `TIMESTAMPTZ` and text targets, and
+explicit casts of the expression. Quoted and qualified names follow
+identifier lookup. A bound parameter, timestamp literal, or `NULL` still
+works as appropriate for the column.
 
 ## Populating a row type from JSON
 

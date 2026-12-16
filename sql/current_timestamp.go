@@ -2,7 +2,6 @@ package sql
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"treedb.dev/query"
@@ -18,7 +17,7 @@ func HasInsertCurrentTimestamp(stmt Stmt) bool {
 func isInsertCurrentTimestamp(expr Expr) bool {
 	id, ok := expr.(*IdentExpr)
 	return ok && len(id.Parts) == 1 && (len(id.quotedParts) == 0 || !id.quotedParts[0]) &&
-		strings.EqualFold(id.Parts[0], "CURRENT_TIMESTAMP")
+		eqFoldASCII(id.Parts[0], "CURRENT_TIMESTAMP")
 }
 
 type insertStatementTimestampKey struct{}

@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/tree-db/minlz"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -312,7 +313,7 @@ func compressTCAMV5PayloadMinLZ(raw []byte) ([]byte, bool, error) {
 		} else {
 			chunkBuf = chunkBuf[:maxEnc]
 		}
-		compChunk, err := minlz.Encode(chunkBuf, src, minlz.LevelFastestSIMD)
+		compChunk, err := minlz.Encode(chunkBuf, src, valuelog.MinLZEncodeLevel(len(src)))
 		if err != nil {
 			return nil, false, fmt.Errorf("collections: TCAM v5 minlz encode: %w", err)
 		}

@@ -1874,19 +1874,24 @@ func buildBSONColumnarBodyWithActive(s *bsonColumnarEncodeScratch, collection st
 	return body, true
 }
 
-// encodeBSONColumnarMinLZ compresses a columnar body with MinLZ
-// LevelFastestSIMD into dst (len >= minlz.MaxEncodedLen(len(src))), reusing
-// the bounded GC-surviving minlz.BlockEncoder pool.
+// encodeBSONColumnarMinLZ compresses a columnar body with MinLZ into dst
+// (len >= minlz.MaxEncodedLen(len(src))), using scalar LevelFastest below
+// 64 KiB and LevelFastestSIMD at or above 64 KiB via the bounded GC-surviving
+// minlz.BlockEncoder pools.
 func encodeBSONColumnarMinLZ(dst, src []byte) ([]byte, error) {
-	enc := rawKVBatchMinLZSIMDPool.get()
+	pool := rawKVBatchMinLZSIMDPool
+	if commitLogMinLZEncodeLevel(len(src)) == minlz.LevelFastest {
+		pool = rawKVBatchMinLZFastestPool
+	}
+	enc := pool.get()
 	out, err := enc.Encode(dst, src)
-	rawKVBatchMinLZSIMDPool.put(enc)
+	pool.put(enc)
 	return out, err
 }
 
 // tryEncodeCollectionInsertBatchBSONColumnarMinLZTo attempts to encode a
 // uniform-schema BSON insert batch using payload version 7 (lossless
-// BSON-columnar layout + MinLZ LevelFastestSIMD).
+// BSON-columnar layout + calibrated MinLZ).
 func tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
 	active := bsonColumnarActiveEncoders.Add(1)
 	defer bsonColumnarActiveEncoders.Add(-1)

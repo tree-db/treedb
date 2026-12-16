@@ -19,16 +19,17 @@ import (
 	"unsafe"
 
 	"github.com/buger/jsonparser"
-	"github.com/tree-db/minlz"
 	"github.com/pierrec/lz4/v4"
+	"github.com/tidwall/gjson"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/jsonsimd"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"github.com/tidwall/gjson"
+	"treedb.dev/internal/valuelog"
 )
 
 const columnRetainedSemanticStreamV1BlockRows = 2048
@@ -3275,7 +3276,7 @@ func (e *columnRetainedSemanticStreamV1StoredBlockEncoder) encodeWithRawLimitBud
 		buf := make([]byte, headerLen+maximumCompressed)
 		copy(buf, columnRetainedSemanticStreamV1BlockMinLZMagic)
 		copy(buf[len(columnRetainedSemanticStreamV1BlockMinLZMagic):], rawLengthHeader[:headerLen-len(columnRetainedSemanticStreamV1BlockMinLZMagic)])
-		compressed, err := minlz.Encode(buf[headerLen:], raw, minlz.LevelFastestSIMD)
+		compressed, err := minlz.Encode(buf[headerLen:], raw, valuelog.MinLZEncodeLevel(len(raw)))
 		if err != nil || headerLen+len(compressed) >= len(raw) {
 			return raw, nil
 		}

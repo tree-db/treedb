@@ -415,6 +415,50 @@ func (f *File) retirePersistentMmapToDead() {
 	f.retirePersistentMmapToDeadLocked()
 }
 
+func (f *File) takeReusableDeadMappingLocked(minSize int) (ownedMmapV6, bool) {
+	if f == nil || minSize <= 0 || len(f.deadMappings) == 0 {
+		return ownedMmapV6{}, false
+	}
+	// Prefer the smallest intact dead mapping covering minSize so sealed
+	// eviction/re-admission never creates duplicate VMAs for an immutable file.
+	bestIdx := -1
+	for i := range f.deadMappings {
+		owner := f.deadMappings[i]
+		if owner.offset != 0 || len(owner.data) < minSize {
+			continue
+		}
+		if bestIdx < 0 || len(owner.data) < len(f.deadMappings[bestIdx].data) {
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return ownedMmapV6{}, false
+	}
+	owner := f.deadMappings[bestIdx]
+	last := len(f.deadMappings) - 1
+	f.deadMappings[bestIdx] = f.deadMappings[last]
+	f.deadMappings[last] = ownedMmapV6{}
+	f.deadMappings = f.deadMappings[:last]
+	if len(f.deadMappings) == 0 {
+		f.deadMappings = nil
+	}
+	if cur := f.deadMappingsCount.Load(); cur > 0 {
+		f.deadMappingsCount.Add(^uint64(0))
+	}
+	n := uint64(len(owner.data))
+	for {
+		cur := f.deadMappedBytes.Load()
+		var next uint64
+		if cur > n {
+			next = cur - n
+		}
+		if f.deadMappedBytes.CompareAndSwap(cur, next) {
+			break
+		}
+	}
+	return owner, true
+}
+
 func (f *File) retirePersistentMmapToDeadLocked() bool {
 	if f == nil {
 		return false
@@ -639,9 +683,19 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 		f.sealedLazyMmapDeniedCountCap.Store(0)
 		f.sealedLazyMmapDeniedBytesCap.Store(0)
 	}
-	mapping, err := mapOwnedReadOnlyV6(file, int(mapSize))
-	if err != nil {
-		return false
+	var (
+		mapping ownedMmapV6
+		reused  bool
+	)
+	if !f.currentWritable.Load() {
+		mapping, reused = f.takeReusableDeadMappingLocked(int(mapSize))
+	}
+	if !reused {
+		var mmapErr error
+		mapping, mmapErr = mapOwnedReadOnlyV6(file, int(mapSize))
+		if mmapErr != nil {
+			return false
+		}
 	}
 	// Keep the old live mapping and unsafe views unchanged on mmap failure.
 	if data != nil {
@@ -657,9 +711,15 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 		f.deadMappingsCount.Add(1)
 		f.deadMappedBytes.Add(uint64(len(data)))
 	}
-	f.currentMappingV6 = mapping
+	if mapping.constructor {
+		f.currentMappingV6 = mapping
+	} else {
+		f.currentMappingV6 = ownedMmapV6{}
+	}
 	f.mmapData.Store(mapping.data)
-	f.remapCount.Add(1)
+	if !reused {
+		f.remapCount.Add(1)
+	}
 	return true
 }
 

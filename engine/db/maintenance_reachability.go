@@ -241,7 +241,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 	}
 	result.counters.RootSets = uint64(len(roots))
-	directValueLogProjection := valueLogRootCount == 1
+	sharedSubtrees := len(opts.ProtectedRootIDs) > 0 ||
+		len(opts.ProtectedSystemRootIDs) > 0 ||
+		(opts.ExplicitRootIDs != nil && len(roots) > 1)
+	directValueLogProjection := valueLogRootCount == 1 || (!sharedSubtrees && valueLogRootCount > 0)
 
 	type valueLogSegmentTally struct {
 		references uint64
@@ -271,21 +274,27 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 	}
 	verifyAlways := snap.idx.pager.VerifyOnRead()
-	useMemo := collectValueLog || (opts.ExcludePrimaryLeafFileIDs && collectLeafFiles)
 	leafCacheOnly := collectLeafTotals && !collectLeafFiles && !collectValueLog && !opts.DisableLeafSubtreeCache && !verifyAlways
+	// When no protected/explicit roots share subtrees and we are not relying on
+	// per-page subtree caching, stream outer leaves in bounded sorted batches
+	// without retaining O(internal_pages) memo/leafTotals maps.
+	streamDirect := !sharedSubtrees && !leafCacheOnly && !(opts.ExcludePrimaryLeafFileIDs && collectLeafFiles) && (!collectValueLog || directValueLogProjection)
+	useMemo := !streamDirect && (collectValueLog || (opts.ExcludePrimaryLeafFileIDs && collectLeafFiles))
 	var memo map[uint64]memoEntry
 	var leafMemo map[uint64]leafGenerationSubtreeStats
 	if useMemo {
 		memo = make(map[uint64]memoEntry, 64)
-	} else {
+	} else if !streamDirect {
 		leafMemo = make(map[uint64]leafGenerationSubtreeStats, 64)
 	}
+	const maxPendingOuterLeaves = 524288
 	childStacks := make([][]uint64, 0, 8)
 	type pendingOuterLeaf struct {
 		pageID uint64
 		ptr    page.LeafLogPtr
 	}
 	var pendingOuterLeaves []pendingOuterLeaf
+	var flushPendingOuterLeaves func(runValueLog bool) error
 
 	scanLeafValues := func(n node.Node, entry *memoEntry, isOuterLeaf bool) error {
 		count := n.Count()
@@ -422,26 +431,28 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 
 	var walk func(uint64, int, bool, bool) (leafGenerationSubtreeStats, error)
 	walk = func(pageID uint64, depth int, valueLogProjection, recordLeafFiles bool) (leafGenerationSubtreeStats, error) {
-		if useMemo {
-			if entry, ok := memo[pageID]; ok {
-				if valueLogProjection && !entry.valueLogComplete {
-					return nil, fmt.Errorf("maintenance reachability: value-log projection reached protected-only memo page %d", pageID)
+		if !streamDirect {
+			if useMemo {
+				if entry, ok := memo[pageID]; ok {
+					if valueLogProjection && !entry.valueLogComplete {
+						return nil, fmt.Errorf("maintenance reachability: value-log projection reached protected-only memo page %d", pageID)
+					}
+					if recordLeafFiles && !entry.leafFilesRecorded {
+						recordMemoLeafFiles(pageID)
+					}
+					result.counters.MemoHits++
+					return entry.leafTotals, nil
 				}
-				if recordLeafFiles && !entry.leafFilesRecorded {
-					recordMemoLeafFiles(pageID)
-				}
+			} else if stats, ok := leafMemo[pageID]; ok {
 				result.counters.MemoHits++
-				return entry.leafTotals, nil
-			}
-		} else if stats, ok := leafMemo[pageID]; ok {
-			result.counters.MemoHits++
-			return stats, nil
-		}
-		if leafCacheOnly {
-			if stats, ok := db.loadLeafGenerationSubtreeStats(pageID); ok {
-				result.counters.MemoHits++
-				leafMemo[pageID] = stats
 				return stats, nil
+			}
+			if leafCacheOnly {
+				if stats, ok := db.loadLeafGenerationSubtreeStats(pageID); ok {
+					result.counters.MemoHits++
+					leafMemo[pageID] = stats
+					return stats, nil
+				}
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -529,6 +540,17 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						entry.leafFileIDs = append(entry.leafFileIDs, ptr.FileID)
 					}
 				}
+				if streamDirect {
+					if leafScan != nil || valueLogProjection {
+						pendingOuterLeaves = append(pendingOuterLeaves, pendingOuterLeaf{pageID: pageID, ptr: ptr})
+						if len(pendingOuterLeaves) >= maxPendingOuterLeaves {
+							if flushErr := flushPendingOuterLeaves(valueLogProjection); flushErr != nil {
+								return flushErr
+							}
+						}
+					}
+					return nil
+				}
 				if leafScan != nil {
 					result.leafFrameProjections++
 					var visitErr error
@@ -545,17 +567,31 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			if err != nil {
 				return nil, err
 			}
-			entry.children = append(entry.children, children...)
-			childStacks[depth] = children[:0]
-			for _, childID := range children {
-				childTotals, err := walk(childID, depth+1, valueLogProjection, recordLeafFiles)
-				if err != nil {
-					return nil, err
+			if streamDirect {
+				childStacks[depth] = children
+				for i := 0; i < len(children); i++ {
+					if _, err := walk(children[i], depth+1, valueLogProjection, recordLeafFiles); err != nil {
+						childStacks[depth] = children[:0]
+						return nil, err
+					}
 				}
-				entry.leafTotals = mergeLeafGenerationTotals(entry.leafTotals, childTotals)
+				childStacks[depth] = children[:0]
+			} else {
+				entry.children = append(entry.children, children...)
+				childStacks[depth] = children[:0]
+				for _, childID := range children {
+					childTotals, err := walk(childID, depth+1, valueLogProjection, recordLeafFiles)
+					if err != nil {
+						return nil, err
+					}
+					entry.leafTotals = mergeLeafGenerationTotals(entry.leafTotals, childTotals)
+				}
 			}
 		default:
 			return nil, fmt.Errorf("maintenance reachability: invalid page type %d on page %d", n.Type(), pageID)
+		}
+		if streamDirect {
+			return nil, nil
 		}
 		if useMemo {
 			memo[pageID] = entry
@@ -613,7 +649,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		return nil
 	}
 
-	flushPendingOuterLeaves := func() error {
+	flushPendingOuterLeaves = func(runValueLog bool) error {
 		if len(pendingOuterLeaves) == 0 {
 			return nil
 		}
@@ -634,6 +670,25 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				return cmp.Compare(a.pageID, b.pageID)
 			})
+		}
+
+		if streamDirect && leafScan != nil {
+			for i, item := range pendingOuterLeaves {
+				if i&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				result.leafFrameProjections++
+				var visitErr error
+				result.leafGenerationLive.Generations, visitErr = db.scanLeafGenerationPtrTotals(leafScan, result.leafGenerationLive.Generations, item.ptr)
+				if visitErr != nil {
+					return visitErr
+				}
+			}
+		}
+		if !runValueLog {
+			return nil
 		}
 
 		// Process sorted pendingOuterLeaves in bounded waves (aligned on
@@ -1007,10 +1062,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if err != nil {
 			return result, err
 		}
-		if err := flushPendingOuterLeaves(); err != nil {
+		if err := flushPendingOuterLeaves(valueLogProjection); err != nil {
 			return result, err
 		}
-		if collectLeafTotals {
+		if collectLeafTotals && stats != nil {
 			result.leafGenerationLive.Generations = mergeLeafGenerationTotals(result.leafGenerationLive.Generations, stats)
 		}
 		if valueLogProjection && !directValueLogProjection {

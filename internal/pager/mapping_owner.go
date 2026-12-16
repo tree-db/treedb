@@ -27,6 +27,13 @@ type mappingOwner struct {
 // disk footprint for small databases.
 const adaptiveMmapSpanTargetBytes int64 = 4 << 20
 
+const (
+	openMmapSpanMediumFileBytes int64 = 64 << 20
+	openMmapSpanMediumTarget    int64 = 64 << 20
+	openMmapSpanLargeFileBytes  int64 = 4 << 30
+	openMmapSpanLargeTarget     int64 = 256 << 20
+)
+
 func maxMmapSpanChunks(chunkSize int64) int {
 	if !nativePartialMappingSupported() || chunkSize <= 0 || chunkSize >= adaptiveMmapSpanTargetBytes {
 		return 1
@@ -35,6 +42,35 @@ func maxMmapSpanChunks(chunkSize int64) int {
 		return 1
 	}
 	return int(adaptiveMmapSpanTargetBytes / chunkSize)
+}
+
+// openMmapSpanChunks returns the maximum number of chunks to coalesce into a
+// single OS mmap call when opening an existing file of size fileSize. Small
+// files keep the 4 MiB span target, while multi-gigabyte index.db files
+// coalesce up to 256 MiB per mapping so they stay far below Linux's default
+// vm.max_map_count (65530).
+func openMmapSpanChunks(chunkSize, fileSize int64) int64 {
+	if !nativePartialMappingSupported() || chunkSize <= 0 {
+		return 1
+	}
+	target := adaptiveMmapSpanTargetBytes
+	switch {
+	case fileSize >= openMmapSpanLargeFileBytes:
+		target = openMmapSpanLargeTarget
+	case fileSize >= openMmapSpanMediumFileBytes:
+		target = openMmapSpanMediumTarget
+	}
+	if chunkSize >= target || target%chunkSize != 0 {
+		return int64(maxMmapSpanChunks(chunkSize))
+	}
+	maxIntBytes := int64(^uint(0) >> 1)
+	if target > maxIntBytes {
+		target = (maxIntBytes / chunkSize) * chunkSize
+	}
+	if target <= chunkSize {
+		return 1
+	}
+	return target / chunkSize
 }
 
 // ExpectedAllocatedSize returns the steady-state file size (in bytes) that an

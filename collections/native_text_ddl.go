@@ -19,9 +19,6 @@ func (c *Collection) nativeMutateTextIndex(request *nativeTextIndexDDL) (*Collec
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
-	if c.nativeJSON.db.CommandWALEnabled() {
-		return nil, fmt.Errorf("%w: collection catalog text index mutation is rejected under command_wal_v2 until catalog text index commands are supported", backenddb.ErrCommandWALRejected)
-	}
 	if err := c.nativeJSON.db.PrepareNativeProducer(); err != nil {
 		return nil, err
 	}

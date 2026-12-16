@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"reflect"
+	"strings"
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
@@ -14,9 +15,9 @@ import (
 	"treedb.dev/internal/tree"
 )
 
-// A schema transition changes scalar indexes only. In particular a malformed
-// catalog frame cannot change storage interpretation, collection identity or
-// any typed/vector/text configuration through this command.
+// A schema transition changes scalar, vector, or text indexes only. In
+// particular a malformed catalog frame cannot change storage interpretation,
+// collection identity, or typed/columnar configuration through this command.
 func decodeNativeIndexMutation(payload []byte) (commitlog.CatalogIndexMutationPayload, CollectionMeta, CollectionMeta, error) {
 	p, err := commitlog.DecodeCatalogIndexMutationPayload(payload)
 	if err != nil {
@@ -44,6 +45,7 @@ func decodeNativeIndexMutation(payload []byte) (commitlog.CatalogIndexMutationPa
 	same := before
 	same.Indexes = after.Indexes
 	same.VectorIndexes = after.VectorIndexes
+	same.TextIndexes = after.TextIndexes
 	same, err = nativeJSONMeta(same)
 	if err != nil {
 		return p, before, after, err
@@ -51,10 +53,97 @@ func decodeNativeIndexMutation(payload []byte) (commitlog.CatalogIndexMutationPa
 	if !sameCollectionMeta(same, after) {
 		return p, before, after, backenddb.ErrNativeSemanticUnsupported
 	}
+	if !reflect.DeepEqual(before.TextIndexes, after.TextIndexes) {
+		if before.Options.ColumnStore != nil || after.Options.ColumnStore != nil || !nativeTextDocumentFormat(after.Options.DocumentFormat) {
+			return p, before, after, backenddb.ErrNativeSemanticUnsupported
+		}
+		for _, def := range after.TextIndexes {
+			if prev, existed := findTextIndex(before.TextIndexes, def.Name); !existed || !reflect.DeepEqual(prev, def) {
+				normalizedDef, normErr := normalizeTextIndexDefinition(def)
+				if normErr != nil || normalizedDef.Version != TextIndexVersionV2 {
+					return p, before, after, backenddb.ErrNativeSemanticUnsupported
+				}
+			}
+		}
+	}
 	if before.Options.ColumnStore != nil && !nativeIndexSubsetRemoval(before.Indexes, after.Indexes) {
 		return p, before, after, backenddb.ErrNativeSemanticUnsupported
 	}
 	return p, before, after, nil
+}
+
+func replayBuildTextIndexDomains(
+	snapshot *backenddb.Snapshot,
+	token backenddb.StateToken,
+	after CollectionMeta,
+	addedTextDefs []TextIndexDefinition,
+	noAdmission func(uint64) error,
+) ([]nativeJSONDomainChange, error) {
+	if len(addedTextDefs) == 0 {
+		return nil, nil
+	}
+	primaryName := collectionPrimaryRootName(after.Name)
+	if _, err := snapshot.GetAtRoot(token.SystemRootPageID, []byte(systemCollectionRootOverlayKey(primaryName))); err == nil {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	} else if !errors.Is(err, tree.ErrKeyNotFound) {
+		return nil, err
+	}
+	primaryRoot := uint64(0)
+	if encoded, err := snapshot.GetAtRoot(token.SystemRootPageID, []byte(systemCollectionRootKey(primaryName))); err == nil {
+		primaryRoot, err = decodeRootID(encoded)
+		if err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, tree.ErrKeyNotFound) {
+		return nil, err
+	}
+	roots := map[string]uint64{primaryName: primaryRoot}
+	opts, err := collectionPlannerOptions(after)
+	if err != nil {
+		return nil, err
+	}
+	if normalizedDocumentFormat(after.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+		templateName := collectionTemplateRootName(after.Name)
+		if _, err = snapshot.GetAtRoot(token.SystemRootPageID, []byte(systemCollectionRootOverlayKey(templateName))); err == nil {
+			return nil, backenddb.ErrNativeSemanticUnsupported
+		} else if !errors.Is(err, tree.ErrKeyNotFound) {
+			return nil, err
+		}
+		templateRoot := uint64(0)
+		if encoded, err := snapshot.GetAtRoot(token.SystemRootPageID, []byte(systemCollectionRootKey(templateName))); err == nil {
+			templateRoot, err = decodeRootID(encoded)
+			if err != nil {
+				return nil, err
+			}
+		} else if !errors.Is(err, tree.ErrKeyNotFound) {
+			return nil, err
+		}
+		roots[templateName] = templateRoot
+		opts.templateResolver = &templateV1SnapshotResolver{snap: snapshot, rootID: templateRoot}
+	}
+	catalog := newCollectionCatalog(after, roots)
+	var out []nativeJSONDomainChange
+	for _, def := range addedTextDefs {
+		part, err := func() ([]nativeJSONDomainChange, error) {
+			plan, err := buildCreateTextIndexBackfillPlan(snapshot, catalog, def, opts)
+			if err != nil {
+				return nil, err
+			}
+			defer resetCollectionTables(plan.tables)
+			return nativeTextTables(plan.rootNames, plan.policies, plan.tables, noAdmission)
+		}()
+		if err != nil {
+			return nil, err
+		}
+		for i := range part {
+			if len(part[i].entries) == 0 {
+				continue
+			}
+			part[i].name = strings.TrimPrefix(part[i].name, after.Name+"/")
+			out = append(out, part[i])
+		}
+	}
+	return out, nil
 }
 
 // Startup rebuilds index domains from the exact preceding physical cut and
@@ -200,6 +289,19 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 			return err
 		}
 	}
+	var addedTextDefs []TextIndexDefinition
+	for _, def := range after.TextIndexes {
+		if prev, existed := findTextIndex(before.TextIndexes, def.Name); !existed || !reflect.DeepEqual(prev, def) {
+			addedTextDefs = append(addedTextDefs, def)
+		}
+	}
+	if len(addedTextDefs) > 0 {
+		textDomains, err := replayBuildTextIndexDomains(snapshot, token, after, addedTextDefs, noAdmission)
+		if err != nil {
+			return err
+		}
+		domains = append(domains, textDomains...)
+	}
 	effects, err := nativeIndexCatalogEffects(before, after, metadata, p.Incarnation, counter, noAdmission)
 	if err != nil {
 		return err
@@ -227,7 +329,7 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 		}
 	}
 	for _, domain := range domains {
-		if !nativeIndexDomain(domain.name) {
+		if !nativeIndexDomain(domain.name) && !nativeTextDomainDeclared(after, domain.name) {
 			continue // Preserve original primary/template domains.
 		}
 		delta := batch.New(nil, int(^uint(0)>>1))
@@ -257,7 +359,7 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 		}
 	}
 	// Explicit zero descriptors distinguish an empty new index from stale roots.
-	if !pureDrop {
+	if !pureDrop && !reflect.DeepEqual(before.Indexes, after.Indexes) {
 		for _, index := range after.Indexes {
 			found := false
 			for _, d := range domains {
@@ -265,6 +367,23 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 			}
 			if !found {
 				if err = system.Set([]byte(systemCollectionRootKey(collectionSecondaryRootName(p.Collection, index.Name))), make([]byte, 8)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, def := range addedTextDefs {
+		for _, fullRoot := range collectionTextRootNamesForDefinition(after.Name, def) {
+			rel := strings.TrimPrefix(fullRoot, after.Name+"/")
+			found := false
+			for _, d := range domains {
+				if d.name == rel {
+					found = true
+					break
+				}
+			}
+			if !found {
+				if err = system.Set([]byte(systemCollectionRootKey(fullRoot)), make([]byte, 8)); err != nil {
 					return err
 				}
 			}

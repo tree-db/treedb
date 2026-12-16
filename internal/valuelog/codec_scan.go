@@ -71,44 +71,71 @@ func ReaderAtHasAnyBlockCodecFramesContext(ctx context.Context, r io.ReaderAt, s
 		}
 		return false
 	}
-	var (
-		recordHeader [HeaderSize]byte
-		frameHeader  [FrameHeaderSize]byte
-		off          int64
+	const (
+		headerAndFrameSize = HeaderSize + FrameHeaderSize
+		maxScanBufBytes    = 256 << 10
 	)
-	for size-off >= int64(HeaderSize+FrameHeaderSize) {
-		if ctx != nil {
+	bufSize := size
+	if bufSize > maxScanBufBytes {
+		bufSize = maxScanBufBytes
+	}
+	if bufSize < headerAndFrameSize {
+		bufSize = headerAndFrameSize
+	}
+	buf := make([]byte, int(bufSize))
+	var (
+		bufStart int64
+		bufEnd   int64
+		off      int64
+		steps    int
+		prevSpan int64
+	)
+	for size-off >= int64(headerAndFrameSize) {
+		if ctx != nil && steps&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return false, false, err
 			}
 		}
-		if _, err := r.ReadAt(recordHeader[:], off); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return false, true, nil
+		steps++
+		if off < bufStart || off+int64(headerAndFrameSize) > bufEnd {
+			want := int64(len(buf))
+			// When consecutive records are >= 256 KiB apart (large-value segments),
+			// avoid reading 256 KiB of payload that would immediately be skipped;
+			// read only the 32-byte header+frame prefix instead.
+			if prevSpan >= maxScanBufBytes {
+				want = headerAndFrameSize
 			}
-			return false, false, err
-		}
-		if recordHeader[4] != Version {
-			return false, true, nil
-		}
-		bodyLen := int64(binary.LittleEndian.Uint32(recordHeader[16:20]))
-		if bodyLen < 0 || bodyLen > size-off-int64(HeaderSize) {
-			return false, true, nil
-		}
-		if recordHeader[5]&recordFlagGrouped != 0 && bodyLen >= int64(FrameHeaderSize) {
-			if _, err := r.ReadAt(frameHeader[:], off+int64(HeaderSize)); err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if rem := size - off; rem < want {
+				want = rem
+			}
+			n, err := r.ReadAt(buf[:want], off)
+			if n < headerAndFrameSize {
+				if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 					return false, true, nil
 				}
 				return false, false, err
 			}
+			bufStart = off
+			bufEnd = off + int64(n)
+		}
+		hdr := buf[off-bufStart : off-bufStart+int64(headerAndFrameSize)]
+		if hdr[4] != Version {
+			return false, true, nil
+		}
+		bodyLen := int64(binary.LittleEndian.Uint32(hdr[16:20]))
+		if bodyLen < 0 || bodyLen > size-off-int64(HeaderSize) {
+			return false, true, nil
+		}
+		if hdr[5]&recordFlagGrouped != 0 && bodyLen >= int64(FrameHeaderSize) {
+			frameHeader := hdr[HeaderSize:]
 			if frameHeader[0] == FrameVersion &&
 				frameHeader[1]&FrameFlagCompressed != 0 &&
 				matchesTarget(BlockCodec(frameHeader[3])) {
 				return true, true, nil
 			}
 		}
-		off += int64(HeaderSize) + bodyLen
+		prevSpan = int64(HeaderSize) + bodyLen
+		off += prevSpan
 	}
 	return false, true, nil
 }

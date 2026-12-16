@@ -477,3 +477,75 @@ func TestFileSealedCodecEpochRejectsStaleLatchAcrossPromoteDemote(t *testing.T) 
 		t.Fatalf("matching MinLZ latch = (%v, %v), want (true, true)", has, known)
 	}
 }
+
+type codecScanCountingReaderAt struct {
+	inner     io.ReaderAt
+	calls     int
+	bytesRead int64
+}
+
+func (c *codecScanCountingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.calls++
+	n, err := c.inner.ReadAt(p, off)
+	c.bytesRead += int64(n)
+	return n, err
+}
+
+func TestReaderAtHasAnyBlockCodecFramesContext_BufferedReadCoalescing(t *testing.T) {
+	compressible := [][]byte{
+		bytes.Repeat([]byte("zstd-buffered-scan-record-payload-"), 16),
+	}
+	zstdFrame := writeTestBlockCodecSegmentBytes(t, BlockCodecZSTD, true, compressible)
+	const frameCount = 1000
+	data := make([]byte, 0, len(zstdFrame)*frameCount)
+	for i := 0; i < frameCount; i++ {
+		data = append(data, zstdFrame...)
+	}
+
+	cr := &codecScanCountingReaderAt{inner: bytes.NewReader(data)}
+	has, complete, err := ReaderAtHasAnyBlockCodecFramesContext(
+		context.Background(), cr, int64(len(data)), BlockCodecLZ4, BlockCodecMinLZ,
+	)
+	if err != nil || !complete || has {
+		t.Fatalf("scan = (has=%v complete=%v err=%v), want (false, true, nil)", has, complete, err)
+	}
+	// Unbuffered scanning would issue 2*frameCount (=2000) ReadAt calls; the
+	// 256 KiB sequential buffer should coalesce them to a tiny handful.
+	maxExpectedCalls := (len(data)/(256<<10) + 2) * 2
+	if cr.calls > maxExpectedCalls {
+		t.Fatalf("buffered scan issued %d ReadAt calls for %d frames (%d bytes), want <= %d", cr.calls, frameCount, len(data), maxExpectedCalls)
+	}
+
+	// Appending a single LZ4 frame at the end must still be detected across buffer boundaries.
+	lz4Frame := writeTestBlockCodecSegmentBytes(t, BlockCodecLZ4, true, compressible)
+	withTail := append(append([]byte(nil), data...), lz4Frame...)
+	cr2 := &codecScanCountingReaderAt{inner: bytes.NewReader(withTail)}
+	has, complete, err = ReaderAtHasAnyBlockCodecFramesContext(
+		context.Background(), cr2, int64(len(withTail)), BlockCodecLZ4, BlockCodecMinLZ,
+	)
+	if err != nil || !complete || !has {
+		t.Fatalf("tail LZ4 scan = (has=%v complete=%v err=%v), want (true, true, nil)", has, complete, err)
+	}
+
+	// Large records (>= 256 KiB apart): after the first record reveals large
+	// spacing, subsequent header probes must read only 32 bytes instead of 256 KiB.
+	const largeBodyLen = 300 << 10
+	const largeRecords = 6
+	largeSeg := make([]byte, (HeaderSize+largeBodyLen)*largeRecords)
+	for i := 0; i < largeRecords; i++ {
+		off := i * (HeaderSize + largeBodyLen)
+		largeSeg[off+4] = Version
+		binary.LittleEndian.PutUint32(largeSeg[off+16:off+20], uint32(largeBodyLen))
+	}
+	cr3 := &codecScanCountingReaderAt{inner: bytes.NewReader(largeSeg)}
+	has, complete, err = ReaderAtHasAnyBlockCodecFramesContext(
+		context.Background(), cr3, int64(len(largeSeg)), BlockCodecLZ4, BlockCodecMinLZ,
+	)
+	if err != nil || !complete || has {
+		t.Fatalf("large-record scan = (has=%v complete=%v err=%v), want (false, true, nil)", has, complete, err)
+	}
+	// First record reads 256 KiB; remaining 5 records read 32 bytes each.
+	if maxBytes := int64((256 << 10) + (largeRecords-1)*(HeaderSize+FrameHeaderSize)); cr3.bytesRead > maxBytes {
+		t.Fatalf("large-record scan read %d bytes, want <= %d (avoid 256 KiB over-read on sparse large records)", cr3.bytesRead, maxBytes)
+	}
+}

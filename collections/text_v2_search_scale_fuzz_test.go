@@ -215,6 +215,19 @@ func TestSearchTextV2_OversizedTopKSingleTermANDNonNative(t *testing.T) {
 	}
 }
 
+type cancelAfterNContext struct {
+	context.Context
+	remaining int
+}
+
+func (c *cancelAfterNContext) Err() error {
+	if c.remaining <= 0 {
+		return context.Canceled
+	}
+	c.remaining--
+	return nil
+}
+
 func TestSearchTextContext_CancellationNonRLS(t *testing.T) {
 	_, _, col := seedHighFreqTextV2Collection(t, 200, true)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -231,6 +244,24 @@ func TestSearchTextContext_CancellationNonRLS(t *testing.T) {
 		}
 		if errors.Is(err, ErrTextIndexUnavailable) {
 			t.Fatalf("disableBlockMax=%v: canceled context must not be wrapped as ErrTextIndexUnavailable: %v", disableBlockMax, err)
+		}
+	}
+
+	// Deterministic mid-scan cancellation across OR, AND, and phrase Block-Max paths.
+	midQueries := []TextSearchOptions{
+		{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorOR, TopK: 10},
+		{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorAND, TopK: 10},
+		{IndexName: "fts", Phrase: &TextSearchPhraseQuery{Query: "storage engine"}, TopK: 10},
+		{IndexName: "fts", Query: "the engine", Operator: TextSearchOperatorOR, TopK: 10, textV2DisableBlockMax: true},
+	}
+	for i, q := range midQueries {
+		midCtx := &cancelAfterNContext{Context: context.Background(), remaining: 3}
+		resp, err := col.SearchTextContext(midCtx, q)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("mid-scan[%d]: expected context.Canceled, got %v", i, err)
+		}
+		if errors.Is(err, ErrTextIndexUnavailable) || resp.Stats.FailClosedReason != "" {
+			t.Fatalf("mid-scan[%d]: cancellation wrapped as unavailable/corrupt: err=%v reason=%q", i, err, resp.Stats.FailClosedReason)
 		}
 	}
 }

@@ -57,7 +57,7 @@ func executeTextV2PhraseSearchAtSnapshotContext(
 	uniqueTerms := uniqueSortedTextSearchTerms(append([]string(nil), phrase.terms...))
 	ctx, err := newTextV2SearchContext(snap, catalog, idx, uniqueTerms)
 	if err != nil {
-		return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+		return textV2FailClosedOrCanceled(ctx, response, err)
 	}
 	ctx.reqCtx = reqCtx
 	textSearchExplainBindV2Context(response.Explain, ctx, uniqueTerms, nil)
@@ -68,7 +68,7 @@ func executeTextV2PhraseSearchAtSnapshotContext(
 	}
 	allowSet, err := newTextV2SearchOrdinalAllowSet(snap, catalog, ctx, opts.scalarAllowedIDs())
 	if err != nil {
-		return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+		return textV2FailClosedOrCanceled(ctx, response, err)
 	}
 	textSearchExplainBindV2Context(response.Explain, ctx, uniqueTerms, allowSet)
 	if allowSet != nil {
@@ -148,7 +148,7 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 	for _, term := range scanTerms {
 		state, err := newTextV2ANDBlockMaxTermState(snap, catalog, ctx, term, fieldCount)
 		if err != nil {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		states = append(states, state)
 	}
@@ -206,7 +206,7 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 		if first > last {
 			progressed, err := skipTextV2ANDBlockMaxNonOverlappingBlocks(ctx, states, fieldCount, first, &response.Stats)
 			if err != nil {
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 			if !progressed {
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, errMalformedTextStorage("text-v2 phrase block-max failed to advance non-overlapping blocks"))
@@ -218,7 +218,7 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 
 		if allowSet != nil && !allowSet.intersects(first, last) {
 			if err := skipTextV2ANDBlockMaxOverlapThrough(ctx, states, fieldCount, last, &response.Stats, true); err != nil {
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 			continue
 		}
@@ -233,19 +233,19 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 				tightCombinedUpperBound := 0.0
 				for _, state := range canonicalStates {
 					if err := tightenTextV2BlockMaxStateUpperBound(snap, catalog, ctx, &cache, allowSet, state, &response.Stats); err != nil {
-						return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+						return textV2FailClosedOrCanceled(ctx, response, err)
 					}
 					tightCombinedUpperBound += state.upperBound
 				}
 				var err error
 				canSkip, err = textV2SearchTightUpperBoundSkipsRange(snap, catalog, ctx, &cache, allowSet, tightCombinedUpperBound, first, last, &top)
 				if err != nil {
-					return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+					return textV2FailClosedOrCanceled(ctx, response, err)
 				}
 			}
 			if canSkip {
 				if err := skipTextV2ANDBlockMaxOverlapThrough(ctx, states, fieldCount, last, &response.Stats, false); err != nil {
-					return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+					return textV2FailClosedOrCanceled(ctx, response, err)
 				}
 				continue
 			}
@@ -271,7 +271,7 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 				}
 				return textSearchFailClosed(response, reason, err)
 			}
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if stale {
 			return fallback()
@@ -307,16 +307,16 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 		}
 		if resultMode != textSearchResultScoreOnly {
 			if err := populateTextV2SearchResultMatchesFromCandidate(snap, catalog, ctx, idx, candidate.detail, resultMode, &result, &response.Stats); err != nil {
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 		}
 		if response.Explain != nil {
 			norm, ok, err := cache.normEntry(snap, catalog, ctx, candidate.ordinal, &response.Stats)
 			if err != nil || !ok {
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 			if err := textSearchExplainAppendV2CandidateScore(response.Explain, result, candidate.detail, uniqueTerms, ctx, norm); err != nil {
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 		}
 		response.Results[i] = result
@@ -636,7 +636,7 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 			if ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
 				return response, err
 			}
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if truncated {
 			response.Stats.PostingsScanNanos += uint64(time.Since(scanStart).Nanoseconds())
@@ -670,14 +670,14 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 		legacyPhraseIter++
 		norm, ok, err := cache.normEntry(snap, catalog, ctx, candidate.ordinal, &response.Stats)
 		if err != nil {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if !ok || norm.tombstoned() {
 			continue
 		}
 		docMap, ok, err := cache.identityEntry(snap, catalog, ctx, candidate.ordinal)
 		if err != nil {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if !ok {
 			continue
@@ -701,7 +701,7 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 				}
 				return textSearchFailClosed(response, reason, err)
 			}
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if !matched {
 			continue
@@ -709,7 +709,7 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 		response.Stats.TextPhraseCandidatesMatched++
 		score, err := scoreTextV2SearchCandidate(candidate, uniqueTerms, ctx, norm)
 		if err != nil {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		candidate.generation = norm.Generation
 		candidate.documentID = docMap.appendTo(candidate.documentID[:0])
@@ -743,15 +743,15 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 			ScoreKind:  HybridScoreKindBM25F,
 		}
 		if err := populateTextV2SearchResultMatchesFromCandidate(snap, catalog, ctx, idx, candidate, resultMode, &result, &response.Stats); err != nil {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+			return textV2FailClosedOrCanceled(ctx, response, err)
 		}
 		if response.Explain != nil {
 			norm, ok, err := cache.normEntry(snap, catalog, ctx, candidate.ordinal, &response.Stats)
 			if err != nil || !ok {
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 			if err := textSearchExplainAppendV2CandidateScore(response.Explain, result, candidate, uniqueTerms, ctx, norm); err != nil {
-				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+				return textV2FailClosedOrCanceled(ctx, response, err)
 			}
 		}
 		response.Results[i] = result

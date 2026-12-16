@@ -5460,7 +5460,7 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	}
 	releaseDurablePublish()
 	if commitWriteBytes > 0 {
-		db.observePublishedWriteBytes(commitWriteBytes)
+		db.observePublishedWriteBytes(commitWriteBytes, opts.privateCOWRewrite != nil)
 	}
 	if opts.onAccepted != nil {
 		opts.onAccepted()

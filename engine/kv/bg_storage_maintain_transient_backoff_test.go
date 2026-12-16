@@ -217,3 +217,108 @@ func TestBgStorageMaintain_ActiveWriteDilutionWithCoreWorkDoesNotTriggerBackoff(
 			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
 	}
 }
+
+func TestBgStorageMaintain_BackendForegroundWriteDuringCoreCompactionCreditsDilution(t *testing.T) {
+	dir := t.TempDir()
+	db, err := openBackendWithCachedServices(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("openBackendWithCachedServices: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// OpenBackendWithCachedLeafLog callers write directly to db.backend, so only
+	// backendObserver (alwaysForeground=false) fires — never cachedObserver.
+	w := &db.bgStorageMaintain
+	now := time.Unix(1_700_000_000, 0)
+	payload := make([]byte, 128)
+	for i := range payload {
+		payload[i] = byte(i%251) + 1
+	}
+
+	var hookFgBefore, hookFgAfter uint64
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("test-hook", treedbdb.StorageMaintenanceCoordinatorHook{
+		HasDirtyState: func() bool { return true },
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{
+				HasPendingOverlays: true,
+				ReclaimableBytes:   128 << 10,
+			}, nil
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			hookFgBefore = w.foregroundWriteBytes.Load()
+			// Writes issued by a collection maintenance hook must NOT increment
+			// foregroundWriteBytes while inHookMaintenance is active.
+			if err := db.backend.Set([]byte("hook-key"), payload); err != nil {
+				return false, err
+			}
+			hookFgAfter = w.foregroundWriteBytes.Load()
+			return true, nil
+		},
+	})
+	defer unreg()
+
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.writeKickThresholdBytes = 1024
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 6 << 20}},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 4,
+				ValueLogRewriteBytes:    4500 << 10, // minProgress = 450 KiB
+			},
+		}, nil
+	}
+	var coreFgBefore, coreFgAfter uint64
+	w.compactCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		coreFgBefore = w.foregroundWriteBytes.Load()
+		// Real concurrent backend foreground write during Phase 2 compactCore
+		// (written directly to db.backend as OpenBackendWithCachedLeafLog callers do).
+		if err := db.backend.Set([]byte("fg-key"), payload); err != nil {
+			return CompactStorageStats{}, err
+		}
+		coreFgAfter = w.foregroundWriteBytes.Load()
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 6 << 20}},
+			After:  []CompactStorageUsage{{Name: "value_vlog", Bytes: (6 << 20) - (128 << 10)}},
+			ValueLogRewrite: treedbdb.ValueLogRewriteStats{
+				RecordsCopied: 16,
+			},
+			ValueLogGC: treedbdb.ValueLogGCStats{
+				SegmentsDeleted: 1,
+				BytesDeleted:    128 << 10,
+			},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 4,
+				ValueLogRewriteBytes:    4500 << 10,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	didWork, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !didWork {
+		t.Fatalf("runOnceMode: didWork=%v err=%v want true, nil", didWork, err)
+	}
+	if hookFgAfter != hookFgBefore {
+		t.Fatalf("collection hook write should NOT advance foregroundWriteBytes: before=%d after=%d", hookFgBefore, hookFgAfter)
+	}
+	if coreFgAfter <= coreFgBefore {
+		t.Fatalf("concurrent backend foreground write during compactCore should advance foregroundWriteBytes: before=%d after=%d", coreFgBefore, coreFgAfter)
+	}
+	if w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("backend foreground write dilution during compactCore unexpectedly armed backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+	// Ensure no duplicate kick timer was armed while inMaintenance was true.
+	w.stateMu.Lock()
+	debounceArmed := w.debounceTimer != nil
+	w.stateMu.Unlock()
+	if debounceArmed {
+		t.Fatalf("concurrent backend write during compactCore unexpectedly armed debounce kick timer")
+	}
+}

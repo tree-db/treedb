@@ -1585,7 +1585,7 @@ func (db *DB) finalizeQueuedRootPublicationV1(
 		publishedBytes = saturatingAddInt64(publishedBytes, depInt64)
 	}
 	if publishedBytes > 0 {
-		db.observePublishedWriteBytes(publishedBytes)
+		db.observePublishedWriteBytes(publishedBytes, opts.privateCOWRewrite != nil)
 	}
 	if opts.onAccepted != nil {
 		opts.onAccepted()

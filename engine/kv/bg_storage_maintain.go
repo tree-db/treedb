@@ -96,6 +96,7 @@ type bgStorageMaintainWorker struct {
 	runSemOnce           sync.Once
 	runSem               chan struct{}
 	inMaintenance        atomic.Bool
+	inHookMaintenance    atomic.Bool
 	bulkIngestDeferred   atomic.Bool
 	foregroundWriteBytes atomic.Uint64
 
@@ -318,13 +319,19 @@ func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysFore
 	if w == nil || deltaBytes <= 0 || w.closed.Load() || !w.Enabled() {
 		return
 	}
-	if !alwaysForeground && w.inMaintenance.Load() {
+	// Core engine maintenance rewrites (privateCOWRewrite) are filtered out by
+	// engine/db before invoking the write-volume observer, so concurrent backend
+	// foreground writes during compactCore are counted here. Higher-layer hooks
+	// (CollectionManager overlay folds / legacy hooks) issue normal backend
+	// commits, so suppress non-cached notifications while inHookMaintenance.
+	if !alwaysForeground && w.inHookMaintenance.Load() {
 		return
 	}
 	curFgBytes := w.foregroundWriteBytes.Add(uint64(deltaBytes))
 	if w.inMaintenance.Load() {
-		// Record concurrent foreground bytes for backoff-reset accounting, but
-		// do not arm a kick while a maintenance pass is already running.
+		// Record concurrent foreground bytes for active-write dilution and
+		// backoff-reset accounting, but do not arm a kick while a maintenance
+		// pass is already running.
 		return
 	}
 	now := w.now()
@@ -739,8 +746,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	hookCtx := treedbdb.WithBackgroundStorageMaintenanceContext(runCtx)
 	if hasLegacyHooks {
 		w.inMaintenance.Store(true)
-		hookCompacted, hookErr := db.backend.RunStorageMaintenanceHooks(hookCtx)
-		w.inMaintenance.Store(false)
+		w.inHookMaintenance.Store(true)
+		hookCompacted, hookErr := func() (bool, error) {
+			defer w.inHookMaintenance.Store(false)
+			defer w.inMaintenance.Store(false)
+			return db.backend.RunStorageMaintenanceHooks(hookCtx)
+		}()
 		if hookErr != nil {
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
@@ -915,7 +926,11 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	)
 
 	if assessment.collectionActionable {
-		hookDidWork, err = db.backend.RunStorageMaintenanceCoordinatorHooks(hookCtx)
+		hookDidWork, err = func() (bool, error) {
+			w.inHookMaintenance.Store(true)
+			defer w.inHookMaintenance.Store(false)
+			return db.backend.RunStorageMaintenanceCoordinatorHooks(hookCtx)
+		}()
 		if err != nil {
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())

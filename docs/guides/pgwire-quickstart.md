@@ -196,7 +196,9 @@ table with declared columns for `*`, and simple comparison filters.
 Pretty mode omits the outer parentheses around a comparison. Formatting
 uses the saved search path and respects quoted names containing dots.
 New views bind a plain declared table's star projection at creation, so
-adding columns later does not expand the stored projection. Comparison
+adding columns later does not expand the stored projection. TreeDB view
+execution and catalog metadata also include the implicit `_id` column.
+The formatter lists only declared columns for a star. Comparison
 operands keep NULL and quoted constants untyped so the other operand
 determines their type. The output can differ from PostgreSQL's explicit
 casts when TreeDB has discarded the original integer width.

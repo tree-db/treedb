@@ -1391,7 +1391,7 @@ func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Ex
 	}
 
 	// 3. Check persisted SQL views in _treedb_sql_views.
-	viewSQL, viewSearchPath, found, vErr := lookupViewWithSearchPath(ec.ctx, ec.mgr, name)
+	viewSel, found, vErr := LookupViewSelect(ec.ctx, ec.mgr, name)
 	if vErr != nil {
 		return nil, vErr
 	}
@@ -1408,21 +1408,6 @@ func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Ex
 	ec.visitedViews[name] = true
 	defer delete(ec.visitedViews, name)
 
-	parsed, err := Parse(viewSQL)
-	if err != nil {
-		return nil, fmt.Errorf("treedb/sql: failed to parse view %q: %w", name, err)
-	}
-	viewSel, ok := parsed.(*SelectStmt)
-	if !ok {
-		return nil, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
-	}
-	if len(viewSearchPath) > 0 {
-		resolved, rErr := resolveSelectWithSearchPath(ec.ctx, ec.mgr, viewSearchPath, viewSel)
-		if rErr != nil {
-			return nil, rErr
-		}
-		viewSel = resolved
-	}
 	if expanded, expErr := expandUserFunctionsInStmt(ec.ctx, ec.mgr, viewSel); expErr != nil {
 		return nil, expErr
 	} else if expSel, ok := expanded.(*SelectStmt); ok {

@@ -5330,6 +5330,12 @@ func loadViewRecord(ctx context.Context, mgr *collections.CollectionManager, nam
 // LookupViewSelect looks up a persisted SQL view by name and returns its parsed
 // SELECT statement if present.
 func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, name string) (*SelectStmt, bool, error) {
+	return lookupBoundView(ctx, mgr, name, false)
+}
+
+// The extended executor and its catalog expose an implicit _id for a
+// declared table star. Only declared columns belong in pg_get_viewdef.
+func lookupBoundView(ctx context.Context, mgr *collections.CollectionManager, name string, definitionOnly bool) (*SelectStmt, bool, error) {
 	rec, ok, err := loadViewRecord(ctx, mgr, name)
 	viewSQL, viewSearchPath := rec.SQL, rec.SearchPath
 	if err != nil || !ok {
@@ -5341,7 +5347,7 @@ func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, n
 	}
 	sel, ok := parsed.(*SelectStmt)
 	if !ok {
-		return nil, false, nil
+		return nil, false, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
 	}
 	if len(viewSearchPath) > 0 {
 		resolved, rerr := resolveSelectWithSearchPath(ctx, mgr, viewSearchPath, sel)
@@ -5356,6 +5362,9 @@ func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, n
 			if !it.Star {
 				items = append(items, it)
 				continue
+			}
+			if !definitionOnly && !slices.Contains(rec.StarColumns, "_id") {
+				items = append(items, SelectItem{Expr: &IdentExpr{Parts: []string{"_id"}}})
 			}
 			for _, col := range rec.StarColumns {
 				items = append(items, SelectItem{Expr: &IdentExpr{Parts: []string{col}}})

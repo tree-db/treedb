@@ -316,7 +316,7 @@ func pgViewDef(ctx context.Context, args []query.Value, regclass bool) (query.Va
 			return query.NullValue(), nil
 		}
 	}
-	sel, ok, err := LookupViewSelect(ctx, mgr, name)
+	sel, ok, err := lookupBoundView(ctx, mgr, name, true)
 	if err != nil {
 		return query.Value{}, err
 	}
@@ -564,7 +564,7 @@ func encodeViewRecord(ctx context.Context, mgr *collections.CollectionManager, s
 	if err != nil {
 		return nil, err
 	}
-	if sel, ok := parsed.(*SelectStmt); ok && sel.From.Name != "" && sel.Join == nil && len(sel.With) == 0 {
+	if sel, ok := parsed.(*SelectStmt); ok && sel.From.Name != "" && sel.Join == nil && len(sel.ExtraJoins) == 0 && sel.Unnest == nil && len(sel.From.ColumnAliases) == 0 && len(sel.With) == 0 && sel.setOp == nil {
 		for _, item := range sel.Select {
 			if !item.Star {
 				continue

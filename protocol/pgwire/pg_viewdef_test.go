@@ -206,6 +206,19 @@ func TestPGWireViewDefinitionStoredIdentity(t *testing.T) {
 		mustExecOK(t, c, "CREATE VIEW v2 AS SELECT * FROM src", 'I')
 		mustScalarEq(t, c, "SELECT pg_get_viewdef('v2')", " SELECT id,\n    label\n   FROM src;")
 		mustScalarEq(t, c, "SELECT pg_get_viewdef('v')", sql)
+		// TreeDB's extended view executor includes the synthetic _id,
+		// unlike PostgreSQL's deparsed list of declared columns.
+		mustExecOK(t, c, "INSERT INTO src(id,label) VALUES (42,'ok')", 'I')
+		for _, tc := range []struct {
+			name  string
+			width int
+		}{{"v", 2}, {"v2", 3}} {
+			r := mustExecOK(t, c, "SELECT * FROM "+tc.name, 'I')
+			if len(r.rows) != 1 || len(r.rows[0]) != tc.width || string(r.rows[0][1]) != "42" {
+				t.Fatalf("view %s rows = %v, want id 42 and width %d", tc.name, r.rows, tc.width)
+			}
+			mustScalarEq(t, c, "SELECT relnatts FROM pg_class WHERE relname='"+tc.name+"'", string(rune('0'+tc.width)))
+		}
 	})
 	mustExecOK(t, c, "CREATE OR REPLACE VIEW v AS SELECT id FROM src", 'I')
 	mustScalarEq(t, c, "SELECT pg_get_viewdef("+oid+")", sql)

@@ -52,6 +52,11 @@ var globalSortCompressSpillChunks = true
 // zero-spill disjoint-range direct fast path (observed in unit tests).
 var globalSortMergeDirectDisjointCompactions atomic.Int64
 
+// globalSortMergeDirectBudgetSpillRuns counts external runs spilled by
+// processDirectGroup when runtime staged bytes (including document IDs) exceed
+// perWorkerBudget.
+var globalSortMergeDirectBudgetSpillRuns atomic.Int64
+
 // globalSortMergeMaxFanInOverride allows tests to force multi-pass external
 // merge fan-in without creating >64 spill files.
 var globalSortMergeMaxFanInOverride int
@@ -4582,6 +4587,40 @@ func processSpillBucketBounded(
 	// Release curBucket's buffers if they grew large before opening merge cursors.
 	curBucket.reset(memBudget)
 
+	return mergeSortedExternalRunsToParts(
+		ctx,
+		runPaths,
+		&cleanupRuns,
+		spillDir,
+		bucketIdx,
+		cols,
+		rowAssetIdx,
+		sortColIdxInAll,
+		sortDirs,
+		targetRows,
+		runChunkRows,
+		memBudget,
+		workerState,
+		emitPart,
+	)
+}
+
+func mergeSortedExternalRunsToParts(
+	ctx context.Context,
+	runPaths []string,
+	cleanupRuns *[]string,
+	spillDir string,
+	bucketIdx int,
+	cols []ColumnStoreColumn,
+	rowAssetIdx []int,
+	sortColIdxInAll []int,
+	sortDirs []ColumnSortDirection,
+	targetRows int,
+	runChunkRows int,
+	memBudget int64,
+	workerState *globalSortBucketWorkerState,
+	emitPart func(*compactBucketRowView, *compactBucketBatchScratch) error,
+) error {
 	// Cap simultaneously open run files using multi-pass intermediate merges so
 	// heavily skewed collections stay well under ordinary file-descriptor limits.
 	maxFanIn := globalSortMergeMaxFanIn
@@ -4601,7 +4640,7 @@ func processSpillBucketBounded(
 				continue
 			}
 			mergedPath := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d_pass_%02d_run_%04d.spill", bucketIdx, mergePass, len(nextRuns)))
-			cleanupRuns = append(cleanupRuns, mergedPath)
+			*cleanupRuns = append(*cleanupRuns, mergedPath)
 			if err := mergeExternalRunBatchToRunFile(ctx, batch, mergedPath, cols, sortColIdxInAll, sortDirs, runChunkRows, memBudget); err != nil {
 				return err
 			}
@@ -6182,14 +6221,20 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			for _, grp := range candidateGroups {
 				var grpRows int64
 				var grpTypedBytes int64
+				var grpPhysBytes int64
 				for _, assetIdx := range grp {
 					ar := view.AssetRefs[assetIdx]
 					grpRows += int64(ar.Rows)
+					if ar.Ref.Length > 0 {
+						grpPhysBytes += ar.Ref.Length
+					}
 					if tref, ok := typedRefsByGen[ar.Ref.Generation]; ok && tref.Ref.Length > 0 {
 						grpTypedBytes += tref.Ref.Length
 					}
 				}
-				estBytes := grpRows*fixedRowBytes + grpTypedBytes*2
+				// Account for typed columns, row ID offsets, and conservatively
+				// expanded physical/document-ID payload bytes (which may be ZSTD-compressed).
+				estBytes := grpRows*(fixedRowBytes+16) + grpTypedBytes*2 + grpPhysBytes*4
 				if estBytes <= 0 || estBytes > directPerWorkerBudget/2 {
 					fitsBudget = false
 					break
@@ -6555,7 +6600,80 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		curBucket := workerState.curBucket
 		curBucket.reset(perWorkerBudget)
 		if expRows := bucketRowCounts[groupIdx]; expRows > 0 {
-			curBucket.ensureRowCapacity(expRows)
+			rowCap := expRows
+			var fixedRowBytes int64 = 16
+			for i := range curBucket.cols {
+				fixedRowBytes += curBucket.cols[i].fixedRowBytes()
+			}
+			if perWorkerBudget > 0 && fixedRowBytes > 0 {
+				if maxByMem := int(perWorkerBudget / fixedRowBytes); maxByMem < rowCap {
+					rowCap = maxByMem
+				}
+			}
+			if rowCap > 0 {
+				curBucket.ensureRowCapacity(rowCap)
+			}
+		}
+		var (
+			groupSpillDir string
+			runPaths      []string
+			cleanupRuns   []string
+		)
+		defer func() {
+			for _, p := range cleanupRuns {
+				_ = os.Remove(p)
+			}
+			if groupSpillDir != "" {
+				_ = os.RemoveAll(groupSpillDir)
+			}
+		}()
+		runChunkRows := targetRows / 4
+		if runChunkRows < 64 {
+			runChunkRows = 64
+		}
+		if runChunkRows > globalSortExternalRunChunkRows {
+			runChunkRows = globalSortExternalRunChunkRows
+		}
+		ensureGroupSpillDir := func() error {
+			if groupSpillDir != "" {
+				return nil
+			}
+			spillParent := os.TempDir()
+			if rootDir := c.db.ColumnAssetRootDir(); rootDir != "" {
+				if parent := filepath.Dir(rootDir); parent != "" {
+					if info, statErr := os.Stat(parent); statErr == nil && info.IsDir() {
+						spillParent = parent
+					}
+				}
+			}
+			dir, err := os.MkdirTemp(spillParent, ".treedb-compact-direct-spill-*")
+			if err != nil {
+				return fmt.Errorf("collections: global sort-merge create direct spill dir: %w", err)
+			}
+			groupSpillDir = dir
+			return nil
+		}
+		flushDirectRun := func() error {
+			if curBucket.rows == 0 {
+				return nil
+			}
+			if err := ensureGroupSpillDir(); err != nil {
+				return err
+			}
+			curBucket.sealDictionaries()
+			order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
+			if err != nil {
+				return err
+			}
+			runPath := filepath.Join(groupSpillDir, fmt.Sprintf("direct_%04d_run_%04d.spill", groupIdx, len(runPaths)))
+			if err := writeSortedExternalRunFile(runPath, curBucket, order, runChunkRows, &workerState.encodeScratch); err != nil {
+				return err
+			}
+			runPaths = append(runPaths, runPath)
+			cleanupRuns = append(cleanupRuns, runPath)
+			globalSortMergeDirectBudgetSpillRuns.Add(1)
+			curBucket.reset(perWorkerBudget)
+			return nil
 		}
 		for _, assetIdx := range assetIndices {
 			if err := workCtx.Err(); err != nil {
@@ -6643,6 +6761,17 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			if rowCount == 0 {
 				continue
 			}
+			if perWorkerBudget > 0 && curBucket.rows > 0 {
+				incomingIDBytes := int64(len(partIDs.arena))
+				if incomingIDBytes == 0 && partIDs.isDenseRange {
+					incomingIDBytes = int64(rowCount) * 8
+				}
+				if curBucket.estimatedBytes()+incomingIDBytes >= perWorkerBudget {
+					if err := flushDirectRun(); err != nil {
+						return err
+					}
+				}
+			}
 			if err := c.loadInsertOnlyPointerFreePart(state, ref.Generation, typedFields, typedDictModesDirect, typedCache, partBuf); err != nil {
 				return err
 			}
@@ -6655,12 +6784,42 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				return err
 			}
 			partBuf.resetRefs()
+			curBucket.recomputeEstimatedBytes()
+			if perWorkerBudget > 0 && curBucket.estimatedBytes() >= perWorkerBudget {
+				if err := flushDirectRun(); err != nil {
+					return err
+				}
+			}
+		}
+		emit := emitPartForBucket(workCtx, groupIdx)
+		if len(runPaths) > 0 {
+			if curBucket.rows > 0 {
+				if err := flushDirectRun(); err != nil {
+					return err
+				}
+			}
+			curBucket.reset(perWorkerBudget)
+			return mergeSortedExternalRunsToParts(
+				workCtx,
+				runPaths,
+				&cleanupRuns,
+				groupSpillDir,
+				groupIdx,
+				state.cfg.Columns,
+				rowAssetIdx,
+				sortColIdxInAll,
+				sortDirs,
+				targetRows,
+				runChunkRows,
+				perWorkerBudget,
+				workerState,
+				emit,
+			)
 		}
 		if curBucket.rows == 0 {
 			return nil
 		}
 		curBucket.sealDictionaries()
-		emit := emitPartForBucket(workCtx, groupIdx)
 		if curBucket.rows > splitThreshold {
 			order, err := sortCompactBucketOrderWithScratch(curBucket, sortColIdxInAll, sortDirs, &workerState.sortScratch)
 			if err != nil {

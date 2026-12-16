@@ -55,14 +55,120 @@ const (
 	defaultIngestFilesReadBufBytes     = 256 << 10
 	defaultIngestFilesPreparedMaxOwned = 512 << 20 // 512 MiB
 	defaultIngestLineChunkBytes        = 4 << 20   // 4 MiB line-aligned chunk size
+	defaultIngestLiveByteBudget        = 256 << 20 // 256 MiB ingest-wide live batch byte budget floor
 	ingestLineMaxConcurrentFeeders     = 8
+	ingestLineMaxWorkChDepth           = 32
 	ingestDocArenaSize                 = 2 << 20 // 2 MiB contiguous JSON slab per worker
 	ingestIDArenaSize                  = 64 << 10
 )
 
-// ingestLineChunkBytesOverride allows tests to force small line-aligned chunk
-// sizes to exercise multi-chunk parallel splitting deterministically.
-var ingestLineChunkBytesOverride atomic.Int64
+// Test hooks for deterministic line-chunk splitting and ingest byte budget verification.
+var (
+	ingestLineChunkBytesOverride   atomic.Int64
+	ingestLineTestChunksDispatched atomic.Int64
+	ingestLineTestCarrySplits      atomic.Int64
+	ingestByteBudgetOverride       atomic.Int64
+	ingestByteBudgetTestPeakBytes  atomic.Int64
+)
+
+// ingestByteBudget bounds total live document/batch bytes buffered across all
+// workers, commitCh, and committer coalescing buffers, independent of Workers.
+// Workers only call blocking acquire when holding 0 unflushed bytes (flushing
+// early if tryAcquire fails on a non-empty batch), guaranteeing deadlock freedom.
+type ingestByteBudget struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	limit int64
+	used  int64
+	peak  int64
+	dead  bool
+}
+
+func newIngestByteBudget(limit int64) *ingestByteBudget {
+	if limit <= 0 {
+		limit = defaultIngestLiveByteBudget
+	}
+	b := &ingestByteBudget{limit: limit}
+	b.cond = sync.NewCond(&b.mu)
+	return b
+}
+
+func (b *ingestByteBudget) tryAcquire(n int64) bool {
+	if b == nil || n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dead {
+		return false
+	}
+	if b.used+n <= b.limit || b.used == 0 {
+		b.used += n
+		if b.used > b.peak {
+			b.peak = b.used
+		}
+		return true
+	}
+	return false
+}
+
+func (b *ingestByteBudget) acquire(ctx context.Context, n int64) error {
+	if b == nil || n <= 0 {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for !b.dead && b.used > 0 && b.used+n > b.limit {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		b.cond.Wait()
+	}
+	if b.dead || ctx.Err() != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+	b.used += n
+	if b.used > b.peak {
+		b.peak = b.used
+	}
+	return nil
+}
+
+func (b *ingestByteBudget) release(n int64) {
+	if b == nil || n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	if b.used < 0 {
+		b.used = 0
+	}
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *ingestByteBudget) close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.dead = true
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *ingestByteBudget) peakBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	p := b.peak
+	b.mu.Unlock()
+	return p
+}
 
 var ingestLineChunkPool sync.Pool
 
@@ -355,6 +461,7 @@ type ingestCommitBatch struct {
 	bootstrapRowTemplate bool
 	templateEnc          *TemplateV1Encoder
 	bytes                int64
+	budgetBytes          int64
 }
 
 type ingestCountingReader struct {
@@ -469,6 +576,29 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	budgetLimit := ingestByteBudgetOverride.Load()
+	if budgetLimit <= 0 {
+		budgetLimit = normOpts.TargetBatchBytes * 4
+		if budgetLimit < defaultIngestLiveByteBudget {
+			budgetLimit = defaultIngestLiveByteBudget
+		}
+	}
+	budget := newIngestByteBudget(budgetLimit)
+	stopBudgetWatch := context.AfterFunc(workerCtx, budget.close)
+	defer func() {
+		stopBudgetWatch()
+		budget.close()
+		ingestByteBudgetTestPeakBytes.Store(budget.peakBytes())
+	}()
+	// Cap committer coalescing below budgetLimit/4 so coalesced pending batches
+	// can never saturate the ingest-wide byte budget and starve workers waiting
+	// to acquire budget. In production budgetLimit >= TargetBatchBytes*4, so
+	// coalesceTargetBytes == normOpts.TargetBatchBytes.
+	coalesceTargetBytes := normOpts.TargetBatchBytes
+	if maxCoalesce := budgetLimit / 4; maxCoalesce > 0 && coalesceTargetBytes > maxCoalesce {
+		coalesceTargetBytes = maxCoalesce
+	}
+
 	var (
 		firstErrOnce sync.Once
 		firstErr     error
@@ -524,7 +654,14 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		// bulk loads (.tsv, .tsv.gz, .jsonl, .ndjson, .ndjson.gz, .json.gz)
 		// parallelize parsing, schema validation, and columnar batch building.
 		workerCount = normOpts.Workers
-		workCh = make(chan ingestWorkItem, workerCount*2)
+		workChCap := workerCount * 2
+		if workChCap > ingestLineMaxWorkChDepth {
+			workChCap = ingestLineMaxWorkChDepth
+		}
+		if workChCap < 4 {
+			workChCap = 4
+		}
+		workCh = make(chan ingestWorkItem, workChCap)
 		feederCount := len(files)
 		if feederCount > ingestLineMaxConcurrentFeeders {
 			feederCount = ingestLineMaxConcurrentFeeders
@@ -814,16 +951,33 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		defer commitWG.Done()
 		defer signalRowBootstrapDone()
 		var (
-			pendingRawIDs        [][]byte
-			pendingRawDocs       [][]byte
-			pendingRawBytes      int64
-			pendingRowIDs        [][]byte
-			pendingRows          [][]RowValue
-			pendingRowBytes      int64
-			pendingPrebuilt      []*ingestPrebuiltRowSchemaBatch
-			pendingPrebuiltRows  int
-			pendingPrebuiltBytes int64
+			pendingRawIDs         [][]byte
+			pendingRawDocs        [][]byte
+			pendingRawBytes       int64
+			pendingRawBudget      int64
+			pendingRowIDs         [][]byte
+			pendingRows           [][]RowValue
+			pendingRowBytes       int64
+			pendingRowBudget      int64
+			pendingPrebuilt       []*ingestPrebuiltRowSchemaBatch
+			pendingPrebuiltRows   int
+			pendingPrebuiltBytes  int64
+			pendingPrebuiltBudget int64
 		)
+		defer func() {
+			if pendingRawBudget > 0 {
+				budget.release(pendingRawBudget)
+				pendingRawBudget = 0
+			}
+			if pendingRowBudget > 0 {
+				budget.release(pendingRowBudget)
+				pendingRowBudget = 0
+			}
+			if pendingPrebuiltBudget > 0 {
+				budget.release(pendingPrebuiltBudget)
+				pendingPrebuiltBudget = 0
+			}
+		}()
 
 		flushPendingRaw := func() error {
 			if len(pendingRawDocs) == 0 {
@@ -839,6 +993,10 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			pendingRawIDs = nil
 			pendingRawDocs = nil
 			pendingRawBytes = 0
+			if pendingRawBudget > 0 {
+				budget.release(pendingRawBudget)
+				pendingRawBudget = 0
+			}
 			return nil
 		}
 
@@ -856,6 +1014,10 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			pendingRowIDs = nil
 			pendingRows = nil
 			pendingRowBytes = 0
+			if pendingRowBudget > 0 {
+				budget.release(pendingRowBudget)
+				pendingRowBudget = 0
+			}
 			return nil
 		}
 
@@ -870,13 +1032,24 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			pendingPrebuilt = nil
 			pendingPrebuiltRows = 0
 			pendingPrebuiltBytes = 0
+			releasedBudget := pendingPrebuiltBudget
+			pendingPrebuiltBudget = 0
 			if err != nil {
+				if releasedBudget > 0 {
+					budget.release(releasedBudget)
+				}
 				return err
 			}
 			if merged == nil || len(merged.ids) == 0 {
+				if releasedBudget > 0 {
+					budget.release(releasedBudget)
+				}
 				return nil
 			}
 			_, fellBack, err := c.commitPrebuiltRowSchemaBatch(workerCtx, merged)
+			if releasedBudget > 0 {
+				budget.release(releasedBudget)
+			}
 			if fellBack {
 				rowPrebuildIneligible.Store(true)
 			}
@@ -895,6 +1068,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				if batch.prebuilt != nil {
 					batch.prebuilt.release()
 				}
+				budget.release(batch.budgetBytes)
 				continue
 			}
 
@@ -902,10 +1076,12 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			case ingestBatchPrebuiltColumn:
 				if err := flushPendingRaw(); err != nil {
 					batch.prebuilt.release()
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
 				nInserted, receipt, err := c.commitIngestPrebuiltColumnBatch(workerCtx, batch.prebuilt, releaseFn)
+				budget.release(batch.budgetBytes)
 				if err != nil {
 					recordErr(err)
 					continue
@@ -918,10 +1094,12 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			case ingestBatchPrepared:
 				if err := flushPendingRaw(); err != nil {
 					batch.prepared.Abandon()
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
 				resIDs, receipt, err := batch.prepared.CommitWithSealReceipt()
+				budget.release(batch.budgetBytes)
 				if err != nil {
 					batch.prepared.Abandon()
 					recordErr(err)
@@ -932,34 +1110,38 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 
 			case ingestBatchTemplateV1:
 				if err := flushPendingRaw(); err != nil {
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
+				var commitErr error
 				if c.RLSEnabled() {
-					if _, err := c.InsertBatchContext(workerCtx, batch.ids, batch.docs); err != nil {
-						recordErr(err)
-						continue
-					}
+					_, commitErr = c.InsertBatchContext(workerCtx, batch.ids, batch.docs)
 				} else {
-					if _, err := c.InsertBatchWithTemplateV1Encoder(batch.ids, batch.docs, batch.templateEnc); err != nil {
-						recordErr(err)
-						continue
-					}
+					_, commitErr = c.InsertBatchWithTemplateV1Encoder(batch.ids, batch.docs, batch.templateEnc)
+				}
+				budget.release(batch.budgetBytes)
+				if commitErr != nil {
+					recordErr(commitErr)
+					continue
 				}
 				rowsInserted.Add(int64(len(batch.docs)))
 
 			case ingestBatchRawDoc:
 				// Coalesce small raw batches across workers to avoid tiny commits.
-				if len(pendingRawDocs) == 0 && (len(batch.docs) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
-					if _, err := c.InsertBatchContext(workerCtx, batch.ids, batch.docs); err != nil {
-						recordErr(err)
+				if len(pendingRawDocs) == 0 && (len(batch.docs) >= normOpts.BatchSize || batch.bytes >= coalesceTargetBytes) {
+					_, commitErr := c.InsertBatchContext(workerCtx, batch.ids, batch.docs)
+					budget.release(batch.budgetBytes)
+					if commitErr != nil {
+						recordErr(commitErr)
 						continue
 					}
 					rowsInserted.Add(int64(len(batch.docs)))
 					continue
 				}
-				if len(pendingRawDocs) > 0 && (len(pendingRawDocs)+len(batch.docs) > normOpts.BatchSize || pendingRawBytes+batch.bytes > normOpts.TargetBatchBytes) {
+				if len(pendingRawDocs) > 0 && (len(pendingRawDocs)+len(batch.docs) > normOpts.BatchSize || pendingRawBytes+batch.bytes > coalesceTargetBytes) {
 					if err := flushPendingRaw(); err != nil {
+						budget.release(batch.budgetBytes)
 						recordErr(err)
 						continue
 					}
@@ -967,7 +1149,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				pendingRawIDs = append(pendingRawIDs, batch.ids...)
 				pendingRawDocs = append(pendingRawDocs, batch.docs...)
 				pendingRawBytes += batch.bytes
-				if len(pendingRawDocs) >= normOpts.BatchSize || pendingRawBytes >= normOpts.TargetBatchBytes {
+				pendingRawBudget += batch.budgetBytes
+				if len(pendingRawDocs) >= normOpts.BatchSize || pendingRawBytes >= coalesceTargetBytes {
 					if err := flushPendingRaw(); err != nil {
 						recordErr(err)
 						continue
@@ -976,15 +1159,18 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 
 			case ingestBatchPrebuiltRowSchema:
 				if err := flushPendingRows(); err != nil {
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
 				pb := batch.prebuiltRow
 				if pb == nil || len(pb.ids) == 0 {
+					budget.release(batch.budgetBytes)
 					continue
 				}
-				if len(pendingPrebuilt) == 0 && (len(pb.ids) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
+				if len(pendingPrebuilt) == 0 && (len(pb.ids) >= normOpts.BatchSize || batch.bytes >= coalesceTargetBytes) {
 					_, fellBack, err := c.commitPrebuiltRowSchemaBatch(workerCtx, pb)
+					budget.release(batch.budgetBytes)
 					if fellBack {
 						rowPrebuildIneligible.Store(true)
 					}
@@ -999,8 +1185,9 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					(pendingPrebuilt[0].templateID != pb.templateID ||
 						!sameCollectionMeta(pendingPrebuilt[0].meta, pb.meta) ||
 						pendingPrebuiltRows+len(pb.ids) > normOpts.BatchSize ||
-						pendingPrebuiltBytes+batch.bytes > normOpts.TargetBatchBytes) {
+						pendingPrebuiltBytes+batch.bytes > coalesceTargetBytes) {
 					if err := flushPendingPrebuilt(); err != nil {
+						budget.release(batch.budgetBytes)
 						recordErr(err)
 						continue
 					}
@@ -1008,7 +1195,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				pendingPrebuilt = append(pendingPrebuilt, pb)
 				pendingPrebuiltRows += len(pb.ids)
 				pendingPrebuiltBytes += batch.bytes
-				if pendingPrebuiltRows >= normOpts.BatchSize || pendingPrebuiltBytes >= normOpts.TargetBatchBytes {
+				pendingPrebuiltBudget += batch.budgetBytes
+				if pendingPrebuiltRows >= normOpts.BatchSize || pendingPrebuiltBytes >= coalesceTargetBytes {
 					if err := flushPendingPrebuilt(); err != nil {
 						recordErr(err)
 						continue
@@ -1020,17 +1208,20 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					if batch.bootstrapRowTemplate {
 						signalRowBootstrapDone()
 					}
+					budget.release(batch.budgetBytes)
 					recordErr(err)
 					continue
 				}
 				if batch.bootstrapRowTemplate {
 					if err := flushPendingRows(); err != nil {
 						signalRowBootstrapDone()
+						budget.release(batch.budgetBytes)
 						recordErr(err)
 						continue
 					}
 					_, err := c.InsertRowBatchContext(workerCtx, batch.ids, batch.rows)
 					signalRowBootstrapDone()
+					budget.release(batch.budgetBytes)
 					if err != nil {
 						recordErr(err)
 						continue
@@ -1038,16 +1229,19 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					rowsInserted.Add(int64(len(batch.rows)))
 					continue
 				}
-				if len(pendingRows) == 0 && (len(batch.rows) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
-					if _, err := c.InsertRowBatchContext(workerCtx, batch.ids, batch.rows); err != nil {
+				if len(pendingRows) == 0 && (len(batch.rows) >= normOpts.BatchSize || batch.bytes >= coalesceTargetBytes) {
+					_, err := c.InsertRowBatchContext(workerCtx, batch.ids, batch.rows)
+					budget.release(batch.budgetBytes)
+					if err != nil {
 						recordErr(err)
 						continue
 					}
 					rowsInserted.Add(int64(len(batch.rows)))
 					continue
 				}
-				if len(pendingRows) > 0 && (len(pendingRows)+len(batch.rows) > normOpts.BatchSize || pendingRowBytes+batch.bytes > normOpts.TargetBatchBytes) {
+				if len(pendingRows) > 0 && (len(pendingRows)+len(batch.rows) > normOpts.BatchSize || pendingRowBytes+batch.bytes > coalesceTargetBytes) {
 					if err := flushPendingRows(); err != nil {
+						budget.release(batch.budgetBytes)
 						recordErr(err)
 						continue
 					}
@@ -1055,7 +1249,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				pendingRowIDs = append(pendingRowIDs, batch.ids...)
 				pendingRows = append(pendingRows, batch.rows...)
 				pendingRowBytes += batch.bytes
-				if len(pendingRows) >= normOpts.BatchSize || pendingRowBytes >= normOpts.TargetBatchBytes {
+				pendingRowBudget += batch.budgetBytes
+				if len(pendingRows) >= normOpts.BatchSize || pendingRowBytes >= coalesceTargetBytes {
 					if err := flushPendingRows(); err != nil {
 						recordErr(err)
 						continue
@@ -1104,6 +1299,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				runPrefix:              runPrefix,
 				workerID:               workerID,
 				commitCh:               commitCh,
+				budget:                 budget,
 				rowsSkipped:            &rowsSkipped,
 			}
 			defer st.cleanup()
@@ -1225,6 +1421,9 @@ type ingestWorkerState struct {
 	workerID               uint32
 	seq                    uint64
 	commitCh               chan<- ingestCommitBatch
+	budget                 *ingestByteBudget
+	heldBudgetBytes        int64
+	heldDirectBudgetBytes  int64
 	rowsSkipped            *atomic.Int64
 
 	// Accumulated batch across file boundaries.
@@ -1257,6 +1456,14 @@ type ingestWorkerState struct {
 }
 
 func (w *ingestWorkerState) cleanup() {
+	if w.heldBudgetBytes > 0 {
+		w.budget.release(w.heldBudgetBytes)
+		w.heldBudgetBytes = 0
+	}
+	if w.heldDirectBudgetBytes > 0 {
+		w.budget.release(w.heldDirectBudgetBytes)
+		w.heldDirectBudgetBytes = 0
+	}
 	if len(w.batchDeclaredSlabs) > 0 {
 		releaseColumnDeclaredValueSlabs(w.batchDeclaredSlabs)
 		w.batchDeclaredSlabs = nil
@@ -1268,6 +1475,23 @@ func (w *ingestWorkerState) cleanup() {
 		w.declaredInterner.release()
 		w.declaredInterner = nil
 	}
+}
+
+func (w *ingestWorkerState) resetDocBatchMode() {
+	w.batchTrustedJSON = false
+	w.batchHasDeclared = false
+	w.batchAllDeclared = false
+	w.batchOmittedDocs = false
+	w.batchDeclaredSchema = 0
+	w.batchDeclaredCfg = ColumnStoreConfig{}
+}
+
+func (w *ingestWorkerState) useStandaloneOwnedBufs() bool {
+	return w.canTryPrepared &&
+		!w.canPrebuildColumn &&
+		w.docFormat != DocumentFormatTemplateV1 &&
+		w.schema == nil &&
+		(w.preparedIneligible == nil || !w.preparedIneligible.Load())
 }
 
 func (w *ingestWorkerState) getDeclaredStringInterner() *columnDeclaredStringInterner {
@@ -1357,6 +1581,19 @@ func (w *ingestWorkerState) appendParquetDoc(
 	hasDeclared bool,
 	approxBytes int64,
 ) error {
+	needFlush := false
+	if w.budget != nil && approxBytes > 0 {
+		if len(w.ids) == 0 {
+			if err := w.budget.acquire(ctx, approxBytes); err != nil {
+				return err
+			}
+			w.heldBudgetBytes += approxBytes
+		} else if w.budget.tryAcquire(approxBytes) {
+			w.heldBudgetBytes += approxBytes
+		} else {
+			needFlush = true
+		}
+	}
 	w.ids = append(w.ids, id)
 	if !w.batchOmittedDocs {
 		w.docs = append(w.docs, doc)
@@ -1365,7 +1602,7 @@ func (w *ingestWorkerState) appendParquetDoc(
 		w.batchDeclaredRows = append(w.batchDeclaredRows, declaredRow)
 	}
 	w.batchBytes += approxBytes
-	if len(w.ids) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+	if needFlush || len(w.ids) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
 		return w.flush(ctx)
 	}
 	return nil
@@ -1374,6 +1611,9 @@ func (w *ingestWorkerState) appendParquetDoc(
 func (w *ingestWorkerState) allocIDBytes(n int) []byte {
 	if n <= 0 {
 		return nil
+	}
+	if w.useStandaloneOwnedBufs() {
+		return make([]byte, n)
 	}
 	if len(w.idArena)+n > cap(w.idArena) {
 		sz := ingestIDArenaSize
@@ -1397,6 +1637,11 @@ func (w *ingestWorkerState) cloneDocBytes(src []byte) []byte {
 	n := len(src)
 	if n == 0 {
 		return nil
+	}
+	if w.useStandaloneOwnedBufs() {
+		out := make([]byte, n)
+		copy(out, src)
+		return out
 	}
 	if len(w.docArena)+n > cap(w.docArena) {
 		sz := ingestDocArenaSize
@@ -1429,10 +1674,27 @@ func (w *ingestWorkerState) appendDoc(ctx context.Context, id, doc []byte) error
 			return err
 		}
 	}
+	if len(w.ids) == 0 {
+		w.resetDocBatchMode()
+	}
+	delta := int64(len(id) + len(doc))
+	needFlush := false
+	if w.budget != nil && delta > 0 {
+		if len(w.ids) == 0 {
+			if err := w.budget.acquire(ctx, delta); err != nil {
+				return err
+			}
+			w.heldBudgetBytes += delta
+		} else if w.budget.tryAcquire(delta) {
+			w.heldBudgetBytes += delta
+		} else {
+			needFlush = true
+		}
+	}
 	w.ids = append(w.ids, id)
 	w.docs = append(w.docs, doc)
-	w.batchBytes += int64(len(id) + len(doc))
-	if len(w.docs) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+	w.batchBytes += delta
+	if needFlush || len(w.docs) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
 		return w.flush(ctx)
 	}
 	return nil
@@ -1465,6 +1727,8 @@ func (w *ingestWorkerState) promoteBufferedRowsToDirectTD1D() error {
 	}
 	w.rowDirectBytes += w.batchBytes
 	w.batchBytes = 0
+	w.heldDirectBudgetBytes += w.heldBudgetBytes
+	w.heldBudgetBytes = 0
 	w.ids = nil
 	w.rows = nil
 	return nil
@@ -1476,11 +1740,15 @@ func (w *ingestWorkerState) flushDirectTD1D(ctx context.Context) error {
 	}
 	directBytes := w.rowDirectBytes
 	w.rowDirectBytes = 0
+	budgetBytes := w.heldDirectBudgetBytes
+	w.heldDirectBudgetBytes = 0
 	prebuilt, err := w.rowDirectEnc.finish()
 	if err != nil {
+		w.budget.release(budgetBytes)
 		return err
 	}
 	if prebuilt == nil || len(prebuilt.ids) == 0 {
+		w.budget.release(budgetBytes)
 		return nil
 	}
 	ingestRowSchemaTestPrebuiltBatches.Add(1)
@@ -1489,6 +1757,7 @@ func (w *ingestWorkerState) flushDirectTD1D(ctx context.Context) error {
 		kind:        ingestBatchPrebuiltRowSchema,
 		prebuiltRow: prebuilt,
 		bytes:       directBytes,
+		budgetBytes: budgetBytes,
 	})
 }
 
@@ -1497,12 +1766,26 @@ func (w *ingestWorkerState) appendRowDirectTD1D(ctx context.Context, id []byte, 
 	if tid == 0 {
 		return w.appendRow(ctx, id, row, approxBytes)
 	}
+	delta := int64(len(id)) + approxBytes
+	needFlush := false
+	if w.budget != nil && delta > 0 {
+		if w.rowDirectEnc.len() == 0 {
+			if err := w.budget.acquire(ctx, delta); err != nil {
+				return err
+			}
+			w.heldDirectBudgetBytes += delta
+		} else if w.budget.tryAcquire(delta) {
+			w.heldDirectBudgetBytes += delta
+		} else {
+			needFlush = true
+		}
+	}
 	w.rowDirectEnc.init(w.rowMetaSnapshot, w.rowCompiled, tid, w.opts.BatchSize, w.opts.TargetBatchBytes)
 	if _, err := w.rowDirectEnc.appendRow(id, row); err != nil {
 		return err
 	}
-	w.rowDirectBytes += int64(len(id)) + approxBytes
-	if w.rowDirectEnc.len() >= w.opts.BatchSize || w.rowDirectBytes >= w.opts.TargetBatchBytes {
+	w.rowDirectBytes += delta
+	if needFlush || w.rowDirectEnc.len() >= w.opts.BatchSize || w.rowDirectBytes >= w.opts.TargetBatchBytes {
 		return w.flushDirectTD1D(ctx)
 	}
 	return nil
@@ -1527,10 +1810,24 @@ func (w *ingestWorkerState) appendRow(ctx context.Context, id []byte, row []RowV
 		copy(cp, row)
 		row = cp
 	}
+	delta := int64(len(id)) + approxBytes
+	needFlush := false
+	if w.budget != nil && delta > 0 {
+		if len(w.rows) == 0 {
+			if err := w.budget.acquire(ctx, delta); err != nil {
+				return err
+			}
+			w.heldBudgetBytes += delta
+		} else if w.budget.tryAcquire(delta) {
+			w.heldBudgetBytes += delta
+		} else {
+			needFlush = true
+		}
+	}
 	w.ids = append(w.ids, id)
 	w.rows = append(w.rows, row)
-	w.batchBytes += int64(len(id)) + approxBytes
-	if len(w.rows) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+	w.batchBytes += delta
+	if needFlush || len(w.rows) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
 		return w.flush(ctx)
 	}
 	if w.canPrebuildRowSchema &&
@@ -1550,12 +1847,15 @@ func (w *ingestWorkerState) flushRowSchemaBootstrap(ctx context.Context) error {
 		}
 		return nil
 	}
+	budgetBytes := w.heldBudgetBytes
+	w.heldBudgetBytes = 0
 	b := ingestCommitBatch{
 		kind:                 ingestBatchRowSchema,
 		ids:                  w.ids,
 		rows:                 w.rows,
 		bootstrapRowTemplate: true,
 		bytes:                w.batchBytes,
+		budgetBytes:          budgetBytes,
 	}
 	w.ids = nil
 	w.rows = nil
@@ -1581,6 +1881,7 @@ func (w *ingestWorkerState) sendBatch(ctx context.Context, b ingestCommitBatch) 
 		if b.prebuilt != nil {
 			b.prebuilt.release()
 		}
+		w.budget.release(b.budgetBytes)
 		return ctx.Err()
 	}
 }
@@ -1598,9 +1899,17 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		ids := w.ids
 		rows := w.rows
 		batchBytes := w.batchBytes
+		budgetBytes := w.heldBudgetBytes
 		w.ids = nil
 		w.rows = nil
 		w.batchBytes = 0
+		w.heldBudgetBytes = 0
+		budgetTransferred := false
+		defer func() {
+			if !budgetTransferred && budgetBytes > 0 {
+				w.budget.release(budgetBytes)
+			}
+		}()
 
 		if w.canPrebuildRowSchema &&
 			w.rowCompiled != nil &&
@@ -1614,7 +1923,9 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 						rows:                 rows,
 						bootstrapRowTemplate: true,
 						bytes:                batchBytes,
+						budgetBytes:          budgetBytes,
 					}
+					budgetTransferred = true
 					if err := w.sendBatch(ctx, b); err != nil {
 						if w.signalRowBootstrapDone != nil {
 							w.signalRowBootstrapDone()
@@ -1643,20 +1954,24 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 				} else if prebuilt != nil {
 					ingestRowSchemaTestPrebuiltBatches.Add(1)
 					ingestRowSchemaTestPrebuiltRows.Add(int64(len(prebuilt.ids)))
+					budgetTransferred = true
 					return w.sendBatch(ctx, ingestCommitBatch{
 						kind:        ingestBatchPrebuiltRowSchema,
 						prebuiltRow: prebuilt,
 						bytes:       batchBytes,
+						budgetBytes: budgetBytes,
 					})
 				}
 			}
 		}
 
+		budgetTransferred = true
 		return w.sendBatch(ctx, ingestCommitBatch{
-			kind:  ingestBatchRowSchema,
-			ids:   ids,
-			rows:  rows,
-			bytes: batchBytes,
+			kind:        ingestBatchRowSchema,
+			ids:         ids,
+			rows:        rows,
+			bytes:       batchBytes,
+			budgetBytes: budgetBytes,
 		})
 	}
 
@@ -1666,6 +1981,7 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	ids := w.ids
 	docs := w.docs
 	batchBytes := w.batchBytes
+	budgetBytes := w.heldBudgetBytes
 	trustedJSON := w.batchTrustedJSON
 	hasDeclared := w.batchHasDeclared
 	allDeclared := w.batchAllDeclared
@@ -1679,12 +1995,8 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	w.idArena = nil
 	w.docArena = nil
 	w.batchBytes = 0
-	w.batchTrustedJSON = false
-	w.batchHasDeclared = false
-	w.batchAllDeclared = false
-	w.batchOmittedDocs = false
-	w.batchDeclaredSchema = 0
-	w.batchDeclaredCfg = ColumnStoreConfig{}
+	w.heldBudgetBytes = 0
+	w.resetDocBatchMode()
 	w.batchDeclaredRows = nil
 	w.batchDeclaredSlabs = nil
 	w.batchDeclaredSlabCur = nil
@@ -1695,9 +2007,13 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	}
 
 	slabsOwnedByPrebuilt := false
+	budgetTransferred := false
 	defer func() {
 		if !slabsOwnedByPrebuilt && len(declaredSlabs) > 0 {
 			releaseColumnDeclaredValueSlabs(declaredSlabs)
+		}
+		if !budgetTransferred && budgetBytes > 0 {
+			w.budget.release(budgetBytes)
 		}
 	}()
 
@@ -1763,12 +2079,14 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		if len(encodedDocs) == 0 {
 			return nil
 		}
+		budgetTransferred = true
 		return w.sendBatch(ctx, ingestCommitBatch{
 			kind:        ingestBatchTemplateV1,
 			ids:         validIDs,
 			docs:        encodedDocs,
 			templateEnc: enc,
 			bytes:       batchBytes,
+			budgetBytes: budgetBytes,
 		})
 	}
 
@@ -1787,10 +2105,12 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 			if hasDeclared {
 				slabsOwnedByPrebuilt = true
 			}
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:     ingestBatchPrebuiltColumn,
-				prebuilt: prebuilt,
-				bytes:    batchBytes,
+				kind:        ingestBatchPrebuiltColumn,
+				prebuilt:    prebuilt,
+				bytes:       batchBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		if !errors.Is(err, ErrPreparedInsertIneligible) && w.opts.OnError == IngestFilesOnErrorIgnore && !trustedJSON {
@@ -1816,10 +2136,12 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 				}
 				prebuilt, err = w.col.prepareIngestColumnBatch(validIDs, validDocs, w.prebuildInnerWorkers)
 				if err == nil {
+					budgetTransferred = true
 					return w.sendBatch(ctx, ingestCommitBatch{
-						kind:     ingestBatchPrebuiltColumn,
-						prebuilt: prebuilt,
-						bytes:    validBytes,
+						kind:        ingestBatchPrebuiltColumn,
+						prebuilt:    prebuilt,
+						bytes:       validBytes,
+						budgetBytes: budgetBytes,
 					})
 				}
 				ids, docs, batchBytes = validIDs, validDocs, validBytes
@@ -1831,11 +2153,13 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 				return matErr
 			}
 			if trustedJSON {
+				budgetTransferred = true
 				return w.sendBatch(ctx, ingestCommitBatch{
-					kind:  ingestBatchRawDoc,
-					ids:   ids,
-					docs:  docs,
-					bytes: batchBytes,
+					kind:        ingestBatchRawDoc,
+					ids:         ids,
+					docs:        docs,
+					bytes:       batchBytes,
+					budgetBytes: budgetBytes,
 				})
 			}
 			// Validate any rows that bypassed upfront json.Valid before falling back.
@@ -1857,11 +2181,13 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 			if len(validDocs) == 0 {
 				return nil
 			}
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:  ingestBatchRawDoc,
-				ids:   validIDs,
-				docs:  validDocs,
-				bytes: validBytes,
+				kind:        ingestBatchRawDoc,
+				ids:         validIDs,
+				docs:        validDocs,
+				bytes:       validBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		return err
@@ -1880,37 +2206,45 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 
 		prepared, err := w.col.PrepareInsertBatchOwned(exactIDs, exactDocs, w.opts.PreparedMaxOwnedBytes)
 		if err == nil {
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:     ingestBatchPrepared,
-				prepared: prepared,
-				bytes:    batchBytes,
+				kind:        ingestBatchPrepared,
+				prepared:    prepared,
+				bytes:       batchBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		if errors.Is(err, ErrPreparedInsertIneligible) {
 			w.preparedIneligible.Store(true)
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:  ingestBatchRawDoc,
-				ids:   exactIDs,
-				docs:  exactDocs,
-				bytes: batchBytes,
+				kind:        ingestBatchRawDoc,
+				ids:         exactIDs,
+				docs:        exactDocs,
+				bytes:       batchBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		if errors.Is(err, ErrPreparedInsertResourceLimit) {
+			budgetTransferred = true
 			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:  ingestBatchRawDoc,
-				ids:   exactIDs,
-				docs:  exactDocs,
-				bytes: batchBytes,
+				kind:        ingestBatchRawDoc,
+				ids:         exactIDs,
+				docs:        exactDocs,
+				bytes:       batchBytes,
+				budgetBytes: budgetBytes,
 			})
 		}
 		return err
 	}
 
+	budgetTransferred = true
 	return w.sendBatch(ctx, ingestCommitBatch{
-		kind:  ingestBatchRawDoc,
-		ids:   ids,
-		docs:  docs,
-		bytes: batchBytes,
+		kind:        ingestBatchRawDoc,
+		ids:         ids,
+		docs:        docs,
+		bytes:       batchBytes,
+		budgetBytes: budgetBytes,
 	})
 }
 
@@ -2068,8 +2402,8 @@ func feedIngestLineFileChunks(
 			return
 		}
 		needCap := chunkSize
-		if len(carry)+4096 > needCap {
-			needCap = len(carry) + 4096
+		if len(carry)+1 > needCap {
+			needCap = len(carry) + chunkSize
 		}
 		buf := acquireIngestLineChunkBuf(needCap)
 		filled := 0
@@ -2079,7 +2413,7 @@ func feedIngestLineFileChunks(
 			carry = carry[:0]
 		}
 		for !eof && filled < chunkSize {
-			n, rerr := br.Read(buf[filled:])
+			n, rerr := br.Read(buf[filled:chunkSize])
 			if n > 0 {
 				filled += n
 			}
@@ -2151,10 +2485,14 @@ func feedIngestLineFileChunks(
 				recordErr(fmt.Errorf("collections: read %q line %d: line exceeds max length (%d bytes)", path, lineNum+nLines+1, opts.MaxLineBytes))
 				return
 			}
+			if len(tail) > 0 {
+				ingestLineTestCarrySplits.Add(1)
+			}
 			carry = append(carry[:0], tail...)
 			chunkStartLine := lineNum + 1
 			lineNum += nLines
 
+			ingestLineTestChunksDispatched.Add(1)
 			fs.remaining.Add(1)
 			item := ingestWorkItem{
 				lineChunk: &ingestLineChunk{
@@ -2193,6 +2531,7 @@ func feedIngestLineFileChunks(
 		}
 		chunkStartLine := lineNum + 1
 		lineNum++
+		ingestLineTestChunksDispatched.Add(1)
 		fs.remaining.Add(1)
 		item := ingestWorkItem{
 			lineChunk: &ingestLineChunk{
@@ -2349,6 +2688,7 @@ type ingestTSVPlan struct {
 	canDirectDecodeDeclared bool
 	allProjectedDeclared    bool
 	unboundColIndices       []int
+	stringColIndices        []int
 }
 
 func isIngestDirectScalarColumnType(vt ColumnStoreValueType) bool {
@@ -2402,8 +2742,13 @@ func buildIngestTSVPlan(cols []string, meta CollectionMeta) *ingestTSVPlan {
 
 	seenTSVCols := make(map[string]struct{}, len(cols))
 	hasDupTSV := false
+	hasInvalidUTF8Header := false
+	var stringColIndices []int
 	allDecl := allScalarDirect && len(cols) > 0
 	for i, name := range cols {
+		if !utf8.ValidString(name) {
+			hasInvalidUTF8Header = true
+		}
 		if _, dup := seenTSVCols[name]; dup {
 			hasDupTSV = true
 		}
@@ -2432,6 +2777,9 @@ func buildIngestTSVPlan(cols []string, meta CollectionMeta) *ingestTSVPlan {
 			if dIdx, ok := declaredByPath[name]; ok {
 				spec.declaredColIdx = dIdx
 				bound[dIdx] = true
+				if spec.valType == ColumnStoreValueString {
+					stringColIndices = append(stringColIndices, i)
+				}
 			} else {
 				allDecl = false
 			}
@@ -2442,7 +2790,7 @@ func buildIngestTSVPlan(cols []string, meta CollectionMeta) *ingestTSVPlan {
 		plan.cols[i] = spec
 	}
 
-	if allScalarDirect && !hasDupTSV {
+	if allScalarDirect && !hasDupTSV && !hasInvalidUTF8Header {
 		var unbound []int
 		hasUnboundRequired := false
 		for dIdx, col := range cfg.Columns {
@@ -2460,6 +2808,7 @@ func buildIngestTSVPlan(cols []string, meta CollectionMeta) *ingestTSVPlan {
 			plan.canDirectDecodeDeclared = true
 			plan.allProjectedDeclared = allDecl
 			plan.unboundColIndices = unbound
+			plan.stringColIndices = stringColIndices
 		}
 	}
 	return plan
@@ -2571,6 +2920,9 @@ func (w *ingestWorkerState) processTSVDataLine(
 			id, decErr := w.decodeTSVDeclaredOnly(tsvPlan, fields, declaredVals, w.getDeclaredStringInterner())
 			if decErr != nil {
 				w.discardLastDeclaredValues(numDecl)
+				if len(w.ids) == 0 {
+					w.resetDocBatchMode()
+				}
 				if w.opts.OnError == IngestFilesOnErrorIgnore {
 					w.rowsSkipped.Add(1)
 					return nil
@@ -2582,6 +2934,9 @@ func (w *ingestWorkerState) processTSVDataLine(
 		id, docBytes, encErr := w.encodeTSVDocumentAndDeclared(tsvPlan, fields, declaredVals, w.getDeclaredStringInterner())
 		if encErr != nil {
 			w.discardLastDeclaredValues(numDecl)
+			if len(w.ids) == 0 {
+				w.resetDocBatchMode()
+			}
 			if w.opts.OnError == IngestFilesOnErrorIgnore {
 				w.rowsSkipped.Add(1)
 				return nil
@@ -2597,6 +2952,9 @@ func (w *ingestWorkerState) processTSVDataLine(
 		}
 		id, docBytes, encErr := w.encodeTSVDocumentWithPlan(tsvPlan, fields)
 		if encErr != nil {
+			if len(w.ids) == 0 {
+				w.resetDocBatchMode()
+			}
 			if w.opts.OnError == IngestFilesOnErrorIgnore {
 				w.rowsSkipped.Add(1)
 				return nil
@@ -2913,7 +3271,7 @@ func (w *ingestWorkerState) decodeTSVDeclaredOnly(
 			Null:    true,
 		}
 	}
-	var id []byte
+	var idRaw []byte
 	for i := range plan.cols {
 		spec := &plan.cols[i]
 		f := fields[i]
@@ -2921,7 +3279,7 @@ func (w *ingestWorkerState) decodeTSVDeclaredOnly(
 			if f.isNull || len(f.data) == 0 {
 				return nil, errors.New("TSV _id column cannot be NULL or empty")
 			}
-			id = w.cloneIDBytes(f.data)
+			idRaw = f.data
 		}
 		dIdx := spec.declaredColIdx
 		if dIdx < 0 {
@@ -3000,12 +3358,27 @@ func (w *ingestWorkerState) decodeTSVDeclaredOnly(
 			}
 			dst[dIdx] = columnDeclaredValue{Type: vt, Present: true, Bool: b}
 		default:
-			var norm []byte
-			norm, w.tsvUTF8Buf = normalizeIngestTSVUTF8Bytes(w.tsvUTF8Buf, f.data)
-			dst[dIdx] = columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: interner.intern(norm)}
+			// Deferred until all fallible columns validate so rejected rows
+			// never retain entries in interner.
 		}
 	}
-	if len(id) == 0 {
+	for _, i := range plan.stringColIndices {
+		f := fields[i]
+		if f.isNull {
+			continue
+		}
+		var norm []byte
+		norm, w.tsvUTF8Buf = normalizeIngestTSVUTF8Bytes(w.tsvUTF8Buf, f.data)
+		dst[plan.cols[i].declaredColIdx] = columnDeclaredValue{
+			Type:    ColumnStoreValueString,
+			Present: true,
+			String:  interner.intern(norm),
+		}
+	}
+	var id []byte
+	if len(idRaw) > 0 {
+		id = w.cloneIDBytes(idRaw)
+	} else {
 		id = w.nextGeneratedID()
 	}
 	return id, nil
@@ -3024,7 +3397,7 @@ func (w *ingestWorkerState) encodeTSVDocumentAndDeclared(
 			Null:    true,
 		}
 	}
-	var id []byte
+	var idRaw []byte
 	buf := append(w.jsonScratch[:0], '{')
 	for i := range plan.cols {
 		spec := &plan.cols[i]
@@ -3034,7 +3407,7 @@ func (w *ingestWorkerState) encodeTSVDocumentAndDeclared(
 				w.jsonScratch = buf[:0]
 				return nil, nil, errors.New("TSV _id column cannot be NULL or empty")
 			}
-			id = w.cloneIDBytes(f.data)
+			idRaw = f.data
 		}
 		buf = append(buf, spec.jsonKeyPrefix...)
 		dIdx := spec.declaredColIdx
@@ -3163,16 +3536,29 @@ func (w *ingestWorkerState) encodeTSVDocumentAndDeclared(
 			}
 		default:
 			buf = appendIngestJSONStringBytes(buf, f.data)
-			if dIdx >= 0 {
-				var norm []byte
-				norm, w.tsvUTF8Buf = normalizeIngestTSVUTF8Bytes(w.tsvUTF8Buf, f.data)
-				dst[dIdx] = columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: interner.intern(norm)}
-			}
+			// String interning is deferred until after all fallible columns
+			// succeed so rejected rows never retain entries in interner.
+		}
+	}
+	for _, i := range plan.stringColIndices {
+		f := fields[i]
+		if f.isNull {
+			continue
+		}
+		var norm []byte
+		norm, w.tsvUTF8Buf = normalizeIngestTSVUTF8Bytes(w.tsvUTF8Buf, f.data)
+		dst[plan.cols[i].declaredColIdx] = columnDeclaredValue{
+			Type:    ColumnStoreValueString,
+			Present: true,
+			String:  interner.intern(norm),
 		}
 	}
 	buf = append(buf, '}')
 	w.jsonScratch = buf
-	if len(id) == 0 {
+	var id []byte
+	if len(idRaw) > 0 {
+		id = w.cloneIDBytes(idRaw)
+	} else {
 		id = w.nextGeneratedID()
 	}
 	out := w.cloneDocBytes(buf)

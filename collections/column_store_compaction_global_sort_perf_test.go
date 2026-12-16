@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
@@ -516,7 +517,7 @@ func seedWide64ColCompactBatches(tb testing.TB, col *Collection, numBatches, row
 					docBuf = fmt.Appendf(docBuf, "%.3f", float64((seq+c)%10000)*0.125)
 				default:
 					docBuf = append(docBuf, '"')
-					if c%3 == 0 {
+					if c%12 == 4 {
 						docBuf = fmt.Appendf(docBuf, "https://host-%03d.example.test/c%02d/path/%05d", (seq+c)%127, c, (seq*3+c)%8192)
 					} else {
 						docBuf = append(docBuf, lowStrs[(seq+c)%len(lowStrs)]...)
@@ -746,6 +747,92 @@ func TestGlobalSortMerge_DisjointFastPathAndStringLeadingKey(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestGlobalSortMerge_LongDocumentIDsRespectMemoryBudget(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d := openGlobalSortCompactTestDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	// Narrow typed columns (2 int64s = 16 B/row) paired with long repetitive 512 B
+	// document IDs (~260 KiB decoded IDs across 512 rows) and a tight memory budget.
+	specs := []i6FastCompactColSpec{
+		{name: "K0", vt: "int64"},
+		{name: "V0", vt: "int64"},
+	}
+	col := i6FastCompactBuildCollection(
+		t, mgr, "long_ids_budget", false, specs,
+		[]ColumnSortKey{{Column: "K0"}},
+	)
+
+	const (
+		numBatches   = 8
+		rowsPerBatch = 64
+		totalRows    = numBatches * rowsPerBatch
+	)
+	pad := strings.Repeat("abcdefgh01234567", 31) // 496 bytes, highly compressible
+	var allIDs []string
+	seq := 0
+	for b := 0; b < numBatches; b++ {
+		ids := make([][]byte, rowsPerBatch)
+		docs := make([][]byte, rowsPerBatch)
+		for i := 0; i < rowsPerBatch; i++ {
+			k0 := int64(b*1000 + i)
+			id := fmt.Sprintf("long-%s-%06d", pad, seq)
+			allIDs = append(allIDs, id)
+			ids[i] = []byte(id)
+			docs[i] = []byte(fmt.Sprintf(`{"K0":%d,"V0":%d}`, k0, seq*7+3))
+			seq++
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %d: %v", b, err)
+		}
+	}
+
+	beforeDirect := globalSortMergeDirectDisjointCompactions.Load()
+	beforeDirectSpillRuns := globalSortMergeDirectBudgetSpillRuns.Load()
+	stats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:             true,
+		GlobalSortMerge:                  true,
+		TargetMergedPartRows:             totalRows, // single target part to force tight-budget check
+		GlobalSortMergeMemoryBudgetBytes: 64 << 10,  // 64 KiB << ~260 KiB decoded IDs
+		TypedColumnCompression:           ColumnStoreTypedColumnCompressionAuto,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact: %v", err)
+	}
+	if !stats.Compacted || stats.RowsCompacted != totalRows {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	usedDirect := globalSortMergeDirectDisjointCompactions.Load() > beforeDirect
+	directSpilled := globalSortMergeDirectBudgetSpillRuns.Load() > beforeDirectSpillRuns
+	if usedDirect && !directSpilled {
+		t.Fatalf("expected tight memory budget with ~1 MiB decoded document IDs to reject direct admission or spill external runs inside processDirectGroup")
+	}
+
+	// Verify full sorted scan + random point Get parity on long IDs.
+	var gotK0 []int64
+	_, err = col.ScanProjectedColumnsParallel(ctx, []string{"K0", "V0"}, ColumnarBatchScanOptions{Workers: 1}, func(_ int, batch *ProjectedColumnBatch) error {
+		for r := 0; r < batch.Rows; r++ {
+			gotK0 = append(gotK0, batch.Columns[0].Int64s[r])
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ScanProjectedColumnsParallel: %v", err)
+	}
+	if len(gotK0) != totalRows {
+		t.Fatalf("scanned rows=%d want %d", len(gotK0), totalRows)
+	}
+	for _, idx := range []int{0, totalRows / 2, totalRows - 1} {
+		doc, err := col.Get([]byte(allIDs[idx]))
+		if err != nil || len(doc) == 0 {
+			t.Fatalf("Get(id[%d]) failed: len=%d err=%v", idx, len(doc), err)
 		}
 	}
 }

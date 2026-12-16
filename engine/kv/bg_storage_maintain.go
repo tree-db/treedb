@@ -801,7 +801,6 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		w.lastErr.Store(err.Error())
 		return false, err
 	}
-	w.staleAuditStreak.Store(0)
 
 	assessment := assessBgStorageDebt(corePlan, hookPlan)
 	w.lastBand.Store(int32(assessment.band))
@@ -830,6 +829,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
+			w.staleAuditStreak.Store(0)
 			w.lastErr.Store("")
 			return false, nil
 		}
@@ -857,6 +857,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		if !assessment.coreActionable && !assessment.collectionActionable {
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
+			w.staleAuditStreak.Store(0)
 			w.lastErr.Store("")
 			return false, nil
 		}
@@ -903,7 +904,10 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	}
 
 	if assessment.coreActionable || hookDidWork {
-		coreStats, err = w.compactCore(runCtx, db, CompactStorageOptions{Mode: mode})
+		coreStats, err = w.compactCore(runCtx, db, CompactStorageOptions{
+			Mode:                    mode,
+			AllowStaleAuditSnapshot: true,
+		})
 		if err != nil {
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
@@ -920,6 +924,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
 				w.stateMu.Unlock()
 			}
+			if errors.Is(err, ErrCompactStorageAuditStale) {
+				if streak := w.staleAuditStreak.Add(1); streak >= 2 {
+					w.lastErr.Store(err.Error())
+					return hookDidWork, nil
+				}
+			}
 			if isBenignBackgroundStorageCompactionError(err) {
 				w.lastErr.Store("")
 				return hookDidWork, nil
@@ -934,6 +944,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	didWork := hookDidWork || coreDidWork
 	w.runs.Add(1)
 	w.lastRunUnix.Store(now.Unix())
+	w.staleAuditStreak.Store(0)
 	w.lastErr.Store("")
 	if didWork {
 		w.compactions.Add(1)
@@ -1029,7 +1040,10 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx context.Context, db *DB, now time.Time, beforeFgBytes uint64) (bool, error) {
 	w.inMaintenance.Store(true)
-	coreStats, err := w.compactCore(ctx, db, CompactStorageOptions{Mode: CompactStorageFull})
+	coreStats, err := w.compactCore(ctx, db, CompactStorageOptions{
+		Mode:                    CompactStorageFull,
+		AllowStaleAuditSnapshot: true,
+	})
 	w.inMaintenance.Store(false)
 
 	w.runs.Add(1)

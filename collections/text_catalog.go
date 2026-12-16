@@ -380,7 +380,7 @@ func (c *Collection) textIndexStorageStatsWithOptionsContext(ctx context.Context
 		return stats, errCollectionNil
 	}
 	if c.nativeJSON != nil {
-		return c.nativeTextStorageStats(indexName)
+		return c.nativeTextStorageStatsContext(ctx, indexName)
 	}
 	if c.db == nil {
 		return stats, errCollectionDBNil
@@ -404,7 +404,7 @@ func (c *Collection) textIndexStorageStatsWithOptionsContext(ctx context.Context
 	if def.Version == TextIndexVersionV2 {
 		return inspectTextV2IndexStorageWithOptionsContext(ctx, snap, catalog, def, nil, validatePositions)
 	}
-	return inspectTextIndexStorage(snap, catalog, def)
+	return inspectTextIndexStorageContext(ctx, snap, catalog, def)
 }
 
 func addTextIndexToCollectionMeta(meta CollectionMeta, def TextIndexDefinition) (CollectionMeta, TextIndexDefinition, error) {

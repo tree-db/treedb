@@ -911,14 +911,23 @@ func mustBackendTextRootStoragePolicy(policy RootStoragePolicy) backenddb.Ordere
 }
 
 func inspectTextIndexStorage(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition) (TextIndexStorageStats, error) {
+	return inspectTextIndexStorageContext(context.Background(), snap, catalog, def)
+}
+
+func inspectTextIndexStorageContext(ctx context.Context, snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition) (TextIndexStorageStats, error) {
 	var stats TextIndexStorageStats
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+	}
 	if snap == nil {
 		return stats, backenddb.ErrClosed
 	}
 	if catalog == nil {
 		return stats, errCollectionNotFound
 	}
-	return inspectTextV2IndexStorage(snap, catalog, def)
+	return inspectTextV2IndexStorageWithOptionsContext(ctx, snap, catalog, def, nil, true)
 }
 
 func inspectTextV2IndexStorage(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition) (TextIndexStorageStats, error) {

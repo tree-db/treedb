@@ -636,39 +636,11 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			})
 		}
 
-		workers := runtime.GOMAXPROCS(0)
-		if workers > 8 {
-			workers = 8
-		}
-		if len(pendingOuterLeaves) < 32 {
-			workers = 1
-		}
-		// Partition sorted pendingOuterLeaves across workers on (FileID, Offset)
-		// frame boundaries so grouped frames stay contiguous within one worker.
+		// Process sorted pendingOuterLeaves in bounded waves (aligned on
+		// (FileID, Offset) frame boundaries) so worker scannedPtr buffers stay
+		// strictly bounded even on roots with tens of millions of pointers.
+		const maxWaveLeaves = 65536
 		type chunkRange struct{ start, end int }
-		chunks := make([]chunkRange, 0, workers)
-		nItems := len(pendingOuterLeaves)
-		if workers <= 1 {
-			chunks = append(chunks, chunkRange{start: 0, end: nItems})
-		} else {
-			pos := 0
-			for w := 0; w < workers && pos < nItems; w++ {
-				end := nItems * (w + 1) / workers
-				if end <= pos {
-					end = pos + 1
-				}
-				for end < nItems &&
-					pendingOuterLeaves[end].ptr.FileID == pendingOuterLeaves[end-1].ptr.FileID &&
-					pendingOuterLeaves[end].ptr.Offset == pendingOuterLeaves[end-1].ptr.Offset {
-					end++
-				}
-				if end > nItems {
-					end = nItems
-				}
-				chunks = append(chunks, chunkRange{start: pos, end: end})
-				pos = end
-			}
-		}
 		type scannedPtr struct {
 			pageID uint64
 			ptr    page.ValuePtr
@@ -681,8 +653,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			physicalBytesRead uint64
 			ptrs              []scannedPtr
 		}
-		results := make([]workerResult, len(chunks))
 		readChecksum := snap.reader.ReadChecksumEnabled()
+		maxWorkers := runtime.GOMAXPROCS(0)
+		if maxWorkers > 8 {
+			maxWorkers = 8
+		}
+		if maxWorkers < 1 {
+			maxWorkers = 1
+		}
 
 		processRange := func(r chunkRange) workerResult {
 			var wr workerResult
@@ -732,12 +710,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				return nil
 			}
 
+			nextCtxCheck := r.start
 			for j := r.start; j < r.end; {
-				if (j-r.start)&63 == 0 {
+				if j >= nextCtxCheck {
 					if err := ctx.Err(); err != nil {
 						wr.err = err
 						return wr
 					}
+					nextCtxCheck = j + 64
 				}
 				first := pendingOuterLeaves[j]
 				runEnd := j + 1
@@ -848,57 +828,157 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			return wr
 		}
 
-		if len(chunks) == 1 {
-			results[0] = processRange(chunks[0])
-		} else {
-			var wg sync.WaitGroup
-			for ci, ch := range chunks {
-				wg.Add(1)
-				go func(idx int, r chunkRange) {
-					defer wg.Done()
-					results[idx] = processRange(r)
-				}(ci, ch)
+		nTotal := len(pendingOuterLeaves)
+		chunks := make([]chunkRange, 0, maxWorkers)
+		for waveStart := 0; waveStart < nTotal; {
+			waveEnd := waveStart + maxWaveLeaves
+			if waveEnd >= nTotal {
+				waveEnd = nTotal
+			} else {
+				for waveEnd < nTotal &&
+					pendingOuterLeaves[waveEnd].ptr.FileID == pendingOuterLeaves[waveEnd-1].ptr.FileID &&
+					pendingOuterLeaves[waveEnd].ptr.Offset == pendingOuterLeaves[waveEnd-1].ptr.Offset {
+					waveEnd++
+				}
 			}
-			wg.Wait()
-		}
-		for i := range results {
-			if results[i].err != nil {
-				return results[i].err
+			waveLen := waveEnd - waveStart
+			workers := maxWorkers
+			if waveLen < 32 {
+				workers = 1
 			}
-		}
-		for i := range results {
-			wr := &results[i]
-			result.outerLeafRecords += wr.outerLeafRecords
-			result.outerLeafBytes += wr.outerLeafBytes
-			result.recordsScanned += wr.recordsScanned
-			result.counters.PhysicalBytesRead += wr.physicalBytesRead
-			for _, sp := range wr.ptrs {
-				ptr := sp.ptr
-				result.valuePointerRecords++
-				result.nestedValuePointers++
-				if directValueLogProjection {
-					result.counters.PointerProjections++
-					tally := segmentTallies[ptr.FileID]
-					if err := addCount(ptr.FileID, 1); err != nil {
-						return err
+			chunks = chunks[:0]
+			if workers <= 1 {
+				chunks = append(chunks, chunkRange{start: waveStart, end: waveEnd})
+			} else {
+				pos := waveStart
+				for w := 0; w < workers && pos < waveEnd; w++ {
+					end := waveStart + waveLen*(w+1)/workers
+					if end <= pos {
+						end = pos + 1
+					}
+					for end < waveEnd &&
+						pendingOuterLeaves[end].ptr.FileID == pendingOuterLeaves[end-1].ptr.FileID &&
+						pendingOuterLeaves[end].ptr.Offset == pendingOuterLeaves[end-1].ptr.Offset {
+						end++
+					}
+					if end > waveEnd {
+						end = waveEnd
+					}
+					chunks = append(chunks, chunkRange{start: pos, end: end})
+					pos = end
+				}
+			}
+
+			results := make([]workerResult, len(chunks))
+			if len(chunks) == 1 {
+				results[0] = processRange(chunks[0])
+			} else {
+				var wg sync.WaitGroup
+				for ci, ch := range chunks {
+					wg.Add(1)
+					go func(idx int, r chunkRange) {
+						defer wg.Done()
+						results[idx] = processRange(r)
+					}(ci, ch)
+				}
+				wg.Wait()
+			}
+			for i := range results {
+				if results[i].err != nil {
+					return results[i].err
+				}
+			}
+			for i := range results {
+				wr := &results[i]
+				result.outerLeafRecords += wr.outerLeafRecords
+				result.outerLeafBytes += wr.outerLeafBytes
+				result.recordsScanned += wr.recordsScanned
+				result.counters.PhysicalBytesRead += wr.physicalBytesRead
+				for _, sp := range wr.ptrs {
+					ptr := sp.ptr
+					result.valuePointerRecords++
+					result.nestedValuePointers++
+					if directValueLogProjection {
+						result.counters.PointerProjections++
+						tally := segmentTallies[ptr.FileID]
+						if err := addCount(ptr.FileID, 1); err != nil {
+							return err
+						}
+						if collectLive {
+							if page.ValuePtrIsGrouped(ptr) {
+								if ptr.Offset < 4 {
+									return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
+								}
+								starts := directGroupedRecordStarts[ptr.FileID]
+								if starts == nil {
+									starts = make(map[uint64]struct{})
+									directGroupedRecordStarts[ptr.FileID] = starts
+								}
+								start := ptr.Offset - 4
+								if _, ok := starts[start]; ok {
+									result.counters.GroupedRecordDedupeHits++
+									segmentTallies[ptr.FileID] = tally
+									continue
+								}
+								starts[start] = struct{}{}
+							}
+							result.recordLengthLookups++
+							hint := page.ValuePtrRecordLength(ptr)
+							recordLen, err := db.valueLogRecordLengthForRewriteInSet(ptr, snap.state.ValueLogSet)
+							if err != nil {
+								return err
+							}
+							if hint == 0 {
+								result.counters.PhysicalBytesRead += valuelog.HeaderSize
+							}
+							tally.liveBytes += int64(recordLen) + 4
+							segmentTallies[ptr.FileID] = tally
+						}
+						continue
+					}
+					entry := memo[sp.pageID]
+					if entry.valueLogTallies == nil {
+						entry.valueLogTallies = make(map[uint32]valueLogSegmentTally)
+					}
+					tally := entry.valueLogTallies[ptr.FileID]
+					tally.pointers++
+					if collectRefs {
+						tally.references++
 					}
 					if collectLive {
 						if page.ValuePtrIsGrouped(ptr) {
 							if ptr.Offset < 4 {
 								return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
 							}
-							starts := directGroupedRecordStarts[ptr.FileID]
-							if starts == nil {
-								starts = make(map[uint64]struct{})
-								directGroupedRecordStarts[ptr.FileID] = starts
+							lengths := groupedRecordLengths[ptr.FileID]
+							if lengths == nil {
+								lengths = make(map[uint64]int64)
+								groupedRecordLengths[ptr.FileID] = lengths
 							}
 							start := ptr.Offset - 4
-							if _, ok := starts[start]; ok {
-								result.counters.GroupedRecordDedupeHits++
-								segmentTallies[ptr.FileID] = tally
-								continue
+							recordLen, ok := lengths[start]
+							if !ok {
+								result.recordLengthLookups++
+								hint := page.ValuePtrRecordLength(ptr)
+								length, err := db.valueLogRecordLengthForRewriteInSet(ptr, snap.state.ValueLogSet)
+								if err != nil {
+									return err
+								}
+								if hint == 0 {
+									result.counters.PhysicalBytesRead += valuelog.HeaderSize
+								}
+								recordLen = int64(length) + 4
+								lengths[start] = recordLen
+							} else if recordLen < 0 {
+								recordLen = -recordLen
 							}
-							starts[start] = struct{}{}
+							if entry.groupedRecords == nil {
+								entry.groupedRecords = make(map[uint32][]uint64)
+							}
+							entry.groupedRecords[ptr.FileID] = append(entry.groupedRecords[ptr.FileID], start)
+							entry.valueLogTallies[ptr.FileID] = tally
+							memo[sp.pageID] = entry
+							continue
 						}
 						result.recordLengthLookups++
 						hint := page.ValuePtrRecordLength(ptr)
@@ -910,68 +990,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							result.counters.PhysicalBytesRead += valuelog.HeaderSize
 						}
 						tally.liveBytes += int64(recordLen) + 4
-						segmentTallies[ptr.FileID] = tally
 					}
-					continue
+					entry.valueLogTallies[ptr.FileID] = tally
+					memo[sp.pageID] = entry
 				}
-				entry := memo[sp.pageID]
-				if entry.valueLogTallies == nil {
-					entry.valueLogTallies = make(map[uint32]valueLogSegmentTally)
-				}
-				tally := entry.valueLogTallies[ptr.FileID]
-				tally.pointers++
-				if collectRefs {
-					tally.references++
-				}
-				if collectLive {
-					if page.ValuePtrIsGrouped(ptr) {
-						if ptr.Offset < 4 {
-							return fmt.Errorf("maintenance reachability: invalid grouped pointer offset %d", ptr.Offset)
-						}
-						lengths := groupedRecordLengths[ptr.FileID]
-						if lengths == nil {
-							lengths = make(map[uint64]int64)
-							groupedRecordLengths[ptr.FileID] = lengths
-						}
-						start := ptr.Offset - 4
-						recordLen, ok := lengths[start]
-						if !ok {
-							result.recordLengthLookups++
-							hint := page.ValuePtrRecordLength(ptr)
-							length, err := db.valueLogRecordLengthForRewriteInSet(ptr, snap.state.ValueLogSet)
-							if err != nil {
-								return err
-							}
-							if hint == 0 {
-								result.counters.PhysicalBytesRead += valuelog.HeaderSize
-							}
-							recordLen = int64(length) + 4
-							lengths[start] = recordLen
-						} else if recordLen < 0 {
-							recordLen = -recordLen
-						}
-						if entry.groupedRecords == nil {
-							entry.groupedRecords = make(map[uint32][]uint64)
-						}
-						entry.groupedRecords[ptr.FileID] = append(entry.groupedRecords[ptr.FileID], start)
-						entry.valueLogTallies[ptr.FileID] = tally
-						memo[sp.pageID] = entry
-						continue
-					}
-					result.recordLengthLookups++
-					hint := page.ValuePtrRecordLength(ptr)
-					recordLen, err := db.valueLogRecordLengthForRewriteInSet(ptr, snap.state.ValueLogSet)
-					if err != nil {
-						return err
-					}
-					if hint == 0 {
-						result.counters.PhysicalBytesRead += valuelog.HeaderSize
-					}
-					tally.liveBytes += int64(recordLen) + 4
-				}
-				entry.valueLogTallies[ptr.FileID] = tally
-				memo[sp.pageID] = entry
 			}
+			waveStart = waveEnd
 		}
 		return nil
 	}

@@ -293,6 +293,17 @@ type ValueLogRewriteOnlineOptions struct {
 	// met. Real stale candidates always rank ahead of 0%-stale codec-upgrade
 	// candidates.
 	CodecUpgradeToZSTD bool
+	// compressionTier selects the compresspolicy lifecycle tier for online
+	// rewrite. Zero defaults to TierGen1WarmRewrite; CompactStorage sets
+	// TierColdCompact so cold compaction resolves cold ZSTD levels.
+	compressionTier compresspolicy.LifecycleTier
+}
+
+func effectiveRewriteTier(tier compresspolicy.LifecycleTier) compresspolicy.LifecycleTier {
+	if tier == 0 {
+		return compresspolicy.TierGen1WarmRewrite
+	}
+	return tier
 }
 
 type rewriteSwap struct {
@@ -2246,11 +2257,12 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if db.indexOuterLeavesInValueLog {
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	}
-	rewriteIntent := db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite)
+	rewriteTier := effectiveRewriteTier(opts.compressionTier)
+	rewriteIntent := db.compressPolicyIntent(rewriteTier)
 	rewriteDec := compresspolicy.Resolve(rewriteIntent, compresspolicy.StreamObservation{})
 	writer.blockCompression = rewriteDec.Enabled
 	writer.blockCodec = db.valueLogRewriteBlockCodec()
-	writer.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
+	writer.leafBlockCodec = db.leafPageBlockCodecForTier(rewriteTier)
 	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(rewriteDec.ZSTDLevel)
 	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(rewriteDec.ZSTDLevel)
 	if db.valueLogCompressionGoal == CompressionGoalReadLatency {
@@ -3954,7 +3966,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 		compressionMode = ValueLogCompressionAuto
 	}
 	offlineIntent := compresspolicyIntentFromOptions(
-		compresspolicy.TierGen1WarmRewrite,
+		compresspolicy.TierColdCompact,
 		opts.ValueLog.CompressionGoal,
 		opts.Durability,
 		compressionMode,
@@ -3966,7 +3978,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 	offlineDec := compresspolicy.Resolve(offlineIntent, compresspolicy.StreamObservation{})
 	writer.blockCompression = offlineDec.Enabled
 	writer.blockCodec = valueLogRewriteBlockCodecForOptions(opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
-	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
 	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
 	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
 	if opts.ValueLog.CompressionGoal == CompressionGoalReadLatency {

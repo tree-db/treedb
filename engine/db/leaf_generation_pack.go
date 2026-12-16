@@ -139,8 +139,12 @@ type LeafGenerationPackOptions struct {
 	// Set by CompactStorage, which manages leaf-page-log handoff and sequence
 	// advancement explicitly around the full compaction sequence.
 	skipLeafPageLogAdvance bool
-	MaintenanceLimits      LeafGenerationMaintenanceLimits
-	GenerationIDs          []uint64
+	// compressionTier selects the compresspolicy lifecycle tier for leaf
+	// packing. Zero defaults to TierGen1WarmRewrite; CompactStorage sets
+	// TierColdCompact.
+	compressionTier   compresspolicy.LifecycleTier
+	MaintenanceLimits LeafGenerationMaintenanceLimits
+	GenerationIDs     []uint64
 	// Sync is retained for API compatibility. Leaf-generation pack publication
 	// is always durable: copied records/pages, the promoted-directory entry, and
 	// the alternate meta page are synchronized before source generations can
@@ -394,11 +398,12 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		return stats, err
 	}
 
-	packIntent := db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite)
+	packTier := effectiveRewriteTier(opts.compressionTier)
+	packIntent := db.compressPolicyIntent(packTier)
 	packDec := compresspolicy.Resolve(packIntent, compresspolicy.StreamObservation{})
 	blockCompression := packDec.Enabled
 	blockCodec := db.valueLogRewriteBlockCodec()
-	leafBlockCodec := db.leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
+	leafBlockCodec := db.leafPageBlockCodecForTier(packTier)
 	blockZSTDLevel := zstdEncoderLevelFromPolicy(packDec.ZSTDLevel)
 	var leafDictID uint64
 	var leafDictBytes []byte

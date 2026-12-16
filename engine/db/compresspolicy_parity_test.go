@@ -1068,3 +1068,159 @@ func TestValueLogRewriteOffline_LegacyAutoOffPreservesCompressedSource(t *testin
 		}
 	}
 }
+
+func TestCompactStorageVsWarmRewrite_TierColdCompactZSTDLevel(t *testing.T) {
+	if got := effectiveRewriteTier(0); got != compresspolicy.TierGen1WarmRewrite {
+		t.Fatalf("effectiveRewriteTier(0)=%v want TierGen1WarmRewrite", got)
+	}
+	if got := effectiveRewriteTier(compresspolicy.TierColdCompact); got != compresspolicy.TierColdCompact {
+		t.Fatalf("effectiveRewriteTier(TierColdCompact)=%v want TierColdCompact", got)
+	}
+
+	cases := []struct {
+		name      string
+		goal      CompressionGoal
+		wantWarm  zstd.EncoderLevel
+		wantCold  zstd.EncoderLevel
+		wantCodec valuelog.BlockCodec
+	}{
+		{
+			name:      "storage_dense",
+			goal:      CompressionGoalStorageDense,
+			wantWarm:  zstd.SpeedDefault,
+			wantCold:  zstd.SpeedBetterCompression,
+			wantCodec: valuelog.BlockCodecZSTD,
+		},
+		{
+			name:      "balanced",
+			goal:      CompressionGoalBalanced,
+			wantWarm:  zstd.SpeedDefault,
+			wantCold:  zstd.SpeedBetterCompression,
+			wantCodec: valuelog.BlockCodecZSTD,
+		},
+		{
+			name:      "legacy_goal_auto",
+			goal:      CompressionGoalAuto,
+			wantWarm:  zstd.SpeedFastest,
+			wantCold:  zstd.SpeedFastest,
+			wantCodec: valuelog.BlockCodecZSTD,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &DB{
+				indexOuterLeavesInValueLog: true,
+				valueLogCompressionGoal:    tc.goal,
+				valueLogCompression:        ValueLogCompressionBlock,
+				valueLogBlockCodec:         ValueLogBlockZSTD,
+				valueLogAutoPolicy:         ValueLogAutoBalanced,
+			}
+
+			var warmOpts ValueLogRewriteOnlineOptions
+			warmTier := effectiveRewriteTier(warmOpts.compressionTier)
+			warmDec := compresspolicy.Resolve(d.compressPolicyIntent(warmTier), compresspolicy.StreamObservation{})
+			if got := zstdEncoderLevelFromPolicy(warmDec.ZSTDLevel); got != tc.wantWarm {
+				t.Fatalf("warm rewrite ZSTD level=%v want %v", got, tc.wantWarm)
+			}
+			if warmDec.Codec != tc.wantCodec {
+				t.Fatalf("warm rewrite codec=%v want %v", warmDec.Codec, tc.wantCodec)
+			}
+
+			compactOpts := ValueLogRewriteOnlineOptions{compressionTier: compresspolicy.TierColdCompact}
+			coldTier := effectiveRewriteTier(compactOpts.compressionTier)
+			coldDec := compresspolicy.Resolve(d.compressPolicyIntent(coldTier), compresspolicy.StreamObservation{})
+			if got := zstdEncoderLevelFromPolicy(coldDec.ZSTDLevel); got != tc.wantCold {
+				t.Fatalf("cold CompactStorage rewrite ZSTD level=%v want %v", got, tc.wantCold)
+			}
+			if coldDec.Codec != tc.wantCodec {
+				t.Fatalf("cold CompactStorage rewrite codec=%v want %v", coldDec.Codec, tc.wantCodec)
+			}
+
+			var warmPackOpts LeafGenerationPackOptions
+			warmPackDec := compresspolicy.Resolve(d.compressPolicyIntent(effectiveRewriteTier(warmPackOpts.compressionTier)), compresspolicy.StreamObservation{})
+			if got := zstdEncoderLevelFromPolicy(warmPackDec.ZSTDLevel); got != tc.wantWarm {
+				t.Fatalf("warm leaf pack ZSTD level=%v want %v", got, tc.wantWarm)
+			}
+
+			coldPackOpts := LeafGenerationPackOptions{compressionTier: compresspolicy.TierColdCompact}
+			coldPackDec := compresspolicy.Resolve(d.compressPolicyIntent(effectiveRewriteTier(coldPackOpts.compressionTier)), compresspolicy.StreamObservation{})
+			if got := zstdEncoderLevelFromPolicy(coldPackDec.ZSTDLevel); got != tc.wantCold {
+				t.Fatalf("cold CompactStorage leaf pack ZSTD level=%v want %v", got, tc.wantCold)
+			}
+		})
+	}
+}
+
+func TestOpenReadOnly_PreservesCompressionGoalPolicyParity(t *testing.T) {
+	dir := t.TempDir()
+	rwOpts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		IndexOuterLeavesInValueLog: true,
+		ValueLog: ValueLogOptions{
+			CompressionGoal:    CompressionGoalReadLatency,
+			Compression:        ValueLogCompressionBlock,
+			BlockCodec:         ValueLogBlockZSTD,
+			AllowOuterLeafZSTD: true,
+			Generational: ValueLogGenerationConfig{
+				Policy: ValueLogGenerationOff,
+			},
+		},
+	}
+	rwDB, err := Open(rwOpts)
+	if err != nil {
+		t.Fatalf("Open(rw): %v", err)
+	}
+	if rwDB.valueLogRewriteTargetCodecIsZSTD() {
+		_ = rwDB.Close()
+		t.Fatalf("writable DB with CompressionGoalReadLatency reported valueLogRewriteTargetCodecIsZSTD=true")
+	}
+	if rwDB.leafGenerationPackTargetCodecIsZSTD() {
+		_ = rwDB.Close()
+		t.Fatalf("writable DB with CompressionGoalReadLatency reported leafGenerationPackTargetCodecIsZSTD=true")
+	}
+	if err := rwDB.Close(); err != nil {
+		t.Fatalf("Close(rw): %v", err)
+	}
+
+	roOpts := rwOpts
+	roOpts.ReadOnly = true
+
+	checkReadOnlyDB := func(label string, roDB *DB) {
+		t.Helper()
+		if roDB.valueLogCompressionGoal != CompressionGoalReadLatency {
+			t.Fatalf("%s: valueLogCompressionGoal=%v want %v", label, roDB.valueLogCompressionGoal, CompressionGoalReadLatency)
+		}
+		if roDB.valueLogGenerationPolicy != ValueLogGenerationOff {
+			t.Fatalf("%s: valueLogGenerationPolicy=%v want %v", label, roDB.valueLogGenerationPolicy, ValueLogGenerationOff)
+		}
+		if !roDB.allowOuterLeafZSTD {
+			t.Fatalf("%s: allowOuterLeafZSTD=false want true", label)
+		}
+		if roDB.valueLogRewriteTargetCodecIsZSTD() {
+			t.Fatalf("%s: valueLogRewriteTargetCodecIsZSTD=true want false under CompressionGoalReadLatency", label)
+		}
+		if roDB.leafGenerationPackTargetCodecIsZSTD() {
+			t.Fatalf("%s: leafGenerationPackTargetCodecIsZSTD=true want false under CompressionGoalReadLatency", label)
+		}
+	}
+
+	roDB, err := Open(roOpts)
+	if err != nil {
+		t.Fatalf("Open(ro): %v", err)
+	}
+	checkReadOnlyDB("Open(ReadOnly=true)", roDB)
+	if err := roDB.Close(); err != nil {
+		t.Fatalf("Close(ro): %v", err)
+	}
+
+	roNoLockDB, err := openReadOnlyNoLock(roOpts)
+	if err != nil {
+		t.Fatalf("openReadOnlyNoLock: %v", err)
+	}
+	checkReadOnlyDB("openReadOnlyNoLock", roNoLockDB)
+	if err := roNoLockDB.Close(); err != nil {
+		t.Fatalf("Close(roNoLock): %v", err)
+	}
+}

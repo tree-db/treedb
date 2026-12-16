@@ -929,6 +929,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			rewriteOpts.MaxSegmentBytes = opts.ValueLogRewriteMaxSegmentBytes
 			rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
 			rewriteOpts.ReserveRIDs = opts.ReserveRIDs
+			rewriteOpts.compressionTier = compresspolicy.TierColdCompact
 			rewrite, err := db.valueLogRewriteOnlineWithOwner(ctx, rewriteOpts, !maintenanceLocked, owner)
 			stats.ValueLogRewrite = rewrite
 			return err
@@ -2208,6 +2209,7 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 	packOpts := leafGenerationPackFromPlanPackOptions(opts, selection.GenerationIDs)
 	packOpts.privateCOWOwner = owner
 	packOpts.skipLeafPageLogAdvance = true
+	packOpts.compressionTier = compresspolicy.TierColdCompact
 	packStats, err := db.leafGenerationPackSelectedWithCarry(ctx, packOpts, selectedLeafGenerationPackPlan(selection), lockMaintenance, &carryResult)
 	if err != nil {
 		carry.invalidate()

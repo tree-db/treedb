@@ -207,3 +207,30 @@ func benchBSONInt64(b *testing.B, n int) {
 		}
 	}
 }
+
+// BenchmarkPGWire_BSONInt64RowGuard exercises the ordinary row secondary
+// path under command-wal-durable with the same binary client and row count.
+func BenchmarkPGWire_BSONInt64RowGuard(b *testing.B) {
+	env := startNativeTestServer(b, Config{DefaultEngine: "row"})
+	c := dialPG(b, "tcp", env.addr, false)
+	b.Cleanup(c.close)
+	if res := c.simpleQuery("CREATE TABLE bench (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)"); res.err != nil {
+		b.Fatal(res.err)
+	}
+	for start := int64(0); start < secondaryBenchRows; start += 2000 {
+		seedCopyBinary(b, c, "bench", start, 2000, 128, 128)
+	}
+	if res := c.simpleQuery("CREATE INDEX bench_bucket_id ON bench (bucket, id)"); res.err != nil {
+		b.Fatal(res.err)
+	}
+	const sql = "SELECT id, bucket, payload FROM bench WHERE bucket = $1 AND id >= $2 AND id < $3 ORDER BY id"
+	for _, clients := range []int{1, 4} {
+		b.Run(fmt.Sprintf("Clients%d", clients), func(b *testing.B) {
+			queries := make([]func(secondaryBenchRequest) error, clients)
+			for i := range queries {
+				queries[i] = prepareSecondaryWireBench(b, env.addr, sql, 3, 2)
+			}
+			runSecondaryBench(b, 3, 2, queries)
+		})
+	}
+}

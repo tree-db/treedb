@@ -39,11 +39,16 @@ func bsonInt64Fixture(t *testing.T, indexed bool, docs ...[]byte) (*collections.
 
 func bsonInt64Doc(t *testing.T, id int64, bucket any, dup bool) []byte {
 	t.Helper()
+	return bsonInt64WithPayload(t, id, bucket, dup, bytes.Repeat([]byte{0, byte(id), 0xff, 1}, 32))
+}
+
+func bsonInt64WithPayload(t *testing.T, id int64, bucket any, dup bool, payload []byte) []byte {
+	t.Helper()
 	d := bson.D{{Key: "id", Value: id}}
 	if dup {
 		d = append(d, bson.E{Key: "id", Value: id + 1})
 	}
-	d = append(d, bson.E{Key: "bucket", Value: bucket}, bson.E{Key: "payload", Value: bytes.Repeat([]byte{0, byte(id), 0xff, 1}, 32)})
+	d = append(d, bson.E{Key: "bucket", Value: bucket}, bson.E{Key: "payload", Value: payload})
 	raw, err := bson.Marshal(d)
 	if err != nil {
 		t.Fatal(err)
@@ -116,8 +121,7 @@ func TestBSONInt64ProjectionParity(t *testing.T) {
 
 func TestBSONInt64CandidateSnapshot(t *testing.T) {
 	old := bsonInt64Doc(t, 1, int64(3), false)
-	updated := bsonInt64Doc(t, 1, int64(4), false)
-	updated[len(updated)-2] ^= 0xff // Last byte of the trailing binary payload.
+	updated := bsonInt64WithPayload(t, 1, int64(4), false, bytes.Repeat([]byte{0xab}, 128))
 	mgr, col := bsonInt64Fixture(t, true, old)
 	writer, err := mgr.OpenCollection("docs")
 	if err != nil {

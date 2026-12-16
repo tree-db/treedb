@@ -31,6 +31,27 @@ type leafPackEncodingProfile struct {
 	allowDict        bool
 }
 
+func baseLeafPackEncodingProfile(packIntent compresspolicy.Intent, packDec compresspolicy.Decision, leafCodec valuelog.BlockCodec) leafPackEncodingProfile {
+	base := leafPackEncodingProfile{
+		blockCompression: packDec.Enabled,
+		codec:            leafCodec,
+		zstdLevel:        packDec.ZSTDLevel,
+		allowDict:        allowRewriteDictForIntent(packIntent) && packDec.Enabled,
+	}
+	// Align GoalAuto/legacy ZSTD base level with PromotionTarget so an
+	// already-ZSTD or unprobed generation matches a PromotionUpgrade generation
+	// rather than tripping spurious per-file heterogeneity.
+	if base.blockCompression {
+		if promoEnabled, promoCodec, promoLevel, _ := compresspolicy.PromotionTarget(packIntent); promoEnabled &&
+			compresspolicy.IsZSTDCodec(base.codec) &&
+			compresspolicy.IsZSTDCodec(promoCodec) &&
+			promoLevel > base.zstdLevel {
+			base.zstdLevel = promoLevel
+		}
+	}
+	return base
+}
+
 func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compresspolicy.PromotionDecision, probed bool) leafPackEncodingProfile {
 	if !probed {
 		return base
@@ -63,7 +84,11 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 	case compresspolicy.PromotionKeepCurrent:
 		out := base
 		if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal && compresspolicy.IsZSTDCodec(promo.TargetCodec) {
+			out.blockCompression = true
 			out.codec = promo.TargetCodec
+			if promo.TargetZSTDLevel > out.zstdLevel {
+				out.zstdLevel = promo.TargetZSTDLevel
+			}
 		}
 		return out
 	default:
@@ -509,12 +534,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	packIntent := db.compressPolicyIntent(packTier)
 	packDec := compresspolicy.Resolve(packIntent, compresspolicy.StreamObservation{})
 	blockCodec := db.valueLogBlockCodecForTier(packTier)
-	baseLeafProfile := leafPackEncodingProfile{
-		blockCompression: packDec.Enabled,
-		codec:            db.leafPageBlockCodecForTier(packTier),
-		zstdLevel:        packDec.ZSTDLevel,
-		allowDict:        allowRewriteDictForIntent(packIntent) && packDec.Enabled,
-	}
+	baseLeafProfile := baseLeafPackEncodingProfile(packIntent, packDec, db.leafPageBlockCodecForTier(packTier))
 	perFilePromo, packPromo, packPromoProbed, promoErr := db.evaluateLeafGenerationPromotionPerFile(ctx, set, rawSourceIDs, packIntent)
 	if promoErr != nil {
 		return stats, promoErr

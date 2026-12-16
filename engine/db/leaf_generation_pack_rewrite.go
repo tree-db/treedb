@@ -270,6 +270,64 @@ func (c *leafRefRewriteCtx) leafProfileForFile(fileID uint32) leafPackEncodingPr
 	return c.defaultLeafProfile
 }
 
+type leafProfileCount struct {
+	profile leafPackEncodingProfile
+	count   int
+}
+
+func leafPackMinSplitRun(k int) int {
+	if k <= 1 {
+		return 1
+	}
+	minRun := k / 4
+	if minRun < 2 {
+		minRun = 2
+	}
+	if minRun > k {
+		minRun = k
+	}
+	return minRun
+}
+
+func addLeafProfileCount(counts []leafProfileCount, prof leafPackEncodingProfile, delta int) []leafProfileCount {
+	if delta <= 0 {
+		return counts
+	}
+	for i := range counts {
+		if counts[i].profile == prof {
+			counts[i].count += delta
+			return counts
+		}
+	}
+	return append(counts, leafProfileCount{profile: prof, count: delta})
+}
+
+func selectMajorityLeafProfile(counts []leafProfileCount, defaultProf leafPackEncodingProfile) leafPackEncodingProfile {
+	if len(counts) == 0 {
+		return defaultProf
+	}
+	best := counts[0]
+	for i := 1; i < len(counts); i++ {
+		cur := counts[i]
+		if cur.count > best.count ||
+			(cur.count == best.count && cur.profile == defaultProf && best.profile != defaultProf) {
+			best = cur
+		}
+	}
+	return best.profile
+}
+
+func (c *leafRefRewriteCtx) contiguousProfileRunEnd(ptrs []page.LeafLogPtr, start int, prof leafPackEncodingProfile, limit int) int {
+	if limit > len(ptrs) {
+		limit = len(ptrs)
+	}
+	end := start + 1
+	for end < limit && c.leafProfileForFile(ptrs[end].ValueLogFileID()) == prof {
+		end++
+	}
+	return end
+}
+
 func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k int) []leafPackFrameRange {
 	if len(ptrs) == 0 {
 		return nil
@@ -293,19 +351,71 @@ func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k i
 		}
 		return ranges
 	}
+	minRun := leafPackMinSplitRun(k)
 	ranges := make([]leafPackFrameRange, 0, (len(ptrs)+k-1)/k+len(c.sourceLeafProfileByFile))
+	var countBuf [8]leafProfileCount
 	for start := 0; start < len(ptrs); {
-		prof := c.leafProfileForFile(ptrs[start].ValueLogFileID())
-		end := start + 1
-		for end < len(ptrs) && end-start < k && c.leafProfileForFile(ptrs[end].ValueLogFileID()) == prof {
-			end++
+		windowEnd := start + k
+		if windowEnd > len(ptrs) {
+			windowEnd = len(ptrs)
+		}
+		firstProf := c.leafProfileForFile(ptrs[start].ValueLogFileID())
+		runEnd := c.contiguousProfileRunEnd(ptrs, start, firstProf, windowEnd)
+		if runEnd == windowEnd {
+			ranges = append(ranges, leafPackFrameRange{
+				start:   start,
+				end:     windowEnd,
+				profile: firstProf,
+			})
+			start = windowEnd
+			continue
+		}
+		// Split cleanly at a genuine contiguous heterogeneous boundary when the
+		// prefix run is at least minRun and the next contiguous run is also at
+		// least minRun (looking past windowEnd) or reaches the end of ptrs.
+		if runEnd-start >= minRun {
+			nextProf := c.leafProfileForFile(ptrs[runEnd].ValueLogFileID())
+			nextEnd := c.contiguousProfileRunEnd(ptrs, runEnd, nextProf, runEnd+minRun)
+			if nextEnd-runEnd >= minRun || nextEnd == len(ptrs) {
+				ranges = append(ranges, leafPackFrameRange{
+					start:   start,
+					end:     runEnd,
+					profile: firstProf,
+				})
+				start = runEnd
+				continue
+			}
+		}
+		// Otherwise coalesce interleaved micro-runs into a full k-page window
+		// encoded with the window's majority profile, splitting early only if a
+		// distinct contiguous run of length >= minRun begins at least minRun
+		// pages into the window.
+		counts := addLeafProfileCount(countBuf[:0], firstProf, runEnd-start)
+		frameEnd := windowEnd
+		for pos := runEnd; pos < windowEnd; {
+			prof := c.leafProfileForFile(ptrs[pos].ValueLogFileID())
+			inWinEnd := c.contiguousProfileRunEnd(ptrs, pos, prof, windowEnd)
+			longRun := inWinEnd-pos >= minRun
+			if !longRun && inWinEnd == windowEnd && windowEnd < len(ptrs) {
+				beyondEnd := c.contiguousProfileRunEnd(ptrs, inWinEnd-1, prof, pos+minRun)
+				longRun = beyondEnd-pos >= minRun
+			}
+			if pos-start >= minRun && longRun {
+				prefixMaj := selectMajorityLeafProfile(counts, c.defaultLeafProfile)
+				if prof != prefixMaj {
+					frameEnd = pos
+					break
+				}
+			}
+			counts = addLeafProfileCount(counts, prof, inWinEnd-pos)
+			pos = inWinEnd
 		}
 		ranges = append(ranges, leafPackFrameRange{
 			start:   start,
-			end:     end,
-			profile: prof,
+			end:     frameEnd,
+			profile: selectMajorityLeafProfile(counts, c.defaultLeafProfile),
 		})
-		start = end
+		start = frameEnd
 	}
 	return ranges
 }

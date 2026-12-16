@@ -512,6 +512,39 @@ func prepareTypedColumnPartBatchFromSource(cfg ColumnStoreConfig, partID uint64,
 	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg, partID, rows, nil, false)
 }
 
+func prepareTypedColumnPartBatchFromCompactBucketViewForConfig(
+	cfg ColumnStoreConfig,
+	partID uint64,
+	view *compactBucketRowView,
+	colFillMaxWorkers int,
+	scratch *compactBucketBatchScratch,
+) (*typedColumnAdapterPreparedBatch, error) {
+	if !columnStoreHasTypedColumnPartOwners(cfg) {
+		return nil, nil
+	}
+	fields := columnStoreTypedColumnPartFields(cfg)
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	sortKey, err := typedColumnPartPublicationSortKey(cfg, fields)
+	if err != nil {
+		return nil, err
+	}
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, partID, fields, sortKey, false)
+	if err != nil {
+		return nil, err
+	}
+	adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
+	prepared, ok, err := prepareTypedColumnPartBatchFromCompactBucketViewWithScratch(adapterOpts, view, colFillMaxWorkers, scratch)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		return prepared, nil
+	}
+	return prepareTypedColumnAdapterBatchFromSource(adapterOpts, view)
+}
+
 func prepareTypedColumnPartBatchFromSourceWithOptionsValidator(cfg ColumnStoreConfig, partID uint64, rows typedColumnAdapterRowSource, validate typedColumnPartOptionsValidator) (*typedColumnAdapterPreparedBatch, error) {
 	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg, partID, rows, validate, false)
 }

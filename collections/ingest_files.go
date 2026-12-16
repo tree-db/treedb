@@ -582,6 +582,13 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		}
 	}
 
+	canPrebuildColumn := schema == nil &&
+		docFormat == DocumentFormatJSON &&
+		!normOpts.DisablePreparedInsert &&
+		!c.RLSEnabled() &&
+		c.canPrebuildIngestColumnBatch(meta)
+	canBulkAtomicCommit := canPrebuildColumn && c.canBulkAtomicCommitIngestColumnBatch(meta)
+
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -590,6 +597,20 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		budgetLimit = normOpts.TargetBatchBytes * 4
 		if budgetLimit < defaultIngestLiveByteBudget {
 			budgetLimit = defaultIngestLiveByteBudget
+		}
+		if canBulkAtomicCommit && normOpts.Workers > 4 {
+			mult := int64(normOpts.Workers)
+			if mult > 8 {
+				mult = 8
+			}
+			scaled := normOpts.TargetBatchBytes * mult
+			const maxBulkAutoBudget int64 = 1 << 30
+			if scaled > maxBulkAutoBudget {
+				scaled = maxBulkAutoBudget
+			}
+			if scaled > budgetLimit {
+				budgetLimit = scaled
+			}
 		}
 	}
 	budget := newIngestByteBudget(budgetLimit)
@@ -623,11 +644,12 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	}
 
 	var (
-		filesProcessed     atomic.Int64
-		rowsSkipped        atomic.Int64
-		bytesRead          atomic.Int64
-		rowsInserted       atomic.Int64
-		preparedIneligible atomic.Bool
+		filesProcessed      atomic.Int64
+		rowsSkipped         atomic.Int64
+		bytesRead           atomic.Int64
+		rowsInserted        atomic.Int64
+		bulkAtomicCommitted atomic.Int64
+		preparedIneligible  atomic.Bool
 	)
 
 	var (
@@ -858,12 +880,6 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			}
 		}()
 	}
-
-	canPrebuildColumn := schema == nil &&
-		docFormat == DocumentFormatJSON &&
-		!normOpts.DisablePreparedInsert &&
-		!c.RLSEnabled() &&
-		c.canPrebuildIngestColumnBatch(meta)
 
 	var (
 		rowCompiled           *compiledRowSchema
@@ -1130,6 +1146,19 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					recordErr(err)
 					continue
 				}
+				if batch.prebuilt != nil && batch.prebuilt.bulkAtomicCommit {
+					nInserted, usedBulk, err := c.commitIngestBulkColumnBatch(workerCtx, batch.prebuilt, releaseFn)
+					if usedBulk {
+						budget.release(batch.budgetBytes)
+						if err != nil {
+							recordErr(err)
+							continue
+						}
+						bulkAtomicCommitted.Add(1)
+						rowsInserted.Add(nInserted)
+						continue
+					}
+				}
 				nInserted, receipt, err := c.commitIngestPrebuiltColumnBatch(workerCtx, batch.prebuilt, releaseFn)
 				budget.release(batch.budgetBytes)
 				if err != nil {
@@ -1344,6 +1373,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				docFormat:              docFormat,
 				opts:                   normOpts,
 				canPrebuildColumn:      canPrebuildColumn,
+				canBulkAtomicCommit:    canBulkAtomicCommit,
 				prebuildInnerWorkers:   prebuildInnerWorkers,
 				canTryPrepared:         canTryPrepared,
 				preparedIneligible:     &preparedIneligible,
@@ -1433,6 +1463,11 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		close(releaseCh)
 		releaseWG.Wait()
 	}
+	if bulkAtomicCommitted.Load() > 0 && c.db != nil {
+		if chkErr := c.db.Checkpoint(); chkErr != nil {
+			recordErr(chkErr)
+		}
+	}
 
 	res := IngestFilesResult{
 		FilesProcessed: int(filesProcessed.Load()),
@@ -1465,6 +1500,7 @@ type ingestWorkerState struct {
 	docFormat              DocumentFormat
 	opts                   IngestFilesOptions
 	canPrebuildColumn      bool
+	canBulkAtomicCommit    bool
 	prebuildInnerWorkers   int
 	canTryPrepared         bool
 	preparedIneligible     *atomic.Bool
@@ -1486,15 +1522,19 @@ type ingestWorkerState struct {
 	batchBytes           int64
 	batchTrustedJSON     bool
 	batchHasDeclared     bool
-	batchAllDeclared     bool
-	batchOmittedDocs     bool
-	batchDeclaredSchema  uint64
-	batchDeclaredCfg     ColumnStoreConfig
-	batchDeclaredRows    []columnDeclaredRow
-	batchDeclaredSlabs   [][]columnDeclaredValue
-	batchDeclaredSlabCur []columnDeclaredValue
-	batchDeclaredSlabOff int
-	declaredInterner     *columnDeclaredStringInterner
+	batchAllDeclared      bool
+	batchOmittedDocs      bool
+	batchUseCompactBucket bool
+	batchDeclaredSchema   uint64
+	batchDeclaredCfg      ColumnStoreConfig
+	batchDeclaredRows     []columnDeclaredRow
+	batchDeclaredSlabs    [][]columnDeclaredValue
+	batchDeclaredSlabCur  []columnDeclaredValue
+	batchDeclaredSlabOff  int
+	batchCompactBucket    *compactSortBucket
+	batchCompactPresorted bool
+	compactBatchScratch   compactBucketBatchScratch
+	declaredInterner      *columnDeclaredStringInterner
 
 	// Contiguous per-batch arenas & reusable line-parsing scratch.
 	idArena        []byte
@@ -1522,10 +1562,19 @@ func (w *ingestWorkerState) cleanup() {
 		w.batchDeclaredSlabOff = 0
 	}
 	w.batchDeclaredRows = nil
+	w.batchCompactBucket = nil
+	w.batchCompactPresorted = false
 	if w.declaredInterner != nil {
 		w.declaredInterner.release()
 		w.declaredInterner = nil
 	}
+}
+
+func (w *ingestWorkerState) pendingDocCount() int {
+	if w.batchCompactBucket != nil {
+		return w.batchCompactBucket.rows
+	}
+	return len(w.ids)
 }
 
 func (w *ingestWorkerState) resetDocBatchMode() {
@@ -1533,6 +1582,7 @@ func (w *ingestWorkerState) resetDocBatchMode() {
 	w.batchHasDeclared = false
 	w.batchAllDeclared = false
 	w.batchOmittedDocs = false
+	w.batchUseCompactBucket = false
 	w.batchDeclaredSchema = 0
 	w.batchDeclaredCfg = ColumnStoreConfig{}
 }
@@ -1602,26 +1652,83 @@ func (w *ingestWorkerState) ensureDocBatchMode(
 	declaredSchema uint64,
 	declaredCfg ColumnStoreConfig,
 ) error {
-	if len(w.ids) > 0 {
+	return w.ensureDocBatchModeWithCompact(ctx, trustedJSON, hasDeclared, allDeclared, omittedDocs, false, declaredSchema, declaredCfg)
+}
+
+func (w *ingestWorkerState) ensureDocBatchModeWithCompact(
+	ctx context.Context,
+	trustedJSON bool,
+	hasDeclared bool,
+	allDeclared bool,
+	omittedDocs bool,
+	useCompactBucket bool,
+	declaredSchema uint64,
+	declaredCfg ColumnStoreConfig,
+) error {
+	if w.pendingDocCount() > 0 {
 		if w.batchTrustedJSON != trustedJSON ||
 			w.batchHasDeclared != hasDeclared ||
 			w.batchAllDeclared != allDeclared ||
 			w.batchOmittedDocs != omittedDocs ||
+			w.batchUseCompactBucket != useCompactBucket ||
 			(hasDeclared && w.batchDeclaredSchema != declaredSchema) {
 			if err := w.flush(ctx); err != nil {
 				return err
 			}
 		}
 	}
-	if len(w.ids) == 0 {
+	if w.pendingDocCount() == 0 {
 		w.batchTrustedJSON = trustedJSON
 		w.batchHasDeclared = hasDeclared
 		w.batchAllDeclared = allDeclared
 		w.batchOmittedDocs = omittedDocs
+		w.batchUseCompactBucket = useCompactBucket
 		w.batchDeclaredSchema = declaredSchema
 		w.batchDeclaredCfg = declaredCfg
 	}
 	return nil
+}
+
+func (w *ingestWorkerState) appendCompactTSVRow(
+	ctx context.Context,
+	plan *ingestTSVPlan,
+	fields []ingestTSVField,
+) (parseErr error, err error) {
+	if w.batchCompactBucket == nil {
+		rowHint := w.opts.BatchSize
+		if rowHint <= 0 || rowHint > 4096 {
+			rowHint = 4096
+		}
+		w.batchCompactBucket = newCompactSortBucket(plan.declaredCfg.Columns, rowHint)
+		w.batchCompactPresorted = true
+	}
+	b := w.batchCompactBucket
+	wasEmpty := b.rows == 0
+	delta, decErr := w.decodeTSVIntoCompactBucket(plan, fields, b)
+	if decErr != nil {
+		if b.rows == 0 {
+			w.resetDocBatchMode()
+		}
+		return decErr, nil
+	}
+	needFlush := false
+	if w.budget != nil && delta > 0 {
+		if wasEmpty {
+			if err := w.budget.acquire(ctx, delta); err != nil {
+				return nil, err
+			}
+			w.heldBudgetBytes += delta
+		} else if w.budget.tryAcquire(delta) {
+			w.heldBudgetBytes += delta
+		} else {
+			needFlush = true
+		}
+	}
+	w.batchBytes += delta
+	if needFlush || b.rows >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+		return nil, w.flush(ctx)
+	}
+	return nil, nil
 }
 
 func (w *ingestWorkerState) appendParquetDoc(
@@ -1723,12 +1830,12 @@ func (w *ingestWorkerState) nextGeneratedID() []byte {
 }
 
 func (w *ingestWorkerState) appendDoc(ctx context.Context, id, doc []byte) error {
-	if len(w.ids) > 0 && (w.batchTrustedJSON || w.batchHasDeclared || w.batchOmittedDocs) {
+	if w.pendingDocCount() > 0 && (w.batchTrustedJSON || w.batchHasDeclared || w.batchOmittedDocs || w.batchUseCompactBucket) {
 		if err := w.flush(ctx); err != nil {
 			return err
 		}
 	}
-	if len(w.ids) == 0 {
+	if w.pendingDocCount() == 0 {
 		w.resetDocBatchMode()
 	}
 	delta := int64(len(id) + len(doc))
@@ -2029,7 +2136,7 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		})
 	}
 
-	if len(w.ids) == 0 {
+	if w.pendingDocCount() == 0 {
 		return nil
 	}
 	ids := w.ids
@@ -2044,6 +2151,8 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	declaredCfg := w.batchDeclaredCfg
 	declaredRows := w.batchDeclaredRows
 	declaredSlabs := w.batchDeclaredSlabs
+	compactBucket := w.batchCompactBucket
+	compactPresorted := w.batchCompactPresorted
 	w.ids = nil
 	w.docs = nil
 	w.idArena = nil
@@ -2055,6 +2164,8 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	w.batchDeclaredSlabs = nil
 	w.batchDeclaredSlabCur = nil
 	w.batchDeclaredSlabOff = 0
+	w.batchCompactBucket = nil
+	w.batchCompactPresorted = false
 	if w.declaredInterner != nil {
 		w.declaredInterner.release()
 		w.declaredInterner = nil
@@ -2073,6 +2184,26 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 
 	ensureDocsMaterialized := func() error {
 		if !omittedDocs {
+			return nil
+		}
+		if compactBucket != nil {
+			order, ordErr := compactBucketDuplicateCheckAndOrder(compactBucket, compactPresorted)
+			if ordErr != nil {
+				return ordErr
+			}
+			recIDs, recDocs, recErr := reconstructIngestDocumentsFromCompactBucket(declaredCfg, compactBucket, order)
+			if recErr != nil {
+				return recErr
+			}
+			var totalBytes int64
+			for i := range recIDs {
+				totalBytes += int64(len(recIDs[i]) + len(recDocs[i]))
+			}
+			ids = recIDs
+			docs = recDocs
+			batchBytes = totalBytes
+			compactBucket = nil
+			omittedDocs = false
 			return nil
 		}
 		if len(declaredRows) != len(ids) {
@@ -2150,13 +2281,20 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		if hasDeclared {
 			prebuildOpts.allProjectedDeclared = allDeclared
 			prebuildOpts.omittedDocuments = omittedDocs
+			prebuildOpts.bulkAtomicCommit = w.canBulkAtomicCommit
 			prebuildOpts.declaredSchemaHash = declaredSchema
-			prebuildOpts.declaredRows = declaredRows
-			prebuildOpts.declaredValueSlabs = declaredSlabs
+			if compactBucket != nil {
+				prebuildOpts.compactBucket = compactBucket
+				prebuildOpts.compactPresorted = compactPresorted
+				prebuildOpts.compactScratch = &w.compactBatchScratch
+			} else {
+				prebuildOpts.declaredRows = declaredRows
+				prebuildOpts.declaredValueSlabs = declaredSlabs
+			}
 		}
 		prebuilt, err := w.col.prepareIngestColumnBatchWithOptions(ids, docs, w.prebuildInnerWorkers, prebuildOpts)
 		if err == nil {
-			if hasDeclared {
+			if hasDeclared && compactBucket == nil {
 				slabsOwnedByPrebuilt = true
 			}
 			budgetTransferred = true
@@ -2731,6 +2869,8 @@ type ingestTSVPlan struct {
 	declaredSchemaHash      uint64
 	numDeclaredCols         int
 	canDirectDecodeDeclared bool
+	canUseCompactBucket     bool
+	compactFixedRowBytes    int64
 	allProjectedDeclared    bool
 	unboundColIndices       []int
 	stringColIndices        []int
@@ -2851,6 +2991,8 @@ func buildIngestTSVPlan(cols []string, meta CollectionMeta) *ingestTSVPlan {
 			plan.declaredSchemaHash = cfg.SchemaHash
 			plan.numDeclaredCols = len(cfg.Columns)
 			plan.canDirectDecodeDeclared = true
+			plan.canUseCompactBucket = canUseCompactIngestColumnBucket(*cfg)
+			plan.compactFixedRowBytes = compactBucketColumnFixedRowBytesSum(*cfg)
 			plan.allProjectedDeclared = allDecl
 			plan.unboundColIndices = unbound
 			plan.stringColIndices = stringColIndices
@@ -2870,8 +3012,8 @@ func (w *ingestWorkerState) tsvColumnPrebuildFlags(plan *ingestTSVPlan) (trusted
 	useDirectDeclared = true
 	allDeclared = plan.allProjectedDeclared
 	if allDeclared &&
-		(w.col == nil || w.col.db == nil || !w.col.db.CommandWALEnabled()) &&
-		(w.col == nil || w.col.manager == nil || !w.col.manager.changeStreamEnabled()) {
+		(w.col == nil || w.col.manager == nil || !w.col.manager.changeStreamEnabled()) &&
+		(w.col == nil || w.col.db == nil || !w.col.db.CommandWALEnabled() || w.canBulkAtomicCommit) {
 		omitJSON = true
 	}
 	return trustedJSON, useDirectDeclared, allDeclared, omitJSON
@@ -2948,6 +3090,29 @@ func (w *ingestWorkerState) processTSVDataLine(
 
 	trustedJSON, useDirectDeclared, allDeclared, omitJSON := w.tsvColumnPrebuildFlags(tsvPlan)
 	if useDirectDeclared {
+		if omitJSON && tsvPlan.canUseCompactBucket {
+			if err := w.ensureDocBatchModeWithCompact(
+				ctx,
+				trustedJSON,
+				true,
+				allDeclared,
+				true,
+				true,
+				tsvPlan.declaredSchemaHash,
+				tsvPlan.declaredCfg,
+			); err != nil {
+				return err
+			}
+			parseErr, flushErr := w.appendCompactTSVRow(ctx, tsvPlan, fields)
+			if parseErr != nil {
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					w.rowsSkipped.Add(1)
+					return nil
+				}
+				return fmt.Errorf("collections: %s:%d: %w", path, lineNum, parseErr)
+			}
+			return flushErr
+		}
 		if err := w.ensureDocBatchMode(
 			ctx,
 			trustedJSON,
@@ -2965,7 +3130,7 @@ func (w *ingestWorkerState) processTSVDataLine(
 			id, decErr := w.decodeTSVDeclaredOnly(tsvPlan, fields, declaredVals, w.getDeclaredStringInterner())
 			if decErr != nil {
 				w.discardLastDeclaredValues(numDecl)
-				if len(w.ids) == 0 {
+				if w.pendingDocCount() == 0 {
 					w.resetDocBatchMode()
 				}
 				if w.opts.OnError == IngestFilesOnErrorIgnore {
@@ -2979,7 +3144,7 @@ func (w *ingestWorkerState) processTSVDataLine(
 		id, docBytes, encErr := w.encodeTSVDocumentAndDeclared(tsvPlan, fields, declaredVals, w.getDeclaredStringInterner())
 		if encErr != nil {
 			w.discardLastDeclaredValues(numDecl)
-			if len(w.ids) == 0 {
+			if w.pendingDocCount() == 0 {
 				w.resetDocBatchMode()
 			}
 			if w.opts.OnError == IngestFilesOnErrorIgnore {
@@ -2997,7 +3162,7 @@ func (w *ingestWorkerState) processTSVDataLine(
 		}
 		id, docBytes, encErr := w.encodeTSVDocumentWithPlan(tsvPlan, fields)
 		if encErr != nil {
-			if len(w.ids) == 0 {
+			if w.pendingDocCount() == 0 {
 				w.resetDocBatchMode()
 			}
 			if w.opts.OnError == IngestFilesOnErrorIgnore {

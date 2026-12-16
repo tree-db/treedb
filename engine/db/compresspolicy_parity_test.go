@@ -1150,6 +1150,135 @@ func TestCompactStorageVsWarmRewrite_TierColdCompactZSTDLevel(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("write_speed_generational_off_warm_minlz_vs_cold_zstd", func(t *testing.T) {
+		d := &DB{
+			indexOuterLeavesInValueLog: true,
+			valueLogCompressionGoal:    CompressionGoalWriteSpeed,
+			valueLogCompression:        ValueLogCompressionBlock,
+			valueLogBlockCodec:         ValueLogBlockZSTD,
+			valueLogAutoPolicy:         ValueLogAutoBalanced,
+			valueLogGenerationPolicy:   ValueLogGenerationOff,
+		}
+		if got := d.valueLogBlockCodecForTier(compresspolicy.TierGen1WarmRewrite); got != valuelog.BlockCodecMinLZ {
+			t.Fatalf("GoalWriteSpeed+GenOff warm block codec=%v want MinLZ", got)
+		}
+		if got := d.valueLogBlockCodecForTier(compresspolicy.TierColdCompact); got != valuelog.BlockCodecZSTD {
+			t.Fatalf("GoalWriteSpeed+GenOff cold block codec=%v want ZSTD", got)
+		}
+
+		// End-to-end ValueLogRewriteOffline under GoalWriteSpeed + GenerationOff
+		// uses TierColdCompact and must upgrade MinLZ source frames to ZSTD.
+		dir := t.TempDir()
+		baseOpts := Options{
+			Dir:        dir,
+			Durability: DurabilityWALOffRelaxed,
+			ValueLog: ValueLogOptions{
+				CompressionGoal: CompressionGoalWriteSpeed,
+				Compression:     ValueLogCompressionBlock,
+				BlockCodec:      ValueLogBlockZSTD,
+				Generational: ValueLogGenerationConfig{
+					Policy: ValueLogGenerationOff,
+				},
+				PointerThreshold: 64,
+			},
+		}
+		srcDB, err := Open(baseOpts)
+		if err != nil {
+			t.Fatalf("Open(src): %v", err)
+		}
+		segPath := filepath.Join(ValueLogDirPath(dir), "value-l0-000001.log")
+		fileID, err := valuelog.EncodeFileID(0, 1)
+		if err != nil {
+			_ = srcDB.Close()
+			t.Fatalf("EncodeFileID: %v", err)
+		}
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			_ = srcDB.Close()
+			t.Fatalf("NewWriter: %v", err)
+		}
+		w.SetBlockCompression(valuelog.BlockCodecMinLZ, true)
+		const count = 8
+		recs := make([]valuelog.Record, count)
+		keys := make([][]byte, count)
+		vals := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			keys[i] = []byte(fmt.Sprintf("ws-genoff-k-%04d", i))
+			vals[i] = bytes.Repeat([]byte(fmt.Sprintf(`{"id":%d,"payload":"write_speed_genoff_offline_cold_zstd_upgrade_"}`, i)), 32)
+			recs[i] = valuelog.Record{RID: uint64(i + 1), Value: vals[i]}
+		}
+		ptrs, err := w.AppendFrame(0, nil, recs)
+		if err != nil {
+			_ = w.Close()
+			_ = srcDB.Close()
+			t.Fatalf("AppendFrame: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			_ = srcDB.Close()
+			t.Fatalf("Close writer: %v", err)
+		}
+		if err := srcDB.valueLogManager.Refresh(); err != nil {
+			_ = srcDB.Close()
+			t.Fatalf("Refresh: %v", err)
+		}
+		b := srcDB.NewBatch()
+		pb := b.(interface {
+			SetPointer(key []byte, ptr page.ValuePtr) error
+		})
+		for i := 0; i < count; i++ {
+			if err := pb.SetPointer(keys[i], ptrs[i]); err != nil {
+				_ = b.Close()
+				_ = srcDB.Close()
+				t.Fatalf("SetPointer(%d): %v", i, err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			_ = b.Close()
+			_ = srcDB.Close()
+			t.Fatalf("WriteSync: %v", err)
+		}
+		_ = b.Close()
+		if err := srcDB.Close(); err != nil {
+			t.Fatalf("Close(src): %v", err)
+		}
+
+		if _, err := ValueLogRewriteOffline(baseOpts); err != nil {
+			t.Fatalf("ValueLogRewriteOffline(GoalWriteSpeed+GenOff): %v", err)
+		}
+		entries, err := os.ReadDir(ValueLogDirPath(dir))
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		zstdTotal := 0
+		minlzTotal := 0
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+				continue
+			}
+			_, _, minlzFrames, zstdFrames, _, _ := scanSegmentFrameStats(t, filepath.Join(ValueLogDirPath(dir), e.Name()))
+			minlzTotal += minlzFrames
+			zstdTotal += zstdFrames
+		}
+		if zstdTotal == 0 || minlzTotal != 0 {
+			t.Fatalf("ValueLogRewriteOffline(GoalWriteSpeed+GenOff) expected ZSTD-only frames, got zstd=%d minlz=%d", zstdTotal, minlzTotal)
+		}
+
+		verifyDB, err := Open(baseOpts)
+		if err != nil {
+			t.Fatalf("Open(verify): %v", err)
+		}
+		defer func() { _ = verifyDB.Close() }()
+		for i := 0; i < count; i++ {
+			got, err := verifyDB.Get(keys[i])
+			if err != nil {
+				t.Fatalf("Get(%d): %v", i, err)
+			}
+			if !bytes.Equal(got, vals[i]) {
+				t.Fatalf("Get(%d): payload mismatch len=%d want=%d", i, len(got), len(vals[i]))
+			}
+		}
+	})
 }
 
 func TestOpenReadOnly_PreservesCompressionGoalPolicyParity(t *testing.T) {

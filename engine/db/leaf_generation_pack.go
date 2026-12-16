@@ -402,7 +402,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	packIntent := db.compressPolicyIntent(packTier)
 	packDec := compresspolicy.Resolve(packIntent, compresspolicy.StreamObservation{})
 	blockCompression := packDec.Enabled
-	blockCodec := db.valueLogRewriteBlockCodec()
+	blockCodec := db.valueLogBlockCodecForTier(packTier)
 	leafBlockCodec := db.leafPageBlockCodecForTier(packTier)
 	blockZSTDLevel := zstdEncoderLevelFromPolicy(packDec.ZSTDLevel)
 	var leafDictID uint64

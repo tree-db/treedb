@@ -27,6 +27,21 @@ func TestPGWire_ArrayToString(t *testing.T) {
 	if res.err == nil || res.err.Code != "22P02" {
 		t.Fatalf("invalid literal SQLSTATE: %v", res.err)
 	}
+	for _, tc := range []struct {
+		query string
+		state string
+	}{
+		{`SELECT array_to_string(ARRAY[2147483647 + 1]::bigint[], ',')`, "22003"},
+		{`SELECT array_to_string(ARRAY[[1,2],['003','004']], ',')`, "42846"},
+		{`SELECT array_to_string(NULL::integer, ',')`, "42883"},
+		{`SELECT array_to_string(ARRAY[COALESCE(1,2),'bad'], ',')`, "22P02"},
+		{`SELECT array_to_string(vals::int[], NULL, 'x') FROM (SELECT '{bad}'::text AS vals) AS src`, "22P02"},
+	} {
+		res = c.simpleQuery(tc.query)
+		if res.err == nil || res.err.Code != tc.state {
+			t.Fatalf("%s: got %v, want SQLSTATE %s", tc.query, res.err, tc.state)
+		}
+	}
 
 	c.writeParse("arr", `SELECT array_to_string($1::_int4, $2, $3)`, nil)
 	c.writeDescribe('S', "arr")

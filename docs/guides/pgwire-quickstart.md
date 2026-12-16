@@ -72,8 +72,10 @@ psql "host=127.0.0.1 port=5432 dbname=treedb sslmode=disable" -X -Atc \
 The query returns `1,x,2`. `array_to_string` accepts text, integer, boolean,
 and bytea elements, including persisted row-table arrays and text-format
 parameters cast to an array type. Multidimensional arrays are joined in
-row-major order. An omitted or NULL third argument skips NULL elements. A NULL
-array or delimiter returns NULL, and an empty array returns an empty string.
+row-major order. An omitted or NULL third argument skips NULL elements. Use a
+typed array NULL for a NULL first argument. A NULL array or delimiter returns
+NULL, and an empty array returns an empty string. The three-argument form still
+evaluates its arguments when the delimiter is NULL.
 
 Arrays can have up to six matching dimensions. Typed array casts use a 10 MiB
 input and decoded-byte limit and a one-million-element limit. Join results are
@@ -84,7 +86,10 @@ compatible typed elements' common type. Direct columns retain their scalar type
 when passed through ordinary derived-table and CTE projections. For integer
 addition, subtraction, multiplication and remainder with known input types, the
 constructor uses the operator's integer width. Boolean predicates contribute a
-boolean type.
+boolean type. A scalar `COALESCE` with resolvable arguments contributes their
+common type. Each nested constructor resolves its own type. An explicit
+array cast supplies the scalar target for all nested elements while still
+checking the original integer width of each operator.
 Use explicit element casts for expressions whose result type the constructor
 cannot infer. Shifts and division retain TreeDB's ordinary operator behavior.
 Incompatible element types return `42804` or `42846`. Explicit lower-bound

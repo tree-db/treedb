@@ -40,8 +40,13 @@ func TestPGArrayToString(t *testing.T) {
 		{name: "nested arithmetic element", sql: `SELECT array_to_string(ARRAY['003', -((1 + 2) * 4 - 1) % 4], ',')`, want: "3,-3"},
 		{name: "wide arithmetic element", sql: `SELECT array_to_string(ARRAY[1 + 1::bigint, '2147483648'], ',')`, want: "2,2147483648"},
 		{name: "predicate elements", sql: `SELECT array_to_string(ARRAY[1 < 2, 'false', NULL IS NULL, NOT false], ',')`, want: "t,f,t,t"},
+		{name: "coalesce element", sql: `SELECT array_to_string(ARRAY[COALESCE(1,2),'003'], ',')`, want: "1,3"},
+		{name: "coalesce typed null", sql: `SELECT array_to_string(ARRAY[COALESCE(NULL::bigint,2),'2147483648'], ',')`, want: "2,2147483648"},
+		{name: "coalesce unknown argument", sql: `SELECT array_to_string(ARRAY[COALESCE(NULL::int,'002'),'003'], ',')`, want: "2,3"},
 		{name: "mixed integer widths", sql: `SELECT array_to_string(ARRAY[1,'2147483648',2147483648], ',')`, want: "1,2147483648,2147483648"},
-		{name: "multidimensional common type", sql: `SELECT array_to_string(ARRAY[[1,2],['003','004']], ',')`, want: "1,2,3,4"},
+		{name: "explicit nested common type", sql: `SELECT array_to_string(ARRAY[ARRAY[1,2],ARRAY['003','004']]::int[], ',')`, want: "1,2,3,4"},
+		{name: "explicit bracket common type", sql: `SELECT array_to_string(ARRAY[[1,2],['003','004']]::int[], ',')`, want: "1,2,3,4"},
+		{name: "explicit nested text target", sql: `SELECT array_to_string(ARRAY[ARRAY['002'],ARRAY[1]]::text[], ',')`, want: "002,1"},
 		{name: "explicit text elements", sql: `SELECT array_to_string(ARRAY[1,'002']::text[], ',')`, want: "1,002"},
 		{name: "bytea", sql: `SELECT array_to_string(ARRAY['\xdeadbeef'::bytea], ',')`, want: `\xdeadbeef`},
 		{name: "bind", sql: `SELECT array_to_string($1::_int4, $2, $3)`, want: "3--x---1--2", args: []any{"{{3,NULL},{-1,2}}", "--", "x"}},
@@ -68,11 +73,21 @@ func TestPGArrayToString(t *testing.T) {
 		{`SELECT array_to_string(ARRAY[1,'2'::text], ',')`, "42804"},
 		{`SELECT array_to_string(ARRAY[1,'2147483648'], ',')`, "22003"},
 		{`SELECT array_to_string(ARRAY[2147483647 + 1, 2::bigint], ',')`, "22003"},
+		{`SELECT array_to_string(ARRAY[2147483647 + 1]::bigint[], ',')`, "22003"},
+		{`SELECT array_to_string(ARRAY[(2147483647 + 1)::bigint]::bigint[], ',')`, "22003"},
+		{`SELECT array_to_string(ARRAY[[2147483647 + 1]]::bigint[], NULL)`, "22003"},
+		{`SELECT array_to_string(ARRAY[COALESCE(1,'bad')]::text[], ',')`, "22P02"},
 		{`SELECT array_to_string(ARRAY[32767::smallint + 1::smallint, '2'], ',')`, "22003"},
 		{`SELECT array_to_string(ARRAY[1 + 1, true], ',')`, "42804"},
 		{`SELECT array_to_string(ARRAY[1 < 2, 'bad'], ',')`, "22P02"},
+		{`SELECT array_to_string(ARRAY[COALESCE(1,2),'bad'], ',')`, "22P02"},
+		{`SELECT array_to_string(NULL::int, ',')`, "42883"},
+		{`SELECT array_to_string(NULL::int, NULL, 'x')`, "42883"},
+		{`SELECT array_to_string(NULL, ',')`, "42804"},
+		{`SELECT array_to_string('{1}'::int[], NULL::int, 'x')`, "42883"},
+		{`SELECT array_to_string('{1}'::int[], ',', NULL::int)`, "42883"},
 		{`SELECT array_to_string(ARRAY[ARRAY[1,2],ARRAY['003','004']], ',')`, "42846"},
-		{`SELECT array_to_string(ARRAY[ARRAY[1,2],ARRAY['003','004']]::int[], ',')`, "42846"},
+		{`SELECT array_to_string(ARRAY[[1,2],['003','004']], ',')`, "42846"},
 		{`SELECT array_to_string(ARRAY[], ',')`, "42P18"},
 		{`SELECT array_to_string('{bad}'::bool[], ',')`, "22P02"},
 		{`SELECT array_to_string(42::int[], ',')`, "42846"},
@@ -255,8 +270,8 @@ func TestPGArrayToStringWrappedCast(t *testing.T) {
 			if err := db.QueryRow(statement).Scan(&got); err != nil || got != nil {
 				t.Errorf("%s: got %v, %v; want NULL", statement, got, err)
 			}
-			for _, delimiter := range []string{"','", "CASE WHEN id < 0 THEN ',' END"} {
-				statement = `SELECT array_to_string(` + arg + `, ` + delimiter + `) FROM ` + source + ` WHERE id = 1`
+			for _, rest := range []string{"','", "CASE WHEN id < 0 THEN ',' END", "NULL, 'x'", "NULL, NULL"} {
+				statement = `SELECT array_to_string(` + arg + `, ` + rest + `) FROM ` + source + ` WHERE id = 1`
 				err := db.QueryRow(statement).Scan(&got)
 				var state interface{ SQLState() string }
 				if !errors.As(err, &state) || state.SQLState() != "22P02" {
@@ -266,6 +281,10 @@ func TestPGArrayToStringWrappedCast(t *testing.T) {
 			statement = `SELECT array_to_string(` + arg + `, ',') FROM ` + source + ` WHERE id = 2`
 			if err := db.QueryRow(statement).Scan(&got); err != nil || got != "1,2,3,4" {
 				t.Errorf("%s: got %v, %v; want 1,2,3,4", statement, got, err)
+			}
+			statement = `SELECT array_to_string(` + arg + `, NULL, 'x') FROM ` + source + ` WHERE id = 2`
+			if err := db.QueryRow(statement).Scan(&got); err != nil || got != nil {
+				t.Errorf("%s: got %v, %v; want NULL", statement, got, err)
 			}
 		}
 		var got any

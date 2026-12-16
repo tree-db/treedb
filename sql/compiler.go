@@ -1599,13 +1599,40 @@ func lowerArrayToString(fn *FuncExpr, firstArgIsGroupKey bool, lookup sqlColType
 		}
 		args[i] = arg
 	}
-	// PostgreSQL folds a NULL delimiter with row-dependent operands to NULL.
-	// Lower them first so invalid constant casts and type resolution still fail.
-	if (len(args) == 2 || len(args) == 3) && args[0].Kind != query.ExprLiteral &&
+	if err := validateArrayToStringArgTypes(fn.Args); err != nil {
+		return nil, err
+	}
+	// The two-argument overload is strict. The three-argument overload still
+	// evaluates row-dependent arguments with a constant NULL delimiter.
+	if len(args) == 2 && args[0].Kind != query.ExprLiteral &&
 		args[1].Kind == query.ExprLiteral && args[1].Lit.IsNullOrMissing() {
 		return query.Lit(query.NullValue()), nil
 	}
 	return query.Call(fn.Name, args...), nil
+}
+
+func validateArrayToStringArgTypes(args []Expr) error {
+	if len(args) != 2 && len(args) != 3 {
+		return nil
+	}
+	if first, ok := args[0].(*LiteralExpr); ok && first.Val.IsNullOrMissing() {
+		return &SQLStateError{Code: "42804", Message: "could not determine polymorphic array type"}
+	}
+	for i, arg := range args {
+		cast, ok := arg.(*CastExpr)
+		if !ok {
+			continue
+		}
+		typ, err := normalizeCastTargetType(cast.TargetType)
+		if err != nil {
+			return err
+		}
+		if i == 0 && !strings.HasSuffix(typ, "[]") ||
+			i != 0 && !isTextOrVarcharNormTarget(typ) && !isFixedCharNormTarget(typ) && typ != "NAME" {
+			return &SQLStateError{Code: "42883", Message: "array_to_string requires an array and a text delimiter and null marker"}
+		}
+	}
+	return nil
 }
 
 func lowerArrayToStringOperand(e Expr, lookup sqlColTypeLookup, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {

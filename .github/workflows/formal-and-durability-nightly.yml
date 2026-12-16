@@ -79,13 +79,14 @@ jobs:
           umask 0022
           go test -trimpath -race -count=1 -timeout 20m -v ./internal/proofs/... -skip '^TestMutation(SuiteKillsAll13Defects|GateDetectsUncaughtMutant)$'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 20m -v ./engine/db -run '^Test(ClassifyCommandWALV2|StoreIDAndCapsuleLean|SnapshotPinsLean)'
+          CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./engine/kv -run '^TestBgStorageMaintainLean'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 15m -v ./internal/rootpublication
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/pager -run '^TestSwizzleLean'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/tree -run '^TestSwizzleLean'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/freelist -run '^TestSnapshotRetentionLean'
           CGO_ENABLED=0 go test -trimpath -count=1 -timeout 10m -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestLeanCrashOracleMutationControls)$'
 
-      - name: 13-Mutant Adversarial Gate & Meta-Controls (-race)
+      - name: 14-Mutant Adversarial Gate & Meta-Controls (-race)
         id: mutation_gate
         run: |
           set -euo pipefail
@@ -178,16 +179,16 @@ jobs:
               lean_notes = "SKIPPED (unavailable)"
 
           if deep_outcome == "success":
-              deep_notes = "~72k+ randomized/exhaustive inputs across all 6 domains / 7 Go packages (50k WAL v2 cases, 10k COW traces (up to 400k ops), 10k swizzle traces, plus CRC basis/4-way, capsule/StoreID exhaustive, and crash-protocol parity) + `TestProofContracts`"
+              deep_notes = "~74k+ randomized/exhaustive inputs across all 7 domains / 8 Go packages (50k WAL v2 cases, 10k COW traces (up to 400k ops), 10k swizzle traces, 2k compaction-liveness traces, plus CRC basis/4-way, capsule/StoreID exhaustive, and crash-protocol parity) + `TestProofContracts`"
           elif deep_outcome == "failure":
               deep_notes = "FAILED (see `Deep Lean-vs-Go Differential Suites & Proof Contracts` logs)"
           else:
               deep_notes = "SKIPPED (unavailable)"
 
           if mut_outcome == "success":
-              mut_notes = "`TestMutationSuiteKillsAll13Defects` (13/13 killed) + `TestMutationGateDetectsUncaughtMutant` (`-race`, live Lean oracle)"
+              mut_notes = "`TestMutationSuiteKillsAll13Defects` (14/14 killed) + `TestMutationGateDetectsUncaughtMutant` (`-race`, live Lean oracle)"
           elif mut_outcome == "failure":
-              mut_notes = "FAILED (see `13-Mutant Adversarial Gate & Meta-Controls` logs)"
+              mut_notes = "FAILED (see `14-Mutant Adversarial Gate & Meta-Controls` logs)"
           else:
               mut_notes = "SKIPPED (unavailable)"
 
@@ -257,7 +258,7 @@ jobs:
           print("| --- | --- | --- |")
           print(f"| Lean 4 Proof Build & Axiom Audit (`verify.sh`) | **{badge(lean_outcome)}** | {lean_notes} |")
           print(f"| Deep Lean-vs-Go Differential Fuzzing (`TREEDB_LEAN_DEEP=1`) | **{badge(deep_outcome)}** | {deep_notes} |")
-          print(f"| 13-Mutant Adversarial Gate & Meta-Controls | **{badge(mut_outcome)}** | {mut_notes} |")
+          print(f"| 14-Mutant Adversarial Gate & Meta-Controls | **{badge(mut_outcome)}** | {mut_notes} |")
           print(f"| Continuous Modeled Power-Loss & Live Lean CrashProtocol | **{pl_line}** | {pl_notes} |")
           print(f"| `internal/storagefuzz` + Bounded Native Fuzzing | **{badge(fuzz_outcome)}** | {fuzz_notes} |")
 

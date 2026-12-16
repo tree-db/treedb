@@ -1056,6 +1056,7 @@ func observeAndConverge(
 	defer func() { _ = stopWriter() }()
 
 	sampleDisk := func() (diskMetrics, error) {
+		sampleProcessPeaks(res)
 		m, err := measureStorageDir(dir)
 		if err != nil {
 			return m, err

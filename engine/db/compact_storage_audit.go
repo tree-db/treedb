@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/transactionowner"
@@ -713,12 +714,52 @@ func (db *DB) compactStorageIndexVacuumMetadataReport(snap *Snapshot) (IndexVacu
 	return report, true
 }
 
+const (
+	// compactStorageAutoMetadataFastPathMinTotalBytes and
+	// compactStorageAutoMetadataFastPathMinIndexReclaimBytes gate automatic
+	// AllowStaleAuditSnapshot O(1) short-circuiting so small databases still run
+	// the fast (<2ms) full reachability audit and report exact leaf_vlog /
+	// value_vlog debt to byte-threshold callers (e.g. treedb-repo-mcp
+	// CompactIfNeeded), while large bloated databases skip multi-GiB scans.
+	// Explicit opts.MetadataOnly plans remain unconditional at any DB size.
+	compactStorageAutoMetadataFastPathMinTotalBytes        uint64 = 64 << 20
+	compactStorageAutoMetadataFastPathMinIndexReclaimBytes uint64 = 32 << 20
+)
+
+var compactStorageAutoMetadataFastPathThresholdFn atomic.Pointer[func() (minTotalBytes, minIndexReclaimBytes uint64)]
+
+func compactStorageAutoMetadataFastPathThresholds() (uint64, uint64) {
+	if fn := compactStorageAutoMetadataFastPathThresholdFn.Load(); fn != nil && *fn != nil {
+		return (*fn)()
+	}
+	return compactStorageAutoMetadataFastPathMinTotalBytes, compactStorageAutoMetadataFastPathMinIndexReclaimBytes
+}
+
+func compactStorageIndexReclaimBytes(pages uint64) uint64 {
+	const pageBytes = uint64(page.PageSize)
+	if pages > ^uint64(0)/pageBytes {
+		return ^uint64(0)
+	}
+	return pages * pageBytes
+}
+
+func compactStorageUsageTotalBytes(usage []CompactStorageUsage) uint64 {
+	var total uint64
+	for _, u := range usage {
+		if u.Bytes > 0 {
+			total += uint64(u.Bytes)
+		}
+	}
+	return total
+}
+
 // tryCompactStorageMetadataFastPlan evaluates metadata-first compaction debt
 // for DryRun plans without walking index.db or reading/decrypting outer leaf
 // pages in leaf_vlog (O(1) in database page and payload size; caller supplies
 // O(segment_files) stat-based Before usage). It executes when opts.MetadataOnly
 // is requested, or automatically when opts.AllowStaleAuditSnapshot is enabled
-// and O(1) index metadata already proves actionable index vacuum debt.
+// and O(1) index metadata already proves actionable index vacuum debt on a
+// large database (>= 64 MiB total or >= 32 MiB index reclaimable).
 func (db *DB) tryCompactStorageMetadataFastPlan(ctx context.Context, opts CompactStorageOptions, before []CompactStorageUsage, owner *transactionowner.Owner) (CompactStorageStats, bool, error) {
 	var stats CompactStorageStats
 	if db == nil || !opts.DryRun || (!opts.MetadataOnly && !opts.AllowStaleAuditSnapshot) {
@@ -744,8 +785,14 @@ func (db *DB) tryCompactStorageMetadataFastPlan(ctx context.Context, opts Compac
 	}
 	planPhase := db.compactStorageIndexVacuumPlanPhase(indexDebt, owner)
 	indexActionable := reportOK && indexDebt.IndexVacuumRequired && planPhase.Status == CompactStoragePhaseStatusPlanned
-	if !opts.MetadataOnly && !indexActionable {
-		return stats, false, nil
+	if !opts.MetadataOnly {
+		if !indexActionable {
+			return stats, false, nil
+		}
+		minTotal, minReclaim := compactStorageAutoMetadataFastPathThresholds()
+		if compactStorageUsageTotalBytes(before) < minTotal && compactStorageIndexReclaimBytes(indexDebt.IndexVacuumFreelistReclaimablePages) < minReclaim {
+			return stats, false, nil
+		}
 	}
 
 	stats.Mode = opts.Mode

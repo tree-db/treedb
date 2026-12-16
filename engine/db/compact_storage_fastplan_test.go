@@ -342,11 +342,33 @@ func TestCompactStorageFastPlan_IndexBloatZeroOuterLeafReads(t *testing.T) {
 				MetadataOnly: true,
 			})
 
-			// 2. Automatic O(1) short-circuit via AllowStaleAuditSnapshot (as
-			// used by bgStorageMaintainWorker): zero outer-leaf reads on
-			// platforms where online index vacuum is supported. On Windows,
-			// index-vacuum is Unsupported so AllowStaleAuditSnapshot falls back
-			// to the full reachability audit rather than hiding other debt.
+			// 2a. Small DB (< 64 MiB total & < 32 MiB index reclaimable):
+			// AllowStaleAuditSnapshot must NOT auto-short-circuit so small-DB
+			// callers never have leaf_vlog / value_vlog debt masked by tiny
+			// index freelist bloat.
+			smallAutoPlan, err := reopened.CompactStoragePlan(context.Background(), CompactStorageOptions{
+				Mode:                    CompactStorageDefault,
+				AllowStaleAuditSnapshot: true,
+			})
+			if err != nil {
+				t.Fatalf("small AllowStaleAuditSnapshot plan: %v", err)
+			}
+			if smallAutoPlan.Audit.MetadataFastPath {
+				t.Fatalf("small DB AllowStaleAuditSnapshot should run full audit instead of masking leaf/vlog debt: %+v", smallAutoPlan.Audit)
+			}
+			if smallAutoPlan.Audit.SharedScans != 1 {
+				t.Fatalf("small DB AllowStaleAuditSnapshot SharedScans=%d want 1", smallAutoPlan.Audit.SharedScans)
+			}
+
+			// 2b. Large DB (>= threshold): automatic O(1) short-circuit via
+			// AllowStaleAuditSnapshot (as used by bgStorageMaintainWorker):
+			// zero outer-leaf reads on platforms where online index vacuum is
+			// supported. On Windows, index-vacuum is Unsupported so
+			// AllowStaleAuditSnapshot falls back to the full reachability audit
+			// rather than hiding other debt.
+			prevThresholdFn := compactStorageAutoMetadataFastPathThresholdFn.Swap(&zeroAutoFastPathThresholds)
+			t.Cleanup(func() { compactStorageAutoMetadataFastPathThresholdFn.Store(prevThresholdFn) })
+
 			if runtime.GOOS != "windows" {
 				autoPlan := assertZeroReadMetadataPlan("allow_stale_auto_short_circuit", CompactStorageOptions{
 					Mode:                    CompactStorageDefault,
@@ -372,6 +394,7 @@ func TestCompactStorageFastPlan_IndexBloatZeroOuterLeafReads(t *testing.T) {
 					t.Fatalf("windows AllowStaleAuditSnapshot SharedScans=%d want 1", winPlan.Audit.SharedScans)
 				}
 			}
+			compactStorageAutoMetadataFastPathThresholdFn.Store(prevThresholdFn)
 
 			// 3. Exact-parity full audit mode (default options) still performs
 			// the full shared reachability walk and computes ValueLogGC &
@@ -802,10 +825,13 @@ func TestCompactStorageFastPlan_RetiredOnlyDoesNotTriggerIndexVacuum(t *testing.
 			metaFree.RemainingDebt.IndexVacuumFreelistReclaimablePages, metaFree.RemainingDebt.IndexVacuumFreelistReclaimableRatioPPM)
 	}
 
+	prevThresholdFn := compactStorageAutoMetadataFastPathThresholdFn.Swap(&zeroAutoFastPathThresholds)
+	t.Cleanup(func() { compactStorageAutoMetadataFastPathThresholdFn.Store(prevThresholdFn) })
 	autoFree, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
 		Mode:                    CompactStorageFull,
 		AllowStaleAuditSnapshot: true,
 	})
+	compactStorageAutoMetadataFastPathThresholdFn.Store(prevThresholdFn)
 	if err != nil {
 		t.Fatalf("AllowStaleAuditSnapshot free-count plan: %v", err)
 	}
@@ -820,6 +846,8 @@ func TestCompactStorageFastPlan_RetiredOnlyDoesNotTriggerIndexVacuum(t *testing.
 		t.Fatalf("windows AllowStaleAuditSnapshot should not short-circuit when index-vacuum is unsupported, audit=%+v", autoFree.Audit)
 	}
 }
+
+var zeroAutoFastPathThresholds = func() (uint64, uint64) { return 0, 0 }
 
 func TestCompactStorageFastPlan_ChunkSlackRespectsSlotCopies(t *testing.T) {
 	dir := t.TempDir()

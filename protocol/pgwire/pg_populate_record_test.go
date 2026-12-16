@@ -127,7 +127,7 @@ func TestPGWirePopulateRecordBudget(t *testing.T) {
 }
 
 func TestPGWirePopulateRecordSearchPath(t *testing.T) {
-	env := startTestServer(t, Config{DefaultEngine: "row"})
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
 	client := dialPG(t, "tcp", env.addr, false)
 	defer client.close()
 	for _, stmt := range []string{

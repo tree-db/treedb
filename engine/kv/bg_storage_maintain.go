@@ -33,6 +33,7 @@ const (
 	defaultBgCompactBackoffBase            = 10 * time.Minute
 	defaultBgCompactBackoffMax             = 4 * time.Hour
 	defaultBgCompactBackoffResetWriteBytes = 64 << 20
+	defaultBgCompactMinProgressFloorBytes  = 64 << 10
 	defaultBgCompactMinProgressBytes       = 2 << 20
 )
 
@@ -1039,11 +1040,19 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					!afterIndexVacuumActionable &&
 					compactStoragePhaseSucceeded(coreStats.Phases, "index-vacuum")
 
-				minProgress := int64(defaultBgCompactMinProgressBytes)
-				if mode != CompactStorageQuick {
-					if tenth := assessment.coreReclaimableBytes / 10; tenth > minProgress {
-						minProgress = tenth
-					}
+				// Scale minimum progress proportionally to planned reclaimable debt
+				// (10% of coreReclaimableBytes, floored at 64 KiB) so small/medium DBs
+				// making meaningful multi-pass progress (e.g., 20-35% of 4-10 MiB debt)
+				// are not frozen in exponential backoff mid-convergence, while 0-byte
+				// or tiny irreducible debt still engages backoff cleanly. Quick mode
+				// caps the bar at defaultBgCompactMinProgressBytes (2 MiB); Full mode
+				// scales up with 10% of large debt.
+				minProgress := assessment.coreReclaimableBytes / 10
+				if minProgress < defaultBgCompactMinProgressFloorBytes {
+					minProgress = defaultBgCompactMinProgressFloorBytes
+				}
+				if mode == CompactStorageQuick && minProgress > defaultBgCompactMinProgressBytes {
+					minProgress = defaultBgCompactMinProgressBytes
 				}
 				// If index-vacuum was planned as actionable but execution reported
 				// Unsupported (e.g. private-COW / nativeSemanticActive) with no other

@@ -3222,6 +3222,17 @@ func (db *DB) applyRewriteSwapBatchToSystemRootWithOwner(swaps []rewriteSwap, sy
 	if db.readOnly {
 		return ErrReadOnly
 	}
+	if err := db.checkWriteAdmissionLocked(); err != nil {
+		return err
+	}
+	// Drain any predecessor still installing visible state under
+	// durablePublishMu after releasing writeMu. Run after
+	// checkWriteAdmissionLocked so online vacuum cutover cannot deadlock.
+	db.durablePublishMu.Lock()
+	db.durablePublishMu.Unlock()
+	if err := db.publicationPoisonedError(); err != nil {
+		return err
+	}
 	idx := db.idx.Load()
 	if idx == nil {
 		return fmt.Errorf("vlog-rewrite: system root: missing index")
@@ -3296,6 +3307,17 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 
 	if db.readOnly {
 		return ErrReadOnly
+	}
+	if err := db.checkWriteAdmissionLocked(); err != nil {
+		return err
+	}
+	// Drain any predecessor still installing visible state under
+	// durablePublishMu after releasing writeMu. Run after
+	// checkWriteAdmissionLocked so online vacuum cutover cannot deadlock.
+	db.durablePublishMu.Lock()
+	db.durablePublishMu.Unlock()
+	if err := db.publicationPoisonedError(); err != nil {
+		return err
 	}
 	idx := db.idx.Load()
 	if idx == nil {
